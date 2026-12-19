@@ -88,11 +88,16 @@ func (p *DefaultBalancePolicy) Plan(reader balancercache.Reader, dirty []qviews.
 
 	projectedRows := initialProjectedRows(snap.NodesMap())
 	lost := p.slow.observe(snap)
+	// Only the pinned cache baseline may change offsets across calls.
+	// Later candidates can still use a temporary, post-recovery projection.
+	if len(lost) > 0 && len(p.slow.ramps) > 0 {
+		p.slow.project(snap.priorityNow, projectedRows, lost, true)
+	}
+	clear(lost)
 	pending := len(p.slow.ramps) > 0
 	for _, candidate := range candidates {
 		if candidate.optional && pending {
-			snap.virtual = p.slow.project(snap.priorityNow, projectedRows, lost)
-			clear(lost)
+			snap.virtual = p.slow.project(snap.priorityNow, projectedRows, lost, false)
 			pending = false
 		}
 		oldRows := currentShardRows(snap, candidate.shardID)
@@ -110,22 +115,22 @@ func (p *DefaultBalancePolicy) Plan(reader balancercache.Reader, dirty []qviews.
 		snap.acceptRows(candidate.shardID, result.rowsByNode)
 		plan.Prepares[candidate.shardID] = result.materialize(snap, candidate.shardID)
 		addRows(projectedRows, result.rowsByNode)
-		// Recovery may span multiple bounded batches after the topology event.
 		if !candidate.optional && len(p.slow.ramps) > 0 {
-			replica := findReplica(snap.ConfigForShard(candidate.shardID), candidate.shardID.ReplicaID)
-			if replica != nil {
-				for node := range oldRows {
-					if group, ok := p.slow.members[node]; !ok || group != replica.ResourceGroup {
-						lost[replica.ResourceGroup] = true
-						pending = true
-						break
-					}
-				}
+			if group, recovery := p.slow.recoveryGroup(snap, candidate.shardID); recovery {
+				lost[group] = true
+				pending = true
 			}
 		}
 	}
-	if pending && len(lost) > 0 {
-		p.slow.project(snap.priorityNow, projectedRows, lost)
+	if len(lost) > 0 {
+		for id := range p.slow.ramps {
+			if lost[p.slow.members[id]] {
+				if p.slow.beforeRecovery == nil {
+					p.slow.beforeRecovery = make(map[int64]int64)
+				}
+				p.slow.beforeRecovery[id] = snap.nodes[id].TargetLogicalSize
+			}
+		}
 	}
 	snap.virtual = virtualLoads{}
 

@@ -26,9 +26,10 @@ func TestSlowStartRecovery(t *testing.T) {
 		data[i] = &SegmentDataView{SegmentID: i, PartitionID: 1, LogicalSize: size}
 		rows[i] = size
 	}
-	plan := func(policy *DefaultBalancePolicy, tick int, first, last int64, owners map[int64]int64) map[int64]int64 {
+	runBatch := func(t *testing.T, dirty qviews.ShardID, policy *DefaultBalancePolicy, tick int, first, last int64, owners map[int64]int64) map[int64]int64 {
 		t.Helper()
 		c := newTestCache(cfgFor(1, 10, []int64{1}, nil))
+		defer c.Close()
 		for n := first; n <= last; n++ {
 			publishTestNodes(c, &NodeInfo{NodeID: n, Alive: true, ResourceGroup: "rg1"})
 		}
@@ -42,7 +43,8 @@ func TestSlowStartRecovery(t *testing.T) {
 		snap.config = DefaultBalanceConfig()
 		snap.config.SlowStartWindow = 10 * time.Second
 		snap.priorityNow = start.Add(time.Duration(tick) * time.Second)
-		result := policy.Plan(snap, []qviews.ShardID{id})
+		snap.boundedBatch = true
+		result := policy.Plan(snap, []qviews.ShardID{dirty})
 		require.Empty(t, result.Retries)
 		require.Empty(t, result.Releases)
 		if b := result.Prepares[id]; b != nil {
@@ -50,8 +52,12 @@ func TestSlowStartRecovery(t *testing.T) {
 		}
 		return owners
 	}
+	plan := func(t *testing.T, policy *DefaultBalancePolicy, tick int, first, last int64, owners map[int64]int64) map[int64]int64 {
+		t.Helper()
+		return runBatch(t, id, policy, tick, first, last, owners)
+	}
 	p := NewDefaultBalancePolicy()
-	plan(p, -1, 1, 3, original)
+	plan(t, p, -1, 1, 3, original)
 	countNew := func(owners map[int64]int64) int {
 		count := 0
 		for _, node := range owners {
@@ -61,25 +67,48 @@ func TestSlowStartRecovery(t *testing.T) {
 		}
 		return count
 	}
-	first := countNew(plan(p, 0, 1, 4, original))
-	baseline := countNew(plan(NewDefaultBalancePolicy(), 0, 1, 4, original))
+	first := countNew(plan(t, p, 0, 1, 4, original))
+	baseline := countNew(plan(t, NewDefaultBalancePolicy(), 0, 1, 4, original))
 	require.Less(t, first, baseline)
 	require.Equal(t, float64(120*size), p.slow.ramps[4].load)
-	require.Equal(t, baseline, countNew(plan(p, 10, 1, 4, original)))
+	require.Equal(t, baseline, countNew(plan(t, p, 10, 1, 4, original)))
 	require.Empty(t, p.slow.ramps)
 
 	// Simultaneous join and loss. A fresh policy has no ramp and serves as
 	// the control for every mandatory destination, not just the total count.
 	p = NewDefaultBalancePolicy()
-	plan(p, -1, 1, 3, original)
-	recovered := plan(p, 0, 2, 4, original)
-	require.Equal(t, plan(NewDefaultBalancePolicy(), 0, 2, 4, original), recovered)
+	plan(t, p, -1, 1, 3, original)
+	recovered := plan(t, p, 0, 2, 4, original)
+	require.Equal(t, plan(t, NewDefaultBalancePolicy(), 0, 2, 4, original), recovered)
 	require.Len(t, recovered, len(ids))
 	for _, i := range ids {
 		require.Contains(t, []int64{2, 3, 4}, recovered[i])
 	}
-	require.Equal(t, recovered, plan(p, 1, 2, 4, recovered))
+	require.Equal(t, recovered, plan(t, p, 1, 2, 4, recovered))
 	require.Less(t, p.slow.ramps[4].load, float64(120*size))
+
+	t.Run("discarded prepare", func(t *testing.T) {
+		policy := NewDefaultBalancePolicy()
+		plan(t, policy, -1, 1, 3, original)
+		// Drop the proposal, as when EnsureIf rejects a stale load.
+		plan(t, policy, 0, 2, 4, original)
+		require.Equal(t, float64(120*size), policy.slow.ramps[4].load)
+		retry := plan(t, policy, 1, 2, 4, original)
+		require.Equal(t, recovered, retry)
+		require.Equal(t, float64(120*size), policy.slow.ramps[4].load)
+		require.Equal(t, retry, plan(t, policy, 2, 2, 4, retry))
+	})
+	t.Run("loss seen by earlier batch", func(t *testing.T) {
+		policy := NewDefaultBalancePolicy()
+		plan(t, policy, -1, 1, 3, original)
+		// A different dirty shard consumes the topology event.
+		runBatch(t, cacheShard(999, 9990), policy, 0, 2, 4, original)
+		next := plan(t, policy, 1, 2, 4, original)
+		require.Equal(t, recovered, next)
+		after := plan(t, policy, 2, 2, 4, next)
+		require.Equal(t, next, after, "recovery must not cause reverse migration")
+		require.Less(t, policy.slow.ramps[4].load, float64(120*size))
+	})
 }
 
 func TestSlowStartRebasePreservesDeadline(t *testing.T) {
@@ -89,12 +118,17 @@ func TestSlowStartRebasePreservesDeadline(t *testing.T) {
 		2: {now, end, 100}, 3: {now, end, 100}, 4: {now, end, 100},
 	}}
 	rows := map[int64]int64{1: 100, 2: 80, 3: 10, 4: 40}
-	loads := s.project(now.Add(2*time.Second), rows, map[string]bool{"a": true})
+	preview := s.project(now.Add(2*time.Second), rows, map[string]bool{"a": true, "b": true}, false)
+	require.Equal(t, float64(20), preview.byNode[2])
+	require.NotContains(t, preview.byNode, int64(4))
+	require.Equal(t, float64(100), s.ramps[2].load)
+	require.Contains(t, s.ramps, int64(4))
+	loads := s.project(now.Add(2*time.Second), rows, map[string]bool{"a": true}, true)
 	require.Equal(t, map[int64]float64{2: 20, 3: 80, 4: 80}, loads.byNode)
 	require.Equal(t, float64(100), loads.byGroup["a"])
 	require.Equal(t, float64(10), s.ramps[2].at(now.Add(6*time.Second)))
 	require.Zero(t, s.ramps[2].at(end))
-	s.project(now.Add(3*time.Second), rows, map[string]bool{"b": true})
+	s.project(now.Add(3*time.Second), rows, map[string]bool{"b": true}, true)
 	require.NotContains(t, s.ramps, int64(4))
 }
 

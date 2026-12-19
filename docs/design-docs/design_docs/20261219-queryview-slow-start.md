@@ -38,12 +38,18 @@ translation to the single-move pruning bound. Local concentration, fanout,
 migration cost and published target rows remain unchanged. This is a scoring
 preference and cannot guarantee a hard cap on transfers.
 
-After a membership loss, use projected target loads after mandatory allocations
-to compute the mean B of stable peers in that group. Limit each remaining offset
-to min(current offset, max(0, B - projected node load)). Continue decay to the
-original deadline. Drop the offset if no stable peer remains. Revisit the
-cap when later batches replace placements on unavailable nodes. A bounded batch
-keeps its queue order, so an optional candidate sees only preceding allocations.
+On membership loss, compute the mean B of stable peers from published targets.
+Cap the offset at min(current offset, max(0, B - node load)) and preserve its
+original deadline. Drop the offset if no stable peer remains.
+
+Recovery can span bounded batches. Detect displaced nodes from the Up view,
+since the target cache already excludes unavailable nodes. Within a batch,
+optional scoring can preview caps using preceding mandatory placements.
+These predictions never update the stored ramps. Remember the published load
+of ramping nodes in affected groups for one planning interval. If the next
+snapshot shows an increase, recompute the group's caps using its published
+targets. A dropped prepare with unchanged targets leaves the ramps untouched.
+The signal measures net load changes, not individual prepare acknowledgments.
 
 State is in memory and scales with node count. There is no per-collection ramp,
 second queue, wire change or persistent metadata.

@@ -1,6 +1,10 @@
 package balancer
 
-import "time"
+import (
+	"time"
+
+	"github.com/milvus-io/milvus/internal/views/qviews"
+)
 
 // slowStart is owned by the serialized policy. The first snapshot establishes
 // membership, so restarting a coordinator does not throttle the entire cluster.
@@ -8,6 +12,8 @@ type slowStart struct {
 	members map[int64]string
 	ramps   map[int64]loadRamp
 	window  time.Duration
+	// Before a recovery proposal, remember only published targets of ramping nodes.
+	beforeRecovery map[int64]int64
 }
 
 type loadRamp struct {
@@ -43,7 +49,7 @@ func (s *slowStart) observe(p *planningContext) map[string]bool {
 		}
 	}
 	if s.members == nil || s.window != window {
-		*s = slowStart{current, make(map[int64]loadRamp), window}
+		*s = slowStart{members: current, ramps: make(map[int64]loadRamp), window: window}
 		return nil
 	}
 	lost := make(map[string]bool)
@@ -75,13 +81,40 @@ func (s *slowStart) observe(p *planningContext) map[string]bool {
 			}
 		}
 	}
+	// A skipped or rejected prepare cannot change a ramp. Only published
+	// increases on the next snapshot confirm additional load.
+	for id, before := range s.beforeRecovery {
+		if g, ok := current[id]; ok && s.members[id] == g && p.nodes[id].TargetLogicalSize > before {
+			lost[g] = true
+		}
+	}
+	clear(s.beforeRecovery)
 	s.members = current
 	return lost
 }
 
-// Use the post-Must projected target, never the virtual load, to measure
+// Target accounting excludes ineligible nodes, so inspect the serving
+// placement to recognize recovery even after the topology event was consumed.
+func (s *slowStart) recoveryGroup(p *planningContext, id qviews.ShardID) (string, bool) {
+	entry := p.ShardEntry(id)
+	if entry == nil {
+		return "", false
+	}
+	replica := findReplica(p.ConfigForShard(id), id.ReplicaID)
+	if replica == nil {
+		return "", false
+	}
+	for _, node := range entry.UpNodes() {
+		if g, ok := s.members[node]; !ok || g != replica.ResourceGroup {
+			return replica.ResourceGroup, true
+		}
+	}
+	return "", false
+}
+
+// Use the real target, never virtual load, to measure
 // remaining headroom. Without a stable peer, drop the offset for this group.
-func (s *slowStart) project(now time.Time, rows map[int64]int64, lost map[string]bool) virtualLoads {
+func (s *slowStart) project(now time.Time, rows map[int64]int64, lost map[string]bool, commit bool) virtualLoads {
 	if len(s.ramps) == 0 {
 		return virtualLoads{}
 	}
@@ -103,10 +136,14 @@ func (s *slowStart) project(now time.Time, rows map[int64]int64, lost map[string
 			mean := sums[g] / float64(max(1, counts[g]))
 			value = min(value, max(0, mean-float64(rows[id])))
 			if value == 0 {
-				delete(s.ramps, id)
+				if commit {
+					delete(s.ramps, id)
+				}
 				continue
 			}
-			s.ramps[id] = loadRamp{now, r.end, value}
+			if commit {
+				s.ramps[id] = loadRamp{now, r.end, value}
+			}
 		}
 		loads.byNode[id] = value
 		loads.byGroup[g] += value
