@@ -53,9 +53,9 @@ func TestImportTaskResource_ManyFilesManyPartitions(t *testing.T) {
 	task := &Task{ImportMeta: importMeta}
 	task.Task.Store(&datapb.ImportTaskV2{JobID: 1, TaskID: 3, FileStats: fileStats})
 
-	assert.Equal(t, 300*mib, task.GetTaskResource().Memory)
+	assert.Equal(t, 200*mib, task.GetTaskResource().Memory)
 	fileStats[0].TotalMemorySize = 0
-	assert.Equal(t, 3*taskresource.SegmentMaxSizeBytes(), task.GetTaskResource().Memory)
+	assert.Equal(t, 2*taskresource.SegmentMaxSizeBytes(), task.GetTaskResource().Memory)
 }
 
 func TestImportUsesPersistedSegmentTarget(t *testing.T) {
@@ -72,12 +72,12 @@ func TestImportUsesPersistedSegmentTarget(t *testing.T) {
 			v3 := NewImportTaskV3(&datapb.ImportTaskV3{JobId: 1, SegmentTargetBytes: target, Fragments: []*importv3pb.FragmentRef{{LogicalBytes: source}}}, im, nil, nil)
 			reshard := newReshardTask(&datapb.ReshardTask{JobId: 1, SegmentTargetBytes: target, DecodedBytes: source}, im, nil, nil)
 			basis := taskresource.ClampMemory(taskresource.BoundedSegmentBasis(source, target))
-			assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 3 * basis}, v2.GetTaskResource())
+			assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 2 * basis}, v2.GetTaskResource())
 			assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 2 * basis}, v3.GetTaskResource())
-			assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 3 * basis}, reshard.GetTaskResource())
-			assert.Equal(t, taskresource.MemorySlots(3*basis), v2.GetTaskSlot())
+			assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 2 * basis}, reshard.GetTaskResource())
+			assert.Equal(t, taskresource.MemorySlots(2*basis), v2.GetTaskSlot())
 			assert.Equal(t, taskresource.MemorySlots(2*basis), v3.GetTaskSlot())
-			assert.Equal(t, taskresource.MemorySlots(3*basis), reshard.GetTaskSlot())
+			assert.Equal(t, taskresource.MemorySlots(2*basis), reshard.GetTaskSlot())
 		}
 	}
 }
@@ -98,7 +98,7 @@ func TestImportTaskResource(t *testing.T) {
 	}})
 	maxSeg := taskresource.SegmentMaxSizeBytes()
 	assert.Equal(t, taskresource.ImportV2(maxSeg, 0), imp.GetTaskResource())
-	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 3 * maxSeg}, imp.GetTaskResource())
+	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 2 * maxSeg}, imp.GetTaskResource())
 
 	// Small inputs use the working-set minimum before applying the V2 factor.
 	smallFiles := &Task{ImportMeta: importMeta}
@@ -167,7 +167,7 @@ func TestSnapshotImportTaskResource(t *testing.T) {
 	// The memory factor applies to the row buffers only; delete budgets are
 	// fixed-size reservations and are added once.
 	assert.Equal(t, taskresource.ImportV2(3*perReader, 3*deleteBudget), private.GetTaskResource())
-	assert.Equal(t, 3*taskresource.ClampMemory(3*perReader)+3*deleteBudget, private.GetTaskResource().Memory)
+	assert.Equal(t, 2*taskresource.ClampMemory(3*perReader)+3*deleteBudget, private.GetTaskResource().Memory)
 
 	shared := &Task{ImportMeta: importMeta}
 	shared.Task.Store(&datapb.ImportTaskV2{JobID: 1, TaskID: 11, FileStats: snapshotFiles(5)})

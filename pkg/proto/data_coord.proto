@@ -1675,7 +1675,7 @@ message ImportV3FileStats {
   // (dictionary/RLE under-count), the JSON/CSV scan path a real decoded size.
   // It must not be used for quota or memory budgets.
   int64 total_memory_size = 4;
-  // Present only when a full scan measured decoded input for admission.
+  // Decoded input for admission, measured by a scan or estimated from row count and schema.
   int64 decoded_bytes = 5;
 }
 

@@ -242,7 +242,11 @@ func (r *reader) Read() (*storage.InsertData, error) {
 		}
 	}
 	common.RemoveUnpopulatedFunctionOutputFields(r.schema, insertData)
-	r.rowsRead += int64(insertData.GetRowNum())
+	// Use the observed batch occupancy for the next allocation hint. Wide
+	// max_length bounds can otherwise lead to repeatedly growing every field.
+	// ReadBatchFull still controls the actual decoded byte budget.
+	r.rowsPerBuffer = insertData.GetRowNum()
+	r.rowsRead += int64(r.rowsPerBuffer)
 	return insertData, nil
 }
 
