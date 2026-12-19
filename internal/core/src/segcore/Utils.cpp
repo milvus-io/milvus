@@ -1691,8 +1691,13 @@ void
 LoadFieldDatasFromRemote(const std::vector<std::string>& remote_files,
                          FieldDataChannelPtr channel,
                          milvus::proto::common::LoadPriority priority,
-                         std::optional<proto::schema::TypeSchema> array_type) {
+                         std::optional<proto::schema::TypeSchema> array_type,
+                         folly::CancellationToken cancel_token) {
     try {
+        if (cancel_token.isCancellationRequested()) {
+            ThrowInfo(ErrorCode::FollyCancel,
+                      "LoadFieldDatasFromRemote cancelled");
+        }
         auto rcm = storage::RemoteChunkManagerSingleton::GetInstance()
                        .GetRemoteChunkManager();
         auto codec_futures =
@@ -1700,9 +1705,14 @@ LoadFieldDatasFromRemote(const std::vector<std::string>& remote_files,
                                    remote_files,
                                    milvus::PriorityForLoad(priority),
                                    true,
-                                   std::move(array_type));
+                                   std::move(array_type),
+                                   cancel_token);
         storage::ProcessFuturesInOrder(
             codec_futures, [&](std::unique_ptr<storage::DataCodec> codec) {
+                if (cancel_token.isCancellationRequested()) {
+                    ThrowInfo(ErrorCode::FollyCancel,
+                              "LoadFieldDatasFromRemote cancelled");
+                }
                 channel->push(codec->GetFieldData());
             });
         channel->close();

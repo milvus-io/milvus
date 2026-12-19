@@ -45,6 +45,7 @@
 #include "storage/EntryStreamUtils.h"
 #include "storage/ThreadPool.h"
 #include "storage/ThreadPools.h"
+#include "storage/Util.h"
 
 namespace milvus::segcore {
 
@@ -204,9 +205,11 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
                  const milvus_storage::ArrowFileSystemPtr& fs,
                  const std::shared_ptr<arrow::Schema> schema,
                  milvus::proto::common::LoadPriority priority,
-                 const PreparedParquetFiles& prepared_files) {
+                 const PreparedParquetFiles& prepared_files,
+                 milvus::OpContext* op_ctx) {
     auto close_channel = folly::makeGuard([&channel] { channel->close(); });
     try {
+        CheckCancellation(op_ctx, -1, "LoadWithStrategy");
         AssertInfo(remote_files.size() == row_group_lists.size(),
                    "[StorageV2] Number of remote files must match number of "
                    "row group lists");
@@ -217,6 +220,7 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
             ThreadPools::GetThreadPool(milvus::PriorityForLoad(priority));
 
         for (size_t file_idx = 0; file_idx < remote_files.size(); ++file_idx) {
+            CheckCancellation(op_ctx, -1, "LoadWithStrategy");
             const auto& file = remote_files[file_idx];
             const auto& row_groups = row_group_lists[file_idx];
 
@@ -254,17 +258,22 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
             std::vector<std::future<std::shared_ptr<milvus::ArrowDataWrapper>>>
                 futures;
             futures.reserve(blocks.size());
+            auto drain_futures = folly::makeGuard(
+                [&futures]() { milvus::storage::DrainFutures(futures); });
 
             auto reader_memory_limit = std::max<int64_t>(
                 memory_limit / blocks.size(), FILE_SLICE_SIZE.load());
 
             for (const auto& block : blocks) {
+                CheckCancellation(op_ctx, -1, "LoadWithStrategy");
                 futures.emplace_back(pool.Submit([block,
                                                   prepared,
                                                   file,
                                                   file_idx,
                                                   schema,
-                                                  reader_memory_limit]() {
+                                                  reader_memory_limit,
+                                                  op_ctx]() {
+                    CheckCancellation(op_ctx, -1, "LoadWithStrategy");
                     auto result = prepared->MakeReader(
                         schema,
                         reader_memory_limit,
@@ -293,6 +302,7 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
                     }
                     auto ret = std::make_shared<ArrowDataWrapper>();
                     for (int64_t i = 0; i < block.count; ++i) {
+                        CheckCancellation(op_ctx, -1, "LoadWithStrategy");
                         std::shared_ptr<arrow::Table> table;
                         auto status =
                             row_group_reader->ReadNextRowGroup(&table);
@@ -315,7 +325,9 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
             }
 
             for (auto& future : futures) {
+                CheckCancellation(op_ctx, -1, "LoadWithStrategy");
                 auto field_data = future.get();
+                CheckCancellation(op_ctx, -1, "LoadWithStrategy");
                 channel->push(field_data);
             }
         }
