@@ -55,7 +55,7 @@ func newTestAnalyzeTask() *indexpb.AnalyzeTask {
 func TestAnalyzeTask_Coordinate(t *testing.T) {
 	coord := metastore.AnalyzeTaskType.Coordinate(newTestAnalyzeTask())
 	require.Equal(t, []string{"4"}, coord)
-	key, err := recordKey(metastore.AnalyzeTaskType, coord)
+	key, err := metastore.AnalyzeTaskType.RecordKey(coord)
 	require.NoError(t, err)
 	require.Equal(t, goldenAnalyzeTaskKey, key)
 	got, ok := metastore.ModelTypeOf(newTestAnalyzeTask())

@@ -51,7 +51,7 @@ func TestMigrateLegacyPChannels(t *testing.T) {
 				},
 				{Channel: &streamingpb.PChannelInfo{Name: "c"}, State: streamingpb.PChannelMetaState_PCHANNEL_META_STATE_UNINITIALIZED},
 			}
-			require.NoError(t, NewCataLog(store).SavePChannels(ctx, metas))
+			require.NoError(t, SaveLegacyPChannels(ctx, store, metas))
 			require.NoError(t, catalog.MigrateLegacyPChannels(ctx))
 
 			var revisions []int64
@@ -104,12 +104,11 @@ func TestMigrationResumesAfterCASConflict(t *testing.T) {
 	old := limit.SwapTempValue("6")
 	defer limit.SwapTempValue(old)
 	catalog := NewReplicaTopologyCatalog(store)
-	legacy := NewCataLog(store)
 	var metas []*streamingpb.PChannelMeta
 	for _, name := range []string{"a", "b", "c", "d"} {
 		metas = append(metas, &streamingpb.PChannelMeta{Channel: &streamingpb.PChannelInfo{Name: name, Term: 2}})
 	}
-	require.NoError(t, legacy.SavePChannels(ctx, metas))
+	require.NoError(t, SaveLegacyPChannels(ctx, store, metas))
 	existing := &streamingpb.WALReplicaTopology{
 		Pchannel: "e", Revision: 17, WriterTerm: 5, WriterReplicaId: 11,
 		Members: []*streamingpb.WALReplicaPlacement{{NodeId: 3, WalReplicaId: 11}},
@@ -121,7 +120,7 @@ func TestMigrationResumesAfterCASConflict(t *testing.T) {
 	keys, values, err := store.LoadWithPrefix(ctx, PChannelMetaPrefix)
 	require.NoError(t, err)
 	metas[3].Channel.Term = 8
-	require.NoError(t, legacy.SavePChannels(ctx, metas[3:]))
+	require.NoError(t, SaveLegacyPChannels(ctx, store, metas[3:]))
 	func() {
 		scan := mockey.Mock(mockey.GetMethod(store, "LoadWithPrefix")).Return(keys, values, nil).Build()
 		defer scan.UnPatch()
@@ -169,7 +168,7 @@ func TestMigrationPreservesExistingTopology(t *testing.T) {
 	ctx := t.Context()
 	store, client := migrationStore(t)
 	catalog := NewReplicaTopologyCatalog(store)
-	require.NoError(t, NewCataLog(store).SavePChannels(ctx, []*streamingpb.PChannelMeta{{Channel: &streamingpb.PChannelInfo{Name: "p", Term: 2}}}))
+	require.NoError(t, SaveLegacyPChannels(ctx, store, []*streamingpb.PChannelMeta{{Channel: &streamingpb.PChannelInfo{Name: "p", Term: 2}}}))
 	existing := &streamingpb.WALReplicaTopology{Pchannel: "p", Revision: 7, WriterTerm: 4, WriterReplicaId: 1}
 	require.NoError(t, catalog.Save(ctx, nil, existing))
 	before, err := client.Get(ctx, store.GetPath(MetaPrefix), clientv3.WithPrefix())
@@ -188,7 +187,7 @@ func TestMigrationRejectsInvalidRecords(t *testing.T) {
 	limit := &paramtable.Get().MetaStoreCfg.MaxEtcdTxnNum
 	old := limit.SwapTempValue("2")
 	defer limit.SwapTempValue(old)
-	require.NoError(t, NewCataLog(store).SavePChannels(t.Context(), []*streamingpb.PChannelMeta{{Channel: &streamingpb.PChannelInfo{Name: "a", Term: 1}}}))
+	require.NoError(t, SaveLegacyPChannels(t.Context(), store, []*streamingpb.PChannelMeta{{Channel: &streamingpb.PChannelInfo{Name: "a", Term: 1}}}))
 	key := BuildPChannelInfoPath("p")
 	for _, tc := range []struct {
 		name string
@@ -251,6 +250,9 @@ func TestReplicaTopologyCatalogKeys(t *testing.T) {
 	}
 	scan := mockey.Mock(mockey.GetMethod(store, "LoadWithPrefix")).Return(nil, nil, context.DeadlineExceeded).Build()
 	defer scan.UnPatch()
+	// the catalog lists etcd one snapshot page at a time
+	page := mockey.Mock(mockey.GetMethod(store, "WalkPrefixPage")).Return(int64(0), false, context.DeadlineExceeded).Build()
+	defer page.UnPatch()
 	_, err = catalog.List(ctx)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.ErrorIs(t, catalog.MigrateLegacyPChannels(ctx), context.DeadlineExceeded)

@@ -3,106 +3,84 @@ package streamingcoord
 import (
 	"context"
 	"fmt"
-	"strconv"
-	"strings"
 
 	"github.com/cockroachdb/errors"
-	"google.golang.org/protobuf/proto"
+	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/generic"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // NewCataLog creates a new catalog instance
 // streamingcoord-meta
 // ├── version
 // ├── cchannel
-// ├── broadcast
-// │   ├── task-1
-// │   └── task-2
-// └── pchannel
-//
-//	├── pchannel-1
-//	└── pchannel-2
-//
+// ├── broadcast-task
+// │   ├── task-1
+// │   └── task-2
 // └── replicate-configuration
 // └── replicating-pchannel
-// │   ├── cluster-1-pchannel-1
-// │   └── cluster-1-pchannel-2
-// │   ├── cluster-2-pchannel-1
-// │   └── cluster-2-pchannel-2
+// │   ├── cluster-1-pchannel-1
+// │   └── cluster-1-pchannel-2
+// │   ├── cluster-2-pchannel-1
+// │   └── cluster-2-pchannel-2
+//
+// Every record is a model type of the generic catalog
+// (metastore/streamingcoord_models.go); every write retries until it succeeds or
+// its ctx is done. Only the repair of the legacy singleton keys ending with
+// "/", which no model type can name, reads and removes them on metaKV
+// directly.
 func NewCataLog(metaKV kv.MetaKv) metastore.StreamingCoordCataLog {
 	return &catalog{
-		// catalog should be reliable to write, ensure the data is consistent in memory and underlying meta storage.
-		metaKV: kv.NewReliableWriteMetaKv(metaKV),
+		metaKV:  kv.NewReliableWriteMetaKv(metaKV),
+		catalog: generic.NewCatalog(metaKV, rootOf(metaKV), generic.WithRetry()),
 	}
 }
 
 // NewCChannelReader reads both historical and canonical bindings. Only the
 // coordinator catalog repairs historical keys during initialization.
 func NewCChannelReader(metaKV kv.MetaKv) metastore.CChannelReader {
-	return &catalog{metaKV: metaKV, skipCChannelRepair: true}
+	return &catalog{
+		metaKV:             metaKV,
+		catalog:            generic.NewCatalog(metaKV, rootOf(metaKV)),
+		skipCChannelRepair: true,
+	}
 }
 
-// catalog is a kv based catalog.
+// rootOf returns the root path of metaKV, "" for none.
+func rootOf(metaKV kv.MetaKv) string {
+	if metaKV == nil {
+		return ""
+	}
+	return metaKV.GetPath("")
+}
+
+// catalog adapts the generic catalog to metastore.StreamingCoordCataLog.
 type catalog struct {
 	metaKV             kv.MetaKv
+	catalog            metastore.GenericCatalog
 	skipCChannelRepair bool
 }
 
 // GetCChannel returns the control channel
 func (c *catalog) GetCChannel(ctx context.Context) (*streamingpb.CChannelMeta, error) {
-	value, needRepair, found, err := c.loadMetaWithLegacyTrailingSlash(ctx, CChannelMetaKey)
-	if err != nil {
+	v, err := c.getSingleton(ctx, metastore.CChannelType, !c.skipCChannelRepair)
+	if err != nil || v == nil {
 		return nil, err
 	}
-	if !found {
-		return nil, nil
-	}
-	info := &streamingpb.CChannelMeta{}
-	if err = proto.Unmarshal([]byte(value), info); err != nil {
-		return nil, errors.Wrapf(err, "unmarshal cchannel meta failed")
-	}
-	if needRepair && !c.skipCChannelRepair {
-		if err = c.saveAndRemoveLegacyMeta(ctx, CChannelMetaKey, value); err != nil {
-			return nil, err
-		}
-	}
-	return info, nil
-}
-
-// SaveCChannel saves the control channel
-func (c *catalog) SaveCChannel(ctx context.Context, info *streamingpb.CChannelMeta) error {
-	v, err := proto.Marshal(info)
-	if err != nil {
-		return errors.Wrapf(err, "marshal cchannel meta failed")
-	}
-	return c.saveAndRemoveLegacyMeta(ctx, CChannelMetaKey, string(v))
+	return v.(*streamingpb.CChannelMeta), nil
 }
 
 // GetVersion returns the streaming version
 func (c *catalog) GetVersion(ctx context.Context) (*streamingpb.StreamingVersion, error) {
-	value, needRepair, found, err := c.loadMetaWithLegacyTrailingSlash(ctx, VersionKey)
-	if err != nil {
+	v, err := c.getSingleton(ctx, metastore.StreamingVersionType, true)
+	if err != nil || v == nil {
 		return nil, err
 	}
-	if !found {
-		return nil, nil
-	}
-	info := &streamingpb.StreamingVersion{}
-	if err = proto.Unmarshal([]byte(value), info); err != nil {
-		return nil, errors.Wrapf(err, "unmarshal streaming version failed")
-	}
-	if needRepair {
-		if err = c.saveAndRemoveLegacyMeta(ctx, VersionKey, value); err != nil {
-			return nil, err
-		}
-	}
-	return info, nil
+	return v.(*streamingpb.StreamingVersion), nil
 }
 
 // SaveVersion saves the streaming version
@@ -110,167 +88,92 @@ func (c *catalog) SaveVersion(ctx context.Context, version *streamingpb.Streamin
 	if version == nil {
 		return merr.WrapErrServiceInternalMsg("version is nil")
 	}
-	v, err := proto.Marshal(version)
-	if err != nil {
-		return errors.Wrapf(err, "marshal streaming version failed")
-	}
-	return c.saveAndRemoveLegacyMeta(ctx, VersionKey, string(v))
+	return c.saveSingleton(ctx, metastore.StreamingVersionType, version)
 }
 
-func (c *catalog) loadMetaWithLegacyTrailingSlash(ctx context.Context, key string) (string, bool, bool, error) {
-	// Callers must serialize Get/Save for key; read repair is not CAS.
-	keys, values, err := c.metaKV.LoadWithPrefix(ctx, key)
-	if err != nil {
-		return "", false, false, err
-	}
-	var canonicalValue, legacyValue string
-	foundCanonical, foundLegacy := false, false
-	for i, loadedKey := range keys {
-		switch {
-		case strings.HasSuffix(loadedKey, key):
-			canonicalValue = values[i]
-			foundCanonical = true
-		case strings.HasSuffix(loadedKey, key+"/"):
-			legacyValue = values[i]
-			foundLegacy = true
-		}
-	}
-	if foundCanonical {
-		return canonicalValue, foundLegacy, true, nil
-	}
-	return legacyValue, foundLegacy, foundLegacy, nil
-}
-
-func (c *catalog) saveAndRemoveLegacyMeta(ctx context.Context, key, value string) error {
-	return c.metaKV.MultiSaveAndRemove(ctx, map[string]string{key: value}, []string{key + "/"})
-}
-
-// ListPChannels returns all pchannels
-func (c *catalog) ListPChannel(ctx context.Context) ([]*streamingpb.PChannelMeta, error) {
-	keys, values, err := c.metaKV.LoadWithPrefix(ctx, PChannelMetaPrefix)
-	if err != nil {
+// getSingleton reads the singleton record of t, or nil when it is missing.
+// It falls back to the legacy key, the record's key followed by "/", and
+// with repair moves a legacy record to the canonical key. Callers must
+// serialize Get and Save of t: the repair is not a CAS.
+func (c *catalog) getSingleton(ctx context.Context, t *metastore.ModelType, repair bool) (any, error) {
+	v, _, err := c.catalog.Get(ctx, t, nil)
+	if err != nil && !errors.Is(err, merr.ErrIoKeyNotFound) {
 		return nil, err
 	}
-
-	infos := make([]*streamingpb.PChannelMeta, 0, len(values))
-	for k, value := range values {
-		info := &streamingpb.PChannelMeta{}
-		err = proto.Unmarshal([]byte(value), info)
-		if err != nil {
-			return nil, errors.Wrapf(err, "unmarshal pchannel %s failed", keys[k])
-		}
-		infos = append(infos, info)
+	canonical := err == nil
+	if canonical && !repair {
+		return v, nil
 	}
-	return infos, nil
+	legacyKey := t.Root() + "/"
+	legacy, err := c.metaKV.Load(ctx, legacyKey)
+	if err != nil && !errors.Is(err, merr.ErrIoKeyNotFound) {
+		return nil, err
+	}
+	hasLegacy := err == nil
+	if !canonical && hasLegacy {
+		if v, err = t.Unmarshal(nil, []byte(legacy)); err != nil {
+			return nil, merr.Wrapf(err, "decode %s at legacy key %s", t.Layout, legacyKey)
+		}
+	}
+	if !canonical && !hasLegacy {
+		return nil, nil
+	}
+	if hasLegacy && repair {
+		if err := c.saveSingleton(ctx, t, v); err != nil {
+			return nil, err
+		}
+	}
+	return v, nil
 }
 
-// SavePChannels saves a pchannel
-func (c *catalog) SavePChannels(ctx context.Context, infos []*streamingpb.PChannelMeta) error {
-	kvs := make(map[string]string, len(infos))
-	for _, info := range infos {
-		key := BuildPChannelInfoPath(info.GetChannel().GetName())
-		v, err := proto.Marshal(info)
-		if err != nil {
-			return errors.Wrapf(err, "marshal pchannel %s failed", info.GetChannel().GetName())
-		}
-		kvs[key] = string(v)
+// saveSingleton saves v, a singleton record, then removes its legacy key.
+// A crash in between leaves both keys; readers prefer the canonical one
+// and the next read repairs again.
+func (c *catalog) saveSingleton(ctx context.Context, t *metastore.ModelType, v any) error {
+	if err := c.catalog.Update(ctx, metastore.UpdateAction{Type: metastore.ActionUpdate, Entry: v}); err != nil {
+		return err
 	}
-	maxTxnNum := paramtable.Get().MetaStoreCfg.MaxEtcdTxnNum.GetAsInt()
-	return etcd.SaveByBatchWithLimit(kvs, maxTxnNum, func(partialKvs map[string]string) error {
-		return c.metaKV.MultiSave(ctx, partialKvs)
-	})
+	return c.metaKV.Remove(ctx, t.Root()+"/")
 }
 
 func (c *catalog) ListBroadcastTask(ctx context.Context) ([]*streamingpb.BroadcastTask, error) {
-	keys, values, err := c.metaKV.LoadWithPrefix(ctx, BroadcastTaskPrefix)
-	if err != nil {
-		return nil, err
-	}
-	infos := make([]*streamingpb.BroadcastTask, 0, len(values))
-	for k, value := range values {
-		info := &streamingpb.BroadcastTask{}
-		err = proto.Unmarshal([]byte(value), info)
-		if err != nil {
-			return nil, errors.Wrapf(err, "unmarshal broadcast task %s failed", keys[k])
-		}
-		infos = append(infos, info)
-	}
-	return infos, nil
+	return metastore.ListBroadcastTasks(ctx, c.catalog)
 }
 
 func (c *catalog) SaveBroadcastTask(ctx context.Context, broadcastID uint64, task *streamingpb.BroadcastTask) error {
-	key := buildBroadcastTaskPath(broadcastID)
-	if task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_DONE {
-		return c.metaKV.Remove(ctx, key)
-	}
-	v, err := proto.Marshal(task)
-	if err != nil {
-		return errors.Wrapf(err, "marshal broadcast task failed")
-	}
-	return c.metaKV.Save(ctx, key, string(v))
+	return c.catalog.Update(ctx, metastore.SaveBroadcastTask(broadcastID, task))
 }
 
+// RemoveBroadcastTasks removes the tasks in one write: one txn when they
+// fit, ordered chunks otherwise; retrying the same IDs is safe.
 func (c *catalog) RemoveBroadcastTasks(ctx context.Context, broadcastIDs []uint64) error {
-	keys := make([]string, 0, len(broadcastIDs))
-	for _, id := range broadcastIDs {
-		keys = append(keys, buildBroadcastTaskPath(id))
-	}
-	maxTxnNum := max(1, paramtable.Get().MetaStoreCfg.MaxEtcdTxnNum.GetAsInt())
-	return etcd.RemoveByBatchWithLimit(keys, maxTxnNum, func(batch []string) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return c.metaKV.MultiRemove(ctx, batch)
-	})
+	return c.catalog.Update(ctx, lo.Map(broadcastIDs, func(id uint64, _ int) metastore.UpdateAction {
+		return metastore.DropBroadcastTask(id)
+	})...)
 }
 
-// BuildPChannelInfoPath builds the meta key of the PChannelMeta of a pchannel.
+// BuildPChannelInfoPath builds the meta key of the legacy PChannelMeta of a
+// pchannel, which MigrateLegacyPChannels converts.
 func BuildPChannelInfoPath(name string) string {
 	return PChannelMetaPrefix + name
 }
 
-// buildBroadcastTaskPath builds the path for broadcast task.
-func buildBroadcastTaskPath(id uint64) string {
-	return BroadcastTaskPrefix + strconv.FormatUint(id, 10)
-}
-
+// SaveReplicateConfiguration saves config and its replicating tasks in one
+// write, the configuration last: one txn when they fit, ordered chunks
+// otherwise, as the typed batches were not atomic either.
 func (c *catalog) SaveReplicateConfiguration(ctx context.Context, config *streamingpb.ReplicateConfigurationMeta, replicatingTasks []*streamingpb.ReplicatePChannelMeta) error {
-	v, err := proto.Marshal(config)
-	if err != nil {
-		return errors.Wrapf(err, "marshal replicate configuration failed")
-	}
-
-	kvs := make(map[string]string, len(replicatingTasks)+1)
-	kvs[ReplicateConfigurationKey] = string(v)
-
-	for _, task := range replicatingTasks {
-		key := buildReplicatePChannelPath(task.GetTargetCluster().GetClusterId(), task.GetSourceChannelName())
-		v, err := proto.Marshal(task)
-		if err != nil {
-			return errors.Wrapf(err, "marshal replicate pchannel meta failed")
-		}
-		kvs[key] = string(v)
-	}
-	maxTxnNum := paramtable.Get().MetaStoreCfg.MaxEtcdTxnNum.GetAsInt()
-	return etcd.SaveByBatchWithLimit(kvs, maxTxnNum, func(partialKvs map[string]string) error {
-		return c.metaKV.MultiSave(ctx, partialKvs)
-	})
+	return c.catalog.Update(ctx, metastore.SaveReplicateConfiguration(config, replicatingTasks)...)
 }
 
 func (c *catalog) GetReplicateConfiguration(ctx context.Context) (*streamingpb.ReplicateConfigurationMeta, error) {
-	key := ReplicateConfigurationKey
-	value, err := c.metaKV.Load(ctx, key)
+	v, _, err := c.catalog.Get(ctx, metastore.ReplicateConfigurationType, nil)
+	if errors.Is(err, merr.ErrIoKeyNotFound) {
+		return nil, nil
+	}
 	if err != nil {
-		if errors.Is(err, merr.ErrIoKeyNotFound) {
-			return nil, nil
-		}
 		return nil, err
 	}
-	config := &streamingpb.ReplicateConfigurationMeta{}
-	if err = proto.Unmarshal([]byte(value), config); err != nil {
-		return nil, errors.Wrapf(err, "unmarshal replicate configuration failed")
-	}
-	return config, nil
+	return v.(*streamingpb.ReplicateConfigurationMeta), nil
 }
 
 func BuildReplicatePChannelMetaKey(meta *streamingpb.ReplicatePChannelMeta) string {

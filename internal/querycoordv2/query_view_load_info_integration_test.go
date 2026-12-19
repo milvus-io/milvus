@@ -14,6 +14,7 @@ import (
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metacache/metacachetest"
+	"github.com/milvus-io/milvus/internal/metastore/kv/generic"
 	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	coordMocks "github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
@@ -53,7 +54,7 @@ func TestQueryViewLoadInfoInitializationAndRecovery(t *testing.T) {
 		CollectionID: 1, Version: 9,
 		PartitionIds: []int64{10}, RequiredFields: []*viewpb.LoadFieldConfig{{FieldId: 100, IndexIds: []int64{200}}},
 	}
-	require.NoError(t, queryview.NewCollectionLoadInfoCatalog(storage).Save(ctx, snapshot))
+	require.NoError(t, queryview.NewCollectionLoadInfoCatalog(generic.NewCatalog(storage, "")).Save(ctx, snapshot))
 	indexes := []*indexpb.IndexInfo{{FieldID: 100, IndexID: 200}, {FieldID: 101, IndexID: 201}}
 	patch := mockey.Mock((*loadInfoIndexSourceForTest).QueryViewCollectionIndexInfos).To(func(_ *loadInfoIndexSourceForTest, id int64, ids ...int64) []*indexpb.IndexInfo {
 		require.EqualValues(t, 1, id)
@@ -63,13 +64,13 @@ func TestQueryViewLoadInfoInitializationAndRecovery(t *testing.T) {
 	defer patch.UnPatch()
 
 	for _, withIndexSource := range []bool{true, false} {
-		s := &Server{ctx: ctx, kv: storage, nodeMgr: session.NewNodeManager(), metaView: metacachetest.NewMetaStore()}
+		s := &Server{ctx: ctx, kv: storage, catalog: generic.NewCatalog(storage, ""), nodeMgr: session.NewNodeManager(), metaView: metacachetest.NewMetaStore()}
 		if withIndexSource {
 			s.mixCoord = &loadInfoIndexSourceForTest{}
 		}
 		require.NoError(t, s.initMeta())
 		// QueryView runtime owns load recovery; initMeta only restores resource groups.
-		deps := newDefaultQViewsRuntimeDependencies(storage, queryview.NewQueryViewCatalog(storage, "coord"), client, nil, s.mixCoord)
+		deps := newDefaultQViewsRuntimeDependencies(queryview.NewCollectionLoadInfoCatalog(generic.NewCatalog(storage, "")), queryview.NewQueryViewCatalog(generic.NewCatalog(storage, "")), client, nil, s.mixCoord)
 		require.Equal(t, []string{"p1", "p2"}, deps.pchannels)
 		t.Cleanup(func() {
 			deps.queryNodeManager.Close()

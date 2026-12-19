@@ -911,8 +911,8 @@ func TestAutoReleaseMemoryUsageUsesRawWeightedWorkerMemory(t *testing.T) {
 		t.Run("reading/"+failure, func(t *testing.T) {
 			cluster := session.NewMockCluster(t)
 			nodes := session.NewNodeManager()
-			catalog := metastoremocks.NewQueryCoordCatalog(t)
-			catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(nil).Maybe()
+			catalog := metastoremocks.NewGenericCatalog(t)
+			catalog.EXPECT().UpdateAtomic(mock.Anything, mock.Anything).Return(nil).Maybe()
 			manager := meta.NewMeta(catalog, nodes, metacache.NewMetaStore(nil))
 			const healthyRG = "healthy"
 			for id := int64(1); id <= 7; id++ {
@@ -974,8 +974,8 @@ func TestAutoReleaseMemoryUsageUsesRawWeightedWorkerMemory(t *testing.T) {
 func TestAutoReleaseMemoryUsageQueuedNodeGetsFullTimeout(t *testing.T) {
 	const nodeCount = maxConcurrentQueryNodeMetrics + 1
 	nodes := session.NewNodeManager()
-	catalog := metastoremocks.NewQueryCoordCatalog(t)
-	catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := metastoremocks.NewGenericCatalog(t)
+	catalog.EXPECT().UpdateAtomic(mock.Anything, mock.Anything).Return(nil).Maybe()
 	manager := meta.NewMeta(catalog, nodes, metacache.NewMetaStore(nil))
 	for id := int64(1); id <= nodeCount; id++ {
 		nodes.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: id}))

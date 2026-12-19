@@ -30,8 +30,7 @@ import (
 // stored as indexpb.FieldIndex at field-index/{collectionID}/{indexID},
 // unchanged from the typed catalog methods.
 var IndexType = RegisterModelType(ModelType{
-	Root:   "field-index",
-	Depth:  2,
+	Layout: "field-index/{}/{}",
 	GoType: reflect.TypeOf((*model.Index)(nil)),
 	Coordinate: func(v any) []string {
 		index := v.(*model.Index)
@@ -67,8 +66,7 @@ func DropIndex(collectionID, indexID int64) UpdateAction {
 // without writing: a segment index change and the segment manifest pointer
 // that publishes it must land together.
 var SegmentIndexType = RegisterModelType(ModelType{
-	Root:   "segment-index",
-	Depth:  4,
+	Layout: "segment-index/{}/{}/{}/{}",
 	GoType: reflect.TypeOf((*model.SegmentIndex)(nil)),
 	Coordinate: func(v any) []string {
 		segIdx := v.(*model.SegmentIndex)

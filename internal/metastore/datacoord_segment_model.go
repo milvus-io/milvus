@@ -42,8 +42,7 @@ import (
 // datacoord-meta/s/{collectionID}/{partitionID}/{segmentID}. A save writes
 // the record alone; AddSegment and AlterSegments write the binlogs too.
 var SegmentType = RegisterModelType(ModelType{
-	Root:   "datacoord-meta/s",
-	Depth:  3,
+	Layout: "datacoord-meta/s/{}/{}/{}",
 	GoType: reflect.TypeOf((*datapb.SegmentInfo)(nil)),
 	Coordinate: func(v any) []string {
 		s := v.(*datapb.SegmentInfo)
@@ -113,22 +112,22 @@ type binlogKind struct {
 
 // binlogKinds lists the binlog kinds in the order of SegmentInfo's fields.
 var binlogKinds = []*binlogKind{
-	newBinlogKind("datacoord-meta/binlog",
+	newBinlogKind("datacoord-meta/binlog/{}/{}/{}/{}",
 		func(b SegmentBinlog) any { v := InsertBinlog(b); return &v },
 		func(v any) SegmentBinlog { return SegmentBinlog(*v.(*InsertBinlog)) },
 		(*BinlogsIncrement).GetUpdateBinlogs, (*datapb.SegmentInfo).GetBinlogs,
 		func(s *datapb.SegmentInfo, b []*datapb.FieldBinlog) { s.Binlogs = b }),
-	newBinlogKind("datacoord-meta/deltalog",
+	newBinlogKind("datacoord-meta/deltalog/{}/{}/{}/{}",
 		func(b SegmentBinlog) any { v := DeltaBinlog(b); return &v },
 		func(v any) SegmentBinlog { return SegmentBinlog(*v.(*DeltaBinlog)) },
 		(*BinlogsIncrement).GetUpdateDeltalogs, (*datapb.SegmentInfo).GetDeltalogs,
 		func(s *datapb.SegmentInfo, b []*datapb.FieldBinlog) { s.Deltalogs = b }),
-	newBinlogKind("datacoord-meta/statslog",
+	newBinlogKind("datacoord-meta/statslog/{}/{}/{}/{}",
 		func(b SegmentBinlog) any { v := StatsBinlog(b); return &v },
 		func(v any) SegmentBinlog { return SegmentBinlog(*v.(*StatsBinlog)) },
 		(*BinlogsIncrement).GetUpdateStatslogs, (*datapb.SegmentInfo).GetStatslogs,
 		func(s *datapb.SegmentInfo, b []*datapb.FieldBinlog) { s.Statslogs = b }),
-	newBinlogKind("datacoord-meta/bm25log",
+	newBinlogKind("datacoord-meta/bm25log/{}/{}/{}/{}",
 		func(b SegmentBinlog) any { v := BM25Binlog(b); return &v },
 		func(v any) SegmentBinlog { return SegmentBinlog(*v.(*BM25Binlog)) },
 		(*BinlogsIncrement).GetUpdateBm25Statslogs, (*datapb.SegmentInfo).GetBm25Statslogs,
@@ -144,18 +143,17 @@ var (
 	BM25BinlogType   = binlogKinds[3].t
 )
 
-func newBinlogKind(root string, wrap func(SegmentBinlog) any, unwrap func(any) SegmentBinlog,
+func newBinlogKind(layout string, wrap func(SegmentBinlog) any, unwrap func(any) SegmentBinlog,
 	of func(*BinlogsIncrement) []*datapb.FieldBinlog,
 	get func(*datapb.SegmentInfo) []*datapb.FieldBinlog,
 	set func(*datapb.SegmentInfo, []*datapb.FieldBinlog),
 ) *binlogKind {
-	return &binlogKind{t: registerBinlogType(root, wrap, unwrap), wrap: wrap, unwrap: unwrap, of: of, get: get, set: set}
+	return &binlogKind{t: registerBinlogType(layout, wrap, unwrap), wrap: wrap, unwrap: unwrap, of: of, get: get, set: set}
 }
 
-func registerBinlogType(root string, wrap func(SegmentBinlog) any, unwrap func(any) SegmentBinlog) *ModelType {
+func registerBinlogType(layout string, wrap func(SegmentBinlog) any, unwrap func(any) SegmentBinlog) *ModelType {
 	return RegisterModelType(ModelType{
-		Root:   root,
-		Depth:  4,
+		Layout: layout,
 		GoType: reflect.TypeOf(wrap(SegmentBinlog{})),
 		Coordinate: func(v any) []string {
 			b := unwrap(v)

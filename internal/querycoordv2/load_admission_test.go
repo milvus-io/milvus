@@ -56,8 +56,8 @@ type admissionFixture struct {
 func newAdmissionFixture(t *testing.T) *admissionFixture {
 	t.Helper()
 	paramtable.Init()
-	catalog := mocks.NewQueryCoordCatalog(t)
-	catalog.On("SaveResourceGroup", mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	catalog.On("UpdateAtomic", mock.Anything, mock.Anything).Return(nil).Maybe()
 
 	nodeMgr := session.NewNodeManager()
 	m := &meta.Meta{

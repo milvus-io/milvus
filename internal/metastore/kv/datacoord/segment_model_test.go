@@ -141,7 +141,7 @@ func TestSegmentModelTypes_CorruptBinlogKey(t *testing.T) {
 	catalog := NewCatalog(kv, "")
 	value, err := proto.Marshal(fieldBinlogs(100, 11)[0])
 	require.NoError(t, err)
-	require.NoError(t, kv.Save(ctx, metastore.InsertBinlogType.Root+"/2/1/x/100", string(value)))
+	require.NoError(t, kv.Save(ctx, metastore.InsertBinlogType.Root()+"/2/1/x/100", string(value)))
 	_, err = metastore.ListSegments(ctx, catalog, 2, "")
 	assert.ErrorIs(t, err, merr.ErrDataIntegrity)
 }

@@ -187,13 +187,6 @@ func TestCatalogListCollectionsForRecoveryReturnsLegacyMigrationError(t *testing
 	assert.Nil(t, got)
 }
 
-func TestCatalogListCollectionsForRecoveryRequiresPrefixWalker(t *testing.T) {
-	catalog := NewCatalog(mocks.NewTxnKV(t)).(*Catalog)
-
-	_, err := catalog.ListCollectionsForRecovery(context.Background(), []int64{util.DefaultDBID}, 0)
-	assert.ErrorIs(t, err, merr.ErrServiceUnimplemented)
-}
-
 func TestCatalogListCollectionsForRecoveryRejectsCorruptTargetMetadata(t *testing.T) {
 	records := map[string][]byte{
 		CollectionInfoMetaPrefix + "/1/100": []byte("corrupt-collection-metadata"),

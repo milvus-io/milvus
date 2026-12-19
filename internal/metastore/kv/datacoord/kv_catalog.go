@@ -17,24 +17,15 @@
 package datacoord
 
 import (
+	"github.com/milvus-io/milvus/internal/metastore/kv/generic"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-// Catalog is the DataCoord catalog over a meta KV: the generic catalog of
-// the registered model types (model.go). metaRootpath is the KV's root, which
-// keys read back from it carry.
-type Catalog struct {
-	MetaKv kv.MetaKv
+// Catalog is the DataCoord catalog: the generic catalog engine.
+type Catalog = generic.Catalog
 
-	paginationSize int
-	metaRootpath   string
-}
-
+// NewCatalog returns the DataCoord catalog over MetaKv, whose root path is
+// metaRootpath.
 func NewCatalog(MetaKv kv.MetaKv, metaRootpath string) *Catalog {
-	return &Catalog{
-		MetaKv:         MetaKv,
-		paginationSize: paramtable.Get().MetaStoreCfg.PaginationSize.GetAsInt(),
-		metaRootpath:   metaRootpath,
-	}
+	return generic.NewCatalog(MetaKv, metaRootpath)
 }

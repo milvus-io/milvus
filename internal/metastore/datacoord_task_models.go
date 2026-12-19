@@ -35,17 +35,17 @@ import (
 
 // Import (v2 and v3) and reshard.
 var (
-	ImportJobType = registerProtoType("datacoord-meta/import-job", 1,
+	ImportJobType = registerProtoType("datacoord-meta/import-job/{}",
 		func(v *datapb.ImportJob) []string { return []string{id(v.GetJobID())} })
-	PreImportTaskType = registerProtoType("datacoord-meta/preimport-task", 1,
+	PreImportTaskType = registerProtoType("datacoord-meta/preimport-task/{}",
 		func(v *datapb.PreImportTask) []string { return []string{id(v.GetTaskID())} })
-	ImportTaskType = registerProtoType("datacoord-meta/import-task", 1,
+	ImportTaskType = registerProtoType("datacoord-meta/import-task/{}",
 		func(v *datapb.ImportTaskV2) []string { return []string{id(v.GetTaskID())} })
-	ReshardTaskType = registerProtoType("datacoord-meta/reshard-task", 1,
+	ReshardTaskType = registerProtoType("datacoord-meta/reshard-task/{}",
 		func(v *datapb.ReshardTask) []string { return []string{id(v.GetTaskId())} })
-	ImportTaskV3Type = registerProtoType("datacoord-meta/import-task-v3", 1,
+	ImportTaskV3Type = registerProtoType("datacoord-meta/import-task-v3/{}",
 		func(v *datapb.ImportTaskV3) []string { return []string{id(v.GetTaskId())} })
-	PreImportTaskV3Type = registerProtoType("datacoord-meta/preimport-v3-task", 1,
+	PreImportTaskV3Type = registerProtoType("datacoord-meta/preimport-v3-task/{}",
 		func(v *datapb.PreImportTaskV3) []string { return []string{id(v.GetTaskId())} })
 )
 
@@ -79,9 +79,9 @@ func DropPreImportTaskV3(taskID int64) UpdateAction {
 
 // Copy segment.
 var (
-	CopySegmentJobType = registerProtoType("datacoord-meta/copy-segment-job", 1,
+	CopySegmentJobType = registerProtoType("datacoord-meta/copy-segment-job/{}",
 		func(v *datapb.CopySegmentJob) []string { return []string{id(v.GetJobId())} })
-	CopySegmentTaskType = registerProtoType("datacoord-meta/copy-segment-task", 1,
+	CopySegmentTaskType = registerProtoType("datacoord-meta/copy-segment-task/{}",
 		func(v *datapb.CopySegmentTask) []string { return []string{id(v.GetTaskId())} })
 )
 
@@ -100,11 +100,11 @@ func DropCopySegmentTask(taskID int64) UpdateAction {
 // Compaction. A compaction task sits at {type}/{triggerID}/{planID}, the
 // type being the enum name.
 var (
-	CompactionTaskType = registerProtoType("datacoord-meta/compaction-task", 3,
+	CompactionTaskType = registerProtoType("datacoord-meta/compaction-task/{}/{}/{}",
 		func(v *datapb.CompactionTask) []string {
 			return []string{v.GetType().String(), id(v.GetTriggerID()), id(v.GetPlanID())}
 		})
-	CompactionTargetType = registerProtoType("datacoord-meta/compaction-target", 1,
+	CompactionTargetType = registerProtoType("datacoord-meta/compaction-target/{}",
 		func(v *datapb.CompactionTarget) []string { return []string{id(v.GetTargetID())} })
 )
 
@@ -120,18 +120,8 @@ func DropCompactionTarget(targetID int64) UpdateAction {
 	return drop(&datapb.CompactionTarget{TargetID: targetID})
 }
 
-// GetCompactionTarget loads the compaction target targetID. A missing
-// target is merr.ErrIoKeyNotFound.
-func GetCompactionTarget(ctx context.Context, c GenericCatalog, targetID int64) (*datapb.CompactionTarget, error) {
-	v, _, err := c.Get(ctx, CompactionTargetType, []string{id(targetID)})
-	if err != nil {
-		return nil, err
-	}
-	return v.(*datapb.CompactionTarget), nil
-}
-
 // Stats tasks.
-var StatsTaskType = registerProtoType("datacoord-meta/stats-task", 1,
+var StatsTaskType = registerProtoType("datacoord-meta/stats-task/{}",
 	func(v *indexpb.StatsTask) []string { return []string{id(v.GetTaskID())} })
 
 func SaveStatsTask(task *indexpb.StatsTask) UpdateAction { return save(task) }
@@ -142,9 +132,9 @@ func DropStatsTask(taskID int64) UpdateAction { return drop(&indexpb.StatsTask{T
 // compose task writes before the job write in one Update, so the job lands
 // last on the chunked fallback.
 var (
-	RefreshJobType = registerProtoType("datacoord-meta/external-collection-refresh-job", 1,
+	RefreshJobType = registerProtoType("datacoord-meta/external-collection-refresh-job/{}",
 		func(v *datapb.ExternalCollectionRefreshJob) []string { return []string{id(v.GetJobId())} })
-	RefreshTaskType = registerProtoType("datacoord-meta/external-collection-refresh-task", 1,
+	RefreshTaskType = registerProtoType("datacoord-meta/external-collection-refresh-task/{}",
 		func(v *datapb.ExternalCollectionRefreshTask) []string { return []string{id(v.GetTaskId())} })
 )
 
@@ -162,9 +152,9 @@ func DropRefreshTask(taskID int64) UpdateAction {
 
 // Snapshots, at {collectionID}/{snapshotID}, and export snapshot jobs.
 var (
-	SnapshotType = registerProtoType("datacoord-meta/snapshot", 2,
+	SnapshotType = registerProtoType("datacoord-meta/snapshot/{}/{}",
 		func(v *datapb.SnapshotInfo) []string { return []string{id(v.GetCollectionId()), id(v.GetId())} })
-	ExportSnapshotJobType = registerProtoType("datacoord-meta/export-snapshot-job", 1,
+	ExportSnapshotJobType = registerProtoType("datacoord-meta/export-snapshot-job/{}",
 		func(v *datapb.ExportSnapshotJob) []string { return []string{id(v.GetJobId())} })
 )
 
@@ -191,8 +181,7 @@ type ExportSnapshotTask struct {
 // stored at datacoord-meta/export-snapshot-task/{jobID}/{taskID}. A record
 // whose task ID disagrees with its key fails to load.
 var ExportSnapshotTaskType = RegisterModelType(ModelType{
-	Root:   "datacoord-meta/export-snapshot-task",
-	Depth:  2,
+	Layout: "datacoord-meta/export-snapshot-task/{}/{}",
 	GoType: reflect.TypeOf((*ExportSnapshotTask)(nil)),
 	Coordinate: func(v any) []string {
 		t := v.(*ExportSnapshotTask)

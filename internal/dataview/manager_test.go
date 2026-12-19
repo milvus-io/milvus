@@ -169,7 +169,7 @@ func (c *fakeDataViewCatalog) Get(context.Context, *metastore.ModelType, []strin
 // List lists the DataViews.
 func (c *fakeDataViewCatalog) List(ctx context.Context, t *metastore.ModelType, _ []string, _ metastore.ListOptions) (metastore.ListResult, error) {
 	if t != metastore.DataViewType {
-		return metastore.ListResult{}, errors.Newf("fake DataView catalog cannot list %s", t.Root)
+		return metastore.ListResult{}, errors.Newf("fake DataView catalog cannot list %s", t.Root())
 	}
 	views, err := c.ListAllDataViews(ctx)
 	if err != nil {

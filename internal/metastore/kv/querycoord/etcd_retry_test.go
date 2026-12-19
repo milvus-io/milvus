@@ -31,6 +31,8 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
+	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/generic"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -67,8 +69,9 @@ func newResourceGroupTxnClient(t *testing.T, service *resourceGroupTxnServer) *c
 	return cli
 }
 
-// Exercise the actual catalog and etcdKV layers: mocking SaveResourceGroup to
-// return an etcd sentinel misses errors that get stringified below the catalog.
+// Exercise the actual catalog engine and etcdKV layers: mocking the resource
+// group save to return an etcd sentinel misses errors that get stringified
+// below the catalog.
 func TestCatalogSaveResourceGroupRetriesEtcdErrors(t *testing.T) {
 	paramtable.Init()
 	for _, tc := range []struct {
@@ -97,13 +100,13 @@ func TestCatalogSaveResourceGroupRetriesEtcdErrors(t *testing.T) {
 					}, nil
 				},
 			})
-			catalog := NewCatalog(etcdkv.NewEtcdKV(cli, "test"))
+			catalog := generic.NewCatalog(etcdkv.NewEtcdKV(cli, "test"), "test")
 			rg := &querypb.ResourceGroup{Name: "rg", Nodes: []int64{101}}
 			var firstErr error
 			var attempts int
 			err := retry.Do(ctx, func() error {
 				attempts++
-				err := catalog.SaveResourceGroup(ctx, rg)
+				err := catalog.Update(ctx, metastore.SaveResourceGroup(rg))
 				if attempts == 1 {
 					firstErr = err
 				}
@@ -139,8 +142,8 @@ func TestCatalogSaveResourceGroupPreservesRequestDeadline(t *testing.T) {
 			return nil, ctx.Err()
 		},
 	})
-	catalog := NewCatalog(etcdkv.NewEtcdKV(cli, "test", etcdkv.WithRequestTimeout(100*time.Millisecond)))
-	err := catalog.SaveResourceGroup(ctx, &querypb.ResourceGroup{Name: "rg"})
+	catalog := generic.NewCatalog(etcdkv.NewEtcdKV(cli, "test", etcdkv.WithRequestTimeout(100*time.Millisecond)), "test")
+	err := catalog.Update(ctx, metastore.SaveResourceGroup(&querypb.ResourceGroup{Name: "rg"}))
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Equal(t, merr.Code(merr.ErrIoFailed), merr.Code(err))
 	require.NoError(t, ctx.Err(), "only the individual etcd request expired")

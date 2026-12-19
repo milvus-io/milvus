@@ -56,10 +56,7 @@ func (kc *Catalog) ListCollectionsForRecovery(
 	dbIDs []int64,
 	ts typeutil.Timestamp,
 ) (map[int64][]*model.Collection, error) {
-	walker, ok := kc.Txn.(kv.MetaKv)
-	if !ok {
-		return nil, merr.Wrapf(merr.ErrServiceUnimplemented, "metadata store does not support paginated collection recovery scans")
-	}
+	walker := kc.Txn
 
 	start := time.Now()
 	collectionsByDB := make(map[int64][]*model.Collection, len(dbIDs))

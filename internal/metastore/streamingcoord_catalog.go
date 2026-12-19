@@ -17,25 +17,12 @@ type CChannelReader interface {
 type StreamingCoordCataLog interface {
 	CChannelReader
 
-	// SaveCChannel save the control channel to metastore.
-	// Only return error if the ctx is canceled, otherwise it will retry until success.
-	SaveCChannel(ctx context.Context, info *streamingpb.CChannelMeta) error
-
 	// GetVersion get the streaming version from metastore.
 	GetVersion(ctx context.Context) (*streamingpb.StreamingVersion, error)
 
 	// SaveVersion save the streaming version to metastore.
 	// Only return error if the ctx is canceled, otherwise it will retry until success.
 	SaveVersion(ctx context.Context, version *streamingpb.StreamingVersion) error
-
-	// physical channel watch related
-
-	// ListPChannel list all pchannels on milvus.
-	ListPChannel(ctx context.Context) ([]*streamingpb.PChannelMeta, error)
-
-	// SavePChannel save a pchannel info to metastore.
-	// Only return error if the ctx is canceled, otherwise it will retry until success.
-	SavePChannels(ctx context.Context, info []*streamingpb.PChannelMeta) error
 
 	// ListBroadcastTask list all broadcast tasks.
 	// Used to recovery the broadcast tasks.

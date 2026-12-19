@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package datacoord
+package generic
 
 import (
 	"context"
@@ -31,9 +31,9 @@ import (
 )
 
 // This file implements Watch of metastore.GenericCatalog over the catalog's
-// MetaKv; Get and List live in model.go, Update in update.go. The MetaKv stands in for the
-// catalog server until it exists: its root path is the cluster namespace, so
-// every key here is relative.
+// MetaKv; Get and List live in model.go, Update in update.go. The MetaKv
+// stands in for the catalog server until it exists: its root path is the
+// cluster namespace, so every key the catalog builds is relative to it.
 //
 // Snapshot pages and watches need backend support that kv.MetaKv does not
 // declare. The etcd MetaKv provides them through the optional interfaces
@@ -67,8 +67,6 @@ type prefixWatcher interface {
 	WatchWithPrefixFromRevision(ctx context.Context, prefix string, revision int64) clientv3.WatchChan
 }
 
-var _ metastore.GenericCatalog = (*Catalog)(nil)
-
 // rootPrefix returns the prefix MetaKv puts before every key under root, ""
 // for no root. Like util.GetPath and the etcd KV's trimRootPath, it only
 // tolerates a trailing "/", so a configured root such as "by-dev/meta/"
@@ -88,7 +86,7 @@ func (kc *Catalog) Watch(ctx context.Context, t *metastore.ModelType, coordinate
 	if err := checkType(t); err != nil {
 		return err
 	}
-	keyPrefix, err := prefixKey(t, coordinate, "watch")
+	keyPrefix, err := t.PrefixKey(coordinate)
 	if err != nil {
 		return err
 	}
@@ -157,26 +155,34 @@ func consumeWatch(ctx context.Context, wch clientv3.WatchChan, records watchedRe
 
 // groupByRevision decodes one etcd watch response into one batch per
 // revision. All events of one etcd txn share a revision, so an atomic Update
-// becomes one batch.
+// becomes one batch. An event on a key of another kind under the watched
+// prefix is skipped; a revision with no event of the type has no batch.
 func groupByRevision(events []*clientv3.Event, records watchedRecords) ([]metastore.EventBatch, error) {
 	var batches []metastore.EventBatch
 	for _, ev := range events {
-		rev := metastore.Revision(ev.Kv.ModRevision)
-		if len(batches) == 0 || batches[len(batches)-1].Revision != rev {
-			batches = append(batches, metastore.EventBatch{Revision: rev})
+		key, ok := strings.CutPrefix(string(ev.Kv.Key), records.prefix)
+		if !ok {
+			return nil, merr.WrapErrServiceInternalMsg("catalog watch under root %q got key %q outside it",
+				records.root, ev.Kv.Key)
 		}
-		key := strings.TrimPrefix(string(ev.Kv.Key), records.prefix)
-		coord, err := recordCoordinateOfKey(records.root, records.t, key)
-		if err != nil {
-			return nil, err
+		coord, match := records.t.MatchKey(key)
+		switch match {
+		case metastore.KeyOther:
+			continue
+		case metastore.KeyMalformed:
+			return nil, malformedKey(records.root, records.t, key)
 		}
 		event := metastore.Event{Type: metastore.EventDelete, Coordinate: coord}
 		if ev.Type != mvccpb.DELETE {
-			v, err := decodeRecord(records.root, records.t, key, ev.Kv.Value)
+			v, err := decodeRecord(records.root, records.t, key, coord, ev.Kv.Value)
 			if err != nil {
 				return nil, err
 			}
 			event.Type, event.Value = metastore.EventPut, v
+		}
+		rev := metastore.Revision(ev.Kv.ModRevision)
+		if len(batches) == 0 || batches[len(batches)-1].Revision != rev {
+			batches = append(batches, metastore.EventBatch{Revision: rev})
 		}
 		last := &batches[len(batches)-1]
 		last.Events = append(last.Events, event)

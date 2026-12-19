@@ -25,12 +25,14 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/google/uuid"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
+	"github.com/milvus-io/milvus/internal/metastore/kv/generic"
 	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	metastoremocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	qnmanager "github.com/milvus-io/milvus/internal/querynodev2/client/manager"
@@ -327,7 +329,7 @@ func TestPrefetchedQueryViewCatalogServesEarlyListingOnce(t *testing.T) {
 	ctx := context.Background()
 	view := testPersistedQueryView(100, qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"})
 	underlying := &countingQueryViewCatalog{views: []*viewpb.QueryViewOfShard{view}}
-	catalog := newPrefetchedQueryViewCatalog(ctx, underlying)
+	catalog := newPrefetchedQueryViewCatalog(ctx, underlying, nil)
 
 	views, err := catalog.ListQueryViews(ctx)
 	require.NoError(t, err)
@@ -342,8 +344,8 @@ func TestPrefetchedQueryViewCatalogDiscardsListingAfterWrite(t *testing.T) {
 	ctx := context.Background()
 	old := testPersistedQueryView(100, qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"})
 	underlying := &countingQueryViewCatalog{views: []*viewpb.QueryViewOfShard{old}}
-	catalog := newPrefetchedQueryViewCatalog(ctx, underlying)
-	<-catalog.prefetch.Inner()
+	catalog := newPrefetchedQueryViewCatalog(ctx, underlying, nil)
+	<-catalog.prefetch.queryViews.Inner()
 
 	written := testPersistedQueryView(101, qviews.ShardID{ReplicaID: 2, VChannel: "by-dev-rootcoord-dml_0_101v0"})
 	require.NoError(t, catalog.SaveQueryViews(ctx, []*viewpb.QueryViewOfShard{written}))
@@ -357,7 +359,7 @@ func TestPrefetchedQueryViewCatalogRereadsAfterFailedListing(t *testing.T) {
 	ctx := context.Background()
 	view := testPersistedQueryView(100, qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"})
 	underlying := &countingQueryViewCatalog{views: []*viewpb.QueryViewOfShard{view}, fail: merr.WrapErrServiceUnavailableMsg("etcd unavailable")}
-	catalog := newPrefetchedQueryViewCatalog(ctx, underlying)
+	catalog := newPrefetchedQueryViewCatalog(ctx, underlying, nil)
 
 	views, err := catalog.ListQueryViews(ctx)
 	require.NoError(t, err)
@@ -366,8 +368,8 @@ func TestPrefetchedQueryViewCatalogRereadsAfterFailedListing(t *testing.T) {
 
 	// While the store keeps failing, the error is the one of the new listing.
 	broken := &countingQueryViewCatalog{fail: merr.WrapErrServiceUnavailableMsg("first attempt")}
-	failing := newPrefetchedQueryViewCatalog(ctx, broken)
-	<-failing.prefetch.Inner()
+	failing := newPrefetchedQueryViewCatalog(ctx, broken, nil)
+	<-failing.prefetch.queryViews.Inner()
 	broken.mu.Lock()
 	broken.fail = merr.WrapErrServiceUnavailableMsg("second attempt")
 	broken.mu.Unlock()
@@ -393,10 +395,13 @@ func TestPrefetchedQueryViewsRecoverSameRegistry(t *testing.T) {
 	provider := newRuntimeDataViewProvider(t)
 	recover := func(prefetch bool) *coordview.ShardViewRegistry {
 		// Recovery may persist, so each registry recovers from its own copy.
-		catalog := queryview.NewQueryViewCatalog(etcdkv.NewEtcdKV(client, "prefetched-query-views-"+uuid.New().String()), "coord")
-		require.NoError(t, catalog.SaveQueryViews(ctx, views))
+		catalog := queryview.NewQueryViewCatalog(generic.NewCatalog(etcdkv.NewEtcdKV(client, "prefetched-query-views-"+uuid.New().String()), ""))
+		// One save is one txn, as the flush scheduler issues them.
+		for _, batch := range lo.Chunk(views, 32) {
+			require.NoError(t, catalog.SaveQueryViews(ctx, batch))
+		}
 		if prefetch {
-			catalog = newPrefetchedQueryViewCatalog(ctx, catalog)
+			catalog = newPrefetchedQueryViewCatalog(ctx, catalog, nil)
 		}
 		reliableSyncer := syncer.NewReliableSyncer(&fakeRuntimeViewSyncClient{}, nil, nil)
 		registry, err := coordview.RecoverShardViewRegistryWithDataViews(ctx, catalog, reliableSyncer, provider)

@@ -38,7 +38,7 @@ func TestRecoverMigratedPChannel(t *testing.T) {
 		Channel:   &streamingpb.PChannelInfo{Name: "p", Term: 3},
 		Histories: []*streamingpb.PChannelAssignmentLog{{Term: 8}},
 	}
-	require.NoError(t, streamingcoord.NewCataLog(store).SavePChannels(ctx, []*streamingpb.PChannelMeta{legacy}))
+	require.NoError(t, streamingcoord.SaveLegacyPChannels(ctx, store, []*streamingpb.PChannelMeta{legacy}))
 	catalog := streamingcoord.NewReplicaTopologyCatalog(store)
 	require.NoError(t, catalog.MigrateLegacyPChannels(ctx))
 	c, err := Recover(ctx, catalog, func(context.Context) (uint64, error) { return 1, nil })
