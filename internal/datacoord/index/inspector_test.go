@@ -26,6 +26,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -1019,7 +1020,7 @@ func TestIndexInspector_FunctionOutputSchemaVersionGate(t *testing.T) {
 				{FieldID: 105, Name: "evo_tag", DataType: schemapb.DataType_VarChar, Nullable: true},
 			},
 			Functions: []*schemapb.FunctionSchema{
-				{Name: "bm25_fn", OutputFieldIds: []int64{102}},
+				{Name: "bm25_fn", Type: schemapb.FunctionType_BM25, OutputFieldIds: []int64{102}},
 			},
 		},
 	}
@@ -1103,7 +1104,7 @@ func TestIndexInspector_FunctionOutputSchemaVersionGate(t *testing.T) {
 			}
 			if tc.storageVersion == storage.StorageV2 {
 				segment.Binlogs = []*datapb.FieldBinlog{
-					{FieldID: 0, ChildFields: []int64{100, 101, 102}},
+					{FieldID: 0, ChildFields: []int64{100, 101}, Binlogs: []*datapb.Binlog{{LogID: 1000, EntriesNum: 6000}}},
 				}
 			} else {
 				// Recovered V3 segments keep their data in the manifest, not Binlogs.
@@ -1127,6 +1128,79 @@ func TestIndexInspector_FunctionOutputSchemaVersionGate(t *testing.T) {
 			assert.Contains(t, segIndexes, UniqueID(15))
 			assert.Contains(t, segIndexes, UniqueID(16))
 			assert.NotContains(t, segIndexes, UniqueID(9))
+		})
+	}
+
+	for offset, tc := range []struct {
+		name           string
+		storageVersion int64
+		binlogs        []*datapb.FieldBinlog
+		wantBuild      bool
+	}{
+		{
+			name:           "StorageV2 materialized BM25 output in column group",
+			storageVersion: storage.StorageV2,
+			binlogs: []*datapb.FieldBinlog{
+				{FieldID: 0, ChildFields: []int64{100, 101, 102}, Binlogs: []*datapb.Binlog{{LogID: 1000, EntriesNum: 6000}}},
+			},
+			wantBuild: true,
+		},
+		{
+			name:           "StorageV2 materialized BM25 output as field binlog",
+			storageVersion: storage.StorageV2,
+			binlogs: []*datapb.FieldBinlog{
+				{FieldID: 102, Binlogs: []*datapb.Binlog{{LogID: 1000, EntriesNum: 6000}}},
+			},
+			wantBuild: true,
+		},
+		{
+			name:           "StorageV2 BM25 column group without files",
+			storageVersion: storage.StorageV2,
+			binlogs: []*datapb.FieldBinlog{
+				{FieldID: 0, ChildFields: []int64{100, 101, 102}},
+			},
+		},
+		{
+			name:           "StorageV3 binlogs do not establish BM25 output",
+			storageVersion: storage.StorageV3,
+			binlogs: []*datapb.FieldBinlog{
+				{FieldID: 0, ChildFields: []int64{100, 101, 102}, Binlogs: []*datapb.Binlog{{LogID: 1000, EntriesNum: 6000}}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			collInfo.Schema.Version = 2
+			defer func() { collInfo.Schema.Version = 0 }()
+			im.Indexes[collID] = map[UniqueID]*model.Index{
+				17: {CollectionID: collID, FieldID: 102, IndexID: 17, IndexName: "bm25_idx"},
+			}
+			segment := &meta.SegmentInfo{
+				SegmentInfo: &datapb.SegmentInfo{
+					ID:             40 + int64(offset),
+					CollectionID:   collID,
+					NumOfRows:      6000,
+					State:          commonpb.SegmentState_Flushed,
+					IsSorted:       true,
+					StorageVersion: tc.storageVersion,
+					SchemaVersion:  0,
+					Binlogs:        tc.binlogs,
+				},
+			}
+			m.Segments.SetSegment(segment.GetID(), segment)
+
+			if tc.wantBuild {
+				alloc.EXPECT().AllocID(mock.Anything).Return(12400+int64(offset), nil).Once()
+				catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil).Once()
+				scheduler.EXPECT().Enqueue(mock.Anything).Return().Once()
+			}
+
+			require.NoError(t, inspector.createIndexesForSegment(ctx, segment))
+			segIndexes := im.GetSegmentIndexTasks(collID, segment.GetID())
+			if tc.wantBuild {
+				assert.Contains(t, segIndexes, UniqueID(17))
+			} else {
+				assert.NotContains(t, segIndexes, UniqueID(17))
+			}
 		})
 	}
 
