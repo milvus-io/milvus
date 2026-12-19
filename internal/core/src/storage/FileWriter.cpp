@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -36,6 +37,7 @@
 #include "folly/coro/WithCancellation.h"
 #include "storage/AsyncFileIO.h"
 #include "storage/FileWriter.h"
+#include "storage/LoadScheduling.h"
 
 namespace milvus::storage {
 namespace {
@@ -581,6 +583,52 @@ PositionedFileWriter::PositionedFileWriter(
     io::Priority priority,
     std::optional<FileWriter::WriteMode> mode,
     std::optional<LoadOrder> order)
+    : PositionedFileWriter(DeferredOpen{},
+                           std::move(filename),
+                           file_size,
+                           priority,
+                           mode,
+                           order) {
+    const int fd = ::open(filename_.c_str(), OpenFlags(), S_IRUSR | S_IWUSR);
+    SetDescriptor(fd < 0 ? -errno : fd);
+}
+
+folly::coro::Task<std::unique_ptr<PositionedFileWriter>>
+PositionedFileWriter::OpenAsync(std::string filename,
+                                size_t file_size,
+                                io::Priority priority,
+                                std::optional<FileWriter::WriteMode> mode,
+                                std::optional<LoadOrder> order) {
+    auto writer = std::unique_ptr<PositionedFileWriter>(
+        new PositionedFileWriter(DeferredOpen{},
+                                 std::move(filename),
+                                 file_size,
+                                 priority,
+                                 mode,
+                                 order));
+    auto& io = AsyncFileIO::GetInstance(writer->async_backend_);
+    const auto load_order =
+        writer->ResolveOrder(co_await folly::coro::co_current_executor);
+    const int result = co_await io.Open(
+        writer->filename_.c_str(), writer->OpenFlags(), load_order);
+    if (result == -ECANCELED &&
+        (co_await folly::coro::co_current_cancellation_token)
+            .isCancellationRequested()) {
+        ThrowInfo(ErrorCode::FollyCancel,
+                  "File open cancelled: {}",
+                  writer->filename_);
+    }
+    writer->SetDescriptor(result);
+    co_return writer;
+}
+
+PositionedFileWriter::PositionedFileWriter(
+    DeferredOpen,
+    std::string filename,
+    size_t file_size,
+    io::Priority priority,
+    std::optional<FileWriter::WriteMode> mode,
+    std::optional<LoadOrder> order)
     : filename_(std::move(filename)),
       file_size_(file_size),
       mode_(mode.value_or(priority == io::Priority::HIGH
@@ -595,6 +643,20 @@ PositionedFileWriter::PositionedFileWriter(
         file_size_ <= static_cast<size_t>(std::numeric_limits<off_t>::max()),
         "Positioned file size exceeds off_t range: {}",
         file_size_);
+}
+
+LoadOrder
+PositionedFileWriter::ResolveOrder(const folly::Executor* executor) const {
+    if (order_)
+        return *order_;
+    return GetLoadOrder(executor,
+                        nullptr,
+                        priority_ == io::Priority::HIGH ? proto::common::HIGH
+                                                        : proto::common::LOW);
+}
+
+int
+PositionedFileWriter::OpenFlags() const {
     auto open_flags = O_CREAT | O_RDWR | O_TRUNC;
     if (use_direct_io_) {
 #ifndef __APPLE__
@@ -602,14 +664,18 @@ PositionedFileWriter::PositionedFileWriter(
 #endif
     }
 
-    fd_ = open(filename_.c_str(), open_flags, S_IRUSR | S_IWUSR);
-    if (fd_ == -1) {
+    return open_flags;
+}
+
+void
+PositionedFileWriter::SetDescriptor(int result) {
+    if (result < 0) {
         ThrowInfo(ErrorCode::FileCreateFailed,
                   "Failed to open file: {}, error: {}",
                   filename_,
-                  strerror(errno));
+                  strerror(-result));
     }
-
+    fd_ = result;
 #ifdef __APPLE__
     if (use_direct_io_) {
         auto ret = fcntl(fd_, F_NOCACHE, 1);
@@ -770,42 +836,95 @@ PositionedFileWriter::SetFdatasyncOnFinish() {
     fdatasync_on_finish_ = true;
 }
 
-size_t
-PositionedFileWriter::Finish() {
+void
+PositionedFileWriter::BeginFinish(bool fully_written) {
     AssertInfo(!finished_, "Finish() has already been called");
     finished_ = true;
 
-    if (fd_ != -1 && ftruncate(fd_, file_size_) != 0) {
+    // Index entries may leave holes. Complete chunk plans need truncation
+    // only when a direct write padded the tail beyond the logical size.
+    if ((!fully_written ||
+         (use_direct_io_ && (file_size_ & FileWriter::ALIGNMENT_MASK))) &&
+        ftruncate(fd_, file_size_) != 0) {
+        const auto error = errno;
         Cleanup();
         ThrowInfo(ErrorCode::FileWriteFailed,
                   "Failed to truncate file: {}, error: {}",
                   filename_,
-                  strerror(errno));
+                  strerror(error));
     }
-    if (fd_ != -1 && fdatasync_on_finish_ && !use_direct_io_) {
-        const ScopedWritebackPriority writeback_priority(priority_, true);
+    // Keep optional writeback on the local worker, including LOW's
+    // thread-scoped IDLE priority. Never suspend inside the guard.
+    if (!fdatasync_on_finish_ || use_direct_io_) {
+        return;
+    }
+    const ScopedWritebackPriority writeback_priority(priority_, true);
 #ifdef __APPLE__
-        const auto result = fsync(fd_);
+    const auto result = fsync(fd_);
 #else
-        const auto result = fdatasync(fd_);
+    const auto result = fdatasync(fd_);
 #endif
-        if (result != 0) {
-            const auto error = errno;
-            Cleanup();
-            ThrowInfo(ErrorCode::FileWriteFailed,
-                      "Failed to sync file data: {}, error: {}",
-                      filename_,
-                      strerror(error));
-        }
+    if (result != 0) {
+        const auto error = errno;
+        Cleanup();
+        ThrowInfo(ErrorCode::FileWriteFailed,
+                  "Failed to sync file data: {}, error: {}",
+                  filename_,
+                  strerror(error));
     }
-    // close() can release the descriptor even on error; never retry that fd.
-    if (fd_ != -1 && ::close(std::exchange(fd_, -1)) != 0) {
+}
+
+size_t
+PositionedFileWriter::Finish() {
+    BeginFinish(false);
+    if (::close(std::exchange(fd_, -1)) != 0) {
         ThrowInfo(ErrorCode::FileWriteFailed,
                   "Failed to close file: {}, error: {}",
                   filename_,
                   strerror(errno));
     }
     return file_size_;
+}
+
+folly::coro::Task<void>
+PositionedFileWriter::CloseAsync() {
+    const int result =
+        co_await AsyncFileIO::GetInstance(async_backend_)
+            .Close(fd_,
+                   ResolveOrder(co_await folly::coro::co_current_executor));
+    if (result < 0) {
+        ThrowInfo(ErrorCode::FileWriteFailed,
+                  "Failed to close file: {}, error: {}",
+                  filename_,
+                  strerror(-result));
+    }
+}
+
+folly::coro::Task<void>
+PositionedFileWriter::FinishAsync() {
+    BeginFinish(false);
+    co_await CloseAsync();
+}
+
+folly::coro::Task<char*>
+PositionedFileWriter::FinishAndMapAsync(bool populate) {
+    BeginFinish(true);
+    int flags = MAP_SHARED;
+#ifdef MAP_POPULATE
+    if (populate)
+        flags |= MAP_POPULATE;
+#endif
+    auto* data = mmap(nullptr, file_size_, PROT_READ, flags, fd_, 0);
+    if (data == MAP_FAILED) {
+        ThrowInfo(ErrorCode::MmapError,
+                  "failed to map: {}, map_size={}",
+                  strerror(errno),
+                  file_size_);
+    }
+    auto unmap = folly::makeGuard([&] { munmap(data, file_size_); });
+    co_await CloseAsync();
+    unmap.dismiss();
+    co_return static_cast<char*>(data);
 }
 
 std::atomic<FileWriter::WriteMode> FileWriter::mode_ =

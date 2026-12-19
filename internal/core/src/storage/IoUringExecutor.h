@@ -44,11 +44,13 @@ class IoUringExecutor {
      * independent, single-completion operations are supported (no linking,
      * multishot or CQE suppression). Referenced buffers/fds remain caller-owned
      * and must survive until completion. Cancellation cannot release submitted I/O.
+     * received_cqe distinguishes a completed close (even on error) from rejection.
      */
     folly::coro::Task<int>
     Submit(io_uring_sqe sqe,
            folly::CancellationToken token,
-           LoadOrder order = {});
+           LoadOrder order = {},
+           bool* received_cqe = nullptr);
 
  private:
     struct Impl;

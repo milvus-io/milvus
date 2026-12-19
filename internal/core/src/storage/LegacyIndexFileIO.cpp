@@ -818,28 +818,28 @@ ReadLegacyIndexFilesAsync(std::span<const LegacyIndexFile> files,
     std::exception_ptr failure;
     try {
         if (disk) {
-            co_await RunLocalFileIOAsync(
-                [&] {
-                    ThrowIfCancelled(token, "LegacyIndexFileIO::PrepareTarget");
-                    disk->staging->Prepare(
-                        io::GetPriorityFromLoadPriority(priority));
-                },
-                priority);
+            auto prepare = [&]() -> folly::coro::Task<void> {
+                ThrowIfCancelled(token, "LegacyIndexFileIO::PrepareTarget");
+                co_await folly::coro::co_withCancellation(
+                    token,
+                    disk->staging->PrepareAsync(
+                        io::GetPriorityFromLoadPriority(priority)));
+            };
+            co_await RunLocalFileIOAsync(prepare(), priority);
         }
         co_await StreamLegacyIndexFilesAsync(
             files, chunk_manager, fs, target, priority, token);
         if (disk) {
-            co_await RunLocalFileIOAsync(
-                [&] {
-                    const auto start = std::chrono::steady_clock::now();
-                    ThrowIfCancelled(token, "LegacyIndexFileIO::FinishTarget");
-                    disk->staging->Finish();
-                    monitor::internal_storage_write_disk_duration.Observe(
-                        std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - start)
-                            .count());
-                },
-                priority);
+            auto finish = [&]() -> folly::coro::Task<void> {
+                const auto start = std::chrono::steady_clock::now();
+                ThrowIfCancelled(token, "LegacyIndexFileIO::FinishTarget");
+                co_await disk->staging->FinishAsync();
+                monitor::internal_storage_write_disk_duration.Observe(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start)
+                        .count());
+            };
+            co_await RunLocalFileIOAsync(finish(), priority);
         }
         ThrowIfCancelled(token, "LegacyIndexFileIO::ReadFilesComplete");
     } catch (...) {

@@ -12,7 +12,7 @@
 #include "common/ChunkWritePlan.h"
 
 #include <algorithm>
-#include <array>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
@@ -158,8 +158,6 @@ ChunkWritePlan::WriteAsync(storage::PositionedFileWriter& writer) const {
         co_return;
     const bool uring = writer.UsingIoUring();
     using Buffer = std::unique_ptr<void, decltype(&std::free)>;
-    std::array<Buffer, 2> buffers{Buffer(nullptr, std::free),
-                                  Buffer(nullptr, std::free)};
     const auto capacity = std::min(kBlockBytes, size_);
     const auto aligned_capacity =
         (capacity + storage::FileWriter::ALIGNMENT_MASK) &
@@ -194,47 +192,52 @@ ChunkWritePlan::WriteAsync(storage::PositionedFileWriter& writer) const {
         CopyPieces(piece, offset, scratch.get(), bytes);
         return scratch.get();
     };
-    // Stop further grants and submissions on either block's failure. The
-    // writer still waits for any submitted I/O to complete.
-    auto failure = uring && size_ > kBlockBytes
-                       ? folly::CancellationSource{}
-                       : folly::CancellationSource::invalid();
-    const auto write_token =
-        folly::cancellation_token_merge(token, failure.getToken());
-    auto write = [&](size_t offset,
-                     const void* data,
-                     size_t bytes) -> folly::coro::Task<void> {
-        try {
-            co_await writer.WriteAtAsync(offset, data, bytes, write_token);
-        } catch (...) {
-            failure.requestCancellation();
-            throw;
-        }
-    };
-    for (size_t offset = 0; offset < size_;) {
-        if (token.isCancellationRequested()) {
-            ThrowInfo(ErrorCode::FollyCancel, "Chunk plan write cancelled");
-        }
-        const auto bytes = std::min(kBlockBytes, size_ - offset);
-        const auto* data = block_data(offset, bytes, buffers[0]);
-        if (!uring) {
-            writer.WriteAt(offset, data, bytes, token);
+    if (!uring || size_ <= kBlockBytes) {
+        Buffer scratch(nullptr, std::free);
+        for (size_t offset = 0; offset < size_;) {
+            if (token.isCancellationRequested()) {
+                ThrowInfo(ErrorCode::FollyCancel, "Chunk plan write cancelled");
+            }
+            const auto bytes = std::min(kBlockBytes, size_ - offset);
+            const auto* data = block_data(offset, bytes, scratch);
+            if (uring) {
+                co_await writer.WriteAtAsync(offset, data, bytes, token);
+            } else {
+                writer.WriteAt(offset, data, bytes, token);
+            }
             offset += bytes;
-            continue;
         }
-        if (bytes == size_ - offset) {
-            co_await writer.WriteAtAsync(offset, data, bytes, token);
-            break;
-        }
-        auto first = write(offset, data, bytes);
-        offset += bytes;
-        const auto tail = std::min(kBlockBytes, size_ - offset);
-        auto second = write(offset, block_data(offset, tail, buffers[1]), tail);
-        offset += tail;
-        // Drain both before reusing either buffer. A real error wins over cancellation.
+    } else {
+        // A worker reuses its own buffer only after its previous write drains.
+        // The offset only assigns disjoint ranges; the plan is immutable.
+        std::atomic<size_t> next{0};
+        folly::CancellationSource failure;
+        const auto write_token =
+            folly::cancellation_token_merge(token, failure.getToken());
+        auto worker = [&]() -> folly::coro::Task<void> {
+            Buffer scratch(nullptr, std::free);
+            try {
+                while (!write_token.isCancellationRequested()) {
+                    const auto offset =
+                        next.fetch_add(kBlockBytes, std::memory_order_relaxed);
+                    if (offset >= size_) {
+                        co_return;
+                    }
+                    const auto bytes = std::min(kBlockBytes, size_ - offset);
+                    const auto* data = block_data(offset, bytes, scratch);
+                    co_await writer.WriteAtAsync(
+                        offset, data, bytes, write_token);
+                }
+            } catch (...) {
+                failure.requestCancellation();
+                throw;
+            }
+        };
+        // Drain both workers before releasing borrowed data. Prefer the I/O
+        // error over cancellation of the other worker.
         auto [left, right] = co_await folly::coro::co_withCancellation(
             folly::CancellationToken{},
-            folly::coro::collectAllTry(std::move(first), std::move(second)));
+            folly::coro::collectAllTry(worker(), worker()));
         if (left.hasException()) {
             const auto* error = left.exception().get_exception<SegcoreError>();
             if (!error || error->get_error_code() != ErrorCode::FollyCancel)

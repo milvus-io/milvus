@@ -245,11 +245,11 @@ class ManifestGroupTranslator
      * @param priority Effective priority for this load, including mmap writes
      * @return GroupChunk containing the loaded field data
      */
-    std::unique_ptr<milvus::GroupChunk>
+    folly::coro::Task<std::unique_ptr<milvus::GroupChunk>>
     load_group_chunk(const std::vector<std::shared_ptr<arrow::Table>>& tables,
                      milvus::cachinglayer::cid_t cid,
                      milvus::proto::common::LoadPriority priority,
-                     const ChunkWriteContext& context) const;
+                     ChunkWriteContext context) const;
 
     // Returns peak transient bytes needed to materialize one cell.
     CellSpec

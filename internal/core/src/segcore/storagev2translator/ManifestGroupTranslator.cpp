@@ -762,11 +762,11 @@ ManifestGroupTranslator::get_cells_legacy(
         [this, priority, order, token](
             const std::vector<std::shared_ptr<arrow::Table>>& tables,
             const int64_t cid) {
-            return load_group_chunk(
-                tables,
-                static_cast<milvus::cachinglayer::cid_t>(cid),
-                priority,
-                {token, order});
+            return folly::coro::blockingWait(
+                load_group_chunk(tables,
+                                 static_cast<milvus::cachinglayer::cid_t>(cid),
+                                 priority,
+                                 {token, order}));
         };
     auto loaded_batches = co_await milvus::segcore::LoadCellBatchesAsync(
         ctx,
@@ -856,12 +856,12 @@ ManifestGroupTranslator::get_cells_via_async_pipeline(
                                       std::move(options));
 }
 
-std::unique_ptr<milvus::GroupChunk>
+folly::coro::Task<std::unique_ptr<milvus::GroupChunk>>
 ManifestGroupTranslator::load_group_chunk(
     const std::vector<std::shared_ptr<arrow::Table>>& tables,
     const milvus::cachinglayer::cid_t cid,
     milvus::proto::common::LoadPriority priority,
-    const ChunkWriteContext& context) const {
+    ChunkWriteContext context) const {
     milvus::monitor::QueryStageTimer build_timer(
         milvus::monitor::QueryStage::ManifestBuildChunk);
     assert(!tables.empty());
@@ -936,17 +936,12 @@ ManifestGroupTranslator::load_group_chunk(
             array_vecs[idx], field_metas[idx], physical_columns[idx]);
     }
 
-    std::unordered_map<FieldId, std::shared_ptr<Chunk>> chunks;
-    if (!use_mmap_) {
-        // Memory mode
-        chunks = create_group_chunk(
-            field_ids, field_metas, array_vecs, mmap_populate_);
-    } else {
+    std::filesystem::path filepath;
+    if (use_mmap_) {
         // Mmap mode — use unique generation suffix to avoid truncating files
         // that old MAP_SHARED mmaps still reference (see #48658).
         const auto gen = g_manifest_mmap_path_generation.fetch_add(
             1, std::memory_order_relaxed);
-        std::filesystem::path filepath;
         switch (group_chunk_type_) {
             case GroupChunkType::DEFAULT:
                 filepath = std::filesystem::path(mmap_dir_path_) /
@@ -974,17 +969,17 @@ ManifestGroupTranslator::load_group_chunk(
                           static_cast<uint8_t>(group_chunk_type_));
         }
         std::filesystem::create_directories(filepath.parent_path());
-        chunks = create_group_chunk(field_ids,
-                                    field_metas,
-                                    array_vecs,
-                                    mmap_populate_,
-                                    filepath.string(),
-                                    priority,
-                                    writeback_mode_,
-                                    context);
     }
+    auto chunks = co_await create_group_chunk_async(field_ids,
+                                                    field_metas,
+                                                    array_vecs,
+                                                    mmap_populate_,
+                                                    filepath.string(),
+                                                    priority,
+                                                    writeback_mode_,
+                                                    context);
 
-    return std::make_unique<milvus::GroupChunk>(std::move(chunks));
+    co_return std::make_unique<milvus::GroupChunk>(std::move(chunks));
 }
 
 int64_t

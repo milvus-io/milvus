@@ -51,6 +51,7 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
             return order.sequence - 1 < other.order.sequence - 1;
         }
         int result{0};
+        bool received_cqe{false};
         folly::coro::Baton completed{false};
     };
     io_uring ring{};
@@ -114,7 +115,9 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         const int rc = io_uring_register_probe(&ring, probe, count);
         if (rc < 0)
             return rc == -EINVAL ? -EOPNOTSUPP : rc;
-        if (!io_uring_opcode_supported(probe, IORING_OP_WRITE))
+        if (!io_uring_opcode_supported(probe, IORING_OP_WRITE) ||
+            !io_uring_opcode_supported(probe, IORING_OP_OPENAT) ||
+            !io_uring_opcode_supported(probe, IORING_OP_CLOSE))
             return -EOPNOTSUPP;
         completion_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         if (completion_fd < 0) {
@@ -282,8 +285,10 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         inflight -= count;
         if (waiting && !isLoopCallbackScheduled())
             worker->getEventBase()->runInLoop(this);
-        for (size_t i = 0; i < count; ++i)
+        for (size_t i = 0; i < count; ++i) {
+            completed[i].first->received_cqe = true;
             Complete(completed[i].first, completed[i].second);
+        }
         FinishFailure();
     }
 };
@@ -301,7 +306,8 @@ IoUringExecutor::Init(int (*register_eventfd)(io_uring*, int)) {
 folly::coro::Task<int>
 IoUringExecutor::Submit(io_uring_sqe sqe,
                         folly::CancellationToken token,
-                        LoadOrder order) {
+                        LoadOrder order,
+                        bool* received_cqe) {
     token = folly::cancellation_token_merge(
         token, co_await folly::coro::co_current_cancellation_token);
     if (token.isCancellationRequested()) {
@@ -315,6 +321,8 @@ IoUringExecutor::Submit(io_uring_sqe sqe,
         [this, &request] { impl_->Enqueue(&request); });
     // Non-cancellable: data and fd remain borrowed until the kernel completes.
     co_await request.completed;
+    if (received_cqe)
+        *received_cqe = request.received_cqe;
     co_return request.result;
 }
 }  // namespace milvus::storage
