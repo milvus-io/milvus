@@ -28,6 +28,7 @@
 #include "common/BitsetView.h"
 #include "common/EasyAssert.h"
 #include "common/QueryResult.h"
+#include "common/LazyBitmap.h"
 #include "common/Tracer.h"
 #include "common/Utils.h"
 #include "exec/QueryContext.h"
@@ -149,14 +150,9 @@ PhyVectorSearchNode::GetOutput() {
         // already does this.  We only need to do it here for the iterative
         // path or when ElementFilterBitsNode is not present.
         if (ph.element_level_ && !query_context_->bitset_is_element_level()) {
-            auto col_input = GetColumnVector(input_);
-            TargetBitmapView view(col_input->GetRawData(), col_input->size());
-            TargetBitmapView valid_view(col_input->GetValidRawData(),
-                                        col_input->size());
-
-            auto [element_bitset, valid_element_bitset] =
-                struct_element_offsets->RowBitsetToElementBitset(
-                    view, valid_view, 0);
+            auto view = GetLazyBitmapVector(input_)->bitmap().Materialize();
+            auto element_bitset =
+                struct_element_offsets->RowBitsetToElementBitset(view, 0);
 
             query_context_->set_active_element_count(element_bitset.size());
             if (element_bitset.empty()) {
@@ -165,17 +161,14 @@ PhyVectorSearchNode::GetOutput() {
                 return input_;
             }
 
-            std::vector<VectorPtr> col_res;
-            col_res.push_back(std::make_shared<ColumnVector>(
-                std::move(element_bitset), std::move(valid_element_bitset)));
-            input_ = std::make_shared<RowVector>(std::move(col_res));
+            input_ =
+                MakeLazyBitmapOutput(LazyBitmap(std::move(element_bitset)));
             query_context_->set_bitset_is_element_level(true);
         }
 
-        auto col_input = GetColumnVector(input_);
-        TargetBitmapView view(col_input->GetRawData(), col_input->size());
+        auto& mask = GetLazyBitmapVector(input_)->bitmap();
 
-        if (view.all()) {
+        if (mask.all()) {
             auto search_result = empty_search_result(num_queries);
             search_result.total_data_cnt_ = data_cnt;
             search_result.element_level_ = ph.element_level_;
@@ -183,9 +176,10 @@ PhyVectorSearchNode::GetOutput() {
             return input_;
         }
 
+        // Knowhere takes the raw bits.
         // TODO: uniform knowhere BitsetView and milvus BitsetView
-        search_view = milvus::BitsetView((uint8_t*)col_input->GetRawData(),
-                                         col_input->size());
+        search_view = milvus::BitsetView((uint8_t*)mask.Materialize().data(),
+                                         mask.size());
         data_cnt = search_view.size();
     }
 
@@ -193,7 +187,7 @@ PhyVectorSearchNode::GetOutput() {
     milvus::SearchResult search_result;
     if (query::CanUseStrictGroupSearch(search_info_, num_queries) &&
         !search_view.empty()) {
-        search_result.vector_search_filter_owner_ = GetColumnVector(input_);
+        search_result.vector_search_filter_owner_ = GetLazyBitmapVector(input_);
     }
     auto op_context = query_context_->get_op_context();
     segment_->vector_search(search_info_,

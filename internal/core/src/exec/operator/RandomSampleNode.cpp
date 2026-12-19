@@ -31,6 +31,7 @@
 
 #include "bitset/bitset.h"
 #include "common/EasyAssert.h"
+#include "common/LazyBitmap.h"
 #include "common/Tracer.h"
 #include "common/Types.h"
 #include "exec/QueryContext.h"
@@ -138,8 +139,8 @@ PhyRandomSampleNode::GetOutput() {
 
     RowVectorPtr result = nullptr;
     if (!is_source_node_) {
-        auto input_col = GetColumnVector(input_);
-        TargetBitmapView input_data(input_col->GetRawData(), input_col->size());
+        // Sampling rewrites the bits, so the storage is needed here.
+        auto input_data = GetLazyBitmapVector(input_)->bitmap().Materialize();
         // note: false means the elemnt is hit
         size_t input_false_count = input_data.size() - input_data.count();
 
@@ -162,13 +163,10 @@ PhyRandomSampleNode::GetOutput() {
             }
         }
 
-        result = std::make_shared<RowVector>(
-            std::vector<VectorPtr>{std::move(input_col)});
+        result = std::move(input_);
     } else {
-        auto sample_output = std::make_shared<ColumnVector>(
-            TargetBitmap(active_count_), TargetBitmap(active_count_));
-        TargetBitmapView data(sample_output->GetRawData(),
-                              sample_output->size());
+        auto sample_mask = LazyBitmap::MakeAllZero(active_count_);
+        auto data = sample_mask.Materialize();
         // true in TargetBitmap means we don't want this row, while for readability, we set the relevant row be true
         // if it's sampled. So we need to flip the bits at last.
         // However, if sample rate is larger than 0.5, we use 1-factor for sampling so that in some cases, the sampling
@@ -188,8 +186,7 @@ PhyRandomSampleNode::GetOutput() {
             data.flip();
         }
 
-        result = std::make_shared<RowVector>(
-            std::vector<VectorPtr>{std::move(sample_output)});
+        result = MakeLazyBitmapOutput(std::move(sample_mask));
     }
 
     std::chrono::high_resolution_clock::time_point end =
@@ -200,10 +197,8 @@ PhyRandomSampleNode::GetOutput() {
         duration / 1000);
 
     if (result) {
-        auto result_col = GetColumnVector(result);
-        TargetBitmapView result_data(result_col->GetRawData(),
-                                     result_col->size());
-        auto sampled_count = result_col->size() - result_data.count();
+        const auto& result_mask = GetLazyBitmapVector(result)->bitmap();
+        auto sampled_count = result_mask.size() - result_mask.count();
         tracer::AddEvent(fmt::format("sampled_count: {}, total_count: {}",
                                      sampled_count,
                                      active_count_));
