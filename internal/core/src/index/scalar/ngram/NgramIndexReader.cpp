@@ -364,6 +364,13 @@ NgramIndexReader::ConditionTreeCandidates(
     const auto plan = PlanNgramRegexCondition(condition, storage.min_gram_);
     AssertInfo(!plan.IsTrue(),
                "NGRAM cannot handle the requested condition tree");
+    ApplyRegexPlan(storage, plan, candidates);
+}
+
+void
+NgramIndexReader::ApplyRegexPlan(const NgramIndexStorage& storage,
+                                 const RegexLiteralCondition& plan,
+                                 TargetBitmap& candidates) const {
     ApplyNgramRegexPlan(
         plan,
         candidates,
@@ -435,13 +442,7 @@ NgramIndexReader::Candidates(std::string_view literal,
         const auto plan = PlanNgramRegex(owned, storage.min_gram_);
         AssertInfo(!plan.IsTrue(),
                    "NGRAM cannot handle the requested literal and operation");
-        ApplyNgramRegexPlan(
-            plan,
-            candidates,
-            [this, &storage](const std::vector<std::string>& literals,
-                             TargetBitmap& bitmap) {
-                ApplyLiterals(storage, literals, bitmap);
-            });
+        ApplyRegexPlan(storage, plan, candidates);
         return;
     }
 

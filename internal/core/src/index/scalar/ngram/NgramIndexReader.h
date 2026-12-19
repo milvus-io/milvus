@@ -216,6 +216,11 @@ class NgramIndexReader final : public IIndexReaderBase,
     ShouldUseBatchStrategy(const NgramIndexStorage& storage,
                            double pre_filter_hit_rate) const;
 
+    void
+    ApplyRegexPlan(const NgramIndexStorage& storage,
+                   const RegexLiteralCondition& plan,
+                   TargetBitmap& candidates) const;
+
     // AND-merges every literal's candidates using the cost policy above.
     void
     ApplyLiterals(const NgramIndexStorage& storage,
