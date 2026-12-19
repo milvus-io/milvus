@@ -91,11 +91,6 @@ class GrowingColumn final : public ColumnInterface,
     bool
     Supports(TargetType target) const;
 
-    void
-    InitGetter(OpContext*,
-               GetterPinPolicy policy,
-               AnyGetter getter) const override;
-
     FieldMeta field_;
     std::unique_ptr<VectorBase> storage_;
     ThreadSafeValidDataPtr validity_;

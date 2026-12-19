@@ -36,7 +36,6 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include "bitset/bitset.h"
@@ -162,42 +161,17 @@ class JsonKeyStats {
     // Query access is through ExecutorForShreddingData and ExecuteForSharedData on
     // the concrete layout object, not scalar-index predicate virtual methods.
 
- public:
-    // A query-local reader for one exact scalar path. A missing value means
-    // "read raw JSON", not JSON null: typed validity also excludes other
-    // types, absent paths and legacy empty strings. Returned keys own data.
-    class ShreddingReader {
-     public:
-        using Value = std::variant<bool, int64_t, std::string>;
-
-        std::optional<Value>
-        Get(int64_t row_id);
-
-     private:
-        friend class JsonKeyStats;
-        ShreddingReader(std::shared_ptr<ColumnInterface> column,
-                        JSONType type,
-                        milvus::OpContext* ctx);
-
-        std::shared_ptr<ColumnInterface> column_;
-        using Readers = std::variant<ColumnInterface::Getter<bool>,
-                                     ColumnInterface::Getter<int64_t>,
-                                     ColumnInterface::Getter<std::string_view>>;
-        Readers reader_;
-    };
-
     // Checks path/type eligibility without loading stats. A supported path
     // still needs a matching typed column before a reader can be created.
     static bool
-    IsShreddingReaderSupported(const std::string& pointer, JSONType type);
+    IsShreddingPathSupported(const std::string& pointer, JSONType type);
 
     // Returns nullptr for unsupported paths/types or a path without a typed
     // column. Storage failures and inconsistent row counts propagate.
-    std::unique_ptr<ShreddingReader>
-    CreateShreddingReader(const std::string& pointer,
-                          JSONType type,
-                          int64_t segment_rows,
-                          milvus::OpContext* ctx = nullptr) const;
+    std::shared_ptr<const ColumnInterface>
+    GetShreddingColumn(const std::string& pointer,
+                       JSONType type,
+                       int64_t segment_rows) const;
 
     cachinglayer::PinWrapper<BsonInvertedIndex*>
     GetBsonIndex(milvus::OpContext* op_ctx) const {

@@ -15,9 +15,7 @@
 // limitations under the License.
 #pragma once
 
-#include <folly/Function.h>
 #include <functional>
-#include <optional>
 #include <span>
 #include <variant>
 
@@ -50,59 +48,6 @@ class ColumnInterface {
     using TakePinPolicy = milvus::TakePinPolicy;
     using TakeResult = milvus::TakeResult;
     using TakeResultPtr = milvus::TakeResultPtr;
-
-    // Request-local random reads of scalar rows as offsets become known.
-    // The Column and OpContext outlive this single-threaded getter. A missing
-    // value means NULL.
-    template <typename T>
-    class Getter {
-     public:
-        using Value = T;
-        using Owned = std::
-            conditional_t<std::is_same_v<T, std::string_view>, std::string, T>;
-        static_assert((std::is_arithmetic_v<T> && HasTargetType<T>) ||
-                      std::is_same_v<T, std::string_view> ||
-                      std::is_same_v<T, Json>);
-        std::optional<T>
-        Get(int64_t offset) {
-            AssertInfo(access_.index() == 0,
-                       "transient getter requires GetOwn");
-            return std::get<0>(access_)(offset);
-        }
-        std::optional<Owned>
-        GetOwn(int64_t offset) {
-            return access_.index() == 0
-                       ? OwnGetterValue<T>(std::get<0>(access_)(offset))
-                       : std::get<1>(access_)(offset);
-        }
-
-        // Backend construction: a borrowing read (0) or an owning read (1).
-        template <size_t I, typename F>
-        Getter(std::in_place_index_t<I> mode, F&& read)
-            : access_(mode, std::forward<F>(read)) {
-        }
-
-     private:
-        friend class ColumnInterface;
-        Getter() = default;
-        using Access =
-            std::variant<folly::Function<std::optional<T>(int64_t)>,
-                         folly::Function<std::optional<Owned>(int64_t)>>;
-        Access access_;
-    };
-
-    // Auto lets the column choose what to retain. Transient only allows GetOwn().
-    // Cache and Auto support Get(). Borrowed views live until getter destruction.
-    enum class GetterPinPolicy { Cache, Transient, Auto };
-    // Reject incompatible column/target pairs at open, even if no row is read.
-    template <typename T>
-    Getter<T>
-    OpenGetter(OpContext* ctx,
-               GetterPinPolicy policy = GetterPinPolicy::Cache) const {
-        Getter<T> getter;
-        InitGetter(ctx, policy, &getter);
-        return getter;
-    }
 
     virtual ~ColumnInterface() = default;
 
@@ -188,36 +133,6 @@ class ColumnInterface {
 
     virtual bool
     CellsLoaded(const int64_t* offsets, int64_t count) const = 0;
-
- protected:
-    template <typename T>
-    static std::optional<typename Getter<T>::Owned>
-    OwnGetterValue(std::optional<T> value) {
-        if constexpr (std::is_same_v<T, Json>) {
-            if (!value) {
-                return std::nullopt;
-            }
-            const std::string_view bytes(*value);
-            return Json(simdjson::padded_string(bytes.data(), bytes.size()));
-        } else {
-            return std::optional<typename Getter<T>::Owned>(std::move(value));
-        }
-    }
-
-    // Dispatch the target once at open, never on a row read.
-    using AnyGetter = std::variant<Getter<bool>*,
-                                   Getter<int8_t>*,
-                                   Getter<int16_t>*,
-                                   Getter<int32_t>*,
-                                   Getter<int64_t>*,
-                                   Getter<float>*,
-                                   Getter<double>*,
-                                   Getter<std::string_view>*,
-                                   Getter<Json>*>;
-    virtual void
-    InitGetter(OpContext* ctx,
-               GetterPinPolicy policy,
-               AnyGetter getter) const = 0;
 };
 
 }  // namespace milvus

@@ -4014,12 +4014,14 @@ TEST_P(TestChunkSegmentStorageV2,
     }
 }
 
-TEST_P(TestChunkSegmentStorageV2, ColumnGetterReadsRawFieldWithoutAnIndex) {
+TEST_P(TestChunkSegmentStorageV2, ColumnTakeReadsRawFieldWithoutAnIndex) {
     auto column = segment->GetColumn(fields.at("int64"));
     ASSERT_NE(column, nullptr);
-    auto getter = column->OpenGetter<int64_t>(
-        nullptr, ColumnInterface::GetterPinPolicy::Transient);
-    EXPECT_EQ(getter.GetOwn(7), 7);
+    const int64_t row = 7;
+    auto take =
+        column->Take(nullptr, {OffsetView::From(&row, 1), TargetType::Int64});
+    ASSERT_NE(take, nullptr);
+    EXPECT_EQ(take->Get<int64_t>(0).value, 7);
 }
 
 TEST_P(TestChunkSegmentStorageV2, IndexOnlyFieldDoesNotExposeRawColumn) {

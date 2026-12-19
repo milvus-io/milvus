@@ -25,6 +25,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "common/Chunk.h"
@@ -40,10 +41,9 @@ namespace {
 
 struct StringAccessStats {
     int full_views = 0;
-    int take_calls = 0;
+    std::vector<std::vector<int64_t>> requests;
     std::vector<int64_t> pinned_chunks;
     bool fail_pin = false;
-    bool take_only = false;
 };
 
 template <typename Base>
@@ -64,32 +64,34 @@ class CountingStringColumn : public Base {
         return Base::StringViews(ctx, chunk_id, range);
     }
 
-    PinWrapper<Chunk*>
-    GetChunk(milvus::OpContext* ctx, int64_t chunk_id) const override {
-        if (stats_->fail_pin || stats_->take_only) {
-            ThrowInfo(ErrorCode::FileReadFailed,
-                      "injected string chunk failure");
+    TakeResultPtr
+    Take(OpContext* ctx, TakeOptions options) const override {
+        auto& request = stats_->requests.emplace_back();
+        for (int64_t i = 0; i < options.offsets.size; ++i) {
+            request.push_back(options.offsets[i]);
         }
-        stats_->pinned_chunks.push_back(chunk_id);
-        return Base::GetChunk(ctx, chunk_id);
-    }
-
-    void
-    InitGetter(OpContext* ctx,
-               ColumnInterface::GetterPinPolicy policy,
-               ColumnInterface::AnyGetter getter) const override {
-        if (stats_->take_only) {
-            ChunkStorage::InitGetter(ctx, policy, getter);
-        } else {
-            Base::InitGetter(ctx, policy, getter);
-        }
-    }
-
-    ColumnInterface::TakeResultPtr
-    Take(milvus::OpContext* ctx,
-         ColumnInterface::TakeOptions options) const override {
-        ++stats_->take_calls;
         return Base::Take(ctx, std::move(options));
+    }
+
+    typename Base::TakeCellAccess
+    MakeTakeCellAccess(OpContext* ctx,
+                       const std::vector<int64_t>* cells) const override {
+        auto access = Base::MakeTakeCellAccess(ctx, cells);
+        if (cells) {
+            stats_->pinned_chunks.insert(
+                stats_->pinned_chunks.end(), cells->begin(), cells->end());
+            return access;
+        }
+        using Pin = typename Base::TakeCellPin;
+        return Pin([pin = std::get<Pin>(std::move(access)),
+                    stats = stats_](int64_t cell) {
+            if (stats->fail_pin) {
+                ThrowInfo(ErrorCode::FileReadFailed,
+                          "injected string chunk failure");
+            }
+            stats->pinned_chunks.push_back(cell);
+            return pin(cell);
+        });
     }
 
  private:
@@ -97,7 +99,7 @@ class CountingStringColumn : public Base {
 };
 
 // Use real chunked columns/cache pins, without requiring binlog loading or ANN
-// construction to exercise the group-by getter's random-access contract.
+// construction to exercise the group-by reader's batch access.
 class StringColumnSegment : public segcore::ChunkedSegmentSealedImpl {
  public:
     StringColumnSegment(SchemaPtr schema,
@@ -252,86 +254,111 @@ class GroupByStringGetterTest
 };
 
 TEST_P(GroupByStringGetterTest, SparseReadsDoNotMaterializeWholeChunks) {
-    auto getter = GetDataGetter<std::string>(nullptr, *segment_, field_id_);
-    for (auto offset : {96, 0, 31, 191, 96, 0}) {
-        EXPECT_EQ(getter->Get(offset), expected_[offset]);
+    const GroupByFieldReader<std::string> reader(nullptr, *segment_, field_id_);
+    const std::vector<int64_t> rows{96, 0, 31, 191, 96, 0};
+    const auto keys = reader.Read(rows);
+    ASSERT_EQ(keys.size(), rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        EXPECT_EQ(keys[i], expected_[rows[i]]);
     }
     EXPECT_EQ(stats_->full_views, 0);
-    // Chunk 1 is never touched; repeated reads reuse the two existing pins.
-    EXPECT_EQ(stats_->pinned_chunks, (std::vector<int64_t>{2, 0}));
+    ASSERT_EQ(stats_->requests.size(), 1);
+    EXPECT_EQ(stats_->requests.front(), rows);
+    EXPECT_EQ(stats_->pinned_chunks, (std::vector<int64_t>{2, 0, 2, 0}));
 }
 
 TEST_P(GroupByStringGetterTest, ReturnedStringsOwnTheirData) {
-    std::optional<std::string> saved;
-    {
-        auto getter = GetDataGetter<std::string>(nullptr, *segment_, field_id_);
-        saved = getter->Get(32);
-        EXPECT_EQ(saved, expected_[32]);
-        EXPECT_EQ(getter->Get(96), expected_[96]);
-    }
-    segment_.reset();
-    column_.reset();
-    EXPECT_TRUE(chunk_lifetimes_[1].expired());
-    EXPECT_EQ(saved, expected_[32]);
-}
-
-TEST_P(GroupByStringGetterTest, CachedPinsProtectChunksFromEviction) {
-    auto getter = GetDataGetter<std::string>(nullptr, *segment_, field_id_);
-    EXPECT_EQ(getter->Get(32), expected_[32]);
-    column_->ManualEvictCache();
-    EXPECT_FALSE(chunk_lifetimes_[1].expired());
-    EXPECT_EQ(getter->Get(32), expected_[32]);
-
-    getter.reset();
+    const GroupByFieldReader<std::string> reader(nullptr, *segment_, field_id_);
+    const auto keys = reader.Read({32, 96, 32});
+    ASSERT_EQ(keys.size(), 3);
     column_->ManualEvictCache();
     EXPECT_TRUE(chunk_lifetimes_[1].expired());
+    EXPECT_TRUE(chunk_lifetimes_[2].expired());
+    EXPECT_EQ(keys[0], expected_[32]);
+    EXPECT_EQ(keys[1], expected_[96]);
+    EXPECT_EQ(keys[2], expected_[32]);
 }
 
 TEST_P(GroupByStringGetterTest, ChunkReadFailureKeepsItsCode) {
-    auto getter = GetDataGetter<std::string>(nullptr, *segment_, field_id_);
+    const GroupByFieldReader<std::string> reader(nullptr, *segment_, field_id_);
     stats_->fail_pin = true;
     try {
-        getter->Get(32);
+        reader.Read({32});
         FAIL() << "expected injected chunk read failure";
     } catch (const SegcoreError& error) {
         EXPECT_EQ(error.get_error_code(), ErrorCode::FileReadFailed);
     }
-    // A failed pin must not leave an unusable entry in the getter cache.
     stats_->fail_pin = false;
-    EXPECT_EQ(getter->Get(32), expected_[32]);
+    EXPECT_EQ(reader.Read({32}).front(), expected_[32]);
 }
 
-TEST_P(GroupByStringGetterTest, TransientGetterCopiesBeforeReleasingSource) {
-    using Policy = ColumnInterface::GetterPinPolicy;
-    for (const bool decode : {false, true}) {
-        stats_->take_only = decode;
-        auto getter =
-            column_->OpenGetter<std::string_view>(nullptr, Policy::Transient);
-        EXPECT_THROW(getter.Get(32), SegcoreError);
-        auto saved = getter.GetOwn(32);
-        EXPECT_EQ(getter.GetOwn(31), expected_[31]);
-        EXPECT_EQ(getter.GetOwn(96), expected_[96]);
-        EXPECT_EQ(saved, expected_[32]);
+TEST_P(GroupByStringGetterTest, GroupByTakesOnlyConsumedCandidatesInOrder) {
+    class Candidates final : public VectorIterator {
+     public:
+        bool
+        HasNext() override {
+            return next < rows.size();
+        }
+        std::optional<std::pair<int64_t, float>>
+        Next() override {
+            const auto row = rows.at(next++);
+            return std::make_pair(row, static_cast<float>(next));
+        }
+        // The last row is invalid and must never be consumed after TopK.
+        std::vector<int64_t> rows{96, 96, 0, 31, -1};
+        size_t next = 0;
+    };
+    auto it = std::make_shared<Candidates>();
+    SearchInfo info;
+    info.topk_ = 3;
+    info.group_size_ = 1;
+    info.metric_type_ = knowhere::metric::L2;
+    info.group_by_field_ids_ = {field_id_};
+    std::vector<CompositeGroupKey> keys;
+    std::vector<int64_t> offsets;
+    std::vector<float> distances;
+    std::vector<size_t> prefix;
+    SearchGroupBy(
+        nullptr, {it}, info, keys, *segment_, offsets, distances, prefix);
+    EXPECT_EQ(it->next, 4);
+    EXPECT_EQ(stats_->requests,
+              (std::vector<std::vector<int64_t>>{{96, 96, 0}, {31}}));
+    EXPECT_EQ(offsets, (std::vector<int64_t>{96, 0, 31}));
+    EXPECT_EQ(distances, (std::vector<float>{1, 3, 4}));
+    EXPECT_EQ(prefix, (std::vector<size_t>{0, 3}));
+
+    // A large TopK must still issue bounded Takes with the exact input order.
+    it->next = 0;
+    it->rows.clear();
+    for (int64_t row = 159; row >= 0; --row) {
+        it->rows.push_back(row);
     }
-    EXPECT_EQ(stats_->take_calls, 3);
-    EXPECT_EQ(stats_->pinned_chunks, (std::vector<int64_t>{1, 0, 2}));
-    stats_->take_only = false;
-    auto getter =
-        column_->OpenGetter<std::string_view>(nullptr, Policy::Transient);
-    auto saved = getter.GetOwn(32);
+    info.topk_ = it->rows.size();
+    stats_->requests.clear();
+    keys.clear();
+    offsets.clear();
+    distances.clear();
+    prefix.clear();
+    SearchGroupBy(
+        nullptr, {it}, info, keys, *segment_, offsets, distances, prefix);
+    EXPECT_EQ(offsets, it->rows);
+    size_t seen = 0;
+    for (const auto& request : stats_->requests) {
+        EXPECT_LE(request.size(), kGroupByBatchSize);
+        ASSERT_LE(seen + request.size(), it->rows.size());
+        EXPECT_TRUE(std::equal(
+            request.begin(), request.end(), it->rows.begin() + seen));
+        seen += request.size();
+    }
+    EXPECT_EQ(seen, it->rows.size());
     column_->ManualEvictCache();
-    EXPECT_TRUE(chunk_lifetimes_[1].expired());
-    EXPECT_EQ(saved, expected_[32]);
-}
-
-TEST_P(GroupByStringGetterTest, VortexUsesOneTakePerVisitedFile) {
-    stats_->take_only = true;
-    auto getter = GetDataGetter<std::string>(nullptr, *segment_, field_id_);
-    for (auto offset : {96, 97, 0, 31, 96, 0}) {
-        EXPECT_EQ(getter->Get(offset), expected_[offset]);
+    EXPECT_TRUE(chunk_lifetimes_[0].expired());
+    EXPECT_TRUE(chunk_lifetimes_[2].expired());
+    ASSERT_EQ(keys.size(), offsets.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_EQ(keys[i].Size(), 1);
+        EXPECT_EQ(keys[i][0], GroupByValueType(expected_[offsets[i]]));
     }
-    EXPECT_EQ(stats_->take_calls, 2);
-    EXPECT_TRUE(stats_->pinned_chunks.empty());
 }
 
 INSTANTIATE_TEST_SUITE_P(ColumnBackends,

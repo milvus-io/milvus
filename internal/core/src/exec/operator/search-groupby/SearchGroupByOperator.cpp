@@ -17,13 +17,10 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <tuple>
 #include <utility>
-#include <variant>
 
 #include "common/QueryInfo.h"
 #include "common/QueryResult.h"
-#include "fmt/core.h"
 #include "query/Utils.h"
 
 namespace milvus {
@@ -41,30 +38,7 @@ struct GroupedResult {
 
 }  // namespace
 
-// Helper to create a single-field getter that returns GroupByValueType
-template <typename T, typename InnerRawType = T>
-static std::function<GroupByValueType(int64_t)>
-CreateFieldGetter(milvus::OpContext* op_ctx,
-                  const segcore::SegmentInternalInterface& segment,
-                  FieldId field_id,
-                  const segcore::SegmentReadSnapshot* snapshot,
-                  std::optional<std::string> json_path = std::nullopt,
-                  std::optional<DataType> json_type = std::nullopt,
-                  bool strict_cast = false,
-                  bool use_json_stats = true) {
-    auto getter = GetDataGetter<T, InnerRawType>(op_ctx,
-                                                 segment,
-                                                 field_id,
-                                                 json_path,
-                                                 json_type,
-                                                 strict_cast,
-                                                 snapshot,
-                                                 use_json_stats);
-    return
-        [getter](int64_t idx) -> GroupByValueType { return getter->Get(idx); };
-}
-
-MultiFieldDataGetter::MultiFieldDataGetter(
+MultiFieldGroupReader::MultiFieldGroupReader(
     milvus::OpContext* op_ctx,
     const segcore::SegmentInternalInterface& segment,
     const std::vector<FieldId>& field_ids,
@@ -72,144 +46,95 @@ MultiFieldDataGetter::MultiFieldDataGetter(
     const std::optional<DataType>& json_type,
     bool strict_cast,
     const segcore::SegmentReadSnapshot* snapshot,
-    bool use_json_stats)
-    : field_count_(field_ids.size()) {
-    getters_.reserve(field_ids.size());
+    bool use_json_stats) {
+    fields_.reserve(field_ids.size());
 
-    for (const auto& field_id : field_ids) {
-        auto data_type = segment.GetFieldDataType(field_id);
-        std::function<GroupByValueType(int64_t)> getter;
-
+    for (const auto field_id : field_ids) {
+        const auto data_type = segment.GetFieldDataType(field_id);
+        const bool json = data_type == DataType::JSON;
+        const auto bind = [&]<typename T, typename Source = T>() {
+            auto reader = std::make_shared<GroupByFieldReader<T, Source>>(
+                op_ctx,
+                segment,
+                field_id,
+                json ? json_path : std::nullopt,
+                json ? json_type : std::nullopt,
+                strict_cast,
+                snapshot,
+                use_json_stats);
+            fields_.emplace_back(
+                [reader](const std::vector<int64_t>& offsets,
+                         std::vector<CompositeGroupKey>& keys) {
+                    auto values = reader->Read(offsets);
+                    for (size_t i = 0; i < offsets.size(); ++i) {
+                        keys[i].Add(std::move(values[i]));
+                    }
+                });
+        };
         switch (data_type) {
             case DataType::INT8:
-                getter = CreateFieldGetter<int8_t>(
-                    op_ctx, segment, field_id, snapshot);
+                bind.operator()<int8_t>();
                 break;
             case DataType::INT16:
-                getter = CreateFieldGetter<int16_t>(
-                    op_ctx, segment, field_id, snapshot);
+                bind.operator()<int16_t>();
                 break;
             case DataType::INT32:
-                getter = CreateFieldGetter<int32_t>(
-                    op_ctx, segment, field_id, snapshot);
+                bind.operator()<int32_t>();
                 break;
             case DataType::INT64:
             case DataType::TIMESTAMPTZ:
-                getter = CreateFieldGetter<int64_t>(
-                    op_ctx, segment, field_id, snapshot);
+                bind.operator()<int64_t>();
                 break;
             case DataType::BOOL:
-                getter = CreateFieldGetter<bool>(
-                    op_ctx, segment, field_id, snapshot);
+                bind.operator()<bool>();
                 break;
             case DataType::VARCHAR:
-                getter = CreateFieldGetter<std::string>(
-                    op_ctx, segment, field_id, snapshot);
+                bind.operator()<std::string>();
                 break;
             case DataType::JSON:
-                if (json_type.has_value()) {
-                    switch (json_type.value()) {
-                        case DataType::BOOL:
-                            getter = CreateFieldGetter<bool, milvus::Json>(
-                                op_ctx,
-                                segment,
-                                field_id,
-                                snapshot,
-                                json_path,
-                                json_type,
-                                strict_cast,
-                                use_json_stats);
-                            break;
-                        case DataType::INT8:
-                            getter = CreateFieldGetter<int8_t, milvus::Json>(
-                                op_ctx,
-                                segment,
-                                field_id,
-                                snapshot,
-                                json_path,
-                                json_type,
-                                strict_cast,
-                                use_json_stats);
-                            break;
-                        case DataType::INT16:
-                            getter = CreateFieldGetter<int16_t, milvus::Json>(
-                                op_ctx,
-                                segment,
-                                field_id,
-                                snapshot,
-                                json_path,
-                                json_type,
-                                strict_cast,
-                                use_json_stats);
-                            break;
-                        case DataType::INT32:
-                            getter = CreateFieldGetter<int32_t, milvus::Json>(
-                                op_ctx,
-                                segment,
-                                field_id,
-                                snapshot,
-                                json_path,
-                                json_type,
-                                strict_cast,
-                                use_json_stats);
-                            break;
-                        case DataType::INT64:
-                            getter = CreateFieldGetter<int64_t, milvus::Json>(
-                                op_ctx,
-                                segment,
-                                field_id,
-                                snapshot,
-                                json_path,
-                                json_type,
-                                strict_cast,
-                                use_json_stats);
-                            break;
-                        case DataType::VARCHAR:
-                            getter =
-                                CreateFieldGetter<std::string, milvus::Json>(
-                                    op_ctx,
-                                    segment,
-                                    field_id,
-                                    snapshot,
-                                    json_path,
-                                    json_type,
-                                    strict_cast,
-                                    use_json_stats);
-                            break;
-                        default:
-                            ThrowInfo(Unsupported,
-                                      fmt::format("unsupported json_type {} "
-                                                  "for JSON group by",
-                                                  json_type.value()));
-                    }
-                } else {
-                    getter = CreateFieldGetter<std::string, milvus::Json>(
-                        op_ctx,
-                        segment,
-                        field_id,
-                        snapshot,
-                        json_path,
-                        json_type,
-                        strict_cast,
-                        use_json_stats);
+                switch (json_type.value_or(DataType::VARCHAR)) {
+                    case DataType::BOOL:
+                        bind.operator()<bool, Json>();
+                        break;
+                    case DataType::INT8:
+                        bind.operator()<int8_t, Json>();
+                        break;
+                    case DataType::INT16:
+                        bind.operator()<int16_t, Json>();
+                        break;
+                    case DataType::INT32:
+                        bind.operator()<int32_t, Json>();
+                        break;
+                    case DataType::INT64:
+                        bind.operator()<int64_t, Json>();
+                        break;
+                    case DataType::VARCHAR:
+                        bind.operator()<std::string, Json>();
+                        break;
+                    default:
+                        ThrowInfo(Unsupported,
+                                  "unsupported json_type {} for JSON group by",
+                                  json_type.value());
                 }
                 break;
             default:
                 ThrowInfo(Unsupported,
-                          fmt::format(
-                              "unsupported data type {} for group by operator",
-                              data_type));
+                          "unsupported data type {} for group by operator",
+                          data_type);
         }
-        getters_.push_back(std::move(getter));
     }
 }
 
 void
-MultiFieldDataGetter::GetInto(int64_t idx, CompositeGroupKey& out) const {
-    out.Clear();
-    out.Reserve(field_count_);
-    for (const auto& getter : getters_) {
-        out.Add(getter(idx));
+MultiFieldGroupReader::Read(const std::vector<int64_t>& offsets,
+                            std::vector<CompositeGroupKey>& keys) const {
+    keys.resize(offsets.size());
+    for (auto& key : keys) {
+        key.Clear();
+        key.Reserve(fields_.size());
+    }
+    for (const auto& field : fields_) {
+        field(offsets, keys);
     }
 }
 
@@ -218,13 +143,12 @@ MultiFieldDataGetter::GetInto(int64_t idx, CompositeGroupKey& out) const {
 // read from `search_info` — don't duplicate them as separate parameters.
 static void
 GroupIteratorResult(const std::shared_ptr<VectorIterator>& iterator,
-                    const std::shared_ptr<MultiFieldDataGetter>& data_getter,
+                    const MultiFieldGroupReader& reader,
                     std::vector<CompositeGroupKey>& composite_group_by_values,
                     std::vector<int64_t>& offsets,
                     std::vector<float>& distances,
                     const SearchInfo& search_info,
                     std::vector<int32_t>* element_indices) {
-    // 1. Create group map for composite keys
     CompositeGroupByMap groupMap(search_info.topk_,
                                  search_info.group_size_,
                                  search_info.strict_group_size_,
@@ -234,50 +158,55 @@ GroupIteratorResult(const std::shared_ptr<VectorIterator>& iterator,
     AssertInfo(element_indices == nullptr || is_element_id,
                "element_indices output requires element-level search");
 
-    //2. do iteration until fill the whole map or run out of all data
-    //note it may enumerate all data inside a segment and can block following
-    //query and search possibly
+    // Preserve iterator order, including repeated rows from element hits.
     std::vector<GroupedResult> res;
-    CompositeGroupKey scratch_key;
-    while (iterator->HasNext() && !groupMap.IsGroupResEnough()) {
-        auto offset_dis_pair = iterator->Next();
-        AssertInfo(offset_dis_pair.has_value(),
-                   "Wrong state! iterator cannot return valid result whereas "
-                   "it still tells hasNext");
-        auto raw_offset = offset_dis_pair.value().first;
-        auto dis = offset_dis_pair.value().second;
-
-        // For element-level search, the offset is the element_id, we need to convert it to the row_id.
-        int64_t row_offset = raw_offset;
-        int32_t element_index = -1;
-        if (is_element_id) {
-            AssertInfo(search_info.struct_element_offsets_ != nullptr,
-                       "Struct element offsets not available for element-level "
-                       "search");
-            auto [doc_id, elem_idx] =
-                search_info.struct_element_offsets_->ElementIDToRowID(
-                    static_cast<int32_t>(raw_offset));
-            row_offset = doc_id;
-            element_index = elem_idx;
+    std::vector<int64_t> rows;
+    std::vector<float> scores;
+    std::vector<int32_t> elements;
+    std::vector<CompositeGroupKey> keys;
+    while (const auto limit = groupMap.NextBatchSize()) {
+        rows.clear();
+        scores.clear();
+        elements.clear();
+        while (rows.size() < limit && iterator->HasNext()) {
+            const auto candidate = iterator->Next();
+            AssertInfo(candidate.has_value(),
+                       "group-by iterator returned no candidate after HasNext");
+            if (is_element_id) {
+                AssertInfo(search_info.struct_element_offsets_ != nullptr,
+                           "Struct element offsets not available for "
+                           "element-level search");
+                const auto [row, element] =
+                    search_info.struct_element_offsets_->ElementIDToRowID(
+                        static_cast<int32_t>(candidate->first));
+                rows.push_back(row);
+                elements.push_back(element);
+            } else {
+                rows.push_back(candidate->first);
+            }
+            scores.push_back(candidate->second);
         }
-
-        data_getter->GetInto(row_offset, scratch_key);
-        if (groupMap.Push(scratch_key)) {
-            // Safe to move: next iteration's GetInto() will Clear+Reserve+Add
-            // on the moved-from small_vector, which is guaranteed empty-inline.
-            res.emplace_back(GroupedResult{
-                row_offset, element_index, dis, std::move(scratch_key)});
+        if (rows.empty()) {
+            break;
+        }
+        reader.Read(rows, keys);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (groupMap.Push(keys[i])) {
+                res.push_back({rows[i],
+                               is_element_id ? elements[i] : -1,
+                               scores[i],
+                               std::move(keys[i])});
+            }
         }
     }
 
-    // 3. Sort based on distances and metrics
+    // Sort based on distances and metrics
     auto customComparator = [&](const auto& lhs, const auto& rhs) {
         return milvus::query::dis_closer(
             lhs.distance, rhs.distance, search_info.metric_type_);
     };
     std::sort(res.begin(), res.end(), customComparator);
 
-    // 4. Save results
     for (auto iter = res.begin(); iter != res.end(); ++iter) {
         offsets.emplace_back(iter->row_offset);
         distances.emplace_back(iter->distance);
@@ -328,21 +257,19 @@ SearchGroupBy(milvus::OpContext* op_ctx,
     }
     topk_per_nq_prefix_sum.reserve(iterators.size() + 1);
 
-    // Create data getter for all fields
-    auto data_getter =
-        std::make_shared<MultiFieldDataGetter>(op_ctx,
-                                               segment,
-                                               field_ids,
-                                               search_info.json_path_,
-                                               search_info.json_type_,
-                                               search_info.strict_cast_,
-                                               snapshot,
-                                               use_json_stats);
+    const MultiFieldGroupReader reader(op_ctx,
+                                       segment,
+                                       field_ids,
+                                       search_info.json_path_,
+                                       search_info.json_type_,
+                                       search_info.strict_cast_,
+                                       snapshot,
+                                       use_json_stats);
 
     topk_per_nq_prefix_sum.push_back(0);
     for (const auto& iterator : iterators) {
         GroupIteratorResult(iterator,
-                            data_getter,
+                            reader,
                             composite_group_by_values,
                             seg_offsets,
                             distances,

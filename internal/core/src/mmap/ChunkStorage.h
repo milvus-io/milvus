@@ -414,17 +414,6 @@ class ChunkStorage : public ColumnInterface, public FieldChunkMetricsProvider {
     }
 
  protected:
-    // The default sealed getter uses Take and caches decoded chunks. Columns
-    // with direct access can override it without materializing a whole chunk.
-    void
-    InitGetter(OpContext* ctx,
-               GetterPinPolicy policy,
-               AnyGetter getter) const override;
-
-    template <typename Factory>
-    void
-    DispatchGetter(OpContext* ctx, AnyGetter getter, Factory&& make) const;
-
     virtual std::optional<DataType>
     GetDefaultScanDataType() const {
         return std::nullopt;

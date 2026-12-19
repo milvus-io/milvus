@@ -16,8 +16,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <memory>
-#include <numeric>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -91,19 +91,17 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                                      RawTakeLocations>;
 
     RawTakeResult(std::shared_ptr<const RawColumnPlanner> planner,
-                  OffsetView offsets,
-                  ColumnFilterPtr filter,
+                  TakeOptions options,
                   DataType data_type,
-                  ColumnInterface::TargetType target_type,
-                  bool nullable,
-                  const TargetBitmapView* candidate_mask)
+                  bool nullable)
         : planner_(std::move(planner)),
           data_type_(data_type),
-          target_type_(target_type),
+          target_type_(options.target_type),
           nullable_(nullable),
-          offsets_(offsets),
-          filter_(std::move(filter)),
-          candidate_mask_(candidate_mask) {
+          own_buffer_(options.own_buffer),
+          offsets_(options.offsets),
+          filter_(std::move(options.filter)),
+          candidate_mask_(options.candidate_mask) {
         AssertInfo(planner_ != nullptr, "raw take planner is null");
     }
 
@@ -134,6 +132,9 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
             output->data_skipped =
                 owned_data_.data_skipped.Subview(next_position_);
             output->size = Size() - next_position_;
+            if (own_buffer_) {
+                output->owner = owned_data_.owner;
+            }
             next_position_ = Size();
             return true;
         }
@@ -166,20 +167,25 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
             }
         }
 
-        view_validity_.clear();
-        view_skipped_.clear();
+        // Only escaping batches need separate storage. A source pin alone
+        // would not protect the view and validity arrays from the next call.
+        auto retained =
+            own_buffer_ ? std::make_shared<RetainedBatch>() : nullptr;
+        auto& storage = retained ? retained->views : scratch_;
+        storage.validity.clear();
+        storage.skipped.clear();
         if (nullable_) {
-            view_validity_.reserve(end - begin);
+            storage.validity.reserve(end - begin);
         }
         if (filter_ != nullptr) {
-            view_skipped_.reserve(end - begin);
+            storage.skipped.reserve(end - begin);
         }
         const auto fill = [&]<typename View>() {
             using Values = std::vector<View>;
-            if (!std::holds_alternative<Values>(view_values_)) {
-                view_values_.template emplace<Values>();
+            if (!std::holds_alternative<Values>(storage.values)) {
+                storage.values.template emplace<Values>();
             }
-            auto& values = std::get<Values>(view_values_);
+            auto& values = std::get<Values>(storage.values);
             values.clear();
             const bool plain_arrays = std::is_same_v<View, ArrayView> &&
                                       !HasCandidateMask && filter_ == nullptr;
@@ -200,10 +206,10 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
             };
             auto append_empty = [&] {
                 if (nullable_) {
-                    view_validity_.emplace_back(false);
+                    storage.validity.emplace_back(false);
                 }
                 if (filter_ != nullptr) {
-                    view_skipped_.emplace_back(false);
+                    storage.skipped.emplace_back(false);
                 }
             };
             auto position = begin;
@@ -303,7 +309,7 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                             }
                             auto views = arrays->ViewsByOffsets(local_offsets_);
                             values = std::move(views.first);
-                            view_validity_ = std::move(views.second);
+                            storage.validity = std::move(views.second);
                             break;
                         }
                         const auto valid = arrays->Validity();
@@ -311,7 +317,7 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                             for (; position < stop; ++position) {
                                 const auto row = local_at(position);
                                 const bool present = !valid || valid[row];
-                                view_validity_.emplace_back(present);
+                                storage.validity.emplace_back(present);
                                 if (present) {
                                     values.emplace_back(arrays->View(row));
                                 } else {
@@ -354,10 +360,10 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                     const auto local = local_at(position);
                     const bool valid = !validity || validity[local];
                     if (nullable_) {
-                        view_validity_.emplace_back(valid);
+                        storage.validity.emplace_back(valid);
                     }
                     if (filter_ != nullptr) {
-                        view_skipped_.emplace_back(skipped);
+                        storage.skipped.emplace_back(skipped);
                     }
                     if (!valid || skipped) {
                         continue;
@@ -403,14 +409,24 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                     static_cast<int>(target_type_));
         }
         output->validity =
-            view_validity_.empty()
+            storage.validity.empty()
                 ? ValidityView{}
-                : ValidityView::FromExpanded(view_validity_.data());
+                : ValidityView::FromExpanded(storage.validity.data());
         output->data_skipped =
-            view_skipped_.empty()
+            storage.skipped.empty()
                 ? ValidityView{}
-                : ValidityView::FromExpanded(view_skipped_.data());
+                : ValidityView::FromExpanded(storage.skipped.data());
         output->size = end - begin;
+        if (retained) {
+            if constexpr (PinPolicy == TakePinPolicy::Batch) {
+                // The batch accessor captures the already pinned cell set.
+                retained->source = access_cell_;
+            } else {
+                // Share the accessor so earlier Get() views remain valid too.
+                retained->source = current_pin_;
+            }
+            output->owner = std::move(retained);
+        }
         next_position_ = end;
         return true;
     }
@@ -490,9 +506,7 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                     continue;
                 }
                 cell.chunk = access_cell_(cell.source_cell_id);
-                AssertInfo(cell.chunk != nullptr,
-                           "raw take pinned null cell {}",
-                           cell.source_cell_id);
+                ValidateChunk(cell.source_cell_id, cell.chunk);
             }
         }
     }
@@ -586,13 +600,13 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
             });
         };
 
-        auto fill_primitive = [this, &visit_values]<typename T>(
-                                  std::vector<T>& output) {
+        auto fill_primitive = [this, &visit_values](auto& output) {
             output.resize(Size());
             visit_values(
                 [&](int64_t index, Chunk* chunk, size_t chunk_offset, bool) {
-                    output[index] = *static_cast<const T*>(
-                        static_cast<const void*>(chunk->ValueAt(chunk_offset)));
+                    std::memcpy(&output[index],
+                                chunk->ValueAt(chunk_offset),
+                                sizeof(output[index]));
                 });
         };
 
@@ -638,14 +652,7 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                 values.byte_width = sizeof(double);
                 break;
             case DataType::BOOL:
-                owner->bool_values.resize(Size());
-                visit_values([&](int64_t index,
-                                 Chunk* chunk,
-                                 size_t chunk_offset,
-                                 bool) {
-                    owner->bool_values[index] = *static_cast<const bool*>(
-                        static_cast<const void*>(chunk->ValueAt(chunk_offset)));
-                });
+                fill_primitive(owner->bool_values);
                 values.data = owner->bool_values.data();
                 values.byte_width = sizeof(bool);
                 break;
@@ -867,17 +874,30 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
         std::vector<int64_t> positions;
     };
 
+    // Take resolves offsets from metadata before the physical chunk is pinned.
+    void
+    ValidateChunk(const int64_t cell_id, const Chunk* chunk) const {
+        AssertInfo(chunk != nullptr, "raw take pinned null cell {}", cell_id);
+        const auto expected = planner_->CellRows(cell_id);
+        const auto actual = chunk->RowNums();
+        if (actual != expected) {
+            ThrowInfo(
+                ErrorCode::DataFormatBroken,
+                "raw take cell {} row count mismatch, metadata {}, chunk {}",
+                cell_id,
+                expected,
+                actual);
+        }
+    }
+
     // Keep Cell-switch setup off the per-row resolver's stack frame.
     FOLLY_NOINLINE Chunk*
     LoadCell(int64_t cell_id) const {
-        Chunk* chunk;
-        {
-            ResetBorrowedPin();
-            auto next = access_cell_(cell_id);
-            chunk = next.get();
-            current_pin_.emplace(std::move(next));
-        }
-        AssertInfo(chunk != nullptr, "raw take pinned null cell {}", cell_id);
+        ResetBorrowedPin();
+        auto next = access_cell_(cell_id);
+        auto* const chunk = next.get();
+        ValidateChunk(cell_id, chunk);
+        current_pin_.emplace(std::move(next));
         current_cell_id_ = cell_id;
         current_chunk_ = chunk;
         return chunk;
@@ -1026,6 +1046,7 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
     DataType data_type_;
     ColumnInterface::TargetType target_type_;
     bool nullable_;
+    const bool own_buffer_;
     OffsetView offsets_;
     ColumnFilterPtr filter_;
     mutable std::unordered_map<int64_t, bool> filter_skip_by_cell_;
@@ -1049,191 +1070,27 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
         FixedVector<int32_t>,
         std::monostate>
         local_offsets_;
-    std::variant<std::vector<std::string_view>,
-                 std::vector<Json>,
-                 std::vector<ArrayView>,
-                 std::vector<ArrayValueView>,
-                 std::vector<VectorArrayView>>
-        view_values_;
-    FixedVector<bool> view_validity_;
-    FixedVector<bool> view_skipped_;
+    struct ViewStorage {
+        std::variant<std::vector<std::string_view>,
+                     std::vector<Json>,
+                     std::vector<ArrayView>,
+                     std::vector<ArrayValueView>,
+                     std::vector<VectorArrayView>>
+            values;
+        FixedVector<bool> validity;
+        FixedVector<bool> skipped;
+    };
+    struct RetainedBatch {
+        std::conditional_t<PinPolicy == TakePinPolicy::Batch,
+                           RawTakeCellRead,
+                           std::optional<PinWrapper<Chunk*>>>
+            source;
+        ViewStorage views;
+    };
+    ViewStorage scratch_;
 };
 
 }  // namespace detail
-
-template <typename Factory>
-void
-ChunkStorage::DispatchGetter(OpContext* ctx,
-                             AnyGetter getter,
-                             Factory&& make) const {
-    auto locate = [this, ctx, first = int64_t{0}, end = int64_t{-1}](
-                      int64_t row) mutable {
-        if (end < 0) {
-            Prepare(ctx);
-            first = num_chunks() ? GetNumRowsUntilChunk(0) : 0;
-            end = NumRows();
-        }
-        AssertInfo(row >= first && row < end,
-                   "getter row {} is outside the column",
-                   row);
-        return GetChunkIDByOffset(row);
-    };
-    std::visit(
-        [&](auto* typed) {
-            using T = typename std::remove_pointer_t<decltype(typed)>::Value;
-            constexpr auto target = TargetTypeOf<T>();
-            const auto type = GetDefaultScanDataType();
-            AssertInfo(type && CanReadAsTargetType(*type, target),
-                       "unsupported getter target {}",
-                       static_cast<int>(target));
-            *typed = make.template operator()<T>(locate);
-        },
-        getter);
-}
-
-void
-ChunkStorage::InitGetter(OpContext* ctx,
-                         GetterPinPolicy policy,
-                         AnyGetter getter) const {
-    DispatchGetter(ctx, getter, [this, ctx, policy]<typename T>(auto locate) {
-        if (policy == GetterPinPolicy::Transient) {
-            return Getter<T>(std::in_place_index<1>, [this, ctx](int64_t row) {
-                auto take =
-                    Take(ctx, {OffsetView::From(&row, 1), TargetTypeOf<T>()});
-                AssertInfo(take && take->Size() == 1, "incomplete getter Take");
-                return OwnGetterValue<T>(take->template Get<T>(0).value);
-            });
-        }
-        const auto decode = [this, ctx](int64_t start, int64_t rows) {
-            std::vector<int64_t> offsets(rows);
-            std::iota(offsets.begin(), offsets.end(), start);
-            auto take = Take(
-                ctx,
-                {OffsetView::From(offsets.data(), rows), TargetTypeOf<T>()});
-            AssertInfo(take && take->Size() == rows, "incomplete getter Take");
-            return take->GetOwn();
-        };
-        const auto read = [](const OwnedTakeData& data,
-                             size_t i) -> std::optional<T> {
-            AssertInfo(i < static_cast<size_t>(data.size),
-                       "getter row outside decoded data");
-            if (data.validity && !data.validity[i]) {
-                return std::nullopt;
-            }
-            const auto& value = data.values.data_as<T>()[i];
-            if constexpr (std::is_same_v<T, Json>) {
-                // Borrow the padded bytes, don't copy an owning Json.
-                return Json(static_cast<std::string_view>(value));
-            } else {
-                return value;
-            }
-        };
-        return Getter<T>(std::in_place_index<0>,
-                         [this,
-                          locate,
-                          decode,
-                          read,
-                          chunks = std::unordered_map<size_t, OwnedTakeData>{}](
-                             int64_t row) mutable {
-                             const auto [id, local] = locate(row);
-                             auto it = chunks.find(id);
-                             if (it == chunks.end()) {
-                                 const auto start = GetNumRowsUntilChunk(id);
-                                 auto data = decode(start, chunk_row_nums(id));
-                                 it = chunks.emplace(id, std::move(data)).first;
-                             }
-                             return read(it->second, local);
-                         });
-    });
-}
-
-void
-RawColumnBase::InitGetter(OpContext* ctx,
-                          GetterPinPolicy policy,
-                          AnyGetter getter) const {
-    DispatchGetter(ctx, getter, [this, ctx, policy]<typename T>(auto locate) {
-        constexpr bool borrowed =
-            std::is_same_v<T, Json> || std::is_same_v<T, std::string_view>;
-        using ReadChunk =
-            std::conditional_t<borrowed, const StringChunk, Chunk>;
-        const auto pin_chunk = [this, ctx](size_t id) {
-            auto pin = GetChunk(ctx, id);
-            if constexpr (borrowed) {
-                // Keep the checked pointer and its original pin in one cache entry.
-                return std::move(pin).transform<ReadChunk*>(
-                    [](const Chunk* chunk) {
-                        const auto* strings =
-                            dynamic_cast<const StringChunk*>(chunk);
-                        AssertInfo(strings, "getter expected a string chunk");
-                        return strings;
-                    });
-            } else {
-                return pin;
-            }
-        };
-        const auto read = [](const ReadChunk* chunk,
-                             size_t i) -> std::optional<T> {
-            AssertInfo(chunk && i < static_cast<size_t>(chunk->RowNums()),
-                       "getter row outside pinned data");
-            if (!chunk->isValid(i)) {
-                return std::nullopt;
-            }
-            if constexpr (borrowed) {
-                return T((*chunk)[i]);
-            } else {
-                T value;
-                std::memcpy(&value, chunk->ValueAt(i), sizeof(value));
-                return value;
-            }
-        };
-        if (policy == GetterPinPolicy::Transient ||
-            (policy == GetterPinPolicy::Auto && !borrowed)) {
-            if constexpr (borrowed) {
-                return Getter<T>(
-                    std::in_place_index<1>,
-                    [locate, pin_chunk, read](int64_t row) mutable {
-                        const auto [id, local] = locate(row);
-                        auto pin = pin_chunk(id);
-                        return OwnGetterValue<T>(read(pin.get(), local));
-                    });
-            } else {
-                auto read_scalar =
-                    [this, ctx, locate](
-                        int64_t row) mutable -> std::optional<T> {
-                    const auto [id, local] = locate(row);
-                    auto pin = Span(ctx, id);
-                    const milvus::Span<T> span(pin.get());
-                    AssertInfo(local < static_cast<size_t>(span.row_count()),
-                               "getter row outside span");
-                    if (!span.is_valid(local)) {
-                        return std::nullopt;
-                    }
-                    return span[local];
-                };
-                // A scalar copy can outlive its temporary pin even for Get().
-                return policy == GetterPinPolicy::Transient
-                           ? Getter<T>(std::in_place_index<1>,
-                                       std::move(read_scalar))
-                           : Getter<T>(std::in_place_index<0>,
-                                       std::move(read_scalar));
-            }
-        }
-        return Getter<T>(
-            std::in_place_index<0>,
-            [locate,
-             pin_chunk,
-             read,
-             pins = std::unordered_map<size_t, PinWrapper<ReadChunk*>>{}](
-                int64_t row) mutable {
-                const auto [id, local] = locate(row);
-                auto it = pins.find(id);
-                if (it == pins.end()) {
-                    it = pins.emplace(id, pin_chunk(id)).first;
-                }
-                return read(it->second.get(), local);
-            });
-    });
-}
 
 RawColumnBase::TakeResultPtr
 RawColumnBase::Take(milvus::OpContext* op_ctx, TakeOptions options) const {
@@ -1274,13 +1131,8 @@ RawColumnBase::Take(milvus::OpContext* op_ctx, TakeOptions options) const {
     const auto make_result =
         [&]<bool HasCandidateMask, TakePinPolicy PinPolicy>() -> TakeResultPtr {
         using Result = detail::RawTakeResult<HasCandidateMask, PinPolicy>;
-        auto result = std::make_unique<Result>(std::move(planner),
-                                               options.offsets,
-                                               std::move(options.filter),
-                                               *data_type,
-                                               target_type,
-                                               IsNullable(),
-                                               options.candidate_mask);
+        auto result = std::make_unique<Result>(
+            std::move(planner), std::move(options), *data_type, IsNullable());
         std::optional<std::vector<int64_t>> batch_cell_ids;
         if constexpr (PinPolicy == TakePinPolicy::Batch) {
             batch_cell_ids.emplace(result->PlanBatch());

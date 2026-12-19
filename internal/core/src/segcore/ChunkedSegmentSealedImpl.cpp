@@ -328,17 +328,10 @@ TakeTargetType(const FieldMeta& field_meta) {
 [[nodiscard]] ColumnInterface::TakeResultPtr
 TakeColumnData(milvus::OpContext* op_ctx,
                const ColumnInterface* column,
-               ColumnInterface::TargetType target_type,
-               const int64_t* offsets,
-               int64_t count,
-               TakePinPolicy pin_policy = TakePinPolicy::CurrentCell) {
-    auto result =
-        column->Take(op_ctx,
-                     ColumnInterface::TakeOptions{
-                         ColumnInterface::OffsetView::From(offsets, count),
-                         target_type,
-                         nullptr,
-                         pin_policy});
+               ColumnInterface::TakeOptions options) {
+    const auto target_type = options.target_type;
+    const auto count = options.offsets.size;
+    auto result = column->Take(op_ctx, std::move(options));
     AssertInfo(result != nullptr,
                "column Take is unsupported for target {}",
                static_cast<int>(target_type));
@@ -347,6 +340,20 @@ TakeColumnData(milvus::OpContext* op_ctx,
                result->Size(),
                count);
     return result;
+}
+
+[[nodiscard]] ColumnInterface::TakeResultPtr
+TakeColumnData(milvus::OpContext* op_ctx,
+               const ColumnInterface* column,
+               ColumnInterface::TargetType target_type,
+               const int64_t* offsets,
+               int64_t count,
+               TakePinPolicy pin_policy = TakePinPolicy::CurrentCell) {
+    return TakeColumnData(op_ctx,
+                          column,
+                          {.offsets = OffsetView::From(offsets, count),
+                           .target_type = target_type,
+                           .pin_policy = pin_policy});
 }
 
 [[nodiscard]] bool
@@ -6702,10 +6709,10 @@ ChunkedSegmentSealedImpl::bulk_subscript_text_views_async_from_state(
                field_id.get());
     auto take = TakeColumnData(op_ctx,
                                column.get(),
-                               TakeTargetType(meta),
-                               seg_offsets,
-                               count,
-                               TakePinPolicy::Batch);
+                               {.offsets = OffsetView::From(seg_offsets, count),
+                                .target_type = TakeTargetType(meta),
+                                .pin_policy = TakePinPolicy::Batch,
+                                .own_buffer = true});
     // Bound speculative ownership separately for inline bytes and external
     // values. LOB references do not encode the uncompressed payload size.
     constexpr size_t kMaxInlineBytes = 8 << 20;
@@ -6718,12 +6725,15 @@ ChunkedSegmentSealedImpl::bulk_subscript_text_views_async_from_state(
     const bool nullable = column->IsNullable();
     if (nullable)
         result.validity.reserve(count);
-    const auto items = take->Access<std::string_view>();
+    TakeBatch batch;
+    AssertInfo(take->NextBatch(&batch) && batch.size == count && batch.owner,
+               "incomplete retained TEXT batch");
+    const auto* values = batch.values.data_as<std::string_view>();
     int64_t consumed = 0;
     for (; consumed < count; ++consumed) {
-        const auto item = items[consumed];
-        if (item.is_valid) {
-            const auto value = *item.value;
+        const bool valid = !batch.validity || batch.validity[consumed];
+        if (valid) {
+            const auto value = values[consumed];
             auto ref = MakeTextLobEncodedRef(value.data(), value.size());
             if (ref.size > 0) {
                 if (milvus_storage::lob_column::IsInlineData(ref.data)) {
@@ -6741,7 +6751,7 @@ ChunkedSegmentSealedImpl::bulk_subscript_text_views_async_from_state(
             positions.push_back(consumed);
         }
         if (nullable)
-            result.validity.push_back(item.is_valid);
+            result.validity.push_back(valid);
     }
     if (window) {
         window->rows_read = consumed;
@@ -6768,13 +6778,7 @@ ChunkedSegmentSealedImpl::bulk_subscript_text_views_async_from_state(
             }
         }
         if (has_borrowed_view) {
-            if (take->IsOwned()) {
-                result.payload.owners.push_back(take->GetOwn().owner);
-            } else {
-                result.payload.owners.push_back(
-                    std::shared_ptr<ColumnInterface::TakeResult>(
-                        std::move(take)));
-            }
+            result.payload.owners.push_back(std::move(batch.owner));
         }
         return folly::makeSemiFuture(std::move(result));
     }

@@ -360,13 +360,15 @@ class GrowingColumn::Result final : public TakeResult {
             return false;
         }
         const auto begin = next_;
+        const bool own_buffer = options_.own_buffer;
         if (IsOwned()) {
             auto values = owned_.values;
             values.offset += begin;
             *out = {values,
                     owned_.validity.Subview(begin),
                     owned_.data_skipped.Subview(begin),
-                    Size() - begin};
+                    Size() - begin,
+                    own_buffer ? owned_.owner : nullptr};
             next_ = Size();
             return true;
         }
@@ -389,9 +391,15 @@ class GrowingColumn::Result final : public TakeResult {
                 }
             }
         }
-        batch_ = Gather(false, begin, stop - begin);
-        *out = {
-            batch_.values, batch_.validity, batch_.data_skipped, stop - begin};
+        auto data = Gather(own_buffer, begin, stop - begin);
+        *out = {data.values,
+                data.validity,
+                data.data_skipped,
+                stop - begin,
+                own_buffer ? data.owner : nullptr};
+        if (!own_buffer) {
+            batch_ = std::move(data);
+        }
         next_ = stop;
         return true;
     }
@@ -613,37 +621,6 @@ GrowingColumn::Take(OpContext*, TakeOptions options) const {
     return Supports(options.target_type)
                ? std::make_unique<Result>(*this, std::move(options))
                : nullptr;
-}
-
-void
-GrowingColumn::InitGetter(OpContext*,
-                          GetterPinPolicy policy,
-                          AnyGetter getter) const {
-    std::visit(
-        [&](auto* out) {
-            using G = std::remove_pointer_t<decltype(out)>;
-            using T = typename G::Value;
-            AssertInfo(Supports(TargetTypeOf<T>()),
-                       "unsupported getter for growing field {}",
-                       field_.get_id().get());
-            auto get = [reader = Reader(*this, TargetTypeOf<T>())](
-                           int64_t row) mutable -> std::optional<T> {
-                reader.Select(row);
-                const auto* valid = reader.Validity(row);
-                if (valid && !*valid)
-                    return std::nullopt;
-                return reader.template Value<T>(row);
-            };
-            if (policy != GetterPinPolicy::Transient) {
-                *out = G(std::in_place_index<0>, std::move(get));
-            } else {
-                *out = G(std::in_place_index<1>,
-                         [get = std::move(get)](int64_t row) mutable {
-                             return OwnGetterValue<T>(get(row));
-                         });
-            }
-        },
-        getter);
 }
 
 void

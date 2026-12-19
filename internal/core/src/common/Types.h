@@ -395,8 +395,7 @@ struct GroupByValueHash {
 // Composite key for multi-field group by.
 // Uses folly::small_vector with inline storage for N=4, which covers >99%
 // of real requests (typical group_by has 1-4 fields). Avoids heap alloc
-// on the hot scan path and preserves scratch-key inline storage across
-// moves (see GroupIteratorResult's scratch_key reuse pattern).
+// when building a batch of group keys in MultiFieldGroupReader.
 struct CompositeGroupKey {
     folly::small_vector<GroupByValueType, 4> values_;
 
