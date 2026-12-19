@@ -39,10 +39,14 @@ import (
 
 type statsClient struct {
 	queryclient.LegacyClient
-	err error
+	err    error
+	cancel context.CancelFunc
 }
 
 func (c *statsClient) Statistics(context.Context, int64, *viewpb.StatisticsRequest, uint64) (int64, error) {
+	if c.cancel != nil {
+		c.cancel()
+	}
 	return 17, c.err
 }
 
@@ -169,6 +173,27 @@ func (s *StatisticTaskSuite) TestStatisticTask_Success() {
 	s.NoError(task.Execute(ctx))
 	s.NoError(task.PostExecute(ctx))
 	s.Equal("17", task.Result().GetStats()[0].GetValue())
+}
+
+func (s *StatisticTaskSuite) TestStatisticTask_CanceledQueryViewRequest() {
+	ctx, cancel := context.WithCancel(s.T().Context())
+	defer cancel()
+
+	canceledTask := s.GetStatisticsTask(ctx)
+	canceledTask.fromQueryNode = true
+	s.legacy.cancel = cancel
+	s.legacy.err = context.Canceled
+	s.Require().ErrorIs(canceledTask.Execute(ctx), context.Canceled)
+	s.Require().Empty(canceledTask.resultBuf.Collect())
+
+	s.legacy.cancel = nil
+	s.legacy.err = nil
+	nextCtx := s.T().Context()
+	nextTask := s.GetStatisticsTask(nextCtx)
+	nextTask.fromQueryNode = true
+	s.Require().NoError(nextTask.Execute(nextCtx))
+	s.Require().NoError(nextTask.PostExecute(nextCtx))
+	s.Equal("17", nextTask.Result().GetStats()[0].GetValue())
 }
 
 func TestStatisticTaskSuite(t *testing.T) {
