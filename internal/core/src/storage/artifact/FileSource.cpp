@@ -763,14 +763,14 @@ class V1RemoteSource::Impl {
         } catch (...) {
             failure = std::current_exception();
         }
-        co_await RunLocalFileIOAsync([&] { file->Cleanup(); }, load_priority);
+        co_await RunLocalFileWriteAsync([&] { file->Cleanup(); },
+                                        load_priority);
         if (failure) {
             std::rethrow_exception(failure);
         }
     }
 
-    // All destinations are staged before publishing any of them. Both the
-    // existing rollback helper and cleanup run on the local file executor.
+    // Stage all destinations before publishing any of them.
     folly::coro::Task<void>
     MaterializeAsync(const std::vector<std::vector<std::string>>& entries,
                      const std::vector<std::string>& paths) {
@@ -795,7 +795,7 @@ class V1RemoteSource::Impl {
                 }
             }
             co_await InspectSourcesAsync(physical_paths);
-            co_await RunLocalFileIOAsync(
+            co_await RunLocalFileWriteAsync(
                 [&] {
                     for (const auto& path : paths) {
                         staged.emplace_back(path);
@@ -815,7 +815,7 @@ class V1RemoteSource::Impl {
                 co_await WritePhysicalAsync(files, staged[i].Staging());
             }
             ThrowIfCancelled(token, "V1/V2 artifact publication");
-            co_await RunLocalFileIOAsync(
+            co_await RunLocalFileWriteAsync(
                 [&] {
                     ThrowIfCancelled(token, "V1/V2 artifact publication");
                     CommitAll(staged);
@@ -824,7 +824,7 @@ class V1RemoteSource::Impl {
         } catch (...) {
             failure = std::current_exception();
         }
-        co_await RunLocalFileIOAsync([&] { staged.clear(); }, load_priority);
+        co_await RunLocalFileWriteAsync([&] { staged.clear(); }, load_priority);
         if (failure) {
             std::rethrow_exception(failure);
         }

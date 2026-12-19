@@ -194,9 +194,9 @@ TEST_F(PositionedFileWriterAsyncTest, AsyncIndexPreservesUnwrittenTail) {
          {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
         AsyncFileIO::SetBackend(backend);
         IndexFileTarget target(Path(), 4097, false, Mode::BUFFERED);
-        blockingWait(target.PrepareAsync(io::Priority::HIGH));
+        blockingWait(target.PrepareAsync(proto::common::HIGH, {}));
         blockingWait(target.WriteAtAsync(0, "a", 1));
-        blockingWait(target.FinishAsync());
+        blockingWait(target.FinishAsync(proto::common::HIGH, {}));
         EXPECT_EQ(Read(), "a" + std::string(4096, '\0'));
     }
 }
@@ -1028,6 +1028,25 @@ TEST_F(PositionedFileWriterAsyncTest, EmptyAndInvalidRanges) {
         PositionedFileWriter(Path("huge"), std::numeric_limits<size_t>::max()),
         SegcoreError);
     EXPECT_FALSE(std::filesystem::exists(Path("huge")));
+}
+
+TEST_F(PositionedFileWriterAsyncTest, SyncCallsKeepNativeBackendAfterSwitch) {
+    PositionedFileWriter writer(Path(), 4, io::Priority::HIGH, Mode::BUFFERED);
+    if (!writer.UsingIoUring())
+        GTEST_SKIP();
+    AsyncFileIO::SetBackend(AsyncFileIO::Backend::Pool);
+    size_t submitted = 0;
+    PositionedFileWriterTestAccessor::SetWriteHook(
+        writer,
+        [&](int fd, const void* data, size_t bytes, size_t offset)
+            -> folly::coro::Task<int> {
+            ++submitted;
+            co_return pwrite(fd, data, bytes, offset);
+        });
+    writer.WriteAt(0, "data", 4);
+    EXPECT_EQ(submitted, 1);
+    EXPECT_EQ(writer.Finish(), 4);
+    EXPECT_EQ(Read(), "data");
 }
 
 TEST_F(PositionedFileWriterAsyncTest, RetriesEintrAndShortWritesWithoutReplay) {

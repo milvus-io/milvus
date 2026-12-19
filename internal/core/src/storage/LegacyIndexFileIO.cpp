@@ -816,28 +816,17 @@ ReadLegacyIndexFilesAsync(std::span<const LegacyIndexFile> files,
     std::exception_ptr failure;
     try {
         if (disk) {
-            auto prepare = [&]() -> folly::coro::Task<void> {
-                ThrowIfCancelled(token, "LegacyIndexFileIO::PrepareTarget");
-                co_await folly::coro::co_withCancellation(
-                    token,
-                    disk->staging->PrepareAsync(
-                        io::GetPriorityFromLoadPriority(priority)));
-            };
-            co_await RunLocalFileIOAsync(prepare(), priority);
+            co_await disk->staging->PrepareAsync(priority, token);
         }
         co_await StreamLegacyIndexFilesAsync(
             files, chunk_manager, fs, target, priority, token);
         if (disk) {
-            auto finish = [&]() -> folly::coro::Task<void> {
-                const auto start = std::chrono::steady_clock::now();
-                ThrowIfCancelled(token, "LegacyIndexFileIO::FinishTarget");
-                co_await disk->staging->FinishAsync();
-                monitor::internal_storage_write_disk_duration.Observe(
-                    std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - start)
-                        .count());
-            };
-            co_await RunLocalFileIOAsync(finish(), priority);
+            const auto start = std::chrono::steady_clock::now();
+            co_await disk->staging->FinishAsync(priority, token);
+            monitor::internal_storage_write_disk_duration.Observe(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start)
+                    .count());
         }
         ThrowIfCancelled(token, "LegacyIndexFileIO::ReadFilesComplete");
     } catch (...) {
@@ -845,8 +834,8 @@ ReadLegacyIndexFilesAsync(std::span<const LegacyIndexFile> files,
     }
     if (failure) {
         if (disk) {
-            co_await RunLocalFileIOAsync([&] { disk->staging->Cleanup(); },
-                                         priority);
+            co_await RunLocalFileWriteAsync([&] { disk->staging->Cleanup(); },
+                                            priority);
         }
         std::rethrow_exception(failure);
     }

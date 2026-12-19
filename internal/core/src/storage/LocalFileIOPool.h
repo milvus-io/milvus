@@ -40,6 +40,15 @@ folly::coro::Task<void>
 RunLocalFileIOAsync(std::function<void()> operation,
                     proto::common::LoadPriority priority);
 
+// Empty keeps native finalization on the current loading executor.
+[[nodiscard]] folly::Executor::KeepAlive<>
+GetLocalFileWriteExecutor();
+
+// Directory, publication and cleanup work accompanying positioned writes.
+folly::coro::Task<void>
+RunLocalFileWriteAsync(std::function<void()> operation,
+                       proto::common::LoadPriority priority);
+
 // Owns the dedicated executor used for blocking local-file finalization.
 // A CPUThreadPoolExecutor is used intentionally because these tasks perform
 // blocking syscalls instead of EventBase-driven asynchronous I/O. FileWriter

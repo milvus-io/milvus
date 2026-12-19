@@ -93,10 +93,12 @@ class DefaultValueChunkTranslator
     struct_row_is_valid(int64_t row) const;
 
     milvus::ChunkBuffer
-    build_buffer_for_rows(int64_t row_begin,
-                          int64_t num_rows,
-                          const std::string& suffix,
-                          const ChunkWriteContext& context = {}) const;
+    build_buffer_for_rows(
+        int64_t row_begin,
+        int64_t num_rows,
+        const std::string& suffix,
+        proto::common::LoadPriority priority = proto::common::HIGH,
+        const ChunkWriteContext& context = {}) const;
 
     // total rows of this field in the segment
     int64_t total_rows_{0};
