@@ -431,7 +431,17 @@ func TestRegisterSegcoreConfigWatcher(t *testing.T) {
 	pt := paramtable.Get()
 	node := &QueryNode{ctx: t.Context()}
 
+	// A setting may change between InitQueryNode and watcher registration.
+	var refreshed bool
+	update := mockey.Mock(initcore.UpdateAsyncFileIOConfig).To(func(backend string, idle bool) error {
+		refreshed = true
+		assert.Equal(t, pt.CommonCfg.DiskWriteBackend.GetValue(), backend)
+		assert.Equal(t, pt.CommonCfg.DiskWriteLowPriorityIdle.GetAsBool(), idle)
+		return nil
+	}).Build()
+	defer update.UnPatch()
 	assert.NotPanics(t, func() { node.RegisterSegcoreConfigWatcher() })
+	require.True(t, refreshed)
 
 	// verify watchers are triggered by saving config values
 	assert.NotPanics(t, func() {

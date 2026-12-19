@@ -1157,7 +1157,7 @@ This is independent of diskWriteMode (buffered/direct).`,
 		Key:          "common.diskWriteBufferSizeKb",
 		Version:      "2.6.0",
 		DefaultValue: "64",
-		Doc: `Sequential FileWriter buffer size in KB, used for both 'direct' and 'buffered' modes, default is 64KB.
+		Doc: `Sequential FileWriter buffer size in KB. Applied in direct mode. Buffered mode keeps the last applied size, initially 64 KB.
 File-backed chunk plans use fixed 1 MiB staging blocks instead.
 Current valid range is [4, 65536]. If the value is not aligned to 4KB, it will be rounded up to the nearest multiple of 4KB.`,
 		Export: true,

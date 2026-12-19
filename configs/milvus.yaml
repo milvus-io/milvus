@@ -1458,7 +1458,7 @@ common:
   # This is independent of diskWriteMode (buffered/direct).
   diskWriteBackend: pool
   diskWriteLowPriorityIdle: true # Use the IDLE I/O class for LOW io_uring writes. Disable to leave ioprio at zero (thread default). Applies to newly prepared requests.
-  # Sequential FileWriter buffer size in KB, used for both 'direct' and 'buffered' modes, default is 64KB.
+  # Sequential FileWriter buffer size in KB. Applied in direct mode. Buffered mode keeps the last applied size, initially 64 KB.
   # File-backed chunk plans use fixed 1 MiB staging blocks instead.
   # Current valid range is [4, 65536]. If the value is not aligned to 4KB, it will be rounded up to the nearest multiple of 4KB.
   diskWriteBufferSizeKb: 64

@@ -207,9 +207,12 @@ func ResizeAllPools(evt *config.Event) {
 }
 
 func (node *QueryNode) reconfigAsyncFileIO(evt *config.Event) {
-	if !evt.HasUpdated {
-		return
+	if evt.HasUpdated {
+		node.refreshAsyncFileIO()
 	}
+}
+
+func (node *QueryNode) refreshAsyncFileIO() {
 	node.diskWriterMu.Lock()
 	defer node.diskWriterMu.Unlock()
 	if node.diskWriterRefreshPending {
@@ -288,6 +291,8 @@ func (node *QueryNode) RegisterSegcoreConfigWatcher() {
 		config.NewHandler("common.diskWriteRateLimiter.middlePriorityRatio", node.ReconfigDiskFileWriterParams))
 	pt.Watch(pt.CommonCfg.DiskWriteRateLimiterLowPriorityRatio.Key,
 		config.NewHandler("common.diskWriteRateLimiter.lowPriorityRatio", node.ReconfigDiskFileWriterParams))
+	// Watch does not replay changes made while InitQueryNode was running.
+	node.refreshAsyncFileIO()
 	pt.Watch(pt.QueryNodeCfg.LoadFieldDataCellTargetSizeBytes.Key,
 		config.NewHandler("queryNode.segcore.load.fieldData.cellTargetSizeBytes", func(evt *config.Event) {
 			if !evt.HasUpdated {
