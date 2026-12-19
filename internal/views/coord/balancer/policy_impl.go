@@ -11,6 +11,7 @@ import (
 
 // DefaultBalancePolicy computes placements against the cache and its pinned planning state.
 type DefaultBalancePolicy struct {
+	slow     slowStart
 	feedback ViewFeedbackReader
 	mu       sync.Mutex
 }
@@ -86,7 +87,14 @@ func (p *DefaultBalancePolicy) Plan(reader balancercache.Reader, dirty []qviews.
 	}
 
 	projectedRows := initialProjectedRows(snap.NodesMap())
+	lost := p.slow.observe(snap)
+	pending := len(p.slow.ramps) > 0
 	for _, candidate := range candidates {
+		if candidate.optional && pending {
+			snap.virtual = p.slow.project(snap.priorityNow, projectedRows, lost)
+			clear(lost)
+			pending = false
+		}
 		oldRows := currentShardRows(snap, candidate.shardID)
 		subtractRows(projectedRows, oldRows)
 		result := allocate(snap, candidate.shardID, projectedRows, candidate.optional)
@@ -102,7 +110,24 @@ func (p *DefaultBalancePolicy) Plan(reader balancercache.Reader, dirty []qviews.
 		snap.acceptRows(candidate.shardID, result.rowsByNode)
 		plan.Prepares[candidate.shardID] = result.materialize(snap, candidate.shardID)
 		addRows(projectedRows, result.rowsByNode)
+		// Recovery may span multiple bounded batches after the topology event.
+		if !candidate.optional && len(p.slow.ramps) > 0 {
+			replica := findReplica(snap.ConfigForShard(candidate.shardID), candidate.shardID.ReplicaID)
+			if replica != nil {
+				for node := range oldRows {
+					if group, ok := p.slow.members[node]; !ok || group != replica.ResourceGroup {
+						lost[replica.ResourceGroup] = true
+						pending = true
+						break
+					}
+				}
+			}
+		}
 	}
+	if pending && len(lost) > 0 {
+		p.slow.project(snap.priorityNow, projectedRows, lost)
+	}
+	snap.virtual = virtualLoads{}
 
 	sort.Slice(plan.Releases, func(i, j int) bool {
 		return shardLess(plan.Releases[i], plan.Releases[j])

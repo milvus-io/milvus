@@ -1,0 +1,115 @@
+package balancer
+
+import "time"
+
+// slowStart is owned by the serialized policy. The first snapshot establishes
+// membership, so restarting a coordinator does not throttle the entire cluster.
+type slowStart struct {
+	members map[int64]string
+	ramps   map[int64]loadRamp
+	window  time.Duration
+}
+
+type loadRamp struct {
+	start, end time.Time
+	load       float64
+}
+
+func (r loadRamp) at(now time.Time) float64 {
+	if !now.Before(r.end) {
+		return 0
+	}
+	return r.load * float64(r.end.Sub(now)) / float64(r.end.Sub(r.start))
+}
+
+type virtualLoads struct {
+	byNode  map[int64]float64
+	byGroup map[string]float64
+}
+
+// observe starts a simultaneous batch at the same pre-join mean. Recompute
+// offsets only for groups that lost capacity or completed recovery work.
+func (s *slowStart) observe(p *planningContext) map[string]bool {
+	window := p.config.SlowStartWindow
+	if window <= 0 {
+		*s = slowStart{}
+		return nil
+	}
+	now := p.priorityNow
+	current := make(map[int64]string, len(p.nodes))
+	for id, n := range p.nodes {
+		if n.Alive && !n.Stopping {
+			current[id] = n.ResourceGroup
+		}
+	}
+	if s.members == nil || s.window != window {
+		*s = slowStart{current, make(map[int64]loadRamp), window}
+		return nil
+	}
+	lost := make(map[string]bool)
+	previous := make(map[string]int)
+	for id, g := range s.members {
+		previous[g]++
+		if next, ok := current[id]; !ok || next != g {
+			lost[g] = true
+			delete(s.ramps, id)
+		}
+	}
+	for id, r := range s.ramps {
+		if !now.Before(r.end) {
+			delete(s.ramps, id)
+		}
+	}
+	for id, g := range current {
+		if old, ok := s.members[id]; ok && old == g {
+			continue
+		}
+		count := previous[g]
+		if count == 0 {
+			continue
+		}
+		if group := p.GetResourceGroup(g); group != nil {
+			mean := float64(group.Demand(count)) / float64(count)
+			if mean > 0 {
+				s.ramps[id] = loadRamp{now, now.Add(window), mean}
+			}
+		}
+	}
+	s.members = current
+	return lost
+}
+
+// Use the post-Must projected target, never the virtual load, to measure
+// remaining headroom. Without a stable peer, drop the offset for this group.
+func (s *slowStart) project(now time.Time, rows map[int64]int64, lost map[string]bool) virtualLoads {
+	if len(s.ramps) == 0 {
+		return virtualLoads{}
+	}
+	sums := make(map[string]float64)
+	counts := make(map[string]int)
+	if len(lost) > 0 {
+		for id, g := range s.members {
+			if _, ramping := s.ramps[id]; !ramping && lost[g] {
+				sums[g] += float64(rows[id])
+				counts[g]++
+			}
+		}
+	}
+	loads := virtualLoads{make(map[int64]float64), make(map[string]float64)}
+	for id, r := range s.ramps {
+		g := s.members[id]
+		value := r.at(now)
+		if lost[g] {
+			mean := sums[g] / float64(max(1, counts[g]))
+			value = min(value, max(0, mean-float64(rows[id])))
+			if value == 0 {
+				delete(s.ramps, id)
+				continue
+			}
+			s.ramps[id] = loadRamp{now, r.end, value}
+		}
+		loads.byNode[id] = value
+		loads.byGroup[g] += value
+	}
+	return loads
+}
