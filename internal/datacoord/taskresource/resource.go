@@ -137,7 +137,7 @@ func Index(fieldSize int64, isVectorIndex bool) taskcommon.Resource {
 	if isVectorIndex {
 		return taskcommon.Resource{
 			CPU:    max(cfg.TaskResourceVectorIndexCPU.GetAsInt64(), 1),
-			Memory: scaledMemory(fieldSize, cfg.TaskResourceIndexMemoryFactor.GetAsFloat()),
+			Memory: scaledMemory(fieldSize, cfg.TaskResourceVectorIndexMemoryFactor.GetAsFloat()),
 		}
 	}
 	return taskcommon.Resource{
@@ -159,13 +159,13 @@ const dictionaryMemoryFloor = 512 << 20
 // input before scaling it for admission. Readers use the unscaled read basis.
 func DictionaryBuild(job indexpb.StatsSubJob, inputSize int64) taskcommon.Resource {
 	cfg := &paramtable.Get().DataCoordCfg
-	cpu, factor := &cfg.TaskResourceTextStatsCPU, &cfg.TaskResourceTextStatsMemoryFactor
+	cpu := &cfg.TaskResourceTextStatsCPU
 	if job == indexpb.StatsSubJob_JsonKeyIndexJob {
-		cpu, factor = &cfg.TaskResourceJSONKeyStatsCPU, &cfg.TaskResourceJSONKeyStatsMemoryFactor
+		cpu = &cfg.TaskResourceJSONKeyStatsCPU
 	}
 	return taskcommon.Resource{
 		CPU:    max(cpu.GetAsInt64(), 1),
-		Memory: scaledMemory(max(inputSize, dictionaryMemoryFloor), factor.GetAsFloat()),
+		Memory: scaledMemory(max(inputSize, dictionaryMemoryFloor), cfg.TaskResourceStatsMemoryFactor.GetAsFloat()),
 	}
 }
 
@@ -190,7 +190,7 @@ func withInlineDictionary(r taskcommon.Resource, schema *schemapb.CollectionSche
 func FMIndex(peakBytes int64) taskcommon.Resource {
 	return taskcommon.Resource{
 		CPU:    ScalarIndexCPU(),
-		Memory: scaledMemory(peakBytes, paramtable.Get().DataCoordCfg.TaskResourceFMIndexMemoryFactor.GetAsFloat()),
+		Memory: scaledMemory(peakBytes, paramtable.Get().DataCoordCfg.TaskResourceScalarIndexMemoryFactor.GetAsFloat()),
 	}
 }
 
@@ -205,7 +205,7 @@ func Stats(inputSize int64) taskcommon.Resource {
 // SortCompaction retains the whole segment, including when run as a stats job.
 func SortCompaction(segmentSize int64, schema *schemapb.CollectionSchema, buildJSON bool) taskcommon.Resource {
 	cfg := &paramtable.Get().DataCoordCfg
-	factor := cfg.TaskResourceSortMemoryFactor.GetAsFloat()
+	factor := cfg.TaskResourceCompactionMemoryFactor.GetAsFloat()
 	r := taskcommon.Resource{
 		CPU:    max(cfg.TaskResourceSortCPU.GetAsInt64(), 1),
 		Memory: scaledMemory(segmentSize, factor),
@@ -222,10 +222,7 @@ func compactionMemory(basis, residentBytes int64, factor float64) int64 {
 
 func MixCompaction(inputSize, residentBytes, maxSegmentSize int64, schema *schemapb.CollectionSchema, mergeSort bool) taskcommon.Resource {
 	cfg := &paramtable.Get().DataCoordCfg
-	factor := cfg.TaskResourceMergeSplitMemoryFactor.GetAsFloat()
-	if mergeSort {
-		factor = cfg.TaskResourceMergeSortMemoryFactor.GetAsFloat()
-	}
+	factor := cfg.TaskResourceCompactionMemoryFactor.GetAsFloat()
 	basis := BoundedSegmentBasis(inputSize, maxSegmentSize)
 	r := taskcommon.Resource{CPU: MixCompactionCPU(), Memory: compactionMemory(basis, residentBytes, factor)}
 	if mergeSort {
@@ -238,7 +235,7 @@ func MixCompaction(inputSize, residentBytes, maxSegmentSize int64, schema *schem
 // basis. The charge can include a delete map or a dictionary floor, neither
 // of which may inflate a reader or writer buffer.
 func BumpSchemaVersion(segment *meta.SegmentInfo, schema *schemapb.CollectionSchema, target int64) (taskcommon.Resource, int64) {
-	factor := paramtable.Get().DataCoordCfg.TaskResourceBumpSchemaVersionMemoryFactor.GetAsFloat()
+	factor := paramtable.Get().DataCoordCfg.TaskResourceCompactionMemoryFactor.GetAsFloat()
 	if size, ok := schemaAppendSize(segment, schema); ok {
 		if size == 0 {
 			return taskcommon.Resource{CPU: MixCompactionCPU(), Memory: ClampMemory(0)}, 0
@@ -375,7 +372,7 @@ func L0Compaction(deltaSize, statsSize int64) taskcommon.Resource {
 	basis := L0Basis(deltaSize, statsSize)
 	return taskcommon.Resource{
 		CPU:    L0CompactionCPU(),
-		Memory: scaledMemory(basis, paramtable.Get().DataCoordCfg.TaskResourceL0CompactionMemoryFactor.GetAsFloat()),
+		Memory: scaledMemory(basis, paramtable.Get().DataCoordCfg.TaskResourceCompactionMemoryFactor.GetAsFloat()),
 	}
 }
 
@@ -402,9 +399,8 @@ func CompactionInputSize(segments []*meta.SegmentInfo, schema *schemapb.Collecti
 func ClusteringCompaction(inputSize, maxSegmentSize int64, key *schemapb.FieldSchema) taskcommon.Resource {
 	cfg := &paramtable.Get().DataCoordCfg
 	basis := BoundedSegmentBasis(inputSize, maxSegmentSize)
-	factor := cfg.TaskResourceVectorClusteringMemoryFactor.GetAsFloat()
+	factor := cfg.TaskResourceCompactionMemoryFactor.GetAsFloat()
 	if key != nil && !typeutil.IsVectorType(key.GetDataType()) {
-		factor = cfg.TaskResourceScalarClusteringMemoryFactor.GetAsFloat()
 		if inputSize > 0 {
 			basis = inputSize
 		}
@@ -419,7 +415,7 @@ func ClusteringCompaction(inputSize, maxSegmentSize int64, key *schemapb.FieldSc
 func Analyze(rawDataSize int64) taskcommon.Resource {
 	return taskcommon.Resource{
 		CPU:    max(paramtable.Get().DataCoordCfg.TaskResourceAnalyzeCPU.GetAsInt64(), 1),
-		Memory: scaledMemory(rawDataSize, paramtable.Get().DataCoordCfg.TaskResourceAnalyzeMemoryFactor.GetAsFloat()),
+		Memory: scaledMemory(rawDataSize, paramtable.Get().DataCoordCfg.TaskResourceCompactionMemoryFactor.GetAsFloat()),
 	}
 }
 
@@ -433,17 +429,17 @@ func importResource(basis, fixedBytes int64, cpu, factor *paramtable.ParamItem) 
 
 func PreImportV2(target, fixedBytes int64) taskcommon.Resource {
 	cfg := &paramtable.Get().DataCoordCfg
-	return importResource(BoundedSegmentBasis(0, target), fixedBytes, &cfg.TaskResourcePreImportV2CPU, &cfg.TaskResourcePreImportV2MemoryFactor)
+	return importResource(BoundedSegmentBasis(0, target), fixedBytes, &cfg.TaskResourcePreImportV2CPU, &cfg.TaskResourceImportMemoryFactor)
 }
 
 func ImportV2(basis, fixedBytes int64) taskcommon.Resource {
 	cfg := &paramtable.Get().DataCoordCfg
-	return importResource(basis, fixedBytes, &cfg.TaskResourceImportV2CPU, &cfg.TaskResourceImportV2MemoryFactor)
+	return importResource(basis, fixedBytes, &cfg.TaskResourceImportV2CPU, &cfg.TaskResourceImportMemoryFactor)
 }
 
 func PreImportV3Scan(target int64) taskcommon.Resource {
 	cfg := &paramtable.Get().DataCoordCfg
-	return importResource(BoundedSegmentBasis(0, target), 0, &cfg.TaskResourcePreImportV3CPU, &cfg.TaskResourcePreImportV3MemoryFactor)
+	return importResource(BoundedSegmentBasis(0, target), 0, &cfg.TaskResourcePreImportV3CPU, &cfg.TaskResourceImportMemoryFactor)
 }
 
 // Only Parquet metadata reads need a footer. Other formats pay the minimum.
@@ -451,18 +447,18 @@ func PreImportV3Metadata(footerBytes int64) taskcommon.Resource {
 	cfg := &paramtable.Get().DataCoordCfg
 	return taskcommon.Resource{
 		CPU:    max(cfg.TaskResourcePreImportV3MetadataCPU.GetAsInt64(), 1),
-		Memory: ClampMemory(scaled(footerBytes, cfg.TaskResourcePreImportV3MetadataMemoryFactor.GetAsFloat())),
+		Memory: ClampMemory(scaled(footerBytes, cfg.TaskResourceImportMemoryFactor.GetAsFloat())),
 	}
 }
 
 func Reshard(sourceBytes, target int64) taskcommon.Resource {
 	cfg := &paramtable.Get().DataCoordCfg
-	return importResource(BoundedSegmentBasis(sourceBytes, target), 0, &cfg.TaskResourceReshardCPU, &cfg.TaskResourceReshardMemoryFactor)
+	return importResource(BoundedSegmentBasis(sourceBytes, target), 0, &cfg.TaskResourceReshardCPU, &cfg.TaskResourceImportMemoryFactor)
 }
 
 func ImportV3(sourceBytes, target int64) taskcommon.Resource {
 	cfg := &paramtable.Get().DataCoordCfg
-	return importResource(BoundedSegmentBasis(sourceBytes, target), 0, &cfg.TaskResourceImportV3CPU, &cfg.TaskResourceImportV3MemoryFactor)
+	return importResource(BoundedSegmentBasis(sourceBytes, target), 0, &cfg.TaskResourceImportV3CPU, &cfg.TaskResourceImportMemoryFactor)
 }
 
 // ImportNodeMemoryShare is the fraction of a worker's memory that the import
@@ -476,14 +472,14 @@ func ImportNodeMemoryShare() float64 {
 
 // ImportTaskNodeMemoryShare applies only to snapshot import reservations.
 func ImportTaskNodeMemoryShare() float64 {
-	return paramtable.Get().DataCoordCfg.TaskResourceImportV2MemoryFactor.GetAsFloat() * ImportNodeMemoryShare()
+	return paramtable.Get().DataCoordCfg.TaskResourceImportMemoryFactor.GetAsFloat() * ImportNodeMemoryShare()
 }
 
 // CopySegment returns the shared scheduling budget for export and restore copies.
 func CopySegment() taskcommon.Resource {
 	return taskcommon.Resource{
 		CPU:    DefaultCPU(),
-		Memory: scaledMemory(paramtable.Get().DataCoordCfg.TaskResourceCopySegmentMemory.GetAsSize(), paramtable.Get().DataCoordCfg.TaskResourceCopySegmentMemoryFactor.GetAsFloat()),
+		Memory: scaledMemory(paramtable.Get().DataCoordCfg.TaskResourceCopySegmentMemory.GetAsSize(), paramtable.Get().DataCoordCfg.TaskResourceImportMemoryFactor.GetAsFloat()),
 	}
 }
 
@@ -496,7 +492,7 @@ func CopySegment() taskcommon.Resource {
 func ExternalRefresh() taskcommon.Resource {
 	return taskcommon.Resource{
 		CPU:    ExternalRefreshCPU(),
-		Memory: scaledMemory(paramtable.Get().DataCoordCfg.TaskResourceExternalRefreshMemory.GetAsSize(), paramtable.Get().DataCoordCfg.TaskResourceExternalRefreshMemoryFactor.GetAsFloat()),
+		Memory: scaledMemory(paramtable.Get().DataCoordCfg.TaskResourceExternalRefreshMemory.GetAsSize(), paramtable.Get().DataCoordCfg.TaskResourceImportMemoryFactor.GetAsFloat()),
 	}
 }
 

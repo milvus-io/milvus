@@ -44,6 +44,8 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 	if err != nil {
 		return nil, err
 	}
+	// MergeSort owns the asynchronous record handoff, including segment finalization.
+	writer.syncClose = true
 
 	budget := taskcost.NewBudget(compactionReadBasis(plan))
 	writer.setWriteBudget(budget.WriteBufferBytes(1))

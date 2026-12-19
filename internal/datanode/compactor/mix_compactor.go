@@ -243,6 +243,7 @@ func (t *mixCompactionTask) mergeSplit(
 
 	budget := taskcost.NewBudget(compactionReadBasis(t.plan))
 	mWriter.setWriteBudget(budget.WriteBufferBytes(1))
+	mWriter.syncClose = true
 	readBufferSize := budget.ReadBatchBytes(1)
 	for _, seg := range t.plan.GetSegmentBinlogs() {
 		del, exp, err := t.writeSegment(ctx, seg, mWriter, pkField, writerSchema, readBufferSize)
@@ -328,6 +329,8 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 
 	records := storage.NewRecordIterator(reader)
 	defer records.Release()
+	var output storage.RecordOutput
+	defer output.Wait()
 	for {
 		var r storage.Record
 		r, err = records.Next()
@@ -419,7 +422,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 					if out != rec {
 						defer out.Release()
 					}
-					return mWriter.Write(out)
+					return output.Write(out, mWriter.Write)
 				}()
 				if err != nil {
 					rb.Release()
@@ -430,7 +433,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 			rb.Release()
 		} else {
 			out := overwriteRecordTimestamps(r, seg.GetCommitTimestamp())
-			err := mWriter.Write(out)
+			err := output.Write(out, mWriter.Write)
 			if out != r {
 				out.Release()
 			}
@@ -442,6 +445,9 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 		cleanupMaterializedRecord(r)
 	}
 
+	if err = output.Wait(); err != nil {
+		return 0, 0, err
+	}
 	deltalogDeleteEntriesCount := len(delta)
 	deletedRowCount = int64(entityFilter.GetDeletedCount())
 	expiredRowCount = int64(entityFilter.GetExpiredCount())
