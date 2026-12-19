@@ -36,7 +36,7 @@ func TestHTTPConfig_Init(t *testing.T) {
 	assert.Equal(t, cfg.EnablePprof.GetAsBool(), true)
 	assert.Equal(t, cfg.DQLAdmissionEnabled.GetAsBool(), true)
 	assert.Equal(t, 5*time.Second, cfg.ReadHeaderTimeout.GetAsDurationByParse())
-	assert.Equal(t, time.Duration(0), cfg.ReadTimeout.GetAsDurationByParse())
+	assert.Equal(t, 30*time.Second, cfg.ReadTimeout.GetAsDurationByParse())
 	assert.Equal(t, time.Duration(0), cfg.WriteTimeout.GetAsDurationByParse())
 	assert.Equal(t, 300*time.Second, cfg.IdleTimeout.GetAsDurationByParse())
 	assert.Equal(t, 16777216, cfg.MaxHeaderBytes.GetAsInt())
