@@ -401,17 +401,6 @@ type commonConfig struct {
 	ManifestFFIConcurrency              ParamItem `refreshable:"false"`
 	SimdType                            ParamItem `refreshable:"false"`
 
-	DiskWriteMode         ParamItem `refreshable:"true"`
-	DiskWriteBufferSizeKb ParamItem `refreshable:"true"`
-	DiskWriteNumThreads   ParamItem `refreshable:"true"`
-
-	DiskWriteRateLimiterRefillPeriodUs      ParamItem `refreshable:"true"`
-	DiskWriteRateLimiterAvgKBps             ParamItem `refreshable:"true"`
-	DiskWriteRateLimiterMaxBurstKBps        ParamItem `refreshable:"true"`
-	DiskWriteRateLimiterHighPriorityRatio   ParamItem `refreshable:"true"`
-	DiskWriteRateLimiterMiddlePriorityRatio ParamItem `refreshable:"true"`
-	DiskWriteRateLimiterLowPriorityRatio    ParamItem `refreshable:"true"`
-
 	AuthorizationEnabled        ParamItem `refreshable:"false"`
 	AdminAuthEnabled            ParamItem `refreshable:"true"`
 	SuperUsers                  ParamItem `refreshable:"true"`
@@ -1113,97 +1102,6 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 		Export:       true,
 	}
 	p.DataNodeReaderThreadPoolCoefficient.Init(base.mgr)
-
-	p.DiskWriteMode = ParamItem{
-		Key:          "common.diskWriteMode",
-		Version:      "2.6.0",
-		DefaultValue: "buffered",
-		Doc: `This parameter controls the write mode of the local disk, which is used to write temporary data downloaded from remote storage.
-Currently, only QueryNode uses 'common.diskWrite*' parameters. Support for other components will be added in the future.
-The options include 'direct' and 'buffered'. The default value is 'buffered'.`,
-		Export: true,
-	}
-	p.DiskWriteMode.Init(base.mgr)
-
-	p.DiskWriteBufferSizeKb = ParamItem{
-		Key:          "common.diskWriteBufferSizeKb",
-		Version:      "2.6.0",
-		DefaultValue: "64",
-		Doc: `Disk write buffer size in KB, used for both 'direct' and 'buffered' modes, default is 64KB.
-Current valid range is [4, 65536]. If the value is not aligned to 4KB, it will be rounded up to the nearest multiple of 4KB.`,
-		Export: true,
-	}
-	p.DiskWriteBufferSizeKb.Init(base.mgr)
-
-	p.DiskWriteNumThreads = ParamItem{
-		Key:          "common.diskWriteNumThreads",
-		Version:      "2.6.0",
-		DefaultValue: strconv.Itoa(hardware.GetCPUNum()),
-		Doc: `This parameter controls the number of dedicated local file I/O worker threads. The valid range is [0, hardware_concurrency].
-Storage V3 async mmap load uses this pool for Arrow-to-local chunk materialization, file writes, and mmap finalization.
-Synchronous FileWriter callers execute on their own threads and are not limited by this parameter.
-For example, set this parameter to 1 to serialize tasks in the dedicated local file I/O pool.
-When unset, defaults to the CPU count reported by Milvus at initialization.
-Explicit 0 disables the dedicated pool; async local file work falls back to the async load executor.`,
-		Export: false,
-	}
-	p.DiskWriteNumThreads.Init(base.mgr)
-
-	p.DiskWriteRateLimiterRefillPeriodUs = ParamItem{
-		Key:          "common.diskWriteRateLimiter.refillPeriodUs",
-		Version:      "2.6.0",
-		DefaultValue: "100000",
-		Doc:          "refill period in microseconds if disk rate limiter is enabled, default is 100000us (100ms)",
-		Export:       true,
-	}
-	p.DiskWriteRateLimiterRefillPeriodUs.Init(base.mgr)
-
-	p.DiskWriteRateLimiterAvgKBps = ParamItem{
-		Key:          "common.diskWriteRateLimiter.avgKBps",
-		Version:      "2.6.0",
-		DefaultValue: "262144",
-		Doc:          "average kilobytes per second if disk rate limiter is enabled, default is 262144KB/s (256MB/s)",
-		Export:       true,
-	}
-	p.DiskWriteRateLimiterAvgKBps.Init(base.mgr)
-
-	p.DiskWriteRateLimiterMaxBurstKBps = ParamItem{
-		Key:          "common.diskWriteRateLimiter.maxBurstKBps",
-		Version:      "2.6.0",
-		DefaultValue: "524288",
-		Doc:          "max burst kilobytes per second if disk rate limiter is enabled, default is 524288KB/s (512MB/s)",
-		Export:       true,
-	}
-	p.DiskWriteRateLimiterMaxBurstKBps.Init(base.mgr)
-
-	p.DiskWriteRateLimiterHighPriorityRatio = ParamItem{
-		Key:          "common.diskWriteRateLimiter.highPriorityRatio",
-		Version:      "2.6.0",
-		DefaultValue: "-1",
-		Doc: `amplification ratio for high priority tasks if disk rate limiter is enabled, value <= 0 means ratio limit is disabled.
-The ratio is the multiplication factor of the configured bandwidth.
-For example, if the rate limit is 100KB/s, and the high priority ratio is 2, then the high priority tasks will be limited to 200KB/s.`,
-		Export: true,
-	}
-	p.DiskWriteRateLimiterHighPriorityRatio.Init(base.mgr)
-
-	p.DiskWriteRateLimiterMiddlePriorityRatio = ParamItem{
-		Key:          "common.diskWriteRateLimiter.middlePriorityRatio",
-		Version:      "2.6.0",
-		DefaultValue: "-1",
-		Doc:          "amplification ratio for middle priority tasks if disk rate limiter is enabled, value <= 0 means ratio limit is disabled",
-		Export:       true,
-	}
-	p.DiskWriteRateLimiterMiddlePriorityRatio.Init(base.mgr)
-
-	p.DiskWriteRateLimiterLowPriorityRatio = ParamItem{
-		Key:          "common.diskWriteRateLimiter.lowPriorityRatio",
-		Version:      "2.6.0",
-		DefaultValue: "-1",
-		Doc:          "amplification ratio for low priority tasks if disk rate limiter is enabled, value <= 0 means ratio limit is disabled",
-		Export:       true,
-	}
-	p.DiskWriteRateLimiterLowPriorityRatio.Init(base.mgr)
 
 	p.BuildIndexThreadPoolRatio = ParamItem{
 		Key:          "common.buildIndexThreadPoolRatio",
@@ -5002,6 +4900,17 @@ type queryNodeConfig struct {
 	// as CPUNum * factor.
 	DeletePoolSizeFactor ParamItem `refreshable:"true"`
 
+	DiskWriteMode                  ParamItem `refreshable:"true"`
+	DiskWriteBufferSizeKb          ParamItem `refreshable:"true"`
+	LocalFileIOThreadPoolSizeRatio ParamItem `refreshable:"true"`
+
+	DiskWriteRateLimiterRefillPeriodUs      ParamItem `refreshable:"true"`
+	DiskWriteRateLimiterAvgKBps             ParamItem `refreshable:"true"`
+	DiskWriteRateLimiterMaxBurstKBps        ParamItem `refreshable:"true"`
+	DiskWriteRateLimiterHighPriorityRatio   ParamItem `refreshable:"true"`
+	DiskWriteRateLimiterMiddlePriorityRatio ParamItem `refreshable:"true"`
+	DiskWriteRateLimiterLowPriorityRatio    ParamItem `refreshable:"true"`
+
 	// Load settings are internal and independent of the persisted storage format.
 	LoadAsyncReadEnabled             ParamItem `refreshable:"true"`
 	LoadExecutorThreads              ParamItem `refreshable:"true"`
@@ -5093,6 +5002,50 @@ func formatDurationWithMillisecondFallback(v string) string {
 		return v + "ms"
 	}
 	return v
+}
+
+// DiskWriterSettings holds the values passed to one native configuration update.
+type DiskWriterSettings struct {
+	Mode                string
+	BufferSizeKb        uint64
+	Workers             int
+	RefillPeriodUs      int64
+	MaxBurstKBps        int64
+	AvgKBps             int64
+	HighPriorityRatio   int
+	MiddlePriorityRatio int
+	LowPriorityRatio    int
+}
+
+// ResolveDiskWriterSettings bypasses the numeric cache. A legacy key can
+// change while the primary key used to validate cached values stays unchanged.
+func (p *queryNodeConfig) ResolveDiskWriterSettings() DiskWriterSettings {
+	return DiskWriterSettings{
+		Mode:                p.DiskWriteMode.GetValue(),
+		BufferSizeKb:        getAsUint64(p.DiskWriteBufferSizeKb.GetValue()),
+		Workers:             p.LocalFileIOWorkers(),
+		RefillPeriodUs:      getAsInt64(p.DiskWriteRateLimiterRefillPeriodUs.GetValue()),
+		MaxBurstKBps:        getAsInt64(p.DiskWriteRateLimiterMaxBurstKBps.GetValue()),
+		AvgKBps:             getAsInt64(p.DiskWriteRateLimiterAvgKBps.GetValue()),
+		HighPriorityRatio:   getAsInt(p.DiskWriteRateLimiterHighPriorityRatio.GetValue()),
+		MiddlePriorityRatio: getAsInt(p.DiskWriteRateLimiterMiddlePriorityRatio.GetValue()),
+		LowPriorityRatio:    getAsInt(p.DiskWriteRateLimiterLowPriorityRatio.GetValue()),
+	}
+}
+
+// LocalFileIOWorkers resolves the ratio before converting it to a native int.
+func (p *queryNodeConfig) LocalFileIOWorkers() int {
+	cores := hardware.GetCPUNum()
+	ratio, err := strconv.ParseFloat(p.LocalFileIOThreadPoolSizeRatio.GetValue(), 64)
+	workers := float64(cores) * ratio
+	if err != nil || ratio < 0 || math.IsNaN(workers) || workers > math.MaxInt32 {
+		return cores
+	}
+	// A decimal ratio such as 0.14 on 50 cores can land one ULP above 7.
+	if workers > 1 {
+		workers = math.Nextafter(workers, 0)
+	}
+	return int(math.Ceil(workers))
 }
 
 // ResolveLoadAdmissionLimits returns QueryNode's effective byte and slot limits.
@@ -6598,6 +6551,42 @@ user-task-polling:
 		},
 	}
 	p.LoadFieldDataCellTargetSizeBytes.Init(base.mgr)
+
+	const localIO = "queryNode.segcore.load.localFileIO."
+	p.LocalFileIOThreadPoolSizeRatio = ParamItem{
+		Key:          localIO + "threadPoolSizeRatio",
+		Version:      "3.1.0",
+		DefaultValue: "1",
+		Doc:          "Dedicated file workers per CPU, rounded up to at most 1024. Zero uses ASYNC_LOAD.",
+		Export:       false,
+	}
+	p.LocalFileIOThreadPoolSizeRatio.Init(base.mgr)
+
+	// Preserve the existing disk writer keys as fallbacks during migration.
+	initWriter := func(item *ParamItem, key, legacy, value, doc string) {
+		*item = ParamItem{
+			Key:          localIO + key,
+			FallbackKeys: []string{"common.diskWrite" + legacy},
+			Version:      "2.6.0",
+			DefaultValue: value,
+			Doc:          doc,
+			Export:       false,
+		}
+		item.Init(base.mgr)
+	}
+	initWriter(&p.DiskWriteMode, "writeMode", "Mode", "buffered", "Local file write mode (buffered or direct).")
+	initWriter(&p.DiskWriteBufferSizeKb, "writeBufferSizeKb", "BufferSizeKb", "64",
+		"Per-writer buffer in KiB for buffered and direct writes at all priorities. Clamped to [4, 65536] and rounded up to a multiple of 4 KiB.")
+	initLimit := func(item *ParamItem, key, value, doc string) {
+		initWriter(item, "rateLimiter."+key, "RateLimiter."+key, value, doc)
+	}
+	initLimit(&p.DiskWriteRateLimiterRefillPeriodUs, "refillPeriodUs", "100000", "Refill period in microseconds.")
+	initLimit(&p.DiskWriteRateLimiterAvgKBps, "avgKBps", "262144", "Average write rate in KiB/s.")
+	initLimit(&p.DiskWriteRateLimiterMaxBurstKBps, "maxBurstKBps", "524288", "Burst write rate in KiB/s.")
+	const ratioDoc = "Integer bandwidth multiplier for this priority. Non-positive values disable limiting."
+	initLimit(&p.DiskWriteRateLimiterHighPriorityRatio, "highPriorityRatio", "-1", ratioDoc)
+	initLimit(&p.DiskWriteRateLimiterMiddlePriorityRatio, "middlePriorityRatio", "-1", ratioDoc)
+	initLimit(&p.DiskWriteRateLimiterLowPriorityRatio, "lowPriorityRatio", "-1", ratioDoc)
 
 	p.LoadAsyncReadEnabled = ParamItem{
 		Key:          "queryNode.segcore.load.asyncReadEnabled",

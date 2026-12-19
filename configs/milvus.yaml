@@ -1470,23 +1470,6 @@ common:
   # Valid values: [auto, avx512, avx2, avx, sse4_2]
   # This configuration is only used by querynode and indexnode, it selects CPU instruction set for Searching and Index-building.
   simdType: auto
-  # This parameter controls the write mode of the local disk, which is used to write temporary data downloaded from remote storage.
-  # Currently, only QueryNode uses 'common.diskWrite*' parameters. Support for other components will be added in the future.
-  # The options include 'direct' and 'buffered'. The default value is 'buffered'.
-  diskWriteMode: buffered
-  # Disk write buffer size in KB, used for both 'direct' and 'buffered' modes, default is 64KB.
-  # Current valid range is [4, 65536]. If the value is not aligned to 4KB, it will be rounded up to the nearest multiple of 4KB.
-  diskWriteBufferSizeKb: 64
-  diskWriteRateLimiter:
-    refillPeriodUs: 100000 # refill period in microseconds if disk rate limiter is enabled, default is 100000us (100ms)
-    avgKBps: 262144 # average kilobytes per second if disk rate limiter is enabled, default is 262144KB/s (256MB/s)
-    maxBurstKBps: 524288 # max burst kilobytes per second if disk rate limiter is enabled, default is 524288KB/s (512MB/s)
-    # amplification ratio for high priority tasks if disk rate limiter is enabled, value <= 0 means ratio limit is disabled.
-    # The ratio is the multiplication factor of the configured bandwidth.
-    # For example, if the rate limit is 100KB/s, and the high priority ratio is 2, then the high priority tasks will be limited to 200KB/s.
-    highPriorityRatio: -1
-    middlePriorityRatio: -1 # amplification ratio for middle priority tasks if disk rate limiter is enabled, value <= 0 means ratio limit is disabled
-    lowPriorityRatio: -1 # amplification ratio for low priority tasks if disk rate limiter is enabled, value <= 0 means ratio limit is disabled
   security:
     authorizationEnabled: false
     # Whether the metrics port (default 9091) requires root HTTP Basic authentication
