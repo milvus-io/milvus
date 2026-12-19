@@ -3,18 +3,24 @@ package querycoord
 import (
 	"context"
 	"sort"
+	"strings"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/protobuf/proto"
 
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
+	memkv "github.com/milvus-io/milvus/internal/kv/mem"
 	"github.com/milvus-io/milvus/internal/kv/mocks"
 	. "github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/compressor"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -300,6 +306,80 @@ func (suite *CatalogTestSuite) TestCollectionTarget() {
 	// test invalid message
 	err = suite.catalog.SaveCollectionTargets(ctx)
 	suite.Error(err)
+}
+
+type fakeTargetMetaKV struct{ kv.MetaKv }
+
+func TestCatalog_CollectionTargets_RoundTrip(t *testing.T) {
+	ctx := t.Context()
+	store := memkv.NewMemoryKV()
+	catalog := Catalog{cli: &fakeTargetMetaKV{}}
+	save := mockey.Mock((*fakeTargetMetaKV).MultiSave).To(
+		func(_ *fakeTargetMetaKV, ctx context.Context, kvs map[string]string) error {
+			return store.MultiSave(ctx, kvs)
+		}).Build()
+	defer save.UnPatch()
+	walk := mockey.Mock((*fakeTargetMetaKV).WalkWithPrefix).To(
+		func(_ *fakeTargetMetaKV, ctx context.Context, prefix string, size int, fn func([]byte, []byte) error) error {
+			return store.WalkWithPrefix(ctx, prefix, size, fn)
+		}).Build()
+	defer walk.UnPatch()
+	small := &querypb.CollectionTarget{CollectionID: 1, Version: 11}
+	large := &querypb.CollectionTarget{
+		CollectionID:   2,
+		ChannelTargets: []*querypb.ChannelTarget{{ChannelName: strings.Repeat("x", 1<<20)}},
+	}
+	require.Less(t, proto.Size(small), 1<<20)
+	require.Greater(t, proto.Size(large), 1<<20)
+
+	require.NoError(t, catalog.SaveCollectionTargets(ctx, small, large))
+	got, err := catalog.GetCollectionTargets(ctx)
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	require.True(t, proto.Equal(small, got[1]))
+	require.True(t, proto.Equal(large, got[2]))
+}
+
+func TestCatalog_CollectionTargets_CanceledSave(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	catalog := Catalog{cli: &fakeTargetMetaKV{}}
+	save := mockey.Mock((*fakeTargetMetaKV).MultiSave).Return(context.DeadlineExceeded).Build()
+	defer save.UnPatch()
+
+	// Invalid UTF-8 would make proto.Marshal fail if cancellation were checked too late.
+	target := &querypb.CollectionTarget{ChannelTargets: []*querypb.ChannelTarget{{ChannelName: "\xff"}}}
+	require.ErrorIs(t, catalog.SaveCollectionTargets(ctx, target), context.Canceled)
+	require.ErrorIs(t, catalog.SaveCollectionTargets(ctx), context.Canceled)
+	require.Zero(t, save.MockTimes())
+
+	// An empty batch with a live context must still propagate the store error.
+	require.ErrorIs(t, catalog.SaveCollectionTargets(t.Context()), context.DeadlineExceeded)
+	require.Equal(t, 1, save.MockTimes())
+}
+
+func TestCatalog_CollectionTargets_SkipCorruptData(t *testing.T) {
+	catalog := Catalog{cli: &fakeTargetMetaKV{}}
+	valid := &querypb.CollectionTarget{CollectionID: 2, Version: 42}
+	data, err := proto.Marshal(valid)
+	require.NoError(t, err)
+	walk := mockey.Mock((*fakeTargetMetaKV).WalkWithPrefix).To(
+		func(_ *fakeTargetMetaKV, _ context.Context, _ string, _ int, fn func([]byte, []byte) error) error {
+			if err := fn([]byte(encodeCollectionTargetKey(1)), []byte("invalid zstd")); err != nil {
+				return err
+			}
+			if err := fn([]byte(encodeCollectionTargetKey(3)), nil); err != nil {
+				return err
+			}
+			return fn([]byte(encodeCollectionTargetKey(2)), compressor.ZstdCompressBytes(data, nil))
+		}).Build()
+	defer walk.UnPatch()
+
+	got, err := catalog.GetCollectionTargets(t.Context())
+	require.NoError(t, err)
+	require.NotContains(t, got, int64(0))
+	require.Len(t, got, 1)
+	require.True(t, proto.Equal(valid, got[2]))
 }
 
 func (suite *CatalogTestSuite) TestRemoveCollectionTargets() {
