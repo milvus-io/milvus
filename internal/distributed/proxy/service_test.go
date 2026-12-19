@@ -957,7 +957,7 @@ func Test_NewServer_HTTPServer_TimeoutDefaults(t *testing.T) {
 	// in the default (shared-port) deployment this Server also carries external
 	// gRPC traffic, and Go's HTTP/2 implementation arms per-stream deadlines
 	// directly from these two fields, which would cut long-running gRPC RPCs.
-	// The REST-only equivalent is httpserver.BodyDeadlineMiddleware.
+	// The REST-only equivalent is httpserver.WrapWithBodyDeadline.
 	assert.Equal(t, time.Duration(0), server.httpServer.ReadTimeout)
 	assert.Equal(t, time.Duration(0), server.httpServer.WriteTimeout)
 	assert.Equal(t, 300*time.Second, server.httpServer.IdleTimeout)
@@ -984,7 +984,7 @@ func Test_NewServer_HTTPServer_TimeoutConfigOverrides(t *testing.T) {
 
 	assert.Equal(t, 7*time.Second, server.httpServer.ReadHeaderTimeout)
 	// proxy.http.readTimeout/writeTimeout must never reach the shared http.Server
-	// regardless of value -- they are consumed only by BodyDeadlineMiddleware,
+	// regardless of value -- they are consumed only by WrapWithBodyDeadline,
 	// which is REST-specific and cannot affect gRPC traffic. This guards against
 	// accidentally re-wiring them into the http.Server{} literal again.
 	assert.Equal(t, time.Duration(0), server.httpServer.ReadTimeout)

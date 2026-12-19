@@ -57,6 +57,13 @@ import (
 // need to protect against, and it may be a long-running legitimate gRPC
 // call" at this, the earliest possible point -- before h2c.NewHandler, gin's
 // dispatch, or gin's routing have done anything at all.
+//
+// A successful h2c upgrade is not cut by these deadlines afterwards: h2c
+// hijacks the connection, and net/http's Hijack clears all connection
+// deadlines before handing it over.
+//
+// The write deadline counts from request start, so it also covers handler
+// time; proxy.http.writeTimeout therefore defaults to 0 (off). See its doc.
 func WrapWithBodyDeadline(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.ProtoMajor == 2 {

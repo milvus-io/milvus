@@ -17,6 +17,7 @@
 package httpserver
 
 import (
+	"bufio"
 	"io"
 	"net"
 	"net/http"
@@ -26,6 +27,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
 
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -211,4 +214,92 @@ func TestWrapWithBodyDeadline_BoundsPostHandlerDrainWhenHandlerNeverReadsBody(t 
 	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	_, readErr := io.ReadAll(conn)
 	assert.NoError(t, readErr, "connection should close cleanly well within the read deadline, not hang")
+}
+
+// With the shipped defaults only the read deadline is armed. writeTimeout
+// defaults to 0 because a write deadline counts from request start and would
+// drop the response of any request allowed (via Request-Timeout) to run longer.
+func TestWrapWithBodyDeadline_DefaultsArmReadDeadlineOnly(t *testing.T) {
+	paramtable.Get().Reset("proxy.http.readTimeout")
+	paramtable.Get().Reset("proxy.http.writeTimeout")
+
+	handler := WrapWithBodyDeadline(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	rec := &deadlineRecorderWriter{ResponseWriter: httptest.NewRecorder()}
+	req := httptest.NewRequest(http.MethodPost, "/x", nil)
+
+	handler.ServeHTTP(rec, req)
+
+	assert.Equal(t, 1, rec.readDeadlineCalls)
+	assert.Zero(t, rec.writeDeadlineCalls)
+}
+
+func newH2CTestServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	srv := httptest.NewServer(WrapWithBodyDeadline(h2c.NewHandler(inner, &http2.Server{})))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// An "Upgrade: h2c" request with a declared-but-withheld body: h2c reads the
+// whole body itself before any inner handler runs. The deadline armed outside
+// h2c.NewHandler must release that read so the server answers.
+func TestWrapWithBodyDeadline_ReleasesStalledH2CUpgradeBody(t *testing.T) {
+	withTimeouts(t, "150ms", "0s")
+	srv := newH2CTestServer(t)
+
+	conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), time.Second)
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = conn.Write([]byte("POST / HTTP/1.1\r\nHost: x\r\n" +
+		"Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: \r\n" +
+		"Content-Length: 1000000\r\n\r\nonly-a-few-bytes"))
+	require.NoError(t, err)
+
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	status, err := bufio.NewReader(conn).ReadString('\n')
+	require.NoError(t, err, "server never answered the stalled h2c upgrade")
+	assert.Contains(t, status, "500")
+}
+
+// After a successful h2c upgrade, the HTTP/2 connection must outlive
+// readTimeout: net/http's Hijack (used by h2c) clears the deadlines armed by
+// WrapWithBodyDeadline, so they do not carry over to the upgraded connection.
+func TestWrapWithBodyDeadline_UpgradedH2CConnOutlivesReadTimeout(t *testing.T) {
+	withTimeouts(t, "150ms", "0s")
+	srv := newH2CTestServer(t)
+
+	conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), time.Second)
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = conn.Write([]byte("GET / HTTP/1.1\r\nHost: x\r\n" +
+		"Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: \r\n\r\n"))
+	require.NoError(t, err)
+
+	br := bufio.NewReader(conn)
+	status, err := br.ReadString('\n')
+	require.NoError(t, err)
+	require.Contains(t, status, "101")
+	for {
+		line, err := br.ReadString('\n')
+		require.NoError(t, err)
+		if line == "\r\n" {
+			break
+		}
+	}
+	_, err = conn.Write([]byte(http2.ClientPreface))
+	require.NoError(t, err)
+	framer := http2.NewFramer(conn, br)
+	require.NoError(t, framer.WriteSettings())
+
+	time.Sleep(400 * time.Millisecond) // well past readTimeout
+	require.NoError(t, framer.WritePing(false, [8]byte{1}))
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		frame, err := framer.ReadFrame()
+		require.NoError(t, err, "upgraded HTTP/2 connection was closed by a leftover deadline")
+		if ping, ok := frame.(*http2.PingFrame); ok && ping.IsAck() {
+			return
+		}
+	}
 }

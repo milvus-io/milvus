@@ -1,4 +1,4 @@
-# MEP: Bound proxy REST body reads with a per-request read/write deadline
+# MEP: Bound proxy REST body reads with a per-request read deadline
 
 Current state: In Progress
 
@@ -10,282 +10,215 @@ Released: N/A
 
 ## Summary
 
-`proxy.http.readHeaderTimeout` defaults to `5s`, but `proxy.http.readTimeout` defaults
-to `0s` (disabled). `0s` means "no deadline" for the entire request body read. A
-client that sends valid headers with a declared `Content-Length` and then withholds
-(or trickles) the body pins one goroutine, one TCP connection, and one file
-descriptor on the proxy indefinitely, for the cost of a few bytes and an idle
-connection. This happens on every REST route, because every route is wrapped by the
-same `wrapperPost` → `gCtx.ShouldBindBodyWith(...)` body-read call.
+`proxy.http.readTimeout` ships as `0s`, so the proxy waits forever for a REST
+request body. A client can send valid headers with a large `Content-Length` and
+then send nothing more. That pins one goroutine, one connection and one file
+descriptor per request, on every REST route, for the cost of a few bytes.
 
-`proxy.http.writeTimeout` has the identical `0s` gap on the response-writing side and
-is fixed alongside `readTimeout` here.
+This change gives REST requests a 30s body-read deadline by default. It sets the
+deadline per request with `http.ResponseController`, in a wrapper around the whole
+HTTP handler. It does not set `http.Server.ReadTimeout`, because that would also
+cut long-running gRPC calls on the shared port. `proxy.http.writeTimeout` is
+applied the same way, but stays off (`0s`) by default (see
+[Why writeTimeout stays off](#why-writetimeout-stays-off)).
 
-## Revision history
+## Motivation
 
-**Revision 1** set `readTimeout`/`writeTimeout` directly on the shared
-`http.Server{}` (`internal/distributed/proxy/service.go`). PR review (both a
-maintainer pass and an automated multi-agent review) found that this is a real
-regression, not just a style concern: in the **default** deployment
-(`proxy.http.port` empty), this proxy's `http.Server` also carries external gRPC
-traffic over the same shared HTTP/2 listener (`listener_manager.go`'s
-`portShareMode`, `service.go`'s `httpHandler` dispatching to
-`grpcExternalServer.ServeHTTP`), and Go's HTTP/2 implementation
-(`golang.org/x/net/http2/server.go`) arms **per-stream** read/write deadlines
-directly from `Server.ReadTimeout`/`WriteTimeout`. Setting those fields would
-therefore also cut long-running gRPC RPCs in the default configuration -- confirmed
-by reading both Milvus's dispatch code and the vendored `x/net/http2` source, not
-just asserted. This directly contradicted this doc's own stated non-goal ("REST
-path only") and reversed a deliberate `0s` decision made in an earlier PR (#49951)
-for exactly this reason.
+### The gap
 
-**Revision 2** replaced the `Server`-level fields with `BodyDeadlineMiddleware`, a
-**gin middleware** applying the deadline per-request via `http.ResponseController`,
-registered as the first global `Use()` middleware (before `timeoutMiddleware` swaps
-the response writer). The reasoning: gRPC requests are diverted to
-`grpcExternalServer.ServeHTTP` inside `httpHandler` *before* gin's `ServeHTTP` is
-ever invoked, so gin middleware structurally cannot affect gRPC traffic, regardless
-of registration order.
+Two reads have no time limit today:
 
-That gRPC-safety reasoning was correct, but a follow-up review (two more P1
-findings, with real-connection reproducers) found it incomplete in the *other*
-direction: not every non-gRPC request actually reaches gin's middleware chain
-either.
+1. **The decode read.** `wrapperPost` calls `ShouldBindBodyWith`, which blocks for
+   as long as the client withholds the bytes it declared.
+2. **net/http's post-handler drain.** When a handler returns without reading the
+   whole body (validation error, pre-decode 429 from DQL admission, gin's
+   trailing-slash redirect), `finishRequest` reads the rest of the body so the
+   connection can be reused. That read blocks the same way.
 
-1. **gin's own trailing-slash/fixed-path redirect** (`RedirectTrailingSlash`,
-   default `true`) is handled inside `Engine.handleHTTPRequest` *before* the
-   middleware chain runs -- confirmed in gin's source (`gin.go`): the global
-   `Use()` chain only executes via `c.Next()` on the `value.handlers != nil`
-   (exact match) branch; the `value.tsr` (trailing-slash) branch calls
-   `redirectTrailingSlash(c)` and returns directly, `c.Next()` is never called.
-   A request whose path only differs from a registered route by a trailing slash
-   never reaches `BodyDeadlineMiddleware` at all. Reproduced with a real
-   connection: `POST /v2/vectordb/entities/search/` (trailing slash), declared
-   `Content-Length: 100`, 1 byte sent -- zero middleware invocations, still
-   blocked past 720ms, versus ~120ms release with the Revision-1-equivalent
-   `Server.ReadTimeout`.
-2. **`golang.org/x/net/http2/h2c`'s own upgrade-handshake handling** reads the
-   entire request body itself, before invoking the wrapped handler at all --
-   confirmed in the vendored source (`h2c.go`): `h2cHandler.ServeHTTP` calls
-   `h2cUpgrade(w, r)` for any request matching `isH2CUpgrade(r.Header)` (i.e.
-   carrying `Upgrade: h2c` / `Connection: Upgrade` / `HTTP2-Settings`), and
-   `h2cUpgrade` does `io.ReadAll(r.Body)` directly, before `s.Handler.ServeHTTP`
-   (which is where `httpHandler` → gin → `BodyDeadlineMiddleware` all live) is
-   ever called. `h2c.NewHandler` is the *outermost* layer
-   (`Handler: h2c.NewHandler(s.httpHandler(ginHandler), http2Server)`), so
-   nothing registered inside gin can ever run early enough. Reproduced the same
-   way: an `Upgrade: h2c` handshake request with a declared-but-withheld body
-   stayed blocked past 720ms with zero middleware invocations.
+### Why `timeoutMiddleware` does not cover it
 
-Neither of these two paths is gRPC traffic: a trailing-slash mismatch is a REST
-routing artifact, and the legacy `Upgrade: h2c` handshake is not how real gRPC
-clients connect (grpc-go and essentially all production gRPC implementations use
-"prior knowledge" -- sending the HTTP/2 client preface directly -- never this
-HTTP/1.1-based upgrade negotiation). Critically, at the exact moment each of these
-reads happens, the request is still `r.ProtoMajor == 1`: gin's redirect only fires
-for a request that already reached gin as HTTP/1.1, and the h2c Upgrade handshake
-is by definition still HTTP/1.1 until/unless it succeeds. Real gRPC, by contrast,
-always arrives as already-negotiated HTTP/2 (`r.ProtoMajor == 2`) from the first
-instant any handler sees it.
+`timeoutMiddleware` runs the handler in a goroutine and, after
+`proxy.http.requestTimeoutMs`, writes a timeout response. It cannot stop the
+goroutine. A blocked `net.Conn.Read` does not watch the request context, so the
+goroutine, connection and file descriptor stay stuck after the client has seen
+its timeout response. It also never runs for the post-handler drain.
 
-**Revision 3** (current) is the corrected version: `WrapWithBodyDeadline`
-(`internal/distributed/proxy/httpserver/body_deadline_handler.go`) is a plain
-`http.Handler` wrapper -- not gin middleware -- applied as the **outermost** layer
-of `http.Server.Handler`, outside `h2c.NewHandler` entirely:
+### Status on master (December 2026)
 
-```go
-Handler: httpserver.WrapWithBodyDeadline(h2c.NewHandler(s.httpHandler(ginHandler), http2Server)),
-```
-
-It checks `r.ProtoMajor`: if `2` (already-negotiated HTTP/2 -- real gRPC, always),
-it does nothing and calls through immediately. Otherwise (still HTTP/1.1 -- plain
-REST, gin's own redirects, or an in-progress h2c Upgrade attempt), it arms the
-`http.ResponseController` read/write deadlines *before* calling through, so the
-deadline is already active on the connection before `h2c.NewHandler`'s own upgrade
-handling, before `httpHandler`'s dispatch, and before gin's routing (redirect
-included) ever run. `BodyDeadlineMiddleware` (the gin-level version) was removed
-entirely -- it is now redundant, and worse, incomplete on its own.
-
-## Why the existing per-request timeout doesn't already cover this
-
-`timeoutMiddleware` (`internal/distributed/proxy/httpserver/timeout_middleware.go`)
-races the handler against `proxy.http.requestTimeoutMs` (default `30s`) in a
-goroutine, and on timeout writes a response to the client and returns. It does
-**not** stop the spawned goroutine -- Go has no API to forcibly kill a goroutine, and
-a raw `net.Conn.Read()` is not `context.Context`-aware, so cancelling the request's
-context does nothing to a read already blocked on the socket. The client sees a
-prompt timeout response; the leaked goroutine/connection/fd underneath is unaffected.
-
-The same missing deadline also affects early-return paths (a validation error, or
-the pre-decode 429 from DQL admission): after the handler returns, `net/http`'s own
-`finishRequest` drains any unread body so the connection can be reused for
-keep-alive -- another unbounded socket read on the same underlying connection.
+Master still ships `readTimeout: 0s` and `writeTimeout: 0s`, set on
+`http.Server`. ExecuteDQL (#55472) added its own body-read deadline
+(`executeDQLReadTimeout`), but it only covers that one route and only when the
+client sends a `Request-Timeout` header. A client that wants to hold connections
+open simply leaves the header out, so the general gap remains.
 
 ## Design
 
-Add `httpserver.WrapWithBodyDeadline`
-(`internal/distributed/proxy/httpserver/body_deadline_handler.go`), a plain
-`http.Handler` wrapper (not gin middleware) that, per request, calls
-`http.NewResponseController(w).SetReadDeadline` / `.SetWriteDeadline` using
-`proxy.http.readTimeout` (`30s`) / `proxy.http.writeTimeout` (`60s`) -- but only
-when `r.ProtoMajor != 2`.
+### Where the deadline is set
 
-It wraps the **entire** existing `Handler` value, outermost:
+`httpserver.WrapWithBodyDeadline`
+(`internal/distributed/proxy/httpserver/body_deadline_handler.go`) is a plain
+`http.Handler` wrapper. It is the outermost layer of `http.Server.Handler`:
 
 ```go
-Handler: httpserver.WrapWithBodyDeadline(h2c.NewHandler(s.httpHandler(ginHandler), http2Server)),
+Handler: httpserver.WrapWithBodyDeadline(h2c.NewHandler(s.httpHandler(httpcompress.Handler(httpserver.DQLStreamingHTTPHandler(ginHandler))), http2Server)),
 ```
 
-placing it outside `h2c.NewHandler`, `httpHandler`, and gin entirely, for two
-reasons:
+For each request it does one of two things:
 
-1. **Correctness / completeness**: this is the earliest point in the entire
-   request lifecycle where `http.ResponseController` can be used at all -- before
-   `h2c.NewHandler`'s own upgrade-handshake body read, before `httpHandler`'s
-   gRPC/REST dispatch, before gin's routing (including gin's own trailing-slash
-   redirect). No later insertion point (gin middleware, or even inside
-   `httpHandler`) can reach both of the gaps described in Revision 2 above; this
-   one can, because nothing runs before it except the raw `net/http` server loop
-   itself.
-2. **gRPC safety**: `r.ProtoMajor == 2` is true if and only if the connection has
-   already been negotiated as HTTP/2 by the time any handler sees it -- which is
-   exactly how all real gRPC traffic arrives (gRPC clients send the HTTP/2 client
-   preface directly; they do not use the HTTP/1.1-based `Upgrade: h2c` mechanism).
-   Both of the Revision-2 gaps (gin's redirect, the h2c Upgrade handshake) are
-   still `r.ProtoMajor == 1` at the moment they'd need protecting, so this one
-   check correctly separates "real gRPC, leave alone" from "everything else,
-   including cases that don't obviously look like plain REST."
+- **`r.ProtoMajor == 2`:** calls straight through and sets nothing. All real gRPC
+  arrives as already-negotiated HTTP/2 (gRPC clients send the HTTP/2 preface
+  directly and never use the HTTP/1.1 `Upgrade` mechanism).
+- **Otherwise (HTTP/1.x):** calls `SetReadDeadline(start + readTimeout)`, and
+  `SetWriteDeadline(start + writeTimeout)` if `writeTimeout > 0`, then calls
+  through.
 
-`http.Server.ReadTimeout`/`WriteTimeout` remain unset (Go zero value, `0` =
-disabled), same as Revision 2, for the same shared gRPC/REST reason.
+`http.Server.ReadTimeout` and `WriteTimeout` stay at zero.
 
-### Alternatives considered
+### Why the outermost position
 
-**`http.Server.ReadTimeout`/`WriteTimeout`** (Revision 1). Rejected: regresses
-gRPC in the default deployment.
+Two body reads happen before gin's middleware chain runs, so a gin middleware
+cannot bound them:
 
-**gin middleware (`BodyDeadlineMiddleware`, Revision 2)**. Rejected: correctly
-avoids touching gRPC, but misses gin's own trailing-slash redirect and
-`h2c.NewHandler`'s own upgrade-handshake body read, both of which run before gin's
-middleware chain and are not gRPC traffic. See Revision history above.
+1. **gin's trailing-slash redirect.** `Engine.handleHTTPRequest` handles the
+   redirect and returns without calling `c.Next()`. The handler never reads the
+   body, so net/http's post-handler drain does.
+2. **h2c upgrade.** `h2c.NewHandler` handles a request carrying `Upgrade: h2c` by
+   calling `io.ReadAll(r.Body)` itself, before it calls the inner handler.
 
-**A filter placed at `httpHandler` (the existing gRPC/REST dispatch point)
-instead of outside `h2c.NewHandler`**. Would fix the gin-redirect gap (everything
-non-gRPC passes through `httpHandler` on the way to gin), but not the h2c
-Upgrade-handshake gap, since `h2c.NewHandler` is *outside* `httpHandler` and
-calls `h2cUpgrade`'s body read before `httpHandler` is ever invoked for that
-request. Rejected as still incomplete; the outermost wrapper is not just simpler,
-it is the only position that covers both gaps.
+Both are still HTTP/1.1 when they read, and the wrapper runs before both.
 
-**Documentation-only fix** (tell operators to raise `readTimeout` themselves).
-Rejected as insufficient on its own -- it leaves the default installation exposed.
+### Why not `http.Server.ReadTimeout`
+
+In the default deployment (`proxy.http.port` empty) the same `http.Server` also
+serves external gRPC over HTTP/2. `x/net/http2` sets per-stream deadlines from
+`Server.ReadTimeout` and `Server.WriteTimeout`, so setting them would cut
+long-running gRPC calls. PR #49951 left them at `0s` for this reason.
+
+### Upgraded h2c connections are not affected
+
+The deadlines are set on the connection before an h2c upgrade. After a successful
+upgrade, h2c takes the connection over with `Hijack`, and net/http's `Hijack`
+clears all connection deadlines (`rwc.SetDeadline(time.Time{})` in
+`conn.hijackLocked`). The upgraded HTTP/2 connection therefore starts with no
+deadline. `TestWrapWithBodyDeadline_UpgradedH2CConnOutlivesReadTimeout` checks
+this on a real connection.
+
+### What readTimeout does and does not limit
+
+The read deadline only limits reads from the socket. Once the handler has read
+the whole body, the deadline has no further effect on that request: a handler
+that runs past `readTimeout` after reading its body finishes normally, and its
+request context is not cancelled. On the next keep-alive request, net/http resets
+the read deadline when it reads the new headers.
+
+A `Request-Timeout` header does not raise the body-read budget. For ExecuteDQL,
+the body read is therefore limited by the shorter of `readTimeout` and the
+header's timeout.
+
+### Why writeTimeout stays off
+
+A per-request write deadline counts from the start of the request, so it limits
+handler time plus response time. Clients can ask for a longer request timeout
+with the `Request-Timeout` header (`timeoutMiddleware`, and ExecuteDQL). If the
+handler is still running when the write deadline passes, its response write
+fails and **the client receives no response at all** (the connection is closed).
+A small reproduction with a 300ms write deadline and a 500ms handler gave the
+client `EOF`, while the handler's own `Write` returned no error.
+
+A fixed default such as 60s would therefore break requests that clients are
+allowed to run longer, which work today. The slow-reading-client case that a write
+deadline protects against is outside the scope of #53074 (which is about body
+reads), so `writeTimeout` keeps its `0s` default. Operators can still turn it on;
+its config doc says it must be larger than the longest `Request-Timeout` clients
+send. Turning it on now affects REST only, where on master it also affected gRPC.
+
+## Configuration
+
+| Key | Old default | New default | Applied by |
+| --- | --- | --- | --- |
+| `proxy.http.readTimeout` | `0s` | `30s` | `WrapWithBodyDeadline`, HTTP/1.x only |
+| `proxy.http.writeTimeout` | `0s` | `0s` | `WrapWithBodyDeadline`, HTTP/1.x only, when > 0 |
+
+Both keys are no longer passed to `http.Server`. `30s` matches the default
+`proxy.http.requestTimeoutMs`. The keys stay non-refreshable at the paramtable
+level, but the wrapper reads them on every request.
+
+## Compatibility
+
+- **REST clients uploading slowly.** A body that takes longer than 30s to arrive
+  now fails. Operators with very large or slow uploads can raise
+  `proxy.http.readTimeout` or set it to `0s`.
+- **gRPC clients.** No change. HTTP/2 requests are skipped, and upgraded h2c
+  connections lose the deadline at `Hijack`.
+- **Deployments that set `readTimeout` or `writeTimeout` explicitly.** The values
+  now apply to REST only, instead of to REST and gRPC.
+
+## Replication
+
+No effect. This is local HTTP server behaviour and writes no state and no WAL
+messages.
+
+## Alternatives considered
+
+- **`http.Server.ReadTimeout`/`WriteTimeout` (first revision of this PR).**
+  Rejected: cuts long-running gRPC calls on the shared port.
+- **A gin middleware (second revision).** Rejected: it never runs for gin's
+  trailing-slash redirect or for the h2c upgrade body read.
+- **A check inside `httpHandler` (the gRPC/REST dispatch).** Covers the gin
+  redirect but not the h2c upgrade, because `h2c.NewHandler` wraps `httpHandler`.
+- **A 60s `writeTimeout` default (third revision).** Rejected: drops the response
+  of any request that a client's `Request-Timeout` allows to run past 60s.
+- **Documenting the setting only.** Rejected: leaves default installs exposed.
 
 ## Non-goals
 
-- Per-route/per-endpoint timeout *values* (all REST routes share one budget via
-  `proxy.http.readTimeout`/`writeTimeout`).
-- A request body size cap (`http.MaxBytesReader` or similar). This is a related but
-  separate axis of the same general "unbounded request" class of problem (bytes vs.
-  time) and is not addressed by this change.
-- Any change to gRPC proxy timeouts. Enforced structurally via `r.ProtoMajor`, not
-  by convention or registration order.
+- Per-route timeout values.
+- A request body size limit (`http.MaxBytesReader`). That bounds bytes, not time,
+  and is a separate change.
+- Any change to gRPC timeouts.
 
-## Changes
+## Test plan
 
-- `internal/distributed/proxy/httpserver/body_deadline_handler.go` (new, replaces
-  the removed `body_deadline_middleware.go`): `WrapWithBodyDeadline`.
-- `internal/distributed/proxy/httpserver/body_deadline_handler_test.go` (new,
-  replaces the removed `body_deadline_middleware_test.go`): unit tests for the
-  `r.ProtoMajor` skip/apply split and the unsupported-writer path, plus two
-  real-connection integration tests -- one for a handler that tries to read a
-  stalled body (the original leak), and one for a handler that never reads the
-  body at all (reproducing gin's own redirect behavior) -- both asserting the
-  connection/goroutine is actually released, not just that a response eventually
-  appears.
-- `internal/distributed/proxy/service.go`: removed
-  `ginHandler.Use(httpserver.BodyDeadlineMiddleware())`; wrapped the `Handler`
-  field with `httpserver.WrapWithBodyDeadline(...)` outside `h2c.NewHandler`.
-  `ReadTimeout`/`WriteTimeout` remain absent from the `http.Server{}` literal.
-- `pkg/util/paramtable/http_param.go`: `ReadTimeout` default `0s` → `30s`,
-  `WriteTimeout` default `0s` → `60s`; doc strings describe the
-  per-request/`ResponseController` mechanism and why it is not on `http.Server`
-  (unchanged by Revision 3 -- only the enforcement point moved).
-- `configs/milvus.yaml`: regenerated reference values/comments for the two keys
-  (generated via `make generate-yaml`; hand-mirrored here to match the generator's
-  output format, since this environment's C++ core build was unavailable to run the
-  generator directly -- should be double-checked with `make generate-yaml` in a full
-  build environment before merge).
-- `internal/distributed/proxy/service_test.go`: `Test_NewServer_HTTPServer_TimeoutDefaults`
-  and `Test_NewServer_HTTPServer_TimeoutConfigOverrides` assert
-  `ReadTimeout`/`WriteTimeout` stay `0` on the shared `http.Server` regardless of
-  config value -- a regression guard against re-wiring these into `http.Server{}`.
+Unit and connection-level tests in
+`internal/distributed/proxy/httpserver/body_deadline_handler_test.go`:
 
-## Test Plan
+| Test | Checks |
+| --- | --- |
+| `SkipsAlreadyNegotiatedHTTP2` | No deadline is set for HTTP/2 requests. |
+| `AppliesDeadlineForHTTP1` | Both deadlines are set for HTTP/1.x when configured. |
+| `DefaultsArmReadDeadlineOnly` | With shipped defaults, only the read deadline is set. |
+| `UnsupportedWriterDoesNotBreakRequest` | A writer without deadline support still serves the request. |
+| `ReleasesHandlerGoroutineOnStalledBody` | A stalled body read returns once the deadline passes (real TCP). |
+| `BoundsPostHandlerDrainWhenHandlerNeverReadsBody` | The post-handler drain is bounded when the handler never reads the body, as with gin's redirect (real TCP). |
+| `ReleasesStalledH2CUpgradeBody` | An `Upgrade: h2c` request with a withheld body gets an answer instead of hanging (real TCP). |
+| `UpgradedH2CConnOutlivesReadTimeout` | After a successful h2c upgrade, the HTTP/2 connection still answers a PING after `readTimeout` has passed (real TCP). |
 
-### Unit tests
+Other tests:
 
-- `TestHTTPConfig_Init` (`pkg/util/paramtable/http_param_test.go`) -- asserts the
-  `30s`/`60s` config defaults.
-- `Test_NewServer_HTTPServer_TimeoutDefaults` /
+- `TestHTTPConfig_Init` (`pkg/util/paramtable/http_param_test.go`): defaults are
+  `30s` and `0s`.
+- `Test_NewServer_HTTPServer_TimeoutDefaults` and
   `Test_NewServer_HTTPServer_TimeoutConfigOverrides`
-  (`internal/distributed/proxy/service_test.go`) -- assert `ReadTimeout`/`WriteTimeout`
-  never reach the shared `http.Server`, regardless of config value.
-- `TestWrapWithBodyDeadline_SkipsAlreadyNegotiatedHTTP2` /
-  `TestWrapWithBodyDeadline_AppliesDeadlineForHTTP1`
-  (`internal/distributed/proxy/httpserver/body_deadline_handler_test.go`) -- assert
-  the `r.ProtoMajor` split directly, via a fake `http.ResponseWriter` that records
-  whether `SetReadDeadline`/`SetWriteDeadline` were called, with no real connection
-  needed.
-- `TestWrapWithBodyDeadline_UnsupportedWriterDoesNotBreakRequest` -- a writer that
-  doesn't support deadlines (e.g. `httptest.ResponseRecorder`) must not break the
-  request.
-- `TestWrapWithBodyDeadline_ReleasesHandlerGoroutineOnStalledBody` -- opens a real
-  TCP connection to a real `httptest.Server`, sends headers plus a
-  declared-but-incomplete body, and asserts the handler's blocked body read
-  actually returns within bounded time -- proving the goroutine is released, not
-  just that the client eventually sees a response. (This is the original test from
-  Revision 2, still valid and still passing against the new handler.)
-- `TestWrapWithBodyDeadline_BoundsPostHandlerDrainWhenHandlerNeverReadsBody` --
-  reproduces the gin-redirect gap directly: a handler that responds immediately
-  without ever reading the body (exactly what gin's `redirectTrailingSlash` does),
-  and asserts the connection still closes cleanly within the deadline instead of
-  hanging on `net/http`'s post-handler drain. **This is a direct reproducer for
-  the P1 finding that Revision 2 missed.**
+  (`internal/distributed/proxy/service_test.go`): `http.Server.ReadTimeout` and
+  `WriteTimeout` stay zero whatever the config says.
 
-### Verified in this environment
+### Verification status
 
-All five `body_deadline_handler_test.go` tests were run successfully in an
-isolated copy of the package (this sandbox cannot build
-`internal/distributed/proxy/httpserver` directly, since sibling files in the same
-package transitively require the compiled C++ core / rocksdb / rdkafka cgo
-dependencies, which are unavailable here). The isolated copy exercises identical
-code and passed, including both real-connection tests above; it should still be
-re-run as part of the package proper in a full build environment before merge.
-
-The h2c-Upgrade-handshake reproducer (the second P1 finding) was not additionally
-re-verified end-to-end through the real `h2c.NewHandler` in this environment --
-the fix for it follows directly from the same `r.ProtoMajor` mechanism verified by
-`TestWrapWithBodyDeadline_AppliesDeadlineForHTTP1` (an h2c Upgrade attempt is
-`r.ProtoMajor == 1`, like any other HTTP/1.1 request, until/unless it succeeds),
-and from confirming in the vendored source that `WrapWithBodyDeadline` now sits
-outside `h2c.NewHandler` and therefore runs before `h2cUpgrade`'s body read either
-way -- but this specific claim should still be exercised with a real `Upgrade: h2c`
-handshake test in a full build environment before merge, rather than taken only on
-this structural argument.
-
-### Not yet done
-
-- A real-connection test exercising the actual `Upgrade: h2c` handshake path
-  through the real `h2c.NewHandler` (see above) -- the current tests prove the
-  general mechanism, not this exact path end-to-end.
-- Confirm no existing large-payload REST integration test (e.g. bulk `insert`) is
-  slow enough on CI infrastructure to trip the `30s`/`60s` bounds.
-- `configs/milvus.yaml` regeneration should be confirmed with `make generate-yaml`
-  in a full build environment (see Changes above).
+- The eight `body_deadline_handler_test.go` tests pass when run in an isolated
+  copy of the package. The `httpserver` package itself could not be built in the
+  author's environment (it needs the C++ core), so CI is the first run inside the
+  real package.
+- `ReleasesStalledH2CUpgradeBody` fails (no answer within 3s) when `readTimeout`
+  is `0s`, so it detects the gap it is meant to detect.
+- The paramtable HTTP and proxy tests pass.
+- Not yet checked: whether any large-payload REST test in CI (for example bulk
+  insert) takes longer than 30s to upload its body.
+- `configs/milvus.yaml` was edited by hand to match the paramtable docs. Confirm
+  it with `make generate-yaml` in a full build environment.
 
 ## References
 
 - Issue: https://github.com/milvus-io/milvus/issues/53074
-- Raised during review of PR #52986 (DQL admission / post-handler drain discussion).
-- PR #49951: prior discussion establishing the deliberate `0s`/`0s` default for the
-  shared gRPC/REST `http.Server`.
+- PR #52986: DQL admission, where the post-handler drain gap was raised.
+- PR #49951: why `http.Server.ReadTimeout`/`WriteTimeout` stay `0s`.
+- PR #55472: ExecuteDQL and its route-specific body-read deadline.

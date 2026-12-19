@@ -595,21 +595,18 @@ proxy:
     # the queue when the request is enqueued.
     dqlAdmissionEnabled: true
     readHeaderTimeout: 5s # HTTP server timeout for reading request headers
-    # REST-only budget for reading a single request's body, in addition to its headers. 0 disables this
-    # timeout. Applied per-request via http.ResponseController inside httpserver.BodyDeadlineMiddleware, NOT via
-    # http.Server.ReadTimeout: in the default (shared-port) deployment this proxy's http.Server also carries external
-    # gRPC traffic, and a Server-wide ReadTimeout would also cut long-running gRPC RPCs (Go's HTTP/2 implementation
-    # arms per-stream deadlines directly from Server.ReadTimeout). This value is a hard, connection-level ceiling
-    # independent of the per-request Request-Timeout header that proxy.http.requestTimeoutMs otherwise honors -- a
-    # client cannot raise its body-read budget past this value via that header.
+    # RESTful (HTTP/1.x) budget for reading one request's body, counted from when the handler starts. 0 disables it.
+    # Applied per request through http.ResponseController in httpserver.WrapWithBodyDeadline, not through
+    # http.Server.ReadTimeout, because the shared-port http.Server also carries external gRPC and Server.ReadTimeout would
+    # cut long-running gRPC RPCs. Already-negotiated HTTP/2 (gRPC) is never affected. The Request-Timeout header does not
+    # raise this budget. It only bounds reading the body; it does not cancel a request whose body was fully read.
     readTimeout: 30s
-    # REST-only budget for writing a response, in addition to handler processing time. 0 disables this
-    # timeout. Applied per-request via http.ResponseController inside httpserver.BodyDeadlineMiddleware, NOT via
-    # http.Server.WriteTimeout, for the same shared-port/gRPC reason documented on proxy.http.readTimeout. Kept above
-    # proxy.http.requestTimeoutMs so the graceful in-app timeout response (see timeoutMiddleware) has a chance to be
-    # written before this deadline would otherwise abort the connection mid-write; unlike Server.WriteTimeout this is a
-    # per-request deadline set from request-start, so it does not also need to account for readTimeout separately.
-    writeTimeout: 60s
+    # RESTful (HTTP/1.x) deadline for finishing the response, counted from when the handler starts, so it also
+    # covers handler processing time. 0 disables it. Applied per request through http.ResponseController in
+    # httpserver.WrapWithBodyDeadline, not through http.Server.WriteTimeout, for the same gRPC reason as readTimeout.
+    # If set, it must be larger than the longest Request-Timeout header any client sends (and than
+    # proxy.http.requestTimeoutMs): a request still running at this deadline has its connection dropped with no response.
+    writeTimeout: 0s
     idleTimeout: 300s # HTTP server keep-alive idle timeout
     maxHeaderBytes: 16777216 # Maximum number of bytes the HTTP server reads from request headers. Defaults to 16MiB to match grpc-go's max header list size, since in shared-port mode this server also serves external gRPC over HTTP/2
     hstsMaxAge: 31536000 # Strict-Transport-Security max-age in seconds
