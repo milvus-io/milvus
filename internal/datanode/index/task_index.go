@@ -196,6 +196,10 @@ func (it *indexBuildTask) PreExecute(ctx context.Context) error {
 	// type params can be removed
 	for _, kvPair := range it.req.GetTypeParams() {
 		key, value := kvPair.GetKey(), kvPair.GetValue()
+		// The grouping threshold belongs to validated index params, not field type params.
+		if key == indexparams.PartitionKeyIsolationMinRowsKey {
+			continue
+		}
 		typeParams[key] = value
 		indexParams[key] = value
 	}
