@@ -598,7 +598,13 @@ func (mr *MilvusRoles) Run() error {
 			action := func(GOGC uint32) {
 				debug.SetGCPercent(int(GOGC))
 			}
-			gc.NewTuner(paramtable.Get().CommonCfg.OverloadedMemoryThresholdPercentage.GetAsFloat(), uint32(paramtable.Get().CommonCfg.MinimumGOGCConfig.GetAsInt()), uint32(paramtable.Get().CommonCfg.MaximumGOGCConfig.GetAsInt()), action)
+			gc.NewTunerWithMemoryLimit(
+				paramtable.Get().CommonCfg.OverloadedMemoryThresholdPercentage.GetAsFloat(),
+				uint32(paramtable.Get().CommonCfg.MinimumGOGCConfig.GetAsInt()),
+				uint32(paramtable.Get().CommonCfg.MaximumGOGCConfig.GetAsInt()),
+				action,
+				debug.SetMemoryLimit,
+			)
 		} else {
 			action := func(uint32) {}
 			gc.NewTuner(paramtable.Get().CommonCfg.OverloadedMemoryThresholdPercentage.GetAsFloat(), uint32(paramtable.Get().CommonCfg.MinimumGOGCConfig.GetAsInt()), uint32(paramtable.Get().CommonCfg.MaximumGOGCConfig.GetAsInt()), action)
