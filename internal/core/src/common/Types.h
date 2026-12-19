@@ -631,6 +631,24 @@ struct SegOffsetTag;
 
 using FieldId = fluent::
     NamedType<int64_t, impl::FieldIdTag, fluent::Comparable, fluent::Hashable>;
+// fluent::Comparable's operator==(Comparable<T> const&, T const&) becomes
+// ambiguous for FieldId == FieldId under C++20's rewritten-candidate rules on
+// gcc-16/clang-19+. std::find/count over std::vector<FieldId> instantiate
+// std::equal_to<void>, whose operator() compares FieldId == FieldId from
+// inside namespace std; overload resolution there can only see candidates
+// found by ADL. FieldId's associated namespaces are {fluent, milvus::impl}
+// (the `using FieldId` alias declaration site in milvus does NOT participate
+// in ADL), so this exact-match operator== must live in milvus::impl to be
+// visible. Both parameters bind FieldId exactly, which is strictly better
+// than fluent's candidates (one side needs a derived-to-base conversion),
+// making FieldId == FieldId and std::equal_to<void>-based algorithms
+// unambiguous on gcc-16 and clang-19+.
+namespace impl {
+inline bool
+operator==(const FieldId& lhs, const FieldId& rhs) {
+    return lhs.get() == rhs.get();
+}
+}  // namespace impl
 using FieldName = fluent::NamedType<std::string,
                                     impl::FieldNameTag,
                                     fluent::Comparable,
