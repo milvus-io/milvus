@@ -161,7 +161,11 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 		defer indexes.columns.Release()
 		writer.textIndexes = indexes
 	}
-	if _, err = storage.MergeSort(writer.batchBytes, writerSchema, segmentReaders, output, predicate, sortByFields); err != nil {
+	batchSize := writer.batchBytes
+	if maxSize := plan.GetMaxSize(); maxSize > 0 {
+		batchSize = min(batchSize, uint64(maxSize))
+	}
+	if _, err = storage.MergeSort(batchSize, writerSchema, segmentReaders, output, predicate, sortByFields); err != nil {
 		// segmentReaders[i] is built from binlogs[i], so the reader index the
 		// error names, when it names one, indexes into this list.
 		segmentIDs := make([]int64, len(binlogs))
