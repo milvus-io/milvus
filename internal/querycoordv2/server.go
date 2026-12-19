@@ -794,3 +794,8 @@ func (s *Server) CheckReplicasServiceable(ctx context.Context, collectionID int6
 func (s *Server) GetLeakedResourcesByCollectionPerRG(ctx context.Context, collectionID int64, streamingNodeRGs map[int64]string) map[string]int {
 	return map[string]int{}
 }
+
+// GetResourceGroupNames returns current groups without invoking the logging RPC path.
+func (s *Server) GetResourceGroupNames(ctx context.Context) []string {
+	return s.meta.ListResourceGroups(ctx)
+}
