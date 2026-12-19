@@ -98,7 +98,6 @@ class PkIndexCell;
 
 class TimestampData;
 class TimestampIndex;
-struct ColumnSizeEstimateState;
 
 using namespace milvus::cachinglayer;
 
@@ -1556,25 +1555,24 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     CanUseLazyManifestColumnGroup(
         const std::unordered_map<FieldId, FieldMeta>& field_metas,
         const SegmentLoadInfo& segment_load_info,
-        const SchemaPtr& schema_snapshot) const;
-
-    bool
-    TryLoadLazyManifestColumnGroup(
-        const std::shared_ptr<milvus_storage::api::Reader>& reader,
-        int64_t index,
-        const std::shared_ptr<const std::vector<std::string>>&
-            column_group_columns,
-        const std::vector<FieldId>& milvus_field_ids,
-        const std::unordered_map<FieldId, FieldMeta>& field_metas,
-        const SegmentLoadInfo& segment_load_info,
         const SchemaPtr& schema_snapshot,
         bool eager_load,
-        const std::string& warmup_policy,
+        const std::string& warmup_policy) const;
+
+    struct ColumnGroupLoadTask;
+
+    void
+    AttachLazyColumnGroup(
+        const std::shared_ptr<milvus_storage::api::Reader>& reader,
+        const std::shared_ptr<const std::vector<std::string>>&
+            column_group_columns,
+        const ColumnGroupLoadTask& task,
+        const SegmentLoadInfo& segment_load_info,
+        const SchemaPtr& schema_snapshot,
         bool use_mmap,
         bool is_replace,
         milvus::OpContext* op_ctx,
-        StagedStateCommitter& committer,
-        const std::shared_ptr<ColumnSizeEstimateState>& size_estimate_state);
+        StagedStateCommitter& committer);
 
     bool
     IsIndexRefineEnabledLocked(
@@ -2151,9 +2149,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     void
     LoadColumnGroups(
         const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
-        const std::shared_ptr<const milvus_storage::api::Properties>&
-            properties,
-        std::vector<std::pair<int, std::vector<FieldId>>>& cg_field_ids,
+        const std::vector<std::pair<int, std::vector<FieldId>>>& cg_field_ids,
         const SegmentLoadInfo& segment_load_info,
         const SchemaPtr& schema_snapshot,
         bool eager_load,
@@ -2170,19 +2166,24 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                      StagedStateCommitter& committer);
 
     void
-    LoadColumnGroup(
+    LoadColumnGroupTasks(
         const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
-        const std::shared_ptr<const milvus_storage::api::Properties>&
-            properties,
-        int64_t index,
-        const std::vector<FieldId>& milvus_field_ids,
+        std::vector<ColumnGroupLoadTask> tasks,
         const SegmentLoadInfo& segment_load_info,
         const SchemaPtr& schema_snapshot,
-        bool eager_load,
         milvus::OpContext* op_ctx,
         bool is_replace,
-        StagedStateCommitter& committer,
-        std::shared_ptr<ColumnSizeEstimateState> size_estimate_state);
+        StagedStateCommitter& committer);
+
+    void
+    LoadColumnGroup(
+        const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
+        ColumnGroupLoadTask& task,
+        const SegmentLoadInfo& segment_load_info,
+        const SchemaPtr& schema_snapshot,
+        milvus::OpContext* op_ctx,
+        bool is_replace,
+        StagedStateCommitter& committer);
 
     void
     ReloadColumns(const std::vector<FieldId>& field_ids_to_reload,
@@ -2491,53 +2492,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             schema_snapshot);
     }
 
-    std::shared_ptr<ChunkedColumnInterface>
-    TestStageLoadColumnGroupWithReader(
-        const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
-        const std::shared_ptr<const milvus_storage::api::Properties>&
-            properties,
-        int64_t index,
-        const std::vector<FieldId>& field_ids,
-        const SegmentLoadInfo& segment_load_info,
-        const SchemaPtr& schema_snapshot,
-        std::shared_ptr<milvus_storage::api::Reader> reader,
-        bool eager_load = true) {
-        auto current = CapturePublishedState();
-        auto runtime = CloneMutableRuntimeResourceState();
-        runtime->reader = std::move(reader);
-
-        auto staged = ClonePublishedState(current);
-        staged->schema = schema_snapshot;
-        staged->load_info =
-            std::make_shared<const SegmentLoadInfo>(segment_load_info);
-        staged->runtime = ToConstRuntimeState(runtime);
-        staged->commit_ts = current->commit_ts;
-        NormalizePublishedState(*staged);
-
-        StagedStateCommitter committer(*this, runtime.get(), staged.get());
-        LoadColumnGroup(column_groups,
-                        properties,
-                        index,
-                        field_ids,
-                        segment_load_info,
-                        schema_snapshot,
-                        eager_load,
-                        nullptr,
-                        false,
-                        committer,
-                        nullptr);
-
-        auto it = runtime->fields.find(field_ids.front());
-        AssertInfo(it != runtime->fields.end(), "test field was not loaded");
-        return it->second;
-    }
-
     std::vector<std::shared_ptr<ChunkedColumnInterface>>
     TestStageLoadColumnGroupsWithReader(
         const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
-        const std::shared_ptr<const milvus_storage::api::Properties>&
-            properties,
-        std::vector<std::pair<int, std::vector<FieldId>>> cg_field_ids,
+        const std::vector<std::pair<int, std::vector<FieldId>>>& cg_field_ids,
         const SegmentLoadInfo& segment_load_info,
         const SchemaPtr& schema_snapshot,
         std::shared_ptr<milvus_storage::api::Reader> reader,
@@ -2556,7 +2514,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
         StagedStateCommitter committer(*this, runtime.get(), staged.get());
         LoadColumnGroups(column_groups,
-                         properties,
                          cg_field_ids,
                          segment_load_info,
                          schema_snapshot,
