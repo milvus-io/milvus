@@ -62,6 +62,13 @@ ChunkWritePlan::AppendView(const void* data, size_t size) {
 }
 
 void
+ChunkWritePlan::AppendBitmap(const ChunkBitmap& bitmap, size_t bytes) {
+    CheckAppend(bytes);
+    pieces_.push_back({size_, bytes, &bitmap});
+    size_ += bytes;
+}
+
+void
 ChunkWritePlan::AppendArrayPayload(const ArrayChunkWriter& writer,
                                    size_t size) {
     if (size == 0)
@@ -139,6 +146,9 @@ ChunkWritePlan::CopyPieces(const Piece* piece,
                 const auto bit = bits->offset + within + i;
                 out[i] = (bits->bits[bit / 8] >> (bit % 8)) & 1;
             }
+        } else if (const auto* bitmap =
+                       std::get_if<const ChunkBitmap*>(&piece->source)) {
+            (*bitmap)->Copy(within, {out, count});
         } else if (const auto* array =
                        std::get_if<const ArrayChunkWriter*>(&piece->source)) {
             (*array)->CopyPayload(within, {out, count});

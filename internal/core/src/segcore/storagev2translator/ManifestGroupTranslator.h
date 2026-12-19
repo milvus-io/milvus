@@ -268,7 +268,7 @@ class ManifestGroupTranslator
     bool use_mmap_;
     bool mmap_populate_;
     bool has_array_field_{false};
-    size_t write_scratch_bytes_{0};
+    MmapWriteScratch write_scratch_;
     std::string mmap_dir_path_;
     MmapChunkWritebackMode writeback_mode_;
     milvus::proto::common::LoadPriority load_priority_{

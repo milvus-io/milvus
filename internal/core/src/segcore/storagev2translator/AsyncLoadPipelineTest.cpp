@@ -828,15 +828,21 @@ class AsyncLoadPipelineTest : public ::testing::Test {
 TEST_F(AsyncLoadPipelineTest, ScratchIsChargedOncePerPhysicalReadWindow) {
     const std::vector<int64_t> sizes{4, 4, 4, 4};
     auto cell = [&](int64_t id) {
-        return CellSpec{id, 0, id, 1, sizes[id], 2 * sizes[id]};
+        return CellSpec{id,
+                        0,
+                        id,
+                        1,
+                        sizes[id],
+                        2 * sizes[id],
+                        static_cast<size_t>(id + 1)};
     };
     // Cells 0 and 1 share a window. The gap before cell 3 starts another.
     const auto [data, overhead] =
-        EstimateCellLoadBytes({3, 1, 0}, sizes, true, 16, 12, cell);
+        EstimateCellLoadBytes({3, 1, 0}, sizes, true, true, 12, cell);
     EXPECT_EQ(data, 12);
-    EXPECT_EQ(overhead, 24 + 2 * 16);
+    EXPECT_EQ(overhead, 24 + 2 + 4);
     const auto memory =
-        EstimateCellLoadBytes({3, 1, 0}, sizes, true, 0, 12, cell);
+        EstimateCellLoadBytes({3, 1, 0}, sizes, true, false, 12, cell);
     EXPECT_EQ(memory.first, data);
     EXPECT_EQ(memory.second, 24);
 }
@@ -855,7 +861,7 @@ TEST_F(AsyncLoadPipelineTest, MmapScratchIncludesAllVectorArrayTables) {
                                  true,
                                  true));
     }
-    EXPECT_EQ(MmapWriteScratchBytes(fields, 250000),
+    EXPECT_EQ(GetMmapWriteScratch(fields).Bytes(250000),
               ChunkWritePlan::kMaxBufferBytes +
                   4 * (3 * 250000 + 1) * sizeof(uint32_t));
 }
@@ -880,13 +886,13 @@ TEST_F(AsyncLoadPipelineTest, ContextInheritsBoundSequenceUnlessSpecified) {
 TEST_F(AsyncLoadPipelineTest, SequentialCellBatchChargesScratchOnce) {
     std::vector<CellSpec> cells;
     for (int64_t i = 0; i < 15; ++i) {
-        cells.push_back({i, 0, i, 1, 1, 1});
+        cells.push_back({i, 0, i, 1, 1, 1, i == 13 ? 2u : 1u});
     }
-    auto batches = PlanCellLoadBatches(std::move(cells), 16, 2);
+    auto batches = PlanCellLoadBatches(std::move(cells), 16);
     ASSERT_EQ(batches.size(), 2);
     EXPECT_EQ(batches[0].cells.size(), 14);
     EXPECT_EQ(batches[0].batch_loading_overhead_bytes, 16);
-    EXPECT_EQ(batches[1].batch_loading_overhead_bytes, 3);
+    EXPECT_EQ(batches[1].batch_loading_overhead_bytes, 2);
 }
 
 TEST_F(AsyncLoadPipelineTest,
