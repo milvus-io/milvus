@@ -312,7 +312,7 @@ QueryRuntime.applyLiveEvent(event)
 single `QueryRuntime` consumer and are already serialized in WAL order.
 
 Recovery baseline events are defined by
-[RecoveryBarrier](../../../../agent_guides/streaming-system/message/message-semantic-recovery-barrier.md).
+`RecoveryBarrier`.
 
 ### 5.3 Segment Seal DataVersion
 
