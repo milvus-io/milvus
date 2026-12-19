@@ -111,6 +111,13 @@ func (p *policy) Balance(currentLayout balancer.CurrentLayout) (layout balancer.
 			ChannelAssignment: greatestSnapshot.Assignments,
 		}, nil
 	}
+	if p.cfg.RebalanceMaxStep >= 2 && p.cfg.AntiAffinityWeight > 0 && currentLayout.TotalNodes() >= 2 {
+		if swapped, ok := expectedLayout.findBestChannelSwap(snapshot, allChannelIDSortedByVChannels); ok {
+			return balancer.ExpectedLayout{
+				ChannelAssignment: swapped.Assignments,
+			}, nil
+		}
+	}
 	if p.Logger().Level().Enabled(mlog.DebugLevel) {
 		p.Logger().Debug(
 			context.TODO(),
