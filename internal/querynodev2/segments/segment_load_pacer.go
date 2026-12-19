@@ -29,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
@@ -46,8 +47,9 @@ var (
 // segmentLoadPacer owns admission and immutable in-flight resource snapshots.
 // It neither owns executable plans nor schedules or retries loads.
 type segmentLoadPacer struct {
-	mu     sync.Mutex
-	ledger loadLedger
+	mu                          sync.Mutex
+	ledger                      loadLedger
+	pendingDiskReservationBytes uint64 // successful releases awaiting a covering disk scan
 }
 
 type loadLedger struct {
@@ -76,14 +78,15 @@ type loadResourceRecord struct {
 type loadAdmission struct {
 	timing *PhysicalLoadTiming
 	pacer  *segmentLoadPacer
+	duf    *diskUsageFetcher
 	record loadResourceRecord
 	once   sync.Once
 }
 
-func (r *loadAdmission) Release() {
+func (r *loadAdmission) Release(succeeded bool) {
 	r.once.Do(func() {
 		start := time.Now()
-		r.pacer.release(r)
+		r.pacer.release(r, succeeded)
 		elapsed := time.Since(start)
 		segmentUnreserve.Observe(elapsed, stage.Success)
 		if r.timing != nil {
@@ -130,14 +133,23 @@ func (d loadDemand) peak(limit LoadResource) LoadResource {
 	})
 }
 
-func (p *segmentLoadPacer) release(r *loadAdmission) {
-	p.mu.Lock()
+func (p *segmentLoadPacer) release(r *loadAdmission, succeeded bool) {
 	record := r.record
+	if !succeeded && record.resource.DiskSize > 0 {
+		// Keep the reservation until the scan accounts for any files left on disk.
+		r.duf.refresh(p, segcore.GetLocalUsedSize)
+	}
+	p.mu.Lock()
+	reservedDisk := p.ledger.reserved().DiskSize
 	p.ledger.active--
 	if p.ledger.active == 0 {
 		p.ledger = loadLedger{}
 	} else {
 		p.ledger.total.sub(record.demand)
+	}
+	if succeeded {
+		// Transfer only the disk bytes that actually left the shared ledger.
+		p.pendingDiskReservationBytes += reservedDisk - p.ledger.reserved().DiskSize
 	}
 	p.mu.Unlock()
 	if record.cacheReserved {
@@ -198,9 +210,10 @@ func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, seg
 	}
 	diskCap := paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsUint64()
 
-	physical := LoadResource{MemorySize: physicalMemoryUsage, DiskSize: uint64(physicalDiskUsage)}
+	measured := LoadResource{MemorySize: physicalMemoryUsage, DiskSize: uint64(physicalDiskUsage)}
+	baseline := addLoadResources(measured, LoadResource{DiskSize: p.pendingDiskReservationBytes})
 	reserved := p.ledger.reserved()
-	current := addLoadResources(reserved, physical)
+	current := addLoadResources(reserved, baseline)
 	if current.MemorySize >= totalMemory {
 		return nil, merr.WrapErrServiceMemoryLimitExceeded(float32(current.MemorySize), float32(totalMemory))
 	} else if current.DiskSize >= diskCap {
@@ -234,7 +247,7 @@ func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, seg
 		mlog.Float64("committedMemSize(MB)", logutil.ToMB(float64(reserved.MemorySize))),
 		mlog.Float64("committedDiskSize(MB)", logutil.ToMB(float64(reserved.DiskSize))),
 	)
-	if err := checkLoadingResource(ctx, logger, loadingUsage, totalMemory, physical, current, tieredEvictionEnabled, total); err != nil {
+	if err := checkLoadingResource(ctx, logger, loadingUsage, totalMemory, baseline, current, tieredEvictionEnabled, total); err != nil {
 		return nil, err
 	}
 
@@ -249,7 +262,7 @@ func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, seg
 		mlog.Float64("committedDisk", logutil.ToMB(float64(total.DiskSize))),
 	)
 
-	reservation := &loadAdmission{pacer: p, record: record}
+	reservation := &loadAdmission{pacer: p, duf: duf, record: record}
 	p.ledger = next
 	committed = true
 	return reservation, nil
@@ -261,16 +274,16 @@ func checkLoadingResource(
 	logger *mlog.Logger,
 	loadingUsage *ResourceUsage,
 	totalMem uint64,
-	physical, current LoadResource,
+	baseline, current LoadResource,
 	tieredEvictionEnabled bool,
 	total LoadResource,
 ) error {
-	if physical.MemorySize == 0 || totalMem == 0 {
+	if baseline.MemorySize == 0 || totalMem == 0 {
 		return merr.WrapErrServiceInternalMsg("get memory failed when checkLoadingResource")
 	}
 
 	memUsage, diskUsage := current.MemorySize, current.DiskSize
-	predicted := addLoadResources(physical, total)
+	predicted := addLoadResources(baseline, total)
 	predictMemUsage, predictDiskUsage := predicted.MemorySize, predicted.DiskSize
 
 	logger.Debug(ctx, "predict memory and disk usage while loading (in MiB)",

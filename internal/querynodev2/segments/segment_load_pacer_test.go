@@ -66,10 +66,10 @@ func TestSegmentLoadPacerSharedAdmissionAndRelease(t *testing.T) {
 			require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 			require.Equal(t, 2, loader.pacer.ledger.active)
 			require.Equal(t, LoadResource{MemorySize: 720, DiskSize: 20}, loader.pacer.ledger.reserved())
-			admissions[first].Release()
-			admissions[first].Release()
+			admissions[first].Release(true)
+			admissions[first].Release(true)
 			require.Equal(t, LoadResource{MemorySize: 510, DiskSize: 10}, loader.pacer.ledger.reserved())
-			admissions[1-first].Release()
+			admissions[1-first].Release(true)
 			require.Zero(t, loader.pacer.ledger.reserved())
 			require.Empty(t, loader.pacer.ledger.active)
 			require.Zero(t, loader.pacer.ledger.limits)
@@ -89,14 +89,14 @@ func TestSegmentLoadPacerLargestTaskReleaseAndLegacyCosts(t *testing.T) {
 	a := admit(profileUsage(10, 200))
 	b := admit(profileUsage(10, 500))
 	require.EqualValues(t, 350, loader.pacer.ledger.reserved().MemorySize)
-	b.Release()
+	b.Release(true)
 	require.EqualValues(t, 240, loader.pacer.ledger.reserved().MemorySize)
-	legacy.Release()
+	legacy.Release(true)
 	require.Equal(t, LoadResource{MemorySize: 210}, loader.pacer.ledger.reserved())
 	var workers sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		workers.Add(1)
-		go func() { defer workers.Done(); a.Release() }()
+		go func() { defer workers.Done(); a.Release(true) }()
 	}
 	workers.Wait()
 	require.Zero(t, loader.pacer.ledger.reserved())
@@ -112,9 +112,9 @@ func TestSegmentLoadPacerRetainsLargerLimitsUntilIdle(t *testing.T) {
 	b, err := loader.pacer.Admit(context.Background(), loader.duf, 2, usage)
 	require.NoError(t, err)
 	require.EqualValues(t, 420, loader.pacer.ledger.reserved().MemorySize)
-	b.Release()
+	b.Release(true)
 	require.EqualValues(t, 410, loader.pacer.ledger.reserved().MemorySize)
-	a.Release()
+	a.Release(true)
 	require.Zero(t, loader.pacer.ledger.reserved())
 	require.Zero(t, loader.pacer.ledger.limits)
 }
@@ -131,8 +131,17 @@ func TestSegmentLoadPacerCapsMemoryAndDisk(t *testing.T) {
 	require.EqualValues(t, 700, loader.pacer.ledger.reserved().MemorySize)
 	require.EqualValues(t, 75, loader.pacer.ledger.reserved().DiskSize)
 	require.Equal(t, result.record.resource, loader.pacer.ledger.reserved())
-	result.Release()
+	second, err := loader.pacer.Admit(context.Background(), loader.duf, 2, &ResourceUsage{
+		DiskSize: 50, SharedOverhead: LoadResource{DiskSize: 40},
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, 125, loader.pacer.ledger.reserved().DiskSize)
+	result.Release(true)
+	require.EqualValues(t, 75, loader.pacer.ledger.reserved().DiskSize)
+	require.EqualValues(t, 50, loader.pacer.pendingDiskReservationBytes)
+	second.Release(true)
 	require.Zero(t, loader.pacer.ledger.reserved())
+	require.EqualValues(t, 125, loader.pacer.pendingDiskReservationBytes)
 	require.Empty(t, loader.pacer.ledger.active)
 }
 
@@ -149,9 +158,9 @@ func TestSegmentLoadPacerNativePlanIntegration(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 720, loader.pacer.ledger.reserved().MemorySize)
 	plan.SharedOverhead = LoadResource{}
-	a.Release()
+	a.Release(true)
 	require.EqualValues(t, 510, loader.pacer.ledger.reserved().MemorySize)
-	b.Release()
+	b.Release(true)
 	require.Zero(t, loader.pacer.ledger.reserved())
 }
 
@@ -185,7 +194,7 @@ func TestSegmentLoadPacerConcurrentSharedAdmissions(t *testing.T) {
 	require.EqualValues(t, 800, loader.pacer.ledger.reserved().MemorySize)
 	for result := range results {
 		workers.Add(1)
-		go func(admission *loadAdmission) { defer workers.Done(); admission.Release() }(result)
+		go func(admission *loadAdmission) { defer workers.Done(); admission.Release(true) }(result)
 	}
 	workers.Wait()
 	require.Zero(t, loader.pacer.ledger.reserved())
@@ -203,7 +212,7 @@ func TestSegmentLoadPacerRejectsDemandOverflow(t *testing.T) {
 	_, err = loader.pacer.Admit(context.Background(), loader.duf, info.GetSegmentID(), usage)
 	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 	require.Equal(t, before, loader.pacer.ledger)
-	a.Release()
+	a.Release(true)
 	require.Zero(t, loader.pacer.ledger)
 }
 

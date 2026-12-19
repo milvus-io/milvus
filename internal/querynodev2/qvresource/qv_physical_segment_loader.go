@@ -42,13 +42,13 @@ func (l *queryViewPhysicalSegmentLoader) LoadBase(ctx context.Context, info *que
 		return nil, nil, err
 	}
 	var admission segments.LoadResourceReservation
+	releaseOnFailure := true
 	defer func() {
 		if admission != nil {
-			admission.Release()
+			admission.Release(!releaseOnFailure)
 		}
 	}()
 	var read segments.ReadState
-	releaseOnFailure := true
 	defer func() {
 		if releaseOnFailure {
 			if read != nil {

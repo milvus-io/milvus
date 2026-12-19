@@ -97,6 +97,164 @@ func TestCreateStorageConfigTalonStages(t *testing.T) {
 	}
 }
 
+func TestDiskReservationUntilSample(t *testing.T) {
+	ctx := context.Background()
+	const chunk = 128 << 20
+	loader := newResourceTestLoader(t, false)
+	loader.duf.ctx = ctx
+	request := func(segmentID int64, size uint64) (*loadAdmission, error) {
+		return loader.pacer.Admit(ctx, loader.duf, segmentID, &ResourceUsage{DiskSize: size})
+	}
+
+	cfg := &paramtable.Get().QueryNodeCfg
+	limit := int64(float64(cfg.DiskCapacityLimit.GetAsUint64()) * cfg.MaxDiskUsagePercentage.GetAsFloat())
+	sampled := limit - 3*chunk
+	loader.duf.usage.Store(sampled)
+
+	first, err := request(1, chunk)
+	require.NoError(t, err)
+	second, err := request(2, chunk)
+	require.NoError(t, err)
+	_, err = request(3, 2*chunk)
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+
+	first.Release(true)
+	_, err = request(3, 2*chunk)
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed, "releasing a reservation must not create free space")
+	raw, err := loader.GetLocalDiskUsage()
+	require.NoError(t, err)
+	require.Equal(t, sampled, raw)
+
+	scanErr := errors.New("disk scan failed")
+	loader.duf.refresh(&loader.pacer, func(string) (int64, error) { return 0, scanErr })
+	_, err = request(3, 2*chunk)
+	require.ErrorIs(t, err, scanErr)
+	require.EqualValues(t, chunk, loader.pacer.pendingDiskReservationBytes)
+
+	// The scan covers the first load but has already visited the second load's directory.
+	loader.duf.refresh(&loader.pacer, func(string) (int64, error) {
+		second.Release(true)
+		return sampled + chunk, nil
+	})
+	_, err = request(3, 2*chunk)
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+
+	// A subsequent scan can now replace the second reservation with measured usage.
+	loader.duf.refresh(&loader.pacer, func(string) (int64, error) { return sampled + chunk, nil })
+	retry, err := request(3, 2*chunk)
+	require.NoError(t, err)
+	require.EqualValues(t, 2*chunk, retry.record.resource.DiskSize)
+}
+
+func TestFailedLoadRefreshesDiskUsage(t *testing.T) {
+	ctx := context.Background()
+	const chunk = 128 << 20
+	loader := newResourceTestLoader(t, false)
+	loader.duf.ctx = ctx
+
+	cfg := &paramtable.Get().QueryNodeCfg
+	limit := int64(float64(cfg.DiskCapacityLimit.GetAsUint64()) * cfg.MaxDiskUsagePercentage.GetAsFloat())
+	sampled := limit - 2*chunk
+	loader.duf.usage.Store(sampled - chunk) // One chunk of new files will be found by the forced scan.
+	var scanErr error
+	scans := 0
+	defer mockey.Mock(segcore.GetLocalUsedSize).To(func(string) (int64, error) {
+		scans++
+		require.EqualValues(t, chunk, loader.pacer.ledger.reserved().DiskSize)
+		return sampled, scanErr
+	}).Build().UnPatch()
+
+	failLoad := func() {
+		t.Helper()
+		reservation, err := loader.pacer.Admit(ctx, loader.duf, 1, &ResourceUsage{DiskSize: chunk})
+		require.NoError(t, err)
+		reservation.Release(false)
+	}
+
+	for range 2 {
+		failLoad()
+		require.Zero(t, loader.pacer.ledger.reserved())
+		require.Zero(t, loader.pacer.pendingDiskReservationBytes)
+	}
+	raw, err := loader.GetLocalDiskUsage()
+	require.NoError(t, err)
+	require.Equal(t, sampled, raw)
+	other := &ResourceUsage{DiskSize: chunk}
+	result, err := loader.pacer.Admit(ctx, loader.duf, 2, other)
+	require.NoError(t, err)
+	result.Release(true)
+	require.Equal(t, 2, scans)
+
+	// A failed scan keeps the successful load pending and blocks new admission.
+	scanErr = errors.New("disk scan failed")
+	failLoad()
+	require.Zero(t, loader.pacer.ledger.reserved())
+	require.EqualValues(t, chunk, loader.pacer.pendingDiskReservationBytes)
+	_, err = loader.pacer.Admit(ctx, loader.duf, 2, other)
+	require.ErrorIs(t, err, scanErr)
+	require.Equal(t, 3, scans)
+
+	// The next successful sample includes any files the failed load left behind.
+	loader.duf.refresh(&loader.pacer, func(string) (int64, error) { return limit - chunk/2, nil })
+	require.Zero(t, loader.pacer.pendingDiskReservationBytes)
+	_, err = loader.pacer.Admit(ctx, loader.duf, 2, other)
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+}
+
+func TestConcurrentFailedLoadsShareDiskScan(t *testing.T) {
+	const failures = 8
+	loader := newResourceTestLoader(t, false)
+	loader.duf.ctx = t.Context()
+	var reservations []*loadAdmission
+	for i := range failures {
+		r, err := loader.pacer.Admit(t.Context(), loader.duf, int64(i), &ResourceUsage{DiskSize: 1})
+		require.NoError(t, err)
+		reservations = append(reservations, r)
+	}
+	scanErr := errors.New("disk scan failed")
+	scans := 0
+	defer mockey.Mock(segcore.GetLocalUsedSize).To(func(string) (int64, error) {
+		scans++
+		return 0, scanErr
+	}).Build().UnPatch()
+
+	// The periodic walk is already in progress when the loads fail.
+	started, resume := make(chan struct{}), make(chan struct{})
+	var workers sync.WaitGroup
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		loader.duf.refresh(&loader.pacer, func(string) (int64, error) {
+			close(started)
+			<-resume
+			return 10, nil
+		})
+	}()
+	<-started
+	for _, reservation := range reservations {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			reservation.Release(false)
+		}()
+	}
+	// All releases must wait for a walk that starts after their failures.
+	assert.Eventually(t, func() bool { return loader.duf.scanRequests.Load() == failures+1 }, 10*time.Second, time.Millisecond)
+	loader.pacer.mu.Lock()
+	committed := loader.pacer.ledger.reserved().DiskSize
+	loader.pacer.mu.Unlock()
+	close(resume)
+	workers.Wait()
+
+	require.EqualValues(t, failures, committed)
+	require.Equal(t, 1, scans)
+	require.Zero(t, loader.pacer.ledger.reserved())
+	require.Zero(t, loader.pacer.pendingDiskReservationBytes)
+	usage, err := loader.GetLocalDiskUsage()
+	require.ErrorIs(t, err, scanErr)
+	require.EqualValues(t, 10, usage)
+}
+
 func TestGetLocalDiskUsage(t *testing.T) {
 	duf := &diskUsageFetcher{
 		usage: atomic.NewInt64(0),
@@ -380,7 +538,7 @@ func (suite *SegmentLoaderSuite) loadSealed(ctx context.Context, infos ...*query
 		suite.T().Cleanup(func() { seg.Release(ctx) })
 		reservation, err := suite.loader.LoadSegment(ctx, seg, prepared, nil)
 		if reservation != nil {
-			reservation.Release()
+			reservation.Release(err == nil)
 		}
 		if err != nil {
 			return nil, err
@@ -706,7 +864,7 @@ func TestLoaderSingleAdmissionManifestPK(t *testing.T) {
 	a, err := loader.admitNativePlan(ctx, schema, info, &segcore.SegmentLoadPlan{}, eagerPK, 0)
 	require.NoError(t, err)
 	require.NotNil(t, a)
-	defer a.Release()
+	defer a.Release(true)
 	require.EqualValues(t, 74, loader.pacer.ledger.reserved().MemorySize)
 	require.Equal(t, 1, reserve.Times())
 }
@@ -1348,9 +1506,17 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsV3ParentLoadsChildManifestDelt
 		CollectionID:       suite.collectionID,
 		ManifestPath:       parentManifest,
 		ChildManifestPaths: []string{childManifest},
+		StorageVersion:     storage.StorageV3,
+		Stats:              &datapb.Statistics{LoadResource: &datapb.LoadResourceStatistics{}},
+		// RemoteLoad can attach L0 logs even though the parent reads its manifest.
+		Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{
+			LogPath: "forwarded-l0", EntriesNum: 4096, MemorySize: 4096 * 16,
+		}}}},
 	})
-	suite.NoError(err)
+	suite.Require().NoError(err)
 	suite.Equal([]string{parentManifest, childManifest}, calledManifests)
+	suite.Require().NotNil(segment.deltaData)
+	suite.Zero(cap(segment.deltaData.DeleteTimestamps()), "empty manifests should not allocate for forwarded L0 rows")
 }
 
 func (suite *SegmentLoaderSuite) TestLoadDeltaLogsLegacyParentLoadsChildManifestDeltas() {
@@ -1571,7 +1737,7 @@ func (suite *SegmentLoaderDetailSuite) TestAdmitPlanWithDeltaLogs() {
 
 		resource, err := suite.loader.admitNativePlan(context.Background(), nil, loadInfo, plan, skipPK, 0)
 		suite.Require().NoError(err)
-		defer resource.Release()
+		defer resource.Release(true)
 		suite.EqualValues(1100000, suite.loader.pacer.ledger.reserved().MemorySize)
 	})
 
@@ -1595,7 +1761,7 @@ func (suite *SegmentLoaderDetailSuite) TestAdmitPlanWithDeltaLogs() {
 
 		resource, err := suite.loader.admitNativePlan(context.Background(), nil, loadInfo, plan, skipPK, 0)
 		suite.Require().NoError(err)
-		defer resource.Release()
+		defer resource.Release(true)
 		suite.EqualValues(44010, suite.loader.pacer.ledger.reserved().MemorySize)
 		suite.EqualValues(20, suite.loader.pacer.ledger.reserved().DiskSize)
 	})
@@ -1661,9 +1827,9 @@ func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithDiskLimit() {
 	loadingUsage := &ResourceUsage{DiskSize: 900 << 20}
 	memUsage := uint64(100 * 1024 * 1024)  // 100MB
 	totalMem := uint64(1024 * 1024 * 1024) // 1GB
-	localDiskUsage := int64(100 * 1024)    // 100KB
+	localDiskUsage := uint64(100 * 1024)   // 100KB
 
-	physical := LoadResource{MemorySize: memUsage, DiskSize: uint64(localDiskUsage)}
+	physical := LoadResource{MemorySize: memUsage, DiskSize: localDiskUsage}
 	err := checkLoadingResource(ctx, mlog.With(), loadingUsage, totalMem, physical, physical, false,
 		LoadResource{MemorySize: loadingUsage.MemorySize, DiskSize: loadingUsage.DiskSize})
 	suite.Error(err)
@@ -1676,14 +1842,14 @@ func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithMemoryLimit()
 	loadingUsage := &ResourceUsage{MemorySize: 750 << 20}
 	memUsage := uint64(100 * 1024 * 1024)  // 100MB
 	totalMem := uint64(1024 * 1024 * 1024) // 1GB
-	localDiskUsage := int64(100 * 1024)    // 100KB
+	localDiskUsage := uint64(100 * 1024)   // 100KB
 
 	// Set memory threshold to 80%
 	key := paramtable.Get().QueryNodeCfg.OverloadedMemoryThresholdPercentage.Key
 	paramtable.Get().Save(key, "80")
 	defer paramtable.Get().Reset(key)
 
-	physical := LoadResource{MemorySize: memUsage, DiskSize: uint64(localDiskUsage)}
+	physical := LoadResource{MemorySize: memUsage, DiskSize: localDiskUsage}
 	err := checkLoadingResource(ctx, mlog.With(), loadingUsage, totalMem, physical, physical, false,
 		LoadResource{MemorySize: loadingUsage.MemorySize, DiskSize: loadingUsage.DiskSize})
 	suite.Error(err)
@@ -2423,7 +2589,7 @@ func TestLoadingResourceJSONFlatReservation(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, resource, result.record.resource)
 				require.Zero(t, released)
-				result.Release()
+				result.Release(true)
 			}
 			require.Equal(t, 1, released)
 			require.Zero(t, loader.pacer.ledger.reserved())
@@ -2482,7 +2648,7 @@ func TestLoadingResourceReturnUnlocksAccounting(t *testing.T) {
 	workers.Add(1)
 	go func() {
 		defer workers.Done()
-		reservation.Release()
+		reservation.Release(true)
 	}()
 	require.Equal(t, previous, <-entered)
 	workers.Add(1)
@@ -2640,8 +2806,8 @@ func TestLoadingResourceConcurrentCommit(t *testing.T) {
 		require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 	}
 	for reservation := range results {
-		reservation.Release()
-		reservation.Release()
+		reservation.Release(true)
+		reservation.Release(true)
 	}
 	require.Zero(t, loader.pacer.ledger.reserved())
 }
@@ -2662,10 +2828,10 @@ func TestSegmentLoadPacerIndependentPeakReleaseOrder(t *testing.T) {
 			require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 			// The caller's plan/summary can be discarded or changed after admission.
 			usage.MemorySize = 0
-			reservations[first].Release()
-			reservations[first].Release()
+			reservations[first].Release(true)
+			reservations[first].Release(true)
 			require.Equal(t, LoadResource{MemorySize: 350, DiskSize: 30}, loader.pacer.ledger.reserved())
-			reservations[1-first].Release()
+			reservations[1-first].Release(true)
 			require.Zero(t, loader.pacer.ledger.reserved())
 		})
 	}
@@ -2690,7 +2856,7 @@ func TestSegmentLoadPacerReleaseUsesCapturedTieredPolicy(t *testing.T) {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			result.Release()
+			result.Release(true)
 		}()
 	}
 	workers.Wait()

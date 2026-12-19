@@ -185,9 +185,9 @@ func TestQueryViewPhysicalSegmentLoaderPKCandidateErrorCancelsSegmentLoad(t *tes
 	assert.Equal(t, 1, segment.releaseCount)
 }
 
-type callbackLoadReservation struct{ release func() }
+type callbackLoadReservation struct{ release func(bool) }
 
-func (r callbackLoadReservation) Release() { r.release() }
+func (r callbackLoadReservation) Release(succeeded bool) { r.release(succeeded) }
 
 func TestPhysicalLoadReservationReleasedAfterCompanionAndCleanup(t *testing.T) {
 	for _, fail := range []bool{false, true} {
@@ -211,7 +211,8 @@ func TestPhysicalLoadReservationReleasedAfterCompanionAndCleanup(t *testing.T) {
 					}
 					return nil
 				},
-				admission: callbackLoadReservation{release: func() {
+				admission: callbackLoadReservation{release: func(succeeded bool) {
+					require.Equal(t, !fail, succeeded)
 					released++
 					select {
 					case <-pkDone:

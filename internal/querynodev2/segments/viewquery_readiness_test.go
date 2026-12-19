@@ -201,7 +201,7 @@ func TestLoaderInitialPlanFailureRetainsAdmissionForCleanup(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.NotNil(t, admission)
 	require.EqualValues(t, 10, loader.pacer.ledger.reserved().MemorySize)
-	admission.Release()
+	admission.Release(err == nil)
 	require.Zero(t, loader.pacer.ledger.reserved())
 }
 
@@ -252,7 +252,7 @@ func TestLoaderSingleAdmission(t *testing.T) {
 		a, err := loader.admitNativePlan(t.Context(), schema, info, plan, mode, 0)
 		require.NoError(t, err)
 		require.Equal(t, 1, loader.pacer.ledger.active)
-		a.Release()
+		a.Release(true)
 		require.Zero(t, loader.pacer.ledger.reserved())
 	}
 	zero := &segcore.SegmentLoadPlan{}
@@ -266,13 +266,13 @@ func TestLoaderSingleAdmission(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, a)
 	require.EqualValues(t, 20, loader.pacer.ledger.reserved().MemorySize)
-	a.Release()
+	a.Release(true)
 	info.Deltalogs[0].Binlogs = append(info.Deltalogs[0].Binlogs, &datapb.Binlog{MemorySize: 3, LogSize: 1})
 	a, err = loader.admitNativePlan(t.Context(), schema, info, zero, skipPK, 0)
 	require.NoError(t, err)
 	require.NotNil(t, a)
 	require.EqualValues(t, 26, loader.pacer.ledger.reserved().MemorySize)
-	a.Release()
+	a.Release(true)
 	require.Equal(t, reserved, released)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
