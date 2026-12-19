@@ -39,7 +39,7 @@ const defaultReadBufferSize = 64 * 1024 * 1024
 //  4. Close writer (commits manifest).
 //  5. Serialize accumulated BM25 stats and add to manifest.
 //
-// Memory: peak ~ one Arrow batch (default 64 MiB) regardless of segment size.
+// Reader and writer shares are allocated by the refresh task across its concurrent segments.
 // Input columns are never copied; segments reference the external original
 // files via the same column-group layout Segcore already uses.
 func ExecuteFunctionsForSegment(
@@ -52,6 +52,7 @@ func ExecuteFunctionsForSegment(
 	segmentID int64,
 	basePath string,
 	clusterID string,
+	readBuffer, writeBuffer int64,
 ) (string, error) {
 	log := mlog.With()
 	log.Info(ctx, "executing functions for external table segment",
@@ -98,14 +99,18 @@ func ExecuteFunctionsForSegment(
 		return "", err
 	}
 
-	reader, err := openInputReader(ctx, schema, inputManifestPath, inputSchema, storageConfig, collectionID)
+	reader, err := openInputReader(ctx, schema, inputManifestPath, inputSchema, storageConfig, collectionID, readBuffer)
 	if err != nil {
 		return "", err
 	}
 	defer reader.Close()
 
 	colGroups := []storagecommon.ColumnGroup{{Columns: lo.Range(len(outputFields))}}
-	writer, err := packed.NewFFIPackedWriter(basePath, outputArrow, colGroups, storageConfig, nil)
+	var writerProperties map[string]string
+	if writeBuffer > 0 {
+		writerProperties = map[string]string{packed.PropertyWriterBufferSize: strconv.FormatInt(writeBuffer, 10)}
+	}
+	writer, err := packed.NewFFIPackedWriter(basePath, outputArrow, colGroups, storageConfig, nil, writerProperties)
 	if err != nil {
 		return "", merr.Wrap(err, "open output writer")
 	}
@@ -222,11 +227,12 @@ func openInputReader(
 	inputSchema *schemapb.CollectionSchema,
 	storageConfig *indexpb.StorageConfig,
 	collectionID int64,
+	readBuffer int64,
 ) (storage.RecordReader, error) {
 	reader, err := storage.NewManifestRecordReader(ctx, manifestPath, inputSchema,
 		storage.WithCollectionID(collectionID),
 		storage.WithVersion(storage.StorageV3),
-		storage.WithBufferSize(defaultReadBufferSize),
+		storage.WithBufferSize(readBuffer),
 		storage.WithStorageConfig(storageConfig),
 		storage.WithExternalReaderContext(packed.ExternalReaderContext{
 			CollectionID: collectionID,

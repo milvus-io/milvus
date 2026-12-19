@@ -25,6 +25,7 @@ import (
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/importid"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -61,11 +62,18 @@ func createPreImportV3Tasks(jc *importV3JobContext) error {
 	if err != nil {
 		return err
 	}
+	var scanFiles []*internalpb.ImportFile
+	for _, files := range fileGroups {
+		if metadataOnly, _ := importutilv2.PreImportV3Metadata(files, jc.job.GetOptions()); !metadataOnly {
+			scanFiles = append(scanFiles, files...)
+		}
+	}
+	fileSizes := preImportFileSizes(jc.ctx, jc.meta, jc.job, scanFiles)
 	target := GetSegmentMaxSize(jc.job, jc.indexMeta)
 	tasks := make([]ImportTask, 0, len(fileGroups))
 	for i, files := range fileGroups {
 		fileStats := lo.Map(files, func(f *internalpb.ImportFile, _ int) *datapb.ImportV3FileStats {
-			return &datapb.ImportV3FileStats{FileId: f.GetId()}
+			return &datapb.ImportV3FileStats{FileId: f.GetId(), FileSize: fileSizes[f.GetId()]}
 		})
 		tasks = append(tasks, newPreImportTaskV3(&datapb.PreImportTaskV3{
 			SegmentTargetBytes: target,
@@ -231,7 +239,7 @@ func preImportV3FileRows(ctx context.Context, job ImportJob, tasks []ImportTask,
 	}), true
 }
 
-// Packing may use encoded bytes. Only a decoded measurement can reduce admission.
+// Packing may use encoded bytes. Admission uses the decoded working-set size.
 type sourceSizes struct {
 	packing int64
 	decoded int64

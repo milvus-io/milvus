@@ -105,13 +105,18 @@ func writeSortedColumns(schema *schemapb.CollectionSchema, records []Record, ind
 	rowsPerBatch := max(1, min(uint64(len(indices)), batchSize/max(1, totalBytes/uint64(len(indices)))))
 	reader := array.NewTableReader(table, int64(rowsPerBatch))
 	defer reader.Release()
+	var output RecordOutput
+	defer output.Wait()
 	for reader.Next() {
 		record := NewSimpleArrowRecord(reader.Record(), field2Col)
-		if err := rw.Write(record); err != nil {
+		if err := output.Write(record, rw.Write); err != nil {
 			return err
 		}
 	}
-	return reader.Err()
+	if err := reader.Err(); err != nil {
+		return err
+	}
+	return output.Wait()
 }
 
 func gatherSortColumn(chunks []arrow.Array, indices []rowIndex, rb *RecordBuilder, colIdx int, batchSize uint64) (*arrow.Chunked, error) {

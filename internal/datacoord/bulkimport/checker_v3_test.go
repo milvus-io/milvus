@@ -59,9 +59,9 @@ func TestCalculateImportV3TaskSlots(t *testing.T) {
 	const mib = int64(1024 * 1024)
 
 	fragments := []*importv3pb.FragmentRef{{Rows: 20, LogicalBytes: 60 * mib}, {Rows: 11, LogicalBytes: 40 * mib}}
-	decoded := sumDecodedBytes(fragments, (*importv3pb.FragmentRef).GetLogicalBytes)
+	decoded := sumKnownBytes(fragments, (*importv3pb.FragmentRef).GetLogicalBytes)
 	require.Equal(t, 100*mib, decoded)
-	require.Zero(t, sumDecodedBytes(append(fragments, nil), (*importv3pb.FragmentRef).GetLogicalBytes))
+	require.Zero(t, sumKnownBytes(append(fragments, nil), (*importv3pb.FragmentRef).GetLogicalBytes))
 	require.EqualValues(t, math.MaxInt64, decodedImportBytes([]*datapb.ImportFileStats{{TotalMemorySize: math.MaxInt64}, {TotalMemorySize: 1}}))
 	require.Equal(t, int64(1), taskresource.MemorySlots(taskresource.ImportV3(decoded, 0).Memory))
 	require.Equal(t, int64(1), taskresource.MemorySlots(taskresource.ImportV3(100*mib, 50*mib).Memory))

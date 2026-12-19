@@ -114,7 +114,7 @@ func (t *L0ImportTask) GetResource() taskcommon.Resource {
 }
 
 func (t *L0ImportTask) budget() taskcost.Budget {
-	return taskcost.NewBudget(taskcost.ImportReadBasis(t.req.GetReadBasisBytes(), t.resource.Memory))
+	return taskcost.NewTaskBudget(t.resource.Memory, t.req.GetReadBasisBytes())
 }
 
 func (t *L0ImportTask) GetBufferSize() int64 {

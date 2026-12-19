@@ -358,7 +358,9 @@ func (it *indexBuildTask) createBuilder(ctx context.Context) error {
 	}
 
 	var readBatchBytes int64
-	if basis := it.req.GetReadBasisBytes(); basis > 0 {
+	if it.resource.Memory > 0 {
+		readBatchBytes = taskcost.NewTaskBudget(it.resource.Memory, it.req.GetReadBasisBytes()).ReadBatchBytes(1)
+	} else if basis := it.req.GetReadBasisBytes(); basis > 0 {
 		readBatchBytes = taskcost.NewBudget(basis).ReadBatchBytes(1)
 	} else if fieldDataSize > 0 {
 		readBatchBytes = taskcost.NewBudget(int64(fieldDataSize)).ReadBatchBytes(1)
