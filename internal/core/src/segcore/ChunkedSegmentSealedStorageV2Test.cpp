@@ -5576,6 +5576,7 @@ struct LegacyStructSegmentFiles {
     std::string root;
     std::string path;
     int64_t rows = 4;
+    int64_t buffer_bytes = 0;
     std::vector<std::vector<int32_t>> source_values;
 
     proto::segcore::SegmentLoadInfo
@@ -5591,7 +5592,7 @@ struct LegacyStructSegmentFiles {
         auto* log = group->add_binlogs();
         log->set_log_path(path);
         log->set_entries_num(rows);
-        log->set_memory_size(1024);
+        log->set_memory_size(buffer_bytes);
         return info;
     }
 };
@@ -5630,8 +5631,9 @@ MakeLegacyStructSchema(FieldId pk,
 }
 
 LegacyStructSegmentFiles
-WriteLegacyStructSegment(const std::string& name) {
+WriteLegacyStructSegment(const std::string& name, int64_t rows = 4) {
     LegacyStructSegmentFiles files;
+    files.rows = rows;
     files.pk = FieldId(START_USER_FIELDID);
     files.source = FieldId(START_USER_FIELDID + 1);
     files.added = FieldId(START_USER_FIELDID + 2);
@@ -5664,12 +5666,13 @@ WriteLegacyStructSegment(const std::string& name) {
         // 2.6.0/2.6.1 store an Array as a serialized ScalarField per row.
         arrow::BinaryBuilder builder;
         for (int64_t row = 0; row < files.rows; ++row) {
-            if (row == 1) {
+            if (row % files.source_values.size() == 1) {
                 EXPECT_TRUE(builder.AppendNull().ok());
                 continue;
             }
             proto::schema::ScalarField value;
-            for (auto element : files.source_values[row]) {
+            for (auto element :
+                 files.source_values[row % files.source_values.size()]) {
                 value.mutable_int_data()->add_data(element);
             }
             EXPECT_TRUE(builder.Append(value.SerializeAsString()).ok());
@@ -5677,6 +5680,13 @@ WriteLegacyStructSegment(const std::string& name) {
         arrays.push_back(builder.Finish().ValueOrDie());
     }
 
+    for (const auto& column : arrays) {
+        for (const auto& buffer : column->data()->buffers) {
+            if (buffer) {
+                files.buffer_bytes += buffer->size();
+            }
+        }
+    }
     std::vector<std::string> paths{files.path};
     std::vector<std::vector<int>> column_groups{{0, 1, 2, 3}};
     auto storage_config = milvus_storage::StorageConfig();
@@ -7443,3 +7453,304 @@ TEST(LazyManifest, MilvusTableRefreshWithoutSchemaLoadsNewBinding) {
     ASSERT_EQ(values->scalars().long_data().data_size(), 3);
     EXPECT_EQ(values->scalars().long_data().data(1), 2);
 }
+
+#ifdef __linux__
+#include "segcore/test_utils/LoadActionBudget.h"
+namespace {
+using namespace milvus::segcore::test_budget;
+
+void
+LegacyBudget(LoadHandler target, bool measure) {
+    auto files = WriteLegacyStructSegment("budget", 65536);
+    auto fs = GetDefaultArrowFileSystem();
+    auto cleanup = folly::makeGuard([&] { (void)fs->DeleteDir(files.root); });
+    auto segment = CreateSealedSegment(files.new_schema, nullptr, 1);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    sealed->SetLoadInfo(files.LoadInfo());
+    auto plan = sealed->PrepareLoadPlan(nullptr);
+    CheckBatch(*plan, target, measure);
+}
+
+void
+JsonBudget(LoadHandler target, bool measure) {
+    SetDefaultJSONKeyStatsEnable(true);
+    auto schema = std::make_shared<Schema>();
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    auto json = schema->AddDebugField("json", DataType::JSON);
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), 987);
+    auto state = segment.TestGetPublishedStateSnapshot();
+    proto::segcore::SegmentLoadInfo info;
+    auto& stats = (*info.mutable_jsonkeystatslogs())[json.get()];
+    stats.set_fieldid(json.get());
+    stats.set_buildid(234);
+    stats.set_log_size(1024 * 1024);
+    stats.add_files("meta.json");
+    SegmentLoadInfo load(info, state->fields);
+    auto file = load.ConvertJsonKeyStatsToLoadJsonKeyIndexInfo(
+        stats, json, state->fields);
+    file->set_warmup_policy("disable");
+    LoadDiff diff;
+    diff.json_stats_to_load.emplace(json, file);
+    Plan plan{&segment, state, std::move(load), state->fields, std::move(diff)};
+    CheckBatch(plan, target, measure);
+    ASSERT_TRUE(
+        segment.TestGetPublishedStateSnapshot()->runtime->json_stats.contains(
+            json));
+}
+
+void
+IndexBudget(LoadHandler target, bool measure) {
+    auto schema = CreateTextMatchManifestSchema(false);
+    const auto id = schema->get_field_id(FieldName("int64"));
+    const auto text = schema->get_field_id(FieldName("string1"));
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), 503);
+    auto state = segment.TestGetPublishedStateSnapshot();
+    LoadDiff diff;
+    auto& index = diff.indexes_to_load[id].emplace_back();
+    index.field_id = id.get();
+    index.field_type = DataType::INT64;
+    index.schema = (*schema)[id].ToProto();
+    index.index_id = 7002;
+    index.num_rows = 3;
+    index.use_lazy_slot = true;
+    index.warmup_policy = "disable";
+    index.index_params = {{"index_type", "STL_SORT"}, {LOAD_PRIORITY, "HIGH"}};
+    auto metadata = std::make_shared<proto::indexcgo::LoadTextIndexInfo>();
+    metadata->set_fieldid(text.get());
+    metadata->set_buildid(97);
+    *metadata->mutable_schema() = (*schema)[text].ToProto();
+    diff.text_indexes_to_load.emplace(text,
+                                      PreparedTextIndexLoad{metadata, true});
+    proto::segcore::SegmentLoadInfo info;
+    info.set_num_of_rows(3);
+    Plan plan{&segment,
+              state,
+              SegmentLoadInfo(info, state->fields),
+              state->fields,
+              std::move(diff)};
+    CheckBatch(plan, target, measure);
+    const auto published = segment.TestGetPublishedStateSnapshot();
+    EXPECT_FALSE(published->runtime->indexes.Entries(id).empty());
+    EXPECT_FALSE(published->runtime->indexes.Entries(text).empty());
+}
+
+void
+LobBudget(LoadHandler target, bool measure) {
+    auto schema = std::make_shared<Schema>();
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    auto text = schema->AddDebugField("body", DataType::TEXT);
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), 504);
+    auto state = segment.TestGetPublishedStateSnapshot();
+    proto::segcore::SegmentLoadInfo info;
+    info.set_manifest_path(R"({"base_path":"root/1/2/504"})");
+    Plan plan{&segment,
+              state,
+              SegmentLoadInfo(info, state->fields),
+              state->fields,
+              {}};
+    CheckBatch(plan, target, measure);
+    EXPECT_TRUE(segment.TestGetPublishedStateSnapshot()
+                    ->runtime->text_lob_paths.contains(text));
+}
+
+void
+ManifestBudget(LoadHandler target, bool measure) {
+    const auto path = UniqueManifestTestPath("batch_rss");
+    StorageV2TempDirGuard cleanup(GetDefaultArrowFileSystem(), path);
+    auto schema = CreateTextMatchManifestSchema(false);
+    milvus::test::V3SegmentTestData data(schema,
+                                         1,
+                                         4096,
+                                         128,
+                                         TestLocalPath,
+                                         path,
+                                         LazyManifestTestGroupPattern(schema));
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(505);
+    info.set_storageversion(STORAGE_V3);
+    info.set_num_of_rows(data.TotalRows());
+    info.set_manifest_path(data.ManifestPathJson());
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), 505);
+    segment.SetLoadInfo(info);
+    auto plan = segment.PrepareLoadPlan(nullptr);
+    CheckBatch(*plan, target, measure);
+}
+
+void
+ExternalBudget(LoadHandler target, bool measure) {
+    LazyColumnGroupGuard lazy(true);
+    auto policies =
+        cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
+    policies.scalarFieldCacheWarmupPolicy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Sync;
+    CacheWarmupPolicyGuard guard(policies);
+    auto source = std::make_shared<Schema>();
+    source->AddField(FieldMeta(FieldName("value"),
+                               FieldId(100),
+                               DataType::INT64,
+                               true,
+                               std::nullopt,
+                               "source_value"));
+    source->set_external_source("s3://test-bucket/data");
+    source->set_external_spec(R"({"format":"parquet"})");
+    auto path = UniqueManifestTestPath("external_budget");
+    StorageV2TempDirGuard cleanup(GetDefaultArrowFileSystem(), path);
+    milvus::test::V3SegmentTestData data(
+        source, 1, 131072, 1, TestLocalPath, path, "source_value");
+    auto schema = std::make_shared<Schema>(*source);
+    schema->AddField(FieldMeta(FieldName("virtual_pk"),
+                               FieldId(101),
+                               DataType::INT64,
+                               false,
+                               std::nullopt));
+    schema->set_primary_field_id(FieldId(101));
+    schema->AddField(
+        FieldName("RowID"), RowFieldID, DataType::INT64, false, std::nullopt);
+    schema->AddField(FieldName("Timestamp"),
+                     TimestampFieldID,
+                     DataType::INT64,
+                     false,
+                     std::nullopt);
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(506);
+    info.set_storageversion(STORAGE_V3);
+    info.set_num_of_rows(data.TotalRows());
+    info.set_manifest_path(data.ManifestPathJson());
+    info.set_estimated_bytes_per_row(8);
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), 506);
+    segment.SetLoadInfo(info);
+    auto plan = segment.PrepareLoadPlan(nullptr);
+    CheckBatch(*plan, target, measure);
+}
+
+void
+InterimBudget(LoadHandler target, bool measure) {
+    LazyColumnGroupGuard lazy(true);
+    auto schema = GenChunkedSegmentTestSchema(false);
+    auto vec = schema->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
+    auto schema_proto = schema->ToProto();
+    for (auto& field : *schema_proto.mutable_fields()) {
+        if (field.fieldid() == TimestampFieldID.get()) {
+            field.set_name("Timestamp");
+        }
+    }
+    // Admit a lazy raw-vector Task independently of interim index warmup.
+    AddWarmupProperty(schema_proto, "warmup.vectorIndex", "disable");
+    schema = Schema::ParseFrom(schema_proto);
+
+    FieldIndexMeta field_index_meta(
+        vec,
+        {{"index_type", knowhere::IndexEnum::INDEX_FAISS_IVFFLAT},
+         {"metric_type", knowhere::metric::L2},
+         {"nlist", "64"}},
+        {{"dim", "4"}});
+    auto index_meta = std::make_shared<CollectionIndexMeta>(
+        100000, std::map<FieldId, FieldIndexMeta>{{vec, field_index_meta}});
+    auto& config = SegcoreConfig::default_config();
+    config.set_enable_interim_segment_index(true);
+    config.set_chunk_rows(1024);
+    config.set_dense_vector_intermin_index_type(
+        knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC);
+    config.set_nlist(16);
+    config.set_nprobe(16);
+
+    auto path = UniqueManifestTestPath("interim_budget");
+    StorageV2TempDirGuard cleanup(GetDefaultArrowFileSystem(), path);
+    milvus::test::V3SegmentTestData data(
+        schema, 1, 4096, 4, TestLocalPath, path);
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(507);
+    info.set_storageversion(STORAGE_V3);
+    info.set_num_of_rows(data.TotalRows());
+    info.set_manifest_path(data.ManifestPathJson());
+    ChunkedSegmentSealedImpl segment(schema, index_meta, config, 507);
+    segment.SetLoadInfo(info);
+    auto plan = segment.PrepareLoadPlan(nullptr);
+    CheckBatch(*plan, target, measure);
+}
+
+using ActionCase = void (*)(LoadHandler, bool);
+struct BudgetCase {
+    const char* name;
+    LoadHandler prepare;
+    ActionCase run;
+};
+
+constexpr BudgetCase cases[]{
+    {"Interim", PrepareInterimIndexes, InterimBudget},
+    {"Manifest", PrepareColumnGroups, ManifestBudget},
+    {"External", PrepareExternalColumns, ExternalBudget},
+    {"LocalText", PrepareLocalTextIndexes, ManifestBudget},
+    {"LazyIndex", PrepareIndexes, IndexBudget},
+    {"LazyText", PrepareTextIndexes, IndexBudget},
+    {"TextLobPaths", PrepareTextLobPaths, LobBudget},
+    {"JsonStats", PrepareJsonStats, JsonBudget},
+    {"FieldData", PrepareFieldData, LegacyBudget},
+    {"StructOffsets", PrepareStructOffsets, LegacyBudget},
+    {"DefaultFields", PrepareDefaultFields, LegacyBudget},
+};
+
+TEST(LoadActionBudget, StrictThreshold) {
+    EXPECT_TRUE(WithinBudget(0, 0));
+    constexpr uint64_t mib = 1 << 20;
+    EXPECT_TRUE(WithinBudget(mib, 0));
+    EXPECT_FALSE(WithinBudget(mib + 1, 0));
+    EXPECT_TRUE(WithinBudget(mib, 1024));
+    EXPECT_FALSE(WithinBudget(mib + 1, 1024));
+    EXPECT_TRUE(WithinBudget(4 * mib, 2 * mib));
+    EXPECT_FALSE(WithinBudget(4 * mib + 1, 2 * mib));
+    EXPECT_TRUE(WithinBudget(UINT64_MAX, UINT64_MAX));
+}
+
+class LoadActionRss : public testing::TestWithParam<BudgetCase> {};
+INSTANTIATE_TEST_SUITE_P(Sealed,
+                         LoadActionRss,
+                         testing::ValuesIn(cases),
+                         [](const auto& info) {
+                             return std::string(info.param.name);
+                         });
+
+TEST_P(LoadActionRss, Peak) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+            const auto fixture = GetParam();
+            // Exercise the worker pool and allocator before opening the
+            // measurement window. Never discard a measured observation.
+            for (int n = 0; n < 3; ++n) {
+                fixture.run(fixture.prepare, false);
+            }
+            fixture.run(fixture.prepare, true);
+            const auto* result = ::testing::UnitTest::GetInstance()
+                                     ->current_test_info()
+                                     ->result();
+            for (int i = 0; i < result->total_part_count(); ++i) {
+                std::fprintf(
+                    stderr, "%s\n", result->GetTestPartResult(i).message());
+            }
+            std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0),
+        "");
+}
+
+// The registry drives coverage. Adding a handler without an executable
+// fixture must fail even if every existing estimate test still passes.
+TEST(LoadActionBudget, EveryHandlerHasAnExecutionFixture) {
+    for (auto handler : BuiltinLoadHandlers()) {
+        EXPECT_EQ(std::count_if(std::begin(cases),
+                                std::end(cases),
+                                [handler](auto c) {
+                                    return c.prepare == handler && c.run;
+                                }),
+                  1);
+    }
+}
+}  // namespace
+#endif

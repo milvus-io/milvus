@@ -2415,6 +2415,11 @@ TEST(test_chunk_segment, PlanStructOffsetsOncePerChangedParent) {
 
     existing.struct_element_counts["items"] = {5, 12};
     diff.text_indexes_to_create[score] = {};
+    // A sibling provides offsets, but cannot supply the text values.
+    EXPECT_THROW(
+        sealed->TestPrepareLoadActions(retained, diff, schema, existing),
+        SegcoreError);
+    existing.stored_fields.insert(score);
     const auto text_only =
         sealed->TestPrepareLoadActions(retained, diff, schema, existing);
     EXPECT_TRUE(text_only.struct_offsets_to_build.empty());
@@ -2424,6 +2429,7 @@ TEST(test_chunk_segment, PlanStructOffsetsOncePerChangedParent) {
         sealed->TestPrepareLoadActions(retained, diff, schema, existing)
             .text_indexes_to_create.at(score)
             .element_count.has_value());
+    existing.stored_fields.erase(score);
     diff.fields_to_fill_default.push_back(score);
     existing.struct_element_counts["items"] = {5, 12};
     auto count = [&]() {
@@ -4234,7 +4240,12 @@ TEST(PreparedSegmentLoadPlanTest, StalePlanDoesNotReadPayload) {
     auto plan = sealed->PrepareLoadPlan(nullptr);
     ASSERT_FALSE(plan->diff.binlogs_to_load.empty());
     CSegmentLoadEstimate estimate{};
-    auto status = EstimatePreparedSegmentLoad(plan.get(), {}, &estimate);
+    CSegmentLoadEstimateOptions invalid{};
+    invalid.field_size_count = 1;
+    auto status = EstimatePreparedSegmentLoad(plan.get(), invalid, &estimate);
+    ASSERT_NE(status.error_code, 0);
+    free(const_cast<char*>(status.error_msg));
+    status = EstimatePreparedSegmentLoad(plan.get(), {}, &estimate);
     ASSERT_EQ(status.error_code, 0) << status.error_msg;
     // A metadata publication retires the base. The plan must not keep its
     // runtime alive, and a stale Execute must not try the inaccessible file.

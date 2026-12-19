@@ -16,25 +16,44 @@
 
 #include "segcore/SegmentResourceEstimator.h"
 
+#include <algorithm>
+#include <array>
+#include <bitset>
 #include <cstdlib>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <variant>
+#include <vector>
 
 #include "gtest/gtest.h"
+
 #include "common/ChunkWriter.h"
+#include "common/EasyAssert.h"
 #include "index/LoadResource.h"
+#include "segcore/ChunkedSegmentSealedImpl.h"
+#include "segcore/load_action/LoadJsonStatsAction.h"
+#include "segcore/json_stats/JsonStatsLoadPlan.h"
+#include "segcore/load_action/LoadExecutionContext.h"
+#include "segcore/load_resource/LoadResourceOpEstimators.h"
 #include "mmap/VortexColumn.h"
 #include "mmap/VortexColumnGroup.h"
 #include "tantivy-wrapper.h"
 #include "storage/Util.h"
 #include "segcore/memory_planner.h"
 #include "segcore/segment_resource_c.h"
-#include "storage/EntryStreamUtils.h"
-#include "storage/ThreadPools.h"
 #include "storage/FileWriter.h"
+#include "storage/LoadAdmissionController.h"
 #include "storage/LoadConfig.h"
 #include "storage/LocalFileIOPool.h"
+#include "storage/ThreadPools.h"
+#include "storage/Util.h"
+#include "tantivy-wrapper.h"
+#include "test_utils/storage_test_utils.h"
 
 namespace milvus::segcore {
 namespace {
@@ -112,7 +131,14 @@ class SegmentResourceEstimatorTest : public ::testing::Test {
             *info.mutable_binlog_paths() = input.fields();
         }
         for (auto id : diff.fields_to_fill_default) {
-            diff.default_field_policies.try_emplace(id);
+            // Mirror PrepareFieldLoadPolicy for fixtures built without a
+            // segment. An empty policy explicitly selects heap storage.
+            const auto [configured, mmap] = layout->MmapEnabled(id);
+            const bool vector = IsVectorDataType((*layout)[id].get_data_type());
+            diff.default_field_policies[id].enable_mmap =
+                configured ? mmap
+                           : (vector ? request.mmap_vector_field()
+                                     : request.mmap_scalar_field());
         }
         diff.field_mmap_defaults = {request.mmap_scalar_field(),
                                     request.mmap_vector_field()};
@@ -178,6 +204,238 @@ class SegmentResourceEstimatorTest : public ::testing::Test {
     bool old_async_;
     int64_t old_window_;
 };
+
+// Compare in a wider type so the bound itself cannot wrap at saturation.
+void
+ExpectPinnedWithinPeak(const LoadDiffResourceEstimate& estimate) {
+    const auto& [added, scratch, shared] = estimate.profile;
+    EXPECT_LE(
+        estimate.non_evictable.memory_bytes,
+        static_cast<__uint128_t>(added.memory_bytes) + scratch.memory_bytes);
+    EXPECT_LE(estimate.non_evictable.disk_bytes,
+              static_cast<__uint128_t>(added.disk_bytes) + scratch.disk_bytes);
+}
+
+TEST_F(SegmentResourceEstimatorTest, RejectsMissingProjection) {
+    using namespace load_resource;
+    PreparedResourcePlan plan;
+    for (const auto& op : std::to_array<LoadResourceOp>({
+             LoadBinlogOp{},
+             LoadColumnGroupOp{},
+             UnknownGroupFallbackOp{},
+             LoadRetainedSourceOp{},
+         })) {
+        SCOPED_TRACE(op.index());
+        plan.ops.assign(1, op);
+        EXPECT_THROW(EstimatePreparedResourcePlan(plan, {}), SegcoreError);
+    }
+}
+
+TEST_F(SegmentResourceEstimatorTest, MoveAssignmentPreservesProjection) {
+    using namespace load_resource;
+    PreparedResourcePlan plan;
+    {
+        PreparedResourcePlan source;
+        auto& input = source.projections.emplace_back();
+        input.bytes = 1024;
+        input.inspection.has_live_field = true;
+        source.ops.emplace_back(LoadBinlogOp{&input});
+        plan = std::move(source);
+    }
+    const auto& op = std::get<LoadBinlogOp>(plan.ops.front());
+    ASSERT_EQ(op.input, &plan.projections.front());
+    EXPECT_EQ(
+        EstimatePreparedResourcePlan(plan, {}).profile.added_usage.memory_bytes,
+        1024);
+}
+
+TEST_F(SegmentResourceEstimatorTest, EveryLoadOpPreservesLedgerInvariants) {
+    using namespace load_resource;
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    const auto text = schema->AddDebugField("text", DataType::VARCHAR);
+    PreparedResourcePlan plan;
+    plan.fields = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    plan.rows = 128;
+    plan.storage_version = 3;
+    plan.options = {1, 1, 1, 2};
+    const RuntimeLimits limits{2, 4096, false, 2, 0, 2};
+
+    LoadIndexOp index;
+    index.info.mutable_field()->set_fieldid(pk.get());
+    index.info.mutable_field()->set_data_type(proto::schema::Int64);
+    index.info.set_index_file_size(4096);
+    index.info.set_num_rows(plan.rows);
+    (*index.info.mutable_index_params())["index_type"] = "STL_SORT";
+
+    ResolvedProjection heap;
+    heap.inspection.has_live_field = true;
+    heap.bytes = 1024;
+    heap.rows = plan.rows;
+    auto mapped = heap;
+    mapped.mmap = true;
+    // An aggregate heap sample can represent a mix of mapped and heap groups.
+    plan.ops.emplace_back(UnknownGroupFallbackOp{&heap, 1, true, heap.bytes});
+    const auto mixed = EstimatePreparedResourcePlan(plan, limits);
+    EXPECT_EQ(mixed.profile.private_overhead.memory_bytes,
+              limits.workers * limits.writer_buffer);
+    plan.ops.clear();
+    auto one_row = mapped;
+    one_row.rows = 1;
+    for (uint64_t groups : {1, 2, 4}) {
+        plan.ops.emplace_back(
+            UnknownGroupFallbackOp{&one_row, groups, false, one_row.bytes});
+        const auto cost = EstimatePreparedResourcePlan(plan, limits);
+        EXPECT_EQ(cost.profile.private_overhead.memory_bytes,
+                  std::min(groups, limits.workers) * limits.writer_buffer);
+        plan.ops.clear();
+    }
+    const auto ops = std::to_array<LoadResourceOp>({
+        index,
+        LoadBinlogOp{&heap},
+        LoadColumnGroupOp{&mapped, std::nullopt},
+        LoadExternalManifestOp{{&heap}, {2048, 2048}, true, true, false},
+        LoadRetainedSourceOp{&heap},
+        LoadRetainedVortexOp{{pk, 4096, true}},
+        LoadProxyMetadataOp{256, 512, {2}},
+        FillDefaultFieldOp{pk, {1024, 1024, 64}, true},
+        BuildStructOffsetsOp{1},
+        LoadTextIndexOp{text, 4096, 0, false, true},
+        BuildTextIndexOp{
+            text, 128, false, true, false, true, {{0, 1024, false}}},
+        LoadJsonStatsOp{{0, 512}, 1024},
+        BuildInterimIndexOp{{pk.get()}, {&heap}},
+        BuildSystemPkOp{DataType::INT64, false},
+        UnknownGroupFallbackOp{&mapped, 1, true, heap.bytes},
+    });
+    static_assert(std::is_copy_assignable_v<LoadResourceOp>);
+    static_assert(std::is_move_assignable_v<LoadResourceOp>);
+    static_assert(std::is_move_assignable_v<PreparedResourcePlan>);
+    static_assert(!std::is_copy_assignable_v<PreparedResourcePlan>);
+    static_assert(ops.size() == std::variant_size_v<LoadResourceOp>);
+    std::bitset<ops.size()> seen;
+    for (const auto& op : ops) {
+        SCOPED_TRACE(op.index());
+        ASSERT_FALSE(seen.test(op.index()));
+        seen.set(op.index());
+
+        // An earlier op's headroom must not hide an invalid standalone peak.
+        plan.ops.emplace_back(op);
+        const auto single = EstimatePreparedResourcePlan(plan, limits);
+        ExpectPinnedWithinPeak(single);
+        const auto& added = single.profile.added_usage;
+        if (std::holds_alternative<BuildInterimIndexOp>(op)) {
+            EXPECT_EQ(single.resources.interim_index_bytes, heap.bytes);
+        } else {
+            EXPECT_TRUE(added.memory_bytes || added.disk_bytes);
+        }
+
+        // Saturate both backings, including when the op only uses one.
+        constexpr auto max = std::numeric_limits<uint64_t>::max();
+        plan.ops.emplace_back(LoadExternalManifestOp{{}, {max, max}});
+        const auto saturated = EstimatePreparedResourcePlan(plan, limits);
+        EXPECT_EQ(saturated.profile.added_usage.memory_bytes, max);
+        EXPECT_EQ(saturated.profile.added_usage.disk_bytes, max);
+        ExpectPinnedWithinPeak(saturated);
+        plan.ops.clear();
+    }
+
+    CLoadResourceUsage previous{};
+    for (const auto& op : ops) {
+        SCOPED_TRACE(op.index());
+        plan.ops.emplace_back(op);
+        const auto prefix = EstimatePreparedResourcePlan(plan, limits);
+        ExpectPinnedWithinPeak(prefix);
+        const auto& added = prefix.profile.added_usage;
+        EXPECT_GE(added.memory_bytes, previous.memory_bytes);
+        EXPECT_GE(added.disk_bytes, previous.disk_bytes);
+        previous = added;
+    }
+}
+
+TEST_F(SegmentResourceEstimatorTest, FinalizeIsRepeatableAndSaturates) {
+    using namespace load_resource;
+    const RuntimeLimits limits{2, 4096, false, 2, 0, 2};
+    ResourceLedger ledger;
+    ledger.AddPinnedResident({7, 11});
+    ledger.RecordSerialPeak(
+        SerialPeakGroup::DefaultCellScratch, {3, 5}, {3, 5});
+    ledger.AddStreamedReadWork(100, 20, 6, 1, false);
+    for (int pass = 0; pass < 2; ++pass) {
+        const auto estimate = ledger.Finalize(limits);
+        ExpectPinnedWithinPeak(estimate);
+        EXPECT_EQ(estimate.profile.added_usage.memory_bytes, 7);
+        EXPECT_EQ(estimate.profile.added_usage.disk_bytes, 11);
+        EXPECT_EQ(estimate.profile.private_overhead.memory_bytes,
+                  3 + 12 + 4096);
+        EXPECT_EQ(estimate.profile.private_overhead.disk_bytes, 5);
+        EXPECT_EQ(estimate.profile.shared_overhead.memory_bytes, 100);
+        EXPECT_EQ(estimate.non_evictable.memory_bytes, 10);
+        EXPECT_EQ(estimate.non_evictable.disk_bytes, 16);
+    }
+
+    constexpr auto max = std::numeric_limits<uint64_t>::max();
+    ledger.AddPinnedResident({max, max});
+    ledger.AddPrivateOverhead({max, max});
+    ledger.AddStreamedReadWork(max, max, max, max, false);
+    const auto saturated = ledger.Finalize(limits);
+    ExpectPinnedWithinPeak(saturated);
+    for (const auto usage : {saturated.profile.added_usage,
+                             saturated.profile.private_overhead,
+                             saturated.non_evictable}) {
+        EXPECT_EQ(usage.memory_bytes, max);
+        EXPECT_EQ(usage.disk_bytes, max);
+    }
+    EXPECT_EQ(saturated.profile.shared_overhead.memory_bytes, max);
+}
+
+TEST_F(SegmentResourceEstimatorTest, PreparedDefaultCoversLoadedBuffers) {
+    auto schema = std::make_shared<Schema>();
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), kSegmentID);
+    // One full cell and a short tail require distinct nullable buffers.
+    constexpr int64_t rows =
+        storagev1translator::DefaultValueChunkTranslator::kTargetCellBytes /
+            sizeof(int64_t) +
+        17;
+    LoadGeneratedDataIntoSegment(DataGen(schema, rows), &segment);
+    auto next = std::make_shared<Schema>(*schema);
+    const auto value = next->AddDebugField("value", DataType::INT64, true);
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        next, LoadScope::FromLegacySchema(*next));
+    proto::segcore::SegmentLoadInfo target;
+    target.set_segmentid(kSegmentID);
+    target.set_num_of_rows(rows);
+    target.set_storageversion(1);
+    auto plan = segment.PrepareLoadPlan(nullptr, &target, layout);
+    ASSERT_EQ(plan->diff.fields_to_fill_default, std::vector<FieldId>{value});
+    const auto estimate =
+        EstimateLoadDiffResources(plan->load_info, plan->diff, plan->fields);
+    ASSERT_TRUE(segment.ExecuteLoadPlan(nullptr, *plan));
+
+    // Default buffers bypass the segment memory counter. Pin their actual
+    // chunks to measure the backing allocated by the translator.
+    const auto column =
+        segment.TestGetPublishedStateSnapshot()->runtime->fields.at(value);
+    ASSERT_EQ(column->num_chunks(), 2);
+    const auto primary = column->GetChunk(nullptr, 0);
+    const auto tail = column->GetChunk(nullptr, 1);
+    ASSERT_EQ(primary.get()->RowNums() + tail.get()->RowNums(), rows);
+    const auto bytes = primary.get()->CellByteSize().memory_bytes +
+                       tail.get()->CellByteSize().memory_bytes;
+    ASSERT_GT(bytes, 0);
+    const auto actual = static_cast<uint64_t>(bytes);
+    ASSERT_GT(actual, rows * sizeof(int64_t));
+    EXPECT_GE(estimate.profile.added_usage.memory_bytes, actual);
+    EXPECT_GE(estimate.non_evictable.memory_bytes, actual);
+    ExpectPinnedWithinPeak(estimate);
+    EXPECT_LE(estimate.profile.added_usage.memory_bytes,
+              std::numeric_limits<uint64_t>::max() -
+                  estimate.profile.private_overhead.memory_bytes);
+}
 
 TEST_F(SegmentResourceEstimatorTest, SharedReadLimitUsesSlotsAndByteBudget) {
     storage::SetLoadAsyncReadEnabled(true);
@@ -276,6 +534,253 @@ TEST_F(SegmentResourceEstimatorTest, EmptyDiffHasNoLoadingCost) {
     EXPECT_EQ(profile.profile.shared_overhead.memory_bytes, 0);
 }
 
+TEST_F(SegmentResourceEstimatorTest, BatchFailureDoesNotPublishPartialState) {
+    struct Probe final : ILoadAction {
+        explicit Probe(int& calls, folly::CancellationSource* cancel)
+            : ILoadAction(Phase::JsonStats), calls(calls), cancel(cancel) {
+        }
+        void
+        Estimate(LoadEstimateContext&) const override {
+        }
+        void
+        Execute(LoadExecutionContext& ctx) const override {
+            ++calls;
+            ctx.committer.Commit(
+                [](RuntimeResourceState& runtime, PublishedSegmentState&) {
+                    runtime.row_count = 42;
+                });
+            if (cancel) {
+                cancel->requestCancellation();
+            } else if (calls == 2) {
+                throw std::runtime_error("injected second batch failure");
+            }
+        }
+        int& calls;
+        folly::CancellationSource* cancel;
+    };
+
+    auto schema = std::make_shared<Schema>();
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    ChunkedSegmentSealedImpl segment(
+        schema, nullptr, SegcoreConfig::default_config(), kSegmentID);
+    const auto before = segment.TestGetPublishedStateSnapshot();
+    const auto rows = before->runtime->row_count;
+    for (bool cancel : {false, true}) {
+        folly::CancellationSource source;
+        milvus::OpContext ctx(source.getToken());
+        int calls = 0;
+        LoadActions actions;
+        actions.push_back(
+            std::make_unique<Probe>(calls, cancel ? &source : nullptr));
+        actions.push_back(std::make_unique<Probe>(calls, nullptr));
+        ChunkedSegmentSealedImpl::PreparedLoadPlan plan{&segment,
+                                                        before,
+                                                        *before->load_info,
+                                                        before->fields,
+                                                        {},
+                                                        std::move(actions)};
+        EXPECT_ANY_THROW(segment.ExecuteLoadPlan(&ctx, plan));
+        EXPECT_EQ(calls, cancel ? 1 : 2);
+        EXPECT_EQ(segment.TestGetPublishedStateSnapshot(), before);
+        EXPECT_EQ(before->runtime->row_count, rows);
+        EXPECT_THROW(segment.ExecuteLoadPlan(nullptr, plan), SegcoreError);
+    }
+}
+
+TEST_F(SegmentResourceEstimatorTest, AddedAndReplacedInputsAreSeparateBatches) {
+    auto schema = std::make_shared<Schema>();
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    SegmentLoadInfo target(proto::segcore::SegmentLoadInfo{}, layout);
+    LoadDiff diff;
+    diff.binlogs_to_load.emplace_back();
+    diff.binlogs_to_replace.emplace_back();
+    diff.indexes_to_load[FieldId(101)].emplace_back();
+    diff.indexes_to_replace[FieldId(102)].emplace_back();
+    LoadActions indexes, fields;
+    PrepareIndexes(target, diff, indexes);
+    PrepareFieldData(target, diff, fields);
+    EXPECT_EQ(indexes.size(), 2);
+    EXPECT_EQ(fields.size(), 2);
+}
+
+TEST_F(SegmentResourceEstimatorTest,
+       ExternalFallbackCountsOnlyPhysicalMappings) {
+    auto schema = std::make_shared<Schema>();
+    schema->set_external_source("s3://bucket/data");
+    schema->set_external_spec(R"({"format":"parquet"})");
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    const auto id = schema->AddDebugField("value", DataType::VARCHAR);
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    proto::segcore::SegmentLoadInfo info;
+    info.set_storageversion(3);
+    info.set_num_of_rows(32);
+    auto* other = info.add_estimate_column_groups();
+    other->set_fieldid(55);
+    other->add_child_fields(999);
+    other->add_binlogs()->set_memory_size(1024);
+    SegmentLoadInfo target(info, layout);
+    LoadDiff diff;
+    diff.text_indexes_to_create[id].retained_source_mmap = true;
+    const auto estimate = EstimateLoadDiffResources(target, diff, layout);
+    EXPECT_EQ(estimate.resources.mmap_field_count, 1);
+    using namespace load_resource;
+    PreparedResourcePlan mixed;
+    mixed.fields = layout;
+    mixed.options = {1, 1, 1, 1};
+    ResolvedProjection sample;
+    sample.mmap = true;
+    sample.inspection.has_string_or_json = true;
+    sample.bytes = 1024;
+    mixed.ops.emplace_back(
+        UnknownGroupFallbackOp{&sample, 1, true, sample.bytes});
+    mixed.ops.emplace_back(LoadExternalManifestOp{{&sample}});
+    const auto cost = EstimatePreparedResourcePlan(mixed, {});
+    EXPECT_EQ(cost.profile.added_usage.memory_bytes, 2 * sample.bytes);
+    EXPECT_EQ(cost.profile.added_usage.disk_bytes, sample.bytes);
+    EXPECT_GT(estimate.profile.added_usage.disk_bytes, 0);
+}
+
+TEST_F(SegmentResourceEstimatorTest, JsonComponentSizesRequireConsistentTotal) {
+    proto::indexcgo::LoadJsonKeyIndexInfo info;
+    info.set_stats_size(100);
+    info.add_files("meta.json");
+    info.add_files("shredding_data/0/0");
+    info.add_files("shared_key_index/meta.json_0");
+    EXPECT_EQ(JsonStatsLoadPlan::Prepare(info).shared_index_bytes, 100);
+    auto* sizes = info.mutable_sizes();
+    sizes->set_metadata_bytes(10);
+    sizes->set_shredding_bytes(60);
+    sizes->set_shared_index_bytes(30);
+    EXPECT_EQ(JsonStatsLoadPlan::Prepare(info).shared_index_bytes, 100);
+    sizes->set_version(static_cast<proto::index::JsonStatsSizes::Version>(2));
+    EXPECT_EQ(JsonStatsLoadPlan::Prepare(info).shared_index_bytes, 100);
+    sizes->set_version(proto::index::JsonStatsSizes::V1);
+    const auto plan = JsonStatsLoadPlan::Prepare(info);
+    EXPECT_EQ(plan.shared_index_bytes, 30);
+    EXPECT_EQ(plan.metadata_bytes, 10);
+    EXPECT_EQ(plan.shredding_bytes, 60);
+    auto missing = info;
+    missing.mutable_files()->DeleteSubrange(0, 1);
+    EXPECT_EQ(JsonStatsLoadPlan::Prepare(missing).shared_index_bytes, 100);
+    missing = info;
+    missing.mutable_files()->DeleteSubrange(1, 1);
+    EXPECT_EQ(JsonStatsLoadPlan::Prepare(missing).shared_index_bytes, 100);
+    sizes->set_shared_index_bytes(0);
+    sizes->set_shredding_bytes(90);
+    EXPECT_EQ(JsonStatsLoadPlan::Prepare(info).shared_index_bytes, 100);
+    sizes->set_shared_index_bytes(90);
+    sizes->set_shredding_bytes(0);
+    EXPECT_EQ(JsonStatsLoadPlan::Prepare(info).shared_index_bytes, 100);
+    sizes->set_shared_index_bytes(30);
+    sizes->set_shredding_bytes(INT64_MAX);
+    EXPECT_EQ(JsonStatsLoadPlan::Prepare(info).shared_index_bytes, 100);
+    sizes->set_shredding_bytes(-1);
+    EXPECT_EQ(JsonStatsLoadPlan::Prepare(info).metadata_bytes, 0);
+}
+
+TEST_F(SegmentResourceEstimatorTest, JsonStatsMetadataStaysInMemoryWithMmap) {
+    auto entry = std::make_shared<proto::indexcgo::LoadJsonKeyIndexInfo>();
+    entry->set_enable_mmap(true);
+    entry->set_stats_size(100);
+    entry->add_files("meta.json");
+    entry->add_files("shredding_data/0/0");
+    entry->add_files("shared_key_index/0");
+    entry->mutable_sizes()->set_version(proto::index::JsonStatsSizes::V1);
+    entry->mutable_sizes()->set_metadata_bytes(10);
+    entry->mutable_sizes()->set_shredding_bytes(60);
+    entry->mutable_sizes()->set_shared_index_bytes(30);
+    for (auto policy : {"sync", "async", "disable"}) {
+        entry->set_warmup_policy(policy);
+        const auto plan = JsonStatsLoadPlan::Prepare(*entry);
+        const auto cost = plan.Estimate(*entry, 0, 1, true);
+        EXPECT_EQ(plan.Estimate(*entry, 0, 1, false).scratch.memory_bytes,
+                  std::string(policy) == "disable" ? 0 : 30);
+        EXPECT_EQ(cost.pinned, 10);
+        EXPECT_EQ(cost.resident.disk_bytes, 90);
+        EXPECT_EQ(cost.scratch.memory_bytes,
+                  std::string(policy) == "sync" ? 30 : 0);
+    }
+}
+
+TEST_F(SegmentResourceEstimatorTest, LegacyJsonSharedIndexStagesOnDisk) {
+    proto::indexcgo::LoadJsonKeyIndexInfo info;
+    info.set_stats_size(1024);
+    info.set_warmup_policy("sync");
+    info.add_files("meta.json");
+    auto scratch = [&] {
+        return JsonStatsLoadPlan::Prepare(info)
+            .Estimate(info, 0, 1, false)
+            .scratch;
+    };
+    EXPECT_EQ(scratch().disk_bytes, 0);
+    info.add_files("shared_key_index/0");
+    EXPECT_EQ(scratch().disk_bytes, 1024);
+    const auto plan = JsonStatsLoadPlan::Prepare(info);
+    const auto heap = plan.Estimate(info, 128, 1, false);
+    EXPECT_EQ(heap.resident.memory_bytes,
+              1024 + index::kScalarIndexFixedResidentBytes);
+    info.set_enable_mmap(true);
+    const auto mapped = plan.Estimate(info, 128, 1, false);
+    EXPECT_EQ(mapped.resident.disk_bytes, 1024);
+    EXPECT_EQ(mapped.resident.memory_bytes,
+              index::kScalarIndexFixedResidentBytes);
+    EXPECT_EQ(scratch().disk_bytes, 0);
+    info.set_enable_mmap(false);
+    info.set_warmup_policy("disable");
+    EXPECT_EQ(scratch().disk_bytes, 0);
+}
+
+TEST_F(SegmentResourceEstimatorTest, JsonBatchWidthBoundsScratch) {
+    constexpr int64_t mib = 1 << 20;
+    auto schema = std::make_shared<Schema>();
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    proto::segcore::SegmentLoadInfo info;
+    LoadDiff diff;
+    for (int64_t id : {101, 102}) {
+        (*info.mutable_jsonkeystatslogs())[id].set_memory_size(64 * mib);
+        auto& entry = diff.json_stats_to_replace[FieldId(id)];
+        entry = std::make_shared<proto::indexcgo::LoadJsonKeyIndexInfo>();
+        entry->add_files("meta.json");
+        entry->set_stats_size((id == 101 ? 96 : 40) * mib);
+    }
+    SegmentLoadInfo target(info, layout);
+    for (size_t width : {1, 2}) {
+        LoadActions actions;
+        AppendJsonStatsBatch(true, width, actions);
+        ASSERT_EQ(actions.size(), 1);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const auto estimate = EstimateSelectedLoadActions(
+                target, diff, layout, {1, 1, 1, 1}, actions);
+            EXPECT_EQ(estimate.profile.added_usage.memory_bytes, 128 * mib);
+            EXPECT_EQ(PrivatePeak(estimate.profile).memory_bytes,
+                      (128 + 96 + (width - 1) * 40) * mib);
+        }
+    }
+    for (auto& [id, entry] : diff.json_stats_to_replace) {
+        entry->set_warmup_policy("disable");
+    }
+    const auto cold = EstimateLoadDiffResources(target, diff, layout);
+    EXPECT_EQ(cold.profile.added_usage.memory_bytes, 128 * mib);
+    EXPECT_EQ(PrivatePeak(cold.profile).memory_bytes, 128 * mib);
+    diff.json_stats_to_replace.at(FieldId(101))->set_warmup_policy("sync");
+    (*info.mutable_jsonkeystatslogs())[101].set_memory_size(-1);
+    EXPECT_THROW(
+        EstimateLoadDiffResources(SegmentLoadInfo(info, layout), diff, layout),
+        SegcoreError);
+    auto& file = diff.json_stats_to_replace.at(FieldId(101));
+    file->set_stats_size(0);
+    SegmentLoadInfo missing(proto::segcore::SegmentLoadInfo{}, layout);
+    EXPECT_THROW(EstimateLoadDiffResources(missing, diff, layout),
+                 SegcoreError);
+    file->set_warmup_policy("disable");
+    EXPECT_NO_THROW(EstimateLoadDiffResources(missing, diff, layout));
+}
+
 TEST_F(SegmentResourceEstimatorTest, JsonStatsDiffUsesCapturedMemoryMetadata) {
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 0);
@@ -315,6 +820,11 @@ TEST_F(SegmentResourceEstimatorTest, JsonStatsDiffUsesCapturedMemoryMetadata) {
             EXPECT_EQ(estimate.profile.shared_overhead.memory_bytes, 0);
         }
     }
+    stats.set_log_size(0);
+    auto legacy = target.ConvertJsonKeyStatsToLoadJsonKeyIndexInfo(
+        stats, FieldId(101), layout);
+    EXPECT_EQ(legacy->stats_size(), 1000);
+    stats.set_log_size(100);
     stats.set_memory_size(0);
     SegmentLoadInfo encoded(info, layout);
     auto action = encoded.ConvertJsonKeyStatsToLoadJsonKeyIndexInfo(
@@ -436,6 +946,17 @@ TEST_F(SegmentResourceEstimatorTest, DefaultStructTextSourceOnlyWhenScanned) {
     EXPECT_EQ(PrivatePeak(deferred.profile).disk_bytes, 0);
     EXPECT_EQ(PrivatePeak(deferred.profile).memory_bytes, 0);
 
+    auto unsized = request;
+    auto* source = unsized.mutable_segments(0)->add_fields();
+    source->set_fieldid(id.get());
+    source->add_binlogs()->set_entries_num(1000);
+    LoadDiff retained;
+    retained.text_indexes_to_create[id].element_count = 3000;
+    const auto no_descriptor =
+        EstimateFixtureDiff(request, target, retained, layout);
+    const auto no_size = EstimateFixtureDiff(unsized, target, retained, layout);
+    EXPECT_EQ(no_size.profile.added_usage.memory_bytes,
+              no_descriptor.profile.added_usage.memory_bytes);
     auto& build = diff.text_indexes_to_create[id];
     const auto fallback = EstimateFixtureDiff(request, target, diff, layout);
     EXPECT_GE(fallback.profile.added_usage.disk_bytes,
@@ -452,6 +973,40 @@ TEST_F(SegmentResourceEstimatorTest, DefaultStructTextSourceOnlyWhenScanned) {
     const auto bytes = mapped.profile.added_usage.disk_bytes;
     EXPECT_GE(bytes, 1000 * sizeof(uint64_t) + 3000 * sizeof(uint32_t));
     EXPECT_LT(bytes, fallback.profile.added_usage.disk_bytes);
+    // Isolate the struct scan from default column and writer overhead.
+    load_resource::PreparedResourcePlan plan;
+    plan.fields = layout;
+    plan.rows = 1000;
+    plan.ops.emplace_back(
+        load_resource::BuildTextIndexOp{id, 3000, true, true});
+    const auto scan = load_resource::EstimatePreparedResourcePlan(plan, {});
+    const auto writer = tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES;
+    const auto views = 3000 * sizeof(std::string_view);
+    EXPECT_GE(scan.profile.private_overhead.memory_bytes,
+              writer + views + 3000 * 2 * sizeof(size_t));
+    EXPECT_GE(scan.non_evictable.memory_bytes,
+              writer + views + 3000 * 2 * sizeof(size_t) +
+                  index::kScalarIndexFixedResidentBytes);
+    EXPECT_GE(scan.profile.private_overhead.memory_bytes,
+              writer + 3 * views + 3000 * 2 * sizeof(size_t));
+    auto legacy = input->schema();
+    legacy.mutable_struct_array_fields(0)
+        ->mutable_fields(0)
+        ->clear_type_params();
+    auto old_schema = Schema::ParseFrom(legacy);
+    plan.fields = std::make_shared<const SealedFieldLayout>(
+        old_schema, LoadScope::FromLegacySchema(*old_schema));
+    using storagev1translator::DefaultValueChunkTranslator;
+    EXPECT_EQ(
+        DefaultValueChunkTranslator::EstimateLoadCost(
+            (*plan.fields)[id], 1000, 3000)
+            .cell_bytes,
+        DefaultValueChunkTranslator::EstimateLoadCost((*layout)[id], 1000, 3000)
+            .cell_bytes);
+    const auto unbounded =
+        load_resource::EstimatePreparedResourcePlan(plan, {});
+    EXPECT_EQ(unbounded.profile.private_overhead.memory_bytes,
+              scan.profile.private_overhead.memory_bytes);
     EXPECT_EQ(mapped.non_evictable.disk_bytes, bytes);
     EXPECT_GT(mapped.profile.private_overhead.memory_bytes,
               tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES);
@@ -653,6 +1208,19 @@ TEST_F(SegmentResourceEstimatorTest,
     EXPECT_EQ(estimate.non_evictable.memory_bytes,
               scratch + resident / 2 + payload);
     EXPECT_EQ(estimate.non_evictable.disk_bytes, payload);
+    auto partial = request;
+    partial.mutable_segments(0)
+        ->mutable_fields(1)
+        ->add_binlogs()
+        ->set_entries_num(6);
+    const auto normalized = EstimateFixtureDiff(partial, target, diff, layout);
+    EXPECT_EQ(normalized.non_evictable.disk_bytes, payload + 6 * 200);
+    EXPECT_EQ(normalized.profile.added_usage.disk_bytes, payload + 6 * 200);
+    auto malformed = proto;
+    malformed.set_num_of_rows(-1);
+    EXPECT_THROW(EstimateLoadDiffResources(
+                     SegmentLoadInfo(malformed, layout), diff, layout),
+                 SegcoreError);
     auto both_mapped = diff;
     both_mapped.text_indexes_to_create.at(FieldId(102)).enable_mmap = true;
     const auto sequential =
@@ -666,6 +1234,14 @@ TEST_F(SegmentResourceEstimatorTest,
     EXPECT_EQ(PrivatePeak(estimate.profile).memory_bytes,
               resident + payload + scratch + 2000);
 
+    auto retained = both_mapped;
+    retained.text_indexes_to_create.at(FieldId(101)).reads_scalar_index = true;
+    const auto retained_estimate =
+        EstimateFixtureDiff(request, target, retained, layout);
+    EXPECT_GT(retained_estimate.non_evictable.memory_bytes,
+              sequential.non_evictable.memory_bytes);
+    EXPECT_GT(retained_estimate.profile.private_overhead.memory_bytes,
+              sequential.profile.private_overhead.memory_bytes);
     // The retained column is mapped even though its new index is on heap.
     auto cold = diff;
     cold.text_indexes_to_create.erase(FieldId(101));
@@ -974,6 +1550,239 @@ TEST_F(SegmentResourceEstimatorTest, DiffInterimEstimateFollowsPlannedBuilds) {
               1000);
 }
 
+TEST_F(SegmentResourceEstimatorTest, V3SupplementsOnlyRowsWithoutFileSizes) {
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    LoadDiff diff;
+    diff.column_groups_to_load.push_back({0, {pk}});
+    auto estimate =
+        [&](int64_t measured, int64_t missing_rows, bool encoded = false) {
+            proto::segcore::SegmentLoadInfo info;
+            info.set_storageversion(3);
+            info.set_num_of_rows(10);
+            auto* group = info.add_estimate_column_groups();
+            group->add_child_fields(pk.get());
+            auto* log = group->add_binlogs();
+            log->set_entries_num(4);
+            if (encoded) {
+                log->set_log_size(measured);
+            } else {
+                log->set_memory_size(measured);
+            }
+            group->add_binlogs()->set_entries_num(missing_rows);
+            return EstimateLoadDiffResources(
+                       SegmentLoadInfo(info, layout), diff, layout)
+                .profile.added_usage.memory_bytes;
+        };
+    EXPECT_EQ(estimate(100, 6), 148);
+    EXPECT_EQ(estimate(16, 6), 64);
+    EXPECT_EQ(estimate(16, 6, true), 80);
+    EXPECT_EQ(estimate(16, 0), 80);
+    EXPECT_EQ(estimate(16, 2), 80);
+}
+
+TEST_F(SegmentResourceEstimatorTest, UnresolvedFieldsIgnoreUnrelatedHints) {
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    const auto cold = schema->AddDebugField("cold", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    proto::segcore::SegmentLoadInfo info;
+    info.set_storageversion(3);
+    info.set_num_of_rows(10);
+    info.add_estimate_column_groups()->set_fieldid(cold.get());
+    LoadDiff diff;
+    diff.column_groups_to_load.push_back({0, {pk}});
+    const CLoadFieldSizeHint hints[] = {{cold.get(), 4096}, {pk.get(), 120}};
+    for (size_t count : {1, 2}) {
+        const auto cost =
+            EstimateLoadDiffResources(SegmentLoadInfo(info, layout),
+                                      diff,
+                                      layout,
+                                      {1, 1, 1, 1, hints, count});
+        EXPECT_EQ(cost.profile.added_usage.memory_bytes, count == 1 ? 80 : 120);
+    }
+    auto* shared = info.mutable_estimate_column_groups(0);
+    shared->set_fieldid(0);
+    shared->add_child_fields(pk.get());
+    shared->add_child_fields(cold.get());
+    diff.column_groups_to_lazyload.push_back({0, {cold}});
+    diff.column_groups_to_lazyload.back().defer_payload = true;
+    const auto active = EstimateLoadDiffResources(
+        SegmentLoadInfo(info, layout), diff, layout, {1, 1, 1, 1, hints, 2});
+    EXPECT_EQ(active.profile.added_usage.memory_bytes, 120);
+}
+
+TEST_F(SegmentResourceEstimatorTest,
+       DecodedHintOverridesOnlyIncompleteMemorySizes) {
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    const CLoadFieldSizeHint hint{pk.get(), 240};
+    for (int version : {1, 2, 3}) {
+        for (int memory : {0, 80}) {
+            proto::segcore::SegmentLoadInfo info;
+            info.set_storageversion(version);
+            info.set_num_of_rows(10);
+            auto* group = info.add_estimate_column_groups();
+            group->set_fieldid(pk.get());
+            auto* log = group->add_binlogs();
+            log->set_entries_num(10);
+            log->set_memory_size(memory);
+            log->set_log_size(32);
+            LoadDiff diff;
+            if (version == 3) {
+                diff.column_groups_to_load.push_back({0, {pk}});
+            } else {
+                diff.binlogs_to_load.emplace_back(std::vector<FieldId>{pk},
+                                                  *group);
+            }
+            const auto cost =
+                EstimateLoadDiffResources(SegmentLoadInfo(info, layout),
+                                          diff,
+                                          layout,
+                                          {1, 1, 1, 1, &hint, 1});
+            EXPECT_EQ(cost.profile.added_usage.memory_bytes, memory ? 80 : 240);
+        }
+    }
+}
+
+TEST_F(SegmentResourceEstimatorTest, DecodedHintKeepsDenseVectorSiblings) {
+    for (auto type : {DataType::VECTOR_FLOAT, DataType::VECTOR_BINARY}) {
+        auto schema = std::make_shared<Schema>();
+        auto pk = schema->AddDebugField("pk", DataType::INT64);
+        auto vec = schema->AddDebugField("vec", type, 8, std::nullopt);
+        schema->set_primary_field_id(pk);
+        auto layout = std::make_shared<const SealedFieldLayout>(
+            schema, LoadScope::FromLegacySchema(*schema));
+        proto::segcore::SegmentLoadInfo info;
+        info.set_storageversion(3);
+        info.set_num_of_rows(100);
+        auto* group = info.add_estimate_column_groups();
+        group->add_child_fields(pk.get());
+        group->add_child_fields(vec.get());
+        auto* log = group->add_binlogs();
+        log->set_entries_num(100);
+        log->set_log_size(500);
+        LoadDiff diff;
+        diff.column_groups_to_load.push_back({0, {pk, vec}});
+        const CLoadFieldSizeHint hint{pk.get(), 800};
+        const auto cost =
+            EstimateLoadDiffResources(SegmentLoadInfo(info, layout),
+                                      diff,
+                                      layout,
+                                      {1, 1, 1, 1, &hint, 1});
+        EXPECT_EQ(cost.profile.added_usage.memory_bytes,
+                  type == DataType::VECTOR_FLOAT ? 4000 : 900);
+    }
+}
+
+TEST_F(SegmentResourceEstimatorTest, SerializedGroupKeepsUnhintedFieldBytes) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto value = schema->AddDebugField("value", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    const CLoadFieldSizeHint hint{pk.get(), 1000};
+    for (bool mixed : {false, true}) {
+        for (int version : {2, 3}) {
+            proto::segcore::SegmentLoadInfo info;
+            info.set_storageversion(version);
+            info.set_num_of_rows(100);
+            auto* group = info.add_estimate_column_groups();
+            group->set_fieldid(0);
+            group->add_child_fields(pk.get());
+            group->add_child_fields(value.get());
+            auto* log = group->add_binlogs();
+            log->set_entries_num(mixed ? 50 : 100);
+            if (mixed) {
+                auto* measured = group->add_binlogs();
+                measured->set_entries_num(50);
+                measured->set_memory_size(500);
+            }
+            log->set_log_size(500);
+            LoadDiff diff;
+            if (version == 2) {
+                diff.binlogs_to_load.emplace_back(
+                    std::vector<FieldId>{pk, value}, *group);
+            } else {
+                diff.column_groups_to_load.push_back({0, {pk, value}});
+            }
+            const auto cost =
+                EstimateLoadDiffResources(SegmentLoadInfo(info, layout),
+                                          diff,
+                                          layout,
+                                          {1, 1, 1, 1, &hint, 1});
+            EXPECT_EQ(cost.profile.added_usage.memory_bytes, 1800);
+        }
+    }
+}
+
+TEST_F(SegmentResourceEstimatorTest, MissingFileSizesPreserveKnownBytes) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto value = schema->AddDebugField("value", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    for (int version : {1, 2}) {
+        proto::segcore::SegmentLoadInfo info;
+        info.set_storageversion(version);
+        info.set_num_of_rows(10);
+        proto::segcore::FieldBinlog group;
+        group.set_fieldid(pk.get());
+        auto* known = group.add_binlogs();
+        known->set_entries_num(4);
+        known->set_memory_size(100);
+        group.add_binlogs()->set_entries_num(6);
+        LoadDiff diff;
+        if (version == 2) {
+            group.set_fieldid(7);
+            group.add_child_fields(pk.get());
+            group.add_child_fields(value.get());
+            diff.binlogs_to_replace.emplace_back(std::vector<FieldId>{value},
+                                                 group);
+        }
+        diff.binlogs_to_load.emplace_back(std::vector<FieldId>{pk}, group);
+        const auto cost = EstimateLoadDiffResources(
+            SegmentLoadInfo(info, layout), diff, layout);
+        const auto bytes = 100 + 6 * version * sizeof(int64_t);
+        EXPECT_EQ(cost.profile.added_usage.memory_bytes, bytes);
+        const CLoadFieldSizeHint hints[] = {{pk.get(), 150},
+                                            {value.get(), 240}};
+        const auto hinted =
+            EstimateLoadDiffResources(SegmentLoadInfo(info, layout),
+                                      diff,
+                                      layout,
+                                      {1, 1, 1, 1, hints, 2});
+        EXPECT_EQ(hinted.profile.added_usage.memory_bytes,
+                  version == 1 ? 150 : 390);
+        if (version == 2) {
+            for (int size : {10, 90}) {
+                const CLoadFieldSizeHint single_hint{pk.get(), size};
+                const auto partial =
+                    EstimateLoadDiffResources(SegmentLoadInfo(info, layout),
+                                              diff,
+                                              layout,
+                                              {1, 1, 1, 1, &single_hint, 1});
+                EXPECT_EQ(partial.profile.added_usage.memory_bytes,
+                          std::max(100 + 6 * sizeof(int64_t),
+                                   size + 10 * sizeof(int64_t)));
+            }
+            EXPECT_EQ(cost.profile.shared_overhead.memory_bytes, 2 * bytes);
+        } else {
+            EXPECT_EQ(cost.profile.private_overhead.memory_bytes, bytes);
+        }
+    }
+}
+
 TEST_F(SegmentResourceEstimatorTest, SplitV2BinlogSharesOnlyResidency) {
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 1000, 10, 2);
@@ -1013,6 +1822,11 @@ TEST_F(SegmentResourceEstimatorTest, SplitV2BinlogSharesOnlyResidency) {
     diff.binlogs_to_replace.front().second.mutable_binlogs(0)->set_log_path(
         "/must/not/read/other");
     EXPECT_EQ(estimate().added_usage.memory_bytes, 2000);
+    auto& large = diff.binlogs_to_load.front().second;
+    large.mutable_binlogs(0)->set_memory_size(INT64_MAX);
+    large.add_binlogs()->set_memory_size(1);
+    diff.binlogs_to_replace.front().second = large;
+    EXPECT_EQ(estimate().added_usage.memory_bytes, uint64_t{INT64_MAX} + 1);
 }
 
 TEST_F(SegmentResourceEstimatorTest, InterimProjectionsShareSourceAllowance) {
@@ -1656,8 +2470,9 @@ TEST_F(SegmentResourceEstimatorTest, ManifestProjectionSizesAndRows) {
         group->set_fieldid(id);
         auto* log = group->add_binlogs();
         log->set_entries_num(1000);
-        if (id == 101)
+        if (id == 101) {
             log->set_memory_size(24000);
+        }
     }
     const auto mixed =
         EstimateFixtureDiff(request, target, diff, layout).profile;
@@ -2556,6 +3371,127 @@ TEST_F(SegmentResourceEstimatorTest, ExternalVortexKeepsMetadataWithoutWarmup) {
               sliced.non_evictable.memory_bytes + 32768 - 8192);
 }
 
+TEST_F(SegmentResourceEstimatorTest,
+       ExternalFallbackReplacesEmptyTimestampSample) {
+    auto schema = std::make_shared<Schema>();
+    schema->set_external_source("s3://bucket/data");
+    schema->set_external_spec(R"({"format":"parquet"})");
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    schema->AddField(FieldName("ts"),
+                     TimestampFieldID,
+                     DataType::INT64,
+                     false,
+                     std::nullopt);
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    proto::segcore::SegmentLoadInfo info;
+    info.set_storageversion(3);
+    info.set_num_of_rows(10);
+    auto* sample = info.add_estimate_column_groups();
+    sample->set_fieldid(TimestampFieldID.get());
+    sample->add_binlogs()->set_entries_num(10);
+    LoadDiff diff;
+    diff.load_external_manifest = true;
+    diff.column_groups_to_load.push_back({0, {TimestampFieldID}});
+    auto estimate =
+        EstimateLoadDiffResources(SegmentLoadInfo(info, layout), diff, layout);
+    EXPECT_EQ(estimate.resources.timestamp_memory_bytes, 80);
+    EXPECT_EQ(estimate.profile.added_usage.memory_bytes, 80);
+    sample->clear_binlogs();
+    const auto pk = schema->get_primary_field_id().value();
+    auto* known = info.add_estimate_column_groups();
+    known->set_fieldid(pk.get());
+    known->add_binlogs()->set_memory_size(100);
+    diff.column_groups_to_load.push_back({1, {pk}});
+    auto mixed =
+        EstimateLoadDiffResources(SegmentLoadInfo(info, layout), diff, layout);
+    EXPECT_EQ(mixed.resources.timestamp_memory_bytes, 80);
+}
+
+TEST_F(SegmentResourceEstimatorTest, ExternalPartialSizesKeepKnownBytes) {
+    auto schema = std::make_shared<Schema>();
+    schema->set_external_source("s3://bucket/data");
+    schema->set_external_spec(R"({"format":"parquet"})");
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto value = schema->AddDebugField("value", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    proto::segcore::SegmentLoadInfo info;
+    info.set_storageversion(3);
+    info.set_num_of_rows(10);
+    info.set_estimated_bytes_per_row(10);
+    auto* known = info.add_estimate_column_groups();
+    known->set_fieldid(pk.get());
+    known->add_binlogs()->set_memory_size(100);
+    auto* missing = info.add_estimate_column_groups();
+    missing->set_fieldid(value.get());
+    LoadDiff diff;
+    diff.load_external_manifest = true;
+    diff.column_groups_to_load.push_back({0, {pk}});
+    diff.column_groups_to_load.push_back({1, {value}});
+    auto bytes = [&] {
+        return EstimateLoadDiffResources(
+                   SegmentLoadInfo(info, layout), diff, layout)
+            .profile.added_usage.memory_bytes;
+    };
+    auto mixed = diff;
+    mixed.column_groups_to_load.back().policy.fields.enable_mmap = true;
+    const auto mapped =
+        EstimateLoadDiffResources(SegmentLoadInfo(info, layout), mixed, layout);
+    EXPECT_EQ(mapped.profile.added_usage.memory_bytes, 100);
+    EXPECT_EQ(mapped.profile.added_usage.disk_bytes, 80);
+    const CLoadFieldSizeHint hints[] = {{pk.get(), 900}, {value.get(), 240}};
+    const auto hinted = EstimateLoadDiffResources(
+        SegmentLoadInfo(info, layout), mixed, layout, {1, 1, 1, 1, hints, 2});
+    EXPECT_EQ(hinted.profile.added_usage.memory_bytes, 100);
+    EXPECT_EQ(hinted.profile.added_usage.disk_bytes, 240);
+    auto serialized = info;
+    serialized.mutable_estimate_column_groups(1)->add_binlogs()->set_log_size(
+        20);
+    const auto decoded =
+        EstimateLoadDiffResources(SegmentLoadInfo(serialized, layout),
+                                  mixed,
+                                  layout,
+                                  {1, 1, 1, 1, hints, 2});
+    EXPECT_EQ(decoded.profile.added_usage.disk_bytes, 240);
+    auto sampled = info;
+    sampled.clear_estimate_column_groups();
+    sampled.set_estimated_bytes_per_row(200);
+    const auto partial = EstimateLoadDiffResources(
+        SegmentLoadInfo(sampled, layout), diff, layout, {1, 1, 1, 1, hints, 1});
+    EXPECT_EQ(partial.profile.added_usage.memory_bytes, 2000);
+    auto absent = info;
+    absent.mutable_estimate_column_groups()->RemoveLast();
+    const auto supplemented = EstimateLoadDiffResources(
+        SegmentLoadInfo(absent, layout), mixed, layout, {1, 1, 1, 1, hints, 2});
+    EXPECT_EQ(supplemented.profile.added_usage.memory_bytes, 100);
+    EXPECT_EQ(supplemented.profile.added_usage.disk_bytes, 240);
+    EXPECT_EQ(bytes(), 180);
+    diff.column_groups_to_load.back().defer_payload = true;
+    EXPECT_EQ(bytes(), 100);
+    missing->add_binlogs()->set_memory_size(4096);
+    EXPECT_EQ(bytes(), 100);
+    auto only_cold_sizes = info;
+    only_cold_sizes.mutable_estimate_column_groups(0)->clear_binlogs();
+    only_cold_sizes.set_estimated_bytes_per_row(409);
+    EXPECT_EQ(EstimateLoadDiffResources(
+                  SegmentLoadInfo(only_cold_sizes, layout), diff, layout)
+                  .profile.added_usage.memory_bytes,
+              80);
+    missing->add_child_fields(pk.get());
+    missing->add_child_fields(value.get());
+    EXPECT_EQ(bytes(), 4196);
+    missing->clear_child_fields();
+    missing->clear_binlogs();
+    diff.column_groups_to_load.back().defer_payload = false;
+    missing->set_fieldid(9999);
+    EXPECT_EQ(bytes(), 100);
+    known->mutable_binlogs(0)->set_entries_num(4);
+    known->add_binlogs()->set_entries_num(6);
+    EXPECT_EQ(bytes(), 148);
+}
+
 TEST_F(SegmentResourceEstimatorTest, ExternalMarginRequiresRawRead) {
     auto schema = std::make_shared<Schema>();
     schema->set_external_source("s3://bucket/data");
@@ -2584,6 +3520,23 @@ TEST_F(SegmentResourceEstimatorTest, ExternalMarginRequiresRawRead) {
     EXPECT_EQ(estimate(1.5).private_overhead.memory_bytes, 500);
     auto compact = target.GetProto();
     compact.clear_estimate_column_groups();
+    auto no_sizes = compact;
+    auto unsized = [&] {
+        return EstimateLoadDiffResources(SegmentLoadInfo(no_sizes, layout),
+                                         diff,
+                                         layout,
+                                         {1, 1, 1, 1.5})
+            .profile;
+    };
+    EXPECT_EQ(unsized().added_usage.memory_bytes, 10 * sizeof(int64_t));
+    EXPECT_EQ(unsized().private_overhead.memory_bytes, 5 * sizeof(int64_t));
+    no_sizes.add_estimate_column_groups()->set_fieldid(pk.get());
+    EXPECT_EQ(unsized().added_usage.memory_bytes, 10 * sizeof(int64_t));
+    no_sizes.set_estimated_bytes_per_row(100);
+    EXPECT_EQ(unsized().added_usage.memory_bytes, 1000);
+    diff.column_groups_to_lazyload.front().defer_payload = true;
+    EXPECT_EQ(unsized().added_usage.memory_bytes, 0);
+    diff.column_groups_to_lazyload.front().defer_payload = false;
     compact.set_estimated_bytes_per_row(100);
     const auto fallback =
         EstimateLoadDiffResources(SegmentLoadInfo(std::move(compact), layout),
@@ -2597,6 +3550,19 @@ TEST_F(SegmentResourceEstimatorTest, ExternalMarginRequiresRawRead) {
     policy.fields.enable_mmap = true;
     EXPECT_EQ(estimate(2).added_usage.disk_bytes, 1000);
     EXPECT_EQ(estimate(2).added_usage.memory_bytes, 0);
+    auto projections = diff;
+    projections.column_groups_to_load.push_back({1, {pk}});
+    projections.column_groups_to_load.front().policy.fields.enable_mmap = true;
+    EXPECT_EQ(EstimateLoadDiffResources(target, projections, layout)
+                  .resources.mmap_field_count,
+              2);
+    auto split = target.GetProto();
+    *split.add_estimate_column_groups() =
+        target.GetProto().estimate_column_groups(0);
+    EXPECT_EQ(
+        EstimateLoadDiffResources(SegmentLoadInfo(split, layout), diff, layout)
+            .resources.mmap_field_count,
+        1);
     diff.column_groups_to_load.push_back({1, {pk}});
     EXPECT_EQ(estimate(2).added_usage.memory_bytes, 1000);
     EXPECT_EQ(estimate(2).added_usage.disk_bytes, 1000);

@@ -550,6 +550,7 @@ func (st *statsTask) createJSONKeyStats(ctx context.Context, build *util.FieldIn
 				size += n
 			}
 			results[i] = &datapb.JsonKeyStats{
+				Sizes:                  packed.JSONStatsSizes(result.Files),
 				FieldID:                info.GetFieldSchema().GetFieldID(),
 				Version:                info.GetIndexVersion(),
 				BuildID:                info.GetBuildID(),

@@ -24,6 +24,7 @@ import "C"
 
 import (
 	"context"
+	"encoding/json"
 	"runtime"
 	"unsafe"
 
@@ -33,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/cgo"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // SegmentLoadPlan owns native planning metadata. The caller must keep the
@@ -112,7 +114,10 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, scope *Reopen
 	options := loadresource.DefaultSegmentLoadingEstimateOptions()
 	plan.DeltaDataExpansionFactor = options.DeltaDataExpansionFactor
 	var estimate C.CSegmentLoadEstimate
+	hints := loadFieldSizeHints(segment.ID())
 	status := C.EstimatePreparedSegmentLoad(plan.handle, C.CSegmentLoadEstimateOptions{
+		field_sizes:               unsafe.SliceData(hints),
+		field_size_count:          C.size_t(len(hints)),
 		external_raw_data_factor:  C.double(options.ExternalRawDataFactor),
 		string_json_memory_factor: C.double(options.StringJSONMemoryFactor),
 		text_index_expansion:      C.double(options.TextIndexExpansionFactor),
@@ -166,4 +171,24 @@ func (p *SegmentLoadPlan) Close() {
 		C.ReleaseSegmentLoadPlan(p.handle)
 		p.handle = nil
 	}
+}
+
+// Size hints are read once per estimate. Invalid emergency config must not block loads.
+func loadFieldSizeHints(segmentID int64) []C.CLoadFieldSizeHint {
+	raw := paramtable.Get().QueryNodeCfg.LoadFieldSizeHints.GetValue()
+	if raw == "" {
+		return nil
+	}
+	var hints map[int64]map[int64]int64
+	if json.Unmarshal([]byte(raw), &hints) != nil {
+		return nil
+	}
+	fields := hints[segmentID]
+	out := make([]C.CLoadFieldSizeHint, 0, len(fields))
+	for id, size := range fields {
+		if id >= 0 && size > 0 {
+			out = append(out, C.CLoadFieldSizeHint{field_id: C.int64_t(id), bytes: C.int64_t(size)})
+		}
+	}
+	return out
 }

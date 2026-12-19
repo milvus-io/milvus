@@ -194,6 +194,8 @@ milvus_storage	internal/core/src/segcore/json_stats/JsonKeyStats.cpp
 milvus_storage	internal/core/src/segcore/json_stats/parquet_writer.cpp
 milvus_storage	internal/core/src/segcore/json_stats/parquet_writer.h
 milvus_storage	internal/core/src/segcore/json_stats/utils.cpp
+milvus_storage	internal/core/src/segcore/load_action/LoadColumnGroupsAction.cpp
+milvus_storage	internal/core/src/segcore/load_resource/LoadResourceFormulas.cpp
 milvus_storage	internal/core/src/segcore/memory_planner.cpp
 milvus_storage	internal/core/src/segcore/memory_planner.h
 milvus_storage	internal/core/src/segcore/packed_reader_c.cpp
@@ -203,7 +205,6 @@ milvus_storage	internal/core/src/segcore/SegmentGrowingImpl.cpp
 milvus_storage	internal/core/src/segcore/SegmentGrowingImpl.h
 milvus_storage	internal/core/src/segcore/SegmentLoadInfo.cpp
 milvus_storage	internal/core/src/segcore/SegmentLoadInfo.h
-milvus_storage	internal/core/src/segcore/SegmentResourceEstimator.cpp
 milvus_storage	internal/core/src/segcore/storagev2translator/AsyncChunkReader.cpp
 milvus_storage	internal/core/src/segcore/storagev2translator/AsyncChunkReader.h
 milvus_storage	internal/core/src/segcore/storagev2translator/AsyncLoadPipeline.cpp
