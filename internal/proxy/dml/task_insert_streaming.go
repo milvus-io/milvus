@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -45,9 +46,12 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 		mlog.FieldTaskID(it.ID()),
 		mlog.Bool("is_parition_key", it.partitionKeys != nil))
 
+	deferEncrypt := paramtable.Get().StreamingCfg.WALCipherEncryptAtStorageBoundary.GetAsBool()
 	var ez *message.CipherConfig
-	if hookutil.IsClusterEncryptionEnabled() {
-		ez = hookutil.GetEzByCollProperties(it.schema.GetProperties(), it.collectionID).AsMessageConfig()
+	if it.schema != nil && (deferEncrypt || hookutil.IsClusterEncryptionEnabled()) {
+		if ez = hookutil.GetEzByCollProperties(it.schema.GetProperties(), it.collectionID).AsMessageConfig(); ez != nil {
+			ez.DeferToWALBoundary = deferEncrypt
+		}
 	}
 
 	msgs, err := repackInsertMessages(ctx, it.GetMetaCache(), channelNames, it.insertMsg, it.result.GetIDs(), it.partitionKeys, it.schema, it.schemaVersion, ez, message.IdempotencyKey(it.idempotencyKey))

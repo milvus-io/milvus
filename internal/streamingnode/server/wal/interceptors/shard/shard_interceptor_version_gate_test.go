@@ -51,6 +51,7 @@ func TestShardInterceptorWriteBeforeMaterializationGate(t *testing.T) {
 	b := NewInterceptorBuilder()
 	shardManager := mock_shards.NewMockShardManager(t)
 	shardManager.EXPECT().Logger().Return(mlog.With()).Maybe()
+	shardManager.EXPECT().GetCollectionSchemaSnapshot(mock.Anything).Return(nil).Maybe()
 	// handleInsertMessage checks the collection schema version before the
 	// materialization gate; stub it to pass through so the tests exercise the
 	// gate itself.
