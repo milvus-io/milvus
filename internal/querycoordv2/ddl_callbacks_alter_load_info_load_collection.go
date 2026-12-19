@@ -31,17 +31,11 @@ import (
 
 // broadcastAlterLoadConfigCollectionV2ForLoadCollection is called when the load collection request is received.
 func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx context.Context, req *querypb.LoadCollectionRequest) error {
-	broadcaster, err := s.startBroadcastWithCollectionIDLock(ctx, req.GetCollectionID())
+	broadcaster, coll, err := s.startBroadcastWithCollectionIDLock(ctx, req.GetCollectionID())
 	if err != nil {
 		return err
 	}
 	defer broadcaster.Close()
-
-	// double check if the collection is already dropped
-	coll, err := s.broker.DescribeCollection(ctx, req.GetCollectionID())
-	if err != nil {
-		return err
-	}
 
 	partitionIDs, err := s.broker.GetPartitions(ctx, coll.CollectionID)
 	if err != nil {

@@ -152,7 +152,8 @@ func (f *admissionFixture) loadCollection(t *testing.T, req *querypb.LoadCollect
 	t.Helper()
 	s := &Server{meta: f.meta, broker: f.broker}
 	var origin func(context.Context, *meta.Meta, []string, int32, bool) (map[string]int, error)
-	broadcast := mockey.Mock((*Server).startBroadcastWithCollectionIDLock).Return(stubBroadcaster{}, nil).Build()
+	broadcast := mockey.Mock((*Server).startBroadcastWithCollectionIDLock).
+		Return(stubBroadcaster{}, &milvuspb.DescribeCollectionResponse{CollectionID: req.GetCollectionID()}, nil).Build()
 	defer broadcast.UnPatch()
 	admission := mockey.Mock(utils.AssignReplica).To(
 		func(ctx context.Context, m *meta.Meta, resourceGroups []string, replicaNumber int32, checkNodeNum bool) (map[string]int, error) {
@@ -172,7 +173,8 @@ func (f *admissionFixture) loadPartitions(t *testing.T, req *querypb.LoadPartiti
 	t.Helper()
 	s := &Server{meta: f.meta, broker: f.broker}
 	var origin func(context.Context, *meta.Meta, []string, int32, bool) (map[string]int, error)
-	broadcast := mockey.Mock((*Server).startBroadcastWithCollectionIDLock).Return(stubBroadcaster{}, nil).Build()
+	broadcast := mockey.Mock((*Server).startBroadcastWithCollectionIDLock).
+		Return(stubBroadcaster{}, &milvuspb.DescribeCollectionResponse{CollectionID: req.GetCollectionID()}, nil).Build()
 	defer broadcast.UnPatch()
 	admission := mockey.Mock(utils.AssignReplica).To(
 		func(ctx context.Context, m *meta.Meta, resourceGroups []string, replicaNumber int32, checkNodeNum bool) (map[string]int, error) {

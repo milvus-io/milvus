@@ -24,20 +24,27 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadPartitions(ctx context.Context, req *querypb.LoadPartitionsRequest) error {
-	broadcaster, err := s.startBroadcastWithCollectionIDLock(ctx, req.GetCollectionID())
+	broadcaster, coll, err := s.startBroadcastWithCollectionIDLock(ctx, req.GetCollectionID())
 	if err != nil {
 		return err
 	}
 	defer broadcaster.Close()
 
-	// double check if the collection is already dropped
-	coll, err := s.broker.DescribeCollection(ctx, req.GetCollectionID())
+	// double check if all requested partitions still exist under the collection broadcast lock
+	partitionIDs, err := s.broker.GetPartitions(ctx, coll.CollectionID)
 	if err != nil {
 		return err
+	}
+	activePartitions := typeutil.NewUniqueSet(partitionIDs...)
+	for _, partitionID := range req.GetPartitionIDs() {
+		if !activePartitions.Contain(partitionID) {
+			return merr.WrapErrPartitionNotFound(partitionID)
+		}
 	}
 
 	replicaNumber, resourceGroups, scopedResourceGroups, userSpecifiedReplicaMode, err := s.getLoadReplicaConfigForRequest(
