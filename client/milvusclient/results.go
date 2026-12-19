@@ -191,8 +191,10 @@ func (sr *ResultSet) fillPKEntry(receiver any) (err error) {
 			// pk field not found in struct, skip
 			return nil
 		}
+		// Only fill the rows just appended by DataSet.Unmarshal.
+		offset := rv.Len() - sr.Fields.Len()
 		for i := 0; i < sr.IDs.Len(); i++ {
-			row := rv.Index(i)
+			row := rv.Index(offset + i)
 			for row.Kind() == reflect.Ptr {
 				row = row.Elem()
 			}
