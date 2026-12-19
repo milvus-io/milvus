@@ -273,8 +273,7 @@ ReadCellsAsyncImpl(
     const bool debug_logging_enabled = VLOG_IS_ON(GLOG_DEBUG);
     try {
         for (size_t i = 0; i < windows.size(); ++i) {
-            const auto budget = SaturatingAdd(
-                windows[i].budget_bytes, options.finalization_scratch_bytes);
+            const auto budget = windows[i].budget_bytes;
             std::chrono::steady_clock::time_point admission_start;
             if (debug_logging_enabled) {
                 admission_start = std::chrono::steady_clock::now();
@@ -368,7 +367,7 @@ BuildAsyncReadWindows(const std::vector<CellSpec>& cells,
 
     std::vector<AsyncReadWindow> windows;
     AsyncReadWindow current;
-    CellBatchSizer sizer(read_window_bytes);
+    CellBatchSizer sizer(read_window_bytes, true);
     const auto append_window = [&]() {
         if (!current.cells.empty()) {
             windows.push_back(std::move(current));
@@ -378,14 +377,11 @@ BuildAsyncReadWindows(const std::vector<CellSpec>& cells,
 
     for (const auto& indexed : indexed_cells) {
         const auto& cell = indexed.cell;
-        if (sizer.StartsBatch(cell, cell.memory_size))
+        const auto [start, charge] = sizer.Add(cell);
+        if (start)
             append_window();
         current.cells.push_back(indexed);
-        const auto overhead_bytes = cell.loading_overhead_size > 0
-                                        ? cell.loading_overhead_size
-                                        : cell.memory_size;
-        current.budget_bytes = SaturatingAdd(
-            current.budget_bytes, static_cast<size_t>(overhead_bytes));
+        current.budget_bytes = SaturatingAdd(current.budget_bytes, charge);
         for (int64_t i = 0; i < cell.rg_count; ++i) {
             current.chunk_indices.push_back(cell.local_rg_offset + i);
         }

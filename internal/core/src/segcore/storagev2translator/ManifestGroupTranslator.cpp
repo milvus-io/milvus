@@ -599,7 +599,8 @@ ManifestGroupTranslator::ManifestGroupTranslator(
         meta_.chunk_memory_size_.push_back(cell_size);
     }
     if (use_mmap_)
-        write_scratch_bytes_ = MmapWriteScratchBytes(field_metas_, max_rows);
+        write_scratch_ = GetMmapWriteScratch(field_metas_);
+    const auto max_scratch = write_scratch_.Bytes(max_rows);
 
     LOG_DEBUG(
         "[StorageV2] translator {} merged {} row groups into {} cells "
@@ -621,13 +622,11 @@ ManifestGroupTranslator::ManifestGroupTranslator(
                      max_cell_sz);
         const auto max_memory_runtime_unit =
             enable_async_load_
-                ? CellLoadingOverhead(max_file_runtime_unit,
-                                      has_array_field_,
-                                      write_scratch_bytes_)
-                : std::max(
-                      FieldDataLoadBatchTargetBytes(),
-                      CellLoadingOverhead(
-                          max_cell_sz, has_array_field_, write_scratch_bytes_));
+                ? CellLoadingOverhead(
+                      max_file_runtime_unit, has_array_field_, max_scratch)
+                : std::max(FieldDataLoadBatchTargetBytes(),
+                           CellLoadingOverhead(
+                               max_cell_sz, has_array_field_, max_scratch));
         auto memory_group =
             storage::LoadMemoryOverheadController::GetInstance().GetOrCreate();
         meta_.loading_overhead_config =
@@ -663,7 +662,9 @@ ManifestGroupTranslator::cell_spec(int64_t cid) const {
         static_cast<int64_t>(start),
         static_cast<int64_t>(end - start),
         meta_.chunk_memory_size_[cid],
-        CellLoadingOverhead(meta_.chunk_memory_size_[cid], has_array_field_)};
+        CellLoadingOverhead(meta_.chunk_memory_size_[cid], has_array_field_),
+        write_scratch_.Bytes(meta_.num_rows_until_chunk_[cid + 1] -
+                             meta_.num_rows_until_chunk_[cid])};
 }
 
 milvus::cachinglayer::LoadingResourceUsage
@@ -673,7 +674,7 @@ ManifestGroupTranslator::estimated_loading_usage(
         cids,
         meta_.chunk_memory_size_,
         has_array_field_,
-        write_scratch_bytes_,
+        use_mmap_,
         enable_async_load_ ? std::optional<size_t>(async_read_window_bytes_)
                            : std::nullopt,
         [this](auto cid) { return cell_spec(cid); });
@@ -768,8 +769,7 @@ ManifestGroupTranslator::get_cells_legacy(
         std::move(factory),
         FieldDataLoadBatchSplitTargetBytes(),
         priority,
-        std::move(finalize_cell),
-        write_scratch_bytes_);
+        std::move(finalize_cell));
 
     LOG_DEBUG(
         "[StorageV2] translator {} completed {} batch tasks for manifest "
@@ -826,7 +826,6 @@ ManifestGroupTranslator::get_cells_via_async_pipeline(
         .read_window_bytes = static_cast<size_t>(async_read_window_bytes_),
         .load_priority = priority};
     if (use_mmap_) {
-        options.finalization_scratch_bytes = write_scratch_bytes_;
         options.finalization_executor_provider = []() {
             return storage::LocalFileIOPool::GetInstance().GetExecutor();
         };

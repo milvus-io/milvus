@@ -652,6 +652,27 @@ INSTANTIATE_TEST_SUITE_P(
         return info.param.test_name;
     });
 
+TEST(ChunkWriterPlanTest, SlicedValiditySpansTwoWriteBlocks) {
+    using namespace milvus;
+    const size_t block = ChunkWritePlan::kBlockBytes;
+    const auto bits = arrow::Buffer::FromString(std::string(block + 4, '\x96'));
+    const auto length = block * 8 + 9;
+    arrow::BooleanArray values(length, bits, bits);
+    arrow::BooleanArray valid(10, bits);
+    ChunkBitmap bitmap;
+    bitmap.Append(*values.Slice(3), 0, length - 6);
+    bitmap.Append(valid, 0, 10);
+    const auto path = TestLocalPath + "sliced_validity";
+    MmapChunkTarget file(path, false, block + 2, storage::io::Priority::HIGH);
+    bitmap.Write(file, 0);
+    const auto* bytes = reinterpret_cast<const uint8_t*>(file.release());
+    // 0x96 rotated right by three, then three source bits and ten valid bits.
+    EXPECT_EQ(bytes[0], 0xd2);
+    EXPECT_EQ(bytes[block - 1], 0xd2);
+    EXPECT_EQ(bytes[block], 0xfa);
+    EXPECT_EQ(bytes[block + 1], 0x1f);
+}
+
 TEST(ChunkWriterPlanTest, MatchesImmediateSerializationAcrossWriterTypes) {
     using namespace milvus;
     using namespace milvus::storage;

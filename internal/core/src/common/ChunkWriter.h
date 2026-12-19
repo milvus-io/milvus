@@ -17,7 +17,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -27,7 +26,6 @@
 #include "arrow/array/array_primitive.h"
 #include "arrow/buffer.h"
 #include "arrow/record_batch.h"
-#include "bitset/detail/element_wise.h"
 #include "common/Chunk.h"
 #include "common/ChunkTarget.h"
 #include "common/EasyAssert.h"
@@ -38,6 +36,28 @@
 #include "pb/schema.pb.h"
 
 namespace milvus {
+// Borrow Arrow validity ranges and assemble only the requested output bytes.
+class ChunkBitmap {
+ public:
+    void
+    Append(const arrow::Array& array, size_t start, size_t count);
+
+    void
+    Write(ChunkTarget& target, uint8_t padding);
+
+    void
+    Copy(size_t offset, std::span<uint8_t> output) const;
+
+ private:
+    struct Range {
+        const uint8_t* bits;
+        size_t source_end;
+        size_t end;
+    };
+    std::vector<Range> ranges_;
+    uint8_t padding_ = 0;
+};
+
 class ChunkWriterBase {
  public:
     explicit ChunkWriterBase(bool nullable) : nullable_(nullable) {
@@ -54,44 +74,9 @@ class ChunkWriterBase {
 
  protected:
     void
-    write_null_bit_maps(
-        const std::vector<std::tuple<const uint8_t*, int64_t, int64_t>>&
-            null_bitmaps,
-        const std::shared_ptr<ChunkTarget>& target) {
-        if (nullable_) {
-            // merge all null bitmaps in case of multiple chunk null bitmap dislocation
-            // say [0xFF, 0x00] with size [7, 8] cannot be treated as [0xFF, 0x00] after merged but
-            // [0x7F, 0x00], othersize the null index will be dislocated
-            std::vector<uint8_t> merged_null_bitmap;
-            int64_t size_total_bit = 0;
-            for (auto [data, size_bits, offset_bits] : null_bitmaps) {
-                // resize in byte
-                merged_null_bitmap.resize((size_total_bit + size_bits + 7) / 8,
-                                          0xFF);
-                if (data != nullptr) {
-                    bitset::detail::ElementWiseBitsetPolicy<uint8_t>::op_copy(
-                        data,
-                        offset_bits,
-                        merged_null_bitmap.data(),
-                        size_total_bit,
-                        size_bits);
-                } else {
-                    // have to append always-true bitmap due to arrow optimize this
-                    std::vector<uint8_t> null_bitmap((size_bits + 7) / 8, 0xff);
-                    bitset::detail::ElementWiseBitsetPolicy<uint8_t>::op_copy(
-                        null_bitmap.data(),
-                        0,
-                        merged_null_bitmap.data(),
-                        size_total_bit,
-                        size_bits);
-                }
-                size_total_bit += size_bits;
-            }
-            target->write(merged_null_bitmap.data(), (size_total_bit + 7) / 8);
-        }
-    }
+    WriteValidity(const arrow::ArrayVector& arrays, ChunkTarget& target);
 
- protected:
+    ChunkBitmap validity_;
     size_t row_nums_ = 0;
     bool nullable_ = false;
 };
@@ -125,16 +110,7 @@ class ChunkWriter final : public ChunkWriterBase {
         // 1. Null bitmap (if nullable_=true): Indicates which values are null
         // 2. Data values: Contiguous storage of data elements in the order:
         //    data1, data2, ..., dataN where each data element has size dim_*sizeof(T)
-        if (nullable_) {
-            // tuple <data, size, offset>
-            std::vector<std::tuple<const uint8_t*, int64_t, int64_t>>
-                null_bitmaps;
-            for (const auto& data : array_vec) {
-                null_bitmaps.emplace_back(
-                    data->null_bitmap_data(), data->length(), data->offset());
-            }
-            write_null_bit_maps(null_bitmaps, target);
-        }
+        WriteValidity(array_vec, *target);
 
         for (const auto& data : array_vec) {
             auto array = std::static_pointer_cast<ArrowType>(data);
@@ -177,12 +153,7 @@ class NullableVectorChunkWriter final : public ChunkWriterBase {
     void
     write_to_target(const arrow::ArrayVector& array_vec,
                     const std::shared_ptr<ChunkTarget>& target) override {
-        std::vector<std::tuple<const uint8_t*, int64_t, int64_t>> null_bitmaps;
-        for (const auto& data : array_vec) {
-            null_bitmaps.emplace_back(
-                data->null_bitmap_data(), data->length(), data->offset());
-        }
-        write_null_bit_maps(null_bitmaps, target);
+        WriteValidity(array_vec, *target);
 
         for (const auto& data : array_vec) {
             auto binary_array =
@@ -203,15 +174,7 @@ inline void
 ChunkWriter<arrow::BooleanArray, bool>::write_to_target(
     const arrow::ArrayVector& array_vec,
     const std::shared_ptr<ChunkTarget>& target) {
-    if (nullable_) {
-        // tuple <data, size, offset>
-        std::vector<std::tuple<const uint8_t*, int64_t, int64_t>> null_bitmaps;
-        for (const auto& data : array_vec) {
-            null_bitmaps.emplace_back(
-                data->null_bitmap_data(), data->length(), data->offset());
-        }
-        write_null_bit_maps(null_bitmaps, target);
-    }
+    WriteValidity(array_vec, *target);
 
     for (const auto& data : array_vec) {
         auto array = std::dynamic_pointer_cast<arrow::BooleanArray>(data);
@@ -353,6 +316,9 @@ class VectorArrayChunkWriter : public ChunkWriterBase {
     const milvus::DataType element_type_;
     const bool element_nullable_;
     const std::string field_name_;
+    std::vector<uint32_t> offsets_lens_;
+    std::vector<uint32_t> logical_lengths_;
+    ChunkBitmap element_validity_;
 };
 
 class SparseFloatVectorChunkWriter : public ChunkWriterBase {
@@ -365,6 +331,9 @@ class SparseFloatVectorChunkWriter : public ChunkWriterBase {
     void
     write_to_target(const arrow::ArrayVector& array_vec,
                     const std::shared_ptr<ChunkTarget>& target) override;
+
+ private:
+    std::vector<uint64_t> offsets_;
 };
 
 // A reusable buffer that holds the raw chunk memory and its mmap guard.

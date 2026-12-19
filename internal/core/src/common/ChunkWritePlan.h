@@ -26,6 +26,7 @@ class PositionedFileWriter;
 namespace milvus {
 
 class ArrayChunkWriter;
+class ChunkBitmap;
 class MmapChunkTarget;
 
 /** @brief Owns temporary serialization bytes and retains borrowed sources until
@@ -62,6 +63,11 @@ class ChunkWritePlan {
 
  private:
     friend class MmapChunkTarget;
+    friend class ChunkBitmap;
+
+    void
+    AppendBitmap(const ChunkBitmap& bitmap, size_t bytes);
+
     friend class ChunkWritePlanTestAccessor;
 
     // Borrows an ARRAY payload as one range, using the writer's row offsets.
@@ -77,6 +83,7 @@ class ChunkWritePlan {
                                 size_t,
                                 std::monostate,
                                 Booleans,
+                                const ChunkBitmap*,
                                 const ArrayChunkWriter*>;
     struct Piece {
         size_t offset;
