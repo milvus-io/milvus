@@ -800,6 +800,12 @@ set the ratio explicitly. Use zero to keep the dedicated pool disabled.
 The other eight legacy keys still apply when the new value is missing or
 equals its default. Remove the old keys when migrating.
 
+`writeBufferSizeKb` applies to each new sequential writer in both buffered
+and direct modes. Values are clamped to 4–65536 KiB and rounded up to a
+multiple of 4 KiB. Older buffered deployments could ignore an override.
+Check existing overrides before upgrading because larger buffers increase
+memory use per concurrent writer.
+
 The previous `queryNode.segcore.storageV2` loading keys and `common` admission
 keys are removed without aliases; existing overrides must use the keys above.
 Async reads are enabled by default for supported loaders. Without explicit

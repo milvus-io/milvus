@@ -161,13 +161,10 @@ InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config) {
         milvus::storage::LocalFileIOPool::GetInstance().Configure(
             c_disk_write_config.nr_threads);
         using milvus::storage::FileWriter;
-        const auto buffer_size =
-            mode == FileWriter::WriteMode::DIRECT
-                ? std::min<uint64_t>(c_disk_write_config.buffer_size_kb,
-                                     FileWriter::MAX_BUFFER_SIZE / 1024) *
-                      1024
-                : FileWriter::DEFAULT_BUFFER_SIZE;
-        FileWriter::SetMode(mode, buffer_size);
+        const auto buffer_kib =
+            std::min<uint64_t>(c_disk_write_config.buffer_size_kb,
+                               FileWriter::MAX_BUFFER_SIZE / 1024);
+        FileWriter::Configure(mode, buffer_kib * 1024);
         // configure rate limiter
         milvus::storage::io::WriteRateLimiter::GetInstance().Configure(
             c_disk_write_config.rate_limiter_config.refill_period_us,

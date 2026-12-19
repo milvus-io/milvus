@@ -6576,7 +6576,7 @@ user-task-polling:
 	}
 	initWriter(&p.DiskWriteMode, "writeMode", "Mode", "buffered", "Local file write mode (buffered or direct).")
 	initWriter(&p.DiskWriteBufferSizeKb, "writeBufferSizeKb", "BufferSizeKb", "64",
-		"Direct mode buffer in KiB for all priorities, aligned to 4 KiB. Buffered mode uses 64 KiB.")
+		"Per-writer buffer in KiB for buffered and direct writes at all priorities. Clamped to [4, 65536] and rounded up to a multiple of 4 KiB.")
 	initLimit := func(item *ParamItem, key, value, doc string) {
 		initWriter(item, "rateLimiter."+key, "RateLimiter."+key, value, doc)
 	}

@@ -568,7 +568,7 @@ func InitDiskFileWriterConfig(ctx context.Context, params *paramtable.ComponentP
 	}
 	mlog.Info(ctx, "QueryNode applied file writer configuration",
 		mlog.String("mode", cfg.Mode),
-		mlog.Uint64("bufferSize", cfg.BufferSizeKb),
+		mlog.Uint64("requestedBufferSizeKiB", cfg.BufferSizeKb),
 		mlog.Int("requestedWorkers", cfg.Workers),
 		mlog.Int64("refillPeriodUs", cfg.RefillPeriodUs),
 		mlog.Int64("maxBurstKBps", cfg.MaxBurstKBps),

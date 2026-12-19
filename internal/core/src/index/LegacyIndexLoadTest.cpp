@@ -650,9 +650,12 @@ TEST_F(LegacyIndexLoadTest, SyncMaterializationUsesDirectIO) {
     storage::V1RemoteSource source(context_, paths, {});
     source.SetLoadContext(proto::common::LoadPriority::LOW, {});
     const auto old_mode = storage::FileWriter::GetMode();
-    auto restore =
-        folly::makeGuard([&] { storage::FileWriter::SetMode(old_mode); });
-    storage::FileWriter::SetMode(storage::FileWriter::WriteMode::DIRECT);
+    auto restore = folly::makeGuard([&] {
+        storage::FileWriter::Configure(old_mode,
+                                       storage::FileWriter::GetBufferSize());
+    });
+    storage::FileWriter::Configure(storage::FileWriter::WriteMode::DIRECT,
+                                   storage::FileWriter::GetBufferSize());
     auto read = [](const std::string& path) {
         std::ifstream input(path, std::ios::binary);
         return std::vector<uint8_t>(std::istreambuf_iterator<char>(input), {});

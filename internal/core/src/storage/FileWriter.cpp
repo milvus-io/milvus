@@ -556,7 +556,7 @@ FileWriter::WriteMode FileWriter::mode_ = FileWriter::WriteMode::BUFFERED;
 size_t FileWriter::buffer_size_ = DEFAULT_BUFFER_SIZE;
 
 void
-FileWriter::SetMode(WriteMode mode, std::optional<size_t> buffer_size) {
+FileWriter::Configure(WriteMode mode, size_t buffer_size) {
     if (mode != WriteMode::BUFFERED && mode != WriteMode::DIRECT) {
         LOG_WARN(
             "Invalid write mode: {}, expected: BUFFERED or DIRECT, "
@@ -564,17 +564,15 @@ FileWriter::SetMode(WriteMode mode, std::optional<size_t> buffer_size) {
             static_cast<int>(mode));
         mode = WriteMode::BUFFERED;
     }
-    if (buffer_size) {
-        buffer_size = NormalizeBufferSize(*buffer_size);
-    }
+    buffer_size = NormalizeBufferSize(buffer_size);
     {
         std::lock_guard lock(config_mutex_);
         mode_ = mode;
-        if (buffer_size) {
-            buffer_size_ = *buffer_size;
-        }
+        buffer_size_ = buffer_size;
     }
-    LOG_INFO("Set write mode to {}", static_cast<uint8_t>(mode));
+    LOG_INFO("Configured file writer: mode={}, effectiveBufferSizeKiB={}",
+             mode == WriteMode::DIRECT ? "direct" : "buffered",
+             buffer_size / 1024);
 }
 
 size_t
@@ -595,16 +593,6 @@ FileWriter::NormalizeBufferSize(size_t buffer_size) {
         buffer_size = (buffer_size + ALIGNMENT_MASK) & ~ALIGNMENT_MASK;
     }
     return buffer_size;
-}
-
-void
-FileWriter::SetBufferSize(size_t buffer_size) {
-    buffer_size = NormalizeBufferSize(buffer_size);
-    {
-        std::lock_guard lock(config_mutex_);
-        buffer_size_ = buffer_size;
-    }
-    LOG_INFO("Set buffer size to {}", buffer_size);
 }
 
 FileWriter::WriteMode

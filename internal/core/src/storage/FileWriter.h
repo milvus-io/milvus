@@ -260,12 +260,9 @@ class FileWriter {
     size_t
     Finish();
 
-    // static functions for global configuration
+    // Publish the mode and per-writer buffer size in bytes for new writers.
     static void
-    SetMode(WriteMode mode, std::optional<size_t> buffer_size = std::nullopt);
-
-    static void
-    SetBufferSize(size_t buffer_size);
+    Configure(WriteMode mode, size_t buffer_size);
 
     static WriteMode
     GetMode();
