@@ -236,7 +236,7 @@ func preImportV3FileRows(ctx context.Context, job ImportJob, tasks []ImportTask,
 	}), true
 }
 
-// Packing may use encoded bytes. Only a decoded measurement can reduce admission.
+// Packing may use encoded bytes. Admission uses the decoded working-set size.
 type sourceSizes struct {
 	packing int64
 	decoded int64

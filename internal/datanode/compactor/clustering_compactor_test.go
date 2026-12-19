@@ -817,6 +817,7 @@ func (s *ClusteringCompactionTaskSuite) checkMappingRecords(vector bool, ttlCuto
 	defer buffer.Close()
 
 	s.Require().NoError(s.task.mappingSegment(context.Background(), s.plan.SegmentBinlogs[0]))
+	s.Require().NoError(buffer.output.Wait())
 	s.Empty(observer.rows, "input Record boundaries must not submit underfilled output batches")
 	s.Require().NoError(buffer.Close())
 	expectedRows := 10239
@@ -1163,6 +1164,7 @@ func TestClusterBufferRecordBatches(t *testing.T) {
 					require.Empty(t, observer.rows)
 				}
 			}
+			require.NoError(t, buffer.output.Wait())
 			require.Equal(t, []int{3, 3}, observer.rows)
 			require.GreaterOrEqual(t, buffer.builder.GetMemorySize(), uint64(8192))
 			require.NoError(t, buffer.Close())
@@ -1265,12 +1267,13 @@ func TestClusterBufferOversizedRowAndWriteError(t *testing.T) {
 	record := clusteringTestRecord(t, clusteringWideSchema(), 1, 2)
 	defer record.Release()
 	require.NoError(t, buffer.writeClusterRows(record, &clusterRows{rows: []int{0}}))
+	require.NoError(t, buffer.output.Wait())
 	require.Equal(t, []int{1}, observer.rows)
 	want := errors.New("write record failed")
 	observer.writeError = want
-	require.ErrorIs(t, buffer.writeClusterRows(record, &clusterRows{rows: []int{1}}), want)
-	observer.writeError = nil
+	require.NoError(t, buffer.writeClusterRows(record, &clusterRows{rows: []int{1}}))
 	require.ErrorIs(t, buffer.writeClusterRows(record, &clusterRows{rows: []int{0}}), want, "a failed write must poison the bucket")
+	observer.writeError = nil
 	require.Equal(t, []int{1}, observer.rows, "later rows must not reach the writer")
 	require.ErrorIs(t, buffer.Close(), want)
 	require.Nil(t, buffer.builder)
@@ -1447,6 +1450,7 @@ func TestClusterBufferAccountsForNullColumns(t *testing.T) {
 	for range 33 {
 		require.NoError(t, buffer.writeClusterRows(record, &clusterRows{rows: []int{0}}))
 	}
+	require.NoError(t, buffer.output.Wait())
 	require.NotEmpty(t, observer.rows, "allocated capacity must trigger a batch before payload bytes reach the threshold")
 }
 

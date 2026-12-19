@@ -12,6 +12,7 @@ package importv3
 import (
 	"context"
 	"io"
+	"math"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -30,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // PreImportV3RunID is the run id every count-only preimport task uses: the
@@ -191,6 +193,7 @@ func (t *preImportTask) countFile(ctx context.Context, sourceCM storage.ChunkMan
 			FileSize:        fileSize,
 			TotalRows:       rows,
 			TotalMemorySize: logicalBytes,
+			DecodedBytes:    t.metadataDecodedBytes(rows, logicalBytes),
 		}, nil
 	}
 
@@ -241,6 +244,20 @@ func (t *preImportTask) countFile(ctx context.Context, sourceCM storage.ChunkMan
 		TotalMemorySize: int64(totalSize),
 		DecodedBytes:    int64(totalSize),
 	}, nil
+}
+
+// metadataDecodedBytes estimates the decoded working set using the collection
+// layout and the metadata's row count. Encoded Parquet pages can undercount
+// repeated values, so the packing hint alone is insufficient.
+func (t *preImportTask) metadataDecodedBytes(rows, packingBytes int64) int64 {
+	width, err := typeutil.EstimateMaxSizePerRecord(t.req.GetSchema())
+	if err != nil || width <= 0 || rows <= 0 {
+		return 0
+	}
+	if rows > math.MaxInt64/int64(width) {
+		return math.MaxInt64
+	}
+	return max(rows*int64(width), packingBytes)
 }
 
 // simpleRowCount returns the exact row count, packing estimate and physical

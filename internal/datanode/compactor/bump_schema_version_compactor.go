@@ -768,10 +768,14 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		}
 	}()
 
+	records := storage.NewRecordIterator(reader)
+	defer records.Release()
+	var output storage.RecordOutput
+	defer output.Wait()
 	var readRows int64
 	var writtenRows int64
 	for {
-		record, err := reader.Next()
+		record, err := records.Next()
 		if err != nil {
 			if err == sio.EOF {
 				break
@@ -798,7 +802,7 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 			return nil, err
 		}
 		out := overwriteRecordTimestamps(wrapped, segment.GetCommitTimestamp())
-		if err := writer.Write(out); err != nil {
+		if err := output.Write(out, writer.Write); err != nil {
 			if out != wrapped {
 				out.Release()
 			}
@@ -813,6 +817,9 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		cleanupMaterializedRecord(wrapped)
 	}
 
+	if err := output.Wait(); err != nil {
+		return nil, err
+	}
 	if readRows != t.plan.GetTotalRows() {
 		return nil, merr.WrapErrDataIntegrityMsg(
 			"schema bump full rewrite segment %d read %d rows, expected %d",
@@ -1289,10 +1296,14 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 	}
 	defer materializer.Close()
 
+	records := storage.NewRecordIterator(reader)
+	defer records.Release()
+	var output storage.RecordOutput
+	defer output.Wait()
 	var totalRows int64
 	for {
 		readStart := time.Now()
-		record, err := reader.Next()
+		record, err := records.Next()
 		if err != nil {
 			if err == sio.EOF {
 				readDuration += time.Since(readStart)
@@ -1341,7 +1352,7 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 			outputSchema, wrapped, fieldValidElementsByField, fieldValidElementsUnknown)
 
 		writeStart := time.Now()
-		if err := writerResult.writer.Write(wrapped); err != nil {
+		if err := output.Write(wrapped, writerResult.writer.Write); err != nil {
 			cleanupMaterializedRecord(wrapped)
 			span.End()
 			return nil, err
@@ -1351,7 +1362,13 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 		totalRows += int64(wrapped.Len())
 		cleanupMaterializedRecord(wrapped)
 	}
+	writeStart := time.Now()
+	err = output.Wait()
+	writeDuration += time.Since(writeStart)
 	span.End()
+	if err != nil {
+		return nil, err
+	}
 	if totalRows != t.plan.GetTotalRows() {
 		return nil, merr.WrapErrDataIntegrityMsg(
 			"schema bump additive reconciliation read %d rows, expected %d",

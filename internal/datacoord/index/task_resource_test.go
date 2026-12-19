@@ -127,12 +127,12 @@ func TestTaskResource_ScalarSchemaCacheMiss(t *testing.T) {
 func TestTaskResource_IndexFieldLogicalSize(t *testing.T) {
 	paramtable.Init()
 	params := paramtable.Get()
-	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceIndexMemoryFactor.Key, "2"))
+	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceVectorIndexMemoryFactor.Key, "2"))
 	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceMinTaskMemory.Key, "1MB"))
 	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceDefaultCPU.Key, "1"))
 	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceVectorIndexCPU.Key, "8"))
 	t.Cleanup(func() {
-		params.Reset(params.DataCoordCfg.TaskResourceIndexMemoryFactor.Key)
+		params.Reset(params.DataCoordCfg.TaskResourceVectorIndexMemoryFactor.Key)
 		params.Reset(params.DataCoordCfg.TaskResourceMinTaskMemory.Key)
 		params.Reset(params.DataCoordCfg.TaskResourceDefaultCPU.Key)
 		params.Reset(params.DataCoordCfg.TaskResourceVectorIndexCPU.Key)
@@ -159,10 +159,10 @@ func TestTaskResource_IndexFieldLogicalSize(t *testing.T) {
 		{"nullable vector payload", "HNSW", schemapb.DataType_FloatVector, 256000000, 1000000, 8, 512250000},
 		// With the default FM parameters, the suffix-array phase determines
 		// these peaks for one million VARCHAR rows (including empty values).
-		{"fmindex payload", indexparamcheck.IndexFMINDEX, schemapb.DataType_VarChar, 32000000, 0, 4, 373930884},
+		{"fmindex payload", indexparamcheck.IndexFMINDEX, schemapb.DataType_VarChar, 32000000, 0, 4, 747861768},
 		{"ngram known zero", "NGRAM", schemapb.DataType_Text, 0, 0, 4, 2 << 20},
 		{"inverted known zero", "INVERTED", schemapb.DataType_Text, 0, 0, 4, 2 << 20},
-		{"fmindex known zero", indexparamcheck.IndexFMINDEX, schemapb.DataType_VarChar, 0, 0, 4, 64930884},
+		{"fmindex known zero", indexparamcheck.IndexFMINDEX, schemapb.DataType_VarChar, 0, 0, 4, 129861768},
 		{"empty sparse vectors", "SPARSE_INVERTED_INDEX", schemapb.DataType_SparseFloatVector, 0, 0, 8, 2 << 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -217,11 +217,11 @@ func TestTaskResource_IndexFieldLogicalSize(t *testing.T) {
 func TestTaskResource_IndexUnknownText(t *testing.T) {
 	paramtable.Init()
 	params := paramtable.Get()
-	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceIndexMemoryFactor.Key, "2"))
+	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceVectorIndexMemoryFactor.Key, "2"))
 	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceMinTaskMemory.Key, "1MB"))
 	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceDefaultCPU.Key, "1"))
 	t.Cleanup(func() {
-		params.Reset(params.DataCoordCfg.TaskResourceIndexMemoryFactor.Key)
+		params.Reset(params.DataCoordCfg.TaskResourceVectorIndexMemoryFactor.Key)
 		params.Reset(params.DataCoordCfg.TaskResourceMinTaskMemory.Key)
 		params.Reset(params.DataCoordCfg.TaskResourceDefaultCPU.Key)
 	})
@@ -277,7 +277,7 @@ func TestTaskResource_IndexFMIndex(t *testing.T) {
 	fieldSize := taskresource.EstimateFieldSize(mt.Segments.GetSegment(3), taskresource.FixtureSchema(), 102)
 	assert.Positive(t, fieldSize)
 	want := taskresource.FMIndex(EstimateFMIndexBuildPeakBytes(fieldSize, taskresource.BigFixtureRows, idx.IndexParams))
-	assert.Equal(t, taskresource.ClampMemory(EstimateFMIndexBuildPeakBytes(fieldSize, taskresource.BigFixtureRows, idx.IndexParams)), want.Memory)
+	assert.Equal(t, 2*taskresource.ClampMemory(EstimateFMIndexBuildPeakBytes(fieldSize, taskresource.BigFixtureRows, idx.IndexParams)), want.Memory)
 
 	it := bigFixtureIndexTask(mt, im)
 	assert.Equal(t, want, it.GetTaskResource())
