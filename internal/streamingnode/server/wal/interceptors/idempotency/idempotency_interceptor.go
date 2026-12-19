@@ -11,11 +11,13 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	idempotencyutils "github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/idempotency/utils"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 )
 
@@ -30,8 +32,10 @@ var (
 )
 
 type idempotencyInterceptor struct {
-	config WindowConfig
-	cache  *windowManager
+	splitAdmission map[string]splitstate.State
+	param          *interceptors.InterceptorBuildParam
+	config         WindowConfig
+	cache          *windowManager
 
 	txnInsertResultBuffers *idempotencyutils.TxnInsertResultBuffers
 	// A replicated append holds exclusive admission from checkpoint acceptance
@@ -62,9 +66,11 @@ func newIdempotencyInterceptor(config WindowConfig) *idempotencyInterceptor {
 }
 
 func newIdempotencyInterceptorWithParam(config WindowConfig, param *interceptors.InterceptorBuildParam) *idempotencyInterceptor {
+	cache := newWindowManager(config)
 	var currentTimeTick idempotencyutils.CurrentTimeTickProvider
 	var txnActive idempotencyutils.TxnActiveChecker
 	if param != nil && param.MVCCManager != nil {
+		cache.seedMVCC = param.MVCCManager.LastVChannelWrite
 		currentTimeTick = func(vchannel string) (uint64, bool) {
 			return param.MVCCManager.GetMVCCOfVChannel(vchannel).Timetick, true
 		}
@@ -85,16 +91,27 @@ func newIdempotencyInterceptorWithParam(config WindowConfig, param *interceptors
 		replicateManager := param.ReplicateManager
 		replicateRole = replicateManager.Role
 	}
-	cache := newWindowManager(config)
 	cache.start()
 	interceptor := &idempotencyInterceptor{
 		cache:                  cache,
+		splitAdmission:         make(map[string]splitstate.State),
+		param:                  param,
 		txnInsertResultBuffers: idempotencyutils.NewTxnInsertResultBuffers(currentTimeTick, txnActive),
 		txnActive:              txnActive,
 		replicateRole:          replicateRole,
 		config:                 config,
 	}
 	if param != nil && param.InitialRecoverSnapshot != nil {
+		if snapshot := param.InitialRecoverSnapshot.WritePathRecovery; snapshot != nil {
+			for vc, state := range snapshot.VChannels {
+				if state.Split != nil || state.State != 0 {
+					interceptor.splitAdmission[vc] = splitstate.State{VChannelState: state.State, Split: state.Split}
+				}
+			}
+		}
+		for vc, seed := range param.InitialRecoverSnapshot.SplitSeeds {
+			cache.installSeed(vc, seed, param.InitialRecoverSnapshot.WritePathRecovery.VChannels[vc].Seed.ExpireTs)
+		}
 		interceptor.restoreReplicatedTxnBuffers(param.InitialRecoverSnapshot.TxnBuffer)
 	}
 	return interceptor
@@ -157,6 +174,28 @@ func (impl *idempotencyInterceptor) restoreReplicatedTxnBuffers(txnBuffer *utili
 }
 
 func (impl *idempotencyInterceptor) DoAppend(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (message.MessageID, error) {
+	if !funcutil.IsControlChannel(msg.VChannel()) {
+		switch msg.MessageType() {
+		case message.MessageTypePrepareShardSplit, message.MessageTypeSwitchShardSplit, message.MessageTypeRetireSplitSource:
+			impl.replicatedMu.Lock()
+			defer impl.replicatedMu.Unlock()
+			var id message.MessageID
+			var err error
+			if msg.MessageType() == message.MessageTypeSwitchShardSplit {
+				id, err = impl.activateSplit(ctx, msg, append)
+			} else {
+				id, err = append(ctx, msg)
+			}
+			if err == nil {
+				impl.splitAdmission[msg.VChannel()] = impl.param.ShardManager.SplitState(msg.VChannel())
+				if msg.MessageType() == message.MessageTypeRetireSplitSource {
+					impl.cache.dropVChannel(msg.VChannel())
+				}
+				impl.topologyGeneration++
+			}
+			return id, err
+		}
+	}
 	if msg.MessageType() == message.MessageTypeAlterReplicateConfig {
 		impl.replicatedMu.Lock()
 		defer impl.replicatedMu.Unlock()
@@ -174,7 +213,9 @@ func (impl *idempotencyInterceptor) DoAppend(ctx context.Context, msg message.Mu
 	switch {
 	case replicated:
 		admission = &impl.replicatedMu
-	case idempotencyKeyOf(msg) != "" || isTxnMessage(msg):
+	case idempotencyKeyOf(msg) != "" || isTxnMessage(msg) || msg.MessageType() == message.MessageTypeManualFlush ||
+		msg.MessageType() == message.MessageTypeInsert || msg.MessageType() == message.MessageTypeUpsert ||
+		msg.MessageType() == message.MessageTypeDelete || msg.MessageType() == message.MessageTypeCreateSegment:
 		admission = impl.replicatedMu.RLocker()
 	default:
 		return impl.appendMessage(ctx, msg, append)
@@ -182,6 +223,11 @@ func (impl *idempotencyInterceptor) DoAppend(ctx context.Context, msg message.Mu
 	admission.Lock()
 	defer admission.Unlock()
 	for {
+		if state, ok := impl.splitAdmission[msg.VChannel()]; ok {
+			if err := validateSplitAdmission(msg, state); err != nil {
+				return nil, err
+			}
+		}
 		generation := impl.topologyGeneration
 		waitCtx := interceptors.WithAppendWait(ctx, func(wait func() error) (err error) {
 			admission.Unlock()

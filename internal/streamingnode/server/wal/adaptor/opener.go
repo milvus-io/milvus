@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitseed"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -369,6 +370,16 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 	param.RecoveryStorage = rs
 
 	param.LastConfirmedMessageID = determineLastConfirmedMessageID(param.LastTimeTickMessage.MessageID(), snapshot.TxnBuffer)
+	snapshot.SplitSeeds = make(map[string]*streamingpb.IdempotencySeed)
+	for vc, channel := range snapshot.WritePathRecovery.VChannels {
+		if ref := channel.Seed; ref != nil {
+			seed, err := splitseed.Read(ctx, resource.Resource().ChunkManager(), channel.CollectionID, ref.TaskId)
+			if err != nil {
+				return nil, err
+			}
+			snapshot.SplitSeeds[vc] = seed
+		}
+	}
 	param.InitialRecoverSnapshot = snapshot
 	var onPromote func(uint64)
 	if snapshot.PKIndex != nil {
@@ -404,8 +415,15 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 		return nil, err
 	}
 
-	for vchannel := range snapshot.WritePathRecovery.VChannels {
-		param.MVCCManager.ApplyRecoveryBarrier(vchannel, param.LastTimeTickMessage.TimeTick())
+	for vchannel, state := range snapshot.WritePathRecovery.VChannels {
+		split := state.Split
+		if state.State == streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING || state.State == streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED {
+			continue
+		}
+		if split.GetSourceVchannel() == vchannel && split.GetSwitchTimeTick() > 0 {
+			param.MVCCManager.QueryMVCC().FenceReads(vchannel)
+		}
+		param.MVCCManager.ApplyRecoveryBarrier(vchannel, max(param.LastTimeTickMessage.TimeTick(), state.SplitGenesisTimeTick))
 	}
 	wal := adaptImplsToRWWAL(roWAL, o.interceptorBuilders, param)
 	wal.readSide = readSide

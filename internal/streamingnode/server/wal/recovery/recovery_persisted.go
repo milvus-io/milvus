@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
@@ -852,7 +853,11 @@ func validateRecoveredViewMeta(
 		switch vchannel.GetState() {
 		case streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
 			streamingpb.VChannelState_VCHANNEL_STATE_DROPPED,
-			streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED:
+			streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED,
+			streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED,
+			streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
+			streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING,
+			streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED:
 		default:
 			return merr.WrapErrDataIntegrityMsg("unknown vchannel state in recovery meta: %s", vchannelName)
 		}
@@ -881,6 +886,9 @@ func validateRecoveredViewMeta(
 			}
 		}
 		schemas := vchannel.GetCollectionInfo().GetSchemas()
+		if metautil.IsCompactSplitTombstone(vchannel) {
+			continue
+		}
 		if len(schemas) == 0 {
 			return merr.WrapErrDataIntegrityMsg("vchannel %s missing schemas in recovery meta", vchannelName)
 		}
@@ -999,6 +1007,8 @@ func closedVChannelState(vchannel *streamingpb.VChannelMeta) (string, uint64, bo
 		return "dropped", vchannel.GetCheckpointTimeTick(), true
 	case streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED:
 		return "tombstoned", vchannel.GetCheckpointTimeTick(), true
+	case streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED:
+		return "splitted", vchannel.GetCheckpointTimeTick(), true
 	default:
 		return "", 0, false
 	}

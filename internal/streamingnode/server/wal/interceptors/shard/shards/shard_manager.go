@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -91,7 +92,16 @@ func RecoverShardManager(param *ShardManagerRecoverParam) ShardManager {
 			segmentTotal += len(segmentManagers)
 		}
 	}
+	splits := make(map[string]splitstate.State)
+	if snapshot := param.InitialRecoverSnapshot.WritePathRecovery; snapshot != nil {
+		for vc, state := range snapshot.VChannels {
+			if state.Split != nil || (state.State != streamingpb.VChannelState_VCHANNEL_STATE_UNKNOWN && state.State != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL) {
+				splits[vc] = splitstate.State{VChannelState: state.State, Split: state.Split}
+			}
+		}
+	}
 	m := &shardManagerImpl{
+		splits:            splits,
 		mu:                sync.RWMutex{},
 		ctx:               ctx,
 		cancel:            cancel,
@@ -174,6 +184,9 @@ func newCollectionInfosFromWritePathRecovery(
 ) map[int64]*CollectionInfo {
 	collectionInfoMap := make(map[int64]*CollectionInfo, len(vchannels))
 	for vchannel, state := range vchannels {
+		if state.State == streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED {
+			continue
+		}
 		partitionIDs := make(map[int64]struct{}, len(state.PartitionIDs)+1)
 		for _, partitionID := range state.PartitionIDs {
 			partitionIDs[partitionID] = struct{}{}
@@ -181,6 +194,7 @@ func newCollectionInfosFromWritePathRecovery(
 		partitionIDs[common.AllPartitionsID] = struct{}{}
 		collectionInfo := &CollectionInfo{
 			VChannel:     vchannel,
+			Split:        splitstate.State{VChannelState: state.State, Split: state.Split},
 			PartitionIDs: partitionIDs,
 		}
 		if state.Schema != nil {
@@ -203,7 +217,8 @@ type shardManagerImpl struct {
 	wal               *syncutil.Future[wal.WAL]
 	pchannel          types.PChannelInfo
 	partitionManagers map[PartitionUniqueKey]*partitionManager // map partitionID to partition manager
-	collections       map[int64]*CollectionInfo                // map collectionID to collectionInfo
+	splits            map[string]splitstate.State
+	collections       map[int64]*CollectionInfo // map collectionID to collectionInfo
 	metrics           *metricsutil.SegmentAssignMetrics
 	txnManager        TxnManager
 }
@@ -212,6 +227,7 @@ type CollectionInfo struct {
 	VChannel     string
 	PartitionIDs map[int64]struct{}
 	Schema       *streamingpb.CollectionSchemaOfVChannel
+	Split        splitstate.State
 	primaryKey   *PrimaryKeyDescriptor
 }
 
