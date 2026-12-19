@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -30,12 +31,24 @@ import (
 	"github.com/milvus-io/milvus/client/v3/internal/merr"
 )
 
+const (
+	indexNameExtraKey = "index_name"
+	defaultDBName     = "default"
+)
+
 type CreateIndexTask struct {
 	client         *Client
+	dbName         string
 	collectionName string
 	fieldName      string
 	indexName      string
 	interval       time.Duration
+}
+
+// IndexName returns the target index name if specified by the caller or
+// returned by the server in CreateIndex Status.ExtraInfo["index_name"].
+func (t *CreateIndexTask) IndexName() string {
+	return t.indexName
 }
 
 func (t *CreateIndexTask) Await(ctx context.Context) error {
@@ -46,9 +59,26 @@ func (t *CreateIndexTask) Await(ctx context.Context) error {
 		case <-timer.C:
 			finished := false
 			err := t.client.callService(func(milvusService milvuspb.MilvusServiceClient) error {
+				// Index names are unique across a collection; omit FieldName when
+				// t.indexName is known so Proxy does not reject a dynamic index whose
+				// json_path targets a different key than the requested fieldName.
+				fieldName := t.fieldName
+				if t.indexName != "" {
+					fieldName = ""
+				}
+				// Pin DescribeIndex to the database captured when CreateIndex ran.
+				// If CreateIndex ran on the implicit default database (dbName == "")
+				// and the client later switched databases via UseDatabase, explicitly
+				// send "default" so the updated dbname metadata header does not
+				// redirect polling to the new database.
+				dbName := t.dbName
+				if dbName == "" && t.client.getCurrentDB() != "" {
+					dbName = defaultDBName
+				}
 				resp, err := milvusService.DescribeIndex(ctx, &milvuspb.DescribeIndexRequest{
+					DbName:         dbName,
 					CollectionName: t.collectionName,
-					FieldName:      t.fieldName,
+					FieldName:      fieldName,
 					IndexName:      t.indexName,
 				})
 				err = merr.CheckRPCCall(resp, err)
@@ -56,17 +86,35 @@ func (t *CreateIndexTask) Await(ctx context.Context) error {
 					return err
 				}
 
+				// When t.indexName is populated (explicitly by the caller or from
+				// CreateIndex Status.ExtraInfo["index_name"]), wait strictly for
+				// that exact index.
+				//
+				// IMPORTANT: Do NOT add server default index naming rules or
+				// build-parameter matching heuristics in the SDK; default naming
+				// is owned solely by the server. For older servers that omit
+				// Status.ExtraInfo["index_name"] on an unnamed CreateIndex, fall
+				// back to the existing behavior of waiting for all matching
+				// indexes on t.fieldName.
+				matched := 0
+				allFinished := true
 				for _, info := range resp.GetIndexDescriptions() {
-					if (t.indexName == "" && info.GetFieldName() == t.fieldName) || t.indexName == info.GetIndexName() {
+					if (t.indexName == "" && t.fieldName != "" && info.GetFieldName() == t.fieldName) ||
+						(t.indexName != "" && t.indexName == info.GetIndexName()) {
+						matched++
 						switch info.GetState() {
-						case commonpb.IndexState_Finished:
-							finished = true
-							return nil
 						case commonpb.IndexState_Failed:
+							if name := info.GetIndexName(); name != "" {
+								return fmt.Errorf("create index %s failed, reason: %s", name, info.GetIndexStateFailReason())
+							}
 							return fmt.Errorf("create index failed, reason: %s", info.GetIndexStateFailReason())
+						case commonpb.IndexState_Finished:
+						default:
+							allFinished = false
 						}
 					}
 				}
+				finished = matched > 0 && allFinished
 				return nil
 			})
 			if err != nil {
@@ -90,6 +138,14 @@ func (t *CreateIndexTask) Await(ctx context.Context) error {
 
 func (c *Client) CreateIndex(ctx context.Context, option CreateIndexOption, callOptions ...grpc.CallOption) (*CreateIndexTask, error) {
 	req := option.Request()
+	dbName := req.GetDbName()
+	if dbName == "" {
+		dbName = c.getCurrentDB()
+		if dbName != "" {
+			req = proto.Clone(req).(*milvuspb.CreateIndexRequest)
+			req.DbName = dbName
+		}
+	}
 	var task *CreateIndexTask
 
 	err := c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
@@ -98,11 +154,21 @@ func (c *Client) CreateIndex(ctx context.Context, option CreateIndexOption, call
 			return err
 		}
 
+		// Use the server-resolved index_name returned in Status.ExtraInfo when
+		// the caller omitted index_name. Do NOT derive or hardcode server
+		// default index naming rules in the SDK; if an older server does not
+		// populate ExtraInfo["index_name"], leave indexName empty so Await
+		// falls back to waiting for all matching indexes on fieldName.
+		indexName := req.GetIndexName()
+		if indexName == "" {
+			indexName = resp.GetExtraInfo()[indexNameExtraKey]
+		}
 		task = &CreateIndexTask{
 			client:         c,
+			dbName:         dbName,
 			collectionName: req.GetCollectionName(),
 			fieldName:      req.GetFieldName(),
-			indexName:      req.GetIndexName(),
+			indexName:      indexName,
 			interval:       time.Millisecond * 100,
 		}
 

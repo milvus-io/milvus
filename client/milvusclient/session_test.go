@@ -187,6 +187,105 @@ func (s *SessionSuite) TestHybridSearch() {
 	})
 }
 
+func (s *SessionSuite) TestWithExplain() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s.Run("search hybrid query get inject cluster id and explain", func() {
+		collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+		s.setupCache(collectionName, s.schema)
+		session := s.client.Session("cluster-exp")
+
+		// SearchWithExplain
+		s.mock.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, sr *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+			params := entity.KvPairsMap(sr.GetSearchParams())
+			s.Equal("cluster-exp", params[ClusterIDKey])
+			s.Equal("detail", params[spExplain])
+			s.Equal("json", params[spExplainFormat])
+			resp := s.searchResultsResponse(2, "", 0)
+			resp.Explain = &milvuspb.ExplainResult{Format: "json", Text: `{"op":"search"}`}
+			return resp, nil
+		}).Once()
+		searchOpt := NewSearchOption(collectionName, 2, []entity.Vector{s.randVector()})
+		rs, exp, err := session.SearchWithExplain(ctx, searchOpt, ExplainOption{Level: ExplainDetail, Format: ExplainFormatJSON})
+		s.Require().NoError(err)
+		s.Len(rs, 1)
+		s.Require().NotNil(exp)
+		s.Equal(ExplainFormatJSON, exp.Format)
+		s.Equal(`{"op":"search"}`, exp.Text)
+
+		// HybridSearchWithExplain
+		s.mock.EXPECT().HybridSearch(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, hsr *milvuspb.HybridSearchRequest) (*milvuspb.SearchResults, error) {
+			rankParams := entity.KvPairsMap(hsr.GetRankParams())
+			s.Equal("cluster-exp", rankParams[ClusterIDKey])
+			s.Equal("summary", rankParams[spExplain])
+			subParams := entity.KvPairsMap(hsr.GetRequests()[0].GetSearchParams())
+			s.NotContains(subParams, spExplain)
+			resp := s.searchResultsResponse(2, "", 0)
+			resp.Explain = &milvuspb.ExplainResult{Format: "text", Text: "hybrid\n"}
+			return resp, nil
+		}).Once()
+		hybridOpt := NewHybridSearchOption(collectionName, 2, NewAnnRequest("Vector", 2, s.randVector()))
+		rs, exp, err = session.HybridSearchWithExplain(ctx, hybridOpt, ExplainOption{Level: ExplainSummary})
+		s.Require().NoError(err)
+		s.Len(rs, 1)
+		s.Require().NotNil(exp)
+		s.Equal("hybrid\n", exp.Text)
+
+		// QueryWithExplain
+		s.mock.EXPECT().Query(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, qr *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
+			params := entity.KvPairsMap(qr.GetQueryParams())
+			s.Equal("cluster-exp", params[ClusterIDKey])
+			s.Equal("detail", params[spExplain])
+			return &milvuspb.QueryResults{
+				Status:       merr.Success(),
+				FieldsData:   []*schemapb.FieldData{s.getInt64FieldData("ID", []int64{1})},
+				OutputFields: []string{"ID"},
+				Explain:      &milvuspb.ExplainResult{Format: "text", Text: "query\n"},
+			}, nil
+		}).Once()
+		qrs, exp, err := session.QueryWithExplain(ctx, NewQueryOption(collectionName).WithFilter("ID > 0"), ExplainOption{Level: ExplainDetail})
+		s.Require().NoError(err)
+		s.Equal(1, qrs.ResultCount)
+		s.Require().NotNil(exp)
+		s.Equal("query\n", exp.Text)
+
+		// GetWithExplain
+		s.mock.EXPECT().Query(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, qr *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
+			params := entity.KvPairsMap(qr.GetQueryParams())
+			s.Equal("cluster-exp", params[ClusterIDKey])
+			s.Equal("summary", params[spExplain])
+			return &milvuspb.QueryResults{
+				Status:       merr.Success(),
+				FieldsData:   []*schemapb.FieldData{s.getInt64FieldData("ID", []int64{1})},
+				OutputFields: []string{"ID"},
+				Explain:      &milvuspb.ExplainResult{Format: "text", Text: "get\n"},
+			}, nil
+		}).Once()
+		grs, exp, err := session.GetWithExplain(ctx, NewQueryOption(collectionName).WithFilter("ID in [1]"), ExplainOption{})
+		s.Require().NoError(err)
+		s.Equal(1, grs.ResultCount)
+		s.Require().NotNil(exp)
+		s.Equal("get\n", exp.Text)
+	})
+
+	s.Run("nil option rejected", func() {
+		session := s.client.Session("cluster-exp")
+
+		_, _, err := session.SearchWithExplain(ctx, nil, ExplainOption{})
+		s.Error(err)
+
+		_, _, err = session.HybridSearchWithExplain(ctx, nil, ExplainOption{})
+		s.Error(err)
+
+		_, _, err = session.QueryWithExplain(ctx, nil, ExplainOption{})
+		s.Error(err)
+
+		_, _, err = session.GetWithExplain(ctx, nil, ExplainOption{})
+		s.Error(err)
+	})
+}
+
 func (s *SessionSuite) TestQueryIterator() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -285,13 +384,25 @@ func (s *SessionSuite) TestSessionClosed() {
 		_, err := session.Search(ctx, NewSearchOption(collectionName, 5, []entity.Vector{s.randVector()}))
 		s.ErrorIs(err, ErrSessionClosed)
 
+		_, _, err = session.SearchWithExplain(ctx, NewSearchOption(collectionName, 5, []entity.Vector{s.randVector()}), ExplainOption{})
+		s.ErrorIs(err, ErrSessionClosed)
+
 		_, err = session.HybridSearch(ctx, NewHybridSearchOption(collectionName, 5, NewAnnRequest("Vector", 5, s.randVector())))
+		s.ErrorIs(err, ErrSessionClosed)
+
+		_, _, err = session.HybridSearchWithExplain(ctx, NewHybridSearchOption(collectionName, 5, NewAnnRequest("Vector", 5, s.randVector())), ExplainOption{})
 		s.ErrorIs(err, ErrSessionClosed)
 
 		_, err = session.Query(ctx, NewQueryOption(collectionName).WithFilter("ID > 0"))
 		s.ErrorIs(err, ErrSessionClosed)
 
+		_, _, err = session.QueryWithExplain(ctx, NewQueryOption(collectionName).WithFilter("ID > 0"), ExplainOption{})
+		s.ErrorIs(err, ErrSessionClosed)
+
 		_, err = session.Get(ctx, NewQueryOption(collectionName).WithFilter("ID in [1]"))
+		s.ErrorIs(err, ErrSessionClosed)
+
+		_, _, err = session.GetWithExplain(ctx, NewQueryOption(collectionName).WithFilter("ID in [1]"), ExplainOption{})
 		s.ErrorIs(err, ErrSessionClosed)
 
 		_, err = session.QueryIterator(ctx, NewQueryIteratorOption(collectionName))
