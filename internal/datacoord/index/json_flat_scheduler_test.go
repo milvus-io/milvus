@@ -94,6 +94,7 @@ func TestJSONFlatAssignedRetirementDoesNotBlockWorkerDispatch(t *testing.T) {
 		return taskcommon.Init
 	}).Maybe()
 	follower.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return().Maybe()
+	follower.EXPECT().GetTaskVersion().Return(int64(0)).Maybe()
 	follower.EXPECT().CreateTaskOnWorker(int64(21), cluster, resource).Run(func(int64, session.Cluster, taskcommon.Resource) {
 		assert.Equal(t, int32(1), round.Load(), "the smaller build must dispatch in the first scheduling round")
 		dispatched.Store(true)

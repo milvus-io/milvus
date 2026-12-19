@@ -478,6 +478,7 @@ func TestIndexScheduler_CoordinatorOnlyTasksDoNotConsumeWorkerMemory(t *testing.
 				return taskcommon.Init
 			}).Maybe()
 			follower.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return().Maybe()
+			follower.EXPECT().GetTaskVersion().Return(int64(0)).Maybe()
 			follower.EXPECT().CreateTaskOnWorker(int64(1), cluster, mock.Anything).Run(func(int64, session.Cluster, taskcommon.Resource) { dispatched.Store(true) }).Once()
 			scheduler.Enqueue(it)
 			scheduler.Enqueue(follower)

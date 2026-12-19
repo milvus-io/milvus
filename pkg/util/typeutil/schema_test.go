@@ -5716,6 +5716,85 @@ func TestIsExternalCollection(t *testing.T) {
 	assert.True(t, IsExternalCollection(structOnlyNoExt))
 }
 
+func TestFindFieldSchemaByID(t *testing.T) {
+	assert.Nil(t, FindFieldSchemaByID(nil, 100))
+	assert.Nil(t, FindFieldSchemaByID(&schemapb.CollectionSchema{}, 100))
+
+	topField := &schemapb.FieldSchema{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector}
+	subField := &schemapb.FieldSchema{FieldID: 201, Name: "struct_vec", DataType: schemapb.DataType_ArrayOfVector}
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			nil,
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64},
+			topField,
+		},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{
+			{
+				Name: "items",
+				Fields: []*schemapb.FieldSchema{
+					nil,
+					subField,
+				},
+			},
+		},
+	}
+
+	assert.Same(t, topField, FindFieldSchemaByID(schema, 101))
+	assert.Same(t, subField, FindFieldSchemaByID(schema, 201))
+	assert.Nil(t, FindFieldSchemaByID(schema, 0))
+	assert.Nil(t, FindFieldSchemaByID(schema, 999))
+
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = FindFieldSchemaByID(schema, 201)
+	})
+	assert.Zero(t, allocs)
+}
+
+func BenchmarkFindFieldSchemaByID(b *testing.B) {
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 0, Name: "RowID"},
+			{FieldID: 1, Name: "Timestamp"},
+			{FieldID: 100, Name: "pk"},
+			{FieldID: 101, Name: "vec"},
+			{FieldID: 102, Name: "meta"},
+			{FieldID: 103, Name: "text"},
+		},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{
+			{
+				Name: "items",
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 200, Name: "sub_a"},
+					{FieldID: 201, Name: "sub_vec"},
+				},
+			},
+		},
+	}
+
+	b.Run("FindFieldSchemaByID_TopField", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = FindFieldSchemaByID(schema, 101)
+		}
+	})
+	b.Run("FindFieldSchemaByID_StructSubField", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = FindFieldSchemaByID(schema, 201)
+		}
+	})
+	b.Run("GetAllFieldSchemas_Scan", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			for _, f := range GetAllFieldSchemas(schema) {
+				if f.GetFieldID() == 201 {
+					break
+				}
+			}
+		}
+	})
+}
+
 func TestNormalizeAndValidateExternalCollectionSchema(t *testing.T) {
 	buildSchema := func() *schemapb.CollectionSchema {
 		return &schemapb.CollectionSchema{
