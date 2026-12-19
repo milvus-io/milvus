@@ -20,6 +20,7 @@
 #include "index/vector/VectorLoadExecution.h"
 #include "index/vector/VectorLoadUtils.h"
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
@@ -36,6 +37,7 @@
 #include "index/vector/VectorIndexReader.h"
 #include "index/vector/VectorIndexValidDataUtils.h"
 #include "index/vector/VectorLoadResource.h"
+#include "folly/CancellationToken.h"
 #include "knowhere/binaryset.h"
 #include "knowhere/comp/index_param.h"
 #include "nlohmann/json.hpp"
@@ -417,7 +419,23 @@ PopulateState(bool use_async,
                 co_await ReadEntries(use_async, source, plan.all_names);
             const auto input = co_await ReadValidity(
                 use_async, source, plan, params, std::string{}, entries);
+            // Drop the full index payload on cancellation while queued. Once
+            // the worker claims it, Deserialize borrows both entries and the
+            // validity bitmap in entries until it returns.
+            const auto token =
+                co_await folly::coro::co_current_cancellation_token;
+            std::atomic<bool> claimed{false};
+            folly::CancellationCallback release_on_cancel(
+                token, [&]() noexcept {
+                    if (!claimed.exchange(true)) {
+                        entries.clear();
+                    }
+                });
             auto deserialize = [&] {
+                if (claimed.exchange(true)) {
+                    storage::ThrowIfCancelled(token, "vector load");
+                    return;
+                }
                 const auto status = state.engine.native_index.Deserialize(
                     entries, config, input);
                 entries.clear();
