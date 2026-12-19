@@ -49,6 +49,22 @@ ValidateDiskAnnBeamwidth(const KnowhereEngine& engine, uint32_t beamwidth) {
     vector_disk_ann::ValidateBeamwidth(beamwidth);
 }
 
+void
+ApplyDiskAnnSearchParams(const IndexType& index_type,
+                         uint32_t beamwidth,
+                         const knowhere::Json& raw_search_params,
+                         knowhere::Json& search_config) {
+    if (index_type != knowhere::IndexEnum::INDEX_DISKANN) {
+        return;
+    }
+    vector_disk_ann::ValidateBeamwidth(beamwidth);
+    if (raw_search_params.contains(DISK_ANN_QUERY_LIST)) {
+        search_config[DISK_ANN_SEARCH_LIST_SIZE] =
+            raw_search_params.at(DISK_ANN_QUERY_LIST);
+    }
+    search_config[DISK_ANN_QUERY_BEAMWIDTH] = static_cast<int32_t>(beamwidth);
+}
+
 [[noreturn]] void
 ThrowSearchError(const char* operation,
                  const knowhere::expected<knowhere::DataSetPtr>& result,
@@ -534,7 +550,14 @@ VectorIndexReader::Dim() const {
 knowhere::Json
 VectorIndexReader::PrepareSearchParams(const VectorSearchParams& params) const {
     if (!IsGrowingGeneration()) {
-        return PrepareVectorSearchParams(params);
+        auto search_config = PrepareVectorSearchParams(params);
+        if (index_->backend_ == Backend::Disk) {
+            ApplyDiskAnnSearchParams(KnowhereIndexType(),
+                                     index_->disk_ann_beamwidth_,
+                                     params.search_params_,
+                                     search_config);
+        }
+        return search_config;
     }
     const auto& engine_pin = GetEngine();
     return PrepareVectorSearchParams(
@@ -794,13 +817,10 @@ VectorIndexReader::SearchDisk(const KnowhereEngine& engine,
     }
 
     if (engine.KnowhereIndexType() == knowhere::IndexEnum::INDEX_DISKANN) {
-        ValidateDiskAnnBeamwidth(engine, index_->disk_ann_beamwidth_);
-        if (params.search_params_.contains(DISK_ANN_QUERY_LIST)) {
-            search_config[DISK_ANN_SEARCH_LIST_SIZE] =
-                params.search_params_.at(DISK_ANN_QUERY_LIST);
-        }
-        search_config[DISK_ANN_QUERY_BEAMWIDTH] =
-            static_cast<int32_t>(index_->disk_ann_beamwidth_);
+        ApplyDiskAnnSearchParams(engine.KnowhereIndexType(),
+                                 index_->disk_ann_beamwidth_,
+                                 params.search_params_,
+                                 search_config);
         search_config[DISK_ANN_PQ_CODE_BUDGET] = 0.0;
     }
 
