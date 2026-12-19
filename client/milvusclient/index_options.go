@@ -61,6 +61,9 @@ func (opt *createIndexOption) WithIndexName(indexName string) *createIndexOption
 	return opt
 }
 
+// NewCreateIndexOption creates an option for [Client.CreateIndex] on fieldName
+// using the supplied [index.Index] definition. Chain WithIndexName or
+// WithExtraParam to customize the index request.
 func NewCreateIndexOption(collectionName string, fieldName string, index index.Index) *createIndexOption {
 	return &createIndexOption{
 		collectionName: collectionName,
@@ -98,6 +101,8 @@ func (opt *listIndexOption) Request() *milvuspb.DescribeIndexRequest {
 	}
 }
 
+// NewListIndexOption creates an option for [Client.ListIndexes].
+// Chain WithFieldName to restrict results to a single field.
 func NewListIndexOption(collectionName string) *listIndexOption {
 	return &listIndexOption{
 		collectionName: collectionName,
@@ -121,6 +126,7 @@ func (opt *describeIndexOption) Request() *milvuspb.DescribeIndexRequest {
 	}
 }
 
+// NewDescribeIndexOption creates an option for [Client.DescribeIndex].
 func NewDescribeIndexOption(collectionName string, indexName string) *describeIndexOption {
 	return &describeIndexOption{
 		collectionName: collectionName,
@@ -144,6 +150,7 @@ func (opt *dropIndexOption) Request() *milvuspb.DropIndexRequest {
 	}
 }
 
+// NewDropIndexOption creates an option for [Client.DropIndex].
 func NewDropIndexOption(collectionName string, indexName string) *dropIndexOption {
 	return &dropIndexOption{
 		collectionName: collectionName,
