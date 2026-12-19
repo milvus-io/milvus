@@ -112,7 +112,7 @@ func metaWithQueryClusters(t *testing.T, rgNames ...string) (context.Context, *m
 		require.NoError(t, err)
 		nodeID := int64(100 + i)
 		nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: nodeID, Address: "localhost", Hostname: "localhost"}))
-		m.HandleNodeUp(ctx, nodeID)
+		require.NoError(t, m.ReconcileNodes(ctx))
 		nodes, err := m.GetNodes(ctx, rgName)
 		require.NoError(t, err)
 		require.Len(t, nodes, 1, "each query cluster holds its one regular query node")
