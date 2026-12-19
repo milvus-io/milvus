@@ -55,7 +55,11 @@ func (h *SNQueryViewHandler) OpenScope(ctx context.Context, scope viewquery.Read
 	return &viewquery.OpenedReadScope{
 		Release: lease.Release,
 		Pin: func(ctx context.Context, _ *viewpb.SegmentSelection) (*sqscheduler.PinnedSegments, error) {
-			return pinGrowing(ctx, scope, lease.Meta.GetCollectionId(), runtime, partitions)
+			reads, err := pinGrowing(ctx, scope, lease.Meta.GetCollectionId(), runtime, partitions)
+			if err == nil {
+				reads.HitKey = lease.hitKey
+			}
+			return reads, err
 		},
 	}, nil
 }
@@ -89,6 +93,9 @@ func pinGrowing(ctx context.Context, scope viewquery.ReadScope, collectionID int
 			VChannel:       channel,
 			ReadCollection: handle.Collection(),
 		}, handle.Segment())
+		if fields, ok := handle.(interface{ CanReadHitField(int64) bool }); ok {
+			selected[i].CanReadHitField = fields.CanReadHitField
+		}
 		if pinned, ok := handle.(BorrowableGrowingSegmentHandle); ok {
 			selected[i].ReadIdentity = pinned.SearchIdentity()
 		}

@@ -2,6 +2,7 @@ package qnview
 
 import (
 	"context"
+	"crypto/rand"
 	"sync"
 
 	"google.golang.org/protobuf/proto"
@@ -12,6 +13,7 @@ import (
 )
 
 type QueryViewLease struct {
+	hitKey  [32]byte
 	Version qviews.QueryViewVersion
 	Meta    *viewpb.QueryViewMeta
 	View    *viewpb.QueryViewOfQueryNode
@@ -49,10 +51,14 @@ func (s *qnShardView) acquireReadyView(ctx context.Context, version qviews.Query
 	if entry.sm.State() != qviews.QueryViewStateReady {
 		return nil, viewerror.NewViewInvalidated("query view %s is not ready, current state is %s", version.String(), entry.sm.State().String())
 	}
+	if entry.hitKey == [32]byte{} {
+		rand.Read(entry.hitKey[:])
+	}
 	entry.queryRefs++
 	view := proto.Clone(entry.View.IntoProto()).(*viewpb.QueryViewOfShard)
 	var once sync.Once
 	return &QueryViewLease{
+		hitKey:  entry.hitKey,
 		Version: version,
 		Meta:    proto.Clone(view.GetMeta()).(*viewpb.QueryViewMeta),
 		View:    proto.Clone(view.GetQueryNode()[0]).(*viewpb.QueryViewOfQueryNode),
