@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"reflect"
 
-	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -43,12 +42,6 @@ func asSpecializedMutableMessage[H proto.Message, B proto.Message](msg BasicMess
 		return nil, merr.WrapErrParameterInvalidMsg("message type do not match specialized header")
 	}
 
-	// Get the specialized header from the message.
-	val, ok := underlying.properties.Get(messageHeader)
-	if !ok {
-		return nil, merr.WrapErrServiceInternalMsg("lost specialized header, %s", msgType.String())
-	}
-
 	// Decode the specialized header.
 	// Must be pointer type.
 	t := reflect.TypeOf(header)
@@ -56,8 +49,8 @@ func asSpecializedMutableMessage[H proto.Message, B proto.Message](msg BasicMess
 	header = reflect.New(t.Elem()).Interface().(H)
 
 	// must be a pointer to a proto message
-	if err := DecodeProto(val, header); err != nil {
-		return nil, errors.Wrap(err, "failed to decode specialized header")
+	if err := readMessageHeader(underlying, header); err != nil {
+		return nil, merr.Wrap(err, "failed to decode specialized header")
 	}
 	return &specializedMutableMessageImpl[H, B]{
 		header:      header,
@@ -98,15 +91,9 @@ func asSpecializedImmutableMessage[H proto.Message, B proto.Message](msg Immutab
 
 	var header H
 	msgType := MustGetMessageTypeWithVersion[H, B]()
-	if underlying.MessageType() != msgType.MessageType {
+	if underlying.MessageType() != msgType.MessageType || !specializedVersionMatches(underlying.Version(), msgType.Version) {
 		// The message type do not match the specialized header.
 		return nil, merr.WrapErrParameterInvalidMsg("message type do not match specialized header")
-	}
-
-	// Get the specialized header from the message.
-	val, ok := underlying.properties.Get(messageHeader)
-	if !ok {
-		return nil, merr.WrapErrServiceInternalMsg("lost specialized header, %s", msgType.String())
 	}
 
 	// Decode the specialized header.
@@ -115,8 +102,8 @@ func asSpecializedImmutableMessage[H proto.Message, B proto.Message](msg Immutab
 	header = reflect.New(t.Elem()).Interface().(H)
 
 	// must be a pointer to a proto message
-	if err := DecodeProto(val, header); err != nil {
-		return nil, errors.Wrap(err, "failed to decode specialized header")
+	if err := readMessageHeader(&underlying.messageImpl, header); err != nil {
+		return nil, merr.Wrap(err, "failed to decode specialized header")
 	}
 	return &specializedImmutableMessageImpl[H, B]{
 		header:               header,
@@ -161,7 +148,7 @@ func (m *specializedMutableMessageImpl[H, B]) Header() H {
 
 // Body returns the message body.
 func (m *specializedMutableMessageImpl[H, B]) Body() (B, error) {
-	return unmarshalProtoB[B](m.Payload())
+	return readSpecializedBody[B](m)
 }
 
 // MustBody returns the message body.
@@ -176,11 +163,7 @@ func (m *specializedMutableMessageImpl[H, B]) MustBody() B {
 // OverwriteMessageHeader overwrites the message header.
 func (m *specializedMutableMessageImpl[H, B]) OverwriteHeader(header H) {
 	m.header = header
-	newHeader, err := EncodeProto(m.header)
-	if err != nil {
-		panic(fmt.Sprintf("failed to encode insert header, there's a bug, %+v, %s", m.header, err.Error()))
-	}
-	m.properties.Set(messageHeader, newHeader)
+	m.overwriteHeader(header)
 }
 
 // OverwriteBody overwrites the message body.
@@ -211,7 +194,11 @@ func (m *specializedMutableMessageImpl[H, B]) OverwriteBody(body B) {
 		}
 		m.properties.Set(messageCipherHeader, cipherHeader)
 	}
-	m.payload = payload
+	if m.framed {
+		m.replaceFrame(payload, m.headerBytes)
+		return
+	}
+	m.wirePayload, m.bodyBytes = payload, payload
 }
 
 // BroadcastMessage returns the broadcast message.
@@ -232,7 +219,7 @@ func (m *specializedImmutableMessageImpl[H, B]) Header() H {
 
 // Body returns the message body.
 func (m *specializedImmutableMessageImpl[H, B]) Body() (B, error) {
-	return unmarshalProtoB[B](m.Payload())
+	return readSpecializedBody[B](m)
 }
 
 // Must Body returns the message body.
@@ -242,6 +229,23 @@ func (m *specializedImmutableMessageImpl[H, B]) MustBody() B {
 		panic(fmt.Sprintf("failed to unmarshal specialized body, %s, %s", m.MessageID().String(), err.Error()))
 	}
 	return b
+}
+
+// readSpecializedBody lets the receiving MsgPack adaptor retry new-format KMS
+// failures without publishing a partial pack. Other formats keep their existing
+// Payload behavior.
+func readSpecializedBody[B proto.Message](msg BasicMessage) (B, error) {
+	var body B
+	switch any(body).(type) {
+	case *messagespb.InsertMessageBody, *messagespb.UpsertMessageBody:
+		payload, err := TryDecryptPayload(msg)
+		if err != nil {
+			return body, err
+		}
+		return unmarshalProtoB[B](payload)
+	default:
+		return unmarshalProtoB[B](msg.Payload())
+	}
 }
 
 func unmarshalProtoB[B proto.Message](data []byte) (B, error) {
@@ -256,5 +260,13 @@ func unmarshalProtoB[B proto.Message](data []byte) (B, error) {
 	if err != nil {
 		return nilBody, err
 	}
+	if err := normalizeInsertOrUpsertBody(body); err != nil {
+		return nilBody, err
+	}
 	return body, nil
+}
+
+// Legacy pre-streaming messages use the V1 body contract.
+func specializedVersionMatches(actual, expected Version) bool {
+	return actual == expected || actual == VersionOld && expected == VersionV1
 }

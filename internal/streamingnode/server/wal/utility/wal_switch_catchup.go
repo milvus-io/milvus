@@ -150,7 +150,7 @@ func catchUpWALWithRetry(ctx context.Context, opts WALSwitchCatchUpOptions, star
 		if ctx.Err() != nil {
 			return 0, ctx.Err()
 		}
-		if errors.Is(err, context.Canceled) || progress.lastHandledMessage == nil {
+		if errors.IsAny(err, context.Canceled, message.ErrCorruptedChunk, message.ErrCorruptedFrame) || progress.lastHandledMessage == nil {
 			return 0, err
 		}
 		if lastConfirmedMessageID := progress.lastHandledMessage.LastConfirmedMessageID(); lastConfirmedMessageID != nil {
@@ -266,6 +266,7 @@ func newWALSwitchCatchUpReader(pchannel, vchannel string, logger *mlog.Logger, m
 
 func (r *walSwitchCatchUpReader) Read(ctx context.Context, scanner walimpls.ScannerImpls, handler message.Handler) (uint64, error) {
 	var legacyMessageIDs []message.MessageID
+	assembler := message.NewChunkAssembler()
 	for {
 		select {
 		case <-ctx.Done():
@@ -285,6 +286,18 @@ func (r *walSwitchCatchUpReader) Read(ctx context.Context, scanner walimpls.Scan
 					return 0, err
 				}
 			}
+			// Charge physical reads, but only interpret complete logical records.
+			// In particular a partial AlterWAL must never end the scan.
+			assembled, handled, err := assembler.Push(msg)
+			if err != nil {
+				return 0, err
+			}
+			if handled {
+				if assembled == nil {
+					continue
+				}
+				msg = assembled
+			}
 			if msg.Version() == message.VersionOld {
 				// Mirror the existing SN compatibility window locally; no normal
 				// scanner or tracker needs to change for this maintenance path.
@@ -293,13 +306,15 @@ func (r *walSwitchCatchUpReader) Read(ctx context.Context, scanner walimpls.Scan
 				if len(legacyMessageIDs) > r.legacyConfirmWindowSize {
 					legacyMessageIDs = legacyMessageIDs[1:]
 				}
-				var err error
 				msg, err = ConvertOldVersionMessage(ctx, r.PChannel, lastConfirmedMessageID, msg, r.ResolveVChannel)
 				if errors.Is(err, vchantempstore.ErrNotFound) {
 					continue
 				}
 				if err != nil {
 					return 0, err
+				}
+				if msg.MessageType() == message.MessageTypeTimeTick {
+					assembler.AdvanceTimeTick(msg.TimeTick())
 				}
 			}
 			isAlterWAL := msg.MessageType() == message.MessageTypeAlterWAL
@@ -338,7 +353,8 @@ func (r *walSwitchCatchUpReader) bufferMessage(msg message.ImmutableMessage, isA
 		return nil
 	}
 	r.Metrics.ObserveMessage(false, msg.MessageType(), msg.EstimateSize())
-	if isAlterWAL || msg.MessageType() == message.MessageTypeTimeTick {
+	if isAlterWAL || msg.MessageType() == message.MessageTypeTimeTick ||
+		msg.MessageType() == message.MessageTypeMVCCBarrier || msg.MessageType() == message.MessageTypeRecoveryBarrier {
 		ordered := r.ReorderBuffer.PopUtilTimeTick(msg.TimeTick())
 		if isAlterWAL {
 			ordered = append(ordered, msg)

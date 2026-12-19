@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -63,6 +65,41 @@ func TestBroadcastService(t *testing.T) {
 	service := NewBroadcastService()
 	service.Broadcast(context.Background(), &streamingpb.BroadcastRequest{
 		Message: msg.IntoMessageProto(),
+	})
+	t.Run("framed broadcast ingress", func(t *testing.T) {
+		var calls int
+		var broadcastErr error
+		defer mockey.Mock(mockey.GetMethod(mba, "Broadcast")).To(func(_ context.Context, m message.BroadcastMutableMessage) (*streamtypes.BroadcastAppendResult, error) {
+			calls++
+			assert.Equal(t, []byte{0, 0, 0, 0}, m.IntoMessageProto().Payload)
+			assert.Empty(t, m.Payload())
+			return &streamtypes.BroadcastAppendResult{AppendResults: map[string]*streamtypes.AppendResult{
+				"v1": {MessageID: walimplstest.NewTestMessageID(2), LastConfirmedMessageID: walimplstest.NewTestMessageID(1), TimeTick: 10},
+			}}, broadcastErr
+		}).Build().UnPatch()
+		wire := msg.IntoMessageProto()
+		wire.Payload = make([]byte, 4)
+		wire.Properties["_bf"] = "1"
+		send := func() error {
+			resp, err := service.Broadcast(t.Context(), &streamingpb.BroadcastRequest{Message: wire})
+			if err == nil {
+				assert.EqualValues(t, 10, resp.GetResults()["v1"].GetTimetick())
+			}
+			return err
+		}
+		assert.True(t, status.AsStreamingError(send()).IsInvalidArgument()) // also has _h
+		delete(wire.Properties, "_h")
+		assert.NoError(t, send())
+		broadcastErr = context.Canceled
+		assert.ErrorIs(t, send(), broadcastErr)
+		for _, key := range []string{"_ci", "_ct"} {
+			wire.Properties[key] = "0"
+			assert.True(t, status.AsStreamingError(send()).IsInvalidArgument())
+			delete(wire.Properties, key)
+		}
+		wire.Payload[3] = 1
+		assert.True(t, status.AsStreamingError(send()).IsInvalidArgument())
+		assert.Equal(t, 2, calls)
 	})
 	service.Ack(context.Background(), &streamingpb.BroadcastAckRequest{
 		BroadcastId: 1,
