@@ -78,7 +78,7 @@ jobs:
   try-build-cpp:
     name: Try build C++ (${{ github.event.inputs.runner }} / ${{ github.event.inputs.compiler }})
     runs-on: ${{ github.event.inputs.runner }}
-    timeout-minutes: 300
+    timeout-minutes: 360
     env:
       # macOS runners ship CMake 4.x, which rejects recipes declaring
       # cmake_minimum_required < 3.5 (e.g. bzip2/1.0.8). This env var makes
