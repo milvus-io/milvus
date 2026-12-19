@@ -256,7 +256,7 @@ case "${unameOut}" in
     # Match Linux CI: do not refresh every recipe revision during a normal build.
     # An upstream recipe revision can change transitive requirements without a
     # Milvus source change, making a previously valid dependency graph fail.
-    CONAN_ARGS="--output-folder conan --build=missing -s build_type=${CONAN_BUILD_TYPE} -s compiler=clang -s compiler.version=${llvm_version} -s compiler.libcxx=libc++ -s compiler.cppstd=20"
+    CONAN_ARGS="--output-folder conan --build=missing -s build_type=${CONAN_BUILD_TYPE} -s compiler=clang -s compiler.version=${llvm_version} -s compiler.libcxx=libc++ -s compiler.cppstd=20 -s:b compiler.cppstd=20"
 
     # On macOS, Conan packages with shared libraries (protobuf, grpc) produce
     # binaries (protoc, grpc_cpp_plugin) whose install rpaths don't include
