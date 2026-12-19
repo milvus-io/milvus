@@ -47,11 +47,13 @@ import (
 // nodes that handle a primary key index CreateIndex on a data vchannel. It is
 // a variable so that tests can change it.
 //
-// The range rejects the 2.x streaming nodes only. When the first release that
-// has the primary key index gets a version, the lower bound must go up to that
-// version. Until then, a 3.0 streaming node without the feature is in the
-// range: it acks the CreateIndex with no result, index.PKIndexStateOf makes the
-// index Failed, and the index inspector drops it.
+// The range rejects 2.x streaming nodes only. When the first release that
+// includes the primary key index gets a version, the lower bound must go up to
+// that version. Until then, a 3.0 streaming node without the feature is in the
+// range: if it holds one of the collection's vchannels at CreateIndex time, it
+// acks without a result, index.PKIndexStateOf marks the index Failed, and the
+// index inspector drops it; it does not prevent a Finished index from later
+// migrating onto such an older 3.0 node.
 var pkIndexStreamingNodeVersions = semver.MustParseRange(">=3.0.0-beta")
 
 // checkPKIndexCreateRequest validates the static schema properties of a

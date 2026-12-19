@@ -153,6 +153,7 @@ func (idx *Index) handover(ctx context.Context) (bool, error) {
 	}
 	if p != nil && idx.resetSince(p.epoch) {
 		idx.pending.CompareAndSwap(p, nil)
+		idx.sstStore.removeLinks(ctx, p.local)
 		return false, nil
 	}
 	if p.request == nil {
@@ -163,6 +164,7 @@ func (idx *Index) handover(ctx context.Context) (bool, error) {
 		dropErr := idx.eng.DropFrozen(ctx, p.gens...)
 		if idx.resetSince(p.epoch) {
 			idx.pending.CompareAndSwap(p, nil)
+			idx.sstStore.removeLinks(ctx, p.local)
 			return false, nil
 		}
 		idx.lastCommitted.Store(p.covered)
@@ -177,16 +179,23 @@ func (idx *Index) handover(ctx context.Context) (bool, error) {
 	for reallocated := false; ; reallocated = true {
 		if idx.resetSince(p.epoch) {
 			idx.pending.CompareAndSwap(p, nil)
+			idx.sstStore.removeLinks(ctx, p.local)
 			return false, nil
 		}
 		next, err := idx.upload(ctx, p)
 		if err != nil {
+			if idx.resetSince(p.epoch) {
+				idx.pending.CompareAndSwap(p, nil)
+				idx.sstStore.removeLinks(ctx, p.local)
+				return false, nil
+			}
 			return false, err
 		}
 		if next != p {
 			if idx.pending.CompareAndSwap(p, next) {
 				p = next
 			} else if idx.resetSince(p.epoch) {
+				idx.sstStore.removeLinks(ctx, next.local)
 				return false, nil
 			}
 		}
@@ -196,6 +205,7 @@ func (idx *Index) handover(ctx context.Context) (bool, error) {
 		}
 		if errors.Is(err, errResetDuringCommit) {
 			idx.pending.CompareAndSwap(p, nil)
+			idx.sstStore.removeLinks(ctx, p.local)
 			return false, nil
 		}
 		if !errors.Is(err, ErrSSTReclaimed) {
@@ -214,6 +224,7 @@ func (idx *Index) handover(ctx context.Context) (bool, error) {
 		oldLocal := p.local
 		if !idx.pending.CompareAndSwap(p, next) && idx.resetSince(p.epoch) {
 			idx.sstStore.removeLinks(ctx, next.local)
+			idx.sstStore.removeLinks(ctx, oldLocal)
 			return false, nil
 		}
 		p = next
@@ -347,6 +358,7 @@ func (idx *Index) prepare(ctx context.Context) (*pendingHandover, error) {
 	idx.sstStore.mu.Unlock()
 	if stale {
 		idx.pending.CompareAndSwap(p, nil)
+		idx.sstStore.removeLinks(ctx, next.local)
 		return nil, nil
 	}
 	return next, nil

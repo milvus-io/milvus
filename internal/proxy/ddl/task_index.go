@@ -185,9 +185,21 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 	}
 
 	specifyIndexType, exist := indexParamsMap[common.IndexTypeKey]
-	if specifyIndexType == indexparamcheck.IndexPrimaryKey && !paramtable.Get().StreamingCfg.PKIndexEnabled.GetAsBool() {
-		return merr.WrapErrParameterInvalidMsg("%s index is not enabled, set %s to true to use it",
-			indexparamcheck.IndexPrimaryKey, paramtable.Get().StreamingCfg.PKIndexEnabled.Key)
+	if specifyIndexType == indexparamcheck.IndexPrimaryKey {
+		if !paramtable.Get().StreamingCfg.PKIndexEnabled.GetAsBool() {
+			return merr.WrapErrParameterInvalidMsg("%s index is not enabled, set %s to true to use it",
+				indexparamcheck.IndexPrimaryKey, paramtable.Get().StreamingCfg.PKIndexEnabled.Key)
+		}
+		// Validate the field type BEFORE any AutoIndex branch runs so cloud
+		// vector AutoIndex cannot overwrite PRIMARY_KEY on a vector field into
+		// a vector index while leaving UserIndexParams as PRIMARY_KEY.
+		checker, err := indexparamcheck.GetIndexCheckerMgrInstance().GetChecker(indexparamcheck.IndexPrimaryKey)
+		if err != nil {
+			return err
+		}
+		if err := checker.CheckValidDataType(indexparamcheck.IndexPrimaryKey, cit.fieldSchema); err != nil {
+			return err
+		}
 	}
 	if exist && specifyIndexType != "" {
 		// todo(SpadeA): mmap check for struct array index
