@@ -1122,6 +1122,8 @@ func (mt *MetaTable) GetCollectionByIDWithMaxTs(ctx context.Context, collectionI
 	return mt.GetCollectionByID(ctx, "", collectionID, typeutil.MaxTimestamp, false)
 }
 
+// GetCollectionProperties returns the cached, read-only properties. Updates
+// publish replacement metadata rather than modifying these properties in place.
 func (mt *MetaTable) GetCollectionProperties(ctx context.Context, collectionID UniqueID) ([]*commonpb.KeyValuePair, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -1194,25 +1196,6 @@ func (mt *MetaTable) ListQuotaPartitions(ctx context.Context, includePartitions 
 		ret[dbID][collMeta.CollectionID] = partitionIDs
 	}
 	return ret
-}
-
-// GetQuotaCollectionProperties copies only the collection properties for quota
-// calculation, rather than cloning the collection and filtering its partitions.
-func (mt *MetaTable) GetQuotaCollectionProperties(ctx context.Context, collectionID int64) (map[string]string, error) {
-	mt.ddLock.RLock()
-	defer mt.ddLock.RUnlock()
-	coll := mt.collID2Meta[collectionID]
-	if coll == nil || !coll.Available() {
-		return nil, merr.WrapErrCollectionNotFound(collectionID)
-	}
-	if len(coll.Properties) == 0 {
-		return nil, nil
-	}
-	properties := make(map[string]string, len(coll.Properties))
-	for _, pair := range coll.Properties {
-		properties[pair.GetKey()] = pair.GetValue()
-	}
-	return properties, nil
 }
 
 func (mt *MetaTable) ListCollections(ctx context.Context, dbName string, ts Timestamp, onlyAvail bool) ([]*model.Collection, error) {
