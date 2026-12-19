@@ -248,6 +248,9 @@ func parseExprInner(schema *typeutil.SchemaHelper, exprStr string, exprTemplateV
 	if err := fillExpressionValueWithOptions(expr, valueMap, membershipBudget, schema, disallowApproximateMembership); err != nil {
 		return nil, err
 	}
+	if err := validateNoNaNInExpr(expr); err != nil {
+		return nil, err
+	}
 	if visitorArgs != nil && visitorArgs.OnParsedExpr != nil {
 		visitorArgs.OnParsedExpr(expr)
 	}

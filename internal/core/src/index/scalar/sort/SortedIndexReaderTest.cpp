@@ -26,6 +26,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <string>
 #include <sys/mman.h>
@@ -938,6 +939,91 @@ TEST(SortedIndexReaderTest, PkLookupFindFirstNVarchar) {
     const auto [foffsets, fmore] = pk->FindFirstN(4, fview);
     EXPECT_FALSE(fmore);
     EXPECT_EQ(foffsets, (std::vector<int64_t>{3, 2}));
+}
+
+TEST(SortedIndexReaderTest, NaNQueriesFollowIEEE754Semantics) {
+    constexpr size_t kRows = 4;  // rows 0=1.0, 1=2.0, 2=3.0, 3=NULL
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    ScalarTestData<double> data(std::vector<double>{1.0, 2.0, 3.0, 0.0});
+    data.validity.reset(3);
+    const ScalarTestInput<double> input(data);
+
+    const auto& backend = ScalarReaderBackends().Get<double>("SortedDouble");
+    auto reader = backend.Create(input.View());
+    ASSERT_NE(reader, nullptr);
+    const auto* predicate =
+        dynamic_cast<const IScalarPredicateReader<double>*>(reader.get());
+    ASSERT_NE(predicate, nullptr);
+
+    TargetBitmap empty(kRows, false);
+    TargetBitmap row0(kRows, false);
+    row0.set(0);
+    TargetBitmap valid(kRows, true);
+    valid.reset(3);
+    TargetBitmap valid_except_row0(kRows, false);
+    valid_except_row0.set(1);
+    valid_except_row0.set(2);
+
+    const std::array<double, 2> mixed{1.0, nan};
+    const std::array<double, 2> all_nan{nan, nan};
+    EXPECT_TRUE(predicate->In(mixed.size(), mixed.data()) == row0);
+    EXPECT_TRUE(predicate->In(all_nan.size(), all_nan.data()) == empty);
+    EXPECT_TRUE(predicate->NotIn(mixed.size(), mixed.data()) ==
+                valid_except_row0);
+    EXPECT_TRUE(predicate->NotIn(all_nan.size(), all_nan.data()) == valid);
+
+    EXPECT_TRUE(predicate->Range(nan, CompareOp::Equal) == empty);
+    EXPECT_TRUE(predicate->Range(nan, CompareOp::NotEqual) == valid);
+    EXPECT_TRUE(predicate->Range(nan, CompareOp::LessThan) == empty);
+    EXPECT_TRUE(predicate->Range(nan, CompareOp::LessEqual) == empty);
+    EXPECT_TRUE(predicate->Range(nan, CompareOp::GreaterThan) == empty);
+    EXPECT_TRUE(predicate->Range(nan, CompareOp::GreaterEqual) == empty);
+
+    const auto* pk = dynamic_cast<const IPkLookupReader<double>*>(reader.get());
+    ASSERT_NE(pk, nullptr);
+    EXPECT_FALSE(pk->Contain(nan));
+    EXPECT_TRUE(pk->Contain(1.0));
+
+    EXPECT_TRUE(predicate->Range(1.0, true, nan, true) == empty);
+    EXPECT_TRUE(predicate->Range(nan, true, 3.0, true) == empty);
+    EXPECT_TRUE(predicate->Range(nan, true, nan, true) == empty);
+
+    // Wide match (> count / 16) exercises the position-scan path with NaN
+    // present in IN/NOT IN lists and equality Range queries.
+    constexpr size_t kWideRows = 128;
+    std::vector<double> wide_values(kWideRows, 1.0);
+    TargetBitmap wide_expected_one(kWideRows, false);
+    TargetBitmap wide_valid(kWideRows, true);
+    TargetBitmap wide_valid_except_one(kWideRows, false);
+    for (size_t i = 0; i < kWideRows; ++i) {
+        if (i < 100) {
+            wide_values[i] = 1.0;
+            wide_expected_one.set(i);
+        } else if (i < 120) {
+            wide_values[i] = 2.0;
+            wide_valid_except_one.set(i);
+        } else {
+            wide_values[i] = 0.0;
+            wide_valid.reset(i);
+        }
+    }
+    ScalarTestData<double> wide_data(wide_values);
+    wide_data.validity = wide_valid.clone();
+    const ScalarTestInput<double> wide_input(wide_data);
+    auto wide_reader = backend.Create(wide_input.View());
+    ASSERT_NE(wide_reader, nullptr);
+    const auto* wide_pred =
+        dynamic_cast<const IScalarPredicateReader<double>*>(wide_reader.get());
+    ASSERT_NE(wide_pred, nullptr);
+
+    TargetBitmap wide_empty(kWideRows, false);
+    EXPECT_TRUE(wide_pred->In(mixed.size(), mixed.data()) == wide_expected_one);
+    EXPECT_TRUE(wide_pred->In(all_nan.size(), all_nan.data()) == wide_empty);
+    EXPECT_TRUE(wide_pred->NotIn(mixed.size(), mixed.data()) ==
+                wide_valid_except_one);
+    EXPECT_TRUE(wide_pred->NotIn(all_nan.size(), all_nan.data()) == wide_valid);
+    EXPECT_TRUE(wide_pred->Range(nan, CompareOp::Equal) == wide_empty);
+    EXPECT_TRUE(wide_pred->Range(nan, CompareOp::NotEqual) == wide_valid);
 }
 
 }  // namespace

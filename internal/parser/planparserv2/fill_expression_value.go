@@ -106,7 +106,10 @@ func fillExpressionValueWithOptions(
 	}
 	ctx.schema = schema
 	ctx.disallowApproximateMembership = disallowApproximateMembership
-	return fillExpressionValue(expr, templateValues, ctx)
+	if err := fillExpressionValue(expr, templateValues, ctx); err != nil {
+		return err
+	}
+	return validateNoNaNInExpr(expr)
 }
 
 type fillExpressionContext struct {
