@@ -699,9 +699,9 @@ JsonKeyStats::TraverseJsonForBuildStats(
 
 void
 JsonKeyStats::BuildKeyStatsForNullRow() {
-    // add empty value for column keys that not hit
+    // Missing values are null; an empty string is a valid string value.
     for (const auto& key : column_keys_) {
-        parquet_writer_->AppendValue(key.ToColumnName(), "");
+        parquet_writer_->AppendValue(key.ToColumnName(), "", true);
     }
 
     // add null bson to shared column
@@ -779,10 +779,10 @@ JsonKeyStats::BuildKeyStatsForRow(std::string_view json_str, uint32_t row_id) {
         }
         hit_keys.insert(key);
     }
-    // add empty value for column keys that not hit
+    // Append null for column keys that were not present in this row.
     for (const auto& key : column_keys_) {
         if (hit_keys.find(key) == hit_keys.end()) {
-            parquet_writer_->AppendValue(key.ToColumnName(), "");
+            parquet_writer_->AppendValue(key.ToColumnName(), "", true);
         }
     }
 
@@ -861,6 +861,7 @@ JsonKeyStats::GetMetaFilePath() {
 
 void
 JsonKeyStats::WriteMetaFile() {
+    json_stats_meta_.SetInt64(META_KEY_PRESERVES_EMPTY_STRINGS, 1);
     json_stats_meta_.SetLayoutTypeMap(key_types_);
     json_stats_meta_.SetInt64(META_KEY_NUM_ROWS, num_rows_);
     json_stats_meta_.SetInt64(META_KEY_NUM_SHREDDING_COLUMNS,
@@ -899,7 +900,8 @@ JsonKeyStats::LoadMetaFile(const std::string& local_meta_file_path) {
     local_chunk_manager->Read(
         local_meta_file_path, meta_content.data(), file_size);
 
-    key_field_map_ = JsonStatsMeta::DeserializeToKeyFieldMap(meta_content);
+    key_field_map_ = JsonStatsMeta::DeserializeToKeyFieldMap(
+        meta_content, &preserves_empty_strings_);
 
     LOG_INFO(
         "loaded meta file with {} key field entries for segment {} for field "
