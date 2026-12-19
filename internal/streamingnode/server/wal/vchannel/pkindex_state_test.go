@@ -335,4 +335,34 @@ func TestPKIndexStateUpsertAndRestoreSnapshot(t *testing.T) {
 		state, _ = view.PKIndexState()
 		require.Equal(t, never, state.EverWritten)
 	})
+
+	t.Run("second CreateIndex does not overwrite active pk_index", func(t *testing.T) {
+		view := NewVChannelViewFromCreateCollectionMessage(
+			message.MustAsImmutableCreateCollectionMessageV1(pkStateCreateCollection(t, 1)),
+		)
+		first := pkStateCreateIndex(5, pk)
+		require.True(t, view.ObserveCreateIndexMessageV2(message.MustAsImmutableCreateIndexMessageV2(first)))
+		state, ok := view.PKIndexState()
+		require.True(t, ok)
+		require.NotNil(t, state.PKIndex)
+		require.Equal(t, int64(7), state.PKIndex.GetIndexId())
+		require.Equal(t, uint64(5), state.PKIndex.GetCheckpointTimeTick())
+
+		second := pkStateMsg(message.NewCreateIndexMessageBuilderV2().
+			WithHeader(&message.CreateIndexMessageHeader{
+				CollectionId: 1,
+				FieldId:      100,
+				IndexId:      8,
+				IndexType:    pk,
+			}).
+			WithBody(&message.CreateIndexMessageBody{}).
+			WithVChannel(pkStateVChannel).
+			MustBuildMutable(), 6)
+		require.True(t, view.ObserveCreateIndexMessageV2(message.MustAsImmutableCreateIndexMessageV2(second)))
+		state, ok = view.PKIndexState()
+		require.True(t, ok)
+		require.NotNil(t, state.PKIndex)
+		require.Equal(t, int64(7), state.PKIndex.GetIndexId(), "existing active pk_index must not be overwritten")
+		require.Equal(t, uint64(5), state.PKIndex.GetCheckpointTimeTick())
+	})
 }

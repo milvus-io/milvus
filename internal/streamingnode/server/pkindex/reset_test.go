@@ -18,6 +18,7 @@ package pkindex
 
 import (
 	"context"
+	"os"
 	"testing"
 	"time"
 
@@ -52,16 +53,23 @@ func TestResetEmptiesIndexAndHandoverCommitsResetTimeTick(t *testing.T) {
 	ch.step(farFuture)
 	require.EqualValues(t, 10, idx.LastCommittedTimeTick())
 	require.NotEmpty(t, env.client.manifest("v0").SSTs)
+	entries, err := os.ReadDir(idx.sstStore.dir)
+	require.NoError(t, err)
+	require.NotEmpty(t, entries, "committed SST link must exist before Reset")
 
 	// Truncate at <= LastCommittedTimeTick is ignored.
 	require.NoError(t, ch.ResetIndex(ctx, "v0", 10))
 	assert.EqualValues(t, 10, segmentOf(t, idx, 1))
 
-	// Truncate at 15 empties the engine in place and schedules a reset flush.
+	// Truncate at 15 empties the engine in place, removes old local SST links,
+	// and schedules a reset flush.
 	require.NoError(t, ch.ResetIndex(ctx, "v0", 15))
 	assert.Zero(t, segmentOf(t, idx, 1))
 	assert.True(t, idx.dirty())
 	assert.True(t, inHeap(ch, idx))
+	entries, err = os.ReadDir(idx.sstStore.dir)
+	require.NoError(t, err)
+	assert.Empty(t, entries, "Reset must remove obsolete local SST hard links")
 
 	// Before lastObserved reaches 15, handover waits (does not commit early).
 	ch.ObserveTimeTick(14, WALTailSnapshot{})
@@ -110,6 +118,9 @@ func TestResetDuringInFlightHandoverDiscardsStaleCommit(t *testing.T) {
 	assert.Zero(t, segmentOf(t, idx, 1), "stale handover must not resurrect truncated keys")
 	assert.EqualValues(t, 0, idx.LastCommittedTimeTick())
 	assert.True(t, idx.dirty())
+	entries, err := os.ReadDir(idx.sstStore.dir)
+	require.NoError(t, err)
+	assert.Empty(t, entries, "discarded handover must remove its local SST hard links")
 
 	// Next handover commits the reset cleanly.
 	env.client.set(func(c *fakeCommitter) {

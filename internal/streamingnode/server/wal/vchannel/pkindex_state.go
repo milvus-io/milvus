@@ -86,7 +86,8 @@ func (info *VChannelView) ObserveCreateIndexMessageV2(msg message.ImmutableCreat
 	if !info.shouldObserveLocked(msg.TimeTick()) || !info.isNormalLocked() {
 		return false
 	}
-	if info.meta.CollectionInfo.GetEverWritten() == streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_NEVER {
+	if info.meta.CollectionInfo.GetEverWritten() == streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_NEVER &&
+		info.meta.CollectionInfo.GetPkIndex() == nil {
 		info.meta.CollectionInfo.PkIndex = &streamingpb.PKIndexOfVChannel{
 			IndexId:            header.GetIndexId(),
 			FieldId:            header.GetFieldId(),
