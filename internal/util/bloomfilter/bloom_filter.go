@@ -148,7 +148,18 @@ func (b basicBloomFilter) MarshalJSON() ([]byte, error) {
 
 func (b *basicBloomFilter) UnmarshalJSON(data []byte) error {
 	inner := &bloom.BloomFilter{}
-	inner.UnmarshalJSON(data)
+	if err := inner.UnmarshalJSON(data); err != nil {
+		return merr.WrapErrDataIntegrity(err, "invalid basic bloom filter data")
+	}
+	// The JSON decoder leaves zero-value fields for a payload that is valid
+	// JSON but not a usable filter (e.g. missing bitset or hash parameters).
+	// Such a filter panics in Test (nil bitset) or reports inconsistent
+	// cardinality/bit length, so reject it here and let callers fall back to
+	// AlwaysTrueBloomFilter instead of silently dropping keys.
+	bitSet := inner.BitSet()
+	if inner.K() == 0 || inner.Cap() == 0 || bitSet == nil || bitSet.Len() != inner.Cap() {
+		return merr.WrapErrDataIntegrityMsg("invalid basic bloom filter data: inconsistent filter state")
+	}
 	b.inner = inner
 	b.k = inner.K()
 	return nil
@@ -231,7 +242,16 @@ func (b blockedBloomFilter) MarshalJSON() ([]byte, error) {
 
 func (b *blockedBloomFilter) UnmarshalJSON(data []byte) error {
 	inner := &blobloom.Filter{}
-	inner.UnmarshalJSON(data)
+	if err := inner.UnmarshalJSON(data); err != nil {
+		return merr.WrapErrDataIntegrity(err, "invalid blocked bloom filter data")
+	}
+	// blobloom's UnmarshalJSON reports nil for malformed blocks and leaves an
+	// empty filter behind; Has/TestLocations then index an empty block slice
+	// and panic. Reject the payload so callers can fall back to
+	// AlwaysTrueBloomFilter, as storage.PrimaryKeyStats/FieldStats intend.
+	if inner.K() < 2 || inner.NumBits() == 0 {
+		return merr.WrapErrDataIntegrityMsg("invalid blocked bloom filter data: inconsistent filter state")
+	}
 	b.inner = inner
 	b.k = inner.K()
 
