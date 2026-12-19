@@ -4,6 +4,7 @@ package qvresource
 
 import (
 	"context"
+	"path/filepath"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -18,8 +19,13 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestQueryViewPhysicalSegmentLoader_LoadBorrowsCollectionAndWrapsSegment(t *testing.T) {
@@ -93,6 +99,87 @@ func TestRealQVSegmentLoader_NewSegmentUsesCollection(t *testing.T) {
 	require.ErrorIs(t, err, assert.AnError)
 	assert.Same(t, localCollection, usedCollection)
 	assert.Zero(t, collections.getCount)
+}
+
+func TestRealQVSegmentLoaderKeepsManifestStatsOutOfLoadInfo(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	require.NoError(t, params.Save(params.CommonCfg.BloomFilterEnabled.Key, "true"))
+	t.Cleanup(func() { params.Reset(params.CommonCfg.BloomFilterEnabled.Key) })
+	dir := t.TempDir()
+	config := &indexpb.StorageConfig{StorageType: "local", RootPath: dir}
+	entries := packed.TextIndexStatEntries(map[int64]*datapb.TextIndexStats{
+		101: {FieldID: 101, MemorySize: 300, LogSize: 400, Files: []string{filepath.Join(dir, "text.v3")}},
+	}, 3)
+	entries = append(entries, packed.FieldBinlogStatEntry("bloom_filter", 100, &datapb.FieldBinlog{
+		Binlogs: []*datapb.Binlog{{LogPath: filepath.Join(dir, "_stats", "bloom_filter.100", "1"), MemorySize: 700}},
+	}))
+	pointer, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(dir, packed.ManifestEarliest), config,
+		&packed.ManifestUpdates{Stats: entries})
+	require.NoError(t, err)
+	manifest, err := packed.OpenLoadManifest(t.Context(), pointer, config)
+	require.NoError(t, err)
+	defer manifest.Close()
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "body", DataType: schemapb.DataType_VarChar},
+	}}
+	collection := segments.NewCollectionWithoutSegcoreForTest(1, schema).WithLoadScope(nil, []int64{100, 101})
+	runtime := &queryViewCollectionRuntimeGuard{collection: collection, collectionID: 1, schema: schema}
+	input := &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 7, StorageVersion: storage.StorageV3, ManifestPath: pointer}
+	patch := mockey.Mock(segments.NewSegment).To(func(_ context.Context, _ *segments.Collection, _ segments.SegmentManager, _ segments.SegmentType, _ int64, info *querypb.SegmentLoadInfo) (segments.Segment, error) {
+		require.Same(t, input, info)
+		require.Empty(t, info.GetTextStatsLogs())
+		require.Empty(t, info.GetStatslogs())
+		return nil, assert.AnError
+	}).Build()
+	defer patch.UnPatch()
+	loader := realQVSegmentLoader{}
+	_, err = loader.NewSegment(packed.WithLoadManifest(t.Context(), manifest), runtime, input)
+	require.ErrorIs(t, err, assert.AnError)
+	require.Equal(t, 1, patch.Times())
+	require.Empty(t, input.GetTextStatsLogs())
+	require.Empty(t, input.GetStatslogs())
+}
+
+func TestRealQVSegmentLoaderFinalizeFailureKeepsCollection(t *testing.T) {
+	collection := segments.NewCollectionWithoutSegcoreForTest(1, &schemapb.CollectionSchema{})
+	local := &qvLocalSegment{segment: &segments.LocalSegment{}, collection: collection}
+	ctx := t.Context()
+	patch := mockey.Mock(segments.FinalizeLoad).To(func(actualCtx context.Context, segment segments.Segment) error {
+		require.Same(t, ctx, actualCtx)
+		require.Same(t, local.segment, segment)
+		return merr.ErrServiceResourceInsufficient
+	}).Build()
+	defer patch.UnPatch()
+	require.ErrorIs(t, (realQVSegmentLoader{}).FinalizeLoad(ctx, local), merr.ErrServiceResourceInsufficient)
+	require.Same(t, collection, local.Collection(), "failed finalization must not detach the preparing collection")
+}
+
+func TestPhysicalLoadFinalizationFailureReleasesBeforeAdmission(t *testing.T) {
+	segment := &fakeQVSegment{id: 10}
+	released := 0
+	loader := &fakeQVLoader{
+		segment: segment,
+		admission: callbackLoadReservation{release: func() {
+			released++
+			require.Equal(t, 1, segment.releaseCount)
+		}},
+	}
+	patch := mockey.Mock((*fakeQVLoader).FinalizeLoad).To(func(l *fakeQVLoader, ctx context.Context, loaded qvLoadedSegment) error {
+		require.NoError(t, ctx.Err())
+		require.True(t, l.loadCalled && l.deltaCalled && l.pkCalled)
+		return merr.ErrServiceResourceInsufficient
+	}).Build()
+	defer patch.UnPatch()
+	pin := mockey.Mock((*fakeQVLoader).PinInitialReadState).Return(nil, nil).Build()
+	defer pin.UnPatch()
+	loaded, read, err := newQueryViewPhysicalSegmentLoader(nil, loader).LoadBase(t.Context(), &querypb.SegmentLoadInfo{SegmentID: 10}, fakeQVCollectionRuntime{})
+	require.ErrorIs(t, err, merr.ErrServiceResourceInsufficient)
+	require.Nil(t, loaded)
+	require.Nil(t, read)
+	require.Zero(t, pin.Times(), "a failed base must not produce its initial read state")
+	require.Equal(t, 1, released)
 }
 
 func TestQueryViewPhysicalSegmentLoaderLoadsPKCandidateWithSegmentData(t *testing.T) {
