@@ -444,8 +444,9 @@ PrepareFileTargetAsync(const FileEntryTarget* target,
                       error.message());
         }
     }
-    staging.Prepare(io::GetPriorityFromLoadPriority(priority));
-    co_return;
+    co_await folly::coro::co_withCancellation(
+        cancellation_token,
+        staging.PrepareAsync(io::GetPriorityFromLoadPriority(priority)));
 }
 
 folly::coro::Task<void>
@@ -482,7 +483,7 @@ FinishFileTargetsAsync(
     for (const auto& target : targets) {
         AssertInfo(target != nullptr && target->Prepared(),
                    "Materialized file target is not prepared");
-        target->Finish();
+        co_await target->FinishAsync();
     }
     co_return;
 }

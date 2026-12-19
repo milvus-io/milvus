@@ -369,6 +369,13 @@ class PositionedFileWriter {
         std::optional<FileWriter::WriteMode> mode = std::nullopt,
         std::optional<LoadOrder> order = std::nullopt);
 
+    static folly::coro::Task<std::unique_ptr<PositionedFileWriter>>
+    OpenAsync(std::string filename,
+              size_t file_size,
+              io::Priority priority,
+              std::optional<FileWriter::WriteMode> mode = std::nullopt,
+              std::optional<LoadOrder> order = std::nullopt);
+
     ~PositionedFileWriter();
 
     PositionedFileWriter(const PositionedFileWriter&) = delete;
@@ -412,8 +419,35 @@ class PositionedFileWriter {
     size_t
     Finish();
 
+    folly::coro::Task<void>
+    FinishAsync();
+
+    // Only for a complete chunk plan that wrote every byte through file_size.
+    // Returns a read-only shared mapping owned by the caller.
+    folly::coro::Task<char*>
+    FinishAndMapAsync(bool populate);
+
  private:
     friend class PositionedFileWriterTestAccessor;
+
+    struct DeferredOpen {};
+    PositionedFileWriter(DeferredOpen,
+                         std::string filename,
+                         size_t file_size,
+                         io::Priority priority,
+                         std::optional<FileWriter::WriteMode> mode,
+                         std::optional<LoadOrder> order);
+
+    LoadOrder
+    ResolveOrder(const folly::Executor* executor) const;
+    int
+    OpenFlags() const;
+    void
+    SetDescriptor(int result);
+    void
+    BeginFinish(bool fully_written);
+    folly::coro::Task<void>
+    CloseAsync();
 
     // Shared range/lifecycle validation for both synchronous and async writes.
     void

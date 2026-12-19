@@ -19,8 +19,13 @@
 #include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <fcntl.h>
 #include <limits>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
+
+#include "folly/coro/WithCancellation.h"
 
 #ifdef __linux__
 #include <liburing.h>
@@ -105,6 +110,43 @@ AsyncFileIO::UsingIoUring() const noexcept {
 #else
     return false;
 #endif
+}
+
+folly::coro::Task<int>
+AsyncFileIO::Open(const char* path, int flags, LoadOrder order) {
+    constexpr auto mode = S_IRUSR | S_IWUSR;
+#ifdef __linux__
+    if (ring_) {
+        io_uring_sqe sqe{};
+        io_uring_prep_openat(&sqe, AT_FDCWD, path, flags, mode);
+        co_return co_await ring_->Submit(sqe, {}, order);
+    }
+#endif
+    if ((co_await folly::coro::co_current_cancellation_token)
+            .isCancellationRequested()) {
+        co_return -ECANCELED;
+    }
+    const int fd = ::open(path, flags, mode);
+    co_return fd < 0 ? -errno : fd;
+}
+
+folly::coro::Task<int>
+AsyncFileIO::Close(int& fd, LoadOrder order) {
+#ifdef __linux__
+    if (ring_) {
+        io_uring_sqe sqe{};
+        io_uring_prep_close(&sqe, fd);
+        bool completed = false;
+        const int result = co_await folly::coro::co_withCancellation(
+            folly::CancellationToken{},
+            ring_->Submit(sqe, {}, order, &completed));
+        // A rejected request still needs the writer's destructor to close it.
+        if (completed)
+            fd = -1;
+        co_return result;
+    }
+#endif
+    co_return ::close(std::exchange(fd, -1)) == 0 ? 0 : -errno;
 }
 
 folly::coro::Task<int>

@@ -59,6 +59,15 @@ class AsyncFileIO {
     bool
     UsingIoUring() const noexcept;
 
+    // Lifecycle calls already run on the local-file executor. The pool
+    // backend executes them inline. Results are syscall values or -errno.
+    folly::coro::Task<int>
+    Open(const char* path, int flags, LoadOrder order);
+
+    // Never cancellable. Invalidates fd once close has run, even on error.
+    folly::coro::Task<int>
+    Close(int& fd, LoadOrder order);
+
     // Performs one write, returning bytes written or negative errno. Waits for
     // submitted I/O even after cancellation. Borrows fd/data until completion.
     // Pre-submission cancellation throws FollyCancel or OperationCancelled;

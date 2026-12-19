@@ -68,6 +68,8 @@ struct IndexFileTarget {
     // Opens the writer once; validates the size before touching the file.
     void
     Prepare(io::Priority priority);
+    folly::coro::Task<void>
+    PrepareAsync(io::Priority priority);
     bool
     Prepared() const noexcept {
         return writer_ != nullptr || finished_;
@@ -84,6 +86,8 @@ struct IndexFileTarget {
     // Closes the writer, retaining ownership for failure cleanup.
     void
     Finish();
+    folly::coro::Task<void>
+    FinishAsync();
     // Called after index finalization; preserves only retained targets.
     void
     Commit();

@@ -33,6 +33,10 @@ namespace milvus::storage {
 // Acquires an executor only for this phase; callers check cancellation before
 // submitting new work. The disabled pool uses the selected async executor.
 folly::coro::Task<void>
+RunLocalFileIOAsync(folly::coro::Task<void> operation,
+                    proto::common::LoadPriority priority);
+
+folly::coro::Task<void>
 RunLocalFileIOAsync(std::function<void()> operation,
                     proto::common::LoadPriority priority);
 

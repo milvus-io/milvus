@@ -54,6 +54,7 @@
 #include "storage/IndexEntryEncryptedLocalWriter.h"
 #include "storage/IndexEntryReader.h"
 #include "storage/AsyncIndexEntryReader.h"
+#include "storage/AsyncFileIO.h"
 #include "index/IndexLoadPlan.h"
 #include "storage/IndexEntryFormat.h"
 #include "storage/LoadScheduling.h"
@@ -1277,6 +1278,11 @@ TEST_F(AsyncIndexEntryReaderTest, ReadEntriesAcceptsDisjointAndEmptyTargets) {
 
 TEST_F(AsyncIndexEntryReaderTest,
        FileSliceHoldsAdmissionUntilQueuedWriteCompletes) {
+    // This test stalls pwrite by occupying the only local-file worker.
+    const auto old_backend = AsyncFileIO::GetBackend();
+    AsyncFileIO::SetBackend(AsyncFileIO::Backend::Pool);
+    auto restore_backend =
+        folly::makeGuard([&] { AsyncFileIO::SetBackend(old_backend); });
     const auto data = GeneratePattern(kStreamSliceAlignment);
     milvus::test::ScopedLoadTransientBudget budget_guard(
         2 * data.size() + 2 * FileWriter::ALIGNMENT_MASK);

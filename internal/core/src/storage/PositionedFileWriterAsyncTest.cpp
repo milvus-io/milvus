@@ -128,6 +128,79 @@ class PositionedFileWriterAsyncTest : public testing::Test {
     std::filesystem::path dir_;
 };
 
+TEST_F(PositionedFileWriterAsyncTest, ChunkMapsOriginalFileAfterRename) {
+    for (auto backend :
+         {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
+        AsyncFileIO::SetBackend(backend);
+        auto target = blockingWait(MmapChunkTarget::CreateAsync(
+            Path(),
+            false,
+            4097,
+            io::Priority::HIGH,
+            MmapChunkWritebackMode::FdatasyncOnFinish,
+            {}));
+        std::filesystem::rename(Path(), Path("original"));
+        std::ofstream(Path()) << "replacement";
+        target->write("abc", 3);
+        auto* data = blockingWait(target->releaseAsync());
+        ASSERT_EQ(std::filesystem::file_size(Path("original")), 4097);
+        EXPECT_EQ(std::string(data, 3), "abc");
+        EXPECT_EQ(data[4096], 0);
+        EXPECT_EQ(Read(), "replacement");
+        target->TransferOwnership();
+        EXPECT_EQ(munmap(data, 4097), 0);
+    }
+}
+
+TEST_F(PositionedFileWriterAsyncTest, CancelledOpenPreservesExistingFile) {
+    for (auto backend :
+         {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
+        AsyncFileIO::SetBackend(backend);
+        std::ofstream(Path()) << "original";
+        folly::CancellationSource cancel;
+        cancel.requestCancellation();
+        ExpectCode(
+            [&] {
+                blockingWait(MmapChunkTarget::CreateAsync(
+                    Path(),
+                    false,
+                    4096,
+                    io::Priority::HIGH,
+                    MmapChunkWritebackMode::Disabled,
+                    {cancel.getToken(), {}}));
+            },
+            ErrorCode::FollyCancel);
+        EXPECT_EQ(Read(), "original");
+    }
+}
+
+TEST_F(PositionedFileWriterAsyncTest, DirectChunkStripsAlignedPadding) {
+    for (auto backend :
+         {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
+        AsyncFileIO::SetBackend(backend);
+        std::string data(4097, 'z');
+        auto writer = blockingWait(PositionedFileWriter::OpenAsync(
+            Path(), data.size(), io::Priority::LOW, Mode::DIRECT));
+        blockingWait(writer->WriteAtAsync(0, data.data(), data.size()));
+        auto* mapped = blockingWait(writer->FinishAndMapAsync(false));
+        EXPECT_EQ(Read(), data);
+        EXPECT_EQ(mapped[4096], 'z');
+        EXPECT_EQ(munmap(mapped, data.size()), 0);
+    }
+}
+
+TEST_F(PositionedFileWriterAsyncTest, AsyncIndexPreservesUnwrittenTail) {
+    for (auto backend :
+         {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
+        AsyncFileIO::SetBackend(backend);
+        IndexFileTarget target(Path(), 4097, false, Mode::BUFFERED);
+        blockingWait(target.PrepareAsync(io::Priority::HIGH));
+        blockingWait(target.WriteAtAsync(0, "a", 1));
+        blockingWait(target.FinishAsync());
+        EXPECT_EQ(Read(), "a" + std::string(4096, '\0'));
+    }
+}
+
 TEST_F(PositionedFileWriterAsyncTest, CancelledChunkReleaseRemovesPartialFile) {
     for (auto backend :
          {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
@@ -144,6 +217,26 @@ TEST_F(PositionedFileWriterAsyncTest, CancelledChunkReleaseRemovesPartialFile) {
             target.write_zeros(4096);
             cancel.requestCancellation();
             ExpectCode([&] { target.release(); }, ErrorCode::FollyCancel);
+        }
+        EXPECT_FALSE(std::filesystem::exists(Path()));
+    }
+}
+
+TEST_F(PositionedFileWriterAsyncTest, AsyncReleaseHonorsCallerCancellation) {
+    for (const auto backend :
+         {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
+        AsyncFileIO::SetBackend(backend);
+        {
+            MmapChunkTarget target(Path(), false, 4096, io::Priority::HIGH);
+            target.write_zeros(4096);
+            folly::CancellationSource cancel;
+            cancel.requestCancellation();
+            ExpectCode(
+                [&] {
+                    blockingWait(folly::coro::co_withCancellation(
+                        cancel.getToken(), target.releaseAsync()));
+                },
+                ErrorCode::FollyCancel);
         }
         EXPECT_FALSE(std::filesystem::exists(Path()));
     }
@@ -201,6 +294,62 @@ TEST_F(PositionedFileWriterAsyncTest, ChunkPlanBorrowsEligibleBlocks) {
             });
         blockingWait(plan.WriteAsync(writer));
         EXPECT_EQ(calls, 5);
+    }
+}
+
+TEST_F(PositionedFileWriterAsyncTest, ChunkPlanRefillsOnlyTheCompletedBuffer) {
+    if (!AsyncFileIO::GetInstance(AsyncFileIO::Backend::IoUring)
+             .UsingIoUring()) {
+        GTEST_SKIP() << "io_uring unavailable";
+    }
+    constexpr size_t block = ChunkWritePlan::kBlockBytes;
+    ChunkWritePlan plan;
+    plan.AppendZeros(2 * block);
+    plan.AppendCopy("x", 1);
+    plan.AppendZeros(7);
+    for (size_t slow : {size_t{0}, block}) {
+        PositionedFileWriter writer(
+            Path(), plan.Size(), io::Priority::LOW, Mode::BUFFERED);
+        folly::coro::Baton first_done;
+        folly::coro::Baton last_done;
+        const void* reusable = nullptr;
+        int calls = 0;
+        PositionedFileWriterTestAccessor::SetWriteHook(
+            writer,
+            [&](int, const void* data, size_t size, size_t offset)
+                -> folly::coro::Task<int> {
+                ++calls;
+                const auto* bytes = static_cast<const char*>(data);
+                if (offset == slow) {
+                    co_await last_done;
+                    EXPECT_EQ(bytes[0], 0);
+                } else if (offset < 2 * block) {
+                    reusable = data;
+                    co_await first_done;
+                } else {
+                    EXPECT_EQ(offset, 2 * block);
+                    EXPECT_EQ(size, 8);
+                    EXPECT_EQ(data, reusable);
+                    EXPECT_EQ(bytes[0], 'x');
+                    EXPECT_EQ(bytes[7], 0);
+                }
+                co_return size;
+            });
+        folly::ManualExecutor executor;
+        auto task =
+            folly::coro::co_withExecutor(&executor, plan.WriteAsync(writer))
+                .start();
+        executor.drain();
+        EXPECT_EQ(calls, 2);
+        first_done.post();
+        executor.drain();
+        EXPECT_EQ(calls, 3);
+        EXPECT_FALSE(task.isReady());
+        last_done.post();
+        executor.drain();
+        ASSERT_TRUE(task.isReady());
+        EXPECT_NO_THROW(std::move(task).get());
+        EXPECT_EQ(calls, 3);
     }
 }
 
@@ -429,6 +578,51 @@ HoldNativeSubmit(io_uring* ring) {
     return result;
 }
 }  // namespace
+
+TEST_F(PositionedFileWriterAsyncTest, NativeFileLifecycleDrainsClose) {
+    native_submit_calls = 0;
+    auto backend = AsyncFileIOTestAccessor::NativeBackend([](io_uring* ring) {
+        constexpr int ops[] = {IORING_OP_OPENAT, IORING_OP_CLOSE};
+        const auto& sqe = ring->sq.sqes[ring->sq.sqe_head & ring->sq.ring_mask];
+        const int index = native_submit_calls++;
+        if (index < 2)
+            EXPECT_EQ(sqe.opcode, ops[index]);
+        EXPECT_EQ(sqe.ioprio, 0);
+        return io_uring_submit(ring);
+    });
+    if (!backend->UsingIoUring())
+        GTEST_SKIP() << "io_uring unavailable";
+    int fd = blockingWait(backend->Open(Path().c_str(), O_CREAT | O_RDWR, {}));
+    ASSERT_GE(fd, 0);
+    folly::CancellationSource cancel;
+    cancel.requestCancellation();
+    EXPECT_EQ(blockingWait(folly::coro::co_withCancellation(
+                  cancel.getToken(), backend->Close(fd, {}))),
+              0);
+    EXPECT_EQ(fd, -1);
+    EXPECT_EQ(native_submit_calls, 2);
+}
+
+TEST_F(PositionedFileWriterAsyncTest, FailedCloseCompletionConsumesDescriptor) {
+    auto backend = AsyncFileIOTestAccessor::NativeBackend();
+    if (!backend->UsingIoUring())
+        GTEST_SKIP() << "io_uring unavailable";
+    int fd = std::numeric_limits<int>::max();
+    EXPECT_EQ(blockingWait(backend->Close(fd, {})), -EBADF);
+    EXPECT_EQ(fd, -1);
+}
+
+TEST_F(PositionedFileWriterAsyncTest, RejectedCloseRetainsDescriptor) {
+    auto backend = AsyncFileIOTestAccessor::NativeBackend(RejectNativeSubmit);
+    if (!backend->UsingIoUring())
+        GTEST_SKIP() << "io_uring unavailable";
+    int fd = open(Path().c_str(), O_CREAT | O_RDWR, 0600);
+    ASSERT_GE(fd, 0);
+    const auto original = fd;
+    EXPECT_EQ(blockingWait(backend->Close(fd, {})), -EIO);
+    EXPECT_EQ(fd, original);
+    EXPECT_EQ(close(original), 0);
+}
 
 TEST_F(PositionedFileWriterAsyncTest, EventfdRegistrationDenialUsesPool) {
     if (!AsyncFileIO::GetInstance(AsyncFileIO::Backend::IoUring).UsingIoUring())

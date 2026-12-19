@@ -11,13 +11,11 @@
 
 #include <common/ChunkTarget.h>
 #include "common/FastMem.h"
-#include <fcntl.h>
 #include <sys/mman.h>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
 
-#include "File.h"
 #include "folly/coro/BlockingWait.h"
 #include "folly/coro/WithCancellation.h"
 #include "common/EasyAssert.h"
@@ -41,11 +39,32 @@ ChunkTarget::write_booleans(const uint8_t* bits, size_t offset, size_t count) {
     }
 }
 
+folly::coro::Task<std::shared_ptr<MmapChunkTarget>>
+MmapChunkTarget::CreateAsync(std::string file_path,
+                             bool populate,
+                             size_t cap,
+                             storage::io::Priority io_prio,
+                             MmapChunkWritebackMode writeback_mode,
+                             ChunkWriteContext context) {
+    auto target = std::shared_ptr<MmapChunkTarget>(new MmapChunkTarget(
+        std::move(file_path), populate, cap, std::move(context.token)));
+    const auto token = folly::cancellation_token_merge(
+        target->token_, co_await folly::coro::co_current_cancellation_token);
+    target->file_writer_ = co_await folly::coro::co_withCancellation(
+        token,
+        storage::PositionedFileWriter::OpenAsync(
+            target->file_path_, cap, io_prio, std::nullopt, context.order));
+    if (writeback_mode == MmapChunkWritebackMode::FdatasyncOnFinish) {
+        target->file_writer_->SetFdatasyncOnFinish();
+    }
+    co_return target;
+}
+
 MmapChunkTarget::~MmapChunkTarget() {
     if (mapped_data_ != nullptr) {
         munmap(mapped_data_, cap_);
     }
-    if (owns_file_ && !file_path_.empty()) {
+    if (file_writer_ && !file_path_.empty()) {
         unlink(file_path_.c_str());
     }
 }
@@ -83,17 +102,6 @@ MmapChunkTarget::CheckWrite(size_t size) const {
     AssertInfo(plan_.has_value(), "Cannot write a released chunk target");
     AssertInfo(plan_->Size() <= cap_ && size <= cap_ - plan_->Size(),
                "Chunk write exceeds target capacity");
-}
-
-void
-MmapChunkTarget::flush() {
-    CheckWrite(0);
-    plan_->AppendZeros(cap_ - plan_->Size());
-    folly::coro::blockingWait(folly::coro::co_withCancellation(
-        token_, plan_->WriteAsync(*file_writer_)));
-    file_writer_->Finish();
-    // Release serialization scratch before populating the resulting mmap.
-    plan_.reset();
 }
 
 void
@@ -137,28 +145,29 @@ MmapChunkTarget::write_booleans(const uint8_t* bits,
 
 char*
 MmapChunkTarget::release() {
-    flush();
+    return folly::coro::blockingWait(releaseAsync());
+}
 
-    auto file = File::Open(file_path_, O_RDWR);
-    auto mmap_flag = MAP_SHARED;
-    if (populate_) {
-        mmap_flag |= MAP_POPULATE;
-    }
-    auto m = mmap(nullptr, cap_, PROT_READ, mmap_flag, file.Descriptor(), 0);
-    if (m == MAP_FAILED) {
-        ThrowInfo(ErrorCode::MmapError,
-                  "failed to map: {}, map_size={}",
-                  strerror(errno),
-                  cap_);
-    }
-    mapped_data_ = static_cast<char*>(m);
-    return mapped_data_;
+folly::coro::Task<char*>
+MmapChunkTarget::releaseAsync() {
+    CheckWrite(0);
+    plan_->AppendZeros(cap_ - plan_->Size());
+    const auto token = folly::cancellation_token_merge(
+        token_, co_await folly::coro::co_current_cancellation_token);
+    co_await folly::coro::co_withCancellation(token,
+                                              plan_->WriteAsync(*file_writer_));
+    // Release serialization scratch before populating the resulting mmap.
+    plan_.reset();
+
+    mapped_data_ = co_await folly::coro::co_withCancellation(
+        token, file_writer_->FinishAndMapAsync(populate_));
+    co_return mapped_data_;
 }
 
 void
 MmapChunkTarget::TransferOwnership() noexcept {
     mapped_data_ = nullptr;
-    owns_file_ = false;
+    file_writer_.reset();
 }
 
 size_t

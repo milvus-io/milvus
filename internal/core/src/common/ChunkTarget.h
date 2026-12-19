@@ -68,6 +68,13 @@ class ChunkTarget {
     virtual char*
     release() = 0;
 
+    // Same ownership contract as release(). Keep the target and borrowed
+    // sources alive until completion, including cancellation.
+    [[nodiscard]] virtual folly::coro::Task<char*>
+    releaseAsync() {
+        co_return release();
+    }
+
     /**
      * @brief get the current position of the target
      * @return the current position
@@ -95,16 +102,21 @@ class MmapChunkTarget : public ChunkTarget {
                              MmapChunkWritebackMode writeback_mode =
                                  MmapChunkWritebackMode::Disabled,
                              const ChunkWriteContext& context = {})
-        : token_(context.token),
-          file_path_(std::move(file_path)),
-          cap_(cap),
-          populate_(populate) {
+        : MmapChunkTarget(std::move(file_path), populate, cap, context.token) {
         file_writer_ = std::make_unique<storage::PositionedFileWriter>(
             file_path_, cap_, io_prio, std::nullopt, context.order);
         if (writeback_mode == MmapChunkWritebackMode::FdatasyncOnFinish) {
             file_writer_->SetFdatasyncOnFinish();
         }
     }
+
+    static folly::coro::Task<std::shared_ptr<MmapChunkTarget>>
+    CreateAsync(std::string file_path,
+                bool populate,
+                size_t cap,
+                storage::io::Priority io_prio,
+                MmapChunkWritebackMode writeback_mode,
+                ChunkWriteContext context);
 
     ~MmapChunkTarget() override;
 
@@ -123,6 +135,9 @@ class MmapChunkTarget : public ChunkTarget {
     char*
     release() override;
 
+    [[nodiscard]] folly::coro::Task<char*>
+    releaseAsync() override;
+
     // Disarm fallback cleanup after ChunkMmapGuard owns the mapping and path.
     void
     TransferOwnership() noexcept;
@@ -133,15 +148,22 @@ class MmapChunkTarget : public ChunkTarget {
  private:
     friend class ArrayChunkWriter;
 
+    MmapChunkTarget(std::string file_path,
+                    bool populate,
+                    size_t cap,
+                    folly::CancellationToken token)
+        : token_(std::move(token)),
+          file_path_(std::move(file_path)),
+          cap_(cap),
+          populate_(populate) {
+    }
+
     // Borrows the prepared ARRAY writer, retained by keep_alive().
     void
     write_array_payload(const ArrayChunkWriter& writer, size_t size);
 
     void
     CheckWrite(size_t size) const;
-
-    void
-    flush();
 
     std::unique_ptr<storage::PositionedFileWriter> file_writer_{nullptr};
     folly::CancellationToken token_;
@@ -150,7 +172,6 @@ class MmapChunkTarget : public ChunkTarget {
     size_t cap_{0};
     bool populate_{false};
     char* mapped_data_{nullptr};
-    bool owns_file_{true};
 };
 
 class MemChunkTarget : public ChunkTarget {
