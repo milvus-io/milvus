@@ -17,7 +17,8 @@ func init() {
 		// The AVX2 cosine hook accumulated squared norms in float32, which
 		// underflows to 0 for vectors with norm below ~1e-19 and returned
 		// NaN instead of staying scale-invariant (milvus-io/milvus#53903).
-		// Delegate to the float64-accumulating pure implementation.
+		// Delegate to the float64-accumulating pure implementation, which
+		// also preserves the zero-norm guard (return 0, not NaN).
 		CosineImpl = CosineImplPure
 	}
 }
