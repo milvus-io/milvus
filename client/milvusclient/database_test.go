@@ -106,6 +106,36 @@ func (s *DatabaseSuite) TestUseDatabase() {
 
 		s.Equal(dbName, s.client.currentDB)
 	})
+
+	// A failed UseDatabase must not leave the in-process currentDB pointing at
+	// the target database: usingDatabase mutates state before connectInternal
+	// issues the Connect RPC, and any Connect failure (unknown database,
+	// permission denied, transient error) would otherwise leave subsequent
+	// requests silently routed to a database the client never connected to.
+	// The previous database must be restored on failure.
+	s.Run("connect_failure_rolls_back_current_db", func() {
+		dbName := fmt.Sprintf("dt_%s", s.randString(6))
+		prevDB := s.client.getCurrentDB()
+
+		// Drop the Maybe() Connect expectation installed by SetupTest — a
+		// matching Maybe expectation registered earlier would be picked
+		// first, masking the failure scenario. resetMock restores the
+		// default Connect expectation for the remaining subtests.
+		defer s.resetMock()
+		s.mock.ExpectedCalls = nil
+		s.mock.Calls = nil
+		s.mock.EXPECT().Connect(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cr *milvuspb.ConnectRequest) (*milvuspb.ConnectResponse, error) {
+			return &milvuspb.ConnectResponse{
+				Status: merr.Status(merr.WrapErrServiceInternal("mocked connect failure")),
+			}, nil
+		}).Once()
+
+		err := s.client.UseDatabase(ctx, NewUseDatabaseOption(dbName))
+		s.Require().Error(err)
+
+		s.Equal(prevDB, s.client.getCurrentDB())
+		s.NotEqual(dbName, s.client.getCurrentDB())
+	})
 }
 
 func (s *DatabaseSuite) TestDescribeDatabase() {
