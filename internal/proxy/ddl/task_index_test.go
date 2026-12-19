@@ -2751,6 +2751,19 @@ func TestCreateIndexTask_PrimaryKeyIndex(t *testing.T) {
 		assert.ErrorIs(t, cit.PreExecute(context.Background()), merr.ErrParameterInvalid)
 	})
 
+	t.Run("vector field rejected even with cloud auto index enabled", func(t *testing.T) {
+		params.Save(params.AutoIndexConfig.Enable.Key, "true")
+		defer params.Reset(params.AutoIndexConfig.Enable.Key)
+		vecField := &schemapb.FieldSchema{
+			FieldID:    101,
+			Name:       "vec",
+			DataType:   schemapb.DataType_FloatVector,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}},
+		}
+		cit := newPrimaryKeyIndexTask(t, vecField)
+		assert.ErrorIs(t, cit.PreExecute(context.Background()), merr.ErrParameterInvalid)
+	})
+
 	t.Run("autoID primary key", func(t *testing.T) {
 		cit := newPrimaryKeyIndexTask(t, &schemapb.FieldSchema{FieldID: 100, Name: "pk", IsPrimaryKey: true, AutoID: true, DataType: schemapb.DataType_Int64})
 		assert.ErrorIs(t, cit.PreExecute(context.Background()), merr.ErrParameterInvalid)

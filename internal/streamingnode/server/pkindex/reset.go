@@ -43,25 +43,35 @@ import (
 // adds it to the LastAcked heap of the pchannel.
 func (idx *Index) Reset(ctx context.Context, tt uint64) (dirtied bool, err error) {
 	idx.sstStore.mu.Lock()
-	defer idx.sstStore.mu.Unlock()
 	if tt <= idx.LastCommittedTimeTick() || tt < idx.enableTimeTick {
+		idx.sstStore.mu.Unlock()
 		return false, nil
 	}
 	if err := idx.closedOr(nil); err != nil {
+		idx.sstStore.mu.Unlock()
 		return false, err
 	}
 	if err := idx.eng.Reset(ctx); err != nil {
+		idx.sstStore.mu.Unlock()
 		return false, err
 	}
 	idx.resetTT.Store(tt)
 	idx.sstStore.resetEpoch++
+	oldInstalled := idx.sstStore.installedPaths
 	idx.sstStore.installedPaths = nil
 	idx.recoveredMu.Lock()
 	idx.recovered = nil
 	idx.recoveredMu.Unlock()
-	idx.pending.Store(nil)
+	oldPending := idx.pending.Swap(nil)
+	dirtied = idx.markDirty()
+	idx.sstStore.mu.Unlock()
+
+	idx.sstStore.removeLinks(ctx, oldInstalled)
+	if oldPending != nil {
+		idx.sstStore.removeLinks(ctx, oldPending.local)
+	}
 	idx.logger.Info(ctx, "primary key index reset at a truncate", mlog.Uint64("resetTimeTick", tt))
-	return idx.markDirty(), nil
+	return dirtied, nil
 }
 
 // resetEpoch returns the current reset epoch of idx.
