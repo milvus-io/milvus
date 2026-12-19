@@ -105,6 +105,9 @@ func ExecuteFunctionsForSegment(
 	if err != nil {
 		return "", merr.Wrap(err, "open output writer")
 	}
+	// Release native writer resources if streaming fails before Close.
+	// Destroy is idempotent and safe when Close also runs defer pw.Destroy().
+	defer writer.Destroy()
 	writer.AsNewColumnGroups()
 
 	bm25Acc := newBM25Accumulators(schema)
@@ -336,6 +339,9 @@ func streamBatches(
 ) (int64, error) {
 	var totalRows int64
 	for {
+		if err := ensureContext(ctx); err != nil {
+			return totalRows, err
+		}
 		rec, err := reader.Next()
 		if err == io.EOF {
 			break
