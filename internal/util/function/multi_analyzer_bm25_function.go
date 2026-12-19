@@ -185,6 +185,10 @@ func (v *MultiAnalyzerBM25FunctionRunner) run(text []string, analyzerName []stri
 }
 
 func (v *MultiAnalyzerBM25FunctionRunner) BatchRun(inputs ...any) ([]any, error) {
+	return v.batchRunBM25(getWriteAnalyzerPool(), inputs...)
+}
+
+func (v *MultiAnalyzerBM25FunctionRunner) batchRunBM25(pool *conc.Pool[struct{}], inputs ...any) ([]any, error) {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 
@@ -210,36 +214,12 @@ func (v *MultiAnalyzerBM25FunctionRunner) BatchRun(inputs ...any) ([]any, error)
 		return nil, merr.WrapErrParameterInvalidMsg("BM25 function with multi analyzer input text and analyzer name must have same length")
 	}
 
-	rowNum := len(text)
-	embedData := make([]map[uint32]float32, rowNum)
-	wg := sync.WaitGroup{}
-	concurrency := getAnalyzerRunnerConcurrency()
-
-	errCh := make(chan error, concurrency)
-	for i, j := 0, 0; i < concurrency && j < rowNum; i++ {
-		start := j
-		end := start + rowNum/concurrency
-		if i < rowNum%concurrency {
-			end += 1
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			err := v.run(text[start:end], analyzer[start:end], embedData[start:end])
-			if err != nil {
-				errCh <- err
-				return
-			}
-		}()
-		j = end
-	}
-
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		if err != nil {
-			return nil, err
-		}
+	embedData := make([]map[uint32]float32, len(text))
+	err := runAnalyzerTasks(pool, len(text), func(start, end int) error {
+		return v.run(text[start:end], analyzer[start:end], embedData[start:end])
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	return []any{buildSparseFloatArray(embedData)}, nil
@@ -311,26 +291,10 @@ func (v *MultiAnalyzerBM25FunctionRunner) BatchAnalyze(withDetail bool, withHash
 		return nil, merr.WrapErrParameterInvalidMsg("multi analyzer input text and analyzer name must have same length")
 	}
 
-	rowNum := len(text)
-	result := make([][]*milvuspb.AnalyzerToken, rowNum)
-	pool := getOrCreateAnalyzerPool()
-	futures := make([]*conc.Future[struct{}], 0)
-	concurrency := getAnalyzerRunnerConcurrency()
-
-	for i, j := 0, 0; i < concurrency && j < rowNum; i++ {
-		start := j
-		end := start + rowNum/concurrency
-		if i < rowNum%concurrency {
-			end += 1
-		}
-		future := pool.Submit(func() (struct{}, error) {
-			return struct{}{}, v.analyze(text[start:end], analyzer[start:end], result[start:end], withDetail, withHash)
-		})
-		futures = append(futures, future)
-		j = end
-	}
-
-	err := conc.AwaitAll(futures...)
+	result := make([][]*milvuspb.AnalyzerToken, len(text))
+	err := runAnalyzerTasks(getAnalyzerPool(), len(text), func(start, end int) error {
+		return v.analyze(text[start:end], analyzer[start:end], result[start:end], withDetail, withHash)
+	})
 	if err != nil {
 		return nil, err
 	}
