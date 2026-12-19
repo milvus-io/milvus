@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -353,15 +354,46 @@ func percentileWriter(out *schemapb.FieldData, rows int) func(int, int64) {
 	}
 }
 
-func (m *percentileFinalizer) FinalizeBatch(ctx context.Context, r *FinalAggregationResult, keyCount, rows int, rescanPercentile AggregateRescan) ([]*schemapb.FieldData, error) {
-	keys, err := groupKeys(r.fieldDatas[:keyCount], rows)
-	if err != nil {
-		return nil, err
+// Each distinct sort percentile needs one value per group. Other percentiles
+// need one value per returned row. Check both phases before any candidate scan.
+func checkPercentileCells(groups, sortKeys, pageRows, projections int) error {
+	limit := paramtable.Get().CommonCfg.PercentileMaxCells.GetAsInt64()
+	if (groups > 0 && int64(sortKeys) > limit/int64(groups)) ||
+		(pageRows > 0 && int64(projections) > (limit-int64(groups)*int64(sortKeys))/int64(pageRows)) {
+		return merr.WrapErrServiceQuotaExceededMsg("percentile calculation exceeds common.percentile.maxCells (%d)", limit)
 	}
-	fields := append([]*schemapb.FieldData(nil), r.fieldDatas...)
+	return nil
+}
+
+// A nil request finalizes every percentile. Otherwise keep the result slots
+// stable so deferred projections can be filled after selecting the page.
+func (m *percentileFinalizer) FinalizeBatch(ctx context.Context, r *FinalAggregationResult, keyCount, rows int, rescanPercentile AggregateRescan, requested []int) ([]*schemapb.FieldData, error) {
+	fields := make([]*schemapb.FieldData, len(r.fieldDatas)+len(m.percentiles))
+	copy(fields, r.fieldDatas)
+	values := fields[len(r.fieldDatas):]
+	if requested == nil {
+		requested = make([]int, len(m.percentiles))
+		for i := range requested {
+			requested[i] = i
+		}
+	}
 	writers := make([]func(int, int64), len(m.percentiles))
-	bySlot := make(map[int][]int)
-	for i, p := range m.percentiles {
+	type rowTargets struct {
+		n     int64
+		ranks []rankTarget
+		scan  *planpb.PercentileTarget
+	}
+	type fieldTargets struct {
+		approximate   []int
+		exact         []int
+		rows          []rowTargets
+		candidateSlot int
+	}
+	// Ranks on the same field share one summary. Only exact percentiles need
+	// to retain rank targets for a potential candidate scan.
+	bySlot := make(map[int]*fieldTargets)
+	for _, i := range requested {
+		p := m.percentiles[i]
 		fd, err := genEmptyFieldDataByType(p.outputType())
 		if err != nil {
 			return nil, err
@@ -369,24 +401,31 @@ func (m *percentileFinalizer) FinalizeBatch(ctx context.Context, r *FinalAggrega
 		fd.FieldName = p.originalName
 		writers[i] = percentileWriter(fd, rows)
 		typeutil.SetFieldDataValidData(fd, make([]bool, rows))
-		fields = append(fields, fd)
+		values[i] = fd
 		slot := m.percentileSlots[i]
-		bySlot[slot] = append(bySlot[slot], i)
+		if bySlot[slot] == nil {
+			bySlot[slot] = &fieldTargets{}
+		}
+		f := bySlot[slot]
+		if p.approximate {
+			f.approximate = append(f.approximate, i)
+		} else {
+			f.exact = append(f.exact, i)
+		}
 	}
-	type rowTargets struct {
-		n     int64
-		ranks []rankTarget
-		scan  *planpb.PercentileTarget
-	}
-	type fieldTargets struct {
-		projections   []int
-		rows          []rowTargets
-		candidateSlot int
-	}
-	var planned []fieldTargets
+	var err error
+	var keys []string
 	var scans []*planpb.Aggregate
-	for slot, projections := range bySlot {
-		f := fieldTargets{projections: projections, rows: make([]rowTargets, rows)}
+	for slot, f := range bySlot {
+		if len(f.exact) > 0 {
+			f.rows = make([]rowTargets, rows)
+			if keys == nil {
+				keys, err = groupKeys(r.fieldDatas[:keyCount], rows)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
 		scan := &planpb.PercentileScan{}
 		column, ok := r.stateInputs[slot].(percentileColumn)
 		if !ok || len(column) != rows {
@@ -400,10 +439,23 @@ func (m *percentileFinalizer) FinalizeBatch(ctx context.Context, r *FinalAggrega
 			if err != nil {
 				return nil, err
 			}
+			for _, pi := range f.approximate {
+				p := m.percentiles[pi]
+				value, err := b.target(p).value(p, b.n, nil, nil)
+				if err != nil {
+					return nil, err
+				}
+				writers[pi](row, value)
+				typeutil.GetFieldDataValidData(values[pi])[row] = b.n > 0
+			}
+			if len(f.exact) == 0 {
+				continue
+			}
 			target := &f.rows[row]
 			target.n = b.n
-			for _, pi := range projections {
-				target.ranks = append(target.ranks, b.target(m.percentiles[pi]))
+			target.ranks = make([]rankTarget, len(f.exact))
+			for i, pi := range f.exact {
+				target.ranks[i] = b.target(m.percentiles[pi])
 			}
 			target.scan = scanTarget(keys[row], target.ranks)
 			if target.scan != nil {
@@ -411,13 +463,12 @@ func (m *percentileFinalizer) FinalizeBatch(ctx context.Context, r *FinalAggrega
 			}
 		}
 		if len(scan.Targets) > 0 {
-			a := m.percentiles[projections[0]].ToPB()
+			a := m.percentiles[f.exact[0]].ToPB()
 			a.Percentile = scan
 			a.MergeRule = independentMerge(planpb.AggregateMergeRule_PERCENTILE, uint32(len(scans)))
 			f.candidateSlot = len(scans)
 			scans = append(scans, a)
 		}
-		planned = append(planned, f)
 	}
 	var candidates *FinalAggregationResult
 	indices := map[string]int{}
@@ -441,7 +492,7 @@ func (m *percentileFinalizer) FinalizeBatch(ctx context.Context, r *FinalAggrega
 			indices[k] = i
 		}
 	}
-	for _, f := range planned {
+	for _, f := range bySlot {
 		for row, t := range f.rows {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -463,14 +514,14 @@ func (m *percentileFinalizer) FinalizeBatch(ctx context.Context, r *FinalAggrega
 				}
 			}
 			for i, rank := range t.ranks {
-				pi := f.projections[i]
+				pi := f.exact[i]
 				p := m.percentiles[pi]
 				value, err := rank.value(p, t.n, t.scan, edges)
 				if err != nil {
 					return nil, err
 				}
 				writers[pi](row, value)
-				typeutil.GetFieldDataValidData(fields[len(r.fieldDatas)+pi])[row] = t.n > 0
+				typeutil.GetFieldDataValidData(values[pi])[row] = t.n > 0
 			}
 		}
 	}

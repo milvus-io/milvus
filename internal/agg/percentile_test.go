@@ -411,6 +411,41 @@ func TestPercentileTouchingIntervalsRetainEndpointCounts(t *testing.T) {
 	require.Empty(t, edges[1].values)
 }
 
+func TestPercentileCellLimit(t *testing.T) {
+	limit := &paramtable.Get().CommonCfg.PercentileMaxCells
+	old := limit.GetValue()
+	t.Cleanup(func() { require.NoError(t, paramtable.Get().Save(limit.Key, old)) })
+	require.NoError(t, paramtable.Get().Save(limit.Key, "1000000"))
+
+	require.NoError(t, checkPercentileCells(100_000, 10, 0, 0))
+	require.NoError(t, checkPercentileCells(100_000, 1, 1, 999))
+	require.ErrorIs(t, checkPercentileCells(100_000, 10, 1, 1), merr.ErrServiceQuotaExceeded)
+	require.ErrorIs(t, checkPercentileCells(100_000, 1_000, 1, 0), merr.ErrServiceQuotaExceeded)
+	require.ErrorIs(t, checkPercentileCells(math.MaxInt, math.MaxInt, 0, 0), merr.ErrServiceQuotaExceeded)
+
+	// Two different functions share one physical scan. Each still consumes
+	// a cell per returned group when sorting only by a group key.
+	functions := percentileFunctions(t)
+	m, err := NewAggregationFieldMap([]string{functions[0].OriginalName(), functions[1].OriginalName()}, []string{"category"}, functions)
+	require.NoError(t, err)
+	reducer := NewGroupAggReducer([]int64{1}, mustPhysical(functions), -1, makeTestSchema())
+	final, err := reducer.ReduceForFinal(t.Context(), []*PartialAggregationResult{
+		percentileResult([]string{"a", "b"}, []int64{1}, []int64{2}),
+	})
+	require.NoError(t, err)
+	require.NoError(t, paramtable.Get().Save(limit.Key, "2"))
+	_, err = m.FinalizeBatch(t.Context(), final, nil)
+	require.ErrorIs(t, err, merr.ErrServiceQuotaExceeded)
+	selected, err := final.SelectRows([]int{1})
+	require.NoError(t, err)
+	cols, err := m.FinalizeBatch(t.Context(), selected, nil)
+	require.NoError(t, err)
+	page, err := m.Finalize(cols)
+	require.NoError(t, err)
+	require.Equal(t, []float64{2}, page[0].GetScalars().GetDoubleData().GetData())
+	require.Equal(t, []int64{2}, page[1].GetScalars().GetLongData().GetData())
+}
+
 func TestPercentileReducerGroupLimitAndCancellation(t *testing.T) {
 	plans := mustPhysical(percentileFunctions(t))
 	reducer := NewGroupAggReducer(nil, plans, -1, makeTestSchema())

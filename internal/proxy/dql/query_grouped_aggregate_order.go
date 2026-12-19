@@ -1,0 +1,143 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package dql
+
+import (
+	"context"
+	"slices"
+	"strings"
+
+	"go.opentelemetry.io/otel/trace"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/agg"
+	"github.com/milvus-io/milvus/internal/util/queryutil"
+	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+)
+
+// groupedAggregateOrder addresses finalized result columns by position. AVG and
+// variance depend on several physical state columns, and different aggregates
+// can consume the same input field.
+type groupedAggregateOrder struct {
+	fields    []string // visible projection followed by hidden sort and tie-break keys
+	visible   int
+	order     []*orderby.OrderByField
+	positions []int
+}
+
+// HasAggregateOrderBy lets REST defer the default projection to the query
+// planner. Group keys are bare field names. Only aggregates take arguments,
+// which the planner parses and validates before execution.
+func HasAggregateOrderBy(order string) bool {
+	return strings.Contains(order, "(")
+}
+
+// Include sort expressions in the projection so they go through the same
+// validation and state planning as visible aggregates, including percentiles.
+func planGroupedAggregateOrder(specs, output, groups []string, groupIDs []int64, schema *schemaInfo) (*groupedAggregateOrder, error) {
+	if len(specs) == 0 {
+		return nil, nil
+	}
+	groupNames := typeutil.NewSet(groups...)
+	var metrics []string
+	for _, spec := range specs {
+		name, _, _ := strings.Cut(spec, ":")
+		name = strings.TrimSpace(name)
+		if HasAggregateOrderBy(name) {
+			if len(groups) == 0 {
+				return nil, merr.WrapErrParameterInvalidMsg("ORDER BY on aggregate expression '%s' requires GROUP BY", name)
+			}
+			metrics = append(metrics, name)
+		} else if len(groups) > 0 && !groupNames.Contain(name) {
+			return nil, merr.WrapErrParameterInvalidMsg("ORDER BY field '%s' is not valid: ORDER BY can only reference GROUP BY columns or aggregate results", name)
+		}
+	}
+	if len(metrics) == 0 {
+		return nil, nil
+	}
+	order, err := orderby.ParseOrderByFields(specs, schema.CollectionSchema, metrics...)
+	if err != nil {
+		return nil, err
+	}
+	order, err = orderby.AppendGroupByTieBreakers(order, groupIDs, schema.CollectionSchema)
+	if err != nil {
+		return nil, err
+	}
+	if len(output) == 0 {
+		output = groups
+	}
+	plan := &groupedAggregateOrder{fields: slices.Clone(output), visible: len(output), order: order}
+	for _, key := range order {
+		plan.fields = append(plan.fields, key.FieldName)
+	}
+	return plan, nil
+}
+
+// Repeated comparisons cannot break a tie. Keep the first occurrence of
+// each logical output, even when several aggregates share physical states.
+func (o *groupedAggregateOrder) bind(m *agg.AggregationFieldMap) {
+	seen := typeutil.NewSet[int]()
+	keys := o.order[:0]
+	for i, pos := range m.OrderPositions {
+		if !seen.Contain(pos) {
+			keys = append(keys, o.order[i])
+			o.positions = append(o.positions, pos)
+			seen.Insert(pos)
+		}
+	}
+	o.order = keys
+}
+
+func (o *groupedAggregateOrder) pipeline(schema *schemapb.CollectionSchema, groupIDs []int64, aggregates []*planpb.Aggregate,
+	outputMap *agg.AggregationFieldMap, limit, offset int64, rescan agg.AggregateRescan,
+) (*QueryPipeline, error) {
+	if err := outputMap.ValidateLayout(len(groupIDs), aggregates); err != nil {
+		return nil, err
+	}
+	b := queryutil.NewPipelineBuilder("proxy-query-aggregate-order")
+	b.Add(queryutil.OpReduceByGroups, in(), out(), queryutil.NewLambdaOperator(queryutil.OpReduceByGroups,
+		func(ctx context.Context, _ trace.Span, inputs ...any) ([]any, error) {
+			reducer := agg.NewGroupAggReducer(groupIDs, aggregates, -1, schema)
+			partials, err := reducer.DecodeInternalResults(inputs[0].([]*internalpb.RetrieveResults))
+			if err != nil {
+				return nil, err
+			}
+			reduced, err := reducer.ReduceForFinal(ctx, partials)
+			if err != nil {
+				return nil, err
+			}
+			fields, err := outputMap.FinalizeOrdered(ctx, reduced, o.positions, limit, offset, rescan, o.selectRows)
+			if err != nil {
+				return nil, err
+			}
+			return []any{&internalpb.RetrieveResults{FieldsData: fields}}, nil
+		}))
+	return &QueryPipeline{pipeline: b.Build(), schema: schema}, nil
+}
+
+func (o *groupedAggregateOrder) selectRows(keys []*schemapb.FieldData, topK int64) ([]int, error) {
+	positions := make([]int, len(keys))
+	for i, key := range keys {
+		o.order[i].DataType = key.GetType()
+		positions[i] = i
+	}
+	return queryutil.SelectTopKRowIndices(&internalpb.RetrieveResults{FieldsData: keys}, o.order, positions, topK)
+}

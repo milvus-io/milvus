@@ -261,6 +261,26 @@ func TestCommonConfigCollectionLevelMetricsMode(t *testing.T) {
 	assert.Equal(t, metrics.CollectionLevelMetricsModeAggregate, aggregateConfig.CollectionLevelMetricsMode.GetValue())
 }
 
+func TestCommonConfigPercentileMaxCells(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	var cfg commonConfig
+	cfg.init(base)
+	limit := &cfg.PercentileMaxCells
+	field, ok := reflect.TypeOf(&cfg).Elem().FieldByName("PercentileMaxCells")
+	require.True(t, ok)
+	require.Equal(t, "true", field.Tag.Get("refreshable"))
+	require.Equal(t, "common.percentile.maxCells", limit.Key)
+	require.EqualValues(t, 1_000_000, limit.GetAsInt64())
+	for _, invalid := range []string{"0", "-1", "invalid", "9223372036854775808"} {
+		require.NoError(t, base.Save(limit.Key, "42"))
+		require.EqualValues(t, 42, limit.GetAsInt64())
+		require.NoError(t, base.Save(limit.Key, invalid))
+		require.EqualValues(t, 1_000_000, limit.GetAsInt64(), invalid)
+	}
+	require.EqualValues(t, 100_000, cfg.GroupByMaxGroups.GetAsInt64())
+}
+
 func TestProxyQueryViewStreamingConfig(t *testing.T) {
 	base := NewBaseTable(SkipRemote(true), SkipEnv(true))
 	t.Cleanup(base.mgr.Close)

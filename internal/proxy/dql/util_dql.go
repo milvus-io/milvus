@@ -19,7 +19,6 @@ package dql
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -169,6 +168,7 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 	userDynamicFields := make([]string, 0)
 	useAllDyncamicFields := false
 	aggregates := make([]agg.LogicalAggregate, 0)
+	seenAggregates := make(map[[2]string]bool)
 	for _, field := range schema.Fields {
 		if field.IsPrimaryKey {
 			primaryFieldName = field.Name
@@ -205,6 +205,10 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 			}
 			useAllDyncamicFields = true
 		} else {
+			// A visible column can also appear in ORDER BY.
+			if userOutputFieldsMap[outputFieldName] {
+				continue
+			}
 			percentile, err := planparserv2.ParsePercentileExpression(outputFieldName)
 			if err != nil {
 				return nil, nil, nil, nil, false, err
@@ -214,14 +218,7 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 				if !ok {
 					return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("percentile field %s does not exist", percentile.Field)
 				}
-				direct := false
-				for _, schemaField := range schema.Fields {
-					if schemaField.GetFieldID() == field.GetFieldID() {
-						direct = true
-						break
-					}
-				}
-				if !direct {
+				if !lo.Contains(schema.Fields, field) {
 					return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("percentile requires a direct schema field")
 				}
 				function, err := agg.NewPercentileAggregate(percentile.Name, field.GetFieldID(), outputFieldName, field.GetDataType(), percentile.Percentile)
@@ -234,33 +231,28 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 				continue
 			}
 			if isAgg, aggregateName, aggFieldName := agg.MatchAggregationExpression(outputFieldName); isAgg {
-				if userOutputFieldsMap[outputFieldName] {
-					// A repeated expression reuses the aggregates planned for its first occurrence.
+				// Keep each output spelling, but plan one set of states per
+				// normalized function and case-sensitive field name.
+				userOutputFieldsMap[outputFieldName] = true
+				key := [2]string{aggregateName, aggFieldName}
+				if seenAggregates[key] {
 					continue
 				}
-				if aggField, ok := allFieldNameMap[aggFieldName]; ok {
-					aggFunc, aggErr := agg.NewAggregate(aggregateName, aggField.GetFieldID(), outputFieldName, aggField.GetDataType())
-					if aggErr != nil {
-						return nil, nil, nil, nil, false, aggErr
-					}
-					aggregates = append(aggregates, aggFunc)
-				} else if aggFieldName == "*" {
-					// only count(*) is allowed
+				seenAggregates[key] = true
+				field := allFieldNameMap[aggFieldName]
+				if aggFieldName == "*" {
 					if aggregateName != "count" {
 						return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("%s(*) is not supported, only count(*) is allowed", aggregateName)
 					}
-					if err := agg.ValidateAggFieldType(aggregateName, schemapb.DataType_None); err != nil {
-						return nil, nil, nil, nil, false, err
-					}
-					aggFunc, aggErr := agg.NewAggregate(aggregateName, 0, outputFieldName, schemapb.DataType_None)
-					if aggErr != nil {
-						return nil, nil, nil, nil, false, aggErr
-					}
-					aggregates = append(aggregates, aggFunc)
-				} else {
+					field = &schemapb.FieldSchema{}
+				} else if field == nil {
 					return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("target field %s for aggregation:%s does not exist", aggFieldName, aggregateName)
 				}
-				userOutputFieldsMap[outputFieldName] = true
+				function, err := agg.NewAggregate(aggregateName, field.GetFieldID(), outputFieldName, field.GetDataType())
+				if err != nil {
+					return nil, nil, nil, nil, false, err
+				}
+				aggregates = append(aggregates, function)
 				continue
 			}
 
@@ -483,9 +475,18 @@ func reconstructStructFieldDataForQuery(results *milvuspb.QueryResults, schema *
 	)
 	// QueryScan and PostProcess exports have no schema ID. Struct reconstruction
 	// may already include them, and aggregates can also have a zero field ID.
+	var seen typeutil.Set[string]
 	for _, field := range fieldsData {
-		if field.GetFieldId() == 0 && !slices.Contains(outputFields, field.GetFieldName()) {
-			outputFields = append(outputFields, field.GetFieldName())
+		if field.GetFieldId() != 0 {
+			continue
+		}
+		if seen == nil {
+			seen = typeutil.NewSet(outputFields...)
+		}
+		name := field.GetFieldName()
+		if !seen.Contain(name) {
+			outputFields = append(outputFields, name)
+			seen.Insert(name)
 		}
 	}
 	results.FieldsData = fieldsData
@@ -493,103 +494,66 @@ func reconstructStructFieldDataForQuery(results *milvuspb.QueryResults, schema *
 }
 
 func extractFieldsFromResults(results []*schemapb.FieldData, timezone string, fieldList []string) error {
-	targetLocation, err := time.LoadLocation(timezone)
-	if err != nil {
-		mlog.Error(context.TODO(), "invalid timezone", mlog.String("timezone", timezone), mlog.Err(err))
-		return merr.WrapErrParameterInvalidMsg("got invalid timezone: %s", timezone)
-	}
-
-	for _, fieldData := range results {
-		if fieldData.GetType() != schemapb.DataType_Timestamptz {
-			continue
-		}
-
-		scalarField := fieldData.GetScalars()
-		if scalarField == nil || scalarField.GetTimestamptzData() == nil {
-			if longData := scalarField.GetLongData(); longData != nil && len(longData.GetData()) > 0 {
-				mlog.Warn(context.TODO(), "field data is not Timestamptz data, but found LongData instead", mlog.String("fieldName", fieldData.GetFieldName()))
-				return merr.WrapErrParameterInvalidMsg("field data for '%s' is not Timestamptz data", fieldData.GetFieldName())
-			}
-			continue
-		}
-
-		utcTimestamps := scalarField.GetTimestamptzData().GetData()
-		extractedResults := make([]*schemapb.ScalarField, 0, len(fieldList))
-
-		for _, ts := range utcTimestamps {
-			t := time.UnixMicro(ts).UTC()
-			localTime := t.In(targetLocation)
-
-			values, err := extractFields(localTime, fieldList)
-			if err != nil {
-				return err
-			}
-			valuesScalarField := &schemapb.ScalarField_LongData{
-				LongData: &schemapb.LongArray{
-					Data: values,
-				},
-			}
-			extractedResults = append(extractedResults, &schemapb.ScalarField{
-				Data: valuesScalarField,
-			})
-		}
-
-		fieldData.GetScalars().Data = &schemapb.ScalarField_ArrayData{
-			ArrayData: &schemapb.ArrayArray{
-				Data:        extractedResults,
-				ElementType: schemapb.DataType_Int64,
-			},
-		}
-		fieldData.Type = schemapb.DataType_Array
-	}
-	return nil
+	return formatTimestamptzResults(results, timezone, fieldList, true)
 }
 
 func timestamptzUTC2IsoStr(results []*schemapb.FieldData, colTimezone string) error {
-	location, err := time.LoadLocation(colTimezone)
+	return formatTimestamptzResults(results, colTimezone, nil, false)
+}
+
+func formatTimestamptzResults(results []*schemapb.FieldData, timezone string, fields []string, extract bool) error {
+	location, err := time.LoadLocation(timezone)
 	if err != nil {
-		mlog.Error(context.TODO(), "invalid timezone", mlog.String("timezone", colTimezone), mlog.Err(err))
-		return merr.WrapErrParameterInvalidMsg("got invalid default timezone: %s", colTimezone)
+		mlog.Error(context.TODO(), "invalid timezone", mlog.String("timezone", timezone), mlog.Err(err))
+		if extract {
+			return merr.WrapErrParameterInvalidMsg("got invalid timezone: %s", timezone)
+		}
+		return merr.WrapErrParameterInvalidMsg("got invalid default timezone: %s", timezone)
 	}
 
-	for _, fieldData := range results {
-		if fieldData.GetType() != schemapb.DataType_Timestamptz {
+	// Aliases share the source array. Different aggregates on one field
+	// can have the same field ID but different values.
+	formatted := make(map[*schemapb.TimestamptzArray]*schemapb.FieldData)
+	for _, field := range results {
+		if field.GetType() != schemapb.DataType_Timestamptz {
 			continue
 		}
-
-		scalarField := fieldData.GetScalars()
-
-		// Guard against nil scalars or missing timestamp data
-		if scalarField == nil || scalarField.GetTimestamptzData() == nil {
-			if longData := scalarField.GetLongData(); longData != nil && len(longData.GetData()) > 0 {
-				mlog.Warn(context.TODO(), "field data is not Timestamptz data", mlog.String("fieldName", fieldData.GetFieldName()))
-				return merr.WrapErrParameterInvalidMsg("field data for '%s' is not Timestamptz data", fieldData.GetFieldName())
+		scalar := field.GetScalars()
+		timestamps := scalar.GetTimestamptzData()
+		if timestamps == nil {
+			if len(scalar.GetLongData().GetData()) > 0 {
+				mlog.Warn(context.TODO(), "field data is not Timestamptz data, but found LongData instead", mlog.String("fieldName", field.GetFieldName()))
+				return merr.WrapErrParameterInvalidMsg("field data for '%s' is not Timestamptz data", field.GetFieldName())
 			}
-			// Handle the case of an empty field (e.g., all nulls), skip if no data to process.
+			continue
+		}
+		if cached := formatted[timestamps]; cached != nil {
+			scalar.Data = cached.GetScalars().GetData()
+			field.Type = cached.Type
 			continue
 		}
 
-		utcTimestamps := scalarField.GetTimestamptzData().GetData()
-		isoStrings := make([]string, len(utcTimestamps))
-
-		// CORE CHANGE: Use the optimized formatting function
-		for i, ts := range utcTimestamps {
-			// 1. Convert Unix Microsecond (UTC) to a time.Time object (still in UTC).
-			t := time.UnixMicro(ts).UTC()
-
-			// 2. Adjust the time object to the target location.
-			localTime := t.In(location)
-
-			// 3. Format using the optimized logic (max 6 digits, no trailing zeros)
-			isoStrings[i] = timestamptz.FormatTimeMicroWithoutTrailingZeros(localTime)
+		if extract {
+			rows := make([]*schemapb.ScalarField, len(timestamps.Data))
+			for i, ts := range timestamps.Data {
+				values, err := extractFields(time.UnixMicro(ts).In(location), fields)
+				if err != nil {
+					return err
+				}
+				rows[i] = &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: values}}}
+			}
+			scalar.Data = &schemapb.ScalarField_ArrayData{
+				ArrayData: &schemapb.ArrayArray{Data: rows, ElementType: schemapb.DataType_Int64},
+			}
+			field.Type = schemapb.DataType_Array
+		} else {
+			values := make([]string, len(timestamps.Data))
+			for i, ts := range timestamps.Data {
+				values[i] = timestamptz.FormatTimeMicroWithoutTrailingZeros(time.UnixMicro(ts).In(location))
+			}
+			scalar.Data = &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: values}}
 		}
-
-		// Replace the TimestamptzData with the new StringData in place.
-		fieldData.GetScalars().Data = &schemapb.ScalarField_StringData{
-			StringData: &schemapb.StringArray{
-				Data: isoStrings,
-			},
-		}
+		formatted[timestamps] = field
 	}
 	return nil
 }
