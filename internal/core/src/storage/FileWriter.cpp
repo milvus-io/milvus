@@ -146,57 +146,13 @@ RoundUpToAlignment(size_t size) {
     return (size + FileWriter::ALIGNMENT_MASK) & ~FileWriter::ALIGNMENT_MASK;
 }
 
-// Owns a direct-I/O bounce buffer only when the caller's bytes need padding
-// or alignment. The owning value lives through the synchronous/async write.
-struct PreparedWrite {
-    const void* data;
-    size_t size;
-    std::unique_ptr<void, decltype(&free)> buffer{nullptr, free};
-};
-
-PreparedWrite
-PrepareDirectWrite(size_t file_offset,
-                   const void* data,
-                   size_t size,
-                   size_t file_size) {
-    AssertInfo((file_offset & FileWriter::ALIGNMENT_MASK) == 0,
-               "Direct positioned write offset must be {}-byte aligned, got {}",
-               FileWriter::ALIGNMENT_BYTES,
-               file_offset);
-
-    const auto end_offset = file_offset + size;
-    const bool is_tail = end_offset == file_size;
-    const bool aligned_size = (size & FileWriter::ALIGNMENT_MASK) == 0;
-    AssertInfo(aligned_size || is_tail,
-               "Direct positioned write size must be {}-byte aligned unless "
-               "it is the file tail: offset {}, size {}, file size {}",
-               FileWriter::ALIGNMENT_BYTES,
-               file_offset,
-               size,
-               file_size);
-
-    const auto write_size = aligned_size ? size : RoundUpToAlignment(size);
-    const bool aligned_data =
-        (reinterpret_cast<uintptr_t>(data) & FileWriter::ALIGNMENT_MASK) == 0;
-    AssertInfo(
-        write_size <= static_cast<size_t>(std::numeric_limits<off_t>::max()) -
-                          file_offset,
-        "Aligned positioned write exceeds off_t range");
-    if (aligned_data && write_size == size) {
-        return {data, size, {nullptr, free}};
-    }
-    std::unique_ptr<void, decltype(&free)> buffer(
-        aligned_alloc(FileWriter::ALIGNMENT_BYTES, write_size), free);
-    if (!buffer) {
-        ThrowInfo(ErrorCode::MemAllocateFailed,
-                  "Failed to allocate aligned write buffer of size {}",
-                  write_size);
-    }
-    memcpy(buffer.get(), data, size);
-    if (write_size > size) {
-        memset(static_cast<char*>(buffer.get()) + size, 0, write_size - size);
-    }
-    return {buffer.get(), write_size, std::move(buffer)};
+int
+SyncData(int fd) {
+#ifdef __APPLE__
+    return fsync(fd);
+#else
+    return fdatasync(fd);
+#endif
 }
 
 }  // namespace
@@ -409,15 +365,8 @@ void
 FileWriter::SyncFileData() {
     int ret;
     do {
-        if (sync_file_data_hook_for_test_) {
-            ret = sync_file_data_hook_for_test_();
-        } else {
-#ifdef __APPLE__
-            ret = fsync(fd_);
-#else
-            ret = fdatasync(fd_);
-#endif
-        }
+        ret = sync_file_data_hook_for_test_ ? sync_file_data_hook_for_test_()
+                                            : SyncData(fd_);
     } while (ret == -1 && errno == EINTR);
     if (ret != 0) {
         auto saved_errno = errno;
@@ -636,10 +585,10 @@ PositionedFileWriter::PositionedFileWriter(
     std::optional<LoadOrder> order)
     : filename_(std::move(filename)),
       file_size_(file_size),
-      mode_(mode.value_or(priority == io::Priority::HIGH
-                              ? FileWriter::WriteMode::BUFFERED
-                              : FileWriter::GetMode())),
-      use_direct_io_(mode_ == FileWriter::WriteMode::DIRECT),
+      use_direct_io_(mode ? *mode == FileWriter::WriteMode::DIRECT
+                          : priority != io::Priority::HIGH &&
+                                FileWriter::GetMode() ==
+                                    FileWriter::WriteMode::DIRECT),
       async_backend_(AsyncFileIO::GetBackend()),
       order_(order),
       priority_(priority),
@@ -707,14 +656,22 @@ PositionedFileWriter::Cleanup() noexcept {
     }
 }
 
-void
-PositionedFileWriter::ValidateWrite(size_t file_offset,
-                                    const void* data,
-                                    size_t size) const {
+// Owns a direct-I/O bounce buffer only when the caller's bytes need padding
+// or alignment. The owning value lives through the synchronous/async write.
+struct PositionedFileWriter::PreparedWrite {
+    const void* data;
+    size_t size;
+    std::unique_ptr<void, decltype(&free)> buffer{nullptr, free};
+};
+
+PositionedFileWriter::PreparedWrite
+PositionedFileWriter::PrepareWrite(size_t file_offset,
+                                   const void* data,
+                                   size_t size) const {
     AssertInfo(!finished_, "Cannot write after Finish() has been called");
     AssertInfo(fd_ != -1, "File is not open: {}", filename_);
     if (size == 0) {
-        return;
+        return {data, 0};
     }
     AssertInfo(
         data != nullptr, "Cannot write null data to file: {}", filename_);
@@ -724,6 +681,42 @@ PositionedFileWriter::ValidateWrite(size_t file_offset,
         file_offset,
         size,
         file_size_);
+    if (CanWriteWithoutCopy(file_offset, data, size)) {
+        return {data, size};
+    }
+
+    AssertInfo((file_offset & FileWriter::ALIGNMENT_MASK) == 0,
+               "Direct positioned write offset must be {}-byte aligned, got {}",
+               FileWriter::ALIGNMENT_BYTES,
+               file_offset);
+
+    const bool is_tail = file_offset + size == file_size_;
+    const bool aligned_size = (size & FileWriter::ALIGNMENT_MASK) == 0;
+    AssertInfo(aligned_size || is_tail,
+               "Direct positioned write size must be {}-byte aligned unless "
+               "it is the file tail: offset {}, size {}, file size {}",
+               FileWriter::ALIGNMENT_BYTES,
+               file_offset,
+               size,
+               file_size_);
+
+    const auto write_size = RoundUpToAlignment(size);
+    AssertInfo(
+        write_size <= static_cast<size_t>(std::numeric_limits<off_t>::max()) -
+                          file_offset,
+        "Aligned positioned write exceeds off_t range");
+    std::unique_ptr<void, decltype(&free)> buffer(
+        aligned_alloc(FileWriter::ALIGNMENT_BYTES, write_size), free);
+    if (!buffer) {
+        ThrowInfo(ErrorCode::MemAllocateFailed,
+                  "Failed to allocate aligned write buffer of size {}",
+                  write_size);
+    }
+    memcpy(buffer.get(), data, size);
+    if (write_size > size) {
+        memset(static_cast<char*>(buffer.get()) + size, 0, write_size - size);
+    }
+    return {buffer.get(), write_size, std::move(buffer)};
 }
 
 void
@@ -731,12 +724,7 @@ PositionedFileWriter::WriteAt(size_t file_offset,
                               const void* data,
                               size_t size,
                               const folly::CancellationToken& token) {
-    ValidateWrite(file_offset, data, size);
-    if (size == 0)
-        return;
-    const auto write =
-        use_direct_io_ ? PrepareDirectWrite(file_offset, data, size, file_size_)
-                       : PreparedWrite{data, size};
+    const auto write = PrepareWrite(file_offset, data, size);
     PositionedWriteWithRateLimit(
         fd_,
         filename_,
@@ -765,66 +753,60 @@ PositionedFileWriter::WriteAtAsync(size_t file_offset,
         if (token.isCancellationRequested()) {
             report_cancelled();
         }
-        ValidateWrite(file_offset, data, size);
-        if (size == 0) {
-            co_return;
-        }
-        const auto write =
-            use_direct_io_
-                ? PrepareDirectWrite(file_offset, data, size, file_size_)
-                : PreparedWrite{data, size};
+        const auto write = PrepareWrite(file_offset, data, size);
         const size_t alignment =
             use_direct_io_ ? FileWriter::ALIGNMENT_BYTES : 1;
         auto* current = static_cast<const char*>(write.data);
         auto remaining = write.size;
         io::WriteRateLimiter::WaitState wait_state;
+        size_t allowed = 0;
         while (remaining != 0) {
-            auto allowed = co_await rate_limiter_.AcquireAsync(
-                remaining, wait_state, alignment, priority_, token);
-            while (allowed != 0) {
-                if (token.isCancellationRequested()) {
-                    report_cancelled();
-                }
-                // CQE results are signed ints; bounded aligned chunks also
-                // avoid the kernel's per-write length truncation.
-                const auto bytes =
-                    std::min(allowed, FileWriter::MAX_BUFFER_SIZE);
-                auto operation =
-                    write_hook_for_test_
-                        ? write_hook_for_test_(fd_, current, bytes, file_offset)
-                        : AsyncFileIO::GetInstance(async_backend_)
-                              .Write(fd_,
-                                     current,
-                                     bytes,
-                                     file_offset,
-                                     priority_,
-                                     token,
-                                     order_);
-                const auto result = co_await folly::coro::co_withCancellation(
-                    folly::CancellationToken{}, std::move(operation));
-                // The actual request has drained before any cancellation escapes.
-                if (result == -EINTR) {
-                    continue;
-                }
-                if (result == -ECANCELED && token.isCancellationRequested()) {
-                    report_cancelled();
-                }
-                if (result <= 0 || static_cast<size_t>(result) > bytes) {
-                    const auto error = result < 0 ? -result : EIO;
-                    ThrowInfo(ErrorCode::FileWriteFailed,
-                              "Failed to write to file: {}, error: {}",
-                              filename_,
-                              strerror(error));
-                }
-                // Preserve a real I/O failure even when cancellation races it.
-                if (token.isCancellationRequested()) {
-                    report_cancelled();
-                }
-                current += result;
-                file_offset += result;
-                remaining -= result;
-                allowed -= result;
+            // Short writes and EINTR consume only the bytes actually written.
+            if (allowed == 0) {
+                allowed = co_await rate_limiter_.AcquireAsync(
+                    remaining, wait_state, alignment, priority_, token);
             }
+            if (token.isCancellationRequested()) {
+                report_cancelled();
+            }
+            // CQE results are signed ints; bounded aligned chunks also
+            // avoid the kernel's per-write length truncation.
+            const auto bytes = std::min(allowed, FileWriter::MAX_BUFFER_SIZE);
+            auto operation =
+                write_hook_for_test_
+                    ? write_hook_for_test_(fd_, current, bytes, file_offset)
+                    : AsyncFileIO::GetInstance(async_backend_)
+                          .Write(fd_,
+                                 current,
+                                 bytes,
+                                 file_offset,
+                                 priority_,
+                                 token,
+                                 order_);
+            const auto result = co_await folly::coro::co_withCancellation(
+                folly::CancellationToken{}, std::move(operation));
+            // The actual request has drained before any cancellation escapes.
+            if (result == -EINTR) {
+                continue;
+            }
+            if (result == -ECANCELED && token.isCancellationRequested()) {
+                report_cancelled();
+            }
+            if (result <= 0 || static_cast<size_t>(result) > bytes) {
+                const auto error = result < 0 ? -result : EIO;
+                ThrowInfo(ErrorCode::FileWriteFailed,
+                          "Failed to write to file: {}, error: {}",
+                          filename_,
+                          strerror(error));
+            }
+            // Preserve a real I/O failure even when cancellation races it.
+            if (token.isCancellationRequested()) {
+                report_cancelled();
+            }
+            current += result;
+            file_offset += result;
+            remaining -= result;
+            allowed -= result;
         }
     } catch (const folly::OperationCancelled&) {
         report_cancelled();
@@ -864,12 +846,7 @@ PositionedFileWriter::BeginFinish(bool fully_written) {
         return;
     }
     const ScopedWritebackPriority writeback_priority(priority_, true);
-#ifdef __APPLE__
-    const auto result = fsync(fd_);
-#else
-    const auto result = fdatasync(fd_);
-#endif
-    if (result != 0) {
+    if (SyncData(fd_) != 0) {
         const auto error = errno;
         Cleanup();
         ThrowInfo(ErrorCode::FileWriteFailed,

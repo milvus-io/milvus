@@ -138,13 +138,10 @@ Admit(size_t bytes,
       proto::common::LoadPriority priority,
       folly::CancellationToken token) {
     try {
-        co_return co_await cachinglayer::LoadAdmissionController::GetInstance()
-            .AcquireAsync(
-                {bytes, 1},
-                ResolveLoadSchedulingPriority(
-                    co_await folly::coro::co_current_executor, priority),
-                token,
-                GetLoadSequence(co_await folly::coro::co_current_executor));
+        const auto order = GetLoadOrder(
+            co_await folly::coro::co_current_executor, nullptr, priority);
+        co_return co_await cachinglayer::LoadAdmissionController::GetInstance().AcquireAsync(
+            {bytes, 1}, order.priority, token, order.sequence);
     } catch (const folly::OperationCancelled&) {
         ThrowInfo(FollyCancel, "Legacy index admission cancelled");
     }
@@ -636,11 +633,9 @@ StreamLegacyIndexFilesAsync(std::span<const LegacyIndexFile> files,
     if (files.empty()) {
         co_return;
     }
-    auto executor = ResolveLoadExecutor(
-        {},
-        ResolveLoadSchedulingPriority(co_await folly::coro::co_current_executor,
-                                      priority),
-        GetLoadSequence(co_await folly::coro::co_current_executor));
+    const auto order = GetLoadOrder(
+        co_await folly::coro::co_current_executor, nullptr, priority);
+    auto executor = ResolveLoadExecutor({}, order.priority, order.sequence);
     if (files.size() == 1 &&
         (!files.front().info.raw_payload ||
          files.front().info.payload_bytes <= DefaultStreamSliceSize())) {

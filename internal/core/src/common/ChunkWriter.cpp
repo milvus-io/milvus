@@ -895,6 +895,95 @@ make_chunk(const FieldMeta& field_meta,
     }
 }
 
+namespace {
+// The writer borrows Arrow data until serialization. File targets retain it
+// through completion of the positioned writes.
+struct ChunkColumn {
+    std::shared_ptr<ChunkWriterBase> writer;
+    size_t offset;
+    size_t size;
+};
+
+size_t
+AlignedChunkSize(size_t size) {
+    return (size + ChunkTarget::ALIGNED_SIZE - 1) &
+           ~(ChunkTarget::ALIGNED_SIZE - 1);
+}
+
+// Borrows a single stack column or a group until materialization completes.
+// Each column keeps its raw size while the mapping covers the aligned layout.
+struct ChunkLayout {
+    std::span<ChunkColumn> columns;
+    std::span<const arrow::ArrayVector> arrays;
+    size_t capacity;
+    size_t rows;
+    std::span<const FieldId> field_ids{};
+
+    void
+    Serialize(const std::shared_ptr<ChunkTarget>& target) const {
+        for (size_t i = 0; i < columns.size(); ++i) {
+            auto& [writer, offset, size] = columns[i];
+            writer->write_to_target(arrays[i], target);
+            target->keep_alive(std::move(writer));
+            const auto written = target->tell() - offset;
+            if (field_ids.empty()) {
+                AssertInfo(
+                    written == size,
+                    "Chunk serialized size {} does not match planned size {}",
+                    written,
+                    size);
+            } else if (written != size) {
+                ThrowInfo(DataTypeInvalid,
+                          "The written size {} of field {} does not match the "
+                          "expected size {}",
+                          written,
+                          field_ids[i].get(),
+                          size);
+            }
+            // Consecutive columns start on page boundaries. Standalone
+            // targets already zero the unused tail of the mapping.
+            if (!field_ids.empty()) {
+                target->write_zeros(AlignedChunkSize(size) - size);
+            }
+        }
+    }
+
+    ChunkBuffer
+    InMemory(bool populate) const {
+        auto target = std::make_shared<MemChunkTarget>(capacity, populate);
+        Serialize(target);
+        return TakeBuffer(*target, target->release(), "");
+    }
+
+    folly::coro::Task<ChunkBuffer>
+    InFile(bool populate,
+           const std::string& path,
+           proto::common::LoadPriority priority,
+           MmapChunkWritebackMode writeback,
+           const ChunkWriteContext& context) const {
+        auto target = co_await MmapChunkTarget::CreateAsync(
+            path,
+            populate,
+            capacity,
+            storage::io::GetPriorityFromLoadPriority(priority),
+            writeback,
+            context);
+        Serialize(target);
+        auto* data = co_await target->releaseAsync();
+        co_return TakeBuffer(*target, data, path);
+    }
+
+ private:
+    // Keep fallback cleanup armed if allocating the guard fails.
+    ChunkBuffer
+    TakeBuffer(auto& target, char* data, const std::string& path) const {
+        auto guard = std::make_shared<ChunkMmapGuard>(data, capacity, path);
+        target.TransferOwnership();
+        return {data, capacity, rows, std::move(guard)};
+    }
+};
+}  // namespace
+
 ChunkBuffer
 create_chunk_buffer(const FieldMeta& field_meta,
                     const arrow::ArrayVector& array_vec,
@@ -903,52 +992,19 @@ create_chunk_buffer(const FieldMeta& field_meta,
                     proto::common::LoadPriority load_priority,
                     MmapChunkWritebackMode writeback_mode,
                     const ChunkWriteContext& context) {
-    auto cw = create_chunk_writer(field_meta);
-    auto [size, row_nums] = cw->calculate_size(array_vec);
-    size_t aligned_size = (size + ChunkTarget::ALIGNED_SIZE - 1) &
-                          ~(ChunkTarget::ALIGNED_SIZE - 1);
-    std::shared_ptr<ChunkTarget> target;
-    std::shared_ptr<MemChunkTarget> mem_target;
-    std::shared_ptr<MmapChunkTarget> mmap_target;
-    if (file_path.empty()) {
-        mem_target =
-            std::make_shared<MemChunkTarget>(aligned_size, mmap_populate);
-        target = mem_target;
-    } else {
-        auto io_prio = storage::io::GetPriorityFromLoadPriority(load_priority);
-        mmap_target = folly::coro::blockingWait(
-            MmapChunkTarget::CreateAsync(file_path,
-                                         mmap_populate,
-                                         aligned_size,
-                                         io_prio,
-                                         writeback_mode,
-                                         context));
-        target = mmap_target;
-    }
-    target->keep_alive(cw);
-    cw->write_to_target(array_vec, target);
-    AssertInfo(target->tell() == size,
-               "Chunk serialized size {} does not match planned size {}",
-               target->tell(),
-               size);
-    // File plans retain the writer until all borrowed bytes have been written;
-    // release() drops that scratch before populating the mmap.
-    cw.reset();
-    auto data = target->release();
-    std::shared_ptr<ChunkMmapGuard> chunk_mmap_guard = nullptr;
-    if (!file_path.empty()) {
-        chunk_mmap_guard =
-            std::make_shared<ChunkMmapGuard>(data, size, file_path);
-        mmap_target->TransferOwnership();
-    } else {
-        chunk_mmap_guard = std::make_shared<ChunkMmapGuard>(data, size, "");
-        mem_target->TransferOwnership();
-    }
-    ChunkBuffer buffer;
-    buffer.data = data;
+    auto writer = create_chunk_writer(field_meta);
+    const auto [size, rows] = writer->calculate_size(array_vec);
+    ChunkColumn column{std::move(writer), 0, size};
+    const ChunkLayout layout{
+        {&column, 1}, {&array_vec, 1}, AlignedChunkSize(size), rows};
+    auto buffer = file_path.empty()
+                      ? layout.InMemory(mmap_populate)
+                      : folly::coro::blockingWait(layout.InFile(mmap_populate,
+                                                                file_path,
+                                                                load_priority,
+                                                                writeback_mode,
+                                                                context));
     buffer.size = size;
-    buffer.row_nums = row_nums;
-    buffer.guard = std::move(chunk_mmap_guard);
     return buffer;
 }
 
@@ -1008,105 +1064,44 @@ create_group_chunk_async(const std::vector<FieldId>& field_ids,
                          proto::common::LoadPriority load_priority,
                          MmapChunkWritebackMode writeback_mode,
                          ChunkWriteContext context) {
-    std::vector<std::shared_ptr<ChunkWriterBase>> cws;
-    cws.reserve(field_ids.size());
-    size_t total_aligned_size = 0, final_row_nums = 0;
-    for (size_t i = 0; i < field_ids.size(); i++) {
-        const auto& field_meta = field_metas[i];
-        cws.push_back(create_chunk_writer(field_meta));
-    }
-    std::vector<size_t> chunk_sizes;
-    chunk_sizes.reserve(field_ids.size());
-    std::vector<size_t> chunk_offsets;
-    chunk_offsets.reserve(field_ids.size());
-    for (size_t i = 0; i < field_ids.size(); i++) {
-        auto [size, row_nums] = cws[i]->calculate_size(array_vec[i]);
-        // Allocate and place each sub-chunk at an aligned boundary,
-        // but keep the raw (unaligned) size for chunk construction.
-        auto aligned_size = (size + ChunkTarget::ALIGNED_SIZE - 1) &
-                            ~(ChunkTarget::ALIGNED_SIZE - 1);
-        // store raw size for make_chunk()
-        chunk_sizes.push_back(size);
-        chunk_offsets.push_back(total_aligned_size);
-        total_aligned_size += aligned_size;
-        // each column should have the same number of rows
-        if (i == 0) {
-            final_row_nums = row_nums;
-        } else {
-            if (row_nums != final_row_nums) {
-                ThrowInfo(DataTypeInvalid,
-                          "All columns should have the same number of rows");
-            }
-        }
-    }
-    std::shared_ptr<ChunkTarget> target;
-    std::shared_ptr<MemChunkTarget> mem_target;
-    std::shared_ptr<MmapChunkTarget> mmap_target;
-    if (file_path.empty()) {
-        mem_target =
-            std::make_shared<MemChunkTarget>(total_aligned_size, mmap_populate);
-        target = mem_target;
-    } else {
-        mmap_target = co_await MmapChunkTarget::CreateAsync(
-            file_path,
-            mmap_populate,
-            total_aligned_size,
-            storage::io::GetPriorityFromLoadPriority(load_priority),
-            writeback_mode,
-            context);
-        target = mmap_target;
-    }
-    for (size_t i = 0; i < field_ids.size(); i++) {
-        auto start_off = target->tell();
-        target->keep_alive(cws[i]);
-        cws[i]->write_to_target(array_vec[i], target);
-        auto end_off = target->tell();
-        auto written = static_cast<size_t>(end_off - start_off);
-        if (written != chunk_sizes[i]) {
+    std::vector<ChunkColumn> columns;
+    columns.reserve(field_ids.size());
+    size_t total_aligned_size = 0;
+    size_t final_row_nums = 0;
+    for (size_t i = 0; i < field_ids.size(); ++i) {
+        auto writer = create_chunk_writer(field_metas[i]);
+        const auto [size, rows] = writer->calculate_size(array_vec[i]);
+        if (i != 0 && rows != final_row_nums) {
             ThrowInfo(DataTypeInvalid,
-                      "The written size {} of field {} does not match the "
-                      "expected size {}",
-                      written,
-                      field_ids[i].get(),
-                      chunk_sizes[i]);
+                      "All columns should have the same number of rows");
         }
-        auto aligned_size = (written + ChunkTarget::ALIGNED_SIZE - 1) &
-                            ~(ChunkTarget::ALIGNED_SIZE - 1);
-        auto padding_size = aligned_size - written;
-        if (padding_size > 0) {
-            target->write_zeros(padding_size);
-        }
-        // The file target retains this writer through plan execution.
-        cws[i].reset();
+        final_row_nums = rows;
+        columns.push_back({std::move(writer), total_aligned_size, size});
+        total_aligned_size += AlignedChunkSize(size);
     }
-
-    auto data = co_await target->releaseAsync();
-
-    // For mmap mode, create a shared mmap region manager
-    std::shared_ptr<ChunkMmapGuard> chunk_mmap_guard = nullptr;
-    if (!file_path.empty()) {
-        chunk_mmap_guard = std::make_shared<ChunkMmapGuard>(
-            data, total_aligned_size, file_path);
-        mmap_target->TransferOwnership();
+    const ChunkLayout layout{
+        columns, array_vec, total_aligned_size, final_row_nums, field_ids};
+    ChunkBuffer buffer;
+    if (file_path.empty()) {
+        buffer = layout.InMemory(mmap_populate);
     } else {
-        chunk_mmap_guard =
-            std::make_shared<ChunkMmapGuard>(data, total_aligned_size, "");
-        mem_target->TransferOwnership();
+        buffer = co_await layout.InFile(
+            mmap_populate, file_path, load_priority, writeback_mode, context);
     }
-
     std::unordered_map<FieldId, std::shared_ptr<Chunk>> chunks;
+    chunks.reserve(columns.size());
     for (size_t i = 0; i < field_ids.size(); i++) {
         chunks[field_ids[i]] = make_chunk(field_metas[i],
                                           final_row_nums,
-                                          data + chunk_offsets[i],
-                                          chunk_sizes[i],
-                                          chunk_mmap_guard);
+                                          buffer.data + columns[i].offset,
+                                          columns[i].size,
+                                          buffer.guard);
         LOG_DEBUG(
             "created chunk for field {} with chunk offset: {}, chunk "
             "size: {}, file path: {}",
             field_ids[i].get(),
-            chunk_offsets[i],
-            chunk_sizes[i],
+            columns[i].offset,
+            columns[i].size,
             file_path);
     }
     LOG_INFO(
