@@ -353,6 +353,7 @@ func newDeferredReduceOperator(
 				topK = offset + limit
 			}
 			indices, err = queryutil.SelectTopKRowIndices(
+				ctx,
 				&internalpb.RetrieveResults{FieldsData: reduced.GetFieldDatas()},
 				orderByFields,
 				orderPositions,
