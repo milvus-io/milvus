@@ -68,13 +68,6 @@ class ChunkTarget {
     virtual char*
     release() = 0;
 
-    // Same ownership contract as release(). Keep the target and borrowed
-    // sources alive until completion, including cancellation.
-    [[nodiscard]] virtual folly::coro::Task<char*>
-    releaseAsync() {
-        co_return release();
-    }
-
     /**
      * @brief get the current position of the target
      * @return the current position
@@ -136,7 +129,7 @@ class MmapChunkTarget : public ChunkTarget {
     release() override;
 
     [[nodiscard]] folly::coro::Task<char*>
-    releaseAsync() override;
+    releaseAsync();
 
     // Disarm fallback cleanup after ChunkMmapGuard owns the mapping and path.
     void

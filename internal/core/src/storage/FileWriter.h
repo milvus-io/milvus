@@ -449,9 +449,10 @@ class PositionedFileWriter {
     folly::coro::Task<void>
     CloseAsync();
 
-    // Shared range/lifecycle validation for both synchronous and async writes.
-    void
-    ValidateWrite(size_t file_offset, const void* data, size_t size) const;
+    // Validate the range and keep any aligned tail buffer alive through I/O.
+    struct PreparedWrite;
+    PreparedWrite
+    PrepareWrite(size_t file_offset, const void* data, size_t size) const;
 
     // Per-writer completion injection for short-write/cancellation tests.
     std::function<folly::coro::Task<int>(int, const void*, size_t, size_t)>
@@ -463,8 +464,7 @@ class PositionedFileWriter {
     int fd_{-1};
     std::string filename_{""};
     size_t file_size_{0};
-    FileWriter::WriteMode mode_{FileWriter::WriteMode::BUFFERED};
-    bool use_direct_io_{false};
+    const bool use_direct_io_;
     bool finished_{false};
     bool fdatasync_on_finish_{false};
     const AsyncFileIO::Backend async_backend_;

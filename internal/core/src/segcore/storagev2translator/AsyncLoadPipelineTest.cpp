@@ -825,6 +825,22 @@ class AsyncLoadPipelineTest : public ::testing::Test {
     RecordingManualExecutor executor_;
 };
 
+TEST_F(AsyncLoadPipelineTest, ScratchIsChargedOncePerPhysicalReadWindow) {
+    const std::vector<int64_t> sizes{4, 4, 4, 4};
+    auto cell = [&](int64_t id) {
+        return CellSpec{id, 0, id, 1, sizes[id], 2 * sizes[id]};
+    };
+    // Cells 0 and 1 share a window. The gap before cell 3 starts another.
+    const auto [data, overhead] =
+        EstimateCellLoadBytes({3, 1, 0}, sizes, true, 16, 12, cell);
+    EXPECT_EQ(data, 12);
+    EXPECT_EQ(overhead, 24 + 2 * 16);
+    const auto memory =
+        EstimateCellLoadBytes({3, 1, 0}, sizes, true, 0, 12, cell);
+    EXPECT_EQ(memory.first, data);
+    EXPECT_EQ(memory.second, 24);
+}
+
 TEST_F(AsyncLoadPipelineTest, MmapScratchIncludesAllVectorArrayTables) {
     std::unordered_map<FieldId, FieldMeta> fields;
     for (int i = 0; i < 4; ++i) {

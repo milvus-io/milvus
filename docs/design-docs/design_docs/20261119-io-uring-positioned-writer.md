@@ -1,242 +1,88 @@
-# Asynchronous positioned writes with pool and io_uring backends
+# Asynchronous positioned writes for QueryNode loads
 
-## Scope and configuration
+QueryNode loads index slices and materializes file-backed chunks at known
+offsets. A writer can submit independent ranges concurrently while the loader
+retains their source buffers. The two backends share range validation, direct
+I/O alignment, [write rate admission](20261117-async-local-write-admission.md)
+and error handling.
 
-`PositionedFileWriter::WriteAtAsync` supports two backends selected by
-`common.diskWriteBackend`: `pool` (default) and `io_uring`. Both use the same
-asynchronous rate waits described in
-[Async waiting for local writes](20261117-async-local-write-admission.md).
+## Configuration
 
-QueryNode initializes all disk-write settings at startup. Changes to
-`common.diskWriteBackend` and `common.diskWriteLowPriorityIdle` refresh only
-the async write settings, preserving the worker pool and available rate tokens.
-An invalid backend leaves both settings unchanged. If it also prevented a
-full configuration refresh, correcting it retries that refresh under the same lock.
-Each writer captures the backend when opened; configuration changes affect new
-writers. `common.diskWriteMode` independently selects buffered or direct I/O.
-The synchronous FileWriter retains its syscall path. File-backed ChunkTarget
-materialization now records a positioned-write plan as described below.
+| Setting | Effect |
+| --- | --- |
+| `common.diskWriteBackend` | Defaults to `pool`. Select `io_uring` on Linux to submit open, write and close through liburing. Each writer captures the setting at creation. |
+| `common.diskWriteLowPriorityIdle` | Defaults to true. Only a LOW write with effective LOW scheduling priority sets `IOPRIO_CLASS_IDLE`. All other SQEs keep priority zero. Disabling the option also leaves LOW at zero. Changes apply to the next SQE on open files. |
+| `common.diskWriteMode` | Selects buffered or direct writes. An explicit per-file mode takes precedence. Otherwise HIGH uses buffered I/O. |
+| `common.diskWriteNumThreads` | Sets the dedicated local executor size. Zero selects the shared async executor. The ring has its own request limit. |
+| `queryNode.mmap.writeback` | Requests a final data sync for buffered mmap chunks. LOW temporarily uses thread-local IDLE during sync. The guard never spans a coroutine suspension. |
 
-The pool backend runs `pwrite` through `RunLocalFileIOAsync`. When
-`common.diskWriteNumThreads` is zero, it uses the shared async executor; otherwise
-it uses LocalFileIOPool. The setting controls the dedicated pool's worker count.
-Waiting for rate tokens suspends the coroutine.
+Changing the backend or LOW hint preserves the worker pool and rate credits.
+An invalid backend leaves both settings unchanged. If a full refresh failed,
+the next update retries it under the same lock. The device scheduler may
+ignore the hint, and buffered writeback may lose the submitting priority.
 
-## Submission and completion
+## File lifecycle
 
-`AsyncFileIO` returns a descriptor, a byte count, zero or negative errno.
-The native backend submits OPENAT, WRITE and CLOSE through `IoUringExecutor`, which
-owns a liburing ring driven by a `ScopedEventBaseThread`. The ring has 128
-entries. Its EventBase admits up to 64 in-flight requests, freeing slots on
-completion even when the caller's worker is blocked. A loop callback batches
-waiters using the configured URGENT, HIGH and LOW quotas. Within a class
-numbered loads run in sequence order, followed by unnumbered requests.
-Ties keep arrival order. Chunk finalizers capture the order before blocking. Pool writes
-use the local executor's scheduler directly. A nonblocking eventfd registered with io_uring delivers
-completion notifications to an EventHandler. There is no custom blocking
-thread loop or cross-thread queue mutex. CQEs are consumed before coroutine
-frames resume. SQPOLL, IOPOLL and registered files are off.
+1. Prepare the directory on the local executor. Open the file through the
+   selected backend. Cancellation before submission leaves an existing file
+   untouched. A successful open transfers cleanup responsibility to the target.
+2. Write disjoint ranges. Each task owns any direct-I/O alignment buffer and
+   borrows its descriptor and input until completion. Individual submissions
+   are capped at 64 MiB. Short writes advance the offset and buffer. EINTR
+   retries the remaining bytes without another rate charge.
+3. Join all started writes. Index files can contain holes, so truncate them
+   to the declared length. A chunk plan writes every byte and needs truncation
+   only if direct I/O padded its tail. Optional data sync runs on the local
+   worker, which bounds concurrent sync calls by the available worker count.
+4. Map a chunk through its original descriptor before closing. A failed close
+   unmaps the region. The target retains cleanup responsibility until the
+   chunk guard is installed. Close ignores cancellation. A close completion,
+   including an error, consumes the descriptor. If submission failed before
+   acceptance the destructor still owns the descriptor.
 
-The executor copies an already prepared SQE and reserves its user_data for
-completion tracking. Its contract supports independent operations with exactly
-one CQE each, including read, write, fsync and nop; it does not support linked,
-multishot or completion-suppressed requests. Callers retain referenced buffers
-and fds until Submit completes. Business priority mapping belongs to AsyncFileIO.
+Both index readers keep slice buffers and admission leases alive through
+the write. Pool-backed async index writes schedule `pwrite` on the local
+executor. Pool open, close and chunk writes run inline on their worker so a
+single occupied worker never waits for a task queued behind itself.
 
-Only LOW writes set an explicit SQE priority (IDLE), controlled by
-`common.diskWriteLowPriorityIdle` (default true). All other writes, including
-URGENT, HIGH and MIDDLE, leave `sqe.ioprio` at zero. Disabling the setting
-also leaves LOW at zero, using the submitting thread's I/O priority.
-Changes apply when preparing each SQE, including writes on open files.
-The kernel scheduler may ignore this hint and buffered writeback may lose it.
-Pool scheduling and final LOW fdatasync priority remain unchanged.
+## Chunk materialization
 
-Linux declares and links liburing 2.15 directly, independently of Folly's
-io_uring build option. Non-Linux builds use pool. ENOSYS, EPERM, EACCES and
-EOPNOTSUPP from ring setup, opcode probing or eventfd registration fall back
-to pool. Kernels without the probe or any of the three required opcodes also
-use pool.
-Allocation and other resource errors propagate. After initialization, short submissions and EINTR are handled
-without duplicating accepted SQEs. A submission failure stops the backend,
-drains accepted requests, destroys the ring, and fails unaccepted work. Future
-requests report the terminal error; they are never replayed through pool.
-Individual CQE errors do not poison the ring. Shutdown detaches the handler and destroys the ring on its EventBase before
-stopping the worker; callers must finish tasks before destroying the backend,
-writer or data, and must destroy the executor outside its event thread.
+Single fields and column groups share the same layout and serializers. Each
+column has its logical length and starts on a 4 KiB boundary. Memory targets
+consume bytes immediately. An mmap target records a `ChunkWritePlan` that
+copies temporary metadata and borrows stable Arrow and prepared writer data.
+Source arrays stay alive through finalization. The plan expands booleans,
+fills zeros and copies legacy ARRAY rows only when assembling a block.
 
-The writer prepares any direct-I/O alignment buffer, asynchronously acquires
-byte allowance, and submits chunks of at most
-64 MiB. Short writes advance the buffer and offset; EINTR retries the unfinished
-chunk without charging its allowance again. Zero writes and other negative
-results become FileWriteFailed. Direct-I/O tail padding and final truncation are
-shared with the synchronous implementation. Neither path adds an fsync guarantee.
+Each io_uring worker claims the next range of up to 1 MiB when its previous
+write completes. Two workers can progress independently. A contiguous block
+can use its source directly if the writer accepts the alignment. Other blocks
+use one reusable, lazily allocated buffer per worker. A failing worker cancels
+its peer and both drain before the plan releases any borrowed data.
 
-## Cancellation, errors, and ownership
+Cells in a read window or synchronous batch finalize sequentially. Admission
+therefore charges staging once per window or batch. The estimate reserves
+two blocks even for borrowed data and includes retained vector-array row
+tables and sparse offsets based on the largest cell. Arrow input, other
+metadata and validity bitmaps can consume additional memory.
 
-The caller owns the writer and input bytes until the task completes. Concurrent
-non-overlapping ranges are allowed. Finish and destruction must follow all tasks.
-Chunk creation and release merge the load token with coroutine cancellation.
-Cancellation before open submission leaves the existing path alone. After successful
-open the target owns cleanup, even if cancellation raced the request.
-Close ignores cancellation. A close CQE consumes the descriptor even on error.
-If submission failed before the kernel accepted close, the writer still owns
-the descriptor and its destructor closes it inline.
-Synchronous writes check it between rate-limit waits. A failed window
-cancels peer finalizers, including writes in progress. The ring thread removes
-cancelled waiters even when all 64 slots are occupied.
-Cancellation after submission waits for its completion before releasing the
-buffer.
-The ring worker consumes each CQE before posting a non-cancellable Baton. The pool helper
-likewise drains its worker operation. No kernel cancellation request is needed.
+## Ring scheduling and failure handling
 
-`WriteAtAsync` merges explicit and inherited cancellation and reports FollyCancel.
-A real write failure takes precedence over cancellation observed at completion.
-Other exceptions propagate. The backend captures errno on the pwrite worker;
-io_uring already returns negative errno. There is no conversion through strings.
+`IoUringExecutor` owns a 128-entry ring on a Folly EventBase thread. A loop
+callback submits batches with at most 64 requests outstanding. It applies
+the configured URGENT, HIGH and LOW weights, then sequence order within
+each class. Unnumbered loads follow numbered ones. Equal sequences use FIFO.
+An eventfd wakes the completion handler. It consumes completion entries and
+releases slots before resuming callers, even when their executors are busy.
 
-AsyncIndexEntryReader and LegacyIndexFileIO await IndexFileTarget preparation,
-writes and finalization. Both join outstanding writes before finishing or
-cleaning up. Slice buffers, target ownership and load-admission leases remain
-alive across the write. Directory creation, truncation and cleanup run on the
-local-file executor. The pool backend also runs open, sync and close inline
-on the calling worker to avoid requeuing to a single occupied worker.
-Legacy disk-duration measurement now includes time waiting for the async backend.
+Linux links liburing directly. The executor accepts independent operations
+with one completion per submission and reserves `user_data` for tracking.
+Linked, multishot and completion-suppressed operations are unsupported.
 
-## Validation and limits
-
-The focused tests exercise real io_uring disjoint writes with one coroutine worker,
-both backend choices with buffered/direct tail writes, short writes and EINTR,
-ENOSPC/EBADF/EIO and zero results, pre-submission and in-flight cancellation,
-alignment-buffer lifetime, backend selection, and C configuration
-validation. The real io_uring case skips only when the environment lacks support;
-the native executor tests also exercise ring initialization independently. Rate limiter and FileWriter cases provide regression
-coverage. Go configuration has a focused parameter-table test.
-
-Validation uses a standalone executable with the production sources and cached
-project dependencies. It is not a full Milvus build, an index-load integration
-test, or a throughput benchmark. The 64-request window is a bounded initial
-choice, not a measured optimum. Kernel/seccomp initialization fallback and
-cancellation racing a real kernel completion are not deterministically injected;
-fallback writes and completion-drain ownership are tested separately.
-
-Historical results on 2026-11-19: all 91 C++ cases passed (65 existing FileWriter,
-13 admission, and 13 async positioned-writer cases), with the real io_uring
-case executed rather than skipped. Both migrated caller translation units and
-storage_c.cpp compiled. The Go parameter test passed, and initcore built against
-the current source C headers. The standalone executable linked the cached
-liburing-enabled Folly and explicitly linked libaio for the known shared-library
-dependency gap; this does not establish that the complete Conan graph builds.
-Full QueryNode integration, full Milvus build, and performance remain unverified.
-
-
-## Chunk write plans (2026-11-26)
-
-`calculate_size` determines field lengths and 4 KiB-aligned group offsets. The
-existing serializers then record a `ChunkWritePlan` in `MmapChunkTarget`; the
-same serializer still writes directly to memory targets. This preserves the
-existing bitmap, header, payload and padding layout without a second encoder.
-Temporary headers are copied into a coalesced metadata arena. Stable Arrow and
-prepared-writer data is borrowed. The caller retains Arrow arrays until
-release returns. Adjacent rows are combined only within one values buffer. Zero-fill and Arrow
-boolean expansion are deferred until block assembly. Legacy ARRAY payloads use
-one plan entry per field. The plan locates the first row of each block using the
-existing offset table and reads the prepared rows directly into staging buffers.
-
-`releaseAsync()` awaits the plan. Synchronous callers wait in `release()`. The plan processes 1 MiB blocks.
-When a block lies within one contiguous source or owned metadata range, the
-writer can borrow its bytes until completion. Direct I/O additionally requires
-4 KiB alignment of the address, file offset and length. Blocks that cross ranges,
-need conversion or zero filling, or lack alignment use staging buffers allocated
-on demand.
-
-For multi-block io_uring writes, two coroutines each own at most one staging
-buffer. Each claims the next 1 MiB range from a shared atomic offset as soon as
-its previous `PositionedFileWriter::WriteAtAsync` completes. Borrowed blocks
-follow the same limit. If either worker fails, it cancels its peer. The plan
-waits for both workers to drain before returning or propagating errors.
-The pool backend, including unavailable-uring fallback,
-uses synchronous `WriteAt` on the current caller: chunk finalization may already
-occupy the only local I/O worker, so submitting back to that pool and waiting
-would deadlock. No serializer needs an asynchronous counterpart.
-
-`PositionedFileWriter::FinishAndMapAsync` maps the original descriptor
-before closing it. The plan fills the entire chunk, including zero padding,
-so only a direct write with an unaligned tail needs ftruncate. Index files
-may contain unwritten regions and still require ftruncate to set their length.
-The plan drops staging buffers before mmap population. If close fails after
-mmap, a scope guard unmaps the region and the target retains path cleanup.
-
-Optional buffered writeback runs fdatasync on the local worker for both
-backends. This keeps writeback concurrency bounded by the available workers.
-LOW temporarily uses thread-local IDLE priority. The priority guard never
-spans a coroutine suspension. Open and close use the same load ordering
-as writes and leave the kernel priority field zero.
-
-The two-block bound covers staging buffers only, not retained Arrow inputs,
-writer preparation state, plan descriptors or copied metadata. Translator
-loading estimates additionally reserve staging memory for file-backed materialization;
-the estimate still reserves two blocks even if all writes borrow source data.
-Synchronous batches and async manifest windows charge those blocks once
-because their cells are finalized sequentially.
-Skipping the staging copy does not eliminate kernel copies or guarantee a
-throughput gain.
-
-Historical validation on 2026-11-26: the standalone production-source executable
-passed 136 tests in eight suites, including real io_uring, immediate-versus-plan
-byte comparisons, sliced/empty booleans, direct/buffered writes, owner lifetime,
-two-request cancellation/error draining, pool self-deadlock prevention, and
-final-sync write admission. The four affected translator production units also
-compiled. The three modified translator test units compiled with their existing
-narrowing warnings downgraded, but those suites were not linked or executed.
-Full Milvus build, translator integration and throughput remain unverified.
-
-
-## Native ring validation (2026-12-03)
-
-The native backend replaces Folly IoUringBackend; Folly still supplies coroutine
-waiting and the pool executor. Focused production-source tests cover actual
-writes beyond the 64-request window, direct and buffered writes, SQE priorities,
-EINTR and genuinely partial submissions, submission failure without replay,
-partial failure with accepted requests drained, cancellation while submission
-is held, invalid-fd CQEs followed by a successful write, and destruction after
-tasks have completed. Initialization fallback/resource failures and shutdown
-racing live API calls are not fault-injected; callers must drain before destruction.
-
-The final-source standalone production-source executable passed 108 tests in
-five suites. The six native ring cases also passed 100 repetitions (600 test
-executions), with no skips.
-
-The native backend passed a full `make build-cpp` and a final incremental
-build/install against the final source. At this point, `make verifiers` failed
-on explicit cancellation throws in the segcore error-boundary check.
-Full QueryNode integration,
-real device priority effects, peak memory and throughput remain unverified.
-
-
-## EventBase integration validation (2026-12-04)
-
-The executor is now independent of AsyncFileIO and uses ScopedEventBaseThread,
-EventHandler and an EventBase loop callback. The final source passed CMake
-reconfiguration and the milvus_core target build/link. The standalone executable
-compiled from production sources passed 110 tests in five suites; eight native
-ring cases passed 100 repetitions (800 executions), with no skips. New checks
-verify submissions run on an EventBase thread, generic write/fsync/read/nop
-operations, and eight concurrent callers sharing the bounded executor. Existing
-partial-submission, failure, cancellation and ownership checks also passed.
-
-The error-boundary script also failed at this stage. Full verifiers and QueryNode
-integration are not established by this refactor. Initialization-failure
-injection, destruction racing live calls, and performance comparison remain
-unverified. The terminal submission-failure policy remains unchanged.
-
-
-## Cancellation handling after rebase
-
-The rate limiter uses Folly's `co_stopped_may_throw` for pre-cancelled requests.
-This preserves the same `folly::OperationCancelled` result as cancellation
-during a rate wait. `WriteAtAsync` translates that result and reports explicit
-cancellation checks as `ErrorCode::FollyCancel`. A backend `-ECANCELED` result
-requires a cancelled token to qualify as cancellation. Otherwise it is a write
-failure. Other I/O failures take precedence over concurrent cancellation.
-
-The standalone segcore error-boundary check now passes.
+| Condition | Handling |
+| --- | --- |
+| Unsupported platform, missing probe or missing OPENAT, WRITE or CLOSE | Use the pool. Setup, probe or eventfd registration errors ENOSYS, EPERM, EACCES and EOPNOTSUPP also select the pool. Other initialization errors propagate. |
+| Cancellation | Remove pending requests even when the ring is full. Drain submitted I/O before releasing buffers. A real I/O error takes precedence. A backend ECANCELED counts as cancellation only with a cancelled token. |
+| Partial submission | Retry only the unaccepted suffix. Retry EINTR. A terminal submit failure drains accepted requests, tears down the ring and fails pending and future requests until restart. No replay through the pool. |
+| Individual completion failure | Fail that operation and leave the ring available. A zero-byte result for a nonempty write is a write failure. |
+| Shutdown | Callers must drain their tasks first. Destroy the executor outside its event thread. Detach the handler and destroy the ring before stopping the thread. |

@@ -53,8 +53,7 @@ struct IndexedCell {
 };
 
 struct AsyncReadWindow {
-    std::vector<CellSpec> cells;
-    std::vector<size_t> request_indices;
+    std::vector<IndexedCell> cells;
     std::vector<int64_t> chunk_indices;
     size_t budget_bytes{0};
 };
@@ -110,62 +109,44 @@ CheckCancellationToken(const folly::CancellationToken& cancellation_token,
     }
 }
 
-// Consumes each cell under the window lease, releasing its Arrow batches.
+// Keep the lease through the last cell and publish failures before releasing it.
 folly::coro::Task<void>
-FinalizeWindow(const int64_t segment_id,
-               const folly::CancellationToken& cancellation_token,
-               const AsyncReadWindow& window,
-               const AsyncCellReadCallback& consume_cell,
-               RecordBatches batches) {
-    CheckCancellationToken(
-        cancellation_token, segment_id, "AsyncLoadPipeline::read");
-
-    size_t batch_offset = 0;
-    for (size_t i = 0; i < window.cells.size(); ++i) {
-        CheckCancellationToken(
-            cancellation_token, segment_id, "AsyncLoadPipeline::finalize");
-        const auto& cell = window.cells[i];
-        const auto rg_count = static_cast<size_t>(cell.rg_count);
-        if (rg_count > batches.size() - batch_offset) {
-            ThrowInfo(ErrorCode::DataFormatBroken,
-                      "async chunk reader returned fewer batches than "
-                      "requested");
-        }
-
-        auto cell_batches = std::span(batches).subspan(batch_offset, rg_count);
-        co_await consume_cell(
-            cell_batches, cell, window.request_indices[i], cancellation_token);
-        for (auto& batch : cell_batches) {
-            batch.reset();
-        }
-        batch_offset += rg_count;
-    }
-}
-
-// Runs finalization on an optional dedicated executor while retaining the
-// transient-memory lease until all Arrow-backed buffers are released.
-folly::coro::Task<void>
-FinalizeWindowAsync(const int64_t segment_id,
-                    AsyncReadWindow window,
-                    std::shared_ptr<const AsyncCellReadCallback> consume_cell,
+FinalizeWindowAsync(int64_t segment_id,
+                    const AsyncReadWindow& window,
+                    const AsyncCellReadCallback& consume_cell,
                     cachinglayer::LoadAdmissionLease lease,
-                    RecordBatches batches,
-                    std::shared_ptr<WindowFailureState> failure_state) {
+                    RecordBatches input,
+                    WindowFailureState& failure_state) {
+    // Destroy the batches before the lease even if a finalizer throws.
+    auto batches = std::move(input);
     try {
         const auto& cancellation_token =
             co_await folly::coro::co_current_cancellation_token;
-        (void)lease;
-        co_await FinalizeWindow(segment_id,
-                                cancellation_token,
-                                window,
-                                *consume_cell,
-                                std::move(batches));
-        co_return;
+        CheckCancellationToken(
+            cancellation_token, segment_id, "AsyncLoadPipeline::read");
+
+        size_t batch_offset = 0;
+        for (const auto& [cell, request_index] : window.cells) {
+            CheckCancellationToken(
+                cancellation_token, segment_id, "AsyncLoadPipeline::finalize");
+            const auto rg_count = static_cast<size_t>(cell.rg_count);
+            if (rg_count > batches.size() - batch_offset) {
+                ThrowInfo(ErrorCode::DataFormatBroken,
+                          "async chunk reader returned fewer batches than "
+                          "requested");
+            }
+
+            auto cell_batches =
+                std::span(batches).subspan(batch_offset, rg_count);
+            co_await consume_cell(
+                cell_batches, cell, request_index, cancellation_token);
+            for (auto& batch : cell_batches) {
+                batch.reset();
+            }
+            batch_offset += rg_count;
+        }
     } catch (...) {
-        // This frame owns the moved lease during finalization. Publish the
-        // failure before unwinding releases it.
-        failure_state->RecordAndCancel(std::current_exception());
-        throw;
+        failure_state.RecordAndCancel(std::current_exception());
     }
 }
 
@@ -174,12 +155,12 @@ folly::coro::Task<void>
 LoadWindowAsync(const int64_t segment_id,
                 std::shared_ptr<milvus_storage::api::ChunkReader> chunk_reader,
                 AsyncReadWindow window,
-                std::shared_ptr<const AsyncCellReadCallback> consume_cell,
+                const AsyncCellReadCallback& consume_cell,
                 cachinglayer::LoadAdmissionLease lease,
                 std::function<folly::Executor::KeepAlive<>()>
                     finalization_executor_provider,
-                const LoadSchedulingPriority load_priority,
-                std::shared_ptr<WindowFailureState> failure_state) {
+                storage::LoadOrder order,
+                WindowFailureState& failure_state) {
     try {
         const auto& cancellation_token =
             co_await folly::coro::co_current_cancellation_token;
@@ -202,33 +183,29 @@ LoadWindowAsync(const int64_t segment_id,
         auto finalization_executor = finalization_executor_provider
                                          ? finalization_executor_provider()
                                          : folly::Executor::KeepAlive<>{};
-        if (!finalization_executor) {
-            (void)lease;
-            co_await FinalizeWindow(segment_id,
-                                    cancellation_token,
-                                    window,
-                                    *consume_cell,
-                                    std::move(batches));
-            co_return;
+        if (finalization_executor) {
+            finalization_executor =
+                storage::ResolveLoadExecutor(std::move(finalization_executor),
+                                             order.priority,
+                                             order.sequence);
         }
-
-        co_await folly::coro::co_withExecutor(
-            storage::ResolveLoadExecutor(
-                std::move(finalization_executor),
-                load_priority,
-                storage::GetLoadSequence(
-                    co_await folly::coro::co_current_executor)),
-            FinalizeWindowAsync(segment_id,
-                                std::move(window),
-                                std::move(consume_cell),
-                                std::move(lease),
-                                std::move(batches),
-                                failure_state));
+        auto finalize = FinalizeWindowAsync(segment_id,
+                                            window,
+                                            consume_cell,
+                                            std::move(lease),
+                                            std::move(batches),
+                                            failure_state);
+        if (finalization_executor) {
+            co_await folly::coro::co_withExecutor(
+                std::move(finalization_executor), std::move(finalize));
+        } else {
+            co_await std::move(finalize);
+        }
     } catch (...) {
         // AsyncScope tasks must consume exceptions. Record the failure first
         // so any lease still owned by this frame is released after cancellation
         // becomes visible.
-        failure_state->RecordAndCancel(std::current_exception());
+        failure_state.RecordAndCancel(std::current_exception());
     }
     co_return;
 }
@@ -240,12 +217,8 @@ ReadCellsAsyncImpl(
     std::shared_ptr<milvus_storage::api::ChunkReader> chunk_reader,
     AsyncCellReadCallback consume_cell,
     const int64_t segment_id,
-    const std::optional<size_t> read_window_bytes,
-    size_t finalization_scratch_bytes,
-    folly::Executor::KeepAlive<> work_executor,
-    std::function<folly::Executor::KeepAlive<>()>
-        finalization_executor_provider,
-    const LoadSchedulingPriority load_priority,
+    AsyncLoadPipelineOptions options,
+    storage::LoadOrder order,
     folly::CancellationToken context_cancellation_token) {
     const auto caller_cancellation_token =
         co_await folly::coro::co_current_cancellation_token;
@@ -271,18 +244,14 @@ ReadCellsAsyncImpl(
     }
 
     const auto effective_read_window_bytes =
-        read_window_bytes.value_or(static_cast<size_t>(
+        options.read_window_bytes.value_or(static_cast<size_t>(
             milvus::storage::LoadFieldDataReadWindowSizeBytes()));
     auto windows = BuildAsyncReadWindows(cells, effective_read_window_bytes);
-    for (auto& window : windows) {
-        window.budget_bytes =
-            SaturatingAdd(window.budget_bytes, finalization_scratch_bytes);
-    }
     auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     const auto* const priority_name =
-        load_priority == LoadSchedulingPriority::Urgent ? "urgent"
-        : load_priority == LoadSchedulingPriority::High ? "high"
-                                                        : "low";
+        order.priority == LoadSchedulingPriority::Urgent ? "urgent"
+        : order.priority == LoadSchedulingPriority::High ? "high"
+                                                                  : "low";
     LOG_INFO(
         "[StorageV3] async load pipeline: segment {} loads {} cells in {} "
         "windows (read_window={}MB, budget_capacity={}MB, slot_capacity={}, "
@@ -294,16 +263,17 @@ ReadCellsAsyncImpl(
         admission.CapacityBytes() >> 20,
         admission.CapacitySlots(),
         priority_name,
-        storage::GetLoadSequence(work_executor.get()));
-    const auto shared_consumer =
-        std::make_shared<AsyncCellReadCallback>(std::move(consume_cell));
-    const auto window_failure_state = std::make_shared<WindowFailureState>();
+        order.sequence);
+    // All windows join before the callback and failure state leave this frame.
+    WindowFailureState window_failure_state;
     const auto window_cancellation_token = folly::cancellation_token_merge(
-        cancellation_token, window_failure_state->GetCancellationToken());
+        cancellation_token, window_failure_state.GetCancellationToken());
     folly::coro::AsyncScope scope;
     const bool debug_logging_enabled = VLOG_IS_ON(GLOG_DEBUG);
     try {
         for (size_t i = 0; i < windows.size(); ++i) {
+            const auto budget = SaturatingAdd(
+                windows[i].budget_bytes, options.finalization_scratch_bytes);
             std::chrono::steady_clock::time_point admission_start;
             if (debug_logging_enabled) {
                 admission_start = std::chrono::steady_clock::now();
@@ -312,14 +282,14 @@ ReadCellsAsyncImpl(
                     "budget (budget_bytes={}, priority={})",
                     segment_id,
                     i,
-                    windows[i].budget_bytes,
+                    budget,
                     priority_name);
             }
-            auto lease = co_await admission.AcquireAsync(
-                {windows[i].budget_bytes, 1},
-                load_priority,
-                window_cancellation_token,
-                storage::GetLoadSequence(work_executor.get()));
+            auto lease =
+                co_await admission.AcquireAsync({budget, 1},
+                                                order.priority,
+                                                window_cancellation_token,
+                                                order.sequence);
             if (debug_logging_enabled) {
                 const auto admission_wait_us =
                     std::chrono::duration_cast<std::chrono::microseconds>(
@@ -330,7 +300,7 @@ ReadCellsAsyncImpl(
                     "(budget_bytes={}, wait_us={})",
                     segment_id,
                     i,
-                    windows[i].budget_bytes,
+                    budget,
                     admission_wait_us);
             }
             CheckCancellationToken(window_cancellation_token,
@@ -339,24 +309,24 @@ ReadCellsAsyncImpl(
             scope.add(folly::coro::co_withCancellation(
                 window_cancellation_token,
                 folly::coro::co_withExecutor(
-                    work_executor.copy(),
+                    options.executor.copy(),
                     LoadWindowAsync(segment_id,
                                     chunk_reader,
                                     std::move(windows[i]),
-                                    shared_consumer,
+                                    consume_cell,
                                     std::move(lease),
-                                    finalization_executor_provider,
-                                    load_priority,
+                                    options.finalization_executor_provider,
+                                    order,
                                     window_failure_state))));
         }
     } catch (...) {
-        window_failure_state->RecordAndCancel(std::current_exception());
+        window_failure_state.RecordAndCancel(std::current_exception());
     }
 
     co_await scope.joinAsync();
     CheckCancellationToken(
         cancellation_token, segment_id, "AsyncLoadPipeline::complete");
-    if (const auto failure = window_failure_state->FirstFailure()) {
+    if (const auto failure = window_failure_state.FirstFailure()) {
         std::rethrow_exception(failure);
     }
     co_return;
@@ -409,8 +379,7 @@ BuildAsyncReadWindows(const std::vector<CellSpec>& cells,
         const auto& cell = indexed.cell;
         if (sizer.StartsBatch(cell, cell.memory_size))
             append_window();
-        current.cells.push_back(cell);
-        current.request_indices.push_back(indexed.request_index);
+        current.cells.push_back(indexed);
         const auto overhead_bytes = cell.loading_overhead_size > 0
                                         ? cell.loading_overhead_size
                                         : cell.memory_size;
@@ -432,12 +401,10 @@ StartReadCells(const milvus::OpContext* ctx,
                AsyncCellReadCallback consume_cell,
                AsyncLoadPipelineOptions options) {
     try {
-        const auto priority = storage::ResolveLoadSchedulingPriority(
-            options.executor.get(), options.load_priority, ctx);
-        auto executor_keep_alive = storage::ResolveLoadExecutor(
-            std::move(options.executor), priority, ctx ? ctx->sequence_id : 0);
-        auto finalization_executor_provider =
-            std::move(options.finalization_executor_provider);
+        const auto order = storage::GetLoadOrder(
+            options.executor.get(), ctx, options.load_priority);
+        options.executor = storage::ResolveLoadExecutor(
+            std::move(options.executor), order.priority, order.sequence);
         const auto context_cancellation_token =
             ctx ? ctx->cancellation_token : folly::CancellationToken{};
 
@@ -446,11 +413,8 @@ StartReadCells(const milvus::OpContext* ctx,
                                std::move(chunk_reader),
                                std::move(consume_cell),
                                segment_id,
-                               options.read_window_bytes,
-                               options.finalization_scratch_bytes,
-                               std::move(executor_keep_alive),
-                               std::move(finalization_executor_provider),
-                               priority,
+                               std::move(options),
+                               order,
                                context_cancellation_token));
     } catch (...) {
         detail::RethrowAsyncLoadException();

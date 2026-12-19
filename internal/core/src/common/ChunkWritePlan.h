@@ -14,7 +14,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <span>
 #include <variant>
 #include <vector>
 
@@ -74,7 +73,7 @@ class ChunkWritePlan {
         size_t offset;
     };
     // size_t refers into copied_; monostate represents zero-fill.
-    using Source = std::variant<std::span<const uint8_t>,
+    using Source = std::variant<const uint8_t*,
                                 size_t,
                                 std::monostate,
                                 Booleans,
@@ -84,6 +83,10 @@ class ChunkWritePlan {
         size_t size;
         Source source;
     };
+    // Contiguous sources can be used both directly and in mixed blocks.
+    const uint8_t*
+    Data(const Piece& piece) const noexcept;
+
     const Piece*
     FindPiece(size_t offset) const;
 

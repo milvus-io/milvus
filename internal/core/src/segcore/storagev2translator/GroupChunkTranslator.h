@@ -121,10 +121,6 @@ class GroupChunkTranslator
     CellSpec
     cell_spec(int64_t cid) const;
 
-    int64_t
-    loading_overhead_bytes(int64_t cell_size,
-                           bool include_staging = true) const;
-
     int64_t segment_id_;
     GroupChunkType group_chunk_type_{GroupChunkType::DEFAULT};
     std::string key_;

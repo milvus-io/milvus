@@ -17,7 +17,6 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
-#include <type_traits>
 
 #include "common/ChunkWriter.h"
 #include "common/EasyAssert.h"
@@ -58,7 +57,7 @@ ChunkWritePlan::AppendView(const void* data, size_t size) {
     CheckAppend(size);
     AssertInfo(data != nullptr, "Cannot borrow null chunk data");
     const auto* bytes = static_cast<const uint8_t*>(data);
-    pieces_.push_back({size_, size, std::span(bytes, size)});
+    pieces_.push_back({size_, size, bytes});
     size_ += size;
 }
 
@@ -115,6 +114,15 @@ ChunkWritePlan::FindPiece(size_t offset) const {
     return &*std::prev(piece);
 }
 
+const uint8_t*
+ChunkWritePlan::Data(const Piece& piece) const noexcept {
+    if (const auto* view = std::get_if<const uint8_t*>(&piece.source))
+        return *view;
+    if (const auto* offset = std::get_if<size_t>(&piece.source))
+        return copied_.data() + *offset;
+    return nullptr;
+}
+
 void
 ChunkWritePlan::CopyPieces(const Piece* piece,
                            size_t offset,
@@ -124,26 +132,19 @@ ChunkWritePlan::CopyPieces(const Piece* piece,
     while (size != 0) {
         const auto within = offset - piece->offset;
         const auto count = std::min(size, piece->size - within);
-        std::visit(
-            [&](const auto& source) {
-                using T = std::decay_t<decltype(source)>;
-                if constexpr (std::is_same_v<T, std::span<const uint8_t>>) {
-                    std::memcpy(out, source.data() + within, count);
-                } else if constexpr (std::is_same_v<T, size_t>) {
-                    std::memcpy(out, copied_.data() + source + within, count);
-                } else if constexpr (std::is_same_v<T, std::monostate>) {
-                    std::memset(out, 0, count);
-                } else if constexpr (std::is_same_v<T,
-                                                    const ArrayChunkWriter*>) {
-                    source->CopyPayload(within, {out, count});
-                } else {
-                    for (size_t i = 0; i < count; ++i) {
-                        const auto bit = source.offset + within + i;
-                        out[i] = (source.bits[bit / 8] >> (bit % 8)) & 1;
-                    }
-                }
-            },
-            piece->source);
+        if (const auto* bytes = Data(*piece)) {
+            std::memcpy(out, bytes + within, count);
+        } else if (const auto* bits = std::get_if<Booleans>(&piece->source)) {
+            for (size_t i = 0; i < count; ++i) {
+                const auto bit = bits->offset + within + i;
+                out[i] = (bits->bits[bit / 8] >> (bit % 8)) & 1;
+            }
+        } else if (const auto* array =
+                       std::get_if<const ArrayChunkWriter*>(&piece->source)) {
+            (*array)->CopyPayload(within, {out, count});
+        } else {
+            std::memset(out, 0, count);
+        }
         out += count;
         offset += count;
         size -= count;
@@ -166,18 +167,10 @@ ChunkWritePlan::WriteAsync(storage::PositionedFileWriter& writer) const {
         [&](size_t offset, size_t bytes, Buffer& scratch) -> const void* {
         const auto* piece = FindPiece(offset);
         const auto within = offset - piece->offset;
-        if (bytes <= piece->size - within) {
-            const uint8_t* data = nullptr;
-            if (const auto* view =
-                    std::get_if<std::span<const uint8_t>>(&piece->source)) {
-                data = view->data() + within;
-            } else if (const auto* start =
-                           std::get_if<size_t>(&piece->source)) {
-                data = copied_.data() + *start + within;
-            }
-            if (data && writer.CanWriteWithoutCopy(offset, data, bytes)) {
-                return data;
-            }
+        if (const auto* data = Data(*piece);
+            data && bytes <= piece->size - within &&
+            writer.CanWriteWithoutCopy(offset, data + within, bytes)) {
+            return data + within;
         }
 
         if (!scratch) {
