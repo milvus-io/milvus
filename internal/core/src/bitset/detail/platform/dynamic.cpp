@@ -36,6 +36,14 @@ using namespace milvus::bitset::detail::arm;
 
 #endif
 
+#if defined(__riscv_vector) && defined(BITSET_ENABLE_RVV_SUPPORT)
+#include "riscv/instruction_set.h"
+#include "riscv/rvv.h"
+
+using namespace milvus::bitset::detail::riscv;
+
+#endif
+
 #include "vectorized_ref.h"
 
 // a facility to run through all possible compare operations
@@ -813,6 +821,91 @@ init_dynamic_hook() {
 #undef SET_OP_WITHIN_RANGE_VAL_NEON
 #undef SET_ARITH_COMPARE_NEON
 #undef SET_FORWARD_OPS_NEON
+
+        return;
+    }
+
+#endif
+
+#if defined(__riscv_vector) && defined(BITSET_ENABLE_RVV_SUPPORT)
+    // rvv
+    if (InstructionSet::GetInstance().supports_rvv()) {
+#define SET_OP_COMPARE_COLUMN_RVV(TTYPE, UTYPE, OP)              \
+    op_compare_column_##TTYPE##_##UTYPE##_##OP = VectorizedRvv:: \
+        template op_compare_column<TTYPE, UTYPE, CompareOpType::OP>;
+#define SET_OP_COMPARE_VAL_RVV(TTYPE, OP) \
+    op_compare_val_##TTYPE##_##OP =       \
+        VectorizedRvv::template op_compare_val<TTYPE, CompareOpType::OP>;
+#define SET_OP_WITHIN_RANGE_COLUMN_RVV(TTYPE, OP) \
+    op_within_range_column_##TTYPE##_##OP =       \
+        VectorizedRvv::template op_within_range_column<TTYPE, RangeType::OP>;
+#define SET_OP_WITHIN_RANGE_VAL_RVV(TTYPE, OP) \
+    op_within_range_val_##TTYPE##_##OP =       \
+        VectorizedRvv::template op_within_range_val<TTYPE, RangeType::OP>;
+#define SET_ARITH_COMPARE_RVV(TTYPE, AOP, CMPOP)                   \
+    op_arith_compare_##TTYPE##_##AOP##_##CMPOP =                   \
+        VectorizedRvv::template op_arith_compare<TTYPE,            \
+                                                 ArithOpType::AOP, \
+                                                 CompareOpType::CMPOP>;
+
+        // assign RVV-related pointers
+        ALL_COMPARE_OPS(SET_OP_COMPARE_COLUMN_RVV, int8_t, int8_t)
+        ALL_COMPARE_OPS(SET_OP_COMPARE_COLUMN_RVV, int16_t, int16_t)
+        ALL_COMPARE_OPS(SET_OP_COMPARE_COLUMN_RVV, int32_t, int32_t)
+        ALL_COMPARE_OPS(SET_OP_COMPARE_COLUMN_RVV, int64_t, int64_t)
+        ALL_COMPARE_OPS(SET_OP_COMPARE_COLUMN_RVV, float, float)
+        ALL_COMPARE_OPS(SET_OP_COMPARE_COLUMN_RVV, double, double)
+
+        ALL_COMPARE_OPS(SET_OP_COMPARE_VAL_RVV, int8_t)
+        ALL_COMPARE_OPS(SET_OP_COMPARE_VAL_RVV, int16_t)
+        ALL_COMPARE_OPS(SET_OP_COMPARE_VAL_RVV, int32_t)
+        ALL_COMPARE_OPS(SET_OP_COMPARE_VAL_RVV, int64_t)
+        ALL_COMPARE_OPS(SET_OP_COMPARE_VAL_RVV, float)
+        ALL_COMPARE_OPS(SET_OP_COMPARE_VAL_RVV, double)
+
+        ALL_RANGE_OPS(SET_OP_WITHIN_RANGE_COLUMN_RVV, int8_t)
+        ALL_RANGE_OPS(SET_OP_WITHIN_RANGE_COLUMN_RVV, int16_t)
+        ALL_RANGE_OPS(SET_OP_WITHIN_RANGE_COLUMN_RVV, int32_t)
+        ALL_RANGE_OPS(SET_OP_WITHIN_RANGE_COLUMN_RVV, int64_t)
+        ALL_RANGE_OPS(SET_OP_WITHIN_RANGE_COLUMN_RVV, float)
+        ALL_RANGE_OPS(SET_OP_WITHIN_RANGE_COLUMN_RVV, double)
+
+        ALL_RANGE_OPS(SET_OP_WITHIN_RANGE_VAL_RVV, int8_t)
+        ALL_RANGE_OPS(SET_OP_WITHIN_RANGE_VAL_RVV, int16_t)
+        ALL_RANGE_OPS(SET_OP_WITHIN_RANGE_VAL_RVV, int32_t)
+        ALL_RANGE_OPS(SET_OP_WITHIN_RANGE_VAL_RVV, int64_t)
+        ALL_RANGE_OPS(SET_OP_WITHIN_RANGE_VAL_RVV, float)
+        ALL_RANGE_OPS(SET_OP_WITHIN_RANGE_VAL_RVV, double)
+
+        ALL_ARITH_CMP_OPS(SET_ARITH_COMPARE_RVV, int8_t)
+        ALL_ARITH_CMP_OPS(SET_ARITH_COMPARE_RVV, int16_t)
+        ALL_ARITH_CMP_OPS(SET_ARITH_COMPARE_RVV, int32_t)
+        ALL_ARITH_CMP_OPS(SET_ARITH_COMPARE_RVV, int64_t)
+        ALL_ARITH_CMP_OPS(SET_ARITH_COMPARE_RVV, float)
+        ALL_ARITH_CMP_OPS(SET_ARITH_COMPARE_RVV, double)
+
+#define SET_FORWARD_OPS_RVV(ELEMENTTYPE)                              \
+    forward_op_and_##ELEMENTTYPE =                                    \
+        VectorizedRvv::template forward_op_and<ELEMENTTYPE>;          \
+    forward_op_and_multiple_##ELEMENTTYPE =                           \
+        VectorizedRvv::template forward_op_and_multiple<ELEMENTTYPE>; \
+    forward_op_or_##ELEMENTTYPE =                                     \
+        VectorizedRvv::template forward_op_or<ELEMENTTYPE>;           \
+    forward_op_or_multiple_##ELEMENTTYPE =                            \
+        VectorizedRvv::template forward_op_or_multiple<ELEMENTTYPE>;  \
+    forward_op_xor_##ELEMENTTYPE =                                    \
+        VectorizedRvv::template forward_op_xor<ELEMENTTYPE>;          \
+    forward_op_sub_##ELEMENTTYPE =                                    \
+        VectorizedRvv::template forward_op_sub<ELEMENTTYPE>;
+
+        ALL_FORWARD_OPS(SET_FORWARD_OPS_RVV)
+
+#undef SET_OP_COMPARE_COLUMN_RVV
+#undef SET_OP_COMPARE_VAL_RVV
+#undef SET_OP_WITHIN_RANGE_COLUMN_RVV
+#undef SET_OP_WITHIN_RANGE_VAL_RVV
+#undef SET_ARITH_COMPARE_RVV
+#undef SET_FORWARD_OPS_RVV
 
         return;
     }
