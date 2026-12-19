@@ -41,14 +41,14 @@ RunLocalFileIOAsync(std::function<void()> operation,
 folly::coro::Task<void>
 RunLocalFileIOAsync(folly::coro::Task<void> operation,
                     proto::common::LoadPriority priority) {
+    const auto order = GetLoadOrder(
+        co_await folly::coro::co_current_executor, nullptr, priority);
     co_await folly::coro::co_withCancellation(
         folly::CancellationToken{},
         folly::coro::co_withExecutor(
-            ResolveLoadExecutor(
-                LocalFileIOPool::GetInstance().GetExecutor(),
-                ResolveLoadSchedulingPriority(
-                    co_await folly::coro::co_current_executor, priority),
-                GetLoadSequence(co_await folly::coro::co_current_executor)),
+            ResolveLoadExecutor(LocalFileIOPool::GetInstance().GetExecutor(),
+                                order.priority,
+                                order.sequence),
             std::move(operation)));
 }
 namespace {

@@ -48,18 +48,3 @@ The synchronous and asynchronous writers share a bandwidth limiter.
 retry exhaustion, accumulated waits across partial grants, executor progress
 while waiting, and explicit/inherited cancellation. Existing FileWriter tests cover actual buffered and
 direct writes, error paths, and concurrent configuration.
-
-The standalone validation harness uses the project's cached compiler/dependency
-settings and the changed production sources. It is not a full Milvus build or an
-io_uring throughput benchmark. Folly's default singleton vault recognizes cgo
-entry points; a standalone C++ test main must initialize Folly as the normal
-Milvus C++ unit-test main already does.
-
-Historical verification on 2026-11-17: all 13 prototype cases and 64 existing
-FileWriter cases passed in the standalone harness. The prototype included the
-global write-permit limit later removed by the load-scheduling change (#56066).
-The existing `InvalidDiskConfigDoesNotPublishState` case was excluded:
-compiling its `storage_c.cpp` dependency with the cached generated headers fails
-on missing `TextMatchFuzzy` and `TypeSchema` definitions. No source or generated
-files were changed to bypass that mismatch. Full Milvus build, integration tests,
-and performance measurements remain unverified.

@@ -17,13 +17,16 @@
 
 #include <arrow/record_batch.h>
 #include <arrow/table.h>
-#include <cstddef>
 #include <algorithm>
+#include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/FieldMeta.h"
@@ -160,27 +163,48 @@ class CellBatchSizer {
     int64_t end_{-1};
 };
 
-// Both translators assign cell IDs in physical order. Avoid materializing
-// runtime batches (and avoid copying the common already-sorted request).
+// Return loaded and transient bytes. Each mmap batch owns one scratch area.
+// Only file-backed requests need the physical order and row-group boundaries.
 template <typename GetCell>
-size_t
-CountCellBatches(const std::vector<int64_t>& ids,
-                 CellBatchSizer sizer,
-                 bool split_by_memory,
-                 GetCell get_cell) {
+std::pair<int64_t, int64_t>
+EstimateCellLoadBytes(const std::vector<int64_t>& ids,
+                      const std::vector<int64_t>& sizes,
+                      bool has_array,
+                      size_t scratch,
+                      std::optional<size_t> async_window,
+                      GetCell get_cell) {
+    int64_t data = 0;
+    int64_t overhead = 0;
+    if (scratch == 0 || ids.empty()) {
+        for (const auto id : ids) {
+            assert(id >= 0 && static_cast<size_t>(id) < sizes.size());
+            data += sizes[id];
+            overhead += CellLoadingOverhead(sizes[id], has_array);
+        }
+        return {data, overhead};
+    }
+
+    // Both translators assign cell IDs in physical order.
     std::vector<int64_t> sorted;
     if (!std::is_sorted(ids.begin(), ids.end())) {
         sorted = ids;
         std::sort(sorted.begin(), sorted.end());
     }
-    size_t count = 0;
-    for (auto id : sorted.empty() ? ids : sorted) {
+    auto sizer =
+        async_window
+            ? CellBatchSizer(*async_window)
+            : CellBatchSizer(FieldDataLoadBatchSplitTargetBytes(), scratch);
+    for (const auto id : sorted.empty() ? ids : sorted) {
+        assert(id >= 0 && static_cast<size_t>(id) < sizes.size());
         const auto cell = get_cell(id);
-        count += sizer.StartsBatch(
-            cell,
-            split_by_memory ? cell.memory_size : cell.loading_overhead_size);
+        data += cell.memory_size;
+        overhead += cell.loading_overhead_size;
+        if (sizer.StartsBatch(
+                cell,
+                async_window ? cell.memory_size : cell.loading_overhead_size))
+            overhead += scratch;
     }
-    return count;
+    return {data, overhead};
 }
 
 // One contiguous batch, shared by sealed loading and growing recovery.

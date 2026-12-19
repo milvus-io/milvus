@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -807,11 +808,26 @@ TEST(ChunkWriterPlanTest, MatchesImmediateSerializationAcrossWriterTypes) {
                            std::string(directory) + "/group",
                            proto::common::LOW,
                            MmapChunkWritebackMode::FdatasyncOnFinish);
-    for (const auto id : ids) {
-        const auto& expected = memory_chunks.at(id);
-        const auto& actual = file_chunks.at(id);
-        ASSERT_EQ(actual->Size(), expected->Size());
-        EXPECT_EQ(std::string(actual->RawData(), actual->Size()),
-                  std::string(expected->RawData(), expected->Size()));
+    // Compare each column against a standalone chunk, so a shared group
+    // offset bug cannot hide behind matching memory and file layouts.
+    const auto* base = file_chunks.at(ids.front())->RawData();
+    size_t offset = 0;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const auto expected = create_chunk_buffer(metas[i], columns[i], false);
+        const auto& actual = file_chunks.at(ids[i]);
+        ASSERT_EQ(actual->RawData(), base + offset);
+        for (const auto* chunk :
+             {actual.get(), memory_chunks.at(ids[i]).get()}) {
+            ASSERT_EQ(chunk->Size(), expected.size);
+            EXPECT_EQ(
+                std::memcmp(chunk->RawData(), expected.data, expected.size), 0);
+        }
+        offset += expected.size;
+        while (offset % ChunkTarget::ALIGNED_SIZE != 0) {
+            ASSERT_EQ(base[offset], 0);
+            ++offset;
+        }
     }
+    EXPECT_EQ(std::filesystem::file_size(std::string(directory) + "/group"),
+              offset);
 }

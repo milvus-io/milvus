@@ -251,13 +251,8 @@ class ManifestGroupTranslator
                      milvus::proto::common::LoadPriority priority,
                      ChunkWriteContext context) const;
 
-    // Returns peak transient bytes needed to materialize one cell.
     CellSpec
     cell_spec(int64_t cid) const;
-
-    int64_t
-    loading_overhead_bytes(int64_t cell_size,
-                           bool include_staging = true) const;
 
     int64_t segment_id_;
     GroupChunkType group_chunk_type_;
