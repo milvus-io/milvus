@@ -84,7 +84,7 @@ type Options struct {
 	MutateInsertData func(segmentIdx int, data *storage.InsertData)
 }
 
-func NewSegments(t *testing.T, numSegments int, msgLength int, opts Options) *Segments {
+func NewSegments(t testing.TB, numSegments int, msgLength int, opts Options) *Segments {
 	t.Helper()
 	require.False(t, opts.GroupByFieldID > 0 && len(opts.OutputFieldIDs) > 0,
 		"Options: OutputFieldIDs and GroupByFieldID are mutually exclusive")
