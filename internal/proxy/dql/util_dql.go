@@ -158,7 +158,7 @@ func ValidateCollectionName(collName string) error {
 }
 
 // return value.
-func translateOutputFields(outputFields []string, schema *schemaInfo, removePkField bool) ([]string, []string, []string, []agg.AggregateBase, bool, error) {
+func translateOutputFields(outputFields []string, schema *schemaInfo, removePkField bool) ([]string, []string, []string, []agg.LogicalAggregate, bool, error) {
 	var primaryFieldName string
 	allFieldNameMap := make(map[string]*schemapb.FieldSchema)
 	resultFieldNameMap := make(map[string]bool)
@@ -168,7 +168,7 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 	userDynamicFieldsMap := make(map[string]bool)
 	userDynamicFields := make([]string, 0)
 	useAllDyncamicFields := false
-	aggregates := make([]agg.AggregateBase, 0)
+	aggregates := make([]agg.LogicalAggregate, 0)
 	for _, field := range schema.Fields {
 		if field.IsPrimaryKey {
 			primaryFieldName = field.Name
@@ -239,11 +239,11 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 					continue
 				}
 				if aggField, ok := allFieldNameMap[aggFieldName]; ok {
-					aggFuncs, aggErr := agg.NewAggregate(aggregateName, aggField.GetFieldID(), outputFieldName, aggField.GetDataType())
+					aggFunc, aggErr := agg.NewAggregate(aggregateName, aggField.GetFieldID(), outputFieldName, aggField.GetDataType())
 					if aggErr != nil {
 						return nil, nil, nil, nil, false, aggErr
 					}
-					aggregates = append(aggregates, aggFuncs...)
+					aggregates = append(aggregates, aggFunc)
 				} else if aggFieldName == "*" {
 					// only count(*) is allowed
 					if aggregateName != "count" {
@@ -252,11 +252,11 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 					if err := agg.ValidateAggFieldType(aggregateName, schemapb.DataType_None); err != nil {
 						return nil, nil, nil, nil, false, err
 					}
-					aggFuncs, aggErr := agg.NewAggregate(aggregateName, 0, outputFieldName, schemapb.DataType_None)
+					aggFunc, aggErr := agg.NewAggregate(aggregateName, 0, outputFieldName, schemapb.DataType_None)
 					if aggErr != nil {
 						return nil, nil, nil, nil, false, aggErr
 					}
-					aggregates = append(aggregates, aggFuncs...)
+					aggregates = append(aggregates, aggFunc)
 				} else {
 					return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("target field %s for aggregation:%s does not exist", aggFieldName, aggregateName)
 				}
