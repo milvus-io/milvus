@@ -32,11 +32,21 @@
 
 namespace milvus::storage {
 class V1RemoteSource;
-}
+struct EntryMeta;
+}  // namespace milvus::storage
 
 namespace milvus::index {
 
 struct PackedIndexSource;
+
+struct PackedReadEstimate {
+    uint64_t storage_bytes{0};
+    uint64_t scratch_bytes{0};
+    uint64_t largest_task{0};
+
+    void
+    AddEntry(const storage::EntryMeta& entry, bool async, bool may_write_files);
+};
 
 // Admission reserve for resident scalar reader metadata, charged once per index.
 inline constexpr uint64_t kScalarIndexFixedResidentBytes = 2 * 1024;

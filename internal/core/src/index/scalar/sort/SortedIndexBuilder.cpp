@@ -17,11 +17,13 @@
 #include "index/scalar/sort/SortedIndexBuilder.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <map>
 #include <optional>
 #include <type_traits>
 #include <utility>
+#include <unordered_set>
 
 #include "common/EasyAssert.h"
 #include "index/scalar/ScalarIndexUtils.h"
@@ -30,6 +32,7 @@
 #include "index/Utils.h"
 #include "index/contracts/Registry.h"
 #include "index/scalar/sort/SortedIndexArtifact.h"
+#include "index/scalar/sort/SortedIndexFormat.h"
 
 namespace milvus::index {
 namespace {
@@ -392,14 +395,29 @@ class SortedArrayIndexBuilder::Impl {
 
 namespace {
 
+// NaNs have no position in the sorted order. Omit the posting, never
+// the row: validity is independent of the number of matching elements.
+template <typename T, typename Visitor>
+void
+VisitArrayPostings(const ArrayView& array, Visitor visit) {
+    for (int i = 0; i < array.length(); ++i) {
+        const auto element = ArrayValue<T>(array, i);
+        if constexpr (std::is_floating_point_v<T>) {
+            if (std::isnan(element)) {
+                continue;
+            }
+        }
+        visit(element);
+    }
+}
+
 template <typename T>
 class NumericArrayBuilderImpl final : public SortedArrayIndexBuilder::Impl {
  public:
     void
     AddRow(const ArrayView& value, int32_t coordinate) override {
-        for (int i = 0; i < value.length(); ++i) {
-            data_.emplace_back(ArrayValue<T>(value, i), coordinate);
-        }
+        VisitArrayPostings<T>(
+            value, [&](T element) { data_.emplace_back(element, coordinate); });
     }
 
     storage::ArtifactPtr
@@ -543,13 +561,279 @@ SortedArrayIndexBuilder::Build(const ScalarBuildInput<ArrayView>& input) && {
 
 namespace {
 
+// Each child writes the existing sorted layout in block-local coordinates.
+class BlockWriter final : public storage::IndexEntryWriter {
+ public:
+    BlockWriter(storage::IndexEntryWriter& parent, size_t id)
+        : parent_(parent), id_(id) {
+    }
+    void
+    WriteEntry(const std::string& name,
+               const void* bytes,
+               size_t size) override {
+        parent_.WriteEntry(sort_format::BlockEntry(id_, name), bytes, size);
+    }
+    void
+    WriteEntry(const std::string& name, int fd, size_t size) override {
+        parent_.WriteEntry(sort_format::BlockEntry(id_, name), fd, size);
+    }
+    size_t
+    GetTotalBytesWritten() const override {
+        return parent_.GetTotalBytesWritten();
+    }
+    void
+    Finish() override {
+    }
+    nlohmann::json
+    TakeMetadata() {
+        return std::move(meta_json_);
+    }
+
+ private:
+    storage::IndexEntryWriter& parent_;
+    size_t id_;
+};
+
+class BlockedSortedArtifact final : public storage::Artifact {
+ public:
+    BlockedSortedArtifact(SortedBuildParams params,
+                          size_t rows,
+                          std::vector<storage::ArtifactPtr> blocks)
+        : params_(params), rows_(rows), blocks_(std::move(blocks)) {
+    }
+    void
+    Serialize(storage::FileSink&) const override {
+        ThrowInfo(Unsupported, "row-blocked sorted indexes require packed V3");
+    }
+    void
+    Serialize(storage::IndexEntryWriter& writer) const override {
+        auto directory = nlohmann::json::array();
+        size_t start = 0;
+        for (size_t i = 0; i < blocks_.size(); ++i) {
+            BlockWriter block(writer, i);
+            const auto& child =
+                dynamic_cast<const SortedArtifact&>(*blocks_[i]);
+            child.Serialize(block);
+            block.PutMeta(std::string(sort_format::kBounds), child.Bounds());
+            block.PutMeta(std::string(sort_format::kValidCount),
+                          child.ValidCount());
+            auto record = block.TakeMetadata();
+            record[sort_format::kStartRow] = start;
+            start += record.at(sort_format::kNumRows).get<size_t>();
+            directory.push_back(std::move(record));
+        }
+        writer.PutMeta(std::string(sort_format::kBlockVersion),
+                       sort_format::kBlockedFormatVersion);
+        writer.PutMeta(std::string(sort_format::kValueType),
+                       static_cast<int>(params_.value_type));
+        writer.PutMeta(std::string(sort_format::kNumRows), rows_);
+        writer.PutMeta(std::string(sort_format::kNested), params_.nested);
+        writer.PutMeta(std::string(sort_format::kBlocks), std::move(directory));
+    }
+
+ private:
+    SortedBuildParams params_;
+    size_t rows_;
+    std::vector<storage::ArtifactPtr> blocks_;
+};
+
+struct BlockPolicy {
+    bool by_rows;
+    size_t limit;
+};
+
+BlockPolicy
+ParseBlockPolicy(const BuildParams& config) {
+    constexpr auto rows = "sort_block_rows";
+    constexpr auto bytes = "sort_block_bytes";
+    const auto strategy = config.find("sort_block_strategy");
+    if (strategy != config.end() && *strategy != "rows" &&
+        *strategy != "size") {
+        ThrowInfo(InvalidParameter, "sort_block_strategy must be rows or size");
+    }
+    const bool by_rows =
+        strategy == config.end() ? config.contains(rows) : *strategy == "rows";
+    if (config.contains(by_rows ? bytes : rows)) {
+        ThrowInfo(InvalidParameter, "conflicting STL_SORT block limits");
+    }
+    const auto key = by_rows ? rows : bytes;
+    const auto it = config.find(key);
+    if (it == config.end()) {
+        return {by_rows,
+                by_rows ? sort_format::kRowsPerBlock
+                        : sort_format::kDefaultBlockBytes};
+    }
+    const auto text = it->is_string() ? it->get<std::string>() : it->dump();
+    uint32_t limit = 0;
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, limit);
+    const uint32_t minimum = by_rows ? 1024 : 64 * 1024;
+    if (parsed.ec != std::errc{} || parsed.ptr != end || limit < minimum ||
+        limit > INT32_MAX) {
+        ThrowInfo(InvalidParameter,
+                  "{} must be an integer in [{}, 2147483647]",
+                  key,
+                  minimum);
+    }
+    return {by_rows, limit};
+}
+
+// Count serialized payload bytes, including bitmap rounding and dictionary
+// deduplication. Views borrow the input until the current block is flushed.
+class BlockSizer {
+ public:
+    explicit BlockSizer(DataType type)
+        : type_(type),
+          strings_(IsStringDataType(type)),
+          pair_bytes_(strings_ ? 0
+                               : sort_format::DispatchPackedNumeric(
+                                     type, []<typename U>() {
+                                         return sizeof(IndexStructure<U>);
+                                     })) {
+    }
+
+    template <typename T>
+    size_t
+    Append(const T& value, bool valid, size_t rows) {
+        if (valid) {
+            if constexpr (std::is_same_v<T, ArrayView>) {
+                if (!ScalarValueTypesMatch(value.get_element_type(), type_)) {
+                    ThrowInfo(DataTypeInvalid,
+                              "sorted array element type mismatch");
+                }
+                if (strings_) {
+                    for (int i = 0; i < value.length(); ++i) {
+                        AddString(ArrayValue<std::string_view>(value, i));
+                    }
+                } else if (type_ == DataType::FLOAT) {
+                    VisitArrayPostings<float>(
+                        value, [&](float) { data_bytes_ += pair_bytes_; });
+                } else if (type_ == DataType::DOUBLE) {
+                    VisitArrayPostings<double>(
+                        value, [&](double) { data_bytes_ += pair_bytes_; });
+                } else {
+                    data_bytes_ += pair_bytes_ * value.length();
+                }
+            } else if constexpr (std::is_same_v<T, std::string_view>) {
+                AddString(value);
+            } else {
+                data_bytes_ += sizeof(IndexStructure<T>);
+            }
+        }
+        const size_t aux = rows * sizeof(int32_t);
+        if (strings_) {
+            return data_bytes_ + sizeof(uint32_t) + sizeof(uint64_t) + aux +
+                   (rows + 7) / 8;
+        }
+        return data_bytes_ + aux + ((rows + 63) / 64) * sizeof(uint64_t);
+    }
+
+    void
+    Reset() {
+        data_bytes_ = 0;
+        dictionary_.clear();
+    }
+
+ private:
+    void
+    AddString(std::string_view value) {
+        // Two offsets and two lengths per distinct value, one posting per occurrence.
+        if (dictionary_.insert(value).second) {
+            data_bytes_ += 4 * sizeof(uint32_t) + value.size();
+        }
+        data_bytes_ += sizeof(uint32_t);
+    }
+
+    DataType type_;
+    bool strings_;
+    size_t pair_bytes_;
+    size_t data_bytes_{0};
+    std::unordered_set<std::string_view> dictionary_;
+};
+
+template <typename T, typename Builder>
+class BlockedSortedBuilder final
+    : public IArtifactBuilder<ScalarBuildInput<T>> {
+ public:
+    BlockedSortedBuilder(SortedBuildParams params, BlockPolicy policy)
+        : params_(params), policy_(policy) {
+    }
+    storage::ArtifactPtr
+        Build(const ScalarBuildInput<T>& input) &&
+        override {
+        std::vector<storage::ArtifactPtr> blocks;
+        std::vector<ScalarBuildBatch<T>> slices;
+        size_t rows = 0;
+        size_t buffered = 0;
+        BlockSizer sizer(params_.value_type);
+        auto flush = [&] {
+            sizer.Reset();
+            blocks.push_back(Builder(params_).Build({slices}));
+            buffered = 0;
+            slices.clear();
+        };
+        for (const auto& batch : input.batches) {
+            CheckAppend(rows, batch.values.size());
+            rows += batch.values.size();
+            size_t begin = 0;
+            auto add_slice = [&](size_t end) {
+                if (begin < end) {
+                    slices.push_back({batch.values.subspan(begin, end - begin),
+                                      batch.validity.Subview(begin)});
+                    begin = end;
+                }
+            };
+            for (size_t pos = 0; pos < batch.values.size(); ++pos) {
+                const bool valid = !batch.validity || batch.validity[pos];
+                const auto used =
+                    policy_.by_rows
+                        ? buffered + 1
+                        : sizer.Append(batch.values[pos], valid, buffered + 1);
+                if (buffered && used > policy_.limit) {
+                    // Never split one coordinate, even for an oversized array.
+                    add_slice(pos);
+                    flush();
+                    if (!policy_.by_rows) {
+                        sizer.Append(batch.values[pos], valid, 1);
+                    }
+                }
+                ++buffered;
+            }
+            add_slice(batch.values.size());
+        }
+        if (buffered) {
+            flush();
+        }
+        if (rows == 0) {
+            ThrowInfo(DataIsEmpty, "sorted index cannot build empty input");
+        }
+        return std::make_unique<BlockedSortedArtifact>(
+            params_, rows, std::move(blocks));
+    }
+
+ private:
+    SortedBuildParams params_;
+    BlockPolicy policy_;
+};
+
+template <typename T, typename Builder>
+std::unique_ptr<IArtifactBuilder<ScalarBuildInput<T>>>
+MakeSortedBuilder(const BuildParams& config, SortedBuildParams params) {
+    if (sort_format::EngineVersion(config) >=
+        sort_format::kMinBlockedEngineVersion) {
+        return std::make_unique<BlockedSortedBuilder<T, Builder>>(
+            params, ParseBlockPolicy(config));
+    }
+    return std::make_unique<Builder>(params);
+}
+
 template <typename T>
 bool
 RegisterSortedBuilder() {
     BuilderRegistry<ScalarBuildInput<T>>::Instance().Register(
         families::kSort, [](const BuildParams& params) {
-            return std::make_unique<SortedIndexBuilder<T>>(
-                ParseBuildParams(params, CppDataType<T>(), false));
+            return MakeSortedBuilder<T, SortedIndexBuilder<T>>(
+                params, ParseBuildParams(params, CppDataType<T>(), false));
         });
     return true;
 }
@@ -563,8 +847,9 @@ const bool kRegistered =
 const bool kStringRegistered = [] {
     BuilderRegistry<ScalarBuildInput<std::string_view>>::Instance().Register(
         families::kSort, [](const BuildParams& params) {
-            return std::make_unique<SortedStringIndexBuilder>(
-                ParseBuildParams(params, DataType::VARCHAR, false));
+            return MakeSortedBuilder<std::string_view,
+                                     SortedStringIndexBuilder>(
+                params, ParseBuildParams(params, DataType::VARCHAR, false));
         });
     return true;
 }();
@@ -578,7 +863,8 @@ const bool kArrayRegistered = [] {
                 ThrowInfo(DataTypeInvalid,
                           "sorted ARRAY builder requires array_element_type");
             }
-            return std::make_unique<SortedArrayIndexBuilder>(std::move(parsed));
+            return MakeSortedBuilder<ArrayView, SortedArrayIndexBuilder>(
+                params, parsed);
         });
     return true;
 }();
