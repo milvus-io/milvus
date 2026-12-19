@@ -138,35 +138,17 @@ BuildChunkBuffer(int64_t row_num,
 
 std::vector<char>
 BuildNullableVectorArrayChunkBuffer() {
-    const auto bitmap_bytes = (kVectorArrayRows + 7) / 8;
-    const auto header_bytes = sizeof(uint32_t) * (kVectorArrayRows * 2 + 1);
+    const auto offsets_begin =
+        ArrayColumnLayout::NodeDataOffset(kVectorArrayRows, true);
+    const auto payload_offset =
+        offsets_begin + sizeof(ArrayOffset) * (kVectorArrayRows + 1);
     const std::array<float, 6> payload{1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F};
     const auto payload_bytes = payload.size() * sizeof(float);
-
-    std::vector<char> buf(
-        bitmap_bytes + header_bytes + payload_bytes + MMAP_ARRAY_PADDING, 0);
-    buf[0] = 0b00001101;  // rows 0, 2, and 3 are valid; row 1 is null.
-
-    const auto payload_offset =
-        static_cast<uint32_t>(bitmap_bytes + header_bytes);
-    const auto row0_end =
-        payload_offset + static_cast<uint32_t>(kVectorArrayDim * sizeof(float));
-    const auto row3_end =
-        row0_end + static_cast<uint32_t>(2 * kVectorArrayDim * sizeof(float));
-    const std::array<uint32_t, kVectorArrayRows * 2 + 1> header{
-        payload_offset,
-        1,
-        row0_end,
-        0,
-        row0_end,
-        0,
-        row0_end,
-        2,
-        row3_end,
-    };
-    std::memcpy(buf.data() + bitmap_bytes,
-                header.data(),
-                header.size() * sizeof(uint32_t));
+    std::vector<char> buf(payload_offset + payload_bytes + MMAP_ARRAY_PADDING,
+                          0);
+    buf[0] = 0b00001101;
+    const std::array<ArrayOffset, kVectorArrayRows + 1> offsets{0, 1, 1, 1, 3};
+    std::memcpy(buf.data() + offsets_begin, offsets.data(), sizeof(offsets));
     std::memcpy(buf.data() + payload_offset, payload.data(), payload_bytes);
     return buf;
 }

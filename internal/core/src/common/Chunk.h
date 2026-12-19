@@ -16,6 +16,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -27,6 +28,7 @@
 
 #include "cachinglayer/Utils.h"
 #include "common/Array.h"
+#include "common/ArrayColumnLayout.h"
 #include "common/EasyAssert.h"
 #include "common/Span.h"
 #include "common/TypeTraits.h"
@@ -401,250 +403,222 @@ class StringChunk : public Chunk {
 using JSONChunk = StringChunk;
 using GeometryChunk = StringChunk;
 
-// An ArrayChunk is a class that represents a collection of arrays stored in a contiguous memory block.
-// It is initialized with the number of rows, a pointer to the data, the size of the data, the element type,
-// and a boolean indicating whether the data can contain null values. The data is accessed using offsets and lengths,
-// which are stored after an optional null bitmap. Each array is represented by a range in the data block.
-//
-// Example of a valid ArrayChunk:
-//
-// Suppose we have a data block containing arrays of integers [1, 2, 3], [4, 5], and [6, 7, 8, 9], and we want to
-// create an ArrayChunk for these arrays. The data block might look like this:
-//
-// [null_bitmap][offsets_lens][array_data]
-// [00000000] [29, 3, 41, 2, 49, 4, 65] [1, 2, 3, 4, 5, 6, 7, 8, 9]
-//
-// For string arrays, the structure is more complex as each string element needs its own offset:
-// [null_bitmap][offsets_lens][array1_offsets][array1_data][array2_offsets][array2_data][array3_offsets][array3_data]
-// [00000000] [29, 3, 53, 2, 69, 4, 101] [0, 5, 11, 16] ["hello", "world", "!"] [0, 3, 6] ["foo", "bar"] [0, 6, 12, 18, 24] ["apple", "orange", "banana", "grape"]
-//
-// Here, the null_bitmap is empty (indicating no nulls), the offsets_lens array contains pairs of (offset, length)
-// for each array, and the array_data contains the actual array elements.
-//
-// ArrayChunk exampleChunk(3, dataPointer, dataSize, DataType::INT32, false);
-//
-// In this example, 'exampleChunk' is an ArrayChunk with 3 rows, a pointer to the data stored in 'dataPointer',
-// a total data size of 'dataSize', element type INT32, and it does not support nullability.
-
-class ArrayChunk : public Chunk {
+// The vector leaf interprets compact payloads and logical element validity.
+// Physical prefixes are stored per list row, never per logical element. For
+// non-nullable elements, the logical list offsets are also physical prefixes.
+class VectorArrayLeafChunk final : public Chunk {
  public:
-    ArrayChunk(int32_t row_nums,
-               char* data,
-               uint64_t size,
-               milvus::DataType element_type,
-               bool nullable,
-               std::shared_ptr<ChunkMmapGuard> chunk_mmap_guard)
-        : Chunk(row_nums, data, size, nullable, chunk_mmap_guard),
-          element_type_(element_type) {
-        auto null_bitmap_bytes_num = 0;
-        if (nullable) {
-            null_bitmap_bytes_num = (row_nums + 7) / 8;
+    VectorArrayLeafChunk(int64_t dim,
+                         DataType element_type,
+                         std::span<const ArrayOffset> logical_offsets,
+                         char* data,
+                         uint64_t size,
+                         bool nullable,
+                         std::shared_ptr<ChunkMmapGuard> guard)
+        : Chunk(logical_offsets.back(), data, size, nullable, std::move(guard)),
+          dim_(dim),
+          element_type_(element_type),
+          logical_offsets_(logical_offsets) {
+        AssertInfo(dim > 0, "invalid vector dimension {}", dim);
+        const auto width = vector_bytes_per_element(element_type, dim);
+        size_t prefix = 0;
+        if (nullable_) {
+            prefix = ArrayColumnLayout::AlignUp(
+                ArrayColumnLayout::BitmapBytes(row_nums_));
+            const auto offsets_bytes = logical_offsets.size_bytes();
+            if (size < prefix || size - prefix < offsets_bytes) {
+                ThrowInfo(
+                    DataFormatBroken,
+                    "vector leaf size {} is smaller than metadata size {}",
+                    size,
+                    prefix + offsets_bytes);
+            }
+            AssertInfo(reinterpret_cast<uintptr_t>(data + prefix) %
+                               alignof(ArrayOffset) ==
+                           0,
+                       "vector physical offsets must be aligned");
+            physical_offsets_ = {
+                reinterpret_cast<const ArrayOffset*>(data + prefix),
+                logical_offsets.size()};
+            prefix += offsets_bytes;
+            AssertInfo(physical_offsets_.front() == 0 &&
+                           std::is_sorted(physical_offsets_.begin(),
+                                          physical_offsets_.end()),
+                       "invalid vector physical offsets");
+            for (size_t row = 0; row + 1 < logical_offsets.size(); ++row) {
+                const auto count =
+                    TargetBitmapView(
+                        reinterpret_cast<uint8_t*>(data),
+                        logical_offsets[row],
+                        logical_offsets[row + 1] - logical_offsets[row])
+                        .count();
+                AssertInfo(
+                    physical_offsets_[row + 1] - physical_offsets_[row] ==
+                        count,
+                    "vector row {} physical count disagrees with validity",
+                    row);
+            }
+        } else {
+            physical_offsets_ = logical_offsets;
         }
-        offsets_lens_ =
-            reinterpret_cast<uint32_t*>(data + null_bitmap_bytes_num);
+        if (prefix > size ||
+            physical_offsets_.back() > (size - prefix) / width ||
+            physical_offsets_.back() * width != size - prefix) {
+            ThrowInfo(
+                DataFormatBroken,
+                "vector leaf payload size does not match physical count {}",
+                physical_offsets_.back());
+        }
+        payload_ = data + prefix;
     }
 
-    ArrayView
-    View(int idx) const {
-        int idx_off = 2 * idx;
-        auto offset = offsets_lens_[idx_off];
-        auto len = offsets_lens_[idx_off + 1];
-        auto next_offset = offsets_lens_[idx_off + 2];
-        auto data_ptr = data_ + offset;
-        uint32_t offsets_bytes_len = 0;
-        uint32_t* offsets_ptr = nullptr;
-        if (IsStringDataType(element_type_)) {
-            offsets_bytes_len = len * sizeof(uint32_t);
-            offsets_ptr = reinterpret_cast<uint32_t*>(data_ptr);
-        }
-
-        return ArrayView(data_ptr + offsets_bytes_len,
-                         len,
-                         next_offset - offset - offsets_bytes_len,
-                         element_type_,
-                         offsets_ptr);
-    }
-
-    std::pair<std::vector<ArrayView>, FixedVector<bool>>
-    ViewsByOffsets(const FixedVector<int32_t>& offsets) {
-        std::vector<ArrayView> views;
-        FixedVector<bool> valid_res;
-        size_t size = offsets.size();
-        views.reserve(size);
-        valid_res.reserve(size);
-        for (auto i = 0; i < size; ++i) {
-            views.emplace_back(View(offsets[i]));
-            valid_res.emplace_back(isValid(offsets[i]));
-        }
-        return {std::move(views), std::move(valid_res)};
-    }
-
-    std::pair<std::vector<ArrayView>, ValidityView>
-    Views(std::optional<std::pair<int64_t, int64_t>> offset_len =
-              std::nullopt) const {
-        auto start_offset = 0;
-        auto len = row_nums_;
-        if (offset_len.has_value()) {
-            start_offset = offset_len->first;
-            len = offset_len->second;
-            AssertInfo(start_offset >= 0 && start_offset < row_nums_,
-                       "Retrieve array views with out-of-bound offset:{}, "
-                       "len:{}, wrong",
-                       start_offset,
-                       len);
-            AssertInfo(len > 0 && len <= row_nums_,
-                       "Retrieve array views with out-of-bound offset:{}, "
-                       "len:{}, wrong",
-                       start_offset,
-                       len);
-            AssertInfo(start_offset + len <= row_nums_,
-                       "Retrieve array views with out-of-bound offset:{}, "
-                       "len:{}, wrong",
-                       start_offset,
-                       len);
-        }
-        std::vector<ArrayView> views;
-        views.reserve(len);
-        auto end_offset = start_offset + len;
-        for (auto i = start_offset; i < end_offset; i++) {
-            views.emplace_back(View(i));
-        }
-        return {std::move(views), Validity(start_offset)};
+    const char*
+    Data() const override {
+        return payload_;
     }
 
     const char*
     ValueAt(int64_t idx) const override {
-        ThrowInfo(ErrorCode::Unsupported,
-                  "ArrayChunk::ValueAt is not supported");
+        const auto physical = LogicalToPhysical(idx);
+        return physical < 0 ? nullptr
+                            : payload_ + physical * vector_bytes_per_element(
+                                                        element_type_, dim_);
     }
 
-    // Element count of row idx, read from the offsets table without
-    // touching the element data.
-    uint32_t
-    LengthAt(int64_t idx) const {
-        return offsets_lens_[2 * idx + 1];
+    const size_t*
+    PhysicalOffsets() const {
+        static_assert(std::is_same_v<size_t, ArrayOffset>);
+        return physical_offsets_.data();
+    }
+
+    int64_t
+    PhysicalElementCount() const {
+        return physical_offsets_.back();
+    }
+
+    const uint8_t*
+    ElementValidity() const {
+        return nullable_ ? reinterpret_cast<const uint8_t*>(data_) : nullptr;
+    }
+
+    // Null elements have no physical vector and map to -1.
+    int64_t
+    LogicalToPhysical(int64_t logical) const {
+        AssertInfo(logical >= 0 && logical < row_nums_,
+                   "vector logical offset {} out of range {}",
+                   logical,
+                   row_nums_);
+        if (!nullable_) {
+            return logical;
+        }
+        const auto* validity = reinterpret_cast<const uint8_t*>(data_);
+        if (((validity[logical >> 3] >> (logical & 7)) & 1) == 0) {
+            return -1;
+        }
+        const auto row =
+            std::upper_bound(
+                logical_offsets_.begin(), logical_offsets_.end(), logical) -
+            logical_offsets_.begin() - 1;
+        return physical_offsets_[row] +
+               TargetBitmapView(reinterpret_cast<uint8_t*>(data_),
+                                logical_offsets_[row],
+                                logical - logical_offsets_[row])
+                   .count();
+    }
+
+    int64_t
+    PhysicalToLogical(int64_t physical) const {
+        AssertInfo(physical >= 0 && physical < PhysicalElementCount(),
+                   "vector physical offset {} out of range {}",
+                   physical,
+                   PhysicalElementCount());
+        if (!nullable_) {
+            return physical;
+        }
+        const auto row =
+            std::upper_bound(
+                physical_offsets_.begin(), physical_offsets_.end(), physical) -
+            physical_offsets_.begin() - 1;
+        auto remaining = physical - physical_offsets_[row];
+        const auto bits =
+            TargetBitmapView(reinterpret_cast<uint8_t*>(data_), 0, row_nums_);
+        for (auto logical = logical_offsets_[row];
+             logical < logical_offsets_[row + 1];
+             ++logical) {
+            if (bits[logical] && remaining-- == 0) {
+                return logical;
+            }
+        }
+        ThrowInfo(DataFormatBroken,
+                  "vector physical offset has no logical slot");
+    }
+
+    VectorArrayView
+    View(size_t row) const {
+        const auto logical_begin = logical_offsets_[row];
+        const auto length = logical_offsets_[row + 1] - logical_begin;
+        AssertInfo(length <= std::numeric_limits<int>::max(),
+                   "vector array row length {} exceeds int range",
+                   length);
+        const auto physical_begin = physical_offsets_[row];
+        const auto width = vector_bytes_per_element(element_type_, dim_);
+        return VectorArrayView(
+            payload_ + physical_begin * width,
+            dim_,
+            length,
+            (physical_offsets_[row + 1] - physical_begin) * width,
+            element_type_,
+            nullable_
+                ? TargetBitmapView(
+                      reinterpret_cast<uint8_t*>(data_), logical_begin, length)
+                : TargetBitmapView(),
+            nullable_);
     }
 
  private:
-    milvus::DataType element_type_;
-    uint32_t* offsets_lens_;
+    int64_t dim_;
+    DataType element_type_;
+    std::span<const ArrayOffset> logical_offsets_;
+    std::span<const ArrayOffset> physical_offsets_;
+    char* payload_{nullptr};
 };
 
-// A VectorArrayChunk is similar to an ArrayChunk but is specialized for storing arrays of vectors.
-// Key differences and characteristics:
-// - Nullable fields use a null bitmap plus compact payload for valid rows.
-// - Fixed Vector Dimensions: All vectors within a VectorArrayChunk have the same, fixed dimension, specified at creation.
-//   However, each row (array of vectors) can contain a variable number of these fixed-dimension vectors.
-//
-// Due to these characteristics, the data layout is simpler:
-// Legacy: [row_bitmap?][(byte_offset, physical_count)*rows][final_offset]
-//         [all_vector_data_concatenated].
-// Element-nullable: the same header, followed by [logical_count*rows]
-//         [element_bitmap for all logical elements][compact valid vectors].
-// Null rows have zero logical and physical elements. The offsets exposed by
-// Offsets() count physical vectors, not logical elements.
-// offsets_ and logical_offsets_ are prefix sums computed on the heap when the
-// chunk is constructed; neither vector is stored in the mmap file.
-// Stored byte offsets and counts are uint32_t; byte offsets are from the chunk
-// start. Bitmaps are LSB-first (1 = valid). No alignment padding is inserted.
-// One zero byte (MMAP_ARRAY_PADDING) follows the payload, outside final_offset.
-//
-// Legacy example (FloatVector, dim=3, nullable=false, element_nullable=false):
-// Rows: [[1, 2, 3], [4, 5, 6], [7, 8, 9]], [[10, 11, 12]],
-//       [[13, 14, 15], [16, 17, 18]].
-// [offsets_lens][all_vector_data_concatenated][padding]
-// [28, 3, 64, 1, 76, 2, 100] [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18] [0x00]
-// Header=28 bytes, each vector=12 bytes, payload=72 bytes, total size=101 bytes.
-// Offsets() = [0, 3, 4, 6].
-//
-// Element-nullable example (FloatVector, dim=2, nullable=true, element_nullable=true):
-// Rows: [[1, 2], null, [3, 4]], null, [], [null], [[5, 6]].
-// [row_bitmap][offsets_lens][logical_count][element_bitmap][compact_vector_data][padding]
-// [0xFD] [66, 2, 82, 0, 82, 0, 82, 0, 82, 1, 90] [3, 0, 0, 1, 1] [0x15] [1, 2, 3, 4, 5, 6] [0x00]
-// Row bits 0..4: [1, 0, 1, 1, 1]; unused high bits remain 1 in the row bitmap.
-// Element bits 0..4: [1, 0, 1, 0, 1]; unused high bits are 0 in the element bitmap.
-// Byte starts: row_bitmap=0, offsets_lens=1, logical_count=45,
-// element_bitmap=65, payload=66, padding=90; total size=91 bytes.
-// Sizes: 1 + 44 + 20 + 1 + (3 vectors * 8 bytes) + 1 bytes, respectively.
-// Offsets() = [0, 2, 2, 2, 2, 3]; logical_offsets_ = [0, 3, 3, 3, 4, 5].
-// Row 1 (null) and row 2 (empty) differ only in the row bitmap.
-// Row 3 has logical_count=1, physical_count=0, and one invalid element bit.
-// Row 4 starts at byte 82, right after row 0's two vectors: rows 1-3 own no
-// payload, so their byte offsets repeat 82 and Offsets() stays at 2 until row 4.
+// Typed vector access over the logical list layer shared with scalar arrays.
+// These bytes are query-node-local and are rebuilt from the stored Arrow list.
 class VectorArrayChunk : public Chunk {
  public:
     VectorArrayChunk(int64_t dim,
                      int32_t row_nums,
                      char* data,
                      uint64_t size,
-                     milvus::DataType element_type,
+                     DataType element_type,
                      std::shared_ptr<ChunkMmapGuard> chunk_mmap_guard,
                      bool nullable,
                      bool element_nullable = false)
         : Chunk(row_nums, data, size, nullable, chunk_mmap_guard),
-          dim_(dim),
-          element_type_(element_type),
           element_nullable_(element_nullable) {
-        const uint64_t rows = row_nums_;
-        const uint64_t null_bitmap_bytes_num = nullable_ ? (rows + 7) / 8 : 0;
-        // Header: [row_bitmap?][(byte_offset, physical_count)*rows]
-        // [final_offset], then [logical_count*rows] when element-nullable.
-        uint64_t header_end =
-            null_bitmap_bytes_num + (rows * 2 + 1) * sizeof(uint32_t);
-        if (element_nullable_) {
-            header_end += rows * sizeof(uint32_t);
-        }
-        if (row_nums_ < 0 || size < header_end) {
-            ThrowInfo(ErrorCode::DataFormatBroken,
-                      "VectorArrayChunk size {} is too small for the header "
-                      "of {} rows ({} bytes)",
+        if (row_nums < 0 || size < MMAP_ARRAY_PADDING ||
+            size - MMAP_ARRAY_PADDING <
+                ArrayColumnLayout::NodeDataOffset(row_nums, nullable) +
+                    (static_cast<uint64_t>(row_nums) + 1) *
+                        sizeof(ArrayOffset)) {
+            ThrowInfo(DataFormatBroken,
+                      "vector array chunk size {} is too small for {} rows",
                       size,
-                      row_nums_,
-                      header_end);
+                      row_nums);
         }
-        offsets_lens_ =
-            reinterpret_cast<uint32_t*>(data + null_bitmap_bytes_num);
-        uint64_t payload_begin = header_end;
-        if (element_nullable_) {
-            const auto* logical_lengths = offsets_lens_ + rows * 2 + 1;
-            uint64_t logical_count = 0;
-            for (uint64_t i = 0; i < rows; ++i) {
-                logical_count += logical_lengths[i];
-            }
-            payload_begin += (logical_count + 7) / 8;
-        }
-        const uint64_t payload_start = offsets_lens_[0];
-        const uint64_t payload_end = offsets_lens_[rows * 2];
-        if (payload_start < payload_begin || payload_end < payload_start ||
-            payload_end > size) {
-            ThrowInfo(ErrorCode::DataFormatBroken,
-                      "VectorArrayChunk of {} rows has payload [{}, {}) that "
-                      "does not fit between metadata end {} and chunk size {}",
-                      row_nums_,
-                      payload_start,
-                      payload_end,
-                      payload_begin,
-                      size);
-        }
-
-        auto offset = 0;
-        offsets_.reserve(row_nums_ + 1);
-        offsets_.push_back(offset);
-        for (int64_t i = 0; i < row_nums_; i++) {
-            offset += offsets_lens_[i * 2 + 1];
-            offsets_.push_back(offset);
-        }
-        if (element_nullable_) {
-            logical_lengths_ = offsets_lens_ + row_nums_ * 2 + 1;
-            element_bitmap_ =
-                reinterpret_cast<uint8_t*>(logical_lengths_ + row_nums_);
-            logical_offsets_.reserve(row_nums_ + 1);
-            logical_offsets_.push_back(0);
-            for (int64_t i = 0; i < row_nums_; ++i) {
-                logical_offsets_.push_back(logical_offsets_.back() +
-                                           logical_lengths_[i]);
-            }
-        }
+        layout_.Initialize(data, size - MMAP_ARRAY_PADDING, row_nums, nullable);
+        const auto header_size =
+            ArrayColumnLayout::NodeDataOffset(row_nums, nullable) +
+            layout_.offsets().size_bytes();
+        leaf_ = std::make_unique<VectorArrayLeafChunk>(
+            dim,
+            element_type,
+            layout_.offsets(),
+            data + header_size,
+            size - header_size - MMAP_ARRAY_PADDING,
+            element_nullable,
+            std::move(chunk_mmap_guard));
     }
 
     VectorArrayView
@@ -710,13 +684,22 @@ class VectorArrayChunk : public Chunk {
 
     const char*
     Data() const override {
-        return data_ + offsets_lens_[0];
+        return leaf_->Data();
     }
 
     const size_t*
     Offsets() const {
-        // Prefix counts of physically stored vectors (null elements excluded).
-        return offsets_.data();
+        return leaf_->PhysicalOffsets();
+    }
+
+    std::span<const ArrayOffset>
+    LogicalOffsets() const {
+        return layout_.offsets();
+    }
+
+    const VectorArrayLeafChunk&
+    child() const {
+        return *leaf_;
     }
 
     bool
@@ -724,56 +707,40 @@ class VectorArrayChunk : public Chunk {
         return element_nullable_;
     }
 
-    // Number of physically stored vectors in this chunk.
     int64_t
     PhysicalElementCount() const {
-        return static_cast<int64_t>(offsets_.back());
+        return leaf_->PhysicalElementCount();
     }
 
-    // Number of logical elements in this chunk, null elements included.
     int64_t
     LogicalElementCount() const {
-        return element_nullable_ ? static_cast<int64_t>(logical_offsets_.back())
-                                 : PhysicalElementCount();
+        return layout_.offsets().back();
     }
 
-    // Element validity bitmap over the chunk's logical elements (LSB-first,
-    // 1 = valid). nullptr when the chunk is not element-nullable.
     const uint8_t*
     ElementValidity() const {
-        return element_bitmap_;
+        return leaf_->ElementValidity();
+    }
+
+    int64_t
+    LogicalToPhysical(int64_t logical) const {
+        return leaf_->LogicalToPhysical(logical);
+    }
+
+    int64_t
+    PhysicalToLogical(int64_t physical) const {
+        return leaf_->PhysicalToLogical(physical);
     }
 
  private:
     VectorArrayView
     ViewUnchecked(int64_t idx) const {
-        int idx_off = 2 * idx;
-        auto offset = offsets_lens_[idx_off];
-        auto len = offsets_lens_[idx_off + 1];
-        auto next_offset = offsets_lens_[idx_off + 2];
-        auto data_ptr = data_ + offset;
-        if (element_nullable_) {
-            return VectorArrayView(data_ptr,
-                                   dim_,
-                                   logical_lengths_[idx],
-                                   next_offset - offset,
-                                   element_type_,
-                                   TargetBitmapView(element_bitmap_,
-                                                    logical_offsets_[idx],
-                                                    logical_lengths_[idx]),
-                                   true);
-        }
-        return VectorArrayView(
-            data_ptr, dim_, len, next_offset - offset, element_type_);
+        return leaf_->View(idx);
     }
-    int64_t dim_;
-    uint32_t* offsets_lens_;
-    uint32_t* logical_lengths_{nullptr};
-    uint8_t* element_bitmap_{nullptr};
-    milvus::DataType element_type_;
-    bool element_nullable_{false};
-    std::vector<size_t> offsets_;
-    std::vector<size_t> logical_offsets_;
+
+    bool element_nullable_;
+    ArrayColumnLayout layout_;
+    std::unique_ptr<VectorArrayLeafChunk> leaf_;
 };
 
 class SparseFloatVectorChunk : public Chunk {

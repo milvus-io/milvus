@@ -932,14 +932,30 @@ class ConcurrentVector<Json> : public ConcurrentVectorImpl<Json, true> {
 
 template <>
 class ConcurrentVector<Array> : public ConcurrentVectorImpl<Array, true> {
+    using Base = ConcurrentVectorImpl<Array, true>;
+
  public:
     explicit ConcurrentVector(
         int64_t size_per_chunk,
         storage::MmapChunkDescriptorPtr mmap_descriptor = nullptr,
-        ThreadSafeValidDataPtr valid_data_ptr = nullptr)
-        : ConcurrentVectorImpl<Array, true>::ConcurrentVectorImpl(
-              1, size_per_chunk, std::move(mmap_descriptor), valid_data_ptr) {
+        ThreadSafeValidDataPtr valid_data_ptr = nullptr,
+        std::shared_ptr<const proto::schema::TypeSchema> array_type = nullptr)
+        : Base(1, size_per_chunk, std::move(mmap_descriptor), valid_data_ptr),
+          array_type_(std::move(array_type)) {
     }
+
+    using Base::set_data_raw;
+
+    void
+    set_data_raw(ssize_t element_offset,
+                 const void* source,
+                 ssize_t element_count) override;
+
+    void
+    set_data_raw(ssize_t element_offset,
+                 ssize_t element_count,
+                 const DataArray* data,
+                 const FieldMeta& field_meta) override;
 
     ArrayView
     view_element(ssize_t element_index) const {
@@ -947,6 +963,10 @@ class ConcurrentVector<Array> : public ConcurrentVectorImpl<Array, true> {
         auto chunk_offset = element_index % size_per_chunk_;
         return chunks_ptr_->view_element(chunk_id, chunk_offset);
     }
+
+ private:
+    std::once_flag array_type_once_;
+    std::shared_ptr<const proto::schema::TypeSchema> array_type_;
 };
 
 template <>

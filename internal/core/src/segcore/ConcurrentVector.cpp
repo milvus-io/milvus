@@ -218,54 +218,16 @@ VectorBase::set_data_raw(ssize_t element_offset,
     }
 }
 
+namespace {
+
+template <typename ArrayType>
 void
-ConcurrentVector<ArrayValue>::set_data_raw(ssize_t element_offset,
-                                           ssize_t element_count,
-                                           const DataArray* data,
-                                           const FieldMeta& field_meta) {
-    const auto& array_data = FIELD_DATA(data, array);
-    std::call_once(array_type_once_, [&] {
-        array_type_ = std::make_shared<const proto::schema::TypeSchema>(
-            field_meta.get_array_type_schema());
-    });
-
-    const auto& validity = GetFieldDataRowValidData(*data);
-    const bool has_validity = validity.size() == element_count;
-    ssize_t valid_count = 0;
-    if (has_validity) {
-        for (ssize_t i = 0; i < element_count; ++i) {
-            valid_count += validity.Get(i);
-        }
-    }
-    const bool compact = has_validity && array_data.size() == valid_count &&
-                         array_data.size() != element_count;
-    AssertInfo(array_data.size() == element_count || compact,
-               "native list payload has {} rows, expected {} dense or {} "
-               "compact rows",
-               array_data.size(),
-               element_count,
-               valid_count);
-    ScalarFieldProto null_row;
-    std::vector<const ScalarFieldProto*> rows;
-    rows.reserve(element_count);
-    ssize_t physical = 0;
-    for (ssize_t i = 0; i < element_count; ++i) {
-        if (compact && !validity.Get(i)) {
-            rows.push_back(&null_row);
-        } else {
-            rows.push_back(
-                &array_data.Get(static_cast<int>(compact ? physical++ : i)));
-        }
-    }
-
-    set_proto_rows(
-        element_offset,
-        std::span<const ScalarFieldProto* const>(rows.data(), rows.size()));
-}
-
-void
-ConcurrentVector<ArrayValue>::set_proto_rows(
-    ssize_t element_offset, std::span<const ScalarFieldProto* const> rows) {
+SetArrayProtoRows(
+    const std::shared_ptr<ChunkVectorBase<ArrayType>>& chunks_ptr,
+    int64_t size_per_chunk,
+    ssize_t element_offset,
+    std::span<const ScalarFieldProto* const> rows,
+    const std::shared_ptr<const proto::schema::TypeSchema>& array_type) {
     if (rows.empty()) {
         return;
     }
@@ -275,28 +237,26 @@ ConcurrentVector<ArrayValue>::set_proto_rows(
 
     int64_t chunk_num;
     int64_t allocation_chunk_size;
-    if (size_per_chunk_ == MAX_ROW_COUNT) {
+    if (size_per_chunk == MAX_ROW_COUNT) {
         chunk_num = 1;
         allocation_chunk_size = end_offset;
     } else {
-        chunk_num = upper_div(end_offset, size_per_chunk_);
-        allocation_chunk_size = size_per_chunk_;
+        chunk_num = upper_div(end_offset, size_per_chunk);
+        allocation_chunk_size = size_per_chunk;
     }
-    chunks_ptr_->emplace_to_at_least(chunk_num, allocation_chunk_size);
+    chunks_ptr->emplace_to_at_least(chunk_num, allocation_chunk_size);
 
     using ArrayChunkVector =
-        ThreadSafeChunkVector<ArrayValue,
-                              VariableLengthChunk<ArrayValue>,
-                              true>;
-    auto* chunks = static_cast<ArrayChunkVector*>(chunks_ptr_.get());
+        ThreadSafeChunkVector<ArrayType, VariableLengthChunk<ArrayType>, true>;
+    auto* chunks = static_cast<ArrayChunkVector*>(chunks_ptr.get());
 
     ssize_t current_offset = element_offset;
     size_t source_offset = 0;
     while (source_offset < rows.size()) {
-        const auto chunk_id = current_offset / size_per_chunk_;
-        const auto chunk_offset = current_offset % size_per_chunk_;
+        const auto chunk_id = current_offset / size_per_chunk;
+        const auto chunk_offset = current_offset % size_per_chunk;
         const auto remaining_in_chunk =
-            static_cast<ssize_t>(size_per_chunk_ - chunk_offset);
+            static_cast<ssize_t>(size_per_chunk - chunk_offset);
         const auto remaining_rows =
             static_cast<ssize_t>(rows.size() - source_offset);
         const auto copy_count = std::min(remaining_in_chunk, remaining_rows);
@@ -304,10 +264,159 @@ ConcurrentVector<ArrayValue>::set_proto_rows(
             chunk_id,
             static_cast<size_t>(chunk_offset),
             rows.subspan(source_offset, static_cast<size_t>(copy_count)),
-            array_type_);
+            array_type);
         current_offset += copy_count;
         source_offset += static_cast<size_t>(copy_count);
     }
+}
+
+std::vector<const ScalarFieldProto*>
+GetArrayProtoRows(const DataArray& data,
+                  ssize_t element_count,
+                  const ScalarFieldProto& null_row,
+                  const ScalarFieldProto* legacy_empty) {
+    const auto& array_data = FIELD_DATA((&data), array);
+    const auto& validity = GetFieldDataRowValidData(data);
+    const bool has_validity = validity.size() == element_count;
+    ssize_t valid_count = 0;
+    if (has_validity) {
+        for (ssize_t i = 0; i < element_count; ++i) {
+            valid_count += validity.Get(i);
+        }
+    }
+    const bool compact = has_validity && array_data.size() == valid_count &&
+                         array_data.size() != element_count;
+    AssertInfo(
+        array_data.size() == element_count || compact,
+        "array payload has {} rows, expected {} dense or {} compact rows",
+        array_data.size(),
+        element_count,
+        valid_count);
+    std::vector<const ScalarFieldProto*> rows;
+    rows.reserve(element_count);
+    ssize_t physical = 0;
+    for (ssize_t i = 0; i < element_count; ++i) {
+        // Native dense rows carry typed placeholders. The segment keeps
+        // their row validity separately from the payload view.
+        if (has_validity && !validity.Get(i) &&
+            (compact || legacy_empty != nullptr)) {
+            rows.push_back(&null_row);
+        } else {
+            const auto& row =
+                array_data.Get(static_cast<int>(compact ? physical++ : i));
+            // A valid legacy row with no oneof means an empty array.
+            rows.push_back(legacy_empty && row.data_case() ==
+                                               ScalarFieldProto::DATA_NOT_SET
+                               ? legacy_empty
+                               : &row);
+        }
+    }
+    return rows;
+}
+
+}  // namespace
+
+void
+ConcurrentVector<Array>::set_data_raw(ssize_t element_offset,
+                                      ssize_t element_count,
+                                      const DataArray* data,
+                                      const FieldMeta& field_meta) {
+    std::call_once(array_type_once_, [&] {
+        if (array_type_ == nullptr) {
+            array_type_ = std::make_shared<const proto::schema::TypeSchema>(
+                field_meta.get_array_type_schema());
+        }
+    });
+    ScalarFieldProto null_row;
+    const auto empty = MakeEmptyScalarArrayRow(field_meta.get_element_type());
+    const auto rows = GetArrayProtoRows(*data, element_count, null_row, &empty);
+    SetArrayProtoRows(
+        chunks_ptr_, size_per_chunk_, element_offset, rows, array_type_);
+}
+
+void
+ConcurrentVector<Array>::set_data_raw(ssize_t element_offset,
+                                      const void* source,
+                                      ssize_t element_count) {
+    if (element_count == 0) {
+        return;
+    }
+    const auto* arrays = static_cast<const Array*>(source);
+    std::call_once(array_type_once_, [&] {
+        if (array_type_ != nullptr) {
+            return;
+        }
+        auto type = std::make_shared<proto::schema::TypeSchema>();
+        type->set_nullable(true);
+        auto element_type = DataType::BOOL;
+        for (ssize_t i = 0; i < element_count; ++i) {
+            if ((!valid_data_ptr_ ||
+                 valid_data_ptr_->is_valid(element_offset + i)) &&
+                arrays[i].get_element_type() != DataType::NONE) {
+                element_type = arrays[i].get_element_type();
+                type->mutable_array_element()->set_nullable(
+                    arrays[i].is_element_nullable());
+                break;
+            }
+        }
+        type->mutable_array_element()->set_leaf_type(
+            static_cast<proto::schema::DataType>(element_type));
+        array_type_ = std::move(type);
+    });
+    const auto empty_row = MakeEmptyScalarArrayRow(
+        DataType(array_type_->array_element().leaf_type()));
+    ssize_t source_offset = 0;
+    // Bound transport conversion to one chunk rather than duplicating an
+    // entire loaded FieldData batch in protobuf form.
+    const auto batch_rows = std::min(element_count, size_per_chunk_);
+    std::vector<ScalarFieldProto> protos(batch_rows);
+    std::vector<const ScalarFieldProto*> rows(batch_rows);
+    auto valid_data = std::make_unique<bool[]>(batch_rows);
+    while (source_offset < element_count) {
+        const auto offset = element_offset + source_offset;
+        const auto count = std::min(element_count - source_offset,
+                                    size_per_chunk_ - offset % size_per_chunk_);
+        bulk_is_valid_range(offset, count, valid_data.get());
+        for (ssize_t i = 0; i < count; ++i) {
+            protos[i].Clear();
+            if (valid_data[i]) {
+                const auto& array = arrays[source_offset + i];
+                protos[i] = array.get_element_type() == DataType::NONE
+                                ? empty_row
+                                : array.output_data();
+            }
+            rows[i] = &protos[i];
+        }
+        SetArrayProtoRows(
+            chunks_ptr_,
+            size_per_chunk_,
+            offset,
+            std::span<const ScalarFieldProto* const>(rows.data(), count),
+            array_type_);
+        source_offset += count;
+    }
+}
+
+void
+ConcurrentVector<ArrayValue>::set_data_raw(ssize_t element_offset,
+                                           ssize_t element_count,
+                                           const DataArray* data,
+                                           const FieldMeta& field_meta) {
+    std::call_once(array_type_once_, [&] {
+        array_type_ = std::make_shared<const proto::schema::TypeSchema>(
+            field_meta.get_array_type_schema());
+    });
+    ScalarFieldProto null_row;
+    const auto rows =
+        GetArrayProtoRows(*data, element_count, null_row, nullptr);
+    set_proto_rows(element_offset, rows);
+}
+
+void
+ConcurrentVector<ArrayValue>::set_proto_rows(
+    ssize_t element_offset, std::span<const ScalarFieldProto* const> rows) {
+    SetArrayProtoRows(
+        chunks_ptr_, size_per_chunk_, element_offset, rows, array_type_);
 }
 
 }  // namespace milvus::segcore

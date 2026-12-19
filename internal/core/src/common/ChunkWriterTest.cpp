@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -183,11 +184,10 @@ TEST_P(VectorArrayChunkWriterParameterizedTest, BasicNoSlice) {
 
     // Expected size:
     // - 12 vectors * byte_width bytes for data
-    // - (5 * 2 + 1) * 4 bytes = 44 bytes for offsets and lengths
     // - MMAP_ARRAY_PADDING (1) byte for padding
     int expected_data_size = 12 * byte_width();
     int expected_overhead =
-        sizeof(uint32_t) * (5 * 2 + 1) + MMAP_ARRAY_PADDING;  // 44 + 1 = 45
+        sizeof(milvus::ArrayOffset) * (5 + 1) + MMAP_ARRAY_PADDING;
     EXPECT_EQ(calculated_size, expected_data_size + expected_overhead);
     EXPECT_EQ(row_count, 5);
 
@@ -235,11 +235,10 @@ TEST_P(VectorArrayChunkWriterParameterizedTest, SlicedListArray) {
 
     // Expected size with the fix:
     // - 8 vectors * byte_width bytes for data
-    // - (4 * 2 + 1) * 4 bytes = 36 bytes for offsets and lengths
     // - MMAP_ARRAY_PADDING (1) byte for padding
     int expected_data_size = 8 * byte_width();
     int expected_overhead =
-        sizeof(uint32_t) * (4 * 2 + 1) + MMAP_ARRAY_PADDING;  // 36 + 1 = 37
+        sizeof(milvus::ArrayOffset) * (4 + 1) + MMAP_ARRAY_PADDING;
     EXPECT_EQ(calculated_size, expected_data_size + expected_overhead);
     EXPECT_EQ(row_count, 4);
 
@@ -288,8 +287,8 @@ TEST_P(VectorArrayChunkWriterParameterizedTest, MultipleSlicedArrays) {
     auto [calculated_size, row_count] = writer.calculate_size(vec);
 
     int expected_data_size = expected_vectors * byte_width();
-    int expected_overhead = sizeof(uint32_t) * (expected_rows * 2 + 1) +
-                            MMAP_ARRAY_PADDING;  // 17 * 4 + 1 = 69
+    int expected_overhead =
+        sizeof(milvus::ArrayOffset) * (expected_rows + 1) + MMAP_ARRAY_PADDING;
     EXPECT_EQ(calculated_size, expected_data_size + expected_overhead);
     EXPECT_EQ(row_count, expected_rows);
 
@@ -324,7 +323,7 @@ TEST_P(VectorArrayChunkWriterParameterizedTest, SliceFromBeginning) {
 
     int expected_data_size = 5 * byte_width();
     int expected_overhead =
-        sizeof(uint32_t) * (2 * 2 + 1) + MMAP_ARRAY_PADDING;  // 20 + 1 = 21
+        sizeof(milvus::ArrayOffset) * (2 + 1) + MMAP_ARRAY_PADDING;
     EXPECT_EQ(calculated_size, expected_data_size + expected_overhead);
     EXPECT_EQ(row_count, 2);
 }
@@ -348,7 +347,7 @@ TEST_P(VectorArrayChunkWriterParameterizedTest, SliceToEnd) {
 
     int expected_data_size = 6 * byte_width();
     int expected_overhead =
-        sizeof(uint32_t) * (2 * 2 + 1) + MMAP_ARRAY_PADDING;  // 20 + 1 = 21
+        sizeof(milvus::ArrayOffset) * (2 + 1) + MMAP_ARRAY_PADDING;
     EXPECT_EQ(calculated_size, expected_data_size + expected_overhead);
     EXPECT_EQ(row_count, 2);
 }
@@ -419,7 +418,8 @@ TEST(VectorArrayChunkWriterTest, NullableRowsRoundTripThroughChunkViews) {
 
     const int expected_vectors = 3;
     const int expected_size =
-        (row_count + 7) / 8 + sizeof(uint32_t) * (row_count * 2 + 1) +
+        milvus::ArrayColumnLayout::NodeDataOffset(row_count, true) +
+        sizeof(milvus::ArrayOffset) * (row_count + 1) +
         expected_vectors * dim * sizeof(float) + MMAP_ARRAY_PADDING;
     EXPECT_EQ(calculated_size, expected_size);
     EXPECT_EQ(row_count, 4);
@@ -512,6 +512,112 @@ TEST(VectorArrayChunkWriterTest, ElementNullableCompactBinaryList) {
     EXPECT_EQ(views[3].physical_length(), 0);
     EXPECT_FALSE(views[3].output_data().valid_data(0));
     EXPECT_EQ(chunk.Offsets()[4], 2);  // physical vectors only
+}
+
+TEST_P(VectorArrayChunkWriterParameterizedTest,
+       NullableLeafSlicesPreserveLogicalMapping) {
+    arrow::ListBuilder builder(arrow::default_memory_pool(),
+                               std::make_shared<arrow::BinaryBuilder>());
+    auto* values = static_cast<arrow::BinaryBuilder*>(builder.value_builder());
+    std::vector<uint8_t> first(byte_width(), 1);
+    std::vector<uint8_t> second(byte_width(), 2);
+    std::vector<uint8_t> third(byte_width(), 3);
+    ASSERT_TRUE(builder.Append().ok());  // discarded prefix row
+    ASSERT_TRUE(values->Append(third.data(), third.size()).ok());
+    ASSERT_TRUE(builder.Append().ok());
+    ASSERT_TRUE(values->Append(first.data(), first.size()).ok());
+    ASSERT_TRUE(values->AppendNull().ok());
+    ASSERT_TRUE(values->Append(second.data(), second.size()).ok());
+    ASSERT_TRUE(builder.AppendNull().ok());
+    ASSERT_TRUE(builder.Append().ok());  // empty
+    ASSERT_TRUE(builder.Append().ok());
+    ASSERT_TRUE(values->AppendNull().ok());  // all-null
+    ASSERT_TRUE(builder.Append().ok());
+    ASSERT_TRUE(values->Append(third.data(), third.size()).ok());
+    ASSERT_TRUE(values->AppendNull().ok());
+    std::shared_ptr<arrow::Array> array;
+    ASSERT_TRUE(builder.Finish(&array).ok());
+    arrow::ArrayVector slices{array->Slice(1, 3), array->Slice(4, 2)};
+    VectorArrayChunkWriter writer(dim(), data_type(), true, true);
+    const auto [size, rows] = writer.calculate_size(slices);
+    auto target = std::make_shared<MemChunkTarget>(size);
+    writer.write_to_target(slices, target);
+    EXPECT_EQ(target->tell(), size);
+    auto* data = target->release();
+    VectorArrayChunk chunk(
+        dim(), rows, data, size, data_type(), nullptr, true, true);
+    EXPECT_EQ(chunk.LogicalElementCount(), 6);
+    EXPECT_EQ(chunk.PhysicalElementCount(), 3);
+    EXPECT_EQ(chunk.child().RowNums(), 6);
+    const milvus::ArrayOffset logical[] = {0, 3, 3, 3, 4, 6};
+    const size_t physical[] = {0, 2, 2, 2, 2, 3};
+    for (size_t row = 0; row <= 5; ++row) {
+        EXPECT_EQ(chunk.LogicalOffsets()[row], logical[row]);
+        EXPECT_EQ(chunk.Offsets()[row], physical[row]);
+    }
+    const int64_t l2p[] = {0, -1, 1, -1, 2, -1};
+    for (int64_t logical = 0; logical < 6; ++logical) {
+        EXPECT_EQ(chunk.LogicalToPhysical(logical), l2p[logical]);
+        EXPECT_EQ(chunk.child().ValueAt(logical) == nullptr, l2p[logical] < 0);
+    }
+    const int64_t p2l[] = {0, 2, 4};
+    for (int64_t physical = 0; physical < 3; ++physical) {
+        EXPECT_EQ(chunk.PhysicalToLogical(physical), p2l[physical]);
+    }
+    EXPECT_EQ(memcmp(chunk.Data(), first.data(), byte_width()), 0);
+    EXPECT_EQ(memcmp(chunk.Data() + byte_width(), second.data(), byte_width()),
+              0);
+    EXPECT_EQ(
+        memcmp(chunk.Data() + 2 * byte_width(), third.data(), byte_width()), 0);
+    EXPECT_GE(reinterpret_cast<const char*>(chunk.Offsets()), data);
+    EXPECT_LT(reinterpret_cast<const char*>(chunk.Offsets()), data + size);
+    EXPECT_GE(chunk.child().RawData(), data);
+    EXPECT_LT(chunk.Data(), data + size);
+    const auto last = chunk.View(4);
+    EXPECT_EQ(last.length(), 2);
+    EXPECT_EQ(last.physical_length(), 1);
+    EXPECT_TRUE(last.element_validity_view()[0]);
+    EXPECT_FALSE(last.element_validity_view()[1]);
+    EXPECT_ANY_THROW(chunk.LogicalToPhysical(6));
+    EXPECT_ANY_THROW(chunk.PhysicalToLogical(3));
+}
+
+TEST(VectorArrayChunkWriterTest, AllNullLeafUsesPackedValidityAndRowOffsets) {
+    constexpr size_t logical_count = 1 << 20;
+    milvus::TargetBitmap validity(logical_count, false);
+    const milvus::VectorArrayView value(nullptr,
+                                        2,
+                                        logical_count,
+                                        0,
+                                        DataType::VECTOR_FLOAT,
+                                        validity.view(),
+                                        true);
+    const std::vector<milvus::VectorArrayView> rows{value, {}};
+    const uint8_t row_bits = 1;
+    const auto row_validity = milvus::ValidityView::FromPacked(&row_bits);
+    const auto size =
+        milvus::VectorArrayChunkSize(rows, true, true, row_validity);
+    EXPECT_EQ(size,
+              8 + 3 * sizeof(milvus::ArrayOffset) + logical_count / 8 +
+                  3 * sizeof(milvus::ArrayOffset) + MMAP_ARRAY_PADDING);
+    auto target = std::make_shared<MemChunkTarget>(size);
+    milvus::WriteVectorArrayChunk(rows, row_validity, target, true, true);
+    EXPECT_EQ(target->tell(), size);
+    VectorArrayChunk chunk(2,
+                           rows.size(),
+                           target->release(),
+                           size,
+                           DataType::VECTOR_FLOAT,
+                           nullptr,
+                           true,
+                           true);
+    EXPECT_EQ(chunk.PhysicalElementCount(), 0);
+    EXPECT_EQ(chunk.LogicalElementCount(), logical_count);
+    EXPECT_EQ(chunk.View(0).length(), logical_count);
+    EXPECT_EQ(chunk.View(0).physical_length(), 0);
+    EXPECT_FALSE(chunk.isValid(1));
+    EXPECT_EQ(chunk.LogicalOffsets()[2], logical_count);
+    EXPECT_EQ(chunk.LogicalToPhysical(logical_count - 1), -1);
 }
 
 TEST(VectorArrayChunkWriterTest, ElementNullableBinaryListMmap) {

@@ -24,6 +24,7 @@
 #include "common/Array.h"
 #include "common/ColumnarArrayChunkBuilder.h"
 #include "common/ArrayValue.h"
+#include "common/ChunkWriter.h"
 #include "common/FastMem.h"
 #include "common/Utils.h"
 #include "common/VectorTrait.h"
@@ -100,6 +101,38 @@ class ChunkBatchMemory {
     // Null when the column is not mmapped.
     storage::MmapChunkDescriptorPtr mmap_descriptor_;
     std::vector<std::unique_ptr<char[]>> heap_blocks_;
+};
+
+class ChunkBatchTarget : public ChunkTarget {
+ public:
+    ChunkBatchTarget(char* data, size_t size) : data_(data), size_(size) {
+    }
+
+    void
+    write(const void* data, size_t size) override {
+        AssertInfo(position_ <= size_ && size <= size_ - position_,
+                   "array batch write exceeds allocated size {}",
+                   size_);
+        if (size != 0) {
+            milvus::fastmem::FastMemcpy(data_ + position_, data, size);
+        }
+        position_ += size;
+    }
+
+    char*
+    release() override {
+        return data_;
+    }
+
+    size_t
+    tell() override {
+        return position_;
+    }
+
+ private:
+    char* data_;
+    size_t size_;
+    size_t position_{0};
 };
 
 /**
@@ -256,42 +289,58 @@ struct VariableLengthChunk<Array> {
             length,
             begin,
             size_);
-        size_t total_size = 0;
-        for (auto i = 0; i < length; i++) {
-            total_size += src[i].byte_size();
-            if (IsVariableDataType(src[i].get_element_type())) {
-                total_size += (src[i].length() * sizeof(uint32_t));
+        if (length == 0) {
+            return;
+        }
+        auto type = std::make_shared<proto::schema::TypeSchema>();
+        type->set_nullable(true);
+        auto element_type = DataType::BOOL;
+        for (uint32_t i = 0; i < length; ++i) {
+            if ((!check_data_valid || (*check_data_valid)(begin + i)) &&
+                src[i].get_element_type() != DataType::NONE) {
+                element_type = src[i].get_element_type();
+                type->mutable_array_element()->set_nullable(
+                    src[i].is_element_nullable());
+                break;
             }
         }
-
-        char* data_ptr = memory_.Allocate(total_size);
-        for (auto i = 0; i < length; i++) {
-            auto element_type = src[i].get_element_type();
-            if ((check_data_valid.has_value() &&
-                 !check_data_valid.value()(i + begin)) ||
-                element_type == DataType::NONE) {
-                data_[i + begin] = ArrayView();
-            } else {
-                int length = src[i].length();
-                uint32_t* src_offsets_ptr = src[i].get_offsets_data();
-                // need copy offsets for variable types
-                uint32_t* target_offsets_ptr = nullptr;
-                if (IsVariableDataType(element_type)) {
-                    target_offsets_ptr = reinterpret_cast<uint32_t*>(data_ptr);
-                    milvus::fastmem::FastMemcpy(target_offsets_ptr,
-                                                src_offsets_ptr,
-                                                length * sizeof(uint32_t));
-                    data_ptr += length * sizeof(uint32_t);
-                }
-                auto data_size = src[i].byte_size();
-                milvus::fastmem::FastMemcpy(data_ptr, src[i].data(), data_size);
-                data_[i + begin] = ArrayView(data_ptr,
-                                             length,
-                                             data_size,
-                                             element_type,
-                                             target_offsets_ptr);
-                data_ptr += data_size;
+        type->mutable_array_element()->set_leaf_type(
+            static_cast<proto::schema::DataType>(element_type));
+        std::vector<ScalarFieldProto> protos(length);
+        std::vector<const ScalarFieldProto*> rows(length);
+        for (uint32_t i = 0; i < length; ++i) {
+            if ((!check_data_valid || (*check_data_valid)(begin + i)) &&
+                src[i].get_element_type() != DataType::NONE) {
+                AssertInfo(src[i].is_element_nullable() ==
+                               type->array_element().nullable(),
+                           "array element nullability differs within a batch");
+                protos[i] = src[i].output_data();
             }
+            rows[i] = &protos[i];
+        }
+        set_rows(rows, begin, type);
+    }
+
+    void
+    set_rows(std::span<const ScalarFieldProto* const> rows,
+             size_t begin,
+             const std::shared_ptr<const proto::schema::TypeSchema>& type) {
+        AssertInfo(begin <= size_ && rows.size() <= size_ - begin,
+                   "failed to set ARRAY chunk with length {} from begin {}, "
+                   "chunk size={}",
+                   rows.size(),
+                   begin,
+                   size_);
+        if (rows.empty()) {
+            return;
+        }
+        auto chunk = CreateColumnarArrayChunkFromProtoRows(
+            rows, type, [this](size_t bytes) {
+                return memory_.Allocate(bytes);
+            });
+        blocks_.push_back(chunk);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            data_[begin + i] = chunk->LegacyView(i);
         }
     }
 
@@ -315,6 +364,7 @@ struct VariableLengthChunk<Array> {
     // Outlives data_, which points into it.
     ChunkBatchMemory memory_;
     FixedVector<ArrayView> data_;
+    std::vector<ColumnarArrayChunk::Ptr> blocks_;
 };
 
 template <>
@@ -342,60 +392,56 @@ struct VariableLengthChunk<VectorArray> {
             return;
         }
 
-        size_t payload_bytes = 0;
-        size_t bitmap_bytes = 0;
+        FixedVector<bool> valid_data(length, true);
+        std::vector<VectorArrayView> rows(length);
+        const VectorArray* first = nullptr;
         for (uint32_t i = 0; i < length; ++i) {
-            if (check_data_valid && !(*check_data_valid)(begin + i)) {
-                continue;
-            }
-            payload_bytes += src[i].byte_size();
-            bitmap_bytes += src[i].element_validity_view().size_in_bytes();
-        }
-
-        char* payload = nullptr;
-        char* bitmap = nullptr;
-        if (payload_bytes > 0) {
-            payload = memory_.Allocate(payload_bytes);
-        }
-        if (bitmap_bytes > 0) {
-            bitmap = memory_.Allocate(bitmap_bytes);
-        }
-
-        size_t payload_offset = 0;
-        size_t bitmap_offset = 0;
-        for (uint32_t i = 0; i < length; ++i) {
-            if (check_data_valid && !(*check_data_valid)(begin + i)) {
-                data_[begin + i] = VectorArrayView();
+            valid_data[i] = !check_data_valid || (*check_data_valid)(begin + i);
+            if (!valid_data[i]) {
                 continue;
             }
             const auto& row = src[i];
-            const auto row_bytes = row.byte_size();
-            char* row_payload = nullptr;
-            if (row_bytes > 0) {
-                row_payload = payload + payload_offset;
-                milvus::fastmem::FastMemcpy(row_payload, row.data(), row_bytes);
-                payload_offset += row_bytes;
+            if (first == nullptr) {
+                first = &row;
             }
-
-            auto validity = row.element_validity_view();
-            TargetBitmapView row_validity;
-            if (row.is_element_nullable()) {
-                const auto row_bitmap_bytes = validity.size_in_bytes();
-                if (row_bitmap_bytes > 0) {
-                    char* row_bitmap = bitmap + bitmap_offset;
-                    milvus::fastmem::FastMemcpy(
-                        row_bitmap, validity.data(), row_bitmap_bytes);
-                    row_validity = TargetBitmapView(row_bitmap, row.length());
-                    bitmap_offset += row_bitmap_bytes;
-                }
+            rows[i] = VectorArrayView(const_cast<char*>(row.data()),
+                                      row.dim(),
+                                      row.length(),
+                                      row.byte_size(),
+                                      row.get_element_type(),
+                                      row.element_validity_view(),
+                                      row.is_element_nullable());
+        }
+        if (first == nullptr) {
+            for (uint32_t i = 0; i < length; ++i) {
+                data_[begin + i] = VectorArrayView();
             }
-            data_[begin + i] = VectorArrayView(row_payload,
-                                               row.dim(),
-                                               row.length(),
-                                               row_bytes,
-                                               row.get_element_type(),
-                                               row_validity,
-                                               row.is_element_nullable());
+            return;
+        }
+        const auto nullable = check_data_valid.has_value();
+        const auto element_nullable = first->is_element_nullable();
+        const auto validity =
+            nullable ? ValidityView::FromExpanded(valid_data.data())
+                     : ValidityView{};
+        const auto bytes =
+            VectorArrayChunkSize(rows, nullable, element_nullable, validity);
+        auto* buffer = memory_.Allocate(bytes);
+        auto target = std::make_shared<ChunkBatchTarget>(buffer, bytes);
+        WriteVectorArrayChunk(
+            rows, validity, target, nullable, element_nullable);
+        auto chunk =
+            std::make_shared<VectorArrayChunk>(first->dim(),
+                                               length,
+                                               buffer,
+                                               bytes,
+                                               first->get_element_type(),
+                                               nullptr,
+                                               nullable,
+                                               element_nullable);
+        blocks_.push_back(chunk);
+        for (uint32_t i = 0; i < length; ++i) {
+            data_[begin + i] =
+                valid_data[i] ? chunk->View(i) : VectorArrayView();
         }
     }
 
@@ -419,6 +465,7 @@ struct VariableLengthChunk<VectorArray> {
     // Outlives data_, which points into it.
     ChunkBatchMemory memory_;
     FixedVector<VectorArrayView> data_;
+    std::vector<std::shared_ptr<const VectorArrayChunk>> blocks_;
 };
 
 // Template specialization for string

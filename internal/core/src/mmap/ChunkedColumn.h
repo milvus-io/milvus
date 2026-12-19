@@ -641,7 +641,8 @@ class ChunkedArrayColumn : public ChunkedColumnBase {
             slot_->PinCells(op_ctx, {static_cast<cid_t>(chunk_id)}));
         auto chunk = ca->get_cell_of(chunk_id);
         return PinWrapper<std::pair<std::vector<ArrayView>, ValidityView>>(
-            std::move(ca), static_cast<ArrayChunk*>(chunk)->Views(offset_len));
+            std::move(ca),
+            static_cast<ColumnarArrayChunk*>(chunk)->LegacyViews(offset_len));
     }
 
     PinWrapper<std::pair<std::vector<ArrayValueView>, ValidityView>>
@@ -677,7 +678,8 @@ class ChunkedArrayColumn : public ChunkedColumnBase {
         auto chunk = ca->get_cell_of(chunk_id);
         return PinWrapper<std::pair<std::vector<ArrayView>, FixedVector<bool>>>(
             std::move(ca),
-            static_cast<ArrayChunk*>(chunk)->ViewsByOffsets(offsets));
+            static_cast<ColumnarArrayChunk*>(chunk)->LegacyViewsByOffsets(
+                offsets));
     }
 
     PinWrapper<std::pair<std::vector<ArrayValueView>, FixedVector<bool>>>
