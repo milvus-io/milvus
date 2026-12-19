@@ -142,6 +142,7 @@
 #include "segcore/TextColumnCache.h"
 #include "storage/FileManager.h"
 #include "storage/KeyRetriever.h"
+#include "storage/LoadSequence.h"
 #include "storage/PluginLoader.h"
 #include "storage/LocalChunkManager.h"
 #include "storage/LocalChunkManagerSingleton.h"
@@ -641,7 +642,7 @@ ChunkedSegmentSealedImpl::BuildPkIndexSlot(
         translator = std::make_unique<storagev2translator::PkIndexTranslator>(
             id_, column, data_type, is_sorted_by_pk_);
     auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot(
-        std::move(translator));
+        std::move(translator), op_ctx);
     if (eager) {
         auto cell_holder =
             cachinglayer::SemiInlineGet(slot->PinCells(op_ctx, {0}));
@@ -1019,6 +1020,8 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(LoadIndexInfo& info,
 void
 ChunkedSegmentSealedImpl::LoadFieldData(const LoadFieldDataInfo& load_info,
                                         milvus::OpContext* op_ctx) {
+    storage::ScopedLoadSequence load_sequence(
+        op_ctx, nullptr, load_info.load_priority);
     LoadFieldData(load_info, op_ctx, false);
 }
 
@@ -3280,16 +3283,16 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                             id_, column, num_rows, info.warmup_policy);
                     auto slot =
                         cachinglayer::Manager::GetInstance().CreateCacheSlot(
-                            std::move(translator));
+                            std::move(translator), op_ctx);
                     auto cell_holder = cachinglayer::SemiInlineGet(
-                        slot->PinCells(nullptr, {0}));
+                        slot->PinCells(op_ctx, {0}));
                     auto* cell = cell_holder->get_cell_of(0);
                     AssertInfo(cell != nullptr,
                                "timestamp index cache is corrupted, segment {}",
                                id_);
 
                     auto timestamps = std::make_shared<TimestampData>();
-                    auto pins = column->GetAllChunks(nullptr);
+                    auto pins = column->GetAllChunks(op_ctx);
                     timestamps->InitFromPinnedChunks(column, std::move(pins));
                     auto timestamp_index =
                         std::make_shared<const TimestampIndex>(
@@ -4686,11 +4689,11 @@ ChunkedSegmentSealedImpl::search_pks(BitsetType& bitset,
     switch (schema_snapshot->get_fields().at(pk_field_id).get_data_type()) {
         case DataType::INT64:
             search_pks_with_two_pointers_impl<int64_t>(
-                bitset_view, pks, pk_column);
+                op_ctx, bitset_view, pks, pk_column);
             break;
         case DataType::VARCHAR:
             search_pks_with_two_pointers_impl<std::string>(
-                bitset_view, pks, pk_column);
+                op_ctx, bitset_view, pks, pk_column);
             break;
         default:
             ThrowInfo(DataTypeInvalid,
@@ -4936,11 +4939,11 @@ ChunkedSegmentSealedImpl::search_sorted_pk_range(
     switch (schema_snapshot->get_fields().at(pk_field_id).get_data_type()) {
         case DataType::INT64:
             search_sorted_pk_range_impl<int64_t>(
-                op, std::get<int64_t>(pk), pk_column, bitset);
+                op_ctx, op, std::get<int64_t>(pk), pk_column, bitset);
             break;
         case DataType::VARCHAR:
             search_sorted_pk_range_impl<std::string>(
-                op, std::get<std::string>(pk), pk_column, bitset);
+                op_ctx, op, std::get<std::string>(pk), pk_column, bitset);
             break;
         default:
             ThrowInfo(DataTypeInvalid,
@@ -5007,6 +5010,7 @@ ChunkedSegmentSealedImpl::pk_binary_range(milvus::OpContext* op_ctx,
     switch (schema_snapshot->get_fields().at(pk_field_id).get_data_type()) {
         case DataType::INT64:
             search_sorted_pk_binary_range_impl<int64_t>(
+                op_ctx,
                 std::get<int64_t>(lower_pk),
                 lower_inclusive,
                 std::get<int64_t>(upper_pk),
@@ -5016,6 +5020,7 @@ ChunkedSegmentSealedImpl::pk_binary_range(milvus::OpContext* op_ctx,
             break;
         case DataType::VARCHAR:
             search_sorted_pk_binary_range_impl<std::string>(
+                op_ctx,
                 std::get<std::string>(lower_pk),
                 lower_inclusive,
                 std::get<std::string>(upper_pk),
@@ -5034,13 +5039,14 @@ ChunkedSegmentSealedImpl::pk_binary_range(milvus::OpContext* op_ctx,
 
 std::pair<std::vector<OffsetMap::OffsetType>, bool>
 ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
-                                       const BitsetTypeView& bitset) const {
+                                       const BitsetTypeView& bitset,
+                                       milvus::OpContext* op_ctx) const {
     auto runtime = CaptureRuntimeResourceState();
     if (runtime != nullptr && runtime->virtual_pk2offset != nullptr) {
         return runtime->virtual_pk2offset->find_first_n(limit, bitset);
     }
     if (!is_sorted_by_pk_) {
-        auto pk_index = PinPkIndex(runtime, nullptr);
+        auto pk_index = PinPkIndex(runtime, op_ctx);
         auto* pk_cell = pk_index.get();
         AssertInfo(pk_cell != nullptr && pk_cell->has_pk2offset(),
                    "primary key index is not ready");
@@ -5079,7 +5085,8 @@ ChunkedSegmentSealedImpl::find_first_n_element(
     int64_t limit,
     const BitsetTypeView& element_bitset,
     const IStructElementOffsets* struct_element_offsets,
-    const std::optional<QueryIteratorCursor>& cursor) const {
+    const std::optional<QueryIteratorCursor>& cursor,
+    milvus::OpContext* op_ctx) const {
     auto snapshot = CapturePublishedState();
     auto runtime = snapshot->runtime;
     if (runtime != nullptr && runtime->virtual_pk2offset != nullptr) {
@@ -5087,7 +5094,7 @@ ChunkedSegmentSealedImpl::find_first_n_element(
             limit, element_bitset, struct_element_offsets, cursor);
     }
     if (!is_sorted_by_pk_) {
-        auto pk_index = PinPkIndex(runtime, nullptr);
+        auto pk_index = PinPkIndex(runtime, op_ctx);
         auto* pk_cell = pk_index.get();
         AssertInfo(pk_cell != nullptr && pk_cell->has_pk2offset(),
                    "primary key index is not ready");
@@ -5117,11 +5124,11 @@ ChunkedSegmentSealedImpl::find_first_n_element(
         switch (schema_snapshot->get_fields().at(pk_field_id).get_data_type()) {
             case DataType::INT64:
                 cursor_doc_offset = find_sorted_pk_doc_offset<int64_t>(
-                    std::get<int64_t>(cursor->last_pk), pk_column);
+                    op_ctx, std::get<int64_t>(cursor->last_pk), pk_column);
                 break;
             case DataType::VARCHAR:
                 cursor_doc_offset = find_sorted_pk_doc_offset<std::string>(
-                    std::get<std::string>(cursor->last_pk), pk_column);
+                    op_ctx, std::get<std::string>(cursor->last_pk), pk_column);
                 break;
             default:
                 ThrowInfo(DataTypeInvalid,
@@ -6444,11 +6451,13 @@ ChunkedSegmentSealedImpl::FillPrimaryKeys(const query::Plan* plan,
 
                 segcore::CheckCancellation(
                     op_ctx, get_segment_id(), "FillPrimaryKeys");
-                milvus::OpContext local_ctx;
+                milvus::OpContext local_ctx(
+                    op_ctx ? op_ctx->cancellation_token
+                           : folly::CancellationToken{},
+                    op_ctx ? std::optional(op_ctx->sequence_id) : std::nullopt);
                 local_ctx.runtime_load_priority =
                     milvus::proto::common::LoadPriority::HIGH;
                 if (op_ctx != nullptr) {
-                    local_ctx.cancellation_token = op_ctx->cancellation_token;
                     local_ctx.runtime_load_priority =
                         op_ctx->runtime_load_priority.value_or(
                             milvus::proto::common::LoadPriority::HIGH);
@@ -8412,6 +8421,8 @@ ChunkedSegmentSealedImpl::ReopenSchemaLocked(milvus::OpContext* op_ctx,
         return;
     }
 
+    storage::ScopedLoadSequence load_sequence(
+        op_ctx, nullptr, current->load_info->GetPriority());
     SegmentLoadInfo current_mutable(*current->load_info);
     SegmentLoadInfo new_local(*current->load_info);
     new_local.ReplaceSchemaForReopen(sch);
@@ -8478,6 +8489,8 @@ ChunkedSegmentSealedImpl::Reopen(
     milvus::OpContext* op_ctx,
     const milvus::proto::segcore::SegmentLoadInfo& new_load_info,
     SchemaPtr new_schema) {
+    storage::ScopedLoadSequence load_sequence(
+        op_ctx, nullptr, new_load_info.priority());
     std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
 
     auto current = CapturePublishedState();
@@ -9392,16 +9405,16 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
                         id_, column, num_rows, "");
                 auto slot =
                     cachinglayer::Manager::GetInstance().CreateCacheSlot(
-                        std::move(translator));
+                        std::move(translator), op_ctx);
                 auto cell_holder =
-                    cachinglayer::SemiInlineGet(slot->PinCells(nullptr, {0}));
+                    cachinglayer::SemiInlineGet(slot->PinCells(op_ctx, {0}));
                 auto* cell = cell_holder->get_cell_of(0);
                 AssertInfo(cell != nullptr,
                            "timestamp index cache is corrupted, segment {}",
                            id_);
 
                 auto timestamps = std::make_shared<TimestampData>();
-                auto pins = column->GetAllChunks(nullptr);
+                auto pins = column->GetAllChunks(op_ctx);
                 timestamps->InitFromPinnedChunks(column, std::move(pins));
                 auto timestamp_index = std::make_shared<const TimestampIndex>(
                     cell->timestamp_index());
@@ -9715,6 +9728,8 @@ ChunkedSegmentSealedImpl::Load(milvus::tracer::TraceContext& trace_ctx,
     std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
 
     auto snapshot = CapturePublishedState();
+    storage::ScopedLoadSequence load_sequence(
+        op_ctx, nullptr, snapshot->load_info->GetPriority());
     auto num_rows = snapshot->load_info->GetNumOfRows();
     LOG_DEBUG("Loading segment {} with {} rows", id_, num_rows);
 

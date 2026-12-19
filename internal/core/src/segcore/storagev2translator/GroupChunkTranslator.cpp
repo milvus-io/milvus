@@ -38,6 +38,7 @@
 #include "common/FieldMeta.h"
 #include "common/GroupChunk.h"
 #include "common/Types.h"
+#include "folly/ScopeGuard.h"
 #include "fmt/core.h"
 #include "glog/logging.h"
 #include "log/Log.h"
@@ -343,13 +344,8 @@ GroupChunkTranslator::get_cells(milvus::OpContext* ctx,
     // Check for cancellation before loading group chunks
     CheckCancellation(ctx, segment_id_, "GroupChunkTranslator::get_cells()");
 
-    std::vector<std::pair<milvus::cachinglayer::cid_t,
-                          std::unique_ptr<milvus::GroupChunk>>>
-        cells;
-    cells.reserve(cids.size());
-
     if (cids.empty()) {
-        return cells;
+        return {};
     }
 
     auto max_cid = *std::max_element(cids.begin(), cids.end());
@@ -416,6 +412,9 @@ GroupChunkTranslator::get_cells(milvus::OpContext* ctx,
         FieldDataLoadBatchSplitTargetBytes(),
         priority,
         std::move(finalize_cell));
+    SCOPE_FAIL {
+        milvus::storage::DrainFutures(load_futures);
+    };
 
     LOG_INFO(
         "[StorageV2] translator {} submits {} batch tasks for column group {}",
@@ -423,53 +422,12 @@ GroupChunkTranslator::get_cells(milvus::OpContext* ctx,
         load_futures.size(),
         column_group_info_.field_id);
 
-    std::unordered_map<cachinglayer::cid_t, std::unique_ptr<milvus::GroupChunk>>
-        completed_cells;
-    completed_cells.reserve(cids.size());
-
-    std::exception_ptr first_error = nullptr;
-    for (auto& future : load_futures) {
-        try {
-            auto loaded_cells = future.get();
-            if (first_error) {
-                continue;
-            }
-            for (auto& loaded_cell : loaded_cells) {
-                try {
-                    CheckCancellation(
-                        ctx, segment_id_, "GroupChunkTranslator::get_cells()");
-                    AssertInfo(loaded_cell.chunk != nullptr,
-                               "[StorageV2] translator {} cell {} is not "
-                               "finalized by batch task",
-                               key_,
-                               loaded_cell.cid);
-                    completed_cells[loaded_cell.cid] =
-                        std::move(loaded_cell.chunk);
-                } catch (...) {
-                    first_error = std::current_exception();
-                    break;
-                }
-            }
-        } catch (...) {
-            if (!first_error) {
-                first_error = std::current_exception();
-            }
-        }
-    }
-    if (first_error) {
-        std::rethrow_exception(first_error);
-    }
-
-    for (auto cid : cids) {
-        auto it = completed_cells.find(cid);
-        AssertInfo(
-            it != completed_cells.end(),
-            fmt::format(
-                "[StorageV2] translator {} cell {} not loaded", key_, cid));
-        cells.emplace_back(cid, std::move(it->second));
-    }
-
-    return cells;
+    return CollectCellBatches(ctx,
+                              segment_id_,
+                              key_,
+                              "GroupChunkTranslator::get_cells()",
+                              cids,
+                              load_futures);
 }
 
 std::unique_ptr<milvus::GroupChunk>
