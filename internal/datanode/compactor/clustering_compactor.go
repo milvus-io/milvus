@@ -114,6 +114,7 @@ type ClusterBuffer struct {
 	builder                 *storage.RecordBuilder
 	spill                   *storage.OutputSpill
 	staged                  storage.OutputBuffer
+	output                  storage.RecordOutput
 	appendErr               error
 	closed                  bool
 	clusteringKeyFieldStats *storage.FieldStats
@@ -194,7 +195,7 @@ func (b *ClusterBuffer) writeRecord() error {
 	if b.spill != nil {
 		err = b.staged.StageRecord(b.spill, record, int64(size))
 	} else {
-		err = b.writer.Write(record)
+		err = b.output.Write(record, b.writer.Write)
 	}
 	if err != nil {
 		// Another mapping worker may reach this bucket before cancellation.
@@ -215,6 +216,7 @@ func (b *ClusterBuffer) Close() error {
 	}
 	defer func() { b.closed = true }()
 	err := b.writeRecord()
+	err = merr.Combine(err, b.output.Wait())
 	var closeErr error
 	if err != nil {
 		closeErr = b.writer.Abort()
@@ -240,6 +242,7 @@ func (b *ClusterBuffer) GetCompactionSegments() []*datapb.CompactionSegment {
 }
 
 func newClusterBuffer(id int, writer *MultiSegmentWriter, clusteringKeyFieldStats *storage.FieldStats) *ClusterBuffer {
+	writer.syncClose = true
 	return &ClusterBuffer{
 		id:                      id,
 		writer:                  writer,
@@ -690,6 +693,8 @@ func (t *clusteringCompactionTask) mappingSegment(
 		return err
 	}
 	defer rr.Close()
+	input := storage.NewRecordIterator(rr)
+	defer input.Release()
 
 	hasTTLField := t.ttlFieldID >= common.StartOfUserFieldID
 	var ttlField *schemapb.FieldSchema
@@ -705,7 +710,7 @@ func (t *clusteringCompactionTask) mappingSegment(
 			return ctx.Err()
 		default:
 		}
-		r, err := rr.Next()
+		r, err := input.Next()
 		if err != nil {
 			if err == sio.EOF {
 				break
@@ -930,13 +935,14 @@ func (b *ClusterBuffer) replay(ctx context.Context, replay *storage.OutputReplay
 	b.writer.syncClose = true
 	defer func() {
 		if !b.closed {
+			_ = b.output.Wait()
 			_ = b.writer.Abort()
 			b.closed = true
 		}
 	}()
 	if err := replay.ForEach(&b.staged, func(input storage.OutputBatch) error {
 		for _, record := range input.Records {
-			if err := b.writer.Write(record); err != nil {
+			if err := b.output.Write(record, b.writer.Write); err != nil {
 				return err
 			}
 		}
@@ -980,7 +986,7 @@ func (t *clusteringCompactionTask) cleanUp(ctx context.Context) {
 		// close any writer that flushAll did not reach.
 		var err error
 		if !buffer.closed {
-			err = buffer.writer.Abort()
+			err = merr.Combine(buffer.output.Wait(), buffer.writer.Abort())
 			buffer.closed = true
 		}
 		buffer.lock.Unlock()
@@ -1068,6 +1074,8 @@ func (t *clusteringCompactionTask) scalarAnalyzeSegment(
 	}
 
 	defer rr.Close()
+	input := storage.NewRecordIterator(rr)
+	defer input.Release()
 	var ttlField *schemapb.FieldSchema
 	if t.ttlFieldID >= common.StartOfUserFieldID {
 		ttlField = typeutil.GetField(t.plan.Schema, t.ttlFieldID)
@@ -1078,7 +1086,7 @@ func (t *clusteringCompactionTask) scalarAnalyzeSegment(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		r, err := rr.Next()
+		r, err := input.Next()
 		if err == sio.EOF {
 			break
 		}

@@ -57,9 +57,9 @@ func TestCopySegmentMemory(t *testing.T) {
 	t.Cleanup(func() { params.Reset(key) })
 
 	params.Save(key, "2g")
-	assert.EqualValues(t, 2*testGiB, CopySegment().Memory)
+	assert.EqualValues(t, 4*testGiB, CopySegment().Memory)
 	params.Save(key, "1")
-	assert.Equal(t, params.DataCoordCfg.TaskResourceMinTaskMemory.GetAsSize(), CopySegment().Memory)
+	assert.Equal(t, 2*params.DataCoordCfg.TaskResourceMinTaskMemory.GetAsSize(), CopySegment().Memory)
 }
 
 func TestTaskResource_Formulas(t *testing.T) {
@@ -79,8 +79,8 @@ func TestTaskResource_Formulas(t *testing.T) {
 	assert.Equal(t, taskcommon.Resource{CPU: l0CPU, Memory: 2 * testGiB}, L0Compaction(testGiB, 0))
 	// Both the deletes and the target filters count toward the basis.
 	assert.Equal(t, taskcommon.Resource{CPU: l0CPU, Memory: 2 * (testGiB + 100*testMiB)}, L0Compaction(testGiB, 100*testMiB))
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: testGiB}, CopySegment())
-	assert.Equal(t, taskcommon.Resource{CPU: externalRefreshCPU, Memory: 1 << 30}, ExternalRefresh())
+	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 2 * testGiB}, CopySegment())
+	assert.Equal(t, taskcommon.Resource{CPU: externalRefreshCPU, Memory: 2 << 30}, ExternalRefresh())
 	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: minMem}, Default())
 
 	// Above the floor, Mix and Import/Reshard reserve twice the bounded input,
@@ -109,8 +109,8 @@ func TestTaskResource_Formulas(t *testing.T) {
 
 	// Snapshot imports use the V2 factor for row data. Fixed reservations
 	// such as delete budgets are added once, not scaled.
-	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 3 * 300 * testMiB}, ImportV2(300*testMiB, 0))
-	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 3*300*testMiB + 128*testMiB}, ImportV2(300*testMiB, 128*testMiB))
+	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 2 * 300 * testMiB}, ImportV2(300*testMiB, 0))
+	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 2*300*testMiB + 128*testMiB}, ImportV2(300*testMiB, 128*testMiB))
 	// Parquet metadata uses the footer size before the task minimum.
 	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 300 * testMiB}, PreImportV3Metadata(150*testMiB))
 
@@ -136,11 +136,11 @@ func TestTaskResource_WorkingSetFloor(t *testing.T) {
 		assert.Equal(t, want, ClusteringCompaction(size, testGiB, vector).Memory)
 		assert.Equal(t, want, ImportV3(size, testGiB).Memory)
 		assert.Equal(t, want, PreImportV3Scan(size).Memory)
-		assert.Equal(t, 3*max(size, minimum)+testMiB, ImportV2(size, testMiB).Memory)
+		assert.Equal(t, 2*max(size, minimum)+testMiB, ImportV2(size, testMiB).Memory)
 		assert.Equal(t, size, BoundedSegmentBasis(size, testGiB))
 	}
 	assert.Equal(t, 2*minimum, Index(0, false).Memory)
-	assert.Equal(t, 3*minimum, ImportV2(0, 0).Memory)
+	assert.Equal(t, 2*minimum, ImportV2(0, 0).Memory)
 	assert.Equal(t, minimum+testGiB, MixCompaction(1, testGiB, testGiB, nil, false).Memory)
 	assert.EqualValues(t, math.MaxInt64, ImportV2(math.MaxInt64, 1).Memory)
 }
@@ -212,9 +212,9 @@ func TestTaskResource_ConfigOverride(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()
 	pt.Save(paramtable.Get().DataCoordCfg.TaskResourceVectorIndexCPU.Key, "4")
-	pt.Save(paramtable.Get().DataCoordCfg.TaskResourceIndexMemoryFactor.Key, "3")
+	pt.Save(paramtable.Get().DataCoordCfg.TaskResourceVectorIndexMemoryFactor.Key, "3")
 	defer pt.Reset(paramtable.Get().DataCoordCfg.TaskResourceVectorIndexCPU.Key)
-	defer pt.Reset(paramtable.Get().DataCoordCfg.TaskResourceIndexMemoryFactor.Key)
+	defer pt.Reset(paramtable.Get().DataCoordCfg.TaskResourceVectorIndexMemoryFactor.Key)
 
 	assert.Equal(t, taskcommon.Resource{CPU: 4, Memory: 3 * testGiB}, Index(testGiB, true))
 	assert.Equal(t, 2*ClampMemory(0), Index(1, false).Memory)
@@ -223,12 +223,12 @@ func TestTaskResource_ConfigOverride(t *testing.T) {
 func TestDictionaryBuildMemory(t *testing.T) {
 	paramtable.Init()
 	cfg := &paramtable.Get().DataCoordCfg
-	old := cfg.TaskResourceJSONKeyStatsMemoryFactor.SwapTempValue("3")
-	t.Cleanup(func() { cfg.TaskResourceJSONKeyStatsMemoryFactor.SwapTempValue(old) })
+	old := cfg.TaskResourceStatsMemoryFactor.SwapTempValue("3")
+	t.Cleanup(func() { cfg.TaskResourceStatsMemoryFactor.SwapTempValue(old) })
 
 	for _, size := range []int64{0, 128 * testMiB, 512 * testMiB, 768 * testMiB} {
 		basis := max(size, 512*testMiB)
-		assert.Equal(t, 2*basis, DictionaryBuild(indexpb.StatsSubJob_TextIndexJob, size).Memory)
+		assert.Equal(t, 3*basis, DictionaryBuild(indexpb.StatsSubJob_TextIndexJob, size).Memory)
 		assert.Equal(t, 3*basis, DictionaryBuild(indexpb.StatsSubJob_JsonKeyIndexJob, size).Memory)
 	}
 	assert.EqualValues(t, math.MaxInt64, DictionaryBuild(indexpb.StatsSubJob_TextIndexJob, math.MaxInt64).Memory)
@@ -265,47 +265,37 @@ func TestTaskCPURequestsAreIndependent(t *testing.T) {
 	assert.EqualValues(t, 11, ImportV3(testGiB, testGiB).CPU)
 }
 
-func TestImportMemoryFactorsAreIndependent(t *testing.T) {
+func TestImportMemoryFactor(t *testing.T) {
 	paramtable.Init()
 	cfg := &paramtable.Get().DataCoordCfg
-	for item, value := range map[*paramtable.ParamItem]string{
-		&cfg.TaskResourcePreImportV2MemoryFactor:         "1.5",
-		&cfg.TaskResourceImportV2MemoryFactor:            "4",
-		&cfg.TaskResourcePreImportV3MemoryFactor:         "2.5",
-		&cfg.TaskResourcePreImportV3MetadataMemoryFactor: "3",
-		&cfg.TaskResourceReshardMemoryFactor:             "5",
-		&cfg.TaskResourceImportV3MemoryFactor:            "6",
-	} {
-		old := item.SwapTempValue(value)
-		t.Cleanup(func() { item.SwapTempValue(old) })
-	}
+	defer cfg.TaskResourceImportMemoryFactor.SwapTempValue(cfg.TaskResourceImportMemoryFactor.SwapTempValue("3"))
 
 	const basis = 128 * testMiB
-	assert.Equal(t, 193*testMiB, PreImportV2(basis, testMiB).Memory)
-	assert.Equal(t, 513*testMiB, ImportV2(basis, testMiB).Memory)
-	assert.Equal(t, 320*testMiB, PreImportV3Scan(basis).Memory)
+	assert.Equal(t, 385*testMiB, PreImportV2(basis, testMiB).Memory)
+	assert.Equal(t, 385*testMiB, ImportV2(basis, testMiB).Memory)
+	assert.Equal(t, 384*testMiB, PreImportV3Scan(basis).Memory)
 	assert.Equal(t, 384*testMiB, PreImportV3Metadata(basis).Memory)
-	assert.Equal(t, 640*testMiB, Reshard(testGiB, basis).Memory)
-	assert.Equal(t, 768*testMiB, ImportV3(testGiB, basis).Memory)
+	assert.Equal(t, 384*testMiB, Reshard(testGiB, basis).Memory)
+	assert.Equal(t, 384*testMiB, ImportV3(testGiB, basis).Memory)
+	assert.Equal(t, 3*cfg.TaskResourceCopySegmentMemory.GetAsSize(), CopySegment().Memory)
+	assert.Equal(t, 3*cfg.TaskResourceExternalRefreshMemory.GetAsSize(), ExternalRefresh().Memory)
 	assert.Equal(t, basis, BoundedSegmentBasis(testGiB, basis))
 }
 
-func TestCompactionMemoryFactorsAreIndependent(t *testing.T) {
+func TestCompactionMemoryFactor(t *testing.T) {
 	paramtable.Init()
 	cfg := &paramtable.Get().DataCoordCfg
-	defer cfg.TaskResourceSortMemoryFactor.SwapTempValue(cfg.TaskResourceSortMemoryFactor.SwapTempValue("3"))
-	defer cfg.TaskResourceMergeSortMemoryFactor.SwapTempValue(cfg.TaskResourceMergeSortMemoryFactor.SwapTempValue("4"))
-	defer cfg.TaskResourceScalarClusteringMemoryFactor.SwapTempValue(cfg.TaskResourceScalarClusteringMemoryFactor.SwapTempValue("5"))
+	defer cfg.TaskResourceCompactionMemoryFactor.SwapTempValue(cfg.TaskResourceCompactionMemoryFactor.SwapTempValue("3"))
 
 	assert.Equal(t, 3*testGiB, SortCompaction(testGiB, nil, false).Memory)
 	assert.Equal(t, 2*testGiB, Stats(testGiB).Memory)
 	// The second GiB of resident readers is added exactly once.
-	assert.Equal(t, 5*testGiB, MixCompaction(testGiB, 2*testGiB, testGiB, nil, true).Memory)
-	assert.Equal(t, 3*testGiB, MixCompaction(testGiB, 2*testGiB, testGiB, nil, false).Memory)
+	assert.Equal(t, 4*testGiB, MixCompaction(testGiB, 2*testGiB, testGiB, nil, true).Memory)
+	assert.Equal(t, 4*testGiB, MixCompaction(testGiB, 2*testGiB, testGiB, nil, false).Memory)
 	scalar := &schemapb.FieldSchema{DataType: schemapb.DataType_Int64}
 	vector := &schemapb.FieldSchema{DataType: schemapb.DataType_FloatVector}
-	assert.Equal(t, 5*testGiB, ClusteringCompaction(testGiB, testGiB, scalar).Memory)
-	assert.Equal(t, 2*testGiB, ClusteringCompaction(testGiB, testGiB, vector).Memory)
+	assert.Equal(t, 3*testGiB, ClusteringCompaction(testGiB, testGiB, scalar).Memory)
+	assert.Equal(t, 3*testGiB, ClusteringCompaction(testGiB, testGiB, vector).Memory)
 }
 
 // TestTaskResource_ConfigFloors pins the "never zero" invariant against a

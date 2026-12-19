@@ -75,3 +75,27 @@ func (o *OutputCommits[T]) Wait() ([]T, error) {
 	}
 	return results, nil
 }
+
+// RecordOutput hands one retained record to a writer while its producer
+// prepares the next record. Only the output goroutine accesses the writer
+// until Wait returns. Callers must join it before closing or aborting the writer.
+type RecordOutput struct {
+	commits OutputCommits[struct{}]
+}
+
+func (o *RecordOutput) Write(record Record, write func(Record) error) error {
+	record.Retain()
+	err := o.commits.Seal(func() (struct{}, error) {
+		defer record.Release()
+		return struct{}{}, write(record)
+	})
+	if err != nil {
+		record.Release()
+	}
+	return err
+}
+
+func (o *RecordOutput) Wait() error {
+	_, err := o.commits.Wait()
+	return err
+}

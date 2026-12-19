@@ -153,10 +153,11 @@ enter either byte calculation.
 ## Task estimates
 
 The [scheduler](20260827-datanode-cpu-memory-slots.md) accounts for data that
-must remain live across batches. Each task kind has its own factor under
-[`dataCoord.taskResource`](../../../configs/milvus.yaml). Most default to 2.
-Import V2 and Reshard default to 3. FM index builds, segment copy and
-external refresh default to 1. The basis and the factor serve different
+must remain live across batches. Five categories share the admission factors under
+[`dataCoord.taskResource`](../../../configs/milvus.yaml): vector index, scalar
+index (including FM), statistics, compaction (including clustering and
+Analyze), and import (including Reshard, copy and external refresh).
+All default to 2. The basis and the factor serve different
 purposes. For example, FM already estimates a build peak, whereas the
 streaming estimate starts with the size of one working set.
 
@@ -233,10 +234,7 @@ into Arrow records while the decoded source batch is still live. Import V2
 can keep earlier records in a sync task until upload completes. Reshard separates
 routing from sorting. Sorting can hold input, reordered columns and
 encoder state at once.
-The [measured peaks](#evidence-for-the-default-factors) support allowing
-an extra working set for this overlap. With `t = 1 GiB`, raising `f` from
-two to three still gives 256 MiB per read round and 512 MiB across the
-accumulating buffers.
+The admission factor is shared by the import tasks. With `t = 1 GiB`, the default factor of two gives 256 MiB per read round and 512 MiB across the accumulating buffers.
 
 `fragmentSizeInMB` guides source grouping and sets the logical target
 of a sorted fragment independently of the write share.
@@ -321,7 +319,7 @@ Copying even a nearly full buffer gives the builder the same guarantee
 for every input size. It retains only the vector payload.
 
 During the copy, the two allocations total `capacity + used` bytes.
-The scheduler uses the estimated field input and `indexMemoryFactor`
+The scheduler uses the estimated field input and `vectorIndexMemoryFactor`
 (default 2) to allow for temporary overlap. A projected field can have a smaller admission estimate than the
 column group used to size the initial allocation.
 For example, a 4 GiB payload in a 6 GiB allocation requires 10 GiB of
@@ -430,7 +428,7 @@ peaks, and reclamation of earlier allocations can reduce the increase.
 | Import V3, one task with two fragments | 292.5 | 372.2 |
 
 At a 1 GiB basis the first two samples fit within `2 * t`. Import V2
-and Reshard both exceeded `2 * t` and stayed below `3 * t`. This supports
+and Reshard both exceeded `2 * t` and stayed below `3 * t` in that historical experiment. This supported
 using a larger factor for those routing stages without increasing I/O
 sizes for every task.
 
