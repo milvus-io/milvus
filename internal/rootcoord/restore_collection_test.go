@@ -263,3 +263,57 @@ func TestRestoreCompletionInvalidatesQuotaMetadata(t *testing.T) {
 	require.Contains(t, changed.Collections, int64(10))
 	require.NotNil(t, changed.Collections[10].Collection)
 }
+
+func TestCheckRestoreTargetAbsent(t *testing.T) {
+	newCoreWithCollection := func(coll *model.Collection) *Core {
+		mt := &MetaTable{
+			dbName2Meta: map[string]*model.Database{
+				"default": {ID: 1, Name: "default", State: etcdpb.DatabaseState_DatabaseCreated},
+			},
+			collID2Meta: map[int64]*model.Collection{},
+			names:       newNameDb(),
+			aliases:     newNameDb(),
+		}
+		if coll != nil {
+			mt.collID2Meta[coll.CollectionID] = coll
+			mt.names.insert(coll.DBName, coll.Name, coll.CollectionID)
+		}
+		return &Core{meta: mt}
+	}
+
+	t.Run("AbsentCollection", func(t *testing.T) {
+		core := newCoreWithCollection(nil)
+		err := core.CheckRestoreTargetAbsent(t.Context(), "default", "target")
+		require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+	})
+
+	t.Run("AbsentDatabase", func(t *testing.T) {
+		core := newCoreWithCollection(nil)
+		err := core.CheckRestoreTargetAbsent(t.Context(), "missing_db", "target")
+		require.ErrorIs(t, err, merr.ErrDatabaseNotFound)
+	})
+
+	for _, tc := range []struct {
+		name    string
+		state   etcdpb.CollectionState
+		wantErr error
+	}{
+		{name: "Created", state: etcdpb.CollectionState_CollectionCreated, wantErr: merr.ErrParameterInvalid},
+		{name: "Creating", state: etcdpb.CollectionState_CollectionCreating, wantErr: merr.ErrParameterInvalid},
+		{name: "Restoring", state: etcdpb.CollectionState_CollectionRestoring, wantErr: merr.ErrParameterInvalid},
+		{name: "Dropping", state: etcdpb.CollectionState_CollectionDropping, wantErr: merr.ErrCollectionNotFound},
+		{name: "Dropped", state: etcdpb.CollectionState_CollectionDropped, wantErr: merr.ErrCollectionNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core := newCoreWithCollection(&model.Collection{
+				CollectionID: 10,
+				DBID:         1,
+				DBName:       "default",
+				Name:         "target",
+				State:        tc.state,
+			})
+			err := core.CheckRestoreTargetAbsent(t.Context(), "default", "target")
+			require.ErrorIs(t, err, tc.wantErr)
+		})
+	}
+}
