@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/pingcap/failpoint"
 	"github.com/samber/lo"
 	"github.com/tidwall/gjson"
 	"go.opentelemetry.io/otel"
@@ -27,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
+	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
 	"github.com/milvus-io/milvus/internal/proxy/search_agg"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
@@ -1607,6 +1609,20 @@ func (t *SearchTask) Execute(ctx context.Context) error {
 	if t.viewQueryClient == nil {
 		return merr.WrapErrServiceInternalMsg("view query client is not initialized")
 	}
+	failpoint.Inject("rrHybrid", func(enabled failpoint.Value) {
+		if enabled == true {
+			if err := reqregistry.T12HybridBefore(ctx, t.ID()); err != nil {
+				failpoint.Return(err)
+			}
+		}
+	})
+	failpoint.Inject("rrRetry", func(enabled failpoint.Value) {
+		if enabled == true {
+			if err := reqregistry.T12TestStage(ctx, "retry", t.ID()); err != nil {
+				failpoint.Return(err)
+			}
+		}
+	})
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-Search-Execute")
 	defer sp.End()
 	log := mlog.WithLazy(mlog.Int64("nq", t.GetNq()))

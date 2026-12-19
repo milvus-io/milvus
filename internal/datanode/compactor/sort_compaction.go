@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/rrcontrol"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -489,6 +490,9 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.Sorte
 		Channel:  t.GetChannelName(),
 		Segments: res,
 		Type:     t.plan.GetType(),
+	}
+	if rrcontrol.Enabled() {
+		mlog.Info(ctx, "VECTORLESS_F09 sort ready", mlog.FieldSegmentID(targetSegmentID), mlog.Int64("eventUnixNano", time.Now().UnixNano()))
 	}
 	return planResult, nil
 }

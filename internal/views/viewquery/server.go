@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
+	"github.com/pingcap/failpoint"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -113,6 +114,13 @@ func (s *Framework) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnVi
 		return status.Error(codes.InvalidArgument, "SearchOnViewStream supports Plain ANN Search and Search Group By only")
 	}
 
+	failpoint.Inject("rrHybridStream", func(enabled failpoint.Value) {
+		if enabled == true {
+			if err := holdRunningRequestHybridStream(stream.Context(), legacyRequest.GetCollectionID(), legacyRequest.GetSerializedExprPlan()); err != nil {
+				failpoint.Return(err)
+			}
+		}
+	})
 	response, err := s.searchOnView(stream.Context(), request)
 	if err != nil {
 		return err

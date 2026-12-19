@@ -22,9 +22,11 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/pingcap/failpoint"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
+	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -72,6 +74,14 @@ func (node *Proxy) retryDQL(ctx context.Context, dbName, collectionName string, 
 
 		timing.Ready()
 		again, err = execute(ctx)
+		failpoint.Inject("rrRetry", func(enabled failpoint.Value) {
+			if enabled == true {
+				if ctx.Err() == nil && errors.Is(err, reqregistry.ErrT12Retry) {
+					timing.RetryWait()
+					failpoint.Return(true, err)
+				}
+			}
+		})
 		if autoLoad && ctx.Err() == nil && errors.Is(err, merr.ErrCollectionNotLoaded) {
 			timing.RetryWait()
 			return true, err

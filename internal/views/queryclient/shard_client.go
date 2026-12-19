@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/pingcap/failpoint"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -16,6 +17,7 @@ import (
 	commonpb "github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
+	"github.com/milvus-io/milvus/internal/proxy/faultevidence"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
@@ -1234,6 +1236,13 @@ func (s *shardViewQueryClient) fanOutToWorkNodes(
 	for _, node := range workNodes {
 		node := node
 		g.Go(func() error {
+			failpoint.Inject("rrTrace", func(enabled failpoint.Value) {
+				if enabled == true {
+					if qn, ok := node.(qviews.QueryNode); ok {
+						faultevidence.Attempt(gCtx, qn.ID)
+					}
+				}
+			})
 			nodeTimer := clientDispatch.Begin()
 			err := dispatchNode(gCtx, node, plan, shardID)
 			nodeTimer.End(err)

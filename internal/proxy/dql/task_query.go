@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/pingcap/failpoint"
 	"github.com/samber/lo"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -23,6 +24,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
+	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/exprutil"
@@ -32,6 +34,7 @@ import (
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
+	"github.com/milvus-io/milvus/internal/util/rrcontrol"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -873,6 +876,11 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 		return err
 	}
 	t.CollectionID = collID
+	if rrcontrol.Enabled() {
+		if err := rrcontrol.VectorlessCheckpoint(ctx, collID, 0, "query_registered", map[string]any{"output_fields": t.request.GetOutputFields()}); err != nil {
+			return err
+		}
+	}
 
 	colInfo, err := t.GetMetaCache().GetCollectionInfo(ctx, t.request.GetDbName(), collectionName, t.CollectionID)
 	if err != nil {
@@ -1131,9 +1139,25 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 }
 
 func (t *QueryTask) Execute(ctx context.Context) error {
+	if rrcontrol.Enabled() {
+		if err := rrcontrol.VectorlessCheckpoint(ctx, t.CollectionID, 0, "query_running", map[string]any{"expr": t.request.GetExpr()}); err != nil {
+			return err
+		}
+	}
 	if t.viewQueryClient == nil {
 		return merr.WrapErrServiceInternalMsg("view query client is not initialized")
 	}
+	failpoint.Inject("rrInternalQuery", func(enabled failpoint.Value) {
+		if enabled == true {
+			path := "search_by_id"
+			if t.GetMetricLabel() == metrics.ReQueryLabel {
+				path = "requery"
+			}
+			if err := reqregistry.T12TestStage(ctx, path, t.ID()); err != nil {
+				failpoint.Return(err)
+			}
+		}
+	})
 	tr := timerecord.NewTimeRecorder(fmt.Sprintf("proxy execute query %d", t.ID()))
 	defer tr.CtxElapse(ctx, "done")
 

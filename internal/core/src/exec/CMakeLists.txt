@@ -43,3 +43,9 @@ if (${CMAKE_SYSTEM_PROCESSOR} STREQUAL "x86_64")
         expression/SimdFilterAvx512.cpp
         PROPERTIES COMPILE_FLAGS "-mavx512f -mavx512bw -mavx512vl -mavx512dq" SKIP_PRECOMPILE_HEADERS ON)
 endif()
+
+if (MILVUS_RR_TEST_CHECKPOINTS)
+    set_source_files_properties(operator/VectorSearchNode.cpp PROPERTIES
+        COMPILE_DEFINITIONS MILVUS_RR_TEST_CHECKPOINTS=1
+        SKIP_UNITY_BUILD_INCLUSION ON)
+endif()

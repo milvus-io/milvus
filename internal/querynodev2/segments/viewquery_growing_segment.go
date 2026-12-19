@@ -4,11 +4,13 @@ import (
 	"context"
 
 	"github.com/apache/arrow/go/v17/arrow"
+	"github.com/pingcap/failpoint"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	pkoracle "github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
@@ -163,7 +165,30 @@ func (s *viewQueryGrowingSegment) Search(ctx context.Context, searchReq *segcore
 	if s.csegment == nil {
 		return nil, merr.WrapErrSegmentNotLoaded(s.ID(), "nil growing segment")
 	}
-	return s.csegment.Search(ctx, searchReq)
+	var finishNative func(error)
+	failpoint.Inject("rrNative", func(enabled failpoint.Value) {
+		if enabled == true {
+			mlog.Debug(ctx, "search segment...",
+				mlog.FieldCollectionID(s.Collection()),
+				mlog.FieldSegmentID(s.ID()),
+				mlog.String("segmentType", s.Type().String()),
+				mlog.Bool("filterOnly", searchReq.FilterOnly()),
+			)
+			var err error
+			finishNative, err = instrumentNative(ctx, s.Collection(), s.ID(), searchReq.GetNumOfQuery(), s.Type().String(), searchReq.FilterOnly())
+			if err != nil {
+				failpoint.Return(nil, err)
+			}
+		}
+	})
+	result, err := s.csegment.Search(ctx, searchReq)
+	if finishNative != nil {
+		finishNative(err)
+		if err != nil {
+			mlog.Warn(ctx, "Search failed", mlog.FieldCollectionID(s.Collection()), mlog.FieldSegmentID(s.ID()), mlog.Err(err))
+		}
+	}
+	return result, err
 }
 
 func (s *viewQueryGrowingSegment) Retrieve(ctx context.Context, plan *segcore.RetrievePlan) (*segcorepb.RetrieveResults, error) {

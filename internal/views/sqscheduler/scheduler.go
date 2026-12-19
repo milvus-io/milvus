@@ -8,6 +8,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pingcap/failpoint"
+
+	"github.com/milvus-io/milvus/internal/proxy/faultevidence"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -145,7 +148,20 @@ func (s *SQScheduler) dispatchLoop() {
 			s.changed.Wait()
 			continue
 		}
-		task := s.reserveLocked(head)
+		var pause *bool
+		failpoint.Inject("rrGroup", func(enabled failpoint.Value) {
+			if enabled == true {
+				pause = new(bool)
+			}
+		})
+		task := s.reserveWithPauseLocked(head, pause)
+		if pause != nil && *pause {
+			// Never reuse a queue entry after releasing the lock.
+			s.mu.Unlock()
+			time.Sleep(5 * time.Millisecond)
+			s.mu.Lock()
+			continue
+		}
 		if task == nil {
 			continue
 		}
@@ -158,6 +174,11 @@ func (s *SQScheduler) dispatchLoop() {
 // Select and detach the entire NQ group in the same critical section as slot
 // reservation. Poll can then scan and split without holding the queue lock.
 func (s *SQScheduler) reserveLocked(head *stageTask) *physicalTask {
+	// Poll handoffs cannot yield while committing a previous task.
+	return s.reserveWithPauseLocked(head, nil)
+}
+
+func (s *SQScheduler) reserveWithPauseLocked(head *stageTask, pause *bool) *physicalTask {
 	now := time.Now()
 	r := head.request
 	r.owner.checkExpiredLocked(now)
@@ -188,6 +209,12 @@ func (s *SQScheduler) reserveLocked(head *stageTask) *physicalTask {
 				return nil
 			}
 		}
+		failpoint.Inject("rrGroup", func(enabled failpoint.Value) {
+			if enabled == true && pause != nil && rrPauseSelection(s, members) {
+				*pause = true
+				failpoint.Return(nil)
+			}
+		})
 		s.metrics.SearchGroupProbes.WithLabelValues(s.nodeLabel()).Observe(float64(probes))
 		s.metrics.SearchGroupSize.WithLabelValues(s.nodeLabel()).Observe(float64(len(members)))
 		s.metrics.SearchGroupNQ.WithLabelValues(s.nodeLabel()).Observe(float64(nq))
@@ -204,6 +231,15 @@ func (s *SQScheduler) reserveLocked(head *stageTask) *physicalTask {
 	}
 	s.observeDepth()
 	return task
+}
+
+// Both inline Poll handoffs and dispatcher claims reach the scan callbacks.
+func (r *stageRequest) traceScanStart() {
+	failpoint.Inject("rrTrace", func(enabled failpoint.Value) {
+		if enabled == true {
+			faultevidence.SearchStarted(r.ctx, r.owner.scheduler.NodeID(), "queryview")
+		}
+	})
 }
 
 func (t *physicalTask) claim(e *stageTask) {

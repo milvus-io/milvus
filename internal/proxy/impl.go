@@ -27,6 +27,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/gin-gonic/gin"
+	"github.com/pingcap/failpoint"
 	"github.com/samber/lo"
 	"github.com/tidwall/gjson"
 	"go.opentelemetry.io/otel"
@@ -2708,6 +2709,11 @@ func (node *Proxy) Search(ctx context.Context, request *milvuspb.SearchRequest) 
 	if err2 != nil {
 		rsp.Status = merr.Status(err2)
 	}
+	failpoint.Inject("rrRunning", func(enabled failpoint.Value) {
+		if enabled == true {
+			entry.HoldRunningForTest(ctx)
+		}
+	})
 	finishSearchRequest(ctx, entry, rsp, reporting.reporter, usage, hookutil.OpTypeSearch, request.GetDbName())
 	return rsp, nil
 }
