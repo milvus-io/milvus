@@ -1382,7 +1382,7 @@ func GenNullableFieldData(field *schemapb.FieldSchema, upsertIDSize int) (*schem
 			},
 		}), nil
 
-	case schemapb.DataType_Int32:
+	case schemapb.DataType_Int8, schemapb.DataType_Int16, schemapb.DataType_Int32:
 		return withValidData(&schemapb.FieldData{
 			FieldId:   field.FieldID,
 			FieldName: field.Name,
