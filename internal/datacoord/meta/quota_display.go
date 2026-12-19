@@ -98,7 +98,7 @@ func (m *Meta) recordQuotaChanges(snapshot *metricsinfo.QuotaSnapshot) {
 			add(quotaDisplayKey{family: 2, collection: collection}, state.Files)
 		}
 		if c.stats.HasL0 {
-			add(quotaDisplayKey{family: 3, db: c.db, collection: collection}, c.stats.L0Rows)
+			add(quotaDisplayKey{family: 3, db: c.db, collection: collection}, c.stats.L0DeleteRows)
 		}
 		if c.stats.HasL0 && aggregate {
 			add(quotaDisplayKey{family: 4, db: c.db, collection: collection}, c.stats.L0DeltalogFiles)

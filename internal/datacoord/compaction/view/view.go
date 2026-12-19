@@ -146,12 +146,11 @@ func GetViewsByInfo(segments ...*meta.SegmentInfo) []*SegmentView {
 	return lo.Map(segments, func(segment *meta.SegmentInfo, _ int) *SegmentView {
 		stats := segment.EnsureStats()
 		numOfRows := segment.GetNumOfRows()
+		deltaRows := stats.GetDeleteNumRows()
 		if segment.GetLevel() == datapb.SegmentLevel_L0 {
-			// L0 segments record deleted-row count under numOfRows for view
-			// purposes (no inserts). DeleteNumRows on Statistics is the
-			// persisted equivalent of the legacy CalcDelRowCountFromDeltaLog
-			// iteration.
-			numOfRows = stats.GetDeleteNumRows()
+			// L0 views count all pending DELETE and UPDATE PK operations.
+			deltaRows = segment.GetL0DeltaCount()
+			numOfRows = deltaRows
 		}
 		return &SegmentView{
 			ID: segment.ID,
@@ -168,13 +167,13 @@ func GetViewsByInfo(segments ...*meta.SegmentInfo) []*SegmentView {
 			startPos: segment.GetStartPosition(),
 			DmlPos:   segment.GetDmlPosition(),
 
-			// Aggregate metrics come from Statistics. StatslogCount stays on
+			// File sizes/counts come from Statistics. StatslogCount stays on
 			// the array path because Statistics has no per-segment stat-file
 			// count; V3 segments' empty statslogs read as 0, which matches
 			// the manifest-driven layout.
 			DeltaSize:     float64(stats.GetDeltaBinlogSize()),
 			DeltalogCount: int(stats.GetDeltaBinlogCount()),
-			DeltaRowCount: int(stats.GetDeleteNumRows()),
+			DeltaRowCount: int(deltaRows),
 
 			Size:          float64(stats.GetInsertBinlogSize()),
 			BinlogCount:   int(stats.GetInsertBinlogCount()),

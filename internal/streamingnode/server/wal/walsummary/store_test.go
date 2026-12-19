@@ -89,11 +89,11 @@ func TestChunkEncodingMatchesSeparateMarshal(t *testing.T) {
 	sections := map[string]*ChunkSections{
 		"keyed":   idempotencySections(pair(100, strings.Repeat("key", 4096), []int64{7, 8}, []uint32{0, 1})),
 		"unkeyed": idempotencySections(pair(102, "", []int64{9}, nil)),
-		"delete-only": {Transform: []*streamingpb.VChannelSummaryTransformRecord{{TimeTick: 103, Delete: &streamingpb.TransformDeleteEntry{
+		"delete-only": {Transform: []*streamingpb.TransformLogEntry{{TimeTick: 103, Entry: &streamingpb.TransformLogEntry_Delete{Delete: &streamingpb.TransformDeleteEntry{
 			Blocks: []*streamingpb.TransformDeleteBlock{{PartitionId: 10, PrimaryKeys: &schemapb.IDs{
 				IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{11}}},
 			}}},
-		}}}},
+		}}}}},
 		"empty": {},
 	}
 	coverage := testRecordCoverage(sections)

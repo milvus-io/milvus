@@ -27,6 +27,22 @@ func deleteEntry(tt uint64, partition int64, ids *schemapb.IDs) *streamingpb.Tra
 	}}}
 }
 
+func requireDeleteGroups(t *testing.T, req MaterializeRequest) []materializeGroup {
+	t.Helper()
+	req.VChannel = "p1_1v0"
+	groups, err := splitMaterializeGroups(req, 1)
+	require.NoError(t, err)
+	return groups
+}
+
+func deleteBlockTimes(group materializeGroup) []uint64 {
+	var times []uint64
+	for _, row := range group.delta.Rows {
+		times = append(times, row.TimeTick)
+	}
+	return times
+}
+
 func TestWriterSplitsOutputWithoutSplittingCursorCommit(t *testing.T) {
 	paramtable.Init()
 	ctx := context.Background()
@@ -39,11 +55,11 @@ func TestWriterSplitsOutputWithoutSplittingCursorCommit(t *testing.T) {
 		100: utility.NewMessagePosition(walDelete(100), req.VChannel),
 		200: utility.NewMessagePosition(walDelete(200), req.VChannel),
 	}
-	groups := splitMaterializeGroups(req)
+	groups := requireDeleteGroups(t, req)
 	require.Len(t, groups, 2)
 	for _, g := range groups {
-		require.Len(t, g.pks, 2)
-		require.Equal(t, []uint64{g.fromTimeTick, g.fromTimeTick}, g.timestamps)
+		require.EqualValues(t, 2, g.logicalRows)
+		require.Equal(t, []uint64{g.fromTimeTick}, deleteBlockTimes(g))
 	}
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
 	writer := NewSyncMaterializer(cm, allocator.NewLocalAllocator(1, 100), syncmgr.BrokerMetaWriter(nil, 1))
@@ -73,13 +89,13 @@ func TestWriterByteCapsAndPKRepresentation(t *testing.T) {
 	ints := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}}
 	strings := &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"a", "b"}}}}
 	req := MaterializeRequest{Entries: []*streamingpb.TransformLogEntry{deleteEntry(100, 1, ints), deleteEntry(200, 1, strings)}}
-	groups := splitMaterializeGroups(req)
+	groups := requireDeleteGroups(t, req)
 	require.Len(t, groups, 2, "PK representations require separate output schemas")
-	require.Equal(t, schemapb.DataType_Int64, groups[0].pkType)
-	require.Equal(t, schemapb.DataType_VarChar, groups[1].pkType)
-	require.Equal(t, []uint64{100, 100}, groups[0].timestamps)
+	require.Equal(t, schemapb.DataType_Int64, groups[0].delta.Layout.PKType)
+	require.Equal(t, schemapb.DataType_VarChar, groups[1].delta.Layout.PKType)
+	require.Equal(t, []uint64{100}, deleteBlockTimes(groups[0]))
 	req.MaxBytes = 1
-	require.Len(t, splitMaterializeGroups(req), 2, "a TimeTick stays whole even when its keys exceed the byte limit")
+	require.Len(t, requireDeleteGroups(t, req), 2, "a TimeTick stays whole even when its keys exceed the byte limit")
 }
 
 func TestWriterRejectsMissingDependencies(t *testing.T) {
@@ -102,12 +118,12 @@ func TestWriterTransactionBlocksShareByteBudget(t *testing.T) {
 	entry.GetDelete().Blocks = append(entry.GetDelete().Blocks,
 		&streamingpb.TransformDeleteBlock{PartitionId: 10, PrimaryKeys: ids})
 	req := MaterializeRequest{Entries: []*streamingpb.TransformLogEntry{entry}, MaxRows: 100, MaxBytes: uint64(proto.Size(entry))}
-	groups := splitMaterializeGroups(req)
+	groups := requireDeleteGroups(t, req)
 	require.Len(t, groups, 1, "one transaction fits the byte budget")
-	require.Len(t, groups[0].pks, 2)
-	require.Equal(t, []uint64{100, 100}, groups[0].timestamps)
+	require.EqualValues(t, 2, groups[0].logicalRows)
+	require.Equal(t, []uint64{100, 100}, deleteBlockTimes(groups[0]))
 	req.MaxBytes = uint64(proto.Size(entry.GetDelete().Blocks[0]))
-	require.Len(t, splitMaterializeGroups(req), 1, "all blocks of one partition/TimeTick stay whole beyond the soft byte limit")
+	require.Len(t, requireDeleteGroups(t, req), 1, "all blocks of one partition/TimeTick stay whole beyond the soft byte limit")
 }
 
 func TestWriterKeepsPartitionTimeTickWhole(t *testing.T) {
@@ -125,32 +141,32 @@ func TestWriterKeepsPartitionTimeTickWhole(t *testing.T) {
 		{name: "byte limit", bytes: uint64(proto.Size(entry.GetDelete().Blocks[0])) * 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			groups := splitMaterializeGroups(MaterializeRequest{
+			groups := requireDeleteGroups(t, MaterializeRequest{
 				Entries: []*streamingpb.TransformLogEntry{deleteEntry(50, 10, ids), entry, deleteEntry(200, 10, ids)},
 				MaxRows: tc.rows, MaxBytes: tc.bytes,
 			})
 			var partitionGroups []materializeGroup
 			for _, group := range groups {
-				if group.partitionID == 10 {
+				if group.delta.Layout.PartitionID == 10 {
 					partitionGroups = append(partitionGroups, group)
 				} else {
-					require.EqualValues(t, 20, group.partitionID)
-					require.Equal(t, []uint64{100}, group.timestamps)
+					require.EqualValues(t, 20, group.delta.Layout.PartitionID)
+					require.Equal(t, []uint64{100}, deleteBlockTimes(group))
 				}
 			}
 			require.Len(t, partitionGroups, 3)
-			require.Equal(t, []uint64{50}, partitionGroups[0].timestamps)
-			require.Equal(t, []uint64{100, 100}, partitionGroups[1].timestamps, "preflight all blocks before admitting this TimeTick")
-			require.Equal(t, []uint64{200}, partitionGroups[2].timestamps)
+			require.Equal(t, []uint64{50}, deleteBlockTimes(partitionGroups[0]))
+			require.Equal(t, []uint64{100, 100}, deleteBlockTimes(partitionGroups[1]), "preflight all blocks before admitting this TimeTick")
+			require.Equal(t, []uint64{200}, deleteBlockTimes(partitionGroups[2]))
 		})
 	}
-	groups := splitMaterializeGroups(MaterializeRequest{
+	groups := requireDeleteGroups(t, MaterializeRequest{
 		Entries: []*streamingpb.TransformLogEntry{deleteEntry(100, 10, ids), deleteEntry(100, 10, ids), deleteEntry(200, 10, ids)},
 		MaxRows: 1,
 	})
 	require.Len(t, groups, 2)
-	require.Equal(t, []uint64{100, 100}, groups[0].timestamps, "equal-TimeTick entries also remain indivisible")
-	require.Equal(t, []uint64{200}, groups[1].timestamps)
+	require.Equal(t, []uint64{100, 100}, deleteBlockTimes(groups[0]), "equal-TimeTick entries also remain indivisible")
+	require.Equal(t, []uint64{200}, deleteBlockTimes(groups[1]))
 }
 
 func TestWriterPublishesEachL0OwnLastDeletePosition(t *testing.T) {

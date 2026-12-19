@@ -101,7 +101,7 @@ func TestWALMaterializerExplicitMessagesSplitQueuedDeletes(t *testing.T) {
 			require.Len(t, (*batches)[2].Entries, 1)
 			require.Equal(t, uint64(130), (*batches)[2].Entries[0].GetTimeTick())
 			require.Len(t, *tasks, 3, "the small post-boundary tail must not be forced")
-			size, err := deleteBytes(context.Background(), walDelete(150))
+			size, err := mutationBytes(context.Background(), walDelete(150))
 			require.NoError(t, err)
 			require.Equal(t, size, m.pendingBytes)
 			m.RequestPersistThrough(150)

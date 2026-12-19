@@ -26,9 +26,11 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storage/deltacodec"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
@@ -38,6 +40,7 @@ import (
 
 // WALConfig wires the temporary retained-message consumer.
 type WALConfig struct {
+	SchemaAt             func(uint64) *schemapb.CollectionSchema
 	VChannel             string
 	MaterializedTimeTick uint64
 	MaterializeMaxBytes  uint64
@@ -50,11 +53,12 @@ type WALConfig struct {
 	EarlierSegmentsFlushed func(uint64) bool
 }
 
-// WALMaterializer holds Delete handles until L0 output is registered with
+// WALMaterializer holds DELETE/UPDATE handles until L0 output is registered with
 // DataCoord. This makes the global recovery checkpoint safe for legacy queries.
 // TODO: Remove after enabling queryview and reconnect the Summary materializer.
 // Materialization waits for earlier L1 final commits across all partitions.
 type WALMaterializer struct {
+	schemaAt               func(uint64) *schemapb.CollectionSchema
 	earlierSegmentsFlushed func(uint64) bool
 	mu                     sync.Mutex
 	vchannel               string
@@ -81,6 +85,7 @@ type pendingWALMessage struct {
 
 func NewWALMaterializer(config WALConfig) *WALMaterializer {
 	return &WALMaterializer{
+		schemaAt:               config.SchemaAt,
 		vchannel:               config.VChannel,
 		materialized:           config.MaterializedTimeTick,
 		observed:               config.MaterializedTimeTick,
@@ -102,12 +107,12 @@ func (m *WALMaterializer) MaterializedTimeTick() uint64 {
 func (m *WALMaterializer) ObserveMessage(ctx context.Context, retained message.RetainedImmutableMessage) error {
 	msg := retained.Message()
 	flush := isL0FlushMessage(msg.MessageType())
-	deleted := messageutil.ClassifyTransformLogMessage(msg) == messageutil.TransformLogKindDelete
+	mutation := messageutil.ClassifyTransformLogMessage(msg).IsMutation()
 	m.mu.Lock()
 	if m.terminalErr != nil {
 		err := m.terminalErr
 		m.mu.Unlock()
-		if deleted || flush {
+		if mutation || flush {
 			retained.IntoPoisoned()
 		}
 		return err
@@ -116,15 +121,15 @@ func (m *WALMaterializer) ObserveMessage(ctx context.Context, retained message.R
 		m.mu.Unlock()
 		return nil
 	}
-	if !deleted && !flush {
+	if !mutation && !flush {
 		m.observed = msg.TimeTick()
 		m.mu.Unlock()
 		return nil
 	}
 	var charge uint64
-	if deleted {
+	if mutation {
 		var err error
-		charge, err = deleteBytes(ctx, msg)
+		charge, err = mutationBytes(ctx, msg)
 		if err != nil {
 			if ctx.Err() != nil {
 				m.mu.Unlock()
@@ -172,10 +177,14 @@ func isL0FlushMessage(t message.MessageType) bool {
 	}
 }
 
-func deleteBytes(ctx context.Context, msg message.ImmutableMessage) (uint64, error) {
+func mutationBytes(ctx context.Context, msg message.ImmutableMessage) (uint64, error) {
 	var size uint64
-	err := messageutil.RangeDeleteEffects(ctx, msg, func(_ int64, keys *schemapb.IDs) {
+	err := messageutil.RangeMutationEffects(ctx, msg, func(_ int64, keys *schemapb.IDs) {
 		size += uint64(proto.Size(keys) + 8*messageutil.PrimaryKeyCount(keys))
+	}, func(_ *messagespb.UpdateMessageHeader, body *messagespb.UpdateMessageBody) {
+		// The retained WAL payload and the cloned transform row coexist during materialization.
+		row := deltacodec.Row{Operation: deltacodec.Update, PrimaryKeys: body.GetPrimaryKeys(), Assignments: body.GetAssignments()}
+		size += uint64(proto.Size(body)) + uint64(row.MemorySize())
 	})
 	if err != nil {
 		return 0, err
@@ -227,22 +236,28 @@ func (m *WALMaterializer) scheduleLocked() *walMaterializeTask {
 		return nil
 	}
 	// Every explicit WAL flush message ends a batch, including when it queues
-	// behind an active task. Later deletes belong to the next batch.
+	// behind an active task. Later mutations belong to the next batch.
+	// Bound accumulated backlog independently of the flush trigger. A WAL
+	// message (including a whole transaction) must fit in a single task.
+	const maxTaskBytes = 64 << 20
 	end := len(m.pending)
+	var taskBytes uint64
 	for i, handle := range m.pending {
-		if isL0FlushMessage(handle.Message().MessageType()) {
+		msg := handle.Message()
+		if isL0FlushMessage(msg.MessageType()) {
 			end = i + 1
 			break
 		}
+		if i > 0 && taskBytes+handle.charge > maxTaskBytes {
+			end = i
+			break
+		}
+		taskBytes += handle.charge
 	}
 	handles := m.pending[:end:end]
-	var charged uint64
-	for _, handle := range handles {
-		charged += handle.charge
-	}
 	task := &walMaterializeTask{owner: m, handles: handles, through: handles[len(handles)-1].Message().TimeTick()}
 	m.pending = m.pending[end:]
-	m.pendingBytes -= charged
+	m.pendingBytes -= taskBytes
 	if len(m.pending) == 0 {
 		m.pending = nil
 		m.pendingSince = time.Time{}
@@ -288,8 +303,15 @@ func (t *walMaterializeTask) Execute(ctx context.Context) error {
 	}
 	var entries []*streamingpb.TransformLogEntry
 	positions := make(map[uint64]*msgpb.MsgPosition)
+	// Retained WAL handles pin the checkpoint and its required schema history.
+	schemas := make(map[uint64]*schemapb.CollectionSchema)
 	for _, handle := range t.handles {
-		entry, err := messageutil.ReadTransformLogEntry(ctx, handle.Message(), messageutil.TransformEntryOption{})
+		msg := handle.Message()
+		// ObserveMessage retains only mutation messages and explicit flush boundaries.
+		if isL0FlushMessage(msg.MessageType()) {
+			continue
+		}
+		entry, err := messageutil.ReadTransformLogEntry(ctx, msg, messageutil.TransformEntryOption{})
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -297,10 +319,22 @@ func (t *walMaterializeTask) Execute(ctx context.Context) error {
 			t.poison(ctx, err)
 			return err
 		}
-		if entry != nil && entry.GetDelete() != nil {
-			entries = append(entries, entry)
-			positions[entry.GetTimeTick()] = utility.NewMessagePosition(handle.Message(), m.vchannel)
+		if len(entry.GetDelete().GetBlocks()) == 0 && len(entry.GetUpdate().GetBlocks()) == 0 {
+			err := merr.WrapErrDataIntegrityMsg("empty WAL mutation entry at TimeTick %d", msg.TimeTick())
+			t.poison(ctx, err)
+			return err
 		}
+		if entry.GetUpdate() != nil && m.schemaAt != nil {
+			schema := m.schemaAt(msg.TimeTick())
+			if schema == nil {
+				err := merr.WrapErrDataIntegrityMsg("missing delta schema at %d", msg.TimeTick())
+				t.poison(ctx, err)
+				return err
+			}
+			schemas[msg.TimeTick()] = schema
+		}
+		entries = append(entries, entry)
+		positions[entry.GetTimeTick()] = utility.NewMessagePosition(msg, m.vchannel)
 	}
 	if len(entries) > 0 {
 		if m.writer == nil {
@@ -309,8 +343,12 @@ func (t *walMaterializeTask) Execute(ctx context.Context) error {
 		if err := m.writer.Materialize(ctx, MaterializeRequest{
 			VChannel: m.vchannel, TargetTimeTick: t.through,
 			Entries: entries, MaxRows: m.maxRows, MaxBytes: m.maxBytes,
-			DeletePositions: positions,
+			DeletePositions: positions, Schemas: schemas,
 		}); err != nil {
+			if errors.Is(err, merr.ErrDataIntegrity) {
+				t.poison(ctx, err)
+				return err
+			}
 			return errors.Mark(err, nodescheduler.ErrDelay)
 		}
 	}
@@ -333,7 +371,8 @@ func (t *walMaterializeTask) Execute(ctx context.Context) error {
 	return nil
 }
 
-// poison stops this consumer at an unreadable WAL entry and retains its checkpoint.
+// poison terminates the materializer without completing its WAL prefix.
+// Recovery replays those messages; poison is only local state.
 func (t *walMaterializeTask) poison(ctx context.Context, err error) {
 	m := t.owner
 	m.mu.Lock()
@@ -354,6 +393,6 @@ func (t *walMaterializeTask) poison(ctx context.Context, err error) {
 	for _, handle := range pending {
 		handle.PoisonedRelease()
 	}
-	mlog.Warn(ctx, "L0 materializer could not read WAL entry, poisoned pending messages",
+	mlog.Warn(ctx, "L0 materializer terminated, poisoned pending messages",
 		mlog.String("vchannel", m.vchannel), mlog.Err(err))
 }
