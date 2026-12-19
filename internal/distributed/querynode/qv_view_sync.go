@@ -39,6 +39,8 @@ func (s *queryNodeViewSyncServer) SyncQueryView(stream viewpb.ViewSyncService_Sy
 	return s.SyncQueryViewUntil(stream, s.closing)
 }
 
+var _ qnview.SegmentPrewarmer = (*lazyQNSegmentManager)(nil)
+
 type lazyQNSegmentManager struct {
 	build     func() qnview.SegmentManager
 	scheduler nodescheduler.Scheduler
@@ -114,6 +116,18 @@ func (m *lazyQNSegmentManager) WaitTransformVisible(ctx context.Context, key qvi
 		return merr.WrapErrServiceUnavailable("query view segment manager is not initialized")
 	}
 	return manager.WaitTransformVisible(ctx, key, timetick)
+}
+
+func (m *lazyQNSegmentManager) Prewarm(ctx context.Context, key qviews.QueryViewKey, view *viewpb.QueryViewOfQueryNode) error {
+	manager := m.get()
+	if manager == nil {
+		return merr.WrapErrServiceUnavailable("query view segment manager is not initialized")
+	}
+	warmer, ok := manager.(qnview.SegmentPrewarmer)
+	if !ok {
+		return merr.Wrap(merr.ErrServiceUnimplemented, "segment manager does not support prewarm")
+	}
+	return warmer.Prewarm(ctx, key, view)
 }
 
 func (m *lazyQNSegmentManager) get() qnview.SegmentManager {

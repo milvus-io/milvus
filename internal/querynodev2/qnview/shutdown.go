@@ -6,11 +6,13 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 )
 
-// beginStopping rejects preparation while existing Ready views continue serving
-// until the coordinator migrates them. It serializes with readiness callbacks.
+// beginStopping rejects preparation and cancels prewarm while existing Ready
+// views continue serving until the coordinator migrates them. It serializes with
+// readiness callbacks.
 func (h *QNQueryViewHandler) beginStopping() []<-chan struct{} {
 	h.mu.Lock()
 	h.stopping = true
+	h.cancelPrewarm()
 	shards := h.shardsLocked()
 	h.mu.Unlock()
 	var dropped []<-chan struct{}
@@ -91,6 +93,8 @@ func (h *QNQueryViewHandler) drain() {
 	// Segment-level Dropped has drained View-owned work. Finish the manager
 	// callbacks and its shared buffer workers before declaring node cleanup done.
 	h.segMgr.Close()
+	// Wait for all admitted concurrent Prewarm calls to release their slots.
+	h.prewarmWG.Wait()
 	close(h.closed)
 }
 

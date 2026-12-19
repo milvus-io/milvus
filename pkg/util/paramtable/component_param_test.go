@@ -2863,3 +2863,59 @@ func TestLoadSequenceQueueEnabled(t *testing.T) {
 	require.NoError(t, pt.Remove(item.Key))
 	assert.True(t, item.GetAsBool())
 }
+
+func TestPrewarmConcurrency(t *testing.T) {
+	patch := mockey.Mock(hardware.GetCPUNum).Return(4).Build()
+	defer patch.UnPatch()
+
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	require.NoError(t, base.Save("localStorage.path", t.TempDir()))
+	pt := &ComponentParam{}
+	pt.Init(base)
+
+	item := &pt.QueryNodeCfg.PrewarmConcurrency
+	field, ok := reflect.TypeOf(&pt.QueryNodeCfg).Elem().FieldByName("PrewarmConcurrency")
+	require.True(t, ok)
+	assert.Equal(t, "false", field.Tag.Get("refreshable"))
+	assert.Equal(t, "queryNode.prewarm.concurrency", item.Key)
+	assert.True(t, item.Export)
+	assert.Equal(t, DefaultPrewarmConcurrency, item.GetAsInt())
+
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{"1", 1},
+		{"2", 2},
+		{"4", 4},
+		{" 3 ", 3},
+		{"0", 1},
+		{"-1", 1},
+		{"-100", 1},
+		{"invalid", 1},
+		{"1.5", 1},
+		{"", 1},
+		{"5", 4},
+		{"64", 4},
+		{"99999999999999999999", 1},
+	} {
+		require.NoError(t, pt.Save(item.Key, tc.raw))
+		assert.Equal(t, tc.want, item.GetAsInt(), "raw=%q", tc.raw)
+	}
+
+	require.NoError(t, pt.Remove(item.Key))
+	assert.Equal(t, 1, item.GetAsInt())
+
+	assert.Equal(t, 1, NormalizePrewarmConcurrency(0))
+	assert.Equal(t, 1, NormalizePrewarmConcurrency(-5))
+	assert.Equal(t, 3, NormalizePrewarmConcurrency(3))
+	assert.Equal(t, 4, NormalizePrewarmConcurrency(16))
+
+	patch.UnPatch()
+	patchOneCore := mockey.Mock(hardware.GetCPUNum).Return(1).Build()
+	defer patchOneCore.UnPatch()
+	assert.Equal(t, 1, NormalizePrewarmConcurrency(4))
+	require.NoError(t, pt.Save(item.Key, "4"))
+	assert.Equal(t, 1, item.GetAsInt())
+}

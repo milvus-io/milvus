@@ -30,6 +30,7 @@ func TestQueryViewLoadInfoUsesExactSnapshots(t *testing.T) {
 	require.NoError(t, err)
 	cfg := &loadmgr.LoadConfig{
 		CollectionID: 1, PartitionIDs: []int64{10},
+		Replicas:       []*loadmgr.ReplicaAssignment{{ReplicaID: 11}},
 		LoadFields:     []*viewpb.LoadFieldConfig{{FieldId: 100}},
 		RequiredFields: []*viewpb.LoadFieldConfig{{FieldId: 100}, {FieldId: 101}},
 	}
@@ -37,17 +38,20 @@ func TestQueryViewLoadInfoUsesExactSnapshots(t *testing.T) {
 	first := store.GetConfigVersion(1)
 	indexes = []*indexpb.IndexInfo{{FieldID: 101, IndexID: 301}}
 	definitions = append(definitions, indexes...)
+	cfg.Replicas = []*loadmgr.ReplicaAssignment{{ReplicaID: 22}}
 	require.NoError(t, store.Put(ctx, cfg))
 	s := &Server{qviewsRuntime: &qviewsRuntime{loadConfigStore: store}}
 	s.UpdateStateCode(commonpb.StateCode_Healthy)
 	historical, err := s.GetQueryViewLoadInfo(ctx, &querypb.GetQueryViewLoadInfoRequest{CollectionID: 1, Version: first})
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(historical.Status))
+	require.Equal(t, []int64{11}, historical.ReplicaIds)
 	require.Len(t, historical.IndexInfoList, 2, "history includes required fields outside preload hints")
 	require.EqualValues(t, 200, historical.IndexInfoList[0].IndexID)
 	latest, err := s.GetQueryViewLoadInfo(ctx, &querypb.GetQueryViewLoadInfoRequest{CollectionID: 1})
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(latest.Status))
+	require.Equal(t, []int64{22}, latest.ReplicaIds)
 	require.Len(t, latest.IndexInfoList, 1)
 	require.EqualValues(t, 301, latest.IndexInfoList[0].IndexID)
 	require.Greater(t, latest.Version, first)
@@ -55,6 +59,7 @@ func TestQueryViewLoadInfoUsesExactSnapshots(t *testing.T) {
 	historical, err = s.GetQueryViewLoadInfo(ctx, &querypb.GetQueryViewLoadInfoRequest{CollectionID: 1, Version: first})
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(historical.Status))
+	require.Equal(t, []int64{11}, historical.ReplicaIds)
 	latest, err = s.GetQueryViewLoadInfo(ctx, &querypb.GetQueryViewLoadInfoRequest{CollectionID: 1})
 	require.NoError(t, err)
 	require.ErrorIs(t, merr.Error(latest.Status), merr.ErrCollectionNotLoaded)

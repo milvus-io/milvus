@@ -83,7 +83,10 @@
 #include "exec/expression/Expr.h"
 #include "expr/ITypeExpr.h"
 #include "filemanager/InputStream.h"
+#include "futures/Executor.h"
+#include "futures/future_c.h"
 #include "gtest/gtest.h"
+#include "storage/ThreadPools.h"
 #include "segcore/test_utils/ConsumerIndexTestUtils.h"
 #include "index/Meta.h"
 #include "milvus-storage/common/config.h"
@@ -95,6 +98,7 @@
 #include "milvus-storage/transaction/transaction.h"
 #include "mmap/ChunkedColumnGroup.h"
 #include "mmap/VortexColumn.h"
+#include "monitor/Monitor.h"
 #include "pb/plan.pb.h"
 #include "pb/schema.pb.h"
 #include "plan/PlanNode.h"
@@ -106,7 +110,9 @@
 #include "storage/LoadConfig.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/search_result_export_c.h"
+#include "segcore/segment_c.h"
 #include "segcore/Types.h"
+#include "segcore/memory_planner.h"
 #include "segcore/storagev2translator/GroupCTMeta.h"
 #include "segcore/storagev2translator/SystemIndexTranslator.h"
 #include "segcore/storagev1translator/ChunkTranslator.h"
@@ -115,6 +121,7 @@
 #include "storage/Util.h"
 #include "storage/loon_ffi/property_singleton.h"
 #include "storage/loon_ffi/util.h"
+#include "test_utils/AsyncLoadTestUtils.h"
 #include "test_utils/Constants.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/GenExprProto.h"
@@ -1442,6 +1449,488 @@ TEST_P(TestLazyManifest, LazyManifestPreservesInitialMultiFieldTask) {
         segment_impl->TestGetPublishedStateSnapshot();
     EXPECT_EQ(
         dropped_column_snapshot->runtime->fields.count(fields.at("int64")), 0);
+}
+
+TEST_P(TestLazyManifest, PrewarmLoadsLazyColumnsAndPkIndex) {
+    LazyColumnGroupGuard lazy_group_guard(true);
+    // One row group per cache cell, so the lazy group spans several chunks.
+    StorageV2CellTargetGuard cell_target_guard(1);
+    auto warmup_policies =
+        milvus::cachinglayer::TieredStorageConfig::GetInstance()
+            .warmup_policies();
+    warmup_policies.scalarFieldCacheWarmupPolicy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+    CacheWarmupPolicyGuard warmup_guard(warmup_policies);
+
+    const auto base_path =
+        UniqueManifestTestPath(std::string("lazy_manifest_prewarm_") +
+                               (GetParam() ? "varchar" : "int64"));
+    auto fs = milvus::segcore::GetDefaultArrowFileSystem();
+    StorageV2TempDirGuard dir_guard(fs, base_path);
+    // Enough rows for the lazy group to span several 1 MB row groups.
+    milvus::test::V3SegmentTestData test_data(
+        schema_,
+        8,
+        16384,
+        128,
+        TestLocalPath,
+        base_path,
+        LazyManifestTestGroupPattern(schema_));
+    auto manifest_segment =
+        CreateV3ManifestSegment(test_data, 3190 + (GetParam() ? 100 : 0));
+    auto* segment_impl =
+        dynamic_cast<ChunkedSegmentSealedImpl*>(manifest_segment.get());
+    ASSERT_NE(segment_impl, nullptr);
+    auto runtime = segment_impl->TestGetPublishedStateSnapshot()->runtime;
+    ASSERT_NE(runtime->pk_index_slot, nullptr);
+    EXPECT_FALSE(runtime->pk_index_slot->IsCached(0));
+    auto column = runtime->fields.at(fields.at("int64"));
+    ASSERT_GT(column->num_chunks(), 2);
+    int64_t offset = 0;
+    for (const std::string name : {"int64", "string1"}) {
+        EXPECT_FALSE(
+            runtime->fields.at(fields.at(name))->CellsLoaded(&offset, 1))
+            << name;
+    }
+
+    // The cell target is 1 byte, so a run holds as many chunks as the load batch
+    // has bytes, and the admission capacity caps the batch: num_chunks - 1 warms
+    // the lazy group in two runs, the second a single chunk.
+    const auto batch_bytes = column->num_chunks() - 1;
+    milvus::test::ScopedLoadTransientBudget batch_guard(batch_bytes);
+    ASSERT_EQ(FieldDataLoadBatchSplitTargetBytes(), batch_bytes);
+    segment_impl->Prewarm(nullptr, {});
+
+    std::vector<int64_t> offsets(column->NumRows());
+    std::iota(offsets.begin(), offsets.end(), 0);
+    for (const std::string name : {"int64", "string1", "string2"}) {
+        EXPECT_TRUE(runtime->fields.at(fields.at(name))
+                        ->CellsLoaded(offsets.data(), offsets.size()))
+            << name;
+    }
+    EXPECT_TRUE(runtime->pk_index_slot->IsCached(0));
+    ASSERT_NE(runtime->timestamp_index_slot, nullptr);
+    EXPECT_TRUE(runtime->timestamp_index_slot->IsCached(0));
+}
+
+TEST_P(TestLazyManifest, PrewarmVisitsEachPhysicalGroupOncePerRequest) {
+    // Count prefetches at the proxy boundary, including redundant cache hits.
+    // Use distinct proxies even for fields backed by the same physical group.
+    class CountingProxy final : public ProxyChunkColumn {
+     public:
+        using ProxyChunkColumn::ProxyChunkColumn;
+
+        void
+        Prepare(OpContext*) const override {
+        }
+
+        int64_t
+        num_chunks() const override {
+            return 1;
+        }
+
+        void
+        PrefetchChunks(OpContext*,
+                       const std::vector<int64_t>& ids) const override {
+            EXPECT_EQ(ids, std::vector<int64_t>{0});
+            ++calls;
+            if (cancel_after_prefetch) {
+                cancel_after_prefetch->requestCancellation();
+            }
+        }
+
+        mutable int calls = 0;
+        folly::CancellationSource* cancel_after_prefetch = nullptr;
+    };
+
+    auto segment = CreateSealedSegment(schema_);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+    auto group = [] {
+        return std::make_shared<ChunkedColumnGroup>(
+            1, 2, [](OpContext*) { return nullptr; });
+    };
+    auto add = [&](FieldId field, std::shared_ptr<ChunkedColumnGroup> owner) {
+        auto proxy = std::make_shared<CountingProxy>(
+            std::move(owner), field, (*schema_)[field]);
+        runtime->fields.insert_or_assign(field, proxy);
+        return proxy;
+    };
+    auto shared = group();
+    auto a = fields.at("string1");
+    auto b = fields.at("string2");
+    auto c = fields.at("int64");
+    auto first = add(a, shared);
+    auto second = add(b, shared);
+    auto distinct = add(c, group());
+    sealed->TestPublishRuntimeResourceState(std::move(runtime));
+
+    sealed->Prewarm(nullptr, {a, b, c});
+    EXPECT_EQ(first->calls, 1);
+    EXPECT_EQ(second->calls, 0);
+    EXPECT_EQ(distinct->calls, 1);
+    sealed->Prewarm(nullptr, {b, a});
+    EXPECT_EQ(first->calls, 1);
+    EXPECT_EQ(second->calls, 1);
+    EXPECT_EQ(distinct->calls, 1);
+
+    // The second field has no chunk loop left to observe cancellation.
+    folly::CancellationSource source;
+    first->cancel_after_prefetch = &source;
+    milvus::OpContext ctx(source.getToken());
+    try {
+        sealed->Prewarm(&ctx, {a, b});
+        FAIL() << "expected cancellation before the sibling field";
+    } catch (const SegcoreError& err) {
+        EXPECT_EQ(err.get_error_code(), ErrorCode::FollyCancel);
+    }
+    EXPECT_EQ(first->calls, 2);
+    EXPECT_EQ(second->calls, 1);
+}
+
+TEST_P(TestLazyManifest, AsyncPrewarmKeepsForegroundLoadAvailable) {
+    auto* load_executor = futures::getLoadCPUExecutor();
+    auto load_threads = load_executor->numThreads();
+    load_executor->setNumThreads(1);
+    auto restore_load_threads =
+        folly::makeGuard([&] { load_executor->setNumThreads(load_threads); });
+    auto await_future = [](CFuture* future) {
+        while (!future_is_ready(future)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        void* result = nullptr;
+        auto status = future_leak_and_get(future, &result);
+        auto code = status.error_code;
+        if (code != ErrorCode::Success) {
+            free(const_cast<char*>(status.error_msg));
+        }
+        return code;
+    };
+    LazyColumnGroupGuard lazy_group_guard(true);
+    auto policies =
+        cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
+    policies.scalarFieldCacheWarmupPolicy = CacheWarmupPolicy_Disable;
+    CacheWarmupPolicyGuard warmup_guard(policies);
+    auto path = UniqueManifestTestPath("prewarm_cancel_cold_metadata");
+    auto fs = GetDefaultArrowFileSystem();
+    StorageV2TempDirGuard dir_guard(fs, path);
+    milvus::test::V3SegmentTestData data(
+        schema_,
+        1,
+        64,
+        128,
+        TestLocalPath,
+        path,
+        PerFieldManifestTestGroupPattern(schema_));
+    auto segment = CreateV3ManifestSegment(data, 3195);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    auto current = sealed->TestGetPublishedStateSnapshot();
+    auto reader =
+        std::make_shared<BlockingMetadataReader>(current->runtime->reader);
+    auto groups = reader->get_column_groups();
+    const auto field = fields.at("int64");
+    const auto name = schema_->get_storage_column_name(field);
+    size_t index = 0;
+    for (; index < groups->size(); ++index) {
+        const auto& columns = groups->at(index)->columns;
+        if (std::find(columns.begin(), columns.end(), name) != columns.end()) {
+            break;
+        }
+    }
+    ASSERT_LT(index, groups->size());
+    auto staging_segment = CreateSealedSegment(schema_);
+    auto* staging =
+        dynamic_cast<ChunkedSegmentSealedImpl*>(staging_segment.get());
+    ASSERT_NE(staging, nullptr);
+    auto column =
+        staging
+            ->TestStageLoadColumnGroupsWithReader(
+                groups,
+                storage::LoonFFIPropertiesSingleton::GetInstance()
+                    .GetProperties(),
+                /*eager_cg_field_ids=*/{},
+                /*lazy_cg_field_ids=*/{{static_cast<int>(index), {field}}},
+                *current->load_info,
+                schema_,
+                reader)
+            .front();
+    auto proxy = std::dynamic_pointer_cast<ProxyChunkColumn>(column);
+    ASSERT_NE(proxy, nullptr);
+    ASSERT_TRUE(proxy->IsLazy());
+    ASSERT_FALSE(proxy->IsMaterialized());
+    auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+    runtime->fields.insert_or_assign(field, column);
+    sealed->TestPublishRuntimeResourceState(std::move(runtime));
+
+    auto foreground = CreateSealedSegment(schema_, nullptr, 3196);
+    auto* load_segment =
+        dynamic_cast<ChunkedSegmentSealedImpl*>(foreground.get());
+    ASSERT_NE(load_segment, nullptr);
+    load_segment->SetLoadInfo(MakeV3ManifestLoadInfo(data, 3196));
+
+    auto load_executing =
+        milvus::monitor::internal_cgo_executing_task_total_load.Value();
+    auto prewarm_executing =
+        milvus::monitor::internal_cgo_executing_task_total_prewarm.Value();
+    reader->Arm();
+    auto started = reader->Started();
+    const int64_t field_id = field.get();
+    using FuturePtr = std::unique_ptr<CFuture, decltype(&future_destroy)>;
+    FuturePtr warm(AsyncSegmentPrewarm(
+                       static_cast<SegmentInterface*>(sealed), &field_id, 1),
+                   future_destroy);
+    auto warming = std::async(std::launch::async, await_future, warm.get());
+    FuturePtr load(nullptr, future_destroy);
+    std::future<int> loading;
+    auto release = folly::makeGuard([&] { reader->Release(); });
+    ASSERT_EQ(started.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_EQ(milvus::monitor::internal_cgo_pool_size_prewarm.Value(), 1);
+    EXPECT_EQ(
+        milvus::monitor::internal_cgo_executing_task_total_prewarm.Value(),
+        prewarm_executing + 1);
+    EXPECT_EQ(milvus::monitor::internal_cgo_executing_task_total_load.Value(),
+              load_executing);
+
+    load.reset(AsyncSegmentLoad(CTraceContext{},
+                                static_cast<SegmentInterface*>(load_segment)));
+    loading = std::async(std::launch::async, await_future, load.get());
+    EXPECT_EQ(loading.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready)
+        << "foreground load waited for the blocked prewarm";
+    EXPECT_FALSE(future_is_ready(warm.get()));
+
+    future_cancel(warm.get());
+    reader->Release();
+    EXPECT_EQ(warming.get(), ErrorCode::FollyCancel);
+    EXPECT_EQ(loading.get(), ErrorCode::Success);
+    EXPECT_FALSE(proxy->IsMaterialized());
+    // The prewarm executor is independent of the storage reader's I/O mode.
+    EXPECT_EQ(reader->sync_calls + reader->async_calls, 1);
+
+    OpContext fresh_ctx;
+    sealed->Prewarm(&fresh_ctx, {field});
+    EXPECT_TRUE(proxy->IsMaterialized());
+    EXPECT_EQ(reader->sync_calls + reader->async_calls, 2);
+}
+
+TEST_P(TestLazyManifest, ConcurrentAsyncPrewarmAndCancellationOnSameSegment) {
+    const auto prev_cpu_num = milvus::CPU_NUM;
+    const auto prev_prewarm_threads = executor_get_prewarm_thread_num();
+    auto restore_prewarm = folly::makeGuard([&] {
+        milvus::InitCpuNum(prev_cpu_num);
+        executor_set_prewarm_thread_num(prev_prewarm_threads);
+    });
+    milvus::InitCpuNum(std::max(prev_cpu_num, 4));
+    ASSERT_EQ(executor_set_prewarm_thread_num(2), 2);
+
+    auto await_future = [](CFuture* future) {
+        while (!future_is_ready(future)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        void* result = nullptr;
+        auto status = future_leak_and_get(future, &result);
+        auto code = status.error_code;
+        if (code != ErrorCode::Success) {
+            free(const_cast<char*>(status.error_msg));
+        }
+        return code;
+    };
+
+    LazyColumnGroupGuard lazy_group_guard(true);
+    auto policies =
+        cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
+    policies.scalarFieldCacheWarmupPolicy = CacheWarmupPolicy_Disable;
+    CacheWarmupPolicyGuard warmup_guard(policies);
+
+    auto path = UniqueManifestTestPath("concurrent_prewarm_same_segment");
+    auto fs = GetDefaultArrowFileSystem();
+    StorageV2TempDirGuard dir_guard(fs, path);
+    milvus::test::V3SegmentTestData data(
+        schema_,
+        1,
+        64,
+        128,
+        TestLocalPath,
+        path,
+        PerFieldManifestTestGroupPattern(schema_));
+    auto segment = CreateV3ManifestSegment(data, 3197);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    auto current = sealed->TestGetPublishedStateSnapshot();
+    auto groups = current->runtime->reader->get_column_groups();
+
+    auto find_group = [&](FieldId fid) -> size_t {
+        const auto name = schema_->get_storage_column_name(fid);
+        for (size_t i = 0; i < groups->size(); ++i) {
+            const auto& cols = groups->at(i)->columns;
+            if (std::find(cols.begin(), cols.end(), name) != cols.end()) {
+                return i;
+            }
+        }
+        return groups->size();
+    };
+
+    const auto field_a = fields.at("int64");
+    const auto field_b = fields.at("string1");
+    const size_t idx_a = find_group(field_a);
+    const size_t idx_b = find_group(field_b);
+    ASSERT_LT(idx_a, groups->size());
+    ASSERT_LT(idx_b, groups->size());
+    ASSERT_NE(idx_a, idx_b);
+
+    auto reader_a =
+        std::make_shared<BlockingMetadataReader>(current->runtime->reader);
+    auto reader_b =
+        std::make_shared<BlockingMetadataReader>(current->runtime->reader);
+
+    auto stage_lazy =
+        [&](size_t idx,
+            FieldId fid,
+            const std::shared_ptr<BlockingMetadataReader>& reader) {
+            auto staging_segment = CreateSealedSegment(schema_);
+            auto* staging =
+                dynamic_cast<ChunkedSegmentSealedImpl*>(staging_segment.get());
+            EXPECT_NE(staging, nullptr);
+            return staging
+                ->TestStageLoadColumnGroupsWithReader(
+                    groups,
+                    storage::LoonFFIPropertiesSingleton::GetInstance()
+                        .GetProperties(),
+                    /*eager_cg_field_ids=*/{},
+                    /*lazy_cg_field_ids=*/{{static_cast<int>(idx), {fid}}},
+                    *current->load_info,
+                    schema_,
+                    reader)
+                .front();
+        };
+
+    auto col_a = stage_lazy(idx_a, field_a, reader_a);
+    auto col_b = stage_lazy(idx_b, field_b, reader_b);
+    auto proxy_a = std::dynamic_pointer_cast<ProxyChunkColumn>(col_a);
+    auto proxy_b = std::dynamic_pointer_cast<ProxyChunkColumn>(col_b);
+    ASSERT_NE(proxy_a, nullptr);
+    ASSERT_NE(proxy_b, nullptr);
+    ASSERT_FALSE(proxy_a->IsMaterialized());
+    ASSERT_FALSE(proxy_b->IsMaterialized());
+
+    {
+        auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+        runtime->fields.insert_or_assign(field_a, col_a);
+        runtime->fields.insert_or_assign(field_b, col_b);
+        sealed->TestPublishRuntimeResourceState(std::move(runtime));
+    }
+
+    const int64_t fid_a = field_a.get();
+    const int64_t fid_b = field_b.get();
+    using FuturePtr = std::unique_ptr<CFuture, decltype(&future_destroy)>;
+
+    reader_a->Arm();
+    reader_b->Arm();
+    auto started_a = reader_a->Started();
+    auto started_b = reader_b->Started();
+    {
+        FuturePtr warm_a(AsyncSegmentPrewarm(
+                             static_cast<SegmentInterface*>(sealed), &fid_a, 1),
+                         future_destroy);
+        FuturePtr warm_b(AsyncSegmentPrewarm(
+                             static_cast<SegmentInterface*>(sealed), &fid_b, 1),
+                         future_destroy);
+        std::future<int> fut_a;
+        std::future<int> fut_b;
+        auto release_both = folly::makeGuard([&] {
+            reader_a->Release();
+            reader_b->Release();
+        });
+        fut_a = std::async(std::launch::async, await_future, warm_a.get());
+        fut_b = std::async(std::launch::async, await_future, warm_b.get());
+
+        // Both AsyncSegmentPrewarm futures must run concurrently on the same sealed segment.
+        ASSERT_EQ(started_a.wait_for(std::chrono::seconds(5)),
+                  std::future_status::ready);
+        ASSERT_EQ(started_b.wait_for(std::chrono::seconds(5)),
+                  std::future_status::ready);
+        EXPECT_EQ(milvus::monitor::internal_cgo_pool_size_prewarm.Value(), 2);
+
+        // Canceling only warm_a must not abort sibling warm_b on the same segment.
+        future_cancel(warm_a.get());
+        reader_a->Release();
+        ASSERT_EQ(fut_a.wait_for(std::chrono::seconds(5)),
+                  std::future_status::ready);
+        EXPECT_EQ(fut_a.get(), ErrorCode::FollyCancel);
+        EXPECT_FALSE(proxy_a->IsMaterialized());
+        EXPECT_FALSE(future_is_ready(warm_b.get()));
+
+        reader_b->Release();
+        ASSERT_EQ(fut_b.wait_for(std::chrono::seconds(5)),
+                  std::future_status::ready);
+        EXPECT_EQ(fut_b.get(), ErrorCode::Success);
+        EXPECT_TRUE(proxy_b->IsMaterialized());
+    }
+
+    // Stage a fresh lazy column with a fresh blocking reader on field_a so two
+    // concurrent AsyncSegmentPrewarm calls deterministically overlap on the exact
+    // same unloaded field without deadlocking.
+    auto reader_same =
+        std::make_shared<BlockingMetadataReader>(current->runtime->reader);
+    auto col_same = stage_lazy(idx_a, field_a, reader_same);
+    auto proxy_same = std::dynamic_pointer_cast<ProxyChunkColumn>(col_same);
+    ASSERT_NE(proxy_same, nullptr);
+    ASSERT_FALSE(proxy_same->IsMaterialized());
+    {
+        auto next_runtime = sealed->TestCloneMutableRuntimeResourceState();
+        next_runtime->fields.insert_or_assign(field_a, col_same);
+        sealed->TestPublishRuntimeResourceState(std::move(next_runtime));
+    }
+
+    reader_same->Arm();
+    auto started_same = reader_same->Started();
+    const auto prewarm_executing_before =
+        milvus::monitor::internal_cgo_executing_task_total_prewarm.Value();
+    {
+        FuturePtr same_1(AsyncSegmentPrewarm(
+                             static_cast<SegmentInterface*>(sealed), &fid_a, 1),
+                         future_destroy);
+        FuturePtr same_2(nullptr, future_destroy);
+        std::future<int> f1;
+        std::future<int> f2;
+        auto release_same = folly::makeGuard([&] { reader_same->Release(); });
+        f1 = std::async(std::launch::async, await_future, same_1.get());
+        ASSERT_EQ(started_same.wait_for(std::chrono::seconds(5)),
+                  std::future_status::ready);
+
+        // Launch the second prewarm on the exact same unloaded field while the
+        // first is blocked in reader_same; it enters the 2nd prewarm worker and
+        // waits on ChunkedColumnGroup's lazy-init mutex until the first publishes.
+        same_2.reset(AsyncSegmentPrewarm(
+            static_cast<SegmentInterface*>(sealed), &fid_a, 1));
+        f2 = std::async(std::launch::async, await_future, same_2.get());
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (
+            milvus::monitor::internal_cgo_executing_task_total_prewarm.Value() <
+                prewarm_executing_before + 2 &&
+            std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_GE(
+            milvus::monitor::internal_cgo_executing_task_total_prewarm.Value(),
+            prewarm_executing_before + 2);
+        EXPECT_FALSE(future_is_ready(same_1.get()));
+        EXPECT_FALSE(future_is_ready(same_2.get()));
+
+        reader_same->Release();
+        ASSERT_EQ(f1.wait_for(std::chrono::seconds(5)),
+                  std::future_status::ready);
+        ASSERT_EQ(f2.wait_for(std::chrono::seconds(5)),
+                  std::future_status::ready);
+        EXPECT_EQ(f1.get(), ErrorCode::Success);
+        EXPECT_EQ(f2.get(), ErrorCode::Success);
+        EXPECT_TRUE(proxy_same->IsMaterialized());
+        EXPECT_EQ(reader_same->sync_calls + reader_same->async_calls, 1);
+    }
 }
 
 TEST_P(TestLazyManifest, LazyManifestDefersTextMatchAfterIndexCreation) {

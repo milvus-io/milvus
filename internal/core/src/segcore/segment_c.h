@@ -195,6 +195,16 @@ CFuture*
 AsyncSegmentLoad(CTraceContext c_trace, CSegmentInterface c_segment);
 
 /**
+ * @brief Async prewarm using Future mechanism with built-in cancellation.
+ * Runs on the dedicated single-worker prewarm executor. A zero field_count
+ * selects all loaded fields of the pinned sealed read state.
+ */
+CFuture*
+AsyncSegmentPrewarm(CSegmentInterface c_segment,
+                    const int64_t* field_ids,
+                    int64_t field_count);
+
+/**
  * @brief Async reopen segment using Future mechanism with built-in cancellation.
  *
  * Reopen applies a new SegmentLoadInfo and the latest collection schema.

@@ -15,6 +15,10 @@ import (
 
 type provider struct{ reads *sq.PinnedSegments }
 
+func (provider) Prewarm(context.Context, *viewpb.PrewarmOnViewRequest) error {
+	panic("unexpected prewarm")
+}
+
 func (p provider) OpenScope(context.Context, viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
 	return &viewquery.OpenedReadScope{Release: func() {}, Pin: func(context.Context, *viewpb.SegmentSelection) (*sq.PinnedSegments, error) { return p.reads, nil }}, nil
 }

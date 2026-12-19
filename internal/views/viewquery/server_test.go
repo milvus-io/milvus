@@ -27,6 +27,10 @@ func (fn scopeProviderFunc) OpenScope(_ context.Context, scope ReadScope) (*Open
 	return fn(scope)
 }
 
+func (scopeProviderFunc) Prewarm(context.Context, *viewpb.PrewarmOnViewRequest) error {
+	panic("unexpected prewarm")
+}
+
 func newTestFramework(t *testing.T, provider SegmentHandleProvider) *Framework {
 	t.Helper()
 	scheduler := sqscheduler.NewSQScheduler(0, metrics.QueryNodeSQScheduler)
@@ -208,4 +212,64 @@ func TestFrameworkQueryCanceledBeforeScan(t *testing.T) {
 	cancel()
 	_, err := server.QueryOnView(ctx, validQueryRequest())
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+// Prewarm only needs the resource identity: there is no predicate or MVCC wait.
+func TestServerPrewarmValidatesIdentityAndPreservesFailure(t *testing.T) {
+	failure := viewerror.NewViewNotFound("retired view")
+	provider := &prewarmTaskProvider{failure: failure}
+	server := NewFramework(provider, nil, nil)
+	for _, req := range []*viewpb.PrewarmOnViewRequest{nil, {}, {ShardId: testShardID().IntoProto()}, {ShardId: &viewpb.ShardID{}, Version: testVersion().IntoProto()}} {
+		_, err := server.PrewarmOnView(t.Context(), req)
+		require.Error(t, err)
+	}
+	require.Zero(t, provider.calls)
+	req := &viewpb.PrewarmOnViewRequest{ShardId: testShardID().IntoProto(), Version: testVersion().IntoProto()}
+	_, err := server.PrewarmOnView(t.Context(), req)
+	require.Same(t, failure, err)
+	require.Same(t, req, provider.request)
+	provider.failure = nil
+	resp, err := server.PrewarmOnView(t.Context(), req)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, 2, provider.calls)
+}
+
+func TestFrameworkPrewarmAdmissionLeavesForegroundCapacity(t *testing.T) {
+	cfg := &paramtable.Get().QueryNodeCfg.MaxUnsolvedQueueSize
+	old := cfg.SwapTempValue("1")
+	defer cfg.SwapTempValue(old)
+	provider := &prewarmTaskProvider{scopeProviderFunc: func(s ReadScope) (*OpenedReadScope, error) {
+		return emptyReadScope(s, func() {}), nil
+	}}
+	server := newTestFramework(t, provider)
+	provider.onPrewarm = func() {
+		_, err := server.PrewarmOnView(t.Context(), nil)
+		require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
+		_, err = server.QueryOnView(t.Context(), validQueryRequest())
+		require.NoError(t, err)
+	}
+	req := &viewpb.PrewarmOnViewRequest{ShardId: testShardID().IntoProto(), Version: testVersion().IntoProto()}
+	_, err := server.PrewarmOnView(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, 1, provider.calls)
+	require.Zero(t, server.activePrewarms.Load())
+	require.Zero(t, server.activeRPCs.Load())
+}
+
+type prewarmTaskProvider struct {
+	scopeProviderFunc
+	onPrewarm func()
+	request   *viewpb.PrewarmOnViewRequest
+	failure   error
+	calls     int
+}
+
+func (p *prewarmTaskProvider) Prewarm(_ context.Context, req *viewpb.PrewarmOnViewRequest) error {
+	p.calls++
+	p.request = req
+	if p.onPrewarm != nil {
+		p.onPrewarm()
+	}
+	return p.failure
 }

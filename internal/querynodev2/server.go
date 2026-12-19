@@ -345,6 +345,10 @@ func (node *QueryNode) Init() error {
 			initError = err
 			return
 		}
+		prewarmConcurrency := initcore.UpdatePrewarmThreadNum(paramtable.Get().QueryNodeCfg.PrewarmConcurrency.GetAsInt())
+		qnview.ConfigurePrewarmConcurrency(prewarmConcurrency)
+		mlog.Info(node.ctx, "prewarm concurrency configured (restart required)",
+			mlog.Int("concurrency", prewarmConcurrency))
 		node.RegisterSegcoreConfigWatcher()
 
 		cleanupOrphanedSpilloverFiles(node.GetNodeID())
