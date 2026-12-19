@@ -1,9 +1,11 @@
 package utility
 
 import (
+	"context"
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -74,6 +77,59 @@ func TestFlushAbortsScopedTransactions(t *testing.T) {
 			require.Zero(t, b.Bytes())
 		})
 	}
+}
+
+func TestRecoveryTxnBuffer(t *testing.T) {
+	params := paramtable.Get()
+	key := params.StreamingCfg.TxnTombstoneMaxCount.Key
+	require.NoError(t, params.Save(key, "1"))
+	t.Cleanup(func() { params.Reset(key) })
+	metrics := metricsutil.NewScanMetrics(types.PChannelInfo{}).NewScannerMetrics()
+	require.Nil(t, NewTxnBuffer(mlog.With(), metrics).ExpiredTxns())
+	b := NewRecoveryTxnBuffer(mlog.With(), metrics, nil)
+	first := &message.TxnContext{TxnID: 1, Keepalive: time.Second}
+	second := &message.TxnContext{TxnID: 2, Keepalive: time.Second}
+
+	// Rollback is durable evidence even when Begin preceded the replay floor.
+	b.HandleImmutableMessages([]message.ImmutableMessage{newRollbackMessage(t, first, 1)}, 1)
+	require.True(t, b.ExpiredTxns().Contains(first.TxnID))
+	// Replaying a duplicate Begin must not evict unrelated evidence from a full FIFO.
+	b.HandleImmutableMessages([]message.ImmutableMessage{newBeginMessage(t, second, 2), newBeginMessage(t, second, 3)}, 3)
+	require.True(t, b.ExpiredTxns().Contains(first.TxnID))
+	require.Len(t, b.GetUncommittedMessageBuilder(), 1)
+	snapshot := b.Snapshot()
+	// A durable Commit overrides the record even if its Begin is missing.
+	b.HandleImmutableMessages([]message.ImmutableMessage{newCommitMessage(t, first, 4)}, 4)
+	require.False(t, b.ExpiredTxns().Contains(first.TxnID))
+
+	// Failure to assemble a durable Commit cannot prove the transaction expired.
+	defer mockey.Mock((*message.ImmutableTxnMessageBuilder).Build).Return(nil, context.Canceled).Build().UnPatch()
+	require.Empty(t, b.HandleImmutableMessages([]message.ImmutableMessage{newCommitMessage(t, second, 5)}, 5))
+	require.False(t, b.ExpiredTxns().Contains(second.TxnID))
+	b.DisableExpiredTxns()
+	b.HandleImmutableMessages([]message.ImmutableMessage{newRollbackMessage(t, second, 6)}, 6)
+	require.Nil(t, b.ExpiredTxns())
+	require.True(t, snapshot.ExpiredTxns().Contains(first.TxnID))
+	require.False(t, snapshot.ExpiredTxns().Contains(second.TxnID))
+	require.Empty(t, b.GetUncommittedMessageBuilder())
+}
+
+// A switch can rebuild the scanner near the end of a rollback's retention window.
+func TestRecoveryTxnBufferDoesNotRenewPreviousLegHistory(t *testing.T) {
+	metrics := metricsutil.NewScanMetrics(types.PChannelInfo{})
+	defer metrics.Close()
+	history := NewExpiredTxns()
+	start := tsoutil.ComposeTS(1000, 0)
+	ttl := paramtable.Get().StreamingCfg.TxnTombstoneMaxLifetime.GetAsDurationByParse()
+	ctx := &message.TxnContext{TxnID: 1}
+	first := NewRecoveryTxnBuffer(mlog.With(), metrics.NewScannerMetrics(), history)
+	first.HandleImmutableMessages([]message.ImmutableMessage{newRollbackMessage(t, ctx, start)}, start)
+
+	next := NewRecoveryTxnBuffer(mlog.With(), metrics.NewScannerMetrics(), history)
+	next.HandleImmutableMessages(nil, tsoutil.AddPhysicalDurationOnTs(start, ttl/2))
+	require.True(t, next.ExpiredTxns().Contains(ctx.TxnID))
+	next.HandleImmutableMessages(nil, tsoutil.AddPhysicalDurationOnTs(start, ttl))
+	require.False(t, next.Snapshot().ExpiredTxns().Contains(ctx.TxnID))
 }
 
 func TestTxnBuffer(t *testing.T) {

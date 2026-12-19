@@ -2,26 +2,33 @@ package timetick
 
 import (
 	"context"
+	"maps"
 	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 func TestRecoveredTransactionPinsLaterAcknowledgements(t *testing.T) {
 	resource.InitForTest(t)
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	floor := walimplstest.NewTestMessageID(0)
 	txnCtx := message.TxnContext{TxnID: 7, Keepalive: message.TxnKeepaliveInfinite}
 	begin := message.NewBeginTxnMessageBuilderV2().WithVChannel("v1").
@@ -39,6 +46,7 @@ func TestRecoveredTransactionPinsLaterAcknowledgements(t *testing.T) {
 	manager := txn.NewTxnManager(types.PChannelInfo{Name: t.Name()}, buffer.GetUncommittedMessageBuilder())
 	barrier := NewTimeTickMsg(3, floor, 0, true).IntoImmutableMessage(walimplstest.NewTestMessageID(12))
 	impl := NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{
+		WAL:         syncutil.NewFuture[wal.WAL](),
 		ChannelInfo: types.PChannelInfo{Name: t.Name()}, LastTimeTickMessage: barrier,
 		LastConfirmedMessageID: floor, TxnManager: manager, MVCCManager: mvcc.NewMVCCManager(3),
 		InitialRecoverSnapshot: &recovery.RecoverySnapshot{TxnBuffer: buffer},
@@ -142,12 +150,100 @@ func TestConcurrentRepeatedCommitUsesOneResult(t *testing.T) {
 	require.Equal(t, 1, commits, "duplicate responses must not produce ACKs")
 }
 
-func TestFailedCommitDoesNotCreateSuccessTombstone(t *testing.T) {
+func TestCommitRetryWithoutTombstoneBeforeCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		appendErr error
+		state     message.TxnState
+	}{
+		{"committed", nil, message.TxnStateCommitted},
+		{"unresolved", context.Canceled, message.TxnStateOnCommit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			impl := newTestTimeTickAppendInterceptor(t)
+			params := paramtable.Get()
+			key := params.StreamingCfg.TxnTombstoneMaxCount.Key
+			if tc.appendErr == nil {
+				// A successful append cannot retain its result with a zero limit.
+				defer params.Save(key, params.StreamingCfg.TxnTombstoneMaxCount.GetValue())
+				require.NoError(t, params.Save(key, "0"))
+			}
+			commit, session := newCommitTxnMessageForExistingSession(t, impl, "v1", message.MessageTypeInsert)
+			defer impl.txnManager.FailTxnAtVChannel("", 1)
+			ctx := utility.WithExtraAppendResult(context.Background(), &utility.ExtraAppendResult{})
+			_, err := impl.DoAppend(ctx, commit, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+				if tc.appendErr != nil {
+					return nil, tc.appendErr
+				}
+				return walimplstest.NewTestMessageID(2), nil
+			})
+			require.ErrorIs(t, err, tc.appendErr)
+			require.Equal(t, tc.state, session.State())
+			require.Nil(t, impl.tombstones.Get(commit.TxnContext().TxnID, "v1"))
+			originalTick := commit.TimeTick()
+			id, err := impl.DoAppend(ctx, commit, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+				t.Fatal("retry reached the WAL append")
+				return nil, nil
+			})
+			require.Nil(t, id)
+			require.Error(t, err)
+			require.True(t, status.AsStreamingError(err).IsTxnNotFound())
+			require.Equal(t, originalTick, commit.TimeTick(), "retry allocated another timestamp")
+		})
+	}
+}
+
+func TestBodyAndRollbackSessionLookup(t *testing.T) {
 	impl := newTestTimeTickAppendInterceptor(t)
-	commit, _ := newCommitTxnMessageForExistingSession(t, impl, "v1", message.MessageTypeInsert)
-	_, err := impl.DoAppend(utility.WithExtraAppendResult(context.Background(), &utility.ExtraAppendResult{}), commit,
-		func(context.Context, message.MutableMessage) (message.MessageID, error) { return nil, context.Canceled })
-	require.ErrorIs(t, err, context.Canceled)
-	require.Nil(t, impl.tombstones.Get(commit.TxnContext().TxnID, "v1"))
-	impl.txnManager.FailTxnAtVChannel("", 1)
+	ctx := utility.WithExtraAppendResult(context.Background(), &utility.ExtraAppendResult{})
+	checkRejected := func(name string, txnCtx message.TxnContext, want streamingpb.StreamingCode) {
+		t.Run(name, func(t *testing.T) {
+			for _, msg := range []message.MutableMessage{
+				message.CreateTestEmptyInsertMesage(1, nil),
+				message.NewRollbackTxnMessageBuilderV2().WithVChannel("v1").
+					WithHeader(&message.RollbackTxnMessageHeader{}).WithBody(&message.RollbackTxnMessageBody{}).MustBuildMutable(),
+			} {
+				_, err := impl.DoAppend(ctx, msg.WithTxnContext(txnCtx), func(context.Context, message.MutableMessage) (message.MessageID, error) {
+					t.Fatalf("%s reached the WAL", msg.MessageType())
+					return nil, nil
+				})
+				require.Error(t, err)
+				require.Equal(t, want, status.AsStreamingError(err).Code, msg.MessageType().String())
+			}
+		})
+	}
+	checkRejected("missing", message.TxnContext{TxnID: 42}, streamingpb.StreamingCode_STREAMING_CODE_TRANSACTION_EXPIRED)
+
+	commit, session := newCommitTxnMessageForExistingSession(t, impl, "v1", message.MessageTypeInsert)
+	_, err := impl.DoAppend(ctx, commit, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		return walimplstest.NewTestMessageID(2), nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, message.TxnStateCommitted, session.State())
+	checkRejected("live committed", session.TxnContext(), streamingpb.StreamingCode_STREAMING_CODE_INVALID_TRANSACTION_STATE)
+	impl.txnManager.CleanupTxnUntil(commit.TimeTick() + 1)
+	require.NotNil(t, impl.tombstones.Get(session.TxnContext().TxnID, "v1"))
+	checkRejected("cleaned with tombstone", session.TxnContext(), streamingpb.StreamingCode_STREAMING_CODE_TRANSACTION_NOT_FOUND)
+}
+
+func TestRollbackRequiresValidHeaderBeforeAdmission(t *testing.T) {
+	impl := newTestTimeTickAppendInterceptor(t)
+	_, session := newCommitTxnMessageForExistingSession(t, impl, "v1", message.MessageTypeInsert)
+	rollback := message.NewRollbackTxnMessageBuilderV2().WithVChannel("v1").
+		WithHeader(&message.RollbackTxnMessageHeader{}).WithBody(&message.RollbackTxnMessageBody{}).
+		MustBuildMutable().WithTxnContext(session.TxnContext())
+	ctx := utility.WithExtraAppendResult(context.Background(), &utility.ExtraAppendResult{})
+	props := maps.Clone(rollback.Properties().ToRawMap())
+	delete(props, "_h")
+	_, err := impl.DoAppend(ctx, message.NewMutableMessageBeforeAppend(rollback.Payload(), props), func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		t.Fatal("malformed rollback reached the WAL")
+		return nil, nil
+	})
+	require.Error(t, err)
+	require.Equal(t, message.TxnStateInFlight, session.State())
+	_, err = impl.DoAppend(ctx, rollback, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		return walimplstest.NewTestMessageID(2), nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, message.TxnStateRollbacked, session.State())
 }

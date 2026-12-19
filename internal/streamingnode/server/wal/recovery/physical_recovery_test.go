@@ -82,8 +82,10 @@ func TestRecoveryStorageOwnsPhysicalWALTraversal(t *testing.T) {
 		require.Same(t, last, rs.recoveryStream)
 		require.Equal(t, uint64(120), snapshot.Checkpoint.TimeTick)
 		require.Len(t, params, 3)
+		require.NotNil(t, params[0].ExpiredTxns)
 		require.False(t, params[0].StartAfterCheckpoint)
 		for i := 1; i < 3; i++ {
+			require.Same(t, params[0].ExpiredTxns, params[i].ExpiredTxns)
 			require.True(t, params[i].StartAfterCheckpoint)
 			require.True(t, params[i].StopAtWALSwitch)
 			require.True(t, starts[i-1].EQ(params[i].StartCheckpoint))

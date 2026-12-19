@@ -54,6 +54,7 @@ var (
 type scannerConfig struct {
 	replicaObserve func([]message.ImmutableMessage, uint64)
 	replicaBuffer  *replica.Buffer
+	expiredTxns    *utility.ExpiredTxns
 	// RecoveryStorage observes control records; public subscriptions receive confirmations.
 	deliverWALControl bool
 	writeAheadBuffer  wab.ROWriteAheadBuffer
@@ -91,6 +92,12 @@ func newScannerAdaptor(
 		mlog.String("name", name),
 		mlog.String("channel", l.Channel().Name),
 	)
+	var txnBuffer *utility.TxnBuffer
+	if config.startupBarrier != nil || config.replicaBuffer != nil {
+		txnBuffer = utility.NewRecoveryTxnBuffer(logger, scanMetrics, config.expiredTxns)
+	} else {
+		txnBuffer = utility.NewTxnBuffer(logger, scanMetrics)
+	}
 	s := &scannerAdaptorImpl{
 		replicaObserve:    config.replicaObserve,
 		replicaBuffer:     config.replicaBuffer,
@@ -103,7 +110,7 @@ func newScannerAdaptor(
 		filterFunc:        options.GetFilterFunc(readOption.MessageFilter),
 		reorderBuffer:     utility.NewReOrderBuffer(),
 		pendingQueue:      utility.NewPendingQueue(),
-		txnBuffer:         utility.NewTxnBuffer(logger, scanMetrics),
+		txnBuffer:         txnBuffer,
 		cleanup:           cleanup,
 		ScannerHelper:     helper.NewScannerHelper(name),
 		metrics:           scanMetrics,
@@ -360,6 +367,7 @@ func (s *scannerAdaptorImpl) handleUpstream(msg message.ImmutableMessage) error 
 	}
 	if s.startupBarrier != nil && s.startupBarrier.matches(msg) && s.startupTxnBuffer == nil {
 		s.startupTxnBuffer = s.txnBuffer.Snapshot()
+		s.txnBuffer.DisableExpiredTxns()
 	}
 	if s.replicaBuffer != nil {
 		if message.IsWALSwitch(msg) {
