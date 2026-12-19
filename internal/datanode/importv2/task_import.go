@@ -123,12 +123,12 @@ func (t *ImportTask) GetResource() taskcommon.Resource {
 	return t.resource
 }
 
-func (t *ImportTask) bufferBasis() int64 {
-	return taskcost.ImportReadBasis(t.req.GetReadBasisBytes(), t.resource.Memory)
+func (t *ImportTask) budget() taskcost.Budget {
+	return taskcost.NewTaskBudget(t.resource.Memory, t.req.GetReadBasisBytes())
 }
 
 func (t *ImportTask) GetBufferSize() int64 {
-	return taskcost.NewBudget(t.bufferBasis()).ReadBatchBytes(len(t.req.GetFiles()))
+	return t.budget().ReadBatchBytes(len(t.req.GetFiles()))
 }
 
 func (t *ImportTask) Cancel() {
@@ -258,7 +258,7 @@ func (t *ImportTask) Execute() []*conc.Future[any] {
 }
 
 func (t *ImportTask) newOutputs() *importOutputs {
-	return newImportOutputs(t.ctx, t.req, taskcost.NewBudget(t.bufferBasis()), t.syncMgr, t.cm, t.importCipher, t.insertTask)
+	return newImportOutputs(t.ctx, t.req, t.budget(), t.syncMgr, t.cm, t.importCipher, t.insertTask)
 }
 
 func (t *ImportTask) importFile(reader importutilv2.Reader, cur *importid.FileIDRange, outputs *importOutputs) error {

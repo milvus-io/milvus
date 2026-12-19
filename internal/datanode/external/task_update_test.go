@@ -68,7 +68,7 @@ func (s *RefreshExternalCollectionTaskSuite) newTask(
 	if req != nil && req.GetTargetRowsPerSegment() == 0 {
 		req.TargetRowsPerSegment = 1_000_000
 	}
-	return NewRefreshExternalCollectionTask(ctx, req)
+	return NewRefreshExternalCollectionTask(ctx, req, 0)
 }
 
 type fakeRecordReader struct {
@@ -121,7 +121,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestNewRefreshExternalCollectionTas
 		ExternalSpec:   "test_spec",
 	}
 
-	task := NewRefreshExternalCollectionTask(ctx, req)
+	task := NewRefreshExternalCollectionTask(ctx, req, 0)
 
 	s.NotNil(task)
 	s.Equal("cluster-0", task.req.GetClusterID())
@@ -201,7 +201,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestPreExecuteResolvesMilvusTableSo
 			return &datapb.SnapshotMetadata{Collection: &datapb.CollectionDescription{Schema: source}}, nil
 		}).Build()
 	defer read.UnPatch()
-	task := NewRefreshExternalCollectionTask(ctx, req)
+	task := NewRefreshExternalCollectionTask(ctx, req, 0)
 	s.Require().NoError(task.PreExecute(ctx))
 	s.Equal([]string{"103", "101", "1"}, task.columns)
 	s.Equal(1, reads)
@@ -275,7 +275,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestPreExecuteFallsBackToConfigWhen
 		StorageConfig:  &indexpb.StorageConfig{StorageType: "local"},
 	}
 
-	task := NewRefreshExternalCollectionTask(ctx, req)
+	task := NewRefreshExternalCollectionTask(ctx, req, 0)
 	err := task.PreExecute(ctx)
 	s.NoError(err)
 	s.Equal(int64(12345), req.GetTargetRowsPerSegment())
@@ -294,7 +294,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestPreExecuteRejectsNegativeTarget
 		TargetRowsPerSegment: -1,
 	}
 
-	task := NewRefreshExternalCollectionTask(ctx, req)
+	task := NewRefreshExternalCollectionTask(ctx, req, 0)
 	err := task.PreExecute(ctx)
 	s.Error(err)
 	s.Contains(err.Error(), "target rows per segment must be positive")
@@ -338,7 +338,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestReset() {
 		TaskID:       s.taskID,
 	}
 
-	task := NewRefreshExternalCollectionTask(ctx, req)
+	task := NewRefreshExternalCollectionTask(ctx, req, 0)
 	task.Reset()
 
 	s.Nil(task.ctx)
@@ -1823,7 +1823,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestCreateManifestWithFunctionsUses
 			},
 		},
 	}
-	task := NewRefreshExternalCollectionTask(ctx, req)
+	task := NewRefreshExternalCollectionTask(ctx, req, 128<<20)
 	task.parsedSpec = &externalspec.ExternalSpec{Format: "parquet"}
 
 	var gotBasePath string
@@ -1840,15 +1840,18 @@ func (s *RefreshExternalCollectionTaskSuite) TestCreateManifestWithFunctionsUses
 			segmentID int64,
 			basePath string,
 			clusterID string,
+			readBuffer, writeBuffer int64,
 		) (string, error) {
 			gotBasePath = basePath
 			gotClusterID = clusterID
 			gotStorageConfig = storageConfig
+			s.EqualValues(8<<20, readBuffer)
+			s.EqualValues(16<<20, writeBuffer)
 			return "manifest-path", nil
 		}).Build()
 	defer mockExec.UnPatch()
 
-	manifestPath, err := task.createManifestWithFunctions(ctx, 3000, []packed.Fragment{{FragmentID: 1}})
+	manifestPath, err := task.createManifestWithFunctions(ctx, 3000, []packed.Fragment{{FragmentID: 1}}, 2)
 	s.NoError(err)
 	s.Equal("manifest-path", manifestPath)
 	s.Equal("files/insert_log/1000/2000/3000", gotBasePath)
@@ -1900,6 +1903,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestExecuteFunctionsForSegmentUsesP
 		3000,
 		"files/insert_log/1000/2000/3000",
 		"cluster",
+		defaultReadBufferSize, 0,
 	)
 	s.Error(err)
 	s.Contains(err.Error(), "create input manifest")
@@ -1942,6 +1946,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestExecuteFunctionsForSegmentRequi
 		3000,
 		"files/insert_log/1000/2000/3000",
 		"cluster",
+		defaultReadBufferSize, 0,
 	)
 	s.Error(err)
 	s.Contains(err.Error(), "no function output fields")
@@ -2181,7 +2186,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestOpenInputReader() {
 		},
 	})
 	s.NoError(err)
-	reader, err := openInputReader(context.Background(), schema, "manifest", inputSchema, storageConfig, s.collectionID)
+	reader, err := openInputReader(context.Background(), schema, "manifest", inputSchema, storageConfig, s.collectionID, defaultReadBufferSize)
 	s.NoError(err)
 	s.NotNil(reader)
 	s.Equal([]string{"text_col"}, gotColumns)
@@ -2196,7 +2201,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestOpenInputReader() {
 
 	mockReader = mockey.Mock(packed.NewFFIPackedReader).Return(nil, fmt.Errorf("open failed")).Build()
 	defer mockReader.UnPatch()
-	reader, err = openInputReader(context.Background(), schema, "manifest", inputSchema, storageConfig, s.collectionID)
+	reader, err = openInputReader(context.Background(), schema, "manifest", inputSchema, storageConfig, s.collectionID, defaultReadBufferSize)
 	s.Error(err)
 	s.Nil(reader)
 	s.Contains(err.Error(), "open input manifest")
@@ -2205,7 +2210,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestOpenInputReader() {
 		Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "bad", DataType: schemapb.DataType_None}},
 	}, "manifest", &schemapb.CollectionSchema{
 		Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "bad", DataType: schemapb.DataType_None}},
-	}, storageConfig, s.collectionID)
+	}, storageConfig, s.collectionID, defaultReadBufferSize)
 	s.Error(err)
 	s.Nil(reader)
 	s.Contains(err.Error(), "open input manifest")
@@ -2382,6 +2387,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestExecuteFunctionsForSegmentSucce
 			inputSchema *schemapb.CollectionSchema,
 			storageConfig *indexpb.StorageConfig,
 			collectionID int64,
+			readBuffer int64,
 		) (storage.RecordReader, error) {
 			gotInputSchema = inputSchema
 			return reader, nil
@@ -2428,6 +2434,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestExecuteFunctionsForSegmentSucce
 		3000,
 		basePath,
 		"cluster",
+		defaultReadBufferSize, 0,
 	)
 	s.NoError(err)
 	s.Equal("final-manifest", manifestPath)
@@ -2454,7 +2461,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestExecuteFunctionsForSegmentError
 	s.T().Run("parse input manifest", func(t *testing.T) {
 		mockCreate := mockey.Mock(packed.CreateSegmentManifestWithBasePathAndExtfs).Return("bad manifest", nil).Build()
 		defer mockCreate.UnPatch()
-		manifestPath, err := ExecuteFunctionsForSegment(ctx, schema, nil, "parquet", storageConfig, s.collectionID, 3000, basePath, "cluster")
+		manifestPath, err := ExecuteFunctionsForSegment(ctx, schema, nil, "parquet", storageConfig, s.collectionID, 3000, basePath, "cluster", defaultReadBufferSize, 0)
 		s.Error(err)
 		s.Empty(manifestPath)
 	})
@@ -2467,7 +2474,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestExecuteFunctionsForSegmentError
 		}
 		mockCreate := mockey.Mock(packed.CreateSegmentManifestWithBasePathAndExtfs).Return(packed.MarshalManifestPath(basePath, 42), nil).Build()
 		defer mockCreate.UnPatch()
-		manifestPath, err := ExecuteFunctionsForSegment(ctx, badSchema, nil, "parquet", storageConfig, s.collectionID, 3000, basePath, "cluster")
+		manifestPath, err := ExecuteFunctionsForSegment(ctx, badSchema, nil, "parquet", storageConfig, s.collectionID, 3000, basePath, "cluster", defaultReadBufferSize, 0)
 		s.Error(err)
 		s.Empty(manifestPath)
 	})
@@ -2485,7 +2492,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestExecuteFunctionsForSegmentError
 		}
 		mockCreate := mockey.Mock(packed.CreateSegmentManifestWithBasePathAndExtfs).Return(packed.MarshalManifestPath(basePath, 42), nil).Build()
 		defer mockCreate.UnPatch()
-		manifestPath, err := ExecuteFunctionsForSegment(ctx, badSchema, nil, "parquet", storageConfig, s.collectionID, 3000, basePath, "cluster")
+		manifestPath, err := ExecuteFunctionsForSegment(ctx, badSchema, nil, "parquet", storageConfig, s.collectionID, 3000, basePath, "cluster", defaultReadBufferSize, 0)
 		s.Error(err)
 		s.Empty(manifestPath)
 		s.Contains(err.Error(), "has no external_field")
@@ -2496,7 +2503,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestExecuteFunctionsForSegmentError
 		defer mockCreate.UnPatch()
 		mockOpen := mockey.Mock(openInputReader).Return(nil, fmt.Errorf("open failed")).Build()
 		defer mockOpen.UnPatch()
-		manifestPath, err := ExecuteFunctionsForSegment(ctx, schema, nil, "parquet", storageConfig, s.collectionID, 3000, basePath, "cluster")
+		manifestPath, err := ExecuteFunctionsForSegment(ctx, schema, nil, "parquet", storageConfig, s.collectionID, 3000, basePath, "cluster", defaultReadBufferSize, 0)
 		s.Error(err)
 		s.Empty(manifestPath)
 	})
@@ -2509,7 +2516,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestExecuteFunctionsForSegmentError
 		defer mockOpen.UnPatch()
 		mockWriter := mockey.Mock(packed.NewFFIPackedWriter).Return(nil, fmt.Errorf("writer failed")).Build()
 		defer mockWriter.UnPatch()
-		manifestPath, err := ExecuteFunctionsForSegment(ctx, schema, nil, "parquet", storageConfig, s.collectionID, 3000, basePath, "cluster")
+		manifestPath, err := ExecuteFunctionsForSegment(ctx, schema, nil, "parquet", storageConfig, s.collectionID, 3000, basePath, "cluster", defaultReadBufferSize, 0)
 		s.Error(err)
 		s.Empty(manifestPath)
 	})
@@ -2525,7 +2532,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestExecuteFunctionsForSegmentError
 		defer mockWriter.UnPatch()
 		mockStream := mockey.Mock(streamBatches).Return(int64(0), fmt.Errorf("stream failed")).Build()
 		defer mockStream.UnPatch()
-		manifestPath, err := ExecuteFunctionsForSegment(ctx, schema, nil, "parquet", storageConfig, s.collectionID, 3000, basePath, "cluster")
+		manifestPath, err := ExecuteFunctionsForSegment(ctx, schema, nil, "parquet", storageConfig, s.collectionID, 3000, basePath, "cluster", defaultReadBufferSize, 0)
 		s.Error(err)
 		s.Empty(manifestPath)
 	})
@@ -2543,7 +2550,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestExecuteFunctionsForSegmentError
 		defer mockStream.UnPatch()
 		mockClose := mockey.Mock(mockey.GetMethod(writer, "Close")).Return(nil, fmt.Errorf("close failed")).Build()
 		defer mockClose.UnPatch()
-		manifestPath, err := ExecuteFunctionsForSegment(ctx, schema, nil, "parquet", storageConfig, s.collectionID, 3000, basePath, "cluster")
+		manifestPath, err := ExecuteFunctionsForSegment(ctx, schema, nil, "parquet", storageConfig, s.collectionID, 3000, basePath, "cluster", defaultReadBufferSize, 0)
 		s.Error(err)
 		s.Empty(manifestPath)
 	})
@@ -2563,7 +2570,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestExecuteFunctionsForSegmentError
 		defer mockClose.UnPatch()
 		mockAppend := mockey.Mock(appendBM25Stats).Return(fmt.Errorf("finalize failed")).Build()
 		defer mockAppend.UnPatch()
-		manifestPath, err := ExecuteFunctionsForSegment(ctx, schema, nil, "parquet", storageConfig, s.collectionID, 3000, basePath, "cluster")
+		manifestPath, err := ExecuteFunctionsForSegment(ctx, schema, nil, "parquet", storageConfig, s.collectionID, 3000, basePath, "cluster", defaultReadBufferSize, 0)
 		s.Error(err)
 		s.Empty(manifestPath)
 	})
@@ -2774,6 +2781,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegmentsWithF
 			segmentID int64,
 			basePath string,
 			clusterID string,
+			readBuffer, writeBuffer int64,
 		) (string, error) {
 			gotBasePath = basePath
 			return packed.MarshalManifestPath(basePath, 42), nil
@@ -5253,7 +5261,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Does
 			var calls atomic.Int32
 			mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
 				_ context.Context, _ *schemapb.CollectionSchema, _ []packed.Fragment, _ string,
-				_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string,
+				_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string, _ int64, _ int64,
 			) (string, error) {
 				calls.Add(1)
 				return "", tc.err
@@ -5277,7 +5285,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Retr
 	var seenSegIDs []int64
 	mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
 		_ context.Context, _ *schemapb.CollectionSchema, _ []packed.Fragment, _ string,
-		_ *indexpb.StorageConfig, _ int64, segmentID int64, _ string, _ string,
+		_ *indexpb.StorageConfig, _ int64, segmentID int64, _ string, _ string, _ int64, _ int64,
 	) (string, error) {
 		seenSegIDs = append(seenSegIDs, segmentID)
 		return "", merr.Wrap(
@@ -5304,7 +5312,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_PreA
 	var seenSegIDs []int64
 	mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
 		_ context.Context, _ *schemapb.CollectionSchema, _ []packed.Fragment, _ string,
-		_ *indexpb.StorageConfig, _ int64, segmentID int64, _ string, _ string,
+		_ *indexpb.StorageConfig, _ int64, segmentID int64, _ string, _ string, _ int64, _ int64,
 	) (string, error) {
 		seenSegIDs = append(seenSegIDs, segmentID)
 		return "", merr.Wrap(packed.NewNoSuchUploadErrorForTest("ERROR: AwsErrorNoSuchUpload"), "close output writer")
@@ -5331,7 +5339,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Cont
 	var calls atomic.Int32
 	mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
 		_ context.Context, _ *schemapb.CollectionSchema, _ []packed.Fragment, _ string,
-		_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string,
+		_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string, _ int64, _ int64,
 	) (string, error) {
 		calls.Add(1)
 		go func() {
@@ -5362,7 +5370,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Conc
 	seenSegIDs := make(map[int64]int)
 	mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
 		_ context.Context, _ *schemapb.CollectionSchema, frags []packed.Fragment, _ string,
-		_ *indexpb.StorageConfig, _ int64, segmentID int64, basePath string, _ string,
+		_ *indexpb.StorageConfig, _ int64, segmentID int64, basePath string, _ string, _ int64, _ int64,
 	) (string, error) {
 		mu.Lock()
 		seenSegIDs[segmentID]++
@@ -5406,7 +5414,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Perm
 	var waitTimedOut atomic.Bool
 	mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
 		_ context.Context, _ *schemapb.CollectionSchema, frags []packed.Fragment, _ string,
-		_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string,
+		_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string, _ int64, _ int64,
 	) (string, error) {
 		if frags[0].FilePath == "s3://bucket/data/trans.parquet" {
 			if transientCalls.Add(1) == 1 {
@@ -5442,7 +5450,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Retr
 	var seenSegIDs []int64
 	mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
 		_ context.Context, _ *schemapb.CollectionSchema, _ []packed.Fragment, _ string,
-		_ *indexpb.StorageConfig, _ int64, segmentID int64, _ string, _ string,
+		_ *indexpb.StorageConfig, _ int64, segmentID int64, _ string, _ string, _ int64, _ int64,
 	) (string, error) {
 		seenSegIDs = append(seenSegIDs, segmentID)
 		if len(seenSegIDs) == 1 {
@@ -5491,7 +5499,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestExecuteFunctionsForSegment_Stre
 		}).Build()
 		defer mockDestroy.UnPatch()
 
-		manifestPath, err := ExecuteFunctionsForSegment(ctx, schema, nil, "parquet", storageConfig, s.collectionID, 3000, basePath, "cluster")
+		manifestPath, err := ExecuteFunctionsForSegment(ctx, schema, nil, "parquet", storageConfig, s.collectionID, 3000, basePath, "cluster", defaultReadBufferSize, 0)
 		s.ErrorIs(err, packed.ErrLoonTransient)
 		s.Empty(manifestPath)
 		s.True(destroyed.Load(), "writer.Destroy must run when streamBatches fails before Close")
@@ -5727,7 +5735,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Subm
 	var execCalls atomic.Int32
 	mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
 		_ context.Context, _ *schemapb.CollectionSchema, _ []packed.Fragment, _ string,
-		_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string,
+		_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string, _ int64, _ int64,
 	) (string, error) {
 		execCalls.Add(1)
 		select {
@@ -5769,7 +5777,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestCreateSegmentManifestWithRetry_
 		var execCalls atomic.Int32
 		mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
 			_ context.Context, _ *schemapb.CollectionSchema, _ []packed.Fragment, _ string,
-			_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string,
+			_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string, _ int64, _ int64,
 		) (string, error) {
 			execCalls.Add(1)
 			return "", nil
@@ -5778,7 +5786,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestCreateSegmentManifestWithRetry_
 
 		var allocCalls atomic.Int32
 		segID, manifestPath, err := task.createSegmentManifestWithRetry(
-			context.Background(), retryCtx, 9800, fragments,
+			context.Background(), retryCtx, 9800, fragments, 1,
 			func() (int64, bool) {
 				allocCalls.Add(1)
 				return 9802, true
@@ -5809,7 +5817,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestCreateSegmentManifestWithRetry_
 		var execCalls atomic.Int32
 		mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
 			_ context.Context, _ *schemapb.CollectionSchema, _ []packed.Fragment, _ string,
-			_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string,
+			_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string, _ int64, _ int64,
 		) (string, error) {
 			execCalls.Add(1)
 			return "", merr.Wrap(packed.NewNoSuchUploadErrorForTest("ERROR: AwsErrorNoSuchUpload"), "close output writer")
@@ -5818,7 +5826,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestCreateSegmentManifestWithRetry_
 
 		var allocCalls atomic.Int32
 		segID, manifestPath, err := task.createSegmentManifestWithRetry(
-			context.Background(), retryCtx, 9810, fragments,
+			context.Background(), retryCtx, 9810, fragments, 1,
 			func() (int64, bool) {
 				allocCalls.Add(1)
 				return 9812, true

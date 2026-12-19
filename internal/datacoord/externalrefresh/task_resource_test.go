@@ -26,10 +26,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-// A refresh is priced at the fixed external-refresh budget: 1 cpu, 1 GiB.
+// A refresh is priced at the fixed external-refresh budget: 1 cpu, 2 GiB.
 func TestTaskResource_Refresh(t *testing.T) {
 	paramtable.Init()
 	refresh := &refreshExternalCollectionTask{}
 	assert.Equal(t, taskresource.ExternalRefresh(), refresh.GetTaskResource())
-	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 1024 * taskresource.MiB}, refresh.GetTaskResource())
+	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 2048 * taskresource.MiB}, refresh.GetTaskResource())
 }

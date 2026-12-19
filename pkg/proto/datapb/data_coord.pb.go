@@ -10565,7 +10565,7 @@ type ImportV3FileStats struct {
 	// (dictionary/RLE under-count), the JSON/CSV scan path a real decoded size.
 	// It must not be used for quota or memory budgets.
 	TotalMemorySize int64 `protobuf:"varint,4,opt,name=total_memory_size,json=totalMemorySize,proto3" json:"total_memory_size,omitempty"`
-	// Present only when a full scan measured decoded input for admission.
+	// Decoded input for admission, measured by a scan or estimated from row count and schema.
 	DecodedBytes int64 `protobuf:"varint,5,opt,name=decoded_bytes,json=decodedBytes,proto3" json:"decoded_bytes,omitempty"`
 }
 

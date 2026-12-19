@@ -53,6 +53,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -124,9 +125,10 @@ func ensureContext(ctx context.Context) error {
 
 // RefreshExternalCollectionTask handles updating external collection segments
 type RefreshExternalCollectionTask struct {
-	ctx context.Context
-	req *datapb.RefreshExternalCollectionTaskRequest
-	tr  *timerecord.TimeRecorder
+	memoryBytes int64
+	ctx         context.Context
+	req         *datapb.RefreshExternalCollectionTaskRequest
+	tr          *timerecord.TimeRecorder
 
 	state      indexpb.JobState
 	failReason string
@@ -165,12 +167,14 @@ type RefreshExternalCollectionTask struct {
 func NewRefreshExternalCollectionTask(
 	ctx context.Context,
 	req *datapb.RefreshExternalCollectionTaskRequest,
+	memoryBytes int64,
 ) *RefreshExternalCollectionTask {
 	return &RefreshExternalCollectionTask{
-		ctx:   ctx,
-		req:   req,
-		tr:    timerecord.NewTimeRecorder(fmt.Sprintf("RefreshExternalCollectionTask: %d", req.GetTaskID())),
-		state: indexpb.JobState_JobStateInit,
+		memoryBytes: memoryBytes,
+		ctx:         ctx,
+		req:         req,
+		tr:          timerecord.NewTimeRecorder(fmt.Sprintf("RefreshExternalCollectionTask: %d", req.GetTaskID())),
+		state:       indexpb.JobState_JobStateInit,
 	}
 }
 
@@ -1361,7 +1365,7 @@ func (t *RefreshExternalCollectionTask) balanceFragmentsToSegments(ctx context.C
 			if err := phase2Ctx.Err(); err != nil {
 				return manifestBuildResult{}, err
 			}
-			segID, manifestPath, err := t.createSegmentManifestWithRetry(ctx, phase2Ctx, work.segmentID, work.fragments, allocFreshSegmentID)
+			segID, manifestPath, err := t.createSegmentManifestWithRetry(ctx, phase2Ctx, work.segmentID, work.fragments, workers, allocFreshSegmentID)
 			if err != nil {
 				cancelPhase2()
 				return manifestBuildResult{}, err
@@ -1564,6 +1568,7 @@ func (t *RefreshExternalCollectionTask) createSegmentManifestWithRetry(
 	retryCtx context.Context,
 	initialSegmentID int64,
 	fragments []packed.Fragment,
+	workers int,
 	allocFreshSegmentID func() (int64, bool),
 ) (int64, string, error) {
 	segmentID := initialSegmentID
@@ -1607,7 +1612,7 @@ func (t *RefreshExternalCollectionTask) createSegmentManifestWithRetry(
 		var path string
 		var err error
 		if t.hasFunctions() {
-			path, err = t.createManifestWithFunctions(attemptCtx, segmentID, fragments)
+			path, err = t.createManifestWithFunctions(attemptCtx, segmentID, fragments, workers)
 		} else {
 			path, err = t.createManifestForSegment(attemptCtx, segmentID, fragments)
 		}
@@ -1688,6 +1693,7 @@ func (t *RefreshExternalCollectionTask) createManifestWithFunctions(
 	ctx context.Context,
 	segmentID int64,
 	fragments []packed.Fragment,
+	workers int,
 ) (string, error) {
 	if t.parsedSpec != nil && t.parsedSpec.Format == externalspec.FormatMilvusTable {
 		return "", merr.WrapErrParameterInvalidMsg("milvus-table external collection does not support function output fields")
@@ -1699,6 +1705,13 @@ func (t *RefreshExternalCollectionTask) createManifestWithFunctions(
 		segmentID,
 	)
 
+	readBuffer := int64(defaultReadBufferSize)
+	var writeBuffer int64
+	if t.memoryBytes > 0 {
+		budget := taskcost.NewTaskBudget(t.memoryBytes, 0)
+		readBuffer = min(readBuffer, budget.ReadBatchBytes(workers))
+		writeBuffer = min(int64(packed.DefaultWriteBufferSize), budget.WriteBufferBytes(workers))
+	}
 	manifestPath, err := ExecuteFunctionsForSegment(
 		ctx,
 		t.req.GetSchema(),
@@ -1709,6 +1722,8 @@ func (t *RefreshExternalCollectionTask) createManifestWithFunctions(
 		segmentID,
 		basePath,
 		t.req.GetClusterID(),
+		readBuffer,
+		writeBuffer,
 	)
 	if err != nil {
 		return "", err

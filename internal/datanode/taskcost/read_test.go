@@ -134,13 +134,20 @@ func TestInputBytes(t *testing.T) {
 	require.EqualValues(t, math.MaxInt64, BinlogBytes(logs))
 }
 
-func TestImportReadBasis(t *testing.T) {
+func TestTaskBudgetUsesAdmissionMemory(t *testing.T) {
 	paramtable.Init()
-	require.EqualValues(t, 8, ImportReadBasis(8, 64))
-	require.EqualValues(t, 128, ImportReadBasis(128, 64))
-	require.EqualValues(t, 32, ImportReadBasis(0, 64))
-	require.EqualValues(t, 128, ImportReadBasis(128, 0))
-	require.Equal(t, paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64()<<20, ImportReadBasis(0, 0))
+	budget := NewTaskBudget(320<<20, 1<<30)
+	require.EqualValues(t, 160<<20, budget.BasisBytes())
+	require.EqualValues(t, 40<<20, budget.ReadBatchBytes(1))
+	require.EqualValues(t, 40<<20, budget.WriteBufferBytes(2))
+	require.EqualValues(t, 8<<20, NewTaskBudget(64<<20, 0).ReadBatchBytes(1))
+	// An explicitly smaller working set should still avoid overbuffering
+	// small inputs, even when their grant includes additional resident data.
+	small := NewTaskBudget(320<<20, 8<<20)
+	require.EqualValues(t, 16<<20, small.ReadBatchBytes(1))
+	require.EqualValues(t, 4<<20, small.WriteBufferBytes(1))
+	require.EqualValues(t, 128, NewTaskBudget(0, 128).BasisBytes())
+	require.Equal(t, paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64()<<20, NewTaskBudget(0, 0).BasisBytes())
 }
 
 func TestWriterPlan(t *testing.T) {

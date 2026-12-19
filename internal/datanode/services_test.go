@@ -1776,7 +1776,7 @@ func (s *DataNodeServicesSuite) TestCreateRefreshExternalCollectionTaskReturnsUp
 			},
 		},
 	}
-	task := external.NewRefreshExternalCollectionTask(s.ctx, req)
+	task := external.NewRefreshExternalCollectionTask(s.ctx, req, 0)
 	patched := &datapb.SegmentInfo{ID: 10, CollectionID: 100, NumOfRows: 1}
 
 	gotClusterID := make(chan string, 1)

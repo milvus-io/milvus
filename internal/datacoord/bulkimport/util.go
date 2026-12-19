@@ -78,8 +78,41 @@ func newTaskRecorder(header, createdTime string) *timerecord.TimeRecorder {
 	return timerecord.NewTimeRecorder(header)
 }
 
+// preImportFileSizes obtains physical sizes once, before tasks are published.
+// An unavailable size is left unset so admission uses the segment target.
+func preImportFileSizes(ctx context.Context, mt *meta.Meta, job ImportJob, files []*internalpb.ImportFile) map[int64]int64 {
+	if mt == nil || len(files) == 0 {
+		return nil
+	}
+	// The V2 checker processes jobs in one loop. Bound best-effort sizing to
+	// its existing check interval so a slow object store cannot hold the loop.
+	ctx, cancel := context.WithTimeout(ctx, Params.DataCoordCfg.ImportCheckIntervalHigh.GetAsDuration(time.Second))
+	defer cancel()
+	cm, err := importutilv2.NewSourceChunkManager(ctx, job.GetOptions(), mt.ChunkManager)
+	if err != nil {
+		mlog.Warn(ctx, "preimport source sizing unavailable", mlog.FieldJobID(job.GetJobID()), mlog.Err(err))
+		return nil
+	}
+	if cm == nil {
+		return nil
+	}
+	sizes := make(map[int64]int64, len(files))
+	for _, file := range files {
+		if ctx.Err() != nil {
+			break
+		}
+		size, err := storage.GetFilesSize(ctx, file.GetPaths(), cm)
+		if err != nil {
+			mlog.Warn(ctx, "preimport file sizing unavailable", mlog.FieldJobID(job.GetJobID()), mlog.Int64("fileID", file.GetId()), mlog.Err(err))
+			continue
+		}
+		sizes[file.GetId()] = size
+	}
+	return sizes
+}
+
 func NewPreImportTasks(fileGroups [][]*internalpb.ImportFile,
-	job ImportJob, alloc allocator.Allocator, importMeta ImportMeta, segmentTargetBytes int64,
+	job ImportJob, alloc allocator.Allocator, importMeta ImportMeta, segmentTargetBytes int64, fileSizes map[int64]int64,
 ) ([]ImportTask, error) {
 	fileGroups = splitImportFileGroupsByPartition(fileGroups, func(file *internalpb.ImportFile) int64 {
 		return file.GetSnapshotSource().GetTargetPartitionId()
@@ -93,6 +126,7 @@ func NewPreImportTasks(fileGroups [][]*internalpb.ImportFile,
 		fileStats := lo.Map(files, func(f *internalpb.ImportFile, _ int) *datapb.ImportFileStats {
 			return &datapb.ImportFileStats{
 				ImportFile: f,
+				FileSize:   fileSizes[f.GetId()],
 			}
 		})
 		taskProto := &datapb.PreImportTask{
@@ -1436,7 +1470,7 @@ func ValidateMaxImportJobExceed(ctx context.Context, importMeta ImportMeta) erro
 
 // An unknown input size makes the whole estimate unknown. Charging a partial
 // sum could admit a large task with only its smallest file accounted for.
-func sumDecodedBytes[T any](inputs []T, size func(T) int64) int64 {
+func sumKnownBytes[T any](inputs []T, size func(T) int64) int64 {
 	var total int64
 	for _, input := range inputs {
 		n := size(input)
@@ -1449,7 +1483,7 @@ func sumDecodedBytes[T any](inputs []T, size func(T) int64) int64 {
 }
 
 func decodedImportBytes(files []*datapb.ImportFileStats) int64 {
-	return sumDecodedBytes(files, (*datapb.ImportFileStats).GetTotalMemorySize)
+	return sumKnownBytes(files, (*datapb.ImportFileStats).GetTotalMemorySize)
 }
 
 // Legacy slot dispatch uses the same memory price as resource admission.

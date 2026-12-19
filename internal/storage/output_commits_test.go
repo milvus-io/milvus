@@ -82,3 +82,21 @@ func TestOutputCommitsPanicFailsWrite(t *testing.T) {
 	require.ErrorContains(t, err, "failed upload")
 	require.Nil(t, results)
 }
+
+func TestRecordOutputRetainsUntilWriteCompletes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		record := &countedRecord{Record: mergeSortTestRec(t, map[FieldID][]int64{100: {1, 2}}, nil), live: 1}
+		var output RecordOutput
+		release := make(chan struct{})
+		require.NoError(t, output.Write(record, func(r Record) error {
+			<-release
+			require.Equal(t, 2, r.Len())
+			return nil
+		}))
+		record.Release()
+		require.Equal(t, 1, record.live)
+		close(release)
+		require.NoError(t, output.Wait())
+		require.Zero(t, record.live)
+	})
+}

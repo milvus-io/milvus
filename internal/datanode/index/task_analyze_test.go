@@ -27,9 +27,14 @@ func TestBuildAnalyzeInfo_ManifestShim(t *testing.T) {
 		},
 	}
 
-	info := buildAnalyzeInfo(req)
+	info := buildAnalyzeInfo(req, 0)
 	assert.EqualValues(t, 4, info.GetReadBatchCount())
 	assert.EqualValues(t, 64<<20, info.GetMinTaskMemory())
+
+	req.MaxTrainSizeRatio = 1
+	limited := buildAnalyzeInfo(req, 64<<20)
+	assert.LessOrEqual(t, limited.GetTrainSize(), int64(32<<20))
+	assert.EqualValues(t, 32<<20, limited.GetMinTaskMemory())
 
 	// V3: forwarded manifest, no insert_files entry.
 	assert.Equal(t, "{\"base_path\":\"root/segments/101\",\"ver\":3}", info.GetManifestPaths()[101])

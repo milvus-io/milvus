@@ -386,7 +386,7 @@ func TestTaskResource_IndexFMIndex(t *testing.T) {
 	fieldSize := taskresource.EstimateFieldSize(mt.Segments.GetSegment(3), taskresource.FixtureSchema(), 102)
 	assert.Positive(t, fieldSize)
 	want := taskresource.FMIndex(estimateFMIndexBuildPeakBytes(fieldSize, taskresource.BigFixtureRows, idx.IndexParams))
-	assert.Equal(t, taskresource.ClampMemory(estimateFMIndexBuildPeakBytes(fieldSize, taskresource.BigFixtureRows, idx.IndexParams)), want.Memory)
+	assert.Equal(t, 2*taskresource.ClampMemory(estimateFMIndexBuildPeakBytes(fieldSize, taskresource.BigFixtureRows, idx.IndexParams)), want.Memory)
 
 	it := bigFixtureIndexTask(mt, im)
 	assert.Equal(t, want, it.GetTaskResource())

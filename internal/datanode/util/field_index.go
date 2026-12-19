@@ -90,7 +90,7 @@ func (b *FieldIndexBuild) Requests(ctx context.Context, fields []*schemapb.Field
 		packedFiles = GetSegmentInsertFiles(b.InsertLogs, b.StorageConfig, b.CollectionID, b.PartitionID, b.SegmentID)
 	}
 	concurrency := taskcost.DictionaryConcurrency(b.MemoryBytes, len(fields))
-	readBytes := columns.ReadBatchBytes(b.InsertLogs, fields, b.ReadBasisBytes, concurrency)
+	readBytes := columns.ReadBatchBytes(b.InsertLogs, fields, b.MemoryBytes, b.ReadBasisBytes, concurrency)
 
 	requests := make([]*indexcgopb.BuildIndexInfo, 0, len(fields))
 	for _, field := range fields {

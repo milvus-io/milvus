@@ -62,7 +62,7 @@ func TestSortedTextColumnsOwnershipAndFallback(t *testing.T) {
 	columns.Capture(schema)(table, map[storage.FieldID]int{101: 0, 102: 0, 103: 0, 201: 0})
 	table.Release()
 	require.Len(t, columns, 1)
-	require.Zero(t, columns.ReadBatchBytes(nil, schema.Fields[:1], 1024, 1))
+	require.Zero(t, columns.ReadBatchBytes(nil, schema.Fields[:1], 0, 1024, 1))
 	data := columns.Take(101)
 	require.NotNil(t, data)
 	defer data.Release()
