@@ -61,7 +61,6 @@ using vector_load_params::ValidateLoadedDimension;
 using vector_load_params::ValidateLoadedShape;
 
 constexpr const char* kEnableDiskMmap = "enable_disk_mmap";
-constexpr uint32_t kDefaultBeamwidth = 8;
 
 // Range-check a normalized integer before narrowing to a disk-backend option.
 uint32_t
@@ -84,7 +83,7 @@ using RuntimeParams = NormalizedLoadMetadata;
  * @brief Validated disk-backend initialization knobs, separate from transport.
  */
 struct DiskOpenOptions {
-    uint32_t beamwidth{kDefaultBeamwidth};
+    uint32_t beamwidth{vector_disk_ann::kDefaultDiskAnnBeamwidth};
     std::optional<int32_t> load_threads;
 };
 
@@ -93,15 +92,20 @@ struct DiskOpenOptions {
 DiskOpenOptions
 ParseOpenOptions(const Config& params, const RuntimeParams& runtime) {
     DiskOpenOptions result;
-    if (runtime.index_type == knowhere::IndexEnum::INDEX_DISKANN) {
+    if (vector_disk_ann::IsDiskAnnFamily(runtime.index_type)) {
+        result.beamwidth =
+            vector_disk_ann::DefaultBeamwidth(runtime.index_type);
         if (params.contains(DISK_ANN_QUERY_BEAMWIDTH)) {
             result.beamwidth = ParseUint32(params.at(DISK_ANN_QUERY_BEAMWIDTH),
                                            DISK_ANN_QUERY_BEAMWIDTH);
         }
-        vector_disk_ann::ValidateBeamwidth(result.beamwidth);
+        if (runtime.index_type == knowhere::IndexEnum::INDEX_DISKANN) {
+            vector_disk_ann::ValidateBeamwidth(result.beamwidth);
+        }
         if (!params.contains(DISK_ANN_LOAD_THREAD_NUM)) {
             ThrowInfo(ConfigInvalid,
-                      "DiskANN load requires {}",
+                      "{} load requires {}",
+                      runtime.index_type,
                       DISK_ANN_LOAD_THREAD_NUM);
         }
         result.load_threads = vector_params::ParsePositiveInt32(
@@ -277,7 +281,7 @@ PrepareCommonLoadConfig(Config& config,
         config[kEnableDiskMmap] = enable_mmap;
     }
     config[DISK_ANN_PREFIX_PATH] = prefix;
-    if (params.index_type != knowhere::IndexEnum::INDEX_DISKANN) {
+    if (!vector_disk_ann::IsDiskAnnFamily(params.index_type)) {
         return;
     }
     config[DISK_ANN_PREPARE_WARM_UP] = false;

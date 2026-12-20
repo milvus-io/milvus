@@ -29,6 +29,7 @@
 #include "common/RangeSearchHelper.h"
 #include "common/Utils.h"
 #include "index/Meta.h"
+#include "index/ParamUtils.h"
 #include "index/vector/RangeSearchParams.h"
 #include "index/vector/VectorDiskAnnUtils.h"
 #include "index/vector/VectorIndexValidDataUtils.h"
@@ -42,6 +43,7 @@ namespace {
 
 void
 ValidateDiskAnnBeamwidth(const KnowhereEngine& engine, uint32_t beamwidth) {
+    // Kioxia master never range-checked the AISAQ load-time beamwidth.
     if (engine.KnowhereIndexType() != knowhere::IndexEnum::INDEX_DISKANN) {
         return;
     }
@@ -650,12 +652,38 @@ VectorIndexReader::SearchDisk(const DatasetPtr& dataset,
                knowhere::IndexEnum::INDEX_AISAQ) {
         // Knowhere reads "search_list_size" and ignores the client-facing
         // "search_list"; without this mapping AISAQ silently falls back to
-        // max(topk, 16). "beamwidth" and "vectors_beamwidth" are search-time
-        // knowhere keys and pass through from the client unchanged.
+        // max(topk, 16).
         if (params.search_params_.contains(DISK_ANN_QUERY_LIST)) {
             search_config[DISK_ANN_SEARCH_LIST_SIZE] =
                 params.search_params_.at(DISK_ANN_QUERY_LIST);
         }
+        // "beamwidth" and "vectors_beamwidth" are search-time knowhere keys,
+        // matching Kioxia master's VectorDiskAnnIndex::Query (b27b53e6e3):
+        // - a client beamwidth is capped at 16;
+        // - an absent or unparsable one uses the load-time beamwidth
+        //   (QueryNode beamwidth param, default 2);
+        // - an absent vectors_beamwidth defaults to 1.
+        const auto client_beamwidth =
+            search_config.contains(DISK_ANN_QUERY_BEAMWIDTH)
+                ? TryParseInt64Value(search_config[DISK_ANN_QUERY_BEAMWIDTH])
+                : std::nullopt;
+        if (client_beamwidth.has_value()) {
+            if (*client_beamwidth > vector_disk_ann::kMaxAisaqSearchBeamwidth) {
+                ThrowInfo(ConfigInvalid,
+                          "beamwidth {} out of range {}",
+                          *client_beamwidth,
+                          vector_disk_ann::kMaxAisaqSearchBeamwidth);
+            }
+            search_config[DISK_ANN_QUERY_BEAMWIDTH] = *client_beamwidth;
+        } else {
+            search_config[DISK_ANN_QUERY_BEAMWIDTH] =
+                static_cast<int32_t>(disk_ann_beamwidth_);
+        }
+        if (!search_config.contains(DISK_ANN_QUERY_PQ_BEAMWIDTH)) {
+            search_config[DISK_ANN_QUERY_PQ_BEAMWIDTH] = static_cast<int32_t>(
+                vector_disk_ann::kDefaultAisaqVectorsBeamwidth);
+        }
+        search_config[DISK_ANN_PQ_CODE_BUDGET] = 0.0;
     }
 
     auto final = [&] {

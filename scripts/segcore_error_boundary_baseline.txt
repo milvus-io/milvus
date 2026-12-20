@@ -33,6 +33,7 @@ knowhere	internal/core/src/index/vector/KnowhereEngine.h
 knowhere	internal/core/src/index/vector/RangeSearchParams.cpp
 knowhere	internal/core/src/index/vector/RangeSearchParams.h
 knowhere	internal/core/src/index/vector/VectorBuilderUtils.h
+knowhere	internal/core/src/index/vector/VectorDiskAnnUtils.h
 knowhere	internal/core/src/index/vector/VectorDiskArtifact.cpp
 knowhere	internal/core/src/index/vector/VectorDiskBuilder.cpp
 knowhere	internal/core/src/index/vector/VectorDiskBuilder.h

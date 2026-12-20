@@ -166,6 +166,7 @@ func newReopenTestSegment(schema *schemapb.CollectionSchema, info *querypb.Segme
 		},
 		ptrLock:            state.NewLoadStateLock(state.LoadStateDataLoaded),
 		csegment:           &reopenTestCore{},
+		memSize:            atomic.NewInt64(-1),
 		lastDeltaTimestamp: atomic.NewUint64(0),
 		fieldIndexes:       typeutil.NewConcurrentMap[int64, *IndexedFieldInfo](),
 	}

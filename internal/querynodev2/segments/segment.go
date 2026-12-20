@@ -1333,6 +1333,11 @@ func (s *LocalSegment) reopen(ctx context.Context, newLoadInfo *querypb.SegmentL
 		Schema:        schema,
 		SchemaVersion: schemaVersion,
 	})
+	// Reopen can replace indexes and column data, which changes the segment's
+	// memory footprint. Drop the cached MemSize on every outcome: a failed
+	// reopen may already have changed segcore's accounting, so re-read it
+	// rather than keep reporting a stale value.
+	s.memSize.Store(-1)
 	if err != nil {
 		return err
 	}

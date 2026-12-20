@@ -891,11 +891,75 @@ func TestLocalSegmentReopenUsesSegcoreSchemaVersion(t *testing.T) {
 		},
 		ptrLock:        state.NewLoadStateLock(state.LoadStateDataLoaded),
 		csegment:       csegment,
+		memSize:        atomic.NewInt64(-1),
 		fieldIndexes:   typeutil.NewConcurrentMap[int64, *IndexedFieldInfo](),
 		fieldJSONStats: make(map[int64]*querypb.JsonStatsInfo),
 	}
 
 	assert.NoError(t, segment.Reopen(context.Background(), loadInfo))
+}
+
+// MemSize is cached to avoid CGO calls, so a reopen that replaces an index must
+// invalidate the cache; otherwise GetQuerySegmentInfo keeps reporting the size
+// of the replaced index.
+func TestLocalSegmentReopenInvalidatesMemSizeCache(t *testing.T) {
+	paramtable.Init()
+
+	for _, tc := range []struct {
+		name      string
+		reopenErr error
+	}{
+		{name: "success"},
+		{name: "failure", reopenErr: merr.WrapErrCollectionSchemaVersionNotReady("collection_v1", 0, 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := mock_segcore.GenTestCollectionSchema("collection_v1", schemapb.DataType_Int64, false)
+			schema.Version = 1
+			collection := &Collection{}
+			collection.setSchema(schema, 1, 100, 101)
+
+			csegment := mock_segcore.NewMockCSegment(t)
+			csegment.EXPECT().MemSize().Return(int64(100)).Once()
+			csegment.EXPECT().
+				Reopen(mock.Anything, mock.AnythingOfType("*segcore.ReopenRequest")).
+				Return(tc.reopenErr).Once()
+			csegment.EXPECT().MemSize().Return(int64(250)).Once()
+
+			loadInfo := &querypb.SegmentLoadInfo{
+				CollectionID:  10,
+				SegmentID:     20,
+				PartitionID:   30,
+				InsertChannel: "by-dev-rootcoord-dml_0_10v0",
+			}
+			segment := &LocalSegment{
+				baseSegment: baseSegment{
+					collection:         collection,
+					loadInfo:           atomic.NewPointer(loadInfo),
+					version:            atomic.NewInt64(0),
+					resourceUsageCache: atomic.NewPointer[ResourceUsage](nil),
+					needUpdatedVersion: atomic.NewInt64(0),
+				},
+				ptrLock:        state.NewLoadStateLock(state.LoadStateDataLoaded),
+				csegment:       csegment,
+				memSize:        atomic.NewInt64(-1),
+				fieldIndexes:   typeutil.NewConcurrentMap[int64, *IndexedFieldInfo](),
+				fieldJSONStats: make(map[int64]*querypb.JsonStatsInfo),
+			}
+
+			assert.Equal(t, int64(100), segment.MemSize())
+			// Served from the cache: the mock allows a single MemSize call here.
+			assert.Equal(t, int64(100), segment.MemSize())
+
+			err := segment.Reopen(context.Background(), loadInfo)
+			if tc.reopenErr != nil {
+				assert.ErrorIs(t, err, merr.ErrCollectionSchemaVersionNotReady)
+			} else {
+				assert.NoError(t, err)
+			}
+
+			assert.Equal(t, int64(250), segment.MemSize())
+		})
+	}
 }
 
 func TestLocalSegmentReopenErrorDoesNotAdvanceLoadInfo(t *testing.T) {
@@ -936,6 +1000,7 @@ func TestLocalSegmentReopenErrorDoesNotAdvanceLoadInfo(t *testing.T) {
 		},
 		ptrLock:        state.NewLoadStateLock(state.LoadStateDataLoaded),
 		csegment:       csegment,
+		memSize:        atomic.NewInt64(-1),
 		fieldIndexes:   typeutil.NewConcurrentMap[int64, *IndexedFieldInfo](),
 		fieldJSONStats: make(map[int64]*querypb.JsonStatsInfo),
 	}
@@ -1006,6 +1071,7 @@ func TestLocalSegmentReopenInjectsDiskIndexLoadParams(t *testing.T) {
 		},
 		ptrLock:        state.NewLoadStateLock(state.LoadStateDataLoaded),
 		csegment:       csegment,
+		memSize:        atomic.NewInt64(-1),
 		fieldIndexes:   typeutil.NewConcurrentMap[int64, *IndexedFieldInfo](),
 		fieldJSONStats: make(map[int64]*querypb.JsonStatsInfo),
 	}

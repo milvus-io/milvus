@@ -124,7 +124,8 @@ func buildCLoadIndexInfo(field *schemapb.FieldSchema, segment *querypb.SegmentLo
 	if indexType == "" {
 		return nil, merr.WrapErrServiceInternalMsg("index type is empty")
 	}
-	if vecindexmgr.GetVecIndexMgrInstance().IsDiskANN(indexType) {
+	if vecindexmgr.GetVecIndexMgrInstance().IsDiskANN(indexType) ||
+		vecindexmgr.GetVecIndexMgrInstance().IsAISAQ(indexType) {
 		if err := indexparams.SetDiskIndexLoadParams(paramtable.Get(), indexParams, index.GetNumRows()); err != nil {
 			return nil, err
 		}
