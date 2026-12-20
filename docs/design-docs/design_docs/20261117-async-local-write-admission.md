@@ -16,7 +16,8 @@ unlimited priorities receive the full request.
 
 A `WaitState` belongs to one logical write and survives all its partial grants.
 The synchronous positioned-write helper now uses `AcquireWithWait` with that state.
-Async callers must likewise retain it until their write finishes or fails.
+Each chunk worker retains its state across successive blocks. Concurrent workers
+keep separate counters so they do not charge each other for overlapping waits.
 
 When tokens are exhausted, the sync path sleeps the thread and the async path
 awaits a cancellable Folly timer. Neither holds the limiter mutex while waiting.

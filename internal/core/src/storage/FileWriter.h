@@ -387,11 +387,13 @@ class PositionedFileWriter {
     PositionedFileWriter&
     operator=(const PositionedFileWriter&) = delete;
 
+    // A worker writing successive blocks may retain its own wait state.
     void
     WriteAt(size_t file_offset,
             const void* data,
             size_t size,
-            const folly::CancellationToken& token = {});
+            const folly::CancellationToken& token = {},
+            io::WriteRateLimiter::WaitState* waits = nullptr);
 
     // Borrows this writer and data until completion, including cancellation
     // drain. Concurrent non-overlapping writes are allowed; Finish/destruction
@@ -400,7 +402,8 @@ class PositionedFileWriter {
     WriteAtAsync(size_t file_offset,
                  const void* data,
                  size_t size,
-                 folly::CancellationToken token = {});
+                 folly::CancellationToken token = {},
+                 io::WriteRateLimiter::WaitState* waits = nullptr);
 
     // Check alignment only. WriteAt still validates file bounds and state.
     bool

@@ -169,10 +169,15 @@ TEST_F(ChunkWritePlanFileTest, PoolTargetCanFinishInsideItsOnlyWorker) {
     LocalFileIOPool::GetInstance().Configure(1);
     folly::coro::blockingWait(RunLocalFileIOAsync(
         [&] {
-            MmapChunkTarget target(
-                (dir_ / "nested").string(), false, 4096, io::Priority::LOW);
-            target.write("ok", 2);
-            EXPECT_EQ(std::string(target.release(), 2), "ok");
+            std::string data(2 * ChunkWritePlan::kBlockBytes + 1, 'x');
+            data.back() = 'y';
+            MmapChunkTarget target((dir_ / "nested").string(),
+                                   false,
+                                   data.size(),
+                                   io::Priority::LOW);
+            target.write(data.data(), data.size());
+            EXPECT_EQ(std::memcmp(target.release(), data.data(), data.size()),
+                      0);
         },
         proto::common::LOW));
 }

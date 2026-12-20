@@ -178,6 +178,7 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
             Complete(request, -ECANCELED);
             return;
         }
+        // Boost inserts before upper_bound, preserving FIFO for equal sequences.
         pending[PriorityIndex(request->order.priority)].insert(*request);
         ++waiting;
         if (inflight < kMaxRequests && !isLoopCallbackScheduled())

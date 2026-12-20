@@ -242,6 +242,33 @@ TEST_F(PositionedFileWriterAsyncTest, AsyncReleaseHonorsCallerCancellation) {
     }
 }
 
+TEST_F(PositionedFileWriterAsyncTest, BlockWritesRetainWaitBudget) {
+    auto& limiter = io::WriteRateLimiter::GetInstance();
+    for (bool async : {false, true}) {
+        AsyncFileIO::SetBackend(async ? AsyncFileIO::Backend::IoUring
+                                      : AsyncFileIO::Backend::Pool);
+        PositionedFileWriter writer(
+            Path(), 2, io::Priority::LOW, Mode::BUFFERED);
+        io::WriteRateLimiter::WaitState waits{FileWriter::MAX_EMPTY_LOOPS, 0};
+        auto write = [&](size_t offset) {
+            if (async) {
+                blockingWait(writer.WriteAtAsync(offset, "x", 1, {}, &waits));
+            } else {
+                writer.WriteAt(offset, "x", 1, {}, &waits);
+            }
+        };
+        limiter.Configure(100000, 81920, 327680, -1, -1, -1);
+        write(0);
+        EXPECT_EQ(waits.empty_loops, FileWriter::MAX_EMPTY_LOOPS);
+        // The next miss on an empty bucket must advance and reset the budget.
+        limiter.Configure(1000000, 4096, 4096, 1, 1, 1);
+        write(1);
+        EXPECT_EQ(waits.empty_loops, 0);
+        writer.Finish();
+        EXPECT_EQ(Read(), "xx");
+    }
+}
+
 TEST_F(PositionedFileWriterAsyncTest, ChunkPlanBorrowsEligibleBlocks) {
     if (!AsyncFileIO::GetInstance(AsyncFileIO::Backend::IoUring)
              .UsingIoUring()) {
@@ -742,8 +769,11 @@ TEST_F(PositionedFileWriterAsyncTest,
             const auto opcode = r->sq.sqes[i & r->sq.ring_mask].opcode;
             if (opcode == IORING_OP_POLL_ADD && ++native_submit_calls == 64)
                 native_submitted->set_value();
-            if (opcode == IORING_OP_NOP)
-                ++native_submit_calls;
+            if (opcode == IORING_OP_NOP) {
+                auto& sqe = r->sq.sqes[i & r->sq.ring_mask];
+                EXPECT_EQ(sqe.off, native_submit_calls++ - 64);
+                sqe.off = 0;
+            }
             if (opcode == IORING_OP_WRITE)
                 EXPECT_LT(native_submit_calls.load(), 64 + 64);
         }
@@ -766,7 +796,10 @@ TEST_F(PositionedFileWriterAsyncTest,
     queued.reserve(65);
     sqe = {};
     io_uring_prep_nop(&sqe);
-    for (int i = 0; i < 64; ++i) queued.push_back(ring.Submit(sqe, {}));
+    for (int i = 0; i < 64; ++i) {
+        sqe.off = i;
+        queued.push_back(ring.Submit(sqe, {}));
+    }
     const uint64_t one = 1;
     io_uring_prep_write(&sqe, fd, &one, sizeof(one), 0);
     queued.push_back(ring.Submit(sqe, {}, {LoadSchedulingPriority::Low, 0}));
