@@ -76,6 +76,12 @@ Runtime clones share each `Entry`, including its immutable registration and reso
 family, value type, capabilities, and Index. Replacement installs a new entry in the new inventory;
 existing snapshots retain their original entry.
 
+Clearing or deleting the owning segment requests warmup cancellation for its published
+inventory, system PK index and JSON stats slots. A read-state fork can share entries with other
+views and can also load its own indexes. Releasing a fork leaves shared entries alone. When
+the last reference to an inventory entry goes away, it cancels any remaining warmup, including
+for a private index that the owning segment never adopted. Retirement never opens a lazy index.
+
 Both eager and lazy entries keep their result in `resolved_`. An eager entry is ready at construction.
 A lazy entry serializes initialization with a small mutex. Waiters check their own cancellation token
 between timed lock attempts, at 10 ms intervals; cancelling a waiter does not cancel the initializer.

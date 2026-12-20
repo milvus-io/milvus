@@ -241,6 +241,13 @@ TEST(IndexInventoryTest,
     EXPECT_TRUE(snapshot.CreateIndexReader(nullptr, meta.key));
     EXPECT_EQ(calls, 1);
     EXPECT_EQ(lazy->cancellations, 1);
+
+    // Destruction of retired entries must not request cancellation again.
+    inventory = {};
+    snapshot = {};
+    EXPECT_EQ(first->cancellations, 1);
+    EXPECT_EQ(second->cancellations, 1);
+    EXPECT_EQ(lazy->cancellations, 1);
 }
 
 TEST(IndexInventoryTest,

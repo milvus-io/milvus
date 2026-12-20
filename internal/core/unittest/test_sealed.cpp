@@ -17,6 +17,8 @@
 #include <folly/FBVector.h>
 #include <folly/ScopeGuard.h>
 #include <folly/coro/BlockingWait.h>
+#include <folly/coro/Error.h>
+#include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/futures/Future.h>
 #include <folly/system/ThreadName.h>
 #include <nlohmann/json.hpp>
@@ -81,6 +83,7 @@
 #include "indexbuilder/BuildSession.h"
 #include "indexbuilder/test_utils/SourceBuildTestUtils.h"
 #include "index/Meta.h"
+#include "index/SingleCellIndexStorageTranslator.h"
 #include "index/SkipIndex.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/config.h"
@@ -7649,34 +7652,87 @@ BuildWarmupTestVectorIndex() {
 }
 
 auto
-CreateSealedWithObservedWarmup() {
+LoadObservedVectorIndex(SegmentSealed& segment, FieldId vec) {
+    auto impl = BuildWarmupTestVectorIndex();
+    LoadIndexInfo info{};
+    SetTestIndexMetadata(info, *impl, index::families::kVectorMem);
+    info.field_type = DataType::VECTOR_FLOAT;
+    info.field_id = vec.get();
+    info.index_params = GenIndexParams(impl.get());
+    info.index_params["metric_type"] = knowhere::metric::L2;
+    auto observed =
+        std::make_shared<CancellationObservingIndex>(std::move(impl.index));
+    info.index = observed;
+    info.load_resource_request = LoadResourceRequest{0, 0, 0, 0, true};
+    segment.LoadIndex(info);
+    return observed;
+}
+
+auto
+CreateWarmupTestSegment() {
     auto schema = std::make_shared<Schema>();
     auto pk = schema->AddDebugField("pk", DataType::INT64);
     auto vec = schema->AddDebugField(
         "vec", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
     schema->set_primary_field_id(pk);
+    return std::make_pair(CreateSealedSegment(schema), vec);
+}
 
-    auto segment = CreateSealedSegment(schema);
-    auto published_index_impl = BuildWarmupTestVectorIndex();
-    auto published_index_params = GenIndexParams(published_index_impl.get());
-    LoadIndexInfo published_index{};
-    SetTestIndexMetadata(
-        published_index, *published_index_impl, index::families::kVectorMem);
-    published_index.field_type = DataType::VECTOR_FLOAT;
-    auto published_cache_index = std::make_shared<CancellationObservingIndex>(
-        std::move(published_index_impl.index));
-
-    published_index.field_id = vec.get();
-    published_index.index_params = std::move(published_index_params);
-    published_index.index_params["metric_type"] = knowhere::metric::L2;
-    published_index.index = published_cache_index;
-    published_index.load_resource_request =
-        LoadResourceRequest{0, 0, 0, 0, true};
-    segment->LoadIndex(published_index);
-    return std::make_tuple(std::move(segment), vec, published_cache_index);
+auto
+CreateSealedWithObservedWarmup() {
+    auto [segment, vec] = CreateWarmupTestSegment();
+    auto observed = LoadObservedVectorIndex(*segment, vec);
+    return std::make_tuple(std::move(segment), vec, observed);
 }
 
 }  // namespace
+
+TEST(SealedSegmentCowState, UnadoptedForkRetiresItsPrivateIndex) {
+    auto [segment, vec] = CreateWarmupTestSegment();
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    auto fork = sealed->PinReadState();
+    auto token = LoadObservedVectorIndex(*fork, vec)->WarmupToken();
+    ASSERT_TRUE(fork->HasIndex(vec));
+    ASSERT_FALSE(sealed->HasIndex(vec));
+    auto sibling = fork->PinReadState();
+
+    DeleteSegment(fork.release());
+    EXPECT_FALSE(token.isCancellationRequested());
+    DeleteSegment(sibling.release());
+    EXPECT_TRUE(token.isCancellationRequested());
+}
+
+TEST(SealedSegmentCowState, ReadoptingOlderViewRetiresIndexOnLastRelease) {
+    auto [segment, vec] = CreateWarmupTestSegment();
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    auto older = sealed->PinReadState();
+    auto newer = older->PinReadState();
+    auto token = LoadObservedVectorIndex(*newer, vec)->WarmupToken();
+    sealed->AdoptReadState(*newer);
+    ASSERT_TRUE(sealed->HasIndex(vec));
+    sealed->AdoptReadState(*older);
+    ASSERT_FALSE(sealed->HasIndex(vec));
+    EXPECT_FALSE(token.isCancellationRequested());
+
+    DeleteSegment(newer.release());
+    EXPECT_TRUE(token.isCancellationRequested());
+}
+
+TEST(SealedSegmentCowState, AdoptedIndexWarmupSurvivesForkRelease) {
+    auto [segment, vec] = CreateWarmupTestSegment();
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    auto fork = sealed->PinReadState();
+    auto token = LoadObservedVectorIndex(*fork, vec)->WarmupToken();
+    sealed->AdoptReadState(*fork);
+    ClearSegmentData(fork.get());
+    DeleteSegment(fork.release());
+    EXPECT_FALSE(token.isCancellationRequested());
+    DeleteSegment(segment.release());
+    EXPECT_TRUE(token.isCancellationRequested());
+}
 
 TEST(SealedSegmentCowState, OnlyOwnerDeletionCancelsIndexWarmup) {
     auto [segment, vec, index] = CreateSealedWithObservedWarmup();
@@ -7707,6 +7763,93 @@ TEST(SealedSegmentCowState, ClearDataCancelsIndexWarmupBeforeDeletion) {
     EXPECT_TRUE(token.isCancellationRequested());
     EXPECT_FALSE(segment->HasIndex(vec));
     DeleteSegment(segment.release());
+}
+
+namespace {
+
+// Block inside a real CacheSlot prefetch so the worker retains the slot when
+// the segment drops its reference. No timing assumptions about scheduling.
+template <typename Cell>
+auto
+StartIndexWarmup(cachinglayer::internal::DList& cache,
+                 const std::shared_ptr<folly::CPUThreadPoolExecutor>& pool,
+                 std::shared_future<void> resume) {
+    using namespace std::chrono_literals;
+    auto started = std::make_shared<std::promise<folly::CancellationToken>>();
+    auto token = started->get_future();
+    auto config = index::test::TestIndexCacheConfig();
+    config.meta.cache_warmup_policy = CacheWarmupPolicy_Async;
+    auto load =
+        [started,
+         resume](OpContext* ctx) -> folly::coro::Task<std::unique_ptr<Cell>> {
+        started->set_value(ctx->cancellation_token);
+        EXPECT_EQ(resume.wait_for(15s), std::future_status::ready);
+        // The test observes cancellation before letting either worker exit.
+        co_yield folly::coro::co_stopped_may_throw;
+    };
+    auto slot = std::make_shared<CacheSlot<Cell>>(
+        std::make_unique<index::SingleCellIndexStorageTranslator<Cell>>(
+            std::move(config), false, std::move(load)),
+        &cache,
+        false,
+        false,
+        false,
+        5s,
+        5s);
+    folly::coro::blockingWait(slot->Warmup(nullptr, pool));
+    return std::make_pair(std::move(slot), std::move(token));
+}
+
+}  // namespace
+
+TEST(SealedSegmentCowState, ReleaseCancelsPkAndJsonStatsWarmup) {
+    using namespace std::chrono_literals;
+    for (bool clear_data : {false, true}) {
+        SCOPED_TRACE(clear_data);
+        cachinglayer::internal::DList cache(false, {}, {}, {}, {});
+        auto pool = std::make_shared<folly::CPUThreadPoolExecutor>(2);
+        std::promise<void> resume;
+        auto gate = resume.get_future().share();
+        auto finish = folly::makeGuard([&] {
+            resume.set_value();
+            pool->join();
+        });
+        auto schema = std::make_shared<Schema>();
+        auto pk = schema->AddDebugField("pk", DataType::INT64);
+        auto json = schema->AddDebugField("json", DataType::JSON);
+        schema->set_primary_field_id(pk);
+        auto segment = CreateSealedSegment(schema);
+        auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+        ASSERT_NE(sealed, nullptr);
+        auto [pk_slot, pk_started] =
+            StartIndexWarmup<storagev2translator::PkIndexCell>(
+                cache, pool, gate);
+        auto [json_slot, json_started] =
+            StartIndexWarmup<index::JsonKeyStats>(cache, pool, gate);
+        auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+        runtime->pk_index_slot = std::move(pk_slot);
+        runtime->json_stats[json] = std::move(json_slot);
+        sealed->TestPublishRuntimeResourceState(std::move(runtime));
+        ASSERT_EQ(pk_started.wait_for(5s), std::future_status::ready);
+        ASSERT_EQ(json_started.wait_for(5s), std::future_status::ready);
+        auto pk_token = pk_started.get();
+        auto json_token = json_started.get();
+
+        auto fork = sealed->PinReadState();
+        ClearSegmentData(fork.get());
+        DeleteSegment(fork.release());
+        EXPECT_FALSE(pk_token.isCancellationRequested());
+        EXPECT_FALSE(json_token.isCancellationRequested());
+
+        auto retained = sealed->PinReadState();
+        if (clear_data) {
+            ClearSegmentData(segment.get());
+        } else {
+            DeleteSegment(segment.release());
+        }
+        EXPECT_TRUE(pk_token.isCancellationRequested());
+        EXPECT_TRUE(json_token.isCancellationRequested());
+    }
 }
 
 TEST(SealedSegmentCowState,

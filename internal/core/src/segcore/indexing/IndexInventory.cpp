@@ -44,8 +44,9 @@ IndexInventory::Entry::Entry(IndexRegistration registration, Factory factory)
 }
 
 IndexInventory::Entry::~Entry() {
-    // Publishing a successor does not retire another read state's interim index.
-    if (registration_.IsInterimVector() && !retired_.load()) {
+    // A fork can load an index that the base never adopts. Stop its warmup
+    // once the last runtime drops this entry, unless already retired.
+    if (!retired_.load()) {
         CancelWarmup();
     }
 }

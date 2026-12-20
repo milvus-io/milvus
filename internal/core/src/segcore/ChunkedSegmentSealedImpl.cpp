@@ -6199,12 +6199,26 @@ ChunkedSegmentSealedImpl::AdoptReadState(const ChunkedSegmentSealedImpl& read) {
     PublishStateOnline(ClonePublishedState(read.CapturePublishedState()));
 }
 
+static void
+CancelIndexWarmup(const RuntimeResourceState& runtime) {
+    runtime.indexes.CancelWarmup();
+    // The system PK index and JSON stats warm up outside the inventory.
+    if (runtime.pk_index_slot) {
+        runtime.pk_index_slot->CancelWarmup();
+    }
+    for (const auto& [_, stats] : runtime.json_stats) {
+        if (stats) {
+            stats->CancelWarmup();
+        }
+    }
+}
+
 ChunkedSegmentSealedImpl::~ChunkedSegmentSealedImpl() {
     auto state = CapturePublishedState();
-    // Read-state forks share the owner's indexes. Only releasing the owner
-    // should stop warmup, even if a background task still holds the cache slot.
+    // A fork may share entries with live views. The owner retires its entire
+    // runtime even when a snapshot or background task still holds the slots.
     if (!read_state_fork_ && state->runtime) {
-        state->runtime->indexes.CancelWarmup();
+        CancelIndexWarmup(*state->runtime);
     }
 
     // The token scopes cleanup to this incarnation even if another segment
@@ -6794,8 +6808,8 @@ ChunkedSegmentSealedImpl::ClearData() {
     std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
     auto runtime = CapturePublishedState()->runtime;
     ClearPublishedStateLocked();
-    if (runtime) {
-        runtime->indexes.CancelWarmup();
+    if (!read_state_fork_ && runtime) {
+        CancelIndexWarmup(*runtime);
     }
 }
 
