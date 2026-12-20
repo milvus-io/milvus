@@ -432,7 +432,7 @@ func (s *SearchReduceUtilTestSuite) TestReduceSizesFieldsDataByHits() {
 		ret, err := reduceSearchResultDataNoGroupBy(ctx, []*schemapb.SearchResultData{
 			multiQueryShard([]int64{1, 2, 3, 4, 5, 6}, []float32{9, 7, 9, 7, 9, 7}),
 			multiQueryShard([]int64{11, 12, 13, 14, 15, 16}, []float32{8, 6, 8, 6, 8, 6}),
-		}, nq, limit, metric.IP, schemapb.DataType_Int64, 0)
+		}, nq, limit, metric.IP, schemapb.DataType_Int64, 0, false)
 		s.Require().NoError(err)
 		// Every query keeps limit rows, so each buffer holds nq*limit rows.
 		s.Equal([]int64{1, 11, 3, 13, 5, 15}, ret.GetResults().GetIds().GetIntId().GetData())
@@ -508,7 +508,7 @@ func (s *SearchReduceUtilTestSuite) TestReduceBoundsBuffersByHits() {
 
 	s.Run("single field group by", func() {
 		ret, bytes := allocated(func() *schemapb.SearchResultData {
-			ret, err := reduceSearchResultDataWithGroupBy(ctx, singleField(), 1, topk, metric.IP, schemapb.DataType_Int64, 0, groupSize, []int64{101}, false)
+			ret, err := reduceSearchResultDataWithGroupBy(ctx, singleField(), 1, topk, metric.IP, schemapb.DataType_Int64, 0, groupSize, []int64{101}, false, false)
 			s.Require().NoError(err)
 			return ret.GetResults()
 		})
@@ -518,7 +518,7 @@ func (s *SearchReduceUtilTestSuite) TestReduceBoundsBuffersByHits() {
 
 	s.Run("multi field group by", func() {
 		ret, bytes := allocated(func() *schemapb.SearchResultData {
-			ret, err := reduceSearchResultDataWithGroupBy(ctx, multiField(), 1, topk, metric.IP, schemapb.DataType_Int64, 0, groupSize, []int64{101, 102}, false)
+			ret, err := reduceSearchResultDataWithGroupBy(ctx, multiField(), 1, topk, metric.IP, schemapb.DataType_Int64, 0, groupSize, []int64{101, 102}, false, false)
 			s.Require().NoError(err)
 			return ret.GetResults()
 		})
@@ -527,7 +527,7 @@ func (s *SearchReduceUtilTestSuite) TestReduceBoundsBuffersByHits() {
 
 	s.Run("multi field search aggregation", func() {
 		ret, bytes := allocated(func() *schemapb.SearchResultData {
-			ret, err := reduceSearchResultDataWithGroupBy(ctx, multiField(), 1, topk, metric.IP, schemapb.DataType_Int64, 0, groupSize, []int64{101, 102}, true)
+			ret, err := reduceSearchResultDataWithGroupBy(ctx, multiField(), 1, topk, metric.IP, schemapb.DataType_Int64, 0, groupSize, []int64{101, 102}, true, false)
 			s.Require().NoError(err)
 			return ret.GetResults()
 		})
@@ -537,7 +537,7 @@ func (s *SearchReduceUtilTestSuite) TestReduceBoundsBuffersByHits() {
 
 	s.Run("no group by", func() {
 		ret, bytes := allocated(func() *schemapb.SearchResultData {
-			ret, err := reduceSearchResultDataNoGroupBy(ctx, singleField(), 1, topk, metric.IP, schemapb.DataType_Int64, 0)
+			ret, err := reduceSearchResultDataNoGroupBy(ctx, singleField(), 1, topk, metric.IP, schemapb.DataType_Int64, 0, false)
 			s.Require().NoError(err)
 			return ret.GetResults()
 		})
