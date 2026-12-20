@@ -30,7 +30,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
 type retirementCoord struct{ types.MixCoord }
@@ -178,13 +177,10 @@ func TestDropPartitionAfterReplicatedCommitImport(t *testing.T) {
 		})))
 		imports, err := bulkimport.NewImportMeta(ctx, dc.Catalog, nil, dc)
 		require.NoError(t, err)
-		require.NoError(t, imports.AddJob(ctx, &bulkimport.Job{
-			ImportJob: &datapb.ImportJob{
-				JobID: 10, CollectionID: 100, Vchannels: []string{ch},
-				State: internalpb.ImportJobState_Uncommitted, CommitByCoordinator: true,
-			},
-			Tr: timerecord.NewTimeRecorder("replicated import"),
-		}))
+		require.NoError(t, imports.AddJob(ctx, bulkimport.NewJob(&datapb.ImportJob{
+			JobID: 10, CollectionID: 100, Vchannels: []string{ch},
+			State: internalpb.ImportJobState_Uncommitted, CommitByCoordinator: true,
+		})))
 		task := &bulkimport.Task{}
 		task.Task.Store(&datapb.ImportTaskV2{
 			JobID: 10, TaskID: 11, CollectionID: 100, SegmentIDs: []int64{300}, State: datapb.ImportTaskStateV2_Completed,
