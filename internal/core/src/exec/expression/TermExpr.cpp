@@ -19,6 +19,7 @@
 #include <math.h>
 #include <simdjson.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <utility>
@@ -105,14 +106,7 @@ PhyTermFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
         }
         case DataType::VARCHAR:
         case DataType::TEXT: {
-            if (segment_->type() == SegmentType::Growing &&
-                !storage::MmapManager::GetInstance()
-                     .GetMmapConfig()
-                     .growing_enable_mmap) {
-                result = ExecVisitorImpl<std::string>(context);
-            } else {
-                result = ExecVisitorImpl<std::string_view>(context);
-            }
+            result = ExecVisitorImpl<std::string_view>(context);
             break;
         }
         case DataType::JSON: {
@@ -187,20 +181,16 @@ PhyTermFilterExpr::CanSkipSegment() {
         max = i == 0 ? val : std::max(val, max);
         min = i == 0 ? val : std::min(val, min);
     }
-    auto can_skip = [&]() -> bool {
-        bool res = false;
-        for (int i = 0; i < num_data_chunk_; ++i) {
-            if (!skip_view_.CanSkipBinaryRange<T>(i, min, max, true, true)) {
-                return false;
-            } else {
-                res = true;
-            }
-        }
-        return res;
-    };
-
-    // using skip index to help skipping this segment
-    if (segment_->type() == SegmentType::Sealed && can_skip()) {
+    if (segment_->type() != SegmentType::Sealed || !has_data_rows_at_init_) {
+        return false;
+    }
+    auto [column, view] = CaptureDataScanResources();
+    if (column && column->CanSkipAll(
+                      op_ctx_,
+                      BindColumnFilter(FieldSkipMetricsView::BinaryRange<T>(
+                                           min, max, true, true),
+                                       std::move(view),
+                                       false))) {
         cached_bits_.resize(active_count_, false);
         cached_bits_inited_ = true;
         return true;
@@ -267,9 +257,6 @@ PhyTermFilterExpr::ExecVisitorImplTemplateJson(EvalCtx& context) {
     } else {
         if (exec_path_ == ExprExecPath::ScalarIndex && !has_offset_input_) {
             if constexpr (std::is_same_v<ValueType, int64_t>) {
-                if (PinnedJsonIndexIsFlat()) {
-                    return ExecVisitorImplForIndex<int64_t>();
-                }
                 return ExecVisitorImplForIndex<double>();
             } else {
                 return ExecVisitorImplForIndex<ValueType>();
@@ -372,7 +359,7 @@ PhyTermFilterExpr::ExecTermArrayVariableInField(EvalCtx& context) {
                                                     valid_res,
                                                     target_val);
     } else {
-        processed_size = ProcessDataChunks<milvus::ArrayView>(
+        processed_size = ProcessDataByScan<milvus::ArrayView>(
             execute_sub_batch, std::nullptr_t{}, res, valid_res, target_val);
     }
     AssertInfo(processed_size == real_batch_size,
@@ -577,7 +564,7 @@ PhyTermFilterExpr::ExecTermJsonVariableInField(EvalCtx& context) {
                                                             pointer,
                                                             val);
     } else {
-        processed_size = ProcessDataChunks<milvus::Json>(
+        processed_size = ProcessDataByScan<milvus::Json>(
             execute_sub_batch, std::nullptr_t{}, res, valid_res, pointer, val);
     }
     AssertInfo(processed_size == real_batch_size,
@@ -886,7 +873,7 @@ PhyTermFilterExpr::ExecTermJsonFieldInVariable(EvalCtx& context) {
                                                             pointer,
                                                             arg_set_);
     } else {
-        processed_size = ProcessDataChunks<milvus::Json>(execute_sub_batch,
+        processed_size = ProcessDataByScan<milvus::Json>(execute_sub_batch,
                                                          std::nullptr_t{},
                                                          res,
                                                          valid_res,
@@ -964,6 +951,11 @@ PhyTermFilterExpr::ExecVisitorImplForIndex() {
             auto converted_val =
                 GetValueFromProtoWithOverflow<ReaderType>(val, overflowed);
             if (!overflowed) {
+                if constexpr (std::is_floating_point_v<ReaderType>) {
+                    if (std::isnan(converted_val)) {
+                        continue;
+                    }
+                }
                 vals.emplace_back(converted_val);
             }
         }
@@ -1065,6 +1057,11 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
             auto converted_val =
                 GetValueFromProtoWithOverflow<T>(val, overflowed);
             if (!overflowed) {
+                if constexpr (std::is_floating_point_v<T>) {
+                    if (std::isnan(converted_val)) {
+                        continue;
+                    }
+                }
                 vals.emplace_back(converted_val);
             }
         }
@@ -1203,14 +1200,11 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
         processed_cursor += size;
     };
 
-    SkipChunkFn skip_index_func;
+    SkipPredicate skip_index_func;
     if (CanUseSkipFilter(is_nullable_, null_rejecting_) &&
         skip_view_.HasMetrics()) {
         const auto& skip_query = GetSkipIndexQuery<T>();
-        skip_index_func = [&skip_query](const FieldSkipMetricsView& view,
-                                        int64_t chunk_id) {
-            return view.CanSkipInQuery(chunk_id, skip_query);
-        };
+        skip_index_func = FieldSkipMetricsView::InQuery(skip_query);
     }
 
     int64_t processed_size;
@@ -1234,10 +1228,10 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
     } else {
         if (expr_->column_.element_level_) {
             // For element-level filtering without offset input (brute force)
-            processed_size = ProcessDataChunksForElementLevel<T>(
+            processed_size = ProcessElementLevelByScan<T>(
                 execute_sub_batch, skip_index_func, res, valid_res, arg_set_);
         } else {
-            processed_size = ProcessDataChunks<T>(
+            processed_size = ProcessDataByScan<T>(
                 execute_sub_batch, skip_index_func, res, valid_res, arg_set_);
         }
     }
@@ -1294,17 +1288,31 @@ PhyTermFilterExpr::DetermineExecPath() {
         return;
     }
 
+    if (data_type == DataType::JSON && !expr_->vals_.empty() &&
+        std::all_of(
+            expr_->vals_.begin(), expr_->vals_.end(), [](const auto& val) {
+                return val.has_float_val() && std::isnan(val.float_val());
+            })) {
+        exec_path_ = ExprExecPath::RawData;
+        return;
+    }
+
     auto req = MakeIndexRequirement(RequiredReader::Predicate);
     req.value_type = field_type_ == DataType::JSON ? value_type_ : data_type;
     if (data_type == DataType::JSON && !expr_->vals_.empty() &&
         expr_->vals_[0].val_case() ==
             proto::plan::GenericValue::ValCase::kInt64Val) {
-        req.requires_flat_json_index = std::any_of(
-            expr_->vals_.begin(), expr_->vals_.end(), [this](const auto& val) {
-                return !IsInt64SafeForJsonDoubleIndex(val.int64_val());
-            });
+        if (std::any_of(expr_->vals_.begin(),
+                        expr_->vals_.end(),
+                        [this](const auto& val) {
+                            return !IsInt64SafeForJsonDoubleIndex(
+                                val.int64_val());
+                        })) {
+            exec_path_ = ExprExecPath::RawData;
+            return;
+        }
     }
-    SelectAndPinIndex(req);
+    SelectAndCreateIndexReader(req);
 }
 
 void
@@ -1343,7 +1351,7 @@ PhyTermFilterExpr::PrefetchRawData() {
             PrefetchRawData<std::string_view>();
             break;
         default:
-            SegmentExpr::PrefetchRawData(expr_->column_.field_id_);
+            SegmentExpr::PrefetchRawData();
             break;
     }
 }
@@ -1367,7 +1375,10 @@ PhyTermFilterExpr::GetSkipIndexQuery() {
                 // the prefetch executor where an assert surfaces as an opaque
                 // query failure. Accept both encodings, as the
                 // GetValueWithCastNumber this replaced did.
-                values.emplace_back(GetValueWithCastNumber<ValueType>(value));
+                auto converted = GetValueWithCastNumber<ValueType>(value);
+                if (!std::isnan(converted)) {
+                    values.emplace_back(converted);
+                }
             } else {
                 bool overflowed = false;
                 auto converted =
@@ -1400,20 +1411,11 @@ void
 PhyTermFilterExpr::PrefetchRawData() {
     if (!CanUseSkipFilter(is_nullable_, null_rejecting_) ||
         !skip_view_.HasMetrics()) {
-        SegmentExpr::PrefetchRawData(field_id_);
+        SegmentExpr::PrefetchRawData();
         return;
     }
-    const auto& query = GetSkipIndexQuery<T>();
-    std::vector<int64_t> chunks_may_hit;
-    for (size_t i = RawDataPrefetchStartChunk(); i < num_data_chunk_; ++i) {
-        auto skip = skip_view_.CanSkipInQuery(i, query);
-        if (skip) {
-            continue;
-        }
-        chunks_may_hit.push_back(i);
-    }
-
-    segment_->prefetch_chunks(op_ctx_, field_id_, chunks_may_hit);
+    SegmentExpr::PrefetchRawData(
+        FieldSkipMetricsView::InQuery(GetSkipIndexQuery<T>()));
 }
 
 }  //namespace exec

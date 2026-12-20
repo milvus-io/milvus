@@ -9,10 +9,21 @@ locates the local shard by vchannel and returns its real identity in the plan.
 Matching UpRecovering state waits for local recovery; missing or unusable views
 return the existing View errors.
 
+Waiting is local to SN; the Coord-facing `UpRecovering` to `Up` projection is
+unchanged. WAL shutdown stops query acquisition before draining its in-flight
+operations: waiters wake and new acquisitions fail with an on-shutdown error.
+QueryView resources are released only after those operations finish.
+
 Planning first acquires a serving View with the request's exact schema, then
 fixes one MVCC and waits for the runtime's Growing and Transform data visibility.
 It resolves the View's loaded partitions and optimizes against its exact read
 runtime. The lease is renewed just before a successful plan return.
+
+A mirrored plan shares the source's planning context and MVCC. If the target
+alone fails, SN can return the source. If the writer is sealed while building
+the target, a live caller receives a retriable `OnShutdown`. Caller cancellation
+or deadline expiry propagates to the caller. These cancellations discard both
+plans and release both references without renewing either lease on return.
 
 The selected QueryView determines read-schema identity and resource lifetime.
 A later write-schema change does not independently revoke fields in a retained
@@ -37,13 +48,11 @@ serialized sync operator applies successful ACK messages in TimeTick order and
 atomically publishes both frontiers with the complete ACK-prefix position. A pair
 is never assembled from append-time maxima sampled at different stages.
 
-Strong/Session fixes its minimum once from the completed query-relevant writes
-of this VChannel and global publication operations. Later appends do not move
-that attempt's target. Eventually may reuse the current completed snapshot;
-Bounded also requires the prefix to cover the request's GuaranteeTimestamp.
-An adequate snapshot returns without sync. Otherwise ordinary TimeTick sync is
-triggered and the query waits under caller and WAL-owner cancellation. Pure
-Growing writes do not increase TransformMVCC or QueryNode's wait target.
+For ordinary Strong, Bounded, Session and Eventually queries the writer fixes
+its minimum once from completed query-relevant writes of this VChannel and
+global publication operations. Later appends do not move the attempt's target.
+A sufficient published snapshot returns immediately on an idle channel. Pending
+writes trigger TimeTick sync. Writer seal and caller cancellation interrupt waits.
 
 ACK publication can precede the deferred append callback. Callbacks at or below
 the published prefix are ignored; newer callbacks retain only a pending bound.
@@ -51,11 +60,10 @@ Only ordered publication changes channel membership, so delayed Create/Drop
 callbacks cannot register or revive channels. Recovery initializes live channels
 at its complete opening fence before append admission opens.
 
-Customized reads preserve the request's GuaranteeTimestamp as a lower bound
-on the logical snapshot. Planning chooses B as the maximum of that guarantee and
-the currently visible frontiers, then uses the same barrier resolution as an
-explicit BarrierMVCC. This preserves already observed writes without requiring
-both execution frontiers to reach the guarantee.
+For a Customized read, the query client puts the effective nonzero guarantee B
+in `barrier_mvcc`. The writer returns a snapshot at B, including when newer
+writes are already visible. A zero effective timestamp selects the latest
+writer snapshot. Retained execution MVCC and iterator snapshots take precedence.
 
 The manager logically owns (G,T,P): per-channel Growing/Transform frontiers and
 the shared PChannel complete-prefix boundary P (`through`). All three are read
@@ -113,15 +121,19 @@ timestamp cannot occupy shared TimeTick sync work. The inspector certifies
 publication; planning separately waits for the selected runtime to apply the
 required frontiers before executing. This slow path retains the conservative
 (B,B) execution pair after establishing coverage.
-This extraction does not enable the Proxy Iterator path or extend historical
-retention.
+Proxy Iterator uses this scalar barrier for snapshot continuation. Historical
+retention is unchanged.
 
 Internal partial-update CAS reads use the ordinary Strong snapshot. Their
 channel ReadTs is max(GrowingMVCC, TransformMVCC): both frontiers come from one
 complete prefix and there are no later query-visible channel changes inside
 that prefix. No extra certificate or requirement that ReadTs reach BeginTs is
-needed. The write path still checks conflicts and retained-history bounds;
-old reads outside the history window fail instead of bypassing validation.
+needed. The write path still checks conflicts and the actual forgotten-write boundary.
+TTL only reclaims PK records: eviction or a budget omission advances that
+boundary to the discarded write's TimeTick, never to current time minus TTL.
+Reads below the boundary fail; equality is valid because that write is already
+in the snapshot. Thus idle snapshots do not expire solely with wall-clock age.
+WAL lifecycle, term and collection/transaction fences remain enforced.
 The client retains successful shard snapshots even for empty results.
 
 DropCollection removes the channel when its complete prefix is published.
@@ -160,18 +172,29 @@ runs on Proxy. The response carries fragments rather than detailed tokens.
 
 ## Payload ownership and wire compatibility
 
-Phase 1 can omit unchanged serialized plans/placeholders using
-`GetQueryPlanResponse.client_optimize_info.reused_payloads`.
+Phase 1 can omit serialized expression plans and placeholders using
+`PlannedQuery.client_optimize_info.reused_payloads`. Each marker identifies
+the corresponding field in a fixed source. Primary uses the original request.
+The mirror uses the optimized primary. SN compares the mirror first, while
+the primary still contains every payload, then compares the primary with the
+input. A BM25 placeholder rewritten to sparse vectors therefore crosses the
+wire once even when both Views execute it.
+
+Streaming and statistics callers drop the mirror before restoring the
+primary. When racing both plans, Proxy restores the primary first, then
+the mirror from that complete primary before either branch starts. Only explicitly marked,
+nonempty matches are borrowed. Different fields and intentional clearing
+survive the round trip. Hybrid markers follow subrequest order and the
+decoder validates the counts against the source and destination. Request
+messages stay independent. Borrowed byte slices are immutable and are
+copied when preparing each worker request or tuning a second-stage search.
+
 `QueryPlanClientOptimizeInfo` also carries optional `SearchOptimizationInfo` for
 client-side filter-first ANN tuning. Both are response metadata, outside the
 reusable QueryPlan and never forwarded to workers. Payload restoration clears
 only the reuse markers and preserves the search optimization inputs.
-The client restores only explicitly marked fields from its original immutable
-request. Optimized, replaced or deliberately cleared fields remain authoritative.
-Hybrid sub-request count/index checks prevent accidental cross-request reuse.
-Restoration occurs before per-node cloning and dispatch.
 
-The added fields are `GetQueryPlanResponse.client_optimize_info` and
+The added fields are `GetQueryPlanResponse.primary.client_optimize_info` and
 `StreamingFieldAnalyzer.read_schema_version`.
 This master-based extraction also synchronizes the query-facing schema contracts:
 `QueryViewMeta.schema_version`, Search/RetrieveRequest.schema_version,
@@ -182,8 +205,8 @@ Coordinator or QN/native implementations. The BarrierMVCC input and scoped WAL
 barrier implementation are already provided by master. The unused, unimplemented
 RequeryOnView RPC and its messages are removed; retained requery uses QueryOnView.
 DataView fields are preserved.
-Optional fields do not prove that an older peer enforces the new semantics:
-activation and mixed-version acceptance require integration validation.
+GetQueryPlan requires a same-version StreamingNode and Proxy deployment. Both
+peers must understand the primary and mirror envelopes before queries resume.
 
 ## Key packages
 
@@ -200,7 +223,7 @@ A `statistics_request` selects the latest Up View independently of a logical
 SchemaVersion. It reuses the outer `barrier_mvcc` and serving lease, counts
 growing resources before renewing the lease, and returns QN workers in the plan.
 The growing count is returned separately in
-`GetQueryPlanResponse.growing_inline_response.statistics_response`, including
+`GetQueryPlanResponse.primary.growing_inline_response.statistics_response`, including
 an explicit response for zero rows. QueryPlan itself contains no inline result.
 Resolved partition scope is echoed in `statistics_request`. This operation does
 not run query optimizers or use the barrier timestamp to filter historical rows. See [runtime statistics](query_client.md#runtime-row-statistics).
@@ -211,11 +234,18 @@ Successful transaction bodies record whether Transform consumption is required
 before releasing their in-flight slots. Recovery reconstructs the same
 classification. At a complete ACK prefix, an insert-only commit advances only
 GrowingMVCC; a commit containing Delete advances both frontiers. ACK details
-remain available until WAB.Append and QueryMVCC publication finish. Empty
-transactions retain their existing acceptance behavior and conservative dual
-frontier projection.
+remain available until WAB.Append and QueryMVCC publication finish. The production
+integration rejects transactions with no successful bodies after in-flight appends
+finish.
 
 A published RestoreSnapshot, like CreateCollection, initializes both frontiers
 for its channel. Observing its append alone cannot register a query snapshot;
-late append callbacks cannot overwrite newer published progress. The full
-RestoreSnapshot creation workflow remains separate production integration.
+late append callbacks cannot overwrite newer published progress. The
+RestoreSnapshot creation workflow is wired by the production integration.
+
+## Partition statistics and pruning
+
+[Global segment pruning](../query/segment_pruning.md) defines immutable DataView
+statistics references, SN resource readiness and shared ownership, and per-worker
+Plan selections. Scalar and vector clustering pruning run on SN during Phase 1;
+QN applies the recorded selection before acquiring execution handles.

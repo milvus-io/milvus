@@ -24,6 +24,15 @@ extern "C" {
 struct ArrowSchema;
 struct ArrowArray;
 
+// Check the combined estimate for all winning segments before an independent
+// field read is submitted for each segment. Both arrays have num_segments entries.
+CStatus
+CheckRetrieveFieldBudget(CSegmentInterface* segments,
+                         const int64_t* row_counts,
+                         int64_t num_segments,
+                         CRetrievePlan plan,
+                         int64_t max_output_size);
+
 // Read output fields from multiple segments and export one Arrow
 // RecordBatch in the caller-provided row order.
 //

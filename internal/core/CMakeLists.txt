@@ -62,6 +62,10 @@ endif ()
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pipe")
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -pipe")
 
+# Folly's async exception traces walk native frame pointers across coroutine callers.
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-omit-frame-pointer")
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fno-omit-frame-pointer")
+
 # Enable hardware popcnt for all compilation units on x86_64.
 # PopCountHelper in bitset/detail/popcount.h is header-only; without this flag,
 # __builtin_popcountll falls back to __popcountdi2 software emulation.
@@ -119,7 +123,9 @@ set( CMAKE_CXX_STANDARD_REQUIRED on )
 # includes OTel headers; a mismatch causes an ODR violation / ABI break
 # because nostd::shared_ptr has a completely different memory layout (32-byte
 # PlacementBuffer) compared to std::shared_ptr (16 bytes).
-add_compile_definitions( OPENTELEMETRY_STL_VERSION=2017 )
+# Use the same ABI as milvus-common and Knowhere for embedded milvus-storage.
+set( STORAGE_OTEL_STL_VERSION 2017 )
+add_compile_definitions( OPENTELEMETRY_STL_VERSION=${STORAGE_OTEL_STL_VERSION} )
 
 set( MILVUS_SOURCE_DIR      ${PROJECT_SOURCE_DIR} )
 set( MILVUS_BINARY_DIR      ${PROJECT_BINARY_DIR} )
@@ -139,6 +145,11 @@ set( CMAKE_BUILD_RPATH "${CMAKE_BINARY_DIR}/lib" )
 # Conan 2: CMakeToolchain sets CMAKE_PREFIX_PATH via toolchain file
 # CMakeDeps generates <pkg>-config.cmake files for find_package()
 list( APPEND CMAKE_MODULE_PATH ${CMAKE_BINARY_DIR}/conan )
+
+# Conan resolves every native OpenSSL consumer before this configure step.
+if(WITH_SSL AND (NOT WITH_SSL STREQUAL "system" OR NOT EXISTS "${CMAKE_BINARY_DIR}/conan/system-openssl"))
+    message(FATAL_ERROR "Prepare the dependency graph with make WITH_SSL=system")
+endif()
 
 find_package(Protobuf REQUIRED)
 find_package(Boost REQUIRED)
@@ -174,7 +185,6 @@ find_package(unordered_dense REQUIRED)
 find_package(absl REQUIRED)
 find_package(bson-1.0 REQUIRED)
 find_package(simde REQUIRED)
-find_package(milvus-common REQUIRED)
 if (LINUX)
     find_package(OpenBLAS CONFIG REQUIRED)
 endif()
@@ -382,7 +392,9 @@ endif ()
 config_summary()
 
 # **************************** Source files ****************************
-if ( BUILD_UNIT_TEST STREQUAL "ON" AND BUILD_COVERAGE STREQUAL "ON" )
+if (BUILD_SERVER_COVERAGE)
+    include(cmake/ServerCoverage.cmake)
+elseif ( BUILD_UNIT_TEST STREQUAL "ON" AND BUILD_COVERAGE STREQUAL "ON" )
     append_flags( CMAKE_CXX_FLAGS
                   FLAGS
                         "-fprofile-arcs"
@@ -409,6 +421,13 @@ ADD_DEFINITIONS(-DBOOST_GEOMETRY_INDEX_DETAIL_EXPERIMENTAL)
 # otherwise cpp code coverage tool will miss src folder
 using_ccache_if_defined(MILVUS_USE_CCACHE)
 add_subdirectory( thirdparty )
+# Fail at configure time rather than silently no-op'ing if the source-built
+# milvus-common include dir was not set (it is defined by the FetchContent
+# wrapper in thirdparty/milvus-common).
+if(NOT MILVUS_COMMON_INCLUDE_DIR)
+    message(FATAL_ERROR "MILVUS_COMMON_INCLUDE_DIR is unset; thirdparty/milvus-common did not configure")
+endif()
+include_directories(SYSTEM ${MILVUS_COMMON_INCLUDE_DIR})
 # Vendored projects may set global launch rules while they configure. Their
 # targets already retain the compiler launcher configured above.
 clear_global_ccache_launchers()
@@ -419,6 +438,15 @@ if ( BUILD_UNIT_TEST STREQUAL "ON" )
     append_flags( CMAKE_CXX_FLAGS FLAGS "-DELPP_DISABLE_LOGS")
     add_subdirectory(unittest)
     add_subdirectory(benchmark)
+endif ()
+
+# Use the same checks in normal, verifier and coverage builds. These operate
+# on first-party targets only; no additional compiler or sanitizer build runs.
+include(CompileChecks)
+milvus_enable_cpp_compile_checks("${CMAKE_CURRENT_SOURCE_DIR}/src")
+if ( BUILD_UNIT_TEST STREQUAL "ON" )
+    milvus_enable_cpp_compile_checks("${CMAKE_CURRENT_SOURCE_DIR}/unittest")
+    milvus_enable_cpp_compile_checks("${CMAKE_CURRENT_SOURCE_DIR}/benchmark")
 endif ()
 
 add_custom_target( Clean-All COMMAND ${CMAKE_BUILD_TOOL} clean )
@@ -474,11 +502,9 @@ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/rescores/
 )
 
 # cgo consumers need milvus-common headers in the core output include path.
-foreach(MILVUS_COMMON_INCLUDE_DIR IN LISTS milvus-common_INCLUDE_DIRS)
-    install(DIRECTORY ${MILVUS_COMMON_INCLUDE_DIR}/
-            DESTINATION include
-    )
-endforeach()
+install(DIRECTORY ${MILVUS_COMMON_INCLUDE_DIR}/
+        DESTINATION include
+)
 
 # Install monitor
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/monitor/

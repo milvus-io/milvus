@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -38,7 +37,7 @@ func TestOracleConcurrentSealingPreparationAndQueries(t *testing.T) {
 			values := make([]float32, segments)
 			for i := range values {
 				values[i] = 2
-				r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: bm25Insert(t, int64(i+1), 2)})
+				require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: bm25Insert(t, int64(i+1), 2)}))
 			}
 			// A compaction replaces all sealed inputs in the target DataView.
 			compacted := resource(1000, values...)
@@ -51,20 +50,27 @@ func TestOracleConcurrentSealingPreparationAndQueries(t *testing.T) {
 			defer patch.UnPatch()
 			defer r.Close()
 			flush := message.NewManualFlushMessageBuilderV2().WithVChannel("v1").WithHeader(&message.ManualFlushMessageHeader{}).WithBody(&message.ManualFlushMessageBody{}).MustBuildMutable().WithTimeTick(20).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(20))
-			r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: flush})
+			require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: flush}))
 			start := make(chan struct{})
-			results := make(chan error, 2)
+			results := make(chan error, 3)
 			var wg sync.WaitGroup
 			wg.Add(3)
 			go func() {
 				defer wg.Done()
 				<-start
 				for id := int64(1); id <= segments; id++ {
-					r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{SegmentID: id, SealedAtDataVersion: qviews.DataVersion{StreamingVersion: 11}}})
+					if err := r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{SegmentID: id, SealedAtDataVersion: qviews.DataVersion{StreamingVersion: 11}}}); err != nil {
+						results <- err
+						return
+					}
 					if id%16 == 0 {
-						r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: flush})
+						if err := r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: flush}); err != nil {
+							results <- err
+							return
+						}
 					}
 				}
+				results <- nil
 			}()
 			go func() {
 				defer wg.Done()
@@ -92,8 +98,9 @@ func TestOracleConcurrentSealingPreparationAndQueries(t *testing.T) {
 			wg.Wait()
 			require.NoError(t, <-results)
 			require.NoError(t, <-results)
+			require.NoError(t, <-results)
 			require.NoError(t, r.PrepareDataVersion(ctx, qviews.DataVersion{StreamingVersion: 75}))
-			r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: bm25Insert(t, 2000, 4)})
+			require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: bm25Insert(t, 2000, 4)}))
 			batch, err := r.BuildIDFBatch(ctx, []queryresource.IDFRequest{{FieldID: 102}})
 			require.NoError(t, err)
 			require.Equal(t, int64(segments+1), r.currentStats[102].NumRow(), "each growing-to-sealed contribution is counted once")
@@ -107,22 +114,21 @@ func TestOracleConcurrentSealingPreparationAndQueries(t *testing.T) {
 func TestOracleInsertConversionDoesNotBlockQueries(t *testing.T) {
 	r, _ := newTestOracle(t)
 	ctx := context.Background()
-	r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 2)})
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 2)}))
 	started, finish := make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(finish) })
 	defer unblock()
-	var original func(bm25Stats, *schemapb.CollectionSchema, walview.SegmentInsertMessage) error
-	patch := mockey.Mock(collectGrowingInsertStats).Origin(&original).To(func(stats bm25Stats, schema *schemapb.CollectionSchema, insert walview.SegmentInsertMessage) error {
+	var original func(*oracleRuntime, context.Context, bm25Stats, walview.SegmentInsertMessage) error
+	patch := mockey.Mock((*oracleRuntime).collectGrowingInsertStats).Origin(&original).To(func(r *oracleRuntime, ctx context.Context, stats bm25Stats, insert walview.SegmentInsertMessage) error {
 		close(started)
 		<-finish
-		return original(stats, schema, insert)
+		return original(r, ctx, stats, insert)
 	}).Build()
 	defer patch.UnPatch()
-	inserted := make(chan struct{})
+	inserted := make(chan error, 1)
 	msg := bm25Insert(t, 20, 6)
 	go func() {
-		r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: msg})
-		close(inserted)
+		inserted <- r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: msg})
 	}()
 	<-started
 	queried := make(chan struct{})
@@ -142,7 +148,7 @@ func TestOracleInsertConversionDoesNotBlockQueries(t *testing.T) {
 		t.Fatal("insert conversion blocked an IDF query")
 	}
 	unblock()
-	<-inserted
+	require.NoError(t, <-inserted)
 	batch, err := r.BuildIDFBatch(ctx, []queryresource.IDFRequest{{FieldID: 102}})
 	require.NoError(t, err)
 	require.Equal(t, float64(4), batch[0].Avgdl)

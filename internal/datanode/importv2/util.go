@@ -19,8 +19,8 @@ package importv2
 import (
 	"context"
 	"fmt"
-	"math/rand"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -41,6 +41,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -52,58 +53,27 @@ func WrapTaskNotFoundError(taskID int64) error {
 	return merr.WrapErrImportSysFailedMsg("cannot find import task with id %d", taskID)
 }
 
-func NewSyncTask(ctx context.Context,
-	allocator allocator.Interface,
+func NewSyncTask(allocator allocator.Interface,
 	metaCaches map[string]metacache.MetaCache,
-	ts uint64,
-	segmentID, partitionID, collectionID int64, vchannel string,
-	insertData *storage.InsertData,
-	deleteData *storage.DeleteData,
-	bm25Stats map[int64]*storage.BM25Stats,
-	storageVersion int64,
-	useLoonFFI bool,
+	segment *datapb.ImportRequestSegment, collectionID int64, syncPack *syncmgr.SyncPack,
 	storageConfig *indexpb.StorageConfig,
-) (syncmgr.Task, error) {
+	importTarget *indexcgopb.StoragePluginContext,
+) (*syncmgr.SyncTask, error) {
+	segmentID, vchannel := segment.GetSegmentID(), segment.GetVchannel()
 	metaCache := metaCaches[vchannel]
+	if metaCache == nil {
+		return nil, merr.WrapErrServiceInternalMsg("missing import channel %s", vchannel)
+	}
 	if _, ok := metaCache.GetSegmentByID(segmentID); !ok {
-		segment := &datapb.SegmentInfo{
-			ID:             segmentID,
-			State:          commonpb.SegmentState_Importing,
-			CollectionID:   collectionID,
-			PartitionID:    partitionID,
-			InsertChannel:  vchannel,
-			StorageVersion: storageVersion,
-		}
-		// init first manifest path
-		if useLoonFFI {
-			basePath := storage.SegmentManifestBasePath(storageConfig.GetRootPath(), collectionID, partitionID, segmentID)
-			// ManifestEarliest for first write
-			segment.ManifestPath = packed.MarshalManifestPath(basePath, packed.ManifestEarliest)
-		}
-		metaCache.AddSegment(segment, func(info *datapb.SegmentInfo) pkoracle.PkStat {
-			bfs := pkoracle.NewBloomFilterSet()
-			return bfs
-		}, metacache.NewBM25StatsFactory)
+		return nil, merr.WrapErrSegmentNotFound(segmentID, "import failed")
 	}
 
-	segmentLevel := datapb.SegmentLevel_L1
-	if insertData == nil && deleteData != nil {
-		segmentLevel = datapb.SegmentLevel_L0
-	}
-
-	syncPack := &syncmgr.SyncPack{}
-	syncPack.WithInsertData([]*storage.InsertData{insertData}).
-		WithDeleteData(deleteData).
+	syncPack.WithPluginContext(importTarget).
 		WithCollectionID(collectionID).
-		WithPartitionID(partitionID).
+		WithPartitionID(segment.GetPartitionID()).
 		WithChannelName(vchannel).
 		WithSegmentID(segmentID).
-		WithLevel(segmentLevel).
-		WithDataSource(metrics.BulkinsertDataSourceLabel).
-		WithBatchRows(int64(insertData.GetRowNum()))
-	if bm25Stats != nil {
-		syncPack.WithBM25Stats(bm25Stats)
-	}
+		WithDataSource(metrics.BulkinsertDataSourceLabel)
 
 	task := syncmgr.NewSyncTask().
 		WithAllocator(allocator).
@@ -167,18 +137,56 @@ func NewImportSegmentInfo(syncTask syncmgr.Task, metaCaches map[string]metacache
 	}, nil
 }
 
-func PickSegment(segments []*datapb.ImportRequestSegment, vchannel string, partitionID int64) (int64, error) {
-	candidates := lo.Filter(segments, func(info *datapb.ImportRequestSegment, _ int) bool {
-		return info.GetVchannel() == vchannel && info.GetPartitionID() == partitionID
-	})
+// SegmentPicker chooses the target segment for every piece of data an import
+// task syncs. Within one (vchannel, partition) it always picks the segment that
+// has been assigned the least data so far, so the preallocated segments fill up
+// evenly: their assigned sizes never differ by more than the largest single
+// piece, and every segment receives data once the number of pieces reaches the
+// number of segments.
+//
+// The assigned size is only meaningful for comparing segments against each
+// other. It is not the metric DataCoord sizes segments with, so it must not be
+// compared against the segment max size.
+//
+// A picker lives as long as its task and is shared by the task's clones. Files
+// of one task are imported concurrently, so it is safe for concurrent use.
+type SegmentPicker struct {
+	mu       sync.Mutex
+	assigned map[int64]int64 // segmentID -> size assigned so far
+}
 
-	if len(candidates) == 0 {
+func NewSegmentPicker() *SegmentPicker {
+	return &SegmentPicker{assigned: make(map[int64]int64)}
+}
+
+// PickSegment returns the least loaded candidate segment of the given vchannel
+// and partition, and charges size to it. Ties go to the smallest segment ID.
+// The size is charged at pick time rather than after the data is written,
+// otherwise concurrent callers would all see the same segment as the least
+// loaded one.
+func (p *SegmentPicker) PickSegment(segments []*datapb.ImportRequestSegment, vchannel string, partitionID int64, size int64) (int64, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	picked, found := int64(0), false
+	for _, info := range segments {
+		if info.GetVchannel() != vchannel || info.GetPartitionID() != partitionID {
+			continue
+		}
+		id := info.GetSegmentID()
+		if !found || p.assigned[id] < p.assigned[picked] ||
+			(p.assigned[id] == p.assigned[picked] && id < picked) {
+			picked, found = id, true
+		}
+	}
+	if !found {
 		return 0, merr.WrapErrServiceInternalMsg("no candidate segments found for channel %s and partition %d",
 			vchannel, partitionID)
 	}
-
-	r := rand.New(rand.NewSource(time.Now().UnixNano()))
-	return candidates[r.Intn(len(candidates))].GetSegmentID(), nil
+	// Charge at least 1 so that zero-sized pieces still rotate across the
+	// segments instead of all landing on the smallest segment ID.
+	p.assigned[picked] += max(size, 1)
+	return picked, nil
 }
 
 func CheckRowsEqual(schema *schemapb.CollectionSchema, data *storage.InsertData) error {
@@ -503,7 +511,7 @@ func AppendNullableDefaultFieldsData(schema *schemapb.CollectionSchema, data *st
 
 		// if the FieldData is not found, or it is nil, add a new column and fill with null or default
 		dataType := field.GetDataType()
-		fieldData, err := storage.NewFieldData(dataType, field, rowNum)
+		fieldData, err := storage.NewFieldDataBuilder(dataType, field).WithCapacity(rowNum).Build()
 		if err != nil {
 			return err
 		}
@@ -647,7 +655,7 @@ func FillDynamicData(schema *schemapb.CollectionSchema, data *storage.InsertData
 	}
 
 	// if the FieldData is not found, or it is nil, add a new column and fill with empty json
-	fieldData, err := storage.NewFieldData(dynamicField.GetDataType(), dynamicField, rowNum)
+	fieldData, err := storage.NewFieldDataBuilder(dynamicField.GetDataType(), dynamicField).WithCapacity(rowNum).Build()
 	if err != nil {
 		return err
 	}
@@ -712,7 +720,8 @@ func GetInsertDataRowCount(data *storage.InsertData, schema *schemapb.Collection
 			continue
 		}
 
-		// each collection must contains at least one vector field, there must be one field that row number is not 0
+		// any field that carries rows decides the row count; readers reject a
+		// file that provides no field of the collection, so at least one does
 		if fd.RowNum() != 0 {
 			return fd.RowNum(), fieldID
 		}
@@ -746,9 +755,10 @@ func UnsetAutoID(schema *schemapb.CollectionSchema) {
 	}
 }
 
-func NewMetaCache(req *datapb.ImportRequest) map[string]metacache.MetaCache {
+func NewMetaCache(req *datapb.ImportRequest, storageVersion int64, useLoonFFI bool) map[string]metacache.MetaCache {
 	metaCaches := make(map[string]metacache.MetaCache)
 	schema := typeutil.AppendSystemFields(req.GetSchema())
+	newPKStats := func(*datapb.SegmentInfo) pkoracle.PkStat { return pkoracle.NewBloomFilterSet() }
 	for _, channel := range req.GetVchannels() {
 		info := &datapb.ChannelWatchInfo{
 			Vchan: &datapb.VchannelInfo{
@@ -757,10 +767,27 @@ func NewMetaCache(req *datapb.ImportRequest) map[string]metacache.MetaCache {
 			},
 			Schema: schema,
 		}
-		metaCache := metacache.NewMetaCache(info, func(segment *datapb.SegmentInfo) pkoracle.PkStat {
-			return pkoracle.NewBloomFilterSet()
-		}, metacache.NoneBm25StatsFactory)
-		metaCaches[channel] = metaCache
+		metaCaches[channel] = metacache.NewMetaCache(info, newPKStats, metacache.NoneBm25StatsFactory)
+	}
+	// Files may share an output segment. Publish its initial state once, before any file can sync.
+	for _, output := range req.GetRequestSegments() {
+		cache := metaCaches[output.GetVchannel()]
+		if cache == nil {
+			continue
+		}
+		segment := &datapb.SegmentInfo{
+			ID:             output.GetSegmentID(),
+			State:          commonpb.SegmentState_Importing,
+			CollectionID:   req.GetCollectionID(),
+			PartitionID:    output.GetPartitionID(),
+			InsertChannel:  output.GetVchannel(),
+			StorageVersion: storageVersion,
+		}
+		if useLoonFFI {
+			basePath := storage.SegmentManifestBasePath(req.GetStorageConfig().GetRootPath(), segment.CollectionID, segment.PartitionID, segment.ID)
+			segment.ManifestPath = packed.MarshalManifestPath(basePath, packed.ManifestEarliest)
+		}
+		cache.AddSegment(segment, newPKStats, metacache.NewBM25StatsFactory)
 	}
 	return metaCaches
 }

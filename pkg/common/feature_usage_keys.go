@@ -39,7 +39,7 @@ var officialFeatureKeys = func() map[string]struct{} {
 		EnableAnalyzerKey, AnalyzerParamKey,
 
 		// collection properties
-		CollectionTTLConfigKey, CollectionTTLFieldKey, CollectionAutoCompactionKey, CollectionDescription,
+		CollectionTTLConfigKey, CollectionTTLFieldKey, CollectionAutoReleaseTTIKey, CollectionAutoCompactionKey, CollectionDescription,
 		CollectionOnTruncatingKey, CollectionAllowInsertNonBM25FunctionOutputs,
 		CollectionInsertRateMaxKey, CollectionInsertRateMinKey,
 		CollectionDeleteRateMaxKey, CollectionDeleteRateMinKey,
@@ -63,8 +63,8 @@ var officialFeatureKeys = func() map[string]struct{} {
 		// common properties
 		MmapEnabledKey, LocalFormatKey, LoadPriorityKey, PartitionKeyIsolationKey,
 		FieldSkipLoadKey, IndexOffsetCacheEnabledKey,
-		IndexNonEncoding, EnableDynamicSchemaKey, NamespaceShardingEnabledKey,
-		NamespaceModeKey, CollectionExternalSource, CollectionExternalSpec,
+		IndexNonEncoding, EnableDynamicSchemaKey,
+		CollectionExternalSource, CollectionExternalSpec,
 		TimezoneKey, AllowInsertAutoIDKey, DisableFuncRuntimeCheck, MaxFieldIDKey,
 		QueryModeKey,
 		WarmupKey, WarmupScalarFieldKey, WarmupScalarIndexKey,

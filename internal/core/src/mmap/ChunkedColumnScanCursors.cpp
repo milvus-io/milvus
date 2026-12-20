@@ -15,13 +15,15 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
 
 #include "mmap/ChunkedColumnFilter.h"
-#include "mmap/ChunkedColumnInterface.h"
+#include "mmap/ChunkedColumn.h"
+#include "monitor/QueryMetrics.h"
 
 namespace milvus {
 namespace detail {
@@ -103,14 +105,14 @@ struct VectorArrayOwner {
     VectorArrayViews views;
 };
 
-class RawScanCursor final : public ChunkedColumnInterface::ScanCursor {
+class RawScanCursor final : public ColumnInterface::ScanCursor {
  public:
-    RawScanCursor(const ChunkedColumnInterface* column,
-                  const ColumnPlanner* planner,
+    RawScanCursor(const RawColumnBase* column,
+                  const RawColumnPlanner* planner,
                   milvus::OpContext* op_ctx,
                   int64_t start_offset,
-                  ChunkedColumnInterface::TargetType target_type,
-                  ChunkedColumnInterface::ScanPinPolicy pin_policy,
+                  ColumnInterface::TargetType target_type,
+                  ColumnInterface::ScanPinPolicy pin_policy,
                   bool prefetch,
                   ColumnFilterPtr filter)
         : column_(column),
@@ -127,7 +129,9 @@ class RawScanCursor final : public ChunkedColumnInterface::ScanCursor {
                    start_offset,
                    planner_->NumRows());
         SetPhysicalPosition(start_offset);
-        if (prefetch) {
+        if (pin_policy_ == ColumnInterface::ScanPinPolicy::AllCells) {
+            all_cell_pins_ = column_->GetAllChunks(op_ctx_);
+        } else if (prefetch) {
             if (filter_ != nullptr &&
                 filter_->Source() ==
                     ColumnFilter::MetricsSource::PreloadedStatistics) {
@@ -163,8 +167,8 @@ class RawScanCursor final : public ChunkedColumnInterface::ScanCursor {
 
     bool
     Next(int64_t length,
-         ChunkedColumnInterface::ScanReadMode read_mode,
-         ChunkedColumnInterface::ScanBatch* out) override {
+         ColumnInterface::ScanReadMode read_mode,
+         ColumnInterface::ScanBatch* out) override {
         AssertInfo(out != nullptr, "raw scan output batch is null");
         ResetOutput(out);
         AssertInfo(
@@ -174,10 +178,9 @@ class RawScanCursor final : public ChunkedColumnInterface::ScanCursor {
             return false;
         }
         length = std::min(length, planner_->NumRows() - scan_pos_);
-        AssertInfo(
-            read_mode != ChunkedColumnInterface::ScanReadMode::ValidityOnly ||
-                column_->IsNullable(),
-            "validity-only scan requested for non-nullable column");
+        AssertInfo(read_mode != ColumnInterface::ScanReadMode::ValidityOnly ||
+                       column_->IsNullable(),
+                   "validity-only scan requested for non-nullable column");
 
         const auto chunk_id = current_chunk_id_;
         const auto chunk_rows = planner_->CellRows(chunk_id);
@@ -191,7 +194,7 @@ class RawScanCursor final : public ChunkedColumnInterface::ScanCursor {
         out->row_id_start = scan_pos_;
         out->size = size;
 
-        if (read_mode == ChunkedColumnInterface::ScanReadMode::ValidityOnly) {
+        if (read_mode == ColumnInterface::ScanReadMode::ValidityOnly) {
             auto input = PinChunk(chunk_id);
             auto* chunk = input->GetChunk(chunk_id);
             FillValidityOnly(input, chunk, out);
@@ -243,8 +246,8 @@ class RawScanCursor final : public ChunkedColumnInterface::ScanCursor {
 
  private:
     static void
-    ResetOutput(ChunkedColumnInterface::ScanBatch* out) {
-        out->values = ChunkedColumnInterface::ValueView{};
+    ResetOutput(ColumnInterface::ScanBatch* out) {
+        out->values = ColumnInterface::ValueView{};
         out->validity = {};
         out->row_ids.clear();
         out->owner.reset();
@@ -268,17 +271,19 @@ class RawScanCursor final : public ChunkedColumnInterface::ScanCursor {
 
     std::shared_ptr<PinnedScanInput>
     PinChunk(int64_t chunk_id) {
-        if (pin_policy_ == ChunkedColumnInterface::ScanPinPolicy::CursorOwned) {
+        if (pin_policy_ != ColumnInterface::ScanPinPolicy::ResultOwned) {
             if (cursor_input_ != nullptr) {
                 if (cursor_chunk_id_ == chunk_id) {
                     return cursor_input_;
                 }
-                // Release the previous Cell before pinning the next one. This
-                // keeps CursorOwned at one physical Cell pin throughout Scan.
+                // Release ordinary per-Cell pins before acquiring the next.
+                // AllCells keeps its complete pin set until destruction.
                 ReleaseCursorInput();
             }
             cursor_input_ = std::make_shared<PinnedScanInput>(
-                chunk_id, column_->GetChunk(op_ctx_, chunk_id));
+                chunk_id,
+                all_cell_pins_.empty() ? column_->GetChunk(op_ctx_, chunk_id)
+                                       : all_cell_pins_[chunk_id]);
             cursor_chunk_id_ = chunk_id;
             return cursor_input_;
         }
@@ -288,7 +293,7 @@ class RawScanCursor final : public ChunkedColumnInterface::ScanCursor {
 
     std::shared_ptr<PinnedScanInput>
     BatchPin(const std::shared_ptr<PinnedScanInput>& input) const {
-        return pin_policy_ == ChunkedColumnInterface::ScanPinPolicy::ResultOwned
+        return pin_policy_ == ColumnInterface::ScanPinPolicy::ResultOwned
                    ? input
                    : nullptr;
     }
@@ -338,7 +343,7 @@ class RawScanCursor final : public ChunkedColumnInterface::ScanCursor {
     void
     FillValidityOnly(const std::shared_ptr<PinnedScanInput>& input,
                      Chunk* chunk,
-                     ChunkedColumnInterface::ScanBatch* out) const {
+                     ColumnInterface::ScanBatch* out) const {
         out->validity = chunk->Validity(current_chunk_offset_);
         out->owner = BatchPin(input);
     }
@@ -346,7 +351,7 @@ class RawScanCursor final : public ChunkedColumnInterface::ScanCursor {
     void
     FillFixedWidth(const std::shared_ptr<PinnedScanInput>& input,
                    Chunk* chunk,
-                   ChunkedColumnInterface::ScanBatch* out) const {
+                   ColumnInterface::ScanBatch* out) const {
         auto* fixed_chunk = dynamic_cast<FixedWidthChunk*>(chunk);
         AssertInfo(fixed_chunk != nullptr,
                    "scan chunk {} is not fixed-width",
@@ -368,10 +373,10 @@ class RawScanCursor final : public ChunkedColumnInterface::ScanCursor {
     void
     FillView(const std::shared_ptr<PinnedScanInput>& input,
              Chunk* chunk,
-             ChunkedColumnInterface::ScanBatch* out) const {
+             ColumnInterface::ScanBatch* out) const {
         const auto range = std::make_pair(current_chunk_offset_, out->size);
         switch (target_type_) {
-            case ChunkedColumnInterface::TargetType::StringView: {
+            case ColumnInterface::TargetType::StringView: {
                 auto* string_chunk = dynamic_cast<StringChunk*>(chunk);
                 AssertInfo(string_chunk != nullptr,
                            "scan chunk {} is not string-like",
@@ -386,7 +391,7 @@ class RawScanCursor final : public ChunkedColumnInterface::ScanCursor {
                 out->owner = std::move(owner);
                 return;
             }
-            case ChunkedColumnInterface::TargetType::Json: {
+            case ColumnInterface::TargetType::Json: {
                 auto* string_chunk = dynamic_cast<StringChunk*>(chunk);
                 AssertInfo(string_chunk != nullptr,
                            "scan chunk {} is not JSON",
@@ -401,7 +406,7 @@ class RawScanCursor final : public ChunkedColumnInterface::ScanCursor {
                 out->owner = std::move(owner);
                 return;
             }
-            case ChunkedColumnInterface::TargetType::ArrayView: {
+            case ColumnInterface::TargetType::ArrayView: {
                 auto* array_chunk = dynamic_cast<ArrayChunk*>(chunk);
                 AssertInfo(array_chunk != nullptr,
                            "scan chunk {} is not an array",
@@ -416,7 +421,7 @@ class RawScanCursor final : public ChunkedColumnInterface::ScanCursor {
                 out->owner = std::move(owner);
                 return;
             }
-            case ChunkedColumnInterface::TargetType::ArrayValueView: {
+            case ColumnInterface::TargetType::ArrayValueView: {
                 auto* array_chunk = dynamic_cast<ColumnarArrayChunk*>(chunk);
                 AssertInfo(array_chunk != nullptr,
                            "scan chunk {} is not a recursive array",
@@ -431,7 +436,7 @@ class RawScanCursor final : public ChunkedColumnInterface::ScanCursor {
                 out->owner = std::move(owner);
                 return;
             }
-            case ChunkedColumnInterface::TargetType::VectorArrayView: {
+            case ColumnInterface::TargetType::VectorArrayView: {
                 auto* array_chunk = dynamic_cast<VectorArrayChunk*>(chunk);
                 AssertInfo(array_chunk != nullptr,
                            "scan chunk {} is not a vector array",
@@ -455,7 +460,7 @@ class RawScanCursor final : public ChunkedColumnInterface::ScanCursor {
 
     void
     FillViewValidity(ValidityView validity,
-                     ChunkedColumnInterface::ScanBatch* out) const {
+                     ColumnInterface::ScanBatch* out) const {
         if (column_->IsNullable()) {
             out->validity = validity;
         }
@@ -499,15 +504,16 @@ class RawScanCursor final : public ChunkedColumnInterface::ScanCursor {
         return filter_cell_skipped_;
     }
 
-    const ChunkedColumnInterface* column_;
-    const ColumnPlanner* planner_{nullptr};
+    const RawColumnBase* column_;
+    const RawColumnPlanner* planner_{nullptr};
     milvus::OpContext* op_ctx_;
-    ChunkedColumnInterface::TargetType target_type_;
-    ChunkedColumnInterface::ScanPinPolicy pin_policy_;
+    ColumnInterface::TargetType target_type_;
+    ColumnInterface::ScanPinPolicy pin_policy_;
     ColumnFilterPtr filter_;
     int64_t scan_pos_{0};
     int64_t current_chunk_id_{0};
     int64_t current_chunk_offset_{0};
+    std::vector<PinWrapper<Chunk*>> all_cell_pins_;
     std::shared_ptr<PinnedScanInput> cursor_input_;
     int64_t cursor_chunk_id_{-1};
     int64_t filter_cell_id_{-1};
@@ -515,54 +521,175 @@ class RawScanCursor final : public ChunkedColumnInterface::ScanCursor {
     std::vector<int8_t> prefetched_skip_decisions_;
 };
 
-inline ChunkedColumnInterface::ScanResult
-OpenDataScan(const ChunkedColumnInterface* column,
-             const ColumnPlanner* planner,
-             milvus::OpContext* op_ctx,
-             int64_t start_offset,
-             DataType data_type,
-             ChunkedColumnInterface::TargetType target_type,
-             ChunkedColumnInterface::ScanPinPolicy pin_policy,
-             bool prefetch,
-             ColumnFilterPtr filter) {
-    AssertInfo(target_type == ChunkedColumnInterface::TargetType::None ||
-                   CanReadAsTargetType(data_type, target_type),
-               "data scan target {} does not match column type {}",
-               static_cast<int>(target_type),
-               data_type);
-    return std::make_unique<RawScanCursor>(column,
-                                           planner,
-                                           op_ctx,
-                                           start_offset,
-                                           target_type,
-                                           pin_policy,
-                                           prefetch,
-                                           std::move(filter));
-}
-
 }  // namespace detail
 
-ChunkedColumnInterface::ScanResult
-ChunkedColumnInterface::Scan(milvus::OpContext* op_ctx,
-                             const ScanOptions& options) const {
+bool
+ChunkStorage::CanSkipAll(OpContext* ctx,
+                         const detail::ColumnFilterPtr& filter) const {
+    if (!filter ||
+        filter->Source() !=
+            detail::ColumnFilter::MetricsSource::PreloadedStatistics) {
+        return false;
+    }
+    Prepare(ctx);
+    const auto count = num_chunks();
+    for (int64_t id = 0; id < count; ++id) {
+        if (!filter->CanSkipPhysicalCell(id)) {
+            return false;
+        }
+    }
+    return count != 0;
+}
+
+void
+RawColumnBase::PrefetchFrom(OpContext* ctx,
+                            int64_t start,
+                            const detail::ColumnFilterPtr& filter) const {
+    AssertInfo(start >= 0, "negative prefetch row {}", start);
+    // Keep the existing full-field prepare/load timings out of partial warmups.
+    std::optional<milvus::monitor::QueryStageTimer> timer;
+    if (start == 0 && !filter) {
+        timer.emplace(milvus::monitor::QueryStage::FieldPrefetchPrepare);
+    }
+    Prepare(ctx);
+    const auto& bounds = GetNumRowsUntilChunk();
+    if (bounds.size() < 2 || start >= bounds.back()) {
+        return;
+    }
+    // A partially indexed column may start after row zero. Search cell ends,
+    // not row locations, so a start before the stored suffix is valid.
+    const auto first =
+        start <= bounds.front()
+            ? 0
+            : std::upper_bound(bounds.begin() + 1, bounds.end(), start) -
+                  (bounds.begin() + 1);
+    const auto end = static_cast<int64_t>(bounds.size() - 1);
+    const bool prune =
+        filter &&
+        filter->Source() ==
+            detail::ColumnFilter::MetricsSource::PreloadedStatistics &&
+        (!IsNullable() || !filter->SkippedValidityRequired());
+    std::vector<int64_t> ids;
+    ids.reserve(end - first);
+    for (auto id = first; id < end; ++id) {
+        if (bounds[id] != bounds[id + 1] &&
+            (!prune || !filter->CanSkipPhysicalCell(id))) {
+            ids.push_back(id);
+        }
+    }
+    if (!ids.empty()) {
+        if (timer) {
+            timer.emplace(milvus::monitor::QueryStage::FieldPrefetchLoad);
+        }
+        PrefetchChunks(ctx, ids);
+    }
+}
+
+void
+RawColumnBase::ReadArrayLengths(OpContext* ctx,
+                                const ArrayLengthRows& rows,
+                                const ArrayLengthConsumer& consume) const {
+    AssertInfo(GetDefaultScanDataType() == DataType::ARRAY,
+               "expected ARRAY column");
+    Prepare(ctx);
+    const auto total = static_cast<int64_t>(NumRows());
+    const auto* range = std::get_if<RowRange>(&rows);
+    const auto* offsets = std::get_if<OffsetView>(&rows);
+    const auto count = range ? range->count : offsets->size;
+    AssertInfo(
+        count >= 0 && (range ? range->start >= 0 && range->start <= total &&
+                                   count <= total - range->start
+                             : count == 0 || offsets->data != nullptr),
+        "invalid ARRAY length input");
+
+    // The scratch bounds callback overhead without shortening the source pin:
+    // a sequential scan or consecutive offsets in one Cell still pin only once.
+    std::array<int64_t, 1024> lengths;
+    size_t used = 0;
+    for (int64_t i = 0; i < count;) {
+        const int64_t row = range ? range->start + i : offsets->AtUnchecked(i);
+        if (row < 0 || row >= total) {
+            ThrowInfo(ErrorCode::OutOfRange,
+                      "ARRAY row {} outside [0,{})",
+                      row,
+                      total);
+        }
+        const auto [cell, local] = GetChunkIDByOffset(row);
+        auto pin = GetChunk(ctx, cell);
+        const auto base = row - static_cast<int64_t>(local);
+        const auto end = base + pin.get()->RowNums();
+        AssertInfo(row < end && end <= total,
+                   "invalid Raw ARRAY cell boundary");
+        const auto validity = pin.get()->Validity();
+        auto visit = [&](auto length_at) {
+            if (range) {
+                const auto stop = i + std::min(count - i, end - row);
+                for (int64_t at = local; i < stop;) {
+                    const auto n = std::min<int64_t>(lengths.size(), stop - i);
+                    for (int64_t j = 0; j < n; ++j) {
+                        lengths[j] = !validity || validity[at + j]
+                                         ? int64_t(length_at(at + j))
+                                         : -1;
+                    }
+                    consume({lengths.data(), static_cast<size_t>(n)});
+                    at += n;
+                    i += n;
+                }
+                return;
+            }
+            int64_t next = row;
+            do {
+                const auto at = next - base;
+                lengths[used++] =
+                    !validity || validity[at] ? int64_t(length_at(at)) : -1;
+                if (used == lengths.size()) {
+                    consume(lengths);
+                    used = 0;
+                }
+                if (++i == count)
+                    break;
+                next = offsets->AtUnchecked(i);
+            } while (next >= base && next < end);
+        };
+        if (const auto* legacy = dynamic_cast<const ArrayChunk*>(pin.get())) {
+            visit([&](int64_t at) { return legacy->LengthAt(at); });
+        } else {
+            const auto* native =
+                dynamic_cast<const ColumnarArrayChunk*>(pin.get());
+            AssertInfo(native, "expected Raw ARRAY representation");
+            const auto& starts = native->offsets();
+            visit([&](int64_t at) { return starts[at + 1] - starts[at]; });
+        }
+    }
+    if (used)
+        consume({lengths.data(), used});
+}
+
+RawColumnBase::ScanResult
+RawColumnBase::Scan(milvus::OpContext* op_ctx,
+                    const ScanOptions& options) const {
     ValidateArrayViewTarget(options.target_type);
     if (options.output != ScanOutput::Data ||
         options.predicate != ScanPredicate::None) {
         return nullptr;
     }
-    auto data_type = GetDefaultScanDataType();
+    const auto data_type = GetDefaultScanDataType();
     if (!data_type.has_value()) {
         return nullptr;
     }
-    return detail::OpenDataScan(this,
-                                &Planner(),
-                                op_ctx,
-                                options.start_offset,
-                                *data_type,
-                                options.target_type,
-                                options.pin_policy,
-                                options.prefetch,
-                                options.filter);
+    AssertInfo(options.target_type == TargetType::None ||
+                   CanReadAsTargetType(*data_type, options.target_type),
+               "data scan target {} does not match column type {}",
+               static_cast<int>(options.target_type),
+               *data_type);
+    return std::make_unique<detail::RawScanCursor>(this,
+                                                   &Planner(),
+                                                   op_ctx,
+                                                   options.start_offset,
+                                                   options.target_type,
+                                                   options.pin_policy,
+                                                   options.prefetch,
+                                                   options.filter);
 }
 
 }  // namespace milvus

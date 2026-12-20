@@ -4,7 +4,6 @@ import io
 import json
 import os
 import random
-import re
 import tempfile
 import time
 
@@ -53,13 +52,13 @@ from common.external_table_common import (
     gen_parquet_bytes_with_codec,
     gen_timestamptz_parquet_bytes,
     gen_vector_variant_parquet_bytes,
-    get_minio_config,
-    new_minio_client,
     upload_basic_data,
     upload_parquet,
     write_basic_format_dataset,
     write_vortex_table,
 )
+from common.external_table_fixtures import external_prefix as external_prefix
+from common.external_table_fixtures import minio_env as minio_env
 from pymilvus import AnnSearchRequest, DataType, Function, FunctionType, RRFRanker
 from pymilvus.grpc_gen import schema_pb2
 from tenacity import Retrying, retry_if_result, stop_after_delay, wait_fixed
@@ -375,35 +374,6 @@ def _assert_external_failure_reason(reason, reason_terms, context):
         assert any(term.lower() in lowered for term in reason_terms), (
             f"{context} reason {reason!r} did not contain any of {reason_terms}"
         )
-
-
-# ============================================================
-# Fixtures
-# ============================================================
-
-
-@pytest.fixture(scope="module")
-def minio_env(request):
-    """Shared MinIO client + config for the module."""
-    cfg = get_minio_config(
-        minio_host=request.config.getoption("--minio_host"),
-        minio_bucket=request.config.getoption("--minio_bucket"),
-    )
-    mc = new_minio_client(cfg)
-    assert mc.bucket_exists(cfg["bucket"]), f"MinIO bucket {cfg['bucket']} not accessible at {cfg['address']}"
-    return mc, cfg
-
-
-@pytest.fixture(scope="function")
-def external_prefix(minio_env, request):
-    """Per-test MinIO prefix bundled with the resolved external_source URL."""
-    mc, cfg = minio_env
-    # Sanitize node.name aggressively — parametrize IDs can contain chars MinIO or
-    # Milvus's S3 URI parser rejects. Keep only [A-Za-z0-9_-].
-    safe = re.sub(r"[^A-Za-z0-9_-]", "_", request.node.name)
-    key = f"external-e2e-core/{safe}-{int(time.time() * 1000)}-{random.randint(1000, 9999)}"
-    yield {"key": key, "url": build_external_source(cfg, key)}
-    cleanup_minio_prefix(mc, cfg["bucket"], f"{key}/")
 
 
 class ExternalTableTestBase(TestMilvusClientV2Base):
@@ -1880,6 +1850,175 @@ class TestMilvusClientExternalTableNullableScenarios(ExternalTableTestBase):
             limit=nb,
         )[0]
         assert len(null_rows) == nb, f"is-null filter only matched {len(null_rows)}/{nb}"
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize(
+        "include_opt_emb",
+        [
+            pytest.param(True, id="with_nullable_vector_child"),
+            pytest.param(False, id="omit_nullable_vector_child"),
+        ],
+    )
+    def test_milvus_client_external_table_parquet_struct_nullable_fixed_size_list_vector(
+        self, include_opt_emb, minio_env, external_prefix
+    ):
+        """
+        target: test Parquet external table refresh and readback when List<Struct> has a nullable FixedSizeList vector child
+        method: write a Parquet file containing List<Struct<label, emb, opt_emb>> where opt_emb is a nullable
+                FixedSizeList[16] with None entries; map either all struct children or omit opt_emb; refresh,
+                submit index creation requests, load, query, and run element-level vector search on opt_emb when mapped
+        expected: refresh completes cleanly in both schema modes, exact struct keys and null/non-null opt_emb entries
+                  round-trip accurately, and COSINE search on items[opt_emb] returns only the 4 non-null elements
+                  with expected scores
+        """
+        minio_client, cfg = minio_env
+        client = self._client()
+        coll = cf.gen_collection_name_by_testcase_name()
+        ext_url, ext_key = external_prefix["url"], external_prefix["key"]
+
+        dim = 16
+        basis = np.eye(dim, dtype=np.float32)
+        vec_0 = basis[0].tolist()
+        vec_1 = basis[1].tolist()
+        vec_2 = basis[2].tolist()
+        vec_3 = basis[3].tolist()
+        vec_4 = basis[4].tolist()
+
+        expected_items = {
+            0: [
+                {"label": "e0", "emb": vec_0, "opt_emb": vec_0},
+                {"label": "e1", "emb": vec_1, "opt_emb": vec_1},
+                {"label": None, "emb": vec_2, "opt_emb": None},
+            ],
+            1: [
+                {"label": "e2", "emb": vec_3, "opt_emb": vec_3},
+                {"label": "e3", "emb": vec_4, "opt_emb": None},
+            ],
+            2: [
+                {"label": "e4", "emb": vec_2, "opt_emb": vec_2},
+            ],
+        }
+
+        struct_type = pa.struct(
+            [
+                pa.field("label", pa.string(), nullable=True),
+                pa.field("emb", pa.list_(pa.float32(), dim), nullable=False),
+                pa.field("opt_emb", pa.list_(pa.float32(), dim), nullable=True),
+            ]
+        )
+        table = pa.table(
+            {
+                "id": pa.array([0, 1, 2], type=pa.int64()),
+                "main_vec": pa.array([vec_0, vec_1, vec_2], type=pa.list_(pa.float32(), dim)),
+                "items": pa.array(
+                    [expected_items[0], expected_items[1], expected_items[2]],
+                    type=pa.list_(struct_type),
+                ),
+            }
+        )
+        buf = io.BytesIO()
+        pq.write_table(table, buf)
+        upload_parquet(minio_client, cfg["bucket"], f"{ext_key}/data.parquet", buf.getvalue())
+
+        schema = self.create_schema(
+            client,
+            enable_dynamic_field=False,
+            external_source=ext_url,
+            external_spec=build_external_spec(cfg),
+        )[0]
+        self.add_field(schema, "id", DataType.INT64, external_field="id")
+        self.add_field(schema, "main_vec", DataType.FLOAT_VECTOR, dim=dim, external_field="main_vec")
+
+        struct_schema = self.create_struct_field_schema(client)[0]
+        struct_schema.add_field("label", DataType.VARCHAR, max_length=64, nullable=True, external_field="items[label]")
+        struct_schema.add_field("emb", DataType.FLOAT_VECTOR, dim=dim, external_field="items[emb]")
+        if include_opt_emb:
+            struct_schema.add_field(
+                "opt_emb", DataType.FLOAT_VECTOR, dim=dim, nullable=True, external_field="items[opt_emb]"
+            )
+        self.add_field(
+            schema,
+            "items",
+            DataType.ARRAY,
+            element_type=DataType.STRUCT,
+            struct_schema=struct_schema,
+            max_capacity=16,
+            nullable=True,
+            external_field="items",
+        )
+
+        self.create_collection(client, collection_name=coll, schema=schema)
+        self.refresh_and_wait(client, coll)
+
+        index_params = self.prepare_index_params(client)[0]
+        index_params.add_index(
+            field_name="main_vec",
+            index_type="HNSW",
+            metric_type="COSINE",
+            params={"M": 8, "efConstruction": 64},
+        )
+        index_params.add_index(
+            field_name="items[emb]",
+            index_type="HNSW",
+            metric_type="MAX_SIM_COSINE",
+            params={"M": 8, "efConstruction": 64},
+        )
+        if include_opt_emb:
+            index_params.add_index(
+                field_name="items[opt_emb]",
+                index_type="HNSW",
+                metric_type="COSINE",
+                params={"M": 8, "efConstruction": 64},
+            )
+        self.create_index(client, coll, index_params)
+        self.load_collection(client, coll)
+
+        assert self.query_count(client, coll) == len(expected_items)
+        rows = self.query(
+            client,
+            coll,
+            filter="id in [0, 1, 2]",
+            output_fields=["id", "items"],
+        )[0]
+        rows_by_id = {row["id"]: row["items"] for row in rows}
+        assert set(rows_by_id.keys()) == set(expected_items.keys())
+
+        expected_fields = {"label", "emb", "opt_emb"} if include_opt_emb else {"label", "emb"}
+        for row_id, exp_list in expected_items.items():
+            got_list = rows_by_id[row_id]
+            assert len(got_list) == len(exp_list), f"row {row_id} struct length mismatch: {got_list}"
+            for idx, (got, exp) in enumerate(zip(got_list, exp_list)):
+                assert set(got) == expected_fields, (
+                    f"row {row_id}[{idx}] unexpected struct keys: {set(got)} != {expected_fields}"
+                )
+                assert got["label"] == exp["label"], f"row {row_id}[{idx}] label mismatch"
+                assert np.allclose(got["emb"], exp["emb"]), f"row {row_id}[{idx}] emb mismatch"
+                if include_opt_emb:
+                    if exp["opt_emb"] is None:
+                        assert got["opt_emb"] is None, f"row {row_id}[{idx}] expected None opt_emb, got {got}"
+                    else:
+                        assert got["opt_emb"] is not None, f"row {row_id}[{idx}] unexpected None opt_emb"
+                        assert np.allclose(got["opt_emb"], exp["opt_emb"]), f"row {row_id}[{idx}] opt_emb mismatch"
+
+        if include_opt_emb:
+            search_res = self.search(
+                client,
+                coll,
+                data=[vec_3],
+                anns_field="items[opt_emb]",
+                search_params={"metric_type": "COSINE", "params": {"ef": 32}},
+                output_fields=["id"],
+                limit=6,
+            )[0]
+            hits = search_res[0]
+            assert len(hits) == 4, f"expected 4 non-null opt_emb hits, got {hits}"
+            top_hit = hits[0]
+            assert (top_hit["entity"]["id"], top_hit["offset"]) == (1, 0), f"unexpected top hit: {top_hit}"
+            hit_keys = {(h["entity"]["id"], h["offset"]) for h in hits}
+            assert hit_keys == {(0, 0), (0, 1), (1, 0), (2, 0)}, f"unexpected opt_emb search hit keys: {hits}"
+            assert [h["distance"] for h in hits] == pytest.approx([1.0, 0.0, 0.0, 0.0], abs=1e-5), (
+                f"unexpected opt_emb COSINE distances: {hits}"
+            )
 
 
 class TestMilvusClientExternalTableLargeFile(ExternalTableTestBase):
@@ -4660,11 +4799,11 @@ class TestMilvusClientExternalTableLifecycle(ExternalTableTestBase):
         )
 
     @pytest.mark.tags(CaseLabel.L2)
-    def test_milvus_client_external_table_refresh_requires_release_to_see_new_data(self, minio_env, external_prefix):
+    def test_milvus_client_external_table_refresh_visible_without_release(self, minio_env, external_prefix):
         """
-        target: test MilvusClient external table refresh requires release to see new data
-        method: Without release+load, queries still see pre-refresh data
-        expected: behavior matches the case assertion.
+        target: test refreshed external data is visible without release+load
+        method: refresh a loaded collection after adding another data file
+        expected: completed refresh exposes all rows, including after release+load.
         """
         minio_client, cfg = minio_env
         client = self._client()
@@ -4681,8 +4820,9 @@ class TestMilvusClientExternalTableLifecycle(ExternalTableTestBase):
         upload_parquet(minio_client, cfg["bucket"], f"{ext_key}/part1.parquet", gen_basic_parquet_bytes(100, 100))
         self.refresh_and_wait(client, coll)
 
-        stale = self.query_count(client, coll)
-        assert stale == 100, f"without release+load expected 100, got {stale}"
+        # Refresh completion includes publishing the refreshed data to serving views.
+        refreshed = self.query_count(client, coll)
+        assert refreshed == 200, f"completed refresh expected 200, got {refreshed}"
 
         self.release_collection(client, coll)
         self.load_collection(client, coll)

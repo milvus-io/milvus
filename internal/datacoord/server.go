@@ -25,13 +25,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/blang/semver/v4"
 	"github.com/samber/lo"
 	"github.com/tidwall/gjson"
 	"github.com/tikv/client-go/v2/txnkv"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"golang.org/x/sync/errgroup"
-	"golang.org/x/time/rate"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -50,6 +48,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
+	pkcompaction "github.com/milvus-io/milvus/internal/datacoord/pkindex/compaction"
 	pkindexgc "github.com/milvus-io/milvus/internal/datacoord/pkindex/gc"
 	pkindexservice "github.com/milvus-io/milvus/internal/datacoord/pkindex/service"
 	"github.com/milvus-io/milvus/internal/datacoord/segment"
@@ -64,6 +63,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
+	kvstreamingnode "github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/dependency"
@@ -73,6 +73,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/logutil"
@@ -130,31 +131,34 @@ type Server struct {
 	meta                                *meta.Meta
 	dataViewManager                     DataViewManager
 	metaStore                           metacache.MetaStore
-	catalog                             metastore.DataCoordCatalog
+	catalog                             metastore.GenericCatalog
 	dataViewCollectionRecoveryValidator dataview.CollectionRecoveryValidator
+	collectionDropped                   func(context.Context, int64) (bool, error)
 	segmentManager                      segment.Manager
 	allocator                           allocator.Allocator
 	// self host id allocator, to avoid get unique id from rootcoord
-	idAllocator      *globalIDAllocator.GlobalIDAllocator
-	nodeManager      session.NodeManager
-	cluster2         session.Cluster
-	mixCoord         types.MixCoord
-	garbageCollector *gc.GarbageCollector
-	gcOpt            gc.GcOption
-	pkindexService   *pkindexservice.Service
-	pkindexGC        *pkindexgc.GC
-	handler          meta.Handler
-	importMeta       bulkimport.ImportMeta
-	importInspector  bulkimport.ImportInspector
-	importChecker    bulkimport.ImportChecker
-	importCheckerV3  bulkimport.ImportChecker
-	importJobLock    *lock.KeyLock[int64]
+	idAllocator       *globalIDAllocator.GlobalIDAllocator
+	nodeManager       session.NodeManager
+	cluster2          session.Cluster
+	mixCoord          types.MixCoord
+	garbageCollector  *gc.GarbageCollector
+	gcOpt             gc.GcOption
+	pkindexService    *pkindexservice.Service
+	pkindexGC         *pkindexgc.GC
+	handler           meta.Handler
+	importMeta        bulkimport.ImportMeta
+	importInspector   bulkimport.ImportInspector
+	importChecker     bulkimport.ImportChecker
+	importCheckerV3   bulkimport.ImportChecker
+	importJobLock     *lock.KeyLock[int64]
+	pkindexCompaction *pkcompaction.Inspector
 
 	domainMetas
 
-	copySegmentMeta      copysegment.CopySegmentMeta
-	copySegmentInspector copysegment.CopySegmentInspector
-	copySegmentChecker   copysegment.CopySegmentChecker
+	copySegmentMeta          copysegment.CopySegmentMeta
+	copySegmentInspector     copysegment.CopySegmentInspector
+	copySegmentChecker       copysegment.CopySegmentChecker
+	restoreCollectionManager snapshot.RestoreCollectionManager
 
 	snapshotManager       snapshot.SnapshotManager
 	snapshotExportManager *snapshot.SnapshotExportManager
@@ -187,6 +191,7 @@ type Server struct {
 
 	statsInspector                   *stats.Inspector
 	indexInspector                   *index.IndexInspector
+	manifestIndexBackfillInspector   *index.ManifestIndexBackfillInspector
 	analyzeInspector                 *analyze.AnalyzeInspector
 	talonPrewarmInspector            *TalonPrewarmInspector
 	segmentChangeInspector           *segmentChangeInspector
@@ -197,6 +202,8 @@ type Server struct {
 	broker broker.Broker
 
 	ddl *ddl.Callbacks
+
+	getImportLoadDemandRecorder func(context.Context, int64) func([]int64)
 
 	metricsRequest *metricsinfo.MetricsRequest
 
@@ -246,9 +253,9 @@ func WithMetaStore(store metacache.MetaStore) Option {
 	}
 }
 
-// WithCatalog returns an Option to set the DataCoordCatalog for sub-meta
+// WithCatalog returns an Option to set the GenericCatalog for sub-meta
 // initialization (indexMeta, analyzeMeta, importMeta, etc.).
-func WithCatalog(catalog metastore.DataCoordCatalog) Option {
+func WithCatalog(catalog metastore.GenericCatalog) Option {
 	return func(svr *Server) {
 		svr.catalog = catalog
 	}
@@ -260,6 +267,13 @@ func WithCatalog(catalog metastore.DataCoordCatalog) Option {
 func WithPKIndexService(svc *pkindexservice.Service) Option {
 	return func(svr *Server) {
 		svr.pkindexService = svc
+	}
+}
+
+// WithImportLoadDemandRecorder supplies a recorder for a loaded collection.
+func WithImportLoadDemandRecorder(getRecorder func(context.Context, int64) func([]int64)) Option {
+	return func(svr *Server) {
+		svr.getImportLoadDemandRecorder = getRecorder
 	}
 }
 
@@ -371,9 +385,6 @@ func (s *Server) initDataCoord() (initErr error) {
 
 	s.handler = newServerHandler(s)
 
-	// check whether old node exist, if yes suspend auto balance until all old nodes down
-	s.updateBalanceConfigLoop(s.ctx)
-
 	if err = s.initCluster(); err != nil {
 		return err
 	}
@@ -386,11 +397,18 @@ func (s *Server) initDataCoord() (initErr error) {
 
 	s.globalScheduler = task.NewGlobalTaskScheduler(s.ctx, s.cluster2)
 
-	s.importMeta, err = bulkimport.NewImportMeta(s.ctx, s.catalog, s.allocator, s.meta)
+	// Load durable copy jobs before compaction recovery derives restore targets.
+	var snapshotSource copysegment.SnapshotSource
+	if s.snapshotMeta != nil {
+		snapshotSource = s.snapshotMeta
+	}
+	s.copySegmentMeta, err = copysegment.NewCopySegmentMeta(s.ctx, s.meta.Catalog, s.meta, s.indexMeta, snapshotSource, s.allocator)
 	if err != nil {
 		return err
 	}
-	s.initCompaction()
+	if err = s.initCompaction(); err != nil {
+		return err
+	}
 	mlog.Info(s.ctx, "init compaction done")
 
 	s.initAnalyzeInspector()
@@ -398,6 +416,9 @@ func (s *Server) initDataCoord() (initErr error) {
 
 	s.initIndexInspector(storageCli)
 	mlog.Info(s.ctx, "init task scheduler done")
+
+	s.initManifestIndexBackfillInspector()
+	mlog.Info(s.ctx, "init manifest index backfill inspector done")
 
 	s.initStatsInspector()
 	mlog.Info(s.ctx, "init statsJobManager done")
@@ -418,13 +439,13 @@ func (s *Server) initDataCoord() (initErr error) {
 	s.initPKIndex(storageCli)
 	mlog.Info(s.ctx, "init primary key index manifest service done")
 
-	s.importChecker = bulkimport.NewImportChecker(s.ctx, s.meta, s.indexMeta, s.broker, s.allocator, s.importMeta, s.compactionInspector, s.handler, s.cluster2, s.globalScheduler, bulkimport.ImportCheckerHooks{
+	s.importChecker = bulkimport.NewImportChecker(s.ctx, s.meta, s.indexMeta, s.allocator, s.importMeta, s.compactionInspector, s.handler, s.cluster2, s.globalScheduler, bulkimport.ImportCheckerHooks{
 		CommitImport:        s.broadcastCommitImportMessage,
 		RollbackImport:      s.broadcastRollbackImportMessage,
 		AssignImportIDRange: s.broadcastUpdateImportMessage,
 		GetReplicationRole:  ddl.GetReplicationRole,
 	})
-	s.importCheckerV3 = bulkimport.NewImportCheckerV3(s.ctx, s.meta, s.indexMeta, s.broker, s.allocator, s.importMeta, s.cluster2, bulkimport.ImportCheckerHooks{
+	s.importCheckerV3 = bulkimport.NewImportCheckerV3(s.ctx, s.meta, s.indexMeta, s.allocator, s.importMeta, s.cluster2, bulkimport.ImportCheckerHooks{
 		CommitImport:        s.broadcastCommitImportMessage,
 		RollbackImport:      s.broadcastRollbackImportMessage,
 		AssignImportIDRange: s.broadcastUpdateImportMessage,
@@ -436,16 +457,7 @@ func (s *Server) initDataCoord() (initErr error) {
 		s.fileResourceObserver.InitDataCoord(s.nodeManager)
 	}
 
-	// Initialize copy segment meta and components
-	var snapshotSource copysegment.SnapshotSource
-	if s.snapshotMeta != nil {
-		snapshotSource = s.snapshotMeta
-	}
-	s.copySegmentMeta, err = copysegment.NewCopySegmentMeta(s.ctx, s.meta.Catalog, s.meta, s.indexMeta, snapshotSource, s.allocator)
-	if err != nil {
-		return err
-	}
-
+	s.initSegmentChangeCleaner()
 	s.importInspector = bulkimport.NewImportInspector(s.ctx, s.meta, s.importMeta, s.globalScheduler, s.copySegmentMeta)
 	s.copySegmentInspector = copysegment.NewCopySegmentInspector(
 		s.ctx,
@@ -474,12 +486,19 @@ func (s *Server) initDataCoord() (initErr error) {
 		s.getChannelsByCollectionID,
 		s.indexEngineVersionManager,
 	)
+	snapshotManager.CollectionRestorer = s.restoreCollectionManager
+	snapshotManager.IndexMeta = s.indexMeta
+	s.copySegmentChecker.(*copysegment.Checker).CollectionRestorer = s.restoreCollectionManager
+	s.copySegmentChecker.(*copysegment.Checker).Compactions = s.compactionInspector.(*compaction.Inspector)
+	s.copySegmentChecker.(*copysegment.Checker).CompactionTasks = s.compactionTaskMeta
+	s.copySegmentChecker.(*copysegment.Checker).SnapshotSource = s.snapshotMeta
 	s.snapshotManager = snapshotManager
 	snapshotExportMeta, err := snapshot.NewSnapshotExportMeta(s.ctx, s.meta.Catalog)
 	if err != nil {
 		return err
 	}
-	s.snapshotExportManager = snapshot.NewSnapshotExportManager(s.ctx, snapshotExportMeta, snapshotManager)
+	exportCluster, _ := s.cluster2.(session.SnapshotExportCluster)
+	s.snapshotExportManager = snapshot.NewSnapshotExportManager(s.ctx, snapshotExportMeta, snapshotManager, s.globalScheduler, exportCluster)
 	snapshotManager.ExportManager = s.snapshotExportManager
 	mlog.Info(s.ctx, "init snapshot manager done")
 
@@ -494,6 +513,13 @@ func (s *Server) initDataCoord() (initErr error) {
 	mlog.Info(s.ctx, "init datacoord done", mlog.FieldNodeID(paramtable.GetNodeID()), mlog.String("Address", s.address))
 
 	return nil
+}
+
+func (s *Server) initSegmentChangeCleaner() {
+	s.segmentChangeInspector.cleaner = &segmentChangeCleaner{
+		mt: s.meta, importMeta: s.importMeta, copyMeta: s.copySegmentMeta,
+		refreshMeta: s.externalCollectionRefreshMeta, compactionMeta: s.compactionTaskMeta,
+	}
 }
 
 // Start initialize `Server` members and start loops, follow steps are taken:
@@ -518,7 +544,6 @@ func (s *Server) startDataCoord() {
 	// (snapshot restore pre-registration, V2 import segment allocation).
 	s.importInspector.Reload()
 	s.startServerLoop()
-	s.afterStart()
 	s.UpdateStateCode(commonpb.StateCode_Healthy)
 	// The first prewarm round reads the recovered metadata through a healthy
 	// DataCoord; starting it earlier could skip that round as not ready.
@@ -535,16 +560,32 @@ func (s *Server) GetServerID() int64 {
 	return paramtable.GetNodeID()
 }
 
-func (s *Server) afterStart() {}
-
 func (s *Server) initCluster() error {
 	if s.nodeManager == nil {
 		s.nodeManager = session.NewNodeManager(s.dataNodeCreator)
 	}
 	if s.cluster2 == nil {
-		s.cluster2 = session.NewCluster(s.nodeManager)
+		s.cluster2 = session.NewCluster(s.nodeManager, session.WithCollectionLabels(s.collectionLabelsForTask))
 	}
 	return nil
+}
+
+// collectionLabelsForTask names a task's collection from the local collection
+// cache only: dispatch must not wait on RootCoord, and a task whose collection
+// is not cached is dispatched without the names, as before.
+func (s *Server) collectionLabelsForTask(collectionID int64) (session.CollectionLabels, bool) {
+	if s.meta == nil {
+		return session.CollectionLabels{}, false
+	}
+	collection := s.meta.GetCollection(collectionID)
+	if collection == nil {
+		return session.CollectionLabels{}, false
+	}
+	return session.CollectionLabels{
+		CollectionName: collection.Schema.GetName(),
+		DatabaseID:     collection.DatabaseID,
+		DatabaseName:   collection.DatabaseName,
+	}, true
 }
 
 func (s *Server) SetAddress(address string) {
@@ -566,6 +607,10 @@ func (s *Server) SetMixCoord(mixCoord types.MixCoord) {
 
 func (s *Server) SetDataViewCollectionRecoveryValidator(validator dataview.CollectionRecoveryValidator) {
 	s.dataViewCollectionRecoveryValidator = validator
+}
+
+func (s *Server) SetCollectionDroppedChecker(checker func(context.Context, int64) (bool, error)) {
+	s.collectionDropped = checker
 }
 
 func (s *Server) SetDataNodeCreator(f func(context.Context, string, int64) (types.DataNodeClient, error)) {
@@ -593,17 +638,18 @@ func (s *Server) newChunkManagerFactory() (storage.ChunkManager, error) {
 
 func (s *Server) initGarbageCollection(cli storage.ChunkManager) {
 	s.garbageCollector = gc.NewGarbageCollector(s.meta, s.handler, gc.GcOption{
-		Cli:              cli,
-		Broker:           s.broker,
-		Enabled:          Params.DataCoordCfg.EnableGarbageCollection.GetAsBool(),
-		CheckInterval:    Params.DataCoordCfg.GCInterval.GetAsDuration(time.Second),
-		ScanInterval:     Params.DataCoordCfg.GCScanIntervalInHour.GetAsDuration(time.Hour),
-		MissingTolerance: Params.DataCoordCfg.GCMissingTolerance.GetAsDuration(time.Second),
-		DropTolerance:    Params.DataCoordCfg.GCDropTolerance.GetAsDuration(time.Second),
-		DataViewGC:       s.dataViewManager,
-		IndexMeta:        s.indexMeta,
-		AnalyzeMeta:      s.analyzeMeta,
-		SnapshotMeta:     s.snapshotMeta,
+		StreamingNodeCatalog: kvstreamingnode.NewCataLog(s.kv),
+		Cli:                  cli,
+		Enabled:              Params.DataCoordCfg.EnableGarbageCollection.GetAsBool(),
+		CheckInterval:        Params.DataCoordCfg.GCInterval.GetAsDuration(time.Second),
+		ScanInterval:         Params.DataCoordCfg.GCScanIntervalInHour.GetAsDuration(time.Hour),
+		MissingTolerance:     Params.DataCoordCfg.GCMissingTolerance.GetAsDuration(time.Second),
+		DropTolerance:        Params.DataCoordCfg.GCDropTolerance.GetAsDuration(time.Second),
+		DataViewGC:           s.dataViewManager,
+		IndexMeta:            s.indexMeta,
+		AnalyzeMeta:          s.analyzeMeta,
+		SnapshotMeta:         s.snapshotMeta,
+		CopyMeta:             s.copySegmentMeta,
 		ImportJobAlive: func(ctx context.Context, jobID int64) bool {
 			return s.importMeta.GetJob(ctx, jobID) != nil
 		},
@@ -611,11 +657,10 @@ func (s *Server) initGarbageCollection(cli storage.ChunkManager) {
 }
 
 func (s *Server) initServiceDiscovery() error {
-	r := semver.MustParseRange(">=2.2.3")
 	if s.indexEngineVersionManager == nil {
 		s.indexEngineVersionManager = index.NewIndexEngineVersionManager()
 	}
-	sessions, rev, err := s.session.GetSessionsWithVersionRange(typeutil.DataNodeRole, r)
+	sessions, rev, err := s.session.GetSessions(s.ctx, typeutil.DataNodeRole)
 	if err != nil {
 		mlog.Warn(s.ctx, "DataCoord failed to init service discovery", mlog.Err(err))
 		return err
@@ -640,7 +685,7 @@ func (s *Server) initServiceDiscovery() error {
 		}
 		mlog.Info(s.ctx, "DataCoord Cluster Manager start up successfully")
 
-		s.dnSessionWatcher = s.session.WatchServicesWithVersionRange(typeutil.DataNodeRole, r, rev+1, s.rewatchDataNodes)
+		s.dnSessionWatcher = s.session.WatchServices(typeutil.DataNodeRole, rev+1, s.rewatchDataNodes)
 	}
 
 	qnSessions, qnRevision, err := s.session.GetSessions(s.ctx, typeutil.QueryNodeRole)
@@ -649,7 +694,7 @@ func (s *Server) initServiceDiscovery() error {
 		return err
 	}
 	s.rewatchQueryNodes(qnSessions)
-	s.qnSessionWatcher = s.session.WatchServicesWithVersionRange(typeutil.QueryNodeRole, r, qnRevision+1, s.rewatchQueryNodes)
+	s.qnSessionWatcher = s.session.WatchServices(typeutil.QueryNodeRole, qnRevision+1, s.rewatchQueryNodes)
 
 	return nil
 }
@@ -667,21 +712,11 @@ func (s *Server) rewatchDataNodes(sessions map[string]*sessionutil.Session) erro
 	if s.indexEngineVersionManager == nil {
 		s.indexEngineVersionManager = index.NewIndexEngineVersionManager()
 	}
-	legacyVersion, err := semver.Parse(paramtable.Get().DataCoordCfg.LegacyVersionWithoutRPCWatch.GetValue())
-	if err != nil {
-		mlog.Warn(s.ctx, "DataCoord failed to init service discovery", mlog.Err(err))
-		return err
-	}
-
 	datanodes := make([]*session.NodeInfo, 0, len(sessions))
 	for _, ss := range sessions {
 		info := &session.NodeInfo{
 			NodeID:  ss.ServerID,
 			Address: ss.Address,
-		}
-
-		if ss.Version.LTE(legacyVersion) {
-			info.IsLegacy = true
 		}
 
 		datanodes = append(datanodes, info)
@@ -696,11 +731,7 @@ func (s *Server) rewatchDataNodes(sessions map[string]*sessionutil.Session) erro
 
 func (s *Server) initSegmentManager() error {
 	if s.segmentManager == nil {
-		manager, err := segment.NewSegmentManager(s.meta, s.allocator)
-		if err != nil {
-			return err
-		}
-		s.segmentManager = manager
+		s.segmentManager = segment.NewSegmentManager(s.meta)
 	}
 	return nil
 }
@@ -708,13 +739,16 @@ func (s *Server) initSegmentManager() error {
 func (s *Server) initSession() error {
 	if s.icSession == nil {
 		s.icSession = sessionutil.NewSession(s.ctx)
-		s.icSession.Init(typeutil.IndexCoordRole, s.address, true)
+		if err := s.icSession.Init(typeutil.IndexCoordRole, s.address, true); err != nil {
+			return err
+		}
 		s.icSession.SetEnableActiveStandBy(s.enableActiveStandBy)
 	}
 	if s.session == nil {
 		s.session = sessionutil.NewSession(s.ctx)
-
-		s.session.Init(typeutil.DataCoordRole, s.address, true)
+		if err := s.session.Init(typeutil.DataCoordRole, s.address, true); err != nil {
+			return err
+		}
 		s.session.SetEnableActiveStandBy(s.enableActiveStandBy)
 	}
 	return nil
@@ -757,7 +791,7 @@ type domainMetas struct {
 }
 
 // loadDomainMetas returns a DomainMetaLoader that builds every domain meta in parallel into out and returns the index catalog and the compaction protection.
-func loadDomainMetas(catalog metastore.DataCoordCatalog, chunkManager storage.ChunkManager, out *domainMetas) meta.DomainMetaLoader {
+func loadDomainMetas(catalog metastore.GenericCatalog, chunkManager storage.ChunkManager, out *domainMetas) meta.DomainMetaLoader {
 	return func(ctx context.Context, collectionIDs []int64) (meta.SegmentIndexCatalog, meta.CompactionProtection, error) {
 		g, _ := errgroup.WithContext(ctx)
 
@@ -832,20 +866,34 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	// MixCoord injects the shared catalog and MetaStore. A standalone
 	// DataCoord (e.g. in tests) builds its own over the local KV.
 	if s.catalog == nil {
-		s.catalog = datacoord.NewCatalog(s.kv, chunkManager.RootPath(), s.metaRootPath)
+		s.catalog = datacoord.NewCatalog(s.kv, s.metaRootPath)
 	}
 	if s.metaStore == nil {
-		s.metaStore = metacache.NewMetaStore(s.catalog)
+		s.metaStore = metacache.NewMetaStore(s.catalog, metacache.WithChunkManagerRootPath(chunkManager.RootPath()))
 	}
 	if s.meta != nil {
 		return nil
 	}
-	// DataView persistence lives on the concrete KV catalog, not on the
-	// DataCoordCatalog interface.
-	catalog, ok := s.catalog.(dataview.Catalog)
-	if !ok {
-		return merr.WrapErrServiceInternalMsg("datacoord catalog does not support DataView persistence")
-	}
+	// List the persisted DataViews while the phases below recover SegmentMeta
+	// and Collections. No DataView key can change before RecoverManager: every
+	// writer goes through the DataViewManager it builds, the DDL callbacks that
+	// reach the manager are registered only after recovery, and external RPCs
+	// wait for the recovery barrier. A failed RecoverManager attempt may have
+	// dropped or written keys, so only the first attempt uses this listing.
+	listCtx, cancelList := context.WithCancel(s.ctx)
+	var (
+		listed      = make(chan struct{})
+		listedErr   error
+		listedViews []*viewpb.DataViewOfCollection
+	)
+	go func() {
+		defer close(listed)
+		listedViews, listedErr = metastore.ListDataViews(listCtx, s.catalog)
+	}()
+	defer func() {
+		cancelList()
+		<-listed
+	}()
 	var (
 		recoveredMeta        *meta.Meta
 		recoveredDomainMetas domainMetas
@@ -857,21 +905,38 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		)
 		recoveredMeta, err = meta.NewMeta(s.ctx, s.catalog, chunkManager, s.metaStore, s.broker, loadDomainMetas(s.catalog, chunkManager, &dm))
 		recoveredDomainMetas = dm
+		if err == nil {
+			recoveredMeta.PreparationSchema = coordinatorPreparationSchema
+			recoveredMeta.StreamingNodeCatalog = kvstreamingnode.NewCataLog(s.kv)
+		}
 		return err
 	}
 	if err := retry.Do(s.ctx, reloadEtcdFn, retry.Attempts(connMetaMaxRetryTime)); err != nil {
 		return err
 	}
+	recoveredMeta.PartitionStats = recoveredDomainMetas.partitionStatsMeta
 	defer func() {
 		if s.meta != recoveredMeta {
 			recoveredMeta.CloseManifestCommitExecutor()
 		}
 	}()
-	// Retry each recovery phase independently: a later metadata error must
-	// not repeat newMeta's successful object-storage manifest scan.
+	var recoveredImports bulkimport.ImportMeta
 	if err := retry.Do(s.ctx, func() error {
-		return recoveredMeta.ReloadCollectionsFromRootcoord(s.ctx, s.broker)
+		var err error
+		recoveredImports, err = bulkimport.NewImportMeta(s.ctx, s.catalog, s.allocator, recoveredMeta)
+		return err
 	}, retry.Attempts(connMetaMaxRetryTime)); err != nil {
+		return err
+	}
+
+	// Collections come from RootCoord's MetaTable through the shared
+	// CollectionSource. Recover DataViews for live collections only, as the
+	// ShowCollections walk this replaced did.
+	// Resolve interrupted group writes before RecoverManager projects any
+	// SegmentMeta or starts its asynchronous recompute worker.
+	if err := meta.RetrySegmentChangeRecovery(s.ctx, func() error {
+		return recoveredMeta.ReconcileSegmentChangeGroups(s.ctx, s.allocator, s.dataViewCollectionRecoveryValidator)
+	}); err != nil {
 		return err
 	}
 
@@ -881,27 +946,124 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		return c.ID, c.VChannelNames
 	})
 	var manager dataview.Manager
+	firstAttempt := true
 	if err := retry.Do(s.ctx, func() error {
+		options := []dataview.Option{
+			dataview.WithRecoveryConcurrency(paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt()),
+			dataview.WithFrontierProjector(func(ctx context.Context, collectionID int64) (map[string]uint64, error) {
+				return transformFrontierBounds(ctx, recoveredMeta, recoveredImports, collectionID)
+			}),
+			dataview.WithPendingTransformProjector(func(ctx context.Context, view *viewpb.DataViewOfCollection) (map[string]uint64, error) {
+				return pendingTransformBounds(ctx, recoveredMeta, recoveredImports, view)
+			}),
+		}
+		if firstAttempt {
+			firstAttempt = false
+			<-listed
+			if listedErr != nil {
+				return listedErr
+			}
+			options = append(options, dataview.WithListedDataViews(listedViews))
+			listedViews = nil
+		}
 		var err error
+		recoveryCtx, cancel := context.WithCancel(s.ctx)
+		recovered := false
+		defer func() {
+			if !recovered {
+				cancel()
+			}
+		}()
 		manager, err = dataview.RecoverManager(
-			s.ctx,
-			catalog,
+			recoveryCtx,
+			s.catalog,
 			s.dataViewCollectionRecoveryValidator,
 			recoveredMeta.LoadableProjection,
 			collectionIDs,
 			collectionVChannels,
+			options...,
 		)
-		return err
+		if err != nil {
+			return err
+		}
+		// RecoverManager's general rebuild is best-effort. Group recovery
+		// requires a confirmed snapshot before exposing the recovered meta.
+		if err := recoveredMeta.ReconcileSegmentChangeDataViews(s.ctx, manager); err != nil {
+			return err
+		}
+		// The successfully recovered manager lives until s.ctx is canceled.
+		recovered = true
+		return nil
 	}, retry.Attempts(connMetaMaxRetryTime)); err != nil {
 		return err
 	}
 	// Publish only fully recovered metadata. A failed later phase must not
 	// make a subsequent initMeta call return early with partial state.
 	recoveredMeta.DataViewManager = manager
+	recoveredDomainMetas.snapshotMeta.SetManifestIndexReader(recoveredMeta.ReadManifestIndexesWithIO)
 	s.meta = recoveredMeta
 	s.domainMetas = recoveredDomainMetas
+	s.importMeta = recoveredImports
 	s.dataViewManager = manager
+	s.watchCollectionMetrics()
+	s.watchCollectionAlters()
 	return nil
+}
+
+// watchCollectionMetrics keeps DataCoordNumCollections, the number of
+// Created collections, in step with the shared collections and drops a
+// collection's DataCoord series once RootCoord removes it.
+func (s *Server) watchCollectionMetrics() {
+	// created holds the Created collection IDs. Each event is idempotent for
+	// its collection and RootCoord orders a collection's events, so updating
+	// the set per event keeps it exact without rescanning every collection.
+	// mu also holds back events until the seed below is in place. The set
+	// is seeded once: MixCoord installs RootCoord's source before DataCoord
+	// starts.
+	var mu sync.Mutex
+	created := typeutil.NewUniqueSet()
+	update := func(fn func()) {
+		mu.Lock()
+		defer mu.Unlock()
+		fn()
+		metrics.DataCoordNumCollections.WithLabelValues().Set(float64(created.Len()))
+	}
+	mu.Lock()
+	s.metaStore.OnCollectionAdded(func(collectionID int64) {
+		update(func() {
+			if coll, _ := s.metaStore.GetCollection(collectionID); coll.IsCreated() {
+				created.Insert(collectionID)
+			}
+		})
+	})
+	s.metaStore.OnCollectionDropping(func(collectionID int64) {
+		update(func() { created.Remove(collectionID) })
+	})
+	s.metaStore.OnCollectionRemoved(func(collectionID int64) {
+		update(func() { created.Remove(collectionID) })
+		metrics.CleanupDataCoordWithCollectionID(collectionID)
+	})
+	for _, coll := range s.metaStore.GetCollections() {
+		if coll.IsCreated() {
+			created.Insert(coll.ID)
+		}
+	}
+	metrics.DataCoordNumCollections.WithLabelValues().Set(float64(created.Len()))
+	mu.Unlock()
+}
+
+// watchCollectionAlters enqueues the builds an alter can make due. An added
+// field may need text or JSON key stats on existing segments. A refresh of
+// an external collection applies its segments before it publishes the
+// source/spec they were read from, and an index or stats build reads the
+// source/spec when it is dispatched.
+func (s *Server) watchCollectionAlters() {
+	s.metaStore.OnCollectionAltered(func(old, updated *meta.CollectionInfo) {
+		if externalrefresh.ExternalSourceChanged(old.Schema, updated.Schema) {
+			meta.NotifyCollectionIndexBuild(s.notifyIndexChan, updated.ID)
+		}
+		meta.NotifyCollectionStatsBuild(s.notifyStatsChan, updated.ID)
+	})
 }
 
 func (s *Server) initAnalyzeInspector() {
@@ -913,6 +1075,12 @@ func (s *Server) initAnalyzeInspector() {
 func (s *Server) initIndexInspector(storageCli storage.ChunkManager) {
 	if s.indexInspector == nil {
 		s.indexInspector = index.NewIndexInspector(s.ctx, s.notifyIndexChan, s.meta, s.indexMeta, s.globalScheduler, s.allocator, s.handler, storageCli, s.indexEngineVersionManager)
+	}
+}
+
+func (s *Server) initManifestIndexBackfillInspector() {
+	if s.manifestIndexBackfillInspector == nil {
+		s.manifestIndexBackfillInspector = index.NewManifestIndexBackfillInspector(s.ctx, s.meta, s.indexMeta)
 	}
 }
 
@@ -936,14 +1104,26 @@ func (s *Server) initExternalCollectionInspector(storageCli storage.ChunkManager
 	}
 }
 
-func (s *Server) initCompaction() {
+func (s *Server) initCompaction() error {
 	partitionStatsCleaner := partitionstats.NewPartitionStatsCleaner(s.meta.ChunkManager, s.catalog, s.analyzeMeta, s.partitionStatsMeta)
 	cph := compaction.NewCompactionInspector(s.meta, s.compactionTaskMeta, s.indexMeta, s.analyzeMeta, s.partitionStatsMeta, s.compactionTargetMeta, partitionStatsCleaner, s.allocator, s.handler, s.globalScheduler, s.globalScheduler, s.indexEngineVersionManager)
-	cph.LoadMeta()
+	cph.LookupRestoreJob = func(ctx context.Context, id int64) *datapb.CopySegmentJob {
+		job := s.copySegmentMeta.GetJob(ctx, id)
+		if job == nil {
+			return nil
+		}
+		return job.(*copysegment.Job).CopySegmentJob
+	}
+	cph.SetCopySegmentMeta(s.copySegmentMeta)
+	if err := cph.LoadMeta(); err != nil {
+		cph.Stop()
+		return err
+	}
 	s.compactionInspector = cph
 	s.compactionTriggerManager = compaction.NewCompactionTriggerManager(s.allocator, s.handler, s.compactionInspector, s.meta, s.indexMeta, s.compactionTaskMeta, s.partitionStatsMeta, s.compactionTargetMeta, s.indexEngineVersionManager)
 	s.compactionTriggerManager.InitForceMergeMemoryQuerier(s.nodeManager, s.mixCoord, s.session)
 	s.compactionTrigger = compaction.NewCompactionTrigger(s.meta, s.indexMeta, s.compactionInspector, s.allocator, s.handler, s.indexEngineVersionManager)
+	return nil
 }
 
 func (s *Server) stopCompaction() {
@@ -1003,6 +1183,9 @@ func (s *Server) startServerLoop() {
 	if s.pkindexGC != nil {
 		s.pkindexGC.Start(s.serverLoopCtx)
 	}
+	if s.pkindexCompaction != nil {
+		s.pkindexCompaction.Start()
+	}
 
 	s.statsTaskMeta.StartCleanupDeprecatedSortTasks(s.serverLoopCtx, &s.serverLoopWg)
 }
@@ -1032,29 +1215,13 @@ func (s *Server) collectMetaMetrics(ctx context.Context) {
 func (s *Server) startTaskScheduler() {
 	s.statsInspector.Start()
 	s.indexInspector.Start()
+	if s.manifestIndexBackfillInspector != nil {
+		s.manifestIndexBackfillInspector.Start()
+	}
 	s.analyzeInspector.Start()
 	s.segmentChangeInspector.Start()
 	// Note: externalCollectionInspector.Start() is called in startServerLoop as a goroutine
 	s.startCollectMetaMetrics(s.serverLoopCtx)
-}
-
-func (s *Server) getFlushableSegmentsInfo(ctx context.Context, flushableIDs []int64) []*meta.SegmentInfo {
-	res := make([]*meta.SegmentInfo, 0, len(flushableIDs))
-	for _, id := range flushableIDs {
-		sinfo := s.meta.GetHealthySegment(ctx, id)
-		if sinfo == nil {
-			mlog.Error(ctx, "get segment from meta error", mlog.Int64("id", id))
-			continue
-		}
-		res = append(res, sinfo)
-	}
-	return res
-}
-
-func (s *Server) setLastFlushTime(segments []*meta.SegmentInfo) {
-	for _, sinfo := range segments {
-		s.meta.SetLastFlushTime(sinfo.GetID(), time.Now())
-	}
 }
 
 // start a goroutine wto watch services
@@ -1222,10 +1389,7 @@ func (s *Server) startFlushLoop(ctx context.Context) {
 	}()
 }
 
-// post function after flush is done
-// 1. check segment id is valid
-// 2. notify RootCoord segment is flushed
-// 3. change segment state to `Flushed` in meta
+// postFlush schedules work for a flushed segment and records file counts.
 func (s *Server) postFlush(ctx context.Context, segmentID UniqueID) error {
 	seg := s.meta.GetHealthySegment(ctx, segmentID)
 	if seg == nil {
@@ -1233,13 +1397,18 @@ func (s *Server) postFlush(ctx context.Context, segmentID UniqueID) error {
 	}
 
 	collection := s.meta.GetCollection(seg.GetCollectionID())
-	if meta.EnableSortCompaction() && (collection == nil || !collection.IsExternal()) {
+	buildPK := meta.NewPKLookupPolicy(collection).Builds(seg)
+	if meta.EnableSortCompaction() && !collection.IsExternal() && !buildPK {
 		select {
 		case meta.GetStatsTaskChSingleton() <- segmentID:
 		default:
 		}
 	} else {
 		meta.NotifySegmentIndexBuild(segmentID)
+		if buildPK {
+			// No sort output will trigger text and JSON stats for this segment.
+			meta.NotifySegmentStatsBuild(segmentID)
+		}
 	}
 
 	// Insert / delta counts come from Statistics. Stats array is iterated
@@ -1282,7 +1451,7 @@ func (s *Server) flushFlushingSegment(ctx context.Context, segmentID UniqueID) e
 	return retry.Do(ctx, func() error {
 		// set segment to SegmentState_Flushed
 		var operators []meta.UpdateOperator
-		if meta.EnableSortCompaction() {
+		if seg := s.meta.GetSegment(ctx, segmentID); seg != nil && meta.NeedsFlushSort(s.meta.GetCollection(seg.GetCollectionID()), seg.GetLevel()) {
 			operators = append(operators, meta.SetSegmentIsInvisible(segmentID, true))
 		}
 		operators = append(operators, meta.UpdateStatusOperator(segmentID, commonpb.SegmentState_Flushed))
@@ -1320,6 +1489,12 @@ func (s *Server) Stop() error {
 		s.talonPrewarmInspector.Stop()
 	}
 	if !s.stateCode.CompareAndSwap(commonpb.StateCode_Healthy, commonpb.StateCode_Abnormal) {
+		if s.garbageCollector != nil {
+			s.garbageCollector.Close()
+		}
+		if s.snapshotExportManager != nil {
+			s.snapshotExportManager.Close()
+		}
 		return nil
 	}
 	mlog.Info(s.ctx, "datacoord server shutdown")
@@ -1328,6 +1503,10 @@ func (s *Server) Stop() error {
 	if s.pkindexGC != nil {
 		s.pkindexGC.Close()
 		mlog.Info(s.ctx, "datacoord primary key index gc stopped")
+	}
+	if s.pkindexCompaction != nil {
+		s.pkindexCompaction.Close()
+		mlog.Info(s.ctx, "datacoord primary key index compaction inspector stopped")
 	}
 	if s.snapshotExportManager != nil {
 		s.snapshotExportManager.Close()
@@ -1363,6 +1542,11 @@ func (s *Server) Stop() error {
 
 	s.indexInspector.Stop()
 	mlog.Info(s.ctx, "datacoord index inspector stopped")
+
+	if s.manifestIndexBackfillInspector != nil {
+		s.manifestIndexBackfillInspector.Stop()
+	}
+	mlog.Info(s.ctx, "datacoord manifest index backfill inspector stopped")
 
 	s.analyzeInspector.Stop()
 	mlog.Info(s.ctx, "datacoord analyze inspector stopped")
@@ -1461,92 +1645,6 @@ func (s *Server) registerMetricsRequest() {
 			return s.indexMeta.GetIndexJSON(collectionID), nil
 		})
 	mlog.Info(s.ctx, "register metrics actions finished")
-}
-
-// loadCollectionFromRootCoord communicates with RootCoord and asks for collection information.
-// collection information will be added to server meta info.
-func (s *Server) loadCollectionFromRootCoord(ctx context.Context, collectionID int64) error {
-	has, err := s.broker.HasCollection(ctx, collectionID)
-	if err != nil {
-		return err
-	}
-	if !has {
-		return merr.WrapErrCollectionNotFound(collectionID)
-	}
-
-	resp, err := s.broker.DescribeCollectionInternal(ctx, collectionID)
-	if err != nil {
-		return err
-	}
-	partitionIDs, err := s.broker.ShowPartitionsInternal(ctx, collectionID)
-	if err != nil {
-		return err
-	}
-
-	properties := make(map[string]string)
-	for _, pair := range resp.Properties {
-		properties[pair.GetKey()] = pair.GetValue()
-	}
-
-	s.meta.AddCollection(&meta.CollectionInfo{
-		ID:             resp.CollectionID,
-		Schema:         resp.Schema,
-		Partitions:     partitionIDs,
-		StartPositions: resp.GetStartPositions(),
-		Properties:     properties,
-		CreatedAt:      resp.GetCreatedTimestamp(),
-		DatabaseName:   resp.GetDbName(),
-		DatabaseID:     resp.GetDbId(),
-		VChannelNames:  resp.GetVirtualChannelNames(),
-	})
-	return nil
-}
-
-func (s *Server) updateBalanceConfigLoop(ctx context.Context) {
-	success := s.updateBalanceConfig()
-	if success {
-		return
-	}
-
-	s.serverLoopWg.Add(1)
-	go func() {
-		defer s.serverLoopWg.Done()
-		ticker := time.NewTicker(Params.DataCoordCfg.CheckAutoBalanceConfigInterval.GetAsDuration(time.Second))
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				mlog.Info(ctx, "update balance config loop exit!")
-				return
-
-			case <-ticker.C:
-				success := s.updateBalanceConfig()
-				if success {
-					return
-				}
-			}
-		}
-	}()
-}
-
-func (s *Server) updateBalanceConfig() bool {
-	r := semver.MustParseRange("<2.3.0")
-	sessions, _, err := s.session.GetSessionsWithVersionRange(typeutil.DataNodeRole, r)
-	if err != nil {
-		mlog.Warn(s.ctx, "check data node version occur error on etcd", mlog.Err(err))
-		return false
-	}
-
-	if len(sessions) == 0 {
-		// only balance channel when all data node's version > 2.3.0
-		Params.Reset(Params.DataCoordCfg.AutoBalance.Key)
-		mlog.Info(s.ctx, "all old data node down, enable auto balance!")
-		return true
-	}
-
-	Params.Save(Params.DataCoordCfg.AutoBalance.Key, "false")
-	mlog.RatedDebug(s.ctx, rate.Limit(10), "old data node exist", mlog.Strings("sessions", lo.Keys(sessions)))
-	return false
 }
 
 func (s *Server) listLoadedSegments(ctx context.Context) ([]int64, error) {

@@ -3,79 +3,33 @@ package snview
 import (
 	"context"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/queryplan/provider"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
-	worknodehandler "github.com/milvus-io/milvus/internal/views/worknode/handler"
-	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
-	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 )
 
-var _ viewpb.ViewQueryServiceServer = (*PChannelViewQueryServer)(nil)
+type PChannelSegmentProvider struct{ manager provider.WALManager }
 
-type PChannelViewQueryServer struct {
-	viewpb.UnimplementedViewQueryServiceServer
-
-	walManager pchannelWALProvider
-	scheduler  viewquery.Scheduler
+func NewPChannelSegmentProvider(manager provider.WALManager) *PChannelSegmentProvider {
+	return &PChannelSegmentProvider{manager}
 }
 
-func NewPChannelViewQueryServer(walManager pchannelWALProvider, scheduler viewquery.Scheduler) *PChannelViewQueryServer {
-	return &PChannelViewQueryServer{
-		walManager: walManager,
-		scheduler:  scheduler,
-	}
-}
-
-func (s *PChannelViewQueryServer) SearchOnView(ctx context.Context, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
-	if req == nil || req.GetShardId() == nil {
-		return viewquery.NewServer(nil, s.scheduler).SearchOnView(ctx, req)
-	}
-	provider, err := s.taskProviderForVChannel(ctx, req.GetShardId().GetVchannel())
+func (p *PChannelSegmentProvider) OpenScope(ctx context.Context, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
+	raw, err := resolveViewWAL(ctx, p.manager, scope.ShardID.VChannel)
 	if err != nil {
 		return nil, err
 	}
-	return viewquery.NewServer(provider, s.scheduler).SearchOnView(ctx, req)
+	segProvider, ok := raw.(viewquery.SegmentHandleProvider)
+	if !ok {
+		return nil, viewerror.NewUnknownError("local WAL for %s does not implement segment provider", scope.ShardID.VChannel)
+	}
+	return segProvider.OpenScope(ctx, scope)
 }
 
-func (s *PChannelViewQueryServer) QueryOnView(ctx context.Context, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
-	if req == nil || req.GetShardId() == nil {
-		return viewquery.NewServer(nil, s.scheduler).QueryOnView(ctx, req)
-	}
-	provider, err := s.taskProviderForVChannel(ctx, req.GetShardId().GetVchannel())
-	if err != nil {
-		return nil, err
-	}
-	return viewquery.NewServer(provider, s.scheduler).QueryOnView(ctx, req)
-}
-
-func (s *PChannelViewQueryServer) taskProviderForVChannel(ctx context.Context, vchannel string) (viewquery.TaskProvider, error) {
-	if s == nil || s.walManager == nil {
+func resolveViewWAL(ctx context.Context, manager provider.WALManager, vchannel string) (wal.WAL, error) {
+	if manager == nil {
 		return nil, viewerror.NewOnShutdownError("view query service is unavailable")
 	}
-	if vchannel == "" {
-		return nil, viewerror.NewUnknownError("empty vchannel")
-	}
-	pchannel, err := worknodehandler.DecodeQueryViewPChannelFromIncomingContext(ctx)
-	if err != nil {
-		return nil, viewerror.NewUnknownError("%s", err.Error())
-	}
-	expectedPChannel := funcutil.ToPhysicalChannel(vchannel)
-	if pchannel.Name != expectedPChannel {
-		return nil, viewerror.NewUnknownError("query view pchannel metadata mismatch, expected %s, got %s", expectedPChannel, pchannel.Name)
-	}
-	rawWAL, err := s.walManager.GetAvailableWAL(pchannel)
-	if err != nil {
-		return nil, viewerror.NewOnShutdownError("local WAL for vchannel %s is unavailable: %s", vchannel, err.Error())
-	}
-	provider, ok := wal.Unwrap(rawWAL).(viewquery.TaskProvider)
-	if !ok {
-		return nil, viewerror.NewUnknownError("local WAL for vchannel %s does not implement view query task provider", vchannel)
-	}
-	return provider, nil
-}
-
-type pchannelWALProvider interface {
-	GetAvailableWAL(channel types.PChannelInfo) (wal.WAL, error)
+	return provider.QueryWriter(ctx, manager, vchannel, false)
 }

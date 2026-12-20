@@ -208,7 +208,12 @@ TEST_F(StorageV2BuildSessionOrderTest, VectorAndOptionalFieldKeepRowIds) {
                             {{index::METRIC_TYPE, "L2"},
                              {knowhere::indexparam::M, 16},
                              {knowhere::indexparam::EFCONSTRUCTION, 96},
+                             {knowhere::meta::RETRIEVE_FRIENDLY, true},
+                             {"refine_quant_type", "NONE"},
                              {"mv_build_minimum_category_size", 128}});
+    // Read at most one binlog per round, then verify the original vectors
+    // and the optional field still agree on row IDs across the boundary.
+    prepared.request.read_batch_bytes = rows / 2 * dim * sizeof(float);
     // Prepare serializes ordinary index params as strings. Optional-field
     // metadata is a typed config value, as produced by AdaptOptionalFields.
     prepared.request.params[PARTITION_KEY_ISOLATION_KEY] = true;
@@ -263,30 +268,33 @@ TEST_F(StorageV2BuildSessionOrderTest, VectorAndOptionalFieldKeepRowIds) {
     // second log. Knowhere selects the isolated partition from the first
     // unmasked row, so pass the full category filter instead of an empty view.
     constexpr int64_t target = rows / 2 + 3;
-    constexpr int64_t tenant2_rows = rows / 4 + rows / 8;
     const auto query = VectorOf(target);
     std::vector<uint8_t> excluded((rows + 7) / 8, 0xff);
+    std::vector<int64_t> expected_rows;
     for (int64_t row = 0; row < rows; ++row) {
         if (row < rows / 4 || (row >= rows / 2 && row < 5 * rows / 8)) {
             excluded[row / 8] &= static_cast<uint8_t>(~(1U << (row % 8)));
+            expected_rows.push_back(row);
         }
     }
+    // Request the entire category to use Knowhere's exhaustive search path.
+    // This checks every row mapping across both binlogs without depending on
+    // approximate HNSW recall for an exact top-1 assertion.
+    const auto topk = static_cast<int64_t>(expected_rows.size());
     SearchResult result;
-    vectors->Search(
-        GenDataset(1, dim, query.data()),
-        index::VectorSearchParams{
-            // An ef covering the whole partition makes the
-            // exact match reachable on any connected graph.
-            .search_params_ = {{knowhere::indexparam::EF, tenant2_rows}},
-            .metric_type_ = "L2",
-            .topk_ = 1},
-        BitsetView(excluded.data(), rows),
-        nullptr,
-        result);
-    ASSERT_EQ(result.seg_offsets_.size(), 1);
-    ASSERT_EQ(result.distances_.size(), 1);
+    vectors->Search(GenDataset(1, dim, query.data()),
+                    index::VectorSearchParams{
+                        .search_params_ = {{knowhere::indexparam::EF, topk}},
+                        .metric_type_ = "L2",
+                        .topk_ = topk},
+                    BitsetView(excluded.data(), rows),
+                    result);
+    ASSERT_EQ(result.seg_offsets_.size(), expected_rows.size());
+    ASSERT_EQ(result.distances_.size(), expected_rows.size());
     EXPECT_EQ(result.seg_offsets_[0], target);
     EXPECT_FLOAT_EQ(result.distances_[0], 0);
+    std::sort(result.seg_offsets_.begin(), result.seg_offsets_.end());
+    EXPECT_EQ(result.seg_offsets_, expected_rows);
 
     // Check the optional scalar's physical row IDs independently of HNSW's
     // category ordering, which is not part of its public reader contract.

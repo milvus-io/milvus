@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -316,7 +317,7 @@ type CompactionPlanHandlerSuite struct {
 
 	mockMeta           *ctask.MockCompactionMeta
 	mockCleaner        *partitionstats.MockPartitionStatsCleaner
-	mockCatalog        *mocks.DataCoordCatalog
+	mockCatalog        *mocks.GenericCatalog
 	compactionTaskMeta *ctask.CompactionTaskMeta
 	mockAlloc          allocator.Allocator
 	handler            *Inspector
@@ -324,11 +325,11 @@ type CompactionPlanHandlerSuite struct {
 }
 
 func (s *CompactionPlanHandlerSuite) SetupTest() {
-	s.mockMeta = ctask.NewMockCompactionMeta(s.T())
+	s.mockMeta = ctask.NewDefaultMockCompactionMeta(s.T())
 	s.mockCleaner = partitionstats.NewMockPartitionStatsCleaner(s.T())
-	s.mockCatalog = mocks.NewDataCoordCatalog(s.T())
+	s.mockCatalog = mocks.NewGenericCatalog(s.T())
 	s.compactionTaskMeta = ctask.NewCompactionTaskMetaOverCatalog(s.mockCatalog)
-	s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil).Maybe()
+	s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Maybe()
 	mockAlloc := allocator.NewMockAllocator(s.T())
 	mockAlloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(1000), nil).Maybe()
 	s.mockAlloc = mockAlloc
@@ -1197,7 +1198,7 @@ func (s *CompactionPlanHandlerSuite) TestCleanCompaction() {
 	for _, test := range tests {
 		task := test.task
 		s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, mock.Anything).Return().Once()
-		s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil)
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 
 		s.handler.executingTasks[1] = task
 		s.Equal(1, len(s.handler.executingTasks))
@@ -1229,7 +1230,7 @@ func (s *CompactionPlanHandlerSuite) TestCleanClusteringCompaction() {
 	s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, mock.Anything).Return().Once()
 	s.mockMeta.EXPECT().UpdateSegmentsInfo(mock.Anything, mock.Anything, mock.Anything).Return(nil)
 	s.mockCleaner.EXPECT().CleanPartitionStatsInfo(mock.Anything, mock.Anything).Return(nil)
-	s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil)
+	s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 
 	s.handler.executingTasks[1] = task
 	s.Equal(1, len(s.handler.executingTasks))
@@ -1274,7 +1275,7 @@ func (s *CompactionPlanHandlerSuite) TestCleanClusteringCompactionCommitFail() {
 		nil, s.mockMeta, s.compactionTaskMeta, nil, nil, nil, s.mockCleaner, s.mockHandler, nil, index.NewTestVersionManager())
 
 	s.mockMeta.EXPECT().GetHealthySegment(mock.Anything, mock.Anything).Return(nil)
-	s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil)
+	s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 	cluster.EXPECT().QueryCompaction(UniqueID(1), &datapb.CompactionStateRequest{PlanID: 1}).Return(
 		&datapb.CompactionPlanResult{
 			PlanID: 1,
@@ -1330,7 +1331,7 @@ func (s *CompactionPlanHandlerSuite) TestKeepClean() {
 		s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, mock.Anything).Return()
 		s.mockMeta.EXPECT().UpdateSegmentsInfo(mock.Anything, mock.Anything, mock.Anything).Return(nil)
 		s.mockCleaner.EXPECT().CleanPartitionStatsInfo(mock.Anything, mock.Anything).Return(errors.New("mock error")).Once()
-		s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil)
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 
 		s.handler.executingTasks[1] = task
 
@@ -1435,7 +1436,7 @@ func TestGetCompactionTasksNum(t *testing.T) {
 	})
 }
 
-func (s *CompactionPlanHandlerSuite) TestCreateCompactTask_BumpSchemaVersionCompaction() {
+func (s *CompactionPlanHandlerSuite) TestAdmitCompactionTask_BumpSchemaVersionCompaction() {
 	s.SetupTest()
 	s.mockMeta.EXPECT().CheckAndSetSegmentsCompacting(mock.Anything, mock.Anything).Return(true, true).Maybe()
 	s.mockMeta.EXPECT().ValidateSegmentStateBeforeCompleteCompactionMutation(mock.Anything).Return(nil).Once()
@@ -1451,13 +1452,13 @@ func (s *CompactionPlanHandlerSuite) TestCreateCompactTask_BumpSchemaVersionComp
 		Type:      datapb.CompactionType_BumpSchemaVersionCompaction,
 	}
 
-	compactTask, err := handler.createCompactTask(t)
+	compactTask, err := handler.admitCompactionTask(t)
 	s.NoError(err)
 	s.NotNil(compactTask)
 	s.Equal(datapb.CompactionType_BumpSchemaVersionCompaction, compactTask.GetTaskProto().GetType())
 }
 
-func (s *CompactionPlanHandlerSuite) TestCreateCompactTaskRejectsSnapshotProtectedInputs() {
+func (s *CompactionPlanHandlerSuite) TestAdmitCompactionTaskRejectsSnapshotProtectedInputs() {
 	tests := []struct {
 		name  string
 		block func(*snapshot.SnapshotMeta)
@@ -1494,7 +1495,7 @@ func (s *CompactionPlanHandlerSuite) TestCreateCompactTaskRejectsSnapshotProtect
 			}})
 			inspector := NewCompactionInspector(mt, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, index.NewTestVersionManager())
 
-			compactTask, err := inspector.createCompactTask(&datapb.CompactionTask{
+			compactTask, err := inspector.admitCompactionTask(&datapb.CompactionTask{
 				PlanID:        10,
 				CollectionID:  100,
 				Type:          datapb.CompactionType_MixCompaction,
@@ -1508,7 +1509,7 @@ func (s *CompactionPlanHandlerSuite) TestCreateCompactTaskRejectsSnapshotProtect
 	}
 }
 
-func (s *CompactionPlanHandlerSuite) TestCreateCompactTask_UnknownType() {
+func (s *CompactionPlanHandlerSuite) TestAdmitCompactionTask_UnknownType() {
 	s.SetupTest()
 
 	mockScheduler := task.NewMockGlobalScheduler(s.T())
@@ -1521,7 +1522,7 @@ func (s *CompactionPlanHandlerSuite) TestCreateCompactTask_UnknownType() {
 		Type:      datapb.CompactionType(9999),
 	}
 
-	compactTask, err := handler.createCompactTask(t)
+	compactTask, err := handler.admitCompactionTask(t)
 	s.Nil(compactTask)
 	s.Error(err)
 	s.True(errors.Is(err, merr.ErrIllegalCompactionPlan))

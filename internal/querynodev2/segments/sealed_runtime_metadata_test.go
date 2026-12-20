@@ -40,7 +40,7 @@ func TestSealedRuntimeMetadataOutlivesPreparingCollection(t *testing.T) {
 			require.Zero(t, data.DeleteRowCount())
 			return nil
 		}).Build()
-		require.NoError(t, (&segmentLoader{}).loadDeltalogs(context.Background(), local, &querypb.SegmentLoadInfo{}))
+		require.NoError(t, (&segmentLoader{}).LoadDeltaLogsWithoutResource(context.Background(), local, &querypb.SegmentLoadInfo{}))
 	})
 	require.True(t, called)
 }

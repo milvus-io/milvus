@@ -14,7 +14,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <barrier>
+#include <future>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "common/FieldMeta.h"
 #include "common/Schema.h"
@@ -24,6 +28,137 @@
 #include "storage/Util.h"
 
 namespace milvus {
+
+TEST(FieldMetaTest, StructTextRequiresTrustedMarker) {
+    proto::schema::FieldSchema field;
+    field.set_fieldid(220);
+    field.set_name("reviews[body]");
+    field.set_data_type(proto::schema::DataType::Array);
+    field.set_element_type(proto::schema::DataType::VarChar);
+    auto* max_length = field.add_type_params();
+    max_length->set_key("max_length");
+    max_length->set_value("64");
+    for (const auto* key : {"enable_match", "enable_analyzer"}) {
+        auto* param = field.add_type_params();
+        param->set_key(key);
+        param->set_value("true");
+    }
+    for (const auto* marker : {"", "false", "TRUE", "1", "true"}) {
+        auto candidate = field;
+        if (*marker) {
+            auto* param = candidate.add_type_params();
+            param->set_key("__array_text_match__");
+            param->set_value(marker);
+        }
+        const auto meta = FieldMeta::ParseFrom(candidate);
+        const bool enabled = std::string_view(marker) == "true";
+        EXPECT_EQ(meta.enable_analyzer(), enabled);
+        EXPECT_EQ(meta.enable_match(), enabled);
+        if (enabled) {
+            EXPECT_EQ(meta.get_analyzer_params(), "{}");
+        } else {
+            EXPECT_THROW(meta.get_analyzer_params(), SegcoreError);
+        }
+        const auto round_trip = FieldMeta::ParseFrom(meta.ToProto());
+        EXPECT_EQ(round_trip.enable_match(), enabled);
+    }
+    field.set_data_type(proto::schema::DataType::VarChar);
+    field.clear_element_type();
+    field.set_name("body");
+    EXPECT_TRUE(FieldMeta::ParseFrom(field).enable_match());
+}
+
+TEST(FieldMetaTest, CopiesShareDescriptionAndKeepIndependentExternalMappings) {
+    proto::schema::FieldSchema schema_proto;
+    schema_proto.set_fieldid(200);
+    schema_proto.set_name("shared_description");
+    schema_proto.set_data_type(proto::schema::DataType::VarChar);
+    schema_proto.mutable_default_value()->set_string_data("default text");
+    auto* max_length = schema_proto.add_type_params();
+    max_length->set_key("max_length");
+    max_length->set_value("1024");
+    auto field = FieldMeta::ParseFrom(schema_proto);
+    auto copy = field;
+
+    EXPECT_EQ(&copy.get_name(), &field.get_name());
+    EXPECT_EQ(&copy.default_value(), &field.default_value());
+    EXPECT_EQ(copy.ToProto().SerializeAsString(),
+              field.ToProto().SerializeAsString());
+    EXPECT_LE(sizeof(FieldMeta), 2 * sizeof(void*));
+
+    copy.set_external_field("physical_column");
+    EXPECT_TRUE(field.get_external_field().empty());
+    EXPECT_EQ(copy.get_external_field(), "physical_column");
+    EXPECT_NE(&copy.get_name(), &field.get_name());
+    EXPECT_EQ(copy.default_value()->string_data(), "default text");
+    EXPECT_EQ(field.default_value()->string_data(), "default text");
+}
+
+TEST(FieldMetaTest, ConcurrentCopiesDetachAfterSchemaRetirement) {
+    proto::schema::FieldSchema text_proto;
+    text_proto.set_fieldid(200);
+    text_proto.set_name("shared_text");
+    text_proto.set_data_type(proto::schema::DataType::VarChar);
+    text_proto.mutable_default_value()->set_string_data("default text");
+    auto* max_length = text_proto.add_type_params();
+    max_length->set_key("max_length");
+    max_length->set_value("1024");
+
+    proto::schema::FieldSchema array_proto;
+    array_proto.set_fieldid(201);
+    array_proto.set_name("shared_array");
+    array_proto.set_data_type(proto::schema::DataType::Array);
+    array_proto.set_element_type(proto::schema::DataType::Array);
+    array_proto.mutable_type_schema()
+        ->mutable_array_element()
+        ->mutable_array_element()
+        ->set_leaf_type(proto::schema::DataType::Int32);
+
+    auto schema = std::make_shared<Schema>();
+    schema->AddField(FieldMeta::ParseFrom(text_proto));
+    schema->AddField(FieldMeta::ParseFrom(array_proto));
+    const auto text = (*schema)[FieldId(200)];
+    const auto array = (*schema)[FieldId(201)];
+    const auto expected_text = text.ToProto().SerializeAsString();
+    const auto expected_array = array.ToProto().SerializeAsString();
+    std::weak_ptr<Schema> weak_schema = schema;
+
+    constexpr int kWorkers = 8;
+    std::barrier start(kWorkers + 1);
+    std::vector<std::future<void>> workers;
+    for (int worker = 0; worker < kWorkers; ++worker) {
+        workers.push_back(std::async(std::launch::async, [&, worker] {
+            start.arrive_and_wait();
+            const auto mapping = "physical_" + std::to_string(worker);
+            for (int iteration = 0; iteration < 128; ++iteration) {
+                auto text_copy = text;
+                auto array_copy = array;
+                EXPECT_EQ(&text_copy.get_name(), &text.get_name());
+                EXPECT_EQ(&array_copy.get_array_type_schema(),
+                          &array.get_array_type_schema());
+                text_copy.set_external_field(mapping);
+                array_copy.set_external_field(mapping);
+                EXPECT_EQ(text_copy.get_external_field(), mapping);
+                EXPECT_EQ(array_copy.get_external_field(), mapping);
+                EXPECT_NE(&text_copy.get_name(), &text.get_name());
+                EXPECT_NE(&array_copy.get_array_type_schema(),
+                          &array.get_array_type_schema());
+                EXPECT_EQ(text_copy.default_value()->string_data(),
+                          "default text");
+                EXPECT_EQ(text.ToProto().SerializeAsString(), expected_text);
+                EXPECT_EQ(array.ToProto().SerializeAsString(), expected_array);
+                EXPECT_TRUE(text.get_external_field().empty());
+                EXPECT_TRUE(array.get_external_field().empty());
+            }
+        }));
+    }
+    schema.reset();
+    EXPECT_TRUE(weak_schema.expired());
+    start.arrive_and_wait();
+    for (auto& worker : workers) {
+        worker.get();
+    }
+}
 
 TEST(FieldMetaTest, NeedLoadReturnsTrueForNormalField) {
     auto field = FieldMeta(FieldName("normal_field"),
@@ -518,7 +653,7 @@ TEST(FieldMetaTest, ShouldLoadFieldExternalFieldIgnoredByLoadFields) {
     EXPECT_FALSE(schema->ShouldLoadField(FieldId(101)));
 }
 
-TEST(FieldMetaTest, ShouldLoadFieldReturnsFalseForBM25FunctionOutput) {
+TEST(FieldMetaTest, BM25FunctionOutputFollowsFieldLoadScope) {
     milvus::proto::schema::CollectionSchema schema_proto;
 
     auto* pk_field = schema_proto.add_fields();
@@ -540,10 +675,12 @@ TEST(FieldMetaTest, ShouldLoadFieldReturnsFalseForBM25FunctionOutput) {
 
     auto schema = Schema::ParseFrom(schema_proto);
 
+    EXPECT_TRUE(schema->IsBM25FunctionOutput(FieldId(101)));
+    EXPECT_FALSE(schema->IsBM25FunctionOutput(FieldId(100)));
     EXPECT_TRUE(schema->ShouldLoadField(FieldId(100)));
-    EXPECT_FALSE(schema->ShouldLoadField(FieldId(101)));
+    EXPECT_TRUE(schema->ShouldLoadField(FieldId(101)));
 
-    schema->UpdateLoadFields({101});
+    schema->UpdateLoadFields({100});
     EXPECT_FALSE(schema->ShouldLoadField(FieldId(101)));
 }
 
@@ -569,6 +706,7 @@ TEST(FieldMetaTest, ShouldLoadFieldIgnoresUnmarkedBM25FunctionOutput) {
     auto schema = Schema::ParseFrom(schema_proto);
 
     EXPECT_TRUE(schema->ShouldLoadField(FieldId(101)));
+    EXPECT_FALSE(schema->IsBM25FunctionOutput(FieldId(101)));
     EXPECT_FALSE(schema->is_function_output(FieldId(101)));
 }
 

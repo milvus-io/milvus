@@ -30,6 +30,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	grpc_middleware "github.com/grpc-ecosystem/go-grpc-middleware"
 	"github.com/prometheus/client_golang/prometheus"
@@ -56,15 +57,18 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
+	querynodehandler "github.com/milvus-io/milvus/internal/querynodev2/client/handler"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/componentutil"
 	"github.com/milvus-io/milvus/internal/util/dependency"
+	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
-	"github.com/milvus-io/milvus/internal/util/streamingutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/testutil"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/queryclient/resolver"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -923,24 +927,35 @@ func checkPartitionInMemory(t *testing.T, ctx context.Context, proxy *Proxy, dbN
 	return false
 }
 
+func TestProxyInitRequiresSession(t *testing.T) {
+	defer mockey.Mock(sessionutil.NewSession).Return(nil).Build().UnPatch()
+	node := &Proxy{ctx: t.Context()}
+
+	require.ErrorIs(t, node.Init(), merr.ErrServiceNotReady)
+	require.Nil(t, node.sched)
+}
+
 func TestProxy(t *testing.T) {
 	var err error
 	paramtable.Init()
 	params := paramtable.Get()
 	testutil.ResetEnvironment()
+	// QueryView sealed resources require committed StorageV3 manifests.
+	previousLoonFFI := params.CommonCfg.UseLoonFFI.GetValue()
+	require.NoError(t, params.Save(params.CommonCfg.UseLoonFFI.Key, "true"))
+	t.Cleanup(func() { _ = params.Save(params.CommonCfg.UseLoonFFI.Key, previousLoonFFI) })
 	paramtable.SetLocalComponentEnabled(typeutil.StreamingNodeRole)
-	streamingutil.SetStreamingServiceEnabled()
-	defer streamingutil.UnsetStreamingServiceEnabled()
 
 	// params.Save(params.EtcdCfg.RequestTimeout.Key, "300000")
 	// params.Save(params.CommonCfg.SessionTTL.Key, "300")
 	// params.Save(params.CommonCfg.SessionRetryTimes.Key, "500")
-	// params.Save(params.CommonCfg.GracefulStopTimeout.Key, "3600")
 
 	params.Save(params.EtcdCfg.RequestTimeout.Key, "300000")
 	params.Save(params.CommonCfg.SessionTTL.Key, "300")
 	params.Save(params.CommonCfg.SessionRetryTimes.Key, "500")
-	params.Save(params.CommonCfg.GracefulStopTimeout.Key, "3600")
+	// This fixture has no second StreamingNode to take over its WALs at shutdown.
+	previousGrace := params.CommonCfg.GracefulStopTimeout.SwapTempValue("1")
+	defer params.CommonCfg.GracefulStopTimeout.SwapTempValue(previousGrace)
 
 	params.RootCoordGrpcServerCfg.IP = "localhost"
 	params.QueryCoordGrpcServerCfg.IP = "localhost"
@@ -959,6 +974,14 @@ func TestProxy(t *testing.T) {
 
 	mlog.Info(context.TODO(), "Initialize parameter table of Proxy")
 
+	// Set up process-wide streaming dependencies before starting any server.
+	metaKV, closeMetaKV, err := kvfactory.OpenMetaKV()
+	require.NoError(t, err)
+	defer closeMetaKV()
+	stopCChannel := cchannel.Register(ctx, metaKV)
+	defer stopCChannel()
+	streaming.Init()
+
 	mix := runMixCoord(ctx, localMsg)
 	mlog.Info(context.TODO(), "running MixCoord ...")
 
@@ -972,8 +995,6 @@ func TestProxy(t *testing.T) {
 	mlog.Info(context.TODO(), "running QueryNode ...")
 
 	time.Sleep(10 * time.Millisecond)
-
-	streaming.Init()
 
 	proxy, err := NewProxy(ctx, factory)
 	assert.NoError(t, err)
@@ -1013,16 +1034,18 @@ func TestProxy(t *testing.T) {
 	proxy.SetMixCoordClient(rootCoordClient)
 	mlog.Info(context.TODO(), "Proxy set mix coordinator client")
 
-	mockShardMgr := shardclient.NewMockShardClientManager(t)
-	mockShardMgr.EXPECT().SetClientCreatorFunc(mock.Anything).Return().Maybe()
-	proxy.shardMgr = mockShardMgr
-
-	proxy.SetQueryNodeCreator(shardclient.DefaultQueryNodeClientCreator)
-	mlog.Info(context.TODO(), "Proxy set query coordinator client")
-
 	proxy.UpdateStateCode(commonpb.StateCode_Initializing)
 	err = proxy.Init()
 	assert.NoError(t, err)
+
+	// This test constructs the Proxy component directly, bypassing the gRPC
+	// server bootstrap which normally installs the QueryView client.
+	viewSN := streaming.WAL().QueryViewClient()
+	viewQN := querynodehandler.NewClient(etcdcli)
+	viewResolver := resolver.NewShardResolverImpl(proxy)
+	proxy.SetViewQueryClient(queryclient.NewLegacyViewQueryClient(
+		queryclient.ViewQueryClientConfig{LoadInfoClient: rootCoordClient}, viewSN,
+		queryclient.NewCompositeViewQueryServiceClient(viewSN, viewQN.QueryViewClient()), viewResolver))
 
 	err = proxy.Start()
 	assert.NoError(t, err)
@@ -1033,6 +1056,9 @@ func TestProxy(t *testing.T) {
 	assert.NoError(t, err)
 	mlog.Info(context.TODO(), "Register proxy done")
 	defer func() {
+		proxy.ViewQueryClient().Close()
+		viewResolver.Close()
+		viewQN.Close()
 		a := []any{mix, qn, dn, sn, proxy}
 		fmt.Println(len(a))
 		// HINT: the order of stopping service refers to the `roles.go` file
@@ -4557,6 +4583,8 @@ func TestProxy_SyncFileResource(t *testing.T) {
 		})
 
 		sourcePath := t.TempDir()
+		previousSource := params.CommonCfg.FileResourceAllowedPath.SwapTempValue(sourcePath)
+		t.Cleanup(func() { params.CommonCfg.FileResourceAllowedPath.SwapTempValue(previousSource) })
 		remotePath := filepath.Join(sourcePath, "remote", "test.whl")
 		wheelContent := []byte("trusted wheel content")
 		downloader := storage.NewLocalChunkManager(objectstorage.RootPath(sourcePath))
@@ -5058,6 +5086,13 @@ func TestProxy_IsDQLQueueFull(t *testing.T) {
 		name:          "query",
 	}))
 	assert.True(t, node.IsDQLQueueFull())
+}
+
+func TestProxy_ExplainSearch_NotHealthy(t *testing.T) {
+	node := &Proxy{}
+	node.UpdateStateCode(commonpb.StateCode_Abnormal)
+	_, err := node.ExplainSearch(context.Background(), &milvuspb.SearchRequest{CollectionName: "c"})
+	assert.ErrorIs(t, err, merr.ErrServiceNotReady)
 }
 
 func getMixCoordClient() *mocks.MockMixCoordClient {

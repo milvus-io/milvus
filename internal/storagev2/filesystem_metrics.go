@@ -30,8 +30,11 @@ import (
 	"strconv"
 	"unsafe"
 
+	"github.com/milvus-io/milvus/internal/util/initcore"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // FilesystemMetrics holds a filesystem metrics snapshot.
@@ -126,7 +129,12 @@ var (
 	propMaxConnections      = C.GoString(C.loon_properties_fs_max_connections)
 	propTLSMinVersion       = C.GoString(C.loon_properties_fs_tls_min_version)
 	propUseCRC32CChecksum   = C.GoString(C.loon_properties_fs_use_crc32c_checksum)
+
+	propAzureForceFlatNamespace = C.GoString(C.loon_properties_fs_azure_force_flat_namespace)
 )
+
+// PropertyFSS3CRTQueueSizes matches PROPERTY_FS_S3_CRT_QUEUE_SIZES in milvus-storage.
+const PropertyFSS3CRTQueueSizes = "fs.s3.crt_queue_sizes"
 
 // makePropertiesFromConfig builds C.LoonProperties from a StorageConfig.
 // Mirrors packed.MakePropertiesFromStorageConfig (cgo types not shareable across packages).
@@ -201,6 +209,10 @@ func makePropertiesFromConfig(storageConfig *indexpb.StorageConfig) (C.LoonPrope
 		keys = append(keys, propMaxConnections)
 		values = append(values, strconv.FormatUint(uint64(maxConns), 10))
 	}
+	if queueSizes := initcore.S3CRTQueueSizes(); queueSizes > 0 {
+		keys = append(keys, PropertyFSS3CRTQueueSizes)
+		values = append(values, strconv.FormatUint(uint64(queueSizes), 10))
+	}
 
 	if v := storageConfig.GetSslTlsMinVersion(); v != "" && v != "default" {
 		keys = append(keys, propTLSMinVersion)
@@ -208,13 +220,20 @@ func makePropertiesFromConfig(storageConfig *indexpb.StorageConfig) (C.LoonPrope
 	}
 	keys = append(keys, propUseCRC32CChecksum)
 	values = append(values, strconv.FormatBool(storageConfig.GetUseCrc32CChecksum()))
+	keys = append(keys, propAzureForceFlatNamespace)
+	values = append(values, strconv.FormatBool(paramtable.Get().MinioCfg.AzureForceFlatNamespace.GetAsBool()))
 
 	if storageConfig.GetStorageType() != "local" {
+		// Match the shared filesystem, which cannot assume a caller's read stage.
+		var talonMode uint32
+		if mask := storageConfig.GetTalonEnabledStages(); mask == 0 || mask == common.TalonStagesAll {
+			talonMode = storageConfig.GetTalonMode()
+		}
 		for _, property := range []struct {
 			key   string
 			value uint32
 		}{
-			{"fs.talon.mode", storageConfig.GetTalonMode()},
+			{"fs.talon.mode", talonMode},
 			{"fs.talon.small_read_threshold", storageConfig.GetTalonSmallReadThreshold()},
 			{"fs.talon.block_size", storageConfig.GetTalonBlockSize()},
 			{"fs.talon.max_idle_per_addr", storageConfig.GetTalonMaxIdlePerAddr()},
@@ -229,13 +248,13 @@ func makePropertiesFromConfig(storageConfig *indexpb.StorageConfig) (C.LoonPrope
 			keys = append(keys, "fs.talon.coordinator")
 			values = append(values, coordinator)
 		}
+		if namespace := storageConfig.GetTalonNamespace(); namespace != "" {
+			keys = append(keys, "fs.talon.namespace")
+			values = append(values, namespace)
+		}
 	}
 
 	count := len(keys)
-	if count == 0 {
-		return C.LoonProperties{}, nil
-	}
-
 	cKeys := make([]*C.char, count)
 	cValues := make([]*C.char, count)
 	for i := 0; i < count; i++ {

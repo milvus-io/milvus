@@ -15,7 +15,9 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -23,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 var _ CompactionTask = (*MixCompactionTask)(nil)
@@ -39,6 +42,12 @@ type MixCompactionTask struct {
 	times *taskcommon.Times
 
 	slotUsage atomic.Int64
+	resource  taskresource.Cache
+
+	// Resource admission is cached. Pin the merge settings for dispatch
+	// even if the PK policy or reader limit changes while queued.
+	useMergeSort        bool
+	maxSegmentMergeSort int
 }
 
 func (t *MixCompactionTask) GetTaskID() int64 {
@@ -51,6 +60,29 @@ func (t *MixCompactionTask) GetTaskType() taskcommon.Type {
 
 func (t *MixCompactionTask) GetTaskState() taskcommon.State {
 	return taskcommon.FromCompactionState(t.GetTaskProto().GetState())
+}
+
+// Sort retains a full segment. Merge streams its inputs.
+func (t *MixCompactionTask) GetTaskResource() taskcommon.Resource {
+	return t.resource.Get(func() (taskcommon.Resource, bool) {
+		taskProto := t.GetTaskProto()
+		if taskProto.GetType() != datapb.CompactionType_SortCompaction {
+			return mergeResource(t.Meta, taskProto, t.compactionParams())
+		}
+		inputs := taskProto.GetInputSegments()
+		segment := t.Meta.GetHealthySegment(context.TODO(), inputs[0])
+		if segment == nil {
+			return taskresource.Default(), false
+		}
+		size := taskresource.EstimateSegmentSize(segment, taskProto.GetSchema())
+		// Sort materializes the entire input. Only use the plan target while
+		// the segment is unsized, and retry the measurement on the next lookup.
+		measured := size > 0
+		if !measured {
+			size = taskresource.BoundedSegmentBasis(0, taskProto.GetMaxSize())
+		}
+		return taskresource.SortCompaction(size, taskProto.GetSchema(), false), measured
+	})
 }
 
 func (t *MixCompactionTask) GetTaskSlot() int64 {
@@ -83,7 +115,7 @@ func (t *MixCompactionTask) GetTaskVersion() int64 {
 	return int64(t.GetTaskProto().GetRetryTimes())
 }
 
-func (t *MixCompactionTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster) {
+func (t *MixCompactionTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
 	plan, err := t.BuildCompactionRequest()
 	if err != nil {
 		mlog.Warn(context.TODO(), "mixCompactionTask failed to build compaction request", mlog.Err(err))
@@ -94,7 +126,7 @@ func (t *MixCompactionTask) CreateTaskOnWorker(nodeID int64, cluster session.Clu
 		return
 	}
 
-	err = cluster.CreateCompaction(nodeID, plan, t.GetTaskProto().GetCollectionID())
+	err = cluster.CreateCompaction(nodeID, plan, t.GetTaskProto().GetCollectionID(), resource)
 	if err != nil {
 		// Compaction tasks may be refused by DataNode because of slot limit. In this case, the node id is reset
 		//  to enable a retry in compaction.checkCompaction().
@@ -122,6 +154,23 @@ func (t *MixCompactionTask) CreateTaskOnWorker(nodeID int64, cluster session.Clu
 
 func (t *MixCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 	task := t.GetTaskProto()
+	// Group registration is the durable result anchor. A worker result or
+	// task-meta response can be lost after it commits; resume without asking
+	// the worker to execute the same logical change again.
+	{
+		m := t.Meta
+		group, err := m.GetCompactionChangeGroup(task)
+		if err != nil {
+			mlog.Warn(m.CompactionContext(), "cannot resume compaction change group", mlog.Int64("planID", task.GetPlanID()), mlog.Err(err))
+			return
+		}
+		if group != nil {
+			if err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_meta_saved), setResultSegments(meta.CompactionGroupResultIDs(group, task))); err == nil {
+				t.processMetaSaved()
+			}
+			return
+		}
+	}
 	result, err := cluster.QueryCompaction(task.GetNodeID(), &datapb.CompactionStateRequest{
 		PlanID: task.GetPlanID(),
 	})
@@ -211,19 +260,55 @@ func NewMixCompactionTask(t *datapb.CompactionTask,
 	compactionTaskMeta *CompactionTaskMeta,
 	ievm index.IndexEngineVersionManager,
 ) *MixCompactionTask {
+	cfg := &paramtable.Get().DataNodeCfg
+	useMergeSort := cfg.UseMergeSort.GetAsBool()
+	if t.GetType() == datapb.CompactionType_MixCompaction && meta.PKLookupPolicyForSchema(t.GetSchema()).FieldID != 0 {
+		// Convert sorted inputs on their next ordinary mix, without an
+		// upgrade rewrite or changing their physical ordering flags.
+		useMergeSort = false
+	}
 	task := &MixCompactionTask{
-		Allocator:          allocator,
-		Meta:               mt,
-		compactionTaskMeta: compactionTaskMeta,
-		ievm:               ievm,
-		times:              taskcommon.NewTimes(),
+		useMergeSort:        useMergeSort,
+		maxSegmentMergeSort: cfg.MaxSegmentMergeSort.GetAsInt(),
+		Allocator:           allocator,
+		Meta:                mt,
+		compactionTaskMeta:  compactionTaskMeta,
+		ievm:                ievm,
+		times:               taskcommon.NewTimes(),
 	}
 	task.taskProto.Store(t)
 	return task
 }
 
 func (t *MixCompactionTask) processMetaSaved() bool {
-	if err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_completed)); err != nil {
+	{
+		m := t.Meta
+		group, err := m.GetCompactionChangeGroup(t.GetTaskProto())
+		if err != nil {
+			return false
+		}
+		if group != nil {
+			switch group.State {
+			case model.SegmentChangeStateStaged, model.SegmentChangeStateReady:
+				if _, materialized := group.SortJobs[t.GetTaskID()]; !materialized {
+					return false
+				}
+			case model.SegmentChangeStateFailed, model.SegmentChangeStateAborted:
+				if err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(group.FailReason)); err != nil {
+					return false
+				}
+				return true
+			}
+		}
+	}
+	var resultOpts []compactionTaskOpt
+	{
+		m := t.Meta
+		if group, err := m.GetCompactionChangeGroup(t.GetTaskProto()); err == nil && group != nil {
+			resultOpts = append(resultOpts, setResultSegments(meta.CompactionGroupResultIDs(group, t.GetTaskProto())))
+		}
+	}
+	if err := t.UpdateAndSaveTaskMeta(append(resultOpts, SetState(datapb.CompactionTaskState_completed))...); err != nil {
 		mlog.Warn(context.TODO(), "mixCompactionTask failed to proccessMetaSaved", mlog.Err(err))
 		return false
 	}
@@ -251,13 +336,20 @@ func (t *MixCompactionTask) SaveSegmentMeta(result *datapb.CompactionPlanResult)
 	meta.NotifySegmentIndexBuild(newSegmentIDs...)
 	meta.NotifySegmentStatsBuild(newSegmentIDs...)
 
-	// The SegmentMeta mutation is committed (inputs dropped, outputs visible,
-	// manifest versions advanced); schedule an asynchronous DataView snapshot
-	// reconciliation. The recompute runs on the latest SegmentMeta, so it
-	// observes both the output publish and the input retirement in one
-	// projection.
-	if mt, ok := t.Meta.(*meta.Meta); ok {
-		mt.RecomputeDataView(context.TODO(), t.GetTaskProto().GetCollectionID())
+	// Legacy mutations publish immediately and need an asynchronous snapshot
+	// reconciliation. Staged results leave the inputs live; the group inspector
+	// owns their later DataView publication and retirement.
+	{
+		mt := t.Meta
+		group, err := mt.GetCompactionChangeGroup(t.GetTaskProto())
+		if err != nil {
+			return err
+		}
+		if group == nil {
+			mt.RecomputeCompactionDataView(context.TODO(), t.GetTaskProto().GetCollectionID())
+		} else {
+			newSegmentIDs = meta.CompactionGroupResultIDs(group, t.GetTaskProto())
+		}
 	}
 
 	err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_meta_saved), setResultSegments(newSegmentIDs))
@@ -326,6 +418,22 @@ func (t *MixCompactionTask) Clean() bool {
 }
 
 func (t *MixCompactionTask) doClean() error {
+	{
+		m := t.Meta
+		group, err := m.GetCompactionChangeGroup(t.GetTaskProto())
+		if err != nil {
+			return err
+		}
+		materialized := false
+		if group != nil {
+			_, materialized = group.SortJobs[t.GetTaskID()]
+		}
+		if group != nil && !group.IsTerminal() && !materialized {
+			if err := m.AbortProducerChange(context.TODO(), group, "compaction task canceled before group publication"); err != nil {
+				return err
+			}
+		}
+	}
 	err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_cleaned))
 	if err != nil {
 		mlog.Warn(context.TODO(), "mixCompactionTask fail to updateAndSaveTaskMeta", mlog.Err(err))
@@ -365,6 +473,13 @@ func (t *MixCompactionTask) SetTask(task *datapb.CompactionTask) {
 	t.taskProto.Store(task)
 }
 
+func (t *MixCompactionTask) compactionParams() compaction.Params {
+	params := compaction.GenParams()
+	params.UseMergeSort = t.useMergeSort
+	params.MaxSegmentMergeSort = t.maxSegmentMergeSort
+	return params
+}
+
 func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, error) {
 	taskProto := t.taskProto.Load().(*datapb.CompactionTask)
 	taskSchema := taskProto.GetSchema()
@@ -372,7 +487,7 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 		return nil, merr.WrapErrIllegalCompactionPlan("compaction task schema is nil")
 	}
 	taskSchemaVersion := taskSchema.GetVersion()
-	compactionParams, err := compaction.GenerateJSONParams(taskSchema)
+	compactionParams, err := t.compactionParams().MarshalForSchema(taskSchema)
 	if err != nil {
 		return nil, err
 	}
@@ -387,8 +502,20 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 		PreAllocatedSegmentIDs:    taskProto.GetPreAllocatedSegmentIDs(),
 		SlotUsage:                 t.GetSlotUsage(),
 		MaxSize:                   taskProto.GetMaxSize(),
+		MaxSegmentRows:            taskProto.GetMaxSegmentRows(),
 		JsonParams:                compactionParams,
 		CurrentScalarIndexVersion: t.ievm.ResolveScalarIndexVersion(),
+	}
+	if taskProto.GetType() == datapb.CompactionType_SortCompaction && len(taskProto.GetInputSegments()) == 1 {
+		{
+			m := t.Meta
+			if g := m.GetSegmentChangeGroupBySegmentID(m.CompactionContext(), taskProto.GetInputSegments()[0]); g != nil && g.AwaitCommitFence {
+				// Pending import rows acquire their effective timestamp at the
+				// commit fence. Their provisional file timestamps must not cause
+				// relative collection TTL to remove rows during preparation.
+				plan.CollectionTtl = 0
+			}
+		}
 	}
 
 	// Both SortCompaction and MixCompaction build text indexes inline and need the analyzer resources in ref mode.
@@ -423,13 +550,23 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 			Field2StatslogPaths: segInfo.GetStatslogs(),
 			Deltalogs:           segInfo.GetDeltalogs(),
 			IsSorted:            segInfo.GetIsSorted(),
-			IsSortedByNamespace: segInfo.GetIsSortedByNamespace(),
 			StorageVersion:      segInfo.GetStorageVersion(),
 			Manifest:            segInfo.GetManifestPath(),
+			FieldLogicalSizes:   meta.SegmentFieldLogicalSizes(segInfo.SegmentInfo),
 			CommitTimestamp:     segInfo.GetCommitTimestamp(),
 		})
 		segIDMap[segID] = segInfo.GetDeltalogs()
 		segments = append(segments, segInfo)
+	}
+
+	input := taskresource.CompactionInputSize(segments, taskSchema)
+	if taskProto.GetType() == datapb.CompactionType_SortCompaction && input > 0 {
+		plan.ReadBasisBytes = input
+	} else {
+		plan.ReadBasisBytes = taskresource.BoundedSegmentBasis(input, plan.GetMaxSize())
+	}
+	if err := meta.WrapPluginContext(taskProto.GetCollectionID(), taskSchema.GetProperties(), plan); err != nil {
+		return nil, err
 	}
 
 	logIDRange, err := PreAllocateBinlogIDs(t.Allocator, segments, taskSchema)
@@ -440,10 +577,6 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 	// BeginLogID is deprecated, but still assign it for compatibility.
 	plan.BeginLogID = logIDRange.Begin
 
-	if err := meta.WrapPluginContext(taskProto.GetCollectionID(), taskSchema.GetProperties(), plan); err != nil {
-		return nil, err
-	}
-
 	mlog.Info(context.TODO(), "Compaction handler refreshed mix compaction plan", mlog.Int64("maxSize", plan.GetMaxSize()),
 		mlog.Any("PreAllocatedLogIDs", logIDRange), mlog.Any("segID2DeltaLogs", segIDMap))
 	return plan, nil
@@ -451,4 +584,39 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 
 func (t *MixCompactionTask) GetSlotUsage() int64 {
 	return t.GetTaskSlot()
+}
+
+// Merge sort retains all delete maps and V1 reader windows. Merge split
+// handles one input at a time.
+func mergeResource(compactionMeta meta.CompactionMeta, taskProto *datapb.CompactionTask, params compaction.Params) (taskcommon.Resource, bool) {
+	schema := taskProto.GetSchema()
+	pk, err := typeutil.GetPrimaryFieldSchema(schema)
+	if err != nil {
+		return taskresource.Default(), false
+	}
+	inputs := taskProto.GetInputSegments()
+	plan := &datapb.CompactionPlan{Schema: schema}
+	segments := make([]*meta.SegmentInfo, 0, len(inputs))
+	var total, largest int64
+	for _, segID := range inputs {
+		segment := compactionMeta.GetHealthySegment(context.TODO(), segID)
+		if segment == nil {
+			return taskresource.Default(), false
+		}
+		segments = append(segments, segment)
+		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
+			IsSorted: segment.GetIsSorted(),
+		})
+		resident := meta.SaturatingAdd(taskresource.CompactionReaderMemory(segment, schema),
+			taskresource.DeleteMapBytes(segment, pk.GetDataType()))
+		total = meta.SaturatingAdd(total, resident)
+		largest = max(largest, resident)
+	}
+	size := taskresource.CompactionInputSize(segments, schema)
+	mergeSort := compaction.CanMergeSort(plan, params)
+	resident := largest
+	if mergeSort {
+		resident = total
+	}
+	return taskresource.MixCompaction(size, resident, taskProto.GetMaxSize(), schema, mergeSort), size > 0
 }

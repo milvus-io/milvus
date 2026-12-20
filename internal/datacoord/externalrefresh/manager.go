@@ -19,6 +19,7 @@ package externalrefresh
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/url"
 	"path"
 	"sync"
@@ -32,8 +33,10 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -127,7 +130,7 @@ type ExternalCollectionRefreshManager interface {
 	// If there's an existing active job for the same collection, it will be canceled
 	// and replaced by the new job (the old job will show "superseded by new job" as fail reason).
 	// This method is called from the WAL callback to ensure distributed consistency.
-	SubmitRefreshJobWithID(ctx context.Context, jobID int64, collectionID int64, collectionName string, externalSource, externalSpec string) (int64, error)
+	SubmitRefreshJobWithID(ctx context.Context, jobID int64, collectionID int64, collectionName string, externalSource, externalSpec string, starts ...map[string]uint64) (int64, error)
 
 	// GetJobProgress returns the job info for the given job_id
 	GetJobProgress(ctx context.Context, jobID int64) (*datapb.ExternalCollectionRefreshJob, error)
@@ -184,11 +187,11 @@ type Manager struct {
 	wg        sync.WaitGroup
 
 	// notifiedJobs tracks jobs whose schema-update callback has already been
-	// delivered. It guards against concurrent invocations of handleJobFinished
-	// from the eager task path and the periodic checker tick — both paths read
-	// collection.Schema before calling schemaUpdater, so without this dedup
-	// they could both observe a stale snapshot (before the WAL broadcast
-	// propagates back into the DataCoord cache) and both broadcast.
+	// delivered. It guards against repeated invocations of handleJobFinished:
+	// each pass reads collection.Schema before calling schemaUpdater, so
+	// without this dedup a later pass could observe a stale snapshot (before
+	// the WAL broadcast propagates back into the DataCoord cache) and
+	// broadcast again.
 	// forgetJob on GC prevents unbounded growth.
 	//
 	// cleanedJobs is the same shape for the OTHER one-time side effect, the
@@ -253,15 +256,16 @@ func NewExternalCollectionRefreshManager(
 
 	// Create internal components with shared refreshMeta. The checker owns
 	// the per-job processing function that drives state aggregation, finish
-	// notification, timeout, and GC. Tasks wired by the inspector call the
-	// checker's per-job entry point synchronously when they reach a terminal
-	// state, so the schema-update callback fires before the task method
-	// returns. The checker still runs the same per-job function periodically
-	// as a safety net for missed events (e.g., after a DataCoord restart).
+	// notification, timeout, and GC. Tasks wired by the inspector ask the
+	// checker to process their job when they reach a terminal state, and the
+	// schema-update callback runs on the checker goroutine. The checker still
+	// runs the same per-job function periodically as a safety net for missed
+	// events (e.g., after a DataCoord restart).
 	// forgetJob releases the per-job dedup entries when the checker GC's
 	// a job, preventing unbounded growth.
 	m.inspector = newRefreshInspector(ctx, refreshMeta, scheduler, closeChan)
 	m.checker = NewRefreshChecker(ctx, mt, indexMeta, refreshMeta, closeChan, m.handleJobFinished, m.applyFinishedJobSegments, m.handleJobFailed, m.forgetJob, m.ensureTasksForInitJob)
+	m.checker.publishJobInfo = m.publishRefreshJob
 	m.inspector.wrapTask = m.wrapTask
 
 	return m
@@ -300,6 +304,13 @@ func (m *Manager) forgetJob(jobID int64) {
 // removal is forgetJob at GC. handleJobFinished, which ensureJobFinishedNotified
 // still fires for such a job, owns the publish.
 func (m *Manager) handleJobFailed(jobID int64) {
+	if m.mt != nil {
+		if g := m.mt.ProducerChangeGroup(model.SegmentChangeSourceExternalRefresh, jobID, ""); g != nil {
+			if err := m.mt.AbortProducerChange(m.ctx, g, "external refresh job failed"); err != nil {
+				mlog.Warn(m.ctx, "cannot reclaim failed external refresh publication", mlog.FieldJobID(jobID), mlog.Err(err))
+			}
+		}
+	}
 	m.cleanupExploreTempOnce(jobID)
 }
 
@@ -369,6 +380,18 @@ func (m *Manager) cleanupExploreTempForJob(jobID int64) {
 // An owned baseline segment absent from both kept and updated results is treated
 // as removed, but a task may classify only the baseline segments it owns.
 func (m *Manager) applyFinishedJobSegments(ctx context.Context, job *datapb.ExternalCollectionRefreshJob) error {
+	if m.mt != nil {
+		if g := m.mt.ProducerChangeGroup(model.SegmentChangeSourceExternalRefresh, job.GetJobId(), ""); g != nil {
+			if g.State == model.SegmentChangeStateCommitted {
+				m.mt.RecomputeDataView(ctx, job.GetCollectionId())
+				return nil
+			}
+			if g.IsTerminal() {
+				return m.mt.RequirePublishedChange(ctx, g)
+			}
+			return nil // A durable job wait marker drives publication later.
+		}
+	}
 	tasks, err := m.refreshMeta.GetCommittedTaskResultsByJobID(job.GetJobId())
 	if err != nil {
 		return err
@@ -415,7 +438,11 @@ func (m *Manager) applyFinishedJobSegments(ctx context.Context, job *datapb.Exte
 	createdSegmentCount := 0
 	keptSegments := make([]int64, 0)
 	updatedSegments := make([]*datapb.SegmentInfo, 0)
+	baseManifests := make(map[int64]string)
 	for _, task := range tasks {
+		for segID, manifestPath := range task.GetOwnedSegmentBaseManifests() {
+			baseManifests[segID] = manifestPath
+		}
 		if task.GetState() != indexpb.JobState_JobStateFinished {
 			return merr.WrapErrServiceInternalMsg("job %d has non-finished task %d in state %s",
 				job.GetJobId(), task.GetTaskId(), task.GetState().String())
@@ -517,20 +544,23 @@ func (m *Manager) applyFinishedJobSegments(ctx context.Context, job *datapb.Exte
 	// self-heals them. Segment-level validation still rejects schema-version
 	// rollback, but drop, rename, or type changes need a schema gate or lock
 	// before they are supported.
-	if err := applyExternalCollectionSegmentUpdateForBaseline(
+	if err := applyExternalCollectionSegmentUpdateWithBaseAtFence(
 		ctx,
 		m.mt,
 		job.GetCollectionId(),
+		job.GetJobId(),
 		baselineSegmentIDs,
 		keptSegments,
 		updatedSegments,
+		baseManifests,
+		job.GetTransformStartAfterTimeticks(),
 		mlog.FieldJobID(job.GetJobId()),
 	); err != nil {
 		return err
 	}
 	// A stats task reads the external source/spec at dispatch. While this
-	// refresh's are still being published, wait for that publish: its
-	// BroadcastAlteredCollection notifies the whole collection.
+	// refresh's are still being published, wait for that publish:
+	// watchCollectionAlters notifies the whole collection.
 	if externalRefreshSchemaVisible(m.mt, job) {
 		for _, segment := range updatedSegments {
 			meta.NotifySegmentStatsBuild(segment.GetID())
@@ -539,14 +569,35 @@ func (m *Manager) applyFinishedJobSegments(ctx context.Context, job *datapb.Exte
 	return nil
 }
 
+// publishRefreshJob retries independently of segment application. A temporary
+// schema or handoff failure must not make committed data a terminal failed job.
+func (m *Manager) publishRefreshJob(ctx context.Context, job *datapb.ExternalCollectionRefreshJob) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	m.handleJobFinished(ctx, job)
+	if !m.checker.refreshedSchemaVisible(job) {
+		return merr.WrapErrServiceNotReadyMsg("external refresh schema is not published")
+	}
+	if g := m.mt.ProducerChangeGroup(model.SegmentChangeSourceExternalRefresh, job.GetJobId(), ""); g != nil {
+		if err := m.mt.RequirePublishedChange(ctx, g); err != nil {
+			return err
+		}
+	}
+	r := resource.Resource()
+	if r == nil {
+		return merr.WrapErrServiceNotReadyMsg("QueryView coordinator is not initialized")
+	}
+	return r.Refresh(ctx, job.GetCollectionId())
+}
+
 // wrapTask builds a scheduler-facing task wrapper around a persisted proto
-// task, wiring the processFinishedJob callback so terminal transitions drive
-// per-job processing synchronously. Single source of truth for task wiring;
+// task, wiring the processFinishedJob callback so terminal transitions wake
+// the checker for that job. Single source of truth for task wiring;
 // used by both createTasksForJob (initial submission) and the inspector
 // (reload/re-enqueue paths).
 func (m *Manager) wrapTask(t *datapb.ExternalCollectionRefreshTask) *refreshExternalCollectionTask {
 	taskWrapper := newRefreshExternalCollectionTask(t, m.refreshMeta, m.mt, m.allocator)
-	taskWrapper.processFinishedJob = m.checker.processJobByID
+	taskWrapper.processFinishedJob = m.checker.requestJobProcessing
 	return taskWrapper
 }
 
@@ -578,12 +629,12 @@ func (m *Manager) Stop() {
 }
 
 // handleJobFinished publishes the refreshed external source/spec for a job
-// whose segments are applied. It is called both eagerly (synchronously from
-// the task path via processJobByID) and from the periodic checker tick. The
+// whose segments are applied. It runs on the checker goroutine, both for jobs
+// the task path requested and from the periodic checker tick. The
 // notifiedJobs dedup map below admits at most ONE schemaUpdater call in
-// flight per jobID, and none at all once one has delivered: concurrent calls
-// from the two paths race on the mutex, the loser sees the jobID already
-// present and short-circuits. The source/spec equality check is a cheap
+// flight per jobID, and none at all once one has delivered: a later call
+// sees the jobID already present and short-circuits. The source/spec
+// equality check is a cheap
 // secondary guard (e.g., for jobs that finished with the same schema as the
 // current collection).
 //
@@ -602,7 +653,7 @@ func (m *Manager) handleJobFinished(ctx context.Context, job *datapb.ExternalCol
 		return
 	}
 
-	// Exactly-once dedup across concurrent eager + periodic paths.
+	// Exactly-once dedup across the requested and periodic passes.
 	m.notifiedMu.Lock()
 	if _, already := m.notifiedJobs[job.GetJobId()]; already {
 		m.notifiedMu.Unlock()
@@ -649,6 +700,12 @@ func (m *Manager) handleJobFinished(ctx context.Context, job *datapb.ExternalCol
 
 	// Get current collection info
 	collection, err := m.collectionGetter(ctx, job.GetCollectionId())
+	if job.GetState() == indexpb.JobState_JobStateFinished && errors.Is(err, merr.ErrCollectionNotFound) {
+		// Completed jobs survive collection deletion and coordinator restart.
+		// There is no schema left to publish; retain dedup until job GC.
+		published = true
+		return
+	}
 	if err != nil || collection == nil {
 		mlog.Warn(ctx, "failed to get collection for schema update after refresh, will retry on the next check",
 			mlog.FieldJobID(job.GetJobId()),
@@ -667,7 +724,7 @@ func (m *Manager) handleJobFinished(ctx context.Context, job *datapb.ExternalCol
 		// Nothing to deliver - the collection already describes this refresh.
 		// That is a delivered publish, so keep the key. The source/spec is already
 		// visible, so the applied segments can be indexed now; otherwise
-		// BroadcastAlteredCollection enqueues them when the publish lands.
+		// watchCollectionAlters enqueues them when the publish lands.
 		published = true
 		meta.NotifyCollectionIndexBuild(m.notifyIndexChan, job.GetCollectionId())
 		return
@@ -728,6 +785,7 @@ func (m *Manager) SubmitRefreshJobWithID(
 	collectionID int64,
 	collectionName string,
 	externalSource, externalSpec string,
+	starts ...map[string]uint64,
 ) (int64, error) {
 	log := mlog.With(
 		mlog.FieldJobID(jobID),
@@ -746,12 +804,10 @@ func (m *Manager) SubmitRefreshJobWithID(
 		return jobID, nil
 	}
 
-	// Get collection info to validate it's an external collection.
-	// collectionGetter handles cache miss by lazy-loading from RootCoord,
-	// which covers the race condition where refresh is triggered before
-	// DataCoord syncs the newly created collection.
+	// Get collection info to validate it's an external collection. A
+	// Dropping collection gets no new refresh job.
 	collection, err := m.collectionGetter(ctx, collectionID)
-	if err != nil || collection == nil {
+	if err != nil || !collection.IsCreated() {
 		log.Warn(ctx, "collection not found", mlog.Err(err))
 		return 0, merr.WrapErrCollectionNotFound(collectionID)
 	}
@@ -796,6 +852,9 @@ func (m *Manager) SubmitRefreshJobWithID(
 		TaskIds:        []int64{},
 	}
 
+	if len(starts) != 0 {
+		job.TransformStartAfterTimeticks = maps.Clone(starts[0])
+	}
 	if err := m.refreshMeta.AddJob(job); err != nil {
 		log.Warn(ctx, "failed to add job to meta", mlog.Err(err))
 		return 0, err
@@ -962,6 +1021,10 @@ func (m *Manager) createTasksForJob(
 		}
 		return nil, merr.WrapErrServiceInternalErr(err, "failed to explore external files")
 	}
+	spec, err := externalspec.ParseExternalSpec(job.GetExternalSpec())
+	if err != nil {
+		return nil, err
+	}
 	if len(allFiles) == 0 {
 		return nil, newNonRetriableJobError("no files found in external source: %s", job.GetExternalSource())
 	}
@@ -988,12 +1051,31 @@ func (m *Manager) createTasksForJob(
 		}
 	}
 
+	baselineFormat := spec.Format
+	var baselineColumns []string
+	if len(baselineSegments) > 0 {
+		collection := m.mt.GetCollection(job.GetCollectionId())
+		if collection == nil {
+			return nil, merr.WrapErrCollectionNotFound(job.GetCollectionId())
+		}
+		// A refresh may replace source/spec; baseline manifests still belong
+		// to the collection's current format until the job finishes.
+		baselineSpec, err := externalspec.ParseExternalSpec(collection.Schema.GetExternalSpec())
+		if err != nil {
+			return nil, merr.Wrap(err, "parse external refresh baseline spec")
+		}
+		baselineFormat = baselineSpec.Format
+		if baselineFormat == externalspec.FormatPaimonTable {
+			// Function outputs use separate, non-Paimon column groups.
+			baselineColumns = packed.GetColumnNamesFromSchema(collection.Schema)
+		}
+	}
 	manifestReadStart := time.Now()
 	segmentFragments, err := packed.BuildCurrentSegmentFragmentsConcurrently(
 		ctx,
 		baselineSegments,
 		meta.CreateStorageConfig(),
-		nil,
+		baselineColumns,
 		externalRefreshManifestReadConcurrency,
 	)
 	if err != nil {
@@ -1007,6 +1089,8 @@ func (m *Manager) createTasksForJob(
 
 	filesPerTask := paramtable.Get().DataCoordCfg.ExternalCollectionFilesPerTask.GetAsInt64()
 	taskPlans, ownershipSummary, err := planExternalRefreshOwnership(
+		spec.Format,
+		baselineFormat,
 		allFiles,
 		segmentFragments,
 		filesPerTask,
@@ -1188,13 +1272,13 @@ func (m *Manager) GetActiveJobByCollectionID(collectionID int64) *datapb.Externa
 func (m *Manager) exploreExternalFiles(
 	ctx context.Context,
 	job *datapb.ExternalCollectionRefreshJob,
-) ([]*datapb.ExternalFileInfo, string, error) {
+) ([]packed.FileInfo, string, error) {
 	// Revalidate source+spec at refresh time: etcd is not a trusted boundary,
 	// and validation rules may have tightened since the collection was created.
 	// Empty source is legal (see typeutil.IsExternalCollection); only validate
 	// when both present.
 	if job.GetExternalSource() != "" {
-		if err := externalspec.ValidateSourceAndSpec(job.GetExternalSource(), job.GetExternalSpec()); err != nil {
+		if err := externalspec.ValidateSourceAndSpec(job.GetExternalSource(), job.GetExternalSpec(), paramtable.Get().CommonCfg.CredentialBrokerPolicy()); err != nil {
 			return nil, "", merr.Wrap(err, "external source/spec failed revalidation")
 		}
 	}
@@ -1204,7 +1288,7 @@ func (m *Manager) exploreExternalFiles(
 	}
 
 	collInfo := m.mt.GetCollection(job.GetCollectionId())
-	if collInfo == nil {
+	if !collInfo.IsCreated() {
 		return nil, "", merr.WrapErrCollectionNotFound(job.GetCollectionId())
 	}
 	if spec.Format == externalspec.FormatMilvusTable {
@@ -1239,15 +1323,7 @@ func (m *Manager) exploreExternalFiles(
 		return nil, "", merr.Wrap(err, "failed to explore files returning manifest path")
 	}
 
-	// Convert to proto type
-	result := make([]*datapb.ExternalFileInfo, len(fileInfos))
-	for i, fi := range fileInfos {
-		result[i] = &datapb.ExternalFileInfo{
-			FilePath: fi.FilePath,
-			NumRows:  fi.NumRows,
-		}
-	}
-	return result, manifestPath, nil
+	return fileInfos, manifestPath, nil
 }
 
 func validateMilvusTableRefreshSchema(job *datapb.ExternalCollectionRefreshJob, targetSchema *schemapb.CollectionSchema) error {
@@ -1271,7 +1347,7 @@ func validateMilvusTableRefreshSchema(job *datapb.ExternalCollectionRefreshJob, 
 	if typeutil.IsExternalCollection(sourceSchema) {
 		return merr.Wrap(errMilvusTableRefreshSchemaInvalid, "source snapshot is an external collection")
 	}
-	if err := typeutil.ValidateMilvusTableSchemaIdentity(targetSchema, sourceSchema, true); err != nil {
+	if err := typeutil.ValidateMilvusTableSchemaIdentity(targetSchema, sourceSchema); err != nil {
 		return merr.Wrap(errMilvusTableRefreshSchemaInvalid,
 			"source schema does not match target collection schema: "+err.Error())
 	}

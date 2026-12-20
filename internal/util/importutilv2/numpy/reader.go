@@ -18,6 +18,7 @@ package numpy
 
 import (
 	"context"
+	"fmt"
 	"io"
 
 	"github.com/samber/lo"
@@ -26,7 +27,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/common"
+	pkgcommon "github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type reader struct {
@@ -38,16 +41,15 @@ type reader struct {
 	fileSize *atomic.Int64
 	paths    []string
 
-	count int64
-	frs   map[int64]*FieldReader // fieldID -> FieldReader
+	count      int64
+	bufferSize int
+	remaining  int64
+	frs        map[int64]*FieldReader // fieldID -> FieldReader
 }
 
-// ValidateSchema rejects a NumPy import that cannot fill the collection or
-// that carries struct data. NumPy carries one file per top-level field and has
-// no form for a struct field, so every struct row is imported as null: a
-// collection with a struct field that is not nullable is rejected, and so is a
-// file named after a struct field or one of its sub-fields, whose data would
-// otherwise be ignored. paths are the files of one NumPy import.
+// ValidateSchema rejects a NumPy import that cannot fill the collection: struct
+// rows it cannot carry, a provided auto-id or function-output field, an
+// unsupported type, or a required field with no file.
 func ValidateSchema(schema *schemapb.CollectionSchema, paths []string) error {
 	for _, structField := range schema.GetStructArrayFields() {
 		if !structField.GetNullable() {
@@ -56,13 +58,62 @@ func ValidateSchema(schema *schemapb.CollectionSchema, paths []string) error {
 				structField.GetName())
 		}
 	}
-	return checkStructFilePaths(schema, paths)
+	if err := checkStructFilePaths(schema, paths); err != nil {
+		return err
+	}
+
+	sourced, all := resolveFieldPaths(schema, paths)
+	nameToField := lo.KeyBy(schema.GetFields(), func(field *schemapb.FieldSchema) string {
+		return field.GetName()
+	})
+	for name := range sourced {
+		field := nameToField[name]
+
+		// auto-id field must not provided
+		if typeutil.IsAutoPKField(field) {
+			return merr.WrapErrImportFailed(
+				fmt.Sprintf("the primary key '%s' is auto-generated, no need to provide", field.GetName()))
+		}
+		// validate function output field
+		if field.GetIsFunctionOutput() {
+			if typeutil.IsBM25FunctionOutputField(field, schema) {
+				return merr.WrapErrImportFailed(
+					fmt.Sprintf("not allowed to provide data for BM25 function output field '%s'", field.GetName()))
+			}
+			if !pkgcommon.GetCollectionAllowInsertNonBM25FunctionOutputs(schema.GetProperties()) {
+				return merr.WrapErrImportFailed(
+					fmt.Sprintf("not allowed to provide data for function output field '%s', "+
+						"set collection property '%s' to enable", field.GetName(), pkgcommon.CollectionAllowInsertNonBM25FunctionOutputs))
+			}
+		}
+		// report an error if user provided the files for unsupported fields
+		if err := checkUnsupportedDataType(field.GetDataType()); err != nil {
+			return err
+		}
+	}
+
+	// this loop is for "are there any fields not provided?"
+	for _, field := range nameToField {
+		// auto-id field, function output field already checked
+		// dynamic field, nullable field, default value field, not provided or provided both ok
+		if typeutil.IsAutoPKField(field) || field.GetIsDynamic() || field.GetIsFunctionOutput() ||
+			field.GetNullable() || field.GetDefaultValue() != nil {
+			continue
+		}
+		// report an error if the collection contains an unsupported field even user doesn't provide a numpy file for the field
+		if err := checkUnsupportedDataType(field.GetDataType()); err != nil {
+			return err
+		}
+		// the other field must be provided
+		if _, ok := sourced[field.GetName()]; !ok {
+			return merr.WrapErrImportFailed(
+				fmt.Sprintf("no file for field: %s, files: %v", field.GetName(), lo.Values(all)))
+		}
+	}
+	return nil
 }
 
 func NewReader(ctx context.Context, cm storage.ChunkManager, schema *schemapb.CollectionSchema, paths []string, bufferSize int) (*reader, error) {
-	if err := ValidateSchema(schema, paths); err != nil {
-		return nil, err
-	}
 	fields := lo.KeyBy(schema.GetFields(), func(field *schemapb.FieldSchema) int64 {
 		return field.GetFieldID()
 	})
@@ -70,51 +121,67 @@ func NewReader(ctx context.Context, cm storage.ChunkManager, schema *schemapb.Co
 	if err != nil {
 		return nil, err
 	}
-	crs := make(map[int64]*FieldReader)
 	readers, err := CreateReaders(ctx, cm, schema, paths)
 	if err != nil {
 		return nil, err
 	}
+	r := &reader{
+		ctx:        ctx,
+		cm:         cm,
+		cmrs:       readers,
+		schema:     schema,
+		fileSize:   atomic.NewInt64(0),
+		paths:      paths,
+		count:      count,
+		bufferSize: bufferSize,
+		frs:        make(map[int64]*FieldReader, len(readers)),
+	}
 	timezone := common.GetSchemaTimezone(schema)
-	for fieldID, r := range readers {
-		cr, err := NewFieldReader(r, fields[fieldID], timezone)
+	for fieldID, file := range readers {
+		cr, err := NewFieldReader(file, fields[fieldID], timezone)
 		if err != nil {
-			for _, opened := range readers {
-				_ = opened.Close()
-			}
+			r.Close()
 			return nil, err
 		}
-		crs[fieldID] = cr
+		rows := int64(cr.npyReader.Header.Descr.Shape[0])
+		if rows < 0 {
+			r.Close()
+			return nil, merr.WrapErrImportFailedMsg("numpy field %q has a negative row count", fields[fieldID].GetName())
+		}
+		if len(r.frs) > 0 && rows != r.remaining {
+			r.Close()
+			return nil, merr.WrapErrImportFailedMsg("numpy field %q has %d rows, expected %d", fields[fieldID].GetName(), rows, r.remaining)
+		}
+		r.remaining = rows
+		r.frs[fieldID] = cr
 	}
-
-	return &reader{
-		ctx:      ctx,
-		cm:       cm,
-		cmrs:     readers,
-		schema:   schema,
-		fileSize: atomic.NewInt64(0),
-		paths:    paths,
-		count:    count,
-		frs:      crs,
-	}, nil
+	return r, nil
 }
 
 func (r *reader) Read() (*storage.InsertData, error) {
-	insertData, err := storage.NewInsertDataWithFunctionOutputField(r.schema)
+	if r.remaining == 0 {
+		return nil, io.EOF
+	}
+	insertData, err := storage.NewInsertDataBuilder(r.schema).WithFunctionOutputFields().WithMemoryTracking().Build()
 	if err != nil {
 		return nil, err
 	}
-	for fieldID, cr := range r.frs {
-		data, validData, err := cr.Next(r.count)
-		if err != nil {
-			return nil, err
+	// The schema's maximum width bounds one decode step. Accumulate complete
+	// column sets until the decoded batch reaches the shared read budget.
+	for r.remaining > 0 {
+		count := min(r.count, r.remaining)
+		for fieldID, cr := range r.frs {
+			data, validData, err := cr.Next(count)
+			if err != nil {
+				return nil, err
+			}
+			if err := insertData.Data[fieldID].AppendRows(data, validData); err != nil {
+				return nil, err
+			}
 		}
-		if data == nil {
-			return nil, io.EOF
-		}
-		err = insertData.Data[fieldID].AppendRows(data, validData)
-		if err != nil {
-			return nil, err
+		r.remaining -= count
+		if common.ReadBatchFull(r.schema, insertData, r.bufferSize) {
+			break
 		}
 	}
 	common.RemoveUnpopulatedFunctionOutputFields(r.schema, insertData)

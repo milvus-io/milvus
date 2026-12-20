@@ -88,6 +88,25 @@ CheckStatus(MgGrepStatus status,
 MgGrepMatchOptions
 ToOptions(const MatchOptions& options) {
     MgGrepMatchOptions out{};
+    out.has_max_count = options.max_count.has_value();
+    out.max_count = options.max_count.value_or(0);
+    out.before_context = options.before_context;
+    out.after_context = options.after_context;
+    switch (options.result_mode) {
+        case ResultMode::Details:
+            out.result_mode = MG_GREP_RESULT_DETAILS;
+            break;
+        case ResultMode::Count:
+            out.result_mode = MG_GREP_RESULT_COUNT;
+            break;
+        case ResultMode::Exists:
+            out.result_mode = MG_GREP_RESULT_EXISTS;
+            break;
+        default:
+            throw GrepError(Status::InvalidArgument,
+                            Operation::Compile,
+                            "unknown result mode");
+    }
     switch (options.pattern_kind) {
         case PatternKind::Regex:
             out.pattern_kind = MG_GREP_PATTERN_REGEX;
@@ -202,8 +221,8 @@ GetLine(const MgGrepResult* handle, size_t text, size_t line) {
                         "line index out of range");
     }
     const auto& value = result.lines[line];
-    if ((value.content.len && !value.content.data) || !value.span_count ||
-        !value.spans) {
+    if ((value.content.len && !value.content.data) ||
+        (value.span_count && !value.spans)) {
         throw GrepError(Status::InternalError,
                         Operation::ReadResult,
                         "invalid Grep line view");
@@ -309,6 +328,32 @@ Plan::CreateSession() const {
     }
 }
 
+std::string
+Plan::ConditionPayload() const {
+    if (!handle_) {
+        throw GrepError(Status::InvalidArgument,
+                        Operation::ReadCondition,
+                        "plan has been moved from");
+    }
+    MgGrepBytes view{};
+    MgGrepError error{};
+    CheckStatus(mg_grep_plan_condition(handle_.get(), &view, &error),
+                Operation::ReadCondition,
+                error);
+    if (!view.data || view.len == 0 || view.len > std::string{}.max_size()) {
+        throw GrepError(Status::InternalError,
+                        Operation::ReadCondition,
+                        "invalid condition payload view");
+    }
+    try {
+        return std::string(reinterpret_cast<const char*>(view.data), view.len);
+    } catch (const std::bad_alloc&) {
+        throw GrepError(Status::AllocationError,
+                        Operation::ReadCondition,
+                        "C++ condition payload allocation failed");
+    }
+}
+
 CancellationToken::CancellationToken(
     std::shared_ptr<detail::SessionState> state)
     : state_(std::move(state)) {
@@ -333,7 +378,15 @@ Result::Deleter::operator()(MgGrepResult* handle) const noexcept {
 }
 bool
 Result::Selected(size_t text) const {
-    return LineCount(text) != 0;
+    return Text(handle_.get(), text).matched;
+}
+uint64_t
+Result::MatchingLineCount(size_t text) const {
+    return Text(handle_.get(), text).count;
+}
+bool
+Result::CountComplete(size_t text) const {
+    return Text(handle_.get(), text).complete;
 }
 size_t
 Result::LineCount(size_t text) const {
@@ -346,6 +399,10 @@ Result::LineNumber(size_t text, size_t line) const {
 uint64_t
 Result::LineStartOffset(size_t text, size_t line) const {
     return GetLine(handle_.get(), text, line).line_start_offset;
+}
+bool
+Result::IsMatch(size_t text, size_t line) const {
+    return GetLine(handle_.get(), text, line).is_match;
 }
 size_t
 Result::SpanCount(size_t text, size_t line) const {

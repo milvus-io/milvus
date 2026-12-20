@@ -14,11 +14,13 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -35,12 +37,12 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
-	"github.com/milvus-io/milvus/internal/datacoord/segment"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	datacoordkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -60,8 +62,10 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -84,6 +88,20 @@ type ServerSuite struct {
 
 	testServer   *Server
 	mockMixCoord *mocks2.MixCoord
+}
+
+func TestPackQueryViewCollectionIndexInfosUsesDeterministicOrder(t *testing.T) {
+	indexes := []*model.Index{
+		{CollectionID: 1, FieldID: 103, IndexID: 30, IndexName: "third"},
+		{CollectionID: 1, FieldID: 101, IndexID: 10, IndexName: "first"},
+		{CollectionID: 1, FieldID: 102, IndexID: 20, IndexName: "second"},
+	}
+
+	infos := packQueryViewCollectionIndexInfos(indexes)
+
+	require.Equal(t, []int64{10, 20, 30}, lo.Map(infos, func(info *indexpb.IndexInfo, _ int) int64 {
+		return info.GetIndexID()
+	}))
 }
 
 func (s *ServerSuite) SetupSuite() {
@@ -115,19 +133,8 @@ func TestServerSuite(t *testing.T) {
 }
 
 func (s *ServerSuite) TestGetFlushState_ByFlushTs() {
-	s.mockMixCoord.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error) {
-		if req.CollectionID == 0 {
-			return &milvuspb.DescribeCollectionResponse{
-				Status:              merr.Success(),
-				CollectionID:        0,
-				VirtualChannelNames: []string{"ch1"},
-			}, nil
-		}
-		return &milvuspb.DescribeCollectionResponse{
-			Status:       merr.Success(),
-			CollectionID: 1,
-		}, nil
-	})
+	s.testServer.meta.AddCollection(&meta.CollectionInfo{ID: 0, VChannelNames: []string{"ch1"}})
+	s.testServer.meta.AddCollection(&meta.CollectionInfo{ID: 1})
 	tests := []struct {
 		description string
 		inTs        Timestamp
@@ -164,11 +171,7 @@ func (s *ServerSuite) TestGetFlushState_ByFlushTs() {
 }
 
 func (s *ServerSuite) TestGetFlushState_ByFlushTsMissingCheckpoint() {
-	s.mockMixCoord.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
-		Status:              merr.Success(),
-		CollectionID:        0,
-		VirtualChannelNames: []string{"missing-cp-channel"},
-	}, nil)
+	s.testServer.meta.AddCollection(&meta.CollectionInfo{ID: 0, VChannelNames: []string{"missing-cp-channel"}})
 
 	resp, err := s.testServer.GetFlushState(context.TODO(), &datapb.GetFlushStateRequest{FlushTs: 13})
 	s.NoError(err)
@@ -295,6 +298,8 @@ func (s *ServerSuite) TestSaveBinlogPathRetriesDataViewPublication() {
 		Level:          datapb.SegmentLevel_L1,
 		NumOfRows:      50,
 		StorageVersion: storage.StorageV3,
+		ManifestPath:   packed.MarshalManifestPath("files/insert_log/100/10/10", 1),
+		DmlPosition:    &msgpb.MsgPosition{ChannelName: "ch1", Timestamp: 2},
 	})
 	require.NoError(s.T(), s.testServer.meta.AddSegment(ctx, seg))
 
@@ -303,7 +308,7 @@ func (s *ServerSuite) TestSaveBinlogPathRetriesDataViewPublication() {
 	// txn also marks the segment invisible, yet the DataView snapshot must
 	// still be published (streaming_version advances unconditionally). This
 	// test therefore runs under the default config.
-	catalog := datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	manager := dataview.NewManager(catalog, nil)
 	_, err := manager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{
 		CollectionID: 100,
@@ -335,6 +340,11 @@ func (s *ServerSuite) TestSaveBinlogPathRetriesDataViewPublication() {
 		SegLevel:        datapb.SegmentLevel_L1,
 		WithFullBinlogs: true,
 		StorageVersion:  storage.StorageV3,
+		ManifestPath:    packed.MarshalManifestPath("files/insert_log/100/10/10", 2),
+		Stats: &datapb.Statistics{FieldLogicalSizes: &datapb.FieldLogicalSizes{
+			Version: 1, RowCount: 100,
+			Fields: map[int64]*datapb.FieldLogicalSize{101: {}},
+		}},
 		Field2BinlogPaths: []*datapb.FieldBinlog{{
 			FieldID: 1,
 			Binlogs: []*datapb.Binlog{{LogID: 1}},
@@ -342,9 +352,20 @@ func (s *ServerSuite) TestSaveBinlogPathRetriesDataViewPublication() {
 		CheckPoints: []*datapb.CheckPoint{{SegmentID: 10, NumOfRows: 100, Position: &msgpb.MsgPosition{
 			ChannelName: "ch1",
 			MsgID:       []byte{1, 2, 3},
-			Timestamp:   1,
+			Timestamp:   3,
 		}}},
 	}
+	stale := proto.CloneOf(req)
+	stale.CheckPoints[0].Position.Timestamp = 1
+	staleResp, err := s.testServer.SaveBinlogPaths(ctx, stale)
+	require.NoError(s.T(), err)
+	require.ErrorIs(s.T(), merr.Error(staleResp), merr.ErrServiceUnavailable)
+	require.Equal(s.T(), commonpb.SegmentState_Growing, s.testServer.meta.GetSegment(ctx, 10).GetState())
+	before, err := manager.Latest(ctx, 100)
+	require.NoError(s.T(), err)
+	_, present := before.Stats(10)
+	require.False(s.T(), present)
+	before.Deref()
 	// The first catalog.Update attempt fails (injected) and the in-function
 	// retry converges on the second attempt, all within this single call:
 	// the caller sees success, the segment is Flushed (and, under the
@@ -364,7 +385,7 @@ func (s *ServerSuite) TestSaveBinlogPathRetriesDataViewPublication() {
 	partition := ref.DataView().GetShards()[0].GetPartitions()[0]
 	require.Equal(s.T(), int64(10), partition.GetPartitionId())
 	require.Equal(s.T(), []int64{10}, partition.GetSegmentIds())
-	// The DataView stats RowNum must match the SegmentInfo row count this txn
+	// The DataView stats RowNum must match the meta.SegmentInfo row count this txn
 	// commits: the meta value was 50 (stale growing-side count), the
 	// checkpoint commits 100, so Stats must surface 100 - not the stale
 	// pre-txn meta value.
@@ -386,6 +407,12 @@ func (s *ServerSuite) TestSaveBinlogPathRetriesDataViewPublication() {
 	require.NotNil(s.T(), ref)
 	partition = ref.DataView().GetShards()[0].GetPartitions()[0]
 	require.Equal(s.T(), []int64{10}, partition.GetSegmentIds())
+	require.NotNil(s.T(), meta.SegmentFieldLogicalSizes(flushed.SegmentInfo).GetFields()[101])
+	req.Stats.FieldLogicalSizes.Fields[101].PayloadBytes = 1
+	resp, err = s.testServer.SaveBinlogPaths(ctx, req)
+	require.NoError(s.T(), err)
+	require.ErrorIs(s.T(), merr.Error(resp), merr.ErrDataIntegrity)
+	require.Zero(s.T(), s.testServer.meta.GetSegment(ctx, 10).GetStats().GetFieldLogicalSizes().GetFields()[101].GetPayloadBytes())
 }
 
 func (s *ServerSuite) TestSaveBinlogPath_StorageVersionImmutable() {
@@ -448,7 +475,7 @@ func (s *ServerSuite) TestSaveBinlogPath_StorageVersionImmutable() {
 }
 
 func (s *ServerSuite) TestSaveBinlogPath_SaveDroppedSegment() {
-	s.testServer.meta.AddCollection(&meta.CollectionInfo{ID: 0})
+	s.testServer.meta.AddCollection(&meta.CollectionInfo{ID: 0, VChannelNames: []string{"ch1"}})
 
 	segments := map[int64]commonpb.SegmentState{
 		0: commonpb.SegmentState_Flushed,
@@ -461,11 +488,12 @@ func (s *ServerSuite) TestSaveBinlogPath_SaveDroppedSegment() {
 			numOfRows = 0
 		}
 		info := &datapb.SegmentInfo{
-			ID:            segID,
-			InsertChannel: "ch1",
-			State:         state,
-			Level:         datapb.SegmentLevel_L1,
-			NumOfRows:     numOfRows,
+			TransformStartAfterTimetick: 10,
+			ID:                          segID,
+			InsertChannel:               "ch1",
+			State:                       state,
+			Level:                       datapb.SegmentLevel_L1,
+			NumOfRows:                   numOfRows,
 		}
 		err := s.testServer.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(info))
 		s.Require().NoError(err)
@@ -492,6 +520,7 @@ func (s *ServerSuite) TestSaveBinlogPath_SaveDroppedSegment() {
 		s.Run(test.description, func() {
 			ctx := context.Background()
 			resp, err := s.testServer.SaveBinlogPaths(ctx, &datapb.SaveBinlogPathsRequest{
+				GrowingTransformStartAfterTimetick: 10,
 				Base: &commonpb.MsgBase{
 					Timestamp: uint64(time.Now().Unix()),
 				},
@@ -515,7 +544,8 @@ func (s *ServerSuite) TestSaveBinlogPath_SaveDroppedSegment() {
 
 func (s *ServerSuite) TestSaveBinlogPath_TextRequiresStorageV3Manifest() {
 	s.testServer.meta.AddCollection(&meta.CollectionInfo{
-		ID: 0,
+		ID:            0,
+		VChannelNames: []string{"ch1"},
 		Schema: &schemapb.CollectionSchema{
 			Fields: []*schemapb.FieldSchema{
 				{FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
@@ -526,29 +556,31 @@ func (s *ServerSuite) TestSaveBinlogPath_TextRequiresStorageV3Manifest() {
 
 	addSegment := func(segmentID int64, state commonpb.SegmentState, storageVersion int64) {
 		err := s.testServer.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(&datapb.SegmentInfo{
-			ID:             segmentID,
-			CollectionID:   0,
-			PartitionID:    1,
-			InsertChannel:  "ch1",
-			State:          state,
-			Level:          datapb.SegmentLevel_L1,
-			NumOfRows:      1,
-			StorageVersion: storageVersion,
+			TransformStartAfterTimetick: 10,
+			ID:                          segmentID,
+			CollectionID:                0,
+			PartitionID:                 1,
+			InsertChannel:               "ch1",
+			State:                       state,
+			Level:                       datapb.SegmentLevel_L1,
+			NumOfRows:                   1,
+			StorageVersion:              storageVersion,
 		}))
 		s.Require().NoError(err)
 	}
 
 	saveBinlog := func(segmentID int64, flushed bool, storageVersion int64, binlogs []*datapb.FieldBinlog) *commonpb.Status {
 		resp, err := s.testServer.SaveBinlogPaths(context.Background(), &datapb.SaveBinlogPathsRequest{
-			Base:              &commonpb.MsgBase{Timestamp: uint64(time.Now().Unix())},
-			SegmentID:         segmentID,
-			CollectionID:      0,
-			PartitionID:       1,
-			Channel:           "ch1",
-			SegLevel:          datapb.SegmentLevel_L1,
-			Flushed:           flushed,
-			StorageVersion:    storageVersion,
-			Field2BinlogPaths: binlogs,
+			GrowingTransformStartAfterTimetick: 10,
+			Base:                               &commonpb.MsgBase{Timestamp: uint64(time.Now().Unix())},
+			SegmentID:                          segmentID,
+			CollectionID:                       0,
+			PartitionID:                        1,
+			Channel:                            "ch1",
+			SegLevel:                           datapb.SegmentLevel_L1,
+			Flushed:                            flushed,
+			StorageVersion:                     storageVersion,
+			Field2BinlogPaths:                  binlogs,
 		})
 		s.NoError(err)
 		return resp
@@ -602,7 +634,7 @@ func (s *ServerSuite) TestSaveBinlogPath_EmptyTextSegmentRetirement() {
 		ID: 10, CollectionID: 100, PartitionID: 1, InsertChannel: "ch1",
 		State: commonpb.SegmentState_Growing, Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3,
 	})))
-	manager := dataview.NewManager(datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "", ""), nil)
+	manager := dataview.NewManager(datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), ""), nil)
 	_, err := manager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{
 		CollectionID: 100, VChannels: []string{"ch1"},
 	})
@@ -690,14 +722,14 @@ func (s *ServerSuite) TestSaveBinlogPath_L0Segment() {
 	seg = s.testServer.meta.GetHealthySegment(context.TODO(), 1)
 	s.NotNil(seg)
 	s.EqualValues(datapb.SegmentLevel_L0, seg.GetLevel())
-	s.Equal(startPosition, seg.GetStartPosition())
+	s.True(proto.Equal(startPosition, seg.GetStartPosition()))
 
 	// Check the catalog too: keeping the boundary only in memory would lose
 	// the L0 delete retention boundary after coordinator recovery.
-	persisted, err := s.testServer.meta.Catalog.ListSegments(ctx, 0)
+	persisted, err := metastore.ListSegments(ctx, s.testServer.meta.Catalog, 0, "")
 	s.Require().NoError(err)
 	s.Require().Len(persisted, 1)
-	s.Equal(startPosition, persisted[0].GetStartPosition())
+	s.True(proto.Equal(startPosition, persisted[0].GetStartPosition()))
 }
 
 func (s *ServerSuite) TestSaveBinlogPath_NormalCase() {
@@ -1006,23 +1038,25 @@ func (s *ServerSuite) TestSaveBinlogPath_FlushedSegmentStaysInvisibleBeforeSortC
 		paramtable.Get().Reset(Params.DataCoordCfg.EnableSortCompaction.Key)
 	})
 
-	s.testServer.meta.AddCollection(&meta.CollectionInfo{ID: 100})
+	s.testServer.meta.AddCollection(&meta.CollectionInfo{ID: 100, VChannelNames: []string{"ch-1"}})
 	seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
-		ID:            10,
-		CollectionID:  100,
-		PartitionID:   20,
-		InsertChannel: "ch-1",
-		State:         commonpb.SegmentState_Growing,
-		Level:         datapb.SegmentLevel_L1,
+		TransformStartAfterTimetick: 10,
+		ID:                          10,
+		CollectionID:                100,
+		PartitionID:                 20,
+		InsertChannel:               "ch-1",
+		State:                       commonpb.SegmentState_Growing,
+		Level:                       datapb.SegmentLevel_L1,
 	})
 	s.Require().NoError(s.testServer.meta.AddSegment(context.Background(), seg))
 
 	status, err := s.testServer.SaveBinlogPaths(context.Background(), &datapb.SaveBinlogPathsRequest{
-		SegmentID:    10,
-		CollectionID: 100,
-		PartitionID:  20,
-		Channel:      "ch-1",
-		SegLevel:     datapb.SegmentLevel_L1,
+		GrowingTransformStartAfterTimetick: 10,
+		SegmentID:                          10,
+		CollectionID:                       100,
+		PartitionID:                        20,
+		Channel:                            "ch-1",
+		SegLevel:                           datapb.SegmentLevel_L1,
 		Field2BinlogPaths: []*datapb.FieldBinlog{{
 			FieldID: 1,
 			Binlogs: []*datapb.Binlog{{
@@ -1094,7 +1128,7 @@ func (s *ServerSuite) TestBootstrapDataViews() {
 	// The declared vchannel skeleton (collectionVChannels) seeds empty shards
 	// for channels without loadable segments.
 	recoverDataViews := func() {
-		catalog := datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		catalog := datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), "")
 		collectionIDs := lo.Map(s.testServer.meta.GetCollections(), func(c *meta.CollectionInfo, _ int) int64 { return c.ID })
 		collectionVChannels := lo.SliceToMap(s.testServer.meta.GetCollections(), func(c *meta.CollectionInfo) (int64, []string) {
 			return c.ID, c.VChannelNames
@@ -1127,48 +1161,6 @@ func (s *ServerSuite) TestBootstrapDataViews() {
 	s.Equal(ref.Version().String(), ref2.Version().String())
 }
 
-func (s *ServerSuite) TestFlush_NormalCase() {
-	req := &datapb.FlushRequest{
-		Base: &commonpb.MsgBase{
-			MsgType:   commonpb.MsgType_Flush,
-			MsgID:     0,
-			Timestamp: 0,
-			SourceID:  0,
-		},
-		DbID:         0,
-		CollectionID: 0,
-	}
-
-	schema := meta.NewTestSchema()
-	s.testServer.meta.AddCollection(&meta.CollectionInfo{ID: 0, Schema: schema, Partitions: []int64{}, VChannelNames: []string{"channel-1"}})
-	allocations, err := s.testServer.segmentManager.AllocSegment(context.TODO(), 0, 1, "channel-1", 1, storage.StorageV1)
-	s.NoError(err)
-	s.EqualValues(1, len(allocations))
-	expireTs := allocations[0].ExpireTime
-	segID := allocations[0].SegmentID
-
-	info, err := s.testServer.segmentManager.AllocNewGrowingSegment(context.TODO(), segment.AllocNewGrowingSegmentRequest{
-		CollectionID:         0,
-		PartitionID:          1,
-		SegmentID:            1,
-		ChannelName:          "channel1-1",
-		StorageVersion:       storage.StorageV1,
-		IsCreatedByStreaming: true,
-	})
-	s.NoError(err)
-	s.NotNil(info)
-
-	resp, err := s.testServer.Flush(context.TODO(), req)
-	s.NoError(err)
-	s.EqualValues(commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
-
-	segment.SetTestRowCount(s.testServer.meta, segID, 1)
-	ids, err := s.testServer.segmentManager.GetFlushableSegments(context.TODO(), "channel-1", expireTs)
-	s.NoError(err)
-	s.EqualValues(1, len(ids))
-	s.EqualValues(segID, ids[0])
-}
-
 func (s *ServerSuite) TestFlush_CollectionNotExist() {
 	req := &datapb.FlushRequest{
 		Base: &commonpb.MsgBase{
@@ -1180,6 +1172,14 @@ func (s *ServerSuite) TestFlush_CollectionNotExist() {
 		DbID:         0,
 		CollectionID: 0,
 	}
+
+	// Flush always goes through the local flush broadcast; the collection
+	// lookup happens after the broadcaster is acquired.
+	bc := &embeddedBroadcastAPI{}
+	patchLock := mockey.Mock((*ddl.Callbacks).StartLocalFlushBroadcast).Return(bc, nil).Build()
+	defer patchLock.UnPatch()
+	patchClose := mockey.Mock((*embeddedBroadcastAPI).Close).Return().Build()
+	defer patchClose.UnPatch()
 
 	resp, err := s.testServer.Flush(context.TODO(), req)
 	s.NoError(err)
@@ -1244,88 +1244,45 @@ func (s *ServerSuite) TestGetSegmentInfo() {
 	s.EqualValues(2, len(resp.Infos[0].Deltalogs))
 }
 
+func (s *ServerSuite) TestFlush_StartBroadcastFailed() {
+	patchLock := mockey.Mock((*ddl.Callbacks).StartLocalFlushBroadcast).
+		Return(nil, merr.WrapErrServiceUnavailable("mock")).Build()
+	defer patchLock.UnPatch()
+
+	resp, err := s.testServer.Flush(context.TODO(), &datapb.FlushRequest{CollectionID: 0})
+	s.NoError(err)
+	s.ErrorIs(merr.Error(resp.GetStatus()), merr.ErrServiceUnavailable)
+}
+
+// AssignSegmentID belonged to the pre-streaming write path. The RPC is still
+// registered, and reports that it is no longer implemented.
 func (s *ServerSuite) TestAssignSegmentID() {
-	s.TearDownTest()
-	const collID = 100
-	const collIDInvalid = 101
-	const partID = 0
-	const channel0 = "channel0"
-
-	s.Run("assign segment normally", func() {
-		s.SetupTest()
-		defer s.TearDownTest()
-
-		schema := meta.NewTestSchema()
-		s.testServer.meta.AddCollection(&meta.CollectionInfo{
-			ID:         collID,
-			Schema:     schema,
-			Partitions: []int64{},
-		})
-		req := &datapb.SegmentIDRequest{
+	req := &datapb.AssignSegmentIDRequest{
+		SegmentIDRequests: []*datapb.SegmentIDRequest{{
 			Count:        1000,
-			ChannelName:  channel0,
-			CollectionID: collID,
-			PartitionID:  partID,
-		}
+			ChannelName:  "channel0",
+			CollectionID: 100,
+			PartitionID:  0,
+		}},
+	}
 
-		resp, err := s.testServer.AssignSegmentID(context.TODO(), &datapb.AssignSegmentIDRequest{
-			NodeID:            0,
-			PeerRole:          "",
-			SegmentIDRequests: []*datapb.SegmentIDRequest{req},
-		})
+	s.Run("unimplemented", func() {
+		s.testServer.meta.AddCollection(&meta.CollectionInfo{ID: 100, Schema: meta.NewTestSchema()})
+
+		resp, err := s.testServer.AssignSegmentID(context.TODO(), req)
 		s.NoError(err)
-		s.EqualValues(1, len(resp.SegIDAssignments))
-		assign := resp.SegIDAssignments[0]
-		s.EqualValues(commonpb.ErrorCode_Success, assign.GetStatus().GetErrorCode())
-		s.EqualValues(collID, assign.CollectionID)
-		s.EqualValues(partID, assign.PartitionID)
-		s.EqualValues(channel0, assign.ChannelName)
-		s.EqualValues(1000, assign.Count)
+		s.ErrorIs(merr.Error(resp.GetStatus()), merr.ErrServiceUnimplemented)
+		s.Empty(resp.GetSegIDAssignments())
+		// No segment is allocated for the request.
+		s.Empty(s.testServer.meta.GetSegmentsOfCollection(context.TODO(), 100))
 	})
 
 	s.Run("with closed server", func() {
-		s.SetupTest()
 		s.TearDownTest()
 
-		req := &datapb.SegmentIDRequest{
-			Count:        100,
-			ChannelName:  channel0,
-			CollectionID: collID,
-			PartitionID:  partID,
-		}
-		resp, err := s.testServer.AssignSegmentID(context.Background(), &datapb.AssignSegmentIDRequest{
-			NodeID:            0,
-			PeerRole:          "",
-			SegmentIDRequests: []*datapb.SegmentIDRequest{req},
-		})
+		resp, err := s.testServer.AssignSegmentID(context.Background(), req)
 		s.NoError(err)
 		s.ErrorIs(merr.Error(resp.GetStatus()), merr.ErrServiceNotReady)
-	})
-
-	s.Run("assign segment with invalid collection", func() {
-		s.SetupTest()
-		defer s.TearDownTest()
-
-		schema := meta.NewTestSchema()
-		s.testServer.meta.AddCollection(&meta.CollectionInfo{
-			ID:         collID,
-			Schema:     schema,
-			Partitions: []int64{},
-		})
-		req := &datapb.SegmentIDRequest{
-			Count:        1000,
-			ChannelName:  channel0,
-			CollectionID: collIDInvalid,
-			PartitionID:  partID,
-		}
-
-		resp, err := s.testServer.AssignSegmentID(context.TODO(), &datapb.AssignSegmentIDRequest{
-			NodeID:            0,
-			PeerRole:          "",
-			SegmentIDRequests: []*datapb.SegmentIDRequest{req},
-		})
-		s.NoError(err)
-		s.EqualValues(1, len(resp.SegIDAssignments))
 	})
 }
 
@@ -1339,112 +1296,25 @@ func TestBroadcastAlteredCollection(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
-	t.Run("test meta non exist", func(t *testing.T) {
-		s := &Server{meta: meta.NewEmptyTestMeta(), notifyStatsChan: make(chan UniqueID, 1)}
-		s.stateCode.Store(commonpb.StateCode_Healthy)
-		ctx := context.Background()
-		req := &datapb.AlterCollectionRequest{
-			CollectionID: 1,
-			PartitionIDs: []int64{1},
-			Properties:   []*commonpb.KeyValuePair{{Key: "k", Value: "v"}},
-		}
-		resp, err := s.BroadcastAlteredCollection(ctx, req)
-		assert.NotNil(t, resp)
-		assert.NoError(t, err)
-		assert.Equal(t, 1, len(s.meta.ListCollections()))
-		assert.Equal(t, UniqueID(1), <-s.notifyStatsChan)
-	})
-
-	t.Run("test update meta", func(t *testing.T) {
+	// Collections are read from RootCoord's meta, so the RPC has nothing to
+	// refresh and must not write the collection it names.
+	t.Run("does not touch collections", func(t *testing.T) {
 		ms := metacache.NewMetaStore(nil)
-		ms.PutCollection(&meta.CollectionInfo{ID: 1})
-		s := &Server{meta: &meta.Meta{MetaStore: ms}, notifyStatsChan: make(chan UniqueID, 1)}
-		s.stateCode.Store(commonpb.StateCode_Healthy)
-		ctx := context.Background()
-		req := &datapb.AlterCollectionRequest{
-			CollectionID: 1,
-			PartitionIDs: []int64{1},
-			Properties:   []*commonpb.KeyValuePair{{Key: "k", Value: "v"}},
-		}
-
-		coll := s.meta.GetCollection(1)
-		assert.NotNil(t, coll)
-		assert.Nil(t, coll.Properties)
-		resp, err := s.BroadcastAlteredCollection(ctx, req)
-		assert.NotNil(t, resp)
-		assert.NoError(t, err)
-		coll = s.meta.GetCollection(1)
-		assert.NotNil(t, coll)
-		assert.NotNil(t, coll.Properties)
-		assert.Equal(t, UniqueID(1), <-s.notifyStatsChan, "an altered schema may add fields that need stats")
-	})
-
-	t.Run("published external source notifies index build", func(t *testing.T) {
-		spec := `{"format":"parquet"}`
-		ms := metacache.NewMetaStore(nil)
-		ms.PutCollection(&meta.CollectionInfo{ID: 100, Schema: externalrefresh.ExternalRefreshIndexSchema("s3://bucket/a", spec)})
-		notifyIndexChan := make(chan UniqueID, 1)
-		s := &Server{meta: &meta.Meta{MetaStore: ms}, notifyIndexChan: notifyIndexChan}
-		s.stateCode.Store(commonpb.StateCode_Healthy)
-		ctx := context.Background()
-
-		resp, err := s.BroadcastAlteredCollection(ctx, &datapb.AlterCollectionRequest{
-			CollectionID: 100,
-			Schema:       externalrefresh.ExternalRefreshIndexSchema("s3://bucket/a", spec),
-		})
-		assert.NoError(t, merr.CheckRPCCall(resp, err))
-		assert.Empty(t, notifyIndexChan)
-
-		resp, err = s.BroadcastAlteredCollection(ctx, &datapb.AlterCollectionRequest{
-			CollectionID: 100,
-			Schema:       externalrefresh.ExternalRefreshIndexSchema("s3://bucket/b", spec),
-		})
-		assert.NoError(t, merr.CheckRPCCall(resp, err))
-		require.Len(t, notifyIndexChan, 1)
-		assert.Equal(t, UniqueID(100), <-notifyIndexChan)
-	})
-
-	// RootCoord rebuilds this request from its authoritative meta on every
-	// alter, so an update must adopt the request's view wholesale. The previous
-	// code kept Partitions/StartPositions/DatabaseName/DatabaseID from the
-	// cached entry, which pinned them to whatever the initial load saw: create
-	// and drop partition never refreshed the partition list, and a rename that
-	// moves a collection to another database left the stale database on the
-	// entry that resource-key locks are built from.
-	t.Run("update adopts the request's partitions and database", func(t *testing.T) {
-		ms := metacache.NewMetaStore(nil)
-		ms.PutCollection(&meta.CollectionInfo{
-			ID:             1,
-			Partitions:     []int64{10},
-			StartPositions: []*commonpb.KeyDataPair{{Key: "ch-0", Data: []byte{1}}},
-			DatabaseName:   "old_db",
-			DatabaseID:     100,
-			VChannelNames:  []string{"ch-0"},
-			CreatedAt:      42,
-		})
+		existing := &meta.CollectionInfo{ID: 1, Partitions: []int64{10}}
+		ms.PutCollection(existing)
 		s := &Server{meta: &meta.Meta{MetaStore: ms}}
 		s.stateCode.Store(commonpb.StateCode_Healthy)
 
-		resp, err := s.BroadcastAlteredCollection(context.Background(), &datapb.AlterCollectionRequest{
-			CollectionID:   1,
-			Schema:         &schemapb.CollectionSchema{Name: "coll", DbName: "new_db"},
-			PartitionIDs:   []int64{10, 11},
-			StartPositions: []*commonpb.KeyDataPair{{Key: "ch-1", Data: []byte{2}}},
-			DbID:           200,
-			VChannels:      []string{"ch-1"},
-			Properties:     []*commonpb.KeyValuePair{{Key: "k", Value: "v"}},
-		})
-		assert.NoError(t, merr.CheckRPCCall(resp, err))
-
-		coll := s.meta.GetCollection(1)
-		assert.Equal(t, []int64{10, 11}, coll.Partitions, "a newly created partition must show up")
-		assert.Equal(t, "new_db", coll.DatabaseName, "a cross-database rename must move the entry")
-		assert.Equal(t, int64(200), coll.DatabaseID)
-		assert.Equal(t, []string{"ch-1"}, coll.VChannelNames)
-		assert.Equal(t, "ch-1", coll.StartPositions[0].GetKey())
-		// The request carries no creation timestamp, so it is the one field the
-		// cached entry still owns.
-		assert.Equal(t, uint64(42), coll.CreatedAt)
+		for _, id := range []int64{1, 2} {
+			resp, err := s.BroadcastAlteredCollection(context.Background(), &datapb.AlterCollectionRequest{
+				CollectionID: id,
+				PartitionIDs: []int64{10, 11},
+				Properties:   []*commonpb.KeyValuePair{{Key: "k", Value: "v"}},
+			})
+			assert.NoError(t, merr.CheckRPCCall(resp, err))
+		}
+		assert.Same(t, existing, s.meta.GetCollection(1))
+		assert.Nil(t, s.meta.GetCollection(2))
 	})
 }
 
@@ -1462,17 +1332,14 @@ func TestServer_GcConfirm(t *testing.T) {
 		s.stateCode.Store(commonpb.StateCode_Healthy)
 
 		m := &meta.Meta{}
-		catalog := mocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
+		catalog := mocks.NewGenericCatalog(t)
+		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 		m.Catalog = catalog
 		m.MetaStore = metacache.NewMetaStore(catalog)
 
-		catalog.On("GcConfirm",
-			mock.Anything,
-			mock.AnythingOfType("int64"),
-			mock.AnythingOfType("int64")).
-			Return(false)
+		// The partition still has a segment.
+		m.MetaStore.PutSegment(&datapb.SegmentInfo{ID: 1, CollectionID: 100, PartitionID: 10000})
 
 		s.meta = m
 
@@ -1487,6 +1354,11 @@ func TestGetRecoveryInfoV2(t *testing.T) {
 	t.Run("test get recovery info with no segments", func(t *testing.T) {
 		svr := newTestServer(t)
 		defer closeTestServer(t, svr)
+		svr.meta.AddCollection(&meta.CollectionInfo{
+			ID:            0,
+			Schema:        meta.NewTestSchema(),
+			VChannelNames: []string{"vchan1"},
+		})
 		svr.mixCoordCreator = func(ctx context.Context) (types.MixCoord, error) {
 			return meta.NewMockMixCoord(), nil
 		}
@@ -1533,7 +1405,8 @@ func TestGetRecoveryInfoV2(t *testing.T) {
 		}
 
 		svr.meta.AddCollection(&meta.CollectionInfo{
-			Schema: meta.NewTestSchema(),
+			Schema:        meta.NewTestSchema(),
+			VChannelNames: []string{"vchan1"},
 		})
 
 		err := svr.meta.UpdateChannelCheckpoint(context.TODO(), "vchan1", &msgpb.MsgPosition{
@@ -1633,8 +1506,9 @@ func TestGetRecoveryInfoV2(t *testing.T) {
 			return meta.NewMockMixCoord(), nil
 		}
 		svr.meta.AddCollection(&meta.CollectionInfo{
-			ID:     0,
-			Schema: meta.NewTestSchema(),
+			ID:            0,
+			Schema:        meta.NewTestSchema(),
+			VChannelNames: []string{"vchan1"},
 		})
 
 		err := svr.meta.UpdateChannelCheckpoint(context.TODO(), "vchan1", &msgpb.MsgPosition{
@@ -1704,7 +1578,8 @@ func TestGetRecoveryInfoV2(t *testing.T) {
 			return meta.NewMockMixCoord(), nil
 		}
 		svr.meta.AddCollection(&meta.CollectionInfo{
-			Schema: meta.NewTestSchema(),
+			Schema:        meta.NewTestSchema(),
+			VChannelNames: []string{"vchan1"},
 		})
 
 		binlogReq := &datapb.SaveBinlogPathsRequest{
@@ -1752,6 +1627,10 @@ func TestGetRecoveryInfoV2(t *testing.T) {
 			Flushed: true,
 		}
 		seg := createSegment(binlogReq.SegmentID, 0, 1, 100, 10, "vchan1", commonpb.SegmentState_Growing)
+		// Native Flush carries the WAL-proven frontier.
+		seg.TransformStartAfterTimetick = 10
+		binlogReq.GrowingTransformStartAfterTimetick = 10
+
 		err := svr.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(seg))
 		assert.NoError(t, err)
 
@@ -1798,7 +1677,8 @@ func TestGetRecoveryInfoV2(t *testing.T) {
 			return meta.NewMockMixCoord(), nil
 		}
 		svr.meta.AddCollection(&meta.CollectionInfo{
-			Schema: meta.NewTestSchema(),
+			Schema:        meta.NewTestSchema(),
+			VChannelNames: []string{"vchan1"},
 		})
 
 		const expectedDataVersion int32 = 7
@@ -1819,6 +1699,8 @@ func TestGetRecoveryInfoV2(t *testing.T) {
 		}
 		seg := createSegment(binlogReq.SegmentID, 0, 1, 100, 10, "vchan1", commonpb.SegmentState_Growing)
 		seg.DataVersion = expectedDataVersion
+		seg.TransformStartAfterTimetick = 10
+		binlogReq.GrowingTransformStartAfterTimetick = 10
 		err := svr.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(seg))
 		assert.NoError(t, err)
 
@@ -1870,8 +1752,9 @@ func TestGetRecoveryInfoV2(t *testing.T) {
 		}
 
 		svr.meta.AddCollection(&meta.CollectionInfo{
-			ID:     0,
-			Schema: meta.NewTestSchema(),
+			ID:            0,
+			Schema:        meta.NewTestSchema(),
+			VChannelNames: []string{"vchan1"},
 		})
 
 		err := svr.meta.UpdateChannelCheckpoint(context.TODO(), "vchan1", &msgpb.MsgPosition{
@@ -1910,8 +1793,9 @@ func TestGetRecoveryInfoV2(t *testing.T) {
 		}
 
 		svr.meta.AddCollection(&meta.CollectionInfo{
-			ID:     0,
-			Schema: meta.NewTestSchema(),
+			ID:            0,
+			Schema:        meta.NewTestSchema(),
+			VChannelNames: []string{"vchan1"},
 		})
 
 		err := svr.meta.UpdateChannelCheckpoint(context.TODO(), "vchan1", &msgpb.MsgPosition{
@@ -1949,8 +1833,9 @@ func TestGetRecoveryInfoV2(t *testing.T) {
 		}
 
 		svr.meta.AddCollection(&meta.CollectionInfo{
-			ID:     0,
-			Schema: meta.NewTestSchema(),
+			ID:            0,
+			Schema:        meta.NewTestSchema(),
+			VChannelNames: []string{"vchan1"},
 		})
 
 		err := svr.meta.UpdateChannelCheckpoint(context.TODO(), "vchan1", &msgpb.MsgPosition{
@@ -1989,8 +1874,9 @@ func TestGetRecoveryInfoV2(t *testing.T) {
 		}
 
 		svr.meta.AddCollection(&meta.CollectionInfo{
-			ID:     0,
-			Schema: meta.NewTestSchema(),
+			ID:            0,
+			Schema:        meta.NewTestSchema(),
+			VChannelNames: []string{"vchan1"},
 		})
 
 		err := svr.meta.UpdateChannelCheckpoint(context.TODO(), "vchan1", &msgpb.MsgPosition{
@@ -2234,13 +2120,13 @@ func TestImportV2(t *testing.T) {
 		assert.True(t, errors.Is(merr.Error(resp.GetStatus()), merr.ErrImportFailed))
 
 		// alloc failed
-		catalog := mocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
+		catalog := mocks.NewGenericCatalog(t)
+		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
 		s.importMeta, err = bulkimport.NewImportMeta(context.TODO(), catalog, nil, nil)
 		assert.NoError(t, err)
 		alloc := allocator.NewMockAllocator(t)
@@ -2268,14 +2154,14 @@ func TestImportV2(t *testing.T) {
 		assert.True(t, errors.Is(merr.Error(resp.GetStatus()), merr.ErrParameterInvalid))
 
 		// job does not exist
-		catalog := mocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+		catalog := mocks.NewGenericCatalog(t)
+		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 		wal := mock_streaming.NewMockWALAccesser(t)
 		b := mock_streaming.NewMockBroadcast(t)
 		wal.EXPECT().Broadcast().Return(b).Maybe()
@@ -2310,6 +2196,44 @@ func TestImportV2(t *testing.T) {
 		assert.Equal(t, int64(0), resp.GetProgress())
 		assert.Equal(t, internalpb.ImportJobState_Failed, resp.GetState())
 		assert.Equal(t, int64(42), resp.GetCollectionId())
+		assert.Equal(t, int64(0), resp.GetLogicalWriteBytes())
+
+		// Read the job once per request, including the per-task progress projection.
+		store := metacache.NewMetaStore(nil)
+		s.meta = &meta.Meta{Ctx: ctx, Segments: meta.NewSegmentsInfo(store), MetaStore: store}
+		for _, version := range []internalpb.ImportVersion{internalpb.ImportVersion_ImportVersionV2, internalpb.ImportVersion_ImportVersionV3} {
+			states := []internalpb.ImportJobState{
+				internalpb.ImportJobState_Pending, internalpb.ImportJobState_PreImporting,
+				internalpb.ImportJobState_AssigningIDRange, internalpb.ImportJobState_Importing,
+				internalpb.ImportJobState_IndexBuilding, internalpb.ImportJobState_Uncommitted,
+				internalpb.ImportJobState_Committing, internalpb.ImportJobState_Failed, internalpb.ImportJobState_Completed,
+			}
+			if version == internalpb.ImportVersion_ImportVersionV3 {
+				states = append(states, internalpb.ImportJobState_Resharding, internalpb.ImportJobState_Planning)
+			} else {
+				states = append(states, internalpb.ImportJobState_Sorting)
+			}
+			for _, state := range states {
+				t.Run(version.String()+"/"+state.String(), func(t *testing.T) {
+					job := &bulkimport.Job{ImportJob: &datapb.ImportJob{
+						JobID: 100, CollectionID: 42, Version: version, State: state, LogicalWriteBytes: 54321,
+					}}
+					imports := bulkimport.NewMockImportMeta(t)
+					imports.EXPECT().GetJob(mock.Anything, int64(100)).Return(job).Once()
+					imports.EXPECT().GetTaskByJob(mock.Anything, int64(100), mock.Anything).Return(nil).Maybe()
+					s.importMeta = imports
+					resp, err := s.GetImportProgress(ctx, &internalpb.GetImportProgressRequest{JobID: "100"})
+					require.NoError(t, err)
+					require.Zero(t, resp.GetStatus().GetCode())
+					if state == internalpb.ImportJobState_Completed {
+						require.Equal(t, state, resp.GetState())
+						require.Equal(t, int64(54321), resp.GetLogicalWriteBytes())
+					} else {
+						require.Zero(t, resp.GetLogicalWriteBytes())
+					}
+				})
+			}
+		}
 	})
 
 	t.Run("ListImports", func(t *testing.T) {
@@ -2322,15 +2246,15 @@ func TestImportV2(t *testing.T) {
 		s.stateCode.Store(commonpb.StateCode_Healthy)
 
 		// normal case
-		catalog := mocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-		catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-		catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
-		catalog.EXPECT().SavePreImportTask(mock.Anything, mock.Anything).Return(nil)
+		catalog := mocks.NewGenericCatalog(t)
+		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
+		catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(nil)
 		s.importMeta, err = bulkimport.NewImportMeta(context.TODO(), catalog, nil, nil)
 		assert.NoError(t, err)
 		var job bulkimport.ImportJob = &bulkimport.Job{
@@ -2604,7 +2528,7 @@ func TestServer_FlushAll(t *testing.T) {
 		bapi.EXPECT().Broadcast(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, msg message.BroadcastMutableMessage) (*types2.BroadcastAppendResult, error) {
 			broadcastMsg = msg
 			require.True(t, msg.IsUnreplicable())
-			require.True(t, msg.BroadcastHeader().AckSyncUp, "FlushAll must wait for consuming-side completion")
+			require.Equal(t, message.BroadcastAckModeSyncUp, msg.BroadcastHeader().AckMode, "FlushAll must wait for consuming-side completion")
 			results := make(map[string]*message.AppendResult)
 			for _, vchannel := range msg.BroadcastHeader().VChannels {
 				results[vchannel] = &message.AppendResult{
@@ -2640,7 +2564,6 @@ func TestServer_FlushAll(t *testing.T) {
 
 		// Register mock balancer for balance.GetWithContext in StartUnreplicableBroadcastWithResourceKeys
 		b := mock_balancer.NewMockBalancer(t)
-		b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil)
 		b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, callback balancer.WatchChannelAssignmentsCallback) error {
 			<-ctx.Done()
 			return ctx.Err()
@@ -3827,7 +3750,7 @@ func TestServer_RestoreSnapshot(t *testing.T) {
 		defer mockBroadcast.UnPatch()
 
 		server := &Server{
-			snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, snapshot.NewRestoreAbsentTargetBroker(t), nil, nil),
+			snapshotManager: snapshot.NewSnapshotManager(snapshot.NewRestoreAbsentTargetMeta(), nil, nil, nil, nil, snapshot.NewRestoreBrokerTarget(), nil, nil),
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 		server.ddl = newDDLCallbacks(server)
@@ -3945,8 +3868,6 @@ func TestServer_CreateSnapshotFlushBroadcast(t *testing.T) {
 		VChannelNames: []string{"p1_100v0", "p2_100v1"},
 	}, nil).Build()
 	defer patchCollection.UnPatch()
-	patchExists := mockey.Mock((*meta.EmbeddedBroker).HasCollection).Return(true, nil).Build()
-	defer patchExists.UnPatch()
 	patchStart := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(&embeddedBroadcastAPI{}, nil).Build()
 	defer patchStart.UnPatch()
 	patchClose := mockey.Mock((*embeddedBroadcastAPI).Close).Return().Build()
@@ -3956,7 +3877,7 @@ func TestServer_CreateSnapshotFlushBroadcast(t *testing.T) {
 		func(_ *embeddedBroadcastAPI, _ context.Context, msg message.BroadcastMutableMessage) (*types2.BroadcastAppendResult, error) {
 			called = true
 			require.Equal(t, message.MessageTypeCreateSnapshot, msg.MessageType())
-			require.True(t, msg.BroadcastHeader().AckSyncUp)
+			require.Equal(t, message.BroadcastAckModeSyncUp, msg.BroadcastHeader().AckMode)
 			// Broadcaster adds CChannel after receiving the caller's data channels.
 			require.ElementsMatch(t, []string{"p1_100v0", "p2_100v1"}, msg.BroadcastHeader().VChannels)
 			return &types2.BroadcastAppendResult{}, nil
@@ -3964,7 +3885,8 @@ func TestServer_CreateSnapshotFlushBroadcast(t *testing.T) {
 	defer patchBroadcast.UnPatch()
 	server := &Server{
 		snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil),
-		handler:         &embeddedHandler{}, broker: &meta.EmbeddedBroker{},
+		handler:         &embeddedHandler{},
+		meta:            meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100}),
 	}
 	server.stateCode.Store(commonpb.StateCode_Healthy)
 	resp, err := server.CreateSnapshot(ctx, &datapb.CreateSnapshotRequest{Name: "snap", CollectionId: 100})
@@ -4136,14 +4058,10 @@ func TestServer_CreateSnapshot_AdditionalCases(t *testing.T) {
 			}).Build()
 		defer mockBroadcast.UnPatch()
 
-		fakeBroker := &meta.EmbeddedBroker{}
-		mockHasCollection := mockey.Mock((*meta.EmbeddedBroker).HasCollection).Return(true, nil).Build()
-		defer mockHasCollection.UnPatch()
-
 		server := &Server{
 			snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil),
 			handler:         fakeHandler,
-			broker:          fakeBroker,
+			meta:            meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100}),
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 
@@ -4193,20 +4111,14 @@ func TestServer_CreateSnapshot_AdditionalCases(t *testing.T) {
 			}).Build()
 		defer mockStartBroadcast.UnPatch()
 
-		hasCollectionCalled := false
-		fakeBroker := &meta.EmbeddedBroker{}
-		mockHasCollection := mockey.Mock((*meta.EmbeddedBroker).HasCollection).To(
-			func(_ *meta.EmbeddedBroker, _ context.Context, collectionID int64) (bool, error) {
-				hasCollectionCalled = true
-				assert.Equal(t, int64(100), collectionID)
-				return false, nil
-			}).Build()
-		defer mockHasCollection.UnPatch()
-
+		// The handler still resolved the collection before the lock; the view
+		// now shows it Dropping.
 		server := &Server{
 			snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil),
 			handler:         fakeHandler,
-			broker:          fakeBroker,
+			meta: meta.NewMetaWithCollections(&meta.CollectionInfo{
+				ID: 100, State: etcdpb.CollectionState_CollectionDropping,
+			}),
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 
@@ -4218,66 +4130,7 @@ func TestServer_CreateSnapshot_AdditionalCases(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Error(t, merr.Error(resp))
 		assert.True(t, errors.Is(merr.Error(resp), merr.ErrCollectionNotFound))
-		assert.True(t, hasCollectionCalled, "collection availability must be checked under the resource lock")
 		assert.False(t, broadcastCalled, "CreateSnapshot must not broadcast after DropCollection wins the lock race")
-	})
-
-	t.Run("collection_recheck_error_after_lock", func(t *testing.T) {
-		ctx := context.Background()
-
-		mockGet := mockey.Mock((*snapshot.Manager).GetSnapshot).Return(
-			nil, merr.WrapErrSnapshotNotFound("race_snapshot", "not found"),
-		).Build()
-		defer mockGet.UnPatch()
-
-		fakeHandler := &embeddedHandler{}
-		mockGetColl := mockey.Mock((*embeddedHandler).GetCollection).Return(
-			&meta.CollectionInfo{
-				ID:           100,
-				DatabaseName: "default",
-				Schema:       &schemapb.CollectionSchema{Name: "test_collection"},
-			}, nil,
-		).Build()
-		defer mockGetColl.UnPatch()
-
-		broadcastCalled := false
-		mockBroadcaster := &embeddedBroadcastAPI{}
-		mockClose := mockey.Mock((*embeddedBroadcastAPI).Close).Return().Build()
-		defer mockClose.UnPatch()
-		mockDoBroadcast := mockey.Mock((*embeddedBroadcastAPI).Broadcast).To(
-			func(_ *embeddedBroadcastAPI, _ context.Context, _ message.BroadcastMutableMessage) (*types2.BroadcastAppendResult, error) {
-				broadcastCalled = true
-				return &types2.BroadcastAppendResult{}, nil
-			}).Build()
-		defer mockDoBroadcast.UnPatch()
-		mockStartBroadcast := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
-			func(ctx context.Context, keys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
-				return mockBroadcaster, nil
-			}).Build()
-		defer mockStartBroadcast.UnPatch()
-
-		fakeBroker := &meta.EmbeddedBroker{}
-		mockHasCollection := mockey.Mock((*meta.EmbeddedBroker).HasCollection).Return(
-			false, errors.New("rootcoord unavailable"),
-		).Build()
-		defer mockHasCollection.UnPatch()
-
-		server := &Server{
-			snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil),
-			handler:         fakeHandler,
-			broker:          fakeBroker,
-		}
-		server.stateCode.Store(commonpb.StateCode_Healthy)
-
-		resp, err := server.CreateSnapshot(ctx, &datapb.CreateSnapshotRequest{
-			Name:         "race_snapshot",
-			CollectionId: 100,
-		})
-
-		assert.NoError(t, err)
-		assert.Error(t, merr.Error(resp))
-		assert.Contains(t, resp.GetReason(), "rootcoord unavailable")
-		assert.False(t, broadcastCalled, "CreateSnapshot must not broadcast if the lock-held collection recheck fails")
 	})
 }
 
@@ -4482,15 +4335,11 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		cm.EXPECT().Size(mock.Anything, mock.Anything).Return(int64(len(jsonBytes)), nil).Maybe()
 		cm.EXPECT().Read(mock.Anything, mock.Anything).Return(jsonBytes, nil).Maybe()
 		m.ChunkManager = cm
-		if b == nil {
-			// CommitBackfillResult describes the collection before classification;
-			// a nil broker stands in for tests that do not exercise the broker.
-			mockBroker := broker.NewMockBroker(t)
-			mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-				Return(&milvuspb.DescribeCollectionResponse{
-					Status: merr.Success(), DbName: "default", CollectionName: "c",
-				}, nil).Maybe()
-			b = mockBroker
+		if m.GetCollection(100) == nil {
+			// CommitBackfillResult reads the collection before classification;
+			// tests that do not set up the view get collection 100 without a
+			// schema, which skips field validation.
+			m.AddCollection(&meta.CollectionInfo{ID: 100, DatabaseName: "default"})
 		}
 		s := &Server{
 			meta:   m,
@@ -4498,6 +4347,20 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		}
 		s.stateCode.Store(commonpb.StateCode_Healthy)
 		return s
+	}
+
+	// onCollectionRead runs fn with the 1-based count of each collection read
+	// CommitBackfillResult makes (the fast-fail read, then the re-check before
+	// each commit batch), so a test can interleave a change between them.
+	onCollectionRead := func(fn func(call int)) func() {
+		calls := 0
+		patch := mockey.Mock((*meta.Meta).GetCollectionOrNotFound).To(
+			func(m *meta.Meta, collectionID UniqueID) (*meta.CollectionInfo, error) {
+				calls++
+				fn(calls)
+				return m.GetCollection(collectionID), nil
+			}).Build()
+		return func() { patch.UnPatch() }
 	}
 
 	// captureManifestCommits intercepts meta.CommitSegmentManifests so tests can
@@ -4568,12 +4431,7 @@ func TestServer_CommitBackfillResult(t *testing.T) {
         }`
 
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status:         merr.Success(),
-				DbName:         "default",
-				CollectionName: "test_collection",
-			}, nil).Maybe()
+		m.AddCollection(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "test_collection"}})
 
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
@@ -4603,6 +4461,59 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		}
 	})
 
+	t.Run("v3_prepared_revision_does_not_read_manifests", func(t *testing.T) {
+		ctx := t.Context()
+		mt, _, err := index.NewMemoryMetaWithIndex(t)
+		require.NoError(t, err)
+		const summarizedBase = "/seg/1001"
+		const markerOnlyBase = "/seg/1002"
+		summary := &datapb.SegmentIndexSummary{IndexId: 1, FieldId: 2, BuildId: 3, HasArtifact: true}
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 1001, CollectionID: 100, State: commonpb.SegmentState_Flushed,
+			StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath(summarizedBase, 1),
+			ManifestHasIndex: true, IndexSummaries: []*datapb.SegmentIndexSummary{summary},
+		})))
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 1002, CollectionID: 100, State: commonpb.SegmentState_Flushed,
+			StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath(markerOnlyBase, 1),
+			ManifestHasIndex: true,
+		})))
+
+		var reads atomic.Int32
+		defer mockey.Mock(packed.GetManifestIndexInfosAsync).To(
+			func(context.Context, *packed.ManifestIOContext, string, *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error) {
+				reads.Add(1)
+				return nil, merr.ErrStorage
+			}).Build().UnPatch()
+		defer mockey.Mock(packed.ReadManifestColumnGroups).To(
+			func(string, *indexpb.StorageConfig) ([]packed.ColumnGroupEntry, error) {
+				reads.Add(1)
+				return nil, merr.ErrStorage
+			}).Build().UnPatch()
+
+		// One result carries a source fence. The other uses the original unfenced form.
+		const resultJSON = `{"success":true,"collectionId":100,"segments":{
+			"1001":{"sourceVersion":1,"version":2,"outputPath":"x"},
+			"1002":{"version":3,"outputPath":"x"}
+		}}`
+		server := newServerForCommit(t, mt, broker.NewMockBroker(t), []byte(resultJSON))
+		resp, err := server.CommitBackfillResult(ctx, &datapb.CommitBackfillResultRequest{ResultPath: "s3a://bkt/result.json"})
+		require.NoError(t, err)
+		require.Zero(t, reads.Load())
+		require.NoError(t, merr.Error(resp.GetStatus()))
+		require.EqualValues(t, 2, resp.GetCommittedSegments())
+		require.Zero(t, resp.GetFailedSegments())
+		summarized := mt.GetSegment(ctx, 1001)
+		require.Equal(t, packed.MarshalManifestPath(summarizedBase, 2), summarized.GetManifestPath())
+		require.True(t, summarized.GetManifestHasIndex())
+		require.Len(t, summarized.GetIndexSummaries(), 1)
+		require.True(t, proto.Equal(summary, summarized.GetIndexSummaries()[0]))
+		markerOnly := mt.GetSegment(ctx, 1002)
+		require.Equal(t, packed.MarshalManifestPath(markerOnlyBase, 3), markerOnly.GetManifestPath())
+		require.True(t, markerOnly.GetManifestHasIndex())
+		require.Empty(t, markerOnly.GetIndexSummaries())
+	})
+
 	// Unhealthy state: reject without reading anything.
 	t.Run("server_not_healthy", func(t *testing.T) {
 		ctx := context.Background()
@@ -4623,8 +4534,9 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		require.NoError(t, err)
 		m.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 			ID: 903, CollectionID: 100, State: commonpb.SegmentState_Flushed,
-			StorageVersion: storage.StorageV3,
-			ManifestPath:   packed.MarshalManifestPath("/seg/903", 1),
+			StorageVersion: storage.StorageV3, NumOfRows: 1,
+			ManifestPath: packed.MarshalManifestPath("/seg/903", 1), FieldLogicalSizesManifest: packed.MarshalManifestPath("/seg/903", 1),
+			Stats: &datapb.Statistics{FieldLogicalSizes: &datapb.FieldLogicalSizes{Version: 1, RowCount: 1, Fields: map[int64]*datapb.FieldLogicalSize{100: {PayloadBytes: 9}}}},
 		}})
 		jsonStr := `{
           "success": true,
@@ -4634,10 +4546,6 @@ func TestServer_CommitBackfillResult(t *testing.T) {
           }
         }`
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status: merr.Success(), DbName: "default", CollectionName: "c",
-			}, nil).Maybe()
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
 		var recomputeCalls int
@@ -4654,6 +4562,7 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		assert.True(t, merr.Ok(resp.GetStatus()))
 		assert.Equal(t, int32(1), resp.GetCommittedSegments())
 		assert.Equal(t, 1, recomputeCalls, "a V3 commit must recompute the DataView")
+		assert.Nil(t, m.GetSegment(ctx, 903).GetStats().GetFieldLogicalSizes())
 	})
 
 	// V2 metadata updates use the same notification path. Reconciliation of an
@@ -4683,10 +4592,6 @@ func TestServer_CommitBackfillResult(t *testing.T) {
           }
         }`
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status: merr.Success(), DbName: "default", CollectionName: "c",
-			}, nil).Maybe()
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
 		var recomputeCalls int
@@ -4727,13 +4632,7 @@ func TestServer_CommitBackfillResult(t *testing.T) {
           }
         }`
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status:         merr.Success(),
-				DbName:         "default",
-				CollectionName: "c",
-				Schema:         &schemapb.CollectionSchema{Version: 5},
-			}, nil).Maybe()
+		m.AddCollection(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "c", Version: 5}})
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
 		wal := mock_streaming.NewMockWALAccesser(t)
@@ -4772,13 +4671,7 @@ func TestServer_CommitBackfillResult(t *testing.T) {
           }
         }`
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status:         merr.Success(),
-				DbName:         "default",
-				CollectionName: "c",
-				Schema:         &schemapb.CollectionSchema{Version: 5},
-			}, nil).Maybe()
+		m.AddCollection(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "c", Version: 5}})
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
 		captured, unpatch := captureManifestCommits(t)
@@ -4824,21 +4717,15 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		// before the batch commit) sees version 6, as if an alter/drop-function
 		// committed between the two.
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status:         merr.Success(),
-				DbName:         "default",
-				CollectionName: "c",
-				Schema:         &schemapb.CollectionSchema{Version: 5},
-			}, nil).Once()
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status:         merr.Success(),
-				DbName:         "default",
-				CollectionName: "c",
-				Schema:         &schemapb.CollectionSchema{Version: 6},
-			}, nil).Once()
+		m.AddCollection(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "c", Version: 5}})
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
+
+		unpatchRead := onCollectionRead(func(call int) {
+			if call == 2 {
+				m.AddCollection(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "c", Version: 6}})
+			}
+		})
+		defer unpatchRead()
 
 		resp, err := server.CommitBackfillResult(ctx, &datapb.CommitBackfillResultRequest{
 			ResultPath: "s3a://bkt/result.json",
@@ -4874,13 +4761,7 @@ func TestServer_CommitBackfillResult(t *testing.T) {
           }
         }`
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status:         merr.Success(),
-				DbName:         "default",
-				CollectionName: "c",
-				Schema:         &schemapb.CollectionSchema{Version: 9},
-			}, nil).Maybe()
+		m.AddCollection(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "c", Version: 9}})
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
 		captured, unpatch := captureManifestCommits(t)
@@ -4978,12 +4859,6 @@ func TestServer_CommitBackfillResult(t *testing.T) {
           }
         }`
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status:         merr.Success(),
-				DbName:         "default",
-				CollectionName: "c",
-			}, nil).Maybe()
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
 		captured, unpatch := captureManifestCommits(t)
@@ -5033,10 +4908,6 @@ func TestServer_CommitBackfillResult(t *testing.T) {
           }
         }`
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status: merr.Success(), DbName: "default", CollectionName: "c",
-			}, nil).Maybe()
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
 		resp, err := server.CommitBackfillResult(ctx, &datapb.CommitBackfillResultRequest{
@@ -5063,9 +4934,9 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 	})
 
 	// A large V2 result is dispatched in bounded UpdateSegmentsInfo batches
-	// (each holding segMu for at most maxBackfillCommitBatch records) instead of
-	// one unbounded call, so a big result cannot block flush/compaction meta
-	// writes for the whole commit.
+	// (each holding the writer locks of at most maxBackfillCommitBatch
+	// segments) instead of one unbounded call, so a big result cannot block
+	// flush/compaction meta writes for the whole commit.
 	t.Run("v2_batched_update_segments_info", func(t *testing.T) {
 		ctx := context.Background()
 		m, _, err := index.NewMemoryMetaWithIndex(t)
@@ -5088,10 +4959,6 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		}
 		b.WriteString(`}}`)
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status: merr.Success(), DbName: "default", CollectionName: "c",
-			}, nil).Maybe()
 		server := newServerForCommit(t, m, mockBroker, []byte(b.String()))
 
 		var updateCalls int
@@ -5172,10 +5039,6 @@ func TestServer_CommitBackfillResult(t *testing.T) {
           }
         }`
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status: merr.Success(), DbName: "default", CollectionName: "c",
-			}, nil).Maybe()
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
 		captured, unpatch := captureManifestCommits(t)
@@ -5289,6 +5152,214 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		assert.Contains(t, resp.GetSegmentStatuses()[0].GetReason(), "not greater than current")
 	})
 
+	t.Run("v3_measured_replace_replays_after_null_count_pruning", func(t *testing.T) {
+		ctx := t.Context()
+		root := t.TempDir()
+		setSegmentChangeTestParam(t, &Params.CommonCfg.StorageType, "local")
+		setSegmentChangeTestParam(t, &Params.LocalStorageCfg.Path, root)
+		base := path.Join(root, "seg804")
+		original, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), meta.CreateStorageConfig(), &packed.ManifestUpdates{ColumnGroups: []packed.ColumnGroupEntry{{
+			Columns: []string{"105"}, Format: "parquet", Files: []packed.ColumnGroupFileEntry{{Path: path.Join(base, "_data", "old.parquet"), EndIndex: 10}},
+		}}})
+		require.NoError(t, err)
+		m, _, err := index.NewMemoryMetaWithIndex(t)
+		require.NoError(t, err)
+		m.AddCollection(&meta.CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{Version: 7, Fields: []*schemapb.FieldSchema{
+			{FieldID: 105, Name: "v", DataType: schemapb.DataType_FloatVector},
+		}}})
+		require.NoError(t, m.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID: 804, CollectionID: 100, State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3, NumOfRows: 10, ManifestPath: original,
+			Stats: &datapb.Statistics{InsertBinlogCount: 1, InsertBinlogSize: 400, LoadResource: &datapb.LoadResourceStatistics{
+				ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 7, FieldIds: []int64{105}, MemorySize: 400}},
+			}},
+		}}))
+		result := fmt.Sprintf(`{"success":true,"collectionId":100,"schemaVersion":7,"statsContractVersion":1,"segments":{"804":{"rowCount":10,
+            "ops":[{"type":"replace","columns":["105"],"format":"parquet","files":[{"path":%[1]q,"endIndex":10}]}],
+            "writeStats":{"baseVersion":1,"groups":[{"fieldIds":[105],"format":"parquet","files":[{"path":%[1]q,"endIndex":10,"memorySize":800,"fields":{"105":{"nullCount":0}}}]}]}}}}`, path.Join(base, "_data", "new.parquet"))
+		server := newServerForCommit(t, m, nil, []byte(result))
+		req := &datapb.CommitBackfillResultRequest{ResultPath: "result.json"}
+		resp, err := server.CommitBackfillResult(ctx, req)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, resp.GetCommittedSegments(), "%v", resp.GetSegmentStatuses())
+		seg := m.GetSegment(ctx, 804)
+		published := seg.GetManifestPath()
+		require.NotEqual(t, original, published)
+		require.NotContains(t, seg.GetStats().GetNullCounts(), int64(105))
+		resp, err = server.CommitBackfillResult(ctx, req)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, resp.GetCommittedSegments(), "%v", resp.GetSegmentStatuses())
+		seg = m.GetSegment(ctx, 804)
+		require.Equal(t, published, seg.GetManifestPath())
+		require.EqualValues(t, 800, seg.GetStats().GetInsertBinlogSize())
+
+		invalid := strings.Replace(result, `"nullCount":0`, `"nullCount":1`, 1)
+		resp, err = newServerForCommit(t, m, nil, []byte(invalid)).CommitBackfillResult(ctx, req)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, resp.GetFailedSegments())
+		require.Contains(t, resp.GetSegmentStatuses()[0].GetReason(), "non-nullable backfill field 105 reports null rows")
+	})
+
+	t.Run("v3_replace_without_write_stats_invalidates_only_replaced_counts", func(t *testing.T) {
+		ctx := t.Context()
+		root := t.TempDir()
+		setSegmentChangeTestParam(t, &Params.CommonCfg.StorageType, "local")
+		setSegmentChangeTestParam(t, &Params.LocalStorageCfg.Path, root)
+		base := path.Join(root, "seg805")
+		data := path.Join(base, "_data")
+		seed := &packed.ManifestUpdates{}
+		for _, col := range []string{"103", "104", "105"} {
+			seed.ColumnGroups = append(seed.ColumnGroups, packed.ColumnGroupEntry{
+				Columns: []string{col}, Format: "parquet",
+				Files: []packed.ColumnGroupFileEntry{{Path: path.Join(data, col+".parquet"), EndIndex: 250000}},
+			})
+		}
+		manifest, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), meta.CreateStorageConfig(), seed)
+		require.NoError(t, err)
+		m, _, err := index.NewMemoryMetaWithIndex(t)
+		require.NoError(t, err)
+		schema := &schemapb.CollectionSchema{Version: 7, Fields: []*schemapb.FieldSchema{
+			{FieldID: 103, DataType: schemapb.DataType_FloatVector, Nullable: true},
+			{FieldID: 104, DataType: schemapb.DataType_ArrayOfVector, ElementNullable: true},
+			{FieldID: 105, DataType: schemapb.DataType_ArrayOfVector, ElementNullable: true},
+		}}
+		m.AddCollection(&meta.CollectionInfo{ID: 100, Schema: schema})
+		require.NoError(t, m.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID: 805, CollectionID: 100, State: commonpb.SegmentState_Flushed,
+			StorageVersion: storage.StorageV3, NumOfRows: 250000, ManifestPath: manifest,
+			Stats: &datapb.Statistics{
+				NullCounts:         map[int64]int64{103: 250000, 104: 0, 105: 0},
+				ValidElementCounts: map[int64]int64{104: 0, 105: 1234},
+				InsertBinlogCount:  3, InsertBinlogSize: 6000000,
+				LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
+					{GroupId: 103, FieldIds: []int64{103}, MemorySize: 1000000},
+					{GroupId: 104, FieldIds: []int64{104}, MemorySize: 2000000},
+					{GroupId: 105, FieldIds: []int64{105}, MemorySize: 3000000},
+				}},
+			},
+		}}))
+		commit := func(result string) *datapb.SegmentInfo {
+			t.Helper()
+			server := newServerForCommit(t, m, nil, []byte(result))
+			resp, err := server.CommitBackfillResult(ctx, &datapb.CommitBackfillResultRequest{ResultPath: "result.json"})
+			require.NoError(t, err)
+			require.EqualValues(t, 1, resp.GetCommittedSegments(), "%v", resp.GetSegmentStatuses())
+			seg := m.GetSegment(ctx, 805)
+			persisted, err := metastore.ListSegments(ctx, m.Catalog, 100, "")
+			require.NoError(t, err)
+			require.Len(t, persisted, 1)
+			require.Equal(t, seg.GetManifestPath(), persisted[0].GetManifestPath())
+			require.Equal(t, seg.EnsureStats().GetNullCounts(), persisted[0].GetStats().GetNullCounts())
+			require.Equal(t, seg.EnsureStats().GetValidElementCounts(), persisted[0].GetStats().GetValidElementCounts())
+			return persisted[0]
+		}
+
+		// Field 105 already has the requested file. Its counts must survive this partial replay.
+		before := m.GetSegment(ctx, 805)
+		result := fmt.Sprintf(`{"success":true,"collectionId":100,"schemaVersion":7,"segments":{"805":{"rowCount":250000,"ops":[
+			{"type":"replace","columns":["103"],"format":"parquet","files":[{"path":%q,"endIndex":250000}]},
+			{"type":"replace","columns":["104"],"format":"parquet","files":[{"path":%q,"endIndex":250000}]},
+			{"type":"replace","columns":["105"],"format":"parquet","files":[{"path":%q,"endIndex":250000}]}
+		]}}}`, path.Join(data, "new103.parquet"), path.Join(data, "new104.parquet"), path.Join(data, "105.parquet"))
+		updated := commit(result)
+		require.NotEqual(t, manifest, updated.GetManifestPath())
+		require.EqualValues(t, 250000, before.GetStats().GetNullCounts()[103])
+		require.Equal(t, map[int64]int64{105: 0}, updated.Stats.NullCounts)
+		require.Equal(t, map[int64]int64{105: 1234}, updated.Stats.ValidElementCounts)
+		require.Equal(t, updated.GetManifestPath(), commit(result).GetManifestPath())
+
+		// A measured replacement installs its explicit zero instead of invalidating it.
+		_, version, err := packed.UnmarshalManifestPath(updated.GetManifestPath())
+		require.NoError(t, err)
+		measured := fmt.Sprintf(`{"success":true,"collectionId":100,"schemaVersion":7,"statsContractVersion":1,"segments":{"805":{"rowCount":250000,
+			"ops":[{"type":"replace","columns":["103"],"format":"parquet","files":[{"path":%[1]q,"endIndex":250000}]}],
+			"writeStats":{"baseVersion":%[2]d,"groups":[{"fieldIds":[103],"format":"parquet","files":[{"path":%[1]q,"endIndex":250000,"memorySize":32000000,"fields":{"103":{"nullCount":0}}}]}]}}}}`, path.Join(data, "measured.parquet"), version)
+		require.Equal(t, map[int64]int64{103: 0, 105: 0}, commit(measured).GetStats().GetNullCounts())
+	})
+
+	t.Run("v3_measured_add_retires_fake_finished_nullable_index", func(t *testing.T) {
+		ctx := context.Background()
+		localRoot := t.TempDir()
+		setSegmentChangeTestParam(t, &Params.CommonCfg.StorageType, "local")
+		setSegmentChangeTestParam(t, &Params.LocalStorageCfg.Path, localRoot)
+		base := path.Join(localRoot, "seg803")
+		manifest, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), meta.CreateStorageConfig(), &packed.ManifestUpdates{ColumnGroups: []packed.ColumnGroupEntry{{
+			Columns: []string{"101"}, Format: "parquet", Files: []packed.ColumnGroupFileEntry{{Path: path.Join(base, "_data", "base.parquet"), EndIndex: 100000}},
+		}}})
+		require.NoError(t, err)
+		// Simulate an L0 publication after the writer read revision 1.
+		deltaPath := path.Join(base, "_delta", "del")
+		manifest, err = packed.AddDeltaLogsToManifest(manifest, meta.CreateStorageConfig(), []packed.DeltaLogEntry{{Path: deltaPath, NumEntries: 1}})
+		require.NoError(t, err)
+		notifications := make(chan int64, 4)
+		patch := mockey.Mock(meta.GetBuildIndexChSingleton).Return(notifications).Build()
+		defer patch.UnPatch()
+		m, dm, err := index.NewMemoryMetaWithIndex(t)
+		require.NoError(t, err)
+		m.AddCollection(&meta.CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{Version: 7, Fields: []*schemapb.FieldSchema{{FieldID: 105, Name: "v", DataType: schemapb.DataType_FloatVector, Nullable: true}}}})
+		require.NoError(t, m.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID: 803, CollectionID: 100, State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3,
+			NumOfRows: 100000, ManifestPath: manifest, Stats: &datapb.Statistics{InsertBinlogCount: 1, InsertBinlogSize: 4000000, LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 7, FieldIds: []int64{101}, MemorySize: 4000000}}}},
+		}}))
+		require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 100, FieldID: 105, IndexID: 10, IndexName: "vec"}))
+		require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{CollectionID: 100, SegmentID: 803, IndexID: 10, BuildID: 500, IndexState: commonpb.IndexState_Finished}))
+		dataFile := path.Join(base, "_data", "vec.parquet")
+		result := fmt.Sprintf(`{"success":true,"collectionId":100,"schemaVersion":7,"statsContractVersion":1,"segments":{"803":{"rowCount":100000,
+            "ops":[{"type":"add","columns":["105"],"format":"parquet","files":[{"path":%[1]q,"endIndex":100000}]}],
+            "writeStats":{"baseVersion":1,"groups":[{"fieldIds":[105],"format":"parquet","files":[{"path":%[1]q,"endIndex":100000,"memorySize":51200000,"fields":{"105":{"nullCount":0}}}]}]}}}}`, dataFile)
+		server := newServerForCommit(t, m, nil, []byte(result))
+		req := &datapb.CommitBackfillResultRequest{ResultPath: "result.json"}
+		var published string
+		for attempt := 0; attempt < 2; attempt++ {
+			resp, err := server.CommitBackfillResult(ctx, req)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, resp.GetCommittedSegments(), "%v", resp.GetSegmentStatuses())
+			seg := m.GetSegment(ctx, 803)
+			require.Equal(t, map[int64]int64{105: 0}, seg.GetStats().GetNullCounts())
+			require.EqualValues(t, 55200000, seg.GetStats().GetInsertBinlogSize())
+			require.EqualValues(t, 2, seg.GetStats().GetInsertBinlogCount())
+			if attempt == 0 {
+				require.Empty(t, dm.IndexMeta.GetSegmentIndexSummaries(100, 803))
+				require.Len(t, notifications, 1)
+				require.EqualValues(t, 803, <-notifications)
+				published = seg.GetManifestPath()
+				deltas, err := packed.GetDeltaLogPathsFromManifest(published, meta.CreateStorageConfig())
+				require.NoError(t, err)
+				require.Contains(t, deltas, deltaPath)
+				require.NotEqual(t, manifest, published)
+				require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{CollectionID: 100, SegmentID: 803, IndexID: 10, BuildID: 501, IndexState: commonpb.IndexState_InProgress}))
+			} else {
+				require.Empty(t, notifications)
+				require.Equal(t, published, seg.GetManifestPath())
+				require.Len(t, dm.IndexMeta.GetSegmentIndexSummaries(100, 803), 1)
+			}
+		}
+		persisted, err := metastore.ListSegments(ctx, m.Catalog, 100, "")
+		require.NoError(t, err)
+		require.Len(t, persisted, 1)
+		require.Equal(t, published, persisted[0].GetManifestPath())
+		require.Equal(t, map[int64]int64{105: 0}, persisted[0].GetStats().GetNullCounts())
+		require.EqualValues(t, 55200000, persisted[0].GetStats().GetInsertBinlogSize())
+		require.Len(t, persisted[0].GetStats().GetLoadResource().GetColumnGroups(), 2)
+
+		conflicting := strings.Replace(result, `"nullCount":0`, `"nullCount":1`, 1)
+		server = newServerForCommit(t, m, nil, []byte(conflicting))
+		resp, err := server.CommitBackfillResult(ctx, req)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, resp.GetFailedSegments())
+		require.Contains(t, resp.GetSegmentStatuses()[0].GetReason(), "replayed backfill statistics")
+		require.Equal(t, published, m.GetSegment(ctx, 803).GetManifestPath())
+		require.Equal(t, map[int64]int64{105: 0}, m.GetSegment(ctx, 803).GetStats().GetNullCounts())
+		// A replace based on revision 1 cannot overwrite a concurrently added target.
+		stale := strings.NewReplacer(`"type":"add"`, `"type":"replace"`, "vec.parquet", "stale.parquet").Replace(result)
+		server = newServerForCommit(t, m, nil, []byte(stale))
+		resp, err = server.CommitBackfillResult(ctx, req)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, resp.GetFailedSegments())
+		require.Contains(t, resp.GetSegmentStatuses()[0].GetReason(), "stale segment manifest")
+		require.Equal(t, published, m.GetSegment(ctx, 803).GetManifestPath())
+		require.Empty(t, notifications)
+	})
+
 	// V3 entry pointing at a V3 segment that has never had a manifest written
 	// (ManifestPath == "") must be rejected at pre-validation.
 	t.Run("v3_rejected_on_empty_manifest_path", func(t *testing.T) {
@@ -5378,7 +5449,8 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 
 	// V3 delta happy path: ops (add) generate a ManifestMutationCommitUpdates
 	// commit carrying the column-group descriptor, with no source-version pin.
-	t.Run("v3_delta_add_happy_path", func(t *testing.T) {
+	testDeltaAdd := func(t *testing.T, summaries bool) {
+		setSegmentChangeTestParam(t, &Params.DataCoordCfg.WriteSegmentIndexToManifest, strconv.FormatBool(summaries))
 		ctx := context.Background()
 		m, _, err := index.NewMemoryMetaWithIndex(t)
 		require.NoError(t, err)
@@ -5402,10 +5474,6 @@ func TestServer_CommitBackfillResult(t *testing.T) {
           }
         }`
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status: merr.Success(), DbName: "default", CollectionName: "c",
-			}, nil).Maybe()
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
 		captured, unpatch := captureManifestCommits(t)
@@ -5432,7 +5500,9 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		require.Len(t, cg.Files, 1)
 		assert.Equal(t, "/seg/601/_data/100_abc.parquet", cg.Files[0].Path)
 		assert.Equal(t, int64(5), cg.Files[0].EndIndex)
-	})
+	}
+	t.Run("v3_delta_add_legacy", func(t *testing.T) { testDeltaAdd(t, false) })
+	t.Run("v3_delta_add_summary", func(t *testing.T) { testDeltaAdd(t, true) })
 
 	// V3 delta replace: the target column is dropped and re-added in the same
 	// transaction (DropColumns + ColumnGroups), no source-version pin. The
@@ -5463,10 +5533,6 @@ func TestServer_CommitBackfillResult(t *testing.T) {
           }
         }`
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status: merr.Success(), DbName: "default", CollectionName: "c",
-			}, nil).Maybe()
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
 		captured, unpatch := captureSingleManifestCommit(t)
@@ -5521,10 +5587,6 @@ func TestServer_CommitBackfillResult(t *testing.T) {
           }
         }`
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status: merr.Success(), DbName: "default", CollectionName: "c",
-			}, nil).Maybe()
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
 		captured, unpatch := captureSingleManifestCommit(t)
@@ -5566,13 +5628,15 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		cfg := meta.CreateStorageConfig()
 		basePath := path.Join(localRoot, "backfill_replace_indexed", "seg810")
 		oldPath := path.Join(basePath, "_data", "100_old.parquet")
-		// Seed a manifest holding an old group for field 100 plus an index
-		// entry on that column.
+		// Seed two columns and an index on the column that Spark will replace.
 		seedManifest, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(basePath, packed.ManifestEarliest), cfg, &packed.ManifestUpdates{
 			ColumnGroups: []packed.ColumnGroupEntry{{
 				Columns: []string{"100"},
 				Format:  "parquet",
 				Files:   []packed.ColumnGroupFileEntry{{Path: oldPath, StartIndex: 0, EndIndex: 5}},
+			}, {
+				Columns: []string{"101"}, Format: "parquet",
+				Files: []packed.ColumnGroupFileEntry{{Path: path.Join(basePath, "_data", "101.parquet"), EndIndex: 5}},
 			}},
 			Indexes: []packed.ManifestIndexInfo{{
 				ColumnName: "100", IndexName: "idx_100", IndexType: "HNSW",
@@ -5591,8 +5655,9 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		require.NoError(t, err)
 		m.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 			ID: 810, CollectionID: 100, State: commonpb.SegmentState_Flushed,
-			StorageVersion: storage.StorageV3,
-			ManifestPath:   packed.MarshalManifestPath(basePath, 1),
+			StorageVersion: storage.StorageV3, NumOfRows: 5, ManifestPath: seedManifest,
+			FieldLogicalSizesManifest: packed.ManifestPathKey(seedManifest),
+			Stats:                     &datapb.Statistics{FieldLogicalSizes: &datapb.FieldLogicalSizes{Version: 1, RowCount: 5, Fields: map[int64]*datapb.FieldLogicalSize{100: {PayloadBytes: 44}, 101: {}}}},
 		}})
 		require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{
 			CollectionID: 100, FieldID: 100, IndexID: 10, IndexName: "idx_100",
@@ -5618,10 +5683,6 @@ func TestServer_CommitBackfillResult(t *testing.T) {
           }
         }`, newPath)
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status: merr.Success(), DbName: "default", CollectionName: "c",
-			}, nil).Maybe()
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
 		resp, err := server.CommitBackfillResult(ctx, &datapb.CommitBackfillResultRequest{
@@ -5634,19 +5695,28 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		// The SegmentIndex record is retracted in the same transaction, so the
 		// stale Finished record no longer serves the old artifact and the
 		// inspector will rebuild against the new column data.
-		require.Empty(t, dm.IndexMeta.GetSegmentIndexes(100, 810))
+		require.Empty(t, dm.IndexMeta.GetSegmentIndexSummaries(100, 810))
 		// The manifest dropped the column's index entries and re-registered
 		// the field with the new files.
-		manifestPath := m.GetSegment(ctx, 810).GetManifestPath()
+		updated := m.GetSegment(ctx, 810)
+		fields := meta.SegmentFieldLogicalSizes(updated.SegmentInfo).GetFields()
+		require.NotContains(t, fields, int64(100))
+		require.NotNil(t, fields[101])
+		manifestPath := updated.GetManifestPath()
 		indexes, err := packed.GetManifestIndexInfos(manifestPath, cfg)
 		require.NoError(t, err)
 		require.Empty(t, indexes)
 		groups, err := packed.ReadManifestColumnGroups(manifestPath, cfg)
 		require.NoError(t, err)
-		require.Len(t, groups, 1)
-		require.Equal(t, []string{"100"}, groups[0].Columns)
-		require.Len(t, groups[0].Files, 1)
-		require.Equal(t, newPath, groups[0].Files[0].Path)
+		require.Len(t, groups, 2)
+		files := make(map[string]string)
+		for _, group := range groups {
+			require.Len(t, group.Columns, 1)
+			require.Len(t, group.Files, 1)
+			files[group.Columns[0]] = group.Files[0].Path
+		}
+		require.Equal(t, newPath, files["100"])
+		require.Contains(t, files, "101")
 	})
 
 	// Re-submitting an already-committed delta add must return success instead
@@ -5702,10 +5772,6 @@ func TestServer_CommitBackfillResult(t *testing.T) {
           }
         }`, addPath)
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status: merr.Success(), DbName: "default", CollectionName: "c",
-			}, nil).Maybe()
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
 		// First submission commits the real manifest revision.
@@ -5822,10 +5888,6 @@ func TestServer_CommitBackfillResult(t *testing.T) {
           }
         }`
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status: merr.Success(), DbName: "default", CollectionName: "c",
-			}, nil).Maybe()
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
 		captured, unpatch := captureManifestCommits(t)
@@ -5882,10 +5944,6 @@ func TestServer_CommitBackfillResult(t *testing.T) {
           }
         }`
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status: merr.Success(), DbName: "default", CollectionName: "c",
-			}, nil).Maybe()
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
 		// The framework's own stale error, as produced when the pointer moved
@@ -5929,10 +5987,6 @@ func TestServer_CommitBackfillResult(t *testing.T) {
           }
         }`
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status: merr.Success(), DbName: "default", CollectionName: "c",
-			}, nil).Maybe()
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
 		first, err := server.CommitBackfillResult(ctx, &datapb.CommitBackfillResultRequest{
@@ -5976,10 +6030,6 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 				ManifestPath:   packed.MarshalManifestPath("/seg/801", 10),
 			}})
 			b := broker.NewMockBroker(t)
-			b.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-				Return(&milvuspb.DescribeCollectionResponse{
-					Status: merr.Success(), DbName: "default", CollectionName: "c",
-				}, nil).Maybe()
 			return newServerForCommit(t, mm, b, []byte(jsonStr))
 		}
 
@@ -6034,10 +6084,6 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		b.WriteString(`}}`)
 
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status: merr.Success(), DbName: "default", CollectionName: "c",
-			}, nil).Maybe()
 
 		server := newServerForCommit(t, m, mockBroker, []byte(b.String()))
 
@@ -6174,26 +6220,21 @@ func TestServer_CommitBackfillResult(t *testing.T) {
           }
         }`, newPath)
 
-		// The broker describe runs before classification, which reads no index
+		// The collection read runs before classification, which reads no index
 		// state: interleave the late build (create + finish build 500 against
 		// the still-current old column) there, so the commit's under-lock
 		// re-enumeration must retract a record that classification could never
 		// have snapshotted.
-		created := false
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			RunAndReturn(func(_ context.Context, _ int64) (*milvuspb.DescribeCollectionResponse, error) {
-				if !created {
-					created = true
-					require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{
-						CollectionID: 100, SegmentID: 812, IndexID: 10, BuildID: 500,
-						IndexState: commonpb.IndexState_Finished, IndexVersion: 1,
-					}))
-				}
-				return &milvuspb.DescribeCollectionResponse{
-					Status: merr.Success(), DbName: "default", CollectionName: "c",
-				}, nil
-			}).Maybe()
+		unpatchRead := onCollectionRead(func(call int) {
+			if call == 1 {
+				require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{
+					CollectionID: 100, SegmentID: 812, IndexID: 10, BuildID: 500,
+					IndexState: commonpb.IndexState_Finished, IndexVersion: 1,
+				}))
+			}
+		})
+		defer unpatchRead()
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
 		resp, err := server.CommitBackfillResult(ctx, &datapb.CommitBackfillResultRequest{
@@ -6206,7 +6247,7 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		// The late Finished record is retracted atomically with the new pointer:
 		// readers never serve an index built from the old column data, and the
 		// inspector rebuilds against the new data.
-		require.Empty(t, dm.IndexMeta.GetSegmentIndexes(100, 812))
+		require.Empty(t, dm.IndexMeta.GetSegmentIndexSummaries(100, 812))
 	})
 
 	// A backfill replace whose field has NO index definition at classification
@@ -6260,29 +6301,24 @@ func TestServer_CommitBackfillResult(t *testing.T) {
           }
         }`, newPath)
 
-		// The broker describe runs before classification, which reads no index
+		// The collection read runs before classification, which reads no index
 		// state: create the index definition AND finish a build against the
 		// still-current old column there, so the commit resolves the removal
 		// set under the manifest lock against a definition that did not exist
 		// when the result was classified.
-		created := false
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			RunAndReturn(func(_ context.Context, _ int64) (*milvuspb.DescribeCollectionResponse, error) {
-				if !created {
-					created = true
-					require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{
-						CollectionID: 100, FieldID: 100, IndexID: 10, IndexName: "idx_100",
-					}))
-					require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{
-						CollectionID: 100, SegmentID: 814, IndexID: 10, BuildID: 500,
-						IndexState: commonpb.IndexState_Finished, IndexVersion: 1,
-					}))
-				}
-				return &milvuspb.DescribeCollectionResponse{
-					Status: merr.Success(), DbName: "default", CollectionName: "c",
-				}, nil
-			}).Maybe()
+		unpatchRead := onCollectionRead(func(call int) {
+			if call == 1 {
+				require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{
+					CollectionID: 100, FieldID: 100, IndexID: 10, IndexName: "idx_100",
+				}))
+				require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{
+					CollectionID: 100, SegmentID: 814, IndexID: 10, BuildID: 500,
+					IndexState: commonpb.IndexState_Finished, IndexVersion: 1,
+				}))
+			}
+		})
+		defer unpatchRead()
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
 		resp, err := server.CommitBackfillResult(ctx, &datapb.CommitBackfillResultRequest{
@@ -6294,7 +6330,7 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 
 		// The record created against the index definition that appeared during
 		// the window is retracted atomically with the new pointer.
-		require.Empty(t, dm.IndexMeta.GetSegmentIndexes(100, 814))
+		require.Empty(t, dm.IndexMeta.GetSegmentIndexSummaries(100, 814))
 		groups, err := packed.ReadManifestColumnGroups(m.GetSegment(ctx, 814).GetManifestPath(), cfg)
 		require.NoError(t, err)
 		require.Len(t, groups, 1)
@@ -6347,19 +6383,15 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		b.WriteString(`}}`)
 
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status: merr.Success(), DbName: "default", CollectionName: "c",
-				Schema: &schemapb.CollectionSchema{
-					Fields: []*schemapb.FieldSchema{
-						{FieldID: 100, Name: "f100", DataType: schemapb.DataType_VarChar},
-						{FieldID: 101, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
-						{FieldID: 102, Name: "fn_out", IsFunctionOutput: true, DataType: schemapb.DataType_FloatVector},
-						{FieldID: 103, Name: "pkey", IsPartitionKey: true, DataType: schemapb.DataType_Int64},
-						{FieldID: 104, Name: "$meta", IsDynamic: true, DataType: schemapb.DataType_JSON},
-					},
-				},
-			}, nil).Maybe()
+		m.AddCollection(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "f100", DataType: schemapb.DataType_VarChar},
+				{FieldID: 101, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+				{FieldID: 102, Name: "fn_out", IsFunctionOutput: true, DataType: schemapb.DataType_FloatVector},
+				{FieldID: 103, Name: "pkey", IsPartitionKey: true, DataType: schemapb.DataType_Int64},
+				{FieldID: 104, Name: "$meta", IsDynamic: true, DataType: schemapb.DataType_JSON},
+			},
+		}})
 		server := newServerForCommit(t, m, mockBroker, []byte(b.String()))
 
 		captured, unpatch := captureManifestCommits(t)
@@ -6431,17 +6463,13 @@ func TestServer_CommitBackfillResult(t *testing.T) {
           }
         }`
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status: merr.Success(), DbName: "default", CollectionName: "c",
-				Schema: &schemapb.CollectionSchema{
-					Fields: []*schemapb.FieldSchema{
-						{FieldID: 100, Name: "f100", DataType: schemapb.DataType_Int64},
-						{FieldID: 103, Name: "pkey", IsPartitionKey: true, DataType: schemapb.DataType_Int64},
-						{FieldID: 104, Name: "$meta", IsDynamic: true, DataType: schemapb.DataType_JSON},
-					},
-				},
-			}, nil).Maybe()
+		m.AddCollection(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "f100", DataType: schemapb.DataType_Int64},
+				{FieldID: 103, Name: "pkey", IsPartitionKey: true, DataType: schemapb.DataType_Int64},
+				{FieldID: 104, Name: "$meta", IsDynamic: true, DataType: schemapb.DataType_JSON},
+			},
+		}})
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
 		resp, err := server.CommitBackfillResult(ctx, &datapb.CommitBackfillResultRequest{
@@ -6585,49 +6613,44 @@ func TestServer_CommitBackfillResult(t *testing.T) {
           }
         }`, aPath, bPath)
 
-		// The broker is consulted twice: the first describe runs before
-		// classification (it supplies the schema the op-column validation reads);
-		// the schema re-check immediately before the batch commit is the second.
-		// Replace field 100 with a different group on that second consult, so
-		// classification still reads manifest v1 (where add(100->a) is an
-		// already-applied replay and is omitted), then the commit sees an
+		// The collection is read twice: the first read runs before
+		// classification (it supplies the schema the op-column validation
+		// reads); the schema re-check immediately before the batch commit is
+		// the second. Replace field 100 with a different group on that second
+		// read, so classification still reads manifest v1 (where add(100->a)
+		// is an already-applied replay and is omitted), then the commit sees an
 		// inspected pointer that has moved and must abort as stale instead of
 		// silently dropping the omitted add(100->a) and committing add(101->b)
 		// against the replacement.
-		brokerCalls := 0
+		m.AddCollection(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{
+			Version: 1,
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "f100", DataType: schemapb.DataType_VarChar},
+				{FieldID: 101, Name: "f101", DataType: schemapb.DataType_VarChar},
+			},
+		}})
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			RunAndReturn(func(_ context.Context, _ int64) (*milvuspb.DescribeCollectionResponse, error) {
-				brokerCalls++
-				if brokerCalls > 1 {
-					replace := &meta.SegmentManifestCommit{
-						SegmentID:     813,
-						StorageConfig: cfg,
-						Mutation: meta.ManifestMutation{
-							Type: meta.ManifestMutationCommitUpdates,
-							Updates: &packed.ManifestUpdates{
-								DropColumns: []string{"100"},
-								ColumnGroups: []packed.ColumnGroupEntry{{
-									Columns: []string{"100"},
-									Format:  "parquet",
-									Files:   []packed.ColumnGroupFileEntry{{Path: cPath, StartIndex: 0, EndIndex: 5}},
-								}},
-							},
-						},
-					}
-					require.NoError(t, m.CommitSegmentManifest(ctx, *replace))
-				}
-				return &milvuspb.DescribeCollectionResponse{
-					Status: merr.Success(), DbName: "default", CollectionName: "c",
-					Schema: &schemapb.CollectionSchema{
-						Version: 1,
-						Fields: []*schemapb.FieldSchema{
-							{FieldID: 100, Name: "f100", DataType: schemapb.DataType_VarChar},
-							{FieldID: 101, Name: "f101", DataType: schemapb.DataType_VarChar},
+		unpatchRead := onCollectionRead(func(call int) {
+			if call > 1 {
+				replace := &meta.SegmentManifestCommit{
+					SegmentID:     813,
+					StorageConfig: cfg,
+					Mutation: meta.ManifestMutation{
+						Type: meta.ManifestMutationCommitUpdates,
+						Updates: &packed.ManifestUpdates{
+							DropColumns: []string{"100"},
+							ColumnGroups: []packed.ColumnGroupEntry{{
+								Columns: []string{"100"},
+								Format:  "parquet",
+								Files:   []packed.ColumnGroupFileEntry{{Path: cPath, StartIndex: 0, EndIndex: 5}},
+							}},
 						},
 					},
-				}, nil
-			}).Maybe()
+				}
+				require.NoError(t, m.CommitSegmentManifest(ctx, *replace))
+			}
+		})
+		defer unpatchRead()
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
 		resp, err := server.CommitBackfillResult(ctx, &datapb.CommitBackfillResultRequest{
@@ -6678,12 +6701,10 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 		ctx := context.Background()
 
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(nil, errors.New("collection not found"))
 
-		server := &Server{
+		server := seedCollections(&Server{
 			broker: mockBroker,
-		}
+		})
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 
 		resp, err := server.BatchUpdateManifest(ctx, &datapb.BatchUpdateManifestRequest{
@@ -6701,12 +6722,6 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 		ctx := context.Background()
 
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status:         merr.Success(),
-				DbName:         "default",
-				CollectionName: "test_collection",
-			}, nil)
 
 		mockBroadcast := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
 			func(ctx context.Context, keys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
@@ -6714,9 +6729,9 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 			}).Build()
 		defer mockBroadcast.UnPatch()
 
-		server := &Server{
+		server := seedCollections(&Server{
 			broker: mockBroker,
-		}
+		}, &meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "test_collection"}})
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 
 		resp, err := server.BatchUpdateManifest(ctx, &datapb.BatchUpdateManifestRequest{
@@ -6734,12 +6749,6 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 		ctx := context.Background()
 
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status:         merr.Success(),
-				DbName:         "default",
-				CollectionName: "test_collection",
-			}, nil)
 
 		// Mock WAL
 		wal := mock_streaming.NewMockWALAccesser(t)
@@ -6757,9 +6766,9 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 			}).Build()
 		defer mockBroadcastPatch.UnPatch()
 
-		server := &Server{
+		server := seedCollections(&Server{
 			broker: mockBroker,
-		}
+		}, &meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "test_collection"}})
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 
 		resp, err := server.BatchUpdateManifest(ctx, &datapb.BatchUpdateManifestRequest{
@@ -6777,12 +6786,6 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 		ctx := context.Background()
 
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
-			Return(&milvuspb.DescribeCollectionResponse{
-				Status:         merr.Success(),
-				DbName:         "default",
-				CollectionName: "test_collection",
-			}, nil)
 
 		// Mock WAL
 		wal := mock_streaming.NewMockWALAccesser(t)
@@ -6809,9 +6812,9 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 			}).Build()
 		defer mockBroadcastPatch.UnPatch()
 
-		server := &Server{
+		server := seedCollections(&Server{
 			broker: mockBroker,
-		}
+		}, &meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "test_collection"}})
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 
 		resp, err := server.BatchUpdateManifest(ctx, &datapb.BatchUpdateManifestRequest{
@@ -7001,7 +7004,7 @@ func TestServer_BatchUpdateManifest_Callback(t *testing.T) {
 			},
 		})
 		assert.NoError(t, err)
-		// Two operators dispatched: one V3 UpdateManifestVersion, one V2
+		// Two operators dispatched: one V3 meta.UpdateManifestVersion, one V2
 		// UpdateSegmentColumnGroupsOperator. Both flow through the single
 		// UpdateSegmentsInfo batch call.
 		assert.Equal(t, 2, capturedOps)
@@ -8009,7 +8012,8 @@ func TestHandleCommitVchannelRPC_MissingJob_SecondaryRetries(t *testing.T) {
 
 func TestLoadableProjectionUsesFinalSegments(t *testing.T) {
 	ctx := context.Background()
-	segments := meta.NewSegmentsInfo(metacache.NewMetaStore(nil))
+	store := metacache.NewMetaStore(nil)
+	segments := meta.NewSegmentsInfo(store)
 	addSegment := func(id int64, channel string, state commonpb.SegmentState, invisible bool) {
 		segments.SetSegment(id, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 			ID:            id,
@@ -8030,8 +8034,8 @@ func TestLoadableProjectionUsesFinalSegments(t *testing.T) {
 	addSegment(110, "vchan-0", commonpb.SegmentState_Flushed, false)
 	addSegment(120, "vchan-0", commonpb.SegmentState_Flushed, false)
 
-	mt := &meta.Meta{Ctx: ctx, Segments: segments}
-	actual, err := mt.LoadableProjection(ctx, 100)
+	mt := &meta.Meta{Ctx: ctx, MetaStore: store, Segments: segments}
+	actual, err := mt.LoadableProjection(ctx, 100, nil)
 	require.NoError(t, err)
 	require.ElementsMatch(t, []dataview.LoadableSegment{
 		{SegmentID: 110, VChannel: "vchan-0", PartitionID: 10, Size: 2048},
@@ -8129,6 +8133,20 @@ func TestAbortImport_CommittingRejected(t *testing.T) {
 	assert.False(t, merr.Ok(resp))
 }
 
+func TestAbortImport_StartedBroadcastRejected(t *testing.T) {
+	ctx := context.Background()
+	job := &bulkimport.Job{ImportJob: &datapb.ImportJob{
+		JobID: 2105, State: internalpb.ImportJobState_Uncommitted, CommitBroadcastStarted: true,
+	}}
+	im := bulkimport.NewMockImportMeta(t)
+	im.EXPECT().GetJob(mock.Anything, int64(2105)).Return(job).Once()
+	server := &Server{importMeta: im, importJobLock: lock.NewKeyLock[int64]()}
+	server.stateCode.Store(commonpb.StateCode_Healthy)
+	resp, err := server.AbortImport(ctx, &datapb.AbortImportRequest{JobId: 2105})
+	assert.NoError(t, err)
+	assert.False(t, merr.Ok(resp))
+}
+
 func TestGetImportSegmentIDsByVchannel_V3OnlyAcceptedCompletedOutputs(t *testing.T) {
 	ctx := context.Background()
 	const jobID int64 = 3003
@@ -8142,8 +8160,18 @@ func TestGetImportSegmentIDsByVchannel_V3OnlyAcceptedCompletedOutputs(t *testing
 		SegmentId: 105,
 	}, nil, nil, nil)
 	importMetaMock := bulkimport.NewMockImportMeta(t)
-	importMetaMock.EXPECT().GetTaskByJob(mock.Anything, mock.Anything, mock.Anything).
-		Return([]bulkimport.ImportTask{completed, running})
+	tasks := []bulkimport.ImportTask{completed, running}
+	importMetaMock.EXPECT().GetTaskByJob(mock.Anything, jobID, mock.Anything).
+		RunAndReturn(func(_ context.Context, _ int64, filters ...bulkimport.ImportTaskFilter) []bulkimport.ImportTask {
+			return lo.Filter(tasks, func(task bulkimport.ImportTask, _ int) bool {
+				for _, filter := range filters {
+					if !filter(task) {
+						return false
+					}
+				}
+				return true
+			})
+		})
 
 	store := metacache.NewMetaStore(nil)
 	segments := meta.NewSegmentsInfo(store)
@@ -8193,11 +8221,10 @@ func TestServer_CreateSnapshot_PreparationFailures(t *testing.T) {
 			defer start.UnPatch()
 			close := mockey.Mock((*embeddedBroadcastAPI).Close).Return().Build()
 			defer close.UnPatch()
-			exists := mockey.Mock((*meta.EmbeddedBroker).HasCollection).Return(true, nil).Build()
-			defer exists.UnPatch()
 			publish := mockey.Mock((*embeddedBroadcastAPI).Broadcast).Return((*types2.BroadcastAppendResult)(nil), merr.ErrServiceNotReady).Build()
 			defer publish.UnPatch()
-			server := &Server{snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil), handler: &embeddedHandler{}, broker: &meta.EmbeddedBroker{}}
+			server := seedCollections(&Server{snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil), handler: &embeddedHandler{}, broker: &meta.EmbeddedBroker{}},
+				&meta.CollectionInfo{ID: 100})
 			server.stateCode.Store(commonpb.StateCode_Healthy)
 			status, err := server.CreateSnapshot(context.Background(), &datapb.CreateSnapshotRequest{Name: "backup", CollectionId: 100, Description: "daily"})
 			require.NoError(t, err)
@@ -8209,6 +8236,137 @@ func TestServer_CreateSnapshot_PreparationFailures(t *testing.T) {
 			default:
 				require.ErrorIs(t, merr.Error(status), merr.ErrServiceNotReady)
 			}
+		})
+	}
+}
+
+func TestSnapshotCreateDurationMetrics(t *testing.T) {
+	paramtable.Init()
+	previousMode := metrics.CollectionLevelMetricsMode()
+	t.Cleanup(func() { metrics.SetCollectionLevelMetricsMode(previousMode) })
+	for _, tc := range []struct {
+		name                string
+		mode                string
+		collectionID        int64
+		state               commonpb.StateCode
+		collectionMissing   bool
+		collectionState     etcdpb.CollectionState
+		startBroadcastErr   error
+		duplicateAfterLock  bool
+		broadcastErr        error
+		dropDuringBroadcast bool
+		dropOnClose         bool
+		dropDuringObserve   bool
+		wantSuccess         bool
+		wantCollectionLabel string
+		wantStatus          string
+	}{
+		{name: "success", collectionID: 47097, state: commonpb.StateCode_Healthy, wantSuccess: true, wantCollectionLabel: "47097", wantStatus: metrics.SuccessLabel},
+		{name: "broadcast_failure", collectionID: 47098, state: commonpb.StateCode_Healthy, broadcastErr: merr.ErrServiceNotReady, wantCollectionLabel: "47098", wantStatus: metrics.FailLabel},
+		{name: "lock_start_failure", collectionID: 47105, state: commonpb.StateCode_Healthy, startBroadcastErr: merr.ErrServiceNotReady, wantCollectionLabel: "47105", wantStatus: metrics.FailLabel},
+		{name: "lock_start_failure_dropping_aggregate", mode: metrics.CollectionLevelMetricsModeAggregate, collectionID: 47110, state: commonpb.StateCode_Healthy, collectionState: etcdpb.CollectionState_CollectionDropping, startBroadcastErr: merr.ErrServiceNotReady},
+		{name: "duplicate_after_lock", collectionID: 47106, state: commonpb.StateCode_Healthy, duplicateAfterLock: true},
+		{name: "unhealthy", collectionID: 47099, state: commonpb.StateCode_Abnormal},
+		{name: "unknown_collection", collectionID: 47100, state: commonpb.StateCode_Healthy, collectionMissing: true},
+		{name: "zero_collection", collectionID: 0, state: commonpb.StateCode_Healthy, collectionMissing: true},
+		{name: "dropped_before_lock", collectionID: 47101, state: commonpb.StateCode_Healthy, collectionState: etcdpb.CollectionState_CollectionDropping},
+		{name: "dropped_before_lock_aggregate", mode: metrics.CollectionLevelMetricsModeAggregate, collectionID: 47107, state: commonpb.StateCode_Healthy, collectionState: etcdpb.CollectionState_CollectionDropping},
+		{name: "drop_before_success_returns", collectionID: 47102, state: commonpb.StateCode_Healthy, dropDuringBroadcast: true, wantSuccess: true},
+		{name: "drop_before_failure_returns", collectionID: 47103, state: commonpb.StateCode_Healthy, dropDuringBroadcast: true, broadcastErr: merr.ErrServiceNotReady},
+		{name: "drop_on_close", collectionID: 47104, state: commonpb.StateCode_Healthy, dropOnClose: true, wantSuccess: true},
+		{name: "drop_during_observe_race", collectionID: 47109, state: commonpb.StateCode_Healthy, dropDuringObserve: true, wantSuccess: true},
+		{name: "drop_before_success_returns_aggregate", mode: metrics.CollectionLevelMetricsModeAggregate, collectionID: 47108, state: commonpb.StateCode_Healthy, dropDuringBroadcast: true, wantSuccess: true, wantCollectionLabel: metrics.AllLabel, wantStatus: metrics.SuccessLabel},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mode := tc.mode
+			if mode == "" {
+				mode = metrics.CollectionLevelMetricsModeFull
+			}
+			metrics.SetCollectionLevelMetricsMode(mode)
+			metrics.DataCoordSnapshotCreateDuration.Reset()
+			t.Cleanup(metrics.DataCoordSnapshotCreateDuration.Reset)
+			lookupCalls := 0
+			lookup := mockey.Mock((*snapshot.Manager).GetSnapshot).To(func(_ *snapshot.Manager, _ context.Context, _ int64, _ string) (*datapb.SnapshotInfo, error) {
+				lookupCalls++
+				if tc.duplicateAfterLock && lookupCalls == 2 {
+					return &datapb.SnapshotInfo{Name: "backup"}, nil
+				}
+				return nil, merr.WrapErrSnapshotNotFound("backup", "not found")
+			}).Build()
+			defer lookup.UnPatch()
+			var coll *meta.CollectionInfo
+			if !tc.collectionMissing {
+				coll = &meta.CollectionInfo{
+					ID: tc.collectionID, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "books"}, VChannelNames: []string{"p1_47097v0"},
+				}
+			}
+			collection := mockey.Mock((*embeddedHandler).GetCollection).Return(coll, nil).Build()
+			defer collection.UnPatch()
+			server := seedCollections(&Server{snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil), handler: &embeddedHandler{}},
+				&meta.CollectionInfo{ID: tc.collectionID, State: tc.collectionState})
+			server.stateCode.Store(tc.state)
+			start := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(func(_ context.Context, _ ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+				if tc.startBroadcastErr != nil {
+					return nil, tc.startBroadcastErr
+				}
+				return &embeddedBroadcastAPI{}, nil
+			}).Build()
+			defer start.UnPatch()
+			close := mockey.Mock((*embeddedBroadcastAPI).Close).To(func(_ *embeddedBroadcastAPI) {
+				if tc.dropOnClose {
+					server.meta.DropCollection(tc.collectionID)
+					metrics.CleanupDataCoordWithCollectionID(tc.collectionID)
+				}
+			}).Build()
+			defer close.UnPatch()
+			publish := mockey.Mock((*embeddedBroadcastAPI).Broadcast).To(func(_ *embeddedBroadcastAPI, _ context.Context, _ message.BroadcastMutableMessage) (*types2.BroadcastAppendResult, error) {
+				// Broadcast transfers the resource locks to its task, which can
+				// release them and allow collection removal before the RPC returns.
+				if tc.dropDuringBroadcast {
+					server.meta.DropCollection(tc.collectionID)
+					metrics.CleanupDataCoordWithCollectionID(tc.collectionID)
+				}
+				return nil, tc.broadcastErr
+			}).Build()
+			defer publish.UnPatch()
+			if tc.dropDuringObserve {
+				// Simulate DropCollection completing after the pre-Observe
+				// IsCreated() check passes but before Observe() returns.
+				metaLookups := 0
+				getColl := mockey.Mock((*meta.Meta).GetCollection).To(func(_ *meta.Meta, id int64) *meta.CollectionInfo {
+					metaLookups++
+					if metaLookups >= 3 {
+						return nil
+					}
+					return &meta.CollectionInfo{ID: id, State: etcdpb.CollectionState_CollectionCreated}
+				}).Build()
+				defer getColl.UnPatch()
+			}
+			before := time.Now()
+			status, err := server.CreateSnapshot(context.Background(), &datapb.CreateSnapshotRequest{Name: "backup", CollectionId: tc.collectionID})
+			elapsed := time.Since(before).Seconds()
+			require.NoError(t, err)
+			require.Equal(t, tc.wantSuccess, merr.Ok(status))
+			registry := prometheus.NewRegistry()
+			registry.MustRegister(metrics.DataCoordSnapshotCreateDuration)
+			families, err := registry.Gather()
+			require.NoError(t, err)
+			if tc.wantStatus == "" {
+				require.Empty(t, families, "invalid, duplicate, or removed collections must not leave metric series")
+				return
+			}
+			require.Len(t, families, 1)
+			require.Len(t, families[0].GetMetric(), 1, "must emit only the actual outcome series without zero-count phantom series")
+			sample := families[0].GetMetric()[0]
+			labels := make(map[string]string)
+			for _, label := range sample.GetLabel() {
+				labels[label.GetName()] = label.GetValue()
+			}
+			require.Equal(t, tc.wantCollectionLabel, labels["collection_id"])
+			require.Equal(t, tc.wantStatus, labels["status"])
+			require.EqualValues(t, 1, sample.GetHistogram().GetSampleCount())
+			require.Positive(t, sample.GetHistogram().GetSampleSum())
+			require.LessOrEqual(t, sample.GetHistogram().GetSampleSum(), elapsed)
 		})
 	}
 }

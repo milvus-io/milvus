@@ -236,6 +236,7 @@ ValidatePhysicalValues(const VectorBuildInput<T>& input, DataType type) {
     const auto physical_rows =
         vector_builder::CheckedSize(input.physical_rows, "physical row");
     if constexpr (std::is_same_v<T, sparse_u32_f32>) {
+        AssertInfo(!input.owned_tensor, "sparse vector rows must be borrowed");
         AssertInfo(input.physical_values.size() == physical_rows,
                    "sparse vector input has {} rows, expected {}",
                    input.physical_values.size(),
@@ -243,6 +244,10 @@ ValidatePhysicalValues(const VectorBuildInput<T>& input, DataType type) {
         return;
     }
 
+    AssertInfo(!input.owned_tensor ||
+                   static_cast<const void*>(input.physical_values.data()) ==
+                       input.owned_tensor.get(),
+               "owned tensor does not back physical values");
     const auto row_bytes = vector_bytes_per_element(type, input.dim);
     const auto expected_bytes =
         CheckedBytes(physical_rows, row_bytes, "memory vector input");
@@ -432,7 +437,7 @@ VectorMemBuilder<T>::TryReserveBuild(const BuildInputShape& shape) {
 
 template <typename T>
 storage::ArtifactPtr
-VectorMemBuilder<T>::Build(const VectorBuildInput<T>& input) && {
+VectorMemBuilder<T>::Build(VectorBuildInput<T>&& input) && {
     EnsureOpen("build");
     sealed_ = true;
     // Keep the engine in this call's stack frame. It is transferred only to a
@@ -480,8 +485,15 @@ VectorMemBuilder<T>::Build(const VectorBuildInput<T>& input) && {
         AssertInfo(input.physical_rows > 0,
                    "non-empty memory vector input has no physical vectors");
         auto scalar_info = CopyScalarInfo(input);
-        auto dataset = knowhere::GenDataSet(
-            input.physical_rows, engine.Dim(), input.physical_values.data());
+        knowhere::DataSetPtr dataset;
+        if (auto tensor = std::move(input).TakeOwnedTensor()) {
+            dataset = knowhere::GenDataSet(
+                input.physical_rows, engine.Dim(), std::move(tensor));
+        } else {
+            dataset = knowhere::GenDataSet(input.physical_rows,
+                                           engine.Dim(),
+                                           input.physical_values.data());
+        }
         if constexpr (std::is_same_v<T, sparse_u32_f32>) {
             dataset->SetIsSparse(true);
         }
@@ -540,7 +552,7 @@ VectorMemBuilder<T>::Build(const VectorBuildInput<T>& input) && {
 }
 
 template <typename T>
-storage::ArtifactPtr
+std::unique_ptr<VectorMemArtifact>
 VectorMemBuilder<T>::Build(const InterimVectorBuildInput<T>& input) && {
     EnsureOpen("build interim index");
     sealed_ = true;
@@ -571,21 +583,42 @@ VectorMemBuilder<T>::Build(const InterimVectorBuildInput<T>& input) && {
                    "non-empty interim vector input has no physical vectors");
         auto config = PrepareBuildConfig(build_params_);
 
+        const auto chunks = input.physical_chunks;
+        const auto batch = PlanInterimBuild(
+            chunks.size(),
+            is_sparse ? 0 : input.build_threshold,
+            [&](size_t i) {
+                return static_cast<int64_t>(chunks[i].size() / row_values);
+            });
         bool built = false;
-        for (const auto chunk : input.physical_chunks) {
+        for (size_t i = batch.first; i < chunks.size(); ++i) {
+            auto chunk = chunks[i];
             if (chunk.empty()) {
                 continue;
+            }
+            // Borrow single chunks. Release the merged buffer before Add.
+            std::vector<typename InterimVectorBuildInput<T>::value_type> merged;
+            if constexpr (!is_sparse) {
+                if (!built && batch.NeedsMerge()) {
+                    merged.reserve(batch.rows * row_values);
+                    for (const auto part : chunks.subspan(i, batch.end - i)) {
+                        if (!part.empty()) {
+                            merged.insert(
+                                merged.end(), part.begin(), part.end());
+                        }
+                    }
+                    chunk = merged;
+                    i = batch.end - 1;
+                }
             }
             const auto rows = static_cast<int64_t>(chunk.size() / row_values);
             auto dataset =
                 knowhere::GenDataSet(rows, engine.Dim(), chunk.data());
-            if constexpr (std::is_same_v<T, sparse_u32_f32>) {
+            if constexpr (is_sparse) {
                 dataset->SetIsSparse(true);
             }
             if (prepared.nullable) {
-                // The whole public row domain is published with the first
-                // chunk; the remaining chunks carry an empty domain so the
-                // sealed map is not replaced while it is being filled.
+                // Publish the complete public row domain only on Build.
                 dataset->SetIdMapData(
                     prepared.IdMapDataFor(input.logical_rows, !built));
             }

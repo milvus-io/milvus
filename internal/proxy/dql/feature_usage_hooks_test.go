@@ -121,7 +121,6 @@ func delta(before, after map[string]int64) map[string]int64 {
 func TestFeatureUsageHooks(t *testing.T) {
 	featureusage.SetEnabled(true)
 	t.Cleanup(func() { featureusage.SetEnabled(true) })
-	ns := "tenant-a"
 
 	t.Run("common fields on default request move nothing", func(t *testing.T) {
 		before := counterSnapshot()
@@ -138,13 +137,11 @@ func TestFeatureUsageHooks(t *testing.T) {
 			ConsistencyLevel:      commonpb.ConsistencyLevel_Strong,
 			NotReturnAllMeta:      true,
 			TravelTimestamp:       5,
-			Namespace:             &ns,
 		})
 		assert.Equal(t, map[string]int64{
 			"consistency_level=Strong":    1,
 			"not_return_all_meta":         1,
 			"deprecated_travel_timestamp": 1,
-			"namespace":                   1,
 		}, delta(before, counterSnapshot()))
 	})
 
@@ -519,7 +516,7 @@ func TestFeatureUsageHooks(t *testing.T) {
 		featureusage.SetEnabled(false)
 		defer featureusage.SetEnabled(true)
 		before := counterSnapshot()
-		recordSearchRequestFeatures(&milvuspb.SearchRequest{SearchInput: idsOf(1, 2), Namespace: &ns})
+		recordSearchRequestFeatures(&milvuspb.SearchRequest{SearchInput: idsOf(1, 2)})
 		recordSearchInfoFeatures(true, true, 1, true)
 		recordQueryIteratorFeature(true)
 		recordOutputVectorField([]string{"vec"}, nil)
@@ -534,15 +531,15 @@ func TestFeatureUsageHooks(t *testing.T) {
 
 // aggregatesOf resolves aggregation output expressions the way the query task
 // does, into the per-operator aggregates it keeps.
-func aggregatesOf(t *testing.T, exprs ...string) []agg.AggregateBase {
+func aggregatesOf(t *testing.T, exprs ...string) []agg.LogicalAggregate {
 	t.Helper()
-	var out []agg.AggregateBase
+	var out []agg.LogicalAggregate
 	for _, e := range exprs {
 		_, op, _ := agg.MatchAggregationExpression(e)
 		fieldType := schemapb.DataType_Int64
-		aggs, err := agg.NewAggregate(op, 100, e, fieldType)
+		operator, err := agg.NewAggregate(op, 100, e, fieldType)
 		require.NoError(t, err, e)
-		out = append(out, aggs...)
+		out = append(out, operator)
 	}
 	return out
 }
@@ -636,6 +633,17 @@ func TestFeatureUsageHooksBlockA(t *testing.T) {
 		before := counterSnapshot()
 		collectHybridShape(2, featureusage.HybridFamilyDense, nil)
 		assert.Empty(t, delta(before, counterSnapshot()))
+	})
+
+	t.Run("query aggregation uses logical names for aliased metrics", func(t *testing.T) {
+		p, err := agg.NewPercentileAggregate("percentile_cont", 100, "median_age", schemapb.DataType_Int64, 0.5)
+		require.NoError(t, err)
+		before := counterSnapshot()
+		recordQueryAggregationFeatures([]agg.LogicalAggregate{agg.NewAvgAggregate(100, "mean_age"), p})
+		assert.Equal(t, map[string]int64{
+			"query_aggregation=avg":        1,
+			"query_aggregation=percentile": 1,
+		}, delta(before, counterSnapshot()))
 	})
 
 	t.Run("query aggregation: avg counts as avg, not sum and count", func(t *testing.T) {
@@ -738,6 +746,36 @@ func TestFeatureUsageHooksFunctionChains(t *testing.T) {
 	}
 }
 
+// A query chain is a scan-stage transform, not a reranker: it has its own
+// counter and never moves reranker=*.
+func TestFeatureUsageHooksQueryFunctionChains(t *testing.T) {
+	featureusage.SetEnabled(true)
+	t.Cleanup(func() { featureusage.SetEnabled(true) })
+
+	scan := &schemapb.FunctionChain{
+		Stage: schemapb.FunctionChainStage_FunctionChainStageQueryScan,
+		Ops:   []*schemapb.FunctionChainOp{{Op: chaintypes.OpTypeMap, Expr: &schemapb.FunctionChainExpr{Name: "decay"}}},
+	}
+	for _, tc := range []struct {
+		name   string
+		chains []*schemapb.FunctionChain
+		want   map[string]int64
+	}{
+		{"one chain", []*schemapb.FunctionChain{scan}, map[string]int64{"query_function_chains": 1}},
+		{"two chains, one request", []*schemapb.FunctionChain{scan, scan}, map[string]int64{"query_function_chains": 1}},
+		{"no chains", nil, map[string]int64{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := counterSnapshot()
+			var set featureusage.FeatureSet
+			collectQueryFunctionChainFeature(tc.chains, &set)
+			set.HitAll()
+			assert.Equal(t, tc.want, delta(before, counterSnapshot()))
+		})
+	}
+	collectQueryFunctionChainFeature([]*schemapb.FunctionChain{scan}, nil)
+}
+
 func TestFeatureUsageHooksExecBits(t *testing.T) {
 	featureusage.SetEnabled(true)
 	t.Cleanup(func() { featureusage.SetEnabled(true) })
@@ -829,7 +867,7 @@ func recordQueryIteratorFeature(isIterator bool) {
 }
 
 // recordQueryAggregationFeatures counts them on their own, once each.
-func recordQueryAggregationFeatures(aggs []agg.AggregateBase) {
+func recordQueryAggregationFeatures(aggs []agg.LogicalAggregate) {
 	if len(aggs) == 0 || !featureusage.Enabled() {
 		return
 	}

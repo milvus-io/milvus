@@ -9,8 +9,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
-	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -188,7 +188,7 @@ func TestServingLeaseForcedDropCancelsTimer(t *testing.T) {
 func TestServingLeaseConfigurationIsCaptured(t *testing.T) {
 	params := paramtable.Get()
 	key := params.QueryViewCfg.LeaseDuration.Key
-	require.Equal(t, "60s", params.QueryViewCfg.LeaseDuration.DefaultValue)
+	require.Equal(t, "5s", params.QueryViewCfg.LeaseDuration.DefaultValue)
 	original := params.QueryViewCfg.LeaseDuration.GetValue()
 	t.Cleanup(func() { require.NoError(t, params.Save(key, original)) })
 	require.NoError(t, params.Save(key, "3s"))
@@ -200,37 +200,29 @@ func TestServingLeaseConfigurationIsCaptured(t *testing.T) {
 }
 
 func TestServingLeaseCancellationReleasesMVCCWait(t *testing.T) {
-	for _, search := range []bool{false, true} {
-		t.Run(map[bool]string{false: "query", true: "search"}[search], func(t *testing.T) {
-			h, shard, entry, _, reports := leasedUpView(t, time.Minute)
-			h.resMgr.(*mockResourceManager).runtime = &mockQueryRuntime{}
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			patch := mockey.Mock((*mockQueryRuntime).WaitMVCCVisible).To(func(_ *mockQueryRuntime, ctx context.Context, _, _ uint64) error {
-				shard.mu.Lock()
-				entry.leaseExpireAt = time.Now().Add(-time.Second)
-				shard.mu.Unlock()
-				pushLeaseDown(h, reports)
-				require.Equal(t, qviews.QueryViewStateUp, entry.sm.State())
-				cancel()
-				return ctx.Err()
-			}).Build()
-			defer patch.UnPatch()
-			version := newPreparingSNView(1).QueryViewKey().QueryViewVersion
-			var err error
-			if search {
-				_, err = h.AcquireSearchSegmentTasks(ctx, shard.shardID, version, &viewpb.QueryPlanMVCC{}, &internalpb.SearchRequest{}, nil)
-			} else {
-				_, err = h.AcquireQuerySegmentTasks(ctx, shard.shardID, version, &viewpb.QueryPlanMVCC{}, &internalpb.RetrieveRequest{}, nil)
-			}
-			require.ErrorIs(t, err, context.Canceled)
-			require.Zero(t, entry.queryRefs)
-			require.Equal(t, qviews.QueryViewStateDown, reports.last().State())
-		})
-	}
+	h, shard, entry, _, reports := leasedUpView(t, time.Minute)
+	h.resMgr.(*mockResourceManager).runtime = &mockQueryRuntime{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	patch := mockey.Mock((*mockQueryRuntime).WaitMVCCVisible).To(func(_ *mockQueryRuntime, ctx context.Context, _, _ uint64) error {
+		shard.mu.Lock()
+		entry.leaseExpireAt = time.Now().Add(-time.Second)
+		shard.mu.Unlock()
+		pushLeaseDown(h, reports)
+		require.Equal(t, qviews.QueryViewStateUp, entry.sm.State())
+		cancel()
+		return ctx.Err()
+	}).Build()
+	defer patch.UnPatch()
+	version := newPreparingSNView(1).QueryViewKey().QueryViewVersion
+	_, err := h.OpenScope(ctx, viewquery.ReadScope{ShardID: shard.shardID, Version: version, MVCC: &viewpb.QueryPlanMVCC{}})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, entry.queryRefs)
+	require.Equal(t, qviews.QueryViewStateDown, reports.last().State())
 }
 
 func TestServingLeaseLatestViewAndOldVersionAccess(t *testing.T) {
+	useImmediateHandoff(t)
 	h, shard, entry, _, reports := leasedUpView(t, time.Minute)
 	old, err := h.AcquireLatestUpView(context.Background(), shard.shardID)
 	require.NoError(t, err)
@@ -300,4 +292,49 @@ func TestServingLeaseCancelledAndMissingAcquisitionDoesNotRenew(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, entry.leaseExpireAt.IsZero())
 	require.Zero(t, entry.queryRefs)
+}
+
+func TestPreemptServingLeaseWithdrawsAdmissionAndDrainsCalls(t *testing.T) {
+	h, shard, entry, _, reports := leasedUpView(t, time.Hour)
+	lease, err := h.AcquireLatestUpView(t.Context(), shard.shardID)
+	require.NoError(t, err)
+	lease.Release()
+	pushLeaseDown(h, reports)
+	require.NotNil(t, entry.downTimer)
+	lease, err = h.AcquireLatestUpView(t.Context(), shard.shardID)
+	require.NoError(t, err, "ordinary pending Down protects inter-phase access")
+	view := newSNViewWithState(1, viewpb.QueryViewState_QueryViewStateDown).IntoProto()
+	view.Meta.Control = &viewpb.QueryViewControl{PreemptServingLease: true}
+	h.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(view), OnReport: reports.onReport}})
+	require.True(t, entry.leaseDisabled)
+	require.True(t, entry.leaseExpireAt.IsZero())
+	require.Nil(t, entry.downTimer)
+	require.Equal(t, qviews.QueryViewStateUp, entry.sm.State(), "active reference still protects Down completion")
+	_, err = h.AcquireUpView(t.Context(), shard.shardID, lease.Version)
+	require.Error(t, err)
+	_, err = h.AcquireLatestUpView(t.Context(), shard.shardID)
+	require.Error(t, err)
+	deadline := entry.leaseExpireAt
+	lease.Renew()
+	require.Equal(t, deadline, entry.leaseExpireAt)
+	pushLeaseDown(h, reports) // An older control-free push cannot undo preemption.
+	require.True(t, entry.leaseDisabled)
+	lease.Release()
+	require.Equal(t, qviews.QueryViewStateDown, entry.sm.State(), "an hour-long lease is bypassed")
+	require.Nil(t, entry.downTimer)
+}
+
+func TestControlledDownClearsFreshLeaseWithoutActiveCalls(t *testing.T) {
+	h, shard, entry, _, reports := leasedUpView(t, time.Hour)
+	lease, err := h.AcquireLatestUpView(t.Context(), shard.shardID)
+	require.NoError(t, err)
+	lease.Release()
+	require.True(t, entry.leaseExpireAt.After(time.Now()))
+	view := newSNViewWithState(1, viewpb.QueryViewState_QueryViewStateDown).IntoProto()
+	view.Meta.Control = &viewpb.QueryViewControl{PreemptServingLease: true}
+	h.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(view), OnReport: reports.onReport}})
+	require.True(t, entry.leaseExpireAt.IsZero())
+	require.True(t, entry.leaseDisabled)
+	require.Equal(t, qviews.QueryViewStateDown, entry.sm.State())
+	require.Nil(t, entry.downTimer)
 }

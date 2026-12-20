@@ -34,7 +34,7 @@
 #include "index/contracts/query/IVectorReader.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/dataset.h"
-#include "mmap/ChunkedColumnInterface.h"
+#include "mmap/ChunkStorage.h"
 #include "query/CachedSearchIterator.h"
 #include "query/SearchBruteForce.h"
 #include "query/SearchOnSealed.h"
@@ -52,9 +52,9 @@ SearchOnSealedIndex(const FieldMeta& field,
                     const size_t* query_offsets,
                     int64_t num_queries,
                     const BitsetView& bitset,
-                    milvus::OpContext* op_context,
-                    SearchResult& search_result) {
-    // The reader stays pinned for the lifetime of the SearchResult that owns
+                    SearchResult& search_result,
+                    PkAccessor pk_accessor) {
+    // The reader stays alive for the lifetime of the SearchResult that owns
     // the recreator.
     const auto* reader_ptr = &reader;
     auto register_vector_search_provider = [&] {
@@ -70,10 +70,9 @@ SearchOnSealedIndex(const FieldMeta& field,
              phase1_search_info = search_info,
              query_data,
              query_offsets,
-             num_queries,
-             op_context](const BitsetView& combined_filter,
-                         int64_t remaining_topk,
-                         SearchResult& filtered_result) {
+             num_queries](const BitsetView& combined_filter,
+                          int64_t remaining_topk,
+                          SearchResult& filtered_result) {
                 SearchOnSealedIndex(
                     field,
                     *reader_ptr,
@@ -82,7 +81,6 @@ SearchOnSealedIndex(const FieldMeta& field,
                     query_offsets,
                     num_queries,
                     combined_filter,
-                    op_context,
                     filtered_result);
             });
     };
@@ -135,8 +133,11 @@ SearchOnSealedIndex(const FieldMeta& field,
     BitsetView search_bitset = bitset;
 
     if (search_info.iterator_v2_info_.has_value()) {
-        CachedSearchIterator cached_iter(
-            reader, dataset, search_info, search_bitset, op_context);
+        CachedSearchIterator cached_iter(reader,
+                                         dataset,
+                                         search_info,
+                                         search_bitset,
+                                         std::move(pk_accessor));
         cached_iter.NextBatch(search_info, search_result);
         FinalizeVectorSearchOffsets(search_result,
                                     search_info.struct_element_offsets_.get());
@@ -149,13 +150,11 @@ SearchOnSealedIndex(const FieldMeta& field,
                                                       dataset,
                                                       search_result,
                                                       search_bitset,
-                                                      reader,
-                                                      op_context);
+                                                      reader);
     if (!use_iterator) {
         reader.Search(dataset,
                       milvus::exec::ProjectVectorSearchParams(search_info),
                       search_bitset,
-                      op_context,
                       search_result);
     }
     FinalizeVectorSearchOffsets(
@@ -168,7 +167,7 @@ SearchOnSealedIndex(const FieldMeta& field,
 
 void
 SearchOnSealedColumn(const FieldMeta& field,
-                     ChunkedColumnInterface* column,
+                     ChunkStorage* column,
                      const SearchInfo& search_info,
                      const std::map<std::string, std::string>& index_info,
                      const void* query_data,
@@ -177,7 +176,8 @@ SearchOnSealedColumn(const FieldMeta& field,
                      int64_t row_count,
                      const BitsetView& bitview,
                      milvus::OpContext* op_context,
-                     SearchResult& result) {
+                     SearchResult& result,
+                     PkAccessor pk_accessor) {
     auto register_vector_search_provider = [&] {
         if (!result.allow_filtered_vector_search_ ||
             !CanUseStrictGroupSearch(search_info, num_queries) ||
@@ -291,7 +291,8 @@ SearchOnSealedColumn(const FieldMeta& field,
                                          index_info,
                                          search_bitview,
                                          data_type,
-                                         op_context);
+                                         op_context,
+                                         std::move(pk_accessor));
         cached_iter.NextBatch(search_info, result);
         FinalizeVectorSearchOffsets(result,
                                     search_info.struct_element_offsets_.get());

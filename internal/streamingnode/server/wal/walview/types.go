@@ -7,7 +7,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -18,7 +17,15 @@ type VChannelWALView struct {
 	// CaptureQueryView captures a fresh snapshot and registers its consumer under
 	// the VChannel owner lock. The callback must not perform I/O.
 	CaptureQueryView func(*viewpb.QueryViewMeta, func(VChannelWALView)) bool
-	RuntimeContext   context.Context
+	// CaptureQueryViewWithContext lets replica snapshots observe caller cancellation.
+	CaptureQueryViewWithContext func(context.Context, *viewpb.QueryViewMeta, func(VChannelWALView)) bool
+	// CaptureQueryMetadata takes the same ordered snapshot without a Delete
+	// replay stream for IDF bindings.
+	CaptureQueryMetadata func(context.Context, *viewpb.QueryViewMeta, func(VChannelWALView)) bool
+	// CaptureReadSchema resolves only the requested historical schema. It
+	// makes no guarantee about segment or transform coverage.
+	CaptureReadSchema func(context.Context, *viewpb.QueryViewMeta, func(VChannelWALView)) bool
+	RuntimeContext    context.Context
 
 	// WithResourceEventLock orders a barrier after all already observed WAL events.
 	WithResourceEventLock func(func())
@@ -26,6 +33,8 @@ type VChannelWALView struct {
 	// PrepareQueryView checks final commits and publishes sealed notifications.
 	// QueryRuntime calls it under WithResourceEventLock before its ready barrier.
 	PrepareQueryView func() bool
+	// SyncShardAssignments enqueues catalog-confirmed first seals after local WAL catch-up.
+	SyncShardAssignments func(context.Context, int64, func(VChannelResourceEvent) bool) error
 
 	PChannel     string
 	VChannel     string
@@ -38,8 +47,8 @@ type VChannelWALView struct {
 	// PartitionIDs is nil for an unrestricted legacy snapshot. A non-nil empty
 	// list means load metadata was resolved and no partitions are loaded.
 	PartitionIDs   []int64
-	LoadFields     []*messagespb.LoadFieldConfig
-	RequiredFields []*messagespb.LoadFieldConfig
+	LoadFields     []*viewpb.LoadFieldConfig
+	RequiredFields []*viewpb.LoadFieldConfig
 	IndexInfos     []*indexpb.IndexInfo
 	Schema         *schemapb.CollectionSchema
 	// WriteSchema is the allocation/encoding frontier, independent of the read view.
@@ -48,6 +57,14 @@ type VChannelWALView struct {
 	SegmentSnapshot                VisibleSegmentSnapshot
 	TransformLogStream             wal.TransformLogStream
 	DeleteReplayStartAfterTimeTick uint64
+}
+
+// Capture registers a consumer against the requested snapshot, if available.
+func (v VChannelWALView) Capture(ctx context.Context, meta *viewpb.QueryViewMeta, capture func(VChannelWALView)) bool {
+	if v.CaptureQueryViewWithContext != nil {
+		return v.CaptureQueryViewWithContext(ctx, meta, capture)
+	}
+	return v.CaptureQueryView != nil && v.CaptureQueryView(meta, capture)
 }
 
 // VisibleSegmentSnapshot is the historical growing-side insert state captured at a WAL observe point.

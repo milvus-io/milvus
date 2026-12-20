@@ -71,6 +71,10 @@ class PhyExistsFilterExpr : public SegmentExpr {
     void
     Eval(EvalCtx& context, VectorPtr& result) override;
 
+    void
+    PrefetchJsonStatsPath(index::JsonKeyStats& stats,
+                          const std::string& pointer) const override;
+
     bool
     SupportsRawExprCache() const override {
         return !expr_->column_.element_level_;
@@ -97,6 +101,15 @@ class PhyExistsFilterExpr : public SegmentExpr {
     }
 
     void
+    SetFilterNegated(bool negated) override {
+        filter_negated_ = negated;
+        // Negated EXISTS may repair legacy stats. Bypass result caching for
+        // stats-capable paths rather than maintaining a separate cache key.
+        SetResultCacheAllowed(expr_->IsResultCacheAllowed() &&
+                              !(negated && CanUseJsonStatsAtInit()));
+    }
+
+    void
     DetermineExecPath() override;
 
  private:
@@ -109,7 +122,11 @@ class PhyExistsFilterExpr : public SegmentExpr {
     VectorPtr
     EvalJsonExistsForDataSegmentByStats();
 
+    void
+    RecheckLegacyJsonStatsExists(TargetBitmapView result);
+
  private:
+    bool filter_negated_{false};
     std::shared_ptr<const milvus::expr::ExistsExpr> expr_;
     PinWrapper<index::BsonInvertedIndex*> bson_index_{nullptr};
 };

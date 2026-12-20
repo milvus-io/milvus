@@ -26,6 +26,8 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
+	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
@@ -38,6 +40,7 @@ import (
 
 // Deps holds what the DDL ack callbacks read.
 type Deps struct {
+	RefreshImportDataView            func(context.Context, int64) (dataview.DataViewRef, error)
 	Meta                             *meta.Meta
 	ImportMeta                       bulkimport.ImportMeta
 	IndexMeta                        *index.IndexMeta
@@ -47,7 +50,9 @@ type Deps struct {
 	Broker                           broker.Broker
 	NotifyIndexChan                  chan UniqueID
 	// CreateImportJobFromAck creates the import job of an acked ImportMessageV1.
-	CreateImportJobFromAck func(ctx context.Context, result message.BroadcastResultImportMessageV1) (*internalpb.ImportResponse, error)
+	CreateImportJobFromAck      func(ctx context.Context, result message.BroadcastResultImportMessageV1) (*internalpb.ImportResponse, error)
+	StageImportChange           func(context.Context, bulkimport.ImportJob, string, []int64, uint64, model.SegmentChangeSource) (bool, error)
+	GetImportLoadDemandRecorder func(context.Context, int64) func([]int64)
 }
 
 // Callbacks holds the DDL ack callbacks and the helpers they share with the RPC handlers.
@@ -78,12 +83,12 @@ func (c *Callbacks) RegisterBatchUpdateManifestCallbacks() {
 
 // StartBroadcastWithCollectionID starts a broadcast with collection name.
 func (c *Callbacks) StartBroadcastWithCollectionID(ctx context.Context, collectionID int64) (broadcaster.BroadcastAPI, error) {
-	coll, err := c.Broker.DescribeCollectionInternal(ctx, collectionID)
+	coll, err := c.Meta.GetCollectionOrNotFound(collectionID)
 	if err != nil {
 		return nil, err
 	}
-	dbName := coll.GetDbName()
-	collectionName := coll.GetCollectionName()
+	dbName := coll.DatabaseName
+	collectionName := coll.Schema.GetName()
 	broadcaster, err := broadcast.StartBroadcastWithResourceKeys(ctx, message.NewSharedDBNameResourceKey(dbName), message.NewExclusiveCollectionNameResourceKey(dbName, collectionName))
 	if err != nil {
 		return nil, err
@@ -95,13 +100,13 @@ func (c *Callbacks) StartBroadcastWithCollectionID(ctx context.Context, collecti
 // Replicated Drop bypasses these locks; the WAL accepts the admitted local flush
 // as an empty flush if Drop removes its shard before it appends.
 func (c *Callbacks) StartLocalFlushBroadcast(ctx context.Context, collectionID int64) (broadcaster.BroadcastAPI, error) {
-	coll, err := c.Broker.DescribeCollectionInternal(ctx, collectionID)
+	coll, err := c.Meta.GetCollectionOrNotFound(collectionID)
 	if err != nil {
 		return nil, err
 	}
 	return broadcast.StartUnreplicableBroadcastWithResourceKeys(ctx,
-		message.NewSharedDBNameResourceKey(coll.GetDbName()),
-		message.NewExclusiveCollectionNameResourceKey(coll.GetDbName(), coll.GetCollectionName()))
+		message.NewSharedDBNameResourceKey(coll.DatabaseName),
+		message.NewExclusiveCollectionNameResourceKey(coll.DatabaseName, coll.Schema.GetName()))
 }
 
 // StartBroadcastForRestoreSnapshot starts a broadcast for restore snapshot operations.
@@ -109,12 +114,12 @@ func (c *Callbacks) StartLocalFlushBroadcast(ctx context.Context, collectionID i
 // without performing resource validation.
 // Use this when you need a broadcaster before all resources are created (e.g., for index restoration).
 func (c *Callbacks) StartBroadcastForRestoreSnapshot(ctx context.Context, collectionID int64, snapshotName string) (broadcaster.BroadcastAPI, error) {
-	coll, err := c.Broker.DescribeCollectionInternal(ctx, collectionID)
+	coll, err := c.Meta.GetCollectionOrNotFound(collectionID)
 	if err != nil {
 		return nil, merr.Wrapf(err, "collection %d does not exist", collectionID)
 	}
-	dbName := coll.GetDbName()
-	collectionName := coll.GetCollectionName()
+	dbName := coll.DatabaseName
+	collectionName := coll.Schema.GetName()
 
 	b, err := broadcast.StartBroadcastWithResourceKeys(
 		ctx,
@@ -219,35 +224,24 @@ func (c *Callbacks) ValidateRestoredCollectionResources(ctx context.Context, col
 	logger := mlog.With(mlog.Int64("collectionID", collectionID))
 
 	// ========== Validate Collection Exists ==========
-	coll, err := c.Broker.DescribeCollectionInternal(ctx, collectionID)
+	coll, err := c.Meta.GetCollectionOrNotFound(collectionID)
 	if err != nil {
 		return merr.Wrapf(err, "collection %d does not exist", collectionID)
 	}
-	dbName := coll.GetDbName()
-	collectionName := coll.GetCollectionName()
+	dbName := coll.DatabaseName
+	collectionName := coll.Schema.GetName()
 	logger.Info(ctx, "collection validated",
 		mlog.FieldDbName(dbName),
 		mlog.FieldCollectionName(collectionName))
 
 	// ========== Validate Partitions Exist ==========
-	partitionsResp, err := c.Broker.ShowPartitions(ctx, collectionID)
-	if err != nil {
-		return merr.Wrapf(err, "failed to get partitions for collection %d", collectionID)
-	}
-
-	// Build set of existing partition names
-	existingPartitions := make(map[string]bool)
-	for _, name := range partitionsResp.GetPartitionNames() {
-		existingPartitions[name] = true
-	}
-
 	// Check all snapshot partitions exist
 	for partName := range snapshotData.Collection.GetPartitions() {
-		if !existingPartitions[partName] {
+		if _, ok := coll.LivePartitionID(partName); !ok {
 			return merr.WrapErrPartitionNotFound(partName, fmt.Sprintf("partition does not exist in collection %d", collectionID))
 		}
 	}
-	logger.Info(ctx, "partitions validated", mlog.Int("count", len(existingPartitions)))
+	logger.Info(ctx, "partitions validated", mlog.Int("count", len(coll.Partitions)))
 
 	// ========== Validate Indexes Exist ==========
 	for _, indexInfo := range snapshotData.Indexes {

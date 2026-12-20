@@ -20,12 +20,30 @@ import (
 	"context"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 )
+
+// PartitionStatsPublication guards cache updates that accompany group publication.
+type PartitionStatsPublication interface {
+	Lock()
+	Unlock()
+	ApplySavedPartitionStatsLocked(*datapb.PartitionStatsInfo, int64)
+}
 
 // SegmentIndexCatalog is what the manifest commit path and the segment
 // readiness predicate need from the index meta. indexMeta implements it.
 type SegmentIndexCatalog interface {
+	// SetCollectionSchemaGetter binds the local schema cache before recovery.
+	SetCollectionSchemaGetter(func(UniqueID) *schemapb.CollectionSchema)
+
+	UsesSegmentSummaries() bool
+	IsIndexExist(collID, indexID UniqueID) bool
+	FinishTask(result *workerpb.IndexTaskInfo) error
+	GetSegmentIndexState(collID, segmentID, indexID int64) *indexpb.SegmentIndexState
 	// GetIndexParams returns the index params of the index.
 	GetIndexParams(collID, indexID UniqueID) []*commonpb.KeyValuePair
 	// GetTypeParams returns the type params of the index.
@@ -37,53 +55,61 @@ type SegmentIndexCatalog interface {
 
 	// HasBuildInfo reports whether a SegmentIndex record for the build ID is in memory.
 	HasBuildInfo(buildID int64) bool
+	GetIndexJob(buildID UniqueID) (*model.SegmentIndex, bool)
+	NotifyManifestIndexMigration(record *model.SegmentIndex)
+	WakeManifestIndexBackfill()
 	// LockBuildIDs takes the write lock of each build ID, in ascending order
 	// after removing duplicates, so overlapping callers cannot deadlock.
-	// Callers must not hold segMu. Lock order: segment manifest lock, then
-	// build-ID locks, then segMu.
+	// Callers must not hold a segment writer lock. Lock order: segment manifest
+	// lock, then build-ID locks, then segment writer locks.
 	LockBuildIDs(buildIDs []int64)
 	// UnlockBuildIDs releases the locks taken by LockBuildIDs. buildIDs must
 	// not contain duplicates.
 	UnlockBuildIDs(buildIDs []int64)
-	// UpdateSegmentIndex stores the SegmentIndex record in memory. It does not
-	// take the build-ID lock; the only caller today is the startup reload from
-	// manifests, which does not hold it.
-	UpdateSegmentIndex(segIdx *model.SegmentIndex)
-	// AddStoredIndexSizeMetric adds delta to the stored index size gauge of the
-	// index. It reads the index definition without taking fieldIndexLock or the
-	// build-ID lock, so it is safe only when no index DDL can run at the same
-	// time. The only caller today is the startup reload from manifests.
-	AddStoredIndexSizeMetric(collID, indexID UniqueID, delta float64)
+	// PublishStoredIndexSizes writes the stored index size of every collection
+	// whose size changed to the gauge. A write can wait for a Prometheus scrape,
+	// so callers must not hold a segment writer lock or fieldIndexLock.
+	PublishStoredIndexSizes()
 	// StageSegmentIndexMutation projects mut against the SegmentIndex record
 	// for mut.BuildID, and returns the catalog action to compose into the
 	// caller's transaction. The caller must hold LockBuildIDs for mut.BuildID
 	// from this call until the metric closure has run. The returned install
 	// updates memory only and takes no fieldIndexLock, so the caller runs it
-	// after the catalog write succeeds, inside its segMu critical section.
-	// install returns a metric closure that takes fieldIndexLock; the caller
-	// runs it after releasing segMu and before releasing the build-ID lock.
+	// after the catalog write succeeds, under the segment writer lock.
+	// install returns an observability closure that can wait for a Prometheus
+	// scrape; the caller runs it after releasing the writer lock and before
+	// releasing the build-ID lock.
 	StageSegmentIndexMutation(mut SegmentIndexMutation) (*StagedSegmentIndexMutation, error)
 
 	// RLockFieldIndexes takes the read side of fieldIndexLock, whose write side
-	// index DDL holds. Callers must not hold segMu.
+	// index DDL holds. Callers must not hold a segment writer lock.
 	RLockFieldIndexes()
 	// RUnlockFieldIndexes releases the read side taken by RLockFieldIndexes.
 	RUnlockFieldIndexes()
+	// GetLiveIndexFieldIDLocked requires RLockFieldIndexes.
+	GetLiveIndexFieldIDLocked(collectionID, indexID int64) (int64, bool)
 	// LiveIndexIDsOnColumnsLocked returns the IDs of the live indexes of the
 	// collection whose field ID, formatted as a manifest column name, is in
 	// columns. The caller must hold RLockFieldIndexes.
 	LiveIndexIDsOnColumnsLocked(collectionID int64, columns map[string]struct{}) map[int64]struct{}
-	// GetAllSegmentIndexes returns the SegmentIndex records of the segment.
-	GetAllSegmentIndexes(segID UniqueID) []*model.SegmentIndex
+	// GetAllSegmentIndexSummaries returns inventory and task state without file metadata.
+	GetAllSegmentIndexSummaries(segID UniqueID) []*model.SegmentIndexSummary
 
 	// HasIndex reports whether the collection has an index.
 	HasIndex(collectionID int64) bool
-	// GetIndexesForCollection returns the indexes of the collection, filtered
-	// by indexName when it is not empty.
+	// GetIndexesForCollection includes all live definitions, even when the
+	// field schema is unavailable and physical classification must wait.
 	GetIndexesForCollection(collID UniqueID, indexName string) []*model.Index
+	// GetPhysicalIndexesForCollection excludes logical-only index definitions.
+	GetPhysicalIndexesForCollection(collID UniqueID) []*model.Index
 	// GetIndexedSegments returns the segments in segmentIDs whose indexes on
 	// fieldIDs are all finished.
 	GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs []UniqueID) []int64
+	// GetPKLookupIndexReady checks the newest system task or published
+	// summary for a finished STL_SORT artifact on the primary field.
+	GetPKLookupIndexReady(collectionID, segmentID, pkFieldID UniqueID) bool
+	// GetPKLookupIndexFailure only reports the newest live system build.
+	GetPKLookupIndexFailure(collectionID, segmentID, pkFieldID UniqueID) (string, bool)
 }
 
 // CompactionProtection answers whether a snapshot pins a segment or a
@@ -97,6 +123,5 @@ type CompactionProtection interface {
 }
 
 // DomainMetaLoader builds the per-domain metas. newMeta runs it in parallel
-// with segment loading and installs the returned catalog and protection
-// before reloading segment indexes from manifests.
+// with segment loading and binds index summary reads to the loaded segment metadata.
 type DomainMetaLoader func(ctx context.Context, collectionIDs []int64) (SegmentIndexCatalog, CompactionProtection, error)

@@ -32,7 +32,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/tests/integration"
 )
 
@@ -113,11 +112,7 @@ func (s *importTestBase) runTestAutoID() {
 	s.NoError(err)
 	s.NotEmpty(segments)
 	for _, segment := range segments {
-		s.True(len(segment.GetBinlogs()) > 0)
-		s.NoError(CheckLogID(segment.GetBinlogs()))
-		s.True(len(segment.GetDeltalogs()) == 0)
-		s.True(len(segment.GetStatslogs()) > 0)
-		s.NoError(CheckLogID(segment.GetStatslogs()))
+		s.assertImportedSegmentMetadata(segment, fieldSchema1.GetFieldID())
 	}
 
 	// create index
@@ -176,12 +171,6 @@ func (s *importTestBase) runTestAutoID() {
 }
 
 func (s *BulkInsertSuite) TestAutoID() {
-	// make buffer size small to trigger multiple sync
-	revertGuard := s.Cluster.MustModifyMilvusConfig(map[string]string{
-		paramtable.Get().DataNodeCfg.ImportBaseBufferSize.Key: "0.000001",
-	})
-	defer revertGuard()
-
 	s.pkType = schemapb.DataType_Int64
 	s.runTestAutoID()
 

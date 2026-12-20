@@ -23,12 +23,15 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include <numeric>
 #include <roaring/roaring.hh>
 #include <roaring/memory.h>
 
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
 #include "index/Meta.h"
+#include "index/contracts/query/INullReader.h"
+#include "storage/artifact/LocalDirectory.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/test_utils/ArtifactTestUtils.h"
 #include "index/test_utils/ScalarTestData.h"
@@ -60,6 +63,119 @@ ExpectLegacyRoundTrip(std::string_view backend_name,
     const auto hits = predicate->In(1, &key);
     ASSERT_EQ(hits.size(), 4);
     EXPECT_EQ(hits.count(), expected_hits);
+}
+
+template <typename T>
+void
+CheckCachedBitmap(std::string_view backend_name,
+                  ScalarTestData<T> data,
+                  T key) {
+    const auto& backend = ScalarReaderBackends().Get<T>(backend_name);
+    const auto count = data.values.size();
+    auto artifact = BuildBitmap(backend, std::move(data));
+    for (const bool mmap : {false, true}) {
+        for (const bool packed : {false, true}) {
+            for (const bool async : {false, true}) {
+                SCOPED_TRACE(::testing::Message() << packed << async << mmap);
+                auto staging = storage::LocalDirectory::CreateOwned(
+                    std::filesystem::temp_directory_path().string(),
+                    "bitmap-cache-XXXXXX",
+                    "Bitmap cache test");
+                const auto persisted =
+                    packed ? SerializeV3(*artifact) : SerializeV1V2(*artifact);
+                auto source = [&]() -> OpenedIndexSource {
+                    if (!packed) {
+                        return LegacyIndexSource{
+                            std::make_shared<TestArtifactSource>(
+                                persisted, storage::Generation::V1V2),
+                            async};
+                    }
+                    auto input = std::make_shared<storage::RemoteInputStream>(
+                        std::make_shared<arrow::io::BufferReader>(
+                            MakePackedArtifactBuffer(persisted)));
+                    if (async) {
+                        return PackedIndexSource{std::shared_ptr<
+                            storage::AsyncIndexEntryReader>(
+                            folly::coro::blockingWait(
+                                folly::coro::co_withExecutor(
+                                    storage::ResolveLoadExecutor(
+                                        {}, proto::common::LoadPriority::HIGH),
+                                    storage::AsyncIndexEntryReader::Open(
+                                        input,
+                                        0,
+                                        proto::common::LoadPriority::HIGH))))};
+                    }
+                    return PackedIndexSource{
+                        std::shared_ptr<storage::IndexEntryReader>(
+                            storage::IndexEntryReader::Open(input,
+                                                            input->Size()))};
+                }();
+                storage::LoadOptions options;
+                options.params = backend.LoadParams({.row_count = count});
+                options.enable_mmap = mmap;
+                options.mmap_dir_path = staging->Path();
+                IndexCacheConfig cache{
+                    staging->Path(),
+                    cachinglayer::Meta{
+                        mmap ? cachinglayer::StorageType::DISK
+                             : cachinglayer::StorageType::MEMORY,
+                        cachinglayer::CellIdMappingMode::IDENTICAL,
+                        cachinglayer::CellDataType::OTHER,
+                        CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                        true},
+                    {1024 * 1024, 1024 * 1024},
+                    {},
+                    4096};
+                auto index = LoaderRegistry::Instance()
+                                 .Lookup(backend.Family())
+                                 .Load({std::move(source), options, cache});
+                EXPECT_EQ(index->Metadata().count, count);
+                folly::CancellationSource cancellation;
+                cancellation.requestCancellation();
+                OpContext cancelled(cancellation.getToken());
+                auto reader = index->CreateReader(&cancelled);
+                EXPECT_EQ(reader->Count(), count);
+                EXPECT_TRUE(std::filesystem::is_empty(staging->Path()));
+                const auto* nulls =
+                    dynamic_cast<const INullReader*>(reader.get());
+                ASSERT_NE(nulls, nullptr);
+                ExpectSegcoreError(ErrorCode::FollyCancel,
+                                   [&] { (void)nulls->IsNull(); });
+                index->CancelWarmup();
+                OpContext retry;
+                reader = index->CreateReader(&retry);
+                index.reset();
+                nulls = dynamic_cast<const INullReader*>(reader.get());
+                ASSERT_NE(nulls, nullptr);
+                const auto result = nulls->IsNull();
+                EXPECT_EQ(result.count(), 1);
+                EXPECT_TRUE(result[count - 1]);
+                const auto* predicate =
+                    dynamic_cast<const IScalarPredicateReader<T>*>(
+                        reader.get());
+                ASSERT_NE(predicate, nullptr);
+                EXPECT_EQ(predicate->In(1, &key).count(), 2);
+                EXPECT_EQ(predicate->NotIn(1, &key).count(), count - 3);
+                EXPECT_EQ(predicate->Range(key, CompareOp::Equal).count(), 2);
+            }
+        }
+    }
+}
+
+TEST(BitmapIndexArtifactTest, CachedStorageLoadsWithRequestContext) {
+    ScalarTestData<int64_t> numbers({1, 2, 2, 3});
+    numbers.validity.reset(3);
+    CheckCachedBitmap<int64_t>("BitmapInt64", std::move(numbers), 2);
+    ScalarTestData<std::string_view> strings({"a", "b", "b", "c"});
+    strings.validity.reset(3);
+    CheckCachedBitmap<std::string_view>(
+        "BitmapVarchar", std::move(strings), "b");
+    std::vector<int64_t> distinct(DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND + 5);
+    std::iota(distinct.begin(), distinct.end(), 0);
+    distinct[2] = 1;
+    ScalarTestData<int64_t> roaring(std::move(distinct));
+    roaring.validity.reset(roaring.values.size() - 1);
+    CheckCachedBitmap<int64_t>("BitmapInt64", std::move(roaring), 1);
 }
 
 TEST(BitmapIndexArtifactTest, LegacyNumericRoundTrip) {
@@ -164,6 +280,36 @@ TEST(BitmapIndexArtifactTest, NestedMetadataDisagreementIsRejected) {
 
     ExpectSegcoreError(ErrorCode::DataFormatBroken,
                        [&] { static_cast<void>(OpenV3(backend, persisted)); });
+}
+
+TEST(BitmapIndexArtifactTest, MissingNestedMetadataDefaultsToRowDomain) {
+    {
+        const auto& backend =
+            ScalarReaderBackends().Get<int64_t>("BitmapInt64NonNull");
+        ScalarTestData<int64_t> data({1, 2, 3});
+        data.validity_present = false;
+        auto artifact = BuildBitmap(backend, std::move(data));
+        auto persisted = SerializeV3(*artifact);
+        persisted.metadata.erase("is_nested");
+
+        auto reader = OpenV3(backend, persisted);
+        ASSERT_NE(reader, nullptr);
+        EXPECT_EQ(reader->CoordDomain(), Domain::Row);
+    }
+    {
+        const auto& backend =
+            ScalarReaderBackends().Get<int64_t>("BitmapInt64Nested");
+        ScalarTestData<int64_t> data({1, 2, 3});
+        data.domain = Domain::Element;
+        data.validity_present = false;
+        auto artifact = BuildBitmap(backend, std::move(data));
+        auto persisted = SerializeV3(*artifact);
+        persisted.metadata.erase("is_nested");
+
+        ExpectSegcoreError(ErrorCode::DataFormatBroken, [&] {
+            static_cast<void>(OpenV3(backend, persisted));
+        });
+    }
 }
 
 TEST(BitmapIndexArtifactTest, TruncatedPostingPayloadIsRejected) {
@@ -301,6 +447,97 @@ TEST(BitmapIndexArtifactTest, MalformedPostingsWithValidPackedCrcAreRejected) {
             ExpectSegcoreError(ErrorCode::DataFormatBroken, [&] {
                 static_cast<void>(OpenV3(backend, corrupted));
             });
+        }
+    }
+}
+
+TEST(BitmapIndexArtifactTest, NestedElementNullableRoundTripAndAllNull) {
+    auto run_case = [](const bool parent_nullable,
+                       const bool all_null,
+                       const bool enable_mmap) {
+        SCOPED_TRACE(::testing::Message()
+                     << "parent_nullable=" << parent_nullable
+                     << " all_null=" << all_null << " mmap=" << enable_mmap);
+        const auto& backend =
+            ScalarReaderBackends().Get<int64_t>("BitmapInt64Nested");
+        auto build_params = backend.BuildParams();
+        build_params["nullable"] = parent_nullable;
+        build_params[ELEMENT_NULLABLE] = true;
+
+        ScalarTestData<int64_t> data =
+            all_null ? ScalarTestData<int64_t>({0, 0, 0, 0})
+                     : ScalarTestData<int64_t>({10, 0, 20, 0});
+        data.domain = Domain::Element;
+        data.validity_present = true;
+        if (all_null) {
+            data.validity.reset();
+        } else {
+            data.validity.reset(1);
+            data.validity.reset(3);
+        }
+
+        const ScalarTestInput<int64_t> input(data);
+        auto builder =
+            BuilderRegistry<ScalarBuildInput<int64_t>>::Instance().Create(
+                families::kBitmap, build_params);
+        ASSERT_NE(builder, nullptr);
+        auto artifact = std::move(*builder).Build(input.View());
+        ASSERT_NE(artifact, nullptr);
+        const auto persisted = SerializeV3(*artifact);
+        EXPECT_EQ(persisted.metadata.at("is_nested"), true);
+        EXPECT_TRUE(persisted.entries.contains(BITMAP_INDEX_VALID_BITSET));
+
+        auto stream = std::make_shared<storage::RemoteInputStream>(
+            std::make_shared<arrow::io::BufferReader>(
+                MakePackedArtifactBuffer(persisted)));
+        auto source = storage::IndexEntryReader::Open(stream, stream->Size());
+        storage::LoadOptions options;
+        options.enable_mmap = enable_mmap;
+        options.mmap_dir_path = "/tmp";
+        options.params = backend.LoadParams({.row_count = 4});
+        options.params["nullable"] = parent_nullable;
+        options.params[ELEMENT_NULLABLE] = true;
+
+        auto index = LoaderRegistry::Instance()
+                         .Lookup(families::kBitmap)
+                         .Load({OpenedIndexSource{PackedIndexSource{
+                                    std::shared_ptr<storage::IndexEntryReader>(
+                                        std::move(source))}},
+                                options,
+                                TestIndexCacheConfig()});
+        ASSERT_NE(index, nullptr);
+        auto reader = index->CreateReader(nullptr);
+        ASSERT_NE(reader, nullptr);
+        EXPECT_EQ(reader->CoordDomain(), Domain::Element);
+        EXPECT_EQ(reader->Count(), 4);
+
+        const auto* null_reader =
+            dynamic_cast<const INullReader*>(reader.get());
+        const auto* pred_reader =
+            dynamic_cast<const IScalarPredicateReader<int64_t>*>(reader.get());
+        ASSERT_NE(null_reader, nullptr);
+        ASSERT_NE(pred_reader, nullptr);
+
+        const auto is_null = null_reader->IsNull();
+        const auto is_not_null = null_reader->IsNotNull();
+        const int64_t key = 10;
+        const auto eq = pred_reader->In(1, &key);
+        const auto neq = pred_reader->NotIn(1, &key);
+        ASSERT_EQ(is_null.size(), 4);
+        for (size_t i = 0; i < 4; ++i) {
+            const bool expected_valid = !all_null && (i == 0 || i == 2);
+            EXPECT_EQ(is_not_null[i], expected_valid) << i;
+            EXPECT_EQ(is_null[i], !expected_valid) << i;
+            EXPECT_EQ(eq[i], !all_null && i == 0) << i;
+            EXPECT_EQ(neq[i], !all_null && i == 2) << i;
+        }
+    };
+
+    for (const bool parent_nullable : {false, true}) {
+        for (const bool all_null : {false, true}) {
+            for (const bool mmap : {false, true}) {
+                run_case(parent_nullable, all_null, mmap);
+            }
         }
     }
 }

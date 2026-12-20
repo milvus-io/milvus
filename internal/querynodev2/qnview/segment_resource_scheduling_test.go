@@ -2,6 +2,7 @@ package qnview
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -11,6 +12,8 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 )
@@ -84,7 +87,7 @@ func setupResourceSchedulingTest(t *testing.T) *resourceSchedulingFixture {
 		base := &segmentBase{segment: &fakeTransformSegment{id: r.id}, caughtUp: f.caughtUp, registration: instantTransformRegistration{}}
 		return &preparedSegmentRead{schema: b.view.req.Meta.SchemaVersion, load: b.view.req.Meta.LoadInfoVersion, manifest: snapshotManifestVersion(snapshot), base: base, read: &resourceTestRead{}}, nil
 	}).Build()
-	m := NewSegmentResourceManager(t.Context(), &resourceSchedulingTestScheduler{}, &resourceTestLoader{}, nil, &resourceTestMetadata{}, nil, nil)
+	m := NewSegmentResourceManager(t.Context(), &resourceSchedulingTestScheduler{}, &resourceTestLoader{}, &resourceTestMetadata{}, nil, nil, nil)
 	f.r = m.newResourceLocked(1000, 1)
 	f.addBinding(1)
 	t.Cleanup(func() {
@@ -175,6 +178,66 @@ func TestSegmentResourceCatchupWakeWithoutPolling(t *testing.T) {
 		require.True(t, f.r.bindings[0].reported)
 		require.Equal(t, 1, f.prepares)
 		require.Empty(t, f.queue)
+	})
+}
+
+func TestSegmentResourceCatchupWaitsForEachBaseFailureCallback(t *testing.T) {
+	runResourceSchedulingTest(t, "only bases with an installed failure callback can report Ready", func(t *testing.T, f *resourceSchedulingFixture) {
+		first := f.r.bindings[0]
+		second := f.addBinding(2)
+		firstReady, secondReady, firstFailed := make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)
+		first.view.req.OnReady = func(map[int64][]int64) { firstReady <- struct{}{} }
+		second.view.req.OnReady = func(map[int64][]int64) { secondReady <- struct{}{} }
+		first.view.req.OnUnrecoverable = func() { firstFailed <- struct{}{} }
+
+		f.caughtUp = false
+		f.wake()
+		f.runNext()
+		f.runNext()
+		require.Len(t, f.r.reads, 2)
+		firstBase, secondBase := f.r.reads[0].base, f.r.reads[1].base
+		require.NotSame(t, firstBase, secondBase)
+		f.r.bases = []*segmentBase{firstBase, secondBase}
+		for _, base := range f.r.bases {
+			ctx, cancel := context.WithCancel(f.r.ctx)
+			t.Cleanup(cancel)
+			base.ctx, base.cancel = ctx, cancel
+			base.catchupRunning = true
+		}
+
+		firstRegistration := newFakeTransformRegistration()
+		close(firstRegistration.waitCh)
+		installing, installed := make(chan struct{}), make(chan struct{})
+		finishInstallation := sync.OnceFunc(func() { close(installed) })
+		defer finishInstallation()
+		mockey.Mock((*fakeTransformRegistration).OnFailure).To(func(_ *fakeTransformRegistration, callback func(error)) {
+			close(installing)
+			<-installed
+			callback(merr.ErrServiceInternal)
+		}).Build()
+		mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).To(func(_ *fakeTransformLogBuffer, _ context.Context, segment TransformSegment) (TransformRegistration, error) {
+			if segment == firstBase.segment {
+				return firstRegistration, nil
+			}
+			return instantTransformRegistration{}, nil
+		}).Build()
+		f.r.manager.buffer = &fakeTransformLogBuffer{}
+		f.r.operations.Add(2)
+
+		go f.r.catchup(firstBase)
+		<-installing
+		f.r.catchup(secondBase)
+		synctest.Wait()
+		require.Len(t, secondReady, 1, "the second base should report Ready")
+		require.Empty(t, firstReady, "another base must not publish Ready while the failure callback is being installed")
+
+		finishInstallation()
+		synctest.Wait()
+		f.runNext()
+		synctest.Wait()
+		require.ErrorIs(t, firstBase.catchupErr, merr.ErrServiceInternal)
+		require.Len(t, firstFailed, 1)
+		require.Empty(t, firstReady)
 	})
 }
 
@@ -347,4 +410,94 @@ func TestSegmentResourceGetDoesNotLoseRetiredReads(t *testing.T) {
 		require.Equal(t, 1, f.prepares)
 		require.Equal(t, 2, released, "both obsolete scopes must be released after the new binding is ready")
 	})
+}
+
+func TestSegmentResourceZeroManifestRefreshBeforeReuse(t *testing.T) {
+	runResourceSchedulingTest(t, "each zero-manifest binding validates current metadata before reuse", func(t *testing.T, f *resourceSchedulingFixture) {
+		calls := 0
+		rows := int64(10)
+		indexed := false
+		f.getMock.UnPatch()
+		mockey.Mock((*resourceTestMetadata).GetQueryViewSegmentLoadInfo).To(func(_ *resourceTestMetadata, _ context.Context, _, _ int64) (SegmentLoadInfoSnapshot, error) {
+			calls++
+			snapshot := f.snapshot(1)
+			snapshot.LoadInfo.ManifestPath = ""
+			snapshot.LoadInfo.StorageVersion = storage.StorageV2
+			snapshot.LoadInfo.NumOfRows = rows
+			if indexed {
+				snapshot.LoadInfo.IndexInfos = []*querypb.FieldIndexInfo{{IndexID: 42, IndexFilePaths: []string{"index/file"}}}
+			}
+			return snapshot, nil
+		}).Build()
+		f.wake()
+		f.runNext()
+		require.Equal(t, 1, calls)
+		require.Equal(t, 1, f.prepares)
+		same := f.addBinding(1)
+		f.wake()
+		f.runNext()
+		require.Equal(t, 2, calls)
+		require.Equal(t, 1, f.prepares, "unchanged metadata reuses the read")
+		require.True(t, same.reported)
+		rows++
+		changed := f.addBinding(1)
+		f.wake()
+		f.runNext()
+		require.Equal(t, 3, calls)
+		require.Equal(t, 2, f.prepares, "changed metadata must prepare a successor")
+		require.True(t, changed.reported)
+		indexed = true
+		withIndex := f.addBinding(1)
+		f.wake()
+		f.runNext()
+		require.Equal(t, 4, calls)
+		require.Equal(t, 3, f.prepares, "new index files require a successor despite identical row count")
+		require.True(t, withIndex.reported)
+		f.wake()
+		f.runNext()
+		require.Equal(t, 4, calls, "ready views do not poll metadata")
+	})
+}
+
+func TestSegmentResourceZeroManifestRefreshAfterPreparationFailure(t *testing.T) {
+	runResourceSchedulingTest(t, "retry obtains artifacts published after a failed preparation", func(t *testing.T, f *resourceSchedulingFixture) {
+		calls := 0
+		f.getMock.UnPatch()
+		mockey.Mock((*resourceTestMetadata).GetQueryViewSegmentLoadInfo).To(func(_ *resourceTestMetadata, _ context.Context, _, _ int64) (SegmentLoadInfoSnapshot, error) {
+			calls++
+			snapshot := f.snapshot(1)
+			snapshot.LoadInfo.ManifestPath = ""
+			snapshot.LoadInfo.StorageVersion = storage.StorageV2
+			return snapshot, nil
+		}).Build()
+		f.onPrepare = func(*segmentBinding) error {
+			if f.prepares == 1 {
+				return merr.WrapErrServiceNotReadyMsg("artifact not published")
+			}
+			return nil
+		}
+		f.wake()
+		f.runNext()
+		require.Equal(t, 1, calls)
+		require.False(t, f.r.bindings[0].reported)
+		time.Sleep(10 * time.Second)
+		f.wake()
+		f.runNext()
+		require.Equal(t, 2, calls)
+		require.True(t, f.r.bindings[0].reported)
+	})
+}
+
+func TestSegmentResourceStorageValidation(t *testing.T) {
+	r := &segmentResource{id: 1000, collectionID: 1}
+	snapshot := resourceSnapshot(1, 1000, 1)
+	require.NoError(t, r.validateSnapshot(snapshot))
+	snapshot.LoadInfo.ManifestPath = ""
+	require.Error(t, r.validateSnapshot(snapshot), "V3 still requires a committed manifest")
+	snapshot.LoadInfo.StorageVersion = storage.StorageV2
+	require.NoError(t, r.validateSnapshot(snapshot))
+	snapshot.LoadInfo.TransformStartAfterTimetick = 0
+	require.Error(t, r.validateSnapshot(snapshot), "V2 still requires a certified replay cursor")
+	snapshot.LoadInfo = &querypb.SegmentLoadInfo{}
+	require.Error(t, r.validateSnapshot(snapshot))
 }

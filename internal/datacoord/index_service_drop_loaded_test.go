@@ -25,12 +25,12 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks"
@@ -50,20 +50,9 @@ func newLoadedVectorIndexServer(t *testing.T) (*Server, *indexpb.DropIndexReques
 		indexID   = UniqueID(100)
 		indexName = "vector_idx"
 	)
-	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().AlterIndexes(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := catalogmocks.NewGenericCatalog(t)
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.IndexType)).Return(nil).Maybe()
 	b := broker.NewMockBroker(t)
-	b.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
-		Status:         merr.Success(),
-		DbName:         "test_db",
-		CollectionName: "test_collection",
-		Schema: &schemapb.CollectionSchema{
-			Name: "test_collection",
-			Fields: []*schemapb.FieldSchema{
-				{FieldID: fieldID, Name: "vec", DataType: schemapb.DataType_FloatVector},
-			},
-		},
-	}, nil)
 	im := &index.IndexMeta{
 		Catalog: catalog,
 		Indexes: map[UniqueID]map[UniqueID]*model.Index{
@@ -90,6 +79,12 @@ func newLoadedVectorIndexServer(t *testing.T) (*Server, *indexpb.DropIndexReques
 		allocator:       meta.NewMockAllocator(t),
 		notifyIndexChan: make(chan UniqueID, 1),
 	}
+	seedCollections(s, &meta.CollectionInfo{ID: collID, DatabaseName: "test_db", Schema: &schemapb.CollectionSchema{
+		Name: "test_collection",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: fieldID, Name: "vec", DataType: schemapb.DataType_FloatVector},
+		},
+	}})
 	mixCoord := mocks.NewMixCoord(t)
 	mixCoord.EXPECT().ShowLoadCollections(mock.Anything, mock.Anything).Return(&querypb.ShowCollectionsResponse{
 		Status:        merr.Success(),

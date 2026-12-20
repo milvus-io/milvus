@@ -21,6 +21,8 @@
 #include <utility>
 #include <vector>
 
+#include "arrow/c/abi.h"
+#include "arrow/c/bridge.h"
 #include "common/Consts.h"
 #include "common/CGoCatch.h"
 #include "common/EasyAssert.h"
@@ -46,9 +48,9 @@
 #include "pb/schema.pb.h"
 #include "storage/FileManager.h"
 #include "storage/PluginLoader.h"
+#include "storage/StatusToErrorCode.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
-#include "storage/loon_ffi/property_singleton.h"
 #include "storage/loon_ffi/util.h"
 #include "storage/plugin/PluginInterface.h"
 
@@ -73,39 +75,6 @@ WriteArtifactStats(const milvus::storage::ArtifactStats& stats,
 }
 
 }  // namespace
-
-milvus::storage::StorageConfig
-get_storage_config(const milvus::proto::indexcgo::StorageConfig& config) {
-    auto storage_config = milvus::storage::StorageConfig();
-    storage_config.address = std::string(config.address());
-    storage_config.bucket_name = std::string(config.bucket_name());
-    storage_config.access_key_id = std::string(config.access_keyid());
-    storage_config.access_key_value = std::string(config.secret_access_key());
-    storage_config.root_path = std::string(config.root_path());
-    storage_config.storage_type = std::string(config.storage_type());
-    storage_config.cloud_provider = std::string(config.cloud_provider());
-    storage_config.iam_endpoint = std::string(config.iamendpoint());
-    storage_config.useSSL = config.usessl();
-    storage_config.sslCACert = config.sslcacert();
-    storage_config.useIAM = config.useiam();
-    storage_config.region = config.region();
-    storage_config.useVirtualHost = config.use_virtual_host();
-    storage_config.requestTimeoutMs = config.request_timeout_ms();
-    storage_config.gcp_credential_json =
-        std::string(config.gcpcredentialjson());
-    storage_config.max_connections = config.max_connections();
-    storage_config.tls_min_version = std::string(config.ssl_tls_min_version());
-    storage_config.use_crc32c_checksum = config.use_crc32c_checksum();
-    storage_config.talon_mode = config.talon_mode();
-    storage_config.talon_small_read_threshold =
-        config.talon_small_read_threshold();
-    storage_config.talon_coordinator = config.talon_coordinator();
-    storage_config.talon_block_size = config.talon_block_size();
-    storage_config.talon_max_idle_per_addr = config.talon_max_idle_per_addr();
-    storage_config.talon_enable_for_external_table =
-        config.talon_enable_for_external_table();
-    return storage_config;
-}
 
 milvus::OptFieldT
 get_opt_field(const ::google::protobuf::RepeatedPtrField<
@@ -177,27 +146,20 @@ void
 configure_manifest_file_manager_context(
     milvus::storage::FileManagerContext& file_manager_context,
     const milvus::proto::indexcgo::BuildIndexInfo& build_index_info,
-    const milvus::storage::StorageConfig& storage_config) {
+    const std::shared_ptr<const milvus_storage::api::Properties>&
+        storage_config) {
     if (build_index_info.manifest().empty()) {
         return;
     }
 
-    auto loon_properties = MakeInternalPropertiesFromStorageConfig(
-        ToCStorageConfig(storage_config));
+    auto loon_properties = MakeInternalProperties(storage_config);
     if (!build_index_info.external_source().empty()) {
         InjectExternalSpecProperties(*loon_properties,
                                      build_index_info.collectionid(),
                                      build_index_info.external_source(),
                                      build_index_info.external_spec());
     }
-    // Widen the per-round read window for index-build manifest reads when
-    // configured. With loon's 32MB default each prefetch round admits a
-    // single 64MB-class row group, so the whole raw-data download degrades
-    // to one S3 range read at a time; a wider window lets one round span
-    // multiple row groups whose column chunks are prefetched in parallel
-    // on the arrow IO thread pool.
-    milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
-        .ApplyIndexBuildReadWindow(*loon_properties);
+    SetReadBatchBytes(*loon_properties, build_index_info.read_batch_bytes());
     file_manager_context.set_loon_ffi_properties(loon_properties);
 
     auto is_milvus_table =
@@ -319,6 +281,25 @@ LoadIndexData(CIndex index) {
 }
 
 CStatus
+LoadTextIndexData(CIndex index, ArrowArrayStream* input) {
+    SCOPE_CGO_CALL_METRIC();
+    try {
+        auto& session = RequireBuildSession(index);
+        AssertInfo(input != nullptr && input->release != nullptr,
+                   "missing text index input");
+        auto reader = arrow::ImportRecordBatchReader(input);
+        if (!reader.ok()) {
+            ThrowInfo(milvus::storage::ArrowStatusToErrorCode(reader),
+                      "import text index input: {}",
+                      reader.status().ToString());
+        }
+        session.LoadTextData(**reader);
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CStatus
 TryReserveIndexBuild(CIndex index, bool* admitted) {
     try {
         auto& session = RequireBuildSession(index);
@@ -361,7 +342,7 @@ BuildJsonKeyIndex(ProtoLayoutInterface result,
             build_index_info->field_schema().data_type());
 
         auto storage_config =
-            get_storage_config(build_index_info->storage_config());
+            MakeStorageProperties(build_index_info->storage_config());
         auto config = get_config(build_index_info);
 
         // init file manager

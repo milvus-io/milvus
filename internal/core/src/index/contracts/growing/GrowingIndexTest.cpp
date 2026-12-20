@@ -53,8 +53,10 @@ namespace {
 // owner and reader let these tests isolate pin semantics from any one engine.
 class LifetimeReader final : public IIndexReaderBase {
  public:
-    LifetimeReader(int64_t count, std::shared_ptr<int> lifetime)
-        : count_(count), lifetime_(std::move(lifetime)) {
+    LifetimeReader(int64_t count,
+                   std::shared_ptr<int> lifetime,
+                   milvus::OpContext* op_ctx)
+        : count_(count), lifetime_(std::move(lifetime)), op_ctx_(op_ctx) {
     }
 
     ReaderCaps
@@ -77,14 +79,32 @@ class LifetimeReader final : public IIndexReaderBase {
         return DataType::INT64;
     }
 
-    int64_t
-    MemoryUsage() const override {
-        return 0;
+    milvus::OpContext*
+    Context() const {
+        return op_ctx_;
     }
 
-    cachinglayer::ResourceUsage
-    CellByteSize() const override {
-        return {};
+ private:
+    int64_t count_;
+    std::shared_ptr<int> lifetime_;
+    milvus::OpContext* op_ctx_;
+};
+
+class LifetimeIndex final : public IIndex {
+ public:
+    LifetimeIndex(int64_t count, std::shared_ptr<int> lifetime)
+        : count_(count), lifetime_(std::move(lifetime)) {
+    }
+    IndexMetadata
+    Metadata() const override {
+        return {{}, Domain::Element, DataType::INT64, count_};
+    }
+    IIndexReaderBasePtr
+    CreateReader(milvus::OpContext* op_ctx) const override {
+        return std::make_unique<LifetimeReader>(count_, lifetime_, op_ctx);
+    }
+    void
+    CancelWarmup() const override {
     }
 
  private:
@@ -95,9 +115,8 @@ class LifetimeReader final : public IIndexReaderBase {
 class PublicationOwner final : public IGrowingIndex {
  public:
     void
-    Publish(std::unique_ptr<const IIndexReaderBase> reader,
-            int64_t covered_row_end) {
-        PublishSnapshot(std::move(reader), covered_row_end);
+    Publish(IndexPtr index, int64_t covered_row_end) {
+        PublishSnapshot(std::move(index), covered_row_end);
     }
 
     void
@@ -132,12 +151,13 @@ class FloatVectorSource final : public GrowingVectorSource<float> {
                 static_cast<size_t>(row_count * 2)};
     }
 
-    void
+    std::shared_ptr<const void>
     CopyRows(int64_t physical_begin,
              int64_t row_count,
              float* output) const override {
         const auto rows = ContiguousRows(physical_begin, row_count);
         std::copy(rows.begin(), rows.end(), output);
+        return {};
     }
 
     const float*
@@ -166,12 +186,13 @@ class SparseVectorSource final : public GrowingVectorSource<SparseRow> {
         return {rows_.data() + physical_begin, static_cast<size_t>(row_count)};
     }
 
-    void
+    std::shared_ptr<const void>
     CopyRows(int64_t physical_begin,
              int64_t row_count,
              SparseRow* output) const override {
         const auto rows = ContiguousRows(physical_begin, row_count);
         std::copy(rows.begin(), rows.end(), output);
+        return {};
     }
 
     const SparseRow*
@@ -190,7 +211,7 @@ TEST(GrowingIndexContractTest, EmptyAndPublishedPinsAreDistinct) {
     EXPECT_EQ(empty.CoveredRowEnd(), 0);
     EXPECT_ANY_THROW(static_cast<void>(empty.Reader()));
 
-    owner.Publish(std::make_unique<LifetimeReader>(0, std::make_shared<int>()),
+    owner.Publish(std::make_shared<LifetimeIndex>(0, std::make_shared<int>()),
                   3);
     auto published = owner.PinSnapshot();
     ASSERT_TRUE(static_cast<bool>(published));
@@ -203,6 +224,23 @@ TEST(GrowingIndexContractTest, EmptyAndPublishedPinsAreDistinct) {
     EXPECT_NO_THROW(owner.Flush());
 }
 
+TEST(GrowingIndexContractTest, SeparateRequestsBindSeparateContexts) {
+    PublicationOwner owner;
+    owner.Publish(std::make_shared<LifetimeIndex>(2, std::make_shared<int>()),
+                  2);
+    milvus::OpContext first_context;
+    milvus::OpContext second_context;
+    const auto first = owner.PinSnapshot(&first_context);
+    const auto second = owner.PinSnapshot(&second_context);
+    const auto copied = first;
+    EXPECT_NE(&first.Reader(), &second.Reader());
+    EXPECT_EQ(&first.Reader(), &copied.Reader());
+    EXPECT_EQ(static_cast<const LifetimeReader&>(first.Reader()).Context(),
+              &first_context);
+    EXPECT_EQ(static_cast<const LifetimeReader&>(second.Reader()).Context(),
+              &second_context);
+}
+
 TEST(GrowingIndexContractTest, CopiesMovesAndReplacementsRetainPinnedReader) {
     GrowingIndexSnapshotPin held;
     GrowingIndexSnapshotPin copied;
@@ -212,7 +250,7 @@ TEST(GrowingIndexContractTest, CopiesMovesAndReplacementsRetainPinnedReader) {
         PublicationOwner owner;
         auto old = std::make_shared<int>(1);
         old_lifetime = old;
-        owner.Publish(std::make_unique<LifetimeReader>(2, old), 5);
+        owner.Publish(std::make_shared<LifetimeIndex>(2, old), 5);
         old.reset();
 
         auto moved_from = owner.PinSnapshot();
@@ -226,7 +264,7 @@ TEST(GrowingIndexContractTest, CopiesMovesAndReplacementsRetainPinnedReader) {
 
         auto newer = std::make_shared<int>(2);
         new_lifetime = newer;
-        owner.Publish(std::make_unique<LifetimeReader>(4, newer), 7);
+        owner.Publish(std::make_shared<LifetimeIndex>(4, newer), 7);
         newer.reset();
         const auto current = owner.PinSnapshot();
         ASSERT_TRUE(static_cast<bool>(current));
@@ -245,22 +283,64 @@ TEST(GrowingIndexContractTest, CopiesMovesAndReplacementsRetainPinnedReader) {
 
 TEST(GrowingIndexContractTest, RejectedPublicationKeepsCurrentGeneration) {
     PublicationOwner owner;
-    owner.Publish(std::make_unique<LifetimeReader>(2, std::make_shared<int>()),
+    owner.Publish(std::make_shared<LifetimeIndex>(2, std::make_shared<int>()),
                   5);
     auto current = owner.PinSnapshot();
     ASSERT_TRUE(static_cast<bool>(current));
 
     EXPECT_ANY_THROW(owner.Publish(nullptr, 6));
     EXPECT_ANY_THROW(owner.Publish(
-        std::make_unique<LifetimeReader>(3, std::make_shared<int>()), -1));
+        std::make_shared<LifetimeIndex>(3, std::make_shared<int>()), -1));
     EXPECT_ANY_THROW(owner.Publish(
-        std::make_unique<LifetimeReader>(3, std::make_shared<int>()), 4));
+        std::make_shared<LifetimeIndex>(3, std::make_shared<int>()), 4));
 
     auto after = owner.PinSnapshot();
     ASSERT_TRUE(static_cast<bool>(after));
     EXPECT_EQ(after.CoveredRowEnd(), 5);
     EXPECT_EQ(after.Reader().Count(), 2);
-    EXPECT_EQ(&after.Reader(), &current.Reader());
+    EXPECT_NE(&after.Reader(), &current.Reader());
+}
+
+TEST(GrowingIndexContractTest, TextElementCountIsIndependentOfRowCoverage) {
+    TantivyGrowingTextIndex owner("contract-growing-struct-text",
+                                  "milvus_tokenizer",
+                                  "{}",
+                                  DataType::VARCHAR,
+                                  1000000,
+                                  Domain::Element);
+    const std::array<std::string_view, 3> values{"new", "new york", "ignored"};
+    const std::array<bool, 3> valid{true, true, false};
+    owner.Append(0, TextBatch{2, values.data(), valid.data(), values.size()});
+    owner.Flush();
+
+    auto pin = owner.PinSnapshot();
+    ASSERT_TRUE(static_cast<bool>(pin));
+    EXPECT_EQ(pin.CoveredRowEnd(), 2);
+    EXPECT_EQ(pin.Reader().Count(), 3);
+    EXPECT_EQ(pin.Reader().CoordDomain(), Domain::Element);
+    EXPECT_TRUE(pin.Reader().Caps().nested);
+    const auto& text = dynamic_cast<const ITextMatchReader&>(pin.Reader());
+    auto hits = text.PhraseMatchQuery("new york", 99);
+    ASSERT_EQ(hits.size(), 3);
+    EXPECT_FALSE(hits[0]);
+    EXPECT_TRUE(hits[1]);
+    EXPECT_FALSE(hits[2]);
+    const auto& nulls = dynamic_cast<const INullReader&>(pin.Reader());
+    auto is_null = nulls.IsNull();
+    ASSERT_EQ(is_null.size(), 3);
+    EXPECT_FALSE(is_null[0]);
+    EXPECT_FALSE(is_null[1]);
+    EXPECT_TRUE(is_null[2]);
+
+    // A complete row can contribute no documents.
+    owner.Append(2, TextBatch{1, nullptr, nullptr, 0});
+    owner.Flush();
+    auto next = owner.PinSnapshot();
+    EXPECT_EQ(next.CoveredRowEnd(), 3);
+    EXPECT_EQ(next.Reader().Count(), 3);
+    EXPECT_EQ(next.Reader().CoordDomain(), Domain::Element);
+    EXPECT_TRUE(next.Reader().Caps().nested);
+    EXPECT_EQ(pin.CoveredRowEnd(), 2);
 }
 
 TEST(GrowingIndexContractTest, AppendOwnsInputAndFlushPublishesCompletePrefix) {
@@ -334,6 +414,36 @@ TEST(GrowingIndexContractTest, AppendOwnsInputAndFlushPublishesCompletePrefix) {
     EXPECT_EQ(owner.PinSnapshot().CoveredRowEnd(), 4);
 }
 
+TEST(GrowingIndexContractTest,
+     TextDocumentCountAndCoveredRowsAdvanceIndependently) {
+    TantivyGrowingTextIndex owner(
+        "struct-text", "milvus_tokenizer", "{}", DataType::VARCHAR, 1000000);
+    owner.Append(0, {2, nullptr, nullptr, 0});
+    owner.Flush();
+    auto empty = owner.PinSnapshot();
+    ASSERT_TRUE(static_cast<bool>(empty));
+    EXPECT_EQ(empty.CoveredRowEnd(), 2);
+    EXPECT_EQ(empty.Reader().Count(), 0);
+    const std::array<std::string_view, 4> values{"red", "", "red blue", "blue"};
+    const std::array<bool, 4> valid{true, false, true, true};
+    const TextBatch batch{1, values.data(), valid.data(), values.size()};
+    owner.Append(2, batch);
+    owner.Append(2, batch);
+    owner.Append(3, {1, nullptr, nullptr, 0});
+    owner.Flush();
+    auto latest = owner.PinSnapshot();
+    ASSERT_TRUE(static_cast<bool>(latest));
+    EXPECT_EQ(latest.CoveredRowEnd(), 4);
+    EXPECT_EQ(latest.Reader().Count(), 4);
+    const auto& reader = dynamic_cast<const TextIndexReader&>(latest.Reader());
+    const auto hits = reader.PhraseMatchQuery("red blue", 0);
+    ASSERT_EQ(hits.size(), 4);
+    EXPECT_EQ(hits.count(), 1);
+    EXPECT_TRUE(hits[2]);
+    EXPECT_TRUE(reader.IsNull()[1]);
+    EXPECT_EQ(empty.Reader().Count(), 0);
+}
+
 TEST(GrowingIndexContractTest, EmptyStringAndNullRowsStayDistinct) {
     TantivyGrowingTextIndex owner("contract-growing-empty-text",
                                   "milvus_tokenizer",
@@ -386,9 +496,9 @@ TEST(GrowingIndexContractTest, TextPublicationsShareValidityAndFreezeTail) {
     const auto second = owner.PinSnapshot();
     const auto& before = dynamic_cast<const TextIndexReader&>(first.Reader());
     const auto& after = dynamic_cast<const TextIndexReader&>(second.Reader());
-    ASSERT_NE(before.Validity().FullWords().data(), nullptr);
-    EXPECT_EQ(before.Validity().FullWords().data(),
-              after.Validity().FullWords().data());
+    ASSERT_NE(before.Validity()->FullWords().data(), nullptr);
+    EXPECT_EQ(before.Validity()->FullWords().data(),
+              after.Validity()->FullWords().data());
     const auto old_nulls = before.IsNull();
     const auto new_nulls = after.IsNull();
     ASSERT_EQ(old_nulls.size(), 65);
@@ -574,7 +684,6 @@ TEST(GrowingIndexContractTest, VectorPinFreezesLogicalAndPhysicalPrefixes) {
     first_vector->Search(GenDataset(1, dim, query.data()),
                          search_params,
                          BitsetView{},
-                         nullptr,
                          old_search);
     ASSERT_EQ(old_search.seg_offsets_.size(), 4);
     for (const auto id : old_search.seg_offsets_) {
@@ -584,7 +693,6 @@ TEST(GrowingIndexContractTest, VectorPinFreezesLogicalAndPhysicalPrefixes) {
     latest_vector->Search(GenDataset(1, dim, query.data()),
                           search_params,
                           BitsetView{},
-                          nullptr,
                           new_search);
     ASSERT_EQ(new_search.seg_offsets_.size(), 4);
     EXPECT_EQ(new_search.seg_offsets_[0], 5);

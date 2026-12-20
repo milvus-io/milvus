@@ -93,14 +93,14 @@ INSTALL_PREFIX="${CPP_SRC_DIR}/output"
 BUILD_COVERAGE="OFF"
 RUN_CPPLINT="OFF"
 CUDA_COMPILER=${CUDACXX:-/usr/local/cuda/bin/nvcc}
-WITH_GPU=""
+WITH_GPU="OFF"
 CUDA_ARCH="DEFAULT"
 EMBEDDED_MILVUS="OFF"
 BUILD_DISK_ANN="OFF"
 USE_ASAN="OFF"
 USE_TSAN="${USE_TSAN:-OFF}"
 USE_DYNAMIC_SIMD="ON"
-USE_SVS="OFF"
+USE_SVS="AUTO"
 WITH_CRT="OFF"
 TANTIVY_FEATURES=""
 : "${TANTIVY_ANALYZER_REMOTE_TLS:=ON}"
@@ -109,7 +109,6 @@ ENABLE_AZURE_FS="ON"
 if [[ "$(uname)" == "Darwin" ]]; then
   ENABLE_AZURE_FS="OFF"
 fi
-: "${ENABLE_GCP_NATIVE:="OFF"}"
 # Build acceleration options (override via env vars)
 : "${USE_PCH:="ON"}"
 : "${USE_UNITY_BUILD:="OFF"}"
@@ -181,21 +180,22 @@ parameter:
 -l: run cpplint, clang-format and clang-tidy(default: OFF)
 -c: code coverage(default: OFF)
 -x: index engine: knowhere/cardinal(default: knowhere)
--G: build with GPU support: ON/OFF(default: ON for cardinal, OFF for knowhere)
+-G: build with GPU support: ON/OFF(default: OFF)
 -e: build without prometheus(default: OFF)
 -s: build with CUDA arch(default:DEFAULT), for example '-gencode=compute_61,code=sm_61;-gencode=compute_75,code=sm_75'
 -b: build embedded milvus(default: OFF)
 -a: build milvus with AddressSanitizer(default: false)
 -T: build milvus with ThreadSanitizer (ON/OFF, default: OFF; Linux CPU only)
 -Z: build milvus without azure-sdk-for-cpp, so cannot use azure blob
--S: build milvus with SVS/Intel Scalable Vector Search(default: OFF)
+-S: build milvus with SVS (AUTO/ON/OFF, default: AUTO enables SVS on Linux x86-64 without TSan)
 -R: build milvus-storage with AWS S3 CRT read path(default: OFF)
 -f: build milvus with tantivy features(default: '')
 -h: help
 
 environment:
-TANTIVY_ANALYZER_REMOTE_TLS: ON/OFF (default: ON). Set OFF for FIPS builds that must not link rustls/ring
-  (disables Lindera online dictionary download and gRPC tokenizer TLS).
+TANTIVY_ANALYZER_REMOTE_TLS: ON/OFF (default: ON). Enable Lindera downloads and gRPC tokenizer TLS.
+MILVUS_FIPS_ENABLED: ON disables all remote gRPC tokenizers and runtime dictionary downloads.
+USE_SERVER_COVERAGE: ON/OFF (default: OFF). Instrument the server for E2E coverage (Linux CPU/GCC only).
 
 usage:
 ./core_build.sh -p \${INSTALL_PREFIX} -t \${BUILD_TYPE} -s \${CUDA_ARCH} -f \${TANTIVY_FEATURES} [-x \${INDEX_ENGINE}] [-G \${WITH_GPU}] [-u] [-l] [-c] [-z] [-m] [-e] [-h] [-b] [-o] [-R \${WITH_CRT}]
@@ -209,20 +209,12 @@ usage:
   esac
 done
 
-if [[ -z "${WITH_GPU}" ]]; then
-  if [[ "${INDEX_ENGINE}" == "cardinal" ]]; then
-    WITH_GPU="ON"
-  else
-    WITH_GPU="OFF"
-  fi
-fi
-
 case "${USE_TSAN}" in
   ON|OFF) ;;
   *) echo "ERROR: -T must be ON or OFF" >&2; exit 1 ;;
 esac
 if [[ "${USE_TSAN}" == "ON" ]]; then
-  if [[ "${USE_ASAN}" == "ON" || "${WITH_GPU}" == "ON" ]]; then
+  if [[ "${USE_ASAN}" == "ON" || "${WITH_GPU}" =~ ^(ON|on|TRUE|True|true|1)$ ]]; then
     echo "ERROR: ThreadSanitizer cannot be combined with AddressSanitizer or GPU builds" >&2
     exit 1
   fi
@@ -233,12 +225,29 @@ if [[ "${USE_TSAN}" == "ON" ]]; then
 fi
 export USE_TSAN
 
+USE_SERVER_COVERAGE="${USE_SERVER_COVERAGE:-OFF}"
+case "${USE_SERVER_COVERAGE}" in
+  ON|OFF) ;;
+  *) echo "ERROR: USE_SERVER_COVERAGE must be ON or OFF" >&2; exit 1 ;;
+esac
+if [[ "${USE_SERVER_COVERAGE}" == "ON" ]]; then
+  if [[ "${USE_TSAN}" == "ON" || "${WITH_GPU}" =~ ^(ON|on|TRUE|True|true|1)$ ]]; then
+    echo "ERROR: USE_SERVER_COVERAGE cannot be combined with ThreadSanitizer or GPU builds" >&2
+    exit 1
+  fi
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    echo "ERROR: USE_SERVER_COVERAGE currently requires Linux" >&2
+    exit 1
+  fi
+fi
+export USE_SERVER_COVERAGE
+
 # Azure SDK build has been removed as we now use Arrow with Azure support directly
 
 if [[ ! -d ${BUILD_OUTPUT_DIR} ]]; then
   mkdir ${BUILD_OUTPUT_DIR}
 fi
-source ${ROOT_DIR}/scripts/setenv.sh || exit 1
+source "${ROOT_DIR}/scripts/setenv.sh" --build || exit 1
 
 # Use Ninja if available for faster builds, fallback to Unix Makefiles
 if command -v ninja &> /dev/null; then
@@ -314,6 +323,7 @@ ${CMAKE_EXTRA_ARGS} \
 -DCMAKE_CUDA_COMPILER=${CUDA_COMPILER} \
 -DCMAKE_LIBRARY_ARCHITECTURE=${arch} \
 -DBUILD_COVERAGE=${BUILD_COVERAGE} \
+-DBUILD_SERVER_COVERAGE=${USE_SERVER_COVERAGE:-OFF} \
 -DWITH_GPU=${WITH_GPU} \
 -DMILVUS_CUDA_ARCH=${CUDA_ARCH} \
 -DEMBEDDED_MILVUS=${EMBEDDED_MILVUS} \
@@ -322,13 +332,14 @@ ${CMAKE_EXTRA_ARGS} \
 -DUSE_TSAN=${USE_TSAN} \
 -DUSE_DYNAMIC_SIMD=${USE_DYNAMIC_SIMD} \
 -DCPU_ARCH=${CPU_ARCH} \
--DWITH_SVS=${USE_SVS} \
+-DWITH_SVS:STRING=${USE_SVS} \
 -DINDEX_ENGINE=${INDEX_ENGINE} \
+-DMILVUS_FIPS_ENABLED=${MILVUS_FIPS_ENABLED:-OFF} \
 -DTANTIVY_FEATURES_LIST=${TANTIVY_FEATURES} \
 -DTANTIVY_ANALYZER_REMOTE_TLS=${TANTIVY_ANALYZER_REMOTE_TLS} \
--DENABLE_GCP_NATIVE=${ENABLE_GCP_NATIVE} \
 -DENABLE_AZURE_FS=${ENABLE_AZURE_FS} \
 -DWITH_CRT=${WITH_CRT} \
+-DWITH_SSL:STRING=${WITH_SSL:-} \
 -DMILVUS_USE_PCH=${USE_PCH} \
 -DMILVUS_UNITY_BUILD=${USE_UNITY_BUILD} \
 -DMILVUS_USE_SPLIT_DWARF=${USE_SPLIT_DWARF} \

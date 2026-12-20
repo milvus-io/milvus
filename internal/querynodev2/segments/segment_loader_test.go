@@ -20,27 +20,28 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
+	"path/filepath"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/apache/arrow/go/v17/arrow"
-	"github.com/apache/arrow/go/v17/arrow/array"
-	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/atomic"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
-	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
+	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/bloomfilter"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
@@ -51,11 +52,50 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func TestCreateStorageConfigTalonStages(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mode   string
+		stages string
+		want   uint32
+		mask   uint32
+	}{
+		{name: "all_reads", mode: "1", stages: "all", want: 1, mask: ^uint32(0)},
+		{name: "small_reads", mode: "2", stages: "all", want: 2, mask: ^uint32(0)},
+		{name: "load_open_only", mode: "1", stages: "load_open", want: 1, mask: 1},
+		{name: "load_open_small_reads", mode: "2", stages: "load_open", want: 2, mask: 1},
+		{name: "disabled", mode: "0", stages: "all", want: 0, mask: ^uint32(0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := &paramtable.ComponentParam{}
+			params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
+			defer mockey.Mock(paramtable.Get).Return(params).Build().UnPatch()
+			require.NoError(t, params.Save("common.storage.talon.mode", tc.mode))
+			require.NoError(t, params.Save("common.storage.talon.enabledStages", tc.stages))
+			require.NoError(t, params.Save("common.storage.talon.enableForExternalTable", "true"))
+			require.NoError(t, params.Save("common.cloud.clusterId", "cluster-1"))
+			for _, storageType := range []string{"remote", "local"} {
+				require.NoError(t, params.Save(params.CommonCfg.StorageType.Key, storageType))
+				config := createStorageConfig()
+				assert.Equal(t, tc.want, config.GetTalonMode(), storageType)
+				assert.Equal(t, tc.mask, config.GetTalonEnabledStages(), storageType)
+				assert.Equal(t, params.CommonCfg.TalonNamespace(), config.GetTalonNamespace(), storageType)
+				assert.True(t, config.GetTalonEnableForExternalTable())
+				assert.Equal(t, tc.mode, params.CommonCfg.StorageTalonMode.GetValue())
+				packedConfig := packed.CreateStorageConfig()
+				assert.Equal(t, tc.want, packedConfig.GetTalonMode())
+				assert.Equal(t, tc.mask, packedConfig.GetTalonEnabledStages())
+				assert.Equal(t, config.GetTalonNamespace(), packedConfig.GetTalonNamespace())
+			}
+		})
+	}
+}
 
 func TestGetLocalDiskUsage(t *testing.T) {
 	duf := &diskUsageFetcher{
@@ -68,7 +108,7 @@ func TestGetLocalDiskUsage(t *testing.T) {
 	assert.Zero(t, usage)
 
 	duf.usage.Store(100)
-	loader.committedResource.DiskSize = 20
+	seedPacerReservation(&loader.pacer, LoadResource{DiskSize: 20})
 	usage, err = loader.GetLocalDiskUsage()
 	assert.NoError(t, err)
 	assert.Equal(t, int64(100), usage)
@@ -101,7 +141,7 @@ func TestSeparateLoadInfoV2LegacyStatsRoot(t *testing.T) {
 						107: {FieldID: 107, BuildID: 11, Version: 1, JsonKeyStatsDataFormat: 3, Files: []string{"meta.json", "shared_key_index/0", "shredding_data/0/0"}},
 					},
 				}
-				_, _, textStats, _, jsonStats, textBases, jsonBases := separateLoadInfoV2(loadInfo, &schemapb.CollectionSchema{})
+				_, _, textStats, _, jsonStats, textBases, jsonBases := separateLoadInfoV2(context.Background(), loadInfo, &schemapb.CollectionSchema{})
 				assert.Equal(t, backend.root+"/text_log/10/1/2/3/4/106", textBases[106])
 				assert.Equal(t, backend.root+"/json_stats/3/11/1/2/3/4/107", jsonBases[107])
 				assert.Equal(t, loadInfo.TextStatsLogs, textStats)
@@ -136,291 +176,6 @@ func (eofRecordReader) Next() (storage.Record, error) {
 
 func (eofRecordReader) Close() error {
 	return nil
-}
-
-type reopenTestCore struct{ segcore.CSegment }
-
-type reopenDeltaReader struct {
-	record storage.Record
-	read   bool
-}
-
-func (r *reopenDeltaReader) Next() (storage.Record, error) {
-	if r.read {
-		return nil, io.EOF
-	}
-	r.read = true
-	return r.record, nil
-}
-
-func (r *reopenDeltaReader) Close() error {
-	r.record.Release()
-	return nil
-}
-
-func newReopenTestSegment(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) *LocalSegment {
-	return &LocalSegment{
-		baseSegment: baseSegment{
-			collection: NewCollectionWithoutSegcoreForTest(info.GetCollectionID(), schema),
-			loadInfo:   atomic.NewPointer(info),
-		},
-		ptrLock:            state.NewLoadStateLock(state.LoadStateDataLoaded),
-		csegment:           &reopenTestCore{},
-		lastDeltaTimestamp: atomic.NewUint64(0),
-		fieldIndexes:       typeutil.NewConcurrentMap[int64, *IndexedFieldInfo](),
-	}
-}
-
-func TestReopenSegmentsExternalDeltalogs(t *testing.T) {
-	paramtable.Init()
-	params := paramtable.Get()
-	statsKey := params.CommonCfg.EnabledJSONKeyStats.Key
-	statsValue := params.CommonCfg.EnabledJSONKeyStats.GetValue()
-	require.NoError(t, params.Save(statsKey, "false"))
-	t.Cleanup(func() { require.NoError(t, params.Save(statsKey, statsValue)) })
-	for _, scenario := range []struct {
-		name      string
-		virtualPK bool
-		failure   string
-		permanent bool
-	}{
-		{name: "real_pk_success", failure: "none"},
-		{name: "virtual_pk_success", virtualPK: true, failure: "none"},
-		{name: "reopen_failure", failure: "reopen"},
-		{name: "read_failure", failure: "read"},
-		{name: "apply_failure", failure: "apply"},
-		{name: "permanent_read_failure", failure: "read", permanent: true},
-		{name: "permanent_apply_failure", failure: "apply", permanent: true},
-		{name: "virtual_pk_read_failure", virtualPK: true, failure: "read"},
-	} {
-		t.Run(scenario.name, func(t *testing.T) {
-			failure := scenario.failure
-			ctx := context.Background()
-			manager := NewManager()
-			schema := milvusTableCollectionSchema(scenario.virtualPK)
-			schema.ExternalSource = "s3://source-bucket/snapshots/100/metadata/200.json"
-			manager.Collection.(*collectionManager).collections[1000] = NewCollectionWithoutSegcoreForTest(1000, schema)
-			oldInfo := &querypb.SegmentLoadInfo{
-				CollectionID: 1000, SegmentID: 3000,
-				ManifestPath: packed.MarshalManifestPath("files/insert_log/1000/2000/3000", 1),
-			}
-			newInfo := &querypb.SegmentLoadInfo{
-				CollectionID: 1000, SegmentID: 3000,
-				ManifestPath: packed.MarshalManifestPath("files/insert_log/1000/2000/3000", 2),
-			}
-			segment := newReopenTestSegment(schema, oldInfo)
-			// Deletes from the old manifest were already applied; replay only
-			// reads the newly added deltalog.
-			segment.lastDeltaTimestamp.Store(50)
-			manager.Segment.(*segmentManager).globalSegments.Put(ctx, SegmentTypeSealed, segment)
-			loader := &segmentLoader{manager: manager, loadingSegments: typeutil.NewConcurrentMap[int64, *loadResult]()}
-			resourcePatch := mockey.Mock((*segmentLoader).requestResource).Return(requestResourceResult{}, nil).Build()
-			defer resourcePatch.UnPatch()
-			freePatch := mockey.Mock((*segmentLoader).freeRequestResource).Return().Build()
-			defer freePatch.UnPatch()
-
-			injected := merr.Wrap(merr.ErrIoTooManyRequests, "injected reopen failure")
-			if scenario.permanent {
-				injected = merr.Wrap(merr.ErrParameterInvalid, "injected permanent failure")
-			}
-			var calls []string
-			failed := false
-			expectedInfo := oldInfo
-			failOnce := func(stage string) error {
-				calls = append(calls, stage)
-				assert.Same(t, expectedInfo, segment.LoadInfo(), "load info must not be published before replay completes")
-				if failure == stage && !failed {
-					failed = true
-					return injected
-				}
-				return nil
-			}
-			corePatch := mockey.Mock((*reopenTestCore).Reopen).To(
-				func(_ *reopenTestCore, _ context.Context, req *segcore.ReopenRequest) error {
-					assert.Same(t, newInfo, req.LoadInfo)
-					return failOnce("reopen")
-				}).Build()
-			defer corePatch.UnPatch()
-			sourcePath := "s3://source-bucket/files/insert_log/1/_delta/100"
-			manifestPatch := mockey.Mock(packed.GetDeltaLogsFromManifestWithExtfs).To(
-				func(path string, _ *indexpb.StorageConfig, _ packed.ExternalSpecContext) ([]*datapb.FieldBinlog, error) {
-					assert.Equal(t, newInfo.ManifestPath, path)
-					return []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{
-						{LogPath: "s3://source-bucket/files/insert_log/1/_delta/40", TimestampTo: 40, EntriesNum: 1},
-						{LogPath: sourcePath, TimestampTo: 100, EntriesNum: 1},
-					}}}, nil
-				}).Build()
-			defer manifestPatch.UnPatch()
-			pathsPatch := mockey.Mock(packed.GetDeltaLogPathsFromManifest).To(
-				func(path string, _ *indexpb.StorageConfig) ([]string, error) {
-					assert.Equal(t, newInfo.ManifestPath, path)
-					return []string{sourcePath}, nil
-				}).Build()
-			defer pathsPatch.UnPatch()
-			readerPatch := mockey.Mock(storage.NewDeltalogReader).To(
-				func(_ context.Context, _ schemapb.DataType, paths []string, _ ...storage.RwOption) (storage.RecordReader, error) {
-					assert.Equal(t, []string{sourcePath}, paths, "applied deltalogs are skipped")
-					if err := failOnce("read"); err != nil {
-						return nil, err
-					}
-					builder := array.NewRecordBuilder(memory.DefaultAllocator, arrow.NewSchema([]arrow.Field{
-						{Name: "pk", Type: arrow.PrimitiveTypes.Int64},
-						{Name: "ts", Type: arrow.PrimitiveTypes.Int64},
-					}, nil))
-					defer builder.Release()
-					builder.Field(0).(*array.Int64Builder).Append(42)
-					builder.Field(1).(*array.Int64Builder).Append(100)
-					return &reopenDeltaReader{record: storage.NewSimpleArrowRecord(builder.NewRecord(), map[storage.FieldID]int{0: 0, 1: 1})}, nil
-				}).Build()
-			defer readerPatch.UnPatch()
-			var applied bool
-			applyPatch := mockey.Mock((*LocalSegment).LoadDeltaData).To(
-				func(_ *LocalSegment, _ context.Context, data *storage.DeltaData) error {
-					require.EqualValues(t, 1, data.DeleteRowCount())
-					assert.Equal(t, storage.NewInt64PrimaryKey(42), data.DeletePks().Get(0))
-					assert.Equal(t, []uint64{100}, data.DeleteTimestamps())
-					if err := failOnce("apply"); err != nil {
-						return err
-					}
-					applied = true
-					return nil
-				}).Build()
-			defer applyPatch.UnPatch()
-
-			err := loader.ReopenSegments(ctx, []*querypb.SegmentLoadInfo{newInfo})
-			if failure != "none" {
-				require.ErrorIs(t, err, injected)
-				assert.Equal(t, merr.Code(injected), merr.Code(err))
-				assert.Equal(t, !scenario.permanent, merr.Status(err).GetRetriable())
-				// The old load info stays reported, so QueryCoord retries the reopen.
-				require.Same(t, oldInfo, segment.LoadInfo())
-				require.False(t, applied)
-				switch failure {
-				case "reopen":
-					assert.Equal(t, []string{"reopen"}, calls)
-				case "read":
-					assert.Equal(t, []string{"reopen", "read"}, calls)
-				case "apply":
-					assert.Equal(t, []string{"reopen", "read", "apply"}, calls)
-				}
-				calls = nil
-				err = loader.ReopenSegments(ctx, []*querypb.SegmentLoadInfo{newInfo})
-			}
-			require.NoError(t, err)
-			assert.True(t, applied)
-			assert.Equal(t, []string{"reopen", "read", "apply"}, calls)
-			assert.Same(t, newInfo, segment.LoadInfo())
-		})
-	}
-}
-
-func TestReopenSegmentsNonMilvusTableSkipsReplay(t *testing.T) {
-	paramtable.Init()
-	ctx := context.Background()
-	manager := NewManager()
-	schema := mock_segcore.GenTestCollectionSchema("test", schemapb.DataType_Int64, false)
-	schema.ExternalSource = "s3://bucket/data"
-	schema.ExternalSpec = `{"format":"parquet"}`
-	schema.Fields[0].ExternalField = "id"
-	manager.Collection.(*collectionManager).collections[1000] = NewCollectionWithoutSegcoreForTest(1000, schema)
-	loader := &segmentLoader{manager: manager, loadingSegments: typeutil.NewConcurrentMap[int64, *loadResult]()}
-	resourcePatch := mockey.Mock((*segmentLoader).requestResource).Return(requestResourceResult{}, nil).Build()
-	defer resourcePatch.UnPatch()
-	freePatch := mockey.Mock((*segmentLoader).freeRequestResource).Return().Build()
-	defer freePatch.UnPatch()
-	coreCalls := 0
-	corePatch := mockey.Mock((*reopenTestCore).Reopen).To(
-		func(_ *reopenTestCore, _ context.Context, _ *segcore.ReopenRequest) error {
-			coreCalls++
-			return nil
-		}).Build()
-	defer corePatch.UnPatch()
-	statsPatch := mockey.Mock((*LocalSegment).syncFieldJSONStatsFromLoadInfo).Return().Build()
-	defer statsPatch.UnPatch()
-	replayPatch := mockey.Mock((*segmentLoader).loadDeltalogs).To(
-		func(_ *segmentLoader, _ context.Context, _ Segment, _ *querypb.SegmentLoadInfo) error {
-			t.Fatal("non-milvus-table reopen must not load deltalogs")
-			return nil
-		}).Build()
-	defer replayPatch.UnPatch()
-	info := &querypb.SegmentLoadInfo{CollectionID: 1000, SegmentID: 1}
-	segment := newReopenTestSegment(schema, info)
-	manager.Segment.(*segmentManager).globalSegments.Put(ctx, SegmentTypeSealed, segment)
-	newInfo := &querypb.SegmentLoadInfo{CollectionID: 1000, SegmentID: 1}
-	require.NoError(t, loader.ReopenSegments(ctx, []*querypb.SegmentLoadInfo{newInfo}))
-	assert.Equal(t, 1, coreCalls)
-	assert.Same(t, newInfo, segment.LoadInfo())
-}
-
-func TestReopenSegmentsSkipsReplayForUnchangedDeltaSource(t *testing.T) {
-	paramtable.Init()
-	ctx := context.Background()
-	manager := NewManager()
-	schema := milvusTableCollectionSchema(false)
-	schema.ExternalSource = "s3://source-bucket/snapshot"
-	manager.Collection.(*collectionManager).collections[1000] = NewCollectionWithoutSegcoreForTest(1000, schema)
-	loader := &segmentLoader{manager: manager, loadingSegments: typeutil.NewConcurrentMap[int64, *loadResult]()}
-	resourcePatch := mockey.Mock((*segmentLoader).requestResource).Return(requestResourceResult{}, nil).Build()
-	defer resourcePatch.UnPatch()
-	freePatch := mockey.Mock((*segmentLoader).freeRequestResource).Return().Build()
-	defer freePatch.UnPatch()
-	coreCalls := 0
-	corePatch := mockey.Mock((*reopenTestCore).Reopen).To(
-		func(_ *reopenTestCore, _ context.Context, _ *segcore.ReopenRequest) error {
-			coreCalls++
-			return nil
-		}).Build()
-	defer corePatch.UnPatch()
-	statsPatch := mockey.Mock((*LocalSegment).syncFieldJSONStatsFromLoadInfo).Return().Build()
-	defer statsPatch.UnPatch()
-	replays := 0
-	replayPatch := mockey.Mock((*segmentLoader).loadDeltalogs).To(
-		func(_ *segmentLoader, _ context.Context, _ Segment, _ *querypb.SegmentLoadInfo) error {
-			replays++
-			return nil
-		}).Build()
-	defer replayPatch.UnPatch()
-
-	manifest := packed.MarshalManifestPath("files/insert_log/1000/2000/3000", 2)
-	deltalogs := func(path string) []*datapb.FieldBinlog {
-		return []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: path, TimestampTo: 100}}}}
-	}
-	current := &querypb.SegmentLoadInfo{CollectionID: 1000, SegmentID: 3000, ManifestPath: manifest, Deltalogs: deltalogs("delta/1")}
-	segment := newReopenTestSegment(schema, current)
-	manager.Segment.(*segmentManager).globalSegments.Put(ctx, SegmentTypeSealed, segment)
-
-	for _, test := range []struct {
-		name     string
-		mutate   func(*querypb.SegmentLoadInfo)
-		replayed bool
-	}{
-		{name: "index_only", mutate: func(i *querypb.SegmentLoadInfo) {
-			i.IndexInfos = []*querypb.FieldIndexInfo{{FieldID: 101, IndexID: 10}}
-		}},
-		{name: "manifest_changed", replayed: true, mutate: func(i *querypb.SegmentLoadInfo) {
-			i.ManifestPath = packed.MarshalManifestPath("files/insert_log/1000/2000/3000", 3)
-		}},
-		{name: "deltalogs_changed", replayed: true, mutate: func(i *querypb.SegmentLoadInfo) {
-			i.Deltalogs = deltalogs("delta/2")
-		}},
-		{name: "child_manifests", replayed: true, mutate: func(i *querypb.SegmentLoadInfo) {
-			i.ChildManifestPaths = []string{"child"}
-		}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			segment.loadInfo.Store(current)
-			coreCalls, replays = 0, 0
-			incoming := &querypb.SegmentLoadInfo{CollectionID: 1000, SegmentID: 3000, ManifestPath: manifest, Deltalogs: deltalogs("delta/1")}
-			test.mutate(incoming)
-			require.NoError(t, loader.ReopenSegments(ctx, []*querypb.SegmentLoadInfo{incoming}))
-			assert.Equal(t, 1, coreCalls)
-			if test.replayed {
-				assert.Equal(t, 1, replays)
-			} else {
-				assert.Zero(t, replays)
-			}
-		})
-	}
 }
 
 type deltaLoadTestSegment struct {
@@ -494,7 +249,7 @@ func TestLoadDeltalogsExternalRealPKManifestReadsSourceDeltas(t *testing.T) {
 	).Build()
 	defer patchReader.UnPatch()
 
-	err = loader.loadDeltalogs(ctx, segment, &querypb.SegmentLoadInfo{
+	err = loader.LoadDeltaLogsWithoutResource(ctx, segment, &querypb.SegmentLoadInfo{
 		SegmentID:    segment.id,
 		CollectionID: collectionID,
 		ManifestPath: manifestPath,
@@ -550,7 +305,7 @@ func TestLoadDeltalogsExternalRealPKManifestRejectsTargetDeltas(t *testing.T) {
 	).Build()
 	defer patchReader.UnPatch()
 
-	err = loader.loadDeltalogs(ctx, segment, &querypb.SegmentLoadInfo{
+	err = loader.LoadDeltaLogsWithoutResource(ctx, segment, &querypb.SegmentLoadInfo{
 		SegmentID:    segment.id,
 		CollectionID: collectionID,
 		ManifestPath: manifestPath,
@@ -610,169 +365,29 @@ func (suite *SegmentLoaderSuite) TearDownTest() {
 	suite.chunkManager.RemoveWithPrefix(ctx, suite.rootPath)
 }
 
-func (suite *SegmentLoaderSuite) TestLoad() {
-	ctx := context.Background()
-
-	msgLength := 4
-
-	// Load sealed
-	binlogs, statsLogs, err := mock_segcore.SaveBinLog(ctx,
-		suite.collectionID,
-		suite.partitionID,
-		suite.segmentID,
-		msgLength,
-		suite.schema,
-		suite.chunkManager,
-	)
-	suite.NoError(err)
-
-	_, err = suite.loader.Load(ctx, suite.collectionID, SegmentTypeSealed, 0, &querypb.SegmentLoadInfo{
-		SegmentID:     suite.segmentID,
-		PartitionID:   suite.partitionID,
-		CollectionID:  suite.collectionID,
-		BinlogPaths:   binlogs,
-		Statslogs:     statsLogs,
-		NumOfRows:     int64(msgLength),
-		InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
-	})
-	suite.NoError(err)
-
-	// Load growing
-	binlogs, statsLogs, err = mock_segcore.SaveBinLog(ctx,
-		suite.collectionID,
-		suite.partitionID,
-		suite.segmentID+1,
-		msgLength,
-		suite.schema,
-		suite.chunkManager,
-	)
-	suite.NoError(err)
-
-	_, err = suite.loader.Load(ctx, suite.collectionID, SegmentTypeGrowing, 0, &querypb.SegmentLoadInfo{
-		SegmentID:     suite.segmentID + 1,
-		PartitionID:   suite.partitionID,
-		CollectionID:  suite.collectionID,
-		BinlogPaths:   binlogs,
-		Statslogs:     statsLogs,
-		NumOfRows:     int64(msgLength),
-		InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
-	})
-	suite.NoError(err)
-}
-
-func (suite *SegmentLoaderSuite) TestLoadFail() {
-	ctx := context.Background()
-
-	msgLength := 4
-
-	// Load sealed
-	binlogs, statsLogs, err := mock_segcore.SaveBinLog(ctx,
-		suite.collectionID,
-		suite.partitionID,
-		suite.segmentID,
-		msgLength,
-		suite.schema,
-		suite.chunkManager,
-	)
-	suite.NoError(err)
-
-	// make file & binlog mismatch
-	for _, binlog := range binlogs {
-		for _, log := range binlog.GetBinlogs() {
-			log.LogPath = log.LogPath + "-suffix"
+func (suite *SegmentLoaderSuite) loadSealed(ctx context.Context, infos ...*querypb.SegmentLoadInfo) ([]Segment, error) {
+	coll := suite.manager.Collection.Get(suite.collectionID)
+	var loaded []Segment
+	for _, info := range infos {
+		prepared, err := PrepareSegmentLoadInfo(info, coll.Schema())
+		if err != nil {
+			return nil, err
 		}
-	}
-
-	_, err = suite.loader.Load(ctx, suite.collectionID, SegmentTypeSealed, 0, &querypb.SegmentLoadInfo{
-		SegmentID:     suite.segmentID,
-		PartitionID:   suite.partitionID,
-		CollectionID:  suite.collectionID,
-		BinlogPaths:   binlogs,
-		Statslogs:     statsLogs,
-		NumOfRows:     int64(msgLength),
-		InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
-	})
-	suite.Error(err)
-}
-
-func (suite *SegmentLoaderSuite) TestLoadMultipleSegments() {
-	ctx := context.Background()
-	loadInfos := make([]*querypb.SegmentLoadInfo, 0, suite.segmentNum)
-
-	msgLength := 100
-	// Load sealed
-	for i := 0; i < suite.segmentNum; i++ {
-		segmentID := suite.segmentID + int64(i)
-		binlogs, statsLogs, err := mock_segcore.SaveBinLog(ctx,
-			suite.collectionID,
-			suite.partitionID,
-			segmentID,
-			msgLength,
-			suite.schema,
-			suite.chunkManager,
-		)
-		suite.NoError(err)
-		loadInfos = append(loadInfos, &querypb.SegmentLoadInfo{
-			SegmentID:     segmentID,
-			PartitionID:   suite.partitionID,
-			CollectionID:  suite.collectionID,
-			BinlogPaths:   binlogs,
-			Statslogs:     statsLogs,
-			NumOfRows:     int64(msgLength),
-			InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
-		})
-	}
-
-	segments, err := suite.loader.Load(ctx, suite.collectionID, SegmentTypeSealed, 0, loadInfos...)
-	suite.NoError(err)
-
-	// Will load bloom filter with sealed segments
-	for _, segment := range segments {
-		for pk := 0; pk < 100; pk++ {
-			lc := storage.NewLocationsCache(storage.NewInt64PrimaryKey(int64(pk)))
-			pkReady := segment.PkCandidateExist()
-			suite.Require().True(pkReady)
-			exist := segment.MayPkExist(lc)
-			suite.Require().True(exist)
+		seg, err := NewSegment(ctx, coll, suite.manager.Segment, SegmentTypeSealed, 0, prepared)
+		if err != nil {
+			return nil, err
 		}
-	}
-
-	// Load growing
-	loadInfos = loadInfos[:0]
-	for i := 0; i < suite.segmentNum; i++ {
-		segmentID := suite.segmentID + int64(suite.segmentNum) + int64(i)
-		binlogs, statsLogs, err := mock_segcore.SaveBinLog(ctx,
-			suite.collectionID,
-			suite.partitionID,
-			segmentID,
-			msgLength,
-			suite.schema,
-			suite.chunkManager,
-		)
-		suite.NoError(err)
-		loadInfos = append(loadInfos, &querypb.SegmentLoadInfo{
-			SegmentID:     segmentID,
-			PartitionID:   suite.partitionID,
-			CollectionID:  suite.collectionID,
-			BinlogPaths:   binlogs,
-			Statslogs:     statsLogs,
-			NumOfRows:     int64(msgLength),
-			InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
-		})
-	}
-
-	segments, err = suite.loader.Load(ctx, suite.collectionID, SegmentTypeGrowing, 0, loadInfos...)
-	suite.NoError(err)
-	// Should load bloom filter with growing segments
-	for _, segment := range segments {
-		for pk := 0; pk < 100; pk++ {
-			lc := storage.NewLocationsCache(storage.NewInt64PrimaryKey(int64(pk)))
-			pkReady := segment.PkCandidateExist()
-			suite.True(pkReady)
-			exist := segment.MayPkExist(lc)
-			suite.True(exist)
+		suite.T().Cleanup(func() { seg.Release(ctx) })
+		reservation, err := suite.loader.LoadSegment(ctx, seg, prepared, nil)
+		if reservation != nil {
+			reservation.Release()
 		}
+		if err != nil {
+			return nil, err
+		}
+		loaded = append(loaded, seg)
 	}
+	return loaded, nil
 }
 
 func (suite *SegmentLoaderSuite) TestLoadWithIndex() {
@@ -818,7 +433,7 @@ func (suite *SegmentLoaderSuite) TestLoadWithIndex() {
 		})
 	}
 
-	segments, err := suite.loader.Load(ctx, suite.collectionID, SegmentTypeSealed, 0, loadInfos...)
+	segments, err := suite.loadSealed(ctx, loadInfos...)
 	suite.NoError(err)
 
 	vecFields := funcutil.GetVecFieldIDs(suite.schema)
@@ -876,7 +491,7 @@ func (suite *SegmentLoaderSuite) TestLoadWithIndexPreferFieldDataWhenIndexHasRaw
 		})
 	}
 
-	segments, err := suite.loader.Load(ctx, suite.collectionID, SegmentTypeSealed, 0, loadInfos...)
+	segments, err := suite.loadSealed(ctx, loadInfos...)
 	suite.NoError(err)
 
 	vecFields := funcutil.GetVecFieldIDs(suite.schema)
@@ -942,7 +557,7 @@ func (suite *SegmentLoaderSuite) TestLoadWithIndexSkipsFieldDataByDefault() {
 		})
 	}
 
-	segments, err := suite.loader.Load(ctx, suite.collectionID, SegmentTypeSealed, 0, loadInfos...)
+	segments, err := suite.loadSealed(ctx, loadInfos...)
 	suite.NoError(err)
 
 	vecFields := funcutil.GetVecFieldIDs(suite.schema)
@@ -957,6 +572,11 @@ func (suite *SegmentLoaderSuite) TestLoadWithIndexSkipsFieldDataByDefault() {
 }
 
 func (suite *SegmentLoaderSuite) TestLoadBloomFilter() {
+	params := paramtable.Get()
+	lazyConfig := &params.QueryNodeCfg.TieredLazyBloomFilterEnabled
+	suite.Require().NoError(params.Save(lazyConfig.Key, "false"))
+	defer params.Reset(lazyConfig.Key)
+
 	ctx := context.Background()
 	loadInfos := make([]*querypb.SegmentLoadInfo, 0, suite.segmentNum)
 
@@ -985,16 +605,268 @@ func (suite *SegmentLoaderSuite) TestLoadBloomFilter() {
 		})
 	}
 
-	bfs, err := suite.loader.LoadBloomFilterSet(ctx, suite.collectionID, loadInfos...)
+	bfs, err := suite.loader.LoadBloomFilterSetWithSchema(ctx, suite.schema, false, loadInfos...)
 	suite.NoError(err)
 
 	for _, bf := range bfs {
+		suite.Positive(bf.MemSize(), "eager loading reads stats during preparation")
 		for pk := 0; pk < 100; pk++ {
-			lc := storage.NewLocationsCache(storage.NewInt64PrimaryKey(int64(pk)))
-			exist := bf.MayPkExist(lc)
+			exist := bf.BatchPkExist(storage.NewBatchLocationsCache([]storage.PrimaryKey{storage.NewInt64PrimaryKey(int64(pk))}))[0]
 			suite.Require().True(exist)
 		}
 	}
+}
+
+func TestLoadSealedBloomFilterOnDemand(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	require.NoError(t, initcore.InitTieredStorage(params))
+	lazyConfig := &params.QueryNodeCfg.TieredLazyBloomFilterEnabled
+	require.False(t, lazyConfig.GetAsBool())
+	require.NoError(t, params.Save(lazyConfig.Key, "true"))
+	t.Cleanup(func() { params.Reset(lazyConfig.Key) })
+
+	ctx := context.Background()
+	cm := storage.NewLocalChunkManager()
+	loader := &segmentLoader{cm: cm}
+	schema := mock_segcore.GenTestCollectionSchema("sealed-stats", schemapb.DataType_Int64, false)
+	pkFieldID := GetPkField(schema).GetFieldID()
+	pk := storage.NewInt64PrimaryKey(42)
+	stat, err := storage.NewPrimaryKeyStats(pkFieldID, int64(schemapb.DataType_Int64), 1)
+	require.NoError(t, err)
+	stat.Update(pk)
+	writer := &storage.StatsWriter{}
+	require.NoError(t, writer.Generate(stat))
+
+	path := filepath.Join(t.TempDir(), "100")
+	info := &querypb.SegmentLoadInfo{
+		SegmentID:   1,
+		PartitionID: 2,
+		Statslogs: []*datapb.FieldBinlog{{
+			FieldID: pkFieldID,
+			Binlogs: []*datapb.Binlog{{LogPath: path}},
+		}},
+	}
+	bfs, err := loader.LoadBloomFilterSetWithSchema(ctx, schema, true, info)
+	require.NoError(t, err)
+	require.Len(t, bfs, 1)
+	t.Cleanup(bfs[0].Refund)
+	require.Zero(t, bfs[0].MemSize())
+
+	// No stats file exists during preparation. The first check reads the
+	// stats file created after preparation returns.
+	require.NoError(t, cm.Write(ctx, path, writer.GetBuffer()))
+	require.False(t, bfs[0].PkCandidateExist())
+	require.Eventually(t, bfs[0].PkCandidateExist, 5*time.Second, time.Millisecond)
+	require.Equal(t, []bool{true, false}, bfs[0].BatchPkExist(storage.NewBatchLocationsCache(
+		[]storage.PrimaryKey{pk, storage.NewInt64PrimaryKey(43)})))
+}
+
+func TestLoaderSingleAdmissionUnknownBloomSize(t *testing.T) {
+	dir := t.TempDir()
+	config := &indexpb.StorageConfig{StorageType: "local", RootPath: dir}
+	key := "bloom_filter.100"
+	pointer, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(dir, packed.ManifestEarliest), config,
+		&packed.ManifestUpdates{Stats: []packed.StatEntry{{Key: key, Files: []string{filepath.Join(dir, "_stats", key, "100")}, Metadata: map[string]string{"memory_size": "unknown"}}}})
+	require.NoError(t, err)
+	manifest, err := packed.OpenLoadManifest(t.Context(), pointer, config)
+	require.NoError(t, err)
+	defer manifest.Close()
+	ctx := packed.WithLoadManifest(t.Context(), manifest)
+	info := &querypb.SegmentLoadInfo{StorageVersion: storage.StorageV3, ManifestPath: pointer, NumOfRows: 100}
+	peak, err := eagerBloomPeak(ctx, info, 100)
+	require.NoError(t, err)
+	require.EqualValues(t, 800, peak)
+	info.Stats = &datapb.Statistics{StatsBinlogSize: 700}
+	peak, err = eagerBloomPeak(ctx, info, 100)
+	require.NoError(t, err)
+	require.EqualValues(t, 1400, peak)
+	peak, err = eagerBloomPeak(ctx, info, 101)
+	require.NoError(t, err)
+	require.Zero(t, peak)
+}
+
+func TestLoaderSingleAdmissionManifestPK(t *testing.T) {
+	loader := newResourceTestLoader(t, true)
+	dir := t.TempDir()
+	config := &indexpb.StorageConfig{StorageType: "local", RootPath: dir}
+	schema := mock_segcore.GenTestCollectionSchema("sealed-stats", schemapb.DataType_Int64, false)
+	key := fmt.Sprintf("bloom_filter.%d", GetPkField(schema).GetFieldID())
+	pointer, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(dir, packed.ManifestEarliest), config,
+		&packed.ManifestUpdates{Stats: []packed.StatEntry{{Key: key, Files: []string{filepath.Join(dir, "_stats", key, "100")}, Metadata: map[string]string{"memory_size": "37"}}}})
+	require.NoError(t, err)
+	manifest, err := packed.OpenLoadManifest(t.Context(), pointer, config)
+	require.NoError(t, err)
+	defer manifest.Close()
+	ctx := packed.WithLoadManifest(t.Context(), manifest)
+	info := &querypb.SegmentLoadInfo{SegmentID: 1, StorageVersion: storage.StorageV3, ManifestPath: pointer}
+	reserve := mockey.Mock(tryReserveLoadingResource).Return(true).Build()
+	defer reserve.UnPatch()
+	defer mockey.Mock(releaseLoadingResource).Return().Build().UnPatch()
+	a, err := loader.admitNativePlan(ctx, schema, info, &segcore.SegmentLoadPlan{}, eagerPK, 0)
+	require.NoError(t, err)
+	require.NotNil(t, a)
+	defer a.Release()
+	require.EqualValues(t, 74, loader.pacer.ledger.reserved().MemorySize)
+	require.Equal(t, 1, reserve.Times())
+}
+
+func TestLazyBloomFilterUsesPreparedV3Manifest(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	require.NoError(t, initcore.InitTieredStorage(params))
+	lazy := &params.QueryNodeCfg.TieredLazyBloomFilterEnabled
+	oldLazy := lazy.SwapTempValue("true")
+	t.Cleanup(func() { lazy.SwapTempValue(oldLazy) })
+
+	ctx := t.Context()
+	dir := t.TempDir()
+	config := &indexpb.StorageConfig{StorageType: "local", RootPath: dir}
+	schema := mock_segcore.GenTestCollectionSchema("sealed-stats", schemapb.DataType_Int64, false)
+	pkFieldID := GetPkField(schema).GetFieldID()
+	key := fmt.Sprintf("bloom_filter.%d", pkFieldID)
+	statsPath := filepath.Join(dir, "_stats", key, "100")
+	pointer, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(dir, packed.ManifestEarliest), config,
+		&packed.ManifestUpdates{Stats: []packed.StatEntry{{Key: key, Files: []string{statsPath}}}})
+	require.NoError(t, err)
+	manifest, err := packed.OpenLoadManifest(ctx, pointer, config)
+	require.NoError(t, err)
+	cm := storage.NewLocalChunkManager()
+	loader := &segmentLoader{cm: cm}
+	bfs, err := loader.LoadBloomFilterSetWithSchema(packed.WithLoadManifest(ctx, manifest), schema, true,
+		&querypb.SegmentLoadInfo{SegmentID: 1, StorageVersion: storage.StorageV3, ManifestPath: pointer})
+	manifest.Close()
+	require.NoError(t, err)
+	require.Len(t, bfs, 1)
+	t.Cleanup(bfs[0].Refund)
+
+	writer := &storage.StatsWriter{}
+	require.NoError(t, writer.GenerateByData(pkFieldID, schemapb.DataType_Int64, &storage.Int64FieldData{Data: []int64{42}}))
+	require.NoError(t, cm.Write(ctx, statsPath, writer.GetBuffer()))
+	packed.HoldManifestFFIForTest(t)
+	require.Eventually(t, bfs[0].PkCandidateExist, 5*time.Second, time.Millisecond,
+		"a prepared segment must load its Bloom stats without reopening its manifest")
+	require.Equal(t, []bool{true, false}, bfs[0].BatchPkExist(storage.NewBatchLocationsCache(
+		[]storage.PrimaryKey{storage.NewInt64PrimaryKey(42), storage.NewInt64PrimaryKey(43)})))
+}
+
+func TestLoadSealedBloomFilterWithUnreadableStats(t *testing.T) {
+	paramtable.Init()
+	ctx := t.Context()
+	cm := storage.NewLocalChunkManager()
+	loader := &segmentLoader{cm: cm}
+	schema := mock_segcore.GenTestCollectionSchema("sealed-stats", schemapb.DataType_Int64, false)
+	pkFieldID := GetPkField(schema).GetFieldID()
+	for _, tc := range []struct {
+		name         string
+		manifestPath string
+		payload      []byte
+	}{
+		{name: "invalid manifest", manifestPath: "invalid-manifest-path"},
+		{name: "missing file"},
+		{name: "empty file", payload: []byte{}},
+		{name: "incomplete JSON", payload: []byte(`{"fieldID":1}`)},
+		{name: "missing field ID", payload: []byte(`{}`)},
+		{name: "missing bloom filter", payload: []byte(`{"fieldID":1,"min":42,"max":42}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "100")
+			if tc.payload != nil {
+				require.NoError(t, cm.Write(ctx, path, tc.payload))
+			}
+			info := &querypb.SegmentLoadInfo{
+				ManifestPath: tc.manifestPath,
+				Statslogs: []*datapb.FieldBinlog{{
+					FieldID: pkFieldID,
+					Binlogs: []*datapb.Binlog{{LogPath: path}},
+				}},
+			}
+			err := loader.loadLazyBloomFilter(ctx, info, pkFieldID, func([]*storage.PkStatistics) {
+				t.Fatal("unreadable stats were published")
+			})
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestReleasedV3BloomLoadsFreeWorkersForV2(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	require.NoError(t, initcore.InitTieredStorage(params))
+	lazy := &params.QueryNodeCfg.TieredLazyBloomFilterEnabled
+	oldLazy := lazy.SwapTempValue("true")
+	t.Cleanup(func() { lazy.SwapTempValue(oldLazy) })
+	storageType := &params.CommonCfg.StorageType
+	oldStorageType := storageType.SwapTempValue("local")
+	t.Cleanup(func() { storageType.SwapTempValue(oldStorageType) })
+
+	const workers = 4
+	schema := mock_segcore.GenTestCollectionSchema("sealed-stats", schemapb.DataType_Int64, false)
+	pkFieldID := GetPkField(schema).GetFieldID()
+	dir := t.TempDir()
+	var infos []*querypb.SegmentLoadInfo
+	for i := range workers {
+		infos = append(infos, &querypb.SegmentLoadInfo{
+			SegmentID:    int64(i + 1),
+			ManifestPath: packed.MarshalManifestPath(dir, 1),
+		})
+	}
+	statsPath := filepath.Join(dir, "100")
+	infos = append(infos, &querypb.SegmentLoadInfo{
+		SegmentID: workers + 1,
+		Statslogs: []*datapb.FieldBinlog{{
+			FieldID: pkFieldID,
+			Binlogs: []*datapb.Binlog{{LogPath: statsPath}},
+		}},
+	})
+	cm := storage.NewLocalChunkManager()
+	writer := &storage.StatsWriter{}
+	require.NoError(t, writer.GenerateByData(pkFieldID, schemapb.DataType_Int64, &storage.Int64FieldData{Data: []int64{42}}))
+	require.NoError(t, cm.Write(t.Context(), statsPath, writer.GetBuffer()))
+	loader := &segmentLoader{cm: cm}
+	bfs, err := loader.LoadBloomFilterSetWithSchema(t.Context(), schema, true, infos...)
+	require.NoError(t, err)
+	for _, bf := range bfs {
+		t.Cleanup(bf.Refund)
+	}
+
+	attempts := packed.HoldManifestFFIForTest(t)
+	for _, bf := range bfs[:workers] {
+		require.False(t, bf.PkCandidateExist())
+	}
+	require.Eventually(t, func() bool { return attempts() == workers }, 5*time.Second, time.Millisecond,
+		"all V3 workers must reach manifest admission before release")
+	for _, bf := range bfs[:workers] {
+		bf.Refund()
+	}
+	v2 := bfs[workers]
+	require.Eventually(t, v2.PkCandidateExist, 5*time.Second, time.Millisecond,
+		"V2 Bloom filter should load while manifest slots remain occupied")
+}
+
+func TestLoadSealedBloomFilterSkipsReadWhenReservationFails(t *testing.T) {
+	paramtable.Init()
+	path := filepath.Join(t.TempDir(), "100")
+	loader := &segmentLoader{cm: storage.NewLocalChunkManager()}
+	reserveErr := merr.WrapErrSegmentRequestResourceFailed("memory", "injected admission failure")
+	reserve := mockey.Mock(reserveBloomFilterMemory).To(func(_ context.Context, size int64, timeout time.Duration) (func(), error) {
+		assert.EqualValues(t, 64, size)
+		assert.Zero(t, timeout)
+		return nil, reserveErr
+	}).Build()
+	defer reserve.UnPatch()
+
+	info := &querypb.SegmentLoadInfo{
+		Statslogs: []*datapb.FieldBinlog{{
+			FieldID: 100,
+			Binlogs: []*datapb.Binlog{{LogPath: path, MemorySize: 64}},
+		}},
+	}
+	err := loader.loadLazyBloomFilter(t.Context(), info, 100, func([]*storage.PkStatistics) {
+		t.Fatal("stats were published after failed admission")
+	})
+	require.ErrorIs(t, err, reserveErr)
+	require.Equal(t, 1, reserve.Times())
 }
 
 func (suite *SegmentLoaderSuite) TestLoadWithoutBloomFilter() {
@@ -1024,174 +896,16 @@ func (suite *SegmentLoaderSuite) TestLoadWithoutBloomFilter() {
 		InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
 	}
 
-	segments, err := suite.loader.Load(ctx, suite.collectionID, SegmentTypeSealed, 0, loadInfo)
+	segments, err := suite.loadSealed(ctx, loadInfo)
 	suite.NoError(err)
 	suite.Len(segments, 1)
 	suite.False(segments[0].PkCandidateExist())
 
-	bfs, err := suite.loader.LoadBloomFilterSet(ctx, suite.collectionID, loadInfo)
+	bfs, err := suite.loader.LoadBloomFilterSetWithSchema(ctx, suite.schema, false, loadInfo)
 	suite.NoError(err)
 	suite.NotNil(bfs)
 	suite.Len(bfs, 1)
 	suite.False(bfs[0].PkCandidateExist()) // metadata-only stub when BF disabled
-}
-
-func (suite *SegmentLoaderSuite) TestLoadDeltaLogs() {
-	ctx := context.Background()
-	loadInfos := make([]*querypb.SegmentLoadInfo, 0, suite.segmentNum)
-
-	msgLength := 100
-	// Load sealed
-	for i := 0; i < suite.segmentNum; i++ {
-		segmentID := suite.segmentID + int64(i)
-		binlogs, statsLogs, err := mock_segcore.SaveBinLog(ctx,
-			suite.collectionID,
-			suite.partitionID,
-			segmentID,
-			msgLength,
-			suite.schema,
-			suite.chunkManager,
-		)
-		suite.NoError(err)
-
-		// Delete PKs 1, 2
-		deltaLogs, err := mock_segcore.SaveDeltaLog(suite.collectionID,
-			suite.partitionID,
-			segmentID,
-			suite.chunkManager,
-		)
-		suite.NoError(err)
-
-		loadInfos = append(loadInfos, &querypb.SegmentLoadInfo{
-			SegmentID:     segmentID,
-			PartitionID:   suite.partitionID,
-			CollectionID:  suite.collectionID,
-			BinlogPaths:   binlogs,
-			Statslogs:     statsLogs,
-			Deltalogs:     deltaLogs,
-			NumOfRows:     int64(msgLength),
-			InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
-		})
-	}
-
-	segments, err := suite.loader.Load(ctx, suite.collectionID, SegmentTypeGrowing, 0, loadInfos...)
-	suite.NoError(err)
-
-	for _, segment := range segments {
-		suite.Equal(int64(100-2), segment.RowNum())
-		for pk := 0; pk < 100; pk++ {
-			if pk == 1 || pk == 2 {
-				continue
-			}
-			lc := storage.NewLocationsCache(storage.NewInt64PrimaryKey(int64(pk)))
-			exist := segment.MayPkExist(lc)
-			suite.Require().True(exist)
-		}
-	}
-}
-
-func (suite *SegmentLoaderSuite) TestLoadVirtualPKExternalCollectionLoadsDeltaLogs() {
-	ctx := context.Background()
-	suite.schema.ExternalSource = "s3://bucket/source"
-	suite.schema.ExternalSpec = `{"format":"milvus-table"}`
-	pkField := GetPkField(suite.schema)
-	suite.Require().NotNil(pkField)
-	pkField.Name = common.VirtualPKFieldName
-	suite.Require().NoError(suite.manager.Collection.UpdateSchema(suite.collectionID, suite.schema, 1))
-
-	msgLength := 100
-	binlogs, statsLogs, err := mock_segcore.SaveBinLog(ctx,
-		suite.collectionID,
-		suite.partitionID,
-		suite.segmentID,
-		msgLength,
-		suite.schema,
-		suite.chunkManager,
-	)
-	suite.Require().NoError(err)
-
-	deltaLogs, err := mock_segcore.SaveDeltaLog(suite.collectionID,
-		suite.partitionID,
-		suite.segmentID,
-		suite.chunkManager,
-	)
-	suite.Require().NoError(err)
-
-	segments, err := suite.loader.Load(ctx, suite.collectionID, SegmentTypeSealed, 0, &querypb.SegmentLoadInfo{
-		SegmentID:     suite.segmentID,
-		PartitionID:   suite.partitionID,
-		CollectionID:  suite.collectionID,
-		BinlogPaths:   binlogs,
-		Statslogs:     statsLogs,
-		Deltalogs:     deltaLogs,
-		NumOfRows:     int64(msgLength),
-		InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
-	})
-	suite.Require().NoError(err)
-	suite.Require().Len(segments, 1)
-	suite.Equal(int64(msgLength-2), segments[0].RowNum())
-}
-
-func (suite *SegmentLoaderSuite) TestLoadDupDeltaLogs() {
-	ctx := context.Background()
-	loadInfos := make([]*querypb.SegmentLoadInfo, 0, suite.segmentNum)
-
-	msgLength := 100
-	// Load sealed
-	for i := 0; i < suite.segmentNum; i++ {
-		segmentID := suite.segmentID + int64(i)
-		binlogs, statsLogs, err := mock_segcore.SaveBinLog(ctx,
-			suite.collectionID,
-			suite.partitionID,
-			segmentID,
-			msgLength,
-			suite.schema,
-			suite.chunkManager,
-		)
-		suite.NoError(err)
-
-		// Delete PKs 1, 2
-		deltaLogs, err := mock_segcore.SaveDeltaLog(suite.collectionID,
-			suite.partitionID,
-			segmentID,
-			suite.chunkManager,
-		)
-		suite.NoError(err)
-
-		loadInfos = append(loadInfos, &querypb.SegmentLoadInfo{
-			SegmentID:     segmentID,
-			PartitionID:   suite.partitionID,
-			CollectionID:  suite.collectionID,
-			BinlogPaths:   binlogs,
-			Statslogs:     statsLogs,
-			Deltalogs:     deltaLogs,
-			NumOfRows:     int64(msgLength),
-			InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
-		})
-	}
-
-	segments, err := suite.loader.Load(ctx, suite.collectionID, SegmentTypeGrowing, 0, loadInfos...)
-	suite.NoError(err)
-
-	for i, segment := range segments {
-		suite.Equal(int64(100-2), segment.RowNum())
-		for pk := 0; pk < 100; pk++ {
-			if pk == 1 || pk == 2 {
-				continue
-			}
-			lc := storage.NewLocationsCache(storage.NewInt64PrimaryKey(int64(pk)))
-			exist := segment.MayPkExist(lc)
-			suite.Require().True(exist)
-		}
-
-		seg := segment.(*LocalSegment)
-		// nothing would happen as the delta logs have been all applied,
-		// so the released segment won't cause error
-		seg.Release(ctx)
-		loadInfos[i].Deltalogs[0].Binlogs[0].TimestampTo--
-		err := suite.loader.LoadDeltaLogs(ctx, seg, loadInfos[i])
-		suite.NoError(err)
-	}
 }
 
 // TestLoadDeltaLogsV3PlaceholderSkipsPathRead verifies that for V3 (manifest)
@@ -1214,7 +928,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsV3PlaceholderSkipsPathRead() {
 	)
 	suite.Require().NoError(err)
 
-	segs, err := suite.loader.Load(ctx, suite.collectionID, SegmentTypeSealed, 0, &querypb.SegmentLoadInfo{
+	segs, err := suite.loadSealed(ctx, &querypb.SegmentLoadInfo{
 		SegmentID:     suite.segmentID,
 		PartitionID:   suite.partitionID,
 		CollectionID:  suite.collectionID,
@@ -1231,8 +945,9 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsV3PlaceholderSkipsPathRead() {
 	manifestCalled := atomic.NewInt32(0)
 
 	patchManifest := mockey.Mock(packed.GetDeltaLogPathsFromManifest).To(
-		func(manifestPath string, storageConfig *indexpb.StorageConfig) ([]string, error) {
+		func(manifestPath string, storageConfig *indexpb.StorageConfig, stages ...uint32) ([]string, error) {
 			manifestCalled.Inc()
+			suite.Equal([]uint32{2}, stages, "only the manifest read selects the Talon stage")
 			// Return empty paths — no delta data in manifest.
 			return nil, nil
 		},
@@ -1264,7 +979,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsV3PlaceholderSkipsPathRead() {
 	}
 
 	loader := suite.loader.(*segmentLoader)
-	err = loader.loadDeltalogs(ctx, segment, v3LoadInfo)
+	err = loader.LoadDeltaLogsWithoutResource(ctx, segment, v3LoadInfo)
 	suite.NoError(err)
 	suite.EqualValues(1, manifestCalled.Load(),
 		"GetDeltaLogPathsFromManifest must be called for V3 segments")
@@ -1286,7 +1001,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsExternalRealPKManifestStorageV
 	)
 	suite.Require().NoError(err)
 
-	segs, err := suite.loader.Load(ctx, suite.collectionID, SegmentTypeSealed, 0, &querypb.SegmentLoadInfo{
+	segs, err := suite.loadSealed(ctx, &querypb.SegmentLoadInfo{
 		SegmentID:     suite.segmentID,
 		PartitionID:   suite.partitionID,
 		CollectionID:  suite.collectionID,
@@ -1304,15 +1019,16 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsExternalRealPKManifestStorageV
 	pkField := GetPkField(suite.schema)
 	suite.Require().NotNil(pkField)
 	pkField.ExternalField = pkField.GetName()
-	suite.Require().NoError(suite.manager.Collection.UpdateSchema(suite.collectionID, suite.schema, 1))
+	suite.Require().NoError(suite.manager.Collection.PutOrRef(suite.collectionID, suite.schema, nil, &querypb.LoadMetaInfo{SchemaBarrierTs: 1}))
 
 	sourceDeltaPath := "s3://source-bucket/files/insert_log/1/_delta/100"
 	manifestPath := packed.MarshalManifestPath("files/insert_log/100/200/300", 1)
 
 	sourceDeltalogsCalled := atomic.NewInt32(0)
 	patchSourceDeltalogs := mockey.Mock(packed.GetDeltaLogsFromManifestWithExtfs).To(
-		func(gotManifestPath string, storageConfig *indexpb.StorageConfig, extfs packed.ExternalSpecContext) ([]*datapb.FieldBinlog, error) {
+		func(gotManifestPath string, storageConfig *indexpb.StorageConfig, extfs packed.ExternalSpecContext, stages ...uint32) ([]*datapb.FieldBinlog, error) {
 			sourceDeltalogsCalled.Inc()
+			suite.Equal([]uint32{2}, stages)
 			suite.Equal(manifestPath, gotManifestPath)
 			suite.Equal(suite.collectionID, extfs.CollectionID)
 			suite.Equal(suite.schema.GetExternalSource(), extfs.Source)
@@ -1338,7 +1054,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsExternalRealPKManifestStorageV
 	).Build()
 	defer patchReader.UnPatch()
 
-	err = suite.loader.(*segmentLoader).loadDeltalogs(ctx, segment, &querypb.SegmentLoadInfo{
+	err = suite.loader.(*segmentLoader).LoadDeltaLogsWithoutResource(ctx, segment, &querypb.SegmentLoadInfo{
 		SegmentID:     suite.segmentID,
 		PartitionID:   suite.partitionID,
 		CollectionID:  suite.collectionID,
@@ -1365,7 +1081,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsExternalRealPKManifestLegacyL0
 	)
 	suite.Require().NoError(err)
 
-	segs, err := suite.loader.Load(ctx, suite.collectionID, SegmentTypeSealed, 0, &querypb.SegmentLoadInfo{
+	segs, err := suite.loadSealed(ctx, &querypb.SegmentLoadInfo{
 		SegmentID:     suite.segmentID,
 		PartitionID:   suite.partitionID,
 		CollectionID:  suite.collectionID,
@@ -1383,7 +1099,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsExternalRealPKManifestLegacyL0
 	pkField := GetPkField(suite.schema)
 	suite.Require().NotNil(pkField)
 	pkField.ExternalField = pkField.GetName()
-	suite.Require().NoError(suite.manager.Collection.UpdateSchema(suite.collectionID, suite.schema, 1))
+	suite.Require().NoError(suite.manager.Collection.PutOrRef(suite.collectionID, suite.schema, nil, &querypb.LoadMetaInfo{SchemaBarrierTs: 1}))
 
 	sourceDeltaPath := "s3://source-bucket/files/delta_log/1/2/3/100"
 	manifestPath := packed.MarshalManifestPath("files/insert_log/100/200/300", 1)
@@ -1408,7 +1124,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsExternalRealPKManifestLegacyL0
 		}).Build()
 	defer patchReader.UnPatch()
 
-	err = suite.loader.(*segmentLoader).loadDeltalogs(ctx, segment, &querypb.SegmentLoadInfo{
+	err = suite.loader.(*segmentLoader).LoadDeltaLogsWithoutResource(ctx, segment, &querypb.SegmentLoadInfo{
 		SegmentID:     suite.segmentID,
 		PartitionID:   suite.partitionID,
 		CollectionID:  suite.collectionID,
@@ -1498,59 +1214,12 @@ func (suite *SegmentLoaderSuite) makeExternalRealPKBFLoadInfo(ctx context.Contex
 	}, externalStatsPaths, payload
 }
 
-func (suite *SegmentLoaderSuite) TestLoadSingleBloomFilterSetExternalRealPKUsesExternalStats() {
-	ctx := context.Background()
-	loadInfo, externalStatsPaths, payload := suite.makeExternalRealPKBFLoadInfo(ctx)
-
-	readCalls := atomic.NewInt32(0)
-	var gotPaths []string
-	patchRead := mockey.Mock(packed.ReadFileWithExternalSpec).
-		To(func(sc *indexpb.StorageConfig, filePath string, extfs packed.ExternalSpecContext) ([]byte, error) {
-			readCalls.Inc()
-			gotPaths = append(gotPaths, filePath)
-			suite.Equal(suite.collectionID, extfs.CollectionID)
-			suite.Equal(suite.schema.GetExternalSource(), extfs.Source)
-			suite.Equal(suite.schema.GetExternalSpec(), extfs.Spec)
-			return payload, nil
-		}).Build()
-	defer patchRead.UnPatch()
-
-	bfs, err := suite.loader.(*segmentLoader).loadSingleBloomFilterSet(ctx, suite.collectionID, loadInfo, SegmentTypeSealed)
-
-	suite.NoError(err)
-	suite.EqualValues(2, readCalls.Load())
-	suite.Equal(externalStatsPaths, gotPaths)
-	suite.True(bfs.PkCandidateExist())
-	suite.True(bfs.MayPkExist(storage.NewLocationsCache(storage.NewInt64PrimaryKey(1))))
-}
-
-func (suite *SegmentLoaderSuite) TestLoadSingleBloomFilterSetExternalRealPKIgnoresBloomFilterDisable() {
-	paramtable.Get().Save(paramtable.Get().CommonCfg.BloomFilterEnabled.Key, "false")
-	defer paramtable.Get().Reset(paramtable.Get().CommonCfg.BloomFilterEnabled.Key)
-
-	ctx := context.Background()
-	loadInfo, externalStatsPaths, payload := suite.makeExternalRealPKBFLoadInfo(ctx)
-
-	readCalls := atomic.NewInt32(0)
-	var gotPaths []string
-	patchRead := mockey.Mock(packed.ReadFileWithExternalSpec).
-		To(func(sc *indexpb.StorageConfig, filePath string, extfs packed.ExternalSpecContext) ([]byte, error) {
-			readCalls.Inc()
-			gotPaths = append(gotPaths, filePath)
-			return payload, nil
-		}).Build()
-	defer patchRead.UnPatch()
-
-	bfs, err := suite.loader.(*segmentLoader).loadSingleBloomFilterSet(ctx, suite.collectionID, loadInfo, SegmentTypeSealed)
-
-	suite.NoError(err)
-	suite.EqualValues(2, readCalls.Load())
-	suite.Equal(externalStatsPaths, gotPaths)
-	suite.True(bfs.PkCandidateExist())
-	suite.True(bfs.MayPkExist(storage.NewLocationsCache(storage.NewInt64PrimaryKey(1))))
-}
-
 func (suite *SegmentLoaderSuite) TestLoadBloomFilterSetExternalRealPKUsesExternalStats() {
+	params := paramtable.Get()
+	lazyConfig := &params.QueryNodeCfg.TieredLazyBloomFilterEnabled
+	suite.Require().NoError(params.Save(lazyConfig.Key, "true"))
+	defer params.Reset(lazyConfig.Key)
+
 	ctx := context.Background()
 	loadInfo, externalStatsPaths, payload := suite.makeExternalRealPKBFLoadInfo(ctx)
 
@@ -1567,14 +1236,14 @@ func (suite *SegmentLoaderSuite) TestLoadBloomFilterSetExternalRealPKUsesExterna
 		}).Build()
 	defer patchRead.UnPatch()
 
-	bfs, err := suite.loader.LoadBloomFilterSet(ctx, suite.collectionID, loadInfo)
+	bfs, err := suite.loader.LoadBloomFilterSetWithSchema(ctx, suite.schema, false, loadInfo)
 
 	suite.NoError(err)
 	suite.Len(bfs, 1)
 	suite.EqualValues(2, readCalls.Load())
 	suite.Equal(externalStatsPaths, gotPaths)
 	suite.True(bfs[0].PkCandidateExist())
-	suite.True(bfs[0].MayPkExist(storage.NewLocationsCache(storage.NewInt64PrimaryKey(1))))
+	suite.True(bfs[0].BatchPkExist(storage.NewBatchLocationsCache([]storage.PrimaryKey{storage.NewInt64PrimaryKey(1)}))[0])
 }
 
 func (suite *SegmentLoaderSuite) TestLoadBloomFilterSetExternalRealPKIgnoresBloomFilterDisable() {
@@ -1594,14 +1263,14 @@ func (suite *SegmentLoaderSuite) TestLoadBloomFilterSetExternalRealPKIgnoresBloo
 		}).Build()
 	defer patchRead.UnPatch()
 
-	bfs, err := suite.loader.LoadBloomFilterSet(ctx, suite.collectionID, loadInfo)
+	bfs, err := suite.loader.LoadBloomFilterSetWithSchema(ctx, suite.schema, false, loadInfo)
 
 	suite.NoError(err)
 	suite.Len(bfs, 1)
 	suite.EqualValues(2, readCalls.Load())
 	suite.Equal(externalStatsPaths, gotPaths)
 	suite.True(bfs[0].PkCandidateExist())
-	suite.True(bfs[0].MayPkExist(storage.NewLocationsCache(storage.NewInt64PrimaryKey(1))))
+	suite.True(bfs[0].BatchPkExist(storage.NewBatchLocationsCache([]storage.PrimaryKey{storage.NewInt64PrimaryKey(1)}))[0])
 }
 
 // TestLoadDeltaLogsV1StillUsesPathRead ensures the skip logic does not break
@@ -1624,7 +1293,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsV1StillUsesPathRead() {
 	manifestCalled := atomic.NewInt32(0)
 
 	patchManifest := mockey.Mock(packed.GetDeltaLogPathsFromManifest).To(
-		func(manifestPath string, storageConfig *indexpb.StorageConfig) ([]string, error) {
+		func(manifestPath string, storageConfig *indexpb.StorageConfig, _ ...uint32) ([]string, error) {
 			manifestCalled.Inc()
 			return nil, nil
 		},
@@ -1650,7 +1319,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsV1StillUsesPathRead() {
 	}
 
 	loader := suite.loader.(*segmentLoader)
-	_ = loader.loadDeltalogs(ctx, segment, v1LoadInfo)
+	_ = loader.LoadDeltaLogsWithoutResource(ctx, segment, v1LoadInfo)
 	suite.Greater(readerCalled.Load(), int32(0),
 		"NewDeltalogReader must be invoked for V1 segments")
 	suite.EqualValues(0, manifestCalled.Load(),
@@ -1666,14 +1335,14 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsV3ParentLoadsChildManifestDelt
 	calledManifests := make([]string, 0, 2)
 
 	patchManifest := mockey.Mock(packed.GetDeltaLogPathsFromManifest).To(
-		func(manifestPath string, storageConfig *indexpb.StorageConfig) ([]string, error) {
+		func(manifestPath string, storageConfig *indexpb.StorageConfig, _ ...uint32) ([]string, error) {
 			calledManifests = append(calledManifests, manifestPath)
 			return nil, nil
 		},
 	).Build()
 	defer patchManifest.UnPatch()
 
-	err := suite.loader.(*segmentLoader).loadDeltalogs(ctx, segment, &querypb.SegmentLoadInfo{
+	err := suite.loader.(*segmentLoader).LoadDeltaLogsWithoutResource(ctx, segment, &querypb.SegmentLoadInfo{
 		SegmentID:          suite.segmentID,
 		PartitionID:        suite.partitionID,
 		CollectionID:       suite.collectionID,
@@ -1693,7 +1362,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsLegacyParentLoadsChildManifest
 	childManifest := `{"ver":3,"base_path":"files/insert_log/1/2/1002"}`
 
 	patchManifest := mockey.Mock(packed.GetDeltaLogPathsFromManifest).To(
-		func(manifestPath string, storageConfig *indexpb.StorageConfig) ([]string, error) {
+		func(manifestPath string, storageConfig *indexpb.StorageConfig, _ ...uint32) ([]string, error) {
 			suite.Equal(childManifest, manifestPath)
 			childManifestCalls.Inc()
 			return nil, nil
@@ -1713,7 +1382,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsLegacyParentLoadsChildManifest
 	).Build()
 	defer patchReader.UnPatch()
 
-	err := suite.loader.(*segmentLoader).loadDeltalogs(ctx, segment, &querypb.SegmentLoadInfo{
+	err := suite.loader.(*segmentLoader).LoadDeltaLogsWithoutResource(ctx, segment, &querypb.SegmentLoadInfo{
 		SegmentID:    suite.segmentID,
 		PartitionID:  suite.partitionID,
 		CollectionID: suite.collectionID,
@@ -1737,7 +1406,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsChildManifestReadError() {
 	patchManifest := mockey.Mock(packed.GetDeltaLogPathsFromManifest).Return(nil, errors.New("manifest read failed")).Build()
 	defer patchManifest.UnPatch()
 
-	err := suite.loader.(*segmentLoader).loadDeltalogs(ctx, segment, &querypb.SegmentLoadInfo{
+	err := suite.loader.(*segmentLoader).LoadDeltaLogsWithoutResource(ctx, segment, &querypb.SegmentLoadInfo{
 		SegmentID:          suite.segmentID,
 		PartitionID:        suite.partitionID,
 		CollectionID:       suite.collectionID,
@@ -1773,7 +1442,7 @@ func (suite *SegmentLoaderSuite) TestLoadWithMmap() {
 	)
 	suite.NoError(err)
 
-	_, err = suite.loader.Load(ctx, suite.collectionID, SegmentTypeSealed, 0, &querypb.SegmentLoadInfo{
+	_, err = suite.loadSealed(ctx, &querypb.SegmentLoadInfo{
 		SegmentID:     suite.segmentID,
 		PartitionID:   suite.partitionID,
 		CollectionID:  suite.collectionID,
@@ -1783,90 +1452,6 @@ func (suite *SegmentLoaderSuite) TestLoadWithMmap() {
 		InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
 	})
 	suite.NoError(err)
-}
-
-func (suite *SegmentLoaderSuite) TestRunOutMemory() {
-	ctx := context.Background()
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.OverloadedMemoryThresholdPercentage.Key, "0")
-	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.OverloadedMemoryThresholdPercentage.Key)
-
-	msgLength := 4
-
-	// Load sealed
-	binlogs, statsLogs, err := mock_segcore.SaveBinLog(ctx,
-		suite.collectionID,
-		suite.partitionID,
-		suite.segmentID,
-		msgLength,
-		suite.schema,
-		suite.chunkManager,
-	)
-	suite.NoError(err)
-
-	_, err = suite.loader.Load(ctx, suite.collectionID, SegmentTypeSealed, 0, &querypb.SegmentLoadInfo{
-		SegmentID:     suite.segmentID,
-		PartitionID:   suite.partitionID,
-		CollectionID:  suite.collectionID,
-		BinlogPaths:   binlogs,
-		Statslogs:     statsLogs,
-		NumOfRows:     int64(msgLength),
-		InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
-	})
-	// TODO: this case should be fixed!
-	// currently the binlog size is all zero, this expected error is triggered by interim index usage calculation instead of binlog size
-	if !paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool() {
-		suite.Error(err)
-	}
-
-	// Load growing
-	binlogs, statsLogs, err = mock_segcore.SaveBinLog(ctx,
-		suite.collectionID,
-		suite.partitionID,
-		suite.segmentID+1,
-		msgLength,
-		suite.schema,
-		suite.chunkManager,
-	)
-	suite.NoError(err)
-
-	_, err = suite.loader.Load(ctx, suite.collectionID, SegmentTypeGrowing, 0, &querypb.SegmentLoadInfo{
-		SegmentID:     suite.segmentID + 1,
-		PartitionID:   suite.partitionID,
-		CollectionID:  suite.collectionID,
-		BinlogPaths:   binlogs,
-		Statslogs:     statsLogs,
-		NumOfRows:     int64(msgLength),
-		InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
-	})
-	if !paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool() {
-		suite.Error(err)
-	}
-
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.MmapDirPath.Key, "./mmap")
-	_, err = suite.loader.Load(ctx, suite.collectionID, SegmentTypeSealed, 0, &querypb.SegmentLoadInfo{
-		SegmentID:     suite.segmentID,
-		PartitionID:   suite.partitionID,
-		CollectionID:  suite.collectionID,
-		BinlogPaths:   binlogs,
-		Statslogs:     statsLogs,
-		NumOfRows:     int64(msgLength),
-		InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
-	})
-	if !paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool() {
-		suite.Error(err)
-	}
-	_, err = suite.loader.Load(ctx, suite.collectionID, SegmentTypeGrowing, 0, &querypb.SegmentLoadInfo{
-		SegmentID:     suite.segmentID + 1,
-		PartitionID:   suite.partitionID,
-		CollectionID:  suite.collectionID,
-		BinlogPaths:   binlogs,
-		Statslogs:     statsLogs,
-		NumOfRows:     int64(msgLength),
-		InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
-	})
-	if !paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool() {
-		suite.Error(err)
-	}
 }
 
 type SegmentLoaderDetailSuite struct {
@@ -1919,146 +1504,6 @@ func (suite *SegmentLoaderDetailSuite) SetupTest() {
 	suite.Require().NoError(suite.manager.Collection.PutOrRef(suite.collectionID, schema, indexMeta, loadMeta))
 }
 
-func (suite *SegmentLoaderDetailSuite) TestWaitSegmentLoadDone() {
-	suite.Run("wait_success", func() {
-		infos := suite.loader.prepare(context.Background(), SegmentTypeSealed, &querypb.SegmentLoadInfo{
-			SegmentID:     suite.segmentID,
-			PartitionID:   suite.partitionID,
-			CollectionID:  suite.collectionID,
-			NumOfRows:     100,
-			InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
-		})
-		go func() {
-			<-time.After(time.Second)
-			suite.loader.notifyLoadFinish(infos...)
-		}()
-
-		err := suite.loader.waitSegmentLoadDone(context.Background(), SegmentTypeSealed, []int64{suite.segmentID}, 0)
-		suite.NoError(err)
-	})
-
-	suite.Run("wait_failure", func() {
-		suite.SetupTest()
-
-		infos := suite.loader.prepare(context.Background(), SegmentTypeSealed, &querypb.SegmentLoadInfo{
-			SegmentID:     suite.segmentID,
-			PartitionID:   suite.partitionID,
-			CollectionID:  suite.collectionID,
-			NumOfRows:     100,
-			InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
-		})
-		go func() {
-			<-time.After(time.Second)
-			suite.loader.unregister(infos...)
-		}()
-
-		err := suite.loader.waitSegmentLoadDone(context.Background(), SegmentTypeSealed, []int64{suite.segmentID}, 0)
-		suite.Error(err)
-	})
-
-	suite.Run("wait_timeout", func() {
-		suite.SetupTest()
-
-		suite.loader.prepare(context.Background(), SegmentTypeSealed, &querypb.SegmentLoadInfo{
-			SegmentID:     suite.segmentID,
-			PartitionID:   suite.partitionID,
-			CollectionID:  suite.collectionID,
-			NumOfRows:     100,
-			InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
-		})
-
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-
-		err := suite.loader.waitSegmentLoadDone(ctx, SegmentTypeSealed, []int64{suite.segmentID}, 0)
-		suite.Error(err)
-		suite.True(merr.IsCanceledOrTimeout(err))
-	})
-
-	suite.Run("wait_completed_before_wait", func() {
-		suite.SetupTest()
-
-		infos := suite.loader.prepare(context.Background(), SegmentTypeSealed, &querypb.SegmentLoadInfo{
-			SegmentID:     suite.segmentID,
-			PartitionID:   suite.partitionID,
-			CollectionID:  suite.collectionID,
-			NumOfRows:     100,
-			InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
-		})
-
-		suite.loader.notifyLoadFinish(infos...)
-
-		err := suite.loader.waitSegmentLoadDone(context.Background(), SegmentTypeSealed, []int64{suite.segmentID}, 0)
-		suite.NoError(err)
-	})
-
-	suite.Run("wait_concurrent_waiters_all_woken", func() {
-		suite.SetupTest()
-
-		infos := suite.loader.prepare(context.Background(), SegmentTypeSealed, &querypb.SegmentLoadInfo{
-			SegmentID:     suite.segmentID,
-			PartitionID:   suite.partitionID,
-			CollectionID:  suite.collectionID,
-			NumOfRows:     100,
-			InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
-		})
-
-		const waiters = 16
-		results := make(chan error, waiters)
-		start := make(chan struct{})
-		for i := 0; i < waiters; i++ {
-			go func() {
-				<-start
-				results <- suite.loader.waitSegmentLoadDone(context.Background(), SegmentTypeSealed, []int64{suite.segmentID}, 0)
-			}()
-		}
-		close(start)
-		time.Sleep(200 * time.Millisecond)
-
-		suite.loader.notifyLoadFinish(infos...)
-
-		for i := 0; i < waiters; i++ {
-			suite.NoError(<-results)
-		}
-	})
-}
-
-func TestSegmentLoaderPrepareLoadsWhenSegmentIsNotActive(t *testing.T) {
-	segmentID := rand.Int63()
-	loadInfo := &querypb.SegmentLoadInfo{
-		SegmentID:     segmentID,
-		PartitionID:   rand.Int63(),
-		CollectionID:  rand.Int63(),
-		NumOfRows:     100,
-		InsertChannel: "by-dev-rootcoord-dml_0_1v0",
-	}
-	segMgr := &segmentManager{}
-	getWithTypeCalled := atomic.NewInt32(0)
-	patchGetWithType := mockey.Mock(mockey.GetMethod(segMgr, "GetWithType")).
-		To(func(segmentID typeutil.UniqueID, typ SegmentType) Segment {
-			getWithTypeCalled.Inc()
-			assert.EqualValues(t, loadInfo.GetSegmentID(), segmentID)
-			assert.Equal(t, SegmentTypeGrowing, typ)
-			return nil
-		}).
-		Build()
-	defer patchGetWithType.UnPatch()
-
-	loader := &segmentLoader{
-		manager: &Manager{
-			Segment: segMgr,
-		},
-		loadingSegments: typeutil.NewConcurrentMap[int64, *loadResult](),
-	}
-
-	infos := loader.prepare(context.Background(), SegmentTypeGrowing, loadInfo)
-
-	assert.Len(t, infos, 1)
-	assert.Equal(t, segmentID, infos[0].GetSegmentID())
-	assert.True(t, loader.loadingSegments.Contain(segmentID))
-	assert.EqualValues(t, 1, getWithTypeCalled.Load())
-}
-
 func TestConfigureUseTakeForOutput(t *testing.T) {
 	paramtable.Init()
 	internalKey := paramtable.Get().QueryNodeCfg.InternalCollectionUseTakeForOutput.Key
@@ -2105,15 +1550,7 @@ func TestConfigureUseTakeForOutput(t *testing.T) {
 	})
 }
 
-func (suite *SegmentLoaderDetailSuite) TestRequestResource() {
-	suite.Run("out_of_memory_zero_info", func() {
-		paramtable.Get().Save(paramtable.Get().QueryNodeCfg.OverloadedMemoryThresholdPercentage.Key, "0")
-		defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.OverloadedMemoryThresholdPercentage.Key)
-
-		_, err := suite.loader.requestResource(context.Background())
-		suite.NoError(err)
-	})
-
+func (suite *SegmentLoaderDetailSuite) TestAdmitPlanWithDeltaLogs() {
 	loadInfo := &querypb.SegmentLoadInfo{
 		SegmentID:    100,
 		CollectionID: suite.collectionID,
@@ -2130,18 +1567,16 @@ func (suite *SegmentLoaderDetailSuite) TestRequestResource() {
 	}
 
 	suite.Run("l0_segment_deltalog", func() {
-		paramtable.Get().Save(paramtable.Get().QueryNodeCfg.DeltaDataExpansionRate.Key, "50")
-		defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.DeltaDataExpansionRate.Key)
+		plan := &segcore.SegmentLoadPlan{DeltaDataExpansionFactor: 50}
 
-		resource, err := suite.loader.requestResource(context.Background(), loadInfo)
-
-		suite.NoError(err)
-		suite.EqualValues(1100000, resource.Resource.MemorySize)
+		resource, err := suite.loader.admitNativePlan(context.Background(), nil, loadInfo, plan, skipPK, 0)
+		suite.Require().NoError(err)
+		defer resource.Release()
+		suite.EqualValues(1100000, suite.loader.pacer.ledger.reserved().MemorySize)
 	})
 
 	suite.Run("commits_estimated_resource", func() {
-		paramtable.Get().Save(paramtable.Get().QueryNodeCfg.DeltaDataExpansionRate.Key, "2")
-		defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.DeltaDataExpansionRate.Key)
+		plan := &segcore.SegmentLoadPlan{DeltaDataExpansionFactor: 2}
 
 		patchUsedMemory := mockey.Mock(hardware.GetUsedMemoryCount).To(func() uint64 {
 			return 100
@@ -2151,100 +1586,26 @@ func (suite *SegmentLoaderDetailSuite) TestRequestResource() {
 			return 1024 * 1024 * 1024
 		}).Build()
 		defer patchTotalMemory.UnPatch()
-		patchCPU := mockey.Mock(hardware.GetCPUNum).To(func() int {
-			return 8
-		}).Build()
-		defer patchCPU.UnPatch()
 
 		suite.loader.duf.usage.Store(200)
-		suite.loader.committedResource = LoadResource{
+		seedPacerReservation(&suite.loader.pacer, LoadResource{
 			MemorySize: 10,
 			DiskSize:   20,
-		}
-
-		resource, err := suite.loader.requestResource(context.Background(), loadInfo)
-
-		suite.NoError(err)
-		suite.EqualValues(44000, resource.Resource.MemorySize)
-		suite.EqualValues(10, resource.CommittedResource.MemorySize)
-		suite.EqualValues(20, resource.CommittedResource.DiskSize)
-		suite.Equal(1, resource.ConcurrencyLevel)
-		suite.EqualValues(44010, suite.loader.committedResource.MemorySize)
-		suite.EqualValues(20, suite.loader.committedResource.DiskSize)
-	})
-
-	suite.Run("estimate_failed", func() {
-		invalidCollectionID := suite.collectionID + 1
-		invalidSchema := &schemapb.CollectionSchema{
-			Name: "invalid",
-			Fields: []*schemapb.FieldSchema{
-				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-				{FieldID: 100, Name: "duplicated", DataType: schemapb.DataType_Int64},
-			},
-		}
-		originalCollectionManager := suite.manager.Collection
-		collectionManager := NewMockCollectionManager(suite.T())
-		collectionManager.EXPECT().Get(invalidCollectionID).
-			Return(NewCollectionWithoutSegcoreForTest(invalidCollectionID, invalidSchema))
-		suite.manager.Collection = collectionManager
-		defer func() {
-			suite.manager.Collection = originalCollectionManager
-		}()
-
-		_, err := suite.loader.requestResource(context.Background(), &querypb.SegmentLoadInfo{
-			SegmentID:    101,
-			CollectionID: invalidCollectionID,
 		})
 
-		suite.Error(err)
+		resource, err := suite.loader.admitNativePlan(context.Background(), nil, loadInfo, plan, skipPK, 0)
+		suite.Require().NoError(err)
+		defer resource.Release()
+		suite.EqualValues(44010, suite.loader.pacer.ledger.reserved().MemorySize)
+		suite.EqualValues(20, suite.loader.pacer.ledger.reserved().DiskSize)
 	})
 }
 
-func (suite *SegmentLoaderDetailSuite) TestEstimateSegmentLoadingResourceUsage() {
-	ctx := context.Background()
-
-	emptyUsage, maxSegmentSize, err := suite.loader.estimateSegmentLoadingResourceUsage(ctx)
-	suite.NoError(err)
-	suite.Zero(emptyUsage.MemorySize)
-	suite.Zero(emptyUsage.DiskSize)
-	suite.Zero(maxSegmentSize)
-
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.DeltaDataExpansionRate.Key, "2")
-	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.DeltaDataExpansionRate.Key)
-
-	loadInfo1 := &querypb.SegmentLoadInfo{
-		SegmentID:    100,
-		CollectionID: suite.collectionID,
-		Level:        datapb.SegmentLevel_L0,
-		Deltalogs: []*datapb.FieldBinlog{
-			{
-				Binlogs: []*datapb.Binlog{
-					{LogSize: 10, MemorySize: 10},
-				},
-			},
-		},
-	}
-	loadInfo2 := &querypb.SegmentLoadInfo{
-		SegmentID:    101,
-		CollectionID: suite.collectionID,
-		Level:        datapb.SegmentLevel_L0,
-		Deltalogs: []*datapb.FieldBinlog{
-			{
-				Binlogs: []*datapb.Binlog{
-					{LogSize: 30, MemorySize: 30},
-				},
-			},
-		},
-	}
-
-	usage, maxSegmentSize, err := suite.loader.estimateSegmentLoadingResourceUsage(ctx, loadInfo1, loadInfo2)
-
-	suite.NoError(err)
-	suite.EqualValues(80, usage.MemorySize)
-	suite.Zero(usage.DiskSize)
-	suite.Zero(usage.MmapFieldCount)
-	suite.Empty(usage.FieldGpuMemorySize)
-	suite.EqualValues(60, maxSegmentSize)
+func TestLoadingResourceSkipsGPUQueryWithoutDemand(t *testing.T) {
+	query := mockey.Mock(hardware.GetAllGPUMemoryInfo).Return([]hardware.GPUMemoryInfo{}, nil).Build()
+	defer query.UnPatch()
+	require.NoError(t, checkSegmentGpuMemSize(nil, 1))
+	require.Zero(t, query.Times())
 }
 
 func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithGpuLimit() {
@@ -2257,34 +1618,30 @@ func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithGpuLimit() {
 	}).Build()
 	defer patchGpu.UnPatch()
 
-	err := suite.loader.checkLoadingResource(ctx, mlog.With(), &ResourceUsage{
+	err := checkLoadingResource(ctx, mlog.With(), &ResourceUsage{
 		MemorySize:         10,
 		FieldGpuMemorySize: []uint64{100},
-	}, 10, 1000, 100, 0)
+	}, 1000, LoadResource{MemorySize: 100}, LoadResource{MemorySize: 100}, paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool(), LoadResource{MemorySize: 10})
 
 	suite.Error(err)
 	suite.True(errors.Is(err, merr.ErrSegmentRequestResourceFailed))
 }
 
-func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceReleasesTieredReservationOnGpuLimit() {
+func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithTieredGpuLimit() {
 	ctx := context.Background()
 	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.Key, "true")
-	suite.Require().NoError(initcore.InitTieredStorage(paramtable.Get()))
-	defer func() {
-		paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.Key)
-		suite.Require().NoError(initcore.InitTieredStorage(paramtable.Get()))
-	}()
+	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.Key)
 
 	patchGpu := mockey.Mock(hardware.GetAllGPUMemoryInfo).To(func() ([]hardware.GPUMemoryInfo, error) {
 		return []hardware.GPUMemoryInfo{{TotalMemory: 100, FreeMemory: 100}}, nil
 	}).Build()
 	defer patchGpu.UnPatch()
 
-	err := suite.loader.checkLoadingResource(ctx, mlog.With(), &ResourceUsage{
+	err := checkLoadingResource(ctx, mlog.With(), &ResourceUsage{
 		MemorySize:         10,
 		DiskSize:           10,
 		FieldGpuMemorySize: []uint64{100},
-	}, 10, 1000, 100, 0)
+	}, 1000, LoadResource{MemorySize: 100}, LoadResource{MemorySize: 100}, paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool(), LoadResource{MemorySize: 10, DiskSize: 10})
 
 	suite.Error(err)
 	suite.True(errors.Is(err, merr.ErrSegmentRequestResourceFailed))
@@ -2294,55 +1651,21 @@ func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithDiskLimit() {
 	ctx := context.Background()
 
 	// Save original value and restore after test
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.DiskCapacityLimit.Key, "1") // 1MB
+	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.DiskCapacityLimit.Key, "1") // 1 GiB
 	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.DiskCapacityLimit.Key)
 
 	// Set disk usage threshold
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.MaxDiskUsagePercentage.Key, "0.8") // 80% threshold
+	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.MaxDiskUsagePercentage.Key, "80") // 80% threshold
 	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.MaxDiskUsagePercentage.Key)
 
-	// set mmap, trigger dist cost
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.MmapScalarField.Key, "true")
-	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.MmapScalarField.Key)
-
-	// Create a test segment that would exceed the disk limit
-	loadInfo := &querypb.SegmentLoadInfo{
-		SegmentID:    suite.segmentID,
-		PartitionID:  suite.partitionID,
-		CollectionID: suite.collectionID,
-		NumOfRows:    1000,
-		BinlogPaths: []*datapb.FieldBinlog{
-			{
-				FieldID: 1,
-				Binlogs: []*datapb.Binlog{
-					{
-						LogPath:    "test_path",
-						LogSize:    1024 * 1024 * 1024 * 2, // 2GB
-						MemorySize: 1024 * 1024 * 1024 * 4,
-					},
-				},
-			},
-			{
-				FieldID: 105,
-				Binlogs: []*datapb.Binlog{
-					{
-						LogPath:    "test_path",
-						LogSize:    1024 * 1024 * 1024 * 2, // 2GB
-						MemorySize: 1024 * 1024 * 1024 * 4,
-					},
-				},
-			},
-		},
-	}
-
+	loadingUsage := &ResourceUsage{DiskSize: 900 << 20}
 	memUsage := uint64(100 * 1024 * 1024)  // 100MB
 	totalMem := uint64(1024 * 1024 * 1024) // 1GB
 	localDiskUsage := int64(100 * 1024)    // 100KB
 
-	loadingUsage, maxSegmentSize, err := suite.loader.estimateSegmentLoadingResourceUsage(ctx, loadInfo)
-	suite.NoError(err)
-
-	err = suite.loader.checkLoadingResource(ctx, mlog.With(), loadingUsage, maxSegmentSize, totalMem, memUsage, localDiskUsage)
+	physical := LoadResource{MemorySize: memUsage, DiskSize: uint64(localDiskUsage)}
+	err := checkLoadingResource(ctx, mlog.With(), loadingUsage, totalMem, physical, physical, false,
+		LoadResource{MemorySize: loadingUsage.MemorySize, DiskSize: loadingUsage.DiskSize})
 	suite.Error(err)
 	suite.True(errors.Is(err, merr.ErrSegmentRequestResourceFailed))
 }
@@ -2350,38 +1673,19 @@ func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithDiskLimit() {
 func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithMemoryLimit() {
 	ctx := context.Background()
 
-	// Create a test segment that would exceed the memory limit
-	loadInfo := &querypb.SegmentLoadInfo{
-		SegmentID:    suite.segmentID,
-		PartitionID:  suite.partitionID,
-		CollectionID: suite.collectionID,
-		NumOfRows:    1000,
-		BinlogPaths: []*datapb.FieldBinlog{
-			{
-				FieldID: 1,
-				Binlogs: []*datapb.Binlog{
-					{
-						LogPath:    "test_path",
-						LogSize:    1024 * 1024,       // 1MB
-						MemorySize: 1024 * 1024 * 900, // 900MB
-					},
-				},
-			},
-		},
-	}
-
+	loadingUsage := &ResourceUsage{MemorySize: 750 << 20}
 	memUsage := uint64(100 * 1024 * 1024)  // 100MB
 	totalMem := uint64(1024 * 1024 * 1024) // 1GB
 	localDiskUsage := int64(100 * 1024)    // 100KB
 
 	// Set memory threshold to 80%
-	paramtable.Get().Save("queryNode.overloadedMemoryThresholdPercentage", "0.8")
-	defer paramtable.Get().Reset("queryNode.overloadedMemoryThresholdPercentage")
+	key := paramtable.Get().QueryNodeCfg.OverloadedMemoryThresholdPercentage.Key
+	paramtable.Get().Save(key, "80")
+	defer paramtable.Get().Reset(key)
 
-	loadingUsage, maxSegmentSize, err := suite.loader.estimateSegmentLoadingResourceUsage(ctx, loadInfo)
-	suite.NoError(err)
-
-	err = suite.loader.checkLoadingResource(ctx, mlog.With(), loadingUsage, maxSegmentSize, totalMem, memUsage, localDiskUsage)
+	physical := LoadResource{MemorySize: memUsage, DiskSize: uint64(localDiskUsage)}
+	err := checkLoadingResource(ctx, mlog.With(), loadingUsage, totalMem, physical, physical, false,
+		LoadResource{MemorySize: loadingUsage.MemorySize, DiskSize: loadingUsage.DiskSize})
 	suite.Error(err)
 	suite.True(errors.Is(err, merr.ErrSegmentRequestResourceFailed))
 }
@@ -2396,10 +1700,6 @@ func (suite *SegmentLoaderDetailSuite) TestCheckSegmentGpuMemSizeWithBatchedEsti
 	suite.NoError(err)
 }
 
-// SegmentLoaderTextIndexEstimateSuite tests resource estimation for text index (TextStatsLogs).
-// These tests directly call estimateLoadingResourceUsageOfSegment and
-// estimateLogicalResourceUsageOfSegment to verify that TextStatsLogs are correctly
-// accounted for in both physical loading and logical resource estimates.
 type SegmentLoaderTextIndexEstimateSuite struct {
 	suite.Suite
 	schema *schemapb.CollectionSchema
@@ -2436,155 +1736,6 @@ func expectedTantivyValidityBitmapBytes(numRows int64) uint64 {
 	}
 	return ((uint64(numRows)-1)/64 + 1) * 8
 }
-
-func (suite *SegmentLoaderTextIndexEstimateSuite) TestLoadingEstimate_NonMmap_NoTieredEviction() {
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.MmapScalarField.Key, "false")
-	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.MmapScalarField.Key)
-
-	const textIndexSize = int64(50 * 1024 * 1024) // 50 MB
-	loadInfo := suite.baseLoadInfo(map[int64]*datapb.TextIndexStats{
-		101: {FieldID: 101, MemorySize: textIndexSize},
-	})
-
-	factor := resourceEstimateFactor{
-		TieredEvictionEnabled:       false,
-		textIndexExpansionFactor:    1.0,
-		deltaDataExpansionFactor:    2.0,
-		jsonKeyStatsExpansionFactor: 1.0,
-	}
-	usage, err := estimateLoadingResourceUsageOfSegment(suite.schema, loadInfo, factor)
-	suite.NoError(err)
-	expectedMemorySize := uint64(textIndexSize) + expectedTantivyValidityBitmapBytes(loadInfo.GetNumOfRows())
-	suite.EqualValues(expectedMemorySize, usage.MemorySize, "non-mmap text index files and validity bitmap must be counted in memory")
-	suite.EqualValues(0, usage.DiskSize, "non-mmap text index must not be counted in disk")
-}
-
-func (suite *SegmentLoaderTextIndexEstimateSuite) TestLoadingEstimate_Mmap_NoTieredEviction() {
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.MmapScalarField.Key, "true")
-	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.MmapScalarField.Key)
-
-	const textIndexSize = int64(50 * 1024 * 1024) // 50 MB
-	loadInfo := suite.baseLoadInfo(map[int64]*datapb.TextIndexStats{
-		101: {FieldID: 101, MemorySize: textIndexSize},
-	})
-
-	factor := resourceEstimateFactor{
-		TieredEvictionEnabled:       false,
-		textIndexExpansionFactor:    1.0,
-		deltaDataExpansionFactor:    2.0,
-		jsonKeyStatsExpansionFactor: 1.0,
-	}
-	usage, err := estimateLoadingResourceUsageOfSegment(suite.schema, loadInfo, factor)
-	suite.NoError(err)
-	suite.EqualValues(expectedTantivyValidityBitmapBytes(loadInfo.GetNumOfRows()), usage.MemorySize, "mmap text index validity bitmap must be counted in memory")
-	suite.EqualValues(textIndexSize, usage.DiskSize, "mmap text index must be counted in disk")
-}
-
-func (suite *SegmentLoaderTextIndexEstimateSuite) TestLoadingEstimate_TieredEvictionEnabled_TextIndexSkipped() {
-	// When tiered eviction is enabled the caching layer manages text indexes,
-	// so they must NOT be added to the physical loading estimate.
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.MmapScalarField.Key, "false")
-	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.MmapScalarField.Key)
-
-	const textIndexSize = int64(50 * 1024 * 1024)
-	loadInfo := suite.baseLoadInfo(map[int64]*datapb.TextIndexStats{
-		101: {FieldID: 101, MemorySize: textIndexSize},
-	})
-
-	factor := resourceEstimateFactor{
-		TieredEvictionEnabled:    true,
-		textIndexExpansionFactor: 1.0,
-		deltaDataExpansionFactor: 2.0,
-	}
-	usage, err := estimateLoadingResourceUsageOfSegment(suite.schema, loadInfo, factor)
-	suite.NoError(err)
-	suite.EqualValues(0, usage.MemorySize, "text index must be skipped when tiered eviction is enabled")
-	suite.EqualValues(0, usage.DiskSize)
-}
-
-func (suite *SegmentLoaderTextIndexEstimateSuite) TestLoadingEstimate_MultipleTextFields() {
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.MmapScalarField.Key, "false")
-	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.MmapScalarField.Key)
-
-	const size1 = int64(30 * 1024 * 1024) // 30 MB
-	const size2 = int64(20 * 1024 * 1024) // 20 MB
-	loadInfo := suite.baseLoadInfo(map[int64]*datapb.TextIndexStats{
-		101: {FieldID: 101, MemorySize: size1},
-		102: {FieldID: 102, MemorySize: size2},
-	})
-	loadInfo.NumOfRows = 65
-
-	factor := resourceEstimateFactor{
-		TieredEvictionEnabled:    false,
-		textIndexExpansionFactor: 1.0,
-		deltaDataExpansionFactor: 2.0,
-	}
-	usage, err := estimateLoadingResourceUsageOfSegment(suite.schema, loadInfo, factor)
-	suite.NoError(err)
-	validityBitmapBytes := expectedTantivyValidityBitmapBytes(loadInfo.GetNumOfRows())
-	suite.EqualValues(uint64(size1+size2)+2*validityBitmapBytes, usage.MemorySize, "each text field must include its word-aligned validity bitmap")
-}
-
-func (suite *SegmentLoaderTextIndexEstimateSuite) TestLoadingEstimate_ExpansionFactor() {
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.MmapScalarField.Key, "false")
-	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.MmapScalarField.Key)
-
-	const textIndexSize = int64(40 * 1024 * 1024) // 40 MB
-	const expansionFactor = 1.5
-	loadInfo := suite.baseLoadInfo(map[int64]*datapb.TextIndexStats{
-		101: {FieldID: 101, MemorySize: textIndexSize},
-	})
-
-	factor := resourceEstimateFactor{
-		TieredEvictionEnabled:    false,
-		textIndexExpansionFactor: expansionFactor,
-		deltaDataExpansionFactor: 2.0,
-	}
-	usage, err := estimateLoadingResourceUsageOfSegment(suite.schema, loadInfo, factor)
-	suite.NoError(err)
-	expected := uint64(float64(textIndexSize)*expansionFactor) + expectedTantivyValidityBitmapBytes(loadInfo.GetNumOfRows())
-	suite.EqualValues(expected, usage.MemorySize, "expansion factor must apply only to text index file bytes")
-}
-
-func (suite *SegmentLoaderTextIndexEstimateSuite) TestLoadingEstimate_EmptyTextStats_NoContribution() {
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.MmapScalarField.Key, "false")
-	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.MmapScalarField.Key)
-
-	loadInfo := suite.baseLoadInfo(nil) // no TextStatsLogs
-	factor := resourceEstimateFactor{
-		TieredEvictionEnabled:    false,
-		textIndexExpansionFactor: 1.0,
-		deltaDataExpansionFactor: 2.0,
-	}
-	usage, err := estimateLoadingResourceUsageOfSegment(suite.schema, loadInfo, factor)
-	suite.NoError(err)
-	suite.EqualValues(0, usage.MemorySize)
-	suite.EqualValues(0, usage.DiskSize)
-}
-
-func (suite *SegmentLoaderTextIndexEstimateSuite) TestLoadingEstimate_Mmap_TieredEvictionEnabled_TextIndexSkipped() {
-	// When tiered eviction is enabled, text index is managed by caching layer
-	// regardless of mmap setting — must NOT appear in physical loading estimate.
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.MmapScalarField.Key, "true")
-	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.MmapScalarField.Key)
-
-	const textIndexSize = int64(50 * 1024 * 1024)
-	loadInfo := suite.baseLoadInfo(map[int64]*datapb.TextIndexStats{
-		101: {FieldID: 101, MemorySize: textIndexSize},
-	})
-
-	factor := resourceEstimateFactor{
-		TieredEvictionEnabled:    true,
-		textIndexExpansionFactor: 1.0,
-		deltaDataExpansionFactor: 2.0,
-	}
-	usage, err := estimateLoadingResourceUsageOfSegment(suite.schema, loadInfo, factor)
-	suite.NoError(err)
-	suite.EqualValues(0, usage.MemorySize, "text index must be skipped when tiered eviction is enabled (mmap)")
-	suite.EqualValues(0, usage.DiskSize, "text index must be skipped when tiered eviction is enabled (mmap)")
-}
-
-// --- estimateLogicalResourceUsageOfSegment tests ---
 
 func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_NonMmap_EvictableMemory() {
 	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.MmapScalarField.Key, "false")
@@ -2747,53 +1898,6 @@ func (suite *SegmentLoaderTextIndexEstimateSuite) TestLogicalEstimate_ExpansionF
 	suite.EqualValues(expected, usage.MemorySize)
 }
 
-func TestCheckLogicalSegmentSizeUsesJSONKeyStatsExpansionFactor(t *testing.T) {
-	paramtable.Init()
-	params := paramtable.Get()
-	params.Save(params.QueryNodeCfg.TieredEvictionEnabled.Key, "true")
-	defer params.Reset(params.QueryNodeCfg.TieredEvictionEnabled.Key)
-	params.Save(params.QueryNodeCfg.TieredEvictableMemoryCacheRatio.Key, "1.0")
-	defer params.Reset(params.QueryNodeCfg.TieredEvictableMemoryCacheRatio.Key)
-	params.Save(params.QueryNodeCfg.MmapJSONStats.Key, "false")
-	defer params.Reset(params.QueryNodeCfg.MmapJSONStats.Key)
-	params.Save(params.QueryNodeCfg.JSONKeyStatsExpansionFactor.Key, "3.0")
-	defer params.Reset(params.QueryNodeCfg.JSONKeyStatsExpansionFactor.Key)
-
-	const collectionID = int64(10)
-	collectionManager := NewMockCollectionManager(t)
-	segmentManager := NewMockSegmentManager(t)
-	loader := &segmentLoader{
-		manager: &Manager{
-			Collection: collectionManager,
-			Segment:    segmentManager,
-		},
-	}
-	collectionManager.EXPECT().
-		Get(collectionID).
-		Return(NewCollectionWithoutSegcoreForTest(collectionID, &schemapb.CollectionSchema{
-			Name: "test_json_stats_estimate",
-			Fields: []*schemapb.FieldSchema{
-				{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-			},
-		}))
-	segmentManager.EXPECT().GetLogicalResource().Return(ResourceUsage{}).Twice()
-
-	memoryBytes, diskBytes, err := loader.checkLogicalSegmentSize(context.Background(), []*querypb.SegmentLoadInfo{
-		{
-			CollectionID: collectionID,
-			SegmentID:    20,
-			NumOfRows:    1,
-			JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{
-				101: {FieldID: 101, MemorySize: 100},
-			},
-		},
-	}, 1024)
-
-	assert.NoError(t, err)
-	assert.EqualValues(t, 300, memoryBytes)
-	assert.Zero(t, diskBytes)
-}
-
 func TestSeparateLoadInfoV2_ExternalFieldIndexNotSkipped(t *testing.T) {
 	// Verifies that indexes on external fields are NOT skipped in separateLoadInfoV2.
 	// Previously, external field indexes were filtered out, preventing index loading for external tables.
@@ -2823,7 +1927,7 @@ func TestSeparateLoadInfoV2_ExternalFieldIndexNotSkipped(t *testing.T) {
 		BinlogPaths: []*datapb.FieldBinlog{},
 	}
 
-	indexedFieldInfos, fieldBinlogs, _, _, _, _, _ := separateLoadInfoV2(loadInfo, schema)
+	indexedFieldInfos, fieldBinlogs, _, _, _, _, _ := separateLoadInfoV2(context.Background(), loadInfo, schema)
 
 	// External field indexes should be included (not skipped)
 	assert.Len(t, indexedFieldInfos, 0, "no binlog paths means no indexed field infos via binlog matching")
@@ -2867,7 +1971,7 @@ func TestSeparateLoadInfoV2_MixedExternalAndNormalFields(t *testing.T) {
 		},
 	}
 
-	indexedFieldInfos, fieldBinlogs, _, _, _, _, _ := separateLoadInfoV2(loadInfo, schema)
+	indexedFieldInfos, fieldBinlogs, _, _, _, _, _ := separateLoadInfoV2(context.Background(), loadInfo, schema)
 
 	// Normal field 103 has binlog + index → indexed
 	assert.Len(t, indexedFieldInfos, 1)
@@ -2877,146 +1981,38 @@ func TestSeparateLoadInfoV2_MixedExternalAndNormalFields(t *testing.T) {
 	assert.Len(t, loadInfo.IndexInfos, 2)
 }
 
-// ExternalSegmentEstimateSuite tests resource estimation for external table segments
-// with fake binlogs (pre-computed MemorySize from DataNode Take sampling).
-type ExternalSegmentEstimateSuite struct {
-	suite.Suite
-	schema *schemapb.CollectionSchema
-}
-
-func (suite *ExternalSegmentEstimateSuite) SetupSuite() {
-	paramtable.Init()
-	suite.schema = &schemapb.CollectionSchema{
-		Name:           "test_external_estimate",
-		ExternalSource: "s3://bucket/data/",
-		ExternalSpec:   `{"format":"parquet"}`,
-		Fields: []*schemapb.FieldSchema{
-			{FieldID: 100, Name: "__virtual_pk__", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-			{FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar, ExternalField: "text_col"},
-			{
-				FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec_col",
-				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
-			},
-		},
+func TestGpuIndexRequiresGpuLoadOverride(t *testing.T) {
+	params := paramtable.Get()
+	autoIndexKey := params.AutoIndexConfig.Enable.Key
+	oldAutoIndex := params.AutoIndexConfig.Enable.GetValue()
+	params.Save(autoIndexKey, "false")
+	t.Cleanup(func() { params.Save(autoIndexKey, oldAutoIndex) })
+	for _, indexType := range []string{"GPU_CAGRA", "GPU_CUVS_CAGRA"} {
+		t.Run(indexType, func(t *testing.T) {
+			loadKey := params.KnowhereConfig.IndexParam.KeyPrefix + indexType + ".load.adapt_for_cpu"
+			oldValue := params.GetWithDefault(loadKey, "")
+			t.Cleanup(func() {
+				if oldValue == "" {
+					params.Remove(loadKey)
+				} else {
+					params.Save(loadKey, oldValue)
+				}
+			})
+			for _, load := range []string{"true", "false"} {
+				params.Save(loadKey, load)
+				for _, stored := range []string{"true", "false"} {
+					t.Run("stored="+stored+"/load="+load, func(t *testing.T) {
+						indexParams := []*commonpb.KeyValuePair{
+							{Key: common.IndexTypeKey, Value: indexType},
+							{Key: "adapt_for_cpu", Value: stored},
+						}
+						require.Equal(t, load == "false", gpuIndexRequiresGpu(indexParams))
+						require.Equal(t, stored, indexParams[1].Value)
+					})
+				}
+			}
+		})
 	}
-}
-
-func (suite *ExternalSegmentEstimateSuite) externalLoadInfo(numRows int64, memorySize int64) *querypb.SegmentLoadInfo {
-	return &querypb.SegmentLoadInfo{
-		SegmentID:      1,
-		CollectionID:   100,
-		NumOfRows:      numRows,
-		StorageVersion: storage.StorageV3,
-		ManifestPath:   `{"ver":1,"base_path":"external/100/segments/1"}`,
-		BinlogPaths: []*datapb.FieldBinlog{
-			{
-				FieldID:     0, // DefaultShortColumnGroupID
-				ChildFields: []int64{100, 101, 102},
-				Binlogs: []*datapb.Binlog{
-					{LogID: 1, EntriesNum: numRows, MemorySize: memorySize, LogSize: memorySize},
-				},
-			},
-		},
-	}
-}
-
-func (suite *ExternalSegmentEstimateSuite) TestEstimatedBytesPerRow() {
-	loadInfo := suite.externalLoadInfo(1000, 576000) // 576 bytes/row
-	factor := resourceEstimateFactor{externalRawDataFactor: 1.0}
-
-	usage, err := estimateLoadingResourceUsageOfSegment(suite.schema, loadInfo, factor)
-	suite.NoError(err)
-	suite.NotNil(usage)
-	suite.Equal(int64(576), loadInfo.EstimatedBytesPerRow)
-}
-
-func (suite *ExternalSegmentEstimateSuite) TestExternalRawDataFactor() {
-	loadInfo := suite.externalLoadInfo(1000, 100000)
-	factor := resourceEstimateFactor{externalRawDataFactor: 1.5}
-
-	usage, err := estimateLoadingResourceUsageOfSegment(suite.schema, loadInfo, factor)
-	suite.NoError(err)
-	// PART 2 adds binlogSize (100000) to memory
-	// PART 2.5 adds extra = 100000 * (1.5 - 1.0) = 50000
-	suite.True(usage.MemorySize >= 150000, "should include raw data factor: got %d", usage.MemorySize)
-}
-
-func (suite *ExternalSegmentEstimateSuite) TestExternalRawDataFactorSkippedWithTieredEviction() {
-	loadInfo := suite.externalLoadInfo(1000, 100000)
-	factor := resourceEstimateFactor{
-		externalRawDataFactor: 2.0,
-		TieredEvictionEnabled: true,
-	}
-
-	usage, err := estimateLoadingResourceUsageOfSegment(suite.schema, loadInfo, factor)
-	suite.NoError(err)
-	suite.Equal(int64(100), loadInfo.EstimatedBytesPerRow)
-
-	baselineLoadInfo := suite.externalLoadInfo(1000, 100000)
-	baselineFactor := resourceEstimateFactor{
-		externalRawDataFactor: 1.0,
-		TieredEvictionEnabled: true,
-	}
-	baselineUsage, err := estimateLoadingResourceUsageOfSegment(suite.schema, baselineLoadInfo, baselineFactor)
-	suite.NoError(err)
-	suite.Equal(baselineUsage.MemorySize, usage.MemorySize)
-	suite.Equal(baselineUsage.DiskSize, usage.DiskSize)
-}
-
-func (suite *ExternalSegmentEstimateSuite) TestExternalRawDataFactor_NoExtraWhenFactorLe1() {
-	loadInfo := suite.externalLoadInfo(1000, 100000)
-	factor := resourceEstimateFactor{externalRawDataFactor: 0.8}
-
-	usage, err := estimateLoadingResourceUsageOfSegment(suite.schema, loadInfo, factor)
-	suite.NoError(err)
-	// factor <= 1.0, no extra memory added by PART 2.5
-	suite.True(usage.MemorySize >= 100000, "should include base binlog size")
-}
-
-func (suite *ExternalSegmentEstimateSuite) TestLazyLoadSubtractsRawData() {
-	// Build a separate schema with warmup=disable on all external fields
-	lazySchema := &schemapb.CollectionSchema{
-		Name:           "test_external_lazy",
-		ExternalSource: "s3://bucket/data/",
-		ExternalSpec:   `{"format":"parquet"}`,
-		Fields: []*schemapb.FieldSchema{
-			{FieldID: 100, Name: "__virtual_pk__", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-			{
-				FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar, ExternalField: "text_col",
-				TypeParams: []*commonpb.KeyValuePair{{Key: common.WarmupKey, Value: common.WarmupDisable}},
-			},
-			{
-				FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec_col",
-				TypeParams: []*commonpb.KeyValuePair{
-					{Key: common.DimKey, Value: "128"},
-					{Key: common.WarmupKey, Value: common.WarmupDisable},
-				},
-			},
-		},
-	}
-
-	// Override global warmup defaults to disable
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.TieredWarmupScalarField.Key, common.WarmupDisable)
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.TieredWarmupVectorField.Key, common.WarmupDisable)
-	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.TieredWarmupScalarField.Key)
-	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.TieredWarmupVectorField.Key)
-
-	suite.True(isExternalCollectionLazyLoad(lazySchema), "schema should be detected as lazy load")
-
-	loadInfo := suite.externalLoadInfo(1000, 100000)
-	factor := resourceEstimateFactor{externalRawDataFactor: 1.0}
-
-	// With lazy load, memory estimate should be less than or equal to
-	// the non-lazy-load case (which is at least binlogSize=100000).
-	// The exact value depends on PART 2's mmap/tiered logic.
-	nonLazyUsage, err := estimateLoadingResourceUsageOfSegment(suite.schema, loadInfo, factor)
-	suite.NoError(err)
-
-	lazyUsage, err := estimateLoadingResourceUsageOfSegment(lazySchema, loadInfo, factor)
-	suite.NoError(err)
-
-	suite.True(lazyUsage.MemorySize <= nonLazyUsage.MemorySize,
-		"lazy load memory (%d) should be <= non-lazy (%d)", lazyUsage.MemorySize, nonLazyUsage.MemorySize)
 }
 
 func TestGpuIndexRequiresGpu(t *testing.T) {
@@ -3102,7 +2098,7 @@ func TestGpuIndexRequiresGpu(t *testing.T) {
 	})
 }
 
-func TestEstimateLoadingResourceUsage_DroppedFieldSkipped(t *testing.T) {
+func TestEstimateLogicalResourceUsage_DroppedFieldSkipped(t *testing.T) {
 	paramtable.Init()
 
 	// Schema only has fieldID=100 and 101; fieldID=999 is "dropped" (not in schema)
@@ -3128,7 +2124,7 @@ func TestEstimateLoadingResourceUsage_DroppedFieldSkipped(t *testing.T) {
 			},
 		}
 		factor := resourceEstimateFactor{}
-		usage, err := estimateLoadingResourceUsageOfSegment(schema, loadInfo, factor)
+		usage, err := estimateLogicalResourceUsageOfSegment(schema, loadInfo, factor)
 		assert.NoError(t, err)
 		assert.NotNil(t, usage)
 	})
@@ -3149,13 +2145,13 @@ func TestEstimateLoadingResourceUsage_DroppedFieldSkipped(t *testing.T) {
 			},
 		}
 		factor := resourceEstimateFactor{}
-		usage, err := estimateLoadingResourceUsageOfSegment(schema, loadInfo, factor)
+		usage, err := estimateLogicalResourceUsageOfSegment(schema, loadInfo, factor)
 		assert.NoError(t, err)
 		assert.NotNil(t, usage)
 	})
 }
 
-func (suite *SegmentLoaderDetailSuite) TestEstimateSegmentLoadingResourceUsagePartialLoadUsesFullMetadata() {
+func (suite *SegmentLoaderDetailSuite) TestAncillaryPartialLoadUsesFullMetadata() {
 	schema := suite.manager.Collection.Get(suite.collectionID).Schema()
 	suite.Require().Greater(len(schema.GetFields()), 1)
 
@@ -3202,12 +2198,9 @@ func (suite *SegmentLoaderDetailSuite) TestEstimateSegmentLoadingResourceUsagePa
 		}
 	}
 
-	loader := suite.loader
-	fullUsage, _, err := loader.estimateSegmentLoadingResourceUsage(context.Background(), newLoadInfo(suite.collectionID))
-	suite.Require().NoError(err)
-	partialUsage, _, err := loader.estimateSegmentLoadingResourceUsage(context.Background(), newLoadInfo(partialCollectionID))
-	suite.Require().NoError(err)
-	suite.Greater(fullUsage.MemorySize, uint64(0))
+	fullUsage := loadresource.EstimateAncillaryLoadingResource(schema, newLoadInfo(suite.collectionID), new(uint64), 2)
+	partialUsage := loadresource.EstimateAncillaryLoadingResource(suite.manager.Collection.Get(partialCollectionID).Schema(), newLoadInfo(partialCollectionID), new(uint64), 2)
+	suite.EqualValues(40, fullUsage.MemoryBytes)
 	suite.Equal(fullUsage, partialUsage)
 }
 
@@ -3215,7 +2208,6 @@ func TestSegmentLoader(t *testing.T) {
 	suite.Run(t, &SegmentLoaderSuite{})
 	suite.Run(t, &SegmentLoaderDetailSuite{})
 	suite.Run(t, &SegmentLoaderTextIndexEstimateSuite{})
-	suite.Run(t, &ExternalSegmentEstimateSuite{})
 }
 
 func TestResolveSegmentEstimateLogs(t *testing.T) {
@@ -3254,16 +2246,15 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 	}
 	loadInfo := newLoadInfo()
 
-	binlogs, deltalogs := loadresource.ResolveSegmentEstimateLogs(schema, loadInfo)
+	binlogs := loadresource.ResolveSegmentEstimateFields(schema, loadInfo)
+	deltaBytes := loadresource.EstimateDeltaLoadingBytes(schema, loadInfo, 1)
 	assert.Empty(t, loadInfo.GetBinlogPaths())
 	assert.Len(t, binlogs, 1)
 	assert.Equal(t, int64(0), binlogs[0].GetFieldID())
 	assert.Equal(t, []int64{100, 101}, binlogs[0].GetChildFields())
 	assert.Equal(t, int64(100), binlogs[0].GetBinlogs()[0].GetMemorySize())
 	assert.Len(t, loadInfo.GetDeltalogs(), 1)
-	assert.Len(t, deltalogs, 1)
-	assert.Equal(t, int64(50), deltalogs[0].GetBinlogs()[0].GetMemorySize())
-	assert.NotSame(t, loadInfo.GetDeltalogs()[0], deltalogs[0])
+	assert.EqualValues(t, 100, deltaBytes)
 	assert.Len(t, loadInfo.GetIndexInfos(), 1)
 	binlogs[0].ChildFields[0] = 999
 	assert.Equal(t, []int64{100, 101}, loadInfo.GetStats().GetLoadResource().GetColumnGroups()[0].GetFieldIds())
@@ -3282,23 +2273,34 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 		TieredEvictableMemoryCacheRatio: 1,
 		TieredEvictableDiskCacheRatio:   1,
 	}
-	adaptedUsage, err := estimateLoadingResourceUsageOfSegment(schema, newLoadInfo(), factor)
+	assert.Equal(t, loadresource.EstimateAncillaryLoadingResource(schema, manual, new(uint64), 2), loadresource.EstimateAncillaryLoadingResource(schema, newLoadInfo(), new(uint64), 2))
+	adaptedUsage, err := estimateLogicalResourceUsageOfSegment(schema, newLoadInfo(), factor)
 	assert.NoError(t, err)
-	manualUsage, err := estimateLoadingResourceUsageOfSegment(schema, manual, factor)
-	assert.NoError(t, err)
-	assert.Equal(t, manualUsage, adaptedUsage)
-	adaptedUsage, err = estimateLogicalResourceUsageOfSegment(schema, newLoadInfo(), factor)
-	assert.NoError(t, err)
-	manualUsage, err = estimateLogicalResourceUsageOfSegment(schema, manual, factor)
+	manualUsage, err := estimateLogicalResourceUsageOfSegment(schema, manual, factor)
 	assert.NoError(t, err)
 	assert.Equal(t, manualUsage, adaptedUsage)
 
 	loadInfo.GetStats().InsertBinlogSize = 99
-	binlogs, _ = loadresource.ResolveSegmentEstimateLogs(schema, loadInfo)
+	binlogs = loadresource.ResolveSegmentEstimateFields(schema, loadInfo)
 	assert.Len(t, binlogs, 1)
 
+	t.Run("manifest deltas independent of insert descriptors", func(t *testing.T) {
+		info := newLoadInfo()
+		info.Stats.LoadResource = nil
+		info.Deltalogs = nil
+		assert.EqualValues(t, 100, loadresource.EstimateDeltaLoadingBytes(schema, info, 3))
+		info.BinlogPaths = []*datapb.FieldBinlog{{FieldID: 99}}
+		assert.EqualValues(t, 100, loadresource.EstimateDeltaLoadingBytes(schema, info, 3))
+		info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{
+			{MemorySize: 50}, {LogSize: 10},
+		}}}
+		assert.EqualValues(t, 130, loadresource.EstimateDeltaLoadingBytes(schema, info, 3))
+	})
+
 	for name, mutate := range map[string]func(*querypb.SegmentLoadInfo, *schemapb.CollectionSchema){
-		"existing binlogs": func(_ *querypb.SegmentLoadInfo, _ *schemapb.CollectionSchema) {},
+		"missing delta aggregate": func(info *querypb.SegmentLoadInfo, _ *schemapb.CollectionSchema) {
+			info.Stats.DeltaBinlogSize = 0
+		},
 		"nil stats": func(info *querypb.SegmentLoadInfo, _ *schemapb.CollectionSchema) {
 			info.Stats = nil
 		},
@@ -3317,9 +2319,10 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 			info.BinlogPaths = []*datapb.FieldBinlog{{FieldID: 99}}
 			testSchema := newSchema()
 			mutate(info, testSchema)
-			gotBinlogs, gotDeltalogs := loadresource.ResolveSegmentEstimateLogs(testSchema, info)
+			gotBinlogs := loadresource.ResolveSegmentEstimateFields(testSchema, info)
+			gotDeltaBytes := loadresource.EstimateDeltaLoadingBytes(testSchema, info, 1)
 			assert.Equal(t, info.GetBinlogPaths(), gotBinlogs)
-			assert.Equal(t, info.GetDeltalogs(), gotDeltalogs)
+			assert.EqualValues(t, 40, gotDeltaBytes)
 		})
 	}
 
@@ -3328,83 +2331,508 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 		info.Stats.InsertBinlogSize = 0
 		info.Stats.LoadResource.ColumnGroups = nil
 
-		gotBinlogs, gotDeltalogs := loadresource.ResolveSegmentEstimateLogs(schema, info)
+		gotBinlogs := loadresource.ResolveSegmentEstimateFields(schema, info)
+		gotDeltaBytes := loadresource.EstimateDeltaLoadingBytes(schema, info, 1)
 		assert.Empty(t, gotBinlogs)
-		assert.Len(t, gotDeltalogs, 1)
-		assert.EqualValues(t, 50, gotDeltalogs[0].GetBinlogs()[0].GetMemorySize())
+		assert.EqualValues(t, 100, gotDeltaBytes)
 	})
 }
 
-func TestDeltaSourceUnchangedOrderIndependent(t *testing.T) {
-	logs := func(ids ...int64) []*datapb.Binlog {
-		result := make([]*datapb.Binlog, 0, len(ids))
-		for _, id := range ids {
-			result = append(result, &datapb.Binlog{LogID: id})
-		}
-		return result
-	}
-	current := &querypb.SegmentLoadInfo{ManifestPath: "manifest", Deltalogs: []*datapb.FieldBinlog{
-		{FieldID: 1, Binlogs: logs(1, 2)}, {FieldID: 2, Binlogs: logs(3)},
-	}}
-	incoming := proto.Clone(current).(*querypb.SegmentLoadInfo)
-	incoming.Deltalogs = []*datapb.FieldBinlog{
-		{FieldID: 2, Binlogs: logs(3, 3)}, {FieldID: 1, Binlogs: logs(2, 1)},
-	}
-	require.True(t, deltaSourceUnchanged(current, incoming))
-	require.EqualValues(t, 1, current.Deltalogs[0].Binlogs[0].LogID, "comparison must not mutate input")
-	incoming.Deltalogs[1].Binlogs[0].LogID = 4
-	require.False(t, deltaSourceUnchanged(current, incoming))
-	incoming = proto.Clone(current).(*querypb.SegmentLoadInfo)
-	incoming.Deltalogs[0].Binlogs[0].LogPath = "another/path"
-	require.False(t, deltaSourceUnchanged(current, incoming))
-	incoming = proto.Clone(current).(*querypb.SegmentLoadInfo)
-	incoming.Deltalogs[0].FieldID = 3
-	require.False(t, deltaSourceUnchanged(current, incoming))
-	require.True(t, deltaSourceUnchanged(nil, &querypb.SegmentLoadInfo{}))
-}
-
-func TestLocalSegmentReopenPreparationFailure(t *testing.T) {
-	oldInfo := &querypb.SegmentLoadInfo{CollectionID: 1000, SegmentID: 3000, ManifestPath: "old"}
-	segment := newReopenTestSegment(milvusTableCollectionSchema(false), oldInfo)
-	injected := merr.WrapErrParameterInvalidMsg("invalid index load parameters")
-	patch := mockey.Mock(prepareIndexLoadParams).Return(injected).Build()
-	defer patch.UnPatch()
-	err := segment.reopen(context.Background(), &querypb.SegmentLoadInfo{ManifestPath: "new"}, func() error {
-		t.Fatal("delete replay must not run when index preparation fails")
-		return nil
-	})
-	require.ErrorIs(t, err, injected)
-	require.Same(t, oldInfo, segment.LoadInfo())
-}
-
-func TestReopenSegmentsResourceAndMissingSegment(t *testing.T) {
+func TestPrepareSegmentLoadInfoInjectsDiskIndexParams(t *testing.T) {
 	paramtable.Init()
-	for _, failResource := range []bool{true, false} {
-		name := "missing_segment"
-		if failResource {
-			name = "resource_failure"
-		}
-		t.Run(name, func(t *testing.T) {
-			loader := &segmentLoader{manager: NewManager(), loadingSegments: typeutil.NewConcurrentMap[int64, *loadResult]()}
-			var resourceErr error
-			if failResource {
-				resourceErr = merr.Wrap(merr.ErrServiceNotReady, "resource reservation unavailable")
+	input := &querypb.SegmentLoadInfo{IndexInfos: []*querypb.FieldIndexInfo{{
+		FieldID: 100, IndexID: 1000, NumRows: 5000,
+		IndexParams: []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: "DISKANN"},
+			{Key: common.DimKey, Value: "128"},
+		},
+	}}}
+	schema := mock_segcore.GenTestCollectionSchema("collection", schemapb.DataType_Int64, false)
+	prepared, err := PrepareSegmentLoadInfo(input, schema)
+	require.NoError(t, err)
+	require.NotEmpty(t, funcutil.KeyValuePair2Map(prepared.IndexInfos[0].IndexParams)[indexparams.NumLoadThreadKey])
+	require.NotContains(t, funcutil.KeyValuePair2Map(input.IndexInfos[0].IndexParams), indexparams.NumLoadThreadKey)
+}
+
+func TestPrepareSegmentLoadInfoExcludesJSONFlat(t *testing.T) {
+	input := &querypb.SegmentLoadInfo{IndexInfos: []*querypb.FieldIndexInfo{
+		{IndexID: 1, FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "JSON"}}, IndexSize: 1 << 40},
+		{IndexID: 2, FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "VARCHAR"}}},
+		{IndexID: 3, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "FLAT"}}},
+		{IndexID: 4, FieldID: 102, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "JSON"}}},
+	}}
+	prepared, err := PrepareSegmentLoadInfo(input, &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 101, DataType: schemapb.DataType_JSON}, {FieldID: 102, DataType: schemapb.DataType_Int64}}})
+	require.NoError(t, err)
+	require.Len(t, prepared.GetIndexInfos(), 3)
+	assert.EqualValues(t, 2, prepared.GetIndexInfos()[0].GetIndexID())
+	assert.EqualValues(t, 4, prepared.GetIndexInfos()[2].GetIndexID())
+	assert.Len(t, input.GetIndexInfos(), 4)
+}
+
+func TestLoadingResourceJSONFlatReservation(t *testing.T) {
+	for _, gpuLimit := range []bool{false, true} {
+		t.Run(strconv.FormatBool(gpuLimit), func(t *testing.T) {
+			paramtable.Init()
+			params := paramtable.Get()
+			key, previous := params.QueryNodeCfg.TieredEvictionEnabled.Key, params.QueryNodeCfg.TieredEvictionEnabled.GetValue()
+			require.NoError(t, params.Save(key, "true"))
+			t.Cleanup(func() { require.NoError(t, params.Save(key, previous)) })
+			loader := &segmentLoader{
+				duf: &diskUsageFetcher{usage: atomic.NewInt64(0), err: atomic.NewError(nil)},
 			}
-			request := mockey.Mock((*segmentLoader).requestResource).Return(requestResourceResult{}, resourceErr).Build()
-			defer request.UnPatch()
-			freed := 0
-			free := mockey.Mock((*segmentLoader).freeRequestResource).To(func(_ *segmentLoader, _ requestResourceResult) {
-				freed++
-			}).Build()
-			defer free.UnPatch()
-			err := loader.ReopenSegments(context.Background(), []*querypb.SegmentLoadInfo{{CollectionID: 1000, SegmentID: 3000}})
-			if failResource {
-				require.ErrorIs(t, err, resourceErr)
-				require.Zero(t, freed)
+			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 101, DataType: schemapb.DataType_JSON}}}
+			input := &querypb.SegmentLoadInfo{SegmentID: 1, IndexInfos: []*querypb.FieldIndexInfo{
+				{IndexID: 10, FieldID: 101, IndexSize: 1 << 40, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "JSON"}}},
+				{IndexID: 11, FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "DOUBLE"}}},
+			}}
+			resource := LoadResource{MemorySize: 10, DiskSize: 2}
+			reserved, released := 0, 0
+			for _, patch := range []*mockey.Mocker{
+				mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(100)).Build(),
+				mockey.Mock(hardware.GetMemoryCount).Return(uint64(1000)).Build(),
+				mockey.Mock(hardware.GetAllGPUMemoryInfo).Return([]hardware.GPUMemoryInfo{{TotalMemory: 100, FreeMemory: 100}}, nil).Build(),
+				mockey.Mock(tryReserveLoadingResource).To(func(got LoadResource) bool {
+					reserved++
+					require.Equal(t, resource, got)
+					return true
+				}).Build(),
+				mockey.Mock(releaseLoadingResource).To(func(got LoadResource) {
+					released++
+					require.Equal(t, resource, got)
+					require.True(t, loader.pacer.mu.TryLock(), "native release must run outside the accounting lock")
+					loader.pacer.mu.Unlock()
+				}).Build(),
+			} {
+				t.Cleanup(func() { patch.UnPatch() })
+			}
+			prepared, err := PrepareSegmentLoadInfo(input, schema)
+			require.NoError(t, err)
+			require.Len(t, prepared.GetIndexInfos(), 1)
+			require.EqualValues(t, 11, prepared.GetIndexInfos()[0].GetIndexID())
+			usage := &ResourceUsage{MemorySize: resource.MemorySize, DiskSize: resource.DiskSize}
+			if gpuLimit {
+				usage.FieldGpuMemorySize = []uint64{1000}
+			}
+			result, err := loader.pacer.Admit(context.Background(), loader.duf, prepared.GetSegmentID(), usage)
+			require.Len(t, input.GetIndexInfos(), 2, "shared metadata must retain the historical flat record")
+			require.Equal(t, 1, reserved)
+			if gpuLimit {
+				require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+				require.Zero(t, result)
 			} else {
 				require.NoError(t, err)
-				require.Equal(t, 1, freed)
+				require.Equal(t, resource, result.record.resource)
+				require.Zero(t, released)
+				result.Release()
+			}
+			require.Equal(t, 1, released)
+			require.Zero(t, loader.pacer.ledger.reserved())
+		})
+	}
+}
+
+// No manager, background disk fetcher, or object store is needed for admission.
+func newResourceTestLoader(t *testing.T, tiered bool) *segmentLoader {
+	t.Helper()
+	paramtable.InitWithBaseTable(paramtable.NewBaseTable(
+		paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files([]string{})))
+	params := paramtable.Get()
+	for key, value := range map[string]string{
+		params.QueryNodeCfg.TieredEvictionEnabled.Key:               strconv.FormatBool(tiered),
+		params.QueryNodeCfg.OverloadedMemoryThresholdPercentage.Key: "90",
+		params.QueryNodeCfg.DiskCapacityLimit.Key:                   "1",
+	} {
+		original, err := paramtable.GetBaseTable().Load(key)
+		require.NoError(t, params.Save(key, value))
+		t.Cleanup(func() {
+			if err != nil {
+				require.NoError(t, params.Reset(key))
+			} else {
+				require.NoError(t, params.Save(key, original))
 			}
 		})
 	}
+	for _, patch := range []*mockey.Mocker{
+		mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(100)).Build(),
+		mockey.Mock(hardware.GetMemoryCount).Return(uint64(1000)).Build(),
+		mockey.Mock(hardware.GetAllGPUMemoryInfo).Return([]hardware.GPUMemoryInfo{{TotalMemory: 100, FreeMemory: 100}}, nil).Build(),
+	} {
+		t.Cleanup(func() { patch.UnPatch() })
+	}
+	return &segmentLoader{
+		duf: &diskUsageFetcher{usage: atomic.NewInt64(0), err: atomic.NewError(nil)},
+	}
+}
+
+func TestLoadingResourceReturnUnlocksAccounting(t *testing.T) {
+	loader := newResourceTestLoader(t, true)
+	previous := LoadResource{MemorySize: 20}
+	reservation := &loadAdmission{pacer: &loader.pacer, record: loadResourceRecord{resource: previous, demand: loadDemand{fixed: previous}, cacheReserved: true}}
+	seedPacerReservation(&loader.pacer, previous)
+	entered := make(chan LoadResource, 1)
+	resume := make(chan struct{})
+	releasePatch := mockey.Mock(releaseLoadingResource).To(func(resource LoadResource) {
+		entered <- resource
+		<-resume
+	}).Build()
+	defer releasePatch.UnPatch()
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	defer close(resume)
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		reservation.Release()
+	}()
+	require.Equal(t, previous, <-entered)
+	workers.Add(1)
+	done := make(chan LoadResource, 1)
+	go func() {
+		defer workers.Done()
+		loader.pacer.mu.Lock()
+		committed := loader.pacer.ledger.reserved()
+		loader.pacer.mu.Unlock()
+		done <- committed
+	}()
+	select {
+	case committed := <-done:
+		require.Zero(t, committed)
+	case <-time.After(2 * time.Second):
+		t.Fatal("native release held the Go accounting lock")
+	}
+}
+
+func TestLoadingResourceValidationDoesNotCommit(t *testing.T) {
+	for _, reason := range []string{"memory_limit", "disk_limit", "gpu_limit"} {
+		t.Run(reason, func(t *testing.T) {
+			usage := &ResourceUsage{MemorySize: 10, DiskSize: 2}
+			loader := newResourceTestLoader(t, false)
+			initial := LoadResource{MemorySize: 20, DiskSize: 4}
+			switch reason {
+			case "memory_limit":
+				initial.MemorySize = 1000
+			case "disk_limit":
+				initial.DiskSize = paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsUint64()
+			case "gpu_limit":
+				usage.FieldGpuMemorySize = []uint64{100}
+			}
+			seedPacerReservation(&loader.pacer, initial)
+			result, err := loader.pacer.Admit(context.Background(), loader.duf, 1, usage)
+			require.Error(t, err)
+			require.Nil(t, result)
+			require.Equal(t, initial, loader.pacer.ledger.reserved())
+			switch reason {
+			case "memory_limit":
+				require.ErrorIs(t, err, merr.ErrServiceMemoryLimitExceeded)
+			case "disk_limit":
+				require.ErrorIs(t, err, merr.ErrServiceDiskLimitExceeded)
+			default:
+				require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+			}
+		})
+	}
+}
+
+func TestLoadingResourceTieredReservationRollback(t *testing.T) {
+	for _, reason := range []string{"memory_limit", "disk_limit", "gpu_limit", "disk_usage_error"} {
+		t.Run(reason, func(t *testing.T) {
+			usage := &ResourceUsage{MemorySize: 10, DiskSize: 2}
+			loader := newResourceTestLoader(t, true)
+			initial := LoadResource{MemorySize: 20, DiskSize: 4}
+			diskErr := merr.WrapErrServiceInternalMsg("disk usage unavailable")
+			switch reason {
+			case "memory_limit":
+				initial.MemorySize = 1000
+			case "disk_limit":
+				initial.DiskSize = paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsUint64()
+			case "gpu_limit":
+				usage.FieldGpuMemorySize = []uint64{100}
+			case "disk_usage_error":
+				loader.duf.err.Store(diskErr)
+			}
+			seedPacerReservation(&loader.pacer, initial)
+
+			reserveCalls := 0
+			reservePatch := mockey.Mock(tryReserveLoadingResource).To(func(resource LoadResource) bool {
+				reserveCalls++
+				require.Equal(t, LoadResource{MemorySize: 10, DiskSize: 2}, resource)
+				return true
+			}).Build()
+			defer reservePatch.UnPatch()
+			var released []LoadResource
+			unlocked := false
+			releasePatch := mockey.Mock(releaseLoadingResource).To(func(resource LoadResource) {
+				released = append(released, resource)
+				unlocked = loader.pacer.mu.TryLock()
+				if unlocked {
+					loader.pacer.mu.Unlock()
+				}
+			}).Build()
+			defer releasePatch.UnPatch()
+
+			result, err := loader.pacer.Admit(context.Background(), loader.duf, 1, usage)
+			require.Error(t, err)
+			require.Nil(t, result)
+			require.Equal(t, initial, loader.pacer.ledger.reserved())
+			require.Equal(t, 1, reserveCalls)
+			require.Equal(t, []LoadResource{{MemorySize: 10, DiskSize: 2}}, released)
+			require.True(t, unlocked)
+			switch reason {
+			case "memory_limit":
+				require.ErrorIs(t, err, merr.ErrServiceMemoryLimitExceeded)
+			case "disk_limit":
+				require.ErrorIs(t, err, merr.ErrServiceDiskLimitExceeded)
+			case "gpu_limit":
+				require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+			case "disk_usage_error":
+				require.ErrorIs(t, err, diskErr)
+			}
+		})
+	}
+}
+
+func TestLoadingResourceTieredReservationFailure(t *testing.T) {
+	usage := &ResourceUsage{MemorySize: 10, DiskSize: 2}
+	loader := newResourceTestLoader(t, true)
+	initial := LoadResource{MemorySize: 20, DiskSize: 4}
+	seedPacerReservation(&loader.pacer, initial)
+	reservePatch := mockey.Mock(tryReserveLoadingResource).Return(false).Build()
+	defer reservePatch.UnPatch()
+	releaseCalls := 0
+	releasePatch := mockey.Mock(releaseLoadingResource).To(func(LoadResource) { releaseCalls++ }).Build()
+	defer releasePatch.UnPatch()
+
+	result, err := loader.pacer.Admit(context.Background(), loader.duf, 1, usage)
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+	require.Nil(t, result)
+	require.Equal(t, initial, loader.pacer.ledger.reserved())
+	require.Zero(t, releaseCalls)
+}
+
+func TestLoadingResourceConcurrentCommit(t *testing.T) {
+	usage := &ResourceUsage{MemorySize: 400}
+	loader := newResourceTestLoader(t, false)
+	var workers sync.WaitGroup
+	start := make(chan struct{})
+	results := make(chan *loadAdmission, 8)
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			<-start
+			result, err := loader.pacer.Admit(context.Background(), loader.duf, 1, usage)
+			if err != nil {
+				errs <- err
+				return
+			}
+			results <- result
+		}()
+	}
+	close(start)
+	workers.Wait()
+	close(results)
+	close(errs)
+	require.Len(t, results, 2)
+	require.Len(t, errs, 6)
+	require.Equal(t, uint64(800), loader.pacer.ledger.reserved().MemorySize)
+	for err := range errs {
+		require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+	}
+	for reservation := range results {
+		reservation.Release()
+		reservation.Release()
+	}
+	require.Zero(t, loader.pacer.ledger.reserved())
+}
+
+func TestSegmentLoadPacerIndependentPeakReleaseOrder(t *testing.T) {
+	for _, first := range []int{0, 1} {
+		t.Run(strconv.Itoa(first), func(t *testing.T) {
+			usage := &ResourceUsage{MemorySize: 350, DiskSize: 30}
+			loader := newResourceTestLoader(t, false)
+			var reservations []*loadAdmission
+			for i := 0; i < 2; i++ {
+				result, err := loader.pacer.Admit(context.Background(), loader.duf, 1, usage)
+				require.NoError(t, err)
+				reservations = append(reservations, result)
+			}
+			require.Equal(t, LoadResource{MemorySize: 700, DiskSize: 60}, loader.pacer.ledger.reserved())
+			_, err := loader.pacer.Admit(context.Background(), loader.duf, 1, usage)
+			require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+			// The caller's plan/summary can be discarded or changed after admission.
+			usage.MemorySize = 0
+			reservations[first].Release()
+			reservations[first].Release()
+			require.Equal(t, LoadResource{MemorySize: 350, DiskSize: 30}, loader.pacer.ledger.reserved())
+			reservations[1-first].Release()
+			require.Zero(t, loader.pacer.ledger.reserved())
+		})
+	}
+}
+
+func TestSegmentLoadPacerReleaseUsesCapturedTieredPolicy(t *testing.T) {
+	usage := &ResourceUsage{MemorySize: 10}
+	loader := newResourceTestLoader(t, true)
+	reservePatch := mockey.Mock(tryReserveLoadingResource).Return(true).Build()
+	defer reservePatch.UnPatch()
+	released := 0
+	releasePatch := mockey.Mock(releaseLoadingResource).To(func(resource LoadResource) {
+		require.EqualValues(t, 10, resource.MemorySize)
+		released++
+	}).Build()
+	defer releasePatch.UnPatch()
+	result, err := loader.pacer.Admit(context.Background(), loader.duf, 1, usage)
+	require.NoError(t, err)
+	require.NoError(t, paramtable.Get().Save(paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.Key, "false"))
+	var workers sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			result.Release()
+		}()
+	}
+	workers.Wait()
+	require.Equal(t, 1, released)
+	require.Zero(t, loader.pacer.ledger.reserved())
+}
+
+func TestSegmentLoadPacerRejectsOverflow(t *testing.T) {
+	usage := &ResourceUsage{MemorySize: ^uint64(0)}
+	loader := newResourceTestLoader(t, false)
+	_, err := loader.pacer.Admit(context.Background(), loader.duf, 1, usage)
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+	require.Zero(t, loader.pacer.ledger.reserved())
+}
+
+func TestSegmentLoadPacerRejectsUnsignedOverflowBeforeCache(t *testing.T) {
+	for _, resource := range []LoadResource{{MemorySize: math.MaxUint64}, {DiskSize: math.MaxInt64 + 1}} {
+		loader := &segmentLoader{}
+		reserve := mockey.Mock(tryReserveLoadingResource).To(func(LoadResource) bool { t.Fatal("must reject before CGo"); return true }).Build()
+		_, err := loader.pacer.Admit(context.Background(), loader.duf, 1, &ResourceUsage{MemorySize: resource.MemorySize, DiskSize: resource.DiskSize})
+		reserve.UnPatch()
+		require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+		require.Zero(t, loader.pacer.ledger.reserved())
+	}
+}
+
+func TestPlanGPUCheckSkipsEmptyIndexDiff(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, DataType: schemapb.DataType_FloatVector}}}
+	info := &querypb.SegmentLoadInfo{IndexInfos: []*querypb.FieldIndexInfo{{FieldID: 100, IndexFilePaths: []string{"index"}, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "GPU_CAGRA"}}}}}
+	estimate := mockey.Mock(loadresource.EstimateIndexLoadResource).Return(loadresource.IndexResourceUsage{MaxMemoryBytes: 80}, nil).Build()
+	defer estimate.UnPatch()
+	sizes, err := estimatePlanGPUResources(context.Background(), schema, info, false)
+	require.NoError(t, err)
+	require.Empty(t, sizes)
+	require.Zero(t, estimate.Times())
+	cpuOnly := &querypb.SegmentLoadInfo{IndexInfos: []*querypb.FieldIndexInfo{{
+		FieldID: 100, IndexFilePaths: []string{"index"}, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
+	}}}
+	sizes, err = estimatePlanGPUResources(t.Context(), nil, cpuOnly, true)
+	require.NoError(t, err)
+	require.Empty(t, sizes)
+	require.Zero(t, estimate.Times())
+	sizes, err = estimatePlanGPUResources(context.Background(), schema, info, true)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{80}, sizes)
+	require.Equal(t, 1, estimate.Times())
+}
+
+func TestLoadBloomFilterSetVarCharBounds(t *testing.T) {
+	alice := storage.NewVarCharPrimaryKey("alice")
+	stats, err := storage.NewPrimaryKeyStatsWithConfig(100, int64(schemapb.DataType_VarChar), storage.PkStatsConfig{
+		Capacity:              1,
+		BloomFilterType:       bloomfilter.BasicBFName,
+		MaxBloomFalsePositive: 0.01,
+	})
+	require.NoError(t, err)
+	stats.Update(alice)
+	stats.MaxPk = nil // The writer serializes this bound as JSON null.
+	writer := &storage.StatsWriter{}
+	require.NoError(t, writer.GenerateList([]*storage.PrimaryKeyStats{stats}))
+
+	bfs := pkoracle.NewBloomFilterSet(1, 1, SegmentTypeSealed)
+	loader := &segmentLoader{}
+	require.NoError(t, loader.loadBloomFilter(t.Context(), bfs, []string{"stats/" + storage.CompoundStatsType.LogIdx()},
+		func(context.Context, []string) ([][]byte, error) {
+			return [][]byte{writer.GetBuffer()}, nil
+		}))
+	require.True(t, bfs.PkCandidateExist())
+	require.NotNil(t, bfs.GetMinPk())
+	assert.Equal(t, alice, *bfs.GetMinPk())
+	assert.Nil(t, bfs.GetMaxPk())
+	assert.Equal(t, []bool{true}, bfs.BatchPkExist(storage.NewBatchLocationsCache([]storage.PrimaryKey{alice})))
+}
+
+func TestLoadSegmentValidatesTarget(t *testing.T) {
+	loader := &segmentLoader{}
+	info := &querypb.SegmentLoadInfo{CollectionID: 10, SegmentID: 20}
+	_, err := loader.LoadSegment(t.Context(), nil, info, nil)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	segment := &LocalSegment{baseSegment: baseSegment{loadInfo: atomic.NewPointer(info)}}
+	_, err = loader.LoadSegment(t.Context(), segment, info, nil)
+	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+}
+
+func TestLoadBloomFilterSetWithEmptyInputs(t *testing.T) {
+	paramtable.Init()
+	loader := &segmentLoader{}
+	candidates, err := loader.LoadBloomFilterSetWithSchema(t.Context(), nil, false)
+	require.NoError(t, err)
+	require.Empty(t, candidates)
+	candidates, err = loader.LoadBloomFilterSetWithSchema(t.Context(), milvusTableCollectionSchema(true), false, &querypb.SegmentLoadInfo{SegmentID: 4})
+	require.NoError(t, err)
+	require.Len(t, candidates, 1)
+	require.False(t, candidates[0].PkCandidateExist())
+
+	candidates, err = loader.LoadBloomFilterSetWithSchema(t.Context(), milvusTableCollectionSchema(false), false, &querypb.SegmentLoadInfo{SegmentID: 4})
+	require.ErrorContains(t, err, "missing bloom filter stats")
+	require.Empty(t, candidates)
+}
+
+func (suite *SegmentLoaderSuite) TestLoadFail() {
+	ctx := context.Background()
+
+	msgLength := 4
+
+	// Load sealed
+	binlogs, statsLogs, err := mock_segcore.SaveBinLog(ctx,
+		suite.collectionID,
+		suite.partitionID,
+		suite.segmentID,
+		msgLength,
+		suite.schema,
+		suite.chunkManager,
+	)
+	suite.NoError(err)
+
+	// make file & binlog mismatch
+	for _, binlog := range binlogs {
+		for _, log := range binlog.GetBinlogs() {
+			log.LogPath = log.LogPath + "-suffix"
+		}
+	}
+
+	_, err = suite.loadSealed(ctx, &querypb.SegmentLoadInfo{
+		SegmentID:     suite.segmentID,
+		PartitionID:   suite.partitionID,
+		CollectionID:  suite.collectionID,
+		BinlogPaths:   binlogs,
+		Statslogs:     statsLogs,
+		NumOfRows:     int64(msgLength),
+		InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
+	})
+	suite.Error(err)
+}
+
+func seedPacerReservation(p *segmentLoadPacer, resource LoadResource) {
+	p.ledger = loadLedger{active: 1, total: loadDemand{fixed: resource}}
+}
+
+func TestLoadSealedSegmentRequiresPlan(t *testing.T) {
+	info := &querypb.SegmentLoadInfo{SegmentID: 20}
+	local := &LocalSegment{baseSegment: baseSegment{loadInfo: atomic.NewPointer(info)}}
+	err := (&segmentLoader{}).loadSealedSegment(t.Context(), info, local, nil)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
 }

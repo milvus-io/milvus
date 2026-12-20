@@ -2,13 +2,11 @@ package adaptor
 
 import (
 	"context"
+	"fmt"
 	"sync"
-	"time"
 
 	"github.com/cockroachdb/errors"
-	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
@@ -17,24 +15,39 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
-	msgadaptor "github.com/milvus-io/milvus/pkg/v3/streaming/util/message/adaptor"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/autowalimpls"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/registry"
-	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+type replicaQueryRetention struct {
+	local     vchannel.QueryRetention
+	publisher *replica.Publisher
+}
+
+func (r replicaQueryRetention) OldestDataVersion(vc string) (qviews.DataVersion, bool) {
+	oldest, ok := r.local.OldestDataVersion(vc)
+	if pending, found := r.publisher.PendingSealVersion(vc); found && (!ok || oldest.GT(pending)) {
+		return pending, true
+	}
+	return oldest, ok
+}
 
 var _ wal.Opener = (*openerAdaptorImpl)(nil)
 
@@ -89,6 +102,10 @@ func (o *openerAdaptorImpl) Open(ctx context.Context, opt *wal.OpenOption) (wal.
 	}
 	defer o.lifetime.Done()
 
+	if opt.Channel.AccessMode == types.AccessModeRO && opt.Channel.WALReplicaID != 0 {
+		return o.openReadReplica(ctx, opt.Channel)
+	}
+
 	// Determine which walName to use
 	walName, err := o.determineWALName(ctx, opt)
 	if err != nil {
@@ -116,9 +133,9 @@ func (o *openerAdaptorImpl) Open(ctx context.Context, opt *wal.OpenOption) (wal.
 	var wal wal.WAL
 	switch opt.Channel.AccessMode {
 	case types.AccessModeRW:
-		wal, err = o.openRWWAL(ctx, l, opt)
+		wal, err = o.openWriter(ctx, l, opt, nil, nil, nil)
 	case types.AccessModeRO:
-		wal, err = o.openROWAL(l)
+		wal, err = o.openROWAL(o.replicaReadBackend(l))
 	default:
 		panic("unknown access mode")
 	}
@@ -128,6 +145,19 @@ func (o *openerAdaptorImpl) Open(ctx context.Context, opt *wal.OpenOption) (wal.
 	}
 	logger.Info(ctx, "open wal done", mlog.Stringer("walName", walName), mlog.String("pchannel", opt.Channel.Name))
 	return wal, nil
+}
+
+// backendOpener supplies physical handles to auto during recovery and live use.
+func (o *openerAdaptorImpl) backendOpener(channel types.PChannelInfo) autowalimpls.OpenBackend {
+	return func(ctx context.Context, name message.WALName, mode types.AccessMode) (walimpls.WALImpls, error) {
+		opener, err := o.getOrCreateOpenerImpl(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		info := channel
+		info.AccessMode = mode
+		return opener.Open(ctx, &walimpls.OpenOption{Channel: info})
+	}
 }
 
 // determineWALName determines which walName to use for the given channel.
@@ -146,7 +176,6 @@ func (o *openerAdaptorImpl) determineWALName(ctx context.Context, opt *wal.OpenO
 			mlog.Uint64("checkpointTimeTick", checkpoint.TimeTick),
 			mlog.Stringer("currentWAL", checkpoint.MessageID.WALName()),
 		}
-		fields = append(fields, utility.AlterWALStateLogFields(checkpoint.AlterWalState)...)
 		mlog.Info(ctx, "get checkpoint from catalog", fields...)
 		walName = checkpoint.MessageID.WALName()
 	}
@@ -188,8 +217,8 @@ func (o *openerAdaptorImpl) getOrCreateOpenerImpl(ctx context.Context, walName m
 	return opener, nil
 }
 
-// openRWWAL opens a read write wal instance for the channel.
-func (o *openerAdaptorImpl) openRWWAL(ctx context.Context, l walimpls.WALImpls, opt *wal.OpenOption) (wal.WAL, error) {
+func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls, opt *wal.OpenOption, readSide *roWALAdaptorImpl, cursor *replica.RecoveryCursor, frozen *recovery.FrozenSnapshot) (opened wal.WAL, openErr error) {
+	l = autowalimpls.New(l, o.backendOpener(opt.Channel))
 	id := o.idAllocator.Allocate()
 	roWAL := adaptImplsToROWAL(l, func() {
 		o.walInstances.Remove(id)
@@ -197,50 +226,155 @@ func (o *openerAdaptorImpl) openRWWAL(ctx context.Context, l walimpls.WALImpls, 
 	resources := &walOpenResources{roWAL: roWAL}
 	defer resources.Close()
 
-	cpProto, err := resource.Resource().StreamingNodeCatalog().GetConsumeCheckpoint(ctx, opt.Channel.Name)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to get checkpoint from catalog")
+	var catalog metastore.StreamingNodeCataLog
+	var cpProto *streamingpb.WALCheckpoint
+	var err error
+	if frozen != nil {
+		catalog, cpProto = frozen.WriterCatalog, frozen.Checkpoint
+	} else {
+		catalog, err = resource.Resource().StreamingNodeCatalog().ClaimRecoveryWriter(ctx, opt.Channel.Name, opt.Channel.Term)
+		if err != nil {
+			return nil, err
+		}
+		cpProto, err = catalog.GetConsumeCheckpoint(ctx, opt.Channel.Name)
+		if err != nil {
+			return nil, err
+		}
 	}
 	cp := utility.NewWALCheckpointFromProto(cpProto)
+	migratingV1 := cpProto.GetRecoveryMagic() == utility.RecoveryMagicStreamingInitialized
+	if opt.Channel.WALReplicaID != 0 {
+		if readSide == nil {
+			cp, err = coldReplicaCheckpoint(ctx, l, opt.Channel, cp, catalog)
+			if err != nil {
+				return nil, err
+			}
+			readTarget := opt.Channel
+			readTarget.AccessMode, readTarget.Term = types.AccessModeRO, 0
+			raw, err := o.backendOpener(readTarget)(ctx, cp.MessageID.WALName(), types.AccessModeRO)
+			if err != nil {
+				return nil, err
+			}
+			// The scanner feeds bounded recovery. Its persisted views need the
+			// recovered writer and are registered at the startup barrier below.
+			readSide, err = o.startReadReplica(ctx, o.replicaReadBackend(raw), cp, false)
+			if err != nil {
+				return nil, err
+			}
+			resources.coldReader = readSide
+			cursor, _, err = readSide.replicaBuffer.Pin(true)
+			resources.cursor = cursor
+			if err != nil {
+				return nil, err
+			}
+		}
+		roWAL.writerPersistence = replica.NewPersistenceAdmission(roWAL.availableCtx)
 
-	// recover the wal state.
-	param, err := buildInterceptorParams(ctx, l, cp)
-	if err != nil {
-		return nil, errors.Wrap(err, "when building interceptor params")
+		published := cp.IntoProto()
+		if migratingV1 {
+			// The inclusive legacy seek is private to this writer until replay commits.
+			published = nil
+		}
+		roWAL.replicaPublisher = replica.NewPublisher(published)
 	}
-	resources.param = param
-	param.WriteAheadBuffer.SetPressureController(roWAL.MuxRateLimitObserverRegistryImpl)
-	queryViewCatalog := resource.Resource().StreamingNodeCatalog()
-	persistedViews, err := queryViewCatalog.ListQueryViews(ctx, opt.Channel.Name)
+
+	var firstPosition message.MessageID
+	if cp != nil {
+		firstPosition = cp.MessageID
+	}
+	var param *interceptors.InterceptorBuildParam
+	persistedViews, err := catalog.ListQueryViews(ctx, opt.Channel.Name)
 	if err != nil {
 		return nil, merr.Wrap(err, "load streaming node query views")
 	}
+	// Recovery may publish this term's manifest before Open returns. Cleanup
+	// discards the writer on failure, so Sync must not reopen the same term.
+	if opt.Channel.WALReplicaID != 0 {
+		defer func() {
+			if openErr != nil {
+				openErr = errors.Join(openErr, wal.ErrWriterTermConsumed)
+			}
+		}()
+	}
 	liveReady := make(chan struct{})
-	rs, snapshot, err := recovery.RecoverRecoveryStorage(
-		ctx,
-		newRecoveryStreamBuilder(roWAL, param.WriteAheadBuffer, liveReady),
-		cp,
-		param.LastTimeTickMessage,
+	builder := newRecoveryStreamBuilder(roWAL, nil, liveReady)
+	builder.flushLegacySegments = migratingV1
+	var firstBarrier message.ImmutableMessage
+	if cursor == nil {
+		firstBarrier, err = builder.appendRecoveryBarrier(ctx, firstPosition)
+	} else {
+		firstBarrier, err = prepareReplicaWriter(ctx, builder, cursor, readSide.replicaBuffer, firstPosition)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if cp == nil {
+		cp, err = publishInitialCheckpoint(ctx, catalog, opt.Channel, firstBarrier)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var streamBuilder recovery.RecoveryStreamBuilder = builder
+	if cursor != nil {
+		streamBuilder = &replicaRecoveryBuilder{WALImpls: l, cursor: cursor, ready: liveReady, onFatal: roWAL.markUnavailable}
+	}
+	var retention vchannel.QueryRetention
+	if readSide != nil {
+		retention = replicaQueryRetention{local: readSide.readQueries, publisher: roWAL.replicaPublisher}
+	}
+	opts := []recovery.RecoveryStorageOption{
+		recovery.WithWriterCatalog(catalog),
+		recovery.WithWriterPersistence(roWAL.writerPersistence),
+		recovery.WithQueryRetention(retention),
 		recovery.WithRecoveryTailRateLimiter(roWAL.RecoveryStorage),
-		recovery.WithConsumedThrough(param.WriteAheadBuffer.ReleaseThrough),
-		recovery.WithRecoveryFatalHandler(roWAL.markUnavailable),
-		recovery.WithQueryViewRecovery(func(manager *vchannel.PChannelRecoveryManager) {
-			resources.queryViewHandler = snview.RecoverPChannelSNQueryViewHandler(roWAL.availableCtx, opt.Channel.Name, queryViewCatalog, manager, persistedViews)
+		recovery.WithConsumedThrough(func(tt uint64) {
+			// Bounded recovery precedes WAB construction. Live input starts only
+			// after the completion callback has bound the final buffer.
+			if param != nil {
+				param.WriteAheadBuffer.ReleaseThrough(tt)
+			}
 		}),
-	)
+		recovery.WithRecoveryComplete(func(snapshot *recovery.RecoverySnapshot) {
+			param = newInterceptorParams(ctx, l, snapshot.RecoveryBarrier)
+			resources.param = param
+			param.WriteAheadBuffer.SetPressureController(roWAL.MuxRateLimitObserverRegistryImpl)
+			builder.writeAheadBuffer = param.WriteAheadBuffer
+		}),
+		recovery.WithPublishedCheckpoint(func(cp *utility.WALCheckpoint) {
+			if readSide != nil {
+				readSide.replicaBuffer.Truncate(cp.TimeTick)
+				roWAL.replicaPublisher.PublishCheckpoint(cp.IntoProto())
+			}
+		}),
+		recovery.WithRecoveryFatalHandler(roWAL.markUnavailable),
+		recovery.WithQueryViewRecovery(func(manager *vchannel.PChannelRecoveryManager) func() {
+			if readSide != nil {
+				detach := readSide.readQueries.BindWriter(manager)
+				if resources.coldReader != nil {
+					readSide.recoverReplicaViews(persistedViews)
+				}
+				return detach
+			}
+			resources.queryViewHandler = snview.RecoverPChannelSNQueryViewHandler(roWAL.availableCtx, opt.Channel.Name, catalog, manager, persistedViews)
+			return nil
+		}),
+	}
+	if readSide != nil {
+		opts = append(opts, recovery.WithReplicaCleanup(roWAL.replicaPublisher, readSide.replicaBuffer))
+	}
+	rs, snapshot, err := frozen.Recover(ctx, streamBuilder, cp, firstBarrier, opts...)
 	if err != nil {
 		return nil, errors.Wrap(err, "when recovering recovery storage")
 	}
 	param.RecoveryStorage = rs
 
-	// Handle alter WAL if found in snapshot.
-	// This flushes all remaining data and triggers WAL switch to the target implementation
-	if snapshot.PChannelControl.GetAlterWalState().GetStage() != streamingpb.AlterWALStage_NONE {
-		return o.handleAlterWAL(ctx, opt, roWAL, rs, resources, snapshot)
-	}
-
 	param.LastConfirmedMessageID = determineLastConfirmedMessageID(param.LastTimeTickMessage.MessageID(), snapshot.TxnBuffer)
 	param.InitialRecoverSnapshot = snapshot
+	var onPromote func(uint64)
+	if snapshot.PKIndex != nil {
+		param.PKIndexLookup = newPKIndexWALAdapter(snapshot.PKIndex, roWAL.markUnavailable)
+		onPromote = snapshot.PKIndex.WaitUntilAll
+	}
 	param.TxnManager = txn.NewTxnManager(param.ChannelInfo, snapshot.TxnBuffer.GetUncommittedMessageBuilder())
 	param.ShardManager = shards.RecoverShardManager(&shards.ShardManagerRecoverParam{
 		ChannelInfo:            param.ChannelInfo,
@@ -264,6 +398,7 @@ func (o *openerAdaptorImpl) openRWWAL(ctx context.Context, l walimpls.WALImpls, 
 			CurrentClusterID:       paramtable.Get().CommonCfg.ClusterPrefix.GetValue(),
 			InitialRecoverSnapshot: snapshot,
 			SalvageCheckpoints:     salvageCheckpoints,
+			OnPromote:              onPromote,
 		},
 	); err != nil {
 		return nil, err
@@ -273,8 +408,18 @@ func (o *openerAdaptorImpl) openRWWAL(ctx context.Context, l walimpls.WALImpls, 
 		param.MVCCManager.ApplyRecoveryBarrier(vchannel, param.LastTimeTickMessage.TimeTick())
 	}
 	wal := adaptImplsToRWWAL(roWAL, o.interceptorBuilders, param)
+	wal.readSide = readSide
 	wal.queryViewHandler = resources.queryViewHandler
+
 	wal.viewResourceManager = rs.VChannelManager()
+	if readSide != nil {
+		readSide.stopFollowing()
+		readSide.readQueries.SetWriter(true)
+		wal.queryViewHandler = readSide.readViews
+		wal.replicaViews = newWriterViewControl(roWAL.availableCtx, readSide, roWAL.replicaPublisher, persistedViews, catalog)
+		wal.replicaViews.persistence = roWAL.writerPersistence
+		wal.replicaViews.seed(opt.Channel.Name, persistedViews)
+	}
 	close(liveReady)
 	o.walInstances.Insert(id, wal)
 	resources.Release()
@@ -295,238 +440,98 @@ func determineLastConfirmedMessageID(lastTimeTickMessageID message.MessageID, tx
 	return lastConfirmedMessageID
 }
 
-// handleAlterWAL handles WAL switch operation in two stages:
-// Stage 1 (FLUSHING): Flush all growing segments and wait for the resulting
-// global checkpoint and component snapshots to be published.
-// Stage 2 (ADVANCE_CHECKPOINT): Update vchannel checkpoints and pchannel consume checkpoint
-// Returns an error to trigger WAL re-opening after successful switch
-func (o *openerAdaptorImpl) handleAlterWAL(ctx context.Context, opt *wal.OpenOption,
-	roWAL *roWALAdaptorImpl, rs recovery.RecoveryStorage,
-	resources *walOpenResources, snapshot *recovery.RecoverySnapshot,
-) (wal.WAL, error) {
-	alterWALState := snapshot.PChannelControl.GetAlterWalState()
-	mlog.Info(ctx, "detected alter WAL message in snapshot",
-		mlog.String("channel", opt.Channel.String()),
-		mlog.Stringer("targetWAL", alterWALState.GetTargetWalName()),
-		mlog.String("checkpointMessageID", snapshot.Checkpoint.MessageID.String()),
-		mlog.Uint64("checkpointTimeTick", snapshot.Checkpoint.TimeTick),
-		// The persisted map is request payload, including its keys.
-		mlog.Int("alterWALConfigCount", len(alterWALState.GetConfigs())))
-
-	if snapshot.PChannelControl.GetAlterWalState().GetStage() == streamingpb.AlterWALStage_FLUSHING {
-		flushingErr := o.handleAlterWALFlushingStage(ctx, opt, roWAL, rs, resources, snapshot)
-		if flushingErr != nil {
-			return nil, errors.Wrap(flushingErr, "failed to handle alter WAL flushing stage")
-		}
+// coldReplicaCheckpoint resolves the writer's scanner start. Migration publishes its checkpoint after replay.
+func coldReplicaCheckpoint(ctx context.Context, l walimpls.WALImpls, channel types.PChannelInfo, cp *utility.WALCheckpoint, catalog metastore.StreamingNodeCataLog) (*utility.WALCheckpoint, error) {
+	if cp != nil {
+		return recovery.MigrateReplicaCheckpoint(ctx, channel, cp, catalog)
 	}
-
-	if snapshot.PChannelControl.GetAlterWalState().GetStage() == streamingpb.AlterWALStage_ADVANCE_CHECKPOINT {
-		advanceCheckpointsErr := o.handleAlterWALAdvanceCheckpointsStage(ctx, opt, snapshot)
-		if advanceCheckpointsErr != nil {
-			return nil, errors.Wrap(advanceCheckpointsErr, "failed to handle alter WAL advance checkpoints stage")
-		}
-	}
-
-	targetWALName := alterWALState.GetTargetWalName()
-	return nil, status.NewInner("WAL switch success: %s switch to %s finish, re-opening required", opt.Channel.Name, targetWALName)
-}
-
-func (o *openerAdaptorImpl) handleAlterWALFlushingStage(ctx context.Context, opt *wal.OpenOption, roWAL *roWALAdaptorImpl,
-	rs recovery.RecoveryStorage,
-	resources *walOpenResources, snapshot *recovery.RecoverySnapshot,
-) error {
-	// Wait until all effects through the target have been published. A published
-	// checkpoint proves both object durability and catalog visibility of every
-	// component snapshot required by that point.
-	alterWALState := snapshot.PChannelControl.GetAlterWalState()
-	targetTimeTick := alterWALState.GetTimeTick()
-	targetWALName := alterWALState.GetTargetWalName()
-	mlog.Info(ctx, "waiting for flush completion before WAL switch",
-		mlog.String("channel", opt.Channel.Name),
-		mlog.Uint64("targetTimeTick", targetTimeTick))
-
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
-
-	// There is deliberately no internal wall-clock deadline on this wait. It
-	// ends when the target checkpoint is reached, the recovered WAL becomes
-	// unavailable, or the caller's Open context is canceled. The caller owns
-	// the overall assignment/open deadline, while a backlog that is still
-	// draining must be allowed to keep making progress within that lifetime.
-	//
-	// Periodically check flush progress until target time tick is reached
-	var checkpoint *utility.WALCheckpoint
-	for checkpoint == nil || checkpoint.TimeTick < targetTimeTick {
-		select {
-		case <-ticker.C:
-			checkpoint = rs.GetCheckpoint(ctx)
-			if checkpoint == nil {
-				mlog.Info(ctx, "waiting for recovery checkpoint publication")
-				continue
-			}
-			if checkpoint.TimeTick >= targetTimeTick {
-				mlog.Info(ctx, "recovery checkpoint published, ready for WAL switch",
-					mlog.String("channel", opt.Channel.Name),
-					mlog.Uint64("checkpointTimeTick", checkpoint.TimeTick),
-					mlog.Uint64("targetTimeTick", targetTimeTick),
-					mlog.Stringer("targetWAL", targetWALName))
-				break
-			}
-			remaining := targetTimeTick - checkpoint.TimeTick
-			mlog.Info(ctx, "recovery checkpoint publication in progress",
-				mlog.String("channel", opt.Channel.Name),
-				mlog.Uint64("currentTS", checkpoint.TimeTick),
-				mlog.Uint64("targetTS", targetTimeTick),
-				mlog.Uint64("remainingTS", remaining))
-		case <-roWAL.Unavailable():
-			return status.NewInner("wal became unavailable while waiting for flush completion during WAL switch")
-		case <-ctx.Done():
-			mlog.Warn(ctx, "context canceled while waiting for flush completion", mlog.String("channel", opt.Channel.Name), mlog.Err(ctx.Err()))
-			return errors.Wrap(ctx.Err(), "context canceled during WAL switch flush waiting")
-		}
-	}
-
-	// Publication is complete. Closing only stops the scanner and background
-	// workers; it does not participate in the persistence protocol.
-	mlog.Info(ctx, "closing recovery storage after checkpoint publication")
-	resources.Close()
-	checkpoint = rs.GetCheckpoint(ctx)
-	if checkpoint == nil || checkpoint.TimeTick < targetTimeTick {
-		return merr.WrapErrServiceInternalMsg(
-			"published recovery checkpoint regressed while closing channel %s: target %d",
-			opt.Channel.Name,
-			targetTimeTick,
-		)
-	}
-
-	// Update checkpoint stage to ADVANCE_CHECKPOINT and persist to catalog.
-	// The control state advances atomically with the checkpoint, so the
-	// published checkpoint is the source of truth for the flushing stage.
-	snapshot.Checkpoint = checkpoint.Clone()
-	if snapshot.Checkpoint.AlterWalState.GetStage() != streamingpb.AlterWALStage_FLUSHING {
-		return merr.WrapErrDataIntegrityMsg(
-			"published pchannel recovery control is not in flushing stage for channel %s",
-			opt.Channel.Name,
-		)
-	}
-	snapshot.Checkpoint.AlterWalState.Stage = streamingpb.AlterWALStage_ADVANCE_CHECKPOINT
-	// Keep the in-memory snapshot control in sync with the published
-	// checkpoint: handleAlterWAL's advance-stage gate and the advance stage
-	// itself read snapshot.PChannelControl, so it must expose
-	// ADVANCE_CHECKPOINT for both stages to run in the same open call.
-	snapshot.PChannelControl.AlterWalState.Stage = streamingpb.AlterWALStage_ADVANCE_CHECKPOINT
-	catalog := resource.Resource().StreamingNodeCatalog()
-	if err := catalog.SaveRecoverySnapshot(ctx, opt.Channel.Name, &metastore.WALRecoverySnapshot{
-		ConsumeCheckpoint: snapshot.Checkpoint.IntoProto(),
-	}); err != nil {
-		mlog.Warn(ctx, "failed to persist checkpoint after flushing stage", mlog.String("channel", opt.Channel.Name), mlog.Err(err))
-		return errors.Wrap(err, "failed to persist checkpoint after flushing stage")
-	}
-
-	mlog.Info(ctx, "checkpoint stage updated to ADVANCE_CHECKPOINT",
-		mlog.String("channel", opt.Channel.Name),
-		mlog.String("checkpoint", snapshot.Checkpoint.MessageID.String()),
-		mlog.Uint64("checkpointTS", snapshot.Checkpoint.TimeTick))
-	return nil
-}
-
-func (o *openerAdaptorImpl) handleAlterWALAdvanceCheckpointsStage(ctx context.Context, opt *wal.OpenOption, snapshot *recovery.RecoverySnapshot) error {
-	// Update all vchannel checkpoints to new WAL initial position, then update pchannel checkpoint
-	catalog := resource.Resource().StreamingNodeCatalog()
-	vchannels, err := catalog.ListVChannel(ctx, opt.Channel.Name)
+	barrier, err := sendFirstTimeTick(ctx, l, nil)
 	if err != nil {
-		return errors.Wrap(err, "failed to list vchannels")
+		return nil, err
 	}
+	return publishInitialCheckpoint(ctx, catalog, channel, barrier)
+}
 
-	// Build new WAL initial position
-	newWALInitialTimeTick := snapshot.Checkpoint.TimeTick
-	newWALInitialMsgID, newWALName := msgadaptor.MustGetEarliestMessageIDFromMQType(snapshot.PChannelControl.GetAlterWalState().GetTargetWalName())
-
-	if len(vchannels) > 0 {
-		// Get MixCoordClient to update vchannel checkpoints
-		mixCoordClient, err := resource.Resource().MixCoordClient().GetWithContext(ctx)
-		if err != nil {
-			return errors.Wrap(err, "failed to get mix coord client")
-		}
-
-		// Build checkpoint positions for all vchannels
-		channelCheckpoints := make([]*msgpb.MsgPosition, 0, len(vchannels))
-		for _, vchannel := range vchannels {
-			msgIDBytes := newWALInitialMsgID.Serialize()
-			vChannelName := vchannel.Vchannel
-			pos := &msgpb.MsgPosition{
-				ChannelName: vChannelName,
-				MsgID:       msgIDBytes,
-				Timestamp:   newWALInitialTimeTick,
-				WALName:     newWALName,
-			}
-			channelCheckpoints = append(channelCheckpoints, pos)
-		}
-
-		// Batch update all vchannel checkpoints to DataCoord
-		req := &datapb.UpdateChannelCheckpointRequest{
-			Base: commonpbutil.NewMsgBase(
-				commonpbutil.WithSourceID(paramtable.GetNodeID()),
-			),
-			ChannelCheckpoints: channelCheckpoints,
-		}
-
-		resp, err := mixCoordClient.UpdateChannelCheckpoint(ctx, req)
-		if err = merr.CheckRPCCall(resp, err); err != nil {
-			mlog.Warn(ctx, "failed to update vchannel checkpoints",
-				mlog.String("channel", opt.Channel.Name),
-				mlog.Int("vchannelCount", len(channelCheckpoints)),
-				mlog.Err(err))
-			return errors.Wrap(err, "failed to update vchannel checkpoints")
-		}
-
-		mlog.Info(ctx, "vchannel checkpoints updated to new WAL initial position",
-			mlog.String("channel", opt.Channel.Name),
-			mlog.Int("vchannelCount", len(channelCheckpoints)),
-			mlog.Uint64("newWALInitialTS", newWALInitialTimeTick))
-
-		// Verify checkpoint updates
-		for _, vchannel := range vchannels {
-			resp2, err2 := mixCoordClient.GetChannelRecoveryInfo(ctx, &datapb.GetChannelRecoveryInfoRequest{Vchannel: vchannel.Vchannel})
-			if err2 != nil {
-				mlog.Warn(ctx, "failed to verify vchannel checkpoint update", mlog.String("vchannel", vchannel.Vchannel), mlog.Err(err2))
-				return errors.Wrap(err2, "failed to verify vchannel checkpoint update")
-			}
-			mlog.Info(ctx, "verified vchannel checkpoint update",
-				mlog.String("vchannel", vchannel.Vchannel),
-				mlog.Binary("seekPositionMsgID", resp2.Info.SeekPosition.MsgID))
-		}
-	} else {
-		mlog.Info(ctx, "no vchannels found, skipping vchannel checkpoint update", mlog.String("channel", opt.Channel.Name))
-	}
-
-	// Update pchannel checkpoint: reset alterWALState and set position to new WAL initial position
-	finalCheckpoint := snapshot.Checkpoint.Clone()
-	finalCheckpoint.MessageID = msgadaptor.MustGetMessageIDFromMQWrapperID(newWALInitialMsgID)
-	finalControl := proto.Clone(snapshot.PChannelControl).(*streamingpb.PChannelRecoveryControlMeta)
-	finalControl.AlterWalState = nil
-	// Freeze the final control state into the checkpoint: it advances
-	// atomically with the checkpoint, so there is no separate control write.
-	finalCheckpoint.ApplyControl(finalControl)
-
-	// Persist final checkpoint to catalog
-	if err := catalog.SaveRecoverySnapshot(ctx, opt.Channel.Name, &metastore.WALRecoverySnapshot{
-		ConsumeCheckpoint: finalCheckpoint.IntoProto(),
+func publishInitialCheckpoint(ctx context.Context, catalog metastore.StreamingNodeCataLog, channel types.PChannelInfo, barrier message.ImmutableMessage) (*utility.WALCheckpoint, error) {
+	cp := recovery.InitialCheckpointFromBarrier(barrier)
+	cp.Term = channel.Term
+	if err := catalog.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{
+		ConsumeCheckpoint: cp.IntoProto(), CreateOnly: true,
 	}); err != nil {
-		mlog.Warn(ctx, "failed to persist checkpoint after advance checkpoint stage", mlog.String("channel", opt.Channel.Name), mlog.Err(err))
-		return errors.Wrap(err, "failed to persist checkpoint after advance checkpoint stage")
+		return nil, err
 	}
+	return cp, nil
+}
 
-	// Register default WAL name for delegator to track seek position changes
-	message.RegisterDefaultWALName(finalCheckpoint.MessageID.WALName())
+func (o *openerAdaptorImpl) replicaReadBackend(l walimpls.WALImpls) walimpls.WALImpls {
+	if l.WALName() == message.WALNameTest {
+		return l
+	}
+	return autowalimpls.New(l, o.backendOpener(l.Channel()))
+}
 
-	mlog.Info(ctx, "pchannel checkpoint updated to new WAL initial position",
-		mlog.String("channel", opt.Channel.Name),
-		mlog.String("newCheckpoint", finalCheckpoint.MessageID.String()),
-		mlog.String("newWAL", finalCheckpoint.MessageID.WALName().String()),
-		mlog.Uint64("newCheckpointTS", finalCheckpoint.TimeTick))
+// openReadReplica uses the same durable checkpoint to select the backend and start the scanner.
+func (o *openerAdaptorImpl) openReadReplica(ctx context.Context, channel types.PChannelInfo) (wal.WAL, error) {
+	stored, err := resource.Resource().StreamingNodeCatalog().GetConsumeCheckpoint(ctx, channel.Name)
+	if err != nil {
+		return nil, err
+	}
+	// The previous writer may have crashed before creating the physical log.
+	if stored == nil || stored.RecoveryMagic == utility.RecoveryMagicStreamingInitialized {
+		return nil, errors.Mark(merr.WrapErrServiceUnavailable("waiting for writer to publish the replica recovery checkpoint"), wal.ErrReplicaCheckpointNotReady)
+	}
+	if stored.RecoveryMagic != utility.RecoveryMagicRecoveryStorageV2 {
+		return nil, merr.WrapErrDataIntegrityMsg("unsupported recovery checkpoint magic %d", stored.RecoveryMagic)
+	}
+	cp := utility.NewWALCheckpointFromProto(stored)
+	l, err := o.backendOpener(channel)(ctx, cp.MessageID.WALName(), types.AccessModeRO)
+	if err != nil {
+		return nil, err
+	}
+	r, err := o.startReadReplica(ctx, o.replicaReadBackend(l), cp, true)
+	if err != nil {
+		return nil, err
+	}
+	r.startFollowing()
+	return r, nil
+}
 
-	return nil
+func (o *openerAdaptorImpl) startReadReplica(ctx context.Context, l walimpls.WALImpls, cp *utility.WALCheckpoint, recoverViews bool) (*roWALAdaptorImpl, error) {
+	id := o.idAllocator.Allocate()
+	r := adaptImplsToROWAL(l, func() { o.walInstances.Remove(id) })
+	r.replicaOpener = o
+	r.replicaBuffer = replica.NewBuffer(cp.TimeTick)
+	r.readQueries = vchannel.NewReplicaQueries(r.availableCtx, l.Channel().Name, r.replicaBuffer, cp.TimeTick)
+	if recoverViews {
+		persisted, err := resource.Resource().StreamingNodeCatalog().ListQueryViews(ctx, l.Channel().Name)
+		if err != nil {
+			r.Close()
+			return nil, err
+		}
+		r.recoverReplicaViews(persisted)
+	}
+	r.replicaReaderDone = make(chan struct{})
+	r.replicaScanner = newScannerAdaptor(fmt.Sprintf("replica-%d", l.Channel().WALReplicaID), l,
+		wal.ReadOption{DeliverPolicy: options.DeliverPolicyStartFrom(cp.MessageID), IgnorePauseConsumption: true}, r.scanMetrics.NewScannerMetrics(), nil, scannerConfig{replicaBuffer: r.replicaBuffer, replicaObserve: r.readQueries.Observe})
+	go func() {
+		defer close(r.replicaReaderDone)
+		for range r.replicaScanner.Chan() {
+		}
+		r.replicaBuffer.Close()
+		if err := r.replicaScanner.Error(); err != nil && r.availableCtx.Err() == nil {
+			r.markUnavailable(err)
+		}
+	}()
+	o.walInstances.Insert(id, r)
+	return r, nil
+}
+
+// The WAL catalog owns committed Up records. The writer's first complete
+// snapshot reconciles pending targets and retires locally recovered views.
+func (r *roWALAdaptorImpl) recoverReplicaViews(persisted []*viewpb.QueryViewOfShard) {
+	channel := r.Channel().Name
+	r.readViews = snview.RecoverPChannelSNQueryViewHandler(r.availableCtx, channel, nil, r.readQueries, persisted)
+	r.follower = newFollower(channel, r.readViews, persisted)
 }
 
 // openROWAL opens a read only wal instance for the channel.
@@ -563,4 +568,41 @@ func (o *openerAdaptorImpl) Close() {
 	o.openerCache = nil
 
 	o.Logger().Info(context.TODO(), "wal opener closed")
+}
+
+// Promote installs a writer beside the long-lived read side. The source
+// persistence fence is already in effect when seal is supplied by the caller.
+func (r *roWALAdaptorImpl) Promote(ctx context.Context, target types.PChannelInfo, activate func(context.Context) error) (wal.WAL, error) {
+	cursor, floor, err := r.replicaBuffer.Pin(true)
+	if err != nil {
+		return nil, err
+	}
+	var writer wal.WAL
+	defer func() {
+		if writer == nil {
+			cursor.Close()
+		}
+	}()
+	snapshot, err := recovery.PrepareWriterSnapshot(ctx, target, cursor, floor, r.readQueries)
+	if err != nil {
+		return nil, err
+	}
+	defer snapshot.Close()
+	if err := activate(ctx); err != nil {
+		return nil, err
+	}
+	name := message.MustUnmarshalMessageID(snapshot.Checkpoint.MessageId).WALName()
+	if _, start := r.replicaBuffer.WriterPosition(); start != nil {
+		name = start.WALName()
+	}
+	impl, err := r.replicaOpener.getOrCreateOpenerImpl(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	backend, err := impl.Open(ctx, &walimpls.OpenOption{Channel: target})
+	if err != nil {
+		return nil, err
+	}
+	writer, err = r.replicaOpener.openWriter(ctx, backend, &wal.OpenOption{Channel: target}, r, cursor, snapshot)
+	return writer, err
 }

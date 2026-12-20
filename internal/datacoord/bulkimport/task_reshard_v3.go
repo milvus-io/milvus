@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/json"
 	importcommon "github.com/milvus-io/milvus/internal/util/importutilv2/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -110,13 +111,20 @@ func (t *reshardTask) GetTaskState() taskcommon.State {
 }
 func (t *reshardTask) GetTaskNodeID() int64 { return t.GetNodeID() }
 func (t *reshardTask) GetTaskSlot() int64 {
-	if job := t.importMeta.GetJob(context.TODO(), t.GetJobID()); job != nil {
-		return reshardSlot(job, getImportV3Config())
-	}
-	return 1
+	p := t.task.Load()
+	return taskresource.MemorySlots(taskresource.Reshard(p.GetDecodedBytes(), p.GetSegmentTargetBytes()).Memory)
 }
 
 func (t *reshardTask) GetTaskVersion() int64 { return t.task.Load().GetRunId() }
+
+func (t *reshardTask) GetTaskResource() taskcommon.Resource {
+	job := t.importMeta.GetJob(context.TODO(), t.GetJobID())
+	if job == nil {
+		return taskresource.Default()
+	}
+	p := t.task.Load()
+	return taskresource.Reshard(p.GetDecodedBytes(), p.GetSegmentTargetBytes())
+}
 
 func (t *reshardTask) SetTaskTime(tt taskcommon.TimeType, tm time.Time) { t.times.SetTaskTime(tt, tm) }
 
@@ -164,7 +172,7 @@ func importV3PreReshardState(state internalpb.ImportJobState) bool {
 	return false
 }
 
-func (t *reshardTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster) {
+func (t *reshardTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
 	p := t.task.Load()
 	if p.GetRunId() == 0 {
 		t.Fail("reshard task has no run")
@@ -197,13 +205,17 @@ func (t *reshardTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster) 
 		return
 	}
 	req := &datapb.ReshardTaskRequest{
-		JobId: p.GetJobId(), TaskId: p.GetTaskId(), RunId: p.GetRunId(),
-		Slot: reshardSlot(job, cfg), StorageConfig: meta.CreateStorageConfig(),
-		PluginContext: meta.GetReadPluginContext(job.GetOptions()),
-		Plan:          plan,
+		ReadBasisBytes: taskresource.BoundedSegmentBasis(p.GetDecodedBytes(), p.GetSegmentTargetBytes()),
+		JobId:          p.GetJobId(), TaskId: p.GetTaskId(), RunId: p.GetRunId(),
+		Slot: t.GetTaskSlot(), StorageConfig: meta.CreateStorageConfig(),
+		Plan: plan,
 	}
 	if err := meta.WrapPluginContext(t.GetCollectionID(), job.GetSchema().GetProperties(), req); err != nil {
 		mlog.Warn(context.TODO(), "failed to prepare reshard task plugin context", WrapTaskLog(t, mlog.Err(err))...)
+		if merr.IsRetryableErr(err) || merr.IsCanceledOrTimeout(err) {
+			return
+		}
+		t.Fail(err.Error())
 		return
 	}
 	// PrepareRun: persist the intended run/node before the uncertain Create RPC.
@@ -214,7 +226,7 @@ func (t *reshardTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster) 
 		mlog.Warn(context.TODO(), "persist reshard task running state failed", WrapTaskLog(t, mlog.Err(err))...)
 		return
 	}
-	err = cluster.CreateReshard(nodeID, req, t.GetCollectionID())
+	err = cluster.CreateReshard(nodeID, req, t.GetCollectionID(), resource)
 	if err != nil {
 		mlog.Warn(context.TODO(), "create reshard task failed", WrapTaskLog(t, mlog.Err(err))...)
 		// Raw transport errors are not terminal and retry; a deterministic

@@ -19,8 +19,6 @@ package querynodev2
 import (
 	"context"
 	"fmt"
-	"os"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,24 +27,24 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	clientv3 "go.etcd.io/etcd/client/v3"
-	"gopkg.in/yaml.v3"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/json"
-	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/mocks/util/searchutil/mock_optimizers"
-	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/analyzer"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	"github.com/milvus-io/milvus/internal/util/initcore"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/pkg/v3/config"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -171,14 +169,18 @@ func (suite *QueryNodeSuite) TestInit_QueryHook() {
 	suite.node.queryHook = mockHook
 	suite.node.handleQueryHookEvent()
 
-	configPath := "../../configs/milvus.yaml"
-	origConfig, err := os.ReadFile(configPath)
-	suite.Require().NoError(err)
+	// Drive the create, update and delete cases through Save and Remove. Their
+	// runtime config events reach the same hook callbacks synchronously,
+	// without rewriting configs/milvus.yaml (which other test packages read) or
+	// relying on the background file refresh, which test builds do not run.
+	pt := paramtable.Get()
+	tuningKey := pt.AutoIndexConfig.AutoIndexTuningConfig.KeyPrefix + "1238"
+	searchKey := pt.AutoIndexConfig.AutoIndexSearchConfig.Key
 	suite.T().Cleanup(func() {
-		os.WriteFile(configPath, origConfig, 0o600) //nolint:gosec // configPath is a hardcoded test path
+		pt.Reset(tuningKey)
+		pt.Reset(searchKey)
 	})
 
-	yamlWriter := newYamlConfigWriter(configPath)
 	var x1, x2, x3 int32
 	suite.Equal(atomic.LoadInt32(&x1), int32(0))
 	suite.Equal(atomic.LoadInt32(&x2), int32(0))
@@ -189,73 +191,44 @@ func (suite *QueryNodeSuite) TestInit_QueryHook() {
 	}).Return(nil)
 
 	// create tuning conf
-	yamlWriter.set("autoIndex.params.tuning.1238", "xxxx")
-	yamlWriter.writeConfig()
+	pt.Save(tuningKey, "xxxx")
 	suite.Eventually(func() bool {
 		return atomic.LoadInt32(&x1) == int32(6)
-	}, 20*time.Second, time.Second)
+	}, 20*time.Second, 10*time.Millisecond)
 
 	mockHook.EXPECT().Init(mock.Anything).Run(func(params string) {
 		atomic.StoreInt32(&x2, 5)
 	}).Return(nil)
-	yamlWriter.set("autoIndex.params.search", "aaaa")
-	yamlWriter.writeConfig()
+	pt.Save(searchKey, "aaaa")
 	suite.Eventually(func() bool {
 		return atomic.LoadInt32(&x2) == int32(5)
-	}, 20*time.Second, time.Second)
-	yamlWriter.set("autoIndex.params.search", "")
-	yamlWriter.writeConfig()
+	}, 20*time.Second, 10*time.Millisecond)
+	pt.Save(searchKey, "")
 
 	atomic.StoreInt32(&x1, 0)
 	suite.Equal(atomic.LoadInt32(&x1), int32(0))
 	// update tuning conf
-	yamlWriter.set("autoIndex.params.tuning.1238", "yyyy")
-	yamlWriter.writeConfig()
+	pt.Save(tuningKey, "yyyy")
 	suite.Eventually(func() bool {
 		return atomic.LoadInt32(&x1) == int32(6)
-	}, 20*time.Second, time.Second)
+	}, 20*time.Second, 10*time.Millisecond)
 
 	mockHook.EXPECT().DeleteTuningConfig(mock.Anything).Run(func(params string) {
 		atomic.StoreInt32(&x3, 7)
 	}).Return(nil)
 
 	// delete tuning conf
-	yamlWriter.set("autoIndex.params.tuning", "")
-	yamlWriter.writeConfig()
+	pt.Remove(tuningKey)
 	suite.Eventually(func() bool {
 		return atomic.LoadInt32(&x3) == int32(7)
-	}, 20*time.Second, time.Second)
+	}, 20*time.Second, 10*time.Millisecond)
 }
 
 func (suite *QueryNodeSuite) TestStop() {
 	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.GracefulStopTimeout.Key, "2")
 
-	suite.node.manager = segments.NewManager()
-
-	schema := mock_segcore.GenTestCollectionSchema("test_stop", schemapb.DataType_Int64, true)
-	collection, err := segments.NewCollection(1, schema, nil, &querypb.LoadMetaInfo{
-		LoadType: querypb.LoadType_LoadCollection,
-	})
-	suite.Require().NoError(err)
-	segment, err := segments.NewSegment(
-		context.Background(),
-		collection,
-		suite.node.manager.Segment,
-		segments.SegmentTypeSealed,
-		1,
-		&querypb.SegmentLoadInfo{
-			SegmentID:     100,
-			PartitionID:   10,
-			CollectionID:  1,
-			Level:         datapb.SegmentLevel_Legacy,
-			InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", 1),
-		},
-	)
-	suite.NoError(err)
-	suite.node.manager.Segment.Put(context.Background(), segments.SegmentTypeSealed, segment)
-	err = suite.node.Stop()
-	suite.NoError(err)
-	suite.True(suite.node.manager.Segment.Empty())
+	suite.NoError(suite.node.Stop())
+	suite.Equal(commonpb.StateCode_Abnormal, suite.node.lifetime.GetState())
 }
 
 func (suite *QueryNodeSuite) TestHasOtherActiveQueryNode() {
@@ -275,38 +248,36 @@ func (suite *QueryNodeSuite) TestHasOtherActiveQueryNode() {
 	}
 
 	// No other node registered — should return false.
-	hasOther, err := node.hasOtherActiveQueryNode()
+	hasOther, err := node.hasOtherActiveQueryNode(node.ctx)
 	suite.NoError(err)
 	suite.False(hasOther)
 
 	// Another active node exists — should return true.
 	suite.putQueryNodeSession(metaRoot, 99999, false, nil)
-	hasOther, err = node.hasOtherActiveQueryNode()
+	hasOther, err = node.hasOtherActiveQueryNode(node.ctx)
 	suite.NoError(err)
 	suite.True(hasOther)
 
 	// Only stopping node exists — should return false.
 	suite.putQueryNodeSession(metaRoot, 99999, true, nil)
-	hasOther, err = node.hasOtherActiveQueryNode()
+	hasOther, err = node.hasOtherActiveQueryNode(node.ctx)
 	suite.NoError(err)
 	suite.False(hasOther)
 
 	// An active query node embedded in a streaming node means the cluster is still serving.
 	suite.putQueryNodeSession(metaRoot, 99998, false, map[string]string{sessionutil.LabelStreamingNodeEmbeddedQueryNode: "1"})
-	hasOther, err = node.hasOtherActiveQueryNode()
+	hasOther, err = node.hasOtherActiveQueryNode(node.ctx)
 	suite.NoError(err)
 	suite.True(hasOther)
 
 	// Context cancellation is an unknown answer, not "no active node".
 	canceledCtx, cancel := context.WithCancel(node.ctx)
 	cancel()
-	node.ctx = canceledCtx
-	hasOther, err = node.hasOtherActiveQueryNode()
+	hasOther, err = node.hasOtherActiveQueryNode(canceledCtx)
 	suite.Error(err)
 	suite.False(hasOther)
 
 	// A lookup error is returned at once; the migrate loop retries on its next tick.
-	node.ctx = context.Background()
 	attempts := 0
 	patch := mockey.Mock((*sessionutil.Session).GetSessions).To(func(_ *sessionutil.Session, _ context.Context, _ string) (map[string]*sessionutil.Session, int64, error) {
 		attempts++
@@ -314,7 +285,7 @@ func (suite *QueryNodeSuite) TestHasOtherActiveQueryNode() {
 	}).Build()
 	defer patch.UnPatch()
 
-	hasOther, err = node.hasOtherActiveQueryNode()
+	hasOther, err = node.hasOtherActiveQueryNode(node.ctx)
 	suite.Error(err)
 	suite.False(hasOther)
 	suite.Equal(1, attempts)
@@ -335,9 +306,7 @@ func (suite *QueryNodeSuite) putQueryNodeSession(metaRoot string, serverID int64
 	suite.Require().NoError(err)
 }
 
-// prepareMigratingNode registers suite.node under metaRoot and loads a sealed
-// segment, so Stop enters the migrate data loop and checks for other active
-// query nodes right away. The caller deletes metaRoot from etcd.
+// prepareMigratingNode registers a node whose QueryView migration lasts until cancellation.
 func (suite *QueryNodeSuite) prepareMigratingNode(metaRoot string, gracefulStopTimeout string) {
 	params := paramtable.Get()
 	params.Save(params.QueryNodeCfg.GracefulStopTimeout.Key, gracefulStopTimeout)
@@ -356,35 +325,15 @@ func (suite *QueryNodeSuite) prepareMigratingNode(metaRoot string, gracefulStopT
 	sess.Register()
 	suite.node.session = sess
 	suite.node.serverID = sess.ServerID
-	suite.node.manager = segments.NewManager()
-
-	// Ensure segcore is initialized (needed by NewSegment).
-	initcore.InitLocalChunkManager(suite.T().TempDir())
-	err := initcore.InitMmapManager(paramtable.Get(), 1)
-	suite.Require().NoError(err)
-
-	// Put a sealed segment so the migrate data loop has something to wait for.
-	schema := mock_segcore.GenTestCollectionSchema("test_migrate_stop", schemapb.DataType_Int64, true)
-	collection, err := segments.NewCollection(1, schema, nil, &querypb.LoadMetaInfo{
-		LoadType: querypb.LoadType_LoadCollection,
-	})
-	suite.Require().NoError(err)
-	segment, err := segments.NewSegment(
-		context.Background(),
-		collection,
-		suite.node.manager.Segment,
-		segments.SegmentTypeSealed,
-		1,
-		&querypb.SegmentLoadInfo{
-			SegmentID:     200,
-			PartitionID:   20,
-			CollectionID:  1,
-			Level:         datapb.SegmentLevel_Legacy,
-			InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", 1),
-		},
-	)
-	suite.Require().NoError(err)
-	suite.node.manager.Segment.Put(context.Background(), segments.SegmentTypeSealed, segment)
+	scheduler := sqscheduler.NewSQScheduler(1, metrics.QueryNodeSQScheduler)
+	suite.node.SetQueryViewServices(qnview.NewQNQueryViewHandler(nil), scheduler)
+	patch := mockey.Mock((*qnview.QNQueryViewHandler).Close).To(func(_ *qnview.QNQueryViewHandler, ctx context.Context) error {
+		if ctx.Done() != nil {
+			<-ctx.Done()
+		}
+		return ctx.Err()
+	}).Build()
+	suite.T().Cleanup(func() { patch.UnPatch() })
 }
 
 func (suite *QueryNodeSuite) TestStopWithoutOtherActiveQueryNode() {
@@ -480,9 +429,22 @@ func TestResizeThreadPools(t *testing.T) {
 func TestRegisterSegcoreConfigWatcher(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()
-	node := &QueryNode{}
+	node := &QueryNode{ctx: t.Context()}
 
+	var workers, bufferSize int
+	updateDiskWriter := mockey.Mock(initcore.InitDiskFileWriterConfig).To(func(_ context.Context, params *paramtable.ComponentParam) error {
+		workers = params.QueryNodeCfg.LocalFileIOWorkers()
+		bufferSize = params.QueryNodeCfg.DiskWriteBufferSizeKb.GetAsInt()
+		return nil
+	}).Build()
+	defer updateDiskWriter.UnPatch()
+	const legacyKey = "common.diskWriteBufferSizeKb"
+	key := pt.QueryNodeCfg.LocalFileIOThreadPoolSizeRatio.Key
+	defer pt.Reset(legacyKey)
+	defer pt.Reset(key)
+	assert.NoError(t, pt.Save(key, "0.5"))
 	assert.NotPanics(t, func() { node.RegisterSegcoreConfigWatcher() })
+	assert.Equal(t, pt.QueryNodeCfg.LocalFileIOWorkers(), workers)
 
 	// verify watchers are triggered by saving config values
 	assert.NotPanics(t, func() {
@@ -504,60 +466,59 @@ func TestRegisterSegcoreConfigWatcher(t *testing.T) {
 		pt.Save(pt.CommonCfg.ArrowReaderRangeSizeLimitBytes.Key, "1048576")
 	})
 	assert.NotPanics(t, func() {
-		pt.Save(pt.CommonCfg.LoadTransientBudgetBytes.Key, "67108864")
+		pt.Save(pt.QueryNodeCfg.LoadTransientBudgetBytes.Key, "67108864")
 	})
-	pt.Reset(pt.CommonCfg.LoadTransientBudgetBytes.Key)
+	pt.Reset(pt.QueryNodeCfg.LoadTransientBudgetBytes.Key)
+
+	assert.NoError(t, pt.Save(legacyKey, "128"))
+	assert.Equal(t, 128, bufferSize)
+	assert.Positive(t, workers)
+	assert.NoError(t, pt.Save(key, "0"))
+	assert.Zero(t, workers)
+	assert.NoError(t, pt.Save(key, "0.5"))
+	assert.Equal(t, pt.QueryNodeCfg.LocalFileIOWorkers(), workers)
+	assert.Positive(t, workers)
+
+	var cellTarget int64
+	updateCellTarget := mockey.Mock(initcore.UpdateLoadFieldDataCellTargetSizeBytes).To(func(bytes int64) {
+		cellTarget = bytes
+	}).Build()
+	defer updateCellTarget.UnPatch()
+	defer pt.Reset(pt.QueryNodeCfg.LoadFieldDataCellTargetSizeBytes.Key)
+	assert.NoError(t, pt.Save(pt.QueryNodeCfg.LoadFieldDataCellTargetSizeBytes.Key, "8388608"))
+	assert.EqualValues(t, 8388608, cellTarget)
 }
 
 func TestQueryNode(t *testing.T) {
 	suite.Run(t, new(QueryNodeSuite))
 }
 
-// yamlConfigWriter is a minimal viper replacement for test config manipulation.
-type yamlConfigWriter struct {
-	path string
-	data map[string]interface{}
-}
-
-func newYamlConfigWriter(path string) *yamlConfigWriter {
-	w := &yamlConfigWriter{path: path}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		panic(err)
-	}
-	w.data = make(map[string]interface{})
-	if err := yaml.Unmarshal(raw, &w.data); err != nil {
-		panic(err)
-	}
-	return w
-}
-
-func (w *yamlConfigWriter) set(key string, value interface{}) {
-	parts := strings.Split(key, ".")
-	m := w.data
-	for _, p := range parts[:len(parts)-1] {
-		child, ok := m[p]
-		if !ok {
-			child = make(map[string]interface{})
-			m[p] = child
-		}
-		if cm, ok := child.(map[string]interface{}); ok {
-			m = cm
-		} else {
-			nm := make(map[string]interface{})
-			m[p] = nm
-			m = nm
-		}
-	}
-	m[parts[len(parts)-1]] = value
-}
-
-func (w *yamlConfigWriter) writeConfig() {
-	out, err := yaml.Marshal(w.data)
-	if err != nil {
-		panic(err)
-	}
-	if err := os.WriteFile(w.path, out, 0o600); err != nil {
-		panic(err)
+func TestInitPropagatesStartupFailures(t *testing.T) {
+	paramtable.Init()
+	autoIndex := &paramtable.Get().AutoIndexConfig.Enable
+	old := autoIndex.SwapTempValue("true")
+	defer autoIndex.SwapTempValue(old)
+	cause := errors.New("query node startup failed")
+	for _, failure := range []string{"session", "query hook", "analyzer", "disk size"} {
+		t.Run(failure, func(t *testing.T) {
+			node := NewQueryNode(t.Context(), dependency.NewDefaultFactory(true))
+			defer node.cancel()
+			var sessionErr, hookErr, analyzerErr error
+			switch failure {
+			case "session":
+				sessionErr = cause
+			case "query hook":
+				hookErr = cause
+			case "analyzer":
+				analyzerErr = cause
+			case "disk size":
+				defer mockey.Mock(segcore.GetLocalUsedSize).Return(int64(0), cause).Build().UnPatch()
+			}
+			defer mockey.Mock((*QueryNode).initSession).Return(sessionErr).Build().UnPatch()
+			defer mockey.Mock((*QueryNode).initHook).Return(hookErr).Build().UnPatch()
+			defer mockey.Mock(analyzer.InitOptions).Return(analyzerErr).Build().UnPatch()
+			require.ErrorIs(t, node.Init(), cause)
+			require.NotEqual(t, commonpb.StateCode_Healthy, node.lifetime.GetState())
+		})
 	}
 }

@@ -57,7 +57,7 @@
 #include "segcore/SegmentInterface.h"
 #include "segcore/SegcoreConfig.h"
 #include "segcore/Types.h"
-#include "segcore/storagev1translator/SealedIndexTranslator.h"
+#include "segcore/indexing/SealedIndexLoader.h"
 #include "storage/ChunkManager.h"
 #include "storage/DataCodec.h"
 #include "storage/FileManager.h"
@@ -275,6 +275,45 @@ ParsePksFromIDs(std::vector<PkType>& pks,
                       fmt::format("unsupported PK {}", data_type));
         }
     }
+}
+
+std::optional<PkType>
+LookupSegmentPk(const SegmentInternalInterface& segment,
+                FieldId pk_field_id,
+                int64_t offset,
+                milvus::OpContext* op_context,
+                SearchResult& search_result) {
+    if (offset < 0) {
+        return std::nullopt;
+    }
+    CheckCancellation(op_context,
+                      segment.get_segment_id(),
+                      pk_field_id.get(),
+                      "SearchIteratorV2TiePk");
+    milvus::OpContext local_ctx;
+    local_ctx.runtime_load_priority = milvus::proto::common::LoadPriority::HIGH;
+    if (op_context != nullptr) {
+        local_ctx.cancellation_token = op_context->cancellation_token;
+        local_ctx.runtime_load_priority =
+            op_context->runtime_load_priority.value_or(
+                milvus::proto::common::LoadPriority::HIGH);
+    }
+    auto field_data =
+        segment.bulk_subscript(&local_ctx, pk_field_id, &offset, 1);
+    const auto cold_bytes = local_ctx.storage_usage.scanned_cold_bytes.load();
+    const auto total_bytes = local_ctx.storage_usage.scanned_total_bytes.load();
+    if (op_context != nullptr) {
+        op_context->storage_usage.scanned_cold_bytes.fetch_add(cold_bytes);
+        op_context->storage_usage.scanned_total_bytes.fetch_add(total_bytes);
+    }
+    search_result.search_storage_cost_.scanned_remote_bytes += cold_bytes;
+    search_result.search_storage_cost_.scanned_total_bytes += total_bytes;
+    if (field_data == nullptr) {
+        return std::nullopt;
+    }
+    std::vector<PkType> pks(1);
+    ParsePksFromFieldData(pks, *field_data);
+    return pks[0];
 }
 
 int64_t
@@ -1354,8 +1393,13 @@ void
 LoadFieldDatasFromRemote(const std::vector<std::string>& remote_files,
                          FieldDataChannelPtr channel,
                          milvus::proto::common::LoadPriority priority,
-                         std::optional<proto::schema::TypeSchema> array_type) {
+                         std::optional<proto::schema::TypeSchema> array_type,
+                         folly::CancellationToken cancel_token) {
     try {
+        if (cancel_token.isCancellationRequested()) {
+            ThrowInfo(ErrorCode::FollyCancel,
+                      "LoadFieldDatasFromRemote cancelled");
+        }
         auto rcm = storage::RemoteChunkManagerSingleton::GetInstance()
                        .GetRemoteChunkManager();
         auto codec_futures =
@@ -1363,9 +1407,14 @@ LoadFieldDatasFromRemote(const std::vector<std::string>& remote_files,
                                    remote_files,
                                    milvus::PriorityForLoad(priority),
                                    true,
-                                   std::move(array_type));
+                                   std::move(array_type),
+                                   cancel_token);
         storage::ProcessFuturesInOrder(
             codec_futures, [&](std::unique_ptr<storage::DataCodec> codec) {
+                if (cancel_token.isCancellationRequested()) {
+                    ThrowInfo(ErrorCode::FollyCancel,
+                              "LoadFieldDatasFromRemote cancelled");
+                }
                 channel->push(codec->GetFieldData());
             });
         channel->close();
@@ -1389,6 +1438,20 @@ upper_bound(const ConcurrentVector<Timestamp>& timestamps,
         }
     }
     return first;
+}
+
+std::string
+WarmupPolicyToString(CacheWarmupPolicy policy) {
+    switch (policy) {
+        case CacheWarmupPolicy_Sync:
+            return "sync";
+        case CacheWarmupPolicy_Async:
+            return "async";
+        case CacheWarmupPolicy_Disable:
+            return "disable";
+        default:
+            return "";
+    }
 }
 
 // Get the cache warmup policy for the given content type.
@@ -1500,6 +1563,9 @@ PrepareSealedIndexLoadConfig(const LoadIndexInfo& load_index_info) {
             config[milvus::index::ELEMENT_NULLABLE] =
                 load_index_info.schema.element_nullable();
         }
+    } else if (field_type == DataType::ARRAY) {
+        config[milvus::index::ELEMENT_NULLABLE] =
+            load_index_info.schema.element_nullable();
     }
 
     if (index_type == milvus::index::NGRAM_INDEX_TYPE) {
@@ -1534,13 +1600,12 @@ PrepareSealedIndexLoadConfig(const LoadIndexInfo& load_index_info) {
         // Persisted index_params never carry nullability, and an artifact
         // without a validity sidecar rebuilds validity from its postings only
         // when the field is nullable. Use the build boundary's rule: a typed
-        // JSON projection is nullable unless its cast is JSON or ARRAY_*.
+        // JSON projection is nullable unless its cast is ARRAY_*.
         bool nullable = load_index_info.schema.nullable();
         if (field_type == DataType::JSON) {
             const auto cast = JsonCastType::FromString(
                 config.at(JSON_CAST_TYPE).get<std::string>());
-            if (cast.data_type() != JsonCastType::DataType::JSON &&
-                cast.data_type() != JsonCastType::DataType::ARRAY) {
+            if (cast.data_type() != JsonCastType::DataType::ARRAY) {
                 nullable = true;
             }
         }
@@ -1564,7 +1629,7 @@ PrepareLazySealedIndexSlot(LoadIndexInfo& load_index_info) {
     auto metadata = std::make_shared<LoadIndexInfo>(load_index_info);
     // The decision and policy belong to this generation, even after a config refresh.
     metadata->warmup_policy = "disable";
-    load_index_info.cache_index.reset();
+    load_index_info.index = nullptr;
     load_index_info.lazy_index_factory =
         [metadata = std::move(metadata)](milvus::OpContext* op_ctx) {
             CheckCancellation(op_ctx,
@@ -1582,7 +1647,7 @@ PrepareLazySealedIndexSlot(LoadIndexInfo& load_index_info) {
             return IndexInventory::ResolvedData{std::move(attempt.index_family),
                                                 attempt.index_value_type,
                                                 attempt.index_caps,
-                                                std::move(attempt.cache_index)};
+                                                std::move(attempt.index)};
         };
 }
 
@@ -1618,9 +1683,6 @@ MakeSealedIndexRegistration(const LoadIndexInfo& info) {
             is_ngram = adapted.family == index::families::kNgram;
         }
         const auto cast_type = JsonCastType::FromString(cast->second);
-        // Full JSON uses the json_flat reader, including its NGRAM spelling.
-        is_ngram =
-            is_ngram && cast_type.data_type() != JsonCastType::DataType::JSON;
         registration.json_path = path->second;
         registration.json_cast_type = index::RuntimeJsonCastType(
             is_ngram ? index::NGRAM_INDEX_TYPE : "", cast_type);
@@ -1628,6 +1690,17 @@ MakeSealedIndexRegistration(const LoadIndexInfo& info) {
     registration.kind = IsVectorDataType(info.field_type) ? IndexKind::Vector
                         : is_ngram                        ? IndexKind::Ngram
                                                           : IndexKind::Scalar;
+    // DataCoord-set pk_indexed segments carry the fixed STL_SORT PK lookup
+    // index type in the system-reserved index-param key (design 20261119,
+    // fixed-type decision 2026-12-08: OTHER is removed). User scalar indexes on
+    // the PK field never carry the key, so this stays UNKNOWN for them; an
+    // unknown marker value also degrades to UNKNOWN — never to a fabricated
+    // implementation.
+    const auto pk_index_type = info.index_params.find(index::PK_INDEX_TYPE);
+    if (pk_index_type != info.index_params.end() &&
+        pk_index_type->second == index::PK_INDEX_TYPE_STL_SORT) {
+        registration.pk_index_type = PkIndexType::STL_SORT;
+    }
     return registration;
 }
 
@@ -1640,6 +1713,7 @@ MakeSealedIndexCapability(const LoadIndexInfo& info) {
     IndexCapabilityEntry meta{registration.key};
     meta.json_path = std::move(registration.json_path);
     meta.json_cast_type = registration.json_cast_type;
+    meta.pk_index_type = registration.pk_index_type;
     meta.family = info.index_family;
     meta.value_type = info.index_value_type;
     meta.caps = info.index_caps;
@@ -1677,151 +1751,43 @@ LoadIndexData(milvus::tracer::TraceContext& ctx,
         field_meta, index_meta, remote_chunk_manager, fs);
     file_manager_context.set_for_loading_index(true);
 
-    // use cache layer to load vector/scalar index
-    auto translator = std::make_unique<
-        milvus::segcore::storagev1translator::SealedIndexTranslator>(
+    // Each index owns the cache for its storage.
+    auto loader = std::make_unique<milvus::segcore::SealedIndexLoader>(
         load_index_info, ctx, file_manager_context, config, op_ctx);
-    load_index_info->index_family = translator->Family();
-    load_index_info->index_value_type = translator->ValueType();
-    load_index_info->index_caps = translator->Caps();
+    if (loader->IsSkipped()) {
+        load_index_info->skipped = true;
+        load_index_info->index_family.clear();
+        load_index_info->index_value_type = DataType::NONE;
+        load_index_info->index_caps = {};
+        load_index_info->index = nullptr;
+        return;
+    }
+    load_index_info->skipped = false;
+    load_index_info->index_family = loader->Family();
+    load_index_info->index_value_type = loader->ValueType();
+    load_index_info->index_caps = loader->Caps();
 
-    load_index_info->cache_index =
-        milvus::cachinglayer::Manager::GetInstance()
-            .CreateCacheSlot<index::IIndexReaderBase>(std::move(translator),
-                                                      op_ctx);
+    load_index_info->index = loader->CreateIndex(op_ctx);
 }
 
 FieldDataPtr
-bulk_script_field_data(milvus::OpContext* op_ctx,
-                       FieldId fieldId,
-                       DataType dataType,
-                       const int64_t* seg_offsets,
-                       int64_t count,
-                       const segcore::SegmentInternalInterface* segment,
-                       TargetBitmap& valid_view,
-                       bool small_int_raw_type) {
-    FieldDataPtr ret = nullptr;
-    switch (dataType) {
-        case milvus::DataType::BOOL: {
-            FixedVector<bool> vec(count);
-            segment->bulk_subscript(op_ctx,
-                                    fieldId,
-                                    dataType,
-                                    seg_offsets,
-                                    count,
-                                    vec.data(),
-                                    valid_view);
-            ret = std::make_shared<FieldDataImpl<bool, true>>(
-                1, dataType, false, std::move(vec));
-            break;
-        }
-        case milvus::DataType::INT8: {
-            FixedVector<int8_t> vec(count);
-            segment->bulk_subscript(op_ctx,
-                                    fieldId,
-                                    dataType,
-                                    seg_offsets,
-                                    count,
-                                    vec.data(),
-                                    valid_view,
-                                    small_int_raw_type);
-            ret = std::make_shared<FieldDataImpl<int8_t, true>>(
-                1, dataType, false, std::move(vec));
-            break;
-        }
-        case milvus::DataType::INT16: {
-            FixedVector<int16_t> vec(count);
-            segment->bulk_subscript(op_ctx,
-                                    fieldId,
-                                    dataType,
-                                    seg_offsets,
-                                    count,
-                                    vec.data(),
-                                    valid_view,
-                                    small_int_raw_type);
-            ret = std::make_shared<FieldDataImpl<int16_t, true>>(
-                1, dataType, false, std::move(vec));
-            break;
-        }
-        case milvus::DataType::INT32: {
-            FixedVector<int32_t> vec(count);
-            segment->bulk_subscript(op_ctx,
-                                    fieldId,
-                                    dataType,
-                                    seg_offsets,
-                                    count,
-                                    vec.data(),
-                                    valid_view);
-            ret = std::make_shared<FieldDataImpl<int32_t, true>>(
-                1, dataType, false, std::move(vec));
-            break;
-        }
-        case milvus::DataType::TIMESTAMPTZ:
-        case milvus::DataType::INT64: {
-            FixedVector<int64_t> vec(count);
-            segment->bulk_subscript(op_ctx,
-                                    fieldId,
-                                    dataType,
-                                    seg_offsets,
-                                    count,
-                                    vec.data(),
-                                    valid_view);
-            ret = std::make_shared<FieldDataImpl<int64_t, true>>(
-                1, dataType, false, std::move(vec));
-            break;
-        }
-        case milvus::DataType::FLOAT: {
-            FixedVector<float> vec(count);
-            segment->bulk_subscript(op_ctx,
-                                    fieldId,
-                                    dataType,
-                                    seg_offsets,
-                                    count,
-                                    vec.data(),
-                                    valid_view);
-            ret = std::make_shared<FieldDataImpl<float, true>>(
-                1, dataType, false, std::move(vec));
-            break;
-        }
-        case milvus::DataType::DOUBLE: {
-            FixedVector<double> vec(count);
-            segment->bulk_subscript(op_ctx,
-                                    fieldId,
-                                    dataType,
-                                    seg_offsets,
-                                    count,
-                                    vec.data(),
-                                    valid_view);
-            ret = std::make_shared<FieldDataImpl<double, true>>(
-                1, dataType, false, std::move(vec));
-            break;
-        }
-        case milvus::DataType::STRING:
-        case milvus::DataType::VARCHAR:
-        case milvus::DataType::TEXT: {
-            FixedVector<std::string> vec(count);
-            segment->bulk_subscript(op_ctx,
-                                    fieldId,
-                                    dataType,
-                                    seg_offsets,
-                                    count,
-                                    vec.data(),
-                                    valid_view);
-            ret = std::make_shared<FieldDataImpl<std::string, true>>(
-                1, dataType, false, std::move(vec));
-            break;
-        }
-        default: {
-            // The only caller is ProjectNode. dataType comes from the
-            // internally constructed projection schema, so reaching an
-            // unsupported type here is an execution capability / plan
-            // contract failure, not invalid caller data.
-            ThrowInfo(UnexpectedError,
-                      fmt::format("unsupported data type {}", dataType));
-        }
-    }
-
-    return ret;
+bulk_script_field_data(
+    milvus::OpContext* op_ctx,
+    FieldId fieldId,
+    DataType dataType,
+    const int64_t* seg_offsets,
+    int64_t count,
+    const segcore::SegmentInternalInterface* segment,
+    TargetBitmap& valid_view,
+    const std::shared_ptr<const SegmentReadSnapshot>& read_snapshot) {
+    return BulkSubscriptWithSnapshot(segment,
+                                     read_snapshot,
+                                     op_ctx,
+                                     fieldId,
+                                     dataType,
+                                     seg_offsets,
+                                     count,
+                                     valid_view);
 }
 
 // sortEqualScoresOneNQ sorts an equal-score run within [nq_begin, nq_end) by

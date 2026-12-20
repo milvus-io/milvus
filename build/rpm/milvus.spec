@@ -6,6 +6,9 @@
 %global release 1%{?dist}
 %endif
 
+%bcond_without svs
+%bcond_with system_openssl
+
 Name:             milvus
 Version:          %{version}
 Release:          %{release}
@@ -41,7 +44,6 @@ for lib in \
     libaddress_sorting.so* \
     libbson-1.0.so* \
     libbsoncxx.so* \
-    libcrypto.so* \
     libdouble-conversion.so* \
     libevent_core-2.1.so* \
     libfolly.so* \
@@ -57,14 +59,11 @@ for lib in \
     liblzma.so* \
     libmilvus-common.so* \
     libmilvus_core.so* \
-    libmilvus-planparser-cpp.so* \
-    libmilvus-planparser.so* \
     libmilvus-storage.so* \
     libprotobuf.so* \
     librdkafka.so* \
     librocksdb.so* \
     libsimdjson.so* \
-    libssl.so* \
     libtbb.so* \
     libupb_base_lib.so* \
     libupb_json_lib.so* \
@@ -76,6 +75,14 @@ for lib in \
     libutf8_range_lib.so*; do
     cp -a lib/${lib} %{buildroot}/lib64/milvus/
 done
+
+%if %{without system_openssl}
+cp -a lib/libssl.so* lib/libcrypto.so* %{buildroot}/lib64/milvus/
+%endif
+
+%if %{with svs}
+cp -a lib/libsvs_runtime.so* %{buildroot}/lib64/milvus/
+%endif
 
 # conf
 install -m 755 configs/milvus.yaml %{buildroot}/etc/milvus/configs/milvus.yaml
@@ -116,7 +123,10 @@ systemctl daemon-reload
 /lib64/milvus/libaddress_sorting.so*
 /lib64/milvus/libbson-1.0.so*
 /lib64/milvus/libbsoncxx.so*
+%if %{without system_openssl}
 /lib64/milvus/libcrypto.so*
+/lib64/milvus/libssl.so*
+%endif
 /lib64/milvus/libdouble-conversion.so*
 /lib64/milvus/libevent_core-2.1.so*
 /lib64/milvus/libfolly.so*
@@ -129,17 +139,17 @@ systemctl daemon-reload
 /lib64/milvus/libicudata.so*
 /lib64/milvus/libjemalloc.so*
 /lib64/milvus/libknowhere.so*
+%if %{with svs}
+/lib64/milvus/libsvs_runtime.so*
+%endif
 /lib64/milvus/liblzma.so*
 /lib64/milvus/libmilvus-common.so*
 /lib64/milvus/libmilvus_core.so*
-/lib64/milvus/libmilvus-planparser-cpp.so*
-/lib64/milvus/libmilvus-planparser.so*
 /lib64/milvus/libmilvus-storage.so*
 /lib64/milvus/libprotobuf.so*
 /lib64/milvus/librdkafka.so*
 /lib64/milvus/librocksdb.so*
 /lib64/milvus/libsimdjson.so*
-/lib64/milvus/libssl.so*
 /lib64/milvus/libtbb.so*
 /lib64/milvus/libupb_base_lib.so*
 /lib64/milvus/libupb_json_lib.so*

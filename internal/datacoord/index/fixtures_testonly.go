@@ -42,6 +42,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+func UnindexedSegmentsForTest(ctx context.Context, mt *meta.Meta, im *IndexMeta) []int64 {
+	return (&IndexInspector{meta: mt, indexMeta: im}).getUnIndexTaskSegments(ctx)
+}
+
 func NewTestVersionManager() IndexEngineVersionManager {
 	return &VersionManagerImpl{}
 }
@@ -52,7 +56,7 @@ type IndexTestMetas struct {
 }
 
 // loadIndexTestMetas returns a DomainMetaLoader that builds only the index meta into out and returns it as the index catalog.
-func LoadIndexTestMetas(catalog metastore.DataCoordCatalog, out *IndexTestMetas) meta.DomainMetaLoader {
+func LoadIndexTestMetas(catalog metastore.GenericCatalog, out *IndexTestMetas) meta.DomainMetaLoader {
 	return func(ctx context.Context, collectionIDs []int64) (meta.SegmentIndexCatalog, meta.CompactionProtection, error) {
 		var err error
 		out.IndexMeta, err = NewIndexMeta(ctx, catalog, collectionIDs)
@@ -64,8 +68,8 @@ func LoadIndexTestMetas(catalog metastore.DataCoordCatalog, out *IndexTestMetas)
 }
 
 // withIndexTestMetas returns a factory of loaders that build only the index meta into out.
-func withIndexTestMetas(out *IndexTestMetas) func(metastore.DataCoordCatalog, storage.ChunkManager) meta.DomainMetaLoader {
-	return func(catalog metastore.DataCoordCatalog, _ storage.ChunkManager) meta.DomainMetaLoader {
+func withIndexTestMetas(out *IndexTestMetas) func(metastore.GenericCatalog, storage.ChunkManager) meta.DomainMetaLoader {
+	return func(catalog metastore.GenericCatalog, _ storage.ChunkManager) meta.DomainMetaLoader {
 		return LoadIndexTestMetas(catalog, out)
 	}
 }
@@ -79,14 +83,18 @@ func NewMemoryMetaWithIndex(t *testing.T) (*meta.Meta, *IndexTestMetas, error) {
 
 // bootMetaForRestart runs the real newMeta against a caller-owned catalog, so
 // two calls with the same catalog model a DataCoord restart.
-func BootMetaForRestart(t *testing.T, catalog metastore.DataCoordCatalog, collectionID int64) (*meta.Meta, *IndexTestMetas) {
+func BootMetaForRestart(t *testing.T, catalog metastore.GenericCatalog, collectionID int64) (*meta.Meta, *IndexTestMetas) {
 	t.Helper()
 	dm := &IndexTestMetas{}
 	m := meta.BootMetaWithLoader(t, catalog, collectionID, withIndexTestMetas(dm))
 	return m, dm
 }
 
-func NewSegmentIndexMeta(catalog metastore.DataCoordCatalog) *IndexMeta {
+// UpdateSegmentIndex stores the SegmentIndex record in memory. It does not take
+// the build-ID lock.
+func (m *IndexMeta) UpdateSegmentIndex(segIdx *model.SegmentIndex) { m.updateSegmentIndex(segIdx) }
+
+func NewSegmentIndexMeta(catalog metastore.GenericCatalog) *IndexMeta {
 	return &IndexMeta{
 		KeyLock:          lock.NewKeyLock[UniqueID](),
 		ctx:              context.Background(),
@@ -170,14 +178,14 @@ func PublishRestartTask(t *testing.T, m *meta.Meta, im *IndexMeta) {
 }
 
 // createTestIndexMeta creates an indexMeta with pre-registered index definitions for testing.
-// If catalog is nil, a default mock catalog (CreateSegmentIndex returns nil) is used.
-func CreateTestIndexMeta(t *testing.T, collectionID int64, indexes map[int64]*model.Index, catalog ...metastore.DataCoordCatalog) *IndexMeta {
-	var cat metastore.DataCoordCatalog
+// If catalog is nil, a default mock catalog (Update returns nil) is used.
+func CreateTestIndexMeta(t *testing.T, collectionID int64, indexes map[int64]*model.Index, catalog ...metastore.GenericCatalog) *IndexMeta {
+	var cat metastore.GenericCatalog
 	if len(catalog) > 0 && catalog[0] != nil {
 		cat = catalog[0]
 	} else {
-		mockCat := catalogmocks.NewDataCoordCatalog(t)
-		mockCat.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil).Maybe()
+		mockCat := catalogmocks.NewGenericCatalog(t)
+		mockCat.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Maybe()
 		cat = mockCat
 	}
 
@@ -235,4 +243,43 @@ func NewTestIndexMeta(collID, segID, indexID int64, indexType string, segIdx *mo
 	segIdxMap.Insert(indexID, segIdx)
 	im.SegmentIndexes.Insert(segID, segIdxMap)
 	return im
+}
+
+func (i *ManifestIndexBackfillInspector) RunOnceForTest(ctx context.Context) bool {
+	return i.runOnce(ctx)
+}
+
+func (i *ManifestIndexBackfillInspector) RunLoopForTest(ctx context.Context, afterScan func(bool)) {
+	runManifestIndexMigrationLoop(ctx, i.indexMeta.manifestIndexBackfillNotify, manifestIndexBackfillInterval, func(ctx context.Context) bool {
+		active := i.runOnce(ctx)
+		afterScan(active)
+		return active
+	})
+}
+
+func (i *ManifestIndexBackfillInspector) BackfillIndexesForTest(ctx context.Context, segmentID int64, buildIDs ...int64) error {
+	return i.backfillIndexes(ctx, segmentID, buildIDs...)
+}
+
+func (i *ManifestIndexBackfillInspector) ScanForTest(ctx context.Context) ([]segmentManifestIndexBackfill, int) {
+	return i.scan(ctx)
+}
+
+const RestartPartID = restartPartID
+
+func BootMigrationMeta(t *testing.T, catalog metastore.GenericCatalog, collectionID int64) *meta.Meta {
+	m, _ := BootMetaForRestart(t, catalog, collectionID)
+	return m
+}
+
+func NewMigrationBackfillInspector(ctx context.Context, m *meta.Meta) *ManifestIndexBackfillInspector {
+	return NewManifestIndexBackfillInspector(ctx, m, m.IndexCatalog.(*IndexMeta))
+}
+
+func (m *IndexMeta) AlterSegmentIndexesForTest(records []*model.SegmentIndex) error {
+	return m.alterSegmentIndexes(records)
+}
+
+func (m *IndexMeta) ManifestIndexBackfillNotifyForTest() <-chan struct{} {
+	return m.manifestIndexBackfillNotify
 }

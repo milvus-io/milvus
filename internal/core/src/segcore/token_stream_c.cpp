@@ -40,36 +40,18 @@ token_stream_advance(CTokenStream token_stream) {
     return false;
 }
 
-// Note: returned token must be freed by the caller using `free_token`.
-const char*
-token_stream_get_token(CTokenStream token_stream) {
-    try {
-        return static_cast<milvus::tantivy::TokenStream*>(token_stream)
-            ->get_token_no_copy();
-    }
-    CGO_CATCH_AND_LOG("token_stream_get_token")
-    return nullptr;  // C.GoString(NULL) yields "" on the Go side
-}
-
 CToken
-token_stream_get_detailed_token(CTokenStream token_stream) {
+token_stream_get_token_view(CTokenStream token_stream) {
     try {
         auto token = static_cast<milvus::tantivy::TokenStream*>(token_stream)
-                         ->get_detailed_token();
+                         ->get_token_view();
         return CToken{token.token,
+                      token.token_len,
                       token.start_offset,
                       token.end_offset,
                       token.position,
                       token.position_length};
     }
-    CGO_CATCH_AND_LOG("token_stream_get_detailed_token")
+    CGO_CATCH_AND_LOG("token_stream_get_token_view")
     return CToken{};
-}
-
-void
-free_token(void* token) {
-    try {
-        free_rust_string(static_cast<const char*>(token));
-    }
-    CGO_CATCH_AND_LOG("free_token")
 }

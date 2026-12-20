@@ -11,12 +11,9 @@ and its Legacy facade share one shard client and replica router; the owning clie
 closes that router once. Independently constructed Legacy clients own independent
 routers.
 
-This extraction adds the client and the SN execution support; it does not switch
-Proxy Search, Query, Delete, Upsert or Iterator to QueryView. QN execution and native resource preparation are separate prerequisites and
-are not imported into this master-based extraction. Coordinator runtime
-activation, complete DataView publication and read-schema publication ordering
-remain integration work. The generic `NewViewQueryClient` staged API also exists,
-but its field-name-to-ID wiring still has TODOs; it is not the production entry.
+Proxy Search, Query, Delete, Upsert and Iterator use the legacy QueryView
+client. Coordinator publication and the SN/QN resources are wired in this
+branch. The generic staged client API is not the production entry.
 
 The injected QN transport must opt into `contextutil.WithFailFastPick`, disable
 hidden same-node gRPC retries, and wrap a missing session with
@@ -67,32 +64,94 @@ unloaded case, but cannot prevent a subsequent concurrent release.
 unsubscribes and wakes waiters before the underlying handler clients shut down.
 TODO: reclaim idle route subscriptions together with Proxy metadata GC.
 
-Phase 1 still targets the primary WAL owner. The advertised maximum Up version
-is only a routing-change hint; SN selects the highest Up View matching the request
-schema within the requested replica. The returned plan supplies the exact version.
-Strong and Session are sent as Strong; Bounded, Eventually and Customized retain their enum
-values. Strong/Session waits for completed writes; Eventually reuses the current complete
-snapshot, and Bounded also enforces the request guarantee timestamp. Customized
-preserves its guarantee as a logical snapshot lower bound, reusing the same
-complete-prefix optimization as BarrierMVCC and establishing a scoped barrier
-only when coverage is insufficient. All use primary-WAL planning. The presence of
-`GetMVCCTimestamp` does not implement WAL-secondary routing.
+Phase 1 resolves the current writer through StreamingNode session discovery.
+Strong, Bounded, Session and Eventually sample completed writes on that writer.
+Strong also validates the advertised writer term. Customized queries with an
+effective timestamp B use the same fixed `barrier_mvcc=B` input as iterator
+snapshots. The writer selects the highest Up View matching the request schema
+and returns its exact version. RO replicas prepare QueryView resources for
+promotion. Serving queries from RO is a TODO.
 
 Phase 2 sends `SearchOnView` or `QueryOnView` concurrently to every worker in the
-plan. Requests retain the plan's View version and `QueryPlanMVCC`. The legacy
+plan. The client retains the responding WAL replica with the shard plan. All SN
+work in this attempt and retained-plan requery returns to that node and WAL
+instance. Requests retain the plan's View version and `QueryPlanMVCC`. The legacy
 request timestamp is GrowingTimetick on SN and TransformingTimetick on QN.
 The request is cloned for each worker. Empty successful retrieve responses do
 not enter reduction, but the successful shard plan is retained even for an empty
 worker set or an empty result. CAS consumers use the retained Strong snapshot too.
 
+With `queryView.handoffPolicy.type=mirroringLinear`, the SN starts the
+mirror phase at the local Ready-to-Up transition. For `mirrorDuration`
+(default 30s) it plans on the source View. SN selects target plans by
+weighted round robin per shard and target View. With a positive `mirrorRatio`,
+the first eligible plan always selects the target too. For subsequent
+zero-based ordinals `n`, SN selects the target when `floor(n * mirrorRatio)`
+increases. The default 0.01 selects plans 1, 101, 201 and so on.
+The shard lock orders these decisions before plan construction.
+Neither `primary_only` nor handoff bypass advances the rotation.
+The Phase 1 response is
+`GetQueryPlanResponse { PlannedQuery primary; MirrorExecution mirror; }`.
+StreamingNode and Proxy must use the same protocol version during deployment.
+SN resolves MVCC and optimizes the request once. Both plans use that snapshot
+and independent request messages. [Payload restoration](query_plan.md#payload-ownership-and-wire-compatibility)
+lets the mirror borrow immutable bytes from the restored primary. Each View
+supplies its own worker topology, execution summary, client hints and payload
+reuse flags.
+A target-local planning failure leaves the source usable. Cancellation of
+the shared planning context aborts both plans.
+
+Batch Search and Query race both plans with separate response buffers and
+two-stage Search state. Worker callbacks use the branch plan, channel count
+and read-usage flag. Completion carries the branch's responses and retained
+plan without callbacks or planning parameters. Only the foreground caller
+commits the first successful branch to the shared reducer and retains its
+plan for requery. A background target can therefore finish without holding
+the shard request, the reducer or results from other shards.
+A target win cancels the source. A source win clears the target's buffered
+responses and discards later results. The target can finish in the
+background for the `mirror.warmup_timeout_ms` supplied by
+SN from `mirroringLinear.timeout` (default 5s, measured from the win). A non-positive timeout cancels the target at once.
+Caller cancellation during the race cancels both. A failed branch waits for
+its sibling, and existing shard retry rules apply when both fail. Retry
+planning sets `bypass_handoff`. Proxy executes only primary for unknown mirror modes or known missing target workers.
+
+On dual failure the source error takes precedence, except when the source
+is overloaded and the target has a retryable non-overload error. Both
+branches contribute missing QN sessions to the exclusion set. A missing
+session blocks the advertised maximum until a directory or session change
+only if that View uses the missing worker. A transient failure on a disjoint
+target can retry on the normal timer even if the source lost a worker.
+
+Adaptive execution shares one speculative slot between a mirror and a
+cross-replica hedge. The first to claim it runs. A hedge can claim the slot
+while the initial planner is pending, in which case each replica runs its
+primary plan. Sending a hedge spends the one sequential overload failover.
+If both Views of one replica refuse admission, the client can still try one
+unvisited replica with handoff bypassed after both branches finish.
+Streaming Search and Query set `primary_only` on every planning attempt.
+SN keeps the handoff primary route and skips the mirror lease and plan.
+Statistics continues to bypass handoff.
+
+After mirroring, SN randomly selects one View per plan. The probability
+of choosing the target rises linearly from `mirroringLinear.linearInitialRatio`
+to 1 over `mirroringLinear.linearDuration`. A zero mirror ratio or
+non-positive mirror duration starts the linear phase immediately.
+A non-positive linear duration ends the transition at the end of mirroring.
+A compatible replacement target inherits the original start time while the
+source remains eligible. Its rotation starts fresh if mirror time remains.
+Switching to immediate ends the window. Switching
+to linear drops mirroring and evaluates the linear duration from the original
+start. An existing linear window continues through a switch to mirroringLinear.
+
 A retryable View error restarts the shard from Phase 1. The client first cancels
 and joins all workers in that attempt, then clears the shard's partial results.
 A response completing after cancellation therefore cannot leak into the next
-attempt. Other shards retain their results. The caller context bounds all
+attempt. Other shards retain their results. The caller context bounds foreground
 attempts; non-retryable errors are returned to the caller.
 
 `handler.QueryViewClient` owns SN assignment lookup and RPC readiness handling.
-WAL shutdown/NotPrimary errors wait for routing or readiness; View errors return
+Phase 1 can wait for WAL readiness. A failure at the MVCC source during Phase 2 returns
 to query orchestration. SN services retain WAL readiness handling. The injected QN transport is required to use
 an explicit fail-fast picker mode and disable hidden same-node gRPC retries;
 ordinary WAL RPCs keep their existing picker behavior.
@@ -102,14 +161,29 @@ the same caller deadline, rather than repeatedly generating plans.
 QN transport Unavailable and retryable View errors trigger shard replanning.
 Every current candidate is tried before repeating a temporarily failed one.
 The existing attempt budget defaults to three, extended to cover all untried
-current candidates; exhausting it returns the original failure to Proxy's outer
-recovery (including AutoLoad). Waiting for an empty/uninitialized directory does
+current candidates; exhausting it converts the final failure to a business error
+for Proxy's outer recovery (including AutoLoad). Waiting for an empty/uninitialized directory does
 not consume attempts. After all temporary candidates fail, wait 100 ms or a
 route change before retrying. Request cancellation bounds all waits.
 
-A QN missing from the session resolver is not retried on that timer. Record the
-node and the attempted replica/advertised version; try other replicas, or wait
-for a new maximum Up version or QN session-directory revision. A newly planned
+A QN missing from the session resolver is not dispatched again on that timer.
+A QN ownership mismatch (including an address reused by a replacement NodeID)
+uses the same client-local session-unavailable signal. Record the node and the
+attempted replica/advertised version. When the failed plan selected the advertised
+maximum, try other replicas or wait for a new maximum Up version or QN
+session-directory revision. When the actual plan differs from that maximum,
+keep the candidate eligible for bounded planning retries: an old handoff source
+or exact-schema View cannot certify failure of the newer advertised View, and
+ending a handoff need not change the directory. These retries retain the existing
+100 ms backoff and attempt budget. On shard retries and from the first attempt
+of a whole-Proxy retry,
+`GetQueryPlanRequest.bypass_handoff` selects the newest eligible View, preserving
+exact schema, greatest already-Up LoadInfoVersion and MVCC constraints.
+Statistics and sealed-only requests also bypass linear handoff, including hybrid searches with
+a non-skipped sealed-only subrequest. During recovery a serving View may still
+be selected while a newer one recovers if it meets the generation’s handoff
+lower bound. The handoff window remains active for other queries. Proxy and SN use the same GetQueryPlan protocol version.
+A newly planned
 View still containing a known missing QN is rejected before accepting inline SN
 results or dispatching workers. The parent QN client uses a single shared session observer to broadcast
 resolver revisions without copying topology or creating per-query watches.
@@ -129,6 +203,112 @@ and hybrid subqueries retain separate selections. Requery uses the original
 selection union. Successful empty shards still contribute an empty result and
 MVCC; fieldless aggregation results use the schema-aware identity (for example,
 count=0). Only the successful attempt's ExecutionSummary contributes feature usage.
+
+## Public error boundary
+
+Collection-level `ViewQueryClient.Search/Query` and `Legacy.Search/Query/Statistics`
+normalize every error return through `toMilvusError`, including resolver failures,
+retained requery and reduce/render failures. Internal shard retries continue to use
+ViewError, StreamingError and transport status; those protocol wrappers must not
+escape the collection-level API.
+
+Structured `commonpb.Status` in RPC details takes precedence over generic protocol
+codes, preserving the original business code (including segcore 2042), input/system
+classification and retryability. Existing business errors are preserved. LocalWAL
+protocol errors and remote protocol errors use the same mapping:
+
+- ViewNotFound/ViewInvalidated become retriable `merr.ErrQueryViewNotReady`.
+  Proxy uses that sentinel for whole-request replanning, retaining its existing
+  retry budget, AutoLoad and Iterator restrictions.
+- Shutdown, ownership changes and unavailable transports become retriable
+  `merr.ErrServiceUnavailable`. These do not establish that a collection is unloaded.
+- Cancellation/deadline keep the existing business codes and are marked with
+  `merr.Mark` so `cockroachdb/errors.Is` and `merr.IsCanceledOrTimeout` recognize them.
+- Rate limiting and unimplemented RPCs use their corresponding business errors;
+  unclassified protocol failures become system internal errors. Internal RPC
+  InvalidArgument is not assumed to be invalid user input.
+
+Expression deletes, partial upserts and full AutoID upserts use
+`QueryRunner.RetryRead` for their read stage. A primary-key delete or a plain
+upsert can proceed without loading the collection.
+
+The read finishes before the first write. On retry, Delete fetches the schema
+for the original collection ID, rebuilds its plan and reads at a new BarrierMVCC.
+If the name resolves to a replacement collection, the request fails before writing.
+Upsert keeps its write schema and rebuilds the query task, read schema and
+channel snapshots. Partial upsert uses the successful read's snapshots for CAS.
+
+With AutoLoad enabled, the read waits until the collection is ready at its current
+load configuration. That includes a loaded collection during a load-requirement
+change, while its old Up view still serves. Delete waits on the request goroutine.
+Upsert releases its DML execution slot during readiness checks and retry backoff,
+then reacquires a slot for each read and before continuing the mutation. The same
+task retains its collection identity, allocated IDs and CAS state, including when
+a view is invalidated after admission or a CAS retry needs another read. Pending
+readiness waits therefore do not consume the slots needed by unrelated DML.
+
+The shared client error interceptors attach an independent `RPCRequestContext`
+protobuf in gRPC status details. It describes the request, not an error category;
+`ViewError` and `StreamingError` remain unchanged. It records the generated full
+RPC method name and a `target` oneof: `QueryNodeRequestContext` or
+`StreamingNodeRequestContext`, each containing only NodeID. PChannel and Term
+are not universal Streaming RPC context and are omitted. Existing routing
+metadata and request-body channel fields remain unchanged.
+
+Routing callers create `WithPickServerID` state immediately before each RPC or
+stream attempt. The shared interceptor reuses it when present, including an
+existing unspecified route; only callers without state get a new instance. The
+same state contains the immutable requested NodeID and an atomic actual NodeID;
+no separate recorder, resolver address or connection metadata is retained. Zero means unspecified: the picker
+selects a ready server and fills the actual ID, which `GetPickServerID` exposes
+when no explicit route was supplied. At the start of each pick the actual ID is
+cleared, so an automatic retry can select a different server and failed attempts
+cannot retain stale attribution. An explicit route stays fixed across retries.
+Diagnostics use only the actual ID, never a request that has not selected a
+connection. Concurrent RPCs may share a parent context, but each explicit route
+is created at dispatch rather than shared between those calls. No additional
+worker or global address lookup is needed.
+
+The shared `streamingutil/service/interceptor` package provides paired
+`NewServiceUnaryClientInterceptor` / `NewServiceUnaryServerInterceptor` and
+`NewServiceStreamClientInterceptor` / `NewServiceStreamServerInterceptor`.
+SN and QN both register the server pair outside cluster/node validation and use
+the client pair on their outbound service connections. Each pair dispatches by
+the proto-package method prefix: Streaming services use StreamingError, View
+services use ViewError, and unrelated services retain their existing errors.
+
+View handlers return domain errors; only the server interceptor encodes them.
+WAL ownership/term/fencing failures become ViewError.NotPrimary, shutdown becomes
+ViewError.OnShutdown, and other WAL protocol failures become ViewError.Unknown.
+Rate limits and business errors retain their merr status details alongside the
+ViewError. Native transport statuses and cancellation retain their gRPC behavior.
+Query-plan logic still maps released load configurations to ViewInvalidated before
+wire conversion, since that is a domain-level replan decision.
+
+The View client always uses ConvertViewError, including SyncQueryView. It does
+not inspect Any types or call Status.Proto to classify errors. The SN assignment
+retry path recognizes ViewError.NotPrimary and reports stale ownership, preserving
+assignment refresh after WAL migration without leaking StreamingError onto a
+View service.
+The interceptors preserve protocol details and error chains for
+readiness, session discovery and retries. It also handles stream creation,
+Header, SendMsg, RecvMsg and CloseSend failures; EOF remains unchanged. Context
+protos are created only for errors with a known selected node. Local failures
+before gRPC invocation carry no remote attribution.
+
+`toMilvusError` restores the business error first, then formats the context with
+`merr.Wrapf`, for example `fail to search on QueryNode 123: <business cause>`.
+Both SN and QN use the actual selected NodeID. This applies to ordinary queries,
+retained requery, filter-only search and statistics below orchestration. Local
+planning/reduction errors are not attributed to a remote worker.
+Proxy's QueryView Search/Query entry points propagate the result directly without
+adding `failed to search/query`. The legacy delegator path retains its own error
+handling. Context details are not retained in the normalized public error, so a
+second normalization cannot duplicate the prefix.
+
+Proxy's load-state error translation consumes the business sentinels and still
+checks the Coordinator's authoritative configuration before reporting
+CollectionNotLoaded/PartitionNotLoaded. Handoff alone never establishes release.
 
 ## Reduction and retained requery
 
@@ -162,9 +342,9 @@ without replanning. See [plan and MVCC contracts](query_plan.md) and
 
 ## Runtime row statistics
 
-The extracted `Legacy().Statistics` component is available to future Proxy
-callers. Production Proxy routing and the QN provider implementation remain
-separate integration work; this PR adds the SN provider and shared contracts.
+The experimental Proxy `GetStatistics` uses `Legacy().Statistics` for loaded
+partitions. Unloaded partitions retain the DataCoord metadata-count path;
+`GetCollectionStatistics` and `GetPartitionStatistics` are unchanged.
 
 For each shard the client sends a `statistics_request` through `GetQueryPlan`.
 The caller supplies its normalized timestamp as the separate `barrierMVCC`
@@ -174,7 +354,7 @@ Strong sampling path. `StatisticsRequest` contains only the partition scope.
 SN selects the latest serving Up View (physical statistics do not select a
 logical read schema), waits for the requested consumption lower bound, resolves
 the View's partition scope, and counts its retained growing resources in the
-same call. `GetQueryPlanResponse.growing_inline_response.statistics_response`
+same call. `GetQueryPlanResponse.primary.growing_inline_response.statistics_response`
 contains the growing row count, including an explicit response for zero rows.
 The separate `plan` contains the selected View/version, MVCC frontiers, resolved
 partitions and QN workers only. There is no follow-up SN execution RPC and no
@@ -216,7 +396,7 @@ described above. Discovery itself does not choose or pin a query View.
 QueryViewClient owns the optional `autoIndex.twoStageSearch` execution. For a
 non-hybrid PURE_ANN_SEARCH_WITH_FILTER request meeting the configured TopK and
 sealed-segment thresholds, SN includes compact `SearchOptimizationInfo` in
-`GetQueryPlanResponse.client_optimize_info` after
+`GetQueryPlanResponse.primary.client_optimize_info` after
 partition/segment pruning: selected sealed count, vector dimension and index
 type. Other requests carry no such metadata. The admission threshold uses the
 selected segment count; actual filtered cardinalities drive the tuning hook.
@@ -241,8 +421,8 @@ counts and completeness against the planned sealed count. Missing statistics
 fall back to ordinary ANN. Invalid statistics fail the attempt. Complete counts
 feed CalculateEffectiveSegmentNum and OptimizeSearchParams with second-stage
 semantics. The hosting process supplies an initialized QueryHook through
-ViewQueryClientConfig.QueryHook. Proxy hook initialization and watcher ownership,
-and QN execution-option propagation, remain separate integration work. Without a hook, existing non-hook parameter handling remains.
+ViewQueryClientConfig.QueryHook. Proxy initializes the hook and owns its configuration watchers; QN propagates
+execution options to its native search adapter. Without a hook, existing non-hook parameter handling remains.
 
 Only then does ANN fan out to every planned QN and SN. Filter results never enter
 the search reducer. Their execution feature bits are preserved, while the

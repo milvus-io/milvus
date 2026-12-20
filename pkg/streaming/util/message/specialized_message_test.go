@@ -111,7 +111,7 @@ func TestSpecializedMessageBody(t *testing.T) {
 
 	// a payload that is not a valid body is marked as malformed.
 	corrupted := message.MustAsMutableInsertMessageV1(
-		message.NewMutableMessageBeforeAppend([]byte{0xff}, m.Properties().ToRawMap()))
+		message.NewMutableMessageBeforeAppend(append([]byte{0xff}, m.IntoMessageProto().Payload[len(m.Payload()):]...), m.Properties().ToRawMap()))
 	_, err = corrupted.Body(context.Background())
 	assert.ErrorIs(t, err, message.ErrMalformedBody)
 	assert.True(t, errors.Is(err, message.ErrMalformedBody))

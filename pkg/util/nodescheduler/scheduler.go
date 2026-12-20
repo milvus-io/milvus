@@ -18,10 +18,8 @@ package nodescheduler
 
 import (
 	"container/heap"
-	"container/list"
 	"context"
 	"math"
-	"reflect"
 	"sync"
 	"time"
 
@@ -50,6 +48,20 @@ type Task interface {
 type TaskHandle interface {
 	Cancel()
 	Wait(context.Context) error
+}
+
+// PriorityTaskHandle is the optional handle extension supported by the
+// schedulers returned by New and Get.
+// Scheduler implementations that wrap their handles should forward this
+// capability when available; TaskHandle and Scheduler remain compatible.
+type PriorityTaskHandle interface {
+	TaskHandle
+	// SetPriority replaces the absolute priority, preserving the current ready
+	// queue age. It never interrupts an execution or advances a retry deadline.
+	// A running task uses the new value only when it requeues. It returns false
+	// after completion; a true result does not imply that the task is runnable.
+	// The built-in handle panics for values outside [MinPriority, MaxPriority].
+	SetPriority(int32) bool
 }
 
 type scheduleErrorKind int
@@ -83,40 +95,53 @@ func DelayUntil(nextRun time.Time) *ScheduleError {
 }
 
 type nodeScheduler struct {
-	ctx    context.Context
-	cancel context.CancelFunc
+	ctx     context.Context
+	cancel  context.CancelFunc
+	stats   *schedulerStats
+	metrics *schedulerMetrics
 
-	mu       sync.Mutex
-	cond     *sync.Cond
-	queue    *list.List
-	delayed  delayedTasks
-	timer    *time.Timer
-	sequence uint64
-	closed   bool
+	mu                 sync.Mutex
+	cond               *sync.Cond
+	oldest             [priorityBands]ageTasks
+	running            [priorityBands]int // Cumulative running attempts at or below each band.
+	ready              readyTasks
+	priorityDispatches int
+	delayed            delayedTasks
+	timer              *time.Timer
+	sequence           uint64
+	closed             bool
 
 	concurrency int
 	workerCount int
 	workers     sync.WaitGroup
+	reporter    sync.WaitGroup
 }
 
 type taskEntry struct {
-	task    Task
-	ctx     context.Context
-	cancel  context.CancelFunc
-	handle  *taskHandle
-	backoff *backoff.ExponentialBackOff // Accessed only by the worker executing this entry.
+	priority    int32
+	readyIndex  int
+	ageIndex    int
+	runningBand int // Admission band for the current attempt; -1 while not running.
+	readyOrder  uint64
+	task        Task
+	ctx         context.Context
+	cancel      context.CancelFunc
+	handle      *taskHandle
+	backoff     *backoff.ExponentialBackOff // Accessed only by the worker executing this entry.
 	// nextRun is the earliest time a delayed (ErrDelay) requeue may execute
 	// again. Zero means the entry may run immediately.
 	nextRun   time.Time
 	heapIndex int
 	order     uint64
-	queued    *list.Element
+	taskType  string
+	queuedAt  time.Time
 }
 
 type taskHandle struct {
-	done       chan struct{}
-	mu         sync.Mutex
-	cancelTask func()
+	done        chan struct{}
+	mu          sync.Mutex
+	cancelTask  func()
+	setPriority func(int32) bool
 }
 
 func (h *taskHandle) Cancel() {
@@ -152,12 +177,15 @@ func New(concurrency int) *nodeScheduler {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	scheduler := &nodeScheduler{
-		ctx:    ctx,
-		cancel: cancel,
-		queue:  list.New(),
+		ctx:     ctx,
+		cancel:  cancel,
+		stats:   newSchedulerStats(concurrency),
+		metrics: newSchedulerMetrics(),
 	}
 	scheduler.cond = sync.NewCond(&scheduler.mu)
 	scheduler.resize(concurrency)
+	scheduler.reporter.Add(1)
+	go scheduler.reportStats()
 	return scheduler
 }
 
@@ -172,7 +200,9 @@ func (s *nodeScheduler) resize(concurrency int) {
 		return
 	}
 
+	s.metrics.adjustConcurrency(concurrency - s.concurrency)
 	s.concurrency = concurrency
+	s.stats.setCapacity(concurrency)
 	if concurrency > s.workerCount {
 		additional := concurrency - s.workerCount
 		s.workerCount += additional
@@ -180,27 +210,33 @@ func (s *nodeScheduler) resize(concurrency int) {
 		for i := 0; i < additional; i++ {
 			go s.runWorker()
 		}
-		return
 	}
-	// Shrinking: wake the excess workers so they observe workerCount > concurrency
-	// and exit from dequeue. Broadcasting is required since an arbitrary number of
-	// workers may need to wake and terminate.
+	// Wake all workers: shrinking retires excess workers, while growing may
+	// unblock existing workers waiting for a priority band's capacity.
 	s.cond.Broadcast()
 }
 
 func (s *nodeScheduler) Submit(task Task, opts ...Option) TaskHandle {
-	backoff := newTaskBackoff(opts...)
+	options := newTaskOptions(opts...)
+	backoff := newTaskBackoff(options)
 	ctx, cancel := context.WithCancel(s.ctx) // #nosec G118 -- task completion invokes the retained cancel function.
 	handle := &taskHandle{done: make(chan struct{})}
 	entry := &taskEntry{
-		task:      task,
-		ctx:       ctx,
-		cancel:    cancel,
-		handle:    handle,
-		heapIndex: -1,
-		backoff:   backoff,
+		task:        task,
+		taskType:    TaskTypeName(task),
+		queuedAt:    time.Now(),
+		priority:    options.priority,
+		readyIndex:  -1,
+		ageIndex:    -1,
+		runningBand: -1,
+		ctx:         ctx,
+		cancel:      cancel,
+		handle:      handle,
+		heapIndex:   -1,
+		backoff:     backoff,
 	}
 	handle.cancelTask = func() { s.cancelTask(entry) }
+	handle.setPriority = func(priority int32) bool { return s.setPriority(entry, priority) }
 
 	s.mu.Lock()
 	if s.closed {
@@ -209,7 +245,9 @@ func (s *nodeScheduler) Submit(task Task, opts ...Option) TaskHandle {
 		return handle
 	}
 	// The queue is intentionally unbounded: Submit must never wait for capacity.
-	entry.queued = s.queue.PushBack(entry)
+	s.enqueueLocked(entry)
+	s.stats.submit(entry.taskType)
+	s.metrics.observeEnqueued(entry.taskType)
 	s.cond.Signal()
 	s.mu.Unlock()
 	return handle
@@ -220,18 +258,26 @@ func (s *nodeScheduler) Close() {
 	if s.closed {
 		s.mu.Unlock()
 		s.workers.Wait()
+		s.reporter.Wait()
 		return
 	}
 
 	s.closed = true
-	for element := s.queue.Front(); element != nil; element = element.Next() {
-		entry := element.Value.(*taskEntry)
-		entry.queued = nil
+	s.metrics.adjustConcurrency(-s.concurrency)
+	for _, entry := range s.ready {
+		entry.readyIndex = -1
+		entry.ageIndex = -1
+		s.stats.cancelQueued(entry.taskType)
+		s.metrics.observeDequeued(entry.taskType, time.Since(entry.queuedAt))
 		s.finishLocked(entry)
 	}
-	s.queue.Init()
+	s.ready = nil
+	s.oldest = [priorityBands]ageTasks{}
 	for len(s.delayed) > 0 {
-		s.finishLocked(heap.Pop(&s.delayed).(*taskEntry))
+		entry := heap.Pop(&s.delayed).(*taskEntry)
+		s.stats.cancelQueued(entry.taskType)
+		s.metrics.observeDequeued(entry.taskType, time.Since(entry.queuedAt))
+		s.finishLocked(entry)
 	}
 	s.delayed = nil
 	if s.timer != nil {
@@ -243,6 +289,7 @@ func (s *nodeScheduler) Close() {
 	s.mu.Unlock()
 
 	s.workers.Wait()
+	s.reporter.Wait()
 }
 
 // cancelTask removes queued/delayed work immediately. A running task owns its
@@ -256,13 +303,16 @@ func (s *nodeScheduler) cancelTask(entry *taskEntry) {
 		return
 	}
 	entry.cancel()
-	if entry.queued != nil {
-		s.queue.Remove(entry.queued)
-		entry.queued = nil
+	if entry.readyIndex >= 0 {
+		s.removeReadyLocked(entry)
+		s.stats.cancelQueued(entry.taskType)
+		s.metrics.observeDequeued(entry.taskType, time.Since(entry.queuedAt))
 		s.finishLocked(entry)
 	} else if entry.heapIndex >= 0 {
 		heap.Remove(&s.delayed, entry.heapIndex)
 		s.resetTimerLocked()
+		s.stats.cancelQueued(entry.taskType)
+		s.metrics.observeDequeued(entry.taskType, time.Since(entry.queuedAt))
 		s.finishLocked(entry)
 	}
 }
@@ -277,6 +327,7 @@ func (s *nodeScheduler) finish(entry *taskEntry) {
 // worker after Execute returns. Completion releases all execution references
 // before waking waiters, even when callers retain the handle indefinitely.
 func (s *nodeScheduler) finishLocked(entry *taskEntry) {
+	s.releaseWorkerLocked(entry)
 	handle := entry.handle
 	entry.cancel()
 	entry.task = nil
@@ -287,6 +338,7 @@ func (s *nodeScheduler) finishLocked(entry *taskEntry) {
 	entry.nextRun = time.Time{}
 	handle.mu.Lock()
 	handle.cancelTask = nil
+	handle.setPriority = nil
 	close(handle.done)
 	handle.mu.Unlock()
 }
@@ -298,12 +350,22 @@ func (s *nodeScheduler) runWorker() {
 		if entry == nil {
 			return
 		}
+		s.metrics.observeDequeued(entry.taskType, time.Since(entry.queuedAt))
 		if entry.ctx.Err() != nil {
+			s.stats.cancelStarted(entry.taskType)
 			s.finish(entry)
 			continue
 		}
 
+		startedAt := time.Now()
+		s.metrics.observeExecutionStarted(entry.taskType)
 		err := entry.task.Execute(entry.ctx)
+		executeDuration := time.Since(startedAt)
+		s.metrics.observeExecutionFinished(
+			entry.taskType,
+			taskExecutionStatus(entry.ctx.Err(), err),
+			executeDuration,
+		)
 		if entry.ctx.Err() != nil {
 			// Context canceled (e.g. shutdown): finish the entry without
 			// requeueing. Note the task itself may not have done its queue
@@ -312,6 +374,7 @@ func (s *nodeScheduler) runWorker() {
 			// is confined to the shutdown path (Submit handles are dropped,
 			// Cancel is never called) and must be drained by the owner before
 			// Close completes; see ViewConfig.Runtime.
+			s.stats.finishCanceled(entry.taskType, executeDuration)
 			s.finish(entry)
 			continue
 		}
@@ -323,16 +386,20 @@ func (s *nodeScheduler) runWorker() {
 			} else {
 				nextRun = time.Now().Add(entry.backoff.NextBackOff())
 			}
-			if s.requeue(entry, nextRun) {
+			if s.requeue(entry, nextRun, executeDuration) {
 				continue
 			}
+			s.stats.finishDelayed(entry.taskType, executeDuration, false)
 			s.finish(entry)
 			continue
 		}
 		if err != nil {
+			s.stats.finishFailed(entry.taskType, executeDuration)
 			mlog.Error(entry.ctx, "node scheduler task failed",
-				mlog.String("taskType", reflect.TypeOf(entry.task).String()),
+				mlog.String("taskType", entry.taskType),
 				mlog.Err(err))
+		} else {
+			s.stats.finishCompleted(entry.taskType, executeDuration)
 		}
 		s.finish(entry)
 	}
@@ -347,24 +414,31 @@ func (s *nodeScheduler) dequeue() *taskEntry {
 			s.workerCount--
 			return nil
 		}
-		if element := s.queue.Front(); element != nil {
-			entry := element.Value.(*taskEntry)
-			s.queue.Remove(element)
-			entry.queued = nil
+		if entry := s.nextReadyLocked(); entry != nil {
+			s.removeReadyLocked(entry)
+			s.stats.start(entry.taskType, time.Since(entry.queuedAt))
+			entry.runningBand = priorityBand(entry.priority)
+			for band := entry.runningBand; band < priorityBands; band++ {
+				s.running[band]++
+			}
 			return entry
 		}
 		s.cond.Wait()
 	}
 }
 
-func (s *nodeScheduler) requeue(entry *taskEntry, nextRun time.Time) bool {
+func (s *nodeScheduler) requeue(entry *taskEntry, nextRun time.Time, executeDuration time.Duration) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.releaseWorkerLocked(entry)
 	if s.closed || entry.ctx.Err() != nil {
 		return false
 	}
+	entry.queuedAt = time.Now()
+	s.stats.finishDelayed(entry.taskType, executeDuration, true)
+	s.metrics.observeEnqueued(entry.taskType)
 	if !nextRun.After(time.Now()) {
-		entry.queued = s.queue.PushBack(entry)
+		s.enqueueLocked(entry)
 		s.cond.Signal()
 		return true
 	}
@@ -406,7 +480,7 @@ func (s *nodeScheduler) promoteDelayed() {
 	promoted := false
 	for len(s.delayed) > 0 && !s.delayed[0].nextRun.After(now) {
 		entry := heap.Pop(&s.delayed).(*taskEntry)
-		entry.queued = s.queue.PushBack(entry)
+		s.enqueueLocked(entry)
 		promoted = true
 	}
 	s.resetTimerLocked()

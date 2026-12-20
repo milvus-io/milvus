@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
+	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -45,7 +46,7 @@ func TestRejectedCopyCleanupIncludesLegacySibling(t *testing.T) {
 	for _, legacyVersion := range []int64{storage.StorageV1, storage.StorageV2} {
 		t.Run(fmt.Sprintf("storage_%d", legacyVersion), func(t *testing.T) {
 			ctx := context.Background()
-			catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 			m, dm := snapshot.BootMetaForRestartWithSnapshot(t, catalog, 100)
 			root := t.TempDir()
 			m.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(root))
@@ -77,7 +78,7 @@ func TestRejectedCopyCleanupIncludesLegacySibling(t *testing.T) {
 			require.NoError(t, m.ChunkManager.Write(ctx, artifact, []byte("completed V2 copy artifact")))
 			patch := mockey.Mock(packed.GetManifestIndexInfosAsync).Return(nil, merr.ErrServiceUnavailable).Build()
 			defer patch.UnPatch()
-			err = copysegment.SyncCopySegmentTask(task, &datapb.QueryCopySegmentResponse{
+			err = copysegment.SyncCopySegmentTask(context.TODO(), task, &datapb.QueryCopySegmentResponse{
 				State: datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
 				SegmentResults: []*datapb.CopySegmentResult{
 					{SegmentId: 2002, ImportedRows: 100, Binlogs: copysegment.MakeTestCopySegmentBinlogs(), IndexInfos: map[int64]*datapb.VectorScalarIndexInfo{6: {BuildId: 6, Version: 1, IndexName: "vec_idx", FieldId: 101, IndexFilePaths: []string{"index.bin"}, IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED}}},
@@ -85,8 +86,9 @@ func TestRejectedCopyCleanupIncludesLegacySibling(t *testing.T) {
 				},
 			}, copies, m, dm.IndexMeta)
 			require.ErrorIs(t, err, merr.ErrServiceUnavailable)
-			require.Empty(t, dm.IndexMeta.GetAllSegmentIndexes(2002))
-			persisted, err := catalog.ListSegmentIndexes(ctx, 100)
+			require.Equal(t, 1, patch.Times(), "legacy worker results must read back the native manifest")
+			require.Empty(t, dm.IndexMeta.GetAllSegmentIndexSummaries(2002))
+			persisted, err := metastore.ListSegmentIndexes(ctx, catalog, 100)
 			require.NoError(t, err)
 			require.Empty(t, persisted)
 			restarted, err := copysegment.NewCopySegmentMeta(ctx, catalog, m, dm.IndexMeta, nil, nil)
@@ -97,13 +99,13 @@ func TestRejectedCopyCleanupIncludesLegacySibling(t *testing.T) {
 			gc := NewGarbageCollector(m, meta.NewMockHandler(), GcOption{Cli: m.ChunkManager, IndexMeta: dm.IndexMeta, AnalyzeMeta: dm.AnalyzeMeta, SnapshotMeta: dm.SnapshotMeta})
 			defer gc.Option.RemoveObjectPool.Release()
 			gc.recycleUnusedIndexFilesV1(ctx)
-			gc.RecycleDroppedSegment(ctx, NewGCManifestReadIO(t), 2001, m.GetSegment(ctx, 2001))
+			gc.RecycleDroppedSegment(ctx, NewGCManifestReadIO(t), 2001)
 			require.Nil(t, m.GetSegment(ctx, 2001))
-			gc.RecycleDroppedSegment(ctx, NewGCManifestReadIO(t), 2002, m.GetSegment(ctx, 2002))
+			gc.RecycleDroppedSegment(ctx, NewGCManifestReadIO(t), 2002)
 			require.Nil(t, m.GetSegment(ctx, 2002))
 			rebooted, rebootedDM := snapshot.BootMetaForRestartWithSnapshot(t, catalog, 100)
 			require.Nil(t, rebooted.GetSegment(ctx, 2002))
-			require.Empty(t, rebootedDM.IndexMeta.GetAllSegmentIndexes(2002))
+			require.Empty(t, rebootedDM.IndexMeta.GetAllSegmentIndexSummaries(2002))
 			// Ordinary GC has no SegmentIndex row for this rejected result. The
 			// persisted task plan must retain ownership after both segment rows retire.
 			exists, err := m.ChunkManager.Exist(ctx, artifact)

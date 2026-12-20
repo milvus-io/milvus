@@ -35,7 +35,7 @@ import (
 // ValidateIndexParams performs structural validation on an index definition.
 // Moved from internal/datacoord so that rootcoord's add-function-field bound-index
 // prepare can share it with datacoord's CreateIndex/AlterIndex/snapshot restore paths.
-func ValidateIndexParams(index *model.Index) error {
+func ValidateIndexParams(index *model.Index, isVectorField bool) error {
 	if err := checkDuplicateKey(index.IndexParams, "indexParams"); err != nil {
 		return err
 	}
@@ -59,6 +59,12 @@ func ValidateIndexParams(index *model.Index) error {
 	}
 	if err := ValidateOffsetCacheIndexParams(indexType, userIndexParams); err != nil {
 		return merr.WrapErrParameterInvalidMsg("invalid offset cache index params: %s", err.Error())
+	}
+	if err := ValidateVisibleIndexParams(isVectorField, indexParams); err != nil {
+		return err
+	}
+	if err := ValidateVisibleIndexParams(isVectorField, userIndexParams); err != nil {
+		return err
 	}
 	return nil
 }
@@ -381,17 +387,26 @@ func FillDimension(field *schemapb.FieldSchema, indexParams map[string]string) e
 	return nil
 }
 
+// ValidateArrayIndexField rejects ARRAY layouts unsupported by scalar indexes.
+// Snapshot restore and index build dispatch bypass the full create-index checks.
+func ValidateArrayIndexField(field *schemapb.FieldSchema) error {
+	if typeutil.IsNestedArrayTypeSchema(field.GetTypeSchema()) {
+		return merr.WrapErrParameterInvalidMsg("indexing recursive ARRAY field %s is not supported", field.GetName())
+	}
+	if field.GetDataType() == schemapb.DataType_Array && field.GetElementNullable() && !typeutil.IsStructSubField(field.GetName()) {
+		return merr.WrapErrParameterInvalidMsg("indexing element-nullable ARRAY field %s is not supported yet", field.GetName())
+	}
+	return nil
+}
+
 // ValidateFieldIndexParams runs the field-aware index validation that the
 // create_index path applies (params size, checker existence, dimension
 // fill+match, data-type compatibility, train-params validation), so the
 // add-function-field bound-index path enforces identical rules at every DDL
 // boundary, including callers that reach rootcoord directly.
 func ValidateFieldIndexParams(field *schemapb.FieldSchema, indexParamsMap map[string]string) error {
-	if typeutil.IsNestedArrayTypeSchema(field.GetTypeSchema()) {
-		return merr.WrapErrParameterInvalidMsg("indexing recursive ARRAY field %s is not supported", field.GetName())
-	}
-	if field.GetDataType() == schemapb.DataType_Array && field.GetElementNullable() {
-		return merr.WrapErrParameterInvalidMsg("indexing element-nullable ARRAY field %s is not supported yet", field.GetName())
+	if err := ValidateArrayIndexField(field); err != nil {
+		return err
 	}
 	if field.GetDataType() == schemapb.DataType_ArrayOfVector {
 		metricType := indexParamsMap[common.MetricTypeKey]
@@ -405,6 +420,9 @@ func ValidateFieldIndexParams(field *schemapb.FieldSchema, indexParamsMap map[st
 	}
 	if err := ValidateWarmupIndexParams(indexParamsMap); err != nil {
 		return merr.WrapErrParameterInvalidMsg("invalid warmup params: %s", err.Error())
+	}
+	if err := ValidateVisibleIndexParams(typeutil.IsVectorType(field.GetDataType()), indexParamsMap); err != nil {
+		return err
 	}
 	indexType := indexParamsMap[common.IndexTypeKey]
 	checker, err := GetIndexCheckerMgrInstance().GetChecker(indexType)

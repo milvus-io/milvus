@@ -196,7 +196,7 @@ CheckAppend(size_t current, size_t count) {
     constexpr auto kLimit =
         static_cast<size_t>(std::numeric_limits<int32_t>::max());
     if (current > kLimit || count > kLimit - current) {
-        ThrowInfo(DataTypeInvalid,
+        ThrowInfo(Unsupported,
                   "sorted index coordinate count {} + {} exceeds int32 "
                   "domain",
                   current,
@@ -210,7 +210,7 @@ MakeNumericOffsets(const std::vector<IndexStructure<T>>& data, size_t count) {
     std::vector<int32_t> result(count, -1);
     if (data.size() >
         static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-        ThrowInfo(DataTypeInvalid,
+        ThrowInfo(Unsupported,
                   "sorted index has too many value entries: {}",
                   data.size());
     }
@@ -243,7 +243,7 @@ MakeStringOffsets(const std::vector<SortedStringPostingList>& postings,
                   size_t count) {
     if (postings.size() >
         static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-        ThrowInfo(DataTypeInvalid,
+        ThrowInfo(Unsupported,
                   "sorted string index has too many unique values: {}",
                   postings.size());
     }
@@ -290,7 +290,7 @@ SortedIndexBuilder<T>::Build(const ScalarBuildInput<T>& input) && {
         const auto n = batch.values.size();
         CheckAppend(total_values, n);
         total_values += n;
-        if (params_.nested || !batch.validity) {
+        if (!batch.validity) {
             valid_values += n;
         } else {
             for (size_t i = 0; i < n; ++i) {
@@ -305,8 +305,7 @@ SortedIndexBuilder<T>::Build(const ScalarBuildInput<T>& input) && {
         validity_.resize(total_num_rows_ + n, true);
         for (size_t i = 0; i < n; ++i) {
             const auto coordinate = total_num_rows_ + i;
-            const bool is_valid =
-                params_.nested || !batch.validity || batch.validity[i];
+            const bool is_valid = !batch.validity || batch.validity[i];
             if (is_valid) {
                 data_.emplace_back(batch.values[i],
                                    static_cast<int32_t>(coordinate));
@@ -346,8 +345,7 @@ SortedStringIndexBuilder::Build(
         validity_.resize(total_num_rows_ + n, true);
         for (size_t i = 0; i < n; ++i) {
             const auto coordinate = total_num_rows_ + i;
-            const bool is_valid =
-                params_.nested || !batch.validity || batch.validity[i];
+            const bool is_valid = !batch.validity || batch.validity[i];
             if (is_valid) {
                 AppendStringPosting(postings_,
                                     batch.values[i],

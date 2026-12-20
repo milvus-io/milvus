@@ -141,6 +141,8 @@ ParseBuildParams(const Config& params,
         ReadDataTypeParam(params, "field_type")
             .value_or(array_builder ? DataType::ARRAY : default_type);
     result.nested = ParseNested(params);
+    result.element_nullable =
+        GetValueFromConfigOrFallback<bool>(params, ELEMENT_NULLABLE, false);
     result.local_dir = ParseString(params, "local_dir");
 
     const auto array_element_type =
@@ -438,12 +440,13 @@ AddArrayByType(milvus::tantivy::TantivyIndexWrapper& engine,
 storage::ArtifactPtr
 FinishBuilder(std::shared_ptr<storage::LocalDirectory> directory,
               std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine,
-              std::vector<size_t> null_offsets) {
+              std::vector<size_t> null_offsets,
+              bool nested) {
     AssertInfo(engine != nullptr, "inverted builder has no writer to seal");
     engine->finish();
     engine.reset();
-    return std::make_unique<InvertedIndexArtifact>(std::move(directory),
-                                                   std::move(null_offsets));
+    return std::make_unique<InvertedIndexArtifact>(
+        std::move(directory), std::move(null_offsets), nested);
 }
 
 }  // namespace
@@ -462,7 +465,8 @@ template <typename T>
 void
 InvertedIndexBuilder<T>::AddBatch(const ScalarBuildBatch<T>& batch) {
     const auto n = batch.values.size();
-    if (params_.nested && batch.validity) {
+    const bool ignore_validity = params_.nested && !params_.element_nullable;
+    if (ignore_validity && batch.validity) {
         for (size_t i = 0; i < n; ++i) {
             AssertInfo(batch.validity[i],
                        "nested inverted input uses flattened element "
@@ -471,7 +475,7 @@ InvertedIndexBuilder<T>::AddBatch(const ScalarBuildBatch<T>& batch) {
         }
     }
     CheckAppend(count_, n);
-    if (params_.nested || !batch.validity) {
+    if (ignore_validity || !batch.validity) {
         AddContiguous(
             *engine_, batch.values.data(), n, count_, params_.single_segment);
         count_ += n;
@@ -510,7 +514,7 @@ InvertedIndexBuilder<T>::AddBatch(const ScalarBuildBatch<T>& batch) {
 template <typename T>
 storage::ArtifactPtr
 InvertedIndexBuilder<T>::Build(const ScalarBuildInput<T>& input) && {
-    if (!params_.nested) {
+    if (!params_.nested || params_.element_nullable) {
         null_offsets_.reserve(
             CountNullOffsets(input, null_offsets_.max_size()));
     }
@@ -520,8 +524,10 @@ InvertedIndexBuilder<T>::Build(const ScalarBuildInput<T>& input) && {
     auto engine = std::exchange(engine_, nullptr);
     auto directory = std::move(directory_);
     auto null_offsets = std::move(null_offsets_);
-    return FinishBuilder(
-        std::move(directory), std::move(engine), std::move(null_offsets));
+    return FinishBuilder(std::move(directory),
+                         std::move(engine),
+                         std::move(null_offsets),
+                         params_.nested);
 }
 
 InvertedArrayIndexBuilder::InvertedArrayIndexBuilder(InvertedBuildParams params)
@@ -583,8 +589,10 @@ InvertedArrayIndexBuilder::Build(const ScalarBuildInput<ArrayView>& input) && {
     auto engine = std::exchange(engine_, nullptr);
     auto directory = std::move(directory_);
     auto null_offsets = std::move(null_offsets_);
-    return FinishBuilder(
-        std::move(directory), std::move(engine), std::move(null_offsets));
+    return FinishBuilder(std::move(directory),
+                         std::move(engine),
+                         std::move(null_offsets),
+                         false);
 }
 
 namespace {

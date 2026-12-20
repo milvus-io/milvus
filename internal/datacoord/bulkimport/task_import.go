@@ -21,18 +21,17 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/cockroachdb/errors"
 	"go.uber.org/atomic"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
-	"github.com/milvus-io/milvus/internal/util/importutilv2/importid"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -130,7 +129,7 @@ func (t *Task) GetTaskNodeID() int64 {
 }
 
 func (t *Task) GetTaskSlot() int64 {
-	return int64(CalculateTaskSlot(t, t.ImportMeta))
+	return int64(CalculateTaskSlot(t, t.ImportMeta, t.Task.Load().GetSegmentTargetBytes()))
 }
 
 func (t *Task) setState(state datapb.ImportTaskStateV2) {
@@ -157,34 +156,67 @@ func (t *Task) setStatsSegmentIDs(segmentIDs []UniqueID) {
 	t.Task.Load().SortedSegmentIDs = segmentIDs
 }
 
-func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster) {
+// All V2 inputs share the V3 basis. Snapshot deletes remain resident
+// independently of the rows read or written.
+func (t *Task) GetTaskResource() taskcommon.Resource {
+	job := t.ImportMeta.GetJob(context.TODO(), t.GetJobID())
+	if job == nil {
+		return taskresource.Default()
+	}
+	basis := t.ioBasis()
+	return taskresource.ImportV2(basis, snapshotDeleteBytes(t, job))
+}
+
+func (t *Task) ioBasis() int64 {
+	record := t.Task.Load()
+	return taskresource.BoundedSegmentBasis(decodedImportBytes(record.GetFileStats()), record.GetSegmentTargetBytes())
+}
+
+// NodeMemoryShare caps only reservations actually enforced by the snapshot
+// allocator. Capping a normal import here would discount outstanding writes.
+func (t *Task) NodeMemoryShare() float64 {
+	files := t.GetFileStats()
+	if len(files) == 0 || files[0].GetImportFile().GetSnapshotSource() == nil {
+		return 0
+	}
+	job := t.ImportMeta.GetJob(context.TODO(), t.GetJobID())
+	if job == nil || importutilv2.IsL0Import(job.GetOptions()) {
+		return 0
+	}
+	return taskresource.ImportTaskNodeMemoryShare()
+}
+
+func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
 	mlog.Info(context.TODO(), "processing pending import task...", WrapTaskLog(t)...)
 	job := t.ImportMeta.GetJob(context.TODO(), t.GetJobID())
+	if job == nil || job.GetState() == internalpb.ImportJobState_Failed || job.GetState() == internalpb.ImportJobState_Completed {
+		return
+	}
 	req, err := AssembleImportRequest(t, job, t.meta, t.alloc)
 	if err != nil {
 		mlog.Warn(context.TODO(), "assemble import request failed", WrapTaskLog(t, mlog.Err(err))...)
-		if errors.Is(err, importid.ErrIDRangeTooSmall) || errors.Is(err, errSnapshotTaskSource) {
-			// Immutable source mismatches and insufficient reservations cannot
-			// be repaired by retrying. Neither the source nor the per-file range
-			// and row count changes by rescheduling, so fail the job now
-			// and keep the precise reason -- otherwise the job stays Importing
-			// (checkImportingJob only advances once every task is Completed) until
-			// tryTimeoutJob overwrites the reason with a generic timeout message.
-			//
-			// Only the job is updated, as in preimport: the checker's tryFailingTasks
-			// marks this task Failed on the next tick.
-			if updateErr := t.ImportMeta.UpdateJob(context.TODO(), t.GetJobID(),
-				UpdateJobState(internalpb.ImportJobState_Failed),
-				UpdateJobReason(err.Error())); updateErr != nil {
-				mlog.Warn(context.TODO(), "failed to mark import job failed after assemble error",
-					WrapTaskLog(t, mlog.Err(updateErr))...)
-			}
+		if merr.IsRetryableErr(err) || merr.IsCanceledOrTimeout(err) {
+			t.retryTimes++
 			return
 		}
-		t.retryTimes++
+		// Non-retryable assemble errors (immutable source, cipher, or ID-range
+		// mismatches) cannot be repaired by rescheduling, so fail the job now
+		// and keep the precise reason -- otherwise the job stays Importing
+		// (checkImportingJob only advances once every task is Completed) until
+		// tryTimeoutJob overwrites the reason with a generic timeout message.
+		//
+		// Only the job is updated, as in preimport: the checker's tryFailingTasks
+		// marks this task Failed on the next tick.
+		if updateErr := t.ImportMeta.UpdateJob(context.TODO(), t.GetJobID(),
+			UpdateJobState(internalpb.ImportJobState_Failed),
+			UpdateJobReason(err.Error())); updateErr != nil {
+			mlog.Warn(context.TODO(), "failed to mark import job failed after assemble error",
+				WrapTaskLog(t, mlog.Err(updateErr))...)
+		}
 		return
 	}
-	err = cluster.CreateImport(nodeID, req, t.GetTaskSlot())
+	req.ReadBasisBytes = t.ioBasis()
+	err = cluster.CreateImport(nodeID, req, req.GetTaskSlot(), resource)
 	if err != nil {
 		mlog.Warn(context.TODO(), "import failed", WrapTaskLog(t, mlog.Err(err))...)
 		t.retryTimes++

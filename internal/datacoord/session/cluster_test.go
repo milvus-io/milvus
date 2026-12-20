@@ -19,20 +19,24 @@ package session
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -211,8 +215,13 @@ func TestCluster_QuerySlot(t *testing.T) {
 		mockNodeManager.EXPECT().GetClient(mock.Anything).Return(mockClient, nil)
 
 		mockClient.EXPECT().QuerySlot(mock.Anything, mock.Anything).Return(&datapb.QuerySlotResponse{
-			Status:         merr.Success(),
-			AvailableSlots: 5,
+			Status:          merr.Success(),
+			AvailableSlots:  5,
+			TotalCpu:        16,
+			AvailableCpu:    12,
+			TotalMemory:     64 << 30,
+			AvailableMemory: 40 << 30,
+			Idle:            true,
 		}, nil)
 
 		// Test
@@ -221,6 +230,13 @@ func TestCluster_QuerySlot(t *testing.T) {
 		assert.Len(t, result, 2)
 		for _, slots := range result {
 			assert.Equal(t, int64(5), slots.AvailableSlots)
+			// Every dimension of the report must reach the scheduler, and reach
+			// the field it was reported as.
+			assert.Equal(t, int64(16), slots.TotalCPU)
+			assert.Equal(t, int64(12), slots.AvailableCPU)
+			assert.Equal(t, int64(64)<<30, slots.TotalMemory)
+			assert.Equal(t, int64(40)<<30, slots.AvailableMemory)
+			assert.True(t, slots.Idle)
 		}
 	})
 
@@ -250,7 +266,7 @@ func TestCluster_Compaction(t *testing.T) {
 		mockClient.EXPECT().CreateTask(mock.Anything, mock.Anything).Return(merr.Success(), nil)
 
 		// Test
-		err := cluster.CreateCompaction(1, &datapb.CompactionPlan{}, 100)
+		err := cluster.CreateCompaction(1, &datapb.CompactionPlan{}, 100, taskcommon.Resource{})
 		assert.NoError(t, err)
 	})
 
@@ -365,7 +381,7 @@ func TestCluster_Import(t *testing.T) {
 		mockClient.EXPECT().CreateTask(mock.Anything, mock.Anything).Return(merr.Success(), nil)
 
 		// Test
-		err := cluster.CreatePreImport(1, &datapb.PreImportRequest{}, 1)
+		err := cluster.CreatePreImport(1, &datapb.PreImportRequest{}, 1, taskcommon.Resource{})
 		assert.NoError(t, err)
 	})
 
@@ -379,7 +395,7 @@ func TestCluster_Import(t *testing.T) {
 		mockClient.EXPECT().CreateTask(mock.Anything, mock.Anything).Return(merr.Success(), nil)
 
 		// Test
-		err := cluster.CreateImport(1, &datapb.ImportRequest{}, 1)
+		err := cluster.CreateImport(1, &datapb.ImportRequest{}, 1, taskcommon.Resource{})
 		assert.NoError(t, err)
 	})
 
@@ -539,6 +555,63 @@ func TestCluster_QueryReshard(t *testing.T) {
 	})
 }
 
+func TestCluster_QueryRefreshExternalCollectionTask(t *testing.T) {
+	finished, err := proto.Marshal(&datapb.RefreshExternalCollectionTaskResponse{
+		State: taskcommon.Finished, KeptSegments: []int64{23},
+		UpdatedSegments: []*datapb.SegmentInfo{{ID: 42}},
+	})
+	require.NoError(t, err)
+	stale, err := proto.Marshal(&datapb.RefreshExternalCollectionTaskResponse{State: taskcommon.InProgress})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name    string
+		state   string
+		reason  string
+		payload []byte
+		wantErr bool
+	}{
+		{"worker gone", taskcommon.Retry.String(), "worker is not exist", nil, false},
+		{"retry with stale payload", taskcommon.Retry.String(), "worker is not exist", stale, false},
+		{"failure without payload", taskcommon.Failed.String(), "invalid manifest", nil, false},
+		{"failure overrides stale result", taskcommon.Failed.String(), "invalid manifest", finished, false},
+		{"in progress with stale result", taskcommon.InProgress.String(), "", finished, false},
+		{"finished", taskcommon.Finished.String(), "", finished, false},
+		{"finished without result", taskcommon.Finished.String(), "", nil, true},
+		{"finished with invalid result", taskcommon.Finished.String(), "", []byte{0xff}, true},
+		{"finished with stale result", taskcommon.Finished.String(), "", stale, true},
+		{"unknown state", "unknown", "", finished, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nm := NewMockNodeManager(t)
+			client := mocks.NewMockDataNodeClient(t)
+			nm.EXPECT().GetClient(int64(1)).Return(client, nil)
+			client.EXPECT().QueryTask(mock.Anything, mock.Anything).Return(&workerpb.QueryTaskResponse{
+				Status:     merr.Success(),
+				Properties: map[string]string{taskcommon.StateKey: tc.state, taskcommon.ReasonKey: tc.reason},
+				Payload:    tc.payload,
+			}, nil)
+			result, err := NewCluster(nm).QueryRefreshExternalCollectionTask(1, 1001)
+			if tc.wantErr {
+				require.Error(t, err)
+				require.Nil(t, result)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.state, result.GetState().String())
+			require.Equal(t, tc.reason, result.GetFailReason())
+			if result.GetState() == taskcommon.Finished {
+				require.Equal(t, []int64{23}, result.GetKeptSegments())
+				require.Len(t, result.GetUpdatedSegments(), 1)
+				require.EqualValues(t, 42, result.GetUpdatedSegments()[0].GetID())
+			} else {
+				require.Empty(t, result.GetKeptSegments())
+				require.Empty(t, result.GetUpdatedSegments())
+			}
+		})
+	}
+}
+
 func TestCluster_QueryImportV3(t *testing.T) {
 	t.Run("retry verdict overrides stale in-progress payload", func(t *testing.T) {
 		mockNodeManager := NewMockNodeManager(t)
@@ -600,7 +673,7 @@ func TestCluster_Index(t *testing.T) {
 		mockClient.EXPECT().CreateTask(mock.Anything, mock.Anything).Return(merr.Success(), nil)
 
 		// Test
-		err := cluster.CreateIndex(1, &workerpb.CreateJobRequest{})
+		err := cluster.CreateIndex(1, &workerpb.CreateJobRequest{}, taskcommon.Resource{})
 		assert.NoError(t, err)
 	})
 
@@ -698,7 +771,7 @@ func TestCluster_Stats(t *testing.T) {
 		mockClient.EXPECT().CreateTask(mock.Anything, mock.Anything).Return(merr.Success(), nil)
 
 		// Test
-		err := cluster.CreateStats(1, &workerpb.CreateStatsRequest{})
+		err := cluster.CreateStats(1, &workerpb.CreateStatsRequest{}, taskcommon.Resource{})
 		assert.NoError(t, err)
 	})
 
@@ -796,7 +869,7 @@ func TestCluster_Analyze(t *testing.T) {
 		mockClient.EXPECT().CreateTask(mock.Anything, mock.Anything).Return(merr.Success(), nil)
 
 		// Test
-		err := cluster.CreateAnalyze(1, &workerpb.AnalyzeRequest{})
+		err := cluster.CreateAnalyze(1, &workerpb.AnalyzeRequest{}, taskcommon.Resource{})
 		assert.NoError(t, err)
 	})
 
@@ -944,7 +1017,7 @@ func TestCluster_CreateProperties(t *testing.T) {
 			PlanID:    1,
 			SlotUsage: 1,
 		}
-		err := cluster.CreateCompaction(1, req, 100)
+		err := cluster.CreateCompaction(1, req, 100, taskcommon.Resource{})
 		assert.NoError(t, err)
 	})
 
@@ -952,7 +1025,7 @@ func TestCluster_CreateProperties(t *testing.T) {
 		req := &datapb.PreImportRequest{
 			TaskID: 1,
 		}
-		err := cluster.CreatePreImport(1, req, 1)
+		err := cluster.CreatePreImport(1, req, 1, taskcommon.Resource{})
 		assert.NoError(t, err)
 	})
 
@@ -960,7 +1033,7 @@ func TestCluster_CreateProperties(t *testing.T) {
 		req := &datapb.ImportRequest{
 			TaskID: 1,
 		}
-		err := cluster.CreateImport(1, req, 1)
+		err := cluster.CreateImport(1, req, 1, taskcommon.Resource{})
 		assert.NoError(t, err)
 	})
 
@@ -971,7 +1044,7 @@ func TestCluster_CreateProperties(t *testing.T) {
 			NumRows:      1000,
 			IndexVersion: 1,
 		}
-		err := cluster.CreateIndex(1, req)
+		err := cluster.CreateIndex(1, req, taskcommon.Resource{})
 		assert.NoError(t, err)
 	})
 
@@ -983,7 +1056,7 @@ func TestCluster_CreateProperties(t *testing.T) {
 			TaskVersion: 1,
 			SubJobType:  indexpb.StatsSubJob_Sort,
 		}
-		err := cluster.CreateStats(1, req)
+		err := cluster.CreateStats(1, req, taskcommon.Resource{})
 		assert.NoError(t, err)
 	})
 
@@ -993,96 +1066,108 @@ func TestCluster_CreateProperties(t *testing.T) {
 			TaskSlot: 1,
 			Version:  1,
 		}
-		err := cluster.CreateAnalyze(1, req)
+		err := cluster.CreateAnalyze(1, req, taskcommon.Resource{})
 		assert.NoError(t, err)
 	})
 }
 
-func TestCluster_CreateProperties_CollectionID(t *testing.T) {
-	const expectedCollectionID int64 = 778899
+func TestCluster_CreateProperties_CollectionLabels(t *testing.T) {
+	const (
+		knownCollectionID   int64 = 778899
+		unknownCollectionID int64 = 112233
+	)
+	lookup := func(collectionID int64) (CollectionLabels, bool) {
+		if collectionID != knownCollectionID {
+			return CollectionLabels{}, false
+		}
+		return CollectionLabels{CollectionName: "docs", DatabaseID: 7, DatabaseName: "analytics"}, true
+	}
 
-	mockNodeManager := NewMockNodeManager(t)
-	cluster := NewCluster(mockNodeManager)
-	mockClient := mocks.NewMockDataNodeClient(t)
-	mockNodeManager.EXPECT().GetClient(mock.Anything).Return(mockClient, nil)
+	// Every task type that names a collection, so a new one that skips the
+	// names fails here.
+	creates := []struct {
+		name   string
+		create func(c Cluster, collectionID int64) error
+	}{
+		{"CreateCompaction", func(c Cluster, collectionID int64) error {
+			return c.CreateCompaction(1, &datapb.CompactionPlan{PlanID: 1, SlotUsage: 1}, collectionID, taskcommon.Resource{})
+		}},
+		{"CreatePreImport", func(c Cluster, collectionID int64) error {
+			return c.CreatePreImport(1, &datapb.PreImportRequest{TaskID: 1, CollectionID: collectionID}, 1, taskcommon.Resource{})
+		}},
+		{"CreateImport", func(c Cluster, collectionID int64) error {
+			return c.CreateImport(1, &datapb.ImportRequest{TaskID: 1, CollectionID: collectionID}, 1, taskcommon.Resource{})
+		}},
+		{"CreatePreImportV3", func(c Cluster, collectionID int64) error {
+			return c.CreatePreImportV3(1, &datapb.PreImportRequest{TaskID: 1, CollectionID: collectionID}, 1, taskcommon.Resource{})
+		}},
+		{"CreateReshard", func(c Cluster, collectionID int64) error {
+			return c.CreateReshard(1, &datapb.ReshardTaskRequest{}, collectionID, taskcommon.Resource{})
+		}},
+		{"CreateImportV3", func(c Cluster, collectionID int64) error {
+			return c.CreateImportV3(1, &datapb.ImportTaskV3Request{}, collectionID, taskcommon.Resource{})
+		}},
+		{"CreateIndex", func(c Cluster, collectionID int64) error {
+			return c.CreateIndex(1, &workerpb.CreateJobRequest{BuildID: 1, CollectionID: collectionID}, taskcommon.Resource{})
+		}},
+		{"CreateStats", func(c Cluster, collectionID int64) error {
+			return c.CreateStats(1, &workerpb.CreateStatsRequest{TaskID: 1, CollectionID: collectionID, SubJobType: indexpb.StatsSubJob_Sort}, taskcommon.Resource{})
+		}},
+		{"CreateAnalyze", func(c Cluster, collectionID int64) error {
+			return c.CreateAnalyze(1, &workerpb.AnalyzeRequest{TaskID: 1, CollectionID: collectionID}, taskcommon.Resource{})
+		}},
+		{"CreateRefreshExternalCollectionTask", func(c Cluster, collectionID int64) error {
+			return c.CreateRefreshExternalCollectionTask(1, &datapb.RefreshExternalCollectionTaskRequest{TaskID: 1, CollectionID: collectionID}, taskcommon.Resource{})
+		}},
+		{"CreateCopySegment", func(c Cluster, collectionID int64) error {
+			return c.CreateCopySegment(1, &datapb.CopySegmentRequest{TaskID: 1}, collectionID, false, taskcommon.Resource{})
+		}},
+	}
 
-	// The expectation is intentionally shared by all sub-tests; testify/mock
-	// allows unlimited calls unless Once/Times is specified.
-	mockClient.EXPECT().CreateTask(mock.Anything, mock.MatchedBy(func(req *workerpb.CreateTaskRequest) bool {
-		props := taskcommon.NewProperties(req.GetProperties())
-		collectionID, err := props.GetCollectionID()
-		return assert.NoError(t, err) && assert.Equal(t, expectedCollectionID, collectionID,
-			"collection_id must be propagated into task properties")
-	})).Return(merr.Success(), nil)
+	// sent dispatches one task and returns the properties the worker received.
+	sent := func(t *testing.T, cluster func(NodeManager) Cluster, create func(Cluster, int64) error, collectionID int64) taskcommon.Properties {
+		mockNodeManager := NewMockNodeManager(t)
+		mockClient := mocks.NewMockDataNodeClient(t)
+		mockNodeManager.EXPECT().GetClient(mock.Anything).Return(mockClient, nil)
+		var props taskcommon.Properties
+		mockClient.EXPECT().CreateTask(mock.Anything, mock.Anything).RunAndReturn(
+			func(_ context.Context, req *workerpb.CreateTaskRequest, _ ...grpc.CallOption) (*commonpb.Status, error) {
+				props = taskcommon.NewProperties(req.GetProperties())
+				return merr.Success(), nil
+			})
+		require.NoError(t, create(cluster(mockNodeManager), collectionID))
+		return props
+	}
+	withLookup := func(nm NodeManager) Cluster { return NewCluster(nm, WithCollectionLabels(lookup)) }
 
-	t.Run("CreateCompaction", func(t *testing.T) {
-		err := cluster.CreateCompaction(1, &datapb.CompactionPlan{PlanID: 1, SlotUsage: 1}, expectedCollectionID)
-		assert.NoError(t, err)
-	})
-
-	t.Run("CreatePreImport", func(t *testing.T) {
-		err := cluster.CreatePreImport(1, &datapb.PreImportRequest{
-			TaskID:       1,
-			CollectionID: expectedCollectionID,
-		}, 1)
-		assert.NoError(t, err)
-	})
-
-	t.Run("CreateImport", func(t *testing.T) {
-		err := cluster.CreateImport(1, &datapb.ImportRequest{
-			TaskID:       1,
-			CollectionID: expectedCollectionID,
-		}, 1)
-		assert.NoError(t, err)
-	})
-
-	t.Run("CreateIndex", func(t *testing.T) {
-		err := cluster.CreateIndex(1, &workerpb.CreateJobRequest{
-			BuildID:      1,
-			TaskSlot:     1,
-			NumRows:      1000,
-			IndexVersion: 1,
-			CollectionID: expectedCollectionID,
+	for _, tc := range creates {
+		t.Run(tc.name+"/known collection carries its names", func(t *testing.T) {
+			props := sent(t, withLookup, tc.create, knownCollectionID)
+			collectionID, err := props.GetCollectionID()
+			assert.NoError(t, err)
+			assert.Equal(t, knownCollectionID, collectionID)
+			assert.Equal(t, "docs", props.GetCollectionName())
+			assert.Equal(t, int64(7), props.GetDatabaseID())
+			assert.Equal(t, "analytics", props.GetDatabaseName())
 		})
+	}
+
+	assertNoNames := func(t *testing.T, props taskcommon.Properties, collectionID int64) {
+		got, err := props.GetCollectionID()
 		assert.NoError(t, err)
+		assert.Equal(t, collectionID, got)
+		assert.NotContains(t, props, taskcommon.CollectionNameKey)
+		assert.NotContains(t, props, taskcommon.DatabaseIDKey)
+		assert.NotContains(t, props, taskcommon.DatabaseNameKey)
+	}
+
+	t.Run("unknown collection keeps only its ID", func(t *testing.T) {
+		assertNoNames(t, sent(t, withLookup, creates[0].create, unknownCollectionID), unknownCollectionID)
 	})
 
-	t.Run("CreateStats", func(t *testing.T) {
-		err := cluster.CreateStats(1, &workerpb.CreateStatsRequest{
-			TaskID:       1,
-			TaskSlot:     1,
-			NumRows:      1000,
-			TaskVersion:  1,
-			SubJobType:   indexpb.StatsSubJob_Sort,
-			CollectionID: expectedCollectionID,
-		})
-		assert.NoError(t, err)
-	})
-
-	t.Run("CreateAnalyze", func(t *testing.T) {
-		err := cluster.CreateAnalyze(1, &workerpb.AnalyzeRequest{
-			TaskID:       1,
-			TaskSlot:     1,
-			Version:      1,
-			CollectionID: expectedCollectionID,
-		})
-		assert.NoError(t, err)
-	})
-
-	t.Run("CreateCopySegment", func(t *testing.T) {
-		err := cluster.CreateCopySegment(1, &datapb.CopySegmentRequest{
-			TaskID:   1,
-			TaskSlot: 1,
-		}, expectedCollectionID, false)
-		assert.NoError(t, err)
-	})
-
-	t.Run("CreateRefreshExternalCollectionTask", func(t *testing.T) {
-		err := cluster.CreateRefreshExternalCollectionTask(1, &datapb.RefreshExternalCollectionTaskRequest{
-			TaskID:       1,
-			CollectionID: expectedCollectionID,
-		})
-		assert.NoError(t, err)
+	t.Run("cluster without a lookup keeps only the ID", func(t *testing.T) {
+		withoutLookup := func(nm NodeManager) Cluster { return NewCluster(nm) }
+		assertNoNames(t, sent(t, withoutLookup, creates[0].create, knownCollectionID), knownCollectionID)
 	})
 }
 
@@ -1265,7 +1350,7 @@ func TestCluster_CopySegment(t *testing.T) {
 			TaskID:   123,
 			TaskSlot: 1,
 		}
-		err := cluster.CreateCopySegment(1, req, 100, false)
+		err := cluster.CreateCopySegment(1, req, 100, false, taskcommon.Resource{})
 		assert.NoError(t, err)
 	})
 
@@ -1283,7 +1368,7 @@ func TestCluster_CopySegment(t *testing.T) {
 			TaskID:   123,
 			TaskSlot: 1,
 		}
-		err := cluster.CreateCopySegment(1, req, 100, true)
+		err := cluster.CreateCopySegment(1, req, 100, true, taskcommon.Resource{})
 		assert.NoError(t, err)
 	})
 
@@ -1299,7 +1384,7 @@ func TestCluster_CopySegment(t *testing.T) {
 			TaskID:   123,
 			TaskSlot: 1,
 		}
-		err := cluster.CreateCopySegment(1, req, 100, false)
+		err := cluster.CreateCopySegment(1, req, 100, false, taskcommon.Resource{})
 		assert.Error(t, err)
 	})
 
@@ -1488,7 +1573,7 @@ func TestClusterCopySegmentSharedIndexCompatibility(t *testing.T) {
 					}
 				}
 			}).Return(merr.Success(), nil)
-			require.NoError(t, cluster.CreateCopySegment(1, req, 300, false))
+			require.NoError(t, cluster.CreateCopySegment(1, req, 300, false, taskcommon.Resource{}))
 			require.Empty(t, req.GetTargets()[0].GetTargetIndexes(), "legacy expansion must not mutate the shared request")
 		})
 	}
@@ -1514,58 +1599,379 @@ func TestCopySegmentSharedDefinitionsPayloadSize(t *testing.T) {
 	t.Logf("100 segments, 27 definitions: shared=%d bytes, legacy=%d bytes", sharedSize, legacySize)
 }
 
-func TestClusterSegmentRootedIndexCapability(t *testing.T) {
-	for _, operation := range []string{"build", "copy"} {
-		for _, tc := range []struct {
-			name       string
-			version    indexpb.IndexStorePathVersion
-			capability bool
-			rpcErr     error
-			status     *commonpb.Status
-		}{
-			{name: "legacy v0", version: 0},
-			{name: "legacy v1", version: 1},
-			{name: "old worker rejects v2", version: 2, status: merr.Success()},
-			{name: "new worker accepts v2", version: 2, capability: true, status: merr.Success()},
-			{name: "capability RPC fails", version: 2, rpcErr: errors.New("timeout")},
-			{name: "worker not ready", version: 2, status: merr.Status(merr.WrapErrServiceNotReady("datanode", 1, "Initializing"))},
-		} {
-			t.Run(operation+"/"+tc.name, func(t *testing.T) {
-				manager := NewMockNodeManager(t)
-				cluster := NewCluster(manager)
-				client := mocks.NewMockDataNodeClient(t)
-				manager.EXPECT().GetClient(int64(1)).Return(client, nil)
-				if tc.version == 2 {
-					client.EXPECT().QuerySlot(mock.Anything, mock.Anything).Return(&datapb.QuerySlotResponse{
-						Status: tc.status, SegmentRootedIndexes: tc.capability,
-					}, tc.rpcErr).Once()
-				}
-				canDispatch := tc.version != 2 || tc.capability
-				if canDispatch {
-					client.EXPECT().CreateTask(mock.Anything, mock.Anything).Return(merr.Success(), nil).Once()
-				}
-				var err error
-				if operation == "build" {
-					err = cluster.CreateIndex(1, &workerpb.CreateJobRequest{BuildID: 123, IndexStorePathVersion: tc.version})
-				} else {
-					err = cluster.CreateCopySegment(1, &datapb.CopySegmentRequest{
-						TaskID:  123,
-						Targets: []*datapb.CopySegmentTarget{{SegmentId: 1, IndexStorePathVersion: tc.version.Enum()}},
-					}, 300, false)
-				}
-				if canDispatch {
-					require.NoError(t, err)
-				} else {
-					require.Error(t, err)
-					client.AssertNotCalled(t, "CreateTask", mock.Anything, mock.Anything)
-					if tc.name == "old worker rejects v2" {
-						require.ErrorIs(t, err, merr.ErrServiceUnimplemented)
-						require.Contains(t, err.Error(), "upgrade all datanodes")
-					} else {
-						require.NotErrorIs(t, err, merr.ErrServiceUnimplemented)
-					}
-				}
-			})
+func TestQuerySlotResourceWireTags(t *testing.T) {
+	descriptor := (&datapb.QuerySlotResponse{}).ProtoReflect().Descriptor()
+	require.True(t, descriptor.ReservedRanges().Has(5))
+	for name, number := range map[protoreflect.Name]protoreflect.FieldNumber{
+		"copy_segment_shared_indexes": 4, "total_cpu": 6, "available_cpu": 7,
+		"total_memory": 8, "available_memory": 9, "idle": 10,
+	} {
+		field := descriptor.Fields().ByName(name)
+		require.NotNil(t, field, name)
+		require.Equal(t, number, field.Number(), name)
+	}
+}
+
+func TestCluster_PKIndexCompaction(t *testing.T) {
+	clusterID := paramtable.Get().CommonCfg.ClusterPrefix.GetValue()
+
+	t.Run("create", func(t *testing.T) {
+		mockNodeManager := NewMockNodeManager(t)
+		cluster := NewCluster(mockNodeManager)
+		mockClient := mocks.NewMockDataNodeClient(t)
+		mockNodeManager.EXPECT().GetClient(int64(1)).Return(mockClient, nil)
+		mockClient.EXPECT().CreateTask(mock.Anything, mock.MatchedBy(func(req *workerpb.CreateTaskRequest) bool {
+			props := taskcommon.NewProperties(req.GetProperties())
+			taskID, err := props.GetTaskID()
+			if err != nil {
+				return false
+			}
+			slot, err := props.GetTaskSlot()
+			if err != nil {
+				return false
+			}
+			return req.GetProperties()[taskcommon.ClusterIDKey] == clusterID &&
+				taskID == 77 && slot == 4 &&
+				req.GetProperties()[taskcommon.TypeKey] == taskcommon.PKIndexCompaction
+		})).Return(merr.Success(), nil)
+
+		err := cluster.CreatePKIndexCompaction(1, &pkindexpb.CompactionRequest{TaskId: 77}, 4, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
+		assert.NoError(t, err)
+	})
+
+	t.Run("create rpc failed", func(t *testing.T) {
+		mockNodeManager := NewMockNodeManager(t)
+		cluster := NewCluster(mockNodeManager)
+		mockClient := mocks.NewMockDataNodeClient(t)
+		mockNodeManager.EXPECT().GetClient(mock.Anything).Return(mockClient, nil)
+		mockClient.EXPECT().CreateTask(mock.Anything, mock.Anything).Return(nil, errors.New("mock err"))
+
+		err := cluster.CreatePKIndexCompaction(1, &pkindexpb.CompactionRequest{TaskId: 77}, 4, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
+		assert.Error(t, err)
+	})
+
+	t.Run("query", func(t *testing.T) {
+		mockNodeManager := NewMockNodeManager(t)
+		cluster := NewCluster(mockNodeManager)
+		mockClient := mocks.NewMockDataNodeClient(t)
+		mockNodeManager.EXPECT().GetClient(int64(1)).Return(mockClient, nil)
+
+		expected := &pkindexpb.CompactionResult{EntriesProcessed: 1234}
+		payload, err := proto.Marshal(expected)
+		assert.NoError(t, err)
+		properties := taskcommon.NewProperties(nil)
+		properties.AppendTaskState(taskcommon.Failed)
+		properties.AppendReason("disk full")
+		mockClient.EXPECT().QueryTask(mock.Anything, mock.MatchedBy(func(req *workerpb.QueryTaskRequest) bool {
+			props := taskcommon.NewProperties(req.GetProperties())
+			taskID, err := props.GetTaskID()
+			return err == nil && taskID == 77 &&
+				req.GetProperties()[taskcommon.ClusterIDKey] == clusterID &&
+				req.GetProperties()[taskcommon.TypeKey] == taskcommon.PKIndexCompaction
+		})).Return(&workerpb.QueryTaskResponse{
+			Status:     merr.Success(),
+			Payload:    payload,
+			Properties: properties,
+		}, nil)
+
+		result, state, reason, err := cluster.QueryPKIndexCompaction(1, 77)
+		assert.NoError(t, err)
+		assert.Equal(t, taskcommon.Failed, state)
+		assert.Equal(t, "disk full", reason)
+		assert.Equal(t, int64(1234), result.GetEntriesProcessed())
+	})
+
+	t.Run("query without payload", func(t *testing.T) {
+		query := func(state taskcommon.State, withState bool) (*pkindexpb.CompactionResult, taskcommon.State, error) {
+			mockNodeManager := NewMockNodeManager(t)
+			cluster := NewCluster(mockNodeManager)
+			mockClient := mocks.NewMockDataNodeClient(t)
+			mockNodeManager.EXPECT().GetClient(mock.Anything).Return(mockClient, nil)
+			properties := taskcommon.NewProperties(nil)
+			if withState {
+				properties.AppendTaskState(state)
+			}
+			mockClient.EXPECT().QueryTask(mock.Anything, mock.Anything).Return(&workerpb.QueryTaskResponse{
+				Status:     merr.Success(),
+				Properties: properties,
+			}, nil)
+			result, got, _, err := cluster.QueryPKIndexCompaction(1, 77)
+			return result, got, err
 		}
+
+		for _, state := range []taskcommon.State{taskcommon.Finished, taskcommon.Failed} {
+			result, got, err := query(state, true)
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), "state without payload")
+			assert.Nil(t, result)
+			assert.Equal(t, taskcommon.None, got)
+		}
+
+		result, got, err := query(taskcommon.InProgress, true)
+		assert.NoError(t, err)
+		assert.NotNil(t, result)
+		assert.Equal(t, taskcommon.InProgress, got)
+
+		result, _, err = query(taskcommon.None, false)
+		assert.Error(t, err)
+		assert.Nil(t, result)
+	})
+
+	t.Run("query rpc failed", func(t *testing.T) {
+		mockNodeManager := NewMockNodeManager(t)
+		cluster := NewCluster(mockNodeManager)
+		mockClient := mocks.NewMockDataNodeClient(t)
+		mockNodeManager.EXPECT().GetClient(mock.Anything).Return(mockClient, nil)
+		mockClient.EXPECT().QueryTask(mock.Anything, mock.Anything).Return(nil, errors.New("mock err"))
+
+		result, state, _, err := cluster.QueryPKIndexCompaction(1, 77)
+		assert.Error(t, err)
+		assert.Nil(t, result)
+		assert.Equal(t, taskcommon.None, state)
+	})
+
+	t.Run("drop", func(t *testing.T) {
+		mockNodeManager := NewMockNodeManager(t)
+		cluster := NewCluster(mockNodeManager)
+		mockClient := mocks.NewMockDataNodeClient(t)
+		mockNodeManager.EXPECT().GetClient(int64(1)).Return(mockClient, nil)
+		mockClient.EXPECT().DropTask(mock.Anything, mock.MatchedBy(func(req *workerpb.DropTaskRequest) bool {
+			props := taskcommon.NewProperties(req.GetProperties())
+			taskID, err := props.GetTaskID()
+			return err == nil && taskID == 77 &&
+				req.GetProperties()[taskcommon.ClusterIDKey] == clusterID &&
+				req.GetProperties()[taskcommon.TypeKey] == taskcommon.PKIndexCompaction
+		})).Return(merr.Success(), nil)
+
+		assert.NoError(t, cluster.DropPKIndexCompaction(1, 77))
+	})
+
+	t.Run("drop rpc failed", func(t *testing.T) {
+		mockNodeManager := NewMockNodeManager(t)
+		cluster := NewCluster(mockNodeManager)
+		mockClient := mocks.NewMockDataNodeClient(t)
+		mockNodeManager.EXPECT().GetClient(mock.Anything).Return(mockClient, nil)
+		mockClient.EXPECT().DropTask(mock.Anything, mock.Anything).Return(nil, errors.New("mock err"))
+
+		assert.Error(t, cluster.DropPKIndexCompaction(1, 77))
+	})
+}
+
+func TestClusterDispatchSegmentRootedIndexes(t *testing.T) {
+	const version = indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED
+	manager := NewMockNodeManager(t)
+	cluster := NewCluster(manager)
+	client := mocks.NewMockDataNodeClient(t)
+	manager.EXPECT().GetClient(int64(1)).Return(client, nil)
+
+	build := &workerpb.CreateJobRequest{BuildID: 123, IndexStorePathVersion: version}
+	client.EXPECT().CreateTask(mock.Anything, mock.Anything).Run(func(_ context.Context, wire *workerpb.CreateTaskRequest, _ ...grpc.CallOption) {
+		decoded := &workerpb.CreateJobRequest{}
+		require.NoError(t, proto.Unmarshal(wire.GetPayload(), decoded))
+		require.True(t, proto.Equal(build, decoded))
+	}).Return(merr.Success(), nil).Once()
+	require.NoError(t, cluster.CreateIndex(1, build, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
+
+	restore := &datapb.CopySegmentRequest{
+		TaskID:  124,
+		Targets: []*datapb.CopySegmentTarget{{SegmentId: 1, IndexStorePathVersion: version.Enum()}},
+	}
+	client.EXPECT().CreateTask(mock.Anything, mock.Anything).Run(func(_ context.Context, wire *workerpb.CreateTaskRequest, _ ...grpc.CallOption) {
+		decoded := &datapb.CopySegmentRequest{}
+		require.NoError(t, proto.Unmarshal(wire.GetPayload(), decoded))
+		require.True(t, proto.Equal(restore, decoded))
+	}).Return(merr.Success(), nil).Once()
+	require.NoError(t, cluster.CreateCopySegment(1, restore, 300, false, taskcommon.Resource{CPU: 1, Memory: 64 << 20}))
+}
+
+// captureCreateTaskProperties dispatches one Create* call against a mock client
+// and returns the properties the worker would receive.
+func captureCreateTaskProperties(t *testing.T, call func(Cluster) error) taskcommon.Properties {
+	var sent taskcommon.Properties
+	mockNodeManager := NewMockNodeManager(t)
+	mockClient := mocks.NewMockDataNodeClient(t)
+	mockNodeManager.EXPECT().GetClient(mock.Anything).Return(mockClient, nil)
+	mockClient.EXPECT().CreateTask(mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, req *workerpb.CreateTaskRequest, _ ...grpc.CallOption) (*commonpb.Status, error) {
+			sent = taskcommon.NewProperties(req.GetProperties())
+			return merr.Success(), nil
+		})
+	assert.NoError(t, call(NewCluster(mockNodeManager)))
+	return sent
+}
+
+// TestCluster_TaskResourcePropagation proves every Create* dispatch puts the
+// resource it was handed into the CreateTask properties beside task_slot. The
+// payload protos carry no resource fields, so this is the only channel.
+func TestCluster_TaskResourcePropagation(t *testing.T) {
+	cases := []struct {
+		name     string
+		resource taskcommon.Resource
+		call     func(Cluster, taskcommon.Resource) error
+	}{
+		{"CreatePKIndexCompaction", taskcommon.Resource{CPU: 3, Memory: 99 << 20}, func(c Cluster, r taskcommon.Resource) error {
+			return c.CreatePKIndexCompaction(1, &pkindexpb.CompactionRequest{TaskId: 1, CollectionId: 100}, 4, r)
+		}},
+		{"CreateCompaction", taskcommon.Resource{CPU: 2, Memory: 1 << 30}, func(c Cluster, r taskcommon.Resource) error {
+			return c.CreateCompaction(1, &datapb.CompactionPlan{PlanID: 1, SlotUsage: 1}, 100, r)
+		}},
+		{"CreatePreImport", taskcommon.Resource{CPU: 3, Memory: 2 << 30}, func(c Cluster, r taskcommon.Resource) error {
+			return c.CreatePreImport(1, &datapb.PreImportRequest{TaskID: 1}, 1, r)
+		}},
+		{"CreateImport", taskcommon.Resource{CPU: 4, Memory: 3 << 30}, func(c Cluster, r taskcommon.Resource) error {
+			return c.CreateImport(1, &datapb.ImportRequest{TaskID: 1}, 1, r)
+		}},
+		{"CreateIndex", taskcommon.Resource{CPU: 5, Memory: 4 << 30}, func(c Cluster, r taskcommon.Resource) error {
+			return c.CreateIndex(1, &workerpb.CreateJobRequest{BuildID: 1, TaskSlot: 1, IndexVersion: 1}, r)
+		}},
+		{"CreateStats", taskcommon.Resource{CPU: 6, Memory: 5 << 30}, func(c Cluster, r taskcommon.Resource) error {
+			return c.CreateStats(1, &workerpb.CreateStatsRequest{
+				TaskID: 1, TaskSlot: 1, TaskVersion: 1, SubJobType: indexpb.StatsSubJob_Sort,
+			}, r)
+		}},
+		{"CreateAnalyze", taskcommon.Resource{CPU: 7, Memory: 6 << 30}, func(c Cluster, r taskcommon.Resource) error {
+			return c.CreateAnalyze(1, &workerpb.AnalyzeRequest{TaskID: 1, TaskSlot: 1, Version: 1}, r)
+		}},
+		{"CreateCopySegment", taskcommon.Resource{CPU: 8, Memory: 7 << 30}, func(c Cluster, r taskcommon.Resource) error {
+			return c.CreateCopySegment(1, &datapb.CopySegmentRequest{TaskID: 1, TaskSlot: 1}, 100, false, r)
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			props := captureCreateTaskProperties(t, func(c Cluster) error { return tc.call(c, tc.resource) })
+			assert.Equal(t, strconv.FormatInt(tc.resource.CPU, 10), props[taskcommon.CPUKey])
+			assert.Equal(t, strconv.FormatInt(tc.resource.Memory, 10), props[taskcommon.MemoryKey])
+
+			// And the worker reads back exactly what was placed.
+			got, err := props.GetTaskResource()
+			assert.NoError(t, err)
+			assert.Equal(t, tc.resource, got)
+		})
+	}
+}
+
+// TestCluster_ZeroTaskResourceIsExplicit pins that a zero estimate is still
+// written, so a worker talking to a current coordinator never has to tell
+// "priced at zero" apart from "key absent".
+func TestCluster_ZeroTaskResourceIsExplicit(t *testing.T) {
+	props := captureCreateTaskProperties(t, func(c Cluster) error {
+		return c.CreateCompaction(1, &datapb.CompactionPlan{PlanID: 1}, 100, taskcommon.Resource{})
+	})
+	assert.Equal(t, "0", props[taskcommon.CPUKey])
+	assert.Equal(t, "0", props[taskcommon.MemoryKey])
+}
+
+// TestCluster_RefreshExternalCollectionCarriesResource pins that the refresh
+// task ships its estimate like every other task, so the DataNode books it.
+func TestCluster_RefreshExternalCollectionCarriesResource(t *testing.T) {
+	props := captureCreateTaskProperties(t, func(c Cluster) error {
+		return c.CreateRefreshExternalCollectionTask(1, &datapb.RefreshExternalCollectionTaskRequest{
+			TaskID: 1, CollectionID: 100,
+		}, taskcommon.Resource{CPU: 1, Memory: 1 << 30})
+	})
+	assert.Equal(t, "1", props[taskcommon.CPUKey])
+	assert.Equal(t, fmt.Sprint(int64(1)<<30), props[taskcommon.MemoryKey])
+}
+
+func TestCluster_SnapshotExportCopy(t *testing.T) {
+	c := &cluster{}
+	req := &datapb.SnapshotExportCopyRequest{TaskId: 17}
+	defer mockey.Mock((*cluster).createTask).To(func(_ *cluster, nodeID int64, payload proto.Message, p taskcommon.Properties) error {
+		assert.Equal(t, int64(5), nodeID)
+		assert.Same(t, req, payload)
+		typ, err := p.GetTaskType()
+		require.NoError(t, err)
+		assert.Equal(t, taskcommon.SnapshotExportCopy, typ)
+		slots, err := p.GetTaskSlot()
+		require.NoError(t, err)
+		assert.Equal(t, max(req.GetTaskSlot(), 1), slots)
+		gotResource, err := p.GetTaskResource()
+		require.NoError(t, err)
+		assert.Equal(t, taskcommon.Resource{CPU: 2, Memory: 64 << 20}, gotResource)
+		return nil
+	}).Build().UnPatch()
+	for _, slots := range []int64{0, 1, 8} {
+		req.TaskSlot = slots
+		require.NoError(t, c.CreateSnapshotExportCopy(5, req, taskcommon.Resource{CPU: 2, Memory: 64 << 20}))
+	}
+	defer mockey.Mock((*cluster).dropTask).To(func(_ *cluster, nodeID int64, p taskcommon.Properties) error {
+		assert.Equal(t, snapshotExportProperties(17), p)
+		assert.EqualValues(t, 5, nodeID)
+		return nil
+	}).Build().UnPatch()
+	require.NoError(t, c.DropSnapshotExportCopy(5, 17))
+	wire := func(state datapb.ImportTaskStateV2, status *commonpb.Status) []byte {
+		payload, err := proto.Marshal(&datapb.SnapshotExportCopyResponse{
+			Status: status, TaskId: 17, State: state, Reason: "worker reason",
+			CopiedFiles: 3, TotalFiles: 3, CopiedBytes: 42,
+		})
+		require.NoError(t, err)
+		return payload
+	}
+	completed := wire(datapb.ImportTaskStateV2_Completed, merr.Success())
+	for _, tc := range []struct {
+		name     string
+		state    string
+		payload  []byte
+		queryErr error
+		wantErr  bool
+	}{
+		{"none", taskcommon.None.String(), nil, nil, false},
+		{"queued ignores payload", taskcommon.Init.String(), []byte{0xff}, nil, false},
+		{"retry", taskcommon.Retry.String(), nil, nil, false},
+		{"running without payload", taskcommon.InProgress.String(), nil, nil, false},
+		{"running empty payload", taskcommon.InProgress.String(), []byte{}, nil, false},
+		{"progress", taskcommon.InProgress.String(), wire(datapb.ImportTaskStateV2_InProgress, merr.Success()), nil, false},
+		{"completed", taskcommon.Finished.String(), completed, nil, false},
+		{"failed without payload", taskcommon.Failed.String(), nil, nil, false},
+		{"failed payload", taskcommon.Failed.String(), wire(datapb.ImportTaskStateV2_Failed, merr.Success()), nil, false},
+		{"transport", taskcommon.Init.String(), nil, context.DeadlineExceeded, true},
+		{"missing state", "", completed, nil, true},
+		{"invalid state", "invalid", completed, nil, true},
+		{"missing completion", taskcommon.Finished.String(), nil, nil, true},
+		{"malformed", taskcommon.Finished.String(), []byte{0xff}, nil, true},
+		{"worker missing", taskcommon.Finished.String(), wire(datapb.ImportTaskStateV2_Completed, merr.Status(merr.ErrImportSysFailed)), nil, true},
+		{"running with completion", taskcommon.InProgress.String(), completed, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			properties := taskcommon.NewProperties(nil)
+			properties.AppendReason("manager reason")
+			if tc.state != "" {
+				properties[taskcommon.StateKey] = tc.state
+			}
+			defer mockey.Mock((*cluster).queryTask).Return(&workerpb.QueryTaskResponse{
+				Status: merr.Success(), Properties: properties, Payload: tc.payload,
+			}, tc.queryErr).Build().UnPatch()
+			response, err := c.QuerySnapshotExportCopy(5, 17)
+			if tc.wantErr {
+				require.Error(t, err)
+				if tc.queryErr != nil {
+					require.ErrorIs(t, err, tc.queryErr)
+				}
+				if tc.name == "worker missing" {
+					require.ErrorIs(t, err, merr.ErrImportSysFailed)
+				}
+				return
+			}
+			require.NoError(t, err)
+			state, err := properties.GetTaskState()
+			require.NoError(t, err)
+			assert.Equal(t, int64(17), response.GetTaskId())
+			assert.NoError(t, merr.Error(response.GetStatus()))
+			if tc.name == "progress" || tc.name == "completed" || tc.name == "failed payload" || tc.name == "running with completion" {
+				want := &datapb.SnapshotExportCopyResponse{}
+				require.NoError(t, proto.Unmarshal(tc.payload, want))
+				assert.Equal(t, want.GetState(), response.GetState())
+				assert.EqualValues(t, 42, response.GetCopiedBytes())
+				assert.EqualValues(t, 3, response.GetCopiedFiles())
+				assert.EqualValues(t, 3, response.GetTotalFiles())
+				assert.Equal(t, "worker reason", response.GetReason())
+			} else {
+				assert.Equal(t, taskcommon.ToImportState(state), response.GetState())
+				assert.Zero(t, response.GetCopiedFiles())
+				assert.Equal(t, "manager reason", response.GetReason())
+			}
+		})
 	}
 }

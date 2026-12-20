@@ -31,7 +31,19 @@ inline constexpr std::string_view kValidBitset = "valid_bitset";
 inline constexpr std::string_view kIdxToOffsets = "idx_to_offsets";
 inline constexpr std::string_view kVersion = "version";
 
+// Version 1 and 2 share one byte layout. String and posting offsets are stored
+// modulo 2^32 (see SortedStringOffsetTable). Version 2 is written only when at
+// least one stored offset wrapped, so readers that predate wrapped offsets
+// reject the payload instead of misreading it. Old writers produced wrapped
+// offsets under version 1, so readers treat both versions the same way.
 inline constexpr uint32_t kStringVersion = 1;
+inline constexpr uint32_t kStringWrappedVersion = 2;
+
+inline constexpr bool
+IsSupportedStringVersion(uint32_t version) {
+    return version == kStringVersion || version == kStringWrappedVersion;
+}
+
 inline constexpr uint64_t kStringMagic = 0x5354524E47534F52ULL;
 
 }  // namespace milvus::index::sort_format

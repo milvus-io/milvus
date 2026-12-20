@@ -43,6 +43,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
+	"github.com/milvus-io/milvus/internal/datanode/util"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/mocks/flushcommon/mock_util"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -318,6 +319,7 @@ func buildBumpFixture(t *testing.T, opts ...fixtureOpt) *bumpFixture {
 		if spec.fill != nil {
 			spec.fill(i, ts, values)
 		}
+		pk = values[bumpFxPKField]
 		var pkValue storage.PrimaryKey
 		if spec.varCharPK {
 			pkValue = storage.NewVarCharPrimaryKey(pk.(string))
@@ -340,14 +342,15 @@ func buildBumpFixture(t *testing.T, opts ...fixtureOpt) *bumpFixture {
 	written := segments[0]
 
 	segment := &datapb.CompactionSegmentBinlogs{
-		CollectionID:    CollectionID,
-		PartitionID:     PartitionID,
-		SegmentID:       written.GetSegmentID(),
-		FieldBinlogs:    written.GetInsertLogs(),
-		InsertChannel:   "bump_ut_channel",
-		StorageVersion:  written.GetStorageVersion(),
-		Manifest:        written.GetManifest(),
-		CommitTimestamp: spec.commitTs,
+		CollectionID:      CollectionID,
+		PartitionID:       PartitionID,
+		SegmentID:         written.GetSegmentID(),
+		FieldBinlogs:      written.GetInsertLogs(),
+		InsertChannel:     "bump_ut_channel",
+		StorageVersion:    written.GetStorageVersion(),
+		Manifest:          written.GetManifest(),
+		CommitTimestamp:   spec.commitTs,
+		FieldLogicalSizes: written.GetStats().GetFieldLogicalSizes(),
 	}
 
 	// Real V3 deltalog: production recipe from BulkPackWriterV3.writeDelta.
@@ -920,6 +923,12 @@ func TestBumpUTLegacyCoordinatorGetsCompleteManifest(t *testing.T) {
 	}
 	expected := expectedBM25SparseRows(t, fix.targetSchema, fix.targetSchema.GetFunctions()[0], texts)
 	requireSparseRows(t, fix, seg.GetManifest(), 102, len(fix.rows), expected)
+	var payload uint64
+	for _, row := range expected {
+		payload += uint64(len(row))
+	}
+	require.Equal(t, []int64{102}, seg.GetFieldLogicalSizeUpdateIds())
+	require.Equal(t, map[int64]*datapb.FieldLogicalSize{102: {PayloadBytes: payload}}, seg.GetStats().GetFieldLogicalSizes().GetFields())
 	stats, err := packed.NewStatsResolver(seg.GetManifest(), fix.cfg).BM25StatsPaths()
 	require.NoError(t, err)
 	require.NotEmpty(t, stats[102])
@@ -1122,6 +1131,13 @@ func TestBumpUTAdditiveMixedColumns(t *testing.T) {
 	verifySegmentData(t, fix.cfg, manifest, readSchema, want)
 	verifyManifestFields(t, fix.cfg, manifest, []int64{nullID, defID, textID}, nil)
 	require.EqualValues(t, 3, seg.GetStats().GetInsertBinlogCount())
+	require.ElementsMatch(t, []int64{nullID, defID, textID}, seg.GetFieldLogicalSizeUpdateIds())
+	sizes := seg.GetStats().GetFieldLogicalSizes()
+	n := uint64(len(fix.rows))
+	require.EqualValues(t, n, sizes.GetRowCount())
+	require.Equal(t, map[int64]*datapb.FieldLogicalSize{
+		nullID: {ValidityBits: n}, defID: {PayloadBytes: 8 * n, ValidityBits: n}, textID: {ValidityBits: n},
+	}, sizes.GetFields())
 }
 
 // [A4][S0] BM25 materialization: sparse output present for every row and the
@@ -1481,9 +1497,7 @@ func TestBumpUTFullRewriteAllRowsDeleted(t *testing.T) {
 	require.Empty(t, fix.keptRows())
 
 	textIndexCalls := 0
-	patch := mockey.Mock(createTextIndex).To(func(_ context.Context, _ storage.ChunkManager, _ *datapb.CompactionPlan, _ compaction.Params,
-		_ int64, _ int64, _ int64, _ int64, _ int64, _ *datapb.CompactionSegment,
-	) (map[int64]*datapb.TextIndexStats, error) {
+	patch := mockey.Mock((*compactionTextIndexes).build).To(func(_ *compactionTextIndexes, _ context.Context, _ *datapb.CompactionSegment, _ []*schemapb.FieldSchema, _ util.SortedTextColumns) (map[int64]*datapb.TextIndexStats, error) {
 		textIndexCalls++
 		return nil, nil
 	}).Build()
@@ -1492,6 +1506,7 @@ func TestBumpUTFullRewriteAllRowsDeleted(t *testing.T) {
 	seg := runCompact(t, fix)
 	require.EqualValues(t, 0, seg.GetNumOfRows())
 	require.Empty(t, seg.GetManifest())
+	require.Nil(t, seg.GetStats().GetFieldLogicalSizes())
 	require.Zero(t, textIndexCalls, "text index must not run for an empty rewrite")
 }
 
@@ -1730,6 +1745,45 @@ func fullRewriteFixture(t *testing.T) *bumpFixture {
 	)
 }
 
+func TestBumpWriterFormat(t *testing.T) {
+	for _, path := range []struct {
+		name    string
+		fixture func(*testing.T) *bumpFixture
+	}{
+		{"append", additiveFixture},
+		{"rewrite", fullRewriteFixture},
+	} {
+		for _, tc := range []struct{ plan, local string }{
+			{"parquet", "vortex"},
+			{"", "parquet"},
+		} {
+			t.Run(fmt.Sprintf("%s/plan=%s/local=%s", path.name, tc.plan, tc.local), func(t *testing.T) {
+				setupBumpUTEnv(t)
+				fix := path.fixture(t)
+				key := paramtable.Get().DataNodeCfg.StorageFormat.Key
+				require.NoError(t, paramtable.Get().Save(key, tc.local))
+				defer paramtable.Get().Reset(key)
+				fix.task.compactionParams.StorageFormat = tc.plan
+
+				var formats []string
+				var original func([]storagecommon.ColumnGroup, string) []storagecommon.ColumnGroup
+				patch := mockey.Mock(storagecommon.FillColumnGroupFormats).To(func(groups []storagecommon.ColumnGroup, format string) []storagecommon.ColumnGroup {
+					formats = append(formats, format)
+					return original(groups, format)
+				}).Origin(&original).Build()
+				defer patch.UnPatch()
+
+				_, err := fix.task.Compact()
+				require.NoError(t, err)
+				require.NotEmpty(t, formats)
+				for _, format := range formats {
+					require.Equal(t, "parquet", format)
+				}
+			})
+		}
+	}
+}
+
 // [A12][S1] additive writer.Write fails mid-flight: the lease must Abort the
 // writer, never Close it, and the source segment must stay untouched.
 func TestBumpUTFaultAdditiveWriteError(t *testing.T) {
@@ -1846,33 +1900,47 @@ func TestBumpUTFaultAdditivePluginContextError(t *testing.T) {
 	verifySourceIntact(t, fix)
 }
 
-// faultRecordReader fails immediately on Next.
-type faultRecordReader struct{ err error }
+// Return one real batch before the injected read failure so the replacement
+// writer has pending rows when the task unwinds.
+type faultRecordReader struct {
+	storage.RecordReader
+	read bool
+}
 
-func (r *faultRecordReader) Next() (storage.Record, error) { return nil, r.err }
-func (r *faultRecordReader) Close() error                  { return nil }
+func (r *faultRecordReader) Next() (storage.Record, error) {
+	if r.read {
+		return nil, errBumpUTInjected
+	}
+	r.read = true
+	return r.RecordReader.Next()
+}
 
-// [F14][S1] full-rewrite reader fails: error propagates, source intact.
 func TestBumpUTFaultFullRewriteReaderError(t *testing.T) {
 	setupBumpUTEnv(t)
 	fix := fullRewriteFixture(t)
+	reader, _, err := fix.task.openRecordReader(fix.segment, fix.targetSchema)
+	require.NoError(t, err)
 	patch := mockey.Mock(newCompactionSegmentRecordReaderWithFields).
-		Return(&faultRecordReader{err: errBumpUTInjected}, nil, nil).Build()
+		Return(&faultRecordReader{RecordReader: reader}, nil, nil).Build()
 	defer patch.UnPatch()
+	commit := mockey.Mock(packed.CommitManifestUpdates).Return("", errBumpUTInjected).Build()
+	defer commit.UnPatch()
 
-	_, err := fix.task.Compact()
+	_, err = fix.task.Compact()
 	require.ErrorIs(t, err, errBumpUTInjected)
+	require.Zero(t, commit.Times(), "a partial replacement must not publish a manifest")
 	verifySourceIntact(t, fix)
 }
 
 // faultBinlogWriter is a storage.BinlogRecordWriter with injectable failures.
 type faultBinlogWriter struct {
-	writeErr error
-	closeErr error
-	statsLog *datapb.FieldBinlog
-	manifest string
-	schema   *schemapb.CollectionSchema
-	rows     int64
+	closes, aborts int
+	writeErr       error
+	closeErr       error
+	statsLog       *datapb.FieldBinlog
+	manifest       string
+	schema         *schemapb.CollectionSchema
+	rows           int64
 }
 
 func (w *faultBinlogWriter) Write(r storage.Record) error {
@@ -1882,7 +1950,12 @@ func (w *faultBinlogWriter) Write(r storage.Record) error {
 	w.rows += int64(r.Len())
 	return nil
 }
-func (w *faultBinlogWriter) Close() error { return w.closeErr }
+func (w *faultBinlogWriter) Abort() { w.aborts++ }
+func (w *faultBinlogWriter) Close() error {
+	w.closes++
+	return w.closeErr
+}
+
 func (w *faultBinlogWriter) GetLogs() (map[storage.FieldID]*datapb.FieldBinlog, *datapb.FieldBinlog, map[storage.FieldID]*datapb.FieldBinlog, string, []int64) {
 	return map[storage.FieldID]*datapb.FieldBinlog{}, w.statsLog, nil, w.manifest, nil
 }
@@ -1904,6 +1977,8 @@ func TestBumpUTFaultFullRewriteWriteError(t *testing.T) {
 
 	_, err := fix.task.Compact()
 	require.ErrorIs(t, err, errBumpUTInjected)
+	require.Equal(t, 0, fw.closes)
+	require.Equal(t, 1, fw.aborts)
 	verifySourceIntact(t, fix)
 }
 
@@ -1917,6 +1992,8 @@ func TestBumpUTFaultFullRewriteCloseError(t *testing.T) {
 
 	_, err := fix.task.Compact()
 	require.ErrorIs(t, err, errBumpUTInjected)
+	require.Equal(t, 1, fw.closes)
+	require.Equal(t, 1, fw.aborts)
 	verifySourceIntact(t, fix)
 }
 
@@ -1966,9 +2043,7 @@ func TestBumpUTFaultFullRewriteLOBMergeError(t *testing.T) {
 func TestBumpUTFaultFullRewriteTextIndexError(t *testing.T) {
 	setupBumpUTEnv(t)
 	fix := fullRewriteFixture(t)
-	patch := mockey.Mock(createTextIndex).To(func(_ context.Context, _ storage.ChunkManager, _ *datapb.CompactionPlan, _ compaction.Params,
-		_ int64, _ int64, _ int64, _ int64, _ int64, _ *datapb.CompactionSegment,
-	) (map[int64]*datapb.TextIndexStats, error) {
+	patch := mockey.Mock((*compactionTextIndexes).build).To(func(_ *compactionTextIndexes, _ context.Context, _ *datapb.CompactionSegment, _ []*schemapb.FieldSchema, _ util.SortedTextColumns) (map[int64]*datapb.TextIndexStats, error) {
 		return nil, errBumpUTInjected
 	}).Build()
 	defer patch.UnPatch()
@@ -2056,9 +2131,7 @@ func TestBumpUTFaultFullRewriteCompressError(t *testing.T) {
 func TestBumpUTFaultFullRewriteTextStatsCommitError(t *testing.T) {
 	setupBumpUTEnv(t)
 	fix := fullRewriteFixture(t)
-	textPatch := mockey.Mock(createTextIndex).To(func(_ context.Context, _ storage.ChunkManager, _ *datapb.CompactionPlan, _ compaction.Params,
-		_ int64, _ int64, _ int64, _ int64, _ int64, _ *datapb.CompactionSegment,
-	) (map[int64]*datapb.TextIndexStats, error) {
+	textPatch := mockey.Mock((*compactionTextIndexes).build).To(func(_ *compactionTextIndexes, _ context.Context, _ *datapb.CompactionSegment, _ []*schemapb.FieldSchema, _ util.SortedTextColumns) (map[int64]*datapb.TextIndexStats, error) {
 		return map[int64]*datapb.TextIndexStats{bumpFxTextField: {LogSize: 1}}, nil
 	}).Build()
 	defer textPatch.UnPatch()
@@ -2086,6 +2159,8 @@ func TestBumpUTFaultFullRewriteWriteErrorWithCommitTs(t *testing.T) {
 
 	_, err := fix.task.Compact()
 	require.ErrorIs(t, err, errBumpUTInjected)
+	require.Equal(t, 0, fw.closes)
+	require.Equal(t, 1, fw.aborts)
 	verifySourceIntact(t, fix)
 }
 
@@ -2315,9 +2390,12 @@ func TestBumpUTFullRewriteTextLOBRewritesAcrossPartitionNamespaces(t *testing.T)
 
 	gotPayloads := readLOBPayloads(t, fix, segment.GetManifest(), textID)
 	require.Len(t, gotPayloads, rows)
+	var payloadBytes int
 	for i := 0; i < rows; i++ {
 		require.Equal(t, bumpFxLobText(i), gotPayloads[i])
+		payloadBytes += len(gotPayloads[i])
 	}
+	require.EqualValues(t, payloadBytes, segment.GetStats().GetFieldLogicalSizes().GetFields()[textID].GetPayloadBytes())
 	for _, lobFile := range mustManifestLobFiles(t, fix, segment.GetManifest()) {
 		if lobFile.FieldID == textID {
 			require.NotContains(t, lobFile.Path, "/files/insert_log/")

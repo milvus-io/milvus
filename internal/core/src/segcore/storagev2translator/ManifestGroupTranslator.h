@@ -33,6 +33,7 @@
 #include "cachinglayer/Utils.h"
 #include "common/ChunkTarget.h"
 #include "common/FieldMeta.h"
+#include "common/Schema.h"
 #include "common/GroupChunk.h"
 #include "common/OpContext.h"
 #include "common/Types.h"
@@ -66,6 +67,9 @@ FetchColumnSizeEstimates(milvus_storage::api::ChunkReader& chunk_reader);
  */
 class ManifestGroupTranslator
     : public milvus::cachinglayer::Translator<milvus::GroupChunk> {
+    using CellResults = std::vector<
+        std::pair<cachinglayer::cid_t, std::unique_ptr<value_type>>>;
+
  public:
     /**
      * @brief Construct a translator for a column group
@@ -116,7 +120,8 @@ class ManifestGroupTranslator
             std::nullopt,
         MmapChunkWritebackMode writeback_mode =
             MmapChunkWritebackMode::Disabled,
-        bool enable_async_load = false);
+        bool enable_async_load = false,
+        OrdinaryStructProjections struct_projections = {});
     ~ManifestGroupTranslator() = default;
 
     /**
@@ -174,6 +179,12 @@ class ManifestGroupTranslator
     get_cells(milvus::OpContext* ctx,
               const std::vector<milvus::cachinglayer::cid_t>& cids) override;
 
+    // Borrows ctx/cids and this translator until all issued loading work drains.
+    // Synchronous transport may still block; async transport suspends on I/O.
+    folly::coro::Task<CellResults>
+    get_cells_async(milvus::OpContext* ctx,
+                    const std::vector<cachinglayer::cid_t>& cids) override;
+
     /**
      * @brief Get the metadata object for this translator
      *
@@ -211,14 +222,14 @@ class ManifestGroupTranslator
     using CellResult = std::pair<milvus::cachinglayer::cid_t,
                                  std::unique_ptr<milvus::GroupChunk>>;
 
-    // Loads cells through the existing batched future-based implementation.
-    std::vector<CellResult>
+    // Awaits admission and HIGH/LOW tasks while retaining synchronous reads.
+    folly::coro::Task<CellResults>
     get_cells_legacy(milvus::OpContext* ctx,
                      const std::vector<milvus::cachinglayer::cid_t>& cids,
                      std::vector<milvus::segcore::CellSpec> cell_specs) const;
 
     // Loads cells through the Storage V3 coroutine pipeline.
-    std::vector<CellResult>
+    folly::coro::Task<CellResults>
     get_cells_via_async_pipeline(
         milvus::OpContext* ctx,
         std::vector<milvus::segcore::CellSpec> cell_specs) const;
@@ -250,6 +261,7 @@ class ManifestGroupTranslator
     std::unordered_map<FieldId, FieldMeta> field_metas_;
     std::unordered_map<std::string, std::vector<FieldId>>
         physical_column_field_ids_;
+    OrdinaryStructProjections struct_projections_;
     std::shared_ptr<milvus_storage::api::ChunkReader> chunk_reader_;
 
     GroupCTMeta meta_;

@@ -38,7 +38,7 @@
 
 namespace milvus {
 
-class ChunkedColumnInterface;
+class ColumnInterface;
 
 struct ElementRowInfo {
     int32_t row_id;
@@ -128,6 +128,11 @@ class IStructElementOffsets {
                              const TargetBitmapView& valid_row_bitset,
                              int64_t row_start) const = 0;
 
+    // Expand a normalized row selection without allocating a validity bitmap.
+    virtual TargetBitmap
+    RowBitsetToElementBitset(const TargetBitmapView& row_bitset,
+                             int64_t row_start) const;
+
     // Convert row-level bitset to element offsets
     // Returns element IDs for all rows where row_bitset[row_id] is true
     virtual FixedVector<int32_t>
@@ -187,6 +192,9 @@ class StructElementOffsetsSealed : public IStructElementOffsets {
                    "row validity must cover every struct row");
     }
 
+    static uint64_t
+    EstimateBytes(uint64_t rows);
+
     // Build an all-zeros offsets (every row is an empty array) and charge its
     // heap cost to the caching layer so the destructor's RefundLoadedResource
     // is balanced. Used when a scalar or struct ARRAY field is materialized for
@@ -197,8 +205,7 @@ class StructElementOffsetsSealed : public IStructElementOffsets {
         auto result = std::make_shared<StructElementOffsetsSealed>(
             std::vector<int32_t>(row_count + 1, 0),
             TargetBitmap(row_count, rows_valid));
-        result->resource_size_ = sizeof(int32_t) * (row_count + 1) +
-                                 sizeof(uint64_t) * ((row_count + 63) / 64);
+        result->resource_size_ = EstimateBytes(row_count);
         cachinglayer::Manager::GetInstance().ChargeLoadedResource(
             cachinglayer::ResourceUsage{result->resource_size_, 0});
         return result;
@@ -257,6 +264,10 @@ class StructElementOffsetsSealed : public IStructElementOffsets {
                              const TargetBitmapView& valid_row_bitset,
                              int64_t row_start) const override;
 
+    TargetBitmap
+    RowBitsetToElementBitset(const TargetBitmapView& row_bitset,
+                             int64_t row_start) const override;
+
     FixedVector<int32_t>
     RowBitsetToElementOffsets(const TargetBitmapView& row_bitset,
                               int64_t row_start) const override;
@@ -277,7 +288,7 @@ class StructElementOffsetsSealed : public IStructElementOffsets {
                                 TargetBitmapView row_result) const override;
 
     static std::shared_ptr<StructElementOffsetsSealed>
-    BuildFromColumn(const ChunkedColumnInterface& column,
+    BuildFromColumn(const ColumnInterface& column,
                     const FieldMeta& field_meta,
                     int64_t row_count,
                     OpContext* op_ctx = nullptr);
@@ -357,6 +368,10 @@ class StructElementOffsetsGrowing : public IStructElementOffsets {
     std::pair<TargetBitmap, TargetBitmap>
     RowBitsetToElementBitset(const TargetBitmapView& row_bitset,
                              const TargetBitmapView& valid_row_bitset,
+                             int64_t row_start) const override;
+
+    TargetBitmap
+    RowBitsetToElementBitset(const TargetBitmapView& row_bitset,
                              int64_t row_start) const override;
 
     FixedVector<int32_t>

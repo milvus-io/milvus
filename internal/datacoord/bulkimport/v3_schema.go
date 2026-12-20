@@ -38,7 +38,6 @@ type importSchemaProjection struct {
 	Functions       []*schemapb.FunctionSchema
 	Properties      []*commonpb.KeyValuePair
 	EnableDynamic   bool
-	EnableNamespace bool
 	FileResourceIDs []int64
 	DbName          string
 }
@@ -61,7 +60,6 @@ func compareImportSchemaProjection(frozen, current *schemapb.CollectionSchema) (
 func buildImportSchemaProjection(schema *schemapb.CollectionSchema) *importSchemaProjection {
 	projection := &importSchemaProjection{
 		EnableDynamic:   schema.GetEnableDynamicField(),
-		EnableNamespace: schema.GetEnableNamespace(),
 		FileResourceIDs: append([]int64(nil), schema.GetFileResourceIds()...),
 		DbName:          schema.GetDbName(),
 	}
@@ -106,9 +104,7 @@ func buildImportSchemaProjection(schema *schemapb.CollectionSchema) *importSchem
 		case common.CollectionTTLConfigKey,
 			common.CollectionTTLFieldKey,
 			common.TimezoneKey,
-			common.CollectionAllowInsertNonBM25FunctionOutputs,
-			common.NamespaceModeKey,
-			common.NamespaceShardingEnabledKey:
+			common.CollectionAllowInsertNonBM25FunctionOutputs:
 			projection.Properties = append(projection.Properties, proto.Clone(property).(*commonpb.KeyValuePair))
 		}
 	}
@@ -123,7 +119,7 @@ func buildImportSchemaProjection(schema *schemapb.CollectionSchema) *importSchem
 }
 
 func (p *importSchemaProjection) equal(other *importSchemaProjection) bool {
-	if p == nil || other == nil || p.EnableDynamic != other.EnableDynamic || p.EnableNamespace != other.EnableNamespace || p.DbName != other.DbName {
+	if p == nil || other == nil || p.EnableDynamic != other.EnableDynamic || p.DbName != other.DbName {
 		return false
 	}
 	if len(p.Fields) != len(other.Fields) || len(p.StructFields) != len(other.StructFields) || len(p.Functions) != len(other.Functions) ||
@@ -161,11 +157,9 @@ func (p *importSchemaProjection) equal(other *importSchemaProjection) bool {
 func validateImportV3Schema(mt *meta.Meta, collectionID int64, frozen *schemapb.CollectionSchema) (int32, error) {
 	collection := mt.GetCollection(collectionID)
 	if collection == nil || collection.Schema == nil {
-		// The collection cache is populated asynchronously after a DataCoord
-		// restart, so a miss means "not loaded yet", not "dropped" (the GC loop's
-		// checkCollection detects real drops via broker.HasCollection). Return a
-		// retryable error so the job waits for the cache to warm instead of being
-		// failed permanently.
+		// A miss means RootCoord has removed the collection. Return a retryable
+		// error and leave failing the job to the import checker's
+		// checkCollection, which detects drops in the collection view.
 		return 0, merr.WrapErrServiceNotReadyMsg("import v3 collection %d schema is not loaded into cache yet", collectionID)
 	}
 	if equal, difference := compareImportSchemaProjection(frozen, collection.Schema); !equal {

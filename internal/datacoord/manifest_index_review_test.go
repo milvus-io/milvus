@@ -19,84 +19,54 @@ package datacoord
 import (
 	"context"
 	"path"
-	"sync"
 	"testing"
 
 	"github.com/bytedance/mockey"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/kv/tikv"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
 
-// Exercise the actual initMeta loop: healthy manifests are read once, a
-// transient read retries locally, and later recovery phases never replay newMeta.
-func TestInitMetaDoesNotReplayManifestScan(t *testing.T) {
-	for _, mode := range []string{"transient", "persistent", "invalid", "collection-reload", "dataview-reload", "dataview-failure"} {
+func TestInitMetaRecoversIndexInventoryWithoutManifestReads(t *testing.T) {
+	for _, mode := range []string{"writes-off", "writes-on", "dataview-reload", "dataview-failure"} {
 		t.Run(mode, func(t *testing.T) {
 			meta.MockManifestIndexSubmissions(t)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			kv := meta.NewMetaMemoryKV()
-			catalog := datacoord.NewCatalog(kv, "", "")
+			meta.WithSegmentIndexManifestWrites(t, mode != "writes-off")
+			kv := tikv.NewTiKV(globalTestTikv, "manifest-index-restart-"+uuid.NewString())
+			t.Cleanup(func() { require.NoError(t, kv.RemoveWithPrefix(context.Background(), "")) })
+			catalog := datacoord.NewCatalog(kv, "")
 			m, _ := index.BootMetaForRestart(t, catalog, 100)
 			cm := storage.NewLocalChunkManager(objectstorage.RootPath("/tmp/test-restart"))
 			for _, id := range []int64{5001, 5002} {
 				require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
 					CollectionID: 100, PartitionID: 10, ID: id, State: commonpb.SegmentState_Flushed,
 					StorageVersion: storage.StorageV3, ManifestHasIndex: true,
-					ManifestPath: packed.MarshalManifestPath(path.Join("/tmp/test-restart", "insert_log", metautil.JoinIDPath(100, 10, id)), 1),
+					ManifestPath:   packed.MarshalManifestPath(path.Join("/tmp/test-restart", "insert_log", metautil.JoinIDPath(100, 10, id)), 1),
+					IndexSummaries: []*datapb.SegmentIndexSummary{{IndexId: 1, FieldId: 2, BuildId: id + 100, HasArtifact: true}},
 				})))
 			}
-			var mu sync.Mutex
-			reads := make(map[string]int)
-			good := packed.MarshalManifestPath(path.Join("/tmp/test-restart", "insert_log", metautil.JoinIDPath(100, 10, 5001)), 1)
-			bad := packed.MarshalManifestPath(path.Join("/tmp/test-restart", "insert_log", metautil.JoinIDPath(100, 10, 5002)), 1)
-			reader := mockey.Mock(packed.GetManifestIndexInfosAsync).To(func(_ context.Context, _ *packed.ManifestIOContext, pointer string, _ *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error) {
-				mu.Lock()
-				defer mu.Unlock()
-				reads[pointer]++
-				if pointer == bad {
-					if mode == "persistent" || (mode == "transient" && reads[pointer] == 1) {
-						return nil, merr.WrapErrIoFailedReason("throttled")
-					}
-					if mode == "invalid" {
-						return []packed.ManifestIndexInfo{{IndexID: 1, BuildID: 2, Path: "wrong"}}, nil
-					}
-				}
-				return nil, nil
-			}).Build()
+			reader := mockey.Mock(packed.GetManifestIndexInfosAsync).Return(nil, merr.WrapErrIoFailedReason("index storage unavailable")).Build()
 			defer reader.UnPatch()
 			b := broker.NewCoordinatorBroker(nil)
-			showIDs := mockey.Mock(mockey.GetMethod(b, "ShowCollectionIDs")).Return(&rootcoordpb.ShowCollectionIDsResponse{
-				Status: merr.Success(), DbCollections: []*rootcoordpb.DBCollections{{DbName: "default", CollectionIDs: []int64{100}}},
-			}, nil).Build()
-			defer showIDs.UnPatch()
-			collectionLoads := 0
-			listDBs := mockey.Mock(mockey.GetMethod(b, "ListDatabases")).To(func(context.Context) (*milvuspb.ListDatabasesResponse, error) {
-				collectionLoads++
-				if mode == "collection-reload" && collectionLoads == 1 {
-					return nil, merr.WrapErrServiceUnavailable("collection reload failed")
-				}
-				return &milvuspb.ListDatabasesResponse{}, nil
-			}).Build()
-			defer listDBs.UnPatch()
 			viewLoads := 0
-			listViews := mockey.Mock((*datacoord.Catalog).ListAllDataViews).To(func(*datacoord.Catalog, context.Context) ([]*viewpb.DataViewOfCollection, error) {
+			listViews := mockey.Mock(metastore.ListDataViews).To(func(context.Context, metastore.GenericCatalog) ([]*viewpb.DataViewOfCollection, error) {
 				viewLoads++
 				if mode == "dataview-failure" {
 					return nil, retry.Unrecoverable(merr.WrapErrDataIntegrityMsg("invalid DataView catalog"))
@@ -107,41 +77,35 @@ func TestInitMetaDoesNotReplayManifestScan(t *testing.T) {
 				return nil, nil
 			}).Build()
 			defer listViews.UnPatch()
-			server := &Server{ctx: ctx, kv: kv, broker: b}
+			// The catalog initMeta would build, with collection 100 in the view.
+			svrCatalog := datacoord.NewCatalog(kv, "")
+			server := &Server{
+				ctx: ctx, kv: kv, broker: b, catalog: svrCatalog,
+				metaStore: meta.NewMetaStoreWithCollections(svrCatalog, 100),
+			}
 			server.SetDataViewCollectionRecoveryValidator(func(context.Context, int64) (bool, error) {
 				return true, nil
 			})
 			err := server.initMeta(cm)
-			require.Equal(t, 1, showIDs.Times())
-			require.Equal(t, 1, reads[good])
-			if mode == "transient" || mode == "collection-reload" || mode == "dataview-reload" {
-				require.NoError(t, err)
-				require.NotNil(t, server.meta)
-				require.NotNil(t, server.dataViewManager)
-				wantReads, wantCollections, wantViews := 1, 1, 1
-				switch mode {
-				case "transient":
-					wantReads = 2
-				case "collection-reload":
-					wantCollections = 2
-				case "dataview-reload":
-					wantViews = 2
-				}
-				require.Equal(t, wantReads, reads[bad])
-				require.Equal(t, wantCollections, collectionLoads)
-				require.Equal(t, wantViews, viewLoads)
-			} else {
-				require.Error(t, err)
+			require.Zero(t, reader.Times(), "initMeta returned %v", err)
+			if mode == "dataview-failure" {
+				require.ErrorIs(t, err, merr.ErrDataIntegrity)
+				require.False(t, retry.IsRecoverable(err))
 				require.Nil(t, server.meta)
 				require.Nil(t, server.dataViewManager)
-				require.False(t, retry.IsRecoverable(err))
-				if mode == "invalid" || mode == "dataview-failure" {
-					require.ErrorIs(t, err, merr.ErrDataIntegrity)
-					require.Equal(t, 1, reads[bad])
-				} else {
-					require.Equal(t, 3, reads[bad])
-				}
+				return
 			}
+			require.NoError(t, err)
+			require.NotNil(t, server.dataViewManager)
+			if mode == "dataview-reload" {
+				require.Equal(t, 2, viewLoads)
+			} else {
+				require.Equal(t, 1, viewLoads)
+			}
+			summary, ok := server.indexMeta.GetSegmentIndexSummary(5001, 5101)
+			require.True(t, ok)
+			require.True(t, summary.HasArtifact)
+			require.False(t, server.indexMeta.HasBuildInfo(5101))
 		})
 	}
 }

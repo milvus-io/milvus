@@ -5,6 +5,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	snpkindex "github.com/milvus-io/milvus/internal/streamingnode/server/pkindex"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
@@ -20,6 +21,10 @@ type WALCheckpoint = utility.WALCheckpoint
 
 // RecoverySnapshot is the snapshot of the recovery info.
 type RecoverySnapshot struct {
+	// RecoveryBarrier is the final physical leg's barrier, after all startup switches.
+	RecoveryBarrier message.ImmutableMessage
+	// TxnTombstones contains bounded successful Commit results observed in startup replay.
+	TxnTombstones     *utility.TxnTombstones
 	WritePathRecovery *moduleapi.WritePathRecoveryModuleSnapshot
 	// Checkpoint is the in-memory completed frontier after bounded startup
 	// replay. It fences write-path recovery, but is not catalog-published until
@@ -30,14 +35,23 @@ type RecoverySnapshot struct {
 	// SummarySnapshots restores the interceptor windows from retained summary
 	// history and startup replay before the WAL accepts writes.
 	SummarySnapshots map[string]*idempotencyview.Snapshot
+	// SummaryRecovery preserves ordered chunk boundaries for the startup fast path.
+	// SummarySnapshots remains the compatibility view of the same Records.
+	SummaryRecovery *idempotencyview.RecoverySnapshot
+	// PKIndex is the primary key index recovery module of the pchannel, nil
+	// when the node has no index. RecoveryStorage owns it and closes it with
+	// the WAL; the write path only borrows it through InterceptorBuildParam.PKIndexLookup.
+	PKIndex *snpkindex.Recovery
 }
 
 type dirtyPersistSnapshot struct {
-	Checkpoint        *WALCheckpoint
-	LogicalEndOffset  uint64
-	CheckpointDirty   bool
-	ModuleDirtySnaps  []moduleapi.DirtySnapshot
-	SalvageCheckpoint *utility.ReplicateCheckpoint
+	Checkpoint             *WALCheckpoint
+	LogicalEndOffset       uint64
+	LogicalEndMessageCount uint64
+	CheckpointDirty        bool
+	FinishLegacyMigration  bool
+	ModuleDirtySnaps       []moduleapi.DirtySnapshot
+	SalvageCheckpoint      *utility.ReplicateCheckpoint
 }
 
 func clonePChannelControl(control *streamingpb.PChannelRecoveryControlMeta) *streamingpb.PChannelRecoveryControlMeta {
@@ -48,7 +62,9 @@ func clonePChannelControl(control *streamingpb.PChannelRecoveryControlMeta) *str
 }
 
 type BuildRecoveryStreamParam struct {
-	StartCheckpoint message.MessageID
+	StartCheckpoint      message.MessageID
+	StartAfterCheckpoint bool
+	StopAtWALSwitch      bool
 	// RecoveryBarrier marks the startup snapshot boundary. The stream continues
 	// after this message with the same ordering and transaction state.
 	RecoveryBarrier message.ImmutableMessage
@@ -86,6 +102,12 @@ type RecoveryStreamBuilder interface {
 	RWWALImpls() walimpls.WALImpls
 }
 
+// RecoveryWALSwitcher is used by RecoveryStorage to advance a physical replay leg.
+// It acquires the target writer and appends its barrier; it does not scan data.
+type RecoveryWALSwitcher interface {
+	SwitchWAL(context.Context, message.MessageID) (message.ImmutableMessage, error)
+}
+
 // RecoveryStream is an interface that is used to recover the recovery storage from the WAL.
 type RecoveryStream interface {
 	// Chan returns the channel of the recovery stream.
@@ -102,6 +124,14 @@ type RecoveryStream interface {
 
 	// Close closes the recovery stream.
 	Close() error
+}
+
+// ReplicaRecoveryStream follows WAL switches on the replica scanner and supplies
+// the Commit results it retained before the logical buffer discarded the prefix.
+type ReplicaRecoveryStream interface {
+	RecoveryStream
+	// TxnTombstones transfers the independent result window after RecoveryBarrier is consumed.
+	TxnTombstones() *utility.TxnTombstones
 }
 
 // RecoveryStorage owns WAL recovery state for one pchannel.

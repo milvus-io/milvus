@@ -342,114 +342,6 @@ func (_c *MockSegment_ExistIndex_Call) RunAndReturn(run func(int64) bool) *MockS
 	return _c
 }
 
-// FlushData provides a mock function with given fields: ctx, startOffset, endOffset, config
-func (_m *MockSegment) FlushData(ctx context.Context, startOffset int64, endOffset int64, config *FlushConfig) (*FlushResult, error) {
-	ret := _m.Called(ctx, startOffset, endOffset, config)
-
-	if len(ret) == 0 {
-		panic("no return value specified for FlushData")
-	}
-
-	var r0 *FlushResult
-	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context, int64, int64, *FlushConfig) (*FlushResult, error)); ok {
-		return rf(ctx, startOffset, endOffset, config)
-	}
-	if rf, ok := ret.Get(0).(func(context.Context, int64, int64, *FlushConfig) *FlushResult); ok {
-		r0 = rf(ctx, startOffset, endOffset, config)
-	} else {
-		if ret.Get(0) != nil {
-			r0 = ret.Get(0).(*FlushResult)
-		}
-	}
-
-	if rf, ok := ret.Get(1).(func(context.Context, int64, int64, *FlushConfig) error); ok {
-		r1 = rf(ctx, startOffset, endOffset, config)
-	} else {
-		r1 = ret.Error(1)
-	}
-
-	return r0, r1
-}
-
-// MockSegment_FlushData_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'FlushData'
-type MockSegment_FlushData_Call struct {
-	*mock.Call
-}
-
-// FlushData is a helper method to define mock.On call
-//   - ctx context.Context
-//   - startOffset int64
-//   - endOffset int64
-//   - config *FlushConfig
-func (_e *MockSegment_Expecter) FlushData(ctx interface{}, startOffset interface{}, endOffset interface{}, config interface{}) *MockSegment_FlushData_Call {
-	return &MockSegment_FlushData_Call{Call: _e.mock.On("FlushData", ctx, startOffset, endOffset, config)}
-}
-
-func (_c *MockSegment_FlushData_Call) Run(run func(ctx context.Context, startOffset int64, endOffset int64, config *FlushConfig)) *MockSegment_FlushData_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(int64), args[2].(int64), args[3].(*FlushConfig))
-	})
-	return _c
-}
-
-func (_c *MockSegment_FlushData_Call) Return(_a0 *FlushResult, _a1 error) *MockSegment_FlushData_Call {
-	_c.Call.Return(_a0, _a1)
-	return _c
-}
-
-func (_c *MockSegment_FlushData_Call) RunAndReturn(run func(context.Context, int64, int64, *FlushConfig) (*FlushResult, error)) *MockSegment_FlushData_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
-// GetBM25Stats provides a mock function with no fields
-func (_m *MockSegment) GetBM25Stats() map[int64]*storage.BM25Stats {
-	ret := _m.Called()
-
-	if len(ret) == 0 {
-		panic("no return value specified for GetBM25Stats")
-	}
-
-	var r0 map[int64]*storage.BM25Stats
-	if rf, ok := ret.Get(0).(func() map[int64]*storage.BM25Stats); ok {
-		r0 = rf()
-	} else {
-		if ret.Get(0) != nil {
-			r0 = ret.Get(0).(map[int64]*storage.BM25Stats)
-		}
-	}
-
-	return r0
-}
-
-// MockSegment_GetBM25Stats_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetBM25Stats'
-type MockSegment_GetBM25Stats_Call struct {
-	*mock.Call
-}
-
-// GetBM25Stats is a helper method to define mock.On call
-func (_e *MockSegment_Expecter) GetBM25Stats() *MockSegment_GetBM25Stats_Call {
-	return &MockSegment_GetBM25Stats_Call{Call: _e.mock.On("GetBM25Stats")}
-}
-
-func (_c *MockSegment_GetBM25Stats_Call) Run(run func()) *MockSegment_GetBM25Stats_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run()
-	})
-	return _c
-}
-
-func (_c *MockSegment_GetBM25Stats_Call) Return(_a0 map[int64]*storage.BM25Stats) *MockSegment_GetBM25Stats_Call {
-	_c.Call.Return(_a0)
-	return _c
-}
-
-func (_c *MockSegment_GetBM25Stats_Call) RunAndReturn(run func() map[int64]*storage.BM25Stats) *MockSegment_GetBM25Stats_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
 // GetFieldJSONIndexStats provides a mock function with no fields
 func (_m *MockSegment) GetFieldJSONIndexStats() map[int64]*querypb.JsonStatsInfo {
 	ret := _m.Called()
@@ -825,55 +717,6 @@ func (_c *MockSegment_Indexes_Call) RunAndReturn(run func() []*IndexedFieldInfo)
 	return _c
 }
 
-// Insert provides a mock function with given fields: ctx, rowIDs, timestamps, record
-func (_m *MockSegment) Insert(ctx context.Context, rowIDs []int64, timestamps []uint64, record *segcorepb.InsertRecord) error {
-	ret := _m.Called(ctx, rowIDs, timestamps, record)
-
-	if len(ret) == 0 {
-		panic("no return value specified for Insert")
-	}
-
-	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, []int64, []uint64, *segcorepb.InsertRecord) error); ok {
-		r0 = rf(ctx, rowIDs, timestamps, record)
-	} else {
-		r0 = ret.Error(0)
-	}
-
-	return r0
-}
-
-// MockSegment_Insert_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'Insert'
-type MockSegment_Insert_Call struct {
-	*mock.Call
-}
-
-// Insert is a helper method to define mock.On call
-//   - ctx context.Context
-//   - rowIDs []int64
-//   - timestamps []uint64
-//   - record *segcorepb.InsertRecord
-func (_e *MockSegment_Expecter) Insert(ctx interface{}, rowIDs interface{}, timestamps interface{}, record interface{}) *MockSegment_Insert_Call {
-	return &MockSegment_Insert_Call{Call: _e.mock.On("Insert", ctx, rowIDs, timestamps, record)}
-}
-
-func (_c *MockSegment_Insert_Call) Run(run func(ctx context.Context, rowIDs []int64, timestamps []uint64, record *segcorepb.InsertRecord)) *MockSegment_Insert_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].([]int64), args[2].([]uint64), args[3].(*segcorepb.InsertRecord))
-	})
-	return _c
-}
-
-func (_c *MockSegment_Insert_Call) Return(_a0 error) *MockSegment_Insert_Call {
-	_c.Call.Return(_a0)
-	return _c
-}
-
-func (_c *MockSegment_Insert_Call) RunAndReturn(run func(context.Context, []int64, []uint64, *segcorepb.InsertRecord) error) *MockSegment_Insert_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
 // InsertCount provides a mock function with no fields
 func (_m *MockSegment) InsertCount() int64 {
 	ret := _m.Called()
@@ -1099,52 +942,6 @@ func (_c *MockSegment_Level_Call) RunAndReturn(run func() datapb.SegmentLevel) *
 	return _c
 }
 
-// Load provides a mock function with given fields: ctx
-func (_m *MockSegment) Load(ctx context.Context) error {
-	ret := _m.Called(ctx)
-
-	if len(ret) == 0 {
-		panic("no return value specified for Load")
-	}
-
-	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context) error); ok {
-		r0 = rf(ctx)
-	} else {
-		r0 = ret.Error(0)
-	}
-
-	return r0
-}
-
-// MockSegment_Load_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'Load'
-type MockSegment_Load_Call struct {
-	*mock.Call
-}
-
-// Load is a helper method to define mock.On call
-//   - ctx context.Context
-func (_e *MockSegment_Expecter) Load(ctx interface{}) *MockSegment_Load_Call {
-	return &MockSegment_Load_Call{Call: _e.mock.On("Load", ctx)}
-}
-
-func (_c *MockSegment_Load_Call) Run(run func(ctx context.Context)) *MockSegment_Load_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context))
-	})
-	return _c
-}
-
-func (_c *MockSegment_Load_Call) Return(_a0 error) *MockSegment_Load_Call {
-	_c.Call.Return(_a0)
-	return _c
-}
-
-func (_c *MockSegment_Load_Call) RunAndReturn(run func(context.Context) error) *MockSegment_Load_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
 // LoadDeltaData provides a mock function with given fields: ctx, deltaData
 func (_m *MockSegment) LoadDeltaData(ctx context.Context, deltaData *storage.DeltaData) error {
 	ret := _m.Called(ctx, deltaData)
@@ -1235,52 +1032,6 @@ func (_c *MockSegment_LoadInfo_Call) Return(_a0 *querypb.SegmentLoadInfo) *MockS
 }
 
 func (_c *MockSegment_LoadInfo_Call) RunAndReturn(run func() *querypb.SegmentLoadInfo) *MockSegment_LoadInfo_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
-// MayPkExist provides a mock function with given fields: lc
-func (_m *MockSegment) MayPkExist(lc *storage.LocationsCache) bool {
-	ret := _m.Called(lc)
-
-	if len(ret) == 0 {
-		panic("no return value specified for MayPkExist")
-	}
-
-	var r0 bool
-	if rf, ok := ret.Get(0).(func(*storage.LocationsCache) bool); ok {
-		r0 = rf(lc)
-	} else {
-		r0 = ret.Get(0).(bool)
-	}
-
-	return r0
-}
-
-// MockSegment_MayPkExist_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'MayPkExist'
-type MockSegment_MayPkExist_Call struct {
-	*mock.Call
-}
-
-// MayPkExist is a helper method to define mock.On call
-//   - lc *storage.LocationsCache
-func (_e *MockSegment_Expecter) MayPkExist(lc interface{}) *MockSegment_MayPkExist_Call {
-	return &MockSegment_MayPkExist_Call{Call: _e.mock.On("MayPkExist", lc)}
-}
-
-func (_c *MockSegment_MayPkExist_Call) Run(run func(lc *storage.LocationsCache)) *MockSegment_MayPkExist_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(*storage.LocationsCache))
-	})
-	return _c
-}
-
-func (_c *MockSegment_MayPkExist_Call) Return(_a0 bool) *MockSegment_MayPkExist_Call {
-	_c.Call.Return(_a0)
-	return _c
-}
-
-func (_c *MockSegment_MayPkExist_Call) RunAndReturn(run func(*storage.LocationsCache) bool) *MockSegment_MayPkExist_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1587,53 +1338,6 @@ func (_c *MockSegment_Release_Call) Return() *MockSegment_Release_Call {
 
 func (_c *MockSegment_Release_Call) RunAndReturn(run func(context.Context, ...releaseOption)) *MockSegment_Release_Call {
 	_c.Run(run)
-	return _c
-}
-
-// Reopen provides a mock function with given fields: ctx, newLoadInfo
-func (_m *MockSegment) Reopen(ctx context.Context, newLoadInfo *querypb.SegmentLoadInfo) error {
-	ret := _m.Called(ctx, newLoadInfo)
-
-	if len(ret) == 0 {
-		panic("no return value specified for Reopen")
-	}
-
-	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, *querypb.SegmentLoadInfo) error); ok {
-		r0 = rf(ctx, newLoadInfo)
-	} else {
-		r0 = ret.Error(0)
-	}
-
-	return r0
-}
-
-// MockSegment_Reopen_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'Reopen'
-type MockSegment_Reopen_Call struct {
-	*mock.Call
-}
-
-// Reopen is a helper method to define mock.On call
-//   - ctx context.Context
-//   - newLoadInfo *querypb.SegmentLoadInfo
-func (_e *MockSegment_Expecter) Reopen(ctx interface{}, newLoadInfo interface{}) *MockSegment_Reopen_Call {
-	return &MockSegment_Reopen_Call{Call: _e.mock.On("Reopen", ctx, newLoadInfo)}
-}
-
-func (_c *MockSegment_Reopen_Call) Run(run func(ctx context.Context, newLoadInfo *querypb.SegmentLoadInfo)) *MockSegment_Reopen_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(*querypb.SegmentLoadInfo))
-	})
-	return _c
-}
-
-func (_c *MockSegment_Reopen_Call) Return(_a0 error) *MockSegment_Reopen_Call {
-	_c.Call.Return(_a0)
-	return _c
-}
-
-func (_c *MockSegment_Reopen_Call) RunAndReturn(run func(context.Context, *querypb.SegmentLoadInfo) error) *MockSegment_Reopen_Call {
-	_c.Call.Return(run)
 	return _c
 }
 
@@ -2295,72 +1999,6 @@ func (_c *MockSegment_Unpin_Call) Return() *MockSegment_Unpin_Call {
 }
 
 func (_c *MockSegment_Unpin_Call) RunAndReturn(run func()) *MockSegment_Unpin_Call {
-	_c.Run(run)
-	return _c
-}
-
-// UpdateBM25Stats provides a mock function with given fields: stats
-func (_m *MockSegment) UpdateBM25Stats(stats map[int64]*storage.BM25Stats) {
-	_m.Called(stats)
-}
-
-// MockSegment_UpdateBM25Stats_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'UpdateBM25Stats'
-type MockSegment_UpdateBM25Stats_Call struct {
-	*mock.Call
-}
-
-// UpdateBM25Stats is a helper method to define mock.On call
-//   - stats map[int64]*storage.BM25Stats
-func (_e *MockSegment_Expecter) UpdateBM25Stats(stats interface{}) *MockSegment_UpdateBM25Stats_Call {
-	return &MockSegment_UpdateBM25Stats_Call{Call: _e.mock.On("UpdateBM25Stats", stats)}
-}
-
-func (_c *MockSegment_UpdateBM25Stats_Call) Run(run func(stats map[int64]*storage.BM25Stats)) *MockSegment_UpdateBM25Stats_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(map[int64]*storage.BM25Stats))
-	})
-	return _c
-}
-
-func (_c *MockSegment_UpdateBM25Stats_Call) Return() *MockSegment_UpdateBM25Stats_Call {
-	_c.Call.Return()
-	return _c
-}
-
-func (_c *MockSegment_UpdateBM25Stats_Call) RunAndReturn(run func(map[int64]*storage.BM25Stats)) *MockSegment_UpdateBM25Stats_Call {
-	_c.Run(run)
-	return _c
-}
-
-// UpdatePkCandidate provides a mock function with given fields: pks
-func (_m *MockSegment) UpdatePkCandidate(pks []storage.PrimaryKey) {
-	_m.Called(pks)
-}
-
-// MockSegment_UpdatePkCandidate_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'UpdatePkCandidate'
-type MockSegment_UpdatePkCandidate_Call struct {
-	*mock.Call
-}
-
-// UpdatePkCandidate is a helper method to define mock.On call
-//   - pks []storage.PrimaryKey
-func (_e *MockSegment_Expecter) UpdatePkCandidate(pks interface{}) *MockSegment_UpdatePkCandidate_Call {
-	return &MockSegment_UpdatePkCandidate_Call{Call: _e.mock.On("UpdatePkCandidate", pks)}
-}
-
-func (_c *MockSegment_UpdatePkCandidate_Call) Run(run func(pks []storage.PrimaryKey)) *MockSegment_UpdatePkCandidate_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].([]storage.PrimaryKey))
-	})
-	return _c
-}
-
-func (_c *MockSegment_UpdatePkCandidate_Call) Return() *MockSegment_UpdatePkCandidate_Call {
-	_c.Call.Return()
-	return _c
-}
-
-func (_c *MockSegment_UpdatePkCandidate_Call) RunAndReturn(run func([]storage.PrimaryKey)) *MockSegment_UpdatePkCandidate_Call {
 	_c.Run(run)
 	return _c
 }

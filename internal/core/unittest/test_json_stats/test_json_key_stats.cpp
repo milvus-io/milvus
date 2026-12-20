@@ -15,6 +15,7 @@
 #include <folly/FBVector.h>
 #include <folly/ScopeGuard.h>
 #include <folly/coro/BlockingWait.h>
+#include <folly/coro/WithCancellation.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -65,8 +66,8 @@
 #include "pb/common.pb.h"
 #include "pb/schema.pb.h"
 #include "segcore/storagev2translator/JsonStatsTranslator.h"
-#include "segcore/storagev1translator/BsonInvertedIndexTranslator.h"
-#include "segcore/storagev2translator/StorageV2Config.h"
+#include "segcore/json_stats/BsonInvertedIndexTranslator.h"
+#include "storage/LoadConfig.h"
 #include "simdjson/padded_string.h"
 #include "storage/ChunkManager.h"
 #include "storage/FileManager.h"
@@ -82,7 +83,7 @@
 
 using namespace milvus::index;
 using namespace milvus;
-using namespace milvus::index;
+using milvus::cachinglayer::PinWrapper;
 
 class BuildKeyStatsAccessor {
  public:
@@ -326,9 +327,9 @@ CreateMaterializeTestIndex(bool nullable, int64_t write_batch_size) {
     storage::FieldDataMeta field_meta{11, 12, id, 101, field_schema};
     storage::IndexMeta index_meta{id, 101, id, 1};
 
-    storage::StorageConfig storage_config;
-    storage_config.storage_type = "local";
-    storage_config.root_path = TestLocalPath;
+    auto storage_config = std::make_shared<milvus_storage::api::Properties>();
+    (*storage_config)[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+    (*storage_config)[PROPERTY_FS_ROOT_PATH] = std::string(TestLocalPath);
     auto chunk_manager = storage::CreateChunkManager(storage_config);
     auto fs = storage::InitArrowFileSystem(storage_config);
     storage::FileManagerContext ctx(field_meta, index_meta, chunk_manager, fs);
@@ -1479,9 +1480,10 @@ class JsonKeyStatsTest : public ::testing::TestWithParam<bool> {
         int64_t index_build_id = GenerateRandomInt64(1, 100000);
         int64_t index_version = 1;
         size_ = 1000;  // Use a larger size for better testing
-        storage::StorageConfig storage_config;
-        storage_config.storage_type = "local";
-        storage_config.root_path = TestLocalPath;
+        auto storage_config =
+            std::make_shared<milvus_storage::api::Properties>();
+        (*storage_config)[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+        (*storage_config)[PROPERTY_FS_ROOT_PATH] = std::string(TestLocalPath);
         chunk_manager_ = storage::CreateChunkManager(storage_config);
 
         fs_ = milvus::segcore::GetDefaultArrowFileSystem();
@@ -1634,9 +1636,10 @@ class JsonKeyStatsUploadLoadTest : public ::testing::Test {
         index_version_ = 10000;
         root_path_ = TestLocalPath;
 
-        storage::StorageConfig storage_config;
-        storage_config.storage_type = "local";
-        storage_config.root_path = root_path_;
+        auto storage_config =
+            std::make_shared<milvus_storage::api::Properties>();
+        (*storage_config)[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+        (*storage_config)[PROPERTY_FS_ROOT_PATH] = std::string(root_path_);
         chunk_manager_ = storage::CreateChunkManager(storage_config);
 
         fs_ = milvus::segcore::GetDefaultArrowFileSystem();
@@ -1897,13 +1900,11 @@ TEST_P(JsonStatsPreparationTest, PinsModeAndPreservesLegacyLayout) {
                                      bytes->data() + bytes->size())));
     }
     fs_ = fs;
-    const bool previous =
-        segcore::storagev2translator::StorageV2AsyncLoadEnabled();
-    auto restore = folly::makeGuard([&] {
-        segcore::storagev2translator::SetStorageV2AsyncLoadEnabled(previous);
-    });
+    const bool previous = milvus::storage::LoadAsyncReadEnabled();
+    auto restore = folly::makeGuard(
+        [&] { milvus::storage::SetLoadAsyncReadEnabled(previous); });
     // Explicit context mode must survive the opposite global rollout setting.
-    segcore::storagev2translator::SetStorageV2AsyncLoadEnabled(!use_async);
+    milvus::storage::SetLoadAsyncReadEnabled(!use_async);
     OpContext operation;
     operation.runtime_load_priority = proto::common::LoadPriority::LOW;
     Load("disable", &operation, use_async);
@@ -2105,7 +2106,7 @@ TEST_F(JsonKeyStatsUploadLoadTest, PreparationCancellationDrainsIssuedOpens) {
             ASSERT_TRUE(footer->WaitForSizeCall());
         }
         const bool available =
-            admission.TryAcquire({0, 1}, storage::LoadAdmissionPriority::High);
+            admission.TryAcquire({0, 1}, storage::LoadSchedulingPriority::High);
         EXPECT_FALSE(available);
         if (available)
             admission.Release({0, 1});
@@ -2162,7 +2163,7 @@ TEST_P(BsonAsyncLoadTest, PreservesPostingsAcrossCancellationAndReload) {
     storage::FileManagerContext context(
         field_meta_, index_meta_, chunk_manager_, fs);
     context.use_async_load = use_async;
-    segcore::storagev1translator::BsonInvertedIndexLoadInfo info{
+    segcore::BsonInvertedIndexLoadInfo info{
         .enable_mmap = enable_mmap,
         .segment_id = segment_id_,
         .field_id = field_id_,
@@ -2176,8 +2177,7 @@ TEST_P(BsonAsyncLoadTest, PreservesPostingsAcrossCancellationAndReload) {
         for (const auto* policy : {"disable", "sync"}) {
             auto probe_info = info;
             probe_info.warmup_policy = policy;
-            segcore::storagev1translator::BsonInvertedIndexTranslator probe(
-                probe_info, context);
+            segcore::BsonInvertedIndexTranslator probe(probe_info, context);
             const auto before = fs->async_opens.load();
             auto cells = probe.get_cells(nullptr, {0});
             const auto opened = fs->async_opens.load() - before;
@@ -2190,14 +2190,30 @@ TEST_P(BsonAsyncLoadTest, PreservesPostingsAcrossCancellationAndReload) {
         // Cold indexes reopen metadata; warmup reuses the inspected source.
         EXPECT_GT(cold_opens, warm_opens);
     }
-    segcore::storagev1translator::BsonInvertedIndexTranslator translator(
-        info, context);
+    segcore::BsonInvertedIndexTranslator translator(info, context);
     const auto before_cancel = fs->async_opens.load();
     folly::CancellationSource cancelled;
     cancelled.requestCancellation();
     OpContext cancelled_ctx(cancelled.getToken());
-    EXPECT_THROW(translator.get_cells(&cancelled_ctx, {0}), SegcoreError);
+    EXPECT_THROW(folly::coro::blockingWait(
+                     translator.get_cells_async(&cancelled_ctx, {0})),
+                 SegcoreError);
     EXPECT_EQ(fs->async_opens.load(), before_cancel);
+
+    // Coroutine cancellation is independent of the explicit operation context.
+    OpContext active_ctx;
+    for (auto* ctx : {static_cast<OpContext*>(nullptr), &active_ctx}) {
+        const auto before = fs->async_opens.load();
+        try {
+            folly::coro::blockingWait(folly::coro::co_withCancellation(
+                cancelled.getToken(), translator.get_cells_async(ctx, {0})));
+            FAIL() << "expected inherited cancellation";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
+        }
+        EXPECT_EQ(fs->async_opens.load(), before);
+    }
+    EXPECT_FALSE(active_ctx.cancellation_token.isCancellationRequested());
 
     if (use_async) {
         folly::CancellationSource during_open;
@@ -2205,7 +2221,8 @@ TEST_P(BsonAsyncLoadTest, PreservesPostingsAcrossCancellationAndReload) {
         fs->on_async_open = [&] { during_open.requestCancellation(); };
         auto clear_hook = folly::makeGuard([&] { fs->on_async_open = {}; });
         try {
-            translator.get_cells(&open_ctx, {0});
+            folly::coro::blockingWait(
+                translator.get_cells_async(&open_ctx, {0}));
             FAIL() << "expected cancellation during remote open";
         } catch (const SegcoreError& error) {
             EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
@@ -2231,7 +2248,8 @@ TEST_P(BsonAsyncLoadTest, PreservesPostingsAcrossCancellationAndReload) {
             resumed.wait();
         };
         auto pending = std::async(std::launch::async, [&] {
-            return translator.get_cells(nullptr, {0});
+            return folly::coro::blockingWait(
+                translator.get_cells_async(nullptr, {0}));
         });
         auto drain = folly::makeGuard([&] {
             release();
@@ -2265,7 +2283,8 @@ TEST_P(BsonAsyncLoadTest, PreservesPostingsAcrossCancellationAndReload) {
             [&] { std::filesystem::rename(missing, files.front()); });
         EXPECT_THROW(translator.get_cells(nullptr, {0}), SegcoreError);
     }
-    auto second = translator.get_cells(nullptr, {0});
+    auto second =
+        folly::coro::blockingWait(translator.get_cells_async(nullptr, {0}));
     first.clear();
     std::vector<std::pair<uint32_t, uint32_t>> hits;
     second.front().second->TermQuery(
@@ -2307,13 +2326,12 @@ TEST_P(JsonKeyStatsAsyncLoadTest, HonorsRolloutForMmapEagerAndLazyLoad) {
     PrepareData(json_strings);
     BuildAndUpload();
 
-    auto previous_rollout =
-        milvus::segcore::storagev2translator::StorageV2AsyncLoadEnabled();
-    ::SetStorageV2AsyncLoadEnabled(enable_async_load);
+    auto previous_rollout = milvus::storage::LoadAsyncReadEnabled();
+    ::SetLoadAsyncReadEnabled(enable_async_load);
 
     auto& pool = storage::LocalFileIOPool::GetInstance();
     auto cleanup_guard = folly::makeGuard([&]() {
-        ::SetStorageV2AsyncLoadEnabled(previous_rollout);
+        ::SetLoadAsyncReadEnabled(previous_rollout);
         pool.Configure(0);
     });
 
@@ -3138,5 +3156,38 @@ TEST_F(JsonKeyStatsUploadLoadTest, TestLackBinlogRowsMultipleSharedKeys) {
         EXPECT_FALSE(always_exists[i])
             << "lack_binlog row " << i
             << " should not have '/always' in shared";
+    }
+}
+
+TEST(JsonStatsMaterializeTest, EmptyStringsSurviveSerialAndParallelWriters) {
+    const std::map<JsonKey, JsonKeyLayoutType> types = {
+        {JsonKey("/k", JSONType::STRING), JsonKeyLayoutType::DYNAMIC},
+        {JsonKey("/k", JSONType::NONE), JsonKeyLayoutType::SHARED},
+        {JsonKey("/k", JSONType::INT64), JsonKeyLayoutType::SHARED},
+    };
+    auto data = CreateNullableMaterializeJsonFieldData(
+        {R"({"k":""})",
+         R"({"k":"x"})",
+         R"({})",
+         R"({"k":null})",
+         R"({"k":1})",
+         R"({"k":""})"},
+        {true, true, true, true, true, false});
+    auto ranges = CreateJsonStatsRowRanges({data}, 2);
+    for (bool parallel : {false, true}) {
+        SCOPED_TRACE(parallel ? "parallel" : "serial");
+        auto snapshot =
+            BuildMaterializeSnapshot(ranges, types, {}, true, parallel);
+        auto column = snapshot.parquet.table->GetColumnByName(
+            JsonKey("/k", JSONType::STRING).ToColumnName());
+        ASSERT_NE(column, nullptr);
+        ASSERT_EQ(column->length(), 6);
+        auto empty = column->GetScalar(0).ValueOrDie();
+        EXPECT_TRUE(empty->is_valid);
+        EXPECT_EQ(empty->ToString(), "");
+        EXPECT_EQ(column->GetScalar(1).ValueOrDie()->ToString(), "x");
+        for (int row = 2; row < 6; ++row) {
+            EXPECT_FALSE(column->GetScalar(row).ValueOrDie()->is_valid) << row;
+        }
     }
 }

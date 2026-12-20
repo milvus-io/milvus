@@ -32,6 +32,8 @@
 #include "common/Schema.h"
 #include "index/contracts/query/IVectorReader.h"
 #include "indexbuilder/test_utils/SourceBuildTestUtils.h"
+#include "knowhere/index/index_factory.h"
+#include "knowhere/sparse_utils.h"
 #include "milvus-storage/common/constants.h"
 #include "milvus-storage/packed/writer.h"
 
@@ -155,14 +157,93 @@ TEST_F(VectorDiskBuildSessionTest, ValidRowsKeepOffsetsAfterMissingPrefix) {
         .metric_type_ = knowhere::metric::L2,
         .topk_ = 1};
     SearchResult result;
-    reader->Search(GenDataset(1, kDim, query.data()),
-                   params,
-                   BitsetView{},
-                   nullptr,
-                   result);
+    reader->Search(
+        GenDataset(1, kDim, query.data()), params, BitsetView{}, result);
     ASSERT_EQ(result.seg_offsets_.size(), 1);
     EXPECT_EQ(result.seg_offsets_.front(), id);
 }
+
+class NullableSparseDiskBuildTest : public SourceBuildTest,
+                                    public ::testing::WithParamInterface<bool> {
+};
+
+TEST_P(NullableSparseDiskBuildTest, BuildAndLoadWithUnknownDimension) {
+    constexpr auto index_type = "SPARSE_INVERTED_INDEX_TIERED";
+    if (!knowhere::IndexFactory::GetIndexFeatures().count(index_type)) {
+        GTEST_SKIP() << "Tiered sparse index unavailable";
+    }
+    const bool all_null = GetParam();
+    constexpr int64_t logical_rows = 9;
+    auto prepared =
+        Prepare(DataType::VECTOR_SPARSE_U32_F32,
+                DataType::NONE,
+                true,
+                index_type,
+                logical_rows,
+                -1,
+                {{knowhere::meta::METRIC_TYPE, knowhere::metric::IP}});
+    ASSERT_EQ(prepared.request.family, index::families::kVectorDisk);
+    prepared.request.params[index::INDEX_ENGINE_VERSION] =
+        knowhere::Version::GetMaximumVersion().VersionNumber();
+    auto& files = std::get<V1BinlogBuildSource>(prepared.request.source).files;
+    std::vector<std::string> paths;
+    for (uint32_t batch_dim : {30109U, 3U, 0U}) {
+        const uint8_t valid = !all_null && batch_dim != 0 ? 0b010 : 0;
+        knowhere::sparse::SparseRow<float> row(valid ? 1 : 0);
+        if (valid) {
+            row.set_at(0, batch_dim - 1, 1.0F);
+        }
+        auto data = storage::CreateFieldData(
+            DataType::VECTOR_SPARSE_U32_F32, DataType::NONE, true, 1);
+        data->FillFieldData(&row, &valid, 3, 0);
+        paths.push_back(directory_->Path() + "/insert/" +
+                        std::to_string(paths.size() + 1));
+        files = {paths.back()};
+        WriteInsert(prepared, data);
+    }
+    files = paths;
+    BuildSession session(prepared.request, prepared.file_manager_context);
+    session.LoadData();
+    ASSERT_TRUE(session.TryReserveBuild());
+    session.Build();
+    const auto stats = session.Publish();
+    if (all_null) {
+        ASSERT_EQ(stats.Files().size(), 1);
+        EXPECT_NE(stats.Files()[0].file_name.find("valid_data"),
+                  std::string::npos);
+    }
+    knowhere::sparse::SparseRow<float> row(1);
+    row.set_at(0, 30108, 1.0F);
+    auto query = GenDataset(1, 30109, &row);
+    query->SetIsSparse(true);
+    for (bool omit_dim : {false, true}) {
+        if (omit_dim) {
+            prepared.request.params.erase(DIM_KEY);
+        } else {
+            prepared.request.params[DIM_KEY] = -1;
+        }
+        auto owner = Open(prepared, stats);
+        const auto* reader =
+            dynamic_cast<const index::IVectorReader*>(owner.get());
+        ASSERT_NE(reader, nullptr);
+        EXPECT_EQ(reader->Dim(), all_null ? 0 : 30109);
+        EXPECT_TRUE(reader->HasValidData());
+        EXPECT_EQ(reader->ValidCount(), all_null ? 0 : 2);
+        for (int64_t i = 0; i < logical_rows; ++i) {
+            EXPECT_EQ(reader->IsRowValid(i), !all_null && (i == 1 || i == 4));
+        }
+        index::VectorSearchParams params{.metric_type_ = knowhere::metric::IP,
+                                         .topk_ = 1};
+        SearchResult result;
+        reader->Search(query, params, BitsetView{}, result);
+        ASSERT_EQ(result.seg_offsets_.size(), 1);
+        EXPECT_EQ(result.seg_offsets_[0], all_null ? INVALID_SEG_OFFSET : 1);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(NullableSegments,
+                         NullableSparseDiskBuildTest,
+                         ::testing::Bool());
 
 }  // namespace
 }  // namespace milvus::indexbuilder::test

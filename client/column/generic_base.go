@@ -66,7 +66,7 @@ func setFieldDataValidData(fd *schemapb.FieldData, validData []bool) {
 		return
 	}
 
-	fd.ValidData = validData
+	fd.ValidData = validData //nolint:gocritic // SDK row-validity helper writes both wire locations without depending on server typeutil.
 }
 
 // getArrayElementValidData returns the element validity of one scalar Array row of a struct
@@ -147,12 +147,16 @@ func (c *genericColumnBase[T]) AppendValue(a any) error {
 	if !ok {
 		return errors.Newf("unexpected append value type %T, field type %v", a, c.fieldType)
 	}
+	c.appendValue(v)
+	return nil
+}
+
+func (c *genericColumnBase[T]) appendValue(v T) {
 	c.values = append(c.values, v)
 	if c.nullable {
 		c.validData = append(c.validData, true)
 		c.indexMapping = append(c.indexMapping, len(c.values)-1)
 	}
-	return nil
 }
 
 func (c *genericColumnBase[T]) Slice(start, end int) Column {

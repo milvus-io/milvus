@@ -19,13 +19,10 @@ package querynodev2
 import (
 	"context"
 	"fmt"
-	"math"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/json"
-	"github.com/milvus-io/milvus/internal/querynodev2/collector"
-	"github.com/milvus-io/milvus/internal/querynodev2/delegator"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -34,51 +31,14 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/ratelimitutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func getRateMetric() ([]metricsinfo.RateMetric, error) {
-	rms := make([]metricsinfo.RateMetric, 0)
-	for _, label := range collector.RateMetrics() {
-		rate, err := collector.Rate.Rate(label, ratelimitutil.DefaultAvgDuration)
-		if err != nil {
-			return nil, err
-		}
-
-		rms = append(rms, metricsinfo.RateMetric{
-			Label: label,
-			Rate:  rate,
-		})
-	}
-	return rms, nil
-}
-
 // getQuotaMetrics returns QueryNodeQuotaMetrics.
 func getQuotaMetrics(node *QueryNode) (*metricsinfo.QueryNodeQuotaMetrics, error) {
-	rms, err := getRateMetric()
-	if err != nil {
-		return nil, err
-	}
-
-	minTsafeChannel := ""
-	minTsafe := uint64(math.MaxUint64)
-	node.delegators.Range(func(channel string, delegator delegator.ShardDelegator) bool {
-		tsafe := delegator.GetTSafe()
-		if delegator.CatchingUpStreamingData() {
-			// If the channel is on-catching up with streaming data.
-			// We should skip this channel to avoid the quota center to make wrong decision.
-			return true
-		}
-		if tsafe < minTsafe {
-			minTsafeChannel = channel
-			minTsafe = tsafe
-		}
-		return true
-	})
-
 	nodeID := fmt.Sprint(node.GetNodeID())
 	collectionIDs := node.manager.Collection.List()
+	aggregateCollectionMetrics := metrics.IsCollectionLevelMetricsAggregateMode()
 
 	growingStatsByCollection := make(map[int64]segmentMetricStats, len(collectionIDs))
 	node.manager.Segment.RangeBy(func(seg segments.Segment) bool {
@@ -91,6 +51,7 @@ func getQuotaMetrics(node *QueryNode) (*metricsinfo.QueryNodeQuotaMetrics, error
 	}, segments.WithType(segments.SegmentTypeGrowing))
 
 	var totalGrowingSize int64
+	growingRowsByDB := make(map[string]int64)
 	for _, collection := range collectionIDs {
 		coll := node.manager.Collection.Get(collection)
 		if coll == nil {
@@ -98,16 +59,20 @@ func getQuotaMetrics(node *QueryNode) (*metricsinfo.QueryNodeQuotaMetrics, error
 		}
 		stats := growingStatsByCollection[collection]
 		totalGrowingSize += stats.size
-		metrics.QueryNodeEntitiesSize.WithLabelValues(nodeID, fmt.Sprint(collection),
-			segments.SegmentTypeGrowing.String()).Set(float64(stats.size))
+		if aggregateCollectionMetrics {
+			growingRowsByDB[coll.GetDBName()] += stats.rows
+		} else {
+			metrics.QueryNodeEntitiesSize.WithLabelValues(nodeID, fmt.Sprint(collection),
+				segments.SegmentTypeGrowing.String()).Set(float64(stats.size))
 
-		metrics.QueryNodeNumEntities.WithLabelValues(
-			coll.GetDBName(),
-			coll.Schema().GetName(),
-			nodeID,
-			fmt.Sprint(collection),
-			segments.SegmentTypeGrowing.String(),
-		).Set(float64(stats.rows))
+			metrics.QueryNodeNumEntities.WithLabelValues(
+				coll.GetDBName(),
+				coll.Schema().GetName(),
+				nodeID,
+				fmt.Sprint(collection),
+				segments.SegmentTypeGrowing.String(),
+			).Set(float64(stats.rows))
+		}
 	}
 
 	sealedStatsByCollection := make(map[int64]segmentMetricStats, len(collectionIDs))
@@ -119,34 +84,33 @@ func getQuotaMetrics(node *QueryNode) (*metricsinfo.QueryNodeQuotaMetrics, error
 		sealedStatsByCollection[collectionID] = stats
 		return true
 	}, segments.WithType(segments.SegmentTypeSealed))
+	var totalSealedSize int64
+	sealedRowsByDB := make(map[string]int64)
 	for _, collection := range collectionIDs {
 		coll := node.manager.Collection.Get(collection)
 		if coll == nil {
 			continue
 		}
 		stats := sealedStatsByCollection[collection]
-		metrics.QueryNodeEntitiesSize.WithLabelValues(nodeID, fmt.Sprint(collection),
-			segments.SegmentTypeSealed.String()).Set(float64(stats.size))
+		totalSealedSize += stats.size
+		if aggregateCollectionMetrics {
+			sealedRowsByDB[coll.GetDBName()] += stats.rows
+		} else {
+			metrics.QueryNodeEntitiesSize.WithLabelValues(nodeID, fmt.Sprint(collection),
+				segments.SegmentTypeSealed.String()).Set(float64(stats.size))
 
-		metrics.QueryNodeNumEntities.WithLabelValues(
-			coll.GetDBName(),
-			coll.Schema().GetName(),
-			nodeID,
-			fmt.Sprint(collection),
-			segments.SegmentTypeSealed.String(),
-		).Set(float64(stats.rows))
+			metrics.QueryNodeNumEntities.WithLabelValues(
+				coll.GetDBName(),
+				coll.Schema().GetName(),
+				nodeID,
+				fmt.Sprint(collection),
+				segments.SegmentTypeSealed.String(),
+			).Set(float64(stats.rows))
+		}
 	}
-
-	deleteBufferNum := make(map[int64]int64)
-	deleteBufferSize := make(map[int64]int64)
-
-	node.delegators.Range(func(_ string, sd delegator.ShardDelegator) bool {
-		collectionID := sd.Collection()
-		entryNum, memorySize := sd.GetDeleteBufferSize()
-		deleteBufferNum[collectionID] += entryNum
-		deleteBufferSize[collectionID] += memorySize
-		return true
-	})
+	if aggregateCollectionMetrics {
+		publishAggregateEntityMetrics(node, nodeID, totalGrowingSize, growingRowsByDB, totalSealedSize, sealedRowsByDB)
+	}
 
 	// QueryViews keep their collections outside the segment manager. Report
 	// them too, so that QuotaCenter's node-level protections reach them.
@@ -155,22 +119,12 @@ func getQuotaMetrics(node *QueryNode) (*metricsinfo.QueryNodeQuotaMetrics, error
 		effectCollectionIDs = append(effectCollectionIDs, queryViewSegments.CollectionIDs()...)
 	}
 	return &metricsinfo.QueryNodeQuotaMetrics{
-		Hms: metricsinfo.HardwareMetrics{},
-		Rms: rms,
-		Fgm: metricsinfo.FlowGraphMetric{
-			MinFlowGraphChannel: minTsafeChannel,
-			MinFlowGraphTt:      minTsafe,
-			NumFlowGraph:        node.pipelineManager.Num(),
-		},
+		Hms:                 metricsinfo.HardwareMetrics{},
 		GrowingSegmentsSize: totalGrowingSize,
 		LoadedBinlogSize:    node.manager.Segment.GetLoadedBinlogSize(),
 		Effect: metricsinfo.NodeEffect{
 			NodeID:        node.GetNodeID(),
 			CollectionIDs: effectCollectionIDs,
-		},
-		DeleteBufferInfo: metricsinfo.DeleteBufferInfo{
-			CollectionDeleteBufferNum:  deleteBufferNum,
-			CollectionDeleteBufferSize: deleteBufferSize,
 		},
 		StreamingQuota: getStreamingQuotaMetrics(),
 	}, nil
@@ -179,6 +133,35 @@ func getQuotaMetrics(node *QueryNode) (*metricsinfo.QueryNodeQuotaMetrics, error
 type segmentMetricStats struct {
 	size int64
 	rows int64
+}
+
+// publishAggregateEntityMetrics replaces this node's aggregate entity gauges
+// with the growing and sealed values of one refresh. Callers finish both
+// segment scans first, so scrapes keep the previous values until this short
+// cleanup-and-set phase; collectionMetricsMu keeps concurrent refreshes from
+// interleaving their cleanups and writes.
+func publishAggregateEntityMetrics(
+	node *QueryNode,
+	nodeID string,
+	growingSize int64,
+	growingRowsByDB map[string]int64,
+	sealedSize int64,
+	sealedRowsByDB map[string]int64,
+) {
+	node.collectionMetricsMu.Lock()
+	defer node.collectionMetricsMu.Unlock()
+
+	metrics.CleanupQueryNodeAggregateEntityMetrics(node.GetNodeID())
+	publish := func(segmentType segments.SegmentType, size int64, rowsByDB map[string]int64) {
+		state := segmentType.String()
+		metrics.QueryNodeEntitiesSize.WithLabelValues(nodeID, metrics.AllLabel, state).Set(float64(size))
+		for dbName, rows := range rowsByDB {
+			metrics.QueryNodeNumEntities.WithLabelValues(
+				dbName, metrics.AllLabel, nodeID, metrics.AllLabel, state).Set(float64(rows))
+		}
+	}
+	publish(segments.SegmentTypeGrowing, growingSize, growingRowsByDB)
+	publish(segments.SegmentTypeSealed, sealedSize, sealedRowsByDB)
 }
 
 // getStreamingQuotaMetrics returns the streaming quota metrics of the QueryNode.
@@ -210,17 +193,6 @@ func getCollectionMetrics(node *QueryNode) (*metricsinfo.QueryNodeCollectionMetr
 		return true
 	})
 	return ret, nil
-}
-
-// getChannelJSON returns the JSON string of channels
-func getChannelJSON(node *QueryNode, collectionID int64) string {
-	stats := node.pipelineManager.GetChannelStats(collectionID)
-	ret, err := json.Marshal(stats)
-	if err != nil {
-		mlog.Warn(context.TODO(), "failed to marshal channels", mlog.Err(err))
-		return ""
-	}
-	return string(ret)
 }
 
 // getSegmentJSON returns the JSON string of segments

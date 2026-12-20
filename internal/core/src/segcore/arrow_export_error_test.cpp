@@ -23,6 +23,7 @@
 #include <gtest/gtest.h>
 #include <parquet/arrow/writer.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <functional>
 #include <limits>
@@ -45,6 +46,7 @@
 #include "segcore/arrow_field_utils.h"
 #include "segcore/retrieve_result_export_c.h"
 #include "segcore/search_result_export_c.h"
+#include "storage/ThreadPools.h"
 
 namespace {
 
@@ -90,6 +92,7 @@ class FaultingSegment final : public SegmentGrowingImpl {
     }
 
     std::function<void()> fault = [] {};
+    int32_t expected_load_priority = proto::common::LoadPriority::HIGH;
 
     std::unique_ptr<DataArray>
     bulk_subscript(OpContext* ctx,
@@ -98,8 +101,7 @@ class FaultingSegment final : public SegmentGrowingImpl {
                    int64_t count) const override {
         EXPECT_NE(ctx, nullptr);
         if (ctx != nullptr) {
-            EXPECT_EQ(ctx->runtime_load_priority,
-                      proto::common::LoadPriority::HIGH);
+            EXPECT_EQ(ctx->runtime_load_priority, expected_load_priority);
         }
         fault();
         auto data = std::make_unique<DataArray>();
@@ -157,6 +159,9 @@ class ArrowExportBoundaryTest : public testing::Test {
 
     CStatus
     Export(int entry, ArrowSchema* out_schema, ArrowArray* out_array) {
+        segment->expected_load_priority =
+            entry == 0 ? proto::common::LoadPriority::HIGH
+                       : kUrgentRuntimeLoadPriority;
         int32_t index = 0;
         int64_t offset = 0;
         if (entry == 0) {
@@ -513,7 +518,7 @@ TEST_F(ArrowExportBoundaryTest, EmptyRetrieveHonorsCancellation) {
 
 TEST_F(ArrowExportBoundaryTest, RetrieveBudgetChecksAllSegmentsBeforeReads) {
     auto other = std::make_unique<FaultingSegment>(schema);
-    int reads = 0;
+    std::atomic<int> reads{0};
     segment->fault = [&] { ++reads; };
     other->fault = [&] { ++reads; };
     CSegmentInterface segments[] = {segment.get(), other.get()};
@@ -533,7 +538,7 @@ TEST_F(ArrowExportBoundaryTest, RetrieveBudgetChecksAllSegmentsBeforeReads) {
                                            &out_array,
                                            nullptr),
                  InvalidParameter);
-    EXPECT_EQ(reads, 0);
+    EXPECT_EQ(reads.load(), 0);
     EXPECT_EQ(out_schema.release, nullptr);
     EXPECT_EQ(out_array.release, nullptr);
     auto status = FillRetrieveFieldsOrdered(segments,
@@ -550,7 +555,7 @@ TEST_F(ArrowExportBoundaryTest, RetrieveBudgetChecksAllSegmentsBeforeReads) {
     auto imported = arrow::ImportRecordBatch(&out_array, &out_schema);
     ASSERT_TRUE(imported.ok()) << imported.status().ToString();
     EXPECT_EQ((*imported)->num_rows(), 2);
-    EXPECT_EQ(reads, 2);
+    EXPECT_EQ(reads.load(), 2);
 }
 
 }  // namespace

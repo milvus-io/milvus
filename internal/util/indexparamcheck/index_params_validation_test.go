@@ -45,8 +45,19 @@ func TestValidateIndexParams(t *testing.T) {
 				},
 			},
 		}
-		err := ValidateIndexParams(index)
+		err := ValidateIndexParams(index, true)
 		assert.NoError(t, err)
+	})
+
+	t.Run("vector autoindex rejects visible=false", func(t *testing.T) {
+		index := &model.Index{
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: AutoIndex},
+				{Key: common.IndexVisibleKey, Value: "false"},
+			},
+		}
+		err := ValidateIndexParams(index, true)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 	})
 
 	t.Run("invalid index param", func(t *testing.T) {
@@ -62,7 +73,7 @@ func TestValidateIndexParams(t *testing.T) {
 				},
 			},
 		}
-		err := ValidateIndexParams(index)
+		err := ValidateIndexParams(index, true)
 		assert.Error(t, err)
 	})
 
@@ -81,7 +92,7 @@ func TestValidateIndexParams(t *testing.T) {
 				},
 			},
 		}
-		err := ValidateIndexParams(index)
+		err := ValidateIndexParams(index, true)
 		assert.Error(t, err)
 	})
 
@@ -98,7 +109,7 @@ func TestValidateIndexParams(t *testing.T) {
 				},
 			},
 		}
-		err := ValidateIndexParams(index)
+		err := ValidateIndexParams(index, true)
 		assert.Error(t, err)
 	})
 
@@ -115,7 +126,7 @@ func TestValidateIndexParams(t *testing.T) {
 				},
 			},
 		}
-		err := ValidateIndexParams(index)
+		err := ValidateIndexParams(index, true)
 		assert.Error(t, err)
 	})
 
@@ -132,7 +143,7 @@ func TestValidateIndexParams(t *testing.T) {
 				},
 			},
 		}
-		err := ValidateIndexParams(index)
+		err := ValidateIndexParams(index, true)
 		assert.Error(t, err)
 	})
 }
@@ -286,6 +297,14 @@ func TestElementNullableArrayOfVectorMetrics(t *testing.T) {
 	}
 	assert.ErrorContains(t, ValidateFieldIndexParams(scalar, map[string]string{common.IndexTypeKey: IndexINVERTED}),
 		"indexing element-nullable ARRAY field scores is not supported yet")
+
+	structScalar := &schemapb.FieldSchema{
+		Name: "items[scores]", DataType: schemapb.DataType_Array,
+		ElementType: schemapb.DataType_Int64, ElementNullable: true,
+	}
+	for _, indexType := range []string{IndexINVERTED, IndexBitmap, IndexSTLSORT, AutoIndex} {
+		assert.NoError(t, ValidateFieldIndexParams(structScalar, map[string]string{common.IndexTypeKey: indexType}), indexType)
+	}
 
 	field := &schemapb.FieldSchema{
 		Name: "vectors", DataType: schemapb.DataType_ArrayOfVector,

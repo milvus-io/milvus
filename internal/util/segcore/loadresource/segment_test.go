@@ -18,18 +18,51 @@ package loadresource
 
 import (
 	"context"
+	"math"
+	"strconv"
 	"testing"
 
+	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/cgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func TestResourceEstimateRequestUsesIndexArtifact(t *testing.T) {
+	present, absent := true, false
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "field_100", DataType: schemapb.DataType_Int64},
+		{FieldID: 101, Name: "field_101", DataType: schemapb.DataType_Int64},
+		{FieldID: 102, Name: "field_102", DataType: schemapb.DataType_Int64},
+	}}
+	indexType := []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "STL_SORT"}}
+	info := &querypb.SegmentLoadInfo{IndexInfos: []*querypb.FieldIndexInfo{
+		{FieldID: 100, IndexID: 1, HasArtifact: &present, IndexParams: indexType},
+		{FieldID: 101, IndexID: 2, HasArtifact: &absent, IndexFilePaths: []string{"ignored"}, IndexParams: indexType},
+		{FieldID: 102, IndexID: 3, IndexFilePaths: []string{"legacy"}, IndexParams: indexType},
+	}}
+	serialized, err := MarshalResourceEstimateRequest(context.Background(), []*schemapb.CollectionSchema{schema}, []*querypb.SegmentLoadInfo{info}, false, false, false)
+	require.NoError(t, err)
+	var request cgopb.BatchLoadResourceRequest
+	require.NoError(t, proto.Unmarshal(serialized, &request))
+	indexes := request.GetSegments()[0].GetIndexes()
+	require.Len(t, indexes, 2)
+	require.EqualValues(t, 100, indexes[0].GetField().GetFieldID())
+	require.EqualValues(t, 102, indexes[1].GetField().GetFieldID())
+	require.Empty(t, indexes[0].GetIndexFiles())
+	require.Empty(t, indexes[1].GetIndexFiles())
+	require.Equal(t, []string{"legacy"}, info.IndexInfos[2].GetIndexFilePaths())
+}
 
 func TestEstimateTantivyValidityBitmapBytesWordAligned(t *testing.T) {
 	require.EqualValues(t, 0, estimateTantivyValidityBitmapBytes(-1))
@@ -38,6 +71,101 @@ func TestEstimateTantivyValidityBitmapBytesWordAligned(t *testing.T) {
 	require.EqualValues(t, 8, estimateTantivyValidityBitmapBytes(64))
 	require.EqualValues(t, 16, estimateTantivyValidityBitmapBytes(65))
 	require.EqualValues(t, 24, estimateTantivyValidityBitmapBytes(129))
+}
+
+func TestManifestScalarRawIndexEstimates(t *testing.T) {
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+	}}
+	for _, manifest := range []string{"", "manifest"} {
+		t.Run(manifest, func(t *testing.T) {
+			info := &querypb.SegmentLoadInfo{
+				SegmentID:      1,
+				NumOfRows:      10,
+				StorageVersion: 3,
+				ManifestPath:   manifest,
+				IndexInfos:     []*querypb.FieldIndexInfo{{FieldID: 100, NumRows: 10, IndexSize: 128, IndexFilePaths: []string{"scalar.idx"}, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "STL_SORT"}}}},
+			}
+			estimate := func() uint64 {
+				final, err := EstimateSegmentFinalResource(context.Background(), schema, info, SegmentFinalEstimateOptions{MmapScalarField: true}, nil)
+				require.NoError(t, err)
+				return final.DiskBytes
+			}
+			indexFinal := estimate()
+			info.BinlogPaths = []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: 4096, EntriesNum: 10}}}}
+			final := estimate()
+			var raw uint64
+			if manifest != "" {
+				raw = 4096
+			}
+
+			require.Equal(t, indexFinal+raw, final)
+		})
+	}
+}
+
+func TestBM25RawGroupEstimates(t *testing.T) {
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "sparse", DataType: schemapb.DataType_SparseFloatVector, IsFunctionOutput: true},
+		{FieldID: 102, Name: "ordinary_sparse", DataType: schemapb.DataType_SparseFloatVector},
+	}, Functions: []*schemapb.FunctionSchema{
+		{Type: schemapb.FunctionType_BM25, OutputFieldIds: []int64{101}},
+	}}
+	const rawBytes = 4096
+	for _, tc := range []struct {
+		name     string
+		metric   string
+		hasFile  bool
+		groupID  int64
+		children []int64
+		prefer   bool
+		wantDisk uint64
+	}{
+		{"no index", "", false, 101, nil, false, rawBytes},
+		{"unbuilt BM25", metric.BM25, false, 101, nil, false, rawBytes},
+		{"indexed BM25", metric.BM25, true, 101, nil, false, 0},
+		{"different group ID", metric.BM25, true, 7, []int64{101}, false, 0},
+		{"mixed group", metric.BM25, true, 101, []int64{101, 100}, false, rawBytes},
+		{"prefer raw", metric.BM25, true, 101, nil, true, rawBytes},
+		{"sparse IP", metric.IP, true, 102, nil, false, rawBytes},
+		{"ordinary sparse with BM25 metric", metric.BM25, true, 102, nil, false, rawBytes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &querypb.SegmentLoadInfo{SegmentID: 1, NumOfRows: 10}
+			if tc.metric != "" {
+				fieldID := tc.groupID
+				if len(tc.children) > 0 {
+					fieldID = tc.children[0]
+				}
+				idx := &querypb.FieldIndexInfo{FieldID: fieldID, NumRows: 10, IndexSize: 128, IndexParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: "SPARSE_WAND"},
+					{Key: common.MetricTypeKey, Value: tc.metric},
+				}}
+				if tc.hasFile {
+					idx.IndexFilePaths = []string{"sparse.idx"}
+				}
+				info.IndexInfos = []*querypb.FieldIndexInfo{idx}
+			}
+			estimate := func() uint64 {
+				final, err := EstimateSegmentFinalResource(context.Background(), schema, info, SegmentFinalEstimateOptions{
+					MmapVectorField: true, MmapScalarField: true, PreferFieldDataWhenIndexHasRawData: tc.prefer,
+				}, nil)
+				require.NoError(t, err)
+				return final.DiskBytes
+			}
+			indexFinal := estimate()
+			info.BinlogPaths = []*datapb.FieldBinlog{{
+				FieldID:     tc.groupID,
+				ChildFields: tc.children,
+				Binlogs:     []*datapb.Binlog{{MemorySize: rawBytes, EntriesNum: 10}},
+			}}
+			final := estimate()
+			require.Equal(t, indexFinal+tc.wantDisk, final)
+		})
+	}
 }
 
 func TestEstimateSegmentFinalResourceUsesBinlogStatsAndTieredRatio(t *testing.T) {
@@ -86,7 +214,7 @@ func TestEstimateSegmentFinalResourceUsesBinlogStatsAndTieredRatio(t *testing.T)
 			{FieldID: 103, Binlogs: []*datapb.Binlog{{MemorySize: 40, LogSize: 20}}},
 		},
 		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{
-			102: {MemorySize: 100, LogSize: 90},
+			102: {JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion, MemorySize: 100, LogSize: 90},
 		},
 		TextStatsLogs: map[int64]*datapb.TextIndexStats{
 			102: {MemorySize: 50, LogSize: 40},
@@ -99,13 +227,14 @@ func TestEstimateSegmentFinalResourceUsesBinlogStatsAndTieredRatio(t *testing.T)
 		expectedMemory uint64
 		expectedDisk   uint64
 	}{
-		{name: "disabled uses full evictable resource", expectedMemory: 778, expectedDisk: 310},
-		{name: "enabled applies cache ratios", tieredEnabled: true, expectedMemory: 484, expectedDisk: 78},
+		{name: "disabled uses full evictable resource", expectedMemory: 578, expectedDisk: 310},
+		{name: "enabled applies cache ratios", tieredEnabled: true, expectedMemory: 384, expectedDisk: 78},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			usage, err := EstimateSegmentFinalResource(context.Background(), schema, loadInfo, SegmentFinalEstimateOptions{
 				MmapVectorField:                    true,
 				MmapScalarField:                    false,
+				EnabledJSONKeyStats:                true,
 				MmapJSONStats:                      true,
 				TieredEvictionEnabled:              test.tieredEnabled,
 				TieredEvictableMemoryCacheRatio:    0.5,
@@ -114,46 +243,6 @@ func TestEstimateSegmentFinalResourceUsesBinlogStatsAndTieredRatio(t *testing.T)
 				JSONKeyStatsExpansionFactor:        1.5,
 				TextIndexExpansionFactor:           2,
 				PreferFieldDataWhenIndexHasRawData: false,
-			}, nil)
-
-			require.NoError(t, err)
-			require.Equal(t, test.expectedMemory, usage.MemoryBytes)
-			require.Equal(t, test.expectedDisk, usage.DiskBytes)
-		})
-	}
-}
-
-func TestEstimateSegmentLoadingResourceAccountsForTantivyValidityBitmap(t *testing.T) {
-	schema := &schemapb.CollectionSchema{
-		Name: "test_text_loading_estimate",
-		Fields: []*schemapb.FieldSchema{
-			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-			{FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar},
-		},
-	}
-	loadInfo := &querypb.SegmentLoadInfo{
-		NumOfRows: 65,
-		TextStatsLogs: map[int64]*datapb.TextIndexStats{
-			101: {FieldID: 101, MemorySize: 100},
-		},
-	}
-
-	for _, test := range []struct {
-		name           string
-		mmap           bool
-		tiered         bool
-		expectedMemory uint64
-		expectedDisk   uint64
-	}{
-		{name: "non-mmap", expectedMemory: 116},
-		{name: "mmap", mmap: true, expectedMemory: 16, expectedDisk: 100},
-		{name: "tiered skips loading reservation", tiered: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			usage, err := EstimateSegmentLoadingResource(context.Background(), schema, loadInfo, SegmentLoadingEstimateOptions{
-				MmapScalarField:          test.mmap,
-				TieredEvictionEnabled:    test.tiered,
-				TextIndexExpansionFactor: 1,
 			}, nil)
 
 			require.NoError(t, err)
@@ -207,6 +296,142 @@ func TestEstimateSegmentFinalResourceAllowsZeroTieredRatio(t *testing.T) {
 	require.Zero(t, usage.DiskBytes)
 }
 
+func TestEstimateFinalArtifactsWithoutDecodedSize(t *testing.T) {
+	require.Equal(t, uint64(math.MaxUint64), artifactBytes(0, math.MaxInt64, 3, false))
+	require.Equal(t, uint64(math.MaxUint64), applyTieredRatio(math.MaxUint64, true, 1))
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "text", DataType: schemapb.DataType_VarChar},
+		{FieldID: 101, Name: "json", DataType: schemapb.DataType_JSON},
+	}}
+	info := &querypb.SegmentLoadInfo{
+		TextStatsLogs:    map[int64]*datapb.TextIndexStats{100: {LogSize: 80}, 102: {MemorySize: 700}},
+		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{101: {JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion, LogSize: 100}, 103: {JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion, LogSize: 900}},
+	}
+	usage, err := EstimateSegmentFinalResource(t.Context(), schema, info, SegmentFinalEstimateOptions{EnabledJSONKeyStats: true, MmapJSONStats: true, JSONKeyStatsExpansionFactor: 0.5, TextIndexExpansionFactor: 2}, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 100, usage.DiskBytes)
+	require.EqualValues(t, 160, usage.MemoryBytes)
+}
+
+func TestEstimateFinalJSONStatsEligibility(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 101, Name: "json", DataType: schemapb.DataType_JSON}}}
+	stats := &datapb.JsonKeyStats{LogSize: 123, JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion}
+	info := &querypb.SegmentLoadInfo{JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{101: stats}}
+	options := SegmentFinalEstimateOptions{MmapJSONStats: true}
+	usage, err := EstimateSegmentFinalResource(t.Context(), schema, info, options, nil)
+	require.NoError(t, err)
+	require.Zero(t, usage)
+	options.EnabledJSONKeyStats = true
+	stats.JsonKeyStatsDataFormat++
+	usage, err = EstimateSegmentFinalResource(t.Context(), schema, info, options, nil)
+	require.NoError(t, err)
+	require.Zero(t, usage)
+}
+
+func TestEstimateFinalArtifactsDroppedFields(t *testing.T) {
+	info := &querypb.SegmentLoadInfo{
+		NumOfRows:        10000,
+		TextStatsLogs:    map[int64]*datapb.TextIndexStats{100: {LogSize: 123}},
+		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{101: {MemorySize: 456}},
+	}
+	usage, err := EstimateSegmentFinalResource(t.Context(), &schemapb.CollectionSchema{}, info, SegmentFinalEstimateOptions{}, nil)
+	require.NoError(t, err)
+	require.Zero(t, usage)
+}
+
+func TestEstimateFinalTextMmapOverrides(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Properties: []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "TRUE"}},
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "mapped", DataType: schemapb.DataType_VarChar},
+			{FieldID: 101, Name: "heap", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "1"}}},
+		},
+	}
+	info := &querypb.SegmentLoadInfo{TextStatsLogs: map[int64]*datapb.TextIndexStats{
+		100: {LogSize: 100}, 101: {LogSize: 80},
+	}}
+	for _, global := range []bool{false, true} {
+		usage, err := EstimateSegmentFinalResource(t.Context(), schema, info, SegmentFinalEstimateOptions{MmapScalarField: global, TextIndexExpansionFactor: 0.5}, nil)
+		require.NoError(t, err)
+		require.EqualValues(t, 100, usage.DiskBytes)
+		require.EqualValues(t, 40, usage.MemoryBytes)
+	}
+}
+
+func TestEstimateDeltaUnsizedPendingLogs(t *testing.T) {
+	pk := &schemapb.FieldSchema{IsPrimaryKey: true, DataType: schemapb.DataType_Int64}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{pk}}
+	pending := &datapb.Binlog{EntriesNum: 10_000_000}
+	info := &querypb.SegmentLoadInfo{Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{
+		{TimestampTo: 19, EntriesNum: 500},
+		{TimestampTo: 20, LogSize: 10, EntriesNum: 100},
+		pending,
+	}}}}
+	require.EqualValues(t, 320_003_200, EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
+	pk.DataType = schemapb.DataType_VarChar
+	require.EqualValues(t, 480_004_800, EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
+	pending.EntriesNum = math.MaxInt64
+	require.Equal(t, uint64(math.MaxUint64), EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
+}
+
+func TestEstimateDeltaMixedSizeFloor(t *testing.T) {
+	info := &querypb.SegmentLoadInfo{Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{
+		{LogSize: 8_000_000, EntriesNum: 1_000_000},
+		{LogSize: 10, MemorySize: 500, EntriesNum: 2},
+	}}}}
+	require.EqualValues(t, 32_001_000, EstimateDeltaLoadingBytes(nil, info, 1))
+	require.EqualValues(t, 16_000_500, estimateDeltaBytes(nil, info, 1, 1, 0))
+}
+
+func TestEstimateDeltaManifestRowFloor(t *testing.T) {
+	pk := &schemapb.FieldSchema{IsPrimaryKey: true, DataType: schemapb.DataType_Int64}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{pk}}
+	info := &querypb.SegmentLoadInfo{
+		StorageVersion: 3, ManifestPath: "manifest",
+		Stats: &datapb.Statistics{DeleteNumRows: 10_000_000},
+	}
+	require.EqualValues(t, 320_000_000, EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
+	require.EqualValues(t, 160_000_000, estimateDeltaBytes(schema, info, 3, 1, 0))
+	pk.DataType = schemapb.DataType_VarChar
+	info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{EntriesNum: 100}}}}
+	info.Stats.DeltaBinlogSize = 50
+	require.EqualValues(t, 480_000_000, EstimateDeltaLoadingBytes(schema, info, 3))
+	info.Stats.DeltaBinlogSize = 250_000_000
+	require.EqualValues(t, 500_000_000, EstimateDeltaLoadingBytes(schema, info, 3))
+	info.Stats.DeleteNumRows = math.MaxInt64
+	require.Equal(t, uint64(math.MaxUint64), EstimateDeltaLoadingBytes(schema, info, 3))
+	info.ManifestPath = ""
+	require.EqualValues(t, 4800, EstimateDeltaLoadingBytes(schema, info, 3))
+}
+
+func TestEstimateDeltaWatermark(t *testing.T) {
+	info := &querypb.SegmentLoadInfo{Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{
+		{TimestampTo: 19, MemorySize: 1000},
+		{TimestampTo: 20, MemorySize: 10},
+		{TimestampTo: 21, LogSize: 5},
+		{MemorySize: 7},
+	}}}}
+	require.EqualValues(t, 49, EstimateDeltaLoadingBytesSince(nil, info, 3, 20))
+	require.EqualValues(t, 2049, EstimateDeltaLoadingBytes(nil, info, 3))
+	info.StorageVersion, info.ManifestPath = 3, "manifest"
+	info.Stats = &datapb.Statistics{DeltaBinlogSize: 5000}
+	require.EqualValues(t, 10000, EstimateDeltaLoadingBytesSince(nil, info, 3, 20))
+}
+
+func TestEstimateFinalMixedManifestDeltas(t *testing.T) {
+	info := &querypb.SegmentLoadInfo{
+		StorageVersion: 3, ManifestPath: "manifest",
+		Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 10}, {LogSize: 20}}}},
+		Stats:     &datapb.Statistics{DeltaBinlogSize: 10},
+	}
+	for _, tc := range []struct{ aggregate, want int64 }{{10, 70}, {100, 100}} {
+		info.Stats.DeltaBinlogSize = tc.aggregate
+		usage, err := EstimateSegmentFinalResource(t.Context(), &schemapb.CollectionSchema{}, info, SegmentFinalEstimateOptions{DeltaDataExpansionFactor: 3}, nil)
+		require.NoError(t, err)
+		require.EqualValues(t, tc.want, usage.MemoryBytes)
+	}
+}
+
 func TestEstimateSegmentFinalResourceOnlyExpandsLegacyDelta(t *testing.T) {
 	schema := &schemapb.CollectionSchema{Name: "test_delta_estimate"}
 
@@ -251,7 +476,7 @@ func TestEstimateSegmentFinalResourceSkipsDroppedFields(t *testing.T) {
 	}
 
 	t.Run("index", func(t *testing.T) {
-		runnerCalled := false
+		calls := 0
 		usage, err := EstimateSegmentFinalResource(context.Background(), schema, &querypb.SegmentLoadInfo{
 			IndexInfos: []*querypb.FieldIndexInfo{
 				{FieldID: 999, IndexFilePaths: []string{"index"}},
@@ -260,12 +485,12 @@ func TestEstimateSegmentFinalResourceSkipsDroppedFields(t *testing.T) {
 				{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: 64}}},
 			},
 		}, SegmentFinalEstimateOptions{}, func(fn func() error) error {
-			runnerCalled = true
+			calls++
 			return fn()
 		})
 
 		require.NoError(t, err)
-		require.False(t, runnerCalled)
+		require.Equal(t, 1, calls)
 		require.EqualValues(t, 64, usage.MemoryBytes)
 		require.Zero(t, usage.DiskBytes)
 	})
@@ -307,7 +532,7 @@ func TestEstimateSegmentFinalResourceSkipsDroppedFields(t *testing.T) {
 	})
 }
 
-func TestEstimateSegmentLoadingResourceSkipsCAGRAGPUMemoryWhenAdaptForCPU(t *testing.T) {
+func TestIndexEstimatePreservesCAGRAAdaptForCPU(t *testing.T) {
 	paramtable.Init()
 
 	schema := &schemapb.CollectionSchema{
@@ -337,15 +562,13 @@ func TestEstimateSegmentLoadingResourceSkipsCAGRAGPUMemoryWhenAdaptForCPU(t *tes
 		},
 	}
 
-	usage, err := EstimateSegmentLoadingResource(context.Background(), schema, loadInfo, SegmentLoadingEstimateOptions{}, func(func() error) error {
-		return nil
-	})
-
+	info, err := buildCLoadIndexInfo(schema.Fields[1], loadInfo.IndexInfos[0])
 	require.NoError(t, err)
-	require.Empty(t, usage.FieldGPUMemoryBytes)
+	require.Equal(t, metric.L2, info.GetIndexParams()[common.MetricTypeKey])
+	require.Equal(t, "true", info.GetIndexParams()["adapt_for_cpu"])
 }
 
-func TestEstimateSegmentLoadingResourceKeepsMilvusTableRealPKEager(t *testing.T) {
+func TestAncillaryExcludesExternalSample(t *testing.T) {
 	paramtable.Init()
 
 	schema := &schemapb.CollectionSchema{
@@ -391,12 +614,182 @@ func TestEstimateSegmentLoadingResourceKeepsMilvusTableRealPKEager(t *testing.T)
 		},
 	}
 
-	usage, err := EstimateSegmentLoadingResource(context.Background(), schema, loadInfo, SegmentLoadingEstimateOptions{
-		ExternalRawDataFactor: 2,
-	}, nil)
-
-	require.NoError(t, err)
-	require.EqualValues(t, 2000, usage.MemoryBytes)
+	usage := EstimateAncillaryLoadingResource(schema, loadInfo, new(uint64), 2)
+	require.Zero(t, usage.MemoryBytes)
 	require.Zero(t, usage.DiskBytes)
-	require.EqualValues(t, 100, loadInfo.GetEstimatedBytesPerRow())
+	require.EqualValues(t, 100, EstimateBytesPerRow(schema, loadInfo))
+	require.Zero(t, loadInfo.GetEstimatedBytesPerRow())
+}
+
+func TestEstimateCoreResourcesUsesOneCoreCall(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Name:   "batch_resource",
+		Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
+	}
+	infos := []*querypb.SegmentLoadInfo{
+		{SegmentID: 1, BinlogPaths: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: 80, LogSize: 80, EntriesNum: 10}}}}, Statslogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 30}}}}},
+		{SegmentID: 2, BinlogPaths: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: 160, LogSize: 160, EntriesNum: 20}}}}, Statslogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 40}}}}},
+	}
+	calls := 0
+	core, err := estimateCoreResources(context.Background(), []*schemapb.CollectionSchema{schema, schema}, infos, false, false, false, func(fn func() error) error { calls++; return fn() })
+	require.NoError(t, err)
+	require.Equal(t, 1, calls)
+	segments := core.GetSegments()
+	require.Len(t, segments, 2)
+	require.EqualValues(t, 80, segments[0].GetFinalMemoryBytes())
+	require.EqualValues(t, 160, segments[1].GetFinalMemoryBytes())
+}
+
+func TestEstimateCoreResourcesValidatesInput(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Name: "empty"}
+	for _, test := range []struct {
+		name    string
+		schemas []*schemapb.CollectionSchema
+		infos   []*querypb.SegmentLoadInfo
+	}{
+		{name: "count mismatch", schemas: []*schemapb.CollectionSchema{schema}},
+		{name: "nil schema", schemas: []*schemapb.CollectionSchema{nil}, infos: []*querypb.SegmentLoadInfo{{}}},
+		{name: "nil segment", schemas: []*schemapb.CollectionSchema{schema}, infos: []*querypb.SegmentLoadInfo{nil}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := estimateCoreResources(context.Background(), test.schemas, test.infos, false, false, false, func(fn func() error) error { t.Fatal("invalid metadata must not reach segcore"); return nil })
+			require.Error(t, err)
+		})
+	}
+	core, err := estimateCoreResources(context.Background(), nil, nil, false, false, false, func(fn func() error) error { t.Fatal("empty batch must not reach segcore"); return nil })
+	require.NoError(t, err)
+	require.Empty(t, core.GetSegments())
+}
+
+func TestEstimateCoreResourcesPropagatesRunnerFailure(t *testing.T) {
+	_, err := estimateCoreResources(context.Background(), []*schemapb.CollectionSchema{{Name: "runner_failure"}}, []*querypb.SegmentLoadInfo{{}}, false, false, false, func(fn func() error) error { return context.Canceled })
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestEstimateBytesPerRowWithoutSample(t *testing.T) {
+	external := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, ExternalField: "value", DataType: schemapb.DataType_Int64}}}
+	info := &querypb.SegmentLoadInfo{NumOfRows: 10, EstimatedBytesPerRow: 73}
+	require.EqualValues(t, 73, EstimateBytesPerRow(external, info))
+	info.BinlogPaths = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 1000}}}}
+	require.EqualValues(t, 73, EstimateBytesPerRow(&schemapb.CollectionSchema{}, info))
+	info.NumOfRows = 0
+	require.EqualValues(t, 73, EstimateBytesPerRow(external, info))
+	info.NumOfRows = 10
+	require.EqualValues(t, 100, EstimateBytesPerRow(external, info))
+	require.EqualValues(t, 73, info.GetEstimatedBytesPerRow())
+}
+
+// Go policy must consume the native peak once, while preserving stats/delete
+// costs even when tiered storage reserves evictable resources independently.
+func TestPreparedLoadingResourceProfile(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	key := params.QueryNodeCfg.TieredEvictionEnabled.Key
+	old := params.QueryNodeCfg.TieredEvictionEnabled.GetValue()
+	defer params.Save(key, old)
+	schema := &schemapb.CollectionSchema{}
+	info := &querypb.SegmentLoadInfo{
+		Statslogs:     []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 30}}}},
+		Deltalogs:     []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 20, LogSize: 10}}}},
+		TextStatsLogs: map[int64]*datapb.TextIndexStats{101: {MemorySize: 3000}},
+	}
+	added := LoadResource{MemorySize: 1000, DiskSize: 2000}
+	overhead := LoadResource{MemorySize: 100, DiskSize: 200}
+	for _, tiered := range []bool{false, true} {
+		require.NoError(t, params.Save(key, strconv.FormatBool(tiered)))
+		options := DefaultSegmentLoadingEstimateOptions()
+		native := PreparedNativeLoadingResource(added, overhead, 8, 0, LoadResource{MemorySize: 40, DiskSize: 60}, 3, options)
+		ancillary := EstimateAncillaryLoadingResource(schema, info, new(uint64), 2)
+		expected := uint64(8 + 30 + 2*20)
+		if !tiered {
+			expected += 1100
+			require.EqualValues(t, 2200, native.DiskBytes)
+		} else {
+			expected += 40
+			require.EqualValues(t, 60, native.DiskBytes)
+		}
+		require.Equal(t, expected, native.MemoryBytes+ancillary.MemoryBytes)
+		require.Equal(t, 3, native.MmapFieldCount)
+	}
+}
+
+func TestPreparedResourcesSplitNativeAndAncillary(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	key := params.QueryNodeCfg.TieredEvictionEnabled.Key
+	old := params.QueryNodeCfg.TieredEvictionEnabled.GetValue()
+	defer params.Save(key, old)
+	schema := &schemapb.CollectionSchema{}
+	info := &querypb.SegmentLoadInfo{
+		BinlogPaths: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: 100000, LogSize: 200000}}}},
+		Statslogs:   []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 30}}}},
+		Deltalogs:   []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 20}}}},
+	}
+	added := LoadResource{MemorySize: 110, DiskSize: 220}
+	for _, tiered := range []bool{false, true} {
+		require.NoError(t, params.Save(key, strconv.FormatBool(tiered)))
+		native := PreparedNativeLoadingResource(added, LoadResource{}, 8, 40, LoadResource{}, 3, DefaultSegmentLoadingEstimateOptions())
+		ancillary := EstimateAncillaryLoadingResource(schema, info, new(uint64), 2)
+		require.EqualValues(t, 70, ancillary.MemoryBytes)
+		require.Zero(t, ancillary.DiskBytes)
+		require.Equal(t, 3, native.MmapFieldCount)
+		if tiered {
+			require.EqualValues(t, 8, native.MemoryBytes)
+		} else {
+			require.EqualValues(t, 220, native.DiskBytes)
+		}
+	}
+}
+
+func TestResourceEstimateValidatesSchemaLookup(t *testing.T) {
+	lookupError := errors.New("schema lookup requested")
+	lookup := mockey.Mock(typeutil.CreateSchemaHelper).Return(nil, lookupError).Build()
+	defer lookup.UnPatch()
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64}}}
+	info := &querypb.SegmentLoadInfo{IndexInfos: []*querypb.FieldIndexInfo{{FieldID: 100, IndexFilePaths: []string{"already-captured"}}}}
+	_, err := MarshalResourceEstimateRequest(context.Background(), []*schemapb.CollectionSchema{schema}, []*querypb.SegmentLoadInfo{info}, false, false, false)
+	require.ErrorIs(t, err, lookupError, "stateless requests must still validate schema lookups")
+	require.Equal(t, 1, lookup.Times())
+}
+
+func TestLoadingExtrasSaturate(t *testing.T) {
+	schema := &schemapb.CollectionSchema{}
+	info := &querypb.SegmentLoadInfo{Statslogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: math.MaxInt64}, {MemorySize: math.MaxInt64}, {MemorySize: 8}}}}}
+	usage := EstimateAncillaryLoadingResource(schema, info, new(uint64), 2)
+	require.Equal(t, uint64(math.MaxUint64), usage.MemoryBytes)
+	require.Equal(t, uint64(math.MaxUint64), scaleLoadBytes(float64(math.MaxUint64), 2))
+	require.Equal(t, uint64(12), scaleLoadBytes(8, 1.5))
+	native := PreparedNativeLoadingResource(
+		LoadResource{MemorySize: math.MaxUint64 - 1, DiskSize: math.MaxUint64},
+		LoadResource{MemorySize: 2, DiskSize: 1}, 8, 0, LoadResource{}, 0, SegmentLoadingEstimateOptions{})
+	require.Equal(t, uint64(math.MaxUint64), native.MemoryBytes)
+	require.Equal(t, uint64(math.MaxUint64), native.DiskBytes)
+}
+
+func TestAncillaryResourcesExcludeNativeStats(t *testing.T) {
+	info := &querypb.SegmentLoadInfo{JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{101: {MemorySize: 1000}}, TextStatsLogs: map[int64]*datapb.TextIndexStats{102: {MemorySize: 1000}}, NumOfRows: 10}
+	require.Zero(t, EstimateAncillaryLoadingResource(&schemapb.CollectionSchema{}, info, new(uint64), 2))
+}
+
+func TestPreparedInterimUsesCapturedNativeDecision(t *testing.T) {
+	options := SegmentLoadingEstimateOptions{TempSegmentIndexFactor: 2}
+	usage := PreparedNativeLoadingResource(LoadResource{}, LoadResource{}, 0, 40, LoadResource{}, 0, options)
+	require.EqualValues(t, 80, usage.MemoryBytes)
+}
+
+func TestAncillaryPKStatsFallback(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, IsPrimaryKey: true}}}
+	info := &querypb.SegmentLoadInfo{Statslogs: []*datapb.FieldBinlog{
+		{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: 7}}},
+		{FieldID: 101, Binlogs: []*datapb.Binlog{{MemorySize: 3}}},
+	}}
+	require.EqualValues(t, 3, EstimateAncillaryLoadingResource(schema, info, nil, 2).MemoryBytes)
+	require.EqualValues(t, 17, EstimateAncillaryLoadingResource(schema, info, new(uint64), 2).MemoryBytes)
+	info.Statslogs[0].Binlogs = append(info.Statslogs[0].Binlogs,
+		&datapb.Binlog{LogSize: 11}, &datapb.Binlog{LogSize: 5, MemorySize: 9})
+	peak := uint64(32)
+	require.EqualValues(t, 53, EstimateAncillaryLoadingResource(schema, info, &peak, 2).MemoryBytes)
+	peak = 80
+	require.EqualValues(t, 83, EstimateAncillaryLoadingResource(schema, info, &peak, 2).MemoryBytes)
+	require.EqualValues(t, 3, EstimateAncillaryLoadingResource(schema, info, nil, 2).MemoryBytes)
 }

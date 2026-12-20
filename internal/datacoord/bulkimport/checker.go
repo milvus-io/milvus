@@ -27,7 +27,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
-	"github.com/milvus-io/milvus/internal/datacoord/broker"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
@@ -78,7 +77,6 @@ type Checker struct {
 	Ctx        context.Context
 	Meta       *meta.Meta
 	IndexMeta  *index.IndexMeta
-	Broker     broker.Broker
 	alloc      allocator.Allocator
 	ImportMeta ImportMeta
 	Ci         compaction.CompactionInspector
@@ -103,7 +101,6 @@ type Checker struct {
 func NewImportChecker(ctx context.Context,
 	mt *meta.Meta,
 	indexMeta *index.IndexMeta,
-	broker broker.Broker,
 	alloc allocator.Allocator,
 	importMeta ImportMeta,
 	ci compaction.CompactionInspector,
@@ -116,7 +113,6 @@ func NewImportChecker(ctx context.Context,
 		Ctx:        ctx,
 		Meta:       mt,
 		IndexMeta:  indexMeta,
-		Broker:     broker,
 		alloc:      alloc,
 		ImportMeta: importMeta,
 		Ci:         ci,
@@ -152,7 +148,9 @@ func (c *Checker) runStateMachineLoop() {
 			return
 		case <-ticker.C:
 			c.cancelInactiveSnapshotPreparations()
-			jobs := c.ImportMeta.GetJobBy(c.Ctx, WithJobVersions(internalpb.ImportVersion_ImportVersionV2))
+			jobs := c.ImportMeta.GetJobBy(c.Ctx,
+				WithJobVersions(internalpb.ImportVersion_ImportVersionV2),
+				WithoutJobStates(internalpb.ImportJobState_Completed))
 			for _, job := range jobs {
 				if !funcutil.SliceSetEqual[string](job.GetVchannels(), job.GetReadyVchannels()) {
 					// wait for all channels to send signals
@@ -308,7 +306,7 @@ func (c *Checker) CheckPendingJob(job ImportJob) {
 	}
 	fileGroups := groupPreImportFiles(lacks, Params.DataCoordCfg.FilesPerPreImportTask.GetAsInt())
 
-	newTasks, err := NewPreImportTasks(fileGroups, job, c.alloc, c.ImportMeta)
+	newTasks, err := NewPreImportTasks(fileGroups, job, c.alloc, c.ImportMeta, GetSegmentMaxSize(job, c.IndexMeta))
 	if err != nil {
 		log.Warn(c.Ctx, "new preimport tasks failed", mlog.Err(err))
 		return
@@ -327,7 +325,7 @@ func (c *Checker) CheckPendingJob(job ImportJob) {
 		log.Warn(c.Ctx, "failed to update job state to PreImporting", mlog.Err(err))
 		return
 	}
-	pendingDuration := job.GetTR().RecordSpan()
+	pendingDuration := job.StageElapsed()
 	metrics.ImportJobLatency.WithLabelValues(metrics.ImportStagePending, job.GetVersion().String()).Observe(float64(pendingDuration.Milliseconds()))
 	log.Info(c.Ctx, "import job start to execute", mlog.Duration("jobTimeCost/pending", pendingDuration))
 }
@@ -355,7 +353,7 @@ func (c *Checker) CheckPreImportingJob(job ImportJob) {
 			log.Warn(c.Ctx, "failed to update job state to Importing", mlog.Err(err))
 			return
 		}
-		preImportDuration := job.GetTR().RecordSpan()
+		preImportDuration := job.StageElapsed()
 		metrics.ImportJobLatency.WithLabelValues(metrics.ImportStagePreImport, job.GetVersion().String()).Observe(float64(preImportDuration.Milliseconds()))
 		log.Info(c.Ctx, "import job preimport done", mlog.String("state", state.String()), mlog.Duration("jobTimeCost/preimport", preImportDuration))
 	}
@@ -393,7 +391,7 @@ func (c *Checker) CheckAssigningIDRangeJob(job ImportJob) {
 			log.Warn(c.Ctx, "failed to update job state to Importing", mlog.Err(err))
 			return
 		}
-		waitDuration := job.GetTR().RecordSpan()
+		waitDuration := job.StageElapsed()
 		log.Info(c.Ctx, "import job id range assigned", mlog.String("state", state.String()), mlog.Duration("jobTimeCost/assigningIDRange", waitDuration))
 	}
 	c.createImportTasks(job, preimports, updateJobState)
@@ -476,7 +474,9 @@ func (c *Checker) createImportTasks(job ImportJob, preimports []ImportTask, upda
 		return
 	}
 
-	segmentMaxSize := GetSegmentMaxSize(job, c.IndexMeta)
+	segmentMaxSize := int(CapSegmentMaxSizeByRows(job, GetSegmentMaxSize(job, c.IndexMeta),
+		lo.SumBy(lacks, func(stat *datapb.ImportFileStats) int64 { return stat.GetTotalMemorySize() }),
+		lo.SumBy(lacks, func(stat *datapb.ImportFileStats) int64 { return stat.GetTotalRows() })))
 	groups := RegroupImportFiles(job, lacks, segmentMaxSize)
 	newTasks, err := NewImportTasks(groups, job, c.alloc, c.Meta, c.ImportMeta, segmentMaxSize)
 	if err != nil {
@@ -554,7 +554,7 @@ func (c *Checker) ensureIDRanges(job ImportJob, preimports []ImportTask) {
 
 	// Bound the WAL append / ack wait of the broadcast, so a stalled WAL or unavailable
 	// streamingnode becomes a transient status instead of parking the state-machine loop
-	// under the server-lifetime c.ctx (same pattern as checkGC).
+	// under the server-lifetime c.Ctx (same pattern as checkGC).
 	//
 	// This does NOT bound the resource-key acquire: the lock is ctx-insensitive (same as
 	// checkGC), so a wait behind a pending broadcast on the same collection ends only when
@@ -685,12 +685,15 @@ func (c *Checker) CheckImportingJob(job ImportJob) {
 			return
 		}
 	}
-	err := c.ImportMeta.UpdateJob(c.Ctx, job.GetJobID(), UpdateJobState(internalpb.ImportJobState_Sorting))
+	segments := completedImportSegments(c.Meta, tasks)
+	snapshot := ComputeLogicalWriteBytes(job, segments)
+	err := c.ImportMeta.UpdateJob(c.Ctx, job.GetJobID(), snapshot.apply, UpdateJobState(internalpb.ImportJobState_Sorting))
 	if err != nil {
-		log.Warn(c.Ctx, "failed to update job state to Stats", mlog.Err(err))
+		log.Warn(c.Ctx, "failed to update job state to Sorting", mlog.Err(err))
 		return
 	}
-	importDuration := job.GetTR().RecordSpan()
+	snapshot.observe(c.Ctx, job)
+	importDuration := job.StageElapsed()
 	metrics.ImportJobLatency.WithLabelValues(metrics.ImportStageImport, job.GetVersion().String()).Observe(float64(importDuration.Milliseconds()))
 	log.Info(c.Ctx, "import job import done", mlog.Duration("jobTimeCost/import", importDuration))
 }
@@ -703,7 +706,7 @@ func (c *Checker) CheckSortingJob(job ImportJob) {
 			log.Warn(c.Ctx, "failed to update job state", mlog.Err(err))
 			return
 		}
-		statsDuration := job.GetTR().RecordSpan()
+		statsDuration := job.StageElapsed()
 		metrics.ImportJobLatency.WithLabelValues(metrics.ImportStageStats, job.GetVersion().String()).Observe(float64(statsDuration.Milliseconds()))
 		log.Info(c.Ctx, "import job stats done", mlog.String("state", state.String()), mlog.Duration("jobTimeCost/stats", statsDuration))
 	}
@@ -721,9 +724,10 @@ func (c *Checker) CheckSortingJob(job ImportJob) {
 		doneCnt = 0
 	)
 	tasks := c.ImportMeta.GetTaskByJob(c.Ctx, job.GetJobID(), WithType(ImportTaskType))
-	for _, task := range tasks {
-		originSegmentIDs := task.(*Task).GetSegmentIDs()
-		sortSegmentIDs := task.(*Task).GetSortedSegmentIDs()
+	for _, importTask := range tasks {
+		task := importTask.(*Task)
+		originSegmentIDs := task.GetSegmentIDs()
+		sortSegmentIDs := task.GetSortedSegmentIDs()
 		taskCnt += len(originSegmentIDs)
 		for i, originSegmentID := range originSegmentIDs {
 			logger := mlog.With(WrapTaskLog(task, mlog.Int64("origin", originSegmentID), mlog.Int64("target", sortSegmentIDs[i]))...)
@@ -794,7 +798,7 @@ func (c *Checker) CheckIndexBuildingJob(job ImportJob) {
 		log.Debug(c.Ctx, "waiting for import segments building index...", mlog.Int64s("unindexed", unindexed))
 		return
 	}
-	buildIndexDuration := job.GetTR().RecordSpan()
+	buildIndexDuration := job.StageElapsed()
 	metrics.ImportJobLatency.WithLabelValues(metrics.ImportStageBuildIndex, job.GetVersion().String()).Observe(float64(buildIndexDuration.Milliseconds()))
 	log.Info(c.Ctx, "import job build index done", mlog.Duration("jobTimeCost/buildIndex", buildIndexDuration))
 
@@ -854,13 +858,17 @@ func (c *Checker) CheckCommittingJob(job ImportJob) {
 		log.Warn(c.Ctx, "failed to transition Committing to Completed", mlog.Err(err))
 		return
 	}
-	totalDuration := job.GetTR().ElapseSpan()
+	totalDuration := job.TotalElapsed()
 	metrics.ImportJobLatency.WithLabelValues(metrics.TotalLabel, job.GetVersion().String()).Observe(float64(totalDuration.Milliseconds()))
 	log.Info(c.Ctx, "import job Committing done, all vchannels committed",
 		mlog.Duration("jobTimeCost/total", totalDuration))
 }
 
 func (c *Checker) CheckFailedJob(job ImportJob) {
+	if err := c.Meta.AbortFailedImportGroups(c.Ctx, job.GetJobID()); err != nil {
+		mlog.Warn(c.Ctx, "cannot reclaim failed import group", mlog.FieldJobID(job.GetJobID()), mlog.Err(err))
+		return
+	}
 	c.tryFailingTasks(job)
 }
 
@@ -890,6 +898,12 @@ func (c *Checker) TryTimeoutJob(job ImportJob) {
 		// rule against the current state under importMeta's lock.
 		return
 	}
+	// Prepared groups alone do not prove a WAL append was attempted. The
+	// durable job marker is set only after all groups pass readiness checks.
+	// UpdateJobState also guards a timeout racing the marker write.
+	if job.GetCommitBroadcastStarted() {
+		return
+	}
 	timeoutTime := tsoutil.PhysicalTime(job.GetTimeoutTs())
 	if time.Now().After(timeoutTime) {
 		mlog.Warn(c.Ctx, "Import timeout, expired the specified time limit",
@@ -907,21 +921,15 @@ func (c *Checker) CheckCollection(collectionID int64, jobs []ImportJob) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(c.Ctx, 10*time.Second)
-	defer cancel()
-	has, err := c.Broker.HasCollection(ctx, collectionID)
-	if err != nil {
-		mlog.Warn(c.Ctx, "verify existence of collection failed", mlog.Int64("collection", collectionID), mlog.Err(err))
-		return
-	}
-	if !has {
+	// A Dropping collection counts as dropped.
+	if !c.Meta.GetCollection(collectionID).IsCreated() {
 		jobs = lo.Filter(jobs, func(job ImportJob, _ int) bool {
 			return job.GetState() != internalpb.ImportJobState_Failed &&
 				job.GetState() != internalpb.ImportJobState_Completed &&
 				job.GetState() != internalpb.ImportJobState_Committing
 		})
 		for _, job := range jobs {
-			err = c.ImportMeta.UpdateJob(c.Ctx, job.GetJobID(), UpdateJobState(internalpb.ImportJobState_Failed),
+			err := c.ImportMeta.UpdateJob(c.Ctx, job.GetJobID(), UpdateJobState(internalpb.ImportJobState_Failed),
 				UpdateJobReason(fmt.Sprintf("collection %d dropped", collectionID)))
 			if err != nil {
 				mlog.Warn(c.Ctx, "failed to update job state to Failed", mlog.FieldJobID(job.GetJobID()), mlog.Err(err))
@@ -960,7 +968,7 @@ func (c *Checker) CheckGC(job ImportJob) {
 		if c.Hooks.RollbackImport != nil && c.Hooks.GetReplicationRole != nil &&
 			job.GetState() == internalpb.ImportJobState_Failed && !job.GetAutoCommit() {
 			// The check reaches the streaming balancer future, which blocks until the
-			// balancer is registered — under the server-lifetime c.ctx that would park
+			// balancer is registered — under the server-lifetime c.Ctx that would park
 			// the GC loop during the window before streamingcoord registers
 			// it (e.g. a restart recovering a job already past retention). Bound it like
 			// checkCollection does; a timeout is just another indeterminate status.
@@ -985,7 +993,7 @@ func (c *Checker) CheckGC(job ImportJob) {
 				//
 				// Bound the broadcast like the replication check above: it blocks in
 				// BlockUntilDone until every vchannel append succeeds, and under the
-				// server-lifetime c.ctx an unavailable streamingnode would park this
+				// server-lifetime c.Ctx an unavailable streamingnode would park this
 				// loop until shutdown. A timeout is just another transient status —
 				// keep the job and retry on the next GC tick. The resource-key lock on
 				// the broadcast path is still ctx-insensitive (making it fail-fast is a

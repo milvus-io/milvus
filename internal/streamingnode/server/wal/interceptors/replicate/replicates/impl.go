@@ -6,11 +6,13 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
@@ -25,6 +27,9 @@ type ReplicateManagerRecoverParam struct {
 	CurrentClusterID       string
 	InitialRecoverSnapshot *recovery.RecoverySnapshot     // the initial recover snapshot of the replicate manager.
 	SalvageCheckpoints     []*utility.ReplicateCheckpoint // loaded from etcd, one per source cluster
+	// OnPromote is called with the promotion message's TimeTick when the
+	// cluster transitions from secondary to primary.
+	OnPromote func(promotionTT uint64)
 }
 
 // RecoverReplicateManager recovers the replicate manager from the initial recover snapshot.
@@ -46,6 +51,7 @@ func RecoverReplicateManager(param *ReplicateManagerRecoverParam) (ReplicatesMan
 		pchannel:              param.ChannelInfo,
 		replicateConfigHelper: replicateConfigHelper,
 		salvageCheckpoints:    salvageCheckpoints,
+		onPromote:             param.OnPromote,
 	}
 	if !rm.isPrimaryRole() {
 		// if current cluster is not the primary role,
@@ -65,24 +71,47 @@ type replicatesManagerImpl struct {
 	replicateConfigHelper *replicateutil.ConfigHelper
 	secondaryState        *secondaryState                         // if the current cluster is not the primary role, it will have secondaryState.
 	salvageCheckpoints    map[string]*utility.ReplicateCheckpoint // captured on force promote, keyed by source clusterID
+	onPromote             func(promotionTT uint64)
 }
 
-// SwitchReplicateMode switches the replicates manager between replicating mode and non-replicating mode.
-func (impl *replicatesManagerImpl) SwitchReplicateMode(_ context.Context, msg message.MutableAlterReplicateConfigMessageV2) error {
-	impl.mu.Lock()
-	defer impl.mu.Unlock()
-
-	newCfg := msg.Header().ReplicateConfiguration
-	newGraph, err := replicateutil.NewConfigHelper(impl.currentClusterID, newCfg)
-	if err != nil {
-		return newReplicateViolationErrorForConfig(newCfg, err)
+// beginAlterReplicateConfig runs under the exclusive PChannel WAL lock.
+func (impl *replicatesManagerImpl) beginAlterReplicateConfig(ctx context.Context, msg message.MutableAlterReplicateConfigMessageV2) (ReplicateAcker, error) {
+	header := msg.Header()
+	if header.Ignore {
+		mlog.Info(ctx, "AlterReplicateConfig message has ignore flag set, skipping replicate mode switch and txn rollback")
+		return nil, ErrNotHandledByReplicateManager
 	}
+	newGraph, err := replicateutil.NewConfigHelper(impl.currentClusterID, header.ReplicateConfiguration)
+	if err != nil {
+		return nil, newReplicateViolationErrorForConfig(header.ReplicateConfiguration, err)
+	}
+	// Promotion drops the source checkpoint. The applied configuration survives
+	// both the role change and WAL recovery, so it can recognize a replay.
+	isReplicatedPromotion := msg.ReplicateHeader() != nil && newGraph.GetCurrentCluster().Role() == replicateutil.RolePrimary && newGraph.IsJoinReplication()
+	impl.mu.Lock()
+	if isReplicatedPromotion && proto.Equal(impl.replicateConfigHelper.GetReplicateConfiguration(), header.ReplicateConfiguration) {
+		impl.mu.Unlock()
+		return nil, status.NewIgnoreOperation("replicated switchover already applied")
+	}
+	return replicateAckerImpl(func(err error) {
+		defer impl.mu.Unlock()
+		if err == nil {
+			wasSecondary := !impl.isPrimaryRole()
+			impl.switchReplicateMode(newGraph, header.ForcePromote)
+			if wasSecondary && impl.isPrimaryRole() && impl.onPromote != nil && msg.Properties().Exist("_tt") {
+				impl.onPromote(msg.TimeTick())
+			}
+		}
+	}), nil
+}
+
+func (impl *replicatesManagerImpl) switchReplicateMode(newGraph *replicateutil.ConfigHelper, forcePromote bool) {
 	incomingCurrentClusterConfig := newGraph.GetCurrentCluster()
 	switch incomingCurrentClusterConfig.Role() {
 	case replicateutil.RolePrimary:
 		// Capture salvage checkpoint before dropping secondary state on force promote.
 		// Store keyed by source clusterID so multiple force promotes don't overwrite each other.
-		if msg.Header().ForcePromote && impl.secondaryState != nil {
+		if forcePromote && impl.secondaryState != nil {
 			cp := impl.secondaryState.GetCheckpoint().Clone()
 			impl.salvageCheckpoints[cp.ClusterID] = cp
 		}
@@ -104,10 +133,12 @@ func (impl *replicatesManagerImpl) SwitchReplicateMode(_ context.Context, msg me
 		impl.secondaryState.clear()
 	}
 	impl.replicateConfigHelper = newGraph
-	return nil
 }
 
 func (impl *replicatesManagerImpl) BeginReplicateMessage(ctx context.Context, msg message.MutableMessage) (g ReplicateAcker, err error) {
+	if msg.MessageType() == message.MessageTypeAlterReplicateConfig {
+		return impl.beginAlterReplicateConfig(ctx, message.MustAsMutableAlterReplicateConfigMessageV2(msg))
+	}
 	rh := msg.ReplicateHeader()
 	// some message type like timetick, create segment, flush are generated by wal itself.
 	// it should never be handled by the replicates manager.

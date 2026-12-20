@@ -85,12 +85,8 @@ func TestResourceManager(t *testing.T) {
 
 func TestLoadDemandMetricsFollowResourceGroupLifecycle(t *testing.T) {
 	const rgName = "load-demand-metrics-lifecycle"
-	metrics.QueryCoordLoadDemandMemoryBytes.DeleteLabelValues(rgName)
-	metrics.QueryCoordLoadDemandDiskBytes.DeleteLabelValues(rgName)
-	t.Cleanup(func() {
-		metrics.QueryCoordLoadDemandMemoryBytes.DeleteLabelValues(rgName)
-		metrics.QueryCoordLoadDemandDiskBytes.DeleteLabelValues(rgName)
-	})
+	metrics.DeleteQueryCoordLoadDemand(rgName)
+	t.Cleanup(func() { metrics.DeleteQueryCoordLoadDemand(rgName) })
 
 	catalog := metastoremocks.NewQueryCoordCatalog(t)
 	catalog.EXPECT().RemoveResourceGroup(mock.Anything, rgName).Return(nil).Once()
@@ -98,14 +94,17 @@ func TestLoadDemandMetricsFollowResourceGroupLifecycle(t *testing.T) {
 	manager := NewResourceManager(catalog, nodeMgr)
 	manager.setupInMemResourceGroup(NewResourceGroup(rgName, newResourceGroupConfig(0, 0), nodeMgr))
 
-	require.True(t, metrics.QueryCoordLoadDemandMemoryBytes.DeleteLabelValues(rgName))
-	require.True(t, metrics.QueryCoordLoadDemandDiskBytes.DeleteLabelValues(rgName))
+	for _, source := range []string{metrics.LoadDemandSourceLoad, metrics.LoadDemandSourceImport} {
+		require.True(t, metrics.QueryCoordLoadDemandMemoryBytes.DeleteLabelValues(rgName, source))
+		require.True(t, metrics.QueryCoordLoadDemandDiskBytes.DeleteLabelValues(rgName, source))
+	}
 
-	metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(rgName).Add(0)
-	metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(rgName).Add(0)
+	metrics.InitQueryCoordLoadDemand(rgName)
 	require.NoError(t, manager.DropResourceGroup(context.Background(), rgName))
-	require.False(t, metrics.QueryCoordLoadDemandMemoryBytes.DeleteLabelValues(rgName))
-	require.False(t, metrics.QueryCoordLoadDemandDiskBytes.DeleteLabelValues(rgName))
+	for _, source := range []string{metrics.LoadDemandSourceLoad, metrics.LoadDemandSourceImport} {
+		require.False(t, metrics.QueryCoordLoadDemandMemoryBytes.DeleteLabelValues(rgName, source))
+		require.False(t, metrics.QueryCoordLoadDemandDiskBytes.DeleteLabelValues(rgName, source))
+	}
 }
 
 func (suite *ResourceManagerSuite) TestValidateConfiguration() {
@@ -1143,6 +1142,19 @@ func createTestResourceManager(t *testing.T) *ResourceManager {
 	return manager
 }
 
+func TestTransferNodePreservesExistingMembership(t *testing.T) {
+	manager := createTestResourceManager(t)
+	ctx := t.Context()
+	const nodeID = 101
+	require.NoError(t, manager.transferNode(ctx, DefaultResourceGroupName, nodeID))
+
+	require.ErrorIs(t, manager.transferNode(ctx, "missing", nodeID), merr.ErrResourceGroupNotFound)
+	require.NoError(t, manager.transferNode(ctx, DefaultResourceGroupName, nodeID))
+	nodes, err := manager.GetNodes(ctx, DefaultResourceGroupName)
+	require.NoError(t, err)
+	require.Equal(t, []int64{nodeID}, nodes)
+}
+
 // TestResourceManager_handleNodeUp tests the private handleNodeUp method
 func TestResourceManager_handleNodeUp(t *testing.T) {
 	// Arrange
@@ -1294,6 +1306,7 @@ func TestResourceManager_CheckNodesInResourceGroup(t *testing.T) {
 	manager.nodeMgr.Add(nodeInfo1)
 	manager.nodeMgr.Add(nodeInfo2)
 	manager.nodeMgr.Add(nodeInfo3)
+	manager.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: 1004, Address: "localhost:1004"}))
 
 	// Set node 1002 as stopping
 	nodeInfo2.SetState(session.NodeStateStopping)
@@ -1303,9 +1316,12 @@ func TestResourceManager_CheckNodesInResourceGroup(t *testing.T) {
 	manager.handleNodeUp(ctx, 1001)
 	manager.handleNodeUp(ctx, 1002)
 	manager.handleNodeUp(ctx, 1004)
+	manager.nodeMgr.Remove(1004)
 
 	// Act
-	manager.CheckNodesInResourceGroup(ctx)
+	var offlineNodes []int64
+	manager.CheckNodesInResourceGroup(ctx, func(id int64) { offlineNodes = append(offlineNodes, id) })
+	assert.Equal(t, []int64{1004}, offlineNodes)
 
 	// Verify final state: offline node (1004) should be removed
 	finalNodes, err := manager.GetNodes(context.Background(), DefaultResourceGroupName)
@@ -1347,7 +1363,7 @@ func TestResourceManager_CheckNodesInResourceGroup_AllNodesHealthy(t *testing.T)
 	manager.handleNodeUp(ctx, 1002)
 
 	// Act
-	manager.CheckNodesInResourceGroup(ctx)
+	manager.CheckNodesInResourceGroup(ctx, func(id int64) { t.Errorf("unexpected offline node %d", id) })
 
 	// Verify that healthy nodes remain unchanged
 	finalNodes, err := manager.GetNodes(ctx, DefaultResourceGroupName)
@@ -1355,6 +1371,50 @@ func TestResourceManager_CheckNodesInResourceGroup_AllNodesHealthy(t *testing.T)
 	assert.Contains(t, finalNodes, int64(1001), "Healthy node should remain")
 	assert.Contains(t, finalNodes, int64(1002), "Healthy node should remain")
 	assert.Equal(t, 2, len(finalNodes), "Should have exactly 2 nodes")
+}
+
+func TestResourceManager_CheckNodesInResourceGroup_WithNodeFilter(t *testing.T) {
+	ctx := context.Background()
+	manager := createTestResourceManager(t)
+
+	_, err := manager.AddResourceGroup(ctx, "rg_filtered", &rgpb.ResourceGroupConfig{
+		Requests: &rgpb.ResourceGroupLimit{NodeNum: 1},
+		Limits:   &rgpb.ResourceGroupLimit{NodeNum: 1},
+		NodeFilter: &rgpb.ResourceGroupNodeFilter{
+			NodeLabels: []*commonpb.KeyValuePair{
+				{Key: "role", Value: "search"},
+			},
+		},
+	})
+	assert.NoError(t, err)
+
+	// Add node 1001 with matching label into rg_filtered, then simulate it going offline (removed from nodeMgr).
+	manager.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
+		NodeID:   1001,
+		Address:  "10.0.0.1:21123",
+		Hostname: "pod-0",
+		Labels:   map[string]string{"role": "search"},
+	}))
+	manager.HandleNodeUp(ctx, 1001)
+	assert.Equal(t, "rg_filtered", manager.GetResourceGroupByNodeID(1001))
+
+	manager.nodeMgr.Remove(1001)
+
+	// Add replacement node 1002 with matching label.
+	manager.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
+		NodeID:   1002,
+		Address:  "10.0.0.1:21123",
+		Hostname: "pod-0",
+		Labels:   map[string]string{"role": "search"},
+	}))
+
+	manager.CheckNodesInResourceGroup(ctx, func(int64) {})
+
+	rg := manager.GetResourceGroup(ctx, "rg_filtered")
+	assert.NotContains(t, rg.GetAllNodes(), int64(1001), "Offline node must be unassigned even when RG uses NodeFilter")
+	assert.Empty(t, manager.GetResourceGroupByNodeID(1001))
+	assert.ElementsMatch(t, []int64{1002}, rg.GetAllNodes())
+	assert.Equal(t, "rg_filtered", manager.GetResourceGroupByNodeID(1002))
 }
 
 func (suite *ResourceManagerSuite) TestTransferNodesOnRGSwap_ScaleUp() {
@@ -1577,37 +1637,6 @@ func (suite *ResourceManagerSuite) TestTransferNodesOnRGSwap_NodeIDMapConsistenc
 	for _, node := range suite.manager.GetResourceGroup(ctx, DefaultResourceGroupName).GetNodes() {
 		suite.Fail("default RG should have no nodes, but found node %d", node)
 	}
-}
-
-func (suite *ResourceManagerSuite) TestGetResourceGroups() {
-	ctx := suite.ctx
-	suite.manager.AddResourceGroup(ctx, "rg1", newResourceGroupConfig(2, 2))
-	suite.manager.AddResourceGroup(ctx, "rg2", newResourceGroupConfig(3, 3))
-	for i := int64(1); i <= 5; i++ {
-		suite.manager.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-			NodeID:   i,
-			Address:  "localhost",
-			Hostname: "localhost",
-		}))
-		suite.manager.HandleNodeUp(ctx, i)
-	}
-
-	// Get multiple RGs.
-	rgs, err := suite.manager.GetResourceGroups(ctx, []string{"rg1", "rg2"})
-	suite.NoError(err)
-	suite.Len(rgs, 2)
-	suite.NotNil(rgs["rg1"])
-	suite.NotNil(rgs["rg2"])
-	suite.Equal(int32(2), rgs["rg1"].GetConfig().GetRequests().GetNodeNum())
-	suite.Equal(int32(3), rgs["rg2"].GetConfig().GetRequests().GetNodeNum())
-
-	// Snapshots should have correct nodes.
-	suite.Equal(2, rgs["rg1"].NodeNum())
-	suite.Equal(3, rgs["rg2"].NodeNum())
-
-	// Non-existent RG should return error.
-	_, err = suite.manager.GetResourceGroups(ctx, []string{"rg1", "nonexistent"})
-	suite.Error(err)
 }
 
 func (suite *ResourceManagerSuite) TestSetupInMemResourceGroup_NodeIDMapCleanup() {

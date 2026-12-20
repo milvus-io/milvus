@@ -17,6 +17,7 @@
 #include <string>
 #include <utility>
 
+#include "common/Array.h"
 #include "common/Tracer.h"
 #include "common/Utils.h"
 #include "common/protobuf_utils.h"
@@ -32,6 +33,7 @@
 #include "query/PlanProto.h"
 #include "segcore/SegmentInterface.h"
 #include "segcore/Utils.h"
+#include "storage/ThreadPools.h"
 
 namespace milvus::query {
 
@@ -246,6 +248,17 @@ fillDataArrayFromColumnVector(const ColumnVectorPtr& column_vector,
                 column_raw_data, column_data_size, string_data->mutable_data());
             break;
         }
+        case DataType::ARRAY: {
+            auto* arrays = column_vector->RawAsValues<Array>();
+            auto* array_data =
+                data_array.mutable_scalars()->mutable_array_data();
+            for (size_t row = 0; row < column_data_size; ++row) {
+                if (column_vector->ValidAt(row)) {
+                    arrays[row].output_data(*array_data->mutable_data(row));
+                }
+            }
+            break;
+        }
         default: {
             ThrowInfo(
                 DataTypeInvalid,
@@ -263,7 +276,17 @@ ExecPlanNodeVisitor::visit(RetrievePlanNode& node) {
     RetrieveResult retrieve_result;
     retrieve_result.total_data_cnt_ = 0;
 
-    auto active_count = segment->get_active_count(timestamp_);
+    auto snapshot = ReadSnapshot(*segment);
+    auto active_count = snapshot ? snapshot->get_row_count()
+                                 : segment->get_active_count(timestamp_);
+    if (retrieve_candidate_budget_ && active_count == 0) {
+        retrieve_result.has_more_result = false;
+        retrieve_result.element_level_ =
+            dynamic_cast<const plan::ElementFilterBitsNode*>(
+                node.plannodes_.get()) != nullptr;
+        retrieve_result_opt_ = std::move(retrieve_result);
+        return;
+    }
 
     // Get plan
     auto plan = plan::PlanFragment(node.plannodes_);
@@ -283,9 +306,8 @@ ExecPlanNodeVisitor::visit(RetrievePlanNode& node) {
                            std::shared_ptr<milvus::exec::BaseConfig>>(),
         entity_ttl_physical_time_us_);
 
-    // Pin the sealed published snapshot exactly once for this request.
     query_context->set_read_schema(read_schema_);
-    query_context->set_read_snapshot(segment->CaptureReadSnapshot());
+    query_context->set_read_snapshot(snapshot);
 
     // Set op context to query context
     auto op_context = milvus::OpContext(cancel_token_);
@@ -307,6 +329,10 @@ ExecPlanNodeVisitor::setupRetrieveResult(
     RetrieveResult& tmp_retrieve_result,
     const segcore::SegmentInternalInterface* segment,
     std::shared_ptr<milvus::exec::QueryContext> query_context) {
+    // Preserve element mode even when execution produces no rows.
+    tmp_retrieve_result.element_level_ =
+        dynamic_cast<const plan::ElementFilterBitsNode*>(
+            node.plannodes_.get()) != nullptr;
     if (result == nullptr) {
         // Return empty field_data arrays with correct schema (0 rows, N columns)
         // to ensure result structure matches the expected output type.
@@ -318,10 +344,15 @@ ExecPlanNodeVisitor::setupRetrieveResult(
                 DataArray data_array;
                 auto col_type = output_type->column_type(i);
                 milvus::segcore::CreateScalarDataArray(
-                    data_array, 0, col_type, col_type, false);
+                    data_array,
+                    0,
+                    col_type,
+                    output_type->column_element_type(i),
+                    false);
                 tmp_retrieve_result.field_data_[i] = std::move(data_array);
             }
         }
+        tmp_retrieve_result.has_more_result = false;
         retrieve_result_opt_ = std::move(tmp_retrieve_result);
         return;
     }
@@ -342,7 +373,9 @@ ExecPlanNodeVisitor::setupRetrieveResult(
             auto struct_element_offsets =
                 query_context->get_struct_element_offsets();
             auto [doc_offsets, element_indices, has_more] =
-                segment->find_first_n_element(node.limit_,
+                segment->find_first_n_element(retrieve_candidate_budget_
+                                                  ? segcore::Unlimited
+                                                  : node.limit_,
                                               view,
                                               struct_element_offsets.get(),
                                               node.query_iterator_cursor_);
@@ -353,40 +386,21 @@ ExecPlanNodeVisitor::setupRetrieveResult(
             tracer::AutoSpan _("Find Limit Pk", tracer::GetRootSpan());
             auto limit = node.limit_;
             if (retrieve_candidate_budget_) {
-                // Bound both selection and reserve() by the scan cap, while
-                // leaving the original Query limit unchanged.
-                const auto candidates = view.size() - view.count();
-                auto reserved_rows = candidates;
+                // Candidate extraction stays complete; Grep applies its soft
+                // scan threshold after optional index filtering.
+                const auto reserved_rows = view.size() - view.count();
                 limit = segcore::Unlimited;
-                if (retrieve_candidate_max_rows_ > 0) {
-                    limit = retrieve_candidate_max_rows_;
-                    reserved_rows =
-                        std::min(candidates, static_cast<size_t>(limit));
-                }
                 if (reserved_rows >
                     static_cast<uint64_t>(*retrieve_candidate_budget_) /
                         sizeof(int64_t)) {
-                    ThrowInfo(
-                        InvalidParameter,
-                        "grep candidate offsets exceed the retrieve byte "
-                        "budget "
-                        "(limit={} bytes); add a more selective filter or "
-                        "configure function.grep.maxScanRows "
-                        "(a row cap may produce incomplete results)",
-                        *retrieve_candidate_budget_);
+                    ThrowInfo(InvalidParameter,
+                              "grep candidate offsets exceed the retrieve byte "
+                              "budget "
+                              "(limit={} bytes); add a more selective filter",
+                              *retrieve_candidate_budget_);
                 }
             }
             auto results_pair = segment->find_first_n(limit, view);
-            if (retrieve_candidate_budget_ &&
-                retrieve_candidate_max_rows_ > 0 && results_pair.second) {
-                LOG_WARN(
-                    "Candidate scan reached row cap; results may be "
-                    "incomplete: "
-                    "segmentID={}, maxRows={}, returnedRows={}",
-                    segment->get_segment_id(),
-                    retrieve_candidate_max_rows_,
-                    results_pair.first.size());
-            }
             tmp_retrieve_result.result_offsets_ = std::move(results_pair.first);
             tmp_retrieve_result.has_more_result = results_pair.second;
         }
@@ -409,7 +423,7 @@ ExecPlanNodeVisitor::setupRetrieveResult(
             milvus::segcore::CreateScalarDataArray(data_array,
                                                    column_vec->size(),
                                                    column_vec->type(),
-                                                   column_vec->type(),
+                                                   column_vec->element_type(),
                                                    true);
             fillDataArrayFromColumnVector(column_vec, data_array);
             tmp_retrieve_result.field_data_[i] = std::move(data_array);
@@ -429,11 +443,20 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
         dynamic_cast<const segcore::SegmentInternalInterface*>(&segment_);
     AssertInfo(segment, "support SegmentSmallIndex Only");
 
-    auto active_count = segment->get_active_count(timestamp_);
+    auto snapshot = ReadSnapshot(*segment);
+    auto active_count = snapshot ? snapshot->get_row_count()
+                                 : segment->get_active_count(timestamp_);
 
+    // Keep the features of this scan separate from other segments that
+    // execute the same plan. A batched scan can serve different requests.
+    auto options = node.plan_options_;
+    if (options.feature_recorder) {
+        options.feature_recorder = std::make_shared<FeatureRecorder>();
+    }
     // Handle filter-only mode: execute only the filter and return valid_count
     if (filter_only_) {
         SearchResult filter_only_result;
+        filter_only_result.read_snapshot_ = snapshot;
         filter_only_result.total_nq_ =
             (placeholder_group_ != nullptr && !placeholder_group_->empty())
                 ? placeholder_group_->at(0).num_of_queries_
@@ -468,16 +491,15 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
                 timestamp_,
                 collection_ttl_timestamp_,
                 consistency_level_,
-                node.plan_options_,
+                options,
                 std::make_shared<milvus::exec::QueryConfig>(),
                 nullptr,
                 std::unordered_map<std::string,
                                    std::shared_ptr<milvus::exec::BaseConfig>>(),
                 entity_ttl_physical_time_us_);
 
-            // Pin the sealed published snapshot exactly once for this request.
             query_context->set_read_schema(read_schema_);
-            query_context->set_read_snapshot(segment->CaptureReadSnapshot());
+            query_context->set_read_snapshot(snapshot);
 
             if (enable_expr_cache_) {
                 query_context->set_enable_expr_cache(true);
@@ -486,7 +508,7 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
 
             auto op_context = milvus::OpContext(cancel_token_);
             op_context.runtime_load_priority =
-                milvus::proto::common::LoadPriority::HIGH;
+                milvus::kUrgentRuntimeLoadPriority;
             op_context.trace_span = trace_span_;
             query_context->set_op_context(&op_context);
 
@@ -507,6 +529,12 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
         LOG_DEBUG("filter only result validCount: {}, activeCount: {}",
                   valid_count,
                   active_count);
+        if (options.feature_recorder) {
+            filter_only_result.scan_feature_bits_ =
+                options.feature_recorder->Bits();
+            node.plan_options_.feature_recorder->Merge(
+                filter_only_result.scan_feature_bits_);
+        }
         filter_only_result.valid_count_ = valid_count;
         search_result_opt_ = std::move(filter_only_result);
         return;
@@ -517,13 +545,13 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
         const auto& placeholder = placeholder_group_->at(0);
         search_result_opt_ = empty_search_result(placeholder.num_of_queries_,
                                                  placeholder.element_level_);
+        search_result_opt_->read_snapshot_ = snapshot;
         return;
     }
 
     // Construct plan fragment
     auto plan = plan::PlanFragment(node.plannodes_);
 
-    // Set query context
     auto query_context = std::make_shared<milvus::exec::QueryContext>(
         DEAFULT_QUERY_ID,
         segment,
@@ -531,18 +559,17 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
         timestamp_,
         collection_ttl_timestamp_,
         consistency_level_,
-        node.plan_options_,
+        options,
         std::make_shared<milvus::exec::QueryConfig>(),
         nullptr,
         std::unordered_map<std::string,
                            std::shared_ptr<milvus::exec::BaseConfig>>(),
         entity_ttl_physical_time_us_);
 
-    // Pin the sealed published snapshot exactly once for this request.
     query_context->set_read_schema(read_schema_);
-    query_context->set_read_snapshot(segment->CaptureReadSnapshot());
+    query_context->set_read_snapshot(snapshot);
 
-    query_context->set_search_info(node.search_info_);
+    query_context->set_search_info(node.search_info_, trace_ctx_);
     query_context->set_placeholder_group(placeholder_group_);
     if (enable_expr_cache_) {
         query_context->set_enable_expr_cache(true);
@@ -551,8 +578,7 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
 
     // Set op context to query context
     auto op_context = milvus::OpContext(cancel_token_);
-    op_context.runtime_load_priority =
-        milvus::proto::common::LoadPriority::HIGH;
+    op_context.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
     op_context.trace_span = trace_span_;
     query_context->set_op_context(&op_context);
 
@@ -561,6 +587,12 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
 
     // Store result
     search_result_opt_ = std::move(query_context->get_search_result());
+    if (options.feature_recorder) {
+        search_result_opt_->scan_feature_bits_ =
+            options.feature_recorder->Bits();
+        node.plan_options_.feature_recorder->Merge(
+            search_result_opt_->scan_feature_bits_);
+    }
     search_result_opt_->read_snapshot_ = query_context->get_read_snapshot();
     search_result_opt_->search_storage_cost_.scanned_remote_bytes =
         op_context.storage_usage.scanned_cold_bytes.load();

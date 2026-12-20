@@ -43,6 +43,7 @@ import (
 	chaintypes "github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/internal/util/function/models"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -170,7 +171,24 @@ func NewNode(info *nodeDef, t *SearchTask) (*Node, error) {
 	return &n, nil
 }
 
+// searchScoreInfo describes scores after Proxy reduction and distance restoration.
+// Internal reduction still compares larger-is-better scores before restoration.
+type searchScoreInfo struct {
+	MetricType     string
+	Rewritten      bool
+	LargerIsBetter bool
+}
+
+func newSearchScoreInfo(metricType string, rewritten bool) searchScoreInfo {
+	return searchScoreInfo{
+		MetricType:     metricType,
+		Rewritten:      rewritten,
+		LargerIsBetter: rewritten || metric.PositivelyRelated(metricType),
+	}
+}
+
 type searchReduceOperator struct {
+	scoreRewritten      bool
 	traceCtx            context.Context
 	primaryFieldSchema  *schemapb.FieldSchema
 	nq                  int64
@@ -195,6 +213,7 @@ func newSearchReduceOperator(t *SearchTask, params map[string]any) (operator, er
 		offset = v
 	}
 	return &searchReduceOperator{
+		scoreRewritten:      chain.QueryNodeChainsWriteScore(t.request.GetFunctionChains()),
 		traceCtx:            t.TraceCtx(),
 		primaryFieldSchema:  pkField,
 		nq:                  t.GetNq(),
@@ -215,15 +234,16 @@ func (op *searchReduceOperator) run(ctx context.Context, span trace.Span, inputs
 	metricType := getMetricType(toReduceResults)
 	result, err := reduceResults(
 		op.traceCtx, toReduceResults, op.nq, op.topK, op.offset,
-		metricType, op.primaryFieldSchema.GetDataType(), op.queryInfos[0], false, op.isSearchAggregation, op.collectionID, op.partitionIDs)
+		metricType, op.primaryFieldSchema.GetDataType(), op.queryInfos[0], false, op.isSearchAggregation, op.collectionID, op.partitionIDs, op.scoreRewritten)
 	if err != nil {
 		return nil, err
 	}
 	fillFieldNames(op.collSchema, result.GetResults())
-	return []any{[]*milvuspb.SearchResults{result}, []string{metricType}}, nil
+	return []any{[]*milvuspb.SearchResults{result}, []searchScoreInfo{newSearchScoreInfo(metricType, op.scoreRewritten)}}, nil
 }
 
 type hybridSearchReduceOperator struct {
+	scoresRewritten    []bool
 	traceCtx           context.Context
 	subReqs            []*internalpb.SubSearchRequest
 	primaryFieldSchema *schemapb.FieldSchema
@@ -239,6 +259,7 @@ func newHybridSearchReduceOperator(t *SearchTask, _ map[string]any) (operator, e
 		return nil, err
 	}
 	return &hybridSearchReduceOperator{
+		scoresRewritten:    t.subSearchScoresRewritten(),
 		traceCtx:           t.TraceCtx(),
 		subReqs:            t.GetSubReqs(),
 		primaryFieldSchema: pkField,
@@ -279,22 +300,22 @@ func (op *hybridSearchReduceOperator) run(ctx context.Context, span trace.Span, 
 	}
 
 	multipleMilvusResults := make([]*milvuspb.SearchResults, len(op.subReqs))
-	searchMetrics := []string{}
+	scoreInfos := make([]searchScoreInfo, 0, len(op.subReqs))
 	for index, internalResults := range multipleInternalResults {
 		subReq := op.subReqs[index]
 		// Since the metrictype in the request may be empty, it can only be obtained from the result
 		subMetricType := getMetricType(internalResults)
 		result, err := reduceResults(
 			op.traceCtx, internalResults, subReq.GetNq(), subReq.GetTopk(), subReq.GetOffset(), subMetricType,
-			op.primaryFieldSchema.GetDataType(), op.queryInfos[index], true, false, op.collectionID, op.partitionIDs)
+			op.primaryFieldSchema.GetDataType(), op.queryInfos[index], true, false, op.collectionID, op.partitionIDs, scoreRewrittenAt(op.scoresRewritten, index))
 		if err != nil {
 			return nil, err
 		}
 		fillFieldNames(op.collSchema, result.GetResults())
-		searchMetrics = append(searchMetrics, subMetricType)
+		scoreInfos = append(scoreInfos, newSearchScoreInfo(subMetricType, scoreRewrittenAt(op.scoresRewritten, index)))
 		multipleMilvusResults[index] = result
 	}
-	return []any{multipleMilvusResults, searchMetrics}, nil
+	return []any{multipleMilvusResults, scoreInfos}, nil
 }
 
 type elementBestCollapseOperator struct {
@@ -307,6 +328,18 @@ func newElementBestCollapseOperator(t *SearchTask, _ map[string]any) (operator, 
 		configs:            t.hybridCollapseConfigs(),
 		elementLevelHybrid: t.hybridElementLevel,
 	}, nil
+}
+
+func (t *SearchTask) subSearchScoresRewritten() []bool {
+	rewritten := make([]bool, len(t.request.GetSubReqs()))
+	for index, subReq := range t.request.GetSubReqs() {
+		rewritten[index] = chain.QueryNodeChainsWriteScore(subReq.GetFunctionChains())
+	}
+	return rewritten
+}
+
+func scoreRewrittenAt(rewritten []bool, index int) bool {
+	return index < len(rewritten) && rewritten[index]
 }
 
 func (t *SearchTask) hybridCollapseConfigs() []elementCollapseConfig {
@@ -334,12 +367,12 @@ func (op *elementBestCollapseOperator) run(ctx context.Context, span trace.Span,
 	if !ok {
 		return nil, merr.WrapErrParameterInvalidMsg("element best collapse: inputs[0] must be []*SearchResults, got %T", inputs[0])
 	}
-	metrics, ok := inputs[1].([]string)
+	scoreInfos, ok := inputs[1].([]searchScoreInfo)
 	if !ok {
-		return nil, merr.WrapErrParameterInvalidMsg("element best collapse: inputs[1] must be []string, got %T", inputs[1])
+		return nil, merr.WrapErrServiceInternalMsg("element best collapse: inputs[1] must be []searchScoreInfo, got %T", inputs[1])
 	}
-	if len(metrics) != len(results) {
-		return nil, merr.WrapErrServiceInternalMsg("element best collapse: metrics length (%d) does not match results length (%d)", len(metrics), len(results))
+	if len(scoreInfos) != len(results) {
+		return nil, merr.WrapErrServiceInternalMsg("element best collapse: score info length (%d) does not match results length (%d)", len(scoreInfos), len(results))
 	}
 
 	collapsed := make([]*milvuspb.SearchResults, len(results))
@@ -352,7 +385,8 @@ func (op *elementBestCollapseOperator) run(ctx context.Context, span trace.Span,
 			}
 			continue
 		}
-		metricType := metrics[i]
+		info := scoreInfos[i]
+		metricType := info.MetricType
 		if result != nil && result.GetResults() != nil && result.GetResults().GetElementIndices() != nil && strings.TrimSpace(metricType) == "" {
 			totalRows := int64(0)
 			for _, topk := range result.GetResults().GetTopks() {
@@ -367,7 +401,12 @@ func (op *elementBestCollapseOperator) run(ctx context.Context, span trace.Span,
 		if i < len(op.configs) && op.configs[i].Strategy != "" {
 			config = op.configs[i]
 		}
-		collapsed[i], err = collapseElementLevelResultByMetricType(result, metricType, config)
+		// Strategy eligibility follows the original metric, just as in
+		// PreExecute, even when rewritten scores have a different direction.
+		if err := validateElementCollapseMetricType(config, metricType); err != nil {
+			return nil, err
+		}
+		collapsed[i], err = collapseElementLevelResultWithMetricDirection(result, info.LargerIsBetter, strings.TrimSpace(metricType) != "", config)
 		if err != nil {
 			return nil, err
 		}
@@ -415,11 +454,6 @@ func collapseElementLevelResult(result *milvuspb.SearchResults, largerScoreIsBet
 	return collapseElementLevelResultWithMetricDirection(result, largerScoreIsBetter, true, config)
 }
 
-func collapseElementLevelResultByMetricType(result *milvuspb.SearchResults, metricType string, config elementCollapseConfig) (*milvuspb.SearchResults, error) {
-	metricType = strings.TrimSpace(metricType)
-	return collapseElementLevelResultWithMetricDirection(result, metric.PositivelyRelated(metricType), metricType != "", config)
-}
-
 func collapseElementLevelResultWithMetricDirection(result *milvuspb.SearchResults, largerScoreIsBetter bool, metricKnown bool, config elementCollapseConfig) (*milvuspb.SearchResults, error) {
 	if result == nil || result.GetResults() == nil || result.GetResults().GetElementIndices() == nil {
 		return result, nil
@@ -432,11 +466,6 @@ func collapseElementLevelResultWithMetricDirection(result *milvuspb.SearchResult
 		totalRows += topk
 	}
 
-	if isElementCollapseSumFamily(config.Strategy) && metricKnown && !largerScoreIsBetter {
-		return nil, merr.WrapErrParameterInvalidMsg(
-			"%s.collapse.strategy %s is only supported for positively related metrics",
-			elementScopeKey, config.Strategy)
-	}
 	if totalRows == 0 {
 		return copySearchResultsWithData(result, &schemapb.SearchResultData{
 			NumQueries:              data.GetNumQueries(),
@@ -708,11 +737,11 @@ func (op *aggregateOperator) run(ctx context.Context, span trace.Span, inputs ..
 	if len(reducedList) == 0 || reducedList[0] == nil || reducedList[0].GetResults() == nil {
 		return nil, merr.WrapErrServiceInternal("aggregateOperator received empty reduced results")
 	}
-	metrics, ok := inputs[1].([]string)
-	if !ok || len(metrics) != 1 {
-		return nil, merr.WrapErrServiceInternal("aggregateOperator: expected one search metric (pipeline wire)")
+	scoreInfos, ok := inputs[1].([]searchScoreInfo)
+	if !ok || len(scoreInfos) != 1 {
+		return nil, merr.WrapErrServiceInternal("aggregateOperator: expected one search score info (pipeline wire)")
 	}
-	computer := search_agg.NewSearchAggregationComputer(reducedList[0].GetResults(), op.aggCtx, metrics[0])
+	computer := search_agg.NewSearchAggregationComputer(reducedList[0].GetResults(), op.aggCtx, scoreInfos[0].LargerIsBetter)
 	nqAggResults, err := computer.Compute(ctx)
 	if err != nil {
 		return nil, err
@@ -1067,6 +1096,7 @@ func buildChainFromMeta(
 		}
 		if searchParams != nil {
 			buildCtx.ModelExtraInfo = searchParams.ModelExtraInfo
+			buildCtx.Search.ScoresRewritten = searchParams.ScoresRewritten
 		}
 		return chain.FuncChainFromReprWithContext(m.repr, alloc, buildCtx)
 	case *legacyRerankMeta:
@@ -1084,9 +1114,18 @@ func (op *rerankOperator) run(ctx context.Context, span trace.Span, inputs ...an
 	if !ok {
 		return nil, merr.WrapErrParameterInvalidMsg("rerank operator: inputs[0] must be []*SearchResults, got %T", inputs[0])
 	}
-	inputMetrics, ok := inputs[1].([]string)
+	scoreInfos, ok := inputs[1].([]searchScoreInfo)
 	if !ok {
-		return nil, merr.WrapErrParameterInvalidMsg("rerank operator: inputs[1] must be []string, got %T", inputs[1])
+		return nil, merr.WrapErrServiceInternalMsg("rerank operator: inputs[1] must be []searchScoreInfo, got %T", inputs[1])
+	}
+	if len(scoreInfos) != len(reducedResults) {
+		return nil, merr.WrapErrServiceInternalMsg("rerank operator: score info length (%d) does not match results length (%d)", len(scoreInfos), len(reducedResults))
+	}
+	inputMetrics := make([]string, len(scoreInfos))
+	scoresRewritten := make([]bool, len(scoreInfos))
+	for i, info := range scoreInfos {
+		inputMetrics[i] = info.MetricType
+		scoresRewritten[i] = info.Rewritten
 	}
 	if op.rerankMeta == nil {
 		return nil, merr.WrapErrFunctionFailedMsg(
@@ -1142,6 +1181,7 @@ func (op *rerankOperator) run(ctx context.Context, span trace.Span, inputs ...an
 		ClusterID: paramtable.Get().CommonCfg.ClusterPrefix.GetValue(),
 		DBName:    op.dbName,
 	}
+	searchParams.ScoresRewritten = scoresRewritten
 	fc, err := buildChainFromMeta(op.rerankMeta, op.collSchema, inputMetrics, searchParams, alloc)
 	if err != nil {
 		for _, df := range dataframes {
@@ -1224,7 +1264,8 @@ func (op *rerankOperator) run(ctx context.Context, span trace.Span, inputs ...an
 }
 
 type requeryOperator struct {
-	readSchema *schemaInfo
+	readSchema     *schemaInfo
+	queryViewPlans []queryclient.ShardPlan
 
 	traceCtx         context.Context
 	outputFieldNames []string
@@ -1237,21 +1278,15 @@ type requeryOperator struct {
 	partitionNames     []string
 	partitionIDs       []int64
 	primaryFieldSchema *schemapb.FieldSchema
-	queryChannelsTs    map[string]Timestamp
-	queryChannelsNode  map[string]int64
 	consistencyLevel   commonpb.ConsistencyLevel
 	guaranteeTimestamp uint64
-	namespace          *string
-	planNamespace      *string
 
 	node taskmodel.TaskNode
 }
 
-func newRequeryOperator(t *SearchTask, _ map[string]any) (operator, error) {
-	pkField, err := t.schema.GetPkField()
-	if err != nil {
-		return nil, err
-	}
+// requeryOutputFields is shared by Phase 1 dependency validation and field refill.
+// These internal dependencies do not change the final user output projection.
+func (t *SearchTask) requeryOutputFields() ([]string, error) {
 	outputFieldNames := typeutil.NewSet(t.translatedOutputFields...)
 	if t.GetIsAdvanced() && t.rerankMeta != nil {
 		outputFieldNames.Insert(t.rerankMeta.GetInputFieldNames()...)
@@ -1264,19 +1299,27 @@ func newRequeryOperator(t *SearchTask, _ map[string]any) (operator, error) {
 	for _, orderByField := range t.orderByFields {
 		outputFieldNames.Insert(orderByField.OutputFieldName)
 	}
-	// Add highlight dynamic fields to requery output
 	if t.highlighter != nil {
-		highlightDynFields := t.highlighter.DynamicFieldNames()
-		if len(highlightDynFields) > 0 {
-			outputFieldNames.Insert(highlightDynFields...)
+		for _, id := range t.highlighter.FieldIDs() {
+			field, err := t.schema.SchemaHelper.GetFieldFromID(id)
+			if err != nil {
+				return nil, merr.WrapErrServiceInternalErr(err, "cannot resolve planned highlight field %d", id)
+			}
+			outputFieldNames.Insert(field.GetName())
 		}
+		outputFieldNames.Insert(t.highlighter.DynamicFieldNames()...)
 	}
-	queryChannelsNode := make(map[string]int64)
-	if t.queryChannelsNode != nil {
-		t.queryChannelsNode.Range(func(channel string, nodeID int64) bool {
-			queryChannelsNode[channel] = nodeID
-			return true
-		})
+	return outputFieldNames.Collect(), nil
+}
+
+func newRequeryOperator(t *SearchTask, _ map[string]any) (operator, error) {
+	pkField, err := t.schema.GetPkField()
+	if err != nil {
+		return nil, err
+	}
+	outputFieldNames, err := t.requeryOutputFields()
+	if err != nil {
+		return nil, err
 	}
 	collectionName := t.resolvedCollectionName
 	if collectionName == "" {
@@ -1288,23 +1331,20 @@ func newRequeryOperator(t *SearchTask, _ map[string]any) (operator, error) {
 	}
 	return &requeryOperator{
 		readSchema:         t.schema,
+		queryViewPlans:     t.queryViewPlans,
 		traceCtx:           t.TraceCtx(),
-		outputFieldNames:   outputFieldNames.Collect(),
+		outputFieldNames:   outputFieldNames,
 		timestamp:          t.BeginTs(),
 		dbName:             dbName,
 		collectionName:     collectionName,
 		collectionID:       t.GetCollectionID(),
 		primaryFieldSchema: pkField,
-		queryChannelsTs:    t.queryChannelsTs,
-		queryChannelsNode:  queryChannelsNode,
 		consistencyLevel:   t.GetConsistencyLevel(),
 		guaranteeTimestamp: t.GetGuaranteeTimestamp(),
 		notReturnAllMeta:   t.request.GetNotReturnAllMeta(),
 		partitionNames:     t.request.GetPartitionNames(),
 		partitionIDs:       t.GetPartitionIDs(),
 		node:               t.node,
-		namespace:          t.request.Namespace,
-		planNamespace:      NamespaceForPlan(t.schema.CollectionSchema, t.request.Namespace),
 	}, nil
 }
 
@@ -1344,19 +1384,11 @@ func (op *requeryOperator) requery(ctx context.Context, span trace.Span, ids *sc
 		PartitionNames:        op.partitionNames,
 		UseDefaultConsistency: false,
 		GuaranteeTimestamp:    op.guaranteeTimestamp,
-		Namespace:             op.namespace,
 	}
 	plan := planparserv2.CreateRequeryPlan(op.primaryFieldSchema, ids)
-	plan.Namespace = op.planNamespace
-	channelsMvcc := make(map[string]Timestamp)
-	for k, v := range op.queryChannelsTs {
-		channelsMvcc[k] = v
-	}
-	preferredNodes := make(map[string]int64)
-	for k, v := range op.queryChannelsNode {
-		preferredNodes[k] = v
-	}
 	qt := &QueryTask{
+		viewQueryClient: viewQueryClientFromNode(op.node),
+		queryViewPlans:  op.queryViewPlans,
 		baseTask: baseTask{
 			MetaCache: op.node.GetMetaCache(),
 		},
@@ -1366,24 +1398,21 @@ func (op *requeryOperator) requery(ctx context.Context, span trace.Span, ids *sc
 			Base: commonpbutil.NewMsgBase(
 				commonpbutil.WithMsgType(commonpb.MsgType_Retrieve),
 				commonpbutil.WithSourceID(paramtable.GetNodeID()),
+				// Keep the search timestamp (QueryTask.SetTs does not overwrite it) so
+				// the requery derives the same guarantee and TTL cutoffs as the search.
+				commonpbutil.WithTimeStamp(op.timestamp),
 			),
 			ReqID:            paramtable.GetNodeID(),
 			PartitionIDs:     op.partitionIDs, // use search partitionIDs
 			ConsistencyLevel: op.consistencyLevel,
 			QueryLabel:       metrics.ReQueryLabel,
 		},
-		request:        queryReq,
-		plan:           plan,
-		lb:             op.node.LBPolicy(),
-		shardclientMgr: op.node.ShardMgr(),
-		channelsMvcc:   channelsMvcc,
-		preferredNodes: preferredNodes,
-		fastSkip:       true,
-		reQuery:        true,
-		node:           op.node,
-		internalTask:   true,
-		chMgr:          op.node.ChMgr(),
-		ids:            ids,
+		request:      queryReq,
+		plan:         plan,
+		reQuery:      true,
+		node:         op.node,
+		internalTask: true,
+		ids:          ids,
 	}
 	qt.BindReadSchema(op.collectionID, op.readSchema)
 	queryRunner, ok := op.node.(taskmodel.QueryRunner)
@@ -1796,7 +1825,9 @@ type endOperator struct {
 
 func newEndOperator(t *SearchTask, _ map[string]any) (operator, error) {
 	roundDecimal := int64(-1)
-	if !t.GetIsAdvanced() && len(t.queryInfos) > 0 && t.queryInfos[0] != nil {
+	// Iterator tasks defer score rounding until PostExecute builds SearchIteratorV2Results
+	// from the unrounded boundary score so Cursor / LastBound match Knowhere distances.
+	if !t.GetIsAdvanced() && !t.isIterator && len(t.queryInfos) > 0 && t.queryInfos[0] != nil {
 		roundDecimal = t.queryInfos[0].GetRoundDecimal()
 	}
 	return &endOperator{
@@ -2056,9 +2087,14 @@ func buildJSONValueCache(fieldMap map[string]*schemapb.FieldData, orderByFields 
 		}
 		cacheKey := orderBy.FieldName + "\x00" + orderBy.JSONPath
 		jsonData := field.GetScalars().GetJsonData().GetData()
+		validData := typeutil.GetFieldDataValidData(field)
 		// Use a map for sparse storage - only cache values for indices we need
 		values := make(map[int]gjson.Result, len(indices))
 		for _, idx := range indices {
+			// A NULL document has a NULL sort key for every path.
+			if idx < len(validData) && !validData[idx] {
+				continue
+			}
 			if idx < len(jsonData) {
 				values[idx] = extractJSONValue(jsonData[idx], orderBy.JSONPath)
 			}
@@ -2226,9 +2262,6 @@ func compareNulls(validData []bool, i, j int, nullsFirst bool) (int, bool) {
 // It returns the final order comparison after applying ASC/DESC to non-null values.
 func compareOrderByField(field *schemapb.FieldData, orderBy OrderByField, idxI, idxJ int, cache jsonValueCache) (int, error) {
 	if orderBy.JSONPath != "" && field.GetType() == schemapb.DataType_JSON {
-		if cmp, handled := compareNulls(typeutil.GetFieldDataValidData(field), idxI, idxJ, orderBy.NullsFirst); handled {
-			return cmp, nil
-		}
 		valI := cache.getCachedJSONValue(orderBy.FieldName, orderBy.JSONPath, idxI)
 		valJ := cache.getCachedJSONValue(orderBy.FieldName, orderBy.JSONPath, idxJ)
 		cmp := compareJSONValues(valI, valJ, orderBy.NullsFirst)
@@ -2393,6 +2426,11 @@ func (op *orderByOperator) sortGroupsByOrderByFields(result *milvuspb.SearchResu
 // Note: Float/Double types are not supported for group_by due to floating-point
 // precision issues that make equality comparison unreliable.
 func isSameGroupByValue(field *schemapb.FieldData, i, j int) bool {
+	// Group discovery must distinguish NULLs from their zero-value placeholders.
+	if cmp, handled := compareNulls(typeutil.GetFieldDataValidData(field), i, j, false); handled {
+		return cmp == 0
+	}
+
 	switch field.GetType() {
 	case schemapb.DataType_Int8, schemapb.DataType_Int16, schemapb.DataType_Int32:
 		data := field.GetScalars().GetIntData().GetData()
@@ -2402,6 +2440,12 @@ func isSameGroupByValue(field *schemapb.FieldData, i, j int) bool {
 		return data[i] == data[j]
 	case schemapb.DataType_Int64:
 		data := field.GetScalars().GetLongData().GetData()
+		if i >= len(data) || j >= len(data) {
+			return false
+		}
+		return data[i] == data[j]
+	case schemapb.DataType_Timestamptz:
+		data := field.GetScalars().GetTimestamptzData().GetData()
 		if i >= len(data) || j >= len(data) {
 			return false
 		}
@@ -2765,7 +2809,42 @@ func reorderFieldData(field *schemapb.FieldData, indices []int) error {
 			}
 			data.Data = newData
 		}
-	case schemapb.DataType_VarChar, schemapb.DataType_String:
+	case schemapb.DataType_Timestamptz:
+		// order_by runs before PostExecute formats TIMESTAMPTZ as ISO strings,
+		// so the column is still the internal int64 payload here.
+		if data := field.GetScalars().GetTimestamptzData(); data != nil && len(data.Data) > 0 {
+			newData := make([]int64, n)
+			for newIdx, oldIdx := range indices {
+				if oldIdx < 0 || oldIdx >= len(data.Data) {
+					return merr.WrapErrServiceInternalMsg("reorderFieldData: index %d out of bounds for Timestamptz field %s (len=%d)", oldIdx, field.GetFieldName(), len(data.Data))
+				}
+				newData[newIdx] = data.Data[oldIdx]
+			}
+			data.Data = newData
+		}
+	case schemapb.DataType_Geometry:
+		// A geometry column is WKB until PostExecute converts it to WKT; handle
+		// whichever payload is set.
+		if data := field.GetScalars().GetGeometryData(); data != nil && len(data.Data) > 0 {
+			newData := make([][]byte, n)
+			for newIdx, oldIdx := range indices {
+				if oldIdx < 0 || oldIdx >= len(data.Data) {
+					return merr.WrapErrServiceInternalMsg("reorderFieldData: index %d out of bounds for Geometry field %s (len=%d)", oldIdx, field.GetFieldName(), len(data.Data))
+				}
+				newData[newIdx] = data.Data[oldIdx]
+			}
+			data.Data = newData
+		} else if data := field.GetScalars().GetGeometryWktData(); data != nil && len(data.Data) > 0 {
+			newData := make([]string, n)
+			for newIdx, oldIdx := range indices {
+				if oldIdx < 0 || oldIdx >= len(data.Data) {
+					return merr.WrapErrServiceInternalMsg("reorderFieldData: index %d out of bounds for Geometry field %s (len=%d)", oldIdx, field.GetFieldName(), len(data.Data))
+				}
+				newData[newIdx] = data.Data[oldIdx]
+			}
+			data.Data = newData
+		}
+	case schemapb.DataType_VarChar, schemapb.DataType_String, schemapb.DataType_Text:
 		if data := field.GetScalars().GetStringData(); data != nil && len(data.Data) > 0 {
 			newData := make([]string, n)
 			for newIdx, oldIdx := range indices {
@@ -3092,19 +3171,40 @@ func (p *pipeline) markSharedOrganizeInputs() {
 }
 
 func (p *pipeline) Run(ctx context.Context, span trace.Span, toReduceResults []*internalpb.SearchResults, storageCost segcore.StorageCost) (*milvuspb.SearchResults, segcore.StorageCost, error) {
-	mlog.Debug(ctx, "SearchPipeline run", mlog.Stringer("pipeline", p))
-	pTrace := newPipelineTrace(p.traceEnabled)
 	msg := opMsg{}
 	msg[pipelineInput] = toReduceResults
 	msg[pipelineStorageCost] = storageCost
-	for _, node := range p.nodes {
-		var err error
+	return p.run(ctx, span, msg, 0)
+}
+
+// RunFromReduced continues an ordinary or Hybrid Search pipeline after candidate reduction.
+func (p *pipeline) RunFromReduced(ctx context.Context, span trace.Span, reduced []*milvuspb.SearchResults, scoreInfos []searchScoreInfo, storageCost segcore.StorageCost) (*milvuspb.SearchResults, segcore.StorageCost, error) {
+	if len(p.nodes) == 0 || (p.nodes[0].opName != searchReduceOp && p.nodes[0].opName != hybridSearchReduceOp) {
+		return nil, storageCost, merr.WrapErrServiceInternal("SearchPipeline does not start with Search reduction")
+	}
+	if len(reduced) != len(scoreInfos) || (p.nodes[0].opName == searchReduceOp && len(reduced) != 1) {
+		return nil, storageCost, merr.WrapErrServiceInternal("reduced Search results do not match pipeline inputs")
+	}
+	msg := opMsg{}
+	msg[reducedMsgKey] = reduced
+	msg["score_infos"] = scoreInfos
+	msg[pipelineStorageCost] = storageCost
+	// ReduceStream already produced the first node's candidate lists.
+	return p.run(ctx, span, msg, 1)
+}
+
+func (p *pipeline) run(ctx context.Context, span trace.Span, msg opMsg, start int) (*milvuspb.SearchResults, segcore.StorageCost, error) {
+	mlog.Debug(ctx, "SearchPipeline run", mlog.Stringer("pipeline", p))
+	pTrace := newPipelineTrace(p.traceEnabled)
+	initialStorageCost := msg[pipelineStorageCost].(segcore.StorageCost)
+	for _, node := range p.nodes[start:] {
 		mlog.Debug(ctx, "SearchPipeline run node", mlog.String("node", node.name))
-		msg, err = node.Run(ctx, span, msg)
+		nextMsg, err := node.Run(ctx, span, msg)
 		if err != nil {
 			mlog.Error(ctx, "Run node failed: ", mlog.String("err", err.Error()))
-			return nil, storageCost, err
+			return nil, initialStorageCost, err
 		}
+		msg = nextMsg
 		pTrace.TraceMsg(node.opName, msg)
 	}
 	pTrace.LogIfEnabled(ctx, p.name)
@@ -3146,12 +3246,12 @@ var searchWithAggPipe = &pipelineDef{
 			// (reduceSearchResultDataWithMultiGroupBy) before hierarchy compute.
 			name:    "reduce",
 			inputs:  []string{pipelineInput, pipelineStorageCost},
-			outputs: []string{"reduced", "metrics"},
+			outputs: []string{"reduced", "score_infos"},
 			opName:  searchReduceOp,
 		},
 		{
 			name:    "agg",
-			inputs:  []string{"reduced", "metrics"},
+			inputs:  []string{"reduced", "score_infos"},
 			outputs: []string{pipelineOutput},
 			opName:  aggOp,
 		},
@@ -3164,7 +3264,7 @@ var searchPipe = &pipelineDef{
 		{
 			name:    "reduce",
 			inputs:  []string{pipelineInput, pipelineStorageCost},
-			outputs: []string{"reduced", "metrics"},
+			outputs: []string{"reduced", "score_infos"},
 			opName:  searchReduceOp,
 		},
 		{
@@ -3188,7 +3288,7 @@ var searchWithRequeryPipe = &pipelineDef{
 		{
 			name:    "reduce",
 			inputs:  []string{pipelineInput, pipelineStorageCost},
-			outputs: []string{"reduced", "metrics"},
+			outputs: []string{"reduced", "score_infos"},
 			opName:  searchReduceOp,
 		},
 		{
@@ -3246,12 +3346,12 @@ var searchWithRerankPipe = &pipelineDef{
 		{
 			name:    "reduce",
 			inputs:  []string{pipelineInput, pipelineStorageCost},
-			outputs: []string{"reduced", "metrics"},
+			outputs: []string{"reduced", "score_infos"},
 			opName:  searchReduceOp,
 		},
 		{
 			name:    "rerank",
-			inputs:  []string{"reduced", "metrics"},
+			inputs:  []string{"reduced", "score_infos"},
 			outputs: []string{"rank_result"},
 			opName:  rerankOp,
 		},
@@ -3298,12 +3398,12 @@ var searchWithRerankRequeryPipe = &pipelineDef{
 		{
 			name:    "reduce",
 			inputs:  []string{pipelineInput, pipelineStorageCost},
-			outputs: []string{"reduced", "metrics"},
+			outputs: []string{"reduced", "score_infos"},
 			opName:  searchReduceOp,
 		},
 		{
 			name:    "rerank",
-			inputs:  []string{"reduced", "metrics"},
+			inputs:  []string{"reduced", "score_infos"},
 			outputs: []string{"rank_result"},
 			opName:  rerankOp,
 		},
@@ -3366,18 +3466,18 @@ var hybridSearchPipe = &pipelineDef{
 		{
 			name:    "reduce",
 			inputs:  []string{pipelineInput, pipelineStorageCost},
-			outputs: []string{"reduced", "metrics"},
+			outputs: []string{"reduced", "score_infos"},
 			opName:  hybridSearchReduceOp,
 		},
 		{
 			name:    "element_best_collapse",
-			inputs:  []string{"reduced", "metrics"},
+			inputs:  []string{"reduced", "score_infos"},
 			outputs: []string{"collapsed"},
 			opName:  elementBestCollapseOp,
 		},
 		{
 			name:    "rerank",
-			inputs:  []string{"collapsed", "metrics"},
+			inputs:  []string{"collapsed", "score_infos"},
 			outputs: []string{"rank_result"},
 			opName:  rerankOp,
 		},
@@ -3396,12 +3496,12 @@ var hybridSearchWithRequeryAndRerankByFieldDataPipe = &pipelineDef{
 		{
 			name:    "reduce",
 			inputs:  []string{pipelineInput, pipelineStorageCost},
-			outputs: []string{"reduced", "metrics"},
+			outputs: []string{"reduced", "score_infos"},
 			opName:  hybridSearchReduceOp,
 		},
 		{
 			name:    "element_best_collapse",
-			inputs:  []string{"reduced", "metrics"},
+			inputs:  []string{"reduced", "score_infos"},
 			outputs: []string{"collapsed"},
 			opName:  elementBestCollapseOp,
 		},
@@ -3459,7 +3559,7 @@ var hybridSearchWithRequeryAndRerankByFieldDataPipe = &pipelineDef{
 		},
 		{
 			name:    "rerank",
-			inputs:  []string{"rank_data", "metrics"},
+			inputs:  []string{"rank_data", "score_infos"},
 			outputs: []string{"rank_result"},
 			opName:  rerankOp,
 		},
@@ -3503,18 +3603,18 @@ var hybridSearchWithRequeryPipe = &pipelineDef{
 		{
 			name:    "reduce",
 			inputs:  []string{pipelineInput, pipelineStorageCost},
-			outputs: []string{"reduced", "metrics"},
+			outputs: []string{"reduced", "score_infos"},
 			opName:  hybridSearchReduceOp,
 		},
 		{
 			name:    "element_best_collapse",
-			inputs:  []string{"reduced", "metrics"},
+			inputs:  []string{"reduced", "score_infos"},
 			outputs: []string{"collapsed"},
 			opName:  elementBestCollapseOp,
 		},
 		{
 			name:    "rerank",
-			inputs:  []string{"collapsed", "metrics"},
+			inputs:  []string{"collapsed", "score_infos"},
 			outputs: []string{"rank_result"},
 			opName:  rerankOp,
 		},
@@ -3569,7 +3669,7 @@ var searchWithOrderByPipe = &pipelineDef{
 		{
 			name:    "reduce",
 			inputs:  []string{pipelineInput, pipelineStorageCost},
-			outputs: []string{"reduced", "metrics"},
+			outputs: []string{"reduced", "score_infos"},
 			params: map[string]any{
 				reduceOffsetParamKey: int64(0),
 			},

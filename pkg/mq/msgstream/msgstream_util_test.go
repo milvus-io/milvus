@@ -1,82 +1,134 @@
-// Licensed to the LF AI & Data foundation under one
-// or more contributor license agreements. See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership. The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License. You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
 package msgstream
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
-	"github.com/cockroachdb/errors"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
+	"github.com/bytedance/mockey"
+	"github.com/confluentinc/confluent-kafka-go/kafka"
+	"github.com/stretchr/testify/require"
 
-	"github.com/milvus-io/milvus/pkg/v3/mq/common"
+	pcommon "github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-func TestPulsarMsgUtil(t *testing.T) {
-	pmsFactory := NewPmsFactory(&Params.ServiceParam)
-
-	ctx := context.Background()
-	msgStream, err := pmsFactory.NewMsgStream(ctx)
-	assert.NoError(t, err)
-	defer msgStream.Close()
-
-	// create a topic
-	msgStream.AsProducer(ctx, []string{"test"})
-
-	UnsubscribeChannels(ctx, pmsFactory, "sub", []string{"test"})
+func TestPulsarHealthCheck(t *testing.T) {
+	paramtable.Init()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/admin/v2/brokers/health", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "ok") })
+	mux.HandleFunc("/admin/v2/clusters", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `["cluster"]`) })
+	mux.HandleFunc("/admin/v2/brokers/cluster", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `["broker"]`) })
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	addr := &paramtable.Get().PulsarCfg.WebAddress
+	prev := addr.SwapTempValue(srv.URL)
+	defer addr.SwapTempValue(prev)
+	status := &pcommon.MQClusterStatus{}
+	PulsarHealthCheck(status)
+	require.True(t, status.Health, status.Reason)
+	require.Equal(t, []pcommon.EPHealth{{EP: "broker", Health: true}}, status.Members)
 }
 
-func TestGetLatestMsgID(t *testing.T) {
-	factory := NewMockMqFactory()
-	ctx := context.Background()
-	{
-		factory.NewMsgStreamFunc = func(ctx context.Context) (MsgStream, error) {
-			return nil, errors.New("mock")
-		}
-		_, err := GetChannelLatestMsgID(ctx, factory, "test")
-		assert.Error(t, err)
+func TestPulsarHealthFailures(t *testing.T) {
+	paramtable.Init()
+	cfg := &paramtable.Get().PulsarCfg
+	t.Run("invalid TLS credentials", func(t *testing.T) {
+		oldPlugin := cfg.AuthPlugin.SwapTempValue("tls")
+		defer cfg.AuthPlugin.SwapTempValue(oldPlugin)
+		oldParams := cfg.AuthParams.SwapTempValue("invalid")
+		defer cfg.AuthParams.SwapTempValue(oldParams)
+		status := &pcommon.MQClusterStatus{}
+		PulsarHealthCheck(status)
+		require.False(t, status.Health)
+		require.Contains(t, status.Reason, "establish client connection failed")
+	})
+	for _, tc := range []struct {
+		path, body, reason string
+	}{
+		{"/admin/v2/brokers/health", "unhealthy", "health check failed"},
+		{"/admin/v2/clusters", "invalid", "failed to list Pulsar cluster"},
+		{"/admin/v2/clusters", "[]", "not found Pulsar available cluster"},
+		{"/admin/v2/brokers/cluster", "invalid", "failed to list Pulsar brokers"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case tc.path:
+					fmt.Fprint(w, tc.body)
+				case "/admin/v2/brokers/health":
+					fmt.Fprint(w, "ok")
+				case "/admin/v2/clusters":
+					fmt.Fprint(w, `["cluster"]`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			prev := cfg.WebAddress.SwapTempValue(srv.URL)
+			defer cfg.WebAddress.SwapTempValue(prev)
+			status := &pcommon.MQClusterStatus{}
+			PulsarHealthCheck(status)
+			require.False(t, status.Health)
+			require.Contains(t, status.Reason, tc.reason)
+		})
 	}
-	stream := NewMockMsgStream(t)
-	factory.NewMsgStreamFunc = func(ctx context.Context) (MsgStream, error) {
-		return stream, nil
-	}
-	stream.EXPECT().Close().Return()
+}
 
-	{
-		stream.EXPECT().AsConsumer(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(errors.New("mock")).Once()
-		_, err := GetChannelLatestMsgID(ctx, factory, "test")
-		assert.Error(t, err)
-	}
+func TestKafkaHealthCheck(t *testing.T) {
+	paramtable.Init()
+	status := &pcommon.MQClusterStatus{}
+	metadata := &kafka.Metadata{Brokers: []kafka.BrokerMetadata{{Host: "broker"}}}
+	patch := mockey.Mock((*kafka.Producer).GetMetadata).Return(metadata, nil).Build()
+	defer patch.UnPatch()
+	KafkaHealthCheck(status)
+	require.True(t, status.Health, status.Reason)
+	require.Equal(t, []pcommon.EPHealth{{EP: "broker", Health: true}}, status.Members)
+}
 
-	{
-		stream.EXPECT().AsConsumer(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
-		stream.EXPECT().GetLatestMsgID(mock.Anything).Return(nil, errors.New("mock")).Once()
-		_, err := GetChannelLatestMsgID(ctx, factory, "test")
-		assert.Error(t, err)
+func TestKafkaHealthFailures(t *testing.T) {
+	paramtable.Init()
+	t.Run("invalid producer configuration", func(t *testing.T) {
+		protocol := &paramtable.Get().KafkaCfg.SecurityProtocol
+		old := protocol.SwapTempValue("invalid-protocol")
+		defer protocol.SwapTempValue(old)
+		status := &pcommon.MQClusterStatus{}
+		KafkaHealthCheck(status)
+		require.False(t, status.Health)
+		require.Contains(t, status.Reason, "failed to create Kafka producer")
+	})
+	for _, tc := range []struct {
+		metadata *kafka.Metadata
+		err      error
+		reason   string
+	}{
+		{nil, context.DeadlineExceeded, "failed to retrieve Kafka metadata"},
+		{&kafka.Metadata{}, nil, "no Kafka brokers found"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			patch := mockey.Mock((*kafka.Producer).GetMetadata).Return(tc.metadata, tc.err).Build()
+			defer patch.UnPatch()
+			status := &pcommon.MQClusterStatus{}
+			KafkaHealthCheck(status)
+			require.False(t, status.Health)
+			require.Contains(t, status.Reason, tc.reason)
+		})
 	}
+}
 
-	{
-		mockMsgID := common.NewMockMessageID(t)
-		mockMsgID.EXPECT().Serialize().Return([]byte("mock")).Once()
-		stream.EXPECT().AsConsumer(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
-		stream.EXPECT().GetLatestMsgID(mock.Anything).Return(mockMsgID, nil).Once()
-		id, err := GetChannelLatestMsgID(ctx, factory, "test")
-		assert.NoError(t, err)
-		assert.Equal(t, []byte("mock"), id)
+func TestKafkaHealthConfig(t *testing.T) {
+	cfg := &paramtable.Get().KafkaCfg
+	for item, value := range map[*paramtable.ParamItem]string{&cfg.SecurityProtocol: "sasl_ssl", &cfg.SaslUsername: "user", &cfg.SaslPassword: "test", &cfg.SaslMechanisms: "PLAIN", &cfg.QueuedMessagesKbytes: "1024", &cfg.KafkaUseSSL: "true", &cfg.KafkaTLSKeyPassword: "test"} {
+		old := item.SwapTempValue(value)
+		t.Cleanup(func() { item.SwapTempValue(old) })
 	}
+	config := kafkaHealthConfig(cfg)
+	require.Equal(t, "user", config["sasl.username"])
+	require.Equal(t, "sasl_ssl", config["security.protocol"])
+	require.Equal(t, "test", config["ssl.key.password"])
+	require.Equal(t, "1024", config["queued.max.messages.kbytes"])
+	cfg.SaslUsername.SwapTempValue("")
+	require.Panics(t, func() { kafkaHealthConfig(cfg) })
 }

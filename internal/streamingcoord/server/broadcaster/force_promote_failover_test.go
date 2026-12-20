@@ -14,6 +14,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	coordcatalog "github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
 	"github.com/milvus-io/milvus/internal/mocks/mock_metastore"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_balancer"
@@ -124,8 +125,13 @@ func (w *walController) defaultAppend(ctx context.Context, msgs []message.Mutabl
 		// Auto ack: simulate streaming node consuming and acking the message
 		broadcastID := msg.BroadcastHeader().BroadcastID
 		vchannel := msg.VChannel()
+		testCtx := w.t.Context()
 		go func() {
-			time.Sleep(10 * time.Millisecond)
+			select {
+			case <-testCtx.Done():
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
 			w.ackMessage(broadcastID, vchannel)
 		}()
 	}
@@ -133,7 +139,11 @@ func (w *walController) defaultAppend(ctx context.Context, msgs []message.Mutabl
 }
 
 func (w *walController) ackMessage(broadcastID uint64, vchannel string) {
-	bc := w.broadcaster.Get()
+	ctx := w.t.Context()
+	bc, err := w.broadcaster.GetWithContext(ctx)
+	if err != nil {
+		return
+	}
 	msg := message.NewDropCollectionMessageBuilderV1().
 		WithHeader(&messagespb.DropCollectionMessageHeader{}).
 		WithBody(&msgpb.DropCollectionRequest{}).
@@ -145,11 +155,15 @@ func (w *walController) ackMessage(broadcastID uint64, vchannel string) {
 		WithLastConfirmed(walimplstest.NewTestMessageID(1)).
 		IntoImmutableMessage(walimplstest.NewTestMessageID(w.idCounter.Inc()))
 
-	for {
-		if err := bc.Ack(context.Background(), msg); err == nil {
-			break
+	for ctx.Err() == nil {
+		if err := bc.Ack(ctx, msg); err == nil {
+			return
 		}
-		time.Sleep(5 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Millisecond):
+		}
 	}
 }
 
@@ -205,7 +219,7 @@ func initForcePromoteTestGlobals(t *testing.T) {
 	balance.ResetBalancer()
 	// These scheduling tests have no persisted WAL checkpoints. GC must retain
 	// their tasks; dedicated tombstone tests exercise checkpoint publication.
-	checkpointPatch := mockey.Mock((*mock_metastore.MockStreamingCoordCataLog).ListPChannel).Return(nil, nil).Build()
+	checkpointPatch := mockey.Mock((*coordcatalog.ReplicaTopologyCatalog).List).Return(nil, nil).Build()
 	t.Cleanup(func() { checkpointPatch.UnPatch() })
 	oldWALBroadcasterTombstoneCheckInternal := paramtable.Get().StreamingCfg.WALBroadcasterTombstoneCheckInternal.SwapTempValue("10ms")
 	t.Cleanup(func() {

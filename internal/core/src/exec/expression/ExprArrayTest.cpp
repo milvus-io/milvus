@@ -309,8 +309,7 @@ MakeSealedVectorIndexOnlySegment(const SchemaPtr& schema,
     load_index_info.index_value_type = opened.reader->ValueType();
     load_index_info.index_caps = opened.caps;
     load_index_info.index_params["metric_type"] = knowhere::metric::L2;
-    load_index_info.cache_index =
-        CreateTestCacheIndex(cache_key, std::move(opened.reader));
+    load_index_info.index = std::move(opened.index);
     sealed_segment->LoadIndex(load_index_info);
     return sealed_segment;
 }
@@ -420,6 +419,18 @@ AssertSegmentFieldValidDataByOffsets(
             << "segment type " << segment->type() << ", offset index " << i
             << ", offset " << offsets[i];
     }
+    // Applying field validity must not resurrect an existing false bit.
+    for (size_t i = 0; i < offsets.size(); i += 2) {
+        valid_res[i] = false;
+    }
+    segment->ApplyFieldValidDataByOffsets(nullptr,
+                                          field_id,
+                                          offsets.data(),
+                                          offsets.size(),
+                                          TargetBitmapView(valid_res));
+    for (size_t i = 0; i < offsets.size(); ++i) {
+        EXPECT_EQ(valid_res[i], i % 2 != 0 && expected_valid_data[i]);
+    }
 }
 
 // Keep the real sealed loading and expression paths, but count the legacy
@@ -430,7 +441,7 @@ class ArrayEqualityCountingSegment : public ChunkedSegmentSealedImpl {
     mutable int64_t materialized_array_rows = 0;
     mutable int64_t data_resource_reads = 0;
 
-    std::pair<std::shared_ptr<ChunkedColumnInterface>, FieldSkipMetricsView>
+    std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
     GetDataScanResources(FieldId field_id) const override {
         ++data_resource_reads;
         return ChunkedSegmentSealedImpl::GetDataScanResources(field_id);
@@ -456,8 +467,10 @@ class ArrayEqualityCountingIndex final
       public index::IScalarValueReader<int64_t>,
       public index::INullReader {
  public:
-    explicit ArrayEqualityCountingIndex(index::IIndexReaderBasePtr reader)
-        : reader_(std::move(reader)),
+    ArrayEqualityCountingIndex(index::IIndexReaderBasePtr reader,
+                               std::shared_ptr<size_t> calls)
+        : callback_calls(std::move(calls)),
+          reader_(std::move(reader)),
           predicates_(
               dynamic_cast<const index::IScalarPredicateReader<int64_t>*>(
                   reader_.get())),
@@ -470,7 +483,12 @@ class ArrayEqualityCountingIndex final
                    "ARRAY equality fixture needs the advertised value reader");
     }
 
-    mutable size_t callback_calls = 0;
+    std::shared_ptr<size_t> callback_calls;
+
+    void
+    Prefetch() const override {
+        reader_->Prefetch();
+    }
 
     index::ReaderCaps
     Caps() const override {
@@ -488,18 +506,10 @@ class ArrayEqualityCountingIndex final
     ValueType() const override {
         return reader_->ValueType();
     }
-    int64_t
-    MemoryUsage() const override {
-        return reader_->MemoryUsage();
-    }
-    cachinglayer::ResourceUsage
-    CellByteSize() const override {
-        return reader_->CellByteSize();
-    }
 
     TargetBitmap
     In(size_t n, const int64_t* values) const override {
-        ++callback_calls;
+        ++*callback_calls;
         return predicates_->In(n, values);
     }
 
@@ -535,6 +545,11 @@ class ArrayEqualityCountingIndex final
     Lookup(int64_t offset) const override {
         AssertInfo(values_ != nullptr, "value reader is unavailable");
         return values_->Lookup(offset);
+    }
+
+    bool
+    HasValueLookup() const override {
+        return values_ != nullptr && values_->HasValueLookup();
     }
 
     void
@@ -1296,10 +1311,13 @@ CheckArrayIndexEqualityReadsOnlyCandidates(const std::string& index_type,
                     ASSERT_EQ(opened.family, index::families::kSort);
                     ASSERT_EQ(opened.caps.value_lookup, nested);
                 }
-                auto counting = std::make_unique<ArrayEqualityCountingIndex>(
-                    std::move(opened.reader));
-                auto* index_ptr = counting.get();
-                opened.reader = std::move(counting);
+                auto callback_calls = std::make_shared<size_t>(0);
+                test::expr_index::DecorateIndex(
+                    opened,
+                    [callback_calls](index::IIndexReaderBasePtr reader) {
+                        return std::make_unique<ArrayEqualityCountingIndex>(
+                            std::move(reader), callback_calls);
+                    });
                 test::expr_index::InstallIndex(segment,
                                                field,
                                                DataType::ARRAY,
@@ -1347,7 +1365,7 @@ CheckArrayIndexEqualityReadsOnlyCandidates(const std::string& index_type,
                         exec::EvalCtx eval_ctx(&exec_context);
                         segment.materialized_array_rows = 0;
                         segment.data_resource_reads = 0;
-                        index_ptr->callback_calls = 0;
+                        *callback_calls = 0;
                         int64_t processed = 0;
                         while (processed < N) {
                             std::vector<VectorPtr> results;
@@ -1376,7 +1394,7 @@ CheckArrayIndexEqualityReadsOnlyCandidates(const std::string& index_type,
                         if (!target.empty()) {
                             // Both the index and exact array recheck execute;
                             // later expression batches reuse the cached bitmap.
-                            EXPECT_GT(index_ptr->callback_calls, 0);
+                            EXPECT_GT(*callback_calls, 0);
                             EXPECT_EQ(segment.data_resource_reads,
                                       target.front() == 1 ? 1 : 0);
                             EXPECT_EQ(segment.materialized_array_rows, 0);
@@ -1754,7 +1772,7 @@ TEST(Expr, TestFloatVectorNullExprUsesGrowingIndexValidity) {
                     std::make_shared<InsertRecordProto>(*raw_data.raw_));
     auto growing_segment = dynamic_cast<SegmentGrowingImpl*>(growing.get());
     ASSERT_NE(growing_segment, nullptr);
-    auto index_pin = growing_segment->PinGrowingIndex(vector_fid);
+    auto index_pin = growing_segment->PinGrowingIndex(nullptr, vector_fid);
     ASSERT_TRUE(index_pin);
     ASSERT_GE(index_pin.CoveredRowEnd(), N);
     const auto* vec_index =
@@ -4188,12 +4206,11 @@ TEST(Expr, TestArrayContainsForStruct) {
     load_index_info.index_engine_version =
         knowhere::Version::GetCurrentVersion().VersionNumber();
     load_index_info.num_rows = N;
-    load_index_info.index_size = indexing->MemoryUsage();
+    load_index_info.index_size = 0;  // Resident fixture has no persisted files.
     SetTestIndexMetadata(
         load_index_info, *indexing, index::families::kVectorMem);
     load_index_info.index_params = GenIndexParams(indexing.get());
-    load_index_info.cache_index =
-        CreateTestCacheIndex("test", std::move(indexing));
+    load_index_info.index = CreateTestIndex("test", std::move(indexing));
     load_index_info.index_params["metric_type"] = knowhere::metric::L2;
     segment->LoadIndex(load_index_info);
 
@@ -5248,13 +5265,31 @@ RunElementNullableRowFilters(SegmentInternalInterface* segment,
         CheckElementNullExpr(segment, c.expr, c.expected, c.name);
     }
 
-    // Operators outside this scope stay rejected.
+    // "1 in b" requests the legacy ArrayView on both Scan and Take.
+    plan::FilterBitsNode legacy_view_plan(
+        DEFAULT_PLANNODE_ID,
+        std::make_shared<expr::TermFilterExpr>(
+            b,
+            std::vector<proto::plan::GenericValue>{ElementNullInt(1)},
+            true));
+    exec::OffsetVector offsets = {0};
+    for (bool use_offsets : {false, true}) {
+        SCOPED_TRACE(use_offsets ? "1 in b (Take)" : "1 in b (Scan)");
+        try {
+            milvus::test::gen_filter_res(&legacy_view_plan,
+                                         segment,
+                                         kElementNullRows,
+                                         MAX_TIMESTAMP,
+                                         use_offsets ? &offsets : nullptr);
+            ADD_FAILURE() << "expected element-nullable ArrayView rejection";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::NotImplemented)
+                << error.what();
+        }
+    }
+
+    // Other operators outside this scope stay rejected.
     const std::vector<std::pair<std::string, expr::TypedExprPtr>> rejected = {
-        {"1 in b (is_in_field)",
-         std::make_shared<expr::TermFilterExpr>(
-             b,
-             std::vector<proto::plan::GenericValue>{ElementNullInt(1)},
-             true)},
         {"contains(tags, 1)",
          contains(column(data.tags, DataType::INT64),
                   kContains,
@@ -7007,6 +7042,60 @@ RunElementLevelMatrix(const ElementLevelFixture& f,
 }
 
 }  // namespace
+
+TEST(Expr, QueryScanElementCandidates) {
+    auto f = BuildElementLevelMatrixFixture();
+    auto predicate = ElementLevelExprs::Unary(
+        ElementLevelExprs::Scalar(f.a, DataType::INT64),
+        proto::plan::GreaterThan,
+        ElementLevelExprs::Int(-1000));
+    RunElementLevelMatrix(
+        f,
+        [&](SegmentInternalInterface* segment, bool, const std::string& kind) {
+            SCOPED_TRACE(kind);
+            auto plan = std::make_unique<query::RetrievePlan>(
+                segment->get_schema_snapshot());
+            plan->plan_node_ = std::make_unique<query::RetrievePlanNode>();
+            auto mvcc = std::make_shared<plan::MvccNode>("candidate_mvcc");
+            plan->plan_node_->plannodes_ =
+                std::make_shared<plan::ElementFilterBitsNode>(
+                    "element_candidates",
+                    predicate,
+                    "s",
+                    std::vector<plan::PlanNodePtr>{mvcc});
+            plan->plan_node_->limit_ = segcore::Unlimited;
+            auto expected = segment->Retrieve(nullptr,
+                                              plan.get(),
+                                              MAX_TIMESTAMP,
+                                              DEFAULT_MAX_OUTPUT_SIZE,
+                                              false);
+            ASSERT_GT(expected->offset_size(), 1);
+            plan->plan_node_->limit_ = 1;
+            plan->mode_ = query::RetrieveMode::Candidates;
+            auto actual = segment->Retrieve(nullptr,
+                                            plan.get(),
+                                            MAX_TIMESTAMP,
+                                            DEFAULT_MAX_OUTPUT_SIZE,
+                                            false);
+            ASSERT_TRUE(actual->element_level());
+            ASSERT_EQ(actual->offset_size(), expected->offset_size());
+            ASSERT_EQ(actual->element_indices_size(), actual->offset_size());
+            for (int i = 0; i < actual->offset_size(); ++i) {
+                EXPECT_EQ(actual->offset(i), expected->offset(i));
+                EXPECT_EQ(actual->element_indices(i).SerializeAsString(),
+                          expected->element_indices(i).SerializeAsString());
+            }
+            EXPECT_TRUE(actual->fields_data().empty());
+            EXPECT_FALSE(actual->has_ids());
+            EXPECT_FALSE(actual->has_more_result());
+            try {
+                segment->Retrieve(nullptr, plan.get(), MAX_TIMESTAMP, 8, false);
+                FAIL() << "expected candidate byte-budget failure";
+            } catch (const SegcoreError& error) {
+                EXPECT_EQ(error.get_error_code(), InvalidParameter);
+            }
+        });
+}
 
 TEST(Expr, ElementLevelFilterOnElementNullableSubFields) {
     auto f = BuildElementLevelMatrixFixture();

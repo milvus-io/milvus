@@ -87,6 +87,16 @@ func fillExpressionValueWithBudgetAndSchema(
 	budget *MembershipPreflightBudget,
 	schema *typeutil.SchemaHelper,
 ) error {
+	return fillExpressionValueWithOptions(expr, templateValues, budget, schema, false)
+}
+
+func fillExpressionValueWithOptions(
+	expr *planpb.Expr,
+	templateValues map[string]*planpb.GenericValue,
+	budget *MembershipPreflightBudget,
+	schema *typeutil.SchemaHelper,
+	disallowApproximateMembership bool,
+) error {
 	if budget == nil {
 		budget = NewMembershipPreflightBudget()
 	}
@@ -95,12 +105,17 @@ func fillExpressionValueWithBudgetAndSchema(
 		return err
 	}
 	ctx.schema = schema
-	return fillExpressionValue(expr, templateValues, ctx)
+	ctx.disallowApproximateMembership = disallowApproximateMembership
+	if err := fillExpressionValue(expr, templateValues, ctx); err != nil {
+		return err
+	}
+	return validateNoNaNInExpr(expr)
 }
 
 type fillExpressionContext struct {
-	validatedRoaringBlobs map[string]validatedRoaringBitmapBlob
-	schema                *typeutil.SchemaHelper
+	validatedRoaringBlobs         map[string]validatedRoaringBitmapBlob
+	schema                        *typeutil.SchemaHelper
+	disallowApproximateMembership bool
 }
 
 type roaringTemplateBlob struct {
@@ -541,8 +556,11 @@ func FillBinaryArithOpEvalRangeExpressionValue(expr *planpb.BinaryArithOpEvalRan
 			lDataType = expr.GetColumnInfo().GetElementType()
 		}
 
+		// No SchemaHelper is available at template-fill time (only field IDs, not
+		// names, survive into the plan by this point), so the field name is
+		// omitted here; checkValidModArith falls back to a type-only message.
 		if err = checkValidModArith(expr.GetArithOp(), expr.GetColumnInfo().GetDataType(), expr.GetColumnInfo().GetElementType(),
-			rDataType, schemapb.DataType_None); err != nil {
+			rDataType, schemapb.DataType_None, "", ""); err != nil {
 			return err
 		}
 

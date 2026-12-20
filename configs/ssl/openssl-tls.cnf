@@ -1,0 +1,21 @@
+# Shared native TLS defaults. Provider activation belongs to the selected
+# OpenSSL installation and must already be configured in system builds.
+config_diagnostics = 1
+openssl_conf = openssl_init
+
+[openssl_init]
+ssl_conf = ssl_sect
+
+# libssl applies these values when creating an SSL_CTX with system defaults.
+# The 3.1.2 FIPS provider registers X25519 and X448 with fips=yes, but its
+# Security Policy does not allow them in approved mode, so key exchange is
+# limited to NIST curves. Libraries that set their own groups, or that use
+# their own TLS stack (s2n), are not covered by this section.
+[ssl_sect]
+system_default = system_default_sect
+
+[system_default_sect]
+MinProtocol = TLSv1.2
+# TLS 1.2 uses ECDHE for key exchange. RSA and ECDSA authenticate the peer.
+CipherString = ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:@SECLEVEL=2
+Groups = P-256:P-384:P-521

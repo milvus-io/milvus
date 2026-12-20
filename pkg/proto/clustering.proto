@@ -30,6 +30,9 @@ message StorageConfig {
   uint32 talon_block_size = 22;
   uint32 talon_max_idle_per_addr = 23;
   bool talon_enable_for_external_table = 24;
+  // Milvus stage mask; absent/zero preserves unrestricted legacy routing.
+  uint32 talon_enabled_stages = 25;
+  string talon_namespace = 26;
 }
 
 message InsertFiles {
@@ -56,6 +59,9 @@ message AnalyzeInfo {
   // segmentID -> manifest path. A non-empty entry marks a StorageV3 segment
   // read through the manifest; V1 segments use insert_files instead.
   map<int64, string> manifest_paths = 17;
+  // Both passes read max(sampled bytes, min_task_memory) / read_batch_count.
+  int64 read_batch_count = 18;
+  int64 min_task_memory = 19;
 }
 
 message ClusteringCentroidsStats {

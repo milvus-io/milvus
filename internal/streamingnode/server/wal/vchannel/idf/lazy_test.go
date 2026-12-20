@@ -18,7 +18,7 @@ func newLazyOracle(t *testing.T) *oracleRuntime {
 	t.Helper()
 	base, _ := newTestOracle(t)
 	r, err := newOracleRuntime(context.Background(), base.provider, walview.VChannelWALView{
-		CollectionID: 1, VChannel: "v1", Schema: base.schema, SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: qviews.DataVersion{StreamingVersion: 10}},
+		CollectionID: 1, VChannel: "v1", Schema: base.schema, RequiredFields: testRequiredFields(base.schema), SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: qviews.DataVersion{StreamingVersion: 10}},
 	}, nil, true)
 	require.NoError(t, err)
 	t.Cleanup(r.Close)
@@ -90,7 +90,7 @@ func TestLazyMaterializationSwitchesTargetAndIncludesLiveRows(t *testing.T) {
 	result := make(chan error, 1)
 	go func() { _, _, err := r.BuildIDF(context.Background(), qviews.DataVersion{}, 102, nil); result <- err }()
 	<-started
-	r.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 4)})
+	require.NoError(t, r.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 4)}))
 	require.NoError(t, r.PrepareDataVersion(context.Background(), qviews.DataVersion{StreamingVersion: 11}))
 	require.NoError(t, <-result)
 	require.Equal(t, int32(2), calls.Load())

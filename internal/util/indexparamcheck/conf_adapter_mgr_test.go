@@ -16,6 +16,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func Test_GetConfAdapterMgrInstance(t *testing.T) {
@@ -76,6 +78,18 @@ func Test_GetConfAdapterMgrInstance(t *testing.T) {
 	assert.NotEqual(t, nil, adapter)
 	_, ok = adapter.(*vecIndexChecker)
 	assert.Equal(t, true, ok)
+
+	for _, retired := range []string{"Asceneding", "marisa-trie"} {
+		adapter, err = adapterMgr.GetChecker(retired)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Nil(t, adapter)
+	}
+
+	for _, active := range []string{IndexTrie, IndexTRIE, IndexSTLSORT} {
+		adapter, err = adapterMgr.GetChecker(active)
+		assert.NoError(t, err)
+		assert.NotNil(t, adapter)
+	}
 }
 
 func TestConfAdapterMgrImpl_GetAdapter(t *testing.T) {

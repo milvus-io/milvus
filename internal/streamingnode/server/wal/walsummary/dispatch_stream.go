@@ -366,6 +366,9 @@ func (s *dispatchSubscription) catchupPage() (bool, error) {
 				return false, err
 			}
 		}
+		// TODO(#55573): Retention must keep the history required by query bases
+		// across preparation, reload and reconnect. Skipping a prematurely GC'd
+		// prefix here cannot reconstruct its Deletes; prevent that loss in GC.
 		s.replayAfter = max(batch.CoveredThrough, min(batch.FastForwardTimeTick, target))
 		if s.replayAfter < target {
 			return false, nil
@@ -484,10 +487,10 @@ func (m *Manager) dispatchTransformMessageLocked(msg message.ImmutableMessage, e
 		return
 	}
 	if msg.MessageType() == message.MessageTypeTxn {
-		// The current query planner advances Transform MVCC for every commit,
-		// including insert-only transactions. Preserve that progress until the
-		// parent's ordered query-frontier publication is extracted as well.
-		// Use the original outer timestamp for the complete transaction.
+		if messageutil.ClassifyTransformLogMessage(msg) == messageutil.TransformLogKindNone {
+			return
+		}
+		// Classify the assembled transaction, but use the original outer timestamp.
 		if messageutil.AdvancesQueryTransformMVCC(message.AsImmutableTxnMessage(msg).Commit()) {
 			m.dispatchTransformLocked(msg.VChannel(), entry, msg.TimeTick())
 		}

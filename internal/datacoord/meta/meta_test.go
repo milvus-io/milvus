@@ -34,7 +34,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
@@ -57,6 +56,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
@@ -150,30 +150,28 @@ func TestMeta_Basic(t *testing.T) {
 	})
 
 	t.Run("Test segment with kv fails", func(t *testing.T) {
-		// inject error for `Save`
+		// inject error for every write
 		metakv := mockkv.NewMetaKv(t)
-		metakv.EXPECT().Save(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("failed")).Maybe()
-		metakv.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(errors.New("failed")).Maybe()
+		metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
+		metakv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("failed")).Maybe()
 		metakv.EXPECT().WalkWithPrefix(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 		metakv.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).Return(nil, nil, nil).Maybe()
-		catalog := datacoord.NewCatalog(metakv, "", "")
+		catalog := datacoord.NewCatalog(metakv, "")
 		broker := broker.NewMockBroker(t)
-		broker.EXPECT().ShowCollectionIDs(mock.Anything).Return(nil, nil)
 		meta, err := NewMeta(context.TODO(), catalog, nil, metacache.NewMetaStore(catalog), broker, NoDomainMetas)
 		assert.NoError(t, err)
 
 		err = meta.AddSegment(context.TODO(), NewSegmentInfo(&datapb.SegmentInfo{}))
 		assert.Error(t, err)
 
+		// saves succeed; the binlog-subtree removal of a drop fails
 		metakv2 := mockkv.NewMetaKv(t)
-		metakv2.EXPECT().Save(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
-		metakv2.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(nil).Maybe()
-		metakv2.EXPECT().Remove(mock.Anything, mock.Anything).Return(errors.New("failed")).Maybe()
-		metakv2.EXPECT().MultiRemove(mock.Anything, mock.Anything).Return(errors.New("failed")).Maybe()
+		metakv2.EXPECT().MaxTxnOps().Return(128).Maybe()
+		metakv2.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 		metakv2.EXPECT().WalkWithPrefix(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 		metakv2.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).Return(nil, nil, nil).Maybe()
 		metakv2.EXPECT().MultiSaveAndRemoveWithPrefix(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("failed"))
-		catalog = datacoord.NewCatalog(metakv2, "", "")
+		catalog = datacoord.NewCatalog(metakv2, "")
 		meta, err = NewMeta(context.TODO(), catalog, nil, metacache.NewMetaStore(catalog), broker, NoDomainMetas)
 		assert.NoError(t, err)
 		// nil, since no segment yet
@@ -186,7 +184,7 @@ func TestMeta_Basic(t *testing.T) {
 		err = meta.DropSegment(context.TODO(), 0)
 		assert.Error(t, err)
 
-		catalog = datacoord.NewCatalog(metakv, "", "")
+		catalog = datacoord.NewCatalog(metakv, "")
 		meta, err = NewMeta(context.TODO(), catalog, nil, metacache.NewMetaStore(catalog), broker, NoDomainMetas)
 		assert.NoError(t, err)
 		assert.NotNil(t, meta)
@@ -246,14 +244,16 @@ func TestMeta_Basic(t *testing.T) {
 		// comparing the argument against the result would compare an object
 		// with itself and pass whatever the store did. Assert against
 		// independently-built expectations instead.
-		collInfo.Properties = map[string]string{
-			common.CollectionTTLConfigKey: "3600",
+		collInfo.Properties = []*commonpb.KeyValuePair{
+			{Key: common.CollectionTTLConfigKey, Value: "3600"},
 		}
 		meta.AddCollection(collInfo)
 		ret = meta.GetCollection(collInfo.ID)
 		require.NotNil(t, ret)
 		assert.Equal(t, collInfo.ID, ret.ID)
-		assert.Equal(t, "3600", ret.Properties[common.CollectionTTLConfigKey])
+		ttl, ok := common.GetStringValue(ret.Properties, common.CollectionTTLConfigKey)
+		assert.True(t, ok)
+		assert.Equal(t, "3600", ttl)
 		assert.Empty(t, ret.StartPositions)
 
 		// A re-add must replace the entry wholesale, not merge into it.
@@ -301,16 +301,160 @@ func TestMeta_Basic(t *testing.T) {
 		assert.Equal(t, int64(size0+size1), quotaInfo.CollectionBinlogSize[collID])
 		assert.Equal(t, int64(size0+size1), quotaInfo.TotalBinlogSize)
 	})
+}
 
-	t.Run("Test AddAllocation", func(t *testing.T) {
-		meta, _ := NewMemoryMeta(t)
-		err := meta.AddAllocation(1, &Allocation{
-			SegmentID:  1,
-			NumOfRows:  1,
-			ExpireTime: 0,
+func TestGetQuotaInfoCollectionMetrics(t *testing.T) {
+	const (
+		flushed = "Flushed"
+		growing = "Growing"
+	)
+	// Every healthy, non-importing segment counts towards the returned quota
+	// info, whether or not its collection is known.
+	expectedInfo := &metricsinfo.DataCoordQuotaMetrics{
+		TotalBinlogSize:      2140,
+		CollectionBinlogSize: map[int64]int64{1: 330, 2: 400, 3: 560, 4: 700, 5: 150},
+		PartitionsBinlogSize: map[int64]map[int64]int64{
+			1: {10: 130, 11: 200},
+			2: {20: 400},
+			3: {30: 560},
+			4: {40: 700},
+			5: {50: 150},
+		},
+		CollectionL0RowCount: map[int64]int64{1: 3, 3: 6, 4: 7},
+	}
+	cases := []struct {
+		mode string
+		// Expected series keyed by label values in declaration order.
+		storedBinlogSize map[string]float64
+		binlogFileCount  map[string]float64
+		storedRows       map[string]float64
+		l0DeleteEntries  map[string]float64
+		l0DeltalogFiles  map[string]float64
+	}{
+		{
+			mode: metrics.CollectionLevelMetricsModeFull,
+			storedBinlogSize: map[string]float64{
+				"db-a|1|" + flushed: 130,
+				"db-a|1|" + growing: 200,
+				"db-a|2|" + flushed: 400,
+				"db-b|3|" + growing: 500,
+				"db-b|3|" + flushed: 60,
+				"db-c|5|" + growing: 150,
+			},
+			binlogFileCount: map[string]float64{"1": 6, "2": 4, "3": 10, "5": 3},
+			storedRows: map[string]float64{
+				"db-a|1|coll-1|" + flushed: 10,
+				"db-a|1|coll-1|" + growing: 20,
+				"db-a|2|coll-2|" + flushed: 40,
+				"db-b|3|coll-3|" + growing: 50,
+				"db-b|3|coll-3|" + flushed: 0,
+				"db-c|5|coll-5|" + growing: 15,
+			},
+			l0DeleteEntries: map[string]float64{"db-a|1": 3, "db-b|3": 6},
+			l0DeltalogFiles: map[string]float64{"db-a|1": 2, "db-a|2": 0, "db-b|3": 4, "db-c|5": 0},
+		},
+		{
+			mode: metrics.CollectionLevelMetricsModeAggregate,
+			storedBinlogSize: map[string]float64{
+				"db-a|all|" + flushed: 530,
+				"db-a|all|" + growing: 200,
+				"db-b|all|" + growing: 500,
+				"db-b|all|" + flushed: 60,
+				"db-c|all|" + growing: 150,
+			},
+			binlogFileCount: map[string]float64{"all": 23},
+			storedRows: map[string]float64{
+				"db-a|all|all|" + flushed: 50,
+				"db-a|all|all|" + growing: 20,
+				"db-b|all|all|" + growing: 50,
+				"db-b|all|all|" + flushed: 0,
+				"db-c|all|all|" + growing: 15,
+			},
+			l0DeleteEntries: map[string]float64{"db-a|all": 3, "db-b|all": 6},
+			l0DeltalogFiles: map[string]float64{"db-a|all": 2, "db-b|all": 4},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.mode, func(t *testing.T) {
+			previousMode := metrics.CollectionLevelMetricsMode()
+			metrics.SetCollectionLevelMetricsMode(tc.mode)
+			t.Cleanup(func() {
+				metrics.SetCollectionLevelMetricsMode(previousMode)
+				metrics.DataCoordStoredBinlogSize.Reset()
+				metrics.DataCoordSegmentBinLogFileCount.Reset()
+				metrics.DataCoordNumStoredRows.Reset()
+				metrics.DataCoordL0DeleteEntriesNum.Reset()
+				// Prune the deltalog series this run published.
+				reportDeltalogMetrics(nil)
+				metrics.DataCoordL0DeltalogFileNum.Reset()
+			})
+
+			meta, err := NewMemoryMeta(t)
+			require.NoError(t, err)
+			for _, coll := range []struct {
+				id     int64
+				dbName string
+			}{{1, "db-a"}, {2, "db-a"}, {3, "db-b"}, {5, "db-c"}} {
+				meta.AddCollection(&CollectionInfo{
+					ID:           coll.id,
+					DatabaseName: coll.dbName,
+					Schema:       &schemapb.CollectionSchema{Name: fmt.Sprintf("coll-%d", coll.id)},
+				})
+			}
+			for _, seg := range []struct {
+				id, collectionID, partitionID int64
+				state                         commonpb.SegmentState
+				level                         datapb.SegmentLevel
+				rows, size, binlogs, deletes  int64
+				deltalogs                     int64
+				importing                     bool
+			}{
+				{id: 1, collectionID: 1, partitionID: 10, state: commonpb.SegmentState_Flushed, level: datapb.SegmentLevel_L1, rows: 10, size: 100, binlogs: 1},
+				{id: 2, collectionID: 1, partitionID: 11, state: commonpb.SegmentState_Growing, level: datapb.SegmentLevel_L1, rows: 20, size: 200, binlogs: 2},
+				{id: 3, collectionID: 1, partitionID: 10, state: commonpb.SegmentState_Flushed, level: datapb.SegmentLevel_L0, size: 30, binlogs: 1, deletes: 3, deltalogs: 2},
+				{id: 4, collectionID: 2, partitionID: 20, state: commonpb.SegmentState_Flushed, level: datapb.SegmentLevel_L1, rows: 40, size: 400, binlogs: 4},
+				{id: 5, collectionID: 3, partitionID: 30, state: commonpb.SegmentState_Growing, level: datapb.SegmentLevel_L1, rows: 50, size: 500, binlogs: 5},
+				{id: 6, collectionID: 3, partitionID: 30, state: commonpb.SegmentState_Flushed, level: datapb.SegmentLevel_L0, size: 60, binlogs: 1, deletes: 6, deltalogs: 4},
+				// db-c has no L0 segment, so it has no L0 delete entry series.
+				{id: 10, collectionID: 5, partitionID: 50, state: commonpb.SegmentState_Growing, level: datapb.SegmentLevel_L1, rows: 15, size: 150, binlogs: 3},
+				// Collection 4 is not in meta, so no collection or database series counts it.
+				{id: 7, collectionID: 4, partitionID: 40, state: commonpb.SegmentState_Flushed, level: datapb.SegmentLevel_L0, rows: 70, size: 700, binlogs: 7, deletes: 7, deltalogs: 5},
+				// Dropped and importing segments count nowhere.
+				{id: 8, collectionID: 1, partitionID: 10, state: commonpb.SegmentState_Dropped, level: datapb.SegmentLevel_L1, rows: 80, size: 800, binlogs: 8},
+				{id: 9, collectionID: 2, partitionID: 20, state: commonpb.SegmentState_Flushed, level: datapb.SegmentLevel_L1, rows: 90, size: 900, binlogs: 9, importing: true},
+			} {
+				segment := BuildSegment(seg.collectionID, seg.partitionID, seg.id, "channel")
+				segment.State = seg.state
+				segment.Level = seg.level
+				segment.NumOfRows = seg.rows
+				segment.IsImporting = seg.importing
+				segment.Stats = &datapb.Statistics{
+					InsertBinlogSize:  seg.size,
+					InsertBinlogCount: seg.binlogs,
+					DeleteNumRows:     seg.deletes,
+					DeltaBinlogCount:  seg.deltalogs,
+				}
+				require.NoError(t, meta.AddSegment(context.Background(), segment))
+			}
+			// Series of a dropped collection left by an earlier refresh.
+			metrics.DataCoordStoredBinlogSize.WithLabelValues("db-x", "99", flushed).Set(1)
+			metrics.DataCoordSegmentBinLogFileCount.WithLabelValues("99").Set(1)
+			metrics.DataCoordNumStoredRows.WithLabelValues("db-x", "99", "coll-99", flushed).Set(1)
+			metrics.DataCoordL0DeleteEntriesNum.WithLabelValues("db-x", "99").Set(1)
+
+			assert.Equal(t, expectedInfo, meta.GetQuotaInfo())
+			assert.Equal(t, tc.storedBinlogSize, testutils.GaugeSeries(t, metrics.DataCoordStoredBinlogSize,
+				"db_name", "collection_id", "segment_state"))
+			assert.Equal(t, tc.binlogFileCount, testutils.GaugeSeries(t, metrics.DataCoordSegmentBinLogFileCount,
+				"collection_id"))
+			assert.Equal(t, tc.storedRows, testutils.GaugeSeries(t, metrics.DataCoordNumStoredRows,
+				"db_name", "collection_id", "collection_name", "segment_state"))
+			assert.Equal(t, tc.l0DeleteEntries, testutils.GaugeSeries(t, metrics.DataCoordL0DeleteEntriesNum,
+				"db_name", "collection_id"))
+			assert.Equal(t, tc.l0DeltalogFiles, testutils.GaugeSeries(t, metrics.DataCoordL0DeltalogFileNum,
+				"db_name", "collection_id"))
 		})
-		assert.Error(t, err)
-	})
+	}
 }
 
 func TestGetUnFlushedSegments(t *testing.T) {
@@ -364,10 +508,10 @@ func TestAlterSegmentsWithRecovery(t *testing.T) {
 	require.NoError(t, err)
 
 	segmentPath := fmt.Sprintf("%s/%s/%d/%d/%d", rootPath, datacoord.SegmentPrefix, collectionID, partitionID, segmentID)
-	binlogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, datacoord.SegmentBinlogPathPrefix, collectionID, partitionID, segmentID, fieldID)
-	statslogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, datacoord.SegmentStatslogPathPrefix, collectionID, partitionID, segmentID, fieldID)
-	deltalogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, datacoord.SegmentDeltalogPathPrefix, collectionID, partitionID, segmentID, fieldID)
-	bm25StatslogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, datacoord.SegmentBM25logPathPrefix, collectionID, partitionID, segmentID, fieldID)
+	binlogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.InsertBinlogType.Root, collectionID, partitionID, segmentID, fieldID)
+	statslogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.StatsBinlogType.Root, collectionID, partitionID, segmentID, fieldID)
+	deltalogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.DeltaBinlogType.Root, collectionID, partitionID, segmentID, fieldID)
+	bm25StatslogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.BM25BinlogType.Root, collectionID, partitionID, segmentID, fieldID)
 
 	checkVersion := func(sVersion int64, bVersion int64, stVersion int64, dVersion int64, bm25Version int64) {
 		kv, err := etcdCli.Get(context.TODO(), segmentPath)
@@ -1196,14 +1340,13 @@ func TestUpdateSegmentsInfo(t *testing.T) {
 
 	t.Run("test save etcd failed", func(t *testing.T) {
 		metakv := mockkv.NewMetaKv(t)
-		metakv.EXPECT().Save(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("mocked fail")).Maybe()
-		metakv.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(errors.New("mocked fail")).Maybe()
+		metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
+		metakv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("mocked fail")).Maybe()
 		metakv.EXPECT().WalkWithPrefix(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 		metakv.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).Return(nil, nil, nil).Maybe()
 		metakv.EXPECT().Has(mock.Anything, mock.Anything).Return(false, nil).Maybe()
-		catalog := datacoord.NewCatalog(metakv, "", "")
+		catalog := datacoord.NewCatalog(metakv, "")
 		broker := broker.NewMockBroker(t)
-		broker.EXPECT().ShowCollectionIDs(mock.Anything).Return(nil, nil)
 		meta, err := NewMeta(context.TODO(), catalog, nil, metacache.NewMetaStore(catalog), broker, NoDomainMetas)
 		assert.NoError(t, err)
 
@@ -2047,19 +2190,19 @@ func TestUpdateChannelCheckpoint_DifferentChannelsPersistConcurrently(t *testing
 		channel2 = "channel-2"
 	)
 
-	catalog := mocks2.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
+	catalog := mocks2.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	channel1Entered := make(chan struct{})
 	releaseChannel1 := make(chan struct{})
 	channel2Entered := make(chan struct{})
-	catalog.EXPECT().SaveChannelCheckpoint(mock.Anything, channel1, mock.Anything).
-		RunAndReturn(func(context.Context, string, *msgpb.MsgPosition) error {
+	catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.ChannelCheckpointType)).
+		RunAndReturn(func(context.Context, ...metastore.UpdateAction) error {
 			close(channel1Entered)
 			<-releaseChannel1
 			return nil
 		}).Once()
-	catalog.EXPECT().SaveChannelCheckpoint(mock.Anything, channel2, mock.Anything).
-		RunAndReturn(func(context.Context, string, *msgpb.MsgPosition) error {
+	catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.ChannelCheckpointType)).
+		RunAndReturn(func(context.Context, ...metastore.UpdateAction) error {
 			close(channel2Entered)
 			return nil
 		}).Once()
@@ -2130,19 +2273,19 @@ func TestUpdateChannelCheckpoint_DifferentChannelsPersistConcurrently(t *testing
 func TestUpdateChannelCheckpoints_SerializesWithSingleUpdateOnSameChannel(t *testing.T) {
 	const channel = "channel-1"
 
-	catalog := mocks2.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
+	catalog := mocks2.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	batchEntered := make(chan struct{})
 	releaseBatch := make(chan struct{})
 	singleEntered := make(chan struct{})
-	catalog.EXPECT().SaveChannelCheckpoints(mock.Anything, mock.Anything).
-		RunAndReturn(func(context.Context, []*msgpb.MsgPosition) error {
+	catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.ChannelCheckpointType)).
+		RunAndReturn(func(context.Context, ...metastore.UpdateAction) error {
 			close(batchEntered)
 			<-releaseBatch
 			return nil
 		}).Once()
-	catalog.EXPECT().SaveChannelCheckpoint(mock.Anything, channel, mock.Anything).
-		RunAndReturn(func(context.Context, string, *msgpb.MsgPosition) error {
+	catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.ChannelCheckpointType)).
+		RunAndReturn(func(context.Context, ...metastore.UpdateAction) error {
 			close(singleEntered)
 			return nil
 		}).Once()
@@ -2172,7 +2315,7 @@ func TestUpdateChannelCheckpoints_SerializesWithSingleUpdateOnSameChannel(t *tes
 		case <-batchDone:
 		case <-time.After(3 * time.Second):
 		}
-		t.Fatal("batch update did not enter SaveChannelCheckpoints")
+		t.Fatal("batch update did not enter the catalog Update")
 	}
 
 	singleStarted := make(chan struct{})
@@ -2368,106 +2511,30 @@ func TestChannelCP(t *testing.T) {
 }
 
 func Test_meta_GcConfirm(t *testing.T) {
-	m := &Meta{}
-	catalog := mocks2.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
-	m.Catalog = catalog
-	m.MetaStore = metacache.NewMetaStore(catalog)
-
-	catalog.On("GcConfirm",
-		mock.Anything,
-		mock.AnythingOfType("int64"),
-		mock.AnythingOfType("int64")).
-		Return(false)
-
-	assert.False(t, m.GcConfirm(context.TODO(), 100, 10000))
-}
-
-func Test_meta_ReloadCollectionsFromRootcoords(t *testing.T) {
-	ms := metacache.NewMetaStore(nil)
-	t.Run("fail to list database", func(t *testing.T) {
-		m := &Meta{
-			MetaStore: ms,
-		}
-		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().ListDatabases(mock.Anything).Return(nil, errors.New("list database failed, mocked"))
-		err := m.ReloadCollectionsFromRootcoord(context.TODO(), mockBroker)
-		assert.Error(t, err)
-	})
-
-	t.Run("fail to show collections", func(t *testing.T) {
-		m := &Meta{
-			MetaStore: ms,
-		}
-		mockBroker := broker.NewMockBroker(t)
-
-		mockBroker.EXPECT().ListDatabases(mock.Anything).Return(&milvuspb.ListDatabasesResponse{
-			DbNames: []string{"db1"},
-		}, nil)
-		mockBroker.EXPECT().ShowCollections(mock.Anything, mock.Anything).Return(nil, errors.New("show collections failed, mocked"))
-		err := m.ReloadCollectionsFromRootcoord(context.TODO(), mockBroker)
-		assert.Error(t, err)
-	})
-
-	t.Run("fail to describe collection", func(t *testing.T) {
-		m := &Meta{
-			MetaStore: ms,
-		}
-		mockBroker := broker.NewMockBroker(t)
-
-		mockBroker.EXPECT().ListDatabases(mock.Anything).Return(&milvuspb.ListDatabasesResponse{
-			DbNames: []string{"db1"},
-		}, nil)
-		mockBroker.EXPECT().ShowCollections(mock.Anything, mock.Anything).Return(&milvuspb.ShowCollectionsResponse{
-			CollectionNames: []string{"coll1"},
-			CollectionIds:   []int64{1000},
-		}, nil)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).Return(nil, errors.New("describe collection failed, mocked"))
-		err := m.ReloadCollectionsFromRootcoord(context.TODO(), mockBroker)
-		assert.Error(t, err)
-	})
-
-	t.Run("fail to show partitions", func(t *testing.T) {
-		m := &Meta{
-			MetaStore: ms,
-		}
-		mockBroker := broker.NewMockBroker(t)
-
-		mockBroker.EXPECT().ListDatabases(mock.Anything).Return(&milvuspb.ListDatabasesResponse{
-			DbNames: []string{"db1"},
-		}, nil)
-		mockBroker.EXPECT().ShowCollections(mock.Anything, mock.Anything).Return(&milvuspb.ShowCollectionsResponse{
-			CollectionNames: []string{"coll1"},
-			CollectionIds:   []int64{1000},
-		}, nil)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{}, nil)
-		mockBroker.EXPECT().ShowPartitionsInternal(mock.Anything, mock.Anything).Return(nil, errors.New("show partitions failed, mocked"))
-		err := m.ReloadCollectionsFromRootcoord(context.TODO(), mockBroker)
-		assert.Error(t, err)
-	})
-
-	t.Run("success", func(t *testing.T) {
-		m := &Meta{
-			MetaStore: ms,
-		}
-		mockBroker := broker.NewMockBroker(t)
-
-		mockBroker.EXPECT().ListDatabases(mock.Anything).Return(&milvuspb.ListDatabasesResponse{
-			DbNames: []string{"db1"},
-		}, nil)
-		mockBroker.EXPECT().ShowCollections(mock.Anything, mock.Anything).Return(&milvuspb.ShowCollectionsResponse{
-			CollectionNames: []string{"coll1"},
-			CollectionIds:   []int64{1000},
-		}, nil)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
-			CollectionID: 1000,
-		}, nil)
-		mockBroker.EXPECT().ShowPartitionsInternal(mock.Anything, mock.Anything).Return([]int64{2000}, nil)
-		err := m.ReloadCollectionsFromRootcoord(context.TODO(), mockBroker)
-		assert.NoError(t, err)
-		c := m.GetCollection(UniqueID(1000))
-		assert.NotNil(t, c)
-	})
+	// GC is confirmed once the store holds no segment of the collection or
+	// partition, whatever its state; the catalog is not read.
+	for _, tc := range []struct {
+		name      string
+		segment   *datapb.SegmentInfo
+		partition int64
+		confirmed bool
+	}{
+		{"no segment", nil, 10000, true},
+		{"segment in the partition", &datapb.SegmentInfo{ID: 1, CollectionID: 100, PartitionID: 10000}, 10000, false},
+		{"dropped segment in the partition", &datapb.SegmentInfo{ID: 1, CollectionID: 100, PartitionID: 10000, State: commonpb.SegmentState_Dropped}, 10000, false},
+		{"segment in another partition", &datapb.SegmentInfo{ID: 1, CollectionID: 100, PartitionID: 10001}, 10000, true},
+		{"segment in the collection", &datapb.SegmentInfo{ID: 1, CollectionID: 100, PartitionID: 10001}, common.AllPartitionsID, false},
+		{"segment in another collection", &datapb.SegmentInfo{ID: 1, CollectionID: 101, PartitionID: 10000}, common.AllPartitionsID, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			catalog := mocks2.NewGenericCatalog(t)
+			m := &Meta{Catalog: catalog, MetaStore: metacache.NewMetaStore(catalog)}
+			if tc.segment != nil {
+				m.MetaStore.PutSegment(tc.segment)
+			}
+			assert.Equal(t, tc.confirmed, m.GcConfirm(context.TODO(), 100, tc.partition))
+		})
+	}
 }
 
 func TestMeta_GetSegmentsJSON(t *testing.T) {
@@ -2599,6 +2666,8 @@ func Test_meta_DropSegmentsOfPartition(t *testing.T) {
 }
 
 func TestCompactionCompletionRecordsSegmentCreateTsFromTaskCreateTs(t *testing.T) {
+	previous := Params.DataCoordCfg.SegmentChangeEnabled.SwapTempValue("false")
+	t.Cleanup(func() { Params.DataCoordCfg.SegmentChangeEnabled.SwapTempValue(previous) })
 	ctx := context.Background()
 	startTime := time.Date(2026, time.May, 20, 12, 0, 0, 0, time.UTC).Unix()
 	expectedCreateTS := tsoutil.ComposeTSByTimeWithLogical(time.Unix(startTime, 0), 7)
@@ -2749,10 +2818,14 @@ func TestCompactionCompletionRecordsSegmentCreateTsFromTaskCreateTs(t *testing.T
 }
 
 func TestCompleteCompactionMutationPublishesOnlyFinalDataViewSegments(t *testing.T) {
+	previous := Params.DataCoordCfg.SegmentChangeEnabled.SwapTempValue("false")
+	t.Cleanup(func() { Params.DataCoordCfg.SegmentChangeEnabled.SwapTempValue(previous) })
 	ctx := context.Background()
 	newMetaWithDataView := func(t *testing.T) (*Meta, dataviewpkg.Manager) {
-		catalog := datacoord.NewCatalog(NewMetaMemoryKV(), "", "")
-		segments := NewSegmentsInfo(metacache.NewMetaStore(nil))
+		catalog := datacoord.NewCatalog(NewMetaMemoryKV(), "")
+		metaStore := metacache.NewMetaStore(nil)
+		metaStore.PutCollection(&CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{Version: 1}})
+		segments := NewSegmentsInfo(metaStore)
 		for _, segmentID := range []int64{1, 2} {
 			segments.SetSegment(segmentID, NewSegmentInfo(&datapb.SegmentInfo{
 				ID:            segmentID,
@@ -2770,18 +2843,19 @@ func TestCompleteCompactionMutationPublishesOnlyFinalDataViewSegments(t *testing
 		}
 		manager := dataviewpkg.NewManager(catalog, nil)
 		_, err := manager.OnCreateCollection(ctx, dataviewpkg.CreateCollectionDataViewEvent{
-			CollectionID: 100,
-			VChannels:    []string{"ch-1"},
+			CollectionID:  100,
+			SchemaVersion: 1,
+			VChannels:     []string{"ch-1"},
 		})
 		require.NoError(t, err)
-		_, err = manager.RecomputeNow(ctx, 100, func(_ context.Context, _ int64) ([]dataviewpkg.LoadableSegment, error) {
+		_, err = manager.RecomputeNow(ctx, 100, func(_ context.Context, _ int64, _ *viewpb.DataViewOfCollection) ([]dataviewpkg.LoadableSegment, error) {
 			return []dataviewpkg.LoadableSegment{
 				{SegmentID: 1, VChannel: "ch-1", PartitionID: 10},
 				{SegmentID: 2, VChannel: "ch-1", PartitionID: 10},
 			}, nil
 		})
 		require.NoError(t, err)
-		return &Meta{Ctx: ctx, Catalog: catalog, Segments: segments, DataViewManager: manager}, manager
+		return &Meta{Ctx: ctx, Catalog: catalog, MetaStore: metaStore, Segments: segments, DataViewManager: manager}, manager
 	}
 	dataViewSegmentIDs := func(t *testing.T, manager dataviewpkg.Manager) []int64 {
 		ref, err := manager.Latest(ctx, 100)
@@ -2797,15 +2871,12 @@ func TestCompleteCompactionMutationPublishesOnlyFinalDataViewSegments(t *testing
 	// reconcile drives the same loadable projection the async recompute queue
 	// worker would run after the SegmentMeta mutation commits.
 	reconcile := func(t *testing.T, meta *Meta, manager dataviewpkg.Manager) {
-		segments, err := meta.LoadableProjection(ctx, 100)
-		require.NoError(t, err)
-		_, err = manager.RecomputeNow(ctx, 100, func(_ context.Context, _ int64) ([]dataviewpkg.LoadableSegment, error) {
-			return segments, nil
-		})
+		_, err := manager.RecomputeNow(ctx, 100, meta.LoadableProjection)
 		require.NoError(t, err)
 	}
 	result := &datapb.CompactionPlanResult{Segments: []*datapb.CompactionSegment{{
 		SegmentID: 3,
+		IsSorted:  true,
 		NumOfRows: 100,
 		InsertLogs: []*datapb.FieldBinlog{{
 			FieldID: 100,
@@ -2898,8 +2969,8 @@ func TestCompleteCompactionMutationPublishesOnlyFinalDataViewSegments(t *testing
 		}
 		result := &datapb.CompactionPlanResult{Segments: []*datapb.CompactionSegment{{
 			SegmentID: 3,
-			NumOfRows: 100,
 			IsSorted:  true,
+			NumOfRows: 100,
 			InsertLogs: []*datapb.FieldBinlog{{
 				FieldID: 100,
 				Binlogs: []*datapb.Binlog{{LogID: 3}},
@@ -2928,9 +2999,13 @@ func TestCompleteCompactionMutationPublishesOnlyFinalDataViewSegments(t *testing
 }
 
 func TestCompleteCompactionMutationKeepsDataViewOrder(t *testing.T) {
+	previous := Params.DataCoordCfg.SegmentChangeEnabled.SwapTempValue("false")
+	t.Cleanup(func() { Params.DataCoordCfg.SegmentChangeEnabled.SwapTempValue(previous) })
 	ctx := context.Background()
-	catalog := datacoord.NewCatalog(NewMetaMemoryKV(), "", "")
-	segments := NewSegmentsInfo(metacache.NewMetaStore(nil))
+	catalog := datacoord.NewCatalog(NewMetaMemoryKV(), "")
+	metaStore := metacache.NewMetaStore(nil)
+	metaStore.PutCollection(&CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{Version: 1}})
+	segments := NewSegmentsInfo(metaStore)
 	segments.SetSegment(1, NewSegmentInfo(&datapb.SegmentInfo{
 		ID:            1,
 		CollectionID:  100,
@@ -2945,13 +3020,13 @@ func TestCompleteCompactionMutationKeepsDataViewOrder(t *testing.T) {
 		}},
 	}))
 	manager := dataviewpkg.NewManager(catalog, nil)
-	_, err := manager.OnCreateCollection(ctx, dataviewpkg.CreateCollectionDataViewEvent{CollectionID: 100, VChannels: []string{"ch-1"}})
+	_, err := manager.OnCreateCollection(ctx, dataviewpkg.CreateCollectionDataViewEvent{CollectionID: 100, SchemaVersion: 1, VChannels: []string{"ch-1"}})
 	require.NoError(t, err)
-	_, err = manager.RecomputeNow(ctx, 100, func(_ context.Context, _ int64) ([]dataviewpkg.LoadableSegment, error) {
+	_, err = manager.RecomputeNow(ctx, 100, func(_ context.Context, _ int64, _ *viewpb.DataViewOfCollection) ([]dataviewpkg.LoadableSegment, error) {
 		return []dataviewpkg.LoadableSegment{{SegmentID: 1, VChannel: "ch-1", PartitionID: 10}}, nil
 	})
 	require.NoError(t, err)
-	meta := &Meta{Ctx: ctx, Catalog: catalog, Segments: segments, DataViewManager: manager}
+	meta := &Meta{Ctx: ctx, Catalog: catalog, MetaStore: metaStore, Segments: segments, DataViewManager: manager}
 	compact := func(from, to int64) error {
 		_, err := meta.CompleteCompactionMutation(ctx, &datapb.CompactionTask{
 			CollectionID:  100,
@@ -2962,6 +3037,7 @@ func TestCompleteCompactionMutationKeepsDataViewOrder(t *testing.T) {
 			Schema:        &schemapb.CollectionSchema{Version: 1},
 		}, &datapb.CompactionPlanResult{Segments: []*datapb.CompactionSegment{{
 			SegmentID: to,
+			IsSorted:  true,
 			NumOfRows: 100,
 			InsertLogs: []*datapb.FieldBinlog{{
 				FieldID: 100,
@@ -2977,11 +3053,7 @@ func TestCompleteCompactionMutationKeepsDataViewOrder(t *testing.T) {
 	require.NoError(t, compact(1, 2))
 	require.NoError(t, compact(2, 3))
 
-	segmentsProjection, err := meta.LoadableProjection(ctx, 100)
-	require.NoError(t, err)
-	_, err = manager.RecomputeNow(ctx, 100, func(_ context.Context, _ int64) ([]dataviewpkg.LoadableSegment, error) {
-		return segmentsProjection, nil
-	})
+	_, err = manager.RecomputeNow(ctx, 100, meta.LoadableProjection)
 	require.NoError(t, err)
 
 	ref, err := manager.Latest(ctx, 100)

@@ -13,8 +13,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/coordinator/snmanager"
-	"github.com/milvus-io/milvus/internal/distributed/streaming"
-	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_balancer"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
@@ -24,24 +22,24 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/pkg/v3/mocks/proto/mock_streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 func TestAssignmentService(t *testing.T) {
-	resource.InitForTest()
+	useTestClusterPrefix(t)
 
-	mw := mock_streaming.NewMockWALAccesser(t)
-	streaming.SetWALForTest(mw)
+	resource.InitForTest()
 
 	broadcast.ResetBroadcaster()
 	// Set up the balancer
 	snmanager.ResetStreamingNodeManager()
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -198,6 +196,7 @@ func TestAssignmentService(t *testing.T) {
 }
 
 func TestForcePromoteValidation(t *testing.T) {
+	useTestClusterPrefix(t)
 	t.Run("valid_single_cluster_no_topology", func(t *testing.T) {
 		cfg := &commonpb.ReplicateConfiguration{
 			Clusters: []*commonpb.MilvusCluster{
@@ -250,16 +249,12 @@ func TestForcePromoteValidation(t *testing.T) {
 }
 
 func TestForcePromoteOnPrimaryCluster(t *testing.T) {
+	useTestClusterPrefix(t)
 	resource.InitForTest()
-
-	mw := mock_streaming.NewMockWALAccesser(t)
-	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
-	streaming.SetWALForTest(mw)
 
 	broadcast.ResetBroadcaster()
 	snmanager.ResetStreamingNodeManager()
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -293,16 +288,15 @@ func TestForcePromoteOnPrimaryCluster(t *testing.T) {
 }
 
 func TestForcePromoteSuccess(t *testing.T) {
+	useTestClusterPrefix(t)
+
 	resource.InitForTest()
 
-	mw := mock_streaming.NewMockWALAccesser(t)
-	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
-	streaming.SetWALForTest(mw)
+	defer mockey.Mock(cchannel.Get).Return("by-dev-1_vcchan", nil).Build().UnPatch()
 
 	broadcast.ResetBroadcaster()
 	snmanager.ResetStreamingNodeManager()
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -371,16 +365,12 @@ func TestForcePromoteSuccess(t *testing.T) {
 }
 
 func TestForcePromoteIdempotent(t *testing.T) {
+	useTestClusterPrefix(t)
 	resource.InitForTest()
-
-	mw := mock_streaming.NewMockWALAccesser(t)
-	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
-	streaming.SetWALForTest(mw)
 
 	broadcast.ResetBroadcaster()
 	snmanager.ResetStreamingNodeManager()
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -436,6 +426,7 @@ func TestForcePromoteIdempotent(t *testing.T) {
 }
 
 func TestAlterReplicateConfigCallbackForcePromote(t *testing.T) {
+	useTestClusterPrefix(t)
 	resource.InitForTest()
 
 	broadcast.ResetBroadcaster()
@@ -443,7 +434,6 @@ func TestAlterReplicateConfigCallbackForcePromote(t *testing.T) {
 
 	// Set up balancer
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -455,10 +445,6 @@ func TestAlterReplicateConfigCallbackForcePromote(t *testing.T) {
 	mb := mock_broadcaster.NewMockBroadcaster(t)
 	mb.EXPECT().Close().Return().Maybe()
 	broadcast.Register(mb)
-
-	mw := mock_streaming.NewMockWALAccesser(t)
-	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
-	streaming.SetWALForTest(mw)
 
 	as := NewAssignmentService()
 	_ = as
@@ -492,6 +478,7 @@ func TestAlterReplicateConfigCallbackForcePromote(t *testing.T) {
 }
 
 func TestAlterReplicateConfigCallbackIgnore(t *testing.T) {
+	useTestClusterPrefix(t)
 	// Test callback with ignore flag set - should skip all processing
 	resource.InitForTest()
 
@@ -500,7 +487,6 @@ func TestAlterReplicateConfigCallbackIgnore(t *testing.T) {
 
 	// Set up balancer - should NOT be called
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -512,10 +498,6 @@ func TestAlterReplicateConfigCallbackIgnore(t *testing.T) {
 	mb := mock_broadcaster.NewMockBroadcaster(t)
 	mb.EXPECT().Close().Return().Maybe()
 	broadcast.Register(mb)
-
-	mw := mock_streaming.NewMockWALAccesser(t)
-	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
-	streaming.SetWALForTest(mw)
 
 	as := NewAssignmentService()
 	_ = as
@@ -540,16 +522,12 @@ func TestAlterReplicateConfigCallbackIgnore(t *testing.T) {
 }
 
 func TestForcePromoteBroadcastOtherError(t *testing.T) {
+	useTestClusterPrefix(t)
 	resource.InitForTest()
-
-	mw := mock_streaming.NewMockWALAccesser(t)
-	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
-	streaming.SetWALForTest(mw)
 
 	broadcast.ResetBroadcaster()
 	snmanager.ResetStreamingNodeManager()
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -582,16 +560,14 @@ func TestForcePromoteBroadcastOtherError(t *testing.T) {
 }
 
 func TestForcePromoteBroadcastAppendError(t *testing.T) {
+	useTestClusterPrefix(t)
 	resource.InitForTest()
 
-	mw := mock_streaming.NewMockWALAccesser(t)
-	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
-	streaming.SetWALForTest(mw)
+	defer mockey.Mock(cchannel.Get).Return("by-dev-1_vcchan", nil).Build().UnPatch()
 
 	broadcast.ResetBroadcaster()
 	snmanager.ResetStreamingNodeManager()
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -642,6 +618,7 @@ func TestForcePromoteBroadcastAppendError(t *testing.T) {
 }
 
 func TestAlterReplicateConfigCallbackErrors(t *testing.T) {
+	useTestClusterPrefix(t)
 	resource.InitForTest()
 
 	t.Run("update_config_error", func(t *testing.T) {
@@ -649,7 +626,6 @@ func TestAlterReplicateConfigCallbackErrors(t *testing.T) {
 		snmanager.ResetStreamingNodeManager()
 
 		b := mock_balancer.NewMockBalancer(t)
-		b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 		b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
 			<-ctx.Done()
 			return ctx.Err()
@@ -661,10 +637,6 @@ func TestAlterReplicateConfigCallbackErrors(t *testing.T) {
 		mb := mock_broadcaster.NewMockBroadcaster(t)
 		mb.EXPECT().Close().Return().Maybe()
 		broadcast.Register(mb)
-
-		mw := mock_streaming.NewMockWALAccesser(t)
-		mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
-		streaming.SetWALForTest(mw)
 
 		as := NewAssignmentService()
 		_ = as
@@ -688,11 +660,8 @@ func TestAlterReplicateConfigCallbackErrors(t *testing.T) {
 }
 
 func TestUpdateReplicateConfigNonPrimaryBroadcastError(t *testing.T) {
+	useTestClusterPrefix(t)
 	resource.InitForTest()
-
-	mw := mock_streaming.NewMockWALAccesser(t)
-	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
-	streaming.SetWALForTest(mw)
 
 	broadcast.ResetBroadcaster()
 	snmanager.ResetStreamingNodeManager()
@@ -705,7 +674,6 @@ func TestUpdateReplicateConfigNonPrimaryBroadcastError(t *testing.T) {
 	defer mockGetClusterChannels.UnPatch()
 
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -744,11 +712,8 @@ func TestUpdateReplicateConfigNonPrimaryBroadcastError(t *testing.T) {
 }
 
 func TestUpdateReplicateConfigBroadcastError(t *testing.T) {
+	useTestClusterPrefix(t)
 	resource.InitForTest()
-
-	mw := mock_streaming.NewMockWALAccesser(t)
-	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
-	streaming.SetWALForTest(mw)
 
 	broadcast.ResetBroadcaster()
 	snmanager.ResetStreamingNodeManager()
@@ -761,7 +726,6 @@ func TestUpdateReplicateConfigBroadcastError(t *testing.T) {
 	defer mockGetClusterChannels.UnPatch()
 
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -804,13 +768,10 @@ func TestUpdateReplicateConfigBroadcastError(t *testing.T) {
 }
 
 func TestUpdateReplicateConfigSecondValidateSameConfig(t *testing.T) {
+	useTestClusterPrefix(t)
 	// Tests the path where the second validateReplicateConfiguration returns errReplicateConfigurationSame
 	// (config became same between first check and getting the lock)
 	resource.InitForTest()
-
-	mw := mock_streaming.NewMockWALAccesser(t)
-	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
-	streaming.SetWALForTest(mw)
 
 	broadcast.ResetBroadcaster()
 	snmanager.ResetStreamingNodeManager()
@@ -838,7 +799,6 @@ func TestUpdateReplicateConfigSecondValidateSameConfig(t *testing.T) {
 	}
 
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -886,14 +846,11 @@ func TestUpdateReplicateConfigSecondValidateSameConfig(t *testing.T) {
 }
 
 func TestAssignmentDiscoverBalanceError(t *testing.T) {
+	useTestClusterPrefix(t)
 	resource.InitForTest()
 
 	broadcast.ResetBroadcaster()
 	snmanager.ResetStreamingNodeManager() // Reset so GetWithContext fails with canceled context
-
-	mw := mock_streaming.NewMockWALAccesser(t)
-	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
-	streaming.SetWALForTest(mw)
 
 	mb := mock_broadcaster.NewMockBroadcaster(t)
 	mb.EXPECT().Close().Return().Maybe()
@@ -912,14 +869,11 @@ func TestAssignmentDiscoverBalanceError(t *testing.T) {
 }
 
 func TestUpdateWALBalancePolicyError(t *testing.T) {
+	useTestClusterPrefix(t)
 	resource.InitForTest()
 
 	broadcast.ResetBroadcaster()
 	snmanager.ResetStreamingNodeManager() // Reset so GetWithContext fails with canceled context
-
-	mw := mock_streaming.NewMockWALAccesser(t)
-	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
-	streaming.SetWALForTest(mw)
 
 	mb := mock_broadcaster.NewMockBroadcaster(t)
 	mb.EXPECT().Close().Return().Maybe()
@@ -935,15 +889,12 @@ func TestUpdateWALBalancePolicyError(t *testing.T) {
 }
 
 func TestWaitUntilPrimaryChangeBalanceError(t *testing.T) {
+	useTestClusterPrefix(t)
 	// Covers waitUntilPrimaryChangeOrConfigurationSame balance.GetWithContext error (line 123-125)
 	resource.InitForTest()
 
 	broadcast.ResetBroadcaster()
 	snmanager.ResetStreamingNodeManager() // Reset so GetWithContext fails
-
-	mw := mock_streaming.NewMockWALAccesser(t)
-	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
-	streaming.SetWALForTest(mw)
 
 	mb := mock_broadcaster.NewMockBroadcaster(t)
 	mb.EXPECT().Close().Return().Maybe()
@@ -963,15 +914,12 @@ func TestWaitUntilPrimaryChangeBalanceError(t *testing.T) {
 }
 
 func TestHandleForcePromoteBalanceError(t *testing.T) {
+	useTestClusterPrefix(t)
 	// Covers handleForcePromote balance.GetWithContext error
 	resource.InitForTest()
 
 	broadcast.ResetBroadcaster()
 	snmanager.ResetStreamingNodeManager() // Reset so GetWithContext fails
-
-	mw := mock_streaming.NewMockWALAccesser(t)
-	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
-	streaming.SetWALForTest(mw)
 
 	mb := mock_broadcaster.NewMockBroadcaster(t)
 	mb.EXPECT().Close().Return().Maybe()
@@ -990,18 +938,14 @@ func TestHandleForcePromoteBalanceError(t *testing.T) {
 }
 
 func TestHandleForcePromoteGetAssignmentError(t *testing.T) {
+	useTestClusterPrefix(t)
 	// Covers handleForcePromote GetLatestChannelAssignment error
 	resource.InitForTest()
 
 	broadcast.ResetBroadcaster()
 	snmanager.ResetStreamingNodeManager()
 
-	mw := mock_streaming.NewMockWALAccesser(t)
-	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
-	streaming.SetWALForTest(mw)
-
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -1035,6 +979,7 @@ func TestHandleForcePromoteGetAssignmentError(t *testing.T) {
 }
 
 func TestHandleForcePromoteSameConfigAfterBroadcasterCheck(t *testing.T) {
+	useTestClusterPrefix(t)
 	// Covers handleForcePromote double-check same config - auto-constructed config matches existing
 	resource.InitForTest()
 
@@ -1056,12 +1001,7 @@ func TestHandleForcePromoteSameConfigAfterBroadcasterCheck(t *testing.T) {
 		},
 	}
 
-	mw := mock_streaming.NewMockWALAccesser(t)
-	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
-	streaming.SetWALForTest(mw)
-
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -1103,6 +1043,7 @@ func TestHandleForcePromoteSameConfigAfterBroadcasterCheck(t *testing.T) {
 }
 
 func TestHandleForcePromoteValidatorError(t *testing.T) {
+	useTestClusterPrefix(t)
 	// Covers handleForcePromote validator.Validate() error
 	// The validator may fail if pchannels in cluster view don't match cluster config
 	resource.InitForTest()
@@ -1110,12 +1051,7 @@ func TestHandleForcePromoteValidatorError(t *testing.T) {
 	broadcast.ResetBroadcaster()
 	snmanager.ResetStreamingNodeManager()
 
-	mw := mock_streaming.NewMockWALAccesser(t)
-	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
-	streaming.SetWALForTest(mw)
-
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -1165,18 +1101,14 @@ func TestHandleForcePromoteValidatorError(t *testing.T) {
 }
 
 func TestHandleForcePromoteNoCurrentConfig(t *testing.T) {
+	useTestClusterPrefix(t)
 	// Covers handleForcePromote when current config is nil
 	resource.InitForTest()
 
 	broadcast.ResetBroadcaster()
 	snmanager.ResetStreamingNodeManager()
 
-	mw := mock_streaming.NewMockWALAccesser(t)
-	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
-	streaming.SetWALForTest(mw)
-
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -1216,18 +1148,14 @@ func TestHandleForcePromoteNoCurrentConfig(t *testing.T) {
 }
 
 func TestHandleForcePromoteClusterNotFound(t *testing.T) {
+	useTestClusterPrefix(t)
 	// Covers handleForcePromote when current cluster is not found in config
 	resource.InitForTest()
 
 	broadcast.ResetBroadcaster()
 	snmanager.ResetStreamingNodeManager()
 
-	mw := mock_streaming.NewMockWALAccesser(t)
-	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
-	streaming.SetWALForTest(mw)
-
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -1271,15 +1199,12 @@ func TestHandleForcePromoteClusterNotFound(t *testing.T) {
 }
 
 func TestSecondValidateNonSameError(t *testing.T) {
+	useTestClusterPrefix(t)
 	// Covers line 111: second validateReplicateConfiguration returns non-same error
 	resource.InitForTest()
 
 	broadcast.ResetBroadcaster()
 	snmanager.ResetStreamingNodeManager()
-
-	mw := mock_streaming.NewMockWALAccesser(t)
-	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
-	streaming.SetWALForTest(mw)
 
 	// Mock channel.GetClusterChannels to avoid blocking on unregistered singleton.
 	mockGetClusterChannels := mockey.Mock(channel.GetClusterChannels).Return(message.ClusterChannels{
@@ -1292,7 +1217,6 @@ func TestSecondValidateNonSameError(t *testing.T) {
 	// before the resource key is acquired; the failure belongs to the third.
 	callCount := 0
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -1341,15 +1265,12 @@ func TestSecondValidateNonSameError(t *testing.T) {
 }
 
 func TestAlterReplicateConfigCallbackBalanceError(t *testing.T) {
+	useTestClusterPrefix(t)
 	// Covers alterReplicateConfiguration balance.GetWithContext error (lines 345-347)
 	resource.InitForTest()
 
 	broadcast.ResetBroadcaster()
 	snmanager.ResetStreamingNodeManager()
-
-	mw := mock_streaming.NewMockWALAccesser(t)
-	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
-	streaming.SetWALForTest(mw)
 
 	mb := mock_broadcaster.NewMockBroadcaster(t)
 	mb.EXPECT().Close().Return().Maybe()
@@ -1378,17 +1299,15 @@ func TestAlterReplicateConfigCallbackBalanceError(t *testing.T) {
 }
 
 func TestForcePromoteMultiplePChannels(t *testing.T) {
+	useTestClusterPrefix(t)
 	// Tests force promote with multiple pchannels - auto-constructed config includes all pchannels
 	resource.InitForTest()
 
-	mw := mock_streaming.NewMockWALAccesser(t)
-	mw.EXPECT().ControlChannel().Return("by-dev-1_vcchan").Maybe()
-	streaming.SetWALForTest(mw)
+	defer mockey.Mock(cchannel.Get).Return("by-dev-1_vcchan", nil).Build().UnPatch()
 
 	broadcast.ResetBroadcaster()
 	snmanager.ResetStreamingNodeManager()
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -1444,4 +1363,13 @@ func TestForcePromoteMultiplePChannels(t *testing.T) {
 	})
 	assert.NoError(t, err)
 	assert.NotNil(t, resp)
+}
+
+// useTestClusterPrefix matches the replication fixtures without depending on the local environment.
+func useTestClusterPrefix(t *testing.T) {
+	t.Helper()
+	paramtable.Init()
+	prefix := &paramtable.Get().CommonCfg.ClusterPrefix
+	oldPrefix := prefix.SwapTempValue("by-dev")
+	t.Cleanup(func() { prefix.SwapTempValue(oldPrefix) })
 }

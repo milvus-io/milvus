@@ -6,7 +6,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
 // QueryRuntimeModule is a concrete vchannel resource module managed by
@@ -15,7 +15,11 @@ import (
 // serialized application path. Advance must not wait for owner callbacks or I/O.
 type QueryRuntimeModule interface {
 	Prepare(context.Context, walview.VChannelWALView) error
-	ApplyLiveEvent(context.Context, walview.VChannelResourceEvent)
+	// ApplyLiveEvent may partially apply an event before returning an error.
+	// The caller must discard unpublished resources on error, or panic if they
+	// are already serving queries. A failed event must not be skipped or retried
+	// on the same resources.
+	ApplyLiveEvent(context.Context, walview.VChannelResourceEvent) error
 	Advance(qviews.DataVersion)
 	Close()
 }
@@ -26,9 +30,10 @@ type QueryRuntimeWriteSchemaModule interface {
 	WriteSchemaVersion() int32
 }
 
-// QueryRuntimeIndexModule refreshes collection search metadata for a reused runtime.
-type QueryRuntimeIndexModule interface {
-	UpdateIndexMeta(context.Context, []*indexpb.IndexInfo) error
+// QueryRuntimeGrowingIndexModule prepares construction metadata for new growing
+// vector fields. View-specific read metadata belongs to readSchemaBinding.
+type QueryRuntimeGrowingIndexModule interface {
+	PrepareGrowingIndexes(context.Context, []*indexpb.IndexInfo) error
 }
 
 // QueryRuntimeModuleBuilder creates an unprepared module owned by QueryRuntime.
@@ -42,8 +47,8 @@ type LoadInfoProvider interface {
 
 type QueryViewLoadInfo struct {
 	PartitionIDs   []int64
-	LoadFields     []*messagespb.LoadFieldConfig
-	RequiredFields []*messagespb.LoadFieldConfig
+	LoadFields     []*viewpb.LoadFieldConfig
+	RequiredFields []*viewpb.LoadFieldConfig
 	IndexInfos     []*indexpb.IndexInfo
 }
 

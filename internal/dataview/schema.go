@@ -44,7 +44,7 @@ func (m *dataViewManager) advanceSchemaLocked(ctx context.Context, state *collec
 	if project != nil {
 		changed := state.changed.Listen(syncutil.VersionedListenAtLatest)
 		var err error
-		segments, err = project(ctx, state.id)
+		segments, err = project(ctx, state.id, base)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -60,6 +60,9 @@ func (m *dataViewManager) advanceSchemaLocked(ctx context.Context, state *collec
 		if err := rebuildSegments(next, segments); err != nil {
 			return nil, nil, err
 		}
+		if err := m.advanceTransformFrontiers(ctx, next, nil); err != nil {
+			return nil, nil, err
+		}
 		stats = buildSegmentStats(segments)
 	} else {
 		// Cost normalization mutates its input, never share an old entry's map.
@@ -70,6 +73,7 @@ func (m *dataViewManager) advanceSchemaLocked(ctx context.Context, state *collec
 	}
 	next.SchemaVersion = target
 	next.DataVersion = nextDataVersion(base, dataViewAdvanceCompact)
+	next.MinimumHandoffDataVersion = cloneDataVersion(next.DataVersion)
 	if err := m.persistLockedWithStats(ctx, state, next, stats); err != nil {
 		return nil, nil, err
 	}

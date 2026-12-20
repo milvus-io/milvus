@@ -24,8 +24,8 @@
 #include <utility>
 
 #include "common/FastMem.h"
+#include "folly/ScopeGuard.h"
 #include "storage/FileWriter.h"
-#include "storage/LocalFileIOPool.h"
 
 namespace milvus::storage {
 namespace {
@@ -108,13 +108,15 @@ FileWriter::FileWriter(std::string filename, io::Priority priority)
     : filename_(std::move(filename)),
       priority_(priority),
       rate_limiter_(io::WriteRateLimiter::GetInstance()) {
-    // high priority always use buffered mode, otherwise use the global mode
-    auto mode =
-        priority_ == io::Priority::HIGH ? WriteMode::BUFFERED : GetMode();
-
-    use_direct_io_ = mode == WriteMode::DIRECT;
-    // allocate an internal aligned buffer for both modes to batch writes
-    size_t buf_size = GetBufferSize();
+    // Capture both settings before allocating or opening the file.
+    size_t buf_size;
+    {
+        std::lock_guard lock(config_mutex_);
+        use_direct_io_ =
+            priority_ != io::Priority::HIGH && mode_ == WriteMode::DIRECT;
+        // Admission charges the same buffer size for every writer priority.
+        buf_size = buffer_size_;
+    }
     AssertInfo(
         buf_size != 0 && (buf_size % ALIGNMENT_BYTES) == 0,
         "Buffer size must be greater than 0 and aligned to the alignment "
@@ -202,6 +204,7 @@ FileWriter::PositionedWriteWithCheck(const void* data,
                                      nbyte,
                                      file_offset);
     } catch (...) {
+        write_failed_ = true;
         Cleanup();
         throw;
     }
@@ -220,6 +223,7 @@ FileWriter::SyncFileData() {
 #endif
     if (ret != 0) {
         auto saved_errno = errno;
+        write_failed_ = true;
         Cleanup();
         ThrowInfo(ErrorCode::FileWriteFailed,
                   "Failed to sync file data: {}, error: {}",
@@ -284,6 +288,11 @@ FileWriter::WriteInternal(const void* data, size_t nbyte) {
 
 void
 FileWriter::Write(const void* data, size_t nbyte) {
+    // a failed write (or a finished writer) has closed the file and freed
+    // aligned_buf_ but keeps capacity_/offset_, so the fast path below would
+    // copy into freed memory
+    AssertInfo(fd_ != -1, "File is not open: {}", filename_);
+
     // if the data can fit in the aligned buffer, we can just copy it to the
     // aligned buffer
     if (nbyte <= capacity_ - offset_) {
@@ -294,8 +303,6 @@ FileWriter::Write(const void* data, size_t nbyte) {
         return;
     }
 
-    const auto write_permit =
-        LocalFileIOPool::GetInstance().AcquireWritePermit();
     WriteInternal(data, nbyte);
 }
 
@@ -311,6 +318,7 @@ FileWriter::FlushWithDirectIO() {
     // truncate the file to the actual size since the file written by the aligned
     // buffer may be larger than the actual size
     if (ftruncate(fd_, file_size_) != 0) {
+        write_failed_ = true;
         Cleanup();
         ThrowInfo(ErrorCode::FileWriteFailed,
                   "Failed to truncate file: {}, error: {}",
@@ -332,15 +340,18 @@ FileWriter::FlushWithBufferedIO() {
 
 size_t
 FileWriter::Finish() {
+    // after a failed write the data is lost, so neither flushing the buffered
+    // tail nor returning file_size_ as the finished size is valid. A writer
+    // whose close failed is still allowed through: its data was written and
+    // Finish() stays idempotent for it.
+    AssertInfo(!write_failed_,
+               "Cannot finish file {}: an earlier write to it failed",
+               filename_);
+
     const bool needs_finish_io =
         offset_ != 0 ||
         (fdatasync_on_finish_ && !use_direct_io_ && file_size_ != 0);
     if (needs_finish_io) {
-        const auto write_permit =
-            LocalFileIOPool::GetInstance().AcquireWritePermit();
-
-        // Keep the final flush and sync under the same permit so the local
-        // file I/O concurrency limit covers both operations.
         if (offset_ != 0) {
             if (use_direct_io_) {
                 FlushWithDirectIO();
@@ -511,8 +522,6 @@ PositionedFileWriter::WriteAt(size_t file_offset,
                size,
                file_size_);
 
-    const auto write_permit =
-        LocalFileIOPool::GetInstance().AcquireWritePermit();
     if (use_direct_io_) {
         WriteDirectAlignedAt(file_offset, data, size);
     } else {
@@ -542,11 +551,12 @@ PositionedFileWriter::Finish() {
     return file_size_;
 }
 
+std::mutex FileWriter::config_mutex_;
 FileWriter::WriteMode FileWriter::mode_ = FileWriter::WriteMode::BUFFERED;
 size_t FileWriter::buffer_size_ = DEFAULT_BUFFER_SIZE;
 
 void
-FileWriter::SetMode(WriteMode mode) {
+FileWriter::Configure(WriteMode mode, size_t buffer_size) {
     if (mode != WriteMode::BUFFERED && mode != WriteMode::DIRECT) {
         LOG_WARN(
             "Invalid write mode: {}, expected: BUFFERED or DIRECT, "
@@ -554,12 +564,19 @@ FileWriter::SetMode(WriteMode mode) {
             static_cast<int>(mode));
         mode = WriteMode::BUFFERED;
     }
-    mode_ = mode;
-    LOG_INFO("Set write mode to {}", static_cast<uint8_t>(mode));
+    buffer_size = NormalizeBufferSize(buffer_size);
+    {
+        std::lock_guard lock(config_mutex_);
+        mode_ = mode;
+        buffer_size_ = buffer_size;
+    }
+    LOG_INFO("Configured file writer: mode={}, effectiveBufferSizeKiB={}",
+             mode == WriteMode::DIRECT ? "direct" : "buffered",
+             buffer_size / 1024);
 }
 
-void
-FileWriter::SetBufferSize(size_t buffer_size) {
+size_t
+FileWriter::NormalizeBufferSize(size_t buffer_size) {
     if (buffer_size > MAX_BUFFER_SIZE) {
         LOG_WARN("Invalid buffer size: {}, expected: <= {}, set to {}",
                  buffer_size,
@@ -575,17 +592,18 @@ FileWriter::SetBufferSize(size_t buffer_size) {
     } else {
         buffer_size = (buffer_size + ALIGNMENT_MASK) & ~ALIGNMENT_MASK;
     }
-    buffer_size_ = buffer_size;
-    LOG_INFO("Set buffer size to {}", buffer_size);
+    return buffer_size;
 }
 
 FileWriter::WriteMode
 FileWriter::GetMode() {
+    std::lock_guard lock(config_mutex_);
     return mode_;
 }
 
 size_t
 FileWriter::GetBufferSize() {
+    std::lock_guard lock(config_mutex_);
     return buffer_size_;
 }
 

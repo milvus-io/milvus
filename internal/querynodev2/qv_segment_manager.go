@@ -6,6 +6,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/querynodev2/qvresource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 )
 
 func (node *QueryNode) NewQueryViewSegmentManager(ctx context.Context, meta qnview.QueryViewLoadMetadataProvider, streams wal.TransformLogStreamManager, metadata qnview.SegmentLoadInfoProvider) qnview.SegmentManager {
@@ -20,7 +21,12 @@ func (node *QueryNode) NewQueryViewSegmentManager(ctx context.Context, meta qnvi
 	return manager
 }
 
-// SetQueryViewHandler binds the RPC handler to the node's shutdown lifecycle.
-func (node *QueryNode) SetQueryViewHandler(handler *qnview.QNQueryViewHandler) {
-	node.queryViewHandler.Store(handler)
+type queryViewServices struct {
+	handler   *qnview.QNQueryViewHandler
+	scheduler *sqscheduler.SQScheduler
+}
+
+// SetQueryViewServices binds the RPC handler and its scheduler to the same shutdown lifecycle.
+func (node *QueryNode) SetQueryViewServices(handler *qnview.QNQueryViewHandler, scheduler *sqscheduler.SQScheduler) {
+	node.queryViewServices.Store(&queryViewServices{handler: handler, scheduler: scheduler})
 }

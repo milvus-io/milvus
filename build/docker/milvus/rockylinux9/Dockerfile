@@ -59,12 +59,27 @@ ENV LD_PRELOAD=${MILVUS_ASAN_LIB}:${MILVUS_JEMALLOC_LIB}
 ENV TSAN_OPTIONS=${MILVUS_TSAN_OPTIONS}
 ENV OMP_TOOL_LIBRARIES=${MILVUS_ARCHER_LIB}
 ENV MALLOC_CONF=background_thread:true
+# Milvus provides task-level parallelism; keep BLAS calls single-threaded by default.
+ENV OPENBLAS_NUM_THREADS=1
 ENV OPENSSL_MODULES=/milvus/lib/ossl-modules
 
-# Generate fipsmodule.cnf for FIPS module integrity self-test.
-# FIPS activation is handled programmatically at startup — no OPENSSL_CONF needed.
+# Use the distribution's module directory with system OpenSSL. Only bundled
+# builds ship providers, with a precomputed integrity file for FIPS builds.
 USER milvus:milvus
-RUN openssl fipsinstall -out /milvus/configs/ssl/fipsmodule.cnf -module /milvus/lib/ossl-modules/fips.so
+RUN if [ -e /milvus/lib/libcrypto.so.3 ]; then \
+        test -e /milvus/lib/libssl.so.3 && test ! -e /milvus/lib/milvus-system-fips && \
+        if [ -e /milvus/configs/ssl/fipsmodule-validated.cnf ]; then \
+            test -s /milvus/configs/ssl/fipsmodule-validated.cnf && test -s /milvus/lib/ossl-modules/fips.so; \
+        else \
+            openssl fipsinstall -out /milvus/configs/ssl/fipsmodule.cnf -module /milvus/lib/ossl-modules/fips.so; \
+        fi; \
+    else \
+        test ! -e /milvus/lib/libssl.so.3 && test ! -e /milvus/lib/ossl-modules && \
+        deps=$(LC_ALL=C ldd /milvus/bin/milvus 2>&1) && \
+        echo "$deps" | awk '/lib(ssl|crypto)\.so\.3 => \// {n++} /OPENSSL_.*not found/ {print; bad=1} END {exit n != 2 || bad}' && \
+        { test ! -e /milvus/lib/milvus-system-fips || echo "$deps" | grep -F 'libs2n.so.1 => /milvus/lib/libs2n.so.1 '; } && \
+        ln -s "$(openssl info -modulesdir)" /milvus/lib/ossl-modules; \
+    fi
 
 # protobuf 5.x RepeatedField adds container annotations that trigger ASAN
 # container-overflow false positives during static initialization, disable it.

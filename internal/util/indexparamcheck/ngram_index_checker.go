@@ -24,8 +24,8 @@ func newNgramIndexChecker() *NgramIndexChecker {
 }
 
 func (c *NgramIndexChecker) CheckTrain(dataType schemapb.DataType, elementType schemapb.DataType, params map[string]string) error {
-	if dataType != schemapb.DataType_VarChar && dataType != schemapb.DataType_JSON {
-		return merr.WrapErrParameterInvalidMsg("Ngram index can only be created on VARCHAR or JSON field")
+	if dataType != schemapb.DataType_VarChar && dataType != schemapb.DataType_Text && dataType != schemapb.DataType_JSON {
+		return merr.WrapErrParameterInvalidMsg("Ngram index can only be created on VARCHAR, TEXT or JSON field")
 	}
 
 	// For JSON field with ngram index, json_cast_type must be VARCHAR
@@ -63,6 +63,8 @@ func (c *NgramIndexChecker) CheckTrain(dataType schemapb.DataType, elementType s
 	if minGram <= 0 || maxGram <= 0 || minGram > maxGram {
 		return merr.WrapErrParameterInvalidMsg("invalid min_gram or max_gram value for Ngram index, min_gram: %d, max_gram: %d", minGram, maxGram)
 	}
+	params[MinGramKey] = strconv.Itoa(minGram)
+	params[MaxGramKey] = strconv.Itoa(maxGram)
 
 	return c.scalarIndexChecker.CheckTrain(dataType, elementType, params)
 }
@@ -70,7 +72,7 @@ func (c *NgramIndexChecker) CheckTrain(dataType schemapb.DataType, elementType s
 func (c *NgramIndexChecker) CheckValidDataType(indexType IndexType, field *schemapb.FieldSchema) error {
 	dType := field.GetDataType()
 	if !typeutil.IsStringType(dType) && dType != schemapb.DataType_JSON {
-		return merr.WrapErrParameterInvalidMsg("ngram index can only be created on VARCHAR or JSON field")
+		return merr.WrapErrParameterInvalidMsg("ngram index can only be created on VARCHAR, TEXT or JSON field")
 	}
 	return nil
 }

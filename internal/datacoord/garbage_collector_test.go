@@ -38,11 +38,14 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
+	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -50,6 +53,7 @@ import (
 
 // TestGarbageCollector_recycleDroppedSegments_SnapshotReference tests that segments referenced by snapshots are not garbage collected
 func TestGarbageCollector_recycleDroppedSegments_SnapshotReference(t *testing.T) {
+	checkpointCatalog := gc.MockCheckpointCatalog(t, 1000)
 	// Setup
 	ctx := context.Background()
 
@@ -73,13 +77,14 @@ func TestGarbageCollector_recycleDroppedSegments_SnapshotReference(t *testing.T)
 
 	// Create garbage collector
 	gcx := gc.NewGarbageCollector(mt, handler, gc.GcOption{
-		Cli:              cli,
-		Enabled:          true,
-		CheckInterval:    time.Millisecond * 10,
-		ScanInterval:     time.Hour * 7 * 24,
-		MissingTolerance: time.Hour * 24,
-		DropTolerance:    0, // Set to 0 to immediately consider segments for GC
-		SnapshotMeta:     smMeta,
+		StreamingNodeCatalog: checkpointCatalog,
+		Cli:                  cli,
+		Enabled:              true,
+		CheckInterval:        time.Millisecond * 10,
+		ScanInterval:         time.Hour * 7 * 24,
+		MissingTolerance:     time.Hour * 24,
+		DropTolerance:        0, // Set to 0 to immediately consider segments for GC
+		SnapshotMeta:         smMeta,
 	})
 
 	// Add dropped segments to meta
@@ -121,27 +126,12 @@ func TestGarbageCollector_recycleDroppedSegments_SnapshotReference(t *testing.T)
 	}).Build()
 	defer mock3.UnPatch()
 
-	mock4 := mockey.Mock((*datacoord.Catalog).ListChannelCheckpoint).To(func(c *datacoord.Catalog, ctx context.Context) (map[string]*msgpb.MsgPosition, error) {
-		return map[string]*msgpb.MsgPosition{}, nil
-	}).Build()
-	defer mock4.UnPatch()
-
-	mock5 := mockey.Mock((*datacoord.Catalog).ListIndexes).To(func(c *datacoord.Catalog, ctx context.Context) ([]*model.Index, error) {
-		return []*model.Index{}, nil
-	}).Build()
+	mock5 := patchIndexLists([]*model.Index{}, []*model.SegmentIndex{}, map[string]*msgpb.MsgPosition{})
 	defer mock5.UnPatch()
-
-	mock6 := mockey.Mock((*datacoord.Catalog).ListSegmentIndexes).To(func(c *datacoord.Catalog, ctx context.Context, collectionID int64) ([]*model.SegmentIndex, error) {
-		return []*model.SegmentIndex{}, nil
-	}).Build()
-	defer mock6.UnPatch()
-
-	mock7 := mockey.Mock((*datacoord.Catalog).ChannelExists).Return(true, nil).Build()
-	defer mock7.UnPatch()
 
 	dropSegmentCalled := false
 	var droppedSegment *datapb.SegmentInfo
-	mock8 := mockey.Mock((*datacoord.Catalog).DropSegment).To(func(c *datacoord.Catalog, ctx context.Context, segment *datapb.SegmentInfo) error {
+	mock8 := mockey.Mock(metastore.DropSegment).To(func(ctx context.Context, _ metastore.GenericCatalog, segment *datapb.SegmentInfo) error {
 		dropSegmentCalled = true
 		droppedSegment = segment
 		return nil
@@ -182,8 +172,8 @@ func TestGarbageCollector_recycleUnusedSegIndexes_SnapshotReference(t *testing.T
 	// Mock newSnapshotMeta
 	smMeta := &snapshot.SnapshotMeta{}
 
-	// Mock newIndexMeta
-	idxMeta := &index.IndexMeta{}
+	// Supply task records for explicit file resolution.
+	idxMeta := &index.IndexMeta{SegmentBuildInfo: index.NewSegmentIndexBuildInfo()}
 
 	// Create meta
 	im := idxMeta
@@ -224,6 +214,9 @@ func TestGarbageCollector_recycleUnusedSegIndexes_SnapshotReference(t *testing.T
 		NodeID:       502,
 	}
 
+	idxMeta.SegmentBuildInfo.Add(segIdx1)
+	idxMeta.SegmentBuildInfo.Add(segIdx2)
+
 	// Setup mocks
 	// New O(1) API: IsBuildIDGCBlocked encodes both "loaded state" and "is referenced".
 	// Block buildID 401; leave 402 unblocked.
@@ -233,9 +226,7 @@ func TestGarbageCollector_recycleUnusedSegIndexes_SnapshotReference(t *testing.T
 		}).Build()
 	defer mock1.UnPatch()
 
-	mock2 := mockey.Mock((*datacoord.Catalog).ListSegmentIndexes).To(func(c *datacoord.Catalog, ctx context.Context, collectionID int64) ([]*model.SegmentIndex, error) {
-		return []*model.SegmentIndex{segIdx1, segIdx2}, nil
-	}).Build()
+	mock2 := patchIndexLists(nil, []*model.SegmentIndex{segIdx1, segIdx2}, nil)
 	defer mock2.UnPatch()
 
 	mock3 := mockey.Mock(mt.GetSegment).To(func(ctx context.Context, segmentID int64) *meta.SegmentInfo {
@@ -456,6 +447,7 @@ func TestGarbageCollector_recycleUnusedBinlogFiles_V3Orphan(t *testing.T) {
 
 // TestGarbageCollector_recycleDroppedSegments_SnapshotMetaNil tests that GC handles nil snapshotMeta gracefully
 func TestGarbageCollector_recycleDroppedSegments_SnapshotMetaNil(t *testing.T) {
+	checkpointCatalog := gc.MockCheckpointCatalog(t, 1000)
 	// Setup
 	ctx := context.Background()
 
@@ -476,12 +468,13 @@ func TestGarbageCollector_recycleDroppedSegments_SnapshotMetaNil(t *testing.T) {
 
 	// Create garbage collector
 	gcx := gc.NewGarbageCollector(mt, handler, gc.GcTestDomainOption(&snapshot.SnapshotTestMetas{SnapshotMeta: sm}, gc.GcOption{
-		Cli:              cli,
-		Enabled:          true,
-		CheckInterval:    time.Millisecond * 10,
-		ScanInterval:     time.Hour * 7 * 24,
-		MissingTolerance: time.Hour * 24,
-		DropTolerance:    0, // Set to 0 to immediately consider segments for GC
+		StreamingNodeCatalog: checkpointCatalog,
+		Cli:                  cli,
+		Enabled:              true,
+		CheckInterval:        time.Millisecond * 10,
+		ScanInterval:         time.Hour * 7 * 24,
+		MissingTolerance:     time.Hour * 24,
+		DropTolerance:        0, // Set to 0 to immediately consider segments for GC
 	}))
 
 	// Add dropped segment to meta
@@ -502,20 +495,11 @@ func TestGarbageCollector_recycleDroppedSegments_SnapshotMetaNil(t *testing.T) {
 	mockListLoadedSegments := mockey.Mock((*ServerHandler).ListLoadedSegments).Return([]int64{}, nil).Build()
 	defer mockListLoadedSegments.UnPatch()
 
-	mockListChannelCP := mockey.Mock((*datacoord.Catalog).ListChannelCheckpoint).Return(map[string]*msgpb.MsgPosition{}, nil).Build()
-	defer mockListChannelCP.UnPatch()
-
-	mockListIndexes := mockey.Mock((*datacoord.Catalog).ListIndexes).Return([]*model.Index{}, nil).Build()
+	mockListIndexes := patchIndexLists([]*model.Index{}, []*model.SegmentIndex{}, map[string]*msgpb.MsgPosition{})
 	defer mockListIndexes.UnPatch()
 
-	mockListSegmentIndexes := mockey.Mock((*datacoord.Catalog).ListSegmentIndexes).Return([]*model.SegmentIndex{}, nil).Build()
-	defer mockListSegmentIndexes.UnPatch()
-
-	mockChannelExists := mockey.Mock((*datacoord.Catalog).ChannelExists).Return(true, nil).Build()
-	defer mockChannelExists.UnPatch()
-
 	dropSegmentCalled := false
-	mockDropSegment := mockey.Mock((*datacoord.Catalog).DropSegment).To(func(c *datacoord.Catalog, ctx context.Context, segment *datapb.SegmentInfo) error {
+	mockDropSegment := mockey.Mock(metastore.DropSegment).To(func(ctx context.Context, _ metastore.GenericCatalog, segment *datapb.SegmentInfo) error {
 		dropSegmentCalled = true
 		return nil
 	}).Build()
@@ -1326,7 +1310,74 @@ func TestGarbageCollector_recycleUnusedJSONStatsFiles_GlobalFormatPrefixOnce(t *
 	}, walkCalls)
 }
 
+// TestGarbageCollector_recycleUnusedJSONFiles_FailureLogFields tests that a failure while
+// clearing an old version logs exactly the segment and field it happened on.
+func TestGarbageCollector_recycleUnusedJSONFiles_FailureLogFields(t *testing.T) {
+	ctx := context.Background()
+	mt := &meta.Meta{
+		Catalog: &datacoord.Catalog{},
+		Segments: meta.NewSegmentsInfoWithSegments(map[int64]*meta.SegmentInfo{
+			1002: {
+				SegmentInfo: &datapb.SegmentInfo{
+					ID:           1002,
+					CollectionID: 100,
+					PartitionID:  10,
+					State:        commonpb.SegmentState_Flushed,
+					JsonKeyStats: map[int64]*datapb.JsonKeyStats{
+						102: {FieldID: 102, Version: 2, BuildID: 402},
+					},
+				},
+			},
+		}),
+		MetaStore: metacache.NewMetaStore(nil),
+	}
+	cli := storage.NewLocalChunkManager(objectstorage.RootPath("gc"))
+	gcx := gc.NewGarbageCollector(mt, &ServerHandler{}, gc.GcOption{Cli: cli})
+	defer gcx.Close()
+
+	mockRemove := mockey.Mock((*storage.LocalChunkManager).Remove).Return(assert.AnError).Build()
+	defer mockRemove.UnPatch()
+	mockWalk := mockey.Mock((*storage.LocalChunkManager).WalkWithPrefix).To(
+		func(cm *storage.LocalChunkManager, ctx context.Context, prefix string,
+			recursive bool, fn storage.ChunkObjectWalkFunc,
+		) error {
+			fn(&storage.ChunkObjectInfo{FilePath: prefix + "/old_file"})
+			return assert.AnError
+		}).Build()
+	defer mockWalk.UnPatch()
+
+	testCases := []struct {
+		name           string
+		recycle        func()
+		walkFailureLog string
+	}{
+		{
+			name:           "stats",
+			recycle:        func() { gcx.RecycleUnusedJSONStatsFiles(ctx, nil) },
+			walkFailureLog: "json stats files recycle failed when walk with prefix",
+		},
+		{
+			name:           "index",
+			recycle:        func() { gcx.RecycleUnusedJSONIndexFiles(ctx, nil) },
+			walkFailureLog: "json index files recycle failed when walk with prefix",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "info"})
+
+			tc.recycle()
+
+			logs := sink.String()
+			assert.Contains(t, logs, `["some task failure in remove object pool"] [segmentID=1002] [fieldID=102] [error=`)
+			assert.Contains(t, logs, `["`+tc.walkFailureLog+`"] [segmentID=1002] [fieldID=102] [error=`)
+		})
+	}
+}
+
 func TestGarbageCollector_recycleDroppedSegments_V3(t *testing.T) {
+	checkpointCatalog := gc.MockCheckpointCatalog(t, 1000)
 	ctx := context.Background()
 
 	cli := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
@@ -1383,12 +1434,13 @@ func TestGarbageCollector_recycleDroppedSegments_V3(t *testing.T) {
 	m.Segments.SetSegment(2002, v1Segment)
 
 	gcx := gc.NewGarbageCollector(m, &ServerHandler{}, gc.GcTestDomainOption(&snapshot.SnapshotTestMetas{SnapshotMeta: sm}, gc.GcOption{
-		Cli:              cli,
-		Enabled:          true,
-		CheckInterval:    time.Millisecond * 10,
-		ScanInterval:     time.Hour * 7 * 24,
-		MissingTolerance: time.Hour * 24,
-		DropTolerance:    0,
+		StreamingNodeCatalog: checkpointCatalog,
+		Cli:                  cli,
+		Enabled:              true,
+		CheckInterval:        time.Millisecond * 10,
+		ScanInterval:         time.Hour * 7 * 24,
+		MissingTolerance:     time.Hour * 24,
+		DropTolerance:        0,
 	}))
 
 	// Track calls
@@ -1402,9 +1454,7 @@ func TestGarbageCollector_recycleDroppedSegments_V3(t *testing.T) {
 	defer mockIsSegBlocked.UnPatch()
 	mockListLoaded := mockey.Mock((*ServerHandler).ListLoadedSegments).Return([]int64{}, nil).Build()
 	defer mockListLoaded.UnPatch()
-	mockChannelExists := mockey.Mock((*datacoord.Catalog).ChannelExists).Return(true, nil).Build()
-	defer mockChannelExists.UnPatch()
-	mockDropSegment := mockey.Mock((*datacoord.Catalog).DropSegment).To(func(c *datacoord.Catalog, ctx context.Context, segment *datapb.SegmentInfo) error {
+	mockDropSegment := mockey.Mock(metastore.DropSegment).To(func(ctx context.Context, _ metastore.GenericCatalog, segment *datapb.SegmentInfo) error {
 		droppedSegmentIDs = append(droppedSegmentIDs, segment.ID)
 		return nil
 	}).Build()
@@ -1674,4 +1724,23 @@ func TestGarbageCollector_recycleUnusedBinlogFiles_TextAndJSONStats_SegmentNil(t
 		"gc/json_stats/3/503/1/100/10/1003/103/shared_key_index/json_file_gc",
 		"gc/json_key_index_log/502/1/100/10/1003/102/json_file_gc",
 	}, removedFiles)
+}
+
+// patchIndexLists patches the catalog's List to return indexes for field
+// indexes, segIndexes for segment indexes and checkpoints for channel
+// checkpoints; a nil argument lists the store.
+func patchIndexLists(indexes []*model.Index, segIndexes []*model.SegmentIndex, checkpoints map[string]*msgpb.MsgPosition) *mockey.Mocker {
+	var origin func(*datacoord.Catalog, context.Context, *metastore.ModelType, []string, metastore.ListOptions) (metastore.ListResult, error)
+	return mockey.Mock((*datacoord.Catalog).List).Origin(&origin).To(
+		func(c *datacoord.Catalog, ctx context.Context, t *metastore.ModelType, coordinate []string, opts metastore.ListOptions) (metastore.ListResult, error) {
+			switch {
+			case t == metastore.IndexType && indexes != nil:
+				return catalogmocks.ListResultOf(indexes), nil
+			case t == metastore.SegmentIndexType && segIndexes != nil:
+				return catalogmocks.ListResultOf(segIndexes), nil
+			case t == metastore.ChannelCheckpointType && checkpoints != nil:
+				return catalogmocks.ChannelCheckpointsResult(checkpoints), nil
+			}
+			return origin(c, ctx, t, coordinate, opts)
+		}).Build()
 }

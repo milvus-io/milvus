@@ -33,14 +33,14 @@ func TestComputeAvgNullableContributors(t *testing.T) {
 					counts.GetScalars().ValidData = nil
 				}
 				originalSum, originalCount := proto.Clone(sums), proto.Clone(counts)
-				result, err := ComputeAvgFromSumAndCount(sums, counts)
+				result, err := finalizeTestColumns(NewAvgAggregate(2, "avg(value)"), sums, counts)
 				require.NoError(t, err)
 				require.Equal(t, []float64{15, 0, 0, 0, 0}, result.GetScalars().GetDoubleData().GetData())
 				require.Equal(t, []bool{true, false, false, false, true}, typeutil.GetFieldDataValidData(result))
 				require.True(t, proto.Equal(originalSum, sums))
 				require.True(t, proto.Equal(originalCount, counts))
 				counts.GetScalars().GetLongData().Data = nil
-				_, err = ComputeAvgFromSumAndCount(sums, counts)
+				_, err = finalizeTestColumns(NewAvgAggregate(2, "avg(value)"), sums, counts)
 				require.Error(t, err)
 			})
 		}
@@ -65,13 +65,20 @@ func TestAggregateOutputOwnsEnvelopeAndSharesReadOnlyPayload(t *testing.T) {
 			require.NoError(t, err)
 			encoded, err := r.EncodePartial(merged)
 			require.NoError(t, err)
-			final, err := r.Finalize(merged)
+			require.Same(t, input.GetScalars().GetLongData(), encoded.FieldsData[0].GetScalars().GetLongData())
+			final, err := finalizeTestColumns(&MinAggregate{fieldID: 2, originalName: "min(value)"}, merged.fieldDatas...)
 			require.NoError(t, err)
-			for _, field := range []*schemapb.FieldData{encoded.FieldsData[0], final.fieldDatas[0]} {
+			require.Equal(t, "min(value)", final.FieldName)
+			for _, field := range []*schemapb.FieldData{encoded.FieldsData[0], final} {
 				require.NotSame(t, input, field)
-				require.Same(t, input.GetScalars().GetLongData(), field.GetScalars().GetLongData())
+				require.NotSame(t, input.GetScalars(), field.GetScalars())
+				require.Equal(t, []bool{false}, field.GetValidData())
+				require.Equal(t, field.GetValidData(), field.GetScalars().GetValidData())
 				field.FieldName = "output"
-				typeutil.SetFieldDataValidData(field, []bool{true}) // replace the owned envelope's bitmap reference
+				// The bitmap is shared read-only; replace its reference on the owned envelope.
+				typeutil.SetFieldDataValidData(field, []bool{true})
+				require.Equal(t, []bool{true}, field.GetValidData())
+				require.Equal(t, field.GetValidData(), field.GetScalars().GetValidData())
 			}
 			require.True(t, proto.Equal(original, input), "response metadata must not mutate a retained partial")
 			again, err := r.EncodePartial(partial)

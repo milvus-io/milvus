@@ -337,8 +337,9 @@ func TestFunctionRunnerManagerUpdateRetainsSchemaWhenEmbeddingFunctionsDisappear
 func TestBuildEmbeddingRunnerPreservesSchemaSnapshot(t *testing.T) {
 	schema := newBM25SignatureTestSchema()
 	expected := cloneCollectionSchema(schema)
+	expectedSchema := schema
 	constructor := mockey.Mock(NewFunctionRunner).To(func(schema *schemapb.CollectionSchema, fn *schemapb.FunctionSchema, _ ...string) (FunctionRunner, error) {
-		schema.Fields[1].Name = "constructor_changed"
+		require.Same(t, expectedSchema, schema, "borrow the immutable collection schema")
 		fn.Params = []*commonpb.KeyValuePair{{Key: "constructor_changed", Value: "true"}}
 		return nil, context.Canceled
 	}).Build()
@@ -1923,4 +1924,40 @@ func newBM25InsertRequest(texts ...string) *msgpb.InsertRequest {
 			},
 		},
 	}
+}
+
+type contextBodyInsertMessage struct {
+	bodyFn func(context.Context) (*msgpb.InsertRequest, error)
+}
+
+func (m *contextBodyInsertMessage) Body(ctx context.Context) (*msgpb.InsertRequest, error) {
+	return m.bodyFn(ctx)
+}
+
+func (m *contextBodyInsertMessage) MustBody() *msgpb.InsertRequest {
+	panic("MustBody must not be called when Body(ctx) is implemented")
+}
+
+func (m *contextBodyInsertMessage) OverwriteBody(*msgpb.InsertRequest) {}
+
+func TestFunctionRunnerManagerMaterializeUsesContextBody(t *testing.T) {
+	manager := newFunctionRunnerManager()
+	t.Cleanup(manager.Close)
+
+	schema := newBM25SignatureTestSchema()
+	allocSchemaForTest(t, manager, 1, "v1", schema)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	var seenCtx context.Context
+	changed, err := manager.Materialize(ctx, 1, "v1", schema.GetVersion(), &contextBodyInsertMessage{
+		bodyFn: func(callCtx context.Context) (*msgpb.InsertRequest, error) {
+			seenCtx = callCtx
+			return nil, callCtx.Err()
+		},
+	})
+	require.False(t, changed)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Same(t, ctx, seenCtx)
 }

@@ -51,6 +51,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
 	memkv "github.com/milvus-io/milvus/internal/kv/mem"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metacache/metacachetest"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
@@ -59,6 +60,7 @@ import (
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	componenttypes "github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -76,6 +78,22 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+// CommitSegmentChangeGroupForTest exercises the final metadata boundary.
+func (m *Meta) CommitSegmentChangeGroupForTest(ctx context.Context, g *model.SegmentChangeGroup, ts uint64) error {
+	return m.commitSegmentChangeGroup(ctx, g, ts, nil)
+}
+
+func (m *Meta) ApplySegmentCatalogMutationForTest(segmentID int64, mutation SegmentCatalogMutation) error {
+	defer m.LockSegments(segmentID)()
+	_, err := m.applySegmentCatalogMutation(m.Segments.GetSegment(segmentID), mutation)
+	return err
+}
+
+// SegmentChangeGroupLockedForTest reads a group while the caller holds groupMu.
+func (m *Meta) SegmentChangeGroupLockedForTest(id int64) *model.SegmentChangeGroup {
+	return m.segmentChangeGroups[id].Clone()
+}
 
 func GetFieldBinlogIDs(fieldID int64, logIDs ...int64) *datapb.FieldBinlog {
 	l := &datapb.FieldBinlog{
@@ -357,10 +375,8 @@ func NoDomainMetas(context.Context, []int64) (SegmentIndexCatalog, CompactionPro
 }
 
 // newMetaWithLoader builds a meta over catalog and cm and loads the domain metas with the loader that newLoader returns for them.
-func newMetaWithLoader(t *testing.T, catalog metastore.DataCoordCatalog, cm storage.ChunkManager, newLoader func(metastore.DataCoordCatalog, storage.ChunkManager) DomainMetaLoader) (*Meta, error) {
-	broker := broker.NewMockBroker(t)
-	broker.EXPECT().ShowCollectionIDs(mock.Anything).Return(nil, nil)
-	m, err := NewMeta(context.TODO(), catalog, cm, metacache.NewMetaStore(catalog), broker, newLoader(catalog, cm))
+func newMetaWithLoader(t *testing.T, catalog metastore.GenericCatalog, cm storage.ChunkManager, newLoader func(metastore.GenericCatalog, storage.ChunkManager) DomainMetaLoader) (*Meta, error) {
+	m, err := NewMeta(context.TODO(), catalog, cm, metacache.NewMetaStore(catalog), broker.NewMockBroker(t), newLoader(catalog, cm))
 	if m != nil {
 		t.Cleanup(m.CloseManifestCommitExecutor)
 	}
@@ -368,12 +384,12 @@ func newMetaWithLoader(t *testing.T, catalog metastore.DataCoordCatalog, cm stor
 }
 
 // newMemoryMetaWithLoader builds a meta over an in-memory catalog and loads the domain metas with the loader that newLoader returns for that catalog.
-func NewMemoryMetaWithLoader(t *testing.T, newLoader func(metastore.DataCoordCatalog, storage.ChunkManager) DomainMetaLoader) (*Meta, error) {
-	return newMetaWithLoader(t, datacoord.NewCatalog(NewMetaMemoryKV(), "", ""), nil, newLoader)
+func NewMemoryMetaWithLoader(t *testing.T, newLoader func(metastore.GenericCatalog, storage.ChunkManager) DomainMetaLoader) (*Meta, error) {
+	return newMetaWithLoader(t, datacoord.NewCatalog(NewMetaMemoryKV(), ""), nil, newLoader)
 }
 
 // withoutDomainMetas returns noDomainMetas for any catalog and chunk manager.
-func withoutDomainMetas(metastore.DataCoordCatalog, storage.ChunkManager) DomainMetaLoader {
+func withoutDomainMetas(metastore.GenericCatalog, storage.ChunkManager) DomainMetaLoader {
 	return NoDomainMetas
 }
 
@@ -384,15 +400,10 @@ func NewMemoryMeta(t *testing.T) (*Meta, error) {
 
 // bootMetaWithLoader runs the real newMeta against a caller-owned catalog that holds collectionID,
 // so two calls with the same catalog model a DataCoord restart. newLoader returns the loader of the domain metas.
-func BootMetaWithLoader(t *testing.T, catalog metastore.DataCoordCatalog, collectionID int64, newLoader func(metastore.DataCoordCatalog, storage.ChunkManager) DomainMetaLoader) *Meta {
+func BootMetaWithLoader(t *testing.T, catalog metastore.GenericCatalog, collectionID int64, newLoader func(metastore.GenericCatalog, storage.ChunkManager) DomainMetaLoader) *Meta {
 	t.Helper()
-	b := broker.NewMockBroker(t)
-	b.EXPECT().ShowCollectionIDs(mock.Anything).Return(&rootcoordpb.ShowCollectionIDsResponse{
-		Status:        merr.Success(),
-		DbCollections: []*rootcoordpb.DBCollections{{DbName: "default", CollectionIDs: []int64{collectionID}}},
-	}, nil)
-	cm := storage.NewLocalChunkManager(objectstorage.RootPath("/tmp/test-restart"))
-	m, err := NewMeta(context.TODO(), catalog, cm, metacache.NewMetaStore(catalog), b, newLoader(catalog, cm))
+	cm := MetadataOnlyCopyManager{storage.NewLocalChunkManager(objectstorage.RootPath("/tmp/test-restart"))}
+	m, err := NewMeta(context.TODO(), catalog, cm, NewMetaStoreWithCollections(catalog, collectionID), broker.NewMockBroker(t), newLoader(catalog, cm))
 	require.NoError(t, err)
 	t.Cleanup(m.CloseManifestCommitExecutor)
 	return m
@@ -567,7 +578,7 @@ func (f *legacyLocalPackedFixture) AssertReadable(t *testing.T, manifest, expect
 	}
 	require.Equal(t, f.pks, gotPKs)
 
-	statsPaths, err := packed.NewStatsResolver(manifest, f.cfg).BloomFilterPaths(100)
+	statsPaths, err := packed.NewStatsResolver(manifest, f.cfg).BloomFilterPaths(t.Context(), 100)
 	require.NoError(t, err)
 	require.Equal(t, []string{filepath.Join(base, "_stats/bloom_filter.100/42")}, statsPaths)
 	statsBytes, err := f.Cm.Read(context.Background(), statsPaths[0])
@@ -646,7 +657,7 @@ func setLocalManifestLegacyPrefix(t *testing.T, prefix string) {
 	t.Cleanup(func() { require.NoError(t, params.Save(key, original)) })
 }
 
-func NewLocalManifestTestMeta(t *testing.T, catalog *catalogmocks.DataCoordCatalog, cm storage.ChunkManager) *Meta {
+func NewLocalManifestTestMeta(t *testing.T, catalog *catalogmocks.GenericCatalog, cm storage.ChunkManager) *Meta {
 	t.Helper()
 	executor := NewManifestCommitExecutor(1)
 	t.Cleanup(executor.Close)
@@ -666,11 +677,10 @@ func LoadAndNormalize(ctx context.Context, mt *Meta, collectionIDs []int64) erro
 	return mt.MetaStore.LoadFromCatalog(ctx, collectionIDs, mt.segmentLoadNormalizer())
 }
 
-func AssertLocalManifestCatalogReadOnly(t *testing.T, catalog *catalogmocks.DataCoordCatalog) {
+func AssertLocalManifestCatalogReadOnly(t *testing.T, catalog *catalogmocks.GenericCatalog) {
 	t.Helper()
-	catalog.AssertNotCalled(t, "AlterSegments", mock.Anything, mock.Anything)
 	for _, call := range catalog.Calls {
-		assert.Contains(t, []string{"ListSegments", "ListChannelCheckpoint"}, call.Method,
+		assert.Contains(t, []string{"List", "Get"}, call.Method,
 			"loading local manifests must not call a catalog mutation")
 	}
 }
@@ -758,6 +768,14 @@ func (m *MockMixCoord) GetFeatureUsage(ctx context.Context, req *internalpb.GetF
 
 func (m *MockMixCoord) ClearReadTaskQueue(ctx context.Context, req *internalpb.ClearReadTaskQueueRequest) (*internalpb.ClearReadTaskQueueResponse, error) {
 	return &internalpb.ClearReadTaskQueueResponse{Status: merr.Success()}, nil
+}
+
+func (m *MockMixCoord) ListRunningRequests(ctx context.Context, req *milvuspb.ListRunningRequestsRequest) (*milvuspb.ListRunningRequestsResponse, error) {
+	return &milvuspb.ListRunningRequestsResponse{Status: merr.Success()}, nil
+}
+
+func (m *MockMixCoord) CancelRequests(ctx context.Context, req *milvuspb.CancelRequestsRequest) (*milvuspb.CancelRequestsResponse, error) {
+	return &milvuspb.CancelRequestsResponse{Status: merr.Success()}, nil
 }
 
 func (m *MockMixCoord) ListLoadedSegments(ctx context.Context, req *querypb.ListLoadedSegmentsRequest) (*querypb.ListLoadedSegmentsResponse, error) {
@@ -1722,7 +1740,7 @@ func NewTestGroup() *model.SegmentChangeGroup {
 	}
 }
 
-func (*MockMixCoord) GetQueryViewSegmentLoadInfos(context.Context, int64, []int64) ([]*querypb.QueryViewSegmentLoadInfoResult, []*indexpb.IndexInfo, error) {
+func (*MockMixCoord) GetQueryViewSegmentLoadInfos(context.Context, int64, []int64, componenttypes.QueryViewIndexMode) ([]*querypb.QueryViewSegmentLoadInfoResult, []*indexpb.IndexInfo, error) {
 	panic("patch GetQueryViewSegmentLoadInfos with mockey")
 }
 
@@ -1731,12 +1749,12 @@ func (*MockMixCoord) GetQueryViewSegmentLoadInfo(ctx context.Context, req *query
 }
 
 type BlockingManifestCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	Entered chan<- struct{}
 	Release <-chan struct{}
 }
 
-func (c *BlockingManifestCatalog) Update(context.Context, ...metastore.UpdateAction) error {
+func (c *BlockingManifestCatalog) UpdateAtomic(context.Context, ...metastore.UpdateAction) error {
 	c.Entered <- struct{}{}
 	<-c.Release
 	return nil
@@ -1837,4 +1855,77 @@ func AssertNoStatsTaskEvent(t *testing.T) {
 		require.Failf(t, "unexpected stats task event", "segmentID=%d", segID)
 	default:
 	}
+}
+
+type (
+	FakeManifestStore       = fakeManifestStore
+	MetaMemoryKV            = metaMemoryKV
+	MetadataOnlyCopyManager struct{ storage.ChunkManager }
+)
+
+func (m MetadataOnlyCopyManager) Copy(context.Context, string, string) error { return nil }
+func (s *fakeManifestStore) BackfillEntriesAt(manifestPath string) []packed.ManifestIndexInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]packed.ManifestIndexInfo(nil), s.Revisions[manifestPath]...)
+}
+
+func (m *Meta) ManifestCommitIOForTest() *packed.ManifestIOContext {
+	return m.ManifestCommitExecutor.io
+}
+
+var CommitManifestMutationForTest = (*Meta).commitManifestMutation
+
+func (s *fakeManifestStore) ResumeReads() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failReads = false
+}
+
+func (s *MockMixCoord) EnsureCollectionReady(context.Context, *querypb.EnsureCollectionReadyRequest) (*commonpb.Status, error) {
+	return &commonpb.Status{}, nil
+}
+
+// AddCollection seeds a collection into the store's in-memory
+// CollectionSource. Production DataCoord reads collections from RootCoord
+// and never writes them.
+func (m *Meta) AddCollection(collection *CollectionInfo) {
+	m.MetaStore.PutCollection(collection)
+}
+
+// DropCollection removes a collection seeded by AddCollection.
+func (m *Meta) DropCollection(collectionID int64) {
+	m.MetaStore.RemoveCollection(collectionID)
+}
+
+// NewMetaWithCollections returns a meta whose only content is colls.
+func NewMetaWithCollections(colls ...*CollectionInfo) *Meta {
+	m := &Meta{MetaStore: metacache.NewMetaStore(nil)}
+	for _, coll := range colls {
+		m.AddCollection(coll)
+	}
+	return m
+}
+
+// NewMetaStoreWithCollections returns a MetaStore over catalog whose
+// collection view holds ids, as NewMeta would find it after RootCoord loads.
+func NewMetaStoreWithCollections(catalog metastore.GenericCatalog, ids ...int64) metacache.MetaStore {
+	store := metacache.NewMetaStore(catalog)
+	for _, id := range ids {
+		store.PutCollection(&CollectionInfo{ID: id})
+	}
+	return store
+}
+
+// NewMetaWithDatabases returns a meta whose view holds dbs.
+func NewMetaWithDatabases(dbs ...*metacache.DatabaseInfo) *Meta {
+	m := NewMetaWithCollections()
+	for _, db := range dbs {
+		metacachetest.Collections(m.MetaStore).PutDatabase(db)
+	}
+	return m
+}
+
+func (*MockMixCoord) GetDataViewRetention(context.Context, *datapb.GetDataViewRetentionRequest) (*datapb.GetDataViewRetentionResponse, error) {
+	return nil, merr.Wrap(merr.ErrServiceUnimplemented, "GetDataViewRetention is not configured by this test")
 }

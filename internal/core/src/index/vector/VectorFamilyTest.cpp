@@ -14,7 +14,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "index/test_utils/IndexCacheTestUtils.h"
+
 #include <gtest/gtest.h>
+#include <filesystem>
+#include "common/OpContext.h"
+#include "storage/artifact/LocalDirectory.h"
 
 #include <array>
 #include <cmath>
@@ -40,6 +45,7 @@
 #include "index/vector/VectorMemBuilder.h"
 #include "knowhere/build_scheduler.h"
 #include "knowhere/comp/index_param.h"
+#include "knowhere/feder/IVFFlat.h"
 #include "knowhere/version.h"
 #include "storage/artifact/LoadOptions.h"
 
@@ -154,7 +160,7 @@ Adapt(const Profile& profile, int64_t rows = kRows) {
 template <typename T>
 IIndexReaderBasePtr
 BuildAndLoad(const AdaptedIndexType& adapted,
-             const VectorBuildInput<T>& input,
+             VectorBuildInput<T>&& input,
              TestArtifactData& persisted,
              bool mmap = false) {
     auto builder = BuilderRegistry<VectorBuildInput<T>>::Instance().Create(
@@ -162,7 +168,7 @@ BuildAndLoad(const AdaptedIndexType& adapted,
     if (!builder) {
         return nullptr;
     }
-    auto artifact = std::move(*builder).Build(input);
+    auto artifact = std::move(*builder).Build(std::move(input));
     TestArtifactSink sink(persisted, storage::Generation::V1V2);
     artifact->Serialize(sink);
     sink.Finish();
@@ -174,7 +180,10 @@ BuildAndLoad(const AdaptedIndexType& adapted,
     options.mmap_dir_path = "/tmp";
     return LoaderRegistry::Instance()
         .Lookup(adapted.family)
-        .Load({OpenedIndexSource{LegacyIndexSource{source, false}}, options});
+        .Load({OpenedIndexSource{LegacyIndexSource{source, false}},
+               options,
+               milvus::index::test::TestIndexCacheConfig()})
+        ->CreateReader(nullptr);
 }
 
 using SparseRow = VectorBuildInput<sparse_u32_f32>::value_type;
@@ -244,8 +253,7 @@ CheckQuery(const Profile& profile,
     EXPECT_EQ(reader.Metric(), profile.metric);
     EXPECT_EQ(reader.KnowhereIndexType(), profile.type);
     SearchResult result;
-    reader.Search(
-        query, SearchParams(profile, range), BitsetView{}, nullptr, result);
+    reader.Search(query, SearchParams(profile, range), BitsetView{}, result);
     EXPECT_EQ(result.total_nq_, 1);
     EXPECT_EQ(result.unity_topK_, 4);
     ASSERT_EQ(result.seg_offsets_.size(), 4);
@@ -307,6 +315,68 @@ TEST_P(VectorFamilyTest, QueryAndRangeAfterArtifactLoad) {
     CheckQuery(profile, *base, *reader, query, false);
     if (profile.field != DataType::VECTOR_SPARSE_U32_F32) {
         CheckQuery(profile, *base, *reader, query, true);
+    }
+    for (const bool async : {false, true}) {
+        auto staging = storage::LocalDirectory::CreateOwned(
+            std::filesystem::temp_directory_path().string(),
+            "vector-cache-XXXXXX",
+            "vector cache test");
+        storage::LoadOptions options;
+        options.params = adapted.params;
+        // Old load records may not contain a row count.
+        options.params.erase(INDEX_NUM_ROWS_KEY);
+        options.mmap_dir_path = staging->Path();
+        IndexCacheConfig cache{
+            staging->Path(),
+            cachinglayer::Meta{cachinglayer::StorageType::MEMORY,
+                               cachinglayer::CellIdMappingMode::IDENTICAL,
+                               cachinglayer::CellDataType::OTHER,
+                               CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                               true},
+            {1024 * 1024, 0},
+            {},
+            4096};
+        auto source = std::make_shared<TestArtifactSource>(
+            persisted, storage::Generation::V1V2);
+        auto index =
+            LoaderRegistry::Instance()
+                .Lookup(adapted.family)
+                .Load({OpenedIndexSource{LegacyIndexSource{source, async}},
+                       options,
+                       cache});
+        EXPECT_FALSE(index->Metadata().count.has_value());
+        folly::CancellationSource cancellation;
+        cancellation.requestCancellation();
+        OpContext cancelled(cancellation.getToken());
+        auto cold = index->CreateReader(&cancelled);
+        EXPECT_EQ(cold->ValueType(), base->ValueType());
+        const auto* cold_vector =
+            dynamic_cast<const IVectorReader*>(cold.get());
+        ASSERT_NE(cold_vector, nullptr);
+        EXPECT_EQ(cold_vector->Metric(), profile.metric);
+        EXPECT_EQ(cold_vector->KnowhereIndexType(), profile.type);
+        EXPECT_TRUE(std::filesystem::is_empty(staging->Path()));
+        try {
+            (void)cold->Count();
+            FAIL() << "cancelled cold load unexpectedly succeeded";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), FollyCancel);
+        }
+        try {
+            SearchResult rejected;
+            cold_vector->Search(
+                query, SearchParams(profile, false), BitsetView{}, rejected);
+            FAIL() << "query ignored its reader's cancelled context";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), FollyCancel);
+        }
+        index->CancelWarmup();
+        OpContext ctx;
+        cold = index->CreateReader(&ctx);
+        index.reset();
+        const auto* cached = dynamic_cast<const IVectorReader*>(cold.get());
+        ASSERT_NE(cached, nullptr);
+        CheckQuery(profile, *cold, *cached, query, false);
     }
 }
 
@@ -455,6 +525,61 @@ INSTANTIATE_TEST_SUITE_P(LegacyVectorFamilies,
                              return std::string(info.param.name);
                          });
 
+TEST(VectorFamilyEdgeTest, BuildClearsOnlyOwnedTensorViews) {
+    const auto adapted = Adapt(Profiles().front());
+    const auto values = FloatData();
+    for (const bool owned : {false, true}) {
+        auto builder =
+            BuilderRegistry<VectorBuildInput<float>>::Instance().Create(
+                adapted.family, adapted.params);
+        ASSERT_NE(builder, nullptr);
+        VectorBuildInput<float> input{
+            .physical_values = values,
+            .logical_rows = kRows,
+            .physical_rows = kRows,
+            .dim = kDim,
+        };
+        if (owned) {
+            const auto bytes = input.physical_values.size_bytes();
+            input.owned_tensor = knowhere::DataSet::AllocateTensor(bytes);
+            std::memcpy(input.owned_tensor.get(), values.data(), bytes);
+            input.physical_values = {
+                reinterpret_cast<const float*>(input.owned_tensor.get()),
+                values.size()};
+        }
+
+        auto artifact = std::move(*builder).Build(std::move(input));
+        ASSERT_NE(artifact, nullptr);
+        EXPECT_EQ(input.owned_tensor, nullptr);
+        if (owned) {
+            EXPECT_EQ(input.physical_values.data(), nullptr);
+            EXPECT_TRUE(input.physical_values.empty());
+        } else {
+            EXPECT_EQ(input.physical_values.data(), values.data());
+            EXPECT_EQ(input.physical_values.size(), values.size());
+        }
+    }
+}
+
+TEST(VectorFamilyEdgeTest, RejectsMismatchedTensorBeforeTransfer) {
+    const auto adapted = Adapt(Profiles().front());
+    auto builder = BuilderRegistry<VectorBuildInput<float>>::Instance().Create(
+        adapted.family, adapted.params);
+    ASSERT_NE(builder, nullptr);
+    const auto values = FloatData();
+    VectorBuildInput<float> input{
+        .physical_values = values,
+        .logical_rows = kRows,
+        .physical_rows = kRows,
+        .dim = kDim,
+        .owned_tensor =
+            knowhere::DataSet::AllocateTensor(values.size() * sizeof(float)),
+    };
+    EXPECT_THROW(std::move(*builder).Build(std::move(input)), SegcoreError);
+    EXPECT_NE(input.owned_tensor, nullptr);
+    EXPECT_EQ(input.physical_values.data(), values.data());
+}
+
 TEST(VectorFamilyEdgeTest, EmptyEmbeddingListsReturnDefaultReservation) {
     auto adapted = AdaptIndexType({
         .index_type = knowhere::IndexEnum::INDEX_FAISS_IDMAP,
@@ -481,6 +606,75 @@ TEST(VectorFamilyEdgeTest, EmptyEmbeddingListsReturnDefaultReservation) {
     });
     ASSERT_NE(artifact, nullptr);
     EXPECT_TRUE(scheduler.TryReserve());
+}
+
+TEST(VectorFamilyEdgeTest, CachedEmbeddingListsKeepEngineCountAndOffsets) {
+    auto adapted = AdaptIndexType({
+        .index_type = knowhere::IndexEnum::INDEX_HNSW_SQ,
+        .field_type = DataType::VECTOR_ARRAY,
+        .element_type = DataType::VECTOR_FLOAT,
+        .index_engine_version =
+            knowhere::Version::GetCurrentVersion().VersionNumber(),
+        .params = {{METRIC_TYPE, knowhere::metric::MAX_SIM},
+                   {DIM_KEY, kDim},
+                   {knowhere::indexparam::M, 16},
+                   {knowhere::indexparam::REFINE, true},
+                   {knowhere::indexparam::REFINE_TYPE, "FLAT"}},
+    });
+    adapted.params[INDEX_NUM_ROWS_KEY] = 3;
+    const std::array<size_t, 4> offsets{0, 2, 2, 2};
+    const auto values = FloatData(2);
+    TestArtifactData persisted;
+    auto resident =
+        BuildAndLoad(adapted,
+                     VectorBuildInput<float>{
+                         .physical_values = values,
+                         .logical_rows = 3,
+                         .physical_rows = 2,
+                         .dim = kDim,
+                         .embedding_offsets = std::span<const size_t>(offsets)},
+                     persisted);
+    ASSERT_NE(resident, nullptr);
+    for (const bool async : {false, true}) {
+        auto staging = storage::LocalDirectory::CreateOwned(
+            std::filesystem::temp_directory_path().string(),
+            "vector-array-cache-XXXXXX",
+            "vector array cache test");
+        storage::LoadOptions options;
+        options.params = adapted.params;
+        options.mmap_dir_path = staging->Path();
+        IndexCacheConfig cache{
+            staging->Path(),
+            cachinglayer::Meta{cachinglayer::StorageType::MEMORY,
+                               cachinglayer::CellIdMappingMode::IDENTICAL,
+                               cachinglayer::CellDataType::OTHER,
+                               CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                               true},
+            {1024 * 1024, 0},
+            {},
+            4096};
+        auto source = std::make_shared<TestArtifactSource>(
+            persisted, storage::Generation::V1V2);
+        auto index =
+            LoaderRegistry::Instance()
+                .Lookup(adapted.family)
+                .Load({OpenedIndexSource{LegacyIndexSource{source, async}},
+                       options,
+                       cache});
+        EXPECT_FALSE(index->Metadata().count.has_value());
+        OpContext ctx;
+        auto reader = index->CreateReader(&ctx);
+        EXPECT_TRUE(std::filesystem::is_empty(staging->Path()));
+        EXPECT_EQ(reader->Count(), resident->Count());
+        const auto* vectors = dynamic_cast<const IVectorReader*>(reader.get());
+        ASSERT_NE(vectors, nullptr);
+        const std::array<int64_t, 2> ids{0, 2};
+        const auto [bytes, result_offsets] = vectors->GetEmbListByIds(
+            GenIdsDataset(ids.size(), ids.data()), vectors->Metric());
+        EXPECT_EQ(result_offsets, (std::vector<size_t>{0, 2, 2}));
+        ASSERT_EQ(bytes.size(), values.size() * sizeof(float));
+        EXPECT_EQ(std::memcmp(bytes.data(), values.data(), bytes.size()), 0);
+    }
 }
 
 TEST(VectorFamilyEdgeTest, SparseExplicitAndImplicitEmptyRows) {
@@ -570,7 +764,9 @@ TEST(VectorFamilyEdgeTest, InterimIVFPQChunksBuildAddAndFilteredSearch) {
     auto base = LoaderRegistry::Instance()
                     .Lookup(adapted.family)
                     .Load({OpenedIndexSource{LegacyIndexSource{source, false}},
-                           options});
+                           options,
+                           milvus::index::test::TestIndexCacheConfig()})
+                    ->CreateReader(nullptr);
     ASSERT_NE(base, nullptr);
     const auto* reader = dynamic_cast<const IVectorReader*>(base.get());
     ASSERT_NE(reader, nullptr);
@@ -583,13 +779,74 @@ TEST(VectorFamilyEdgeTest, InterimIVFPQChunksBuildAddAndFilteredSearch) {
     reader->Search(GenDataset(1, kDim, values.data()),
                    SearchParams(profile),
                    BitsetView(filter),
-                   nullptr,
                    result);
     ASSERT_EQ(result.seg_offsets_.size(), 4);
     for (auto row : result.seg_offsets_) {
         EXPECT_GE(row, kRows / 2);
         EXPECT_LT(row, kRows);
     }
+}
+
+TEST(VectorFamilyEdgeTest, InterimNullableIVFFlatTrainsOnMergedPrefix) {
+    auto values = FloatData();
+    constexpr int64_t logical_rows = 2 * kRows;
+    std::array<bool, logical_rows> valid{};
+    for (int64_t i = 1; i < logical_rows; i += 2) {
+        valid[i] = true;
+    }
+    using Chunk = std::span<const float>;
+    const Chunk data(values);
+    const std::vector<float> first(values.begin(), values.begin() + 100 * kDim);
+    const std::array<Chunk, 6> chunks{Chunk{},
+                                      first,
+                                      Chunk{},
+                                      data.subspan(100 * kDim, 100 * kDim),
+                                      data.subspan(200 * kDim, 100 * kDim),
+                                      data.subspan(300 * kDim)};
+    Profile profile{"InterimNullableIVFFlat",
+                    knowhere::IndexEnum::INDEX_FAISS_IVFFLAT,
+                    "L2",
+                    DataType::VECTOR_FLOAT,
+                    kDim,
+                    {{knowhere::indexparam::NLIST, 16}},
+                    {}};
+    VectorMemBuilder<float> builder(
+        DataType::NONE,
+        profile.type,
+        profile.metric,
+        knowhere::Version::GetCurrentVersion().VersionNumber(),
+        kDim,
+        Adapt(profile, logical_rows).params);
+    auto artifact = std::move(builder).Build(InterimVectorBuildInput<float>{
+        .physical_chunks = chunks,
+        .logical_rows = logical_rows,
+        .physical_rows = kRows,
+        .dim = kDim,
+        .parent_validity = ValidityView::FromExpanded(valid.data()),
+        .build_threshold = 256,
+    });
+    auto engine = std::move(*artifact).IntoEngine();
+    auto& index = engine.native_index;
+    auto result = index.GetIndexMeta(knowhere::Json::object());
+    ASSERT_TRUE(result.has_value()) << result.what();
+    auto meta = knowhere::Json::parse(result.value()->GetJsonInfo())
+                    .get<knowhere::feder::ivfflat::IVFFlatMeta>();
+    // MatchNlist caps training at one centroid per 39 rows. Training on
+    // 100, 300 or all 512 physical rows produces 2, 7 or 13 lists.
+    EXPECT_EQ(meta.GetNlist(), 7);
+    EXPECT_EQ(meta.GetNtotal(), kRows);
+
+    // The last training row and first appended row straddle the merge.
+    const knowhere::Json search{
+        {knowhere::meta::METRIC_TYPE, profile.metric},
+        {knowhere::meta::TOPK, 1},
+        {knowhere::indexparam::NPROBE, meta.GetNlist()}};
+    auto hits = index.Search(
+        GenDataset(2, kDim, values.data() + 299 * kDim), search, BitsetView{});
+    ASSERT_TRUE(hits.has_value()) << hits.what();
+    ASSERT_NE(hits.value()->GetIds(), nullptr);
+    EXPECT_EQ(hits.value()->GetIds()[0], 599);
+    EXPECT_EQ(hits.value()->GetIds()[1], 601);
 }
 
 TEST(VectorFamilyEdgeTest, IVFFlatCCIteratorYieldsOffsetsAndDistances) {
@@ -614,7 +871,7 @@ TEST(VectorFamilyEdgeTest, IVFFlatCCIteratorYieldsOffsetsAndDistances) {
     ASSERT_NE(reader, nullptr);
     auto query = GenDataset(1, kDim, values.data() + 100 * kDim);
     auto prepared = reader->PrepareSearchParams(SearchParams(profile));
-    auto iterators = reader->Iterators(query, prepared, BitsetView{}, nullptr);
+    auto iterators = reader->Iterators(query, prepared, BitsetView{});
     ASSERT_TRUE(iterators.has_value()) << iterators.what();
     ASSERT_EQ(iterators.value().size(), 1);
     auto& iterator = iterators.value()[0];

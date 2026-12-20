@@ -23,9 +23,45 @@
 #include "index/contracts/build/IArtifactBuilder.h"
 #include "index/contracts/build/VectorBuildInput.h"
 #include "index/vector/KnowhereEngine.h"
+#include "index/vector/VectorMemArtifact.h"
 #include "knowhere/operands.h"
 
 namespace milvus::index {
+
+// Half-open prefix of non-empty physical rows, including the entire chunk
+// crossing the threshold. A single non-empty chunk is always borrowed.
+struct InterimBuildBatch {
+    size_t first = 0;
+    size_t end = 0;
+    int64_t rows = 0;
+
+    bool
+    NeedsMerge() const {
+        return end > first + 1;
+    }
+};
+
+// Both cache admission and the builder must use compact (non-null) row counts.
+template <typename RowsAt>
+InterimBuildBatch
+PlanInterimBuild(size_t count, int64_t threshold, RowsAt rows_at) {
+    InterimBuildBatch batch;
+    for (size_t i = 0; i < count; ++i) {
+        const auto rows = rows_at(i);
+        if (rows == 0) {
+            continue;
+        }
+        if (batch.rows == 0) {
+            batch.first = i;
+        }
+        batch.end = i + 1;
+        batch.rows += rows;
+        if (batch.rows >= threshold) {
+            break;
+        }
+    }
+    return batch;
+}
 
 // Complete chunked input used only by the sealed interim DataView path. The
 // ordered spans form one compact physical row domain. Build borrows them
@@ -40,11 +76,12 @@ struct InterimVectorBuildInput {
     int64_t physical_rows{0};
     int64_t dim{0};
     ValidityView parent_validity;
+    int64_t build_threshold{0};
 };
 
-// One-shot builder for resident knowhere families. The ordinary path borrows
-// one compact contiguous tensor synchronously and retains none of its input
-// views. The interim DataView overload likewise borrows a complete ordered set
+// One-shot builder for resident knowhere families. The ordinary path takes
+// an owned tensor or borrows a contiguous view for the synchronous call.
+// The interim DataView overload likewise borrows a complete ordered set
 // of chunk views for synchronous Build/Add; only the independently injected
 // callback, which owns its column pins, remains in the resulting engine.
 template <typename T>
@@ -79,10 +116,10 @@ class VectorMemBuilder final : public IArtifactBuilder<VectorBuildInput<T>> {
     TryReserveBuild(const BuildInputShape& shape) override;
 
     storage::ArtifactPtr
-        Build(const VectorBuildInput<T>& input) &&
+        Build(VectorBuildInput<T>&& input) &&
         override;
 
-    storage::ArtifactPtr
+    std::unique_ptr<VectorMemArtifact>
     Build(const InterimVectorBuildInput<T>& input) &&;
 
  private:

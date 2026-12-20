@@ -32,6 +32,8 @@ import (
 // parents leave it, all in one compact_version advance.
 type ChangeGroupDataViewEvent struct {
 	CollectionID int64
+	// PreserveHandoffBase is true only for a data-equivalent layout change.
+	PreserveHandoffBase bool
 	// NewSegments are the ready group members published by this batch. Their
 	// Manifest versions are resolved by the caller from the latest ManifestPath.
 	NewSegments []LoadableSegment
@@ -83,11 +85,15 @@ func (m *dataViewManager) PublishChange(ctx context.Context, event ChangeGroupDa
 		unlock()
 		return nil, nil, nil, err
 	}
-	if err := addSegments(next, event.NewSegments); err != nil {
+	if err := addSegments(next, event.NewSegments, 0); err != nil {
 		unlock()
 		return nil, nil, nil, err
 	}
 	if err := removeSegments(next, event.SupersededSegmentIDs); err != nil {
+		unlock()
+		return nil, nil, nil, err
+	}
+	if err := m.advanceTransformFrontiers(ctx, next, nil); err != nil {
 		unlock()
 		return nil, nil, nil, err
 	}
@@ -105,6 +111,11 @@ func (m *dataViewManager) PublishChange(ctx context.Context, event ChangeGroupDa
 		return view, commit, abort, nil
 	}
 	next.DataVersion = nextDataVersion(base, dataViewAdvanceCompact)
+	if event.PreserveHandoffBase {
+		next.MinimumHandoffDataVersion = inheritHandoffMinimumDataVersion(base, next.DataVersion)
+	} else {
+		next.MinimumHandoffDataVersion = cloneDataVersion(next.DataVersion)
+	}
 
 	// The published snapshot is incremental: next carries the base version's
 	// segments minus the superseded ones plus the new members, so its stats
@@ -183,8 +194,10 @@ func removeSegments(view *viewpb.DataViewOfCollection, segmentIDs []int64) error
 		for _, partition := range shard.GetPartitions() {
 			segments := partition.GetSegmentIds()
 			versions := partition.GetSegmentManifestVersions()
+			starts := partition.GetSegmentTransformStartAfterTimeticks()
 			keptSegments := segments[:0]
 			keptVersions := versions[:0]
+			keptStarts := starts[:0]
 			for idx, segmentID := range segments {
 				if _, ok := remove[segmentID]; ok {
 					continue
@@ -193,9 +206,13 @@ func removeSegments(view *viewpb.DataViewOfCollection, segmentIDs []int64) error
 				if idx < len(versions) {
 					keptVersions = append(keptVersions, versions[idx])
 				}
+				if idx < len(starts) {
+					keptStarts = append(keptStarts, starts[idx])
+				}
 			}
 			partition.SegmentIds = keptSegments
 			partition.SegmentManifestVersions = keptVersions
+			partition.SegmentTransformStartAfterTimeticks = keptStarts
 		}
 	}
 	return nil

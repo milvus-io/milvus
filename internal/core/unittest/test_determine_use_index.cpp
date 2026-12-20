@@ -25,6 +25,7 @@
 #include "exec/expression/LogicalBinaryExpr.h"
 #include "exec/expression/LogicalUnaryExpr.h"
 #include "expr/ITypeExpr.h"
+#include "index/Families.h"
 #include "plan/PlanNode.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/Types.h"
@@ -37,6 +38,37 @@ using namespace milvus;
 using namespace milvus::exec;
 using namespace milvus::query;
 using namespace milvus::segcore;
+
+TEST(IndexPathSelectionTest, RequireNestedRejectsRowDomainIndex) {
+    const FieldId field_id(101);
+    exec::ExprIndexRequirement requirement{
+        .field_id = field_id,
+        .reader = exec::RequiredReader::Predicate,
+        .value_type = DataType::VARCHAR,
+        .require_nested = true,
+    };
+    segcore::IndexCapabilityEntry row_entry{
+        .key = {field_id, segcore::IndexIdentity::PreBuiltIndex(1)},
+        .family = milvus::index::families::kBitmap,
+        .value_type = DataType::VARCHAR,
+        .caps = {.predicate = true, .nested = false, .exact = true},
+    };
+    const auto rejected = exec::DetermineExecPath(
+        requirement, segcore::FieldIndexCapability(field_id, {row_entry}));
+    EXPECT_EQ(rejected.path, exec::ExprExecPath::RawData);
+    EXPECT_FALSE(rejected.key.has_value());
+
+    auto nested_entry = row_entry;
+    nested_entry.key.identity = segcore::IndexIdentity::PreBuiltIndex(2);
+    nested_entry.caps.nested = true;
+    nested_entry.caps.exact = false;
+    const auto accepted = exec::DetermineExecPath(
+        requirement,
+        segcore::FieldIndexCapability(field_id, {row_entry, nested_entry}));
+    EXPECT_EQ(accepted.path, exec::ExprExecPath::ScalarIndex);
+    ASSERT_TRUE(accepted.key.has_value());
+    EXPECT_TRUE(accepted.key->identity == nested_entry.key.identity);
+}
 
 class DetermineExecPathTest : public ::testing::Test {
  protected:
@@ -79,8 +111,8 @@ class DetermineExecPathTest : public ::testing::Test {
         load_index_info.index_params =
             GenIndexParams(int64_index.get(), "sort");
         SetTestIndexMetadata(load_index_info, *int64_index, "sort");
-        load_index_info.cache_index =
-            CreateTestCacheIndex("test_int64", std::move(int64_index));
+        load_index_info.index =
+            CreateTestIndex("test_int64", std::move(int64_index));
         segment->LoadIndex(load_index_info);
 
         return SegmentSealedSPtr(segment.release());
@@ -612,13 +644,9 @@ TEST_F(DetermineExecPathTest, FeatureBits_UsesLogicalSchemaForInternalFilters) {
     auto segment = CreateSegmentWithInt64Index();
     auto expr = MakeUnaryRangeExpr(
         int64_fid_, DataType::INT64, proto::plan::OpType::Equal, 42);
-    for (bool ttl : {true, false}) {
+    {
         auto logical = std::make_shared<Schema>(*schema_);
-        if (ttl) {
-            logical->set_ttl_field_id(int64_fid_);
-        } else {
-            logical->set_namespace_field_id(int64_fid_);
-        }
+        logical->set_ttl_field_id(int64_fid_);
         auto recorder = std::make_shared<FeatureRecorder>();
         auto compiled =
             CompileWithRecorder({expr}, segment.get(), N_, recorder, logical);

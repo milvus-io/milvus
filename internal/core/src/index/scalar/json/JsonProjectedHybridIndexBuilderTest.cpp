@@ -119,10 +119,10 @@ TEST(JsonProjectedHybridIndexBuilderTest, LowCardinalityStringsSelectBitmap) {
     ASSERT_NO_FATAL_FAILURE(ExpectSelector(persisted, ScalarIndexType::BITMAP));
     const auto& backend = ScalarReaderBackends().Get<std::string_view>(
         "JsonProjectedHybridVarchar");
-    auto reader = OpenV3(backend,
-                         persisted,
-                         {.row_count = static_cast<int64_t>(raw.size()),
-                          .values = {{JSON_PATH, "/x"}}});
+    auto reader =
+        OpenV3(backend,
+               persisted,
+               {.row_count = raw.size(), .values = {{JSON_PATH, "/x"}}});
     ASSERT_NE(reader, nullptr);
     const auto* json = dynamic_cast<const IJsonIndexReader*>(reader.get());
     ASSERT_NE(json, nullptr);
@@ -151,10 +151,10 @@ TEST(JsonProjectedHybridIndexBuilderTest, HighCardinalityNumbersSelectSorted) {
         ExpectSelector(persisted, ScalarIndexType::STLSORT));
     const auto& backend =
         ScalarReaderBackends().Get<double>("JsonProjectedHybridDouble");
-    auto reader = OpenV3(backend,
-                         persisted,
-                         {.row_count = static_cast<int64_t>(raw.size()),
-                          .values = {{JSON_PATH, "/n"}}});
+    auto reader =
+        OpenV3(backend,
+               persisted,
+               {.row_count = raw.size(), .values = {{JSON_PATH, "/n"}}});
     ASSERT_NE(reader, nullptr);
     const auto* json = dynamic_cast<const IJsonIndexReader*>(reader.get());
     ASSERT_NE(json, nullptr);
@@ -181,10 +181,10 @@ TEST(JsonProjectedHybridIndexBuilderTest,
     ASSERT_NO_FATAL_FAILURE(ExpectSelector(persisted, ScalarIndexType::BITMAP));
     const auto& backend =
         ScalarReaderBackends().Get<double>("JsonProjectedHybridDouble");
-    auto reader = OpenV3(backend,
-                         persisted,
-                         {.row_count = static_cast<int64_t>(raw.size()),
-                          .values = {{JSON_PATH, "/v"}}});
+    auto reader =
+        OpenV3(backend,
+               persisted,
+               {.row_count = raw.size(), .values = {{JSON_PATH, "/v"}}});
     ASSERT_NE(reader, nullptr);
     const auto* json = dynamic_cast<const IJsonIndexReader*>(reader.get());
     ASSERT_NE(json, nullptr);
@@ -374,13 +374,11 @@ TEST(JsonProjectedHybridIndexBuilderTest,
     }
 }
 
-TEST(JsonProjectedHybridIndexBuilderTest, FullJsonKeepsInvertedFamily) {
-    const auto adapted =
-        AdaptIndexType({.index_type = INVERTED_INDEX_TYPE,
-                        .field_type = DataType::JSON,
-                        .params = {{JSON_PATH, ""}, {JSON_CAST_TYPE, "JSON"}}});
-    EXPECT_EQ(adapted.family, families::kJsonFlat);
-    for (const auto& index_type : {HYBRID_INDEX_TYPE, ASCENDING_SORT}) {
+TEST(JsonProjectedHybridIndexBuilderTest, FullJsonHasNoPhysicalIndex) {
+    for (const auto& index_type : {INVERTED_INDEX_TYPE,
+                                   NGRAM_INDEX_TYPE,
+                                   HYBRID_INDEX_TYPE,
+                                   ASCENDING_SORT}) {
         ExpectSegcoreError(ErrorCode::Unsupported, [&] {
             static_cast<void>(AdaptIndexType(
                 {.index_type = index_type,

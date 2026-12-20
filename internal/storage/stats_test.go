@@ -448,11 +448,149 @@ func TestBM25DeserializeTruncatedBoundaries(t *testing.T) {
 			if n >= 28 {
 				assert.Equal(t, int32(2), stats.rowsWithToken.get(7))
 			}
-			// Slice deserialization historically ignores an incomplete tail.
-			if n >= 20 {
-				want = nil
-			}
 			assert.Equal(t, want, NewBM25Stats().Deserialize(data[:n]))
+		})
+	}
+}
+
+func TestPrimaryKeyStatsBounds(t *testing.T) {
+	tests := []struct {
+		name    string
+		fields  string
+		pkType  schemapb.DataType
+		min     PrimaryKey
+		max     PrimaryKey
+		wantErr bool
+	}{
+		{name: "varchar absent max", fields: `"pkType":21,"minPk":"alice"`, pkType: schemapb.DataType_VarChar, min: NewVarCharPrimaryKey("alice")},
+		{name: "varchar null min and empty max", fields: `"pkType":21,"minPk":null,"maxPk":""`, pkType: schemapb.DataType_VarChar, max: NewVarCharPrimaryKey("")},
+		{name: "varchar empty min and null max", fields: `"pkType":21,"minPk":"","maxPk":null`, pkType: schemapb.DataType_VarChar, min: NewVarCharPrimaryKey("")},
+		{name: "varchar wrong min type", fields: `"pkType":21,"minPk":42,"maxPk":"alice"`, wantErr: true},
+		{name: "varchar wrong max type", fields: `"pkType":21,"minPk":"alice","maxPk":false`, wantErr: true},
+		{name: "modern int64 typed zero", fields: `"pkType":5,"minPk":0,"maxPk":0,"min":-1,"max":1`, pkType: schemapb.DataType_Int64, min: NewInt64PrimaryKey(0), max: NewInt64PrimaryKey(0)},
+		{name: "modern int64 absent and null overrides", fields: `"pkType":5,"maxPk":null,"min":-1,"max":1`, pkType: schemapb.DataType_Int64, min: NewInt64PrimaryKey(-1), max: NewInt64PrimaryKey(1)},
+		{name: "modern int64 missing deprecated bounds despite typed overrides", fields: `"pkType":5,"minPk":-1,"maxPk":1`, wantErr: true},
+		{name: "modern int64 missing deprecated max", fields: `"pkType":5,"min":0,"maxPk":1`, wantErr: true},
+		{name: "modern int64 null deprecated min", fields: `"pkType":5,"min":null,"max":1,"minPk":0`, wantErr: true},
+		{name: "modern int64 wrong typed bound", fields: `"pkType":5,"min":0,"max":3,"maxPk":"3"`, wantErr: true},
+		{name: "legacy int64 only deprecated bounds", fields: `"min":0,"max":5`, pkType: schemapb.DataType_Int64, min: NewInt64PrimaryKey(0), max: NewInt64PrimaryKey(5)},
+		{name: "legacy int64 null type and one typed override", fields: `"pkType":null,"min":-5,"max":7,"minPk":0`, pkType: schemapb.DataType_Int64, min: NewInt64PrimaryKey(0), max: NewInt64PrimaryKey(7)},
+		{name: "legacy int64 zero type and null override", fields: `"pkType":0,"min":-5,"max":7,"minPk":null,"maxPk":0`, pkType: schemapb.DataType_Int64, min: NewInt64PrimaryKey(-5), max: NewInt64PrimaryKey(0)},
+		{name: "legacy int64 negative type with valid bounds", fields: `"pkType":-1,"min":-1,"max":0`, pkType: schemapb.DataType_Int64, min: NewInt64PrimaryKey(-1), max: NewInt64PrimaryKey(0)},
+		{name: "legacy int64 missing deprecated min", fields: `"pkType":-1,"max":0`, wantErr: true},
+		{name: "legacy int64 null deprecated max", fields: `"min":0,"max":null`, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			original := PrimaryKeyStats{
+				FieldID: 2,
+				PkType:  int64(schemapb.DataType_VarChar),
+				MinPk:   NewVarCharPrimaryKey("old min"),
+				MaxPk:   NewVarCharPrimaryKey("old max"),
+			}
+			stats := original
+			err := json.Unmarshal([]byte(`{"fieldID":1,`+tt.fields+`}`), &stats)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Equal(t, original, stats)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, int64(tt.pkType), stats.PkType)
+			assert.Equal(t, tt.min, stats.MinPk)
+			assert.Equal(t, tt.max, stats.MaxPk)
+		})
+	}
+}
+
+func TestPrimaryKeyStatsReuse(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		fields  string
+		wantErr bool
+	}{
+		{name: "absent fields", fields: `"fieldID":2,"pkType":21`},
+		{name: "null fields", fields: `"fieldID":2,"pkType":21,"min":null,"max":null,"minPk":null,"maxPk":null,"bfType":null,"bf":null`},
+		{name: "missing field ID", fields: `"pkType":5`, wantErr: true},
+		{name: "null field ID", fields: `"fieldID":null,"pkType":5`, wantErr: true},
+		{name: "invalid bloom filter type", fields: `"fieldID":2,"pkType":5,"min":3,"max":4,"minPk":3,"maxPk":4,"bfType":"bad"`, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			original := PrimaryKeyStats{
+				FieldID: 1,
+				PkType:  int64(schemapb.DataType_Int64),
+				Min:     -1,
+				Max:     1,
+				MinPk:   NewInt64PrimaryKey(-1),
+				MaxPk:   NewInt64PrimaryKey(1),
+				BFType:  bloomfilter.BlockedBF,
+				BF:      bloomfilter.NewBloomFilterWithType(2, 0.01, bloomfilter.BlockBFName),
+			}
+			stats := original
+			err := json.Unmarshal([]byte(`{`+tt.fields+`}`), &stats)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Equal(t, original, stats)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, PrimaryKeyStats{FieldID: 2, PkType: int64(schemapb.DataType_VarChar)}, stats)
+		})
+	}
+}
+
+func TestBM25Stats_Deserialize(t *testing.T) {
+	payload := func(numRow, numToken int64, tail ...any) []byte {
+		buf := new(bytes.Buffer)
+		binary.Write(buf, common.Endian, int32(0)) // version
+		binary.Write(buf, common.Endian, numRow)
+		binary.Write(buf, common.Endian, numToken)
+		for _, v := range tail {
+			binary.Write(buf, common.Endian, v)
+		}
+		return buf.Bytes()
+	}
+
+	original := NewBM25Stats()
+	for i := uint32(0); i < 50; i++ {
+		original.Append(map[uint32]float32{i: 1})
+	}
+	wellFormed, err := original.Serialize()
+	assert.NoError(t, err)
+
+	cases := []struct {
+		name    string
+		data    []byte
+		wantErr bool
+		numRow  int64
+	}{
+		{"roundtrip", wellFormed, false, original.NumRow()},
+		{"empty_tokens", payload(5, 0), false, 5},
+		{"truncated_header", make([]byte, 10), true, 0},
+		// The header counts a token whose entry is cut short. Dropping that
+		// entry would leave numRow/numToken describing a token missing from
+		// rowsWithToken, and BuildIDF scores a missing token at the formula
+		// maximum rather than degrading it.
+		{"truncated_value", payload(1, 1, uint32(42), int16(1)), true, 0},
+		{"truncated_key", payload(1, 1, uint16(42)), true, 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stats := NewBM25Stats()
+			err := stats.Deserialize(tc.data)
+			if tc.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+				assert.Equal(t, tc.numRow, stats.NumRow())
+			}
+
+			// Both parsers read the same wire format, so they must agree.
+			readerErr := NewBM25Stats().DeserializeFromReader(bytes.NewReader(tc.data))
+			assert.Equal(t, readerErr != nil, err != nil,
+				"Deserialize and DeserializeFromReader disagree on %d bytes: bytes=%v reader=%v",
+				len(tc.data), err, readerErr)
 		})
 	}
 }

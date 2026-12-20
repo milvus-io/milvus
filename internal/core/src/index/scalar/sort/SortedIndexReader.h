@@ -20,16 +20,21 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <vector>
+#include <variant>
+#include "cachinglayer/CacheSlot.h"
 
 #include "common/Types.h"
+#include "index/contracts/IIndex.h"
 #include "index/contracts/query/IIndexReaderBase.h"
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/IPatternMatchReader.h"
+#include "index/contracts/query/IPkLookupReader.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/contracts/query/IScalarValueReader.h"
 #include "index/scalar/sort/IndexStructure.h"
@@ -79,6 +84,33 @@ struct SortedStringPostingView {
     At(size_t index) const;
 };
 
+// A packed string or posting offset table stores each entry's section offset
+// modulo 2^32. Adjacent entries differ by 4 + payload bytes, and the writer
+// keeps that difference in [4, 2^32), so a stored offset smaller than its
+// predecessor marks exactly one wrap. The table keeps only the wrap positions,
+// about one per 4 GiB of section bytes.
+class SortedStringOffsetTable {
+ public:
+    // Validates a little-endian uint32 offset table and records its wraps.
+    // Throws DataFormatBroken if the first offset is not 0 or if two adjacent
+    // offsets differ by less than 4 bytes.
+    static SortedStringOffsetTable
+    Scan(const uint8_t* table, size_t count);
+
+    // Returns the true section offset of entry `index` from its stored value.
+    uint64_t
+    Unwrap(size_t index, uint32_t stored) const;
+
+    size_t
+    WrapCount() const {
+        return wraps_.size();
+    }
+
+ private:
+    // Sorted indexes i where stored[i] < stored[i - 1].
+    std::vector<uint32_t> wraps_;
+};
+
 // Parsed string dictionary/posting representation shared by the reader and
 // artifact serializer. Implementations may own heap vectors or packed mmap
 // bytes; query signatures never expose that load-time choice.
@@ -94,6 +126,11 @@ class SortedStringLayout {
 
     virtual SortedStringPostingView
     Posting(size_t index) const = 0;
+
+    // Total rows in postings [begin, end). Used only to choose a query
+    // strategy, so a corrupt payload may yield any value here.
+    virtual size_t
+    PostingRows(size_t begin, size_t end) const;
 
     virtual int64_t
     MemoryUsage() const = 0;
@@ -146,29 +183,40 @@ class SortedStorageView {
 
     explicit SortedStorageView(OpenArgs args);
 
-    void
-    ApplyMembership(TargetBitmap& result,
-                    size_t n,
-                    const T* values,
-                    bool match) const;
+    // Rows holding any of `values` (match), or valid rows holding none of
+    // them (!match). `positions` is as for Range.
+    TargetBitmap
+    Membership(size_t count,
+               const TargetBitmap& validity,
+               const int32_t* positions,
+               size_t n,
+               const T* values,
+               bool match) const;
 
-    void
-    SetEqual(TargetBitmap& result, const T& value) const;
+    // O(log n) point membership without materializing a full-row bitmap
+    // (SORTED-equivalent PK lookup, design 20261119).
+    bool
+    Contain(const T& value) const;
 
-    void
-    ClearEqual(TargetBitmap& result, const T& value) const;
+    // PK-ordered find_first_n over the sorted data (design 20261119).
+    // bitset: 1 = filtered out, 0 = passes; returns PK-ordered row offsets
+    // and whether more passing rows remain beyond the limit.
+    std::pair<std::vector<int64_t>, bool>
+    FindFirstN(int64_t limit, const BitsetTypeView& bitset) const;
 
+    // `positions` is the row -> position map (SortedReaderState
+    // idx_to_offsets) when every row has at most one value, else nullptr.
     TargetBitmap
     Range(size_t count,
           const TargetBitmap& validity,
-          bool value_lookup,
+          const int32_t* positions,
           const T& value,
           CompareOp op) const;
 
     TargetBitmap
     Range(size_t count,
           const TargetBitmap& validity,
-          bool value_lookup,
+          const int32_t* positions,
           const T& lo,
           bool lo_inc,
           const T& hi,
@@ -180,9 +228,6 @@ class SortedStorageView {
     bool
     ValidReverseIndex(int32_t index) const;
 
-    bool
-    Empty() const;
-
     int64_t
     MemoryUsage() const;
 
@@ -192,6 +237,14 @@ class SortedStorageView {
  private:
     bool
     ShouldSkip(const T& lower, const T& upper, CompareOp op) const;
+
+    // Rows whose values sit at sorted positions [first, last).
+    TargetBitmap
+    SelectPositions(size_t count,
+                    const TargetBitmap& validity,
+                    const int32_t* positions,
+                    const IndexStructure<T>* first,
+                    const IndexStructure<T>* last) const;
 
     OpenArgs data_;
 };
@@ -205,29 +258,38 @@ class SortedStorageView<std::string_view> {
 
     explicit SortedStorageView(OpenArgs args);
 
-    void
-    ApplyMembership(TargetBitmap& result,
-                    size_t n,
-                    const std::string_view* values,
-                    bool match) const;
+    // Rows holding any of `values` (match), or valid rows holding none of
+    // them (!match). `positions` is as for Range.
+    TargetBitmap
+    Membership(size_t count,
+               const TargetBitmap& validity,
+               const int32_t* positions,
+               size_t n,
+               const std::string_view* values,
+               bool match) const;
 
-    void
-    SetEqual(TargetBitmap& result, const std::string_view& value) const;
+    // O(log n) point membership without materializing a full-row bitmap
+    // (SORTED-equivalent PK lookup, design 20261119).
+    bool
+    Contain(const std::string_view& value) const;
 
-    void
-    ClearEqual(TargetBitmap& result, const std::string_view& value) const;
+    // PK-ordered find_first_n over the sorted string layout (design 20261119).
+    std::pair<std::vector<int64_t>, bool>
+    FindFirstN(int64_t limit, const BitsetTypeView& bitset) const;
 
+    // `positions` is the row -> unique value ordinal map (SortedReaderState
+    // idx_to_offsets) when every row has at most one value, else nullptr.
     TargetBitmap
     Range(size_t count,
           const TargetBitmap& validity,
-          bool value_lookup,
+          const int32_t* positions,
           const std::string_view& value,
           CompareOp op) const;
 
     TargetBitmap
     Range(size_t count,
           const TargetBitmap& validity,
-          bool value_lookup,
+          const int32_t* positions,
           const std::string_view& lo,
           bool lo_inc,
           const std::string_view& hi,
@@ -249,15 +311,77 @@ class SortedStorageView<std::string_view> {
     PatternMatch(size_t count, std::string_view pattern, PatternOp op) const;
 
  private:
+    // Rows whose values have unique ordinals [begin, end).
+    TargetBitmap
+    SelectValues(size_t count,
+                 const int32_t* positions,
+                 size_t begin,
+                 size_t end) const;
+
     std::shared_ptr<const SortedStringLayout> layout_;
 };
 
 }  // namespace sorted_reader_detail
 
+/** @brief Keeps sorted values, validity and reverse offsets in one cache cell. */
+template <typename T>
+struct SortedIndexStorage {
+    struct OpenArgs {
+        sorted_reader_detail::SortedReaderState state;
+        typename sorted_reader_detail::SortedStorageView<T>::OpenArgs storage;
+    };
+
+    explicit SortedIndexStorage(OpenArgs args);
+
+    cachinglayer::ResourceUsage
+    CellByteSize() const;
+
+    sorted_reader_detail::SortedReaderState state;
+    sorted_reader_detail::SortedStorageView<T> values;
+    std::shared_ptr<const TargetBitmap> json_exists;
+};
+
+template <typename T>
+class SortedIndexReader;
+
+/** @brief Owns a sorted storage version shared by request readers. */
+template <typename T>
+class SortedIndex final : public IIndex,
+                          public std::enable_shared_from_this<SortedIndex<T>> {
+ public:
+    explicit SortedIndex(typename SortedIndexStorage<T>::OpenArgs args);
+    explicit SortedIndex(std::shared_ptr<const SortedIndexStorage<T>> storage);
+    SortedIndex(
+        std::shared_ptr<cachinglayer::CacheSlot<SortedIndexStorage<T>>> slot,
+        IndexMetadata metadata);
+
+    IndexMetadata
+    Metadata() const override;
+
+    IIndexReaderBasePtr
+    CreateReader(milvus::OpContext* op_ctx) const override;
+
+    void
+    CancelWarmup() const override;
+
+ private:
+    friend class SortedIndexReader<T>;
+    friend class JsonPathIndex;
+    std::shared_ptr<const SortedIndexStorage<T>>
+    PinStorage(milvus::OpContext* op_ctx) const;
+
+    struct CachedStorage {
+        std::shared_ptr<cachinglayer::CacheSlot<SortedIndexStorage<T>>> slot;
+        IndexMetadata metadata;
+    };
+    std::variant<std::shared_ptr<const SortedIndexStorage<T>>, CachedStorage>
+        storage_;
+};
+
 template <typename T>
 class SortedIndexReader final
     : public IIndexReaderBase,
-      public IScalarPredicateReader<T>,
+      public IPkLookupReader<T>,
       public IScalarValueReader<T>,
       public INullReader,
       public PatternMatchReaderAdapter<SortedIndexReader<T>, T> {
@@ -265,14 +389,16 @@ class SortedIndexReader final
     static_assert(std::is_arithmetic_v<T> ||
                   std::is_same_v<T, std::string_view>);
 
-    struct OpenArgs {
-        sorted_reader_detail::SortedReaderState state;
-        typename sorted_reader_detail::SortedStorageView<T>::OpenArgs storage;
-    };
+    using OpenArgs = typename SortedIndexStorage<T>::OpenArgs;
 
     explicit SortedIndexReader(OpenArgs args);
 
     ~SortedIndexReader() override;
+
+    void
+    Prefetch() const override {
+        (void)GetStorage();
+    }
 
     ReaderCaps
     Caps() const override;
@@ -286,12 +412,6 @@ class SortedIndexReader final
     DataType
     ValueType() const override;
 
-    int64_t
-    MemoryUsage() const override;
-
-    cachinglayer::ResourceUsage
-    CellByteSize() const override;
-
     TargetBitmap
     In(size_t n, const T* values) const override;
 
@@ -304,8 +424,18 @@ class SortedIndexReader final
     TargetBitmap
     Range(const T& lo, bool lo_inc, const T& hi, bool hi_inc) const override;
 
+    // IPkLookupReader: SORTED-equivalent PK lookup ops (design 20261119).
+    bool
+    Contain(const T& value) const override;
+
+    std::pair<std::vector<int64_t>, bool>
+    FindFirstN(int64_t limit, const BitsetTypeView& bitset) const override;
+
     std::optional<owned_t<T>>
     Lookup(int64_t offset) const override;
+
+    bool
+    HasValueLookup() const override;
 
     void
     Gather(const int64_t* offsets,
@@ -320,6 +450,10 @@ class SortedIndexReader final
     IsNotNull() const override;
 
  private:
+    friend class SortedIndex<T>;
+    SortedIndexReader(std::shared_ptr<const SortedIndex<T>> index,
+                      milvus::OpContext* op_ctx);
+
     template <typename Derived, typename U, bool DelegateShouldUseForOp>
     friend class PatternMatchReaderAdapter;
 
@@ -327,11 +461,22 @@ class SortedIndexReader final
               std::enable_if_t<std::is_same_v<U, std::string_view>, int> = 0>
     TargetBitmap
     PatternMatchImpl(std::string_view pattern, PatternOp op) const {
-        return storage_.PatternMatch(state_.total_num_rows, pattern, op);
+        const auto& storage = GetStorage();
+        return storage->values.PatternMatch(
+            storage->state.total_num_rows, pattern, op);
     }
 
-    sorted_reader_detail::SortedReaderState state_;
-    sorted_reader_detail::SortedStorageView<T> storage_;
+    const std::shared_ptr<const SortedIndexStorage<T>>&
+    GetStorage() const {
+        std::call_once(storage_once_,
+                       [this] { storage_ = index_->PinStorage(op_ctx_); });
+        return storage_;
+    }
+
+    std::shared_ptr<const SortedIndex<T>> index_;
+    milvus::OpContext* const op_ctx_;
+    mutable std::once_flag storage_once_;
+    mutable std::shared_ptr<const SortedIndexStorage<T>> storage_;
 };
 
 }  // namespace milvus::index

@@ -2,7 +2,9 @@ package grpcquerynode
 
 import (
 	"context"
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -40,7 +43,10 @@ func newBatchMetadataTestProvider(t *testing.T, ctx context.Context, call func(c
 func batchMetadataSuccess(req *querypb.GetQueryViewSegmentLoadInfoRequest) *querypb.GetQueryViewSegmentLoadInfoResponse {
 	response := &querypb.GetQueryViewSegmentLoadInfoResponse{Status: merr.Success(), IndexInfoList: []*indexpb.IndexInfo{{IndexID: 99}}}
 	for _, id := range req.SegmentIDs {
-		response.Results = append(response.Results, &querypb.QueryViewSegmentLoadInfoResult{SegmentID: id, Status: merr.Success(), LoadInfo: &querypb.SegmentLoadInfo{CollectionID: req.CollectionID, SegmentID: id, ManifestPath: "segment/_metadata/manifest-1.avro", TransformStartAfterTimetick: 100}})
+		response.Results = append(response.Results, &querypb.QueryViewSegmentLoadInfoResult{SegmentID: id, Status: merr.Success(), LoadInfo: &querypb.SegmentLoadInfo{
+			CollectionID: req.CollectionID, SegmentID: id, ManifestPath: "segment/_metadata/manifest-1.avro", TransformStartAfterTimetick: 100,
+			IndexInfos: []*querypb.FieldIndexInfo{{FieldID: 100, IndexID: 100 + id}},
+		}})
 	}
 	return response
 }
@@ -55,16 +61,23 @@ func TestQueryViewMetadataBatchGrouping(t *testing.T) {
 			calls = append(calls, proto.Clone(req).(*querypb.GetQueryViewSegmentLoadInfoRequest))
 			mu.Unlock()
 			resp := batchMetadataSuccess(req)
+			if req.GetCollectionID() == 2 {
+				resp.IndexInfoList = nil
+			}
 			for _, result := range resp.Results {
 				if result.SegmentID == 2 {
 					result.Status = merr.Status(merr.WrapErrSegmentNotFound(2))
 					result.LoadInfo = nil
 				}
+				if result.SegmentID == 3 || result.SegmentID == 5 {
+					result.ManifestIndexes = &querypb.QueryViewManifestIndexes{}
+					result.LoadInfo.IndexInfos = nil
+				}
 			}
 			return resp, nil
 		})
 		var wg sync.WaitGroup
-		for _, item := range [][2]int64{{1, 1}, {1, 1}, {1, 2}, {1, 3}, {2, 4}} {
+		for _, item := range [][2]int64{{1, 1}, {1, 1}, {1, 2}, {1, 3}, {2, 4}, {2, 5}} {
 			wg.Go(func() {
 				snapshot, err := provider.GetQueryViewSegmentLoadInfo(t.Context(), item[0], item[1])
 				if item[1] == 2 {
@@ -74,7 +87,19 @@ func TestQueryViewMetadataBatchGrouping(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, item[0], snapshot.LoadInfo.CollectionID)
 				require.Equal(t, item[1], snapshot.LoadInfo.SegmentID)
-				require.EqualValues(t, 99, snapshot.IndexInfos[0].IndexID)
+				if item[1] == 3 || item[1] == 5 {
+					require.NotNil(t, snapshot.ManifestIndexes)
+					require.Empty(t, snapshot.LoadInfo.GetIndexInfos())
+					if item[1] == 3 {
+						require.True(t, snapshot.LiveIndexIDs.Contain(99))
+					} else {
+						require.Empty(t, snapshot.LiveIndexIDs)
+					}
+					return
+				}
+				require.Nil(t, snapshot.ManifestIndexes)
+				require.Empty(t, snapshot.LiveIndexIDs)
+				require.EqualValues(t, 100+item[1], snapshot.LoadInfo.IndexInfos[0].IndexID)
 			})
 		}
 		synctest.Wait()
@@ -82,11 +107,95 @@ func TestQueryViewMetadataBatchGrouping(t *testing.T) {
 		wg.Wait()
 		require.Len(t, calls, 2)
 		for _, req := range calls {
+			require.True(t, req.GetResolveManifestIndexesLocally())
 			if req.CollectionID == 1 {
 				require.ElementsMatch(t, []int64{1, 2, 3}, req.SegmentIDs)
 			} else {
-				require.Equal(t, []int64{4}, req.SegmentIDs)
+				require.ElementsMatch(t, []int64{4, 5}, req.SegmentIDs)
 			}
+		}
+		require.Empty(t, provider.pending)
+	})
+}
+
+func TestQueryViewMetadataBatchConcurrentSnapshotsRetainSegmentArtifacts(t *testing.T) {
+	paramtable.Init()
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int64
+		startReaders := make(chan struct{})
+		provider := newBatchMetadataTestProvider(t, t.Context(), func(_ context.Context, req *querypb.GetQueryViewSegmentLoadInfoRequest) (*querypb.GetQueryViewSegmentLoadInfoResponse, error) {
+			generation := calls.Add(1)
+			if generation == 2 {
+				close(startReaders)
+			}
+			response := batchMetadataSuccess(req)
+			for _, result := range response.Results {
+				index := result.LoadInfo.IndexInfos[0]
+				index.IndexID += generation * 1000
+				index.IndexFilePaths = []string{fmt.Sprintf("index/%d/%d", result.SegmentID, generation)}
+				index.IndexParams = []*commonpb.KeyValuePair{{Key: "generation", Value: fmt.Sprint(generation)}}
+			}
+			return response, nil
+		})
+		type result struct {
+			segmentID int64
+			info      *querypb.SegmentLoadInfo
+			err       error
+		}
+		readBatch := func() map[int64]*querypb.SegmentLoadInfo {
+			results := make(chan result, 16)
+			var waiters sync.WaitGroup
+			for waiter := range 16 {
+				segmentID := int64(waiter%2 + 1)
+				waiters.Go(func() {
+					snapshot, err := provider.GetQueryViewSegmentLoadInfo(t.Context(), 1, segmentID)
+					results <- result{segmentID: segmentID, info: snapshot.LoadInfo, err: err}
+				})
+			}
+			synctest.Wait()
+			time.Sleep(queryViewMetadataBatchWait)
+			waiters.Wait()
+			close(results)
+			infos := make(map[int64]*querypb.SegmentLoadInfo)
+			for item := range results {
+				require.NoError(t, item.err)
+				if previous := infos[item.segmentID]; previous != nil {
+					require.Same(t, previous, item.info, "waiters in one batch share the immutable segment snapshot")
+				}
+				infos[item.segmentID] = item.info
+			}
+			return infos
+		}
+		first := readBatch()
+		require.EqualValues(t, 1, calls.Load())
+		expected := make(map[int64]*querypb.SegmentLoadInfo)
+		for id, info := range first {
+			expected[id] = proto.Clone(info).(*querypb.SegmentLoadInfo)
+		}
+		var changed atomic.Bool
+		var readers sync.WaitGroup
+		for range 4 {
+			readers.Go(func() {
+				<-startReaders
+				for range 256 {
+					for id, info := range first {
+						if !proto.Equal(info, expected[id]) {
+							changed.Store(true)
+						}
+					}
+				}
+			})
+		}
+		second := readBatch()
+		readers.Wait()
+		require.EqualValues(t, 2, calls.Load())
+		require.False(t, changed.Load(), "a later batch changed artifacts held by an earlier consumer")
+		for id, info := range second {
+			require.NotSame(t, first[id], info)
+			require.EqualValues(t, 2100+id, info.IndexInfos[0].IndexID)
+			require.Equal(t, []string{fmt.Sprintf("index/%d/2", id)}, info.IndexInfos[0].IndexFilePaths)
+			require.Equal(t, "2", info.IndexInfos[0].IndexParams[0].Value)
+			require.True(t, proto.Equal(first[id], expected[id]))
 		}
 		require.Empty(t, provider.pending)
 	})

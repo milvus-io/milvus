@@ -13,7 +13,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	mixcoordclient "github.com/milvus-io/milvus/internal/distributed/mixcoord/client"
-	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
@@ -26,7 +25,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
-func TestSchemaAlignmentPublishesMagicAfterPersistence(t *testing.T) {
+func TestSchemaAlignmentUpdatesMatchingVersion(t *testing.T) {
 	for _, tc := range []struct{ name, beforeTTL, afterTTL string }{
 		{"add TTL", "", "60"}, {"change TTL", "30", "60"}, {"remove TTL", "30", ""},
 	} {
@@ -68,45 +67,15 @@ func TestSchemaAlignmentPublishesMagicAfterPersistence(t *testing.T) {
 				return coordinatorSchema, nil
 			}).Build()
 			defer describe.UnPatch()
-			failSave := true
-			var persisted *streamingpb.VChannelMeta
-			var persistedCheckpoint *streamingpb.WALCheckpoint
-			save := mockey.Mock((*legacyMigrationCatalog).SaveRecoverySnapshot).To(func(_ *legacyMigrationCatalog, _ context.Context, _ string, snapshot *metastore.WALRecoverySnapshot) error {
-				// Capture owned values inside the callback, not the patched argument.
-				persisted = proto.Clone(snapshot.VChannels["v1"]).(*streamingpb.VChannelMeta)
-				persistedCheckpoint = proto.Clone(snapshot.ConsumeCheckpoint).(*streamingpb.WALCheckpoint)
-				require.Len(t, snapshot.VChannels, 2)
-				require.EqualValues(t, utility.RecoveryMagicSchemaMetadataAligned, persistedCheckpoint.RecoveryMagic)
-				require.EqualValues(t, utility.RecoveryMagicRecoveryStorageV2, store.checkpoint.Magic)
-				if failSave {
-					return merr.WrapErrServiceUnavailableMsg("injected save failure")
-				}
-				return nil
-			}).Build()
-			defer save.UnPatch()
-			require.Error(t, store.alignCollectionSchema(ctx, vchannels))
-			require.Equal(t, 1, calls, "describe once per collection, not per shard")
-			require.True(t, proto.Equal(before, vchannels["v1"]))
-			require.EqualValues(t, utility.RecoveryMagicRecoveryStorageV2, store.checkpoint.Magic)
-			failSave = false
 			require.NoError(t, store.alignCollectionSchema(ctx, vchannels))
-			require.Equal(t, 2, calls)
-			require.True(t, proto.Equal(persisted, vchannels["v1"]))
+			require.Equal(t, 1, calls, "describe once per collection")
+			persisted := vchannels["v1"]
 			require.True(t, proto.Equal(expectedSchema, persisted.CollectionInfo.Schemas[1].Schema), "the full Coord schema replaces the matching retained version")
 			require.Len(t, coordinatorSchema.Properties, len(expectedSchema.Properties)+1, "alignment must not mutate the shared Describe response")
 			require.NotSame(t, coordinatorSchema.Fields[0], persisted.CollectionInfo.Schemas[1].Schema.Fields[0])
 			require.True(t, proto.Equal(meta.CollectionInfo.Schemas[0], persisted.CollectionInfo.Schemas[0]))
 			require.True(t, proto.Equal(meta.CollectionInfo.Schemas[2], persisted.CollectionInfo.Schemas[2]), "a newer WAL version must remain intact")
 			require.True(t, proto.Equal(before, meta), "migration replaces rather than mutates borrowed metadata")
-			require.EqualValues(t, 900, persistedCheckpoint.TimeTick)
-			require.EqualValues(t, 7, persistedCheckpoint.Term)
-			require.EqualValues(t, utility.RecoveryMagicSchemaMetadataAligned, store.getCompletedCheckpoint().Magic)
-			// A completed migration is not re-run after loading the persisted marker.
-			restart := newTestRecoveryStorage(t, utility.NewWALCheckpointFromProto(persistedCheckpoint))
-			require.NoError(t, restart.alignCollectionSchema(ctx, map[string]*streamingpb.VChannelMeta{"v1": persisted}))
-			require.Equal(t, 2, calls)
-			restart.pchannelControl.CheckpointTimeTick++
-			require.EqualValues(t, utility.RecoveryMagicSchemaMetadataAligned, restart.consumeDirtySnapshot().Checkpoint.Magic)
 		})
 	}
 }
@@ -140,16 +109,8 @@ func TestSchemaAlignmentPreservesSegmentVersions(t *testing.T) {
 			before := proto.Clone(meta).(*streamingpb.VChannelMeta)
 			describe := mockey.Mock((*recoveryStorageImpl).describeCollectionSchema).Return(coordinatorSchema, nil).Build()
 			defer describe.UnPatch()
-			save := mockey.Mock((*legacyMigrationCatalog).SaveRecoverySnapshot).To(func(_ *legacyMigrationCatalog, _ context.Context, _ string, snapshot *metastore.WALRecoverySnapshot) error {
-				if tc.version > 2 || tc.retired {
-					require.Empty(t, snapshot.VChannels, "a missing version must not overwrite another version")
-				}
-				return nil
-			}).Build()
-			defer save.UnPatch()
 			metas := map[string]*streamingpb.VChannelMeta{"v1": meta}
 			require.NoError(t, store.alignCollectionSchema(context.Background(), metas))
-			require.EqualValues(t, utility.RecoveryMagicSchemaMetadataAligned, store.checkpoint.Magic)
 			for i, entry := range metas["v1"].CollectionInfo.Schemas {
 				require.Equal(t, before.CollectionInfo.Schemas[i].CheckpointTimeTick, entry.CheckpointTimeTick)
 				if int32(i) == tc.version && !tc.retired {
@@ -207,23 +168,14 @@ func TestSchemaAlignmentDescribeFailures(t *testing.T) {
 			}
 			return nil, merr.WrapErrServiceUnavailableMsg("coordinator unavailable")
 		}).Build()
-		saves := 0
-		save := mockey.Mock((*legacyMigrationCatalog).SaveRecoverySnapshot).To(func(_ *legacyMigrationCatalog, _ context.Context, _ string, snapshot *metastore.WALRecoverySnapshot) error {
-			saves++
-			require.Empty(t, snapshot.VChannels)
-			return nil
-		}).Build()
 		err := store.alignCollectionSchema(ctx, map[string]*streamingpb.VChannelMeta{"v1": meta})
 		if missing {
 			require.NoError(t, err)
-			require.Equal(t, 1, saves)
 		} else {
 			require.ErrorIs(t, err, merr.ErrServiceUnavailable)
-			require.Zero(t, saves)
 			require.EqualValues(t, utility.RecoveryMagicRecoveryStorageV2, store.checkpoint.Magic)
 		}
 		describe.UnPatch()
-		save.UnPatch()
 	}
 }
 

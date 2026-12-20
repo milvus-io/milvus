@@ -12,6 +12,7 @@ import (
 	"github.com/tikv/client-go/v2/txnkv"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/atomic"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -32,8 +33,9 @@ import (
 	"github.com/milvus-io/milvus/internal/util/adminauth"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
-	"github.com/milvus-io/milvus/internal/util/proxyutil"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/views/coord/balancer"
+	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -45,6 +47,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/proxypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -63,16 +66,14 @@ type mixCoordImpl struct {
 
 	ctx     context.Context
 	cancel  context.CancelFunc
-	wg      sync.WaitGroup
 	etcdCli *clientv3.Client
 	tikvCli *txnkv.Client
 	address string
 
-	proxyCreator proxyutil.ProxyCreator
-	proxyWatcher *proxyutil.ProxyWatcher
-
-	metricsCacheManager *metricsinfo.MetricsCacheManager
-	stateCode           atomic.Int32
+	// stopTiKVGC stops the GC of a TiKV meta store, which runs on the active
+	// replica only; see startTiKVGCWorker.
+	stopTiKVGC func()
+	stateCode  atomic.Int32
 
 	// onActive holds callbacks to run once this replica becomes ACTIVE -
 	// after initInternal has built the sub-coordinators and the state moved
@@ -81,12 +82,9 @@ type mixCoordImpl struct {
 	onActive   []func()
 	activated  bool
 	initOnce   sync.Once
-	startOnce  sync.Once
 	session    *sessionutil.Session
 
 	factory dependency.Factory
-
-	metricsRequest *metricsinfo.MetricsRequest
 
 	metaKVCreator  func() kv.MetaKv
 	mixCoordClient types.MixCoordClient
@@ -118,7 +116,7 @@ type mixCoordImpl struct {
 
 func NewMixCoordServer(c context.Context, factory dependency.Factory) (*mixCoordImpl, error) {
 	ctx, cancel := context.WithCancel(c) //nolint:gosec // cancel is stored below and called in Stop
-	rootCoordServer, _ := rootcoord.NewCore(ctx, factory)
+	rootCoordServer, _ := rootcoord.NewCore(ctx)
 	queryCoordServer, _ := querycoordv2.NewQueryCoord(c)
 
 	recoveryBarrier := newRecoveryBarrier()
@@ -136,7 +134,9 @@ func NewMixCoordServer(c context.Context, factory dependency.Factory) (*mixCoord
 
 // Register register mixcoord at etcd
 func (s *mixCoordImpl) Register() error {
-	s.session.Register()
+	if err := s.session.Register(); err != nil {
+		return err
+	}
 	afterRegister := func() {
 		metrics.NumNodes.WithLabelValues(paramtable.GetStringNodeID(), typeutil.MixCoordRole).Inc()
 		mlog.Info(s.ctx, "MixCoord Register Finished")
@@ -193,15 +193,18 @@ func (s *mixCoordImpl) initInternal() error {
 	} else {
 		metaRootPath = Params.EtcdCfg.MetaRootPath.GetValue()
 	}
-	// The catalog rebuilds text log paths against the chunk manager's root, so
-	// it must use the same root the persistent chunk manager is built with.
-	catalog := dccatalog.NewCatalog(metaKV, storage.PersistentStorageRootPath(Params), metaRootPath)
-	s.metaStore = metacache.NewMetaStore(catalog)
+	catalog := dccatalog.NewCatalog(metaKV, metaRootPath)
+	// The MetaStore rebuilds text log paths against the chunk manager's root,
+	// so it must use the same root the persistent chunk manager is built with.
+	s.metaStore = metacache.NewMetaStore(catalog,
+		metacache.WithChunkManagerRootPath(storage.PersistentStorageRootPath(Params)))
 
 	// Create DC server with MetaStore injected via constructor option.
 	s.datacoordServer = datacoord.CreateServer(s.ctx, s.factory, datacoord.WithMetaStore(s.metaStore), datacoord.WithCatalog(catalog),
-		datacoord.WithPKIndexService(s.pkindexService))
+		datacoord.WithPKIndexService(s.pkindexService), datacoord.WithImportLoadDemandRecorder(s.queryCoordServer.GetImportLoadDemandRecorder))
+	s.datacoordServer.SetRestoreCollectionManager(s.rootcoordServer)
 	s.datacoordServer.SetDataViewCollectionRecoveryValidator(s.rootcoordServer.ValidateDataViewCollectionForRecovery)
+	s.datacoordServer.SetCollectionDroppedChecker(s.rootcoordServer.IsCollectionDropped)
 	s.datacoordServer.SetSession(s.session)
 	s.datacoordServer.SetAddress(s.address)
 	s.datacoordServer.SetEtcdClient(s.etcdCli)
@@ -215,7 +218,7 @@ func (s *mixCoordImpl) initInternal() error {
 	s.queryCoordServer.SetMetaView(s.metaStore)
 	s.fileResourceObserver = NewFileResourceObserver(s.ctx)
 
-	if err := s.streamingCoord.Start(s.ctx, s.fileResourceObserver); err != nil {
+	if err := s.streamingCoord.Start(s.ctx); err != nil {
 		mlog.Error(s.ctx, "streamCoord start failed", mlog.Err(err))
 		return err
 	}
@@ -226,6 +229,15 @@ func (s *mixCoordImpl) initInternal() error {
 		return err
 	}
 	s.fileResourceObserver.InitProxy(s.rootcoordServer.GetProxyClientManager())
+
+	// RootCoord's MetaTable, loaded in Init, owns collection metadata.
+	// DataCoord and QueryCoord read it through the shared MetaStore.
+	collectionSource, err := s.rootcoordServer.CollectionSource()
+	if err != nil {
+		mlog.Error(s.ctx, "rootCoord collection source unavailable", mlog.Err(err))
+		return err
+	}
+	s.metaStore.SetCollectionSource(collectionSource)
 
 	if err := s.rootcoordServer.Start(); err != nil {
 		mlog.Error(s.ctx, "rootCoord start failed", mlog.Err(err))
@@ -244,29 +256,7 @@ func (s *mixCoordImpl) initInternal() error {
 	s.rootCredentialVerifier = adminauth.NewCachedRootVerifier(s.fetchRootHash)
 	internalhttp.RegisterManagementVerifier(internalhttp.VerifierSlotCoordinator, s.rootCredentialVerifier.Verify)
 
-	// DC must init first: its Init seeds the shared MetaStore with both the
-	// segments (newMeta -> LoadFromCatalog) and the collections
-	// (reloadCollectionsFromRootcoord) that QueryCoord then resolves against.
-	// MixCoord deliberately does not seed collections itself -- a second walk
-	// here would double RootCoord's boot load and could not degrade anyway,
-	// since DataCoord's copy is fatal on error.
-	s.datacoordServer.SetFileResourceObserver(s.fileResourceObserver)
-	if err := s.datacoordServer.Init(); err != nil {
-		mlog.Error(s.ctx, "dataCoord init failed", mlog.Err(err))
-		return err
-	}
-	if err := s.datacoordServer.Start(); err != nil {
-		mlog.Error(s.ctx, "dataCoord start failed", mlog.Err(err))
-		return err
-	}
-
-	s.queryCoordServer.SetFileResourceObserver(s.fileResourceObserver)
-	if err := s.queryCoordServer.Init(); err != nil {
-		mlog.Error(s.ctx, "queryCoord init failed", mlog.Err(err))
-		return err
-	}
-	if err := s.queryCoordServer.Start(); err != nil {
-		mlog.Error(s.ctx, "queryCoord start failed", mlog.Err(err))
+	if err := s.initDataAndQueryCoord(); err != nil {
 		return err
 	}
 
@@ -321,6 +311,7 @@ func (s *mixCoordImpl) startAndUpdateHealthy() {
 	// task-creation feature counters (see internal/featureusage)
 	featureusage.SetEnabled(Params.CommonCfg.FeatureUsageCountersEnabled.GetAsBool())
 	s.startPosixCleanupTask()
+	s.startTiKVGCWorker()
 	RegisterMgrRoute(s)
 
 	s.onActiveMu.Lock()
@@ -376,13 +367,18 @@ func (s *mixCoordImpl) fetchRootHash(ctx context.Context) (string, error) {
 	return adminauth.RootHashFromResponse(resp)
 }
 
+func (s *mixCoordImpl) DropCollectionDataView(ctx context.Context, collectionID int64) error {
+	return s.datacoordServer.DropCollectionDataView(ctx, collectionID)
+}
+
 func (s *mixCoordImpl) CreateCollectionDataView(ctx context.Context, collectionID int64, vchannels []string) error {
 	_, err := s.datacoordServer.CreateCollectionDataView(ctx, collectionID, vchannels)
 	return err
 }
 
-func (s *mixCoordImpl) DropCollectionDataView(ctx context.Context, collectionID int64) error {
-	return s.datacoordServer.DropCollectionDataView(ctx, collectionID)
+func (s *mixCoordImpl) CreateCollectionDataViewWithTransformStarts(ctx context.Context, result message.BroadcastResultCreateCollectionMessageV1) error {
+	_, err := s.datacoordServer.CreateCollectionDataViewWithTransformStarts(ctx, result)
+	return err
 }
 
 func (s *mixCoordImpl) checkExpiredPOSIXDIR() {
@@ -452,6 +448,18 @@ func (s *mixCoordImpl) stopPosixCleanupTask() {
 	})
 }
 
+// startTiKVGCWorker starts the GC of a TiKV meta store. Only the active
+// replica calls it, so one worker runs per Milvus cluster. The TiKV cluster
+// must not also serve a TiDB or another system with a GC worker of its own:
+// both register the gc_worker service safe point, so each would replace the
+// other's life time.
+func (s *mixCoordImpl) startTiKVGCWorker() {
+	if Params.MetaStoreCfg.MetaStoreType.GetValue() != util.MetaStoreTypeTiKV || s.tikvCli == nil {
+		return
+	}
+	s.stopTiKVGC = tikv.StartGCWorker(s.ctx, s.tikvCli)
+}
+
 func (s *mixCoordImpl) posixCleanupLoop(ctx context.Context) {
 	defer s.posixCleanupWg.Done()
 
@@ -484,6 +492,9 @@ func (s *mixCoordImpl) Stop() error {
 	}()
 
 	s.stopPosixCleanupTask()
+	if s.stopTiKVGC != nil {
+		s.stopTiKVGC()
+	}
 
 	s.GracefulStop()
 	mlog.Info(s.ctx, "graceful stop done")
@@ -534,7 +545,9 @@ func (s *mixCoordImpl) initStreamingCoord() {
 
 func (s *mixCoordImpl) initSession() error {
 	s.session = sessionutil.NewSession(s.ctx)
-	s.session.Init(typeutil.MixCoordRole, s.address, true)
+	if err := s.session.Init(typeutil.MixCoordRole, s.address, true); err != nil {
+		return err
+	}
 	s.session.SetEnableActiveStandBy(true)
 	// Mark session as MixCoord mode so individual coordinator Stop() calls won't cancel it.
 	// MixCoord owns the session lifecycle and stops it after all coordinators have stopped.
@@ -599,13 +612,12 @@ func (s *mixCoordImpl) HasCollection(ctx context.Context, req *milvuspb.HasColle
 	return s.rootcoordServer.HasCollection(ctx, req)
 }
 
-// IsCollectionAvailable is an in-process, positive-only GC fast path.
-func (s *mixCoordImpl) IsCollectionAvailable(collectionID int64) bool {
-	return s.rootcoordServer.IsCollectionAvailable(collectionID)
-}
-
 func (s *mixCoordImpl) DescribeCollection(ctx context.Context, req *milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error) {
 	return s.rootcoordServer.DescribeCollection(ctx, req)
+}
+
+func (s *mixCoordImpl) GetCollectionProperties(ctx context.Context, collectionID int64) ([]*commonpb.KeyValuePair, error) {
+	return s.rootcoordServer.GetCollectionProperties(ctx, collectionID)
 }
 
 func (s *mixCoordImpl) ShowCollections(ctx context.Context, req *milvuspb.ShowCollectionsRequest) (*milvuspb.ShowCollectionsResponse, error) {
@@ -1123,6 +1135,10 @@ func (s *mixCoordImpl) ListCheckers(ctx context.Context, req *querypb.ListChecke
 	return s.queryCoordServer.ListCheckers(ctx, req)
 }
 
+func (s *mixCoordImpl) EnsureCollectionReady(ctx context.Context, req *querypb.EnsureCollectionReadyRequest) (*commonpb.Status, error) {
+	return s.queryCoordServer.EnsureCollectionReady(ctx, req)
+}
+
 func (s *mixCoordImpl) ShowLoadCollections(ctx context.Context, req *querypb.ShowCollectionsRequest) (*querypb.ShowCollectionsResponse, error) {
 	return s.queryCoordServer.ShowLoadCollections(ctx, req)
 }
@@ -1464,50 +1480,19 @@ func (s *mixCoordImpl) ComputePhraseMatchSlop(ctx context.Context, req *querypb.
 	return s.queryCoordServer.ComputePhraseMatchSlop(ctx, req)
 }
 
+func (s *mixCoordImpl) ListRunningRequests(ctx context.Context, req *milvuspb.ListRunningRequestsRequest) (*milvuspb.ListRunningRequestsResponse, error) {
+	return s.rootcoordServer.ListRunningRequests(ctx, req)
+}
+
+func (s *mixCoordImpl) CancelRequests(ctx context.Context, req *milvuspb.CancelRequestsRequest) (*milvuspb.CancelRequestsResponse, error) {
+	return s.rootcoordServer.CancelRequests(ctx, req)
+}
+
+// Deprecated: QueryView does not use the legacy cluster read-task queues.
 func (s *mixCoordImpl) ClearReadTaskQueue(ctx context.Context, req *internalpb.ClearReadTaskQueueRequest) (*internalpb.ClearReadTaskQueueResponse, error) {
-	resp := &internalpb.ClearReadTaskQueueResponse{Status: merr.Success()}
-	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
-		resp.Status = merr.Status(err)
-		return resp, nil
-	}
-
-	var errs []error
-	proxyResp, err := s.rootcoordServer.ClearReadTaskQueue(ctx, req)
-	if err != nil {
-		errs = append(errs, err)
-	} else if proxyResp != nil {
-		resp.Results = append(resp.Results, proxyResp.GetResults()...)
-		resp.ProxyQueuedCleared += proxyResp.GetProxyQueuedCleared()
-		if !merr.Ok(proxyResp.GetStatus()) {
-			errs = append(errs, merr.Error(proxyResp.GetStatus()))
-		}
-	}
-
-	queryNodeResp, err := s.queryCoordServer.ClearReadTaskQueue(ctx, req)
-	if err != nil {
-		errs = append(errs, err)
-	} else if queryNodeResp != nil {
-		resp.Results = append(resp.Results, queryNodeResp.GetResults()...)
-		resp.QuerynodeQueuedCleared += queryNodeResp.GetQuerynodeQueuedCleared()
-		resp.QueuedNqCleared += queryNodeResp.GetQueuedNqCleared()
-		if !merr.Ok(queryNodeResp.GetStatus()) {
-			errs = append(errs, merr.Error(queryNodeResp.GetStatus()))
-		}
-	}
-
-	if err := merr.Combine(errs...); err != nil {
-		resp.Status = merr.Status(err)
-	}
-
-	mlog.Info(ctx, "cleared cluster read task queues",
-		mlog.String("taskType", req.GetTaskType()),
-		mlog.String("reason", req.GetReason()),
-		mlog.Int64("proxyQueuedCleared", resp.GetProxyQueuedCleared()),
-		mlog.Int64("queryNodeQueuedCleared", resp.GetQuerynodeQueuedCleared()),
-		mlog.Int64("queuedNQCleared", resp.GetQueuedNqCleared()),
-		mlog.Int("results", len(resp.GetResults())),
-		mlog.Err(merr.Error(resp.GetStatus())))
-	return resp, nil
+	return &internalpb.ClearReadTaskQueueResponse{
+		Status: merr.Status(merr.Wrap(merr.ErrServiceUnimplemented, "ClearReadTaskQueue is deprecated; no queues were cleared")),
+	}, nil
 }
 
 func (s *mixCoordImpl) FlushAll(ctx context.Context, req *datapb.FlushAllRequest) (*datapb.FlushAllResponse, error) {
@@ -1544,9 +1529,9 @@ func (s *mixCoordImpl) DropSegmentsByTime(ctx context.Context, collectionID int6
 	return s.datacoordServer.DropSegmentsByTime(ctx, collectionID, flushTsList)
 }
 
-// ManualUpdateCurrentTarget manually update current target for TruncateCollection
-func (s *mixCoordImpl) ManualUpdateCurrentTarget(ctx context.Context, collectionID int64) error {
-	return s.queryCoordServer.ManualUpdateCurrentTarget(ctx, collectionID)
+// QueryViewDataReconciler supplies DataCoord directly during resource wiring.
+func (s *mixCoordImpl) QueryViewDataReconciler() qvresource.DataViewReconciler {
+	return s.datacoordServer
 }
 
 func (s *mixCoordImpl) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotRequest) (*commonpb.Status, error) {
@@ -1671,10 +1656,64 @@ func (s *mixCoordImpl) GetStreamingNodeQueryViewResources(ctx context.Context, r
 	return s.datacoordServer.GetStreamingNodeQueryViewResources(ctx, req)
 }
 
-func (s *mixCoordImpl) GetQueryViewSegmentLoadInfos(ctx context.Context, collectionID int64, segmentIDs []int64) ([]*querypb.QueryViewSegmentLoadInfoResult, []*indexpb.IndexInfo, error) {
-	return s.datacoordServer.GetQueryViewSegmentLoadInfos(ctx, collectionID, segmentIDs)
+func (s *mixCoordImpl) DataViewProvider() balancer.DataViewProvider {
+	return s.datacoordServer.DataViewProvider()
+}
+
+func (s *mixCoordImpl) GetQueryViewSegmentLoadInfos(ctx context.Context, collectionID int64, segmentIDs []int64, indexMode types.QueryViewIndexMode) ([]*querypb.QueryViewSegmentLoadInfoResult, []*indexpb.IndexInfo, error) {
+	return s.datacoordServer.GetQueryViewSegmentLoadInfos(ctx, collectionID, segmentIDs, indexMode)
 }
 
 func (s *mixCoordImpl) GetQueryViewSegmentLoadInfo(ctx context.Context, req *querypb.GetQueryViewSegmentLoadInfoRequest) (*querypb.GetQueryViewSegmentLoadInfoResponse, error) {
 	return s.queryCoordServer.GetQueryViewSegmentLoadInfo(ctx, req)
+}
+
+func (s *mixCoordImpl) initDataAndQueryCoord() error {
+	// Recover DataViews before QueryViews acquire their exact-version references.
+	// Neither coordinator starts background GC/balancing until both have recovered.
+	// QueryCoord's metadata reads need nothing DataCoord recovers: start them
+	// now so their cold etcd reads overlap DataCoord recovery.
+	s.queryCoordServer.StartMetaPrefetch()
+	s.datacoordServer.SetFileResourceObserver(s.fileResourceObserver)
+	if err := s.datacoordServer.Init(); err != nil {
+		return err
+	}
+	s.queryCoordServer.SetFileResourceObserver(s.fileResourceObserver)
+	if err := s.queryCoordServer.Init(); err != nil {
+		return err
+	}
+	g, _ := errgroup.WithContext(s.ctx)
+
+	g.Go(func() error {
+		if err := s.datacoordServer.Start(); err != nil {
+			mlog.Error(s.ctx, "dataCoord start failed", mlog.Err(err))
+			return err
+		}
+		return nil
+	})
+	g.Go(func() error {
+		if err := s.queryCoordServer.Start(); err != nil {
+			mlog.Error(s.ctx, "queryCoord start failed", mlog.Err(err))
+			return err
+		}
+		return nil
+	})
+	if err := g.Wait(); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// ReadQuotaSnapshot keeps large immutable control data on the in-process path.
+func (s *mixCoordImpl) ReadQuotaSnapshot(ctx context.Context, full bool) (*metricsinfo.QuotaSnapshot, error) {
+	return s.datacoordServer.ReadQuotaSnapshot(ctx, full)
+}
+
+func (s *mixCoordImpl) AcknowledgeQuotaSnapshot(snapshot *metricsinfo.QuotaSnapshot) {
+	s.datacoordServer.AcknowledgeQuotaSnapshot(snapshot)
+}
+
+func (s *mixCoordImpl) GetDataViewRetention(ctx context.Context, req *datapb.GetDataViewRetentionRequest) (*datapb.GetDataViewRetentionResponse, error) {
+	return s.datacoordServer.GetDataViewRetention(ctx, req)
 }

@@ -79,7 +79,7 @@ func NewTestCopyJob(jobID int64, state datapb.CopySegmentJobState) CopySegmentJo
 
 func NewCopySegmentTaskTestMeta(t *testing.T, task *Task) (CopySegmentMeta, *meta.Meta) {
 	ctx := context.Background()
-	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	store := metacache.NewMetaStore(catalog)
 	m := &meta.Meta{
 		Catalog:   catalog,
@@ -117,3 +117,7 @@ func MakeTestCopySegmentBinlogs() []*datapb.FieldBinlog {
 // embeddedAllocator: named type for mockey interface-method patching; avoids a
 // go1.26 `go vet` printf-pass panic on method expressions of anonymous structs.
 type EmbeddedAllocator struct{ allocator.Allocator }
+
+var SyncJSONKeyIndexesForTest = syncJSONKeyIndexes
+
+var TaskIndexWriteToManifestForTest = taskIndexWriteToManifest

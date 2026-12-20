@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/atomic"
@@ -36,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestMultiSegmentWriterSuite(t *testing.T) {
@@ -157,9 +159,8 @@ func (s *MultiSegmentWriterSuite) SetupTest() {
 	s.mockAlloc = allocator.NewMockAllocator(s.T())
 	s.mockID.Store(time.Now().UnixMilli())
 	s.mockAlloc.EXPECT().Alloc(mock.Anything).RunAndReturn(func(x uint32) (int64, int64, error) {
-		start := s.mockID.Load()
 		end := s.mockID.Add(int64(x))
-		return start, end, nil
+		return end - int64(x), end, nil
 	}).Maybe()
 	s.mockAlloc.EXPECT().AllocOne().RunAndReturn(func() (int64, error) {
 		end := s.mockID.Add(1)
@@ -338,6 +339,8 @@ func (s *MultiSegmentWriterSuite) TestWriteMultipleSegments() {
 	)
 	s.Require().NoError(err)
 
+	baseOptionCount := len(writer.rwOption)
+
 	// Write enough data to exceed segment size multiple times
 	numRows := 1000
 	expectedSegments := 3 // Expect at least 3 segments given the small size
@@ -361,6 +364,7 @@ func (s *MultiSegmentWriterSuite) TestWriteMultipleSegments() {
 	// Check that multiple segments were created
 	segments := writer.GetCompactionSegments()
 	s.GreaterOrEqual(len(segments), expectedSegments)
+	s.Len(writer.rwOption, baseOptionCount)
 
 	// Verify all segments are valid
 	totalRows := int64(0)
@@ -384,6 +388,98 @@ func (s *MultiSegmentWriterSuite) TestWriteMultipleSegments() {
 	}
 }
 
+// A plan may cap its output segments at a row count in addition to the byte
+// size (a collection without a vector field): the writer then starts a new
+// segment every segmentMaxRows rows even though the bytes stay far below
+// segmentSize.
+func (s *MultiSegmentWriterSuite) TestWriteRotatesOnMaxRows() {
+	schema := s.genSimpleSchema()
+	allocator := NewCompactionAllocator(s.mockAlloc, s.mockAlloc)
+
+	newWriter := func() *MultiSegmentWriter {
+		writer, err := NewMultiSegmentWriter(
+			context.Background(),
+			s.mockBinlogIO,
+			allocator,
+			1024*1024*1024, // never reached
+			schema,
+			s.params,
+			1000,
+			s.partitionID,
+			s.collectionID,
+			s.channel,
+			s.batchSize,
+			storage.WithStorageConfig(s.params.StorageConfig),
+		)
+		s.Require().NoError(err)
+		return writer
+	}
+	write := func(writer *MultiSegmentWriter, numRows int) []int64 {
+		for i := 0; i < numRows; i++ {
+			s.Require().NoError(writer.WriteValue(s.genTestValue(int64(i))))
+		}
+		s.Require().NoError(writer.Close())
+		return lo.Map(writer.GetCompactionSegments(), func(seg *datapb.CompactionSegment, _ int) int64 {
+			return seg.GetNumOfRows()
+		})
+	}
+
+	s.Run("cut every maxRows rows", func() {
+		writer := newWriter()
+		writer.SetSegmentMaxRows(300)
+		s.Equal([]int64{300, 300, 300, 100}, write(writer, 1000))
+	})
+	// Compaction hands the writer whole record batches. The batch that
+	// crosses the cap is split, so a segment ends at maxRows rows exactly.
+	s.Run("a record crossing the cap is split", func() {
+		writer := newWriter()
+		writer.SetSegmentMaxRows(300)
+		for batch := 0; batch < 4; batch++ {
+			values := make([]*storage.Value, 0, 250)
+			for i := 0; i < 250; i++ {
+				values = append(values, s.genTestValue(int64(batch*250+i)))
+			}
+			record, err := storage.ValueSerializer(values, schema)
+			s.Require().NoError(err)
+			s.Require().NoError(writer.Write(record))
+			record.Release()
+		}
+		s.Require().NoError(writer.Close())
+		rows := lo.Map(writer.GetCompactionSegments(), func(seg *datapb.CompactionSegment, _ int) int64 {
+			return seg.GetNumOfRows()
+		})
+		s.Equal([]int64{300, 300, 300, 100}, rows)
+	})
+	s.Run("source rows follow the actual output slices", func() {
+		writer := newWriter()
+		writer.SetSegmentMaxRows(2)
+		lineage := &textSizeLineage{sources: make([]textSizeSource, 2), outputs: make(map[int64]map[int]*textSizePortion)}
+		tracked := &mergeTextSizeWriter{MultiSegmentWriter: writer, lineage: lineage}
+		var values []*storage.Value
+		for i, source := range []int{0, 1, 1, 1, 0} {
+			values = append(values, s.genTestValue(int64(i)))
+			tracked.RecordSourceRow(source)
+		}
+		record, err := storage.ValueSerializer(values, schema)
+		s.Require().NoError(err)
+		defer record.Release()
+		s.Require().NoError(tracked.Write(record))
+		s.Require().NoError(writer.Close())
+		segments := writer.GetCompactionSegments()
+		s.Require().Len(segments, 3)
+		first := lineage.outputs[segments[0].GetSegmentID()]
+		s.EqualValues(1, first[0].rows)
+		s.EqualValues(1, first[1].rows)
+		s.EqualValues(2, lineage.outputs[segments[1].GetSegmentID()][1].rows)
+		s.EqualValues(1, lineage.outputs[segments[2].GetSegmentID()][0].rows)
+	})
+	s.Run("no row cap keeps one segment", func() {
+		writer := newWriter()
+		writer.SetSegmentMaxRows(0)
+		s.Equal([]int64{1000}, write(writer, 1000))
+	})
+}
+
 func (s *MultiSegmentWriterSuite) TestSegmentRotation() {
 	schema := s.genSimpleSchema()
 	allocator := NewCompactionAllocator(s.mockAlloc, s.mockAlloc)
@@ -404,8 +500,9 @@ func (s *MultiSegmentWriterSuite) TestSegmentRotation() {
 	)
 	s.Require().NoError(err)
 
-	// Track segments as they are created
-	initialSegments := len(writer.GetCompactionSegments())
+	// Track segment ID changes as rotation triggers
+	var firstSegmentID typeutil.UniqueID
+	rotated := false
 
 	// Write data until we trigger rotation
 	for i := 0; i < 1000; i++ {
@@ -413,15 +510,16 @@ func (s *MultiSegmentWriterSuite) TestSegmentRotation() {
 		err := writer.WriteValue(value)
 		s.NoError(err)
 
-		// Check if rotation happened
-		if len(writer.GetCompactionSegments()) > initialSegments {
-			// First rotation detected
+		if firstSegmentID == 0 {
+			firstSegmentID = writer.currentSegmentID
+		} else if writer.currentSegmentID != firstSegmentID {
+			rotated = true
 			break
 		}
 	}
 
-	// Verify at least one segment was created during rotation
-	s.Greater(len(writer.GetCompactionSegments()), initialSegments)
+	// Verify rotation switched to a new segment
+	s.True(rotated)
 
 	// Continue writing to trigger more rotations
 	for i := 500; i < 1000; i++ {
@@ -506,11 +604,8 @@ func (s *MultiSegmentWriterSuite) TestRotateAllocFailureKeepsCurrentWriterOpen()
 	s.Len(writer.GetCompactionSegments(), 1)
 }
 
-func (s *MultiSegmentWriterSuite) TestLogIDExhaustionDuringRotationReturnsError() {
-	segmentAlloc := &testCompactionAllocator{next: 1000}
-	logAlloc := &testCompactionAllocator{next: 2000}
+func (s *MultiSegmentWriterSuite) TestSealedWriterLogIDExhaustionReturnsError() {
 	writer := &MultiSegmentWriter{
-		allocator: NewCompactionAllocator(segmentAlloc, logAlloc),
 		writer: &storage.BinlogValueWriter{
 			BinlogRecordWriter: closeErrBinlogRecordWriter{writtenUncompressed: 2},
 			SerializeWriter:    closeErrSerializeWriter{err: allocator.NewIDExhaustedError(0, 0, 1)},
@@ -524,11 +619,41 @@ func (s *MultiSegmentWriterSuite) TestLogIDExhaustionDuringRotationReturnsError(
 
 	var err error
 	s.NotPanics(func() {
-		err = writer.rotateWriterOrGrowCurrent()
+		s.Require().NoError(writer.sealWriter())
+		err = writer.Close()
 	})
 	s.True(allocator.IsIDExhausted(err))
 	s.Nil(writer.writer)
 	s.Empty(writer.GetCompactionSegments())
+}
+
+func (s *MultiSegmentWriterSuite) TestTextIndexRequiresSuccessfulClose() {
+	closeErr := errors.New("close failed")
+	for _, canceled := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(context.Background())
+		if canceled {
+			cancel()
+		}
+		writer := &MultiSegmentWriter{
+			ctx: ctx,
+			writer: &storage.BinlogValueWriter{
+				BinlogRecordWriter: closeErrBinlogRecordWriter{},
+				SerializeWriter:    closeErrSerializeWriter{err: closeErr},
+			},
+			textIndexes: &compactionTextIndexes{},
+		}
+		err := writer.Close()
+		cancel()
+		if canceled {
+			s.ErrorIs(err, context.Canceled)
+		} else {
+			s.ErrorIs(err, closeErr)
+		}
+		s.Empty(writer.textIndexes.pending)
+		s.Nil(writer.writer)
+		s.Empty(writer.GetCompactionSegments())
+		s.NoError(writer.Abort())
+	}
 }
 
 func (s *MultiSegmentWriterSuite) TestCloseFailureClearsWriter() {
@@ -539,7 +664,7 @@ func (s *MultiSegmentWriterSuite) TestCloseFailureClearsWriter() {
 		},
 	}
 
-	err := writer.closeWriter()
+	err := writer.Close()
 	s.ErrorIs(err, closeErr)
 	s.Nil(writer.writer)
 	s.Empty(writer.GetCompactionSegments())
@@ -719,4 +844,50 @@ func (s *MultiSegmentWriterSuite) TestLargeDataWrite() {
 		totalRows += segment.NumOfRows
 	}
 	s.Equal(int64(numRows), totalRows)
+}
+
+// The number of outputs estimated before a mix compaction decides the LOB
+// strategy (one input splitting into several outputs forces a rewrite). A plan
+// with a row cap splits on rows while the bytes stay under the size target, so
+// the estimate has to count rows too.
+func TestMixPreCompactEstimatesOutputsOnRows(t *testing.T) {
+	paramtable.Init()
+	newTask := func(maxSegmentRows int64) *mixCompactionTask {
+		return &mixCompactionTask{
+			ctx: context.Background(),
+			plan: &datapb.CompactionPlan{
+				PlanID:         1,
+				MaxSize:        1024 * 1024 * 1024,
+				MaxSegmentRows: maxSegmentRows,
+				Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+					{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				}},
+				SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{{
+					SegmentID:    1,
+					CollectionID: 1,
+					PartitionID:  1,
+					FieldBinlogs: []*datapb.FieldBinlog{{
+						FieldID: 100,
+						Binlogs: []*datapb.Binlog{{EntriesNum: 10_000_000, MemorySize: 120_000_000}},
+					}},
+				}},
+			},
+		}
+	}
+
+	uncapped := newTask(0)
+	if err := uncapped.preCompact(); err != nil {
+		t.Fatal(err)
+	}
+	if uncapped.estimatedOutputSegmentCount != 1 {
+		t.Fatalf("uncapped: want 1 output, got %d", uncapped.estimatedOutputSegmentCount)
+	}
+
+	capped := newTask(4_000_000)
+	if err := capped.preCompact(); err != nil {
+		t.Fatal(err)
+	}
+	if capped.estimatedOutputSegmentCount != 3 {
+		t.Fatalf("capped: want 3 outputs, got %d", capped.estimatedOutputSegmentCount)
+	}
 }

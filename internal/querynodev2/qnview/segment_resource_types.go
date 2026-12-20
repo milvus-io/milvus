@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // TransformLogBuffer gates QueryView readiness on transform-log continuity and
@@ -124,22 +125,18 @@ type SegmentLoadInfoProvider interface {
 // SegmentLoadInfoSnapshot binds the physical base and its certified replay
 // cursor. The resource owner retains it across physical preparation retries.
 type SegmentLoadInfoSnapshot struct {
-	CollectionID int64
-	SegmentID    int64
-	LoadInfo     *querypb.SegmentLoadInfo
-	IndexInfos   []*indexpb.IndexInfo
+	CollectionID    int64
+	SegmentID       int64
+	LoadInfo        *querypb.SegmentLoadInfo
+	ManifestIndexes *querypb.QueryViewManifestIndexes
+	// LiveIndexIDs comes from the same RPC as ManifestIndexes. An empty set
+	// means no index is eligible for local resolution.
+	LiveIndexIDs typeutil.UniqueSet
 }
 
 type PhysicalSegmentLoader interface {
-	Load(ctx context.Context, info *querypb.SegmentLoadInfo, collection CollectionRuntime) (TransformSegment, error)
+	// LoadBase returns the physical base and its first private read together.
+	LoadBase(ctx context.Context, info *querypb.SegmentLoadInfo, collection CollectionRuntime) (TransformSegment, segments.ReadState, error)
 	PrepareReadState(context.Context, TransformSegment, segments.ReadState, CollectionRuntime, SegmentLoadInfoSnapshot) (segments.ReadState, error)
 	AdoptReadState(TransformSegment, segments.ReadState) error
-}
-
-type SegmentResourceEstimator interface {
-	Reserve(ctx context.Context, info *querypb.SegmentLoadInfo, collection CollectionRuntime) (ResourceReservation, error)
-}
-
-type ResourceReservation interface {
-	Release()
 }

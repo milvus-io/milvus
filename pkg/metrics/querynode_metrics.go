@@ -36,7 +36,7 @@ var (
 			nodeIDLabelName,
 		})
 
-	QueryNodeConsumeTimeTickLag = prometheus.NewGaugeVec(
+	QueryNodeConsumeTimeTickLag = newCollectionGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -46,7 +46,7 @@ var (
 			nodeIDLabelName,
 			msgTypeLabelName,
 			collectionIDLabelName,
-		})
+		}, collectionGaugeAggregateDisabled)
 
 	QueryNodeProcessCost = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
@@ -95,7 +95,7 @@ var (
 			msgTypeLabelName,
 		})
 
-	QueryNodeConsumerMsgCount = prometheus.NewCounterVec(
+	QueryNodeConsumerMsgCount = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -107,7 +107,7 @@ var (
 			collectionIDLabelName,
 		})
 
-	QueryNodeSkippedInsertFieldCount = prometheus.NewCounterVec(
+	QueryNodeSkippedInsertFieldCount = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -128,7 +128,7 @@ var (
 			nodeIDLabelName,
 		})
 
-	QueryNodeNumSegments = prometheus.NewGaugeVec(
+	QueryNodeNumSegments = newCollectionGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -139,29 +139,7 @@ var (
 			collectionIDLabelName,
 			segmentStateLabelName,
 			segmentLevelLabelName,
-		})
-
-	QueryNodeGrowingSourceRetainedBytes = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.QueryNodeRole,
-			Name:      "growing_source_retained_bytes",
-			Help:      "estimated bytes of growing-source segments retained for release handoff",
-		}, []string{
-			nodeIDLabelName,
-			channelNameLabelName,
-		})
-
-	QueryNodeGrowingSourceRetainedSegments = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.QueryNodeRole,
-			Name:      "growing_source_retained_segments",
-			Help:      "number of growing-source segments retained for release handoff",
-		}, []string{
-			nodeIDLabelName,
-			channelNameLabelName,
-		})
+		}, collectionGaugeAggregateDisabled)
 
 	QueryNodeNumDmlChannels = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
@@ -183,7 +161,7 @@ var (
 			nodeIDLabelName,
 		})
 
-	QueryNodeSQCount = prometheus.NewCounterVec(
+	QueryNodeSQCount = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -377,16 +355,7 @@ var (
 			nodeIDLabelName,
 		})
 
-	QueryNodeSearchGroupNQ = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.QueryNodeRole,
-			Name:      "search_group_nq",
-			Help:      "the number of queries of each grouped search task",
-			Buckets:   buckets,
-		}, []string{
-			nodeIDLabelName,
-		})
+	QueryNodeSearchGroupNQ = QueryNodeSQScheduler.SearchGroupNQ
 
 	QueryNodeSearchNQ = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
@@ -421,7 +390,7 @@ var (
 			nodeIDLabelName,
 		})
 
-	QueryNodeSearchFTSNumTokens = prometheus.NewHistogramVec(
+	QueryNodeSearchFTSNumTokens = newCollectionHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -434,18 +403,9 @@ var (
 			fieldIDLabelName,
 		})
 
-	QueryNodeSearchGroupSize = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.QueryNodeRole,
-			Name:      "search_group_size",
-			Help:      "the number of tasks of each grouped search task",
-			Buckets:   buckets,
-		}, []string{
-			nodeIDLabelName,
-		})
+	QueryNodeSearchGroupSize = QueryNodeSQScheduler.SearchGroupSize
 
-	QueryNodeSearchHitSegmentNum = prometheus.NewHistogramVec(
+	QueryNodeSearchHitSegmentNum = newCollectionHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -457,7 +417,7 @@ var (
 			queryTypeLabelName,
 		})
 
-	QueryNodeSegmentFilterHitSegmentNum = prometheus.NewHistogramVec(
+	QueryNodeSegmentFilterHitSegmentNum = newCollectionHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -470,7 +430,7 @@ var (
 			queryTypeLabelName,
 		})
 
-	QueryNodeSegmentFilterSkippedSegmentNum = prometheus.NewHistogramVec(
+	QueryNodeSegmentFilterSkippedSegmentNum = newCollectionHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -483,7 +443,7 @@ var (
 			queryTypeLabelName,
 		})
 
-	QueryNodeSegmentFilterTotalSegmentNum = prometheus.NewHistogramVec(
+	QueryNodeSegmentFilterTotalSegmentNum = newCollectionHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -496,7 +456,7 @@ var (
 			queryTypeLabelName,
 		})
 
-	QueryNodeSegmentPruneRatio = prometheus.NewGaugeVec(
+	QueryNodeSegmentPruneRatio = newCollectionGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -506,9 +466,9 @@ var (
 			nodeIDLabelName,
 			collectionIDLabelName,
 			segmentPruneLabelName,
-		})
+		}, collectionGaugeAggregateDisabled)
 
-	QueryNodeSegmentPruneBias = prometheus.NewGaugeVec(
+	QueryNodeSegmentPruneBias = newCollectionGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -518,9 +478,9 @@ var (
 			nodeIDLabelName,
 			collectionIDLabelName,
 			segmentPruneLabelName,
-		})
+		}, collectionGaugeAggregateDisabled)
 
-	QueryNodeSegmentPruneLatency = prometheus.NewHistogramVec(
+	QueryNodeSegmentPruneLatency = newCollectionHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -553,7 +513,7 @@ var (
 			nodeIDLabelName,
 		})
 
-	QueryNodeNumEntities = prometheus.NewGaugeVec(
+	QueryNodeNumEntities = newCollectionGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -565,9 +525,9 @@ var (
 			nodeIDLabelName,
 			collectionIDLabelName,
 			segmentStateLabelName,
-		})
+		}, collectionGaugeAggregateSum)
 
-	QueryNodeEntitiesSize = prometheus.NewGaugeVec(
+	QueryNodeEntitiesSize = newCollectionGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -577,9 +537,9 @@ var (
 			nodeIDLabelName,
 			collectionIDLabelName,
 			segmentStateLabelName,
-		})
+		}, collectionGaugeAggregateSum)
 
-	QueryNodeLevelZeroSize = prometheus.NewGaugeVec(
+	QueryNodeLevelZeroSize = newCollectionVChannelGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -589,7 +549,7 @@ var (
 			nodeIDLabelName,
 			collectionIDLabelName,
 			channelNameLabelName,
-		})
+		}, collectionGaugeAggregateDisabled)
 
 	// QueryNodeConsumeCounter counts the bytes QueryNode consumed from message storage.
 	QueryNodeConsumeCounter = prometheus.NewCounterVec(
@@ -609,7 +569,7 @@ var (
 			Help:      "",
 		}, []string{nodeIDLabelName, msgTypeLabelName})
 
-	QueryNodeMsgDispatcherTtLag = prometheus.NewGaugeVec(
+	QueryNodeMsgDispatcherTtLag = newVChannelGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -618,7 +578,7 @@ var (
 		}, []string{
 			nodeIDLabelName,
 			channelNameLabelName,
-		})
+		}, collectionGaugeAggregateDisabled)
 
 	QueryNodeSegmentSearchLatencyPerVector = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
@@ -668,14 +628,6 @@ var (
 			Subsystem: typeutil.QueryNodeRole,
 			Name:      "stopping_balance_channel_num",
 			Help:      "the number of channel which executing stopping balance",
-		}, []string{nodeIDLabelName})
-
-	StoppingBalanceSegmentNum = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.QueryNodeRole,
-			Name:      "stopping_balance_segment_num",
-			Help:      "the number of segment which executing stopping balance",
 		}, []string{nodeIDLabelName})
 
 	QueryNodeLoadSegmentConcurrency = prometheus.NewGaugeVec(
@@ -888,7 +840,7 @@ var (
 			nodeIDLabelName,
 		})
 
-	QueryNodeDeleteBufferSize = prometheus.NewGaugeVec(
+	QueryNodeDeleteBufferSize = newVChannelGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -898,9 +850,10 @@ var (
 			nodeIDLabelName,
 			channelNameLabelName,
 		},
+		collectionGaugeAggregateDisabled,
 	)
 
-	QueryNodeDeleteBufferRowNum = prometheus.NewGaugeVec(
+	QueryNodeDeleteBufferRowNum = newVChannelGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -910,6 +863,7 @@ var (
 			nodeIDLabelName,
 			channelNameLabelName,
 		},
+		collectionGaugeAggregateDisabled,
 	)
 
 	QueryNodeCGOCallLatency = prometheus.NewHistogramVec(
@@ -925,7 +879,7 @@ var (
 			cgoTypeLabelName,
 		})
 
-	QueryNodePartialResultCount = prometheus.NewCounterVec(
+	QueryNodePartialResultCount = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -937,7 +891,7 @@ var (
 			collectionIDLabelName,
 		})
 
-	QueryNodeTwoStageFilterLatency = prometheus.NewHistogramVec(
+	QueryNodeTwoStageFilterLatency = newCollectionHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -949,7 +903,7 @@ var (
 			collectionIDLabelName,
 		})
 
-	QueryNodeTwoStageSearchLatency = prometheus.NewHistogramVec(
+	QueryNodeTwoStageSearchLatency = newCollectionHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -961,7 +915,7 @@ var (
 			collectionIDLabelName,
 		})
 
-	QueryNodeTwoStageSearchFallbackCount = prometheus.NewCounterVec(
+	QueryNodeTwoStageSearchFallbackCount = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -973,7 +927,7 @@ var (
 			reasonLabelName,
 		})
 
-	QueryNodeGlobalRefineCount = prometheus.NewCounterVec(
+	QueryNodeGlobalRefineCount = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
@@ -1006,8 +960,6 @@ func RegisterQueryNode(registry *prometheus.Registry) {
 	registry.MustRegister(QueryNodeNumCollections)
 	registry.MustRegister(QueryNodeNumPartitions)
 	registry.MustRegister(QueryNodeNumSegments)
-	registry.MustRegister(QueryNodeGrowingSourceRetainedBytes)
-	registry.MustRegister(QueryNodeGrowingSourceRetainedSegments)
 	registry.MustRegister(QueryNodeNumDmlChannels)
 	registry.MustRegister(QueryNodeNumDeltaChannels)
 	registry.MustRegister(QueryNodeSQCount)
@@ -1026,9 +978,8 @@ func RegisterQueryNode(registry *prometheus.Registry) {
 	registry.MustRegister(QueryNodeReadTaskExecuteDuration)
 	registry.MustRegister(QueryNodeReadTaskConcurrency)
 	registry.MustRegister(QueryNodeEstimateCPUUsage)
-	registry.MustRegister(QueryNodeSearchGroupNQ)
+	QueryNodeSQScheduler.register(registry)
 	registry.MustRegister(QueryNodeSearchNQ)
-	registry.MustRegister(QueryNodeSearchGroupSize)
 	registry.MustRegister(QueryNodeEvictedReadReqCount)
 	registry.MustRegister(QueryNodeSearchGroupTopK)
 	registry.MustRegister(QueryNodeSearchTopK)
@@ -1050,7 +1001,6 @@ func RegisterQueryNode(registry *prometheus.Registry) {
 	registry.MustRegister(QueryNodeWaitProcessingMsgCount)
 	registry.MustRegister(StoppingBalanceNodeNum)
 	registry.MustRegister(StoppingBalanceChannelNum)
-	registry.MustRegister(StoppingBalanceSegmentNum)
 	registry.MustRegister(QueryNodeLoadSegmentConcurrency)
 	registry.MustRegister(QueryNodeLoadIndexLatency)
 	registry.MustRegister(QueryNodeSegmentAccessTotal)
@@ -1123,6 +1073,18 @@ func CleanupQueryNodeCollectionMetrics(nodeID int64, collectionID int64) {
 	QueryNodeTwoStageSearchFallbackCount.DeletePartialMatch(labels)
 	QueryNodeGlobalRefineCount.DeletePartialMatch(labels)
 	QueryNodeSearchFTSNumTokens.DeletePartialMatch(labels)
+}
+
+// CleanupQueryNodeAggregateEntityMetrics removes the snapshot gauges owned by
+// one QueryNode before that node rebuilds its aggregate collection metrics.
+// It deliberately omits collection labels so aggregate-mode deletion remains
+// allowed and metrics from another QueryNode in the same process survive.
+func CleanupQueryNodeAggregateEntityMetrics(nodeID int64) {
+	labels := prometheus.Labels{
+		nodeIDLabelName: fmt.Sprint(nodeID),
+	}
+	QueryNodeNumEntities.DeletePartialMatch(labels)
+	QueryNodeEntitiesSize.DeletePartialMatch(labels)
 }
 
 // PoolStats holds the snapshot of a single pool's state.

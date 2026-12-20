@@ -21,12 +21,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/messageack"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
@@ -34,7 +36,11 @@ import (
 )
 
 func walDelete(tt uint64) message.ImmutableMessage {
-	return message.NewDeleteMessageBuilderV1().WithVChannel("v1").WithHeader(&message.DeleteMessageHeader{CollectionId: 1, Rows: 1}).WithBody(&msgpb.DeleteRequest{CollectionID: 1, PartitionID: 10, PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}}, Timestamps: []uint64{tt}}).MustBuildMutable().WithTimeTick(tt).WithLastConfirmed(rmq.NewRmqID(int64(tt - 1))).IntoImmutableMessage(rmq.NewRmqID(int64(tt)))
+	return walDeleteOn("v1", tt)
+}
+
+func walDeleteOn(vchannel string, tt uint64) message.ImmutableMessage {
+	return message.NewDeleteMessageBuilderV1().WithVChannel(vchannel).WithHeader(&message.DeleteMessageHeader{CollectionId: 1, Rows: 1}).WithBody(&msgpb.DeleteRequest{CollectionID: 1, PartitionID: 10, PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}}, Timestamps: []uint64{tt}}).MustBuildMutable().WithTimeTick(tt).WithLastConfirmed(rmq.NewRmqID(int64(tt - 1))).IntoImmutableMessage(rmq.NewRmqID(int64(tt)))
 }
 
 func walFlush(tt uint64) message.ImmutableMessage {
@@ -43,6 +49,9 @@ func walFlush(tt uint64) message.ImmutableMessage {
 
 func TestWALMaterializerExplicitMessagesSplitQueuedDeletes(t *testing.T) {
 	for name, build := range map[string]func() message.MutableMessage{
+		"SnapshotBarrier": func() message.MutableMessage {
+			return message.NewCreateSnapshotMessageBuilderV2().WithHeader(&message.CreateSnapshotMessageHeader{}).WithBody(&message.CreateSnapshotMessageBody{}).WithBroadcast([]string{"v1"}, message.OptBuildBroadcastAckBarrier()).MustBuildBroadcast().WithBroadcastID(42).SplitIntoMutableMessage()[0]
+		},
 		"ManualFlush": func() message.MutableMessage {
 			return message.NewManualFlushMessageBuilderV2().WithVChannel("v1").WithHeader(&message.ManualFlushMessageHeader{}).WithBody(&message.ManualFlushMessageBody{}).MustBuildMutable()
 		},
@@ -92,7 +101,9 @@ func TestWALMaterializerExplicitMessagesSplitQueuedDeletes(t *testing.T) {
 			require.Len(t, (*batches)[2].Entries, 1)
 			require.Equal(t, uint64(130), (*batches)[2].Entries[0].GetTimeTick())
 			require.Len(t, *tasks, 3, "the small post-boundary tail must not be forced")
-			require.Equal(t, deleteBytes(walDelete(150)), m.pendingBytes)
+			size, err := deleteBytes(context.Background(), walDelete(150))
+			require.NoError(t, err)
+			require.Equal(t, size, m.pendingBytes)
 			m.RequestPersistThrough(150)
 			require.NoError(t, (*tasks)[3].Execute(context.Background()))
 			require.Zero(t, m.pendingBytes)
@@ -133,7 +144,7 @@ func TestWALMaterializerImplicitTriggersKeepBatching(t *testing.T) {
 func walObserve(m *WALMaterializer, tracker *messageack.Tracker, msg message.ImmutableMessage) {
 	owner := tracker.Track(msg)
 	retained := owner.Clone()
-	m.ObserveMessage(retained)
+	m.ObserveMessage(context.Background(), retained)
 	retained.Release()
 	owner.Release()
 }
@@ -234,29 +245,28 @@ func walTxn(t *testing.T, children ...message.ImmutableMessage) message.Immutabl
 	return txn
 }
 
-func TestWALMaterializerWholeTxnAndRegistrationGate(t *testing.T) {
+func TestWALMaterializerWholeTxnAndFinalPublicationGate(t *testing.T) {
 	m, tasks, batches := testWALMaterializer(t, 0, 1)
-	registered := false
-	m.growingSegmentsRegistered = func(tt uint64) bool { require.Equal(t, uint64(300), tt); return registered }
+	published := false
+	m.earlierSegmentsFlushed = func(tt uint64) bool { require.Equal(t, uint64(300), tt); return published }
 	insert := message.NewInsertMessageBuilderV1().WithVChannel("v1").WithHeader(&message.InsertMessageHeader{}).WithBody(&msgpb.InsertRequest{}).MustBuildMutable().WithTimeTick(50).WithLastConfirmed(rmq.NewRmqID(49)).IntoImmutableMessage(rmq.NewRmqID(50))
 	txn := walTxn(t, insert, walDelete(100), walDelete(200))
 	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 	walObserve(m, tracker, txn)
 	require.Len(t, *tasks, 1)
 	require.ErrorIs(t, (*tasks)[0].Execute(context.Background()), nodescheduler.ErrDelay)
-	require.Empty(t, *batches, "unregistered L1 must block L0 output")
+	require.Empty(t, *batches, "L1 without final publication must block L0 output")
 	require.Zero(t, tracker.CompletedPoint().TimeTick)
-	registered = true
+	published = true
 	require.NoError(t, (*tasks)[0].Execute(context.Background()))
 	require.Equal(t, uint64(300), tracker.CompletedPoint().TimeTick)
 	require.Len(t, *batches, 1)
 	require.Len(t, (*batches)[0].Entries, 1)
 	require.Len(t, (*batches)[0].Entries[0].GetDelete().GetBlocks(), 2)
 	require.Equal(t, uint64(300), (*batches)[0].Entries[0].GetTimeTick())
-	require.Len(t, (*batches)[0].StartPositions, 1)
+	require.Len(t, (*batches)[0].DeletePositions, 1)
 	position := utility.NewMessagePosition(txn, "v1")
-	require.True(t, proto.Equal(position, (*batches)[0].StartPositions[300]))
-	require.True(t, proto.Equal(position, (*batches)[0].Checkpoint))
+	require.True(t, proto.Equal(position, (*batches)[0].DeletePositions[300]))
 }
 
 func TestWALMaterializerInsertAndBarrierDoNotFlush(t *testing.T) {
@@ -270,7 +280,7 @@ func TestWALMaterializerInsertAndBarrierDoNotFlush(t *testing.T) {
 	require.Zero(t, m.MaterializedTimeTick(), "no empty L0 needed to advance the global prefix")
 }
 
-func TestWALMaterializerUsesFlushBoundaryPosition(t *testing.T) {
+func TestWALMaterializerSeparatesDeletePositionAndFlushBoundary(t *testing.T) {
 	m, tasks, batches := testWALMaterializer(t, 0, 1<<20)
 	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 	deleted, flushed := walDelete(100), walFlush(200)
@@ -280,7 +290,40 @@ func TestWALMaterializerUsesFlushBoundaryPosition(t *testing.T) {
 	require.NoError(t, (*tasks)[0].Execute(context.Background()))
 	require.Len(t, *batches, 1)
 	req := (*batches)[0]
-	require.True(t, proto.Equal(utility.NewMessagePosition(deleted, "v1"), req.StartPositions[100]))
-	require.True(t, proto.Equal(utility.NewMessagePosition(flushed, "v1"), req.Checkpoint))
+	require.True(t, proto.Equal(utility.NewMessagePosition(deleted, "v1"), req.DeletePositions[100]))
+	require.Equal(t, uint64(200), req.TargetTimeTick)
+	require.NotContains(t, req.DeletePositions, uint64(200), "Flush completion is not a Delete position")
 	require.Equal(t, uint64(200), tracker.CompletedPoint().TimeTick)
+}
+
+func TestWALPressurePromotionEndsAtCapturedTarget(t *testing.T) {
+	promoted := make(map[*moduleapi.DataTaskPriority]bool)
+	patch := mockey.Mock((*moduleapi.DataTaskPriority).Promote).To(func(p *moduleapi.DataTaskPriority) { promoted[p] = true }).Build()
+	defer patch.UnPatch()
+	m, tasks, _ := testWALMaterializer(t, 0, 1<<20)
+	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+	walObserve(m, tracker, walDelete(100))
+	m.RequestPersistThrough(100)
+	first := (*tasks)[0].(*walMaterializeTask)
+	require.Empty(t, promoted)
+	walObserve(m, tracker, walDelete(110))
+	walObserve(m, tracker, walFlush(120))
+	walObserve(m, tracker, walDelete(130))
+	walObserve(m, tracker, walFlush(140))
+	m.RequestPersistThroughUnderPressure(120)
+	require.True(t, promoted[&first.priority])
+	require.NoError(t, first.Execute(context.Background()))
+	second := (*tasks)[1].(*walMaterializeTask)
+	require.True(t, promoted[&second.priority])
+	require.NoError(t, second.Execute(context.Background()))
+	later := (*tasks)[2].(*walMaterializeTask)
+	require.False(t, promoted[&later.priority])
+	m.RequestPersistThroughUnderPressure(120) // Covered target cannot promote later work.
+	require.False(t, promoted[&later.priority])
+	require.NoError(t, later.Execute(context.Background()))
+	walObserve(m, tracker, walDelete(150))
+	m.RequestPersistThroughUnderPressure(150)
+	last := (*tasks)[3].(*walMaterializeTask)
+	require.True(t, promoted[&last.priority], "pressure also applies before initial submission")
+	require.NoError(t, last.Execute(context.Background()))
 }

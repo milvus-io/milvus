@@ -96,6 +96,7 @@ CheckResultEmpty(const milvus::clustering::KmeansClusteringPtr& clusteringJob,
         clusteringJob->GetRemoteCentroidsObjectPrefix();
     std::string centroid_path =
         centroids_path_prefix + "/" + std::string(CENTROIDS_NAME);
+    EXPECT_THROW(clusteringJob->GetClusteringResultMeta(), SegcoreError);
     ASSERT_FALSE(cm->Exist(centroid_path));
     std::string offset_mapping_name = std::string(OFFSET_MAPPING_NAME);
     std::string centroid_id_mapping_path =
@@ -311,6 +312,24 @@ test_run() {
             SegcoreError);
     }
 
+    // Each segment has enough rows to train a prefix. Only assignment
+    // discovers the inconsistent row count, after centroid upload starts.
+    for (const int64_t reported : {nb - 1, nb + 1}) {
+        auto info = transforConfigToPB(config);
+        info.set_train_size(nb / 2 * dim * sizeof(T));
+        info.set_num_clusters(8);
+        info.set_min_cluster_ratio(0.01);
+        (*info.mutable_num_rows())[segment_id] = reported;
+        (*info.mutable_num_rows())[segment_id2] = reported;
+        try {
+            clusteringJob->Run<T>(info);
+            FAIL() << "expected inconsistent segment metadata to fail";
+        } catch (const SegcoreError& e) {
+            EXPECT_EQ(e.get_error_code(), ErrorCode::FileReadFailed);
+        }
+        CheckResultEmpty<T>(clusteringJob, cm, segment_id, segment_id2);
+    }
+
     // need to sample train data case1
     {
         config["min_cluster_ratio"] = 0.01;
@@ -387,13 +406,15 @@ TEST(KmeansClusteringTest, ReadFromManifestStorageV3) {
     ASSERT_EQ(v3.NumColumnGroups(), 1);
 
     // The fixture wrote to the local filesystem and ManifestPathJson() returns
-    // an absolute base_path. MakeInternalPropertiesFromStorageConfig uses "/"
+    // an absolute base_path. MakeInternalProperties uses "/"
     // as the local filesystem root, leaving that complete path unchanged.
-    // Leaving StorageConfig at its default ("minio") would send the manifest
-    // reader to object storage.
     auto storage_config = gen_local_storage_config(root_path);
-    ASSERT_EQ(storage_config.storage_type, "local");
-    ASSERT_EQ(storage_config.root_path, root_path);
+    ASSERT_EQ(milvus::storage::GetStorageProperty<std::string>(
+                  storage_config, PROPERTY_FS_STORAGE_TYPE),
+              "local");
+    ASSERT_EQ(milvus::storage::GetStorageProperty<std::string>(
+                  storage_config, PROPERTY_FS_ROOT_PATH),
+              root_path);
     auto cm = storage::CreateChunkManager(storage_config);
     auto fs = storage::InitArrowFileSystem(storage_config);
 
@@ -404,9 +425,9 @@ TEST(KmeansClusteringTest, ReadFromManifestStorageV3) {
     info.set_version(index_version);
     info.set_dim(dim);
     info.set_num_clusters(num_clusters);
-    // Sized so train_num == data_num; the manifest route forces full-data
-    // training regardless (see KmeansClustering::Run).
-    info.set_train_size(num_rows * dim * int64_t(sizeof(float)));
+    // Sample half the rows, then assign every row with the same read budget.
+    info.set_train_size(num_rows / 2 * dim * int64_t(sizeof(float)));
+    info.set_read_batch_count(4);
     info.set_min_cluster_ratio(0.01);
     info.set_max_cluster_ratio(10.0);
     info.set_max_cluster_size(int64_t(1) << 30);
@@ -418,8 +439,12 @@ TEST(KmeansClusteringTest, ReadFromManifestStorageV3) {
     field_schema->set_fieldid(vec_fid.get());
     field_schema->set_data_type(milvus::proto::schema::DataType::FloatVector);
     auto* pb_storage_config = info.mutable_storage_config();
-    pb_storage_config->set_storage_type(storage_config.storage_type);
-    pb_storage_config->set_root_path(storage_config.root_path);
+    pb_storage_config->set_storage_type(
+        milvus::storage::GetStorageProperty<std::string>(
+            storage_config, PROPERTY_FS_STORAGE_TYPE));
+    pb_storage_config->set_root_path(
+        milvus::storage::GetStorageProperty<std::string>(
+            storage_config, PROPERTY_FS_ROOT_PATH));
 
     // Mirror analyze_c.cpp: the field schema is carried in FieldDataMeta, and
     // the loon properties come from the production storage-config helper.
@@ -429,11 +454,14 @@ TEST(KmeansClusteringTest, ReadFromManifestStorageV3) {
         0, vec_fid.get(), index_build_id, index_version};
     milvus::storage::FileManagerContext ctx(
         field_data_meta, index_meta, cm, fs);
-    ctx.set_loon_ffi_properties(MakeInternalPropertiesFromStorageConfig(
-        ToCStorageConfig(storage_config)));
+    ctx.set_loon_ffi_properties(MakeInternalProperties(storage_config));
 
     auto job = std::make_unique<milvus::clustering::KmeansClustering>(ctx);
-    job->Run<float>(info);
+    // Cross the same protobuf boundary as the Go caller. Building the maps
+    // directly in this binary does not exercise lookup after deserialization.
+    milvus::proto::clustering::AnalyzeInfo parsed;
+    ASSERT_TRUE(parsed.ParseFromString(info.SerializeAsString()));
+    job->Run<float>(parsed);
 
     auto meta = job->GetClusteringResultMeta();
     ASSERT_FALSE(meta.centroid_path.empty());
@@ -477,6 +505,31 @@ TEST(KmeansClusteringTest, ReadFromManifestStorageV3) {
 
     cm->Remove(centroid_path);
     cm->Remove(id_mapping_path);
+
+    auto expect_bad_count = [&](const auto& plan) {
+        auto invalid =
+            std::make_unique<milvus::clustering::KmeansClustering>(ctx);
+        try {
+            invalid->Run<float>(plan);
+            FAIL() << "Analyze accepted an incorrect segment row count";
+        } catch (const SegcoreError& e) {
+            EXPECT_EQ(e.get_error_code(), ErrorCode::FileReadFailed);
+        }
+        CheckResultEmpty<float>(invalid, cm, segment_id, segment_id + 1);
+    };
+    for (const auto rows : {num_rows - 1, num_rows + 1}) {
+        SCOPED_TRACE(rows);
+        auto plan = info;
+        (*plan.mutable_num_rows())[segment_id] = rows;
+        expect_bad_count(plan);
+    }
+    // Keep training viable while a second, supposedly empty segment
+    // points at nonempty data.
+    auto empty = info;
+    (*empty.mutable_num_rows())[segment_id + 1] = 0;
+    (*empty.mutable_manifest_paths())[segment_id + 1] = v3.ManifestPathJson();
+    expect_bad_count(empty);
+
     std::filesystem::remove_all(std::filesystem::path(root_path) /
                                 std::filesystem::path(base_path));
 }

@@ -8,7 +8,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 )
 
 func newTestAggregationContext(t *testing.T, nq int64, levels []LevelContext, userOutputFieldIDs []int64, extraOutputFieldIDs []int64) *SearchAggregationContext {
@@ -45,7 +44,7 @@ func TestSearchAggregationComputerComputeSingleLevel(t *testing.T) {
 		},
 	}
 
-	computer := NewSearchAggregationComputer(data, ctx, metric.IP)
+	computer := NewSearchAggregationComputer(data, ctx, true)
 	result, err := computer.Compute(context.Background())
 	require.NoError(t, err)
 	require.Len(t, result, 1)
@@ -87,7 +86,7 @@ func TestSearchAggregationComputerComputeWithTopHits(t *testing.T) {
 		},
 	}
 
-	computer := NewSearchAggregationComputer(data, ctx, metric.IP)
+	computer := NewSearchAggregationComputer(data, ctx, true)
 	result, err := computer.Compute(context.Background())
 	require.NoError(t, err)
 	require.Len(t, result[0], 2)
@@ -149,7 +148,7 @@ func TestSearchAggregationComputerTopHitsSizeBoundaries(t *testing.T) {
 			[]int64{102},
 			[]int64{102},
 		)
-		c := NewSearchAggregationComputer(mkData(), ctx, metric.IP)
+		c := NewSearchAggregationComputer(mkData(), ctx, true)
 		result, err := c.Compute(context.Background())
 		require.NoError(t, err)
 		require.Len(t, result[0], 1)
@@ -170,7 +169,7 @@ func TestSearchAggregationComputerTopHitsSizeBoundaries(t *testing.T) {
 			[]int64{102},
 			[]int64{102},
 		)
-		c := NewSearchAggregationComputer(mkData(), ctx, metric.IP)
+		c := NewSearchAggregationComputer(mkData(), ctx, true)
 		result, err := c.Compute(context.Background())
 		require.NoError(t, err)
 		require.Len(t, result[0], 1)
@@ -189,7 +188,7 @@ func TestSearchAggregationComputerTopHitsSizeBoundaries(t *testing.T) {
 			[]int64{102},
 			[]int64{102},
 		)
-		c := NewSearchAggregationComputer(mkData(), ctx, metric.IP)
+		c := NewSearchAggregationComputer(mkData(), ctx, true)
 		result, err := c.Compute(context.Background())
 		require.NoError(t, err)
 		require.Len(t, result[0], 1)
@@ -254,7 +253,7 @@ func TestSearchAggregationComputerTopHitsSortNullFirst(t *testing.T) {
 				[]int64{102},
 			)
 
-			computer := NewSearchAggregationComputer(mkData(), ctx, metric.IP)
+			computer := NewSearchAggregationComputer(mkData(), ctx, true)
 			result, err := computer.Compute(context.Background())
 			require.NoError(t, err)
 			require.Len(t, result[0], 1)
@@ -296,7 +295,7 @@ func TestSearchAggregationComputerReadsGroupByFromSeparateChannel(t *testing.T) 
 		},
 	}
 
-	computer := NewSearchAggregationComputer(data, ctx, metric.IP)
+	computer := NewSearchAggregationComputer(data, ctx, true)
 	result, err := computer.Compute(context.Background())
 	require.NoError(t, err)
 	require.Len(t, result, 1)
@@ -355,7 +354,7 @@ func TestSearchAggregationComputerNormalizesInt32GroupKey(t *testing.T) {
 		},
 	}
 
-	computer := NewSearchAggregationComputer(data, ctx, metric.IP)
+	computer := NewSearchAggregationComputer(data, ctx, true)
 	result, err := computer.Compute(context.Background())
 	require.NoError(t, err)
 	require.Len(t, result[0], 1)
@@ -394,7 +393,7 @@ func TestSearchAggregationComputerNaNDistinctBuckets(t *testing.T) {
 		},
 	}
 
-	computer := NewSearchAggregationComputer(data, ctx, metric.IP)
+	computer := NewSearchAggregationComputer(data, ctx, true)
 	result, err := computer.Compute(context.Background())
 	require.NoError(t, err)
 	require.Len(t, result[0], 2, "two NaN rows must stay in distinct buckets")
@@ -438,7 +437,7 @@ func TestSearchAggregationComputerNullGrouping(t *testing.T) {
 		},
 	}
 
-	computer := NewSearchAggregationComputer(data, ctx, metric.IP)
+	computer := NewSearchAggregationComputer(data, ctx, true)
 	result, err := computer.Compute(context.Background())
 	require.NoError(t, err)
 	require.Len(t, result[0], 1, "two null rows must merge into a single bucket")
@@ -480,7 +479,7 @@ func TestSearchAggregationComputerStringMinMax(t *testing.T) {
 		},
 	}
 
-	computer := NewSearchAggregationComputer(data, ctx, metric.IP)
+	computer := NewSearchAggregationComputer(data, ctx, true)
 	result, err := computer.Compute(context.Background())
 	require.NoError(t, err)
 	require.Len(t, result[0], 1)
@@ -490,7 +489,7 @@ func TestSearchAggregationComputerStringMinMax(t *testing.T) {
 
 func TestSearchAggregationComputerAvgMetric(t *testing.T) {
 	t.Parallel()
-	// avg expands into (sum, count) under the hood; finalizeMetrics turns
+	// avg expands into (sum, count) under the hood; Core.Finalize turns
 	// that pair back into a float64 ratio.
 	ctx := newTestAggregationContext(t, 1,
 		[]LevelContext{{
@@ -518,7 +517,7 @@ func TestSearchAggregationComputerAvgMetric(t *testing.T) {
 		},
 	}
 
-	computer := NewSearchAggregationComputer(data, ctx, metric.IP)
+	computer := NewSearchAggregationComputer(data, ctx, true)
 	result, err := computer.Compute(context.Background())
 	require.NoError(t, err)
 	require.Len(t, result[0], 1)
@@ -544,7 +543,7 @@ func TestSearchAggregationComputerErrorsWhenGroupByMissing(t *testing.T) {
 		GroupByFieldValues: nil,
 	}
 
-	computer := NewSearchAggregationComputer(data, ctx, metric.IP)
+	computer := NewSearchAggregationComputer(data, ctx, true)
 	_, err := computer.Compute(context.Background())
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "group-by field 101 missing from group_by_field_values")
@@ -581,7 +580,7 @@ func TestSearchAggregationComputerNQMultiple(t *testing.T) {
 		},
 	}
 
-	computer := NewSearchAggregationComputer(data, ctx, metric.IP)
+	computer := NewSearchAggregationComputer(data, ctx, true)
 	result, err := computer.Compute(context.Background())
 	require.NoError(t, err)
 	require.Len(t, result, 2)
@@ -639,7 +638,7 @@ func TestSearchAggregationComputerMultiLevelNested(t *testing.T) {
 		},
 	}
 
-	computer := NewSearchAggregationComputer(data, ctx, metric.IP)
+	computer := NewSearchAggregationComputer(data, ctx, true)
 	result, err := computer.Compute(context.Background())
 	require.NoError(t, err)
 	require.Len(t, result, 1)
@@ -712,7 +711,7 @@ func TestSearchAggregationComputerCompositeKey(t *testing.T) {
 		},
 	}
 
-	computer := NewSearchAggregationComputer(data, ctx, metric.IP)
+	computer := NewSearchAggregationComputer(data, ctx, true)
 	result, err := computer.Compute(context.Background())
 	require.NoError(t, err)
 	require.Len(t, result[0], 3, "three distinct (brand,color) composites expected")
@@ -759,7 +758,7 @@ func TestSearchAggregationComputerSizeTruncation(t *testing.T) {
 		},
 	}
 
-	computer := NewSearchAggregationComputer(data, ctx, metric.IP)
+	computer := NewSearchAggregationComputer(data, ctx, true)
 	result, err := computer.Compute(context.Background())
 	require.NoError(t, err)
 	require.Len(t, result[0], 2, "Size=2 must truncate C out after sorting")
@@ -796,7 +795,7 @@ func TestSearchAggregationComputerCountAll(t *testing.T) {
 		},
 	}
 
-	computer := NewSearchAggregationComputer(data, ctx, metric.IP)
+	computer := NewSearchAggregationComputer(data, ctx, true)
 	result, err := computer.Compute(context.Background())
 	require.NoError(t, err)
 	require.Len(t, result[0], 2)
@@ -815,7 +814,7 @@ func TestSearchAggregationComputerCountAll(t *testing.T) {
 func TestSearchAggregationComputerScoreMetric(t *testing.T) {
 	t.Parallel()
 	// A metric whose source is the _score column (ScoreFieldID=-1). Exercises
-	// the dedicated read branch in readValueByFieldID (computer.go:390-395).
+	// the dedicated score reader in fieldReader.
 	ctx := newTestAggregationContext(t, 1,
 		[]LevelContext{{
 			OwnFieldIDs: []int64{101},
@@ -839,12 +838,38 @@ func TestSearchAggregationComputerScoreMetric(t *testing.T) {
 		},
 	}
 
-	computer := NewSearchAggregationComputer(data, ctx, metric.IP)
+	computer := NewSearchAggregationComputer(data, ctx, true)
 	result, err := computer.Compute(context.Background())
 	require.NoError(t, err)
 	require.Len(t, result[0], 2)
 	require.InDelta(t, float32(0.9), result[0][0].Metrics["max_score"], 1e-6)
 	require.InDelta(t, float32(0.7), result[0][1].Metrics["max_score"], 1e-6)
+}
+
+func TestSearchAggregationSumWidensBeforeOrdering(t *testing.T) {
+	ctx := newTestAggregationContext(t, 1, []LevelContext{{
+		OwnFieldIDs: []int64{101}, Size: 2,
+		Metrics: map[string]MetricSpec{
+			"total":   {Op: "sum", FieldID: 102, FieldType: schemapb.DataType_Int32},
+			"average": {Op: "avg", FieldID: 102, FieldType: schemapb.DataType_Int32},
+			"scores":  {Op: "sum", FieldID: ScoreFieldID, FieldType: schemapb.DataType_Float},
+		},
+		Order: []OrderCriterion{{Key: "total", Dir: "desc"}},
+	}}, nil, []int64{102})
+	data := &schemapb.SearchResultData{
+		NumQueries: 1, Topks: []int64{3},
+		Scores:             []float32{1 << 24, 1, 0},
+		FieldsData:         []*schemapb.FieldData{testInt32FieldData(102, []int32{math.MaxInt32, 1, 5})},
+		GroupByFieldValues: []*schemapb.FieldData{testStringFieldData(101, []string{"A", "A", "B"})},
+	}
+	result, err := NewSearchAggregationComputer(data, ctx, true).Compute(context.Background())
+	require.NoError(t, err)
+	require.Len(t, result[0], 2)
+	first := result[0][0]
+	require.Equal(t, "A", first.Key[101])
+	require.Equal(t, int64(1<<31), first.Metrics["total"])
+	require.Equal(t, float64(1<<30), first.Metrics["average"])
+	require.Equal(t, float64(1<<24+1), first.Metrics["scores"])
 }
 
 func TestSearchAggregationComputerOrderByMetricAlias(t *testing.T) {
@@ -876,7 +901,7 @@ func TestSearchAggregationComputerOrderByMetricAlias(t *testing.T) {
 		},
 	}
 
-	computer := NewSearchAggregationComputer(data, ctx, metric.IP)
+	computer := NewSearchAggregationComputer(data, ctx, true)
 	result, err := computer.Compute(context.Background())
 	require.NoError(t, err)
 	require.Len(t, result[0], 2)
@@ -922,7 +947,7 @@ func TestSearchAggregationComputerNumericMinMax(t *testing.T) {
 		},
 	}
 
-	computer := NewSearchAggregationComputer(data, ctx, metric.IP)
+	computer := NewSearchAggregationComputer(data, ctx, true)
 	result, err := computer.Compute(context.Background())
 	require.NoError(t, err)
 	require.Len(t, result[0], 2)
@@ -936,8 +961,8 @@ func TestSearchAggregationComputerNumericMinMax(t *testing.T) {
 
 func TestSearchAggregationComputerNullMetricSkipped(t *testing.T) {
 	t.Parallel()
-	// Rows whose metric source is null must be skipped by updateMetrics
-	// (computer.go:349-352) but still counted in bucket.count. Use two buckets
+	// Rows whose metric source is null must be skipped by the metric operator
+	// but still counted in bucket.count. Use two buckets
 	// with different null patterns so a bug that shared metric state across
 	// buckets (or double-counted null rows globally) would diverge from both
 	// per-bucket expectations.
@@ -967,7 +992,7 @@ func TestSearchAggregationComputerNullMetricSkipped(t *testing.T) {
 		},
 	}
 
-	computer := NewSearchAggregationComputer(data, ctx, metric.IP)
+	computer := NewSearchAggregationComputer(data, ctx, true)
 	result, err := computer.Compute(context.Background())
 	require.NoError(t, err)
 	require.Len(t, result[0], 2)
@@ -979,15 +1004,16 @@ func TestSearchAggregationComputerNullMetricSkipped(t *testing.T) {
 	require.Equal(t, int64(110), result[0][1].Metrics["sum_v"], "B: null row 3 must be skipped from sum")
 }
 
-func TestSearchAggregationComputerAvgAllNull(t *testing.T) {
+func TestSearchAggregationComputerCountAndAvgAllNull(t *testing.T) {
 	t.Parallel()
-	// When every row's metric source is null, avg's sum + count slots stay
-	// null and finalizeMetrics (computer.go:458-461) yields a nil metric.
 	ctx := newTestAggregationContext(t, 1,
 		[]LevelContext{{
 			OwnFieldIDs: []int64{101},
 			Size:        100,
-			Metrics:     map[string]MetricSpec{"avg_v": {Op: "avg", FieldID: 102, FieldType: schemapb.DataType_Int64}},
+			Metrics: map[string]MetricSpec{
+				"avg_v":   {Op: "avg", FieldID: 102, FieldType: schemapb.DataType_Int64},
+				"count_v": {Op: "count", FieldID: 102, FieldType: schemapb.DataType_Int64},
+			},
 		}},
 		nil,
 		[]int64{102},
@@ -1006,11 +1032,13 @@ func TestSearchAggregationComputerAvgAllNull(t *testing.T) {
 		},
 	}
 
-	computer := NewSearchAggregationComputer(data, ctx, metric.IP)
+	computer := NewSearchAggregationComputer(data, ctx, true)
 	result, err := computer.Compute(context.Background())
 	require.NoError(t, err)
 	require.Len(t, result[0], 1)
 	require.Equal(t, int64(2), result[0][0].Count)
+	require.Equal(t, int64(0), result[0][0].Metrics["count_v"])
+	require.Contains(t, result[0][0].Metrics, "avg_v")
 	require.Nil(t, result[0][0].Metrics["avg_v"], "all-null avg must surface as nil")
 }
 
@@ -1049,7 +1077,7 @@ func TestSearchAggregationComputerTopHitsTieBreaker(t *testing.T) {
 				testStringFieldData(101, []string{"A", "A", "A"}),
 			},
 		}
-		c := NewSearchAggregationComputer(data, mkCtx(), metric.IP)
+		c := NewSearchAggregationComputer(data, mkCtx(), true)
 		result, err := c.Compute(context.Background())
 		require.NoError(t, err)
 		require.Len(t, result[0], 1)
@@ -1079,7 +1107,7 @@ func TestSearchAggregationComputerTopHitsTieBreaker(t *testing.T) {
 				testStringFieldData(101, []string{"A", "A", "A"}),
 			},
 		}
-		c := NewSearchAggregationComputer(data, mkCtx(), metric.IP)
+		c := NewSearchAggregationComputer(data, mkCtx(), true)
 		result, err := c.Compute(context.Background())
 		require.NoError(t, err)
 		require.Len(t, result[0], 1)
@@ -1110,7 +1138,7 @@ func TestSearchAggregationComputerErrorPaths(t *testing.T) {
 
 	t.Run("nil ctx", func(t *testing.T) {
 		t.Parallel()
-		c := NewSearchAggregationComputer(goodData(), nil, metric.IP)
+		c := NewSearchAggregationComputer(goodData(), nil, true)
 		_, err := c.Compute(context.Background())
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "context is nil")
@@ -1119,7 +1147,7 @@ func TestSearchAggregationComputerErrorPaths(t *testing.T) {
 	t.Run("empty levels", func(t *testing.T) {
 		t.Parallel()
 		ctx := newTestAggregationContext(t, 1, nil, nil, nil)
-		c := NewSearchAggregationComputer(goodData(), ctx, metric.IP)
+		c := NewSearchAggregationComputer(goodData(), ctx, true)
 		_, err := c.Compute(context.Background())
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "no levels")
@@ -1133,7 +1161,7 @@ func TestSearchAggregationComputerErrorPaths(t *testing.T) {
 			nil,
 			nil,
 		)
-		c := NewSearchAggregationComputer(goodData(), ctx, metric.IP)
+		c := NewSearchAggregationComputer(goodData(), ctx, true)
 		_, err := c.Compute(context.Background())
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "invalid qi")
@@ -1154,7 +1182,7 @@ func TestSearchAggregationComputerErrorPaths(t *testing.T) {
 			nil,
 			[]int64{999},
 		)
-		c := NewSearchAggregationComputer(goodData(), ctx, metric.IP)
+		c := NewSearchAggregationComputer(goodData(), ctx, true)
 		_, err := c.Compute(context.Background())
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "field 999 missing from fields_data")
@@ -1234,7 +1262,7 @@ func TestSearchAggregationComputerTopHitsDefaultSortUsesScoreAndPK(t *testing.T)
 		},
 	}
 
-	result, err := NewSearchAggregationComputer(data, ctx, metric.IP).Compute(context.Background())
+	result, err := NewSearchAggregationComputer(data, ctx, true).Compute(context.Background())
 	require.NoError(t, err)
 	require.Len(t, result[0], 1)
 	require.Len(t, result[0][0].Hits, 3)
@@ -1275,7 +1303,7 @@ func TestSearchAggregationComputerTopHitsMultiSort(t *testing.T) {
 		},
 	}
 
-	result, err := NewSearchAggregationComputer(data, ctx, metric.IP).Compute(context.Background())
+	result, err := NewSearchAggregationComputer(data, ctx, true).Compute(context.Background())
 	require.NoError(t, err)
 	require.Len(t, result[0], 1)
 	require.Len(t, result[0][0].Hits, 3)
@@ -1323,7 +1351,7 @@ func TestSearchAggregationComputerParentAndChildTopHits(t *testing.T) {
 		},
 	}
 
-	result, err := NewSearchAggregationComputer(data, ctx, metric.IP).Compute(context.Background())
+	result, err := NewSearchAggregationComputer(data, ctx, true).Compute(context.Background())
 	require.NoError(t, err)
 	require.Len(t, result[0], 2)
 
@@ -1383,7 +1411,7 @@ func TestSearchAggregationComputerInterleavedNullGroupBy(t *testing.T) {
 		},
 	}
 
-	computer := NewSearchAggregationComputer(data, ctx, metric.IP)
+	computer := NewSearchAggregationComputer(data, ctx, true)
 	result, err := computer.Compute(context.Background())
 	require.NoError(t, err)
 	require.Len(t, result[0], 3, "3 distinct buckets: null, A, B — nulls must not merge with A")

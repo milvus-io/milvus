@@ -33,10 +33,18 @@ func (c *defaultCommand) execute(args []string, flags *flag.FlagSet) {
 	fmt.Fprintln(os.Stdout, usageLine)
 }
 
+type errorCommand interface {
+	executeWithError(args []string, flags *flag.FlagSet) error
+}
+
 func RunMilvus(args []string) {
+	_ = runMilvus(args)
+}
+
+func runMilvus(args []string) error {
 	if len(args) < 2 {
 		fmt.Fprintln(os.Stderr, usageLine)
-		return
+		return nil
 	}
 	cmd := args[1]
 	flags := flag.NewFlagSet(args[0], flag.ExitOnError)
@@ -58,5 +66,9 @@ func RunMilvus(args []string) {
 		c = &defaultCommand{}
 	}
 
+	if ec, ok := c.(errorCommand); ok {
+		return ec.executeWithError(args, flags)
+	}
 	c.execute(args, flags)
+	return nil
 }

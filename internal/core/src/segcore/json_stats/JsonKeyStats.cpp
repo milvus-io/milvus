@@ -51,10 +51,10 @@
 #include "folly/coro/BlockingWait.h"
 #include "folly/coro/Collect.h"
 #include "folly/coro/WithCancellation.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/RemoteInputStream.h"
-#include "segcore/storagev1translator/IndexReaderTranslator.h"
+#include "index/IndexLoadContext.h"
 #include "folly/futures/Future.h"
 #include "futures/Executor.h"
 #include "index/Utils.h"
@@ -80,10 +80,10 @@
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/storagev2translator/AsyncChunkReader.h"
 #include "segcore/storagev2translator/ManifestGroupTranslator.h"
-#include "segcore/storagev2translator/StorageV2Config.h"
+#include "storage/LoadConfig.h"
 #include "segcore/Utils.h"
 #include "segcore/default_fs.h"
-#include "segcore/storagev1translator/BsonInvertedIndexTranslator.h"
+#include "segcore/json_stats/BsonInvertedIndexTranslator.h"
 #include "storage/DiskFileManagerImpl.h"
 #include "storage/FileManager.h"
 #include "storage/LocalChunkManager.h"
@@ -98,46 +98,30 @@
 
 namespace milvus::index {
 
+JsonKeyStats::ShreddingReader::ShreddingReader(
+    std::shared_ptr<ColumnInterface> column, JSONType type, OpContext* ctx)
+    : column_(std::move(column)), reader_([&]() -> Readers {
+          switch (type) {
+              case JSONType::STRING:
+                  return column_->OpenGetter<std::string_view>(ctx);
+              case JSONType::BOOL:
+                  return column_->OpenGetter<bool>(ctx);
+              case JSONType::INT64:
+                  return column_->OpenGetter<int64_t>(ctx);
+              default:
+                  ThrowInfo(ErrorCode::UnexpectedError,
+                            "unsupported JSON stats scalar reader type");
+          }
+      }()) {
+}
+
 std::optional<JsonKeyStats::ShreddingReader::Value>
-JsonKeyStats::ShreddingReader::Get(milvus::OpContext* op_ctx, int64_t row_id) {
-    AssertInfo(row_id >= 0 && row_id < column_->NumRows(),
-               "JSON stats row {} is outside column bounds {}",
-               row_id,
-               column_->NumRows());
-    const auto [chunk_id, offset] = column_->GetChunkIDByOffset(row_id);
-    auto it = pins_.find(chunk_id);
-    if (it == pins_.end()) {
-        auto pin = column_->GetChunk(op_ctx, chunk_id);
-        it = pins_.emplace(chunk_id, std::move(pin)).first;
-    }
-    auto* chunk = it->second.get();
-    AssertInfo(chunk != nullptr && offset < chunk->RowNums(),
-               "JSON stats chunk does not cover row {}",
-               row_id);
-    if (!chunk->isValid(offset)) {
-        return std::nullopt;
-    }
-    switch (type_) {
-        case JSONType::STRING: {
-            auto* strings = dynamic_cast<StringChunk*>(chunk);
-            AssertInfo(strings != nullptr,
-                       "JSON stats string column has an incompatible chunk");
-            return Value(std::string((*strings)[offset]));
-        }
-        case JSONType::BOOL: {
-            bool value;
-            std::memcpy(&value, chunk->ValueAt(offset), sizeof(value));
-            return Value(value);
-        }
-        case JSONType::INT64: {
-            int64_t value;
-            std::memcpy(&value, chunk->ValueAt(offset), sizeof(value));
-            return Value(value);
-        }
-        default:
-            ThrowInfo(ErrorCode::UnexpectedError,
-                      "unsupported JSON stats scalar reader type");
-    }
+JsonKeyStats::ShreddingReader::Get(int64_t row_id) {
+    return std::visit(
+        [&](auto& reader) -> std::optional<Value> {
+            return reader.GetOwn(row_id);
+        },
+        reader_);
 }
 
 bool
@@ -164,7 +148,8 @@ JsonKeyStats::IsShreddingReaderSupported(const std::string& pointer,
 std::unique_ptr<JsonKeyStats::ShreddingReader>
 JsonKeyStats::CreateShreddingReader(const std::string& pointer,
                                     JSONType type,
-                                    int64_t segment_rows) const {
+                                    int64_t segment_rows,
+                                    OpContext* ctx) const {
     if (!IsShreddingReaderSupported(pointer, type)) {
         return nullptr;
     }
@@ -187,9 +172,62 @@ JsonKeyStats::CreateShreddingReader(const std::string& pointer,
                    "JSON stats rows do not match segment rows {}",
                    segment_rows);
         return std::unique_ptr<ShreddingReader>(
-            new ShreddingReader(column->second, type));
+            new ShreddingReader(column->second, type, ctx));
     }
     return nullptr;
+}
+
+namespace {
+
+bool
+PrefetchCanceled(OpContext* ctx) {
+    return ctx && ctx->cancellation_token.isCancellationRequested();
+}
+
+void
+PrefetchStatsColumn(OpContext* ctx,
+                    const std::shared_ptr<ColumnInterface>& column) {
+    if (!PrefetchCanceled(ctx)) {
+        column->PrefetchFrom(ctx, 0, nullptr);
+    }
+}
+
+}  // namespace
+
+void
+JsonKeyStats::PrefetchBsonIndex(OpContext* ctx) const {
+    if (bson_index_cache_slot_ && !PrefetchCanceled(ctx)) {
+        // Posting lists select the shared BSON rows during evaluation.
+        GetBsonIndex(ctx);
+    }
+}
+
+void
+JsonKeyStats::PrefetchTypedColumns(
+    OpContext* ctx,
+    const std::string& pointer,
+    std::initializer_list<JSONType> types) const {
+    bool uses_shared = false;
+    for (const auto type : types) {
+        const auto field = GetShreddingField(pointer, type);
+        if (field.empty()) {
+            uses_shared = true;
+        } else {
+            PrefetchStatsColumn(ctx, shredding_columns_.at(field));
+        }
+    }
+    if (uses_shared) {
+        PrefetchBsonIndex(ctx);
+    }
+}
+
+void
+JsonKeyStats::PrefetchExistsColumns(OpContext* ctx,
+                                    const std::string& pointer) const {
+    for (const auto& field : GetShreddingFieldsWithPrefix(pointer)) {
+        PrefetchStatsColumn(ctx, shredding_columns_.at(field));
+    }
+    PrefetchBsonIndex(ctx);
 }
 
 struct JsonStatsParquetMetadata {
@@ -298,14 +336,13 @@ BuildJsonStatsColumnFieldIds(const std::vector<std::string>& column_names,
     return result;
 }
 
-milvus_storage::api::Properties
+std::shared_ptr<const milvus_storage::api::Properties>
 GetJsonStatsReadProperties() {
     auto properties =
         storage::LoonFFIPropertiesSingleton::GetInstance().GetProperties();
-    if (properties == nullptr) {
-        return {};
-    }
-    return *properties;
+    return properties
+               ? properties
+               : std::make_shared<const milvus_storage::api::Properties>();
 }
 
 // Opens one JSON-stats projection synchronously and preserves its storage
@@ -339,13 +376,14 @@ NoopParquetKeyRetriever(const std::string&) {
 }
 
 folly::coro::Task<JsonStatsParquetMetadata>
-ReadJsonStatsParquetMetadata(const std::string& file,
-                             const milvus_storage::ArrowFileSystemPtr& fs,
-                             const milvus_storage::api::Properties& properties,
-                             bool use_async,
-                             bool retain_schema,
-                             folly::CancellationToken token,
-                             proto::common::LoadPriority priority) {
+ReadJsonStatsParquetMetadata(
+    const std::string& file,
+    const milvus_storage::ArrowFileSystemPtr& fs,
+    const std::shared_ptr<const milvus_storage::api::Properties>& properties,
+    bool use_async,
+    bool retain_schema,
+    folly::CancellationToken token,
+    proto::common::LoadPriority priority) {
     token = folly::cancellation_token_merge(
         token, co_await folly::coro::co_current_cancellation_token);
     storage::ThrowIfCancelled(token, "prepare JSON stats footer");
@@ -374,7 +412,7 @@ ReadJsonStatsParquetMetadata(const std::string& file,
     if (!status.ok()) {
         throw milvus_storage::ToSegcoreError(status);
     }
-    auto row_groups = reader->get_row_group_infos();
+    const auto row_groups = reader->get_chunk_metadatas();
     if (!row_groups.ok()) {
         throw milvus_storage::ToSegcoreError(row_groups.status());
     }
@@ -518,7 +556,8 @@ JsonKeyStats::JsonKeyStats(const storage::FileManagerContext& ctx,
                            int64_t json_stats_max_shredding_columns,
                            double json_stats_shredding_ratio_threshold,
                            int64_t json_stats_write_batch_size,
-                           uint32_t tantivy_index_version)
+                           uint32_t tantivy_index_version,
+                           size_t json_stats_max_batch_bytes)
     // JSON layout state is constructed directly, without a scalar-index base.
     : file_manager_context_(ctx) {
     schema_ = ctx.fieldDataMeta.field_schema;
@@ -534,6 +573,7 @@ JsonKeyStats::JsonKeyStats(const storage::FileManagerContext& ctx,
     write_batch_size_ = json_stats_write_batch_size > 0
                             ? json_stats_write_batch_size
                             : kDefaultWriteBatchSize;
+    max_batch_bytes_ = json_stats_max_batch_bytes;
     max_shredding_columns_ = json_stats_max_shredding_columns;
     shredding_ratio_threshold_ = json_stats_shredding_ratio_threshold;
     LOG_INFO(
@@ -570,7 +610,12 @@ JsonKeyStats::JsonKeyStats(const storage::FileManagerContext& ctx,
             ThrowInfo(ErrorCode::UnexpectedError, "Failed to get filesystem");
         }
         parquet_writer_ = std::make_shared<JsonStatsParquetWriter>(
-            trueFs, conf, DEFAULT_BUFFER_SIZE, write_batch_size_);
+            trueFs,
+            conf,
+            DEFAULT_BUFFER_SIZE,
+            write_batch_size_,
+            parquet::default_writer_properties(),
+            max_batch_bytes_);
 
         // build bson index for shared key
         auto shared_key_index_path = GetSharedKeyIndexDir();
@@ -1098,9 +1143,9 @@ JsonKeyStats::ParseJsonForBuildStats(
 
 void
 JsonKeyStats::BuildKeyStatsForNullRow() {
-    // add empty value for column keys that not hit
+    // Missing values are null; an empty string is a valid string value.
     for (const auto& key : column_keys_) {
-        parquet_writer_->AppendValue(key.ToColumnName(), "");
+        parquet_writer_->AppendValue(key.ToColumnName(), "", true);
     }
 
     // add an empty BSON document to the shared column
@@ -1145,10 +1190,10 @@ JsonKeyStats::BuildKeyStatsForRow(std::string_view json_str, uint32_t row_id) {
         }
         hit_keys.insert(key);
     }
-    // add empty value for column keys that not hit
+    // Append null for column keys that were not present in this row.
     for (const auto& key : column_keys_) {
         if (hit_keys.find(key) == hit_keys.end()) {
-            parquet_writer_->AppendValue(key.ToColumnName(), "");
+            parquet_writer_->AppendValue(key.ToColumnName(), "", true);
         }
     }
 
@@ -1243,6 +1288,44 @@ JsonKeyStats::MaterializeKeyStatsRange(
     }
 
     std::map<std::string, std::vector<int64_t>> bson_postings;
+    std::vector<std::shared_ptr<arrow::RecordBatch>> record_batches;
+    int64_t batch_rows = 0;
+    int64_t finished_rows = 0;
+    // String and binary value bytes appended since the last finished batch.
+    size_t batch_bytes = 0;
+    auto finish_batch = [&]() {
+        std::vector<std::shared_ptr<arrow::Array>> arrays;
+        arrays.reserve(builders.size());
+        for (const auto& builder : builders) {
+            AssertInfo(builder->length() == batch_rows,
+                       "json stats materialize builder contains {} rows, "
+                       "expected {}",
+                       builder->length(),
+                       batch_rows);
+            std::shared_ptr<arrow::Array> array;
+            auto status = builder->Finish(&array);
+            if (!status.ok()) {
+                ThrowInfo(milvus::storage::ArrowStatusToErrorCode(status),
+                          "failed to finish json stats materialize builder: "
+                          "{}",
+                          status.ToString());
+            }
+            arrays.push_back(std::move(array));
+        }
+        auto record_batch =
+            arrow::RecordBatch::Make(schema, batch_rows, std::move(arrays));
+        auto validate_status = record_batch->Validate();
+        if (!validate_status.ok()) {
+            ThrowInfo(milvus::storage::ArrowStatusToErrorCode(validate_status),
+                      "invalid materialized json stats record batch: {}",
+                      validate_status.ToString());
+        }
+        record_batches.push_back(std::move(record_batch));
+        finished_rows += batch_rows;
+        batch_rows = 0;
+        batch_bytes = 0;
+    };
+
     auto append_null_row = [&]() {
         for (size_t i = 0; i + 1 < builders.size(); ++i) {
             auto status = builders[i]->AppendNull();
@@ -1263,148 +1346,159 @@ JsonKeyStats::MaterializeKeyStatsRange(
                       "failed to append empty shared json stats value: {}",
                       status.ToString());
         }
+        batch_bytes += null_doc.length();
+    };
+
+    auto append_row = [&](const FieldDataPtr& data,
+                          int64_t local_row,
+                          int64_t global_row) {
+        if ((nullable || data->IsNullable()) && !data->is_valid(local_row)) {
+            append_null_row();
+            return;
+        }
+
+        auto json_str =
+            static_cast<const milvus::Json*>(data->RawValue(local_row))->data();
+        if (json_str.empty()) {
+            append_null_row();
+            return;
+        }
+
+        LOG_TRACE(
+            "materialize key stats for row {} with json {} for "
+            "segment {}",
+            global_row,
+            json_str,
+            segment_id_);
+        std::map<JsonKey, std::string> values;
+        if (!ParseJsonForBuildStats(json_str, values)) {
+            append_null_row();
+            return;
+        }
+
+        DomNode root;
+        std::set<JsonKey> hit_keys;
+        for (const auto& [key, value] : values) {
+            auto key_type = key_types_.find(key);
+            AssertInfo(key_type != key_types_.end(),
+                       "key {} not found in key types",
+                       key.key_);
+            if (key_type->second == JsonKeyLayoutType::SHARED) {
+                auto path_vec = ParseJsonPointerPath(key.key_);
+                BsonBuilder::AppendToDom(root, path_vec, value, key.type_);
+            } else {
+                auto builder = builders_map.find(key.ToColumnName());
+                AssertInfo(builder != builders_map.end(),
+                           "builder for key {} not found",
+                           key.ToColumnName());
+
+                arrow::Status status;
+                if (key.type_ == JSONType::ARRAY) {
+                    auto bson_bytes = BuildBsonArrayBytesFromJsonString(value);
+                    const std::string bson_value(
+                        reinterpret_cast<const char*>(bson_bytes.data()),
+                        bson_bytes.size());
+                    status = AppendJsonStatsValueToBuilder(bson_value,
+                                                           builder->second);
+                    batch_bytes += JsonStatsVariableWidthBytes(
+                        bson_value, *builder->second);
+                } else {
+                    status =
+                        AppendJsonStatsValueToBuilder(value, builder->second);
+                    batch_bytes +=
+                        JsonStatsVariableWidthBytes(value, *builder->second);
+                }
+                if (!status.ok()) {
+                    ThrowInfo(
+                        milvus::storage::ArrowStatusToErrorCode(status),
+                        "failed to append json stats value for key {}: {}",
+                        key.ToColumnName(),
+                        status.ToString());
+                }
+            }
+            hit_keys.insert(key);
+        }
+
+        for (const auto& key : column_keys_) {
+            if (hit_keys.find(key) != hit_keys.end()) {
+                continue;
+            }
+            auto builder = builders_map.find(key.ToColumnName());
+            AssertInfo(builder != builders_map.end(),
+                       "builder for key {} not found",
+                       key.ToColumnName());
+            auto status = builder->second->AppendNull();
+            if (!status.ok()) {
+                ThrowInfo(milvus::storage::ArrowStatusToErrorCode(status),
+                          "failed to append null json stats value for key "
+                          "{}: {}",
+                          key.ToColumnName(),
+                          status.ToString());
+            }
+        }
+
+        BsonDocument final_doc;
+        BsonBuilder::ConvertDomToBson(root, final_doc.get());
+        auto key_offsets = BsonBuilder::ExtractBsonKeyOffsets(
+            final_doc.data(), final_doc.length());
+        for (const auto& [key, offset] : key_offsets) {
+            bson_postings[key].push_back(EncodeInvertedIndexValue(
+                static_cast<uint32_t>(global_row), offset));
+        }
+
+        auto shared_builder =
+            std::static_pointer_cast<arrow::BinaryBuilder>(builders.back());
+        auto status =
+            shared_builder->Append(final_doc.data(), final_doc.length());
+        if (!status.ok()) {
+            ThrowInfo(milvus::storage::ArrowStatusToErrorCode(status),
+                      "failed to append shared json stats value: {}",
+                      status.ToString());
+        }
+        batch_bytes += final_doc.length();
     };
 
     ForEachJsonStatsRow(
         range,
         [&](const FieldDataPtr& data, int64_t local_row, int64_t global_row) {
-            if ((nullable || data->IsNullable()) &&
-                !data->is_valid(local_row)) {
-                append_null_row();
-                return;
-            }
-
-            auto json_str =
-                static_cast<const milvus::Json*>(data->RawValue(local_row))
-                    ->data();
-            if (json_str.empty()) {
-                append_null_row();
-                return;
-            }
-
-            LOG_TRACE(
-                "materialize key stats for row {} with json {} for "
-                "segment {}",
-                global_row,
-                json_str,
-                segment_id_);
-            std::map<JsonKey, std::string> values;
-            if (!ParseJsonForBuildStats(json_str, values)) {
-                append_null_row();
-                return;
-            }
-
-            DomNode root;
-            std::set<JsonKey> hit_keys;
-            for (const auto& [key, value] : values) {
-                auto key_type = key_types_.find(key);
-                AssertInfo(key_type != key_types_.end(),
-                           "key {} not found in key types",
-                           key.key_);
-                if (key_type->second == JsonKeyLayoutType::SHARED) {
-                    auto path_vec = ParseJsonPointerPath(key.key_);
-                    BsonBuilder::AppendToDom(root, path_vec, value, key.type_);
-                } else {
-                    auto builder = builders_map.find(key.ToColumnName());
-                    AssertInfo(builder != builders_map.end(),
-                               "builder for key {} not found",
-                               key.ToColumnName());
-
-                    arrow::Status status;
-                    if (key.type_ == JSONType::ARRAY) {
-                        auto bson_bytes =
-                            BuildBsonArrayBytesFromJsonString(value);
-                        status = AppendJsonStatsValueToBuilder(
-                            std::string(reinterpret_cast<const char*>(
-                                            bson_bytes.data()),
-                                        bson_bytes.size()),
-                            builder->second);
-                    } else {
-                        status = AppendJsonStatsValueToBuilder(value,
-                                                               builder->second);
-                    }
+            append_row(data, local_row, global_row);
+            ++batch_rows;
+            // Close the batch only between rows, so that every builder holds
+            // the same row count, and before string or binary builders
+            // approach their 2 GiB offset limit.
+            if (batch_bytes >= max_batch_bytes_ &&
+                finished_rows + batch_rows < range.row_count) {
+                finish_batch();
+                for (const auto& builder : builders) {
+                    auto status =
+                        builder->Reserve(range.row_count - finished_rows);
                     if (!status.ok()) {
                         ThrowInfo(
                             milvus::storage::ArrowStatusToErrorCode(status),
-                            "failed to append json stats value for key {}: {}",
-                            key.ToColumnName(),
+                            "failed to reserve json stats builder for {} "
+                            "rows: {}",
+                            range.row_count - finished_rows,
                             status.ToString());
                     }
                 }
-                hit_keys.insert(key);
-            }
-
-            for (const auto& key : column_keys_) {
-                if (hit_keys.find(key) != hit_keys.end()) {
-                    continue;
-                }
-                auto builder = builders_map.find(key.ToColumnName());
-                AssertInfo(builder != builders_map.end(),
-                           "builder for key {} not found",
-                           key.ToColumnName());
-                auto status = builder->second->AppendNull();
-                if (!status.ok()) {
-                    ThrowInfo(milvus::storage::ArrowStatusToErrorCode(status),
-                              "failed to append null json stats value for key "
-                              "{}: {}",
-                              key.ToColumnName(),
-                              status.ToString());
-                }
-            }
-
-            BsonDocument final_doc;
-            BsonBuilder::ConvertDomToBson(root, final_doc.get());
-            auto key_offsets = BsonBuilder::ExtractBsonKeyOffsets(
-                final_doc.data(), final_doc.length());
-            for (const auto& [key, offset] : key_offsets) {
-                bson_postings[key].push_back(EncodeInvertedIndexValue(
-                    static_cast<uint32_t>(global_row), offset));
-            }
-
-            auto shared_builder =
-                std::static_pointer_cast<arrow::BinaryBuilder>(builders.back());
-            auto status =
-                shared_builder->Append(final_doc.data(), final_doc.length());
-            if (!status.ok()) {
-                ThrowInfo(milvus::storage::ArrowStatusToErrorCode(status),
-                          "failed to append shared json stats value: {}",
-                          status.ToString());
             }
         });
-
-    std::vector<std::shared_ptr<arrow::Array>> arrays;
-    arrays.reserve(builders.size());
-    for (const auto& builder : builders) {
-        AssertInfo(builder->length() == range.row_count,
-                   "json stats materialize builder contains {} rows, "
-                   "expected {}",
-                   builder->length(),
-                   range.row_count);
-        std::shared_ptr<arrow::Array> array;
-        auto status = builder->Finish(&array);
-        if (!status.ok()) {
-            ThrowInfo(milvus::storage::ArrowStatusToErrorCode(status),
-                      "failed to finish json stats materialize builder: {}",
-                      status.ToString());
-        }
-        arrays.push_back(std::move(array));
-    }
-
-    auto record_batch =
-        arrow::RecordBatch::Make(schema, range.row_count, std::move(arrays));
-    auto validate_status = record_batch->Validate();
-    if (!validate_status.ok()) {
-        ThrowInfo(milvus::storage::ArrowStatusToErrorCode(validate_status),
-                  "invalid materialized json stats record batch: {}",
-                  validate_status.ToString());
-    }
+    finish_batch();
+    AssertInfo(finished_rows == range.row_count,
+               "json stats materialized {} rows, expected {}",
+               finished_rows,
+               range.row_count);
 
     size_t materialized_bytes = sizeof(MaterializedChunk);
-    for (const auto& array : record_batch->columns()) {
-        materialized_bytes =
-            SaturatingAdd(materialized_bytes, GetArrowArrayMemorySize(array));
+    for (const auto& record_batch : record_batches) {
         materialized_bytes = SaturatingAdd(
-            materialized_bytes, sizeof(std::shared_ptr<arrow::Array>));
+            materialized_bytes, sizeof(std::shared_ptr<arrow::RecordBatch>));
+        for (const auto& array : record_batch->columns()) {
+            materialized_bytes = SaturatingAdd(materialized_bytes,
+                                               GetArrowArrayMemorySize(array));
+            materialized_bytes = SaturatingAdd(
+                materialized_bytes, sizeof(std::shared_ptr<arrow::Array>));
+        }
     }
     for (const auto& [key, postings] : bson_postings) {
         materialized_bytes = SaturatingAdd(
@@ -1417,8 +1511,9 @@ JsonKeyStats::MaterializeKeyStatsRange(
             materialized_bytes,
             SaturatingMultiply(postings.capacity(), sizeof(int64_t)));
     }
-    return MaterializedChunk{
-        std::move(record_batch), std::move(bson_postings), materialized_bytes};
+    return MaterializedChunk{std::move(record_batches),
+                             std::move(bson_postings),
+                             materialized_bytes};
 }
 
 void
@@ -1562,13 +1657,16 @@ JsonKeyStats::BuildKeyStatsParallel(
                            range.global_begin,
                            processed_rows);
 
-                auto status =
-                    parquet_writer_->AppendRecordBatch(result.record_batch);
-                if (!status.ok()) {
-                    ThrowInfo(milvus::storage::ArrowStatusToErrorCode(status),
-                              "failed to append materialized json stats record "
-                              "batch: {}",
-                              status.ToString());
+                for (const auto& record_batch : result.record_batches) {
+                    auto status =
+                        parquet_writer_->AppendRecordBatch(record_batch);
+                    if (!status.ok()) {
+                        ThrowInfo(
+                            milvus::storage::ArrowStatusToErrorCode(status),
+                            "failed to append materialized json stats record "
+                            "batch: {}",
+                            status.ToString());
+                    }
                 }
                 for (auto& [key, postings] : result.bson_postings) {
                     bson_inverted_index_->AddRecords(key, std::move(postings));
@@ -1628,6 +1726,7 @@ JsonKeyStats::GetMetaFilePath() {
 
 void
 JsonKeyStats::WriteMetaFile() {
+    json_stats_meta_.SetInt64(META_KEY_PRESERVES_EMPTY_STRINGS, 1);
     json_stats_meta_.SetLayoutTypeMap(key_types_);
     json_stats_meta_.SetInt64(META_KEY_NUM_ROWS, num_rows_);
     json_stats_meta_.SetInt64(META_KEY_NUM_SHREDDING_COLUMNS,
@@ -1656,9 +1755,7 @@ JsonKeyStats::LoadMetaFile(const std::string& remote_path, OpContext* ctx) {
                               "load JSON stats metadata");
     std::string content;
     if (*file_manager_context_.use_async_load) {
-        const auto priority = ctx->runtime_load_priority.value_or(0) != 0
-                                  ? proto::common::LoadPriority::LOW
-                                  : proto::common::LoadPriority::HIGH;
+        const auto priority = milvus::ResolveLoadPriority(ctx);
         auto read = [&]() -> folly::coro::Task<void> {
             auto metadata_lease =
                 co_await storage::AcquireMetadataLoadSlotAsync(
@@ -1678,14 +1775,15 @@ JsonKeyStats::LoadMetaFile(const std::string& remote_path, OpContext* ctx) {
                 ctx->cancellation_token);
         };
         folly::coro::blockingWait(folly::coro::co_withExecutor(
-            storage::ResolveAsyncLoadExecutor({}, priority), read()));
+            storage::ResolveLoadExecutor({}, ctx, priority), read()));
     } else {
         content.resize(rcm_->Size(remote_path));
         rcm_->Read(remote_path, content.data(), content.size());
     }
     storage::ThrowIfCancelled(ctx->cancellation_token,
                               "load JSON stats metadata");
-    key_field_map_ = JsonStatsMeta::DeserializeToKeyFieldMap(content);
+    key_field_map_ = JsonStatsMeta::DeserializeToKeyFieldMap(
+        content, &preserves_empty_strings_);
 }
 
 BinarySet
@@ -1927,9 +2025,7 @@ JsonKeyStats::LoadShreddingMeta(
     }
     const auto properties = GetJsonStatsReadProperties();
     const auto& token = ctx->cancellation_token;
-    const auto priority = ctx->runtime_load_priority.value_or(0) != 0
-                              ? proto::common::LoadPriority::LOW
-                              : proto::common::LoadPriority::HIGH;
+    const auto priority = milvus::ResolveLoadPriority(ctx);
     std::vector<JsonStatsParquetMetadata> metadata;
     if (*file_manager_context_.use_async_load) {
         auto inspect =
@@ -1953,12 +2049,11 @@ JsonKeyStats::LoadShreddingMeta(
             co_return std::move(result).value();
         };
         metadata = folly::coro::blockingWait(folly::coro::co_withExecutor(
-            storage::ResolveAsyncLoadExecutor({}, priority), inspect()));
+            storage::ResolveLoadExecutor({}, ctx, priority), inspect()));
     } else {
-        auto& pool =
-            ThreadPools::GetThreadPool(milvus::ThreadPoolPriority::HIGH);
+        auto& pool = ThreadPools::GetExecutor(milvus::ThreadPoolPriority::HIGH);
         metadata.resize(files.size());
-        std::vector<std::future<void>> futures;
+        std::vector<folly::SemiFuture<folly::Unit>> futures;
         futures.reserve(files.size());
         auto drain = folly::makeGuard([&] {
             for (auto& future : futures) {
@@ -1983,11 +2078,11 @@ JsonKeyStats::LoadShreddingMeta(
             if (files[i].second) {
                 read();
             } else {
-                futures.push_back(pool.Submit(std::move(read)));
+                futures.push_back(folly::via(&pool, std::move(read)).semi());
             }
         }
         for (auto& future : futures) {
-            future.get();
+            std::move(future).get();
         }
     }
     storage::ThrowIfCancelled(token, "prepare JSON stats footers");
@@ -2025,7 +2120,7 @@ JsonKeyStats::LoadShreddingMeta(
         };
         if (*file_manager_context_.use_async_load) {
             folly::coro::blockingWait(folly::coro::co_withExecutor(
-                storage::ResolveAsyncLoadExecutor({}, priority),
+                storage::ResolveLoadExecutor({}, ctx, priority),
                 read_layout()));
         } else {
             folly::coro::blockingWait(read_layout());
@@ -2147,10 +2242,7 @@ JsonKeyStats::LoadColumnGroup(
     const bool eager_load =
         resolved_warmup_policy != CacheWarmupPolicy::CacheWarmupPolicy_Disable;
     const bool enable_async_load = *file_manager_context_.use_async_load;
-    const auto preparation_priority =
-        ctx->runtime_load_priority.value_or(0) != 0
-            ? proto::common::LoadPriority::LOW
-            : proto::common::LoadPriority::HIGH;
+    const auto preparation_priority = milvus::ResolveLoadPriority(ctx);
 
     if (eager_load) {
         const auto needed_columns =
@@ -2213,7 +2305,7 @@ JsonKeyStats::LoadColumnGroup(
             /*enable_async_load=*/enable_async_load);
 
         const auto chunked_column_group =
-            std::make_shared<ChunkedColumnGroup>(std::move(translator));
+            std::make_shared<ChunkedColumnGroup>(std::move(translator), ctx);
 
         for (const auto& inner_field_id : milvus_field_ids) {
             const auto& field_meta = field_meta_map.at(inner_field_id);
@@ -2332,7 +2424,7 @@ JsonKeyStats::LoadColumnGroup(
             /*enable_async_load=*/enable_async_load);
 
         const auto chunked_column_group =
-            std::make_shared<ChunkedColumnGroup>(std::move(translator));
+            std::make_shared<ChunkedColumnGroup>(std::move(translator), ctx);
         const auto column = std::make_shared<ProxyChunkColumn>(
             chunked_column_group, inner_field_id, field_meta);
 
@@ -2395,7 +2487,7 @@ JsonKeyStats::LoadSharedKeyIndex(
     const std::string& warmup_policy,
     OpContext* ctx) {
     // shared_key_index_files are absolute remote paths (basePath already prepended)
-    segcore::storagev1translator::BsonInvertedIndexLoadInfo load_info;
+    segcore::BsonInvertedIndexLoadInfo load_info;
     load_info.enable_mmap = enable_mmap;
     load_info.segment_id = segment_id_;
     load_info.field_id = field_id_;
@@ -2405,8 +2497,7 @@ JsonKeyStats::LoadSharedKeyIndex(
     load_info.warmup_policy = warmup_policy;
     load_info.shard = shard_;
     std::unique_ptr<cachinglayer::Translator<index::BsonInvertedIndex>>
-        translator = std::make_unique<
-            segcore::storagev1translator::BsonInvertedIndexTranslator>(
+        translator = std::make_unique<segcore::BsonInvertedIndexTranslator>(
             load_info, file_manager_context_, ctx);
 
     bson_index_cache_slot_ =
@@ -2427,8 +2518,8 @@ JsonKeyStats::Load(milvus::tracer::TraceContext ctx,
                    OpContext* op_ctx) {
     file_manager_context_.use_async_load =
         file_manager_context_.use_async_load.value_or(
-            segcore::storagev2translator::StorageV2AsyncLoadEnabled());
-    segcore::storagev1translator::IndexLoadContext preparation_ctx(
+            milvus::storage::LoadAsyncReadEnabled());
+    index::IndexLoadContext preparation_ctx(
         op_ctx, GetValueFromConfig<int32_t>(config, LOAD_PRIORITY).value_or(0));
     auto* context = &preparation_ctx.ctx;
     storage::ThrowIfCancelled(context->cancellation_token,
@@ -2527,12 +2618,7 @@ JsonKeyStats::Upload(const Config& config) {
 
     // upload meta file
     auto meta_file_path = GetMetaFilePath();
-    if (!(disk_file_manager_->AddJsonStatsMetaLog(meta_file_path))) {
-        ThrowInfo(ErrorCode::FileWriteFailed,
-                  "failed to upload meta file: {} for segment {}",
-                  meta_file_path,
-                  segment_id_);
-    }
+    disk_file_manager_->AddJsonStatsMetaLog(meta_file_path);
 
     // upload parquet file, parquet writer has already upload file to remote
     const auto& shredding_remote_paths_to_size =

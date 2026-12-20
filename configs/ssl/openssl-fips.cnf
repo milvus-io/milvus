@@ -1,20 +1,27 @@
 config_diagnostics = 1
 openssl_conf = openssl_init
 
-.include /milvus/configs/ssl/fipsmodule.cnf
+.include /milvus/configs/ssl/openssl-tls.cnf
+
+# OpenSSL 3.1.2 fipsinstall generates this provider integrity configuration.
+.include /milvus/configs/ssl/fipsmodule-validated.cnf
 
 [openssl_init]
 providers = provider_sect
 alg_section = algorithm_sect
+ssl_conf = ssl_sect
 
+# base supplies key encoders and decoders. The server verifies that only the
+# base provider and the validated FIPS provider are active at startup.
 [provider_sect]
 fips = fips_sect
-default = default_sect
+base = base_sect
 
 [fips_sect]
+module = /milvus/lib/ossl-modules/fips.so
 activate = 1
 
-[default_sect]
+[base_sect]
 activate = 1
 
 [algorithm_sect]

@@ -23,16 +23,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/datacoord/broker"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -41,9 +39,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
@@ -125,9 +121,7 @@ func TestBuildManifestIndexInfoFromDataCoordMetadata(t *testing.T) {
 	require.EqualValues(t, 5, info.CurrentIndexVersion)
 	require.EqualValues(t, 6, info.CurrentScalarIndexVersion)
 	require.Equal(t, []string{"0", "1"}, info.IndexFileKeys)
-	require.Equal(t, "16", info.Properties["M"])
-	require.Equal(t, "8", info.Properties[common.DimKey])
-	require.Equal(t, "HNSW", info.Properties[common.IndexTypeKey])
+	require.Empty(t, info.Properties, "collection parameters are not segment build metadata")
 
 	// The stored path is relative to <basePath>/_index and resolves back to the
 	// segment index prefix, which is what milvus-storage reproduces on read.
@@ -171,218 +165,29 @@ func TestBuildManifestIndexInfoRespectsSegmentIndexTypeOverride(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, "FLAT", info.IndexType)
-	require.Equal(t, "FLAT", info.Properties[common.IndexTypeKey])
+	require.Empty(t, info.Properties)
 	// A field the schema does not describe leaves ColumnName empty rather than
 	// inventing one; field_id stays the authoritative identity.
 	require.Empty(t, info.ColumnName)
 }
 
-func mockReloadManifestEntry(t *testing.T, buildID int64) {
-	t.Helper()
-	infos := mockey.Mock(packed.GetManifestIndexInfosAsync).Return([]packed.ManifestIndexInfo{{
-		IndexID:               500,
-		BuildID:               buildID,
-		FieldID:               101,
-		IndexName:             "idx",
-		IndexType:             "HNSW",
-		IndexVersion:          1,
-		NumRows:               100,
-		SerializedSize:        2000,
-		MemSize:               3000,
-		Path:                  "/tmp/test-reload/index_files/5100/1/10/5001",
-		IndexFileKeys:         []string{"f0"},
-		IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED,
-	}}, nil).Build()
-	t.Cleanup(func() { infos.UnPatch() })
-}
-
-// Once a successful build has retired its Finished etcd row, a restart must
-// still see the segment as indexed. Reload rebuilds the record from the
-// manifest and the consumers that decide "is this segment indexed" - which
-// have no manifest fallback of their own - work off that rebuilt state.
-func TestReloadSegmentIndexesFromManifests(t *testing.T) {
-	meta.WithSegmentIndexManifestWrites(t, true)
-	m, mDomains := setupManifestReloadMeta(t)
-	mockReloadManifestEntry(t, 5100)
-
-	require.Empty(t, mDomains.IndexMeta.GetSegmentIndexes(100, 5001))
-
-	require.NoError(t, m.ReloadSegmentIndexesFromManifests(context.TODO()))
-
-	segIdxes := mDomains.IndexMeta.GetSegmentIndexes(100, 5001)
-	require.Len(t, segIdxes, 1)
-	recovered := segIdxes[500]
-	require.NotNil(t, recovered)
-	assert.Equal(t, commonpb.IndexState_Finished, recovered.IndexState)
-	assert.EqualValues(t, 5100, recovered.BuildID)
-	assert.Equal(t, []string{"f0"}, recovered.IndexFileKeys)
-	assert.EqualValues(t, 2000, recovered.IndexSerializedSize)
-	assert.EqualValues(t, 3000, recovered.IndexMemSize)
-	assert.Equal(t, "HNSW", recovered.IndexType)
-	assert.EqualValues(t, 100, recovered.NumRows)
-
-	// The consumers that gate compaction, load and rebuild decisions.
-	assert.Equal(t, []int64{5001}, mDomains.IndexMeta.GetIndexedSegments(100, []int64{5001}, []int64{101}))
-	assert.True(t, mDomains.IndexMeta.IsIndexExist(100, 500))
-	_, ok := mDomains.IndexMeta.GetIndexJob(5100)
-	assert.True(t, ok)
-}
-
-// etcd wins on conflict, as it does for every other manifest-index consumer:
-// a record loaded from the catalog must not be replaced by a manifest
-// projection of the same build, which lacks the task history.
-func TestReloadSegmentIndexesFromManifests_EtcdRecordWins(t *testing.T) {
-	meta.WithSegmentIndexManifestWrites(t, true)
-	m, mDomains := setupManifestReloadMeta(t)
-	mockReloadManifestEntry(t, 5100)
-
-	// A second index definition with no etcd record. Every healthy V3 segment
-	// is read unconditionally, so what protects the etcd record below is the
-	// buildID-level precedence check in the install loop - there is no
-	// candidate-narrowing filter, by design.
-	require.NoError(t, mDomains.IndexMeta.CreateIndex(context.TODO(), &model.Index{
-		CollectionID: 100,
-		FieldID:      102,
-		IndexID:      501,
-		IndexName:    "idx2",
-	}))
-
-	require.NoError(t, mDomains.IndexMeta.AddSegmentIndex(context.TODO(), &model.SegmentIndex{
-		CollectionID:   100,
-		PartitionID:    10,
-		SegmentID:      5001,
-		IndexID:        500,
-		BuildID:        5100,
-		NodeID:         77,
-		IndexState:     commonpb.IndexState_Finished,
-		IndexFileKeys:  []string{"from-etcd"},
-		CreatedUTCTime: 42,
-	}))
-
-	require.NoError(t, m.ReloadSegmentIndexesFromManifests(context.TODO()))
-
-	recovered := mDomains.IndexMeta.GetSegmentIndexes(100, 5001)[500]
-	require.NotNil(t, recovered)
-	assert.Equal(t, []string{"from-etcd"}, recovered.IndexFileKeys)
-	assert.EqualValues(t, 77, recovered.NodeID, "task history must survive the manifest projection")
-	assert.EqualValues(t, 42, recovered.CreatedUTCTime)
-}
-
-// An unreadable manifest must FAIL startup, not degrade to "that segment looks
-// unindexed". A silently incomplete indexMeta is what lets GC delete live index
-// files: recycleUnusedIndexFilesV0 reads an absent SegmentIndex as proof the
-// buildID is garbage and removes its whole prefix with no time tolerance.
-func TestReloadSegmentIndexesFromManifests_UnreadableManifestFailsStartup(t *testing.T) {
-	meta.WithSegmentIndexManifestWrites(t, true)
-	m, mDomains := setupManifestReloadMeta(t)
-	infos := mockey.Mock(packed.GetManifestIndexInfosAsync).
-		Return(nil, merr.WrapErrIoFailedReason("throttled")).Build()
-	defer infos.UnPatch()
-
-	err := m.ReloadSegmentIndexesFromManifests(context.TODO())
-	require.Error(t, err, "a transient manifest read failure must not be swallowed")
-	assert.Empty(t, mDomains.IndexMeta.GetSegmentIndexes(100, 5001))
-}
-
-// The same failure must abort newMeta rather than yielding a usable meta with
-// a hole in it, matching the etcd path: a ListSegmentIndexes error aborts
-// newIndexMeta and therefore newMeta.
-func TestUnreadableManifestAbortsMetaBoot(t *testing.T) {
-	meta.WithSegmentIndexManifestWrites(t, true)
-	store := meta.NewFakeManifestStore(t)
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
-	m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
-	SeedRestartFixture(t, m, mDomains.IndexMeta)
-
-	store.FailReadsFrom()
-
-	b := broker.NewMockBroker(t)
-	b.EXPECT().ShowCollectionIDs(mock.Anything).Return(&rootcoordpb.ShowCollectionIDsResponse{
-		Status:        merr.Success(),
-		DbCollections: []*rootcoordpb.DBCollections{{DbName: "default", CollectionIDs: []int64{meta.RestartCollID}}},
-	}, nil).Maybe()
-	cm := storage.NewLocalChunkManager(objectstorage.RootPath("/tmp/test-restart"))
-	_, err := meta.NewMeta(context.TODO(), catalog, cm, metacache.NewMetaStore(catalog), b, LoadIndexTestMetas(catalog, &IndexTestMetas{}))
-	require.Error(t, err, "startup must fail rather than come up with an incomplete indexMeta")
-}
-
-// End to end for the switch: a finished artifact is published to the manifest
-// and its task row is retired from etcd, and a full DataCoord
-// restart against the same catalog still comes up seeing the segment as
-// indexed. This is the claim the switch has to make good on, and the reason
-// the manifest-driven reload exists - the consumers asserted below have no
-// manifest fallback of their own.
-func TestSegmentIndexSurvivesRestartFromManifestOnly(t *testing.T) {
-	meta.WithSegmentIndexManifestWrites(t, true)
-	store := meta.NewFakeManifestStore(t)
-	ctx := context.TODO()
-
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
-	m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
-	SeedRestartFixture(t, m, mDomains.IndexMeta)
-	manifestEntries := store.Revisions[m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()]
-	require.Len(t, manifestEntries, 1, "the index task must publish its artifact into the manifest")
-	assert.EqualValues(t, meta.RestartBuildID, manifestEntries[0].BuildID)
-
-	// Nothing about this index reached etcd.
-	persisted, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
-	require.NoError(t, err)
-	require.Empty(t, persisted, "the switch must have kept the record out of etcd")
-
-	// Restart: same catalog, brand new meta, memory rebuilt from scratch.
-	_, restartedDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
-
-	recovered := restartedDomains.IndexMeta.GetSegmentIndexes(meta.RestartCollID, meta.RestartSegID)
-	require.Len(t, recovered, 1, "the index must come back from the manifest alone")
-	segIdx := recovered[meta.RestartIndexID]
-	require.NotNil(t, segIdx)
-	assert.Equal(t, commonpb.IndexState_Finished, segIdx.IndexState)
-	assert.EqualValues(t, meta.RestartBuildID, segIdx.BuildID)
-	assert.Equal(t, []string{"0", "1"}, segIdx.IndexFileKeys)
-	assert.EqualValues(t, 4096, segIdx.IndexSerializedSize)
-	assert.EqualValues(t, 1000, segIdx.NumRows)
-	assert.Equal(t, "HNSW", segIdx.IndexType)
-
-	// The consumers that gate load, compaction and rebuild decisions.
-	assert.Equal(t, []int64{meta.RestartSegID},
-		restartedDomains.IndexMeta.GetIndexedSegments(meta.RestartCollID, []int64{meta.RestartSegID}, []int64{meta.RestartFieldID}))
-	state := restartedDomains.IndexMeta.GetSegmentIndexState(meta.RestartCollID, meta.RestartSegID, meta.RestartIndexID)
-	assert.Equal(t, commonpb.IndexState_Finished, state.GetState())
-	_, ok := restartedDomains.IndexMeta.GetIndexJob(meta.RestartBuildID)
-	assert.True(t, ok, "the index inspector must not reissue a build for it")
-
-	// Turning publication off affects new tasks only. The durable marker
-	// still makes the already manifest-resident record recoverable.
-	meta.WithSegmentIndexManifestWrites(t, false)
-	_, restartedOffDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
-	recoveredOff, ok := restartedOffDomains.IndexMeta.GetIndexJob(meta.RestartBuildID)
-	require.True(t, ok, "turning the switch off must not hide a manifest-resident index")
-	assert.Equal(t, commonpb.IndexState_Finished, recoveredOff.IndexState)
-	assert.Equal(t, []string{"0", "1"}, recoveredOff.IndexFileKeys)
-}
-
-// The control: with manifest writes off (the default), the same flow persists
-// the record to etcd, so the test above is discriminating rather than
-// trivially green.
 func TestSegmentIndexPersistedToEtcdWhenManifestWritesOff(t *testing.T) {
 	meta.WithSegmentIndexManifestWrites(t, false)
 	store := meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
 
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	SeedRestartFixture(t, m, mDomains.IndexMeta)
 	assert.Empty(t, store.Revisions, "the index task must not publish a manifest revision while the switch is off")
 
-	persisted, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+	persisted, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 	require.NoError(t, err)
 	require.Len(t, persisted, 1)
 	assert.EqualValues(t, meta.RestartBuildID, persisted[0].BuildID)
 	assert.Equal(t, commonpb.IndexState_Finished, persisted[0].IndexState)
 
-	// Recovery is always invoked to support mode changes, but an unmarked
-	// all-etcd segment must cause no manifest read. Make every attempted read
-	// fail and prove a disabled-mode restart still succeeds from etcd alone.
+	// A disabled-mode restart must recover the completed record from etcd.
 	store.FailReadsFrom()
 	_, restartedDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	recovered, ok := restartedDomains.IndexMeta.GetIndexJob(meta.RestartBuildID)
@@ -393,26 +198,26 @@ func TestSegmentIndexPersistedToEtcdWhenManifestWritesOff(t *testing.T) {
 // Regression test for an ABBA deadlock between the manifest commit and every
 // other SegmentIndex writer.
 //
-// CommitSegmentManifest must take keyLock before segMu, matching every other
-// SegmentIndex writer. Reversing that order forms a cycle on a shared buildID
-// and can hang DataCoord globally.
+// CommitSegmentManifest must take keyLock before the segment's writer lock,
+// matching every other SegmentIndex writer. Reversing that order forms a cycle
+// on a shared buildID.
 //
 // Rather than racing the two paths and hoping to hit a microsecond window,
 // this asserts the invariant that makes the cycle impossible: while blocked on
-// keyLock, the commit must NOT be holding segMu. Hold the key lock, let the
-// commit park on it, and check segMu is still free.
-func TestCommitSegmentManifestTakesKeyLockBeforeSegMu(t *testing.T) {
+// keyLock, the commit must NOT be holding the segment's writer lock. Hold the
+// key lock, let the commit park on it, and check the writer lock is still free.
+func TestCommitSegmentManifestTakesKeyLockBeforeSegmentLock(t *testing.T) {
 	meta.WithSegmentIndexManifestWrites(t, true)
 	meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
 
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
-	SeedRestartFixture(t, m, mDomains.IndexMeta)
+	SeedRestartTask(t, m, mDomains.IndexMeta)
 
 	segIdx, ok := mDomains.IndexMeta.GetIndexJob(meta.RestartBuildID)
 	require.True(t, ok)
-	finished, _, err := mDomains.IndexMeta.buildFinishedSegmentIndex(segIdx, &workerpb.IndexTaskInfo{
+	finished, err := mDomains.IndexMeta.buildFinishedSegmentIndex(segIdx, &workerpb.IndexTaskInfo{
 		IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
 		BuildID:               meta.RestartBuildID,
 		State:                 commonpb.IndexState_Finished,
@@ -460,11 +265,11 @@ func TestCommitSegmentManifestTakesKeyLockBeforeSegMu(t *testing.T) {
 	}
 
 	// The load-bearing assertion. Parked on keyLock, the commit must hold no
-	// segMu; if it does, any keyLock holder that reads segment state - which is
-	// what the manifest-backed gate does - closes the cycle.
-	acquired := m.SegMu.TryLock()
+	// writer lock of the segment; if it does, any keyLock holder that writes
+	// the segment closes the cycle.
+	acquired := m.GetSegmentLocks().TryLock(meta.RestartSegID)
 	if acquired {
-		m.SegMu.Unlock()
+		m.GetSegmentLocks().Unlock(meta.RestartSegID)
 	}
 	mDomains.IndexMeta.KeyLock.Unlock(meta.RestartBuildID)
 
@@ -476,7 +281,7 @@ func TestCommitSegmentManifestTakesKeyLockBeforeSegMu(t *testing.T) {
 	}
 
 	require.True(t, acquired,
-		"commit is holding segMu while blocked on keyLock: lock order is inverted against every other SegmentIndex writer")
+		"commit is holding the segment writer lock while blocked on keyLock: lock order is inverted against every other SegmentIndex writer")
 }
 
 // A manifest entry whose index definition is already gone MUST still be
@@ -490,27 +295,6 @@ func TestCommitSegmentManifestTakesKeyLockBeforeSegMu(t *testing.T) {
 //
 // This is the crash window the files-first drop ordering creates: bytes
 // deleted (or their deletion failed), record not yet retracted, restart.
-func TestReloadRecoversDroppedIndexEntriesSoGCCanRetract(t *testing.T) {
-	meta.WithSegmentIndexManifestWrites(t, true)
-	m, mDomains := setupManifestReloadMeta(t)
-	mockReloadManifestEntry(t, 5100)
-
-	// The index was dropped and its definition already removed from etcd -
-	// exactly what recycleUnusedIndexes does before the artifact is retracted.
-	require.NoError(t, mDomains.IndexMeta.RemoveIndex(context.TODO(), 100, 500))
-	require.False(t, mDomains.IndexMeta.IsIndexExist(100, 500))
-
-	require.NoError(t, m.ReloadSegmentIndexesFromManifests(context.TODO()))
-
-	// The record must come back even though nothing references it any more:
-	// it is the only handle GC has on the stranded artifact.
-	recovered, ok := mDomains.IndexMeta.SegmentBuildInfo.Get(5100)
-	require.True(t, ok, "a dropped index's manifest entry must still be recovered, or GC can never retract it")
-	assert.EqualValues(t, 500, recovered.IndexID)
-	assert.EqualValues(t, 5001, recovered.SegmentID)
-	assert.Contains(t, mDomains.IndexMeta.GetAllSegIndexes(), int64(5100),
-		"the recovered record must be visible to recycleUnusedSegIndexes")
-}
 
 // The reload is the only path that promotes a manifest entry into a
 // SegmentIndex record, and that record's file keys reach removeObjectFiles
@@ -518,30 +302,6 @@ func TestReloadRecoversDroppedIndexEntriesSoGCCanRetract(t *testing.T) {
 // aim a delete outside its own buildID prefix must never become a record, and
 // boot is where it has to be caught: the GC manifest-retraction path rejects
 // the same entry on every cycle forever while only logging a warning.
-func TestReloadRejectsUnusableManifestIndexEntry(t *testing.T) {
-	meta.WithSegmentIndexManifestWrites(t, true)
-	m, mDomains := setupManifestReloadMeta(t)
-	infos := mockey.Mock(packed.GetManifestIndexInfosAsync).Return([]packed.ManifestIndexInfo{{
-		IndexID:               500,
-		BuildID:               5100,
-		FieldID:               101,
-		IndexName:             "idx",
-		IndexType:             "HNSW",
-		IndexVersion:          1,
-		NumRows:               100,
-		SerializedSize:        2000,
-		MemSize:               3000,
-		Path:                  "/tmp/test-reload/index_files/5100/1/10/5001",
-		IndexFileKeys:         []string{"../../../../meta/segment-index"},
-		IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED,
-	}}, nil).Build()
-	t.Cleanup(func() { infos.UnPatch() })
-
-	err := m.ReloadSegmentIndexesFromManifests(context.TODO())
-	require.Error(t, err, "a manifest entry that no other consumer would accept must fail startup, not install silently")
-	assert.Contains(t, err.Error(), "unusable index entry")
-	assert.Empty(t, mDomains.IndexMeta.GetSegmentIndexes(100, 5001))
-}
 
 // seedUnpublishedBuild is seedRestartFixture up to but not including the
 // publish: the segment, an index definition with the given name, and an
@@ -600,7 +360,7 @@ func TestPublishIndexToManifestDeclinesDroppedIndexDefinition(t *testing.T) {
 	store := meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
 
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	seedUnpublishedBuild(t, m, mDomains.IndexMeta, "vec_idx")
 
@@ -642,7 +402,7 @@ func TestPublishIndexToManifestRejectsUnusableEntry(t *testing.T) {
 	meta.WithSegmentIndexManifestWrites(t, true)
 	store := meta.NewFakeManifestStore(t)
 
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	// A definition with an empty name: IsIndexExist passes, but the entry
 	// built from it is one every manifest reader rejects.
@@ -672,7 +432,7 @@ func TestPublishIndexToManifestDeclinedForOffModeTask(t *testing.T) {
 	store := meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
 
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	seedUnpublishedBuild(t, m, mDomains.IndexMeta, "vec_idx")
 
@@ -693,7 +453,7 @@ func TestPublishIndexToManifestDeclinedForOffModeTask(t *testing.T) {
 	require.NoError(t, it.SetJobInfo(result))
 
 	assert.Empty(t, store.Revisions, "off means no manifest revision, not a declined-then-retried one")
-	persisted, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+	persisted, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 	require.NoError(t, err)
 	require.Len(t, persisted, 1, "the record must take the legacy etcd path")
 	assert.Equal(t, commonpb.IndexState_Finished, persisted[0].IndexState)
@@ -744,7 +504,7 @@ func TestIndexPublicationModeSurvivesSwitchAndRestart(t *testing.T) {
 				meta.WithSegmentIndexManifestWrites(t, manifestMode)
 				store := meta.NewFakeManifestStore(t)
 				ctx := context.TODO()
-				catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+				catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 				m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 				SeedRestartTask(t, m, mDomains.IndexMeta)
 				segIdx, ok := mDomains.IndexMeta.GetIndexJob(meta.RestartBuildID)
@@ -759,7 +519,7 @@ func TestIndexPublicationModeSurvivesSwitchAndRestart(t *testing.T) {
 					m, mDomains = BootMetaForRestart(t, catalog, meta.RestartCollID)
 				}
 				PublishRestartTask(t, m, mDomains.IndexMeta)
-				persisted, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+				persisted, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 				require.NoError(t, err)
 				segment := m.GetSegment(ctx, meta.RestartSegID)
 				if manifestMode {
@@ -776,12 +536,24 @@ func TestIndexPublicationModeSurvivesSwitchAndRestart(t *testing.T) {
 					require.Equal(t, version, persisted[0].IndexStorePathVersion)
 					store.FailReadsFrom()
 				}
+				readsBeforeRestart := store.ReadCount
+				store.FailReadsFrom()
 				_, recoveredDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
-				finished, ok := recoveredDomains.IndexMeta.GetIndexJob(meta.RestartBuildID)
-				require.True(t, ok)
-				require.Equal(t, commonpb.IndexState_Finished, finished.IndexState)
-				require.Equal(t, version, finished.IndexStorePathVersion)
-				require.Equal(t, []string{"0", "1"}, finished.IndexFileKeys)
+				require.Equal(t, readsBeforeRestart, store.ReadCount)
+				recoveredMeta := recoveredDomains.IndexMeta
+				if manifestMode {
+					require.False(t, recoveredMeta.HasBuildInfo(meta.RestartBuildID))
+					summary, ok := recoveredMeta.GetSegmentIndexSummary(meta.RestartSegID, meta.RestartBuildID)
+					require.True(t, ok)
+					require.Equal(t, commonpb.IndexState_Finished, summary.IndexState)
+					require.True(t, summary.HasArtifact)
+				} else {
+					finished, ok := recoveredMeta.GetIndexJob(meta.RestartBuildID)
+					require.True(t, ok)
+					require.Equal(t, commonpb.IndexState_Finished, finished.IndexState)
+					require.Equal(t, version, finished.IndexStorePathVersion)
+					require.Equal(t, []string{"0", "1"}, finished.IndexFileKeys)
+				}
 			})
 		}
 	}
@@ -793,7 +565,7 @@ func TestIndexPublicationModeRejectsWorkerLayoutChange(t *testing.T) {
 			meta.WithSegmentIndexManifestWrites(t, manifestMode)
 			store := meta.NewFakeManifestStore(t)
 			ctx := context.TODO()
-			catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 			m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 			SeedRestartTask(t, m, mDomains.IndexMeta)
 			segIdx, ok := mDomains.IndexMeta.GetIndexJob(meta.RestartBuildID)
@@ -811,7 +583,7 @@ func TestIndexPublicationModeRejectsWorkerLayoutChange(t *testing.T) {
 			}))
 			require.Empty(t, store.Revisions)
 			require.Equal(t, originalManifest, m.GetSegment(ctx, meta.RestartSegID).GetManifestPath())
-			persisted, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+			persisted, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 			require.NoError(t, err)
 			require.Len(t, persisted, 1)
 			require.Equal(t, commonpb.IndexState_InProgress, persisted[0].IndexState)

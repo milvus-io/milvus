@@ -22,11 +22,13 @@ import (
 	"time"
 
 	"github.com/samber/lo"
+	"github.com/stretchr/testify/assert"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -38,6 +40,14 @@ import (
 )
 
 func (s *CompactionSuite) TestL0Compaction() {
+	for _, policy := range []string{"auto", "sorted"} {
+		s.Run(policy, func() {
+			s.runL0Compaction(policy)
+		})
+	}
+}
+
+func (s *CompactionSuite) runL0Compaction(policy string) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute*10)
 	defer cancel()
 	c := s.Cluster
@@ -54,6 +64,7 @@ func (s *CompactionSuite) TestL0Compaction() {
 	)
 
 	revertGuard := s.Cluster.MustModifyMilvusConfig(map[string]string{
+		paramtable.Get().DataCoordCfg.SegmentPKReadyPolicy.Key:                     policy,
 		paramtable.Get().DataCoordCfg.LevelZeroCompactionTriggerDeltalogMinNum.Key: "1",
 	})
 	defer revertGuard()
@@ -73,7 +84,13 @@ func (s *CompactionSuite) TestL0Compaction() {
 		ConsistencyLevel: commonpb.ConsistencyLevel_Strong,
 	})
 	err = merr.CheckRPCCall(createCollectionStatus, err)
-	s.NoError(err)
+	s.Require().NoError(err)
+	defer func() {
+		status, err := c.MilvusClient.DropCollection(ctx, &milvuspb.DropCollectionRequest{
+			CollectionName: collectionName,
+		})
+		s.NoError(merr.CheckRPCCall(status, err))
+	}()
 	mlog.Info(context.TODO(), "CreateCollection result", mlog.Any("createCollectionStatus", createCollectionStatus))
 
 	// show collection
@@ -125,12 +142,23 @@ func (s *CompactionSuite) TestL0Compaction() {
 	s.NoError(err)
 	s.WaitForIndexBuilt(ctx, collectionName, integration.FloatVecField)
 
-	segments, err := c.ShowSegments(collectionName)
-	s.NoError(err)
-	s.NotEmpty(segments)
-	// stats task happened
-	s.Equal(2, len(segments))
-	s.Equal(int64(rowNum), segments[0].GetNumOfRows())
+	// Sorting replaces the flush input and can leave a dropped record behind.
+	// The PK index path keeps the original segment.
+	s.Require().EventuallyWithT(func(t *assert.CollectT) {
+		segments, err := c.ShowSegments(collectionName)
+		if !assert.NoError(t, err) {
+			return
+		}
+		inputs := lo.Filter(segments, func(seg *datapb.SegmentInfo, _ int) bool {
+			return seg.GetState() == commonpb.SegmentState_Flushed &&
+				seg.GetLevel() == datapb.SegmentLevel_L1 && !seg.GetIsInvisible()
+		})
+		if !assert.Len(t, inputs, 1) {
+			return
+		}
+		assert.Equal(t, int64(rowNum), inputs[0].GetNumOfRows())
+		assert.Equal(t, policy == "sorted", inputs[0].GetIsSorted())
+	}, time.Minute, 200*time.Millisecond, "wait for the visible L1 input under %s", policy)
 
 	// load
 	loadStatus, err := c.MilvusClient.LoadCollection(ctx, &milvuspb.LoadCollectionRequest{
@@ -174,7 +202,7 @@ func (s *CompactionSuite) TestL0Compaction() {
 
 	// wait for l0 compaction completed
 	showSegments := func() bool {
-		segments, err = c.ShowSegments(collectionName)
+		segments, err := c.ShowSegments(collectionName)
 		s.NoError(err)
 		s.NotEmpty(segments)
 		mlog.Info(context.TODO(), "ShowSegments result", mlog.Any("segments", segments))
@@ -231,20 +259,12 @@ func (s *CompactionSuite) TestL0Compaction() {
 	err = merr.CheckRPCCall(status, err)
 	s.NoError(err)
 
-	// drop collection
-	// status, err = c.MilvusClient.DropCollection(ctx, &milvuspb.DropCollectionRequest{
-	// 	CollectionName: collectionName,
-	// })
-	// err = merr.CheckRPCCall(status, err)
-	// s.NoError(err)
-
 	mlog.Info(context.TODO(), "Test compaction succeed")
 }
 
 // TestL0CompactionDeltaLogOnV3Segment verifies that after L0 compaction,
-// V3 (manifest) L1 target segments have their Deltalogs populated in etcd.
-// Without the fix, V3 segments would have empty Deltalogs because the
-// compaction result only updated the manifest path, not the deltalog prefix.
+// V3 L1 targets publish the delta files in their manifests and the matching
+// aggregate statistics in etcd. V3 no longer persists per-FieldBinlog keys.
 func (s *CompactionSuite) TestL0CompactionDeltaLogOnV3Segment() {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute*10)
 	defer cancel()
@@ -373,7 +393,12 @@ func (s *CompactionSuite) TestL0CompactionDeltaLogOnV3Segment() {
 		hasL1 := lo.SomeBy(flushed, func(seg *datapb.SegmentInfo) bool {
 			return seg.GetLevel() == datapb.SegmentLevel_L1
 		})
-		return !hasL0 && hasL1
+		hasCompactedL0 := lo.SomeBy(segments, func(seg *datapb.SegmentInfo) bool {
+			return seg.GetLevel() == datapb.SegmentLevel_L0 &&
+				seg.GetState() == commonpb.SegmentState_Dropped && seg.GetCompacted()
+		})
+		// Absence of a flushed L0 alone also holds before materialization.
+		return hasCompactedL0 && !hasL0 && hasL1
 	}
 	for !l0CompactionDone() {
 		select {
@@ -384,29 +409,34 @@ func (s *CompactionSuite) TestL0CompactionDeltaLogOnV3Segment() {
 		}
 	}
 
-	// Verify: L1 segment should have Deltalogs populated with correct entry count
+	// Verify the published manifest, not the removed V3 deltalog catalog keys.
 	flushed := lo.Filter(segments, func(segment *datapb.SegmentInfo, _ int) bool {
 		return segment.GetState() == commonpb.SegmentState_Flushed && segment.GetLevel() == datapb.SegmentLevel_L1
 	})
 	s.Require().NotEmpty(flushed, "expected at least one flushed L1 segment")
 
 	for _, seg := range flushed {
+		deltalogs, err := packed.GetDeltaLogsFromManifestWithExtfs(
+			seg.GetManifestPath(), packed.CreateStorageConfig(), packed.ExternalSpecContext{})
+		s.Require().NoError(err)
 		mlog.Info(context.TODO(), "checking L1 segment after L0 compaction",
 			mlog.FieldSegmentID(seg.GetID()),
 			mlog.Int64("numOfRows", seg.GetNumOfRows()),
 			mlog.Int64("storageVersion", seg.GetStorageVersion()),
-			mlog.Int("deltalogFieldCount", len(seg.GetDeltalogs())),
+			mlog.Int("deltalogFieldCount", len(deltalogs)),
 		)
-		s.NotEmpty(seg.GetDeltalogs(), "L1 segment should have Deltalogs after L0 compaction")
+		s.NotEmpty(deltalogs, "L1 manifest should have Deltalogs after L0 compaction")
 
 		totalDeletedRows := int64(0)
-		for _, dl := range seg.GetDeltalogs() {
+		for _, dl := range deltalogs {
 			for _, b := range dl.GetBinlogs() {
 				totalDeletedRows += b.GetEntriesNum()
 			}
 		}
 		s.EqualValues(deleteCnt, totalDeletedRows,
 			"Deltalogs EntriesNum should match deletion count")
+		s.EqualValues(deleteCnt, seg.GetStats().GetDeleteNumRows(),
+			"catalog statistics should match the manifest deletion count")
 	}
 
 	mlog.Info(context.TODO(), "TestL0CompactionDeltaLogOnV3Segment succeed")

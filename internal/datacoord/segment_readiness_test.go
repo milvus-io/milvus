@@ -82,7 +82,7 @@ func readinessExternalSchema() *schemapb.CollectionSchema {
 // per-segment index states. Field indexes carry the given fieldID keyed by
 // IndexID; segment indexes are keyed by SegmentID.
 func newReadinessIndexMeta(collectionID int64, fieldIndexes map[int64]*model.Index, segIndexes map[int64][]*model.SegmentIndex) *index.IndexMeta {
-	im := index.NewSegmentIndexMeta(datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", ""))
+	im := index.NewSegmentIndexMeta(datacoord.NewCatalog(meta.NewMetaMemoryKV(), ""))
 	im.Indexes[collectionID] = fieldIndexes
 	for segID, segs := range segIndexes {
 		mm := typeutil.NewConcurrentMap[UniqueID, *model.SegmentIndex]()
@@ -112,6 +112,7 @@ func readyFlushedSegment(id int64) *meta.SegmentInfo {
 		SegmentInfo: &datapb.SegmentInfo{
 			ID:           id,
 			CollectionID: readinessCollID,
+			NumOfRows:    42,
 			State:        commonpb.SegmentState_Flushed,
 			Binlogs:      []*datapb.FieldBinlog{{FieldID: 2, Binlogs: []*datapb.Binlog{{LogID: 1}}}},
 		},
@@ -132,13 +133,18 @@ func vectorIndex(fieldID int64, indexID int64) *model.Index {
 }
 
 func segmentIndex(segID, indexID int64, state commonpb.IndexState) *model.SegmentIndex {
-	return &model.SegmentIndex{
+	row := &model.SegmentIndex{
 		CollectionID: readinessCollID,
 		SegmentID:    segID,
 		IndexID:      indexID,
 		IndexState:   state,
 		IsDeleted:    false,
 	}
+	if indexID < 0 {
+		row.IndexType = "STL_SORT"
+		row.IndexFileKeys = []string{"file"}
+	}
+	return row
 }
 
 func TestSegmentReadiness_DataReady(t *testing.T) {
@@ -146,6 +152,9 @@ func TestSegmentReadiness_DataReady(t *testing.T) {
 	// No index on the collection: isolate the data term.
 	r := readinessMeta(coll, newReadinessIndexMeta(readinessCollID, map[int64]*model.Index{}, nil)).PrepareReadiness(coll)
 	require.NotNil(t, r)
+	empty := readyFlushedSegment(99)
+	empty.NumOfRows = 0
+	require.False(t, r.DataReady(empty), "zero rows are no output, never a loadable member")
 
 	cases := []struct {
 		name    string
@@ -155,35 +164,35 @@ func TestSegmentReadiness_DataReady(t *testing.T) {
 		{
 			name: "growing not ready",
 			segment: &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-				ID: 1, CollectionID: readinessCollID, State: commonpb.SegmentState_Growing, Binlogs: []*datapb.FieldBinlog{{FieldID: 2}},
+				ID: 1, CollectionID: readinessCollID, NumOfRows: 42, State: commonpb.SegmentState_Growing, Binlogs: []*datapb.FieldBinlog{{FieldID: 2}},
 			}},
 			ready: false,
 		},
 		{
 			name: "flushed with binlogs ready",
 			segment: &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-				ID: 1, CollectionID: readinessCollID, State: commonpb.SegmentState_Flushed, Binlogs: []*datapb.FieldBinlog{{FieldID: 2, Binlogs: []*datapb.Binlog{{LogID: 1}}}},
+				ID: 1, CollectionID: readinessCollID, NumOfRows: 42, State: commonpb.SegmentState_Flushed, Binlogs: []*datapb.FieldBinlog{{FieldID: 2, Binlogs: []*datapb.Binlog{{LogID: 1}}}},
 			}},
 			ready: true,
 		},
 		{
 			name: "flushing with binlogs ready",
 			segment: &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-				ID: 1, CollectionID: readinessCollID, State: commonpb.SegmentState_Flushing, Binlogs: []*datapb.FieldBinlog{{FieldID: 2, Binlogs: []*datapb.Binlog{{LogID: 1}}}},
+				ID: 1, CollectionID: readinessCollID, NumOfRows: 42, State: commonpb.SegmentState_Flushing, Binlogs: []*datapb.FieldBinlog{{FieldID: 2, Binlogs: []*datapb.Binlog{{LogID: 1}}}},
 			}},
 			ready: true,
 		},
 		{
 			name: "flushed with manifest ready",
 			segment: &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-				ID: 1, CollectionID: readinessCollID, State: commonpb.SegmentState_Flushed, ManifestPath: "s3://segments/1/manifest",
+				ID: 1, CollectionID: readinessCollID, NumOfRows: 42, State: commonpb.SegmentState_Flushed, ManifestPath: "s3://segments/1/manifest",
 			}},
 			ready: true,
 		},
 		{
 			name: "flushed with no footprint not ready",
 			segment: &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-				ID: 1, CollectionID: readinessCollID, State: commonpb.SegmentState_Flushed,
+				ID: 1, CollectionID: readinessCollID, NumOfRows: 42, State: commonpb.SegmentState_Flushed,
 			}},
 			ready: false,
 		},
@@ -290,8 +299,14 @@ func readinessSegmentIndexes(segID int64, states map[int64]commonpb.IndexState) 
 
 // TestSegmentReadiness_IndexTerm_StructVectorSubField: the index term waits on
 // struct vector sub-field indexes as well as top-level vector indexes, the same
-// target set as FilterInIndexedSegments.
+// target set as FilterInIndexedSegments. Runs with forceAllIndexReady pinned
+// off so the vector-only target set is exercised in isolation; with it on the
+// same index-carrying vector fields repeat in TargetFieldIDs and scalar-indexed
+// fields join the set (see TestSegmentReadiness_IndexTerm_DVForceAllIndexReady).
 func TestSegmentReadiness_IndexTerm_StructVectorSubField(t *testing.T) {
+	Params.Save(Params.DataCoordCfg.DVForceAllIndexReady.Key, "false")
+	defer Params.Reset(Params.DataCoordCfg.DVForceAllIndexReady.Key)
+
 	const (
 		topVecFieldID = int64(2)
 		subVecFieldID = int64(102)
@@ -375,7 +390,13 @@ func TestSegmentReadiness_IndexTerm_StructVectorSubField(t *testing.T) {
 // TestSegmentReadiness_IndexTerm_StructVectorSubFieldOnly: a collection whose
 // only vector is a struct vector sub-field takes the normal vector path, not
 // the pure-scalar degradation, so an unfinished scalar index does not block it.
+// This scenario is forceAllIndexReady=false behavior, pinned explicitly here:
+// with forceAllIndexReady=true (the default) the scalar index becomes a
+// readiness target instead, so the expectation differs.
 func TestSegmentReadiness_IndexTerm_StructVectorSubFieldOnly(t *testing.T) {
+	Params.Save(Params.DataCoordCfg.DVForceAllIndexReady.Key, "false")
+	defer Params.Reset(Params.DataCoordCfg.DVForceAllIndexReady.Key)
+
 	const (
 		scalarFieldID = int64(2)
 		subVecFieldID = int64(102)
@@ -510,9 +531,44 @@ func TestSegmentReadiness_IndexTerm_DVForceAllIndexReady(t *testing.T) {
 	})
 }
 
-func TestSegmentReadiness_SortTerm(t *testing.T) {
+func TestJSONFlatPreparedReadinessWaitsForSchema(t *testing.T) {
+	Params.Save(Params.DataCoordCfg.DVForceAllIndexReady.Key, "true")
+	defer Params.Reset(Params.DataCoordCfg.DVForceAllIndexReady.Key)
+	for _, fieldType := range []schemapb.DataType{schemapb.DataType_Int64, schemapb.DataType_JSON} {
+		t.Run(fieldType.String(), func(t *testing.T) {
+			coll := readinessCollection(readinessCollID, readinessVectorSchema())
+			coll.Schema.Fields = append(coll.Schema.Fields, &schemapb.FieldSchema{FieldID: 3, Name: "candidate", DataType: fieldType})
+			im := newReadinessIndexMeta(readinessCollID, map[int64]*model.Index{
+				10: vectorIndex(2, 10),
+				11: {
+					CollectionID: readinessCollID, FieldID: 3, IndexID: 11,
+					IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "INVERTED"}, {Key: common.JSONCastTypeKey, Value: "JSON"}},
+				},
+			}, map[int64][]*model.SegmentIndex{1: {segmentIndex(1, 10, commonpb.IndexState_Finished)}})
+			mt := readinessMeta(coll, im)
+			var cachedSchema *schemapb.CollectionSchema
+			im.SetCollectionSchemaGetter(func(int64) *schemapb.CollectionSchema { return cachedSchema })
+			r := mt.PrepareReadiness(coll)
+			seg := readyFlushedSegment(1)
+			require.False(t, r.IndexReady(seg))
+			cachedSchema = coll.Schema
+			// Reuse the prepared predicate: a warm cache must not silently drop
+			// a physical index that could not be classified during preparation.
+			require.Equal(t, fieldType == schemapb.DataType_JSON, r.IndexReady(seg))
+			if fieldType == schemapb.DataType_Int64 {
+				states, _ := im.SegmentIndexes.Get(seg.GetID())
+				states.Insert(11, segmentIndex(seg.GetID(), 11, commonpb.IndexState_Finished))
+				require.True(t, r.IndexReady(seg))
+			}
+		})
+	}
+}
+
+func TestSegmentReadiness_PKLookupTerm(t *testing.T) {
 	// EnableSortCompaction defaults to true; keep EnableCompaction at its
-	// default true so enableSortCompaction() is true.
+	// default true so enableSortCompaction() is true. The default PK-ready
+	// policy (auto) resolves pk_indexed-preferred: sortCompaction.enable=true
+	// -> either (decision 2026-12-03).
 	coll := readinessCollection(readinessCollID, readinessVectorSchema())
 	im := newReadinessIndexMeta(readinessCollID, map[int64]*model.Index{}, nil)
 	r := readinessMeta(coll, im).PrepareReadiness(coll)
@@ -520,20 +576,124 @@ func TestSegmentReadiness_SortTerm(t *testing.T) {
 	require.True(t, r.RequireSorted)
 
 	seg := readyFlushedSegment(1)
-	require.False(t, r.SortReady(seg), "unsorted segment is not sort-ready when sort compaction is enabled")
+	require.False(t, r.PKLookupReady(seg), "unsorted segment without an artifact is not PK-lookup-ready under the default policy")
 
 	seg.IsSorted = true
-	require.True(t, r.SortReady(seg))
+	require.True(t, r.PKLookupReady(seg))
 	seg.IsSorted = false
 	seg.IsSortedByNamespace = true
-	require.True(t, r.SortReady(seg), "IsSortedByNamespace satisfies the sort term")
+	require.True(t, r.PKLookupReady(seg), "IsSortedByNamespace satisfies the sorted branch")
+	seg.IsSortedByNamespace = false
 
-	t.Run("sort compaction disabled exempts", func(t *testing.T) {
+	// PKLookupReady reads the pk_indexed fact from segment index meta: the
+	// system PK lookup index row with IndexID = -(pkFieldID) (design R1/R2).
+	// readinessVectorSchema has the PK at field 1, so the system row is -1.
+	// pkIndexedMeta injects rows for segID: the system row at the given state
+	// plus optional positive-ID user rows.
+	pkFieldID := int64(1)
+	systemPKIndex := -pkFieldID
+	userPKIndex := int64(100)
+	pkIndexedMeta := func(segID int64, state commonpb.IndexState, extra ...int64) *index.IndexMeta {
+		rows := []*model.SegmentIndex{segmentIndex(segID, systemPKIndex, state)}
+		for _, uid := range extra {
+			rows = append(rows, segmentIndex(segID, uid, commonpb.IndexState_Finished))
+		}
+		return newReadinessIndexMeta(readinessCollID, map[int64]*model.Index{}, map[int64][]*model.SegmentIndex{segID: rows})
+	}
+
+	t.Run("auto policy resolves pk_indexed-preferred", func(t *testing.T) {
+		ra := readinessMeta(coll, pkIndexedMeta(seg.GetID(), commonpb.IndexState_Finished)).PrepareReadiness(coll)
+		require.True(t, ra.RequireSorted)
+		require.True(t, ra.PKLookupReady(seg), "auto resolves to either: a persisted pk_indexed artifact satisfies the access path")
+
+		notPersisted := readinessMeta(coll, pkIndexedMeta(seg.GetID(), commonpb.IndexState_InProgress)).PrepareReadiness(coll)
+		require.False(t, notPersisted.PKLookupReady(seg), "pk_indexed without a persisted artifact is not ready under either")
+	})
+
+	t.Run("sorted policy rejects pk_indexed", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SegmentPKReadyPolicy.Key, "sorted")
+		defer Params.Reset(Params.DataCoordCfg.SegmentPKReadyPolicy.Key)
+		rs := readinessMeta(coll, pkIndexedMeta(seg.GetID(), commonpb.IndexState_Finished)).PrepareReadiness(coll)
+		require.True(t, rs.RequireSorted)
+		require.False(t, rs.PKLookupReady(seg), "strict sorted: only physical PK order satisfies the access path")
+
+		sorted := seg.Clone()
+		sorted.IsSorted = true
+		require.True(t, rs.PKLookupReady(sorted), "a sorted segment is ready even when it also carries a pk_indexed artifact")
+	})
+
+	t.Run("either policy accepts pk_indexed or sorted", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SegmentPKReadyPolicy.Key, "either")
+		defer Params.Reset(Params.DataCoordCfg.SegmentPKReadyPolicy.Key)
+
+		notPersisted := readinessMeta(coll, pkIndexedMeta(seg.GetID(), commonpb.IndexState_InProgress)).PrepareReadiness(coll)
+		require.False(t, notPersisted.PKLookupReady(seg), "pk_indexed but the artifact is not yet persisted (row not Finished)")
+
+		persisted := readinessMeta(coll, pkIndexedMeta(seg.GetID(), commonpb.IndexState_Finished)).PrepareReadiness(coll)
+		require.True(t, persisted.PKLookupReady(seg), "persisted pk_indexed artifact satisfies the access path")
+
+		sorted := seg.Clone()
+		sorted.IsSorted = true
+		require.True(t, notPersisted.PKLookupReady(sorted), "data_sorted satisfies the access path under either")
+	})
+
+	t.Run("either policy grants nothing without a Finished system row", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SegmentPKReadyPolicy.Key, "either")
+		defer Params.Reset(Params.DataCoordCfg.SegmentPKReadyPolicy.Key)
+
+		noRow := readinessMeta(coll, im).PrepareReadiness(coll)
+		require.False(t, noRow.PKLookupReady(seg), "no system PK index row: the pk_indexed branch must not fall back")
+
+		// A Finished positive-ID user index on the PK field is not the system
+		// PK lookup index (design: negative IndexID -(pkFieldID) is the system
+		// identity) and must not earn the exemption.
+		userOnly := readinessMeta(coll, pkIndexedMeta(seg.GetID(), commonpb.IndexState_InProgress, userPKIndex)).PrepareReadiness(coll)
+		require.False(t, userOnly.PKLookupReady(seg), "a user index on the PK field never satisfies pk_indexed")
+	})
+
+	t.Run("pk_indexed policy requires the artifact", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SegmentPKReadyPolicy.Key, "pk_indexed")
+		defer Params.Reset(Params.DataCoordCfg.SegmentPKReadyPolicy.Key)
+		rp := readinessMeta(coll, im).PrepareReadiness(coll)
+		require.True(t, rp.RequireSorted)
+
+		sortedOnly := seg.Clone()
+		sortedOnly.IsSorted = true
+		require.False(t, rp.PKLookupReady(sortedOnly), "strict pk_indexed: a data_sorted segment without the artifact is not ready")
+
+		notPersisted := readinessMeta(coll, pkIndexedMeta(seg.GetID(), commonpb.IndexState_InProgress)).PrepareReadiness(coll)
+		require.False(t, notPersisted.PKLookupReady(seg), "pk_indexed but the artifact is not yet persisted")
+
+		persisted := readinessMeta(coll, pkIndexedMeta(seg.GetID(), commonpb.IndexState_Finished)).PrepareReadiness(coll)
+		require.True(t, persisted.PKLookupReady(seg), "persisted artifact satisfies the strict pk_indexed policy")
+	})
+
+	t.Run("none policy exempts all", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SegmentPKReadyPolicy.Key, "none")
+		defer Params.Reset(Params.DataCoordCfg.SegmentPKReadyPolicy.Key)
+		rn := readinessMeta(coll, im).PrepareReadiness(coll)
+		require.False(t, rn.RequireSorted)
+		require.True(t, rn.PKLookupReady(readyFlushedSegment(2)))
+	})
+
+	t.Run("sort compaction disabled falls back to none", func(t *testing.T) {
 		Params.Save(Params.DataCoordCfg.EnableSortCompaction.Key, "false")
 		defer Params.Reset(Params.DataCoordCfg.EnableSortCompaction.Key)
 		r2 := readinessMeta(coll, im).PrepareReadiness(coll)
 		require.False(t, r2.RequireSorted)
-		require.True(t, r2.SortReady(readyFlushedSegment(2)))
+		require.True(t, r2.PKLookupReady(readyFlushedSegment(2)))
+	})
+
+	t.Run("unknown policy degrades to the legacy fallback", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SegmentPKReadyPolicy.Key, "typo")
+		defer Params.Reset(Params.DataCoordCfg.SegmentPKReadyPolicy.Key)
+		ru := readinessMeta(coll, pkIndexedMeta(seg.GetID(), commonpb.IndexState_Finished)).PrepareReadiness(coll)
+		require.True(t, ru.RequireSorted)
+		require.False(t, ru.PKLookupReady(seg), "a typo never over-permits readiness: unknown resolves to the legacy sorted policy, not either")
+
+		sorted := seg.Clone()
+		sorted.IsSorted = true
+		require.True(t, ru.PKLookupReady(sorted), "a sorted segment is ready under the legacy fallback")
 	})
 
 	t.Run("external collection exempts", func(t *testing.T) {
@@ -541,7 +701,7 @@ func TestSegmentReadiness_SortTerm(t *testing.T) {
 		require.True(t, ext.IsExternal())
 		r2 := readinessMeta(ext, im).PrepareReadiness(ext)
 		require.False(t, r2.RequireSorted)
-		require.True(t, r2.SortReady(readyFlushedSegment(3)))
+		require.True(t, r2.PKLookupReady(readyFlushedSegment(3)))
 	})
 }
 
@@ -566,6 +726,16 @@ func TestSegmentReadiness_StatsTerm(t *testing.T) {
 
 	t.Run("no stats written not ready", func(t *testing.T) {
 		require.False(t, r.StatsReady(seg))
+	})
+	t.Run("unsorted still requires artifacts with sorting disabled", func(t *testing.T) {
+		unsorted := seg.Clone()
+		unsorted.IsSorted = false
+		require.False(t, meta.NeedDoTextIndex(unsorted, []int64{2}, false), "scheduling eligibility alone says nothing about artifact readiness")
+		require.False(t, r.Ready(unsorted))
+		unsorted.TextStatsLogs = map[int64]*datapb.TextIndexStats{2: {}}
+		require.False(t, r.Ready(unsorted), "JSON-key artifacts are still missing")
+		unsorted.JsonKeyStats = map[int64]*datapb.JsonKeyStats{3: {JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion}}
+		require.True(t, r.Ready(unsorted))
 	})
 
 	t.Run("text stats only not ready", func(t *testing.T) {

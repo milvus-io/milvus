@@ -23,6 +23,7 @@ package initcore
 #include <stdint.h>
 #include <stdbool.h>
 #include "common/init_c.h"
+#include "futures/future_c.h"
 #include "storage/storage_c.h"
 */
 import "C"
@@ -33,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/milvus-io/milvus/internal/util/pathutil"
@@ -70,6 +72,10 @@ func UpdateHighPriorityThreadCoreCoefficient(coefficient float64) {
 
 func UpdateMiddlePriorityThreadCoreCoefficient(coefficient float64) {
 	C.SetMiddlePriorityThreadCoreCoefficient(C.float(coefficient))
+}
+
+func UpdateSearchFanoutThreadCoreCoefficient(coefficient float64) {
+	C.executor_set_search_fanout_thread_core_coefficient(C.float(coefficient))
 }
 
 func UpdateLowPriorityThreadCoreCoefficient(coefficient float64) {
@@ -116,7 +122,6 @@ func UpdateExprResCacheConfig() {
 		C.int64_t(params.QueryNodeCfg.ExprResCacheMaterializationMaxBytes.GetAsInt64()),
 		C.int64_t(params.QueryNodeCfg.ExprResCacheMemMaxBytes.GetAsInt64()),
 		C.bool(params.QueryNodeCfg.ExprResCacheMemCompressionEnabled.GetAsBool()),
-		C.bool(params.QueryNodeCfg.ExprResCacheMemEnableGrowing.GetAsBool()),
 		C.int32_t(params.QueryNodeCfg.ExprResCacheAdmissionThreshold.GetAsInt32()),
 		C.int64_t(params.QueryNodeCfg.ExprResCacheMinEvalDurationUs.GetAsInt64()),
 		C.int64_t(params.QueryNodeCfg.ExprResCacheDiskMaxBytes.GetAsInt64()),
@@ -126,10 +131,26 @@ func UpdateExprResCacheConfig() {
 
 const defaultArrowIOThreadPoolCapacity = 8
 
-func resolveArrowThreadPoolCapacity(coefficient, maxCapacity *paramtable.ParamItem, defaultCapacity int) (int, error) {
-	coef, err := strconv.ParseFloat(coefficient.GetValue(), 64)
+// Only a dedicated DataNode uses the per-node coefficients in automatic mode.
+func threadPoolCoefficient(item, dataNodeDefault *paramtable.ParamItem) (float64, error) {
+	coef, err := strconv.ParseFloat(item.GetValue(), 64)
+	if err == nil && coef == -1 && dataNodeDefault != nil {
+		if !isDedicatedDataNode() {
+			return 1, nil
+		}
+		item = dataNodeDefault
+		coef, err = strconv.ParseFloat(item.GetValue(), 64)
+	}
 	if err != nil || math.IsNaN(coef) || math.IsInf(coef, 0) || coef < 0 {
-		return 0, merr.WrapErrParameterInvalidMsg("%s must be finite and nonnegative, got %q", coefficient.Key, coefficient.GetValue())
+		return 0, merr.WrapErrParameterInvalidMsg("%s must be finite and nonnegative, got %q", item.Key, item.GetValue())
+	}
+	return coef, nil
+}
+
+func resolveArrowThreadPoolCapacity(coefficient, dataNodeDefault, maxCapacity *paramtable.ParamItem, defaultCapacity int) (int, error) {
+	coef, err := threadPoolCoefficient(coefficient, dataNodeDefault)
+	if err != nil {
+		return 0, err
 	}
 	maxCap, err := strconv.ParseInt(maxCapacity.GetValue(), 10, 32)
 	if err != nil || maxCap < 0 {
@@ -153,19 +174,30 @@ func resolveArrowThreadPoolCapacity(coefficient, maxCapacity *paramtable.ParamIt
 // ResolveArrowCPUThreadPoolCapacity also determines the storage Tokio worker count.
 func ResolveArrowCPUThreadPoolCapacity() (int, error) {
 	cfg := &paramtable.Get().CommonCfg
-	return resolveArrowThreadPoolCapacity(&cfg.ArrowCPUThreadPoolCoefficient, &cfg.ArrowCPUThreadPoolMaxCapacity, max(1, hardware.GetCPUNum()))
+	return resolveArrowThreadPoolCapacity(&cfg.ArrowCPUThreadPoolCoefficient, nil, &cfg.ArrowCPUThreadPoolMaxCapacity, max(1, hardware.GetCPUNum()))
 }
 
 // ResolveArrowIOThreadPoolCapacity also determines the storage Tokio blocking-thread limit.
 func ResolveArrowIOThreadPoolCapacity() (int, error) {
-	cfg := &paramtable.Get().CommonCfg
-	return resolveArrowThreadPoolCapacity(&cfg.ArrowIOThreadPoolCoefficient, &cfg.ArrowIOThreadPoolMaxCapacity, defaultArrowIOThreadPoolCapacity)
+	return resolveArrowIOThreadPoolCapacity(paramtable.Get())
+}
+
+func resolveArrowIOThreadPoolCapacity(params *paramtable.ComponentParam) (int, error) {
+	cfg := &params.CommonCfg
+	return resolveArrowThreadPoolCapacity(&cfg.ArrowIOThreadPoolCoefficient, &cfg.DataNodeIOThreadPoolCoefficient,
+		&cfg.ArrowIOThreadPoolMaxCapacity, defaultArrowIOThreadPoolCapacity)
 }
 
 var (
 	initStorageRuntimeOnce sync.Once
 	initStorageRuntimeErr  error
+	s3CRTQueueSizes        atomic.Uint32
 )
+
+// S3CRTQueueSizes returns the startup value for Go FFI filesystem properties.
+func S3CRTQueueSizes() uint32 {
+	return s3CRTQueueSizes.Load()
+}
 
 // InitStorageRuntime configures Arrow and Tokio before any component uses storage.
 // Standalone components share the runtime, including the first initialization error:
@@ -184,6 +216,23 @@ func InitStorageRuntime() error {
 		}
 		status := C.InitStorageRuntime(C.int(cpuThreads), C.int(ioThreads))
 		initStorageRuntimeErr = HandleCStatus(&status, "configure storage runtime failed")
+		if initStorageRuntimeErr != nil {
+			return
+		}
+		// Publish node-local settings once, including on coordinators that open
+		// manifests without initializing the QueryNode filesystem.
+		cfg := &paramtable.Get().MinioCfg
+		if size := cfg.CRTQueueSizes.GetAsUint32(); size > 0 {
+			status = C.InitS3CrtQueueSizes(C.uint32_t(size))
+			initStorageRuntimeErr = HandleCStatus(&status, "InitS3CrtQueueSizes failed")
+			if initStorageRuntimeErr != nil {
+				return
+			}
+			s3CRTQueueSizes.Store(size)
+		}
+		forceFlat := cfg.AzureForceFlatNamespace.GetAsBool()
+		status = C.InitAzureForceFlatNamespace(C.bool(forceFlat))
+		initStorageRuntimeErr = HandleCStatus(&status, "configure Azure flat namespace failed")
 		if initStorageRuntimeErr == nil {
 			mlog.Info(context.TODO(), "storage runtime configured",
 				mlog.Int("cpuThreads", cpuThreads), mlog.Int("ioThreads", ioThreads))
@@ -216,31 +265,35 @@ func RegisterArrowReaderConfigWatchers(pt *paramtable.ComponentParam, source str
 		config.NewHandler(pt.CommonCfg.ArrowReaderRangeSizeLimitBytes.Key, handler))
 }
 
-// RegisterLoonReaderConfigWatchers wires hot-reload of the milvus-storage
-// reader thread pool size and the index-build read window. `source` is
-// included in the log entry for the same reason as in
-// RegisterArrowReaderConfigWatchers. Note the thread pool cannot be
-// destroyed once created — updating the size to 0 leaves the current pool
-// unchanged.
+// LogLoonReaderConfig logs the milvus-storage reader settings in effect, with
+// automatic (-1) values resolved, so the startup log shows what a DataNode
+// actually runs with. `source` identifies the component.
+func LogLoonReaderConfig(pt *paramtable.ComponentParam, source string) {
+	pool, err := ResolveLoonReaderThreadPoolSize(pt)
+	if err != nil {
+		mlog.Warn(context.TODO(), "cannot resolve loon reader params",
+			mlog.String("source", source), mlog.Err(err))
+		return
+	}
+	mlog.Info(context.TODO(), "loon reader params in effect",
+		mlog.String("source", source),
+		mlog.String("readerThreadPoolSizeConfigured", pt.CommonCfg.StorageReaderThreadPoolSize.GetValue()),
+		mlog.Int64("readerThreadPoolSizeRequested", pool),
+		mlog.Int64("readerThreadPoolSizeEffective", int64(EffectiveLoonReaderThreadPoolSize())),
+		mlog.Int64("readBatchCount", pt.CommonCfg.ReadBatchCount.GetAsInt64()))
+}
+
+// RegisterLoonReaderConfigWatchers applies reader pool resizes at runtime.
 func RegisterLoonReaderConfigWatchers(pt *paramtable.ComponentParam, source string) {
 	handler := func(evt *config.Event) {
 		if !evt.HasUpdated {
 			return
 		}
-		// InitLoonReaderConfig range-checks both values before applying
-		// either, so an out-of-range update leaves the running settings
-		// untouched rather than resizing the (non-destroyable) reader pool
-		// and only then failing on the window. It also serializes
-		// read-then-apply internally, so concurrent updates cannot land in
-		// the reverse order of the config writes; the logging below reads
-		// the paramtable again outside that critical section, so under
-		// concurrent updates the logged values may lag the applied ones.
 		if err := InitLoonReaderConfig(pt); err != nil {
 			mlog.Warn(context.TODO(),
 				"failed to reconfigure loon reader params, previous settings stay in effect",
 				mlog.String("source", source),
 				mlog.Int64("readerThreadPoolSize", pt.CommonCfg.StorageReaderThreadPoolSize.GetAsInt64()),
-				mlog.Int64("indexBuildReadWindowBytes", pt.CommonCfg.IndexBuildReadWindowBytes.GetAsInt64()),
 				mlog.Err(err))
 			return
 		}
@@ -255,7 +308,10 @@ func RegisterLoonReaderConfigWatchers(pt *paramtable.ComponentParam, source stri
 		// requested == 0 with effective == 1 is the pool being absent (or
 		// sized 1) - not a failure to destroy it. Only warn when a real
 		// pool survives a disable request.
-		requested := pt.CommonCfg.StorageReaderThreadPoolSize.GetAsInt64()
+		// The requested size is the resolved one: -1 (auto) stands for the
+		// hardware-derived size, which may itself be 0 outside a DataNode.
+		// It was validated by InitLoonReaderConfig just above.
+		requested, _ := ResolveLoonReaderThreadPoolSize(pt)
 		effective := int64(EffectiveLoonReaderThreadPoolSize())
 		if requested == 0 && effective > 1 {
 			mlog.Warn(context.TODO(),
@@ -267,34 +323,31 @@ func RegisterLoonReaderConfigWatchers(pt *paramtable.ComponentParam, source stri
 		mlog.Info(context.TODO(), "loon reader params reconfigured",
 			mlog.String("source", source),
 			mlog.Int64("readerThreadPoolSizeRequested", requested),
-			mlog.Int64("readerThreadPoolSizeEffective", effective),
-			mlog.Int64("indexBuildReadWindowBytes", pt.CommonCfg.IndexBuildReadWindowBytes.GetAsInt64()))
+			mlog.Int64("readerThreadPoolSizeEffective", effective))
 	}
 	pt.Watch(pt.CommonCfg.StorageReaderThreadPoolSize.Key,
 		config.NewHandler(pt.CommonCfg.StorageReaderThreadPoolSize.Key, handler))
-	pt.Watch(pt.CommonCfg.IndexBuildReadWindowBytes.Key,
-		config.NewHandler(pt.CommonCfg.IndexBuildReadWindowBytes.Key, handler))
 }
 
-func UpdateStorageV2CellTargetSizeBytes(bytes int64) {
-	C.SetStorageV2CellTargetSizeBytes(C.int64_t(bytes))
+func UpdateLoadFieldDataCellTargetSizeBytes(bytes int64) {
+	C.SetLoadFieldDataCellTargetSizeBytes(C.int64_t(bytes))
 }
 
-// updateStorageV2AsyncLoadEnabled publishes the rollout value to C++.
-func updateStorageV2AsyncLoadEnabled(enabled bool) error {
-	status := C.SetStorageV2AsyncLoadEnabled(C.bool(enabled))
+// updateLoadAsyncReadEnabled publishes the rollout value to C++.
+func updateLoadAsyncReadEnabled(enabled bool) error {
+	status := C.SetLoadAsyncReadEnabled(C.bool(enabled))
 	return HandleCStatus(&status, "configure async load mode failed")
 }
 
-// updateStorageV2AsyncLoadThreadPoolSize publishes the positive worker limit.
-func updateStorageV2AsyncLoadThreadPoolSize(threads int) error {
-	status := C.SetStorageV2AsyncLoadThreadPoolSize(C.int(threads))
+// updateLoadExecutorThreads publishes the positive worker limit.
+func updateLoadExecutorThreads(threads int) error {
+	status := C.SetLoadExecutorThreads(C.int(threads))
 	return HandleCStatus(&status, "configure async load executor failed")
 }
 
-// getStorageV2AsyncLoadThreadPoolSize returns the effective native worker limit.
-func getStorageV2AsyncLoadThreadPoolSize() int {
-	return int(C.GetStorageV2AsyncLoadThreadPoolSize())
+// getLoadExecutorThreads returns the effective native worker limit.
+func getLoadExecutorThreads() int {
+	return int(C.GetLoadExecutorThreads())
 }
 
 // registerQueryNodeAsyncLoadThreadPoolConfig applies startup configuration and
@@ -303,7 +356,7 @@ func registerQueryNodeAsyncLoadThreadPoolConfig(ctx context.Context, pt *paramta
 	if ctx == nil {
 		ctx = context.TODO()
 	}
-	item := &pt.QueryNodeCfg.StorageV2AsyncLoadThreadPoolSize
+	item := &pt.QueryNodeCfg.LoadExecutorThreads
 	var mu sync.Mutex
 	syncConfig := func() error {
 		mu.Lock()
@@ -343,14 +396,14 @@ func applyQueryNodeLoadConfig(enabled bool, budgetBytes, slots int64) error {
 	// Stop new translators from selecting async before relaxing its defaults;
 	// install the limits before allowing new translators to select async.
 	if !enabled {
-		if err := updateStorageV2AsyncLoadEnabled(false); err != nil {
+		if err := updateLoadAsyncReadEnabled(false); err != nil {
 			return err
 		}
 	}
 	UpdateLoadTransientBudgetBytes(budgetBytes)
 	UpdateLoadAdmissionSlots(slots)
 	if enabled {
-		return updateStorageV2AsyncLoadEnabled(true)
+		return updateLoadAsyncReadEnabled(true)
 	}
 	return nil
 }
@@ -366,8 +419,8 @@ func registerQueryNodeLoadConfig(ctx context.Context, pt *paramtable.ComponentPa
 	syncConfig := func() error {
 		mu.Lock()
 		defer mu.Unlock()
-		enabled := pt.QueryNodeCfg.StorageV2EnableAsyncLoad.GetAsBool()
-		budgetBytes, slots := pt.CommonCfg.ResolveLoadAdmissionLimits(enabled)
+		enabled := pt.QueryNodeCfg.LoadAsyncReadEnabled.GetAsBool()
+		budgetBytes, slots := pt.QueryNodeCfg.ResolveLoadAdmissionLimits(enabled)
 		if err := apply(enabled, budgetBytes, slots); err != nil {
 			return err
 		}
@@ -378,9 +431,9 @@ func registerQueryNodeLoadConfig(ctx context.Context, pt *paramtable.ComponentPa
 		return nil
 	}
 	for _, key := range []string{
-		pt.QueryNodeCfg.StorageV2EnableAsyncLoad.Key,
-		pt.CommonCfg.LoadTransientBudgetBytes.Key,
-		pt.CommonCfg.LoadAdmissionSlots.Key,
+		pt.QueryNodeCfg.LoadAsyncReadEnabled.Key,
+		pt.QueryNodeCfg.LoadTransientBudgetBytes.Key,
+		pt.QueryNodeCfg.LoadAdmissionSlots.Key,
 	} {
 		pt.Watch(key, config.NewHandler(key+".querynode", func(evt *config.Event) {
 			if evt.HasUpdated {
@@ -393,10 +446,34 @@ func registerQueryNodeLoadConfig(ctx context.Context, pt *paramtable.ComponentPa
 	return syncConfig()
 }
 
-// registerStorageV2AsyncLoadReadWindowConfig keeps the native read-window
-// threshold synchronized with the historical storageV2 config key.
-func registerStorageV2AsyncLoadReadWindowConfig(pt *paramtable.ComponentParam) {
-	item := &pt.QueryNodeCfg.StorageV2AsyncLoadReadWindowSizeBytes
+func updateLoadSchedulingWeights(urgent, high, low int) {
+	C.SetLoadSchedulingWeights(C.int(urgent), C.int(high), C.int(low))
+}
+
+func registerQueryNodeLoadSchedulingWeights(pt *paramtable.ComponentParam, apply func(int, int, int)) {
+	item := &pt.QueryNodeCfg.LoadSchedulingWeights
+	registerConfigWatcherWithCatchUp(func(syncConfig func()) {
+		for _, key := range append([]string{item.Key}, item.FallbackKeys...) {
+			pt.Watch(key, config.NewHandler(key+".querynode", func(evt *config.Event) {
+				if evt.HasUpdated {
+					syncConfig()
+				}
+			}))
+		}
+	}, func() {
+		weights := item.GetAsStrings()
+		// ParamItem validates all three positive int32 values.
+		urgent, _ := strconv.Atoi(weights[0])
+		high, _ := strconv.Atoi(weights[1])
+		low, _ := strconv.Atoi(weights[2])
+		apply(urgent, high, low)
+	})
+}
+
+// registerLoadFieldDataReadWindowConfig keeps the native read-window
+// threshold synchronized with the field-data load configuration.
+func registerLoadFieldDataReadWindowConfig(pt *paramtable.ComponentParam) {
+	item := &pt.QueryNodeCfg.LoadFieldDataReadWindowSizeBytes
 	registerConfigWatcherWithCatchUp(func(syncConfig func()) {
 		pt.Watch(item.Key, config.NewHandler(item.Key+".core", func(evt *config.Event) {
 			if !evt.HasUpdated {
@@ -405,18 +482,18 @@ func registerStorageV2AsyncLoadReadWindowConfig(pt *paramtable.ComponentParam) {
 			syncConfig()
 		}))
 	}, func() {
-		updateStorageV2AsyncLoadReadWindowSizeBytes(item.GetAsInt64())
+		updateLoadFieldDataReadWindowSizeBytes(item.GetAsInt64())
 	})
 }
 
-// updateStorageV2AsyncLoadReadWindowSizeBytes publishes the threshold to C++.
-func updateStorageV2AsyncLoadReadWindowSizeBytes(bytes int64) {
-	C.SetStorageV2AsyncLoadReadWindowSizeBytes(C.int64_t(bytes))
+// updateLoadFieldDataReadWindowSizeBytes publishes the threshold to C++.
+func updateLoadFieldDataReadWindowSizeBytes(bytes int64) {
+	C.SetLoadFieldDataReadWindowSizeBytes(C.int64_t(bytes))
 }
 
-// getStorageV2AsyncLoadReadWindowSizeBytes returns the effective native value.
-func getStorageV2AsyncLoadReadWindowSizeBytes() int64 {
-	return int64(C.GetStorageV2AsyncLoadReadWindowSizeBytes())
+// getLoadFieldDataReadWindowSizeBytes returns the effective native value.
+func getLoadFieldDataReadWindowSizeBytes() int64 {
+	return int64(C.GetLoadFieldDataReadWindowSizeBytes())
 }
 
 func UpdateDefaultGrowingJSONKeyStatsEnable(enable bool) {

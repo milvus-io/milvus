@@ -17,12 +17,18 @@ package rootcoord
 
 import (
 	"context"
+	"net"
+	"net/url"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.etcd.io/etcd/server/v3/embed"
+	"go.etcd.io/etcd/server/v3/etcdserver/api/v3client"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -34,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
 	mockrootcoord "github.com/milvus-io/milvus/internal/rootcoord/mocks"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
+	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/proxypb"
@@ -96,22 +103,6 @@ func TestDDLCallbacksAlterCollectionProperties(t *testing.T) {
 	})
 	require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
 
-	// namespace.sharding.enabled is immutable after collection creation.
-	resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
-		DbName:         dbName,
-		CollectionName: collectionName,
-		Properties:     []*commonpb.KeyValuePair{{Key: common.NamespaceShardingEnabledKey, Value: "true"}},
-	})
-	require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
-
-	// namespace.sharding.enabled cannot be deleted after collection creation.
-	resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
-		DbName:         dbName,
-		CollectionName: collectionName,
-		DeleteKeys:     []string{common.NamespaceShardingEnabledKey},
-	})
-	require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
-
 	// Alter a database that does not exist should return error.
 	resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
 		DbName:         dbName,
@@ -135,33 +126,6 @@ func TestDDLCallbacksAlterCollectionProperties(t *testing.T) {
 	// atler a property of a collection.
 	createCollectionAndAliasForTest(t, ctx, core, dbName, collectionName)
 	assertReplicaNumber(t, ctx, core, dbName, collectionName, 1)
-
-	for _, tc := range []struct {
-		name       string
-		properties []*commonpb.KeyValuePair
-		deleteKeys []string
-	}{
-		{
-			name:       "set namespace mode",
-			properties: []*commonpb.KeyValuePair{{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition}},
-		},
-		{
-			name:       "delete namespace mode",
-			deleteKeys: []string{common.NamespaceModeKey},
-		},
-	} {
-		t.Run("reject "+tc.name, func(t *testing.T) {
-			resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
-				DbName:         dbName,
-				CollectionName: collectionName,
-				Properties:     tc.properties,
-				DeleteKeys:     tc.deleteKeys,
-			})
-			alterErr := merr.CheckRPCCall(resp, err)
-			require.ErrorIs(t, alterErr, merr.ErrParameterInvalid)
-			require.ErrorContains(t, alterErr, common.NamespaceModeKey)
-		})
-	}
 
 	resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
 		DbName:         dbName,
@@ -221,6 +185,86 @@ func TestDDLCallbacksAlterCollectionProperties(t *testing.T) {
 	require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
 }
 
+func newIsolatedEtcdClient(t *testing.T) *clientv3.Client {
+	t.Helper()
+	endpoint := func() url.URL {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		address := listener.Addr().String()
+		require.NoError(t, listener.Close())
+		return url.URL{Scheme: "http", Host: address}
+	}
+	cfg := embed.NewConfig()
+	cfg.Dir = t.TempDir()
+	cfg.LogLevel = "error"
+	cfg.ListenClientUrls = []url.URL{endpoint()}
+	cfg.AdvertiseClientUrls = cfg.ListenClientUrls
+	cfg.ListenPeerUrls = []url.URL{endpoint()}
+	cfg.AdvertisePeerUrls = cfg.ListenPeerUrls
+	cfg.InitialCluster = cfg.InitialClusterFromName(cfg.Name)
+	server, err := embed.StartEtcd(cfg)
+	require.NoError(t, err)
+	t.Cleanup(server.Close)
+	select {
+	case <-server.Server.ReadyNotify():
+	case <-time.After(10 * time.Second):
+		t.Fatal("embedded etcd did not become ready")
+	}
+	client := v3client.New(server.Server)
+	t.Cleanup(func() { client.Close() })
+	return client
+}
+
+func TestCollectionAutoReleaseTTIPropertiesDDL(t *testing.T) {
+	client := newIsolatedEtcdClient(t)
+	getEtcd := mockey.Mock(kvfactory.GetEtcdAndPath).Return(client, "isolated-tti").Build()
+	t.Cleanup(func() { getEtcd.UnPatch() })
+	core := initStreamingSystemAndCore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	core.scheduler = &mockScheduler{AddTaskFunc: func(task task) error {
+		task.NotifyDone(task.Execute(ctx))
+		return nil
+	}}
+	createCollectionForTest(t, ctx, core, "tti_db", "tti_collection", &commonpb.KeyValuePair{
+		Key: common.CollectionAutoReleaseTTIKey, Value: "invalid",
+	})
+	collection, err := core.meta.GetCollectionByName(ctx, "tti_db", "tti_collection", typeutil.MaxTimestamp, false)
+	require.NoError(t, err)
+	// No QueryCoord operation is expected while altering this property.
+	core.mixCoord = imocks.NewMixCoord(t)
+	for i, value := range []string{"invalid", "20", "5", "-1", "0", "invalid", ""} {
+		if i > 0 {
+			request := &milvuspb.AlterCollectionRequest{DbName: "tti_db", CollectionName: "tti_collection"}
+			if value == "" {
+				request.DeleteKeys = []string{common.CollectionAutoReleaseTTIKey}
+			} else {
+				request.Properties = []*commonpb.KeyValuePair{{Key: common.CollectionAutoReleaseTTIKey, Value: value}}
+			}
+			status, err := core.AlterCollection(ctx, request)
+			require.NoError(t, merr.CheckRPCCall(status, err))
+		}
+		response, err := core.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{
+			Base: &commonpb.MsgBase{MsgType: commonpb.MsgType_DescribeCollection}, CollectionID: collection.CollectionID,
+		})
+		require.NoError(t, merr.CheckRPCCall(response, err))
+		properties := common.CloneKeyValuePairs(response.GetProperties()).ToMap()
+		internalProperties, err := core.GetCollectionProperties(ctx, collection.CollectionID)
+		require.NoError(t, err)
+		require.Equal(t, properties, common.CloneKeyValuePairs(internalProperties).ToMap())
+		if value == "" {
+			require.NotContains(t, properties, common.CollectionAutoReleaseTTIKey)
+		} else {
+			require.Equal(t, value, properties[common.CollectionAutoReleaseTTIKey])
+		}
+		// Read the persisted record independently of the live metadata map.
+		persisted, err := core.meta.(*MetaTable).catalog.GetCollectionByID(ctx, collection.DBID, typeutil.MaxTimestamp, collection.CollectionID)
+		require.NoError(t, err)
+		require.Equal(t, properties, common.CloneKeyValuePairs(persisted.Properties).ToMap())
+		require.Equal(t, collection.SchemaVersion, persisted.SchemaVersion)
+	}
+}
+
 func TestAlterCollectionRejectsReservedMaxFieldIDProperty(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -265,64 +309,18 @@ func TestAlterCollectionRejectsReservedMaxFieldIDProperty(t *testing.T) {
 	}
 }
 
-func TestValidateNamespaceModeImmutable(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		properties []*commonpb.KeyValuePair
-		deleteKeys []string
-	}{
-		{
-			name:       "set namespace mode",
-			properties: []*commonpb.KeyValuePair{{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition}},
-		},
-		{
-			name:       "set namespace mode with wrong case",
-			properties: []*commonpb.KeyValuePair{{Key: "Namespace.Mode", Value: common.NamespaceModePartition}},
-		},
-		{
-			name:       "delete namespace mode",
-			deleteKeys: []string{common.NamespaceModeKey},
-		},
-		{
-			name:       "delete namespace mode with wrong case",
-			deleteKeys: []string{"Namespace.Mode"},
-		},
-	} {
-		t.Run("reject "+tc.name, func(t *testing.T) {
-			err := validateNamespaceModeImmutable(tc.properties, tc.deleteKeys)
-			require.ErrorIs(t, err, merr.ErrParameterInvalid)
-			require.ErrorContains(t, err, common.NamespaceModeKey)
-		})
-	}
-
-	require.NoError(t, validateNamespaceModeImmutable(
-		[]*commonpb.KeyValuePair{{Key: common.CollectionReplicaNumber, Value: "2"}},
-		nil,
-	))
-	require.NoError(t, validateNamespaceModeImmutable(
-		nil,
-		[]string{common.CollectionReplicaNumber},
-	))
-}
-
-func TestDDLCallbacksAlterCollectionV2AckCallback_UpdateLoadConfigRPCError(t *testing.T) {
+func TestDDLCallbacksAlterCollectionV2AckCallback_ApplyLoadConfigError(t *testing.T) {
 	ctx := context.Background()
 
 	meta := mockrootcoord.NewIMetaTable(t)
 	meta.EXPECT().AlterCollection(mock.Anything, mock.Anything).Return(nil)
 
-	mixc := imocks.NewMixCoord(t)
-	mixc.On("UpdateLoadConfig", mock.Anything, mock.Anything).Return(nil, errors.New("rpc error"))
+	mockReplicaConfigUpdate(t, merr.WrapErrServiceUnavailableMsg("store unavailable"))
 
 	c := newTestCore(
 		withMeta(meta),
-		withMixCoord(mixc),
 		withValidProxyManager(),
-		withBroker(&mockBroker{
-			BroadcastAlteredCollectionFunc: func(ctx context.Context, collectionID int64) error {
-				return nil
-			},
-		}),
+		withBroker(&mockBroker{}),
 	)
 	cb := &DDLCallback{Core: c}
 
@@ -355,18 +353,12 @@ func TestDDLCallbacksAlterCollectionV2AckCallback_UpdateLoadConfigNonRGNotFoundE
 	meta := mockrootcoord.NewIMetaTable(t)
 	meta.EXPECT().AlterCollection(mock.Anything, mock.Anything).Return(nil)
 
-	mixc := imocks.NewMixCoord(t)
-	mixc.On("UpdateLoadConfig", mock.Anything, mock.Anything).Return(merr.Status(errors.New("mock error")), nil)
+	mockReplicaConfigUpdate(t, merr.WrapErrServiceInternalMsg("apply failed"))
 
 	c := newTestCore(
 		withMeta(meta),
-		withMixCoord(mixc),
 		withValidProxyManager(),
-		withBroker(&mockBroker{
-			BroadcastAlteredCollectionFunc: func(ctx context.Context, collectionID int64) error {
-				return nil
-			},
-		}),
+		withBroker(&mockBroker{}),
 	)
 	cb := &DDLCallback{Core: c}
 
@@ -400,22 +392,13 @@ func TestDDLCallbacksAlterCollectionV2AckCallback_StopRetryOnResourceGroupNotFou
 	meta := mockrootcoord.NewIMetaTable(t)
 	meta.EXPECT().AlterCollection(mock.Anything, mock.Anything).Return(nil)
 
-	mixc := imocks.NewMixCoord(t)
-	mixc.On("UpdateLoadConfig", mock.Anything, mock.Anything).Return(
-		merr.Status(merr.WrapErrResourceGroupNotFound("rg_not_exist")),
-		nil,
-	)
+	mockReplicaConfigUpdate(t, merr.WrapErrResourceGroupNotFound("rg_not_exist"))
 
 	c := newTestCore(
 		withMeta(meta),
-		withMixCoord(mixc),
 		withValidProxyManager(),
 		withTsoAllocator(newMockTsoAllocator()),
-		withBroker(&mockBroker{
-			BroadcastAlteredCollectionFunc: func(ctx context.Context, collectionID int64) error {
-				return nil
-			},
-		}),
+		withBroker(&mockBroker{}),
 	)
 	cb := &DDLCallback{Core: c}
 	notifyErr := merr.WrapErrServiceUnavailableMsg("proxy temporarily unavailable")
@@ -514,51 +497,6 @@ func TestCore_getAlterLoadConfigOfAlterCollection(t *testing.T) {
 		require.Equal(t, int32(1), cfg.ReplicaNumber)
 		require.Equal(t, []string{"rg2"}, cfg.ResourceGroups)
 	})
-}
-
-func TestDDLCallbacksAlterCollectionV2AckCallback_BroadcastAlteredCollectionError(t *testing.T) {
-	ctx := context.Background()
-
-	meta := mockrootcoord.NewIMetaTable(t)
-	meta.EXPECT().AlterCollection(mock.Anything, mock.Anything).Return(nil)
-
-	// UpdateLoadConfig is never reached: the schema broadcast now runs first
-	// (before the bound-index apply and load-config update) and fails here.
-	mixc := imocks.NewMixCoord(t)
-
-	c := newTestCore(
-		withMeta(meta),
-		withMixCoord(mixc),
-		withValidProxyManager(),
-		withBroker(&mockBroker{
-			BroadcastAlteredCollectionFunc: func(ctx context.Context, collectionID int64) error {
-				return errors.New("broadcast error")
-			},
-		}),
-	)
-	cb := &DDLCallback{Core: c}
-
-	raw := message.NewAlterCollectionMessageBuilderV2().
-		WithHeader(&messagespb.AlterCollectionMessageHeader{
-			CollectionId: 1,
-		}).
-		WithBody(&messagespb.AlterCollectionMessageBody{
-			Updates: &messagespb.AlterCollectionMessageUpdates{
-				AlterLoadConfig: &messagespb.AlterLoadConfigOfAlterCollection{
-					ReplicaNumber:  1,
-					ResourceGroups: []string{"rg1"},
-				},
-			},
-		}).
-		WithBroadcast([]string{funcutil.GetControlChannel("test")}).
-		MustBuildBroadcast()
-	msg := message.MustAsBroadcastAlterCollectionMessageV2(raw)
-
-	err := cb.alterCollectionV2AckCallback(ctx, message.BroadcastResultAlterCollectionMessageV2{
-		Message: msg,
-		Results: map[string]*message.AppendResult{},
-	})
-	require.Error(t, err)
 }
 
 func TestDDLCallbacksAlterCollectionPropertiesForDynamicField(t *testing.T) {
@@ -661,7 +599,6 @@ func TestDDLCallbacksAlterCollectionPropertiesDisableDynamicFieldWaitsForSchemaD
 
 	barrierErr := errors.New("proxy version barrier")
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WaitUntilSchemaDropReady(mock.Anything).Return(barrierErr).Once()
 	b.EXPECT().Close().Return().Maybe()
 	balance.ResetBalancer()
@@ -977,6 +914,33 @@ func TestDDLCallbacksAlterCollectionProperties_MixedExternalAndRegular(t *testin
 }
 
 func createCollectionForTest(t *testing.T, ctx context.Context, core *Core, dbName string, collectionName string, properties ...*commonpb.KeyValuePair) {
+	createCollectionForTestWithFields(t, ctx, core, dbName, collectionName, []*schemapb.FieldSchema{
+		{
+			Name:     "field1",
+			DataType: schemapb.DataType_Int64,
+		},
+	}, properties...)
+}
+
+// createCollectionWithVectorForTest creates the test collection with a vector
+// field as well. A collection created without a vector field cannot gain one,
+// so tests that add a vector-output function or a struct vector sub-field
+// start from this one.
+func createCollectionWithVectorForTest(t *testing.T, ctx context.Context, core *Core, dbName string, collectionName string, properties ...*commonpb.KeyValuePair) {
+	createCollectionForTestWithFields(t, ctx, core, dbName, collectionName, []*schemapb.FieldSchema{
+		{
+			Name:     "field1",
+			DataType: schemapb.DataType_Int64,
+		},
+		{
+			Name:       "fixture_vector",
+			DataType:   schemapb.DataType_FloatVector,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}},
+		},
+	}, properties...)
+}
+
+func createCollectionForTestWithFields(t *testing.T, ctx context.Context, core *Core, dbName string, collectionName string, fields []*schemapb.FieldSchema, properties ...*commonpb.KeyValuePair) {
 	resp, err := core.CreateDatabase(ctx, &milvuspb.CreateDatabaseRequest{
 		DbName: dbName,
 	})
@@ -985,12 +949,7 @@ func createCollectionForTest(t *testing.T, ctx context.Context, core *Core, dbNa
 		Name:        collectionName,
 		Description: "description",
 		AutoID:      false,
-		Fields: []*schemapb.FieldSchema{
-			{
-				Name:     "field1",
-				DataType: schemapb.DataType_Int64,
-			},
-		},
+		Fields:      fields,
 	}
 	schemaBytes, err := proto.Marshal(testSchema)
 	require.NoError(t, err)

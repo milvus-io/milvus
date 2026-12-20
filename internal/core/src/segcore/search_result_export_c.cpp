@@ -31,7 +31,6 @@
 #include <string>
 #include <vector>
 
-#include "cachinglayer/Manager.h"
 #include "common/CGoCatch.h"
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
@@ -46,12 +45,15 @@
 #include "prometheus/histogram.h"
 #include "pb/cgo_msg.pb.h"
 #include "query/PlanImpl.h"
+#include "segcore/ChunkedSegmentSealedImpl.h"
+#include "segcore/OutputFields.h"
 #include "segcore/SegmentInterface.h"
 #include "segcore/SegmentReadLease.h"
 #include "segcore/Utils.h"
 #include "segcore/arrow_field_utils.h"
 #include "segcore/reduce/Reduce.h"
 #include "storage/ThreadPools.h"
+#include "storage/Util.h"
 
 using SearchResult = milvus::SearchResult;
 using milvus::segcore::ArrowExportFailure;
@@ -257,7 +259,8 @@ BuildEmptyBatch(milvus::query::Plan* plan,
     // $seg_offset
     ARROW_ASSIGN_OR_RAISE(auto offset_arr,
                           arrow::MakeEmptyArray(arrow::int64()));
-    fields.push_back(arrow::field("$seg_offset", arrow::int64()));
+    fields.push_back(
+        arrow::field(milvus::segcore::kSegOffsetFieldName, arrow::int64()));
     arrays.push_back(offset_arr);
 
     // $group_by_<fieldID> (when group-by is enabled in the plan), kept
@@ -422,7 +425,8 @@ BuildSearchResultBatch(
         }
         std::shared_ptr<arrow::Array> seg_offset_array;
         ARROW_RETURN_NOT_OK(seg_offset_builder.Finish(&seg_offset_array));
-        fields.push_back(arrow::field("$seg_offset", arrow::int64()));
+        fields.push_back(
+            arrow::field(milvus::segcore::kSegOffsetFieldName, arrow::int64()));
         arrays.push_back(seg_offset_array);
     }
 
@@ -639,8 +643,7 @@ BuildSearchResultFullBatch(CSearchResult c_search_result,
         search_result->get_total_result_count() > 0) {
         auto size = search_result->seg_offsets_.size();
         milvus::OpContext op_ctx(cancel_token);
-        op_ctx.runtime_load_priority =
-            milvus::proto::common::LoadPriority::HIGH;
+        op_ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
         for (int64_t i = 0; i < num_extra_fields; i++) {
             milvus::futures::throwIfCancelled(cancel_token);
             auto field_id = milvus::FieldId(extra_field_ids[i]);
@@ -1065,70 +1068,14 @@ MaterializeOrderedFields(
     }
 
     auto materialize_one = [&](OrderedSegmentFields& materialized) {
-        milvus::futures::throwIfCancelled(cancel_token);
         auto segment = static_cast<milvus::segcore::SegmentInternalInterface*>(
             materialized.search_result->segment_);
         AssertInfo(segment != nullptr, "search result has no segment");
         materialize_segment_fields(segment, materialized);
     };
 
-    const bool fanout =
-        segment_fields.size() > 1 &&
-        (milvus::cachinglayer::Manager::GetInstance().isEvictionEnabled() ||
-         total_rows >= milvus::segcore::kSearchFanoutMinRows ||
-         std::any_of(
-             field_ids.begin(),
-             field_ids.end(),
-             [&](auto field_id) {
-                 const auto type =
-                     plan->schema_->operator[](field_id).get_data_type();
-                 return milvus::IsVectorDataType(type) ||
-                        !milvus::IsFixedSizeType(type);
-             }) ||
-         // Mmap pages can fault even when cache eviction is disabled.
-         std::any_of(segment_fields.begin(),
-                     segment_fields.end(),
-                     [&field_ids](const auto& entry) {
-                         const auto* segment = static_cast<
-                             const milvus::segcore::SegmentInternalInterface*>(
-                             entry.second.search_result->segment_);
-                         return segment != nullptr &&
-                                std::any_of(
-                                    field_ids.begin(),
-                                    field_ids.end(),
-                                    [segment](auto field_id) {
-                                        return segment->is_mmap_field(field_id);
-                                    });
-                     }));
-    if (fanout) {
-        auto& pool = milvus::ThreadPools::GetThreadPool(
-            milvus::ThreadPoolPriority::SEARCH_FANOUT);
-        std::vector<std::future<void>> futures;
-        futures.reserve(segment_fields.size());
-        auto futures_guard = folly::makeGuard([&futures]() {
-            for (auto& future : futures) {
-                if (future.valid()) {
-                    try {
-                        future.get();
-                    } catch (...) {
-                    }
-                }
-            }
-        });
-        for (auto& entry : segment_fields) {
-            auto* materialized = &entry.second;
-            futures.emplace_back(pool.Submit([&materialize_one, materialized] {
-                materialize_one(*materialized);
-            }));
-        }
-        for (auto& future : futures) {
-            future.get();
-        }
-    } else {
-        for (auto& entry : segment_fields) {
-            materialize_one(entry.second);
-        }
-    }
+    milvus::segcore::MaterializeOutputSegments(
+        segment_fields, cancel_token, materialize_one);
 
     std::vector<milvus::segcore::MergeBase> result_pairs(total_rows);
     for (auto& entry : segment_fields) {
@@ -1344,23 +1291,21 @@ FillOutputFieldsOrderedImpl(CSearchResult* search_results,
             [plan, &cancel_token](
                 milvus::segcore::SegmentInternalInterface* segment,
                 OrderedSegmentFields& materialized) {
-                SearchResult temp_result;
-                temp_result.segment_ = materialized.search_result->segment_;
-                temp_result.read_snapshot_ =
+                SearchResult output;
+                output.segment_ = segment;
+                output.seg_offsets_ = materialized.segment_offsets;
+                output.distances_.resize(output.seg_offsets_.size());
+                output.read_snapshot_ =
                     materialized.search_result->read_snapshot_;
-                temp_result.seg_offsets_ = materialized.segment_offsets;
-                temp_result.distances_.resize(
-                    materialized.segment_offsets.size(), 0.0f);
                 milvus::OpContext op_ctx(cancel_token);
                 op_ctx.runtime_load_priority =
-                    milvus::proto::common::LoadPriority::HIGH;
-                segment->FillTargetEntry(plan, temp_result, &op_ctx);
-                materialized.fields =
-                    std::move(temp_result.output_fields_data_);
+                    milvus::kUrgentRuntimeLoadPriority;
+                segment->FillTargetEntry(plan, output, &op_ctx);
+                materialized.fields = std::move(output.output_fields_data_);
                 materialized.scanned_remote_bytes =
-                    temp_result.search_storage_cost_.scanned_remote_bytes;
+                    output.search_storage_cost_.scanned_remote_bytes;
                 materialized.scanned_total_bytes =
-                    temp_result.search_storage_cost_.scanned_total_bytes;
+                    output.search_storage_cost_.scanned_total_bytes;
             });
 
         auto result_data =
@@ -1484,26 +1429,38 @@ FillFieldsOrderedAsArrowRecordBatchImpl(
             [plan, &requested_field_ids, &cancel_token](
                 milvus::segcore::SegmentInternalInterface* segment,
                 OrderedSegmentFields& materialized) {
+                auto snapshot = materialized.search_result->read_snapshot_;
+                if (!snapshot) {
+                    snapshot = segment->CaptureReadSnapshot();
+                }
                 milvus::OpContext op_ctx(cancel_token);
                 op_ctx.runtime_load_priority =
-                    milvus::proto::common::LoadPriority::HIGH;
-                for (auto field_id : requested_field_ids) {
-                    milvus::futures::throwIfCancelled(cancel_token);
-                    auto& field_meta = plan->schema_->operator[](field_id);
-                    materialized.fields[field_id] =
-                        milvus::segcore::BulkSubscriptWithSnapshot(
+                    milvus::kUrgentRuntimeLoadPriority;
+                auto fetched_fields = milvus::segcore::FetchOutputFields(
+                    requested_field_ids,
+                    segment->get_segment_id(),
+                    &op_ctx,
+                    [plan, segment, snapshot, &materialized](
+                        milvus::FieldId field_id,
+                        milvus::OpContext* field_ctx) {
+                        auto& field_meta = plan->schema_->operator[](field_id);
+                        return milvus::segcore::BulkSubscriptWithSnapshot(
                             segment,
-                            materialized.search_result->read_snapshot_,
-                            &op_ctx,
+                            snapshot,
+                            field_ctx,
                             field_id,
                             field_meta,
                             materialized.segment_offsets.data(),
                             materialized.segment_offsets.size());
+                    });
+                for (auto& fetched : fetched_fields) {
+                    materialized.fields[fetched.field_id] =
+                        std::move(fetched.field_data);
+                    materialized.scanned_remote_bytes +=
+                        fetched.scanned_remote_bytes;
+                    materialized.scanned_total_bytes +=
+                        fetched.scanned_total_bytes;
                 }
-                materialized.scanned_remote_bytes =
-                    op_ctx.storage_usage.scanned_cold_bytes.load();
-                materialized.scanned_total_bytes =
-                    op_ctx.storage_usage.scanned_total_bytes.load();
             });
 
         auto batch_result = BuildExplicitFieldsBatch(
@@ -1580,6 +1537,115 @@ FillFieldsOrderedAsArrowRecordBatchWithInputPlan(
     CGO_CATCH_AND_RETURN_CSTATUS
 }
 
+CStatus
+SplitSearchResultByNQ(CSearchResult input,
+                      const int64_t* nqs,
+                      int64_t count,
+                      CSearchResult* outputs) {
+    SCOPE_CGO_CALL_METRIC();
+    try {
+        AssertInfo(input && nqs && outputs && count > 0,
+                   "invalid NQ split arguments");
+        const auto& src = *static_cast<const milvus::SearchResult*>(input);
+        AssertInfo(
+            count <= src.total_nq_ && src.result_offsets_.empty(),
+            "expected a raw search result with one query per slice or more");
+        const auto& prefix = src.topk_per_nq_prefix_sum_;
+        const auto size = src.seg_offsets_.size();
+        AssertInfo(src.primary_keys_.empty() &&
+                       src.output_fields_data_.empty() && src.total_nq_ > 0 &&
+                       src.unity_topK_ >= 0 && src.distances_.size() == size,
+                   "invalid raw search result");
+        if (prefix.empty()) {
+            AssertInfo(src.unity_topK_ == 0
+                           ? size == 0
+                           : size / src.unity_topK_ == src.total_nq_ &&
+                                 size % src.unity_topK_ == 0,
+                       "invalid fixed-width NQ result");
+        } else {
+            AssertInfo(prefix.size() == src.total_nq_ + 1 &&
+                           prefix.front() == 0 && prefix.back() == size &&
+                           std::is_sorted(prefix.begin(), prefix.end()),
+                       "invalid variable-width NQ result");
+        }
+        AssertInfo(
+            (!src.composite_group_by_values_ ||
+             src.composite_group_by_values_->size() == size) &&
+                (!src.element_level_ || src.element_indices_.size() == size),
+            "invalid group or element columns");
+        auto row = [&](int64_t nq) -> size_t {
+            return prefix.empty() ? nq * src.unity_topK_ : prefix[nq];
+        };
+        std::vector<std::unique_ptr<milvus::SearchResult>> parts;
+        parts.reserve(count);
+        int64_t offset = 0;
+        for (int64_t i = 0; i < count; ++i) {
+            AssertInfo(nqs[i] > 0 && nqs[i] <= src.total_nq_ - offset,
+                       "invalid NQ slice");
+            auto part = std::make_unique<milvus::SearchResult>();
+            part->total_nq_ = nqs[i];
+            part->scan_feature_bits_ = src.scan_feature_bits_;
+            part->unity_topK_ = src.unity_topK_;
+            part->total_data_cnt_ = src.total_data_cnt_;
+            part->segment_ = src.segment_;
+            part->read_lease_ = src.read_lease_;
+            part->read_snapshot_ = src.read_snapshot_;
+            part->resource_pins_ = src.resource_pins_;
+            part->growing_index_pin_ = src.growing_index_pin_;
+            part->valid_count_ = src.valid_count_;
+            part->element_level_ = src.element_level_;
+            part->group_size_ = src.group_size_;
+            auto begin = row(offset);
+            if (!prefix.empty()) {
+                for (int64_t q = offset; q <= offset + nqs[i]; ++q) {
+                    part->topk_per_nq_prefix_sum_.push_back(prefix[q] - begin);
+                }
+            }
+            offset += nqs[i];
+            auto end = row(offset);
+            if (src.composite_group_by_values_) {
+                const auto& keys = *src.composite_group_by_values_;
+                part->composite_group_by_values_.emplace(keys.begin() + begin,
+                                                         keys.begin() + end);
+            }
+            if (src.element_level_) {
+                part->element_indices_.assign(
+                    src.element_indices_.begin() + begin,
+                    src.element_indices_.begin() + end);
+            }
+            part->seg_offsets_.assign(src.seg_offsets_.begin() + begin,
+                                      src.seg_offsets_.begin() + end);
+            part->distances_.assign(src.distances_.begin() + begin,
+                                    src.distances_.begin() + end);
+            // Attribute the physical scan once, conserving bytes across slices.
+            auto share = [&](int64_t bytes) {
+                auto prefix = [&](int64_t nq) -> int64_t {
+                    return static_cast<__int128>(bytes) * nq / src.total_nq_;
+                };
+                return prefix(offset) - prefix(offset - nqs[i]);
+            };
+            part->search_storage_cost_.scanned_remote_bytes =
+                share(src.search_storage_cost_.scanned_remote_bytes);
+            part->search_storage_cost_.scanned_total_bytes =
+                share(src.search_storage_cost_.scanned_total_bytes);
+            parts.push_back(std::move(part));
+        }
+        AssertInfo(offset == src.total_nq_, "incomplete NQ slices");
+        for (int64_t i = 0; i < count; ++i) {
+            outputs[i] = parts[i].release();
+        }
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+uint64_t
+GetSearchResultFeatureBits(CSearchResult result) {
+    return result ? static_cast<const milvus::SearchResult*>(result)
+                        ->scan_feature_bits_
+                  : 0;
+}
+
 void
 GetSearchResultMetadata(CSearchResult c_search_result,
                         bool* has_group_by,
@@ -1609,6 +1675,7 @@ PrepareSearchResultsForExportImpl(
     int64_t num_slices,
     int64_t* slice_topKs,
     int64_t* all_search_count,
+    CSearchPreparePhase phase,
     const folly::CancellationToken& cancel_token) {
     SCOPE_CGO_CALL_METRIC();
 
@@ -1636,8 +1703,7 @@ PrepareSearchResultsForExportImpl(
         }
 
         milvus::OpContext op_ctx(cancel_token);
-        op_ctx.runtime_load_priority =
-            milvus::proto::common::LoadPriority::HIGH;
+        op_ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
         milvus::segcore::ReduceHelper helper(search_results,
                                              plan,
                                              placeholder_group,
@@ -1646,7 +1712,20 @@ PrepareSearchResultsForExportImpl(
                                              num_slices,
                                              &trace_ctx,
                                              &op_ctx);
-        helper.PreReduce();
+        switch (phase) {
+            case SearchPrepareAll:
+                helper.PreReduce();
+                break;
+            case SearchSelectRefineCandidates:
+                helper.SelectRefineCandidates();
+                break;
+            case SearchFinishRefineSegment:
+                helper.FinishRefineSegment();
+                break;
+            default:
+                ThrowInfo(milvus::ErrorCode::UnexpectedError,
+                          "invalid search prepare phase");
+        }
         if (all_search_count != nullptr) {
             *all_search_count = helper.GetAllSearchCount();
         }
@@ -1668,6 +1747,31 @@ PrepareSearchResultsForExport(CTraceContext c_trace,
                               int64_t* slice_topKs,
                               int64_t* all_search_count,
                               void* cancellation_source) {
+    return PrepareSearchResultsPhase(c_trace,
+                                     c_plan,
+                                     c_placeholder_group,
+                                     c_search_results,
+                                     num_segments,
+                                     slice_nqs,
+                                     num_slices,
+                                     slice_topKs,
+                                     all_search_count,
+                                     cancellation_source,
+                                     SearchPrepareAll);
+}
+
+CStatus
+PrepareSearchResultsPhase(CTraceContext c_trace,
+                          CSearchPlan c_plan,
+                          CPlaceholderGroup c_placeholder_group,
+                          CSearchResult* c_search_results,
+                          int64_t num_segments,
+                          int64_t* slice_nqs,
+                          int64_t num_slices,
+                          int64_t* slice_topKs,
+                          int64_t* all_search_count,
+                          void* cancellation_source,
+                          CSearchPreparePhase phase) {
     try {
         if (cancellation_source != nullptr) {
             auto source =
@@ -1681,6 +1785,7 @@ PrepareSearchResultsForExport(CTraceContext c_trace,
                                                      num_slices,
                                                      slice_topKs,
                                                      all_search_count,
+                                                     phase,
                                                      source->getToken());
         }
 
@@ -1693,6 +1798,7 @@ PrepareSearchResultsForExport(CTraceContext c_trace,
                                                  num_slices,
                                                  slice_topKs,
                                                  all_search_count,
+                                                 phase,
                                                  folly::CancellationToken());
     }
     CGO_CATCH_AND_RETURN_CSTATUS

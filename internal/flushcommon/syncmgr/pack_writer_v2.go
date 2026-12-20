@@ -18,10 +18,12 @@ package syncmgr
 
 import (
 	"context"
+	"fmt"
 	"math"
 
 	"github.com/apache/arrow/go/v17/arrow/array"
-	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/apache/arrow/go/v17/arrow/memory/mallocator"
+	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
@@ -43,6 +45,7 @@ import (
 
 type BulkPackWriterV2 struct {
 	*BulkPackWriter
+
 	bufferSize          int64
 	multiPartUploadSize int64
 
@@ -63,8 +66,7 @@ func (bw *BulkPackWriterV2) PreparedStats() *metacache.SegmentStats {
 // untouched, mutated only by SyncTask.Run (via the installed preparedStats)
 // after the DataCoord ack. The clone is stashed as preparedStats and its
 // Publish() returned to DataCoord, so the two are one object. Shared by V2 and
-// the embedding V3 writer; only the statsBlobSize source differs (V2 sums the
-// returned stats/bm25 arrays, V3 tracks bw.statsBlobSize). digested is false for
+// the embedding V3 writer, which also provides measured field sizes. digested is false for
 // an empty sync, where the publish returns the segment's prior cumulative value.
 func (bw *BulkPackWriterV2) finalizeStats(
 	pack *SyncPack,
@@ -72,6 +74,7 @@ func (bw *BulkPackWriterV2) finalizeStats(
 	inserts map[int64]*datapb.FieldBinlog,
 	deltas *datapb.FieldBinlog,
 	statsBlobSize int64,
+	fieldSizes *datapb.FieldLogicalSizes,
 ) (*datapb.Statistics, error) {
 	seg, ok := bw.metaCache.GetSegmentByID(pack.segmentID)
 	if !ok {
@@ -79,7 +82,7 @@ func (bw *BulkPackWriterV2) finalizeStats(
 	}
 	clone := seg.Statistics().Clone()
 	if digested {
-		clone.Digest(inserts, deltas, statsBlobSize, pack.batchRows, pack.tsFrom, pack.tsTo)
+		clone.DigestWithFieldSizes(inserts, deltas, statsBlobSize, pack.batchRows, pack.tsFrom, pack.tsTo, fieldSizes)
 	}
 	bw.preparedStats = clone
 	return clone.Publish(), nil
@@ -150,7 +153,7 @@ func (bw *BulkPackWriterV2) Write(ctx context.Context, pack *SyncPack) (
 		}
 	}
 
-	segmentStats, err = bw.finalizeStats(pack, digested, inserts, deltas, statsBlobSize)
+	segmentStats, err = bw.finalizeStats(pack, digested, inserts, deltas, statsBlobSize, nil)
 	return
 }
 
@@ -171,63 +174,114 @@ func (bw *BulkPackWriterV2) getBucketName() string {
 	return paramtable.Get().MinioCfg.BucketName.GetValue()
 }
 
-func (bw *BulkPackWriterV2) getPluginContext(collectionID int64) (*indexcgopb.StoragePluginContext, error) {
-	return hookutil.GetCollectionPluginContext(bw.schema.GetProperties(), collectionID)
+func (bw *BulkPackWriterV2) getPluginContext(pack *SyncPack) (*indexcgopb.StoragePluginContext, error) {
+	if pack.pluginContext != nil {
+		return pack.pluginContext, nil
+	}
+	return hookutil.GetCollectionPluginContext(bw.schema.GetProperties(), pack.collectionID)
 }
 
-func (bw *BulkPackWriterV2) getTsRange(rec storage.Record) (tsFrom, tsTo uint64) {
-	tsArray := rec.Column(common.TimeStampField).(*array.Int64)
-	rows := rec.Len()
-	tsFrom = math.MaxUint64
-	tsTo = 0
-	for i := 0; i < rows; i++ {
-		ts := typeutil.Timestamp(tsArray.Value(i))
-		if ts < tsFrom {
-			tsFrom = ts
-		}
-		if ts > tsTo {
-			tsTo = ts
+// One log may contain several routed batches. Feed them to the same writer
+// without concatenating columns, and report statistics for the entire log.
+type insertRecords []storage.Record
+
+func (records insertRecords) release() {
+	for _, record := range records {
+		record.Release()
+	}
+}
+
+func (records insertRecords) tsRange() (uint64, uint64) {
+	from, to := uint64(math.MaxUint64), uint64(0)
+	for _, rec := range records {
+		for _, ts := range rec.Column(common.TimeStampField).(*array.Int64).Int64Values() {
+			from = min(from, uint64(ts))
+			to = max(to, uint64(ts))
 		}
 	}
-	return tsFrom, tsTo
+	return from, to
+}
+
+func (records insertRecords) nullCounts(group storagecommon.ColumnGroup) map[int64]int64 {
+	counts := make(map[int64]int64, len(group.Fields))
+	for _, rec := range records {
+		for _, id := range group.Fields {
+			if col := rec.Column(id); col != nil {
+				counts[id] += int64(col.NullN())
+			}
+		}
+	}
+	return counts
+}
+
+func (records insertRecords) validElements(schema *schemapb.CollectionSchema) map[int64]int64 {
+	var counts map[int64]int64
+	var unknown map[int64]struct{}
+	for _, rec := range records {
+		counts, unknown = storage.CollectVectorArrayValidElements(schema, rec, counts, unknown)
+	}
+	return counts
 }
 
 func (bw *BulkPackWriterV2) writeInserts(ctx context.Context, pack *SyncPack) (map[int64]*datapb.FieldBinlog, string, error) {
-	if len(pack.insertData) == 0 {
+	if !pack.hasInserts() {
 		return make(map[int64]*datapb.FieldBinlog), "", nil
 	}
 
-	rec, err := bw.serializeBinlog(ctx, pack)
+	records, err := bw.serializeBinlog(ctx, pack)
 	if err != nil {
 		return nil, "", err
 	}
-	defer rec.Release()
+	defer records.release()
 
-	tsFrom, tsTo := bw.getTsRange(rec)
-	pluginContextPtr, err := bw.getPluginContext(pack.collectionID)
-	if err != nil {
-		return nil, "", err
+	tsFrom, tsTo := records.tsRange()
+	if pack.pluginContext == nil {
+		if ez := hookutil.GetEzByCollProperties(bw.schema.GetProperties(), pack.collectionID); ez != nil && !hookutil.IsClusterEncryptionEnabled() {
+			return nil, "", merr.WrapErrServiceUnavailable(fmt.Sprintf("cipher plugin is not enabled for ezID=%d, collectionID=%d", ez.EzID, ez.CollectionID))
+		}
 	}
 
-	// Allocate logIDs once, before the retry loop. writeInsertsIntoStorage builds the
-	// actual writer and performs the IO; retries must only repeat the IO, never draw
-	// fresh IDs from the task's fixed IDRange.
-	paths, err := bw.allocInsertLogPaths(pack)
-	if err != nil {
-		return nil, "", err
-	}
-
-	var logs map[int64]*datapb.FieldBinlog
-	var manifestPath string
+	var (
+		pluginContextPtr      *indexcgopb.StoragePluginContext
+		pluginContextResolved bool
+		paths                 []string
+		logs                  map[int64]*datapb.FieldBinlog
+		manifestPath          string
+	)
 
 	if err := retry.Do(ctx, func() error {
 		var err error
-		logs, manifestPath, err = bw.writeInsertsIntoStorage(ctx, pluginContextPtr, pack, rec, tsFrom, tsTo, paths)
+		if !pluginContextResolved {
+			pluginContextPtr, err = bw.getPluginContext(pack)
+			if err != nil {
+				mlog.Warn(ctx, "failed to get plugin context for insert write",
+					mlog.FieldCollectionID(pack.collectionID),
+					mlog.FieldSegmentID(pack.segmentID),
+					mlog.Err(err))
+				if !merr.IsRetryableErr(err) && !merr.IsCanceledOrTimeout(err) {
+					return retry.Unrecoverable(err)
+				}
+				return err
+			}
+			pluginContextResolved = true
+		}
+		// Allocate logIDs once after resolving encryption context. Retried
+		// storage writes reuse the same paths instead of consuming fresh IDs.
+		if paths == nil {
+			paths, err = bw.allocInsertLogPaths(pack)
+			if err != nil {
+				return retry.Unrecoverable(err)
+			}
+		}
+		logs, manifestPath, err = bw.writeInsertsIntoStorage(ctx, pluginContextPtr, pack, records, tsFrom, tsTo, paths)
 		if err != nil {
 			mlog.Warn(ctx, "failed to write inserts into storage",
 				mlog.FieldCollectionID(pack.collectionID),
 				mlog.FieldSegmentID(pack.segmentID),
 				mlog.Err(err))
+			if pack.pluginContext != nil && (errors.Is(err, merr.ErrSegcoreUnsupported) || errors.Is(err, merr.ErrServiceUnimplemented)) {
+				return retry.Unrecoverable(err)
+			}
 			return err
 		}
 		return nil
@@ -237,9 +291,9 @@ func (bw *BulkPackWriterV2) writeInserts(ctx context.Context, pack *SyncPack) (m
 	return logs, manifestPath, nil
 }
 
-// allocInsertLogPaths reserves exactly one logID per column group for the whole write. It
-// is deliberately called outside retry.Do: a retried storage write must reuse the same
-// paths instead of consuming a fresh logID on every attempt.
+// allocInsertLogPaths reserves exactly one logID per column group for the whole write.
+// Callers reserve paths once after resolving the encryption context and reuse them
+// across storage write retries instead of consuming a fresh logID on every attempt.
 func (bw *BulkPackWriterV2) allocInsertLogPaths(pack *SyncPack) ([]string, error) {
 	paths := make([]string, 0, len(bw.columnGroups))
 	for _, columnGroup := range bw.columnGroups {
@@ -256,7 +310,7 @@ func (bw *BulkPackWriterV2) allocInsertLogPaths(pack *SyncPack) ([]string, error
 func (bw *BulkPackWriterV2) writeInsertsIntoStorage(_ context.Context,
 	pluginContextPtr *indexcgopb.StoragePluginContext,
 	pack *SyncPack,
-	rec storage.Record,
+	records insertRecords,
 	tsFrom typeutil.Timestamp,
 	tsTo typeutil.Timestamp,
 	paths []string,
@@ -265,38 +319,22 @@ func (bw *BulkPackWriterV2) writeInsertsIntoStorage(_ context.Context,
 	columnGroups := bw.columnGroups
 	bucketName := bw.getBucketName()
 
-	var err error
-	doWrite := func(w storage.RecordWriter) error {
-		if err = w.Write(rec); err != nil {
-			if closeErr := w.Close(); closeErr != nil {
-				mlog.Error(context.TODO(), "failed to close writer after write failed", mlog.Err(closeErr))
-			}
-			return err
-		}
-		// close first the get stats & output
-		return w.Close()
-	}
-
-	var manifestPath string
-	getFieldNullCounts := func(columnGroup storagecommon.ColumnGroup) map[int64]int64 {
-		result := make(map[int64]int64, len(columnGroup.Fields))
-		for _, fieldID := range columnGroup.Fields {
-			if col := rec.Column(fieldID); col != nil {
-				result[fieldID] = int64(col.NullN())
-			}
-		}
-		return result
-	}
-
 	w, err := storage.NewPackedRecordWriter(bucketName, paths, bw.schema, bw.bufferSize, bw.multiPartUploadSize, columnGroups, bw.storageConfig, pluginContextPtr)
 	if err != nil {
 		return nil, "", err
 	}
-	if err = doWrite(w); err != nil {
+	for _, rec := range records {
+		if err = w.Write(rec); err != nil {
+			if closeErr := w.Close(); closeErr != nil {
+				mlog.Error(context.TODO(), "failed to close writer after write failed", mlog.Err(closeErr))
+			}
+			return nil, "", err
+		}
+	}
+	if err = w.Close(); err != nil {
 		return nil, "", err
 	}
-	// workaround to store row num
-	validElementCounts, _ := storage.CollectVectorArrayValidElements(bw.schema, rec, nil, nil)
+	validElementCounts := records.validElements(bw.schema)
 	for _, columnGroup := range columnGroups {
 		columnGroupID := columnGroup.GroupID
 		logs[columnGroupID] = &datapb.FieldBinlog{
@@ -310,7 +348,7 @@ func (bw *BulkPackWriterV2) writeInsertsIntoStorage(_ context.Context,
 					EntriesNum:      w.GetWrittenRowNum(),
 					TimestampFrom:   tsFrom,
 					TimestampTo:     tsTo,
-					FieldNullCounts: getFieldNullCounts(columnGroup),
+					FieldNullCounts: records.nullCounts(columnGroup),
 					FieldValidElementCounts: storage.ColumnGroupValidElementCounts(
 						columnGroup, validElementCounts),
 				},
@@ -318,10 +356,16 @@ func (bw *BulkPackWriterV2) writeInsertsIntoStorage(_ context.Context,
 		}
 	}
 
-	return logs, manifestPath, nil
+	return logs, "", nil
 }
 
-func (bw *BulkPackWriterV2) serializeBinlog(_ context.Context, pack *SyncPack) (storage.Record, error) {
+func (bw *BulkPackWriterV2) serializeBinlog(_ context.Context, pack *SyncPack) (insertRecords, error) {
+	if len(pack.insertRecords) > 0 {
+		for _, rec := range pack.insertRecords {
+			rec.Retain()
+		}
+		return pack.insertRecords, nil
+	}
 	if len(pack.insertData) == 0 {
 		return nil, nil
 	}
@@ -329,7 +373,7 @@ func (bw *BulkPackWriterV2) serializeBinlog(_ context.Context, pack *SyncPack) (
 	if err != nil {
 		return nil, err
 	}
-	builder := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+	builder := array.NewRecordBuilder(mallocator.NewMallocator(), arrowSchema)
 	defer builder.Release()
 
 	for _, chunk := range pack.insertData {
@@ -344,5 +388,5 @@ func (bw *BulkPackWriterV2) serializeBinlog(_ context.Context, pack *SyncPack) (
 	for c, field := range allFields {
 		field2Col[field.FieldID] = c
 	}
-	return storage.NewSimpleArrowRecord(rec, field2Col), nil
+	return insertRecords{storage.NewSimpleArrowRecord(rec, field2Col)}, nil
 }

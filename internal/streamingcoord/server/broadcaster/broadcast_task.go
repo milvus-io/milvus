@@ -129,7 +129,7 @@ type broadcastTask struct {
 
 // SetLogger sets the logger of the broadcast task.
 func (b *broadcastTask) SetLogger(logger *mlog.Logger) {
-	b.Binder.SetLogger(logger.With(mlog.FieldMessage(b.msg)))
+	b.Binder.SetLogger(logger)
 }
 
 // WithResourceKeyLockGuards sets the lock guards for the broadcast task.
@@ -344,7 +344,7 @@ func (b *broadcastTask) MarkIgnore() error {
 
 	// Parse the message as AlterReplicateConfig using the copied properties
 	msg := message.NewBroadcastMutableMessageBeforeAppend(b.task.Message.Payload, copiedProps)
-	alterMsg, err := message.AsMutableAlterReplicateConfigMessageV2(msg)
+	alterMsg, err := message.AsBroadcastAlterReplicateConfigMessageV2(msg)
 	if err != nil {
 		return merr.Wrap(err, "failed to parse message as AlterReplicateConfigMessage")
 	}
@@ -352,10 +352,9 @@ func (b *broadcastTask) MarkIgnore() error {
 	// Get current header and set ignore to true
 	header := alterMsg.Header()
 	header.Ignore = true
-	alterMsg.OverwriteHeader(header) // writes to copiedProps, not origProps
+	alterMsg.OverwriteHeader(header)
 
-	// Re-create the broadcast message from the copied (now modified) properties
-	updatedMsg := message.NewBroadcastMutableMessageBeforeAppend(b.task.Message.Payload, copiedProps)
+	updatedMsg := alterMsg.BroadcastMessage()
 
 	// Update the task's in-memory message
 	b.task.Message = updatedMsg.IntoMessageProto()
@@ -552,9 +551,8 @@ func (b *broadcastTask) FastAck(ctx context.Context, broadcastResult map[string]
 	b.mu.Lock()
 	b.ObserveBroadcastDone()
 
-	if b.header().AckSyncUp {
-		// Because the ack sync up is enabled, the ack operation want to be synced up at comsuming side of streaming node,
-		// so we can not make a fast ack operation here to speed up the ack operation.
+	if b.header().AckMode != message.BroadcastAckModeNone {
+		// SYNC_UP and BARRIER require a consuming-side ACK.
 		b.mu.Unlock()
 		return nil
 	}
@@ -661,7 +659,7 @@ func (b *broadcastTask) saveTaskIfDirty(ctx context.Context, logger *mlog.Logger
 	}
 	logger = logger.With(mlog.String("state", b.task.State.String()), mlog.Int("ackedVChannelCount", ackedCount(b.task)))
 	if err := resource.Resource().StreamingCatalog().SaveBroadcastTask(ctx, b.header().BroadcastID, b.task); err != nil {
-		logger.Warn(ctx, "save broadcast task failed", mlog.Err(err))
+		logger.Warn(ctx, "save broadcast task failed", mlog.FieldMessage(b.msg), mlog.Err(err))
 		if ctx.Err() == nil {
 			panic("critical error: the save broadcast task is failed before the context is done")
 		}
@@ -672,6 +670,6 @@ func (b *broadcastTask) saveTaskIfDirty(ctx context.Context, logger *mlog.Logger
 		b.schemaTasks.update(b)
 	}
 	b.ObserveStateChanged(b.task.State)
-	logger.Info(ctx, "save broadcast task done")
+	logger.Info(ctx, "save broadcast task done", mlog.FieldMessage(b.msg))
 	return nil
 }

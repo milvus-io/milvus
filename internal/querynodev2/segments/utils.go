@@ -1,19 +1,10 @@
 package segments
 
 import (
-	"bytes"
-	"context"
-	"encoding/binary"
-	"io"
-	"strconv"
-
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/metricsutil"
-	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -28,124 +19,6 @@ func GetPkField(schema *schemapb.CollectionSchema) *schemapb.FieldSchema {
 		}
 	}
 	return nil
-}
-
-// TODO: remove this function to proper file
-// GetPrimaryKeys would get primary keys by insert messages
-func GetPrimaryKeys(msg *msgstream.InsertMsg, schema *schemapb.CollectionSchema) ([]storage.PrimaryKey, error) {
-	if msg.IsRowBased() {
-		return getPKsFromRowBasedInsertMsg(msg, schema)
-	}
-	return getPKsFromColumnBasedInsertMsg(msg, schema)
-}
-
-func getPKsFromRowBasedInsertMsg(msg *msgstream.InsertMsg, schema *schemapb.CollectionSchema) ([]storage.PrimaryKey, error) {
-	offset := 0
-	for _, field := range schema.Fields {
-		if field.IsPrimaryKey {
-			break
-		}
-		switch field.DataType {
-		case schemapb.DataType_Bool:
-			offset++
-		case schemapb.DataType_Int8:
-			offset++
-		case schemapb.DataType_Int16:
-			offset += 2
-		case schemapb.DataType_Int32:
-			offset += 4
-		case schemapb.DataType_Timestamptz, schemapb.DataType_Int64:
-			offset += 8
-		case schemapb.DataType_Float:
-			offset += 4
-		case schemapb.DataType_Double:
-			offset += 8
-		case schemapb.DataType_FloatVector:
-			for _, t := range field.TypeParams {
-				if t.Key == common.DimKey {
-					dim, err := strconv.Atoi(t.Value)
-					if err != nil {
-						return nil, merr.WrapErrParameterInvalidMsg("strconv wrong on get dim, err = %s", err)
-					}
-					offset += dim * 4
-					break
-				}
-			}
-		case schemapb.DataType_BinaryVector:
-			for _, t := range field.TypeParams {
-				if t.Key == common.DimKey {
-					dim, err := strconv.Atoi(t.Value)
-					if err != nil {
-						return nil, merr.WrapErrParameterInvalidMsg("strconv wrong on get dim, err = %s", err)
-					}
-					offset += dim / 8
-					break
-				}
-			}
-		case schemapb.DataType_Float16Vector:
-			for _, t := range field.TypeParams {
-				if t.Key == common.DimKey {
-					dim, err := strconv.Atoi(t.Value)
-					if err != nil {
-						return nil, merr.WrapErrParameterInvalidMsg("strconv wrong on get dim, err = %s", err)
-					}
-					offset += dim * 2
-					break
-				}
-			}
-		case schemapb.DataType_BFloat16Vector:
-			for _, t := range field.TypeParams {
-				if t.Key == common.DimKey {
-					dim, err := strconv.Atoi(t.Value)
-					if err != nil {
-						return nil, merr.WrapErrParameterInvalidMsg("strconv wrong on get dim, err = %s", err)
-					}
-					offset += dim * 2
-					break
-				}
-			}
-		case schemapb.DataType_SparseFloatVector:
-			return nil, merr.WrapErrParameterInvalidMsg("SparseFloatVector not support in row based message")
-		}
-	}
-
-	mlog.Info(context.TODO(), strconv.FormatInt(int64(offset), 10))
-	blobReaders := make([]io.Reader, len(msg.RowData))
-	for i, blob := range msg.RowData {
-		blobReaders[i] = bytes.NewReader(blob.GetValue()[offset : offset+8])
-	}
-	pks := make([]storage.PrimaryKey, len(blobReaders))
-
-	for i, reader := range blobReaders {
-		var int64PkValue int64
-		err := binary.Read(reader, common.Endian, &int64PkValue)
-		if err != nil {
-			mlog.Warn(context.TODO(), "binary read blob value failed", mlog.Err(err))
-			return nil, err
-		}
-		pks[i] = storage.NewInt64PrimaryKey(int64PkValue)
-	}
-
-	return pks, nil
-}
-
-func getPKsFromColumnBasedInsertMsg(msg *msgstream.InsertMsg, schema *schemapb.CollectionSchema) ([]storage.PrimaryKey, error) {
-	primaryFieldSchema, err := typeutil.GetPrimaryFieldSchema(schema)
-	if err != nil {
-		return nil, err
-	}
-
-	primaryFieldData, err := typeutil.GetPrimaryFieldData(msg.GetFieldsData(), primaryFieldSchema)
-	if err != nil {
-		return nil, err
-	}
-
-	pks, err := storage.ParseFieldData2PrimaryKeys(primaryFieldData)
-	if err != nil {
-		return nil, err
-	}
-
-	return pks, nil
 }
 
 // mergeRequestCost merge the costs of request, the cost may come from different worker in same channel
@@ -167,16 +40,6 @@ func getSegmentMetricLabel(segment Segment) metricsutil.SegmentLabel {
 		DatabaseName:  segment.DatabaseName(),
 		ResourceGroup: segment.ResourceGroup(),
 	}
-}
-
-func FilterZeroValuesFromSlice(intVals []int64) []int64 {
-	var result []int64
-	for _, value := range intVals {
-		if value != 0 {
-			result = append(result, value)
-		}
-	}
-	return result
 }
 
 func GetSegmentRelatedDataSize(segment Segment) int64 {
@@ -269,10 +132,6 @@ func isDataMmapEnable(fieldSchema *schemapb.FieldSchema) bool {
 	return params.Params.QueryNodeCfg.MmapScalarField.GetAsBool()
 }
 
-func isGrowingMmapEnable() bool {
-	return params.Params.QueryNodeCfg.GrowingMmapEnabled.GetAsBool()
-}
-
 // getFieldWarmupPolicy returns the warmup policy for field data loading.
 // Priority: field TypeParams (propagated from collection-level by QueryCoord, including autoWarmupForNonPKIsolationCollection) > global config
 func getFieldWarmupPolicy(fieldSchema *schemapb.FieldSchema) string {
@@ -320,27 +179,6 @@ func isExternalCollectionLazyLoad(schema *schemapb.CollectionSchema) bool {
 		}
 	}
 	return true
-}
-
-// GetVirtualPK generates a virtual primary key from segmentID and offset.
-// Delegates to typeutil, the single source of truth for the virtual PK layout.
-func GetVirtualPK(segmentID int64, offset int64) int64 {
-	return typeutil.GetVirtualPK(segmentID, offset)
-}
-
-// ExtractSegmentIDFromVirtualPK extracts the segmentID from a virtual PK.
-func ExtractSegmentIDFromVirtualPK(virtualPK int64) int64 {
-	return typeutil.ExtractSegmentIDFromVirtualPK(virtualPK)
-}
-
-// ExtractOffsetFromVirtualPK extracts the offset from a virtual PK.
-func ExtractOffsetFromVirtualPK(virtualPK int64) int64 {
-	return typeutil.ExtractOffsetFromVirtualPK(virtualPK)
-}
-
-// IsVirtualPKFromSegment checks if a virtual PK belongs to the given segment.
-func IsVirtualPKFromSegment(virtualPK int64, segmentID int64) bool {
-	return typeutil.IsVirtualPKFromSegment(virtualPK, segmentID)
 }
 
 // IsExternalField checks if a field is an external field (data stored externally).

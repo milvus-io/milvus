@@ -41,7 +41,7 @@ import (
 // plan that was committed despite the client observing an error.
 var errExternalRefreshTaskPlanNotPublishable = errors.New("external refresh task plan is not publishable")
 
-// externalCollectionRefreshMeta manages both Job and Task metadata for external collection refresh.
+// ExternalCollectionRefreshMeta manages both Job and Task metadata for external collection refresh.
 // Job represents user-initiated refresh operations (API level), while Task represents
 // execution units dispatched to workers (scheduler level).
 //
@@ -52,7 +52,7 @@ var errExternalRefreshTaskPlanNotPublishable = errors.New("external refresh task
 // - jobTasks: jobID -> {taskID -> Task} (for job-task association)
 type ExternalCollectionRefreshMeta struct {
 	ctx         context.Context
-	catalog     metastore.DataCoordCatalog
+	catalog     metastore.GenericCatalog
 	resultStore *externalCollectionRefreshResultStore
 
 	// Job lock (by collectionID)
@@ -85,7 +85,7 @@ func WithExternalCollectionRefreshResultStore(
 
 func NewExternalCollectionRefreshMeta(
 	ctx context.Context,
-	catalog metastore.DataCoordCatalog,
+	catalog metastore.GenericCatalog,
 	options ...externalCollectionRefreshMetaOption,
 ) (*ExternalCollectionRefreshMeta, error) {
 	m := &ExternalCollectionRefreshMeta{
@@ -111,7 +111,7 @@ func (m *ExternalCollectionRefreshMeta) reloadFromKV() error {
 	record := timerecord.NewTimeRecorder("externalCollectionRefreshMeta-reloadFromKV")
 
 	// Load jobs
-	jobs, err := m.catalog.ListExternalCollectionRefreshJobs(m.ctx)
+	jobs, err := metastore.ListValues[*datapb.ExternalCollectionRefreshJob](m.ctx, m.catalog, metastore.RefreshJobType, nil)
 	if err != nil {
 		mlog.Error(m.ctx, "failed to load external collection refresh jobs", mlog.Err(err))
 		return err
@@ -122,7 +122,7 @@ func (m *ExternalCollectionRefreshMeta) reloadFromKV() error {
 	}
 
 	// Load tasks
-	tasks, err := m.catalog.ListExternalCollectionRefreshTasks(m.ctx)
+	tasks, err := metastore.ListValues[*datapb.ExternalCollectionRefreshTask](m.ctx, m.catalog, metastore.RefreshTaskType, nil)
 	if err != nil {
 		mlog.Error(m.ctx, "failed to load external collection refresh tasks", mlog.Err(err))
 		return err
@@ -192,7 +192,7 @@ func (m *ExternalCollectionRefreshMeta) AddJob(job *datapb.ExternalCollectionRef
 		mlog.Int64("collectionID", job.GetCollectionId()),
 		mlog.String("collectionName", job.GetCollectionName()))
 
-	if err := m.catalog.SaveExternalCollectionRefreshJob(m.ctx, job); err != nil {
+	if err := m.catalog.Update(m.ctx, metastore.SaveRefreshJob(job)); err != nil {
 		mlog.Warn(m.ctx, "save refresh job failed",
 			mlog.Int64("jobID", job.GetJobId()),
 			mlog.Err(err))
@@ -332,7 +332,7 @@ func (m *ExternalCollectionRefreshMeta) mutateJob(
 		return false, nil
 	}
 
-	if err := m.catalog.SaveExternalCollectionRefreshJob(m.ctx, cloneJob); err != nil {
+	if err := m.catalog.Update(m.ctx, metastore.SaveRefreshJob(cloneJob)); err != nil {
 		mlog.Warn(m.ctx,
 			opName+" failed",
 			mlog.Int64("jobID", jobID),
@@ -368,6 +368,9 @@ func (m *ExternalCollectionRefreshMeta) UpdateJobState(jobID int64, state indexp
 			return true, nil
 		}
 
+		if state == indexpb.JobState_JobStateFailed && job.GetSegmentsApplied() && job.GetIndexWaitStartedTime() == 0 {
+			return true, nil
+		}
 		job.State = state
 		job.FailReason = failReason
 		if state == indexpb.JobState_JobStateFinished || state == indexpb.JobState_JobStateFailed {
@@ -397,6 +400,19 @@ func (m *ExternalCollectionRefreshMeta) UpdateJobStateWithPreApply(
 	preApply func(*datapb.ExternalCollectionRefreshJob) error,
 ) (bool, error) {
 	return m.updateJobStateWithPreApply(jobID, state, failReason, preApply, jobStateWriteOpts{})
+}
+
+// BeginPublication commits results once and keeps the job active until serving
+// views catch up. The marker follows the segment write; replay after a crash
+// between those writes is protected by segment manifest versions.
+func (m *ExternalCollectionRefreshMeta) BeginPublication(jobID int64, preApply func(*datapb.ExternalCollectionRefreshJob) error) (bool, error) {
+	return m.updateJobStateWithPreApply(jobID, indexpb.JobState_JobStateInProgress, "", preApply, jobStateWriteOpts{
+		skip: func(job *datapb.ExternalCollectionRefreshJob) bool { return job.GetSegmentsApplied() },
+		mutate: func(job *datapb.ExternalCollectionRefreshJob) {
+			job.SegmentsApplied = true
+			job.Progress = indexWaitProgressFloor
+		},
+	})
 }
 
 // BeginIndexWait applies the job's segment results and marks it as waiting for
@@ -505,7 +521,7 @@ func (m *ExternalCollectionRefreshMeta) updateJobStateWithPreApply(
 			cloneJob.State = indexpb.JobState_JobStateFailed
 			cloneJob.FailReason = err.Error()
 			cloneJob.EndTime = time.Now().UnixMilli()
-			if saveErr := m.catalog.SaveExternalCollectionRefreshJob(m.ctx, cloneJob); saveErr != nil {
+			if saveErr := m.catalog.Update(m.ctx, metastore.SaveRefreshJob(cloneJob)); saveErr != nil {
 				mlog.Warn(m.ctx, "update job state after pre-apply failed",
 					mlog.Int64("jobID", jobID),
 					mlog.Err(saveErr))
@@ -533,7 +549,7 @@ func (m *ExternalCollectionRefreshMeta) updateJobStateWithPreApply(
 		}
 	}
 
-	if err := m.catalog.SaveExternalCollectionRefreshJob(m.ctx, cloneJob); err != nil {
+	if err := m.catalog.Update(m.ctx, metastore.SaveRefreshJob(cloneJob)); err != nil {
 		mlog.Warn(m.ctx, "update job state with pre-apply failed",
 			mlog.Int64("jobID", jobID),
 			mlog.Err(err))
@@ -559,6 +575,9 @@ func (m *ExternalCollectionRefreshMeta) UpdateJobProgress(jobID int64, progress 
 		if job.GetState() == indexpb.JobState_JobStateFinished ||
 			job.GetState() == indexpb.JobState_JobStateFailed {
 			return true, nil
+		}
+		if job.GetSegmentsApplied() {
+			progress = min(progress, int64(99))
 		}
 		// Nothing to persist when the value already matches. Callers compare
 		// against their own snapshot, which can be a tick stale; this is the
@@ -628,7 +647,7 @@ func (m *ExternalCollectionRefreshMeta) AddTasksToJob(jobID int64, tasks []*data
 	cloneJob := proto.Clone(job).(*datapb.ExternalCollectionRefreshJob)
 	actions := make([]metastore.UpdateAction, 0, len(tasks)+1)
 	for _, task := range tasks {
-		actions = append(actions, metastore.AddRefreshTask(task))
+		actions = append(actions, metastore.SaveRefreshTask(task))
 		cloneJob.TaskIds = append(cloneJob.TaskIds, task.GetTaskId())
 	}
 	actions = append(actions, metastore.SaveRefreshJob(cloneJob))
@@ -730,7 +749,7 @@ func (m *ExternalCollectionRefreshMeta) AddTask(task *datapb.ExternalCollectionR
 		mlog.Int64("jobID", task.GetJobId()),
 		mlog.Int64("collectionID", task.GetCollectionId()))
 
-	if err := m.catalog.SaveExternalCollectionRefreshTask(m.ctx, task); err != nil {
+	if err := m.catalog.Update(m.ctx, metastore.SaveRefreshTask(task)); err != nil {
 		mlog.Warn(m.ctx, "save refresh task failed",
 			mlog.Int64("taskID", task.GetTaskId()),
 			mlog.Err(err))
@@ -922,7 +941,7 @@ func (m *ExternalCollectionRefreshMeta) mutateTask(
 		return false, nil, nil
 	}
 
-	if err := m.catalog.SaveExternalCollectionRefreshTask(m.ctx, cloneTask); err != nil {
+	if err := m.catalog.Update(m.ctx, metastore.SaveRefreshTask(cloneTask)); err != nil {
 		mlog.Warn(m.ctx,
 			opName+" failed",
 			mlog.FieldJobID(cloneTask.GetJobId()),
@@ -1110,9 +1129,25 @@ func (m *ExternalCollectionRefreshMeta) ClearTaskResultsByJobID(jobID int64) err
 
 // UpdateTaskVersion updates task version and nodeID
 func (m *ExternalCollectionRefreshMeta) UpdateTaskVersion(taskID, nodeID int64) error {
+	return m.UpdateTaskDispatchMeta(taskID, nodeID, nil)
+}
+
+// UpdateTaskDispatchMeta atomically advances task version, assigns nodeID, and
+// persists the dispatched baseline segment manifest paths used for exact-base
+// CAS when applying same-ID refresh patches.
+func (m *ExternalCollectionRefreshMeta) UpdateTaskDispatchMeta(taskID, nodeID int64, baseManifests map[int64]string) error {
 	applied, cloned, err := m.mutateTask(taskID, "update task version", func(task *datapb.ExternalCollectionRefreshTask) (bool, error) {
 		task.Version++
 		task.NodeId = nodeID
+		if len(baseManifests) > 0 {
+			copied := make(map[int64]string, len(baseManifests))
+			for segID, manifestPath := range baseManifests {
+				copied[segID] = manifestPath
+			}
+			task.OwnedSegmentBaseManifests = copied
+		} else {
+			task.OwnedSegmentBaseManifests = nil
+		}
 		return false, nil
 	})
 	if applied {

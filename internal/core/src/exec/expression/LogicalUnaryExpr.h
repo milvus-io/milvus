@@ -36,6 +36,14 @@ class PhyLogicalUnaryExpr : public Expr {
         const std::string& name,
         milvus::OpContext* op_ctx)
         : Expr(DataType::BOOL, std::move(input), name, op_ctx), expr_(expr) {
+        SetFilterNegated(false);
+    }
+
+    void
+    SetFilterNegated(bool negated) override {
+        const bool is_not = expr_->op_type_ ==
+                            milvus::expr::LogicalUnaryExpr::OpType::LogicalNot;
+        Expr::SetFilterNegated(is_not ? !negated : negated);
     }
 
     void
@@ -46,6 +54,14 @@ class PhyLogicalUnaryExpr : public Expr {
         if (!has_offset_input_) {
             inputs_[0]->MoveCursor();
         }
+    }
+
+    bool
+    CanUseOffsetsForSequentialBatch() override {
+        return std::all_of(
+            inputs_.begin(), inputs_.end(), [](const auto& input) {
+                return input->CanUseOffsetsForSequentialBatch();
+            });
     }
 
     bool

@@ -11,15 +11,19 @@
 
 #include "SegmentInterface.h"
 
+#include <folly/CancellationToken.h>
 #include <folly/ExceptionWrapper.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <ratio>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include "ChunkedSegmentSealedImpl.h"
 #include "NamedType/named_type_impl.hpp"
@@ -40,6 +44,7 @@
 #include "futures/Future.h"
 #include "segcore/json_stats/JsonKeyStats.h"
 #include "monitor/Monitor.h"
+#include "monitor/QueryMetrics.h"
 #include "pb/schema.pb.h"
 #include "plan/PlanNode.h"
 #include "plan/PlanNodeIdGenerator.h"
@@ -48,8 +53,60 @@
 #include "query/PlanImpl.h"
 #include "query/PlanNode.h"
 #include "segcore/ConcurrentVector.h"
+#include "segcore/OutputFields.h"
+#include "storage/Util.h"
 
 namespace milvus::segcore {
+
+namespace {
+
+void
+FillEmptyRetrieveFields(const Schema& schema,
+                        const std::vector<FieldId>& field_ids,
+                        proto::segcore::RetrieveResults& results,
+                        int64_t segment_id,
+                        milvus::OpContext* op_ctx,
+                        bool ignore_non_pk = false,
+                        bool fill_ids = false) {
+    auto fields_data = results.mutable_fields_data();
+    auto ids = results.mutable_ids();
+    auto pk_field_id = schema.get_primary_field_id();
+    for (auto field_id : field_ids) {
+        const bool is_system = SystemProperty::Instance().IsSystem(field_id);
+        const bool is_pk =
+            pk_field_id.has_value() && pk_field_id.value() == field_id;
+        if (!is_system && ignore_non_pk && !is_pk) {
+            continue;
+        }
+        CheckCancellation(
+            op_ctx, segment_id, field_id.get(), "FillTargetEntry");
+        if (is_system) {
+            auto col = std::make_unique<DataArray>();
+            col->set_field_id(field_id.get());
+            col->set_type(proto::schema::DataType::Int64);
+            col->mutable_scalars()->mutable_long_data();
+            fields_data->AddAllocated(col.release());
+            continue;
+        }
+
+        const auto& field_meta = schema[field_id];
+        if (fill_ids && is_pk) {
+            if (field_meta.get_data_type() == DataType::INT64) {
+                ids->mutable_int_id();
+            } else {
+                ids->mutable_str_id();
+            }
+        }
+        if (!ignore_non_pk) {
+            auto col = field_meta.is_vector()
+                           ? CreateEmptyVectorDataArray(0, field_meta)
+                           : CreateEmptyScalarDataArray(0, field_meta);
+            fields_data->AddAllocated(col.release());
+        }
+    }
+}
+
+}  // namespace
 
 std::shared_ptr<milvus::exec::SimpleGeometryCache>
 SegmentInternalInterface::GetGeometryCache(FieldId field_id) const {
@@ -61,6 +118,8 @@ void
 SegmentInternalInterface::FillPrimaryKeys(const query::Plan* plan,
                                           SearchResult& results,
                                           milvus::OpContext* op_ctx) const {
+    milvus::monitor::QueryStageTimer timer(
+        milvus::monitor::QueryStage::FillPrimaryKeys);
     std::shared_lock lck(mutex_);
     AssertInfo(plan, "empty plan");
     auto size = results.distances_.size();
@@ -105,50 +164,52 @@ void
 SegmentInternalInterface::FillTargetEntry(const query::Plan* plan,
                                           SearchResult& results,
                                           milvus::OpContext* op_ctx) const {
-    std::shared_lock lck(mutex_);
     AssertInfo(plan, "empty plan");
     auto size = results.distances_.size();
     AssertInfo(results.seg_offsets_.size() == size,
                "Size of result distances is not equal to size of ids");
 
-    std::unique_ptr<DataArray> field_data;
-    // See FillPrimaryKeys: per-call OpContext so storage_usage stays scoped
-    // to this segment's fills.
-    milvus::OpContext local_ctx;
-    local_ctx.runtime_load_priority = milvus::proto::common::LoadPriority::HIGH;
-    if (op_ctx != nullptr) {
-        local_ctx.cancellation_token = op_ctx->cancellation_token;
-        local_ctx.runtime_load_priority =
-            op_ctx->runtime_load_priority.value_or(
-                milvus::proto::common::LoadPriority::HIGH);
-    }
-    // fill other entries except primary key by result_offset
-    for (auto field_id : plan->target_entries_) {
-        segcore::CheckCancellation(
-            op_ctx, get_segment_id(), field_id.get(), "FillTargetEntry");
+    auto fetch_one = [this, plan, &results, size](
+                         FieldId field_id, milvus::OpContext* field_ctx) {
         auto& field_meta = plan->schema_->operator[](field_id);
-        if (plan->schema_->get_dynamic_field_id().has_value() &&
-            plan->schema_->get_dynamic_field_id().value() == field_id &&
-            !plan->target_dynamic_fields_.empty()) {
-            auto& target_dynamic_fields = plan->target_dynamic_fields_;
-            field_data = bulk_subscript(&local_ctx,
-                                        field_id,
-                                        results.seg_offsets_.data(),
-                                        size,
-                                        target_dynamic_fields);
-        } else if (!is_field_exist(field_id)) {
-            field_data = bulk_subscript_not_exist_field(
-                field_meta, results.seg_offsets_.data(), size);
-        } else {
-            field_data = bulk_subscript(
-                &local_ctx, field_id, results.seg_offsets_.data(), size);
-        }
-        results.output_fields_data_[field_id] = std::move(field_data);
+        auto dynamic_field_id = plan->schema_->get_dynamic_field_id();
+        const auto* dynamic_fields =
+            dynamic_field_id.has_value() &&
+                    dynamic_field_id.value() == field_id &&
+                    !plan->target_dynamic_fields_.empty()
+                ? &plan->target_dynamic_fields_
+                : nullptr;
+        return BulkSubscriptWithSnapshot(this,
+                                         results.read_snapshot_,
+                                         field_ctx,
+                                         field_id,
+                                         field_meta,
+                                         results.seg_offsets_.data(),
+                                         size,
+                                         dynamic_fields);
+    };
+    auto fetched_fields = FetchOutputFields(
+        plan->target_entries_, get_segment_id(), op_ctx, fetch_one);
+    for (auto& fetched : fetched_fields) {
+        results.output_fields_data_[fetched.field_id] =
+            std::move(fetched.field_data);
+        results.search_storage_cost_.scanned_remote_bytes +=
+            fetched.scanned_remote_bytes;
+        results.search_storage_cost_.scanned_total_bytes +=
+            fetched.scanned_total_bytes;
     }
-    results.search_storage_cost_.scanned_remote_bytes +=
-        local_ctx.storage_usage.scanned_cold_bytes.load();
-    results.search_storage_cost_.scanned_total_bytes +=
-        local_ctx.storage_usage.scanned_total_bytes.load();
+}
+
+bool
+SegmentInternalInterface::FieldAccessible(
+    FieldId field_id, const SegmentReadSnapshotPtr& snapshot) const {
+    if (auto* sealed = dynamic_cast<const ChunkedSegmentSealedImpl*>(this)) {
+        auto state = sealed->ToPublishedState(snapshot);
+        AssertInfo(state != nullptr,
+                   "sealed field check requires a read snapshot");
+        return sealed->FieldAccessibleFromState(*state, field_id);
+    }
+    return HasFieldData(field_id) || HasIndex(field_id);
 }
 
 std::unique_ptr<SearchResult>
@@ -162,11 +223,46 @@ SegmentInternalInterface::Search(
     int64_t entity_ttl_physical_time_us,
     bool filter_only,
     bool enable_expr_cache,
-    milvus::tracer::SpanPtr trace_span) const {
+    milvus::tracer::SpanPtr trace_span,
+    const tracer::TraceContext* trace_ctx) const {
+    return SearchWithSnapshot(CaptureReadSnapshot(),
+                              plan,
+                              placeholder_group,
+                              timestamp,
+                              cancel_token,
+                              consistency_level,
+                              collection_ttl,
+                              entity_ttl_physical_time_us,
+                              filter_only,
+                              enable_expr_cache,
+                              std::move(trace_span),
+                              trace_ctx);
+}
+
+std::unique_ptr<SearchResult>
+SegmentInternalInterface::SearchWithSnapshot(
+    const SegmentReadSnapshotPtr& snapshot,
+    const query::Plan* plan,
+    const query::PlaceholderGroup* placeholder_group,
+    Timestamp timestamp,
+    const folly::CancellationToken& cancel_token,
+    int32_t consistency_level,
+    Timestamp collection_ttl,
+    int64_t entity_ttl_physical_time_us,
+    bool filter_only,
+    bool enable_expr_cache,
+    milvus::tracer::SpanPtr trace_span,
+    const tracer::TraceContext* trace_ctx) const {
     std::shared_lock lck(mutex_);
     milvus::tracer::AddEvent("obtained_segment_lock_mutex");
 
-    check_search(plan);
+    if (auto* sealed = dynamic_cast<const ChunkedSegmentSealedImpl*>(this)) {
+        auto state = sealed->ToPublishedState(snapshot);
+        AssertInfo(state != nullptr, "sealed search requires a read snapshot");
+        sealed->CheckSearchFromState(*state, plan);
+    } else {
+        check_search(plan);
+    }
     query::ExecPlanNodeVisitor visitor(*this,
                                        timestamp,
                                        placeholder_group,
@@ -174,7 +270,9 @@ SegmentInternalInterface::Search(
                                        consistency_level,
                                        collection_ttl,
                                        entity_ttl_physical_time_us,
-                                       std::move(trace_span));
+                                       std::move(trace_span),
+                                       trace_ctx);
+    visitor.SetReadSnapshot(snapshot);
     visitor.SetReadSchema(plan->schema_);
     visitor.SetFilterOnly(filter_only);
     visitor.SetEnableExprCache(enable_expr_cache);
@@ -227,6 +325,32 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
                                    int32_t consistency_level,
                                    Timestamp collection_ttl,
                                    int64_t entity_ttl_physical_time_us) const {
+    return RetrieveWithSnapshot(CaptureReadSnapshot(),
+                                trace_ctx,
+                                plan,
+                                timestamp,
+                                limit_size,
+                                ignore_non_pk,
+                                cancel_token,
+                                consistency_level,
+                                collection_ttl,
+                                entity_ttl_physical_time_us);
+}
+
+std::unique_ptr<proto::segcore::RetrieveResults>
+SegmentInternalInterface::RetrieveWithSnapshot(
+    const SegmentReadSnapshotPtr& snapshot,
+    tracer::TraceContext* trace_ctx,
+    const query::RetrievePlan* plan,
+    Timestamp timestamp,
+    int64_t limit_size,
+    bool ignore_non_pk,
+    const folly::CancellationToken& cancel_token,
+    int32_t consistency_level,
+    Timestamp collection_ttl,
+    int64_t entity_ttl_physical_time_us) const {
+    AssertInfo(snapshot || type() == SegmentType::Growing,
+               "sealed retrieval requires a read snapshot");
     std::shared_lock lck(mutex_);
     tracer::AutoSpan span("Retrieve", tracer::GetRootSpan(), true);
     const bool candidates = plan->mode_ == query::RetrieveMode::Candidates;
@@ -234,16 +358,17 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
                "invalid retrieve mode");
     if (candidates) {
         AssertInfo(limit_size > 0, "candidate byte budget must be positive");
-        AssertInfo(plan->max_candidate_rows_ >= 0,
-                   "candidate row cap must be non-negative");
         AssertInfo(plan->plan_node_ && plan->plan_node_->plannodes_,
                    "candidate retrieval requires a plan node");
         if (plan->plan_node_->has_order_by_ ||
             plan->plan_node_->query_iterator_cursor_.has_value() ||
-            dynamic_cast<const plan::MvccNode*>(
-                plan->plan_node_->plannodes_.get()) == nullptr) {
+            (dynamic_cast<const plan::MvccNode*>(
+                 plan->plan_node_->plannodes_.get()) == nullptr &&
+             dynamic_cast<const plan::ElementFilterBitsNode*>(
+                 plan->plan_node_->plannodes_.get()) == nullptr)) {
             ThrowInfo(NotImplemented,
-                      "candidate retrieval supports only plain document Query");
+                      "candidate retrieval supports only plain or "
+                      "element-filter Query");
         }
     }
     auto results = std::make_unique<proto::segcore::RetrieveResults>();
@@ -253,10 +378,10 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
                                        consistency_level,
                                        collection_ttl,
                                        entity_ttl_physical_time_us);
+    visitor.SetReadSnapshot(snapshot);
     visitor.SetReadSchema(plan->schema_);
     if (candidates) {
-        visitor.SetRetrieveCandidateBudget(limit_size,
-                                           plan->max_candidate_rows_);
+        visitor.SetRetrieveCandidateBudget(limit_size);
     }
     auto retrieve_results = visitor.get_retrieve_result(*plan->plan_node_);
 
@@ -269,9 +394,18 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
 
     auto result_rows = GetResultRowCount(retrieve_results);
     int64_t output_data_size = 0;
+    bool check_decoded_size = false;
     if (!candidates && result_rows > 0) {
+        const auto* sealed =
+            dynamic_cast<const ChunkedSegmentSealedImpl*>(this);
         for (auto field_id : plan->field_ids_) {
-            output_data_size += get_field_avg_size(field_id) * result_rows;
+            if (sealed) {
+                const auto estimate = sealed->EstimateFieldSize(field_id);
+                output_data_size += estimate.avg_bytes * result_rows;
+                check_decoded_size |= estimate.requires_decoded_check;
+            } else {
+                output_data_size += get_field_avg_size(field_id) * result_rows;
+            }
         }
     }
     if (output_data_size > limit_size) {
@@ -284,20 +418,6 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
     results->mutable_offset()->Add(retrieve_results.result_offsets_.begin(),
                                    retrieve_results.result_offsets_.end());
 
-    if (candidates) {
-        // Grep only needs segment-local offsets; defer all field reads.
-        milvus::futures::throwIfCancelled(cancel_token);
-        if (results->ByteSizeLong() > static_cast<uint64_t>(limit_size)) {
-            ThrowInfo(InvalidParameter,
-                      "grep candidate result exceeds the retrieve byte budget "
-                      "(limit={} bytes); add a more selective filter or "
-                      "configure function.grep.maxScanRows "
-                      "(a row cap may produce incomplete results)",
-                      limit_size);
-        }
-        return results;
-    }
-
     // Element-level query support: serialize element_level flag and element_indices
     if (retrieve_results.element_level_) {
         results->set_element_level(true);
@@ -309,6 +429,18 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
         }
     }
 
+    if (candidates) {
+        // Carry offsets and optional element lists; defer all field reads.
+        milvus::futures::throwIfCancelled(cancel_token);
+        if (results->ByteSizeLong() > static_cast<uint64_t>(limit_size)) {
+            ThrowInfo(InvalidParameter,
+                      "grep candidate result exceeds the retrieve byte budget "
+                      "(limit={} bytes); add a more selective filter",
+                      limit_size);
+        }
+        return results;
+    }
+
     std::chrono::high_resolution_clock::time_point get_target_entry_start =
         std::chrono::high_resolution_clock::now();
     // Carry the upstream cancel_token down into FillTargetEntry so the
@@ -317,15 +449,18 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
     fte_op_ctx.runtime_load_priority =
         milvus::proto::common::LoadPriority::HIGH;
     fte_op_ctx.cancellation_token = cancel_token;
+    // Size estimation is complete. Field reads use their own protection.
+    lck.unlock();
     if (retrieve_results.field_data_.empty()) {
-        FillTargetEntry(trace_ctx,
-                        plan,
-                        results,
-                        retrieve_results.result_offsets_.data(),
-                        retrieve_results.result_offsets_.size(),
-                        ignore_non_pk,
-                        true,
-                        &fte_op_ctx);
+        FillTargetEntryWithSnapshot(snapshot,
+                                    trace_ctx,
+                                    plan,
+                                    results,
+                                    retrieve_results.result_offsets_.data(),
+                                    retrieve_results.result_offsets_.size(),
+                                    ignore_non_pk,
+                                    true,
+                                    &fte_op_ctx);
     } else if (!plan->plan_node_->pipeline_field_ids_.empty()) {
         // Non-aggregation ORDER BY (single-project or two-project mode):
         // Pipeline output contains [pk, sort_cols, ..., hidden columns].
@@ -336,7 +471,7 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
         //
         // Aggregation + ORDER BY does NOT set pipeline_field_ids_ and produces
         // final columns directly, falling through to FillTargetEntryDirectly.
-        FillOrderByResult(plan, results, retrieve_results);
+        FillOrderByResult(plan, results, retrieve_results, &fte_op_ctx);
     } else {
         FillTargetEntryDirectly(trace_ctx, results, retrieve_results);
     }
@@ -349,6 +484,19 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
         get_entry_cost / 1000);
 
     milvus::futures::throwIfCancelled(cancel_token);
+    // Physical widths and group averages do not bound the serialized output.
+    if (check_decoded_size && !plan->plan_node_->has_percentile_ &&
+        results->ByteSizeLong() > static_cast<uint64_t>(limit_size)) {
+        ThrowInfo(RetrieveError,
+                  "query results exceed the limit size {}",
+                  limit_size);
+    }
+    if (plan->plan_node_->has_percentile_ && limit_size > 0 &&
+        results->ByteSizeLong() > limit_size) {
+        ThrowInfo(RetrieveError,
+                  "query aggregate results exceed the limit size {}",
+                  limit_size);
+    }
     return results;
 }
 
@@ -369,7 +517,8 @@ void
 SegmentInternalInterface::FillOrderByResult(
     const query::RetrievePlan* plan,
     const std::unique_ptr<proto::segcore::RetrieveResults>& results,
-    RetrieveResult& retrieveResult) const {
+    RetrieveResult& retrieveResult,
+    milvus::OpContext* op_ctx) const {
     auto fields_data = results->mutable_fields_data();
     auto& deferred = plan->plan_node_->deferred_field_ids_;
 
@@ -446,76 +595,81 @@ SegmentInternalInterface::FillOrderByResult(
         }
     }
 
-    milvus::OpContext op_ctx;
-    op_ctx.runtime_load_priority = milvus::proto::common::LoadPriority::HIGH;
-
-    // Two-project mode: bulk-fetch deferred fields using segment offsets.
-    if (!deferred.empty()) {
-        auto dynamic_field_id = plan->schema_->get_dynamic_field_id();
-        for (auto& field_id : deferred) {
-            std::unique_ptr<DataArray> col;
-            if (dynamic_field_id.has_value() &&
-                dynamic_field_id.value() == field_id &&
-                !plan->target_dynamic_fields_.empty()) {
-                // Dynamic subfield projection.
-                col = bulk_subscript(&op_ctx,
-                                     field_id,
-                                     offset_data.data(),
-                                     topk_count,
-                                     plan->target_dynamic_fields_);
-            } else if (!is_field_exist(field_id)) {
-                // Field absent in this segment (schema evolution).
-                auto& field_meta = plan->schema_->operator[](field_id);
-                col = bulk_subscript_not_exist_field(
-                    field_meta, offset_data.data(), topk_count);
-            } else {
-                col = bulk_subscript(
-                    &op_ctx, field_id, offset_data.data(), topk_count);
-            }
-            auto& field_meta = plan->schema_->operator[](field_id);
-            if (field_meta.get_data_type() == DataType::ARRAY) {
-                col->mutable_scalars()->mutable_array_data()->set_element_type(
-                    proto::schema::DataType(field_meta.get_element_type()));
-            }
-            fields_data->AddAllocated(col.release());
+    std::vector<FieldId> fields_to_fetch(deferred.begin(), deferred.end());
+    for (auto field_id : plan->field_ids_) {
+        if (SystemProperty::Instance().IsSystem(field_id)) {
+            fields_to_fetch.push_back(field_id);
         }
     }
 
-    // Populate system fields (e.g., TimestampField for QN-side pk+ts dedup)
-    // using the system-field-aware bulk_subscript overload, which avoids the
-    // get_bit assertion that fires for field_id < START_USER_FIELDID.
-    for (auto field_id : plan->field_ids_) {
-        if (!SystemProperty::Instance().IsSystem(field_id)) {
-            continue;
-        }
-        auto system_type =
-            SystemProperty::Instance().GetSystemFieldType(field_id);
-        FixedVector<int64_t> output(topk_count);
-        bulk_subscript(&op_ctx,
-                       system_type,
-                       offset_data.data(),
-                       topk_count,
-                       output.data());
+    auto fetch_one = [this, plan, &offset_data, topk_count](
+                         FieldId field_id, milvus::OpContext* field_ctx) {
+        if (SystemProperty::Instance().IsSystem(field_id)) {
+            auto system_type =
+                SystemProperty::Instance().GetSystemFieldType(field_id);
+            FixedVector<int64_t> output(topk_count);
+            bulk_subscript(field_ctx,
+                           system_type,
+                           offset_data.data(),
+                           topk_count,
+                           output.data());
 
-        auto data_array = std::make_unique<DataArray>();
-        data_array->set_field_id(field_id.get());
-        data_array->set_type(milvus::proto::schema::DataType::Int64);
-        auto scalar_array = data_array->mutable_scalars();
-        auto data = reinterpret_cast<const int64_t*>(output.data());
-        auto obj = scalar_array->mutable_long_data();
-        obj->mutable_data()->Add(data, data + topk_count);
-        fields_data->AddAllocated(data_array.release());
+            auto data_array = std::make_unique<DataArray>();
+            data_array->set_field_id(field_id.get());
+            data_array->set_type(milvus::proto::schema::DataType::Int64);
+            auto data = reinterpret_cast<const int64_t*>(output.data());
+            data_array->mutable_scalars()
+                ->mutable_long_data()
+                ->mutable_data()
+                ->Add(data, data + topk_count);
+            return data_array;
+        }
+
+        auto dynamic_field_id = plan->schema_->get_dynamic_field_id();
+        std::unique_ptr<DataArray> col;
+        if (dynamic_field_id.has_value() &&
+            dynamic_field_id.value() == field_id &&
+            !plan->target_dynamic_fields_.empty()) {
+            col = bulk_subscript(field_ctx,
+                                 field_id,
+                                 offset_data.data(),
+                                 topk_count,
+                                 plan->target_dynamic_fields_);
+        } else if (!is_field_exist(field_id)) {
+            auto& field_meta = plan->schema_->operator[](field_id);
+            col = bulk_subscript_not_exist_field(
+                field_meta, offset_data.data(), topk_count);
+        } else {
+            col = bulk_subscript(
+                field_ctx, field_id, offset_data.data(), topk_count);
+        }
+        auto& field_meta = plan->schema_->operator[](field_id);
+        if (field_meta.get_data_type() == DataType::ARRAY) {
+            col->mutable_scalars()->mutable_array_data()->set_element_type(
+                proto::schema::DataType(field_meta.get_element_type()));
+        }
+        return col;
+    };
+
+    if (topk_count == 0) {
+        FillEmptyRetrieveFields(*plan->schema_,
+                                fields_to_fetch,
+                                *results,
+                                get_segment_id(),
+                                op_ctx);
+    } else {
+        auto fetched_fields = FetchOutputFields(
+            fields_to_fetch, get_segment_id(), op_ctx, fetch_one);
+        for (auto& fetched : fetched_fields) {
+            fields_data->AddAllocated(fetched.field_data.release());
+            results->set_scanned_remote_bytes(results->scanned_remote_bytes() +
+                                              fetched.scanned_remote_bytes);
+            results->set_scanned_total_bytes(results->scanned_total_bytes() +
+                                             fetched.scanned_total_bytes);
+        }
     }
 
     retrieveResult.field_data_.clear();
-
-    // Write back IO statistics from deferred bulk_subscript calls.
-    results->set_scanned_remote_bytes(
-        results->scanned_remote_bytes() +
-        op_ctx.storage_usage.scanned_cold_bytes.load());
-    results->set_scanned_total_bytes(
-        results->scanned_total_bytes() +
-        op_ctx.storage_usage.scanned_total_bytes.load());
 
     // Populate IDs from PK column (position 0) for proxy ReduceByPK.
     if (results->fields_data_size() > 0) {
@@ -550,14 +704,42 @@ SegmentInternalInterface::FillTargetEntry(
     bool ignore_non_pk,
     bool fill_ids,
     milvus::OpContext* op_ctx) const {
+    FillTargetEntryWithSnapshot(size == 0 ? nullptr : CaptureReadSnapshot(),
+                                trace_ctx,
+                                plan,
+                                results,
+                                offsets,
+                                size,
+                                ignore_non_pk,
+                                fill_ids,
+                                op_ctx);
+}
+
+void
+SegmentInternalInterface::FillTargetEntryWithSnapshot(
+    const SegmentReadSnapshotPtr& snapshot,
+    tracer::TraceContext* trace_ctx,
+    const query::RetrievePlan* plan,
+    const std::unique_ptr<proto::segcore::RetrieveResults>& results,
+    const int64_t* offsets,
+    int64_t size,
+    bool ignore_non_pk,
+    bool fill_ids,
+    milvus::OpContext* op_ctx) const {
     tracer::AutoSpan span("FillTargetEntry", tracer::GetRootSpan());
 
-    // Capture the request-scoped read snapshot once per FillTargetEntry so
-    // the per-field reads (take + bulk_subscript) don't re-capture the
-    // published state. Growing segments return a null snapshot and fall back
-    // to the virtual bulk_subscript with identical semantics.
+    if (size == 0) {
+        FillEmptyRetrieveFields(*plan->schema_,
+                                plan->field_ids_,
+                                *results,
+                                get_segment_id(),
+                                op_ctx,
+                                ignore_non_pk,
+                                fill_ids);
+        return;
+    }
+
     auto chunked = dynamic_cast<const ChunkedSegmentSealedImpl*>(this);
-    auto snapshot = CaptureReadSnapshot();
     auto pinned =
         chunked ? ChunkedSegmentSealedImpl::ToPublishedState(snapshot)
                 : std::shared_ptr<
@@ -567,6 +749,7 @@ SegmentInternalInterface::FillTargetEntry(
     // Use dynamic_cast to avoid adding new virtual methods (vtable layout
     // change causes SIGSEGV in cgo boundary).
     if (chunked) {
+        AssertInfo(pinned != nullptr, "sealed output requires a read snapshot");
         if (chunked->TryTakeForRetrieve(plan,
                                         results,
                                         offsets,
@@ -583,30 +766,28 @@ SegmentInternalInterface::FillTargetEntry(
     auto ids = results->mutable_ids();
     auto pk_field_id = plan->schema_->get_primary_field_id();
 
-    auto is_pk_field = [&, pk_field_id](const FieldId& field_id) -> bool {
+    auto is_pk_field = [pk_field_id](const FieldId& field_id) -> bool {
         return pk_field_id.has_value() && pk_field_id.value() == field_id;
     };
 
-    // Per-call OpContext keeps storage_usage scoped to this segment;
-    // sharing the caller's op_ctx across segments would double-count
-    // bytes. Inherit the caller's cancellation_token and load priority so
-    // in-loop cancellation still propagates.
-    milvus::OpContext local_ctx;
-    local_ctx.runtime_load_priority = milvus::proto::common::LoadPriority::HIGH;
-    if (op_ctx != nullptr) {
-        local_ctx.cancellation_token = op_ctx->cancellation_token;
-        local_ctx.runtime_load_priority =
-            op_ctx->runtime_load_priority.value_or(
-                milvus::proto::common::LoadPriority::HIGH);
-    }
+    std::vector<FieldId> field_ids;
+    field_ids.reserve(plan->field_ids_.size());
     for (auto field_id : plan->field_ids_) {
+        if (SystemProperty::Instance().IsSystem(field_id) || !ignore_non_pk ||
+            is_pk_field(field_id)) {
+            field_ids.push_back(field_id);
+        }
+    }
+
+    auto fetch_one = [this, plan, offsets, size, snapshot](
+                         FieldId field_id, milvus::OpContext* field_ctx) {
         if (SystemProperty::Instance().IsSystem(field_id)) {
             auto system_type =
                 SystemProperty::Instance().GetSystemFieldType(field_id);
 
             FixedVector<int64_t> output(size);
             bulk_subscript(
-                &local_ctx, system_type, offsets, size, output.data());
+                field_ctx, system_type, offsets, size, output.data());
 
             auto data_array = std::make_unique<DataArray>();
             data_array->set_field_id(field_id.get());
@@ -616,12 +797,7 @@ SegmentInternalInterface::FillTargetEntry(
             auto data = reinterpret_cast<const int64_t*>(output.data());
             auto obj = scalar_array->mutable_long_data();
             obj->mutable_data()->Add(data, data + size);
-            fields_data->AddAllocated(data_array.release());
-            continue;
-        }
-
-        if (ignore_non_pk && !is_pk_field(field_id)) {
-            continue;
+            return data_array;
         }
 
         auto& field_meta = plan->schema_->operator[](field_id);
@@ -633,21 +809,36 @@ SegmentInternalInterface::FillTargetEntry(
                 : nullptr;
         auto col = BulkSubscriptWithSnapshot(this,
                                              snapshot,
-                                             &local_ctx,
+                                             field_ctx,
                                              field_id,
                                              field_meta,
                                              offsets,
                                              size,
                                              dynamic_field_names);
-        if (dynamic_field_names != nullptr) {
-            fields_data->AddAllocated(col.release());
-            continue;
-        }
         // todo(SpadeA): consider vector array?
         if (field_meta.get_data_type() == DataType::ARRAY) {
             col->mutable_scalars()->mutable_array_data()->set_element_type(
                 proto::schema::DataType(field_meta.get_element_type()));
         }
+        return col;
+    };
+
+    auto fetched_fields =
+        FetchOutputFields(field_ids, get_segment_id(), op_ctx, fetch_one);
+
+    for (auto& fetched : fetched_fields) {
+        auto field_id = fetched.field_id;
+        auto& col = fetched.field_data;
+        results->set_scanned_remote_bytes(results->scanned_remote_bytes() +
+                                          fetched.scanned_remote_bytes);
+        results->set_scanned_total_bytes(results->scanned_total_bytes() +
+                                         fetched.scanned_total_bytes);
+        if (SystemProperty::Instance().IsSystem(field_id)) {
+            fields_data->AddAllocated(col.release());
+            continue;
+        }
+
+        auto& field_meta = plan->schema_->operator[](field_id);
         if (fill_ids && is_pk_field(field_id)) {
             // Reduction needs IDs for merge-sort. Candidate scans defer this
             // materialization until Grep has selected the surviving offsets.
@@ -685,13 +876,6 @@ SegmentInternalInterface::FillTargetEntry(
             fields_data->AddAllocated(col.release());
         }
     }
-    // Add retrieve_storage_cost to results
-    results->set_scanned_remote_bytes(
-        results->scanned_remote_bytes() +
-        local_ctx.storage_usage.scanned_cold_bytes.load());
-    results->set_scanned_total_bytes(
-        results->scanned_total_bytes() +
-        local_ctx.storage_usage.scanned_total_bytes.load());
 }
 
 std::unique_ptr<proto::segcore::RetrieveResults>
@@ -701,7 +885,18 @@ SegmentInternalInterface::Retrieve(
     const int64_t* offsets,
     int64_t size,
     const folly::CancellationToken& cancel_token) const {
-    std::shared_lock lck(mutex_);
+    return RetrieveWithSnapshot(
+        CaptureReadSnapshot(), trace_ctx, Plan, offsets, size, cancel_token);
+}
+
+std::unique_ptr<proto::segcore::RetrieveResults>
+SegmentInternalInterface::RetrieveWithSnapshot(
+    const SegmentReadSnapshotPtr& snapshot,
+    tracer::TraceContext* trace_ctx,
+    const query::RetrievePlan* Plan,
+    const int64_t* offsets,
+    int64_t size,
+    const folly::CancellationToken& cancel_token) const {
     tracer::AutoSpan span("RetrieveByOffsets", tracer::GetRootSpan());
     auto results = std::make_unique<proto::segcore::RetrieveResults>();
     std::chrono::high_resolution_clock::time_point get_target_entry_start =
@@ -712,8 +907,15 @@ SegmentInternalInterface::Retrieve(
     fte_op_ctx.runtime_load_priority =
         milvus::proto::common::LoadPriority::HIGH;
     fte_op_ctx.cancellation_token = cancel_token;
-    FillTargetEntry(
-        trace_ctx, Plan, results, offsets, size, false, false, &fte_op_ctx);
+    FillTargetEntryWithSnapshot(snapshot,
+                                trace_ctx,
+                                Plan,
+                                results,
+                                offsets,
+                                size,
+                                false,
+                                false,
+                                &fte_op_ctx);
     std::chrono::high_resolution_clock::time_point get_target_entry_end =
         std::chrono::high_resolution_clock::now();
     double get_entry_cost = std::chrono::duration<double, std::micro>(
@@ -726,6 +928,24 @@ SegmentInternalInterface::Retrieve(
 
 std::unique_ptr<proto::segcore::RetrieveResults>
 SegmentInternalInterface::RetrieveIdentitiesByOffsets(
+    tracer::TraceContext* trace_ctx,
+    const query::RetrievePlan* plan,
+    const int64_t* offsets,
+    int64_t size,
+    bool take_for_output_allowed,
+    const folly::CancellationToken& cancel_token) const {
+    return RetrieveIdentitiesByOffsetsWithSnapshot(CaptureReadSnapshot(),
+                                                   trace_ctx,
+                                                   plan,
+                                                   offsets,
+                                                   size,
+                                                   take_for_output_allowed,
+                                                   cancel_token);
+}
+
+std::unique_ptr<proto::segcore::RetrieveResults>
+SegmentInternalInterface::RetrieveIdentitiesByOffsetsWithSnapshot(
+    const SegmentReadSnapshotPtr& snapshot,
     tracer::TraceContext* trace_ctx,
     const query::RetrievePlan* plan,
     const int64_t* offsets,
@@ -746,8 +966,15 @@ SegmentInternalInterface::RetrieveIdentitiesByOffsets(
         results->mutable_offset()->Add(offsets, offsets + size);
     }
     milvus::OpContext op_ctx(cancel_token);
-    FillTargetEntry(
-        trace_ctx, &projection, results, offsets, size, true, true, &op_ctx);
+    FillTargetEntryWithSnapshot(snapshot,
+                                trace_ctx,
+                                &projection,
+                                results,
+                                offsets,
+                                size,
+                                true,
+                                true,
+                                &op_ctx);
     milvus::futures::throwIfCancelled(cancel_token);
     return results;
 }
@@ -1106,9 +1333,10 @@ SegmentInternalInterface::bulk_subscript_not_exist_field(
                 auto data_ptr = result->mutable_scalars()
                                     ->mutable_geometry_data()
                                     ->mutable_data();
-
+                const auto& wkb =
+                    storage::GetGeometryDefaultWkb(*field_meta.default_value());
                 for (int64_t i = 0; i < count; ++i) {
-                    data_ptr->at(i) = field_meta.default_value()->bytes_data();
+                    data_ptr->at(i) = wkb;
                 }
                 break;
             }

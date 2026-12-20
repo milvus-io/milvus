@@ -25,7 +25,12 @@ import (
 )
 
 var (
-	ProxyReceivedNQ = prometheus.NewCounterVec(
+	ProxyUpsertWriteConditionRows = newCollectionCounterVec(prometheus.CounterOpts{
+		Namespace: milvusNamespace, Subsystem: typeutil.ProxyRole, Name: "upsert_write_condition_rows_total",
+		Help: "Confirmed row-level outcomes of conditional upserts, including failed RPCs; unknown outcomes are excluded.",
+	}, []string{nodeIDLabelName, databaseLabelName, collectionName, outcomeLabelName})
+
+	ProxyReceivedNQ = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.ProxyRole,
@@ -33,17 +38,18 @@ var (
 			Help:      "counter of nq of received search and query requests",
 		}, []string{nodeIDLabelName, queryTypeLabelName, databaseLabelName, collectionName})
 
-	// ProxySearchVectors record the number of vectors search successfully.
-	ProxySearchVectors = prometheus.NewCounterVec(
+	// ProxySearchVectors records the number of vectors searched successfully.
+	// rg is empty for requests not scoped by a hook.
+	ProxySearchVectors = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.ProxyRole,
 			Name:      "search_vectors_count",
 			Help:      "counter of vectors successfully searched",
-		}, []string{nodeIDLabelName, databaseLabelName, collectionName})
+		}, []string{nodeIDLabelName, databaseLabelName, collectionName, ResourceGroupLabelName})
 
 	// ProxyInsertVectors record the number of vectors insert successfully.
-	ProxyInsertVectors = prometheus.NewCounterVec(
+	ProxyInsertVectors = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.ProxyRole,
@@ -52,7 +58,7 @@ var (
 		}, []string{nodeIDLabelName, databaseLabelName, collectionName})
 
 	// ProxyUpsertVectors record the number of vectors upsert successfully.
-	ProxyUpsertVectors = prometheus.NewCounterVec(
+	ProxyUpsertVectors = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.ProxyRole,
@@ -60,7 +66,7 @@ var (
 			Help:      "counter of vectors successfully upserted",
 		}, []string{nodeIDLabelName, databaseLabelName, collectionName})
 
-	ProxyDeleteVectors = prometheus.NewCounterVec(
+	ProxyDeleteVectors = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.ProxyRole,
@@ -68,7 +74,7 @@ var (
 			Help:      "counter of vectors successfully deleted",
 		}, []string{nodeIDLabelName, databaseLabelName, collectionName})
 
-	ProxyPathReplaceParentOperations = prometheus.NewCounterVec(
+	ProxyPathReplaceParentOperations = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.ProxyRole,
@@ -76,7 +82,7 @@ var (
 			Help:      "number of successfully resolved positional partial-update parent operations by category",
 		}, []string{nodeIDLabelName, databaseLabelName, collectionName, "parent_type"})
 
-	ProxyPathReplaceMergeLatency = prometheus.NewHistogramVec(
+	ProxyPathReplaceMergeLatency = newCollectionHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.ProxyRole,
@@ -85,59 +91,18 @@ var (
 			Buckets:   buckets, // unit: ms
 		}, []string{nodeIDLabelName, databaseLabelName, collectionName})
 
-	// ProxySQLatency record the latency of search successfully.
-	ProxySQLatency = prometheus.NewHistogramVec(
+	// ProxySQLatency records successful search/query latency; rg is empty for unscoped requests.
+	ProxySQLatency = newCollectionHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.ProxyRole,
 			Name:      "sq_latency",
 			Help:      "latency of search or query successfully",
 			Buckets:   buckets,
-		}, []string{nodeIDLabelName, queryTypeLabelName, databaseLabelName, collectionName})
-
-	// ProxyResourceGroupSQLatency records the latency of a search or query
-	// attributed to the resource group that served it.
-	//
-	// It is a family of its own rather than an rg label on ProxySQLatency
-	// because only a deployment form that scopes its queries to a resource group
-	// can attribute anything: adding the label to the existing family would give
-	// every stock milvus an extra, permanently empty dimension on a metric its
-	// dashboards and recording rules already read. Nothing scopes a query in a
-	// binary with no provider installed, so it exposes no series here at all.
-	ProxyResourceGroupSQLatency = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.ProxyRole,
-			Name:      "resource_group_sq_latency",
-			Help:      "latency of search or query successfully, per resource group",
-			Buckets:   buckets,
 		}, []string{nodeIDLabelName, queryTypeLabelName, databaseLabelName, collectionName, ResourceGroupLabelName})
 
-	// ProxyResourceGroupFunctionCall counts the requests scoped to a resource
-	// group, by the group, with the labels ProxyFunctionCall carries. A family of
-	// its own for the reason ProxyResourceGroupSQLatency is one; only requests a
-	// hook scoped to a resource group are counted.
-	ProxyResourceGroupFunctionCall = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.ProxyRole,
-			Name:      "resource_group_req_count",
-			Help:      "count of operation executed, per resource group",
-		}, []string{nodeIDLabelName, functionLabelName, statusLabelName, causeLabelName, databaseLabelName, collectionName, ResourceGroupLabelName})
-
-	// ProxyResourceGroupSearchVectors counts the vectors searched by requests
-	// scoped to a resource group, by the group: ProxySearchVectors per resource
-	// group, for the same reason as the two families above.
-	ProxyResourceGroupSearchVectors = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.ProxyRole,
-			Name:      "resource_group_search_vectors_count",
-			Help:      "counter of vectors successfully searched, per resource group",
-		}, []string{nodeIDLabelName, databaseLabelName, collectionName, ResourceGroupLabelName})
-
 	// ProxyMutationLatency record the latency that mutate successfully.
-	ProxyMutationLatency = prometheus.NewHistogramVec(
+	ProxyMutationLatency = newCollectionHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.ProxyRole,
@@ -184,26 +149,6 @@ var (
 			Help:      "latency that proxy send insert request to MsgStream",
 			Buckets:   longTaskBuckets, // unit: ms
 		}, []string{nodeIDLabelName, msgTypeLabelName})
-
-	// ProxyAssignSegmentIDLatency record the latency that Proxy get segmentID from dataCoord.
-	ProxyAssignSegmentIDLatency = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.ProxyRole,
-			Name:      "assign_segmentID_latency",
-			Help:      "latency that proxy get segmentID from dataCoord",
-			Buckets:   buckets, // unit: ms
-		}, []string{nodeIDLabelName})
-
-	// ProxySyncSegmentRequestLength the length of SegmentIDRequests when assigning segments for insert.
-	ProxySyncSegmentRequestLength = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.ProxyRole,
-			Name:      "sync_segment_request_length",
-			Help:      "the length of SegmentIDRequests when assigning segments for insert",
-			Buckets:   buckets,
-		}, []string{nodeIDLabelName})
 
 	// ProxyCacheStatsCounter record the number of Proxy cache hits or miss.
 	ProxyCacheStatsCounter = prometheus.NewCounterVec(
@@ -254,13 +199,13 @@ var (
 		}, []string{nodeIDLabelName})
 
 	// ProxyFunctionCall records the number of times the function of the DDL operation was executed, like `CreateCollection`.
-	ProxyFunctionCall = prometheus.NewCounterVec(
+	ProxyFunctionCall = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.ProxyRole,
 			Name:      "req_count",
 			Help:      "count of operation executed",
-		}, []string{nodeIDLabelName, functionLabelName, statusLabelName, causeLabelName, databaseLabelName, collectionName})
+		}, []string{nodeIDLabelName, functionLabelName, statusLabelName, causeLabelName, databaseLabelName, collectionName, ResourceGroupLabelName})
 
 	// ProxyReqLatency records the latency for each grpc request.
 	ProxyGRPCLatency = prometheus.NewHistogramVec(
@@ -283,7 +228,7 @@ var (
 		}, []string{nodeIDLabelName, functionLabelName})
 
 	// ProxyReceiveBytes record the received bytes of messages in Proxy
-	ProxyReceiveBytes = prometheus.NewCounterVec(
+	ProxyReceiveBytes = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.ProxyRole,
@@ -346,14 +291,30 @@ var (
 			Help:      "report value about the request",
 		}, []string{nodeIDLabelName, msgTypeLabelName, databaseLabelName, usernameLabelName})
 
+	ProxyReadUsageBytes = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.ProxyRole,
+			Name:      "read_usage_bytes_total",
+			Help:      "Total queried or client-returned bytes for successful metered requests.",
+		}, []string{nodeIDLabelName, msgTypeLabelName, databaseLabelName, "read_type"})
+
+	ProxyWriteUsageBytes = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.ProxyRole,
+			Name:      "write_usage_bytes_total",
+			Help:      "Total write bytes for successful metered mutations.",
+		}, []string{nodeIDLabelName, msgTypeLabelName, databaseLabelName})
+
 	// ProxyLimiterRate records rates of rateLimiter in Proxy.
-	ProxyLimiterRate = prometheus.NewGaugeVec(
+	ProxyLimiterRate = newCollectionGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.ProxyRole,
 			Name:      "limiter_rate",
 			Help:      "",
-		}, []string{nodeIDLabelName, collectionIDLabelName, msgTypeLabelName})
+		}, []string{nodeIDLabelName, collectionIDLabelName, msgTypeLabelName}, collectionGaugeAggregateDisabled)
 
 	ProxyHookFunc = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -439,7 +400,7 @@ var (
 		}, []string{"node_id", "scope"})
 
 	// ProxyRetrySearchCount records the retry search count when result count does not meet limit and topk reduce is on
-	ProxyRetrySearchCount = prometheus.NewCounterVec(
+	ProxyRetrySearchCount = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.ProxyRole,
@@ -479,9 +440,18 @@ var (
 			Buckets: subMsBuckets, // unit: ms
 		}, []string{nodeIDLabelName, queryTypeLabelName, "path"})
 
+	// ProxyReplicaHedgeCount counts hedged read decisions without per-channel labels.
+	ProxyReplicaHedgeCount = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.ProxyRole,
+			Name:      "replica_hedge_total",
+			Help:      "hedged read attempts on proxy, by decision",
+		}, []string{nodeIDLabelName, "decision"})
+
 	// ProxyRetrySearchResultInsufficientCount records the retry search without reducing topk that still not meet result limit
 	// there are more likely some non-index-related reasons like we do not have enough entities for very big k, duplicate pks, etc
-	ProxyRetrySearchResultInsufficientCount = prometheus.NewCounterVec(
+	ProxyRetrySearchResultInsufficientCount = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.ProxyRole,
@@ -489,8 +459,40 @@ var (
 			Help:      "counter of retry search which does not have enough results",
 		}, []string{nodeIDLabelName, queryTypeLabelName, databaseLabelName, collectionName})
 
+	ProxyExecuteDQLBatchesTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.ProxyRole,
+			Name:      "execute_dql_batches_total",
+			Help:      "number of ExecuteDQL batches by result",
+		}, []string{nodeIDLabelName, "result"})
+
+	ProxyExecuteDQLSubrequestsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.ProxyRole,
+			Name:      "execute_dql_subrequests_total",
+			Help:      "number of ExecuteDQL subrequests by terminal result",
+		}, []string{nodeIDLabelName, "result"})
+
+	ProxyExecuteDQLAttemptsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.ProxyRole,
+			Name:      "execute_dql_attempts_total",
+			Help:      "number of ExecuteDQL subrequest attempts started",
+		}, []string{nodeIDLabelName})
+
+	ProxyExecuteDQLRetriesTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.ProxyRole,
+			Name:      "execute_dql_retries_total",
+			Help:      "number of additional ExecuteDQL attempts by retry reason",
+		}, []string{nodeIDLabelName, "reason"})
+
 	// ProxyRecallSearchCount records the counter that users issue recall evaluation requests, which are cpu-intensive
-	ProxyRecallSearchCount = prometheus.NewCounterVec(
+	ProxyRecallSearchCount = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.ProxyRole,
@@ -498,8 +500,20 @@ var (
 			Help:      "counter of recall search",
 		}, []string{nodeIDLabelName, queryTypeLabelName, databaseLabelName, collectionName})
 
+	// ProxyRequestCanceledTotal counts requests actually canceled by an
+	// operator through CancelRequests, by request type. This is not the number
+	// of CancelRequests calls: one call may name several ids, or none that
+	// this proxy holds.
+	ProxyRequestCanceledTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.ProxyRole,
+			Name:      "request_canceled_total",
+			Help:      "count of requests canceled by an operator",
+		}, []string{nodeIDLabelName, queryTypeLabelName})
+
 	// ProxySearchSparseNumNonZeros records the estimated number of non-zeros in each sparse search task
-	ProxySearchSparseNumNonZeros = prometheus.NewHistogramVec(
+	ProxySearchSparseNumNonZeros = newCollectionHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.ProxyRole,
@@ -526,7 +540,7 @@ var (
 			Buckets:   subMsBuckets,
 		}, []string{nodeIDLabelName, functionLabelName, statusLabelName})
 	// ProxyFunctionlatency records the latency of function
-	ProxyFunctionlatency = prometheus.NewHistogramVec(
+	ProxyFunctionlatency = newCollectionHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.ProxyRole,
@@ -535,7 +549,7 @@ var (
 			Buckets:   buckets,
 		}, []string{nodeIDLabelName, databaseLabelName, collectionName, functionTypeName, functionProvider, functionLabelName})
 
-	ProxyScannedRemoteMB = prometheus.NewCounterVec(
+	ProxyScannedRemoteMB = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.ProxyRole,
@@ -543,7 +557,7 @@ var (
 			Help:      "the scanned remote megabytes",
 		}, []string{nodeIDLabelName, msgTypeLabelName, databaseLabelName, collectionName})
 
-	ProxyScannedTotalMB = prometheus.NewCounterVec(
+	ProxyScannedTotalMB = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.ProxyRole,
@@ -558,14 +572,12 @@ func RegisterProxy(registry *prometheus.Registry) {
 	registry.MustRegister(ProxySearchVectors)
 	registry.MustRegister(ProxyInsertVectors)
 	registry.MustRegister(ProxyUpsertVectors)
+	registry.MustRegister(ProxyUpsertWriteConditionRows)
 	registry.MustRegister(ProxyDeleteVectors)
 	registry.MustRegister(ProxyPathReplaceParentOperations)
 	registry.MustRegister(ProxyPathReplaceMergeLatency)
 
 	registry.MustRegister(ProxySQLatency)
-	registry.MustRegister(ProxyResourceGroupSQLatency)
-	registry.MustRegister(ProxyResourceGroupFunctionCall)
-	registry.MustRegister(ProxyResourceGroupSearchVectors)
 	registry.MustRegister(ProxyMutationLatency)
 
 	registry.MustRegister(ProxyWaitForSearchResultLatency)
@@ -573,9 +585,6 @@ func RegisterProxy(registry *prometheus.Registry) {
 	registry.MustRegister(ProxyDecodeResultLatency)
 
 	registry.MustRegister(ProxySendMutationReqLatency)
-
-	registry.MustRegister(ProxyAssignSegmentIDLatency)
-	registry.MustRegister(ProxySyncSegmentRequestLength)
 
 	registry.MustRegister(ProxyCacheStatsCounter)
 	registry.MustRegister(ProxyUpdateCacheLatency)
@@ -608,15 +617,23 @@ func RegisterProxy(registry *prometheus.Registry) {
 
 	registry.MustRegister(ProxySlowQueryCount)
 	registry.MustRegister(ProxyReportValue)
+	registry.MustRegister(ProxyReadUsageBytes)
+	registry.MustRegister(ProxyWriteUsageBytes)
 	registry.MustRegister(ProxyReqInQueueLatency)
 
 	registry.MustRegister(MaxInsertRate)
 	registry.MustRegister(ProxyRetrySearchCount)
+	registry.MustRegister(ProxyExecuteDQLBatchesTotal)
+	registry.MustRegister(ProxyExecuteDQLSubrequestsTotal)
+	registry.MustRegister(ProxyExecuteDQLAttemptsTotal)
+	registry.MustRegister(ProxyExecuteDQLRetriesTotal)
+	registry.MustRegister(ProxyReplicaHedgeCount)
 	registry.MustRegister(ProxyMaterializeFallbackTotal)
 	registry.MustRegister(ProxyMaterializeShardTotal)
 	registry.MustRegister(ProxyQueryExecuteLatency)
 	registry.MustRegister(ProxyRetrySearchResultInsufficientCount)
 	registry.MustRegister(ProxyRecallSearchCount)
+	registry.MustRegister(ProxyRequestCanceledTotal)
 
 	registry.MustRegister(ProxySearchSparseNumNonZeros)
 	registry.MustRegister(ProxyQueueTaskNum)
@@ -652,6 +669,7 @@ func proxyCollectionScopedMetrics() []partialMatchDeleter {
 		ProxySearchVectors,
 		ProxyInsertVectors,
 		ProxyUpsertVectors,
+		ProxyUpsertWriteConditionRows,
 		ProxyDeleteVectors,
 		ProxyPathReplaceParentOperations,
 		ProxyPathReplaceMergeLatency,
@@ -667,9 +685,6 @@ func proxyCollectionScopedMetrics() []partialMatchDeleter {
 		ProxySearchSparseNumNonZeros,
 		ProxyScannedRemoteMB,
 		ProxyScannedTotalMB,
-		ProxyResourceGroupSQLatency,
-		ProxyResourceGroupFunctionCall,
-		ProxyResourceGroupSearchVectors,
 	}
 }
 
@@ -681,11 +696,10 @@ func CleanupProxyDBMetrics(nodeID int64, dbName string) {
 	for _, m := range proxyCollectionScopedMetrics() {
 		m.DeletePartialMatch(labels)
 	}
-	// ProxyReportValue is the only proxy metric carrying db_name without a
-	// collection_name label, so it cannot join proxyCollectionScopedMetrics():
-	// CleanupProxyCollectionMetrics passes collection_name too and would then
-	// match nothing for it. Delete it here, db-scoped only.
+	// Usage report series are scoped to the database.
 	ProxyReportValue.DeletePartialMatch(labels)
+	ProxyReadUsageBytes.DeletePartialMatch(labels)
+	ProxyWriteUsageBytes.DeletePartialMatch(labels)
 }
 
 func CleanupProxyCollectionMetrics(nodeID int64, dbName string, collection string) {

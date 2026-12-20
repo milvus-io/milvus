@@ -17,15 +17,99 @@
 package meta
 
 import (
+	"cmp"
 	"context"
+	"slices"
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// addStatsDelta folds an increment into a segment's existing Statistics and
+// addStatsDelta applies an in-place rewrite. File aggregates are additive, but
+// the known size of a rewritten column is an absolute replacement. Unmentioned
+// IDs remain accurate because this operation preserves the segment's row set.
+func addStatsDelta(ctx context.Context, segment *SegmentInfo, result *datapb.CompactionSegment, schema *schemapb.CollectionSchema) *datapb.Statistics {
+	out := addFileStatsDelta(ctx, segment.GetID(), segment.GetStats(), materializationDelta(result))
+	if out == nil {
+		return nil
+	}
+	if typeutil.IsExternalCollection(schema) {
+		out.FieldLogicalSizes = nil
+		return out
+	}
+	rows := segment.GetNumOfRows()
+	if SegmentFieldLogicalSizes(segment.SegmentInfo) == nil {
+		out.FieldLogicalSizes = nil
+	}
+	ids := result.GetFieldLogicalSizeUpdateIds()
+	if len(ids) == 0 {
+		// A legacy writer did not count its output. Its manifest delta or
+		// the ChildFields of its freshly written groups can still identify
+		// exactly which entries to invalidate. Group IDs are not field IDs.
+		ids = legacyMaterializedFieldIDs(result)
+		if len(ids) == 0 {
+			out.FieldLogicalSizes = nil // opaque prebuilt materialization
+		}
+		for _, id := range ids {
+			delete(out.GetFieldLogicalSizes().GetFields(), id)
+		}
+		for _, parent := range schema.GetStructArrayFields() {
+			for _, child := range parent.GetFields() {
+				if slices.Contains(ids, child.GetFieldID()) {
+					delete(out.GetFieldLogicalSizes().GetFields(), parent.GetFieldID())
+					break
+				}
+			}
+		}
+		return out
+	}
+	report := result.GetStats().GetFieldLogicalSizes()
+	measured := result.GetNumOfRows() == rows && storage.FieldLogicalSizesCover(report, rows)
+	for _, id := range ids {
+		size := report.GetFields()[id]
+		if !measured || size == nil {
+			delete(out.GetFieldLogicalSizes().GetFields(), id)
+			continue
+		}
+		if out.FieldLogicalSizes == nil {
+			out.FieldLogicalSizes = &datapb.FieldLogicalSizes{Version: storage.FieldLogicalSizeVersion, RowCount: rows}
+		}
+		if out.FieldLogicalSizes.Fields == nil {
+			out.FieldLogicalSizes.Fields = make(map[int64]*datapb.FieldLogicalSize)
+		}
+		out.FieldLogicalSizes.Fields[id] = proto.Clone(size).(*datapb.FieldLogicalSize)
+	}
+	return out
+}
+
+func legacyMaterializedFieldIDs(result *datapb.CompactionSegment) []int64 {
+	var ids []int64
+	if groups := result.GetManifestDelta().GetColumnGroups(); len(groups) > 0 {
+		for _, group := range groups {
+			columns := group.GetColumns()
+			fields := droppedColumnFieldIDs(columns)
+			if len(fields) == 0 || len(fields) != len(columns) {
+				return nil
+			}
+			ids = append(ids, fields...)
+		}
+		return ids
+	}
+	for _, group := range result.GetInsertLogs() {
+		if len(group.GetChildFields()) == 0 {
+			return nil
+		}
+		ids = append(ids, group.GetChildFields()...)
+	}
+	return ids
+}
+
+// addFileStatsDelta folds an increment into a segment's existing Statistics and
 // returns a fresh object; neither input is mutated, and the result never
 // aliases base or delta — including when delta is nil, in which case an
 // independent copy of base is returned rather than base itself — so a
@@ -33,7 +117,7 @@ import (
 //
 // Only the additive fields participate: insert_binlog_size,
 // insert_binlog_count, stats_binlog_size, and a union over null_counts and
-// valid_element_counts.
+// valid_element_counts. Materialized groups extend the load layout and formats.
 // Everything else — delta_*, timestamp_from/to, delta_timestamp_from/to,
 // timestamp_quantiles — is carried over from base untouched, so a malformed
 // increment cannot overwrite aggregates it has no business changing.
@@ -42,7 +126,7 @@ import (
 // add columns, so every field is expected to be non-negative. Each result is
 // clamped at zero anyway: nothing emits a negative increment today, and the
 // clamp keeps a future producer that does from silently corrupting Stats.
-func addStatsDelta(ctx context.Context, segmentID int64, base, delta *datapb.Statistics) *datapb.Statistics {
+func addFileStatsDelta(ctx context.Context, segmentID int64, base, delta *datapb.Statistics) *datapb.Statistics {
 	if delta == nil {
 		// Still hand back an independent copy: the caller may freely mutate
 		// the result, and that must never reach back into the segment's
@@ -63,6 +147,13 @@ func addStatsDelta(ctx context.Context, segmentID int64, base, delta *datapb.Sta
 		out.InsertBinlogCount+delta.GetInsertBinlogCount())
 	out.StatsBinlogSize = clampStatsField(ctx, segmentID, "stats_binlog_size",
 		out.StatsBinlogSize+delta.GetStatsBinlogSize())
+
+	out.Formats = append(out.Formats, delta.GetFormats()...)
+	slices.Sort(out.Formats)
+	out.Formats = slices.Compact(out.Formats)
+	if delta.GetInsertBinlogCount() > 0 {
+		out.LoadResource = appendMaterializedGroups(out.GetLoadResource(), delta.GetLoadResource())
+	}
 
 	// valid_element_counts: an increment's columns are new to the segment, so
 	// its count is the whole count. A field that already has data but no
@@ -91,6 +182,60 @@ func addStatsDelta(ctx context.Context, segmentID int64, base, delta *datapb.Sta
 	}
 
 	return out
+}
+
+// Older compactors report per-group sizes and formats through InsertLogs.
+func materializationDelta(result *datapb.CompactionSegment) *datapb.Statistics {
+	delta := result.GetStats()
+	if delta == nil || delta.GetLoadResource() != nil || len(result.GetInsertLogs()) == 0 {
+		return delta
+	}
+	out := copyStatistics(delta)
+	fromLogs := storage.BuildStatsFromFieldBinlogs(result.GetInsertLogs(), nil, nil, nil)
+	out.LoadResource = fromLogs.GetLoadResource()
+	if len(out.Formats) == 0 {
+		out.Formats = fromLogs.GetFormats()
+	}
+	return out
+}
+
+// A materialization adds whole groups to an existing segment. A partial
+// layout would cause field-specific load estimates to omit stored columns.
+func appendMaterializedGroups(base, delta *datapb.LoadResourceStatistics) *datapb.LoadResourceStatistics {
+	if len(base.GetColumnGroups()) == 0 || len(delta.GetColumnGroups()) == 0 {
+		return nil
+	}
+	used := make(map[int64]bool)
+	fields := make(map[int64]bool)
+	for _, group := range base.ColumnGroups {
+		used[group.GetGroupId()] = true
+		for _, id := range group.GetFieldIds() {
+			fields[id] = true
+		}
+	}
+	var nextID int64
+	for _, group := range delta.ColumnGroups {
+		if len(group.GetFieldIds()) == 0 {
+			return nil
+		}
+		for _, id := range group.FieldIds {
+			if fields[id] {
+				return nil
+			}
+			fields[id] = true
+		}
+		added := proto.CloneOf(group)
+		if used[added.GroupId] {
+			for used[nextID] {
+				nextID++
+			}
+			added.GroupId = nextID
+		}
+		used[added.GroupId] = true
+		base.ColumnGroups = append(base.ColumnGroups, added)
+	}
+	slices.SortFunc(base.ColumnGroups, func(a, b *datapb.ColumnGroupStatistics) int { return cmp.Compare(a.GroupId, b.GroupId) })
+	return base
 }
 
 // copyStatistics returns an independent copy of base — nil in, nil out —

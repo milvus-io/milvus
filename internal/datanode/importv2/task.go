@@ -22,6 +22,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 )
 
@@ -70,6 +71,9 @@ type UpdateAction func(task Task)
 
 func UpdateState(state datapb.ImportTaskStateV2) UpdateAction {
 	return func(t Task) {
+		if state == datapb.ImportTaskStateV2_Failed {
+			t.Cancel()
+		}
 		switch t.GetType() {
 		case PreImportTaskType:
 			t.(*PreImportTask).State = state
@@ -145,17 +149,16 @@ func UpdateSegmentInfo(info *datapb.ImportSegmentInfo) UpdateAction {
 		if segmentsInfo != nil {
 			segment := info.GetSegmentID()
 			if _, ok := segmentsInfo[segment]; ok {
-				segmentsInfo[segment].ImportedRows = info.GetImportedRows()
+				// Concurrent files can publish cumulative snapshots out of order.
+				if info.GetImportedRows() >= segmentsInfo[segment].GetImportedRows() {
+					segmentsInfo[segment].ImportedRows = info.GetImportedRows()
+					segmentsInfo[segment].ManifestPath = info.GetManifestPath()
+					segmentsInfo[segment].Stats = info.GetStats()
+				}
 				segmentsInfo[segment].Binlogs = mergeFn(segmentsInfo[segment].Binlogs, info.GetBinlogs())
 				segmentsInfo[segment].Statslogs = mergeFn(segmentsInfo[segment].Statslogs, info.GetStatslogs())
 				segmentsInfo[segment].Deltalogs = mergeFn(segmentsInfo[segment].Deltalogs, info.GetDeltalogs())
 				segmentsInfo[segment].Bm25Logs = mergeFn(segmentsInfo[segment].Bm25Logs, info.GetBm25Logs())
-				segmentsInfo[segment].ManifestPath = info.GetManifestPath()
-				// Stats (segment.Statistics().Publish()) is cumulative per segment,
-				// so the latest contributing file's snapshot supersedes earlier
-				// ones — refresh like ImportedRows rather than freezing the first,
-				// which would undercount every file after the first. Do NOT sum.
-				segmentsInfo[segment].Stats = info.GetStats()
 				return
 			}
 			segmentsInfo[segment] = info
@@ -202,6 +205,10 @@ type Task interface {
 	GetReason() string
 	GetSchema() *schemapb.CollectionSchema
 	GetSlots() int64
+	// GetResource is the cpu/memory DataCoord estimated for this task. The
+	// worker never computes it; it reports what the request carried. Zero when
+	// the coordinator predates the field.
+	GetResource() taskcommon.Resource
 	GetBufferSize() int64
 	Cancel()
 	Clone() Task

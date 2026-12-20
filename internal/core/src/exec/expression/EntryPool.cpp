@@ -99,19 +99,14 @@ EntryPool::Configure(size_t max_bytes,
 
 bool
 EntryPool::Payload::Decode(TargetBitmap& result, TargetBitmap& valid) const {
-    return CacheCompressor::Decompress(data.data(),
-                                       static_cast<uint32_t>(data.size()),
-                                       comp_type,
-                                       result,
-                                       valid);
+    return view_.Decode(result, valid);
 }
 
 EntryPool::Handle
-EntryPool::Lookup(int64_t segment_id,
-                  const std::string& signature,
+EntryPool::Lookup(ExprCacheSegmentKey segment_id,
+                  ExprCacheSignature signature,
                   int64_t active_count) {
-    const uint64_t sig_hash = XXH64(signature.data(), signature.size(), 0);
-    Key key{segment_id, sig_hash, signature};
+    Key key{segment_id, signature};
     std::shared_lock lock(mutex_);
     auto it = entries_.find(key);
     if (it == entries_.end() ||
@@ -127,14 +122,13 @@ EntryPool::Lookup(int64_t segment_id,
 }
 
 void
-EntryPool::Put(int64_t segment_id,
-               const std::string& signature,
+EntryPool::Put(ExprCacheSegmentKey segment_id,
+               ExprCacheSignature signature,
                int64_t active_count,
                const TargetBitmap& result,
                const TargetBitmap& valid,
                int64_t eval_duration_us) {
-    const uint64_t sig_hash = XXH64(signature.data(), signature.size(), 0);
-    Key key{segment_id, sig_hash, signature};
+    Key key{segment_id, signature};
     bool compression_enabled;
     {
         std::shared_lock lock(mutex_);
@@ -158,33 +152,49 @@ EntryPool::Put(int64_t segment_id,
     }
     auto payload = std::make_shared<Payload>(
         active_count, comp_type, std::move(compressed));
+    if (!payload->IsValid()) {
+        return;
+    }
     auto entry = std::make_unique<Entry>();
     // Charge buffer capacity exactly; metadata and shared-control-block costs
     // are estimates. Retired payloads conservatively retain the whole entry's
-    // estimate until their last reader releases them.
+    // estimate until their last reader releases them. Charge the canonical key
+    // even though multiple entries can share its immutable storage. On an
+    // update the map keeps the existing key, whose retained capacity may differ
+    // from that of the equal incoming signature.
     std::unique_lock lock(mutex_);
     auto existing = entries_.find(key);
-    const size_t key_capacity = existing == entries_.end()
-                                    ? key.signature.capacity()
-                                    : existing->first.signature.capacity();
+    const auto& retained_signature =
+        existing == entries_.end() ? key.signature : existing->first.signature;
     const size_t entry_mem = sizeof(Entry) + sizeof(Payload) +
                              2 * sizeof(void*) + payload->data.capacity() +
-                             sizeof(Key) + key_capacity;
+                             payload->ReadViewBytes() + sizeof(Key) +
+                             sizeof(ExprCacheSegmentKey) + 4 * sizeof(void*) +
+                             retained_signature.RetainedBytes();
     if (entry_mem > max_bytes_) {
-        return;
-    }
-    // Growing queries may complete out of order. Recheck after compression
-    // so an older snapshot cannot overwrite a concurrently published one.
-    if (existing != entries_.end() &&
-        active_count < existing->second->payload->active_count) {
         return;
     }
     // Allocate the map node (and any rehash) before evicting. The provisional
     // node is invisible to readers under this lock and is not in Clock yet.
     const bool inserted = existing == entries_.end();
+    // Allocate the secondary index before eviction/insertion commits.
+    segment_heads_.try_emplace(segment_id, nullptr);
+    auto rollback_segment = folly::makeGuard([&] {
+        auto it = segment_heads_.find(segment_id);
+        if (it != segment_heads_.end() && it->second == nullptr) {
+            segment_heads_.erase(it);
+        }
+    });
     if (inserted) {
         existing = entries_.try_emplace(std::move(key), std::move(entry)).first;
-        existing->second->key = &existing->first;
+        auto* added = existing->second.get();
+        added->key = &existing->first;
+        auto& head = segment_heads_.at(segment_id);
+        added->segment_next = head;
+        if (head) {
+            head->segment_prev = added;
+        }
+        head = added;
     }
     auto* protected_entry = existing->second.get();
     auto rollback = folly::makeGuard([&]() {
@@ -192,6 +202,7 @@ EntryPool::Put(int64_t segment_id,
             if (protected_entry->next != nullptr) {
                 UnlinkClockEntry(clock_hand_, protected_entry);
             }
+            UnlinkSegmentEntry(protected_entry);
             entries_.erase(existing);
         }
     });
@@ -220,20 +231,67 @@ EntryPool::Put(int64_t segment_id,
     rollback.dismiss();
 }
 
-size_t
-EntryPool::EraseSegment(int64_t segment_id) {
-    std::unique_lock lock(mutex_);
-    size_t erased = 0;
-    for (auto it = entries_.begin(); it != entries_.end();) {
-        if (it->first.segment_id == segment_id) {
-            UnlinkClockEntry(clock_hand_, it->second.get());
-            it = entries_.erase(it);
-            ++erased;
-        } else {
-            ++it;
-        }
+EntryPool::RetiredEntries&
+EntryPool::RetiredEntries::operator=(RetiredEntries&& other) noexcept {
+    if (this != &other) {
+        RetiredEntries old;
+        old.head = std::move(head);
+        head = std::move(other.head);
+        count = std::exchange(other.count, 0);
     }
-    return erased;
+    return *this;
+}
+
+EntryPool::RetiredEntries::~RetiredEntries() {
+    while (head) {
+        auto next = std::move(head->retired_next);
+        head = std::move(next);
+    }
+}
+
+void
+EntryPool::UnlinkSegmentEntry(Entry* entry) noexcept {
+    auto it = segment_heads_.find(entry->key->segment_id);
+    if (entry->segment_prev) {
+        entry->segment_prev->segment_next = entry->segment_next;
+    } else {
+        it->second = entry->segment_next;
+    }
+    if (entry->segment_next) {
+        entry->segment_next->segment_prev = entry->segment_prev;
+    }
+    if (!it->second) {
+        segment_heads_.erase(it);
+    }
+    entry->segment_prev = entry->segment_next = nullptr;
+}
+
+EntryPool::RetiredEntries
+EntryPool::DetachSegment(ExprCacheSegmentKey segment) {
+    RetiredEntries retired;
+    std::unique_lock lock(mutex_);
+    auto it = segment_heads_.find(segment);
+    if (it == segment_heads_.end()) {
+        return retired;
+    }
+    auto* entry = it->second;
+    while (entry) {
+        auto* next = entry->segment_next;
+        auto node = entries_.extract(*entry->key);
+        UnlinkClockEntry(clock_hand_, entry);
+        entry->retired_next = std::move(retired.head);
+        retired.head = std::move(node.mapped());
+        ++retired.count;
+        entry = next;
+    }
+    segment_heads_.erase(it);
+    return retired;
+}
+
+size_t
+EntryPool::EraseSegment(ExprCacheSegmentKey segment_id) {
+    auto retired = DetachSegment(segment_id);
+    return retired.count;
 }
 
 void
@@ -241,6 +299,7 @@ EntryPool::Clear() {
     std::unique_lock lock(mutex_);
     clock_hand_ = nullptr;
     entries_.clear();
+    segment_heads_.clear();
 }
 
 void
@@ -302,8 +361,12 @@ EntryPool::EvictForPut(size_t bytes,
     const size_t entry_count =
         entries_.size() - (protected_entry->next == nullptr ? 1 : 0);
     // Give entries two second-chance passes, then select any unheld entry.
-    const size_t second_chance_scan = entry_count * 2;
-    const size_t max_scan = second_chance_scan + entry_count;
+    // Bound work under the exclusive pool lock, independent of cache size.
+    // A large admission may be rejected; later requests can retry it.
+    constexpr size_t kMaxCandidates = 1024;
+    const size_t scan_entries = std::min(entry_count, kMaxCandidates);
+    const size_t second_chance_scan = scan_entries * 2;
+    const size_t max_scan = second_chance_scan + scan_entries;
     bool can_fit = false;
     for (size_t i = 0; i < max_scan && clock_hand_ != nullptr; ++i) {
         auto& entry = *clock_hand_;
@@ -332,9 +395,10 @@ EntryPool::EvictForPut(size_t bytes,
     while (candidates != nullptr) {
         auto it = entries_.find(*candidates->key);
         LOG_DEBUG("EntryPool::EvictForPut segment_id={}, sig_hash={}",
-                  it->first.segment_id,
-                  it->first.sig_hash);
+                  it->first.segment_id.segment_id,
+                  it->first.signature);
         UnlinkClockEntry(candidates, it->second.get());
+        UnlinkSegmentEntry(it->second.get());
         entries_.erase(it);
     }
     return true;

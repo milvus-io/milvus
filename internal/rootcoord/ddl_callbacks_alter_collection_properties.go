@@ -2,7 +2,6 @@ package rootcoord
 
 import (
 	"context"
-	"strings"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -11,19 +10,20 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
+	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/proxypb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/ce"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/timestamptz"
@@ -50,14 +50,6 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 
 	if hookutil.ContainsCipherProperties(req.GetProperties(), req.GetDeleteKeys()) {
 		return merr.WrapErrParameterInvalidMsg("can not alter cipher related properties")
-	}
-
-	if err := common.ValidateNamespaceShardingEnabledNotAltered(req.GetProperties(), req.GetDeleteKeys()); err != nil {
-		return err
-	}
-
-	if err := validateNamespaceModeImmutable(req.GetProperties(), req.GetDeleteKeys()); err != nil {
-		return err
 	}
 
 	if funcutil.SliceContain(req.GetDeleteKeys(), common.EnableDynamicSchemaKey) {
@@ -229,26 +221,6 @@ func validateReservedCollectionProperties(properties []*commonpb.KeyValuePair, d
 	return nil
 }
 
-func validateNamespaceModeImmutable(properties []*commonpb.KeyValuePair, deleteKeys []string) error {
-	for _, prop := range properties {
-		if prop.GetKey() == common.NamespaceModeKey {
-			return merr.WrapErrParameterInvalidMsg("cannot alter %s via alter_collection_properties; namespace mode is immutable after collection creation", common.NamespaceModeKey)
-		}
-		if strings.EqualFold(prop.GetKey(), common.NamespaceModeKey) {
-			return merr.WrapErrParameterInvalidMsg("invalid property key %q, did you mean %q?", prop.GetKey(), common.NamespaceModeKey)
-		}
-	}
-	for _, key := range deleteKeys {
-		if key == common.NamespaceModeKey {
-			return merr.WrapErrParameterInvalidMsg("cannot delete %s; namespace mode is immutable after collection creation", common.NamespaceModeKey)
-		}
-		if strings.EqualFold(key, common.NamespaceModeKey) {
-			return merr.WrapErrParameterInvalidMsg("invalid property key %q, did you mean %q?", key, common.NamespaceModeKey)
-		}
-	}
-	return nil
-}
-
 // broadcastAlterCollectionForAlterDynamicField broadcasts the put collection message for alter dynamic field.
 func (c *Core) broadcastAlterCollectionForAlterDynamicField(ctx context.Context, req *milvuspb.AlterCollectionRequest, targetValue bool) error {
 	if len(req.GetProperties()) != 1 {
@@ -345,7 +317,7 @@ func (c *Core) broadcastAlterCollectionForAlterDynamicField(ctx context.Context,
 // broadcastDisableDynamicField removes the $meta field to disable dynamic schema.
 func (c *Core) broadcastDisableDynamicField(ctx context.Context, req *milvuspb.AlterCollectionRequest, coll *model.Collection, bc broadcaster.BroadcastAPI) error {
 	// Find and remove $meta field, record its ID for cascade index cleanup.
-	fields := model.MarshalFieldModels(coll.Fields)
+	fields := model.CloneFields(coll.Fields)
 	var dynamicFieldID int64
 	newFields := make([]*schemapb.FieldSchema, 0, len(fields))
 	for _, f := range fields {
@@ -451,35 +423,24 @@ func (c *Core) getAlterLoadConfigOfAlterCollection(oldProps []*commonpb.KeyValue
 func (c *DDLCallback) alterCollectionV2AckCallback(ctx context.Context, result message.BroadcastResultAlterCollectionMessageV2) error {
 	header := result.Message.Header()
 	body := result.Message.MustBody()
-	if err := c.meta.AlterCollection(ctx, result); err != nil {
+	if messageutil.IsSchemaChange(header) {
+		if err := c.prepareAndPublishCollectionSchema(ctx, result); err != nil {
+			if errors.Is(err, errAlterCollectionNotFound) {
+				return nil
+			}
+			return err
+		}
+	} else if err := c.meta.AlterCollection(ctx, result); err != nil {
 		if errors.Is(err, errAlterCollectionNotFound) {
 			mlog.Warn(ctx, "alter a non-existent collection, ignore it", mlog.FieldMessage(result.Message))
 			return nil
 		}
 		return merr.Wrap(err, "failed to alter collection")
 	}
-	// Refresh datacoord's cached collection schema BEFORE the bound index meta
-	// becomes visible: creating the index signals the index inspector, whose
-	// function-output-field guard reads that cached schema — on a stale view it
-	// would schedule doomed builds on segments that have no binlog for the new
-	// field yet. The schema push depends only on rootcoord meta (updated above),
-	// never on index meta, so this order is always safe.
-	if err := c.broker.BroadcastAlteredCollection(ctx, header.CollectionId); err != nil {
-		return merr.Wrap(err, "failed to broadcast altered collection")
-	}
-	if err := c.applyBoundFieldIndexesInline(ctx, result); err != nil {
-		return err
-	}
 	if body.Updates.AlterLoadConfig != nil {
-		resp, err := c.mixCoord.UpdateLoadConfig(ctx, &querypb.UpdateLoadConfigRequest{
-			CollectionIDs:  []int64{header.CollectionId},
-			ReplicaNumber:  body.Updates.AlterLoadConfig.ReplicaNumber,
-			ResourceGroups: body.Updates.AlterLoadConfig.ResourceGroups,
-		})
+		err := qvresource.Resource().LoadManager.UpdateReplicaConfig(ctx, header.CollectionId,
+			body.Updates.AlterLoadConfig.ReplicaNumber, body.Updates.AlterLoadConfig.ResourceGroups)
 		if err != nil {
-			return merr.Wrap(err, "failed to update load config")
-		}
-		if err := merr.CheckRPCCall(resp, err); err != nil {
 			if !errors.Is(err, merr.ErrResourceGroupNotFound) {
 				return merr.Wrap(err, "failed to update load config")
 			}
@@ -508,6 +469,38 @@ func (c *DDLCallback) alterCollectionV2AckCallback(ctx context.Context, result m
 	return c.ExpireCaches(ctx, header)
 }
 
+// prepareAndPublishCollectionSchema runs in the original ALTER callback. Its
+// durable WAL task is the preparation source; no nested broadcast is needed.
+func (c *DDLCallback) prepareAndPublishCollectionSchema(ctx context.Context, result message.BroadcastResultAlterCollectionMessageV2) error {
+	id := result.Message.Header().CollectionId
+	published, err := c.meta.GetCollectionByIDWithMaxTs(ctx, id)
+	if err != nil {
+		if errors.Is(err, merr.ErrCollectionNotFound) {
+			return errAlterCollectionNotFound
+		}
+		return err
+	}
+	resources := qvresource.Resource()
+	// Publication may have succeeded before a cache invalidation failed. Replaying
+	// that callback must not wait for a retired schema or overwrite newer metadata.
+	if published.UpdateTimestamp >= result.GetMaxTimeTick() {
+		resources.PublishCollectionSchema(id, published.SchemaVersion)
+		return nil
+	}
+	if err := c.applyBoundFieldIndexesInline(ctx, result); err != nil {
+		return err
+	}
+	updates := result.Message.MustBody().GetUpdates()
+	if err := resources.PrepareSchema(ctx, id, published.ToCollectionSchemaPB(), updates.GetSchema()); err != nil {
+		return merr.Wrap(err, "prepare collection schema QueryViews")
+	}
+	if err := c.meta.AlterCollection(ctx, result); err != nil {
+		return merr.Wrap(err, "publish collection schema")
+	}
+	resources.PublishCollectionSchema(id, updates.GetSchema().GetVersion())
+	return nil
+}
+
 // applyBoundFieldIndexesInline creates the index meta bound to a newly added
 // function-output field by inlining the CreateIndex ack callback, same pattern as
 // cascadeDropFieldIndexesInline. The FieldIndex was fully materialized (id/name
@@ -523,6 +516,10 @@ func (c *DDLCallback) applyBoundFieldIndexesInline(ctx context.Context, result m
 		return nil
 	}
 
+	controlChannel, err := cchannel.Get(ctx)
+	if err != nil {
+		return err
+	}
 	controlChannelResult := result.GetControlChannelResult()
 	for _, fieldIndex := range boundFieldIndexes {
 		indexInfo := fieldIndex.GetIndexInfo()
@@ -543,12 +540,12 @@ func (c *DDLCallback) applyBoundFieldIndexesInline(ctx context.Context, result m
 			WithBody(&message.CreateIndexMessageBody{
 				FieldIndex: fieldIndex,
 			}).
-			WithBroadcast([]string{streaming.WAL().ControlChannel()}).
+			WithBroadcast([]string{controlChannel}).
 			MustBuildBroadcast().
 			WithBroadcastID(result.Message.BroadcastHeader().BroadcastID)
 
 		if err := registry.CallMessageAckCallback(ctx, createIndexMsg, map[string]*message.AppendResult{
-			streaming.WAL().ControlChannel(): controlChannelResult,
+			controlChannel: controlChannelResult,
 		}); err != nil {
 			return merr.Wrap(err, "failed to apply bound field index")
 		}
@@ -597,6 +594,10 @@ func (c *DDLCallback) cascadeDropFieldIndexesInline(ctx context.Context, result 
 		return nil
 	}
 
+	controlChannel, err := cchannel.Get(ctx)
+	if err != nil {
+		return err
+	}
 	controlChannelResult := result.GetControlChannelResult()
 	dropIndexMsg := message.NewDropIndexMessageBuilderV2().
 		WithHeader(&message.DropIndexMessageHeader{
@@ -604,12 +605,12 @@ func (c *DDLCallback) cascadeDropFieldIndexesInline(ctx context.Context, result 
 			IndexIds:     indexIDs,
 		}).
 		WithBody(&message.DropIndexMessageBody{}).
-		WithBroadcast([]string{streaming.WAL().ControlChannel()}).
+		WithBroadcast([]string{controlChannel}).
 		MustBuildBroadcast().
 		WithBroadcastID(result.Message.BroadcastHeader().BroadcastID)
 
 	if err := registry.CallMessageAckCallback(ctx, dropIndexMsg, map[string]*message.AppendResult{
-		streaming.WAL().ControlChannel(): controlChannelResult,
+		controlChannel: controlChannelResult,
 	}); err != nil {
 		return errors.Wrap(err, "failed to cascade drop field indexes")
 	}

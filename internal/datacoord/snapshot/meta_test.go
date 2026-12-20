@@ -19,14 +19,20 @@ package snapshot
 import (
 	"context"
 	"fmt"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -34,32 +40,122 @@ import (
 	kv_datacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type snapshotExportCatalogFake struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 
-	mu         sync.Mutex
-	jobs       map[int64]*datapb.ExportSnapshotJob
-	listErr    error
-	saveErr    error
-	dropErr    error
-	beforeSave func(*datapb.ExportSnapshotJob)
+	mu                  sync.Mutex
+	jobs                map[int64]*datapb.ExportSnapshotJob
+	tasks               map[int64]map[int64]*datapb.SnapshotExportCopyTask
+	taskSaveErr         error
+	taskSaveResponseErr error // Inject an ambiguous result after committing the task records.
+	taskListErr         error
+	taskWrites          int
+	listErr             error
+	saveErr             error
+	dropErr             error
+	beforeSave          func(*snapshotExportJobView)
 }
 
-func newSnapshotExportCatalogFake(jobs ...*datapb.ExportSnapshotJob) *snapshotExportCatalogFake {
-	catalog := &snapshotExportCatalogFake{jobs: make(map[int64]*datapb.ExportSnapshotJob)}
+func newSnapshotExportCatalogFake(jobs ...*snapshotExportJobView) *snapshotExportCatalogFake {
+	catalog := &snapshotExportCatalogFake{jobs: make(map[int64]*datapb.ExportSnapshotJob), tasks: make(map[int64]map[int64]*datapb.SnapshotExportCopyTask)}
 	for _, job := range jobs {
 		if job != nil {
-			catalog.jobs[job.GetJobId()] = proto.Clone(job).(*datapb.ExportSnapshotJob)
+			record := exportJobRecord(job.record)
+			// Fixtures with tasks describe a complete plan unless a partition size is explicit.
+			if job.record.GetCopySegmentsPerTask() == 0 {
+				record.CopyPlanComplete = job.record.GetCopyPlanComplete() || len(job.copyTasks) > 0
+				for _, task := range job.copyTasks {
+					record.CopySegmentCount = max(record.CopySegmentCount, task.GetSegmentEnd())
+				}
+			}
+			job.record.CopyPlanComplete, job.record.CopySegmentCount = record.CopyPlanComplete, record.CopySegmentCount
+			catalog.jobs[job.record.GetJobId()] = record
+			catalog.tasks[job.record.GetJobId()] = make(map[int64]*datapb.SnapshotExportCopyTask)
+			for _, task := range exportTaskRecords(job) {
+				catalog.tasks[job.record.GetJobId()][task.GetTaskId()] = task
+			}
 		}
 	}
 	return catalog
+}
+
+// Update applies the export snapshot job and task writes. One Update that
+// writes tasks is one SaveExportSnapshotTasks, as snapshotExportMeta.save
+// composes it.
+func (c *snapshotExportCatalogFake) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	var (
+		jobID   int64
+		job     *datapb.ExportSnapshotJob
+		tasks   []*datapb.SnapshotExportCopyTask
+		removed []int64
+	)
+	for _, action := range actions {
+		switch entry := action.Entry.(type) {
+		case metastore.Subtree:
+			id, err := strconv.ParseInt(entry.Coordinate[0], 10, 64)
+			if err != nil {
+				return err
+			}
+			if err := c.DropExportSnapshotTasks(ctx, id); err != nil {
+				return err
+			}
+		case *metastore.ExportSnapshotTask:
+			jobID = entry.JobID
+			if action.Type == metastore.ActionDelete {
+				removed = append(removed, entry.Task.GetTaskId())
+			} else {
+				tasks = append(tasks, entry.Task)
+			}
+		case *datapb.ExportSnapshotJob:
+			if action.Type == metastore.ActionDelete {
+				if err := c.DropExportSnapshotJob(ctx, entry.GetJobId()); err != nil {
+					return err
+				}
+				continue
+			}
+			jobID, job = entry.GetJobId(), entry
+		}
+	}
+	switch {
+	case len(tasks) != 0 || len(removed) != 0:
+		return c.SaveExportSnapshotTasks(ctx, jobID, job, tasks, removed)
+	case job != nil:
+		return c.SaveExportSnapshotJob(ctx, job)
+	}
+	return nil
+}
+
+// List lists the export snapshot jobs, or the tasks of one job.
+func (c *snapshotExportCatalogFake) List(ctx context.Context, t *metastore.ModelType, coordinate []string, _ metastore.ListOptions) (metastore.ListResult, error) {
+	var res metastore.ListResult
+	if t == metastore.ExportSnapshotTaskType {
+		jobID, err := strconv.ParseInt(coordinate[0], 10, 64)
+		if err != nil {
+			return res, err
+		}
+		tasks, err := c.ListExportSnapshotTasks(ctx, jobID)
+		for _, task := range tasks {
+			res.Values = append(res.Values, &metastore.ExportSnapshotTask{JobID: jobID, Task: task})
+		}
+		return res, err
+	}
+	jobs, err := c.ListExportSnapshotJobs(ctx)
+	if err != nil {
+		return metastore.ListResult{}, err
+	}
+	for _, job := range jobs {
+		res.Values = append(res.Values, job)
+	}
+	return res, nil
 }
 
 func (c *snapshotExportCatalogFake) SaveExportSnapshotJob(_ context.Context, job *datapb.ExportSnapshotJob) error {
@@ -71,7 +167,7 @@ func (c *snapshotExportCatalogFake) SaveExportSnapshotJob(_ context.Context, job
 		return saveErr
 	}
 	if beforeSave != nil {
-		beforeSave(proto.Clone(job).(*datapb.ExportSnapshotJob))
+		beforeSave(&snapshotExportJobView{record: proto.Clone(job).(*datapb.ExportSnapshotJob)})
 	}
 	c.mu.Lock()
 	c.jobs[job.GetJobId()] = proto.Clone(job).(*datapb.ExportSnapshotJob)
@@ -100,6 +196,163 @@ func (c *snapshotExportCatalogFake) DropExportSnapshotJob(_ context.Context, job
 	}
 	delete(c.jobs, jobID)
 	return nil
+}
+
+func (c *snapshotExportCatalogFake) SaveExportSnapshotTasks(_ context.Context, jobID int64, job *datapb.ExportSnapshotJob, tasks []*datapb.SnapshotExportCopyTask, removed []int64) error {
+	c.mu.Lock()
+	err, hook := c.saveErr, c.beforeSave
+	if c.taskSaveErr != nil {
+		err = c.taskSaveErr
+	}
+	var snapshot *datapb.ExportSnapshotJob
+	if hook != nil {
+		snapshot = job
+		if snapshot == nil {
+			snapshot = c.jobs[jobID]
+		}
+		snapshot = proto.Clone(snapshot).(*datapb.ExportSnapshotJob)
+	}
+	c.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if hook != nil {
+		hook(&snapshotExportJobView{record: snapshot})
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.taskWrites++
+	if job != nil {
+		c.jobs[jobID] = proto.Clone(job).(*datapb.ExportSnapshotJob)
+	}
+	if c.tasks[jobID] == nil {
+		c.tasks[jobID] = make(map[int64]*datapb.SnapshotExportCopyTask)
+	}
+	for _, task := range tasks {
+		c.tasks[jobID][task.GetTaskId()] = proto.Clone(task).(*datapb.SnapshotExportCopyTask)
+	}
+	for _, id := range removed {
+		delete(c.tasks[jobID], id)
+	}
+	return c.taskSaveResponseErr
+}
+
+func (c *snapshotExportCatalogFake) ListExportSnapshotTasks(_ context.Context, jobID int64) ([]*datapb.SnapshotExportCopyTask, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.taskListErr != nil {
+		return nil, c.taskListErr
+	}
+	var result []*datapb.SnapshotExportCopyTask
+	for _, task := range c.tasks[jobID] {
+		result = append(result, proto.Clone(task).(*datapb.SnapshotExportCopyTask))
+	}
+	return result, nil
+}
+
+func (c *snapshotExportCatalogFake) DropExportSnapshotTasks(_ context.Context, jobID int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.dropErr != nil {
+		return c.dropErr
+	}
+	delete(c.tasks, jobID)
+	return nil
+}
+
+// snapshotCatalogHook stands in for the snapshot records of a zero
+// kv_datacoord.Catalog: while registered, a snapshot save calls save, a
+// snapshot delete calls drop and a snapshot List calls list. A nil hook
+// accepts the write, or lists nothing. Several hooks may be registered; the
+// latest one that handles an operation wins.
+type snapshotCatalogHook struct {
+	save func(ctx context.Context, info *datapb.SnapshotInfo) error
+	drop func(ctx context.Context, collectionID, snapshotID int64) error
+	list func(ctx context.Context) ([]*datapb.SnapshotInfo, error)
+}
+
+var snapshotCatalogPatch struct {
+	mu     sync.Mutex
+	hooks  []*snapshotCatalogHook
+	mocker []*mockey.Mocker
+}
+
+// patchSnapshotCatalog registers h; UnPatch removes it.
+func patchSnapshotCatalog(h *snapshotCatalogHook) *snapshotCatalogHook {
+	p := &snapshotCatalogPatch
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.hooks = append(p.hooks, h)
+	if len(p.mocker) == 0 {
+		p.mocker = []*mockey.Mocker{
+			mockey.Mock((*kv_datacoord.Catalog).Update).To(snapshotCatalogUpdate).Build(),
+			mockey.Mock((*kv_datacoord.Catalog).List).To(snapshotCatalogList).Build(),
+		}
+	}
+	return h
+}
+
+func (h *snapshotCatalogHook) UnPatch() {
+	p := &snapshotCatalogPatch
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i, hook := range p.hooks {
+		if hook == h {
+			p.hooks = append(p.hooks[:i], p.hooks[i+1:]...)
+			break
+		}
+	}
+	if len(p.hooks) == 0 {
+		for _, m := range p.mocker {
+			m.UnPatch()
+		}
+		p.mocker = nil
+	}
+}
+
+func snapshotCatalogHookFor(pick func(*snapshotCatalogHook) bool) *snapshotCatalogHook {
+	p := &snapshotCatalogPatch
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := len(p.hooks) - 1; i >= 0; i-- {
+		if pick(p.hooks[i]) {
+			return p.hooks[i]
+		}
+	}
+	return nil
+}
+
+func snapshotCatalogUpdate(ctx context.Context, actions ...metastore.UpdateAction) error {
+	for _, action := range actions {
+		info := action.Entry.(*datapb.SnapshotInfo)
+		if action.Type == metastore.ActionDelete {
+			if h := snapshotCatalogHookFor(func(h *snapshotCatalogHook) bool { return h.drop != nil }); h != nil {
+				if err := h.drop(ctx, info.GetCollectionId(), info.GetId()); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if h := snapshotCatalogHookFor(func(h *snapshotCatalogHook) bool { return h.save != nil }); h != nil {
+			if err := h.save(ctx, info); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func snapshotCatalogList(ctx context.Context, _ *metastore.ModelType, _ []string, _ metastore.ListOptions) (metastore.ListResult, error) {
+	var res metastore.ListResult
+	h := snapshotCatalogHookFor(func(h *snapshotCatalogHook) bool { return h.list != nil })
+	if h == nil {
+		return res, nil
+	}
+	infos, err := h.list(ctx)
+	for _, info := range infos {
+		res.Values = append(res.Values, info)
+	}
+	return res, err
 }
 
 // waitForRefIndexLoaded waits for a specific RefIndex to be loaded with timeout.
@@ -218,84 +471,86 @@ func TestDeriveSnapshotRootPath(t *testing.T) {
 
 func TestSnapshotExportMeta_DurableUpdatesAndDefensiveCopies(t *testing.T) {
 	ctx := context.Background()
-	job := &datapb.ExportSnapshotJob{
-		JobId:          9001,
-		SnapshotName:   "snapshot-1",
-		CollectionId:   100,
-		CollectionName: "collection-1",
-		ExternalSpec:   `{"extfs":{"access_key_id":"AK","access_key_value":"SK"}}`,
-		State:          datapb.ExportSnapshotJobState_ExportSnapshotJobPending,
+	job := &snapshotExportJobView{
+		record: &datapb.ExportSnapshotJob{
+			JobId:          9001,
+			SnapshotName:   "snapshot-1",
+			CollectionId:   100,
+			CollectionName: "collection-1",
+			ExternalSpec:   `{"extfs":{"access_key_id":"AK","access_key_value":"SK"}}`,
+			State:          datapb.ExportSnapshotJobState_ExportSnapshotJobPending,
+		},
 	}
 	catalog := newSnapshotExportCatalogFake(job)
 	meta, err := NewSnapshotExportMeta(ctx, catalog)
 	require.NoError(t, err)
 
-	loaded, ok := meta.GetJob(job.GetJobId())
+	loaded, ok := meta.GetJob(job.record.GetJobId())
 	require.True(t, ok)
-	loaded.Progress = 77
-	unchanged, ok := meta.GetJob(job.GetJobId())
+	loaded.record.Progress = 77
+	unchanged, ok := meta.GetJob(job.record.GetJobId())
 	require.True(t, ok)
-	assert.Zero(t, unchanged.GetProgress())
+	assert.Zero(t, unchanged.record.GetProgress())
 
-	var retained *datapb.ExportSnapshotJob
-	catalog.beforeSave = func(persisting *datapb.ExportSnapshotJob) {
-		cached, exists := meta.GetJob(job.GetJobId())
+	var retained *snapshotExportJobView
+	catalog.beforeSave = func(persisting *snapshotExportJobView) {
+		cached, exists := meta.GetJob(job.record.GetJobId())
 		require.True(t, exists)
-		assert.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobPending, cached.GetState())
-		assert.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting, persisting.GetState())
+		assert.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobPending, cached.record.GetState())
+		assert.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting, persisting.record.GetState())
 	}
-	updated, applied, err := meta.UpdateJob(ctx, job.GetJobId(), func(candidate *datapb.ExportSnapshotJob) (bool, error) {
+	updated, applied, err := meta.UpdateJob(ctx, job.record.GetJobId(), func(candidate *snapshotExportJobView) (bool, error) {
 		retained = candidate
-		candidate.State = datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting
-		candidate.Progress = 5
+		candidate.record.State = datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting
+		candidate.record.Progress = 5
 		return false, nil
 	})
 	require.NoError(t, err)
 	require.True(t, applied)
-	assert.Equal(t, int32(5), updated.GetProgress())
+	assert.Equal(t, int32(5), updated.record.GetProgress())
 
-	retained.Progress = 90
-	cached, ok := meta.GetJob(job.GetJobId())
+	retained.record.Progress = 90
+	cached, ok := meta.GetJob(job.record.GetJobId())
 	require.True(t, ok)
-	assert.Equal(t, int32(5), cached.GetProgress())
+	assert.Equal(t, int32(5), cached.record.GetProgress())
 
 	catalog.beforeSave = nil
 	saveErr := errors.New("etcd unavailable")
 	catalog.saveErr = saveErr
-	_, applied, err = meta.UpdateJob(ctx, job.GetJobId(), func(candidate *datapb.ExportSnapshotJob) (bool, error) {
-		candidate.Progress = 10
+	_, applied, err = meta.UpdateJob(ctx, job.record.GetJobId(), func(candidate *snapshotExportJobView) (bool, error) {
+		candidate.record.Progress = 10
 		return false, nil
 	})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, errSnapshotExportJobPersistence)
 	assert.ErrorIs(t, err, saveErr)
 	assert.False(t, applied)
-	cached, ok = meta.GetJob(job.GetJobId())
+	cached, ok = meta.GetJob(job.record.GetJobId())
 	require.True(t, ok)
-	assert.Equal(t, int32(5), cached.GetProgress())
+	assert.Equal(t, int32(5), cached.record.GetProgress())
 
 	catalog.saveErr = nil
-	updated, applied, err = meta.UpdateJob(ctx, job.GetJobId(), func(candidate *datapb.ExportSnapshotJob) (bool, error) {
-		candidate.State = datapb.ExportSnapshotJobState_ExportSnapshotJobFailed
-		candidate.ExternalSpec = ""
+	updated, applied, err = meta.UpdateJob(ctx, job.record.GetJobId(), func(candidate *snapshotExportJobView) (bool, error) {
+		candidate.record.State = datapb.ExportSnapshotJobState_ExportSnapshotJobFailed
+		candidate.record.ExternalSpec = ""
 		return false, nil
 	})
 	require.NoError(t, err)
 	require.True(t, applied)
-	assert.Empty(t, updated.GetExternalSpec())
+	assert.Empty(t, updated.record.GetExternalSpec())
 
-	meta.locks.Lock(job.GetJobId())
-	_, acquired, applied, err := meta.TryUpdateJob(ctx, job.GetJobId(), func(candidate *datapb.ExportSnapshotJob) (bool, error) {
-		candidate.Progress = 100
+	meta.locks.Lock(job.record.GetJobId())
+	_, acquired, applied, err := meta.TryUpdateJob(ctx, job.record.GetJobId(), func(candidate *snapshotExportJobView) (bool, error) {
+		candidate.record.Progress = 100
 		return false, nil
 	})
-	meta.locks.Unlock(job.GetJobId())
+	meta.locks.Unlock(job.record.GetJobId())
 	require.NoError(t, err)
 	assert.False(t, acquired)
 	assert.False(t, applied)
 
-	require.NoError(t, meta.DropJob(ctx, job.GetJobId()))
-	_, ok = meta.GetJob(job.GetJobId())
+	require.NoError(t, meta.DropJob(ctx, job.record.GetJobId()))
+	_, ok = meta.GetJob(job.record.GetJobId())
 	assert.False(t, ok)
 }
 
@@ -315,10 +570,10 @@ func TestSnapshotExportMeta_LoadErrors(t *testing.T) {
 
 func TestSnapshotExportMeta_ErrorAndEdgePaths(t *testing.T) {
 	t.Run("duplicate jobs fail loading", func(t *testing.T) {
-		job := &datapb.ExportSnapshotJob{JobId: 9001}
+		job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{JobId: 9001}}
 		catalog := newSnapshotExportCatalogFake()
 		mockList := mockey.Mock((*snapshotExportCatalogFake).ListExportSnapshotJobs).Return(
-			[]*datapb.ExportSnapshotJob{job, proto.Clone(job).(*datapb.ExportSnapshotJob)}, nil).Build()
+			[]*datapb.ExportSnapshotJob{job.record, proto.Clone(job.record).(*datapb.ExportSnapshotJob)}, nil).Build()
 		defer mockList.UnPatch()
 		_, err := NewSnapshotExportMeta(context.Background(), catalog)
 		require.Error(t, err)
@@ -329,37 +584,37 @@ func TestSnapshotExportMeta_ErrorAndEdgePaths(t *testing.T) {
 		meta, err := NewSnapshotExportMeta(context.Background(), newSnapshotExportCatalogFake())
 		require.NoError(t, err)
 		require.Error(t, meta.CreateJob(context.Background(), nil))
-		require.Error(t, meta.CreateJob(context.Background(), &datapb.ExportSnapshotJob{}))
-		job := &datapb.ExportSnapshotJob{JobId: 9001}
+		require.Error(t, meta.CreateJob(context.Background(), &snapshotExportJobView{record: &datapb.ExportSnapshotJob{}}))
+		job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{JobId: 9001}}
 		require.NoError(t, meta.CreateJob(context.Background(), job))
 		require.Error(t, meta.CreateJob(context.Background(), job))
 	})
 
 	t.Run("jobs with equal start time are ordered by id", func(t *testing.T) {
 		meta, err := NewSnapshotExportMeta(context.Background(), newSnapshotExportCatalogFake(
-			&datapb.ExportSnapshotJob{JobId: 9002, StartTime: 100},
-			&datapb.ExportSnapshotJob{JobId: 9001, StartTime: 100},
+			&snapshotExportJobView{record: &datapb.ExportSnapshotJob{JobId: 9002, StartTime: 100}},
+			&snapshotExportJobView{record: &datapb.ExportSnapshotJob{JobId: 9001, StartTime: 100}},
 		))
 		require.NoError(t, err)
 		jobs := meta.GetJobs()
 		require.Len(t, jobs, 2)
-		assert.Equal(t, int64(9001), jobs[0].GetJobId())
-		assert.Equal(t, int64(9002), jobs[1].GetJobId())
+		assert.Equal(t, int64(9001), jobs[0].record.GetJobId())
+		assert.Equal(t, int64(9002), jobs[1].record.GetJobId())
 	})
 
 	t.Run("missing update and failed drop preserve cache", func(t *testing.T) {
-		job := &datapb.ExportSnapshotJob{JobId: 9001}
+		job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{JobId: 9001}}
 		catalog := newSnapshotExportCatalogFake(job)
 		meta, err := NewSnapshotExportMeta(context.Background(), catalog)
 		require.NoError(t, err)
-		_, _, err = meta.UpdateJob(context.Background(), 9999, func(*datapb.ExportSnapshotJob) (bool, error) {
+		_, _, err = meta.UpdateJob(context.Background(), 9999, func(*snapshotExportJobView) (bool, error) {
 			return false, nil
 		})
 		require.Error(t, err)
 
 		catalog.dropErr = errors.New("catalog unavailable")
-		require.Error(t, meta.DropJob(context.Background(), job.GetJobId()))
-		_, ok := meta.GetJob(job.GetJobId())
+		require.Error(t, meta.DropJob(context.Background(), job.record.GetJobId()))
+		_, ok := meta.GetJob(job.record.GetJobId())
 		assert.True(t, ok)
 	})
 }
@@ -374,7 +629,7 @@ func saveTestSnapshots(t *testing.T, sm *SnapshotMeta, snapshots ...*snapshotsto
 	}).Build()
 
 	// Mock catalog.SaveSnapshot
-	mock2 := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).Return(nil).Build()
+	mock2 := patchSnapshotCatalog(&snapshotCatalogHook{save: func(context.Context, *datapb.SnapshotInfo) error { return nil }})
 
 	// Save all snapshots
 	for _, snapshot := range snapshots {
@@ -570,7 +825,7 @@ func TestSnapshotMeta_GetSnapshotByName_MultipleSnapshots(t *testing.T) {
 	assert.Equal(t, snapshot2.SnapshotInfo, result)
 }
 
-// --- newSnapshotMeta Tests (Mockey-based) ---
+// --- NewSnapshotMeta Tests (Mockey-based) ---
 
 func TestNewSnapshotMeta_Success_WithMockey(t *testing.T) {
 	// Arrange
@@ -580,9 +835,9 @@ func TestNewSnapshotMeta_Success_WithMockey(t *testing.T) {
 	mockChunkManager := storage.NewLocalChunkManager(objectstorage.RootPath(tempDir))
 
 	// Mock catalog.ListSnapshots to return empty list
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).ListSnapshots).To(func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{list: func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
 		return []*datapb.SnapshotInfo{}, nil
-	}).Build()
+	}})
 	defer mock1.UnPatch()
 
 	// Act
@@ -608,9 +863,9 @@ func TestNewSnapshotMeta_CatalogListError_WithMockey(t *testing.T) {
 	expectedErr := errors.New("catalog list snapshots failed")
 
 	// Mock catalog.ListSnapshots to return error
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).ListSnapshots).To(func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{list: func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
 		return nil, expectedErr
-	}).Build()
+	}})
 	defer mock1.UnPatch()
 
 	// Act
@@ -638,9 +893,9 @@ func TestNewSnapshotMeta_ReaderError_AsyncLoading_WithMockey(t *testing.T) {
 	}
 
 	// Mock catalog.ListSnapshots to return snapshot
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).ListSnapshots).To(func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{list: func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
 		return []*datapb.SnapshotInfo{snapshotInfo}, nil
-	}).Build()
+	}})
 	defer mock1.UnPatch()
 
 	// Mock SnapshotReader.ReadSnapshot to return error
@@ -688,9 +943,9 @@ func TestSnapshotMeta_Reload_Success_WithMockey(t *testing.T) {
 	snapshotInfo := snapshotData.SnapshotInfo
 
 	// Mock catalog.ListSnapshots
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).ListSnapshots).To(func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{list: func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
 		return []*datapb.SnapshotInfo{snapshotInfo}, nil
-	}).Build()
+	}})
 	defer mock1.UnPatch()
 
 	// Mock SnapshotReader.ReadSnapshot - now called with metadataFilePath instead of collection/snapshot IDs
@@ -731,9 +986,9 @@ func TestSnapshotMeta_Reload_CatalogError_WithMockey(t *testing.T) {
 	expectedErr := errors.New("catalog error")
 
 	// Mock catalog.ListSnapshots to return error
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).ListSnapshots).To(func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{list: func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
 		return nil, expectedErr
-	}).Build()
+	}})
 	defer mock1.UnPatch()
 
 	// Act
@@ -781,9 +1036,9 @@ func TestSnapshotMeta_Reload_Concurrent_MultipleSnapshots(t *testing.T) {
 	}
 
 	// Mock catalog.ListSnapshots
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).ListSnapshots).To(func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{list: func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
 		return snapshotInfos, nil
-	}).Build()
+	}})
 	defer mock1.UnPatch()
 
 	// Mock SnapshotReader.ReadSnapshot - will be called with metadataFilePath (fast path)
@@ -857,9 +1112,9 @@ func TestSnapshotMeta_Reload_Concurrent_PartialFailure(t *testing.T) {
 	}
 
 	// Mock catalog.ListSnapshots
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).ListSnapshots).To(func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{list: func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
 		return snapshotInfos, nil
-	}).Build()
+	}})
 	defer mock1.UnPatch()
 
 	// Mock SnapshotReader.ReadSnapshot - fail on second snapshot (s3://bucket/1002)
@@ -918,9 +1173,9 @@ func TestSnapshotMeta_Reload_EmptyList_WithMockey(t *testing.T) {
 	sm := CreateTestSnapshotMeta(t)
 
 	// Mock catalog.ListSnapshots to return empty list
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).ListSnapshots).To(func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{list: func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
 		return []*datapb.SnapshotInfo{}, nil
-	}).Build()
+	}})
 	defer mock1.UnPatch()
 
 	// Act
@@ -943,9 +1198,9 @@ func setupSnapshotViaSaveSnapshot(t *testing.T, sm *SnapshotMeta, snapshotData *
 	metadataFilePath := "s3://bucket/snapshots/test/metadata.json"
 
 	// Mock catalog.SaveSnapshot to succeed
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).To(func(ctx context.Context, snapshot *datapb.SnapshotInfo) error {
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{save: func(ctx context.Context, snapshot *datapb.SnapshotInfo) error {
 		return nil
-	}).Build()
+	}})
 
 	// Mock SnapshotWriter.Save to succeed
 	mock2 := mockey.Mock((*snapshotstorage.SnapshotWriter).Save).To(func(ctx context.Context, snapshot *snapshotstorage.SnapshotData) (string, error) {
@@ -980,7 +1235,7 @@ func TestSnapshotMeta_SaveSnapshot_Success_WithMockey(t *testing.T) {
 	defer mock1.UnPatch()
 
 	// Mock catalog.SaveSnapshot - called twice in 2PC (PENDING then COMMITTED)
-	mock2 := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).To(func(ctx context.Context, snapshotInfo *datapb.SnapshotInfo) error {
+	mock2 := patchSnapshotCatalog(&snapshotCatalogHook{save: func(ctx context.Context, snapshotInfo *datapb.SnapshotInfo) error {
 		catalogSaveCalls++
 		if catalogSaveCalls == 1 {
 			// Phase 1: PENDING state
@@ -991,7 +1246,7 @@ func TestSnapshotMeta_SaveSnapshot_Success_WithMockey(t *testing.T) {
 			assert.Equal(t, metadataFilePath, snapshotInfo.S3Location)
 		}
 		return nil
-	}).Build()
+	}})
 	defer mock2.UnPatch()
 
 	// Act
@@ -1020,9 +1275,9 @@ func TestSnapshotMeta_SaveSnapshot_WriterError_WithMockey(t *testing.T) {
 	expectedErr := errors.New("writer failed")
 
 	// Mock catalog.SaveSnapshot for Phase 1 (PENDING)
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).To(func(ctx context.Context, snapshotInfo *datapb.SnapshotInfo) error {
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{save: func(ctx context.Context, snapshotInfo *datapb.SnapshotInfo) error {
 		return nil
-	}).Build()
+	}})
 	defer mock1.UnPatch()
 
 	// Mock SnapshotWriter.Save to return error (S3 write fails after Phase 1)
@@ -1048,9 +1303,9 @@ func TestSnapshotMeta_SaveSnapshot_CatalogPhase1Error_WithMockey(t *testing.T) {
 	expectedErr := errors.New("catalog failed")
 
 	// Mock catalog.SaveSnapshot to return error on Phase 1
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).To(func(ctx context.Context, snapshotInfo *datapb.SnapshotInfo) error {
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{save: func(ctx context.Context, snapshotInfo *datapb.SnapshotInfo) error {
 		return expectedErr
-	}).Build()
+	}})
 	defer mock1.UnPatch()
 
 	// Act
@@ -1072,13 +1327,13 @@ func TestSnapshotMeta_SaveSnapshot_CatalogPhase2Error_WithMockey(t *testing.T) {
 	catalogSaveCalls := 0
 
 	// Mock catalog.SaveSnapshot - succeed on Phase 1, fail on Phase 2
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).To(func(ctx context.Context, snapshotInfo *datapb.SnapshotInfo) error {
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{save: func(ctx context.Context, snapshotInfo *datapb.SnapshotInfo) error {
 		catalogSaveCalls++
 		if catalogSaveCalls == 1 {
 			return nil // Phase 1 succeeds
 		}
 		return expectedErr // Phase 2 fails
-	}).Build()
+	}})
 	defer mock1.UnPatch()
 
 	// Mock SnapshotWriter.Save to succeed
@@ -1113,18 +1368,18 @@ func TestSnapshotMeta_DropSnapshot_Success_WithMockey(t *testing.T) {
 	setupSnapshotViaSaveSnapshot(t, sm, snapshotData)
 
 	// Mock catalog.SaveSnapshot (for marking as Deleting - two-phase delete)
-	mock0 := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).To(func(ctx context.Context, snapshot *datapb.SnapshotInfo) error {
+	mock0 := patchSnapshotCatalog(&snapshotCatalogHook{save: func(ctx context.Context, snapshot *datapb.SnapshotInfo) error {
 		assert.Equal(t, datapb.SnapshotState_SnapshotStateDeleting, snapshot.GetState())
 		return nil
-	}).Build()
+	}})
 	defer mock0.UnPatch()
 
 	// Mock catalog.DropSnapshot
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).DropSnapshot).To(func(ctx context.Context, collectionID, snapshotID int64) error {
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{drop: func(ctx context.Context, collectionID, snapshotID int64) error {
 		assert.Equal(t, int64(100), collectionID)
 		assert.Equal(t, int64(1), snapshotID)
 		return nil
-	}).Build()
+	}})
 	defer mock1.UnPatch()
 
 	// Mock SnapshotWriter.Drop - now takes metadataFilePath instead of collectionID/snapshotID
@@ -1177,9 +1432,9 @@ func TestSnapshotMeta_DropSnapshot_CatalogDropError_WithMockey(t *testing.T) {
 	setupSnapshotViaSaveSnapshot(t, sm, snapshotData)
 
 	// Mock catalog.SaveSnapshot (for marking as Deleting - two-phase delete)
-	mock0 := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).To(func(ctx context.Context, snapshot *datapb.SnapshotInfo) error {
+	mock0 := patchSnapshotCatalog(&snapshotCatalogHook{save: func(ctx context.Context, snapshot *datapb.SnapshotInfo) error {
 		return nil
-	}).Build()
+	}})
 	defer mock0.UnPatch()
 
 	// Mock SnapshotWriter.Drop to succeed (S3 deletion succeeds)
@@ -1189,9 +1444,9 @@ func TestSnapshotMeta_DropSnapshot_CatalogDropError_WithMockey(t *testing.T) {
 	defer mock2.UnPatch()
 
 	// Mock catalog.DropSnapshot to return error (catalog cleanup fails after S3 deletion)
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).DropSnapshot).To(func(ctx context.Context, collectionID, snapshotID int64) error {
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{drop: func(ctx context.Context, collectionID, snapshotID int64) error {
 		return errors.New("catalog drop failed")
-	}).Build()
+	}})
 	defer mock1.UnPatch()
 
 	// Act
@@ -1220,10 +1475,10 @@ func TestSnapshotMeta_DropSnapshot_WriterError_WithMockey(t *testing.T) {
 	setupSnapshotViaSaveSnapshot(t, sm, snapshotData)
 
 	// Mock catalog.SaveSnapshot (for marking as Deleting - two-phase delete)
-	mock0 := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).To(func(ctx context.Context, snapshot *datapb.SnapshotInfo) error {
+	mock0 := patchSnapshotCatalog(&snapshotCatalogHook{save: func(ctx context.Context, snapshot *datapb.SnapshotInfo) error {
 		assert.Equal(t, datapb.SnapshotState_SnapshotStateDeleting, snapshot.GetState())
 		return nil
-	}).Build()
+	}})
 	defer mock0.UnPatch()
 
 	// Mock SnapshotWriter.Drop to return error - now takes metadataFilePath
@@ -1258,9 +1513,9 @@ func TestSnapshotMeta_DropSnapshot_MarkDeletingError_WithMockey(t *testing.T) {
 	setupSnapshotViaSaveSnapshot(t, sm, snapshotData)
 
 	// Mock catalog.SaveSnapshot to return error (marking as Deleting fails)
-	mock0 := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).To(func(ctx context.Context, snapshot *datapb.SnapshotInfo) error {
+	mock0 := patchSnapshotCatalog(&snapshotCatalogHook{save: func(ctx context.Context, snapshot *datapb.SnapshotInfo) error {
 		return expectedErr
-	}).Build()
+	}})
 	defer mock0.UnPatch()
 
 	// Act
@@ -1453,9 +1708,9 @@ func TestSnapshotMeta_Reload_LegacyFormat_NoPrecomputedIDs(t *testing.T) {
 	}
 
 	// Mock catalog.ListSnapshots
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).ListSnapshots).To(func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{list: func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
 		return []*datapb.SnapshotInfo{snapshotInfo}, nil
-	}).Build()
+	}})
 	defer mock1.UnPatch()
 
 	// Mock SnapshotReader.ReadSnapshot - only called once with metadataFilePath
@@ -1513,9 +1768,9 @@ func TestSnapshotMeta_Reload_MixedFormats(t *testing.T) {
 	snapshotInfos := []*datapb.SnapshotInfo{newFormatInfo, legacyFormatInfo}
 
 	// Mock catalog.ListSnapshots
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).ListSnapshots).To(func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{list: func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
 		return snapshotInfos, nil
-	}).Build()
+	}})
 	defer mock1.UnPatch()
 
 	// Track calls for each snapshot by S3Location using sync.Map for concurrent safety
@@ -1616,9 +1871,9 @@ func TestSnapshotMeta_Reload_SkipPendingAndDeletingState_WithMockey(t *testing.T
 	}
 
 	// Mock catalog.ListSnapshots - return all three snapshots
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).ListSnapshots).To(func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{list: func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
 		return []*datapb.SnapshotInfo{committedSnapshot, pendingSnapshot, deletingSnapshot}, nil
-	}).Build()
+	}})
 	defer mock1.UnPatch()
 
 	// Mock SnapshotReader.ReadSnapshot - should only be called for committed snapshot
@@ -1694,9 +1949,9 @@ func TestSnapshotMeta_GetDeletingSnapshots_WithMockey(t *testing.T) {
 	}
 
 	// Mock catalog.ListSnapshots
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).ListSnapshots).To(func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{list: func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
 		return []*datapb.SnapshotInfo{committedSnapshot, deletingSnapshot1, deletingSnapshot2, pendingSnapshot}, nil
-	}).Build()
+	}})
 	defer mock1.UnPatch()
 
 	// Act
@@ -1722,9 +1977,9 @@ func TestSnapshotMeta_GetDeletingSnapshots_CatalogError_WithMockey(t *testing.T)
 	expectedErr := errors.New("catalog error")
 
 	// Mock catalog.ListSnapshots to return error
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).ListSnapshots).To(func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{list: func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
 		return nil, expectedErr
-	}).Build()
+	}})
 	defer mock1.UnPatch()
 
 	// Act
@@ -1749,12 +2004,12 @@ func TestSnapshotMeta_CleanupDeletingSnapshot_Success_WithMockey(t *testing.T) {
 
 	dropCalled := false
 	// Mock catalog.DropSnapshot
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).DropSnapshot).To(func(ctx context.Context, collectionID, snapshotID int64) error {
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{drop: func(ctx context.Context, collectionID, snapshotID int64) error {
 		assert.Equal(t, snapshot.CollectionId, collectionID)
 		assert.Equal(t, snapshot.Id, snapshotID)
 		dropCalled = true
 		return nil
-	}).Build()
+	}})
 	defer mock1.UnPatch()
 
 	// Act
@@ -1778,9 +2033,9 @@ func TestSnapshotMeta_CleanupDeletingSnapshot_CatalogError_WithMockey(t *testing
 	expectedErr := errors.New("catalog drop failed")
 
 	// Mock catalog.DropSnapshot to return error
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).DropSnapshot).To(func(ctx context.Context, collectionID, snapshotID int64) error {
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{drop: func(ctx context.Context, collectionID, snapshotID int64) error {
 		return expectedErr
-	}).Build()
+	}})
 	defer mock1.UnPatch()
 
 	// Act
@@ -1841,9 +2096,9 @@ func TestSnapshotMeta_Reload_PartialFailure_SetsFailed(t *testing.T) {
 	}
 
 	// Mock catalog.ListSnapshots
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).ListSnapshots).To(func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{list: func(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
 		return []*datapb.SnapshotInfo{snapshotInfo}, nil
-	}).Build()
+	}})
 	defer mock1.UnPatch()
 
 	// Mock SnapshotReader.ReadSnapshot to always fail
@@ -1892,8 +2147,9 @@ func TestSnapshotMeta_LoadUnloadedRefIndexes_HungReadIsBoundedByTimeout(t *testi
 		State: datapb.SnapshotState_SnapshotStateCommitted,
 	}
 
-	mockList := mockey.Mock((*kv_datacoord.Catalog).ListSnapshots).Return(
-		[]*datapb.SnapshotInfo{infoHung, infoFast}, nil).Build()
+	mockList := patchSnapshotCatalog(&snapshotCatalogHook{list: func(context.Context) ([]*datapb.SnapshotInfo, error) {
+		return []*datapb.SnapshotInfo{infoHung, infoFast}, nil
+	}})
 	defer mockList.UnPatch()
 
 	// Mock ReadSnapshot to BLOCK indefinitely on hung's path until ctx is canceled,
@@ -1983,9 +2239,9 @@ func TestSnapshotMeta_SaveSnapshot_CollectsBuildIDs_AllIndexTypes(t *testing.T) 
 	defer mock1.UnPatch()
 
 	// Mock catalog.SaveSnapshot
-	mock2 := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).To(func(ctx context.Context, snapshotInfo *datapb.SnapshotInfo) error {
+	mock2 := patchSnapshotCatalog(&snapshotCatalogHook{save: func(ctx context.Context, snapshotInfo *datapb.SnapshotInfo) error {
 		return nil
-	}).Build()
+	}})
 	defer mock2.UnPatch()
 
 	// Act
@@ -2045,9 +2301,9 @@ func TestSnapshotMeta_SaveSnapshot_SkipsZeroBuildIDs(t *testing.T) {
 	defer mock1.UnPatch()
 
 	// Mock catalog.SaveSnapshot
-	mock2 := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).To(func(ctx context.Context, snapshotInfo *datapb.SnapshotInfo) error {
+	mock2 := patchSnapshotCatalog(&snapshotCatalogHook{save: func(ctx context.Context, snapshotInfo *datapb.SnapshotInfo) error {
 		return nil
-	}).Build()
+	}})
 	defer mock2.UnPatch()
 
 	// Act
@@ -2615,13 +2871,13 @@ func TestSnapshotMeta_SaveSnapshot_RollbackProtectionOnCommitFailure(t *testing.
 
 	// First catalog save (PENDING) succeeds, second (COMMITTED) fails
 	callCount := 0
-	mock2 := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).To(func(ctx context.Context, info *datapb.SnapshotInfo) error {
+	mock2 := patchSnapshotCatalog(&snapshotCatalogHook{save: func(ctx context.Context, info *datapb.SnapshotInfo) error {
 		callCount++
 		if callCount == 1 {
 			return nil // PENDING save succeeds
 		}
 		return errors.New("catalog commit failed") // COMMITTED save fails
-	}).Build()
+	}})
 	defer mock2.UnPatch()
 
 	// SaveSnapshot should fail
@@ -2666,9 +2922,9 @@ func TestSnapshotMeta_DropSnapshot_ClearsProtection(t *testing.T) {
 	assert.True(t, sm.IsSegmentCompactionProtected(segID))
 
 	// Mock catalog and writer for DropSnapshot
-	mock0 := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).Return(nil).Build()
+	mock0 := patchSnapshotCatalog(&snapshotCatalogHook{save: func(context.Context, *datapb.SnapshotInfo) error { return nil }})
 	defer mock0.UnPatch()
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).DropSnapshot).Return(nil).Build()
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{drop: func(context.Context, int64, int64) error { return nil }})
 	defer mock1.UnPatch()
 	mock2 := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
 	defer mock2.UnPatch()
@@ -2707,9 +2963,9 @@ func TestSnapshotMeta_DropSnapshot_ClearsGCProtectionForTTL0(t *testing.T) {
 	assert.False(t, sm.IsSegmentCompactionProtected(segID),
 		"precondition: TTL=0 snapshot must not set compaction protection")
 
-	mock0 := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).Return(nil).Build()
+	mock0 := patchSnapshotCatalog(&snapshotCatalogHook{save: func(context.Context, *datapb.SnapshotInfo) error { return nil }})
 	defer mock0.UnPatch()
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).DropSnapshot).Return(nil).Build()
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{drop: func(context.Context, int64, int64) error { return nil }})
 	defer mock1.UnPatch()
 	mock2 := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
 	defer mock2.UnPatch()
@@ -2749,9 +3005,9 @@ func TestSnapshotMeta_DropSnapshot_RetainsProtectionFromOtherSnapshot(t *testing
 	assert.True(t, sm.IsSegmentCompactionProtected(segID))
 
 	// Drop snap1, snap2 still protects the same segment
-	mock0 := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).Return(nil).Build()
+	mock0 := patchSnapshotCatalog(&snapshotCatalogHook{save: func(context.Context, *datapb.SnapshotInfo) error { return nil }})
 	defer mock0.UnPatch()
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).DropSnapshot).Return(nil).Build()
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{drop: func(context.Context, int64, int64) error { return nil }})
 	defer mock1.UnPatch()
 	mock2 := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
 	defer mock2.UnPatch()
@@ -2798,9 +3054,9 @@ func TestSnapshotMeta_DropSnapshot_ClearsBlockWhenRefIndexFailed(t *testing.T) {
 
 	// Drop the snapshot. Even though RefIndex never loaded, DropSnapshot must
 	// clear the collection-level block so the user can self-rescue.
-	mock0 := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).Return(nil).Build()
+	mock0 := patchSnapshotCatalog(&snapshotCatalogHook{save: func(context.Context, *datapb.SnapshotInfo) error { return nil }})
 	defer mock0.UnPatch()
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).DropSnapshot).Return(nil).Build()
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{drop: func(context.Context, int64, int64) error { return nil }})
 	defer mock1.UnPatch()
 	mock2 := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
 	defer mock2.UnPatch()
@@ -2812,16 +3068,16 @@ func TestSnapshotMeta_DropSnapshot_ClearsBlockWhenRefIndexFailed(t *testing.T) {
 		"collection must be unblocked after dropping the stuck snapshot")
 }
 
-// Regression for PR #48227 review comment #2: newSnapshotMeta must populate
+// Regression for PR #48227 review comment #2: NewSnapshotMeta must populate
 // compactionBlockedCollections before returning, otherwise DataCoord starts serving
 // compaction during the startup race window with an empty block set (fail-OPEN).
 //
 // The fail-closed guarantee is achieved by a pure in-memory synchronous
-// rebuildAllSegmentProtection call in newSnapshotMeta that imprints a collection-level
+// rebuildAllSegmentProtection call in NewSnapshotMeta that imprints a collection-level
 // block for every snapshot whose RefIndex is not yet Loaded. At startup all RefIndexes
 // are in Pending state (set by reload()), so every protected collection is blocked
 // without any S3 I/O. This test asserts the block is in place immediately after
-// newSnapshotMeta returns, with no sleep or wait.
+// NewSnapshotMeta returns, with no sleep or wait.
 func TestNewSnapshotMeta_BlockStateReadyBeforeReturn(t *testing.T) {
 	ctx := context.Background()
 	catalog := &kv_datacoord.Catalog{}
@@ -2836,8 +3092,9 @@ func TestNewSnapshotMeta_BlockStateReadyBeforeReturn(t *testing.T) {
 		S3Location:           "s3://bucket/snapshots/777/metadata/7.json",
 	}
 	// Catalog reload returns one active snapshot.
-	mockList := mockey.Mock((*kv_datacoord.Catalog).ListSnapshots).Return(
-		[]*datapb.SnapshotInfo{protected}, nil).Build()
+	mockList := patchSnapshotCatalog(&snapshotCatalogHook{list: func(context.Context) ([]*datapb.SnapshotInfo, error) {
+		return []*datapb.SnapshotInfo{protected}, nil
+	}})
 	defer mockList.UnPatch()
 
 	// Make the background loader's ReadSnapshot calls fail deterministically so the
@@ -3084,11 +3341,11 @@ func TestSnapshotMeta_DropSnapshotsByCollection_DeletesAllForCollection(t *testi
 	cleanup()
 
 	// Mock catalog.SaveSnapshot (for marking as Deleting)
-	mock0 := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).Return(nil).Build()
+	mock0 := patchSnapshotCatalog(&snapshotCatalogHook{save: func(context.Context, *datapb.SnapshotInfo) error { return nil }})
 	defer mock0.UnPatch()
 
 	// Mock catalog.DropSnapshot
-	mock1 := mockey.Mock((*kv_datacoord.Catalog).DropSnapshot).Return(nil).Build()
+	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{drop: func(context.Context, int64, int64) error { return nil }})
 	defer mock1.UnPatch()
 
 	// Mock SnapshotWriter.Drop
@@ -3237,16 +3494,16 @@ func TestSnapshotMeta_DropSnapshotsByCollection_PartialFailureReturnsError(t *te
 
 	// Mock catalog.SaveSnapshot to succeed (for marking as Deleting)
 	callCount := 0
-	mockSave := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).To(func(_ *kv_datacoord.Catalog, _ context.Context, info *datapb.SnapshotInfo) error {
+	mockSave := patchSnapshotCatalog(&snapshotCatalogHook{save: func(_ context.Context, info *datapb.SnapshotInfo) error {
 		callCount++
 		if info.GetName() == "snap_fail" {
 			return fmt.Errorf("catalog save error")
 		}
 		return nil
-	}).Build()
+	}})
 	defer mockSave.UnPatch()
 
-	mockDrop := mockey.Mock((*kv_datacoord.Catalog).DropSnapshot).Return(nil).Build()
+	mockDrop := patchSnapshotCatalog(&snapshotCatalogHook{drop: func(context.Context, int64, int64) error { return nil }})
 	defer mockDrop.UnPatch()
 
 	mockWriter := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
@@ -3318,9 +3575,9 @@ func TestSnapshotMeta_SameNameDifferentCollections(t *testing.T) {
 	assert.Equal(t, int64(200), info2.GetCollectionId())
 
 	// Drop snapshot "backup" from collection 100
-	mockSave := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).Return(nil).Build()
+	mockSave := patchSnapshotCatalog(&snapshotCatalogHook{save: func(context.Context, *datapb.SnapshotInfo) error { return nil }})
 	defer mockSave.UnPatch()
-	mockDrop := mockey.Mock((*kv_datacoord.Catalog).DropSnapshot).Return(nil).Build()
+	mockDrop := patchSnapshotCatalog(&snapshotCatalogHook{drop: func(context.Context, int64, int64) error { return nil }})
 	defer mockDrop.UnPatch()
 	mockWriter := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
 	defer mockWriter.UnPatch()
@@ -3379,9 +3636,9 @@ func TestSnapshotMeta_DropSnapshot_CollectionScoped(t *testing.T) {
 	InsertTestSnapshot(sm, snapB, []int64{3002}, nil)
 
 	// Mock catalog and writer for drop
-	mockSave := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).Return(nil).Build()
+	mockSave := patchSnapshotCatalog(&snapshotCatalogHook{save: func(context.Context, *datapb.SnapshotInfo) error { return nil }})
 	defer mockSave.UnPatch()
-	mockDrop := mockey.Mock((*kv_datacoord.Catalog).DropSnapshot).Return(nil).Build()
+	mockDrop := patchSnapshotCatalog(&snapshotCatalogHook{drop: func(context.Context, int64, int64) error { return nil }})
 	defer mockDrop.UnPatch()
 	mockWriter := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
 	defer mockWriter.UnPatch()
@@ -3634,9 +3891,9 @@ func TestSnapshotMeta_DropSnapshotsByCollection_WithMixedStates(t *testing.T) {
 	assert.Len(t, names100, 3)
 
 	// Mock all dependencies for DropSnapshot
-	mockSave := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).Return(nil).Build()
+	mockSave := patchSnapshotCatalog(&snapshotCatalogHook{save: func(context.Context, *datapb.SnapshotInfo) error { return nil }})
 	defer mockSave.UnPatch()
-	mockDrop := mockey.Mock((*kv_datacoord.Catalog).DropSnapshot).Return(nil).Build()
+	mockDrop := patchSnapshotCatalog(&snapshotCatalogHook{drop: func(context.Context, int64, int64) error { return nil }})
 	defer mockDrop.UnPatch()
 	mockWriter := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
 	defer mockWriter.UnPatch()
@@ -3803,9 +4060,9 @@ func TestSnapshotMeta_DropSnapshotsByCollection_SnapshotAlreadyRemovedFromMemory
 	}
 
 	// Mock dependencies
-	mockSave := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).Return(nil).Build()
+	mockSave := patchSnapshotCatalog(&snapshotCatalogHook{save: func(context.Context, *datapb.SnapshotInfo) error { return nil }})
 	defer mockSave.UnPatch()
-	mockDrop := mockey.Mock((*kv_datacoord.Catalog).DropSnapshot).Return(nil).Build()
+	mockDrop := patchSnapshotCatalog(&snapshotCatalogHook{drop: func(context.Context, int64, int64) error { return nil }})
 	defer mockDrop.UnPatch()
 	mockWriter := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
 	defer mockWriter.UnPatch()
@@ -4036,7 +4293,7 @@ func TestSnapshotMeta_RemoveFromSecondaryIndexes_NonExistent(t *testing.T) {
 func TestSnapshotMeta_PinSnapshot_Success(t *testing.T) {
 	ctx := context.Background()
 
-	mockSave := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).Return(nil).Build()
+	mockSave := patchSnapshotCatalog(&snapshotCatalogHook{save: func(context.Context, *datapb.SnapshotInfo) error { return nil }})
 	defer mockSave.UnPatch()
 
 	sm := &SnapshotMeta{
@@ -4085,7 +4342,7 @@ func TestSnapshotMeta_PinSnapshot_NotFound(t *testing.T) {
 func TestSnapshotMeta_PinSnapshot_WithTTL(t *testing.T) {
 	ctx := context.Background()
 
-	mockSave := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).Return(nil).Build()
+	mockSave := patchSnapshotCatalog(&snapshotCatalogHook{save: func(context.Context, *datapb.SnapshotInfo) error { return nil }})
 	defer mockSave.UnPatch()
 
 	sm := &SnapshotMeta{
@@ -4125,7 +4382,7 @@ func TestSnapshotMeta_PinSnapshot_WithTTL(t *testing.T) {
 func TestSnapshotMeta_CleanExpiredPins_CatalogError_Rollback(t *testing.T) {
 	ctx := context.Background()
 
-	mockSave := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).Return(errors.New("etcd error")).Build()
+	mockSave := patchSnapshotCatalog(&snapshotCatalogHook{save: func(context.Context, *datapb.SnapshotInfo) error { return errors.New("etcd error") }})
 	defer mockSave.UnPatch()
 
 	now := time.Now().UnixMilli()
@@ -4158,7 +4415,7 @@ func TestSnapshotMeta_CleanExpiredPins_CatalogError_Rollback(t *testing.T) {
 func TestSnapshotMeta_UnpinSnapshot_Success(t *testing.T) {
 	ctx := context.Background()
 
-	mockSave := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).Return(nil).Build()
+	mockSave := patchSnapshotCatalog(&snapshotCatalogHook{save: func(context.Context, *datapb.SnapshotInfo) error { return nil }})
 	defer mockSave.UnPatch()
 
 	sm := &SnapshotMeta{
@@ -4230,9 +4487,9 @@ func TestSnapshotMeta_DropSnapshot_ExpiredPinAllowsDrop(t *testing.T) {
 	ctx := context.Background()
 
 	// Mock all catalog operations used by DropSnapshot
-	mockSave := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).Return(nil).Build()
+	mockSave := patchSnapshotCatalog(&snapshotCatalogHook{save: func(context.Context, *datapb.SnapshotInfo) error { return nil }})
 	defer mockSave.UnPatch()
-	mockDrop := mockey.Mock((*kv_datacoord.Catalog).DropSnapshot).Return(nil).Build()
+	mockDrop := patchSnapshotCatalog(&snapshotCatalogHook{drop: func(context.Context, int64, int64) error { return nil }})
 	defer mockDrop.UnPatch()
 	mockWriterDrop := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
 	defer mockWriterDrop.UnPatch()
@@ -4299,7 +4556,7 @@ func TestSnapshotMeta_DropSnapshot_CatalogFailure_RollbackPins(t *testing.T) {
 	sm.SnapshotName2ID.Insert(100, nameMap)
 
 	// Mock catalog to fail — triggers rollback
-	mockSave := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).Return(errors.New("catalog fail")).Build()
+	mockSave := patchSnapshotCatalog(&snapshotCatalogHook{save: func(context.Context, *datapb.SnapshotInfo) error { return errors.New("catalog fail") }})
 	defer mockSave.UnPatch()
 
 	// DropSnapshot will clean expired pin 5001, then reject because 5002 is still active.
@@ -4336,9 +4593,9 @@ func TestSnapshotMeta_DropSnapshotsByCollection_SkipPinned(t *testing.T) {
 	ctx := context.Background()
 
 	// Mock catalog operations used by DropSnapshot flow
-	mockSave := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).Return(nil).Build()
+	mockSave := patchSnapshotCatalog(&snapshotCatalogHook{save: func(context.Context, *datapb.SnapshotInfo) error { return nil }})
 	defer mockSave.UnPatch()
-	mockDrop := mockey.Mock((*kv_datacoord.Catalog).DropSnapshot).Return(nil).Build()
+	mockDrop := patchSnapshotCatalog(&snapshotCatalogHook{drop: func(context.Context, int64, int64) error { return nil }})
 	defer mockDrop.UnPatch()
 	mockWriterDrop := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
 	defer mockWriterDrop.UnPatch()
@@ -4403,11 +4660,10 @@ func TestSnapshotMeta_PinSnapshot_CatalogError_Rollback(t *testing.T) {
 	ctx := context.Background()
 
 	callCount := 0
-	mockSave := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).To(
-		func(_ *kv_datacoord.Catalog, _ context.Context, _ *datapb.SnapshotInfo) error {
-			callCount++
-			return errors.New("etcd write failed")
-		}).Build()
+	mockSave := patchSnapshotCatalog(&snapshotCatalogHook{save: func(_ context.Context, _ *datapb.SnapshotInfo) error {
+		callCount++
+		return errors.New("etcd write failed")
+	}})
 	defer mockSave.UnPatch()
 
 	sm := &SnapshotMeta{
@@ -4434,7 +4690,7 @@ func TestSnapshotMeta_PinSnapshot_CatalogError_Rollback(t *testing.T) {
 func TestSnapshotMeta_UnpinSnapshot_CatalogError_Rollback(t *testing.T) {
 	ctx := context.Background()
 
-	mockSave := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).Return(errors.New("etcd write failed")).Build()
+	mockSave := patchSnapshotCatalog(&snapshotCatalogHook{save: func(context.Context, *datapb.SnapshotInfo) error { return errors.New("etcd write failed") }})
 	defer mockSave.UnPatch()
 
 	sm := &SnapshotMeta{
@@ -4462,7 +4718,7 @@ func TestSnapshotMeta_UnpinSnapshot_CatalogError_Rollback(t *testing.T) {
 func TestSnapshotMeta_CleanExpiredPinsForCollection(t *testing.T) {
 	ctx := context.Background()
 
-	mockSave := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).Return(nil).Build()
+	mockSave := patchSnapshotCatalog(&snapshotCatalogHook{save: func(context.Context, *datapb.SnapshotInfo) error { return nil }})
 	defer mockSave.UnPatch()
 
 	sm := &SnapshotMeta{
@@ -4690,4 +4946,484 @@ func TestSnapshotMeta_ListSnapshots_Summaries(t *testing.T) {
 	infos, err = sm.ListSnapshots(context.Background(), 100, 0)
 	require.NoError(t, err)
 	assert.Empty(t, infos)
+}
+
+func assertSnapshotCount(t *testing.T, collectionID int64, want float64) {
+	t.Helper()
+	registry := prometheus.NewRegistry()
+	metrics.RegisterDataCoord(registry)
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() != "milvus_datacoord_snapshot_count" {
+			continue
+		}
+		for _, sample := range family.GetMetric() {
+			for _, label := range sample.GetLabel() {
+				if label.GetName() == "collection_id" && label.GetValue() == strconv.FormatInt(collectionID, 10) {
+					require.Positive(t, want, "empty collections must have their series removed")
+					require.Equal(t, want, sample.GetGauge().GetValue())
+					return
+				}
+			}
+		}
+	}
+	require.Zero(t, want, "snapshot count metric is missing")
+}
+
+func TestSnapshotCountMetrics_Lifecycle(t *testing.T) {
+	t.Cleanup(func() { metrics.DataCoordSnapshotCount.DeleteLabelValues("47097") })
+	ctx := context.Background()
+	sm := CreateTestSnapshotMeta(t)
+	defer sm.Close()
+	first := createTestSnapshotDataForMeta()
+	first.SnapshotInfo.CollectionId = 47097
+	second := createTestSnapshotDataForMeta()
+	second.SnapshotInfo.CollectionId = 47097
+	second.SnapshotInfo.Id = 2
+	second.SnapshotInfo.Name = "second"
+	cleanup := saveTestSnapshots(t, sm, first, second)
+	defer cleanup()
+	assertSnapshotCount(t, 47097, 2)
+	// Re-applying an existing ID must not increment the count.
+	sm.addToSecondaryIndexes(first.SnapshotInfo)
+	assertSnapshotCount(t, 47097, 2)
+
+	writer := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
+	defer writer.UnPatch()
+	catalog := patchSnapshotCatalog(&snapshotCatalogHook{drop: func(context.Context, int64, int64) error { return nil }})
+	defer catalog.UnPatch()
+	require.NoError(t, sm.DropSnapshot(ctx, 47097, first.SnapshotInfo.GetName()))
+	assertSnapshotCount(t, 47097, 1)
+	require.NoError(t, sm.DropSnapshot(ctx, 47097, second.SnapshotInfo.GetName()))
+	assertSnapshotCount(t, 47097, 0)
+}
+
+func TestSnapshotCountMetrics_Reload(t *testing.T) {
+	t.Cleanup(func() { metrics.DataCoordSnapshotCount.DeleteLabelValues("47098") })
+	sm := CreateTestSnapshotMeta(t)
+	defer sm.Close()
+	list := patchSnapshotCatalog(&snapshotCatalogHook{list: listSnapshots(
+		&datapb.SnapshotInfo{Id: 1, CollectionId: 47098, Name: "committed", State: datapb.SnapshotState_SnapshotStateCommitted},
+		&datapb.SnapshotInfo{Id: 2, CollectionId: 47098, Name: "legacy"},
+		&datapb.SnapshotInfo{Id: 3, CollectionId: 47098, Name: "pending", State: datapb.SnapshotState_SnapshotStatePending},
+		&datapb.SnapshotInfo{Id: 4, CollectionId: 47098, Name: "deleting", State: datapb.SnapshotState_SnapshotStateDeleting},
+	)})
+	defer list.UnPatch()
+	require.NoError(t, sm.reload(context.Background()))
+	assertSnapshotCount(t, 47098, 2)
+}
+
+func TestSnapshotCountMetrics_FailedPersistence(t *testing.T) {
+	t.Cleanup(func() { metrics.DataCoordSnapshotCount.DeleteLabelValues("47100") })
+	ctx := context.Background()
+	sm := CreateTestSnapshotMeta(t)
+	defer sm.Close()
+	writer := mockey.Mock((*snapshotstorage.SnapshotWriter).Save).Return("snapshots/47100/metadata/1.json", nil).Build()
+	defer writer.UnPatch()
+	failSave := false
+	catalog := patchSnapshotCatalog(&snapshotCatalogHook{
+		save: func(_ context.Context, info *datapb.SnapshotInfo) error {
+			if failSave && info.GetState() != datapb.SnapshotState_SnapshotStatePending {
+				return errors.New("catalog write failed")
+			}
+			return nil
+		},
+		drop: func(context.Context, int64, int64) error { return errors.New("catalog write failed") },
+	})
+	defer catalog.UnPatch()
+	first := createTestSnapshotDataForMeta()
+	first.SnapshotInfo.CollectionId = 47100
+	require.NoError(t, sm.SaveSnapshot(ctx, first))
+	assertSnapshotCount(t, 47100, 1)
+
+	failSave = true
+	second := createTestSnapshotDataForMeta()
+	second.SnapshotInfo.CollectionId = 47100
+	second.SnapshotInfo.Id = 2
+	second.SnapshotInfo.Name = "failed"
+	require.Error(t, sm.SaveSnapshot(ctx, second))
+	assertSnapshotCount(t, 47100, 1)
+	require.Error(t, sm.DropSnapshot(ctx, 47100, first.SnapshotInfo.GetName()))
+	assertSnapshotCount(t, 47100, 1)
+}
+
+func assertAggregateSnapshotCount(t *testing.T, want float64) {
+	t.Helper()
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(metrics.DataCoordSnapshotCount)
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	require.Len(t, families, 1)
+	require.Equal(t, "milvus_datacoord_snapshot_count", families[0].GetName())
+	require.Len(t, families[0].GetMetric(), 1)
+	sample := families[0].GetMetric()[0]
+	require.Len(t, sample.GetLabel(), 1)
+	require.Equal(t, "collection_id", sample.GetLabel()[0].GetName())
+	require.Equal(t, metrics.AllLabel, sample.GetLabel()[0].GetValue())
+	require.Equal(t, want, sample.GetGauge().GetValue())
+}
+
+func TestSnapshotCountMetrics_AggregateMode(t *testing.T) {
+	previousMode := metrics.CollectionLevelMetricsMode()
+	metrics.SetCollectionLevelMetricsMode(metrics.CollectionLevelMetricsModeAggregate)
+	metrics.DataCoordSnapshotCount.Reset()
+	t.Cleanup(func() {
+		metrics.DataCoordSnapshotCount.Reset()
+		metrics.SetCollectionLevelMetricsMode(previousMode)
+	})
+
+	ctx := context.Background()
+	sm := CreateTestSnapshotMeta(t)
+	defer sm.Close()
+
+	// Reload with no committed snapshots publishes 0 under collection_id="all".
+	emptyList := patchSnapshotCatalog(&snapshotCatalogHook{list: listSnapshots(
+		&datapb.SnapshotInfo{Id: 10, CollectionId: 47101, Name: "pending", State: datapb.SnapshotState_SnapshotStatePending},
+	)})
+	require.NoError(t, sm.reload(ctx))
+	emptyList.UnPatch()
+	assertAggregateSnapshotCount(t, 0)
+
+	// Reload across multiple collections sums all visible snapshots.
+	reloadList := patchSnapshotCatalog(&snapshotCatalogHook{list: listSnapshots(
+		&datapb.SnapshotInfo{Id: 1, CollectionId: 47101, Name: "c1_s1", State: datapb.SnapshotState_SnapshotStateCommitted},
+		&datapb.SnapshotInfo{Id: 2, CollectionId: 47102, Name: "c2_s1", State: datapb.SnapshotState_SnapshotStateCommitted},
+		&datapb.SnapshotInfo{Id: 3, CollectionId: 47102, Name: "c2_deleting", State: datapb.SnapshotState_SnapshotStateDeleting},
+	)})
+	require.NoError(t, sm.reload(ctx))
+	reloadList.UnPatch()
+	assertAggregateSnapshotCount(t, 2)
+
+	// Re-applying an existing snapshot ID must not double-count.
+	sm.addToSecondaryIndexes(&datapb.SnapshotInfo{Id: 1, CollectionId: 47101, Name: "c1_s1"})
+	assertAggregateSnapshotCount(t, 2)
+
+	// Dropping snapshots decrements the shared total down to 0.
+	saveCatalog := patchSnapshotCatalog(&snapshotCatalogHook{
+		save: func(context.Context, *datapb.SnapshotInfo) error { return nil },
+		drop: func(context.Context, int64, int64) error { return nil },
+	})
+	defer saveCatalog.UnPatch()
+	dropWriter := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
+	defer dropWriter.UnPatch()
+
+	require.NoError(t, sm.DropSnapshot(ctx, 47101, "c1_s1"))
+	assertAggregateSnapshotCount(t, 1)
+	require.NoError(t, sm.DropSnapshot(ctx, 47102, "c2_s1"))
+	assertAggregateSnapshotCount(t, 0)
+}
+
+func TestSnapshotMeta_RestoreManifestReadsShareBudget(t *testing.T) {
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	data := &snapshotstorage.SnapshotData{SnapshotInfo: &datapb.SnapshotInfo{Id: 1, CollectionId: 100, Name: "snap"}, Collection: &datapb.CollectionDescription{}}
+	for i := 0; i < 32; i++ {
+		data.Segments = append(data.Segments, &datapb.SegmentDescription{SegmentId: int64(i + 1)})
+		data.SegmentIDs = append(data.SegmentIDs, int64(i+1))
+	}
+	metadata, _, err := snapshotstorage.NewSnapshotWriter(cm).SaveToRootWithSize(context.Background(), data, cm.RootPath(), datapb.SnapshotLayout_SnapshotLayoutReferenced)
+	require.NoError(t, err)
+	for _, mode := range []string{"success", "cancel", "read error"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			defer patchSnapshotCatalog(&snapshotCatalogHook{list: listSnapshots()}).UnPatch()
+			sm, err := NewSnapshotMeta(ctx, &kv_datacoord.Catalog{}, cm)
+			require.NoError(t, err)
+			defer sm.Close()
+			info := proto.Clone(data.SnapshotInfo).(*datapb.SnapshotInfo)
+			info.S3Location = metadata
+			defer mockey.Mock((*SnapshotMeta).getSnapshotByName).Return(info, nil).Build().UnPatch()
+			started := make(chan struct{}, 64)
+			release := make(chan struct{})
+			var once sync.Once
+			defer once.Do(func() { close(release) })
+			var active, peak atomic.Int64
+			defer mockey.Mock((*storage.LocalChunkManager).Read).To(func(ctx context.Context, key string) ([]byte, error) {
+				if !strings.HasSuffix(key, ".avro") {
+					return os.ReadFile(key)
+				}
+				n := active.Add(1)
+				defer active.Add(-1)
+				for old := peak.Load(); n > old; old = peak.Load() {
+					if peak.CompareAndSwap(old, n) {
+						break
+					}
+				}
+				started <- struct{}{}
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				if mode == "read error" {
+					return nil, merr.ErrIoPermissionDenied
+				}
+				return os.ReadFile(key)
+			}).Build().UnPatch()
+			type result struct {
+				data *snapshotstorage.SnapshotData
+				err  error
+			}
+			done := make(chan result, 2)
+			go func() { d, e := sm.ReadSnapshotData(ctx, 100, "snap", true); done <- result{d, e} }()
+			go func() {
+				d, e := sm.ReadExternalSnapshotDataWithChunkManager(ctx, cm, metadata, true)
+				done <- result{d, e}
+			}()
+			for i := 0; i < cap(snapshotManifestReadPermits); i++ {
+				select {
+				case <-started:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			select {
+			case <-started:
+				t.Fatal("named and external readers exceeded their shared budget")
+			case <-time.After(20 * time.Millisecond):
+			}
+			if mode == "cancel" {
+				cancel()
+			} else {
+				once.Do(func() { close(release) })
+			}
+			for i := 0; i < 2; i++ {
+				var r result
+				select {
+				case r = <-done:
+				case <-time.After(10 * time.Second):
+					t.Fatal("readers failed to join")
+				}
+				switch mode {
+				case "success":
+					require.NoError(t, r.err)
+					require.Len(t, r.data.Segments, 32)
+				case "cancel":
+					require.ErrorIs(t, r.err, context.Canceled)
+				case "read error":
+					require.ErrorIs(t, r.err, merr.ErrIoPermissionDenied)
+				}
+			}
+			require.EqualValues(t, cap(snapshotManifestReadPermits), peak.Load())
+			require.Zero(t, active.Load())
+			require.Empty(t, snapshotManifestReadPermits)
+		})
+	}
+}
+
+func TestSnapshotExportMeta_SeparateTaskRecords(t *testing.T) {
+	ctx := context.Background()
+	// Duplicate credentials are stripped from the durable job, and task count cannot inflate it.
+	job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+		JobId: 1, State: datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting,
+		ExternalSpec: strings.Repeat("x", 800<<10), CopyRequest: &datapb.SnapshotExportCopyRequest{TargetUri: "s3://bucket/exports/job", ExternalSpec: strings.Repeat("x", 800<<10)},
+	}}
+	recordBeforeTasks, err := proto.Marshal(exportJobRecord(job.record))
+	require.NoError(t, err)
+	for id := int64(1); id <= 3000; id++ {
+		job.copyTasks = append(job.copyTasks, &datapb.SnapshotExportCopyTask{TaskId: id, SegmentStart: id - 1, SegmentEnd: id})
+	}
+	recordAfterTasks, err := proto.Marshal(exportJobRecord(job.record))
+	require.NoError(t, err)
+	require.Equal(t, recordBeforeTasks, recordAfterTasks)
+	require.Greater(t, proto.Size(job.record), 1500<<10)
+	catalog := newSnapshotExportCatalogFake(job)
+	// Loading only reads existing records; it must not rewrite a job or its tasks.
+	catalog.saveErr = merr.ErrServiceUnavailable
+	meta, err := NewSnapshotExportMeta(ctx, catalog)
+	require.NoError(t, err)
+	catalog.saveErr = nil
+	require.Zero(t, catalog.taskWrites)
+	require.Empty(t, catalog.jobs[1].GetExternalSpec())
+	require.Less(t, proto.Size(catalog.jobs[1]), 1<<20)
+	all, _ := meta.GetJob(1)
+	require.Len(t, all.copyTasks, 3000)
+	require.Equal(t, job.record.ExternalSpec, all.record.ExternalSpec)
+	require.Equal(t, job.record.CopyRequest.GetTargetUri(), all.record.CopyRequest.GetTargetUri())
+	jobBytes, err := proto.Marshal(catalog.jobs[1])
+	require.NoError(t, err)
+	// Replacement must commit both records or neither, without rewriting the job.
+	replace := func(job *snapshotExportJobView) (bool, error) { replaceExportTask(job, 1, 4001); return false, nil }
+	catalog.taskSaveErr = merr.ErrServiceUnavailable
+	_, _, err = meta.UpdateTask(ctx, 1, 1, replace)
+	require.ErrorIs(t, err, errSnapshotExportJobPersistence)
+	require.Nil(t, catalog.tasks[1][4001])
+	require.False(t, catalog.tasks[1][1].Retired)
+	catalog.taskSaveErr = nil
+	_, _, err = meta.UpdateTask(ctx, 1, 1, replace)
+	require.ErrorIs(t, err, errSnapshotExportJobPersistence, "confirmed replay requires the caller to refresh its state")
+	require.True(t, catalog.tasks[1][1].Retired)
+	require.NotNil(t, catalog.tasks[1][4001])
+	after, err := proto.Marshal(catalog.jobs[1])
+	require.NoError(t, err)
+	require.Equal(t, jobBytes, after)
+	one, _ := meta.getJob(1, 4001)
+	require.Len(t, one.copyTasks, 1)
+	one.copyTasks[0].NodeId = 99
+	one, _ = meta.getJob(1, 4001)
+	require.Zero(t, one.copyTasks[0].NodeId)
+	reloaded, err := NewSnapshotExportMeta(ctx, catalog)
+	require.NoError(t, err)
+	all, _ = reloaded.GetJob(1)
+	require.Len(t, all.copyTasks, 3000)
+	require.Len(t, all.retiredTasks, 1)
+	require.EqualValues(t, 4001, all.copyTasks[0].TaskId)
+	// Oversized results fail permanently, and never poison the cached task.
+	_, _, err = meta.UpdateTask(ctx, 1, 4001, func(job *snapshotExportJobView) (bool, error) {
+		job.copyTasks[0].Result = &datapb.SnapshotExportCopyResponse{Reason: strings.Repeat("x", 1<<20)}
+		return false, nil
+	})
+	require.Error(t, err)
+	require.NotErrorIs(t, err, errSnapshotExportJobPersistence)
+	one, _ = meta.getJob(1, 4001)
+	require.Nil(t, one.copyTasks[0].Result)
+	// The job survives a failed task-prefix deletion; retry removes both layers.
+	catalog.dropErr = merr.ErrServiceUnavailable
+	require.Error(t, meta.DropJob(ctx, 1))
+	require.NotNil(t, catalog.jobs[1])
+	catalog.dropErr = nil
+	require.NoError(t, meta.DropJob(ctx, 1))
+	require.Empty(t, catalog.tasks)
+	require.Empty(t, catalog.jobs)
+}
+
+func TestSnapshotExportMeta_TaskRecordRecoveryErrors(t *testing.T) {
+	ctx := context.Background()
+	for _, mode := range []string{"task load", "invalid task", "duplicate task", "job drop", "ID collision"} {
+		t.Run(mode, func(t *testing.T) {
+			job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{JobId: 1, CopyRequest: &datapb.SnapshotExportCopyRequest{}}, copyTasks: []*datapb.SnapshotExportCopyTask{{TaskId: 1, SegmentEnd: 1}}}
+			catalog := newSnapshotExportCatalogFake(job)
+			switch mode {
+			case "invalid task":
+				catalog.tasks[1][1].TaskId = 0
+			case "task load":
+				catalog.taskListErr = merr.ErrServiceUnavailable
+			case "duplicate task":
+				catalog.tasks[1][2] = proto.Clone(catalog.tasks[1][1]).(*datapb.SnapshotExportCopyTask)
+			}
+			meta, err := NewSnapshotExportMeta(ctx, catalog)
+			if mode != "job drop" && mode != "ID collision" {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			if mode == "ID collision" {
+				_, _, err = meta.UpdateTask(ctx, 1, 2, func(j *snapshotExportJobView) (bool, error) { j.copyTasks = job.copyTasks; return false, nil })
+				require.ErrorIs(t, err, merr.ErrDataIntegrity)
+				return
+			}
+			patch := mockey.Mock((*snapshotExportCatalogFake).DropExportSnapshotJob).Return(merr.ErrServiceUnavailable).Build()
+			require.Error(t, meta.DropJob(ctx, 1))
+			patch.UnPatch()
+			require.NotNil(t, catalog.jobs[1])
+			meta, err = NewSnapshotExportMeta(ctx, catalog)
+			require.NoError(t, err)
+			require.NoError(t, meta.DropJob(ctx, 1))
+		})
+	}
+}
+
+func TestSnapshotExportMeta_StoreLimitAndConcurrentTasks(t *testing.T) {
+	ctx := context.Background()
+	catalog := newSnapshotExportCatalogFake()
+	meta, err := NewSnapshotExportMeta(ctx, catalog)
+	require.NoError(t, err)
+	job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{JobId: 1}, copyTasks: []*datapb.SnapshotExportCopyTask{{TaskId: 1}}, retiredTasks: []*datapb.SnapshotExportCopyTask{{TaskId: 2}, {TaskId: 3}}}
+	require.NoError(t, meta.CreateJob(ctx, job))
+	require.Len(t, meta.GetJobs()[0].retiredTasks, 2)
+	for _, cause := range []error{
+		rpctypes.ErrRequestTooLarge,
+		merr.WrapErrIoFailed("export-job", rpctypes.ErrRequestTooLarge),
+		merr.WrapErrIoFailedReason("execute etcd txn failed", rpctypes.ErrRequestTooLarge.Error()),
+	} {
+		catalog.saveErr = cause
+		_, _, err = meta.UpdateJob(ctx, 1, func(j *snapshotExportJobView) (bool, error) { j.record.Progress++; return false, nil })
+		require.ErrorIs(t, err, cause)
+		require.NotErrorIs(t, err, errSnapshotExportJobPersistence)
+		_, _, err = meta.UpdateTask(ctx, 1, 1, func(j *snapshotExportJobView) (bool, error) { j.copyTasks[0].NodeId++; return false, nil })
+		require.ErrorIs(t, err, cause)
+		require.NotErrorIs(t, err, errSnapshotExportJobPersistence)
+	}
+	catalog.saveErr = merr.WrapErrIoFailed("export-job", merr.ErrServiceUnavailable)
+	_, _, err = meta.UpdateJob(ctx, 1, func(j *snapshotExportJobView) (bool, error) { j.record.Progress++; return false, nil })
+	require.ErrorIs(t, err, errSnapshotExportJobPersistence)
+	catalog.saveErr = nil
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for n := 0; n < 25; n++ {
+				_, _, e := meta.UpdateTask(ctx, 1, 1, func(j *snapshotExportJobView) (bool, error) { j.copyTasks[0].NodeId++; return false, nil })
+				assert.NoError(t, e)
+				assert.Len(t, meta.GetJobs(), 1)
+			}
+		}()
+	}
+	wg.Wait()
+	saved, _ := meta.getJob(1, 1)
+	require.EqualValues(t, 100, saved.copyTasks[0].NodeId)
+}
+
+func TestSnapshotExportJobView_Isolation(t *testing.T) {
+	job := &snapshotExportJobView{
+		record:       &datapb.ExportSnapshotJob{JobId: 1, CopyRequest: &datapb.SnapshotExportCopyRequest{TargetUri: "s3://bucket/export"}},
+		copyTasks:    []*datapb.SnapshotExportCopyTask{{TaskId: 2, Result: &datapb.SnapshotExportCopyResponse{CopiedFiles: 3}}},
+		retiredTasks: []*datapb.SnapshotExportCopyTask{{TaskId: 4, Result: &datapb.SnapshotExportCopyResponse{CopiedFiles: 5}}},
+	}
+	_, serializable := any(job).(proto.Message)
+	require.False(t, serializable, "runtime views must not implement the protobuf serialization API")
+	fields := job.record.ProtoReflect().Descriptor().Fields()
+	require.Nil(t, fields.ByName("copy_tasks"))
+	require.Nil(t, fields.ByName("retired_copy_tasks"))
+	taskMsgName := (&datapb.SnapshotExportCopyTask{}).ProtoReflect().Descriptor().FullName()
+	for i := 0; i < fields.Len(); i++ {
+		if msg := fields.Get(i).Message(); msg != nil {
+			require.NotEqual(t, taskMsgName, msg.FullName())
+		}
+	}
+
+	clone := job.clone()
+	require.True(t, equalSnapshotExportJobViews(job, clone))
+	clone.record.CopyRequest.TargetUri = "s3://bucket/other"
+	clone.copyTasks[0].Result.CopiedFiles = 30
+	clone.retiredTasks[0].Result.CopiedFiles = 50
+	require.Equal(t, "s3://bucket/export", job.record.CopyRequest.TargetUri)
+	require.EqualValues(t, 3, job.copyTasks[0].Result.CopiedFiles)
+	require.EqualValues(t, 5, job.retiredTasks[0].Result.CopiedFiles)
+
+	var absent *snapshotExportJobView
+	require.Nil(t, absent.clone())
+	require.Nil(t, findExportTask(absent, 1))
+	require.False(t, isRetiredExportTask(absent, 1))
+	replaceExportTask(absent, 1, 2)
+	require.NoError(t, snapshotExportAdvanceError(context.Background(), absent))
+	require.ErrorIs(t, ensureSnapshotExportCanAdvance(context.Background(), absent), errSnapshotExportJobStopped)
+	require.ErrorIs(t, ensureSnapshotExportCanPublish(context.Background(), absent), errSnapshotExportJobStopped)
+}
+
+func equalSnapshotExportJobViews(a, b *snapshotExportJobView) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if !proto.Equal(a.record, b.record) || len(a.copyTasks) != len(b.copyTasks) || len(a.retiredTasks) != len(b.retiredTasks) {
+		return false
+	}
+	for i, task := range a.copyTasks {
+		if !proto.Equal(task, b.copyTasks[i]) {
+			return false
+		}
+	}
+	for i, task := range a.retiredTasks {
+		if !proto.Equal(task, b.retiredTasks[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// listSnapshots returns a snapshotCatalogHook list function that lists infos.
+func listSnapshots(infos ...*datapb.SnapshotInfo) func(context.Context) ([]*datapb.SnapshotInfo, error) {
+	return func(context.Context) ([]*datapb.SnapshotInfo, error) { return infos, nil }
 }

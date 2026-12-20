@@ -67,11 +67,17 @@ func NewQNQueryViewHandler(segMgr SegmentManager) *QNQueryViewHandler {
 	return &QNQueryViewHandler{
 		shards:         make(map[qviews.ShardID]*qnShardView),
 		segMgr:         segMgr,
-		localOptimizer: optimizer.NewNoopLocalOptimizer(),
+		localOptimizer: localOptimizer{segMgr: segMgr},
 		closing:        make(chan struct{}),
 		closed:         make(chan struct{}),
 	}
 }
+
+func (h *QNQueryViewHandler) TakeViewFeedback() qviews.ViewFeedbackWindow {
+	return qviews.ViewFeedbackWindow{}
+}
+
+func (h *QNQueryViewHandler) ViewFeedbackReady() <-chan struct{} { return nil }
 
 // ApplyViews applies a batch of coord-pushed views.
 // Views are grouped by ShardID and applied atomically per shard.

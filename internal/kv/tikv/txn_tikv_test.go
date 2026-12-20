@@ -580,8 +580,8 @@ func TestEmptyKey(t *testing.T) {
 }
 
 func TestScanSize(t *testing.T) {
-	scanSize := SnapshotScanSize
 	kv := NewTiKV(txnClient, "/")
+	scanSize := kv.snapshotScanSize
 	err := kv.RemoveWithPrefix(context.TODO(), "")
 	require.NoError(t, err)
 
@@ -615,7 +615,112 @@ func TestTiKVUnimplemented(t *testing.T) {
 	defer kv.RemoveWithPrefix(context.TODO(), "")
 
 	_, err = kv.CompareVersionAndSwap(context.TODO(), "k", 1, "target")
-	assert.Error(t, err)
+	assert.ErrorIs(t, err, merr.ErrServiceUnimplemented)
+}
+
+// Version 0 creates a key that does not exist and leaves an existing key alone.
+func TestCompareVersionAndSwapCreate(t *testing.T) {
+	kv := NewTiKV(txnClient, "/tikv/test/root/cas_create")
+	ctx := context.TODO()
+	require.NoError(t, kv.RemoveWithPrefix(ctx, ""))
+	defer kv.Close()
+	defer kv.RemoveWithPrefix(ctx, "")
+
+	ok, err := kv.CompareVersionAndSwap(ctx, "checkpoint", 0, "v1")
+	require.NoError(t, err)
+	assert.True(t, ok)
+	value, err := kv.Load(ctx, "checkpoint")
+	require.NoError(t, err)
+	assert.Equal(t, "v1", value)
+
+	ok, err = kv.CompareVersionAndSwap(ctx, "checkpoint", 0, "v2")
+	require.NoError(t, err)
+	assert.False(t, ok)
+	value, err = kv.Load(ctx, "checkpoint")
+	require.NoError(t, err)
+	assert.Equal(t, "v1", value)
+
+	// an empty value is stored as the placeholder and still counts as existing
+	ok, err = kv.CompareVersionAndSwap(ctx, "empty", 0, "")
+	require.NoError(t, err)
+	assert.True(t, ok)
+	value, err = kv.Load(ctx, "empty")
+	require.NoError(t, err)
+	assert.Equal(t, "", value)
+	ok, err = kv.CompareVersionAndSwap(ctx, "empty", 0, "v")
+	require.NoError(t, err)
+	assert.False(t, ok)
+
+	_, err = kv.CompareVersionAndSwap(ctx, "reserved", 0, EmptyValueString)
+	assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+}
+
+func TestLegacyEmptyValueCodec(t *testing.T) {
+	kv := NewTiKV(txnClient, "/tikv/test/root/legacy_codec")
+	ctx := t.Context()
+	defer kv.Close()
+	t.Cleanup(func() { require.NoError(t, kv.RemoveWithPrefix(context.Background(), "")) })
+
+	// Write the historical representation directly, as an older Milvus would.
+	const legacyEmpty = "__milvus_reserved_empty_tikv_value_DO_NOT_USE"
+	txn, err := txnClient.Begin()
+	require.NoError(t, err)
+	require.NoError(t, txn.Set([]byte(kv.GetPath("empty")), []byte(legacyEmpty)))
+	require.NoError(t, txn.Commit(ctx))
+	const binary = "\x00\xffordinary\x00value"
+	require.NoError(t, kv.Save(ctx, "binary", binary))
+	value, err := kv.Load(ctx, "empty")
+	require.NoError(t, err)
+	require.Empty(t, value)
+	require.NoError(t, kv.MultiSaveAndRemove(ctx, map[string]string{"checked": "yes"}, nil, predicates.ValueEqual("empty", "")))
+	created, err := kv.CompareVersionAndSwap(ctx, "empty", 0, "replacement")
+	require.NoError(t, err)
+	require.False(t, created, "an empty logical value is still an existing key")
+
+	values := make(map[string]string)
+	require.NoError(t, kv.WalkWithPrefix(ctx, "", 1, func(key, value []byte) error {
+		values[string(key)] = string(value)
+		return nil
+	}))
+	require.Equal(t, map[string]string{
+		kv.GetPath("empty"): "", kv.GetPath("binary"): binary, kv.GetPath("checked"): "yes",
+	}, values)
+	require.ErrorIs(t, kv.Save(ctx, "reserved", legacyEmpty), merr.ErrParameterInvalid)
+}
+
+// Of concurrent creations of one key exactly one succeeds, and the key keeps
+// its value.
+func TestCompareVersionAndSwapConcurrentCreate(t *testing.T) {
+	kv := NewTiKV(txnClient, "/tikv/test/root/cas_concurrent")
+	ctx := context.TODO()
+	require.NoError(t, kv.RemoveWithPrefix(ctx, ""))
+	defer kv.Close()
+	defer kv.RemoveWithPrefix(ctx, "")
+
+	const writers = 16
+	oks := make([]bool, writers)
+	errs := make([]error, writers)
+	var wg sync.WaitGroup
+	for i := 0; i < writers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			oks[i], errs[i] = kv.CompareVersionAndSwap(ctx, "checkpoint", 0, fmt.Sprintf("v%d", i))
+		}(i)
+	}
+	wg.Wait()
+	winner := -1
+	for i := range oks {
+		require.NoError(t, errs[i], "writer %d", i)
+		if oks[i] {
+			require.Equal(t, -1, winner, "writers %d and %d both created the key", winner, i)
+			winner = i
+		}
+	}
+	require.NotEqual(t, -1, winner)
+	value, err := kv.Load(ctx, "checkpoint")
+	require.NoError(t, err)
+	assert.Equal(t, fmt.Sprintf("v%d", winner), value)
 }
 
 func TestTxnWithPredicates(t *testing.T) {
@@ -626,6 +731,7 @@ func TestTxnWithPredicates(t *testing.T) {
 	prepareKV := map[string]string{
 		"lease1": "1",
 		"lease2": "2",
+		"empty":  "",
 	}
 
 	err = kv.MultiSave(context.TODO(), prepareKV)
@@ -638,6 +744,8 @@ func TestTxnWithPredicates(t *testing.T) {
 		expectSuccess bool
 	}{
 		{"predicate_ok", map[string]string{"a": "b"}, []predicates.Predicate{predicates.ValueEqual("lease1", "1")}, true},
+		{"locked_empty", map[string]string{"a": "b"}, []predicates.Predicate{predicates.ValueEqual("empty", "")}, true},
+		{"written_empty", map[string]string{"empty": ""}, []predicates.Predicate{predicates.ValueEqual("empty", "")}, true},
 		{"predicate_fail", map[string]string{"a": "b"}, []predicates.Predicate{predicates.ValueEqual("lease1", "2")}, false},
 		{"key_not_exist_ok", map[string]string{"a": "b"}, []predicates.Predicate{predicates.KeyNotExist("lease_absent")}, true},
 		{"key_not_exist_fail", map[string]string{"a": "b"}, []predicates.Predicate{predicates.KeyNotExist("lease1")}, false},
@@ -698,7 +806,7 @@ func TestTxnWithKeyNotExistPredicate(t *testing.T) {
 			err = tc.write(map[string]string{key: "second"}, predicates.KeyNotExist(key))
 			assert.Error(t, err)
 			assert.ErrorIs(t, err, merr.ErrIoFailed)
-			assert.True(t, errors.Is(err, errPredicateNotMet))
+			assert.True(t, errors.Is(err, predicates.ErrNotMet))
 			assert.Equal(t, merr.Code(valueEqualErr), merr.Code(err))
 			value, err = kv.Load(ctx, key)
 			assert.NoError(t, err)
@@ -755,7 +863,7 @@ func TestTxnWithKeyNotExistPredicate(t *testing.T) {
 		assert.True(t, raced)
 		assert.Equal(t, 3, begins)
 		assert.ErrorIs(t, err, merr.ErrIoFailed)
-		assert.True(t, errors.Is(err, errPredicateNotMet))
+		assert.True(t, errors.Is(err, predicates.ErrNotMet))
 		value, err := kv.Load(ctx, key)
 		assert.NoError(t, err)
 		assert.Equal(t, "other", value)
@@ -775,14 +883,41 @@ func TestTxnWithKeyNotExistPredicate(t *testing.T) {
 		defer func() {
 			beginTxn = tiTxnBegin
 		}()
-		getMock := mockey.Mock((*transaction.KVTxn).Get).Return(nil, errors.New("epoch_not_match")).Build()
-		defer getMock.UnPatch()
+		for _, tc := range []struct {
+			name string
+			// mock fails the read of the predicate key
+			mock func() *mockey.Mocker
+			pred predicates.Predicate
+		}{
+			{
+				// a guard on the written key stays optimistic and reads it
+				"written key read by Get",
+				func() *mockey.Mocker {
+					return mockey.Mock((*transaction.KVTxn).Get).Return(nil, errors.New("epoch_not_match")).Build()
+				},
+				predicates.KeyNotExist("read_error_save"),
+			},
+			{
+				// a guard on an unwritten key reads it by the pessimistic lock
+				"unwritten key read by LockKeys",
+				func() *mockey.Mocker {
+					return mockey.Mock((*transaction.KVTxn).LockKeys).Return(errors.New("epoch_not_match")).Build()
+				},
+				predicates.KeyNotExist("read_error_key"),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				begins = 0
+				m := tc.mock()
+				defer m.UnPatch()
 
-		err := kv.MultiSaveAndRemove(ctx, map[string]string{"read_error_save": "v"}, nil, predicates.KeyNotExist("read_error_key"))
-		assert.Error(t, err)
-		assert.ErrorIs(t, err, merr.ErrIoFailed)
-		assert.False(t, errors.Is(err, errPredicateNotMet))
-		assert.Equal(t, int(writeTxnRetryAttempts), begins)
+				err := kv.MultiSaveAndRemove(ctx, map[string]string{"read_error_save": "v"}, nil, tc.pred)
+				assert.Error(t, err)
+				assert.ErrorIs(t, err, merr.ErrIoFailed)
+				assert.False(t, errors.Is(err, predicates.ErrNotMet))
+				assert.Equal(t, int(writeTxnRetryAttempts), begins)
+			})
+		}
 	})
 }
 
@@ -797,17 +932,14 @@ func TestTxnWithInvalidPredicate(t *testing.T) {
 	badTarget := predicates.NewMockPredicate(t)
 	badTarget.EXPECT().Key().Return("bad_target_key").Maybe()
 	badTarget.EXPECT().Target().Return(0).Maybe()
-	badExistenceType := predicates.NewMockPredicate(t)
-	badExistenceType.EXPECT().Key().Return("bad_type_key").Maybe()
-	badExistenceType.EXPECT().Target().Return(predicates.PredTargetKeyExistence).Maybe()
-	badExistenceType.EXPECT().Type().Return(0).Maybe()
 
 	for _, tc := range []struct {
 		tag  string
 		pred predicates.Predicate
+		want error
 	}{
-		{"unknown_target", badTarget},
-		{"unknown_key_existence_type", badExistenceType},
+		{"unknown_target", badTarget, merr.ErrParameterInvalid},
+		{"unchanged_since_unsupported", predicates.UnchangedSince("bad_type_key", 7), merr.ErrServiceUnimplemented},
 	} {
 		t.Run(tc.tag, func(t *testing.T) {
 			begins := 0
@@ -824,9 +956,9 @@ func TestTxnWithInvalidPredicate(t *testing.T) {
 			defer getMock.UnPatch()
 
 			err := kv.MultiSaveAndRemove(ctx, map[string]string{"invalid_save": "v"}, nil, tc.pred)
-			assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+			assert.ErrorIs(t, err, tc.want)
 			err = kv.MultiSaveAndRemoveWithPrefix(ctx, map[string]string{"invalid_save": "v"}, nil, tc.pred)
-			assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+			assert.ErrorIs(t, err, tc.want)
 			assert.Equal(t, 2, begins)
 			assert.Equal(t, 0, getMock.Times())
 			_, err = kv.Load(ctx, "invalid_save")
@@ -1342,14 +1474,14 @@ func TestTxnGuardKeyChangedDuringWrite(t *testing.T) {
 
 	err := kv.MultiSaveAndRemove(ctx, map[string]string{"pointer/a": "v"}, nil, predicates.ValueEqual(guard, "t1"))
 	require.True(t, raised)
-	assert.True(t, errors.Is(err, errPredicateNotMet), "%v", err)
+	assert.True(t, errors.Is(err, predicates.ErrNotMet), "%v", err)
 	_, err = kv.Load(ctx, "pointer/a")
 	assert.ErrorIs(t, err, merr.ErrIoKeyNotFound)
 
 	// without the pessimistic lock, the snapshot read at the start timestamp
 	// would see "t1" and the write would succeed
 	err = kv.MultiSaveAndRemove(ctx, map[string]string{"pointer/b": "v"}, nil, predicates.ValueEqual(guard, "t1"))
-	assert.True(t, errors.Is(err, errPredicateNotMet), "%v", err)
+	assert.True(t, errors.Is(err, predicates.ErrNotMet), "%v", err)
 	require.NoError(t, kv.MultiSaveAndRemove(ctx, map[string]string{"pointer/b": "v"}, nil, predicates.ValueEqual(guard, "t2")))
 }
 

@@ -37,10 +37,10 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/allocator"
-	"github.com/milvus-io/milvus/internal/coordinator/snmanager"
 	"github.com/milvus-io/milvus/internal/featureusage"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/kv/tikv"
+	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
 	kvmetastore "github.com/milvus-io/milvus/internal/metastore/kv/rootcoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -51,11 +51,9 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	tso2 "github.com/milvus-io/milvus/internal/tso"
 	"github.com/milvus-io/milvus/internal/types"
-	"github.com/milvus-io/milvus/internal/util/dependency"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/proxyutil"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
-	"github.com/milvus-io/milvus/internal/util/streamingutil"
 	tsoutil2 "github.com/milvus-io/milvus/internal/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
@@ -132,16 +130,15 @@ type metaKVCreator func() kv.MetaKv
 
 // Core root coordinator core
 type Core struct {
-	ctx              context.Context
-	cancel           context.CancelFunc
-	wg               sync.WaitGroup
-	etcdCli          *clientv3.Client
-	tikvCli          *txnkv.Client
-	address          string
-	meta             IMetaTable
-	scheduler        IScheduler
-	broker           Broker
-	ddlTsLockManager DdlTsLockManager
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	etcdCli   *clientv3.Client
+	tikvCli   *txnkv.Client
+	address   string
+	meta      IMetaTable
+	scheduler IScheduler
+	broker    Broker
 
 	metaKVCreator metaKVCreator
 
@@ -150,8 +147,6 @@ type Core struct {
 	proxyClientManager proxyutil.ProxyClientManagerInterface
 
 	metricsCacheManager *metricsinfo.MetricsCacheManager
-
-	chanTimeTick *timetickSync
 
 	idAllocator  allocator.Interface
 	tsoAllocator tso2.Allocator
@@ -165,8 +160,6 @@ type Core struct {
 	initOnce  sync.Once
 	startOnce sync.Once
 	session   sessionutil.SessionInterface
-
-	factory dependency.Factory
 
 	activateFunc func() error
 
@@ -192,13 +185,12 @@ type FileResourceObserver interface {
 // --------------------- function --------------------------
 
 // NewCore creates a new rootcoord core
-func NewCore(c context.Context, factory dependency.Factory) (*Core, error) {
+func NewCore(c context.Context) (*Core, error) {
 	ctx, cancel := context.WithCancel(c)
 	rand.Seed(time.Now().UnixNano())
 	core := &Core{
 		ctx:            ctx,
 		cancel:         cancel,
-		factory:        factory,
 		metricsRequest: metricsinfo.NewMetricsRequest(),
 	}
 
@@ -218,6 +210,27 @@ func (c *Core) SetFileResourceObserver(observer FileResourceObserver) {
 	c.fileResourceObserver = observer
 }
 
+// IsCollectionDropped checks authoritative lifecycle metadata, including during
+// recovery. Creating/Restoring collections are unavailable to public Describe
+// but still own pending publication obligations.
+func (c *Core) IsCollectionDropped(ctx context.Context, collectionID int64) (bool, error) {
+	collection, err := c.meta.GetCollectionByID(ctx, "", collectionID, typeutil.MaxTimestamp, true)
+	if errors.Is(err, merr.ErrCollectionNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	switch collection.State {
+	case pb.CollectionState_CollectionDropping, pb.CollectionState_CollectionDropped:
+		return true, nil
+	case pb.CollectionState_CollectionCreating, pb.CollectionState_CollectionCreated, pb.CollectionState_CollectionRestoring:
+		return false, nil
+	default:
+		return false, merr.WrapErrDataIntegrityMsg("collection %d has unknown state %d", collectionID, collection.State)
+	}
+}
+
 func (c *Core) ValidateDataViewCollectionForRecovery(ctx context.Context, collectionID int64) (bool, error) {
 	collection, err := c.meta.GetCollectionByID(ctx, "", collectionID, typeutil.MaxTimestamp, true)
 	if errors.Is(err, merr.ErrCollectionNotFound) {
@@ -227,7 +240,7 @@ func (c *Core) ValidateDataViewCollectionForRecovery(ctx context.Context, collec
 		return false, err
 	}
 	switch collection.State {
-	case pb.CollectionState_CollectionCreated:
+	case pb.CollectionState_CollectionCreated, pb.CollectionState_CollectionRestoring:
 		return true, nil
 	case pb.CollectionState_CollectionCreating,
 		pb.CollectionState_CollectionDropping,
@@ -258,6 +271,16 @@ func (c *Core) GetProxyClientManager() proxyutil.ProxyClientManagerInterface {
 	return c.proxyClientManager
 }
 
+// CollectionSource returns the collection view that DataCoord and QueryCoord
+// read from. Call it after Init, which loads the MetaTable.
+func (c *Core) CollectionSource() (metacache.CollectionSource, error) {
+	mt, ok := c.meta.(*MetaTable)
+	if !ok {
+		return nil, merr.WrapErrServiceInternalMsg("rootcoord meta %T is not a MetaTable", c.meta)
+	}
+	return mt.CollectionSource(), nil
+}
+
 func (c *Core) ServerExist(serverID int64) bool {
 	sessions, _, err := c.session.GetSessions(c.ctx, typeutil.ProxyRole)
 	if err != nil {
@@ -282,85 +305,6 @@ func (c *Core) addProxyClient(session *sessionutil.Session) {
 	c.proxyClientManager.AddProxyClient(session)
 	if c.fileResourceObserver != nil && !c.fileResourceObserver.IsEmpty() {
 		c.fileResourceObserver.Notify()
-	}
-}
-
-func (c *Core) sendTimeTick(t Timestamp, reason string) error {
-	pc := c.chanTimeTick.listDmlChannels()
-	pt := make([]uint64, len(pc))
-	for i := 0; i < len(pt); i++ {
-		pt[i] = t
-	}
-	ttMsg := internalpb.ChannelTimeTickMsg{
-		Base: commonpbutil.NewMsgBase(
-			commonpbutil.WithMsgType(commonpb.MsgType_TimeTick),
-			commonpbutil.WithTimeStamp(t),
-			commonpbutil.WithSourceID(ddlSourceID),
-		),
-		ChannelNames:     pc,
-		Timestamps:       pt,
-		DefaultTimestamp: t,
-	}
-	return c.chanTimeTick.updateTimeTick(&ttMsg, reason)
-}
-
-func (c *Core) sendMinDdlTsAsTt() {
-	code := c.GetStateCode()
-	if code != commonpb.StateCode_Healthy {
-		mlog.Warn(context.TODO(), "rootCoord is not healthy, skip send timetick")
-		return
-	}
-	minBgDdlTs := c.ddlTsLockManager.GetMinDdlTs()
-	minNormalDdlTs := c.scheduler.GetMinDdlTs()
-	minDdlTs := funcutil.Min(minBgDdlTs, minNormalDdlTs)
-
-	// zero	-> ddlTsLockManager and scheduler not started.
-	if minDdlTs == typeutil.ZeroTimestamp {
-		mlog.Warn(context.TODO(), "zero ts was met, this should be only occurred in starting state", mlog.Uint64("minBgDdlTs", minBgDdlTs), mlog.Uint64("minNormalDdlTs", minNormalDdlTs))
-		return
-	}
-
-	// max	-> abnormal case, impossible.
-	if minDdlTs == typeutil.MaxTimestamp {
-		mlog.Warn(context.TODO(), "ddl ts is abnormal, max ts was met", mlog.Uint64("minBgDdlTs", minBgDdlTs), mlog.Uint64("minNormalDdlTs", minNormalDdlTs))
-		return
-	}
-
-	if err := c.sendTimeTick(minDdlTs, "timetick loop"); err != nil {
-		mlog.Warn(context.TODO(), "failed to send timetick", mlog.Err(err))
-	}
-}
-
-func (c *Core) startTimeTickLoop() {
-	defer c.wg.Done()
-
-	streamingNotifier := snmanager.NewStreamingReadyNotifier()
-	defer streamingNotifier.Release()
-
-	if streamingutil.IsStreamingServiceEnabled() {
-		if err := snmanager.StaticStreamingNodeManager.RegisterStreamingEnabledListener(c.ctx, streamingNotifier); err != nil {
-			mlog.Info(context.TODO(), "register streaming enabled listener failed", mlog.Err(err))
-			return
-		}
-		if streamingNotifier.IsReady() {
-			mlog.Info(context.TODO(), "streaming service has been enabled, ddl timetick from rootcoord should not start")
-			return
-		}
-	}
-
-	ticker := time.NewTicker(Params.ProxyCfg.TimeTickInterval.GetAsDuration(time.Millisecond))
-	defer ticker.Stop()
-	for {
-		select {
-		case <-streamingNotifier.Ready():
-			mlog.Info(context.TODO(), "streaming service has been enabled, ddl timetick from rootcoord should stop")
-			return
-		case <-c.ctx.Done():
-			mlog.Info(context.TODO(), "rootcoord's timetick loop quit!")
-			return
-		case <-ticker.C:
-			c.sendMinDdlTsAsTt()
-		}
 	}
 }
 
@@ -542,23 +486,16 @@ func (c *Core) initInternal() error {
 
 	c.scheduler = newScheduler(c.ctx, c.idAllocator, c.tsoAllocator)
 
-	c.factory.Init(Params)
-	chanMap := c.meta.ListCollectionPhysicalChannels(c.ctx)
-	c.chanTimeTick = newTimeTickSync(initCtx, c.ctx, c.session.GetServerID(), c.factory, chanMap)
-	mlog.Info(context.TODO(), "create TimeTick sync done")
-
 	c.proxyClientManager = proxyutil.NewProxyClientManager(c.proxyCreator)
 
 	c.broker = newServerBroker(c)
-	c.ddlTsLockManager = newDdlTsLockManager(c.tsoAllocator)
 
 	c.proxyWatcher = proxyutil.NewProxyWatcher(
 		c.etcdCli,
-		c.chanTimeTick.initSessions,
 		c.setProxyClients,
 	)
-	c.proxyWatcher.AddSessionFunc(c.chanTimeTick.addSession, c.addProxyClient)
-	c.proxyWatcher.DelSessionFunc(c.chanTimeTick.delSession, c.proxyClientManager.DelProxyClient)
+	c.proxyWatcher.AddSessionFunc(c.addProxyClient)
+	c.proxyWatcher.DelSessionFunc(c.proxyClientManager.DelProxyClient)
 	mlog.Info(context.TODO(), "init proxy manager done")
 
 	c.metricsCacheManager = metricsinfo.NewMetricsCacheManager()
@@ -610,7 +547,6 @@ func (c *Core) registerMetricsRequest() {
 func (c *Core) Init() error {
 	var initError error
 	c.registerMetricsRequest()
-	c.factory.Init(Params)
 	c.initKVCreator()
 
 	c.initOnce.Do(func() {
@@ -807,10 +743,8 @@ func (c *Core) startInternal() error {
 }
 
 func (c *Core) startServerLoop() {
-	c.wg.Add(3)
+	c.wg.Add(1)
 	go c.tsLoop()
-	go c.startTimeTickLoop()
-	go c.chanTimeTick.startWatch(&c.wg)
 }
 
 // Start starts RootCoord.
@@ -1185,14 +1119,11 @@ func (c *Core) TruncateCollection(ctx context.Context, in *milvuspb.TruncateColl
 	}, nil
 }
 
-// IsCollectionAvailable lets in-process GC skip live collections without
-// materializing their schemas. False means unknown, not safe to delete.
-func (c *Core) IsCollectionAvailable(collectionID int64) bool {
-	if c.GetStateCode() != commonpb.StateCode_Healthy {
-		return false
+func (c *Core) GetCollectionProperties(ctx context.Context, collectionID int64) ([]*commonpb.KeyValuePair, error) {
+	if err := merr.CheckHealthy(c.GetStateCode()); err != nil {
+		return nil, err
 	}
-	checker, ok := c.meta.(interface{ IsCollectionAvailable(int64) bool })
-	return ok && checker.IsCollectionAvailable(collectionID)
+	return c.meta.GetCollectionProperties(ctx, collectionID)
 }
 
 // HasCollection check collection existence
@@ -1264,10 +1195,9 @@ func convertModelToDesc(collInfo *model.Collection, aliases []string, dbName str
 		DbName: dbName,
 	}
 
-	resp.Schema = collInfo.ToCollectionSchemaPB()
 	// Use the dbName parameter (resolved from the request) for consistency
 	// with resp.DbName; the model's DBName may not always be in sync.
-	resp.Schema.DbName = dbName
+	resp.Schema = collectionSchemaPB(collInfo, dbName)
 	resp.CollectionID = collInfo.CollectionID
 	resp.VirtualChannelNames = collInfo.VirtualChannelNames
 	resp.PhysicalChannelNames = collInfo.PhysicalChannelNames
@@ -1284,7 +1214,9 @@ func convertModelToDesc(collInfo *model.Collection, aliases []string, dbName str
 	resp.Aliases = aliases
 	resp.StartPositions = collInfo.StartPositions
 	resp.CollectionName = resp.Schema.Name
-	resp.Properties = collInfo.Properties
+	// Reuse the filtered slice from collectionSchemaPB so legacy create-only
+	// directives persisted on v3.0.0–v3.0.6 are never returned by DescribeCollection.
+	resp.Properties = resp.Schema.Properties
 	resp.NumPartitions = int64(len(collInfo.Partitions))
 	resp.DbId = collInfo.DBID
 	resp.UpdateTimestamp = collInfo.UpdateTimestamp
@@ -1880,16 +1812,9 @@ func (c *Core) UpdateChannelTimeTick(ctx context.Context, in *internalpb.Channel
 		mlog.Warn(context.TODO(), "failed to updateTimeTick because rootcoord is not healthy", mlog.Err(err))
 		return merr.Status(err), nil
 	}
-	if in.Base.MsgType != commonpb.MsgType_TimeTick {
-		mlog.Warn(context.TODO(), "failed to updateTimeTick because base messasge is not timetick, state", mlog.Any("base message type", in.Base.MsgType))
-		return merr.Status(merr.WrapErrParameterInvalid(commonpb.MsgType_TimeTick.String(), in.Base.MsgType.String(), "invalid message type")), nil
-	}
-	err := c.chanTimeTick.updateTimeTick(in, "gRPC")
-	if err != nil {
-		mlog.Warn(context.TODO(), "failed to updateTimeTick",
-			mlog.String("role", typeutil.RootCoordRole),
-			mlog.Err(err))
-		return merr.Status(err), nil
+	if in.GetBase().GetMsgType() != commonpb.MsgType_TimeTick {
+		mlog.Warn(context.TODO(), "failed to updateTimeTick because base messasge is not timetick, state", mlog.Any("base message type", in.GetBase().GetMsgType()))
+		return merr.Status(merr.WrapErrParameterInvalid(commonpb.MsgType_TimeTick.String(), in.GetBase().GetMsgType().String(), "invalid message type")), nil
 	}
 	return merr.Success(), nil
 }
@@ -2967,6 +2892,68 @@ func (c *Core) ClearReadTaskQueue(ctx context.Context, req *internalpb.ClearRead
 	return resp, nil
 }
 
+// ListRunningRequests returns the requests every proxy is currently serving.
+//
+// The coordinator owns the fan-out because a client talks to one proxy but
+// asks about the cluster. Per-proxy results travel with the answer so that a
+// proxy that could not be reached is visible rather than silently missing.
+func (c *Core) ListRunningRequests(ctx context.Context, req *milvuspb.ListRunningRequestsRequest) (*milvuspb.ListRunningRequestsResponse, error) {
+	resp := &milvuspb.ListRunningRequestsResponse{Status: merr.Success()}
+	if err := merr.CheckHealthy(c.GetStateCode()); err != nil {
+		resp.Status = merr.Status(err)
+		return resp, nil
+	}
+
+	requests, nodeResults, err := c.proxyClientManager.ListRunningRequests(ctx, req)
+	resp.Requests = requests
+	resp.NodeResults = nodeResults
+	if err != nil {
+		resp.Status = merr.Status(err)
+	}
+
+	mlog.Info(ctx, "listed running requests",
+		mlog.String("dbName", req.GetDbName()),
+		mlog.String("collectionName", req.GetCollectionName()),
+		mlog.String("user", req.GetUser()),
+		mlog.Int64("minElapsedMs", req.GetMinElapsedMs()),
+		mlog.Int("requests", len(requests)),
+		mlog.Int("nodes", len(nodeResults)),
+		mlog.Err(err))
+	return resp, nil
+}
+
+// CancelRequests cancels the given requests wherever they are running.
+//
+// The ids are broadcast to every proxy: a request id does not carry the proxy
+// that serves it, and the proxies are few. An id nobody claimed comes back in
+// NotFound when every proxy answered, and in Undetermined otherwise.
+func (c *Core) CancelRequests(ctx context.Context, req *milvuspb.CancelRequestsRequest) (*milvuspb.CancelRequestsResponse, error) {
+	resp := &milvuspb.CancelRequestsResponse{Status: merr.Success()}
+	if err := merr.CheckHealthy(c.GetStateCode()); err != nil {
+		resp.Status = merr.Status(err)
+		return resp, nil
+	}
+
+	result, err := c.proxyClientManager.CancelRequests(ctx, req)
+	resp.Canceled = result.Canceled
+	resp.NotFound = result.NotFound
+	resp.Undetermined = result.Undetermined
+	resp.NodeResults = result.NodeResults
+	if err != nil {
+		resp.Status = merr.Status(err)
+	}
+
+	mlog.Info(ctx, "canceled running requests",
+		mlog.Strings("requestIDs", req.GetRequestIds()),
+		mlog.String("reason", req.GetReason()),
+		mlog.Int("canceled", len(result.Canceled)),
+		mlog.Int("notFound", len(result.NotFound)),
+		mlog.Int("undetermined", len(result.Undetermined)),
+		mlog.Int("nodes", len(result.NodeResults)),
+		mlog.Err(err))
+	return resp, nil
+}
+
 func (c *Core) CheckHealth(ctx context.Context, in *milvuspb.CheckHealthRequest) (*milvuspb.CheckHealthResponse, error) {
 	if err := merr.CheckHealthy(c.GetStateCode()); err != nil {
 		return &milvuspb.CheckHealthResponse{
@@ -3044,7 +3031,6 @@ func (c *Core) CreatePrivilegeGroup(ctx context.Context, in *milvuspb.CreatePriv
 	ctxLog.Info(ctx, method+" success")
 	metrics.RootCoordDDLReqCounter.WithLabelValues(method, metrics.SuccessLabel).Inc()
 	metrics.RootCoordDDLReqLatency.WithLabelValues(method).Observe(float64(tr.ElapseSpan().Milliseconds()))
-	metrics.RootCoordNumOfPrivilegeGroups.Inc()
 	return merr.Success(), nil
 }
 
@@ -3071,7 +3057,6 @@ func (c *Core) DropPrivilegeGroup(ctx context.Context, in *milvuspb.DropPrivileg
 	ctxLog.Info(ctx, method+" success")
 	metrics.RootCoordDDLReqCounter.WithLabelValues(method, metrics.SuccessLabel).Inc()
 	metrics.RootCoordDDLReqLatency.WithLabelValues(method).Observe(float64(tr.ElapseSpan().Milliseconds()))
-	metrics.RootCoordNumOfPrivilegeGroups.Desc()
 	return merr.Success(), nil
 }
 
@@ -3442,7 +3427,7 @@ func isVisibleCollectionForCurUser(collectionName string, visibleCollections typ
 }
 
 func (c *Core) GetQuotaMetrics(ctx context.Context, req *internalpb.GetQuotaMetricsRequest) (*internalpb.GetQuotaMetricsResponse, error) {
-	return c.quotaCenter.getQuotaMetrics(), nil
+	return c.quotaCenter.getQuotaMetrics(ctx), nil
 }
 
 // GetFeatureUsage computes the collection-derived groups of the feature usage

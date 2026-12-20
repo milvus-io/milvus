@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
+	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -49,6 +50,8 @@ func (h *copyCleanupLoadedHandler) ListLoadedSegments(context.Context) ([]int64,
 }
 
 func TestRejectedCopyCleanupWaitsForOrdinaryGC(t *testing.T) {
+	checkpointCatalog := MockCheckpointCatalog(t, 1000)
+
 	for _, protection := range []string{"snapshot", "loaded reader", "paused collection", "retention"} {
 		t.Run(protection, func(t *testing.T) {
 			ctx := context.Background()
@@ -60,12 +63,16 @@ func TestRejectedCopyCleanupWaitsForOrdinaryGC(t *testing.T) {
 			require.NoError(t, m.ChunkManager.Write(ctx, data, []byte("published segment")))
 			require.NoError(t, m.ChunkManager.Write(ctx, orphanIndex, []byte("uninstalled index")))
 			// The target publication succeeds, then the final task save fails.
-			var original func(*kvdatacoord.Catalog, context.Context, *datapb.CopySegmentTask) error
-			patch := mockey.Mock((*kvdatacoord.Catalog).SaveCopySegmentTask).Origin(&original).To(func(c *kvdatacoord.Catalog, ctx context.Context, record *datapb.CopySegmentTask) error {
+			var original func(*kvdatacoord.Catalog, context.Context, ...metastore.UpdateAction) error
+			patch := mockey.Mock((*kvdatacoord.Catalog).Update).Origin(&original).To(func(c *kvdatacoord.Catalog, ctx context.Context, actions ...metastore.UpdateAction) error {
+				record, ok := actions[0].Entry.(*datapb.CopySegmentTask)
+				if !ok || len(actions) != 1 {
+					return original(c, ctx, actions...)
+				}
 				if record.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskCompleted {
 					return merr.ErrServiceUnavailable
 				}
-				return original(c, ctx, record)
+				return original(c, ctx, actions...)
 			}).Build()
 			cluster := session.NewMockCluster(t)
 			rewritten := true
@@ -80,7 +87,7 @@ func TestRejectedCopyCleanupWaitsForOrdinaryGC(t *testing.T) {
 			require.False(t, m.GetSegment(ctx, 2001).GetIsImporting())
 			// This is the same visible-segment shape selected by GenSnapshot.
 			handler := &copyCleanupLoadedHandler{MockHandler: meta.NewMockHandler()}
-			gc := NewGarbageCollector(m, handler, GcOption{Cli: m.ChunkManager, IndexMeta: dm.IndexMeta, AnalyzeMeta: dm.AnalyzeMeta, SnapshotMeta: dm.SnapshotMeta})
+			gc := NewGarbageCollector(m, handler, GcOption{StreamingNodeCatalog: checkpointCatalog, Cli: m.ChunkManager, IndexMeta: dm.IndexMeta, AnalyzeMeta: dm.AnalyzeMeta, SnapshotMeta: dm.SnapshotMeta})
 			defer gc.Option.RemoveObjectPool.Release()
 			release := func() {}
 			switch protection {
@@ -131,6 +138,8 @@ func TestRejectedCopyCleanupWaitsForOrdinaryGC(t *testing.T) {
 }
 
 func TestRejectedCopyCleanupNeverCreatedManifestBase(t *testing.T) {
+	checkpointCatalog := MockCheckpointCatalog(t, 1000)
+
 	for _, failure := range []string{"absent root", "missing child", "permission", "remote failure"} {
 		t.Run(failure, func(t *testing.T) {
 			ctx := context.Background()
@@ -142,7 +151,7 @@ func TestRejectedCopyCleanupNeverCreatedManifestBase(t *testing.T) {
 			require.Zero(t, version)
 			sibling := base + "0/_data/sibling.parquet"
 			require.NoError(t, m.ChunkManager.Write(ctx, sibling, []byte("another segment")))
-			gc := NewGarbageCollector(m, meta.NewMockHandler(), GcOption{Cli: m.ChunkManager, IndexMeta: dm.IndexMeta, AnalyzeMeta: dm.AnalyzeMeta, SnapshotMeta: dm.SnapshotMeta})
+			gc := NewGarbageCollector(m, meta.NewMockHandler(), GcOption{StreamingNodeCatalog: checkpointCatalog, Cli: m.ChunkManager, IndexMeta: dm.IndexMeta, AnalyzeMeta: dm.AnalyzeMeta, SnapshotMeta: dm.SnapshotMeta})
 			defer gc.Option.RemoveObjectPool.Release()
 			if failure != "absent root" {
 				var failureErr error

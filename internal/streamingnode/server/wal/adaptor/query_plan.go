@@ -7,7 +7,6 @@ import (
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
@@ -22,32 +21,54 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func (w *walAdaptorImpl) GetLatestQueryPlanMVCC(ctx context.Context, vchannel string) (*viewpb.QueryPlanMVCC, error) {
-	return w.getQueryPlanMVCC(ctx, vchannel, true, 0)
-}
-
-func (w *walAdaptorImpl) getQueryPlanMVCC(ctx context.Context, vchannel string, strong bool, minimum uint64) (*viewpb.QueryPlanMVCC, error) {
 	if !w.lifetime.Add(typeutil.LifetimeStateWorking) {
 		return nil, viewerror.NewOnShutdownError("wal is on shutdown")
 	}
 	defer w.lifetime.Done()
 	callerCtx := ctx
-	ctx, cancel := contextutil.MergeContext(ctx, w.availableCtx)
-	defer cancel()
+	ctx, done, err := w.admitQuery(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	mvcc, err := w.latestQueryPlanMVCC(ctx, vchannel)
+	if errors.Is(err, context.Canceled) && callerCtx.Err() == nil && ctx.Err() != nil {
+		return nil, viewerror.NewOnShutdownError("query mvcc WAL is unavailable")
+	}
+	return mvcc, err
+}
+
+// Seal cancels waits on this writer before draining admission for handoff.
+func (w *walAdaptorImpl) admitQuery(ctx context.Context) (context.Context, func(), error) {
+	if !w.writeAdmission.Enter() {
+		return nil, nil, viewerror.NewNotPrimaryError("WAL writer was sealed")
+	}
+	owner := w.writerCtx
+	if owner == nil {
+		owner = w.availableCtx
+	}
+	ctx, cancel := contextutil.MergeContext(ctx, owner)
+	return ctx, func() {
+		cancel()
+		w.writeAdmission.Leave()
+	}, nil
+}
+
+func (w *walAdaptorImpl) latestQueryPlanMVCC(ctx context.Context, vchannel string) (*viewpb.QueryPlanMVCC, error) {
 	manager := w.param.MVCCManager.QueryMVCC()
-	minimum = max(minimum, manager.Minimum(vchannel, strong))
+	minimum := manager.Minimum(vchannel, true)
 	currentMVCC, ready := manager.Snapshot(vchannel, minimum)
 	if !ready {
-		resource.Resource().TimeTickInspector().TriggerSync(w.Channel(), false)
+		resource.Resource().TimeTickInspector().TriggerSync(w.Channel(), w.readSide != nil)
 		var err error
 		currentMVCC, err = manager.WaitSnapshot(ctx, vchannel, minimum)
 		if err != nil {
-			if errors.Is(err, context.Canceled) && callerCtx.Err() == nil && w.availableCtx.Err() != nil {
-				return nil, viewerror.NewOnShutdownError("query mvcc WAL is unavailable")
-			}
 			if errors.Is(err, merr.ErrChannelNotFound) {
 				return nil, viewerror.NewViewNotFound("query mvcc for vchannel %s is unavailable", vchannel)
 			}
@@ -69,7 +90,30 @@ func (w *walAdaptorImpl) getQueryPlanMVCC(ctx context.Context, vchannel string, 
 	}, nil
 }
 
+// A Flush can move rows from growing to sealed within one handoff window.
+func requestIgnoresGrowing(req *viewpb.GetQueryPlanRequest) bool {
+	switch request := req.GetRequest().(type) {
+	case *viewpb.GetQueryPlanRequest_LegacyRetrieveRequest:
+		return request.LegacyRetrieveRequest.GetIgnoreGrowing()
+	case *viewpb.GetQueryPlanRequest_LegacySearchRequest:
+		search := request.LegacySearchRequest
+		if search.GetIgnoreGrowing() {
+			return true
+		}
+		if search.GetIsAdvanced() {
+			for _, sub := range search.GetSubReqs() {
+				if sub != nil && !sub.GetSkip() && sub.GetIgnoreGrowing() {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryPlanRequest) (response *viewpb.GetQueryPlanResponse, err error) {
+	totalTimer := planTotal.Begin()
+	defer totalTimer.EndError(&err)
 	if !w.lifetime.Add(typeutil.LifetimeStateWorking) {
 		return nil, viewerror.NewOnShutdownError("wal is on shutdown")
 	}
@@ -78,13 +122,16 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 	// A pending barrier must not hold WAL shutdown waiting for progress from
 	// the owner that is being fenced or replaced.
 	callerCtx := ctx
-	ctx, cancel := contextutil.MergeContext(ctx, w.availableCtx)
-	defer cancel()
+	ctx, done, err := w.admitQuery(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	defer func() {
 		// Retiring a WAL cancels its pending waits, not the caller's request.
 		// Preserve caller cancellation; otherwise let the client replan on
 		// the replacement owner through the existing shutdown retry path.
-		if errors.Is(err, context.Canceled) && callerCtx.Err() == nil && w.availableCtx.Err() != nil {
+		if errors.Is(err, context.Canceled) && callerCtx.Err() == nil && ctx.Err() != nil {
 			response = nil
 			err = viewerror.NewOnShutdownError("query plan WAL is unavailable")
 		}
@@ -93,7 +140,8 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 	if req == nil || req.GetShardId() == nil {
 		return nil, viewerror.NewUnknownError("query plan request misses shard id")
 	}
-	if w.queryViewHandler == nil {
+	views := w.queryViewHandler
+	if views == nil {
 		return nil, viewerror.NewViewNotFound("query view handler is unavailable")
 	}
 
@@ -105,12 +153,19 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 	case *viewpb.GetQueryPlanRequest_LegacyRetrieveRequest:
 		schemaVersion = request.LegacyRetrieveRequest.GetSchemaVersion()
 	}
+	leaseTimer := planLease.Begin()
 	var lease *snview.QueryViewLease
 	if req.GetStatisticsRequest() != nil {
-		lease, err = w.queryViewHandler.AcquireLatestUpView(ctx, shardID)
+		// Statistics sums physical segment row counts, which layout-only
+		// compaction can change within a handoff window. Always use the latest View.
+		lease, err = views.AcquireUpViewForPlanning(ctx, shardID, nil, snview.PlanningOptions{BypassHandoff: true})
 	} else {
-		lease, err = w.queryViewHandler.AcquireUpViewAtSchema(ctx, shardID, schemaVersion)
+		lease, err = views.AcquireUpViewForPlanning(ctx, shardID, &schemaVersion, snview.PlanningOptions{
+			BypassHandoff: req.GetBypassHandoff() || requestIgnoresGrowing(req),
+			PrimaryOnly:   req.GetPrimaryOnly(),
+		})
 	}
+	leaseTimer.End(err)
 	if err != nil {
 		return nil, err
 	}
@@ -126,18 +181,56 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 	// the plan always echoes the actual view's shard ID so Phase 2 targets the
 	// real replica.
 	viewShardID := qviews.NewShardIDFromQVMeta(lease.Meta)
+	views.RecordShardAccess(viewShardID)
 
+	mvccTimer := planMVCC.Begin()
 	mvcc, err := w.resolveQueryPlanMVCC(ctx, req, shardID.VChannel)
+	mvccTimer.End(err)
 	if err != nil {
 		return nil, err
 	}
 
+	var skipSearch bool // Per-View pruning can also leave an empty topology. Only an optimizer skip applies to both Views.
+	primary, err := w.buildPlannedQueryForLease(ctx, req, lease, viewShardID, mvcc, nil, &skipSearch)
+	if err != nil {
+		return nil, err
+	}
+	response = &viewpb.GetQueryPlanResponse{Primary: primary}
+	if mirror := lease.Mirror; mirror != nil && mirror.Meta.GetSchemaVersion() == schemaVersion && mirror.Meta.GetCollectionId() == lease.Meta.GetCollectionId() {
+		target, err := w.buildPlannedQueryForLease(ctx, req, mirror, viewShardID, mvcc, primary.Plan, &skipSearch)
+		// Only a failure local to the mirror may fall back to the source.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if err != nil {
+			mlog.Debug(ctx, "could not build mirror query plan", mlog.Err(err))
+		} else {
+			timeout := paramtable.Get().QueryViewCfg.MirroringLinearTimeout.GetAsDurationByParse()
+			var warmupTimeoutMs int64
+			if timeout > 0 {
+				warmupTimeoutMs = max(int64(1), timeout.Milliseconds())
+			}
+			response.Mirror = &viewpb.MirrorExecution{
+				Mode:            viewpb.MirrorExecution_RACE_FIRST_WIN,
+				Target:          target,
+				WarmupTimeoutMs: warmupTimeoutMs,
+			}
+			mirror.Renew()
+		}
+	}
+	qviews.OmitUnchangedQueryPayloads(response, req)
+	lease.Renew()
+	return response, nil
+}
+
+func (w *walAdaptorImpl) buildPlannedQueryForLease(ctx context.Context, req *viewpb.GetQueryPlanRequest, lease *snview.QueryViewLease, viewShardID qviews.ShardID, mvcc *viewpb.QueryPlanMVCC, optimizedBase *viewpb.QueryPlan, skipSearch *bool) (*viewpb.PlannedQuery, error) {
+	var err error
 	var readRuntime *queryresource.ReadRuntime
-	if w.viewResourceManager != nil {
-		readRuntime, _ = w.viewResourceManager.GetQueryReadRuntime(qviews.QueryViewKey{
-			ShardID:          viewShardID,
-			QueryViewVersion: lease.Version,
-		})
+	key := qviews.QueryViewKey{ShardID: viewShardID, QueryViewVersion: lease.Version}
+	if w.readSide != nil {
+		readRuntime, _ = w.readSide.readQueries.GetQueryReadRuntime(key)
+	} else if w.viewResourceManager != nil {
+		readRuntime, _ = w.viewResourceManager.GetQueryReadRuntime(key)
 	}
 	if readRuntime == nil {
 		return nil, viewerror.NewViewNotFound("query view read resources are unavailable")
@@ -153,7 +246,7 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 		ShardId: viewShardID.IntoProto(),
 		Mvcc:    mvcc,
 	}
-	response = &viewpb.GetQueryPlanResponse{Plan: plan}
+	planned := &viewpb.PlannedQuery{Plan: plan}
 	var partitionFiltered bool
 	switch request := req.GetRequest().(type) {
 	case *viewpb.GetQueryPlanRequest_StatisticsRequest:
@@ -171,7 +264,7 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 		if countErr != nil {
 			return nil, countErr
 		}
-		response.GrowingInlineResponse = &viewpb.GrowingInlineResponse{
+		planned.GrowingInlineResponse = &viewpb.GrowingInlineResponse{
 			Response: &viewpb.GrowingInlineResponse_StatisticsResponse{
 				StatisticsResponse: &viewpb.StatisticsOnViewResponse{RowCount: rows},
 			},
@@ -182,53 +275,71 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 		})
 
 	case *viewpb.GetQueryPlanRequest_LegacySearchRequest:
-		if request.LegacySearchRequest == nil {
-			return nil, viewerror.NewUnknownError("query plan request misses legacy search request")
-		}
-		searchReq := proto.Clone(request.LegacySearchRequest).(*internalpb.SearchRequest)
-		if len(searchReq.GetPartitionIDs()) == 0 && len(req.GetPartitionIds()) > 0 {
-			searchReq.PartitionIDs = append([]int64(nil), req.GetPartitionIds()...)
-		}
-		searchReq.PartitionIDs, err = runtime.ResolvePartitions(lease.Meta.GetLoadInfoVersion(), searchReq.GetPartitionIDs())
-		if err != nil {
-			return nil, err
-		}
-		for _, sub := range searchReq.GetSubReqs() {
-			if sub == nil {
-				continue
+		var searchReq *internalpb.SearchRequest
+		if optimizedBase != nil {
+			searchReq = proto.CloneOf(optimizedBase.GetLegacySearchRequest())
+		} else {
+			if request.LegacySearchRequest == nil {
+				return nil, viewerror.NewUnknownError("query plan request misses legacy search request")
 			}
-			if len(sub.GetPartitionIDs()) == 0 {
-				sub.PartitionIDs = append([]int64(nil), searchReq.PartitionIDs...)
+			searchReq = proto.CloneOf(request.LegacySearchRequest)
+			if len(searchReq.GetPartitionIDs()) == 0 && len(req.GetPartitionIds()) > 0 {
+				searchReq.PartitionIDs = append([]int64(nil), req.GetPartitionIds()...)
 			}
-			sub.PartitionIDs, err = runtime.ResolvePartitions(lease.Meta.GetLoadInfoVersion(), sub.GetPartitionIDs())
+			searchReq.PartitionIDs, err = runtime.ResolvePartitions(lease.Meta.GetLoadInfoVersion(), searchReq.GetPartitionIDs())
 			if err != nil {
 				return nil, err
 			}
-		}
-		optimizer := readRuntime.GlobalOptimizer()
-		optimization, err := optimizer.OptimizeSearch(ctx, searchReq)
-		if err != nil {
-			return nil, err
+			for _, sub := range searchReq.GetSubReqs() {
+				if sub == nil {
+					continue
+				}
+				if len(sub.GetPartitionIDs()) == 0 {
+					sub.PartitionIDs = append([]int64(nil), searchReq.PartitionIDs...)
+				}
+				sub.PartitionIDs, err = runtime.ResolvePartitions(lease.Meta.GetLoadInfoVersion(), sub.GetPartitionIDs())
+				if err != nil {
+					return nil, err
+				}
+			}
+			optimizer := readRuntime.GlobalOptimizer()
+			optTimer := planOptimize.Begin()
+			optimization, err := optimizer.OptimizeSearch(ctx, searchReq)
+			optTimer.End(err)
+			if err != nil {
+				return nil, err
+			}
+			*skipSearch = optimization.Skip
 		}
 		plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: searchReq}
-		if !optimization.Skip {
+		if !*skipSearch {
+			buildTimer := planNodes.Begin()
 			plan.WorkNodes, partitionFiltered = buildQueryPlanWorkNodes(lease.View, searchQueryPlanWorkNodeOptions(searchReq, runtime, mvcc))
+			buildTimer.End(nil)
 		}
 	case *viewpb.GetQueryPlanRequest_LegacyRetrieveRequest:
-		if request.LegacyRetrieveRequest == nil {
-			return nil, viewerror.NewUnknownError("query plan request misses legacy retrieve request")
-		}
-		retrieveReq := proto.Clone(request.LegacyRetrieveRequest).(*internalpb.RetrieveRequest)
-		if len(retrieveReq.GetPartitionIDs()) == 0 && len(req.GetPartitionIds()) > 0 {
-			retrieveReq.PartitionIDs = append([]int64(nil), req.GetPartitionIds()...)
-		}
-		retrieveReq.PartitionIDs, err = runtime.ResolvePartitions(lease.Meta.GetLoadInfoVersion(), retrieveReq.GetPartitionIDs())
-		if err != nil {
-			return nil, err
-		}
-		optimizer := readRuntime.GlobalOptimizer()
-		if err := optimizer.OptimizeRetrieve(ctx, retrieveReq); err != nil {
-			return nil, err
+		var retrieveReq *internalpb.RetrieveRequest
+		if optimizedBase != nil {
+			retrieveReq = proto.CloneOf(optimizedBase.GetLegacyRetrieveRequest())
+		} else {
+			if request.LegacyRetrieveRequest == nil {
+				return nil, viewerror.NewUnknownError("query plan request misses legacy retrieve request")
+			}
+			retrieveReq = proto.CloneOf(request.LegacyRetrieveRequest)
+			if len(retrieveReq.GetPartitionIDs()) == 0 && len(req.GetPartitionIds()) > 0 {
+				retrieveReq.PartitionIDs = append([]int64(nil), req.GetPartitionIds()...)
+			}
+			retrieveReq.PartitionIDs, err = runtime.ResolvePartitions(lease.Meta.GetLoadInfoVersion(), retrieveReq.GetPartitionIDs())
+			if err != nil {
+				return nil, err
+			}
+			optimizer := readRuntime.GlobalOptimizer()
+			optTimer := planOptimize.Begin()
+			optErr := optimizer.OptimizeRetrieve(ctx, retrieveReq)
+			optTimer.End(optErr)
+			if err := optErr; err != nil {
+				return nil, err
+			}
 		}
 		plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: retrieveReq}
 		plan.WorkNodes, partitionFiltered = buildQueryPlanWorkNodes(lease.View, queryPlanWorkNodeOptions{
@@ -252,15 +363,15 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 			summary.Flags |= 1 << viewpb.GlobalOptimizerExecutionSummary_PrunedByPartitionFiltering
 		}
 		if summary != nil {
-			response.ExecutionSummary = &viewpb.ExecutionSummary{GlobalOptimizer: summary}
+			planned.ExecutionSummary = &viewpb.ExecutionSummary{GlobalOptimizer: summary}
 		}
 	}
 	search := plan.GetLegacySearchRequest()
 	if search != nil && !search.GetIsAdvanced() && optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: search}, math.MaxInt) {
 		count := queryPlanSealedSegmentCount(plan, lease.View)
 		if count > 0 && optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: search}, int(count)) {
-			response.ClientOptimizeInfo = &viewpb.QueryPlanClientOptimizeInfo{}
-			response.ClientOptimizeInfo.SearchOptimization, err = readRuntime.SearchOptimizationInfo(search.GetFieldId(), count)
+			planned.ClientOptimizeInfo = &viewpb.QueryPlanClientOptimizeInfo{}
+			planned.ClientOptimizeInfo.SearchOptimization, err = readRuntime.SearchOptimizationInfo(search.GetFieldId(), count)
 			if err != nil {
 				return nil, err
 			}
@@ -268,17 +379,22 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 	}
 	mlog.Debug(ctx, "query view plan created",
 		mlog.FieldCollectionID(lease.Meta.GetCollectionId()),
-		mlog.FieldVChannel(shardID.VChannel),
-		mlog.Int64("replicaID", shardID.ReplicaID),
+		mlog.FieldVChannel(viewShardID.VChannel),
+		mlog.Int64("replicaID", viewShardID.ReplicaID),
 		mlog.Uint64("growingTimeTick", mvcc.GetGrowingTimetick()),
 		mlog.Uint64("transformingTimeTick", mvcc.GetTransformingTimetick()),
 		mlog.Int("workNodeCount", len(plan.WorkNodes)),
 	)
-	// Preserve a full inter-phase serving window after planning completes.
-	qviews.OmitUnchangedQueryPayloads(response, req)
-	lease.Renew()
-	return response, nil
+	return planned, nil
 }
+
+var (
+	planTotal    = stage.New("streamingNode", "query_plan", "total")
+	planLease    = stage.New("streamingNode", "query_plan", "lease")
+	planMVCC     = stage.New("streamingNode", "query_plan", "mvcc")
+	planOptimize = stage.New("streamingNode", "query_plan", "global_optimize")
+	planNodes    = stage.New("streamingNode", "query_plan", "build_nodes")
+)
 
 func (w *walAdaptorImpl) GetMVCCTimestamp(ctx context.Context, req *viewpb.GetMVCCTimestampRequest) (*viewpb.GetMVCCTimestampResponse, error) {
 	if req == nil || req.GetVchannel() == "" {
@@ -304,23 +420,7 @@ func (w *walAdaptorImpl) resolveQueryPlanMVCC(ctx context.Context, req *viewpb.G
 		if w.Channel().AccessMode != types.AccessModeRW {
 			return nil, viewerror.NewNotPrimaryError("wal %s is not primary", w.Channel().String())
 		}
-		strong := mvcc.ConsistencyLevel == commonpb.ConsistencyLevel_Strong || mvcc.ConsistencyLevel == commonpb.ConsistencyLevel_Session
-		var minimum uint64
-		if mvcc.ConsistencyLevel == commonpb.ConsistencyLevel_Bounded {
-			// Proxy supplies the bounded-staleness lower bound in the legacy request.
-			minimum = max(req.GetLegacySearchRequest().GetGuaranteeTimestamp(), req.GetLegacyRetrieveRequest().GetGuaranteeTimestamp())
-		}
-		if mvcc.ConsistencyLevel == commonpb.ConsistencyLevel_Customized {
-			// A customized guarantee is a lower bound, not an exact historical
-			// snapshot. Preserve newer visible writes when advancing to it.
-			current, err := w.getQueryPlanMVCC(ctx, vchannel, false, 0)
-			if err != nil {
-				return nil, err
-			}
-			minimum = max(req.GetLegacySearchRequest().GetGuaranteeTimestamp(), req.GetLegacyRetrieveRequest().GetGuaranteeTimestamp())
-			return w.resolveBarrierMVCC(ctx, vchannel, max(minimum, current.GrowingTimetick, current.TransformingTimetick))
-		}
-		return w.getQueryPlanMVCC(ctx, vchannel, strong, minimum)
+		return w.latestQueryPlanMVCC(ctx, vchannel)
 	default:
 		return nil, viewerror.NewUnknownError("query plan request misses mvcc source")
 	}

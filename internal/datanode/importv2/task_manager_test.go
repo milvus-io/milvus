@@ -176,10 +176,18 @@ func TestUpdateSegmentInfoRefreshesStatsOnMerge(t *testing.T) {
 	UpdateSegmentInfo(&datapb.ImportSegmentInfo{
 		SegmentID:    10,
 		ImportedRows: 120,
+		ManifestPath: "latest",
 		Stats:        &datapb.Statistics{InsertBinlogSize: 250, InsertBinlogCount: 3},
 	})(task)
 
+	// An older file can finish reporting after a newer snapshot.
+	UpdateSegmentInfo(&datapb.ImportSegmentInfo{
+		SegmentID: 10, ImportedRows: 50, ManifestPath: "older",
+		Binlogs: []*datapb.FieldBinlog{{FieldID: 101}},
+	})(task)
 	got := task.segmentsInfo[10]
+	assert.Len(t, got.GetBinlogs(), 1)
+	assert.Equal(t, "latest", got.GetManifestPath())
 	assert.EqualValues(t, 120, got.GetImportedRows())
 	assert.EqualValues(t, 250, got.GetStats().GetInsertBinlogSize(), "stats must reflect the latest cumulative snapshot")
 	assert.EqualValues(t, 3, got.GetStats().GetInsertBinlogCount())
@@ -250,4 +258,28 @@ func TestTaskManagerRemoveCancelsRunningTask(t *testing.T) {
 				"task %d is still running after Remove", c.task.GetTaskID())
 		}
 	}
+}
+
+func TestTaskManagerFailureCancelsReadersAndKeepsOriginalReason(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager := NewTaskManager()
+	task := &ImportTask{
+		ImportTaskV2: &datapb.ImportTaskV2{TaskID: 1, State: datapb.ImportTaskStateV2_InProgress},
+		ctx:          ctx, cancel: cancel,
+	}
+	manager.Add(task)
+	siblingExited := make(chan struct{})
+	go func() {
+		defer close(siblingExited)
+		<-ctx.Done()
+		manager.Update(1, UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(ctx.Err().Error()))
+	}()
+	manager.Update(1, UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason("source object is corrupt"))
+	<-siblingExited
+	assert.ErrorIs(t, ctx.Err(), context.Canceled)
+	assert.Equal(t, "source object is corrupt", manager.Get(1).GetReason())
+	// Late completion cannot revive the canceled task either.
+	manager.Update(1, UpdateState(datapb.ImportTaskStateV2_Completed))
+	assert.Equal(t, datapb.ImportTaskStateV2_Failed, manager.Get(1).GetState())
 }

@@ -25,23 +25,23 @@ import (
 )
 
 func TestSortFieldIDsDerivesFromSchema(t *testing.T) {
-	pkOnly := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
-		{FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-	}}
-	ids, err := SortFieldIDs(pkOnly)
-	require.NoError(t, err)
-	require.Equal(t, []int64{100}, ids)
-
-	namespace := &schemapb.CollectionSchema{
-		EnableNamespace: true,
-		Fields: []*schemapb.FieldSchema{
-			{FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-			{FieldID: 101, DataType: schemapb.DataType_Int64, IsPartitionKey: true},
-		},
+	pkOnly := []*schemapb.FieldSchema{{FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}
+	withPartitionKey := append(pkOnly, &schemapb.FieldSchema{FieldID: 101, DataType: schemapb.DataType_VarChar, IsPartitionKey: true})
+	for _, tc := range []struct {
+		name   string
+		fields []*schemapb.FieldSchema
+		want   []int64
+	}{
+		{"ordinary", pkOnly, []int64{100}},
+		{"ordinary with partition key", withPartitionKey, []int64{100}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := &schemapb.CollectionSchema{Fields: tc.fields}
+			ids, err := SortFieldIDs(schema)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, ids)
+		})
 	}
-	ids, err = SortFieldIDs(namespace)
-	require.NoError(t, err)
-	require.Equal(t, []int64{101, 100}, ids)
 }
 
 func TestFragmentSchemaDerivesFromCollectionSchema(t *testing.T) {

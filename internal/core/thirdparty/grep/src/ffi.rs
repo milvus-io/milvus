@@ -16,7 +16,7 @@ use std::{
 
 use crate::{
     session::ResultOverhead, BatchResult, Boundary, CancellationToken, CaseMode, CompileLimits,
-    Error, LimitKind, MatchOptions, PatternKind, Plan, Session, TextResult,
+    Error, LimitKind, MatchOptions, PatternKind, Plan, ResultMode, Session, TextResult,
 };
 
 pub type MgGrepStatus = u32;
@@ -39,6 +39,9 @@ pub const MG_GREP_CASE_INSENSITIVE: u32 = 1;
 pub const MG_GREP_BOUNDARY_NONE: u32 = 0;
 pub const MG_GREP_BOUNDARY_WORD: u32 = 1;
 pub const MG_GREP_BOUNDARY_LINE: u32 = 2;
+pub const MG_GREP_RESULT_DETAILS: u32 = 0;
+pub const MG_GREP_RESULT_COUNT: u32 = 1;
+pub const MG_GREP_RESULT_EXISTS: u32 = 2;
 
 /// Optional caller-owned UTF-8 diagnostic; always NUL terminated. Success
 /// clears it. Messages may be truncated; branch on status, never on text.
@@ -56,7 +59,7 @@ pub struct MgGrepBytes {
     pub len: usize,
 }
 
-/// Zero initialization means regex, sensitive, no boundary restriction.
+/// Zero initialization means regex, sensitive, no boundary or match-count restriction.
 /// Unknown values are rejected. Unicode and LF line semantics are fixed.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -64,6 +67,12 @@ pub struct MgGrepMatchOptions {
     pub pattern_kind: u32,
     pub case_mode: u32,
     pub boundary: u32,
+    /// 0: unlimited; 1: max_count is present (including zero).
+    pub has_max_count: u32,
+    pub max_count: u64,
+    pub before_context: u64,
+    pub after_context: u64,
+    pub result_mode: u32,
 }
 
 /// At least one pattern; ordered OR. Empty patterns are valid. No literal
@@ -84,7 +93,7 @@ pub struct MgGrepCompileLimits {
 }
 
 /// UTF-8 byte interval [start,end) relative to the owning line.content.
-/// Empty matches have start == end; endpoints are character boundaries.
+/// Empty matches have start == end; endpoints may lie inside UTF-8 code points.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct MgGrepSpan {
@@ -92,8 +101,10 @@ pub struct MgGrepSpan {
     pub end: u64,
 }
 
-/// Complete matching line, minus only its terminal LF. Other bytes remain.
-/// Every returned line has at least one span. Empty content is {NULL,0}.
+/// Complete matching or context line, including its original terminal LF.
+/// Context lines have zero spans; matching spans are line-local and include
+/// zero-length matches at the end of the line. Selection is carried separately by MgGrepTextResult.matched.
+/// Empty content is {NULL,0}.
 #[repr(C)]
 pub struct MgGrepLine {
     pub content: MgGrepBytes,
@@ -103,14 +114,19 @@ pub struct MgGrepLine {
     pub line_number: u64,
     /// Zero-based UTF-8 byte offset in the original field, including preceding LFs.
     pub line_start_offset: u64,
+    /// True for matching lines, even when span_count is zero.
+    pub is_match: bool,
 }
 
-/// One entry per input. line_count > 0 means selected; lines are in original
-/// order. Empty arrays have NULL pointers. No silently truncated results.
+/// One entry per input. matched means selected, even when no lines are returned.
+/// Count/complete describe summary modes; detail lines are in original order. Empty arrays have NULL pointers. No silently truncated results.
 #[repr(C)]
 pub struct MgGrepTextResult {
     pub lines: *const MgGrepLine,
     pub line_count: usize,
+    pub count: u64,
+    pub matched: bool,
+    pub complete: bool,
 }
 
 #[repr(C)]
@@ -173,7 +189,8 @@ pub unsafe extern "C" fn mg_grep_compile(
 
 /// NULL is a no-op. Existing Sessions retain the Plan. Does not wait.
 /// # Safety
-/// Own this live handle; no session_create may be using it concurrently.
+/// Own this live handle; no concurrent calls or readers of borrowed condition
+/// bytes may still be using it.
 #[no_mangle]
 pub unsafe extern "C" fn mg_grep_plan_free(plan: *mut MgGrepPlan) {
     discard_unwind(|| {
@@ -181,6 +198,37 @@ pub unsafe extern "C" fn mg_grep_plan_free(plan: *mut MgGrepPlan) {
             unsafe { drop(Box::from_raw(plan)) };
         }
     });
+}
+
+/// Required: plan, out. Borrows the immutable cached Protobuf condition bytes;
+/// repeated calls return the same view without encoding or allocating again.
+/// A valid out slot is cleared to {NULL, 0} on failure. error is optional.
+/// # Safety
+/// Pointers obey the header's memory/aliasing rules; out may be uninitialized.
+/// The Plan must remain alive while reading the returned bytes. Concurrent
+/// calls may share the Plan, but not output/error storage, and must not free it.
+#[no_mangle]
+pub unsafe extern "C" fn mg_grep_plan_condition(
+    plan: *const MgGrepPlan,
+    out: *mut MgGrepBytes,
+    error: *mut MgGrepError,
+) -> MgGrepStatus {
+    boundary(error, None, || unsafe {
+        if out.is_null() || (out as usize) % align_of::<MgGrepBytes>() != 0 {
+            return Err(invalid("invalid condition output slot"));
+        }
+        // Raw writes accept C output storage that has not been initialized.
+        out.write(MgGrepBytes {
+            data: ptr::null(),
+            len: 0,
+        });
+        let bytes = required(plan)?.plan.condition_payload();
+        out.write(MgGrepBytes {
+            data: bytes.as_ptr(),
+            len: bytes.len(),
+        });
+        Ok(())
+    })
 }
 
 /// Required: plan, out_session. A valid output slot is NULL on failure.
@@ -359,6 +407,7 @@ fn make_result(
                 span_count: n,
                 line_number: line.line_number,
                 line_start_offset: line.line_start_offset,
+                is_match: line.is_match,
             });
             span_at += n;
         }
@@ -373,6 +422,9 @@ fn make_result(
         texts.push(MgGrepTextResult {
             lines: nullable(&lines[line_at..line_at + n]),
             line_count: n,
+            count: text.count,
+            matched: text.matched,
+            complete: text.complete,
         });
         line_at += n;
     }
@@ -456,6 +508,19 @@ unsafe fn inputs<'a>(
 
 fn options(o: MgGrepMatchOptions) -> Result<MatchOptions, Error> {
     Ok(MatchOptions {
+        result_mode: match o.result_mode {
+            0 => ResultMode::Details,
+            1 => ResultMode::Count,
+            2 => ResultMode::Exists,
+            _ => return Err(invalid("unknown result mode")),
+        },
+        before_context: o.before_context,
+        after_context: o.after_context,
+        max_count: match o.has_max_count {
+            0 => None,
+            1 => Some(o.max_count),
+            _ => return Err(invalid("unknown max-count presence")),
+        },
         pattern_kind: match o.pattern_kind {
             0 => PatternKind::Regex,
             1 => PatternKind::Literal,
@@ -600,6 +665,106 @@ impl fmt::Write for Diagnostic<'_> {
 mod tests {
     use super::*;
 
+    fn condition_plan() -> Box<MgGrepPlan> {
+        Box::new(MgGrepPlan {
+            plan: Plan::compile(
+                &[br"a\x00b"],
+                MatchOptions::default(),
+                CompileLimits {
+                    max_regex_bytes: 1_000_000,
+                    max_dfa_cache_bytes: 1_000_000,
+                },
+            )
+            .unwrap(),
+        })
+    }
+
+    #[test]
+    fn condition_view_is_cached_and_accepts_uninitialized_outputs() {
+        let plan = condition_plan();
+        let expected = plan.plan.condition_payload().to_vec();
+        let mut output = std::mem::MaybeUninit::<MgGrepBytes>::uninit();
+        let mut error = std::mem::MaybeUninit::<MgGrepError>::uninit();
+        unsafe {
+            assert_eq!(
+                mg_grep_plan_condition(&*plan, output.as_mut_ptr(), error.as_mut_ptr()),
+                MG_GREP_OK
+            );
+            let first = output.assume_init();
+            assert_eq!(slice::from_raw_parts(first.data, first.len), expected);
+            assert!(error.assume_init().message.iter().all(|&byte| byte == 0));
+            let mut again = MgGrepBytes {
+                data: ptr::null(),
+                len: 0,
+            };
+            assert_eq!(
+                mg_grep_plan_condition(&*plan, &mut again, ptr::null_mut()),
+                MG_GREP_OK
+            );
+            assert_eq!((first.data, first.len), (again.data, again.len));
+            let owned = slice::from_raw_parts(first.data, first.len).to_vec();
+            drop(plan);
+            assert_eq!(owned, expected);
+            assert!(owned.windows(3).any(|bytes| bytes == b"a\0b"));
+        }
+    }
+
+    #[test]
+    fn condition_view_rejects_bad_arguments_and_clears_valid_output() {
+        let plan = condition_plan();
+        let mut error = MgGrepError { message: [0; 512] };
+        let mut storage = [0usize; 4];
+        unsafe {
+            let misaligned = storage.as_mut_ptr().cast::<u8>().add(1);
+            for invalid_plan in [ptr::null(), misaligned.cast::<MgGrepPlan>().cast_const()] {
+                let mut output = MgGrepBytes {
+                    data: b"stale".as_ptr(),
+                    len: 5,
+                };
+                assert_eq!(
+                    mg_grep_plan_condition(invalid_plan, &mut output, &mut error),
+                    MG_GREP_INVALID_ARGUMENT
+                );
+                assert!(output.data.is_null());
+                assert_eq!(output.len, 0);
+                assert_ne!(error.message[0], 0);
+            }
+            for invalid_out in [ptr::null_mut(), misaligned.cast::<MgGrepBytes>()] {
+                assert_eq!(
+                    mg_grep_plan_condition(&*plan, invalid_out, &mut error),
+                    MG_GREP_INVALID_ARGUMENT
+                );
+            }
+            assert_eq!(storage, [0; 4]);
+        }
+    }
+
+    #[test]
+    fn concurrent_condition_readers_share_an_immutable_plan() {
+        let plan = condition_plan();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let plan = &*plan;
+                scope.spawn(move || {
+                    for _ in 0..100 {
+                        let mut view = std::mem::MaybeUninit::<MgGrepBytes>::uninit();
+                        unsafe {
+                            assert_eq!(
+                                mg_grep_plan_condition(plan, view.as_mut_ptr(), ptr::null_mut()),
+                                MG_GREP_OK
+                            );
+                            let view = view.assume_init();
+                            assert_eq!(
+                                slice::from_raw_parts(view.data, view.len),
+                                plan.plan.condition_payload()
+                            );
+                        }
+                    }
+                });
+            }
+        });
+    }
+
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn pod_layout_matches_the_c11_assertions() {
@@ -612,16 +777,21 @@ mod tests {
         assert_eq!(
             (
                 size_of::<MgGrepMatchOptions>(),
-                offset_of!(MgGrepMatchOptions, boundary)
+                offset_of!(MgGrepMatchOptions, boundary),
+                offset_of!(MgGrepMatchOptions, has_max_count),
+                offset_of!(MgGrepMatchOptions, max_count),
+                offset_of!(MgGrepMatchOptions, before_context),
+                offset_of!(MgGrepMatchOptions, after_context),
+                offset_of!(MgGrepMatchOptions, result_mode),
             ),
-            (12, 8)
+            (48, 8, 12, 16, 24, 32, 40)
         );
         assert_eq!(
             (
                 size_of::<MgGrepSpecView>(),
                 offset_of!(MgGrepSpecView, options)
             ),
-            (32, 16)
+            (64, 16)
         );
         assert_eq!(
             (
@@ -641,16 +811,20 @@ mod tests {
                 offset_of!(MgGrepLine, spans),
                 offset_of!(MgGrepLine, span_count),
                 offset_of!(MgGrepLine, line_number),
-                offset_of!(MgGrepLine, line_start_offset)
+                offset_of!(MgGrepLine, line_start_offset),
+                offset_of!(MgGrepLine, is_match)
             ),
-            (48, 16, 24, 32, 40)
+            (56, 16, 24, 32, 40, 48)
         );
         assert_eq!(
             (
                 size_of::<MgGrepTextResult>(),
-                offset_of!(MgGrepTextResult, line_count)
+                offset_of!(MgGrepTextResult, line_count),
+                offset_of!(MgGrepTextResult, count),
+                offset_of!(MgGrepTextResult, matched),
+                offset_of!(MgGrepTextResult, complete)
             ),
-            (16, 8)
+            (32, 8, 16, 24, 25)
         );
         assert_eq!(
             (
@@ -909,4 +1083,14 @@ mod tests {
             mg_grep_session_free(session);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_summary_mode_is_rejected() {
+    assert!(options(MgGrepMatchOptions {
+        result_mode: 3,
+        ..Default::default()
+    })
+    .is_err());
 }

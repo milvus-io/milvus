@@ -33,11 +33,11 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/analyze"
-	"github.com/milvus-io/milvus/internal/datacoord/broker"
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
@@ -47,6 +47,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
@@ -65,14 +67,15 @@ type GcOption struct {
 	DropTolerance    time.Duration        // dropped segment related key tolerance time
 	ScanInterval     time.Duration        // interval for scan residue for interupted log wrttien
 
-	Broker           broker.Broker
-	RemoveObjectPool *conc.Pool[struct{}]
-	DataViewGC       DataViewGarbageCollector
+	StreamingNodeCatalog metastore.StreamingNodeCataLog
+	RemoveObjectPool     *conc.Pool[struct{}]
+	DataViewGC           DataViewGarbageCollector
 
 	// importJobAlive reports whether an ImportJob still exists for jobID. It is
 	// wired by the server from ImportMeta so the orphan scan never deletes an
 	// active job's import_v3/{job_id}/ prefix. nil disables the import_v3 scan.
 	ImportJobAlive func(ctx context.Context, jobID int64) bool
+	CopyMeta       copysegment.CopySegmentMeta
 
 	// indexMeta, analyzeMeta and snapshotMeta are the domain metas the collector reads.
 	IndexMeta    *index.IndexMeta
@@ -84,7 +87,7 @@ type DataViewGarbageCollector interface {
 	GarbageCollect(ctx context.Context, collectionID int64, retainLatest int) error
 }
 
-// garbageCollector handles garbage files in object storage
+// GarbageCollector handles garbage files in object storage
 // which could be dropped collection remanent or data node failure traces
 type GarbageCollector struct {
 	ctx    context.Context
@@ -443,7 +446,7 @@ func (gc *GarbageCollector) ackSignal(signal <-chan gcCmd) {
 	}
 }
 
-// startControlLoop start a control loop for garbageCollector.
+// startControlLoop start a control loop for GarbageCollector.
 func (gc *GarbageCollector) startControlLoop(_ context.Context) {
 	hardware.RegisterSystemMetricsListener(gc.systemMetricsListener)
 	defer hardware.UnregisterSystemMetricsListener(gc.systemMetricsListener)
@@ -870,6 +873,7 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 			return true
 		}
 
+		var indexCollectionID, indexBuildID int64
 		rel, underInsert := strings.CutPrefix(chunkInfo.FilePath, insertPrefix)
 		parts := strings.SplitN(rel, "/", 5)
 		if underInsert && len(parts) >= 4 && parts[3] == "_index" {
@@ -882,6 +886,7 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 				valid++
 				return true
 			}
+			indexCollectionID, indexBuildID = collectionID, buildID
 			if !canReclaimIndex(chunkInfo.FilePath, collectionID, segmentID, buildID) {
 				valid++
 				return true
@@ -952,6 +957,16 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 		file := chunkInfo.FilePath
 
 		future := gc.Option.RemoveObjectPool.Submit(func() (struct{}, error) {
+			if indexBuildID != 0 {
+				release, ok := gc.guardIndexGC(indexCollectionID)
+				if !ok {
+					return struct{}{}, nil
+				}
+				defer release()
+				if snapshotMeta != nil && snapshotMeta.IsBuildIDGCBlocked(indexCollectionID, indexBuildID) {
+					return struct{}{}, nil
+				}
+			}
 			logger := logger.With(mlog.String("file", file))
 			logger.Info(ctx, "garbageCollector recycleUnusedBinlogFiles remove file...")
 
@@ -997,7 +1012,7 @@ func (gc *GarbageCollector) recycleDataViews(ctx context.Context, signal <-chan 
 	logger.Info(ctx, "start recycleDataViews")
 	defer func() { logger.Info(ctx, "recycleDataViews done", mlog.Duration("timeCost", time.Since(start))) }()
 
-	for _, collection := range gc.Meta.GetCollections() {
+	for _, collection := range gc.Meta.GetAllCollections() {
 		if ctx.Err() != nil {
 			return
 		}
@@ -1021,6 +1036,11 @@ func (gc *GarbageCollector) checkDroppedSegmentGC(segment *meta.SegmentInfo,
 	cpTimestamp Timestamp,
 ) bool {
 	log := mlog.With(mlog.Int64("segmentID", segment.ID))
+	if segment.GetIsImporting() && segment.GetCompacted() {
+		// Restore owns retired L0 inputs until its publication finishes. They
+		// also prove an applied mutation after a crash before task-state save.
+		return false
+	}
 
 	if !gc.isExpire(segment.GetDroppedAt()) {
 		return false
@@ -1042,23 +1062,9 @@ func (gc *GarbageCollector) checkDroppedSegmentGC(segment *meta.SegmentInfo,
 		return true
 	}
 
-	// A removed channel no longer needs checkpoint protection. Its checkpoint
-	// may stop advancing, while collection cleanup waits for segment GC.
-	segInsertChannel := segment.GetInsertChannel()
-	channelExists, err := gc.Meta.MetaStore.ChannelExists(gc.ctx, segInsertChannel)
-	if err != nil {
-		log.RatedWarn(gc.ctx, rate.Limit(60), "failed to check channel existence, skip dropped segment GC",
-			mlog.FieldVChannel(segInsertChannel), mlog.Err(err))
-		return false
-	}
-	if channelExists {
-		log.RatedInfo(gc.ctx, rate.Limit(60), "dropped segment dml position after channel cp, skip meta gc",
-			mlog.Uint64("dmlPosTs", dmlTs),
-			mlog.Uint64("channelCpTs", cpTimestamp),
-		)
-		return false
-	}
-	return true
+	log.RatedInfo(gc.ctx, rate.Limit(60), "dropped segment dml position after physical checkpoint, skip meta gc",
+		mlog.Uint64("dmlPosTs", dmlTs), mlog.Uint64("checkpointTs", cpTimestamp))
+	return false
 }
 
 // recycleDroppedSegments scans all segments and remove those dropped segments from meta and oss.
@@ -1070,21 +1076,35 @@ func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <
 		log.Info(ctx, "clear dropped segments done", mlog.Duration("timeCost", time.Since(start)))
 	}()
 
-	all := gc.Meta.SelectSegments(ctx)
+	// The scan keeps only the dropped segments and the outputs they were
+	// compacted into: it does not assemble every segment of the meta.
 	drops := make(map[int64]*meta.SegmentInfo, 0)
-	compactTo := make(map[int64]*meta.SegmentInfo)
+	compactToProtos := make(map[int64]*datapb.SegmentInfo)
+	children := make(map[int64][]int64)
 	channels := typeutil.NewSet[string]()
-	for _, segment := range all {
+	gc.Meta.Segments.RangeReused(func(segment *meta.SegmentInfo) bool {
 		if segment.GetState() == commonpb.SegmentState_Dropped {
-			drops[segment.GetID()] = segment
-			channels.Insert(segment.GetInsertChannel())
+			drops[segment.GetID()] = segment.ShadowClone()
+			channels.Insert(funcutil.ToPhysicalChannel(segment.GetInsertChannel()))
 			// continue
 			// A(indexed), B(indexed) -> C(no indexed), D(no indexed) -> E(no indexed), A, B can not be GC
 		}
 		for _, from := range segment.GetCompactionFrom() {
-			compactTo[from] = segment
+			compactToProtos[from] = segment.SegmentInfo
+			children[from] = append(children[from], segment.GetID())
+		}
+		return true
+	})
+	compactTo := make(map[int64]*meta.SegmentInfo, len(drops))
+	for id := range drops {
+		if to, ok := compactToProtos[id]; ok {
+			compactTo[id] = &meta.SegmentInfo{SegmentInfo: to}
 		}
 	}
+	// A Dropped parent can still be the published QueryView frontier. Keep
+	// its descendants too: intermediate lineage is needed to flatten a later
+	// sort/merge before replacing that frontier. Snapshot once per sweep.
+	protected := gc.dataViewCompactionProtection(children)
 
 	droppedCompactTo := make(map[int64]*meta.SegmentInfo)
 	for id := range drops {
@@ -1101,10 +1121,27 @@ func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <
 		indexedSet.Insert(segment.GetID())
 	}
 
-	channelCPs := make(map[string]uint64)
+	// Capture each PChannel's durable replay frontier once per sweep, shared by
+	// every VChannel/segment on it. Never fall back to historical DataCoord
+	// checkpoints or the potentially newer control checkpoint.
+	channelCPs := make(map[string]uint64, len(channels))
 	for channel := range channels {
-		pos := gc.Meta.GetChannelCheckpoint(channel)
-		channelCPs[channel] = pos.GetTimestamp()
+		if ctx.Err() != nil {
+			return
+		}
+		checkpoint, err := gc.Option.StreamingNodeCatalog.GetConsumeCheckpoint(ctx, channel)
+		if err != nil {
+			log.Warn(ctx, "failed to read physical checkpoint, skip channel GC",
+				mlog.String("pchannel", channel), mlog.Err(err))
+			continue
+		}
+		// A legacy checkpoint may rewind during migration, which still needs DataCoord segment metadata.
+		if checkpoint.GetRecoveryMagic() != streamingpb.RecoveryMagicRecoveryStorageV2 {
+			log.Info(ctx, "no V2 physical checkpoint, skip channel GC", mlog.String("pchannel", channel),
+				mlog.Int64("recoveryMagic", checkpoint.GetRecoveryMagic()))
+			continue
+		}
+		channelCPs[channel] = checkpoint.GetTimeTick()
 	}
 
 	// try to get loaded segments
@@ -1128,6 +1165,12 @@ func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <
 		}
 
 		gc.ackSignal(signal)
+
+		// Pre-seal views can read A as growing even after every sealed view
+		// listing A has expired. Synchronous flushes have no group receipt.
+		if gc.retainedByDataView(segment, protected) {
+			continue
+		}
 
 		if gc.collectionGCPaused(segment.GetCollectionID()) {
 			log.Info(ctx, "skip GC segment since collection is paused", mlog.Int64("segmentID", segmentID), mlog.Int64("collectionID", segment.GetCollectionID()))
@@ -1155,12 +1198,45 @@ func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <
 			}
 		}
 
-		if !gc.checkDroppedSegmentGC(segment, compactTo[segment.GetID()], indexedSet, channelCPs[segInsertChannel]) {
+		checkpoint, ok := channelCPs[funcutil.ToPhysicalChannel(segInsertChannel)]
+		if !ok || !gc.checkDroppedSegmentGC(segment, compactTo[segment.GetID()], indexedSet, checkpoint) {
 			continue
 		}
 
-		gc.RecycleDroppedSegment(ctx, io, segmentID, segment)
+		gc.RecycleDroppedSegment(ctx, io, segmentID)
 	}
+}
+
+func (gc *GarbageCollector) retainedByDataView(segment *meta.SegmentInfo, protected map[int64]struct{}) bool {
+	_, referenced := protected[segment.GetID()]
+	return referenced || gc.Meta.RetainsGrowingSource(segment.GetCollectionID(), segment.GetSealedAtDataVersion())
+}
+
+// dataViewCompactionProtection retains both the published bases and the
+// intermediate metadata needed to relate current leaves to those bases. Once
+// the latest and all retained Views move past a base, its old ancestry is no
+// longer protected. children maps a compaction parent to its outputs. This is
+// O(lineage edges), once per GC sweep.
+func (gc *GarbageCollector) dataViewCompactionProtection(children map[int64][]int64) map[int64]struct{} {
+	if gc.Meta.DataViewManager == nil {
+		return nil
+	}
+	protected := gc.Meta.DataViewManager.ReferencedSegments()
+	queue := make([]int64, 0, len(protected))
+	for id := range protected {
+		queue = append(queue, id)
+	}
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		for _, child := range children[id] {
+			if _, seen := protected[child]; !seen {
+				protected[child] = struct{}{}
+				queue = append(queue, child)
+			}
+		}
+	}
+	return protected
 }
 
 // recycleDroppedSegment marks its index tasks deleted before removing a
@@ -1188,13 +1264,31 @@ func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <
 // surface NotFound, or batching RemoveSegmentIndex past the per-buildID
 // keyLock — must preserve these invariants, otherwise dropped-segment GC
 // will silently break under load.
-func (gc *GarbageCollector) RecycleDroppedSegment(ctx context.Context, io *packed.ManifestIOContext, segmentID int64, segment *meta.SegmentInfo) {
+func (gc *GarbageCollector) RecycleDroppedSegment(ctx context.Context, io *packed.ManifestIOContext, segmentID int64) {
+	// Rollback may advance a retained Dropped segment's manifest while keeping
+	// its files. Serialize prefix deletion with that metadata transfer.
+	locks := gc.Meta.GetSegmentManifestLocks()
+	locks.Lock(segmentID)
+	defer locks.Unlock(segmentID)
+	segment := gc.Meta.GetSegment(ctx, segmentID)
+	if segment == nil || segment.GetState() != commonpb.SegmentState_Dropped {
+		return
+	}
 	log := mlog.With(mlog.Int64("segmentID", segmentID), mlog.Int64("collectionID", segment.GetCollectionID()))
 
 	if ctx.Err() != nil {
 		return
 	}
 
+	release, ok := gc.guardIndexGC(segment.GetCollectionID())
+	if !ok {
+		return
+	}
+	defer release()
+	if gc.Option.SnapshotMeta != nil && gc.Option.IndexMeta.UsesSegmentSummaries() &&
+		gc.Option.SnapshotMeta.IsSegmentGCBlocked(segment.GetCollectionID(), segmentID) {
+		return
+	}
 	segIndexes, indexFiles, blockReason := gc.GetDroppedSegmentIndexFiles(ctx, io, segmentID)
 	switch blockReason {
 	case gcBlockedBySnapshot:
@@ -1210,6 +1304,13 @@ func (gc *GarbageCollector) RecycleDroppedSegment(ctx context.Context, io *packe
 	if err := gc.markSegmentIndexesDeleted(ctx, segIndexes); err != nil {
 		log.Warn(ctx, "GC segment index tasks failed to mark deleted, wait to retry", mlog.Err(err))
 		return
+	}
+
+	if gc.Option.IndexMeta.UsesSegmentSummaries() {
+		if err := gc.Meta.RetireDroppedSegmentIndexSummariesLocked(ctx, segmentID); err != nil {
+			log.Warn(ctx, "GC failed to retire index summaries, wait to retry", mlog.Err(err))
+			return
+		}
 	}
 
 	cloned := segment.Clone()
@@ -1253,8 +1354,8 @@ const (
 	gcBlockedByManifest
 )
 
-func (gc *GarbageCollector) GetDroppedSegmentIndexFiles(ctx context.Context, io *packed.ManifestIOContext, segmentID int64) ([]*model.SegmentIndex, map[string]struct{}, GcBlockReason) {
-	segIndexes := gc.getAllSegmentIndexesForDroppedSegment(segmentID)
+func (gc *GarbageCollector) GetDroppedSegmentIndexFiles(ctx context.Context, io *packed.ManifestIOContext, segmentID int64) ([]*model.SegmentIndexSummary, map[string]struct{}, GcBlockReason) {
+	segIndexes := gc.getAllSegmentIndexSummariesForDroppedSegment(segmentID)
 	if snapshotMeta := gc.Option.SnapshotMeta; snapshotMeta != nil {
 		for _, segIdx := range segIndexes {
 			if snapshotMeta.IsBuildIDGCBlocked(segIdx.CollectionID, segIdx.BuildID) {
@@ -1263,17 +1364,17 @@ func (gc *GarbageCollector) GetDroppedSegmentIndexFiles(ctx context.Context, io 
 		}
 	}
 	indexFiles := make(map[string]struct{}, len(segIndexes))
-	for _, segIdx := range segIndexes {
-		for key := range gc.GetAllIndexFilesOfIndex(segIdx) {
-			indexFiles[key] = struct{}{}
+	for _, summary := range segIndexes {
+		if record, ok := gc.Option.IndexMeta.GetIndexJob(summary.BuildID); ok {
+			for key := range gc.getRetainedIndexFilesOfIndex(record) {
+				indexFiles[key] = struct{}{}
+			}
 		}
 	}
 
-	// A dropped StorageV3 segment can hold both kinds of index metadata at
-	// once - a manifest-only entry published while the etcd write switch was
-	// off, and a record-only one whose build finished after the drop - so the
-	// delete list is always the union of records and manifest, mirroring
-	// recycleUnusedSegIndexes.
+	// A dropped StorageV3 segment can have both catalog-backed indexes and
+	// published artifacts. The manifest still supplies the retry list after
+	// dropped-segment GC retires the summaries.
 	segment := gc.Meta.GetSegment(ctx, segmentID)
 	manifestIndexFiles, blocked, err := gc.getManifestIndexFiles(ctx, io, segment)
 	if err != nil {
@@ -1373,7 +1474,7 @@ func (gc *GarbageCollector) getManifestIndexFiles(ctx context.Context, io *packe
 // markSegmentIndexesDeleted persists every task's deletion marker before any
 // segment artifacts are removed. A failure leaves all files for the next GC
 // cycle; markers already persisted remain authoritative and are idempotent.
-func (gc *GarbageCollector) markSegmentIndexesDeleted(ctx context.Context, segIndexes []*model.SegmentIndex) error {
+func (gc *GarbageCollector) markSegmentIndexesDeleted(ctx context.Context, segIndexes []*model.SegmentIndexSummary) error {
 	for _, segIdx := range segIndexes {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1387,16 +1488,16 @@ func (gc *GarbageCollector) markSegmentIndexesDeleted(ctx context.Context, segIn
 	return nil
 }
 
-// getAllSegmentIndexesForDroppedSegment wraps indexMeta.GetAllSegmentIndexes
+// getAllSegmentIndexSummariesForDroppedSegment wraps indexMeta.GetAllSegmentIndexSummaries
 // with a defensive nil guard. Production initGarbageCollection always wires indexMeta, but
 // the guard is cheap and turns any unexpected nil into "no index records"
 // instead of a panic during a GC sweep — keeping a single misbuilt gc
 // instance from taking the whole datacoord down.
-func (gc *GarbageCollector) getAllSegmentIndexesForDroppedSegment(segmentID int64) []*model.SegmentIndex {
+func (gc *GarbageCollector) getAllSegmentIndexSummariesForDroppedSegment(segmentID int64) []*model.SegmentIndexSummary {
 	if gc.Option.IndexMeta == nil {
 		return nil
 	}
-	return gc.Option.IndexMeta.GetAllSegmentIndexes(segmentID)
+	return gc.Option.IndexMeta.GetAllSegmentIndexSummaries(segmentID)
 }
 
 // v3SegmentGCPrefix accepts canonical and legacy namespaces beneath the root,
@@ -1506,12 +1607,15 @@ func (gc *GarbageCollector) RemoveDroppedSegmentFiles(ctx context.Context, clone
 	return nil
 }
 
-func (gc *GarbageCollector) removeDroppedSegmentIndexMeta(ctx context.Context, segIndexes []*model.SegmentIndex) error {
+func (gc *GarbageCollector) removeDroppedSegmentIndexMeta(ctx context.Context, segIndexes []*model.SegmentIndexSummary) error {
 	if len(segIndexes) == 0 {
 		return nil
 	}
 	for _, segIdx := range segIndexes {
-		if err := gc.Option.IndexMeta.RemoveSegmentIndex(ctx, segIdx.BuildID); err != nil {
+		if gc.Option.IndexMeta.UsesSegmentSummaries() && !gc.Option.IndexMeta.HasBuildInfo(segIdx.BuildID) {
+			continue
+		}
+		if err := gc.removeIndexRecordLocked(ctx, segIdx); err != nil {
 			return err
 		}
 	}
@@ -1519,13 +1623,12 @@ func (gc *GarbageCollector) removeDroppedSegmentIndexMeta(ctx context.Context, s
 }
 
 func (gc *GarbageCollector) RecycleChannelCPMeta(ctx context.Context, signal <-chan gcCmd) {
-	channelCPs, err := gc.Meta.Catalog.ListChannelCheckpoint(ctx)
+	channelCPs, err := metastore.ListChannelCheckpoints(ctx, gc.Meta.Catalog)
 	if err != nil {
 		mlog.Warn(ctx, "recycleChannelCPMeta: failed to list channel checkpoints", mlog.Err(err))
 		return
 	}
 
-	availability, _ := gc.Option.Broker.(broker.CollectionAvailability)
 	skippedCnt := 0
 	// The checkpoints of collections that may be dropped, by collection: a
 	// dropped collection's checkpoints go together, after the rest of its meta.
@@ -1550,9 +1653,9 @@ func (gc *GarbageCollector) RecycleChannelCPMeta(ctx context.Context, signal <-c
 		if ctx.Err() != nil {
 			return
 		}
-		// A positive resident lookup avoids schema conversion, task scheduling,
-		// per-collection timeouts and retaining live IDs for the entire sweep.
-		if availability != nil && availability.IsCollectionAvailable(collectionID) {
+		// A Dropping collection counts as dropped here: its checkpoints go as
+		// soon as GcConfirm sees its segment meta removed.
+		if gc.Meta.GetCollection(collectionID).IsCreated() {
 			skippedCnt++
 			continue
 		}
@@ -1580,34 +1683,23 @@ func (gc *GarbageCollector) RecycleChannelCPMeta(ctx context.Context, signal <-c
 	mlog.Info(ctx, "GC channel cp done", mlog.Int("skippedChannelCP", skippedCnt))
 }
 
-// collectionRecyclable reports whether RootCoord has dropped the collection and
-// all its segments are recycled, the condition RootCoord uses to remove the
+// collectionRecyclable reports whether all segments of a collection that is
+// no longer Created are recycled, the condition RootCoord uses to remove the
 // collection meta.
 func (gc *GarbageCollector) collectionRecyclable(ctx context.Context, collectionID int64) bool {
-	timeoutCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	has, err := gc.Option.Broker.HasCollection(timeoutCtx, collectionID)
-	cancel()
-	if err != nil || has {
-		// skip checkpoints GC of this cycle if describe collection fails or the collection state is available.
-		mlog.Debug(ctx, "skip channel cp GC, the collection state is available",
-			mlog.Int64("collectionID", collectionID),
-			mlog.Bool("exists", has), mlog.Err(err))
-		return false
-	}
-	// Skip to GC if all segments meta of the corresponding collection are not removed
 	return gc.Meta.MetaStore.GcConfirm(ctx, collectionID, -1)
 }
 
 // recycleDroppedCollection drops what DataCoord still keeps for a collection
 // that RootCoord has dropped and whose segments are all recycled: its segment
-// change groups, its cached collection info and metrics, and the checkpoints
-// of its vChannels. The checkpoints go last: they are what brings GC back to
-// the collection if an earlier step fails.
+// change groups and the checkpoints of its vChannels. The checkpoints go last:
+// they are what brings GC back to the collection if an earlier step fails.
+// RootCoord removes the collection itself, and DataCoord cleans up its
+// metrics on OnCollectionRemoved.
 func (gc *GarbageCollector) recycleDroppedCollection(ctx context.Context, collectionID int64, vChannels []string) error {
 	if err := gc.Meta.DropSegmentChangeGroupsOfCollection(ctx, collectionID); err != nil {
 		return err
 	}
-	gc.Meta.DropCollection(collectionID)
 	var errs []error
 	for _, vChannel := range vChannels {
 		if err := gc.Meta.DropChannelCheckpoint(vChannel); err != nil {
@@ -1829,8 +1921,9 @@ type manifestIndexIdentity struct {
 }
 
 type segmentIndexGCItem struct {
-	segIdx *model.SegmentIndex
-	files  map[string]struct{}
+	summary *model.SegmentIndexSummary
+	nodeID  int64
+	files   map[string]struct{}
 }
 
 // recycleUnusedSegIndexes removes segment indexes whose index definition or
@@ -1847,7 +1940,11 @@ func (gc *GarbageCollector) RecycleUnusedSegIndexes(ctx context.Context, signal 
 
 	io := packed.NewManifestIOContext(1)
 	defer io.Close()
-	groups := make(map[int64][]*model.SegmentIndex)
+	if gc.Option.IndexMeta.UsesSegmentSummaries() {
+		gc.recycleSummaryIndexes(ctx, io, signal)
+		return
+	}
+	groups := make(map[int64][]*model.SegmentIndexSummary)
 	segmentOrder := make([]int64, 0)
 	for _, candidate := range gc.Option.IndexMeta.GetAllSegIndexes() {
 		if candidate == nil {
@@ -1856,7 +1953,7 @@ func (gc *GarbageCollector) RecycleUnusedSegIndexes(ctx context.Context, signal 
 		if _, ok := groups[candidate.SegmentID]; !ok {
 			segmentOrder = append(segmentOrder, candidate.SegmentID)
 		}
-		groups[candidate.SegmentID] = append(groups[candidate.SegmentID], candidate)
+		groups[candidate.SegmentID] = append(groups[candidate.SegmentID], model.SummarizeSegmentIndex(candidate))
 	}
 	for _, segmentID := range segmentOrder {
 		if ctx.Err() != nil {
@@ -1867,29 +1964,34 @@ func (gc *GarbageCollector) RecycleUnusedSegIndexes(ctx context.Context, signal 
 }
 
 func (gc *GarbageCollector) recycleUnusedSegIndexesForSegment(ctx context.Context, io *packed.ManifestIOContext, segmentID int64,
-	candidates []*model.SegmentIndex, signal <-chan gcCmd,
+	candidates []*model.SegmentIndexSummary, signal <-chan gcCmd,
 ) {
 	segment := gc.Meta.GetSegment(ctx, segmentID)
-	items := make([]segmentIndexGCItem, 0, len(candidates))
+	indexMeta := gc.Option.IndexMeta
+	usesSummaries := indexMeta.UsesSegmentSummaries()
+	summaries := make([]*model.SegmentIndexSummary, 0, len(candidates))
 	for _, candidate := range candidates {
 		if ctx.Err() != nil {
 			return
 		}
-		// GetAllSegIndexes returns a point-in-time snapshot. Refresh by buildID
-		// before making deletion decisions so GC does not act on stale task state
-		// or stale index file keys.
-		segIdx, ok := gc.getLatestSegmentIndexForGC(candidate)
-		if !ok {
-			continue
-		}
-		if gc.collectionGCPaused(segIdx.CollectionID) {
+		if candidate == nil || gc.collectionGCPaused(candidate.CollectionID) {
 			continue
 		}
 		gc.ackSignal(signal)
-
-		// 1. segment belongs to is deleted.
-		// 2. index is deleted.
-		if segment != nil && gc.Option.IndexMeta.IsIndexExist(segIdx.CollectionID, segIdx.IndexID) {
+		// Live summary-only builds can skip the linear search of the segment's
+		// summaries. Tasks still refresh before checking the index definition.
+		if usesSummaries && segment != nil && !indexMeta.HasBuildInfo(candidate.BuildID) &&
+			indexMeta.IsIndexExist(candidate.CollectionID, candidate.IndexID) {
+			continue
+		}
+		// GetAllSegIndexes returns a point-in-time snapshot. Refresh by buildID
+		// before making deletion decisions so GC does not act on stale task state
+		// or stale index file keys.
+		segIdx, ok := gc.getLatestSegmentIndexSummaryForGC(candidate)
+		if !ok {
+			continue
+		}
+		if segment != nil && indexMeta.IsIndexExist(segIdx.CollectionID, segIdx.IndexID) {
 			continue
 		}
 		// Non-terminal tasks may still be writing index files or updating meta.
@@ -1913,9 +2015,9 @@ func (gc *GarbageCollector) recycleUnusedSegIndexesForSegment(ctx context.Contex
 				mlog.Int64("buildID", segIdx.BuildID))
 			continue
 		}
-		items = append(items, segmentIndexGCItem{segIdx: segIdx, files: gc.GetAllIndexFilesOfIndex(segIdx)})
+		summaries = append(summaries, segIdx)
 	}
-	if len(items) == 0 {
+	if len(summaries) == 0 {
 		return
 	}
 
@@ -1945,21 +2047,30 @@ func (gc *GarbageCollector) recycleUnusedSegIndexesForSegment(ctx context.Contex
 		}
 	}
 
-	manifestItems := make([]segmentIndexGCItem, 0, len(items))
-	legacyItems := make([]segmentIndexGCItem, 0, len(items))
-	for _, item := range items {
-		key := manifestIndexIdentity{indexID: item.segIdx.IndexID, buildID: item.segIdx.BuildID}
+	manifestItems := make([]segmentIndexGCItem, 0, len(summaries))
+	legacyItems := make([]segmentIndexGCItem, 0, len(summaries))
+	for _, summary := range summaries {
+		item := segmentIndexGCItem{summary: summary, files: make(map[string]struct{})}
+		record, hasRecord := gc.Option.IndexMeta.GetIndexJob(summary.BuildID)
+		if hasRecord {
+			item.files = gc.getRetainedIndexFilesOfIndex(record)
+			item.nodeID = record.NodeID
+		}
+		key := manifestIndexIdentity{indexID: item.summary.IndexID, buildID: item.summary.BuildID}
 		entry, matched := manifestEntries[key]
 		if !matched {
+			if !hasRecord && summary.HasArtifact {
+				continue
+			}
 			legacyItems = append(legacyItems, item)
 			continue
 		}
 		info, ok := meta.ManifestIndexFilePathInfoForSegment(gc.Option.Cli.RootPath(), segment.SegmentInfo, entry)
 		if !ok {
 			mlog.Warn(ctx, "invalid segment manifest index metadata, wait to retry",
-				mlog.Int64("segmentID", item.segIdx.SegmentID),
-				mlog.Int64("indexID", item.segIdx.IndexID),
-				mlog.Int64("buildID", item.segIdx.BuildID))
+				mlog.Int64("segmentID", item.summary.SegmentID),
+				mlog.Int64("indexID", item.summary.IndexID),
+				mlog.Int64("buildID", item.summary.BuildID))
 			continue
 		}
 		for _, file := range info.GetIndexFilePaths() {
@@ -1969,19 +2080,42 @@ func (gc *GarbageCollector) recycleUnusedSegIndexesForSegment(ctx context.Contex
 	}
 
 	for _, item := range legacyItems {
-		gc.recycleRecordOnlySegmentIndex(ctx, item)
+		gc.recycleRecordOnlySegmentIndex(ctx, segment, item)
 	}
 	gc.recycleManifestSegmentIndexes(ctx, manifestItems)
 }
 
-func (gc *GarbageCollector) recycleRecordOnlySegmentIndex(ctx context.Context, item segmentIndexGCItem) {
+func (gc *GarbageCollector) recycleRecordOnlySegmentIndex(ctx context.Context, observed *meta.SegmentInfo, item segmentIndexGCItem) {
+	// Keep record-only cleanup ordered with publication. Selection may have
+	// read an index-free revision just before backfill installed this build.
+	// Recheck that observation under the manifest lock before deleting bytes
+	// or the record that drives manifest retraction on the next GC cycle.
+	locks := gc.Meta.GetSegmentManifestLocks()
+	locks.Lock(item.summary.SegmentID)
+	defer locks.Unlock(item.summary.SegmentID)
+	current := gc.Meta.GetSegment(ctx, item.summary.SegmentID)
+	if current != nil && (meta.IsSegmentHealthy(current) || current.GetState() == commonpb.SegmentState_Dropped) &&
+		(observed == nil || current.GetManifestPath() != observed.GetManifestPath() ||
+			current.GetManifestHasIndex() != observed.GetManifestHasIndex()) {
+		mlog.RatedInfo(ctx, rate.Limit(10), "segment manifest changed during index GC; retry selection",
+			mlog.FieldSegmentID(item.summary.SegmentID), mlog.FieldBuildID(item.summary.BuildID))
+		return
+	}
+	release, ok := gc.guardIndexGC(item.summary.CollectionID)
+	if !ok {
+		return
+	}
+	defer release()
+	if gc.Option.SnapshotMeta != nil && gc.Option.SnapshotMeta.IsBuildIDGCBlocked(item.summary.CollectionID, item.summary.BuildID) {
+		return
+	}
 	log := segmentIndexGCLog(item)
 	log.Info(ctx, "GC Segment Index file start...")
 	if err := gc.RemoveObjectFiles(ctx, item.files); err != nil {
 		log.Warn(ctx, "fail to remove index files for index", mlog.Err(err))
 		return
 	}
-	if err := gc.Option.IndexMeta.RemoveSegmentIndex(ctx, item.segIdx.BuildID); err != nil {
+	if err := gc.removeIndexRecordLocked(ctx, item.summary); err != nil {
 		log.Warn(ctx, "delete index meta from etcd failed, wait to retry", mlog.Err(err))
 		return
 	}
@@ -1992,6 +2126,17 @@ func (gc *GarbageCollector) recycleManifestSegmentIndexes(ctx context.Context, i
 	if len(items) == 0 {
 		return
 	}
+	var manifestUpdates []*meta.SegmentInfo
+	defer func() { gc.Meta.NotifyQueryViewSegmentUpdates(ctx, manifestUpdates) }()
+	locks := gc.Meta.GetSegmentManifestLocks()
+	locks.Lock(items[0].summary.SegmentID)
+	defer locks.Unlock(items[0].summary.SegmentID)
+	release, ok := gc.guardIndexGC(items[0].summary.CollectionID)
+	if !ok {
+		return
+	}
+	defer release()
+	// Serialize file retirement with migration copies and publication.
 	// One segment pointer PUT shares the atomic transaction with every
 	// defensive SegmentIndex DELETE. Keep each chunk within the configured
 	// etcd bound; stores with a larger native limit are conservatively split.
@@ -2005,6 +2150,9 @@ func (gc *GarbageCollector) recycleManifestSegmentIndexes(ctx context.Context, i
 		end := min(start+maxBatch, len(items))
 		ready := make([]segmentIndexGCItem, 0, end-start)
 		for _, item := range items[start:end] {
+			if gc.Option.SnapshotMeta != nil && gc.Option.SnapshotMeta.IsBuildIDGCBlocked(item.summary.CollectionID, item.summary.BuildID) {
+				continue
+			}
 			log := segmentIndexGCLog(item)
 			log.Info(ctx, "GC Segment Index file start...")
 			if err := gc.RemoveObjectFiles(ctx, item.files); err != nil {
@@ -2017,10 +2165,11 @@ func (gc *GarbageCollector) recycleManifestSegmentIndexes(ctx context.Context, i
 			continue
 		}
 
-		retracted, err := gc.commitManifestIndexRetractions(ctx, ready)
+		retracted, updates, err := gc.commitManifestIndexRetractionsLocked(ctx, ready)
+		manifestUpdates = append(manifestUpdates, updates...)
 		if err != nil {
 			mlog.Warn(ctx, "failed to retract segment indexes from manifest, wait to retry",
-				mlog.Int64("segmentID", ready[0].segIdx.SegmentID),
+				mlog.Int64("segmentID", ready[0].summary.SegmentID),
 				mlog.Int("indexCount", len(ready)), mlog.Err(err))
 			continue
 		}
@@ -2034,7 +2183,7 @@ func (gc *GarbageCollector) recycleManifestSegmentIndexes(ctx context.Context, i
 		// further manifest revision; remove any surviving records via the legacy
 		// idempotent path so they do not strand the already-deleted files.
 		for _, item := range ready {
-			if err := gc.Option.IndexMeta.RemoveSegmentIndex(ctx, item.segIdx.BuildID); err != nil {
+			if err := gc.removeIndexRecordLocked(ctx, item.summary); err != nil {
 				segmentIndexGCLog(item).Warn(ctx, "delete index meta from etcd failed, wait to retry", mlog.Err(err))
 			}
 		}
@@ -2042,12 +2191,12 @@ func (gc *GarbageCollector) recycleManifestSegmentIndexes(ctx context.Context, i
 }
 
 func segmentIndexGCLog(item segmentIndexGCItem) *mlog.Logger {
-	return mlog.With(mlog.Int64("collectionID", item.segIdx.CollectionID),
-		mlog.Int64("partitionID", item.segIdx.PartitionID),
-		mlog.Int64("segmentID", item.segIdx.SegmentID),
-		mlog.Int64("indexID", item.segIdx.IndexID),
-		mlog.Int64("buildID", item.segIdx.BuildID),
-		mlog.Int64("nodeID", item.segIdx.NodeID),
+	return mlog.With(mlog.Int64("collectionID", item.summary.CollectionID),
+		mlog.Int64("partitionID", item.summary.PartitionID),
+		mlog.Int64("segmentID", item.summary.SegmentID),
+		mlog.Int64("indexID", item.summary.IndexID),
+		mlog.Int64("buildID", item.summary.BuildID),
+		mlog.Int64("nodeID", item.nodeID),
 		mlog.Int("indexFiles", len(item.files)))
 }
 
@@ -2068,14 +2217,26 @@ func (gc *GarbageCollector) commitManifestIndexRetractions(ctx context.Context, 
 	if len(items) == 0 {
 		return true, nil
 	}
+	var manifestUpdates []*meta.SegmentInfo
+	defer func() { gc.Meta.NotifyQueryViewSegmentUpdates(ctx, manifestUpdates) }()
+	locks := gc.Meta.GetSegmentManifestLocks()
+	locks.Lock(items[0].summary.SegmentID)
+	defer locks.Unlock(items[0].summary.SegmentID)
+	retracted, manifestUpdates, err := gc.commitManifestIndexRetractionsLocked(ctx, items)
+	return retracted, err
+}
+
+// Caller holds the segment manifest lock through deletion and publication.
+// Returned updates must be notified after that lock is released.
+func (gc *GarbageCollector) commitManifestIndexRetractionsLocked(ctx context.Context, items []segmentIndexGCItem) (bool, []*meta.SegmentInfo, error) {
 	drops := make([]packed.DropIndexEntry, 0, len(items))
 	mutations := make([]meta.SegmentIndexMutation, 0, len(items))
 	for _, item := range items {
-		drops = append(drops, packed.DropIndexEntry{IndexID: item.segIdx.IndexID, ExpectedBuildID: item.segIdx.BuildID})
-		mutations = append(mutations, meta.SegmentIndexMutation{Type: meta.SegmentIndexRemove, BuildID: item.segIdx.BuildID})
+		drops = append(drops, packed.DropIndexEntry{IndexID: item.summary.IndexID, ExpectedBuildID: item.summary.BuildID})
+		mutations = append(mutations, meta.SegmentIndexMutation{Type: meta.SegmentIndexRemove, BuildID: item.summary.BuildID})
 	}
-	if err := gc.Meta.CommitSegmentManifest(ctx, meta.SegmentManifestCommit{
-		SegmentID:     items[0].segIdx.SegmentID,
+	manifestUpdates, err := gc.Meta.CommitSegmentManifestLocked(ctx, meta.SegmentManifestCommit{
+		SegmentID:     items[0].summary.SegmentID,
 		StorageConfig: meta.CreateStorageConfig(),
 		Mutation: meta.ManifestMutation{
 			Type: meta.ManifestMutationCommitUpdates,
@@ -2086,28 +2247,121 @@ func (gc *GarbageCollector) commitManifestIndexRetractions(ctx context.Context, 
 		CatalogMutation: meta.SegmentCatalogMutation{
 			SegmentIndexes: mutations,
 		},
-	}); err != nil {
+	}, 0)
+	if err != nil {
 		// Retired between resolution and this commit: the whole manifest goes
 		// away with the segment, so there is nothing left to retract.
 		if errors.Is(err, merr.ErrSegmentNotFound) {
-			return false, nil
+			return false, nil, nil
 		}
-		return false, merr.Wrap(err, "failed to publish segment manifest without the recycled index")
+		return false, nil, merr.Wrap(err, "failed to publish segment manifest without the recycled index")
 	}
-	return true, nil
+	return true, manifestUpdates, nil
 }
 
-// getLatestSegmentIndexForGC takes a SegmentIndex candidate from GC scanning and
-// returns the latest SegmentIndex meta for the same buildID. The bool return
+// getLatestSegmentIndexSummaryForGC refreshes task state and inventory by buildID. The bool return
 // value is false when the candidate is nil or the buildID no longer exists.
-func (gc *GarbageCollector) getLatestSegmentIndexForGC(candidate *model.SegmentIndex) (*model.SegmentIndex, bool) {
+func (gc *GarbageCollector) getLatestSegmentIndexSummaryForGC(candidate *model.SegmentIndexSummary) (*model.SegmentIndexSummary, bool) {
 	if candidate == nil {
 		return nil, false
 	}
 	if gc.Option.IndexMeta == nil || gc.Option.IndexMeta.SegmentBuildInfo == nil {
-		return candidate, true
+		return nil, false
 	}
-	return gc.Option.IndexMeta.GetIndexJob(candidate.BuildID)
+	return gc.Option.IndexMeta.GetSegmentIndexSummary(candidate.SegmentID, candidate.BuildID)
+}
+
+type v0CopyTarget struct {
+	partitionID int64
+	segmentID   int64
+}
+
+// Read all durable Copy claims under its meta read lock, after the candidate
+// listing. Removing an active claim hands ownership to an installed row or
+// summary, which the caller must check after this scan.
+func (gc *GarbageCollector) excludeV0CopyOwners(ctx context.Context, rootPrefix string, candidates map[string]int64) (map[v0CopyTarget]struct{}, bool) {
+	if gc.Option.CopyMeta == nil {
+		return nil, true
+	}
+	var legacyTargets map[v0CopyTarget]struct{}
+	known := true
+	gc.Option.CopyMeta.GetTaskBy(ctx, func(task copysegment.CopySegmentTask) bool {
+		if !known || ctx.Err() != nil {
+			return false
+		}
+		state := task.GetState()
+		inProgress := state == datapb.CopySegmentTaskState_CopySegmentTaskInProgress
+		cleanupRequired := task.GetCleanupRequired()
+		if prefixes := task.GetCleanupPrefixes(); len(prefixes) > 0 {
+			if state == datapb.CopySegmentTaskState_CopySegmentTaskPending || inProgress || cleanupRequired {
+				for _, ownedPrefix := range prefixes {
+					relative, underRoot := strings.CutPrefix(ownedPrefix, rootPrefix)
+					if build, _, hasSlash := strings.Cut(relative, "/"); underRoot && hasSlash {
+						delete(candidates, rootPrefix+build+"/")
+					}
+				}
+			}
+			return false
+		}
+		if !inProgress && !cleanupRequired {
+			return false
+		}
+		mappings := task.GetIdMappings()
+		if len(mappings) == 0 {
+			known = false
+			return false
+		}
+		if legacyTargets == nil {
+			legacyTargets = make(map[v0CopyTarget]struct{})
+		}
+		for _, mapping := range mappings {
+			if mapping.GetPartitionId() <= 0 || mapping.GetTargetSegmentId() <= 0 {
+				known = false
+				break
+			}
+			legacyTargets[v0CopyTarget{mapping.GetPartitionId(), mapping.GetTargetSegmentId()}] = struct{}{}
+		}
+		return false
+	})
+	return legacyTargets, known && ctx.Err() == nil
+}
+
+// Use a complete listing to identify abandoned versions while honoring legacy
+// Copy claims. Workers can add objects later, so only return classified keys.
+func (gc *GarbageCollector) reclaimableV0Files(ctx context.Context, buildPrefix string, targets map[v0CopyTarget]struct{}, publishedVersion *int64) ([]string, error) {
+	var files []string
+	protected := false
+	err := gc.Option.Cli.WalkWithPrefix(ctx, buildPrefix, true, func(object *storage.ChunkObjectInfo) bool {
+		// Drain the listing even after finding a protected object so streaming
+		// object store clients can release their listing resources.
+		if protected {
+			return true
+		}
+		rel, underBuild := strings.CutPrefix(object.FilePath, buildPrefix)
+		parts := strings.SplitN(rel, "/", 4) // version/partition/segment/file
+		if !underBuild || len(parts) != 4 || parts[3] == "" {
+			protected = true
+			return true
+		}
+		version, versionErr := strconv.ParseInt(parts[0], 10, 64)
+		partitionID, partitionErr := strconv.ParseInt(parts[1], 10, 64)
+		segmentID, segmentErr := strconv.ParseInt(parts[2], 10, 64)
+		_, owned := targets[v0CopyTarget{partitionID, segmentID}]
+		if owned || versionErr != nil || partitionErr != nil || segmentErr != nil || version < 0 || partitionID <= 0 || segmentID <= 0 ||
+			strconv.FormatInt(version, 10) != parts[0] || strconv.FormatInt(partitionID, 10) != parts[1] ||
+			strconv.FormatInt(segmentID, 10) != parts[2] {
+			protected = true
+			return true
+		}
+		if publishedVersion == nil || version < *publishedVersion {
+			files = append(files, object.FilePath)
+		}
+		return true
+	})
+	if protected || err != nil {
+		return nil, err
+	}
+	return files, err
 }
 
 // recycleUnusedIndexFilesV0 deletes orphan files under the legacy v0 index_files prefix.
@@ -2124,20 +2378,29 @@ func (gc *GarbageCollector) RecycleUnusedIndexFilesV0(ctx context.Context) {
 	// no caching of intermediate state is needed.
 	snapshotMeta := gc.Option.SnapshotMeta
 
-	// list dir first
+	candidates := make(map[string]int64)
 	keyCount := 0
 	err := gc.Option.Cli.WalkWithPrefix(ctx, prefix, false, func(indexPathInfo *storage.ChunkObjectInfo) bool {
+		if ctx.Err() != nil {
+			return false
+		}
 		key := indexPathInfo.FilePath
 		keyCount++
 		logger := mlog.With(mlog.String("prefix", prefix), mlog.String("key", key))
 
 		// This recycler only walks index_files/ (v0). Its first path level is buildID;
 		// v1 collectionID directories live under index_v1/ and are handled below.
-		buildID, err := meta.ParseBuildIDFromFilePath(key)
+		relative, underRoot := strings.CutPrefix(key, prefix)
+		if !underRoot {
+			return true
+		}
+		buildID, err := strconv.ParseInt(strings.TrimSuffix(relative, "/"), 10, 64)
 		if err != nil {
 			logger.Warn(ctx, "garbageCollector recycleUnusedIndexFilesV0 parseIndexFileKey", mlog.Err(err))
 			return true
 		}
+		// Local listings omit the trailing slash. Keep the scan and delete within this build.
+		buildPrefix := strings.TrimSuffix(key, "/") + "/"
 		logger = logger.With(mlog.Int64("buildID", buildID))
 		logger.Info(ctx, "garbageCollector will recycle index files")
 		canRecycle, segIdx := gc.Option.IndexMeta.CheckCleanSegmentIndex(buildID)
@@ -2148,22 +2411,7 @@ func (gc *GarbageCollector) RecycleUnusedIndexFilesV0(ctx context.Context) {
 			return true
 		}
 		if segIdx == nil {
-			// buildID no longer exists in meta. Orphan buildID walk has no collection context,
-			// so IsBuildIDGCBlocked(-1, buildID) fail-closes on ANY unloaded RefIndex globally.
-			if snapshotMeta != nil && snapshotMeta.IsBuildIDGCBlocked(-1, buildID) {
-				logger.Info(ctx, "skip GC index files since buildID is protected by snapshot",
-					mlog.Int64("buildID", buildID))
-				return true
-			}
-
-			// buildID no longer exists in meta, remove all index files
-			logger.Info(ctx, "garbageCollector recycleUnusedIndexFilesV0 find meta has not exist, remove index files")
-			err = gc.Option.Cli.RemoveWithPrefix(ctx, key)
-			if err != nil {
-				logger.Warn(ctx, "garbageCollector recycleUnusedIndexFilesV0 remove index files failed", mlog.Err(err))
-				return true
-			}
-			logger.Info(ctx, "garbageCollector recycleUnusedIndexFilesV0 remove index files success")
+			candidates[buildPrefix] = buildID
 			return true
 		}
 
@@ -2178,14 +2426,14 @@ func (gc *GarbageCollector) RecycleUnusedIndexFilesV0(ctx context.Context) {
 			}
 		}
 
-		filesMap := gc.GetAllIndexFilesOfIndex(segIdx)
+		filesMap := gc.getRetainedIndexFilesOfIndex(segIdx)
 
 		logger.Info(ctx, "recycle index files", mlog.Int("meta files num", len(filesMap)))
 		deletedFilesNum := atomic.NewInt32(0)
 		fileNum := 0
 
 		futures := make([]*conc.Future[struct{}], 0)
-		err = gc.Option.Cli.WalkWithPrefix(ctx, key, true, func(indexFile *storage.ChunkObjectInfo) bool {
+		err = gc.Option.Cli.WalkWithPrefix(ctx, buildPrefix, true, func(indexFile *storage.ChunkObjectInfo) bool {
 			fileNum++
 			file := indexFile.FilePath
 			if _, ok := filesMap[file]; !ok {
@@ -2219,12 +2467,95 @@ func (gc *GarbageCollector) RecycleUnusedIndexFilesV0(ctx context.Context) {
 		logger.Info(ctx, "index files recycle done")
 		return true
 	})
+	// Ownership can be established for directories already yielded by a
+	// partial top-level listing. Cancellation discards them.
+	gc.recycleV0Orphans(ctx, prefix, candidates)
 	log = log.With(mlog.Duration("timeCost", time.Since(start)), mlog.Int("keyCount", keyCount), mlog.Err(err))
 	if err != nil {
 		log.Warn(ctx, "garbageCollector recycleUnusedIndexFilesV0 failed", mlog.Err(err))
 		return
 	}
 	log.Info(ctx, "recycleUnusedIndexFilesV0 done")
+}
+
+// Once the workset is frozen, read owners in handoff order: Copy claims,
+// installed catalog rows, then published summaries. New builds reserve fresh
+// IDs before writing. A retired row's summary is visible before the row can
+// miss, and a released Copy claim has already installed its destination.
+func (gc *GarbageCollector) recycleV0Orphans(ctx context.Context, rootPrefix string, candidates map[string]int64) {
+	if len(candidates) == 0 || ctx.Err() != nil {
+		return
+	}
+	targets, known := gc.excludeV0CopyOwners(ctx, rootPrefix, candidates)
+	if !known {
+		return
+	}
+	builds := make(map[int64]struct{}, len(candidates))
+	for prefix, buildID := range candidates {
+		if gc.Option.IndexMeta.HasBuildInfo(buildID) {
+			delete(candidates, prefix)
+			continue
+		}
+		builds[buildID] = struct{}{}
+	}
+	publishedVersions := gc.v0SummaryVersions(ctx, builds)
+	for prefix, buildID := range candidates {
+		if ctx.Err() != nil {
+			return
+		}
+		version, published := publishedVersions[buildID]
+		var keepVersion *int64
+		if published {
+			if version <= 0 {
+				continue
+			}
+			keepVersion = &version
+		}
+		// A summary protects its published version. Legacy Copy can still
+		// add objects to this directory, so submit only the classified keys.
+		var files []string
+		if len(targets) != 0 || published {
+			var err error
+			files, err = gc.reclaimableV0Files(ctx, prefix, targets, keepVersion)
+			if err != nil {
+				mlog.Warn(ctx, "failed to list reclaimable V0 index files", mlog.String("prefix", prefix), mlog.Err(err))
+			}
+			if len(files) == 0 {
+				continue
+			}
+		}
+		gc.removeV0Orphan(ctx, prefix, buildID, files)
+	}
+}
+
+func (gc *GarbageCollector) removeV0Orphan(ctx context.Context, prefix string, buildID int64, files []string) {
+	if gc.Option.IndexMeta.HasBuildInfo(buildID) {
+		return
+	}
+	// A row may have been retired after a snapshot captured its files.
+	// Without collection context, pending snapshots and unloaded ref indexes
+	// anywhere block deletion.
+	release, ok := gc.guardIndexGC(-1)
+	if !ok {
+		return
+	}
+	defer release()
+	if snapshotMeta := gc.Option.SnapshotMeta; snapshotMeta != nil && snapshotMeta.IsBuildIDGCBlocked(-1, buildID) {
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+
+	var err error
+	if files == nil {
+		err = gc.Option.Cli.RemoveWithPrefix(ctx, prefix)
+	} else {
+		err = gc.Option.Cli.MultiRemove(ctx, files)
+	}
+	if err != nil {
+		mlog.Warn(ctx, "failed to remove orphan V0 index files", mlog.String("prefix", prefix), mlog.Err(err))
+	}
 }
 
 // getAllIndexFilesOfIndex returns all expected index files using the path version
@@ -2243,6 +2574,30 @@ func (gc *GarbageCollector) GetAllIndexFilesOfIndex(segmentIndex *model.SegmentI
 	filesMap := make(map[string]struct{})
 	for _, fileID := range segmentIndex.IndexFileKeys {
 		filesMap[builder.BuildFilePath(fileID)] = struct{}{}
+	}
+
+	return filesMap
+}
+
+// getRetainedIndexFilesOfIndex protects both sides of migration, including
+// copies not yet published and source paths held by existing readers. Retain
+// these bounded aliases until the build itself is retired; snapshot guards
+// still run before retirement. Keeping them independent of placement also
+// makes the orphan scanner's cached decision safe during long copies/retries.
+func (gc *GarbageCollector) getRetainedIndexFilesOfIndex(segmentIndex *model.SegmentIndex) map[string]struct{} {
+	filesMap := gc.GetAllIndexFilesOfIndex(segmentIndex)
+	if segment := gc.Meta.GetSegment(context.TODO(), segmentIndex.SegmentID); segment != nil && segment.GetStorageVersion() == storage.StorageV3 {
+		for _, version := range []indexpb.IndexStorePathVersion{
+			indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED,
+			indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED,
+			indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+		} {
+			retained := model.CloneSegmentIndex(segmentIndex)
+			retained.IndexStorePathVersion = version
+			for _, file := range meta.MigrationIndexPaths(gc.Option.Cli.RootPath(), segment.GetManifestPath(), retained) {
+				filesMap[file] = struct{}{}
+			}
+		}
 	}
 	return filesMap
 }
@@ -2283,6 +2638,7 @@ func (gc *GarbageCollector) newIndexFileReclaimChecker(ctx context.Context) func
 		recorded   map[string]struct{} // Finished record: only unlisted files are garbage
 	}
 	var current *buildDecision
+	var manifest indexManifestCache
 
 	decide := func(collectionID, segmentID, buildID int64) *buildDecision {
 		if current != nil && current.buildID == buildID {
@@ -2294,36 +2650,49 @@ func (gc *GarbageCollector) newIndexFileReclaimChecker(ctx context.Context) func
 			// Keep everything; nil decision fields mean "reclaim nothing".
 			return d
 		}
+		// Read import protection before looking up the build. Finalization
+		// clears it only after installing every record: a missing-record read
+		// before finalization must not be combined with a segment read after it.
+		segment := gc.Meta.GetSegment(ctx, segmentID)
+		if segment != nil && (segment.GetState() == commonpb.SegmentState_Importing || segment.GetIsImporting()) {
+			return d
+		}
 		canRecycle, segIdx := gc.Option.IndexMeta.CheckCleanSegmentIndex(buildID)
 		if !canRecycle {
 			return d
 		}
+		if segIdx == nil && gc.Option.IndexMeta.UsesSegmentSummaries() {
+			// Completion publishes the segment before removing its active task.
+			// Refresh after that miss; the earlier snapshot can predate publication.
+			segment = gc.Meta.GetSegment(ctx, segmentID)
+			if segment != nil && (segment.GetState() == commonpb.SegmentState_Importing || segment.GetIsImporting()) {
+				return d
+			}
+			d.recorded, d.reclaimAll = gc.referencedSummaryBuild(ctx, &manifest, segment, buildID)
+			return d
+		}
 		if segIdx == nil {
-			segment := gc.Meta.GetSegment(ctx, segmentID)
 			switch {
 			case segment == nil:
 				d.reclaimAll = true
 			case !meta.IsSegmentHealthy(segment):
 				// Dropped-segment GC and rejected-copy cleanup own these files
 				// for as long as the segment row exists.
-			case segment.GetState() == commonpb.SegmentState_Importing || segment.GetIsImporting():
-				// Snapshot restore still copying into this segment.
 			default:
 				d.reclaimAll = true
 			}
 			return d
 		}
-		d.recorded = gc.GetAllIndexFilesOfIndex(segIdx)
+		d.recorded = gc.getRetainedIndexFilesOfIndex(segIdx)
 		return d
 	}
 
 	return func(file string, collectionID, segmentID, buildID int64) bool {
 		d := decide(collectionID, segmentID, buildID)
-		if d.reclaimAll {
-			return true
-		}
 		_, listed := d.recorded[file]
-		return d.recorded != nil && !listed
+		reclaim := d.reclaimAll || d.recorded != nil && !listed
+		// Protection can change after the task lookup or the cached decision.
+		return reclaim && (snapshotMeta == nil || !snapshotMeta.IsBuildIDGCBlocked(collectionID, buildID))
 	}
 }
 
@@ -2360,6 +2729,14 @@ func (gc *GarbageCollector) recycleUnusedIndexFilesV1(ctx context.Context) {
 			return true
 		}
 		futures = append(futures, gc.Option.RemoveObjectPool.Submit(func() (struct{}, error) {
+			release, ok := gc.guardIndexGC(collectionID)
+			if !ok {
+				return struct{}{}, nil
+			}
+			defer release()
+			if gc.Option.SnapshotMeta != nil && gc.Option.SnapshotMeta.IsBuildIDGCBlocked(collectionID, buildID) {
+				return struct{}{}, nil
+			}
 			if err := gc.Option.Cli.Remove(ctx, file); err != nil {
 				log.Warn(ctx, "recycleUnusedIndexFiles remove file failed", mlog.String("file", file), mlog.Err(err))
 				return struct{}{}, err
@@ -2623,7 +3000,6 @@ func (gc *GarbageCollector) RecycleUnusedJSONStatsFiles(ctx context.Context, sig
 
 		gc.ackSignal(signal)
 		for _, fieldStats := range seg.GetJsonKeyStats() {
-			log := mlog.With(mlog.Int64("segmentID", seg.GetID()), mlog.Int64("fieldID", fieldStats.GetFieldID()))
 			if fieldStats.GetJsonKeyStatsDataFormat() > maxJSONStatsDataFormat {
 				maxJSONStatsDataFormat = fieldStats.GetJsonKeyStatsDataFormat()
 			}
@@ -2656,11 +3032,17 @@ func (gc *GarbageCollector) RecycleUnusedJSONStatsFiles(ctx context.Context, sig
 				// Wait for all remove tasks done.
 				if err := conc.BlockOnAll(futures...); err != nil {
 					// error is logged, and can be ignored here.
-					log.Warn(ctx, "some task failure in remove object pool", mlog.Err(err))
+					mlog.Warn(ctx, "some task failure in remove object pool",
+						mlog.FieldSegmentID(seg.GetID()),
+						mlog.FieldFieldID(fieldStats.GetFieldID()),
+						mlog.Err(err))
 				}
 
 				if err != nil {
-					log.Warn(ctx, "json stats files recycle failed when walk with prefix", mlog.Err(err))
+					mlog.Warn(ctx, "json stats files recycle failed when walk with prefix",
+						mlog.FieldSegmentID(seg.GetID()),
+						mlog.FieldFieldID(fieldStats.GetFieldID()),
+						mlog.Err(err))
 					return
 				}
 			}
@@ -2751,7 +3133,6 @@ func (gc *GarbageCollector) RecycleUnusedJSONIndexFiles(ctx context.Context, sig
 
 		gc.ackSignal(signal)
 		for _, fieldStats := range seg.GetJsonKeyStats() {
-			log := mlog.With(mlog.Int64("segmentID", seg.GetID()), mlog.Int64("fieldID", fieldStats.GetFieldID()))
 			// clear low version task
 			for i := int64(1); i < fieldStats.GetVersion(); i++ {
 				prefix := fmt.Sprintf("%s/%s/%d/%d/%d/%d/%d/%d", gc.Option.Cli.RootPath(), common.JSONIndexPath,
@@ -2781,11 +3162,17 @@ func (gc *GarbageCollector) RecycleUnusedJSONIndexFiles(ctx context.Context, sig
 				// Wait for all remove tasks done.
 				if err := conc.BlockOnAll(futures...); err != nil {
 					// error is logged, and can be ignored here.
-					log.Warn(ctx, "some task failure in remove object pool", mlog.Err(err))
+					mlog.Warn(ctx, "some task failure in remove object pool",
+						mlog.FieldSegmentID(seg.GetID()),
+						mlog.FieldFieldID(fieldStats.GetFieldID()),
+						mlog.Err(err))
 				}
 
 				if err != nil {
-					log.Warn(ctx, "json index files recycle failed when walk with prefix", mlog.Err(err))
+					mlog.Warn(ctx, "json index files recycle failed when walk with prefix",
+						mlog.FieldSegmentID(seg.GetID()),
+						mlog.FieldFieldID(fieldStats.GetFieldID()),
+						mlog.Err(err))
 					return
 				}
 			}
@@ -2863,7 +3250,7 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 
 			// Delete manifest directory using RemoveWithPrefix (no list needed)
 			// This removes all segment manifest files: manifests/{snapshot_id}/*.avro
-			if err := gc.Option.Cli.RemoveWithPrefix(ctx, manifestDir); err != nil {
+			if err := gc.Option.Cli.RemoveWithPrefix(ctx, manifestDir+"/"); err != nil {
 				snapshotLog.Warn(ctx, "failed to remove pending snapshot manifest directory", mlog.Err(err))
 				// Keep catalog record for retry in next GC cycle.
 				continue
@@ -2921,15 +3308,15 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 				mlog.String("metadataPath", metadataPath))
 
 			// Delete manifest directory
-			if err := gc.Option.Cli.RemoveWithPrefix(ctx, manifestDir); err != nil {
+			if err := gc.Option.Cli.RemoveWithPrefix(ctx, manifestDir+"/"); err != nil {
 				snapshotLog.Warn(ctx, "failed to remove deleting snapshot manifest directory", mlog.Err(err))
-				// Continue with metadata and etcd cleanup even if S3 cleanup fails
+				continue
 			}
 
 			// Delete metadata file
-			if err := gc.Option.Cli.Remove(ctx, metadataPath); err != nil {
+			if err := gc.Option.Cli.Remove(ctx, metadataPath); err != nil && !errors.Is(err, merr.ErrIoKeyNotFound) {
 				snapshotLog.Warn(ctx, "failed to remove deleting snapshot metadata file", mlog.Err(err))
-				// Continue with etcd cleanup even if S3 cleanup fails
+				continue
 			}
 
 			// Delete etcd record
@@ -2972,17 +3359,9 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 				copysegment.SetSnapshotActivePinsGauge(r.CollectionID, r.SnapshotName, r.ActivePins)
 			}
 
-			// Step 2: if the collection was dropped, cascade-delete orphan snapshots.
-			timeoutCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			has, err := gc.Option.Broker.HasCollection(timeoutCtx, collectionID)
-			cancel()
-			if err != nil {
-				log.Warn(ctx, "failed to check collection existence for orphan snapshot cleanup",
-					mlog.Int64("collectionID", collectionID),
-					mlog.Err(err))
-				continue
-			}
-			if has {
+			// Step 2: if the collection was dropped, cascade-delete orphan
+			// snapshots. A Dropping collection counts as dropped.
+			if gc.Meta.GetCollection(collectionID).IsCreated() {
 				// Collection still exists, not an orphan — expired pins already reaped above.
 				continue
 			}

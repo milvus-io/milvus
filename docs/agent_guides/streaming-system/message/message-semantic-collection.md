@@ -17,20 +17,21 @@ All broadcast messages implicitly carry **SharedCluster** via the Broadcaster.
 | DropIndex | Broadcast: CChannel | No | SharedDBName + ExclusiveCollectionName |
 | CreateSnapshot | Broadcast: All Collection VChannels + CChannel (AckSyncUp) | Yes | SharedDBName + ExclusiveCollectionName + ExclusiveSnapshotName |
 | DropSnapshot | Broadcast: CChannel | No | ExclusiveSnapshotName |
-| RestoreSnapshot | Broadcast: CChannel | No | SharedDBName + ExclusiveCollectionName + ExclusiveSnapshotName |
+| RestoreSnapshot | Broadcast: target VChannels + CChannel (AckSyncUp); legacy messages CChannel-only | Yes (VChannel) | SharedDBName + ExclusiveCollectionName |
 | DropSnapshotsByCollection | Broadcast: CChannel | No | SharedDBName + SharedCollectionName |
 | Import | Broadcast: VChannels + CChannel | No | SharedDBName + ExclusiveCollectionName |
 | UpdateImport | Broadcast: VChannels + CChannel | No | SharedDBName + ExclusiveCollectionName |
 | CommitImport / RollbackImport | Broadcast: VChannels + CChannel | No | SharedDBName + ExclusiveCollectionName |
 | Insert | Single VChannel | No | — |
 | Delete | Single VChannel | No | — |
+| Upsert | Single VChannel | No | — |
 | CreateSegment *(SelfControlled)* | Single VChannel | No | — |
 | Flush *(SelfControlled)* | Single VChannel | No | — |
 | ManualFlush | Broadcast: collection VChannels + CChannel, AckSyncUp, Unreplicable (`_ur`) | Yes (data VChannels) | SharedDBName + ExclusiveCollectionName |
 | AlterLoadConfig | Broadcast: CChannel | No | SharedDBName + ExclusiveCollectionName |
 | DropLoadConfig | Broadcast: CChannel | No | SharedDBName + ExclusiveCollectionName (or ExclusiveCluster) |
 | BatchUpdateManifest | Broadcast: CChannel | No | SharedDBName + SharedCollectionName |
-| RefreshExternalCollection | Broadcast: CChannel | No | — |
+| RefreshExternalCollection | Broadcast: CChannel + collection VChannels (AckSyncUp) | No | — |
 
 ## Message Descriptions
 
@@ -41,21 +42,34 @@ All broadcast messages implicitly carry **SharedCluster** via the Broadcaster.
 - **CreatePartition** / **DropPartition**: Creates or drops a partition. DropPartition seals and flushes all earlier growing segments of the collection on each VChannel, but logically drops only the requested partition.
 - **CreateIndex** / **AlterIndex** / **DropIndex**: Manages indexes on a collection's field. CChannel-only.
 - **CreateSnapshot**: Broadcasts to all collection VChannels plus CChannel with AckSyncUp. Flushes earlier L1/L0 data and uses each business channel's message position as the snapshot cut.
-- **DropSnapshot** / **RestoreSnapshot** / **DropSnapshotsByCollection**: Manages collection snapshots. CChannel-only.
+- **DropSnapshot** / **DropSnapshotsByCollection**: Deletes collection snapshots. CChannel-only.
+- **RestoreSnapshot**: Restores a collection through target VChannels plus CChannel with AckSyncUp. Legacy messages remain CChannel-only.
 - **Import**: Initiates a bulk import job for a collection through its broadcast callback; CChannel is excluded from the job's data-channel list.
 - **CommitImport**: The DataCoord callback persists Committing, publishes imported segment visibility at each business VChannel's own append TimeTick, then persists Completed. The broadcast task retries failures. New jobs carry `commit_by_coordinator=true` and do not require a StreamingNode Flush or per-channel commit RPC. Legacy messages keep the per-channel RPC before BroadcastAckModule Ack and the counter-based checker completion.
 - **RollbackImport**: The DataCoord callback marks an uncommitted job Failed; committed jobs are unchanged.
 - **UpdateImport**: Assigns the per-file ID ranges to an in-progress import job once preimport reports exact row counts; replicated so both clusters derive identical PK/RowID. DataCoord ack callback only (no local recovery data work).
 - **Insert** / **Delete**: DML on a single VChannel. CipherEnabled.
+- **Insert V2**: Ordinary Insert uses a row-only message with a distinct header/body. `InsertMessageBody.rows` contains shared `InsertRows`; the body has no delete effects or header result. Historical Insert v0/V1 remains readable.
+- **Upsert**: Upsert and partial update combine the same nested `InsertRows` with producer-decided explicit delete effects and optional CAS proof. The partition table places rows in several partitions of one collection/VChannel. Delete scope is independent. Deletes affect strictly older versions; equal-TimeTick duplicates keep existing semantics. Proxy creates one logical message per VChannel, and SN performs physical payload chunking when needed. There is no format or chunk activation setting in 3.1. The prerequisite latest 3.0 release and CDC targets must have complete reading/receiving support before upgrade. See [Unified Insert and Upsert WAL format](../../../design-docs/design_docs/wal/upsert_message.md).
 - **CreateSegment** / **Flush**: WAL-generated (SelfControlled). Allocates or seals a growing segment.
 - **ManualFlush**: Flushes the collection on the receiving cluster, on either replication role. Broadcasts to all collection VChannels plus CChannel and waits for local L1/L0 completion with AckSyncUp. See [Local Flush Control](../wal/local-flush.md) for ordering between replicated transactions.
 - **AlterLoadConfig**: Modifies load configuration — partition set, replica count, load fields, etc. CChannel-only, consumed by QueryCoord.
 - **DropLoadConfig**: Removes load configuration, unloading/releasing from query nodes. Uses ExclusiveCluster when part of DropCollection flow.
 - **BatchUpdateManifest**: Updates segment manifest versions in batch. Used after compaction or index building. CChannel-only.
-- **RefreshExternalCollection**: Submits an external collection refresh job using a pre-allocated job ID from the WAL message. CChannel-only.
+- **RefreshExternalCollection**: Submits an external collection refresh job using a pre-allocated job ID from the WAL message. Target business VChannels advance Transform MVCC; the callback persists their TimeTicks with the job. Legacy CChannel-only messages remain consumable. Job completion separately waits for schema publication and QueryView handoff after applying segment results.
 
 The retired `AlterRLSMetadata` and `DropRLSMetadata` wire types remain decodable,
 but have no ACK callbacks and do not maintain metadata during replay.
+
+## 3.1 namespace write restriction
+
+Insert V2 and Upsert producers reject namespace-bearing Insert, Upsert and
+partial-update requests before WAL append. They also reject writes to
+namespace-enabled collections when namespace is omitted. This deliberately
+changes the namespace write behavior exposed by released 3.0 SDKs; there is no
+legacy producer fallback. Historical records remain readable, namespace reads retain their existing
+behavior, and standalone Delete keeps its namespace routing. See the
+[WAL format compatibility contract](../../../design-docs/design_docs/wal/upsert_message.md).
 
 ## Replication Compatibility
 
@@ -99,7 +113,7 @@ Import → UpdateImport → (CommitImport | RollbackImport)
 
 DDL messages (CreateCollection, DropCollection, CreatePartition, DropPartition, TruncateCollection, ManualFlush, FlushAll) acquire exclusive locks. While held:
 - No DML (Insert/Delete) can append to locked VChannels.
-- Locally originated in-flight transactions on locked VChannels are failed. Local flushes drain the current replicated transaction before taking the exclusive lock and hold subsequent replication until their append completes.
+- Successfully appended exclusive operations abort in-flight transactions on locked VChannels, including replicated sessions. Local Flush holds replication admission through its durable abort boundary; CDC can then replay an incomplete source transaction from Begin. See [Local Flush Control](../wal/local-flush.md).
 
 DML (Insert/Delete) acquires **shared** locks — concurrent with each other, blocked by any exclusive lock.
 

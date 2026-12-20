@@ -17,7 +17,37 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+func TestManifestIndexProjection(t *testing.T) {
+	for _, fault := range []string{"nil", "empty", "valid", "minimal", "indexes", "column", "type", "path", "file keys", "property keys", "property values", "property key", "property value", "file key"} {
+		t.Run(fault, func(t *testing.T) {
+			indexes, err := testManifestIndexProjection(fault)
+			switch fault {
+			case "empty":
+				require.NoError(t, err)
+				require.Empty(t, indexes)
+			case "valid", "minimal":
+				require.NoError(t, err)
+				require.Len(t, indexes, 1)
+				require.Equal(t, "value", indexes[0].ColumnName)
+				if fault == "valid" {
+					require.Equal(t, "value", indexes[0].IndexName)
+					require.Equal(t, []string{"value"}, indexes[0].IndexFileKeys)
+					require.Equal(t, map[string]string{"value": "value"}, indexes[0].Properties)
+				} else {
+					require.Empty(t, indexes[0].IndexName)
+					require.Empty(t, indexes[0].IndexFileKeys)
+					require.Empty(t, indexes[0].Properties)
+				}
+			default:
+				require.ErrorIs(t, err, merr.ErrServiceInternal)
+				require.Nil(t, indexes)
+			}
+		})
+	}
+}
 
 // indexEntry builds a manifest index entry whose Path is expressed the way
 // DataCoord expresses it: strictly relative to <basePath>/_index.
@@ -81,6 +111,23 @@ func TestCommitManifestUpdates_IndexRoundTrip(t *testing.T) {
 	require.Equal(t, indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED, got.IndexStorePathVersion)
 	require.Equal(t, []string{"0", "1"}, got.IndexFileKeys)
 	require.Equal(t, map[string]string{"index_type": "HNSW", "metric_type": "L2"}, got.Properties)
+
+	// Republishing without collection properties must clear the old copy while
+	// retaining the typed artifact metadata through the real storage boundary.
+	entry := indexEntry(t, basePath, indexPrefix, 10, 500)
+	entry.Properties = nil
+	_, version, err := UnmarshalManifestPath(committed)
+	require.NoError(t, err)
+	committed, err = CommitManifestUpdates(MarshalManifestPath(basePath, version), cfg, &ManifestUpdates{
+		Indexes: []ManifestIndexInfo{entry},
+	})
+	require.NoError(t, err)
+	indexes, err = GetManifestIndexInfos(committed, cfg)
+	require.NoError(t, err)
+	require.Len(t, indexes, 1)
+	require.Empty(t, indexes[0].Properties)
+	got.Properties = indexes[0].Properties
+	require.Equal(t, got, indexes[0])
 }
 
 // A rebuild republishes the same index_id under a new build. milvus-storage
@@ -152,4 +199,26 @@ func TestCommitManifestUpdates_DropIndex(t *testing.T) {
 		require.Len(t, indexes, 1)
 		require.EqualValues(t, 11, indexes[0].IndexID)
 	})
+}
+
+// The storage FFI must preserve the signed system ID across publication.
+func TestPKLookupManifestRoundTrip(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	base := path.Join(cfg.GetRootPath(), "pk_lookup/seg1")
+	entry := indexEntry(t, base, path.Join(base, "_index/500/1"), -101, 500)
+	entry.ColumnName = "id"
+	entry.IndexName = "__milvus_pk_lookup"
+	entry.IndexType = "STL_SORT"
+	entry.Properties = nil
+	committed, err := CommitManifestUpdates(MarshalManifestPath(base, ManifestEarliest), cfg, &ManifestUpdates{
+		Indexes: []ManifestIndexInfo{entry},
+	})
+	require.NoError(t, err)
+	entries, err := GetManifestIndexInfos(committed, cfg)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.EqualValues(t, -101, entries[0].IndexID)
+	require.EqualValues(t, 101, entries[0].FieldID)
+	require.Equal(t, "STL_SORT", entries[0].IndexType)
+	require.Equal(t, entry.IndexFileKeys, entries[0].IndexFileKeys)
 }

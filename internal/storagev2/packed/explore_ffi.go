@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -128,7 +129,11 @@ func GetFileInfo(
 
 	var numRows C.uint64_t
 
+	// GetFileInfo stats an external object; blocking storage I/O on this
+	// goroutine's OS thread, bounded process-wide like the other FFI calls.
+	acquireManifestFFI(context.Background())
 	result := C.loon_exttable_get_file_info(cFormat, cFilePath, cProperties, &numRows)
+	releaseManifestFFI()
 	if err := HandleLoonFFIResult(result); err != nil {
 		return nil, merr.WrapErrStorage(err, "loon_exttable_get_file_info failed")
 	}
@@ -315,6 +320,80 @@ func propertyAddressHost(address string) (string, error) {
 	return u.Host, nil
 }
 
+func newMilvusTableSnapshotRootRebaserWithProperties(
+	metadataBytes []byte,
+	metadataPath string,
+	properties *C.LoonProperties,
+	extfs ExternalSpecContext,
+) (*milvusTableSnapshotRootRebaser, error) {
+	metadata, err := snapshotio.ParseSnapshotMetadata(metadataBytes)
+	if err != nil {
+		return nil, merr.Wrap(err, "parse milvus snapshot metadata")
+	}
+	if metadata.GetLayout() != datapb.SnapshotLayout_SnapshotLayoutSelfContained {
+		return nil, nil
+	}
+	key, identity, hasURI, err := resolveMilvusTableMetadataLocation(metadataPath, properties, extfs)
+	if err != nil {
+		return nil, err
+	}
+	return newMilvusTableSnapshotRootRebaserForMetadata(metadata, key, identity, hasURI)
+}
+
+// resolveMilvusTableMetadataLocation derives the current bundle's object key
+// and storage identity using the same external-filesystem rules that read
+// metadataPath (including extfs.endpoint_url bucket-in-host URIs such as
+// minio://bucket/bundle/... and all external_source schemes). Falls back to
+// parseMilvusTableObjectPath when no external filesystem properties apply.
+func resolveMilvusTableMetadataLocation(
+	metadataPath string,
+	properties *C.LoonProperties,
+	extfs ExternalSpecContext,
+) (string, milvusTableURIIdentity, bool, error) {
+	if properties == nil || extfs.Source == "" {
+		return parseMilvusTableObjectPath(metadataPath)
+	}
+	_, normalizedKey, err := normalizeExternalPathForFilesystemForm(metadataPath, properties, extfs, externalPathSource)
+	if err != nil {
+		return "", milvusTableURIIdentity{}, false, merr.WrapErrDataIntegrityMsg("invalid snapshot object path")
+	}
+	if strings.Contains(normalizedKey, "://") {
+		return parseMilvusTableObjectPath(metadataPath)
+	}
+	if err := snapshotio.ValidateObjectKey(normalizedKey); err != nil {
+		return "", milvusTableURIIdentity{}, false, merr.WrapErrDataIntegrityMsg("invalid snapshot object path")
+	}
+	u, err := url.Parse(metadataPath)
+	if err != nil {
+		return "", milvusTableURIIdentity{}, false, merr.WrapErrDataIntegrityMsg("invalid snapshot object path")
+	}
+	if u.Scheme == "" || u.Host == "" {
+		return normalizedKey, milvusTableURIIdentity{}, false, nil
+	}
+	prefix := ExtfsPrefixForCollection(extfs.CollectionID)
+	bucketName := loonPropertyString(properties, prefix+"bucket_name")
+	address := loonPropertyString(properties, prefix+"address")
+	addressHost, err := propertyAddressHost(address)
+	if err != nil {
+		return "", milvusTableURIIdentity{}, false, merr.WrapErrDataIntegrityMsg("invalid snapshot object path")
+	}
+	scheme := canonicalMilvusTableScheme(u.Scheme)
+	endpoint := ""
+	switch scheme {
+	case "minio", "azure", "http", "https":
+		endpoint = strings.ToLower(addressHost)
+	default:
+		if addressHost != "" && strings.EqualFold(u.Host, addressHost) && !strings.EqualFold(u.Host, bucketName) {
+			endpoint = strings.ToLower(addressHost)
+		}
+	}
+	return normalizedKey, milvusTableURIIdentity{
+		scheme:   scheme,
+		bucket:   bucketName,
+		endpoint: endpoint,
+	}, true, nil
+}
+
 // ExploreFilesReturnManifestPath is like ExploreFiles but also returns the manifest path
 // written by loon_exttable_explore. The caller can pass this path to other nodes so they
 // can read the file list via ReadFileInfosFromManifestPath without re-exploring.
@@ -346,8 +425,16 @@ func ExploreFilesReturnManifestPath(
 		if err := injectExternalSpecProperties(cProperties, extfs.CollectionID, extfs.Source, extfs.Spec); err != nil {
 			return nil, "", merr.Wrap(err, "inject extfs")
 		}
+		rebaser, err := newMilvusTableSnapshotRootRebaserWithProperties(metadataBytes, metadataPath, cProperties, extfs)
+		if err != nil {
+			return nil, "", err
+		}
 		resolveSourcePath := func(sourcePath string) (string, error) {
-			return resolveExternalSourcePath(sourcePath, cProperties, extfs)
+			rebased, err := rebaser.rebasePath(sourcePath)
+			if err != nil {
+				return "", err
+			}
+			return resolveExternalSourcePath(rebased, cProperties, extfs)
 		}
 		fileInfos, err := buildMilvusTableFileInfosFromSnapshotMetadata(
 			metadataBytes,
@@ -420,11 +507,15 @@ func ExploreFilesReturnManifestPath(
 		cColumnsPtr = &cColumns[0]
 	}
 
+	// Explore lists/reads the external source and writes an explore manifest;
+	// blocking storage I/O bounded process-wide like the other FFI calls.
+	acquireManifestFFI(context.Background())
 	result := C.loon_exttable_explore(
 		cColumnsPtr, C.size_t(len(columns)),
 		cFormat, cBaseDir, cExploreDir, cProperties,
 		&numFiles, &outColumnGroupsPath,
 	)
+	releaseManifestFFI()
 	if err := HandleLoonFFIResult(result); err != nil {
 		return nil, "", merr.WrapErrStorage(err, "loon_exttable_explore failed")
 	}
@@ -469,7 +560,9 @@ func ReadFileInfosFromManifestPath(
 	defer C.loon_properties_free(cProperties)
 
 	var manifest *C.LoonManifest
+	acquireManifestFFI(context.Background())
 	result := C.loon_exttable_read_manifest(cManifestPath, cProperties, &manifest)
+	releaseManifestFFI()
 	if err := HandleLoonFFIResult(result); err != nil {
 		return nil, merr.WrapErrStorage(err, "loon_exttable_read_manifest failed")
 	}

@@ -36,7 +36,7 @@
 #include "log/Log.h"
 #include "query/PlanImpl.h"
 #include "segcore/SegmentInterface.h"
-#include "storage/ThreadPools.h"
+#include "futures/Executor.h"
 
 namespace milvus::segcore {
 
@@ -79,6 +79,14 @@ ReduceHelper::PreReduce() {
             : tracer::AutoSpan(
                   "ReduceHelper::PreReduce", tracer::GetRootSpan(), true);
 
+    if (SelectRefineCandidates()) {
+        RefineDistances();
+    }
+    FillPrimaryKey();
+}
+
+bool
+ReduceHelper::SelectRefineCandidates() {
     auto global_refine_enable =
         plan_->plan_node_->search_info_.global_refine_enable_;
     AssertInfo(!(global_refine_enable &&
@@ -90,6 +98,22 @@ ReduceHelper::PreReduce() {
     FilterInvalidSearchResults();
     if (use_global_refine) {
         TruncateToRefineTopk();
+    }
+    return use_global_refine;
+}
+
+void
+ReduceHelper::FinishRefineSegment() {
+    AssertInfo(num_segments_ == 1, "refine stage requires one segment");
+    const auto* result = search_results_.front();
+    if (result->unity_topK_ == 0 || result->seg_offsets_.empty()) {
+        return;
+    }
+    if (plan_->plan_node_->search_info_.global_refine_enable_ &&
+        CanUseGlobalRefine()) {
+        AssertInfo(
+            result->topk_per_nq_prefix_sum_.size() == result->total_nq_ + 1,
+            "refine requires selected candidates for every query");
         RefineDistances();
     }
     FillPrimaryKey();
@@ -226,8 +250,7 @@ ReduceHelper::FillPrimaryKey() {
     }
     if (fanout) {
         // Isolate search fanout from background field and index loading.
-        auto& pool = ThreadPools::GetThreadPool(
-            milvus::ThreadPoolPriority::SEARCH_FANOUT);
+        auto* executor = milvus::futures::getSearchFanoutCPUExecutor();
         std::vector<std::future<void>> futures;
         futures.reserve(num_segments_);
         // Drain accepted tasks even if a later submission throws.
@@ -242,12 +265,14 @@ ReduceHelper::FillPrimaryKey() {
             }
         });
         for (auto& search_result : search_results_) {
-            auto future = pool.Submit([this, search_result] {
-                auto segment =
-                    static_cast<SegmentInterface*>(search_result->segment_);
-                segment->FillPrimaryKeys(plan_, *search_result, op_ctx_);
-            });
-            futures.emplace_back(std::move(future));
+            auto task = std::make_shared<std::packaged_task<void()>>(
+                [this, search_result] {
+                    auto segment =
+                        static_cast<SegmentInterface*>(search_result->segment_);
+                    segment->FillPrimaryKeys(plan_, *search_result, op_ctx_);
+                });
+            futures.emplace_back(task->get_future());
+            executor->add([task] { (*task)(); });
         }
         for (auto& future : futures) {
             future.get();
@@ -477,8 +502,7 @@ ReduceHelper::RefineDistances() {
     auto dense_blob = static_cast<const char*>(placeholder.get_blob());
 
     if (num_segments_ > 1) {
-        auto& pool = ThreadPools::GetThreadPool(
-            milvus::ThreadPoolPriority::SEARCH_FANOUT);
+        auto* executor = milvus::futures::getSearchFanoutCPUExecutor();
         std::vector<std::future<void>> futures;
         futures.reserve(num_segments_);
         // Drain accepted tasks even if a later submission throws.
@@ -496,23 +520,25 @@ ReduceHelper::RefineDistances() {
             if (!IsSearchResultRefineEnabled(search_result)) {
                 continue;
             }
-            auto future = pool.Submit([this,
-                                       search_result,
-                                       field_id,
-                                       is_cosine,
-                                       is_negated,
-                                       dim,
-                                       element_size,
-                                       dense_blob] {
-                RefineOneSegment(search_result,
-                                 field_id,
-                                 is_cosine,
-                                 is_negated,
-                                 dim,
-                                 element_size,
-                                 dense_blob);
-            });
-            futures.emplace_back(std::move(future));
+            auto task =
+                std::make_shared<std::packaged_task<void()>>([this,
+                                                              search_result,
+                                                              field_id,
+                                                              is_cosine,
+                                                              is_negated,
+                                                              dim,
+                                                              element_size,
+                                                              dense_blob] {
+                    RefineOneSegment(search_result,
+                                     field_id,
+                                     is_cosine,
+                                     is_negated,
+                                     dim,
+                                     element_size,
+                                     dense_blob);
+                });
+            futures.emplace_back(task->get_future());
+            executor->add([task] { (*task)(); });
         }
         for (auto& future : futures) {
             future.get();

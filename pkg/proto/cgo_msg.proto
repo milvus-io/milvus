@@ -5,6 +5,7 @@ option go_package="github.com/milvus-io/milvus/pkg/v3/proto/cgopb";
 
 import "schema.proto";
 import "index_coord.proto";
+import "segcore.proto";
 
 message LoadIndexInfo {
   int64 collectionID = 1;
@@ -25,11 +26,13 @@ message LoadIndexInfo {
   int64 num_rows = 17;
   int32 current_scalar_index_version = 18;
   index.IndexStorePathVersion index_store_path_version = 19;
+  index.IndexEncryptionState encryption_state = 20;
 }
 
 message IndexStats {
   int64 mem_size = 1;
   repeated SerializedIndexFileInfo serialized_index_infos = 3;
+  index.IndexEncryptionState encryption_state = 4;
 }
 
 message SerializedIndexFileInfo {
@@ -49,4 +52,64 @@ message FunctionChainInput {
   string logical_name = 3;
   repeated string nested_path = 4;
   bool is_json_path = 5;
+}
+
+// Internal condition-tree payload, not persisted index metadata or a public API.
+// Requires root and a selected kind on every node. Generated
+// protobuf parsing must be followed by the shape validation described
+// in docs/design-docs/design_docs/20261103-grep-ngram-index.md.
+// Extraction/planning budgets are optimization limits, not request limits:
+// weaken the condition or scan without an index when they are exceeded.
+message LiteralConditionTree {
+  LiteralCondition root = 1;
+}
+
+message LiteralCondition {
+  oneof kind {
+    AlwaysTrue always_true = 1;
+    // Nonempty case-sensitive UTF-8 bytes, including embedded NUL.
+    bytes literal = 2;
+    Conditions all = 3; // AND, without order/proximity constraints.
+    Conditions any = 4; // OR, preserving every alternative.
+  }
+}
+
+message AlwaysTrue {}
+
+message Conditions {
+  // At least two children. Tree-size budgets belong to extraction/planning,
+  // not the protobuf schema; exceeding them disables or weakens index pruning.
+  repeated LiteralCondition children = 1;
+}
+
+// Metadata-only field/index estimate for one complete loader request.
+message SegmentLoadResources {
+  schema.CollectionSchema schema = 1;
+  repeated segcore.FieldBinlog fields = 2;
+  repeated LoadIndexInfo indexes = 3;
+  int64 storage_version = 4;
+  bool external_collection = 5;
+  reserved 6;
+  bool has_manifest = 7; // Manifest scalar columns remain resident with raw-capable indexes.
+}
+
+message BatchLoadResourceRequest {
+  repeated SegmentLoadResources segments = 1;
+  bool mmap_vector_field = 2;
+  bool mmap_scalar_field = 3;
+  bool prefer_field_data_when_index_has_raw_data = 4;
+  reserved 5;
+}
+
+message CoreResourceUsage {
+  uint64 final_memory_bytes = 1;
+  uint64 final_disk_bytes = 2;
+  reserved 3, 4, 6 to 8;
+  // Timestamp structures are not evictable; the other costs above are.
+  uint64 timestamp_memory_bytes = 5;
+}
+
+message BatchLoadResourceResponse {
+  repeated CoreResourceUsage segments = 1;
+  reserved 2;
 }

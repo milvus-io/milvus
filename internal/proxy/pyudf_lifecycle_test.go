@@ -185,12 +185,6 @@ func TestProxyInitPyUDF(t *testing.T) {
 				if node.sched != nil {
 					node.sched.Close()
 				}
-				if node.shardMgr != nil {
-					node.shardMgr.Close()
-				}
-				if node.lbPolicy != nil {
-					node.lbPolicy.Close()
-				}
 			})
 			err := node.Init()
 			if tc.startErr == nil {

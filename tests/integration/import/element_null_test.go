@@ -1115,38 +1115,27 @@ func (s *importTestBase) enWriteNumpy(ctx context.Context, rows []enRow, extra .
 	return paths
 }
 
-// runElementNullImportNumpyAndBinlog covers the import paths that carry no
-// struct data. A binlog (backup) import into a collection with element-nullable
-// or nested Array sub-fields is rejected. NumPy files carry no struct data: a
+// runElementNullImportNumpy covers NumPy files, which carry no struct data: a
 // NumPy import into a collection whose struct is nullable imports every struct
 // row as null, one into a collection whose struct is not nullable is rejected,
-// and so is a file named after the struct or one of its sub-fields.
-func (s *importTestBase) runElementNullImportNumpyAndBinlog() {
+// and so is a file named after the struct or one of its sub-fields. Binlog
+// imports are covered by struct_evolution_binlog_import_test.go.
+func (s *importTestBase) runElementNullImportNumpy() {
 	ctx, cancel := context.WithTimeout(s.Cluster.GetContext(), 10*time.Minute)
 	defer cancel()
 	name := "en_numpy_" + funcutil.RandomString(8)
 	s.enCreate(ctx, enSchema(name, enBaseChildren))
 
-	resp, err := s.Cluster.ProxyClient.ImportV2(ctx, &internalpb.ImportRequest{
-		CollectionName: name, PartitionName: "_default",
-		Files:   []*internalpb.ImportFile{{Paths: []string{"backup/insert_log/", "backup/delta_log/"}}},
-		Options: []*commonpb.KeyValuePair{enKV(importutilv2.BackupFlag, "true")},
-	})
-	s.Require().NoError(err)
-	err = merr.Error(resp.GetStatus())
-	s.Require().ErrorIs(err, merr.ErrParameterInvalid)
-	s.Require().ErrorContains(err,
-		"binlog import (backup restore) into a collection with element-nullable or nested Array field "+enStruct+".label is not supported")
-
 	// A file named after the struct, a sub-field's stored name or its own name
-	// is rejected before the job is created.
+	// is rejected by the importer before it reads any file, so the job fails
+	// with the same message.
 	for _, fileName := range []string{enStruct, typeutil.ConcatStructFieldName(enStruct, "label"), "tags"} {
 		resp, err := s.Cluster.ProxyClient.ImportV2(ctx, &internalpb.ImportRequest{
 			CollectionName: name,
 			Files:          []*internalpb.ImportFile{{Paths: s.enWriteNumpy(ctx, enBatch(1, 2, false), fileName)}},
 		})
-		s.Require().NoError(err)
-		err = merr.Error(resp.GetStatus())
+		s.Require().NoError(merr.CheckRPCCall(resp.GetStatus(), err), fileName)
+		err = WaitForImportDone(ctx, s.Cluster, resp.GetJobID())
 		s.Require().ErrorIs(err, merr.ErrImportFailed, fileName)
 		s.Require().ErrorContains(err, "numpy import does not support struct data: file", fileName)
 		s.Require().ErrorContains(err, "names struct field '"+enStruct+"'", fileName)
@@ -1160,7 +1149,7 @@ func (s *importTestBase) runElementNullImportNumpyAndBinlog() {
 		rows[i].elems = nil
 	}
 	s.enCreateIndexes(ctx, name)
-	resp, err = s.Cluster.ProxyClient.ImportV2(ctx, &internalpb.ImportRequest{
+	resp, err := s.Cluster.ProxyClient.ImportV2(ctx, &internalpb.ImportRequest{
 		CollectionName: name,
 		Files:          []*internalpb.ImportFile{{Paths: s.enWriteNumpy(ctx, rows)}},
 	})
@@ -1182,8 +1171,8 @@ func (s *importTestBase) runElementNullImportNumpyAndBinlog() {
 		CollectionName: required,
 		Files:          []*internalpb.ImportFile{{Paths: s.enWriteNumpy(ctx, enBatch(1, 2, false))}},
 	})
-	s.Require().NoError(err)
-	err = merr.Error(resp.GetStatus())
+	s.Require().NoError(merr.CheckRPCCall(resp.GetStatus(), err))
+	err = WaitForImportDone(ctx, s.Cluster, resp.GetJobID())
 	s.Require().ErrorIs(err, merr.ErrImportFailed)
 	s.Require().ErrorContains(err, "numpy import cannot fill struct field '"+enStruct+"', which is not nullable")
 }
@@ -1194,6 +1183,7 @@ type ElementNullImportSuite struct {
 
 func (s *ElementNullImportSuite) SetupSuite() {
 	s.WithMilvusConfig("mq.type", "woodpecker")
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.EnableImportV3.Key, "false")
 	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.ImportCheckIntervalHigh.Key, "0.1")
 	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.ImportScheduleInterval.Key, "0.1")
 	s.importTestBase.SetupSuite()
@@ -1211,8 +1201,8 @@ func (s *ElementNullImportSuite) TestParquet() {
 	s.runElementNullImport(importutilv2.FileTypeParquet)
 }
 
-func (s *ElementNullImportSuite) TestNumpyAndBinlog() {
-	s.runElementNullImportNumpyAndBinlog()
+func (s *ElementNullImportSuite) TestNumpy() {
+	s.runElementNullImportNumpy()
 }
 
 func TestElementNullImport(t *testing.T) {
@@ -1243,8 +1233,8 @@ func (s *ElementNullImportV3Suite) TestParquetV3() {
 	s.runElementNullImport(importutilv2.FileTypeParquet)
 }
 
-func (s *ElementNullImportV3Suite) TestNumpyAndBinlogV3() {
-	s.runElementNullImportNumpyAndBinlog()
+func (s *ElementNullImportV3Suite) TestNumpyV3() {
+	s.runElementNullImportNumpy()
 }
 
 func TestElementNullImportV3(t *testing.T) {

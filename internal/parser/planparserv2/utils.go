@@ -2,6 +2,7 @@ package planparserv2
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -261,7 +262,78 @@ func toColumnInfo(left *ExprWithType) *planpb.ColumnInfo {
 	return left.expr.GetColumnExpr().GetInfo()
 }
 
+func nanInFilterExprError() error {
+	return merr.WrapErrQueryPlanMsg("cannot use NaN in filter expression")
+}
+
+func genericValueHasNaN(val *planpb.GenericValue) bool {
+	if val == nil {
+		return false
+	}
+	switch v := val.GetVal().(type) {
+	case *planpb.GenericValue_FloatVal:
+		return math.IsNaN(v.FloatVal)
+	case *planpb.GenericValue_ArrayVal:
+		for _, elem := range v.ArrayVal.GetArray() {
+			if genericValueHasNaN(elem) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validateNoNaNInExpr(expr *planpb.Expr) error {
+	hasNaN := walkExpr(expr, func(node *planpb.Expr) bool {
+		switch e := node.GetExpr().(type) {
+		case *planpb.Expr_TermExpr:
+			for _, v := range e.TermExpr.GetValues() {
+				if genericValueHasNaN(v) {
+					return true
+				}
+			}
+		case *planpb.Expr_UnaryRangeExpr:
+			if genericValueHasNaN(e.UnaryRangeExpr.GetValue()) {
+				return true
+			}
+			for _, v := range e.UnaryRangeExpr.GetExtraValues() {
+				if genericValueHasNaN(v) {
+					return true
+				}
+			}
+		case *planpb.Expr_BinaryRangeExpr:
+			return genericValueHasNaN(e.BinaryRangeExpr.GetLowerValue()) ||
+				genericValueHasNaN(e.BinaryRangeExpr.GetUpperValue())
+		case *planpb.Expr_BinaryArithOpEvalRangeExpr:
+			return genericValueHasNaN(e.BinaryArithOpEvalRangeExpr.GetRightOperand()) ||
+				genericValueHasNaN(e.BinaryArithOpEvalRangeExpr.GetValue())
+		case *planpb.Expr_ValueExpr:
+			return genericValueHasNaN(e.ValueExpr.GetValue())
+		case *planpb.Expr_JsonContainsExpr:
+			for _, v := range e.JsonContainsExpr.GetElements() {
+				if genericValueHasNaN(v) {
+					return true
+				}
+			}
+		case *planpb.Expr_RandomSampleExpr:
+			return math.IsNaN(float64(e.RandomSampleExpr.GetSampleFactor()))
+		case *planpb.Expr_GisfunctionFilterExpr:
+			return math.IsNaN(e.GisfunctionFilterExpr.GetDistance())
+		case *planpb.Expr_TimestamptzArithCompareExpr:
+			return genericValueHasNaN(e.TimestamptzArithCompareExpr.GetCompareValue())
+		}
+		return false
+	})
+	if hasNaN {
+		return nanInFilterExprError()
+	}
+	return nil
+}
+
 func castValue(dataType schemapb.DataType, value *planpb.GenericValue) (*planpb.GenericValue, error) {
+	if genericValueHasNaN(value) {
+		return nil, nanInFilterExprError()
+	}
 	// A raw-bytes value has exactly one consumer family — the membership filter
 	// blob argument of membership_match — each
 	// validated and embedded by the unified fill path without passing through
@@ -757,20 +829,70 @@ func hexDigit(n uint32) byte {
 	return byte(n-10) + 'a'
 }
 
-func checkValidModArith(tokenType planpb.ArithOpType, leftType, leftElementType, rightType, rightElementType schemapb.DataType) error {
+// checkValidModArith validates that both operands of a modulo/bitwise operator
+// can convert to an integer type. leftName/rightName are the schema field name
+// backing each operand when it is a direct column reference, or "" when the
+// operand is a literal or a nested expression with no single backing field;
+// the error message includes the name when known.
+func checkValidModArith(tokenType planpb.ArithOpType, leftType, leftElementType, rightType, rightElementType schemapb.DataType, leftName, rightName string) error {
 	switch tokenType {
 	case planpb.ArithOpType_Mod:
-		if !canConvertToIntegerType(leftType, leftElementType) || !canConvertToIntegerType(rightType, rightElementType) {
-			return merr.WrapErrQueryPlanMsg("modulo can only apply on integer types")
+		if !canConvertToIntegerType(leftType, leftElementType) {
+			return newArithTypeMismatchErr("modulo", leftName, leftType, leftElementType)
+		}
+		if !canConvertToIntegerType(rightType, rightElementType) {
+			return newArithTypeMismatchErr("modulo", rightName, rightType, rightElementType)
 		}
 	case planpb.ArithOpType_BitAnd, planpb.ArithOpType_BitOr, planpb.ArithOpType_BitXor,
 		planpb.ArithOpType_Shl, planpb.ArithOpType_Shr:
-		if !canConvertToIntegerType(leftType, leftElementType) || !canConvertToIntegerType(rightType, rightElementType) {
-			return merr.WrapErrQueryPlanMsg("bitwise operations can only apply on integer types")
+		if !canConvertToIntegerType(leftType, leftElementType) {
+			return newArithTypeMismatchErr("bitwise operations", leftName, leftType, leftElementType)
+		}
+		if !canConvertToIntegerType(rightType, rightElementType) {
+			return newArithTypeMismatchErr("bitwise operations", rightName, rightType, rightElementType)
 		}
 	default:
 	}
 	return nil
+}
+
+// newArithTypeMismatchErr reports the offending operand of an integer-only
+// arithmetic operator. When name is known it names the field so the caller
+// does not have to guess which side of the expression is wrong.
+func newArithTypeMismatchErr(opDesc, name string, dataType, elementType schemapb.DataType) error {
+	typeName := formatDataTypeWithElement(dataType, elementType)
+	if name == "" {
+		return merr.WrapErrQueryPlanMsg("%s can only apply on integer types, got %s", opDesc, typeName)
+	}
+	return merr.WrapErrQueryPlanMsg("%s can only apply on integer types, but field '%s' is %s", opDesc, name, typeName)
+}
+
+// formatDataTypeWithElement renders an array type as "Array[ElementType]",
+// matching getDataType's display for ExprWithType, so an array-typed field in
+// an error message reads the same way whether it started as one or not.
+func formatDataTypeWithElement(dataType, elementType schemapb.DataType) string {
+	if typeutil.IsArrayType(dataType) {
+		return fmt.Sprintf("%s[%s]", dataType, elementType)
+	}
+	return dataType.String()
+}
+
+// columnDisplayName returns the schema field name backing expr, or "" when
+// expr is not a direct column reference (a literal, or a nested expression
+// with no single backing field) or schema is unavailable.
+func columnDisplayName(schema *typeutil.SchemaHelper, expr *ExprWithType) string {
+	if schema == nil || expr == nil {
+		return ""
+	}
+	info := toColumnInfo(expr)
+	if info == nil {
+		return ""
+	}
+	field, err := schema.GetFieldFromID(info.GetFieldId())
+	if err != nil {
+		return ""
+	}
+	return field.GetName()
 }
 
 func castRangeValue(dataType schemapb.DataType, value *planpb.GenericValue) (*planpb.GenericValue, error) {

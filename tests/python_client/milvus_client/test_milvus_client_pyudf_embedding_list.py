@@ -8,6 +8,7 @@ import pytest
 from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common.common_type import CaseLabel, CheckTasks
+from common.minio_comm import file_resource_path
 from common.pyudf_helpers import build_wheel
 from minio import Minio
 from pymilvus import DataType, FunctionChain, FunctionChainStage
@@ -82,7 +83,7 @@ class TestMilvusClientPyUDFEmbeddingList(TestMilvusClientV2Base):
             package = cf.gen_unique_str("pyudf_embedding").lower()
             resource = cf.gen_unique_str("pyudf_embedding_resource")
             name = cf.gen_unique_str("pyudf_embedding")
-            remote = f"pyudf/embedding/{resource}.whl"
+            remote = file_resource_path(f"pyudf/embedding/{resource}.whl")
             cleanup_state = {"resource_attempted": False, "resource_removed": False}
 
             def cleanup_wheel():
@@ -261,7 +262,7 @@ class TestMilvusClientPyUDFEmbeddingList(TestMilvusClientV2Base):
             control = self._synced_search(client, self._request(name, nq, chain=self._chain(resource)))
             self._assert_results(control, nq, [1, 2, 3], reranked=True)
 
-    @pytest.mark.tags(CaseLabel.L3)
+    @pytest.mark.tags(CaseLabel.L3, "pyudf")
     @pytest.mark.parametrize("element_level", [False, True], ids=["embedding_list", "element"])
     def test_pyudf_indexed_array_search_preserves_scores_and_fields(
         self, minio_host, minio_bucket, request, record_property, element_level

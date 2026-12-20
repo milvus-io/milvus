@@ -1,0 +1,137 @@
+package replica
+
+import (
+	"context"
+	"io"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+)
+
+func TestPinnedRecoveryAndQueryCapture(t *testing.T) {
+	b := NewBuffer(10)
+	writer, floor, err := b.Pin(true)
+	require.NoError(t, err)
+	require.EqualValues(t, 10, floor)
+	query, _, err := b.Pin(false)
+	require.NoError(t, err)
+	b.Observe(observed(11, 12, 13), 13)
+	b.Truncate(20)
+	batch, err := query.Window(12)
+	require.NoError(t, err)
+	require.Len(t, batch, 2)
+	_, err = query.Window(14)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	peek, err := writer.TakeAvailable()
+	require.NoError(t, err)
+	require.EqualValues(t, 13, writer.through)
+	require.Len(t, peek, 3)
+	b.Observe(observed(14), 14)
+	require.EqualValues(t, 13, writer.through)
+	batch, err = writer.Next(t.Context())
+	require.NoError(t, err)
+	require.Len(t, batch, 1)
+	require.EqualValues(t, 14, batch[0].TimeTick())
+	require.EqualValues(t, 10, b.floor)
+	query.Close()
+	require.EqualValues(t, 14, b.floor)
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = writer.Next(canceled)
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, b.WaitThrough(canceled, 15), context.Canceled)
+	require.NoError(t, b.WaitThrough(t.Context(), 13))
+
+	barrier := message.NewMutableMessageBeforeAppend(nil, map[string]string{}).WithTimeTick(15).IntoImmutableMessage(walimplstest.NewTestMessageID(8))
+	txns := utility.NewTxnBuffer(nil, nil)
+	_, _, ok := writer.TakeTransactions(barrier)
+	require.False(t, ok)
+	b.ObserveRecoveryBarrier(barrier, txns, utility.NewTxnTombstones())
+	b.Observe([]message.ImmutableMessage{barrier}, 15)
+	snapshot, _, ok := writer.TakeTransactions(barrier)
+	require.True(t, ok)
+	require.NotSame(t, txns, snapshot)
+	batch, err = writer.Next(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []message.ImmutableMessage{barrier}, batch)
+	b.Close()
+	_, err = writer.TakeAvailable()
+	require.ErrorIs(t, err, io.EOF)
+	_, err = writer.Next(t.Context())
+	require.ErrorIs(t, err, io.EOF)
+	require.ErrorIs(t, b.WaitThrough(t.Context(), 20), io.EOF)
+	_, _, err = b.Pin(false)
+	require.ErrorIs(t, err, io.EOF)
+	writer.Close()
+}
+
+func TestRecoveryCursorWindowAfter(t *testing.T) {
+	b := NewBuffer(10)
+	defer b.Close()
+	c, floor, err := b.Pin(false)
+	require.NoError(t, err)
+	batch := observed(11, 12, 12, 14, 15, 15, 17)
+	b.Observe(batch, 17)
+	b.Truncate(17)
+
+	delta, err := c.WindowAfter(12, 15)
+	require.NoError(t, err)
+	require.Equal(t, batch[3:6], delta)
+	// Mutating the result must not change the pinned window or advance it.
+	delta[0] = nil
+	full, err := c.Window(17)
+	require.NoError(t, err)
+	require.Equal(t, batch, full)
+	all, err := c.WindowAfter(floor, 17)
+	require.NoError(t, err)
+	require.Equal(t, full, all)
+
+	for _, bounds := range [][2]uint64{{12, 12}, {12, 13}, {17, 17}} {
+		empty, err := c.WindowAfter(bounds[0], bounds[1])
+		require.NoError(t, err)
+		require.Empty(t, empty)
+	}
+	for _, bounds := range [][2]uint64{{9, 17}, {15, 14}, {12, 18}} {
+		_, err := c.WindowAfter(bounds[0], bounds[1])
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	}
+
+	_, err = c.TakeAvailable()
+	require.NoError(t, err)
+	_, err = c.WindowAfter(16, 17)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	c.Close()
+	_, err = c.WindowAfter(17, 17)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
+func TestWriterProbeRequiresCurrentLink(t *testing.T) {
+	b := NewBuffer(1)
+	c, _, err := b.Pin(true)
+	require.NoError(t, err)
+	defer c.Close()
+	probe := message.NewMutableMessageBeforeAppend(nil, map[string]string{}).WithTimeTick(8).IntoImmutableMessage(walimplstest.NewTestMessageID(1))
+	id := probe.MessageID()
+	b.ObserveRecoveryBarrier(probe, utility.NewTxnBuffer(nil, nil), utility.NewTxnTombstones())
+	b.ObserveSwitch(10, id)
+	b.ObserveSwitch(9, walimplstest.NewTestMessageID(2))
+	b.Truncate(15)
+	epoch, start, err := c.WaitWriterBarrier(t.Context(), 0, probe)
+	require.NoError(t, err)
+	require.EqualValues(t, 10, epoch)
+	require.True(t, id.EQ(start))
+	epoch, start = b.WriterPosition()
+	require.EqualValues(t, 10, epoch)
+	require.True(t, id.EQ(start))
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _, err = c.WaitWriterBarrier(canceled, 10, observed(12)[0])
+	require.ErrorIs(t, err, context.Canceled)
+	b.Close()
+	_, _, err = c.WaitWriterBarrier(t.Context(), 10, probe)
+	require.ErrorIs(t, err, io.EOF)
+}

@@ -768,7 +768,17 @@ func (e *functionRunnerCollectionEntry) Materialize(
 		return false, nil
 	}
 
-	body := message.MustBody()
+	var body *msgpb.InsertRequest
+	if reader, ok := message.(interface {
+		Body(context.Context) (*msgpb.InsertRequest, error)
+	}); ok {
+		body, err = reader.Body(ctx)
+		if err != nil {
+			return false, err
+		}
+	} else {
+		body = message.MustBody()
+	}
 	if body == nil {
 		return false, merr.WrapErrFunctionFailedMsg("insert request is nil")
 	}
@@ -1092,7 +1102,8 @@ func BuildEmbeddingRunner(schema *schemapb.CollectionSchema, fn *schemapb.Functi
 		return nil, nil
 	}
 
-	schema = proto.Clone(schema).(*schemapb.CollectionSchema)
+	// Borrow the immutable collection schema. MinHash may append derived
+	// parameters to its function definition, so only isolate that small record.
 	fn = proto.Clone(fn).(*schemapb.FunctionSchema)
 	return NewFunctionRunner(schema, fn, extraInfo...)
 }

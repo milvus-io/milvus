@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
@@ -16,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -266,17 +268,15 @@ func TestQueryViewCollectionRuntimeIgnoresPerChannelSchemaTicks(t *testing.T) {
 }
 
 func TestQueryViewRequiredFieldsAreIndependentOfHints(t *testing.T) {
-	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100}, {FieldID: 101}, {FieldID: 102, IsDynamic: true}}}
 	for _, tc := range []struct {
 		name  string
 		hints []int64
 		want  []int64
 	}{
-		{name: "empty hints follow schema"},
+		{name: "empty means no preloads"},
 		{name: "skip dynamic normalized by producer", hints: []int64{100, 101}, want: []int64{100, 101}},
 		{name: "partial preload", hints: []int64{100}, want: []int64{100}},
 		{name: "explicit dynamic preload", hints: []int64{102}, want: []int64{102}},
-		{name: "hints filtered by bound schema", hints: []int64{103, 101}, want: []int64{101}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			info := qnview.QueryViewLoadInfo{RequiredFields: []*viewpb.LoadFieldConfig{{FieldId: 100}, {FieldId: 101}, {FieldId: 102}}}
@@ -284,7 +284,7 @@ func TestQueryViewRequiredFieldsAreIndependentOfHints(t *testing.T) {
 				info.LoadFields = append(info.LoadFields, &viewpb.LoadFieldConfig{FieldId: id})
 			}
 			require.Equal(t, []int64{100, 101, 102}, loadInfoFieldIDs(info), "preload hints must not remove dynamic-field query access")
-			require.Equal(t, tc.want, loadInfoHintIDs(info, schema))
+			require.ElementsMatch(t, tc.want, loadInfoHintIDs(info))
 			info.RequiredFields = nil
 			require.Empty(t, loadInfoFieldIDs(info), "missing requirements must not expand to all fields")
 		})
@@ -305,19 +305,17 @@ func TestCollectionRuntimeRejectsMismatchedLoadIdentity(t *testing.T) {
 	}
 }
 
-func TestCollectionRuntimeRejectsMissingRequiredFields(t *testing.T) {
+func TestCollectionRuntimePreservesEmptyRequiredFields(t *testing.T) {
 	patch := mockey.Mock((*fakeQVLoadMetadataProvider).GetQueryViewLoadInfo).Return(qnview.QueryViewLoadInfo{
-		CollectionID: 1, Version: 7, LoadFields: []*viewpb.LoadFieldConfig{{FieldId: 100}},
+		CollectionID: 1, Version: 7,
 	}, nil).Build()
 	defer patch.UnPatch()
-	collection := &fakeQVCollectionManager{}
-	manager := newTestQueryViewCollectionRuntimeManager(&fakeQVLoadMetadataProvider{}, collection, mockQueryViewSchemaClient(t))
-	view := qviews.NewQueryViewAtQueryNode(&viewpb.QueryViewMeta{CollectionId: 1, LoadInfoVersion: 7}, &viewpb.QueryViewOfQueryNode{}).(*qviews.QueryViewAtQueryNode)
-	guard, retryable, err := manager.Acquire(t.Context(), view)
-	require.ErrorIs(t, err, merr.ErrServiceInternal)
-	require.True(t, retryable)
-	require.Nil(t, guard)
-	require.Zero(t, collection.putCount)
+	manager := newQueryViewCollectionRuntimeManager(&fakeQVLoadMetadataProvider{}, nil)
+	info, err := manager.loadInfo(t.Context(), &viewpb.QueryViewMeta{CollectionId: 1, LoadInfoVersion: 7})
+	require.NoError(t, err)
+	require.Empty(t, info.RequiredFields)
+	require.Empty(t, loadInfoFieldIDs(info))
+	require.Empty(t, loadInfoHintIDs(info))
 }
 
 func TestCollectionRuntimePreservesEmptySnapshotPartitions(t *testing.T) {
@@ -331,4 +329,37 @@ func TestCollectionRuntimePreservesEmptySnapshotPartitions(t *testing.T) {
 	require.False(t, retryable)
 	defer guard.Release()
 	require.Empty(t, guard.Collection().GetPartitions(), "the snapshot is authoritative; do not infer scope from a node's View")
+}
+
+func TestQueryViewCollectionRuntimeRetainsFlatReferenceWithoutPhysicalBinding(t *testing.T) {
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{Name: "coll", Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "json", DataType: schemapb.DataType_JSON},
+	}}
+	schemaPatch := mockey.Mock((*queryViewSchemaClient).GetSchemaVersion).Return(&schemautil.SchemaInfo{CollectionSchema: schema}, nil).Build()
+	defer schemaPatch.UnPatch()
+	info := qnview.QueryViewLoadInfo{
+		CollectionID: 1, Version: 7,
+		RequiredFields: []*viewpb.LoadFieldConfig{{FieldId: 101, IndexIds: []int64{10, 11}}},
+		IndexInfos: []*indexpb.IndexInfo{
+			{IndexID: 10, FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: "json_cast_type", Value: "JSON"}}},
+			{IndexID: 11, FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: "json_cast_type", Value: "DOUBLE"}}},
+		},
+	}
+	loadPatch := mockey.Mock((*fakeQVLoadMetadataProvider).GetQueryViewLoadInfo).Return(info, nil).Build()
+	defer loadPatch.UnPatch()
+	collection := &fakeQVCollectionManager{}
+	manager := newTestQueryViewCollectionRuntimeManager(&fakeQVLoadMetadataProvider{}, collection, &queryViewSchemaClient{})
+	view := qviews.NewQueryViewAtQueryNode(&viewpb.QueryViewMeta{CollectionId: 1, LoadInfoVersion: 7}, &viewpb.QueryViewOfQueryNode{}).(*qviews.QueryViewAtQueryNode)
+	guard, retryable, err := manager.Acquire(t.Context(), view)
+	require.NoError(t, err)
+	require.False(t, retryable)
+	defer guard.Release()
+	require.Len(t, guard.IndexInfos(), 1)
+	require.EqualValues(t, 11, guard.IndexInfos()[0].IndexID)
+	require.Len(t, collection.putIndexMeta.IndexMetas, 1)
+	require.EqualValues(t, 11, collection.putIndexMeta.IndexMetas[0].IndexId)
+	require.Equal(t, []int64{10, 11}, info.RequiredFields[0].IndexIds)
+	require.Len(t, info.IndexInfos, 2, "resolved historical metadata must remain owned by its provider")
 }

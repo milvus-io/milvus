@@ -215,12 +215,12 @@ class PhyMembershipFilterExpr : public SegmentExpr {
         // advertises a cheap per-row lookup.
         auto req = MakeIndexRequirement(RequiredReader::ValueLookup);
         req.value_type = expr_->column_.data_type_;
-        if (SelectAndPinIndex(req) && IndexSupportsReverseLookup()) {
+        if (SelectAndCreateIndexReader(req) && IndexSupportsReverseLookup()) {
             return;
         }
         ClearSelectedIndex();
         // No raw data and no usable index: keep RawData. ExecVisitorImpl
-        // detects this (num_data_chunk_ == 0, not UseIndexCursor()) and throws
+        // detects this (!has_data_rows_at_init_, not UseIndexCursor()) and throws
         // a clear SegcoreError instead of asserting.
         exec_path_ = ExprExecPath::RawData;
     }

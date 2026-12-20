@@ -64,6 +64,11 @@ func TestHighlightTask(t *testing.T) {
 
 		t.Run("name", func(t *testing.T) {
 			assert.Equal(t, HighlightTaskName, task.Name())
+			assert.True(t, task.CanSkipAllocTimestamp())
+		})
+
+		t.Run("subtask", func(t *testing.T) {
+			assert.True(t, task.IsSubTask())
 		})
 
 		t.Run("type", func(t *testing.T) {
@@ -218,6 +223,7 @@ func mockPipelineAnalyzer(t *testing.T, expectedTexts []string) {
 	mockTest(t, streaming.WAL, &highlightWAL{})
 	mockTest(t, (*highlightWAL).AnalyzerClient, &highlightAnalyzer{})
 	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{VChannels: []string{"p_1v0"}}, nil)
+	mockTest(t, (*metacache.MetaCache).AllocID, int64(1), nil)
 	mockTestTo(t, (*highlightAnalyzer).RunAnalyzer, func(_ *highlightAnalyzer, _ context.Context, req *streamingpb.StreamingNodeRunAnalyzerRequest) (*streamingpb.StreamingNodeRunAnalyzerResponse, error) {
 		texts := make([]string, len(req.GetPlaceholder()))
 		results := make([]*streamingpb.HighlightRowResult, req.GetHighlight().GetCorpusTextNum())

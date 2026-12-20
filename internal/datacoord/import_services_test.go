@@ -31,11 +31,9 @@ import (
 	"google.golang.org/grpc/metadata"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
-	"github.com/milvus-io/milvus/internal/datacoord/broker"
 	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
@@ -48,6 +46,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -228,45 +227,39 @@ func (s *ImportServicesSuite) TestImportV2_AllocatorNilReturnsError() {
 	s.Contains(resp.GetStatus().GetReason(), "allocator not initialized")
 }
 
-func (s *ImportServicesSuite) TestImportV2_RejectsNativeListArrayBeforeAllocation() {
+// TestImportV2_AcceptsNativeListArray pins that no import kind rejects a
+// target with element-nullable struct sub-fields before allocation: file
+// imports read them and binlog imports (backup restore and snapshot-source)
+// fill absent ones from a stored sibling.
+func (s *ImportServicesSuite) TestImportV2_AcceptsNativeListArray() {
 	paramtable.Init()
 	for _, tc := range []struct {
 		name    string
 		options []*commonpb.KeyValuePair
-		// kind is the import kind named in the rejection of a native-list
-		// target; empty means the import reads native-list sub-fields.
-		kind string
 	}{
-		{"file", nil, ""},
-		{"backup", []*commonpb.KeyValuePair{{Key: "backup", Value: "true"}}, "binlog import (backup restore)"},
-		{"snapshot", []*commonpb.KeyValuePair{{Key: "backup", Value: "true"}, {Key: "source_type", Value: "snapshot"}}, "snapshot-source import"},
+		{"file", nil},
+		{"backup", []*commonpb.KeyValuePair{{Key: "backup", Value: "true"}}},
+		{"snapshot", []*commonpb.KeyValuePair{{Key: "backup", Value: "true"}, {Key: "source_type", Value: "snapshot"}}},
 	} {
-		for _, elementNullable := range []bool{false, true} {
-			s.Run(fmt.Sprintf("%s/element_nullable=%t", tc.name, elementNullable), func() {
-				server := &Server{}
-				server.stateCode.Store(commonpb.StateCode_Healthy)
-				options := append([]*commonpb.KeyValuePair{{Key: "timeout", Value: "300s"}}, tc.options...)
-				resp, err := server.ImportV2(context.Background(), &internalpb.ImportRequestInternal{
-					Schema: &schemapb.CollectionSchema{
-						Fields: []*schemapb.FieldSchema{{Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
-						StructArrayFields: []*schemapb.StructArrayFieldSchema{{Name: "s", Fields: []*schemapb.FieldSchema{{
-							Name: "arr", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
-							ElementNullable: elementNullable,
-						}}}},
-					},
-					Options: options,
-				})
-				s.Require().NoError(err)
-				if !elementNullable || tc.kind == "" {
-					s.ErrorIs(merr.Error(resp.GetStatus()), merr.ErrServiceUnavailable)
-					s.Contains(resp.GetStatus().GetReason(), "allocator not initialized")
-					return
-				}
-				s.ErrorIs(merr.Error(resp.GetStatus()), merr.ErrParameterInvalid)
-				s.Contains(resp.GetStatus().GetReason(),
-					tc.kind+" into a collection with element-nullable or nested Array field s.arr is not supported")
+		s.Run(tc.name, func() {
+			server := &Server{}
+			server.stateCode.Store(commonpb.StateCode_Healthy)
+			options := append([]*commonpb.KeyValuePair{{Key: "timeout", Value: "300s"}}, tc.options...)
+			resp, err := server.ImportV2(context.Background(), &internalpb.ImportRequestInternal{
+				Schema: &schemapb.CollectionSchema{
+					Fields: []*schemapb.FieldSchema{{Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
+					StructArrayFields: []*schemapb.StructArrayFieldSchema{{Name: "s", Fields: []*schemapb.FieldSchema{{
+						Name: "arr", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
+						ElementNullable: true,
+					}}}},
+				},
+				Options: options,
 			})
-		}
+			s.Require().NoError(err)
+			// The request passes schema admission and stops at the missing allocator.
+			s.ErrorIs(merr.Error(resp.GetStatus()), merr.ErrServiceUnavailable)
+			s.Contains(resp.GetStatus().GetReason(), "allocator not initialized")
+		})
 	}
 }
 
@@ -319,12 +312,7 @@ func (s *ImportServicesSuite) TestImportV2_BroadcastFailsReturnsError() {
 		}).Build()
 	defer mockAssignment.UnPatch()
 
-	// Mock broker.DescribeCollectionInternal (called once in StartBroadcastWithCollectionID, which will fail at StartBroadcastWithResourceKeys)
-	mockBroker := broker.NewMockBroker(s.T())
-	mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, int64(100)).Return(&milvuspb.DescribeCollectionResponse{
-		DbName:         "test_db",
-		CollectionName: "test_collection",
-	}, nil)
+	coll := &meta.CollectionInfo{ID: 100, DatabaseName: "test_db", Schema: &schemapb.CollectionSchema{Name: "test_collection"}}
 
 	// Mock StartBroadcastWithResourceKeys to fail
 	mockBroadcast := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
@@ -333,11 +321,10 @@ func (s *ImportServicesSuite) TestImportV2_BroadcastFailsReturnsError() {
 		}).Build()
 	defer mockBroadcast.UnPatch()
 
-	server := &Server{
+	server := seedCollections(&Server{
 		importMeta: &bulkimport.Meta{},
-		broker:     mockBroker,
 		meta:       newTestMetaWithChunkManager(s.T()),
-	}
+	}, coll)
 	server.stateCode.Store(commonpb.StateCode_Healthy)
 	server.ddl = newDDLCallbacks(server)
 
@@ -402,23 +389,15 @@ func (s *ImportServicesSuite) TestImportV2_SuccessReturnsJobID() {
 		}).Build()
 	defer mockBroadcast.UnPatch()
 
-	// Mock broker: DescribeCollectionInternal is called twice
-	// First call in StartBroadcastWithCollectionID, second call in BroadcastImport
-	mockBroker := broker.NewMockBroker(s.T())
-	mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, int64(100)).Return(&milvuspb.DescribeCollectionResponse{
-		DbName:         "test_db",
-		CollectionName: "test_collection",
-		Schema: &schemapb.CollectionSchema{
-			Name:   "test_collection",
-			DbName: "test_db",
-		},
-	}, nil).Times(2)
+	coll := &meta.CollectionInfo{ID: 100, DatabaseName: "test_db", Schema: &schemapb.CollectionSchema{
+		Name:   "test_collection",
+		DbName: "test_db",
+	}}
 
-	server := &Server{
+	server := seedCollections(&Server{
 		importMeta: &bulkimport.Meta{},
-		broker:     mockBroker,
 		meta:       newTestMetaWithChunkManager(s.T()),
-	}
+	}, coll)
 	server.stateCode.Store(commonpb.StateCode_Healthy)
 	server.ddl = newDDLCallbacks(server)
 
@@ -514,23 +493,15 @@ func (s *ImportServicesSuite) setupImportV2DuplicateBroadcast(importMeta bulkimp
 		}).Build()
 	s.T().Cleanup(func() { mockBroadcast.UnPatch() })
 
-	mockBroker := broker.NewMockBroker(s.T())
-	// Maybe rather than Times(2): a request rejected by ValidateImportRequest -- the
-	// job-count limit, say -- returns before either describe call.
-	mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, int64(100)).Return(&milvuspb.DescribeCollectionResponse{
-		DbName:         "test_db",
-		CollectionName: "test_collection",
-		Schema: &schemapb.CollectionSchema{
-			Name:   "test_collection",
-			DbName: "test_db",
-		},
-	}, nil).Maybe()
+	coll := &meta.CollectionInfo{ID: 100, DatabaseName: "test_db", Schema: &schemapb.CollectionSchema{
+		Name:   "test_collection",
+		DbName: "test_db",
+	}}
 
-	server := &Server{
+	server := seedCollections(&Server{
 		importMeta: importMeta,
-		broker:     mockBroker,
 		meta:       newTestMetaWithChunkManager(s.T()),
-	}
+	}, coll)
 	server.stateCode.Store(commonpb.StateCode_Healthy)
 	server.ddl = newDDLCallbacks(server)
 
@@ -711,18 +682,13 @@ func (s *ImportServicesSuite) TestImportV2_UsesDefaultDbNameWhenEmpty() {
 		}).Build()
 	defer mockBroadcast.UnPatch()
 
-	// Mock broker.DescribeCollectionInternal to return empty dbName (called in StartBroadcastWithCollectionID)
-	mockBroker := broker.NewMockBroker(s.T())
-	mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, int64(100)).Return(&milvuspb.DescribeCollectionResponse{
-		DbName:         "", // Empty - should use default
-		CollectionName: "test_collection",
-	}, nil)
+	// Empty database name in the view - should use default
+	coll := &meta.CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{Name: "test_collection"}}
 
-	server := &Server{
+	server := seedCollections(&Server{
 		importMeta: &bulkimport.Meta{},
-		broker:     mockBroker,
 		meta:       newTestMetaWithChunkManager(s.T()),
-	}
+	}, coll)
 	server.stateCode.Store(commonpb.StateCode_Healthy)
 	server.ddl = newDDLCallbacks(server)
 
@@ -758,7 +724,7 @@ func (s *ImportServicesSuite) TestCreateImportJobFromAck() {
 	paramtable.Init()
 	type ackAllocator struct{ allocator.Allocator }
 	type ackHandler struct{ meta.Handler }
-	type ackCatalog struct{ metastore.DataCoordCatalog }
+	type ackCatalog struct{ metastore.GenericCatalog }
 
 	for _, tc := range []struct {
 		name    string
@@ -769,6 +735,7 @@ func (s *ImportServicesSuite) TestCreateImportJobFromAck() {
 		{"allocator_failure", merr.ErrServiceUnavailable},
 		{"collection_not_found", merr.ErrCollectionNotFound},
 		{"collection_nil", merr.ErrCollectionNotFound},
+		{"collection_dropping", merr.ErrCollectionNotFound},
 		{"collection_unavailable", merr.ErrServiceNotReady},
 		{"save_job_failure", merr.ErrServiceUnavailable},
 		{"provided_job_id", nil},
@@ -780,8 +747,7 @@ func (s *ImportServicesSuite) TestCreateImportJobFromAck() {
 		{"unsupported_version", nil},
 		{"unsupported_version_no_job_id", merr.ErrDataIntegrity},
 		{"native_list_array", nil},
-		{"native_list_array_backup", nil},
-		{"native_list_array_snapshot", nil},
+		{"external_valid", nil},
 	} {
 		s.Run(tc.name, func() {
 			ctx := context.Background()
@@ -795,6 +761,12 @@ func (s *ImportServicesSuite) TestCreateImportJobFromAck() {
 			coll := &meta.CollectionInfo{ID: 100, VChannelNames: []string{"v1", "v2"}}
 			var allocErr, collectionErr, saveErr error
 			switch tc.name {
+			case "external_valid":
+				body.Options[importutilv2.StorageEndpoint] = "source.example.com"
+				body.Options[importutilv2.StorageBucket] = "source-bucket"
+				body.Options[importutilv2.StorageAccessKeyID] = "source-access-key"
+				body.Options[importutilv2.StorageSecretAccessKey] = "source-secret-key"
+				body.Files[0].Paths = []string{"data.json"}
 			case "invalid_timeout":
 				body.Options["timeout"] = "invalid_format"
 			case "allocator_failure":
@@ -803,6 +775,8 @@ func (s *ImportServicesSuite) TestCreateImportJobFromAck() {
 				coll, collectionErr = nil, tc.wantErr
 			case "collection_nil":
 				coll = nil
+			case "collection_dropping":
+				coll.State = etcdpb.CollectionState_CollectionDropping
 			case "save_job_failure":
 				saveErr = tc.wantErr
 			case "allocated_job_id":
@@ -819,22 +793,13 @@ func (s *ImportServicesSuite) TestCreateImportJobFromAck() {
 				body.Version = 99
 			case "unsupported_version_no_job_id":
 				body.Version, body.JobID = 99, 0
-			case "native_list_array", "native_list_array_backup", "native_list_array_snapshot":
+			case "native_list_array":
 				body.Schema.StructArrayFields = []*schemapb.StructArrayFieldSchema{{
 					Name: "s", Fields: []*schemapb.FieldSchema{{
 						Name: "arr", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
 						ElementNullable: true,
 					}},
 				}}
-				switch tc.name {
-				case "native_list_array_backup":
-					// The job fails before binlog listing: server.meta is nil here.
-					body.Options["backup"] = "true"
-				case "native_list_array_snapshot":
-					body.Options["backup"] = "true"
-					body.Options["source_type"] = "snapshot"
-					body.Files[0].Paths = []string{"s3://source/root/snapshots/1/metadata/2.json"}
-				}
 			}
 			params := paramtable.Get()
 			s.Require().NoError(params.Save(params.DataCoordCfg.EnableL0Import.Key, fmt.Sprint(tc.name == "l0_enabled")))
@@ -851,7 +816,8 @@ func (s *ImportServicesSuite) TestCreateImportJobFromAck() {
 			}).Build()
 			defer get.UnPatch()
 			var saved *datapb.ImportJob
-			save := mockey.Mock((*ackCatalog).SaveImportJob).To(func(_ *ackCatalog, _ context.Context, job *datapb.ImportJob) error {
+			save := mockey.Mock((*ackCatalog).Update).To(func(_ *ackCatalog, _ context.Context, actions ...metastore.UpdateAction) error {
+				job := actions[0].Entry.(*datapb.ImportJob)
 				if saveErr == nil {
 					saved = job
 				}
@@ -860,7 +826,7 @@ func (s *ImportServicesSuite) TestCreateImportJobFromAck() {
 			defer save.UnPatch()
 			server := &Server{
 				allocator: &ackAllocator{}, handler: &ackHandler{},
-				importMeta: &bulkimport.Meta{Jobs: make(map[int64]bulkimport.ImportJob), Catalog: &ackCatalog{}},
+				importMeta: bulkimport.NewMetaForTest(&ackCatalog{}),
 			}
 			server.stateCode.Store(commonpb.StateCode_Healthy)
 			server.ddl = newDDLCallbacks(server)
@@ -939,17 +905,6 @@ func (s *ImportServicesSuite) TestCreateImportJobFromAck() {
 			case "l0_disabled":
 				s.Equal(internalpb.ImportJobState_Failed, saved.State)
 				s.Contains(saved.Reason, "l0 import is disabled")
-				s.NotEqual(uint64(math.MaxUint64), saved.CleanupTs)
-			case "native_list_array_backup", "native_list_array_snapshot":
-				// Only binlog-sourced imports reject a native-list target; the
-				// rejection is persisted as a terminal job because ACK callbacks
-				// retry forever.
-				kind := "binlog import (backup restore)"
-				if tc.name == "native_list_array_snapshot" {
-					kind = "snapshot-source import"
-				}
-				s.Equal(internalpb.ImportJobState_Failed, saved.State)
-				s.Contains(saved.Reason, kind+" into a collection with element-nullable or nested Array field s.arr is not supported")
 				s.NotEqual(uint64(math.MaxUint64), saved.CleanupTs)
 			default:
 				s.Equal(internalpb.ImportJobState_Pending, saved.State)

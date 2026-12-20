@@ -115,7 +115,7 @@ func TestAddStatsDelta(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := addStatsDelta(context.TODO(), 1, tc.base, tc.delta)
+			got := addFileStatsDelta(context.TODO(), 1, tc.base, tc.delta)
 			assert.Equal(t, tc.expect.GetInsertBinlogSize(), got.GetInsertBinlogSize())
 			assert.Equal(t, tc.expect.GetInsertBinlogCount(), got.GetInsertBinlogCount())
 			assert.Equal(t, tc.expect.GetStatsBinlogSize(), got.GetStatsBinlogSize())
@@ -140,7 +140,7 @@ func TestAddStatsDeltaDoesNotAliasBase(t *testing.T) {
 		InsertBinlogSize: 100,
 		NullCounts:       map[int64]int64{100: 1},
 	}
-	got := addStatsDelta(context.TODO(), 1, base, &datapb.Statistics{
+	got := addFileStatsDelta(context.TODO(), 1, base, &datapb.Statistics{
 		InsertBinlogSize: 10,
 		NullCounts:       map[int64]int64{101: 0},
 	})
@@ -161,7 +161,7 @@ func TestAddStatsDeltaDoesNotAliasBaseNilDelta(t *testing.T) {
 		InsertBinlogSize: 100,
 		NullCounts:       map[int64]int64{100: 1},
 	}
-	got := addStatsDelta(context.TODO(), 1, base, nil)
+	got := addFileStatsDelta(context.TODO(), 1, base, nil)
 
 	got.InsertBinlogSize = 999
 	got.NullCounts[100] = 999
@@ -180,12 +180,41 @@ func TestAddStatsDeltaValidElementCounts(t *testing.T) {
 		NullCounts:         map[int64]int64{103: 0},
 		ValidElementCounts: map[int64]int64{101: 2, 102: 3, 103: 4},
 	}
-	got := addStatsDelta(ctx, 1, base, delta)
+	got := addFileStatsDelta(ctx, 1, base, delta)
 	// 101 had a count: summed. 102 has data but no count: stays unknown.
 	// 103 is a new column: its whole count.
 	assert.Equal(t, map[int64]int64{101: 7, 103: 4}, got.GetValidElementCounts())
 	assert.Equal(t, map[int64]int64{101: 5}, base.GetValidElementCounts())
 
-	got = addStatsDelta(ctx, 1, nil, &datapb.Statistics{ValidElementCounts: map[int64]int64{103: 4}})
+	got = addFileStatsDelta(ctx, 1, nil, &datapb.Statistics{ValidElementCounts: map[int64]int64{103: 4}})
 	assert.Equal(t, map[int64]int64{103: 4}, got.GetValidElementCounts())
+}
+
+func TestAddStatsDeltaMaterializedLayout(t *testing.T) {
+	base := &datapb.Statistics{Formats: []string{"parquet"}, LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 102, FieldIds: []int64{100}, MemorySize: 1000}}}}
+	delta := &datapb.Statistics{InsertBinlogCount: 1, Formats: []string{"parquet", "vortex"}, LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 102, FieldIds: []int64{102}, MemorySize: 5000}}}}
+	out := addFileStatsDelta(t.Context(), 1, base, delta)
+	assert.Equal(t, []string{"parquet", "vortex"}, out.GetFormats())
+	groups := out.GetLoadResource().GetColumnGroups()
+	if assert.Len(t, groups, 2) {
+		assert.NotEqual(t, groups[0].GroupId, groups[1].GroupId)
+		assert.Equal(t, []int64{102}, groups[0].FieldIds)
+		assert.EqualValues(t, 5000, groups[0].MemorySize)
+	}
+	assert.Len(t, base.LoadResource.ColumnGroups, 1)
+	assert.EqualValues(t, 102, delta.LoadResource.ColumnGroups[0].GroupId)
+	delta.LoadResource = nil
+	assert.Nil(t, addFileStatsDelta(t.Context(), 1, base, delta).LoadResource)
+}
+
+func TestMaterializationDeltaFromLegacyInsertLogs(t *testing.T) {
+	original := &datapb.Statistics{InsertBinlogCount: 1, InsertBinlogSize: 4096, StatsBinlogSize: 128}
+	result := &datapb.CompactionSegment{Stats: original, InsertLogs: []*datapb.FieldBinlog{{FieldID: 103, ChildFields: []int64{103}, Format: "parquet", Binlogs: []*datapb.Binlog{{MemorySize: 4096}}}}}
+	got := materializationDelta(result)
+	assert.Equal(t, []string{"parquet"}, got.GetFormats())
+	if assert.Len(t, got.GetLoadResource().GetColumnGroups(), 1) {
+		assert.EqualValues(t, 4096, got.LoadResource.ColumnGroups[0].MemorySize)
+	}
+	assert.EqualValues(t, 128, got.StatsBinlogSize)
+	assert.Nil(t, original.LoadResource)
 }

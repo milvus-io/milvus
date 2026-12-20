@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/samber/lo"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -34,7 +35,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/parameterutil"
@@ -59,26 +59,6 @@ func IsSubsetOfProperties(src, target []*commonpb.KeyValuePair) bool {
 		}
 	}
 	return true
-}
-
-// EncodeMsgPositions serialize []*MsgPosition into string
-func EncodeMsgPositions(msgPositions []*msgstream.MsgPosition) (string, error) {
-	if len(msgPositions) == 0 {
-		return "", nil
-	}
-	resByte, err := json.Marshal(msgPositions)
-	if err != nil {
-		return "", err
-	}
-	return string(resByte), nil
-}
-
-// DecodeMsgPositions deserialize string to []*MsgPosition
-func DecodeMsgPositions(str string, msgPositions *[]*msgstream.MsgPosition) error {
-	if str == "" || str == "null" {
-		return nil
-	}
-	return json.Unmarshal([]byte(str), msgPositions)
 }
 
 func Int64TupleSliceToMap(s []common.Int64Tuple) map[int]common.Int64Tuple {
@@ -153,6 +133,10 @@ func getCollectionRateLimitConfig(properties map[string]string, configKey string
 	return getRateLimitConfig(properties, configKey, getCollectionRateLimitConfigDefaultValue(configKey))
 }
 
+func validQuotaRate(rate float64) bool {
+	return rate >= 0 && rate <= math.MaxFloat64
+}
+
 func getRateLimitConfig(properties map[string]string, configKey string, configValue float64) float64 {
 	megaBytes2Bytes := func(v float64) float64 {
 		return v * 1024.0 * 1024.0
@@ -198,7 +182,7 @@ func getRateLimitConfig(properties map[string]string, configKey string, configVa
 		}
 
 		rateInBytes := toBytesIfNecessary(rate)
-		if rateInBytes < 0 {
+		if !validQuotaRate(rateInBytes) {
 			return configValue
 		}
 		return rateInBytes
@@ -383,15 +367,29 @@ func checkNestedArrayTypeSchemaCapacity(fieldSchema *schemapb.FieldSchema) error
 }
 
 func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
+	return validateFieldSchemas(fieldSchemas, false, false)
+}
+
+func checkFieldParams(params []*commonpb.KeyValuePair, kind string, allowStored bool) error {
+	if allowStored {
+		// Old snapshots may repeat identical pairs. Keep conflicting values visible to validation.
+		params = lo.UniqBy(params, func(p *commonpb.KeyValuePair) [2]string {
+			return [2]string{p.GetKey(), p.GetValue()}
+		})
+	}
+	return typeutil.CheckDupKvPairs(params, kind)
+}
+
+func validateFieldSchemas(fieldSchemas []*schemapb.FieldSchema, fromSnapshot, verifiedMilvusTable bool) error {
 	for _, fieldSchema := range fieldSchemas {
-		if err := schemautil.RejectStructSubFieldOriginMarker(fieldSchema); err != nil {
+		if err := schemautil.RejectInternalFieldTypeParams(fieldSchema); err != nil {
 			return err
 		}
 		if err := typeutil.ValidateFieldTypeSchema(fieldSchema); err != nil {
 			return err
 		}
-		if fieldSchema.GetElementNullable() {
-			return merr.WrapErrParameterInvalidMsg("element_nullable is only supported for Array and ArrayOfVector sub-fields of a struct array field, field name = %s", fieldSchema.GetName())
+		if fieldSchema.GetElementNullable() && fieldSchema.GetDataType() != schemapb.DataType_Array {
+			return merr.WrapErrParameterInvalidMsg("element_nullable requires an Array field, field name = %s", fieldSchema.GetName())
 		}
 		if typeutil.IsNestedArrayTypeSchema(fieldSchema.GetTypeSchema()) {
 			return merr.WrapErrParameterInvalidMsg("nested array can only be in a struct array field, field name: %s", fieldSchema.GetName())
@@ -411,6 +409,16 @@ func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
 			msg := fmt.Sprintf("primary field not support null, type:%s, name:%s", fieldSchema.GetDataType().String(), fieldSchema.GetName())
 			return merr.WrapErrParameterInvalidMsg(msg)
 		}
+		allowStored := fromSnapshot || (verifiedMilvusTable && !typeutil.IsExternalSystemOrVirtualField(fieldSchema.GetName()))
+		if err := checkFieldParams(fieldSchema.GetTypeParams(), "type", allowStored); err != nil {
+			return err
+		}
+		if err := validateLocalFormat(fieldSchema); err != nil {
+			return err
+		}
+		if err := checkFieldParams(fieldSchema.GetIndexParams(), "index", allowStored); err != nil {
+			return err
+		}
 		if fieldSchema.GetDefaultValue() != nil {
 			if fieldSchema.IsPrimaryKey {
 				msg := fmt.Sprintf("primary field not support default_value, type:%s, name:%s", fieldSchema.GetDataType().String(), fieldSchema.GetName())
@@ -426,7 +434,10 @@ func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
 				return merr.WrapErrParameterInvalidMsg(msg)
 			}
 			if dtype == schemapb.DataType_Geometry {
-				return checkGeometryDefaultValue(fieldSchema.GetDefaultValue().GetStringData())
+				if err := checkGeometryDefaultValue(fieldSchema.GetDefaultValue(), allowStored); err != nil {
+					return err
+				}
+				continue
 			}
 			errTypeMismatch := func(fieldName, fieldType, defaultValueType string) error {
 				msg := fmt.Sprintf("type (%s) of field (%s) is not equal to the type(%s) of default_value", fieldType, fieldName, defaultValueType)
@@ -460,9 +471,15 @@ func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
 				if dtype != schemapb.DataType_Float {
 					return errTypeMismatch(fieldSchema.GetName(), dtype.String(), "DataType_Float")
 				}
+				if err := typeutil.VerifyFloat(float64(fieldSchema.GetDefaultValue().GetFloatData())); err != nil {
+					return err
+				}
 			case *schemapb.ValueField_DoubleData:
 				if dtype != schemapb.DataType_Double {
 					return errTypeMismatch(fieldSchema.GetName(), dtype.String(), "DataType_Double")
+				}
+				if err := typeutil.VerifyFloat(fieldSchema.GetDefaultValue().GetDoubleData()); err != nil {
+					return err
 				}
 			case *schemapb.ValueField_TimestamptzData:
 				if dtype != schemapb.DataType_Timestamptz {
@@ -500,34 +517,95 @@ func checkFieldSchema(fieldSchemas []*schemapb.FieldSchema) error {
 					return merr.WrapErrParameterInvalidErr(err, "invalid default json value, milvus only supports json map")
 				}
 			default:
-				panic("default value unsupport data type")
+				return merr.WrapErrParameterInvalidMsg("unsupported or empty default value for field %s", fieldSchema.GetName())
 			}
-		}
-		if err := typeutil.CheckDupKvPairs(fieldSchema.GetTypeParams(), "type"); err != nil {
-			return err
-		}
-		if err := validateLocalFormat(fieldSchema); err != nil {
-			return err
-		}
-		if err := typeutil.CheckDupKvPairs(fieldSchema.GetIndexParams(), "index"); err != nil {
-			return err
 		}
 	}
 
 	return nil
 }
 
+// rejectInternalStructSubFieldParams rejects user-supplied sub-fields that carry
+// any internal marker (used by AddStructField where ops parameters are disallowed).
+func rejectInternalStructSubFieldParams(schemas []*schemapb.StructArrayFieldSchema) error {
+	for _, structField := range schemas {
+		for _, field := range structField.GetFields() {
+			if err := schemautil.RejectInternalFieldTypeParams(field); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // rejectStructSubFieldOriginMarkers rejects user-supplied sub-fields that carry
-// the internal origin marker. It is not part of checkStructArrayFieldSchema
+// the internal added-child origin marker. It is not part of checkStructArrayFieldSchema
 // because that check also runs on an existing struct merged with an added
 // sub-field, whose earlier added sub-fields carry the marker legitimately.
-// schemautil.RejectStructSubFieldTextMatch stays out of it for the same
-// reason: stored sub-fields may carry enable_match or enable_analyzer.
 func rejectStructSubFieldOriginMarkers(schemas []*schemapb.StructArrayFieldSchema) error {
 	for _, structField := range schemas {
 		for _, field := range structField.GetFields() {
-			if err := schemautil.RejectStructSubFieldOriginMarker(field); err != nil {
+			if err := schemautil.RejectStructSubFieldOriginParams(field); err != nil {
 				return err
+			}
+		}
+	}
+	return nil
+}
+
+// validateRestoredStructSubFieldOriginMarkers checks the internal origin marker
+// on restored struct sub-fields (including RestoreExternalSnapshot, which reads
+// schema metadata from a caller-selected URI). Every marked sub-field must be
+// element-nullable with value "true" and have a field ID greater than every
+// unmarked (original) sibling, and every non-empty struct must retain at least
+// one unmarked sub-field so CheckStructKeepsOriginalSubField and old-segment
+// sibling lookup remain valid.
+func validateRestoredStructSubFieldOriginMarkers(schemas []*schemapb.StructArrayFieldSchema) error {
+	for _, structField := range schemas {
+		fields := structField.GetFields()
+		if len(fields) == 0 {
+			continue
+		}
+		hasOriginal := false
+		maxOriginalID := int64(0)
+		var addedFields []*schemapb.FieldSchema
+		for _, field := range fields {
+			marked := false
+			for _, kv := range field.GetTypeParams() {
+				if kv.GetKey() != common.StructSubFieldAddedKey {
+					continue
+				}
+				if kv.GetValue() != "true" {
+					return merr.WrapErrParameterInvalidMsg(
+						"type param %s of field %q must be \"true\", got %q",
+						common.StructSubFieldAddedKey, field.GetName(), kv.GetValue())
+				}
+				marked = true
+			}
+			if !marked {
+				if !hasOriginal || field.GetFieldID() > maxOriginalID {
+					maxOriginalID = field.GetFieldID()
+				}
+				hasOriginal = true
+				continue
+			}
+			if !field.GetElementNullable() {
+				return merr.WrapErrParameterInvalidMsg(
+					"added sub-field %q of struct field %q must set element_nullable=true",
+					field.GetName(), structField.GetName())
+			}
+			addedFields = append(addedFields, field)
+		}
+		if !hasOriginal {
+			return merr.WrapErrParameterInvalidMsg(
+				"struct field %q must keep at least one original sub-field without %s",
+				structField.GetName(), common.StructSubFieldAddedKey)
+		}
+		for _, field := range addedFields {
+			if field.GetFieldID() <= maxOriginalID {
+				return merr.WrapErrParameterInvalidMsg(
+					"added sub-field %q of struct field %q has field ID %d, which must be greater than original sub-field ID %d",
+					field.GetName(), structField.GetName(), field.GetFieldID(), maxOriginalID)
 			}
 		}
 	}
@@ -786,7 +864,7 @@ func ensureCollectionMaxFieldIDProperty(coll *model.Collection) {
 	if coll == nil {
 		return
 	}
-	coll.Properties = updateMaxFieldIDProperty(coll.Properties, maxAssignedFieldIDFromSchema(coll.ToCollectionSchemaPB()))
+	coll.Properties = updateMaxFieldIDProperty(coll.Properties, maxAssignedFieldIDFromSchema(coll.SchemaView()))
 }
 
 func nextFunctionID(coll *model.Collection) int64 {

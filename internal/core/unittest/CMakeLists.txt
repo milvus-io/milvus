@@ -25,8 +25,9 @@ include_directories(
 # Plan parser shared library
 set(PLANPARSER_INCLUDE_DIR ${CMAKE_HOME_DIRECTORY}/output/include)
 set(PLANPARSER_LIB_DIR ${CMAKE_HOME_DIRECTORY}/output/lib)
-# Prefer the linked Conan package over headers left by an earlier installation.
-include_directories(BEFORE SYSTEM ${milvus-common_INCLUDE_DIRS})
+# Prefer the source-built milvus-common headers over any leftovers from an
+# earlier installation.
+include_directories(BEFORE SYSTEM ${MILVUS_COMMON_INCLUDE_DIR})
 include_directories(${PLANPARSER_INCLUDE_DIR})
 link_directories(${PLANPARSER_LIB_DIR})
 
@@ -59,9 +60,7 @@ set(MILVUS_TEST_FILES
         test_sealed.cpp
         test_storage.cpp
         test_s3_endpoint_auth.cpp
-        test_minio_endpoint_auth.cpp
         test_plugin_loader.cpp
-        test_gcp_chunk_manager.cpp
         test_string_expr.cpp
         test_rust_result.cpp
         test_storage_v2_index_raw_data.cpp
@@ -91,7 +90,12 @@ set(MILVUS_TEST_FILES
         )
 
 set(INDEX_TEST_FILES
-        ${CMAKE_HOME_DIRECTORY}/src/segcore/storagev1translator/TextIndexTranslatorTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/grep/SegmentGrepTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/IndexLoadContextTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/segcore/json_stats/BsonInvertedIndexTranslatorTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/segcore/indexing/FieldIndexCapabilityTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/segcore/indexing/SealedIndexLoaderTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/segcore/indexing/TextMatchIndexLoaderTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/LegacyIndexLoadTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/indexbuilder/BuildInputMaterializerTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/indexbuilder/MaterializerArrayTest.cpp
@@ -99,7 +103,6 @@ set(INDEX_TEST_FILES
         ${CMAKE_HOME_DIRECTORY}/src/index/PackedIndexLoadTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/contracts/RegistryTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/contracts/build/ArtifactBuilderTest.cpp
-        ${CMAKE_HOME_DIRECTORY}/src/index/contracts/build/ReaderConvertibleTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/contracts/growing/GrowingIndexTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/contracts/query/IndexReaderTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/contracts/query/JsonIndexReaderTest.cpp
@@ -113,6 +116,11 @@ set(INDEX_TEST_FILES
         ${CMAKE_HOME_DIRECTORY}/src/index/contracts/query/VectorReaderTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/bitmap/BitmapIndexArtifactTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/bitmap/BitmapIndexReaderTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/bsi/BitSlicedIndexArtifactTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/bsi/BitSlicedIndexFamilyTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/bsi/BitSlicedIndexInt32Test.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/bsi/BitSlicedIndexReaderTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/bsi/BitSlicedIndexWidthsTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/fmindex/FmIndexArtifactTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/fmindex/FmIndexBuilderTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/fmindex/FmIndexLibraryTest.cpp
@@ -124,6 +132,7 @@ set(INDEX_TEST_FILES
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/marisa/MarisaIndexArtifactTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/marisa/MarisaIndexReaderTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/ngram/NgramIndexReaderTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/ngram/NgramGrepTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/sort/SortedIndexArtifactTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/sort/SortedIndexReaderTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/sort/SortedMembershipTest.cpp
@@ -154,13 +163,6 @@ if ( NOT (INDEX_ENGINE STREQUAL "cardinal") )
     list(FILTER MILVUS_TEST_FILES EXCLUDE REGEX "KmeansClusteringTest\\.cpp$")
 endif()
 
-# need update aws-sdk-cpp, see more from https://github.com/aws/aws-sdk-cpp/issues/1757.
-# now we always remove this file from MILVUS_TEST_FILES thus it is never compiled.
-# once done, compile this test file only if `BUILD_DISK_ANN STREQUAL "ON"`.
-# if ( BUILD_DISK_ANN STREQUAL "OFF" )
-    list(FILTER MILVUS_TEST_FILES EXCLUDE REGEX "MinioChunkManagerTest\\.cpp$")
-# endif()
-
 # bitset has its own test binary
 list(FILTER MILVUS_TEST_FILES EXCLUDE REGEX "BitsetTest\\.cpp$")
 
@@ -170,28 +172,8 @@ if (NOT (LINUX OR APPLE))
     list(FILTER MILVUS_TEST_FILES EXCLUDE REGEX "ExprArrayTest\\.cpp$")
 endif()
 
-if (ENABLE_AZURE_FS)
-    set(AZURE_BUILD_DIR ON)
-    add_definitions(-DAZURE_BUILD_DIR)
-else()
-    list(FILTER MILVUS_TEST_FILES EXCLUDE REGEX "AzureChunkManagerTest\\.cpp$")
-    list(FILTER MILVUS_TEST_FILES EXCLUDE REGEX "AzureBlobChunkManagerTest\\.cpp$")
-endif()
-# need update aws-sdk-cpp, see more from https://github.com/aws/aws-sdk-cpp/issues/2119
-# once done, move this line to the else branch of `if (DEFINED AZURE_BUILD_DIR)`
-list(FILTER MILVUS_TEST_FILES EXCLUDE REGEX "RemoteChunkManagerTest\\.cpp$")
-
-# ArrowFileSystemChunkManagerRemoteTest needs a live object store (MinIO); the
-# cpp-ut environment has none (MINIO_ADDRESS points at the docker-compose
-# `minio` service, unresolvable there), so keep it out of all_tests like the
-# real-object-storage tests above.
-list(FILTER MILVUS_TEST_FILES EXCLUDE REGEX "ArrowFileSystemChunkManagerRemoteTest\\.cpp$")
-
-if (ENABLE_GCP_NATIVE)
-    add_definitions(-DENABLE_GCP_NATIVE)
-else()
-    list(FILTER MILVUS_TEST_FILES EXCLUDE REGEX "GcpNativeChunkManagerTest\\.cpp$")
-endif()
+# Remote FS tests opt in with MILVUS_TEST_REMOTE_FS (MinIO) or
+# MILVUS_TEST_AZURE_FS (Azurite). Explicit opt-in must fail on backend errors.
 
 add_compile_definitions(
         MILVUS_CPPUT_OUTPUT_DIR="${CMAKE_INSTALL_PREFIX}/cpput_output"
@@ -271,14 +253,6 @@ find_library(INDEX_TEST_FOLLY_LIBRARY
         NO_DEFAULT_PATH
         NO_CACHE
         REQUIRED)
-set(INDEX_TEST_MILVUS_COMMON_DIRS
-        "${milvus-common_LIB_DIRS_${INDEX_TEST_BUILD_TYPE}}")
-find_library(INDEX_TEST_MILVUS_COMMON_LIBRARY
-        NAMES milvus-common
-        PATHS ${INDEX_TEST_MILVUS_COMMON_DIRS}
-        NO_DEFAULT_PATH
-        NO_CACHE
-        REQUIRED)
 set(INDEX_TEST_FMT_DIRS "${fmt_fmt_fmt_LIB_DIRS_${INDEX_TEST_BUILD_TYPE}}")
 find_library(INDEX_TEST_FMT_LIBRARY
         NAMES fmt
@@ -295,7 +269,7 @@ target_link_libraries(
         "$<TARGET_FILE:milvus_core>"
         "$<TARGET_FILE:milvus-storage>"
         "$<TARGET_FILE:knowhere>"
-        "${INDEX_TEST_MILVUS_COMMON_LIBRARY}"
+        "$<TARGET_FILE:milvus-common>"
         gRPC::grpc++
         Boost::filesystem
         glog::glog
@@ -306,26 +280,27 @@ add_test(NAME index_tests COMMAND index_tests)
 install(TARGETS index_tests DESTINATION unittest)
 
 add_executable(index_runtime_acceptance_test
+        init_gtest.cpp
         index_runtime_acceptance_test.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/test_utils/TestArtifactIO.cpp
         )
 
+# Use the same shared-runtime boundary as index_tests to avoid duplicate
+# global objects from milvus_core's transitive static dependencies.
 target_link_libraries(index_runtime_acceptance_test
+        PRIVATE
         GTest::gtest
-        GTest::gtest_main
-        GTest::gmock
-        milvus_core
-        milvus_conan_deps
-        knowhere
-        milvus-storage
-        )
-
-target_link_options(index_runtime_acceptance_test PRIVATE "-L${PLANPARSER_LIB_DIR}")
-target_link_libraries(index_runtime_acceptance_test milvus-planparser-cpp)
-set_target_properties(index_runtime_acceptance_test PROPERTIES
-        BUILD_RPATH "${PLANPARSER_LIB_DIR}"
-        INSTALL_RPATH "${PLANPARSER_LIB_DIR}"
-        )
+        "$<COMPILE_ONLY:milvus_core>"
+        "$<TARGET_FILE:milvus_core>"
+        "$<TARGET_FILE:milvus-storage>"
+        "$<TARGET_FILE:knowhere>"
+        "$<TARGET_FILE:milvus-common>"
+        gRPC::grpc++
+        Boost::filesystem
+        glog::glog
+        "${INDEX_TEST_FOLLY_LIBRARY}"
+        "${INDEX_TEST_FMT_LIBRARY}")
+add_dependencies(index_runtime_acceptance_test milvus_core)
 
 install(TARGETS index_runtime_acceptance_test DESTINATION unittest)
 

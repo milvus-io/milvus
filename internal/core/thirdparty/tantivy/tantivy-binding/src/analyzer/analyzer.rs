@@ -2,7 +2,7 @@ use serde_json as json;
 use std::collections::HashMap;
 use tantivy::tokenizer::*;
 
-use super::options::{get_global_file_resource_helper, FileResourcePathHelper};
+use super::options::FileResourcePathHelper;
 use super::{
     build_in_analyzer::*,
     char_filter::{build_char_filters, OffsetMappingMode},
@@ -204,17 +204,6 @@ pub fn create_analyzer_by_json(
     builder.build()
 }
 
-pub fn create_helper(extra_info: &str) -> Result<FileResourcePathHelper> {
-    if extra_info.is_empty() {
-        Ok(get_global_file_resource_helper())
-    } else {
-        Ok(FileResourcePathHelper::from_json(
-            &json::from_str::<json::Value>(&extra_info)
-                .map_err(|e| TantivyBindingError::JsonError(e))?,
-        )?)
-    }
-}
-
 pub fn create_analyzer(params: &str, extra_info: &str) -> Result<TextAnalyzer> {
     if params.len() == 0 {
         return Ok(standard_analyzer(vec![]));
@@ -223,7 +212,7 @@ pub fn create_analyzer(params: &str, extra_info: &str) -> Result<TextAnalyzer> {
     let json_params = &json::from_str::<json::Map<String, json::Value>>(&params)
         .map_err(|e| TantivyBindingError::JsonError(e))?;
 
-    let mut helper = create_helper(extra_info)?;
+    let mut helper = FileResourcePathHelper::from_json(extra_info, false)?;
     create_analyzer_by_json(json_params, &mut helper)
 }
 
@@ -236,7 +225,7 @@ pub fn validate_analyzer(params: &str, extra_info: &str) -> Result<Vec<i64>> {
         TantivyBindingError::InvalidArgument(format!("invalid analyzer parameters: {}", e))
     })?;
 
-    let mut helper = create_helper(extra_info)?;
+    let mut helper = FileResourcePathHelper::from_json(extra_info, true)?;
     create_analyzer_by_json(json_params, &mut helper)?;
     Ok(helper.get_resource_ids())
 }
@@ -399,6 +388,16 @@ mod tests {
         }
     }
 
+    fn token_texts(params: &str, text: &str) -> Vec<String> {
+        let mut analyzer = create_analyzer(params, "").unwrap();
+        let mut stream = analyzer.token_stream(text);
+        let mut tokens = Vec::new();
+        while stream.advance() {
+            tokens.push(stream.token().text.clone());
+        }
+        tokens
+    }
+
     #[test]
     fn test_standard_analyzer() {
         let params = r#"{
@@ -494,6 +493,65 @@ mod tests {
 
         let analyzer = create_analyzer(params, "");
         assert!(analyzer.is_err());
+    }
+
+    #[test]
+    fn test_standard_tokenizer_preserves_legacy_behavior_by_default() {
+        let params = r#"{
+            "tokenizer": "standard"
+        }"#;
+
+        assert_eq!(
+            token_texts(params, "dog's 32.3"),
+            vec!["dog", "s", "32", "3"]
+        );
+    }
+
+    #[test]
+    fn test_builtin_analyzers_preserve_legacy_standard_boundaries() {
+        for params in [
+            "",
+            r#"{"type": "standard"}"#,
+            r#"{"type": "english"}"#,
+            r#"{"type": "arabic"}"#,
+        ] {
+            assert_eq!(token_texts(params, "32.3"), vec!["32", "3"]);
+        }
+    }
+
+    #[test]
+    fn test_standard_tokenizer_enables_uax29_explicitly() {
+        let params = r#"{
+            "tokenizer": {
+                "type": "standard",
+                "uax29": true
+            }
+        }"#;
+
+        assert_eq!(token_texts(params, "dog's 32.3"), vec!["dog's", "32.3"]);
+    }
+
+    #[test]
+    fn test_custom_icu_tokenizer_position_mode() {
+        let params = r#"{
+            "tokenizer": {
+                "type": "icu",
+                "position_mode": "token",
+                "skip_none": true,
+                "keep_types": ["letter"]
+            }
+        }"#;
+        let mut analyzer = create_analyzer(params, "").unwrap();
+        let mut stream = analyzer.token_stream("hello, 123 world!");
+        let mut tokens = Vec::new();
+        while stream.advance() {
+            tokens.push((stream.token().text.clone(), stream.token().position));
+        }
+
+        assert_eq!(
+            tokens,
+            vec![("hello".to_string(), 0), ("world".to_string(), 2)]
+        );
     }
 
     #[test]

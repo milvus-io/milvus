@@ -17,7 +17,6 @@
 package meta
 
 import (
-	"context"
 	"fmt"
 	"math"
 	"strconv"
@@ -25,7 +24,6 @@ import (
 	"time"
 
 	"github.com/samber/lo"
-	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -34,7 +32,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
@@ -42,7 +39,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
 func GetZeroTime() time.Time {
@@ -67,11 +63,15 @@ func getFieldBinlogs(id UniqueID, binlogs []*datapb.FieldBinlog) *datapb.FieldBi
 	return nil
 }
 
+// MergeFieldBinlogs merges newBinlogs into currentBinlogs, which the caller
+// owns, and leaves newBinlogs unchanged: a field's later entries are appended
+// to a copy of its first one, so an update operator that runs again merges the
+// same input.
 func MergeFieldBinlogs(currentBinlogs []*datapb.FieldBinlog, newBinlogs []*datapb.FieldBinlog) []*datapb.FieldBinlog {
 	for _, newBinlog := range newBinlogs {
 		fieldBinlogs := getFieldBinlogs(newBinlog.GetFieldID(), currentBinlogs)
 		if fieldBinlogs == nil {
-			currentBinlogs = append(currentBinlogs, newBinlog)
+			currentBinlogs = append(currentBinlogs, proto.Clone(newBinlog).(*datapb.FieldBinlog))
 		} else {
 			if len(fieldBinlogs.ChildFields) == 0 {
 				fieldBinlogs.ChildFields = newBinlog.GetChildFields()
@@ -154,26 +154,6 @@ func GetTotalBinlogRows(segment *SegmentInfo, fieldID int64) int64 {
 	return total
 }
 
-func CheckCheckPointsHealth(meta *Meta) error {
-	for channel, cp := range meta.GetChannelCheckpoints() {
-		collectionID := funcutil.GetCollectionIDFromVChannel(channel)
-		if collectionID == -1 {
-			mlog.RatedWarn(context.TODO(), rate.Limit(60), "can't parse collection id from vchannel, skip check cp lag", mlog.FieldVChannel(channel))
-			continue
-		}
-		if meta.GetCollection(collectionID) == nil {
-			mlog.RatedWarn(context.TODO(), rate.Limit(60), "corresponding the collection doesn't exists, skip check cp lag", mlog.FieldVChannel(channel))
-			continue
-		}
-		ts, _ := tsoutil.ParseTS(cp.Timestamp)
-		lag := time.Since(ts)
-		if lag > paramtable.Get().DataCoordCfg.ChannelCheckpointMaxLag.GetAsDuration(time.Second) {
-			return merr.WrapErrChannelCPExceededMaxLag(channel, fmt.Sprintf("checkpoint lag: %f(min)", lag.Minutes()))
-		}
-	}
-	return nil
-}
-
 func CreateStorageConfig() *indexpb.StorageConfig {
 	var storageConfig *indexpb.StorageConfig
 
@@ -185,8 +165,10 @@ func CreateStorageConfig() *indexpb.StorageConfig {
 			// primary storage is local, so the connection cap still applies.
 			MaxConnections:              uint32(Params.MinioCfg.MaxConnections.GetAsInt()),
 			TalonMode:                   Params.CommonCfg.StorageTalonMode.GetAsUint32(),
+			TalonEnabledStages:          Params.CommonCfg.StorageTalonEnabledStages.GetAsUint32(),
 			TalonSmallReadThreshold:     Params.CommonCfg.StorageTalonSmallReadThreshold.GetAsUint32(),
 			TalonCoordinator:            Params.CommonCfg.StorageTalonCoordinator.GetValue(),
+			TalonNamespace:              Params.CommonCfg.TalonNamespace(),
 			TalonBlockSize:              Params.CommonCfg.StorageTalonBlockSize.GetAsUint32(),
 			TalonMaxIdlePerAddr:         Params.CommonCfg.StorageTalonMaxIdlePerAddr.GetAsUint32(),
 			TalonEnableForExternalTable: Params.CommonCfg.StorageTalonEnableForExternalTable.GetAsBool(),
@@ -212,8 +194,10 @@ func CreateStorageConfig() *indexpb.StorageConfig {
 			SslTlsMinVersion:            Params.MinioCfg.SslTLSMinVersion.GetValue(),
 			UseCrc32CChecksum:           Params.MinioCfg.UseCRC32C.GetAsBool(),
 			TalonMode:                   Params.CommonCfg.StorageTalonMode.GetAsUint32(),
+			TalonEnabledStages:          Params.CommonCfg.StorageTalonEnabledStages.GetAsUint32(),
 			TalonSmallReadThreshold:     Params.CommonCfg.StorageTalonSmallReadThreshold.GetAsUint32(),
 			TalonCoordinator:            Params.CommonCfg.StorageTalonCoordinator.GetValue(),
+			TalonNamespace:              Params.CommonCfg.TalonNamespace(),
 			TalonBlockSize:              Params.CommonCfg.StorageTalonBlockSize.GetAsUint32(),
 			TalonMaxIdlePerAddr:         Params.CommonCfg.StorageTalonMaxIdlePerAddr.GetAsUint32(),
 			TalonEnableForExternalTable: Params.CommonCfg.StorageTalonEnableForExternalTable.GetAsBool(),
@@ -291,46 +275,60 @@ type ChanPartSegments struct {
 	Segments     []*SegmentInfo
 }
 
-// Return None nil slice
-func GetReadPluginContext(options importutilv2.Options) []*commonpb.KeyValuePair {
-	importEzk, _ := importutilv2.GetEZK(options)
-	return hookutil.GetReadStoragePluginContext(importEzk)
+func WrapImportPluginContext(collectionID int64, properties, options []*commonpb.KeyValuePair, msg proto.Message) error {
+	artifact, err := importutilv2.GetEZK(options)
+	if err != nil {
+		return err
+	}
+	pluginContext, err := hookutil.GetImportStoragePluginContext(artifact, properties, collectionID)
+	if err != nil {
+		return err
+	}
+	if len(pluginContext) == 0 {
+		return nil
+	}
+	switch msg := msg.(type) {
+	case *datapb.ImportRequest:
+		msg.PluginContext = append(msg.PluginContext, pluginContext...)
+	case *datapb.PreImportRequest:
+		msg.PluginContext = append(msg.PluginContext, pluginContext...)
+	case *datapb.ReshardTaskRequest:
+		msg.PluginContext = append(msg.PluginContext, pluginContext...)
+	}
+	return nil
 }
 
 func WrapPluginContext(collectionID int64, properties []*commonpb.KeyValuePair, msg proto.Message) error {
+	switch msg := msg.(type) {
+	case *datapb.ImportRequest:
+		return WrapImportPluginContext(collectionID, properties, msg.GetOptions(), msg)
+	case *datapb.PreImportRequest:
+		return WrapImportPluginContext(collectionID, properties, msg.GetOptions(), msg)
+	case *datapb.ReshardTaskRequest:
+		return WrapImportPluginContext(collectionID, properties, msg.GetPlan().GetOptions(), msg)
+	}
+
 	pluginContext, err := hookutil.GetStoragePluginContext(properties, collectionID)
 	if err != nil {
 		return err
 	}
-	if pluginContext == nil {
+	if len(pluginContext) == 0 {
 		return nil
 	}
 
 	switch msg := msg.(type) {
+	case *datapb.CopySegmentRequest:
+		msg.PluginContext = append(msg.PluginContext, pluginContext...)
 	case *datapb.CompactionPlan:
-		plan := msg
-		plan.PluginContext = append(plan.PluginContext, pluginContext...)
+		msg.PluginContext = append(msg.PluginContext, pluginContext...)
 	case *workerpb.CreateJobRequest:
-		job := msg
-		job.PluginContext = append(job.PluginContext, pluginContext...)
+		msg.PluginContext = append(msg.PluginContext, pluginContext...)
 	case *workerpb.AnalyzeRequest:
-		job := msg
-		job.PluginContext = append(job.PluginContext, pluginContext...)
+		msg.PluginContext = append(msg.PluginContext, pluginContext...)
 	case *workerpb.CreateStatsRequest:
-		job := msg
-		job.PluginContext = append(job.PluginContext, pluginContext...)
-	case *datapb.ImportRequest:
-		job := msg
-		job.PluginContext = append(job.PluginContext, pluginContext...)
-	case *datapb.PreImportRequest:
-		job := msg
-		job.PluginContext = append(job.PluginContext, pluginContext...)
-	case *datapb.ReshardTaskRequest:
-		job := msg
-		job.PluginContext = append(job.PluginContext, pluginContext...)
+		msg.PluginContext = append(msg.PluginContext, pluginContext...)
 	case *datapb.ImportTaskV3Request:
-		job := msg
-		job.PluginContext = append(job.PluginContext, pluginContext...)
+		msg.PluginContext = append(msg.PluginContext, pluginContext...)
 	default:
 		return nil
 	}
@@ -404,43 +402,45 @@ func NeedDoTextIndex(segment *SegmentInfo, fieldIDs []UniqueID, allowUnsorted bo
 	if !IsFlush(segment) || segment.GetLevel() == datapb.SegmentLevel_L0 {
 		return false
 	}
-	if !allowUnsorted && !segment.GetIsSorted() && !segment.GetIsSortedByNamespace() {
+	if !allowUnsorted && !segment.GetIsSorted() {
 		return false
 	}
 
+	return !hasRequiredTextStats(segment, fieldIDs)
+}
+
+func hasRequiredTextStats(segment *SegmentInfo, fieldIDs []UniqueID) bool {
 	for _, fieldID := range fieldIDs {
-		if segment.GetTextStatsLogs() == nil {
-			return true
-		}
 		if segment.GetTextStatsLogs()[fieldID] == nil {
-			return true
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 func NeedDoJSONKeyIndex(segment *SegmentInfo, fieldIDs []UniqueID, allowUnsorted bool) bool {
 	if !IsFlush(segment) || segment.GetLevel() == datapb.SegmentLevel_L0 {
 		return false
 	}
-	if !allowUnsorted && !segment.GetIsSorted() && !segment.GetIsSortedByNamespace() {
+	if !allowUnsorted && !segment.GetIsSorted() {
 		return false
 	}
 
+	return !hasRequiredJSONKeyStats(segment, fieldIDs)
+}
+
+func hasRequiredJSONKeyStats(segment *SegmentInfo, fieldIDs []UniqueID) bool {
 	for _, fieldID := range fieldIDs {
-		if segment.GetJsonKeyStats() == nil {
-			return true
-		}
 		if segment.GetJsonKeyStats()[fieldID] == nil {
-			return true
+			return false
 		}
 		// if the data format version is less than the current version, we need to do the stats task again
 		// because the data format is updated, the old data format need to be converted to the new data format
 		if segment.GetJsonKeyStats()[fieldID].GetJsonKeyStatsDataFormat() < common.JSONStatsDataFormatVersion {
-			return true
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 func CanBuildExternalJSONKeyIndex(segment *SegmentInfo) bool {

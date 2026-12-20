@@ -69,6 +69,12 @@ case "${BUILD_TYPE}" in
     ;;
 esac
 
+# The Conan dependency build type can be decoupled from the project's own build
+# type via CONAN_BUILD_TYPE: the manual try-build workflow builds deps as
+# Release even for Debug dispatches, because Debug DWARF .o files exhaust the
+# hosted runner's disk. Defaults to BUILD_TYPE (unchanged behavior).
+CONAN_BUILD_TYPE="${CONAN_BUILD_TYPE:-${BUILD_TYPE}}"
+
 ROOT_DIR="$( cd -P "$( dirname "$SOURCE" )/.." && pwd )"
 CPP_SRC_DIR="${ROOT_DIR}/internal/core"
 BUILD_OUTPUT_DIR="${ROOT_DIR}/cmake_build"
@@ -80,11 +86,29 @@ if [[ -n "${CONAN_HOST_PROFILE:-}" ]]; then
   CONAN_PROFILE_ARGS=(-pr:h "${CONAN_HOST_PROFILE}")
 fi
 
+# Extra -s/-o/-c args appended to every conan install. The manual try-build
+# workflow uses this to select the requested compiler toolchain, e.g.
+# CONAN_EXTRA="-s compiler=gcc -s compiler.version=16 -s compiler.libcxx=libstdc++11".
+# Command-line -s overrides profile/default settings, so this takes precedence
+# over the hardcoded settings below.
+CONAN_EXTRA="${CONAN_EXTRA:-}"
+
 if [[ ! -d ${BUILD_OUTPUT_DIR} ]]; then
   mkdir ${BUILD_OUTPUT_DIR}
 fi
 
-source ${ROOT_DIR}/scripts/setenv.sh || exit 1
+source "${ROOT_DIR}/scripts/setenv.sh" --build || exit 1
+
+if [[ "${WITH_SSL:-}" == system ]]; then
+    # Check before installing dependencies, independently of any previous Conan build.
+    system_pkg_config=(env -u PKG_CONFIG_PATH -u PKG_CONFIG_LIBDIR -u PKG_CONFIG_SYSROOT_DIR pkg-config)
+    if ! openssl_version=$("${system_pkg_config[@]}" --modversion libssl) ||
+       [[ "$openssl_version" != 3.* ]] ||
+       ! "${system_pkg_config[@]}" --exists "libcrypto = $openssl_version" "openssl = $openssl_version"; then
+        echo "WITH_SSL=system requires pkg-config and matching OpenSSL 3 development files for libssl and libcrypto" >&2
+        exit 1
+    fi
+fi
 
 # Allow overriding the Conan binary via CONAN_CMD, e.g. for developers who
 # keep Conan 1.x as their default `conan` (for release-2.5/2.6) but need 2.x
@@ -99,7 +123,9 @@ fi
 
 # Ensure conan version matches the required version (2.25.1)
 # CI Docker images may have an older version pre-installed
-REQUIRED_CONAN_VERSION="2.25.1"
+# CONAN_REQUIRED_VERSION overrides it; the manual try-build workflow sets it
+# to 2.33.0 so gcc-16/clang-23 settings can be expressed.
+REQUIRED_CONAN_VERSION="${CONAN_REQUIRED_VERSION:-2.25.1}"
 CURRENT_CONAN_VERSION=$("$CONAN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || echo "0.0.0")
 if [[ "${CURRENT_CONAN_VERSION}" != "${REQUIRED_CONAN_VERSION}" ]]; then
     # When the user explicitly points at a Conan binary, don't silently
@@ -186,6 +212,19 @@ if [[ "${USE_TSAN:-OFF}" == "ON" ]]; then
     fi
     cp "${CPP_SRC_DIR}/milvus_tsan.py" "$CONAN_HOME_DIR/extensions/hooks/hook_milvus_tsan.py"
 fi
+if [[ "${WITH_SSL:-}" == system ]]; then
+    "$CONAN" export "$CPP_SRC_DIR/conan/system-openssl" --version="$openssl_version" --user=milvus --channel="system-$openssl_version" || exit 1
+    CONAN_PROFILE_ARGS+=(-c:h "user.milvus:system_openssl_version=$openssl_version")
+fi
+if [[ "${MILVUS_FIPS_ENABLED:-OFF}" == "ON" ]]; then
+    # Keep Kafka TLS and built-in SASL mechanisms; disable the Cyrus GSSAPI provider.
+    CONAN_PROFILE_ARGS+=(-o:h "librdkafka/*:sasl_cyrus=False")
+    CONAN_PROFILE_ARGS+=(-c:h user.milvus:fips=True)
+    if [[ "${WITH_SSL:-}" == system ]]; then
+        # A custom prefix can be supplied via CONAN_EXTRA.
+        CONAN_PROFILE_ARGS+=(-c:h user.s2n:prebuilt=/usr)
+    fi
+fi
 cat > "$CONAN_HOME_DIR/extensions/hooks/hook_fix_shared_lib_env.py" << 'HOOK_EOF'
 import os, platform
 
@@ -237,7 +276,7 @@ case "${unameOut}" in
     # Match Linux CI: do not refresh every recipe revision during a normal build.
     # An upstream recipe revision can change transitive requirements without a
     # Milvus source change, making a previously valid dependency graph fail.
-    CONAN_ARGS="--output-folder conan --build=missing -s build_type=${BUILD_TYPE} -s compiler=clang -s compiler.version=${llvm_version} -s compiler.libcxx=libc++ -s compiler.cppstd=20"
+    CONAN_ARGS="--output-folder conan --build=missing -s build_type=${CONAN_BUILD_TYPE} -s compiler=clang -s compiler.version=${llvm_version} -s compiler.libcxx=libc++ -s compiler.cppstd=20"
 
     # On macOS, Conan packages with shared libraries (protobuf, grpc) produce
     # binaries (protoc, grpc_cpp_plugin) whose install rpaths don't include
@@ -289,7 +328,7 @@ def post_package(conanfile, **kwargs):
         conanfile.output.info("Fixed macOS rpaths for: %s" % ", ".join(fixed))
 HOOK_EOF
 
-    "$CONAN" install ${CPP_SRC_DIR} ${CONAN_ARGS} "${CONAN_PROFILE_ARGS[@]}" || { echo 'conan install failed'; exit 1; }
+    "$CONAN" install ${CPP_SRC_DIR} ${CONAN_ARGS} "${CONAN_PROFILE_ARGS[@]}" ${CONAN_EXTRA} || { echo 'conan install failed'; exit 1; }
     ;;
   Linux*)
     if [ -f /etc/os-release ]; then
@@ -308,11 +347,11 @@ HOOK_EOF
     fi
     if [[ -n "${CONAN_HOST_PROFILE:-}" ]]; then
       # An explicit profile owns compiler/ABI selection (including Clang).
-      "${CONAN_ENV[@]}" "$CONAN" install ${CPP_SRC_DIR} --output-folder conan --build=missing -s build_type=${BUILD_TYPE} -s compiler.cppstd=20 -s:b compiler.cppstd=20 "${CONAN_PROFILE_ARGS[@]}" || { echo 'conan install failed'; exit 1; }
+      "${CONAN_ENV[@]}" "$CONAN" install ${CPP_SRC_DIR} --output-folder conan --build=missing -s build_type=${CONAN_BUILD_TYPE} -s compiler.cppstd=20 -s:b compiler.cppstd=20 "${CONAN_PROFILE_ARGS[@]}" ${CONAN_EXTRA} || { echo 'conan install failed'; exit 1; }
     elif [[ `gcc -v 2>&1 | sed -n 's/.*\(--with-default-libstdcxx-abi\)=\(\w*\).*/\2/p'` == "gcc4" ]]; then
-      "${CONAN_ENV[@]}" "$CONAN" install ${CPP_SRC_DIR} --output-folder conan --build=missing -s build_type=${BUILD_TYPE} -s compiler.version=${GCC_VERSION} -s compiler.cppstd=20 -s:b compiler.cppstd=20 "${CONAN_PROFILE_ARGS[@]}" || { echo 'conan install failed'; exit 1; }
+      "${CONAN_ENV[@]}" "$CONAN" install ${CPP_SRC_DIR} --output-folder conan --build=missing -s build_type=${CONAN_BUILD_TYPE} -s compiler.version=${GCC_VERSION} -s compiler.cppstd=20 -s:b compiler.cppstd=20 "${CONAN_PROFILE_ARGS[@]}" ${CONAN_EXTRA} || { echo 'conan install failed'; exit 1; }
     else
-      "${CONAN_ENV[@]}" "$CONAN" install ${CPP_SRC_DIR} --output-folder conan --build=missing -s build_type=${BUILD_TYPE} -s compiler.version=${GCC_VERSION} -s compiler.libcxx=libstdc++11 -s compiler.cppstd=20 -s:b compiler.cppstd=20 "${CONAN_PROFILE_ARGS[@]}" || { echo 'conan install failed'; exit 1; }
+      "${CONAN_ENV[@]}" "$CONAN" install ${CPP_SRC_DIR} --output-folder conan --build=missing -s build_type=${CONAN_BUILD_TYPE} -s compiler.version=${GCC_VERSION} -s compiler.libcxx=libstdc++11 -s compiler.cppstd=20 -s:b compiler.cppstd=20 "${CONAN_PROFILE_ARGS[@]}" ${CONAN_EXTRA} || { echo 'conan install failed'; exit 1; }
     fi
     ;;
   *)
@@ -343,10 +382,10 @@ pushd ${ROOT_DIR}/cmake_build/thirdparty
 if command -v rustup >/dev/null 2>&1; then
     # Corrosion selects this exact toolchain; an existing cargo from an older
     # builder image does not satisfy the storage bridge's Rust requirement.
-    if ! rustup run 1.94.1 rustc --version >/dev/null 2>&1; then
-        rustup toolchain install 1.94.1 --profile minimal || { echo 'rust 1.94.1 install failed'; exit 1; }
+    if ! rustup run 1.95.0 rustc --version >/dev/null 2>&1; then
+        rustup toolchain install 1.95.0 --profile minimal || { echo 'rust 1.95.0 install failed'; exit 1; }
     fi
 else
-    bash -c "curl https://sh.rustup.rs -sSf | sh -s -- --default-toolchain=1.94.1 -y" || { echo 'rustup install failed'; exit 1;}
+    bash -c "curl https://sh.rustup.rs -sSf | sh -s -- --default-toolchain=1.95.0 -y" || { echo 'rustup install failed'; exit 1;}
     source $HOME/.cargo/env
 fi

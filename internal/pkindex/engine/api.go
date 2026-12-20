@@ -36,8 +36,8 @@
 //
 // The handover cycle, which the caller drives:
 //
-//	gen := RotateIncrement()               // freeze the active generation
-//	flushed := StageFrozen(gen)          // write it out, staged by sst.ID
+//	gen := RotateGeneration()              // freeze the active generation
+//	flushed := StageFrozen(gen)            // write it out, staged by sst.ID
 //	... upload, commit the manifest ...
 //	InstallCommitted(tables, retire: gen)  // swap in, retire the frozen one
 //
@@ -96,7 +96,7 @@ type Mutation struct {
 //
 // One generation from freeze to retirement:
 //
-//	         RotateIncrement
+//	         RotateGeneration
 //	active ─────────────────▶ frozen        still in the read path
 //	                            │
 //	                            │ StageFrozen
@@ -115,13 +115,16 @@ type Mutation struct {
 // A frozen generation leaves the read path only when it retires, and by then
 // the committed set covers its data, so a read never loses a key.
 type Lifecycle interface {
-	// RotateIncrement freezes the active generation and starts a new one. The
+	// RotateGeneration freezes the active generation and starts a new one. The
 	// frozen one stays in the read path, so nothing becomes unreachable and
 	// writes are never paused. It returns the frozen generation.
-	RotateIncrement(ctx context.Context) (Generation, error)
+	RotateGeneration(ctx context.Context) (Generation, error)
 
-	// StageFrozen writes a frozen generation out as SSTs and stages them
-	// outside it, named by sst.ID, newest first. Because the generation is
+	// StageFrozen merges a frozen generation into SSTs and stages them
+	// outside it, named by sst.ID. Each key keeps only its newest value, and
+	// tombstones are kept. The tables are in key order and their key ranges
+	// do not overlap; a generation above a size cap gives more than one
+	// table, and an empty generation gives none. Because the generation is
 	// frozen the result is stable, and calling it again for the same
 	// generation returns the very same tables under the very same IDs, so an
 	// upload that retries after a failure or a restart stays idempotent.
@@ -178,7 +181,7 @@ type Lifecycle interface {
 // TODO: the handover driver belongs to the snapshot component, not to this
 // package. One handover of a vchannel is:
 //
-//  1. RotateIncrement freezes the active generation.
+//  1. RotateGeneration freezes the active generation.
 //  2. StageFrozen writes each frozen generation out and stages its tables,
 //     newest generation first. This includes generations that an earlier
 //     failed or interrupted handover left behind.

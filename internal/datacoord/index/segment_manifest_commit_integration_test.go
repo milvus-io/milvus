@@ -18,6 +18,7 @@ package index
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -26,12 +27,15 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -50,7 +54,7 @@ func manifestIndexEntryForCommitTest(t *testing.T, m *meta.Meta, indexMeta *Inde
 	}
 	segIdx, ok := indexMeta.GetIndexJob(buildID)
 	require.True(t, ok)
-	finished, _, err := indexMeta.buildFinishedSegmentIndex(segIdx, taskInfo)
+	finished, err := indexMeta.buildFinishedSegmentIndex(segIdx, taskInfo)
 	require.NoError(t, err)
 	entry, err := meta.BuildManifestIndexInfo(m, m.GetSegment(context.Background(), segmentID), finished)
 	require.NoError(t, err)
@@ -63,6 +67,15 @@ func manifestIndexEntryForCommitTest(t *testing.T, m *meta.Meta, indexMeta *Inde
 }
 
 func TestCommitSegmentManifestPublishesIndexTaskAtomically(t *testing.T) {
+	t.Run("writes disabled", func(t *testing.T) { testCommitSegmentManifestIndexPublication(t, false) })
+	t.Run("writes enabled", func(t *testing.T) { testCommitSegmentManifestIndexPublication(t, true) })
+}
+
+func testCommitSegmentManifestIndexPublication(t *testing.T, writeToManifest bool) {
+	meta.WithSegmentIndexManifestWrites(t, writeToManifest)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	const (
 		collectionID = int64(1)
 		partitionID  = int64(10)
@@ -76,14 +89,29 @@ func TestCommitSegmentManifestPublishesIndexTaskAtomically(t *testing.T) {
 
 	mt, dm, err := NewMemoryMetaWithIndex(t)
 	require.NoError(t, err)
+	require.True(t, dm.IndexMeta.UsesSegmentSummaries())
+
 	require.NoError(t, mt.AddSegment(context.Background(), meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID:             segmentID,
 		CollectionID:   collectionID,
 		PartitionID:    partitionID,
 		State:          commonpb.SegmentState_Flushed,
+		Level:          datapb.SegmentLevel_L1,
+		InsertChannel:  "index-publication-vchannel",
+		NumOfRows:      4096,
 		StorageVersion: storage.StorageV3,
 		ManifestPath:   oldManifest,
 	})))
+	manager, err := dataview.RecoverManager(ctx, mt.Catalog, func(context.Context, int64) (bool, error) { return true, nil }, mt.LoadableProjection, nil, nil)
+	require.NoError(t, err)
+	mt.DataViewManager = manager
+	loadable, err := mt.LoadableProjection(ctx, collectionID, nil)
+	require.NoError(t, err)
+	_, err = manager.OnBootstrapCollection(ctx, dataview.BootstrapCollectionDataViewEvent{CollectionID: collectionID, VChannels: []string{"index-publication-vchannel"}, Segments: loadable})
+	require.NoError(t, err)
+	previous, err := manager.Latest(ctx, collectionID)
+	require.NoError(t, err)
+	defer previous.Deref()
 	require.NoError(t, dm.IndexMeta.AddSegmentIndex(context.Background(), &model.SegmentIndex{
 		CollectionID:          collectionID,
 		PartitionID:           partitionID,
@@ -116,7 +144,7 @@ func TestCommitSegmentManifestPublishesIndexTaskAtomically(t *testing.T) {
 		IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
 	}
 	entry := manifestIndexEntryForCommitTest(t, mt, dm.IndexMeta, segmentID, buildID, taskInfo)
-	require.NoError(t, mt.CommitSegmentManifest(context.Background(), meta.SegmentManifestCommit{
+	request := meta.SegmentManifestCommit{
 		SegmentID:     segmentID,
 		StorageConfig: &indexpb.StorageConfig{},
 		Mutation: meta.ManifestMutation{
@@ -130,19 +158,62 @@ func TestCommitSegmentManifestPublishesIndexTaskAtomically(t *testing.T) {
 				FinishedTask: taskInfo,
 			}},
 		},
-	}))
+	}
+	failCatalog := mockey.Mock((*datacoord.Catalog).UpdateAtomic).Return(merr.ErrServiceUnavailable).Build()
+	defer failCatalog.UnPatch()
+	require.ErrorIs(t, mt.CommitSegmentManifest(ctx, request), merr.ErrServiceUnavailable)
+	require.Equal(t, oldManifest, mt.GetSegment(ctx, segmentID).GetManifestPath())
+	require.Empty(t, mt.GetSegment(ctx, segmentID).GetIndexSummaries())
+	pending, exists := dm.IndexMeta.GetIndexJob(buildID)
+	require.True(t, exists)
+	require.Equal(t, commonpb.IndexState_InProgress, pending.IndexState)
+	pendingRows, err := metastore.ListSegmentIndexes(ctx, mt.Catalog, collectionID)
+	require.NoError(t, err)
+	require.Len(t, pendingRows, 1)
+	require.Equal(t, commonpb.IndexState_InProgress, pendingRows[0].IndexState)
+	failedSegments, err := metastore.ListSegments(ctx, mt.Catalog, collectionID, "")
+	require.NoError(t, err)
+	require.Len(t, failedSegments, 1)
+	require.Equal(t, oldManifest, failedSegments[0].GetManifestPath())
+	require.Empty(t, failedSegments[0].GetIndexSummaries())
+	failCatalog.UnPatch()
+	require.NoError(t, mt.CommitSegmentManifest(ctx, request))
 
 	require.Equal(t, newManifest, mt.GetSegment(context.Background(), segmentID).GetManifestPath())
 	require.True(t, mt.GetSegment(context.Background(), segmentID).GetManifestHasIndex())
-	persistedSegments, err := mt.Catalog.ListSegments(context.Background(), collectionID)
+	persistedSegments, err := metastore.ListSegments(context.Background(), mt.Catalog, collectionID, "")
 	require.NoError(t, err)
 	require.Len(t, persistedSegments, 1)
 	require.True(t, persistedSegments[0].GetManifestHasIndex())
-	published, ok := dm.IndexMeta.GetIndexJob(buildID)
-	require.True(t, ok)
-	require.Equal(t, commonpb.IndexState_Finished, published.IndexState)
-	require.Equal(t, []string{"0", "1"}, published.IndexFileKeys)
-	require.EqualValues(t, 2000, published.IndexSerializedSize)
+	finishedRows, err := metastore.ListSegmentIndexes(ctx, mt.Catalog, collectionID)
+	require.NoError(t, err)
+	require.Empty(t, finishedRows)
+	require.Len(t, persistedSegments[0].GetIndexSummaries(), 1)
+	require.Len(t, mt.GetSegment(ctx, segmentID).GetIndexSummaries(), 1)
+	summary := persistedSegments[0].GetIndexSummaries()[0]
+	require.EqualValues(t, buildID, summary.GetBuildId())
+	require.EqualValues(t, indexID, summary.GetIndexId())
+	require.EqualValues(t, 2000, summary.GetSerializedSize())
+	require.True(t, summary.GetHasArtifact())
+	require.False(t, dm.IndexMeta.HasBuildInfo(buildID))
+	require.Zero(t, dm.IndexMeta.SegmentIndexes.Len())
+	published, exists := dm.IndexMeta.GetSegmentIndexSummary(segmentID, buildID)
+	require.True(t, exists)
+	require.True(t, published.HasArtifact)
+
+	// The same physical-index commit must drive a new DataView even though
+	// SegmentID and SchemaVersion did not change. Retained Views keep revision 3.
+	require.Eventually(t, func() bool {
+		next, err := manager.Latest(ctx, collectionID)
+		if err != nil || next == nil {
+			return false
+		}
+		defer next.Deref()
+		return next.Version().GetStreamingVersion() == previous.Version().GetStreamingVersion() &&
+			next.Version().GetCompactVersion() == previous.Version().GetCompactVersion()+1 &&
+			next.DataView().GetShards()[0].GetPartitions()[0].GetSegmentManifestVersions()[0] == 4
+	}, 5*time.Second, time.Millisecond)
+	require.EqualValues(t, 3, previous.DataView().GetShards()[0].GetPartitions()[0].GetSegmentManifestVersions()[0])
 }
 
 // The manifest entry is assembled before CommitSegmentManifest takes the
@@ -341,7 +412,7 @@ func TestCommitSegmentManifestRemovesSegmentIndexWithRetraction(t *testing.T) {
 		"a verified empty revision clears the recovery marker atomically")
 	_, ok := dm.IndexMeta.GetIndexJob(buildID)
 	require.False(t, ok)
-	require.Empty(t, dm.IndexMeta.GetSegmentIndexes(collectionID, segmentID))
+	require.Empty(t, dm.IndexMeta.GetSegmentIndexSummaries(collectionID, segmentID))
 }
 
 // A removal whose record is already gone is not an error: the record's absence
@@ -481,18 +552,18 @@ func TestCommitSegmentManifestRetiresIndexEtcdRowWhenGated(t *testing.T) {
 
 	var actionCount int
 	var indexDeletes int
-	update := mockey.Mock((*datacoord.Catalog).Update).To(
+	update := mockey.Mock((*datacoord.Catalog).UpdateAtomic).To(
 		func(_ *datacoord.Catalog, _ context.Context, actions ...metastore.UpdateAction) error {
 			actionCount = len(actions)
 			for _, action := range actions {
-				entry, ok := action.Entry.(metastore.SegmentIndexEntry)
+				segIdx, ok := action.Entry.(*model.SegmentIndex)
 				if !ok {
 					continue
 				}
 				switch action.Type {
 				case metastore.ActionDelete:
 					indexDeletes++
-					assert.Equal(t, buildID, entry.SegmentIndex.BuildID)
+					assert.Equal(t, buildID, segIdx.BuildID)
 				default:
 					t.Fatal("a manifest-published finished index must retire its etcd task row")
 				}
@@ -529,41 +600,34 @@ func TestCommitSegmentManifestRetiresIndexEtcdRowWhenGated(t *testing.T) {
 	assert.Equal(t, 2, actionCount, "the segment record plus the retiring index delete")
 	assert.Equal(t, 1, indexDeletes, "any pre-switch etcd row must be retired in the same transaction")
 	assert.Equal(t, newManifest, mt.GetSegment(context.Background(), segmentID).GetManifestPath())
-	// The in-memory task still completes: the switch is durability-only.
-	published, ok := dm.IndexMeta.GetIndexJob(buildID)
+	require.False(t, dm.IndexMeta.HasBuildInfo(buildID))
+	published, ok := dm.IndexMeta.GetSegmentIndexSummary(segmentID, buildID)
 	require.True(t, ok)
 	assert.Equal(t, commonpb.IndexState_Finished, published.IndexState)
-	assert.Equal(t, []string{"0"}, published.IndexFileKeys)
+	assert.True(t, published.HasArtifact)
 }
 
 // Regression test for a stall between the manifest commit and every index DDL.
 //
-// The staged index install updates the stored-index-size gauge, which must
-// serialize against MarkIndexAsDeleted via indexMeta.fieldIndexLock — and every
-// index DDL (CreateIndex, AlterIndex, MarkIndexAsDeleted, RemoveIndex) holds
-// that lock's WRITE side across an etcd round trip. The install used to run the
-// gauge update inside the commit's segMu critical section, so one concurrent
-// DDL made the commit hold segMu for up to the etcd request timeout, stalling
-// every GetSegment/SelectSegments/SaveBinlogPaths. The fix defers the
-// fieldIndexLock-guarded gauge until after segMu is released (still under the
-// buildID key lock).
-//
-// In the style of TestCommitSegmentManifestTakesKeyLockBeforeSegMu, this
-// asserts the invariant rather than racing a window: hold fieldIndexLock's
-// write side, let the commit park on the deferred gauge, and check that segMu
-// is free and publication already completed.
-func TestCommitSegmentManifestDefersFieldIndexLockOutsideSegMu(t *testing.T) {
+// Index DDL takes indexMeta.fieldIndexLock's write side to install field index
+// definitions. The commit installs its staged SegmentIndex mutations under the
+// segment writer lock, so it must never wait for that lock: sync.RWMutex is
+// writer-preferring, and a commit parked on it with the writer lock held stalls
+// every writer of the segment. The install updates indexMeta's memory-only task
+// counters, and the stored-index-size gauge is published from them without the
+// lock, so the whole commit completes while the lock is held.
+func TestCommitSegmentManifestDoesNotWaitForIndexDDL(t *testing.T) {
 	meta.WithSegmentIndexManifestWrites(t, true)
 	meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
 
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
-	SeedRestartFixture(t, m, mDomains.IndexMeta)
+	SeedRestartTask(t, m, mDomains.IndexMeta)
 
 	segIdx, ok := mDomains.IndexMeta.GetIndexJob(meta.RestartBuildID)
 	require.True(t, ok)
-	finished, _, err := mDomains.IndexMeta.buildFinishedSegmentIndex(segIdx, &workerpb.IndexTaskInfo{
+	finished, err := mDomains.IndexMeta.buildFinishedSegmentIndex(segIdx, &workerpb.IndexTaskInfo{
 		IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
 		BuildID:               meta.RestartBuildID,
 		State:                 commonpb.IndexState_Finished,
@@ -574,9 +638,7 @@ func TestCommitSegmentManifestDefersFieldIndexLockOutsideSegMu(t *testing.T) {
 	require.NoError(t, err)
 	baseManifest := m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()
 
-	// Stand in for any index DDL mid-etcd-round-trip: CreateIndex, AlterIndex,
-	// MarkIndexAsDeleted and RemoveIndex all hold fieldIndexLock's write side
-	// across their catalog write.
+	// Stand in for an index DDL installing definitions.
 	mDomains.IndexMeta.fieldIndexLock.Lock()
 
 	committed := make(chan error, 1)
@@ -603,43 +665,254 @@ func TestCommitSegmentManifestDefersFieldIndexLockOutsideSegMu(t *testing.T) {
 		})
 	}()
 
-	// Let the commit run until it parks on the deferred gauge. Manifest I/O and
-	// the catalog write are in-memory here, so it reaches its blocking point
-	// well within this window.
 	select {
-	case err := <-committed:
+	case err = <-committed:
 		mDomains.IndexMeta.fieldIndexLock.Unlock()
-		t.Fatalf("commit finished without waiting on the held field index lock: %v", err)
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
+		mDomains.IndexMeta.fieldIndexLock.Unlock()
+		<-committed
+		t.Fatal("commit waited on the field index lock")
 	}
+	require.NoError(t, err)
+	assert.NotEqual(t, baseManifest, m.GetSegment(ctx, meta.RestartSegID).GetManifestPath(),
+		"publication must complete while index DDL holds the field index lock")
+}
 
-	// The load-bearing assertion. Parked on fieldIndexLock, the commit must
-	// hold no segMu; otherwise every segment reader queues behind the DDL's
-	// etcd round trip for its whole duration.
-	acquired := m.SegMu.TryLock()
-	if acquired {
-		m.SegMu.Unlock()
-	}
-	var publishedManifest string
-	if acquired {
-		// segMu is provably free, so reading through it cannot hang; the
-		// pointer must already have advanced, proving the commit finished its
-		// entire publication section before waiting on fieldIndexLock.
-		publishedManifest = m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()
-	}
-	mDomains.IndexMeta.fieldIndexLock.Unlock()
+// Regression test for a stall between the manifest commit and a Prometheus
+// scrape. A scrape holds the stored-index-size gauge vector's read lock while it
+// sends series, and creating or deleting a series waits for it, so a gauge write
+// under the segment writer lock would stall every writer of the segment for the
+// length of the scrape. The commit publishes the gauge only after the writer lock
+// is released.
+func TestCommitSegmentManifestPublishesIndexSizeOutsideSegmentLock(t *testing.T) {
+	meta.WithSegmentIndexManifestWrites(t, true)
+	meta.NewFakeManifestStore(t)
+	ctx := context.TODO()
 
-	select {
-	case err := <-committed:
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
+	m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
+	SeedRestartTask(t, m, mDomains.IndexMeta)
+	baseManifest := m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()
+
+	metrics.DataCoordStoredIndexFilesSize.Reset()
+	t.Cleanup(metrics.DataCoordStoredIndexFilesSize.Reset)
+	release := holdStoredIndexSizeScrape(t)
+
+	// Publishing the finished task creates the collection's series.
+	segIdx, ok := mDomains.IndexMeta.GetIndexJob(meta.RestartBuildID)
+	require.True(t, ok)
+	it := NewIndexBuildTask(segIdx, 1, m, mDomains.IndexMeta, nil, nil, nil)
+	committed := make(chan error, 1)
+	go func() {
+		committed <- it.SetJobInfo(&workerpb.IndexTaskInfo{
+			BuildID:               meta.RestartBuildID,
+			State:                 commonpb.IndexState_Finished,
+			IndexFileKeys:         []string{"0", "1"},
+			SerializedSize:        4096,
+			IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+		})
+	}()
+
+	require.Eventually(t, func() bool {
+		if !m.GetSegmentLocks().TryLock(meta.RestartSegID) {
+			return false
+		}
+		defer m.GetSegmentLocks().Unlock(meta.RestartSegID)
+		return m.GetSegment(ctx, meta.RestartSegID).GetManifestPath() != baseManifest
+	}, 10*time.Second, time.Millisecond, "commit held the segment writer lock while its gauge write waited for the scrape")
+	require.Empty(t, committed, "the gauge write must wait for the scrape")
+	release()
+	require.NoError(t, <-committed)
+	require.Equal(t, map[int64]int64{meta.RestartCollID: 4096}, storedIndexSizeSeries(t))
+}
+
+func TestCommitSegmentManifestAddsColumnWithoutRetractingSummaries(t *testing.T) {
+	ctx := t.Context()
+	mt, _, err := NewMemoryMetaWithIndex(t)
+	require.NoError(t, err)
+
+	root := t.TempDir()
+	basePath := filepath.Join(root, "insert_log", "1", "10", "210")
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+	columnGroup := func(field, file string) packed.ColumnGroupEntry {
+		return packed.ColumnGroupEntry{
+			Columns: []string{field},
+			Format:  "parquet",
+			Files: []packed.ColumnGroupFileEntry{{
+				Path: filepath.Join(basePath, "_data", file), EndIndex: 1,
+			}},
+		}
+	}
+	artifact := packed.ManifestIndexInfo{
+		ColumnName: "indexed_field", FieldID: 100, IndexID: 200, BuildID: 300, IndexVersion: 1, NumRows: 1,
+		IndexName: "idx", IndexType: "HNSW", Path: "300/1", IndexFileKeys: []string{"index"},
+		IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+	}
+	original, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(basePath, packed.ManifestEarliest), cfg, &packed.ManifestUpdates{
+		ColumnGroups: []packed.ColumnGroupEntry{columnGroup("100", "original.parquet")},
+		Indexes:      []packed.ManifestIndexInfo{artifact},
+	})
+	require.NoError(t, err)
+	summaries := []*datapb.SegmentIndexSummary{
+		{FieldId: 100, IndexId: 200, BuildId: 300, IndexVersion: 1, HasArtifact: true},
+		// A small segment can complete a build without artifacts before its
+		// new column is materialized. Adding the column does not add rows.
+		{FieldId: 101, IndexId: 201, BuildId: 301, IndexVersion: 1},
+	}
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 210, CollectionID: 1, PartitionID: 10, State: commonpb.SegmentState_Flushed, NumOfRows: 1,
+		StorageVersion: storage.StorageV3, ManifestPath: original, ManifestHasIndex: true, IndexSummaries: summaries,
+	})))
+	require.NoError(t, mt.CommitSegmentManifest(ctx, meta.SegmentManifestCommit{
+		SegmentID: 210, StorageConfig: cfg,
+		Mutation: meta.ManifestMutation{
+			Type: meta.ManifestMutationCommitUpdates,
+			Updates: &packed.ManifestUpdates{
+				ColumnGroups: []packed.ColumnGroupEntry{columnGroup("101", "added.parquet")},
+			},
+		},
+	}))
+	segment := mt.GetSegment(ctx, 210)
+	require.NotEqual(t, original, segment.GetManifestPath())
+	require.True(t, segment.GetManifestHasIndex())
+	require.Equal(t, summaries, segment.GetIndexSummaries())
+	fields, err := packed.GetManifestFieldIDs(segment.GetManifestPath(), cfg)
+	require.NoError(t, err)
+	require.Contains(t, fields, int64(101))
+	indexes, err := packed.GetManifestIndexInfos(segment.GetManifestPath(), cfg)
+	require.NoError(t, err)
+	require.Len(t, indexes, 1)
+	require.Equal(t, artifact.BuildID, indexes[0].BuildID)
+}
+
+func TestSummaryModeLateCompletionRetiresOnlyObsoleteBuild(t *testing.T) {
+	testSummaryModeLateCompletion(t, false)
+}
+
+func TestSummaryModeColumnReplacementRetiresSupersededBuilds(t *testing.T) {
+	testSummaryModeLateCompletion(t, true)
+}
+
+func testSummaryModeLateCompletion(t *testing.T, replaceColumn bool) {
+	t.Helper()
+	ctx := t.Context()
+	mt, dm, err := NewMemoryMetaWithIndex(t)
+	require.NoError(t, err)
+	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore))
+	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 1, IndexID: 10, FieldID: 100, IndexName: "idx"}))
+	root := t.TempDir()
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+	cfgMock := mockey.Mock(meta.CreateStorageConfig).Return(cfg).Build()
+	defer cfgMock.UnPatch()
+	mt.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(root))
+	mt.MetaStore.PutCollection(&meta.CollectionInfo{ID: 1, Schema: &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "indexed_field"}},
+	}})
+	basePath := filepath.Join(root, "insert_log", "1", "2", "3")
+	pathVersion := indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED
+	columnGroup := func(file string) packed.ColumnGroupEntry {
+		return packed.ColumnGroupEntry{
+			Columns: []string{"100"},
+			Format:  "parquet",
+			Files:   []packed.ColumnGroupFileEntry{{Path: filepath.Join(basePath, "_data", file), EndIndex: 10}},
+		}
+	}
+	manifest, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(basePath, packed.ManifestEarliest), cfg, &packed.ManifestUpdates{
+		ColumnGroups: []packed.ColumnGroupEntry{columnGroup("original.parquet")},
+	})
+	require.NoError(t, err)
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 3, CollectionID: 1, PartitionID: 2, StorageVersion: storage.StorageV3, State: commonpb.SegmentState_Flushed,
+		ManifestPath: manifest, NumOfRows: 10,
+	})))
+	newTask := func(buildID int64) *indexBuildTask {
+		require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{
+			SegmentID: 3, CollectionID: 1, PartitionID: 2, IndexID: 10, BuildID: buildID, IndexVersion: 1, NumRows: 10,
+			IndexState: commonpb.IndexState_InProgress, IndexStorePathVersion: pathVersion, IndexType: "HNSW",
+		}))
+		record, ok := dm.IndexMeta.GetIndexJob(buildID)
+		require.True(t, ok)
+		return NewIndexBuildTask(record, 1, mt, dm.IndexMeta, nil, nil, nil)
+	}
+	lateArtifact := newTask(19)
+	lateEmpty := newTask(20)
+	newer := newTask(21)
+	complete := func(task *indexBuildTask, keys []string, size uint64) error {
+		return task.SetJobInfo(&workerpb.IndexTaskInfo{
+			BuildID: task.BuildID, State: commonpb.IndexState_Finished, IndexFileKeys: keys,
+			SerializedSize: size, MemSize: size * 4, IndexStorePathVersion: pathVersion,
+		})
+	}
+	require.NoError(t, complete(newer, []string{"new.bin"}, 64))
+	before := mt.GetSegment(ctx, 3)
+	require.EqualValues(t, 21, before.GetIndexSummaries()[0].GetBuildId())
+	if replaceColumn {
+		require.True(t, dm.IndexMeta.HasBuildInfo(lateArtifact.BuildID))
+		require.True(t, dm.IndexMeta.HasBuildInfo(lateEmpty.BuildID))
+		recovered, err := NewIndexMeta(ctx, mt.Catalog, []int64{1})
 		require.NoError(t, err)
-	case <-time.After(30 * time.Second):
-		t.Fatal("commit did not complete after the field index lock was released")
+		var recoveredIDs []int64
+		for _, summary := range recovered.GetAllSegmentIndexSummaries(3) {
+			recoveredIDs = append(recoveredIDs, summary.BuildID)
+		}
+		require.ElementsMatch(t, []int64{lateArtifact.BuildID, lateEmpty.BuildID}, recoveredIDs)
+		require.NoError(t, mt.CommitSegmentManifest(ctx, meta.SegmentManifestCommit{
+			SegmentID: 3, StorageConfig: cfg, InspectedManifest: before.GetManifestPath(),
+			Mutation: meta.ManifestMutation{Type: meta.ManifestMutationCommitUpdates, Updates: &packed.ManifestUpdates{
+				DropColumns:  []string{"100"},
+				ColumnGroups: []packed.ColumnGroupEntry{columnGroup("replacement.parquet")},
+			}},
+		}))
+		before = mt.GetSegment(ctx, 3)
+		require.Empty(t, before.GetIndexSummaries())
+		require.False(t, before.GetManifestHasIndex())
 	}
-
-	require.True(t, acquired,
-		"commit is holding segMu while blocked on fieldIndexLock: a concurrent index DDL would stall every segment reader")
-	assert.NotEqual(t, baseManifest, publishedManifest,
-		"publication must complete before the commit waits on fieldIndexLock")
+	dm.IndexMeta.taskCounts.mu.Lock()
+	sizeBefore := dm.IndexMeta.taskCounts.activeSizes[1]
+	dm.IndexMeta.taskCounts.mu.Unlock()
+	if replaceColumn {
+		require.Zero(t, sizeBefore)
+	} else {
+		require.EqualValues(t, 64, sizeBefore)
+	}
+	require.NoError(t, complete(lateArtifact, []string{"old.bin"}, 32))
+	require.Equal(t, before.GetManifestPath(), mt.GetSegment(ctx, 3).GetManifestPath(), "a late artifact must not advance the manifest")
+	require.NoError(t, complete(lateEmpty, nil, 0))
+	for _, task := range []*indexBuildTask{lateArtifact, lateEmpty} {
+		require.Equal(t, commonpb.IndexState_Finished, task.IndexState)
+		require.False(t, dm.IndexMeta.HasBuildInfo(task.BuildID))
+	}
+	after := mt.GetSegment(ctx, 3)
+	require.Equal(t, before.GetManifestPath(), after.GetManifestPath())
+	require.Equal(t, before.GetIndexSummaries(), after.GetIndexSummaries())
+	entries, err := packed.GetManifestIndexInfos(after.GetManifestPath(), cfg)
+	require.NoError(t, err)
+	if replaceColumn {
+		require.Empty(t, entries)
+	} else {
+		require.Len(t, entries, 1)
+		require.Equal(t, []string{"new.bin"}, entries[0].IndexFileKeys)
+	}
+	rows, err := metastore.ListSegmentIndexes(ctx, mt.Catalog, 1)
+	require.NoError(t, err)
+	require.Empty(t, rows)
+	dm.IndexMeta.taskCounts.mu.Lock()
+	sizeAfter := dm.IndexMeta.taskCounts.activeSizes[1]
+	dm.IndexMeta.taskCounts.mu.Unlock()
+	require.Equal(t, sizeBefore, sizeAfter)
+	if replaceColumn {
+		require.Zero(t, dm.IndexMeta.supersededBuilds.Len())
+		fresh := newTask(22)
+		require.NoError(t, complete(fresh, []string{"replacement.bin"}, 16))
+		segment := mt.GetSegment(ctx, 3)
+		require.Len(t, segment.GetIndexSummaries(), 1)
+		require.Equal(t, fresh.BuildID, segment.GetIndexSummaries()[0].GetBuildId())
+		entries, err := packed.GetManifestIndexInfos(segment.GetManifestPath(), cfg)
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+		require.Equal(t, fresh.BuildID, entries[0].BuildID)
+		require.Equal(t, []string{"replacement.bin"}, entries[0].IndexFileKeys)
+	}
 }
 
 // A backfill replace holds fieldIndexLock's read side across its publication
@@ -677,15 +950,15 @@ func TestCommitSegmentManifestReplaceBlocksIndexCreationUntilPublished(t *testin
 	).Build()
 	defer commit.UnPatch()
 
-	// Park the commit inside its segMu publication section (blocked in the
+	// Park the commit inside its writer-lock publication section (blocked in the
 	// catalog write). At that point it holds fieldIndexLock's read side, which
 	// the fix keeps through the pointer advance.
 	enteredCatalog := make(chan struct{})
 	releaseCatalog := make(chan struct{})
 	mt.Catalog = &meta.BlockingManifestCatalog{
-		DataCoordCatalog: mt.Catalog,
-		Entered:          enteredCatalog,
-		Release:          releaseCatalog,
+		GenericCatalog: mt.Catalog,
+		Entered:        enteredCatalog,
+		Release:        releaseCatalog,
 	}
 
 	result := make(chan error, 1)
@@ -790,4 +1063,78 @@ func TestCommitSegmentManifestClearsDroppedColumnStats(t *testing.T) {
 	require.Nil(t, updated.GetJsonKeyStats()[100])
 	// Entries for fields the commit does NOT drop are preserved.
 	require.Equal(t, int64(21), updated.GetTextStatsLogs()[101].GetBuildID())
+}
+
+func TestPKLookupManifestPublicationRetry(t *testing.T) {
+	ctx := t.Context()
+	meta.WithSegmentIndexManifestWrites(t, true)
+	store := meta.NewFakeManifestStore(t)
+	mt, dm, err := NewMemoryMetaWithIndex(t)
+	require.NoError(t, err)
+	im := dm.IndexMeta
+	mt.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath("/tmp/milvus"))
+	mt.AddCollection(&meta.CollectionInfo{ID: 1, Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+	}}})
+	original := packed.MarshalManifestPath("/tmp/milvus/insert_log/1/10/210", 1)
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 210, CollectionID: 1, PartitionID: 10, InsertChannel: "pk-ch", NumOfRows: 1, State: commonpb.SegmentState_Flushed,
+		Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3, ManifestPath: original,
+	})))
+	// Ordinary flush is already visible before the lookup finishes.
+	manager, err := dataview.RecoverManager(ctx, mt.Catalog, func(context.Context, int64) (bool, error) { return true, nil }, mt.LoadableProjection, nil, nil)
+	require.NoError(t, err)
+	mt.DataViewManager = manager
+	loadable, err := mt.LoadableProjection(ctx, 1, nil)
+	require.NoError(t, err)
+	require.Len(t, loadable, 1)
+	_, err = manager.OnBootstrapCollection(ctx, dataview.BootstrapCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"pk-ch"}, Segments: loadable})
+	require.NoError(t, err)
+	previous, err := manager.Latest(ctx, 1)
+	require.NoError(t, err)
+	defer previous.Deref()
+	row := &model.SegmentIndex{
+		CollectionID: 1, PartitionID: 10, SegmentID: 210, NumRows: 1, IndexID: -100, IndexType: "STL_SORT",
+		BuildID: 102, IndexVersion: 1, IndexState: commonpb.IndexState_InProgress,
+		IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+	}
+	require.NoError(t, im.AddSegmentIndex(ctx, row))
+	task := NewIndexBuildTask(row, 1, mt, im, nil, nil, nil)
+	result := &workerpb.IndexTaskInfo{BuildID: 102, State: commonpb.IndexState_Finished, IndexFileKeys: []string{"0"}, SerializedSize: 1024, IndexStorePathVersion: row.IndexStorePathVersion}
+	fail := mockey.Mock((*datacoord.Catalog).UpdateAtomic).Return(merr.ErrServiceUnavailable).Build()
+	defer fail.UnPatch()
+	require.ErrorIs(t, task.SetJobInfo(result), merr.ErrServiceUnavailable)
+	require.Equal(t, original, mt.GetSegment(ctx, 210).GetManifestPath())
+	require.False(t, im.GetPKLookupIndexReady(1, 210, 100))
+	require.True(t, im.HasBuildInfo(102))
+	fail.UnPatch()
+	require.NoError(t, task.SetJobInfo(result))
+	seg := mt.GetSegment(ctx, 210)
+	require.NotEqual(t, original, seg.GetManifestPath())
+	_, revision, err := packed.UnmarshalManifestPath(seg.GetManifestPath())
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		next, err := manager.Latest(ctx, 1)
+		if err != nil || next == nil {
+			return false
+		}
+		defer next.Deref()
+		return next.Version().GetCompactVersion() == previous.Version().GetCompactVersion()+1 &&
+			next.DataView().GetShards()[0].GetPartitions()[0].GetSegmentManifestVersions()[0] == revision
+	}, 5*time.Second, time.Millisecond)
+	require.EqualValues(t, 1, previous.DataView().GetShards()[0].GetPartitions()[0].GetSegmentManifestVersions()[0])
+	entries := store.Revisions[seg.GetManifestPath()]
+	require.Len(t, entries, 1)
+	require.EqualValues(t, -100, entries[0].IndexID)
+	require.Equal(t, "STL_SORT", entries[0].IndexType)
+	require.Equal(t, "id", entries[0].ColumnName)
+	require.False(t, im.HasBuildInfo(102))
+	require.True(t, im.GetPKLookupIndexReady(1, 210, 100))
+	require.Empty(t, im.GetIndexesForCollection(1, ""))
+	records, _, err := meta.MergeSegmentIndexSummaries(seg.SegmentInfo, nil, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 102, records[-100].BuildID)
+	require.Empty(t, records[-100].IndexFileKeys)
+	inspector := &IndexInspector{meta: mt, indexMeta: im}
+	require.Empty(t, inspector.getUnIndexTaskSegments(ctx))
 }

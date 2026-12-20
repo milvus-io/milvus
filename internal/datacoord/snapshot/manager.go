@@ -18,7 +18,6 @@ package snapshot
 
 import (
 	"context"
-	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -38,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
@@ -47,6 +47,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -357,8 +358,10 @@ type SnapshotManager interface {
 // Implementation: Struct and Constructor
 // ============================================================================
 
-// snapshotManager implements the SnapshotManager interface.
+// Manager implements the SnapshotManager interface.
 type Manager struct {
+	CollectionRestorer RestoreCollectionManager
+	IndexMeta          *index.IndexMeta
 	// Core dependencies
 	meta            *meta.Meta                  // Segment metadata management
 	snapshotMeta    *SnapshotMeta               // Snapshot metadata management
@@ -369,7 +372,7 @@ type Manager struct {
 
 	// External services
 	handler meta.Handler  // For generating snapshot data
-	Broker  broker.Broker // For querying partition information
+	Broker  broker.Broker // For creating collections and partitions via RootCoord
 
 	// Index engine version manager for compatibility checks during restore
 	IndexEngineVersionManager index.IndexEngineVersionManager
@@ -378,8 +381,8 @@ type Manager struct {
 	getChannelsByCollectionID func(context.Context, int64) ([]meta.RWChannel, error) // For channel mapping
 
 	// Concurrency control
-	// createSnapshotMu protects CreateSnapshot to prevent TOCTOU race on snapshot name uniqueness
-	createSnapshotMu sync.Mutex
+	// Serialize snapshot creation within each collection through pin publication.
+	createSnapshotLocks *lock.KeyLock[int64]
 
 	// Serialize all restores by target name without holding RootCoord's DDL lock.
 	restoreTargetLockOnce sync.Once
@@ -405,7 +408,7 @@ type snapshotExportTarget struct {
 //   - copySegmentMeta: Copy segment job/task metadata manager
 //   - allocator: Allocator for all ID allocations (snapshot, job, segment)
 //   - handler: Handler for generating snapshot data
-//   - broker: Broker for coordinator communication
+//   - broker: Broker for creating collections and partitions via RootCoord
 //   - getChannelsFunc: Function to get channels by collection ID
 //
 // Returns:
@@ -429,6 +432,7 @@ func NewSnapshotManager(
 		Broker:                    broker,
 		getChannelsByCollectionID: getChannelsFunc,
 		IndexEngineVersionManager: ievm,
+		createSnapshotLocks:       lock.NewKeyLock[int64](),
 	}
 }
 
@@ -445,14 +449,17 @@ func (sm *Manager) CreateSnapshot(
 	positions []*msgpb.MsgPosition,
 ) (int64, error) {
 	// Lock to prevent TOCTOU race on snapshot name uniqueness check
-	sm.createSnapshotMu.Lock()
-	defer sm.createSnapshotMu.Unlock()
+	sm.createSnapshotLocks.Lock(collectionID)
+	defer sm.createSnapshotLocks.Unlock(collectionID)
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 
 	mlog.Info(context.TODO(), "create snapshot request received",
 		mlog.String("description", description),
 		mlog.Int64("compactionProtectionSeconds", compactionProtectionSeconds))
 
-	// Validate snapshot name uniqueness within collection (protected by createSnapshotMu)
+	// Validate snapshot name uniqueness within the locked collection.
 	if _, err := sm.snapshotMeta.GetSnapshot(ctx, collectionID, name); err == nil {
 		return 0, merr.WrapErrParameterInvalidMsg("snapshot name %s already exists", name)
 	}
@@ -463,8 +470,20 @@ func (sm *Manager) CreateSnapshot(
 	// within the GenSnapshot → SaveSnapshot window, otherwise concurrent compaction
 	// could drop segments that the in-flight snapshot is about to reference, leaving
 	// the freshly-created snapshot immediately broken.
-	sm.snapshotMeta.SetSnapshotPending(collectionID)
+	collectionGC, orphanGC := sm.snapshotMeta.SetSnapshotPending(collectionID)
 	defer sm.snapshotMeta.ClearSnapshotPending(collectionID)
+	for _, drained := range [...]<-chan struct{}{collectionGC, orphanGC} {
+		if drained == nil {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+		case <-drained:
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
 
 	// Allocate snapshot ID
 	snapshotID, err := sm.Allocator.AllocID(ctx)
@@ -624,11 +643,11 @@ func (sm *Manager) validateCMEKCompatibility(
 	sourceEzID, hasSourceEz := hookutil.ParseEzIDFromProperties(snapshotData.Collection.Schema.Properties)
 
 	// Get target database properties first (needed for both encrypted and non-encrypted snapshots)
-	dbResp, err := sm.Broker.DescribeDatabase(ctx, targetDbName)
+	db, err := metacache.GetDatabaseOrNotFound(sm.meta.MetaStore, targetDbName)
 	if err != nil {
 		return merr.Wrapf(err, "failed to describe target database %s", targetDbName)
 	}
-	targetIsEncrypted := hookutil.IsDBEncrypted(dbResp.GetProperties())
+	targetIsEncrypted := hookutil.IsDBEncrypted(db.Properties)
 
 	// Case 1: Non-encrypted snapshot
 	if !hasSourceEz {
@@ -646,7 +665,7 @@ func (sm *Manager) validateCMEKCompatibility(
 	}
 
 	// Extract target EZ ID and validate match
-	targetEzID, hasTargetEz := hookutil.ParseEzIDFromProperties(dbResp.GetProperties())
+	targetEzID, hasTargetEz := hookutil.ParseEzIDFromProperties(db.Properties)
 	if !hasTargetEz {
 		return merr.WrapErrParameterInvalidMsg(
 			"target database %s is marked as encrypted but has no encryption zone ID", targetDbName)
@@ -787,6 +806,7 @@ func (sm *Manager) RestoreSnapshot(
 		false,
 		"",
 		"",
+		nil,
 		startBroadcaster,
 		rollback,
 		validateResources,
@@ -857,9 +877,9 @@ func (sm *Manager) RestoreExternalSnapshot(
 	snapshotData, err := sm.snapshotMeta.ReadAndValidateExternalSnapshotDataWithChunkManager(
 		ctx,
 		resolved.ForeignCM,
+		resolved.ForeignStorageConfig,
 		snapshotS3Location,
 		true,
-		resolved.ForeignStorageConfig,
 	)
 	if err != nil {
 		return 0, merr.Wrap(err, "failed to read external snapshot data")
@@ -899,6 +919,7 @@ func (sm *Manager) RestoreExternalSnapshot(
 		true,
 		snapshotS3Location,
 		externalSpec,
+		resolved.ForeignStorageConfig,
 		startBroadcaster,
 		rollback,
 		validateResources,
@@ -917,10 +938,14 @@ func (sm *Manager) finishRestoreSnapshot(
 	external bool,
 	snapshotS3Location string,
 	externalSpec string,
+	foreignConfig *indexpb.StorageConfig,
 	startBroadcaster StartBroadcasterFunc,
 	rollback RollbackFunc,
 	validateResources ValidateResourcesFunc,
 ) (jobID int64, err error) {
+	if sm.CollectionRestorer != nil {
+		return sm.broadcastRestoreCollection(ctx, snapshotData, snapshotName, sourceCollectionID, targetCollectionName, targetDbName, pinID, external, snapshotS3Location, externalSpec)
+	}
 	snapshotFingerprint := ""
 	if external {
 		snapshotFingerprint, err = snapshotstorage.SnapshotFingerprint(snapshotData)
@@ -1047,18 +1072,17 @@ func (sm *Manager) validateRestoreTargetAbsent(
 	targetDbName string,
 	targetCollectionName string,
 ) error {
-	_, err := sm.Broker.DescribeCollectionByName(ctx, targetDbName, targetCollectionName)
-	if err == nil {
+	if _, err := metacache.GetDatabaseOrNotFound(sm.meta.MetaStore, targetDbName); err != nil {
+		return merr.Wrap(err, "failed to validate restore target collection")
+	}
+	if sm.meta.GetCollectionByName(targetDbName, targetCollectionName) != nil {
 		return merr.WrapErrParameterInvalidMsg(
 			"target collection %s already exists in database %s",
 			targetCollectionName,
 			targetDbName,
 		)
 	}
-	if errors.Is(err, merr.ErrCollectionNotFound) {
-		return nil
-	}
-	return merr.Wrap(err, "failed to validate restore target collection")
+	return nil
 }
 
 func (sm *Manager) ExportSnapshot(
@@ -1152,12 +1176,13 @@ func (sm *Manager) RestoreCollection(
 		return 0, err
 	}
 
-	// Get the new collection ID by querying with collection name
-	resp, err := sm.Broker.DescribeCollectionByName(ctx, targetDbName, targetCollectionName)
-	if err := merr.CheckRPCCall(resp, err); err != nil {
-		return 0, err
+	// Get the new collection ID by its name. CreateCollection returns once
+	// RootCoord has applied it, so the view already holds the collection.
+	coll := sm.meta.GetCollectionByName(targetDbName, targetCollectionName)
+	if coll == nil {
+		return 0, merr.WrapErrCollectionNotFoundWithDB(targetDbName, targetCollectionName)
 	}
-	collectionID := resp.GetCollectionID()
+	collectionID := coll.ID
 
 	// Create user partitions
 	if err := sm.restoreUserPartitions(ctx, snapshotData, targetCollectionName, targetDbName); err != nil {
@@ -1173,6 +1198,57 @@ func (sm *Manager) RestoreCollection(
 //
 // Note: Each broadcaster can only be used once due to resource key lock consumption,
 // so we need to create a new broadcaster for each index.
+func (sm *Manager) prepareRestoredIndex(
+	ctx context.Context,
+	schema *schemapb.CollectionSchema,
+	collectionID int64,
+	indexInfo *indexpb.IndexInfo,
+) (*model.Index, error) {
+	indexID, err := sm.Allocator.AllocID(ctx)
+	if err != nil {
+		return nil, merr.Wrap(err, "failed to allocate index ID")
+	}
+
+	idx := &model.Index{
+		CollectionID:    collectionID,
+		FieldID:         indexInfo.GetFieldID(),
+		IndexID:         indexID,
+		IndexName:       indexInfo.GetIndexName(),
+		TypeParams:      index.DeleteParams(indexInfo.GetTypeParams(), []string{common.MmapEnabledKey, common.WarmupKey}),
+		IndexParams:     indexInfo.GetIndexParams(),
+		CreateTime:      uint64(time.Now().UnixNano()),
+		IsAutoIndex:     indexInfo.GetIsAutoIndex(),
+		UserIndexParams: indexInfo.GetUserIndexParams(),
+	}
+
+	restoredField := typeutil.GetField(schema, idx.FieldID)
+	if indexType := meta.GetIndexType(idx.IndexParams); indexType != "" {
+		if _, err := indexparamcheck.GetIndexCheckerMgrInstance().GetChecker(indexType); err != nil {
+			return nil, merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
+		}
+	}
+	if err := indexparamcheck.ValidateIndexParams(idx, restoredField != nil && typeutil.IsVectorType(restoredField.GetDataType())); err != nil {
+		return nil, merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
+	}
+	if err := index.CheckOrdinaryArraySortIndex(restoredField, meta.GetIndexType(idx.IndexParams), sm.IndexEngineVersionManager); err != nil {
+		return nil, merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
+	}
+	if err := sm.CheckJSONPathIndexVersion(idx); err != nil {
+		return nil, merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
+	}
+	resolvedScalarVersion := int32(0)
+	if sm.IndexEngineVersionManager != nil {
+		resolvedScalarVersion = sm.IndexEngineVersionManager.ResolveScalarIndexVersion()
+	}
+	if err := index.CheckFMIndexEngineVersion(idx.IndexParams, resolvedScalarVersion); err != nil {
+		return nil, merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
+	}
+	if err := index.CheckArrayIndexSupport(restoredField, resolvedScalarVersion); err != nil {
+		return nil, merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
+	}
+	return idx, nil
+}
+
 func (sm *Manager) RestoreIndexes(
 	ctx context.Context,
 	snapshotData *snapshotstorage.SnapshotData,
@@ -1181,56 +1257,20 @@ func (sm *Manager) RestoreIndexes(
 	snapshotName string,
 ) error {
 	// Get collection info for dbId
-	coll, err := sm.Broker.DescribeCollectionInternal(ctx, collectionID)
+	coll, err := sm.meta.GetCollectionOrNotFound(collectionID)
 	if err != nil {
-		return merr.Wrapf(err, "failed to describe collection %d", collectionID)
+		return merr.Wrapf(err, "failed to get collection %d", collectionID)
+	}
+
+	// Apply the same index policy (multi-scalar gate, per-field cap, dedup) as CreateIndex.
+	if err := index.ValidateRestoredIndexes(coll.Schema, snapshotData.Indexes); err != nil {
+		return err
 	}
 
 	for _, indexInfo := range snapshotData.Indexes {
-		// Allocate new index ID
-		indexID, err := sm.Allocator.AllocID(ctx)
+		idx, err := sm.prepareRestoredIndex(ctx, coll.Schema, collectionID, indexInfo)
 		if err != nil {
-			return merr.Wrap(err, "failed to allocate index ID")
-		}
-
-		// Build index model from snapshot data
-		// Note: TypeParams may contain mmap_enabled which should be filtered out
-		idx := &model.Index{
-			CollectionID:    collectionID,
-			FieldID:         indexInfo.GetFieldID(),
-			IndexID:         indexID,
-			IndexName:       indexInfo.GetIndexName(),
-			TypeParams:      index.DeleteParams(indexInfo.GetTypeParams(), []string{common.MmapEnabledKey}),
-			IndexParams:     indexInfo.GetIndexParams(),
-			CreateTime:      uint64(time.Now().UnixNano()),
-			IsAutoIndex:     indexInfo.GetIsAutoIndex(),
-			UserIndexParams: indexInfo.GetUserIndexParams(),
-		}
-
-		// Validate the index params (basic validation without JSON path parsing)
-		if err := indexparamcheck.ValidateIndexParams(idx); err != nil {
-			return merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
-		}
-
-		if err := index.CheckOrdinaryArraySortIndex(typeutil.GetField(coll.GetSchema(), idx.FieldID), meta.GetIndexType(idx.IndexParams), sm.IndexEngineVersionManager); err != nil {
-			return merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
-		}
-
-		// Check scalar index engine version for JSON path indexes with new types
-		if err := sm.CheckJSONPathIndexVersion(idx); err != nil {
-			return merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
-		}
-
-		// Check scalar index engine version for FMINDEX — restore broadcasts the
-		// same CreateIndex DDL directly, so it must apply the same gate
-		// Server.CreateIndex does (checkFMIndexEngineVersion), otherwise a
-		// snapshot could create an FMINDEX an old QueryNode cannot load.
-		resolvedScalarVersion := int32(0)
-		if sm.IndexEngineVersionManager != nil {
-			resolvedScalarVersion = sm.IndexEngineVersionManager.ResolveScalarIndexVersion()
-		}
-		if err := index.CheckFMIndexEngineVersion(idx.IndexParams, resolvedScalarVersion); err != nil {
-			return merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
+			return err
 		}
 
 		// Create a new broadcaster for each index
@@ -1243,10 +1283,10 @@ func (sm *Manager) RestoreIndexes(
 		// Broadcast CreateIndex message directly to DDL WAL
 		_, err = b.Broadcast(ctx, message.NewCreateIndexMessageBuilderV2().
 			WithHeader(&message.CreateIndexMessageHeader{
-				DbId:         coll.GetDbId(),
+				DbId:         coll.DatabaseID,
 				CollectionId: collectionID,
 				FieldId:      indexInfo.GetFieldID(),
-				IndexId:      indexID,
+				IndexId:      idx.IndexID,
 				IndexName:    indexInfo.GetIndexName(),
 			}).
 			WithBody(&message.CreateIndexMessageBody{
@@ -1263,7 +1303,7 @@ func (sm *Manager) RestoreIndexes(
 		mlog.Info(ctx, "index restored via DDL WAL broadcast",
 			mlog.String("indexName", indexInfo.GetIndexName()),
 			mlog.Int64("fieldID", indexInfo.GetFieldID()),
-			mlog.Int64("indexID", indexID))
+			mlog.Int64("indexID", idx.IndexID))
 	}
 	return nil
 }
@@ -1312,6 +1352,7 @@ func (sm *Manager) restoreData(
 	external bool,
 	externalSpec string,
 	expectedSnapshotFingerprint string,
+	publication ...*restorePublication,
 ) (int64, error) {
 	mlog.Info(ctx, "restore data started",
 		mlog.String("snapshot", snapshotName),
@@ -1358,9 +1399,9 @@ func (sm *Manager) restoreData(
 		snapshotData, err = sm.snapshotMeta.ReadAndValidateExternalSnapshotDataWithChunkManager(
 			ctx,
 			resolved.ForeignCM,
+			resolved.ForeignStorageConfig,
 			snapshotS3Location,
 			true,
-			resolved.ForeignStorageConfig,
 		)
 	} else {
 		snapshotData, err = sm.ReadSnapshotData(ctx, sourceCollectionID, snapshotName)
@@ -1374,15 +1415,31 @@ func (sm *Manager) restoreData(
 	}
 	actualSnapshotFingerprint := ""
 	if external {
-		actualSnapshotFingerprint, err = snapshotstorage.SnapshotFingerprint(snapshotData)
-		if err != nil {
-			return handleExternalError("failed to fingerprint external snapshot", err)
+		if expectedSnapshotFingerprint != "" {
+			matched, verifyErr := snapshotstorage.VerifySnapshotFingerprint(snapshotData, expectedSnapshotFingerprint)
+			if verifyErr != nil {
+				return handleExternalError("failed to fingerprint external snapshot", verifyErr)
+			}
+			if !matched {
+				fingerprintErr := merr.WrapErrDataIntegrityMsg(
+					"external snapshot changed after preflight validation",
+				)
+				return handleExternalError("snapshot fingerprint mismatch", fingerprintErr)
+			}
+			if snapshotstorage.IsLegacySnapshotFingerprint(expectedSnapshotFingerprint) {
+				snapshotData = snapshotstorage.StripSegmentStats(snapshotData)
+			}
+			// Keep the verified fingerprint verbatim (including legacy v1) so
+			// subsequent loadCopySnapshot reloads of the unmodified object verify
+			// and strip Stats under the same rule instead of hashing Stats != nil
+			// against a stripped-Stats v2 digest.
+			actualSnapshotFingerprint = expectedSnapshotFingerprint
 		}
-		if expectedSnapshotFingerprint != "" && actualSnapshotFingerprint != expectedSnapshotFingerprint {
-			fingerprintErr := merr.WrapErrDataIntegrityMsg(
-				"external snapshot changed after preflight validation",
-			)
-			return handleExternalError("snapshot fingerprint mismatch", fingerprintErr)
+		if actualSnapshotFingerprint == "" {
+			actualSnapshotFingerprint, err = snapshotstorage.SnapshotFingerprint(snapshotData)
+			if err != nil {
+				return handleExternalError("failed to fingerprint external snapshot", err)
+			}
 		}
 	}
 
@@ -1421,6 +1478,7 @@ func (sm *Manager) restoreData(
 		snapshotS3Location,
 		externalSpec,
 		actualSnapshotFingerprint,
+		publication...,
 	); err != nil {
 		mlog.Error(context.TODO(), "failed to create restore job", mlog.Err(err))
 		if external {
@@ -1532,21 +1590,15 @@ func (sm *Manager) buildPartitionMapping(
 	collectionID int64,
 ) (map[int64]int64, error) {
 	// Get current partitions
-	currentPartitions, err := sm.Broker.ShowPartitions(ctx, collectionID)
+	coll, err := sm.meta.GetCollectionOrNotFound(collectionID)
 	if err != nil {
 		return nil, err
-	}
-
-	// Build partition name to ID mapping for target collection
-	currrentPartitionMap := make(map[string]int64)
-	for i, name := range currentPartitions.GetPartitionNames() {
-		currrentPartitionMap[name] = currentPartitions.GetPartitionIDs()[i]
 	}
 
 	// Build snapshot partition ID to target partition ID mapping with same name
 	partitionMapping := make(map[int64]int64)
 	for partitionName, partitionID := range snapshotData.Collection.GetPartitions() {
-		targetPartID, ok := currrentPartitionMap[partitionName]
+		targetPartID, ok := coll.LivePartitionID(partitionName)
 		if !ok {
 			return nil, merr.WrapErrDataIntegrityMsg(
 				"partition %s from snapshot not found in target collection", partitionName)
@@ -1616,16 +1668,22 @@ func (sm *Manager) createRestoreJob(
 	snapshotS3Location string,
 	externalSpec string,
 	snapshotFingerprint string,
+	publication ...*restorePublication,
 ) error {
+	var starts map[string]uint64
+	createsCollection := false
+	if len(publication) > 0 {
+		starts = publication[0].starts
+		createsCollection = publication[0].createsCollection
+	}
 	// Validate which segments exist in local meta for same-cluster restore.
 	// External restore reads source metadata from object storage; source
 	// segments do not exist in the target cluster's DataCoord meta.
 	validSegments := make([]*datapb.SegmentDescription, 0, len(snapshotData.Segments))
 	for _, segDesc := range snapshotData.Segments {
 		sourceSegmentID := segDesc.GetSegmentId()
-		if !external {
-			segInfo := sm.meta.GetSegment(ctx, sourceSegmentID)
-			if segInfo == nil {
+		if !external && !createsCollection {
+			if sm.meta.GetSegment(ctx, sourceSegmentID) == nil {
 				mlog.Warn(ctx, "source segment not found in meta, skipping",
 					mlog.Int64("sourceSegmentID", sourceSegmentID))
 				continue
@@ -1634,12 +1692,15 @@ func (sm *Manager) createRestoreJob(
 		validSegments = append(validSegments, segDesc)
 	}
 
-	// Allocate target segment IDs
-	// AllocN returns (start, end, error), where end = start + count
-	targetSegmentIDStart, _, err := sm.Allocator.AllocN(int64(len(validSegments)))
-	if err != nil {
-		mlog.Error(context.TODO(), "failed to allocate segment IDs", mlog.Err(err))
-		return err
+	// The callback allocates IDs once and persists them in the Job before any
+	// native target segment is registered. Retries find that Job by WAL JobID.
+	var targetSegmentIDStart int64
+	if len(validSegments) > 0 {
+		var err error
+		targetSegmentIDStart, _, err = sm.Allocator.AllocN(int64(len(validSegments)))
+		if err != nil {
+			return err
+		}
 	}
 
 	// Create ID mappings and pre-register target segments
@@ -1682,38 +1743,18 @@ func (sm *Manager) createRestoreJob(
 			return err
 		}
 
-		// Prepare positions with correct channel names
-		startPos := segDesc.GetStartPosition()
-		dmlPos := segDesc.GetDmlPosition()
-		if startPos != nil {
-			startPos.ChannelName = targetChannelName
+		if !createsCollection {
+			resolvedStats := copysegment.ResolveRestoreSegmentStats(segDesc)
+			targetSegments[targetSegmentID] = copysegment.RestoredSegmentInfo(
+				segDesc,
+				targetCollection,
+				targetPartitionID,
+				targetSegmentID,
+				targetChannelName,
+				starts[targetChannelName],
+				resolvedStats,
+			)
 		}
-		if dmlPos != nil {
-			dmlPos.ChannelName = targetChannelName
-		}
-
-		// Pre-register target segment in meta. NewSegmentInfo eagerly
-		// populates Stats so concurrent RLock readers don't race on a
-		// lazy init.
-		newSegment := meta.NewSegmentInfo(&datapb.SegmentInfo{
-			ID:                  targetSegmentID,
-			CollectionID:        targetCollection,
-			PartitionID:         targetPartitionID,
-			InsertChannel:       targetChannelName,
-			NumOfRows:           segDesc.GetNumOfRows(),
-			State:               commonpb.SegmentState_Importing,
-			MaxRowNum:           Params.DataCoordCfg.SegmentMaxSize.GetAsInt64(),
-			Level:               segDesc.GetSegmentLevel(),
-			CreatedByCompaction: false,
-			LastExpireTime:      math.MaxUint64,
-			StartPosition:       startPos,
-			DmlPosition:         dmlPos,
-			StorageVersion:      segDesc.GetStorageVersion(),
-			IsSorted:            segDesc.GetIsSorted(),
-			CommitTimestamp:     segDesc.GetCommitTimestamp(),
-			IsImporting:         true,
-		})
-		targetSegments[targetSegmentID] = newSegment
 	}
 
 	// Pre-register all target segments in meta to ensure they exist when copy tasks run
@@ -1752,15 +1793,18 @@ func (sm *Manager) createRestoreJob(
 				{Key: "copy_index", Value: "true"},
 				{Key: "source_type", Value: "snapshot"},
 			},
-			TotalSegments:       int64(len(idMappings)),
-			TotalRows:           totalRows,
-			SnapshotName:        snapshotData.SnapshotInfo.GetName(),
-			SourceCollectionId:  snapshotData.SnapshotInfo.GetCollectionId(),
-			PinId:               pinID,
-			External:            external,
-			SnapshotS3Location:  snapshotS3Location,
-			ExternalSpec:        externalSpec,
-			SnapshotFingerprint: snapshotFingerprint,
+			TotalSegments:                int64(len(idMappings)),
+			TotalRows:                    totalRows,
+			SnapshotName:                 snapshotData.SnapshotInfo.GetName(),
+			SourceCollectionId:           snapshotData.SnapshotInfo.GetCollectionId(),
+			PinId:                        pinID,
+			External:                     external,
+			SnapshotS3Location:           snapshotS3Location,
+			ExternalSpec:                 externalSpec,
+			SnapshotFingerprint:          snapshotFingerprint,
+			TransformStartAfterTimeticks: starts,
+			CreatesCollection:            createsCollection,
+			ChannelMapping:               channelMapping,
 		},
 		Tr:            timerecord.NewTimeRecorder("copy segment job"),
 		SnapshotCache: &copysegment.CopySegmentSnapshotCache{},
@@ -1897,7 +1941,7 @@ func (sm *Manager) HasActivePins(ctx context.Context, collectionID int64, name s
 // Used by ListSnapshots and ListRestoreJobs for database-level filtering.
 func (sm *Manager) getDBCollectionIDs(dbID int64) map[int64]struct{} {
 	result := make(map[int64]struct{})
-	for _, coll := range sm.meta.GetCollections() {
+	for _, coll := range sm.meta.GetAllCollections() {
 		if coll.DatabaseID == dbID {
 			result[coll.ID] = struct{}{}
 		}
@@ -1908,15 +1952,28 @@ func (sm *Manager) getDBCollectionIDs(dbID int64) map[int64]struct{} {
 // buildRestoreInfo constructs a RestoreSnapshotInfo from a CopySegmentJob.
 // This centralizes the conversion logic to eliminate code duplication.
 func (sm *Manager) buildRestoreInfo(job copysegment.CopySegmentJob) *datapb.RestoreSnapshotInfo {
+	state := sm.convertJobState(job.GetState())
+	timeCost := sm.calculateTimeCost(job)
+	reason := job.GetReason()
+	// Hide terminal restore state from external callers until the source
+	// snapshot pin is released (or expires), so an immediate DropSnapshot
+	// after observing Completed/Failed never hits ErrSnapshotPinned.
+	if (state == datapb.RestoreSnapshotState_RestoreSnapshotCompleted ||
+		state == datapb.RestoreSnapshotState_RestoreSnapshotFailed) &&
+		job.GetPinId() > 0 && sm.snapshotMeta != nil && sm.snapshotMeta.IsPinActive(job.GetPinId()) {
+		state = datapb.RestoreSnapshotState_RestoreSnapshotExecuting
+		timeCost = 0
+		reason = ""
+	}
 	return &datapb.RestoreSnapshotInfo{
 		JobId:        job.GetJobId(),
 		SnapshotName: job.GetSnapshotName(),
 		CollectionId: job.GetCollectionId(),
 		DbId:         job.GetDbId(),
-		State:        sm.convertJobState(job.GetState()),
+		State:        state,
 		Progress:     sm.calculateProgress(job),
-		Reason:       job.GetReason(),
-		TimeCost:     sm.calculateTimeCost(job),
+		Reason:       reason,
+		TimeCost:     timeCost,
 		StartTime:    job.GetStartTs() / 1e6, // Convert nanoseconds to milliseconds
 	}
 }

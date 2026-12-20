@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -62,9 +63,8 @@ type BumpSchemaVersionCompactionTaskSuite struct {
 func (s *BumpSchemaVersionCompactionTaskSuite) SetupTest() {
 	ctx := context.Background()
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(""))
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	broker := broker.NewMockBroker(s.T())
-	broker.EXPECT().ShowCollectionIDs(mock.Anything).Return(nil, nil)
 	dm := &compactionTaskTestMetas{}
 	mt, err := meta.NewMeta(ctx, catalog, cm, metacache.NewMetaStore(catalog), broker, loadCompactionTaskTestMetas(catalog, cm, dm))
 	s.NoError(err)
@@ -296,7 +296,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestCreateTaskOnWorker() {
 	s.Run("CreateTaskOnWorker fail, segment not found", func() {
 		task := s.generateBasicTask()
 		cluster := session.NewMockCluster(s.T())
-		task.CreateTaskOnWorker(1, cluster)
+		task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())
 		s.Equal(datapb.CompactionTaskState_failed, task.GetTaskProto().GetState())
 	})
 
@@ -326,8 +326,8 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestCreateTaskOnWorker() {
 
 		task := s.generateBasicTask()
 		cluster := session.NewMockCluster(s.T())
-		cluster.EXPECT().CreateCompaction(mock.Anything, mock.Anything, mock.Anything).Return(merr.WrapErrNodeNotFound(1))
-		task.CreateTaskOnWorker(1, cluster)
+		cluster.EXPECT().CreateCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(merr.WrapErrNodeNotFound(1))
+		task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())
 		// Should remain in pipelining state when CreateCompaction fails
 		s.Equal(datapb.CompactionTaskState_pipelining, task.GetTaskProto().GetState())
 		// NodeID should be set to NullNodeID (-1) when CreateCompaction fails
@@ -360,8 +360,8 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestCreateTaskOnWorker() {
 
 		task := s.generateBasicTask()
 		cluster := session.NewMockCluster(s.T())
-		cluster.EXPECT().CreateCompaction(mock.Anything, mock.Anything, mock.Anything).Return(nil)
-		task.CreateTaskOnWorker(1, cluster)
+		cluster.EXPECT().CreateCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+		task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())
 		s.Equal(datapb.CompactionTaskState_executing, task.GetTaskProto().GetState())
 		s.Equal(int64(1), task.GetTaskProto().GetNodeID())
 	})
@@ -528,6 +528,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestQueryTaskOnWorker() {
 	})
 
 	s.Run("QueryTaskOnWorker, completed replacement success path", func() {
+		setSegmentChangeTestParam(s.T(), &Params.DataCoordCfg.SegmentChangeEnabled, "false")
 		segmentID := int64(101)
 		newSegmentID := int64(1000)
 		err := s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{
@@ -915,8 +916,8 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestCleanError() {
 	// Make the compactionTaskMeta catalog fail on SaveCompactionTask so that doClean returns an error.
 	// compactionTaskMeta.catalog is the catalog used by SaveCompactionTask,
 	// separate from meta.catalog which is used by segment operations.
-	mockCatalog := mocks.NewDataCoordCatalog(s.T())
-	mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(errors.New("catalog write error"))
+	mockCatalog := mocks.NewGenericCatalog(s.T())
+	mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(errors.New("catalog write error"))
 	s.dm.compactionTaskMeta.catalog = mockCatalog
 
 	task := s.generateBasicTask()

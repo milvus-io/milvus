@@ -29,6 +29,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/proto"
 
@@ -36,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
+	"github.com/milvus-io/milvus/internal/datanode/testutil"
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache"
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache/pkoracle"
 	"github.com/milvus-io/milvus/internal/mocks/flushcommon/mock_util"
@@ -160,7 +162,7 @@ func (s *MixCompactionTaskStorageV1Suite) prepareMissingBM25OutputSegments(isSor
 	s.task.plan.SegmentBinlogs = make([]*datapb.CompactionSegmentBinlogs, 0, len(segments))
 	for _, segID := range segments {
 		s.initSegBufferWithBM25(segID)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 		removeFieldBinlogForTest(kvs, fBinlogs, 102)
 
@@ -224,7 +226,7 @@ func TestMixCompactionPrefillsMissingBM25InputBeforeOutput(t *testing.T) {
 	s.task.plan.SegmentBinlogs = make([]*datapb.CompactionSegmentBinlogs, 0, len(segments))
 	for _, segID := range segments {
 		s.initSegBufferWithBM25(segID)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 		removeFieldBinlogForTest(kvs, fBinlogs, 101)
 		removeFieldBinlogForTest(kvs, fBinlogs, 102)
@@ -257,7 +259,7 @@ func TestMixCompactionMaterializesMissingFieldWithDeleteFilter(t *testing.T) {
 	segmentID := int64(4)
 	alloc := allocator.NewLocalAllocator(888888, math.MaxInt64)
 	s.initMultiRowsSegBuffer(segmentID, 2, 1)
-	kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+	kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 	s.Require().NoError(err)
 	removeFieldBinlogForTest(kvs, fBinlogs, StringField)
 
@@ -343,7 +345,7 @@ func TestMixCompactionPropagatesRecordBuilderAppendError(t *testing.T) {
 			alloc := allocator.NewLocalAllocator(888888, math.MaxInt64)
 			sourceSchema := proto.Clone(s.meta.GetSchema()).(*schemapb.CollectionSchema)
 			typeutil.GetField(sourceSchema, textFieldForAppendErrorTest).DataType = schemapb.DataType_Int64
-			segWriter, err := NewSegmentWriter(sourceSchema, 65535, compactionBatchSize, segmentID, PartitionID, CollectionID, []int64{})
+			segWriter, err := testutil.NewSegmentWriter(sourceSchema, 65535, compactionBatchSize, segmentID, PartitionID, CollectionID, []int64{})
 			s.Require().NoError(err)
 			for i := int64(0); i < 2; i++ {
 				row := getRow(segmentID+i, 0)
@@ -355,10 +357,9 @@ func TestMixCompactionPropagatesRecordBuilderAppendError(t *testing.T) {
 				})
 				s.Require().NoError(err)
 			}
-			segWriter.FlushAndIsFull()
 			s.segWriter = segWriter
 
-			kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+			kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 			s.Require().NoError(err)
 
 			deleteTs := tsoutil.ComposeTSByTime(getMilvusBirthday().Add(10 * time.Second))
@@ -424,7 +425,7 @@ func TestMixCompactionMergeSortPrefillsMissingBM25InputBeforeOutput(t *testing.T
 	s.task.plan.SegmentBinlogs = make([]*datapb.CompactionSegmentBinlogs, 0, len(segments))
 	for _, segID := range segments {
 		s.initSegBufferWithBM25(segID)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 		removeFieldBinlogForTest(kvs, fBinlogs, 101)
 		removeFieldBinlogForTest(kvs, fBinlogs, 102)
@@ -453,7 +454,7 @@ type MixCompactionTaskStorageV1Suite struct {
 	mockBinlogIO *mock_util.MockBinlogIO
 
 	meta      *etcdpb.CollectionMeta
-	segWriter *SegmentWriter
+	segWriter *testutil.SegmentWriter
 
 	task *mixCompactionTask
 }
@@ -559,7 +560,7 @@ func (s *MixCompactionTaskStorageV1Suite) prepareCompactDupPKSegments() {
 	s.task.plan.SegmentBinlogs = make([]*datapb.CompactionSegmentBinlogs, 0)
 	for _, segID := range segments {
 		s.initSegBuffer(1, segID)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 		s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.MatchedBy(func(keys []string) bool {
 			left, right := lo.Difference(keys, lo.Keys(kvs))
@@ -601,7 +602,7 @@ func (s *MixCompactionTaskStorageV1Suite) prepareCompactTwoToOneSegments() {
 	s.task.plan.SegmentBinlogs = make([]*datapb.CompactionSegmentBinlogs, 0)
 	for _, segID := range segments {
 		s.initSegBuffer(1, segID)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 		s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.MatchedBy(func(keys []string) bool {
 			left, right := lo.Difference(keys, lo.Keys(kvs))
@@ -654,7 +655,7 @@ func (s *MixCompactionTaskStorageV1Suite) prepareCompactTwoToOneWithBM25Segments
 	s.task.plan.SegmentBinlogs = make([]*datapb.CompactionSegmentBinlogs, 0)
 	for _, segID := range segments {
 		s.initSegBufferWithBM25(segID)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 		s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.MatchedBy(func(keys []string) bool {
 			left, right := lo.Difference(keys, lo.Keys(kvs))
@@ -708,7 +709,7 @@ func (s *MixCompactionTaskStorageV1Suite) prepareCompactSortedSegment() {
 	deleteTs := tsoutil.ComposeTSByTime(getMilvusBirthday().Add(10 * time.Second))
 	for _, segID := range segments {
 		s.initMultiRowsSegBuffer(segID, 100, 3)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 		s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.MatchedBy(func(keys []string) bool {
 			left, right := lo.Difference(keys, lo.Keys(kvs))
@@ -775,7 +776,7 @@ func (s *MixCompactionTaskStorageV1Suite) prepareCompactSortedSegmentLackBinlog(
 
 	for _, segID := range segments {
 		s.initMultiRowsSegBuffer(segID, 100, 3)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 
 		for fid, binlog := range fBinlogs {
@@ -846,7 +847,7 @@ func (s *MixCompactionTaskStorageV1Suite) prepareSplitMergeEntityExpired() {
 	s.task.plan.CollectionTtl = int64(collTTL)
 	alloc := allocator.NewLocalAllocator(888888, math.MaxInt64)
 
-	kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+	kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 	s.Require().NoError(err)
 	s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.MatchedBy(func(paths []string) bool {
 		left, right := lo.Difference(paths, lo.Keys(kvs))
@@ -908,7 +909,7 @@ func (s *MixCompactionTaskStorageV1Suite) TestMergeNoExpirationLackBinlog() {
 	}
 	assert.NotEmpty(s.T(), addedFieldSet)
 
-	kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+	kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 	for fid, binlog := range fBinlogs {
 		if addedFieldSet.Contain(fid) {
 			for _, k := range binlog.GetBinlogs() {
@@ -923,7 +924,7 @@ func (s *MixCompactionTaskStorageV1Suite) TestMergeNoExpirationLackBinlog() {
 		s.Run(test.description, func() {
 			if len(test.deletions) > 0 {
 				blob, err := getInt64DeltaBlobs(
-					s.segWriter.segmentID,
+					s.segWriter.SegmentID,
 					lo.Keys(test.deletions),
 					lo.Values(test.deletions),
 				)
@@ -986,14 +987,14 @@ func (s *MixCompactionTaskStorageV1Suite) TestMergeNoExpiration() {
 	}
 
 	alloc := allocator.NewLocalAllocator(888888, math.MaxInt64)
-	kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+	kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 	s.Require().NoError(err)
 
 	for _, test := range tests {
 		s.Run(test.description, func() {
 			if len(test.deletions) > 0 {
 				blob, err := getInt64DeltaBlobs(
-					s.segWriter.segmentID,
+					s.segWriter.SegmentID,
 					lo.Keys(test.deletions),
 					lo.Values(test.deletions),
 				)
@@ -1273,7 +1274,7 @@ func getRow(magic int64, ts int64) map[int64]interface{} {
 }
 
 func (s *MixCompactionTaskStorageV1Suite) initMultiRowsSegBuffer(magic, numRows, step int64) {
-	segWriter, err := NewSegmentWriter(s.meta.GetSchema(), 65535, compactionBatchSize, magic, PartitionID, CollectionID, []int64{})
+	segWriter, err := testutil.NewSegmentWriter(s.meta.GetSchema(), 65535, compactionBatchSize, magic, PartitionID, CollectionID, []int64{})
 	s.Require().NoError(err)
 
 	for i := int64(0); i < numRows; i++ {
@@ -1286,12 +1287,11 @@ func (s *MixCompactionTaskStorageV1Suite) initMultiRowsSegBuffer(magic, numRows,
 		s.Require().NoError(err)
 	}
 
-	segWriter.FlushAndIsFull()
 	s.segWriter = segWriter
 }
 
 func (s *MixCompactionTaskStorageV1Suite) initSegBufferWithBM25(magic int64) {
-	segWriter, err := NewSegmentWriter(s.meta.GetSchema(), 100, compactionBatchSize, magic, PartitionID, CollectionID, []int64{102})
+	segWriter, err := testutil.NewSegmentWriter(s.meta.GetSchema(), 100, compactionBatchSize, magic, PartitionID, CollectionID, []int64{102})
 	s.Require().NoError(err)
 
 	v := storage.Value{
@@ -1301,12 +1301,11 @@ func (s *MixCompactionTaskStorageV1Suite) initSegBufferWithBM25(magic int64) {
 	}
 	err = segWriter.Write(&v)
 	s.Require().NoError(err)
-	segWriter.FlushAndIsFull()
 	s.segWriter = segWriter
 }
 
 func (s *MixCompactionTaskStorageV1Suite) initSegBuffer(size int, seed int64) {
-	segWriter, err := NewSegmentWriter(s.meta.GetSchema(), 100, compactionBatchSize, seed, PartitionID, CollectionID, []int64{})
+	segWriter, err := testutil.NewSegmentWriter(s.meta.GetSchema(), 100, compactionBatchSize, seed, PartitionID, CollectionID, []int64{})
 	s.Require().NoError(err)
 
 	for i := 0; i < size; i++ {
@@ -1318,7 +1317,6 @@ func (s *MixCompactionTaskStorageV1Suite) initSegBuffer(size int, seed int64) {
 		err = segWriter.Write(&v)
 		s.Require().NoError(err)
 	}
-	segWriter.FlushAndIsFull()
 	s.segWriter = segWriter
 }
 
@@ -1614,159 +1612,105 @@ func genTestCollectionMeta() *etcdpb.CollectionMeta {
 	}
 }
 
-func BenchmarkMixCompactor(b *testing.B) {
-	// Setup
-	s := new(MixCompactionTaskStorageV1Suite)
-
-	s.SetT(&testing.T{})
-	s.SetupSuite()
-	s.SetupTest()
-
-	b.ResetTimer()
-
-	for i := 0; i < b.N; i++ {
-		b.StopTimer()
-		seq := int64(i * 100000)
-		segments := []int64{seq, seq + 1, seq + 2}
-		alloc := allocator.NewLocalAllocator(seq+3, math.MaxInt64)
-		s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).Return(nil)
-		s.task.plan.SegmentBinlogs = make([]*datapb.CompactionSegmentBinlogs, 0)
-		for _, segID := range segments {
-			s.initSegBuffer(100000, segID)
-			kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
-			s.Require().NoError(err)
-			s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.MatchedBy(func(keys []string) bool {
-				left, right := lo.Difference(keys, lo.Keys(kvs))
-				return len(left) == 0 && len(right) == 0
-			})).Return(lo.Values(kvs), nil).Once()
-
-			s.task.plan.SegmentBinlogs = append(s.task.plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
-				CollectionID: 1,
-				SegmentID:    segID,
-				FieldBinlogs: lo.Values(fBinlogs),
-			})
-		}
-
-		b.StartTimer()
-
-		result, err := s.task.Compact()
-		s.NoError(err)
-		s.NotNil(result)
-		s.Equal(s.task.plan.GetPlanID(), result.GetPlanID())
-		s.Equal(1, len(result.GetSegments()))
-		segment := result.GetSegments()[0]
-		s.EqualValues(19531, segment.GetSegmentID())
-		s.EqualValues(3, segment.GetNumOfRows())
-		s.NotEmpty(segment.InsertLogs)
-		s.NotEmpty(segment.Field2StatslogPaths)
-		s.Empty(segment.Deltalogs)
+func TestMixCompactionDeferredBloomFilterSelection(t *testing.T) {
+	paramtable.Get().Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
+	const key = "dataNode.compaction.enableDeferredBloomFilter"
+	defer paramtable.Get().Reset(key)
+	for _, tc := range []struct {
+		name      string
+		enabled   string
+		inputSize int64
+		outputs   int64
+		want      bool
+	}{
+		{name: "default multi output", inputSize: 1001, outputs: 2, want: true},
+		{name: "disabled multi output", enabled: "false", inputSize: 1001, outputs: 2},
+		{name: "enabled unknown output", enabled: "true", want: true},
+		{name: "below segment boundary", enabled: "true", inputSize: 999, outputs: 1, want: true},
+		{name: "at segment boundary", enabled: "true", inputSize: 1000, outputs: 1, want: true},
+		{name: "above segment boundary", enabled: "true", inputSize: 1001, outputs: 2, want: true},
+		{name: "at second boundary", enabled: "true", inputSize: 2000, outputs: 2, want: true},
+		{name: "above second boundary", enabled: "true", inputSize: 2001, outputs: 3, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.enabled == "" {
+				paramtable.Get().Reset(key)
+			} else {
+				assert.NoError(t, paramtable.Get().Save(key, tc.enabled))
+			}
+			params := compaction.GenParams()
+			assert.NoError(t, paramtable.Get().Save(key, fmt.Sprint(!params.EnableDeferredBloomFilter)))
+			config := storage.DefaultPkStatsConfig(1000)
+			var configReads, optionCalls int
+			configPatch := mockey.Mock(storage.DefaultPkStatsConfig).To(func(rows int64) storage.PkStatsConfig {
+				configReads++
+				assert.EqualValues(t, 1000, rows)
+				return config
+			}).Build()
+			defer configPatch.UnPatch()
+			var got storage.PkStatsConfig
+			patch := mockey.Mock(storage.WithPkStatsConfig).To(func(config storage.PkStatsConfig) storage.RwOption {
+				optionCalls++
+				got = config
+				return nil
+			}).Build()
+			defer patch.UnPatch()
+			task := &mixCompactionTask{
+				ctx:              context.Background(),
+				compactionParams: params,
+				plan: &datapb.CompactionPlan{
+					MaxSize: 1000,
+					Schema:  &schemapb.CollectionSchema{},
+					SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{{
+						FieldBinlogs: []*datapb.FieldBinlog{{
+							Binlogs: []*datapb.Binlog{{MemorySize: tc.inputSize, EntriesNum: 1000}},
+						}},
+					}},
+				},
+			}
+			assert.NoError(t, task.preCompact())
+			assert.Equal(t, tc.outputs, task.estimatedOutputSegmentCount)
+			task.buildWriterOptions(context.Background())
+			if tc.want {
+				assert.Equal(t, 1, configReads)
+				assert.Equal(t, 1, optionCalls)
+				config.UseDeferredBloomFilter = true
+				assert.Equal(t, config, got)
+			} else {
+				assert.Zero(t, configReads, "eager path must not read PK configuration while building options")
+				assert.Zero(t, optionCalls, "eager path must use the writer's default PK configuration")
+			}
+		})
 	}
-
-	s.TearDownTest()
 }
 
-func TestCanMergeSort(t *testing.T) {
-	params := compaction.Params{UseMergeSort: true, MaxSegmentMergeSort: 30}
-	// EnableNamespace is false here, so the merge key is [pk] and IsSorted is
-	// the flag canMergeSort requires. TestCanMergeSortMatchesMergeKey covers
-	// the namespace-enabled half.
-	namespaceDisabledSchema := &schemapb.CollectionSchema{}
-
-	t.Run("disabled by param", func(t *testing.T) {
-		plan := &datapb.CompactionPlan{
-			Schema:         namespaceDisabledSchema,
-			SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{{SegmentID: 1, IsSorted: true}},
-		}
-		assert.False(t, canMergeSort(plan, compaction.Params{UseMergeSort: false, MaxSegmentMergeSort: 30}))
-	})
-
-	t.Run("unsorted segment rejected", func(t *testing.T) {
-		plan := &datapb.CompactionPlan{
-			Schema:         namespaceDisabledSchema,
-			SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{{SegmentID: 1}},
-		}
-		assert.False(t, canMergeSort(plan, params))
-	})
-
-	t.Run("single sorted segment allowed", func(t *testing.T) {
-		plan := &datapb.CompactionPlan{
-			Schema:         namespaceDisabledSchema,
-			SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{{SegmentID: 1, IsSorted: true}},
-		}
-		assert.True(t, canMergeSort(plan, params))
-	})
-
-	t.Run("too many segments rejected", func(t *testing.T) {
-		segs := make([]*datapb.CompactionSegmentBinlogs, params.MaxSegmentMergeSort+1)
-		for i := range segs {
-			segs[i] = &datapb.CompactionSegmentBinlogs{SegmentID: int64(i), IsSorted: true}
-		}
-		plan := &datapb.CompactionPlan{Schema: namespaceDisabledSchema, SegmentBinlogs: segs}
-		assert.False(t, canMergeSort(plan, params))
-	})
-
-	t.Run("exactly max segments allowed", func(t *testing.T) {
-		segs := make([]*datapb.CompactionSegmentBinlogs, params.MaxSegmentMergeSort)
-		for i := range segs {
-			segs[i] = &datapb.CompactionSegmentBinlogs{SegmentID: int64(i), IsSorted: true}
-		}
-		plan := &datapb.CompactionPlan{Schema: namespaceDisabledSchema, SegmentBinlogs: segs}
-		assert.True(t, canMergeSort(plan, params))
-	})
-
-	t.Run("later unsorted segment rejected", func(t *testing.T) {
-		plan := &datapb.CompactionPlan{
-			Schema: namespaceDisabledSchema,
-			SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{
-				{SegmentID: 1, IsSorted: true},
-				{SegmentID: 2},
-			},
-		}
-		assert.False(t, canMergeSort(plan, params))
-	})
+// Build the plan while DataCoord has deferred sizing disabled, then enable it
+// locally before DataNode executes the plan.
+func setupPlanWithDeferredBloomFilterDisabled(t *testing.T, setup func()) {
+	t.Helper()
+	pt := paramtable.Get()
+	key := pt.DataNodeCfg.EnableDeferredBloomFilter.Key
+	require.NoError(t, pt.Save(key, "false"))
+	t.Cleanup(func() { pt.Reset(key) })
+	setup()
+	require.NoError(t, pt.Save(key, "true"))
 }
 
-func TestCanMergeSortMatchesMergeKey(t *testing.T) {
-	params := compaction.Params{UseMergeSort: true, MaxSegmentMergeSort: 30}
-
-	t.Run("namespace enabled rejects pk-only sorted segment", func(t *testing.T) {
-		plan := &datapb.CompactionPlan{
-			Schema: &schemapb.CollectionSchema{EnableNamespace: true},
-			SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{
-				{SegmentID: 1, IsSorted: true, IsSortedByNamespace: false},
-			},
-		}
-		assert.False(t, canMergeSort(plan, params))
-	})
-
-	t.Run("namespace enabled accepts namespace-sorted segment", func(t *testing.T) {
-		plan := &datapb.CompactionPlan{
-			Schema: &schemapb.CollectionSchema{EnableNamespace: true},
-			SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{
-				{SegmentID: 1, IsSorted: false, IsSortedByNamespace: true},
-			},
-		}
-		assert.True(t, canMergeSort(plan, params))
-	})
-
-	t.Run("namespace disabled rejects namespace-sorted segment", func(t *testing.T) {
-		plan := &datapb.CompactionPlan{
-			Schema: &schemapb.CollectionSchema{EnableNamespace: false},
-			SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{
-				{SegmentID: 1, IsSorted: false, IsSortedByNamespace: true},
-			},
-		}
-		assert.False(t, canMergeSort(plan, params))
-	})
-
-	t.Run("mixed flags rejected when one does not match", func(t *testing.T) {
-		plan := &datapb.CompactionPlan{
-			Schema: &schemapb.CollectionSchema{EnableNamespace: true},
-			SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{
-				{SegmentID: 1, IsSortedByNamespace: true},
-				{SegmentID: 2, IsSorted: true},
-			},
-		}
-		assert.False(t, canMergeSort(plan, params))
+func expectPkStatsCollector(t *testing.T, rows int64, enabled bool) {
+	t.Helper()
+	var want *storage.PkStatsConfig
+	if enabled {
+		config := storage.DefaultPkStatsConfig(rows)
+		config.UseDeferredBloomFilter = true
+		want = &config
+	}
+	var original func(int64, *schemapb.CollectionSchema, int64, *storage.PkStatsConfig) (*storage.PkStatsCollector, error)
+	patch := mockey.Mock(storage.NewPkStatsCollector).To(func(id int64, schema *schemapb.CollectionSchema, capacity int64, config *storage.PkStatsConfig) (*storage.PkStatsCollector, error) {
+		assert.Equal(t, want, config)
+		return original(id, schema, capacity, config)
+	}).Origin(&original).Build()
+	t.Cleanup(func() {
+		assert.Equal(t, 1, patch.Times())
+		patch.UnPatch()
 	})
 }

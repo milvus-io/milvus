@@ -61,6 +61,17 @@ func (m *AppendMetrics) StartInterceptorCollector(name string) *InterceptorColle
 	}
 }
 
+// Message returns the message currently associated with this append metrics record.
+func (m *AppendMetrics) Message() message.MutableMessage {
+	return m.msg
+}
+
+// SetMessage updates the message observed by append metrics and logs
+// (for example when a downstream interceptor derives a replacement message).
+func (m *AppendMetrics) SetMessage(msg message.MutableMessage) {
+	m.msg = msg
+}
+
 // StartAppendGuard start the append operation.
 func (m *AppendMetrics) StartAppendGuard() *AppendMetricsGuard {
 	return &AppendMetricsGuard{

@@ -1,3 +1,19 @@
+# Licensed to the LF AI & Data foundation under one
+# or more contributor license agreements. See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership. The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import functools
 import logging
 import os
@@ -9,6 +25,7 @@ import numpy as np
 import pytest
 from check.param_check import ip_check, number_check
 from common.common_func import param_info
+from common.minio_comm import file_resource_path
 from config.log_config import log_config
 from pymilvus.orm.types import CONSISTENCY_STRONG
 from utils.util_log import test_log as log
@@ -27,6 +44,17 @@ delete_timeout = 60
 
 
 def pytest_addoption(parser):
+    parser.addoption(
+        "--pyudf-expected-commit",
+        default=None,
+        help="Optional deployed Git commit prefix for dedicated PyUDF profiles.",
+    )
+    parser.addoption(
+        "--struct-max-array-capacity",
+        type=int,
+        default=None,
+        help="Explicit verified proxy.maxArrayCapacity for isolated L3 StructArray boundary tests",
+    )
     parser.addoption(
         "--run-pyudf-disabled",
         action="store_true",
@@ -712,6 +740,7 @@ def _generate_file_resource_testdata(tmpdir):
     ``copy_files_to_minio``.  Returns a list of relative paths."""
     rel_paths = []
     for remote_path, content in _FILE_RESOURCE_DATA.items():
+        remote_path = file_resource_path(remote_path)
         local_path = os.path.join(tmpdir, remote_path)
         os.makedirs(os.path.dirname(local_path), exist_ok=True)
         with open(local_path, "w", encoding="utf-8") as f:
@@ -724,9 +753,8 @@ def _generate_file_resource_testdata(tmpdir):
 def file_resource_env(request, tmp_path_factory):
     """Generate testdata, upload to MinIO for file resource tests.
 
-    Files are uploaded to the bucket root (no rootPath prefix) because
-    AddFileResource's Exist check uses RemoteChunkManager which does NOT
-    prepend minio.rootPath.
+    Files use complete object keys under the configured file-resource prefix.
+    Set MILVUS_FILE_RESOURCE_PREFIX when the deployment overrides that prefix.
 
     Returns a dict with keys: bucket, minio_endpoint.
     """

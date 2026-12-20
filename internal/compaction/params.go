@@ -31,10 +31,12 @@ var _ mlog.ObjectMarshaler = Params{}
 // tag, plus the non-secret locator fields of StorageConfig. The credentials in
 // StorageConfig are never logged.
 func (p Params) MarshalLogObject(enc mlog.ObjectEncoder) error {
+	enc.AddInt64("taskMemoryBytes", p.TaskMemoryBytes)
 	enc.AddInt64("storageVersion", p.StorageVersion)
 	enc.AddString("storageFormat", p.StorageFormat)
 	enc.AddUint64("binlogMaxSize", p.BinLogMaxSize)
 	enc.AddBool("useMergeSort", p.UseMergeSort)
+	enc.AddBool("enableDeferredBloomFilter", p.EnableDeferredBloomFilter)
 	enc.AddInt("maxSegmentMergeSort", p.MaxSegmentMergeSort)
 	enc.AddFloat64("preferSegmentSizeRatio", p.PreferSegmentSizeRatio)
 	enc.AddInt("bloomFilterApplyBatchSize", p.BloomFilterApplyBatchSize)
@@ -43,6 +45,7 @@ func (p Params) MarshalLogObject(enc mlog.ObjectEncoder) error {
 	enc.AddInt64("textInlineThreshold", p.TextInlineThreshold)
 	enc.AddInt64("textMaxLobFileBytes", p.TextMaxLobFileBytes)
 	enc.AddInt64("textFlushThresholdBytes", p.TextFlushThresholdBytes)
+	enc.AddInt64("segmentMaxRows", p.SegmentMaxRows)
 	if cfg := p.StorageConfig; cfg != nil {
 		enc.AddString("storageType", cfg.GetStorageType())
 		enc.AddString("storageAddress", cfg.GetAddress())
@@ -53,6 +56,10 @@ func (p Params) MarshalLogObject(enc mlog.ObjectEncoder) error {
 }
 
 type Params struct {
+	// TaskMemoryBytes is the worker's actual allocation, never a plan setting.
+	TaskMemoryBytes int64 `json:"-"`
+	// DataCoord snapshots this flag for Mix, Sort, and BumpSchemaVersion writers. An omitted field decodes to false.
+	EnableDeferredBloomFilter bool                   `json:"enable_deferred_bloom_filter,omitempty"`
 	StorageVersion            int64                  `json:"storage_version,omitempty"`
 	StorageFormat             string                 `json:"storage_format,omitempty"`
 	BinLogMaxSize             uint64                 `json:"binlog_max_size,omitempty"`
@@ -66,6 +73,11 @@ type Params struct {
 	TextInlineThreshold       int64                  `json:"text_inline_threshold,omitempty"`
 	TextMaxLobFileBytes       int64                  `json:"text_max_lob_file_bytes,omitempty"`
 	TextFlushThresholdBytes   int64                  `json:"text_flush_threshold_bytes,omitempty"`
+	// SegmentMaxRows is dataCoord.segment.maxRows, the number of rows an
+	// output segment is cut at, 0 for no row limit. Mix compaction carries
+	// its row cut in the plan (MaxSegmentRows); in a clustering plan that
+	// field is the row budget of a bucket, so the cut is carried here.
+	SegmentMaxRows int64 `json:"segment_max_rows,omitempty"`
 }
 
 func GenParams() Params {
@@ -74,6 +86,7 @@ func GenParams() Params {
 		storageVersion = storage.StorageV3
 	}
 	return Params{
+		EnableDeferredBloomFilter: paramtable.Get().DataNodeCfg.EnableDeferredBloomFilter.GetAsBool(),
 		StorageVersion:            storageVersion,
 		StorageFormat:             paramtable.Get().DataNodeCfg.StorageFormat.GetValue(),
 		BinLogMaxSize:             paramtable.Get().DataNodeCfg.BinLogMaxSize.GetAsUint64(),
@@ -87,6 +100,7 @@ func GenParams() Params {
 		TextInlineThreshold:       getTextInlineThreshold(),
 		TextMaxLobFileBytes:       getTextMaxLobFileBytes(),
 		TextFlushThresholdBytes:   getTextFlushThresholdBytes(),
+		SegmentMaxRows:            max(paramtable.Get().DataCoordCfg.SegmentMaxRows.GetAsInt64(), 0),
 	}
 }
 
@@ -98,19 +112,23 @@ func (p Params) GetStorageFormat() string {
 }
 
 func GenerateJSONParams(schema *schemapb.CollectionSchema) (string, error) {
-	compactionParams := GenParams()
+	return GenParams().MarshalForSchema(schema)
+}
+
+// MarshalForSchema applies the collection storage requirements to the plan.
+func (p Params) MarshalForSchema(schema *schemapb.CollectionSchema) (string, error) {
 	// TEXT fields require at least V3 manifest storage for LOB support.
 	// This is a safety net: even if UseLoonFFI is toggled off, collections
 	// with TEXT fields must stay on V3 to avoid data loss.
-	if compactionParams.StorageVersion < storage.StorageV3 {
+	if p.StorageVersion < storage.StorageV3 {
 		for _, field := range schema.GetFields() {
 			if field.GetDataType() == schemapb.DataType_Text {
-				compactionParams.StorageVersion = storage.StorageV3
+				p.StorageVersion = storage.StorageV3
 				break
 			}
 		}
 	}
-	params, err := json.Marshal(compactionParams)
+	params, err := json.Marshal(p)
 	if err != nil {
 		return "", err
 	}
@@ -134,8 +152,10 @@ func CreateStorageConfig() *indexpb.StorageConfig {
 			// primary storage is local, so the connection cap still applies.
 			MaxConnections:              uint32(paramtable.Get().MinioCfg.MaxConnections.GetAsInt()),
 			TalonMode:                   paramtable.Get().CommonCfg.StorageTalonMode.GetAsUint32(),
+			TalonEnabledStages:          paramtable.Get().CommonCfg.StorageTalonEnabledStages.GetAsUint32(),
 			TalonSmallReadThreshold:     paramtable.Get().CommonCfg.StorageTalonSmallReadThreshold.GetAsUint32(),
 			TalonCoordinator:            paramtable.Get().CommonCfg.StorageTalonCoordinator.GetValue(),
+			TalonNamespace:              paramtable.Get().CommonCfg.TalonNamespace(),
 			TalonBlockSize:              paramtable.Get().CommonCfg.StorageTalonBlockSize.GetAsUint32(),
 			TalonMaxIdlePerAddr:         paramtable.Get().CommonCfg.StorageTalonMaxIdlePerAddr.GetAsUint32(),
 			TalonEnableForExternalTable: paramtable.Get().CommonCfg.StorageTalonEnableForExternalTable.GetAsBool(),
@@ -161,8 +181,10 @@ func CreateStorageConfig() *indexpb.StorageConfig {
 			SslTlsMinVersion:            paramtable.Get().MinioCfg.SslTLSMinVersion.GetValue(),
 			UseCrc32CChecksum:           paramtable.Get().MinioCfg.UseCRC32C.GetAsBool(),
 			TalonMode:                   paramtable.Get().CommonCfg.StorageTalonMode.GetAsUint32(),
+			TalonEnabledStages:          paramtable.Get().CommonCfg.StorageTalonEnabledStages.GetAsUint32(),
 			TalonSmallReadThreshold:     paramtable.Get().CommonCfg.StorageTalonSmallReadThreshold.GetAsUint32(),
 			TalonCoordinator:            paramtable.Get().CommonCfg.StorageTalonCoordinator.GetValue(),
+			TalonNamespace:              paramtable.Get().CommonCfg.TalonNamespace(),
 			TalonBlockSize:              paramtable.Get().CommonCfg.StorageTalonBlockSize.GetAsUint32(),
 			TalonMaxIdlePerAddr:         paramtable.Get().CommonCfg.StorageTalonMaxIdlePerAddr.GetAsUint32(),
 			TalonEnableForExternalTable: paramtable.Get().CommonCfg.StorageTalonEnableForExternalTable.GetAsBool(),

@@ -20,20 +20,32 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+// PK-ready policy values for dataCoord.segmentPKReadyPolicy (design §5.3).
+// auto is the default and resolves pk_indexed-preferred (decision 2026-12-03);
+// the other values are explicit collection-level policies.
+const (
+	pkReadyPolicyAuto      = "auto"
+	pkReadyPolicySorted    = "sorted"
+	pkReadyPolicyPkIndexed = "pk_indexed"
+	pkReadyPolicyEither    = "either"
+	pkReadyPolicyNone      = "none"
+)
+
 // segmentReadiness is the shared write-time readiness predicate for segment
 // change staging (design §5.3). It is prepared once per collection to cache the
 // schema-derived index / sort / stats / schema requirements, then evaluates a
 // candidate member against the same sources of truth the async pipeline uses:
 //
-//   - data: the segment is Flushed/Flushing with a data footprint (binlogs or a
+//   - data: the segment has rows and is Flushed/Flushing with a footprint (binlogs or a
 //     V3 manifest);
 //   - index: every target index on the collection is Finished for the segment,
 //     unless the collection has no index requirement or the small sorted-leaf
 //     exemption applies;
-//   - sort: the segment carries the sorted flag when sort compaction is enabled
-//     and the collection is not external;
+//   - sort: the segment satisfies the collection's PK-ready policy
+//     (dataCoord.segmentPKReadyPolicy: sorted / pk_indexed / either / none)
+//     when the gate applies and the collection is not external;
 //   - stats: text / JSON-key stats have been written back (the same needDo*
-//     predicates the statsInspector uses to schedule tasks);
+//     artifact checks also used by statsInspector, without scheduling gates);
 //   - schema: the segment's SchemaVersion is not behind the collection's.
 //
 // A segment is "ready" when every term passes. Ready never reads IsInvisible:
@@ -49,9 +61,13 @@ type segmentReadiness struct {
 	HasIndex       bool
 	TargetFieldIDs []int64
 
-	// Sort term: requires the sorted flag when enableSortCompaction() and the
-	// collection is not external.
+	// Sort term: how a segment earns PK-lookup readiness. The collection-level
+	// policy (design §5.3) is resolved once from dataCoord.segmentPKReadyPolicy
+	// (auto resolves pk_indexed-preferred via EnableSortCompaction);
+	// RequireSorted is the gate boolean — none removes the gate entirely, every
+	// other policy gates on when the collection is not external.
 	RequireSorted bool
+	pkPolicy      PKLookupPolicy
 
 	// Stats term.
 	RequireTextStats     bool
@@ -76,12 +92,14 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 	if collection == nil || collection.Schema == nil {
 		return nil
 	}
+	policy := NewPKLookupPolicy(collection)
 	r := &segmentReadiness{
 		collectionID:         collection.ID,
 		collection:           collection,
 		indexMeta:            m.IndexCatalog,
 		SchemaVersion:        collection.Schema.GetVersion(),
-		RequireSorted:        EnableSortCompaction() && !collection.IsExternal(),
+		RequireSorted:        policy.mode != pkReadyPolicyNone && !collection.IsExternal(),
+		pkPolicy:             policy,
 		minRowsToEnableIndex: Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.GetAsInt64(),
 	}
 
@@ -90,13 +108,12 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 	for _, field := range vectorFields {
 		vectorFieldIDs = append(vectorFieldIDs, field.GetFieldID())
 	}
-	// Text and JSON key stats are only built on top-level fields.
-	for _, field := range collection.Schema.GetFields() {
-		h := typeutil.CreateFieldSchemaHelper(field)
-		if h.EnableMatch() {
+	// Include match-enabled VarChar struct sub-fields in text readiness.
+	for _, field := range typeutil.GetAllFieldSchemas(collection.Schema) {
+		if typeutil.IsTextMatchEnabled(field) {
 			r.textStatsFieldIDs = append(r.textStatsFieldIDs, field.GetFieldID())
 		}
-		if h.EnableJSONKeyStatsIndex() && Params.CommonCfg.EnabledJSONKeyStats.GetAsBool() {
+		if typeutil.IsJSONType(field.GetDataType()) && Params.CommonCfg.EnabledJSONKeyStats.GetAsBool() {
 			r.jsonKeyStatsFieldIDs = append(r.jsonKeyStatsFieldIDs, field.GetFieldID())
 		}
 	}
@@ -113,6 +130,8 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 		r.HasIndex = true
 		r.TargetFieldIDs = append(r.TargetFieldIDs, vectorFieldIDs...)
 		if len(vectorFieldIDs) == 0 || Params.DataCoordCfg.DVForceAllIndexReady.GetAsBool() {
+			// Keep unresolved definitions in this prepared target set. Their
+			// classification may become physical after the schema cache warms.
 			for _, index := range m.IndexCatalog.GetIndexesForCollection(collection.ID, "") {
 				r.TargetFieldIDs = append(r.TargetFieldIDs, index.FieldID)
 			}
@@ -129,7 +148,7 @@ func (r *segmentReadiness) Ready(segment *SegmentInfo) bool {
 	}
 	return r.DataReady(segment) &&
 		r.IndexReady(segment) &&
-		r.SortReady(segment) &&
+		r.PKLookupReady(segment) &&
 		r.StatsReady(segment) &&
 		r.SchemaReady(segment)
 }
@@ -141,11 +160,11 @@ func (r *segmentReadiness) Predicate() func(*SegmentInfo) bool {
 	return r.Ready
 }
 
-// dataReady requires the segment to be in a flush state with a data footprint.
+// dataReady requires a nonempty segment in a flush state with a data footprint.
 // It deliberately does NOT require !IsInvisible: staged members are still
 // invisible through STAGED→READY and the flip happens at publish.
 func (r *segmentReadiness) DataReady(segment *SegmentInfo) bool {
-	if !IsFlushState(segment.GetState()) {
+	if !IsFlushState(segment.GetState()) || segment.GetNumOfRows() <= 0 {
 		return false
 	}
 	return len(segment.GetBinlogs()) > 0 || segment.GetManifestPath() != ""
@@ -177,32 +196,76 @@ func (r *segmentReadiness) segmentIndexed(segment *SegmentInfo) bool {
 // MinSegmentNumRowsToEnableIndex threshold may serve queries without an index
 // (mirrors retrieveQuerySegments, handler.go).
 func (r *segmentReadiness) smallExempt(segment *SegmentInfo) bool {
-	return (segment.GetIsSorted() || segment.GetIsSortedByNamespace()) &&
+	return segment.GetIsSorted() &&
 		segment.GetNumOfRows() < r.minRowsToEnableIndex
 }
 
-// sortReady requires the sorted flag when sort compaction is enabled for the
-// collection and the collection is not external.
-func (r *segmentReadiness) SortReady(segment *SegmentInfo) bool {
+// resolvePKReadyPolicy returns the effective collection-level PK-ready policy
+// from dataCoord.segmentPKReadyPolicy (design §5.3). auto (or an empty value)
+// is the pk_indexed-preferred default (decision 2026-12-03): with sort
+// compaction enabled it resolves to either — a persisted pk_indexed artifact
+// is accepted while legacy sorted segments stay tolerated through the
+// migration window. Disabling sort compaction resolves auto to none. An
+// unknown value degrades to the legacy fallback rather than guess: an operator
+// typo never over-permits readiness.
+func resolvePKReadyPolicy() string {
+	policy := Params.DataCoordCfg.SegmentPKReadyPolicy.GetValue()
+	switch policy {
+	case pkReadyPolicySorted, pkReadyPolicyPkIndexed, pkReadyPolicyEither, pkReadyPolicyNone:
+		return policy
+	case pkReadyPolicyAuto, "": // auto: pk_indexed-preferred default
+		if EnableSortCompaction() {
+			return pkReadyPolicyEither
+		}
+		return pkReadyPolicyNone
+	default: // unknown value -> legacy fallback
+		if EnableSortCompaction() {
+			return pkReadyPolicySorted
+		}
+		return pkReadyPolicyNone
+	}
+}
+
+// PKLookupReady accepts a physical ordering or a completed system artifact
+// according to the resolved policy. A user scalar index cannot satisfy it.
+func (r *segmentReadiness) PKLookupReady(segment *SegmentInfo) bool {
 	if !r.RequireSorted {
 		return true
 	}
-	return segment.GetIsSorted() || segment.GetIsSortedByNamespace()
+	// data_sorted is the legacy access path; pk_indexed is served by segment
+	// index meta (design R1/R2) — the segment index catalog, not a SegmentInfo
+	// mirror, is the authority.
+	dataSorted := segment.GetIsSorted() || segment.GetIsSortedByNamespace()
+	if r.pkPolicy.FieldID == 0 || (dataSorted && r.pkPolicy.mode == pkReadyPolicyEither) {
+		return dataSorted
+	}
+	return r.indexMeta != nil && r.indexMeta.GetPKLookupIndexReady(r.collectionID, segment.GetID(), r.pkPolicy.FieldID)
 }
 
-// statsReady requires text / JSON-key stats to have converged when the
-// collection declares the corresponding requirement. Convergence uses the same
-// needDo* predicates the statsInspector uses to schedule tasks, so write-time
-// readiness can never drift from what the pipeline actually produces.
+// PKLookupFailure reports terminal failures that cannot be repaired by
+// replacing a mix output with a sorted segment.
+func (r *segmentReadiness) PKLookupFailure(segment *SegmentInfo) (string, bool) {
+	if !r.RequireSorted || r.pkPolicy.FieldID == 0 || r.indexMeta == nil {
+		return "", false
+	}
+	if r.pkPolicy.mode == pkReadyPolicyEither && (EnableSortCompaction() || segment.GetIsSorted() || segment.GetIsSortedByNamespace()) {
+		return "", false
+	}
+	return r.indexMeta.GetPKLookupIndexFailure(r.collectionID, segment.GetID(), r.pkPolicy.FieldID)
+}
+
+// statsReady checks produced artifacts independently of scheduling eligibility.
+// An unsorted segment that the stats scheduler skips is still missing stats.
 func (r *segmentReadiness) StatsReady(segment *SegmentInfo) bool {
 	if !r.RequireTextStats && !r.RequireJSONKeyStats {
 		return true
 	}
-	allowUnsorted := r.collection.IsExternal()
-	if r.RequireTextStats && NeedDoTextIndex(segment, r.textStatsFieldIDs, allowUnsorted) {
-		return false
+	if r.RequireTextStats {
+		if !hasRequiredTextStats(segment, r.textStatsFieldIDs) {
+			return false
+		}
 	}
-	if r.RequireJSONKeyStats && !r.jsonKeyStatsConverged(segment, allowUnsorted) {
+	if r.RequireJSONKeyStats && !r.jsonKeyStatsConverged(segment) {
 		return false
 	}
 	return true
@@ -212,11 +275,11 @@ func (r *segmentReadiness) StatsReady(segment *SegmentInfo) bool {
 // satisfied for the segment. External collections only build JSON-key stats on
 // V3 manifest segments; a non-buildable segment never gets a task (mirroring
 // statsInspector's capability gate) and is therefore exempt.
-func (r *segmentReadiness) jsonKeyStatsConverged(segment *SegmentInfo, allowUnsorted bool) bool {
+func (r *segmentReadiness) jsonKeyStatsConverged(segment *SegmentInfo) bool {
 	if r.collection.IsExternal() && !CanBuildExternalJSONKeyIndex(segment) {
 		return true
 	}
-	return !NeedDoJSONKeyIndex(segment, r.jsonKeyStatsFieldIDs, allowUnsorted)
+	return hasRequiredJSONKeyStats(segment, r.jsonKeyStatsFieldIDs)
 }
 
 // schemaReady requires the segment to carry the collection's current schema
