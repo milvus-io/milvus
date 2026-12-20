@@ -8,16 +8,49 @@ mod unidic;
 
 use crate::error::Result;
 use lindera::dictionary::{Dictionary, DictionaryKind};
-use once_cell::sync::Lazy;
+use once_cell::sync::{Lazy, OnceCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
 type DictionaryKey = (String, Option<PathBuf>);
-type DictionaryCell = Arc<Mutex<Weak<Dictionary>>>;
 
-// Only consumers retain dictionaries. Keep a stable per-key initialization lock
-// so concurrent loads share a dictionary, including after its last consumer drops.
+type DictionaryCell = Arc<Mutex<DictionaryState>>;
+
+#[derive(Default)]
+struct DictionaryState {
+    loaded: Weak<Dictionary>,
+    loading: Weak<OnceCell<Arc<Dictionary>>>,
+}
+
+// Pin the pending result before waiting. A short-lived validator can drop
+// its dictionary before a waiter resumes. Neither weak reference keeps it alive.
+fn load_cached(
+    cell: &Mutex<DictionaryState>,
+    load: impl FnOnce() -> Result<Dictionary>,
+) -> Result<Arc<Dictionary>> {
+    let pending = {
+        let mut state = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dictionary) = state.loaded.upgrade() {
+            return Ok(dictionary);
+        }
+        state.loading.upgrade().unwrap_or_else(|| {
+            let pending = Arc::new(OnceCell::new());
+            state.loading = Arc::downgrade(&pending);
+            pending
+        })
+    };
+
+    // No cache lock during I/O. A failed load leaves the cell retryable.
+    pending
+        .get_or_try_init(|| {
+            let dictionary = Arc::new(load()?);
+            cell.lock().unwrap_or_else(|e| e.into_inner()).loaded = Arc::downgrade(&dictionary);
+            Ok(dictionary)
+        })
+        .cloned()
+}
+
 // Download URLs are mirrors, not dictionary identity; existing on-disk
 // dictionaries also ignore them.
 static DICTIONARIES: Lazy<Mutex<HashMap<DictionaryKey, DictionaryCell>>> =
@@ -68,6 +101,31 @@ mod tests {
         IpadicBuilder::new()
             .build_dictionary(&input, &root.join("lindera-ipadic"))
             .unwrap();
+    }
+
+    #[test]
+    fn test_dictionary_cache_waiter_pins_result_and_retries() {
+        let root = tempfile::tempdir().unwrap();
+        fixture(root.path());
+        let cell = Mutex::new(DictionaryState::default());
+        // Keep a waiter alive across a failed attempt and the loader's drop.
+        let mut waiter = None;
+        let failed = load_cached(&cell, || {
+            waiter = cell.try_lock().unwrap().loading.upgrade();
+            Err(TantivyBindingError::InternalError("retry".into()))
+        });
+        assert!(failed.is_err());
+        let waiter = waiter.unwrap();
+        assert!(waiter.get().is_none());
+        let dictionary = load_cached(&cell, || {
+            ipadic::load_ipadic(root.path().to_str().unwrap().into(), vec![])
+        })
+        .unwrap();
+        let weak = Arc::downgrade(&dictionary);
+        drop(dictionary);
+        assert!(Arc::ptr_eq(&weak.upgrade().unwrap(), waiter.get().unwrap()));
+        drop(waiter);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
@@ -319,27 +377,15 @@ pub fn load_dictionary_from_kind(
         .entry(key)
         .or_default()
         .clone();
-    // Never hold the global map lock during I/O. Recheck under the per-key
-    // lock because another caller may have loaded the dictionary while we waited.
-    let dictionary = {
-        let mut cached = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(dictionary) = cached.upgrade() {
-            dictionary
-        } else {
-            let dictionary = match kind {
-                DictionaryKind::IPADIC => ipadic::load_ipadic(build_dir, download_url),
-                DictionaryKind::CcCedict => cc_cedict::load_cc_cedict(build_dir, download_url),
-                DictionaryKind::KoDic => ko_dic::load_ko_dic(build_dir, download_url),
-                DictionaryKind::IPADICNEologd => {
-                    ipadic_neologd::load_ipadic_neologd(build_dir, download_url)
-                }
-                DictionaryKind::UniDic => unidic::load_unidic(build_dir, download_url),
-            }?;
-            let dictionary = Arc::new(dictionary);
-            *cached = Arc::downgrade(&dictionary);
-            dictionary
+    let dictionary = load_cached(&cell, || match kind {
+        DictionaryKind::IPADIC => ipadic::load_ipadic(build_dir, download_url),
+        DictionaryKind::CcCedict => cc_cedict::load_cc_cedict(build_dir, download_url),
+        DictionaryKind::KoDic => ko_dic::load_ko_dic(build_dir, download_url),
+        DictionaryKind::IPADICNEologd => {
+            ipadic_neologd::load_ipadic_neologd(build_dir, download_url)
         }
-    };
+        DictionaryKind::UniDic => unidic::load_unidic(build_dir, download_url),
+    })?;
     if requested_key.1.is_some() {
         let mut paths = LOADED_PATHS
             .lock()
