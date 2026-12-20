@@ -31,10 +31,12 @@ import (
 // ClusterIDKey is the search/query/rank param key that pins a DQL request to a
 // target cluster in a global-cluster deployment. It mirrors pymilvus's
 // CLUSTER_ID constant ("cluster_id").
+// Zilliz Cloud only.
 const ClusterIDKey = "cluster_id"
 
 // ErrSessionClosed is returned when a DQL operation is invoked on a session
 // that has already been closed.
+// Zilliz Cloud only.
 var ErrSessionClosed = errors.New("session is closed")
 
 // Session is a lightweight DQL-only view of a MilvusClient pinned to a target
@@ -46,6 +48,7 @@ var ErrSessionClosed = errors.New("session is closed")
 // the parent *Client, so it naturally follows the parent's reconnect behavior.
 // Close marks only the session unusable — it does not close the parent.
 // Closing the parent makes the session unusable as well.
+// Zilliz Cloud only.
 type Session struct {
 	parent    *Client
 	clusterID string
@@ -57,6 +60,7 @@ type Session struct {
 // Session creates a lightweight DQL session pinned to clusterID. All DQL
 // operations (Search, HybridSearch, Query, Get, QueryIterator, SearchIterator)
 // issued through the returned session carry the cluster id on the wire.
+// Zilliz Cloud only.
 func (c *Client) Session(clusterID string) *Session {
 	return &Session{parent: c, clusterID: clusterID}
 }
@@ -64,6 +68,7 @@ func (c *Client) Session(clusterID string) *Session {
 // Close marks the session closed. Closed sessions reject new DQL calls with
 // ErrSessionClosed but do not cancel or wait for in-flight RPCs, and do not
 // close the parent client.
+// Zilliz Cloud only.
 func (s *Session) Close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -81,6 +86,7 @@ func (s *Session) ensureOpen() error {
 
 // Search searches the pinned cluster, delegating to the parent client with the
 // cluster id injected into the search params.
+// Zilliz Cloud only.
 func (s *Session) Search(ctx context.Context, option SearchOption, callOptions ...grpc.CallOption) ([]ResultSet, error) {
 	if err := s.ensureOpen(); err != nil {
 		return nil, err
@@ -93,6 +99,7 @@ func (s *Session) Search(ctx context.Context, option SearchOption, callOptions .
 
 // HybridSearch performs a hybrid search on the pinned cluster, delegating to
 // the parent client with the cluster id injected into the rank params.
+// Zilliz Cloud only.
 func (s *Session) HybridSearch(ctx context.Context, option HybridSearchOption, callOptions ...grpc.CallOption) ([]ResultSet, error) {
 	if err := s.ensureOpen(); err != nil {
 		return nil, err
@@ -105,6 +112,7 @@ func (s *Session) HybridSearch(ctx context.Context, option HybridSearchOption, c
 
 // Query queries the pinned cluster, delegating to the parent client with the
 // cluster id injected into the query params.
+// Zilliz Cloud only.
 func (s *Session) Query(ctx context.Context, option QueryOption, callOptions ...grpc.CallOption) (ResultSet, error) {
 	if err := s.ensureOpen(); err != nil {
 		return ResultSet{}, err
@@ -117,6 +125,7 @@ func (s *Session) Query(ctx context.Context, option QueryOption, callOptions ...
 
 // Get fetches rows by primary key on the pinned cluster, delegating to the
 // parent client with the cluster id injected into the query params.
+// Zilliz Cloud only.
 func (s *Session) Get(ctx context.Context, option QueryOption, callOptions ...grpc.CallOption) (ResultSet, error) {
 	if err := s.ensureOpen(); err != nil {
 		return ResultSet{}, err
@@ -129,6 +138,7 @@ func (s *Session) Get(ctx context.Context, option QueryOption, callOptions ...gr
 
 // QueryIterator iterates query results on the pinned cluster. Every page
 // request carries the cluster id in the query params.
+// Zilliz Cloud only.
 func (s *Session) QueryIterator(ctx context.Context, option QueryIteratorOption, callOptions ...grpc.CallOption) (QueryIterator, error) {
 	if err := s.ensureOpen(); err != nil {
 		return nil, err
@@ -141,6 +151,7 @@ func (s *Session) QueryIterator(ctx context.Context, option QueryIteratorOption,
 
 // SearchIterator iterates search results on the pinned cluster. Every page
 // request carries the cluster id in the search params.
+// Zilliz Cloud only.
 func (s *Session) SearchIterator(ctx context.Context, option SearchIteratorOption, callOptions ...grpc.CallOption) (SearchIterator, error) {
 	if err := s.ensureOpen(); err != nil {
 		return nil, err
@@ -160,6 +171,7 @@ func (s *Session) SearchIterator(ctx context.Context, option SearchIteratorOptio
 // returns are never mutated: the request is cloned before the cluster id is
 // injected, so a custom SearchOption that caches and returns the same
 // *SearchRequest on every call never leaks the session's cluster id.
+// Zilliz Cloud only.
 type searchOptionWithClusterID struct {
 	base      SearchOption
 	clusterID string
@@ -180,6 +192,7 @@ func (w *searchOptionWithClusterID) Request() (*milvuspb.SearchRequest, error) {
 // returns are never mutated: the request is cloned before the cluster id is
 // injected, so a custom QueryOption that caches and returns the same
 // *QueryRequest on every call never leaks the session's cluster id.
+// Zilliz Cloud only.
 type queryOptionWithClusterID struct {
 	base      QueryOption
 	clusterID string
@@ -201,6 +214,7 @@ func (w *queryOptionWithClusterID) Request() (*milvuspb.QueryRequest, error) {
 // cluster id is injected, so a custom HybridSearchOption that caches and
 // returns the same *HybridSearchRequest on every call never leaks the
 // session's cluster id.
+// Zilliz Cloud only.
 type hybridSearchOptionWithClusterID struct {
 	base      HybridSearchOption
 	clusterID string
@@ -222,6 +236,7 @@ func (w *hybridSearchOptionWithClusterID) HybridRequest() (*milvuspb.HybridSearc
 // the request is cloned before the cluster id is injected, so a custom
 // QueryIteratorOption that caches and returns the same *QueryRequest on every
 // page never leaks the session's cluster id.
+// Zilliz Cloud only.
 type queryIteratorOptionWithClusterID struct {
 	base      QueryIteratorOption
 	clusterID string
@@ -256,6 +271,7 @@ func (w *queryIteratorOptionWithClusterID) ValidateParams() error {
 // token, batch size), so the copy keeps those mutations off the caller's
 // option while behaving exactly like the original: SearchOption() re-applies
 // the batch size on every page and the iterator token persists between pages.
+// Zilliz Cloud only.
 func cloneSearchIteratorOption(option SearchIteratorOption, clusterID string) (SearchIteratorOption, error) {
 	base, ok := option.(*searchIteratorOption)
 	if !ok {
@@ -283,6 +299,7 @@ func cloneSearchIteratorOption(option SearchIteratorOption, clusterID string) (S
 // session's cluster id, appending it if absent. The session pins the cluster,
 // so a caller-supplied cluster_id on the same request is overridden, mirroring
 // pymilvus's MilvusClientSession, which hard-sets cluster_id per call.
+// Zilliz Cloud only.
 func replaceClusterID(kvs []*commonpb.KeyValuePair, clusterID string) []*commonpb.KeyValuePair {
 	var result []*commonpb.KeyValuePair
 	for _, kv := range kvs {

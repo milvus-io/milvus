@@ -49,22 +49,39 @@ type BulkImportOption struct {
 	// optional params
 	PartitionName string `json:"partitionName,omitempty"`
 	APIKey        string `json:"-"`
-	// cloud extra params
-	ObjectURL  string     `json:"objectUrl,omitempty"` // deprecated, use ObjectUrls instead
+	// ObjectURL is the deprecated singular object URL for cloud import.
+	// Zilliz Cloud only.
+	// Deprecated: use ObjectUrls instead.
+	ObjectURL string `json:"objectUrl,omitempty"`
+	// ObjectUrls lists the object URLs to import, grouped per import.
+	// Zilliz Cloud only.
 	ObjectUrls [][]string `json:"objectUrls,omitempty"`
-	ClusterID  string     `json:"clusterId,omitempty"`
-	AccessKey  string     `json:"accessKey,omitempty"`
-	SecretKey  string     `json:"secretKey,omitempty"`
-	// db name of the target database
+	// ClusterID is the Zilliz Cloud cluster ID.
+	// Zilliz Cloud only.
+	ClusterID string `json:"clusterId,omitempty"`
+	// AccessKey is the object storage access key for cloud import.
+	// Zilliz Cloud only.
+	AccessKey string `json:"accessKey,omitempty"`
+	// SecretKey is the object storage secret key for cloud import.
+	// Zilliz Cloud only.
+	SecretKey string `json:"secretKey,omitempty"`
+	// DbName is the name of the target database.
 	DbName string `json:"dbName,omitempty"`
-	// Zilliz Cloud project database params
+	// ProjectID is the Zilliz Cloud project ID for project database routing.
+	// Zilliz Cloud only.
 	ProjectID string `json:"projectId,omitempty"`
-	RegionID  string `json:"regionId,omitempty"`
-	// token for short-term cloud credentials
+	// RegionID is the Zilliz Cloud region ID for project database routing.
+	// Zilliz Cloud only.
+	RegionID string `json:"regionId,omitempty"`
+	// Token is the short-term cloud credential token.
+	// Zilliz Cloud only.
 	Token string `json:"token,omitempty"`
-	// Zilliz Cloud volume import source
-	VolumeName string     `json:"volumeName,omitempty"`
-	DataPaths  [][]string `json:"dataPaths,omitempty"`
+	// VolumeName is the source volume name for volume import.
+	// Zilliz Cloud only.
+	VolumeName string `json:"volumeName,omitempty"`
+	// DataPaths lists the data paths within VolumeName, grouped per import.
+	// Zilliz Cloud only.
+	DataPaths [][]string `json:"dataPaths,omitempty"`
 
 	// reserved extra options
 	Options map[string]string `json:"options,omitempty"`
@@ -87,6 +104,7 @@ func (opt *BulkImportOption) WithDbName(dbName string) *BulkImportOption {
 
 // WithObjectUrls sets the object URLs that contain the data to import (cloud).
 // A sub-list contains a single object URL.
+// Zilliz Cloud only.
 func (opt *BulkImportOption) WithObjectUrls(objectUrls ...[]string) *BulkImportOption {
 	opt.ObjectUrls = objectUrls
 	return opt
@@ -94,6 +112,7 @@ func (opt *BulkImportOption) WithObjectUrls(objectUrls ...[]string) *BulkImportO
 
 // WithVolumeSource imports from a Zilliz Cloud volume. dataPaths is a list of
 // paths that contain the data to import; a sub-list contains a single path.
+// Zilliz Cloud only.
 func (opt *BulkImportOption) WithVolumeSource(volumeName string, dataPaths ...[]string) *BulkImportOption {
 	opt.VolumeName = volumeName
 	opt.DataPaths = dataPaths
@@ -101,6 +120,7 @@ func (opt *BulkImportOption) WithVolumeSource(volumeName string, dataPaths ...[]
 }
 
 // WithProjectDatabase sets the Zilliz Cloud project database routing fields.
+// Zilliz Cloud only.
 func (opt *BulkImportOption) WithProjectDatabase(projectID, regionID string) *BulkImportOption {
 	opt.ProjectID = projectID
 	opt.RegionID = regionID
@@ -108,6 +128,7 @@ func (opt *BulkImportOption) WithProjectDatabase(projectID, regionID string) *Bu
 }
 
 // WithToken sets the short-term cloud credential token.
+// Zilliz Cloud only.
 func (opt *BulkImportOption) WithToken(token string) *BulkImportOption {
 	opt.Token = token
 	return opt
@@ -149,6 +170,7 @@ func NewBulkImportOption(uri string,
 // NewCloudBulkImportOption returns import option for cloud import API.
 // objectUrls (plural) is preferred; objectURL (singular) is kept for
 // backward compatibility and deprecated.
+// Zilliz Cloud only.
 func NewCloudBulkImportOption(uri string,
 	collectionName string,
 	apiKey string,
@@ -170,6 +192,7 @@ func NewCloudBulkImportOption(uri string,
 
 // NewCloudBulkImportOptionV2 returns import option for the cloud import API
 // with the plural object URLs form.
+// Zilliz Cloud only.
 func NewCloudBulkImportOptionV2(uri string,
 	collectionName string,
 	apiKey string,
@@ -224,10 +247,12 @@ func BulkImport(ctx context.Context, option *BulkImportOption) (*BulkImportRespo
 type ListImportJobsOption struct {
 	URL            string `json:"-"`
 	CollectionName string `json:"collectionName"`
-	ClusterID      string `json:"clusterId,omitempty"`
-	APIKey         string `json:"-"`
-	PageSize       int    `json:"pageSize,omitempty"`
-	CurrentPage    int    `json:"currentPage,omitempty"`
+	// ClusterID is the Zilliz Cloud cluster ID.
+	// Zilliz Cloud only.
+	ClusterID   string `json:"clusterId,omitempty"`
+	APIKey      string `json:"-"`
+	PageSize    int    `json:"pageSize,omitempty"`
+	CurrentPage int    `json:"currentPage,omitempty"`
 }
 
 func (opt *ListImportJobsOption) WithAPIKey(key string) *ListImportJobsOption {
@@ -303,6 +328,8 @@ type GetImportProgressOption struct {
 	URL   string `json:"-"`
 	JobID string `json:"jobId"`
 	// optional
+	// ClusterID is the Zilliz Cloud cluster ID.
+	// Zilliz Cloud only.
 	ClusterID string `json:"clusterId"`
 	APIKey    string `json:"-"`
 }
@@ -323,6 +350,9 @@ func NewGetImportProgressOption(uri string, jobID string) *GetImportProgressOpti
 	}
 }
 
+// NewCloudGetImportProgressOption returns an option for the Zilliz Cloud
+// import progress API.
+// Zilliz Cloud only.
 func NewCloudGetImportProgressOption(uri string, jobID string, apiKey string, clusterID string) *GetImportProgressOption {
 	return &GetImportProgressOption{
 		URL:       uri,
@@ -385,8 +415,10 @@ func GetImportProgress(ctx context.Context, option *GetImportProgressOption) (*G
 }
 
 type CommitImportOption struct {
-	URL       string `json:"-"`
-	JobID     string `json:"jobId"`
+	URL   string `json:"-"`
+	JobID string `json:"jobId"`
+	// ClusterID is the Zilliz Cloud cluster ID.
+	// Zilliz Cloud only.
 	ClusterID string `json:"clusterId,omitempty"`
 	APIKey    string `json:"-"`
 }
@@ -407,6 +439,9 @@ func NewCommitImportOption(uri string, jobID string) *CommitImportOption {
 	}
 }
 
+// NewCloudCommitImportOption returns an option for the Zilliz Cloud commit
+// import API.
+// Zilliz Cloud only.
 func NewCloudCommitImportOption(uri string, jobID string, apiKey string, clusterID string) *CommitImportOption {
 	return &CommitImportOption{
 		URL:       uri,
@@ -446,8 +481,10 @@ func CommitImport(ctx context.Context, option *CommitImportOption) (*CommitImpor
 }
 
 type AbortImportOption struct {
-	URL       string `json:"-"`
-	JobID     string `json:"jobId"`
+	URL   string `json:"-"`
+	JobID string `json:"jobId"`
+	// ClusterID is the Zilliz Cloud cluster ID.
+	// Zilliz Cloud only.
 	ClusterID string `json:"clusterId,omitempty"`
 	APIKey    string `json:"-"`
 }
@@ -468,6 +505,9 @@ func NewAbortImportOption(uri string, jobID string) *AbortImportOption {
 	}
 }
 
+// NewCloudAbortImportOption returns an option for the Zilliz Cloud abort
+// import API.
+// Zilliz Cloud only.
 func NewCloudAbortImportOption(uri string, jobID string, apiKey string, clusterID string) *AbortImportOption {
 	return &AbortImportOption{
 		URL:       uri,
