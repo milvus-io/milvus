@@ -251,8 +251,7 @@ TEST_F(FileWriterTest, FinishAppliesAndRestoresThreadIoPriority) {
     const auto restore = folly::makeGuard([&] {
         EXPECT_EQ(syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, original), 0);
     });
-    FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
-    FileWriter::SetBufferSize(kBufferSize);
+    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, kBufferSize);
     const io::Priority priorities[] = {
         io::Priority::HIGH,
         io::Priority::MIDDLE,
@@ -306,8 +305,7 @@ TEST_F(FileWriterTest, FinishAppliesAndRestoresThreadIoPriority) {
 TEST_F(FileWriterTest, FinishRestoresThreadIoPriorityOnIoError) {
     const auto original = syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0);
     ASSERT_GE(original, 0);
-    FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
-    FileWriter::SetBufferSize(kBufferSize);
+    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, kBufferSize);
     for (const bool has_tail : {false, true}) {
         SCOPED_TRACE(has_tail ? "flush error" : "fdatasync error");
         const auto filename = (test_dir_ / "sync_priority_error.txt").string();

@@ -681,7 +681,7 @@ TEST(ChunkWriterPlanTest, MatchesImmediateSerializationAcrossWriterTypes) {
     char directory[] = "/tmp/milvus-writer-plan-XXXXXX";
     ASSERT_NE(mkdtemp(directory), nullptr);
     const auto cleanup = folly::makeGuard([&] {
-        FileWriter::SetMode(old_mode);
+        FileWriter::Configure(old_mode, FileWriter::GetBufferSize());
         AsyncFileIO::SetBackend(old_backend);
         std::filesystem::remove_all(directory);
     });
@@ -722,7 +722,7 @@ TEST(ChunkWriterPlanTest, MatchesImmediateSerializationAcrossWriterTypes) {
             AsyncFileIO::SetBackend(backend);
             for (auto mode : {FileWriter::WriteMode::BUFFERED,
                               FileWriter::WriteMode::DIRECT}) {
-                FileWriter::SetMode(mode);
+                FileWriter::Configure(mode, FileWriter::GetBufferSize());
                 auto target = std::make_shared<CountingMmapTarget>(
                     std::string(directory) + "/data",
                     false,

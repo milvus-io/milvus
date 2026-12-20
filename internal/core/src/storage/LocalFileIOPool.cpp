@@ -70,7 +70,6 @@ RunLocalFileWriteAsync(std::function<void()> operation,
     co_await RunLocalFileIOAsync(std::move(operation), priority);
 }
 
-
 LocalFileIOPool&
 LocalFileIOPool::GetInstance() {
     static LocalFileIOPool instance;

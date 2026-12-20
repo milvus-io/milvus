@@ -853,8 +853,7 @@ TEST_F(PositionedFileWriterAsyncTest, NativePriorityAndPartialSubmission) {
         expect_idle = true;
     };
     for (bool idle : {false, true}) {
-        auto status = UpdateAsyncFileIOConfig("io_uring", idle);
-        ASSERT_EQ(status.error_code, 0);
+        AsyncFileIO::SetLowPriorityIdle(idle);
         expect_idle = idle;
         for (int i = 0; i < 3; ++i) {
             EXPECT_EQ(blockingWait(backend->Write(fd,
@@ -1254,8 +1253,9 @@ TEST_F(PositionedFileWriterAsyncTest, BackendSelectionIsPinnedPerWriter) {
 TEST_F(PositionedFileWriterAsyncTest,
        BackendConfigValidationDoesNotPublishInvalidState) {
     const auto previous_mode = FileWriter::GetMode();
-    const auto restore =
-        folly::makeGuard([&] { FileWriter::SetMode(previous_mode); });
+    const auto previous_size = FileWriter::GetBufferSize();
+    const auto restore = folly::makeGuard(
+        [&] { FileWriter::Configure(previous_mode, previous_size); });
     CDiskWriteConfig config{
         "buffered", 64, 0, {100000, 81920, 327680, -1, -1, -1}, "pool"};
     auto status = InitDiskFileWriterConfig(config);

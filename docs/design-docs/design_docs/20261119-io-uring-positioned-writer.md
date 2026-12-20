@@ -8,18 +8,27 @@ and error handling.
 
 ## Configuration
 
+The first four keys are internal QueryNode settings under
+`queryNode.segcore.load.localFileIO`. They are omitted from the shipped YAML
+templates. The previous `common.diskWriteBackend` and
+`common.diskWriteLowPriorityIdle` keys follow the same fallback rules as
+`common.diskWriteMode`. A legacy value takes effect when the corresponding
+new key is absent or has its default value. Remove the legacy key when
+migrating to avoid overriding an explicit default.
+
 | Setting | Effect |
 | --- | --- |
-| `common.diskWriteBackend` | Defaults to `pool`. Select `io_uring` on Linux to submit open, write and close through liburing. Each writer captures the setting at creation. |
-| `common.diskWriteLowPriorityIdle` | Defaults to true. Only a LOW write with effective LOW scheduling priority sets `IOPRIO_CLASS_IDLE`. All other SQEs keep priority zero. Disabling the option also leaves LOW at zero. Changes apply to the next SQE on open files. |
-| `common.diskWriteMode` | Selects buffered or direct writes. An explicit per-file mode takes precedence. Otherwise HIGH uses buffered I/O. |
-| `common.diskWriteNumThreads` | Sets the dedicated local executor size. Zero selects the shared async executor. The ring has its own request limit. |
+| `writeBackend` | Defaults to `pool`. Select `io_uring` on Linux to submit open, write and close through liburing. Each writer captures the setting at creation. |
+| `writeLowPriorityIdle` | Defaults to true. Only a LOW write with effective LOW scheduling priority sets `IOPRIO_CLASS_IDLE`. All other SQEs keep priority zero. Disabling the option also leaves LOW at zero. Changes apply to the next SQE on open files. |
+| `writeMode` | Selects buffered or direct writes. An explicit per-file mode takes precedence. Otherwise HIGH uses buffered I/O. |
+| `threadPoolSizeRatio` | Sets dedicated local workers per effective CPU, default 1, capped at 1024 workers. Zero selects the shared async executor. The ring has its own request limit. |
 | `queryNode.mmap.writeback` | Requests a final data sync for buffered mmap chunks. LOW temporarily uses thread-local IDLE during sync. The guard never spans a coroutine suspension. |
 
-Changing the backend or LOW hint preserves the worker pool and rate credits.
-An invalid backend leaves both settings unchanged. If a full refresh failed,
-the next update retries it under the same lock. The device scheduler may
-ignore the hint, and buffered writeback may lose the submitting priority.
+QueryNode applies all settings together after registering watchers and on
+each change. An invalid backend is rejected before mutating native state.
+Unchanged rate settings retain the available credits and any outstanding
+advance. The device scheduler may ignore the hint, and buffered writeback
+may lose the submitting priority.
 
 ## File lifecycle
 
