@@ -539,14 +539,15 @@ PositionedFileWriter::PositionedFileWriter(
     size_t file_size,
     io::Priority priority,
     std::optional<FileWriter::WriteMode> mode,
-    std::optional<LoadOrder> order)
+    std::optional<LoadOrder> order,
+    AsyncFileIO::Backend backend)
     : PositionedFileWriter(DeferredOpen{},
                            std::move(filename),
                            file_size,
                            priority,
                            mode,
                            order,
-                           AsyncFileIO::GetBackend()) {
+                           backend) {
     auto& io = AsyncFileIO::GetInstance(async_backend_);
     SetDescriptor(folly::coro::blockingWait(
         io.Open(filename_.c_str(), OpenFlags(), ResolveOrder(nullptr))));

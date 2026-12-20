@@ -829,12 +829,14 @@ ManifestGroupTranslator::get_cells_via_async_pipeline(
     AsyncLoadPipelineOptions options{
         .read_window_bytes = static_cast<size_t>(async_read_window_bytes_),
         .load_priority = load_priority_};
+    const auto backend = storage::AsyncFileIO::GetBackend();
     if (use_mmap_) {
-        options.finalization_executor_provider =
-            storage::GetLocalFileWriteExecutor;
+        options.finalization_executor_provider = [backend] {
+            return storage::GetLocalFileWriteExecutor(backend);
+        };
     }
     auto finalize_cell =
-        [this, priority, order](
+        [this, priority, order, backend](
             const std::vector<std::shared_ptr<arrow::Table>>& tables,
             const int64_t cid,
             const folly::CancellationToken& token) {
@@ -842,7 +844,7 @@ ManifestGroupTranslator::get_cells_via_async_pipeline(
                 tables,
                 static_cast<milvus::cachinglayer::cid_t>(cid),
                 priority,
-                {token, order});
+                {token, order, backend});
         };
     co_return co_await LoadCellsAsync(ctx,
                                       segment_id_,

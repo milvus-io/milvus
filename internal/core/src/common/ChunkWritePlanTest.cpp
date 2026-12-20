@@ -30,6 +30,11 @@
 namespace milvus {
 class ChunkWritePlanTestAccessor {
  public:
+    static bool
+    UsingIoUring(const MmapChunkTarget& target) {
+        return target.file_writer_->UsingIoUring();
+    }
+
     static void
     CopyTo(const ChunkWritePlan& plan, size_t offset, void* data, size_t size) {
         ASSERT_LT(offset, plan.Size());
@@ -159,6 +164,40 @@ TEST_F(ChunkWritePlanFileTest,
             }
             EXPECT_FALSE(std::filesystem::exists(path));
         }
+    }
+}
+
+TEST_F(ChunkWritePlanFileTest, BackendSwitchBetweenDispatchAndOpen) {
+    using Backend = AsyncFileIO::Backend;
+    LocalFileIOPool::GetInstance().Configure(1);
+    for (auto backend : {Backend::Pool, Backend::IoUring}) {
+        AsyncFileIO::SetBackend(backend);
+        const ChunkWriteContext context{};
+        const bool native = AsyncFileIO::GetInstance(backend).UsingIoUring();
+        AsyncFileIO::SetBackend(backend == Backend::Pool ? Backend::IoUring
+                                                         : Backend::Pool);
+        EXPECT_EQ(bool(GetLocalFileWriteExecutor(context.backend)), !native);
+        auto check = [&](MmapChunkTarget& target) {
+            EXPECT_EQ(ChunkWritePlanTestAccessor::UsingIoUring(target), native);
+            target.write("ok", 2);
+            EXPECT_EQ(std::string(target.release(), 2), "ok");
+        };
+        const auto mode = MmapChunkWritebackMode::Disabled;
+        MmapChunkTarget sync((dir_ / "sync").string(),
+                             false,
+                             4096,
+                             io::Priority::LOW,
+                             mode,
+                             context);
+        check(sync);
+        auto async = folly::coro::blockingWait(
+            MmapChunkTarget::CreateAsync((dir_ / "async").string(),
+                                         false,
+                                         4096,
+                                         io::Priority::LOW,
+                                         mode,
+                                         context));
+        check(*async);
     }
 }
 

@@ -84,6 +84,8 @@ enum class MmapChunkWritebackMode {
 struct ChunkWriteContext {
     folly::CancellationToken token;
     std::optional<storage::LoadOrder> order;
+    // Scheduling and open must agree even if configuration changes mid-load.
+    storage::AsyncFileIO::Backend backend = storage::AsyncFileIO::GetBackend();
 };
 
 class MmapChunkTarget : public ChunkTarget {
@@ -96,8 +98,13 @@ class MmapChunkTarget : public ChunkTarget {
                                  MmapChunkWritebackMode::Disabled,
                              const ChunkWriteContext& context = {})
         : MmapChunkTarget(std::move(file_path), populate, cap, context.token) {
-        file_writer_ = std::make_unique<storage::PositionedFileWriter>(
-            file_path_, cap_, io_prio, std::nullopt, context.order);
+        file_writer_ =
+            std::make_unique<storage::PositionedFileWriter>(file_path_,
+                                                            cap_,
+                                                            io_prio,
+                                                            std::nullopt,
+                                                            context.order,
+                                                            context.backend);
         if (writeback_mode == MmapChunkWritebackMode::FdatasyncOnFinish) {
             file_writer_->SetFdatasyncOnFinish();
         }
@@ -141,6 +148,7 @@ class MmapChunkTarget : public ChunkTarget {
  private:
     friend class ArrayChunkWriter;
     friend class ChunkBitmap;
+    friend class ChunkWritePlanTestAccessor;
 
     MmapChunkTarget(std::string file_path,
                     bool populate,

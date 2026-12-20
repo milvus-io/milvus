@@ -371,7 +371,8 @@ class PositionedFileWriter {
         size_t file_size,
         io::Priority priority = io::Priority::MIDDLE,
         std::optional<FileWriter::WriteMode> mode = std::nullopt,
-        std::optional<LoadOrder> order = std::nullopt);
+        std::optional<LoadOrder> order = std::nullopt,
+        AsyncFileIO::Backend backend = AsyncFileIO::GetBackend());
 
     static folly::coro::Task<std::unique_ptr<PositionedFileWriter>>
     OpenAsync(std::string filename,
