@@ -1122,9 +1122,25 @@ class SegmentInternalInterface : public SegmentInterface {
     milvus::proto::segcore::SegmentLoadInfo load_info_;
 
     mutable std::shared_mutex mutex_;
-    // fieldID -> std::pair<num_rows, avg_size>
-    std::unordered_map<FieldId, std::pair<int64_t, int64_t>>
-        variable_fields_avg_size_;  // bytes;
+    // Keep exact totals so the average is independent of batch boundaries.
+    struct VariableFieldStats {
+        int64_t rows = 0;
+        int64_t total_bytes = 0;
+
+        int64_t
+        AvgSize() const {
+            return rows == 0 ? 0 : total_bytes / rows;
+        }
+    };
+    std::unordered_map<FieldId, VariableFieldStats> variable_field_stats_;
+
+    // The caller holds mutex_ when concurrent updates are possible.
+    VariableFieldStats
+    GetVariableFieldStatsUnlocked(FieldId field_id) const {
+        auto it = variable_field_stats_.find(field_id);
+        return it == variable_field_stats_.end() ? VariableFieldStats{}
+                                                 : it->second;
+    }
 
     std::unordered_map<FieldId, std::shared_ptr<index::JsonKeyStats>>
         json_stats_;
