@@ -7765,39 +7765,98 @@ TEST(SealedSegmentCowState, ClearDataCancelsIndexWarmupBeforeDeletion) {
     DeleteSegment(segment.release());
 }
 
+class JsonStatsWarmupTestAccessor {
+ public:
+    static std::unique_ptr<index::JsonKeyStats>
+    MakeStats(std::shared_ptr<CacheSlot<index::BsonInvertedIndex>> slot) {
+        storage::FileManagerContext ctx;
+        ctx.fieldDataMeta = {1, 2, 3, 101, {}};
+        ctx.fieldDataMeta.field_schema.set_data_type(
+            proto::schema::DataType::JSON);
+        ctx.indexMeta = {3, 101, 57095, 1};
+        auto stats = std::make_unique<index::JsonKeyStats>(ctx, true);
+        stats->bson_index_cache_slot_ = std::move(slot);
+        return stats;
+    }
+};
+
 namespace {
 
 // Block inside a real CacheSlot prefetch so the worker retains the slot when
-// the segment drops its reference. No timing assumptions about scheduling.
-template <typename Cell>
+// the segment drops its reference. Always release workers on assertion failure.
+struct WarmupWorkers {
+    cachinglayer::internal::DList cache{false, {}, {}, {}, {}};
+    std::shared_ptr<folly::CPUThreadPoolExecutor> pool =
+        std::make_shared<folly::CPUThreadPoolExecutor>(2);
+    std::promise<void> resume;
+    std::shared_future<void> gate = resume.get_future().share();
+
+    ~WarmupWorkers() {
+        resume.set_value();
+        pool->join();
+    }
+
+    template <typename Cell>
+    auto
+    MakeSlot(
+        CacheWarmupPolicy policy,
+        typename index::SingleCellIndexStorageTranslator<Cell>::LoadFn load) {
+        using namespace std::chrono_literals;
+        auto config = index::test::TestIndexCacheConfig();
+        config.meta.cache_warmup_policy = policy;
+        auto slot = std::make_shared<CacheSlot<Cell>>(
+            std::make_unique<index::SingleCellIndexStorageTranslator<Cell>>(
+                std::move(config), false, std::move(load)),
+            &cache,
+            false,
+            false,
+            false,
+            5s,
+            5s);
+        folly::coro::blockingWait(slot->Warmup(nullptr, pool));
+        return slot;
+    }
+
+    template <typename Cell>
+    auto
+    Start() {
+        using namespace std::chrono_literals;
+        auto started =
+            std::make_shared<std::promise<folly::CancellationToken>>();
+        auto token = started->get_future();
+        auto slot = MakeSlot<Cell>(
+            CacheWarmupPolicy_Async,
+            [started, gate = gate](
+                OpContext* ctx) -> folly::coro::Task<std::unique_ptr<Cell>> {
+                started->set_value(ctx->cancellation_token);
+                EXPECT_EQ(gate.wait_for(15s), std::future_status::ready);
+                co_yield folly::coro::co_stopped_may_throw;
+            });
+        return std::make_pair(std::move(slot), std::move(token));
+    }
+};
+
 auto
-StartIndexWarmup(cachinglayer::internal::DList& cache,
-                 const std::shared_ptr<folly::CPUThreadPoolExecutor>& pool,
-                 std::shared_future<void> resume) {
-    using namespace std::chrono_literals;
-    auto started = std::make_shared<std::promise<folly::CancellationToken>>();
-    auto token = started->get_future();
-    auto config = index::test::TestIndexCacheConfig();
-    config.meta.cache_warmup_policy = CacheWarmupPolicy_Async;
-    auto load =
-        [started,
-         resume](OpContext* ctx) -> folly::coro::Task<std::unique_ptr<Cell>> {
-        started->set_value(ctx->cancellation_token);
-        EXPECT_EQ(resume.wait_for(15s), std::future_status::ready);
-        // The test observes cancellation before letting either worker exit.
-        co_yield folly::coro::co_stopped_may_throw;
-    };
-    auto slot = std::make_shared<CacheSlot<Cell>>(
-        std::make_unique<index::SingleCellIndexStorageTranslator<Cell>>(
-            std::move(config), false, std::move(load)),
-        &cache,
-        false,
-        false,
-        false,
-        5s,
-        5s);
-    folly::coro::blockingWait(slot->Warmup(nullptr, pool));
-    return std::make_pair(std::move(slot), std::move(token));
+CreateJsonWarmupSegment() {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto json = schema->AddDebugField("json", DataType::JSON);
+    schema->set_primary_field_id(pk);
+    return std::make_pair(CreateSealedSegment(schema), json);
+}
+
+auto
+InstallPkAndJsonStatsWarmup(ChunkedSegmentSealedImpl& segment,
+                            FieldId json,
+                            WarmupWorkers& workers) {
+    auto [pk_slot, pk_started] =
+        workers.Start<storagev2translator::PkIndexCell>();
+    auto [json_slot, json_started] = workers.Start<index::JsonKeyStats>();
+    auto runtime = segment.TestCloneMutableRuntimeResourceState();
+    runtime->pk_index_slot = std::move(pk_slot);
+    runtime->json_stats[json] = std::move(json_slot);
+    segment.TestPublishRuntimeResourceState(std::move(runtime));
+    return std::make_pair(std::move(pk_started), std::move(json_started));
 }
 
 }  // namespace
@@ -7806,30 +7865,12 @@ TEST(SealedSegmentCowState, ReleaseCancelsPkAndJsonStatsWarmup) {
     using namespace std::chrono_literals;
     for (bool clear_data : {false, true}) {
         SCOPED_TRACE(clear_data);
-        cachinglayer::internal::DList cache(false, {}, {}, {}, {});
-        auto pool = std::make_shared<folly::CPUThreadPoolExecutor>(2);
-        std::promise<void> resume;
-        auto gate = resume.get_future().share();
-        auto finish = folly::makeGuard([&] {
-            resume.set_value();
-            pool->join();
-        });
-        auto schema = std::make_shared<Schema>();
-        auto pk = schema->AddDebugField("pk", DataType::INT64);
-        auto json = schema->AddDebugField("json", DataType::JSON);
-        schema->set_primary_field_id(pk);
-        auto segment = CreateSealedSegment(schema);
+        WarmupWorkers workers;
+        auto [segment, json] = CreateJsonWarmupSegment();
         auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
         ASSERT_NE(sealed, nullptr);
-        auto [pk_slot, pk_started] =
-            StartIndexWarmup<storagev2translator::PkIndexCell>(
-                cache, pool, gate);
-        auto [json_slot, json_started] =
-            StartIndexWarmup<index::JsonKeyStats>(cache, pool, gate);
-        auto runtime = sealed->TestCloneMutableRuntimeResourceState();
-        runtime->pk_index_slot = std::move(pk_slot);
-        runtime->json_stats[json] = std::move(json_slot);
-        sealed->TestPublishRuntimeResourceState(std::move(runtime));
+        auto [pk_started, json_started] =
+            InstallPkAndJsonStatsWarmup(*sealed, json, workers);
         ASSERT_EQ(pk_started.wait_for(5s), std::future_status::ready);
         ASSERT_EQ(json_started.wait_for(5s), std::future_status::ready);
         auto pk_token = pk_started.get();
@@ -7849,6 +7890,88 @@ TEST(SealedSegmentCowState, ReleaseCancelsPkAndJsonStatsWarmup) {
         }
         EXPECT_TRUE(pk_token.isCancellationRequested());
         EXPECT_TRUE(json_token.isCancellationRequested());
+    }
+}
+
+TEST(SealedSegmentCowState, LastViewCancelsPrivatePkAndJsonStatsWarmup) {
+    using namespace std::chrono_literals;
+    for (bool readopt_older : {false, true}) {
+        SCOPED_TRACE(readopt_older);
+        WarmupWorkers workers;
+        auto [segment, json] = CreateJsonWarmupSegment();
+        auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+        ASSERT_NE(sealed, nullptr);
+        auto older = sealed->PinReadState();
+        auto newer = older->PinReadState();
+        auto [pk_started, json_started] =
+            InstallPkAndJsonStatsWarmup(*newer, json, workers);
+        ASSERT_EQ(pk_started.wait_for(5s), std::future_status::ready);
+        ASSERT_EQ(json_started.wait_for(5s), std::future_status::ready);
+        auto pk_token = pk_started.get();
+        auto json_token = json_started.get();
+
+        auto sibling = newer->PinReadState();
+        if (readopt_older) {
+            sealed->AdoptReadState(*newer);
+            sealed->AdoptReadState(*older);
+        }
+        DeleteSegment(newer.release());
+        EXPECT_FALSE(pk_token.isCancellationRequested());
+        EXPECT_FALSE(json_token.isCancellationRequested());
+        DeleteSegment(sibling.release());
+        EXPECT_TRUE(pk_token.isCancellationRequested());
+        EXPECT_TRUE(json_token.isCancellationRequested());
+    }
+}
+
+TEST(SealedSegmentCowState, DiscardedJsonStatsCancelBsonWarmup) {
+    using namespace std::chrono_literals;
+    WarmupWorkers workers;
+    auto [slot, started] = workers.Start<index::BsonInvertedIndex>();
+    ASSERT_EQ(started.wait_for(5s), std::future_status::ready);
+    auto token = started.get();
+    auto stats = JsonStatsWarmupTestAccessor::MakeStats(std::move(slot));
+    EXPECT_FALSE(token.isCancellationRequested());
+    stats.reset();
+    EXPECT_TRUE(token.isCancellationRequested());
+}
+
+TEST(SealedSegmentCowState, OwnerCancelsBsonWarmupAcrossJsonStatsPublication) {
+    using namespace std::chrono_literals;
+    for (bool load_late : {false, true}) {
+        SCOPED_TRACE(load_late);
+        WarmupWorkers workers;
+        auto [segment, json] = CreateJsonWarmupSegment();
+        auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+        ASSERT_NE(sealed, nullptr);
+        auto [inner, started] = workers.Start<index::BsonInvertedIndex>();
+        ASSERT_EQ(started.wait_for(5s), std::future_status::ready);
+        auto token = started.get();
+
+        folly::CancellationSource bson_warmup;
+        auto outer = workers.MakeSlot<index::JsonKeyStats>(
+            load_late ? CacheWarmupPolicy_Disable : CacheWarmupPolicy_Sync,
+            [inner = std::move(inner),
+             cancel = bson_warmup.getToken()](OpContext*) mutable
+            -> folly::coro::Task<std::unique_ptr<index::JsonKeyStats>> {
+                auto stats =
+                    JsonStatsWarmupTestAccessor::MakeStats(std::move(inner));
+                stats->BindBsonWarmupCancellation(cancel);
+                co_return stats;
+            });
+        auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+        runtime->json_stats[json] = RuntimeIndexSlot<index::JsonKeyStats>(
+            outer, std::move(bson_warmup));
+        sealed->TestPublishRuntimeResourceState(std::move(runtime));
+        auto retained = sealed->PinReadState();
+        EXPECT_FALSE(token.isCancellationRequested());
+        DeleteSegment(segment.release());
+        EXPECT_EQ(outer->IsCached(0), !load_late);
+        EXPECT_EQ(token.isCancellationRequested(), !load_late);
+        // A retained view can still open a cold cell. Registration must
+        // observe retirement even if the callback is installed afterwards.
+        ASSERT_NE(retained->GetJsonStats(nullptr, json), nullptr);
+        EXPECT_TRUE(token.isCancellationRequested());
     }
 }
 

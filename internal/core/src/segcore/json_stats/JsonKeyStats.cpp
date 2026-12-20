@@ -628,7 +628,22 @@ JsonKeyStats::JsonKeyStats(const storage::FileManagerContext& ctx,
     }
 }
 
+void
+JsonKeyStats::BindBsonWarmupCancellation(
+    const folly::CancellationToken& token) {
+    if (bson_index_cache_slot_ && token.canBeCancelled()) {
+        // Registration also invokes the callback if retirement won the race.
+        bson_warmup_cancel_.emplace(
+            token, [slot = bson_index_cache_slot_] { slot->CancelWarmup(); });
+    }
+}
+
 JsonKeyStats::~JsonKeyStats() {
+    // A failed or discarded load may never register the callback.
+    bson_warmup_cancel_.reset();
+    if (bson_index_cache_slot_) {
+        bson_index_cache_slot_->CancelWarmup();
+    }
     bson_inverted_index_.reset();
     bson_index_cache_slot_.reset();
     // Destructors are implicitly noexcept: the throwing remove_all overload

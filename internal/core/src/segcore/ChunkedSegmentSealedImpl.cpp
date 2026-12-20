@@ -1231,7 +1231,7 @@ ChunkedSegmentSealedImpl::init_storage_v2_timestamp_index(
     }
 }
 
-std::shared_ptr<cachinglayer::CacheSlot<storagev2translator::PkIndexCell>>
+RuntimeIndexSlot<storagev2translator::PkIndexCell>
 ChunkedSegmentSealedImpl::BuildPkIndexSlot(
     const std::shared_ptr<ChunkStorage>& column,
     DataType data_type,
@@ -1241,9 +1241,10 @@ ChunkedSegmentSealedImpl::BuildPkIndexSlot(
     std::unique_ptr<cachinglayer::Translator<storagev2translator::PkIndexCell>>
         translator = std::make_unique<storagev2translator::PkIndexTranslator>(
             id_, column, data_type, is_sorted_by_pk_, warmup);
-    auto slot = Manager::GetInstance()
-                    .CreateCacheSlot<storagev2translator::PkIndexCell>(
-                        std::move(translator), op_ctx);
+    RuntimeIndexSlot<storagev2translator::PkIndexCell> slot =
+        Manager::GetInstance()
+            .CreateCacheSlot<storagev2translator::PkIndexCell>(
+                std::move(translator), op_ctx);
     if (eager) {
         auto cell_holder =
             cachinglayer::SemiInlineGet(slot->PinCells(op_ctx, {0}));
@@ -6203,13 +6204,9 @@ static void
 CancelIndexWarmup(const RuntimeResourceState& runtime) {
     runtime.indexes.CancelWarmup();
     // The system PK index and JSON stats warm up outside the inventory.
-    if (runtime.pk_index_slot) {
-        runtime.pk_index_slot->CancelWarmup();
-    }
+    runtime.pk_index_slot.CancelWarmup();
     for (const auto& [_, stats] : runtime.json_stats) {
-        if (stats) {
-            stats->CancelWarmup();
-        }
+        stats.CancelWarmup();
     }
 }
 
@@ -7450,7 +7447,7 @@ ChunkedSegmentSealedImpl::BuildTextIndexFromFiles(
                                                    std::move(factory));
 }
 
-std::shared_ptr<cachinglayer::CacheSlot<index::JsonKeyStats>>
+RuntimeIndexSlot<index::JsonKeyStats>
 ChunkedSegmentSealedImpl::BuildJsonKeyStatsIndex(
     milvus::OpContext* op_ctx,
     const std::shared_ptr<milvus::proto::indexcgo::LoadJsonKeyIndexInfo>&
@@ -7492,8 +7489,11 @@ ChunkedSegmentSealedImpl::BuildJsonKeyStatsIndex(
     auto fs = milvus::segcore::GetDefaultArrowFileSystem();
     AssertInfo(fs != nullptr, "arrow file system is null");
 
+    // The BSON slot has its own prefetch worker and may be created after
+    // this runtime retires. Keep its cancellation independent of demand I/O.
+    folly::CancellationSource bson_warmup;
     milvus::segcore::storagev2translator::JsonStatsLoadInfo load_info{
-        segment_instance_uid(), id_, shard};
+        segment_instance_uid(), id_, shard, bson_warmup.getToken()};
     std::unique_ptr<
         milvus::cachinglayer::Translator<milvus::index::JsonKeyStats>>
         translator = std::make_unique<
@@ -7502,9 +7502,10 @@ ChunkedSegmentSealedImpl::BuildJsonKeyStatsIndex(
             info_proto,
             std::move(remote_chunk_manager),
             std::move(fs));
-    auto cache_slot =
+    RuntimeIndexSlot<index::JsonKeyStats> cache_slot(
         milvus::cachinglayer::Manager::GetInstance().CreateCacheSlot(
-            std::move(translator), op_ctx);
+            std::move(translator), op_ctx),
+        std::move(bson_warmup));
 
     CheckCancellation(
         op_ctx, id_, "ChunkedSegmentSealedImpl::BuildJsonKeyStatsIndex()");
@@ -8994,8 +8995,7 @@ ChunkedSegmentSealedImpl::load_field_data_common(
     milvus::OpContext* op_ctx,
     bool is_replace,
     StagedStateCommitter& committer) {
-    std::shared_ptr<cachinglayer::CacheSlot<storagev2translator::PkIndexCell>>
-        pk_index_slot;
+    RuntimeIndexSlot<storagev2translator::PkIndexCell> pk_index_slot;
     const auto primary_id =
         schema_snapshot->get_primary_field_id().value_or(FieldId(-1));
     for (auto& [field_meta, column, staged_geometry_cache] : bindings) {

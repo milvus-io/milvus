@@ -169,6 +169,7 @@ JsonStatsTranslator::get_cells(
             },
             milvus::ScopedTimer::LogLevel::Info);
         stats->Load(milvus::tracer::TraceContext{}, config, ctx);
+        stats->BindBsonWarmupCancellation(load_info_.bson_warmup_token);
     }
 
     CheckCancellation(

@@ -60,6 +60,7 @@
 #include "common/VectorArray.h"
 #include "common/protobuf_utils.h"
 #include "fmt/core.h"
+#include "folly/CancellationToken.h"
 #include "folly/FBVector.h"
 #include "google/protobuf/message.h"
 #include "index/Families.h"
@@ -137,6 +138,69 @@ CheckStructProviderNotDropped(const SealedFieldLayout& schema,
                               const std::string& struct_name,
                               int64_t segment_id);
 
+// A prefetch worker can keep the CacheSlot alive after all views drop it.
+// Runtime clones share this owner separately from the worker's slot reference.
+template <typename Cell>
+class RuntimeIndexSlot {
+    using Slot = cachinglayer::CacheSlot<Cell>;
+
+    struct Owner {
+        std::shared_ptr<Slot> slot;
+        folly::CancellationSource nested_warmup;
+
+        void
+        CancelWarmup() const {
+            slot->CancelWarmup();
+            nested_warmup.requestCancellation();
+        }
+
+        ~Owner() {
+            CancelWarmup();
+        }
+    };
+
+ public:
+    RuntimeIndexSlot(std::nullptr_t = nullptr) {
+    }
+
+    RuntimeIndexSlot(std::shared_ptr<Slot> slot,
+                     folly::CancellationSource nested_warmup =
+                         folly::CancellationSource::invalid()) {
+        if (slot) {
+            owner_ = std::make_shared<Owner>(std::move(slot),
+                                             std::move(nested_warmup));
+        }
+    }
+
+    void
+    CancelWarmup() const {
+        if (owner_) {
+            owner_->CancelWarmup();
+        }
+    }
+
+    Slot*
+    operator->() const {
+        return owner_->slot.get();
+    }
+
+    explicit
+    operator bool() const {
+        return owner_ != nullptr;
+    }
+
+    bool
+    operator==(const RuntimeIndexSlot&) const = default;
+
+    void
+    reset() {
+        owner_.reset();
+    }
+
+ private:
+    std::shared_ptr<Owner> owner_;
+};
+
 // Per-generation runtime state. All sealed index families share one
 // inventory; its slots and metadata are copied and published together.
 //
@@ -167,16 +231,14 @@ struct RuntimeResourceState {
     std::unordered_map<FieldId, std::shared_ptr<const VecIndexConfig>>
         vec_binlog_config;
     std::unordered_map<FieldId, std::string> text_lob_paths;
-    std::unordered_map<
-        FieldId,
-        std::shared_ptr<milvus::cachinglayer::CacheSlot<index::JsonKeyStats>>>
+    std::unordered_map<FieldId, RuntimeIndexSlot<index::JsonKeyStats>>
         json_stats;
     std::shared_ptr<milvus_storage::api::Reader> reader;
     std::shared_ptr<TimestampData> timestamps;
     std::shared_ptr<const TimestampIndex> timestamp_index;
     std::shared_ptr<CacheSlot<storagev2translator::TimestampIndexCell>>
         timestamp_index_slot;
-    std::shared_ptr<CacheSlot<storagev2translator::PkIndexCell>> pk_index_slot;
+    RuntimeIndexSlot<storagev2translator::PkIndexCell> pk_index_slot;
     std::shared_ptr<const OffsetMap> virtual_pk2offset;
     std::unordered_set<FieldId> mmap_field_ids;
     struct VariableFieldSize {
@@ -1967,7 +2029,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                        milvus::OpContext* op_ctx = nullptr,
                        PublishMode publish_mode = PublishMode::Drain);
 
-    std::shared_ptr<cachinglayer::CacheSlot<index::JsonKeyStats>>
+    RuntimeIndexSlot<index::JsonKeyStats>
     BuildJsonKeyStatsIndex(
         milvus::OpContext* op_ctx,
         const std::shared_ptr<milvus::proto::indexcgo::LoadJsonKeyIndexInfo>&
@@ -2529,7 +2591,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                                     size_t num_rows,
                                     const std::string& warmup_policy = "");
 
-    std::shared_ptr<CacheSlot<storagev2translator::PkIndexCell>>
+    RuntimeIndexSlot<storagev2translator::PkIndexCell>
     BuildPkIndexSlot(const std::shared_ptr<ChunkStorage>& column,
                      DataType data_type,
                      bool eager,

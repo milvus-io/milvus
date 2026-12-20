@@ -78,9 +78,15 @@ existing snapshots retain their original entry.
 
 Clearing or deleting the owning segment requests warmup cancellation for its published
 inventory, system PK index and JSON stats slots. A read-state fork can share entries with other
-views and can also load its own indexes. Releasing a fork leaves shared entries alone. When
-the last reference to an inventory entry goes away, it cancels any remaining warmup, including
-for a private index that the owning segment never adopted. Retirement never opens a lazy index.
+views and can also load its own indexes. Releasing a fork leaves shared entries alone.
+The last view to drop an inventory entry or a `RuntimeIndexSlot` cancels any remaining
+warmup, including for indexes the owning segment never adopted. Prefetch workers hold the
+underlying cache slot independently of the views. Retirement never opens a lazy index.
+
+The JSON stats slot also carries a cancellation token for the nested BSON index. After
+loading the stats, the translator binds the BSON slot to this token before publishing the
+outer cell. If the runtime has already retired, the callback runs immediately. Discarding
+an unpublished `JsonKeyStats` also cancels BSON warmup, even if binding never completed.
 
 Both eager and lazy entries keep their result in `resolved_`. An eager entry is ready at construction.
 A lazy entry serializes initialization with a small mutex. Waiters check their own cancellation token

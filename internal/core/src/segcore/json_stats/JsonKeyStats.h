@@ -53,6 +53,7 @@
 #include "common/bson_view.h"
 #include "common/jsmn.h"
 #include "common/protobuf_utils.h"
+#include "folly/CancellationToken.h"
 #include "folly/FBVector.h"
 #include "glog/logging.h"
 #include "index/Meta.h"
@@ -79,6 +80,7 @@ class BuildKeyStatsAccessor;
 class TraverseJsonForBuildStatsAccessor;
 class JsonStatsProjectionTestAccessor;
 class JsonStatsScanTestAccessor;
+class JsonStatsWarmupTestAccessor;
 
 namespace milvus::index {
 
@@ -130,6 +132,10 @@ class JsonKeyStats {
         size_t json_stats_max_batch_bytes = kJsonStatsMaxBatchBytes);
 
     ~JsonKeyStats();
+
+    // Called after Load, before the outer cell becomes visible to readers.
+    void
+    BindBsonWarmupCancellation(const folly::CancellationToken& token);
 
  public:
     // Build/persist/load methods used directly by indexbuilder and segment loading.
@@ -807,6 +813,7 @@ class JsonKeyStats {
     // cache slot for bson inverted index when using translator
     std::shared_ptr<milvus::cachinglayer::CacheSlot<BsonInvertedIndex>>
         bson_index_cache_slot_;
+    std::optional<folly::CancellationCallback> bson_warmup_cancel_;
 
     milvus::proto::common::LoadPriority load_priority_;
     // some meta cache for searching
@@ -845,6 +852,7 @@ class JsonKeyStats {
     friend class ::BuildKeyStatsAccessor;
     friend class ::JsonStatsProjectionTestAccessor;
     friend class ::JsonStatsScanTestAccessor;
+    friend class ::JsonStatsWarmupTestAccessor;
 };
 
 }  // namespace milvus::index
