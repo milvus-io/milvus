@@ -197,6 +197,7 @@ ChunkWritePlan::WriteAsync(storage::PositionedFileWriter& writer) const {
     };
     if (!uring || size_ <= kBlockBytes) {
         Buffer scratch(nullptr, std::free);
+        storage::io::WriteRateLimiter::WaitState waits;
         for (size_t offset = 0; offset < size_;) {
             if (token.isCancellationRequested()) {
                 ThrowInfo(ErrorCode::FollyCancel, "Chunk plan write cancelled");
@@ -204,9 +205,11 @@ ChunkWritePlan::WriteAsync(storage::PositionedFileWriter& writer) const {
             const auto bytes = std::min(kBlockBytes, size_ - offset);
             const auto* data = block_data(offset, bytes, scratch);
             if (uring) {
-                co_await writer.WriteAtAsync(offset, data, bytes, token);
+                co_await writer.WriteAtAsync(
+                    offset, data, bytes, token, &waits);
             } else {
-                writer.WriteAt(offset, data, bytes, token);
+                // The finalizer may occupy the only local file worker.
+                writer.WriteAt(offset, data, bytes, token, &waits);
             }
             offset += bytes;
         }
@@ -219,6 +222,7 @@ ChunkWritePlan::WriteAsync(storage::PositionedFileWriter& writer) const {
             folly::cancellation_token_merge(token, failure.getToken());
         auto worker = [&]() -> folly::coro::Task<void> {
             Buffer scratch(nullptr, std::free);
+            storage::io::WriteRateLimiter::WaitState waits;
             try {
                 while (!write_token.isCancellationRequested()) {
                     const auto offset =
@@ -229,7 +233,7 @@ ChunkWritePlan::WriteAsync(storage::PositionedFileWriter& writer) const {
                     const auto bytes = std::min(kBlockBytes, size_ - offset);
                     const auto* data = block_data(offset, bytes, scratch);
                     co_await writer.WriteAtAsync(
-                        offset, data, bytes, write_token);
+                        offset, data, bytes, write_token, &waits);
                 }
             } catch (...) {
                 failure.requestCancellation();

@@ -124,9 +124,11 @@ PositionedWriteWithRateLimit(int fd,
                              const void* data,
                              size_t nbyte,
                              size_t file_offset,
-                             const folly::CancellationToken& token = {}) {
+                             const folly::CancellationToken& token = {},
+                             io::WriteRateLimiter::WaitState* waits = nullptr) {
     size_t bytes_to_write = nbyte;
-    io::WriteRateLimiter::WaitState wait_state;
+    io::WriteRateLimiter::WaitState local;
+    auto& wait_state = waits ? *waits : local;
     while (bytes_to_write != 0) {
         const auto allowed_bytes = rate_limiter.AcquireWithWait(
             bytes_to_write, wait_state, alignment_bytes, priority, token);
@@ -729,10 +731,12 @@ void
 PositionedFileWriter::WriteAt(size_t file_offset,
                               const void* data,
                               size_t size,
-                              const folly::CancellationToken& token) {
+                              const folly::CancellationToken& token,
+                              io::WriteRateLimiter::WaitState* waits) {
     // A synchronous pool caller may already own the only local worker.
     if (UsingIoUring()) {
-        folly::coro::blockingWait(WriteAtAsync(file_offset, data, size, token));
+        folly::coro::blockingWait(
+            WriteAtAsync(file_offset, data, size, token, waits));
         return;
     }
     const auto write = PrepareWrite(file_offset, data, size);
@@ -745,14 +749,16 @@ PositionedFileWriter::WriteAt(size_t file_offset,
         write.data,
         write.size,
         file_offset,
-        token);
+        token,
+        waits);
 }
 
 folly::coro::Task<void>
 PositionedFileWriter::WriteAtAsync(size_t file_offset,
                                    const void* data,
                                    size_t size,
-                                   folly::CancellationToken token) {
+                                   folly::CancellationToken token,
+                                   io::WriteRateLimiter::WaitState* waits) {
     token = folly::cancellation_token_merge(
         token, co_await folly::coro::co_current_cancellation_token);
     const auto report_cancelled = [this] {
@@ -769,7 +775,8 @@ PositionedFileWriter::WriteAtAsync(size_t file_offset,
             use_direct_io_ ? FileWriter::ALIGNMENT_BYTES : 1;
         auto* current = static_cast<const char*>(write.data);
         auto remaining = write.size;
-        io::WriteRateLimiter::WaitState wait_state;
+        io::WriteRateLimiter::WaitState local;
+        auto& wait_state = waits ? *waits : local;
         size_t allowed = 0;
         while (remaining != 0) {
             // Short writes and EINTR consume only the bytes actually written.
