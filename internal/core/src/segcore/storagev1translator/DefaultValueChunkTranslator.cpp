@@ -421,6 +421,7 @@ DefaultValueChunkTranslator::get_cells_async(
     const auto priority = ResolveLoadPriority(ctx);
     const auto order = storage::GetLoadOrder(
         co_await folly::coro::co_current_executor, ctx, priority);
+    const ChunkWriteContext context{token, order};
     auto load = [&]() -> CellResults {
         std::vector<std::pair<milvus::cachinglayer::cid_t,
                               std::unique_ptr<milvus::Chunk>>>
@@ -441,7 +442,7 @@ DefaultValueChunkTranslator::get_cells_async(
                                           num_rows,
                                           fmt::format("_cell_{}", cid),
                                           priority,
-                                          {token, order});
+                                          context);
                 chunk = milvus::make_chunk_from_buffer(field_meta_, buffer, 0);
             } else if (can_share_buffer_) {
                 // Fixed-width types: share the pre-built buffer, override row count
@@ -470,8 +471,8 @@ DefaultValueChunkTranslator::get_cells_async(
     };
     if (struct_offsets_ && use_mmap_ && !mmap_dir_path_.empty()) {
         CellResults result;
-        co_await storage::RunLocalFileWriteAsync([&] { result = load(); },
-                                                 priority);
+        co_await storage::RunLocalFileWriteAsync(
+            [&] { result = load(); }, priority, context.backend);
         co_return result;
     }
     co_return load();

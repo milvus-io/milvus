@@ -18,7 +18,7 @@ migrating to avoid overriding an explicit default.
 
 | Setting | Effect |
 | --- | --- |
-| `writeBackend` | Defaults to `pool`. Select `io_uring` on Linux to submit open, write and close through liburing. Each writer captures the setting at creation. |
+| `writeBackend` | Defaults to `pool`. Select `io_uring` on Linux to submit open, write and close through liburing. Loads that dispatch mmap finalization capture the backend before dispatch and use it to open the file. Other writers pin the backend at creation. |
 | `writeLowPriorityIdle` | Defaults to true. Only a LOW write with effective LOW scheduling priority sets `IOPRIO_CLASS_IDLE`. All other SQEs keep priority zero. Disabling the option also leaves LOW at zero. Changes apply to the next SQE on open files. |
 | `writeMode` | Selects buffered or direct writes. An explicit per-file mode takes precedence. Otherwise HIGH uses buffered I/O. |
 | `threadPoolSizeRatio` | Sets dedicated local workers per effective CPU, default 1, capped at 1024 workers. Zero selects the shared async executor. The ring has its own request limit. |
