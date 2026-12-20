@@ -53,6 +53,7 @@ class IndexInventory {
      public:
         Entry(IndexCapabilityEntry meta, index::IndexPtr index);
         Entry(IndexRegistration registration, Factory factory);
+        ~Entry();
 
         const IndexRegistration&
         registration() const {
@@ -101,6 +102,9 @@ class IndexInventory {
 
     std::vector<IndexRegistration>
     Entries(FieldId field_id) const;
+
+    std::vector<IndexKey>
+    Keys(IndexKind kind) const;
 
     // Retain all entries without resolving them, for post-publication retirement.
     std::vector<std::shared_ptr<Entry>>

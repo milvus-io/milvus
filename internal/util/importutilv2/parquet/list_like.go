@@ -17,6 +17,8 @@
 package parquet
 
 import (
+	"strings"
+
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"golang.org/x/exp/constraints"
@@ -454,7 +456,7 @@ func readStringListLikeData(field *schemapb.FieldSchema, listReader *listLikeArr
 		if stringReader.IsNull(i) {
 			return "", WrapNullElementErr(field)
 		}
-		val := stringReader.Value(i)
+		val := strings.Clone(stringReader.Value(i))
 		if err := checkValue(val); err != nil {
 			return val, err
 		}

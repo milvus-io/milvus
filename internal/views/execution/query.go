@@ -103,38 +103,6 @@ func (t *Query) Prepare() error {
 	return nil
 }
 
-func (t *Query) Execute(manager *segments.Manager, selected []segments.Segment) error {
-	tr := timerecord.NewTimeRecorderWithTrace(t.ctx, "QueryTask")
-
-	retrievePlan, err := t.prepareRetrieve()
-	if err != nil {
-		return err
-	}
-	defer retrievePlan.Delete()
-	t.readUsage, err = t.collectReadUsage(selected)
-	if err != nil {
-		return err
-	}
-	// A materialize task's segments take the Arrow path, its reply's format.
-	var opts []segments.RetrieveOption
-	if t.materialize {
-		opts = append(opts, segments.WithArrowTransport())
-	}
-	results, err := segments.RetrieveSelectedSegments(t.ctx, retrievePlan, t.req, selected, opts...)
-	// The Arrow transport hands back records that MaterializeArrowSelection
-	// reads below -- the reduce only records which rows won. They are
-	// owned here, not by the pipeline, and must be released on every path --
-	// including the error returns below, hence a defer rather than an explicit
-	// release after the reduce.
-	defer segments.ReleaseRecords(results)
-
-	if err != nil {
-		return err
-	}
-
-	return t.reduceRetrieved(manager, results, retrievePlan, tr)
-}
-
 func (t *Query) collectReadUsage(selected []segments.Segment) (*internalpb.QueryReadUsage, error) {
 	if selected == nil || !t.req.GetReq().GetCollectQueryReadUsage() {
 		return nil, nil
@@ -158,6 +126,10 @@ func (t *Query) prepareRetrieve() (*segcore.RetrievePlan, error) {
 			return nil, err
 		}
 	}
+	// record the calc_distance flag once from the already-parsed plan so the
+	// segments layer picks the right transport without re-unmarshalling the
+	// serialized expr plan (see segments.shouldUseArrowTransport).
+	retrievePlan.SetReturnDistance(t.plan.GetQuery().GetCalcDistance().GetReturnDistance())
 	takeAllowed := RetrieveTakeForOutputAllowed(t.req.GetReq(), t.plan)
 	retrievePlan.SetTakeForOutputAllowed(takeAllowed)
 
@@ -165,7 +137,6 @@ func (t *Query) prepareRetrieve() (*segcore.RetrievePlan, error) {
 }
 
 func (t *Query) reduceRetrieved(manager *segments.Manager, results []segments.RetrieveSegmentResult, retrievePlan *segcore.RetrievePlan, tr *timerecord.TimeRecorder) error {
-	var err error
 	beforeReduce := time.Now()
 
 	reduceResults := make([]*segcorepb.RetrieveResults, 0, len(results))
@@ -187,17 +158,8 @@ func (t *Query) reduceRetrieved(manager *segments.Manager, results []segments.Re
 		// empty gather; nil means "protobuf path" unambiguously.
 		arrowRecords = nil
 	}
-	var reducedResult *segcorepb.RetrieveResults
-	var arrowSelection *queryutil.ArrowSelection
-	if t.queryChain != nil {
-		reducedResult, err = segments.RunQueryScanPipeline(t.ctx, t.req, t.collection.Schema(), t.queryChain, results, retrievePlan)
-	} else {
-		reducedResult, arrowSelection, err = segments.RunQNQueryPipeline(
-			t.ctx, t.req, t.collection.Schema(), t.plan,
-			reduceResults, arrowRecords, querySegments, manager, retrievePlan,
-		)
-	}
 
+	reducedResult, arrowSelection, err := segments.RunQNQueryPipeline(t.ctx, t.req, t.collection.Schema(), t.plan, reduceResults, arrowRecords, querySegments, manager, retrievePlan)
 	metrics.QueryNodeReduceLatency.WithLabelValues(
 		paramtable.GetStringNodeID(),
 		contextutil.GetQueryLabel(t.ctx),
@@ -236,6 +198,12 @@ func (t *Query) finishRetrieve(reducedResult *segcorepb.RetrieveResults, arrowSe
 		return err
 	}
 	cost.ServiceTime = tr.ElapseSpan().Milliseconds()
+
+	// calc_distance: compute the per-row distance column on the reduced result
+	// and append it as a synthetic field. No-op unless the plan requests it.
+	if err := applyCalcDistanceToResult(reducedResult, t.plan.GetQuery(), t.collection.Schema(), t.req.GetReq().GetOutputFieldsId()); err != nil {
+		return err
+	}
 
 	t.result = &internalpb.RetrieveResults{
 		Base: &commonpb.MsgBase{

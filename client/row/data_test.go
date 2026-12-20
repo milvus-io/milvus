@@ -52,7 +52,7 @@ func (s *RowsSuite) TestColumnCreatorsRejectInvalidSchemas() {
 				if dim != "" {
 					field.TypeParams = map[string]string{entity.TypeParamDim: dim}
 				}
-				creator := getColumnCreators(entity.NewSchema().WithField(field))["vector"]
+				creator := getColumnCreators(entity.NewSchema().WithField(field), nil)["vector"]
 				col, err := creator(1)
 				s.Nil(col)
 				s.Error(err)
@@ -63,7 +63,7 @@ func (s *RowsSuite) TestColumnCreatorsRejectInvalidSchemas() {
 		entity.NewField().WithName("array").WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeJSON),
 		entity.NewField().WithName("array").WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeStruct),
 	} {
-		col, err := getColumnCreators(entity.NewSchema().WithField(field))["array"](1)
+		col, err := getColumnCreators(entity.NewSchema().WithField(field), nil)["array"](1)
 		s.Nil(col)
 		s.Error(err)
 	}
@@ -79,7 +79,7 @@ func (s *RowsSuite) TestColumnCreatorsStructAndSparseArray() {
 			entity.NewField().WithName("age").WithDataType(entity.FieldTypeInt64))),
 	}
 	for _, field := range fields {
-		col, err := getColumnCreators(entity.NewSchema().WithField(field))[field.Name](2)
+		col, err := getColumnCreators(entity.NewSchema().WithField(field), nil)[field.Name](2)
 		s.Require().NoError(err)
 		s.Equal(field.Name, col.Name())
 		s.Zero(col.Len())
@@ -184,6 +184,173 @@ func (s *RowsSuite) TestDynamicSchema() {
 		)
 		s.NoError(err)
 	})
+	s.Run("auto id and dynamic keys", func() {
+		schema := entity.NewSchema().WithDynamicFieldEnabled(true).
+			WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true).WithIsAutoID(true)).
+			WithField(entity.NewField().WithName("$meta").WithDataType(entity.FieldTypeJSON).WithIsDynamic(true))
+		cols, err := AnyToColumns([]any{map[string]any{"id": int64(7), "extra": "first"}, map[string]any{"other": true}}, false, schema)
+		s.Require().NoError(err)
+		s.Require().Len(cols, 1)
+		fd := cols[0].FieldData()
+		s.True(fd.GetIsDynamic())
+		s.Equal([][]byte{[]byte(`{"extra":"first"}`), []byte(`{"other":true}`)}, fd.GetScalars().GetJsonData().GetData())
+	})
+}
+
+func (s *RowsSuite) TestOmittedFields() {
+	structSchema := entity.NewStructSchema().WithField(entity.NewField().WithName("age").WithDataType(entity.FieldTypeInt64))
+	schema := entity.NewSchema().
+		WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true)).
+		WithField(entity.NewField().WithName("s").WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeStruct).
+			WithNullable(true).WithStructSchema(structSchema)).
+		WithField(entity.NewField().WithName("label").WithDataType(entity.FieldTypeVarChar).WithNullable(true)).
+		WithField(entity.NewField().WithName("rank").WithDataType(entity.FieldTypeInt64).WithDefaultValueLong(10))
+
+	populated := map[string]any{"id": int64(1), "s": map[string]any{"age": []int64{12}}, "label": "one", "rank": int64(0)}
+	omitted := map[string]any{"id": int64(2)}
+	for _, tc := range []struct {
+		name  string
+		rows  []any
+		valid []bool
+	}{
+		{"omitted last", []any{populated, omitted}, []bool{true, false}},
+		{"omitted first", []any{omitted, populated}, []bool{false, true}},
+		{"omitted in two earlier rows", []any{omitted, omitted, populated}, []bool{false, false, true}},
+	} {
+		s.Run(tc.name, func() {
+			cols, err := AnyToColumns(tc.rows, false, schema)
+			s.Require().NoError(err)
+			s.Require().Len(cols, 4)
+			for _, col := range cols {
+				s.Equal(len(tc.rows), col.Len(), col.Name())
+				fd := col.FieldData()
+				switch col.Name() {
+				case "s":
+					children := fd.GetStructArrays().GetFields()
+					s.Require().Len(children, 1)
+					s.Equal(tc.valid, children[0].GetScalars().GetValidData())
+				case "label":
+					s.Equal(tc.valid, fd.GetScalars().GetValidData())
+				case "rank":
+					s.Equal(tc.valid, fd.GetScalars().GetValidData())
+					s.Equal([]int64{0}, fd.GetScalars().GetLongData().GetData())
+				}
+			}
+		})
+	}
+	s.Run("omitted throughout", func() {
+		cols, err := AnyToColumns([]any{omitted, omitted}, false, schema)
+		s.Require().NoError(err)
+		s.Require().Len(cols, 1)
+		s.Equal("id", cols[0].Name())
+		s.Equal(2, cols[0].Len())
+	})
+	s.Run("required field mixed presence", func() {
+		for _, rows := range [][]any{{omitted, map[string]any{}}, {map[string]any{}, omitted}} {
+			_, err := AnyToColumns(rows, false, schema)
+			s.ErrorContains(err, "row 1")
+			s.ErrorContains(err, `"id"`)
+		}
+	})
+	s.Run("required field omitted throughout defers to server", func() {
+		cols, err := AnyToColumns([]any{map[string]any{}, map[string]any{}}, false, schema)
+		s.Require().NoError(err)
+		s.Empty(cols)
+	})
+	s.Run("invalid optional field schema", func() {
+		schema := entity.NewSchema().WithField(entity.NewField().WithName("s").WithDataType(entity.FieldTypeArray).
+			WithElementType(entity.FieldTypeStruct).WithNullable(true))
+		_, err := AnyToColumns([]any{omitted, populated}, false, schema)
+		s.ErrorContains(err, "struct schema is required")
+	})
+}
+
+func (s *RowsSuite) TestDefaultValueValidity() {
+	schema := entity.NewSchema().
+		WithField(entity.NewField().WithName("point").WithDataType(entity.FieldTypeGeometry).WithDefaultValueString("POINT (0 0)")).
+		WithField(entity.NewField().WithName("rank").WithDataType(entity.FieldTypeInt64).WithDefaultValueLong(10))
+	valid := map[string]any{"point": "POINT (1 2)", "rank": int64(0)}
+	null := map[string]any{"point": nil, "rank": nil}
+	absent := map[string]any{}
+	for _, tc := range []struct {
+		name string
+		rows []any
+		mask []bool
+	}{
+		{"valid", []any{valid, valid}, nil},
+		{"absent first", []any{absent, valid}, []bool{false, true}},
+		{"absent last", []any{valid, absent}, []bool{true, false}},
+		{"null first", []any{null, valid}, []bool{false, true}},
+		{"null last", []any{valid, null}, []bool{true, false}},
+	} {
+		s.Run(tc.name, func() {
+			cols, err := AnyToColumns(tc.rows, false, schema)
+			s.Require().NoError(err)
+			s.Require().Len(cols, 2)
+			for _, col := range cols {
+				s.Equal(tc.mask != nil, col.Nullable(), col.Name())
+				s.Equal(tc.mask, col.FieldData().GetScalars().GetValidData(), col.Name())
+			}
+		})
+	}
+}
+
+func (s *RowsSuite) TestKeepAutoIDPk() {
+	schema := entity.NewSchema().WithField(entity.NewField().WithName("id").
+		WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true).WithIsAutoID(true))
+	absent := map[string]any{}
+	present := map[string]any{"id": int64(7)}
+	cols, err := AnyToColumns([]any{absent, absent}, true, schema)
+	s.Require().NoError(err)
+	s.Empty(cols)
+	cols, err = AnyToColumns([]any{present, present}, true, schema)
+	s.Require().NoError(err)
+	s.Require().Len(cols, 1)
+	s.Equal([]int64{7, 7}, cols[0].FieldData().GetScalars().GetLongData().GetData())
+	for _, rows := range [][]any{{present, absent}, {absent, present}} {
+		_, err := AnyToColumns(rows, true, schema)
+		s.ErrorContains(err, "row 1")
+		s.ErrorContains(err, `"id"`)
+	}
+}
+
+func (s *RowsSuite) TestOmittedFunctionOutput() {
+	schema := entity.NewSchema().
+		WithField(entity.NewField().WithName("text").WithDataType(entity.FieldTypeVarChar)).
+		WithField(entity.NewField().WithName("sparse").WithDataType(entity.FieldTypeSparseVector)).
+		WithFunction(entity.NewFunction().WithType(entity.FunctionTypeBM25).WithInputFields("text").WithOutputFields("sparse"))
+	cols, err := AnyToColumns([]any{map[string]any{"text": "first"}, map[string]any{"text": "second"}}, false, schema)
+	s.Require().NoError(err)
+	s.Require().Len(cols, 1)
+	s.Equal("text", cols[0].Name())
+	s.Equal(2, cols[0].Len())
+
+	sparseVal, err := entity.NewSliceSparseEmbedding([]uint32{0}, []float32{1.0})
+	s.Require().NoError(err)
+	withSparse := map[string]any{"text": "first", "sparse": sparseVal}
+	withoutSparse := map[string]any{"text": "second"}
+	for _, rows := range [][]any{{withSparse, withoutSparse}, {withoutSparse, withSparse}} {
+		_, err := AnyToColumns(rows, false, schema)
+		s.ErrorContains(err, "row 1")
+		s.ErrorContains(err, `"sparse"`)
+	}
+}
+
+func (s *RowsSuite) TestConvertOptionsOrder() {
+	schema := entity.NewSchema().
+		WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true).WithIsAutoID(true)).
+		WithField(entity.NewField().WithName("b").WithDataType(entity.FieldTypeInt64)).
+		WithField(entity.NewField().WithName("a").WithDataType(entity.FieldTypeVarChar))
+
+	cols, err := AnyToColumnsWithOptions([]any{map[string]any{"id": int64(7), "b": int64(1), "a": "x"}}, ConvertOptions{
+		KeepAutoIDPk: true,
+		Schema:       schema,
+	})
+	s.Require().NoError(err)
+	s.Require().Len(cols, 3)
+	s.Equal("id", cols[0].Name())
+	s.Equal("b", cols[1].Name())
+	s.Equal("a", cols[2].Name())
 }
 
 func (s *RowsSuite) TestParseFields() {
@@ -519,7 +686,7 @@ func (s *RowsSuite) TestColumnCreatorsAllScalarTypes() {
 	for _, dataType := range scalarTypes {
 		s.Run(dataType.Name(), func() {
 			field := entity.NewField().WithName("f").WithDataType(dataType)
-			creator := getColumnCreators(entity.NewSchema().WithField(field))["f"]
+			creator := getColumnCreators(entity.NewSchema().WithField(field), nil)["f"]
 			s.Require().NotNil(creator)
 			col, err := creator(1)
 			s.Require().NoError(err)

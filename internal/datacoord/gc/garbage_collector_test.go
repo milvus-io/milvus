@@ -518,7 +518,7 @@ func cleanupOSS(chunkManager *storage.RemoteChunkManager, bucket, root string) {
 	cli.RemoveBucket(context.TODO(), bucket)
 }
 
-func createMetaForRecycleUnusedIndexes(catalog metastore.DataCoordCatalog) (*meta.Meta, *index.IndexMeta) {
+func createMetaForRecycleUnusedIndexes(catalog metastore.GenericCatalog) (*meta.Meta, *index.IndexMeta) {
 	var (
 		ctx    = context.Background()
 		collID = UniqueID(100)
@@ -585,31 +585,23 @@ func createMetaForRecycleUnusedIndexes(catalog metastore.DataCoordCatalog) (*met
 
 func TestGarbageCollector_recycleUnusedIndexes(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
-		catalog := catalogmocks.NewDataCoordCatalog(t)
-		catalog.On("DropIndex",
-			mock.Anything,
-			mock.Anything,
-			mock.Anything,
-		).Return(nil)
+		catalog := catalogmocks.NewGenericCatalog(t)
+		catalog.On("Update", mock.Anything, catalogmocks.DropOf(metastore.IndexType)).Return(nil)
 		m, im := createMetaForRecycleUnusedIndexes(catalog)
 		gc := NewGarbageCollector(m, nil, GcOption{IndexMeta: im})
 		gc.recycleUnusedIndexes(context.TODO(), nil)
 	})
 
 	t.Run("fail", func(t *testing.T) {
-		catalog := catalogmocks.NewDataCoordCatalog(t)
-		catalog.On("DropIndex",
-			mock.Anything,
-			mock.Anything,
-			mock.Anything,
-		).Return(errors.New("fail"))
+		catalog := catalogmocks.NewGenericCatalog(t)
+		catalog.On("Update", mock.Anything, catalogmocks.DropOf(metastore.IndexType)).Return(errors.New("fail"))
 		m, im := createMetaForRecycleUnusedIndexes(catalog)
 		gc := NewGarbageCollector(m, nil, GcOption{IndexMeta: im})
 		gc.recycleUnusedIndexes(context.TODO(), nil)
 	})
 }
 
-func createMetaForRecycleUnusedSegIndexes(catalog metastore.DataCoordCatalog) (*meta.Meta, *snapshot.SnapshotTestMetas) {
+func createMetaForRecycleUnusedSegIndexes(catalog metastore.GenericCatalog) (*meta.Meta, *snapshot.SnapshotTestMetas) {
 	var (
 		ctx    = context.Background()
 		collID = UniqueID(100)
@@ -741,14 +733,8 @@ func TestGarbageCollector_recycleUnusedSegIndexes(t *testing.T) {
 		mockChunkManager := mocks.NewChunkManager(t)
 		mockChunkManager.EXPECT().RootPath().Return("root")
 		mockChunkManager.EXPECT().Remove(mock.Anything, mock.Anything).Return(nil)
-		catalog := catalogmocks.NewDataCoordCatalog(t)
-		catalog.On("DropSegmentIndex",
-			mock.Anything,
-			mock.Anything,
-			mock.Anything,
-			mock.Anything,
-			mock.Anything,
-		).Return(nil)
+		catalog := catalogmocks.NewGenericCatalog(t)
+		catalog.On("Update", mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(nil)
 		m, dm := createMetaForRecycleUnusedSegIndexes(catalog)
 		gc := NewGarbageCollector(m, nil, GcTestDomainOption(dm, GcOption{
 			Cli: mockChunkManager,
@@ -760,17 +746,11 @@ func TestGarbageCollector_recycleUnusedSegIndexes(t *testing.T) {
 	})
 
 	t.Run("fail", func(t *testing.T) {
-		catalog := catalogmocks.NewDataCoordCatalog(t)
+		catalog := catalogmocks.NewGenericCatalog(t)
 		mockChunkManager := mocks.NewChunkManager(t)
 		mockChunkManager.EXPECT().RootPath().Return("root")
 		mockChunkManager.EXPECT().Remove(mock.Anything, mock.Anything).Return(nil)
-		catalog.On("DropSegmentIndex",
-			mock.Anything,
-			mock.Anything,
-			mock.Anything,
-			mock.Anything,
-			mock.Anything,
-		).Return(errors.New("fail"))
+		catalog.On("Update", mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(errors.New("fail"))
 		m, dm := createMetaForRecycleUnusedSegIndexes(catalog)
 		gc := NewGarbageCollector(m, nil, GcTestDomainOption(dm, GcOption{
 			Cli: mockChunkManager,
@@ -789,8 +769,8 @@ func TestGarbageCollector_recycleUnusedSegIndexes(t *testing.T) {
 			buildID = UniqueID(2000)
 		)
 
-		catalog := catalogmocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().DropSegmentIndex(mock.Anything, collID, partID, segID, buildID).Return(nil)
+		catalog := catalogmocks.NewGenericCatalog(t)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(nil)
 
 		store := metacache.NewMetaStore(nil)
 		im := &index.IndexMeta{
@@ -855,7 +835,7 @@ func TestGarbageCollector_recycleUnusedSegIndexes(t *testing.T) {
 			buildID = UniqueID(2000)
 		)
 
-		catalog := catalogmocks.NewDataCoordCatalog(t)
+		catalog := catalogmocks.NewGenericCatalog(t)
 		store := metacache.NewMetaStore(nil)
 		im := &index.IndexMeta{
 			Catalog:          catalog,
@@ -910,8 +890,8 @@ func TestGarbageCollector_recycleUnusedSegIndexes(t *testing.T) {
 			buildID = UniqueID(2000)
 		)
 
-		catalog := catalogmocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().DropSegmentIndex(mock.Anything, collID, partID, segID, buildID).Return(nil)
+		catalog := catalogmocks.NewGenericCatalog(t)
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(nil)
 		store := metacache.NewMetaStore(nil)
 		im := &index.IndexMeta{
 			Catalog:          catalog,
@@ -1221,7 +1201,7 @@ func TestGetAllIndexFilesOfIndex_PathVersions(t *testing.T) {
 func TestGarbageCollector_recycleUnusedIndexFilesV0_TreatsMatchingV1CollectionIDAsBuildID(t *testing.T) {
 	// V1 indexes use a separate root, so a first-level dir under index_files/
 	// is always a legacy buildID candidate even if it numerically equals a v1 collectionID.
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	segIndexes := typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]]()
 
 	store := metacache.NewMetaStore(nil)
@@ -1276,7 +1256,7 @@ func TestGarbageCollector_recycleUnusedIndexFilesV0_TreatsMatchingV1CollectionID
 }
 
 func TestGarbageCollector_recycleUnusedIndexFilesV0_OnlyWalksLegacyPrefix(t *testing.T) {
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	segIndexes := typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]]()
 
 	store := metacache.NewMetaStore(nil)
@@ -1342,7 +1322,7 @@ func TestGarbageCollector_recycleUnusedIndexFilesV0_OnlyWalksLegacyPrefix(t *tes
 }
 
 func TestGarbageCollector_recycleUnusedIndexFilesV0_IgnoresV1MetadataUnderSeparatePrefix(t *testing.T) {
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	segIndexes := typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]]()
 
 	store := metacache.NewMetaStore(nil)
@@ -1431,7 +1411,7 @@ func testRecycleUnusedIndexFiles(t *testing.T, version indexpb.IndexStorePathVer
 	newMeta := func(t *testing.T) (*meta.Meta, *snapshot.SnapshotTestMetas) {
 		store := metacache.NewMetaStore(nil)
 		im := &index.IndexMeta{
-			Catalog:          catalogmocks.NewDataCoordCatalog(t),
+			Catalog:          catalogmocks.NewGenericCatalog(t),
 			SegmentIndexes:   typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]](),
 			Indexes:          map[UniqueID]map[UniqueID]*model.Index{},
 			SegmentBuildInfo: index.NewSegmentIndexBuildInfo(),
@@ -1677,31 +1657,20 @@ func testRecycleUnusedIndexFiles(t *testing.T, version indexpb.IndexStorePathVer
 func TestGarbageCollector_clearETCD(t *testing.T) {
 	checkpointCatalog := MockCheckpointCatalog(t, 1000)
 
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 
-	catalog.On("DropChannelCheckpoint",
-		mock.Anything,
-		mock.Anything,
-	).Return(nil).Maybe()
-	catalog.On("CreateSegmentIndex",
-		mock.Anything,
-		mock.Anything,
-	).Return(nil)
-	catalog.On("AlterSegmentIndexes",
-		mock.Anything,
-		mock.Anything,
-	).Return(nil)
-	catalog.On("DropSegment",
-		mock.Anything,
-		mock.Anything,
-	).Return(nil)
-	catalog.On("DropSegmentIndex",
-		mock.Anything,
-		mock.Anything,
-		mock.Anything,
-		mock.Anything,
-		mock.Anything,
-	).Return(nil).Maybe()
+	catalog.On("Update", mock.Anything, catalogmocks.DropOf(metastore.ChannelCheckpointType)).Return(nil).Maybe()
+	catalog.On("Update", mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil)
+	// batch saves of segment indexes
+	for n := 2; n <= 8; n++ {
+		args := []interface{}{mock.Anything}
+		for i := 0; i < n; i++ {
+			args = append(args, catalogmocks.SaveOf(metastore.SegmentIndexType))
+		}
+		catalog.On("Update", args...).Return(nil).Maybe()
+	}
+	catalogmocks.ExpectSegmentWrites(catalog, nil)
+	catalog.On("Update", mock.Anything, catalogmocks.DropOf(metastore.SegmentIndexType)).Return(nil).Maybe()
 
 	segments := map[UniqueID]*meta.SegmentInfo{
 		meta.SegID: {
@@ -2330,7 +2299,7 @@ func TestGarbageCollector_clearETCD(t *testing.T) {
 }
 
 func TestGarbageCollector_recycleChannelMeta(t *testing.T) {
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	store := metacache.NewMetaStore(catalog)
 
 	m := &meta.Meta{
@@ -2356,22 +2325,20 @@ func TestGarbageCollector_recycleChannelMeta(t *testing.T) {
 	gc := NewGarbageCollector(m, meta.NewMockHandlerWithMeta(m), GcOption{})
 
 	t.Run("list channel cp fail", func(t *testing.T) {
-		catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, errors.New("mock error")).Once()
+		catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(catalogmocks.ChannelCheckpointsResult(nil), errors.New("mock error")).Once()
 		gc.RecycleChannelCPMeta(context.TODO(), nil)
 		assert.Equal(t, 4, len(m.MetaStore.GetChannelCheckpoints()))
 	})
 
 	// The persisted checkpoints mirror the store, so drops are visible to
 	// the next GC round.
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).
-		RunAndReturn(func(ctx context.Context) (map[string]*msgpb.MsgPosition, error) {
-			return store.GetChannelCheckpoints(), nil
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).
+		RunAndReturn(func(context.Context, *metastore.ModelType, []string, metastore.ListOptions) (metastore.ListResult, error) {
+			return catalogmocks.ChannelCheckpointsResult(store.GetChannelCheckpoints()), nil
 		}).Times(4)
 
-	catalog.EXPECT().GcConfirm(mock.Anything, mock.Anything, mock.Anything).
-		RunAndReturn(func(ctx context.Context, collectionID int64, i2 int64) bool {
-			return collectionID == 123
-		}).Maybe()
+	// GC confirms collection 123: it has no segment left; 124 still has one.
+	store.PutSegment(&datapb.SegmentInfo{ID: 1, CollectionID: 124, PartitionID: 1})
 
 	t.Run("skip drop channel due to collection is available", func(t *testing.T) {
 		gc.RecycleChannelCPMeta(context.TODO(), nil)
@@ -2390,14 +2357,14 @@ func TestGarbageCollector_recycleChannelMeta(t *testing.T) {
 
 	t.Run("drop channel cp fail", func(t *testing.T) {
 		catalog.EXPECT().Update(mock.Anything, dropGroup).Return(nil).Once()
-		catalog.EXPECT().DropChannelCheckpoint(mock.Anything, mock.Anything).Return(errors.New("mock error")).Twice()
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.ChannelCheckpointType)).Return(errors.New("mock error")).Twice()
 		gc.RecycleChannelCPMeta(context.TODO(), nil)
 		assert.Equal(t, 4, len(m.MetaStore.GetChannelCheckpoints()))
 	})
 
 	t.Run("channel cp gc ok", func(t *testing.T) {
 		catalog.EXPECT().Update(mock.Anything, dropGroup).Return(nil).Once()
-		catalog.EXPECT().DropChannelCheckpoint(mock.Anything, mock.Anything).Return(nil).Twice()
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.ChannelCheckpointType)).Return(nil).Twice()
 		gc.RecycleChannelCPMeta(context.TODO(), nil)
 		// 123's checkpoints are GC'd (its segments are all recycled); 124's
 		// survive (GcConfirm is false) and so does the unparseable one, which
@@ -2409,13 +2376,20 @@ func TestGarbageCollector_recycleChannelMeta(t *testing.T) {
 }
 
 func TestGarbageCollector_recycleDroppedChannelFlags(t *testing.T) {
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	m := &meta.Meta{Catalog: catalog, MetaStore: metacache.NewMetaStore(catalog)}
 	gc := NewGarbageCollector(m, meta.NewMockHandlerWithMeta(m), GcOption{CheckInterval: time.Millisecond})
 
 	// A failed sweep is retried, and the first success ends the loop.
-	catalog.EXPECT().RemoveDroppedChannelFlags(mock.Anything).Return(0, errors.New("mock error")).Once()
-	catalog.EXPECT().RemoveDroppedChannelFlags(mock.Anything).Return(2, nil).Once()
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelFlagType, mock.Anything, mock.Anything).
+		Return(metastore.ListResult{}, errors.New("mock error")).Once()
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelFlagType, mock.Anything, mock.Anything).
+		Return(catalogmocks.ListResultOf([]*metastore.ChannelFlag{
+			{Channel: "ch-1", Value: metastore.ChannelFlagRemoved},
+			{Channel: "ch-2", Value: metastore.ChannelFlagRemoved},
+		}), nil).Once()
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.ChannelFlagType), catalogmocks.DropOf(metastore.ChannelFlagType)).
+		Return(nil).Once()
 	gc.recycleDroppedChannelFlags(context.TODO())
 }
 
@@ -2922,7 +2896,7 @@ func TestGarbageCollector_recycleDroppedSegments_NoIndexCollection(t *testing.T)
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			catalog := catalogmocks.NewDataCoordCatalog(t)
+			catalog := catalogmocks.NewGenericCatalog(t)
 
 			store := metacache.NewMetaStore(catalog)
 			im := &index.IndexMeta{
@@ -2992,7 +2966,7 @@ func TestGarbageCollector_recycleDroppedSegments_LoadedSegments(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			catalog := catalogmocks.NewDataCoordCatalog(t)
+			catalog := catalogmocks.NewGenericCatalog(t)
 			checkpointCatalog := MockCheckpointCatalog(t, 1000)
 
 			store := metacache.NewMetaStore(catalog)
@@ -3958,11 +3932,10 @@ func TestGarbageCollector_recycleSnapshots_OrphanCleanup(t *testing.T) {
 		mockGetDeleting := mockey.Mock((*snapshot.SnapshotMeta).GetDeletingSnapshots).Return(nil, nil).Build()
 		defer mockGetDeleting.UnPatch()
 
-		// Mock DropSnapshot internals for DropSnapshotsByCollection
-		mockSave := mockey.Mock((*datacoord.Catalog).SaveSnapshot).Return(nil).Build()
+		// Mock DropSnapshot internals for DropSnapshotsByCollection: the catalog
+		// saves and deletes of snapshot records
+		mockSave := mockey.Mock((*datacoord.Catalog).Update).Return(nil).Build()
 		defer mockSave.UnPatch()
-		mockDropCatalog := mockey.Mock((*datacoord.Catalog).DropSnapshot).Return(nil).Build()
-		defer mockDropCatalog.UnPatch()
 		mockWriter := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
 		defer mockWriter.UnPatch()
 
@@ -4021,7 +3994,7 @@ func TestGarbageCollector_recycleSnapshots_OrphanCleanup(t *testing.T) {
 		mockGetDeleting := mockey.Mock((*snapshot.SnapshotMeta).GetDeletingSnapshots).Return(nil, nil).Build()
 		defer mockGetDeleting.UnPatch()
 		// cleanExpiredPinsForCollection persists the reap via SaveSnapshot.
-		mockSave := mockey.Mock((*datacoord.Catalog).SaveSnapshot).Return(nil).Build()
+		mockSave := mockey.Mock((*datacoord.Catalog).Update).Return(nil).Build()
 		defer mockSave.UnPatch()
 
 		gc.recycleSnapshots(ctx, nil)
@@ -4053,10 +4026,8 @@ func TestGarbageCollector_recycleSnapshots_OrphanCleanup(t *testing.T) {
 		defer mockGetPending.UnPatch()
 		mockGetDeleting := mockey.Mock((*snapshot.SnapshotMeta).GetDeletingSnapshots).Return(nil, nil).Build()
 		defer mockGetDeleting.UnPatch()
-		mockSave := mockey.Mock((*datacoord.Catalog).SaveSnapshot).Return(nil).Build()
+		mockSave := mockey.Mock((*datacoord.Catalog).Update).Return(nil).Build()
 		defer mockSave.UnPatch()
-		mockDropCatalog := mockey.Mock((*datacoord.Catalog).DropSnapshot).Return(nil).Build()
-		defer mockDropCatalog.UnPatch()
 		mockWriter := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
 		defer mockWriter.UnPatch()
 
@@ -4071,7 +4042,7 @@ func TestCheckDroppedSegmentGC_CommitTimestamp(t *testing.T) {
 	checkpointCatalog := MockCheckpointCatalog(t, 1000)
 
 	t.Run("import segment not GCed when commit_timestamp > cpTimestamp", func(t *testing.T) {
-		catalog := catalogmocks.NewDataCoordCatalog(t)
+		catalog := catalogmocks.NewGenericCatalog(t)
 
 		m := &meta.Meta{
 			Catalog:   catalog,
@@ -4095,7 +4066,7 @@ func TestCheckDroppedSegmentGC_CommitTimestamp(t *testing.T) {
 	})
 
 	t.Run("import segment GCed when commit_timestamp <= cpTimestamp", func(t *testing.T) {
-		catalog := catalogmocks.NewDataCoordCatalog(t)
+		catalog := catalogmocks.NewGenericCatalog(t)
 
 		m := &meta.Meta{
 			Catalog:   catalog,
@@ -4491,7 +4462,7 @@ func TestGarbageCollector_recycleUnusedSegIndexes_BatchCatalogFailureRetriesAtom
 	cm.EXPECT().RootPath().Return("root")
 	cm.EXPECT().Remove(mock.Anything, mock.Anything).Return(nil)
 	gc := NewGarbageCollector(m, nil, GcTestDomainOption(dm, GcOption{Cli: cm}))
-	failCatalog := mockey.Mock((*datacoord.Catalog).Update).Return(errors.New("catalog unavailable")).Build()
+	failCatalog := mockey.Mock((*datacoord.Catalog).UpdateAtomic).Return(errors.New("catalog unavailable")).Build()
 	gc.RecycleUnusedSegIndexes(context.TODO(), nil)
 
 	assert.Equal(t, originalManifest, m.GetSegment(context.TODO(), 4001).GetManifestPath())
@@ -5019,7 +4990,7 @@ func TestGarbageCollectorIsPaused(t *testing.T) {
 func TestGarbageCollector_DeletingSnapshotRetriesObjectFailures(t *testing.T) {
 	ctx := t.Context()
 	for _, failManifest := range []bool{true, false} {
-		catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
 		sm, err := snapshot.NewSnapshotMeta(ctx, catalog, cm)
 		require.NoError(t, err)
@@ -5027,7 +4998,7 @@ func TestGarbageCollector_DeletingSnapshotRetriesObjectFailures(t *testing.T) {
 		gc := NewGarbageCollector(meta.NewMetaWithCollections(), nil, GcOption{Cli: cm, SnapshotMeta: sm})
 		t.Cleanup(gc.Close)
 		info := &datapb.SnapshotInfo{Id: 5000, CollectionId: 100, State: datapb.SnapshotState_SnapshotStateDeleting}
-		require.NoError(t, catalog.SaveSnapshot(ctx, info))
+		require.NoError(t, catalog.Update(ctx, metastore.SaveSnapshot(info)))
 		manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
 		manifestPath := snapshotstorage.GetSegmentManifestPath(manifestDir, 1000)
 		manifestPath2 := snapshotstorage.GetSegmentManifestPath(manifestDir, 1001)
@@ -5060,7 +5031,7 @@ func TestGarbageCollector_DeletingSnapshotRetriesObjectFailures(t *testing.T) {
 			assert.FileExists(t, metadataPath)
 		}
 		gc.recycleSnapshots(ctx, nil)
-		rows, err = catalog.ListSnapshots(ctx)
+		rows, err = metastore.ListValues[*datapb.SnapshotInfo](ctx, catalog, metastore.SnapshotType, nil)
 		assert.NoError(t, err)
 		assert.Empty(t, rows, "remove the marker only after all objects have been deleted")
 		assert.NoFileExists(t, manifestPath)
@@ -5075,7 +5046,7 @@ func TestGarbageCollector_DeletingSnapshotRetriesObjectFailures(t *testing.T) {
 
 func TestGarbageCollector_DeletingSnapshotRetriesLostDeleteResponse(t *testing.T) {
 	ctx := t.Context()
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
 	sm, err := snapshot.NewSnapshotMeta(ctx, catalog, cm)
 	require.NoError(t, err)
@@ -5083,7 +5054,7 @@ func TestGarbageCollector_DeletingSnapshotRetriesLostDeleteResponse(t *testing.T
 	gc := NewGarbageCollector(meta.NewMetaWithCollections(), nil, GcOption{Cli: cm, SnapshotMeta: sm})
 	defer gc.Close()
 	info := &datapb.SnapshotInfo{Id: 5000, CollectionId: 100, State: datapb.SnapshotState_SnapshotStateDeleting}
-	require.NoError(t, catalog.SaveSnapshot(ctx, info))
+	require.NoError(t, catalog.Update(ctx, metastore.SaveSnapshot(info)))
 	manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
 	manifestPath := snapshotstorage.GetSegmentManifestPath(manifestDir, 1000)
 	for _, file := range []string{manifestPath, metadataPath} {
@@ -5113,14 +5084,14 @@ func TestGarbageCollector_DeletingSnapshotRetriesLostDeleteResponse(t *testing.T
 	assert.NoFileExists(t, manifestPath)
 	assert.NoFileExists(t, metadataPath)
 	gc.recycleSnapshots(ctx, nil)
-	rows, err = catalog.ListSnapshots(ctx)
+	rows, err = metastore.ListValues[*datapb.SnapshotInfo](ctx, catalog, metastore.SnapshotType, nil)
 	require.NoError(t, err)
 	assert.Empty(t, rows, "a missing metadata object must not prevent retry completion")
 }
 
 func TestGarbageCollector_DeletingSnapshotRetriesCatalogCleanupFailure(t *testing.T) {
 	ctx := t.Context()
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
 	sm, err := snapshot.NewSnapshotMeta(ctx, catalog, cm)
 	require.NoError(t, err)
@@ -5128,7 +5099,7 @@ func TestGarbageCollector_DeletingSnapshotRetriesCatalogCleanupFailure(t *testin
 	gc := NewGarbageCollector(meta.NewMetaWithCollections(), nil, GcOption{Cli: cm, SnapshotMeta: sm})
 	defer gc.Close()
 	info := &datapb.SnapshotInfo{Id: 5000, CollectionId: 100, State: datapb.SnapshotState_SnapshotStateDeleting}
-	require.NoError(t, catalog.SaveSnapshot(ctx, info))
+	require.NoError(t, catalog.Update(ctx, metastore.SaveSnapshot(info)))
 	manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
 	manifestPath := snapshotstorage.GetSegmentManifestPath(manifestDir, 1000)
 	for _, file := range []string{manifestPath, metadataPath} {
@@ -5173,14 +5144,14 @@ func TestGarbageCollector_DeletingSnapshotRetriesCatalogCleanupFailure(t *testin
 	assert.NoFileExists(t, metadataPath)
 
 	gc.recycleSnapshots(ctx, nil)
-	rows, err = catalog.ListSnapshots(ctx)
+	rows, err = metastore.ListValues[*datapb.SnapshotInfo](ctx, catalog, metastore.SnapshotType, nil)
 	require.NoError(t, err)
 	assert.Empty(t, rows, "retry must remove the marker even when metadata is already gone")
 }
 
 func TestGarbageCollector_PendingSnapshotTrailingSlashPreservesNeighbor(t *testing.T) {
 	ctx := t.Context()
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
 	sm, err := snapshot.NewSnapshotMeta(ctx, catalog, cm)
 	require.NoError(t, err)
@@ -5194,7 +5165,7 @@ func TestGarbageCollector_PendingSnapshotTrailingSlashPreservesNeighbor(t *testi
 		State:            datapb.SnapshotState_SnapshotStatePending,
 		PendingStartTime: 1,
 	}
-	require.NoError(t, catalog.SaveSnapshot(ctx, info))
+	require.NoError(t, catalog.Update(ctx, metastore.SaveSnapshot(info)))
 
 	manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
 	manifestPath := snapshotstorage.GetSegmentManifestPath(manifestDir, 1000)
@@ -5206,7 +5177,7 @@ func TestGarbageCollector_PendingSnapshotTrailingSlashPreservesNeighbor(t *testi
 
 	gc.recycleSnapshots(ctx, nil)
 
-	rows, err := catalog.ListSnapshots(ctx)
+	rows, err := metastore.ListValues[*datapb.SnapshotInfo](ctx, catalog, metastore.SnapshotType, nil)
 	require.NoError(t, err)
 	assert.Empty(t, rows)
 	assert.NoFileExists(t, manifestPath)

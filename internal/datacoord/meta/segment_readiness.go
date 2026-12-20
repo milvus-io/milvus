@@ -20,6 +20,17 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+// PK-ready policy values for dataCoord.segmentPKReadyPolicy (design §5.3).
+// auto is the default and resolves pk_indexed-preferred (decision 2026-12-03);
+// the other values are explicit collection-level policies.
+const (
+	pkReadyPolicyAuto      = "auto"
+	pkReadyPolicySorted    = "sorted"
+	pkReadyPolicyPkIndexed = "pk_indexed"
+	pkReadyPolicyEither    = "either"
+	pkReadyPolicyNone      = "none"
+)
+
 // segmentReadiness is the shared write-time readiness predicate for segment
 // change staging (design §5.3). It is prepared once per collection to cache the
 // schema-derived index / sort / stats / schema requirements, then evaluates a
@@ -30,8 +41,9 @@ import (
 //   - index: every target index on the collection is Finished for the segment,
 //     unless the collection has no index requirement or the small sorted-leaf
 //     exemption applies;
-//   - sort: the segment carries the sorted flag when sort compaction is enabled
-//     and the collection is not external;
+//   - sort: the segment satisfies the collection's PK-ready policy
+//     (dataCoord.segmentPKReadyPolicy: sorted / pk_indexed / either / none)
+//     when the gate applies and the collection is not external;
 //   - stats: text / JSON-key stats have been written back (the same needDo*
 //     artifact checks also used by statsInspector, without scheduling gates);
 //   - schema: the segment's SchemaVersion is not behind the collection's.
@@ -49,9 +61,13 @@ type segmentReadiness struct {
 	HasIndex       bool
 	TargetFieldIDs []int64
 
-	// Sort term: requires the sorted flag when enableSortCompaction() and the
-	// collection is not external.
+	// Sort term: how a segment earns PK-lookup readiness. The collection-level
+	// policy (design §5.3) is resolved once from dataCoord.segmentPKReadyPolicy
+	// (auto resolves pk_indexed-preferred via EnableSortCompaction);
+	// RequireSorted is the gate boolean — none removes the gate entirely, every
+	// other policy gates on when the collection is not external.
 	RequireSorted bool
+	pkPolicy      PKLookupPolicy
 
 	// Stats term.
 	RequireTextStats     bool
@@ -76,12 +92,14 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 	if collection == nil || collection.Schema == nil {
 		return nil
 	}
+	policy := NewPKLookupPolicy(collection)
 	r := &segmentReadiness{
 		collectionID:         collection.ID,
 		collection:           collection,
 		indexMeta:            m.IndexCatalog,
 		SchemaVersion:        collection.Schema.GetVersion(),
-		RequireSorted:        EnableSortCompaction() && !collection.IsExternal(),
+		RequireSorted:        policy.mode != pkReadyPolicyNone && !collection.IsExternal(),
+		pkPolicy:             policy,
 		minRowsToEnableIndex: Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.GetAsInt64(),
 	}
 
@@ -130,7 +148,7 @@ func (r *segmentReadiness) Ready(segment *SegmentInfo) bool {
 	}
 	return r.DataReady(segment) &&
 		r.IndexReady(segment) &&
-		r.SortReady(segment) &&
+		r.PKLookupReady(segment) &&
 		r.StatsReady(segment) &&
 		r.SchemaReady(segment)
 }
@@ -182,13 +200,58 @@ func (r *segmentReadiness) smallExempt(segment *SegmentInfo) bool {
 		segment.GetNumOfRows() < r.minRowsToEnableIndex
 }
 
-// sortReady requires the sorted flag when sort compaction is enabled for the
-// collection and the collection is not external.
-func (r *segmentReadiness) SortReady(segment *SegmentInfo) bool {
+// resolvePKReadyPolicy returns the effective collection-level PK-ready policy
+// from dataCoord.segmentPKReadyPolicy (design §5.3). auto (or an empty value)
+// is the pk_indexed-preferred default (decision 2026-12-03): with sort
+// compaction enabled it resolves to either — a persisted pk_indexed artifact
+// is accepted while legacy sorted segments stay tolerated through the
+// migration window. Disabling sort compaction resolves auto to none. An
+// unknown value degrades to the legacy fallback rather than guess: an operator
+// typo never over-permits readiness.
+func resolvePKReadyPolicy() string {
+	policy := Params.DataCoordCfg.SegmentPKReadyPolicy.GetValue()
+	switch policy {
+	case pkReadyPolicySorted, pkReadyPolicyPkIndexed, pkReadyPolicyEither, pkReadyPolicyNone:
+		return policy
+	case pkReadyPolicyAuto, "": // auto: pk_indexed-preferred default
+		if EnableSortCompaction() {
+			return pkReadyPolicyEither
+		}
+		return pkReadyPolicyNone
+	default: // unknown value -> legacy fallback
+		if EnableSortCompaction() {
+			return pkReadyPolicySorted
+		}
+		return pkReadyPolicyNone
+	}
+}
+
+// PKLookupReady accepts a physical ordering or a completed system artifact
+// according to the resolved policy. A user scalar index cannot satisfy it.
+func (r *segmentReadiness) PKLookupReady(segment *SegmentInfo) bool {
 	if !r.RequireSorted {
 		return true
 	}
-	return segment.GetIsSorted()
+	// data_sorted is the legacy access path; pk_indexed is served by segment
+	// index meta (design R1/R2) — the segment index catalog, not a SegmentInfo
+	// mirror, is the authority.
+	dataSorted := segment.GetIsSorted() || segment.GetIsSortedByNamespace()
+	if r.pkPolicy.FieldID == 0 || (dataSorted && r.pkPolicy.mode == pkReadyPolicyEither) {
+		return dataSorted
+	}
+	return r.indexMeta != nil && r.indexMeta.GetPKLookupIndexReady(r.collectionID, segment.GetID(), r.pkPolicy.FieldID)
+}
+
+// PKLookupFailure reports terminal failures that cannot be repaired by
+// replacing a mix output with a sorted segment.
+func (r *segmentReadiness) PKLookupFailure(segment *SegmentInfo) (string, bool) {
+	if !r.RequireSorted || r.pkPolicy.FieldID == 0 || r.indexMeta == nil {
+		return "", false
+	}
+	if r.pkPolicy.mode == pkReadyPolicyEither && (EnableSortCompaction() || segment.GetIsSorted() || segment.GetIsSortedByNamespace()) {
+		return "", false
+	}
+	return r.indexMeta.GetPKLookupIndexFailure(r.collectionID, segment.GetID(), r.pkPolicy.FieldID)
 }
 
 // statsReady checks produced artifacts independently of scheduling eligibility.

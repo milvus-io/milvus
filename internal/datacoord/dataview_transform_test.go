@@ -107,7 +107,7 @@ func TestTransformBoundsRequireEveryImportCommitFence(t *testing.T) {
 		JobID: 1, CollectionID: 100, Vchannels: []string{"v1", "v2"}, State: internalpb.ImportJobState_Committing,
 		TransformCommitTimeticks: map[string]uint64{"v1": 100},
 	}}
-	imports := &bulkimport.Meta{Jobs: map[int64]bulkimport.ImportJob{1: job}}
+	imports := bulkimport.NewMetaForTest(nil, job)
 	_, err := transformFrontierBounds(ctx, metadata, imports, 100)
 	require.ErrorIs(t, err, merr.ErrServiceNotReady, "one shard's ack cannot establish another shard's coverage")
 	job.TransformCommitTimeticks["v2"] = 200
@@ -122,6 +122,7 @@ func TestTransformBoundsRequireEveryImportCommitFence(t *testing.T) {
 		TransformStartAfterTimetick: 100,
 	}))
 	job.State = internalpb.ImportJobState_Completed
+	imports.SetJobForTest(job)
 	bounds, err = transformFrontierBounds(ctx, metadata, imports, 100)
 	require.NoError(t, err)
 	require.Equal(t, map[string]uint64{"v1": 100, "v2": 400}, bounds)
@@ -192,7 +193,7 @@ func TestPendingTransformBoundsWithoutCollectionCacheOrCheckpoint(t *testing.T) 
 	require.NoError(t, err)
 	require.Equal(t, map[string]uint64{"v1": 50}, bounds)
 	job := &bulkimport.Job{ImportJob: &datapb.ImportJob{JobID: 1, CollectionID: 100, Vchannels: []string{"v1", "v2"}, State: internalpb.ImportJobState_Committing, TransformCommitTimeticks: map[string]uint64{"v1": 40}}}
-	imports := &bulkimport.Meta{Jobs: map[int64]bulkimport.ImportJob{1: job}}
+	imports := bulkimport.NewMetaForTest(nil, job)
 	_, err = pendingTransformBounds(t.Context(), metadata, imports, view)
 	require.ErrorIs(t, err, merr.ErrServiceNotReady)
 	job.TransformCommitTimeticks["v2"] = 60
@@ -211,7 +212,7 @@ func TestPendingImportFreezesWWithoutBlockingPublication(t *testing.T) {
 	job := &bulkimport.Job{ImportJob: &datapb.ImportJob{
 		JobID: 1, CollectionID: 100, Vchannels: []string{"v1", "v2"}, State: internalpb.ImportJobState_Importing,
 	}}
-	imports := &bulkimport.Meta{Jobs: map[int64]bulkimport.ImportJob{1: job}}
+	imports := bulkimport.NewMetaForTest(nil, job)
 	view := &viewpb.DataViewOfCollection{CollectionId: 100, Shards: []*viewpb.DataViewOfShard{
 		{Vchannel: "v1", GrowingTransformStartAfterTimetick: 100, CompactedTransformStartAfterTimetick: 50},
 		{Vchannel: "v2", GrowingTransformStartAfterTimetick: 200, CompactedTransformStartAfterTimetick: 200},

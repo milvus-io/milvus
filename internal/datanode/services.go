@@ -245,6 +245,7 @@ func (node *DataNode) compactionV2(ctx context.Context, req *datapb.CompactionPl
 	if err != nil {
 		return merr.Status(err), err
 	}
+	compactionParams.TaskMemoryBytes = resource.Memory
 	cm, err := node.storageFactory.NewChunkManager(node.ctx, compactionParams.StorageConfig)
 	if err != nil {
 		mlog.Error(context.TODO(), "create chunk manager failed",
@@ -1013,6 +1014,11 @@ func (node *DataNode) CreateTask(ctx context.Context, request *workerpb.CreateTa
 		req := &datapb.CopySegmentRequest{}
 		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
 			return invalidTaskPayload("copy segment", err), nil
+		}
+		if len(req.GetPluginContext()) > 0 {
+			if err := hookutil.RegisterEZsFromPluginContext(req.GetPluginContext()); err != nil {
+				return merr.Status(err), nil
+			}
 		}
 		// ExternalCopySegment is authoritative for new coordinators. The payload
 		// fallback preserves old DataCoord -> new DataNode rolling upgrades, where

@@ -159,6 +159,18 @@ class SealedFieldLayout {
                              : schema_->CollectionWarmupPolicy(vector, index);
     }
     bool
+    SameVortexLoadPolicy(FieldId id, const SealedFieldLayout& other) const {
+        // A physical Vortex group can fall back to Raw. Until the loader
+        // resolves usable indexes, either vector warmup policy may apply.
+        const bool vector = has_field(id) && (*schema_)[id].is_vector();
+        return MmapEnabled(id) == other.MmapEnabled(id) &&
+               WarmupPolicy(id, vector, false) ==
+                   other.WarmupPolicy(id, vector, false) &&
+               (!vector || (ShouldPreload(id) == other.ShouldPreload(id) &&
+                            CollectionWarmupPolicy(true, true) ==
+                                other.CollectionWarmupPolicy(true, true)));
+    }
+    bool
     HasManifestBinding(FieldId id) const {
         if (!schema_->IsExternalDataField(id)) {
             return true;

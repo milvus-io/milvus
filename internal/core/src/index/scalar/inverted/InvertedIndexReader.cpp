@@ -89,7 +89,7 @@ template <typename T>
 InvertedIndexStorage<T>::InvertedIndexStorage(
     std::shared_ptr<storage::LocalDirectory> directory,
     std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine,
-    std::shared_ptr<const std::vector<size_t>> null_offsets,
+    InvertedNullValidity validity,
     DataType value_type,
     bool nested,
     bool mmap,
@@ -97,50 +97,33 @@ InvertedIndexStorage<T>::InvertedIndexStorage(
     size_t engine_path_bytes)
     : directory_(std::move(directory)),
       engine_(std::move(engine)),
+      all_valid_(validity.all_valid),
+      valid_bitmap_(std::move(validity.valid_bitmap)),
       value_type_(value_type),
       nested_(nested),
       mmap_(mmap),
       engine_bytes_(engine_bytes),
       engine_path_bytes_(engine_path_bytes) {
     AssertInfo(engine_ != nullptr, "inverted reader requires an engine");
-    AssertInfo(null_offsets != nullptr,
-               "inverted reader requires immutable null offsets");
     AssertInfo(CompatibleReaderType<T>(value_type_),
                "inverted reader type {} does not match its interface",
                static_cast<int>(value_type_));
     AssertInfo(!mmap_ || directory_ != nullptr,
                "mmap inverted reader requires a directory owner");
     count_ = engine_->count();
-    size_t previous = 0;
-    bool first = true;
-    for (const auto offset : *null_offsets) {
-        if ((!first && offset <= previous) || (!nested_ && offset >= count_)) {
-            ThrowInfo(DataFormatBroken,
-                      "invalid inverted null offset {} for count {}",
-                      offset,
-                      count_);
-        }
-        previous = offset;
-        first = false;
-    }
-
-    // See the valid_bitmap_ declaration: materialize validity once here so no
-    // query replays the offsets, and keep the all-valid case allocation-free.
-    if (nested_ || null_offsets->empty()) {
-        all_valid_ = true;
-    } else {
-        valid_bitmap_ = TargetBitmap(count_, true);
-        for (const auto offset : *null_offsets) {
-            valid_bitmap_.reset(offset);
-        }
-    }
+    AssertInfo(
+        all_valid_ ? valid_bitmap_.empty() : valid_bitmap_.size() == count_,
+        "inverted validity bitmap size {} disagrees with engine count "
+        "{}",
+        valid_bitmap_.size(),
+        count_);
 }
 
 template <typename T>
 InvertedIndex<T>::InvertedIndex(
     std::shared_ptr<storage::LocalDirectory> directory,
     std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine,
-    std::shared_ptr<const std::vector<size_t>> null_offsets,
+    InvertedNullValidity validity,
     DataType value_type,
     bool nested,
     bool mmap,
@@ -149,7 +132,7 @@ InvertedIndex<T>::InvertedIndex(
     : InvertedIndex(
           std::make_shared<InvertedIndexStorage<T>>(std::move(directory),
                                                     std::move(engine),
-                                                    std::move(null_offsets),
+                                                    std::move(validity),
                                                     value_type,
                                                     nested,
                                                     mmap,
@@ -239,7 +222,7 @@ template <typename T>
 InvertedIndexReader<T>::InvertedIndexReader(
     std::shared_ptr<storage::LocalDirectory> directory,
     std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine,
-    std::shared_ptr<const std::vector<size_t>> null_offsets,
+    InvertedNullValidity validity,
     DataType value_type,
     bool nested,
     bool mmap,
@@ -248,7 +231,7 @@ InvertedIndexReader<T>::InvertedIndexReader(
     : InvertedIndexReader(
           std::make_shared<InvertedIndex<T>>(std::move(directory),
                                              std::move(engine),
-                                             std::move(null_offsets),
+                                             std::move(validity),
                                              value_type,
                                              nested,
                                              mmap,

@@ -531,15 +531,15 @@ func TestFeatureUsageHooks(t *testing.T) {
 
 // aggregatesOf resolves aggregation output expressions the way the query task
 // does, into the per-operator aggregates it keeps.
-func aggregatesOf(t *testing.T, exprs ...string) []agg.AggregateBase {
+func aggregatesOf(t *testing.T, exprs ...string) []agg.LogicalAggregate {
 	t.Helper()
-	var out []agg.AggregateBase
+	var out []agg.LogicalAggregate
 	for _, e := range exprs {
 		_, op, _ := agg.MatchAggregationExpression(e)
 		fieldType := schemapb.DataType_Int64
-		aggs, err := agg.NewAggregate(op, 100, e, fieldType)
+		operator, err := agg.NewAggregate(op, 100, e, fieldType)
 		require.NoError(t, err, e)
-		out = append(out, aggs...)
+		out = append(out, operator)
 	}
 	return out
 }
@@ -633,6 +633,17 @@ func TestFeatureUsageHooksBlockA(t *testing.T) {
 		before := counterSnapshot()
 		collectHybridShape(2, featureusage.HybridFamilyDense, nil)
 		assert.Empty(t, delta(before, counterSnapshot()))
+	})
+
+	t.Run("query aggregation uses logical names for aliased metrics", func(t *testing.T) {
+		p, err := agg.NewPercentileAggregate("percentile_cont", 100, "median_age", schemapb.DataType_Int64, 0.5)
+		require.NoError(t, err)
+		before := counterSnapshot()
+		recordQueryAggregationFeatures([]agg.LogicalAggregate{agg.NewAvgAggregate(100, "mean_age"), p})
+		assert.Equal(t, map[string]int64{
+			"query_aggregation=avg":        1,
+			"query_aggregation=percentile": 1,
+		}, delta(before, counterSnapshot()))
 	})
 
 	t.Run("query aggregation: avg counts as avg, not sum and count", func(t *testing.T) {
@@ -856,7 +867,7 @@ func recordQueryIteratorFeature(isIterator bool) {
 }
 
 // recordQueryAggregationFeatures counts them on their own, once each.
-func recordQueryAggregationFeatures(aggs []agg.AggregateBase) {
+func recordQueryAggregationFeatures(aggs []agg.LogicalAggregate) {
 	if len(aggs) == 0 || !featureusage.Enabled() {
 		return
 	}

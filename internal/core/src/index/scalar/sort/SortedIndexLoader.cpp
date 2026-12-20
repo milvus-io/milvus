@@ -42,6 +42,7 @@
 
 #include "index/ParamUtils.h"
 #include "index/IndexLoadUtils.h"
+#include "index/Meta.h"
 #include "common/EasyAssert.h"
 #include "common/OpContext.h"
 #include "index/scalar/ScalarIndexUtils.h"
@@ -65,6 +66,7 @@ struct RuntimeParams {
     DataType field_type{DataType::NONE};
     DataType value_type{DataType::NONE};
     bool nested{false};
+    bool element_nullable{false};
     bool value_lookup{true};
     bool one_value_per_coordinate{true};
 };
@@ -84,6 +86,8 @@ ParseRuntimeParams(const Config& params) {
         result.field_type = DataType::ARRAY;
     }
     result.nested = ReadRequiredNestedParam(params, "sorted loader");
+    result.element_nullable =
+        GetValueFromConfigOrFallback<bool>(params, ELEMENT_NULLABLE, false);
 
     if (result.field_type == DataType::JSON) {
         if (result.nested) {
@@ -493,7 +497,7 @@ RebuildNumericAux(const IndexStructure<T>* data,
         validity.set(row);
         (*offsets)[row] = static_cast<int32_t>(i);
     }
-    if (params.nested && !validity.all()) {
+    if (params.nested && !params.element_nullable && !validity.all()) {
         ThrowInfo(DataFormatBroken,
                   "sorted nested data does not cover every element "
                   "coordinate");

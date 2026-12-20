@@ -28,6 +28,7 @@
 #include "NamedType/named_type_impl.hpp"
 #include "NamedType/underlying_functionalities.hpp"
 #include "common/Schema.h"
+#include "common/LoadInfo.h"
 #include "common/Types.h"
 #include "common/protobuf_utils.h"
 #include "index/LoadResource.h"
@@ -37,6 +38,7 @@
 #include "pb/index_cgo_msg.pb.h"
 #include "pb/segcore.pb.h"
 #include "segcore/Types.h"
+#include "segcore/indexing/FieldIndexCapability.h"
 
 #include "segcore/SealedFieldLayout.h"
 
@@ -44,12 +46,110 @@ namespace milvus::segcore {
 
 struct PublishedSegmentState;
 
+enum class VortexColumnGroupLocalFormat {
+    Vortex,
+    Default,
+    Raw,
+};
+
+// Only metadata survives preparation. The first field seen in a group
+// identifies its shared physical files within this snapshot.
+struct RetainedVortexSource {
+    FieldId group_key;
+    uint64_t file_bytes;
+    bool mmap;
+    size_t field_count{};
+    size_t file_count{};
+};
+
+struct TextIndexBuildInfo {
+    bool enable_mmap{false};
+    std::string mmap_dir_path;
+    bool reads_scalar_index{false};
+    // A retained source may use a different backing than the new index.
+    std::optional<bool> retained_source_mmap{};
+    std::optional<RetainedVortexSource> retained_vortex{};
+    // Known struct text document count, including zero for a new struct.
+    std::optional<int64_t> element_count{};
+
+    static TextIndexBuildInfo
+    Prepare(const SealedFieldLayout& fields, FieldId field_id);
+};
+
+struct PreparedTextIndexLoad {
+    std::shared_ptr<const proto::indexcgo::LoadTextIndexInfo> info;
+    bool lazy{false};
+
+    static PreparedTextIndexLoad
+    Prepare(std::shared_ptr<proto::indexcgo::LoadTextIndexInfo> info);
+};
+
 // Both projections come from the same immutable manifest revision. A populated
 // groups pointer with null struct_bindings denotes a legacy manifest.
 struct ManifestFieldMetadata {
+    ManifestFieldMetadata() = default;
+    ManifestFieldMetadata(
+        std::shared_ptr<milvus_storage::api::ColumnGroups> groups,
+        std::shared_ptr<const ExternalStructBindings> struct_bindings);
+
     std::shared_ptr<milvus_storage::api::ColumnGroups> groups;
     std::shared_ptr<const ExternalStructBindings> struct_bindings;
 };
+
+// Planning inputs copied from one published generation. They do not retain
+// the runtime resources while a prepared plan waits for admission.
+struct LoadDiffInputState {
+    SealedFieldLayoutPtr fields;
+    std::unordered_set<FieldId> raw_ready_fields;
+    // Presence means a persisted index is ready, even without raw values.
+    std::unordered_map<FieldId, bool> ready_index_raw_data;
+    std::unordered_set<FieldId> interim_raw_fields;
+    std::unordered_set<FieldId> interim_index_fields;
+    std::unordered_set<FieldId> stored_fields;
+    struct RawProjection {
+        FieldId group_key;
+        bool mmap;
+        // Only external projections participate in whole-group matching.
+        size_t field_count{};
+        std::string warmup{};
+    };
+    std::unordered_map<FieldId, RawProjection> raw_proxies;
+    std::unordered_map<FieldId, RetainedVortexSource> vortex_sources;
+    struct StructCounts {
+        int64_t rows;
+        int64_t elements;
+    };
+    std::unordered_map<std::string, StructCounts> struct_element_counts;
+    std::vector<IndexKey> text_indexes;
+
+    static LoadDiffInputState
+    Capture(const PublishedSegmentState* snapshot);
+};
+
+// Each parent shares one offset table across all its children.
+struct StructOffsetBuild {
+    std::vector<FieldId> children;
+    std::optional<FieldId> source;
+    // Present only for a retained proxy. Its backing predates the target layout.
+    std::optional<bool> retained_source_mmap;
+    std::optional<RetainedVortexSource> retained_vortex{};
+};
+using StructOffsetBuilds = std::unordered_map<std::string, StructOffsetBuild>;
+using BinlogLoadPolicies = std::map<std::vector<FieldId>, FieldLoadPolicy>;
+struct ColumnGroupLoadPolicy {
+    FieldLoadPolicy fields;
+    bool lazy_materialization{false};
+    // Source in the generation checked by ExecuteLoadPlan, not a retained pin.
+    std::optional<RetainedVortexSource> reuse_vortex{};
+};
+struct ColumnGroupLoadAction {
+    int group_id;
+    std::vector<FieldId> field_ids;
+    ColumnGroupLoadPolicy policy{};
+    // A lazy proxy still reads its payload when another action needs it.
+    bool defer_payload{false};
+};
+using DefaultFieldLoadPolicies = std::unordered_map<FieldId, FieldLoadPolicy>;
 
 /**
  * @brief Structure representing the difference between two SegmentLoadInfos,
@@ -61,6 +161,10 @@ struct ManifestFieldMetadata {
  * Cross-category changes (binlog <-> manifest) are not supported.
  */
 struct LoadDiff {
+    // Empty unless a surviving raw projection installs a system PK slot.
+    std::string pk_index_warmup;
+    bool pk_index_sorted{false};
+
     // Indexes that need to be loaded for fields without existing index
     std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes_to_load;
 
@@ -78,25 +182,60 @@ struct LoadDiff {
 
     // list of column group indices and related field ids to load (new fields)
     // same index could appear multiple times if same group using different setups
-    std::vector<std::pair<int, std::vector<FieldId>>> column_groups_to_load;
+    std::vector<ColumnGroupLoadAction> column_groups_to_load;
 
     // list of column group indices and related field ids to replace
     // (field moved between column groups or column group data changed)
-    std::vector<std::pair<int, std::vector<FieldId>>> column_groups_to_replace;
+    std::vector<ColumnGroupLoadAction> column_groups_to_replace;
 
     // list of column group indices and related field ids to lazy load (new fields)
     // used for lazy load fields or fields with index has raw data
-    std::vector<std::pair<int, std::vector<FieldId>>> column_groups_to_lazyload;
+    std::vector<ColumnGroupLoadAction> column_groups_to_lazyload;
 
     // list of column group indices and related field ids to lazy replace
-    std::vector<std::pair<int, std::vector<FieldId>>>
-        column_groups_to_lazyreplace;
+    std::vector<ColumnGroupLoadAction> column_groups_to_lazyreplace;
+
+    BinlogLoadPolicies binlog_policies;
+    DefaultFieldLoadPolicies default_field_policies;
+    // Used by the metadata estimator with the same per-field overrides.
+    std::pair<bool, bool> field_mmap_defaults{};
+
+    // Reuse the target layout resolved while comparing the two generations.
+    std::vector<VortexColumnGroupLocalFormat> column_group_formats;
+    std::unordered_set<FieldId> loaded_column_fields;
+    StructOffsetBuilds struct_offsets_to_build;
+
+    [[nodiscard]] bool
+    HasColumnGroupActions() const {
+        return !column_groups_to_load.empty() ||
+               !column_groups_to_replace.empty() ||
+               !column_groups_to_lazyload.empty() ||
+               !column_groups_to_lazyreplace.empty();
+    }
+
+    template <typename Fn>
+    void
+    ForEachColumnGroup(Fn&& visit) const {
+        for (const auto* actions : {&column_groups_to_load,
+                                    &column_groups_to_lazyload,
+                                    &column_groups_to_replace,
+                                    &column_groups_to_lazyreplace}) {
+            for (const auto& action : *actions) {
+                visit(action);
+            }
+        }
+    }
 
     // Attempt interim construction after these raw fields are prepared. Target
     // persisted indexes and interim indexes retained from the input snapshot
     // are excluded before any load task starts; data/config checks remain local.
     // A group builds serially, preserving the field loader's peak concurrency.
     std::vector<std::vector<FieldId>> interim_indexes_to_build;
+
+    // Retirement actions captured before physical column-group expansion.
+    std::unordered_set<FieldId> interim_indexes_to_retire;
+    std::vector<FieldId> schema_fields_to_drop;
+    std::vector<IndexKey> schema_text_indexes_to_drop;
 
     // Indexes that need to be dropped (field_id set)
     std::set<FieldId> indexes_to_drop;
@@ -114,12 +253,12 @@ struct LoadDiff {
     // Fields that need to be filled with default values (schema evolution scenario)
     // These fields exist in schema but have no data source (binlog/index/column_group)
     std::vector<FieldId> fields_to_fill_default;
+    // Preserve schema-evolution markers even when the value is already available.
+    std::vector<FieldId> default_fields_to_mark_only;
 
     // Text indexes that need to be loaded from pre-built files
     // (field_id -> converted LoadTextIndexInfo)
-    std::unordered_map<FieldId,
-                       std::shared_ptr<proto::indexcgo::LoadTextIndexInfo>>
-        text_indexes_to_load;
+    std::unordered_map<FieldId, PreparedTextIndexLoad> text_indexes_to_load;
 
     // JSON stats that need to be loaded from pre-built files
     std::unordered_map<FieldId,
@@ -136,14 +275,14 @@ struct LoadDiff {
 
     // Text builds scheduled from raw data. Defaults for any field here (and
     // other fields) are filled before these builds run.
-    std::unordered_set<FieldId> text_indexes_to_create;
+    std::unordered_map<FieldId, TextIndexBuildInfo> text_indexes_to_create;
 
     // External collections with manifest should bypass ComputeDiffColumnGroups
     // (their column names are parquet field names, not numeric field IDs)
     // and use LoadColumnGroups(manifest_path) directly in ApplyLoadDiff
     bool load_external_manifest = false;
 
-    // Whether manifest path has changed (only when both use manifest mode)
+    // Whether the manifest revision or its external storage binding changed.
     bool manifest_updated = false;
 
     // New manifest path (valid when manifest_updated is true)
@@ -151,15 +290,16 @@ struct LoadDiff {
 
     [[nodiscard]] bool
     HasChanges() const {
-        return !indexes_to_load.empty() || !indexes_to_replace.empty() ||
-               !binlogs_to_load.empty() || !binlogs_to_replace.empty() ||
-               !column_groups_to_load.empty() ||
-               !column_groups_to_replace.empty() ||
-               !column_groups_to_lazyload.empty() ||
-               !column_groups_to_lazyreplace.empty() ||
-               !interim_indexes_to_build.empty() || !indexes_to_drop.empty() ||
-               !json_indexes_to_drop.empty() || !field_data_to_drop.empty() ||
-               !fields_to_fill_default.empty() ||
+        return !struct_offsets_to_build.empty() || !indexes_to_load.empty() ||
+               !indexes_to_replace.empty() || !binlogs_to_load.empty() ||
+               !binlogs_to_replace.empty() || HasColumnGroupActions() ||
+               !interim_indexes_to_build.empty() ||
+               !interim_indexes_to_retire.empty() ||
+               !schema_fields_to_drop.empty() ||
+               !schema_text_indexes_to_drop.empty() ||
+               !indexes_to_drop.empty() || !json_indexes_to_drop.empty() ||
+               !field_data_to_drop.empty() || !fields_to_fill_default.empty() ||
+               !default_fields_to_mark_only.empty() ||
                !text_indexes_to_load.empty() || !json_stats_to_load.empty() ||
                !json_stats_to_replace.empty() || !json_stats_to_drop.empty() ||
                !text_indexes_to_create.empty() || manifest_updated ||
@@ -227,74 +367,28 @@ struct LoadDiff {
         }
         oss << "], ";
 
-        // column_groups_to_load
-        oss << "column_groups_to_load=[";
-        first = true;
-        for (const auto& [group_idx, field_ids] : column_groups_to_load) {
-            if (!first)
-                oss << ", ";
-            first = false;
-            oss << "group" << group_idx << ":[";
-            for (size_t i = 0; i < field_ids.size(); ++i) {
-                if (i > 0)
-                    oss << ",";
-                oss << field_ids[i].get();
+        auto print_groups = [&](const char* name, const auto& actions) {
+            oss << name << "=[";
+            bool first_group = true;
+            for (const auto& action : actions) {
+                if (!first_group)
+                    oss << ", ";
+                first_group = false;
+                oss << "group" << action.group_id << ":[";
+                for (size_t i = 0; i < action.field_ids.size(); ++i) {
+                    if (i > 0)
+                        oss << ",";
+                    oss << action.field_ids[i].get();
+                }
+                oss << "]";
             }
-            oss << "]";
-        }
-        oss << "], ";
-
-        // column_groups_to_replace
-        oss << "column_groups_to_replace=[";
-        first = true;
-        for (const auto& [group_idx, field_ids] : column_groups_to_replace) {
-            if (!first)
-                oss << ", ";
-            first = false;
-            oss << "group" << group_idx << ":[";
-            for (size_t i = 0; i < field_ids.size(); ++i) {
-                if (i > 0)
-                    oss << ",";
-                oss << field_ids[i].get();
-            }
-            oss << "]";
-        }
-        oss << "], ";
-
-        // column_groups_to_lazyload
-        oss << "column_groups_to_lazyload=[";
-        first = true;
-        for (const auto& [group_idx, field_ids] : column_groups_to_lazyload) {
-            if (!first)
-                oss << ", ";
-            first = false;
-            oss << "group" << group_idx << ":[";
-            for (size_t i = 0; i < field_ids.size(); ++i) {
-                if (i > 0)
-                    oss << ",";
-                oss << field_ids[i].get();
-            }
-            oss << "]";
-        }
-        oss << "], ";
-
-        // column_groups_to_lazyreplace
-        oss << "column_groups_to_lazyreplace=[";
-        first = true;
-        for (const auto& [group_idx, field_ids] :
-             column_groups_to_lazyreplace) {
-            if (!first)
-                oss << ", ";
-            first = false;
-            oss << "group" << group_idx << ":[";
-            for (size_t i = 0; i < field_ids.size(); ++i) {
-                if (i > 0)
-                    oss << ",";
-                oss << field_ids[i].get();
-            }
-            oss << "]";
-        }
-        oss << "], ";
+            oss << "], ";
+        };
+        print_groups("column_groups_to_load", column_groups_to_load);
+        print_groups("column_groups_to_replace", column_groups_to_replace);
+        print_groups("column_groups_to_lazyload", column_groups_to_lazyload);
+        print_groups("column_groups_to_lazyreplace",
+                     column_groups_to_lazyreplace);
 
         // indexes_to_drop
         oss << "indexes_to_drop=[";
@@ -389,7 +483,7 @@ struct LoadDiff {
         // text_indexes_to_create
         oss << "text_indexes_to_create=[";
         first = true;
-        for (const auto& field_id : text_indexes_to_create) {
+        for (const auto& [field_id, build] : text_indexes_to_create) {
             if (!first)
                 oss << ", ";
             first = false;
@@ -684,10 +778,31 @@ class SegmentLoadInfo {
         return CollectRowColumnFields();
     }
 
+    // Unlike the load descriptors, index identities survive manifest compaction.
+    bool
+    HasPersistedIndex(FieldId field_id) const {
+        return field_index_id_cache_.contains(field_id);
+    }
+
+    [[nodiscard]] bool
+    IsInterimIndexCandidate(FieldId field_id,
+                            const SealedFieldLayoutPtr& fields,
+                            const LoadDiff& diff) const;
+
     // Whether an index of the field provides its raw data.
     [[nodiscard]] bool
     FieldIndexHasRawData(FieldId field_id) const {
         return field_index_has_raw_data_.count(field_id) > 0;
+    }
+
+    [[nodiscard]] bool
+    ShouldEagerLoadManifestField(FieldId field_id,
+                                 const SealedFieldLayoutPtr& fields,
+                                 bool prefer_field_data) const {
+        return field_id.get() < START_USER_FIELDID ||
+               (fields->ShouldLoadField(field_id) &&
+                (prefer_field_data ||
+                 !IndexSkipsRawFieldData(field_id, fields)));
     }
 
     [[nodiscard]] bool
@@ -869,16 +984,8 @@ class SegmentLoadInfo {
 
     // ==================== Column Groups Cache ====================
 
-    /**
-     * @brief Get column groups from manifest (lazy-cached, thread-compatible)
-     * @return Shared pointer to ColumnGroups, nullptr if manifest is empty
-     *
-     * The cache is populated on first access. Callers are responsible for
-     * serializing concurrent first-time calls on the same instance.
-     * ChunkedSegmentSealedImpl publishes loaded manifest snapshots only after
-     * this cache is initialized, so query paths only read the cached value via
-     * HasManifestColumn.
-     */
+    // Read already prepared metadata; never performs I/O. A manifest-backed
+    // instance must have completed LoadPlanningMetadata before this call.
     [[nodiscard]] std::shared_ptr<milvus_storage::api::ColumnGroups>
     GetColumnGroups() const;
 
@@ -896,6 +1003,11 @@ class SegmentLoadInfo {
     SetCachedManifestMetadata(ManifestFieldMetadata metadata) {
         manifest_metadata_ = std::move(metadata);
     }
+
+    // Resolve manifest metadata explicitly. First-time calls on the same
+    // instance must be serialized; published instances are already prepared.
+    std::shared_ptr<milvus_storage::api::ColumnGroups>
+    LoadPlanningMetadata() const;
 
     // Bind the logical layout to this immutable manifest revision before diffing
     // or publishing its reader. Legacy manifests keep identity mapping.
@@ -1087,7 +1199,7 @@ class SegmentLoadInfo {
      * - field_data_to_drop: Fields present in this but not in new_info
      *
      * Manifest mode (when current has manifest):
-     * - manifest_updated: true if manifest path changed
+     * - manifest_updated: true if the manifest revision or external binding changed
      * - new_manifest_path: The new manifest path to load from
      * - Caller should reload all fields via the new manifest at runtime
      *   (since manifest content can only be obtained through runtime APIs)
@@ -1117,6 +1229,15 @@ class SegmentLoadInfo {
     GetLoadDiff(const SealedFieldLayoutPtr& fields,
                 const std::shared_ptr<const PublishedSegmentState>&
                     existing_snapshot = {});
+
+    [[nodiscard]] LoadDiff
+    ComputeDiffFromState(SegmentLoadInfo& new_info,
+                         const SealedFieldLayoutPtr& fields,
+                         const LoadDiffInputState& existing);
+
+    [[nodiscard]] LoadDiff
+    GetLoadDiffFromState(const SealedFieldLayoutPtr& fields,
+                         const LoadDiffInputState& existing);
 
     // ==================== Underlying Proto Access ====================
 
@@ -1168,6 +1289,7 @@ class SegmentLoadInfo {
             return;
         }
         if (info_.index_infos_size() == 0 && info_.binlog_paths_size() == 0 &&
+            info_.estimate_column_groups_size() == 0 &&
             info_.statslogs_size() == 0 && info_.deltalogs_size() == 0 &&
             info_.bm25logs_size() == 0 &&
             converted_field_index_cache_.empty()) {
@@ -1335,7 +1457,8 @@ class SegmentLoadInfo {
                 load_index_info.index_params,
                 load_index_info.enable_mmap,
                 load_index_info.num_rows,
-                load_index_info.dim);
+                load_index_info.dim,
+                load_index_info.encrypted);
             if (milvus::index::CanUseIndexRawDataForField(
                     load_index_info.field_type, request.has_raw_data)) {
                 field_index_has_raw_data_.insert(field_id);
@@ -1376,18 +1499,21 @@ class SegmentLoadInfo {
                             const SealedFieldLayoutPtr& fields);
 
     // Plan construction from the target index identities and raw-field actions.
+    // Resolve retirement against the captured generation, before execution.
+    void
+    ComputeRetirements(LoadDiff& diff,
+                       const LoadDiffInputState& existing) const;
+
     void
     ComputeInterimIndexes(LoadDiff& diff,
                           const SealedFieldLayoutPtr& fields,
-                          const std::shared_ptr<const PublishedSegmentState>&
-                              existing_snapshot) const;
+                          const LoadDiffInputState& existing) const;
 
     void
-    ComputeDiffDefaultFields(
-        LoadDiff& diff,
-        SegmentLoadInfo& new_info,
-        const SealedFieldLayoutPtr& fields,
-        const std::shared_ptr<const PublishedSegmentState>& existing_snapshot);
+    ComputeDiffDefaultFields(LoadDiff& diff,
+                             SegmentLoadInfo& new_info,
+                             const SealedFieldLayoutPtr& fields,
+                             const LoadDiffInputState& existing);
 
     void
     ComputeDiffTextIndexes(LoadDiff& diff,
@@ -1439,7 +1565,7 @@ class SegmentLoadInfo {
     std::map<FieldId, const proto::segcore::FieldBinlog*> field_binlog_cache_;
 
     // Cache for column groups metadata (used with manifest mode). Mutable so
-    // GetColumnGroups() can be const — the cache is a memoization of an
+    // LoadPlanningMetadata() can be const — the cache is a memoization of an
     // immutable manifest path.
     mutable ManifestFieldMetadata manifest_metadata_;
 

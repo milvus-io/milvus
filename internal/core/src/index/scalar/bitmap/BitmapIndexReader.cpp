@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -317,6 +318,11 @@ class BitmapIndexReaderImplCommon : public BitmapIndexReader<T> {
             result &= storage.options.valid_bitset;
             return result;
         }
+        if constexpr (std::is_floating_point_v<T>) {
+            if (std::isnan(value)) {
+                return TargetBitmap(storage.options.total_num_rows, false);
+            }
+        }
 
         auto begin = storage.postings.begin();
         auto end = storage.postings.end();
@@ -344,6 +350,11 @@ class BitmapIndexReaderImplCommon : public BitmapIndexReader<T> {
     Range(const T& lo, bool lo_inc, const T& hi, bool hi_inc) const override {
         const auto& pin = GetStorage();
         const auto& storage = *pin;
+        if constexpr (std::is_floating_point_v<T>) {
+            if (std::isnan(lo) || std::isnan(hi)) {
+                return TargetBitmap(storage.options.total_num_rows, false);
+            }
+        }
         if (hi < lo || (lo == hi && !(lo_inc && hi_inc))) {
             return TargetBitmap(storage.options.total_num_rows, false);
         }
@@ -376,6 +387,11 @@ class BitmapIndexReaderImplCommon : public BitmapIndexReader<T> {
             return std::nullopt;
         }
         return StoredT(*value);
+    }
+
+    bool
+    HasValueLookup() const override {
+        return GetStorage()->options.value_lookup;
     }
 
     void
@@ -457,6 +473,11 @@ class BitmapIndexReaderImplCommon : public BitmapIndexReader<T> {
                    "bitmap In received null values with non-zero count");
         TargetBitmap result(storage.options.total_num_rows, false);
         for (size_t i = 0; i < n; ++i) {
+            if constexpr (std::is_floating_point_v<T>) {
+                if (std::isnan(values[i])) {
+                    continue;
+                }
+            }
             const auto it = storage.postings.find(values[i]);
             if (it != storage.postings.end()) {
                 UnionPosting(result, it->second);

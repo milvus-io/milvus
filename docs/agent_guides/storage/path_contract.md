@@ -42,6 +42,10 @@ Explore is a separate layout: local temporary manifests live under
   TEXT stats results contain complete keys; JSON stats results contain names
   relative to their field's stats directory. Resolve those names once at the
   consuming boundary.
+- Reshard, Import V2, L0 import and L0 compaction share the scratch root
+  `localStorage.path/import_v3_spill/` with Import V3 merge runs. Each task
+  removes its own temporary files. Startup cleanup removes abandoned files
+  there and preserves durable `import_v3/` fragments and manifests.
 - Cleanup uses the same layout as the producer. Preserve remote keys exactly:
   `.`, `..`, and repeated separators are literal object-key components.
 - Vortex local mmap files under `<mmap root>/vortex/` are ephemeral caches. The
@@ -152,6 +156,12 @@ catalog tasks and the pinned manifest when its index marker is set. Local
 QueryView resolves files from live catalog tasks and the manifest it already
 opened for preparation.
 
+The system PK lookup uses the same scalar index publication protocol. Its
+reserved index ID is the negative of the positive primary field ID. Its
+`STL_SORT` summary must reference a real artifact, including on tiny segments.
+File keys belong to the manifest for segment-rooted builds. Readers derive
+the PK dispatch marker from the physical identity at load time.
+
 The prepared-version form of `CommitBackfillResult` publishes the requested
 forward revision without opening either manifest. A supplied source version
 must match the current revision. The manifest producer must preserve the
@@ -188,6 +198,18 @@ v3.0.7 cannot restore an export containing layout-v2 (segment-rooted) index file
 See the [index summary design](../../design-docs/design_docs/20261110-segment-index-summary.md).
 
 ## Local upgrade compatibility
+
+The primary key index engine uses sibling `gen-N`, `staged-N`, and `retired-N`
+directories. `generationDir` creates the generation path and
+`existingGenerations` discovers it using the same `gen-` prefix. Engine `Open`
+does not migrate earlier generation directory names. The streaming-node
+primary key index stores per-vchannel local state under
+`<localStorage.path>/pk_index/_streaming/<vchannel>/{engine,sst}` (reserved
+under `common.PKIndexPath`, separate from `_compaction` and numeric collection
+directories). `pkindex.openIndex` currently removes leftover local `engine/`
+and `sst/` directories before opening an empty index; production recovery
+wiring remains follow-up work. These local names do not change the complete object keys built
+by `internal/pkindex/objpath.go`.
 
 The official Docker Compose and embedded standalone launchers run Milvus as the
 image's `milvus` user. Before starting Milvus, their one-shot volume initializer

@@ -33,6 +33,19 @@ func (*resourceTestLoader) AdoptReadState(TransformSegment, segments.ReadState) 
 	panic("unpatched")
 }
 
+func (l *resourceTestLoader) LoadBase(ctx context.Context, info *querypb.SegmentLoadInfo, c CollectionRuntime) (TransformSegment, segments.ReadState, error) {
+	s, err := l.Load(ctx, info, c)
+	if err != nil {
+		return nil, nil, err
+	}
+	read, err := l.PrepareReadState(ctx, s, nil, c, SegmentLoadInfoSnapshot{LoadInfo: info})
+	if err != nil {
+		_ = s.Release(ctx)
+		return nil, nil, err
+	}
+	return s, read, nil
+}
+
 func (*resourceTestLoader) Load(context.Context, *querypb.SegmentLoadInfo, CollectionRuntime) (TransformSegment, error) {
 	panic("unpatched")
 }
@@ -100,7 +113,7 @@ func setupResourceTest(t *testing.T, prepare func(CollectionRuntime) error) *res
 	f.registerMock = mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).Return(instantTransformRegistration{}, nil).Build()
 	scheduler := nodescheduler.New(2)
 	t.Cleanup(scheduler.Close)
-	f.manager = NewSegmentResourceManager(t.Context(), scheduler, &resourceTestLoader{}, nil, &resourceTestMetadata{}, &fakeTransformLogBuffer{}, &fakeQueryViewCollectionRuntimeManager{}, nil)
+	f.manager = NewSegmentResourceManager(t.Context(), scheduler, &resourceTestLoader{}, &resourceTestMetadata{}, &fakeTransformLogBuffer{}, &fakeQueryViewCollectionRuntimeManager{}, nil)
 	return f
 }
 
@@ -187,7 +200,8 @@ func TestSegmentResourceBlockedRequirementDoesNotStarveOthers(t *testing.T) {
 		f.await(t, 2) // no repeated coordinator push or metadata change
 		f.drop(t, pending)
 		f.drop(t, serving)
-		require.EqualValues(t, 1, f.releases.Load())
+		require.GreaterOrEqual(t, f.loads.Load(), int32(2))
+		require.Equal(t, f.loads.Load(), f.releases.Load(), "failed first reads and the serving base must all be released")
 	})
 }
 
@@ -221,12 +235,13 @@ func TestSegmentResourceReleaseSerializesReconstruction(t *testing.T) {
 		// Delay read preparation after the base exists. Release must cancel and
 		// drain this owner before the replacement fetches metadata or loads.
 		f.manager.loader = &blockedResourceTestLoader{base: f.manager.loader}
-		mockey.Mock((*blockedResourceTestLoader).PrepareReadState).To(func(l *blockedResourceTestLoader, ctx context.Context, segment TransformSegment, reuse segments.ReadState, collection CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (segments.ReadState, error) {
+		mockey.Mock((*blockedResourceTestLoader).LoadBase).To(func(l *blockedResourceTestLoader, ctx context.Context, info *querypb.SegmentLoadInfo, collection CollectionRuntime) (TransformSegment, segments.ReadState, error) {
+			s, read, err := l.base.LoadBase(ctx, info, collection)
 			if attempts.Add(1) == 1 {
 				close(entered)
 				<-resume
 			}
-			return l.base.PrepareReadState(ctx, segment, reuse, collection, snapshot)
+			return s, read, err
 		}).Build()
 		first := f.acquire(1, 1, 1)
 		<-entered
@@ -253,11 +268,7 @@ type blockedResourceTestLoader struct {
 	base PhysicalSegmentLoader
 }
 
-func (l *blockedResourceTestLoader) Load(ctx context.Context, info *querypb.SegmentLoadInfo, collection CollectionRuntime) (TransformSegment, error) {
-	return l.base.Load(ctx, info, collection)
-}
-
-func (*blockedResourceTestLoader) PrepareReadState(context.Context, TransformSegment, segments.ReadState, CollectionRuntime, SegmentLoadInfoSnapshot) (segments.ReadState, error) {
+func (*blockedResourceTestLoader) LoadBase(context.Context, *querypb.SegmentLoadInfo, CollectionRuntime) (TransformSegment, segments.ReadState, error) {
 	panic("unpatched")
 }
 
@@ -447,12 +458,25 @@ func TestSegmentResourceSharesManifestWithinPreparation(t *testing.T) {
 		_, secondVersion, err := packed.UnmarshalManifestPath(second)
 		require.NoError(t, err)
 
+		withPK, err := packed.CommitManifestUpdates(second, config, &packed.ManifestUpdates{
+			Indexes: []packed.ManifestIndexInfo{{
+				ColumnName: "104", IndexName: "__milvus_pk_lookup", IndexType: "STL_SORT", FieldID: 104, IndexID: -104,
+				BuildID: 32, IndexVersion: 1, Path: "32/1", IndexFileKeys: []string{"pk.bin"},
+				IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+			}},
+		})
+		require.NoError(t, err)
+		_, pkVersion, err := packed.UnmarshalManifestPath(withPK)
+		require.NoError(t, err)
+
 		f := setupResourceTest(t, nil)
 		defer f.manager.Close()
 		f.dependencyMock.To(func(_ *fakeQueryViewCollectionRuntimeManager, _ context.Context, view *qviews.QueryViewAtQueryNode) (CollectionRuntimeGuard, bool, error) {
 			version := view.IntoProto().Meta.SchemaVersion
 			return &fakeCollectionRuntimeGuard{
-				schemaVersion: int64(version), schema: &schemapb.CollectionSchema{Version: version},
+				schemaVersion: int64(version), schema: &schemapb.CollectionSchema{Version: version, Fields: []*schemapb.FieldSchema{
+					{FieldID: 104, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				}},
 				updatedIndexes: []*indexpb.IndexInfo{{IndexID: 5, FieldID: 100}},
 			}, false, nil
 		})
@@ -467,12 +491,15 @@ func TestSegmentResourceSharesManifestWithinPreparation(t *testing.T) {
 		mockey.Mock((*resourceTestMetadata).GetQueryViewSegmentLoadInfo).To(func(_ *resourceTestMetadata, _ context.Context, collectionID, segmentID int64) (SegmentLoadInfoSnapshot, error) {
 			snapshot := resourceSnapshot(collectionID, segmentID, f.manifest.Load())
 			snapshot.LoadInfo.ManifestPath = first
-			if f.manifest.Load() == secondVersion {
+			if f.manifest.Load() >= secondVersion {
 				snapshot.LoadInfo.ManifestPath = second
 				snapshot.LoadInfo.TransformStartAfterTimetick = 55
 			}
 			snapshot.ManifestIndexes = &querypb.QueryViewManifestIndexes{}
-			snapshot.LiveIndexIDs = typeutil.NewUniqueSet(5)
+			snapshot.LiveIndexIDs = typeutil.NewUniqueSet(5, -104)
+			if f.manifest.Load() == pkVersion {
+				snapshot.LoadInfo.ManifestPath = withPK
+			}
 			return snapshot, nil
 		}).Build()
 
@@ -544,6 +571,28 @@ func TestSegmentResourceSharesManifestWithinPreparation(t *testing.T) {
 		require.Nil(t, opened[2].Native())
 		require.Len(t, opened[2].DeltaPaths(), 1)
 
+		// The vector index arrived first. A later PK build alone must cause
+		// a new read on the same base, with no schema or load config change.
+		require.Len(t, prepared[2].GetIndexInfos(), 1)
+		f.manifest.Store(pkVersion)
+		four := f.request(4, 3, 3)
+		four.View.Partitions[0].SegmentManifestVersions = []int64{pkVersion}
+		f.manager.Acquire(four)
+		f.await(t, 3)
+		require.Len(t, prepared, 4)
+		require.Len(t, prepared[3].GetIndexInfos(), 2)
+		require.EqualValues(t, 1, f.loads.Load())
+		var pk *querypb.FieldIndexInfo
+		for _, idx := range prepared[3].GetIndexInfos() {
+			if idx.GetIndexID() == -104 {
+				pk = idx
+			}
+		}
+		require.EqualValues(t, 32, pk.GetBuildID())
+		require.Contains(t, pk.GetIndexParams(), &commonpb.KeyValuePair{Key: "pk_index_type", Value: "STL_SORT"})
+		require.Len(t, prepared[2].GetIndexInfos(), 1)
+
+		f.drop(t, four)
 		f.drop(t, three)
 		f.drop(t, two)
 		f.drop(t, one)
@@ -635,7 +684,7 @@ func TestSegmentResourceClosesManifestOnRejectedReservation(t *testing.T) {
 
 		var opened []*packed.LoadManifest
 		manager := &SegmentResourceManager{
-			estimator: &resourceTestEstimator{},
+			loader: &resourceTestLoader{},
 			openManifest: func(ctx context.Context, path string, _ *indexpb.StorageConfig) (*packed.LoadManifest, error) {
 				manifest, err := packed.OpenLoadManifest(ctx, path, config)
 				opened = append(opened, manifest)
@@ -643,7 +692,7 @@ func TestSegmentResourceClosesManifestOnRejectedReservation(t *testing.T) {
 			},
 		}
 		var admissionManifest *packed.LoadManifest
-		mockey.Mock((*resourceTestEstimator).Reserve).To(func(_ *resourceTestEstimator, ctx context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (ResourceReservation, error) {
+		mockey.Mock((*resourceTestLoader).Load).To(func(_ *resourceTestLoader, ctx context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (TransformSegment, error) {
 			admissionManifest = packed.LoadManifestFromContext(ctx, info.GetManifestPath())
 			return nil, merr.ErrServiceUnavailable
 		}).Build()
@@ -671,6 +720,10 @@ func TestSegmentResourceLocalIndexesRequireLiveDefinitions(t *testing.T) {
 		base := filepath.Join(root, "insert_log/1/2/3")
 		path, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), config, &packed.ManifestUpdates{
 			Indexes: []packed.ManifestIndexInfo{{
+				IndexID: -104, FieldID: 104, ColumnName: "104", IndexName: "__milvus_pk_lookup",
+				IndexType: "STL_SORT", BuildID: 35, IndexVersion: 1, Path: "35/1", IndexFileKeys: []string{"pk.bin"},
+				IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+			}, {
 				IndexID: 5, FieldID: 100, ColumnName: "100", IndexName: "dropped",
 				IndexType: "HNSW", BuildID: 30, IndexVersion: 1, Path: "30/1", IndexFileKeys: []string{"removed.bin"},
 				IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
@@ -678,13 +731,13 @@ func TestSegmentResourceLocalIndexesRequireLiveDefinitions(t *testing.T) {
 		})
 		require.NoError(t, err)
 		manager := &SegmentResourceManager{
-			estimator: &resourceTestEstimator{},
+			loader: &resourceTestLoader{},
 			openManifest: func(ctx context.Context, path string, _ *indexpb.StorageConfig) (*packed.LoadManifest, error) {
 				return packed.OpenLoadManifest(ctx, path, config)
 			},
 		}
 		var indexes []*querypb.FieldIndexInfo
-		mockey.Mock((*resourceTestEstimator).Reserve).To(func(_ *resourceTestEstimator, _ context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (ResourceReservation, error) {
+		mockey.Mock((*resourceTestLoader).Load).To(func(_ *resourceTestLoader, _ context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (TransformSegment, error) {
 			indexes = info.GetIndexInfos()
 			return nil, merr.ErrServiceUnavailable
 		}).Build()
@@ -706,6 +759,7 @@ func TestSegmentResourceLocalIndexesRequireLiveDefinitions(t *testing.T) {
 				{IndexID: 8, FieldID: 103},
 			},
 		}
+		collection.schema.Fields = []*schemapb.FieldSchema{{FieldID: 104, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}
 		snapshot.LiveIndexIDs = typeutil.NewUniqueSet(6, 7)
 		_, err = resource.prepare(t.Context(), &segmentBinding{}, collection, snapshot)
 		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
@@ -713,6 +767,14 @@ func TestSegmentResourceLocalIndexesRequireLiveDefinitions(t *testing.T) {
 		require.EqualValues(t, 6, indexes[0].GetIndexID())
 		require.Equal(t, []string{"live.bin"}, indexes[0].GetIndexFilePaths())
 		require.Contains(t, indexes[0].GetIndexParams(), viewParam)
+
+		// A live system index loads without a user index selection.
+		snapshot.LiveIndexIDs = typeutil.NewUniqueSet(-104)
+		_, err = resource.prepare(t.Context(), &segmentBinding{}, collection, snapshot)
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		require.Len(t, indexes, 1)
+		require.EqualValues(t, -104, indexes[0].GetIndexID())
+		require.Contains(t, indexes[0].GetIndexParams(), &commonpb.KeyValuePair{Key: "pk_index_type", Value: "STL_SORT"})
 
 		snapshot.LiveIndexIDs = typeutil.NewUniqueSet()
 		_, err = resource.prepare(t.Context(), &segmentBinding{}, collection, snapshot)

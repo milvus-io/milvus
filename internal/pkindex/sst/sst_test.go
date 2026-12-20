@@ -19,6 +19,7 @@ package sst
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/cockroachdb/errors"
@@ -166,4 +167,9 @@ func TestReadInfoSkipsDataBlocks(t *testing.T) {
 	err = r.Iter(func(key, value []byte) error { return nil })
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, pkindex.ErrCorrupted), "got %v", err)
+}
+
+// TestSSTKeyExtension checks that pkindex.SSTKey uses sst.Extension.
+func TestSSTKeyExtension(t *testing.T) {
+	assert.True(t, strings.HasSuffix(pkindex.SSTKey("base", 1), Extension))
 }

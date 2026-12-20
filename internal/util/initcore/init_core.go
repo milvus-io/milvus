@@ -147,12 +147,6 @@ func callWithTimeout(fn func(), timeoutHandler func(), timeout time.Duration) {
 	}
 }
 
-// InitS3CrtQueueSizes publishes node-local tuning for per-job storage configurations.
-func InitS3CrtQueueSizes(params *paramtable.ComponentParam) error {
-	status := C.InitS3CrtQueueSizes(C.uint32_t(params.MinioCfg.CRTQueueSizes.GetAsUint32()))
-	return HandleCStatus(&status, "InitS3CrtQueueSizes failed")
-}
-
 // InitStorageV2FileSystem preserves QueryNode's Talon mode and stage mask for
 // reader-open metadata. The native filesystem routes ordinary IO separately.
 func InitStorageV2FileSystem(params *paramtable.ComponentParam) error {
@@ -199,7 +193,6 @@ func initLocalArrowFileSystem(path string, params *paramtable.ComponentParam) er
 		talon_block_size:                C.uint32_t(params.CommonCfg.StorageTalonBlockSize.GetAsUint32()),
 		talon_max_idle_per_addr:         C.uint32_t(params.CommonCfg.StorageTalonMaxIdlePerAddr.GetAsUint32()),
 		talon_enable_for_external_table: C.bool(params.CommonCfg.StorageTalonEnableForExternalTable.GetAsBool()),
-		crt_queue_sizes:                 C.uint32_t(params.MinioCfg.CRTQueueSizes.GetAsUint32()),
 	}
 	status := C.InitArrowFileSystem(storageConfig)
 	return HandleCStatus(&status, "InitArrowFileSystem failed")
@@ -265,7 +258,6 @@ func InitRemoteArrowFileSystem(params *paramtable.ComponentParam) error {
 		talon_block_size:                C.uint32_t(params.CommonCfg.StorageTalonBlockSize.GetAsUint32()),
 		talon_max_idle_per_addr:         C.uint32_t(params.CommonCfg.StorageTalonMaxIdlePerAddr.GetAsUint32()),
 		talon_enable_for_external_table: C.bool(params.CommonCfg.StorageTalonEnableForExternalTable.GetAsBool()),
-		crt_queue_sizes:                 C.uint32_t(params.MinioCfg.CRTQueueSizes.GetAsUint32()),
 	}
 
 	status := C.InitArrowFileSystem(storageConfig)
@@ -337,7 +329,6 @@ func InitRemoteChunkManager(params *paramtable.ComponentParam) error {
 		talon_block_size:                C.uint32_t(params.CommonCfg.StorageTalonBlockSize.GetAsUint32()),
 		talon_max_idle_per_addr:         C.uint32_t(params.CommonCfg.StorageTalonMaxIdlePerAddr.GetAsUint32()),
 		talon_enable_for_external_table: C.bool(params.CommonCfg.StorageTalonEnableForExternalTable.GetAsBool()),
-		crt_queue_sizes:                 C.uint32_t(params.MinioCfg.CRTQueueSizes.GetAsUint32()),
 	}
 
 	status := C.InitRemoteChunkManagerSingleton(storageConfig)
@@ -547,36 +538,45 @@ func UpdateTieredStorageConfig(params *paramtable.ComponentParam) error {
 	return nil
 }
 
-func InitDiskFileWriterConfig(params *paramtable.ComponentParam) error {
-	mode := params.CommonCfg.DiskWriteMode.GetValue()
-	bufferSize := params.CommonCfg.DiskWriteBufferSizeKb.GetAsUint64()
-	numThreads := params.CommonCfg.DiskWriteNumThreads.GetAsInt()
-	refillPeriodUs := params.CommonCfg.DiskWriteRateLimiterRefillPeriodUs.GetAsInt64()
-	maxBurstKBps := params.CommonCfg.DiskWriteRateLimiterMaxBurstKBps.GetAsInt64()
-	avgKBps := params.CommonCfg.DiskWriteRateLimiterAvgKBps.GetAsInt64()
-	highPriorityRatio := params.CommonCfg.DiskWriteRateLimiterHighPriorityRatio.GetAsInt()
-	middlePriorityRatio := params.CommonCfg.DiskWriteRateLimiterMiddlePriorityRatio.GetAsInt()
-	lowPriorityRatio := params.CommonCfg.DiskWriteRateLimiterLowPriorityRatio.GetAsInt()
-	cMode := C.CString(mode)
-	cBufferSize := C.uint64_t(bufferSize)
-	cNumThreads := C.int(numThreads)
+// Serialize reads with the native apply so a delayed watcher cannot reinstall stale settings.
+var diskFileWriterConfigMu sync.Mutex
+
+func InitDiskFileWriterConfig(ctx context.Context, params *paramtable.ComponentParam) error {
+	diskFileWriterConfigMu.Lock()
+	defer diskFileWriterConfigMu.Unlock()
+
+	cfg := params.QueryNodeCfg.ResolveDiskWriterSettings()
+	cMode := C.CString(cfg.Mode)
 	defer C.free(unsafe.Pointer(cMode))
 	diskWriteRateLimiterConfig := C.CDiskWriteRateLimiterConfig{
-		refill_period_us:      C.int64_t(refillPeriodUs),
-		avg_bps:               C.int64_t(avgKBps * 1024),
-		max_burst_bps:         C.int64_t(maxBurstKBps * 1024),
-		high_priority_ratio:   C.int32_t(highPriorityRatio),
-		middle_priority_ratio: C.int32_t(middlePriorityRatio),
-		low_priority_ratio:    C.int32_t(lowPriorityRatio),
+		refill_period_us:      C.int64_t(cfg.RefillPeriodUs),
+		avg_bps:               C.int64_t(cfg.AvgKBps * 1024),
+		max_burst_bps:         C.int64_t(cfg.MaxBurstKBps * 1024),
+		high_priority_ratio:   C.int32_t(cfg.HighPriorityRatio),
+		middle_priority_ratio: C.int32_t(cfg.MiddlePriorityRatio),
+		low_priority_ratio:    C.int32_t(cfg.LowPriorityRatio),
 	}
 	diskWriteConfig := C.CDiskWriteConfig{
 		mode:                cMode,
-		buffer_size_kb:      cBufferSize,
-		nr_threads:          cNumThreads,
+		buffer_size_kb:      C.uint64_t(cfg.BufferSizeKb),
+		nr_threads:          C.int(cfg.Workers),
 		rate_limiter_config: diskWriteRateLimiterConfig,
 	}
 	status := C.InitDiskFileWriterConfig(diskWriteConfig)
-	return HandleCStatus(&status, "InitDiskFileWriterConfig failed")
+	if err := HandleCStatus(&status, "InitDiskFileWriterConfig failed"); err != nil {
+		return err
+	}
+	mlog.Info(ctx, "QueryNode applied file writer configuration",
+		mlog.String("mode", cfg.Mode),
+		mlog.Uint64("requestedBufferSizeKiB", cfg.BufferSizeKb),
+		mlog.Int("requestedWorkers", cfg.Workers),
+		mlog.Int64("refillPeriodUs", cfg.RefillPeriodUs),
+		mlog.Int64("maxBurstKBps", cfg.MaxBurstKBps),
+		mlog.Int64("avgKBps", cfg.AvgKBps),
+		mlog.Int("highPriorityRatio", cfg.HighPriorityRatio),
+		mlog.Int("middlePriorityRatio", cfg.MiddlePriorityRatio),
+		mlog.Int("lowPriorityRatio", cfg.LowPriorityRatio))
+	return nil
 }
 
 // maxStorageReaderThreadPoolSize bounds common.storage.readerThreadPoolSize.
@@ -584,13 +584,6 @@ func InitDiskFileWriterConfig(params *paramtable.ComponentParam) error {
 // network-bound); its real job is to reject values that would wrap when
 // narrowed to int32 (e.g. 4294967296 -> 0, silently disabling the pool).
 const maxStorageReaderThreadPoolSize = 1024
-
-// maxIndexBuildReadWindowBytes mirrors the limit enforced by
-// InitIndexBuildReadWindow in storage_c.cpp (milvus-storage validates
-// reader.record_batch_max_size in [1, 4GB]). It is duplicated here so both
-// values can be checked before either one is applied; the C side stays
-// authoritative for callers that bypass this function.
-const maxIndexBuildReadWindowBytes = 4 << 30
 
 // loonReaderConfigMu serializes InitLoonReaderConfig. Config-event handlers
 // run inline on the updating goroutine and the dispatcher gives no ordering
@@ -603,18 +596,7 @@ const maxIndexBuildReadWindowBytes = 4 << 30
 // and installs them last.
 var loonReaderConfigMu sync.Mutex
 
-// InitLoonReaderConfig applies the milvus-storage (loon) reader concurrency
-// settings: the global reader thread pool size (chunk/file-level read
-// fan-out) and the index-build read window (how many bytes one prefetch
-// round may span, which bounds how many row groups download in parallel per
-// round). -1 resolves both from the hardware on a DataNode, see
-// ResolveLoonReaderThreadPoolSize and ResolveIndexBuildReadWindowBytes; 0 is
-// the pre-existing sequential behavior.
-//
-// Both values are validated before either is applied. Resizing the global
-// reader pool is not revertible through config (it cannot be destroyed at
-// runtime), so applying it and only then rejecting the window would leave a
-// hot-reload half-applied with nothing but a generic failure log to show it.
+// InitLoonReaderConfig configures only the process-wide storage reader pool.
 func InitLoonReaderConfig(params *paramtable.ComponentParam) error {
 	loonReaderConfigMu.Lock()
 	defer loonReaderConfigMu.Unlock()
@@ -623,16 +605,8 @@ func InitLoonReaderConfig(params *paramtable.ComponentParam) error {
 	if err != nil {
 		return err
 	}
-	window, err := ResolveIndexBuildReadWindowBytes(params)
-	if err != nil {
-		return err
-	}
 	status := C.InitLoonReaderThreadPool(C.int32_t(poolSize))
-	if err := HandleCStatus(&status, "InitLoonReaderThreadPool failed"); err != nil {
-		return err
-	}
-	status = C.InitIndexBuildReadWindow(C.int64_t(window))
-	return HandleCStatus(&status, "InitIndexBuildReadWindow failed")
+	return HandleCStatus(&status, "InitLoonReaderThreadPool failed")
 }
 
 // EffectiveLoonReaderThreadPoolSize returns the pool size actually in effect,
@@ -693,6 +667,22 @@ func externalVectorPartialNullAsRowNullEnabled() bool {
 	return bool(C.GetExternalVectorPartialNullAsRowNull())
 }
 
+func watchKnowhereFetchThreadPoolSize(pt *paramtable.ComponentParam, apply func(uint32)) {
+	cfg := &pt.QueryNodeCfg
+	var mu sync.Mutex
+	handler := config.NewHandler("querynode.knowhere.fetchThreadPoolSize", func(event *config.Event) {
+		if !event.HasUpdated {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		// Both keys affect the effective size, including when an override is removed.
+		apply(cfg.KnowhereFetchThreadPoolSize.GetAsUint32())
+	})
+	pt.Watch(cfg.KnowhereFetchThreadPoolSize.Key, handler)
+	pt.Watch(cfg.KnowhereFetchThreadPoolMaxSize.Key, handler)
+}
+
 var coreParamCallbackInitOnce sync.Once
 
 func SetupCoreConfigChangelCallback() {
@@ -724,20 +714,9 @@ func SetupCoreConfigChangelCallback() {
 			return nil
 		})
 
-		paramtable.Get().QueryNodeCfg.KnowhereFetchThreadPoolSize.RegisterCallback(func(ctx context.Context, key, oldValue, newValue string) error {
-			factor, err := strconv.ParseFloat(newValue, 64)
-			if err != nil {
-				return err
-			}
-			if factor <= 0 {
-				factor = 1
-			} else if factor > 32 {
-				factor = 32
-			}
-			knowhereFetchThreadPoolSize := uint32(float64(hardware.GetCPUNum()) * factor)
-			mlog.Info(context.TODO(), "UpdateKnowhereFetchThreadPoolSize", mlog.Uint32("knowhereFetchThreadPoolSize", knowhereFetchThreadPoolSize))
-			C.SegcoreSetKnowhereFetchThreadPoolNum(C.uint32_t(knowhereFetchThreadPoolSize))
-			return nil
+		watchKnowhereFetchThreadPoolSize(paramtable.Get(), func(size uint32) {
+			mlog.Info(context.TODO(), "UpdateKnowhereFetchThreadPoolSize", mlog.Uint32("knowhereFetchThreadPoolSize", size))
+			C.SegcoreSetKnowhereFetchThreadPoolNum(C.uint32_t(size))
 		})
 
 		paramtable.Get().CommonCfg.HighPriorityThreadCoreCoefficient.RegisterCallback(func(ctx context.Context, key, oldValue, newValue string) error {
@@ -1051,14 +1030,21 @@ func CleanPluginLoader() {
 	C.CleanPluginLoader()
 }
 
-// InitCredentialBrokerPolicy publishes the immutable startup allowlist to native readers.
+// InitCredentialBrokerPolicy publishes the immutable startup credential policy
+// to native readers: the Broker allowlist and whether External Tables may read
+// with the server's own identity.
 func InitCredentialBrokerPolicy(params *paramtable.ComponentParam) error {
-	data, err := json.Marshal(params.CommonCfg.CredentialBrokerPolicy().Endpoints())
+	policy := params.CommonCfg.CredentialBrokerPolicy()
+	data, err := json.Marshal(policy.Endpoints())
 	if err != nil {
 		return merr.WrapErrServiceInternalErr(err, "encode credential broker policy")
 	}
 	value := C.CString(string(data))
 	defer C.free(unsafe.Pointer(value))
 	status := C.InitCredentialBrokerPolicy(value)
-	return HandleCStatus(&status, "InitCredentialBrokerPolicy failed")
+	if err := HandleCStatus(&status, "InitCredentialBrokerPolicy failed"); err != nil {
+		return err
+	}
+	status = C.InitExternalServerIdentityPolicy(C.bool(policy.AllowsServerIdentity()))
+	return HandleCStatus(&status, "InitExternalServerIdentityPolicy failed")
 }

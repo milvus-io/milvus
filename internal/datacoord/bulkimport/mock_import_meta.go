@@ -607,6 +607,54 @@ func (_c *MockImportMeta_RemoveTask_Call) RunAndReturn(run func(context.Context,
 	return _c
 }
 
+// Subscribe provides a mock function with given fields: fn
+func (_m *MockImportMeta) Subscribe(fn func(ImportEvent)) func() {
+	ret := _m.Called(fn)
+
+	if len(ret) == 0 {
+		panic("no return value specified for Subscribe")
+	}
+
+	var r0 func()
+	if rf, ok := ret.Get(0).(func(func(ImportEvent)) func()); ok {
+		r0 = rf(fn)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(func())
+		}
+	}
+
+	return r0
+}
+
+// MockImportMeta_Subscribe_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'Subscribe'
+type MockImportMeta_Subscribe_Call struct {
+	*mock.Call
+}
+
+// Subscribe is a helper method to define mock.On call
+//   - fn func(ImportEvent)
+func (_e *MockImportMeta_Expecter) Subscribe(fn interface{}) *MockImportMeta_Subscribe_Call {
+	return &MockImportMeta_Subscribe_Call{Call: _e.mock.On("Subscribe", fn)}
+}
+
+func (_c *MockImportMeta_Subscribe_Call) Run(run func(fn func(ImportEvent))) *MockImportMeta_Subscribe_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(func(ImportEvent)))
+	})
+	return _c
+}
+
+func (_c *MockImportMeta_Subscribe_Call) Return(_a0 func()) *MockImportMeta_Subscribe_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockImportMeta_Subscribe_Call) RunAndReturn(run func(func(ImportEvent)) func()) *MockImportMeta_Subscribe_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // TaskStatsJSON provides a mock function with given fields: ctx
 func (_m *MockImportMeta) TaskStatsJSON(ctx context.Context) string {
 	ret := _m.Called(ctx)

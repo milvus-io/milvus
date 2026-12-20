@@ -31,7 +31,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
 // newPreimportV3TestSchema is a minimal schema with an explicit primary key, the
@@ -84,7 +83,7 @@ func TestFinishPreImportV3DivergenceFailsJob(t *testing.T) {
 		JobID: 1, CollectionID: 2, State: internalpb.ImportJobState_AssigningIDRange,
 		Schema: newPreimportV3TestSchema(),
 		Files:  []*internalpb.ImportFile{{Id: 7, IdRange: &commonpb.IDRange{Begin: 0, End: 5}}},
-	}, Tr: timerecord.NewTimeRecorder("import job")}
+	}}
 	require.True(t, importV3NeedsIDRanges(job))
 
 	task := newPreImportTaskV3(&datapb.PreImportTaskV3{
@@ -116,7 +115,7 @@ func TestFinishPreImportV3BackupZeroRowsFallsThroughToReshard(t *testing.T) {
 		Schema:  newPreimportV3TestSchema(),
 		Options: []*commonpb.KeyValuePair{{Key: importutilv2.BackupFlag, Value: "true"}},
 		Files:   []*internalpb.ImportFile{{Id: 1, Paths: []string{"insert", "delta"}}},
-	}, Tr: timerecord.NewTimeRecorder("import job")}
+	}}
 	require.False(t, importV3NeedsIDRanges(job), "a backup job needs no ranges")
 
 	preimport := newPreImportTaskV3(&datapb.PreImportTaskV3{
@@ -156,7 +155,7 @@ func TestFinishPreImportV3ZeroRowsOrdinaryTakesEmptyExit(t *testing.T) {
 		JobID: 1, CollectionID: 2, State: internalpb.ImportJobState_PreImporting,
 		Schema: newPreimportV3TestSchema(),
 		Files:  []*internalpb.ImportFile{{Id: 1, Paths: []string{"a.json"}}},
-	}, Tr: timerecord.NewTimeRecorder("import job")}
+	}}
 	require.True(t, importV3NeedsIDRanges(job))
 
 	preimport := newPreImportTaskV3(&datapb.PreImportTaskV3{
@@ -187,7 +186,7 @@ func newAssigningIDRangeJobContext(t *testing.T, importMeta *MockImportMeta, fil
 		JobID: 1, CollectionID: 2, State: internalpb.ImportJobState_AssigningIDRange,
 		Schema: newPreimportV3TestSchema(),
 		Files:  files,
-	}, Tr: timerecord.NewTimeRecorder("import job")}
+	}}
 	checker := &importCheckerV3{ctx: context.Background(), importMeta: importMeta}
 	task := newPreImportTaskV3(&datapb.PreImportTaskV3{
 		JobId: 1, TaskId: 10, CollectionId: 2, State: datapb.ImportTaskStateV2_Completed,

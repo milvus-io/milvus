@@ -34,6 +34,7 @@
 #include "index/contracts/query/IIndexReaderBase.h"
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/IPatternMatchReader.h"
+#include "index/contracts/query/IPkLookupReader.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/contracts/query/IScalarValueReader.h"
 #include "index/scalar/sort/IndexStructure.h"
@@ -126,6 +127,11 @@ class SortedStringLayout {
     virtual SortedStringPostingView
     Posting(size_t index) const = 0;
 
+    // Total rows in postings [begin, end). Used only to choose a query
+    // strategy, so a corrupt payload may yield any value here.
+    virtual size_t
+    PostingRows(size_t begin, size_t end) const;
+
     virtual int64_t
     MemoryUsage() const = 0;
 
@@ -177,29 +183,40 @@ class SortedStorageView {
 
     explicit SortedStorageView(OpenArgs args);
 
-    void
-    ApplyMembership(TargetBitmap& result,
-                    size_t n,
-                    const T* values,
-                    bool match) const;
+    // Rows holding any of `values` (match), or valid rows holding none of
+    // them (!match). `positions` is as for Range.
+    TargetBitmap
+    Membership(size_t count,
+               const TargetBitmap& validity,
+               const int32_t* positions,
+               size_t n,
+               const T* values,
+               bool match) const;
 
-    void
-    SetEqual(TargetBitmap& result, const T& value) const;
+    // O(log n) point membership without materializing a full-row bitmap
+    // (SORTED-equivalent PK lookup, design 20261119).
+    bool
+    Contain(const T& value) const;
 
-    void
-    ClearEqual(TargetBitmap& result, const T& value) const;
+    // PK-ordered find_first_n over the sorted data (design 20261119).
+    // bitset: 1 = filtered out, 0 = passes; returns PK-ordered row offsets
+    // and whether more passing rows remain beyond the limit.
+    std::pair<std::vector<int64_t>, bool>
+    FindFirstN(int64_t limit, const BitsetTypeView& bitset) const;
 
+    // `positions` is the row -> position map (SortedReaderState
+    // idx_to_offsets) when every row has at most one value, else nullptr.
     TargetBitmap
     Range(size_t count,
           const TargetBitmap& validity,
-          bool value_lookup,
+          const int32_t* positions,
           const T& value,
           CompareOp op) const;
 
     TargetBitmap
     Range(size_t count,
           const TargetBitmap& validity,
-          bool value_lookup,
+          const int32_t* positions,
           const T& lo,
           bool lo_inc,
           const T& hi,
@@ -211,9 +228,6 @@ class SortedStorageView {
     bool
     ValidReverseIndex(int32_t index) const;
 
-    bool
-    Empty() const;
-
     int64_t
     MemoryUsage() const;
 
@@ -223,6 +237,14 @@ class SortedStorageView {
  private:
     bool
     ShouldSkip(const T& lower, const T& upper, CompareOp op) const;
+
+    // Rows whose values sit at sorted positions [first, last).
+    TargetBitmap
+    SelectPositions(size_t count,
+                    const TargetBitmap& validity,
+                    const int32_t* positions,
+                    const IndexStructure<T>* first,
+                    const IndexStructure<T>* last) const;
 
     OpenArgs data_;
 };
@@ -236,29 +258,38 @@ class SortedStorageView<std::string_view> {
 
     explicit SortedStorageView(OpenArgs args);
 
-    void
-    ApplyMembership(TargetBitmap& result,
-                    size_t n,
-                    const std::string_view* values,
-                    bool match) const;
+    // Rows holding any of `values` (match), or valid rows holding none of
+    // them (!match). `positions` is as for Range.
+    TargetBitmap
+    Membership(size_t count,
+               const TargetBitmap& validity,
+               const int32_t* positions,
+               size_t n,
+               const std::string_view* values,
+               bool match) const;
 
-    void
-    SetEqual(TargetBitmap& result, const std::string_view& value) const;
+    // O(log n) point membership without materializing a full-row bitmap
+    // (SORTED-equivalent PK lookup, design 20261119).
+    bool
+    Contain(const std::string_view& value) const;
 
-    void
-    ClearEqual(TargetBitmap& result, const std::string_view& value) const;
+    // PK-ordered find_first_n over the sorted string layout (design 20261119).
+    std::pair<std::vector<int64_t>, bool>
+    FindFirstN(int64_t limit, const BitsetTypeView& bitset) const;
 
+    // `positions` is the row -> unique value ordinal map (SortedReaderState
+    // idx_to_offsets) when every row has at most one value, else nullptr.
     TargetBitmap
     Range(size_t count,
           const TargetBitmap& validity,
-          bool value_lookup,
+          const int32_t* positions,
           const std::string_view& value,
           CompareOp op) const;
 
     TargetBitmap
     Range(size_t count,
           const TargetBitmap& validity,
-          bool value_lookup,
+          const int32_t* positions,
           const std::string_view& lo,
           bool lo_inc,
           const std::string_view& hi,
@@ -280,6 +311,13 @@ class SortedStorageView<std::string_view> {
     PatternMatch(size_t count, std::string_view pattern, PatternOp op) const;
 
  private:
+    // Rows whose values have unique ordinals [begin, end).
+    TargetBitmap
+    SelectValues(size_t count,
+                 const int32_t* positions,
+                 size_t begin,
+                 size_t end) const;
+
     std::shared_ptr<const SortedStringLayout> layout_;
 };
 
@@ -343,7 +381,7 @@ class SortedIndex final : public IIndex,
 template <typename T>
 class SortedIndexReader final
     : public IIndexReaderBase,
-      public IScalarPredicateReader<T>,
+      public IPkLookupReader<T>,
       public IScalarValueReader<T>,
       public INullReader,
       public PatternMatchReaderAdapter<SortedIndexReader<T>, T> {
@@ -386,8 +424,18 @@ class SortedIndexReader final
     TargetBitmap
     Range(const T& lo, bool lo_inc, const T& hi, bool hi_inc) const override;
 
+    // IPkLookupReader: SORTED-equivalent PK lookup ops (design 20261119).
+    bool
+    Contain(const T& value) const override;
+
+    std::pair<std::vector<int64_t>, bool>
+    FindFirstN(int64_t limit, const BitsetTypeView& bitset) const override;
+
     std::optional<owned_t<T>>
     Lookup(int64_t offset) const override;
+
+    bool
+    HasValueLookup() const override;
 
     void
     Gather(const int64_t* offsets,

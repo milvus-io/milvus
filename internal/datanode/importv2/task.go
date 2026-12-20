@@ -149,17 +149,16 @@ func UpdateSegmentInfo(info *datapb.ImportSegmentInfo) UpdateAction {
 		if segmentsInfo != nil {
 			segment := info.GetSegmentID()
 			if _, ok := segmentsInfo[segment]; ok {
-				segmentsInfo[segment].ImportedRows = info.GetImportedRows()
+				// Concurrent files can publish cumulative snapshots out of order.
+				if info.GetImportedRows() >= segmentsInfo[segment].GetImportedRows() {
+					segmentsInfo[segment].ImportedRows = info.GetImportedRows()
+					segmentsInfo[segment].ManifestPath = info.GetManifestPath()
+					segmentsInfo[segment].Stats = info.GetStats()
+				}
 				segmentsInfo[segment].Binlogs = mergeFn(segmentsInfo[segment].Binlogs, info.GetBinlogs())
 				segmentsInfo[segment].Statslogs = mergeFn(segmentsInfo[segment].Statslogs, info.GetStatslogs())
 				segmentsInfo[segment].Deltalogs = mergeFn(segmentsInfo[segment].Deltalogs, info.GetDeltalogs())
 				segmentsInfo[segment].Bm25Logs = mergeFn(segmentsInfo[segment].Bm25Logs, info.GetBm25Logs())
-				segmentsInfo[segment].ManifestPath = info.GetManifestPath()
-				// Stats (segment.Statistics().Publish()) is cumulative per segment,
-				// so the latest contributing file's snapshot supersedes earlier
-				// ones — refresh like ImportedRows rather than freezing the first,
-				// which would undercount every file after the first. Do NOT sum.
-				segmentsInfo[segment].Stats = info.GetStats()
 				return
 			}
 			segmentsInfo[segment] = info

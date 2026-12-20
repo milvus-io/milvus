@@ -87,5 +87,7 @@ func (c *ColumnJSONBytes) AppendValue(i interface{}) error {
 			return fmt.Errorf("expect json compatible type([]byte, struct, map), got %T", i)
 		}
 	}
-	return c.genericColumnBase.AppendValue(v)
+	c.appendValue(v)
+
+	return nil
 }

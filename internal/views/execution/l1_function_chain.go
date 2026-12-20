@@ -17,7 +17,6 @@
 package execution
 
 import (
-	"context"
 	"fmt"
 	"time"
 
@@ -25,7 +24,6 @@ import (
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
 
-	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	chaintypes "github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/internal/util/segcore"
@@ -66,12 +64,6 @@ func validateL1FunctionChain(repr *chain.ChainRepr) error {
 		}
 	}
 	return validateQueryNodeFunctionChainSystemOutputs(repr, "L1")
-}
-
-func (t *Search) applyL1Rerank(reduced *mergeResult, results []*segments.SearchResult, plan *segcore.SearchPlan, prepared *preparedL1FunctionChain) (result *mergeResult, retErr error) {
-	return t.runL1Rerank(reduced, prepared, func() (*chain.DataFrame, error) {
-		return buildL1InputDataFrame(t.ctx, defaultAllocator, reduced, results, plan, prepared.inputPlan)
-	})
 }
 
 func (t *Search) runL1Rerank(reduced *mergeResult, prepared *preparedL1FunctionChain, buildInput func() (*chain.DataFrame, error)) (result *mergeResult, retErr error) {
@@ -164,31 +156,6 @@ func validateL1MergeResult(reduced *mergeResult) error {
 	return nil
 }
 
-func buildL1InputDataFrame(
-	ctx context.Context,
-	pool memory.Allocator,
-	reduced *mergeResult,
-	results []*segments.SearchResult,
-	plan *segcore.SearchPlan,
-	inputPlan *chain.DataFrameInputPlan,
-) (*chain.DataFrame, error) {
-	return assembleL1Input(pool, reduced, inputPlan, func() (arrow.Record, error) {
-		inputPlanBlob, err := segcore.MarshalFunctionChainInputPlan(inputPlan)
-		if err != nil {
-			return nil, merr.Wrap(err, "l1_rerank: encode input plan")
-		}
-		segIndices, segOffsets := flattenL1Sources(reduced.Sources)
-		return fillL1FieldsOrdered(
-			ctx,
-			results,
-			plan,
-			inputPlanBlob,
-			segIndices,
-			segOffsets,
-		)
-	})
-}
-
 func assembleL1Input(pool memory.Allocator, reduced *mergeResult, inputPlan *chain.DataFrameInputPlan, fetch func() (arrow.Record, error)) (*chain.DataFrame, error) {
 	builder := chain.NewDataFrameBuilder()
 	defer builder.Release()
@@ -243,22 +210,6 @@ func assembleL1Input(pool memory.Allocator, reduced *mergeResult, inputPlan *cha
 		return nil, err
 	}
 	return builder.Build(), nil
-}
-
-func flattenL1Sources(sources [][]segmentSource) ([]int32, []int64) {
-	totalRows := 0
-	for _, chunk := range sources {
-		totalRows += len(chunk)
-	}
-	segIndices := make([]int32, 0, totalRows)
-	segOffsets := make([]int64, 0, totalRows)
-	for _, chunk := range sources {
-		for _, source := range chunk {
-			segIndices = append(segIndices, int32(source.InputIdx))
-			segOffsets = append(segOffsets, source.SegOffset)
-		}
-	}
-	return segIndices, segOffsets
 }
 
 func rebuildL1Sources(original [][]segmentSource, reranked *chain.DataFrame) ([][]segmentSource, error) {

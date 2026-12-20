@@ -4,25 +4,28 @@ package viewquery
 
 import (
 	"context"
-	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/util/querymeter"
-	"github.com/milvus-io/milvus/internal/views/qviews"
+	mock_segcore "github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
+	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/views/execution/executiontest"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestBuildAndUpdateSubSearchRequest(t *testing.T) {
@@ -204,80 +207,70 @@ func TestAssembleAdvancedSearchResults(t *testing.T) {
 	assert.Same(t, secondData, result.GetSubResults()[1].GetResultData())
 }
 
-func TestServerSearchOnViewExecutesAdvancedSubSearches(t *testing.T) {
-	provider := newAdvancedTaskProvider(3)
-	scheduler := &advancedScheduler{}
-	server := NewServer(provider, scheduler)
-	req := advancedSearchOnViewRequest([]*internalpb.SubSearchRequest{
-		{FieldId: 1, Nq: 2, Topk: 3, MetricType: metric.IP},
-		{FieldId: 2, Nq: 2, Topk: 4, MetricType: metric.BM25, Skip: true},
-		{FieldId: 3, Nq: 2, Topk: 5, MetricType: metric.L2},
-	})
-
-	resp, err := server.SearchOnView(context.Background(), req)
-	require.NoError(t, err)
-	result := resp.GetLegacyResults()
-	require.True(t, result.GetIsAdvanced())
-	require.Len(t, result.GetSubResults(), 3)
-	for index, subResult := range result.GetSubResults() {
-		assert.Equal(t, int64(index), subResult.GetReqIndex())
-		assert.Equal(t, int64(2), subResult.GetNumQueries())
+func TestFrameworkAdvancedSearch(t *testing.T) {
+	fixture := executiontest.NewSegments(t, 1, 24, executiontest.Options{SkipSearchReq: true})
+	defer fixture.Cleanup()
+	req := advancedSearchOnViewRequest(nil)
+	for i, nq := range []int64{2, 25, 3, 7} {
+		search, err := mock_segcore.GenQueryRequest(fixture.Collection.GetCCollection(), fixture.SegmentIDs, nq, 3, executiontest.CollectionID)
+		require.NoError(t, err)
+		req.LegacyReq.SubReqs = append(req.LegacyReq.SubReqs, &internalpb.SubSearchRequest{
+			FieldId: int64(i + 1), PartitionIDs: []int64{int64(i + 1)}, Nq: nq, Topk: 3, MetricType: metric.L2,
+			SerializedExprPlan: search.Req.SerializedExprPlan, PlaceholderGroup: search.Req.PlaceholderGroup, Skip: i == 1,
+		})
 	}
-	assert.Equal(t, metric.IP, result.GetSubResults()[0].GetMetricType())
-	assert.Equal(t, metric.BM25, result.GetSubResults()[1].GetMetricType())
-	assert.Equal(t, []int64{0, 0}, result.GetSubResults()[1].GetResultData().GetTopks())
-	assert.Equal(t, metric.L2, result.GetSubResults()[2].GetMetricType())
-	assert.ElementsMatch(t, []int64{1, 3}, provider.acquiredFields())
-	assert.Equal(t, []int64{1}, scheduler.executedFields())
-	assert.Equal(t, 1, provider.releaseCount(1))
-	assert.Equal(t, 1, provider.releaseCount(3))
-}
-
-func TestServerSearchOnViewAdvancedSearchUsage(t *testing.T) {
-	provider := newAdvancedTaskProvider(4)
-	scheduler := &advancedScheduler{}
-	server := NewServer(provider, scheduler)
-	req := advancedSearchOnViewRequest([]*internalpb.SubSearchRequest{
-		{FieldId: 1, Nq: 2, Topk: 3, MetricType: metric.IP},
-		{FieldId: 2, Nq: 25, Topk: 4, MetricType: metric.BM25, Skip: true},
-		{FieldId: 3, Nq: 3, Topk: 5, MetricType: metric.L2},
-		{FieldId: 4, Nq: 7, Topk: 6, MetricType: metric.L2},
-	})
+	req.LegacyReq.CollectionID = executiontest.CollectionID
 	req.LegacyReq.CollectSearchReadUsage = true
 	req.LegacyReq.Nq = 99
-
+	var acquired []int64
+	var released atomic.Int64
+	var failField int64
+	cause := viewerror.NewUnknownError("sub-search failed")
+	server := newTestFramework(t, scopeProviderFunc(func(s ReadScope) (*OpenedReadScope, error) {
+		field := s.PartitionIDs[0]
+		acquired = append(acquired, field)
+		if field == failField {
+			return nil, cause
+		}
+		opened := emptyReadScope(s, func() { released.Add(1) })
+		if field != 4 {
+			opened.Pin = func(context.Context, *viewpb.SegmentSelection) (*sqscheduler.PinnedSegments, error) {
+				return sqscheduler.NewPinnedSegments(fixture.Collection, querypb.DataScope_Historical, typeutil.MaxTimestamp, s.ShardID.VChannel, []sqscheduler.PinnedSegment{{Segment: fixture.Segments[0]}}, func() { released.Add(1) }), nil
+			}
+		}
+		return opened, nil
+	}))
+	collect := mockey.Mock(segments.CollectPlannedReadUsage).To(func(context.Context, []segments.Segment, []int64) (*internalpb.QueryReadUsage, error) {
+		return &internalpb.QueryReadUsage{DataBytes: uint64(10 * acquired[len(acquired)-1])}, nil
+	}).Build()
+	defer collect.UnPatch()
 	resp, err := server.SearchOnView(t.Context(), req)
 	require.NoError(t, err)
 	result := resp.GetLegacyResults()
-	require.Len(t, result.GetSubResults(), 4)
-	require.ElementsMatch(t, []int64{1, 3}, scheduler.executedFields())
+	require.True(t, result.IsAdvanced)
+	require.Len(t, result.SubResults, 4)
+	require.Equal(t, []int64{1, 3, 4}, acquired)
+	require.EqualValues(t, 3, released.Load())
+	for i, sub := range result.SubResults {
+		require.EqualValues(t, i, sub.ReqIndex)
+		require.Equal(t, req.LegacyReq.SubReqs[i].Nq, sub.NumQueries)
+		require.Equal(t, req.LegacyReq.SubReqs[i].MetricType, sub.MetricType)
+		if i == 1 || i == 3 {
+			require.Equal(t, make([]int64, sub.NumQueries), sub.ResultData.Topks)
+		}
+	}
 	require.EqualValues(t, 110, result.GetSearchReadUsage().GetDataBytes())
-
-	empty, err := EmptySearchResults(req.GetLegacyReq())
+	empty, err := EmptySearchResults(req.LegacyReq)
 	require.NoError(t, err)
-	require.Len(t, empty.GetSubResults(), 4)
-	require.NotNil(t, empty.GetSearchReadUsage())
-	require.Zero(t, empty.GetSearchReadUsage().GetDataBytes())
-
-	scheduler.omitUsageField = 3
-	_, err = server.SearchOnView(t.Context(), req)
+	require.Len(t, empty.SubResults, 4)
+	require.NotNil(t, empty.SearchReadUsage)
+	require.Zero(t, empty.SearchReadUsage.DataBytes)
+	_, err = finishAdvancedSearch(req.LegacyReq, []*internalpb.SearchResults{{}})
 	require.ErrorContains(t, err, "did not report read usage")
-}
-
-func TestServerSearchOnViewFailsAdvancedRequestWhenOneSubSearchFails(t *testing.T) {
-	provider := newAdvancedTaskProvider()
-	scheduler := &advancedScheduler{failField: 2}
-	server := NewServer(provider, scheduler)
-	req := advancedSearchOnViewRequest([]*internalpb.SubSearchRequest{
-		{FieldId: 1, Nq: 1, Topk: 1, MetricType: metric.IP},
-		{FieldId: 2, Nq: 1, Topk: 1, MetricType: metric.L2},
-	})
-
-	_, err := server.SearchOnView(context.Background(), req)
-	require.Error(t, err)
-	assert.Equal(t, codes.Unknown, status.Code(err))
-	assert.Equal(t, 1, provider.releaseCount(1))
-	assert.Equal(t, 1, provider.releaseCount(2))
+	failField = 3
+	_, err = server.SearchOnView(t.Context(), req)
+	require.Same(t, cause, err)
+	require.EqualValues(t, 4, released.Load())
 }
 
 func advancedSearchOnViewRequest(subReqs []*internalpb.SubSearchRequest) *viewpb.SearchOnViewRequest {
@@ -291,140 +284,4 @@ func advancedSearchOnViewRequest(subReqs []*internalpb.SubSearchRequest) *viewpb
 		Version: testVersion().IntoProto(),
 		Mvcc:    &viewpb.QueryPlanMVCC{GrowingTimetick: 101, TransformingTimetick: 99},
 	}
-}
-
-type advancedSearchTask struct {
-	req *internalpb.SearchRequest
-}
-
-type advancedSearchTasks struct {
-	task    *advancedSearchTask
-	empty   bool
-	release func()
-}
-
-func (t *advancedSearchTasks) Tasks() []SearchSegmentTask {
-	if t.empty {
-		return nil
-	}
-	return []SearchSegmentTask{t.task}
-}
-
-func (t *advancedSearchTasks) Release() {
-	if t.release != nil {
-		t.release()
-	}
-}
-
-type advancedTaskProvider struct {
-	TaskProvider
-	mu            sync.Mutex
-	emptyFields   map[int64]struct{}
-	acquired      []int64
-	releaseCounts map[int64]int
-}
-
-func newAdvancedTaskProvider(emptyFields ...int64) *advancedTaskProvider {
-	provider := &advancedTaskProvider{
-		emptyFields:   make(map[int64]struct{}, len(emptyFields)),
-		releaseCounts: make(map[int64]int),
-	}
-	for _, fieldID := range emptyFields {
-		provider.emptyFields[fieldID] = struct{}{}
-	}
-	return provider
-}
-
-func (p *advancedTaskProvider) AcquireSearchSegmentTasks(
-	_ context.Context,
-	_ qviews.ShardID,
-	_ qviews.QueryViewVersion,
-	_ *viewpb.QueryPlanMVCC,
-	req *internalpb.SearchRequest,
-	_ *viewpb.SegmentSelection,
-) (SearchSegmentTasks, error) {
-	fieldID := req.GetFieldId()
-	p.mu.Lock()
-	p.acquired = append(p.acquired, fieldID)
-	_, empty := p.emptyFields[fieldID]
-	p.mu.Unlock()
-	return &advancedSearchTasks{
-		task:  &advancedSearchTask{req: req},
-		empty: empty,
-		release: func() {
-			p.mu.Lock()
-			p.releaseCounts[fieldID]++
-			p.mu.Unlock()
-		},
-	}, nil
-}
-
-func (*advancedTaskProvider) AcquireQuerySegmentTasks(
-	context.Context,
-	qviews.ShardID,
-	qviews.QueryViewVersion,
-	*viewpb.QueryPlanMVCC,
-	*internalpb.RetrieveRequest,
-	*viewpb.SegmentSelection,
-) (QuerySegmentTasks, error) {
-	return nil, viewerror.NewUnknownError("unexpected query")
-}
-
-func (p *advancedTaskProvider) acquiredFields() []int64 {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return append([]int64(nil), p.acquired...)
-}
-
-func (p *advancedTaskProvider) releaseCount(fieldID int64) int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.releaseCounts[fieldID]
-}
-
-type advancedScheduler struct {
-	mu             sync.Mutex
-	executed       []int64
-	failField      int64
-	omitUsageField int64
-}
-
-func (s *advancedScheduler) Search(_ context.Context, tasks SearchSegmentTasks) (*internalpb.SearchResults, error) {
-	task := tasks.Tasks()[0].(*advancedSearchTask)
-	fieldID := task.req.GetFieldId()
-	s.mu.Lock()
-	s.executed = append(s.executed, fieldID)
-	s.mu.Unlock()
-	if fieldID == s.failField {
-		return nil, viewerror.NewUnknownError("sub-search %d failed", fieldID)
-	}
-	result := &internalpb.SearchResults{
-		Status:     merr.Success(),
-		MetricType: task.req.GetMetricType(),
-		NumQueries: task.req.GetNq(),
-		TopK:       task.req.GetTopk(),
-		ResultData: &schemapb.SearchResultData{
-			NumQueries: task.req.GetNq(),
-			TopK:       task.req.GetTopk(),
-			Topks:      make([]int64, int(task.req.GetNq())),
-		},
-	}
-	if task.req.GetCollectSearchReadUsage() && fieldID != s.omitUsageField {
-		usage, err := querymeter.ScaleSearchUsage(&internalpb.QueryReadUsage{DataBytes: uint64(10 * fieldID)}, task.req.GetNq())
-		if err != nil {
-			return nil, err
-		}
-		result.SearchReadUsage = usage
-	}
-	return result, nil
-}
-
-func (*advancedScheduler) Query(context.Context, QuerySegmentTasks) (*internalpb.RetrieveResults, error) {
-	return nil, viewerror.NewUnknownError("unexpected query")
-}
-
-func (s *advancedScheduler) executedFields() []int64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]int64(nil), s.executed...)
 }

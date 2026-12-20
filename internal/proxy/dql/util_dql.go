@@ -19,6 +19,7 @@ package dql
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
+	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	typeutil2 "github.com/milvus-io/milvus/internal/util/typeutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -156,7 +158,7 @@ func ValidateCollectionName(collName string) error {
 }
 
 // return value.
-func translateOutputFields(outputFields []string, schema *schemaInfo, removePkField bool) ([]string, []string, []string, []agg.AggregateBase, bool, error) {
+func translateOutputFields(outputFields []string, schema *schemaInfo, removePkField bool) ([]string, []string, []string, []agg.LogicalAggregate, bool, error) {
 	var primaryFieldName string
 	allFieldNameMap := make(map[string]*schemapb.FieldSchema)
 	resultFieldNameMap := make(map[string]bool)
@@ -166,7 +168,7 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 	userDynamicFieldsMap := make(map[string]bool)
 	userDynamicFields := make([]string, 0)
 	useAllDyncamicFields := false
-	aggregates := make([]agg.AggregateBase, 0)
+	aggregates := make([]agg.LogicalAggregate, 0)
 	for _, field := range schema.Fields {
 		if field.IsPrimaryKey {
 			primaryFieldName = field.Name
@@ -237,11 +239,11 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 					continue
 				}
 				if aggField, ok := allFieldNameMap[aggFieldName]; ok {
-					aggFuncs, aggErr := agg.NewAggregate(aggregateName, aggField.GetFieldID(), outputFieldName, aggField.GetDataType())
+					aggFunc, aggErr := agg.NewAggregate(aggregateName, aggField.GetFieldID(), outputFieldName, aggField.GetDataType())
 					if aggErr != nil {
 						return nil, nil, nil, nil, false, aggErr
 					}
-					aggregates = append(aggregates, aggFuncs...)
+					aggregates = append(aggregates, aggFunc)
 				} else if aggFieldName == "*" {
 					// only count(*) is allowed
 					if aggregateName != "count" {
@@ -250,11 +252,11 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 					if err := agg.ValidateAggFieldType(aggregateName, schemapb.DataType_None); err != nil {
 						return nil, nil, nil, nil, false, err
 					}
-					aggFuncs, aggErr := agg.NewAggregate(aggregateName, 0, outputFieldName, schemapb.DataType_None)
+					aggFunc, aggErr := agg.NewAggregate(aggregateName, 0, outputFieldName, schemapb.DataType_None)
 					if aggErr != nil {
 						return nil, nil, nil, nil, false, aggErr
 					}
-					aggregates = append(aggregates, aggFuncs...)
+					aggregates = append(aggregates, aggFunc)
 				} else {
 					return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("target field %s for aggregation:%s does not exist", aggFieldName, aggregateName)
 				}
@@ -403,6 +405,52 @@ func GetCurUserFromContext(ctx context.Context) (string, error) {
 	return contextutil.GetCurUserFromContext(ctx)
 }
 
+type dqlReadRequest interface {
+	GetDbName() string
+	GetCollectionName() string
+	GetConsistencyLevel() commonpb.ConsistencyLevel
+	GetUseDefaultConsistency() bool
+}
+
+// The WAL selects the Strong snapshot, but TTL cutoffs still use the physical
+// time of BeginTs. Use the cluster clock for Strong reads with either TTL mode.
+func canSkipTimestampForTTL(ctx context.Context, cache Cache, req dqlReadRequest) bool {
+	level := req.GetConsistencyLevel()
+	useDefault := req.GetUseDefaultConsistency()
+	if !useDefault && level != commonpb.ConsistencyLevel_Strong {
+		return true
+	}
+	if cache == nil {
+		return true
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Fall back to TSO if metadata lookup fails transiently at enqueue time.
+	db, collection := req.GetDbName(), req.GetCollectionName()
+	info, err := cache.GetCollectionInfo(ctx, db, collection, 0)
+	if err != nil || info == nil {
+		mlog.Warn(ctx, "dql task get collection info failed, can't skip alloc timestamp",
+			mlog.String("collectionName", collection), mlog.Err(err))
+		return false
+	}
+	if useDefault {
+		level = info.ConsistencyLevel
+	}
+	if level != commonpb.ConsistencyLevel_Strong {
+		return true
+	}
+	if info.CollectionTTL != 0 {
+		return false
+	}
+	if info.Schema == nil {
+		return true
+	}
+	props := info.Schema.GetProperties()
+	field, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(common.CollectionTTLFieldKey, props)
+	return field == "" && metacache.GetCollectionTTL(props) == 0
+}
+
 func ParseGuaranteeTsFromConsistency(ts, tMax typeutil.Timestamp, consistency commonpb.ConsistencyLevel) typeutil.Timestamp {
 	switch consistency {
 	case commonpb.ConsistencyLevel_Strong:
@@ -433,6 +481,13 @@ func reconstructStructFieldDataForQuery(results *milvuspb.QueryResults, schema *
 		results.OutputFields,
 		schema,
 	)
+	// QueryScan and PostProcess exports have no schema ID. Struct reconstruction
+	// may already include them, and aggregates can also have a zero field ID.
+	for _, field := range fieldsData {
+		if field.GetFieldId() == 0 && !slices.Contains(outputFields, field.GetFieldName()) {
+			outputFields = append(outputFields, field.GetFieldName())
+		}
+	}
 	results.FieldsData = fieldsData
 	results.OutputFields = outputFields
 }

@@ -52,6 +52,10 @@ import (
 
 const enableArraySortIndexKey = "enable_array_sort_index"
 
+// IndexVersion is the durable dispatch number, starting at one. Allow up to
+// three redispatches on an empty success. A worker Retry is never capped.
+const maxPKLookupEmptyResultRetries = 3
+
 type indexBuildTask struct {
 	*model.SegmentIndex
 
@@ -164,10 +168,10 @@ func (it *indexBuildTask) GetTaskResource() taskcommon.Resource {
 				bound := taskresource.EstimateFieldSize(segment, nil, fieldID)
 				return taskresource.FMIndex(EstimateFMIndexBuildPeakBytes(bound, segment.GetNumOfRows(), indexParams)), false
 			}
-			return taskresource.Index(taskresource.EstimateSegmentSize(segment, nil), false), false
+			return taskresource.UnresolvedIndex(taskresource.EstimateSegmentSize(segment, nil)), false
 		}
 		if indexType == "" || indexType == meta.InvalidIndexType {
-			return taskresource.Index(taskresource.EstimateSegmentSize(segment, coll.Schema), false), false
+			return taskresource.UnresolvedIndex(taskresource.EstimateSegmentSize(segment, coll.Schema)), false
 		}
 		isVectorIndex := vecindexmgr.GetVecIndexMgrInstance().IsVecIndex(indexType)
 		fieldID := it.indexMeta.GetFieldIDByIndexID(it.CollectionID, it.IndexID)
@@ -266,6 +270,14 @@ func (it *indexBuildTask) finishUnpublishedTask(ctx context.Context, result *wor
 	}
 	if result.GetState() == commonpb.IndexState_Finished {
 		it.meta.RecomputeDataView(ctx, it.CollectionID)
+	} else if it.IndexID < 0 && result.GetState() == commonpb.IndexState_Failed {
+		// Wake both consumers only after the failure is durable. They
+		// recheck the current policy and build before taking action.
+		it.meta.NotifySegmentChangeGroups(it.CollectionID)
+		select {
+		case meta.GetStatsTaskChSingleton() <- it.SegmentID:
+		default:
+		}
 	}
 	it.SetState(indexpb.JobState(result.GetState()), result.GetFailReason())
 	return nil
@@ -388,10 +400,11 @@ func (it *indexBuildTask) dropAndResetTaskOnWorker(cluster session.Cluster, reas
 
 // indexBuildPreparation contains only live inputs for a real worker build.
 type indexBuildPreparation struct {
-	segment     *meta.SegmentInfo
-	segIndex    *model.SegmentIndex
-	indexParams []*commonpb.KeyValuePair
-	indexType   string
+	segment          *meta.SegmentInfo
+	segIndex         *model.SegmentIndex
+	indexParams      []*commonpb.KeyValuePair
+	indexType        string
+	minEffectiveRows int64
 }
 
 // CanCompleteOnCoordinator uses cached metadata only. Schema lookup, request
@@ -412,6 +425,9 @@ func (it *indexBuildTask) CanCompleteOnCoordinator() bool {
 		return false
 	}
 	indexType := meta.GetIndexType(it.indexMeta.GetIndexParams(segIndex.CollectionID, segIndex.IndexID))
+	if segIndex.IndexID < 0 {
+		return false
+	}
 	if isNoTrainIndex(indexType) {
 		return true
 	}
@@ -428,7 +444,7 @@ func (it *indexBuildTask) CanCompleteOnCoordinator() bool {
 		if typeutil.IsVectorArrayType(field.GetDataType()) {
 			return false
 		}
-		rows := effectiveIndexRows(segment, segIndex.NumRows, field, collection.Schema)
+		rows, _ := effectiveIndexRows(segment, segIndex.NumRows, field, collection.Schema)
 		return rows < Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.GetAsInt64()
 	}
 	return false
@@ -448,21 +464,21 @@ func (it *indexBuildTask) CompleteOnCoordinator(ctx context.Context, cluster ses
 	}
 }
 
-// effectiveIndexRows applies the same nullable-vector rule during cached
-// classification and worker preparation. NullCounts carries an entry for every
-// nullable field present in an internally flushed segment (zero included); the coord
-// drops only the entries of not-nullable fields. A missing entry means the
-// field was added after this segment was flushed, so every row reads as null.
-// External segments have no flush-time null counts.
-func effectiveIndexRows(segment *meta.SegmentInfo, rows int64, field *schemapb.FieldSchema, schema *schemapb.CollectionSchema) int64 {
+// effectiveIndexRows returns the row count used for local admission. When an
+// ordinary nullable vector lacks statistics, the segment rows are an upper
+// bound. The worker must count the decoded vectors if the bound passes.
+func effectiveIndexRows(segment *meta.SegmentInfo, rows int64, field *schemapb.FieldSchema, schema *schemapb.CollectionSchema) (rowCount int64, checkOnWorker bool) {
 	if !field.GetNullable() || !typeutil.IsVectorType(field.GetDataType()) || typeutil.IsExternalCollection(schema) {
-		return rows
+		return rows, false
 	}
 	nullCount, exists := segment.EnsureStats().GetNullCounts()[field.GetFieldID()]
 	if !exists {
-		return 0
+		if typeutil.IsVectorArrayType(field.GetDataType()) {
+			return 0, false
+		}
+		return rows, true
 	}
-	return rows - nullCount
+	return rows - nullCount, false
 }
 
 // prepareForWorker is shared with dispatch so target liveness and nullable /
@@ -497,6 +513,7 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 	indexParams := it.indexMeta.GetIndexParams(segIndex.CollectionID, segIndex.IndexID)
 	indexType := meta.GetIndexType(indexParams)
 	effectiveRows := segIndex.NumRows
+	var checkRowsOnWorker bool
 	estimatedVectorArrayVectors := int64(0)
 	isVectorArrayIndex := false
 	isEmbeddingListIndex := false
@@ -509,7 +526,7 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 		}
 		for _, f := range typeutil.GetAllFieldSchemas(collectionInfo.Schema) {
 			if f.FieldID == fieldID {
-				effectiveRows = effectiveIndexRows(segment, segIndex.NumRows, f, collectionInfo.Schema)
+				effectiveRows, checkRowsOnWorker = effectiveIndexRows(segment, segIndex.NumRows, f, collectionInfo.Schema)
 				isVectorArrayIndex = typeutil.IsVectorArrayType(f.GetDataType())
 				isEmbeddingListIndex = isVectorArrayIndex && isEmbeddingListMetric(indexParams)
 				validElements, exact := exactVectorArrayValidElementCount(segment, f)
@@ -561,6 +578,10 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 		}
 	}
 	minRowsToBuildIndex := Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.GetAsInt64()
+	// A system PK index is required even on a one-row segment.
+	if segIndex.IndexID < 0 {
+		minRowsToBuildIndex = 0
+	}
 	rowCountBelowThreshold := effectiveRows < minRowsToBuildIndex
 	vectorArrayVectorCountBelowThreshold := false
 	indexDataBelowThreshold := rowCountBelowThreshold
@@ -572,7 +593,7 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 		indexDataBelowThreshold = vectorArrayVectorCountBelowThreshold ||
 			(isEmbeddingListIndex && rowCountBelowThreshold)
 	}
-	if isNoTrainIndex(indexType) || indexDataBelowThreshold {
+	if segIndex.IndexID >= 0 && (isNoTrainIndex(indexType) || indexDataBelowThreshold) {
 		log.Info(ctx, "segment does not need index really, marking as finished",
 			mlog.Int64("numRows", segIndex.NumRows),
 			mlog.Int64("effectiveRows", effectiveRows),
@@ -595,7 +616,11 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 		return nil
 	}
 
-	return &indexBuildPreparation{segment: segment, segIndex: segIndex, indexParams: indexParams, indexType: indexType}
+	prepared := &indexBuildPreparation{segment: segment, segIndex: segIndex, indexParams: indexParams, indexType: indexType}
+	if checkRowsOnWorker && minRowsToBuildIndex > 0 {
+		prepared.minEffectiveRows = minRowsToBuildIndex
+	}
+	return prepared
 }
 
 func (it *indexBuildTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
@@ -618,6 +643,7 @@ func (it *indexBuildTask) CreateTaskOnWorker(nodeID int64, cluster session.Clust
 		log.Warn(ctx, "failed to prepare job request", mlog.Err(err))
 		return
 	}
+	req.MinEffectiveRows = prepared.minEffectiveRows
 
 	// Update task version
 	if err := it.UpdateTaskVersion(nodeID); err != nil {
@@ -903,11 +929,16 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 
 	currentVecIndexVersion := it.indexEngineVersionManager.ResolveVecIndexVersion()
 	currentScalarIndexVersion := it.indexEngineVersionManager.ResolveScalarIndexVersion()
+	// A new segment or retry may run after the version changed since CreateIndex.
+	if err := CheckArrayIndexSupport(field, currentScalarIndexVersion); err != nil {
+		return nil, err
+	}
 
 	// Legacy layouts are assembled by C++; segment-rooted builds below carry
 	// the complete prefix derived from the owning manifest, including legacy bases.
 	// external_source is passed raw (AWS-form or Milvus-form). C++ indexbuilder
 	// InjectExternalSpecProperties handles Tier-1/2 endpoint derivation + AWS-form swap.
+	fieldSize, readBasis := taskresource.IndexFieldSizes(segment, schema, field)
 	req := &workerpb.CreateJobRequest{
 		ClusterID:                 Params.CommonCfg.ClusterPrefix.GetValue(),
 		IndexFilePrefix:           path.Join(it.chunkManager.RootPath(), common.SegmentIndexV0Path),
@@ -918,6 +949,7 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 		IndexParams:               params,
 		TypeParams:                typeParams,
 		NumRows:                   segIndex.NumRows,
+		FieldSize:                 fieldSize,
 		CurrentIndexVersion:       currentVecIndexVersion,
 		CurrentScalarIndexVersion: currentScalarIndexVersion,
 		CollectionID:              segment.GetCollectionID(),
@@ -935,6 +967,7 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 		TaskSlot:                  it.taskSlot,
 		LackBinlogRows:            segIndex.NumRows - totalRows,
 		InsertLogs:                segment.GetBinlogs(),
+		ReadBasisBytes:            readBasis,
 		Manifest:                  segment.GetManifestPath(),
 		ExternalSource:            schema.GetExternalSource(),
 		ExternalSpec:              schema.GetExternalSpec(),
@@ -1040,6 +1073,16 @@ func (it *indexBuildTask) QueryTaskOnWorker(cluster session.Cluster) {
 				log.Info(ctx, "query task index info successfully",
 					mlog.Int64("taskID", it.BuildID), mlog.String("result state", info.GetState().String()),
 					mlog.String("failReason", info.GetFailReason()))
+				if it.IndexID < 0 && info.GetState() == commonpb.IndexState_Finished && len(info.GetIndexFileKeys()) == 0 {
+					const reason = "PK lookup worker returned no artifact"
+					if segIndex.IndexVersion <= maxPKLookupEmptyResultRetries {
+						it.dropAndResetTaskOnWorker(cluster, reason)
+						return
+					}
+					// Use the ordinary terminal result path. If persistence fails,
+					// keep the worker result for the next poll of this attempt.
+					info = &workerpb.IndexTaskInfo{BuildID: it.BuildID, State: commonpb.IndexState_Failed, FailReason: reason}
+				}
 				if err := it.SetJobInfo(info); err != nil {
 					// Leave the task InProgress: the worker keeps the result
 					// until it is dropped, so the next query retries publication.

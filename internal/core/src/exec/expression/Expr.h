@@ -465,6 +465,15 @@ class Expr : public std::enable_shared_from_this<Expr> {
         return signature_;
     }
 
+    // Track boolean polarity before execution. AND/OR preserve polarity;
+    // NOT reverses it. Legacy EXISTS may omit matches only in positive contexts.
+    virtual void
+    SetFilterNegated(bool negated) {
+        for (auto& input : inputs_) {
+            input->SetFilterNegated(negated);
+        }
+    }
+
     // check if this expression can be executed all at once without batch iteration.
     virtual bool
     CanExecuteAllAtOnce() const {
@@ -923,12 +932,6 @@ class SegmentExpr : public Expr {
             raw_data_prefetch_deferred_ = false;
         }
         return data_scan_cursor_.get();
-    }
-
-    static bool
-    UsesRawPrefetch(const ColumnInterface* column) {
-        return column == nullptr ||
-               column->GetLocalFormat() == ColumnInterface::LocalFormat::Raw;
     }
 
     static void
@@ -1768,10 +1771,7 @@ class SegmentExpr : public Expr {
         FixedVector<bool> valid_buffer;
         const bool use_skip = CanSkipElements(skip_func);
 
-        if (!prefetched_ &&
-            UsesRawPrefetch(CaptureDataScanResources().first.get())) {
-            EnsureRawDataPrefetched();
-        }
+        EnsureRawDataPrefetched();
 
         // A null row contributes no elements, matching StructElementOffsets.
         auto emit_rows =
@@ -1948,6 +1948,47 @@ class SegmentExpr : public Expr {
     // batch like an evaluation. Fields without null elements are not read.
     TargetBitmap
     ProcessElementValidity(OffsetVector* input, int64_t elem_count) {
+        if (is_element_nullable_ && UseIndexCursor()) {
+            const auto& bitmap = GetCachedIndexValidBitmap();
+            if (input != nullptr) {
+                AssertInfo(
+                    static_cast<int64_t>(input->size()) == elem_count,
+                    "element offset input size {} does not match expected {}",
+                    input->size(),
+                    elem_count);
+                TargetBitmap valid(elem_count, true);
+                if (!cached_index_all_valid_) {
+                    for (int64_t i = 0; i < elem_count; ++i) {
+                        const auto elem_id = (*input)[i];
+                        AssertInfo(elem_id >= 0 && static_cast<size_t>(
+                                                       elem_id) < bitmap.size(),
+                                   "element offset {} is outside index "
+                                   "validity size {}",
+                                   elem_id,
+                                   bitmap.size());
+                        valid[i] = bitmap[elem_id];
+                    }
+                }
+                return valid;
+            }
+            // Index validity is in element coordinates, but the cursor counts rows.
+            const auto offsets = GetStructElementOffsets(field_id_);
+            AssertInfo(offsets != nullptr,
+                       "StructElementOffsets not found for field {}",
+                       field_id_.get());
+            const auto start =
+                offsets->ElementIDRangeOfRow(current_index_chunk_pos_).first;
+            AssertInfo(
+                start + elem_count <= static_cast<int64_t>(bitmap.size()),
+                "index validity covers {} elements, batch needs [{}, {})",
+                bitmap.size(),
+                start,
+                start + elem_count);
+            TargetBitmap valid;
+            valid.append(bitmap, start, elem_count);
+            MoveCursorForIndex();
+            return valid;
+        }
         TargetBitmap valid(elem_count, true);
         if (!is_element_nullable_) {
             if (input == nullptr) {
@@ -3480,13 +3521,6 @@ class SegmentExpr : public Expr {
             selected_reader_->Prefetch();
         }
         if (exec_path_ == ExprExecPath::RawData) {
-            auto column = CaptureDataScanResources().first;
-            if (!UsesRawPrefetch(column.get())) {
-                // Non-raw formats own their cell selection and pinning.
-                // Legacy chunk prefetch would eagerly load the full column
-                // and defeat their cache policy.
-                return;
-            }
             if (ShouldPrefetchRawDataEagerly()) {
                 PrefetchRawData();
                 prefetched_ = true;
