@@ -673,9 +673,11 @@ SegmentGrowingImpl::Insert(int64_t reserved_offset,
         auto data_offset = field_id_to_offset[field_id];
         if (field_meta.is_nullable()) {
             insert_record_.get_valid_data(field_id)->set_data_raw(
+                reserved_offset,
                 num_rows,
                 &insert_record_proto->fields_data(data_offset),
-                field_meta);
+                field_meta,
+                /*allow_gap=*/true);
         }
         if (!indexing_record_.HasRawData(field_id)) {
             insert_record_.get_data_base(field_id)->set_data_raw(
@@ -1822,8 +1824,15 @@ SegmentGrowingImpl::CreateTextIndex(FieldId field_id,
     // Check for cancellation before starting
     CheckCancellation(op_ctx, id_, field_id.get(), "CreateTextIndex");
 
+    auto index = BuildTextIndexForMeta(schema_->operator[](field_id));
     std::unique_lock lock(mutex_);
-    const auto& field_meta = schema_->operator[](field_id);
+    text_indexes_[field_id] = std::move(index);
+}
+
+// Builds a standalone index without publishing it into text_indexes_; the
+// meta is passed in because Reopen runs before the field is in schema_.
+std::unique_ptr<index::TextMatchIndex>
+SegmentGrowingImpl::BuildTextIndexForMeta(const FieldMeta& field_meta) {
     AssertInfo(IsStringDataType(field_meta.get_data_type()),
                "cannot create text index on non-string type");
     std::string unique_id = GetUniqueFieldId(field_meta.get_id().get());
@@ -1838,7 +1847,35 @@ SegmentGrowingImpl::CreateTextIndex(FieldId field_id,
     index->CreateReader(milvus::index::SetBitsetGrowing);
     index->RegisterTokenizer("milvus_tokenizer",
                              field_meta.get_analyzer_params().c_str());
-    text_indexes_[field_id] = std::move(index);
+    return index;
+}
+
+void
+SegmentGrowingImpl::BackfillAbsentTextIndex(index::TextMatchIndex& index,
+                                            const FieldMeta& field_meta,
+                                            int64_t row_count) {
+    if (row_count > 0) {
+        const bool has_default = field_meta.default_value().has_value();
+        const std::string default_text =
+            has_default ? field_meta.default_value()->string_data()
+                        : std::string();
+        constexpr int64_t kTextBackfillBatchSize = 1024;
+        const auto batch_limit =
+            std::min<int64_t>(row_count, kTextBackfillBatchSize);
+        std::vector<std::string> texts(batch_limit, default_text);
+        FixedVector<bool> texts_valid_data(has_default ? 0 : batch_limit,
+                                           false);
+        for (int64_t offset = 0; offset < row_count; offset += batch_limit) {
+            const auto n = std::min<int64_t>(batch_limit, row_count - offset);
+            index.AddTextsGrowing(
+                n,
+                texts.data(),
+                has_default ? nullptr : texts_valid_data.data(),
+                offset);
+        }
+    }
+    index.Commit();
+    index.Reload();
 }
 
 void
@@ -1927,6 +1964,39 @@ SegmentGrowingImpl::Reopen(SchemaPtr sch) {
             fill_empty_field(field_meta);
         }
 
+        auto row_count = insert_record_.row_count();
+        // #50484: build and backfill text indexes for new enable_match fields
+        // before advancing schema_. Backfill every pre-existing row (default
+        // value or nulls, same as fill_empty_field): doc offsets must stay
+        // dense and aligned with insert_record_ rows. Commit+Reload so queries
+        // see the backfill immediately. Stage all new indexes locally and
+        // insert them into text_indexes_ together under mutex_ only after every
+        // field succeeds, so a mid-build throw publishes nothing and leaves
+        // schema_ un-advanced for a clean retry. (On 2.6, schema_ itself
+        // remains a plain SchemaPtr updated under sch_mutex_ as in baseline;
+        // lock-free/atomic schema_ snapshotting is a separate concern.)
+        std::vector<std::pair<FieldId, std::unique_ptr<index::TextMatchIndex>>>
+            staged_text_indexes;
+        for (const auto& field_meta : *absent_fields) {
+            if (sch->IsBM25FunctionOutput(field_meta.get_id())) {
+                continue;
+            }
+            auto field_id = field_meta.get_id();
+            if (IsStringDataType(field_meta.get_data_type()) &&
+                field_meta.enable_match() &&
+                text_indexes_.find(field_id) == text_indexes_.end()) {
+                auto index = BuildTextIndexForMeta(field_meta);
+                BackfillAbsentTextIndex(*index, field_meta, row_count);
+                staged_text_indexes.emplace_back(field_id, std::move(index));
+            }
+        }
+        if (!staged_text_indexes.empty()) {
+            std::unique_lock lock(mutex_);
+            for (auto& [field_id, index] : staged_text_indexes) {
+                text_indexes_[field_id] = std::move(index);
+            }
+        }
+
         schema_ = sch;
     }
 
@@ -2002,7 +2072,8 @@ SegmentGrowingImpl::FinishLoad() {
 
 void
 SegmentGrowingImpl::FillAbsentFields() {
-    if (insert_record_.row_count() == 0) {
+    auto row_count = insert_record_.row_count();
+    if (row_count == 0) {
         return;
     }
     for (const auto& [field_id, field_meta] : schema_->get_fields()) {
@@ -2026,6 +2097,10 @@ SegmentGrowingImpl::FillAbsentFields() {
         // so we must check data empty here
         if (insert_record_.get_data_base(field_id)->empty()) {
             fill_empty_field(field_meta);
+            if (field_meta.enable_match()) {
+                auto pinned = GetTextIndex(nullptr, field_id);
+                BackfillAbsentTextIndex(*pinned.get(), field_meta, row_count);
+            }
         }
     }
 }
@@ -2248,30 +2323,71 @@ SegmentGrowingImpl::fill_empty_field(const FieldMeta& field_meta) {
     }
 
     auto total_row_num = insert_record_.row_count();
-
-    auto data = bulk_subscript_not_exist_field(field_meta, total_row_num);
-    if (insert_record_.is_valid_data_exist(field_id)) {
-        insert_record_.get_valid_data(field_id)->set_data_raw(
-            total_row_num, data.get(), field_meta);
+    auto* column = insert_record_.get_data_base(field_id);
+    // Only a real mapping knows how much of the column is already filled;
+    // NoOpOffsetMapping's counts carry no row information (they are 0 by
+    // definition), so a column without one is refilled from 0. That refill is
+    // offset-addressed for both raw data and valid_data and therefore
+    // idempotent across Reopen retries.
+    const auto& column_mapping = column->get_offset_mapping();
+    const int64_t filled =
+        column_mapping.IsEnabled() ? column_mapping.GetTotalCount() : 0;
+    AssertInfo(filled <= total_row_num,
+               "field {} backfill holds {} rows, more than segment row count "
+               "{} for growing segment {}",
+               field_id.get(),
+               filled,
+               total_row_num,
+               id_);
+    const auto missing = total_row_num - filled;
+    if (missing == 0) {
+        LOG_INFO(
+            "field {} (data type {}) already backfilled for growing segment "
+            "{}, skip",
+            field_id.get(),
+            field_meta.get_data_type(),
+            id_);
+        return;
     }
-    insert_record_.get_data_base(field_id)->set_data_raw(
-        0, total_row_num, data.get(), field_meta);
+
+    auto data = bulk_subscript_not_exist_field(field_meta, missing);
+    if (insert_record_.is_valid_data_exist(field_id)) {
+        // Offset-addressed write: idempotent when `filled` is 0 for a
+        // non-mapping column being refilled, unlike the appending overload,
+        // which would double the validity length on a Reopen retry.
+        insert_record_.get_valid_data(field_id)->set_data_raw(
+            filled, missing, data.get(), field_meta);
+    }
+    column->set_data_raw(filled, missing, data.get(), field_meta);
+
+    // Feed backfilled GEOMETRY rows into the growing R-Tree index initialized
+    // from schema + index_meta. On online Reopen, newly added fields are absent
+    // from indexing_record_, so AppendingIndex is a no-op; on growing reload
+    // (Load -> FillAbsentFields), skipping GEOMETRY would leave historical rows
+    // missing from the R-Tree (and leave null rows unmarked in null_offset_).
+    // (Newly added nullable vector fields carry 0 valid rows and never reach
+    // VectorFieldIndexing's build threshold during backfill.)
+    if (segcore_config_.get_enable_interim_segment_index() &&
+        field_meta.get_data_type() == DataType::GEOMETRY) {
+        indexing_record_.AppendingIndex(
+            filled, missing, field_id, data.get(), insert_record_, field_meta);
+    }
 
     // Backfilled GEOMETRY rows must reach the cache too. Once ANY cache entry
     // exists for a field, the filter path takes the cache branch exclusively
     // (GISFunctionFilterExpr's cache lookup), and a newly added field has no
     // growing R-Tree because Reopen does not rebuild indexing_record_. So if
     // these rows were left out, the first insert would create the cache and
-    // write only at its own absolute offsets, leaving [0, total_row_num) as
-    // default-invalid gaps -- every backfilled row would then read as nullptr
-    // and be judged non-matching, silently dropping rows that the default
-    // geometry should match (or flipping to false positives under a negated
-    // predicate), while the same query is correct with the cache disabled.
-    // (2.6 fills the whole column from offset 0; the write is offset-addressed
-    // and therefore idempotent on a Reopen retry.)
+    // write only at its own absolute offsets, leaving [filled, total_row_num)
+    // as default-invalid gaps -- every backfilled row would then read as
+    // nullptr and be judged non-matching, silently dropping rows that the
+    // default geometry should match (or flipping to false positives under a
+    // negated predicate), while the same query is correct with the cache
+    // disabled.
+    // The write is addressed at `filled` (idempotent on a Reopen retry).
     if (field_meta.get_data_type() == DataType::GEOMETRY &&
-        segcore_config_.get_enable_geometry_cache() && total_row_num > 0) {
-        BuildGeometryCacheForInsert(field_id, data.get(), 0, total_row_num);
+        segcore_config_.get_enable_geometry_cache() && missing > 0) {
+        BuildGeometryCacheForInsert(field_id, data.get(), filled, missing);
     }
 
     LOG_INFO("fill empty field {} (data type {}) for growing segment {} done",

@@ -653,6 +653,14 @@ class SegmentGrowingImpl : public SegmentGrowing {
     void
     CreateTextIndexes();
 
+    std::unique_ptr<index::TextMatchIndex>
+    BuildTextIndexForMeta(const FieldMeta& field_meta);
+
+    void
+    BackfillAbsentTextIndex(index::TextMatchIndex& index,
+                            const FieldMeta& field_meta,
+                            int64_t row_count);
+
     void
     InitializeArrayOffsets();
 
