@@ -45,12 +45,11 @@ type CollectionObserver struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	dist                 *meta.DistributionManager
-	meta                 *meta.Meta
-	targetMgr            meta.TargetManagerInterface
-	targetObserver       *TargetObserver
-	checkerController    *checkers.CheckerController
-	partitionLoadedCount map[int64]int
+	dist              *meta.DistributionManager
+	meta              *meta.Meta
+	targetMgr         meta.TargetManagerInterface
+	targetObserver    *TargetObserver
+	checkerController *checkers.CheckerController
 
 	loadTasks *typeutil.ConcurrentMap[string, LoadTask]
 
@@ -75,14 +74,13 @@ func NewCollectionObserver(
 	proxyManager proxyutil.ProxyClientManagerInterface,
 ) *CollectionObserver {
 	ob := &CollectionObserver{
-		dist:                 dist,
-		meta:                 meta,
-		targetMgr:            targetMgr,
-		targetObserver:       targetObserver,
-		checkerController:    checherController,
-		partitionLoadedCount: make(map[int64]int),
-		loadTasks:            typeutil.NewConcurrentMap[string, LoadTask](),
-		proxyManager:         proxyManager,
+		dist:              dist,
+		meta:              meta,
+		targetMgr:         targetMgr,
+		targetObserver:    targetObserver,
+		checkerController: checherController,
+		loadTasks:         typeutil.NewConcurrentMap[string, LoadTask](),
+		proxyManager:      proxyManager,
 	}
 
 	// Add load task for collection recovery
@@ -377,12 +375,10 @@ func (ob *CollectionObserver) observePartitionLoadStatus(ctx context.Context, pa
 	}
 	loadPercentage = int32(loadedCount * 100 / (targetNum * int(replicaNum)))
 
-	if loadedCount <= ob.partitionLoadedCount[partition.GetPartitionID()] && loadPercentage != 100 {
-		ob.partitionLoadedCount[partition.GetPartitionID()] = loadedCount
+	if partition.LoadPercentage == loadPercentage && loadPercentage != 100 {
 		return false
 	}
 
-	ob.partitionLoadedCount[partition.GetPartitionID()] = loadedCount
 	if loadPercentage == 100 {
 		if !ob.targetObserver.Check(ctx, partition.GetCollectionID(), partition.PartitionID) {
 			log.Ctx(ctx).Warn("failed to manual check current target, skip update load status",
@@ -390,7 +386,6 @@ func (ob *CollectionObserver) observePartitionLoadStatus(ctx context.Context, pa
 				zap.Int64("partitionID", partition.GetPartitionID()))
 			return false
 		}
-		delete(ob.partitionLoadedCount, partition.GetPartitionID())
 	}
 	err := ob.meta.UpdatePartitionLoadPercent(ctx, partition.PartitionID, loadPercentage)
 	if err != nil {
