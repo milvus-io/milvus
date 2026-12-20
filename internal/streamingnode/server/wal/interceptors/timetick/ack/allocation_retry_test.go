@@ -19,6 +19,9 @@ import (
 
 type retryTestTSOAllocator struct{ idalloc.Allocator }
 
+// WaitRefresh has no refresh to wait for unless a test patches it.
+func (*retryTestTSOAllocator) WaitRefresh(context.Context) error { return nil }
+
 func newAllocationRetryManager(t *testing.T) *AckManager {
 	t.Helper()
 	paramtable.Init()
@@ -114,8 +117,6 @@ func TestBackgroundTimestampSyncReturnsAllocationFailure(t *testing.T) {
 	defer allocate.UnPatch()
 	sync := mockey.Mock((*retryTestTSOAllocator).SyncIfExpired).To(func(_ *retryTestTSOAllocator, _ time.Duration) {}).Build()
 	defer sync.UnPatch()
-	waitRefresh := mockey.Mock((*retryTestTSOAllocator).WaitRefresh).To(func(_ *retryTestTSOAllocator, _ context.Context) error { return nil }).Build()
-	defer waitRefresh.UnPatch()
 
 	// The inspector retries on its next sync, without holding a WAL's ack lock
 	// until the process-wide inspector context is canceled.
