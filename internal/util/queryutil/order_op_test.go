@@ -18,6 +18,7 @@ package queryutil
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -865,25 +866,43 @@ func (c *orderCancelContext) Err() error {
 func TestOrderByTopKCancellation(t *testing.T) {
 	values := make([]int64, 4096)
 	input := &internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{makePKField(values)}}
-	op := NewOrderByLimitOperatorWithPositions([]*orderby.OrderByField{orderby.NewOrderByField(1, "", schemapb.DataType_Int64)}, []int{0}, 3)
-	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
-		t.Run(cause.Error(), func(t *testing.T) {
-			// Let selection start before the context expires, so a check only
-			// at entry cannot satisfy this regression test.
-			ctx := &orderCancelContext{Context: t.Context(), err: cause}
-			_, err := op.Run(ctx, nil, input)
-			require.ErrorIs(t, err, cause)
+	for _, k := range []int64{3, 3072} {
+		t.Run(fmt.Sprintf("K=%d", k), func(t *testing.T) {
+			op := NewOrderByLimitOperatorWithPositions([]*orderby.OrderByField{orderby.NewOrderByField(1, "", schemapb.DataType_Int64)}, []int{0}, k)
+			for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+				t.Run(cause.Error(), func(t *testing.T) {
+					// Small K exercises cancellation while scanning candidates;
+					// large K exercises it while filling the initial heap.
+					ctx := &orderCancelContext{Context: t.Context(), err: cause}
+					_, err := op.Run(ctx, nil, input)
+					require.ErrorIs(t, err, cause)
 
-			// The deferred aggregation pipeline calls the selector directly.
-			ctx = &orderCancelContext{Context: t.Context(), err: cause}
-			_, err = SelectTopKRowIndices(ctx, input, op.orderByFields, op.fieldPositions, op.topK)
-			require.ErrorIs(t, err, cause)
+					// The deferred aggregation pipeline calls the selector directly.
+					ctx = &orderCancelContext{Context: t.Context(), err: cause}
+					_, err = SelectTopKRowIndices(ctx, input, op.orderByFields, op.fieldPositions, op.topK)
+					require.ErrorIs(t, err, cause)
+				})
+			}
+			canceled, cancel := context.WithCancel(t.Context())
+			cancel()
+			_, err := op.Run(canceled, nil, input)
+			require.ErrorIs(t, err, context.Canceled)
+			_, err = SelectTopKRowIndices(canceled, input, op.orderByFields, op.fieldPositions, op.topK)
+			require.ErrorIs(t, err, context.Canceled)
 		})
 	}
-	canceled, cancel := context.WithCancel(t.Context())
-	cancel()
-	_, err := op.Run(canceled, nil, input)
-	require.ErrorIs(t, err, context.Canceled)
-	_, err = SelectTopKRowIndices(canceled, input, op.orderByFields, op.fieldPositions, op.topK)
-	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestOrderByTopKAllTied(t *testing.T) {
+	const n = 4096
+	input := &internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{makePKField(make([]int64, n))}}
+	fields := []*orderby.OrderByField{orderby.NewOrderByField(1, "", schemapb.DataType_Int64)}
+	for _, k := range []int64{1, 3, 2048, n - 1} {
+		indices, err := SelectTopKRowIndices(t.Context(), input, fields, []int{0}, k)
+		require.NoError(t, err)
+		require.Len(t, indices, int(k))
+		for i, index := range indices {
+			require.Equal(t, i, index, "K=%d", k)
+		}
+	}
 }
