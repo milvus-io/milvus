@@ -157,17 +157,6 @@ ParseDiskWriteBackend(const char* name) {
 }
 
 CStatus
-UpdateAsyncFileIOConfig(const char* backend, bool low_priority_idle) {
-    try {
-        const auto parsed = ParseDiskWriteBackend(backend);
-        milvus::storage::AsyncFileIO::SetLowPriorityIdle(low_priority_idle);
-        milvus::storage::AsyncFileIO::SetBackend(parsed);
-        return milvus::SuccessCStatus();
-    }
-    CGO_CATCH_AND_RETURN_CSTATUS
-}
-
-CStatus
 InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config) {
     try {
         const std::string mode_str(c_disk_write_config.mode);

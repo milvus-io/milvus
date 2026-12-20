@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "storage/FileWriter.h"
+#include "storage/LocalFileIOPool.h"
 #include "storage/storage_c.h"
 #include "folly/ScopeGuard.h"
 
@@ -75,15 +76,29 @@ TEST_F(WriteAdmissionTest, AsyncSettingsPreserveAvailableTokens) {
         AsyncFileIO::SetBackend(previous);
         AsyncFileIO::SetLowPriorityIdle(true);
     };
-    limiter_.Configure(60000000, 8192, 8192, 1, 1, 1);
+    const auto mode = FileWriter::GetMode();
+    const auto size = FileWriter::GetBufferSize();
+    const auto workers = LocalFileIOPool::GetInstance().GetWorkerCount();
+    SCOPE_EXIT {
+        FileWriter::Configure(mode, size);
+        LocalFileIOPool::GetInstance().Configure(workers);
+    };
+    CDiskWriteConfig config{
+        "buffered", 64, 0, {60000000, 8192, 8192, 1, 1, 1}, "pool"};
+    ASSERT_EQ(InitDiskFileWriterConfig(config).error_code, 0);
     WriteRateLimiterTestAccessor::Seed(limiter_, 8192);
-    ASSERT_EQ(UpdateAsyncFileIOConfig("io_uring", false).error_code, 0);
+    config.backend = "io_uring";
+    config.disable_io_uring_low_priority_idle = true;
+    ASSERT_EQ(InitDiskFileWriterConfig(config).error_code, 0);
     EXPECT_EQ(AsyncFileIO::GetBackend(), AsyncFileIO::Backend::IoUring);
-    auto invalid = UpdateAsyncFileIOConfig("invalid", true);
+    config.backend = "invalid";
+    auto invalid = InitDiskFileWriterConfig(config);
     EXPECT_EQ(invalid.error_code, ErrorCode::ConfigInvalid);
     free(const_cast<char*>(invalid.error_msg));
     EXPECT_EQ(AsyncFileIO::GetBackend(), AsyncFileIO::Backend::IoUring);
-    ASSERT_EQ(UpdateAsyncFileIOConfig("pool", true).error_code, 0);
+    config.backend = "pool";
+    config.disable_io_uring_low_priority_idle = false;
+    ASSERT_EQ(InitDiskFileWriterConfig(config).error_code, 0);
     EXPECT_EQ(AsyncFileIO::GetBackend(), AsyncFileIO::Backend::Pool);
     EXPECT_EQ(limiter_.Acquire(16384, 4096), 8192);
     EXPECT_EQ(limiter_.Acquire(4096, 4096), 0);

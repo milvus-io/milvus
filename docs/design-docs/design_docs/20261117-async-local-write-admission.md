@@ -40,7 +40,8 @@ coroutine token. A cancellation observed before a grant throws
 `folly::OperationCancelled`. A concurrent grant can win, in which case
 the caller receives the grant. Rate tokens are consumed on grant.
 The synchronous and asynchronous writers share a bandwidth limiter.
-`common.diskWriteNumThreads` controls only the dedicated local I/O pool.
+`queryNode.segcore.load.localFileIO.threadPoolSizeRatio` sizes the dedicated
+local I/O pool independently of the native ring.
 
 ## Verification
 

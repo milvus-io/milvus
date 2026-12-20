@@ -451,8 +451,10 @@ func TestRegisterSegcoreConfigWatcher(t *testing.T) {
 	node := &QueryNode{ctx: t.Context()}
 
 	var workers, bufferSize int
+	var settings paramtable.DiskWriterSettings
 	updateDiskWriter := mockey.Mock(initcore.InitDiskFileWriterConfig).To(func(_ context.Context, params *paramtable.ComponentParam) error {
-		workers = params.QueryNodeCfg.LocalFileIOWorkers()
+		settings = params.QueryNodeCfg.ResolveDiskWriterSettings()
+		workers = settings.Workers
 		bufferSize = params.QueryNodeCfg.DiskWriteBufferSizeKb.GetAsInt()
 		return nil
 	}).Build()
@@ -489,6 +491,17 @@ func TestRegisterSegcoreConfigWatcher(t *testing.T) {
 	})
 	pt.Reset(pt.QueryNodeCfg.LoadTransientBudgetBytes.Key)
 
+	defer pt.Reset("common.diskWriteBackend")
+	defer pt.Reset("common.diskWriteLowPriorityIdle")
+	assert.NoError(t, pt.Save("common.diskWriteBackend", "io_uring"))
+	assert.Equal(t, "io_uring", settings.Backend)
+	assert.NoError(t, pt.Save("common.diskWriteLowPriorityIdle", "false"))
+	assert.False(t, settings.LowPriorityIdle)
+	defer pt.Reset(pt.QueryNodeCfg.DiskWriteBackend.Key)
+	assert.NoError(t, pt.Save("common.diskWriteBackend", "pool"))
+	assert.Equal(t, "pool", settings.Backend)
+	assert.NoError(t, pt.Save(pt.QueryNodeCfg.DiskWriteBackend.Key, "io_uring"))
+	assert.Equal(t, "io_uring", settings.Backend)
 	assert.NoError(t, pt.Save(legacyKey, "128"))
 	assert.Equal(t, 128, bufferSize)
 	assert.Positive(t, workers)

@@ -116,6 +116,7 @@ class WriteRateLimiter {
         refill_period_us_ = refill_period_us;
         refill_bytes_per_period_ = refill_bytes;
         expire_periods_ = expire_periods;
+        capacity_ = refill_bytes * expire_periods;
         available_bytes_ = 0;
         advance_bytes_ = 0;
         last_refill_time_ = std::chrono::steady_clock::now();
@@ -131,7 +132,7 @@ class WriteRateLimiter {
             refill_bytes_per_period_,
             avg_bps,
             max_burst_bps,
-            expire_periods,
+            expire_periods_,
             high_priority_ratio,
             middle_priority_ratio,
             low_priority_ratio);
@@ -143,13 +144,15 @@ class WriteRateLimiter {
             Priority priority = Priority::MIDDLE) {
         // Disabled priorities read no bucket state. Recheck under the lock
         // before consuming credit from a possibly reconfigured bucket.
-        const auto& ratio = priority_ratio_[static_cast<size_t>(priority)];
-        if (ratio.load(std::memory_order_relaxed) <= 0) {
+        const auto& configured_ratio =
+            priority_ratio_[static_cast<size_t>(priority)];
+        if (configured_ratio.load(std::memory_order_relaxed) <= 0) {
             return bytes;
         }
 
         std::lock_guard lock(mutex_);
-        const auto amplification_ratio = ratio.load(std::memory_order_relaxed);
+        const auto amplification_ratio =
+            configured_ratio.load(std::memory_order_relaxed);
         if (amplification_ratio <= 0) {
             return bytes;
         }
@@ -238,6 +241,7 @@ class WriteRateLimiter {
     std::chrono::steady_clock::time_point last_refill_time_ =
         std::chrono::steady_clock::now();
     size_t available_bytes_ = 0;
+    size_t capacity_ = refill_bytes_per_period_ * expire_periods_;
     size_t advance_bytes_ = 0;
     std::array<std::atomic<int32_t>, 3> priority_ratio_ = {-1, -1, -1};
     mutable std::mutex mutex_;
