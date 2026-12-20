@@ -83,11 +83,15 @@ target. An ID mismatch or a local-only generation returns
 `ErrOperationNotSupported`. An unknown topology also stops admission. External
 restores use the fingerprint of their self-contained bundle.
 
-For a creation-bearing RestoreSnapshot, a permanent source failure leaves a
-queryable Failed Job. `AbortRestoreCollection` moves the unpublished target to
-Dropping and releases its name and quota. Replay resumes cleanup by ID without
-creating the target again. Asynchronous failures wait for failed tasks to
-finish cleanup. A later replicated DropCollection can proceed idempotently.
+A creation-bearing RestoreSnapshot reserves its target in `CollectionRestoring`
+until publication or explicit deletion. A permanent failure persists a Failed
+Job and releases the source pin. Replay retries pin release without recreating
+the target or its indexes. Neither cluster deletes the target on local failure.
+Users can remove a failed or in-progress target with the standard replicable
+DropCollection WAL broadcast. Its callback clears all indexes and marks the
+collection Dropping, allowing immediate name reuse before tombstone GC.
+DropPartition, TruncateCollection and individual index drops still wait for
+restore publication.
 
 ## Data Lifecycle Ordering Invariants
 

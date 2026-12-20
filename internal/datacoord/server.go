@@ -493,7 +493,6 @@ func (s *Server) initDataCoord() (initErr error) {
 	}
 	snapshotManager.IndexMeta = s.indexMeta
 	s.copySegmentChecker.(*copysegment.Checker).CollectionRestorer = s.restoreCollectionManager
-	s.copySegmentChecker.(*copysegment.Checker).IndexMeta = s.indexMeta
 	s.copySegmentChecker.(*copysegment.Checker).Compactions = s.compactionInspector.(*compaction.Inspector)
 	s.copySegmentChecker.(*copysegment.Checker).CompactionTasks = s.compactionTaskMeta
 	s.copySegmentChecker.(*copysegment.Checker).SnapshotSource = s.snapshotMeta

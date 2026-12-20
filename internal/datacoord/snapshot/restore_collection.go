@@ -48,7 +48,6 @@ type RestoreCollectionManager interface {
 	PrepareRestoreCollection(context.Context, *milvuspb.CreateCollectionRequest, []string, bool) (*messagespb.RestoreSnapshotMessageBody, func(), error)
 	ApplyRestoreCollection(context.Context, message.BroadcastResultRestoreSnapshotMessageV2) error
 	CompleteRestoreCollection(context.Context, int64) error
-	AbortRestoreCollection(context.Context, int64) error
 	IsCollectionDropped(context.Context, int64) (bool, error)
 	CheckRestoreTargetAbsent(context.Context, string, string) error
 }
@@ -182,26 +181,15 @@ func (sm *Manager) failedRestoreJob(ctx context.Context, jobID int64) copysegmen
 	return nil
 }
 
-func (sm *Manager) abortFailedRestoreCollection(ctx context.Context, collectionID int64) error {
-	if sm.IndexMeta != nil {
-		if err := sm.IndexMeta.MarkIndexAsDeleted(ctx, collectionID, nil); err != nil {
-			return err
-		}
-	}
-	return sm.CollectionRestorer.AbortRestoreCollection(ctx, collectionID)
-}
-
 func (sm *Manager) ApplyRestoreCollection(ctx context.Context, result message.BroadcastResultRestoreSnapshotMessageV2) error {
 	h := result.Message.Header()
-	// A crash after persisting Failed can replay this callback even after the
-	// target has been swept. Never recreate the collection or its indexes.
+	// A failed job is durable before its pin is released. Replay only retries
+	// that release. The target remains reserved until a DropCollection broadcast.
 	if failed := sm.failedRestoreJob(ctx, h.GetJobId()); failed != nil {
 		if failed.GetPinId() > 0 {
-			if err := sm.UnpinSnapshotData(ctx, failed.GetPinId()); err != nil {
-				return err
-			}
+			return sm.UnpinSnapshotData(ctx, failed.GetPinId())
 		}
-		return sm.abortFailedRestoreCollection(ctx, h.GetCollectionId())
+		return nil
 	}
 	if err := sm.CollectionRestorer.ApplyRestoreCollection(ctx, result); err != nil {
 		return err
@@ -220,9 +208,6 @@ func (sm *Manager) ApplyRestoreCollection(ctx context.Context, result message.Br
 	_, err := sm.restoreData(ctx, h.GetSourceCollectionId(), h.GetSnapshotName(), h.GetSnapshotS3Location(), h.GetCollectionId(),
 		h.GetJobId(), h.GetPinId(), h.GetExternal(), h.GetExternalSpec(), h.GetSnapshotFingerprint(),
 		&restorePublication{starts: starts, createsCollection: true, replicated: result.Message.ReplicateHeader() != nil, snapshotID: h.GetSnapshotId()})
-	if err == nil && sm.failedRestoreJob(ctx, h.GetJobId()) != nil {
-		return sm.abortFailedRestoreCollection(ctx, h.GetCollectionId())
-	}
 	return err
 }
 

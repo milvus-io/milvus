@@ -27,7 +27,8 @@ import (
 func (c *Callbacks) dropIndexV2Callback(ctx context.Context, result message.BroadcastResultDropIndexMessageV2) error {
 	header := result.Message.Header()
 	collectionID := header.GetCollectionId()
-	if c.Meta.GetCollection(collectionID).IsRestoring() {
+	// DropCollection clears all indexes, including those of an unpublished target.
+	if len(header.GetIndexIds()) > 0 && c.Meta.GetCollection(collectionID).IsRestoring() {
 		return merr.WrapErrServiceNotReadyMsg("collection %d is restoring", collectionID)
 	}
 	if err := c.IndexMeta.MarkIndexAsDeleted(ctx, collectionID, header.GetIndexIds()); err != nil {

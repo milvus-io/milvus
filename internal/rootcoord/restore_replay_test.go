@@ -9,11 +9,14 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	kvrootcoord "github.com/milvus-io/milvus/internal/metastore/kv/rootcoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/rootcoord/tombstone"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/types"
@@ -27,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type restoreReplayCoord struct{ types.MixCoord }
@@ -35,9 +39,7 @@ func (*restoreReplayCoord) DropCollectionDataView(context.Context, int64) error 
 	panic("mock with mockey")
 }
 
-// Apply the same two-shard recipe as a replica, then restart from catalog
-// bytes before the asynchronous copy job publishes the collection.
-func replaySnapshotRestoreTarget(t *testing.T) (*DDLCallback, *MetaTable, []string) {
+func newSnapshotRestoreReplay(t *testing.T) (*DDLCallback, message.BroadcastResultRestoreSnapshotMessageV2, func() *MetaTable) {
 	t.Helper()
 	ctx := t.Context()
 	client, _ := kvfactory.GetEtcdAndPath()
@@ -64,26 +66,63 @@ func replaySnapshotRestoreTarget(t *testing.T) (*DDLCallback, *MetaTable, []stri
 	body.PartitionIDs = append(body.PartitionIDs, 102)
 	body.PartitionNames = append(body.PartitionNames, "p")
 	names := create.Message.BroadcastHeader().VChannels
-	restore := message.NewRestoreSnapshotMessageBuilderV2().WithHeader(&message.RestoreSnapshotMessageHeader{CollectionId: 100, JobId: 500}).
+	restore := message.NewRestoreSnapshotMessageBuilderV2().WithHeader(&message.RestoreSnapshotMessageHeader{
+		CollectionId: 100, JobId: 500, SourceCollectionId: 99, SnapshotName: "snapshot", SnapshotId: 9001, PinId: 55,
+	}).
 		WithBody(&message.RestoreSnapshotMessageBody{CollectionHeader: header, Collection: body}).
 		WithBroadcast(names, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast().WithBroadcastID(10)
 	mockey.Mock((*DDLCallback).createCollectionShard).Return(nil).Build()
 	mockey.Mock((*DDLCallback).ExpireCaches).Return(nil).Build()
-	require.NoError(t, callback.ApplyRestoreCollection(ctx, message.BroadcastResultRestoreSnapshotMessageV2{
+	return callback, message.BroadcastResultRestoreSnapshotMessageV2{
 		Message: message.MustAsBroadcastRestoreSnapshotMessageV2(replicatedShard(restore, names[0], 100).IntoBroadcastMutableMessage()),
 		Results: create.Results,
-	}))
+	}, reload
+}
+
+// Reload the two-shard replica from the catalog before publication.
+func replaySnapshotRestoreTarget(t *testing.T) (*DDLCallback, *MetaTable, []string) {
+	t.Helper()
+	callback, result, reload := newSnapshotRestoreReplay(t)
+	require.NoError(t, callback.ApplyRestoreCollection(t.Context(), result))
 	mt := reload()
 	callback.meta = mt
 	require.Equal(t, etcdpb.CollectionState_CollectionRestoring, mt.collID2Meta[100].State)
 	require.Len(t, mt.collID2Meta[100].Partitions, 2)
-	return callback, mt, body.VirtualChannelNames
+	return callback, mt, result.Message.MustBody().GetCollection().GetVirtualChannelNames()
 }
 
 func TestRestoreReplayDropCollection(t *testing.T) {
-	mockey.PatchConvey("no destructive subcallback can precede restore publication", t, func() {
+	mockey.PatchConvey("a permanent replica failure keeps the target until replicated DropCollection", t, func() {
 		ctx := t.Context()
-		cb, mt, channels := replaySnapshotRestoreTarget(t)
+		cb, restore, reload := newSnapshotRestoreReplay(t)
+		require.NotNil(t, restore.Message.ReplicateHeader())
+		source := snapshot.NewReplicaSnapshotTestMeta(t)
+		data := snapshot.ReplicaSnapshotTestData()
+		data.SnapshotInfo.CollectionId = 99
+		require.NoError(t, source.SaveSnapshot(ctx, data))
+		catalog := snapshot.SnapshotCatalogForTest(source)
+		copies, err := copysegment.NewCopySegmentMeta(ctx, catalog, nil, nil, source, nil)
+		require.NoError(t, err)
+		sm := snapshot.NewSnapshotManager(nil, source, copies, nil, nil, nil, nil, nil)
+		sm.CollectionRestorer = cb.Core
+		read := mockey.Mock((*snapshot.SnapshotMeta).ReadSnapshotDataByID).To(func(_ *snapshot.SnapshotMeta, _ context.Context, _ int64, _ string, _ bool, _ int64) (*snapshotstorage.SnapshotData, error) {
+			require.True(t, source.IsPinActive(55))
+			return nil, merr.ErrDataIntegrity
+		}).Build()
+		require.NoError(t, sm.ApplyRestoreCollection(ctx, restore))
+		require.NoError(t, sm.ApplyRestoreCollection(ctx, restore))
+		require.Equal(t, 1, read.Times())
+		require.False(t, source.IsPinActive(55))
+		copies, err = copysegment.NewCopySegmentMeta(ctx, catalog, nil, nil, source, nil)
+		require.NoError(t, err)
+		require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, copies.GetJob(ctx, 500).GetState())
+		mt := reload()
+		cb.meta = mt
+		coll := mt.collID2Meta[100]
+		require.Equal(t, etcdpb.CollectionState_CollectionRestoring, coll.State)
+		require.ErrorIs(t, cb.CheckRestoreTargetAbsent(ctx, coll.DBName, coll.Name), merr.ErrParameterInvalid)
+		require.Equal(t, 1, mt.availableCollectionCount)
+		channels := coll.VirtualChannelNames
 		control := funcutil.GetControlChannel("replica")
 		raw := message.NewDropCollectionMessageBuilderV1().WithHeader(&message.DropCollectionMessageHeader{CollectionId: 100, DbId: 1}).
 			WithBody(&message.DropCollectionRequest{CollectionID: 100, CollectionName: "wal_schema"}).
@@ -96,21 +135,31 @@ func TestRestoreReplayDropCollection(t *testing.T) {
 		drop := mockey.Mock((*restoreReplayCoord).DropVirtualChannel).Return(&datapb.DropVirtualChannelResponse{Status: merr.Success()}, nil).Build()
 		views := mockey.Mock((*restoreReplayCoord).DropCollectionDataView).Return(merr.ErrServiceUnavailable).Build()
 		refresh := mockey.Mock((*proxyutil.ProxyClientManager).RefreshPolicyInfoCache).Return(nil).Build()
-		require.ErrorIs(t, cb.dropCollectionV1AckCallback(ctx, result), merr.ErrServiceNotReady)
-		require.Zero(t, sub.Times()+drop.Times()+views.Times()+refresh.Times())
+		require.NotNil(t, result.Message.ReplicateHeader())
+		alter := mockey.Mock((*kvrootcoord.Catalog).AlterCollection).Return(merr.ErrServiceUnavailable).Build()
+		require.ErrorIs(t, cb.dropCollectionV1AckCallback(ctx, result), merr.ErrServiceUnavailable)
 		require.Equal(t, etcdpb.CollectionState_CollectionRestoring, mt.collID2Meta[100].State)
-		require.NoError(t, cb.CompleteRestoreCollection(ctx, 100))
+		require.Zero(t, views.Times())
+		require.Equal(t, 1, mt.availableCollectionCount)
+		alter.UnPatch()
 		require.ErrorIs(t, cb.dropCollectionV1AckCallback(ctx, result), merr.ErrServiceUnavailable)
 		require.Equal(t, etcdpb.CollectionState_CollectionDropping, mt.collID2Meta[100].State)
-		require.Equal(t, 3, sub.Times())
+		require.Equal(t, 6, sub.Times())
 		require.Equal(t, 1, views.Times())
 		views.Return(nil)
+		drop.Return(nil, merr.ErrServiceUnavailable)
+		require.ErrorIs(t, cb.dropCollectionV1AckCallback(ctx, result), merr.ErrServiceUnavailable)
+		drop.Return(&datapb.DropVirtualChannelResponse{Status: merr.Success()}, nil)
 		before := drop.Times()
 		require.NoError(t, cb.dropCollectionV1AckCallback(ctx, result))
 		require.Equal(t, before+2, drop.Times())
 		require.Equal(t, 1, refresh.Times())
+		require.Zero(t, mt.availableCollectionCount)
+		require.Zero(t, mt.generalCnt)
+		require.ErrorIs(t, cb.CheckRestoreTargetAbsent(ctx, coll.DBName, coll.Name), merr.ErrCollectionNotFound)
 		require.NoError(t, mt.RemoveCollection(ctx, 100, 300))
 		before = views.Times()
+		refresh.Return(merr.ErrServiceUnavailable) // Policy refresh is best effort.
 		require.NoError(t, cb.dropCollectionV1AckCallback(ctx, result))
 		require.NotContains(t, mt.collID2Meta, int64(100))
 		require.Equal(t, before+1, views.Times(), "cleanup retries even after tombstone removal")
@@ -245,96 +294,37 @@ func TestRestoreReplayLegacyReplicaTruncatePublication(t *testing.T) {
 	})
 }
 
-func TestAbortRestoreCollectionAndReplayDrop(t *testing.T) {
-	mockey.PatchConvey("persist before cleanup and resume each failed step by ID", t, func() {
+func TestRestoreDropSerializesWithCompletion(t *testing.T) {
+	mockey.PatchConvey("completion cannot overwrite a durable drop before publication", t, func() {
 		ctx := t.Context()
-		cb, mt, channels := replaySnapshotRestoreTarget(t)
-		coll := mt.collID2Meta[100]
-		require.EqualValues(t, 100, mt.GetCollectionID(ctx, coll.DBName, coll.Name))
-		require.Equal(t, 1, mt.availableCollectionCount)
-		require.Positive(t, mt.generalCnt)
-		dropping := 0
-		mt.collHooks.OnCollectionDropping(func(id int64) {
-			require.EqualValues(t, 100, id)
-			require.True(t, mt.ddLock.TryLock())
-			mt.ddLock.Unlock()
-			dropping++
-		})
-		drop := mockey.Mock((*restoreReplayCoord).DropVirtualChannel).Return(nil, merr.ErrServiceUnavailable).Build()
-		views := mockey.Mock((*restoreReplayCoord).DropCollectionDataView).Return(merr.ErrServiceUnavailable).Build()
-		refresh := mockey.Mock((*proxyutil.ProxyClientManager).RefreshPolicyInfoCache).Return(merr.ErrServiceUnavailable).Build()
-		alter := mockey.Mock((*kvrootcoord.Catalog).AlterCollection).Return(merr.ErrServiceUnavailable).Build()
-		require.ErrorIs(t, cb.AbortRestoreCollection(ctx, 100), merr.ErrServiceUnavailable)
-		require.Equal(t, 1, mt.availableCollectionCount)
-		require.EqualValues(t, 100, mt.GetCollectionID(ctx, coll.DBName, coll.Name))
-		require.Zero(t, dropping+views.Times()+drop.Times()+refresh.Times())
-		alter.UnPatch()
-
-		require.ErrorIs(t, cb.AbortRestoreCollection(ctx, 100), merr.ErrServiceUnavailable)
-		require.Equal(t, etcdpb.CollectionState_CollectionDropping, mt.collID2Meta[100].State)
-		require.Equal(t, coll.CreateTime, mt.collID2Meta[100].UpdateTimestamp)
-		require.Equal(t, InvalidCollectionID, mt.GetCollectionID(ctx, coll.DBName, coll.Name))
-		require.Zero(t, mt.generalCnt)
-		require.Zero(t, mt.availableCollectionCount)
-		require.Zero(t, mt.availableCollectionCountByDB[coll.DBID])
-		info, ok := mt.CollectionSource().GetCollection(100)
-		require.True(t, ok)
-		require.False(t, info.IsRestoring())
-		require.NoError(t, cb.checkCollectionNotRestoring(ctx, 100))
-		require.ErrorIs(t, cb.CompleteRestoreCollection(ctx, 100), merr.ErrServiceNotReady)
-		require.Zero(t, drop.Times())
-		views.Return(nil)
-		require.ErrorIs(t, cb.AbortRestoreCollection(ctx, 100), merr.ErrServiceUnavailable)
-		drop.Return(&datapb.DropVirtualChannelResponse{Status: merr.Success()}, nil)
-		require.ErrorIs(t, cb.AbortRestoreCollection(ctx, 100), merr.ErrServiceUnavailable)
-		refresh.Return(nil)
-		before := drop.Times()
-		for range 2 {
-			require.NoError(t, cb.AbortRestoreCollection(ctx, 100))
-			require.NoError(t, mt.AbortRestoreCollection(ctx, 100, 999))
-		}
-		require.Equal(t, before+2*len(channels), drop.Times())
-		require.Equal(t, 1, dropping)
-		require.Zero(t, mt.generalCnt)
-
-		control := funcutil.GetControlChannel("replica")
-		raw := message.NewDropCollectionMessageBuilderV1().WithHeader(&message.DropCollectionMessageHeader{CollectionId: 100, DbId: coll.DBID}).
-			WithBody(&message.DropCollectionRequest{CollectionID: 100, CollectionName: coll.Name}).
-			WithBroadcast(append(channels, control), message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast().WithBroadcastID(11)
-		result := message.BroadcastResultDropCollectionMessageV1{
-			Message: message.MustAsBroadcastDropCollectionMessageV1(replicatedShard(raw, control, 200).IntoBroadcastMutableMessage()),
-			Results: map[string]*message.AppendResult{control: {TimeTick: 200}, channels[0]: {TimeTick: 201}, channels[1]: {TimeTick: 202}},
-		}
-		sub := mockey.Mock(registry.CallMessageAckCallback).Return(nil).Build()
-		require.NoError(t, cb.dropCollectionV1AckCallback(ctx, result))
-		require.Equal(t, 3, sub.Times())
-		require.Equal(t, 1, dropping)
-		require.NoError(t, mt.RemoveCollection(ctx, 100, 300))
-		require.NoError(t, cb.AbortRestoreCollection(ctx, 100))
-		require.NoError(t, mt.AbortRestoreCollection(ctx, 100, 999))
-		require.NoError(t, cb.dropCollectionV1AckCallback(ctx, result))
-		require.NotContains(t, mt.collID2Meta, int64(100))
-	})
-}
-
-func TestAbortRestoreCollectionNeverDropsPublishedTarget(t *testing.T) {
-	mockey.PatchConvey("completion can win between lookup and abort", t, func() {
-		ctx := t.Context()
-		cb, mt, _ := replaySnapshotRestoreTarget(t)
-		views := mockey.Mock((*restoreReplayCoord).DropCollectionDataView).Return(merr.ErrServiceInternal).Build()
-		var abort func(*MetaTable, context.Context, int64, uint64) error
-		mockey.Mock((*MetaTable).AbortRestoreCollection).Origin(&abort).To(func(m *MetaTable, ctx context.Context, id int64, ts uint64) error {
-			require.NoError(t, m.CompleteRestoreCollection(ctx, id))
-			return abort(m, ctx, id, ts)
+		_, mt, _ := replaySnapshotRestoreTarget(t)
+		done := make(chan error, 1)
+		var save func(*MetaTable, context.Context, *model.Collection, Timestamp) error
+		mockey.Mock((*MetaTable).saveCollectionDroppingLocked).Origin(&save).To(func(m *MetaTable, ctx context.Context, coll *model.Collection, ts Timestamp) error {
+			if err := save(m, ctx, coll, ts); err != nil {
+				return err
+			}
+			// A shared lock here would let completion queue for the gap
+			// between the catalog write and publication in collID2Meta.
+			if m.ddLock.TryRLock() {
+				m.ddLock.RUnlock()
+				t.Fatal("drop persisted without the exclusive metadata lock")
+			}
+			started := make(chan struct{})
+			go func() {
+				close(started)
+				done <- m.CompleteRestoreCollection(ctx, 100)
+			}()
+			<-started
+			return nil
 		}).Build()
-		for range 2 {
-			require.NoError(t, cb.AbortRestoreCollection(ctx, 100))
-		}
-		require.Zero(t, views.Times())
+		require.NoError(t, mt.DropCollection(ctx, 100, 200))
+		require.ErrorIs(t, <-done, merr.ErrServiceNotReady)
 		coll := mt.collID2Meta[100]
-		require.True(t, coll.Available())
-		require.EqualValues(t, 100, mt.GetCollectionID(ctx, coll.DBName, coll.Name))
-		require.Equal(t, 1, mt.availableCollectionCount)
-		require.Positive(t, mt.generalCnt)
+		durable, err := mt.catalog.GetCollectionByID(ctx, coll.DBID, typeutil.MaxTimestamp, 100)
+		require.NoError(t, err)
+		require.Equal(t, etcdpb.CollectionState_CollectionDropping, durable.State)
+		require.Equal(t, durable.State, coll.State)
+		require.Equal(t, durable.UpdateTimestamp, coll.UpdateTimestamp)
 	})
 }

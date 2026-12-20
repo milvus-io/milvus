@@ -643,7 +643,7 @@ func TestRestoreIndexPersistencePrecedesCopyJob(t *testing.T) {
 }
 
 func TestApplyRestoreCollectionPermanentFailureReplay(t *testing.T) {
-	mockey.PatchConvey("missing replica generation persists Failed and retries cleanup only", t, func() {
+	mockey.PatchConvey("missing replica generation persists Failed and replays only pin release", t, func() {
 		ctx := t.Context()
 		source := NewReplicaSnapshotTestMeta(t)
 		catalog := source.catalog
@@ -654,7 +654,6 @@ func TestApplyRestoreCollectionPermanentFailureReplay(t *testing.T) {
 		require.NoError(t, err)
 		sm := &Manager{snapshotMeta: source, copySegmentMeta: copies, IndexMeta: indexes, CollectionRestorer: &rootcoord.Core{}}
 		apply := mockey.Mock((*rootcoord.Core).ApplyRestoreCollection).Return(nil).Build()
-		abort := mockey.Mock((*rootcoord.Core).AbortRestoreCollection).Return(merr.ErrServiceUnavailable).Build()
 		body := &messagespb.RestoreSnapshotMessageBody{
 			Collection: &message.CreateCollectionRequest{CollectionID: 200},
 			Indexes:    []*indexpb.FieldIndex{model.MarshalIndexModel(&model.Index{CollectionID: 200, IndexID: 501, FieldID: 101, IndexName: "restored"})},
@@ -669,11 +668,9 @@ func TestApplyRestoreCollectionPermanentFailureReplay(t *testing.T) {
 			Message: message.MustAsBroadcastRestoreSnapshotMessageV2(replica.IntoBroadcastMutableMessage()),
 			Results: map[string]*message.AppendResult{"target": {TimeTick: 123}},
 		}
-		mark := mockey.Mock((*index.IndexMeta).MarkIndexAsDeleted).Return(merr.ErrServiceUnavailable).Build()
-		require.ErrorIs(t, sm.ApplyRestoreCollection(ctx, result), merr.ErrServiceUnavailable)
+		require.NotNil(t, result.Message.ReplicateHeader())
+		require.NoError(t, sm.ApplyRestoreCollection(ctx, result))
 		require.Len(t, indexes.GetIndexesForCollection(200, ""), 1)
-		require.Zero(t, abort.Times())
-		mark.UnPatch()
 
 		// Reload the failed Job from the catalog before replaying the same WAL entry.
 		sm.copySegmentMeta, err = copysegment.NewCopySegmentMeta(ctx, catalog, m, indexes, source, nil)
@@ -683,21 +680,17 @@ func TestApplyRestoreCollectionPermanentFailureReplay(t *testing.T) {
 		require.True(t, failed.(*copysegment.Job).GetCreatesCollection())
 		require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, failed.GetState())
 		require.EqualValues(t, 55, failed.GetPinId())
-		require.ErrorIs(t, sm.ApplyRestoreCollection(ctx, result), merr.ErrServiceUnavailable)
-		require.Empty(t, indexes.GetIndexesForCollection(200, ""))
-		require.Equal(t, 1, abort.Times())
 		unpin := mockey.Mock((*Manager).UnpinSnapshotData).Return(merr.ErrServiceUnavailable).Build()
 		require.ErrorIs(t, sm.ApplyRestoreCollection(ctx, result), merr.ErrServiceUnavailable)
-		require.Equal(t, 1, abort.Times())
 		unpin.UnPatch()
-		abort.Return(nil)
 		recreate := mockey.Mock((*index.IndexMeta).CreateIndex).Return(merr.ErrServiceInternal).Build()
 		for range 2 {
 			require.NoError(t, sm.ApplyRestoreCollection(ctx, result))
 		}
 		require.Equal(t, 1, apply.Times())
-		require.Equal(t, 2, abort.Times())
 		require.Zero(t, recreate.Times())
+		require.True(t, indexes.IsIndexExist(200, 501))
+		require.Same(t, failed, sm.copySegmentMeta.GetJob(ctx, 77))
 		state, err := sm.GetRestoreState(ctx, 77)
 		require.NoError(t, err)
 		require.Equal(t, datapb.RestoreSnapshotState_RestoreSnapshotFailed, state.GetState())

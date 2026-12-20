@@ -35,12 +35,23 @@ func TestRestoreReplayDropIndex(t *testing.T) {
 		drop := func() error {
 			return cb.dropIndexV2Callback(ctx, message.BroadcastResultDropIndexMessageV2{Message: message.MustAsBroadcastDropIndexMessageV2(raw)})
 		}
-		require.ErrorIs(t, drop(), merr.ErrServiceNotReady)
-		require.Equal(t, before, publish.Times())
-		// The copy worker must still be able to verify its manifest after a restart.
+		if len(ids) == 0 {
+			mark := mockey.Mock((*index.IndexMeta).MarkIndexAsDeleted).Return(merr.ErrServiceUnavailable).Build()
+			require.ErrorIs(t, drop(), merr.ErrServiceUnavailable)
+			require.Equal(t, before, publish.Times())
+			mark.UnPatch()
+			require.NoError(t, drop(), "DropCollection clears the entire index set")
+			require.Equal(t, before+1, publish.Times())
+		} else {
+			require.ErrorIs(t, drop(), merr.ErrServiceNotReady)
+			require.Equal(t, before, publish.Times())
+		}
+		// Check the durable outcome before publishing or retrying.
 		cb.IndexMeta, err = index.NewIndexMeta(ctx, catalog, []int64{100})
 		require.NoError(t, err)
-		require.Len(t, cb.IndexMeta.GetIndexesForCollection(100, ""), 2)
+		for _, id := range []int64{11, 12} {
+			require.Equal(t, len(ids) > 0, cb.IndexMeta.IsIndexExist(100, id))
+		}
 		m.AddCollection(&meta.CollectionInfo{ID: 100, State: etcdpb.CollectionState_CollectionCreated})
 		require.NoError(t, drop())
 		require.NoError(t, drop())

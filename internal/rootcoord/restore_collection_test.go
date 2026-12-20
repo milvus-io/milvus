@@ -545,6 +545,14 @@ func TestRestoreAdmissionIncludesUnavailableNames(t *testing.T) {
 		}).Build()
 		core := &Core{meta: &MetaTable{}}
 		require.ErrorIs(t, core.CheckRestoreTargetAbsent(t.Context(), "default", "target"), merr.ErrParameterInvalid)
+		for _, state := range []etcdpb.CollectionState{etcdpb.CollectionState_CollectionCreating, etcdpb.CollectionState_CollectionCreated} {
+			patch.Return(&model.Collection{State: state}, nil)
+			require.ErrorIs(t, core.CheckRestoreTargetAbsent(t.Context(), "default", "target"), merr.ErrParameterInvalid)
+		}
+		for _, state := range []etcdpb.CollectionState{etcdpb.CollectionState_CollectionDropping, etcdpb.CollectionState_CollectionDropped} {
+			patch.Return(&model.Collection{State: state}, nil)
+			require.ErrorIs(t, core.CheckRestoreTargetAbsent(t.Context(), "default", "target"), merr.ErrCollectionNotFound)
+		}
 		patch.Return(nil, merr.ErrCollectionNotFound)
 		require.ErrorIs(t, core.CheckRestoreTargetAbsent(t.Context(), "default", "target"), merr.ErrCollectionNotFound)
 		patch.Return(nil, merr.ErrServiceUnavailable)
@@ -614,15 +622,11 @@ func TestRestoringCollectionReservesAdmissionCapacity(t *testing.T) {
 					require.NoError(t, mt.CompleteRestoreCollection(t.Context(), 2))
 					require.NoError(t, mt.CompleteRestoreCollection(t.Context(), 2))
 					count(2)
-				} else {
-					require.ErrorIs(t, mt.DropCollection(t.Context(), 2, 300), merr.ErrServiceNotReady)
-					count(2)
-					require.NoError(t, mt.CompleteRestoreCollection(t.Context(), 2))
 				}
 				require.NoError(t, mt.DropCollection(t.Context(), 2, 300))
 				require.NoError(t, mt.DropCollection(t.Context(), 2, 300))
 				count(1)
-				require.NoError(t, task.validate(t.Context()), "dropping a completed restore releases capacity")
+				require.NoError(t, task.validate(t.Context()), "dropping a restore releases capacity before or after publication")
 			})
 		})
 	}

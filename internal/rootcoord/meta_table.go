@@ -89,7 +89,6 @@ type IMetaTable interface {
 
 	AddCollection(ctx context.Context, coll *model.Collection) error
 	CompleteRestoreCollection(ctx context.Context, collectionID UniqueID) error
-	AbortRestoreCollection(ctx context.Context, collectionID UniqueID, ts Timestamp) error
 	DropCollection(ctx context.Context, collectionID UniqueID, ts Timestamp) error
 	RemoveCollection(ctx context.Context, collectionID UniqueID, ts Timestamp) error
 	// GetCollectionID retrieves the corresponding collectionID based on the collectionName.
@@ -723,30 +722,6 @@ func (mt *MetaTable) CompleteRestoreCollection(ctx context.Context, collectionID
 	return nil
 }
 
-// AbortRestoreCollection competes with CompleteRestoreCollection under the
-// same write lock. Only an unpublished target can lose its name and quota.
-func (mt *MetaTable) AbortRestoreCollection(ctx context.Context, collectionID UniqueID, ts Timestamp) error {
-	aborted := false
-	defer func() {
-		if aborted {
-			mt.collHooks.NotifyDropping(collectionID)
-		}
-	}()
-	mt.ddLock.Lock()
-	defer mt.ddLock.Unlock()
-	coll := mt.collID2Meta[collectionID]
-	if coll == nil || coll.State != pb.CollectionState_CollectionRestoring {
-		return nil
-	}
-	if err := mt.saveCollectionDroppingLocked(ctx, coll, ts); err != nil {
-		return err
-	}
-	mt.publishCollectionDroppingLocked(ctx, coll, coll.DBName, ts)
-	mt.names.removeIfMatched(coll.DBName, coll.Name, collectionID)
-	aborted = true
-	return nil
-}
-
 func (mt *MetaTable) DropCollection(ctx context.Context, collectionID UniqueID, ts Timestamp) error {
 	dbName, collectionName, dropped, err := mt.markCollectionDropping(ctx, collectionID, ts)
 	if err != nil || !dropped {
@@ -769,8 +744,8 @@ func (mt *MetaTable) DropCollection(ctx context.Context, collectionID UniqueID, 
 }
 
 func (mt *MetaTable) markCollectionDropping(ctx context.Context, collectionID UniqueID, ts Timestamp) (string, string, bool, error) {
-	dbName, persisted, err := mt.persistCollectionDropping(ctx, collectionID, ts)
-	if err != nil || !persisted {
+	db, persisted, err := mt.persistCollectionDropping(ctx, collectionID, ts)
+	if err != nil || db == nil {
 		return "", "", false, err
 	}
 
@@ -783,8 +758,15 @@ func (mt *MetaTable) markCollectionDropping(ctx context.Context, collectionID Un
 	if !ok || coll.State == pb.CollectionState_CollectionDropping {
 		return "", "", false, nil
 	}
-	mt.publishCollectionDroppingLocked(ctx, coll, dbName, ts)
-	return dbName, coll.Name, true, nil
+	// Restore completion uses this same write lock. Persist the current model
+	// even if completion won the race while we were switching lock modes.
+	if !persisted {
+		if err := mt.saveCollectionDroppingLocked(ctx, coll, ts); err != nil {
+			return "", "", false, err
+		}
+	}
+	mt.publishCollectionDroppingLocked(ctx, coll, db.Name, ts)
+	return db.Name, coll.Name, true, nil
 }
 
 func (mt *MetaTable) publishCollectionDroppingLocked(ctx context.Context, coll *model.Collection, dbName string, ts Timestamp) {
@@ -827,30 +809,29 @@ func (mt *MetaTable) publishCollectionDroppingLocked(ctx context.Context, coll *
 // rewrites the collection record. Collection GC only removes Dropping collections,
 // for which this method is already a no-op. Normal DDL for this collection remains
 // ordered by the broadcaster resource locks.
-func (mt *MetaTable) persistCollectionDropping(ctx context.Context, collectionID UniqueID, ts Timestamp) (string, bool, error) {
+func (mt *MetaTable) persistCollectionDropping(ctx context.Context, collectionID UniqueID, ts Timestamp) (*model.Database, bool, error) {
 	mt.ddLock.RLock()
 	defer mt.ddLock.RUnlock()
 
 	coll, ok := mt.collID2Meta[collectionID]
 	if !ok || coll.State == pb.CollectionState_CollectionDropping {
-		return "", false, nil
+		return nil, false, nil
 	}
-	// Check again when replaying a previously admitted Drop broadcast. Holding
-	// ddLock also serializes this decision with restore completion.
-	if coll.State == pb.CollectionState_CollectionRestoring {
-		return "", false, merr.WrapErrServiceNotReadyMsg("collection %s is being restored", coll.Name)
-	}
-
 	// Resolve the database before persistence so a lookup failure remains
 	// retryable without changing the collection state or its counters.
 	db, err := mt.getDatabaseByIDInternal(ctx, normalizeCollectionDBID(coll.DBID), typeutil.MaxTimestamp)
 	if err != nil {
-		return "", false, merr.Wrapf(err, "dbID not found for collection:%d", collectionID)
+		return nil, false, merr.Wrapf(err, "dbID not found for collection:%d", collectionID)
+	}
+	// Restoring can become Created outside the broadcaster. Defer its write
+	// until markCollectionDropping can publish it under the same lock.
+	if coll.State == pb.CollectionState_CollectionRestoring {
+		return db, false, nil
 	}
 	if err := mt.saveCollectionDroppingLocked(ctx, coll, ts); err != nil {
-		return "", false, err
+		return nil, false, err
 	}
-	return db.Name, true, nil
+	return db, true, nil
 }
 
 func (mt *MetaTable) saveCollectionDroppingLocked(ctx context.Context, coll *model.Collection, ts Timestamp) error {

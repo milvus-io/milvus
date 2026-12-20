@@ -135,7 +135,6 @@ func TestSnapshotGenerationRestoreMissing(t *testing.T) {
 					}
 					copies, _ := copysegment.NewCopySegmentTaskTestMeta(t, copysegment.CreateTestCopyTask(101, 2).(*copysegment.Task))
 					apply := mockey.Mock((*rootcoord.Core).ApplyRestoreCollection).Return(nil).Build()
-					abort := mockey.Mock((*rootcoord.Core).AbortRestoreCollection).Return(nil).Build()
 					readByName := mockey.Mock((*snapshot.Manager).ReadSnapshotData).Return(nil, merr.ErrServiceInternal).Build()
 					sm := newSnapshotManagerForRestoreTest(nil, m, copies, nil, nil, nil, nil, nil, &rootcoord.Core{})
 					cb := newDDLCallbacks(&Server{snapshotManager: sm})
@@ -151,9 +150,8 @@ func TestSnapshotGenerationRestoreMissing(t *testing.T) {
 					require.Zero(t, readByName.Times())
 					if createsCollection {
 						require.Equal(t, 1, apply.Times())
-						require.Equal(t, 2, abort.Times())
 					} else {
-						require.Zero(t, apply.Times()+abort.Times())
+						require.Zero(t, apply.Times())
 					}
 					if namesake {
 						info, err := m.GetSnapshot(t.Context(), 100, "snapshot")

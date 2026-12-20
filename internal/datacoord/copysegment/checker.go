@@ -27,7 +27,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
-	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
@@ -101,7 +100,6 @@ type Checker struct {
 	Compactions        RestoreCompactionScheduler
 	CompactionTasks    RestoreCompactionTasks
 	SnapshotSource     SnapshotSource
-	IndexMeta          *index.IndexMeta
 	CollectionRestorer interface {
 		CompleteRestoreCollection(context.Context, int64) error
 		IsCollectionDropped(context.Context, int64) (bool, error)
@@ -815,7 +813,7 @@ func (c *Checker) CheckFailedJob(job CopySegmentJob) bool {
 			return true
 		}
 		// Keep the durable Failed record until replay can no longer recreate
-		// the target. The callback owns cleanup while its broadcast is pending.
+		// the target.
 		if broadcast.HasPendingBroadcast(job.GetCollectionId(), message.MessageTypeRestoreSnapshot) {
 			return false
 		}
@@ -824,10 +822,6 @@ func (c *Checker) CheckFailedJob(job CopySegmentJob) bool {
 				task.GetCleanupRequired() || task.GetNodeId() != meta.NullNodeID {
 				return false
 			}
-		}
-		if err := c.abortFailedRestore(job.GetCollectionId()); err != nil {
-			log.Warn(c.Ctx, "retrying failed restore cleanup", mlog.Err(err))
-			return false
 		}
 		return true
 	}
@@ -847,21 +841,6 @@ func (c *Checker) CheckFailedJob(job CopySegmentJob) bool {
 		}
 	}
 	return !isForwardRetryRestore(job)
-}
-
-func (c *Checker) abortFailedRestore(collectionID int64) error {
-	restorer, ok := c.CollectionRestorer.(interface {
-		AbortRestoreCollection(context.Context, int64) error
-	})
-	if !ok {
-		return nil
-	}
-	if c.IndexMeta != nil {
-		if err := c.IndexMeta.MarkIndexAsDeleted(c.Ctx, collectionID, nil); err != nil {
-			return err
-		}
-	}
-	return restorer.AbortRestoreCollection(c.Ctx, collectionID)
 }
 
 // ============================================================================
@@ -933,8 +912,8 @@ func (c *Checker) checkGC(job CopySegmentJob) {
 		job.GetState() != datapb.CopySegmentJobState_CopySegmentJobFailed {
 		return
 	}
-	// A failed restore may still need its durable job record for replay or
-	// abort retries. Keep retrying pin release and task cleanup independently.
+	// A failed restore may still need its durable job record for replay.
+	// Keep retrying pin release and task cleanup independently.
 	shouldRemoveJob := true
 	if job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed {
 		shouldRemoveJob = c.CheckFailedJob(job)

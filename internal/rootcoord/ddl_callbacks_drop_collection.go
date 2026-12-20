@@ -71,9 +71,6 @@ func (c *DDLCallback) dropCollectionV1AckCallback(ctx context.Context, result me
 	msg := result.Message
 	header := msg.Header()
 	collectionID := header.CollectionId
-	if err := c.checkCollectionNotRestoring(ctx, collectionID); err != nil {
-		return err
-	}
 	body := msg.MustBody()
 	for vchannel, result := range result.Results {
 		if funcutil.IsControlChannel(vchannel) {

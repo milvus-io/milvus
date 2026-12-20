@@ -184,19 +184,24 @@ External restore verifies its self-contained bundle using the fingerprint
 carried in the WAL header.
 
 A permanent source error during a creation-bearing restore persists a Failed
-copy Job before releasing its pin and marking the target indexes deleted.
-RootCoord serializes `AbortRestoreCollection` with completion. Only a Restoring
-target transitions to Dropping, releasing its name, quota and resource references.
-Cleanup resumes by collection ID from Dropping, deletes DataViews and virtual
-channel data, invalidates proxy caches and schedules tombstone collection.
-Published collections are protected. Callback retries find the failed Job
-before creation and retry cleanup without recreating the target or indexes.
+copy Job before releasing its source pin. Replay finds the Failed Job before
+creation and retries pin release without recreating the collection, indexes
+or Job. The checker retains the Failed Job while its broadcast can replay or
+failed tasks still need cleanup. Job status follows the usual retention policy.
 
-The checker retains the Failed Job while its broadcast can still replay.
-For asynchronous failures it waits until no tasks remain or all tasks are
-Failed, unassigned and free of outstanding cleanup. Transient cleanup errors
-retry. Job status remains available through the usual retention period.
-Legacy restores into an existing collection never abort that collection.
+The target stays in `CollectionRestoring` during the copy and after failure.
+It keeps its name, quota and indexes until successful publication or explicit
+deletion. A local failure on either cluster never initiates deletion. Users
+can drop a failed or in-progress target through the standard replicable
+DropCollection WAL broadcast. Both clusters apply the same cleanup by ID,
+including whole-collection index removal. Individual index drops still wait
+for publication.
+
+RootCoord serializes the transition from Restoring to Dropping with restore
+completion. It persists and publishes Dropping under the same write lock,
+so a late completion cannot overwrite the tombstone. A new RestoreSnapshot
+can reuse the name as soon as DropCollection completes, even while the old
+collection ID awaits asynchronous garbage collection.
 
 ## Replica operations after Restore
 

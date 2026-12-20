@@ -17,7 +17,6 @@
 package rootcoord
 
 import (
-	"context"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -25,7 +24,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/metacache"
-	"github.com/milvus-io/milvus/internal/metastore"
 	kvrootcoord "github.com/milvus-io/milvus/internal/metastore/kv/rootcoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
@@ -35,8 +33,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func TestRestoringCollectionCannotDrop(t *testing.T) {
-	mockey.PatchConvey("reject public admission and replay before any durable drop", t, func() {
+func TestRestoringCollectionCanDrop(t *testing.T) {
+	mockey.PatchConvey("admit explicit drop and release reservations once persistence succeeds", t, func() {
 		channel.ResetStaticPChannelStatsManager()
 		channel.RecoverPChannelStatsManager(nil)
 		defer channel.ResetStaticPChannelStatsManager()
@@ -54,26 +52,20 @@ func TestRestoringCollectionCannotDrop(t *testing.T) {
 		mt.aliases.createDbIfNotExist(util.DefaultDBName)
 		mt.names.insert(util.DefaultDBName, collection.Name, collection.CollectionID)
 		mt.rebuildAvailableCollectionCountLocked()
-		var persisted []etcdpb.CollectionState
-		alter := mockey.Mock((*kvrootcoord.Catalog).AlterCollection).To(func(_ *kvrootcoord.Catalog, _ context.Context, _, next *model.Collection, _ metastore.AlterType, _ typeutil.Timestamp, _ bool) error {
-			persisted = append(persisted, next.State)
-			return nil
-		}).Build()
+		alter := mockey.Mock((*kvrootcoord.Catalog).AlterCollection).Return(merr.ErrServiceUnavailable).Build()
 		mockey.Mock((*kvrootcoord.Catalog).DeleteGrantByCollectionName).Return(nil).Build()
 		task := &dropCollectionTask{Core: &Core{meta: mt}, Req: &milvuspb.DropCollectionRequest{DbName: util.DefaultDBName, CollectionName: collection.Name}}
-		require.ErrorIs(t, task.Prepare(t.Context()), merr.ErrServiceNotReady)
-		require.Nil(t, task.header, "rejected admission must not produce a Drop recipe")
-		require.ErrorIs(t, mt.DropCollection(t.Context(), 10, 200), merr.ErrServiceNotReady, "old pending Drop callbacks must obey the same state rule")
-		require.Zero(t, alter.Times())
+		require.NoError(t, task.Prepare(t.Context()))
+		require.EqualValues(t, 10, task.header.CollectionId)
+		require.Equal(t, collection.Name, task.body.CollectionName)
+		require.ErrorIs(t, mt.DropCollection(t.Context(), 10, 200), merr.ErrServiceUnavailable)
 		require.Equal(t, etcdpb.CollectionState_CollectionRestoring, mt.collID2Meta[10].State)
 		require.Equal(t, 1, mt.fileResourceRefCnt[99])
 		require.Equal(t, 1, mt.availableCollectionCount)
-		require.NoError(t, mt.CompleteRestoreCollection(t.Context(), 10))
-		require.NoError(t, task.Prepare(t.Context()))
-		require.EqualValues(t, 10, task.header.CollectionId)
+		alter.Return(nil)
 		require.NoError(t, mt.DropCollection(t.Context(), 10, 300))
 		require.NoError(t, mt.DropCollection(t.Context(), 10, 300))
-		require.Equal(t, []etcdpb.CollectionState{etcdpb.CollectionState_CollectionCreated, etcdpb.CollectionState_CollectionDropping}, persisted)
+		require.ErrorIs(t, mt.CompleteRestoreCollection(t.Context(), 10), merr.ErrServiceNotReady)
 		require.Equal(t, etcdpb.CollectionState_CollectionDropping, mt.collID2Meta[10].State)
 		require.Zero(t, mt.fileResourceRefCnt[99])
 		require.Zero(t, mt.availableCollectionCount)
