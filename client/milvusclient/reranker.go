@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/client/v3/internal/merr"
 )
 
 const (
@@ -17,7 +18,7 @@ const (
 )
 
 type Reranker interface {
-	GetParams() []*commonpb.KeyValuePair
+	GetParams() ([]*commonpb.KeyValuePair, error)
 }
 
 type rrfReranker struct {
@@ -43,7 +44,7 @@ func (r *rrfReranker) WithWeights(weights []float64) *rrfReranker {
 	return r
 }
 
-func (r *rrfReranker) GetParams() []*commonpb.KeyValuePair {
+func (r *rrfReranker) GetParams() ([]*commonpb.KeyValuePair, error) {
 	params := struct {
 		K       float64    `json:"k,omitempty"`
 		Weights *[]float64 `json:"weights,omitempty"`
@@ -51,12 +52,18 @@ func (r *rrfReranker) GetParams() []*commonpb.KeyValuePair {
 		K:       r.K,
 		Weights: r.weights,
 	}
-	bs, _ := json.Marshal(params)
+	bs, err := json.Marshal(params)
+	if err != nil {
+		// A marshal failure yields an empty params string on the wire: the
+		// rerank strategy would be silently dropped. Surface the
+		// unserializable value to the caller.
+		return nil, merr.WrapErrParameterInvalidErr(err, "rerank params are not JSON-serializable")
+	}
 
 	return []*commonpb.KeyValuePair{
 		{Key: rerankType, Value: rrfRerankType},
 		{Key: rerankParams, Value: string(bs)},
-	}
+	}, nil
 }
 
 func NewRRFReranker() *rrfReranker {
@@ -67,13 +74,19 @@ type weightedReranker struct {
 	Weights []float64 `json:"weights,omitempty"`
 }
 
-func (r *weightedReranker) GetParams() []*commonpb.KeyValuePair {
-	bs, _ := json.Marshal(r)
+func (r *weightedReranker) GetParams() ([]*commonpb.KeyValuePair, error) {
+	bs, err := json.Marshal(r)
+	if err != nil {
+		// A marshal failure yields an empty params string on the wire: the
+		// rerank strategy would be silently dropped. Surface the
+		// unserializable value to the caller.
+		return nil, merr.WrapErrParameterInvalidErr(err, "rerank params are not JSON-serializable")
+	}
 
 	return []*commonpb.KeyValuePair{
 		{Key: rerankType, Value: weightedRerankType},
 		{Key: rerankParams, Value: string(bs)},
-	}
+	}, nil
 }
 
 func NewWeightedReranker(weights []float64) *weightedReranker {

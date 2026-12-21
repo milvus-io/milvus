@@ -35,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/client/v3/entity"
 	"github.com/milvus-io/milvus/client/v3/functionchain"
 	"github.com/milvus-io/milvus/client/v3/index"
+	"github.com/milvus-io/milvus/client/v3/internal/merr"
 )
 
 const (
@@ -190,7 +191,13 @@ func (r *AnnRequest) searchRequest() (*milvuspb.SearchRequest, error) {
 	}
 	// ann param
 	if r.annParam != nil {
-		bs, _ := json.Marshal(r.annParam.Params())
+		bs, err := json.Marshal(r.annParam.Params())
+		if err != nil {
+			// A marshal failure yields an empty params string on the wire:
+			// every ann param (radius, ef, nprobe, ...) would be silently
+			// dropped. Surface the unserializable value to the caller.
+			return nil, merr.WrapErrParameterInvalidErr(err, "ann search params are not JSON-serializable")
+		}
 		params[spParams] = string(bs)
 	} else {
 		params[spParams] = "{}"
@@ -883,7 +890,11 @@ func (opt *hybridSearchOption) HybridRequest() (*milvuspb.HybridSearchRequest, e
 
 	var params []*commonpb.KeyValuePair
 	if opt.reranker != nil {
-		params = opt.reranker.GetParams()
+		rerankParams, err := opt.reranker.GetParams()
+		if err != nil {
+			return nil, err
+		}
+		params = rerankParams
 	}
 	params = append(params, &commonpb.KeyValuePair{Key: spLimit, Value: strconv.FormatInt(int64(opt.limit), 10)})
 	if opt.offset > 0 {
