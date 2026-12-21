@@ -60,9 +60,10 @@ func IsScalarIndexType(indexType IndexType) bool {
 	}
 }
 
-// IsBuiltPerSegment reports whether an index of indexType has a build task
-// and index files for each segment. The primary key index has neither.
-func IsBuiltPerSegment(indexType IndexType) bool {
+// IsSegmentLevelIndex reports whether an index of indexType has a build task
+// and index files for each segment. Channel-level indexes such as PRIMARY_KEY
+// have neither.
+func IsSegmentLevelIndex(indexType IndexType) bool {
 	return indexType != IndexPrimaryKey
 }
 

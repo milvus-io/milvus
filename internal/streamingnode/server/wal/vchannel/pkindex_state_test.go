@@ -348,7 +348,7 @@ func TestPKIndexStateUpsertAndRestoreSnapshot(t *testing.T) {
 		require.Equal(t, int64(7), state.PKIndex.GetIndexId())
 		require.Equal(t, uint64(5), state.PKIndex.GetCheckpointTimeTick())
 
-		second := pkStateMsg(message.NewCreateIndexMessageBuilderV2().
+		second := pkStateImmutable(message.NewCreateIndexMessageBuilderV2().
 			WithHeader(&message.CreateIndexMessageHeader{
 				CollectionId: 1,
 				FieldId:      100,

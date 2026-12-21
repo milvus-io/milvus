@@ -100,7 +100,7 @@ func (m *Meta) LoadableProjection(ctx context.Context, collectionID int64, previ
 			return false
 		}
 		for _, index := range indexes {
-			if !indexparamcheck.IsBuiltPerSegment(common.GetIndexType(index.IndexParams)) {
+			if !indexparamcheck.IsSegmentLevelIndex(common.GetIndexType(index.IndexParams)) {
 				continue
 			}
 			// Check IDs, not just fields: scalar and multiple JSON-path indexes all

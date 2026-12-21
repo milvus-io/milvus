@@ -376,10 +376,11 @@ the index from the schema. See [recovery](recovery.md).
   broadcasts the DropIndex under the collection lock and reads the index again
   under the lock, so a repeated drop does nothing. Only the primary cluster
   drops.
-- **"Built per segment".** The primary key index has no build task and no
-  index files per segment. The shared predicate
-  `indexparamcheck.IsBuiltPerSegment` (and DataCoord's `builtPerSegment`) reads
-  the index type. The segment index code uses it and does not test for
+- **Segment-level vs channel-level indexes.** The primary key index is a
+  channel-level index: it has no build task and no index files per segment. The
+  shared predicate `indexparamcheck.IsSegmentLevelIndex` (and DataCoord's
+  `index.IsSegmentLevelIndex`) reads the index type. The segment index code uses
+  it and does not test for
   `PRIMARY_KEY` in each place: the index inspector creates no segment index, the
   unindexed and indexed segment queries, `HasIndex`, the segment readiness, the
   clustering compaction wait, the copied segment targets and the metrics skip

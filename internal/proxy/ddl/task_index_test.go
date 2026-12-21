@@ -2755,13 +2755,15 @@ func TestCreateIndexTask_PrimaryKeyIndex(t *testing.T) {
 		params.Save(params.AutoIndexConfig.Enable.Key, "true")
 		defer params.Reset(params.AutoIndexConfig.Enable.Key)
 		vecField := &schemapb.FieldSchema{
-			FieldID:    101,
-			Name:       "vec",
+			FieldID:    100,
+			Name:       "target_vec",
 			DataType:   schemapb.DataType_FloatVector,
 			TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}},
 		}
 		cit := newPrimaryKeyIndexTask(t, vecField)
-		assert.ErrorIs(t, cit.PreExecute(context.Background()), merr.ErrParameterInvalid)
+		err := cit.PreExecute(context.Background())
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.ErrorContains(t, err, "primary key field")
 	})
 
 	t.Run("autoID primary key", func(t *testing.T) {

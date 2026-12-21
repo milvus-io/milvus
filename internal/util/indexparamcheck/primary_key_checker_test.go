@@ -33,8 +33,8 @@ func TestPrimaryKeyChecker(t *testing.T) {
 	assert.Error(t, c.CheckValidDataType(IndexPrimaryKey, &schemapb.FieldSchema{FieldID: 100, IsPrimaryKey: true, AutoID: true, DataType: schemapb.DataType_Int64}))
 	vc := &schemapb.FieldSchema{FieldID: 100, IsPrimaryKey: true, DataType: schemapb.DataType_VarChar}
 	assert.NoError(t, c.CheckValidDataType(IndexPrimaryKey, vc))
-	assert.False(t, IsBuiltPerSegment(IndexPrimaryKey))
-	assert.True(t, IsBuiltPerSegment(IndexINVERTED))
+	assert.False(t, IsSegmentLevelIndex(IndexPrimaryKey))
+	assert.True(t, IsSegmentLevelIndex(IndexINVERTED))
 	assert.Error(t, ValidateMmapIndexParams(IndexPrimaryKey, map[string]string{common.MmapEnabledKey: "true"}))
 
 	assert.NoError(t, c.CheckTrain(schemapb.DataType_Int64, schemapb.DataType_None, map[string]string{common.IndexTypeKey: IndexPrimaryKey}))

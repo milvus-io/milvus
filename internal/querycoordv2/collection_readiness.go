@@ -169,7 +169,7 @@ func (s *Server) prepareAutoLoadRequest(ctx context.Context, coll *milvuspb.Desc
 	// TODO: remove once LoadCollectionRequest.FieldIndexID is replaced by multi-index LoadConfig.
 	fieldIndexes := make(map[int64]int64)
 	for _, index := range indexes.GetIndexInfos() {
-		if !indexparamcheck.IsBuiltPerSegment(common.GetIndexType(index.GetIndexParams())) {
+		if !indexparamcheck.IsSegmentLevelIndex(common.GetIndexType(index.GetIndexParams())) {
 			continue
 		}
 		if visible, _ := common.IsIndexVisible(index.GetIndexParams()...); !visible {

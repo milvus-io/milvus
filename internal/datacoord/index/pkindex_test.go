@@ -75,9 +75,9 @@ func TestPKIndexHelpers(t *testing.T) {
 	assert.False(t, IsPKIndex(vecIdx))
 	assert.False(t, IsPKIndex(nil))
 
-	assert.False(t, BuiltPerSegment(pkIdx))
-	assert.True(t, BuiltPerSegment(vecIdx))
-	assert.False(t, BuiltPerSegment(nil))
+	assert.False(t, IsSegmentLevelIndex(pkIdx))
+	assert.True(t, IsSegmentLevelIndex(vecIdx))
+	assert.False(t, IsSegmentLevelIndex(nil))
 
 	m := newTestPKIndexMeta(t, pkIdx, vecIdx)
 	assert.True(t, HasLivePKIndex(m, 1))
@@ -136,8 +136,8 @@ func TestIndexMetaSkipsPKIndexInSegmentBuild(t *testing.T) {
 	require.Len(t, phys, 1)
 	assert.Equal(t, int64(11), phys[0].IndexID)
 
-	// Built-per-segment indexes exclude PRIMARY_KEY.
-	built := m.GetBuiltPerSegmentIndexes(1)
+	// Segment-level indexes exclude PRIMARY_KEY.
+	built := m.GetSegmentLevelIndexes(1)
 	require.Len(t, built, 1)
 	assert.Equal(t, int64(11), built[0].IndexID)
 

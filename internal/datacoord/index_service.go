@@ -938,7 +938,7 @@ func newIndexCoverageChecker(indexID int64, segments map[int64]*indexStats) func
 // ancestry is served by the query frontier with finished indexes for this index.
 // Row counts retain their current collection-wide perspective.
 func (s *Server) completeIndexInfo(indexInfo *indexpb.IndexInfo, idx *model.Index, segments map[int64]*indexStats, realTime bool, ts Timestamp) {
-	if !index.BuiltPerSegment(idx) {
+	if !index.IsSegmentLevelIndex(idx) {
 		// No segment builds the index. Its state is persisted with the index,
 		// and it covers every row.
 		var totalRows int64
