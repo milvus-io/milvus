@@ -1621,7 +1621,7 @@ func TestPKLookupEmptyWorkerResultAcrossRestart(t *testing.T) {
 		record, ok := dm.IndexMeta.GetIndexJob(4)
 		require.True(t, ok)
 		build := NewIndexBuildTask(record, 1, mt, dm.IndexMeta, nil, nil, nil)
-		require.NoError(t, build.UpdateTaskVersion(5))
+		require.NoError(t, build.updateTaskVersion(5, ""))
 		require.NoError(t, build.UpdateStateWithMeta(indexpb.JobState_JobStateInProgress, ""))
 		build.QueryTaskOnWorker(cluster)
 		require.False(t, dm.IndexMeta.GetPKLookupIndexReady(1, 3, 100))
