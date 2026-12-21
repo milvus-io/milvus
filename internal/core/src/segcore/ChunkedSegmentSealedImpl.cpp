@@ -1197,6 +1197,23 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
                    "non-null schema and runtime");
     }
 
+    const FieldMeta&
+    GetFieldMeta(FieldId field_id) const override {
+        return (*state_->schema)[field_id];
+    }
+
+    bool
+    HasFieldData(FieldId field_id) const override {
+        return HasFieldDataFromState(*state_, field_id);
+    }
+
+    std::vector<PinWrapper<const index::IndexBase*>>
+    PinIndex(OpContext* op_ctx,
+             FieldId field_id,
+             bool include_ngram) const override {
+        return PinIndexFromState(state_, op_ctx, field_id, include_ngram);
+    }
+
     int64_t
     chunk_size(FieldId field_id,
                int64_t chunk_id,
@@ -7012,7 +7029,7 @@ ChunkedSegmentSealedImpl::HasJsonIndex(FieldId field_id) const {
 
 bool
 ChunkedSegmentSealedImpl::HasFieldDataFromState(
-    const PublishedSegmentState& snapshot, FieldId field_id) const {
+    const PublishedSegmentState& snapshot, FieldId field_id) {
     if (SystemProperty::Instance().IsSystem(field_id)) {
         return snapshot.system_field_ready;
     }

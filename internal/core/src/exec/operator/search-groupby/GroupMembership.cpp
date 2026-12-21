@@ -47,7 +47,9 @@ ScanRawField(milvus::OpContext* op_ctx,
                                segment.get_segment_id(),
                                field_id.get(),
                                "strict group membership");
-    if (!segment.HasFieldData(field_id)) {
+    const bool has_data = snapshot ? snapshot->HasFieldData(field_id)
+                                   : segment.HasFieldData(field_id);
+    if (!has_data) {
         return false;
     }
     if (row_count == 0) {
@@ -104,12 +106,13 @@ ScanRawField(milvus::OpContext* op_ctx,
 
     int64_t chunk_id = 0;
     int64_t chunk_pos = 0;
-    auto accessor =
-        reader.GetMultipleChunkDataAccessor(segment.GetFieldDataType(field_id),
-                                            field_id,
-                                            chunk_id,
-                                            chunk_pos,
-                                            segcore::PinnedIndexView{});
+    auto accessor = reader.GetMultipleChunkDataAccessor(
+        snapshot ? snapshot->GetFieldMeta(field_id).get_data_type()
+                 : segment.GetFieldDataType(field_id),
+        field_id,
+        chunk_id,
+        chunk_pos,
+        segcore::PinnedIndexView{});
     for (size_t offset = 0; offset < row_count; ++offset) {
         if ((offset & 1023) == 0) {
             segcore::CheckCancellation(op_ctx,

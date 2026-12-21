@@ -1164,6 +1164,91 @@ TEST(GroupMembershipTest, GrowingMmapStringUsesElementView) {
     }
 }
 
+TEST(GroupMembershipTest, PinnedGroupSourcesSurviveReplacement) {
+    constexpr int64_t rows = 120;
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto field = schema->AddDebugField("nullable_group", DataType::INT64, true);
+    schema->set_primary_field_id(pk);
+    auto data = segcore::DataGen(schema, rows, 42, 0, 4);
+    auto segment = CreateSealedWithFieldDataLoaded(schema, data);
+    auto values = data.get_col<int64_t>(field);
+    auto valid = data.get_col_valid(field);
+    auto make_index = [&](const int64_t* input) {
+        auto index = std::make_unique<CountingScalarIndex>();
+        index->Build(rows, input, valid.data());
+        segcore::LoadIndexInfo info;
+        info.field_id = field.get();
+        info.field_type = DataType::INT64;
+        info.index_params = GenIndexParams(index.get());
+        info.cache_index =
+            CreateTestCacheIndex("group-snapshot", std::move(index));
+        return info;
+    };
+
+    // Keep snapshots without a read lease so the same segment can publish.
+    auto raw = segment->CaptureReadSnapshot();
+    std::vector<std::optional<int64_t>> groups{std::nullopt, values[4]};
+    auto expected = BuildGroupOffsets<int64_t>(
+        nullptr, *segment, field, rows, groups, nullptr, raw.get());
+    ASSERT_TRUE(expected);
+    auto first = make_index(values.data());
+    const auto index_id = first.index_id;
+    segment->LoadIndex(first);
+    segment->DropFieldData(field);
+    ASSERT_FALSE(segment->HasFieldData(field));
+    auto indexed = segment->CaptureReadSnapshot();
+
+    // Strict grouping may still scan the original column after it is dropped.
+    EXPECT_EQ(BuildGroupOffsets<int64_t>(
+                  nullptr, *segment, field, rows, groups, nullptr, raw.get()),
+              expected);
+    EXPECT_FALSE(BuildGroupOffsets<int64_t>(
+        nullptr, *segment, field, rows, groups, nullptr, indexed.get()));
+
+    // Keep the index key but use a sentinel to make the reader identity visible.
+    std::vector<int64_t> replacement(rows, 987654321);
+    auto second = make_index(replacement.data());
+    second.index_id = index_id;
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->TestLoadIndex(second, true, nullptr);
+    auto latest = segment->CaptureReadSnapshot();
+    auto primary_keys = data.get_col<int64_t>(pk);
+    auto check = [&](const auto& snapshot, const int64_t* input) {
+        MultiFieldDataGetter getter(nullptr,
+                                    *segment,
+                                    {pk, field},
+                                    std::nullopt,
+                                    std::nullopt,
+                                    false,
+                                    snapshot.get());
+        CompositeGroupKey key;
+        for (int64_t i = 0; i < rows; ++i) {
+            getter.GetInto(i, key);
+            EXPECT_EQ(key[0], GroupByValueType{primary_keys[i]}) << i;
+            EXPECT_EQ(key[1],
+                      valid[i] ? GroupByValueType{input[i]} : std::nullopt)
+                << i;
+        }
+    };
+    check(raw, values.data());
+    check(indexed, values.data());
+    check(latest, replacement.data());
+
+    // A new raw column must not divert an index-only request to a missing column.
+    LoadGeneratedDataIntoSegment(
+        data,
+        segment.get(),
+        false,
+        {pk.get(), RowFieldID.get(), TimestampFieldID.get()});
+    ASSERT_TRUE(segment->HasFieldData(field));
+    check(indexed, values.data());
+    check(latest, replacement.data());
+    check(segment->CaptureReadSnapshot(), values.data());
+}
+
 TEST(GroupMembershipTest, RawClassificationAndIndexOnlyFallback) {
     constexpr int64_t kRowCount = 120;
     auto schema = std::make_shared<Schema>();

@@ -156,23 +156,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     PinIndex(milvus::OpContext* op_ctx,
              FieldId field_id,
              bool include_ngram = false) const override {
-        auto snapshot = CapturePublishedState();
-        if (snapshot != nullptr && snapshot->runtime != nullptr) {
-            const auto& runtime = *snapshot->runtime;
-            if (!include_ngram && runtime.ngram_fields.find(field_id) !=
-                                      runtime.ngram_fields.end()) {
-                return {};
-            }
-
-            auto iter = runtime.scalar_indexings.find(field_id);
-            if (iter != runtime.scalar_indexings.end()) {
-                auto ca = SemiInlineGet(iter->second->PinCells(op_ctx, {0}));
-                auto index = ca->get_cell_of(0);
-                return {
-                    PinWrapper<const index::IndexBase*>(std::move(ca), index)};
-            }
-        }
-        return {};
+        return PinIndexFromState(
+            CapturePublishedState(), op_ctx, field_id, include_ngram);
     }
 
     std::vector<PinWrapper<const index::IndexBase*>>
@@ -1952,9 +1937,32 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     HasIndexFromState(const PublishedSegmentState& state,
                       FieldId field_id) const;
 
-    bool
-    HasFieldDataFromState(const PublishedSegmentState& state,
-                          FieldId field_id) const;
+    static std::vector<PinWrapper<const index::IndexBase*>>
+    PinIndexFromState(
+        const std::shared_ptr<const PublishedSegmentState>& snapshot,
+        OpContext* op_ctx,
+        FieldId field_id,
+        bool include_ngram) {
+        if (snapshot != nullptr && snapshot->runtime != nullptr) {
+            const auto& runtime = *snapshot->runtime;
+            if (!include_ngram && runtime.ngram_fields.find(field_id) !=
+                                      runtime.ngram_fields.end()) {
+                return {};
+            }
+
+            auto iter = runtime.scalar_indexings.find(field_id);
+            if (iter != runtime.scalar_indexings.end()) {
+                auto ca = SemiInlineGet(iter->second->PinCells(op_ctx, {0}));
+                auto index = ca->get_cell_of(0);
+                return {
+                    PinWrapper<const index::IndexBase*>(std::move(ca), index)};
+            }
+        }
+        return {};
+    }
+
+    static bool
+    HasFieldDataFromState(const PublishedSegmentState& state, FieldId field_id);
 
     void
     RecordDefaultFieldsFilledLocked(const std::vector<FieldId>& field_ids);
