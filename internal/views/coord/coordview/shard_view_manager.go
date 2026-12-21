@@ -6,11 +6,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/milvus-io/milvus/internal/util/rrcontrol"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview/syncer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	qvobserve "github.com/milvus-io/milvus/internal/views/qviews/observe"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
@@ -707,15 +705,6 @@ func (m *ShardViewManager) processStateMachine(sm *CoordQueryViewStateMachine) {
 		m.prepareBackoff.onUp(sm.Version())
 		m.downOlderUpView(sm)
 		m.refreshNewestUpLocked()
-		if rrcontrol.Enabled() {
-			for _, node := range sm.View().GetQueryNode() {
-				for _, partition := range node.GetPartitions() {
-					for _, id := range partition.GetSegmentIds() {
-						mlog.Info(m.ctx, "VECTORLESS_F09 segment readable", mlog.FieldSegmentID(id), mlog.Int64("eventUnixNano", time.Now().UnixNano()))
-					}
-				}
-			}
-		}
 		m.advanceUnrecoverableToDropping()
 
 	case qviews.QueryViewStateDown:

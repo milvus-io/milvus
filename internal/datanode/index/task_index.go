@@ -31,7 +31,6 @@ import (
 	"github.com/milvus-io/milvus/internal/datanode/util"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/indexcgowrapper"
-	"github.com/milvus-io/milvus/internal/util/rrcontrol"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -428,11 +427,6 @@ func (it *indexBuildTask) createBuilder(ctx context.Context) error {
 }
 
 func (it *indexBuildTask) Execute(ctx context.Context) error {
-	if rrcontrol.Enabled() {
-		if err := rrcontrol.VectorlessCheckpoint(ctx, it.req.GetCollectionID(), it.req.GetSegmentID(), "index_execute", map[string]any{"build_id": it.req.GetBuildID()}); err != nil {
-			return err
-		}
-	}
 	if it.index == nil {
 		return merr.WrapErrServiceInternalMsg("index input has not been prepared")
 	}

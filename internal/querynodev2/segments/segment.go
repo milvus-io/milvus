@@ -679,17 +679,18 @@ func (s *LocalSegment) searchWithSegment(ctx context.Context, searchReq *segcore
 	log.Debug(ctx, "search segment...")
 
 	tr := timerecord.NewTimeRecorder("cgoSearch")
+	nativeCtx := ctx
 	var finishNative func(error)
 	failpoint.Inject("rrNative", func(enabled failpoint.Value) {
 		if enabled == true {
 			var checkpointErr error
-			finishNative, checkpointErr = instrumentNative(ctx, s.Collection(), s.ID(), searchReq.GetNumOfQuery(), s.segmentType.String(), filterOnly)
+			nativeCtx, finishNative, checkpointErr = instrumentNative(ctx, s.Collection(), s.ID(), searchReq.GetNumOfQuery(), s.segmentType.String(), filterOnly)
 			if checkpointErr != nil {
 				failpoint.Return(nil, checkpointErr)
 			}
 		}
 	})
-	result, err := native.Search(ctx, searchReq)
+	result, err := native.Search(nativeCtx, searchReq)
 	if finishNative != nil {
 		finishNative(err)
 	}

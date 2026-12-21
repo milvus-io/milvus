@@ -165,6 +165,7 @@ func (s *viewQueryGrowingSegment) Search(ctx context.Context, searchReq *segcore
 	if s.csegment == nil {
 		return nil, merr.WrapErrSegmentNotLoaded(s.ID(), "nil growing segment")
 	}
+	nativeCtx := ctx
 	var finishNative func(error)
 	failpoint.Inject("rrNative", func(enabled failpoint.Value) {
 		if enabled == true {
@@ -175,13 +176,13 @@ func (s *viewQueryGrowingSegment) Search(ctx context.Context, searchReq *segcore
 				mlog.Bool("filterOnly", searchReq.FilterOnly()),
 			)
 			var err error
-			finishNative, err = instrumentNative(ctx, s.Collection(), s.ID(), searchReq.GetNumOfQuery(), s.Type().String(), searchReq.FilterOnly())
+			nativeCtx, finishNative, err = instrumentNative(ctx, s.Collection(), s.ID(), searchReq.GetNumOfQuery(), s.Type().String(), searchReq.FilterOnly())
 			if err != nil {
 				failpoint.Return(nil, err)
 			}
 		}
 	})
-	result, err := s.csegment.Search(ctx, searchReq)
+	result, err := s.csegment.Search(nativeCtx, searchReq)
 	if finishNative != nil {
 		finishNative(err)
 		if err != nil {

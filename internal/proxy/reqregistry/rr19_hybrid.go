@@ -45,7 +45,7 @@ func T12HybridBefore(ctx context.Context, taskID int64) error {
 	event := t12Event{RequestID: info.RequestID, TaskID: taskID, TaskIDs: info.TaskIDs}
 	data, err := json.Marshal(event)
 	if err != nil {
-		return err
+		return merr.WrapErrServiceInternalErr(err, "encode hybrid checkpoint receipt")
 	}
 	if err := publishCheckpointFile(gate+".before", data); err != nil {
 		if os.IsExist(err) {

@@ -26,6 +26,8 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 var hybridInvocation atomic.Uint64
@@ -36,7 +38,7 @@ func holdRunningRequestHybridStream(ctx context.Context, collectionID int64, pla
 	if _, err := os.Stat(gate + "/armed"); os.IsNotExist(err) {
 		return nil
 	} else if err != nil {
-		return err
+		return merr.WrapErrServiceInternalErr(err, "inspect hybrid stream checkpoint")
 	}
 
 	span := trace.SpanFromContext(ctx).SpanContext()
@@ -46,15 +48,18 @@ func holdRunningRequestHybridStream(ctx context.Context, collectionID int64, pla
 			"shard": shard, "span_id": span.SpanID().String(), "event": event, "trace": span.TraceID().String(), "task_id": taskID, "canceled": canceled,
 		})
 		if err != nil {
-			return err
+			return merr.WrapErrServiceInternalErr(err, "encode hybrid stream evidence")
 		}
 		f, err := os.OpenFile(gate+"/events", os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 		if err != nil {
-			return err
+			return merr.WrapErrServiceInternalErr(err, "open hybrid stream evidence")
 		}
 		defer f.Close()
 		_, err = f.Write(append(data, '\n'))
-		return err
+		if err != nil {
+			return merr.WrapErrServiceInternalErr(err, "write hybrid stream evidence")
+		}
+		return nil
 	}
 	if err := write("start", false); err != nil {
 		return err

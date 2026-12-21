@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"os"
 	"time"
+
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // Used by the instrumented List/Cancel test build.
@@ -61,8 +63,11 @@ func holdRunningRequestAutoLoad(ctx context.Context, gate string) error {
 func writeRunningRequestAutoLoadEvent(gate, event string, canceled bool) error {
 	f, err := os.OpenFile(gate+"/events", os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
-		return err
+		return merr.WrapErrServiceInternalErr(err, "open auto-load checkpoint")
 	}
 	defer f.Close()
-	return json.NewEncoder(f).Encode(map[string]any{"event": event, "canceled": canceled})
+	if err := json.NewEncoder(f).Encode(map[string]any{"event": event, "canceled": canceled}); err != nil {
+		return merr.WrapErrServiceInternalErr(err, "write auto-load checkpoint")
+	}
+	return nil
 }

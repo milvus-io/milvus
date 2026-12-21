@@ -48,16 +48,19 @@ func RecordT12Dispatch(ctx context.Context, method string) error {
 	}
 	data, err := json.Marshal(map[string]any{"trace_id": id.String(), "request_id": info.RequestID, "method": method, "task_ids": info.TaskIDs})
 	if err != nil {
-		return err
+		return merr.WrapErrServiceInternalErr(err, "encode dispatch evidence")
 	}
 	file, err := os.OpenFile("/tmp/milvus-rr-t12-dispatch-"+id.String()+".jsonl", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
-		return err
+		return merr.WrapErrServiceInternalErr(err, "open dispatch evidence")
 	}
 	_, writeErr := file.Write(append(data, '\n'))
 	closeErr := file.Close()
 	if writeErr != nil {
-		return writeErr
+		return merr.WrapErrServiceInternalErr(writeErr, "write dispatch evidence")
 	}
-	return closeErr
+	if closeErr != nil {
+		return merr.WrapErrServiceInternalErr(closeErr, "close dispatch evidence")
+	}
+	return nil
 }

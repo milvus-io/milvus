@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"runtime"
-	"time"
 
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"go.opentelemetry.io/otel"
@@ -16,7 +15,6 @@ import (
 	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/datanode/util"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/internal/util/rrcontrol"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -199,9 +197,6 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 	res := writer.GetCompactionSegments()
 	for _, seg := range res {
 		seg.IsSorted = true
-		if rrcontrol.Enabled() {
-			mlog.Info(ctx, "VECTORLESS_F09 sort ready", mlog.FieldSegmentID(seg.GetSegmentID()), mlog.Int64("eventUnixNano", time.Now().UnixNano()))
-		}
 	}
 	lineage.finish(res)
 
