@@ -4634,7 +4634,13 @@ ChunkedSegmentSealedImpl::vector_search(SearchInfo& search_info,
     } else if (get_bit(snapshot->index_ready_bitset, field_id)) {
         if (search_info.global_refine_enable_ &&
             IsIndexRefineEnabledLocked(op_context, field_id, runtime)) {
-            search_info.topk_ = GetEffectiveSearchTopk(search_info);
+            search_info.topk_ =
+                bitset.is_bitmap()
+                    ? GetEffectiveSearchTopk(search_info)
+                    : std::max<int64_t>(search_info.topk_,
+                                        static_cast<int64_t>(std::ceil(
+                                            search_info.search_topk_ratio_ *
+                                            search_info.topk_)));
         }
         auto index_reader = CreateIndexReader(op_context, runtime, field_id);
         AssertInfo(index_reader,
@@ -8421,6 +8427,36 @@ ChunkedSegmentSealedImpl::IsIndexRefineEnabled(milvus::OpContext* op_ctx,
     std::shared_lock vector_state_lck(mutex_);
     return IsIndexRefineEnabledLocked(
         op_ctx, field_id, CaptureRuntimeResourceState());
+}
+
+bool
+ChunkedSegmentSealedImpl::SupportsFilterStrategy(
+    milvus::OpContext* op_ctx,
+    FieldId field_id,
+    knowhere::FilterStrategy strategy,
+    bool* out_is_disk_index) const {
+    if (strategy == knowhere::FilterStrategy::Pre) {
+        return true;
+    }
+    auto snapshot = CapturePublishedState();
+    if (!snapshot->system_field_ready ||
+        get_bit(snapshot->binlog_index_bitset, field_id) ||
+        !get_bit(snapshot->index_ready_bitset, field_id)) {
+        return false;
+    }
+    auto index_reader = CreateIndexReader(op_ctx, snapshot->runtime, field_id);
+    if (index_reader == nullptr) {
+        return false;
+    }
+    const auto* reader =
+        dynamic_cast<const index::IVectorReader*>(index_reader.get());
+    if (reader == nullptr || !reader->SupportsFilterStrategy(strategy)) {
+        return false;
+    }
+    if (out_is_disk_index != nullptr) {
+        *out_is_disk_index = reader->IsDiskIndex();
+    }
+    return true;
 }
 
 DataType

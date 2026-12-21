@@ -48,6 +48,9 @@ func effectiveSealedSegmentNum(hook optimizers.QueryHook, info *viewpb.SearchOpt
 func (s *shardViewQueryClient) prepareSearchOptimization(ctx context.Context, response *viewpb.PlannedQuery, shardID qviews.ShardID, channelNum int32, stage *searchOptimization, streams []*internalpb.SearchRequest) error {
 	plan := response.GetPlan()
 	req := plan.GetLegacySearchRequest()
+	if req == nil {
+		return nil
+	}
 	info := response.GetClientOptimizeInfo()
 	*stage = searchOptimization{}
 	if !req.GetIsAdvanced() {
@@ -134,21 +137,41 @@ func (s *shardViewQueryClient) optimizeSearch(ctx context.Context, plan *viewpb.
 	if len(plan.GetWorkNodes()) == 0 || req.GetSerializedExprPlan() == nil {
 		return req, nil
 	}
-	effective := effectiveSealedSegmentNum(s.queryHook, info, req.GetTopk())
-	if info.GetSealedSegmentCount() > 0 && optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: req}, effective) &&
-		supportsFilterOnly(req.GetSerializedExprPlan()) {
-		counts, err := s.filterSearch(ctx, plan, shardID, req, subIndex, stage)
+	candidate := shallowcopy.Message(req)
+	var skipTwoStage bool
+	if subIndex >= 0 || info == nil || info.GetSealedSegmentCount() == 0 {
+		if err := optimizers.SanitizeSearchRequestInternalParams(candidate); err != nil {
+			return nil, err
+		}
+	} else {
+		var err error
+		skipTwoStage, err = optimizers.ResolveSearchFilterStrategy(
+			ctx,
+			&querypb.SearchRequest{Req: candidate},
+			s.queryHook,
+			info.GetIndexType(),
+			func(fid int64) []string { return info.GetFieldIndexTypes()[fid].GetIndexTypes() },
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
+	effective := effectiveSealedSegmentNum(s.queryHook, info, candidate.GetTopk())
+	if !skipTwoStage && info.GetSealedSegmentCount() > 0 &&
+		optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: candidate}, effective) &&
+		supportsFilterOnly(candidate.GetSerializedExprPlan()) {
+		counts, err := s.filterSearch(ctx, plan, shardID, candidate, subIndex, stage)
 		if err != nil {
 			return nil, err
 		}
 		if len(counts) == int(info.GetSealedSegmentCount()) {
-			effective = optimizers.CalculateEffectiveSegmentNum(s.queryHook, counts, req.GetTopk())
+			effective = optimizers.CalculateEffectiveSegmentNum(s.queryHook, counts, candidate.GetTopk())
 			stage.options = &viewpb.SearchExecutionOptions{EnableExprCache: true}
 		}
 	}
 	// Tuning replaces the serialized plan and flags. The vector payload stays read-only.
 	optimized, err := optimizers.OptimizeSearchParams(ctx, &querypb.SearchRequest{
-		Req: shallowcopy.Message(req), TotalChannelNum: max(1, channelNum),
+		Req: candidate, TotalChannelNum: max(1, channelNum),
 	}, s.queryHook, effective, stage.options != nil, func(int64) int64 { return info.GetVectorDim() }, info.GetIndexType())
 	if err != nil {
 		return nil, err

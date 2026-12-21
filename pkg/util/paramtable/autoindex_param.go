@@ -30,9 +30,10 @@ import (
 // /////////////////////////////////////////////////////////////////////////////
 // --- common ---
 type AutoIndexConfig struct {
-	Enable                 ParamItem `refreshable:"true"`
-	EnableOptimize         ParamItem `refreshable:"true"`
-	EnableResultLimitCheck ParamItem `refreshable:"true"`
+	Enable                   ParamItem `refreshable:"true"`
+	AutoFilterStrategyEnable ParamItem `refreshable:"true"`
+	EnableOptimize           ParamItem `refreshable:"true"`
+	EnableResultLimitCheck   ParamItem `refreshable:"true"`
 
 	IndexParams            ParamItem  `refreshable:"true"`
 	IntVectorIndexParams   ParamItem  `refreshable:"true"`
@@ -87,6 +88,14 @@ func (p *AutoIndexConfig) init(base *BaseTable) {
 		PanicIfEmpty: true,
 	}
 	p.Enable.Init(base.mgr)
+
+	p.AutoFilterStrategyEnable = ParamItem{
+		Key:          "autoFilterStrategy.enable",
+		Version:      "3.0.0",
+		DefaultValue: "false",
+		PanicIfEmpty: true,
+	}
+	p.AutoFilterStrategyEnable.Init(base.mgr)
 
 	p.EnableOptimize = ParamItem{
 		Key:          "autoIndex.optimize",
