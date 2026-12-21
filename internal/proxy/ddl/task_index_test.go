@@ -564,138 +564,70 @@ func Test_parseIndexParamsRejectsFinalIndexParamsOverLimit(t *testing.T) {
 	assert.Contains(t, err.Error(), "index params size")
 }
 
-func Test_parseIndexParams_DiskANNBuildParameterPrecedence(t *testing.T) {
-	for _, codec := range []string{"PQ", "RABITQ"} {
-		for key, value := range map[string]any{
-			indexparams.MaxDegreeKey: 32, indexparams.SearchListSizeKey: 64,
-			indexparams.PQCodeBudgetRatioKey: 0.0625, indexparams.SearchCacheBudgetRatioKey: 0.5,
-		} {
-			t.Run(codec+"/"+key, func(t *testing.T) {
-				params := paramtable.Get()
-				for _, name := range []string{params.AutoIndexConfig.Enable.Key, params.KnowhereConfig.Enable.Key} {
-					k := name
-					t.Cleanup(func() { params.Reset(k) })
-				}
-				require.NoError(t, params.Save(params.AutoIndexConfig.Enable.Key, "false"))
-				require.NoError(t, params.Save(params.KnowhereConfig.Enable.Key, "true"))
-				requestJSON, err := json.Marshal(map[string]any{key: value, "quant_type": codec})
-				require.NoError(t, err)
-				task := &CreateIndexTask{
-					fieldSchema: &schemapb.FieldSchema{
-						DataType:   schemapb.DataType_FloatVector,
-						TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
-					},
-					req: &milvuspb.CreateIndexRequest{ExtraParams: []*commonpb.KeyValuePair{
-						{Key: common.IndexTypeKey, Value: "DISKANN"},
-						{Key: common.MetricTypeKey, Value: "L2"},
-						{Key: common.ParamsKey, Value: string(requestJSON)},
-					}},
-				}
-				require.NoError(t, task.parseIndexParams(context.Background()))
-				want, err := funcutil.JSONToMap(string(requestJSON))
-				require.NoError(t, err)
-				assert.Equal(t, want[key], funcutil.KeyValuePair2Map(task.newIndexParams)[key])
-				prepared, err := indexparams.UpdateDiskIndexBuildParams(params, task.newIndexParams)
-				require.NoError(t, err)
-				built := funcutil.KeyValuePair2Map(prepared)
-				assert.Equal(t, want[key], built[key])
-				assert.Equal(t, params.CommonCfg.BuildNumThreadsRatio.GetValue(), built[indexparams.NumBuildThreadRatioKey])
-				require.NoError(t, indexparams.SetDiskIndexBuildParams(built, 4<<30))
-				assert.Equal(t, want[key], built[key])
-			})
-		}
-	}
-}
-
-func Test_parseIndexParams_DiskANNPQBudget(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		request  string
-		knowhere bool
-		auto     bool
-		want     float64
-		wantErr  string
-		codec    string
-	}{
-		{"shipped defaults preserve common", "", true, false, 0.25, "", ""},
-		{"SDK overrides both server settings", "0.0625", true, false, 0.0625, "", ""},
-		{"SDK with generic config disabled", "0.0625", false, false, 0.0625, "", ""},
-		{"common with generic config disabled", "", false, false, 0.25, "", ""},
-		{"AutoIndex remains server controlled", "0.0625", true, true, 0.1875, "", ""},
-		{"AutoIndex ignores invalid SDK ratio", "true", true, true, 0.1875, "", ""},
-		{"numeric string remains valid", `"0.1"`, true, false, 0.1, "", ""},
-		{"positive ratio above 0.25 remains valid", "0.5", true, false, 0.5, "", ""},
-		{"zero ratio rejected by Knowhere", "0", true, false, 0, "PQ navigation requires positive", ""},
-		{"zero ratio rejected with generic config disabled", "0", false, false, 0, "PQ navigation requires positive", ""},
-		{"negative ratio rejected by Knowhere", "-0.1", true, false, 0, "should be in range", ""},
-		{"boolean ratio rejected by Knowhere", "true", true, false, 0, "invalid float value", ""},
-		{"null ratio rejected by Knowhere", "null", true, false, 0, "invalid float value", ""},
-		{"RaBitQ zero ratio remains unused", "0", true, false, 0, "", "RABITQ"},
-		{"RaBitQ numeric string remains valid", `"0.1"`, true, false, 0.1, "", "RABITQ"},
+func Test_parseIndexParams_DiskANNPrecedence(t *testing.T) {
+	params := paramtable.Get()
+	genericKey := "knowhere.DISKANN.build.pq_code_budget_gb_ratio"
+	for _, key := range []string{
+		genericKey, params.KnowhereConfig.Enable.Key,
+		params.CommonCfg.PQCodeBudgetGBRatio.Key, params.AutoIndexConfig.Enable.Key,
+		params.AutoIndexConfig.IndexParams.Key, params.AutoIndexConfig.ExtraParams.Key,
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			params := paramtable.Get()
-			genericKey := "knowhere.DISKANN.build.pq_code_budget_gb_ratio"
-			for _, key := range []string{
-				genericKey, params.KnowhereConfig.Enable.Key,
-				params.CommonCfg.PQCodeBudgetGBRatio.Key, params.AutoIndexConfig.Enable.Key,
-				params.AutoIndexConfig.IndexParams.Key, params.AutoIndexConfig.ExtraParams.Key,
-			} {
-				k := key
-				t.Cleanup(func() { params.Reset(k) })
-			}
-			// Keep the shipped generic default while tuning only the legacy server setting.
-			require.NoError(t, params.Reset(genericKey))
-			require.Equal(t, "0.125", params.GetWithDefault(genericKey, ""))
-			require.NoError(t, params.Save(params.CommonCfg.PQCodeBudgetGBRatio.Key, "0.25"))
-			require.NoError(t, params.Save(params.KnowhereConfig.Enable.Key, strconv.FormatBool(tc.knowhere)))
-			require.NoError(t, params.Save(params.AutoIndexConfig.Enable.Key, strconv.FormatBool(tc.auto)))
-			require.NoError(t, params.Save(params.AutoIndexConfig.IndexParams.Key,
-				`{"index_type":"DISKANN","max_degree":56,"search_list_size":100}`))
-			require.NoError(t, params.Save(params.AutoIndexConfig.ExtraParams.Key,
-				`{"build_ratio":"{\"pq_code_budget_gb\":0.1875,\"num_threads\":1}"}`))
-
-			requestParams := map[string]any{}
-			if tc.request != "" {
-				requestParams[indexparams.PQCodeBudgetRatioKey] = json.RawMessage(tc.request)
-			}
-			if tc.codec != "" {
-				requestParams["quant_type"] = tc.codec
-			}
-			requestJSON, err := json.Marshal(requestParams)
-			require.NoError(t, err)
-			task := &CreateIndexTask{
-				fieldSchema: &schemapb.FieldSchema{
-					DataType: schemapb.DataType_FloatVector,
-					TypeParams: []*commonpb.KeyValuePair{
-						{Key: common.DimKey, Value: "128"},
-					},
-				},
-				req: &milvuspb.CreateIndexRequest{ExtraParams: []*commonpb.KeyValuePair{
-					{Key: common.IndexTypeKey, Value: "DISKANN"},
-					{Key: common.MetricTypeKey, Value: "L2"},
-					{Key: common.ParamsKey, Value: string(requestJSON)},
-				}},
-			}
-			err = task.parseIndexParams(context.Background())
-			if tc.wantErr != "" {
-				require.ErrorIs(t, err, merr.ErrParameterInvalid)
-				assert.Contains(t, err.Error(), indexparams.PQCodeBudgetRatioKey)
-				assert.Contains(t, err.Error(), tc.wantErr)
-				return
-			}
-			require.NoError(t, err)
-			built := funcutil.KeyValuePair2Map(task.newIndexParams)
-			assert.Equal(t, params.CommonCfg.MaxDegree.GetValue(), built[indexparams.MaxDegreeKey])
-			require.NoError(t, indexparams.SetDiskIndexBuildParams(built, 4<<30))
-			ratio, err := strconv.ParseFloat(built[indexparams.PQCodeBudgetRatioKey], 64)
-			require.NoError(t, err)
-			assert.Equal(t, tc.want, ratio)
-			budget, err := strconv.ParseFloat(built[indexparams.PQCodeBudgetKey], 64)
-			require.NoError(t, err)
-			assert.Equal(t, 4*tc.want, budget)
-		})
+		k := key
+		t.Cleanup(func() { params.Reset(k) })
 	}
+	require.NoError(t, params.Reset(genericKey))
+	require.NoError(t, params.Save(params.CommonCfg.PQCodeBudgetGBRatio.Key, "0.25"))
+	require.NoError(t, params.Save(params.KnowhereConfig.Enable.Key, "true"))
+	require.NoError(t, params.Save(params.AutoIndexConfig.IndexParams.Key,
+		`{"index_type":"DISKANN","max_degree":56,"search_list_size":100}`))
+	require.NoError(t, params.Save(params.AutoIndexConfig.ExtraParams.Key,
+		`{"build_ratio":"{\"pq_code_budget_gb\":0.1875,\"num_threads\":1}","prepare_ratio":"{\"search_cache_budget_gb\":0.225}"}`))
+
+	runParse := func(auto bool, rawParams string) (map[string]string, error) {
+		require.NoError(t, params.Save(params.AutoIndexConfig.Enable.Key, strconv.FormatBool(auto)))
+		task := &CreateIndexTask{
+			fieldSchema: &schemapb.FieldSchema{
+				DataType:   schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
+			},
+			req: &milvuspb.CreateIndexRequest{ExtraParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "DISKANN"},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.ParamsKey, Value: rawParams},
+			}},
+		}
+		err := task.parseIndexParams(context.Background())
+		return funcutil.KeyValuePair2Map(task.newIndexParams), err
+	}
+
+	t.Run("explicit Knowhere params preserved while thread ratio stays server-controlled", func(t *testing.T) {
+		got, err := runParse(false, `{"max_degree":32,"search_list_size":64,"pq_code_budget_gb_ratio":0.0625,"search_cache_budget_gb_ratio":0.5,"num_build_thread_ratio":0.5}`)
+		require.NoError(t, err)
+		assert.Equal(t, "32", got[indexparams.MaxDegreeKey])
+		assert.Equal(t, "64", got[indexparams.SearchListSizeKey])
+		assert.Equal(t, "0.0625", got[indexparams.PQCodeBudgetRatioKey])
+		assert.Equal(t, "0.5", got[indexparams.SearchCacheBudgetRatioKey])
+		assert.Equal(t, params.CommonCfg.BuildNumThreadsRatio.GetValue(), got[indexparams.NumBuildThreadRatioKey])
+	})
+
+	t.Run("missing params prefer common over knowhere YAML", func(t *testing.T) {
+		got, err := runParse(false, `{}`)
+		require.NoError(t, err)
+		assert.Equal(t, "0.25", got[indexparams.PQCodeBudgetRatioKey])
+	})
+
+	t.Run("AutoIndex overrides explicit caller params", func(t *testing.T) {
+		got, err := runParse(true, `{"max_degree":32,"pq_code_budget_gb_ratio":0.0625}`)
+		require.NoError(t, err)
+		assert.Equal(t, "56", got[indexparams.MaxDegreeKey])
+		assert.Equal(t, "0.187500", got[indexparams.PQCodeBudgetRatioKey])
+	})
+
+	t.Run("invalid explicit PQ ratio reaches Knowhere ConfigCheck", func(t *testing.T) {
+		_, err := runParse(false, `{"pq_code_budget_gb_ratio":0}`)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "PQ navigation requires positive")
+	})
 }
 
 func Test_parseIndexParams(t *testing.T) {

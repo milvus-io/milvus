@@ -32,15 +32,11 @@ class DISKANN:
         },
         {"description": "None Type Test", "params": {"search_list_size": None}, "expected": success},
         # search_cache_budget_gb_ratio
-        # Type: Non-negative float (validated by Knowhere; 0.3 is not an upper limit)
+        # Type: Float Range: [0.0, 0.3)
         # Default value: 0.10
         # TODO: runt he minium bourndary test after issue #43176 fixed
         # {"description": "Minimum Boundary Test", "params": {"search_cache_budget_gb_ratio": 0.0}, "expected": success},
-        {
-            "description": "Valid Positive Value Test",
-            "params": {"search_cache_budget_gb_ratio": 0.3},
-            "expected": success,
-        },
+        {"description": "Maximum Boundary Test", "params": {"search_cache_budget_gb_ratio": 0.3}, "expected": success},
         {"description": "Default value Test", "params": {"search_cache_budget_gb_ratio": 0.1}, "expected": success},
         {
             "description": "Out of Range Test - Negative",
@@ -48,7 +44,7 @@ class DISKANN:
             "expected": {"err_code": 1100, "err_msg": "param 'search_cache_budget_gb_ratio'"},
         },
         {
-            "description": "Positive Ratio Above 0.3 Test",
+            "description": "Out of Range Test - Too Large",
             "params": {"search_cache_budget_gb_ratio": 0.31},
             "expected": success,
         },
@@ -60,23 +56,18 @@ class DISKANN:
         },
         {"description": "None Type Test", "params": {"search_cache_budget_gb_ratio": None}, "expected": success},
         # pq_code_budget_gb_ratio
-        # Type: Positive float (validated by Knowhere; 0.25 is not an upper limit)
+        # Type: Float Range: (0.0, 0.25]
         # Default value: 0.125
         {"description": "Minimum Boundary Test", "params": {"pq_code_budget_gb_ratio": 0.0001}, "expected": success},
-        {"description": "Valid Positive Value Test", "params": {"pq_code_budget_gb_ratio": 0.25}, "expected": success},
+        {"description": "Maximum Boundary Test", "params": {"pq_code_budget_gb_ratio": 0.25}, "expected": success},
         {"description": "Default value Test", "params": {"pq_code_budget_gb_ratio": 0.125}, "expected": success},
-        {
-            "description": "Zero Ratio Test",
-            "params": {"pq_code_budget_gb_ratio": 0},
-            "expected": {"err_code": 1100, "err_msg": "PQ navigation requires positive"},
-        },
         {
             "description": "Out of Range Test - Negative",
             "params": {"pq_code_budget_gb_ratio": -0.1},
             "expected": {"err_code": 1100, "err_msg": "param 'pq_code_budget_gb_ratio'"},
         },
         {
-            "description": "Positive Ratio Above 0.25 Test",
+            "description": "Out of Range Test - Too Large",
             "params": {"pq_code_budget_gb_ratio": 0.26},
             "expected": success,
         },

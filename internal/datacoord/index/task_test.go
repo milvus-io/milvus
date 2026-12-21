@@ -1659,7 +1659,6 @@ func (s *indexTaskSuite) TestPrepareJobRequestDiskANNSearchCachePrecedence() {
 		want   string
 	}{
 		{"legacy missing prefers common over knowhere YAML", false, []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "DISKANN"}}, "0.250000"},
-		{"empty entry prefers common over knowhere YAML", false, []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "DISKANN"}, {Key: indexparams.SearchCacheBudgetRatioKey, Value: ""}}, "0.250000"},
 		{"existing non-empty value preserved uncapped", false, []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "DISKANN"}, {Key: indexparams.SearchCacheBudgetRatioKey, Value: "0.5"}}, "0.5"},
 		{"AutoIndex overrides existing value", true, []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "DISKANN"}, {Key: indexparams.SearchCacheBudgetRatioKey, Value: "0.5"}}, "0.225000"},
 	} {

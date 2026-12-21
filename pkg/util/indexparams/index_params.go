@@ -256,20 +256,15 @@ func GetIndexParams(indexParams []*commonpb.KeyValuePair, key string) string {
 	return ""
 }
 
-// UpdateDiskIndexBuildParams updates build-time search_cache_budget_gb_ratio:
-// AutoIndex remains server-controlled; otherwise existing non-empty values pass through unchanged.
+// UpdateDiskIndexBuildParams update index params for `buildIndex` (override search cache size in `CreateIndex`)
 func UpdateDiskIndexBuildParams(params *paramtable.ComponentParam, indexParams []*commonpb.KeyValuePair) ([]*commonpb.KeyValuePair, error) {
-	autoIndex := params.AutoIndexConfig.Enable.GetAsBool()
-	if !autoIndex {
-		for _, param := range indexParams {
-			if param.GetKey() == SearchCacheBudgetRatioKey && param.GetValue() != "" {
-				return indexParams, nil
-			}
-		}
+	existedVal := GetIndexParams(indexParams, SearchCacheBudgetRatioKey)
+	if !params.AutoIndexConfig.Enable.GetAsBool() && len(existedVal) != 0 {
+		return indexParams, nil
 	}
 
 	var searchCacheBudgetGBRatio string
-	if autoIndex {
+	if params.AutoIndexConfig.Enable.GetAsBool() {
 		extraParams, err := NewBigDataExtraParamsFromJSON(params.AutoIndexConfig.ExtraParams.GetValue())
 		if err != nil {
 			// AutoIndexConfig is server-side configuration, not request input.
@@ -284,29 +279,31 @@ func UpdateDiskIndexBuildParams(params *paramtable.ComponentParam, indexParams [
 		searchCacheBudgetGBRatio = fmt.Sprintf("%f", paramVal)
 	}
 
-	updatedParams := make([]*commonpb.KeyValuePair, 0, len(indexParams)+1)
-	replaced := false
+	// append when not exist
+	if len(existedVal) == 0 {
+		indexParams = append(indexParams,
+			&commonpb.KeyValuePair{
+				Key:   SearchCacheBudgetRatioKey,
+				Value: searchCacheBudgetGBRatio,
+			})
+		return indexParams, nil
+	}
+	// override when exist
+	updatedParams := make([]*commonpb.KeyValuePair, 0, len(indexParams))
 	for _, param := range indexParams {
-		if param.GetKey() == SearchCacheBudgetRatioKey {
-			if !replaced {
-				updatedParams = append(updatedParams, &commonpb.KeyValuePair{
+		if param.Key == SearchCacheBudgetRatioKey {
+			updatedParams = append(updatedParams,
+				&commonpb.KeyValuePair{
 					Key:   SearchCacheBudgetRatioKey,
 					Value: searchCacheBudgetGBRatio,
 				})
-				replaced = true
-			}
-			continue
+		} else {
+			updatedParams = append(updatedParams,
+				&commonpb.KeyValuePair{
+					Key:   param.Key,
+					Value: param.Value,
+				})
 		}
-		updatedParams = append(updatedParams, &commonpb.KeyValuePair{
-			Key:   param.GetKey(),
-			Value: param.GetValue(),
-		})
-	}
-	if !replaced {
-		updatedParams = append(updatedParams, &commonpb.KeyValuePair{
-			Key:   SearchCacheBudgetRatioKey,
-			Value: searchCacheBudgetGBRatio,
-		})
 	}
 	return updatedParams, nil
 }
