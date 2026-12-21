@@ -648,6 +648,9 @@ func parseSearchIteratorV2Info(searchParamsPair []*commonpb.KeyValuePair, groupB
 		if err != nil {
 			return nil, merr.WrapErrParameterInvalidMsg("failed to parse input last bound, %v", err)
 		}
+		if math.IsNaN(lastBound) {
+			return nil, merr.WrapErrParameterInvalidMsg("failed to parse input last bound: NaN is not allowed")
+		}
 		lastBoundFloat32 := float32(lastBound)
 		planIteratorV2Info.LastBound = &lastBoundFloat32 // escape pointer
 	}

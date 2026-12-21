@@ -623,6 +623,19 @@ func TestSearchIteratorV2CursorRoundTrip(t *testing.T) {
 		assert.Nil(t, info.LastElementIndex)
 	})
 
+	t.Run("legacy NaN last bound is rejected", func(t *testing.T) {
+		for _, raw := range []string{"NaN", "nan"} {
+			var topK int64
+			_, err := parseSearchIteratorV2Info([]*commonpb.KeyValuePair{
+				{Key: SearchIterV2Key, Value: "true"},
+				{Key: SearchIterIdKey, Value: iterID},
+				{Key: SearchIterBatchSizeKey, Value: "3"},
+				{Key: SearchIterLastBoundKey, Value: raw},
+			}, 0, true, 0, &topK, false)
+			assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		}
+	})
+
 	t.Run("cursor passed as token is rejected and malformed cursor fails", func(t *testing.T) {
 		cursor := encodeSearchIterCursor(1.0, schemapb.DataType_Int64, true, int64ToBigEndianBytes(7), nil)
 		var topK int64
