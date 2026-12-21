@@ -22,12 +22,14 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 )
 
@@ -201,4 +203,63 @@ func (suite *CompactionTaskMetaSuite) TestReloadFromKV_BumpSchemaVersionTaskSurv
 	suite.Equal(1, len(tasks))
 	suite.Equal(datapb.CompactionTaskState_executing, tasks[0].State,
 		"schema bump task must survive reload even with nil PreAllocatedSegmentIDs")
+}
+
+func TestCompactionTaskMetaPlanLookup(t *testing.T) {
+	ctx := t.Context()
+	catalog := mocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf([]*datapb.CompactionTask{
+		{PlanID: 11, TriggerID: 1, CollectionID: 100, State: datapb.CompactionTaskState_completed, InputSegments: []int64{21}},
+		{PlanID: 12, TriggerID: 1, CollectionID: 101, State: datapb.CompactionTaskState_completed},
+		{PlanID: 13, TriggerID: 2, CollectionID: 100, State: datapb.CompactionTaskState_completed},
+	}), nil).Once()
+	meta, err := NewCompactionTaskMeta(ctx, catalog)
+	require.NoError(t, err)
+	require.Nil(t, meta.GetCompactionTask(99))
+	require.Len(t, meta.GetCompactionTasksByTriggerID(1), 2)
+	require.Len(t, meta.GetCompactionTasks(), 2)
+	require.Len(t, meta.GetCompactionTasksByCollection(100), 2)
+
+	owner := meta.GetCompactionTask(11)
+	require.EqualValues(t, 1, owner.GetTriggerID())
+	require.Empty(t, owner.GetInputSegments())
+	owner.State = datapb.CompactionTaskState_cleaned
+	require.Equal(t, datapb.CompactionTaskState_completed, meta.GetCompactionTask(11).GetState())
+
+	// Only the full snapshot includes segment lists.
+	task := meta.GetCompactionTasksByCollection(100)[1][0]
+	require.Equal(t, []int64{21}, task.GetInputSegments())
+	task.InputSegments[0] = 99
+	task.State = datapb.CompactionTaskState_cleaned
+	require.Equal(t, []int64{21}, meta.GetCompactionTasksByCollection(100)[1][0].GetInputSegments())
+
+	failure := merr.WrapErrServiceUnavailableMsg("injected catalog failure")
+	catalog.EXPECT().Update(ctx, metastore.SaveCompactionTask(task)).Return(failure).Once()
+	require.ErrorIs(t, meta.SaveCompactionTask(ctx, task), failure)
+	require.Equal(t, datapb.CompactionTaskState_completed, meta.GetCompactionTask(11).GetState())
+	catalog.EXPECT().Update(ctx, metastore.SaveCompactionTask(task)).Return(nil).Once()
+	require.NoError(t, meta.SaveCompactionTask(ctx, task))
+	require.Equal(t, datapb.CompactionTaskState_cleaned, meta.GetCompactionTask(11).GetState())
+	require.Len(t, meta.GetCompactionTasksByTriggerID(1), 2, "updating a task must not duplicate the trigger entry")
+	for _, snapshot := range meta.GetCompactionTasksByTriggerID(1) {
+		if snapshot.GetPlanID() == 11 {
+			require.Equal(t, task.GetState(), snapshot.GetState())
+		}
+	}
+
+	catalog.EXPECT().Update(ctx, metastore.DropCompactionTask(task)).Return(failure).Once()
+	require.ErrorIs(t, meta.DropCompactionTask(ctx, task), failure)
+	require.NotNil(t, meta.GetCompactionTask(11))
+	require.Len(t, meta.GetCompactionTasksByTriggerID(1), 2)
+	catalog.EXPECT().Update(ctx, metastore.DropCompactionTask(task)).Return(nil).Once()
+	require.NoError(t, meta.DropCompactionTask(ctx, task))
+	require.Nil(t, meta.GetCompactionTask(11))
+	require.Len(t, meta.GetCompactionTasksByTriggerID(1), 1)
+	require.NotNil(t, meta.GetCompactionTask(12))
+	last := meta.GetCompactionTask(12)
+	catalog.EXPECT().Update(ctx, metastore.DropCompactionTask(last)).Return(nil).Once()
+	require.NoError(t, meta.DropCompactionTask(ctx, last))
+	require.NotContains(t, meta.planIDsByTriggerID, int64(1))
+	require.Len(t, meta.GetCompactionTasks(), 1)
+	require.NotNil(t, meta.GetCompactionTask(13))
 }

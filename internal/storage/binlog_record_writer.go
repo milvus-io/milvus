@@ -54,6 +54,8 @@ type BinlogRecordWriter interface {
 	// because stats live in the manifest, so this counter is the only
 	// source of the blob footprint.
 	GetStatsBlobSize() int64
+	// GetBM25Stats borrows the final field counts after Close.
+	GetBM25Stats(fieldID int64) *BM25Stats
 	FlushChunk() error
 	GetBufferUncompressed() uint64
 	Schema() *schemapb.CollectionSchema
@@ -137,6 +139,14 @@ type packedBinlogRecordWriterBase struct {
 	// validElementUnknown, so its binlogs carry no count.
 	validElementCounts  map[FieldID]int64
 	validElementUnknown map[FieldID]struct{}
+}
+
+func (pw *packedBinlogRecordWriterBase) bm25StatsCollector() *Bm25StatsCollector {
+	return pw.bm25Collector
+}
+
+func (pw *packedBinlogRecordWriterBase) GetBM25Stats(fieldID int64) *BM25Stats {
+	return pw.bm25Collector.bm25Stats[fieldID]
 }
 
 func (pw *packedBinlogRecordWriterBase) getColumnStatsFromRecord(r Record, allFields []*schemapb.FieldSchema) map[int64]storagecommon.ColumnStats {

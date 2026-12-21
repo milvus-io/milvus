@@ -98,6 +98,8 @@ func (w closeErrBinlogRecordWriter) GetWrittenUncompressed() uint64 {
 	return w.writtenUncompressed
 }
 
+func (w closeErrBinlogRecordWriter) GetBM25Stats(int64) *storage.BM25Stats { return nil }
+
 func (w closeErrBinlogRecordWriter) GetStatsBlobSize() int64 {
 	return 0
 }

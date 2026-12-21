@@ -464,7 +464,7 @@ func (t *ClusteringCompactionTask) BuildCompactionRequest() (*datapb.CompactionP
 		return nil, err
 	}
 	plan.ReadBasisBytes = taskresource.BoundedSegmentBasis(taskresource.CompactionInputSize(segments, taskSchema), plan.GetMaxSize())
-	logIDRange, err := PreAllocateBinlogIDs(t.allocator, segments, taskSchema)
+	logIDRange, err := PreAllocateBinlogIDs(t.allocator, segments, taskSchema, 0)
 	if err != nil {
 		return nil, err
 	}

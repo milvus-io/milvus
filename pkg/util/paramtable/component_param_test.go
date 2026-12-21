@@ -3165,3 +3165,30 @@ func TestSmallSnapshotByteLimitsRejectInvalidDynamicValues(t *testing.T) {
 	require.NoError(t, params.Save(maxTotalBytes.Key, "1048576"))
 	assert.Equal(t, int64(1048576), maxTotalBytes.GetAsInt64())
 }
+
+func TestGlobalStatsCompactionConfigRefresh(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("MILVUSCONF", dir)
+	file := filepath.Join(dir, "global-stats.yaml")
+	require.NoError(t, os.WriteFile(file, []byte("{}\n"), 0o600))
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files([]string{filepath.Base(file)}), Interval(10*time.Millisecond))
+	t.Cleanup(base.mgr.Close)
+	var params ComponentParam
+	params.Init(base)
+	cfg := &params.DataCoordCfg
+	require.Equal(t, 16, cfg.GlobalStatsCompactionMaxDiffNum.GetAsInt())
+	require.Equal(t, time.Hour, cfg.GlobalStatsCompactionMaxInterval.GetAsDuration(time.Second))
+	for _, name := range []string{"GlobalStatsCompactionMaxDiffNum", "GlobalStatsCompactionMaxInterval"} {
+		field, ok := reflect.TypeOf(dataCoordConfig{}).FieldByName(name)
+		require.True(t, ok)
+		require.Equal(t, "true", field.Tag.Get("refreshable"))
+	}
+	for _, values := range [][2]int{{8, 120}, {32, 7200}, {0, -1}} {
+		content := fmt.Sprintf("dataCoord:\n  compaction:\n    globalStats:\n      maxDiffNum: %d\n      maxInterval: %d\n", values[0], values[1])
+		require.NoError(t, os.WriteFile(file+".tmp", []byte(content), 0o600))
+		require.NoError(t, os.Rename(file+".tmp", file))
+		require.Eventually(t, func() bool {
+			return cfg.GlobalStatsCompactionMaxDiffNum.GetAsInt() == max(1, values[0]) && cfg.GlobalStatsCompactionMaxInterval.GetAsInt() == max(1, values[1])
+		}, 3*time.Second, 10*time.Millisecond)
+	}
+}

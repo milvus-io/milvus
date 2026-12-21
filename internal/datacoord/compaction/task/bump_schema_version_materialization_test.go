@@ -27,6 +27,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -158,6 +160,61 @@ func TestCommitBumpV3MaterializationHappyPath(t *testing.T) {
 	assert.EqualValues(t, 256, updated.GetStats().GetInsertBinlogSize())
 	assert.EqualValues(t, 1, updated.GetStats().GetInsertBinlogCount())
 	assert.EqualValues(t, 64, updated.GetStats().GetStatsBinlogSize())
+}
+
+func TestCommitBumpV3MaterializationWithGlobalDiff(t *testing.T) {
+	previousGate := Params.DataCoordCfg.EnableGlobalStats.SwapTempValue("true")
+	t.Cleanup(func() { Params.DataCoordCfg.EnableGlobalStats.SwapTempValue(previousGate) })
+	ctx := t.Context()
+	mt, dm, err := newMemoryMetaWithCompactionTask(t)
+	require.NoError(t, err)
+	task := newMaterializationTask(mt, dm.compactionTaskMeta, 7)
+	schema := meta.GlobalStatsTestSchema(materializationOutputFID)
+	schema.Version = 7
+	task.GetTaskProto().Schema = schema
+	task.GetTaskProto().Channel = "channel"
+	mt.MetaStore.PutCollection(&meta.CollectionInfo{ID: 1, Partitions: []int64{10}})
+	base := "/tmp/milvus/insert_log/1/10/500"
+	current, next := packed.MarshalManifestPath(base, 5), packed.MarshalManifestPath(base, 6)
+	addMaterializationSegment(t, mt, current, 3, func(s *datapb.SegmentInfo) { s.InsertChannel = "channel" })
+	commits := 0
+	commit := mockey.Mock(packed.CommitManifestUpdatesWithResultAsync).To(
+		func(_ context.Context, _ *packed.ManifestIOContext, _ string, _ *indexpb.StorageConfig, updates *packed.ManifestUpdates) (packed.ManifestUpdateResult, error) {
+			commits++
+			return meta.MockManifestUpdateResult(next, updates), nil
+		}).Build()
+	defer commit.UnPatch()
+	result := materializationResult(&datapb.Statistics{InsertBinlogSize: 256})
+	result.GlobalStats = []*datapb.GlobalStatsDelta{{FieldId: materializationOutputFID, TargetGlobalIds: []int64{1}, Format: model.GlobalStatsFormatMap, FileIds: []int64{9002}}}
+
+	// Global preparation fails until the field is registered. The new column must remain unpublished.
+	_, err = task.commitBumpV3Materialization(ctx, result)
+	require.ErrorContains(t, err, "invalid or duplicate Global stats result target")
+	require.Equal(t, current, mt.GetSegment(ctx, materializationSegmentID).GetManifestPath())
+	require.EqualValues(t, 3, mt.GetSegment(ctx, materializationSegmentID).GetSchemaVersion())
+	// The published manifest predates the field being materialized.
+	manifestStats := mockey.Mock(packed.GetManifestStats).Return(map[string]packed.ManifestStat{}, nil).Build()
+	defer manifestStats.UnPatch()
+	manifestFields := mockey.Mock(packed.GetManifestFieldIDs).Return(map[int64]struct{}{}, nil).Build()
+	defer manifestFields.UnPatch()
+	_, err = mt.EnsureGlobalStats(1, []string{"channel"}, schema)
+	require.NoError(t, err)
+	for range 2 {
+		ids, err := task.commitBumpV3Materialization(ctx, result)
+		require.NoError(t, err)
+		require.Equal(t, []int64{materializationSegmentID}, ids)
+	}
+	require.Equal(t, 2, commits, "the successful retry is followed by a replay without manifest I/O")
+	segment := mt.GetSegment(ctx, materializationSegmentID)
+	require.Equal(t, next, segment.GetManifestPath())
+	require.EqualValues(t, 7, segment.GetSchemaVersion())
+	require.EqualValues(t, 256, segment.GetStats().GetInsertBinlogSize())
+	globals, err := metastore.ListGlobalStats(ctx, mt.Catalog)
+	require.NoError(t, err)
+	require.Len(t, globals, 1)
+	require.EqualValues(t, 1, globals[0].Version)
+	require.Len(t, globals[0].Partitions, 1)
+	require.Equal(t, []int64{9002}, globals[0].Partitions[0].Diffs[model.GlobalStatsCompaction][materializationPlanID].FileIDs)
 }
 
 func TestCommitBumpV3MaterializationReplayShortCircuits(t *testing.T) {

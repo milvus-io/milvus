@@ -101,7 +101,7 @@ func validateImportResults(results []*datapb.ImportTaskV3Result, segmentCount in
 			if result.GetStatistics() != nil ||
 				len(result.GetInsertLogs()) > 0 || result.GetPkLog() != nil ||
 				len(result.GetBm25Logs()) > 0 || result.GetManifestPath() != "" ||
-				len(result.GetExpirationQuantiles()) > 0 {
+				len(result.GetExpirationQuantiles()) > 0 || len(result.GetGlobalStats()) > 0 {
 				return merr.WrapErrDataIntegrityMsg("zero-row import segment result at index %d has output", index)
 			}
 		} else {
@@ -149,7 +149,7 @@ func applyImportResults(ctx context.Context, mt *meta.Meta, collectionID int64, 
 			operators = append(operators, dropImportV3Segments([]int64{segmentID}))
 			continue
 		}
-		segmentOps := make([]meta.UpdateOperator, 0, 8)
+		segmentOps := []meta.UpdateOperator{meta.UpdateImportStatsOperator(segmentID, result.GetGlobalStats())}
 		if result.GetManifestPath() != "" {
 			// Storage V3 segment: the manifest is the source of truth for files.
 			// SegmentInfo only persists the accepted manifest path, statistics and

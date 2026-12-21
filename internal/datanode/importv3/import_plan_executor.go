@@ -114,7 +114,7 @@ func executeImportPlan(
 	// Intermediate and final passes run serially, with one output at a time.
 	budget := taskcost.NewBudget(basis)
 	writeBytes := budget.WriteBufferBytes(1)
-	writerOptions = append(writerOptions, storage.WithBufferSize(writeBytes))
+	writerOptions = append(writerOptions, storage.WithBufferSize(writeBytes), storage.WithImportBM25Stats(req.GetGlobalStatsTargets()))
 	// Only one fan-in group is open at a time, including on intermediate passes.
 	perReaderBudget := budget.ReadBatchBytes(min(len(fragments), int(plan.GetFanIn())))
 	sources := make([]Source, 0, len(fragments))
@@ -192,6 +192,13 @@ func executeImportPlan(
 		}
 		if writer.GetRowNum() != rows {
 			return nil, merr.WrapErrDataIntegrityMsg("ImportTaskV3 writer/result row mismatch: writer=%d result=%d", writer.GetRowNum(), rows)
+		}
+		if rows > 0 && len(req.GetGlobalStatsTargets()) > 0 {
+			segmentResult.GlobalStats, err = importutilv2.WriteGlobalStats(ctx, cm, logAllocator,
+				plan.GetCollectionId(), req.GetVchannel(), rows, req.GetGlobalStatsTargets(), writer.GetBM25Stats)
+			if err != nil {
+				return nil, err
+			}
 		}
 	} else if rows != 0 {
 		return nil, merr.WrapErrDataIntegrityMsg("ImportTaskV3 kept rows without materializing a writer: %d", rows)

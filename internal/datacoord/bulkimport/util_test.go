@@ -423,6 +423,20 @@ func TestImportUtil_AssembleRequest(t *testing.T) {
 	assert.Equal(t, task.GetCollectionID(), importReq.GetCollectionID())
 	assert.Equal(t, job.GetPartitionIDs(), importReq.GetPartitionIDs())
 	assert.Equal(t, job.GetVchannels(), importReq.GetVchannels())
+
+	// A restart can skip the planned sort and publish the original segment.
+	cfg := &Params.DataCoordCfg
+	defer cfg.EnableGlobalStats.SwapTempValue(cfg.EnableGlobalStats.SwapTempValue("true"))
+	defer cfg.EnableCompaction.SwapTempValue(cfg.EnableCompaction.SwapTempValue("true"))
+	defer cfg.EnableSortCompaction.SwapTempValue(cfg.EnableSortCompaction.SwapTempValue("true"))
+	job.(*Job).Schema = meta.GlobalStatsTestSchema(100)
+	catalog.EXPECT().UpdateAtomic(mock.Anything, mock.Anything).Return(nil).Once()
+	_, err = mt.EnsureGlobalStats(job.GetCollectionID(), job.GetVchannels(), job.GetSchema())
+	require.NoError(t, err)
+	importReq, err = AssembleImportRequest(task, job, mt, alloc)
+	require.NoError(t, err)
+	require.Len(t, importReq.GlobalStatsTargets, 1)
+	require.EqualValues(t, 100, importReq.GlobalStatsTargets[0].FieldId)
 }
 
 func TestImportUtil_AssembleRequestWithDataTt(t *testing.T) {

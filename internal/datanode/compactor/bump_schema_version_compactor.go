@@ -46,6 +46,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -129,7 +130,7 @@ func (t *bumpSchemaVersionCompactionTask) Compact() (*datapb.CompactionPlanResul
 	}
 	if err != nil {
 		log.Warn(ctx, "schema bump compact failed", mlog.Err(err), mlog.Duration("compact cost", time.Since(compactStart)))
-		return nil, err
+		return result, err
 	}
 
 	log.Info(ctx, "schema bump compact done", mlog.Duration("compact cost", time.Since(compactStart)))
@@ -332,7 +333,7 @@ func (t *bumpSchemaVersionCompactionTask) openRecordReader(segment *datapb.Compa
 func (t *bumpSchemaVersionCompactionTask) schemaBumpDecision() (*schemaBumpPhysicalDiff, error) {
 	segment := t.plan.GetSegmentBinlogs()[0]
 	schema := t.plan.GetSchema()
-	existingFields, err := compactionSegmentStorageFields(t.ctx, segment, schema, t.compactionParams.StorageConfig)
+	existingFields, err := compaction.SegmentStorageFields(t.ctx, segment, schema, t.compactionParams.StorageConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -553,7 +554,7 @@ func (t *bumpSchemaVersionCompactionTask) fullRewriteSegmentID() (int64, error) 
 	return idRange.GetBegin(), nil
 }
 
-func selectFullRewriteRecord(record storage.Record, pkField *schemapb.FieldSchema, entityFilter compaction.EntityFilter, ttlFieldID int64, useTTLField bool) (*recordSelection, error) {
+func selectFullRewriteRecord(record storage.Record, pkField *schemapb.FieldSchema, entityFilter compaction.EntityFilter, ttlFieldID int64, useTTLField bool, inputStats *globalStatsInput) (*recordSelection, error) {
 	pkArray := record.Column(pkField.GetFieldID())
 	var pkAt func(int) any
 	switch pkField.GetDataType() {
@@ -594,6 +595,7 @@ func selectFullRewriteRecord(record storage.Record, pkField *schemapb.FieldSchem
 			expireTs = ttlArray.Value(i)
 		}
 		if entityFilter.Filtered(pkAt(i), typeutil.Timestamp(timestampArray.Value(i)), expireTs) {
+			inputStats.Delete(record, i)
 			if sliceStart != -1 {
 				selection.ranges = append(selection.ranges, rowRange{start: sliceStart, end: i})
 				selection.length += i - sliceStart
@@ -654,6 +656,13 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		return nil, err
 	}
 
+	globalStats, err := newCompactionGlobalStats(t.plan, t.compactionParams.StorageConfig, func(kvs map[string][]byte) error {
+		return t.chunkManager.MultiWrite(t.ctx, kvs)
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	pkField, err := typeutil.GetPrimaryFieldSchema(t.plan.GetSchema())
 	if err != nil {
 		return nil, err
@@ -710,6 +719,7 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 	}
 	defer reader.Close()
 
+	inputStats := globalStats.bindInput(segment.GetSegmentID(), existingFields)
 	materializer, err := NewRecordMaterializer(t.plan.GetSchema(), t.plan.GetSchema().GetFunctions(), existingFields)
 	if err != nil {
 		return nil, err
@@ -724,6 +734,7 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		}),
 		storage.WithVersion(segment.GetStorageVersion()),
 		storage.WithStorageConfig(t.compactionParams.StorageConfig),
+		storage.WithCompactionBM25Stats(t.plan.GetGlobalStatsTargets()),
 		storage.WithCollectionID(collectionID),
 		storage.WithBufferSize(writeBytes),
 		storage.WithWriterFormat(t.compactionParams.GetStorageFormat()),
@@ -782,7 +793,7 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 
 		var selection *recordSelection
 		if preMaterializeFilter {
-			selection, err = selectFullRewriteRecord(record, pkField, entityFilter, ttlFieldID, sourceHasTTLField)
+			selection, err = selectFullRewriteRecord(record, pkField, entityFilter, ttlFieldID, sourceHasTTLField, inputStats)
 			if err != nil {
 				return nil, err
 			}
@@ -796,6 +807,11 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		wrapped, err := materializer.WrapWithSelection(record, selection)
 		if err != nil {
 			return nil, err
+		}
+		if inputStats != nil && len(inputStats.uncovered) > 0 {
+			for row := 0; row < wrapped.Len(); row++ {
+				inputStats.Add(wrapped, row)
+			}
 		}
 		out := overwriteRecordTimestamps(wrapped, segment.GetCommitTimestamp())
 		if err := writer.Write(out); err != nil {
@@ -897,12 +913,13 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		}
 	}
 
-	return &datapb.CompactionPlanResult{
+	result := &datapb.CompactionPlanResult{
 		PlanID:   t.plan.GetPlanID(),
 		State:    datapb.CompactionTaskState_completed,
 		Segments: []*datapb.CompactionSegment{resultSegment},
 		Type:     t.plan.GetType(),
-	}, nil
+	}
+	return globalStats.finish(result)
 }
 
 // initLOBCompactionContext prepares LOB handling for the full-rewrite path. A
@@ -1057,7 +1074,7 @@ type bumpSchemaVersionWriterResult struct {
 	baseManifest string
 	v3Stats      []packed.StatEntry
 	// statsBlobSize tracks the cumulative bloom-filter + BM25 blob memory
-	// committed via addV3Stats. Reported to DataCoord on
+	// committed via updateStats. Reported to DataCoord on
 	// CompactionSegment.Stats.StatsBinlogSize.
 	statsBlobSize int64
 }
@@ -1145,26 +1162,23 @@ func schemaContainsTextField(schema *schemapb.CollectionSchema) bool {
 	return false
 }
 
-func (t *bumpSchemaVersionCompactionTask) updateStats(stats *storage.BM25Stats, outputFieldID int64, writerResult *bumpSchemaVersionWriterResult) error {
+func (t *bumpSchemaVersionCompactionTask) writeSegmentBM25Stats(stats *storage.BM25Stats, fieldID int64, writerResult *bumpSchemaVersionWriterResult) error {
 	bytes, err := stats.Serialize()
 	if err != nil {
 		return err
 	}
-	return t.addV3Stats("bm25", outputFieldID, bytes, int64(len(bytes)), writerResult)
-}
-
-func (t *bumpSchemaVersionCompactionTask) addV3Stats(prefix string, fieldID int64, bytes []byte, memorySize int64, writerResult *bumpSchemaVersionWriterResult) error {
-	statsID, _, err := t.logIDAlloc.Alloc(uint32(1))
+	statsID, _, err := t.logIDAlloc.Alloc(1)
 	if err != nil {
 		return err
 	}
 
-	statsRelPath := fmt.Sprintf("_stats/%s.%d/%d", prefix, fieldID, statsID)
+	statsRelPath := fmt.Sprintf("_stats/bm25.%d/%d", fieldID, statsID)
 	absStatsPath := path.Join(writerResult.basePath, statsRelPath)
 	if err := packed.WriteFile(t.compactionParams.StorageConfig, absStatsPath, bytes); err != nil {
 		return merr.Wrap(err, "failed to write V3 stats")
 	}
-	writerResult.v3Stats = append(writerResult.v3Stats, packed.FieldBinlogStatEntry(prefix, fieldID, &datapb.FieldBinlog{
+	memorySize := int64(len(bytes))
+	writerResult.v3Stats = append(writerResult.v3Stats, packed.FieldBinlogStatEntry("bm25", fieldID, &datapb.FieldBinlog{
 		FieldID: fieldID,
 		Binlogs: []*datapb.Binlog{{
 			LogPath:    absStatsPath,
@@ -1173,6 +1187,36 @@ func (t *bumpSchemaVersionCompactionTask) addV3Stats(prefix string, fieldID int6
 	}))
 	writerResult.statsBlobSize += memorySize
 	return nil
+}
+
+func (t *bumpSchemaVersionCompactionTask) updateStats(ctx context.Context, stats *storage.BM25Stats, fieldID int64, writerResult *bumpSchemaVersionWriterResult) (*datapb.GlobalStatsDelta, error) {
+	var targetIDs []int64
+	for _, target := range t.plan.GetGlobalStatsTargets() {
+		if target.GetFieldId() == fieldID {
+			targetIDs = append(targetIDs, target.GetGlobalIds()...)
+		}
+	}
+	if len(targetIDs) == 0 || paramtable.Get().DataCoordCfg.KeepSegmentStats.GetAsBool() {
+		if err := t.writeSegmentBM25Stats(stats, fieldID, writerResult); err != nil {
+			return nil, err
+		}
+	}
+	if len(targetIDs) == 0 {
+		return nil, nil
+	}
+	// Only newly materialized fields reach this path. The same aggregate is their entire positive diff.
+	fileID, _, err := t.logIDAlloc.Alloc(1)
+	if err != nil {
+		return nil, err
+	}
+	diffPath := storage.GlobalBM25DiffPath(t.compactionParams.StorageConfig.GetRootPath(), t.GetCollection(), t.plan.GetChannel(), fieldID, fileID)
+	delta, err := writeBM25MapDiff(stats, fieldID, fileID, diffPath, func(kvs map[string][]byte) error {
+		return t.chunkManager.MultiWrite(ctx, kvs)
+	})
+	if err == nil {
+		delta.TargetGlobalIds = targetIDs
+	}
+	return delta, err
 }
 
 // buildNewInsertLogsV3 returns FieldBinlogs for the column groups this run
@@ -1365,13 +1409,21 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 	}
 
 	_, span2 := otel.Tracer(typeutil.DataNodeRole).Start(ctx, "BumpSchemaVersionCompact.updateStats")
-	for outputFieldID, stats := range statsByField {
+	var globalDeltas []*datapb.GlobalStatsDelta
+	for _, outputFieldID := range outputFieldIDs {
+		stats := statsByField[outputFieldID]
+		if stats == nil {
+			continue
+		}
 		startTime := time.Now()
-		err := t.updateStats(stats, outputFieldID, writerResult)
+		delta, err := t.updateStats(ctx, stats, outputFieldID, writerResult)
 		updateStatsDuration += time.Since(startTime)
 		if err != nil {
 			span2.End()
 			return nil, err
+		}
+		if delta != nil {
+			globalDeltas = append(globalDeltas, delta)
 		}
 	}
 	span2.End()
@@ -1451,8 +1503,9 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 	}
 
 	ret := &datapb.CompactionPlanResult{
-		PlanID: t.plan.GetPlanID(),
-		State:  datapb.CompactionTaskState_completed,
+		PlanID:      t.plan.GetPlanID(),
+		State:       datapb.CompactionTaskState_completed,
+		GlobalStats: globalDeltas,
 		Segments: []*datapb.CompactionSegment{
 			{
 				SegmentID:                 segmentID,

@@ -1671,10 +1671,10 @@ func TestGetCompactionState(t *testing.T) {
 			{State: datapb.CompactionTaskState_timeout},
 			{State: datapb.CompactionTaskState_timeout},
 		}
-		// Tasks are keyed by slice index: several of them share PlanID 0.
-		compactionTaskMeta.CompactionTasks[1] = make(map[int64]*datapb.CompactionTask)
 		for i, task := range tasks {
-			compactionTaskMeta.CompactionTasks[1][int64(i)] = task
+			task.PlanID = int64(i + 1)
+			task.TriggerID = 1
+			compactionTaskMeta.SaveCompactionTaskMemory(task)
 		}
 		mockHandler := compaction.NewCompactionInspector(mockMeta, compactionTaskMeta, nil, nil, nil, nil, nil, nil, nil, nil, nil, index.NewTestVersionManager())
 		svr.compactionInspector = mockHandler
@@ -1938,9 +1938,9 @@ func TestGetCompactionStateWithPlans(t *testing.T) {
 	})
 
 	t.Run("test get all retained tasks by collection", func(t *testing.T) {
-		svr := newTestServer(t)
-		defer closeTestServer(t, svr)
-		taskMeta := svr.compactionTaskMeta
+		taskMeta := ctask.NewTestCompactionTaskMeta(t)
+		svr := &Server{domainMetas: domainMetas{compactionTaskMeta: taskMeta}}
+		svr.stateCode.Store(commonpb.StateCode_Healthy)
 		taskMeta.SaveCompactionTaskMemory(&datapb.CompactionTask{
 			PlanID:         10,
 			TriggerID:      100,

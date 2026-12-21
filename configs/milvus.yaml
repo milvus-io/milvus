@@ -1032,6 +1032,10 @@ dataCoord:
     scheduleInterval: 500 # The time interval in milliseconds for scheduling compaction tasks. If the configuration setting is below 100ms, it will be adjusted upwards to 100ms
     mix:
       triggerInterval: 60 # The time interval in seconds to trigger mix compaction
+    globalStats:
+      # Either condition triggers consolidation. Both are dynamically refreshed; values below 1 are clamped to 1.
+      maxDiffNum: 16 # Total live-partition diff count threshold per Global.
+      maxInterval: 3600 # Seconds since the last consolidation or initial registration, with pending diffs or partition drops. Checked every 30s. Scheduling capacity may delay execution.
     levelzero:
       triggerInterval: 10 # The time interval in seconds for trigger L0 compaction
       forceTrigger:

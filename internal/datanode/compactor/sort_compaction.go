@@ -47,6 +47,7 @@ import (
 )
 
 type sortCompactionTask struct {
+	globalStats *compactionGlobalStats
 	binlogIO    io.BinlogIO
 	cm          storage.ChunkManager
 	currentTime time.Time
@@ -230,6 +231,7 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.Sorte
 		}),
 		storage.WithVersion(t.storageVersion),
 		storage.WithStorageConfig(t.compactionParams.StorageConfig),
+		storage.WithCompactionBM25Stats(t.plan.GetGlobalStatsTargets()),
 		storage.WithUseLoonFFI(t.useLoonFFI),
 		storage.WithWriterFormat(t.compactionParams.GetStorageFormat()),
 	}
@@ -339,6 +341,18 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.Sorte
 	if err != nil {
 		log.Warn(ctx, "error creating insert binlog reader", mlog.Err(err))
 		return nil, err
+	}
+
+	if inputStats := t.globalStats.bindInput(t.plan.GetSegmentBinlogs()[0].GetSegmentID(), existingFields); inputStats != nil {
+		selectRow := predicate
+		predicate = func(r storage.Record, ri, row int) bool {
+			if selectRow(r, ri, row) {
+				inputStats.Add(r, row)
+				return true
+			}
+			inputStats.Delete(r, row)
+			return false
+		}
 	}
 	materializer, err := NewRecordMaterializer(writerSchema, writerSchema.GetFunctions(), existingFields)
 	if err != nil {
@@ -507,6 +521,16 @@ func (t *sortCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 		}, nil
 	}
 
+	var err error
+	t.globalStats, err = newCompactionGlobalStats(t.plan, t.compactionParams.StorageConfig, func(kvs map[string][]byte) error {
+		return t.binlogIO.Upload(ctx, kvs)
+	})
+	if err != nil {
+		return nil, err
+	}
+	// The executor retains completed tasks after returning their memory quota.
+	defer func() { t.globalStats = nil }()
+
 	// init LOB compaction context for TEXT columns (if any)
 	if err := t.initLOBCompactionContext(ctx); err != nil {
 		mlog.Warn(ctx, "failed to init LOB compaction context", mlog.Err(err))
@@ -547,7 +571,7 @@ func (t *sortCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 			mlog.Int64("targetSegmentID", targetSegmentID),
 			mlog.Duration("sortSegmentCost", sortSegmentCost),
 			mlog.Duration("compact cost", time.Since(compactStart)))
-		return res, nil
+		return t.globalStats.finish(res)
 	}
 
 	// apply LOB compaction: merge LOB file references to output manifest (REUSE_ALL)
@@ -576,7 +600,7 @@ func (t *sortCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 	nodeID := fmt.Sprint(paramtable.GetNodeID())
 	compType := t.plan.GetType().String()
 	metrics.DataNodeCompactionStageLatency.WithLabelValues(nodeID, compType, "create_text_index").Observe(float64(createTextIndexCost.Milliseconds()))
-	return res, nil
+	return t.globalStats.finish(res)
 }
 
 func (t *sortCompactionTask) Complete() {

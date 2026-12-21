@@ -59,6 +59,9 @@ type ImportTask struct {
 	cm         storage.ChunkManager
 	metaCaches map[string]metacache.MetaCache
 	picker     *SegmentPicker
+
+	// Snapshot the policy once so all batches of a segment retain the same fields.
+	globalOnlyFields []int64
 }
 
 func NewImportTask(req *datapb.ImportRequest,
@@ -98,6 +101,7 @@ func NewImportTask(req *datapb.ImportRequest,
 		picker:       NewSegmentPicker(),
 	}
 	task.metaCaches = NewMetaCache(req, req.GetStorageVersion(), req.GetUseLoonFfi())
+	task.globalOnlyFields = storage.GlobalOnlyBM25Fields(req.GetGlobalStatsTargets()).Collect()
 	return task
 }
 
@@ -164,10 +168,54 @@ func (t *ImportTask) Clone() Task {
 		cm:           t.cm,
 		metaCaches:   t.metaCaches,
 		picker:       t.picker,
+
+		globalOnlyFields: t.globalOnlyFields,
 	}
 }
 
 func (t *ImportTask) Execute() []*conc.Future[any] {
+	files := t.executeFiles()
+	if len(t.req.GetGlobalStatsTargets()) == 0 {
+		return files
+	}
+	// Multiple files may feed a segment. Publish one receipt only after the last sync.
+	return []*conc.Future[any]{conc.Go(func() (any, error) {
+		// Terminal task snapshots share this cache and only need the published receipts.
+		defer clear(t.metaCaches)
+		if err := conc.BlockOnAll(files...); err != nil {
+			return nil, err
+		}
+		if err := t.writeGlobalStats(); err != nil {
+			t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(err.Error()))
+			return nil, err
+		}
+		return nil, nil
+	})}
+}
+
+func (t *ImportTask) writeGlobalStats() error {
+	var updates []UpdateAction
+	for channel, cache := range t.metaCaches {
+		for _, segment := range cache.GetSegmentsBy() {
+			if segment.FlushedRows() == 0 {
+				continue
+			}
+			deltas, err := importutilv2.WriteGlobalStats(t.ctx, t.cm, t.allocator, t.GetCollectionID(), channel,
+				segment.FlushedRows(), t.req.GetGlobalStatsTargets(), segment.GetBM25Stats().Field, newWriteRetryOptions()...)
+			if err != nil {
+				return err
+			}
+			id := segment.SegmentID()
+			updates = append(updates, func(task Task) {
+				task.(*ImportTask).segmentsInfo[id].GlobalStats = deltas
+			})
+		}
+	}
+	t.manager.Update(t.GetTaskID(), updates...)
+	return nil
+}
+
+func (t *ImportTask) executeFiles() []*conc.Future[any] {
 	if err := importutilv2.ValidateSnapshotTaskPartitions(t.req.GetFiles(), t.GetPartitionIDs()); err != nil {
 		t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(err.Error()))
 		return []*conc.Future[any]{conc.Go(func() (any, error) { return nil, err })}
@@ -313,6 +361,25 @@ func (t *ImportTask) importFile(reader importutilv2.Reader, cur *importid.FileID
 	return nil
 }
 
+func (t *ImportTask) collectGlobalStats(channel string, segmentID int64, stats map[int64]*storage.BM25Stats) {
+	if len(t.req.GetGlobalStatsTargets()) == 0 {
+		return
+	}
+	// V1/V2 sync already accumulates fields it writes. V3 writes only to the manifest.
+	pending := stats
+	if t.req.GetStorageVersion() != storage.StorageV3 {
+		if len(t.globalOnlyFields) == 0 {
+			return
+		}
+		pending = lo.PickByKeys(stats, t.globalOnlyFields)
+	}
+	segment, _ := t.metaCaches[channel].GetSegmentByID(segmentID)
+	segment.GetBM25Stats().Merge(pending)
+	for _, field := range t.globalOnlyFields {
+		delete(stats, field)
+	}
+}
+
 func (t *ImportTask) submitRows(data *storage.InsertData, outputs *importOutputs) error {
 	schema := typeutil.AppendSystemFields(t.GetSchema())
 	src := NewRowBatch(schema, data)
@@ -354,6 +421,7 @@ func (t *ImportTask) insertTask(segment *datapb.ImportRequestSegment, batch stor
 		}
 		bm25Stats[id] = stats
 	}
+	t.collectGlobalStats(segment.GetVchannel(), segment.GetSegmentID(), bm25Stats)
 	pack.WithBM25Stats(bm25Stats)
 	return NewSyncTask(t.allocator, t.metaCaches, segment, t.GetCollectionID(), pack, t.req.GetStorageConfig(), t.importCipher.Target)
 }

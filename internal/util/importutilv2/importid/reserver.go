@@ -131,6 +131,17 @@ func checkFileIDRanges(files []*datapb.ImportFileStats) error {
 	return nil
 }
 
+// BM25OutputFieldCount sizes the log ID budgets of both import writers.
+func BM25OutputFieldCount(schema *schemapb.CollectionSchema) int {
+	n := 0
+	for _, function := range schema.GetFunctions() {
+		if function.GetType() == schemapb.FunctionType_BM25 {
+			n += len(function.GetOutputFieldIds())
+		}
+	}
+	return n
+}
+
 // logIDRangeSize sizes the log id range of one import request.
 //
 // A row belongs to exactly one (vchannel, partition) bucket, so the number of non-empty sync
@@ -152,10 +163,8 @@ func logIDRangeSize(schema *schemapb.CollectionSchema, files []*datapb.ImportFil
 	}
 
 	fieldsNum := len(schema.GetFields()) + 2 // userFields + tsField + rowIDField
-	binlogNum := int64(fieldsNum + 2)        // binlogs + statslog + BM25Statslog
-	if binlogNum < 1 {
-		binlogNum = 1
-	}
+	// One PK stats log, plus a fragment and at most one Global diff per BM25 field.
+	binlogNum := int64(fieldsNum + 1 + max(1, 2*BM25OutputFieldCount(schema)))
 	expansionFactor := paramtable.Get().DataCoordCfg.ImportPreAllocIDExpansionFactor.GetAsInt64()
 	if expansionFactor < 1 {
 		expansionFactor = 1

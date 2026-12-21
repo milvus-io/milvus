@@ -98,6 +98,7 @@ func planFragmentSource(t *testing.T, ids []int64, notes []string, schema *schem
 // and the row count the writer reports, so the executor's branch selection and
 // its row-match guard can be pinned without touching object storage.
 type planFakeBinlogWriter struct {
+	bm25          *storage.BM25Stats
 	rows          int64
 	fieldBinlogs  map[storage.FieldID]*datapb.FieldBinlog
 	statsLog      *datapb.FieldBinlog
@@ -126,10 +127,11 @@ func (w *planFakeBinlogWriter) GetFieldLogicalSizes() *datapb.FieldLogicalSizes 
 	}
 	return w.logicalSizes
 }
-func (w *planFakeBinlogWriter) GetRowNum() int64              { return w.rows }
-func (w *planFakeBinlogWriter) GetStatsBlobSize() int64       { return w.statsBlobSize }
-func (w *planFakeBinlogWriter) FlushChunk() error             { return nil }
-func (w *planFakeBinlogWriter) GetBufferUncompressed() uint64 { return 0 }
+func (w *planFakeBinlogWriter) GetRowNum() int64                      { return w.rows }
+func (w *planFakeBinlogWriter) GetStatsBlobSize() int64               { return w.statsBlobSize }
+func (w *planFakeBinlogWriter) FlushChunk() error                     { return nil }
+func (w *planFakeBinlogWriter) GetBufferUncompressed() uint64         { return 0 }
+func (w *planFakeBinlogWriter) GetBM25Stats(int64) *storage.BM25Stats { return w.bm25 }
 func (w *planFakeBinlogWriter) Schema() *schemapb.CollectionSchema {
 	return nil
 }
@@ -147,7 +149,7 @@ func (w *planFakeBinlogWriter) GetLogs() (
 // runExecuteImportPlan runs executeImportPlan against a set of in-memory
 // fragment sources and a stub final writer, so the real merge and final
 // transform run while the read and write boundaries are controlled.
-func runExecuteImportPlan(t *testing.T, fake storage.BinlogRecordWriter, sources map[string]fragmentReaderFactory, req *datapb.ImportTaskV3Request) ([]*datapb.ImportTaskV3Result, error) {
+func runExecuteImportPlan(t *testing.T, fake storage.BinlogRecordWriter, cm storage.ChunkManager, sources map[string]fragmentReaderFactory, req *datapb.ImportTaskV3Request) ([]*datapb.ImportTaskV3Result, error) {
 	t.Helper()
 	srcMock := mockey.Mock(storage.NewImportFragmentRecordReader).To(
 		func(_ context.Context, spec storage.ImportFragmentReaderSpec, _ *schemapb.CollectionSchema, _ ...storage.RwOption) (storage.RecordReader, error) {
@@ -163,7 +165,29 @@ func runExecuteImportPlan(t *testing.T, fake storage.BinlogRecordWriter, sources
 		}).Build()
 	defer writerMock.UnPatch()
 
-	return executeImportPlan(context.Background(), nil, req, req.GetPlan(), nil, 0)
+	return executeImportPlan(context.Background(), cm, req, req.GetPlan(), nil, 0)
+}
+
+func TestImportPlanGlobalStatsReceipt(t *testing.T) {
+	initReshardPipelineParams(t)
+	schema := importPlanTestSchema()
+	sources := map[string]fragmentReaderFactory{
+		"f": planFragmentSource(t, []int64{1}, []string{"a"}, importutilv2.FragmentSchema(schema, false)),
+	}
+	req := newImportPlanRequest(schema, []*importv3pb.FragmentRef{{Path: "f", Rows: 1}}, 1, defaultImportPlanWriterSpec(schema))
+	req.Vchannel = "ch"
+	req.LogRange = &datapb.IDRange{Begin: 81, End: 82}
+	req.GlobalStatsTargets = []*datapb.GlobalStatsDiffTarget{{FieldId: 102, Format: "map"}}
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	writer := &planFakeBinlogWriter{rows: 1, manifest: "manifest", bm25: storage.NewBM25Stats()}
+	writer.bm25.Append(map[uint32]float32{3: 2})
+	result, err := runExecuteImportPlan(t, writer, cm, sources, req)
+	require.NoError(t, err)
+	require.Len(t, result[0].GetGlobalStats(), 1)
+	require.Equal(t, []int64{81}, result[0].GetGlobalStats()[0].GetFileIds())
+	data, err := cm.Read(t.Context(), storage.GlobalBM25DiffPath(cm.RootPath(), 1, "ch", 102, 81))
+	require.NoError(t, err)
+	require.Equal(t, writer.bm25.SerializeGlobalMap(), data)
 }
 
 // TestExecuteImportPlanManifestLastWrite pins the Storage V3 happy path: two
@@ -188,7 +212,7 @@ func TestExecuteImportPlanManifestLastWrite(t *testing.T) {
 		[]*importv3pb.FragmentRef{{Path: "f1", Rows: 2}, {Path: "f2", Rows: 1}},
 		3, defaultImportPlanWriterSpec(schema))
 
-	results, err := runExecuteImportPlan(t, fake, sources, req)
+	results, err := runExecuteImportPlan(t, fake, nil, sources, req)
 	require.NoError(t, err)
 	require.Len(t, results, 1)
 	require.Equal(t, int64(3), results[0].GetRows())
@@ -309,7 +333,7 @@ func TestExecuteImportPlanWholeSegment(t *testing.T) {
 		if fail {
 			writer.submitErr = errors.New("failed to submit segment")
 		}
-		_, err := runExecuteImportPlan(t, writer, sources, req)
+		_, err := runExecuteImportPlan(t, writer, nil, sources, req)
 		if fail {
 			require.ErrorIs(t, err, writer.submitErr)
 			require.Equal(t, 1, writer.aborts)
@@ -349,7 +373,7 @@ func TestExecuteImportPlanBinlogBranch(t *testing.T) {
 	req := newImportPlanRequest(schema,
 		[]*importv3pb.FragmentRef{{Path: "f1", Rows: 2}}, 2, defaultImportPlanWriterSpec(schema))
 
-	results, err := runExecuteImportPlan(t, fake, sources, req)
+	results, err := runExecuteImportPlan(t, fake, nil, sources, req)
 	require.NoError(t, err)
 	require.Len(t, results, 1)
 	require.Equal(t, int64(2), results[0].GetRows())
@@ -376,14 +400,14 @@ func TestExecuteImportPlanRejectsWriterRowMismatch(t *testing.T) {
 	req := newImportPlanRequest(schema,
 		[]*importv3pb.FragmentRef{{Path: "f1", Rows: 2}}, 2, defaultImportPlanWriterSpec(schema))
 
-	_, err := runExecuteImportPlan(t, fake, sources, req)
+	_, err := runExecuteImportPlan(t, fake, nil, sources, req)
 	require.Error(t, err)
 	require.ErrorContains(t, err, "writer/result row mismatch")
 
 	// The writer completed both rows, but its snapshot covers only one.
 	fake.rows, fake.manifest = 2, "manifest"
 	fake.logicalSizes = &datapb.FieldLogicalSizes{Version: 1, RowCount: 1}
-	results, err := runExecuteImportPlan(t, fake, sources, req)
+	results, err := runExecuteImportPlan(t, fake, nil, sources, req)
 	require.NoError(t, err)
 	require.Nil(t, results[0].GetStatistics().GetFieldLogicalSizes())
 }

@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 var _ CompactionTask = (*BumpSchemaVersionTask)(nil)
@@ -122,7 +123,16 @@ func (t *BumpSchemaVersionTask) BuildCompactionRequest() (*datapb.CompactionPlan
 	if err != nil {
 		return nil, err
 	}
+	fields, err := typeutil.BM25OutputFieldIDs(taskProto.GetSchema())
+	if err != nil {
+		return nil, err
+	}
+	var targets []*datapb.GlobalStatsDiffTarget
+	if len(fields) > 0 {
+		targets = t.meta.GlobalStatsDiffTargets(taskProto.GetCollectionID(), taskProto.GetChannel(), fields, taskProto.GetInputSegments())
+	}
 	plan := &datapb.CompactionPlan{
+		GlobalStatsTargets:        targets,
 		PlanID:                    taskProto.GetPlanID(),
 		StartTime:                 taskProto.GetStartTime(),
 		Type:                      taskProto.GetType(),
@@ -169,7 +179,7 @@ func (t *BumpSchemaVersionTask) BuildCompactionRequest() (*datapb.CompactionPlan
 		return nil, err
 	}
 
-	logIDRange, err := PreAllocateBinlogIDs(t.allocator, segments, taskProto.GetSchema())
+	logIDRange, err := PreAllocateBinlogIDs(t.allocator, segments, taskProto.GetSchema(), len(targets))
 	if err != nil {
 		return nil, err
 	}
@@ -570,6 +580,12 @@ func (t *BumpSchemaVersionTask) commitBumpV3Materialization(ctx context.Context,
 	// publication itself if the pointer moves during manifest I/O. Pinning the
 	// pre-lock read here would only spuriously abort after a benign concurrent
 	// commit (e.g. a stats publication) advanced the pointer.
+	operators := []meta.UpdateOperator{
+		meta.UpdateBumpSchemaVersionMaterializationOperator(segmentID, t.GetTaskProto().GetSchema(), resultSegment),
+	}
+	if len(result.GetGlobalStats()) > 0 || typeutil.HasBM25Function(t.GetTaskProto().GetSchema()) {
+		operators = append(operators, meta.UpdateBackfillGlobalStatsOperator(t.GetTaskProto(), result, resultSegment))
+	}
 	if err := manifestMeta.CommitSegmentManifest(ctx, meta.SegmentManifestCommit{
 		SegmentID:     segmentID,
 		StorageConfig: compaction.CreateStorageConfig(),
@@ -580,11 +596,7 @@ func (t *BumpSchemaVersionTask) commitBumpV3Materialization(ctx context.Context,
 				Stats:        packed.StatEntriesFromProto(delta.GetStats()),
 			},
 		},
-		CatalogMutation: meta.SegmentCatalogMutation{
-			Operators: []meta.UpdateOperator{
-				meta.UpdateBumpSchemaVersionMaterializationOperator(segmentID, t.GetTaskProto().GetSchema(), resultSegment),
-			},
-		},
+		CatalogMutation: meta.SegmentCatalogMutation{Operators: operators},
 	}); err != nil {
 		return nil, err
 	}

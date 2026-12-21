@@ -47,6 +47,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/datacoord/externalrefresh"
 	"github.com/milvus-io/milvus/internal/datacoord/gc"
+	"github.com/milvus-io/milvus/internal/datacoord/globalstats"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
@@ -1206,6 +1207,9 @@ func (s *Server) startServerLoop() {
 	s.startFlushLoop(s.serverLoopCtx)
 	s.serverLoopWg.Go(func() { s.activateGlobalStats(s.serverLoopCtx) })
 	s.globalScheduler.Start()
+	s.serverLoopWg.Go(func() {
+		globalstats.NewInspector(s.meta, s.compactionTaskMeta, s.allocator, s.globalScheduler).Run(s.serverLoopCtx)
+	})
 	go s.importInspector.Start()
 	go s.importChecker.Start()
 	go s.importCheckerV3.Start()

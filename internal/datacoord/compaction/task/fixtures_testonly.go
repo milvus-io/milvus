@@ -54,10 +54,11 @@ const Int64Field = "int64Field"
 // newCompactionTaskMetaOverCatalog returns an empty compactionTaskMeta over catalog without reloading from it.
 func NewCompactionTaskMetaOverCatalog(catalog metastore.GenericCatalog) *CompactionTaskMeta {
 	return &CompactionTaskMeta{
-		ctx:             context.Background(),
-		catalog:         catalog,
-		CompactionTasks: make(map[int64]map[int64]*datapb.CompactionTask),
-		taskStats:       expirable.NewLRU[UniqueID, *metricsinfo.CompactionTask](512, nil, time.Minute*15),
+		ctx:                context.Background(),
+		catalog:            catalog,
+		tasksByPlanID:      make(map[int64]*datapb.CompactionTask),
+		planIDsByTriggerID: make(map[int64]map[int64]struct{}),
+		taskStats:          expirable.NewLRU[UniqueID, *metricsinfo.CompactionTask](512, nil, time.Minute*15),
 	}
 }
 

@@ -336,7 +336,8 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 			// UpdateBinlogsOperator so it wins over the array-derived value);
 			// when nil it array-derives from the arrays just set above.
 			opStats := meta.UpdateSegmentStats(info.GetSegmentID(), info.GetStats())
-			err = t.meta.UpdateSegmentsInfo(context.TODO(), opAccept, opBinlog, opManifest, opState, opPosition, opStats)
+			err = t.meta.UpdateSegmentsInfo(context.TODO(), opAccept, opBinlog, opManifest, opState, opPosition, opStats,
+				meta.UpdateImportStatsOperator(info.GetSegmentID(), info.GetGlobalStats()))
 			if err != nil {
 				updateErr := t.ImportMeta.UpdateJob(context.TODO(), t.GetJobID(), UpdateJobState(internalpb.ImportJobState_Failed), UpdateJobReason(err.Error()))
 				if updateErr != nil {
