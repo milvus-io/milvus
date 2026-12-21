@@ -18,8 +18,7 @@ matching, and allow two things that are not possible today:
 2. Predefined virtual columns as output items: `$score`, `$distance`,
    `$seg_id`, `$seg_offset`, and in hybrid search `$score(x)`,
    `$distance(x)`, `$rank(x)`. Element-level requests also have
-   `$element_offset` and `$element_offsets`, the offset of the matched
-   element inside its array (see "Element-level requests: element offsets").
+   `$element_offset`, the offset of the matched element inside its array (see "Element-level requests: element offsets").
 
 Each virtual column in `output_fields` is a projection item. The proxy assigns
 it a request-local ID and records it in the query plan; segcore or the proxy
@@ -109,9 +108,8 @@ In scope:
 - Alias table and the name-resolution scopes.
 - Four virtual columns, in Query and Search, and three per-sub-request
   columns in hybrid search: `$score(x)`, `$distance(x)`, `$rank(x)`.
-- Two virtual columns for element-level requests, `$element_offset` (Search)
-  and `$element_offsets` (Query), which replace the `offset` key that
-  results carry unconditionally today.
+- A virtual column for element-level requests, `$element_offset`, which
+  replaces the `offset` key that results carry unconditionally today.
 - A projection list in the query plan, request-local IDs for virtual
   columns, and their output from segcore to the client.
 - `having` on Query with aggregation or GROUP BY: grammar entry rule, name
@@ -359,8 +357,8 @@ Rules:
   In a collection without a struct array field no `offset` key is returned
   and the alias `offset` is accepted. The `offset` key is unconditional: a
   request cannot control it. "Element-level requests: element offsets"
-  defines the same value as the virtual columns `$element_offset` /
-  `$element_offsets`; a request that names one gets no `offset` key. The
+  defines the same value as the virtual column `$element_offset`; a request
+  that names it gets no `offset` key. The
   restriction on the alias `offset` is not relaxed by that, because it
   depends on the collection only.
 - Aliases are case-sensitive, like schema field names.
@@ -673,13 +671,11 @@ and scopes"). This has three problems:
   matched element, each with one `offset` (pymilvus `3d6d312e`,
   `client/grpc_handler.py:2447`).
 
-The element offset therefore becomes a virtual column, named in
-`output_fields` and aliasable like the others:
-
-| Name | Type | Used in | Meaning |
-|---|---|---|---|
-| `$element_offset` | Int64 | Element-level Search | Offset of the matched element inside its array, starting at 0 |
-| `$element_offsets` | Array of Int64 | Element-level Query | Offsets of all elements of the row that satisfy the condition |
+The element offset therefore becomes a virtual column, `$element_offset`,
+named in `output_fields` and aliasable like the others. Its type is Int64 and
+its value is the offset of the matched element inside its array, starting at
+0. Search and Query use the same name and return the same shape: one result
+per matched element.
 
 ```python
 # Element-level Search: one hit per element
@@ -687,31 +683,37 @@ client.search("docs", data=[q], anns_field="chunks[embedding]", limit=3,
               output_fields=["title", "$element_offset AS chunk_no"])
 # -> hit = {"id": 37, "distance": 0.0, "entity": {"title": "t0037", "chunk_no": 2}}
 
-# Element-level Query: one result per row, with all matched offsets
+# Element-level Query: one result per matched element of a row
 client.query("docs", filter='element_filter(chunks, $[page] > 10)',
-             output_fields=["title", "$element_offsets"])
-# -> [{"id": 37, "title": "t0037", "$element_offsets": [2, 5]}, ...]
+             output_fields=["title", "$element_offset"])
+# -> [{"id": 37, "title": "t0037", "$element_offset": 2},
+#     {"id": 37, "title": "t0037", "$element_offset": 5}, ...]
 ```
 
-Two notes on the names. The column is not called `$offset`: `offset` is
-already the paging parameter and `$seg_offset` is the row's position in its
-segment. Search and Query use two names because the types differ, one
-integer against an array. With one type per name, typed clients (the Go and
-Java columns) do not have to derive the type from the kind of request. Using
-a name in the other kind of request is an error.
+An element-level Query returns one result per element for two reasons.
+First, its paging parameters `limit` and `offset` already count matched
+elements, not rows (`reduceRetrieveResults`, `task_query.go`); with one
+result per element, `limit=10` returns 10 results. Second, pymilvus already
+expands a row into one row per matched element on the client; with the column
+named, the proxy does the expansion instead, so REST and every SDK get the
+same result.
+
+The column is not called `$offset`: `offset` is already the paging parameter
+and `$seg_offset` is the row's position in its segment.
 
 #### Availability
 
 By the rule of "Built-in similarity value" (a virtual column that has no
 value for the request is an error, never 0 or NULL), a request that is not
-element-level fails when it names one of these columns:
+element-level fails when it names this column:
 
 | Request | Result |
 |---|---|
 | Element-level Search | `$element_offset` available |
 | Hybrid search where every sub-request is an element-level search on the same struct field | `$element_offset` available. Such a request fuses by (primary key, element offset) (`search_pipeline.go:371`), so each hit is one element |
 | Any other hybrid search | error. The results of element-level sub-requests are collapsed to one row per primary key before the fusion (`collapseElementLevelResult`, `search_pipeline.go:470`), so the final result is row-level and has no element offset |
-| Element-level Query | `$element_offsets` available |
+| Element-level Query | `$element_offset` available |
+| Iterator over an element-level Query | error. An iterator resumes from the `element_indices` of the last row of the previous page, which a response with the column no longer carries |
 | Any other Search or Query, including aggregation | error |
 
 All of these errors are raised by the proxy before execution, so they depend
@@ -735,22 +737,28 @@ element-level search on the same struct field.
 
 #### Relation to the `offset` key
 
-When a request names one of the two columns, the offsets are returned only
-as a column in `fields_data`, and the `element_indices` field of the
-response is left empty. Clients write the `offset` key from
-`element_indices` and write nothing when it is empty, so:
+When a request names `$element_offset`, the offsets are returned only as a
+column in `fields_data`, and the `element_indices` field of the response is
+left empty. Clients write the `offset` key from `element_indices` and write
+nothing when it is empty, so:
 
 - The result has no `offset` key, and a user column named `offset` is no
   longer overwritten.
-- pymilvus Query no longer expands rows per element. One row of data is one
-  result, with its offsets in the `$element_offsets` column.
-- `limit` of an element-level Query keeps its meaning: it counts matched
-  elements, not rows. With `limit=7` the offsets of the returned rows add up
-  to 7, and the last row may carry only a part of its matched offsets.
-- REST and pymilvus need no code change. REST returns early when
-  `element_indices` is empty (`utils.go:4756`).
+- The proxy expands an element-level Query in the last result step: a row
+  with n matched elements has every column repeated n times, and the
+  `$element_offset` column holds the n offsets. The list of offsets of a row
+  in the reduced result is already cut by `limit` and `offset`, so the number
+  of rows after the expansion is `limit`.
+- The expansion makes the response larger: the other columns of a row that
+  matches several elements are returned once per element. The expansion
+  checks the size against `quotaAndLimits.limits.maxOutputSize` and fails
+  the request beyond it, as the reduce does.
+- pymilvus receives an empty `element_indices` and does not expand a second
+  time; REST returns early when `element_indices` is empty
+  (`utils.go:4756`). Neither needs a code change, and both return the same
+  rows.
 
-A request that names neither column gets a byte-identical response, with the
+A request that does not name the column gets a byte-identical response, with the
 `offset` key as today.
 
 #### Implementation
@@ -772,12 +780,13 @@ All changes are in the proxy; segcore and the protocol are unchanged. Besides
 the availability check above, one step is added at the end of the proxy's
 result handling: convert
 the final `element_indices` into a column, put it into `fields_data` under
-the projection item's ID and output name, and clear `element_indices`. The
-column is Int64 in Search and an array with Int64 elements in Query. Because
-this is the last step, requests with a requery, `order_by` or group-by need
-nothing extra: the column arrives the way `element_indices` arrives. The conversion checks
-that the number of offsets equals the number of result rows and fails the
-request otherwise.
+the projection item's ID and output name, and clear `element_indices`. In
+Search there is one offset per hit. In Query there is one list per row, and
+the step repeats each row once per offset of its list. Because this is the
+last step, requests with a requery, `order_by` or group-by need nothing
+extra: the column arrives the way `element_indices` arrives. The conversion
+checks that the number of offsets (Search) or of lists (Query) equals the
+number of result rows and fails the request otherwise.
 
 ## HAVING
 
@@ -1369,10 +1378,10 @@ it, but no writer was found in this repository. This design does not use it.
    scope with hidden aggregates; proxy expression evaluator; `having`
    operator in the aggregation pipelines; no limit below the proxy when
    `having` is present. SDK and REST parameter.
-9. Element offsets: the `$element_offset` and `$element_offsets` tokens;
-   the proxy rejects them before execution in a request that is not
-   element-level, converts `element_indices` into a column in the last
-   result step and clears the field. Proxy only: no segcore, protocol, SDK
+9. Element offsets: the `$element_offset` token; the proxy rejects it before
+   execution in a request that is not element-level, converts
+   `element_indices` into a column in the last result step and clears the
+   field, and expands the rows of an element-level Query per element. Proxy only: no segcore, protocol, SDK
    or REST change for the element offsets. The
    same step adds one rule to the REST gateway: no `distance` key when a
    Search request names `$score` or `$distance`.
@@ -1452,15 +1461,18 @@ were run on #56698 as unit tests and end-to-end cases.
 - **Element offsets.** Search: `$element_offset` equals the `offset` key of
   the same request without it; with an alias; `nq > 1`; with requery,
   group-by and iterator; growing and sealed segments; empty result. Query:
-  `$element_offsets` equals the list REST returns without it; pymilvus
-  returns one row per matched row, not expanded per element. With the column
+  one row per matched element; the set of (primary key, `$element_offset`)
+  equals the expanded lists REST returns without the column and the rows
+  pymilvus expands without it; `limit` equals the number of returned rows;
+  paging with `offset`; every kind of field (scalar, vector, struct
+  sub-field, dynamic, nullable) has the same value in the repeated rows;
+  empty result; an expansion beyond `maxOutputSize` is an error. With the column
   named, no `offset` key in the result, and a stored field named `offset`
   returned together with `$element_offset`, both correct; a request that
   names neither is byte-identical. Hybrid: available for same-struct
   element-level sub-requests, error for any other combination. Errors:
   Search and Query that are not element-level, including with an empty
-  result; aggregation; `$element_offset` in Query and `$element_offsets` in
-  Search; a collection without a struct array field. REST `distance` key:
+  result; aggregation; a Query iterator; a collection without a struct array field. REST `distance` key:
   absent when the request names `$score`, `$distance`, `$score(x)` or
   `$distance(x)`, with and without an alias, and a dynamic key and a stored
   field named `distance` are returned with their values; present as today
