@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
+	"github.com/milvus-io/milvus/internal/datanode/testutil"
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache"
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache/pkoracle"
 	"github.com/milvus-io/milvus/internal/mocks/flushcommon/mock_util"
@@ -161,7 +162,7 @@ func (s *MixCompactionTaskStorageV1Suite) prepareMissingBM25OutputSegments(isSor
 	s.task.plan.SegmentBinlogs = make([]*datapb.CompactionSegmentBinlogs, 0, len(segments))
 	for _, segID := range segments {
 		s.initSegBufferWithBM25(segID)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 		removeFieldBinlogForTest(kvs, fBinlogs, 102)
 
@@ -225,7 +226,7 @@ func TestMixCompactionPrefillsMissingBM25InputBeforeOutput(t *testing.T) {
 	s.task.plan.SegmentBinlogs = make([]*datapb.CompactionSegmentBinlogs, 0, len(segments))
 	for _, segID := range segments {
 		s.initSegBufferWithBM25(segID)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 		removeFieldBinlogForTest(kvs, fBinlogs, 101)
 		removeFieldBinlogForTest(kvs, fBinlogs, 102)
@@ -258,7 +259,7 @@ func TestMixCompactionMaterializesMissingFieldWithDeleteFilter(t *testing.T) {
 	segmentID := int64(4)
 	alloc := allocator.NewLocalAllocator(888888, math.MaxInt64)
 	s.initMultiRowsSegBuffer(segmentID, 2, 1)
-	kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+	kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 	s.Require().NoError(err)
 	removeFieldBinlogForTest(kvs, fBinlogs, StringField)
 
@@ -344,7 +345,7 @@ func TestMixCompactionPropagatesRecordBuilderAppendError(t *testing.T) {
 			alloc := allocator.NewLocalAllocator(888888, math.MaxInt64)
 			sourceSchema := proto.Clone(s.meta.GetSchema()).(*schemapb.CollectionSchema)
 			typeutil.GetField(sourceSchema, textFieldForAppendErrorTest).DataType = schemapb.DataType_Int64
-			segWriter, err := NewSegmentWriter(sourceSchema, 65535, compactionBatchSize, segmentID, PartitionID, CollectionID, []int64{})
+			segWriter, err := testutil.NewSegmentWriter(sourceSchema, 65535, compactionBatchSize, segmentID, PartitionID, CollectionID, []int64{})
 			s.Require().NoError(err)
 			for i := int64(0); i < 2; i++ {
 				row := getRow(segmentID+i, 0)
@@ -356,10 +357,9 @@ func TestMixCompactionPropagatesRecordBuilderAppendError(t *testing.T) {
 				})
 				s.Require().NoError(err)
 			}
-			segWriter.FlushAndIsFull()
 			s.segWriter = segWriter
 
-			kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+			kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 			s.Require().NoError(err)
 
 			deleteTs := tsoutil.ComposeTSByTime(getMilvusBirthday().Add(10 * time.Second))
@@ -425,7 +425,7 @@ func TestMixCompactionMergeSortPrefillsMissingBM25InputBeforeOutput(t *testing.T
 	s.task.plan.SegmentBinlogs = make([]*datapb.CompactionSegmentBinlogs, 0, len(segments))
 	for _, segID := range segments {
 		s.initSegBufferWithBM25(segID)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 		removeFieldBinlogForTest(kvs, fBinlogs, 101)
 		removeFieldBinlogForTest(kvs, fBinlogs, 102)
@@ -454,7 +454,7 @@ type MixCompactionTaskStorageV1Suite struct {
 	mockBinlogIO *mock_util.MockBinlogIO
 
 	meta      *etcdpb.CollectionMeta
-	segWriter *SegmentWriter
+	segWriter *testutil.SegmentWriter
 
 	task *mixCompactionTask
 }
@@ -560,7 +560,7 @@ func (s *MixCompactionTaskStorageV1Suite) prepareCompactDupPKSegments() {
 	s.task.plan.SegmentBinlogs = make([]*datapb.CompactionSegmentBinlogs, 0)
 	for _, segID := range segments {
 		s.initSegBuffer(1, segID)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 		s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.MatchedBy(func(keys []string) bool {
 			left, right := lo.Difference(keys, lo.Keys(kvs))
@@ -602,7 +602,7 @@ func (s *MixCompactionTaskStorageV1Suite) prepareCompactTwoToOneSegments() {
 	s.task.plan.SegmentBinlogs = make([]*datapb.CompactionSegmentBinlogs, 0)
 	for _, segID := range segments {
 		s.initSegBuffer(1, segID)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 		s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.MatchedBy(func(keys []string) bool {
 			left, right := lo.Difference(keys, lo.Keys(kvs))
@@ -655,7 +655,7 @@ func (s *MixCompactionTaskStorageV1Suite) prepareCompactTwoToOneWithBM25Segments
 	s.task.plan.SegmentBinlogs = make([]*datapb.CompactionSegmentBinlogs, 0)
 	for _, segID := range segments {
 		s.initSegBufferWithBM25(segID)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 		s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.MatchedBy(func(keys []string) bool {
 			left, right := lo.Difference(keys, lo.Keys(kvs))
@@ -709,7 +709,7 @@ func (s *MixCompactionTaskStorageV1Suite) prepareCompactSortedSegment() {
 	deleteTs := tsoutil.ComposeTSByTime(getMilvusBirthday().Add(10 * time.Second))
 	for _, segID := range segments {
 		s.initMultiRowsSegBuffer(segID, 100, 3)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 		s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.MatchedBy(func(keys []string) bool {
 			left, right := lo.Difference(keys, lo.Keys(kvs))
@@ -776,7 +776,7 @@ func (s *MixCompactionTaskStorageV1Suite) prepareCompactSortedSegmentLackBinlog(
 
 	for _, segID := range segments {
 		s.initMultiRowsSegBuffer(segID, 100, 3)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 
 		for fid, binlog := range fBinlogs {
@@ -847,7 +847,7 @@ func (s *MixCompactionTaskStorageV1Suite) prepareSplitMergeEntityExpired() {
 	s.task.plan.CollectionTtl = int64(collTTL)
 	alloc := allocator.NewLocalAllocator(888888, math.MaxInt64)
 
-	kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+	kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 	s.Require().NoError(err)
 	s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.MatchedBy(func(paths []string) bool {
 		left, right := lo.Difference(paths, lo.Keys(kvs))
@@ -909,7 +909,7 @@ func (s *MixCompactionTaskStorageV1Suite) TestMergeNoExpirationLackBinlog() {
 	}
 	assert.NotEmpty(s.T(), addedFieldSet)
 
-	kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+	kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 	for fid, binlog := range fBinlogs {
 		if addedFieldSet.Contain(fid) {
 			for _, k := range binlog.GetBinlogs() {
@@ -924,7 +924,7 @@ func (s *MixCompactionTaskStorageV1Suite) TestMergeNoExpirationLackBinlog() {
 		s.Run(test.description, func() {
 			if len(test.deletions) > 0 {
 				blob, err := getInt64DeltaBlobs(
-					s.segWriter.segmentID,
+					s.segWriter.SegmentID,
 					lo.Keys(test.deletions),
 					lo.Values(test.deletions),
 				)
@@ -987,14 +987,14 @@ func (s *MixCompactionTaskStorageV1Suite) TestMergeNoExpiration() {
 	}
 
 	alloc := allocator.NewLocalAllocator(888888, math.MaxInt64)
-	kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+	kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 	s.Require().NoError(err)
 
 	for _, test := range tests {
 		s.Run(test.description, func() {
 			if len(test.deletions) > 0 {
 				blob, err := getInt64DeltaBlobs(
-					s.segWriter.segmentID,
+					s.segWriter.SegmentID,
 					lo.Keys(test.deletions),
 					lo.Values(test.deletions),
 				)
@@ -1274,7 +1274,7 @@ func getRow(magic int64, ts int64) map[int64]interface{} {
 }
 
 func (s *MixCompactionTaskStorageV1Suite) initMultiRowsSegBuffer(magic, numRows, step int64) {
-	segWriter, err := NewSegmentWriter(s.meta.GetSchema(), 65535, compactionBatchSize, magic, PartitionID, CollectionID, []int64{})
+	segWriter, err := testutil.NewSegmentWriter(s.meta.GetSchema(), 65535, compactionBatchSize, magic, PartitionID, CollectionID, []int64{})
 	s.Require().NoError(err)
 
 	for i := int64(0); i < numRows; i++ {
@@ -1287,12 +1287,11 @@ func (s *MixCompactionTaskStorageV1Suite) initMultiRowsSegBuffer(magic, numRows,
 		s.Require().NoError(err)
 	}
 
-	segWriter.FlushAndIsFull()
 	s.segWriter = segWriter
 }
 
 func (s *MixCompactionTaskStorageV1Suite) initSegBufferWithBM25(magic int64) {
-	segWriter, err := NewSegmentWriter(s.meta.GetSchema(), 100, compactionBatchSize, magic, PartitionID, CollectionID, []int64{102})
+	segWriter, err := testutil.NewSegmentWriter(s.meta.GetSchema(), 100, compactionBatchSize, magic, PartitionID, CollectionID, []int64{102})
 	s.Require().NoError(err)
 
 	v := storage.Value{
@@ -1302,12 +1301,11 @@ func (s *MixCompactionTaskStorageV1Suite) initSegBufferWithBM25(magic int64) {
 	}
 	err = segWriter.Write(&v)
 	s.Require().NoError(err)
-	segWriter.FlushAndIsFull()
 	s.segWriter = segWriter
 }
 
 func (s *MixCompactionTaskStorageV1Suite) initSegBuffer(size int, seed int64) {
-	segWriter, err := NewSegmentWriter(s.meta.GetSchema(), 100, compactionBatchSize, seed, PartitionID, CollectionID, []int64{})
+	segWriter, err := testutil.NewSegmentWriter(s.meta.GetSchema(), 100, compactionBatchSize, seed, PartitionID, CollectionID, []int64{})
 	s.Require().NoError(err)
 
 	for i := 0; i < size; i++ {
@@ -1319,7 +1317,6 @@ func (s *MixCompactionTaskStorageV1Suite) initSegBuffer(size int, seed int64) {
 		err = segWriter.Write(&v)
 		s.Require().NoError(err)
 	}
-	segWriter.FlushAndIsFull()
 	s.segWriter = segWriter
 }
 

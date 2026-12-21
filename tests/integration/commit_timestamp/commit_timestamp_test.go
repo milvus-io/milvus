@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 	"github.com/milvus-io/milvus/tests/integration"
@@ -58,6 +59,12 @@ func TestCommitTimestampSuite(t *testing.T) {
 
 type CommitTimestampSuite struct {
 	integration.MiniClusterSuite
+}
+
+func (s *CommitTimestampSuite) SetupSuite() {
+	// setCommitTimestamp stamps the final sort outputs to simulate imported segments.
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.SegmentPKReadyPolicy.Key, "sorted")
+	s.MiniClusterSuite.SetupSuite()
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────

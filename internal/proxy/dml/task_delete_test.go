@@ -589,6 +589,75 @@ func (s *DeleteRunnerSuite) TestInitFailure() {
 		s.ErrorContains(err, "cannot be used in delete expressions")
 	})
 
+	s.Run("delete with bloom_match under contradiction still rejected", func() {
+		builder, err := sbbf.NewBuilder(3, 0.001)
+		s.Require().NoError(err)
+		builder.AddInt64(1)
+		builder.AddInt64(2)
+		builder.AddInt64(3)
+		blob := builder.Marshal()
+
+		for _, exprStr := range []string{
+			"(pk > 10 && pk < 5) && membership_match(pk, {bf}, type=bloom)",
+			"(1 == 2) && membership_match(pk, {bf}, type=bloom)",
+			"(1 == 1) || membership_match(pk, {bf})",
+			"not ((1 == 2) && membership_match(pk, {bf}))",
+		} {
+			dr := DeleteRunner{
+				req: &milvuspb.DeleteRequest{
+					CollectionName: s.collectionName,
+					Expr:           exprStr,
+					ExprTemplateValues: map[string]*schemapb.TemplateValue{
+						"bf": {Val: &schemapb.TemplateValue_BytesVal{BytesVal: blob}},
+					},
+				},
+			}
+			s.mockCache.EXPECT().GetDatabaseInfo(mock.Anything, mock.Anything).Return(&databaseInfo{DBID: 0}, nil).Once()
+			s.mockCache.EXPECT().GetCollectionID(mock.Anything, mock.Anything, mock.Anything).Return(s.collectionID, nil).Once()
+			s.mockCache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&collectionInfo{Schema: s.schema}, nil).Once()
+
+			dr.metaCache = s.mockCache
+			err = dr.Init(context.Background())
+			s.Error(err, exprStr)
+			s.ErrorContains(err, "approximate bloom filter blob", exprStr)
+			s.ErrorContains(err, "cannot be used in delete expressions", exprStr)
+		}
+	})
+
+	s.Run("delete with negated partition-key contradiction folds to always true and is rejected", func() {
+		pkSchema := mustNewSchemaInfo(&schemapb.CollectionSchema{
+			Name: s.collectionName,
+			Fields: []*schemapb.FieldSchema{
+				{
+					FieldID:      common.StartOfUserFieldID,
+					Name:         "pk",
+					IsPrimaryKey: true,
+					DataType:     schemapb.DataType_Int64,
+				},
+				{
+					FieldID:        common.StartOfUserFieldID + 1,
+					Name:           "key_field",
+					IsPartitionKey: true,
+					DataType:       schemapb.DataType_Int64,
+				},
+			},
+		})
+		dr := DeleteRunner{
+			req: &milvuspb.DeleteRequest{
+				CollectionName: s.collectionName,
+				Expr:           "not (key_field == 10 && false)",
+			},
+		}
+		s.mockCache.EXPECT().GetDatabaseInfo(mock.Anything, mock.Anything).Return(&databaseInfo{DBID: 0}, nil).Once()
+		s.mockCache.EXPECT().GetCollectionID(mock.Anything, mock.Anything, mock.Anything).Return(s.collectionID, nil).Once()
+		s.mockCache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&collectionInfo{Schema: pkSchema}, nil).Once()
+
+		dr.metaCache = s.mockCache
+		err := dr.Init(context.Background())
+		s.Error(err)
+		s.ErrorContains(err, "delete plan can't be empty or always true")
+	})
+
 	s.Run("partition key mode but delete with partition name", func() {
 		dr := DeleteRunner{req: &milvuspb.DeleteRequest{
 			CollectionName: s.collectionName,

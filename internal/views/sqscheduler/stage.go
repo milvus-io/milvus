@@ -52,7 +52,7 @@ func (h *SQHandle) submit(requests []*stageRequest) error {
 	if deadline, ok := h.ctx.Deadline(); ok && !now.Before(deadline) {
 		return context.DeadlineExceeded
 	}
-	expires := queueDeadline(h.ctx, now)
+	expires := queueDeadline(h.admissionDeadline, now)
 	// A mixed handle can start on a CPU slot even when the GPU is full.
 	var admission *admissionQueue
 	for _, r := range requests {

@@ -167,14 +167,14 @@ type PChannelConfig struct {
 }
 
 // New creates the primary key index of a pchannel and registers it, so that
-// Get finds it until it closes. It does not start the handover driver.
+// Close closes it with the node. It does not start the handover driver.
 //
 // The owner, the WAL recovery, creates the indexes of the existing
 // collections with CreateCollection, recovers them, and then calls Start.
 // It closes the PChannelIndexManager when the WAL closes.
 //
-// After Close, New returns a closed PChannelIndexManager that Get does not
-// find: CreateCollection on it fails.
+// After Close, New returns a closed PChannelIndexManager: CreateCollection on
+// it fails.
 func (m *Manager) New(cfg PChannelConfig) *PChannelIndexManager {
 	c := newPChannelIndexManager(m, cfg)
 	if !m.lifetime.Add(typeutil.LifetimeStateWorking) {
@@ -186,14 +186,6 @@ func (m *Manager) New(cfg PChannelConfig) *PChannelIndexManager {
 	m.channels[cfg.PChannel.Name] = c
 	m.mu.Unlock()
 	return c
-}
-
-// Get returns the primary key index of a pchannel, nil when none is open.
-// The WAL interceptor borrows it from here; it does not own it.
-func (m *Manager) Get(pchannel string) *PChannelIndexManager {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.channels[pchannel]
 }
 
 // forget removes a closed PChannelIndexManager from the Manager.

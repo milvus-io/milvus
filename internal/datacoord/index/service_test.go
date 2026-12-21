@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -185,5 +186,52 @@ func Test_checkFMIndexEngineVersion(t *testing.T) {
 
 	t.Run("non-fmindex always accepted regardless of version", func(t *testing.T) {
 		assert.NoError(t, CheckFMIndexEngineVersion(invertedParams, 0))
+	})
+}
+
+func TestCheckArrayIndexSupport(t *testing.T) {
+	elementNullableStructField := &schemapb.FieldSchema{
+		FieldID:         102,
+		Name:            "items[scores]",
+		DataType:        schemapb.DataType_Array,
+		ElementType:     schemapb.DataType_Int64,
+		ElementNullable: true,
+	}
+	nonElementNullableStructField := &schemapb.FieldSchema{
+		FieldID:         103,
+		Name:            "items[tags]",
+		DataType:        schemapb.DataType_Array,
+		ElementType:     schemapb.DataType_VarChar,
+		ElementNullable: false,
+	}
+
+	t.Run("top-level element-nullable array rejected even at current version", func(t *testing.T) {
+		field := &schemapb.FieldSchema{
+			Name: "scores", DataType: schemapb.DataType_Array,
+			ElementType: schemapb.DataType_Int64, ElementNullable: true,
+		}
+		err := CheckArrayIndexSupport(field, common.MinScalarIndexVersionForElementNullable)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+	})
+
+	t.Run("element-nullable array below min version rejected", func(t *testing.T) {
+		err := CheckArrayIndexSupport(
+			elementNullableStructField, common.MinScalarIndexVersionForElementNullable-1)
+		assert.Error(t, err)
+		assert.ErrorIs(t, err, merr.ErrServiceNotReady)
+		assert.Contains(t, err.Error(), "requires scalar index engine version")
+		assert.True(t, merr.Status(err).GetRetriable())
+	})
+
+	t.Run("element-nullable array at or above min version accepted", func(t *testing.T) {
+		assert.NoError(t, CheckArrayIndexSupport(
+			elementNullableStructField, common.MinScalarIndexVersionForElementNullable))
+		assert.NoError(t, CheckArrayIndexSupport(
+			elementNullableStructField, common.MinScalarIndexVersionForElementNullable+1))
+	})
+
+	t.Run("non element-nullable field always accepted regardless of version", func(t *testing.T) {
+		assert.NoError(t, CheckArrayIndexSupport(nonElementNullableStructField, 0))
+		assert.NoError(t, CheckArrayIndexSupport(nil, 0))
 	})
 }

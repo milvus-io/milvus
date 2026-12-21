@@ -246,10 +246,29 @@ func inventory(manifestPath string, manifest *C.LoonManifest) (*ManifestFiles, e
 		if lob.path == nil || C.GoString(lob.path) == "" {
 			return nil, merr.WrapErrDataIntegrityMsg("manifest has empty LOB path")
 		}
+		var props map[string]string
+		if numProps := int(lob.num_properties); numProps > 0 && lob.property_keys != nil && lob.property_values != nil {
+			cKeys := unsafe.Slice(lob.property_keys, numProps)
+			cVals := unsafe.Slice(lob.property_values, numProps)
+			props = make(map[string]string, numProps)
+			for j := range cKeys {
+				if cKeys[j] == nil || cVals[j] == nil {
+					continue
+				}
+				props[C.GoString(cKeys[j])] = C.GoString(cVals[j])
+			}
+			if len(props) == 0 {
+				props = nil
+			}
+		}
 		files.LobFiles = append(files.LobFiles, LobFileInfo{
-			Path:    C.GoString(lob.path),
-			FieldID: int64(lob.field_id), TotalRows: int64(lob.total_rows),
-			ValidRows: int64(lob.valid_rows), FileSizeBytes: int64(lob.file_size_bytes),
+			Path:          C.GoString(lob.path),
+			FieldID:       int64(lob.field_id),
+			TotalRows:     int64(lob.total_rows),
+			ValidRows:     int64(lob.valid_rows),
+			FileSizeBytes: int64(lob.file_size_bytes),
+			TotalBytes:    int64(lob.total_bytes),
+			Properties:    props,
 		})
 	}
 	files.Indexes, err = storageffi.ManifestIndexInfos(unsafe.Pointer(manifest), manifestPath)

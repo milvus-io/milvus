@@ -58,6 +58,8 @@ struct RetainedVortexSource {
     FieldId group_key;
     uint64_t file_bytes;
     bool mmap;
+    size_t field_count{};
+    size_t file_count{};
 };
 
 struct TextIndexBuildInfo {
@@ -85,6 +87,11 @@ struct PreparedTextIndexLoad {
 // Both projections come from the same immutable manifest revision. A populated
 // groups pointer with null struct_bindings denotes a legacy manifest.
 struct ManifestFieldMetadata {
+    ManifestFieldMetadata() = default;
+    ManifestFieldMetadata(
+        std::shared_ptr<milvus_storage::api::ColumnGroups> groups,
+        std::shared_ptr<const ExternalStructBindings> struct_bindings);
+
     std::shared_ptr<milvus_storage::api::ColumnGroups> groups;
     std::shared_ptr<const ExternalStructBindings> struct_bindings;
 };
@@ -99,7 +106,14 @@ struct LoadDiffInputState {
     std::unordered_set<FieldId> interim_raw_fields;
     std::unordered_set<FieldId> interim_index_fields;
     std::unordered_set<FieldId> stored_fields;
-    std::unordered_map<FieldId, bool> proxy_mmap;
+    struct RawProjection {
+        FieldId group_key;
+        bool mmap;
+        // Only external projections participate in whole-group matching.
+        size_t field_count{};
+        std::string warmup{};
+    };
+    std::unordered_map<FieldId, RawProjection> raw_proxies;
     std::unordered_map<FieldId, RetainedVortexSource> vortex_sources;
     struct StructCounts {
         int64_t rows;
@@ -125,6 +139,8 @@ using BinlogLoadPolicies = std::map<std::vector<FieldId>, FieldLoadPolicy>;
 struct ColumnGroupLoadPolicy {
     FieldLoadPolicy fields;
     bool lazy_materialization{false};
+    // Source in the generation checked by ExecuteLoadPlan, not a retained pin.
+    std::optional<RetainedVortexSource> reuse_vortex{};
 };
 struct ColumnGroupLoadAction {
     int group_id;
@@ -184,10 +200,18 @@ struct LoadDiff {
     // Used by the metadata estimator with the same per-field overrides.
     std::pair<bool, bool> field_mmap_defaults{};
 
-    // Physical formats and loaded fields used by struct-offset updates.
+    // Reuse the target layout resolved while comparing the two generations.
     std::vector<VortexColumnGroupLocalFormat> column_group_formats;
     std::unordered_set<FieldId> loaded_column_fields;
     StructOffsetBuilds struct_offsets_to_build;
+
+    [[nodiscard]] bool
+    HasColumnGroupActions() const {
+        return !column_groups_to_load.empty() ||
+               !column_groups_to_replace.empty() ||
+               !column_groups_to_lazyload.empty() ||
+               !column_groups_to_lazyreplace.empty();
+    }
 
     template <typename Fn>
     void
@@ -258,7 +282,7 @@ struct LoadDiff {
     // and use LoadColumnGroups(manifest_path) directly in ApplyLoadDiff
     bool load_external_manifest = false;
 
-    // Whether manifest path has changed (only when both use manifest mode)
+    // Whether the manifest revision or its external storage binding changed.
     bool manifest_updated = false;
 
     // New manifest path (valid when manifest_updated is true)
@@ -268,10 +292,7 @@ struct LoadDiff {
     HasChanges() const {
         return !struct_offsets_to_build.empty() || !indexes_to_load.empty() ||
                !indexes_to_replace.empty() || !binlogs_to_load.empty() ||
-               !binlogs_to_replace.empty() || !column_groups_to_load.empty() ||
-               !column_groups_to_replace.empty() ||
-               !column_groups_to_lazyload.empty() ||
-               !column_groups_to_lazyreplace.empty() ||
+               !binlogs_to_replace.empty() || HasColumnGroupActions() ||
                !interim_indexes_to_build.empty() ||
                !interim_indexes_to_retire.empty() ||
                !schema_fields_to_drop.empty() ||
@@ -757,10 +778,31 @@ class SegmentLoadInfo {
         return CollectRowColumnFields();
     }
 
+    // Unlike the load descriptors, index identities survive manifest compaction.
+    bool
+    HasPersistedIndex(FieldId field_id) const {
+        return field_index_id_cache_.contains(field_id);
+    }
+
+    [[nodiscard]] bool
+    IsInterimIndexCandidate(FieldId field_id,
+                            const SealedFieldLayoutPtr& fields,
+                            const LoadDiff& diff) const;
+
     // Whether an index of the field provides its raw data.
     [[nodiscard]] bool
     FieldIndexHasRawData(FieldId field_id) const {
         return field_index_has_raw_data_.count(field_id) > 0;
+    }
+
+    [[nodiscard]] bool
+    ShouldEagerLoadManifestField(FieldId field_id,
+                                 const SealedFieldLayoutPtr& fields,
+                                 bool prefer_field_data) const {
+        return field_id.get() < START_USER_FIELDID ||
+               (fields->ShouldLoadField(field_id) &&
+                (prefer_field_data ||
+                 !IndexSkipsRawFieldData(field_id, fields)));
     }
 
     [[nodiscard]] bool
@@ -1157,7 +1199,7 @@ class SegmentLoadInfo {
      * - field_data_to_drop: Fields present in this but not in new_info
      *
      * Manifest mode (when current has manifest):
-     * - manifest_updated: true if manifest path changed
+     * - manifest_updated: true if the manifest revision or external binding changed
      * - new_manifest_path: The new manifest path to load from
      * - Caller should reload all fields via the new manifest at runtime
      *   (since manifest content can only be obtained through runtime APIs)

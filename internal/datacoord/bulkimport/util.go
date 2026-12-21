@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/importid"
@@ -78,7 +79,7 @@ func newTaskRecorder(header, createdTime string) *timerecord.TimeRecorder {
 }
 
 func NewPreImportTasks(fileGroups [][]*internalpb.ImportFile,
-	job ImportJob, alloc allocator.Allocator, importMeta ImportMeta,
+	job ImportJob, alloc allocator.Allocator, importMeta ImportMeta, segmentTargetBytes int64,
 ) ([]ImportTask, error) {
 	fileGroups = splitImportFileGroupsByPartition(fileGroups, func(file *internalpb.ImportFile) int64 {
 		return file.GetSnapshotSource().GetTargetPartitionId()
@@ -95,13 +96,14 @@ func NewPreImportTasks(fileGroups [][]*internalpb.ImportFile,
 			}
 		})
 		taskProto := &datapb.PreImportTask{
-			JobID:        job.GetJobID(),
-			TaskID:       idStart + int64(i),
-			CollectionID: job.GetCollectionID(),
-			NodeID:       meta.NullNodeID,
-			State:        datapb.ImportTaskStateV2_Pending,
-			FileStats:    fileStats,
-			CreatedTime:  time.Now().Format(time.RFC3339),
+			SegmentTargetBytes: segmentTargetBytes,
+			JobID:              job.GetJobID(),
+			TaskID:             idStart + int64(i),
+			CollectionID:       job.GetCollectionID(),
+			NodeID:             meta.NullNodeID,
+			State:              datapb.ImportTaskStateV2_Pending,
+			FileStats:          fileStats,
+			CreatedTime:        time.Now().Format(time.RFC3339),
 		}
 		task := &PreImportTask{
 			ImportMeta: importMeta,
@@ -127,13 +129,14 @@ func NewImportTasks(fileGroups [][]*datapb.ImportFileStats,
 	tasks := make([]ImportTask, 0, len(fileGroups))
 	for i, group := range fileGroups {
 		taskProto := &datapb.ImportTaskV2{
-			JobID:        job.GetJobID(),
-			TaskID:       idBegin + int64(i),
-			CollectionID: job.GetCollectionID(),
-			NodeID:       meta.NullNodeID,
-			State:        datapb.ImportTaskStateV2_Pending,
-			FileStats:    group,
-			CreatedTime:  time.Now().Format(time.RFC3339),
+			SegmentTargetBytes: int64(segmentMaxSize),
+			JobID:              job.GetJobID(),
+			TaskID:             idBegin + int64(i),
+			CollectionID:       job.GetCollectionID(),
+			NodeID:             meta.NullNodeID,
+			State:              datapb.ImportTaskStateV2_Pending,
+			FileStats:          group,
+			CreatedTime:        time.Now().Format(time.RFC3339),
 		}
 		task := &Task{
 			alloc:      alloc,
@@ -196,12 +199,17 @@ func importTaskPartitionIDs(task ImportTask, job ImportJob) []int64 {
 	return job.GetPartitionIDs()
 }
 
-func GetSegmentMaxSize(job ImportJob, indexMeta *index.IndexMeta) int {
+// GetSegmentMaxSize resolves the collection target on DataCoord. Before a
+// scan there is no measured row width to apply the row cap.
+func GetSegmentMaxSize(job ImportJob, indexMeta *index.IndexMeta) int64 {
 	if importutilv2.IsL0Import(job.GetOptions()) {
-		return paramtable.Get().DataNodeCfg.FlushDeleteBufferBytes.GetAsInt()
+		return paramtable.Get().DataNodeCfg.FlushDeleteBufferBytes.GetAsInt64()
 	}
 
-	return int(policy.GetExpectedSegmentSize(indexMeta, job.GetCollectionID(), job.GetSchema()))
+	if indexMeta == nil {
+		return taskresource.SegmentMaxSizeBytes()
+	}
+	return policy.GetExpectedSegmentSize(indexMeta, job.GetCollectionID(), job.GetSchema())
 }
 
 // CapSegmentMaxSizeByRows lowers the byte target of an import job by the row
@@ -400,13 +408,16 @@ func AssemblePreImportRequest(task ImportTask, job ImportJob) (*datapb.PreImport
 // Snapshot-sourced imports never reach V3, so the shared snapshot L0 lookup
 // below resolves to nil for these files.
 func AssemblePreImportV3Request(task *preImportV3Task, job ImportJob) (*datapb.PreImportRequest, error) {
+	return assemblePreImportRequest(task, job, preImportV3Files(task, job))
+}
+
+func preImportV3Files(task *preImportV3Task, job ImportJob) []*internalpb.ImportFile {
 	jobFiles := lo.KeyBy(job.GetFiles(), func(file *internalpb.ImportFile) int64 { return file.GetId() })
-	importFiles := lo.FilterMap(task.GetV3FileStats(),
+	return lo.FilterMap(task.GetV3FileStats(),
 		func(stat *datapb.ImportV3FileStats, _ int) (*internalpb.ImportFile, bool) {
 			file, ok := jobFiles[stat.GetFileId()]
 			return file, ok
 		})
-	return assemblePreImportRequest(task, job, importFiles)
 }
 
 func assemblePreImportRequest(task ImportTask, job ImportJob, importFiles []*internalpb.ImportFile) (*datapb.PreImportRequest, error) {
@@ -652,7 +663,7 @@ func checkImportDiskQuota(ctx context.Context, job ImportJob, mt *meta.Meta, imp
 		requestedTotal      int64
 		requestedCollection int64
 	)
-	for _, j := range importMeta.GetJobBy(ctx) {
+	for _, j := range importMeta.GetJobBy(ctx, WithoutJobStates(internalpb.ImportJobState_Completed, internalpb.ImportJobState_Failed)) {
 		requested := j.GetRequestedDiskSize()
 		requestedTotal += requested
 		if j.GetCollectionID() == colID {
@@ -660,7 +671,6 @@ func checkImportDiskQuota(ctx context.Context, job ImportJob, mt *meta.Meta, imp
 		}
 	}
 
-	err := merr.WrapErrServiceQuotaExceeded("disk quota exceeded, please allocate more resources")
 	var usage meta.DiskQuotaUsage
 	if needTotal {
 		usage = mt.GetDiskQuotaUsage(colID)
@@ -675,7 +685,7 @@ func checkImportDiskQuota(ctx context.Context, job ImportJob, mt *meta.Meta, imp
 			mlog.Int64("requestedTotal", requestedTotal),
 			mlog.Int64("requestSize", requestSize),
 			mlog.Float64("totalDiskQuota", totalDiskQuota))
-		return 0, err
+		return 0, merr.WrapErrServiceQuotaExceeded("disk quota exceeded, please allocate more resources")
 	}
 	if needCollection && float64(usage.CollectionBytes+requestedCollection+requestSize) > collectionDiskQuota {
 		mlog.Warn(ctx, "collection disk quota exceeded", mlog.FieldJobID(job.GetJobID()),
@@ -684,14 +694,15 @@ func checkImportDiskQuota(ctx context.Context, job ImportJob, mt *meta.Meta, imp
 			mlog.Int64("requestedCollection", requestedCollection),
 			mlog.Int64("requestSize", requestSize),
 			mlog.Float64("collectionDiskQuota", collectionDiskQuota))
-		return 0, err
+		return 0, merr.WrapErrServiceQuotaExceeded("disk quota exceeded, please allocate more resources")
 	}
 	return requestSize, nil
 }
 
-func getPendingProgress(ctx context.Context, jobID int64, importMeta ImportMeta) float32 {
+func getPendingProgress(ctx context.Context, job ImportJob, importMeta ImportMeta) float32 {
+	jobID := job.GetJobID()
 	var preImportingFiles int
-	if job := importMeta.GetJob(ctx, jobID); job != nil && isV3Job(job) {
+	if isV3Job(job) {
 		// V3 creates count-only PreImportTaskV3 tasks while the job is still
 		// Pending; each carries one ImportV3FileStats per covered file.
 		tasks := importMeta.GetTaskByJob(ctx, jobID, WithType(PreImportTaskV3Type))
@@ -704,18 +715,19 @@ func getPendingProgress(ctx context.Context, jobID int64, importMeta ImportMeta)
 			return len(task.GetFileStats())
 		})
 	}
-	totalFiles := len(importMeta.GetJob(ctx, jobID).GetFiles())
+	totalFiles := len(job.GetFiles())
 	if totalFiles == 0 {
 		return 1
 	}
 	return float32(preImportingFiles) / float32(totalFiles)
 }
 
-func getPreImportingProgress(ctx context.Context, jobID int64, importMeta ImportMeta) float32 {
-	tasks := importMeta.GetTaskByJob(ctx, jobID, WithType(PreImportTaskType))
-	if job := importMeta.GetJob(ctx, jobID); job != nil && isV3Job(job) {
-		tasks = importMeta.GetTaskByJob(ctx, jobID, WithType(PreImportTaskV3Type))
+func getPreImportingProgress(ctx context.Context, job ImportJob, importMeta ImportMeta) float32 {
+	taskType := PreImportTaskType
+	if isV3Job(job) {
+		taskType = PreImportTaskV3Type
 	}
+	tasks := importMeta.GetTaskByJob(ctx, job.GetJobID(), WithType(taskType))
 	completedTasks := lo.Filter(tasks, func(task ImportTask, _ int) bool {
 		return task.GetState() == datapb.ImportTaskStateV2_Completed
 	})
@@ -736,9 +748,9 @@ func getReshardProgress(ctx context.Context, jobID int64, importMeta ImportMeta)
 	return float32(len(completedTasks)) / float32(len(tasks))
 }
 
-func getImportRowsInfo(ctx context.Context, jobID int64, importMeta ImportMeta, mt *meta.Meta) (importedRows, totalRows int64) {
-	job := importMeta.GetJob(ctx, jobID)
-	if job != nil && isV3Job(job) {
+func getImportRowsInfo(ctx context.Context, job ImportJob, importMeta ImportMeta, mt *meta.Meta) (importedRows, totalRows int64) {
+	jobID := job.GetJobID()
+	if isV3Job(job) {
 		tasks := importMeta.GetTaskByJob(ctx, jobID, WithType(ImportTaskV3Type))
 		segmentIDs := make([]int64, 0)
 		for _, generic := range tasks {
@@ -764,8 +776,8 @@ func getImportRowsInfo(ctx context.Context, jobID int64, importMeta ImportMeta, 
 	return importedRows, totalRows
 }
 
-func getImportingProgress(ctx context.Context, jobID int64, importMeta ImportMeta, mt *meta.Meta) (float32, int64, int64) {
-	importedRows, totalRows := getImportRowsInfo(ctx, jobID, importMeta, mt)
+func getImportingProgress(ctx context.Context, job ImportJob, importMeta ImportMeta, mt *meta.Meta) (float32, int64, int64) {
+	importedRows, totalRows := getImportRowsInfo(ctx, job, importMeta, mt)
 	if totalRows == 0 {
 		return 1, importedRows, totalRows
 	}
@@ -793,8 +805,8 @@ func getStatsProgress(ctx context.Context, jobID int64, importMeta ImportMeta, m
 	return float32(doneCnt) / float32(len(targetSegmentIDs))
 }
 
-func getIndexBuildingProgress(ctx context.Context, jobID int64, importMeta ImportMeta, mt *meta.Meta, indexMeta *index.IndexMeta) float32 {
-	job := importMeta.GetJob(ctx, jobID)
+func getIndexBuildingProgress(ctx context.Context, job ImportJob, importMeta ImportMeta, mt *meta.Meta, indexMeta *index.IndexMeta) float32 {
+	jobID := job.GetJobID()
 	if !Params.DataCoordCfg.WaitForIndex.GetAsBool() {
 		return 1
 	}
@@ -851,13 +863,9 @@ func getIndexBuildingProgress(ctx context.Context, jobID int64, importMeta Impor
 // 10%: Completed
 // TODO: Wrap a function to map status to user status.
 // TODO: Save these progress to job instead of recalculating.
-func GetJobProgress(ctx context.Context, jobID int64,
+func GetJobProgress(ctx context.Context, job ImportJob,
 	importMeta ImportMeta, mt *meta.Meta, indexMeta *index.IndexMeta,
 ) (int64, internalpb.ImportJobState, int64, int64, string) {
-	job := importMeta.GetJob(ctx, jobID)
-	if job == nil {
-		return 0, internalpb.ImportJobState_Failed, 0, 0, fmt.Sprintf("import job does not exist, jobID=%d", jobID)
-	}
 	if isV3Job(job) {
 		return getV3JobProgress(ctx, job, importMeta, mt, indexMeta)
 	}
@@ -869,43 +877,43 @@ func getV2JobProgress(ctx context.Context, job ImportJob, importMeta ImportMeta,
 	jobID := job.GetJobID()
 	switch job.GetState() {
 	case internalpb.ImportJobState_Pending:
-		progress := getPendingProgress(ctx, jobID, importMeta)
+		progress := getPendingProgress(ctx, job, importMeta)
 		return int64(progress * 10), internalpb.ImportJobState_Pending, 0, 0, ""
 
 	case internalpb.ImportJobState_PreImporting, internalpb.ImportJobState_AssigningIDRange:
-		progress := getPreImportingProgress(ctx, jobID, importMeta)
+		progress := getPreImportingProgress(ctx, job, importMeta)
 		return 10 + int64(progress*30), internalpb.ImportJobState_Importing, 0, 0, ""
 
 	case internalpb.ImportJobState_Importing:
-		progress, importedRows, totalRows := getImportingProgress(ctx, jobID, importMeta, mt)
+		progress, importedRows, totalRows := getImportingProgress(ctx, job, importMeta, mt)
 		return 10 + 30 + int64(progress*30), internalpb.ImportJobState_Importing, importedRows, totalRows, ""
 
 	case internalpb.ImportJobState_Sorting:
 		progress := getStatsProgress(ctx, jobID, importMeta, mt)
-		_, totalRows := getImportRowsInfo(ctx, jobID, importMeta, mt)
+		_, totalRows := getImportRowsInfo(ctx, job, importMeta, mt)
 		return 10 + 30 + 30 + int64(progress*10), internalpb.ImportJobState_Importing, totalRows, totalRows, ""
 
 	case internalpb.ImportJobState_IndexBuilding:
-		progress := getIndexBuildingProgress(ctx, jobID, importMeta, mt, indexMeta)
-		_, totalRows := getImportRowsInfo(ctx, jobID, importMeta, mt)
+		progress := getIndexBuildingProgress(ctx, job, importMeta, mt, indexMeta)
+		_, totalRows := getImportRowsInfo(ctx, job, importMeta, mt)
 		return 10 + 30 + 30 + 10 + int64(progress*10), internalpb.ImportJobState_Importing, totalRows, totalRows, ""
 
 	case internalpb.ImportJobState_Uncommitted:
-		_, totalRows := getImportRowsInfo(ctx, jobID, importMeta, mt)
+		_, totalRows := getImportRowsInfo(ctx, job, importMeta, mt)
 		if job.GetAutoCommit() {
 			return 99, internalpb.ImportJobState_Importing, totalRows, totalRows, ""
 		}
 		return 99, internalpb.ImportJobState_Uncommitted, totalRows, totalRows, ""
 
 	case internalpb.ImportJobState_Committing:
-		_, totalRows := getImportRowsInfo(ctx, jobID, importMeta, mt)
+		_, totalRows := getImportRowsInfo(ctx, job, importMeta, mt)
 		if job.GetAutoCommit() {
 			return 99, internalpb.ImportJobState_Importing, totalRows, totalRows, ""
 		}
 		return 99, internalpb.ImportJobState_Committing, totalRows, totalRows, ""
 
 	case internalpb.ImportJobState_Completed:
-		_, totalRows := getImportRowsInfo(ctx, jobID, importMeta, mt)
+		_, totalRows := getImportRowsInfo(ctx, job, importMeta, mt)
 		return 100, internalpb.ImportJobState_Completed, totalRows, totalRows, ""
 
 	case internalpb.ImportJobState_Failed:
@@ -919,11 +927,11 @@ func getV3JobProgress(ctx context.Context, job ImportJob, importMeta ImportMeta,
 	jobID := job.GetJobID()
 	switch job.GetState() {
 	case internalpb.ImportJobState_Pending:
-		progress := getPendingProgress(ctx, jobID, importMeta)
+		progress := getPendingProgress(ctx, job, importMeta)
 		return int64(progress * 10), internalpb.ImportJobState_Pending, 0, 0, ""
 
 	case internalpb.ImportJobState_PreImporting, internalpb.ImportJobState_AssigningIDRange:
-		progress := getPreImportingProgress(ctx, jobID, importMeta)
+		progress := getPreImportingProgress(ctx, job, importMeta)
 		return 10 + int64(progress*5), internalpb.ImportJobState_Importing, 0, 0, ""
 
 	case internalpb.ImportJobState_Resharding:
@@ -934,30 +942,30 @@ func getV3JobProgress(ctx context.Context, job ImportJob, importMeta ImportMeta,
 		return 10 + 5 + 30, internalpb.ImportJobState_Importing, 0, 0, ""
 
 	case internalpb.ImportJobState_Importing:
-		progress, importedRows, totalRows := getImportingProgress(ctx, jobID, importMeta, mt)
+		progress, importedRows, totalRows := getImportingProgress(ctx, job, importMeta, mt)
 		return 10 + 5 + 30 + 5 + int64(progress*10), internalpb.ImportJobState_Importing, importedRows, totalRows, ""
 
 	case internalpb.ImportJobState_IndexBuilding:
-		progress := getIndexBuildingProgress(ctx, jobID, importMeta, mt, indexMeta)
-		_, totalRows := getImportRowsInfo(ctx, jobID, importMeta, mt)
+		progress := getIndexBuildingProgress(ctx, job, importMeta, mt, indexMeta)
+		_, totalRows := getImportRowsInfo(ctx, job, importMeta, mt)
 		return 10 + 5 + 30 + 5 + 10 + int64(progress*30), internalpb.ImportJobState_Importing, totalRows, totalRows, ""
 
 	case internalpb.ImportJobState_Uncommitted:
-		_, totalRows := getImportRowsInfo(ctx, jobID, importMeta, mt)
+		_, totalRows := getImportRowsInfo(ctx, job, importMeta, mt)
 		if job.GetAutoCommit() {
 			return 99, internalpb.ImportJobState_Importing, totalRows, totalRows, ""
 		}
 		return 99, internalpb.ImportJobState_Uncommitted, totalRows, totalRows, ""
 
 	case internalpb.ImportJobState_Committing:
-		_, totalRows := getImportRowsInfo(ctx, jobID, importMeta, mt)
+		_, totalRows := getImportRowsInfo(ctx, job, importMeta, mt)
 		if job.GetAutoCommit() {
 			return 99, internalpb.ImportJobState_Importing, totalRows, totalRows, ""
 		}
 		return 99, internalpb.ImportJobState_Committing, totalRows, totalRows, ""
 
 	case internalpb.ImportJobState_Completed:
-		_, totalRows := getImportRowsInfo(ctx, jobID, importMeta, mt)
+		_, totalRows := getImportRowsInfo(ctx, job, importMeta, mt)
 		return 100, internalpb.ImportJobState_Completed, totalRows, totalRows, ""
 
 	case internalpb.ImportJobState_Failed:
@@ -966,12 +974,12 @@ func getV3JobProgress(ctx context.Context, job ImportJob, importMeta ImportMeta,
 	return 0, internalpb.ImportJobState_None, 0, 0, "unknown import job state"
 }
 
-func GetTaskProgresses(ctx context.Context, jobID int64, importMeta ImportMeta, mt *meta.Meta) []*internalpb.ImportTaskProgress {
-	if job := importMeta.GetJob(ctx, jobID); job != nil && isV3Job(job) {
+func GetTaskProgresses(ctx context.Context, job ImportJob, importMeta ImportMeta, mt *meta.Meta) []*internalpb.ImportTaskProgress {
+	if isV3Job(job) {
 		return getV3TaskProgresses(ctx, job, importMeta)
 	}
 	progresses := make([]*internalpb.ImportTaskProgress, 0)
-	tasks := importMeta.GetTaskByJob(ctx, jobID, WithType(ImportTaskType))
+	tasks := importMeta.GetTaskByJob(ctx, job.GetJobID(), WithType(ImportTaskType))
 	for _, task := range tasks {
 		totalRows := lo.SumBy(task.GetFileStats(), func(file *datapb.ImportFileStats) int64 {
 			return file.GetTotalRows()
@@ -1447,12 +1455,33 @@ func ValidateMaxImportJobExceed(ctx context.Context, importMeta ImportMeta) erro
 	return nil
 }
 
-// CalculateTaskSlot calculates the required resource slots for an import task based on CPU and memory constraints
-// The function uses a dual-constraint approach:
-// 1. CPU constraint: Based on the number of files to process in parallel
-// 2. Memory constraint: Based on the total buffer size required for all virtual channels and partitions
-// Returns the maximum of the two constraints to ensure sufficient resources
-func CalculateTaskSlot(task ImportTask, importMeta ImportMeta) int {
+// An unknown input size makes the whole estimate unknown. Charging a partial
+// sum could admit a large task with only its smallest file accounted for.
+func sumDecodedBytes[T any](inputs []T, size func(T) int64) int64 {
+	var total int64
+	for _, input := range inputs {
+		n := size(input)
+		if n <= 0 {
+			return 0
+		}
+		total = meta.SaturatingAdd(total, n)
+	}
+	return total
+}
+
+func decodedImportBytes(files []*datapb.ImportFileStats) int64 {
+	return sumDecodedBytes(files, (*datapb.ImportFileStats).GetTotalMemorySize)
+}
+
+// Legacy slot dispatch uses the same memory price as resource admission.
+func importV2Slot(sourceBytes, target int64) int64 {
+	basis := taskresource.BoundedSegmentBasis(sourceBytes, target)
+	return taskresource.MemorySlots(taskresource.ImportV2(basis, 0).Memory)
+}
+
+// CalculateTaskSlot combines file parallelism with the streaming import
+// budget. Snapshot and L0 tasks have their own allocator reservations.
+func CalculateTaskSlot(task ImportTask, importMeta ImportMeta, target int64) int {
 	job := importMeta.GetJob(context.TODO(), task.GetJobID())
 	if job == nil {
 		// The scheduler skips finalized tasks before calculating their slots.
@@ -1461,47 +1490,25 @@ func CalculateTaskSlot(task ImportTask, importMeta ImportMeta) int {
 		return 1
 	}
 
-	// Calculate CPU-based slots
-	fileNumPerSlot := paramtable.Get().DataCoordCfg.ImportFileNumPerSlot.GetAsInt()
-	cpuBasedSlots := len(task.GetFileStats()) / fileNumPerSlot
-	if cpuBasedSlots < 1 {
-		cpuBasedSlots = 1
+	params := paramtable.Get()
+	files := task.GetFileStats()
+	fileNumPerSlot := max(1, params.DataCoordCfg.ImportFileNumPerSlot.GetAsInt())
+	cpuBasedSlots := max(1, len(files)/fileNumPerSlot)
+	memoryPerSlot := max(1, params.DataCoordCfg.ImportMemoryLimitPerSlot.GetAsInt64())
+	if importutilv2.IsL0Import(job.GetOptions()) {
+		return max(cpuBasedSlots, int(params.DataNodeCfg.ImportDeleteBufferSize.GetAsInt64()/memoryPerSlot))
 	}
-
-	// Calculate memory-based slots
-	var taskBufferSize int
-	baseBufferSize := paramtable.Get().DataNodeCfg.ImportBaseBufferSize.GetAsInt()
-	if task.GetType() == ImportTaskType {
-		// ImportTask use dynamic buffer size calculated by vchannels and partitions
-		taskBufferSize = baseBufferSize * len(job.GetVchannels()) * len(importTaskPartitionIDs(task, job))
-	} else {
-		// PreImportTask use fixed buffer size
-		taskBufferSize = baseBufferSize
+	if snapshotDeleteBytes(task, job) > 0 {
+		return max(cpuBasedSlots, int(meta.CeilDiv(task.GetTaskResource().Memory, memoryPerSlot)))
 	}
-	isL0Import := importutilv2.IsL0Import(job.GetOptions())
-	if isL0Import {
-		// L0 import use fixed buffer size
-		taskBufferSize = paramtable.Get().DataNodeCfg.ImportDeleteBufferSize.GetAsInt()
+	if task.GetType() == ImportTaskType && len(files) > 0 {
+		return max(cpuBasedSlots, int(importV2Slot(decodedImportBytes(files), target)))
 	}
-	memoryLimitPerSlot := paramtable.Get().DataCoordCfg.ImportMemoryLimitPerSlot.GetAsInt()
-	if rowBytes, deleteBytes, ok := snapshotImportBufferBytes(task, job, int64(taskBufferSize)); ok {
-		taskBufferSize = int(rowBytes + deleteBytes)
-		// Round up only for the new snapshot accounting. Keep the existing
-		// ordinary/legacy L0 slot calculation unchanged.
-		memoryBasedSlots := (taskBufferSize-1)/memoryLimitPerSlot + 1
-		return max(cpuBasedSlots, memoryBasedSlots)
-	}
-	memoryBasedSlots := taskBufferSize / memoryLimitPerSlot
-
-	// Return the larger value to ensure both CPU and memory constraints are satisfied
-	if cpuBasedSlots > memoryBasedSlots {
-		return cpuBasedSlots
-	}
-	return memoryBasedSlots
+	return cpuBasedSlots
 }
 
 func createSortCompactionTask(ctx context.Context,
-	t ImportTask,
+	t *Task,
 	originSegment *meta.SegmentInfo,
 	targetSegmentID int64,
 	mt *meta.Meta,
@@ -1537,7 +1544,10 @@ func createSortCompactionTask(ctx context.Context,
 		return nil, err
 	}
 
-	expectedSize := policy.GetExpectedSegmentSize(indexMeta, collection.ID, collection.Schema)
+	expectedSize := t.Task.Load().GetSegmentTargetBytes()
+	if expectedSize <= 0 {
+		expectedSize = policy.GetExpectedSegmentSize(indexMeta, collection.ID, collection.Schema)
+	}
 	task := &datapb.CompactionTask{
 		PlanID:             startID + 1,
 		TriggerID:          startID,
@@ -1634,35 +1644,20 @@ func GetImportSegmentIDsByVchannel(ctx context.Context, importMeta ImportMeta, m
 // which would make every ImportSysFailed error (mostly transient) match it.
 var ErrRollbackImportNoVchannels = errors.New("import job has no vchannels")
 
-// snapshotImportBufferBytes returns what the worker reserves for a
-// snapshot-source task whose readers each want perReaderBuffer bytes, split
-// into the row buffers (rowBytes) and the delete budgets (deleteBytes), and
-// ok=false for any other task. Each reader takes its row buffer plus one delete
-// budget (importv2 reserveSnapshotRead / AllocateSnapshotTask), and a task
-// whose sources share one L0 set reserves one more delete batch for the task.
-// Typed tasks are homogeneous. Before selecting a worker we do not know its
-// pool size or memory allowance, so the file count is the upper bound on
-// concurrent readers. The DN allocator remains authoritative and may admit
-// fewer readers or smaller row buffers; placement bounds the memory by the
-// allocator's share of the node (ImportNodeMemoryShare). The task slot
-// (CalculateTaskSlot) is priced on the sum, the task memory (GetTaskResource)
-// on the two parts.
-func snapshotImportBufferBytes(task ImportTask, job ImportJob, perReaderBuffer int64) (rowBytes, deleteBytes int64, ok bool) {
-	if importutilv2.IsL0Import(job.GetOptions()) {
-		return 0, 0, false
-	}
+// Snapshot readers keep one delete map each. Shared L0 uses that space for
+// bitmaps and also needs one delete batch while preparing the masks.
+func snapshotDeleteBytes(task ImportTask, job ImportJob) int64 {
 	files := task.GetFileStats()
-	if len(files) == 0 || files[0].GetImportFile().GetSnapshotSource() == nil {
-		return 0, 0, false
+	if job == nil || importutilv2.IsL0Import(job.GetOptions()) || len(files) == 0 {
+		return 0
 	}
-	deleteBudget := paramtable.Get().DataNodeCfg.ImportDeleteBufferSize.GetAsInt64()
-	readers := int64(len(files))
-	rowBytes = readers * perReaderBuffer
-	deleteBytes = readers * deleteBudget
-	if importutilv2.SnapshotSourceUsesSharedL0(files[0].GetImportFile().GetSnapshotSource()) {
-		// The per-reader delete allowances above become the shared task's
-		// bitmap pool on the DN.
-		deleteBytes += deleteBudget
+	source := files[0].GetImportFile().GetSnapshotSource()
+	if source == nil {
+		return 0
 	}
-	return rowBytes, deleteBytes, true
+	count := int64(len(files))
+	if importutilv2.SnapshotSourceUsesSharedL0(source) {
+		count++
+	}
+	return meta.SaturatingMul(count, paramtable.Get().DataNodeCfg.ImportDeleteBufferSize.GetAsInt64())
 }

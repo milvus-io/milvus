@@ -45,6 +45,7 @@ func logKeyOfJSONTag(tag string) string {
 
 func TestParamsMarshalLogObject(t *testing.T) {
 	params := Params{
+		TaskMemoryBytes:           12345,
 		StorageVersion:            storage.StorageV2,
 		StorageFormat:             "parquet",
 		BinLogMaxSize:             1,
@@ -73,13 +74,15 @@ func TestParamsMarshalLogObject(t *testing.T) {
 	mlog.Info(context.Background(), "compact start", mlog.Any("compactionParams", params))
 	logged := sink.String()
 
-	// Every field of Params except StorageConfig must show up under the log key
+	assert.Contains(t, logged, "taskMemoryBytes=12345")
+
+	// Every plan field except StorageConfig must show up under the log key
 	// derived from its json tag, so a field added later cannot silently vanish
 	// from the logs.
 	typ := reflect.TypeOf(params)
 	for i := 0; i < typ.NumField(); i++ {
 		field := typ.Field(i)
-		if field.Name == "StorageConfig" {
+		if field.Name == "StorageConfig" || field.Name == "TaskMemoryBytes" {
 			continue
 		}
 		tag := field.Tag.Get("json")

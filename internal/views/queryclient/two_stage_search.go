@@ -24,7 +24,7 @@ type twoStageSearch struct {
 	completed bool
 }
 
-func (s *shardViewQueryClient) prepareTwoStageSearch(ctx context.Context, response *viewpb.GetQueryPlanResponse, shardID qviews.ShardID, channelNum int32, stage *twoStageSearch) error {
+func (s *shardViewQueryClient) prepareTwoStageSearch(ctx context.Context, response *viewpb.PlannedQuery, shardID qviews.ShardID, channelNum int32, stage *twoStageSearch) error {
 	plan := response.GetPlan()
 	info := response.GetClientOptimizeInfo().GetSearchOptimization()
 	req := plan.GetLegacySearchRequest()

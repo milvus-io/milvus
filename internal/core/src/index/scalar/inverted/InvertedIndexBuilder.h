@@ -42,6 +42,7 @@ struct InvertedBuildParams {
     uint32_t tantivy_index_version{0};
     bool single_segment{false};
     bool nested{false};
+    bool element_nullable{false};
     std::string local_dir;
 };
 

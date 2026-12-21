@@ -77,13 +77,17 @@ func (op *OrderByLimitOperator) Run(ctx context.Context, span trace.Span, inputs
 	_, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "OrderByLimitOperator")
 	defer sp.End()
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	result := inputs[0].(*internalpb.RetrieveResults)
 
 	if result == nil || len(result.GetFieldsData()) == 0 {
 		return []any{result}, nil
 	}
 
-	indices, err := SelectTopKRowIndices(result, op.orderByFields, op.fieldPositions, op.topK)
+	indices, err := SelectTopKRowIndices(ctx, result, op.orderByFields, op.fieldPositions, op.topK)
 	if err != nil {
 		return nil, err
 	}
@@ -104,11 +108,15 @@ func (op *OrderByLimitOperator) Run(ctx context.Context, span trace.Span, inputs
 // select ordinary result columns and transient per-row finalize references in
 // lockstep without first materializing all aggregate payloads.
 func SelectTopKRowIndices(
+	ctx context.Context,
 	result *internalpb.RetrieveResults,
 	orderByFields []*orderby.OrderByField,
 	fieldPositions []int,
 	topK int64,
 ) ([]int, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if result == nil {
 		return nil, nil
 	}
@@ -139,7 +147,7 @@ func SelectTopKRowIndices(
 	}
 	if topK > 0 && topK < int64(rowCount) {
 		// The conversion is safe because topK is positive and smaller than an int row count.
-		return selector.partialSort(result, rowCount, int(topK)), nil
+		return selector.partialSort(ctx, result, rowCount, int(topK))
 	}
 
 	indices := make([]int, rowCount)
@@ -149,30 +157,48 @@ func SelectTopKRowIndices(
 	sort.SliceStable(indices, func(i, j int) bool {
 		return selector.compareRowsAt(result, indices[i], indices[j]) < 0
 	})
-	return indices, nil
+	return indices, ctx.Err()
 }
 
 // partialSort selects the top-K smallest row indices using a max-heap,
 // then sorts them. Returns a sorted slice of K indices.
 //
 // Algorithm:
-//  1. Build a max-heap of size K (worst-on-top).
+//  1. Heapify the first K row indices in O(K) time (worst-on-top).
 //  2. Scan remaining rows: if a row is better than the heap top, replace it.
 //  3. Extract all K indices from the heap and sort them.
 //
 // Complexity: O(N log K) for selection + O(K log K) for final sort.
-func (op *OrderByLimitOperator) partialSort(result *internalpb.RetrieveResults, rowCount, k int) []int {
+func (op *OrderByLimitOperator) partialSort(ctx context.Context, result *internalpb.RetrieveResults, rowCount, k int) ([]int, error) {
 	h := &maxIndexHeap{
-		indices: make([]int, 0, k),
+		indices: make([]int, k),
 		less: func(a, b int) bool {
-			return op.compareRowsAt(result, a, b) < 0
+			cmp := op.compareRowsAt(result, a, b)
+			// Match the full stable sort when rows have equal ORDER BY keys
+			// and no distinct PK tie-breaker (including SQL aggregate rows).
+			return cmp < 0 || (cmp == 0 && a < b)
 		},
 	}
 
-	for i := 0; i < rowCount; i++ {
-		if h.Len() < k {
-			heap.Push(h, i)
-		} else if op.compareRowsAt(result, i, h.indices[0]) < 0 {
+	// Bulk initialization avoids O(K log K) pushes when successive tied
+	// rows have increasing indices and would each rise to the heap root.
+	for i := range h.indices {
+		if i&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		h.indices[i] = i
+	}
+	heap.Init(h)
+
+	for i := k; i < rowCount; i++ {
+		if (i-k)&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if h.less(i, h.indices[0]) {
 			// Current row is better (smaller) than the worst in heap; replace.
 			h.indices[0] = i
 			heap.Fix(h, 0)
@@ -181,10 +207,10 @@ func (op *OrderByLimitOperator) partialSort(result *internalpb.RetrieveResults, 
 
 	indices := h.indices
 	sort.SliceStable(indices, func(i, j int) bool {
-		return op.compareRowsAt(result, indices[i], indices[j]) < 0
+		return h.less(indices[i], indices[j])
 	})
 
-	return indices
+	return indices, ctx.Err()
 }
 
 // maxIndexHeap is a max-heap of row indices. The "worst" element (largest

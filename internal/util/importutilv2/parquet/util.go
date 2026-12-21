@@ -157,6 +157,24 @@ func ValidateSchema(schema *schemapb.CollectionSchema, pqSchema *arrow.Schema) (
 	return nestedStructs, nil
 }
 
+// Struct projections can share a column and a pending shape batch.
+func releaseFieldReaders(readers map[int64]*FieldReader) {
+	released := make(map[*pqarrow.ColumnReader]bool)
+	for _, reader := range readers {
+		if reader.columnReader == nil || released[reader.columnReader] {
+			continue
+		}
+		released[reader.columnReader] = true
+		if sr := reader.structReader; sr != nil && sr.shape != nil {
+			for _, batch := range sr.shape.pending {
+				batch.chunked.Release()
+			}
+			clear(sr.shape.pending)
+		}
+		reader.columnReader.Release()
+	}
+}
+
 func CreateFieldReaders(ctx context.Context, fileReader *pqarrow.FileReader, schema *schemapb.CollectionSchema) (map[int64]*FieldReader, error) {
 	// Create map for all fields including sub-fields from StructArrayFields
 	allFields := typeutil.GetAllFieldSchemas(schema)
@@ -177,6 +195,9 @@ func CreateFieldReaders(ctx context.Context, fileReader *pqarrow.FileReader, sch
 	// this loop is for "how many fields are provided by this parquet file?"
 	readFields := make(map[string]int64)
 	crs := make(map[int64]*FieldReader)
+	defer func() {
+		releaseFieldReaders(crs)
+	}()
 	for i, pqField := range pqSchema.Fields() {
 		// Skip if it's a struct column
 		if _, isStruct := nestedStructs[pqField.Name]; isStruct {
@@ -189,13 +210,13 @@ func CreateFieldReaders(ctx context.Context, fileReader *pqarrow.FileReader, sch
 			continue
 		}
 
-		cr, err := NewFieldReader(ctx, fileReader, i, field, common2.GetSchemaTimezone(schema))
-		if err != nil {
-			return nil, err
-		}
 		if _, ok = crs[field.GetFieldID()]; ok {
 			return nil, merr.WrapErrImportFailed(
 				fmt.Sprintf("there is multi field with name: %s", field.GetName()))
+		}
+		cr, err := NewFieldReader(ctx, fileReader, i, field, common2.GetSchemaTimezone(schema))
+		if err != nil {
+			return nil, err
 		}
 		crs[field.GetFieldID()] = cr
 		readFields[field.GetName()] = field.GetFieldID()
@@ -297,7 +318,9 @@ func CreateFieldReaders(ctx context.Context, fileReader *pqarrow.FileReader, sch
 	}
 
 	mlog.Info(ctx, "create parquet column readers", mlog.Any("readFields", readFields))
-	return crs, nil
+	result := crs
+	crs = nil
+	return result, nil
 }
 
 func rejectFlatStructSubFieldColumns(schema *schemapb.CollectionSchema, arrSchema *arrow.Schema) error {

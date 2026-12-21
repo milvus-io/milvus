@@ -1095,6 +1095,8 @@ dataCoord:
     exportJobRetention: 10800 # Retention in seconds for completed or failed snapshot export jobs after pin cleanup. Default 3 hours.
     exportMaxConcurrentJobs: 1 # Maximum number of snapshot export jobs executed concurrently by DataCoord.
   enableActiveStandby: false
+  scheduler:
+    maxInProgressIndexTasks: 0 # Maximum number of InProgress index builds and in-flight dispatch reservations tracked by MixCoord. Non-positive values disable the limit. Lowering it does not cancel running builds.
   taskRetryBackoffInterval: 1 # Initial backoff in seconds before re-dispatching a task (compaction/stats/index/import) that failed on a worker; doubles on each consecutive failure up to dataCoord.taskRetryBackoffMaxInterval. 0 disables the backoff (legacy behavior: failed tasks are re-dispatched every scheduling tick).
   taskRetryBackoffMaxInterval: 60 # Maximum backoff in seconds between re-dispatches of a task that keeps failing on workers.
   brokerTimeout: 5000 # 5000ms, dataCoord broker rpc timeout
@@ -1141,12 +1143,9 @@ dataCoord:
     # raise this for files written with small row groups, many columns, or untruncated string statistics.
     parquetFooterMaxSize: 67108864
     fileNumPerSlot: 4 # The files number per slot for pre-import/import task.
-    memoryLimitPerSlot: 160 # The memory limit (in MB) of buffer size per slot for pre-import/import task.
-    fragmentSizeInMB: 128 # Target logical size in MiB for one sorted ImportTaskV3 fragment.
+    memoryLimitPerSlot: 160 # Memory per legacy slot in MiB for snapshot and L0 pre-import/import tasks.
+    fragmentSizeInMB: 128 # Target size in MiB for sorted Import V3 fragments.
     fragmentMergeFanIn: 128 # Maximum direct merge fan-in used by ImportTaskV3. Values must be in [2,1024].
-    reshardResidentBucketCap: 16 # Number of (vchannel, partition) buckets whose full in-flight working set (cap x fragmentSizeInMB) the ImportTaskV3 reshard slot estimate keeps memory-resident as a ceiling, so a job with at most this many buckets can reshard without local spill on an idle node. Beyond the cap the task keeps the SAME whole-task resident budget (cap x fragmentSizeInMB) and, when the total in-memory bytes exceed it, spills the largest bucket first into the DataNode's shared spill log, so a skewed partition hash spends the spill on the hot buckets while cold buckets stay resident. The DataNode's dynamic memory probe may still spill below this ceiling when the real process memory is tight. The cap also bounds per-task slot demand so the task stays schedulable on small nodes.
-    reshardFlushConcurrency: 2 # Number of fragment writes one ImportTaskV3 reshard task keeps detached and in flight. A full bucket's sort/encode/upload runs on its own goroutine so it overlaps reading and hashing the next batches instead of stalling them. Every detached write holds its fragment input plus one sort copy, so the reshard slot estimate charges this many of them: raising it trades node task concurrency for per-task latency.
-    reshardMemoryExpansionFactor: 1.65 # Expansion factor applied to an ImportTaskV3 reshard task's whole per-task heap footprint when estimating its memory charge: WorkingSet charges factor x (fixed IO + pipeline + resident buckets + detached fragment inputs + their structural overhead + one sort copy per detached write). It covers the Go runtime headroom and the other growth between the source/flush boundaries the run returns memory at. Must be at least 1.
     maxSegmentsPerCopyTask: 100 # Maximum segments per snapshot export or restore copy task, including TEXT snapshots; must be positive.
   gracefulStopTimeout: 5 # seconds. force stop node without graceful stop
   slot:
@@ -1159,14 +1158,36 @@ dataCoord:
     scalarIndexTaskSlotUsage: 16 # slot usage of scalar index task per 512mb
     statsTaskSlotUsage: 8 # slot usage of stats task per 512mb
     analyzeTaskSlotUsage: 65535 # slot usage of analyze task
-  # Explicit PK-lookup readiness policy for segments (design: segment-local PK lookup index).
-  # Valid values: [auto, sorted, pk_indexed, either, none].
-  # auto (default): pk_indexed-preferred (decision 2026-12-03) — sortCompaction.enable=true -> either (a persisted pk_indexed artifact is accepted; legacy sorted segments still tolerated through the migration window), false -> none.
-  # sorted: a segment is PK-ready only when physically PK-ordered (data_sorted); a pk_indexed artifact does not exempt.
-  # pk_indexed: a segment is PK-ready only when a PK lookup index artifact is persisted; data_sorted alone does not exempt.
-  # either: a segment is PK-ready when physically PK-ordered OR a persisted PK lookup index exists (accepts segments upgraded from the legacy sorted layout).
-  # none: no PK-lookup readiness gate — every segment is ready.
-  # Only the PK-lookup readiness gate (segmentReadiness.PKLookupReady) is governed by this policy; sort-compaction scheduling keeps following dataCoord.sortCompaction.enable.
+  taskResource:
+    indexMemoryFactor: 2 # Vector index field size memory multiplier for task admission.
+    scalarIndexMemoryFactor: 2 # Scalar index field size memory multiplier for task admission.
+    fmIndexMemoryFactor: 1 # FM index modeled peak memory multiplier for task admission.
+    statsMemoryFactor: 2 # BM25 statistics input memory multiplier for task admission.
+    textStatsMemoryFactor: 2 # Standalone text statistics input (512 MiB minimum before scaling) memory multiplier for task admission.
+    jsonKeyStatsMemoryFactor: 2 # Standalone JSON key statistics input (512 MiB minimum before scaling) memory multiplier for task admission.
+    sortMemoryFactor: 2 # Whole-segment sorting, including inline dictionaries memory multiplier for task admission.
+    mergeSortMemoryFactor: 2 # Sorted merge memory multiplier for task admission.
+    mergeSplitMemoryFactor: 2 # Merge split memory multiplier for task admission.
+    bumpSchemaVersionMemoryFactor: 2 # Schema append or rewrite memory multiplier for task admission.
+    l0CompactionMemoryFactor: 2 # L0 deltas and target filters memory multiplier for task admission.
+    scalarClusteringMemoryFactor: 2 # Scalar clustering over the full input memory multiplier for task admission.
+    vectorClusteringMemoryFactor: 2 # Vector clustering memory multiplier for task admission.
+    analyzeMemoryFactor: 2 # Analyze training input memory multiplier for task admission.
+    preImportV2MemoryFactor: 2 # PreImport V2 scan memory multiplier for task admission.
+    importV2MemoryFactor: 3 # Import V2 memory multiplier for task admission.
+    preImportV3MemoryFactor: 2 # PreImport V3 scan memory multiplier for task admission.
+    preImportV3MetadataMemoryFactor: 2 # PreImport V3 Parquet footer memory multiplier for task admission.
+    reshardMemoryFactor: 3 # Reshard memory multiplier for task admission.
+    importV3MemoryFactor: 2 # Import V3 fragment merge memory multiplier for task admission.
+    copySegmentMemoryFactor: 1 # Segment copy reservation memory multiplier for task admission.
+    externalRefreshMemoryFactor: 1 # External refresh reservation memory multiplier for task admission.
+  # PK lookup scheduling and readiness for sealed segments.
+  # auto (default) uses either when sort compaction is enabled and none otherwise.
+  # either builds STL_SORT for eligible unsorted L1 segments and accepts existing sorted segments.
+  # pk_indexed requires a persisted lookup even on eligible sorted segments.
+  # Both lookup policies use physical ordering for unsupported schemas such as namespace collections.
+  # sorted requires physical ordering and uses the existing sort scheduler.
+  # none disables the PK readiness gate and keeps existing sort scheduling.
   segmentPKReadyPolicy: auto
   jsonShreddingMaxColumns: 1024 # the max number of columns to shred
   jsonShreddingRatioThreshold: 0.3 # the ratio threshold to shred
@@ -1217,10 +1238,8 @@ dataNode:
   import:
     concurrencyPerCPUCore: 4 # The execution concurrency unit for import/pre-import tasks per CPU core.
     maxImportFileSizeInGB: 16 # The maximum file size (in GB) for an import file, where an import file refers to either a Row-Based file or a set of Column-Based files.
-    readBufferSizeInMB: 16 # The base insert buffer size (in MB) during import. The actual buffer size will be dynamically calculated based on the number of shards.
     readDeleteBufferSizeInMB: 128 # The delete memory budget (in MB) used for legacy L0 import slot estimation and typed snapshot delete maps. Shared-L0 snapshot tasks use bounded delete batches and pool the per-reader delete allowances for bitmaps in both phases; admission also reserves row buffers and requires an import memory allowance greater than twice this budget.
-    reshardSpillMaxStreams: 128 # Maximum number of spill files (Arrow IPC streams) one ImportTaskV3 reshard run keeps open. Buckets are mapped to streams by a fixed hash, so every range of one bucket lives in exactly one file and a run with more buckets than streams never opens more files than this cap. A stream file is removed as soon as all of its ranges are consumed; the actual stream count is min(buckets, this value). Must be at least 1.
-    memoryLimitPercentage: 10 # The percentage of memory limit for import/pre-import tasks.
+    memoryLimitPercentage: 10 # Memory allowance for snapshot readers and their resident delete maps, as a percentage of node memory.
     # Initial backoff interval in seconds for import write retry. Must be a positive integer;
     # a non-positive or unparseable value falls back to the default.
     writeRetryInitialInterval: 1
@@ -1230,8 +1249,6 @@ dataNode:
     writeRetryMaxInterval: 60
     copyObjectTimeout: 3600 # Timeout in seconds for copying one object during snapshot restore, including retries.
   compaction:
-    levelZeroBatchMemoryRatio: 0.5 # The minimal memory ratio of free memory for level zero compaction executing in batch mode
-    levelZeroMaxBatchSize: -1 # Max batch size refers to the max number of L1/L2 segments in a batch when executing L0 compaction. Default to -1, any value that is less than 1 means no limit. Valid range: >= 1.
     useMergeSort: true # Whether to enable mergeSort mode when performing mixCompaction.
     maxSegmentMergeSort: 30 # The maximum number of segments to be merged in mergeSort mode.
     lobHoleRatioThreshold: 0.3 # The hole ratio threshold for TEXT column compaction. If hole_ratio >= threshold, rewrite LOB files; otherwise reuse existing LOB files.
@@ -1244,7 +1261,6 @@ dataNode:
   slot:
     slotCap: 16 # The maximum number of tasks(e.g. compaction, importing) allowed to run concurrently on a datanode
   clusteringCompaction:
-    memoryBufferRatio: 0.3 # The ratio of memory buffer of clustering compaction. Data larger than threshold will be flushed to storage.
     workPoolSize: 8 # worker pool size for one clustering compaction job.
   bloomFilterApplyParallelFactor: 2 # parallel factor when to apply pk to bloom filter, default to 2*CPU_CORE_NUM
   storage:
@@ -1410,7 +1426,15 @@ common:
   parquetStatsSkipIndex:
     enabled: true # whether to force one row group per cache cell and build the sealed-segment chunk skip index from parquet footer statistics. When enabled, packing is 1:1 even without usable statistics; disabling allows target-size packing. Takes effect only at startup (not refreshable): the flag decides the segment cache cell layout, which must not change while queries are running. Storage v2 segments only; manifest-based (v3) segments do not build this index yet.
   storageType: remote # please adjust in embedded Milvus: local, available values are [local, remote], value minio is deprecated, use remote instead
+  arrow:
+    ioThreadPoolCoefficient: -1 # Coefficient for the process-wide Arrow IO pool and shared storage Tokio blocking-thread limit. -1 uses common.arrow.dataNodeIOThreadPoolCoefficient on a dedicated DataNode and 1 elsewhere. Threads = max(1, CPU cores x coefficient), truncated to an integer and capped by common.arrow.ioThreadPoolMaxCapacity when > 0. 0 uses 8 threads and ignores the cap. Explicit coefficients must be finite and nonnegative. Requires restart.
+    dataNodeIOThreadPoolCoefficient: 4 # IO threads per CPU on a dedicated DataNode when common.arrow.ioThreadPoolCoefficient is -1. The common IO thread cap still applies. Requires restart.
   storage:
+    readerThreadPoolSize: -1 # Process-wide storage reader threads. -1 uses common.storage.dataNodeReaderThreadPoolCoefficient on a dedicated DataNode and zero elsewhere. Positive values up to 1024 also affect co-located readers. Zero cannot destroy an existing pool without a restart.
+    dataNodeReaderThreadPoolCoefficient: 4 # Reader threads per CPU on a dedicated DataNode when common.storage.readerThreadPoolSize is -1. Capped at 1024 threads. Requires restart.
+    readBatchCount: 4 # Divisor of the task read basis for each round, shared across concurrent readers.
+    writeBufferCoefficient: 4 # Divide the task's base memory budget by this positive integer and the number of output buffers. The default of 4 assigns a quarter to writes.
+    writerMemorySizeInMB: 32 # Estimated memory per open writer in MiB. Smaller output buffers and sorted outputs use local staging before parallel upload.
     manifestTransactionRetryLimit: 10 # Maximum number of retry attempts for V3 storage manifest transaction commits on optimistic concurrency conflicts
     stv2:
       splitSystemColumn:
@@ -1448,23 +1472,6 @@ common:
   # Valid values: [auto, avx512, avx2, avx, sse4_2]
   # This configuration is only used by querynode and indexnode, it selects CPU instruction set for Searching and Index-building.
   simdType: auto
-  # This parameter controls the write mode of the local disk, which is used to write temporary data downloaded from remote storage.
-  # Currently, only QueryNode uses 'common.diskWrite*' parameters. Support for other components will be added in the future.
-  # The options include 'direct' and 'buffered'. The default value is 'buffered'.
-  diskWriteMode: buffered
-  # Disk write buffer size in KB, used for both 'direct' and 'buffered' modes, default is 64KB.
-  # Current valid range is [4, 65536]. If the value is not aligned to 4KB, it will be rounded up to the nearest multiple of 4KB.
-  diskWriteBufferSizeKb: 64
-  diskWriteRateLimiter:
-    refillPeriodUs: 100000 # refill period in microseconds if disk rate limiter is enabled, default is 100000us (100ms)
-    avgKBps: 262144 # average kilobytes per second if disk rate limiter is enabled, default is 262144KB/s (256MB/s)
-    maxBurstKBps: 524288 # max burst kilobytes per second if disk rate limiter is enabled, default is 524288KB/s (512MB/s)
-    # amplification ratio for high priority tasks if disk rate limiter is enabled, value <= 0 means ratio limit is disabled.
-    # The ratio is the multiplication factor of the configured bandwidth.
-    # For example, if the rate limit is 100KB/s, and the high priority ratio is 2, then the high priority tasks will be limited to 200KB/s.
-    highPriorityRatio: -1
-    middlePriorityRatio: -1 # amplification ratio for middle priority tasks if disk rate limiter is enabled, value <= 0 means ratio limit is disabled
-    lowPriorityRatio: -1 # amplification ratio for low priority tasks if disk rate limiter is enabled, value <= 0 means ratio limit is disabled
   security:
     authorizationEnabled: false
     # Whether the metrics port (default 9091) requires root HTTP Basic authentication
@@ -1838,10 +1845,16 @@ streamingNode:
 # Any configuration related to query views.
 queryView:
   handoffPolicy:
-    type: linear # New query plan handoff policy: linear or immediate. Unknown values use immediate. Linear shifts traffic between Up Views with the same schema and greatest LoadInfoVersion when the source DataVersion meets the target's minimum_handoff_data_version. Legacy targets require the same DataVersion.
+    type: linear # New query plan handoff policy: linear, mirroringLinear or immediate. Unknown values use immediate. Linear shifts traffic between Up Views with the same schema and greatest LoadInfoVersion when the source DataVersion meets the target's minimum_handoff_data_version. Legacy targets require the same DataVersion.
     linear:
       duration: 30s # Linear handoff window from local Ready-to-Up. Sampled at transition; non-positive durations use immediate handoff for that transition.
-      initialRatio: 0.1 # Initial fraction of new plans routed to the target View, in [0,1). Sampled at transition; out-of-range values use immediate handoff for that transition.
+      initialRatio: 0.1 # Initial fraction of new plans routed to the target View, in [0,1). Sampled at transition; invalid values use immediate handoff for that transition.
+    mirroringLinear:
+      mirrorDuration: 30s # Duration of the initial mirror phase from local Ready-to-Up. Non-positive values skip mirroring.
+      mirrorRatio: 0.01 # Fraction of eligible plans mirrored by weighted round robin for each shard and target, starting with the first plan. Zero skips mirroring. Invalid values or values outside [0,1] use immediate handoff.
+      linearDuration: 30s # Duration of the linear shift after mirroring in mirroringLinear policy. Non-positive values skip the linear shift.
+      linearInitialRatio: 0.1 # Initial fraction of new plans routed to the target View when mirroringLinear enters its linear shift, in [0,1). Invalid values use immediate handoff.
+      timeout: 5s # Time allowed for the target to finish warming after the source wins. Non-positive values cancel it immediately.
   idfOracle:
     lazyLoadSealedStats: false # Whether QueryView IDF runtimes defer sealed BM25 resource discovery and stats materialization until the first BM25 search.
     sealedStatsLoadConcurrencyRatio: 4 # Maximum process-wide concurrency for loading sealed BM25 stats, expressed as a ratio of CPU cores.

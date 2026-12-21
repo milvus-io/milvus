@@ -16,6 +16,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -74,6 +75,7 @@ var (
 	PropertyFSAzureForceFlatNamespace = C.GoString(C.loon_properties_fs_azure_force_flat_namespace)
 
 	PropertyWriterPolicy             = C.GoString(C.loon_properties_writer_policy)
+	PropertyWriterBufferSize         = C.GoString(C.loon_properties_writer_buffer_size)
 	PropertyWriterFormat             = C.GoString(C.loon_properties_writer_format)
 	PropertyWriterSchemaBasedPattern = C.GoString(C.loon_properties_writer_schema_base_patterns)
 	PropertyWriterSchemaBasedFormats = "writer.split.schema_based.formats"
@@ -663,21 +665,8 @@ func AddLobFilesToTransaction(manifestPath string, storageConfig *indexpb.Storag
 
 	// add all LOB files
 	for _, lobFile := range lobFiles {
-		cPath := C.CString(lobFile.Path)
-
-		cLobFile := C.LoonLobFileInfo{
-			path:            cPath,
-			field_id:        C.int64_t(lobFile.FieldID),
-			total_rows:      C.int64_t(lobFile.TotalRows),
-			valid_rows:      C.int64_t(lobFile.ValidRows),
-			file_size_bytes: C.int64_t(lobFile.FileSizeBytes),
-		}
-
-		result := C.loon_transaction_add_lob_file(cTransactionHandle, &cLobFile)
-		C.free(unsafe.Pointer(cPath))
-
-		if err := HandleLoonFFIResult(result); err != nil {
-			return "", merr.WrapErrStorage(err, "failed to add LOB file %s", lobFile.Path)
+		if err := addLobFileToTransaction(cTransactionHandle, lobFile); err != nil {
+			return "", err
 		}
 	}
 
@@ -686,6 +675,59 @@ func AddLobFilesToTransaction(manifestPath string, storageConfig *indexpb.Storag
 		return "", merr.WrapErrStorage(err, "failed to commit transaction")
 	}
 	return newManifestPath, nil
+}
+
+func addLobFileToTransaction(handle C.LoonTransactionHandle, lobFile LobFileInfo) error {
+	var frees []unsafe.Pointer
+	defer func() {
+		for _, p := range frees {
+			C.free(p)
+		}
+	}()
+
+	cstr := func(s string) *C.char {
+		p := C.CString(s)
+		frees = append(frees, unsafe.Pointer(p))
+		return p
+	}
+
+	cLobFile := C.LoonLobFileInfo{
+		path:            cstr(lobFile.Path),
+		field_id:        C.int64_t(lobFile.FieldID),
+		total_rows:      C.int64_t(lobFile.TotalRows),
+		valid_rows:      C.int64_t(lobFile.ValidRows),
+		file_size_bytes: C.int64_t(lobFile.FileSizeBytes),
+		total_bytes:     C.int64_t(lobFile.TotalBytes),
+	}
+
+	if numProps := len(lobFile.Properties); numProps > 0 {
+		keys := make([]string, 0, numProps)
+		for k := range lobFile.Properties {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+
+		cKeysPtr := C.calloc(C.size_t(numProps), C.size_t(unsafe.Sizeof((*C.char)(nil))))
+		frees = append(frees, cKeysPtr)
+		cValsPtr := C.calloc(C.size_t(numProps), C.size_t(unsafe.Sizeof((*C.char)(nil))))
+		frees = append(frees, cValsPtr)
+
+		cKeys := unsafe.Slice((**C.char)(cKeysPtr), numProps)
+		cVals := unsafe.Slice((**C.char)(cValsPtr), numProps)
+		for i, k := range keys {
+			cKeys[i] = cstr(k)
+			cVals[i] = cstr(lobFile.Properties[k])
+		}
+		cLobFile.property_keys = (**C.char)(cKeysPtr)
+		cLobFile.property_values = (**C.char)(cValsPtr)
+		cLobFile.num_properties = C.uint32_t(numProps)
+	}
+
+	result := C.loon_transaction_add_lob_file(handle, &cLobFile)
+	if err := HandleLoonFFIResult(result); err != nil {
+		return merr.WrapErrStorage(err, "failed to add LOB file %s", lobFile.Path)
+	}
+	return nil
 }
 
 // GetManifestLobFiles retrieves LOB file information from a manifest.
@@ -708,13 +750,35 @@ func manifestLobFiles(cManifest *C.LoonManifest) []LobFileInfo {
 	if numFiles > 0 && cManifest.lob_files.files != nil {
 		// convert C array to Go slice
 		cFiles := unsafe.Slice(cManifest.lob_files.files, numFiles)
-		for _, cFile := range cFiles {
+		for i := range cFiles {
+			cFile := &cFiles[i]
+			var filePath string
+			if cFile.path != nil {
+				filePath = C.GoString(cFile.path)
+			}
+			var props map[string]string
+			if numProps := int(cFile.num_properties); numProps > 0 && cFile.property_keys != nil && cFile.property_values != nil {
+				cKeys := unsafe.Slice(cFile.property_keys, numProps)
+				cVals := unsafe.Slice(cFile.property_values, numProps)
+				props = make(map[string]string, numProps)
+				for j := range cKeys {
+					if cKeys[j] == nil || cVals[j] == nil {
+						continue
+					}
+					props[C.GoString(cKeys[j])] = C.GoString(cVals[j])
+				}
+				if len(props) == 0 {
+					props = nil
+				}
+			}
 			lobFiles = append(lobFiles, LobFileInfo{
-				Path:          C.GoString(cFile.path),
+				Path:          filePath,
 				FieldID:       int64(cFile.field_id),
 				TotalRows:     int64(cFile.total_rows),
 				ValidRows:     int64(cFile.valid_rows),
 				FileSizeBytes: int64(cFile.file_size_bytes),
+				TotalBytes:    int64(cFile.total_bytes),
+				Properties:    props,
 			})
 		}
 	}

@@ -222,9 +222,12 @@ TEST(ScalarIndexV3LoadTest, TypedStorageCleanupPrecedesFailedPlanCleanup) {
 
 TEST(ScalarIndexV3AsyncTest, HeapAndMmapPreserveValuesAndNulls) {
     const auto previous_mode = storage::FileWriter::GetMode();
-    auto restore_mode =
-        folly::makeGuard([&] { storage::FileWriter::SetMode(previous_mode); });
-    storage::FileWriter::SetMode(storage::FileWriter::WriteMode::DIRECT);
+    auto restore_mode = folly::makeGuard([&] {
+        storage::FileWriter::Configure(previous_mode,
+                                       storage::FileWriter::GetBufferSize());
+    });
+    storage::FileWriter::Configure(storage::FileWriter::WriteMode::DIRECT,
+                                   storage::FileWriter::GetBufferSize());
     milvus::OpContext context;
     context.runtime_load_priority = 1;
     for (bool use_async : {false, true}) {
@@ -748,9 +751,12 @@ TEST(ScalarIndexV3AsyncTest, CancelledPayloadDrainsAndPreparedLoaderRetries) {
 TEST(ScalarIndexV3LoadTest,
      BitmapCreateDefersTargetsAndCreatesIndependentReaders) {
     const auto old_mode = storage::FileWriter::GetMode();
-    auto restore_mode = folly::makeGuard(
-        [old_mode] { storage::FileWriter::SetMode(old_mode); });
-    storage::FileWriter::SetMode(storage::FileWriter::WriteMode::DIRECT);
+    auto restore_mode = folly::makeGuard([old_mode] {
+        storage::FileWriter::Configure(old_mode,
+                                       storage::FileWriter::GetBufferSize());
+    });
+    storage::FileWriter::Configure(storage::FileWriter::WriteMode::DIRECT,
+                                   storage::FileWriter::GetBufferSize());
     const auto& backend =
         ScalarReaderBackends().Get<std::string_view>("BitmapVarchar");
     std::vector<std::string> values;

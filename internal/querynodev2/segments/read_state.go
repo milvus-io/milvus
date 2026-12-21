@@ -72,6 +72,10 @@ func (s *sealedReadState) RowNum() int64 {
 	return s.native.RowNum()
 }
 
+func (s *sealedReadState) MemSize() int64 {
+	return s.native.MemSize()
+}
+
 // PinInitialReadState forks a freshly loaded base with the same schema and load scope.
 func (s *LocalSegment) PinInitialReadState(ctx context.Context, info *querypb.SegmentLoadInfo, collection *Collection) (ReadState, error) {
 	return s.prepareReadState(ctx, nil, info, collection, nil)
