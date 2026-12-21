@@ -116,7 +116,7 @@ func (policy *SingleCompactionPolicy) TriggerSegmentSortCompaction(
 		log.Warn(ctx, "fail to apply triggerSegmentSortCompaction, segment not healthy")
 		return nil
 	}
-	if policy.Meta.SegmentChangeCompactionExclusions(segment.GetCollectionID()).Contain(segmentID) && !policy.Meta.GroupSortCandidates(segment.GetCollectionID())[segmentID] {
+	if policy.Meta.IsSegmentChangeCompactionExcluded(segment.GetCollectionID(), segmentID) && !policy.Meta.GroupSortCandidates(segment.GetCollectionID())[segmentID] {
 		return nil
 	}
 

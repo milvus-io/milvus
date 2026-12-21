@@ -113,6 +113,13 @@ type Cluster interface {
 	// DropAnalyze drops an analysis task
 	DropAnalyze(nodeID int64, taskID int64) error
 
+	// CreateClusterRefresh creates a standalone 4-step ClusterStatsRefresh (Vector or Scalar) task
+	CreateClusterRefresh(nodeID int64, in *workerpb.ClusterRefreshRequest, collectionID int64, resource taskcommon.Resource) error
+	// QueryClusterRefresh queries the status of a ClusterStatsRefresh task
+	QueryClusterRefresh(nodeID int64, taskID int64) (*workerpb.ClusterRefreshResult, error)
+	// DropClusterRefresh drops a ClusterStatsRefresh task
+	DropClusterRefresh(nodeID int64, taskID int64) error
+
 	// CreateRefreshExternalCollectionTask dispatches a refresh-external-collection task to the worker
 	CreateRefreshExternalCollectionTask(nodeID int64, req *datapb.RefreshExternalCollectionTaskRequest, resource taskcommon.Resource) error
 	// QueryRefreshExternalCollectionTask queries the status of a refresh-external-collection task
@@ -920,6 +927,59 @@ func (c *cluster) DropAnalyze(nodeID int64, taskID int64) error {
 	properties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
 	properties.AppendTaskID(taskID)
 	properties.AppendType(taskcommon.Analyze)
+	return c.dropTask(nodeID, properties)
+}
+
+func (c *cluster) CreateClusterRefresh(nodeID int64, in *workerpb.ClusterRefreshRequest, collectionID int64, resource taskcommon.Resource) error {
+	properties := taskcommon.NewProperties(nil)
+	properties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
+	properties.AppendTaskID(in.GetTaskId())
+	properties.AppendType(taskcommon.ClusterStatsRefresh)
+	properties.AppendTaskSlot(in.GetTaskSlot())
+	properties.AppendTaskResource(resource)
+	properties.AppendTaskVersion(in.GetVersion())
+	c.appendCollection(properties, collectionID)
+	return c.createTask(nodeID, in, properties)
+}
+
+func (c *cluster) QueryClusterRefresh(nodeID int64, taskID int64) (*workerpb.ClusterRefreshResult, error) {
+	reqProperties := taskcommon.NewProperties(nil)
+	reqProperties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
+	reqProperties.AppendTaskID(taskID)
+	reqProperties.AppendType(taskcommon.ClusterStatsRefresh)
+	resp, err := c.queryTask(nodeID, reqProperties)
+	if err != nil {
+		return nil, err
+	}
+
+	resProperties := taskcommon.NewProperties(resp.GetProperties())
+	state, err := resProperties.GetTaskState()
+	if err != nil {
+		return nil, err
+	}
+	reason := resProperties.GetTaskReason()
+	if len(resp.GetPayload()) > 0 {
+		result := &workerpb.ClusterRefreshResult{}
+		if err := proto.Unmarshal(resp.GetPayload(), result); err != nil {
+			return nil, err
+		}
+		return result, nil
+	}
+	if state == taskcommon.Finished || state == taskcommon.Failed {
+		return nil, merr.WrapErrServiceInternalMsg("cluster refresh task %d finished without result payload", taskID)
+	}
+	return &workerpb.ClusterRefreshResult{
+		TaskId:     taskID,
+		State:      state,
+		FailReason: reason,
+	}, nil
+}
+
+func (c *cluster) DropClusterRefresh(nodeID int64, taskID int64) error {
+	properties := taskcommon.NewProperties(nil)
+	properties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
+	properties.AppendTaskID(taskID)
+	properties.AppendType(taskcommon.ClusterStatsRefresh)
 	return c.dropTask(nodeID, properties)
 }
 

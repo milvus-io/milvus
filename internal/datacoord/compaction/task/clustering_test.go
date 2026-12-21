@@ -417,7 +417,7 @@ func (s *ClusteringCompactionTaskSuite) TestCreateTaskOnWorker() {
 		s.Equal(datapb.CompactionTaskState_executing, task.GetTaskProto().GetState())
 	})
 
-	s.Run("CreateTaskOnWorker succeed, vector clustering key", func() {
+	s.Run("vector clustering on legacy ClusteringCompactionTask fails", func() {
 		task := s.generateBasicTask(true)
 		task.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_pipelining))
 		s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{
@@ -438,7 +438,7 @@ func (s *ClusteringCompactionTaskSuite) TestCreateTaskOnWorker() {
 		task.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_pipelining))
 		cluster := session.NewMockCluster(s.T())
 		task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())
-		s.Equal(datapb.CompactionTaskState_analyzing, task.GetTaskProto().GetState())
+		s.Equal(datapb.CompactionTaskState_failed, task.GetTaskProto().GetState())
 	})
 }
 

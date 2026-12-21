@@ -29,15 +29,21 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
+	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
+	datacoordkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
 type analyzeTaskSuite struct {
@@ -538,4 +544,288 @@ func (s *analyzeTaskSuite) TestDropTaskOnWorker() {
 		// This should complete successfully
 		at.DropTaskOnWorker(cluster)
 	})
+}
+
+func (s *analyzeTaskSuite) TestClusterStatsInitPricingThresholdAndAttemptRotation() {
+	origSegMax := Params.DataCoordCfg.SegmentMaxSize.SwapTempValue("1")
+	defer Params.DataCoordCfg.SegmentMaxSize.SwapTempValue(origSegMax)
+	origMult := Params.DataCoordCfg.ClusterIndexInitDataSizeMultiplierLimit.SwapTempValue("10")
+	defer Params.DataCoordCfg.ClusterIndexInitDataSizeMultiplierLimit.SwapTempValue(origMult)
+
+	scope := &clusteringpb.ClusterScope{
+		CollectionId: s.collID,
+		PartitionId:  s.partID,
+		Channel:      "ch0",
+		FieldId:      s.fieldID,
+	}
+	initPath := metautil.BuildClusterStatsSnapshotAttemptPath("files", s.collID, s.partID, "ch0", s.fieldID, 888, 1, "att0")
+	clusterInitTask := &indexpb.AnalyzeTask{
+		TaskID:              888,
+		CollectionID:        s.collID,
+		PartitionID:         s.partID,
+		FieldID:             s.fieldID,
+		FieldName:           "vector_field",
+		FieldType:           schemapb.DataType_FloatVector,
+		Dim:                 128,
+		SegmentIDs:          []int64{101, 102},
+		State:               indexpb.JobState_JobStateInit,
+		Scope:               scope,
+		CandidateSnapshot:   &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 1, Path: initPath},
+		ClusterGroupIdBegin: 889,
+		IsManual:            true, // manual trigger MUST NOT bypass 10 * max_segment_size!
+	}
+
+	// 1. Verify 10% trainSampleRatio pricing on target column (vs 100% legacy Analyze pricing).
+	at := NewAnalyzeTask(clusterInitTask, s.mt, s.am)
+	legacyAt := NewAnalyzeTask(&indexpb.AnalyzeTask{
+		TaskID:       887,
+		CollectionID: s.collID,
+		PartitionID:  s.partID,
+		FieldID:      s.fieldID,
+		FieldType:    schemapb.DataType_FloatVector,
+		SegmentIDs:   []int64{101, 102},
+	}, s.mt, s.am)
+	fullFieldBytes := int64(3000 * 128 * 4)
+	s.Equal(taskresource.ClusterStatsInit(fullFieldBytes, 0.10), at.GetTaskResource())
+	s.Equal(taskresource.Analyze(fullFieldBytes), legacyAt.GetTaskResource())
+
+	// 2. Admission threshold is computed via initDataSizeMultiplierLimit (10 * 1 MiB = 10 MiB);
+	// once admitted, dispatch does NOT re-check byte threshold and only retires without snapshot when no live sorted L1 rows remain.
+	s.Equal(int64(10<<20), RequiredClusterInitBytes(1<<20))
+	emptyPartTask := &indexpb.AnalyzeTask{
+		TaskID:              888,
+		CollectionID:        s.collID,
+		PartitionID:         999999, // partition has zero eligible sorted L1 segments
+		FieldID:             s.fieldID,
+		FieldName:           "vector_field",
+		FieldType:           schemapb.DataType_FloatVector,
+		Dim:                 128,
+		SegmentIDs:          []int64{},
+		State:               indexpb.JobState_JobStateInit,
+		Scope:               &clusteringpb.ClusterScope{CollectionId: s.collID, PartitionId: 999999, Channel: "ch0", FieldId: s.fieldID},
+		CandidateSnapshot:   &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 1, Path: initPath},
+		ClusterGroupIdBegin: 889,
+		IsManual:            true,
+	}
+	catalog := catalogmocks.NewGenericCatalog(s.T())
+	catalog.EXPECT().Update(mock.Anything, mock.Anything).Return(nil)
+	am := &AnalyzeMeta{
+		Ctx:     context.Background(),
+		Catalog: catalog,
+		Tasks:   map[int64]*indexpb.AnalyzeTask{888: emptyPartTask},
+	}
+	atEmpty := NewAnalyzeTask(emptyPartTask, s.mt, am)
+	atEmpty.CreateTaskOnWorker(1, session.NewMockCluster(s.T()), atEmpty.GetTaskResource())
+	s.Equal(indexpb.JobState_JobStateFinished, atEmpty.GetState())
+	s.Nil(am.GetTask(888).GetPublishedSnapshot())
+
+	// 3. With >= 10 * max_segment_size (12 MiB StorageV3 segment), dispatch rotates 7-level <analyze_version> attempt UUID
+	// and populates V3 ManifestPath + 384 max_active_groups + 10% train_sample_ratio.
+	s.mt.Segments.SetSegment(109, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             109,
+		CollectionID:   s.collID,
+		PartitionID:    s.partID,
+		InsertChannel:  "ch0",
+		Level:          datapb.SegmentLevel_L1,
+		IsSorted:       true,
+		State:          commonpb.SegmentState_Flushed,
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   "files/insert_log/1/2/109/_metadata/manifest-1.avro",
+		NumOfRows:      25000,
+		Binlogs: []*datapb.FieldBinlog{{
+			FieldID:     0,
+			ChildFields: []int64{s.fieldID},
+			Binlogs:     []*datapb.Binlog{{LogID: 9001, LogSize: 12 << 20, MemorySize: 12 << 20}},
+		}},
+	}))
+	defer s.mt.Segments.DropSegment(109)
+
+	readyTask := &indexpb.AnalyzeTask{
+		TaskID:              890,
+		CollectionID:        s.collID,
+		PartitionID:         s.partID,
+		FieldID:             s.fieldID,
+		FieldName:           "vector_field",
+		FieldType:           schemapb.DataType_FloatVector,
+		Dim:                 128,
+		SegmentIDs:          []int64{109},
+		State:               indexpb.JobState_JobStateInit,
+		Scope:               scope,
+		CandidateSnapshot:   &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 1, Path: metautil.BuildClusterStatsSnapshotAttemptPath("files", s.collID, s.partID, "ch0", s.fieldID, 890, 1, "att0")},
+		ClusterGroupIdBegin: 891,
+	}
+	am.Tasks[890] = readyTask
+	worker := session.NewMockCluster(s.T())
+	var dispatchedPath string
+	worker.EXPECT().CreateAnalyze(int64(81), mock.MatchedBy(func(r *workerpb.AnalyzeRequest) bool {
+		analyzeVer, ok := metautil.ParseClusterSnapshotRefAnalyzeVersion(r.GetCandidateSnapshot())
+		return ok &&
+			analyzeVer == 890 &&
+			r.GetCandidateSnapshot().GetPath() != readyTask.GetCandidateSnapshot().GetPath() &&
+			r.GetMaxActiveGroups() == 384 &&
+			r.GetTrainSampleRatio() == 0.10 &&
+			r.GetSegmentStats()[109].GetManifestPath() == "files/insert_log/1/2/109/_metadata/manifest-1.avro" &&
+			len(r.GetSegmentStats()[109].GetLogIDs()) == 0
+	}), mock.Anything).Run(func(_ int64, r *workerpb.AnalyzeRequest, _ taskcommon.Resource) {
+		dispatchedPath = r.GetCandidateSnapshot().GetPath()
+	}).Return(nil).Once()
+
+	atReady := NewAnalyzeTask(readyTask, s.mt, am)
+	atReady.CreateTaskOnWorker(81, worker, atReady.GetTaskResource())
+	s.Equal(indexpb.JobState_JobStateInProgress, atReady.GetState())
+
+	// 4. Worker leaves (ErrNodeNotFound) -> QueryTaskOnWorker resets to Init and next dispatch rotates attempt UUID again.
+	worker.EXPECT().QueryAnalyze(int64(81), mock.Anything).Return(nil, merr.ErrNodeNotFound).Once()
+	worker.EXPECT().DropAnalyze(int64(81), int64(890)).Return(merr.ErrNodeNotFound).Once()
+	atReady.QueryTaskOnWorker(worker)
+	s.Equal(indexpb.JobState_JobStateInit, atReady.GetState())
+
+	worker.EXPECT().CreateAnalyze(int64(82), mock.MatchedBy(func(r *workerpb.AnalyzeRequest) bool {
+		analyzeVer, ok := metautil.ParseClusterSnapshotRefAnalyzeVersion(r.GetCandidateSnapshot())
+		return ok && analyzeVer == 890 && r.GetVersion() == 2 && r.GetCandidateSnapshot().GetPath() != dispatchedPath
+	}), mock.Anything).Return(nil).Once()
+	atReady.CreateTaskOnWorker(82, worker, atReady.GetTaskResource())
+	s.Equal(indexpb.JobState_JobStateInProgress, atReady.GetState())
+}
+
+func (s *analyzeTaskSuite) TestAbortClusterTaskVerifiesScopeOwnership() {
+	ctx := context.Background()
+	scope := &clusteringpb.ClusterScope{CollectionId: 2, PartitionId: 3, FieldId: 4, Channel: "ch"}
+	task := &indexpb.AnalyzeTask{
+		TaskID:       12,
+		CollectionID: 2,
+		PartitionID:  3,
+		FieldID:      4,
+		Scope:        scope,
+		CandidateSnapshot: &clusteringpb.ClusterSnapshotRef{
+			Scope:   scope,
+			Version: 1,
+			Path:    metautil.BuildClusterStatsSnapshotAttemptPath("files", 2, 3, "ch", 4, 12, 1, "att12"),
+		},
+		State: indexpb.JobState_JobStateInit,
+	}
+	catalog := catalogmocks.NewGenericCatalog(s.T())
+	catalog.EXPECT().Get(mock.Anything, metastore.AnalyzeTaskType, []string{"12"}).Return(task, metastore.Revision(1), nil).Once()
+	m := &AnalyzeMeta{Ctx: ctx, Catalog: catalog, Tasks: make(map[int64]*indexpb.AnalyzeTask)}
+	otherScope := &clusteringpb.ClusterScope{CollectionId: 2, PartitionId: 3, FieldId: 5, Channel: "ch"}
+	s.Error(m.AbortClusterTask(ctx, 12, otherScope, func(int64) { s.FailNow("mismatched owner must not abort") }))
+	aborted := false
+	catalog.EXPECT().Update(mock.Anything, mock.MatchedBy(func(a metastore.UpdateAction) bool {
+		t, ok := a.Entry.(*indexpb.AnalyzeTask)
+		return ok && a.Type == metastore.ActionUpdate && aborted && t.GetState() == indexpb.JobState_JobStateFailed
+	})).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mock.MatchedBy(func(a metastore.UpdateAction) bool { return a.Type == metastore.ActionDelete })).Return(nil).Once()
+	s.Require().NoError(m.AbortClusterTask(ctx, 12, scope, func(id int64) { s.Equal(int64(12), id); aborted = true }))
+	s.Nil(m.GetTask(12))
+}
+
+func (s *analyzeTaskSuite) TestClusterStatsInitPricingMatchesDispatchedSegmentSet() {
+	ctx := context.Background()
+	origSegMax := Params.DataCoordCfg.SegmentMaxSize.SwapTempValue("1")
+	defer Params.DataCoordCfg.SegmentMaxSize.SwapTempValue(origSegMax)
+	origMult := Params.DataCoordCfg.ClusterIndexInitDataSizeMultiplierLimit.SwapTempValue("10")
+	defer Params.DataCoordCfg.ClusterIndexInitDataSizeMultiplierLimit.SwapTempValue(origMult)
+
+	memKV := meta.NewMetaMemoryKV()
+	realCat := datacoordkv.NewCatalog(memKV, "")
+	store := metacache.NewMetaStore(realCat)
+	mt, err := meta.NewMeta(ctx, realCat, nil, store, nil, func(context.Context, []int64) (meta.SegmentIndexCatalog, meta.CompactionProtection, error) {
+		return nil, nil, nil
+	})
+	s.Require().NoError(err)
+	mt.DataViewManager = dataview.NewManager(realCat, nil)
+
+	schema := s.mt.GetCollection(s.collID).Schema
+	mt.AddCollection(&meta.CollectionInfo{
+		ID:            s.collID,
+		Schema:        schema,
+		Properties:    []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "600"}},
+		Partitions:    []int64{s.partID},
+		VChannelNames: []string{"ch0"},
+	})
+	_, err = mt.DataViewManager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{
+		CollectionID: s.collID,
+		VChannels:    []string{"ch0"},
+	})
+	s.Require().NoError(err)
+
+	// Segment 109 (12 MiB) exists when GetTaskResource() prices the task.
+	seg109 := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:            109,
+		CollectionID:  s.collID,
+		PartitionID:   s.partID,
+		InsertChannel: "ch0",
+		Level:         datapb.SegmentLevel_L1,
+		IsSorted:      true,
+		State:         commonpb.SegmentState_Flushed,
+		NumOfRows:     25000,
+		Binlogs: []*datapb.FieldBinlog{{
+			FieldID: s.fieldID,
+			Binlogs: []*datapb.Binlog{{LogID: 9001, LogSize: 12 << 20, MemorySize: 12 << 20}},
+		}},
+	})
+	s.Require().NoError(mt.AddSegment(ctx, seg109))
+	_, err = mt.DataViewManager.RecomputeNow(ctx, s.collID, mt.LoadableProjection)
+	s.Require().NoError(err)
+
+	scope := &clusteringpb.ClusterScope{
+		CollectionId: s.collID,
+		PartitionId:  s.partID,
+		Channel:      "ch0",
+		FieldId:      s.fieldID,
+	}
+	am, err := NewAnalyzeMeta(ctx, realCat)
+	s.Require().NoError(err)
+	taskProto := &indexpb.AnalyzeTask{
+		TaskID:              991,
+		CollectionID:        s.collID,
+		PartitionID:         s.partID,
+		FieldID:             s.fieldID,
+		FieldName:           "vector_field",
+		FieldType:           schemapb.DataType_FloatVector,
+		Dim:                 128,
+		SegmentIDs:          []int64{109},
+		State:               indexpb.JobState_JobStateInit,
+		Scope:               scope,
+		CandidateSnapshot:   &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 1, Path: metautil.BuildClusterStatsSnapshotAttemptPath("files", s.collID, s.partID, "ch0", s.fieldID, 991, 1, "att0")},
+		ClusterGroupIdBegin: 992,
+	}
+	s.Require().NoError(am.AddAnalyzeTask(taskProto))
+
+	at := NewAnalyzeTask(taskProto, mt, am)
+	pricedRes := at.GetTaskResource()
+	expectedSeg109FieldBytes := taskresource.EstimateFieldSize(seg109, schema, s.fieldID)
+	s.Equal(taskresource.ClusterStatsInit(expectedSeg109FieldBytes, 0.10), pricedRes)
+
+	// Flush a large 24 MiB segment 110 AFTER GetTaskResource() cached the memory reservation, BEFORE CreateTaskOnWorker runs!
+	seg110 := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:            110,
+		CollectionID:  s.collID,
+		PartitionID:   s.partID,
+		InsertChannel: "ch0",
+		Level:         datapb.SegmentLevel_L1,
+		IsSorted:      true,
+		State:         commonpb.SegmentState_Flushed,
+		NumOfRows:     50000,
+		Binlogs: []*datapb.FieldBinlog{{
+			FieldID: s.fieldID,
+			Binlogs: []*datapb.Binlog{{LogID: 9002, LogSize: 24 << 20, MemorySize: 24 << 20}},
+		}},
+	})
+	s.Require().NoError(mt.AddSegment(ctx, seg110))
+	_, err = mt.DataViewManager.RecomputeNow(ctx, s.collID, mt.LoadableProjection)
+	s.Require().NoError(err)
+
+	// Dispatched AnalyzeRequest MUST contain ONLY priced segment [109] (not unpriced [110])!
+	worker := session.NewMockCluster(s.T())
+	worker.EXPECT().CreateAnalyze(int64(91), mock.MatchedBy(func(r *workerpb.AnalyzeRequest) bool {
+		_, has109 := r.GetSegmentStats()[109]
+		_, has110 := r.GetSegmentStats()[110]
+		return len(r.GetSegmentStats()) == 1 && has109 && !has110 &&
+			r.GetCollectionTtlSeconds() == 600 && len(r.GetSegments()) == 1 &&
+			r.GetSegments()[0].GetSegmentID() == 109 && len(r.GetSegments()[0].GetFieldBinlogs()) == 1
+	}), pricedRes).Return(nil).Once()
+
+	at.CreateTaskOnWorker(91, worker, pricedRes)
+	s.Equal(indexpb.JobState_JobStateInProgress, at.GetState())
 }

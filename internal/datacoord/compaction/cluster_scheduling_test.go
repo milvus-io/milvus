@@ -1,0 +1,819 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package compaction
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/allocator"
+	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
+	"github.com/milvus-io/milvus/internal/datacoord/compaction/view"
+	"github.com/milvus-io/milvus/internal/datacoord/index"
+	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/session"
+	globaltask "github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+)
+
+func TestCompactionQueueClusterShuffleL1AheadOfL2AndPlanIDAscTieBreak(t *testing.T) {
+	mkShuffle := func(planID int64, targetGID int64) ctask.CompactionTask {
+		var targets []int64
+		if targetGID > 0 {
+			targets = []int64{targetGID}
+		}
+		return ctask.NewClusterShuffleTask(&datapb.CompactionTask{
+			PlanID:                planID,
+			Type:                  datapb.CompactionType_ClusterShuffleCompaction,
+			State:                 datapb.CompactionTaskState_pipelining,
+			TargetClusterGroupIds: targets,
+		}, nil, nil, nil, nil, nil)
+	}
+
+	for _, p := range []struct {
+		name string
+		fn   Prioritizer
+	}{
+		{name: "LevelPrioritizer", fn: LevelPrioritizer},
+		{name: "MixFirstPrioritizer", fn: MixFirstPrioritizer},
+	} {
+		t.Run(p.name, func(t *testing.T) {
+			q := NewCompactionQueue(16, p.fn)
+
+			// Enqueue L2 Shuffle tasks out of PlanID order (PlanID 103, 101, 102)
+			// plus L1 Shuffle tasks (PlanID 202, 201).
+			// Expected dequeue order for tiered prioritizers:
+			// 1. All L1 Shuffle tasks (TargetClusterGroupId == 0) ordered by PlanID ASC: 201, 202
+			// 2. All L2 Shuffle tasks (TargetClusterGroupId > 0) ordered by PlanID ASC: 101, 102, 103
+			for _, task := range []ctask.CompactionTask{
+				mkShuffle(103, 503),
+				mkShuffle(202, 0),
+				mkShuffle(101, 501),
+				mkShuffle(201, 0),
+				mkShuffle(102, 502),
+			} {
+				require.NoError(t, q.Enqueue(task))
+			}
+
+			var gotPlanIDs []int64
+			for q.Len() > 0 {
+				next, err := q.Dequeue()
+				require.NoError(t, err)
+				gotPlanIDs = append(gotPlanIDs, next.GetTaskProto().GetPlanID())
+			}
+			require.Equal(t, []int64{201, 202, 101, 102, 103}, gotPlanIDs)
+		})
+	}
+
+	t.Run("DefaultPrioritizerPurePlanIDNoInversion", func(t *testing.T) {
+		q := NewCompactionQueue(16, DefaultPrioritizer)
+		l0Task := ctask.NewL0CompactionTask(&datapb.CompactionTask{
+			PlanID: 90,
+			Type:   datapb.CompactionType_Level0DeleteCompaction,
+		}, nil, nil, nil)
+		mixTask := ctask.NewMixCompactionTask(&datapb.CompactionTask{
+			PlanID: 150,
+			Type:   datapb.CompactionType_MixCompaction,
+		}, nil, nil, nil, nil)
+
+		for _, task := range []ctask.CompactionTask{
+			mkShuffle(202, 0),
+			mixTask,
+			mkShuffle(103, 503),
+			l0Task,
+			mkShuffle(101, 501),
+		} {
+			require.NoError(t, q.Enqueue(task))
+		}
+
+		var gotPlanIDs []int64
+		for q.Len() > 0 {
+			next, err := q.Dequeue()
+			require.NoError(t, err)
+			gotPlanIDs = append(gotPlanIDs, next.GetTaskProto().GetPlanID())
+		}
+		// DefaultPrioritizer uses PlanID uniformly so ClusterShuffleCompaction (PlanID 101, 103, 202)
+		// never jumps ahead of earlier L0 (PlanID 90) or Mix (PlanID 150) tasks via fixed 50/51 constants.
+		require.Equal(t, []int64{90, 101, 103, 150, 202}, gotPlanIDs)
+	})
+}
+
+func TestEnqueueRequiredBypassesSoftCapacity(t *testing.T) {
+	q := NewCompactionQueue(1, DefaultPrioritizer)
+	t1 := ctask.NewMixCompactionTask(&datapb.CompactionTask{
+		PlanID: 1,
+		Type:   datapb.CompactionType_MixCompaction,
+	}, nil, nil, nil, nil)
+	t2 := ctask.NewMixCompactionTask(&datapb.CompactionTask{
+		PlanID: 2,
+		Type:   datapb.CompactionType_SortCompaction,
+	}, nil, nil, nil, nil)
+
+	require.NoError(t, q.Enqueue(t1))
+	require.Error(t, q.Enqueue(t2))
+	q.EnqueueRequired(t2)
+	require.Equal(t, 2, q.Len())
+}
+
+func TestInspectorEnqueueRegistersInflightAndAllowsUnboundedScopeConcurrency(t *testing.T) {
+	ctx := context.Background()
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+
+	ckField := &schemapb.FieldSchema{FieldID: 101, Name: "ck", DataType: schemapb.DataType_Int64, IsClusteringKey: true}
+	schema := &schemapb.CollectionSchema{
+		Name: "sched_cluster_coll",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			ckField,
+		},
+	}
+	mt.AddCollection(&meta.CollectionInfo{
+		ID:            10,
+		Schema:        schema,
+		Partitions:    []int64{20},
+		VChannelNames: []string{"ch-1"},
+	})
+	scope := &clusteringpb.ClusterScope{CollectionId: 10, PartitionId: 20, Channel: "ch-1", FieldId: 101}
+
+	// Add 6 sorted L1 segments (to verify >4 concurrent L1 Shuffles on one scope without any per-scope cap!)
+	// plus 2 L2 segments in group 801 (versions 2 and 4) for routine L2 MixCompaction.
+	for i := int64(1); i <= 6; i++ {
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 1000 + i, CollectionID: 10, PartitionID: 20, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, IsSorted: true, NumOfRows: 100,
+			Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: i, EntriesNum: 100}}}},
+		})))
+	}
+	for idx, ver := range []int64{2, 4} {
+		segID := int64(2001 + idx)
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: segID, CollectionID: 10, PartitionID: 20, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L2, IsSorted: true, NumOfRows: 100,
+			ClusterGroupId: 801, ClusterSnapshotVersion: ver,
+			Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 100 + segID, EntriesNum: 100}}}},
+		})))
+	}
+
+	taskMeta, err := ctask.NewCompactionTaskMeta(ctx, mt.Catalog)
+	require.NoError(t, err)
+	var nextID atomic.Int64
+	nextID.Store(5000)
+	alloc := allocator.NewMockAllocator(t)
+	alloc.EXPECT().AllocID(mock.Anything).RunAndReturn(func(context.Context) (int64, error) {
+		return nextID.Add(1), nil
+	}).Maybe()
+	alloc.EXPECT().AllocN(mock.Anything).RunAndReturn(func(n int64) (int64, int64, error) {
+		begin := nextID.Add(max(int64(1), n)) - max(int64(1), n) + 1
+		return begin, begin + max(int64(1), n), nil
+	}).Maybe()
+	alloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(1000), nil).Maybe()
+	scheduler := globaltask.NewMockGlobalScheduler(t)
+
+	inspector := &Inspector{
+		meta:               mt,
+		allocator:          alloc,
+		compactionTaskMeta: taskMeta,
+		scheduler:          scheduler,
+		executingTasks:     make(map[int64]ctask.CompactionTask),
+		cleaningTasks:      make(map[int64]ctask.CompactionTask),
+		queueTasks:         NewCompactionQueue(32, DefaultPrioritizer),
+		stopCh:             make(chan struct{}),
+	}
+	defer inspector.Stop()
+
+	// Enqueue 6 concurrent L1 Shuffles on the exact same scope (no per-scope concurrency cap!).
+	for i := int64(1); i <= 6; i++ {
+		require.NoError(t, inspector.EnqueueCompaction(&datapb.CompactionTask{
+			PlanID:             500 + i,
+			TriggerID:          1,
+			Type:               datapb.CompactionType_ClusterShuffleCompaction,
+			CollectionID:       10,
+			PartitionID:        20,
+			Channel:            "ch-1",
+			InputSegments:      []int64{1000 + i},
+			Schema:             schema,
+			ClusteringKeyField: ckField,
+			RouteSnapshot: &clusteringpb.ClusterSnapshotRef{
+				Scope:   scope,
+				Version: 5,
+				Path:    "files/cluster_snapshot/10/20/ch-1/101/1/5-att5/snapshot",
+			},
+		}))
+	}
+	require.Len(t, taskMeta.ActiveL1ClusterShufflePlanIDs(scope), 6)
+	require.EqualValues(t, 5, mt.DeltaLedger().MinInflightVersion(scope, 10))
+
+	// Enqueue a routine L2 MixCompaction on group 801 (versions 2 and 4 -> baseVer = 2).
+	require.NoError(t, inspector.EnqueueCompaction(&datapb.CompactionTask{
+		PlanID:        601,
+		TriggerID:     2,
+		Type:          datapb.CompactionType_MixCompaction,
+		CollectionID:  10,
+		PartitionID:   20,
+		Channel:       "ch-1",
+		InputSegments: []int64{2001, 2002},
+		Schema:        schema,
+	}))
+	require.EqualValues(t, 2, mt.DeltaLedger().MinInflightVersion(scope, 10),
+		"routine L2 MixCompaction must register min(input.cluster_snapshot_version) in DeltaLedger")
+
+	// Dequeue all 7 tasks and invoke Clean() -> both CompactionTaskMeta and DeltaLedger in-flight tracking clear cleanly.
+	require.Equal(t, 7, inspector.queueTasks.Len())
+	for inspector.queueTasks.Len() > 0 {
+		next, dErr := inspector.queueTasks.Dequeue()
+		require.NoError(t, dErr)
+		require.True(t, next.Clean())
+	}
+	require.Empty(t, taskMeta.ActiveL1ClusterShufflePlanIDs(scope))
+	require.EqualValues(t, 10, mt.DeltaLedger().MinInflightVersion(scope, 10))
+}
+
+func TestInspectorSchedulePreservesDeferredEnqueueRequiredTasksAboveCapacity(t *testing.T) {
+	ctx := context.Background()
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	taskMeta, err := ctask.NewCompactionTaskMeta(ctx, mt.Catalog)
+	require.NoError(t, err)
+
+	var dispatched []int64
+	scheduler := globaltask.NewMockGlobalScheduler(t)
+	scheduler.EXPECT().Enqueue(mock.Anything).Run(func(tk globaltask.Task) {
+		dispatched = append(dispatched, tk.GetTaskID())
+	}).Maybe()
+
+	inspector := &Inspector{
+		meta:               mt,
+		compactionTaskMeta: taskMeta,
+		scheduler:          scheduler,
+		executingTasks:     make(map[int64]ctask.CompactionTask),
+		cleaningTasks:      make(map[int64]ctask.CompactionTask),
+		queueTasks:         NewCompactionQueue(1, DefaultPrioritizer), // soft capacity = 1
+		stopCh:             make(chan struct{}),
+	}
+	defer inspector.Stop()
+
+	// An L0 delete compaction is currently executing on ch-1, deferring any SortCompaction on ch-1.
+	inspector.executingTasks[700] = ctask.NewL0CompactionTask(&datapb.CompactionTask{
+		PlanID:  700,
+		Type:    datapb.CompactionType_Level0DeleteCompaction,
+		Channel: "ch-1",
+		State:   datapb.CompactionTaskState_executing,
+	}, nil, mt, taskMeta)
+
+	// Admit TWO required Private Sort / recovered tasks via submitTaskWithCap(..., true), exceeding capacity=1.
+	s1 := ctask.NewMixCompactionTask(&datapb.CompactionTask{
+		PlanID:  701,
+		Type:    datapb.CompactionType_SortCompaction,
+		Channel: "ch-1",
+		State:   datapb.CompactionTaskState_pipelining,
+	}, nil, mt, taskMeta, nil)
+	s2 := ctask.NewMixCompactionTask(&datapb.CompactionTask{
+		PlanID:  702,
+		Type:    datapb.CompactionType_SortCompaction,
+		Channel: "ch-1",
+		State:   datapb.CompactionTaskState_pipelining,
+	}, nil, mt, taskMeta, nil)
+	require.NoError(t, inspector.submitTaskWithCap(s1, true))
+	require.NoError(t, inspector.submitTaskWithCap(s2, true))
+	require.Equal(t, 2, inspector.queueTasks.Len())
+
+	// First schedule pass: both tasks are deferred by executing L0 on ch-1; NEITHER may be dropped!
+	selected := inspector.schedule()
+	require.Empty(t, selected)
+	require.Equal(t, 2, inspector.queueTasks.Len(), "deferred EnqueueRequired tasks must not be dropped past soft capacity")
+
+	// Clear L0 exclusion and run second schedule pass: BOTH PlanIDs 701 and 702 must dispatch!
+	delete(inspector.executingTasks, 700)
+	selected = inspector.schedule()
+	require.Len(t, selected, 2)
+	require.Equal(t, []int64{701, 702}, dispatched)
+}
+
+func TestRemoveTasksByChannelReleasesClusterShuffleAndDeltaLedgerInflight(t *testing.T) {
+	ctx := context.Background()
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	taskMeta, err := ctask.NewCompactionTaskMeta(ctx, mt.Catalog)
+	require.NoError(t, err)
+
+	ckField := &schemapb.FieldSchema{FieldID: 101, Name: "ck", DataType: schemapb.DataType_Int64, IsClusteringKey: true}
+	schema := &schemapb.CollectionSchema{
+		Name: "rm_chan_coll",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			ckField,
+		},
+	}
+	mt.AddCollection(&meta.CollectionInfo{
+		ID:            10,
+		Schema:        schema,
+		Partitions:    []int64{20},
+		VChannelNames: []string{"ch-1"},
+	})
+	scope := &clusteringpb.ClusterScope{CollectionId: 10, PartitionId: 20, Channel: "ch-1", FieldId: 101}
+	for idx, gid := range []int64{501, 502} {
+		segID := int64(3001 + idx)
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: segID, CollectionID: 10, PartitionID: 20, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L2, IsSorted: true, NumOfRows: 100,
+			ClusterGroupId: gid, ClusterSnapshotVersion: int64(idx + 1),
+			Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: segID, EntriesNum: 100}}}},
+		})))
+	}
+
+	var nextID atomic.Int64
+	nextID.Store(8000)
+	alloc := allocator.NewMockAllocator(t)
+	alloc.EXPECT().AllocID(mock.Anything).RunAndReturn(func(context.Context) (int64, error) {
+		return nextID.Add(1), nil
+	}).Maybe()
+	alloc.EXPECT().AllocN(mock.Anything).RunAndReturn(func(n int64) (int64, int64, error) {
+		begin := nextID.Add(max(int64(1), n)) - max(int64(1), n) + 1
+		return begin, begin + max(int64(1), n), nil
+	}).Maybe()
+	alloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(1000), nil).Maybe()
+
+	scheduler := globaltask.NewMockGlobalScheduler(t)
+	scheduler.EXPECT().Enqueue(mock.Anything).Return().Once()
+	scheduler.EXPECT().AbortAndRemoveTask(int64(801)).Return().Once()
+
+	inspector := &Inspector{
+		meta:               mt,
+		allocator:          alloc,
+		compactionTaskMeta: taskMeta,
+		scheduler:          scheduler,
+		executingTasks:     make(map[int64]ctask.CompactionTask),
+		cleaningTasks:      make(map[int64]ctask.CompactionTask),
+		queueTasks:         NewCompactionQueue(16, DefaultPrioritizer),
+		stopCh:             make(chan struct{}),
+	}
+	defer inspector.Stop()
+
+	// Task 801: L2 Shuffle on group 501 (baseVer=1), scheduled into executingTasks.
+	require.NoError(t, inspector.EnqueueCompaction(&datapb.CompactionTask{
+		PlanID:                801,
+		TriggerID:             1,
+		Type:                  datapb.CompactionType_ClusterShuffleCompaction,
+		CollectionID:          10,
+		PartitionID:           20,
+		Channel:               "ch-1",
+		InputSegments:         []int64{3001},
+		Schema:                schema,
+		ClusteringKeyField:    ckField,
+		TargetClusterGroupIds: []int64{501},
+		RouteSnapshot:         &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 1, Path: "files/cluster_snapshot/10/20/ch-1/101/1/1-a/snapshot"},
+	}))
+	require.Len(t, inspector.schedule(), 1)
+
+	// Task 802: L2 Shuffle on groups [502, 503] (baseVer=2), remaining in queueTasks.
+	require.NoError(t, inspector.EnqueueCompaction(&datapb.CompactionTask{
+		PlanID:                802,
+		TriggerID:             1,
+		Type:                  datapb.CompactionType_ClusterShuffleCompaction,
+		CollectionID:          10,
+		PartitionID:           20,
+		Channel:               "ch-1",
+		InputSegments:         []int64{3002},
+		Schema:                schema,
+		ClusteringKeyField:    ckField,
+		TargetClusterGroupIds: []int64{502, 503},
+		RouteSnapshot:         &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 2, Path: "files/cluster_snapshot/10/20/ch-1/101/1/2-a/snapshot"},
+	}))
+
+	require.False(t, taskMeta.AdmitClusterShuffle(scope, 9991, 501))
+	require.False(t, taskMeta.AdmitClusterShuffle(scope, 9992, 502))
+	require.False(t, taskMeta.AdmitClusterShuffle(scope, 9993, 504, 503), "multi-group batch overlapping busy group 503 must be rejected")
+	require.EqualValues(t, 1, mt.DeltaLedger().MinInflightVersion(scope, 5))
+
+	inspector.RemoveTasksByChannel("ch-1")
+
+	require.EqualValues(t, 5, mt.DeltaLedger().MinInflightVersion(scope, 5),
+		"RemoveTasksByChannel must release DeltaLedger inflight watermarks for both queued and executing tasks")
+	require.True(t, taskMeta.AdmitClusterShuffle(scope, 9991, 501),
+		"RemoveTasksByChannel must release L2 group 501 single-flight tracking")
+	require.True(t, taskMeta.AdmitClusterShuffle(scope, 9992, 502),
+		"RemoveTasksByChannel must release L2 group 502 single-flight tracking")
+}
+
+type maxTxnCappedMemoryKV struct {
+	*meta.MetaMemoryKV
+	maxOps int
+}
+
+func (k *maxTxnCappedMemoryKV) MaxTxnOps() int { return k.maxOps }
+
+func TestDirectClusteredL2MixAndForceMergeCapInputBatchAgainstMaxEtcdTxnNum(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	prevSegChange := pt.DataCoordCfg.SegmentChangeEnabled.SwapTempValue("false")
+	prevMaxTxn := pt.MetaStoreCfg.MaxEtcdTxnNum.SwapTempValue("64")
+	t.Cleanup(func() {
+		pt.DataCoordCfg.SegmentChangeEnabled.SwapTempValue(prevSegChange)
+		pt.MetaStoreCfg.MaxEtcdTxnNum.SwapTempValue(prevMaxTxn)
+	})
+
+	ctx := context.Background()
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+
+	schema := &schemapb.CollectionSchema{
+		Name: "f8_direct_l2_cap_coll",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "ck", DataType: schemapb.DataType_Int64, IsClusteringKey: true},
+		},
+	}
+	mt.AddCollection(&meta.CollectionInfo{ID: 10, Schema: schema, Partitions: []int64{20}, VChannelNames: []string{"ch-1"}})
+
+	var segs []*meta.SegmentInfo
+	for i := int64(1); i <= 120; i++ {
+		seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID:                     1000 + i,
+			CollectionID:           10,
+			PartitionID:            20,
+			InsertChannel:          "ch-1",
+			NumOfRows:              100,
+			State:                  commonpb.SegmentState_Flushed,
+			Level:                  datapb.SegmentLevel_L2,
+			IsSorted:               true,
+			ClusterGroupId:         77,
+			ClusterSnapshotVersion: 1,
+			Binlogs: []*datapb.FieldBinlog{{
+				FieldID: 100,
+				Binlogs: []*datapb.Binlog{{LogID: 10000 + i, EntriesNum: 100, LogSize: 1 * meta.MB, MemorySize: 1 * meta.MB}},
+			}},
+		})
+		require.NoError(t, mt.AddSegment(ctx, seg))
+		segs = append(segs, seg)
+	}
+
+	trig := &compactionTrigger{}
+	for _, twoTier := range []string{"true", "false"} {
+		prevTwoTier := pt.DataCoordCfg.TwoTierCompaction.SwapTempValue(twoTier)
+		buckets := trig.generatePlans(segs, &CompactionSignal{IsForce: true}, &view.CompactTime{}, 512*meta.MB, 0)
+		pt.DataCoordCfg.TwoTierCompaction.SwapTempValue(prevTwoTier)
+		require.GreaterOrEqual(t, len(buckets), 3)
+		for _, b := range buckets {
+			require.LessOrEqual(t, len(b.segments), 56, "direct non-staged clustered L2 Mix bucket must fit within MaxEtcdTxnNum=64")
+		}
+	}
+
+	fmView := &view.ForceMergeSegmentView{
+		Label:              &view.CompactionGroupLabel{CollectionID: 10, PartitionID: 20, Channel: "ch-1"},
+		Segments:           segs,
+		TriggerID:          1,
+		ConfigMaxSize:      float64(512 * meta.MB),
+		ExpectedTargetSize: float64(512 * meta.MB),
+		Topology:           &view.CollectionTopology{},
+	}
+	fmOut, _ := fmView.ForceTriggerAll()
+	require.GreaterOrEqual(t, len(fmOut), 3)
+	for _, outV := range fmOut {
+		require.LessOrEqual(t, len(outV.GetSegmentsView()), 56, "direct non-staged clustered L2 ForceMerge view must fit within MaxEtcdTxnNum=64")
+	}
+}
+
+func TestOrphanClusterShuffleChangeGroupRecoveryReleasesL2GroupAfterTerminalTransition(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+
+	schema := &schemapb.CollectionSchema{
+		Name: "f9_orphan_group_coll",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "ck", DataType: schemapb.DataType_Int64, IsClusteringKey: true},
+		},
+	}
+	mt.AddCollection(&meta.CollectionInfo{ID: 10, Schema: schema, Partitions: []int64{20}, VChannelNames: []string{"ch-1"}})
+	scope := &clusteringpb.ClusterScope{CollectionId: 10, PartitionId: 20, Channel: "ch-1", FieldId: 101}
+	v1Ref := &clusteringpb.ClusterSnapshotRef{
+		Scope:   scope,
+		Version: 1,
+		Path:    metautil.BuildClusterStatsSnapshotAttemptPath("files", 10, 20, "ch-1", 101, 1, 1, "att1"),
+	}
+
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 4001, CollectionID: 10, PartitionID: 20, InsertChannel: "ch-1",
+		NumOfRows: 100, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L2,
+		IsSorted: true, ClusterGroupId: 501, ClusterSnapshotVersion: 1,
+		Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 40010, EntriesNum: 100}}}},
+	})))
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 4002, CollectionID: 10, PartitionID: 20, InsertChannel: "ch-1",
+		NumOfRows: 100, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L2,
+		IsInvisible: true, IsSorted: true, ClusterGroupId: 501, ClusterSnapshotVersion: 1,
+		Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 40020, EntriesNum: 100}}}},
+	})))
+
+	orphanGroup, ok, err := mt.StageAdmittedChange(ctx, &model.SegmentChangeGroup{
+		GroupID:              8801,
+		SourceJobID:          8801,
+		Source:               model.SegmentChangeSourceClusterShuffle,
+		CollectionID:         10,
+		PartitionID:          20,
+		VChannel:             "ch-1",
+		NewSegmentIDs:        []int64{4002},
+		SupersededSegmentIDs: []int64{4001},
+		Cluster: &model.ClusterChangeState{
+			ExpectedSnapshot:    v1Ref,
+			BaseSnapshotVersion: 1,
+			RepairGroupIDs:      []int64{501},
+		},
+	}, true)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	taskMeta, err := ctask.NewCompactionTaskMeta(ctx, mt.Catalog)
+	require.NoError(t, err)
+	scheduler := globaltask.NewMockGlobalScheduler(t)
+	inspector := &Inspector{
+		meta:               mt,
+		compactionTaskMeta: taskMeta,
+		scheduler:          scheduler,
+		executingTasks:     make(map[int64]ctask.CompactionTask),
+		cleaningTasks:      make(map[int64]ctask.CompactionTask),
+		queueTasks:         NewCompactionQueue(16, DefaultPrioritizer),
+		stopCh:             make(chan struct{}),
+	}
+	defer inspector.Stop()
+
+	require.NoError(t, inspector.LoadMeta())
+	// While orphan group 8801 is non-terminal, Meta.ActiveClusterRepairGroupPlans protects group 501,
+	// AND CompactionTaskMeta.clusterShuffles must NOT leak a permanent entry without a live CompactionTask!
+	require.Contains(t, mt.ActiveClusterRepairGroupPlans(scope), int64(501))
+	require.Empty(t, taskMeta.ActiveL2ClusterShuffleGroupPlans(scope))
+
+	// Once the orphan group reaches a terminal state, L2 group 501 is immediately available for new L2 Shuffles!
+	require.NoError(t, mt.AbortProducerChange(ctx, orphanGroup, "orphan recovery abort"))
+	require.NotContains(t, mt.ActiveClusterRepairGroupPlans(scope), int64(501))
+	require.True(t, taskMeta.AdmitClusterShuffle(scope, 8802, 501))
+}
+
+func TestGlobalSchedulerPreservesL1AheadOfL2ClusterShuffleUnderSlotSaturation(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	prevPrio := pt.DataCoordCfg.CompactionTaskPrioritizer.SwapTempValue("level")
+	prevInterval := pt.DataCoordCfg.TaskScheduleInterval.SwapTempValue("20")
+	t.Cleanup(func() {
+		pt.DataCoordCfg.CompactionTaskPrioritizer.SwapTempValue(prevPrio)
+		pt.DataCoordCfg.TaskScheduleInterval.SwapTempValue(prevInterval)
+	})
+
+	ctx := context.Background()
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+
+	ckField := &schemapb.FieldSchema{FieldID: 101, Name: "ck", DataType: schemapb.DataType_Int64, IsClusteringKey: true}
+	schema := &schemapb.CollectionSchema{
+		Name: "f13_scheduler_prio_coll",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			ckField,
+		},
+	}
+	mt.AddCollection(&meta.CollectionInfo{ID: 10, Schema: schema, Partitions: []int64{20}, VChannelNames: []string{"ch-1"}})
+	for _, segID := range []int64{5001, 5002} {
+		lvl := datapb.SegmentLevel_L2
+		gid := int64(701)
+		if segID == 5002 {
+			lvl = datapb.SegmentLevel_L1
+			gid = 0
+		}
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: segID, CollectionID: 10, PartitionID: 20, InsertChannel: "ch-1",
+			NumOfRows: 100, State: commonpb.SegmentState_Flushed, Level: lvl, IsSorted: true,
+			ClusterGroupId: gid, ClusterSnapshotVersion: 1,
+			Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: segID * 10, EntriesNum: 100, LogSize: 1024, MemorySize: 1024}}}},
+		})))
+	}
+
+	taskMeta, err := ctask.NewCompactionTaskMeta(ctx, mt.Catalog)
+	require.NoError(t, err)
+	var nextID atomic.Int64
+	nextID.Store(9000)
+	alloc := allocator.NewMockAllocator(t)
+	alloc.EXPECT().AllocN(mock.Anything).RunAndReturn(func(n int64) (int64, int64, error) {
+		b := nextID.Add(n) - n + 1
+		return b, b + n, nil
+	}).Maybe()
+	handler := meta.NewNMockHandler(t)
+	vm := index.NewTestVersionManager()
+
+	var slotsMu sync.Mutex
+	availSlots := int64(0) // saturated initially!
+	var dispatchedMu sync.Mutex
+	var dispatchedOrder []int64
+
+	mockCluster := session.NewMockCluster(t)
+	mockCluster.EXPECT().QuerySlot().RunAndReturn(func() map[int64]*session.WorkerSlots {
+		slotsMu.Lock()
+		defer slotsMu.Unlock()
+		return map[int64]*session.WorkerSlots{
+			1: {NodeID: 1, AvailableSlots: availSlots},
+		}
+	}).Maybe()
+	mockCluster.EXPECT().CreateCompaction(int64(1), mock.Anything, int64(10), mock.Anything).RunAndReturn(
+		func(_ int64, p *datapb.CompactionPlan, _ int64, _ taskcommon.Resource) error {
+			dispatchedMu.Lock()
+			dispatchedOrder = append(dispatchedOrder, p.GetPlanID())
+			dispatchedMu.Unlock()
+			slotsMu.Lock()
+			availSlots = 0
+			slotsMu.Unlock()
+			return nil
+		},
+	).Maybe()
+	mockCluster.EXPECT().QueryCompaction(int64(1), mock.Anything).RunAndReturn(
+		func(_ int64, req *datapb.CompactionStateRequest) (*datapb.CompactionPlanResult, error) {
+			return &datapb.CompactionPlanResult{PlanID: req.GetPlanID(), State: datapb.CompactionTaskState_executing}, nil
+		},
+	).Maybe()
+
+	scope := &clusteringpb.ClusterScope{CollectionId: 10, PartitionId: 20, Channel: "ch-1", FieldId: 101}
+	ref := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 2, Path: "files/cluster_snapshot/10/20/ch-1/101/1/2-a/snapshot"}
+
+	l2Proto := &datapb.CompactionTask{
+		PlanID:                 101,
+		TriggerID:              1,
+		Type:                   datapb.CompactionType_ClusterShuffleCompaction,
+		State:                  datapb.CompactionTaskState_pipelining,
+		CollectionID:           10,
+		PartitionID:            20,
+		Channel:                "ch-1",
+		Schema:                 schema,
+		ClusteringKeyField:     ckField,
+		InputSegments:          []int64{5001},
+		PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 6001, End: 6005},
+		TargetClusterGroupIds:  []int64{701},
+		RouteSnapshot:          ref,
+	}
+	l1Proto := &datapb.CompactionTask{
+		PlanID:                 202, // Higher PlanID (newer) than L2 Shuffle 101!
+		TriggerID:              2,
+		Type:                   datapb.CompactionType_ClusterShuffleCompaction,
+		State:                  datapb.CompactionTaskState_pipelining,
+		CollectionID:           10,
+		PartitionID:            20,
+		Channel:                "ch-1",
+		Schema:                 schema,
+		ClusteringKeyField:     ckField,
+		InputSegments:          []int64{5002},
+		PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 6010, End: 6015},
+		TargetClusterGroupIds:  nil,
+		RouteSnapshot:          ref,
+	}
+	require.NoError(t, taskMeta.SaveCompactionTask(ctx, l2Proto))
+	require.NoError(t, taskMeta.SaveCompactionTask(ctx, l1Proto))
+
+	sched := globaltask.NewGlobalTaskScheduler(ctx, mockCluster)
+	l2Task := ctask.NewClusterShuffleTask(l2Proto, alloc, mt, taskMeta, handler, vm)
+	l1Task := ctask.NewClusterShuffleTask(l1Proto, alloc, mt, taskMeta, handler, vm)
+	// Both L2 (101) and newer L1 (202) enter GlobalScheduler while DataNode slots are 0.
+	sched.Enqueue(l2Task)
+	sched.Enqueue(l1Task)
+	sched.Start()
+	defer sched.Stop()
+
+	time.Sleep(50 * time.Millisecond)
+	dispatchedMu.Lock()
+	require.Empty(t, dispatchedOrder)
+	dispatchedMu.Unlock()
+
+	// Free capacity for ONE task first: newer L1 Shuffle (PlanID 202) MUST dispatch ahead of older L2 Shuffle (PlanID 101)!
+	slotsMu.Lock()
+	availSlots = l1Task.GetTaskSlot()
+	slotsMu.Unlock()
+	require.Eventually(t, func() bool {
+		dispatchedMu.Lock()
+		defer dispatchedMu.Unlock()
+		return len(dispatchedOrder) == 1
+	}, 2*time.Second, 15*time.Millisecond)
+
+	dispatchedMu.Lock()
+	require.Equal(t, []int64{202}, dispatchedOrder, "newer L1 Shuffle must dispatch ahead of older queued L2 Shuffle when slots free up")
+	dispatchedMu.Unlock()
+
+	// Free capacity again: queued L2 Shuffle (PlanID 101) dispatches second!
+	slotsMu.Lock()
+	availSlots = l2Task.GetTaskSlot()
+	slotsMu.Unlock()
+	require.Eventually(t, func() bool {
+		dispatchedMu.Lock()
+		defer dispatchedMu.Unlock()
+		return len(dispatchedOrder) == 2
+	}, 2*time.Second, 15*time.Millisecond)
+
+	dispatchedMu.Lock()
+	require.Equal(t, []int64{202, 101}, dispatchedOrder)
+	dispatchedMu.Unlock()
+}
+
+func TestMixCompactionSkipsStaleRepairGroupSegmentsOnAutoAndIsolatesOnForce(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+	mt, _, err := index.NewMemoryMetaWithIndex(t)
+	require.NoError(t, err)
+	mt.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	mt.DataViewManager = dataview.NewManager(mt.Catalog, nil)
+
+	schema := &schemapb.CollectionSchema{
+		Name: "mix_poison_guard_coll",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{
+				FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, IsClusteringKey: true,
+				TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "4"}},
+			},
+		},
+	}
+	mt.AddCollection(&meta.CollectionInfo{ID: 77, Schema: schema, Partitions: []int64{88}, VChannelNames: []string{"ch-1"}})
+	_, err = mt.DataViewManager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{
+		CollectionID: 77,
+		VChannels:    []string{"ch-1"},
+	})
+	require.NoError(t, err)
+
+	// Group 901 (repair group: CrossGroupRatio=0.20 >= 0.05) has:
+	//   - seg 1 (old fragment, V=1 < 3)
+	//   - seg 2, seg 3 (repaired main segments, V=3)
+	// Group 902 (healthy group: CrossGroupRatio=0.01) has:
+	//   - seg 4 (V=1), seg 5 (V=3) -> healthy group merges freely across versions!
+	for _, s := range []*datapb.SegmentInfo{
+		{ID: 1, CollectionID: 77, PartitionID: 88, InsertChannel: "ch-1", Level: datapb.SegmentLevel_L2, State: commonpb.SegmentState_Flushed, IsSorted: true, NumOfRows: 100, ClusterGroupId: 901, ClusterSnapshotVersion: 1},
+		{ID: 2, CollectionID: 77, PartitionID: 88, InsertChannel: "ch-1", Level: datapb.SegmentLevel_L2, State: commonpb.SegmentState_Flushed, IsSorted: true, NumOfRows: 5000, ClusterGroupId: 901, ClusterSnapshotVersion: 3},
+		{ID: 3, CollectionID: 77, PartitionID: 88, InsertChannel: "ch-1", Level: datapb.SegmentLevel_L2, State: commonpb.SegmentState_Flushed, IsSorted: true, NumOfRows: 5000, ClusterGroupId: 901, ClusterSnapshotVersion: 3},
+		{ID: 4, CollectionID: 77, PartitionID: 88, InsertChannel: "ch-1", Level: datapb.SegmentLevel_L2, State: commonpb.SegmentState_Flushed, IsSorted: true, NumOfRows: 2000, ClusterGroupId: 902, ClusterSnapshotVersion: 1},
+		{ID: 5, CollectionID: 77, PartitionID: 88, InsertChannel: "ch-1", Level: datapb.SegmentLevel_L2, State: commonpb.SegmentState_Flushed, IsSorted: true, NumOfRows: 3000, ClusterGroupId: 902, ClusterSnapshotVersion: 3},
+	} {
+		s.Level = datapb.SegmentLevel_L2
+		s.StartPosition = &msgpb.MsgPosition{Timestamp: 2000}
+		s.DmlPosition = &msgpb.MsgPosition{Timestamp: 2000}
+		s.Binlogs = []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: s.ID, LogSize: 1024, MemorySize: 1024}}}}
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(s)))
+	}
+	_, err = mt.DataViewManager.RecomputeNow(ctx, 77, mt.LoadableProjection)
+	require.NoError(t, err)
+
+	scope := &clusteringpb.ClusterScope{CollectionId: 77, PartitionId: 88, Channel: "ch-1", FieldId: 101}
+	snapPath := metautil.BuildClusterStatsSnapshotAttemptPath(mt.ChunkManager.RootPath(), 77, 88, "ch-1", 101, 1, 3, "att3")
+	ref := writeMaintenanceVectorSnapshot(t, mt.ChunkManager, scope, snapPath, 1, 3, 1000, []*clusteringpb.GroupState{
+		{GroupId: 901, TotalCentroids: 2, GroupTotalRows: 10100, CrossGroupRatio: 0.20, CrossClusterRatio: 0.20},
+		{GroupId: 902, TotalCentroids: 2, GroupTotalRows: 5000, CrossGroupRatio: 0.01, CrossClusterRatio: 0.01},
+	})
+	require.NoError(t, mt.DataViewManager.UpdateClusterStatsSnapshot(ctx, nil, ref))
+
+	tr := &compactionTrigger{meta: mt}
+	// 1. Automatic MixCompaction: skips seg 1 (< V=3 in repair group 901), merges seg 2+3 in group 901 and seg 4+5 in healthy group 902.
+	autoBuckets, err := tr.getCandidates(NewCompactionSignal().WithCollectionID(77).WithPartitionID(88).WithChannel("ch-1"))
+	require.NoError(t, err)
+	require.Len(t, autoBuckets, 2)
+	for _, b := range autoBuckets {
+		if b.Segments[0].GetClusterGroupId() == 901 {
+			require.Len(t, b.Segments, 2, "automatic MixCompaction must skip stale V=1 segment in active repair group 901")
+			for _, seg := range b.Segments {
+				require.GreaterOrEqual(t, seg.GetClusterSnapshotVersion(), int64(3))
+			}
+		} else {
+			require.Len(t, b.Segments, 2, "healthy group 902 must continue merging freely across V=1 and V=3")
+		}
+	}
+
+	// 2. Force/Manual MixCompaction: keeps seg 1 in its own stale compaction bucket so it never poisons seg 2+3!
+	forceBuckets, err := tr.getCandidates(NewCompactionSignal().WithCollectionID(77).WithPartitionID(88).WithChannel("ch-1").WithIsForce(true))
+	require.NoError(t, err)
+	require.Len(t, forceBuckets, 3, "force MixCompaction must isolate stale V=1 away from V=3 in repair group 901 while keeping healthy group 902 unified")
+}
