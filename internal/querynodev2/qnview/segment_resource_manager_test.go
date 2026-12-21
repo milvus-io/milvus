@@ -1240,3 +1240,31 @@ func TestMergedSearchBorrowOutlivesViewAndOwner(t *testing.T) {
 		f.drop(t, next)
 	})
 }
+
+func TestSearchHitReacquireOriginalManifest(t *testing.T) {
+	mockey.PatchConvey("retained QN view after another manifest becomes ready", t, func() {
+		f := setupResourceTest(t, nil)
+		a := f.acquire(1, 1, 99)
+		f.await(t, 1)
+		get := func(r AcquireSegments) SegmentReadIdentity {
+			hs, err := f.manager.AcquireSealedSegmentHandles(t.Context(), r.Key, r.View, 0)
+			require.NoError(t, err)
+			require.Len(t, hs, 1)
+			id := SearchReadIdentity(hs[0])
+			hs[0].Release()
+			return id
+		}
+		first := get(a)
+		f.manifest.Store(2)
+		b := f.request(2, 1, 2)
+		b.View.Partitions[0].SegmentManifestVersions = []int64{2}
+		f.manager.Acquire(b)
+		f.await(t, 1)
+		require.Same(t, first.read, get(a).read)
+		require.NotSame(t, first.read, get(b).read)
+		f.drop(t, a)
+		_, err := f.manager.AcquireSealedSegmentHandles(t.Context(), a.Key, a.View, 0)
+		require.Error(t, err)
+		f.drop(t, b)
+	})
+}
