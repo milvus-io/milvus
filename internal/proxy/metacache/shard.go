@@ -118,25 +118,27 @@ func (g *ghostQueue) add(id typeutil.UniqueID, capacity int) {
 
 func (g *ghostQueue) resize(newCap int) {
 	newRing := make([]typeutil.UniqueID, newCap)
-	newSet := make(map[typeutil.UniqueID]int, min(g.count, newCap))
+	newSet := make(map[typeutil.UniqueID]int, min(len(g.set), newCap))
 	copied := 0
-	// Keep the most recent live entries when shrinking.
-	startOffset := 0
-	if g.count > newCap {
-		startOffset = g.count - newCap
-	}
-	for i := startOffset; i < g.count; i++ {
-		oldSlot := (g.head + i) % len(g.ring)
-		id := g.ring[oldSlot]
-		if idx, live := g.set[id]; !live || idx != oldSlot {
-			continue
+	if len(g.ring) > 0 && g.count > 0 && newCap > 0 {
+		// Walk backward from the most recent slot so shrinking skips removed
+		// holes and retains up to newCap newest live IDs.
+		for i := g.count - 1; i >= 0 && copied < newCap; i-- {
+			oldSlot := (g.head + i) % len(g.ring)
+			id := g.ring[oldSlot]
+			if idx, live := g.set[id]; !live || idx != oldSlot {
+				continue
+			}
+			newRing[copied] = id
+			copied++
 		}
-		if copied == newCap {
-			break
+		// Reverse into FIFO order (oldest first) and rebuild slot indices.
+		for l, r := 0, copied-1; l < r; l, r = l+1, r-1 {
+			newRing[l], newRing[r] = newRing[r], newRing[l]
 		}
-		newRing[copied] = id
-		newSet[id] = copied
-		copied++
+		for slot := 0; slot < copied; slot++ {
+			newSet[newRing[slot]] = slot
+		}
 	}
 	g.ring = newRing
 	g.head = 0
@@ -194,8 +196,16 @@ type metaCachePolicy struct {
 
 func loadMetaCachePolicy() metaCachePolicy {
 	cfg := &paramtable.Get().ProxyCfg
-	evictionEnabled := cfg.MetaCacheEvictionEnabled.GetAsBool()
+	if !cfg.MetaCacheEvictionEnabled.GetAsBool() {
+		return metaCachePolicy{}
+	}
 	maxColls := cfg.MetaCacheMaxCollections.GetAsInt64()
+	// Re-check evictionEnabled after reading maxCollections so a dynamic
+	// sequence of "disable eviction first, then lower maxCollections" cannot
+	// produce a torn (enabled=true, smallCap) snapshot.
+	if !cfg.MetaCacheEvictionEnabled.GetAsBool() {
+		return metaCachePolicy{}
+	}
 
 	var shardMaxEntries int64
 	if maxColls > 0 {
@@ -203,7 +213,7 @@ func loadMetaCachePolicy() metaCachePolicy {
 	}
 
 	return metaCachePolicy{
-		evictionEnabled: evictionEnabled,
+		evictionEnabled: true,
 		shardMaxEntries: shardMaxEntries,
 	}
 }
@@ -228,8 +238,10 @@ func computeGhostCapacity(shardMaxEntries int64) int {
 
 func (m *MetaCache) reportSizeMetrics() {
 	nodeID := paramtable.GetStringNodeID()
+	m.metricsMu.Lock()
 	metrics.ProxyMetaCacheEntries.WithLabelValues(nodeID, metrics.MetaCacheTypeCollection).Set(float64(m.totalEntries.Load()))
 	metrics.ProxyMetaCacheEntries.WithLabelValues(nodeID, metrics.MetaCacheTypePartition).Set(float64(m.totalPartEntries.Load()))
+	m.metricsMu.Unlock()
 }
 
 func recordEvictionMetric(cacheType, reason string) {
@@ -239,7 +251,8 @@ func recordEvictionMetric(cacheType, reason string) {
 // evictShardLocked enforces the per-shard collection-count cap with 95%
 // low-watermark hysteresis and self-eviction protection for keepID.
 // Caller must hold idxMu.Lock() and shard.mu.Lock() (in that exact order).
-func (m *MetaCache) evictShardLocked(shard *metaCacheShard, keepID typeutil.UniqueID, policy metaCachePolicy) {
+func (m *MetaCache) evictShardLocked(shard *metaCacheShard, keepID typeutil.UniqueID) {
+	policy := loadMetaCachePolicy()
 	if !policy.evictionEnabled || policy.shardMaxEntries <= 0 {
 		return
 	}
@@ -314,15 +327,17 @@ func (m *MetaCache) evictOneFromMainLocked(
 	shard *metaCacheShard,
 	keepID typeutil.UniqueID,
 ) bool {
-	skippedKeep := false
-	for shard.mainQueue.Len() > 0 {
+	if shard.mainQueue.Len() == 0 {
+		return false
+	}
+	if shard.mainQueue.Len() == 1 && shard.mainQueue.Front().Value.(*cacheNode).info.CollID == keepID {
+		return false
+	}
+	maxSteps := (int(s3fifoMaxFreq) + 1) * shard.mainQueue.Len()
+	for step := 0; step < maxSteps && shard.mainQueue.Len() > 0; step++ {
 		elem := shard.mainQueue.Front()
 		node := elem.Value.(*cacheNode)
 		if node.info.CollID == keepID {
-			if skippedKeep || shard.mainQueue.Len() == 1 {
-				return false
-			}
-			skippedKeep = true
 			shard.mainQueue.MoveToBack(elem)
 			continue
 		}

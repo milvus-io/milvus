@@ -259,6 +259,415 @@ func TestGhostQueue_RemoveReAddWrapAround(t *testing.T) {
 	require.True(t, g.contains(200))
 }
 
+func TestGhostQueue_ShrinkWithHolesPreservesLiveOrder(t *testing.T) {
+	t.Run("unwrapped ring with hole", func(t *testing.T) {
+		var g ghostQueue
+		for _, id := range []typeutil.UniqueID{10, 20, 30, 40} {
+			g.add(id, 4)
+		}
+		g.remove(30) // creates hole between 20 and 40
+
+		g.resize(2)
+		require.Equal(t, 2, g.count)
+		require.False(t, g.contains(10))
+		require.True(t, g.contains(20), "live hot ID 20 must survive shrink across hole")
+		require.False(t, g.contains(30))
+		require.True(t, g.contains(40))
+
+		// Verify FIFO order is [20, 40]: adding 50 must evict 20 first, keeping 40 and 50.
+		g.add(50, 2)
+		require.False(t, g.contains(20))
+		require.True(t, g.contains(40))
+		require.True(t, g.contains(50))
+	})
+
+	t.Run("wrapped ring with holes", func(t *testing.T) {
+		var g ghostQueue
+		for _, id := range []typeutil.UniqueID{1, 2, 3, 4, 5, 6} {
+			g.add(id, 4) // ring wraps: logical FIFO is [3, 4, 5, 6] with head=2
+		}
+		g.remove(5)
+
+		g.resize(2)
+		require.Equal(t, 2, g.count)
+		require.False(t, g.contains(3))
+		require.True(t, g.contains(4))
+		require.False(t, g.contains(5))
+		require.True(t, g.contains(6))
+
+		g.add(7, 2)
+		require.False(t, g.contains(4))
+		require.True(t, g.contains(6))
+		require.True(t, g.contains(7))
+	})
+}
+
+func TestS3FIFO_HotMainQueueEviction(t *testing.T) {
+	MockPublishedSchemaForTest(t)
+	cfg := &paramtable.Get().ProxyCfg
+
+	t.Run("codex sequence maxCollections 64 enforces per-shard cap 1", func(t *testing.T) {
+		saveMetaCacheParams(t, map[string]string{
+			cfg.MetaCacheEvictionEnabled.Key: "true",
+			cfg.MetaCacheMaxCollections.Key:  "64", // 1 entry per shard
+		})
+
+		ids := idsForShard(0, 2)
+		byName := map[string]typeutil.UniqueID{
+			"A": ids[0],
+			"B": ids[1],
+		}
+
+		root := mocks.NewMockMixCoordClient(t)
+		root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).RunAndReturn(
+			func(_ context.Context, req *milvuspb.DescribeCollectionRequest, _ ...grpc.CallOption) (*milvuspb.DescribeCollectionResponse, error) {
+				name := req.GetCollectionName()
+				return makeDescribeResp("default", name, byName[name], 4), nil
+			},
+		)
+
+		cache, err := NewMetaCache(root)
+		require.NoError(t, err)
+		defer cache.Close()
+
+		ctx := t.Context()
+		// Exact sequence: A, B, A, A, A, A, B -> promotes A into Main with freq=3,
+		// then re-inserts B via ghost into Main while keepID=B.
+		for _, name := range []string{"A", "B", "A", "A", "A", "A", "B"} {
+			id, err := cache.GetCollectionID(ctx, "default", name)
+			require.NoError(t, err)
+			require.Equal(t, byName[name], id)
+		}
+
+		shard := &cache.shards[0]
+		shard.mu.RLock()
+		shardLen := len(shard.collections)
+		_, aAlive := shard.collections[ids[0]]
+		_, bAlive := shard.collections[ids[1]]
+		shard.mu.RUnlock()
+
+		require.LessOrEqual(t, shardLen, 1, "shard must strictly obey cap 1 even when Main holds freq=3 entry")
+		require.False(t, aAlive, "hot A must be evicted after decrementing freq to 0")
+		require.True(t, bAlive, "newly written keepID B must survive")
+		assertCacheInvariants(t, cache)
+	})
+
+	t.Run("all hot main queue dynamic cap reduction hits low watermark", func(t *testing.T) {
+		const (
+			initialShardCap = 20
+			reducedShardCap = 10 // lowWatermark(10) = 9
+		)
+		saveMetaCacheParams(t, map[string]string{
+			cfg.MetaCacheEvictionEnabled.Key: "true",
+			cfg.MetaCacheMaxCollections.Key:  fmt.Sprintf("%d", initialShardCap*metaCacheShardCount),
+		})
+
+		ids := idsForShard(0, initialShardCap+2)
+		byName := make(map[string]typeutil.UniqueID, len(ids))
+		for i, id := range ids {
+			byName[fmt.Sprintf("hot_main_%d", i)] = id
+		}
+
+		root := mocks.NewMockMixCoordClient(t)
+		root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).RunAndReturn(
+			func(_ context.Context, req *milvuspb.DescribeCollectionRequest, _ ...grpc.CallOption) (*milvuspb.DescribeCollectionResponse, error) {
+				name := req.GetCollectionName()
+				return makeDescribeResp("default", name, byName[name], 4), nil
+			},
+		)
+
+		cache, err := NewMetaCache(root)
+		require.NoError(t, err)
+		defer cache.Close()
+
+		ctx := t.Context()
+		// Populate 20 collections in shard 0, move all of them to Main with freq=3.
+		for i := 0; i < initialShardCap; i++ {
+			_, err := cache.GetCollectionID(ctx, "default", fmt.Sprintf("hot_main_%d", i))
+			require.NoError(t, err)
+		}
+		shard := &cache.shards[0]
+		shard.mu.Lock()
+		for shard.smallQueue.Len() > 0 {
+			elem := shard.smallQueue.Front()
+			node := elem.Value.(*cacheNode)
+			shard.smallQueue.Remove(elem)
+			node.queueKind = queueMain
+			node.freq.Store(s3fifoMaxFreq)
+			node.elem = shard.mainQueue.PushBack(node)
+		}
+		shard.mu.Unlock()
+
+		// Dynamically reduce cap to 10/shard and insert a new collection (keepID).
+		paramtable.Get().Save(cfg.MetaCacheMaxCollections.Key, fmt.Sprintf("%d", reducedShardCap*metaCacheShardCount))
+		keepIdx := initialShardCap
+		_, err = cache.GetCollectionID(ctx, "default", fmt.Sprintf("hot_main_%d", keepIdx))
+		require.NoError(t, err)
+
+		shard.mu.RLock()
+		shardLen := len(shard.collections)
+		_, keepAlive := shard.collections[ids[keepIdx]]
+		shard.mu.RUnlock()
+
+		require.Equal(t, int(lowWatermark(reducedShardCap)), shardLen, "all-hot Main queue must evict down to low watermark")
+		require.True(t, keepAlive, "newly written keepID must survive")
+		assertCacheInvariants(t, cache)
+	})
+}
+
+func TestMetaCache_AliasRebindTwoLockTOCTOU(t *testing.T) {
+	MockPublishedSchemaForTest(t)
+
+	var (
+		catMu   sync.RWMutex
+		altered bool
+	)
+	const (
+		db  = "default"
+		idA = typeutil.UniqueID(1001)
+		idB = typeutil.UniqueID(1002)
+	)
+
+	root := mocks.NewMockMixCoordClient(t)
+	root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, req *milvuspb.DescribeCollectionRequest, _ ...grpc.CallOption) (*milvuspb.DescribeCollectionResponse, error) {
+			catMu.RLock()
+			isAltered := altered
+			catMu.RUnlock()
+
+			switch req.GetCollectionName() {
+			case "A":
+				if isAltered {
+					return makeDescribeResp(db, "A", idA, 4), nil
+				}
+				return makeDescribeResp(db, "A", idA, 4, "a"), nil
+			case "B":
+				if isAltered {
+					return makeDescribeResp(db, "B", idB, 4, "a"), nil
+				}
+				return makeDescribeResp(db, "B", idB, 4), nil
+			case "a":
+				if isAltered {
+					return makeDescribeResp(db, "B", idB, 4, "a"), nil
+				}
+				return makeDescribeResp(db, "A", idA, 4, "a"), nil
+			default:
+				return &milvuspb.DescribeCollectionResponse{
+					Status: merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionName())),
+				}, nil
+			}
+		},
+	)
+
+	cache, err := NewMetaCache(root)
+	require.NoError(t, err)
+	defer cache.Close()
+
+	ctx := t.Context()
+	// Warm cache: alias "a" -> A (idA), plus B (idB).
+	infoA, err := cache.GetCollectionInfo(ctx, db, "A", 0)
+	require.NoError(t, err)
+	require.Equal(t, idA, infoA.CollID)
+	infoB, err := cache.GetCollectionInfo(ctx, db, "B", 0)
+	require.NoError(t, err)
+	require.Equal(t, idB, infoB.CollID)
+
+	// Pause ONLY the first getCollection lookup right between idxMu.RUnlock() and shard.mu.RLock().
+	var hooked atomic.Bool
+	enteredHook := make(chan struct{})
+	releaseHook := make(chan struct{})
+	cleanupHook := cache.SetAfterIdxLookupHookForTest(func() {
+		if hooked.CompareAndSwap(false, true) {
+			close(enteredHook)
+			<-releaseHook
+		}
+	})
+	defer cleanupHook()
+
+	var (
+		gotInfo *CollectionInfo
+		gotErr  error
+		wg      sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		gotInfo, gotErr = cache.GetCollectionInfo(ctx, db, "a", 0)
+	}()
+
+	<-enteredHook
+
+	// Inside the two-lock window:
+	// 1. AlterAlias(a -> B) commits in rootcoord.
+	catMu.Lock()
+	altered = true
+	catMu.Unlock()
+	// 2. Invalidation evicts old A and removes alias "a".
+	cache.InvalidateCollectionMeta(ctx, db, "a", idA, true)
+	// 3. Another caller refills A by real name (now without alias "a").
+	refilledA, err := cache.GetCollectionInfo(ctx, db, "A", 0)
+	require.NoError(t, err)
+	require.Equal(t, idA, refilledA.CollID)
+	require.Empty(t, refilledA.Aliases)
+
+	// Release the paused alias lookup: shard validation must reject A because "a" is
+	// no longer in A.Aliases, fall back to DescribeCollection("a"), and return B.
+	close(releaseHook)
+	wg.Wait()
+
+	require.NoError(t, gotErr)
+	require.NotNil(t, gotInfo)
+	require.Equal(t, idB, gotInfo.CollID, "alias lookup after rebind must resolve to B, never newly refilled A")
+	require.Equal(t, "B", gotInfo.Schema.GetName())
+	assertCacheInvariants(t, cache)
+}
+
+func TestMetaCache_DisableEvictionThenLowerCapNoTornRead(t *testing.T) {
+	MockPublishedSchemaForTest(t)
+	cfg := &paramtable.Get().ProxyCfg
+	const initialShardCap = 20 // lowWatermark(20) = 19
+
+	saveMetaCacheParams(t, map[string]string{
+		cfg.MetaCacheEvictionEnabled.Key: "true",
+		cfg.MetaCacheMaxCollections.Key:  fmt.Sprintf("%d", initialShardCap*metaCacheShardCount),
+	})
+
+	ids := idsForShard(0, initialShardCap+250)
+	byName := make(map[string]typeutil.UniqueID, len(ids))
+	for i, id := range ids {
+		byName[fmt.Sprintf("tear_%d", i)] = id
+	}
+
+	root := mocks.NewMockMixCoordClient(t)
+	root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, req *milvuspb.DescribeCollectionRequest, _ ...grpc.CallOption) (*milvuspb.DescribeCollectionResponse, error) {
+			name := req.GetCollectionName()
+			return makeDescribeResp("default", name, byName[name], 4), nil
+		},
+	)
+
+	cache, err := NewMetaCache(root)
+	require.NoError(t, err)
+	defer cache.Close()
+
+	ctx := t.Context()
+	for round := 0; round < 100; round++ {
+		paramtable.Get().Save(cfg.MetaCacheMaxCollections.Key, fmt.Sprintf("%d", initialShardCap*metaCacheShardCount))
+		paramtable.Get().Save(cfg.MetaCacheEvictionEnabled.Key, "true")
+
+		// Ensure shard 0 holds exactly initialShardCap entries before the race.
+		shard := &cache.shards[0]
+		for i := 0; i < initialShardCap; i++ {
+			_, err := cache.GetCollectionID(ctx, "default", fmt.Sprintf("tear_%d", i))
+			require.NoError(t, err)
+		}
+		shard.mu.RLock()
+		require.GreaterOrEqual(t, len(shard.collections), int(lowWatermark(initialShardCap)))
+		shard.mu.RUnlock()
+
+		triggerName := fmt.Sprintf("tear_%d", initialShardCap+round)
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+
+		// Operator sequence: disable eviction FIRST, then shrink maxCollections to 64 (1/shard).
+		go func() {
+			defer wg.Done()
+			<-startCh
+			paramtable.Get().Save(cfg.MetaCacheEvictionEnabled.Key, "false")
+			paramtable.Get().Save(cfg.MetaCacheMaxCollections.Key, "64")
+		}()
+
+		// Concurrent fill on shard 0 must never observe torn (enabled=true, maxCollections=64).
+		go func() {
+			defer wg.Done()
+			<-startCh
+			_, fillErr := cache.GetCollectionID(ctx, "default", triggerName)
+			require.NoError(t, fillErr)
+		}()
+
+		close(startCh)
+		wg.Wait()
+
+		shard.mu.RLock()
+		gotLen := len(shard.collections)
+		shard.mu.RUnlock()
+		require.GreaterOrEqual(t, gotLen, int(lowWatermark(initialShardCap)),
+			"round %d observed torn (evictionEnabled=true, maxCollections=64) and over-evicted to %d", round, gotLen)
+
+		// Remove the extra entry so the next round starts cleanly at <= initialShardCap.
+		cache.RemoveCollection(ctx, "default", triggerName)
+	}
+	assertCacheInvariants(t, cache)
+}
+
+func TestMetaCache_ConcurrentMetricsGaugeConsistency(t *testing.T) {
+	MockPublishedSchemaForTest(t)
+	cfg := &paramtable.Get().ProxyCfg
+	saveMetaCacheParams(t, map[string]string{
+		cfg.MetaCacheEvictionEnabled.Key: "true",
+		cfg.MetaCacheMaxCollections.Key:  "128", // 2 per shard
+	})
+
+	const totalColls = 200
+	byName := make(map[string]typeutil.UniqueID, totalColls)
+	for i := 0; i < totalColls; i++ {
+		byName[fmt.Sprintf("gm_%d", i)] = typeutil.UniqueID(5000 + i)
+	}
+
+	root := mocks.NewMockMixCoordClient(t)
+	root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, req *milvuspb.DescribeCollectionRequest, _ ...grpc.CallOption) (*milvuspb.DescribeCollectionResponse, error) {
+			name := req.GetCollectionName()
+			return makeDescribeResp("default", name, byName[name], 4), nil
+		},
+	)
+	root.EXPECT().ShowPartitions(mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, _ *milvuspb.ShowPartitionsRequest, _ ...grpc.CallOption) (*milvuspb.ShowPartitionsResponse, error) {
+			return makeShowPartitionsResp(3, false), nil
+		},
+	)
+
+	cache, err := NewMetaCache(root)
+	require.NoError(t, err)
+	defer cache.Close()
+
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(seed int64) {
+			defer wg.Done()
+			rng := rand.New(rand.NewSource(seed))
+			ctx := context.Background()
+			for i := 0; i < 150; i++ {
+				idx := rng.Intn(totalColls)
+				name := fmt.Sprintf("gm_%d", idx)
+				id := byName[name]
+				switch rng.Intn(5) {
+				case 0:
+					_, _ = cache.GetCollectionID(ctx, "default", name)
+				case 1:
+					_, _ = cache.GetPartitionInfos(ctx, "default", name)
+				case 2:
+					cache.RemoveCollection(ctx, "default", name)
+				case 3:
+					cache.RemoveCollectionsByID(ctx, id)
+				case 4:
+					cache.RemovePartition(ctx, "default", id, name, "part_0")
+				}
+			}
+		}(int64(200 + g))
+	}
+	wg.Wait()
+
+	assertCacheInvariants(t, cache)
+	nodeID := paramtable.GetStringNodeID()
+	collGauge := testutil.ToFloat64(metrics.ProxyMetaCacheEntries.WithLabelValues(nodeID, metrics.MetaCacheTypeCollection))
+	partGauge := testutil.ToFloat64(metrics.ProxyMetaCacheEntries.WithLabelValues(nodeID, metrics.MetaCacheTypePartition))
+	require.Equal(t, float64(cache.totalEntries.Load()), collGauge, "collection entries gauge must match exact total after quiescing")
+	require.Equal(t, float64(cache.totalPartEntries.Load()), partGauge, "partition entries gauge must match exact total after quiescing")
+}
+
 func TestS3FIFO_ScanResistanceHotHitRate(t *testing.T) {
 	MockPublishedSchemaForTest(t)
 	cfg := &paramtable.Get().ProxyCfg
@@ -442,45 +851,78 @@ func TestMetaCache_CapacityLimitAndSelfEvictionGuard(t *testing.T) {
 }
 
 func TestMetaCache_ShardMapLowWatermarkShrink(t *testing.T) {
-	root := mocks.NewMockMixCoordClient(t)
-	cache, err := NewMetaCache(root)
-	require.NoError(t, err)
-	defer cache.Close()
+	t.Run("public InvalidateCollectionMeta shrinks maps and resets peak", func(t *testing.T) {
+		root := mocks.NewMockMixCoordClient(t)
+		cache, err := NewMetaCache(root)
+		require.NoError(t, err)
+		defer cache.Close()
 
-	ids := idsForShard(0, mapShrinkMinPeak+10)
-	for i, id := range ids {
-		cache.SeedCollectionForTest("default", fmt.Sprintf("c_%d", i), id)
-		cache.SeedPartitionCacheForTest(id, []*PartitionInfo{{Name: "_default", PartitionID: id + 100000}}, false)
-	}
+		ids := idsForShard(0, mapShrinkMinPeak+10)
+		for i, id := range ids {
+			cache.SeedCollectionForTest("default", fmt.Sprintf("c_%d", i), id)
+			cache.SeedPartitionCacheForTest(id, []*PartitionInfo{{Name: "_default", PartitionID: id + 100000}}, false)
+		}
 
-	shard := &cache.shards[0]
-	shard.mu.RLock()
-	require.Equal(t, len(ids), shard.peakCollLen)
-	require.Equal(t, len(ids), shard.peakPartLen)
-	shard.mu.RUnlock()
+		shard := &cache.shards[0]
+		shard.mu.RLock()
+		require.Equal(t, len(ids), shard.peakCollLen)
+		require.Equal(t, len(ids), shard.peakPartLen)
+		shard.mu.RUnlock()
 
-	// Evict all but 100 entries (< peak/4).
-	cache.idxMu.Lock()
-	shard.mu.Lock()
-	for _, id := range ids[100:] {
-		cache.evictCollectionEntryLocked(shard, id, metrics.MetaCacheEvictReasonDDL)
-	}
-	shard.maybeShrinkMapsLocked()
-	require.Equal(t, 100, len(shard.collections))
-	require.Equal(t, 100, shard.peakCollLen, "peakCollLen must reset after map rebuild shrink")
-	require.Equal(t, 100, len(shard.partitionCache))
-	require.Equal(t, 100, shard.peakPartLen, "peakPartLen must reset after map rebuild shrink")
-	shard.mu.Unlock()
-	cache.idxMu.Unlock()
+		// Remove via public InvalidateCollectionMeta down below peak/4.
+		ctx := t.Context()
+		for i := 100; i < len(ids); i++ {
+			cache.InvalidateCollectionMeta(ctx, "default", fmt.Sprintf("c_%d", i), ids[i], false)
+		}
 
-	// Verify all surviving 100 entries remain intact.
-	for i := 0; i < 100; i++ {
-		info, ok := cache.getCollection("default", fmt.Sprintf("c_%d", i), 0)
-		require.True(t, ok)
-		require.Equal(t, ids[i], info.CollID)
-		require.True(t, cache.HasPartitionCacheForTest(ids[i]))
-	}
-	assertCacheInvariants(t, cache)
+		shard.mu.RLock()
+		require.Equal(t, 100, len(shard.collections))
+		require.Less(t, shard.peakCollLen, mapShrinkMinPeak, "peakCollLen must reset via public InvalidateCollectionMeta")
+		require.Equal(t, 100, len(shard.partitionCache))
+		require.Less(t, shard.peakPartLen, mapShrinkMinPeak, "peakPartLen must reset via public InvalidateCollectionMeta")
+		shard.mu.RUnlock()
+
+		// Verify all surviving 100 entries remain intact.
+		for i := 0; i < 100; i++ {
+			info, ok := cache.getCollection("default", fmt.Sprintf("c_%d", i), 0)
+			require.True(t, ok)
+			require.Equal(t, ids[i], info.CollID)
+			require.True(t, cache.HasPartitionCacheForTest(ids[i]))
+		}
+		assertCacheInvariants(t, cache)
+	})
+
+	t.Run("public RemoveCollection and RemovePartition shrink maps", func(t *testing.T) {
+		root := mocks.NewMockMixCoordClient(t)
+		cache, err := NewMetaCache(root)
+		require.NoError(t, err)
+		defer cache.Close()
+
+		ids := idsForShard(1, mapShrinkMinPeak+10)
+		for i, id := range ids {
+			cache.SeedCollectionForTest("default", fmt.Sprintf("r_%d", i), id)
+			cache.SeedPartitionCacheForTest(id, []*PartitionInfo{{Name: "_default", PartitionID: id + 100000}}, false)
+		}
+
+		ctx := t.Context()
+		// First half via RemoveCollection, remainder via RemovePartition.
+		split := len(ids) / 2
+		for i := 100; i < split; i++ {
+			cache.RemoveCollection(ctx, "default", fmt.Sprintf("r_%d", i))
+		}
+		for i := split; i < len(ids); i++ {
+			cache.RemovePartition(ctx, "default", ids[i], fmt.Sprintf("r_%d", i), "_default")
+		}
+
+		shard := &cache.shards[1]
+		shard.mu.RLock()
+		require.Equal(t, 100, len(shard.collections))
+		require.Less(t, shard.peakCollLen, mapShrinkMinPeak, "peakCollLen must reset via public RemoveCollection/RemovePartition")
+		require.Equal(t, 100, len(shard.partitionCache))
+		require.Less(t, shard.peakPartLen, mapShrinkMinPeak, "peakPartLen must reset via public RemoveCollection/RemovePartition")
+		shard.mu.RUnlock()
+		assertCacheInvariants(t, cache)
+	})
 }
 
 func TestMetaCache_FourLocalBugFixes(t *testing.T) {

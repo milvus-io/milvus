@@ -19,6 +19,7 @@ package metacache
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -227,6 +228,7 @@ type MetaCache struct {
 	// Global observability totals (atomically maintained; lock-free reads).
 	totalEntries     atomic.Int64
 	totalPartEntries atomic.Int64
+	metricsMu        sync.Mutex // serializes Gauge.Set in reportSizeMetrics (write/evict path only; never touched on read hits)
 
 	sfGlobal         conc.Singleflight[*CollectionInfo]
 	sfDB             conc.Singleflight[*DatabaseInfo]
@@ -273,6 +275,10 @@ type MetaCache struct {
 	// runs after the batch has evicted every resolved collection but before it
 	// removes the explicit alias hint. Both fillMu and idxMu are still held.
 	testHookInvalidateCollectionMetaMidMutation func()
+
+	// testHookAfterIdxLookup, when non-nil (tests only), runs in getCollection
+	// after releasing idxMu.RLock() and before acquiring shard.mu.RLock().
+	testHookAfterIdxLookup func()
 
 	stopCh    chan struct{}
 	closeOnce sync.Once
@@ -339,16 +345,20 @@ func (m *MetaCache) getCollection(database, collectionName string, collectionID 
 	}
 	m.idxMu.RUnlock()
 
+	if h := m.testHookAfterIdxLookup; h != nil {
+		h()
+	}
+
 	// Step 2: validate candidate against primary shard under shard.mu.RLock().
 	// Even if evicted or replaced between Step 1 and Step 2, identity validation
 	// fails cleanly and degrades to a miss (zero stale reads).
 	if hasNameID {
-		if info, ok := m.validateAndTouchShard(nameID, database, collectionName); ok {
+		if info, ok := m.validateAndTouchShard(nameID, database, collectionName, ""); ok {
 			return info, info.isCollectionCached()
 		}
 	}
 	if hasAliasID && (aliasID != nameID || aliasTarget != collectionName) {
-		if info, ok := m.validateAndTouchShard(aliasID, database, aliasTarget); ok {
+		if info, ok := m.validateAndTouchShard(aliasID, database, aliasTarget, collectionName); ok {
 			return info, info.isCollectionCached()
 		}
 	}
@@ -372,13 +382,14 @@ func (m *MetaCache) getCollectionByID(collectionID typeutil.UniqueID) (*Collecti
 	return info, info.isCollectionCached()
 }
 
-func (m *MetaCache) validateAndTouchShard(collectionID typeutil.UniqueID, normalizedDB, expectedName string) (*CollectionInfo, bool) {
+func (m *MetaCache) validateAndTouchShard(collectionID typeutil.UniqueID, normalizedDB, expectedName, expectedAlias string) (*CollectionInfo, bool) {
 	shard := m.shardFor(collectionID)
 
 	shard.mu.RLock()
 	node, ok := shard.collections[collectionID]
 	if !ok || node.info == nil || node.info.Schema == nil ||
-		node.info.Schema.GetName() != expectedName || normalizeDBName(node.info.DBName) != normalizedDB {
+		node.info.Schema.GetName() != expectedName || normalizeDBName(node.info.DBName) != normalizedDB ||
+		(expectedAlias != "" && !slices.Contains(node.info.Aliases, expectedAlias)) {
 		shard.mu.RUnlock()
 		return nil, false
 	}
@@ -439,7 +450,6 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 	}
 
 	collID := collection.GetCollectionID()
-	policy := loadMetaCachePolicy()
 
 	shard := m.shardFor(collID)
 	// Strict lock order: fillMu.RLock (held by caller) -> idxMu.Lock -> shard.mu.Lock.
@@ -518,9 +528,7 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 		}
 	}
 
-	if policy.evictionEnabled {
-		m.evictShardLocked(shard, collID, policy)
-	}
+	m.evictShardLocked(shard, collID)
 
 	shard.mu.Unlock()
 	m.idxMu.Unlock()
@@ -1219,7 +1227,7 @@ func (m *MetaCache) RemoveCollection(ctx context.Context, database, collectionNa
 	evicted := false
 	if ids, ok := m.nameIdx[database]; ok {
 		if id, ok := ids[collectionName]; ok {
-			if len(m.removeCollectionByIDIdxLocked(ctx, id)) > 0 {
+			if _, ok := m.removeCollectionByIDIdxLocked(ctx, id); ok {
 				evicted = true
 			}
 		}
@@ -1290,6 +1298,7 @@ func (m *MetaCache) InvalidateCollectionMeta(
 			if name != "" {
 				removedNames = append(removedNames, name)
 			}
+			shard.maybeShrinkMapsLocked()
 		}
 		shard.mu.Unlock()
 	}
@@ -1320,9 +1329,9 @@ func (m *MetaCache) RemoveCollectionsByID(ctx context.Context, collectionID type
 	m.fillMu.Lock()
 	defer m.fillMu.Unlock()
 	m.idxMu.Lock()
-	names := m.removeCollectionByIDIdxLocked(ctx, collectionID)
+	names, evicted := m.removeCollectionByIDIdxLocked(ctx, collectionID)
 	m.idxMu.Unlock()
-	if len(names) > 0 {
+	if evicted {
 		m.reportSizeMetrics()
 	}
 	return names
@@ -1386,17 +1395,21 @@ func (m *MetaCache) evictCollectionEntryLocked(shard *metaCacheShard, collection
 	return name, true
 }
 
-func (m *MetaCache) removeCollectionByIDIdxLocked(ctx context.Context, collectionID typeutil.UniqueID) []string {
+func (m *MetaCache) removeCollectionByIDIdxLocked(ctx context.Context, collectionID typeutil.UniqueID) ([]string, bool) {
 	var collNames []string
 	shard := m.shardFor(collectionID)
 	shard.mu.Lock()
-	if name, ok := m.evictCollectionEntryLocked(shard, collectionID, metrics.MetaCacheEvictReasonDDL); ok && name != "" {
-		collNames = append(collNames, name)
+	name, evicted := m.evictCollectionEntryLocked(shard, collectionID, metrics.MetaCacheEvictReasonDDL)
+	if evicted {
+		if name != "" {
+			collNames = append(collNames, name)
+		}
+		shard.maybeShrinkMapsLocked()
 	}
 	shard.mu.Unlock()
 	mlog.Debug(ctx, "remove collection by id", mlog.Int64("id", collectionID),
 		mlog.Strings("collection", collNames))
-	return collNames
+	return collNames, evicted
 }
 
 func (m *MetaCache) RemoveDatabase(ctx context.Context, database string) {
@@ -1621,6 +1634,9 @@ func (m *MetaCache) RemovePartition(ctx context.Context, database string, collec
 		// already cleaned it.
 		if m.stalePartitionCacheLocked(shard, id, metrics.MetaCacheEvictReasonDDL) {
 			evicted = true
+		}
+		if evicted {
+			shard.maybeShrinkMapsLocked()
 		}
 		shard.mu.Unlock()
 	}

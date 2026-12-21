@@ -311,3 +311,8 @@ func (m *MetaCache) SetInvalidateCollectionMetaMidMutationHookForTest(h func()) 
 	m.testHookInvalidateCollectionMetaMidMutation = h
 	return func() { m.testHookInvalidateCollectionMetaMidMutation = nil }
 }
+
+func (m *MetaCache) SetAfterIdxLookupHookForTest(h func()) func() {
+	m.testHookAfterIdxLookup = h
+	return func() { m.testHookAfterIdxLookup = nil }
+}
