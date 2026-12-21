@@ -17,6 +17,7 @@
 package milvusclient
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -36,32 +37,53 @@ func TestReranker(t *testing.T) {
 
 	t.Run("rffReranker", func(t *testing.T) {
 		rr := NewRRFReranker()
-		params := rr.GetParams()
+		params, err := rr.GetParams()
+		assert.NoError(t, err)
 		assert.True(t, checkParam(params, rerankType, rrfRerankType))
 		assert.True(t, checkParam(params, rerankParams, `{"k":60}`), "default k shall be 60")
 
 		rr.WithK(50)
-		params = rr.GetParams()
+		params, err = rr.GetParams()
+		assert.NoError(t, err)
 		assert.True(t, checkParam(params, rerankType, rrfRerankType))
 		assert.True(t, checkParam(params, rerankParams, `{"k":50}`))
 
 		rr.WithWeights([]float64{0.8, 0.2})
-		params = rr.GetParams()
+		params, err = rr.GetParams()
+		assert.NoError(t, err)
 		assert.True(t, checkParam(params, rerankParams, `{"k":50,"weights":[0.8,0.2]}`))
 
 		emptyWeights := NewRRFReranker().WithWeights([]float64{})
-		params = emptyWeights.GetParams()
+		params, err = emptyWeights.GetParams()
+		assert.NoError(t, err)
 		assert.True(t, checkParam(params, rerankParams, `{"k":60,"weights":[]}`))
 
 		nullWeights := NewRRFReranker().WithWeights(nil)
-		params = nullWeights.GetParams()
+		params, err = nullWeights.GetParams()
+		assert.NoError(t, err)
 		assert.True(t, checkParam(params, rerankParams, `{"k":60,"weights":null}`))
 	})
 
 	t.Run("weightedReranker", func(t *testing.T) {
 		rr := NewWeightedReranker([]float64{1, 2, 1})
-		params := rr.GetParams()
+		params, err := rr.GetParams()
+		assert.NoError(t, err)
 		assert.True(t, checkParam(params, rerankType, weightedRerankType))
 		assert.True(t, checkParam(params, rerankParams, `{"weights":[1,2,1]}`))
+	})
+
+	t.Run("unserializable_value_returns_error", func(t *testing.T) {
+		// A value json.Marshal rejects (NaN, Inf, channel, func, ...)
+		// must surface as an error instead of silently producing an
+		// empty params string that drops the whole rerank strategy.
+		rr := NewRRFReranker().WithK(math.NaN())
+		_, err := rr.GetParams()
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "JSON-serializable")
+
+		wr := NewWeightedReranker([]float64{math.Inf(1)})
+		_, err = wr.GetParams()
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "JSON-serializable")
 	})
 }
