@@ -19,6 +19,16 @@ type RouteRequest struct {
 	BypassHandoff      bool
 	PrimaryOnly        bool
 	Exclusions         *qviews.QueryRoutingExclusions
+
+	// Local to one Select call. Retry the rejected View's peer first.
+	rejectedViews map[qviews.QueryViewKey]struct{}
+	rejectedShard qviews.ShardID
+}
+
+// ExcludesView includes worker admission failures from this selection.
+func (r RouteRequest) ExcludesView(key qviews.QueryViewKey) bool {
+	_, rejected := r.rejectedViews[key]
+	return rejected || r.Exclusions.ExcludesView(key)
 }
 
 func (r RouteRequest) shard() qviews.ShardID {

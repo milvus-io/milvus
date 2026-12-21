@@ -101,6 +101,7 @@ func (qvc *queryViewClient) planOnReplica(ctx context.Context, channel string, r
 	delay.Reset()
 	for {
 		var lastErr error
+		shouldWait := len(routes) == 0
 		for _, route := range routes {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -120,6 +121,12 @@ func (qvc *queryViewClient) planOnReplica(ctx context.Context, channel string, r
 				return nil, err
 			}
 			lastErr = err
+			// A follower may not have applied the latest View yet. Only the
+			// writer can confirm absence while other routes remain.
+			if route.Channel.AccessMode == types.AccessModeRO && viewerror.AsViewError(err).IsViewNotFound() {
+				continue
+			}
+			shouldWait = true
 			if isPermanentFailureUntilNewAssignment(err) {
 				if route.Channel.AccessMode == types.AccessModeRW {
 					reportCtx, cancel := context.WithTimeout(ctx, delay.InitialInterval)
@@ -133,7 +140,7 @@ func (qvc *queryViewClient) planOnReplica(ctx context.Context, channel string, r
 				return nil, err
 			}
 		}
-		if failFast {
+		if failFast || !shouldWait {
 			return nil, lastErr
 		}
 		// Include updates that landed while the previous RPC was in flight.

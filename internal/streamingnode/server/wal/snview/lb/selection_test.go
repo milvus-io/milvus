@@ -214,8 +214,8 @@ func TestHandoff(t *testing.T) {
 		{"target", 0, false, 0, 2},
 		{"bypass", .99, true, 0, 2},
 		{"source excluded", .99, false, 1, 2},
-		{"selected target excluded", 0, false, 2, 0},
-		{"bypassed target excluded", .99, true, 2, 0},
+		{"selected target excluded", 0, false, 2, 1},
+		{"bypassed target excluded", .99, true, 2, 1},
 		{"window remains active", .99, false, 0, 1},
 	} {
 		sample = tc.sample
@@ -226,15 +226,80 @@ func TestHandoff(t *testing.T) {
 		}
 		resp, other, err := router.Select(t.Context(), f.route, admit)
 		require.False(t, other, tc.name)
-		if tc.want == 0 {
-			require.Nil(t, resp)
-			require.True(t, viewerror.AsViewError(err).IsAllCandidatesExcluded(), tc.name)
-			continue
-		}
 		require.NoError(t, err, tc.name)
 		require.Equal(t, tc.want, resp.Primary.Plan.Version.QueryVersion, tc.name)
 	}
-	require.Equal(t, 4, random.Times())
+	require.Equal(t, 3, random.Times())
+}
+
+func TestHandoffAdmission(t *testing.T) {
+	paramtable.Init()
+	key := paramtable.Get().QueryViewCfg.HandoffPolicy.Key
+	old := paramtable.Get().GetWithDefault(key, "")
+	require.NoError(t, paramtable.Get().Save(key, string(paramtable.HandoffPolicyMirroringLinear)))
+	t.Cleanup(func() { require.NoError(t, paramtable.Get().Save(key, old)) })
+
+	for _, tc := range []struct {
+		name                string
+		bypass, nextReplica bool
+		reject              []int64
+		want                []int64
+	}{
+		{"zero weight source rejected", false, true, []int64{11}, []int64{11, 12}},
+		{"bypass target rejected", true, false, []int64{12}, []int64{12, 11}},
+		{"both rejected", false, false, []int64{11, 12}, []int64{11, 12}},
+		{"next replica", true, true, []int64{11, 12}, []int64{12, 11, 21}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.publish(1, 1)
+			f.publish(1, 2)
+			if tc.nextReplica {
+				f.publish(2, 1)
+			}
+			f.route.BypassHandoff = tc.bypass
+			f.route.Exclusions = qviews.NewQueryRoutingExclusions(channel, &viewpb.QueryRoutingConstraints{ExcludedQueryNodeIds: tc.reject})
+			var attempts []int64
+			resp, other, err := lb.New(f, nil).Select(t.Context(), f.route, func(lease *snview.QueryViewLease) (*viewpb.GetQueryPlanResponse, error) {
+				node := lease.Meta.ReplicaId*10 + lease.Version.QueryVersion
+				attempts = append(attempts, node)
+				if tc.bypass || len(attempts) > 1 {
+					require.Nil(t, lease.Mirror)
+				} else {
+					require.NotNil(t, lease.Mirror)
+				}
+				if f.route.Exclusions.ExcludesNode(node) {
+					return nil, viewerror.NewAllCandidatesExcluded()
+				}
+				return admit(lease)
+			})
+			require.Equal(t, tc.want, attempts)
+			if tc.name == "both rejected" {
+				require.Nil(t, resp)
+				require.True(t, viewerror.AsViewError(err).IsAllCandidatesExcluded())
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tc.nextReplica && resp.Primary.Plan.ShardId.ReplicaId == 1, other)
+			}
+		})
+	}
+	f := newFixture(t)
+	f.publish(1, 1)
+	f.publish(2, 1)
+	f.publish(2, 2)
+	f.route.Exclusions = exclude(2, 2)
+	_, other, err := lb.New(f, nil).Select(t.Context(), f.route, admit)
+	require.NoError(t, err)
+	require.True(t, other, "the second replica can serve through its handoff source")
+	f.route.Exclusions = qviews.NewQueryRoutingExclusions(channel, &viewpb.QueryRoutingConstraints{
+		ExcludedQueryViews: []*viewpb.QueryViewIdentity{
+			{ReplicaId: 2, Version: view(2, 1, 0).Meta.Version},
+			{ReplicaId: 2, Version: view(2, 2, 0).Meta.Version},
+		},
+	})
+	_, other, err = lb.New(f, nil).Select(t.Context(), f.route, admit)
+	require.NoError(t, err)
+	require.False(t, other)
 }
 
 func TestWorkerRejectionReleasesBeforeRetry(t *testing.T) {

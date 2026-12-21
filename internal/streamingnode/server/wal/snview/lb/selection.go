@@ -4,6 +4,7 @@ import (
 	"context"
 	"math/rand/v2"
 	"reflect"
+	"slices"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -60,31 +61,31 @@ func New(store CandidateStore, policy Policy) *QueryViewLB {
 var planLease = stage.New("streamingNode", "query_plan", "lease")
 
 // Select lends one lease at a time to admit. Only worker rejection allows
-// another replica to be tried. Each attempt takes a fresh membership snapshot.
+// another View to be tried. Each attempt takes a fresh membership snapshot.
 func (b *QueryViewLB) Select(ctx context.Context, req RouteRequest, admit func(*QueryViewLease) (*viewpb.GetQueryPlanResponse, error)) (*viewpb.GetQueryPlanResponse, bool, error) {
-	var skipped map[int64]struct{}
 	for {
 		timer := planLease.Begin()
-		lease, err := b.Acquire(ctx, req, skipped)
+		lease, err := b.Acquire(ctx, req, nil)
 		timer.End(err)
 		if err != nil {
 			return nil, false, err
 		}
-		replica := lease.Meta.GetReplicaId()
+		shard := qviews.NewShardIDFromQVMeta(lease.Meta)
 		resp, err := func() (*viewpb.GetQueryPlanResponse, error) {
 			defer lease.Release()
 			return admit(lease)
 		}()
 		if err == nil {
-			return resp, b.hasAlternative(ctx, req, replica, skipped), nil
+			return resp, b.hasAlternative(ctx, req, shard.ReplicaID), nil
 		}
 		if !viewerror.AsViewError(err).IsAllCandidatesExcluded() {
 			return resp, false, err
 		}
-		if skipped == nil {
-			skipped = make(map[int64]struct{})
+		if req.rejectedViews == nil {
+			req.rejectedViews = make(map[qviews.QueryViewKey]struct{})
 		}
-		skipped[replica] = struct{}{}
+		req.rejectedShard = shard
+		req.rejectedViews[qviews.QueryViewKey{ShardID: shard, QueryViewVersion: lease.Version}] = struct{}{}
 	}
 }
 
@@ -108,7 +109,14 @@ func (b *QueryViewLB) Acquire(ctx context.Context, req RouteRequest, skipped map
 		var waits []reflect.SelectCase
 		var recovering, excluded, retired bool
 		var staleSchema error
-		for _, id := range b.policy.Order(req, candidates) {
+		ids := b.policy.Order(req, candidates)
+		if req.rejectedViews != nil {
+			if i := slices.Index(ids, req.rejectedShard); i > 0 {
+				copy(ids[1:i+1], ids[:i])
+				ids[0] = req.rejectedShard
+			}
+		}
+		for _, id := range ids {
 			if _, rejected := skipped[id.ReplicaID]; rejected || req.Exclusions.ExcludesReplica(id.ReplicaID) {
 				excluded = true
 				continue
@@ -136,7 +144,7 @@ func (b *QueryViewLB) Acquire(ctx context.Context, req RouteRequest, skipped map
 			}
 			lease, err := b.store.PinView(ctx, id, version, !req.Exclusions.HasExcludedNodes())
 			if err == nil {
-				if c.Mirror && version != *c.Target {
+				if c.Mirror && version != *c.Target && !c.excluded(req, *c.Target) {
 					// The target can retire between inspection and pinning.
 					// Losing an optional warmup must leave the source usable.
 					mirror, pinErr := b.store.PinView(ctx, id, *c.Target, !req.Exclusions.HasExcludedNodes())
@@ -187,33 +195,40 @@ func receive(ch <-chan struct{}) reflect.SelectCase {
 }
 
 func (c Candidate) excluded(req RouteRequest, version qviews.QueryViewVersion) bool {
-	return req.Exclusions.ExcludesView(qviews.QueryViewKey{ShardID: c.ShardID, QueryViewVersion: version})
+	return req.ExcludesView(qviews.QueryViewKey{ShardID: c.ShardID, QueryViewVersion: version})
 }
 
 func (c Candidate) selectView(req RouteRequest) qviews.QueryViewVersion {
-	if !req.BypassHandoff && c.HandoffSource != nil {
-		if !c.excluded(req, *c.HandoffSource) && (c.TargetWeight == 0 || rand.Float64() >= c.TargetWeight) {
-			metrics.QVHandoffPlans.WithLabelValues("source").Inc()
-			return *c.HandoffSource
-		}
-		metrics.QVHandoffPlans.WithLabelValues("target").Inc()
+	if c.HandoffSource == nil || c.excluded(req, *c.HandoffSource) {
+		return *c.Target
 	}
+	if c.excluded(req, *c.Target) {
+		return *c.HandoffSource
+	}
+	if req.BypassHandoff {
+		return *c.Target
+	}
+	if c.TargetWeight == 0 || rand.Float64() >= c.TargetWeight {
+		metrics.QVHandoffPlans.WithLabelValues("source").Inc()
+		return *c.HandoffSource
+	}
+	metrics.QVHandoffPlans.WithLabelValues("target").Inc()
 	return *c.Target
 }
 
-// Retries bypass handoff, so check the other replicas' targets without
-// sampling or pinning. Actual worker admission depends on the next plan's pruning.
-func (b *QueryViewLB) hasAlternative(ctx context.Context, req RouteRequest, selected int64, skipped map[int64]struct{}) bool {
+// Probe retry eligibility without sampling, rotating or pinning.
+func (b *QueryViewLB) hasAlternative(ctx context.Context, req RouteRequest, selected int64) bool {
+	req.BypassHandoff = true
 	candidates, err := b.store.ListCandidates(req.shard())
 	if err != nil {
 		return false
 	}
 	for _, id := range candidates.Shards {
-		if _, rejected := skipped[id.ReplicaID]; rejected || id.ReplicaID == selected || req.Exclusions.ExcludesReplica(id.ReplicaID) {
+		if id.ReplicaID == selected || req.Exclusions.ExcludesReplica(id.ReplicaID) {
 			continue
 		}
-		c, err := b.store.InspectCandidate(ctx, id, RouteRequest{SchemaVersion: req.SchemaVersion, BypassHandoff: true})
-		if err == nil && c.Target != nil && !c.excluded(req, *c.Target) {
+		c, err := b.store.InspectCandidate(ctx, id, req)
+		if err == nil && c.Target != nil && !c.excluded(req, c.selectView(req)) {
 			return true
 		}
 	}

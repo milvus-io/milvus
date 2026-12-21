@@ -16,8 +16,10 @@ retained requery. Moving selection does not change schema, load/partition,
 DataVersion or MVCC semantics. Immediate handoff selects the newest eligible
 View. Linear handoff may sample its serving source within the same schema and
 LoadInfoVersion, subject to the minimum handoff DataVersion. An exact exclusion
-of the source leaves the target eligible without ending the handoff window.
-Retries with `bypass_handoff`, statistics and sealed-only requests skip sampling.
+of either View leaves its peer eligible without ending the handoff window.
+Retries with `bypass_handoff`, statistics and sealed-only requests skip sampling
+and mirror rotation. They prefer the target and can use the active source
+if the target is excluded.
 
 ## Local index and selection
 
@@ -51,8 +53,9 @@ The rotation is shared across concurrent requests; it is not a per-request
 promise to visit every replica before the client's retry budget expires.
 SN checks exact View exclusions during selection. With node exclusions it pins
 the candidate until it can check the optimized plan’s actual QN workers. A
-rejected plan releases its reference before SN tries another replica. Each replica
-contributes at most one View per planning request. Exclusions
+rejected plan releases its reference and excludes that exact View for the
+rest of the selection. SN tries the active handoff peer on the same replica
+before moving to another replica. Exclusions
 never authorize a fallback to an older data/load generation. A candidate touching
 an excluded QN is skipped as a whole, never returned with missing workers.
 See [client circuit breaker](query_view_circuit_breaker.md).
@@ -60,8 +63,9 @@ See [client circuit breaker](query_view_circuit_breaker.md).
 The LB skips `excluded_replica_ids` before inspecting a replica. Excluding
 all candidates yields `ALL_CANDIDATES_EXCLUDED`. After admission, the LB
 checks for another eligible retry target without advancing rotation, sampling
-handoff or acquiring another lease. It skips request exclusions, rejected
-replicas and excluded target Views. SN sets
+handoff or acquiring another lease. Either an eligible target or an eligible
+active source on another replica suffices after applying request exclusions
+and admission rejections. SN sets
 `GetQueryPlanResponse.routing_hints.has_alternative_replica` on success
 when an alternative exists and omits `QueryRoutingHints` otherwise.
 A false or absent hint suppresses hedges and overload replans for that

@@ -51,7 +51,7 @@ func (w *roWALAdaptorImpl) resolveQueryPlanMVCC(ctx context.Context, req *viewpb
 	var floor, barrier uint64
 	switch source := req.GetMvcc().(type) {
 	case *viewpb.GetQueryPlanRequest_QueryPlanMvcc:
-		return source.QueryPlanMvcc, nil
+		floor = max(source.QueryPlanMvcc.GetGrowingTimetick(), source.QueryPlanMvcc.GetTransformingTimetick())
 	case *viewpb.GetQueryPlanRequest_BarrierMvcc:
 		barrier = source.BarrierMvcc
 		if barrier == 0 {
@@ -82,6 +82,9 @@ func (w *roWALAdaptorImpl) resolveQueryPlanMVCC(ctx context.Context, req *viewpb
 			}
 			return nil, err
 		}
+	}
+	if source, ok := req.GetMvcc().(*viewpb.GetQueryPlanRequest_QueryPlanMvcc); ok {
+		return source.QueryPlanMvcc, nil
 	}
 	if w.replicaBuffer.QueryThrough() == 0 {
 		return nil, viewerror.NewViewNotFound("query mvcc for vchannel %s is unavailable", vc)

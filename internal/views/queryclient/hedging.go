@@ -182,9 +182,10 @@ func raceAttempts[T any](ctx context.Context, primary *plannedShard, h *hedgeRou
 		}
 		secondary := h.replan(ctx)
 		if secondary.err != nil {
-			// A speculative replan failure still belongs to the selected
-			// execution round. It cannot start a new WAL overload failover.
-			return attemptResult[T]{plan: primary.plan, err: secondary.err, notDispatched: secondary.notDispatched}
+			// A WAL can reject admission remotely without a worker candidate.
+			// Keep other dispatched failures (including overload) in this round.
+			missed := secondary.notDispatched || viewerror.AsViewError(secondary.err).IsAllCandidatesExcluded()
+			return attemptResult[T]{plan: primary.plan, err: secondary.err, notDispatched: missed}
 		}
 		return run(ctx, secondary.plan)
 	})

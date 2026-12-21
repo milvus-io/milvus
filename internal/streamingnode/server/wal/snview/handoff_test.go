@@ -110,10 +110,12 @@ func TestHandoffRoutingExclusions(t *testing.T) {
 	lease.Release()
 	require.False(t, target.leaseExpireAt.IsZero())
 
-	// A retry cannot fall back to the source when the target is excluded.
+	// Bypass suppresses sampling, but the source remains an eligible fallback.
 	lease, err = h.AcquireUpViewForRouting(t.Context(), id.VChannel, &schema, PlanningOptions{BypassHandoff: true}, exclude(target), nil)
-	require.Nil(t, lease)
-	require.True(t, viewerror.AsViewError(err).IsAllCandidatesExcluded())
+	require.NoError(t, err)
+	require.Equal(t, source.View.QueryViewKey().QueryViewVersion, lease.Version)
+	require.Nil(t, lease.Mirror)
+	lease.Release()
 	require.NotNil(t, target.handoff)
 	lease, err = h.AcquireUpViewForRouting(t.Context(), id.VChannel, &schema, PlanningOptions{}, nil, nil)
 	require.NoError(t, err)
@@ -659,6 +661,14 @@ func TestMirroringLinearPlanning(t *testing.T) {
 		require.EqualValues(t, 1, old.queryRefs)
 		require.Zero(t, target.queryRefs)
 		require.True(t, target.leaseExpireAt.IsZero())
+	})
+	t.Run("bypass exposes the source without sampling", func(t *testing.T) {
+		candidate, err := h.InspectCandidate(t.Context(), shard.shardID, lb.RouteRequest{SchemaVersion: &schema, BypassHandoff: true})
+		require.NoError(t, err)
+		require.NotNil(t, candidate.HandoffSource)
+		require.Equal(t, old.View.QueryViewKey().QueryViewVersion, *candidate.HandoffSource)
+		require.False(t, candidate.Mirror)
+		require.Zero(t, target.handoff.mirrorOrdinal)
 	})
 	t.Run("excluded mirror does not consume the first sample", func(t *testing.T) {
 		exclusions := qviews.NewQueryRoutingExclusions(shard.shardID.VChannel, &viewpb.QueryRoutingConstraints{

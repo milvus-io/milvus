@@ -21,8 +21,8 @@ SN checks the selected exact-schema Up View against the excluded View identities
 When node exclusions are present, a call reference pins the View while SN builds
 the plan. After partition resolution and optimization, SN checks its actual QN
 workers before inline statistics or timed lease renewal. A rejected plan releases
-its reference and selection continues with another replica. It does
-not fall back to arbitrary historical versions or omit failed workers. Filtering
+its reference. Selection checks the active handoff peer before moving to
+another replica. Historical Views outside that window remain ineligible. Filtering
 all serving candidates yields ALL_CANDIDATES_EXCLUDED, distinct from absent or
 not-yet-ready Views. Its gRPC status is Aborted: neither transparent gRPC retries
 nor the WAL readiness loop may resend the same exclusions. Proxy owns the bounded

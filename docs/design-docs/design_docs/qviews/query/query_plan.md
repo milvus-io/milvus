@@ -108,17 +108,19 @@ late. Without a proven baseline, including during rolling upgrades, the RO retur
 
 Bounded, Session, Eventually and Customized consistency use the largest legacy
 request guarantee as the minimum. `WaitQueryThrough` waits for coverage of
-that floor for up to one second on RO. When either RO readiness wait times
+that floor for up to one second on RO. When an RO readiness wait times
 out with the caller still active, SN returns `NotPrimary` so Proxy can try
 another WAL. For `BarrierMVCC`, the RO waits passively for up to one second
 without asking the writer to `TriggerSync`, so an uncovered barrier on an idle
 writer can fall back via `NotPrimary` to the RW, which calls `EnsureBarrier`.
 Caller cancellation, caller deadlines and replica shutdown keep
-their existing errors. The RO wait budget does not cap optimization or
-`WaitMVCCVisible`. Eventually usually reads immediately. A fixed B waits for
-coverage of B and caps each frontier at B. Explicit pairs pass through
-unchanged. All paths still wait for
-the selected View's `ReadRuntime` to expose the pair via `WaitMVCCVisible`.
+their existing errors. Eventually usually reads immediately. A fixed B waits for
+coverage of B and caps each frontier at B. An RO waits for WAL coverage of
+the larger explicit frontier before returning the original pair unchanged.
+A zero pair needs no WAL progress. All paths wait for the selected View's
+`ReadRuntime` to expose the pair via `WaitMVCCVisible`. On RO this wait has
+its own one-second budget and returns `NotPrimary` on expiry with a live
+caller. Optimization and RW visibility waits retain the caller's deadline.
 
 The writer can certify an [empty WAL interval](../../wal/wal-replicas.md)
 `(L, E] = (empty_after, empty_through]` on the replica watch. When the

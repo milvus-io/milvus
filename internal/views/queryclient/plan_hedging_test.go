@@ -581,9 +581,11 @@ func TestPlanHedgeDoubleFault(t *testing.T) {
 		firstSN       int64
 		firstDelay    time.Duration
 		hedgeOnReplan bool
+		overload      bool
 	}{
 		{name: "unused planning slot rescues replan", firstSN: 1, hedgeOnReplan: true},
 		{name: "replan avoids losing primary", firstSN: 2},
+		{name: "immediate overload avoids losing primary", firstSN: 2, overload: true},
 		{name: "replan avoids losing hedge", firstSN: 1, firstDelay: 1500 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -642,6 +644,9 @@ func TestPlanHedgeDoubleFault(t *testing.T) {
 					assert.Equal(t, sn1, contextutil.QueryWALReplica(ctx))
 					assert.Nil(t, contextutil.ExcludedQueryWALReplica(ctx))
 					if req.ShardId.ReplicaId == 1 {
+						if tc.overload {
+							return nil, merr.ErrServiceTooManyRequests
+						}
 						<-ctx.Done()
 						frozenQN.Add(1)
 						return nil, ctx.Err()
@@ -654,11 +659,17 @@ func TestPlanHedgeDoubleFault(t *testing.T) {
 				query := planTestQuery()
 				plan, err := client.Query(ctx, query)
 				require.NoError(t, err)
-				require.Equal(t, time.Second+max(time.Second, tc.firstDelay), time.Since(start))
+
 				require.EqualValues(t, 2, plan.ShardID.ReplicaID)
 				require.Equal(t, sn1, plan.walReplica)
 				require.EqualValues(t, 3, calls.Load())
 				require.EqualValues(t, 1, frozenSN.Load())
+				if tc.overload {
+					require.Equal(t, testHedging().MinDelay, time.Since(start))
+					require.Equal(t, 1.0, hedgeCount("sent")-sent)
+					return
+				}
+				require.Equal(t, time.Second+max(time.Second, tc.firstDelay), time.Since(start))
 				require.EqualValues(t, 1, frozenQN.Load())
 				require.Equal(t, 2.0, hedgeCount("sent")-sent)
 				for _, op := range []string{"plan_query", "query"} {

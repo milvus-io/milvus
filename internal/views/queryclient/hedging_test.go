@@ -263,6 +263,7 @@ func TestHedgeSuppression(t *testing.T) {
 					client.queryPlanClient = &walPlanClient{legacyPlanClient: source}
 					get := source.getQueryPlan
 					source.getQueryPlan = func(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+						contextutil.RecordQueryWALReplicaAttempt(ctx, planTestWAL(1))
 						resp, err := get(ctx, vc, req)
 						if req.GetBypassHandoff() {
 							return nil, viewerror.NewAllCandidatesExcluded()
@@ -288,6 +289,40 @@ func TestHedgeSuppression(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestRemoteAdmissionMissPreservesExecutionFailover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc := &legacyServiceClient{queryOnView: func(_ context.Context, _ qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+			if req.ShardId.ReplicaId == 1 {
+				time.Sleep(2 * time.Second)
+				return nil, merr.ErrServiceTooManyRequests
+			}
+			return &viewpb.QueryOnViewResponse{LegacyResults: newTestQueryChunk([]int64{2})}, nil
+		}}
+		client, plans := hedgingClient(t, svc, true)
+		source := client.queryPlanClient.(*legacyPlanClient)
+		client.queryPlanClient = &walPlanClient{legacyPlanClient: source}
+		get := source.getQueryPlan
+		source.getQueryPlan = func(ctx context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+			contextutil.RecordQueryWALReplicaAttempt(ctx, planTestWAL(1))
+			resp, err := get(ctx, vc, req)
+			if plans.Load() == 2 {
+				return nil, viewerror.NewAllCandidatesExcluded()
+			}
+			return resp, err
+		}
+		sent, skipped := hedgeCount("sent"), hedgeCount("skipped_no_replica")
+		req := planTestQuery()
+		plan, err := client.Query(t.Context(), req)
+		require.NoError(t, err)
+		require.EqualValues(t, 2, plan.ShardID.ReplicaID)
+		require.EqualValues(t, 3, plans.Load())
+		require.Equal(t, sent, hedgeCount("sent"))
+		require.Equal(t, skipped+1, hedgeCount("skipped_no_replica"))
+		key := hedgeKey{channel: req.VChannel, op: "query", consistency: req.Req.ConsistencyLevel}
+		require.Nil(t, client.hedging.bucket(key).keys[key])
+	})
 }
 
 func TestHedgeControllerIdleCleanup(t *testing.T) {

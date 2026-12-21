@@ -142,10 +142,9 @@ func (s *shardViewQueryClient) SearchStreams(ctx context.Context, req *ShardSear
 	} else {
 		params.hedgeOp = "search_stream"
 	}
-	return streamShard(ctx, req.setupCtx, req.registerCancel, s, req.VChannel, params, func(ctx context.Context, a *plannedShard) (streams []searchreducestream.ReduceStream, err error) {
+	return streamShard(ctx, req.setupCtx, req.registerCancel, s, req.VChannel, params, func(planCtx, streamCtx context.Context, a *plannedShard) (streams []searchreducestream.ReduceStream, err error) {
 		timer := clientFanout.Begin()
 		defer timer.EndError(&err)
-		ctx = a.executionContext(ctx)
 		plan := a.response.Plan
 		planned := []*internalpb.SearchRequest{plan.GetLegacySearchRequest()}
 		if request.Req.GetIsAdvanced() {
@@ -158,10 +157,10 @@ func (s *shardViewQueryClient) SearchStreams(ctx context.Context, req *ShardSear
 			}
 		}
 		var stage searchOptimization
-		if err := s.prepareSearchOptimization(ctx, a.response, a.plan.ShardID, request.TotalChannelNum, &stage, planned); err != nil {
+		if err := s.prepareSearchOptimization(a.executionContext(planCtx), a.response, a.plan.ShardID, request.TotalChannelNum, &stage, planned); err != nil {
 			return nil, err
 		}
-		return openWorkerStreams(ctx, s, a, len(requests), register, func(ctx context.Context, node qviews.WorkNode, i int) (searchreducestream.ReduceStream, error) {
+		return openWorkerStreams(a.executionContext(streamCtx), s, a, len(requests), register, func(ctx context.Context, node qviews.WorkNode, i int) (searchreducestream.ReduceStream, error) {
 			selection := qviews.WorkNodeSelection(plan, node)
 			segments := selection.GetSegmentSelection()
 			if request.Req.GetIsAdvanced() {
@@ -217,7 +216,7 @@ func (s *shardViewQueryClient) QueryStream(ctx context.Context, req *ShardQueryR
 	request.setupCtx, request.registerCancel = nil, nil
 	params := request.params()
 	params.hedgeOp = "query_stream"
-	streams, plan, err := streamShard(ctx, req.setupCtx, req.registerCancel, s, req.VChannel, params, func(ctx context.Context, a *plannedShard) (streams []queryreducestream.ReduceStream, err error) {
+	streams, plan, err := streamShard(ctx, req.setupCtx, req.registerCancel, s, req.VChannel, params, func(_ context.Context, ctx context.Context, a *plannedShard) (streams []queryreducestream.ReduceStream, err error) {
 		timer := clientFanout.Begin()
 		defer timer.EndError(&err)
 		plan := a.response.Plan
@@ -243,7 +242,8 @@ func (s *shardViewQueryClient) QueryStream(ctx context.Context, req *ShardQueryR
 	return streams[0], plan, nil
 }
 
-type streamOpener[T any] func(context.Context, *plannedShard) ([]reduce.ReduceStream[T], error)
+// Planning and filter RPCs end with setup. Successful worker streams outlive it.
+type streamOpener[T any] func(planCtx, streamCtx context.Context, a *plannedShard) ([]reduce.ReduceStream[T], error)
 
 func streamShard[T any](ctx, setupCtx context.Context, register func(context.CancelFunc), s *shardViewQueryClient,
 	channel string, params *shardExecParams, open streamOpener[T],
@@ -253,9 +253,9 @@ func streamShard[T any](ctx, setupCtx context.Context, register func(context.Can
 	}
 	if params.hedgeOp == "" {
 		var streams []reduce.ReduceStream[T]
-		params.execute = func(_ context.Context, a *plannedShard, _ *hedgeRound) (*ShardPlan, error) {
+		params.execute = func(attemptCtx context.Context, a *plannedShard, _ *hedgeRound) (*ShardPlan, error) {
 			var err error
-			streams, err = open(ctx, a)
+			streams, err = open(attemptCtx, ctx, a)
 			return a.plan, err
 		}
 		plan, err := s.executeShard(setupCtx, channel, params)
@@ -272,7 +272,7 @@ func streamShard[T any](ctx, setupCtx context.Context, register func(context.Can
 	published := &ShardPlan{}
 	var stream reduce.ReduceStream[T]
 	var stop context.CancelFunc
-	params.execute = func(_ context.Context, a *plannedShard, h *hedgeRound) (*ShardPlan, error) {
+	params.execute = func(execCtx context.Context, a *plannedShard, h *hedgeRound) (*ShardPlan, error) {
 		var attemptCtx context.Context
 		attemptCtx, stop = context.WithCancel(ctx)
 		if h != nil {
@@ -283,7 +283,7 @@ func streamShard[T any](ctx, setupCtx context.Context, register func(context.Can
 			}
 			stream = pending
 		} else {
-			streams, err := open(attemptCtx, a)
+			streams, err := open(execCtx, attemptCtx, a)
 			if err != nil {
 				stop()
 				return a.plan, err
@@ -337,7 +337,7 @@ func startStreamRace[T any](ctx context.Context, primary *plannedShard, h *hedge
 	go func() {
 		done <- raceAttempts(ctx, primary, h, func(ctx context.Context, a *plannedShard) attemptResult[firstResult[T]] {
 			result := attemptResult[firstResult[T]]{plan: a.plan}
-			streams, err := open(ctx, a)
+			streams, err := open(ctx, ctx, a)
 			if err != nil {
 				result.err = err
 				return result

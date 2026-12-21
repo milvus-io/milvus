@@ -42,7 +42,7 @@ func TestStreamHedgeWaitsForVchannelDemand(t *testing.T) {
 				params[i] = planTestQuery().params()
 				params[i].hedgeOp = "query_stream"
 				group, plan, err := streamShard(t.Context(), ctx, register, client, channels[i], params[i],
-					func(ctx context.Context, _ *plannedShard) ([]queryreducestream.ReduceStream, error) {
+					func(_ context.Context, ctx context.Context, _ *plannedShard) ([]queryreducestream.ReduceStream, error) {
 						opens[i].Add(1)
 						if channels[i] == "slow" {
 							time.Sleep(4 * time.Second)

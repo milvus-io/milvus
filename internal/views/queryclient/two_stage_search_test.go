@@ -1053,6 +1053,73 @@ func TestHybridSearchTuningAcrossDispatchPaths(t *testing.T) {
 	}
 }
 
+func TestHybridStreamFilterLifetime(t *testing.T) {
+	enableTwoStageSearch(t)
+	for _, mode := range []string{"cancel setup", "close client", "setup complete"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			setup, endSetup := context.WithCancel(ctx)
+			defer endSetup()
+			id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
+			req := hybridStreamRequest()
+			for _, sub := range req.SubReqs {
+				sub.SerializedExprPlan = annPlan(t, sub.FieldId, &planpb.QueryInfo{Topk: sub.Topk})
+			}
+			response := twoStageResponse(t, id)
+			response.Primary.Plan.WorkNodes = response.Primary.Plan.WorkNodes[:1]
+			response.Primary.Plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.CloneOf(req)}
+			response.Primary.ClientOptimizeInfo = &viewpb.QueryPlanClientOptimizeInfo{SubSearchOptimizations: []*viewpb.SearchOptimizationInfo{
+				{SealedSegmentCount: 2}, {SealedSegmentCount: 2},
+			}}
+			planner := &legacyPlanClient{getQueryPlan: func(context.Context, string, *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				return response, nil
+			}}
+			var workers []context.Context
+			service := &legacyServiceClient{}
+			client := newShardViewQueryClient(1, planner, service)
+			defer client.Close()
+			filtered := false
+			service.searchOnView = func(filterCtx context.Context, _ qviews.WorkNode, r *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+				assert.True(t, r.GetExecutionOptions().GetFilterOnly())
+				filtered = true
+				switch mode {
+				case "cancel setup":
+					endSetup()
+				case "close client":
+					client.Close()
+				default:
+					return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{
+						Status: merr.Success(), SealedSegmentIDsSearched: []int64{10, 20}, FilterValidCounts: []int64{1, 2},
+					}}, nil
+				}
+				<-filterCtx.Done()
+				return nil, filterCtx.Err()
+			}
+			service.searchOnViewStream = func(workerCtx context.Context, _ qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
+				workers = append(workers, workerCtx)
+				return &fakeSearchStream{}, nil
+			}
+			streams, _, err := client.SearchStreams(ctx, &ShardSearchRequest{VChannel: id.VChannel, Req: req, setupCtx: setup}, 4096)
+			require.True(t, filtered)
+			require.NoError(t, ctx.Err())
+			if mode != "setup complete" {
+				require.ErrorIs(t, err, context.Canceled)
+				require.Empty(t, workers)
+				return
+			}
+			require.NoError(t, err)
+			endSetup()
+			require.Len(t, workers, 2)
+			for i, worker := range workers {
+				require.NoError(t, worker.Err())
+				require.NoError(t, streams[i].Close())
+				require.ErrorIs(t, worker.Err(), context.Canceled)
+			}
+		})
+	}
+}
+
 func TestHybridStreamTuningFailureStopsDispatch(t *testing.T) {
 	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
 	req := hybridStreamRequest()

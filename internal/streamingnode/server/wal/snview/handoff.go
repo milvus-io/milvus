@@ -169,8 +169,8 @@ func (s *snShardView) activeHandoffLocked(ctx context.Context, version qviews.Qu
 	}
 	sourceVersion := w.source
 	if elapsed < w.mirrorDuration {
-		mirror := !req.PrimaryOnly && !req.Exclusions.ExcludesView(source.View.QueryViewKey()) &&
-			!req.Exclusions.ExcludesView(target.View.QueryViewKey()) && w.nextMirror()
+		mirror := !req.BypassHandoff && !req.PrimaryOnly && !req.ExcludesView(source.View.QueryViewKey()) &&
+			!req.ExcludesView(target.View.QueryViewKey()) && w.nextMirror()
 		return &sourceVersion, 0, mirror
 	}
 	return &sourceVersion, w.targetWeight(now), false

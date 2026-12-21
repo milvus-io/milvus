@@ -653,6 +653,53 @@ func TestQueryWALReplicaFailover(t *testing.T) {
 	}
 }
 
+func TestQueryWALReplicaViewNotFound(t *testing.T) {
+	missing := viewerror.NewViewNotFound("follower behind")
+	unloaded := viewerror.NewViewNotFound("writer unloaded")
+	for _, tc := range []struct {
+		name             string
+		roOnly, failFast bool
+		writerErr, want  error
+	}{
+		{name: "writer serves"},
+		{name: "writer confirms absence", writerErr: unloaded, want: unloaded},
+		{name: "follower only", roOnly: true, want: missing},
+		{name: "follower only fail fast", roOnly: true, failFast: true, want: missing},
+		// The fake watcher returns context.Canceled on WatchRevision.
+		{name: "writer unavailable waits", writerErr: status.Error(codes.Unavailable, "down"), want: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			routes := queryTestRoutes()
+			ordered := []types.PChannelInfoAssigned{routes[1], routes[0]}
+			if tc.roOnly {
+				ordered = ordered[:1]
+			}
+			var ids []int64
+			svc := &fakeQueryPlanServiceClient{getQueryPlan: func(ctx context.Context, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				id, _ := contextutil.GetPickServerID(ctx)
+				ids = append(ids, id)
+				if id == 2 {
+					return nil, missing
+				}
+				if tc.writerErr != nil {
+					return nil, tc.writerErr
+				}
+				return &viewpb.GetQueryPlanResponse{}, nil
+			}}
+			owner := newTestHandlerClient(svc, nil, nil)
+			owner.watcher = fakeAssignmentWatcher{replicas: ordered}
+			ctx := t.Context()
+			if tc.failFast {
+				ctx = contextutil.WithFailFastQueryPlan(ctx)
+			}
+			resp, err := owner.QueryViewClient().GetQueryPlan(ctx, "p0_100v0", &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 10}})
+			require.Equal(t, tc.want, err)
+			require.Equal(t, tc.want == nil, resp != nil)
+			require.Equal(t, []int64{2, 1}[:len(ordered)], ids)
+		})
+	}
+}
+
 func TestHasAlternativeWALReplica(t *testing.T) {
 	ctx := t.Context()
 	routes := queryTestRoutes()

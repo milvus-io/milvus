@@ -236,6 +236,7 @@ func (p *plannedShard) executionContext(ctx context.Context) context.Context {
 type shardRetryState struct {
 	// Physical WAL and logical QueryView replicas have independent budgets.
 	lastWAL           *types.PChannelInfoAssigned
+	planLoserWAL      *types.PChannelInfoAssigned // Only for immediate execution failover.
 	refusedWAL        *types.PChannelInfoAssigned
 	planOverload      error
 	planExtraUsed     bool
@@ -426,8 +427,16 @@ func retainShardPlan(response *viewpb.PlannedQuery, shardID qviews.ShardID, work
 // A non-nil result on failure distinguishes an executed View from a Phase 1
 // failure. Successful streams retain their workers until Close.
 func (s *shardViewQueryClient) executeRoutingAttempt(ctx context.Context, vchannel string, params *shardExecParams, routing *routingAttempt, retry *shardRetryState) (*ShardPlan, error) {
-	planCtx := contextutil.WithPreviousQueryWALReplica(ctx, retry.lastWAL)
-	planCtx = contextutil.WithExcludedQueryWALReplica(planCtx, retry.refusedWAL)
+	// Consume the previous plan's loser once, even if replanning fails.
+	loser := retry.planLoserWAL
+	retry.planLoserWAL = nil
+	var planCtx context.Context
+	if retry.refusedReplica != qviews.UnknownReplicaID && retry.refusedWAL == nil && loser != nil {
+		planCtx = contextutil.WithExcludedQueryWALReplica(ctx, loser)
+	} else {
+		planCtx = contextutil.WithPreviousQueryWALReplica(ctx, retry.lastWAL)
+		planCtx = contextutil.WithExcludedQueryWALReplica(planCtx, retry.refusedWAL)
+	}
 	if retry.refusedReplica != qviews.UnknownReplicaID || retry.planOverload != nil {
 		planCtx = contextutil.WithFailFastQueryPlan(planCtx)
 	}
@@ -443,6 +452,7 @@ func (s *shardViewQueryClient) executeRoutingAttempt(ctx context.Context, vchann
 	}
 	primary, planLoserWAL := result.plan, result.loserWAL
 	retry.lastWAL = primary.plan.walReplica
+	retry.planLoserWAL = planLoserWAL
 	retry.refusedWAL, retry.planOverload = nil, nil
 	retry.lastReplica = primary.plan.ShardID.ReplicaID
 	retry.hasAlternative = primary.hasAlternative

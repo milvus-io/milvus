@@ -72,8 +72,11 @@ next physical WAL in the snapshot. Only permanent writer failures can trigger
 an assignment error report. The handler records each target before dispatch
 so a concurrent hedge can exclude it and an ordinary retry can prefer another
 WAL even if planning failed. An RO that exceeds its one-second wait for
-View recovery or WAL coverage returns `NotPrimary`. The handler tries the
-next route, including the RW, even with hedging disabled or suppressed.
+View recovery, WAL coverage or runtime visibility returns `NotPrimary`.
+The handler tries the next route, including the RW, even with hedging disabled
+or suppressed. It also tries the next route after an RO reports `ViewNotFound`.
+A writer's `ViewNotFound` returns immediately. When all routes report only
+RO misses, the last miss returns without waiting for an assignment change.
 Overload returns immediately to the shard client.
 Each WAL selects its own eligible QueryView with the same handoff policy and
 request exclusions, independently of the physical WAL rotation.
@@ -222,8 +225,9 @@ and time spent joining the loser are excluded. Planning uses `plan_search` and
 `plan_query`, keeping its latency and win rates separate from worker fanout.
 Low win rates suppress most hedges while allowing recovery probes.
 
-A Phase 2 hedge replans with the original QueryView replica excluded. It
-excludes the losing WAL only if the planning attempts finished on distinct
+A Phase 2 hedge or immediate overload failover replans with the original
+QueryView replica excluded. It excludes the losing WAL only if the
+planning attempts finished on distinct
 `(ServerID, WALReplicaID)` pairs. Without a distinct loser, the replan
 prefers a different WAL and keeps the winning WAL eligible. If the shard
 still has its Phase 1 slot, it can hedge a stalled replan. Both planning
@@ -235,7 +239,10 @@ with handoff bypassed. If no candidate remains or the first WAL pick is still
 pending, the primary continues alone. A local miss before any RPC increments
 `skipped_no_replica`, leaves the slot available for overload failover and
 contributes neither a `sent` count nor a win-rate sample. A remote rejection
-still counts as a dispatch. The first success cancels and joins its
+counts as a Phase 1 dispatch. When a Phase 2 hedge replan returns
+`ALL_CANDIDATES_EXCLUDED`, it leaves the execution slot available and records
+no execution dispatch or win-rate sample. Other remote replan failures
+still consume the slot. The first success cancels and joins its
 sibling, even if that sibling reported a terminal error first. If both fail,
 input errors take precedence, followed by other terminal errors, overload
 and retryable failures. Ties keep the primary.
@@ -250,6 +257,8 @@ The winner owns the retained plan and subsequent chunked output. The client
 cancels and joins the loser. No shard restart or switch is allowed after any output, including
 metadata. HybridSearch can hedge its shared plan before any sub-search opens.
 Hybrid streams can retry setup but cannot hedge individual sub-searches.
+Hybrid filter-only RPCs follow setup cancellation and client shutdown. Open worker
+streams survive successful setup until the request or client ends or they close.
 Retained requery and statistics never hedge.
 
 ### Routing exclusions

@@ -269,7 +269,21 @@ func (p queryPlanner) buildPlannedQueryForLease(ctx context.Context, req *viewpb
 	runtime := readRuntime.QueryRuntime
 	// Fix one MVCC and wait for the selected runtime's data visibility.
 	// Query admission and schema identity come from the acquired View.
-	if err := runtime.WaitMVCCVisible(ctx, mvcc.GetGrowingTimetick(), mvcc.GetTransformingTimetick()); err != nil {
+	waitCtx := ctx
+	if p.recoveryWaitBudget > 0 {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(ctx, p.recoveryWaitBudget)
+		defer cancel()
+	}
+	if err := runtime.WaitMVCCVisible(waitCtx, mvcc.GetGrowingTimetick(), mvcc.GetTransformingTimetick()); err != nil {
+		if p.recoveryWaitBudget > 0 {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				return nil, viewerror.NewNotPrimaryError("query replica MVCC is not visible for %s", viewShardID.String())
+			}
+		}
 		return nil, err
 	}
 	plan := &viewpb.QueryPlan{

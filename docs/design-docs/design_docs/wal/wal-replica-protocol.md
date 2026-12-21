@@ -38,9 +38,11 @@ Strong planning and `GetMVCCTimestamp` require the current RW and its writer ter
 
 The legacy upgrade-only access_mode, Assign/Remove workflow and its dedicated types retire from this design. CollectStatus can continue to provide node metrics.
 
-RO planning allows up to one second each for local QueryView recovery and
-for coverage of the requested WAL floor. If either wait expires while the
-caller is active, the RO returns `NotPrimary`. The client tries the next
+RO planning allows up to one second each for local QueryView recovery,
+coverage of the requested WAL floor and runtime visibility of the selected
+MVCC pair. An explicit pair sets the floor to its larger frontier. If any
+wait expires while the caller is active, the RO returns `NotPrimary`.
+The client tries the next
 route without reporting a writer assignment failure. This fallback also
 works when Proxy hedging is disabled. RW waits retain their existing bounds.
 

@@ -150,12 +150,12 @@ func TestQueryPlanTriesOtherReplicaBeforeInlineStatistics(t *testing.T) {
 	mockey.PatchConvey("only admitted replicas count growing rows", t, func() {
 		w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{availableCtx: t.Context(), lifetime: typeutil.NewLifetime()}, queryViewHandler: &snview.SNQueryViewHandler{}, viewResourceManager: &vchannel.PChannelRecoveryManager{}}
 		var released, renewed, counted []int64
-		mockey.Mock((*lb.QueryViewLB).Acquire).To(func(_ *lb.QueryViewLB, _ context.Context, route lb.RouteRequest, skipped map[int64]struct{}) (*snview.QueryViewLease, error) {
+		mockey.Mock((*lb.QueryViewLB).Acquire).To(func(_ *lb.QueryViewLB, _ context.Context, route lb.RouteRequest, _ map[int64]struct{}) (*snview.QueryViewLease, error) {
 			for _, replica := range []int64{1, 2} {
-				if _, ok := skipped[replica]; ok {
+				meta := &viewpb.QueryViewMeta{Vchannel: route.VChannel, ReplicaId: replica, Version: &viewpb.QueryViewVersion{QueryVersion: 1}}
+				if route.ExcludesView(qviews.QueryViewKey{ShardID: qviews.NewShardIDFromQVMeta(meta), QueryViewVersion: qviews.FromProtoQueryViewVersion(meta.Version)}) {
 					continue
 				}
-				meta := &viewpb.QueryViewMeta{Vchannel: route.VChannel, ReplicaId: replica, Version: &viewpb.QueryViewVersion{QueryVersion: 1}}
 				view := &viewpb.QueryViewOfShard{Meta: meta, QueryNode: []*viewpb.QueryViewOfQueryNode{{NodeId: replica + 10, Partitions: []*viewpb.QueryViewOfPartition{{PartitionId: 20, SegmentIds: []int64{1}}}}}}
 				return &snview.QueryViewLease{Meta: meta, View: view, Version: qviews.FromProtoQueryViewVersion(meta.Version), Renew: func() { renewed = append(renewed, replica) }, Release: func() { released = append(released, replica) }}, nil
 			}
