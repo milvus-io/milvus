@@ -35,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -74,6 +75,7 @@ type CollectionInfo struct {
 	// partition may share it with a Dropping one; the live one wins.
 	PartitionIDsByName map[string]int64
 	VChannelNames      []string
+	ShardInfos         map[string]*model.ShardInfo
 	// Properties holds the collection properties in RootCoord's order,
 	// as describe reports them.
 	Properties     []*commonpb.KeyValuePair

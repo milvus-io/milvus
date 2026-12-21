@@ -26,6 +26,8 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
@@ -83,6 +85,29 @@ func TestSegmentModelTypes_LegacyEncoding(t *testing.T) {
 		logs[0].Binlogs[0].MemorySize = 7
 	}
 	assert.True(t, proto.Equal(segment, segments[0]))
+}
+
+func TestBM25MapLogRoundTrip(t *testing.T) {
+	ctx := t.Context()
+	catalog := NewCatalog(newCatalogCompactionTargetMemoryKV(), "")
+	segment := newV2Segment(1)
+	const key = "files/bm25_stats/2/1/1/101/14"
+	log := segment.Bm25Statslogs[0].Binlogs[0]
+	log.LogID, log.LogPath = 0, key
+	req := &datapb.SaveBinlogPathsRequest{Field2Bm25LogPaths: segment.Bm25Statslogs}
+	require.NoError(t, binlog.CompressSaveBinlogPaths(req))
+	require.NoError(t, catalog.Update(ctx, metastore.AddSegment(segment)...))
+
+	segments, err := metastore.ListSegments(ctx, catalog, 2, "files")
+	require.NoError(t, err)
+	require.Len(t, segments, 1)
+	logs := segments[0].GetBm25Statslogs()
+	require.Len(t, logs, 1)
+	require.Len(t, logs[0].Binlogs, 1)
+	require.EqualValues(t, 14, logs[0].Binlogs[0].GetLogID())
+	require.Empty(t, logs[0].Binlogs[0].GetLogPath())
+	require.NoError(t, binlog.DecompressBinLogWithRootPath("files", storage.BM25Binlog, 2, 1, 1, logs))
+	require.Equal(t, key, logs[0].Binlogs[0].GetLogPath())
 }
 
 // TestSegmentModelTypes_V3 checks that a V3 segment, whose binlogs live in

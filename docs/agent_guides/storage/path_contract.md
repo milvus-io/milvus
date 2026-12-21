@@ -38,6 +38,24 @@ Explore is a separate layout: local temporary manifests live under
   `TopologyKey` in `internal/metastore/kv/streamingcoord`.
 - Readers consume the complete key recorded in metadata or the manifest.
   They must not prepend another root.
+- The default BM25 format is `map`. Segment and Global files use a numeric
+  file ID without a suffix so older readers can resolve segment statistics.
+  Other formats will use distinct suffixes.
+- Global BM25 metadata stores file IDs. Resolve them with
+  `storage.GlobalBM25DiffPath` and `storage.GlobalBM25MainPath`. Both use
+  `<root>/global_stats/<collection>/<base64url-vchannel>/<field>/` with
+  unpadded URL-safe Base64 for the vchannel.
+  - Diffs use `<fileID>`. Compatible Global instances can share a diff.
+  - Channel and partition mains use `<globalID>/<fileID>` and belong to
+    that instance. Read the file header to distinguish the 64-bit document
+    frequencies in mains from the 32-bit frequencies in diffs.
+- DataCoord stores pending partition exclusions in the Global catalog at
+  `datacoord-meta/global-stats/instances/<collection>/<base64url-vchannel>/<field>/<globalID>/dropped_partitions`.
+- Segment BM25 files belong to their segment. Check Global coverage in
+  metadata for each field. Even covered fields may retain segment files.
+  Sealed reads prefer the compound file `1`. Growing recovery prefers individual
+  fragments, which can include data written after an earlier compound file.
+  V1/V2 store the log ID in the catalog. V3 resolves files from the manifest.
 - Some API fields describe relative file names rather than complete keys.
   TEXT stats results contain complete keys; JSON stats results contain names
   relative to their field's stats directory. Resolve those names once at the
@@ -74,6 +92,13 @@ Only after installation succeeds are fields, aggregate statistics and disk
 accounting published. An obsolete entry can be detached under the oracle lock
 and physically removed after unlocking without waiting for a replacement's
 remote download. The sync still waits for that entry's local readers and removal.
+
+## QueryView BM25 local cache
+
+StreamingNode caches individual fallback contributions under
+`<localStorage.path>/cache/<nodeID>/bm25/queryview/` so it can subtract
+them from the shared field statistics when Views release them. Each entry
+owns its temporary file. Recovery reads the original segment statistics.
 
 ## Manifest index artifacts
 
@@ -310,6 +335,11 @@ behavior.
   covers them; malformed objects without a segment row can remain orphaned.
 - Therefore an uncommitted stats file inside a live V3 segment is not guaranteed
   to be reclaimed by DataCoord's orphan scan.
+- Segment GC must leave `global_stats/` alone. Retiring a diff from the
+  current head or dropping a collection does not reclaim its objects.
+  [Global Stats](../../design-docs/design_docs/20261216-bm25-global-stats.md)
+  object GC remains follow-up work. It must account for all referencing
+  instances, pending tasks, retained DataViews and active readers.
 - Primary key index: only the GC in `internal/datacoord/pkindex/gc` deletes
   under `pk_index/`. Per-vchannel GC finds live vchannels through their manifest
   pointers and keeps the manifest bodies in the retention window and the SSTs

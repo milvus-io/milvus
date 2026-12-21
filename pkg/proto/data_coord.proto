@@ -646,8 +646,9 @@ message SaveBinlogPathsRequest {
   // earlier TransformLog start. Zero means no new proof (older writers).
   uint64 growing_transform_start_after_timetick = 20;
   string split_target_vchannel = 21;
+  // Complete, immutable contributions adopted atomically with final flush.
+  repeated GlobalStatsDelta global_stats = 22;
 }
-
 message CheckPoint {
   int64 segmentID = 1;
   msg.MsgPosition position = 2;
@@ -885,6 +886,7 @@ enum CompactionType {
   // Coordinator restore task; workers execute the ordinary L0 delete plan.
   RestoreLevel0DeleteCompaction = 13;
   HashSplitCompaction = 14;
+  GlobalStatsCompaction = 15;
 }
 
 message CompactionStateRequest {
@@ -991,6 +993,22 @@ message CompactionPlan {
   // Streaming buffer basis before admission floors. max_size still controls segment rollover.
   int64 read_basis_bytes = 33;
   HashSplitRouting split_routing = 34; // Immutable routing used by HashSplitCompaction.
+  GlobalStatsCompactionPlan global_stats_compaction = 35;
+  repeated GlobalStatsDiffTarget global_stats_targets = 36;
+}
+
+// Consolidate the selected field diffs into baselines owned by this Global instance.
+message GlobalStatsCompactionPlan {
+  int64 field_id = 1;
+  int64 global_id = 2;
+  reserved 3, 5, 6;
+  int64 input_main = 4;
+  int64 collection_id = 7;
+  repeated int64 input_dropped_partitions = 8;
+  repeated GlobalStatsCompactionPartition partitions = 9;
+  uint64 truncate_tt = 10; // Frozen Global cutoff used by this task.
+  uint64 main_dml_ts = 11; // Maximum DML timestamp of the captured mains.
+  IDRange pre_allocated_file_ids = 12;
 }
 
 // ManifestColumnGroupFile is one loon/parquet file belonging to a column
@@ -1093,6 +1111,11 @@ message CompactionPlanResult {
   // classifies the original error (merr.Status), so DataCoord can persist the
   // code/reason and decide retryability instead of seeing a bare `failed`.
   common.Status fail_status = 6;
+  repeated GlobalStatsDelta global_stats = 7;
+  reserved 8;
+  reserved 9;
+  reserved 10;
+  GlobalStatsCompactionResult global_stats_compaction = 11;
 }
 
 message CompactionStateResponse {
@@ -1288,6 +1311,8 @@ message ImportRequest {
   plan.Expr rls_check_predicate = 18;
   internal.SnapshotImportL0Source snapshot_l0_source = 19;
   int64 read_basis_bytes = 20; // Before applying the scheduler memory floor.
+  // Empty when a later sort produces the final segment.
+  repeated GlobalStatsDiffTarget global_stats_targets = 21;
 }
 
 message QueryPreImportRequest {
@@ -1337,6 +1362,7 @@ message ImportSegmentInfo {
   // SegmentInfo.stats directly; when absent (rolling upgrade) DataCoord
   // falls back to reconstructing from the FieldBinlog arrays.
   Statistics stats = 8;
+  repeated GlobalStatsDelta global_stats = 9;
 }
 
 message QueryImportResponse {
@@ -1858,6 +1884,8 @@ message ImportTaskV3Request {
   repeated common.KeyValuePair plugin_context = 8;
   importv3.ImportTaskPlan plan = 9;
   int64 read_basis_bytes = 10; // Before applying the scheduler memory floor.
+  string vchannel = 11;
+  repeated GlobalStatsDiffTarget global_stats_targets = 12;
 }
 
 // ImportTaskV3Result is the result of one ImportTaskV3 run: the single segment
@@ -1871,6 +1899,7 @@ message ImportTaskV3Result {
   string manifest_path = 5;
   Statistics statistics = 6;
   repeated int64 expiration_quantiles = 7;
+  repeated GlobalStatsDelta global_stats = 8;
 }
 
 message QueryReshardTaskRequest {
@@ -2031,6 +2060,7 @@ message CompactionTask{
   // tasks leave this as unknown and are treated as successfully completed.
   CompactionTaskState terminal_state = 31;
   HashSplitRouting split_routing = 32; // Retain HashSplitCompaction routing across rescheduling.
+  GlobalStatsCompactionPlan global_stats_compaction = 33;
 }
 
 message PartitionStatsInfo {
@@ -2626,6 +2656,10 @@ message GetStreamingNodeQueryViewResourcesRequest {
   view.DataVersion data_version = 4;
   uint64 load_info_version = 5;
   repeated int64 partition_ids = 6;
+  // Exact sealed segment IDs for a Global load, with pinned manifest revisions when known.
+  map<int64, int64> legacy_segment_versions = 7;
+  // Request only the selected Global descriptors from this exact DataView.
+  repeated view.FieldGlobalStatsRef global_stats = 8;
 }
 
 message GetStreamingNodeQueryViewResourcesResponse {
@@ -2634,6 +2668,9 @@ message GetStreamingNodeQueryViewResourcesResponse {
   string vchannel = 3;
   view.DataVersion data_version = 4;
   repeated StreamingNodeBM25Resource bm25_resources = 5;
+  repeated view.GlobalStatsInfo global_stats = 6;
+  // Manifest revisions for legacy members of the returned Globals.
+  map<int64, int64> legacy_manifest_versions = 7;
 }
 
 message StreamingNodeBM25Resource {
@@ -2707,4 +2744,39 @@ message SnapshotExportCopyResponse {
   repeated int64 resolved_build_ids = 8;
   // BuildIDs excluded from exported segment artifacts (e.g. retired JSON flat indexes).
   repeated int64 retired_build_ids = 9;
+}
+
+// Instances with identical input coverage share one physical diff.
+message GlobalStatsDiffTarget {
+  int64 field_id = 1;
+  string format = 2;
+  repeated int64 global_ids = 3;
+  repeated int64 lack_segment_ids = 4;
+}
+
+message GlobalStatsDelta {
+  int64 field_id = 1;
+  reserved 2, 4, 5;
+  reserved "global_id", "function_signature", "file_id";
+  string format = 3;
+  // Shared within the vchannel and field. An empty list reports a computed zero delta.
+  repeated int64 file_ids = 7;
+  repeated int64 target_global_ids = 8; // Compaction targets captured after reserving its inputs.
+  // Segment replacement only. Inputs whose previously uncounted rows this diff covers, even for a zero delta.
+  repeated int64 merged_input_segment_ids = 9;
+}
+
+// Main/diff references are file IDs, not complete object keys.
+message GlobalStatsCompactionPartition {
+  int64 partition_id = 1;
+  int64 input_main = 2;
+  repeated view.GlobalStatsDiff input_diffs = 3;
+  reserved 4;
+}
+
+// Actual baseline produced by the worker; candidate cleanup is fixed by the plan.
+message GlobalStatsCompactionResult {
+  int64 main = 1;
+  map<int64, int64> partition_mains = 2;
+  uint64 truncate_tt = 3;
 }

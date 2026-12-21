@@ -29,6 +29,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
@@ -179,8 +180,9 @@ type MetaTable struct {
 	quotaDirty        map[int64]uint64
 	quotaReset        bool
 
-	ctx     context.Context
-	catalog metastore.RootCoordCatalog
+	ctx                    context.Context
+	catalog                metastore.RootCoordCatalog
+	partitionDropCommitter func(context.Context, *model.Partition, func()) error
 
 	tsoAllocator tso.Allocator
 
@@ -1601,51 +1603,67 @@ func (mt *MetaTable) GetPartitionIDByName(collectionID int64, partitionName stri
 
 func (mt *MetaTable) DropPartition(ctx context.Context, collectionID UniqueID, partitionID UniqueID, ts Timestamp) error {
 	mt.ddLock.Lock()
-	defer mt.ddLock.Unlock()
-
-	coll, ok := mt.collID2Meta[collectionID]
-	if !ok {
+	coll := mt.collID2Meta[collectionID]
+	if coll == nil {
+		mt.ddLock.Unlock()
 		return nil
 	}
 	if coll.State == pb.CollectionState_CollectionRestoring {
+		mt.ddLock.Unlock()
 		return merr.WrapErrServiceNotReadyMsg("collection %d is restoring", collectionID)
 	}
-	for idx, part := range coll.Partitions {
-		if part.PartitionID == partitionID {
-			if part.State == pb.PartitionState_PartitionDropping {
-				// promise idempotency here.
-				return nil
-			}
-			clone := part.Clone()
-			clone.State = pb.PartitionState_PartitionDropping
-			ctx1 := contextutil.WithTenantID(ctx, Params.CommonCfg.ClusterName.GetValue())
-			if err := mt.catalog.AlterPartition(ctx1, coll.DBID, part, clone, metastore.MODIFY, ts); err != nil {
-				return err
-			}
-			// Copy-on-write so snapshots returned by ShallowClone never observe
-			// in-place updates through a shared partitions backing array.
-			newPartitions := make([]*model.Partition, len(coll.Partitions))
-			copy(newPartitions, coll.Partitions)
-			newPartitions[idx] = clone
-			coll.Partitions = newPartitions
-			mt.setCollectionLocked(coll)
-
-			// Remove from partition name index when dropping
-			if mt.partitionName2ID[collectionID] != nil {
-				delete(mt.partitionName2ID[collectionID], part.PartitionName)
-			}
-
-			mlog.Info(ctx, "drop partition", mlog.Int64("collection", collectionID),
-				mlog.Int64("partition", partitionID),
-				mlog.Uint64("ts", ts))
-
-			mt.generalCnt -= int(coll.ShardsNum) // 1 partition * shardNum
-			metrics.RootCoordNumOfPartitions.WithLabelValues().Dec()
-			return nil
-		}
+	part, idx, ok := lo.FindIndexOf(coll.Partitions, func(p *model.Partition) bool {
+		return p.PartitionID == partitionID
+	})
+	if !ok || part.State == pb.PartitionState_PartitionDropping {
+		mt.ddLock.Unlock()
+		return nil
 	}
-	// partition not found, so promise idempotency here.
+	clone := part.Clone()
+	clone.State = pb.PartitionState_PartitionDropping
+	ctx1 := contextutil.WithTenantID(ctx, Params.CommonCfg.ClusterName.GetValue())
+	commit := mt.partitionDropCommitter
+	if commit != nil && lo.ContainsBy(coll.Functions, func(f *model.Function) bool {
+		return f.Type == schemapb.FunctionType_BM25
+	}) {
+		// Broadcast orders DDL for this collection. Do not queue unrelated DDL
+		// behind its Global writer or Catalog retries. Partition GC may change
+		// the slice while unlocked, so install by ID on the current collection.
+		mt.ddLock.Unlock()
+		return commit(ctx1, clone, func() {
+			mt.ddLock.Lock()
+			defer mt.ddLock.Unlock()
+			current := mt.collID2Meta[collectionID]
+			if current == nil {
+				return
+			}
+			for i, p := range current.Partitions {
+				if p.PartitionID == partitionID && p.State != pb.PartitionState_PartitionDropping {
+					mt.publishPartitionDropLocked(ctx, current, i, clone, ts)
+					return
+				}
+			}
+		})
+	}
+	defer mt.ddLock.Unlock()
+	if err := mt.catalog.AlterPartition(ctx1, coll.DBID, part, clone, metastore.MODIFY, ts); err != nil {
+		return err
+	}
+	mt.publishPartitionDropLocked(ctx, coll, idx, clone, ts)
 	return nil
+}
+
+func (mt *MetaTable) publishPartitionDropLocked(ctx context.Context, coll *model.Collection, idx int, dropped *model.Partition, ts Timestamp) {
+	parts := make([]*model.Partition, len(coll.Partitions))
+	copy(parts, coll.Partitions)
+	parts[idx] = dropped
+	coll.Partitions = parts
+	mt.setCollectionLocked(coll)
+	delete(mt.partitionName2ID[coll.CollectionID], dropped.PartitionName)
+	mt.generalCnt -= int(coll.ShardsNum)
+	metrics.RootCoordNumOfPartitions.WithLabelValues().Dec()
+	mlog.Info(ctx, "drop partition", mlog.Int64("collection", coll.CollectionID),
+		mlog.Int64("partition", dropped.PartitionID), mlog.Uint64("ts", ts))
 }
 
 func (mt *MetaTable) RemovePartition(ctx context.Context, collectionID UniqueID, partitionID UniqueID, ts Timestamp) error {

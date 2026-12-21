@@ -150,6 +150,7 @@ func TestQuotaCacheFailedWriteAndDrop(t *testing.T) {
 
 func TestQuotaCacheReleasesFailedRecovery(t *testing.T) {
 	catalog := metamocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, metastore.GlobalStatsType, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	segment := BuildSegment(1, 1, 1, "channel")
 	metamocks.ExpectListSegments(catalog, int64(1), []*datapb.SegmentInfo{segment.SegmentInfo}, nil).Twice()
 	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).

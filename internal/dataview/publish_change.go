@@ -34,6 +34,8 @@ type ChangeGroupDataViewEvent struct {
 	CollectionID int64
 	// PreserveHandoffBase is true only for a data-equivalent layout change.
 	PreserveHandoffBase bool
+	// Global adoption can change the snapshot even for a parent-only publication.
+	UpdatesGlobalStats bool
 	// NewSegments are the ready group members published by this batch. Their
 	// Manifest versions are resolved by the caller from the latest ManifestPath.
 	NewSegments []LoadableSegment
@@ -59,7 +61,7 @@ type ChangeGroupDataViewEvent struct {
 // and SupersededSegmentIDs removed in the same snapshot. An idempotent replay
 // of an already-published batch (e.g. the READY-replay probe after recovery)
 // that leaves both the membership AND the Manifest versions unchanged returns
-// the current snapshot without burning a version; a replay carrying a higher
+// the current snapshot when no Global stats are involved. A replay carrying a higher
 // Manifest version is new information (addSegments advances the stored version
 // monotonically) and therefore advances compact_version too. A publish that
 // adds and removes nothing over an empty base produces an empty snapshot (no
@@ -98,7 +100,7 @@ func (m *dataViewManager) PublishChange(ctx context.Context, event ChangeGroupDa
 		return nil, nil, nil, err
 	}
 	canonicalizeDataView(next)
-	if dataViewMembershipEqual(base, next) {
+	if !event.UpdatesGlobalStats && dataViewMembershipEqual(base, next) {
 		// Idempotent replay of an already-published batch: no new snapshot to
 		// persist, return the current one.
 		view := base

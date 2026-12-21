@@ -38,3 +38,8 @@ func NewCatalog(MetaKv kv.MetaKv, metaRootpath string) *Catalog {
 		metaRootpath:   metaRootpath,
 	}
 }
+
+// MaxTxnOps returns the current operation limit of the backing store.
+func (kc *Catalog) MaxTxnOps() int {
+	return kc.MetaKv.MaxTxnOps()
+}

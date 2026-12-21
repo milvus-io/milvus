@@ -264,7 +264,7 @@ func TestTruncateAckAllReplay(t *testing.T) {
 			require.EqualValues(t, 100, id)
 			require.Equal(t, expectedCuts, cuts)
 			for ch, cut := range cuts {
-				require.NoError(t, dc.TruncateChannelByTime(ctx, ch, cut))
+				require.NoError(t, dc.TruncateChannelByTime(ctx, 100, ch, cut))
 			}
 			return nil
 		}).Build()

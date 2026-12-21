@@ -76,6 +76,7 @@ type CompactionMeta interface {
 	GetCollection(collectionID UniqueID) *CollectionInfo
 	GetCompactionTo(segmentID int64) ([]*SegmentInfo, bool)
 	CompactionStorageRoot() string
+	GlobalStatsDiffTargets(collection int64, channel string, fields, inputs []int64) []*datapb.GlobalStatsDiffTarget
 	GetSegment(ctx context.Context, segID UniqueID) *SegmentInfo
 	GetSegmentInfos(segIDs []UniqueID) []*SegmentInfo
 	SelectSegments(ctx context.Context, filters ...SegmentFilter) []*SegmentInfo
@@ -91,6 +92,8 @@ type CompactionMeta interface {
 
 var _ CompactionMeta = (*Meta)(nil)
 
+type PreparationSchemaFunc func(context.Context, int64, *schemapb.CollectionSchema) (*schemapb.CollectionSchema, error)
+
 type Meta struct {
 	Ctx     context.Context
 	Catalog metastore.GenericCatalog
@@ -98,9 +101,8 @@ type Meta struct {
 	// metaStore is the shared MetaStore — the backbone for segments, collections,
 	// channel checkpoints, file resources, and catalog persistence.
 	MetaStore metacache.MetaStore
-	// Installed by Coordinator before background planning starts. Standalone
-	// metadata users can continue using their supplied collection snapshots.
-	PreparationSchema func(context.Context, int64, *schemapb.CollectionSchema) (*schemapb.CollectionSchema, error)
+	// Recovery and background planning must see the same pending ALTER.
+	PreparationSchema PreparationSchemaFunc
 
 	Segments *SegmentsInfo // segment id to segment info
 	// segmentLocks are the segment writer locks (see segment_locks.go). The
@@ -154,6 +156,10 @@ type Meta struct {
 	supersededSegmentToGroup map[int64]int64
 	segmentChangeSuccessors  map[int64]int
 	groupNotifications       groupNotificationQueue
+
+	// Global writers follow segment writers. Publication follows groupMu
+	// and only covers the installation of committed memory.
+	globalStats *GlobalStatsMeta
 }
 
 // collectionInfo is DataCoord's name for the collection metadata held in the
@@ -184,12 +190,12 @@ func (m *Meta) CloseManifestCommitExecutor() {
 }
 
 // NewMeta creates meta from provided `kv.TxnKV`
-func NewMeta(ctx context.Context, catalog metastore.GenericCatalog, chunkManager storage.ChunkManager, metaStore metacache.MetaStore, broker broker.Broker, loadDomainMetas DomainMetaLoader) (*Meta, error) {
-	return NewMetaWithPrefetch(ctx, catalog, chunkManager, metaStore, broker, loadDomainMetas, nil)
+func NewMeta(ctx context.Context, catalog metastore.GenericCatalog, chunkManager storage.ChunkManager, metaStore metacache.MetaStore, broker broker.Broker, loadDomainMetas DomainMetaLoader, prepare ...PreparationSchemaFunc) (*Meta, error) {
+	return NewMetaWithPrefetch(ctx, catalog, chunkManager, metaStore, broker, loadDomainMetas, nil, prepare...)
 }
 
 // NewMetaWithPrefetch accepts catalog records read before DataCoord initialization.
-func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, chunkManager storage.ChunkManager, metaStore metacache.MetaStore, broker broker.Broker, loadDomainMetas DomainMetaLoader, prefetched *metacache.RecoveryRead) (*Meta, error) {
+func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, chunkManager storage.ChunkManager, metaStore metacache.MetaStore, broker broker.Broker, loadDomainMetas DomainMetaLoader, prefetched *metacache.RecoveryRead, prepare ...PreparationSchemaFunc) (*Meta, error) {
 	// RootCoord has loaded the collection view before DataCoord starts, so
 	// its IDs (Dropping included) drive per-collection loading in both
 	// MetaStore.LoadFromCatalog and indexMeta.
@@ -217,6 +223,9 @@ func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, 
 		stagedSegmentToGroup:     make(map[int64]int64),
 		supersededSegmentToGroup: make(map[int64]int64),
 		segmentChangeSuccessors:  make(map[int64]int),
+	}
+	if len(prepare) > 0 {
+		mt.PreparationSchema = prepare[0]
 	}
 
 	initialized := false
@@ -293,6 +302,26 @@ func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, 
 	mt.stagedSegmentToGroup = stag
 	mt.supersededSegmentToGroup = sup
 	mt.rebuildSegmentChangeSuccessorsLocked()
+	mt.globalStats, loadErr = loadGlobalStats(ctx, catalog)
+	if loadErr != nil {
+		return nil, loadErr
+	}
+
+	if err := mt.reconcileGlobalStatsDroppedPartitions(ctx); err != nil {
+		return nil, err
+	}
+	if err := mt.restoreGlobalCoverage(); err != nil {
+		return nil, err
+	}
+	if mt.globalStats.byCollection.Len() > 0 {
+		receipts, err := metastore.ListImportGlobalStats(ctx, catalog)
+		if err != nil {
+			return nil, merr.Wrap(err, "recover import stats receipts")
+		}
+		for id, receipt := range receipts {
+			mt.globalStats.imports.Insert(id, receipt)
+		}
+	}
 
 	initialized = true
 	return mt, nil
@@ -820,8 +849,11 @@ func (m *Meta) UpdateSegment(segmentID int64, operators ...SegmentOperator) erro
 type UpdateSegmentPack struct {
 	Meta *Meta
 	// locks, if not nil, takes the writer lock of each segment the pack reads.
-	locks    *segmentLockSet
-	Segments map[int64]*SegmentInfo
+	locks          *segmentLockSet
+	Segments       map[int64]*SegmentInfo
+	globalUpdate   *model.GlobalStatsUpdate
+	backfillStats  func() (*model.GlobalStatsUpdate, error)
+	importReceipts []metastore.UpdateAction
 	// for update etcd binlog paths
 	Increments                  map[int64]metastore.BinlogsIncrement
 	fromSaveBinlogPathSegmentID int64 // if true, the operator is from save binlog paths
@@ -837,6 +869,11 @@ func (p *UpdateSegmentPack) Fail(err error) bool {
 }
 
 func (p *UpdateSegmentPack) Validate() error {
+	if p.globalUpdate != nil && p.globalUpdate.Kind == model.GlobalStatsSegment {
+		if err := p.validateFlushGlobalStats(); err != nil {
+			return err
+		}
+	}
 	if p.fromSaveBinlogPathSegmentID != 0 {
 		segment, ok := p.Segments[p.fromSaveBinlogPathSegmentID]
 		if !ok {
@@ -902,6 +939,8 @@ func (p *UpdateSegmentPack) lock(segmentID int64) bool {
 	return p.locks == nil || p.locks.lock(segmentID)
 }
 
+// UpdateOperator prepares changes in the private pack without publishing them.
+// Preparation errors are recorded with Fail for the shared commit check.
 type UpdateOperator func(*UpdateSegmentPack) bool
 
 func CreateL0Operator(collectionID, partitionID, segmentID int64, channel string) UpdateOperator {
@@ -997,16 +1036,14 @@ func ValidateSaveBinlogStorageVersion(segmentID int64, incoming int64) UpdateOpe
 	return func(modPack *UpdateSegmentPack) bool {
 		segment := modPack.Get(segmentID)
 		if segment == nil {
-			modPack.err = merr.WrapErrSegmentNotFound(segmentID)
-			return false
+			return modPack.Fail(merr.WrapErrSegmentNotFound(segmentID))
 		}
 
 		current := segment.GetStorageVersion()
 		if incoming != current {
-			modPack.err = merr.WrapErrDataIntegrityMsg(
+			return modPack.Fail(merr.WrapErrDataIntegrityMsg(
 				"segment %d storage version mismatch, current=%d incoming=%d",
-				segmentID, current, incoming)
-			return false
+				segmentID, current, incoming))
 		}
 		return true
 	}
@@ -1595,8 +1632,7 @@ func UpdateBumpSchemaVersionMaterializationOperator(segmentID int64, schema *sch
 	return func(modPack *UpdateSegmentPack) bool {
 		segment := modPack.Get(segmentID)
 		if segment == nil {
-			modPack.err = merr.WrapErrSegmentNotFound(segmentID)
-			return false
+			return modPack.Fail(merr.WrapErrSegmentNotFound(segmentID))
 		}
 		before := proto.Clone(segment.SegmentInfo).(*datapb.SegmentInfo)
 
@@ -1609,8 +1645,7 @@ func UpdateBumpSchemaVersionMaterializationOperator(segmentID int64, schema *sch
 				// never empty a pre-existing group. A non-empty drop set means the
 				// result collides with existing data — refuse rather than silently
 				// orphan a group's KV.
-				modPack.err = merr.WrapErrServiceInternalMsg("schema bump materialization dropped column groups %v for segment %d", droppedFieldIDs, segmentID)
-				return false
+				return modPack.Fail(merr.WrapErrServiceInternalMsg("schema bump materialization dropped column groups %v for segment %d", droppedFieldIDs, segmentID))
 			}
 		}
 
@@ -2060,51 +2095,189 @@ func UpdateAsDroppedIfEmptyWhenFlushing(segmentID int64) UpdateOperator {
 	}
 }
 
-// updateSegmentsInfo update segment infos
-// will exec all operators, and update all changed segments
+// UpdateSegmentsInfo applies segment and Global operators in the same commit.
 func (m *Meta) UpdateSegmentsInfo(ctx context.Context, operators ...UpdateOperator) error {
-	committedUpdates, err := m.UpdateSegmentsInfoWithoutNotify(ctx, operators...)
-	if err != nil {
-		return err
+	pack, _, err := m.updateSegmentsInfo(ctx, nil, false, operators...)
+	if err == nil && pack != nil {
+		m.NotifyQueryViewSegmentUpdates(ctx, lo.Values(pack.Segments))
 	}
-	m.NotifyQueryViewSegmentUpdates(ctx, committedUpdates)
-	return nil
+	return err
 }
 
-// UpdateSegmentsInfoWithoutNotify returns committed segment changes for the caller to notify
-// after releasing any manifest locks it owns.
+// UpdateSegmentsInfoWithoutNotify returns committed changes for the caller to
+// notify after releasing any manifest locks it owns.
 func (m *Meta) UpdateSegmentsInfoWithoutNotify(ctx context.Context, operators ...UpdateOperator) ([]*SegmentInfo, error) {
-	locks, updatePack, err := m.buildUpdateSegmentPack(ctx, operators)
+	pack, _, err := m.updateSegmentsInfo(ctx, nil, false, operators...)
+	if pack == nil {
+		return nil, err
+	}
+	return lo.Values(pack.Segments), err
+}
+
+// UpdateSegmentsInfoAndDataView publishes segments, an optional DataView and
+// optional Global update together. Global owner deduplication does not discard
+// segment mutations; without Global, a supplied DataView is saved even without mutations.
+// Callers hold the DataView collection lock. A flush with a Global operator
+// supplies a private View so its descriptors can be bound before publication.
+func (m *Meta) UpdateSegmentsInfoAndDataView(ctx context.Context, dataView *viewpb.DataViewOfCollection, operators ...UpdateOperator) (bool, error) {
+	pack, applied, err := m.updateSegmentsInfo(ctx, dataView, true, operators...)
+	if err == nil && pack != nil {
+		m.NotifyQueryViewSegmentUpdates(ctx, lo.Values(pack.Segments))
+	}
+	return applied, err
+}
+
+// withDataView preserves the DataView entry point's retry contract even for a nil snapshot.
+func (m *Meta) updateSegmentsInfo(ctx context.Context, dataView *viewpb.DataViewOfCollection, withDataView bool, operators ...UpdateOperator) (*UpdateSegmentPack, bool, error) {
+	locks, pack, err := m.runOperators(operators)
 	defer locks.release()
 	if errors.Is(err, errIgnoredSegmentMetaOperation) {
-		return nil, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	if updatePack == nil {
-		return nil, nil
+	// Operators may be replayed while collecting writer locks. Read the shared
+	// head only after that loop, and hold it through both in-memory publications.
+	collections := m.globalStatsCollections(pack)
+	withStats := len(collections) > 0
+	globalUpdate := pack.globalUpdate
+	pack, err = m.finishUpdateSegmentPack(ctx, pack)
+	if err != nil {
+		return nil, false, err
+	}
+	// An ignored final flush publishes neither its diff nor its prepared DataView.
+	if pack == nil && (globalUpdate != nil || dataView == nil) {
+		return nil, false, nil
 	}
 
-	segments := lo.MapToSlice(updatePack.Segments, func(_ int64, segment *SegmentInfo) *datapb.SegmentInfo { return segment.SegmentInfo })
-	increments := lo.Values(updatePack.Increments)
-
-	if err := metastore.AlterSegments(ctx, m.Catalog, segments, increments...); err != nil {
-		mlog.Error(ctx, "meta update: update flush segments info - failed to store flush segment info into Etcd",
-			mlog.Err(err))
-		return nil, err
+	if withStats {
+		defer m.globalStats.lockWriters(collections...)()
 	}
-	// update memory status
-	committedUpdates := lo.Values(updatePack.Segments)
-	m.publishUpdatedSegments(committedUpdates)
-	mlog.Info(ctx, "meta update: update flush segments info - update flush segments info successfully")
-	return committedUpdates, nil
+	var next []*model.GlobalStatsInfo
+	var actions []metastore.UpdateAction
+	if globalUpdate != nil {
+		if dataView != nil && (dataView.GetCollectionId() != globalUpdate.CollectionID || dataView.GetDataVersion() == nil) {
+			return nil, false, merr.WrapErrServiceInternalMsg("global stats DataView does not match its collection")
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		if m.globalStats == nil {
+			return nil, false, merr.WrapErrServiceNotReadyMsg("global stats metadata has not been recovered")
+		}
+		// The diff precedes the segment update in a chunked catalog write.
+		// All operators have run. Use the final checkpoint, including the last insert in this flush.
+		flush := *globalUpdate
+		flush.DmlTs = SegmentEffectiveDmlTs(pack.Segments[flush.OperationID].SegmentInfo)
+		next, actions, err = m.prepareGlobalStats(&flush)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+
+	flushStats := len(actions)
+	if withStats {
+		imported, edits, err := m.prepareImportStats(ctx, pack, nil)
+		if err != nil {
+			return nil, false, err
+		}
+		next = append(next, imported...)
+		actions = append(actions, edits...)
+	}
+	var retired []metastore.UpdateAction
+	if pack != nil {
+		actions = append(actions, pack.importReceipts...)
+		if withStats && m.globalStats.imports.Len() > 0 {
+			for id, segment := range pack.Segments {
+				// Staging clears IsImporting before the segment becomes visible.
+				if m.globalStats.receipt(id) != nil && (segment.GetState() == commonpb.SegmentState_Dropped || m.visibleImport(segment)) {
+					retired = append(retired, metastore.UpdateImportGlobalStats(id, nil))
+				}
+			}
+		}
+	}
+	stats := actions
+	// Binlogs precede the atomic seal and DataView.
+	var first []metastore.UpdateAction
+	if pack != nil {
+		segments := lo.MapToSlice(pack.Segments, func(_ int64, segment *SegmentInfo) *datapb.SegmentInfo { return segment.SegmentInfo })
+		var changes []metastore.UpdateAction
+		prepare := func() error {
+			var err error
+			changes, err = metastore.AlterSegmentActions(ctx, m.Catalog, segments, lo.Values(pack.Increments)...)
+			return err
+		}
+		if withDataView {
+			err = retryUntilDone(ctx, prepare)
+		} else {
+			err = prepare()
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		if dataView == nil {
+			actions = append(actions, changes...)
+		} else {
+			for _, change := range changes {
+				segment, ok := change.Entry.(*datapb.SegmentInfo)
+				if ok && proto.Equal(segment.GetSealedAtDataVersion(), dataView.GetDataVersion()) {
+					actions = append(actions, change)
+				} else {
+					first = append(first, change)
+				}
+			}
+		}
+	}
+	actions = append(actions, retired...)
+	if len(retired) > 0 {
+		// Import receipts are retired after their segment updates in the Catalog.
+		stats = actions
+	}
+	if dataView != nil {
+		if withStats && pack != nil && len(m.globalStats.fields(dataView.CollectionId)) > 0 {
+			m.bindGlobalStatsLocked(dataView, m.unstagedProjectionSegments, next, pack.Segments, actions)
+		}
+		actions = append(actions, metastore.SaveDataView(dataView))
+	}
+	switch {
+	case dataView != nil:
+		if err = writeUntilDone(ctx, m.Catalog.Update, first); err == nil {
+			err = retryUntilDone(ctx, func() error {
+				visible := actions
+				// Each final action writes one key. Only overflow stages stats early.
+				// An interrupted seal replays the same owners before they can be consolidated.
+				if store, ok := m.Catalog.(interface{ MaxTxnOps() int }); ok && flushStats > 0 && len(actions) > store.MaxTxnOps() {
+					if err := m.Catalog.Update(ctx, actions[:flushStats]...); err != nil {
+						return err
+					}
+					visible = actions[flushStats:]
+				}
+				return m.Catalog.UpdateAtomic(ctx, visible...)
+			})
+		}
+	case withDataView:
+		// A nil snapshot keeps the retry contract, with a single ordered action list.
+		err = writeUntilDone(ctx, m.Catalog.Update, actions)
+	default:
+		err = m.Catalog.Update(ctx, actions...)
+	}
+	if err != nil {
+		mlog.Error(ctx, "meta update: failed to persist segment updates", mlog.Err(err))
+		return nil, false, err
+	}
+	if pack != nil {
+		m.publishUpdatedSegments(pack, collections, next, stats)
+	}
+	mlog.Info(ctx, "meta update: persisted segment updates")
+	return pack, pack != nil || dataView != nil, nil
 }
 
 // publishUpdatedSegments installs a durable update under the segment writer
 // locks. A finished legacy index may have appeared while its segment was still
 // importing, when the migration inspector deliberately skips it.
-func (m *Meta) publishUpdatedSegments(updates []*SegmentInfo) {
+func (m *Meta) publishUpdatedSegments(pack *UpdateSegmentPack, collections []int64, heads []*model.GlobalStatsInfo, stats []metastore.UpdateAction) {
+	updates := lo.Values(pack.Segments)
 	wakeBackfill := m.IndexCatalog != nil && slices.ContainsFunc(updates, func(segment *SegmentInfo) bool {
 		if segment.GetIsImporting() || segment.GetStorageVersion() != storage.StorageV3 ||
 			segment.GetState() != commonpb.SegmentState_Flushed || segment.GetLevel() == datapb.SegmentLevel_L0 {
@@ -2113,95 +2286,15 @@ func (m *Meta) publishUpdatedSegments(updates []*SegmentInfo) {
 		previous := m.Segments.GetSegment(segment.GetID())
 		return previous != nil && (previous.GetIsImporting() || previous.GetState() == commonpb.SegmentState_Importing)
 	})
+	unlock := m.globalStats.lockPublication(collections...)
+	if len(stats) != 0 {
+		m.globalStats.publish(heads, stats)
+	}
 	m.Segments.PublishSegments(updates)
+	unlock()
 	if wakeBackfill {
 		m.IndexCatalog.WakeManifestIndexBackfill()
 	}
-}
-
-// UpdateSegmentsInfoAndDataView persists SegmentMeta and its DataView before
-// publishing either in memory. Binlogs land first; the first-publication
-// binding and DataView commit together in a final atomic Update.
-// dataView may be nil to commit SegmentMeta alone. A supplied DataView is saved
-// even without SegmentMeta mutations; (false, nil) means both are absent.
-// Catalog retries overwrite the same actions until success or cancellation.
-func (m *Meta) UpdateSegmentsInfoAndDataView(ctx context.Context, dataView *viewpb.DataViewOfCollection, operators ...UpdateOperator) (bool, error) {
-	var updates []*SegmentInfo
-	defer func() { m.NotifyQueryViewSegmentUpdates(ctx, updates) }()
-	locks, updatePack, err := m.buildUpdateSegmentPack(ctx, operators)
-	defer locks.release()
-	// A regressing V3 checkpoint/manifest must publish neither half of this
-	// transaction (the prepared DataView carries that request's revision).
-	if errors.Is(err, errIgnoredSegmentMetaOperation) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if updatePack == nil && dataView == nil {
-		return false, nil
-	}
-
-	// The flushed segments, sealed at the DataView's version, become visible
-	// with it: their records and the DataView land together in a final
-	// atomic Update. Everything else, their binlogs included, lands first,
-	// so a crash in between leaves the publication invisible, and keeps the
-	// final Update small.
-	var first, visible []metastore.UpdateAction
-	if updatePack != nil {
-		segments := lo.MapToSlice(updatePack.Segments, func(_ int64, segment *SegmentInfo) *datapb.SegmentInfo { return segment.SegmentInfo })
-		var actions []metastore.UpdateAction
-		// The stored-binlog lookups of AlterSegmentActions retry like the writes.
-		if err := retryUntilDone(ctx, func() (err error) {
-			actions, err = metastore.AlterSegmentActions(ctx, m.Catalog, segments, lo.Values(updatePack.Increments)...)
-			return err
-		}); err != nil {
-			mlog.Error(ctx, "meta update: update flush segments info and DataView - failed to read the catalog", mlog.Err(err))
-			return false, err
-		}
-		for _, action := range actions {
-			segment, ok := action.Entry.(*datapb.SegmentInfo)
-			if ok && dataView != nil && proto.Equal(segment.GetSealedAtDataVersion(), dataView.GetDataVersion()) {
-				visible = append(visible, action)
-			} else {
-				first = append(first, action)
-			}
-		}
-	}
-	if dataView != nil {
-		visible = append(visible, metastore.SaveDataView(dataView))
-	}
-	// The flush publish keeps retrying until it lands a durable
-	// streaming_version (writeUntilDone).
-	if err := writeUntilDone(ctx, m.Catalog.Update, first); err != nil {
-		mlog.Error(ctx, "meta update: update flush segments info and DataView - failed to store into Etcd", mlog.Err(err))
-		return false, err
-	}
-	if err := writeUntilDone(ctx, m.Catalog.UpdateAtomic, visible); err != nil {
-		mlog.Error(ctx, "meta update: update flush segments info and DataView - failed to store into Etcd", mlog.Err(err))
-		return false, err
-	}
-	if updatePack != nil {
-		// update memory status
-		updates = lo.Values(updatePack.Segments)
-		m.publishUpdatedSegments(updates)
-	}
-	mlog.Info(ctx, "meta update: update flush segments info and DataView successfully")
-	return true, nil
-}
-
-// buildUpdateSegmentPack applies operators to a fresh updateSegmentPack and
-// validates it, holding the writer locks of the segments they read and of
-// those the pack writes. It returns them, for the caller to release after it
-// stored and published the pack. It returns (nil, nil) when the update touches
-// no segment or is a benign stale no-op, and (pack, nil) otherwise.
-func (m *Meta) buildUpdateSegmentPack(ctx context.Context, operators []UpdateOperator) (*segmentLockSet, *UpdateSegmentPack, error) {
-	locks, updatePack, err := m.runOperators(operators)
-	if err != nil {
-		return locks, nil, err
-	}
-	updatePack, err = m.finishUpdateSegmentPack(ctx, updatePack)
-	return locks, updatePack, err
 }
 
 // runOperators applies operators to a fresh update pack, holding the writer
@@ -2898,7 +2991,7 @@ func (m *Meta) completeMixCompactionMutation(
 	if m.canStageCompactionOutputs(t, compactToSegments) {
 		// Persist outputs and their group together. Originals remain live and
 		// reserved until the inspector commits the group's publication.
-		if err := m.stageCompactionOutputsLocked(m.Ctx, t, compactToSegments); err != nil {
+		if err := m.stageCompactionOutputsLocked(m.Ctx, t, result, compactToSegments); err != nil {
 			return nil, err
 		}
 		return compactToSegments, nil
@@ -2928,12 +3021,14 @@ func (m *Meta) completeMixCompactionMutation(
 	if err != nil {
 		return nil, err
 	}
-	actions = append(actions, retirements...)
-	if err := m.Catalog.Update(m.Ctx, actions...); err != nil {
+	if typeutil.HasBM25Function(t.GetSchema()) || len(result.GetGlobalStats()) > 0 {
+		defer m.globalStats.lockWriters(t.GetCollectionID())()
+	}
+	updates := slices.Concat(compactFromSegInfos, compactToSegments)
+	if err := m.commitCompactionStatsLocked(t, result, actions, retirements, updates...); err != nil {
 		mlog.Warn(m.Ctx, "fail to update compaction segments", mlog.Err(err))
 		return nil, err
 	}
-	m.Segments.PublishSegments(append(append([]*SegmentInfo{}, compactFromSegInfos...), compactToSegments...))
 
 	mlog.Info(m.Ctx, "meta update: alter in memory meta after compaction - complete")
 	return compactToSegments, nil
@@ -3429,7 +3524,7 @@ func (m *Meta) CompleteSortCompactionMutation(
 		segment.DroppedAt = uint64(time.Now().UnixNano())
 		mlog.Info(m.Ctx, "drop segment due to 0 rows", mlog.Int64("segmentID", segment.GetID()))
 	}
-	if handled, err := m.completeGroupSortLocked(t, segment); handled {
+	if handled, err := m.completeGroupSortLocked(t, segment, result.GetGlobalStats()); handled {
 		if err != nil {
 			return nil, err
 		}
@@ -3439,7 +3534,7 @@ func (m *Meta) CompleteSortCompactionMutation(
 	// enclosing producer registers the final publication group.
 	if Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool() && !oldSegment.GetIsImporting() &&
 		(!oldSegment.GetCreatedByCompaction() || !oldSegment.GetIsInvisible()) {
-		if err := m.stageCompactionOutputsLocked(m.Ctx, t, []*SegmentInfo{segment}); err != nil {
+		if err := m.stageCompactionOutputsLocked(m.Ctx, t, result, []*SegmentInfo{segment}); err != nil {
 			return nil, err
 		}
 		return []*SegmentInfo{segment}, nil
@@ -3453,12 +3548,14 @@ func (m *Meta) CompleteSortCompactionMutation(
 		mlog.Int64("num rows", segment.GetNumOfRows()),
 		mlog.Int64("segment size", segment.GetSegmentSize()),
 		mlog.Int64s("expirQuantiles", segment.GetExpirQuantiles()))
-	if err := metastore.AlterSegments(m.Ctx, m.Catalog, []*datapb.SegmentInfo{cloned.SegmentInfo, segment.SegmentInfo}, metastore.BinlogsIncrement{Segment: segment.SegmentInfo}); err != nil {
+	if typeutil.HasBM25Function(t.GetSchema()) || len(result.GetGlobalStats()) > 0 {
+		defer m.globalStats.lockWriters(t.GetCollectionID())()
+	}
+	if err := m.commitSegmentReplacementLocked(t, result, cloned, segment); err != nil {
 		mlog.Warn(m.Ctx, "fail to alter segments and new segment", mlog.Err(err))
 		return nil, err
 	}
 
-	m.Segments.PublishSegments([]*SegmentInfo{cloned, segment})
 	mlog.Info(m.Ctx, "meta update: alter in memory meta after compaction - complete")
 	return []*SegmentInfo{segment}, nil
 }
@@ -3506,7 +3603,7 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 		if resultSegment.GetStorageVersion() < storage.StorageV3 {
 			return nil, merr.WrapErrIllegalCompactionPlan("schema bump compaction result should contain a StorageV3 segment")
 		}
-		return m.completeBumpSchemaVersionReplacementMutation(t, oldSegment, resultSegment, newSchemaVersion)
+		return m.completeBumpSchemaVersionReplacementMutation(t, result, oldSegment, resultSegment, newSchemaVersion)
 	}
 
 	resultManifest := resultSegment.GetManifest()
@@ -3514,7 +3611,7 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 		return nil, merr.WrapErrIllegalCompactionPlan("schema bump compaction result should contain a StorageV3 manifest")
 	}
 	if resultSegment.GetSegmentID() != segmentID {
-		return m.completeBumpSchemaVersionReplacementMutation(t, oldSegment, resultSegment, newSchemaVersion)
+		return m.completeBumpSchemaVersionReplacementMutation(t, result, oldSegment, resultSegment, newSchemaVersion)
 	}
 
 	currentManifest := oldSegment.GetManifestPath()
@@ -3633,14 +3730,25 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 	mlog.Info(m.Ctx, "meta update: prepare for complete schema bump compaction mutation - complete",
 		mlog.Int64("num rows", cloned.GetNumOfRows()))
 
-	// Save to catalog
-	if err := metastore.AlterSegments(m.Ctx, m.Catalog, []*datapb.SegmentInfo{cloned.SegmentInfo}, binlogsIncrement); err != nil {
+	// A same-ID result from a worker using the prebuilt manifest publishes the same coverage change.
+	var global *model.GlobalStatsUpdate
+	var err error
+	if !replay && (len(result.GetGlobalStats()) > 0 || typeutil.HasBM25Function(t.GetSchema())) {
+		defer m.globalStats.lockWriters(t.GetCollectionID())()
+		global, err = m.compactionStatsUpdate(t, result.GetGlobalStats(), nil, resultSegment)
+		if err != nil {
+			return nil, err
+		}
+	}
+	actions, err := metastore.AlterSegmentActions(m.Ctx, m.Catalog, []*datapb.SegmentInfo{cloned.SegmentInfo}, binlogsIncrement)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.commitWithGlobalStatsLocked(m.Ctx, global, actions, 0, cloned); err != nil {
 		mlog.Warn(m.Ctx, "fail to alter segment for schema bump compaction", mlog.Err(err))
 		return nil, err
 	}
 
-	// Update in-memory meta
-	m.Segments.SetSegment(segmentID, cloned)
 	mlog.Info(m.Ctx, "meta update: alter in memory meta after schema bump compaction - complete")
 
 	return []*SegmentInfo{cloned}, nil
@@ -3648,6 +3756,7 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 
 func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 	t *datapb.CompactionTask,
+	result *datapb.CompactionPlanResult,
 	oldSegment *SegmentInfo,
 	resultSegment *datapb.CompactionSegment,
 	schemaVersion int32,
@@ -3703,21 +3812,22 @@ func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 		newSegment.DroppedAt = uint64(time.Now().UnixNano())
 	}
 	if Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool() {
-		if err := m.stageCompactionOutputsLocked(m.Ctx, t, []*SegmentInfo{newSegment}); err != nil {
+		if err := m.stageCompactionOutputsLocked(m.Ctx, t, result, []*SegmentInfo{newSegment}); err != nil {
 			return nil, err
 		}
 		return []*SegmentInfo{newSegment}, nil
 	}
 
-	binlogsIncrement := metastore.BinlogsIncrement{Segment: newSegment.SegmentInfo}
 	mlog.Info(m.Ctx, "meta update: prepare replacement for schema bump full rewrite", mlog.Int64("num rows", newSegment.GetNumOfRows()))
 
-	if err := metastore.AlterSegments(m.Ctx, m.Catalog, []*datapb.SegmentInfo{dropped.SegmentInfo, newSegment.SegmentInfo}, binlogsIncrement); err != nil {
+	if typeutil.HasBM25Function(t.GetSchema()) || len(result.GetGlobalStats()) > 0 {
+		defer m.globalStats.lockWriters(t.GetCollectionID())()
+	}
+	if err := m.commitSegmentReplacementLocked(t, result, dropped, newSegment); err != nil {
 		mlog.Warn(m.Ctx, "fail to alter replacement segments for schema bump compaction", mlog.Err(err))
 		return nil, err
 	}
 
-	m.Segments.PublishSegments([]*SegmentInfo{dropped, newSegment})
 	mlog.Info(m.Ctx, "meta update: alter in memory meta after schema bump full rewrite replacement - complete")
 	return []*SegmentInfo{newSegment}, nil
 }
@@ -3774,12 +3884,19 @@ func (m *Meta) DropSegmentsOfPartition(ctx context.Context, partitionIDs []int64
 func (m *Meta) DropPartitionSegmentsInChannel(ctx context.Context, channel string, partitionIDs []int64) error {
 	return m.retireSegments(channel, func(seg *SegmentInfo) bool {
 		return Contains(partitionIDs, seg.PartitionID)
-	}, func(segments []*datapb.SegmentInfo) error {
+	}, func(segments []*datapb.SegmentInfo, publish func()) error {
+		if len(segments) == 0 {
+			return nil
+		}
 		actions := make([]metastore.UpdateAction, 0, len(segments))
 		for _, segment := range segments {
 			actions = append(actions, metastore.UpdateSegment(segment))
 		}
-		return m.Catalog.Update(ctx, actions...)
+		if err := m.Catalog.Update(ctx, actions...); err != nil {
+			return err
+		}
+		publish()
+		return nil
 	})
 }
 
@@ -3800,17 +3917,32 @@ func (m *Meta) GetFileResources(ctx context.Context, resourceIDs ...int64) ([]*i
 }
 
 // TruncateChannelByTime retires the prefix through this VChannel's local cut.
-func (m *Meta) TruncateChannelByTime(ctx context.Context, vChannel string, flushTs uint64) error {
+func (m *Meta) TruncateChannelByTime(ctx context.Context, collectionID int64, vChannel string, flushTs uint64) error {
 	return m.retireSegments(vChannel, func(seg *SegmentInfo) bool {
 		// A newly registered Growing segment can still lack a position at AckAll.
 		ts := SegmentEffectiveDmlTs(seg.SegmentInfo)
 		return IsSegmentHealthy(seg) && (ts > 0 || seg.GetState() != commonpb.SegmentState_Growing) && ts <= flushTs &&
 			!m.isInFlightImportSegment(seg)
-	}, func(segments []*datapb.SegmentInfo) error {
-		if err := metastore.AlterSegments(ctx, m.Catalog, segments); err != nil {
-			mlog.Warn(ctx, "Failed to batch set segments state to dropped", mlog.Err(err))
+	}, func(segments []*datapb.SegmentInfo, publish func()) error {
+		// Advance the cutoff even if every pre-truncate segment has already left.
+		actions, err := metastore.AlterSegmentActions(ctx, m.Catalog, segments)
+		if err != nil {
 			return err
 		}
+		defer m.globalStats.lockWriters(collectionID)()
+		infos, edits, err := m.prepareGlobalStatsTruncate(collectionID, vChannel, flushTs, segments...)
+		if err != nil || len(actions)+len(edits) == 0 {
+			return err
+		}
+		if err := m.Catalog.Update(ctx, append(actions, edits...)...); err != nil {
+			return err
+		}
+		// A projection must see both the new cutoff and the retired segments.
+		defer m.globalStats.lockPublication(collectionID)()
+		if len(infos) > 0 {
+			m.globalStats.publish(infos, edits)
+		}
+		publish()
 		return nil
 	})
 }
@@ -3833,7 +3965,7 @@ func (m *Meta) isInFlightImportSegment(seg *SegmentInfo) bool {
 
 // Recheck the predicate under segment writer locks to account for concurrent
 // compaction output and newly staged imports.
-func (m *Meta) retireSegments(channel string, matches func(*SegmentInfo) bool, save func([]*datapb.SegmentInfo) error) error {
+func (m *Meta) retireSegments(channel string, matches func(*SegmentInfo) bool, save func([]*datapb.SegmentInfo, func()) error) error {
 	locks := newSegmentLockSet(m.GetSegmentLocks())
 	defer locks.release()
 	selected := lockSelection(locks, func() []int64 {
@@ -3847,9 +3979,6 @@ func (m *Meta) retireSegments(channel string, matches func(*SegmentInfo) bool, s
 		}, WithChannel(channel))
 		return ids
 	})
-	if len(selected) == 0 {
-		return nil
-	}
 	updates := make([]*SegmentInfo, 0, len(selected))
 	segments := make([]*datapb.SegmentInfo, 0, len(selected))
 	for _, id := range selected {
@@ -3858,11 +3987,7 @@ func (m *Meta) retireSegments(channel string, matches func(*SegmentInfo) bool, s
 		updates = append(updates, seg)
 		segments = append(segments, seg.SegmentInfo)
 	}
-	if err := save(segments); err != nil {
-		return err
-	}
-	m.Segments.PublishSegments(updates)
-	return nil
+	return save(segments, func() { m.Segments.PublishSegments(updates) })
 }
 
 // writeUntilDone writes actions with write, retrying until it succeeds or

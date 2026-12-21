@@ -2228,6 +2228,15 @@ func (s *Server) ListImports(ctx context.Context, req *internalpb.ListImportsReq
 	return resp, nil
 }
 
+// CommitPartitionDrop persists the root partition marker with Global exclusions.
+func (s *Server) CommitPartitionDrop(ctx context.Context, partition *model.Partition, publish func()) error {
+	if err := s.meta.CommitPartitionDrop(ctx, partition, publish); err != nil {
+		return err
+	}
+	s.meta.RecomputeDataView(ctx, partition.CollectionID)
+	return nil
+}
+
 // NotifyDropPartition notifies DataCoord to drop segments of specified partition
 func (s *Server) NotifyDropPartition(ctx context.Context, channel string, collectionID int64, partitionIDs []int64) error {
 	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
@@ -2258,7 +2267,7 @@ func (s *Server) DropSegmentsByTime(ctx context.Context, collectionID int64, flu
 	for channelName, flushTs := range flushTsList {
 		// Truncate's consuming-side Acks already guarantee L1/L0 persistence and
 		// registration. Recovery checkpoint publication is independent of completion.
-		if err := s.meta.TruncateChannelByTime(ctx, channelName, flushTs); err != nil {
+		if err := s.meta.TruncateChannelByTime(ctx, collectionID, channelName, flushTs); err != nil {
 			mlog.Warn(ctx, "TruncateChannelByTime failed", mlog.Err(err))
 			return err
 		}
