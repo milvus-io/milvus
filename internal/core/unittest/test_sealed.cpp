@@ -7022,8 +7022,14 @@ TEST(SealedSegmentCowState, StagedManifestTasksShareColumnGroupSizeEstimate) {
 TEST(SealedSegmentCowState, SyncReaderPreopenRecordsLoadStages) {
     LazyColumnGroupConfigGuard lazy_guard(false);
     auto async_guard = SetLoadAsyncReadForTest(false);
-    auto schema = CreateWarmupPolicySchema(/*include_vector=*/true);
-    auto groups = MakeWarmupTestColumnGroups();
+    auto schema = std::make_shared<Schema>();
+    auto first = schema->AddDebugField("first", DataType::INT64);
+    auto second = schema->AddDebugField("second", DataType::INT64);
+    auto groups = std::make_shared<milvus_storage::api::ColumnGroups>();
+    auto group = std::make_shared<milvus_storage::api::ColumnGroup>();
+    group->columns = {std::to_string(first.get()),
+                      std::to_string(second.get())};
+    groups->push_back(std::move(group));
     proto::segcore::SegmentLoadInfo info;
     info.set_segmentid(1013);
     info.set_num_of_rows(1);
@@ -7054,18 +7060,23 @@ TEST(SealedSegmentCowState, SyncReaderPreopenRecordsLoadStages) {
         return counts;
     };
 
-    for (bool succeed : {false, true}) {
+    auto check = [&](bool split, bool succeed) {
+        SCOPED_TRACE(split);
+        std::vector<ColumnGroupLoadAction> actions = {{0, {first}}};
+        if (split) {
+            actions.push_back({0, {second}});
+        }
         const auto result = succeed ? "success" : "error";
         SCOPED_TRACE(result);
         auto segment = CreateSealedSegment(schema, nullptr, 1013);
         auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
         ASSERT_NE(sealed, nullptr);
         auto load = [&] {
-            sealed->TestStageLoadColumnGroupWithReader(
+            sealed->TestStageLoadColumnGroupsWithReader(
                 groups,
                 std::make_shared<milvus_storage::api::Properties>(),
-                0,
-                {FieldId(kWarmupVectorFieldId)},
+                /*eager_cg_field_ids=*/{},
+                actions,
                 load_info,
                 schema,
                 std::make_shared<WarmupTestReader>(groups, succeed));
@@ -7076,13 +7087,22 @@ TEST(SealedSegmentCowState, SyncReaderPreopenRecordsLoadStages) {
         } else {
             EXPECT_THROW(load(), SegcoreError);
         }
-        // A failed preopen prevents the projection batch from starting.
+        // A split group adds one preopen worker and one wait. If it fails,
+        // neither projection is submitted.
+        const auto workers = split && succeed ? 3 : 1;
+        const auto waits = split && succeed ? 2 : 1;
         auto after = sample_counts(result);
-        for (const auto* stage : {"load_column_group_queue",
-                                  "load_column_group_run",
-                                  "load_column_groups_wait"}) {
-            EXPECT_EQ(after[stage] - before[stage], succeed ? 2 : 1) << stage;
+        for (const auto* stage :
+             {"load_column_group_queue", "load_column_group_run"}) {
+            EXPECT_EQ(after[stage] - before[stage], workers) << stage;
         }
+        EXPECT_EQ(after["load_column_groups_wait"] -
+                      before["load_column_groups_wait"],
+                  waits);
+    };
+    for (bool succeed : {false, true}) {
+        check(/*split=*/false, succeed);
+        check(/*split=*/true, succeed);
     }
 }
 

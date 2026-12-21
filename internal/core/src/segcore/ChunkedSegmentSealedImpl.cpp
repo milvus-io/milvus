@@ -445,8 +445,8 @@ CheckStructProviderNotDropped(const SealedFieldLayout& schema,
     }
 }
 
-// Preopen readers before dispatch. LoadColumnGroup computes the shared
-// size estimate on first use. Lazy projections open on materialization.
+// Preopen async readers and split synchronous groups before dispatch.
+// LoadColumnGroup computes the shared size estimate on first use.
 void
 ChunkedSegmentSealedImpl::LoadColumnGroups(
     const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
@@ -546,13 +546,19 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
     auto preopen_readers = [&] {
         std::unordered_set<int64_t> seen;
         std::vector<ManifestLoadTask*> batch;
+        bool has_split_group = false;
         for (auto& task : tasks) {
-            if (task.NeedsReaderOpen() &&
-                seen.insert(task.action.group_id).second) {
+            if (!task.NeedsReaderOpen()) {
+                continue;
+            }
+            if (seen.insert(task.action.group_id).second) {
                 batch.push_back(&task);
+            } else {
+                has_split_group = true;
             }
         }
-        if (batch.empty()) {
+        // Independent sync loads can open and warm up in the same worker.
+        if (batch.empty() || (!enable_async_load && !has_split_group)) {
             return;
         }
         if (enable_async_load) {
