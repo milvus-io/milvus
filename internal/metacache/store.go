@@ -737,7 +737,7 @@ func (s *metaStore) LoadFromCatalog(ctx context.Context, collectionIDs []int64, 
 				if !prunableLoaded && len(segment.GetStats().GetNullCounts()) > 0 {
 					prunable, prunableLoaded = s.prunableFieldsOf(collID, coll), true
 				}
-				normalizeWith(segment, vchannels, prunable, false)
+				normalizeWith(segment, vchannels, prunable, preserveV3Binlogs(segment, coll), false)
 			}
 			collectionSegments[i] = segments
 			return nil, nil

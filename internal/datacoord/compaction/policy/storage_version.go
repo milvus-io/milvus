@@ -76,6 +76,18 @@ func segmentColumnGroupFormatsAllEqual(segment *meta.SegmentInfo, targetFormat s
 		return true
 	}
 
+	// Read persisted Stats.Formats first: V3 segments clear in-memory Binlogs
+	// after normalization and on restart. Use GetStats() directly (read-only)
+	// so we never mutate or recompute Stats on a shared SegmentInfo.
+	if formats := segment.GetStats().GetFormats(); len(formats) > 0 {
+		for _, format := range formats {
+			if format != targetFormat {
+				return false
+			}
+		}
+		return true
+	}
+
 	binlogs := segment.GetBinlogs()
 	if len(binlogs) == 0 {
 		mlog.Warn(context.TODO(), "unexpected empty binlogs for V3 segment during storage format compaction",

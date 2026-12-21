@@ -5185,3 +5185,148 @@ func TestGarbageCollector_PendingSnapshotTrailingSlashPreservesNeighbor(t *testi
 	assert.FileExists(t, neighborManifestPath, "neighboring snapshot directory with shared prefix must survive pending cleanup")
 	assert.FileExists(t, neighborMetadataPath)
 }
+
+func TestGarbageCollector_V2OrphanStatsSkipsV3Segments(t *testing.T) {
+	ctx := t.Context()
+	m, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	gc := NewGarbageCollector(m, nil, GcOption{Cli: cm})
+	defer gc.Close()
+
+	// Seed one V3 segment and one V2 segment, both with Version == 2 so that
+	// version-1 orphan prefixes would be scanned unless the segment is skipped.
+	v3Seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             1001,
+		CollectionID:   10,
+		PartitionID:    20,
+		State:          commonpb.SegmentState_Flushed,
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   `{"ver":1,"base_path":"files/insert_log/10/20/1001"}`,
+		TextStatsLogs: map[int64]*datapb.TextIndexStats{
+			100: {FieldID: 100, BuildID: 500, Version: 2},
+		},
+		JsonKeyStats: map[int64]*datapb.JsonKeyStats{
+			101: {FieldID: 101, BuildID: 600, Version: 2, JsonKeyStatsDataFormat: 2},
+		},
+	})
+	v2Seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             1002,
+		CollectionID:   10,
+		PartitionID:    20,
+		State:          commonpb.SegmentState_Flushed,
+		StorageVersion: storage.StorageV2,
+		TextStatsLogs: map[int64]*datapb.TextIndexStats{
+			100: {FieldID: 100, BuildID: 501, Version: 2},
+		},
+		JsonKeyStats: map[int64]*datapb.JsonKeyStats{
+			101: {FieldID: 101, BuildID: 601, Version: 2, JsonKeyStatsDataFormat: 2},
+		},
+	})
+	require.NoError(t, m.AddSegment(ctx, v3Seg))
+	require.NoError(t, m.AddSegment(ctx, v2Seg))
+
+	// Create old version-1 files under V2 prefixes for BOTH segment IDs.
+	v3TextOrphan := metautil.BuildTextIndexPrefix(cm.RootPath(), 500, 1, 10, 20, 1001, 100) + "/old.bin"
+	v2TextOrphan := metautil.BuildTextIndexPrefix(cm.RootPath(), 501, 1, 10, 20, 1002, 100) + "/old.bin"
+	v3JSONStatsOrphan := metautil.BuildJSONKeyStatsPrefix(cm.RootPath(), 2, 600, 1, 10, 20, 1001, 101) + "/old.bin"
+	v2JSONStatsOrphan := metautil.BuildJSONKeyStatsPrefix(cm.RootPath(), 2, 601, 1, 10, 20, 1002, 101) + "/old.bin"
+	v3JSONIndexOrphan := fmt.Sprintf("%s/%s/%d/%d/%d/%d/%d/%d/old.bin", cm.RootPath(), common.JSONIndexPath, 600, 1, 10, 20, 1001, 101)
+	v2JSONIndexOrphan := fmt.Sprintf("%s/%s/%d/%d/%d/%d/%d/%d/old.bin", cm.RootPath(), common.JSONIndexPath, 601, 1, 10, 20, 1002, 101)
+	for _, f := range []string{v3TextOrphan, v2TextOrphan, v3JSONStatsOrphan, v2JSONStatsOrphan, v3JSONIndexOrphan, v2JSONIndexOrphan} {
+		require.NoError(t, cm.Write(ctx, f, []byte("orphan")))
+	}
+
+	gc.RecycleUnusedTextIndexFiles(ctx, nil)
+	gc.RecycleUnusedJSONStatsFiles(ctx, nil)
+	gc.RecycleUnusedJSONIndexFiles(ctx, nil)
+
+	// V2 orphan files are cleaned up; V3 segment was skipped by all three V2 orphan passes.
+	assert.NoFileExists(t, v2TextOrphan)
+	assert.NoFileExists(t, v2JSONStatsOrphan)
+	assert.NoFileExists(t, v2JSONIndexOrphan)
+	assert.FileExists(t, v3TextOrphan)
+	assert.FileExists(t, v3JSONStatsOrphan)
+	assert.FileExists(t, v3JSONIndexOrphan)
+
+	// Path/version mismatch ownership check: a StorageV2 segment with a stray
+	// ManifestPath and a StorageV3 segment with an empty ManifestPath are NOT
+	// manifest-owned (isV3ManifestSegment == false), so V2 orphan GC still cleans
+	// their external prefixes, and historical lower-dataFormat V2 files are swept.
+	v2WithManifest := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             1003,
+		CollectionID:   10,
+		PartitionID:    20,
+		State:          commonpb.SegmentState_Flushed,
+		StorageVersion: storage.StorageV2,
+		ManifestPath:   `{"ver":1,"base_path":"files/insert_log/10/20/1003"}`,
+		TextStatsLogs:  map[int64]*datapb.TextIndexStats{100: {FieldID: 100, BuildID: 502, Version: 2}},
+		JsonKeyStats:   map[int64]*datapb.JsonKeyStats{101: {FieldID: 101, BuildID: 602, Version: 2, JsonKeyStatsDataFormat: 2}},
+	})
+	v3EmptyManifest := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             1004,
+		CollectionID:   10,
+		PartitionID:    20,
+		State:          commonpb.SegmentState_Flushed,
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   "",
+		TextStatsLogs:  map[int64]*datapb.TextIndexStats{100: {FieldID: 100, BuildID: 503, Version: 2}},
+		JsonKeyStats:   map[int64]*datapb.JsonKeyStats{101: {FieldID: 101, BuildID: 603, Version: 2, JsonKeyStatsDataFormat: 2}},
+	})
+	require.NoError(t, m.AddSegment(ctx, v2WithManifest))
+	require.NoError(t, m.AddSegment(ctx, v3EmptyManifest))
+
+	mismatchText1 := metautil.BuildTextIndexPrefix(cm.RootPath(), 502, 1, 10, 20, 1003, 100) + "/old.bin"
+	mismatchText2 := metautil.BuildTextIndexPrefix(cm.RootPath(), 503, 1, 10, 20, 1004, 100) + "/old.bin"
+	historicalFormat1 := fmt.Sprintf("%s/%s/1/legacy/old.bin", cm.RootPath(), common.JSONStatsPath)
+	for _, f := range []string{mismatchText1, mismatchText2, historicalFormat1} {
+		require.NoError(t, cm.Write(ctx, f, []byte("orphan")))
+	}
+
+	gc.RecycleUnusedTextIndexFiles(ctx, nil)
+	gc.RecycleUnusedJSONStatsFiles(ctx, nil)
+
+	assert.NoFileExists(t, mismatchText1)
+	assert.NoFileExists(t, mismatchText2)
+	assert.NoFileExists(t, historicalFormat1)
+}
+
+func TestGarbageCollector_RecycleUnusedJSONStatsFiles_V3OnlyStillSweepsHistoricalV2Formats(t *testing.T) {
+	ctx := t.Context()
+	rootPath := t.TempDir()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(rootPath))
+
+	m, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	gc := NewGarbageCollector(m, &meta.NMockHandler{}, GcOption{Cli: cm})
+	defer gc.Close()
+
+	// Only a V3 manifest segment (format 3, version 2) remains in meta — zero V2 segments.
+	v3Seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             2001,
+		CollectionID:   10,
+		PartitionID:    20,
+		State:          commonpb.SegmentState_Flushed,
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   `{"ver":1,"base_path":"files/insert_log/10/20/2001"}`,
+		JsonKeyStats: map[int64]*datapb.JsonKeyStats{
+			101: {FieldID: 101, BuildID: 700, Version: 2, JsonKeyStatsDataFormat: 3},
+		},
+	})
+	require.NoError(t, m.AddSegment(ctx, v3Seg))
+
+	historicalFormat1 := fmt.Sprintf("%s/%s/1/legacy/old1.bin", cm.RootPath(), common.JSONStatsPath)
+	historicalFormat2 := fmt.Sprintf("%s/%s/2/legacy/old2.bin", cm.RootPath(), common.JSONStatsPath)
+	v3Version1Orphan := metautil.BuildJSONKeyStatsPrefix(cm.RootPath(), 3, 700, 1, 10, 20, 2001, 101) + "/old.bin"
+	for _, f := range []string{historicalFormat1, historicalFormat2, v3Version1Orphan} {
+		require.NoError(t, cm.Write(ctx, f, []byte("orphan")))
+	}
+
+	gc.RecycleUnusedJSONStatsFiles(ctx, nil)
+
+	// Historical V2 format-1 and format-2 prefixes are still swept using the V3 segment's format ceiling,
+	// while the V3 segment's own per-segment V2 version-1 walk remains skipped.
+	assert.NoFileExists(t, historicalFormat1)
+	assert.NoFileExists(t, historicalFormat2)
+	assert.FileExists(t, v3Version1Orphan)
+}

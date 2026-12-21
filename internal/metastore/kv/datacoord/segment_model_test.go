@@ -26,6 +26,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
@@ -251,7 +252,7 @@ func TestUpdateSegment(t *testing.T) {
 	assert.Len(t, segments[0].GetBinlogs(), 1)
 }
 
-// TestListSegments_StatsPaths checks the stats file paths of a loaded
+// TestListSegments_StatsPaths checks the stats file paths of a loaded V2
 // segment: a text index log is stored as a file name and loaded under the
 // chunk manager root; a JSON key stats file loads relative, also from a
 // record that an older version stored with full paths.
@@ -261,12 +262,12 @@ func TestListSegments_StatsPaths(t *testing.T) {
 	catalog := NewCatalog(kv, "")
 	textPrefix := metautil.BuildTextIndexPrefix("files", 10, 2, 2, 1, 1, 100)
 	segment := &datapb.SegmentInfo{
-		ID: 1, CollectionID: 2, PartitionID: 1, State: commonpb.SegmentState_Flushed, ManifestPath: "manifest",
+		ID: 1, CollectionID: 2, PartitionID: 1, State: commonpb.SegmentState_Flushed,
 		TextStatsLogs: map[int64]*datapb.TextIndexStats{
 			100: {FieldID: 100, BuildID: 10, Version: 2, Files: []string{textPrefix + "/index.bin"}},
 		},
 		JsonKeyStats: map[int64]*datapb.JsonKeyStats{
-			101: {FieldID: 101, Files: []string{"files/insert_log/2/1/1/_stats/json_stats.101/shredding_data/data.parquet"}},
+			101: {FieldID: 101, Files: []string{"files/json_stats/3/10/2/2/1/1/101/shredding_data/data.parquet"}},
 		},
 	}
 	// An older version stored the full JSON key stats paths.
@@ -291,4 +292,103 @@ func TestListSegments_StatsPaths(t *testing.T) {
 	assert.Equal(t, []string{"shredding_data/data.parquet"}, record.GetJsonKeyStats()[101].GetFiles())
 	assert.Equal(t, []string{textPrefix + "/index.bin"}, segments[0].GetTextStatsLogs()[100].GetFiles(),
 		"a save does not change the caller's segment")
+}
+
+// TestSegmentModelTypes_V3StatsFilesCleared verifies that V3 (manifest-backed)
+// segments strip unused TextStatsLogs/JsonKeyStats Files slices on both
+// Marshal and Unmarshal/ListSegments while preserving maps and scalar metadata
+// and leaving the caller's input untouched.
+func TestSegmentModelTypes_V3StatsFilesCleared(t *testing.T) {
+	ctx := context.Background()
+	kv := newCatalogCompactionTargetMemoryKV()
+	catalog := NewCatalog(kv, "")
+
+	legacy := &datapb.SegmentInfo{
+		ID: 1, CollectionID: 2, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+		StorageVersion: storage.StorageV3, ManifestPath: "manifest",
+		TextStatsLogs: map[int64]*datapb.TextIndexStats{
+			100: {
+				FieldID: 100, BuildID: 10, Version: 2, LogSize: 111, MemorySize: 222, CurrentScalarIndexVersion: 4,
+				Files: []string{"index.bin"},
+			},
+		},
+		JsonKeyStats: map[int64]*datapb.JsonKeyStats{
+			101: {
+				FieldID: 101, BuildID: 20, Version: 3, LogSize: 333, MemorySize: 444, JsonKeyStatsDataFormat: 3,
+				Files: []string{"files/insert_log/2/1/1/_stats/json_stats.101/shredding_data/data.parquet"},
+			},
+		},
+	}
+
+	// Legacy V3 record persisted with Files: Unmarshal + ListSegments drops
+	// Files and skips BuildTextLogPaths while keeping maps and scalar fields.
+	raw, err := proto.Marshal(legacy)
+	require.NoError(t, err)
+	require.NoError(t, kv.Save(ctx, "datacoord-meta/s/2/1/1", string(raw)))
+
+	loaded, err := metastore.ListSegments(ctx, catalog, 2, "files")
+	require.NoError(t, err)
+	require.Len(t, loaded, 1)
+	require.Contains(t, loaded[0].GetTextStatsLogs(), int64(100))
+	assert.Empty(t, loaded[0].GetTextStatsLogs()[100].GetFiles())
+	assert.EqualValues(t, 10, loaded[0].GetTextStatsLogs()[100].GetBuildID())
+	assert.EqualValues(t, 2, loaded[0].GetTextStatsLogs()[100].GetVersion())
+	assert.EqualValues(t, 111, loaded[0].GetTextStatsLogs()[100].GetLogSize())
+	assert.EqualValues(t, 222, loaded[0].GetTextStatsLogs()[100].GetMemorySize())
+	assert.EqualValues(t, 4, loaded[0].GetTextStatsLogs()[100].GetCurrentScalarIndexVersion())
+
+	require.Contains(t, loaded[0].GetJsonKeyStats(), int64(101))
+	assert.Empty(t, loaded[0].GetJsonKeyStats()[101].GetFiles())
+	assert.EqualValues(t, 20, loaded[0].GetJsonKeyStats()[101].GetBuildID())
+	assert.EqualValues(t, 3, loaded[0].GetJsonKeyStats()[101].GetVersion())
+	assert.EqualValues(t, 333, loaded[0].GetJsonKeyStats()[101].GetLogSize())
+	assert.EqualValues(t, 444, loaded[0].GetJsonKeyStats()[101].GetMemorySize())
+	assert.EqualValues(t, 3, loaded[0].GetJsonKeyStats()[101].GetJsonKeyStatsDataFormat())
+
+	// Marshal strips Files for V3 without mutating the caller's input.
+	require.NoError(t, catalog.Update(ctx, metastore.UpdateSegment(legacy)))
+	stored, err := kv.Load(ctx, "datacoord-meta/s/2/1/1")
+	require.NoError(t, err)
+	record := &datapb.SegmentInfo{}
+	require.NoError(t, proto.Unmarshal([]byte(stored), record))
+	assert.Empty(t, record.GetTextStatsLogs()[100].GetFiles())
+	assert.EqualValues(t, 10, record.GetTextStatsLogs()[100].GetBuildID())
+	assert.Empty(t, record.GetJsonKeyStats()[101].GetFiles())
+	assert.EqualValues(t, 20, record.GetJsonKeyStats()[101].GetBuildID())
+	assert.Equal(t, []string{"index.bin"}, legacy.GetTextStatsLogs()[100].GetFiles(), "Marshal must not mutate caller segment")
+	assert.Equal(t, []string{"files/insert_log/2/1/1/_stats/json_stats.101/shredding_data/data.parquet"}, legacy.GetJsonKeyStats()[101].GetFiles(), "Marshal must not mutate caller segment")
+
+	// Path/version mismatches (non-V3 with ManifestPath, or StorageV3 with empty
+	// ManifestPath) are not manifest-owned for stats GC and must preserve Files.
+	for _, tc := range []struct {
+		name           string
+		id             int64
+		storageVersion int64
+		manifestPath   string
+	}{
+		{name: "v2_with_manifest_path", id: 2, storageVersion: storage.StorageV2, manifestPath: "manifest"},
+		{name: "v3_without_manifest_path", id: 3, storageVersion: storage.StorageV3, manifestPath: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mismatchKV := newCatalogCompactionTargetMemoryKV()
+			mismatchCatalog := NewCatalog(mismatchKV, "")
+			textPrefix := metautil.BuildTextIndexPrefix("files", 10, 2, 2, 1, tc.id, 100)
+			seg := &datapb.SegmentInfo{
+				ID: tc.id, CollectionID: 2, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+				StorageVersion: tc.storageVersion, ManifestPath: tc.manifestPath,
+				TextStatsLogs: map[int64]*datapb.TextIndexStats{
+					100: {FieldID: 100, BuildID: 10, Version: 2, Files: []string{textPrefix + "/index.bin"}},
+				},
+				JsonKeyStats: map[int64]*datapb.JsonKeyStats{
+					101: {FieldID: 101, Files: []string{"files/json_stats/3/10/2/2/1/1/101/shredding_data/data.parquet"}},
+				},
+			}
+			require.NoError(t, mismatchCatalog.Update(ctx, metastore.UpdateSegment(seg)))
+			loadedMismatch, err := metastore.ListSegments(ctx, mismatchCatalog, 2, "files")
+			require.NoError(t, err)
+			require.Len(t, loadedMismatch, 1)
+			assert.Equal(t, []string{textPrefix + "/index.bin"}, loadedMismatch[0].GetTextStatsLogs()[100].GetFiles())
+			assert.Equal(t, []string{"shredding_data/data.parquet"}, loadedMismatch[0].GetJsonKeyStats()[101].GetFiles())
+		})
+	}
 }

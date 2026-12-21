@@ -1433,6 +1433,43 @@ func TestIndexInspector_estimateIndexFieldSize(t *testing.T) {
 		m.AddCollection(&meta.CollectionInfo{ID: collID, Schema: externalSchema})
 		assert.Equal(t, groupSize, inspector.estimateIndexFieldSize(ctx, m.GetCollection(collID), externalSegment, 999))
 	})
+
+	t.Run("V3 segment with cleared Binlogs falls back to Stats.LoadResource.ColumnGroups", func(t *testing.T) {
+		m.AddCollection(&meta.CollectionInfo{
+			ID: collID,
+			Schema: &schemapb.CollectionSchema{
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64},
+					{
+						FieldID:  vecField,
+						Name:     "vec",
+						DataType: schemapb.DataType_FloatVector,
+						TypeParams: []*commonpb.KeyValuePair{
+							{Key: common.DimKey, Value: "128"},
+						},
+					},
+				},
+			},
+		})
+		segment := &meta.SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID:             4,
+				CollectionID:   collID,
+				NumOfRows:      numRows,
+				StorageVersion: storage.StorageV3,
+				ManifestPath:   "manifest.json",
+				Stats: &datapb.Statistics{
+					InsertBinlogSize: groupSize,
+					LoadResource: &datapb.LoadResourceStatistics{
+						ColumnGroups: []*datapb.ColumnGroupStatistics{
+							{GroupId: 0, FieldIds: []int64{100, vecField}, MemorySize: groupSize},
+						},
+					},
+				},
+			},
+		}
+		assert.Equal(t, int64(128*4)*numRows, inspector.estimateIndexFieldSize(ctx, m.GetCollection(collID), segment, vecField))
+	})
 }
 
 func TestIndexInspector_CreateIndexForSegment_ExternalTaskSlot(t *testing.T) {

@@ -470,10 +470,10 @@ func (i *IndexInspector) estimateIndexFieldSize(ctx context.Context, coll *meta.
 	if !meta.SupportsFieldProjection(segment) {
 		return binlogSize
 	}
-	if len(segment.GetBinlogs()) == 0 {
-		// a manifest-backed segment recovered from the catalog: there is
-		// nothing to attribute, keep the whole-segment size
-		mlog.Debug(ctx, "no binlogs recorded for manifest-backed segment, fallback to segment size for index task slot",
+	if !meta.HasColumnGroups(segment) {
+		// a manifest-backed segment without recorded binlogs or LoadResource
+		// column groups: there is nothing to attribute, keep the whole-segment size
+		mlog.Debug(ctx, "no column groups recorded for manifest-backed segment, fallback to segment size for index task slot",
 			mlog.FieldSegmentID(segment.GetID()),
 			mlog.Int64("binlogSize", binlogSize))
 		return binlogSize

@@ -19,6 +19,7 @@ package index
 import (
 	"context"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -718,6 +719,16 @@ func estimateVectorArrayElementCountForIndexBuild(segment *datapb.SegmentInfo, s
 	if err == nil {
 		return vectorArrayElementCountEstimate{vectorCount: count}, nil
 	}
+	if errors.Is(err, errVectorArrayFieldBinlogNotFound) && segment.GetManifestPath() != "" {
+		// When V3 runtime Binlogs are absent (cleared post-publish or after restart),
+		// use the exact valid element count recorded in Statistics (preserving 0).
+		// When ValidElementCounts is also absent (e.g., legacy or snapshot-restored
+		// segments whose ColumnGroup MemorySize may reflect compressed bytes), fall
+		// through to manifestBacked rather than risking a false under-estimate.
+		if cnt, ok := segment.GetStats().GetValidElementCounts()[field.GetFieldID()]; ok && cnt >= 0 {
+			return vectorArrayElementCountEstimate{vectorCount: cnt}, nil
+		}
+	}
 	if isMissingVectorArrayFieldOnStaleSchema(err, segment, schema, field) {
 		// An added sub-field has no binlog in an older segment even when its
 		// parent struct is non-nullable. It contributes zero indexed vectors.
@@ -785,6 +796,12 @@ func isMissingVectorArrayFieldOnStaleSchema(err error, segment *datapb.SegmentIn
 	if typeutil.IsExternalCollection(schema) {
 		return false
 	}
+	// Once V3 runtime Binlogs are cleared, an existing VectorArray field still
+	// leaves its presence in Stats.NullCounts or Stats.LoadResource.ColumnGroups.
+	// Do not misclassify an existing column as missing after an unrelated schema bump.
+	if segmentHasPersistedFieldMetadata(segment, field.GetFieldID()) {
+		return false
+	}
 	for _, structField := range schema.GetStructArrayFields() {
 		for _, subField := range structField.GetFields() {
 			if subField.GetFieldID() == field.GetFieldID() {
@@ -798,6 +815,31 @@ func isMissingVectorArrayFieldOnStaleSchema(err error, segment *datapb.SegmentIn
 		}
 	}
 	return field.GetNullable()
+}
+
+func segmentHasPersistedFieldMetadata(segment *datapb.SegmentInfo, fieldID int64) bool {
+	stats := segment.GetStats()
+	if stats == nil {
+		return false
+	}
+	if _, ok := stats.GetNullCounts()[fieldID]; ok {
+		return true
+	}
+	if _, ok := stats.GetValidElementCounts()[fieldID]; ok {
+		return true
+	}
+	for _, group := range stats.GetLoadResource().GetColumnGroups() {
+		if len(group.GetFieldIds()) == 0 {
+			if group.GetGroupId() == fieldID {
+				return true
+			}
+			continue
+		}
+		if slices.Contains(group.GetFieldIds(), fieldID) {
+			return true
+		}
+	}
+	return false
 }
 
 func fieldBinlogContainsField(fieldBinlog *datapb.FieldBinlog, fieldID int64) bool {

@@ -25,6 +25,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -53,13 +54,19 @@ var SegmentType = RegisterModelType(ModelType{
 		segment := v.(*datapb.SegmentInfo)
 		record := proto.Clone(segment).(*datapb.SegmentInfo)
 		record.Binlogs, record.Deltalogs, record.Statslogs, record.Bm25Statslogs = nil, nil, nil, nil
-		// Row-count reconciliation from the binlogs is V2-only: a V3
-		// segment's arrays may be empty and its row count is authoritative.
+		// Row-count reconciliation is V2-only (any segment with a manifest
+		// carries an authoritative row count). Clearing stats file-path slices
+		// and skipping V2 stats path transforms requires both StorageV3 and a
+		// non-empty ManifestPath, matching metacache and GC ownership checks.
 		if !isV3Segment(segment) {
 			segmentutil.ReCalcRowCount(segment, record)
 		}
-		metautil.ExtractTextLogFilenames(record.GetTextStatsLogs())
-		metautil.ExtractJSONKeyStatsRelativePaths(record.GetJsonKeyStats())
+		if isV3ManifestSegment(segment) {
+			clearV3StatsFiles(record)
+		} else {
+			metautil.ExtractTextLogFilenames(record.GetTextStatsLogs())
+			metautil.ExtractJSONKeyStatsRelativePaths(record.GetJsonKeyStats())
+		}
 		value, err := proto.Marshal(record)
 		if err != nil {
 			return nil, merr.WrapErrSerializationFailed(err, "marshal segment: %d", segment.GetID())
@@ -71,16 +78,42 @@ var SegmentType = RegisterModelType(ModelType{
 		if err := proto.Unmarshal(value, segment); err != nil {
 			return nil, merr.WrapErrDataIntegrity(err, "failed to unmarshal datapb.SegmentInfo")
 		}
-		// JsonKeyStats.Files stay relative; callers rebuild full paths with
-		// the segment's base path. Text log paths need the chunk manager
-		// root: ListSegments rebuilds them.
-		metautil.ExtractJSONKeyStatsRelativePaths(segment.GetJsonKeyStats())
+		if isV3ManifestSegment(segment) {
+			clearV3StatsFiles(segment)
+		} else {
+			// JsonKeyStats.Files stay relative; callers rebuild full paths with
+			// the segment's base path. Text log paths need the chunk manager
+			// root: ListSegments rebuilds them.
+			metautil.ExtractJSONKeyStatsRelativePaths(segment.GetJsonKeyStats())
+		}
 		return segment, nil
 	},
 })
 
 func isV3Segment(segment *datapb.SegmentInfo) bool {
 	return segment.GetManifestPath() != ""
+}
+
+// isV3ManifestSegment reports whether segment's stats files are owned by a V3
+// manifest and cleaned by V3 prefix GC (matching metacache and GC predicates).
+func isV3ManifestSegment(segment *datapb.SegmentInfo) bool {
+	return segment.GetStorageVersion() == storage.StorageV3 && segment.GetManifestPath() != ""
+}
+
+// clearV3StatsFiles drops unused file-path slices from V3 TextStatsLogs and
+// JsonKeyStats while keeping maps and scalar metadata intact for rolling
+// upgrades and rollbacks.
+func clearV3StatsFiles(segment *datapb.SegmentInfo) {
+	for _, stats := range segment.GetTextStatsLogs() {
+		if stats != nil {
+			stats.Files = nil
+		}
+	}
+	for _, stats := range segment.GetJsonKeyStats() {
+		if stats != nil {
+			stats.Files = nil
+		}
+	}
 }
 
 // SegmentBinlog is the binlogs of one field of a V2 segment, of one kind.
@@ -360,10 +393,12 @@ func ListSegments(ctx context.Context, c GenericCatalog, collectionID int64, roo
 				return nil, err
 			}
 		}
-		// Restore full paths for text index logs (compatible with old
-		// versions).
-		metautil.BuildTextLogPaths(rootPath, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(),
-			segment.GetTextStatsLogs())
+		if !isV3ManifestSegment(segment) {
+			// Restore full paths for text index logs (compatible with old
+			// versions).
+			metautil.BuildTextLogPaths(rootPath, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(),
+				segment.GetTextStatsLogs())
+		}
 	}
 	return segments, nil
 }

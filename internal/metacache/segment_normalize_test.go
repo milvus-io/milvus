@@ -26,8 +26,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 )
@@ -399,4 +401,238 @@ func TestNormalizeStats_Formats(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNormalizeWith_V3ResidualBinlogs(t *testing.T) {
+	mkLogs := func(fieldID, logID int64) []*datapb.FieldBinlog {
+		return []*datapb.FieldBinlog{{FieldID: fieldID, Binlogs: []*datapb.Binlog{{LogID: logID, EntriesNum: 5}}}}
+	}
+	baseV3 := func(state commonpb.SegmentState) *datapb.SegmentInfo {
+		return &datapb.SegmentInfo{
+			ID:             1,
+			CollectionID:   10,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   `{"ver":1,"base_path":"files/insert_log/10/1/1"}`,
+			State:          state,
+			Stats:          &datapb.Statistics{InsertBinlogCount: 1, Formats: []string{specutil.FormatParquet}},
+			Binlogs:        mkLogs(100, 1),
+			Statslogs:      mkLogs(100, 2),
+			Bm25Statslogs:  mkLogs(101, 3),
+			Deltalogs:      mkLogs(100, 4),
+		}
+	}
+
+	t.Run("Flushed V3 clears Binlogs/Statslogs/Bm25Statslogs and preserves Deltalogs", func(t *testing.T) {
+		seg := baseV3(commonpb.SegmentState_Flushed)
+		normalizeWith(seg, nil, nil, false, true)
+		assert.Nil(t, seg.Binlogs)
+		assert.Nil(t, seg.Statslogs)
+		assert.Nil(t, seg.Bm25Statslogs)
+		assert.Len(t, seg.Deltalogs, 1, "Flushed V3 must preserve Deltalogs for L0 retry dedup")
+	})
+
+	t.Run("Flushed V3 with preserveBinlogs keeps Binlogs intact", func(t *testing.T) {
+		seg := baseV3(commonpb.SegmentState_Flushed)
+		normalizeWith(seg, nil, nil, true, true)
+		assert.Len(t, seg.Binlogs, 1, "external or schema-unknown Flushed V3 must preserve live Binlogs")
+		assert.Nil(t, seg.Statslogs)
+		assert.Nil(t, seg.Bm25Statslogs)
+		assert.Len(t, seg.Deltalogs, 1)
+	})
+
+	t.Run("Dropped V3 clears Binlogs/Statslogs/Bm25Statslogs and Deltalogs", func(t *testing.T) {
+		seg := baseV3(commonpb.SegmentState_Dropped)
+		normalizeWith(seg, nil, nil, false, true)
+		assert.Nil(t, seg.Binlogs)
+		assert.Nil(t, seg.Statslogs)
+		assert.Nil(t, seg.Bm25Statslogs)
+		assert.Nil(t, seg.Deltalogs)
+	})
+
+	guards := []struct {
+		name   string
+		mutate func(*datapb.SegmentInfo)
+	}{
+		{"IsImporting true", func(s *datapb.SegmentInfo) { s.IsImporting = true }},
+		{"ManifestPath empty", func(s *datapb.SegmentInfo) { s.ManifestPath = "" }},
+		{"Stats nil", func(s *datapb.SegmentInfo) { s.Stats = nil }},
+		{"State Growing", func(s *datapb.SegmentInfo) { s.State = commonpb.SegmentState_Growing }},
+		{"StorageV2", func(s *datapb.SegmentInfo) { s.StorageVersion = storage.StorageV2 }},
+	}
+	for _, g := range guards {
+		t.Run("guard preserves logs when "+g.name, func(t *testing.T) {
+			seg := baseV3(commonpb.SegmentState_Flushed)
+			g.mutate(seg)
+			normalizeWith(seg, nil, nil, false, true)
+			assert.Len(t, seg.Binlogs, 1)
+			assert.Len(t, seg.Statslogs, 1)
+			assert.Len(t, seg.Bm25Statslogs, 1)
+			assert.Len(t, seg.Deltalogs, 1)
+		})
+	}
+
+	t.Run("MetaStore preserves V3 Binlogs for external and schema-unknown collections while clearing native", func(t *testing.T) {
+		store := NewMetaStore(nil)
+		nativeSchema := &schemapb.CollectionSchema{
+			Name: "native_coll",
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			},
+		}
+		externalSchema := &schemapb.CollectionSchema{
+			Name:           "external_coll",
+			ExternalSource: "s3://bucket/source",
+			ExternalSpec:   `{"format":"parquet"}`,
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, ExternalField: "pk"},
+			},
+		}
+		store.PutCollection(&CollectionInfo{ID: 10, Schema: nativeSchema})
+		store.PutCollection(&CollectionInfo{ID: 20, Schema: externalSchema})
+		store.PutCollection(&CollectionInfo{ID: 30, Schema: nil})
+
+		// Native Flushed V3 segment clears Binlogs/Statslogs/Bm25Statslogs and keeps Deltalogs.
+		nativeSeg := baseV3(commonpb.SegmentState_Flushed)
+		nativeSeg.ID = 101
+		nativeSeg.CollectionID = 10
+		store.PutSegment(nativeSeg)
+		gotNative, ok := store.GetSegment(101)
+		require.True(t, ok)
+		assert.Nil(t, gotNative.GetBinlogs())
+		assert.Nil(t, gotNative.GetStatslogs())
+		assert.Nil(t, gotNative.GetBm25Statslogs())
+		assert.Len(t, gotNative.GetDeltalogs(), 1)
+
+		// External Flushed V3 segment (initial refresh) preserves Binlogs via PutSegment.
+		extSeg := baseV3(commonpb.SegmentState_Flushed)
+		extSeg.ID = 201
+		extSeg.CollectionID = 20
+		store.PutSegment(extSeg)
+		gotExt, ok := store.GetSegment(201)
+		require.True(t, ok)
+		assert.Len(t, gotExt.GetBinlogs(), 1, "external Flushed V3 segment must keep sampled Binlogs")
+
+		// External Flushed V3 segment (same-ID add-column refresh) preserves Binlogs via ApplySegments
+		// even if collection metadata is absent (segment-level LastExternalRefreshJobId marker).
+		extPatched := baseV3(commonpb.SegmentState_Flushed)
+		extPatched.ID = 202
+		extPatched.CollectionID = 999 // coll == nil
+		extPatched.LastExternalRefreshJobId = 77
+		store.ApplySegments([]*datapb.SegmentInfo{extPatched}, nil, nil)
+		gotExtPatched, ok := store.GetSegment(202)
+		require.True(t, ok)
+		assert.Len(t, gotExtPatched.GetBinlogs(), 1, "patched external V3 segment must keep sampled Binlogs even when coll is nil")
+
+		// Unknown-schema Flushed V3 segment (coll.Schema == nil or coll == nil) preserves Binlogs conservatively.
+		unknownSchemaSeg := baseV3(commonpb.SegmentState_Flushed)
+		unknownSchemaSeg.ID = 301
+		unknownSchemaSeg.CollectionID = 30
+		store.PutSegment(unknownSchemaSeg)
+		gotUnknownSchema, ok := store.GetSegment(301)
+		require.True(t, ok)
+		assert.Len(t, gotUnknownSchema.GetBinlogs(), 1, "Flushed V3 segment with nil schema must preserve Binlogs conservatively")
+
+		// Dropped native V3 segment clears all log slices including Deltalogs.
+		droppedNative := baseV3(commonpb.SegmentState_Dropped)
+		droppedNative.ID = 102
+		droppedNative.CollectionID = 10
+		store.PutSegment(droppedNative)
+		gotDroppedNative, ok := store.GetSegment(102)
+		require.True(t, ok)
+		assert.Nil(t, gotDroppedNative.GetBinlogs())
+		assert.Nil(t, gotDroppedNative.GetStatslogs())
+		assert.Nil(t, gotDroppedNative.GetBm25Statslogs())
+		assert.Nil(t, gotDroppedNative.GetDeltalogs())
+
+		// Dropped external V3 segment keeps Binlogs untouched while still clearing Statslogs/Bm25Statslogs/Deltalogs.
+		droppedExt := baseV3(commonpb.SegmentState_Dropped)
+		droppedExt.ID = 203
+		droppedExt.CollectionID = 20
+		droppedExt.LastExternalRefreshJobId = 77
+		store.PutSegment(droppedExt)
+		gotDroppedExt, ok := store.GetSegment(203)
+		require.True(t, ok)
+		assert.Len(t, gotDroppedExt.GetBinlogs(), 1)
+		assert.Nil(t, gotDroppedExt.GetStatslogs())
+		assert.Nil(t, gotDroppedExt.GetBm25Statslogs())
+		assert.Nil(t, gotDroppedExt.GetDeltalogs())
+	})
+}
+
+func TestNormalizeWith_V3StatsFilesCleared(t *testing.T) {
+	t.Run("V3 copyOnWrite clears Files without mutating shared structs and preserves scalars", func(t *testing.T) {
+		origText := &datapb.TextIndexStats{
+			FieldID: 100, Version: 2, BuildID: 11, LogSize: 123, MemorySize: 456, CurrentScalarIndexVersion: 3,
+			Files: []string{"a.bin", "b.bin"},
+		}
+		origJSON := &datapb.JsonKeyStats{
+			FieldID: 101, Version: 3, BuildID: 22, LogSize: 789, MemorySize: 1011, JsonKeyStatsDataFormat: 3,
+			Files: []string{"meta.json", "shared_key_index/0"},
+		}
+		origTextNoFiles := &datapb.TextIndexStats{FieldID: 102, BuildID: 33}
+		seg := &datapb.SegmentInfo{
+			ID:             1,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   "manifest",
+			State:          commonpb.SegmentState_Flushed,
+			TextStatsLogs:  map[int64]*datapb.TextIndexStats{100: origText, 102: origTextNoFiles},
+			JsonKeyStats:   map[int64]*datapb.JsonKeyStats{101: origJSON},
+		}
+
+		normalizeWith(seg, nil, nil, false, true)
+
+		require.Contains(t, seg.TextStatsLogs, int64(100))
+		assert.Nil(t, seg.TextStatsLogs[100].Files)
+		assert.EqualValues(t, 11, seg.TextStatsLogs[100].GetBuildID())
+		assert.EqualValues(t, 2, seg.TextStatsLogs[100].GetVersion())
+		assert.EqualValues(t, 123, seg.TextStatsLogs[100].GetLogSize())
+		assert.EqualValues(t, 456, seg.TextStatsLogs[100].GetMemorySize())
+		assert.EqualValues(t, 3, seg.TextStatsLogs[100].GetCurrentScalarIndexVersion())
+		assert.Same(t, origTextNoFiles, seg.TextStatsLogs[102])
+
+		require.Contains(t, seg.JsonKeyStats, int64(101))
+		assert.Nil(t, seg.JsonKeyStats[101].Files)
+		assert.EqualValues(t, 22, seg.JsonKeyStats[101].GetBuildID())
+		assert.EqualValues(t, 3, seg.JsonKeyStats[101].GetVersion())
+		assert.EqualValues(t, 789, seg.JsonKeyStats[101].GetLogSize())
+		assert.EqualValues(t, 1011, seg.JsonKeyStats[101].GetMemorySize())
+		assert.EqualValues(t, 3, seg.JsonKeyStats[101].GetJsonKeyStatsDataFormat())
+
+		// Caller's shared structs must remain completely untouched.
+		assert.Equal(t, []string{"a.bin", "b.bin"}, origText.Files)
+		assert.Equal(t, []string{"meta.json", "shared_key_index/0"}, origJSON.Files)
+
+		// Second pass is a zero-copy no-op.
+		prevText := seg.TextStatsLogs[100]
+		prevJSON := seg.JsonKeyStats[101]
+		normalizeWith(seg, nil, nil, false, true)
+		assert.Same(t, prevText, seg.TextStatsLogs[100])
+		assert.Same(t, prevJSON, seg.JsonKeyStats[101])
+	})
+
+	t.Run("V3 in-place clears Files directly", func(t *testing.T) {
+		origText := &datapb.TextIndexStats{FieldID: 100, BuildID: 11, Files: []string{"a.bin"}}
+		origJSON := &datapb.JsonKeyStats{FieldID: 101, BuildID: 22, Files: []string{"meta.json"}}
+		seg := &datapb.SegmentInfo{
+			ID: 2, StorageVersion: storage.StorageV3, ManifestPath: "manifest",
+			TextStatsLogs: map[int64]*datapb.TextIndexStats{100: origText},
+			JsonKeyStats:  map[int64]*datapb.JsonKeyStats{101: origJSON},
+		}
+		normalizeWith(seg, nil, nil, false, false)
+		assert.Same(t, origText, seg.TextStatsLogs[100])
+		assert.Same(t, origJSON, seg.JsonKeyStats[101])
+		assert.Nil(t, origText.Files)
+		assert.Nil(t, origJSON.Files)
+	})
+
+	t.Run("V2 keeps Files intact", func(t *testing.T) {
+		seg := &datapb.SegmentInfo{
+			ID: 3, StorageVersion: storage.StorageV2,
+			TextStatsLogs: map[int64]*datapb.TextIndexStats{100: {FieldID: 100, Files: []string{"a.bin"}}},
+			JsonKeyStats:  map[int64]*datapb.JsonKeyStats{101: {FieldID: 101, Files: []string{"meta.json"}}},
+		}
+		normalizeWith(seg, nil, nil, false, true)
+		assert.Equal(t, []string{"a.bin"}, seg.TextStatsLogs[100].GetFiles())
+		assert.Equal(t, []string{"meta.json"}, seg.JsonKeyStats[101].GetFiles())
+	})
 }

@@ -304,3 +304,42 @@ func TestUpdateBumpSchemaVersionMaterializationOperatorRejectsDroppedGroups(t *t
 	require.Error(t, err)
 	assert.ErrorIs(t, err, merr.ErrServiceInternal)
 }
+
+func TestUpdateBumpSchemaVersionMaterializationConflictRejectedAfterV3Normalization(t *testing.T) {
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	nativeSchema := &schemapb.CollectionSchema{
+		Name:    "native_materialization",
+		Version: 7,
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: materializationOutputFID, Name: "sparse", DataType: schemapb.DataType_SparseFloatVector},
+		},
+	}
+	mt.AddCollection(&meta.CollectionInfo{ID: 1, Schema: nativeSchema})
+
+	addMaterializationSegment(t, mt, packed.MarshalManifestPath("/tmp/milvus/insert_log/1/10/500", 5), 3, func(info *datapb.SegmentInfo) {
+		info.Binlogs = []*datapb.FieldBinlog{{FieldID: 200, ChildFields: []int64{materializationOutputFID}, Binlogs: []*datapb.Binlog{{LogID: 1, MemorySize: 512}}}}
+		info.Stats = &datapb.Statistics{
+			InsertBinlogSize:  512,
+			InsertBinlogCount: 1,
+			LoadResource: &datapb.LoadResourceStatistics{
+				ColumnGroups: []*datapb.ColumnGroupStatistics{
+					{GroupId: 200, FieldIds: []int64{materializationOutputFID}, MemorySize: 512},
+				},
+			},
+		}
+	})
+	stored := mt.GetSegment(context.Background(), materializationSegmentID)
+	require.NotNil(t, stored)
+	require.Empty(t, stored.GetBinlogs(), "V3 normalization must clear cached Binlogs for native collection")
+
+	// Even with cached Binlogs cleared, claiming sole child field 102 from
+	// existing group 200 must still be rejected via Stats.LoadResource.ColumnGroups.
+	newGroups := []*datapb.FieldBinlog{{FieldID: materializationOutputFID, ChildFields: []int64{materializationOutputFID}, Binlogs: []*datapb.Binlog{{LogID: 9001, MemorySize: 256}}}}
+	err = mt.UpdateSegmentsInfo(context.Background(), meta.UpdateBumpSchemaVersionMaterializationOperator(
+		materializationSegmentID, nativeSchema, &datapb.CompactionSegment{InsertLogs: newGroups},
+	))
+	require.Error(t, err)
+	assert.ErrorIs(t, err, merr.ErrServiceInternal)
+}
