@@ -20,6 +20,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -29,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -233,4 +235,39 @@ func TestPendingImportFreezesWWithoutBlockingPublication(t *testing.T) {
 	bounds, err = pendingTransformBounds(ctx, metadata, imports, view)
 	require.NoError(t, err)
 	require.Equal(t, map[string]uint64{"v1": 300, "v2": 400}, bounds)
+}
+
+func TestImportTransformBoundsAcrossAckAll(t *testing.T) {
+	ctx := t.Context()
+	metadata := meta.NewEmptyTestMeta()
+	metadata.Ctx = ctx
+	metadata.MetaStore.PutCollection(&meta.CollectionInfo{ID: 100, VChannelNames: []string{"v1", "v2"}})
+	metadata.MetaStore.LoadChannelCheckpoints(map[string]*msgpb.MsgPosition{"v1": {Timestamp: 500}, "v2": {Timestamp: 600}})
+	job := &bulkimport.Job{ImportJob: &datapb.ImportJob{
+		JobID: 10, CollectionID: 100, Vchannels: []string{"v1", "v2"}, State: internalpb.ImportJobState_Uncommitted,
+	}}
+	imports := &bulkimport.Meta{Jobs: map[int64]bulkimport.ImportJob{10: job}}
+	view := &viewpb.DataViewOfCollection{CollectionId: 100}
+	acks := map[string]uint64{"v1": 200, "v2": 300}
+	defer mockey.Mock(broadcast.PendingCommitImportAckTimeTick).To(func(collectionID, jobID int64, channel string) uint64 {
+		require.EqualValues(t, 100, collectionID)
+		require.EqualValues(t, 10, jobID)
+		return acks[channel]
+	}).Build().UnPatch()
+	check := func(want map[string]uint64) {
+		t.Helper()
+		pending, err := pendingTransformBounds(ctx, metadata, imports, view)
+		require.NoError(t, err)
+		require.Equal(t, want, pending)
+		frontier, err := transformFrontierBounds(ctx, metadata, imports, 100)
+		require.NoError(t, err)
+		require.Equal(t, want, frontier)
+	}
+	check(map[string]uint64{"v1": 200, "v2": 300})
+	job.State = internalpb.ImportJobState_Committing
+	job.TransformCommitTimeticks = map[string]uint64{"v1": 180, "v2": 310}
+	check(map[string]uint64{"v1": 180, "v2": 300})
+	job.TransformCommitTimeticks["v2"] = 300
+	acks = nil
+	check(map[string]uint64{"v1": 180, "v2": 300})
 }

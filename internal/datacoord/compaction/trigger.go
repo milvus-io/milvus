@@ -989,6 +989,11 @@ func (t *compactionTrigger) handleSignal(signal *CompactionSignal) error {
 			return nil
 		}
 
+		// Manual signals bypass the automatic switch, but must respect truncate cuts.
+		if signal.IsForce && policy.HasPendingTruncate(group.CollectionID) {
+			continue
+		}
+
 		coll, err := t.getCollection(ctx, group.CollectionID)
 		if err != nil {
 			if ctx.Err() != nil {

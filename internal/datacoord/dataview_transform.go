@@ -23,12 +23,24 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+// importCommitFence spans the handoff from durable ACKs to the ImportJob.
+// Retries can overlap, so preserve the earliest known position on this channel.
+func importCommitFence(job bulkimport.ImportJob, channel string) uint64 {
+	stored := job.(*bulkimport.Job).GetTransformCommitTimeticks()[channel]
+	pending := broadcast.PendingCommitImportAckTimeTick(job.GetCollectionID(), job.GetJobID(), channel)
+	if stored == 0 || (pending != 0 && pending < stored) {
+		return pending
+	}
+	return stored
+}
 
 // transformFrontierBounds is only used to migrate legacy snapshots without W/A.
 // It captures K before any metadata projection. Including
@@ -52,9 +64,8 @@ func transformFrontierBounds(ctx context.Context, metadata *meta.Meta, imports b
 	// persisted all Segment cursors, so its removal cannot create a gap.
 	if imports != nil {
 		for _, job := range imports.GetJobBy(ctx, bulkimport.WithCollectionID(collectionID), bulkimport.WithoutJobStates(internalpb.ImportJobState_Completed, internalpb.ImportJobState_Failed)) {
-			stored := job.(*bulkimport.Job)
 			for _, channel := range job.GetVchannels() {
-				start := stored.GetTransformCommitTimeticks()[channel]
+				start := importCommitFence(job, channel)
 				if start == 0 {
 					return nil, merr.WrapErrServiceNotReadyMsg("import job %d Transform fence for %s is not ready", job.GetJobID(), channel)
 				}
@@ -98,7 +109,7 @@ func pendingTransformBounds(ctx context.Context, metadata *meta.Meta, imports bu
 	// projector before applying the new Flush certificate or recalculating A.
 	// An import without a CommitImport fence freezes W rather than blocking
 	// unrelated membership publication. Its future commit cannot precede this
-	// already accepted WAL prefix; once AckOnce records the actual fence, that
+	// already accepted WAL prefix. Once the ACK checkpoint is durable, its
 	// fence protects publication instead. This also survives coordinator restart.
 	previousW := make(map[string]uint64, len(view.GetShards()))
 	for _, shard := range view.GetShards() {
@@ -113,7 +124,7 @@ func pendingTransformBounds(ctx context.Context, metadata *meta.Meta, imports bu
 	if imports != nil {
 		for _, job := range imports.GetJobBy(ctx, bulkimport.WithCollectionID(view.GetCollectionId()), bulkimport.WithoutJobStates(internalpb.ImportJobState_Completed, internalpb.ImportJobState_Failed)) {
 			for _, channel := range job.GetVchannels() {
-				start := job.(*bulkimport.Job).GetTransformCommitTimeticks()[channel]
+				start := importCommitFence(job, channel)
 				if start == 0 {
 					start = previousW[channel]
 					if start == 0 {

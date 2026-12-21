@@ -301,6 +301,12 @@ func (policy *SingleCompactionPolicy) triggerSortCompactionLazy(
 // triggerOneCollection returns the collection's single compaction views, the
 // sort views of its invisible and of its visible segments, and the trigger ID.
 func (policy *SingleCompactionPolicy) TriggerOneCollection(ctx context.Context, collectionID int64, manual bool) ([]view.CompactionView, []view.CompactionView, []view.CompactionView, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, 0, err
+	}
+	if HasPendingTruncate(collectionID) {
+		return nil, nil, nil, 0, nil
+	}
 	collection, err := policy.handler.GetCollection(ctx, collectionID)
 	if err != nil {
 		mlog.Warn(ctx, "fail to apply singleCompactionPolicy, unable to get collection from handler", mlog.FieldCollectionID(collectionID),

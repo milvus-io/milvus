@@ -2562,6 +2562,7 @@ func TestServer_FlushAll(t *testing.T) {
 		mb.EXPECT().Close().Return().Maybe()
 		broadcast.ResetBroadcaster()
 		broadcast.Register(mb)
+		t.Cleanup(broadcast.ResetBroadcaster)
 
 		// Register mock balancer for balance.GetWithContext in StartUnreplicableBroadcastWithResourceKeys
 		b := mock_balancer.NewMockBalancer(t)
@@ -4611,6 +4612,23 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		assert.Equal(t, 1, recomputeCalls, "a V2 metadata commit must notify reconciliation")
 	})
 
+	t.Run("schema_unavailable_is_retriable", func(t *testing.T) {
+		m, _, err := index.NewMemoryMetaWithIndex(t)
+		require.NoError(t, err)
+		m.AddCollection(&meta.CollectionInfo{ID: 100, DatabaseName: "default"})
+		result := `{"success":true,"collectionId":100,"schemaVersion":0,"segments":{"501":{"version":10}}}`
+		server := newServerForCommit(t, m, broker.NewMockBroker(t), []byte(result))
+
+		resp, err := server.CommitBackfillResult(context.Background(), &datapb.CommitBackfillResultRequest{
+			ResultPath: "s3a://bkt/result.json",
+		})
+		require.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceUnavailable)
+		assert.True(t, resp.GetStatus().GetRetriable())
+		assert.Zero(t, resp.GetCommittedSegments())
+		assert.Equal(t, int32(1), resp.GetFailedSegments())
+	})
+
 	// Schema-version fence: a result computed against a schema version that no
 	// longer matches the collection's current schema version must be rejected
 	// as a whole (no broadcast), with every segment reported failed.
@@ -4644,7 +4662,8 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 			ResultPath: "s3a://bkt/result.json",
 		})
 		assert.NoError(t, err)
-		assert.Error(t, merr.Error(resp.GetStatus()))
+		assert.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrCollectionSchemaMismatch)
+		assert.False(t, resp.GetStatus().GetRetriable())
 		assert.Equal(t, int32(1), resp.GetTotalSegments())
 		assert.Equal(t, int32(0), resp.GetCommittedSegments())
 		assert.Equal(t, int32(1), resp.GetFailedSegments())
@@ -4709,21 +4728,21 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		jsonStr := `{
           "success": true,
           "collectionId": 100,
-          "schemaVersion": 5,
+          "schemaVersion": 0,
           "segments": {
             "504": {"version": 10, "rowCount": 1, "outputPath": "x", "manifestPaths": []}
           }
         }`
-		// First read (fast-fail) sees version 5; the second read (immediately
-		// before the batch commit) sees version 6, as if an alter/drop-function
+		// First read (fast-fail) sees version 0; the second read (immediately
+		// before the batch commit) sees version 1, as if an alter/drop-function
 		// committed between the two.
 		mockBroker := broker.NewMockBroker(t)
-		m.AddCollection(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "c", Version: 5}})
+		m.AddCollection(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "c", Version: 0}})
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
 		unpatchRead := onCollectionRead(func(call int) {
 			if call == 2 {
-				m.AddCollection(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "c", Version: 6}})
+				m.AddCollection(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "c", Version: 1}})
 			}
 		})
 		defer unpatchRead()
@@ -4741,9 +4760,8 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		assert.Contains(t, resp.GetSegmentStatuses()[0].GetReason(), "schema version")
 	})
 
-	// Schema-version fence: a result that carries no schema version (0 — legacy
-	// producer that does not stamp it) is exempt from the fence.
-	t.Run("schema_version_zero_exempt", func(t *testing.T) {
+	// A legacy producer may omit the schema version entirely.
+	t.Run("schema_version_omitted_exempt", func(t *testing.T) {
 		ctx := context.Background()
 		m, _, err := index.NewMemoryMetaWithIndex(t)
 		require.NoError(t, err)
@@ -4752,8 +4770,6 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 			StorageVersion: storage.StorageV3,
 			ManifestPath:   packed.MarshalManifestPath("/seg/503", 1),
 		}})
-		// No schemaVersion field in JSON -> 0, which must pass even though the
-		// collection is now at version 9.
 		jsonStr := `{
           "success": true,
           "collectionId": 100,
@@ -5296,7 +5312,7 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		defer patch.UnPatch()
 		m, dm, err := index.NewMemoryMetaWithIndex(t)
 		require.NoError(t, err)
-		m.AddCollection(&meta.CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{Version: 7, Fields: []*schemapb.FieldSchema{{FieldID: 105, Name: "v", DataType: schemapb.DataType_FloatVector, Nullable: true}}}})
+		m.AddCollection(&meta.CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{Version: 0, Fields: []*schemapb.FieldSchema{{FieldID: 105, Name: "v", DataType: schemapb.DataType_FloatVector, Nullable: true}}}})
 		require.NoError(t, m.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 			ID: 803, CollectionID: 100, State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3,
 			NumOfRows: 100000, ManifestPath: manifest, Stats: &datapb.Statistics{InsertBinlogCount: 1, InsertBinlogSize: 4000000, LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 7, FieldIds: []int64{101}, MemorySize: 4000000}}}},
@@ -5304,7 +5320,7 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 100, FieldID: 105, IndexID: 10, IndexName: "vec"}))
 		require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{CollectionID: 100, SegmentID: 803, IndexID: 10, BuildID: 500, IndexState: commonpb.IndexState_Finished}))
 		dataFile := path.Join(base, "_data", "vec.parquet")
-		result := fmt.Sprintf(`{"success":true,"collectionId":100,"schemaVersion":7,"statsContractVersion":1,"segments":{"803":{"rowCount":100000,
+		result := fmt.Sprintf(`{"success":true,"collectionId":100,"schemaVersion":0,"statsContractVersion":1,"segments":{"803":{"rowCount":100000,
             "ops":[{"type":"add","columns":["105"],"format":"parquet","files":[{"path":%[1]q,"endIndex":100000}]}],
             "writeStats":{"baseVersion":1,"groups":[{"fieldIds":[105],"format":"parquet","files":[{"path":%[1]q,"endIndex":100000,"memorySize":51200000,"fields":{"105":{"nullCount":0}}}]}]}}}}`, dataFile)
 		server := newServerForCommit(t, m, nil, []byte(result))
@@ -8370,4 +8386,28 @@ func TestSnapshotCreateDurationMetrics(t *testing.T) {
 			require.LessOrEqual(t, sample.GetHistogram().GetSampleSum(), elapsed)
 		})
 	}
+}
+
+func TestNotifyDropPartitionIsShardLocal(t *testing.T) {
+	m, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+
+	server := &Server{meta: m}
+	server.UpdateStateCode(commonpb.StateCode_Healthy)
+	for id, ch := range map[int64]string{1: "v1", 2: "v2"} {
+		require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{ID: id, CollectionID: 100, PartitionID: 7, InsertChannel: ch, State: commonpb.SegmentState_Flushed})))
+	}
+	t.Run("retirement failure leaves the shard retryable", func(t *testing.T) {
+		defer mockey.Mock((*meta.Meta).DropPartitionSegmentsInChannel).Return(merr.ErrServiceNotReady).Build().UnPatch()
+		require.ErrorIs(t, server.NotifyDropPartition(t.Context(), "v1", 100, []int64{7}), merr.ErrServiceNotReady)
+		require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(t.Context(), 1).GetState())
+	})
+	require.NoError(t, server.NotifyDropPartition(t.Context(), "v1", 100, []int64{7}))
+	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(t.Context(), 1).GetState())
+	require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(t.Context(), 2).GetState(), "AckAll notifies each shard separately")
+	require.NoError(t, server.NotifyDropPartition(t.Context(), "v1", 100, []int64{7}))
+	require.NoError(t, server.NotifyDropPartition(t.Context(), "v2", 100, []int64{7}))
+	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(t.Context(), 2).GetState())
+	server.UpdateStateCode(commonpb.StateCode_Abnormal)
+	require.Error(t, server.NotifyDropPartition(t.Context(), "v1", 100, []int64{7}))
 }
