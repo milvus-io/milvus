@@ -81,19 +81,24 @@ def check_estimate(values, actual, p, buckets, *, segment_sizes=None, max_segmen
     k = max(1, math.ceil(p * n))
     lo, hi = bisect_left(values, actual) + 1, bisect_right(values, actual)
     assert lo <= hi and values[lo - 1] == actual, (actual, n, "unobserved estimate")
+    if p in (0, 1):
+        assert actual == values[k - 1]
+        return
+    if buckets == 1:
+        assert actual == values[0]
+        return
+    assert lo <= k, (actual, n, k, (lo, hi), buckets)
     if segment_sizes is not None:
         assert sum(segment_sizes) == n
         delta = sum(math.ceil(size / buckets) for size in segment_sizes)
-    elif max_segments is not None:
-        delta = min(n, n // buckets + max_segments)
     else:
-        # Unknown layout permits only membership and direction checks.
-        delta = n
-    assert max(lo, k - delta) <= min(hi, k), (actual, n, k, (lo, hi), delta, buckets)
-    if p in (0, 1):
-        assert actual == values[k - 1]
-    elif buckets == 1:
-        assert actual == values[0]
+        # Every nonempty summary allows at least one rank of error. Larger
+        # deviations need a segment bound, even when the layout is changing.
+        if hi >= k - 1:
+            return
+        assert max_segments is not None and max_segments > 0, (actual, n, k, (lo, hi), "missing segment bound")
+        delta = min(n, n // buckets + max_segments)
+    assert hi >= k - delta, (actual, n, k, (lo, hi), delta, buckets)
 
 
 def check_groups(
@@ -224,9 +229,11 @@ class _PercentileBase(TestMilvusClientV2Base):
         )
         return client, name
 
-    def _seal(self, client, name):
+    def _seal(self, client, name, *, index_region=False):
         self.flush(client, name)
         assert self.wait_for_index_ready(client, name, "vector", timeout=180)
+        if index_region:
+            assert self.wait_for_index_ready(client, name, "region", timeout=180)
         self.release_collection(client, name)
         self.load_collection(client, name)
 
@@ -256,15 +263,26 @@ class _PercentileBase(TestMilvusClientV2Base):
 
     @contextmanager
     def _population(self, rows, sealed, **kwargs):
+        """Bracket reads of a single batch on one shard and verify its segment count."""
         client, name = self._create(**kwargs)
         self.insert(client, name, rows)
         if sealed:
-            self._seal(client, name)
+            self._seal(client, name, index_region=kwargs.get("index_region", False))
+            self._layout(client, name, [len(rows)])
         self._raw(client, name, rows)
         self._raw(client, name, rows if sealed else [], ignore_growing=True)
         yield client, name
         self._raw(client, name, rows if sealed else [], ignore_growing=True)
         self._raw(client, name, rows)
+        if not sealed:
+            self._verify_growing_batch(client, name, len(rows))
+
+    def _verify_growing_batch(self, client, name, size):
+        # QueryView only lists sealed segments. With auto-compaction disabled,
+        # flush after the growing reads to verify the batch stayed whole.
+        self.flush(client, name)
+        segments = client.list_persistent_segments(name)
+        assert [s.num_rows for s in segments] == [size], segments
 
     def _check(
         self,
@@ -343,11 +361,9 @@ class TestPercentileQuery(_PercentileBase):
         rows = batch([40, 10, 30, 20])
         fields = percentiles(ps=("0", "0.5", "1"))
         with self._population(rows, sealed) as (client, name):
-            if sealed:
-                self._layout(client, name, [len(rows)])
-            combined = self._check(client, name, rows, fields, single_segment=sealed)[0]
+            combined = self._check(client, name, rows, fields, single_segment=True)[0]
             for expr in fields:
-                assert self._check(client, name, rows, [expr])[0][expr] == combined[expr]
+                assert self._check(client, name, rows, [expr], single_segment=True)[0][expr] == combined[expr]
 
     @pytest.mark.tags(CaseLabel.L0)
     @STATES
@@ -355,9 +371,7 @@ class TestPercentileQuery(_PercentileBase):
         """02. Filter before grouping, retain the all-NULL group."""
         rows = batch([10, 20, 30, 40, None]) + batch([7, None], 6, "B") + batch([None, None], 8, "C")
         with self._population([*rows, row(10, 999, "D")], sealed) as (client, name):
-            if sealed:
-                self._layout(client, name, [len(rows) + 1])
-            self._check(client, name, rows, [*COUNTS, *P50], ["service"], where='service != "D"', single_segment=sealed)
+            self._check(client, name, rows, [*COUNTS, *P50], ["service"], where='service != "D"', single_segment=True)
 
     @pytest.mark.tags(CaseLabel.L1)
     @STATES
@@ -378,8 +392,8 @@ class TestPercentileQuery(_PercentileBase):
         rows = batch(values) + batch([values[1], None, values[3]], 6, "even") + [row(9, None, "null")]
         with self._population(rows, sealed, dtype=dtype) as (client, name):
             for expr in P50:
-                self._check(client, name, rows, [expr])
-            self._check(client, name, rows, percentiles(ps=("0", "0.5", "1")), ["service"])
+                self._check(client, name, rows, [expr], single_segment=True)
+            self._check(client, name, rows, percentiles(ps=("0", "0.5", "1")), ["service"], single_segment=True)
             self._wire(client, name, "x", dtype)
 
     @pytest.mark.tags(CaseLabel.L1)
@@ -397,23 +411,25 @@ class TestPercentileQuery(_PercentileBase):
             fields.extend(percentiles(field, ("0.25", "0.5", "0.95")))
         with self._population(rows, sealed) as (client, name):
             for projection in [fields, fields[::-1], *([expr] for expr in fields[6:])]:
-                self._check(client, name, rows, projection, ["service"])
+                self._check(client, name, rows, projection, ["service"], single_segment=True)
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize(("sealed", "indexed"), [(False, False), (True, False), (True, True)])
     def test_filter_population(self, sealed, indexed):
         """05. Excluded outliers cannot affect endpoints or rank selection."""
-        rows = [
-            row(i, x, region=r)
-            for i, (x, r) in enumerate(
-                [(-999, -1), (5, 0), (None, 1), (17, 2), (999, None), (6, 5), (80, 8), (2000, 9)]
-            )
-        ]
+        # Exceed the default 1024-row index build threshold in a single segment.
+        pattern = [(-999, -1), (5, 0), (None, 1), (17, 2), (999, None), (6, 5), (80, 8), (2000, 9)]
+        rows = [row(i, x, region=r) for i, (x, r) in enumerate(pattern * 256)]
         where = "(region >= 0 and region < 3) or region in [5, 8]"
         selected = [r for r in rows if r["region"] in (0, 1, 2, 5, 8)]
         with self._population(rows, sealed, index_region=indexed) as (client, name):
+            if indexed:
+                index = client.describe_index(name, "region")
+                assert index["index_type"] == "INVERTED" and index["indexed_rows"] == len(rows), index
             self._raw(client, name, selected, where=where)
-            self._check(client, name, selected, [*COUNTS, *percentiles(ps=("0", ".5", "1"))], where=where)
+            self._check(
+                client, name, selected, [*COUNTS, *percentiles(ps=("0", ".5", "1"))], where=where, single_segment=True
+            )
 
     @pytest.mark.tags(CaseLabel.L1)
     @STATES
@@ -427,7 +443,7 @@ class TestPercentileQuery(_PercentileBase):
         ]
         with self._population(rows, sealed, extra=[("tag", DataType.VARCHAR, {"max_length": 32})]) as (client, name):
             for groups in [["region"], ["service", "region"], ["service", "tag"]]:
-                self._check(client, name, rows, STATS, groups)
+                self._check(client, name, rows, STATS, groups, single_segment=True)
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_ordered_pages(self):
@@ -476,9 +492,18 @@ class TestPercentileQuery(_PercentileBase):
         for selected in [["east"], ["west"], ["east", "west"]]:
             rows = [r for part in selected for r in parts[part]]
             self._raw(client, name, rows, partition_names=selected)
-            self._check(client, name, rows, STATS, ["service"], partition_names=selected)
+            self._check(client, name, rows, STATS, ["service"], partition_names=selected, max_segments=len(segments))
             filtered = [r for r in rows if 65 <= r["x"] < 1000]
-            self._check(client, name, filtered, STATS, ["service"], partition_names=selected, where="65 <= x < 1000")
+            self._check(
+                client,
+                name,
+                filtered,
+                STATS,
+                ["service"],
+                partition_names=selected,
+                where="65 <= x < 1000",
+                max_segments=len(segments),
+            )
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_mixed_handoff(self):
@@ -515,7 +540,7 @@ class TestPercentileQuery(_PercentileBase):
 
 
 class TestPercentileLifecycle(_PercentileBase):
-    def _checkpoint(self, client, name, live, max_segments=None):
+    def _checkpoint(self, client, name, live, max_segments):
         rows = list(live.values())
         self._raw(client, name, rows)
         for groups in ([], ["service"]):
@@ -529,34 +554,42 @@ class TestPercentileLifecycle(_PercentileBase):
         client, name = self._create()
         live = {i: row(i, 10 * i, "A" if i < 3 else "B", y=i + 0.25) for i in range(1, 5)}
         self.insert(client, name, list(live.values()))
-        self._checkpoint(client, name, live)
+        self._checkpoint(client, name, live, max_segments=1)
         self._seal(client, name)
-        self._checkpoint(client, name, live)
+        # Each small write on one shard adds at most one segment. Refresh the
+        # upper bound from the loaded data after each flush and reload.
+        max_segments = len(client.list_loaded_segments(name))
+        self._checkpoint(client, name, live, max_segments)
         moved = row(2, 90, "B", y=2.25)
         for _ in range(2):
             self.upsert(client, name, [moved])
             live[2] = moved
-            self._checkpoint(client, name, live)
+            max_segments += 1
+            self._checkpoint(client, name, live, max_segments)
         client.delete(name, ids=[3])
         deleted = live.pop(3)
-        self._checkpoint(client, name, live)
+        self._checkpoint(client, name, live, max_segments)
         self._seal(client, name)
-        self._checkpoint(client, name, live)
+        max_segments = len(client.list_loaded_segments(name))
+        self._checkpoint(client, name, live, max_segments)
         added = batch([50, 60], 5)
         self.insert(client, name, added)
         live.update({r["id"]: r for r in added})
-        self._checkpoint(client, name, live)
+        max_segments += 1
+        self._checkpoint(client, name, live, max_segments)
         self.upsert(client, name, [deleted])
         live[3] = deleted
-        self._checkpoint(client, name, live)
+        max_segments += 1
+        self._checkpoint(client, name, live, max_segments)
         for value in (None, 40):
             client.upsert(name, [{"id": 4, "x": value}], partial_update=True)
             live[4] = {**live[4], "x": value}
-            self._checkpoint(client, name, live)
+            max_segments += 1
+            self._checkpoint(client, name, live, max_segments)
         for service in ("B", "B", "A"):
             client.delete(name, filter=f'service == "{service}"')
             live = {pk: r for pk, r in live.items() if r["service"] != service}
-            self._checkpoint(client, name, live)
+            self._checkpoint(client, name, live, max_segments)
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_compaction(self):
@@ -576,7 +609,7 @@ class TestPercentileLifecycle(_PercentileBase):
         for pk in removed:
             del live[pk]
         self._seal(client, name)
-        self._checkpoint(client, name, live)
+        self._checkpoint(client, name, live, len(client.list_loaded_segments(name)))
 
         # Auto-compaction is disabled. Distribute the flushed upsert and delete
         # tombstones before waiting for a stable set of sorted L1 merge inputs.
@@ -588,17 +621,21 @@ class TestPercentileLifecycle(_PercentileBase):
         sources = {s.segment_id for s in before}
         self._checkpoint(client, name, live, len(sources))
         compaction_id = self.compact(client, name)[0]
-        self._checkpoint(client, name, live)
+        # A read during handoff may see old or new segments. Verify the bound
+        # against the actual union once the merge plans have completed.
+        max_segments = 2 * len(sources)
+        self._checkpoint(client, name, live, max_segments)
         self.wait_for_compaction_ready(client, compaction_id, timeout=180)
         plans = client.get_compaction_plans(compaction_id).plans
         assert any(len(set(p.sources)) >= 2 for p in plans), plans
         retired = {s for plan in plans for s in plan.sources}
-        targets = {plan.target for plan in plans}
+        targets = {target for plan in plans for target in plan.targets}
         assert retired <= sources and targets.isdisjoint(sources), (plans, sources)
         active = (sources - retired) | targets
+        assert len(sources | active) <= max_segments, plans
         segments = client.list_persistent_segments(name)
         assert {s.segment_id for s in segments if s.level_name != "L0"} == active, (segments, plans)
-        self._checkpoint(client, name, live)
+        self._checkpoint(client, name, live, len(sources | active))
         reload_compaction_outputs(client, name, active, retired)
         self._checkpoint(client, name, live, len(active))
 
@@ -625,7 +662,8 @@ class TestPercentileLifecycle(_PercentileBase):
     @pytest.mark.parametrize("entity", [True, False], ids=["entity", "collection"])
     def test_expiry(self, entity):
         """21. Bracket the aggregate reads with stable key sets on either side of expiry."""
-        ttl = 10
+        # Allow about 15 seconds for each checkpoint, including both raw reads.
+        ttl = 15 if entity else 30
         if entity:
             client, name = self._create(
                 properties={"ttl_field": "ttl", "timezone": "UTC"},
@@ -635,6 +673,12 @@ class TestPercentileLifecycle(_PercentileBase):
             client, name = self._create(properties={"collection.ttl.seconds": ttl})
         transient = [row(1, 9999), row(2, -1, "gone")]
         kept = [row(3, 10), row(4, 30)]
+        started = time.monotonic()
+
+        def visible_ids():
+            rows = client.query(name, filter="id >= 0", output_fields=["id"], consistency_level="Strong")
+            return sorted(r["id"] for r in rows)
+
         if entity:
             now = datetime.now(UTC)
             expires = (now + timedelta(seconds=ttl)).isoformat()
@@ -649,17 +693,26 @@ class TestPercentileLifecycle(_PercentileBase):
             time.sleep(ttl / 2)
             self.insert(client, name, kept)
         for population in (transient + kept, kept):
+            live = {r["id"]: r for r in population}
+            expected = sorted(live)
+            before = visible_ids()
             if population is kept:
-                deadline = time.monotonic() + 30
-                while time.monotonic() < deadline:
-                    ids = client.query(name, filter="id >= 0", output_fields=["id"], consistency_level="Strong")
-                    if {r["id"] for r in ids} == {3, 4}:
-                        break
+                deadline = started + ttl + 30
+                while before != expected and time.monotonic() < deadline:
                     time.sleep(0.2)
-                else:
-                    pytest.fail(f"Never observed just the surviving TTL batch, last IDs {ids}")
-            self._checkpoint(client, name, {r["id"]: r for r in population})
-            self._raw(client, name, population)
+                    before = visible_ids()
+            elapsed = time.monotonic() - started
+            try:
+                assert before == expected
+                self._checkpoint(client, name, live, max_segments=1 if entity else 2)
+                self._raw(client, name, population)
+            except AssertionError as exc:
+                after = visible_ids()
+                exc.add_note(
+                    f"TTL={ttl}s, expected IDs={expected}, before={before} at {elapsed:.2f}s, "
+                    f"after={after} at {time.monotonic() - started:.2f}s"
+                )
+                raise
 
     @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.parametrize("shards", [1, 2])
@@ -691,9 +744,12 @@ class TestPercentileBoundaries(_PercentileBase):
         self.insert(client, name, rows[1::2])
         if sealed:
             self._seal(client, name)
+            self._layout(client, name, [len(rows[::2]), len(rows[1::2])])
         self._raw(client, name, rows)
         self._raw(client, name, rows if sealed else [], ignore_growing=True)
-        self._check(client, name, rows, [*COUNTS, *percentiles(ps=("0", ".25", ".5", ".75", "1"))], ["service"])
+        # Two small insert batches into one partition on a single shard.
+        fields = [*COUNTS, *percentiles(ps=("0", ".25", ".5", ".75", "1"))]
+        self._check(client, name, rows, fields, ["service"], max_segments=2)
         self._raw(client, name, rows if sealed else [], ignore_growing=True)
 
     @pytest.mark.tags(CaseLabel.L2)
@@ -704,20 +760,19 @@ class TestPercentileBoundaries(_PercentileBase):
         rows = batch(range(1, 102))
         fields = percentiles(ps=ps)
         with self._population(rows, sealed) as (client, name):
-            if sealed:
-                self._layout(client, name, [len(rows)])
-            combined = self._check(client, name, rows, fields, single_segment=sealed)[0]
-            assert self._check(client, name, rows, fields[::-1])[0] == combined
+            combined = self._check(client, name, rows, fields, single_segment=True)[0]
+            assert self._check(client, name, rows, fields[::-1], single_segment=True)[0] == combined
             for fn in FUNCTIONS:
                 sequence = [combined[f"{fn}(x,{p})"] for p in ps]
                 assert sequence == sorted(sequence)
             for field in fields:
-                assert self._check(client, name, rows, [field])[0][field] == combined[field]
+                assert self._check(client, name, rows, [field], single_segment=True)[0][field] == combined[field]
 
     @pytest.mark.tags(CaseLabel.L2)
     def test_binary64_positions(self):
         """16. Both rank products use binary64, including the jump just above 7."""
-        rows = batch(range(1, 101)) + batch(range(100, 2500), 101, "B")
+        # Interpolate near zero so decimal and binary64 positions differ by more than one ULP.
+        rows = batch(range(1, 101)) + batch(range(-24, 2376), 101, "B")
         with self._population(rows, True) as (client, name):
             fields = [f"percentile_disc(x,{p})" for p in ("0.06999999999999999", "0.07", "7e-2")]
             result = self._check(client, name, rows[:100], fields, where='service == "A"')[0]
@@ -736,7 +791,7 @@ class TestPercentileBoundaries(_PercentileBase):
             + [row(7, n + 1, "singleton")]
         )
         with self._population(rows, sealed) as (client, name):
-            self._check(client, name, rows, percentiles(ps=("0", ".5", "1")), ["service"])
+            self._check(client, name, rows, percentiles(ps=("0", ".5", "1")), ["service"], single_segment=True)
 
     @pytest.mark.tags(CaseLabel.L2)
     @STATES
@@ -744,7 +799,8 @@ class TestPercentileBoundaries(_PercentileBase):
         """18. A large gap in value can be a single step in rank."""
         rows = batch([-5.25, -1e-250, -0.0, 0.0, 1e-250, 0.125, 1e200]) + batch([0.125] * 20 + [1e250], 8, "B")
         with self._population(rows, sealed, dtype=DataType.DOUBLE) as (client, name):
-            self._check(client, name, rows, percentiles(ps=("0", ".25", ".5", ".75", ".99", "1")), ["service"])
+            fields = percentiles(ps=("0", ".25", ".5", ".75", ".99", "1"))
+            self._check(client, name, rows, fields, ["service"], single_segment=True)
 
     @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.parametrize("size", [1023, 1024, 1025, 2049])
@@ -759,7 +815,6 @@ class TestPercentileBoundaries(_PercentileBase):
             # Change PK-to-value mapping as well, so that sorting by PK cannot undo the permutation.
             permuted = batch(r["x"] for r in order)
             with self._population(permuted, True) as (client, name):
-                self._layout(client, name, [size])
                 results.append(self._check(client, name, permuted, fields, single_segment=True)[0])
         assert results[0] == results[1] == results[2]
 
@@ -769,8 +824,16 @@ class TestPercentileBoundaries(_PercentileBase):
         """20. The grouping column can also be the percentile target."""
         rows = [row(i, x, y=7.5) for i, x in enumerate([None, None, 0, -1, -1, 2, 2, 2])]
         with self._population(rows, sealed) as (client, name):
-            self._check(client, name, rows, ["min(x)", "max(x)", *percentiles(ps=(".25", ".5", ".75"))], ["x"])
-            self._check(client, name, rows[:2], [*P50, *percentiles("y"), *percentiles("id")], where="x is null")
+            fields = ["min(x)", "max(x)", *percentiles(ps=(".25", ".5", ".75"))]
+            self._check(client, name, rows, fields, ["x"], single_segment=True)
+            self._check(
+                client,
+                name,
+                rows[:2],
+                [*P50, *percentiles("y"), *percentiles("id")],
+                where="x is null",
+                single_segment=True,
+            )
 
     @pytest.mark.tags(CaseLabel.L2)
     @STATES
@@ -778,7 +841,7 @@ class TestPercentileBoundaries(_PercentileBase):
         """30. Projecting away the key must retain repeated aggregate rows."""
         rows = batch([1, 9]) + batch([1, 9], 3, "B") + batch([5, 20], 5, "C")
         with self._population(rows, sealed) as (client, name):
-            keyed = self._check(client, name, rows, P50, ["service"])
+            keyed = self._check(client, name, rows, P50, ["service"], single_segment=True)
             projected = self.query(client, name, filter="", output_fields=P50, group_by_fields=["service"])[0]
             assert all(set(r) == set(P50) for r in projected)
             assert Counter(tuple(r[f] for f in P50) for r in projected) == Counter(
@@ -890,14 +953,13 @@ class TestPercentileValidation(_PercentileBase):
     def test_sampling(self, data):
         """27. Sampling is valid only when no exact percentile is present."""
         client, name, rows = data
+        self._layout(client, name, [len(rows)])
         where = "id >= 0 && random_sample(0.5)"
         for projection in ([P50[0]], [P50[1]], P50):
             self._reject(data, projection, "random_sample is not supported with exact percentile", where=where)
         result = self.query(client, name, filter=where, output_fields=["count(*)", P50[2]])[0]
         assert len(result) == 1
-        sampled = result[0]["count(*)"]
-        assert 0 <= sampled <= len(rows)
-        assert result[0][P50[2]] == (7 if sampled else None)
+        assert (result[0]["count(*)"], result[0][P50[2]]) == (32, 7)
 
     @pytest.mark.parametrize(
         ("order", "reason"),
@@ -976,7 +1038,6 @@ class TestPercentileInputs(_PercentileBase):
         """35, 36. A bucket override affects just one field within one request."""
         rows = [row(i, i, y=float(i)) for i in range(1, 2049)]
         with self._population(rows, True) as (client, name):
-            self._layout(client, name, [2048])
             for buckets, expected in [(1, 1), (4, 512), (1024, 1022), (65536, 1023)]:
                 expr = f"approx_percentile(x,0.5,{buckets})"
                 result = self._check(client, name, rows, [*P50[:2], expr], single_segment=True)[0]
@@ -1011,7 +1072,7 @@ class TestPercentileInputs(_PercentileBase):
         with self._population(rows, sealed, extra=extra, properties={"timezone": "UTC"}) as (client, name):
             for timezone in ("UTC", "Asia/Shanghai"):
                 for groups in (["service"], ["ts_key"]):
-                    self._check(client, name, rows, fields, groups, timezone=timezone)
+                    self._check(client, name, rows, fields, groups, timezone=timezone, single_segment=True)
             self._wire(client, name, "ts", DataType.TIMESTAMPTZ)
 
     @pytest.mark.tags(CaseLabel.L2)
@@ -1023,7 +1084,7 @@ class TestPercentileInputs(_PercentileBase):
                 rows.append(row(len(rows), us, service, ts=(EPOCH + timedelta(microseconds=us)).isoformat()))
         with self._population(rows, True, extra=[("ts", DataType.TIMESTAMPTZ, {})]) as (client, name):
             fields = percentiles("ts", (".15", ".25", ".5"))
-            self._check(client, name, rows, fields, ["service"], timezone="UTC")
+            self._check(client, name, rows, fields, ["service"], timezone="UTC", single_segment=True)
 
 
 class TestPercentileRest(_PercentileBase):
@@ -1056,7 +1117,7 @@ class TestPercentileRest(_PercentileBase):
             def check(population, fields, groups=(), ordered_keys=None, **kwargs):
                 body = self._rest(name, [*groups, *fields], groupByFields=list(groups), **kwargs)
                 assert body["code"] == 0, body
-                check_groups(body["data"], population, fields, groups, ordered_keys=ordered_keys)
+                check_groups(body["data"], population, fields, groups, ordered_keys=ordered_keys, single_segment=True)
 
             check(rows[:4], percentiles(ps=("0", ".5", "1")), filter="id <= 4")
             check(rows[:-1], [*COUNTS, *P50], ["service"], filter='service != "D"')
@@ -1137,6 +1198,9 @@ class TestPercentileConsistency(_PercentileBase):
                 acknowledged.set()
             reads = pending.result(timeout=35)
         assert any(left < end and right > start for left, right, _ in reads), (reads, start, end)
+        # Sequential Strong reads cannot return to the old snapshot after seeing the upsert.
+        versions = [value == new for _, _, value in reads]
+        assert versions == sorted(versions), reads
         self._check(client, name, updated, fields, where="x >= 10")
         self._raw(client, name, updated)
         self._seal(client, name)
@@ -1201,7 +1265,7 @@ class TestPercentileConfiguration(_PercentileBase):
         self._check(client, name, rows[:16], [*P50[:2], coarse], where="id <= 16")
         for fields, candidates in [([fine], False), ([*P50[:2], coarse], True)]:
             if not small_limit:
-                self._check(client, name, rows, fields, single_segment=sealed)
+                self._check(client, name, rows, fields, single_segment=True)
                 continue
             with pytest.raises(MilvusException) as exc:
                 client.query(name, filter="", output_fields=fields, consistency_level="Strong")
@@ -1210,13 +1274,14 @@ class TestPercentileConfiguration(_PercentileBase):
             assert ("[proxy-query-percentile]: node [reduce_by_groups]" in exc.value.message) == candidates
             self._check(client, name, rows, [coarse])
         self._check(client, name, rows if sealed else [], [coarse], ignore_growing=True)
+        if not sealed:
+            self._verify_growing_batch(client, name, len(rows))
 
     def test_configured_default(self):
         """38. Compare omitted and explicit counts on groups with nondivisible sizes."""
         default_buckets = 4 if os.getenv("MILVUS_PERCENTILE_FOUR_BUCKETS") == "1" else 1024
         rows = batch(range(1, 104)) + batch([7, 8, 9], 104, "small")
         with self._population(rows, True) as (client, name):
-            self._layout(client, name, [len(rows)])
             estimates = {}
             for buckets in (None, 1, 4, 1024, 65536):
                 suffix = "" if buckets is None else f",{buckets}"
