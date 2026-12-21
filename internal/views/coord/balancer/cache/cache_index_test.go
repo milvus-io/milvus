@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 
@@ -37,6 +38,30 @@ func TestFixedKeyEncoding(t *testing.T) {
 	})
 	require.Equal(t, "0102030405060708111213141516171821222324252627283132333435363738f1f2f3f4f5f6f7f8", hex.EncodeToString(resource[:]))
 	require.Equal(t, "000000000000010000616263", hex.EncodeToString(shardKey(qviews.ShardID{ReplicaID: 256, VChannel: "\x00abc"})))
+}
+
+func TestResourceGroupCollectionOrderSurvivesMembershipChanges(t *testing.T) {
+	c := New(nil)
+	t.Cleanup(c.Close)
+	ids := []int64{1, 2, 3, 4, 1<<32 + 1, 1<<32 + 2}
+	for _, id := range ids {
+		c.PublishLoadConfig(id, cacheConfig(id, id*10), 1)
+	}
+	group := c.GetResourceGroup("rg1")
+	order := slices.Collect(group.RangeCollections)
+	require.ElementsMatch(t, ids, order)
+
+	moved := cacheConfig(2, 20)
+	moved.Replicas[0].ResourceGroup = "rg2"
+	c.PublishLoadConfig(2, moved, 2)
+	c.PublishLoadConfig(3, nil, 2)
+	require.Equal(t, []int64{2}, slices.Collect(c.GetResourceGroup("rg2").RangeCollections))
+	require.ElementsMatch(t, []int64{1, 4, 1<<32 + 1, 1<<32 + 2}, slices.Collect(c.GetResourceGroup("rg1").RangeCollections))
+	require.Equal(t, order, slices.Collect(group.RangeCollections))
+
+	c.PublishLoadConfig(3, cacheConfig(3, 30), 3)
+	c.PublishLoadConfig(2, cacheConfig(2, 20), 3)
+	require.Equal(t, order, slices.Collect(c.GetResourceGroup("rg1").RangeCollections))
 }
 
 func TestShardKeyLookupRetainsFullIdentity(t *testing.T) {
