@@ -28,6 +28,8 @@ import (
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
 
@@ -54,18 +56,22 @@ func (s *authFailingServer) Authenticate(context.Context, *etcdserverpb.Authenti
 // retriable, or the watch owner treats an etcd restart as fatal.
 func TestIsRetriableWatchErr_WatchCanceledByAuthFailure(t *testing.T) {
 	cases := []struct {
-		name string
-		err  error
+		name      string
+		err       error
+		retriable bool
 	}{
-		{"leader changed", rpctypes.ErrGRPCLeaderChanged},
-		{"no leader", rpctypes.ErrGRPCNoLeader},
-		{"server stopped", rpctypes.ErrGRPCStopped},
-		{"timeout", rpctypes.ErrGRPCTimeout},
-		{"timeout due to leader fail", rpctypes.ErrGRPCTimeoutDueToLeaderFail},
-		{"timeout due to connection lost", rpctypes.ErrGRPCTimeoutDueToConnectionLost},
-		{"not capable", rpctypes.ErrGRPCNotCapable},
-		{"unhealthy", rpctypes.ErrGRPCUnhealthy},
-		{"too many requests", rpctypes.ErrGRPCRequestTooManyRequests},
+		{"leader changed", rpctypes.ErrGRPCLeaderChanged, true},
+		{"no leader", rpctypes.ErrGRPCNoLeader, true},
+		{"server stopped", rpctypes.ErrGRPCStopped, true},
+		{"timeout", rpctypes.ErrGRPCTimeout, true},
+		{"timeout due to leader fail", rpctypes.ErrGRPCTimeoutDueToLeaderFail, true},
+		{"timeout due to connection lost", rpctypes.ErrGRPCTimeoutDueToConnectionLost, true},
+		{"not capable", rpctypes.ErrGRPCNotCapable, true},
+		{"unhealthy", rpctypes.ErrGRPCUnhealthy, true},
+		{"too many requests", rpctypes.ErrGRPCRequestTooManyRequests, true},
+		{"grpc deadline exceeded", status.Error(codes.DeadlineExceeded, context.DeadlineExceeded.Error()), true},
+		{"etcd 3.5 unknown deadline", status.Error(codes.Unknown, context.DeadlineExceeded.Error()), true},
+		{"unmapped unknown error", status.Error(codes.Unknown, "other server error"), false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -98,7 +104,7 @@ func TestIsRetriableWatchErr_WatchCanceledByAuthFailure(t *testing.T) {
 			}
 			require.True(t, resp.Canceled)
 			require.Error(t, resp.Err())
-			require.True(t, IsRetriableWatchErr(resp.Err()), "watch canceled with %v", resp.Err())
+			require.Equal(t, c.retriable, IsRetriableWatchErr(resp.Err()), "watch canceled with %v", resp.Err())
 		})
 	}
 }

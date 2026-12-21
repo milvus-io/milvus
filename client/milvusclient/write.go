@@ -45,7 +45,7 @@ func (c *Client) Insert(ctx context.Context, option InsertOption, callOptions ..
 		}
 		req, err := option.InsertRequest(collection)
 		if err != nil {
-			if errors.Is(err, errWriteConditionUnsupportedForDML) {
+			if errors.Is(err, errWriteConditionUnsupportedForDML) || errors.Is(err, errMixedRowAndColumnOptions) {
 				return collection.UpdateTimestamp, err
 			}
 			// return schema mismatch err to retry with newer schema
@@ -121,6 +121,12 @@ func (c *Client) Upsert(ctx context.Context, option UpsertOption, callOptions ..
 		}
 		req, err := option.UpsertRequest(collection)
 		if err != nil {
+			// Caller-side option mistakes that no schema refresh can fix
+			// short-circuit with their original ErrParameterInvalid code.
+			if errors.Is(err, errStructSubFieldReplaceUnsupported) ||
+				errors.Is(err, errMixedRowAndColumnOptions) {
+				return collection.UpdateTimestamp, err
+			}
 			// return schema mismatch err to retry with newer schema
 			return collection.UpdateTimestamp, merr.WrapErrCollectionSchemaMisMatch(err)
 		}

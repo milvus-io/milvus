@@ -71,6 +71,7 @@ var (
 
 	PropertyWriterPolicy             = C.GoString(C.loon_properties_writer_policy)
 	PropertyWriterFormat             = "writer.format"
+	PropertyWriterBufferSize         = C.GoString(C.loon_properties_writer_buffer_size)
 	PropertyWriterSchemaBasedPattern = C.GoString(C.loon_properties_writer_schema_base_patterns)
 	PropertyWriterSchemaBasedFormats = "writer.split.schema_based.formats"
 
@@ -118,7 +119,8 @@ func ExtfsPrefixForCollection(collectionID int64) string {
 
 // Publish the server-owned policy for Go FFI readers.
 func initCredentialBrokerPolicy(params *paramtable.ComponentParam) error {
-	policyJSON, err := json.Marshal(params.CommonCfg.CredentialBrokerPolicy().Endpoints())
+	policy := params.CommonCfg.CredentialBrokerPolicy()
+	policyJSON, err := json.Marshal(policy.Endpoints())
 	if err != nil {
 		return merr.WrapErrServiceInternalErr(err, "encode credential broker policy")
 	}
@@ -128,6 +130,11 @@ func initCredentialBrokerPolicy(params *paramtable.ComponentParam) error {
 	if policyStatus.error_code != 0 {
 		defer C.free(unsafe.Pointer(policyStatus.error_msg))
 		return merr.WrapErrServiceInternalMsg("credential broker policy initialization failed")
+	}
+	identityStatus := C.InitExternalServerIdentityPolicy(C.bool(policy.AllowsServerIdentity()))
+	if identityStatus.error_code != 0 {
+		defer C.free(unsafe.Pointer(identityStatus.error_msg))
+		return merr.WrapErrServiceInternalMsg("external server identity policy initialization failed")
 	}
 	return nil
 }

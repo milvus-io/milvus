@@ -63,6 +63,7 @@
 #include "segcore/Utils.h"
 #include "storage/DiskFileManagerImpl.h"
 #include "storage/FileManager.h"
+#include "storage/LoadSequence.h"
 #include "storage/LocalChunkManager.h"
 #include "storage/LocalChunkManagerSingleton.h"
 #include "storage/MemFileManagerImpl.h"
@@ -699,9 +700,9 @@ JsonKeyStats::TraverseJsonForBuildStats(
 
 void
 JsonKeyStats::BuildKeyStatsForNullRow() {
-    // add empty value for column keys that not hit
+    // Missing values are null; an empty string is a valid string value.
     for (const auto& key : column_keys_) {
-        parquet_writer_->AppendValue(key.ToColumnName(), "");
+        parquet_writer_->AppendValue(key.ToColumnName(), "", true);
     }
 
     // add null bson to shared column
@@ -779,10 +780,10 @@ JsonKeyStats::BuildKeyStatsForRow(std::string_view json_str, uint32_t row_id) {
         }
         hit_keys.insert(key);
     }
-    // add empty value for column keys that not hit
+    // Append null for column keys that were not present in this row.
     for (const auto& key : column_keys_) {
         if (hit_keys.find(key) == hit_keys.end()) {
-            parquet_writer_->AppendValue(key.ToColumnName(), "");
+            parquet_writer_->AppendValue(key.ToColumnName(), "", true);
         }
     }
 
@@ -861,6 +862,7 @@ JsonKeyStats::GetMetaFilePath() {
 
 void
 JsonKeyStats::WriteMetaFile() {
+    json_stats_meta_.SetInt64(META_KEY_PRESERVES_EMPTY_STRINGS, 1);
     json_stats_meta_.SetLayoutTypeMap(key_types_);
     json_stats_meta_.SetInt64(META_KEY_NUM_ROWS, num_rows_);
     json_stats_meta_.SetInt64(META_KEY_NUM_SHREDDING_COLUMNS,
@@ -899,7 +901,8 @@ JsonKeyStats::LoadMetaFile(const std::string& local_meta_file_path) {
     local_chunk_manager->Read(
         local_meta_file_path, meta_content.data(), file_size);
 
-    key_field_map_ = JsonStatsMeta::DeserializeToKeyFieldMap(meta_content);
+    key_field_map_ = JsonStatsMeta::DeserializeToKeyFieldMap(
+        meta_content, &preserves_empty_strings_);
 
     LOG_INFO(
         "loaded meta file with {} key field entries for segment {} for field "
@@ -1137,7 +1140,8 @@ void
 JsonKeyStats::LoadColumnGroup(int64_t column_group_id,
                               const std::vector<int64_t>& file_ids,
                               const std::string& warmup_policy,
-                              const std::string& override_prefix) {
+                              const std::string& override_prefix,
+                              milvus::OpContext* op_ctx) {
     if (file_ids.empty()) {
         return;
     }
@@ -1287,7 +1291,7 @@ JsonKeyStats::LoadColumnGroup(int64_t column_group_id,
             shard_);
 
         auto chunked_column_group =
-            std::make_shared<ChunkedColumnGroup>(std::move(translator));
+            std::make_shared<ChunkedColumnGroup>(std::move(translator), op_ctx);
 
         for (const auto& inner_field_id : milvus_field_ids) {
             auto field_meta = field_meta_map.at(inner_field_id);
@@ -1369,7 +1373,7 @@ JsonKeyStats::LoadColumnGroup(int64_t column_group_id,
             size_estimate);
 
         auto chunked_column_group =
-            std::make_shared<ChunkedColumnGroup>(std::move(translator));
+            std::make_shared<ChunkedColumnGroup>(std::move(translator), op_ctx);
         auto column = std::make_shared<ProxyChunkColumn>(
             chunked_column_group, inner_field_id, field_meta);
 
@@ -1388,7 +1392,8 @@ JsonKeyStats::LoadColumnGroup(int64_t column_group_id,
 
 void
 JsonKeyStats::LoadShreddingData(const std::vector<std::string>& index_files,
-                                const std::string& warmup_policy) {
+                                const std::string& warmup_policy,
+                                milvus::OpContext* op_ctx) {
     // sort files by column group id and file id
     auto sorted_files = SortByParquetPath(index_files);
 
@@ -1410,7 +1415,7 @@ JsonKeyStats::LoadShreddingData(const std::vector<std::string>& index_files,
     // load shredding data
     for (const auto& [column_group_id, file_ids] : sorted_files) {
         LoadColumnGroup(
-            column_group_id, file_ids, warmup_policy, shredding_prefix);
+            column_group_id, file_ids, warmup_policy, shredding_prefix, op_ctx);
     }
 }
 
@@ -1419,7 +1424,8 @@ JsonKeyStats::LoadSharedKeyIndex(
     const std::vector<std::string>& shared_key_index_files,
     bool enable_mmap,
     int64_t index_size,
-    const std::string& warmup_policy) {
+    const std::string& warmup_policy,
+    milvus::OpContext* op_ctx) {
     // shared_key_index_files are absolute remote paths (basePath already prepended)
     segcore::storagev1translator::BsonInvertedIndexLoadInfo load_info;
     load_info.enable_mmap = enable_mmap;
@@ -1437,7 +1443,7 @@ JsonKeyStats::LoadSharedKeyIndex(
 
     bson_index_cache_slot_ =
         cachinglayer::Manager::GetInstance().CreateCacheSlot(
-            std::move(translator));
+            std::move(translator), op_ctx);
 
     LOG_INFO(
         "loaded bson inverted index using translator for field:{} of "
@@ -1468,6 +1474,7 @@ JsonKeyStats::Load(milvus::tracer::TraceContext ctx,
                  mmap_filepath_);
     }
     load_priority_ = config[milvus::LOAD_PRIORITY];
+    storage::ScopedLoadSequence load_sequence(op_ctx, nullptr, load_priority_);
     const auto priority = milvus::ResolveLoadPriority(op_ctx, load_priority_);
     LOG_INFO("load json stats for segment {} with load priority: {}",
              segment_id_,
@@ -1528,14 +1535,14 @@ JsonKeyStats::Load(milvus::tracer::TraceContext ctx,
     }
 
     // load shredding data (files are already absolute paths)
-    LoadShreddingData(shredding_data_files, warmup_policy);
+    LoadShreddingData(shredding_data_files, warmup_policy, op_ctx);
 
     auto index_size =
         GetValueFromConfig<int64_t>(config, milvus::index::INDEX_SIZE)
             .value_or(0);
     // load shared key index (files are already absolute paths)
     LoadSharedKeyIndex(
-        shared_key_index_files, enable_mmap, index_size, warmup_policy);
+        shared_key_index_files, enable_mmap, index_size, warmup_policy, op_ctx);
 }
 
 IndexStatsPtr

@@ -82,6 +82,7 @@
 #include "segcore/SegmentInterface.h"
 #include "segcore/SegmentLoadInfo.h"
 #include "segcore/Types.h"
+#include "storage/LoadPriority.h"
 #include "storage/MmapChunkManager.h"
 #include "segcore/TextColumnCache.h"
 
@@ -588,6 +589,23 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         TargetBitmap& valid_map,
         bool small_int_raw_type) const;
 
+    // All entry checks for a request must use the same published version.
+    void
+    ValidateSchemaCompatibilityFromState(const PublishedSegmentState& state,
+                                         const SchemaPtr& plan_schema) const;
+
+    static bool
+    HasFieldInLoadedManifestFromState(const PublishedSegmentState& state,
+                                      FieldId field_id);
+
+    bool
+    FieldAccessibleFromState(const PublishedSegmentState& state,
+                             FieldId field_id) const;
+
+    void
+    CheckSearchFromState(const PublishedSegmentState& state,
+                         const query::Plan* plan) const;
+
     // Rebind a request-scoped SegmentReadSnapshot to the concrete published
     // state, sharing the snapshot's shared_ptr ownership (one ref-count bump)
     // and avoiding a second reference to the published state. Returns nullptr
@@ -636,14 +654,16 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
            const Timestamp* timestamps) override;
 
     std::pair<std::vector<OffsetMap::OffsetType>, bool>
-    find_first_n(int64_t limit, const BitsetTypeView& bitset) const override;
+    find_first_n(int64_t limit,
+                 const BitsetTypeView& bitset,
+                 milvus::OpContext* op_ctx) const override;
 
     std::tuple<std::vector<int64_t>, std::vector<std::vector<int32_t>>, bool>
-    find_first_n_element(
-        int64_t limit,
-        const BitsetTypeView& element_bitset,
-        const IStructElementOffsets* struct_element_offsets,
-        const std::optional<QueryIteratorCursor>& cursor) const override;
+    find_first_n_element(int64_t limit,
+                         const BitsetTypeView& element_bitset,
+                         const IStructElementOffsets* struct_element_offsets,
+                         const std::optional<QueryIteratorCursor>& cursor,
+                         milvus::OpContext* op_ctx) const override;
 
     // Calculate: output[i] = Vec[seg_offset[i]]
     // where Vec is determined from field_offset
@@ -868,9 +888,20 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const std::string& warmup_policy,
         RuntimeResourceState* runtime);
 
+    static auto
+    PinSortedPkChunks(const std::shared_ptr<ChunkedColumnInterface>& pk_column,
+                      const milvus::OpContext* parent) {
+        milvus::OpContext ctx(
+            parent ? parent->cancellation_token : folly::CancellationToken{},
+            parent ? std::optional(parent->sequence_id) : std::nullopt);
+        ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
+        return pk_column->GetAllChunks(&ctx);
+    }
+
     template <typename PK>
     void
     search_sorted_pk_range_impl(
+        const milvus::OpContext* op_ctx,
         proto::plan::OpType op,
         const PK& target,
         const std::shared_ptr<ChunkedColumnInterface>& pk_column,
@@ -879,10 +910,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         if (num_chunk == 0) {
             return;
         }
-        milvus::OpContext op_ctx;
-        op_ctx.runtime_load_priority =
-            milvus::proto::common::LoadPriority::HIGH;
-        auto all_chunk_pins = pk_column->GetAllChunks(&op_ctx);
+        auto all_chunk_pins = PinSortedPkChunks(pk_column, op_ctx);
 
         if (op == proto::plan::OpType::Equal) {
             // find first occurrence
@@ -964,6 +992,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     template <typename PK>
     void
     search_sorted_pk_binary_range_impl(
+        const milvus::OpContext* op_ctx,
         const PK& lower_val,
         bool lower_inclusive,
         const PK& upper_val,
@@ -974,10 +1003,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         if (num_chunk == 0) {
             return;
         }
-        milvus::OpContext op_ctx;
-        op_ctx.runtime_load_priority =
-            milvus::proto::common::LoadPriority::HIGH;
-        auto all_chunk_pins = pk_column->GetAllChunks(&op_ctx);
+        auto all_chunk_pins = PinSortedPkChunks(pk_column, op_ctx);
 
         // Find the lower bound position (first value >= lower_val or > lower_val)
         auto [lower_chunk_id, lower_in_chunk_offset, lower_exact_match] =
@@ -1041,12 +1067,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     template <typename PK>
     std::optional<int64_t>
     find_sorted_pk_doc_offset(
+        const milvus::OpContext* op_ctx,
         const PK& pk,
         const std::shared_ptr<ChunkedColumnInterface>& pk_column) const {
-        milvus::OpContext op_ctx;
-        op_ctx.runtime_load_priority =
-            milvus::proto::common::LoadPriority::HIGH;
-        auto all_chunk_pins = pk_column->GetAllChunks(&op_ctx);
+        auto all_chunk_pins = PinSortedPkChunks(pk_column, op_ctx);
         auto [chunk_id, in_chunk_offset, exact_match] =
             this->pk_lower_bound<PK>(pk, pk_column.get(), all_chunk_pins, 0);
         if (!exact_match) {
@@ -1058,6 +1082,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     template <typename PK>
     void
     search_pks_with_two_pointers_impl(
+        const milvus::OpContext* op_ctx,
         BitsetTypeView& bitset,
         const std::vector<PkType>& pks,
         const std::shared_ptr<ChunkedColumnInterface>& pk_column) const {
@@ -1069,10 +1094,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         }
         std::sort(sorted_pks.begin(), sorted_pks.end());
 
-        milvus::OpContext op_ctx;
-        op_ctx.runtime_load_priority =
-            milvus::proto::common::LoadPriority::HIGH;
-        auto all_chunk_pins = pk_column->GetAllChunks(&op_ctx);
+        auto all_chunk_pins = PinSortedPkChunks(pk_column, op_ctx);
 
         size_t pk_idx = 0;
         int last_chunk_id = 0;
@@ -1392,11 +1414,11 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         int64_t count,
         google::protobuf::RepeatedPtrField<std::string>* dst) const;
 
-    std::unique_ptr<DataArray>
-    fill_with_empty(FieldId field_id,
+    static std::unique_ptr<DataArray>
+    fill_with_empty(const FieldMeta& field_meta,
                     int64_t count,
                     int64_t valid_count = 0,
-                    const void* valid_data = nullptr) const;
+                    const void* valid_data = nullptr);
 
     std::unique_ptr<DataArray>
     get_raw_data(milvus::OpContext* op_ctx,
@@ -1931,6 +1953,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     // (Phase 4): the per-field fill chain reads one pinned snapshot end to end
     // instead of re-capturing the published state per helper. Public entry
     // points keep their frozen signatures and delegate with a fresh capture.
+    bool
+    HasIndexFromState(const PublishedSegmentState& state,
+                      FieldId field_id) const;
+
     bool
     HasFieldDataFromState(const PublishedSegmentState& state,
                           FieldId field_id) const;

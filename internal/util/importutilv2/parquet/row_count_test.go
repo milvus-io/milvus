@@ -78,7 +78,7 @@ func Test_NumRows_hostileFooterLength(t *testing.T) {
 	runtime.ReadMemStats(&after)
 
 	require.Error(t, err)
-	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(footerMaxSize()),
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(FooterMaxSize()),
 		"sizing must reject the declared footer length instead of allocating it")
 }
 
@@ -105,7 +105,7 @@ func Test_validateFooter(t *testing.T) {
 		assert.NoError(t, validateFooter(readerAt(tail(4096, magicEncrypted), 1<<20), 1<<20, "a.parquet"))
 	})
 	t.Run("rejects a footer over the cap", func(t *testing.T) {
-		err := validateFooter(readerAt(tail(uint32(footerMaxSize())+1, magic), 1<<30), 1<<30, "a.parquet")
+		err := validateFooter(readerAt(tail(uint32(FooterMaxSize())+1, magic), 1<<30), 1<<30, "a.parquet")
 		assert.ErrorIs(t, err, merr.ErrImportFailed)
 	})
 	t.Run("rejects a zero-length footer", func(t *testing.T) {
@@ -120,7 +120,7 @@ func Test_validateFooter(t *testing.T) {
 }
 
 func Test_NumRows_boundsConcurrentFooterParses(t *testing.T) {
-	// footerMaxSize bounds the bytes read, not what Arrow's thrift decoder
+	// FooterMaxSize bounds the bytes read, not what Arrow's thrift decoder
 	// allocates from them, so the number of decodes in flight is what caps the
 	// coordinator's exposure. The gate wraps only the decode -- the ranged reads
 	// before it are ordinary storage traffic -- so concurrency is measured on the
@@ -167,7 +167,7 @@ func Test_NumRows_boundsConcurrentFooterParses(t *testing.T) {
 	}
 	wg.Wait()
 
-	assert.Positive(t, tailReads.Load(), "the probe must have passed footer validation")
+	assert.EqualValues(t, 4*maxConcurrentFooterParses, tailReads.Load(), "each parse reads its validated trailer once")
 	assert.LessOrEqual(t, peak.Load(), int32(maxConcurrentFooterParses),
 		"concurrent footer decodes must stay within the process-wide cap")
 	assert.Greater(t, peak.Load(), int32(1), "the probe must actually have overlapped")

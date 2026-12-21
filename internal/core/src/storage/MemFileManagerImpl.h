@@ -18,6 +18,8 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 #include <memory>
@@ -63,6 +65,10 @@ class MemFileManagerImpl : public FileManagerImpl {
     std::vector<FieldDataPtr>
     CacheRawDataToMemory(const Config& config);
 
+    void
+    IterateRawData(const Config& config,
+                   const std::function<void(FieldDataPtr)>& consume);
+
     bool
     AddFile(const BinarySet& binary_set);
 
@@ -82,7 +88,9 @@ class MemFileManagerImpl : public FileManagerImpl {
     }
 
     std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
-    CacheOptFieldToMemory(const Config& config);
+    CacheOptFieldToMemory(
+        const Config& config,
+        std::optional<std::span<const bool>> vector_validity = std::nullopt);
 
     bool
     HasStructTextSource() const {
@@ -96,24 +104,30 @@ class MemFileManagerImpl : public FileManagerImpl {
     bool
     AddBinarySet(const BinarySet& binary_set, const std::string& prefix);
 
-    std::vector<FieldDataPtr>
-    cache_raw_data_to_memory_internal(
+    void
+    IterateBinlogs(const Config& config,
+                   const std::optional<proto::schema::TypeSchema>& array_type,
+                   const std::function<void(FieldDataPtr)>& consume);
+
+    void
+    IteratePacked(const Config& config,
+                  const std::optional<proto::schema::TypeSchema>& array_type,
+                  const std::function<void(FieldDataPtr)>& consume);
+
+    std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
+    cache_opt_field_memory(
         const Config& config,
-        const std::optional<proto::schema::TypeSchema>& array_type);
+        std::optional<std::span<const bool>> vector_validity);
 
-    std::vector<FieldDataPtr>
-    cache_raw_data_to_memory_storage_v2(
+    std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
+    cache_opt_field_memory_v2(
         const Config& config,
-        const std::optional<proto::schema::TypeSchema>& array_type);
+        std::optional<std::span<const bool>> vector_validity);
 
     std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
-    cache_opt_field_memory(const Config& config);
-
-    std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
-    cache_opt_field_memory_v2(const Config& config);
-
-    std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
-    cache_opt_field_memory_v3(const Config& config);
+    cache_opt_field_memory_v3(
+        const Config& config,
+        std::optional<std::span<const bool>> vector_validity);
 
  private:
     // remote file path

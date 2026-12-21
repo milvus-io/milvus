@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/apache/arrow/go/v17/arrow"
+	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -239,6 +240,14 @@ func (s *SyncTaskSuite) createSegment(storageVersion int64) *metacache.SegmentIn
 	seg.GetBloomFilterSet().Roll()
 
 	return seg
+}
+
+func (s *SyncTaskSuite) TestEmptyInsertRecord() {
+	record := storage.NewSimpleArrowRecord(array.NewRecord(arrow.NewSchema(nil, nil), nil, 0), nil)
+	defer record.Release()
+	task := NewSyncTask().WithSyncPack(new(SyncPack).WithInsertRecords([]storage.Record{record})).WithSchema(s.schema)
+	s.False(task.pack.hasInserts())
+	s.Empty(task.calcColumnStats())
 }
 
 func (s *SyncTaskSuite) TestRunNormal() {

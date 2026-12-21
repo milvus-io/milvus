@@ -32,6 +32,7 @@
 #include "query/PlanProto.h"
 #include "segcore/SegmentInterface.h"
 #include "segcore/Utils.h"
+#include "storage/LoadPriority.h"
 
 namespace milvus::query {
 
@@ -263,7 +264,9 @@ ExecPlanNodeVisitor::visit(RetrievePlanNode& node) {
     RetrieveResult retrieve_result;
     retrieve_result.total_data_cnt_ = 0;
 
-    auto active_count = segment->get_active_count(timestamp_);
+    auto snapshot = ReadSnapshot(*segment);
+    auto active_count = snapshot ? snapshot->get_row_count()
+                                 : segment->get_active_count(timestamp_);
 
     // Get plan
     auto plan = plan::PlanFragment(node.plannodes_);
@@ -283,13 +286,11 @@ ExecPlanNodeVisitor::visit(RetrievePlanNode& node) {
                            std::shared_ptr<milvus::exec::BaseConfig>>(),
         entity_ttl_physical_time_us_);
 
-    // Pin the sealed published snapshot exactly once for this request.
-    query_context->set_read_snapshot(segment->CaptureReadSnapshot());
+    query_context->set_read_snapshot(snapshot);
 
     // Set op context to query context
-    auto op_context = milvus::OpContext(cancel_token_);
-    op_context.runtime_load_priority =
-        milvus::proto::common::LoadPriority::HIGH;
+    auto op_context = milvus::OpContext(cancel_token_, retrieve_sequence_);
+    op_context.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
     query_context->set_op_context(&op_context);
 
     // Do task execution
@@ -301,7 +302,7 @@ ExecPlanNodeVisitor::visit(RetrievePlanNode& node) {
 void
 ExecPlanNodeVisitor::setupRetrieveResult(
     const milvus::RowVectorPtr& result,
-    const OpContext& op_context,
+    OpContext& op_context,
     const RetrievePlanNode& node,
     RetrieveResult& tmp_retrieve_result,
     const segcore::SegmentInternalInterface* segment,
@@ -344,13 +345,15 @@ ExecPlanNodeVisitor::setupRetrieveResult(
                 segment->find_first_n_element(node.limit_,
                                               view,
                                               struct_element_offsets.get(),
-                                              node.query_iterator_cursor_);
+                                              node.query_iterator_cursor_,
+                                              &op_context);
             tmp_retrieve_result.result_offsets_ = std::move(doc_offsets);
             tmp_retrieve_result.element_indices_ = std::move(element_indices);
             tmp_retrieve_result.has_more_result = has_more;
         } else {
             tracer::AutoSpan _("Find Limit Pk", tracer::GetRootSpan());
-            auto results_pair = segment->find_first_n(node.limit_, view);
+            auto results_pair =
+                segment->find_first_n(node.limit_, view, &op_context);
             tmp_retrieve_result.result_offsets_ = std::move(results_pair.first);
             tmp_retrieve_result.has_more_result = results_pair.second;
         }
@@ -393,11 +396,14 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
         dynamic_cast<const segcore::SegmentInternalInterface*>(&segment_);
     AssertInfo(segment, "support SegmentSmallIndex Only");
 
-    auto active_count = segment->get_active_count(timestamp_);
+    auto snapshot = ReadSnapshot(*segment);
+    auto active_count = snapshot ? snapshot->get_row_count()
+                                 : segment->get_active_count(timestamp_);
 
     // Handle filter-only mode: execute only the filter and return valid_count
     if (filter_only_) {
         SearchResult filter_only_result;
+        filter_only_result.read_snapshot_ = snapshot;
         filter_only_result.total_nq_ =
             (placeholder_group_ != nullptr && !placeholder_group_->empty())
                 ? placeholder_group_->at(0).num_of_queries_
@@ -439,8 +445,7 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
                                    std::shared_ptr<milvus::exec::BaseConfig>>(),
                 entity_ttl_physical_time_us_);
 
-            // Pin the sealed published snapshot exactly once for this request.
-            query_context->set_read_snapshot(segment->CaptureReadSnapshot());
+            query_context->set_read_snapshot(snapshot);
 
             if (enable_expr_cache_) {
                 query_context->set_enable_expr_cache(true);
@@ -449,7 +454,7 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
 
             auto op_context = milvus::OpContext(cancel_token_);
             op_context.runtime_load_priority =
-                milvus::proto::common::LoadPriority::HIGH;
+                milvus::kUrgentRuntimeLoadPriority;
             op_context.trace_span = trace_span_;
             query_context->set_op_context(&op_context);
 
@@ -480,6 +485,7 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
         const auto& placeholder = placeholder_group_->at(0);
         search_result_opt_ = empty_search_result(placeholder.num_of_queries_,
                                                  placeholder.element_level_);
+        search_result_opt_->read_snapshot_ = snapshot;
         return;
     }
 
@@ -501,8 +507,7 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
                            std::shared_ptr<milvus::exec::BaseConfig>>(),
         entity_ttl_physical_time_us_);
 
-    // Pin the sealed published snapshot exactly once for this request.
-    query_context->set_read_snapshot(segment->CaptureReadSnapshot());
+    query_context->set_read_snapshot(snapshot);
 
     query_context->set_search_info(node.search_info_);
     query_context->set_placeholder_group(placeholder_group_);
@@ -513,8 +518,7 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
 
     // Set op context to query context
     auto op_context = milvus::OpContext(cancel_token_);
-    op_context.runtime_load_priority =
-        milvus::proto::common::LoadPriority::HIGH;
+    op_context.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
     op_context.trace_span = trace_span_;
     query_context->set_op_context(&op_context);
 

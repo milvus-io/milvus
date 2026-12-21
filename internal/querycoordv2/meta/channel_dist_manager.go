@@ -302,19 +302,20 @@ func (m *ChannelDistManager) Update(nodeID typeutil.UniqueID, channels ...*DmCha
 		return nil
 	}
 
-	newServiceableChannels := make([]*DmChannel, 0)
+	changedServiceableChannels := make([]*DmChannel, 0)
 	for _, channel := range channels {
 		channel.Node = nodeID
 
 		old, ok := m.channels[nodeID].nameChannel[channel.GetChannelName()]
-		if channel.IsServiceable() && (!ok || !old.IsServiceable()) {
-			newServiceableChannels = append(newServiceableChannels, channel)
+		if (channel.IsServiceable() && (!ok || !old.IsServiceable())) ||
+			(ok && old.IsServiceable() && !channel.IsServiceable()) {
+			changedServiceableChannels = append(changedServiceableChannels, channel)
 		}
 	}
 
 	m.channels[nodeID] = composeNodeChannels(channels...)
 	m.version++
-	return newServiceableChannels
+	return changedServiceableChannels
 }
 
 func (m *ChannelDistManager) Patch(nodeID typeutil.UniqueID, updates []*DmChannel, removedChannels []string) []*DmChannel {
@@ -336,7 +337,7 @@ func (m *ChannelDistManager) Patch(nodeID typeutil.UniqueID, updates []*DmChanne
 	}
 
 	channels := make([]*DmChannel, 0, len(existing.channels)+len(updates))
-	newServiceableChannels := make([]*DmChannel, 0)
+	changedServiceableChannels := make([]*DmChannel, 0)
 	for _, old := range existing.channels {
 		channelName := old.GetChannelName()
 		if _, ok := removedByName[channelName]; ok {
@@ -349,8 +350,8 @@ func (m *ChannelDistManager) Patch(nodeID typeutil.UniqueID, updates []*DmChanne
 		}
 
 		channel.Node = nodeID
-		if channel.IsServiceable() && !old.IsServiceable() {
-			newServiceableChannels = append(newServiceableChannels, channel)
+		if channel.IsServiceable() != old.IsServiceable() {
+			changedServiceableChannels = append(changedServiceableChannels, channel)
 		}
 		channels = append(channels, channel)
 		delete(updatesByName, channelName)
@@ -358,7 +359,7 @@ func (m *ChannelDistManager) Patch(nodeID typeutil.UniqueID, updates []*DmChanne
 	for _, channel := range updatesByName {
 		channel.Node = nodeID
 		if channel.IsServiceable() {
-			newServiceableChannels = append(newServiceableChannels, channel)
+			changedServiceableChannels = append(changedServiceableChannels, channel)
 		}
 		channels = append(channels, channel)
 	}
@@ -368,7 +369,7 @@ func (m *ChannelDistManager) Patch(nodeID typeutil.UniqueID, updates []*DmChanne
 		m.channels[nodeID] = composeNodeChannels(channels...)
 	}
 	m.version++
-	return newServiceableChannels
+	return changedServiceableChannels
 }
 
 // GetShardLeader return the only one delegator leader which has the highest version in given replica

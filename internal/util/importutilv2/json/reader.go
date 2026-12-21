@@ -151,7 +151,7 @@ func (j *reader) Init() error {
 }
 
 func (j *reader) Read() (*storage.InsertData, error) {
-	insertData, err := storage.NewInsertDataBuilder(j.schema).WithFunctionOutputFields().Build()
+	insertData, err := storage.NewInsertDataBuilder(j.schema).WithFunctionOutputFields().WithMemoryTracking().Build()
 	if err != nil {
 		return nil, err
 	}
@@ -264,7 +264,7 @@ func (j *reader) readJSONLines(insertData *storage.InsertData) error {
 		cnt++
 		if cnt >= j.count {
 			cnt = 0
-			if insertData.GetMemorySize() >= j.bufferSize {
+			if common.ReadBatchFull(j.schema, insertData, j.bufferSize) {
 				break
 			}
 		}

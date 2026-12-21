@@ -3132,6 +3132,60 @@ func (suite *ServiceSuite) TestUpdateSchema() {
 	})
 }
 
+func TestRunAnalyzerEmbeddedNUL(t *testing.T) {
+	node := &QueryNode{}
+	const input = "\x00é\x00\x00z\x00"
+	for _, tc := range []struct {
+		params       string
+		tokens       []string
+		starts, ends []int64
+	}{
+		{`{"tokenizer":"standard"}`, []string{"é", "z"}, []int64{1, 5}, []int64{3, 6}},
+		{`{"tokenizer":"whitespace"}`, []string{input}, []int64{0}, []int64{7}},
+	} {
+		for _, detail := range []bool{false, true} {
+			results, err := node.runAnalyzer(&querypb.RunAnalyzerRequest{
+				AnalyzerParams: tc.params, Placeholder: [][]byte{[]byte(input)}, WithDetail: detail, WithHash: true,
+			})
+			require.NoError(t, err)
+			tokens := results[0].GetTokens()
+			require.Len(t, tokens, len(tc.tokens))
+			for i, want := range tc.tokens {
+				require.Equal(t, want, tokens[i].GetToken())
+				require.Equal(t, typeutil.HashString2LessUint32(want), tokens[i].GetHash())
+				if detail {
+					require.Equal(t, tc.starts[i], tokens[i].GetStartOffset())
+					require.Equal(t, tc.ends[i], tokens[i].GetEndOffset())
+					require.Equal(t, int64(i), tokens[i].GetPosition())
+				}
+			}
+		}
+	}
+	_, err := node.runAnalyzer(&querypb.RunAnalyzerRequest{AnalyzerParams: "{}", Placeholder: [][]byte{{'a', 0, 0xff}}})
+	require.ErrorContains(t, err, "invalid utf-8")
+}
+
+func TestComputePhraseMatchSlopEmbeddedNUL(t *testing.T) {
+	node := &QueryNode{}
+	for _, tc := range []struct {
+		query, data string
+		match       bool
+		slop        int64
+	}{
+		{"alpha\x00beta", "alpha middle beta", true, 1},
+		{"beta", "alpha\x00beta", true, 0},
+		{"alpha\x00beta", "alpha", false, -1},
+	} {
+		resp, err := node.computePhraseMatchSlopByParams(&querypb.ComputePhraseMatchSlopRequest{
+			AnalyzerParams: "{}", QueryText: tc.query, DataTexts: []string{tc.data},
+		})
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(resp.GetStatus()))
+		require.Equal(t, []bool{tc.match}, resp.GetIsMatch())
+		require.Equal(t, []int64{tc.slop}, resp.GetSlops())
+	}
+}
+
 func (suite *ServiceSuite) TestRunAnalyzer() {
 	ctx := context.Background()
 	suite.Run("delegator not exist", func() {

@@ -2154,3 +2154,66 @@ func TestUpdateStatusOperator_DroppedIsTerminal(t *testing.T) {
 		})
 	}
 }
+
+func TestGetDiskQuotaUsage(t *testing.T) {
+	ctx := t.Context()
+	m, err := NewMemoryMeta(t)
+	require.NoError(t, err)
+
+	for i := int64(1); i <= 10; i++ {
+		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+			ID:           i,
+			CollectionID: i,
+			PartitionID:  1,
+			State:        commonpb.SegmentState_Flushed,
+			Stats:        &datapb.Statistics{InsertBinlogSize: 100 * i},
+		})))
+	}
+	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+		ID:           99,
+		CollectionID: 3,
+		PartitionID:  1,
+		State:        commonpb.SegmentState_Flushed,
+		IsImporting:  true,
+		Stats:        &datapb.Statistics{InsertBinlogSize: 99999},
+	})))
+	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+		ID:           98,
+		CollectionID: 3,
+		PartitionID:  1,
+		State:        commonpb.SegmentState_Dropped,
+		Stats:        &datapb.Statistics{InsertBinlogSize: 88888},
+	})))
+
+	quotaInfo := m.GetQuotaInfo()
+	usage := m.GetDiskQuotaUsage(3)
+	require.Equal(t, quotaInfo.TotalBinlogSize, usage.TotalBytes)
+	require.Equal(t, quotaInfo.CollectionBinlogSize[3], usage.CollectionBytes)
+	require.EqualValues(t, 5500, usage.TotalBytes)
+	require.EqualValues(t, 300, usage.CollectionBytes)
+	require.EqualValues(t, 300, m.GetCollectionDiskQuotaUsage(3))
+	require.Zero(t, m.GetDiskQuotaUsage(999).CollectionBytes)
+	require.Zero(t, m.GetCollectionDiskQuotaUsage(999))
+
+	minAllocs := testing.AllocsPerRun(50, func() {
+		if m.GetDiskQuotaUsage(3) != usage {
+			t.Fatal("unexpected disk quota usage")
+		}
+		if m.GetCollectionDiskQuotaUsage(3) != 300 {
+			t.Fatal("unexpected collection disk quota usage")
+		}
+	})
+	for i := 0; i < 10 && minAllocs > 0; i++ {
+		if allocs := testing.AllocsPerRun(50, func() {
+			if m.GetDiskQuotaUsage(3) != usage {
+				t.Fatal("unexpected disk quota usage")
+			}
+			if m.GetCollectionDiskQuotaUsage(3) != 300 {
+				t.Fatal("unexpected collection disk quota usage")
+			}
+		}); allocs < minAllocs {
+			minAllocs = allocs
+		}
+	}
+	require.Zero(t, minAllocs)
+}

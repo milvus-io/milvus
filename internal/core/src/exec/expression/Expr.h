@@ -325,6 +325,15 @@ class Expr : public std::enable_shared_from_this<Expr> {
         return signature_;
     }
 
+    // Track boolean polarity before execution. AND/OR preserve polarity;
+    // NOT reverses it. Legacy EXISTS may omit matches only in positive contexts.
+    virtual void
+    SetFilterNegated(bool negated) {
+        for (auto& input : inputs_) {
+            input->SetFilterNegated(negated);
+        }
+    }
+
     // check if this expression can be executed all at once without batch iteration.
     virtual bool
     CanExecuteAllAtOnce() const {
@@ -1982,11 +1991,102 @@ class SegmentExpr : public Expr {
         return static_cast<bool>(skip_func) && !is_element_nullable_;
     }
 
+    const TargetBitmap&
+    GetCachedElementIndexValidBitmap() {
+        if (cached_index_valid_res_) {
+            return *cached_index_valid_res_;
+        }
+        AssertInfo(num_index_chunk_ == 1 && !pinned_index_.empty(),
+                   "scalar index should have exactly 1 chunk, got {}",
+                   num_index_chunk_);
+        auto get_typed = [this]<typename ElemT>() -> const TargetBitmap& {
+            using Index = index::ScalarIndex<ElemT>;
+            const auto* reader =
+                dynamic_cast<const Index*>(pinned_index_[0].get());
+            AssertInfo(reader != nullptr, "element index type mismatch");
+            return GetCachedIndexValidBitmap(const_cast<Index*>(reader));
+        };
+        auto schema = segment_->get_schema_snapshot();
+        const auto element_type = (*schema)[field_id_].get_element_type();
+        switch (element_type) {
+            case DataType::BOOL:
+                return get_typed.template operator()<bool>();
+            case DataType::INT8:
+                return get_typed.template operator()<int8_t>();
+            case DataType::INT16:
+                return get_typed.template operator()<int16_t>();
+            case DataType::INT32:
+                return get_typed.template operator()<int32_t>();
+            case DataType::INT64:
+            case DataType::TIMESTAMPTZ:
+                return get_typed.template operator()<int64_t>();
+            case DataType::FLOAT:
+                return get_typed.template operator()<float>();
+            case DataType::DOUBLE:
+                return get_typed.template operator()<double>();
+            case DataType::STRING:
+            case DataType::VARCHAR:
+            case DataType::TEXT:
+                return get_typed.template operator()<std::string>();
+            default:
+                ThrowInfo(UnexpectedError,
+                          "unsupported element type: {}",
+                          element_type);
+        }
+    }
+
+    template <typename T>
+    TargetBitmap
+    ProcessElementRangeValidity(OffsetVector* input, int64_t elem_count) {
+        return ProcessElementValidity(input, elem_count);
+    }
+
     // Element validity (1 = the element is not null) of the next element
     // batch, or of the element ids in input. Without input it consumes the
     // batch like an evaluation. Fields without null elements are not read.
     TargetBitmap
     ProcessElementValidity(OffsetVector* input, int64_t elem_count) {
+        if (is_element_nullable_ && UseIndexCursor()) {
+            const auto& bitmap = GetCachedElementIndexValidBitmap();
+            if (input != nullptr) {
+                AssertInfo(
+                    static_cast<int64_t>(input->size()) == elem_count,
+                    "element offset input size {} does not match expected {}",
+                    input->size(),
+                    elem_count);
+                TargetBitmap valid(elem_count, true);
+                if (!cached_index_all_valid_) {
+                    for (int64_t i = 0; i < elem_count; ++i) {
+                        const auto elem_id = (*input)[i];
+                        AssertInfo(elem_id >= 0 && static_cast<size_t>(
+                                                       elem_id) < bitmap.size(),
+                                   "element offset {} is outside index "
+                                   "validity size {}",
+                                   elem_id,
+                                   bitmap.size());
+                        valid[i] = bitmap[elem_id];
+                    }
+                }
+                return valid;
+            }
+            // Index validity is in element coordinates, but the cursor counts rows.
+            const auto offsets = GetStructElementOffsets(field_id_);
+            AssertInfo(offsets != nullptr,
+                       "StructElementOffsets not found for field {}",
+                       field_id_.get());
+            const auto start =
+                offsets->ElementIDRangeOfRow(current_index_chunk_pos_).first;
+            AssertInfo(
+                start + elem_count <= static_cast<int64_t>(bitmap.size()),
+                "index validity covers {} elements, batch needs [{}, {})",
+                bitmap.size(),
+                start,
+                start + elem_count);
+            TargetBitmap valid;
+            valid.append(bitmap, start, elem_count);
+            MoveCursorForIndex();
+            return valid;
+        }
         TargetBitmap valid(elem_count, true);
         if (!is_element_nullable_) {
             if (input == nullptr) {
@@ -3302,6 +3402,8 @@ class SegmentExpr : public Expr {
             (pinned_index_[0].get() == nullptr ||
              !pinned_index_[0].get()->IsNestedIndex())) {
             exec_path_ = ExprExecPath::RawData;
+            pinned_index_.clear();
+            num_index_chunk_ = 0;
             return;
         }
         exec_path_ = ExprExecPath::ScalarIndex;

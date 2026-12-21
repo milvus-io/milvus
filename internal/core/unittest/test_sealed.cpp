@@ -4290,6 +4290,101 @@ TEST(SealedSegmentReopen, SchemaAwareReopenDiscardsOlderSchema) {
     EXPECT_TRUE(sealed->HasFieldData(new_field));
 }
 
+TEST(SealedSegmentReopen, EntrySnapshotPinsReadinessAndOutput) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto value = schema->AddDebugField("value", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    schema->set_schema_version(100);
+    auto dataset = DataGen(schema, 4);
+    auto segment = CreateSealedWithFieldDataLoaded(schema, dataset);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+
+    Plan plan(schema);
+    plan.plan_node_ = std::make_unique<VectorPlanNode>();
+    plan.extra_info_opt_.emplace(schema->get_field_id_bitset_size());
+    plan.extra_info_opt_->add_involved_field(value);
+    auto search = [&](const SegmentReadSnapshotPtr& snapshot) {
+        return sealed->SearchWithSnapshot(snapshot,
+                                          &plan,
+                                          nullptr,
+                                          MAX_TIMESTAMP,
+                                          {},
+                                          0,
+                                          0,
+                                          0,
+                                          /*filter_only=*/true);
+    };
+
+    RetrievePlan projection(schema);
+    projection.field_ids_ = {value};
+    const int64_t offsets[] = {2, 1};
+    auto retrieve = [&](const SegmentReadSnapshotPtr& snapshot) {
+        return sealed->RetrieveWithSnapshot(
+            snapshot, nullptr, &projection, offsets, 2, {});
+    };
+
+    // Replay an admitted request without a lease so publication can proceed.
+    auto pinned = sealed->CaptureReadSnapshot();
+    ASSERT_TRUE(sealed->FieldAccessible(value, pinned));
+    auto expected = retrieve(pinned);
+    ASSERT_EQ(expected->fields_data_size(), 1);
+    sealed->DropFieldData(value);
+
+    auto current = sealed->CaptureReadSnapshot();
+    EXPECT_FALSE(sealed->FieldAccessible(value, current));
+    EXPECT_THROW(search(current), SegcoreError);
+    EXPECT_TRUE(sealed->FieldAccessible(value, pinned));
+    auto result = search(pinned);
+    EXPECT_EQ(result->read_snapshot_, pinned);
+    EXPECT_EQ(result->valid_count_, 4);
+    EXPECT_EQ(retrieve(pinned)->fields_data(0).SerializeAsString(),
+              expected->fields_data(0).SerializeAsString());
+}
+
+TEST(SealedSegmentReopen, PinnedOutputSurvivesFieldRemoval) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto value = schema->AddDebugField("value", DataType::INT64, true);
+    auto json = schema->AddDebugField("json", DataType::JSON);
+    schema->set_primary_field_id(pk);
+    schema->set_schema_version(100);
+    auto dataset = DataGen(schema, 4);
+    auto segment = CreateSealedWithFieldDataLoaded(schema, dataset);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+
+    auto pinned = sealed->ToPublishedState(sealed->CaptureReadSnapshot());
+    const int64_t offsets[] = {2, 1, 0};
+    const std::vector<std::string> keys = {"int"};
+    auto read_value = [&](int64_t count) {
+        return sealed->bulk_subscript_from_state(
+            pinned, nullptr, value, offsets, count);
+    };
+    auto read_json = [&](int64_t count) {
+        return sealed->bulk_subscript_from_state(
+            pinned, nullptr, json, offsets, count, keys);
+    };
+    auto expected_value = read_value(3);
+    auto expected_json = read_json(3);
+
+    auto next_schema = std::make_shared<Schema>();
+    auto next_pk = next_schema->AddDebugField("pk", DataType::INT64);
+    next_schema->set_primary_field_id(next_pk);
+    next_schema->set_schema_version(200);
+    sealed->Reopen(next_schema);
+    ASSERT_FALSE(sealed->TestGetSchemaSnapshot()->has_field(value));
+    ASSERT_FALSE(sealed->TestGetSchemaSnapshot()->has_field(json));
+
+    EXPECT_EQ(read_value(3)->SerializeAsString(),
+              expected_value->SerializeAsString());
+    EXPECT_EQ(read_json(3)->SerializeAsString(),
+              expected_json->SerializeAsString());
+    EXPECT_EQ(read_value(0)->type(), proto::schema::DataType::Int64);
+    EXPECT_EQ(read_json(0)->type(), proto::schema::DataType::JSON);
+}
+
 TEST(SealedSegmentReopen, DropFieldReopenPublishesSchemaAndLoadInfoTogether) {
     auto old_schema = std::make_shared<Schema>();
     auto pk_id = old_schema->AddDebugField("pk", DataType::INT64);

@@ -62,7 +62,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -2108,21 +2107,18 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 		// branch run instead of logging "waiting for channels" every 2s tick; the
 		// channels have by definition all just signaled. bulkimport.UpdateJobState(Failed)
 		// below sets the real cleanup ts (now + retention).
-		job := &bulkimport.Job{
-			ImportJob: &datapb.ImportJob{
-				JobID:          body.GetJobID(),
-				CollectionID:   body.GetCollectionID(),
-				CollectionName: body.GetCollectionName(),
-				Vchannels:      vchannels,
-				ReadyVchannels: vchannels,
-				TimeoutTs:      math.MaxUint64,
-				State:          internalpb.ImportJobState_Pending,
-				CreateTime:     time.Now().Format(time.RFC3339),
-				AutoCommit:     importutilv2.IsAutoCommit(options),
-				Version:        internalpb.ImportVersion_ImportVersionV2,
-			},
-			Tr: timerecord.NewTimeRecorder("import job"),
-		}
+		job := bulkimport.NewJob(&datapb.ImportJob{
+			JobID:          body.GetJobID(),
+			CollectionID:   body.GetCollectionID(),
+			CollectionName: body.GetCollectionName(),
+			Vchannels:      vchannels,
+			ReadyVchannels: vchannels,
+			TimeoutTs:      math.MaxUint64,
+			State:          internalpb.ImportJobState_Pending,
+			CreateTime:     time.Now().Format(time.RFC3339),
+			AutoCommit:     importutilv2.IsAutoCommit(options),
+			Version:        internalpb.ImportVersion_ImportVersionV2,
+		})
 		bulkimport.UpdateJobState(internalpb.ImportJobState_Failed)(job)
 		bulkimport.UpdateJobReason(merr.WrapErrServiceInternalMsg("unsupported import task version %d", msgVersion).Error())(job)
 		if err := s.importMeta.AddJob(ctx, job); err != nil {
@@ -2207,27 +2203,24 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 		jobID = idStart
 	}
 	createTime := time.Now()
-	job := &bulkimport.Job{
-		ImportJob: &datapb.ImportJob{
-			JobID:          jobID,
-			CollectionID:   body.GetCollectionID(),
-			CollectionName: body.GetCollectionName(),
-			PartitionIDs:   body.GetPartitionIDs(),
-			Vchannels:      importCollectionInfo.VChannelNames,
-			Schema:         body.GetSchema(),
-			TimeoutTs:      timeoutTs,
-			CleanupTs:      math.MaxUint64,
-			State:          internalpb.ImportJobState_Pending,
-			Files:          files,
-			Options:        options,
-			CreateTime:     createTime.Format("2006-01-02T15:04:05Z07:00"),
-			ReadyVchannels: vchannels,
-			DataTs:         result.GetMaxTimeTick(), // TODO: use per-vchannel TimeTick in future, must be supported for CDC.
-			AutoCommit:     importutilv2.IsAutoCommit(options),
-			Version:        jobVersion,
-		},
-		Tr: timerecord.NewTimeRecorder("import job"),
-	}
+	job := bulkimport.NewJob(&datapb.ImportJob{
+		JobID:          jobID,
+		CollectionID:   body.GetCollectionID(),
+		CollectionName: body.GetCollectionName(),
+		PartitionIDs:   body.GetPartitionIDs(),
+		Vchannels:      importCollectionInfo.VChannelNames,
+		Schema:         body.GetSchema(),
+		TimeoutTs:      timeoutTs,
+		CleanupTs:      math.MaxUint64,
+		State:          internalpb.ImportJobState_Pending,
+		Files:          files,
+		Options:        options,
+		CreateTime:     createTime.Format("2006-01-02T15:04:05Z07:00"),
+		ReadyVchannels: vchannels,
+		DataTs:         result.GetMaxTimeTick(), // TODO: use per-vchannel TimeTick in future, must be supported for CDC.
+		AutoCommit:     importutilv2.IsAutoCommit(options),
+		Version:        jobVersion,
+	})
 	if l0ImportDisabled {
 		mlog.Warn(ctx, "l0 import is disabled, creating the job in Failed state",
 			mlog.Int64("jobID", jobID), mlog.Int64("collectionID", body.GetCollectionID()))
@@ -2452,6 +2445,12 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 		}
 	}()
 
+	if s.meta != nil && s.meta.IsCollectionRestoring(req.GetCollectionId()) {
+		recordDuration = false
+		mlog.Warn(ctx, "CreateSnapshot rejected: collection has an active restore job", mlog.FieldCollectionID(req.GetCollectionId()))
+		return merr.Status(merr.WrapErrServiceNotReadyMsg("collection %d has an active restore job, snapshot cannot be created until restore completes", req.GetCollectionId())), nil
+	}
+
 	broadcaster, err := broadcast.StartBroadcastWithResourceKeys(ctx,
 		message.NewSharedDBNameResourceKey(dbName),
 		message.NewExclusiveCollectionNameResourceKey(dbName, collectionName),
@@ -2477,6 +2476,12 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 		recordDuration = false
 		mlog.Warn(context.TODO(), "CreateSnapshot: collection not found after lock")
 		return merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionId())), nil
+	}
+
+	if s.meta != nil && s.meta.IsCollectionRestoring(req.GetCollectionId()) {
+		recordDuration = false
+		mlog.Warn(ctx, "CreateSnapshot rejected after lock: collection has an active restore job", mlog.FieldCollectionID(req.GetCollectionId()))
+		return merr.Status(merr.WrapErrServiceNotReadyMsg("collection %d has an active restore job, snapshot cannot be created until restore completes", req.GetCollectionId())), nil
 	}
 
 	// Double-check after acquiring lock — another goroutine may have created it.

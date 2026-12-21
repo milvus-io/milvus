@@ -25,8 +25,55 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 )
+
+func TestReadBatchFullWithGeneratedVector(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, DataType: schemapb.DataType_Int64},
+		{
+			FieldID: 101, DataType: schemapb.DataType_FloatVector, IsFunctionOutput: true,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "1536"}},
+		},
+	}}
+	const budget = 32 << 10
+	count, err := EstimateReadCountPerBatch(budget, schema)
+	assert.NoError(t, err)
+	assert.EqualValues(t, 5, count)
+	data := &storage.InsertData{Data: map[int64]storage.FieldData{
+		100: &storage.Int64FieldData{Data: []int64{1, 2}},
+		101: &storage.FloatVectorFieldData{Dim: 1536},
+	}}
+	assert.False(t, ReadBatchFull(schema, data, budget))
+	assert.True(t, ReadBatchFull(schema, data, 10<<10))
+	delete(data.Data, 101)
+	assert.False(t, ReadBatchFull(schema, data, budget))
+	assert.True(t, ReadBatchFull(schema, data, 10<<10))
+	data.Data[101] = &storage.FloatVectorFieldData{Dim: 1536, Data: make([]float32, 2*1536)}
+	assert.False(t, ReadBatchFull(schema, data, budget))
+}
+
+func TestReadBatchCountsOnlyCurrentRows(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{
+			FieldID: 100, DataType: schemapb.DataType_VarChar,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "51200"}},
+		},
+		{
+			FieldID: 101, DataType: schemapb.DataType_FloatVector, IsFunctionOutput: true,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "1536"}},
+		},
+	}}
+	data := &storage.InsertData{Data: map[int64]storage.FieldData{
+		100: &storage.StringFieldData{Data: []string{strings.Repeat("x", 36<<10)}},
+	}}
+	count, err := EstimateReadCountPerBatch(64<<10, schema)
+	assert.NoError(t, err)
+	assert.EqualValues(t, 1, count)
+	assert.False(t, ReadBatchFull(schema, data, 64<<10))
+	assert.False(t, ReadBatchFull(schema, data, 128<<10))
+}
 
 func TestUtil_EstimateReadCountPerBatch(t *testing.T) {
 	schema := &schemapb.CollectionSchema{

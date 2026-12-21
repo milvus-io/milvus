@@ -101,6 +101,12 @@ struct TableStatsInfo {
     std::map<JsonKey, JsonKeyLayoutType> column_map;
 };
 
+arrow::Status
+AppendJsonStatsValueToBuilder(
+    const std::string& value,
+    const std::shared_ptr<arrow::ArrayBuilder>& builder,
+    bool is_null = false);
+
 class ColumnGroupingStrategy {
  public:
     virtual ~ColumnGroupingStrategy() = default;
@@ -197,7 +203,9 @@ class JsonStatsParquetWriter {
     Init(ParquetWriteContext context);
 
     void
-    AppendValue(const std::string& key, const std::string& value);
+    AppendValue(const std::string& key,
+                const std::string& value,
+                bool is_null = false);
 
     void
     AppendRow(const std::map<std::string, std::string>& row_data);
@@ -237,10 +245,6 @@ class JsonStatsParquetWriter {
     }
 
  private:
-    arrow::Status
-    AppendDataToBuilder(const std::string& value,
-                        const std::shared_ptr<arrow::ArrayBuilder>& builder);
-
     // init info
     std::shared_ptr<arrow::Schema> schema_{nullptr};
 

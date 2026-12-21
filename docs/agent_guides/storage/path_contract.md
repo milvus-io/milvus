@@ -32,8 +32,25 @@ Explore is a separate layout: local temporary manifests live under
   TEXT stats results contain complete keys; JSON stats results contain names
   relative to their field's stats directory. Resolve those names once at the
   consuming boundary.
+- Reshard, Import V2, L0 import and L0 compaction share the scratch root
+  `localStorage.path/import_v3_spill/` with Import V3 merge runs. Each task
+  removes its own temporary files. Startup cleanup removes abandoned files
+  there and preserves durable `import_v3/` fragments and manifests.
 - Cleanup uses the same layout as the producer. Preserve remote keys exactly:
   `.`, `..`, and repeated separators are literal object-key components.
+
+## Delegator BM25 local cache
+
+The legacy delegator IDF oracle creates a unique directory per sealed-statistics
+entry under its channel-local BM25 root. Readers use the entry's `localDir`;
+cleanup must delete that exact directory, never reconstruct it from segment ID.
+These directories are downloaded caches, not recovery metadata.
+Reopen downloads missing fields into a separate unique directory under the same
+root, then installs complete field directories under the oracle and entry locks.
+Only after installation succeeds are fields, aggregate statistics and disk
+accounting published. An obsolete entry can be detached under the oracle lock
+and physically removed after unlocking without waiting for a replacement's
+remote download. The sync still waits for that entry's local readers and removal.
 
 ## Index encryption metadata
 

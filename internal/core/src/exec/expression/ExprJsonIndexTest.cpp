@@ -16,7 +16,11 @@
 
 #include "ExprTestBase.h"
 #include "ExprBatchTestUtils.h"
+#include "TermExpr.h"
+#include "index/ScalarIndexSort.h"
 
+#include <array>
+#include <limits>
 #include <numeric>
 
 template <typename T>
@@ -1339,4 +1343,194 @@ TEST(JsonNonIndexExistsTest, TestExistsExprSealedNoIndex) {
 
         EXPECT_TRUE(result == expect_res);
     }
+}
+
+TEST(JsonIndexNaNTest, TermExprWithNaNUsesIndexForMixedAndRawDataForAllNaN) {
+    const std::vector<std::string> json_strs = {
+        R"({"a": 1.0})",    // 0
+        R"({"a": 2.0})",    // 1
+        R"({"a": "str"})",  // 2
+        R"({"a": null})",   // 3
+        R"({})",            // 4
+    };
+    const int64_t N = static_cast<int64_t>(json_strs.size());
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+
+    auto schema = std::make_shared<Schema>();
+    schema->AddDebugField(
+        "fakevec", DataType::VECTOR_FLOAT, 16, knowhere::metric::L2);
+    auto i64_fid = schema->AddDebugField("age64", DataType::INT64);
+    auto f64_fid = schema->AddDebugField("f64", DataType::DOUBLE, true);
+    auto json_fid = schema->AddDebugField("json", DataType::JSON);
+    schema->set_primary_field_id(i64_fid);
+
+    auto seg = CreateSealedSegment(schema);
+    auto json_field =
+        std::make_shared<FieldData<milvus::Json>>(DataType::JSON, false);
+    std::vector<milvus::Json> jsons;
+    jsons.reserve(json_strs.size());
+    for (const auto& json_str : json_strs) {
+        jsons.emplace_back(simdjson::padded_string(json_str));
+    }
+    json_field->add_json_data(jsons);
+
+    auto cast_type = JsonCastType::FromString("DOUBLE");
+    auto file_manager_ctx = storage::FileManagerContext();
+    file_manager_ctx.fieldDataMeta.field_schema.set_data_type(
+        milvus::proto::schema::JSON);
+    file_manager_ctx.fieldDataMeta.field_schema.set_fieldid(json_fid.get());
+    file_manager_ctx.fieldDataMeta.field_id = json_fid.get();
+    auto inv_index = index::IndexFactory::GetInstance().CreateJsonIndex(
+        index::CreateIndexInfo{
+            .index_type = index::INVERTED_INDEX_TYPE,
+            .json_cast_type = cast_type,
+            .json_path = "/a",
+        },
+        file_manager_ctx);
+    auto json_index = std::unique_ptr<index::JsonInvertedIndex<double>>(
+        static_cast<index::JsonInvertedIndex<double>*>(inv_index.release()));
+    json_index->BuildWithFieldData({json_field});
+    json_index->finish();
+    json_index->create_reader(milvus::index::SetBitsetSealed);
+
+    segcore::LoadIndexInfo json_load_index_info;
+    json_load_index_info.field_id = json_fid.get();
+    json_load_index_info.field_type = DataType::JSON;
+    json_load_index_info.index_params = {
+        {JSON_PATH, "/a"}, {JSON_CAST_TYPE, cast_type.ToString()}};
+    json_load_index_info.cache_index =
+        CreateTestCacheIndex("test_json_nan_index", std::move(json_index));
+    seg->LoadIndex(json_load_index_info);
+
+    // Also install an STL_SORT index on nullable DOUBLE (rows: 1.0, 2.0, 3.0,
+    // 4.0, NULL) to verify end-to-end TermExpr with [1.0, NaN] and [NaN, NaN].
+    auto f64_field =
+        std::make_shared<FieldData<double>>(DataType::DOUBLE, true);
+    const std::array<double, 5> f64_vals{1.0, 2.0, 3.0, 4.0, 0.0};
+    const std::array<uint8_t, 1> f64_valid{0x0F};  // row 4 is NULL
+    f64_field->FillFieldData(f64_vals.data(), f64_valid.data(), N, 0);
+
+    storage::FileManagerContext sort_ctx;
+    sort_ctx.fieldDataMeta.field_schema.set_data_type(
+        milvus::proto::schema::Double);
+    sort_ctx.fieldDataMeta.field_schema.set_nullable(true);
+    sort_ctx.fieldDataMeta.field_schema.set_fieldid(f64_fid.get());
+    sort_ctx.fieldDataMeta.field_id = f64_fid.get();
+    auto sort_index =
+        std::make_unique<index::ScalarIndexSort<double>>(sort_ctx);
+    sort_index->BuildWithFieldData({f64_field});
+    segcore::LoadIndexInfo sort_load_index_info;
+    sort_load_index_info.field_id = f64_fid.get();
+    sort_load_index_info.field_type = DataType::DOUBLE;
+    sort_load_index_info.index_params = GenIndexParams(sort_index.get());
+    sort_load_index_info.cache_index =
+        CreateTestCacheIndex("test_sort_nan_index", std::move(sort_index));
+    seg->LoadIndex(sort_load_index_info);
+
+    auto cm = milvus::storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    seg->LoadFieldData(PrepareSingleFieldInsertBinlog(
+        1, 1, 1, json_fid.get(), {json_field}, cm));
+    seg->LoadFieldData(PrepareSingleFieldInsertBinlog(
+        1, 1, 1, f64_fid.get(), {f64_field}, cm));
+
+    auto make_double = [](double v) {
+        proto::plan::GenericValue val;
+        val.set_float_val(v);
+        return val;
+    };
+    auto eval_expr = [&](const expr::TypedExprPtr& expr) {
+        auto plan =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+        return ExecuteQueryExpr(plan, seg.get(), N, MAX_TIMESTAMP);
+    };
+
+    const std::vector<proto::plan::GenericValue> mixed_vals{make_double(1.0),
+                                                            make_double(nan)};
+    const std::vector<proto::plan::GenericValue> all_nan_vals{make_double(nan),
+                                                              make_double(nan)};
+
+    auto jcol = expr::ColumnInfo(json_fid, DataType::JSON, {"a"});
+    auto j_mixed =
+        std::make_shared<expr::TermFilterExpr>(jcol, mixed_vals, false);
+    {
+        exec::PhyTermFilterExpr phy(
+            {}, j_mixed, "j-mixed", nullptr, seg.get(), N, MAX_TIMESTAMP, N, 0);
+        phy.EnsureExecPathDetermined();
+        EXPECT_EQ(phy.GetExecPath(), exec::ExprExecPath::ScalarIndex);
+    }
+    auto j_mixed_res = eval_expr(j_mixed);
+    EXPECT_TRUE(j_mixed_res[0]);
+    EXPECT_FALSE(j_mixed_res[1]);
+    EXPECT_FALSE(j_mixed_res[2]);
+    EXPECT_FALSE(j_mixed_res[3]);
+    EXPECT_FALSE(j_mixed_res[4]);
+
+    auto not_j_mixed = std::make_shared<expr::LogicalUnaryExpr>(
+        expr::LogicalUnaryExpr::OpType::LogicalNot, j_mixed);
+    auto not_j_mixed_res = eval_expr(not_j_mixed);
+    EXPECT_FALSE(not_j_mixed_res[0]);
+    EXPECT_TRUE(not_j_mixed_res[1]);
+    EXPECT_FALSE(not_j_mixed_res[2]);
+    EXPECT_FALSE(not_j_mixed_res[3]);
+    EXPECT_FALSE(not_j_mixed_res[4]);
+
+    auto j_all_nan =
+        std::make_shared<expr::TermFilterExpr>(jcol, all_nan_vals, false);
+    {
+        exec::PhyTermFilterExpr phy({},
+                                    j_all_nan,
+                                    "j-all-nan",
+                                    nullptr,
+                                    seg.get(),
+                                    N,
+                                    MAX_TIMESTAMP,
+                                    N,
+                                    0);
+        phy.EnsureExecPathDetermined();
+        EXPECT_EQ(phy.GetExecPath(), exec::ExprExecPath::RawData);
+    }
+    auto j_all_nan_res = eval_expr(j_all_nan);
+    for (int r = 0; r < N; ++r) {
+        EXPECT_FALSE(j_all_nan_res[r]) << "row " << r;
+    }
+    auto not_j_all_nan = std::make_shared<expr::LogicalUnaryExpr>(
+        expr::LogicalUnaryExpr::OpType::LogicalNot, j_all_nan);
+    auto not_j_all_nan_res = eval_expr(not_j_all_nan);
+    EXPECT_TRUE(not_j_all_nan_res[0]);
+    EXPECT_TRUE(not_j_all_nan_res[1]);
+    EXPECT_FALSE(not_j_all_nan_res[2]);
+    EXPECT_FALSE(not_j_all_nan_res[3]);
+    EXPECT_FALSE(not_j_all_nan_res[4]);
+
+    auto dcol = expr::ColumnInfo(f64_fid, DataType::DOUBLE, {}, true);
+    auto d_mixed =
+        std::make_shared<expr::TermFilterExpr>(dcol, mixed_vals, false);
+    auto d_mixed_res = eval_expr(d_mixed);
+    EXPECT_TRUE(d_mixed_res[0]);
+    for (int r = 1; r < N; ++r) {
+        EXPECT_FALSE(d_mixed_res[r]) << "row " << r;
+    }
+    auto not_d_mixed = std::make_shared<expr::LogicalUnaryExpr>(
+        expr::LogicalUnaryExpr::OpType::LogicalNot, d_mixed);
+    auto not_d_mixed_res = eval_expr(not_d_mixed);
+    EXPECT_FALSE(not_d_mixed_res[0]);
+    EXPECT_TRUE(not_d_mixed_res[1]);
+    EXPECT_TRUE(not_d_mixed_res[2]);
+    EXPECT_TRUE(not_d_mixed_res[3]);
+    EXPECT_FALSE(not_d_mixed_res[4]);  // SQL NULL
+
+    auto d_all_nan =
+        std::make_shared<expr::TermFilterExpr>(dcol, all_nan_vals, false);
+    auto d_all_nan_res = eval_expr(d_all_nan);
+    for (int r = 0; r < N; ++r) {
+        EXPECT_FALSE(d_all_nan_res[r]) << "row " << r;
+    }
+    auto not_d_all_nan = std::make_shared<expr::LogicalUnaryExpr>(
+        expr::LogicalUnaryExpr::OpType::LogicalNot, d_all_nan);
+    auto not_d_all_nan_res = eval_expr(not_d_all_nan);
+    for (int r = 0; r < 4; ++r) {
+        EXPECT_TRUE(not_d_all_nan_res[r]) << "row " << r;
+    }
+    EXPECT_FALSE(not_d_all_nan_res[4]);  // SQL NULL
 }

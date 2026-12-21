@@ -198,7 +198,8 @@ JsonStatsParquetWriter::AppendSharedRow(const uint8_t* data, size_t length) {
 
 void
 JsonStatsParquetWriter::AppendValue(const std::string& key,
-                                    const std::string& value) {
+                                    const std::string& value,
+                                    bool is_null) {
     auto it = builders_map_.find(key);
     if (it == builders_map_.end()) {
         ThrowInfo(
@@ -206,7 +207,7 @@ JsonStatsParquetWriter::AppendValue(const std::string& key,
     }
 
     auto& builder = it->second;
-    auto ast = AppendDataToBuilder(value, builder);
+    auto ast = AppendJsonStatsValueToBuilder(value, builder, is_null);
     AssertInfo(ast.ok(), "failed to append data to builder");
     unflushed_bytes_ += VariableWidthBytes(value, *builder);
 }
@@ -223,7 +224,7 @@ JsonStatsParquetWriter::AppendRow(
         }
 
         auto& builder = it->second;
-        auto status = AppendDataToBuilder(value, builder);
+        auto status = AppendJsonStatsValueToBuilder(value, builder);
         AssertInfo(status.ok(), "failed to append data to builder");
         unflushed_bytes_ += VariableWidthBytes(value, *builder);
     }
@@ -232,12 +233,13 @@ JsonStatsParquetWriter::AppendRow(
 }
 
 arrow::Status
-JsonStatsParquetWriter::AppendDataToBuilder(
+AppendJsonStatsValueToBuilder(
     const std::string& value,
-    const std::shared_ptr<arrow::ArrayBuilder>& builder) {
+    const std::shared_ptr<arrow::ArrayBuilder>& builder,
+    bool is_null) {
     auto type_id = builder->type()->id();
 
-    if (value.empty()) {
+    if (is_null) {
         return builder->AppendNull();
     }
 

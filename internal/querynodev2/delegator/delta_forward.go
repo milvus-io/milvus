@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -246,6 +247,9 @@ func (sd *shardDelegator) forwardStreamingByBF(ctx context.Context, deleteData [
 	eg, ctx := errgroup.WithContext(context.Background())
 	for _, entry := range sealed {
 		entry := entry
+		if len(entry.Segments) == 0 || entry.NodeID <= 0 {
+			continue
+		}
 		eg.Go(func() error {
 			worker, err := sd.workerManager.GetWorker(ctx, entry.NodeID)
 			if err != nil {
@@ -253,6 +257,9 @@ func (sd *shardDelegator) forwardStreamingByBF(ctx context.Context, deleteData [
 					mlog.FieldNodeID(entry.NodeID),
 					mlog.Err(err),
 				)
+				if errors.Is(err, merr.ErrNodeNotFound) {
+					sd.markNodeOffline(entry.NodeID)
+				}
 				// skip if node down
 				// delete will be processed after loaded again
 				return nil
@@ -319,12 +326,18 @@ func (sd *shardDelegator) forwardStreamingDirect(ctx context.Context, deleteData
 
 			for _, entry := range sealed {
 				entry := entry
+				if len(entry.Segments) == 0 || entry.NodeID <= 0 {
+					continue
+				}
 				worker, err := sd.workerManager.GetWorker(ctx, entry.NodeID)
 				if err != nil {
 					mlog.Warn(ctx, "failed to get worker",
 						mlog.FieldNodeID(entry.NodeID),
 						mlog.Err(err),
 					)
+					if errors.Is(err, merr.ErrNodeNotFound) {
+						sd.markNodeOffline(entry.NodeID)
+					}
 					// skip if node down
 					// delete will be processed after loaded again
 					continue
@@ -408,9 +421,13 @@ func (sd *shardDelegator) applyDeleteBatch(ctx context.Context,
 					Timestamps:   delData.Timestamps,
 					Scope:        scope,
 				})
-				if errors.Is(err, merr.ErrNodeNotFound) {
+				if errors.Is(err, merr.ErrNodeNotFound) || grpcclient.IsConnectionClosingErr(err) {
 					log.Warn(ctx, "try to delete data on non-exist node")
 					// cancel other request
+					cancel()
+					return false, err
+				} else if grpcclient.IsServerIDMismatchErr(err) {
+					log.Warn(ctx, "try to delete data on mismatched node, node has been replaced", mlog.Err(err))
 					cancel()
 					return false, err
 				}
@@ -428,6 +445,15 @@ func (sd *shardDelegator) applyDeleteBatch(ctx context.Context,
 				}
 				return false, nil
 			}, retry.Attempts(10))
+			if err != nil {
+				log.Warn(ctx, "failed to apply delete batch to segments",
+					mlog.FieldNodeID(nodeID),
+					mlog.Stringer("scope", scope),
+					mlog.Int64s("segmentIDs", segmentIDs),
+					mlog.Err(err),
+				)
+				offlineSegments.Upsert(segmentIDs...)
+			}
 
 			return struct{}{}, err
 		})

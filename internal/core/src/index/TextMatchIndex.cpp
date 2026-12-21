@@ -13,6 +13,7 @@
 #include "common/FastMem.h"
 #include <boost/uuid/uuid_io.hpp>
 #include <memory>
+#include <arrow/api.h>
 #include <shared_mutex>
 
 #include "index/TextMatchIndex.h"
@@ -21,6 +22,7 @@
 #include "common/FieldData.h"
 #include "index/InvertedIndexUtil.h"
 #include "index/Utils.h"
+#include "storage/StatusToErrorCode.h"
 #include "storage/ThreadPools.h"
 
 namespace milvus::index {
@@ -341,6 +343,45 @@ TextMatchIndex::Build(const Config& config) {
                   schema_.fieldid());
     }
     BuildWithFieldData(field_datas);
+}
+
+void
+TextMatchIndex::BuildFromArrow(arrow::RecordBatchReader& reader, int64_t rows) {
+    AssertInfo(
+        rows >= 0 && schema_.data_type() != proto::schema::DataType::Array,
+        "expected a scalar text field and a non-negative row count");
+    int64_t offset = 0;
+    while (true) {
+        std::shared_ptr<arrow::RecordBatch> batch;
+        auto status = reader.ReadNext(&batch);
+        if (!status.ok()) {
+            ThrowInfo(storage::ArrowStatusToErrorCode(status),
+                      "Cannot read sorted text: {}",
+                      status.ToString());
+        }
+        if (!batch) {
+            break;
+        }
+        AssertInfo(batch->num_columns() == 1 &&
+                       batch->column(0)->type_id() == arrow::Type::STRING &&
+                       batch->num_rows() <= rows - offset,
+                   "invalid sorted text batch at row {}",
+                   offset);
+        const auto& strings =
+            static_cast<const arrow::StringArray&>(*batch->column(0));
+        AssertInfo(schema_.nullable() || strings.null_count() == 0,
+                   "unexpected null in non-nullable text field");
+        for (int64_t i = 0; i < strings.length(); ++i, ++offset) {
+            if (strings.IsNull(i)) {
+                AddNullSealed(offset);
+            } else {
+                // Tantivy consumes the view before the stream advances.
+                const auto view = strings.GetView(i);
+                wrapper_->add_data(&view, 1, offset);
+            }
+        }
+    }
+    AssertInfo(offset == rows, "expected {} text rows, got {}", rows, offset);
 }
 
 void

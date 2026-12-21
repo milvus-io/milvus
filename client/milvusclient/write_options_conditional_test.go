@@ -175,6 +175,34 @@ func TestRowBasedWithWriteCondition(t *testing.T) {
 	})
 }
 
+func TestConditionalRowUpsertOmitsRequiredVector(t *testing.T) {
+	coll := buildConditionalUpsertTestCollection()
+	coll.Schema.WithField(entity.NewField().WithName("embedding").WithDataType(entity.FieldTypeFloatVector).WithDim(2))
+	coll.Schema.WithField(entity.NewField().WithName("note").WithDataType(entity.FieldTypeVarChar).WithMaxLength(32).WithNullable(true))
+
+	// Conditional upsert promotes PartialUpdate, so mixed nullable presence is rejected
+	// instead of silently overwriting existing rows with null.
+	mixedOpt := NewRowBasedInsertOption(coll.Name,
+		map[string]any{"id": int64(1), "version": int64(10), "note": "a"},
+		map[string]any{"id": int64(2), "version": int64(11)},
+	).WithWriteCondition(&WriteCondition{Field: "version", Op: WriteConditionOpGT})
+	_, err := mixedOpt.UpsertRequest(coll)
+	require.ErrorContains(t, err, "note")
+
+	// Omitting the required vector across all rows succeeds for conditional upsert
+	// with PartialUpdate enabled and omits the vector column from the request.
+	opt := NewRowBasedInsertOption(coll.Name, map[string]any{
+		"id": int64(1), "version": int64(10), "tags": []int64{3},
+	})
+	req, err := opt.WithWriteCondition(&WriteCondition{Field: "version", Op: WriteConditionOpGT}).UpsertRequest(coll)
+	require.NoError(t, err)
+	require.True(t, req.GetPartialUpdate())
+	require.Equal(t, "version", req.GetWriteCondition().GetField())
+	for _, field := range req.GetFieldsData() {
+		require.NotEqual(t, "embedding", field.GetFieldName())
+	}
+}
+
 func TestConditionalWriteClient(t *testing.T) {
 	type service struct{ milvuspb.MilvusServiceClient }
 	coll := buildConditionalUpsertTestCollection()
