@@ -574,8 +574,8 @@ func (*testFilterPolicyHook) DecideSegmentInFilter(extension.SegmentInFilterInpu
 func TestTwoStageSearchBypassesFilterStageWhenAutoInFilterHits(t *testing.T) {
 	enableTwoStageSearch(t)
 	cfg := &paramtable.Get().AutoIndexConfig
-	oldEnable := paramtable.Get().GetWithDefault(cfg.Enable.Key, "")
-	oldAutoFilter := paramtable.Get().GetWithDefault(cfg.AutoFilterStrategyEnable.Key, "")
+	oldEnable := cfg.Enable.GetValue()
+	oldAutoFilter := cfg.AutoFilterStrategyEnable.GetValue()
 	require.NoError(t, paramtable.Get().Save(cfg.Enable.Key, "true"))
 	require.NoError(t, paramtable.Get().Save(cfg.AutoFilterStrategyEnable.Key, "true"))
 	t.Cleanup(func() {

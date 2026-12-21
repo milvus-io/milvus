@@ -849,7 +849,6 @@ func TestMirroredPlannedQuery(t *testing.T) {
 }
 
 func TestQueryPlanFilteredSearchPopulatesOptimizeInfoWhenAutoFilterEnabled(t *testing.T) {
-	patchQueryReadRuntime(t)
 	paramtable.Init()
 	autoIndexKey := paramtable.Get().AutoIndexConfig.Enable.Key
 	autoFilterKey := paramtable.Get().AutoIndexConfig.AutoFilterStrategyEnable.Key
@@ -860,6 +859,10 @@ func TestQueryPlanFilteredSearchPopulatesOptimizeInfoWhenAutoFilterEnabled(t *te
 		paramtable.Get().Reset(autoFilterKey)
 	})
 
+	runtime := &queryresource.ReadRuntime{QueryRuntime: queryresource.NewQueryRuntime()}
+	defer mockey.Mock((*vchannel.PChannelRecoveryManager).GetQueryReadRuntime).Return(runtime, true).Build().UnPatch()
+	defer mockey.Mock((*queryresource.ReadRuntime).GlobalOptimizer).Return(optimizer.NewNoopGlobalOptimizer()).Build().UnPatch()
+	defer mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisible).Return(nil).Build().UnPatch()
 	hints := mockey.Mock((*queryresource.ReadRuntime).SearchOptimizationInfo).To(func(_ *queryresource.ReadRuntime, fieldID int64, count uint32, rowCounts []int64) (*viewpb.SearchOptimizationInfo, error) {
 		return &viewpb.SearchOptimizationInfo{
 			SealedSegmentCount:     count,
