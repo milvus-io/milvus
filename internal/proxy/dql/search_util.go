@@ -679,6 +679,13 @@ func parseSearchIteratorV2Info(searchParamsPair []*commonpb.KeyValuePair, groupB
 	return planIteratorV2Info, nil
 }
 
+// Search accepts only these two legacy spellings. Query and search_iter_v2
+// use strconv.ParseBool independently.
+func isSearchIterator(params []*commonpb.KeyValuePair) bool {
+	value, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(IteratorField, params)
+	return value == "True" || value == "true"
+}
+
 // parseSearchInfo returns QueryInfo and offset
 func parseSearchInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb.CollectionSchema, rankParams *rankParams, largeTopKEnabled bool) (*SearchInfo, error) {
 	var topK int64
@@ -704,8 +711,7 @@ func parseSearchInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb
 
 	requestedLimit := topK
 
-	isIteratorStr, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(IteratorField, searchParamsPair)
-	isIterator := (isIteratorStr == "True") || (isIteratorStr == "true")
+	isIterator := isSearchIterator(searchParamsPair)
 
 	collectionIDStr, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(CollectionID, searchParamsPair)
 	collectionId, _ := strconv.ParseInt(collectionIDStr, 0, 64)
