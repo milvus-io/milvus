@@ -41,6 +41,40 @@
 
 using namespace milvus::segcore;
 
+TEST(ChannelProducer, ClosesOnceBeforeOrAfterEnqueueFailure) {
+    using Pool = milvus::ThreadPool;
+    using Phase = Pool::SubmitPhase;
+    struct Probe {
+        std::atomic<int> closes{0};
+        void
+        close() {
+            ++closes;
+        }
+    };
+    auto& pool =
+        milvus::ThreadPools::GetThreadPool(milvus::ThreadPoolPriority::MIDDLE);
+    for (auto failure : {Phase::kBeforeEnqueue, Phase::kAfterEnqueue}) {
+        auto channel = std::make_shared<Probe>();
+        const Pool::SubmitHook hook = [failure](Phase phase) {
+            if (phase == failure) {
+                throw std::bad_alloc();
+            }
+        };
+        Pool::SetSubmitHookForTest(&hook);
+        auto reset =
+            folly::makeGuard([] { Pool::SetSubmitHookForTest(nullptr); });
+        auto future = SubmitChannelProducer(
+            pool, channel, [channel] { channel->close(); });
+        if (failure == Phase::kBeforeEnqueue) {
+            EXPECT_EQ(channel->closes.load(), 1);
+            EXPECT_THROW(future.get(), std::future_error);
+        } else {
+            EXPECT_NO_THROW(future.get());
+        }
+        EXPECT_EQ(channel->closes.load(), 1);
+    }
+}
+
 TEST(ParallelDegreeSplitStrategy, Basic) {
     std::vector<int64_t> input = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
     auto strategy = std::make_unique<ParallelDegreeSplitStrategy>(3);
@@ -195,6 +229,23 @@ RunAndCountBatches(std::vector<CellSpec> cell_specs, int64_t memory_limit) {
 }
 
 }  // namespace
+
+TEST(LoadCellBatchAsync, CollectsCellsInRequestOrder) {
+    std::promise<LoadedCellBatch> promise;
+    std::vector<CellLoadFuture> futures;
+    futures.emplace_back(promise.get_future());
+    LoadedCellBatch batch;
+    batch.push_back({7, std::make_unique<milvus::GroupChunk>()});
+    batch.push_back({3, std::make_unique<milvus::GroupChunk>()});
+    auto* first = batch[1].chunk.get();
+    promise.set_value(std::move(batch));
+    auto cells =
+        CollectCellBatches(nullptr, 42, "test", "read", {3, 7}, futures);
+    ASSERT_EQ(cells.size(), 2);
+    EXPECT_EQ(cells[0].first, 3);
+    EXPECT_EQ(cells[0].second.get(), first);
+    EXPECT_EQ(cells[1].first, 7);
+}
 
 TEST(LoadCellBatchAsync, MemoryBasedSplit) {
     // 10 cells x 64MB each, limit=128MB -> 5 batches (2 cells each)

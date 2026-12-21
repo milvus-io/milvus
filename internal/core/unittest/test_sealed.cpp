@@ -12,6 +12,8 @@
 #include <fmt/core.h>
 #include <folly/CancellationToken.h>
 #include <folly/FBVector.h>
+#include <folly/ScopeGuard.h>
+#include <folly/system/ThreadName.h>
 #include <nlohmann/json.hpp>
 #include <stdlib.h>
 #include <time.h>
@@ -19,6 +21,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -27,11 +30,13 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -276,6 +281,39 @@ class WarmupTestReader : public milvus_storage::api::Reader {
     std::shared_ptr<milvus_storage::api::ColumnGroups> column_groups_;
     std::shared_ptr<std::atomic<int>> chunk_reader_calls_;
     std::shared_ptr<std::atomic<int>> estimate_calls_;
+};
+
+// Hold each group's first open until a different group starts on MIDDLE.
+class ConcurrentGroupReader : public WarmupTestReader {
+ public:
+    using WarmupTestReader::WarmupTestReader;
+
+    arrow::Result<std::unique_ptr<milvus_storage::api::ChunkReader>>
+    get_chunk_reader(int64_t index,
+                     const std::shared_ptr<std::vector<std::string>>& columns)
+        const override {
+        if (!folly::getCurrentThreadName().value_or("").starts_with(
+                "MIDD_SEGC_POOL")) {
+            return arrow::Status::Invalid("expected a MIDDLE worker");
+        }
+        {
+            std::unique_lock lock(mutex_);
+            opened_.insert(index);
+            cv_.notify_all();
+            if (!cv_.wait_for(lock, std::chrono::seconds(10), [&] {
+                    return opened_.size() == 2;
+                })) {
+                return arrow::Status::Invalid(
+                    "column groups did not open concurrently");
+            }
+        }
+        return WarmupTestReader::get_chunk_reader(index, columns);
+    }
+
+ private:
+    mutable std::mutex mutex_;
+    mutable std::condition_variable cv_;
+    mutable std::unordered_set<int64_t> opened_;
 };
 
 class CancellationObservingIndexTranslator
@@ -5046,17 +5084,16 @@ TEST(SealedSegmentCowState,
 
     auto column_groups = MakeWarmupTestColumnGroups();
     auto reader = std::make_shared<WarmupTestReader>(column_groups);
-    auto column = sealed->TestStageLoadColumnGroupWithReader(
-        column_groups,
-        std::make_shared<milvus_storage::api::Properties>(),
-        /*index=*/0,
-        {vec},
-        segment_load_info,
-        schema,
-        std::move(reader),
-        /*eager_load=*/true);
+    auto columns =
+        sealed->TestStageLoadColumnGroupsWithReader(column_groups,
+                                                    {{0, {vec}}},
+                                                    segment_load_info,
+                                                    schema,
+                                                    std::move(reader),
+                                                    /*eager_load=*/true);
 
-    auto proxy_column = std::dynamic_pointer_cast<ProxyChunkColumn>(column);
+    auto proxy_column =
+        std::dynamic_pointer_cast<ProxyChunkColumn>(columns.front());
     ASSERT_NE(proxy_column, nullptr);
     EXPECT_EQ(proxy_column->TestCacheWarmupPolicy(),
               CacheWarmupPolicy::CacheWarmupPolicy_Disable);
@@ -5092,14 +5129,13 @@ TEST(SealedSegmentCowState,
     std::vector<std::pair<int, std::vector<FieldId>>> tasks = {
         {0, {vec}},
     };
-    auto columns = sealed->TestStageLoadColumnGroupsWithReader(
-        column_groups,
-        std::make_shared<milvus_storage::api::Properties>(),
-        std::move(tasks),
-        segment_load_info,
-        schema,
-        std::move(reader),
-        /*eager_load=*/true);
+    auto columns =
+        sealed->TestStageLoadColumnGroupsWithReader(column_groups,
+                                                    tasks,
+                                                    segment_load_info,
+                                                    schema,
+                                                    std::move(reader),
+                                                    /*eager_load=*/true);
     ASSERT_EQ(columns.size(), 1);
 
     EXPECT_EQ(chunk_reader_calls->load(std::memory_order_relaxed), 0);
@@ -5110,11 +5146,79 @@ TEST(SealedSegmentCowState,
     EXPECT_EQ(estimate_calls->load(std::memory_order_relaxed), 1);
 }
 
+TEST(SealedSegmentCowState, MixedManifestTasksSkipPreopenForOneRegularReader) {
+    LazyColumnGroupConfigGuard lazy_group_guard(true);
+    auto schema = std::make_shared<Schema>();
+    auto value = schema->AddDebugField("value", DataType::INT64);
+    schema->AddField(
+        FieldName("RowID"), RowFieldID, DataType::INT64, false, std::nullopt);
+    auto segment = CreateSealedSegment(
+        schema, nullptr, 1009, SegcoreConfig::default_config());
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+
+    proto::segcore::SegmentLoadInfo load_proto;
+    load_proto.set_segmentid(1009);
+    load_proto.set_num_of_rows(1);
+    load_proto.set_storageversion(STORAGE_V3);
+    load_proto.set_manifest_path("test-manifest");
+    SegmentLoadInfo load_info(load_proto, schema);
+
+    auto groups = std::make_shared<milvus_storage::api::ColumnGroups>();
+    auto group = std::make_shared<milvus_storage::api::ColumnGroup>();
+    group->columns = {std::to_string(value.get()),
+                      std::to_string(RowFieldID.get())};
+    groups->push_back(std::move(group));
+    auto opens = std::make_shared<std::atomic<int>>(0);
+    auto estimates = std::make_shared<std::atomic<int>>(0);
+    auto reader = std::make_shared<WarmupTestReader>(groups, opens, estimates);
+
+    // A lazy sibling does not compete for the regular reader's footer.
+    // RowID always uses a regular reader, even with warmup disabled.
+    std::vector<std::shared_ptr<ChunkedColumnInterface>> columns;
+    {
+        int submitted = 0;
+        milvus::ThreadPool::SubmitHook hook =
+            [&](milvus::ThreadPool::SubmitPhase phase) {
+                if (phase == milvus::ThreadPool::SubmitPhase::kBeforeEnqueue) {
+                    ++submitted;
+                }
+            };
+        milvus::ThreadPool::SetSubmitHookForTest(&hook);
+        auto reset_hook = folly::makeGuard(
+            [] { milvus::ThreadPool::SetSubmitHookForTest(nullptr); });
+        columns = sealed->TestStageLoadColumnGroupsWithReader(
+            groups,
+            {{0, {value}}, {0, {RowFieldID}}},
+            load_info,
+            schema,
+            std::move(reader),
+            /*eager_load=*/false);
+        EXPECT_EQ(submitted, 2);
+    }
+    ASSERT_EQ(columns.size(), 2);
+    auto lazy = std::dynamic_pointer_cast<ProxyChunkColumn>(columns[0]);
+    auto regular = std::dynamic_pointer_cast<ProxyChunkColumn>(columns[1]);
+    ASSERT_NE(lazy, nullptr);
+    ASSERT_NE(regular, nullptr);
+    EXPECT_TRUE(lazy->IsLazy());
+    EXPECT_FALSE(lazy->IsMaterialized());
+    EXPECT_FALSE(regular->IsLazy());
+    EXPECT_TRUE(regular->IsMaterialized());
+    EXPECT_EQ(opens->load(), 1);
+    EXPECT_EQ(estimates->load(), 1);
+
+    EXPECT_EQ(lazy->DataByteSize(), 1);
+    EXPECT_EQ(opens->load(), 2);
+    EXPECT_EQ(estimates->load(), 1);
+}
+
 TEST(SealedSegmentCowState, StagedManifestTasksShareColumnGroupSizeEstimate) {
     LazyColumnGroupConfigGuard lazy_group_guard(false);
     auto schema = std::make_shared<Schema>();
     auto first = schema->AddDebugField("first", DataType::INT64);
     auto second = schema->AddDebugField("second", DataType::INT64);
+    auto single = schema->AddDebugField("single", DataType::INT64);
 
     auto segment = CreateSealedSegment(
         schema, nullptr, 1008, SegcoreConfig::default_config());
@@ -5133,27 +5237,50 @@ TEST(SealedSegmentCowState, StagedManifestTasksShareColumnGroupSizeEstimate) {
     column_group->columns = {std::to_string(first.get()),
                              std::to_string(second.get())};
     column_groups->push_back(std::move(column_group));
+    auto single_group = std::make_shared<milvus_storage::api::ColumnGroup>();
+    single_group->columns = {std::to_string(single.get())};
+    column_groups->push_back(std::move(single_group));
 
     auto chunk_reader_calls = std::make_shared<std::atomic<int>>(0);
     auto estimate_calls = std::make_shared<std::atomic<int>>(0);
-    auto reader = std::make_shared<WarmupTestReader>(
+    auto reader = std::make_shared<ConcurrentGroupReader>(
         column_groups, chunk_reader_calls, estimate_calls);
     std::vector<std::pair<int, std::vector<FieldId>>> tasks = {
         {0, {first}},
+        {1, {single}},
         {0, {second}},
     };
-    auto columns = sealed->TestStageLoadColumnGroupsWithReader(
-        column_groups,
-        std::make_shared<milvus_storage::api::Properties>(),
-        std::move(tasks),
-        segment_load_info,
-        schema,
-        std::move(reader),
-        /*eager_load=*/false);
-
-    ASSERT_EQ(columns.size(), 2);
-    EXPECT_EQ(chunk_reader_calls->load(std::memory_order_relaxed), 2);
-    EXPECT_EQ(estimate_calls->load(std::memory_order_relaxed), 1);
+    std::vector<std::shared_ptr<ChunkedColumnInterface>> columns;
+    {
+        // One reader per group must be ready when the first projection
+        // is submitted. Size estimation stays in the projection workers.
+        int submitted = 0;
+        milvus::ThreadPool::SubmitHook hook =
+            [&](milvus::ThreadPool::SubmitPhase phase) {
+                if (phase == milvus::ThreadPool::SubmitPhase::kBeforeEnqueue &&
+                    submitted++ == 2) {
+                    EXPECT_EQ(chunk_reader_calls->load(), 2);
+                    EXPECT_EQ(estimate_calls->load(), 0);
+                }
+            };
+        milvus::ThreadPool::SetSubmitHookForTest(&hook);
+        auto reset_hook = folly::makeGuard(
+            [] { milvus::ThreadPool::SetSubmitHookForTest(nullptr); });
+        columns =
+            sealed->TestStageLoadColumnGroupsWithReader(column_groups,
+                                                        tasks,
+                                                        segment_load_info,
+                                                        schema,
+                                                        std::move(reader),
+                                                        /*eager_load=*/false);
+        EXPECT_EQ(submitted, 5);
+    }
+    ASSERT_EQ(columns.size(), 3);
+    EXPECT_EQ(chunk_reader_calls->load(), 3);
+    EXPECT_EQ(estimate_calls->load(), 2);
+    EXPECT_EQ(columns[0]->DataByteSize(), 1);
+    EXPECT_EQ(columns[1]->DataByteSize(), 1);
+    EXPECT_EQ(columns[2]->DataByteSize(), 2);
 
     SegcoreConfig::default_config().set_lazy_column_group_enabled(true);
     for (bool concurrent : {false, true}) {
@@ -5165,7 +5292,6 @@ TEST(SealedSegmentCowState, StagedManifestTasksShareColumnGroupSizeEstimate) {
         std::weak_ptr<WarmupTestReader> captured_reader = lazy_reader;
         columns = sealed->TestStageLoadColumnGroupsWithReader(
             column_groups,
-            std::make_shared<milvus_storage::api::Properties>(),
             {{0, {first}}, {0, {second}}},
             segment_load_info,
             schema,

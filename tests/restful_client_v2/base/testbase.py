@@ -19,7 +19,7 @@ from api.milvus import (
     UserClient,
     VectorClient,
 )
-from pymilvus import connections, db
+from pymilvus import db
 from utils.util_log import test_log as logger
 from utils.utils import get_data_by_payload
 
@@ -91,7 +91,7 @@ class TestBase(Base):
                 logger.error(f"drop database error: {e}")
 
     @pytest.fixture(scope="function", autouse=True)
-    def init_client(self, endpoint, token, minio_host, bucket_name, root_path):
+    def init_client(self, endpoint, token, minio_host, bucket_name, root_path, ensure_pymilvus_connection):
         _uuid = str(uuid.uuid1())
         self.req = Requests()
         self.req.update_uuid(_uuid)
@@ -117,7 +117,7 @@ class TestBase(Base):
             self.vector_client.api_key = None
             self.collection_client.api_key = None
             self.partition_client.api_key = None
-        connections.connect(uri=endpoint, token=token)
+        ensure_pymilvus_connection(endpoint, token)
 
     def init_collection(
         self,

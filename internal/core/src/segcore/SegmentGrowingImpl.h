@@ -180,7 +180,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
     // Nullable vector fields get their validity bitmap filled so queries
     // observe all-null values instead of an uninitialized column.
     void
-    FillAbsentFields();
+    FillAbsentFields(milvus::OpContext* op_ctx = nullptr);
 
  private:
     // Build geometry cache for inserted data. reserved_offset is the batch's
@@ -605,16 +605,18 @@ class SegmentGrowingImpl : public SegmentGrowing {
     }
 
     std::pair<std::vector<OffsetMap::OffsetType>, bool>
-    find_first_n(int64_t limit, const BitsetTypeView& bitset) const override {
+    find_first_n(int64_t limit,
+                 const BitsetTypeView& bitset,
+                 milvus::OpContext*) const override {
         return insert_record_.pk2offset_->find_first_n(limit, bitset);
     }
 
     std::tuple<std::vector<int64_t>, std::vector<std::vector<int32_t>>, bool>
-    find_first_n_element(
-        int64_t limit,
-        const BitsetTypeView& element_bitset,
-        const IStructElementOffsets* struct_element_offsets,
-        const std::optional<QueryIteratorCursor>& cursor) const override {
+    find_first_n_element(int64_t limit,
+                         const BitsetTypeView& element_bitset,
+                         const IStructElementOffsets* struct_element_offsets,
+                         const std::optional<QueryIteratorCursor>& cursor,
+                         milvus::OpContext*) const override {
         return insert_record_.pk2offset_->find_first_n_element(
             limit, element_bitset, struct_element_offsets, cursor);
     }

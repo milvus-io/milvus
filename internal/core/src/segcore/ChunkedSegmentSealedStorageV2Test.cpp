@@ -103,8 +103,10 @@
 #include "segcore/storagev2translator/SystemIndexTranslator.h"
 #include "segcore/storagev1translator/ChunkTranslator.h"
 #include "storage/FileManager.h"
+#include "storage/ThreadPool.h"
 #include "storage/Types.h"
 #include "storage/loon_ffi/property_singleton.h"
+#include "storage/LoadPriority.h"
 #include "storage/loon_ffi/util.h"
 #include "test_utils/Constants.h"
 #include "test_utils/DataGen.h"
@@ -1599,7 +1601,7 @@ TEST_P(TestLazyManifest, UnsortedPkInPreservesQueryLoadPriority) {
                     EXPECT_NE(ctx, nullptr);
                     if (ctx)
                         EXPECT_EQ(ctx->runtime_load_priority,
-                                  proto::common::LoadPriority::HIGH);
+                                  milvus::kUrgentRuntimeLoadPriority);
                 } else {
                     EXPECT_TRUE(ctx == nullptr ||
                                 !ctx->runtime_load_priority.has_value());
@@ -2934,6 +2936,23 @@ TEST(LazyManifest, ExternalMappedColumnsStayColdUntilRead) {
     info.set_manifest_path(data.ManifestPathJson());
     segment->SetLoadInfo(info);
     milvus::tracer::TraceContext trace_ctx;
+    {
+        // The group's single preopen fails on the missing footer. No field
+        // tasks should run before the retry with lazy loading enabled.
+        LazyColumnGroupGuard regular(false);
+        int submitted = 0;
+        milvus::ThreadPool::SubmitHook hook =
+            [&](milvus::ThreadPool::SubmitPhase phase) {
+                if (phase == milvus::ThreadPool::SubmitPhase::kBeforeEnqueue) {
+                    ++submitted;
+                }
+            };
+        milvus::ThreadPool::SetSubmitHookForTest(&hook);
+        auto reset_hook = folly::makeGuard(
+            [] { milvus::ThreadPool::SetSubmitHookForTest(nullptr); });
+        EXPECT_THROW(segment->Load(trace_ctx, nullptr), SegcoreError);
+        EXPECT_EQ(submitted, 1);
+    }
     ASSERT_NO_THROW(segment->Load(trace_ctx, nullptr));
     auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
     ASSERT_NE(sealed, nullptr);

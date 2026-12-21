@@ -46,6 +46,7 @@
 #include "index/ScalarIndex.h"
 #include "index/ScalarIndexSort.h"
 #include "index/SortedMembership.h"
+#include "index/SortedPositionScan.h"
 #include "index/Utils.h"
 #include "knowhere/binaryset.h"
 #include "log/Log.h"
@@ -127,14 +128,14 @@ ScalarIndexSort<T>::Build(size_t n, const T* values, const bool* valid_data) {
 
     data_.reserve(n);
     total_num_rows_ = n;
-    valid_bitset_ = TargetBitmap(total_num_rows_, false);
+    valid_bitset_ = std::make_shared<TargetBitmap>(total_num_rows_, false);
     idx_to_offsets_.resize(n);
 
     T* p = const_cast<T*>(values);
     for (size_t i = 0; i < n; ++i, ++p) {
         if (!valid_data || valid_data[i]) {
             data_.emplace_back(IndexStructure(*p, i));
-            valid_bitset_.set(i);
+            valid_bitset_->set(i);
         }
     }
 
@@ -144,6 +145,7 @@ ScalarIndexSort<T>::Build(size_t n, const T* values, const bool* valid_data) {
     }
     idx_to_offsets_ptr_ = idx_to_offsets_.data();
     idx_to_offsets_size_ = idx_to_offsets_.size();
+    validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
     is_built_ = true;
 
     setup_data_pointers();
@@ -171,7 +173,7 @@ ScalarIndexSort<T>::BuildWithFieldData(
     }
 
     data_.reserve(length);
-    valid_bitset_ = TargetBitmap(total_num_rows_, false);
+    valid_bitset_ = std::make_shared<TargetBitmap>(total_num_rows_, false);
     int64_t offset = 0;
     for (const auto& data : field_datas) {
         auto slice_num = data->get_num_rows();
@@ -179,7 +181,7 @@ ScalarIndexSort<T>::BuildWithFieldData(
             if (data->is_valid(i)) {
                 auto value = reinterpret_cast<const T*>(data->RawValue(i));
                 data_.emplace_back(IndexStructure(*value, offset));
-                valid_bitset_.set(offset);
+                valid_bitset_->set(offset);
             }
             offset++;
         }
@@ -195,6 +197,7 @@ ScalarIndexSort<T>::BuildWithFieldData(
     }
     idx_to_offsets_ptr_ = idx_to_offsets_.data();
     idx_to_offsets_size_ = idx_to_offsets_.size();
+    validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
     is_built_ = true;
 
     setup_data_pointers();
@@ -210,11 +213,11 @@ ScalarIndexSort<T>::BuildWithArrayDataNested(
         ThrowInfo(DataIsEmpty, "nested sort index has no elements");
     }
     data_.reserve(total_num_rows_);
-    valid_bitset_ = TargetBitmap(total_num_rows_, false);
+    valid_bitset_ = std::make_shared<TargetBitmap>(total_num_rows_, false);
     VisitArrayElements<T>(datas, [&](int64_t id, const T* value) {
         if (value) {
             data_.emplace_back(IndexStructure(*value, id));
-            valid_bitset_.set(id);
+            valid_bitset_->set(id);
         }
         return true;
     });
@@ -225,6 +228,7 @@ ScalarIndexSort<T>::BuildWithArrayDataNested(
     }
     idx_to_offsets_ptr_ = idx_to_offsets_.data();
     idx_to_offsets_size_ = idx_to_offsets_.size();
+    validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
     is_built_ = true;
 
     setup_data_pointers();
@@ -396,16 +400,17 @@ ScalarIndexSort<T>::LoadWithoutAssemble(const BinarySet& index_binary,
     }
 
     idx_to_offsets_.resize(total_num_rows_);
-    valid_bitset_ = TargetBitmap(total_num_rows_, false);
+    valid_bitset_ = std::make_shared<TargetBitmap>(total_num_rows_, false);
 
     for (size_t i = 0; i < Size(); ++i) {
         const auto& item = operator[](i);
         idx_to_offsets_[item.idx_] = i;
-        valid_bitset_.set(item.idx_);
+        valid_bitset_->set(item.idx_);
     }
     idx_to_offsets_ptr_ = idx_to_offsets_.data();
     idx_to_offsets_size_ = idx_to_offsets_.size();
 
+    validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
     is_built_ = true;
     ComputeByteSize();
 
@@ -443,51 +448,100 @@ ScalarIndexSort<T>::Load(milvus::tracer::TraceContext ctx,
 }
 
 template <typename T>
+const int32_t*
+ScalarIndexSort<T>::RowPositions() const {
+    // Each row or nested element holds at most one value, so the map exists
+    // whenever it is as long as the row count.
+    return total_num_rows_ != 0 && idx_to_offsets_size_ == total_num_rows_
+               ? idx_to_offsets_ptr_
+               : nullptr;
+}
+
+template <typename T>
+TargetBitmap
+ScalarIndexSort<T>::Membership(size_t n, const T* values, bool match) const {
+    // NotIn must keep null rows false, so it starts from the validity bitmap.
+    const auto initial = [&] {
+        return match ? TargetBitmap(total_num_rows_) : valid_bitset_->clone();
+    };
+    const auto* positions = RowPositions();
+    detail::SortedRanges ranges;
+    if (positions == nullptr ||
+        !detail::CollectSortedMatchRanges(begin(), end(), n, values, ranges)) {
+        auto bitset = initial();
+        auto validate = [](const T target, const auto& entry) {
+            if (entry.a_ != target) {
+                LOG_ERROR(
+                    "error happens in ScalarIndexSort<T>::Membership, "
+                    "expected value is: {}, but real value is: {}",
+                    target,
+                    entry.a_);
+            }
+        };
+        if (match) {
+            detail::VisitSortedMatches(
+                begin(),
+                end(),
+                n,
+                values,
+                [&](int32_t row) { bitset[row] = true; },
+                validate);
+        } else {
+            detail::VisitSortedMatches(
+                begin(),
+                end(),
+                n,
+                values,
+                [&](int32_t row) { bitset[row] = false; },
+                validate);
+        }
+        return bitset;
+    }
+    size_t matched = 0;
+    for (const auto& [lo, hi] : ranges) {
+        matched += hi - lo;
+    }
+    if (detail::NumericScanPays(total_num_rows_, matched, ranges.size())) {
+        return match ? detail::ScanPositionRanges(
+                           positions, total_num_rows_, *valid_bitset_, ranges)
+                     : detail::ScanPositionRangesComplement(
+                           positions, total_num_rows_, *valid_bitset_, ranges);
+    }
+    // Literal values keep the per-row write a plain set or reset.
+    auto bitset = initial();
+    for (const auto& [lo, hi] : ranges) {
+        if (match) {
+            for (auto it = begin() + lo; it != begin() + hi; ++it) {
+                bitset[it->idx_] = true;
+            }
+        } else {
+            for (auto it = begin() + lo; it != begin() + hi; ++it) {
+                bitset[it->idx_] = false;
+            }
+        }
+    }
+    return bitset;
+}
+
+template <typename T>
 const TargetBitmap
 ScalarIndexSort<T>::In(const size_t n, const T* values) {
     AssertInfo(is_built_, "index has not been built");
-    TargetBitmap bitset(Count());
-    auto visit = [&](int32_t row) { bitset[row] = true; };
-    auto validate = [](const T target, const auto& entry) {
-        if (entry.a_ != target) {
-            LOG_ERROR(
-                "error happens in ScalarIndexSort<T>::In, "
-                "expected value is: {}, but real value is: {}",
-                target,
-                entry.a_);
-        }
-    };
-
-    detail::VisitSortedMatches(begin(), end(), n, values, visit, validate);
-    return bitset;
+    return Membership(n, values, true);
 }
 
 template <typename T>
 const TargetBitmap
 ScalarIndexSort<T>::NotIn(const size_t n, const T* values) {
     AssertInfo(is_built_, "index has not been built");
-    // NotIn must keep null rows false, so start from the validity bitmap.
-    auto bitset = valid_bitset_.clone();
-    auto visit = [&](int32_t row) { bitset[row] = false; };
-    auto validate = [](const T target, const auto& entry) {
-        if (entry.a_ != target) {
-            LOG_ERROR(
-                "error happens in ScalarIndexSort<T>::NotIn, "
-                "expected value is: {}, but real value is: {}",
-                target,
-                entry.a_);
-        }
-    };
-
-    detail::VisitSortedMatches(begin(), end(), n, values, visit, validate);
-    return bitset;
+    return Membership(n, values, false);
 }
 
 template <typename T>
 const TargetBitmap
 ScalarIndexSort<T>::IsNull() {
     AssertInfo(is_built_, "index has not been built");
-    auto bitset = valid_bitset_.clone();
+    auto bitset = valid_bitset_->clone();
     bitset.flip();
     return bitset;
 }
@@ -496,7 +550,7 @@ template <typename T>
 TargetBitmap
 ScalarIndexSort<T>::IsNotNull() {
     AssertInfo(is_built_, "index has not been built");
-    return valid_bitset_.clone();
+    return valid_bitset_->clone();
 }
 
 template <typename T>
@@ -532,29 +586,7 @@ ScalarIndexSort<T>::Range(const T& value, const OpType op) {
                       fmt::format("Invalid OperatorType: {}", op));
     }
 
-    size_t hit_count = ub - lb;
-    size_t total_count = Count();
-
-    if (hit_count > total_count / 2) {
-        // Most elements are in range, initialize with `valid_bitset` and set non-matching to false
-        TargetBitmap bitset = valid_bitset_.clone();
-        // Set elements before lb to false
-        for (auto it = begin(); it < lb; ++it) {
-            bitset[it->idx_] = false;
-        }
-        // Set elements after ub to false
-        for (auto it = ub; it < end(); ++it) {
-            bitset[it->idx_] = false;
-        }
-        return bitset;
-    } else {
-        // Fewer elements are in range, initialize with false and set matching to true
-        TargetBitmap bitset(total_count);
-        for (; lb < ub; ++lb) {
-            bitset[lb->idx_] = true;
-        }
-        return bitset;
-    }
+    return SelectPositions(lb, ub);
 }
 
 template <typename T>
@@ -596,29 +628,45 @@ ScalarIndexSort<T>::Range(const T& lower_bound_value,
             begin(), end(), IndexStructure<T>(upper_bound_value));
     }
 
-    size_t hit_count = ub - lb;
-    size_t total_count = Count();
+    return SelectPositions(lb, ub);
+}
 
-    if (hit_count > total_count / 2) {
-        // Most elements are in range, initialize with `valid_bitset_` and set non-matching to false
-        TargetBitmap bitset = valid_bitset_.clone();
-        // Set elements before lb to false
-        for (auto it = begin(); it < lb; ++it) {
+template <typename T>
+TargetBitmap
+ScalarIndexSort<T>::SelectPositions(const IndexStructure<T>* first,
+                                    const IndexStructure<T>* last) const {
+    const size_t matched = last - first;
+    const size_t total_count = total_num_rows_;
+    const auto* positions = RowPositions();
+    const bool complement = matched > total_count / 2;
+    const size_t written =
+        complement ? static_cast<size_t>(end() - begin()) - matched : matched;
+    if (positions != nullptr && detail::NumericScanPays(total_count, written)) {
+        return detail::ScanPositions(positions,
+                                     total_count,
+                                     *valid_bitset_,
+                                     static_cast<size_t>(first - begin()),
+                                     static_cast<size_t>(last - begin()));
+    }
+    if (complement) {
+        // Most elements are in range, initialize with `valid_bitset_` and set
+        // non-matching to false
+        TargetBitmap bitset = valid_bitset_->clone();
+        for (auto it = begin(); it < first; ++it) {
             bitset[it->idx_] = false;
         }
-        // Set elements after ub to false
-        for (auto it = ub; it < end(); ++it) {
+        for (auto it = last; it < end(); ++it) {
             bitset[it->idx_] = false;
-        }
-        return bitset;
-    } else {
-        // Fewer elements are in range, initialize with false and set matching to true
-        TargetBitmap bitset(total_count);
-        for (; lb < ub; ++lb) {
-            bitset[lb->idx_] = true;
         }
         return bitset;
     }
+    // Fewer elements are in range, initialize with false and set matching to
+    // true
+    TargetBitmap bitset(total_count);
+    for (auto it = first; it < last; ++it) {
+        bitset[it->idx_] = true;
+    }
+    return bitset;
 }
 
 template <typename T>
@@ -627,7 +675,7 @@ ScalarIndexSort<T>::Reverse_Lookup(size_t idx) const {
     AssertInfo(idx < idx_to_offsets_size_, "out of range of total count");
     AssertInfo(is_built_, "index has not been built");
 
-    if (!valid_bitset_[idx]) {
+    if (!(*valid_bitset_)[idx]) {
         return std::nullopt;
     }
     auto offset = idx_to_offsets_ptr_[idx];
@@ -639,7 +687,7 @@ bool
 ScalarIndexSort<T>::Reverse_Lookup(size_t idx, T& output) const {
     AssertInfo(idx < idx_to_offsets_size_, "out of range of total count");
     AssertInfo(is_built_, "index has not been built");
-    if (!valid_bitset_[idx]) {
+    if (!(*valid_bitset_)[idx]) {
         return false;
     }
     output = operator[](idx_to_offsets_ptr_[idx]).a_;
@@ -705,8 +753,8 @@ ScalarIndexSort<T>::WriteEntries(storage::IndexEntryWriter* writer) {
                        idx_to_offsets_.data(),
                        idx_to_offsets_.size() * sizeof(int32_t));
     writer->WriteEntry("valid_bitset",
-                       reinterpret_cast<const uint8_t*>(valid_bitset_.data()),
-                       valid_bitset_.size_in_bytes());
+                       reinterpret_cast<const uint8_t*>(valid_bitset_->data()),
+                       valid_bitset_->size_in_bytes());
 }
 
 template <typename T>
@@ -783,15 +831,15 @@ ScalarIndexSort<T>::LoadEntries(storage::IndexEntryReader& reader,
     setup_data_pointers();
 
     auto load_valid_bitset = [&]() {
-        valid_bitset_ = TargetBitmap(total_num_rows_, false);
-        const auto bitset_bytes = valid_bitset_.size_in_bytes();
+        valid_bitset_ = std::make_shared<TargetBitmap>(total_num_rows_, false);
+        const auto bitset_bytes = valid_bitset_->size_in_bytes();
         AssertInfo(reader.GetEntrySize("valid_bitset") >= bitset_bytes,
                    "invalid valid_bitset size");
         reader.ReadEntryStreamAt(
             "valid_bitset",
             [&](size_t offset, const uint8_t* data, size_t len) {
                 if (offset < bitset_bytes) {
-                    memcpy(reinterpret_cast<uint8_t*>(valid_bitset_.data()) +
+                    memcpy(reinterpret_cast<uint8_t*>(valid_bitset_->data()) +
                                offset,
                            data,
                            std::min(len, bitset_bytes - offset));
@@ -875,16 +923,17 @@ ScalarIndexSort<T>::LoadEntries(storage::IndexEntryReader& reader,
     } else {
         // Backward compat: recompute from index_data
         idx_to_offsets_.resize(total_num_rows_);
-        valid_bitset_ = TargetBitmap(total_num_rows_, false);
+        valid_bitset_ = std::make_shared<TargetBitmap>(total_num_rows_, false);
         for (size_t i = 0; i < Size(); ++i) {
             const auto& item = operator[](i);
             idx_to_offsets_[item.idx_] = i;
-            valid_bitset_.set(item.idx_);
+            valid_bitset_->set(item.idx_);
         }
         idx_to_offsets_ptr_ = idx_to_offsets_.data();
         idx_to_offsets_size_ = idx_to_offsets_.size();
     }
 
+    validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
     is_built_ = true;
     ComputeByteSize();
 

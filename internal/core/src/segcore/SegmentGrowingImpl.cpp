@@ -84,6 +84,7 @@
 #include "segcore/Utils.h"
 #include "segcore/memory_planner.h"
 #include "storage/KeyRetriever.h"
+#include "storage/LoadSequence.h"
 #include "storage/PluginLoader.h"
 #include "storage/ThreadPool.h"
 #include "storage/ThreadPools.h"
@@ -1128,9 +1129,11 @@ SegmentGrowingImpl::Insert(int64_t reserved_offset,
 void
 SegmentGrowingImpl::LoadFieldData(const LoadFieldDataInfo& infos,
                                   milvus::OpContext* op_ctx) {
+    CheckCancellation(op_ctx, id_, "SegmentGrowingImpl::LoadFieldData()");
+    storage::ScopedLoadSequence load_sequence(
+        op_ctx, nullptr, infos.load_priority);
     milvus::OpContext fallback_ctx;
     op_ctx = op_ctx ? op_ctx : &fallback_ctx;
-    CheckCancellation(op_ctx, id_, "SegmentGrowingImpl::LoadFieldData()");
     switch (infos.storage_version) {
         case STORAGE_V2:
             load_column_group_data_internal(infos, op_ctx);
@@ -1161,6 +1164,8 @@ SegmentGrowingImpl::load_field_data_internal(const LoadFieldDataInfo& infos,
                "primary field data should be included");
 
     size_t num_rows = storage::GetNumRowsForLoadInfo(infos);
+    auto& pool = ThreadPools::GetThreadPool(ThreadPoolPriority::MIDDLE);
+    storage::ScopedLoadSequence group(nullptr, &pool);
     auto reserved_offset = PreInsert(num_rows);
     const auto cancel_token =
         op_ctx ? op_ctx->cancellation_token : folly::CancellationToken{};
@@ -1195,8 +1200,6 @@ SegmentGrowingImpl::load_field_data_internal(const LoadFieldDataInfo& infos,
         storage::SortByPath(insert_files);
 
         auto channel = std::make_shared<FieldDataChannel>();
-        auto& pool =
-            ThreadPools::GetThreadPool(milvus::ThreadPoolPriority::MIDDLE);
 
         int total = 0;
         for (int num : info.entries_nums) {
@@ -1245,12 +1248,20 @@ SegmentGrowingImpl::load_field_data_internal(const LoadFieldDataInfo& infos,
                 array_type = field_meta.get_array_type_schema();
             }
         }
-        auto load_future = pool.Submit(LoadFieldDatasFromRemote,
-                                       insert_files,
-                                       channel,
-                                       infos.load_priority,
-                                       std::move(array_type),
-                                       cancel_token);
+        auto load_future = SubmitChannelProducer(
+            pool,
+            channel,
+            [files = std::move(insert_files),
+             channel,
+             priority = infos.load_priority,
+             array_type = std::move(array_type),
+             cancel_token]() mutable {
+                LoadFieldDatasFromRemote(files,
+                                         channel,
+                                         priority,
+                                         std::move(array_type),
+                                         cancel_token);
+            });
         auto drain_load =
             folly::makeGuard([&]() { storage::DrainFuture(load_future); });
 
@@ -1258,6 +1269,7 @@ SegmentGrowingImpl::load_field_data_internal(const LoadFieldDataInfo& infos,
                  this->get_segment_id(),
                  field_id.get());
         auto field_data = storage::CollectFieldDataChannel(channel);
+        load_future.get();
         CheckCancellation(op_ctx,
                           id_,
                           field_id.get(),
@@ -1433,6 +1445,8 @@ SegmentGrowingImpl::load_column_group_data_internal(
         schema->get_primary_field_id().value_or(FieldId(-1));
 
     size_t num_rows = storage::GetNumRowsForLoadInfo(infos);
+    auto& pool = ThreadPools::GetThreadPool(ThreadPoolPriority::MIDDLE);
+    storage::ScopedLoadSequence group(nullptr, &pool);
     auto reserved_offset = PreInsert(num_rows);
     text_loaded_row_count_ = num_rows;
     auto parallel_degree =
@@ -1458,9 +1472,6 @@ SegmentGrowingImpl::load_column_group_data_internal(
             this->get_segment_id(),
             column_group_id.get(),
             num_rows);
-
-        auto& pool =
-            ThreadPools::GetThreadPool(milvus::ThreadPoolPriority::MIDDLE);
 
         // Get all row groups for each file
         std::vector<std::vector<int64_t>> row_group_lists;
@@ -1494,24 +1505,19 @@ SegmentGrowingImpl::load_column_group_data_internal(
         auto strategy =
             std::make_unique<ParallelDegreeSplitStrategy>(parallel_degree);
 
-        auto load_future = pool.Submit([&]() {
-            return LoadWithStrategy(insert_files,
-                                    column_group_info.arrow_reader_channel,
-                                    DEFAULT_FIELD_MAX_MEMORY_LIMIT,
-                                    std::move(strategy),
-                                    row_group_lists,
-                                    fs,
-                                    nullptr,
-                                    infos.load_priority,
-                                    prepared_files,
-                                    op_ctx);
-        });
-
-        LOG_INFO(
-            "[StorageV2] segment {} submits load column group {} task to "
-            "thread pool",
-            this->get_segment_id(),
-            column_group_id.get());
+        auto load_future = SubmitChannelProducer(
+            pool, column_group_info.arrow_reader_channel, [&]() {
+                return LoadWithStrategy(insert_files,
+                                        column_group_info.arrow_reader_channel,
+                                        DEFAULT_FIELD_MAX_MEMORY_LIMIT,
+                                        std::move(strategy),
+                                        row_group_lists,
+                                        fs,
+                                        nullptr,
+                                        infos.load_priority,
+                                        prepared_files,
+                                        op_ctx);
+            });
 
         // The load task captures this frame by reference and may be blocked
         // pushing into the bounded channel. If the consumer loop below
@@ -1530,6 +1536,12 @@ SegmentGrowingImpl::load_column_group_data_internal(
             }
             storage::DrainFuture(load_future);
         });
+
+        LOG_INFO(
+            "[StorageV2] segment {} submits load column group {} task to "
+            "thread pool",
+            this->get_segment_id(),
+            column_group_id.get());
 
         std::shared_ptr<milvus::ArrowDataWrapper> r;
 
@@ -3455,6 +3467,8 @@ void
 SegmentGrowingImpl::Load(milvus::tracer::TraceContext& trace_ctx,
                          milvus::OpContext* op_ctx) {
     CheckCancellation(op_ctx, id_, "SegmentGrowingImpl::Load()");
+    storage::ScopedLoadSequence load_sequence(
+        op_ctx, nullptr, load_info_.priority());
     auto manifest_path = load_info_.manifest_path();
     if (manifest_path != "") {
         LoadColumnsGroups(manifest_path, op_ctx);
@@ -3507,14 +3521,14 @@ SegmentGrowingImpl::Load(milvus::tracer::TraceContext& trace_ctx,
     }
 
     CheckCancellation(op_ctx, id_, "SegmentGrowingImpl::Load()");
-    FillAbsentFields();
+    FillAbsentFields(op_ctx);
 
     // Update resource tracking
     UpdateResourceTracking();
 }
 
 void
-SegmentGrowingImpl::FillAbsentFields() {
+SegmentGrowingImpl::FillAbsentFields(milvus::OpContext* op_ctx) {
     if (insert_record_.row_count() == 0) {
         return;
     }
@@ -3559,13 +3573,16 @@ SegmentGrowingImpl::FillAbsentFields() {
             std::vector<int64_t> row_ids(
                 std::min(kLengthBatchRows, rows - filled_rows));
             std::vector<int32_t> lengths(row_ids.size());
-            milvus::OpContext op_ctx;
+            milvus::OpContext offsets_ctx(
+                op_ctx ? op_ctx->cancellation_token
+                       : folly::CancellationToken{},
+                op_ctx ? std::optional(op_ctx->sequence_id) : std::nullopt);
             for (int64_t begin = filled_rows; begin < rows;
                  begin += kLengthBatchRows) {
                 const auto count = std::min(kLengthBatchRows, rows - begin);
                 std::iota(row_ids.begin(), row_ids.begin() + count, begin);
-                auto data =
-                    bulk_subscript(&op_ctx, provider, row_ids.data(), count);
+                auto data = bulk_subscript(
+                    &offsets_ctx, provider, row_ids.data(), count);
                 ExtractArrayLengths(
                     *data, (*schema)[provider], count, lengths.data());
                 offsets->Insert(begin, lengths.data(), count);
