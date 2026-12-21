@@ -435,12 +435,6 @@ func Test_NewServer(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
-	t.Run("CalcDistance", func(t *testing.T) {
-		mockProxy.EXPECT().CalcDistance(mock.Anything, mock.Anything).Return(nil, nil)
-		_, err := server.CalcDistance(ctx, nil)
-		assert.NoError(t, err)
-	})
-
 	t.Run("GetDdChannel", func(t *testing.T) {
 		mockProxy.EXPECT().GetDdChannel(mock.Anything, mock.Anything).Return(nil, nil)
 		_, err := server.GetDdChannel(ctx, nil)
