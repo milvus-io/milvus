@@ -782,8 +782,9 @@ CheckExternalFieldsInLoadedManifest(
         }
         const auto& field_meta = schema->operator[](field_id);
         // External output may be served through take(), so "ready" here means
-        // the loaded manifest contains the storage column. It intentionally
-        // does not require field data or index accessibility.
+        // the loaded manifest contains the storage column. Check manifest
+        // availability first so an unrefreshed added column keeps its retriable
+        // FieldNotLoaded classification instead of being masked as Unsupported.
         if (!milvus::segcore::ChunkedSegmentSealedImpl::
                 HasFieldInLoadedManifestFromState(state, field_id)) {
             throw milvus::SegcoreError(
@@ -794,6 +795,22 @@ CheckExternalFieldsInLoadedManifest(
                     "manifest; run RefreshExternalCollection and reload the "
                     "collection before accessing this field",
                     field_meta.get_name().get()));
+        }
+        if (schema->is_no_raw_data_mode() &&
+            schema->IsExternalDataField(field_id)) {
+            const bool has_json_stats =
+                state.runtime != nullptr &&
+                state.runtime->json_stats.count(field_id) > 0 &&
+                state.runtime->json_stats.at(field_id) != nullptr;
+            const bool has_index =
+                milvus::segcore::ChunkedSegmentSealedImpl::HasIndexFromState(
+                    state, field_id) ||
+                has_json_stats ||
+                (state.runtime != nullptr &&
+                 !state.runtime->indexes.Entries(field_id).empty());
+            if (!has_index) {
+                milvus::ThrowNoRawDataUnsupported(field_meta);
+            }
         }
     }
 }
@@ -898,6 +915,10 @@ AsyncSearch(CTraceContext c_trace,
             std::unique_ptr<milvus::SearchResult> search_result;
             if (!filter_only && !internal_segment->FieldAccessible(
                                     target_vector_field_id, snapshot)) {
+                if (plan->schema_->is_no_raw_data_mode()) {
+                    milvus::ThrowNoRawDataUnsupported(
+                        plan->schema_->operator[](target_vector_field_id));
+                }
                 search_result = std::make_unique<milvus::SearchResult>();
                 search_result->total_nq_ = num_queries;
                 search_result->unity_topK_ = 0;

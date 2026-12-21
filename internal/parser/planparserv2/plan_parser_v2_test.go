@@ -6466,3 +6466,101 @@ func TestElementPredicateRewrite(t *testing.T) {
 	require.True(t, rewriter.IsAlwaysTrueExpr(elementFilter("1 == 1").GetElementExpr()))
 	require.True(t, rewriter.IsAlwaysFalseExpr(elementFilter("1 == 2").GetElementExpr()))
 }
+
+func TestNoRawDataSourceLocationFilter(t *testing.T) {
+	const locator = common.SourceLocationFieldName
+	for _, tc := range []struct {
+		name, mode, expr string
+		reject           bool
+	}{
+		{name: "comparison", mode: "true", expr: locator + ` == "file"`, reject: true},
+		{name: "null", mode: "true", expr: locator + " is null", reject: true},
+		{name: "not null", mode: "true", expr: locator + " is not null", reject: true},
+		{name: "term", mode: "true", expr: locator + ` in ["file"]`, reject: true},
+		{name: "range", mode: "true", expr: `"a" < ` + locator + ` < "z"`, reject: true},
+		{name: "nested", mode: "true", expr: locator + `["key"] == "file"`, reject: true},
+		{name: "function", mode: "true", expr: "text_match(" + locator + `, "file")`, reject: true},
+		{name: "ordinary field", mode: "true", expr: `name == "__source_location__"`},
+		{name: "same name with mode absent", expr: locator + ` == "file"`},
+		{name: "same name with mode false", mode: "false", expr: locator + ` == "file"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "name", DataType: schemapb.DataType_VarChar},
+				{
+					FieldID: 101, Name: locator, DataType: schemapb.DataType_VarChar,
+					TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: fmt.Sprint(common.SourceLocationMaxLength)}},
+				},
+			}}
+			if tc.mode != "" {
+				schema.Properties = []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: tc.mode}}
+			}
+			helper, err := typeutil.CreateSchemaHelper(schema)
+			require.NoError(t, err)
+			_, err = ParseExpr(helper, tc.expr, nil)
+			if tc.reject {
+				require.ErrorContains(t, err, "output-only")
+				require.Equal(t, merr.InputError, merr.GetErrorType(err))
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestNoRawDataRejectsSourceLocationANNField(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}},
+		Fields: []*schemapb.FieldSchema{
+			{
+				FieldID: 100, Name: common.SourceLocationFieldName, DataType: schemapb.DataType_VarChar,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: fmt.Sprint(common.SourceLocationMaxLength)}},
+			},
+		},
+	}
+	helper, err := typeutil.CreateSchemaHelper(schema)
+	require.NoError(t, err)
+	_, err = CreateSearchPlan(helper, "", common.SourceLocationFieldName, &planpb.QueryInfo{}, nil, nil)
+	require.ErrorContains(t, err, "output-only")
+	require.Equal(t, merr.InputError, merr.GetErrorType(err))
+}
+
+func TestNoRawDataSourceLocationFunctionScore(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode string
+		names      []string
+		ids        []int64
+		reject     bool
+	}{
+		{name: "input by name", mode: "true", names: []string{common.SourceLocationFieldName}, reject: true},
+		{name: "input by ID", mode: "true", ids: []int64{101}, reject: true},
+		{name: "ordinary input", mode: "true", names: []string{"name"}},
+		{name: "mode false", mode: "false", names: []string{common.SourceLocationFieldName}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := &schemapb.CollectionSchema{
+				Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: tc.mode}},
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 100, Name: "vector", DataType: schemapb.DataType_FloatVector},
+					{
+						FieldID: 101, Name: common.SourceLocationFieldName, DataType: schemapb.DataType_VarChar,
+						TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: fmt.Sprint(common.SourceLocationMaxLength)}},
+					},
+					{FieldID: 102, Name: "name", DataType: schemapb.DataType_VarChar},
+				},
+			}
+			helper, err := typeutil.CreateSchemaHelper(schema)
+			require.NoError(t, err)
+			score := &schemapb.FunctionScore{Functions: []*schemapb.FunctionSchema{{
+				Type: schemapb.FunctionType_Rerank, InputFieldNames: tc.names, InputFieldIds: tc.ids,
+			}}}
+			_, err = CreateSearchPlan(helper, "", "vector", &planpb.QueryInfo{GroupByFieldId: -1}, nil, score)
+			if tc.reject {
+				require.ErrorContains(t, err, "output-only")
+				require.Equal(t, merr.InputError, merr.GetErrorType(err))
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}

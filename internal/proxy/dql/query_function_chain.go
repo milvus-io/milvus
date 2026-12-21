@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func (t *QueryTask) postProcessProjection() chain.RetrieveProjection {
@@ -51,6 +52,11 @@ func (t *QueryTask) prepareQueryFunctionChains() error {
 		return merr.WrapErrParameterInvalidMsg("Query chains do not support count, aggregation, group-by, order-by, iterator or calc_distance")
 	}
 	chains := t.request.GetFunctionChains()
+	if typeutil.IsExternalCollectionNoRawDataMode(t.schema.CollectionSchema) {
+		if err := validateNoRawDataFunctionChains(chains, t.schema.CollectionSchema); err != nil {
+			return err
+		}
+	}
 	seen := make(map[schemapb.FunctionChainStage]struct{}, len(chains))
 	exportingNames := make(map[string]struct{}, len(chains))
 	exportedColumns := make(map[string]schemapb.FunctionChainStage)

@@ -971,7 +971,7 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
         if (IsTextIndexOpType(expr_->op_type_)) {
             return expr_->column_.element_level_;
         }
-        return true;
+        return SegmentExpr::SupportOffsetInput();
     }
 
     std::string

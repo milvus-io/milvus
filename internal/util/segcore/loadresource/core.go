@@ -98,7 +98,11 @@ func MarshalResourceEstimateRequest(ctx context.Context, schemas []*schemapb.Col
 		if loadInfo == nil {
 			return nil, merr.WrapErrServiceInternalMsg("segment load info is nil")
 		}
-		fields := ResolveSegmentEstimateFields(schema, loadInfo)
+		helper, err := typeutil.CreateSchemaHelper(schema)
+		if err != nil {
+			return nil, err
+		}
+		fields := adjustNoRawDataEstimateFields(helper, schema, loadInfo, ResolveSegmentEstimateFields(schema, loadInfo))
 		segment := &cgopb.SegmentLoadResources{
 			Schema:             schema,
 			Fields:             make([]*segcorepb.FieldBinlog, 0, len(fields)),
@@ -114,10 +118,6 @@ func MarshalResourceEstimateRequest(ctx context.Context, schemas []*schemapb.Col
 			segment.Fields = append(segment.Fields, group)
 		}
 
-		helper, err := typeutil.CreateSchemaHelper(schema)
-		if err != nil {
-			return nil, err
-		}
 		segment.Indexes = make([]*cgopb.LoadIndexInfo, 0, len(loadInfo.GetIndexInfos()))
 		for _, index := range loadInfo.GetIndexInfos() {
 			if !hasIndexArtifact(index) {

@@ -794,7 +794,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
         const FixedVector<int32_t>& offsets) const override;
 
     void
-    check_search(const query::Plan* plan) const override {
+    check_search(const query::Plan* plan,
+                 bool filter_only = false) const override {
         Assert(plan);
     }
 
