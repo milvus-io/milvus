@@ -166,10 +166,21 @@ func TestManifestServiceGetAndReadManifests(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 3)
 	assert.EqualValues(t, 11, svc.lookupReq.GetTargets()[0].GetIndexId())
+	assert.False(t, svc.lookupReq.GetAllowCache())
 	assert.True(t, got[0].Found)
 	assert.Equal(t, "k1", got[0].BodyKey)
 	assert.False(t, got[1].Found)
 	assert.True(t, errors.Is(got[2].Err, ErrRejected), "got %v", got[2].Err)
+
+	cached, err := c.GetCachedManifests(ctx, []VChannelRef{
+		{CollectionID: 7, IndexID: 11, VChannel: "v0"},
+		{CollectionID: 7, IndexID: 11, VChannel: "v1"},
+		{CollectionID: 7, IndexID: 11, VChannel: "v2"},
+	})
+	require.NoError(t, err)
+	require.Len(t, cached, 3)
+	assert.True(t, svc.lookupReq.GetAllowCache())
+	assert.True(t, cached[0].Found)
 
 	view, err := c.ReadManifest(ctx, "k1")
 	require.NoError(t, err)

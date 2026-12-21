@@ -65,6 +65,11 @@ type FakeMetaStore struct {
 	AfterLoad func()
 	// MultiLoadErr is returned by the next MultiLoad.
 	MultiLoadErr error
+	// AfterMultiLoad is called by the next MultiLoad after it reads kv,
+	// without the store lock held.
+	AfterMultiLoad func()
+	// MultiLoadCalls counts how many times MultiLoad was invoked.
+	MultiLoadCalls int
 	// ListErr is returned by the next List.
 	ListErr error
 	// RemoveErr is returned by the next Remove.
@@ -104,15 +109,22 @@ func (p *FakeMetaStore) MultiLoad(ctx context.Context, keys []string) ([]string,
 		return nil, nil, err
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	hook := p.AfterMultiLoad
+	p.AfterMultiLoad = nil
+	p.MultiLoadCalls++
 	if err := p.MultiLoadErr; err != nil {
 		p.MultiLoadErr = nil
+		p.mu.Unlock()
 		return nil, nil, err
 	}
 	values := make([]string, len(keys))
 	found := make([]bool, len(keys))
 	for i, k := range keys {
 		values[i], found[i] = p.kv[k]
+	}
+	p.mu.Unlock()
+	if hook != nil {
+		hook()
 	}
 	return values, found, nil
 }
