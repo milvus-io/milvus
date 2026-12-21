@@ -21,8 +21,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/datanode/taskcost"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/analyzecgowrapper"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
@@ -30,8 +29,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
-	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
-	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
@@ -43,12 +42,14 @@ type analyzeTask struct {
 	cancel context.CancelFunc
 	req    *workerpb.AnalyzeRequest
 
-	tr       *timerecord.TimeRecorder
-	queueDur time.Duration
-	manager  *TaskManager
-	info     *AnalyzeTaskInfo
-	analyze  analyzecgowrapper.CodecAnalyze
-	resource taskcommon.Resource
+	tr                *timerecord.TimeRecorder
+	queueDur          time.Duration
+	cm                storage.ChunkManager
+	manager           *TaskManager
+	info              *AnalyzeTaskInfo
+	analyze           analyzecgowrapper.CodecAnalyze
+	publishedSnapshot *clusteringpb.ClusterSnapshotRef
+	resource          taskcommon.Resource
 
 	pluginContext *indexcgopb.StoragePluginContext
 }
@@ -56,6 +57,7 @@ type analyzeTask struct {
 func NewAnalyzeTask(ctx context.Context,
 	cancel context.CancelFunc,
 	req *workerpb.AnalyzeRequest,
+	cm storage.ChunkManager,
 	manager *TaskManager,
 	info *AnalyzeTaskInfo,
 	pluginContext *indexcgopb.StoragePluginContext,
@@ -67,6 +69,7 @@ func NewAnalyzeTask(ctx context.Context,
 		cancel:        cancel,
 		req:           req,
 		manager:       manager,
+		cm:            cm,
 		info:          info,
 		pluginContext: pluginContext,
 		resource:      resource,
@@ -74,137 +77,54 @@ func NewAnalyzeTask(ctx context.Context,
 	}
 }
 
-func (at *analyzeTask) Ctx() context.Context {
-	return at.ctx
-}
-
-func (at *analyzeTask) Name() string {
-	return at.ident
-}
-
-func (at *analyzeTask) GetSlot() int64 {
-	return at.req.GetTaskSlot()
-}
-
-func (at *analyzeTask) GetResource() taskcommon.Resource {
-	return at.resource
-}
-
-func (at *analyzeTask) IsVectorIndex() bool {
-	return false
-}
+func (at *analyzeTask) Ctx() context.Context             { return at.ctx }
+func (at *analyzeTask) Name() string                     { return at.ident }
+func (at *analyzeTask) GetSlot() int64                   { return at.req.GetTaskSlot() }
+func (at *analyzeTask) GetResource() taskcommon.Resource { return at.resource }
+func (at *analyzeTask) IsVectorIndex() bool              { return false }
 
 func (at *analyzeTask) PreExecute(ctx context.Context) error {
 	at.queueDur = at.tr.RecordSpan()
-	log := mlog.With(mlog.String("clusterID", at.req.GetClusterID()),
-		mlog.Int64("TaskID", at.req.GetTaskID()), mlog.Int64("Collection", at.req.GetCollectionID()),
-		mlog.FieldPartitionID(at.req.GetPartitionID()), mlog.FieldFieldID(at.req.GetFieldID()))
-	log.Info(ctx, "Begin to prepare analyze task")
-
-	log.Info(ctx, "Successfully prepare analyze task, nothing to do...")
+	mlog.Info(ctx, "Begin to prepare analyze task",
+		mlog.String("clusterID", at.req.GetClusterID()),
+		mlog.Int64("TaskID", at.req.GetTaskID()),
+		mlog.Int64("Collection", at.req.GetCollectionID()),
+		mlog.FieldPartitionID(at.req.GetPartitionID()),
+		mlog.FieldFieldID(at.req.GetFieldID()),
+		mlog.String("fieldType", at.req.GetFieldType().String()))
 	return nil
 }
 
-func buildAnalyzeInfo(req *workerpb.AnalyzeRequest) *clusteringpb.AnalyzeInfo {
-	storageConfig := &clusteringpb.StorageConfig{
-		Address:                     req.GetStorageConfig().GetAddress(),
-		AccessKeyID:                 req.GetStorageConfig().GetAccessKeyID(),
-		SecretAccessKey:             req.GetStorageConfig().GetSecretAccessKey(),
-		UseSSL:                      req.GetStorageConfig().GetUseSSL(),
-		BucketName:                  req.GetStorageConfig().GetBucketName(),
-		RootPath:                    req.GetStorageConfig().GetRootPath(),
-		UseIAM:                      req.GetStorageConfig().GetUseIAM(),
-		IAMEndpoint:                 req.GetStorageConfig().GetIAMEndpoint(),
-		StorageType:                 req.GetStorageConfig().GetStorageType(),
-		UseVirtualHost:              req.GetStorageConfig().GetUseVirtualHost(),
-		Region:                      req.GetStorageConfig().GetRegion(),
-		CloudProvider:               req.GetStorageConfig().GetCloudProvider(),
-		RequestTimeoutMs:            req.GetStorageConfig().GetRequestTimeoutMs(),
-		MaxConnections:              req.GetStorageConfig().GetMaxConnections(),
-		SslCACert:                   req.GetStorageConfig().GetSslCACert(),
-		GcpCredentialJSON:           req.GetStorageConfig().GetGcpCredentialJSON(),
-		SslTlsMinVersion:            req.GetStorageConfig().GetSslTlsMinVersion(),
-		UseCrc32CChecksum:           req.GetStorageConfig().GetUseCrc32CChecksum(),
-		TalonMode:                   req.GetStorageConfig().GetTalonMode(),
-		TalonEnabledStages:          req.GetStorageConfig().GetTalonEnabledStages(),
-		TalonSmallReadThreshold:     req.GetStorageConfig().GetTalonSmallReadThreshold(),
-		TalonCoordinator:            req.GetStorageConfig().GetTalonCoordinator(),
-		TalonNamespace:              req.GetStorageConfig().GetTalonNamespace(),
-		TalonBlockSize:              req.GetStorageConfig().GetTalonBlockSize(),
-		TalonMaxIdlePerAddr:         req.GetStorageConfig().GetTalonMaxIdlePerAddr(),
-		TalonEnableForExternalTable: req.GetStorageConfig().GetTalonEnableForExternalTable(),
-	}
-
-	n := len(req.GetSegmentStats())
-	numRowsMap := make(map[int64]int64, n)
-	segmentInsertFilesMap := make(map[int64]*clusteringpb.InsertFiles, n)
-	manifestPathsMap := make(map[int64]string, n)
-
-	for segID, stats := range req.GetSegmentStats() {
-		numRowsMap[segID] = stats.GetNumRows()
-
-		if manifest := stats.GetManifestPath(); manifest != "" {
-			// StorageV3: forward the manifest string; C++ resolves files via loon.
-			manifestPathsMap[segID] = manifest
-			continue
-		}
-
-		// V1: reconstruct insert-log paths from logIDs.
-		insertFiles := make([]string, 0, len(stats.GetLogIDs()))
-		for _, id := range stats.GetLogIDs() {
-			path := metautil.BuildInsertLogPath(req.GetStorageConfig().RootPath,
-				req.GetCollectionID(), req.GetPartitionID(), segID, req.GetFieldID(), id)
-			insertFiles = append(insertFiles, path)
-		}
-		segmentInsertFilesMap[segID] = &clusteringpb.InsertFiles{InsertFiles: insertFiles}
-	}
-
-	field := req.GetField()
-	if field == nil || field.GetDataType() == schemapb.DataType_None {
-		field = &schemapb.FieldSchema{
-			FieldID:  req.GetFieldID(),
-			Name:     req.GetFieldName(),
-			DataType: req.GetFieldType(),
-		}
-	}
-
-	return &clusteringpb.AnalyzeInfo{
-		ReadBatchCount:  taskcost.ReadBatchCount(),
-		MinTaskMemory:   taskcost.MinTaskMemory(),
-		ClusterID:       req.GetClusterID(),
-		BuildID:         req.GetTaskID(),
-		CollectionID:    req.GetCollectionID(),
-		PartitionID:     req.GetPartitionID(),
-		Version:         req.GetVersion(),
-		Dim:             req.GetDim(),
-		StorageConfig:   storageConfig,
-		NumClusters:     req.GetNumClusters(),
-		TrainSize:       int64(float64(hardware.GetMemoryCount()) * req.GetMaxTrainSizeRatio()),
-		MinClusterRatio: req.GetMinClusterSizeRatio(),
-		MaxClusterRatio: req.GetMaxClusterSizeRatio(),
-		MaxClusterSize:  req.GetMaxClusterSize(),
-		NumRows:         numRowsMap,
-		InsertFiles:     segmentInsertFilesMap,
-		FieldSchema:     field,
-		ManifestPaths:   manifestPathsMap,
-	}
-}
-
 func (at *analyzeTask) Execute(ctx context.Context) error {
-	var err error
-
 	log := mlog.With(mlog.String("clusterID", at.req.GetClusterID()),
 		mlog.Int64("TaskID", at.req.GetTaskID()), mlog.Int64("Collection", at.req.GetCollectionID()),
-		mlog.FieldPartitionID(at.req.GetPartitionID()), mlog.FieldFieldID(at.req.GetFieldID()))
+		mlog.FieldPartitionID(at.req.GetPartitionID()), mlog.FieldFieldID(at.req.GetFieldID()),
+		mlog.String("fieldType", at.req.GetFieldType().String()))
 
-	log.Info(ctx, "Begin to build analyze task")
+	log.Info(ctx, "Begin to execute analyze task")
 
-	analyzeInfo := buildAnalyzeInfo(at.req)
+	if at.req.GetCandidateSnapshot() != nil && (at.pluginContext != nil || len(at.req.GetPluginContext()) > 0) {
+		return merr.WrapErrParameterInvalidMsg("cluster index does not support CMEK-encrypted collections yet")
+	}
 
-	at.analyze, err = analyzecgowrapper.Analyze(ctx, analyzeInfo, at.pluginContext)
-	if err != nil {
-		log.Error(ctx, "failed to analyze data", mlog.Err(err))
-		return err
+	switch {
+	case at.req.GetCandidateSnapshot() == nil || clusterutil.IsVectorClusterDataType(at.req.GetFieldType()):
+		analyzeInfo := buildAnalyzeInfo(at.req)
+		var err error
+		at.analyze, err = analyzecgowrapper.Analyze(ctx, analyzeInfo, at.pluginContext)
+		if err != nil {
+			log.Error(ctx, "failed to analyze data", mlog.Err(err))
+			return err
+		}
+	case clusterutil.IsScalarClusterDataType(at.req.GetFieldType()):
+		pub, err := executeScalarClusterInit(ctx, at.cm, at.req)
+		if err != nil {
+			log.Error(ctx, "failed to initialize scalar cluster snapshot", mlog.Err(err))
+			return err
+		}
+		at.publishedSnapshot = pub
+	default:
+		return merr.WrapErrDataIntegrityMsg("unsupported Analyze field type %s", at.req.GetFieldType())
 	}
 
 	analyzeLatency := at.tr.RecordSpan()
@@ -216,35 +136,59 @@ func (at *analyzeTask) PostExecute(ctx context.Context) error {
 	log := mlog.With(mlog.String("clusterID", at.req.GetClusterID()),
 		mlog.Int64("TaskID", at.req.GetTaskID()), mlog.Int64("Collection", at.req.GetCollectionID()),
 		mlog.FieldPartitionID(at.req.GetPartitionID()), mlog.FieldFieldID(at.req.GetFieldID()))
-	gc := func() {
-		if err := at.analyze.Delete(); err != nil {
-			log.Error(ctx, "indexBuildTask Execute CIndexDelete failed", mlog.Err(err))
+	defer func() {
+		if at.analyze != nil {
+			if err := at.analyze.Delete(); err != nil {
+				log.Error(ctx, "analyzeTask Delete failed", mlog.Err(err))
+			}
+			at.analyze = nil
 		}
-	}
-	defer gc()
+	}()
 
-	centroidsFile, _, _, _, err := at.analyze.GetResult(len(at.req.GetSegmentStats()))
-	if err != nil {
-		log.Error(ctx, "failed to upload index", mlog.Err(err))
-		return err
+	var centroidsFile string
+	published := at.publishedSnapshot
+	if at.req.GetCandidateSnapshot() == nil {
+		var err error
+		centroidsFile, _, _, _, err = at.analyze.GetResult(len(at.req.GetSegmentStats()))
+		if err != nil {
+			log.Error(ctx, "failed to get legacy analyze result", mlog.Err(err))
+			return err
+		}
+	} else if clusterutil.IsVectorClusterDataType(at.req.GetFieldType()) {
+		if at.pluginContext != nil || len(at.req.GetPluginContext()) > 0 {
+			return merr.WrapErrParameterInvalidMsg("cluster index does not support CMEK-encrypted collections yet")
+		}
+		centroidsFP32, groupOffsets, trainedDim, err := at.analyze.GetClusterInitResult()
+		if err != nil {
+			log.Error(ctx, "failed to get analyze cluster init result", mlog.Err(err))
+			return err
+		}
+		published, centroidsFile, err = buildInitialVectorClusterSnapshot(ctx, at.cm, at.req, centroidsFP32, groupOffsets, trainedDim)
+		if err != nil {
+			log.Error(ctx, "failed to build initial V=1 vector cluster snapshot", mlog.Err(err))
+			return err
+		}
+		at.publishedSnapshot = published
 	}
-	log.Info(ctx, "analyze result", mlog.String("centroidsFile", centroidsFile))
 
 	at.manager.StoreAnalyzeFilesAndStatistic(at.req.GetClusterID(),
 		at.req.GetTaskID(),
 		at.info,
-		centroidsFile)
-	at.tr.Elapse("index building all done")
-	log.Info(ctx, "Successfully save analyze files")
+		centroidsFile,
+		published)
+	at.tr.Elapse("analyze task all done")
+	log.Info(ctx, "Successfully completed analyze task",
+		mlog.Bool("published", published != nil),
+		mlog.String("centroidsFile", centroidsFile))
 	return nil
 }
 
 func (at *analyzeTask) OnEnqueue(ctx context.Context) error {
 	at.queueDur = 0
 	at.tr.RecordSpan()
-
 	mlog.Info(ctx, "analyzeTask enqueued", mlog.String("clusterID", at.req.GetClusterID()),
-		mlog.Int64("TaskID", at.req.GetTaskID()))
+		mlog.Int64("TaskID", at.req.GetTaskID()),
+		mlog.String("fieldType", at.req.GetFieldType().String()))
 	return nil
 }
 
@@ -257,15 +201,13 @@ func (at *analyzeTask) GetState() indexpb.JobState {
 }
 
 func (at *analyzeTask) Reset() {
-	// Reset runs from processTask's deferred cleanup on every exit path, including
-	// the canceled one where PostExecute -- the only other place that releases the
-	// analyze object -- is skipped. Delete is idempotent.
 	if at.analyze != nil {
 		if err := at.analyze.Delete(); err != nil {
 			mlog.Warn(at.ctx, "failed to release analyze object on task reset", mlog.Err(err))
 		}
 		at.analyze = nil
 	}
+	at.publishedSnapshot = nil
 	at.ident = ""
 	at.ctx = nil
 	at.cancel = nil
@@ -273,5 +215,6 @@ func (at *analyzeTask) Reset() {
 	at.tr = nil
 	at.queueDur = 0
 	at.manager = nil
+	at.cm = nil
 	at.pluginContext = nil
 }

@@ -978,6 +978,30 @@ func (node *DataNode) CreateTask(ctx context.Context, request *workerpb.CreateTa
 			return merr.Status(err), nil
 		}
 		return node.createAnalyzeTask(ctx, req, resource)
+	case taskcommon.ClusterStatsRefresh:
+		req := &workerpb.ClusterRefreshRequest{}
+		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
+			return invalidTaskPayload("ClusterRefresh", err), nil
+		}
+		clusterID, err := properties.GetClusterID()
+		if err != nil {
+			return merr.Status(merr.Wrap(err, "invalid cluster id")), nil
+		}
+		if req.GetClusterID() == "" {
+			req.ClusterID = clusterID
+		} else if req.GetClusterID() != clusterID {
+			return merr.Status(merr.WrapErrServiceInternalMsg("cluster refresh task clusterID mismatch")), nil
+		}
+		taskID, err := properties.GetTaskID()
+		if err != nil {
+			return merr.Status(merr.Wrap(err, "invalid task id")), nil
+		}
+		if req.GetTaskId() == 0 {
+			req.TaskId = taskID
+		} else if req.GetTaskId() != taskID {
+			return merr.Status(merr.WrapErrServiceInternalMsg("cluster refresh task taskID mismatch")), nil
+		}
+		return node.createClusterRefreshTask(ctx, req, resource)
 	case taskcommon.RefreshExternalCollection:
 		req := &datapb.RefreshExternalCollectionTaskRequest{}
 		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
@@ -1183,6 +1207,8 @@ func (node *DataNode) QueryTask(ctx context.Context, request *workerpb.QueryTask
 			resProperties.AppendReason(results[0].GetFailReason())
 		}
 		return wrapQueryTaskResult(resp, resProperties)
+	case taskcommon.ClusterStatsRefresh:
+		return node.queryClusterRefreshTask(ctx, clusterID, taskID)
 	case taskcommon.RefreshExternalCollection:
 		// Query task state from external collection manager
 		info := node.externalCollectionManager.Get(clusterID, taskID)
@@ -1297,6 +1323,12 @@ func (node *DataNode) DropTask(ctx context.Context, request *workerpb.DropTaskRe
 			TaskIDs:   []int64{taskID},
 			JobType:   jobType,
 		})
+	case taskcommon.ClusterStatsRefresh:
+		clusterID, err := properties.GetClusterID()
+		if err != nil {
+			return merr.Status(err), nil
+		}
+		return node.dropClusterRefreshTask(ctx, clusterID, taskID)
 	case taskcommon.RefreshExternalCollection:
 		// Drop external collection task from external collection manager
 		clusterID, err := properties.GetClusterID()

@@ -21,8 +21,11 @@ import (
 	"fmt"
 	"strconv"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datanode/index"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -143,7 +146,6 @@ func (node *DataNode) createAnalyzeTask(ctx context.Context, req *workerpb.Analy
 		mlog.String("dataType", req.GetFieldType().String()),
 		mlog.Int64("version", req.GetVersion()),
 		mlog.Int64("dim", req.GetDim()),
-		mlog.Float64("trainSizeRatio", req.GetMaxTrainSizeRatio()),
 		mlog.Int64("numClusters", req.GetNumClusters()),
 		mlog.Int64("taskSlot", req.GetTaskSlot()),
 	)
@@ -157,11 +159,19 @@ func (node *DataNode) createAnalyzeTask(ctx context.Context, req *workerpb.Analy
 		return merr.Status(err), nil
 	}
 
+	var cm storage.ChunkManager
+	if req.GetCandidateSnapshot() != nil && node.storageFactory != nil {
+		cm, err = node.storageFactory.NewChunkManager(node.ctx, req.GetStorageConfig())
+		if err != nil {
+			return merr.Status(err), nil
+		}
+	}
 	taskCtx, taskCancel := context.WithCancel(node.ctx)
 	key := index.Key{ClusterID: req.GetClusterID(), TaskID: req.GetTaskID()}
 	info := &index.AnalyzeTaskInfo{
-		Cancel: taskCancel,
-		State:  indexpb.JobState_JobStateInProgress,
+		Version: req.GetVersion(),
+		Cancel:  taskCancel,
+		State:   indexpb.JobState_JobStateInProgress,
 	}
 	if oldInfo := node.taskManager.LoadOrStoreAnalyzeTask(key.ClusterID, key.TaskID, info); oldInfo != nil {
 		taskCancel()
@@ -170,7 +180,7 @@ func (node *DataNode) createAnalyzeTask(ctx context.Context, req *workerpb.Analy
 		mlog.Warn(context.TODO(), "duplicated analyze task", mlog.Err(err))
 		return merr.Status(err), nil
 	}
-	t := index.NewAnalyzeTask(taskCtx, taskCancel, req, node.taskManager, info, pluginContext, resource)
+	t := index.NewAnalyzeTask(taskCtx, taskCancel, req, cm, node.taskManager, info, pluginContext, resource)
 	ret := merr.Success()
 	if err := node.taskScheduler.TaskQueue.Enqueue(t); err != nil {
 		taskCancel()
@@ -182,6 +192,92 @@ func (node *DataNode) createAnalyzeTask(ctx context.Context, req *workerpb.Analy
 	}
 	mlog.Info(context.TODO(), "DataNode analyze job enqueued successfully")
 	return ret, nil
+}
+
+func (node *DataNode) createClusterRefreshTask(ctx context.Context, req *workerpb.ClusterRefreshRequest, resource taskcommon.Resource) (*commonpb.Status, error) {
+	scope := req.GetExpectedSnapshot().GetScope()
+	mlog.Info(ctx, "receive cluster refresh job",
+		mlog.String("clusterID", req.GetClusterID()),
+		mlog.FieldTaskID(req.GetTaskId()),
+		mlog.FieldCollectionID(scope.GetCollectionId()),
+		mlog.FieldPartitionID(scope.GetPartitionId()),
+		mlog.FieldFieldID(scope.GetFieldId()),
+		mlog.Int64("version", req.GetVersion()),
+		mlog.Int64("taskSlot", req.GetTaskSlot()),
+	)
+	if req.GetTaskSlot() <= 0 {
+		req.TaskSlot = 65535
+	}
+	if node.storageFactory == nil {
+		return merr.Status(merr.WrapErrServiceInternalMsg("missing storageFactory for cluster refresh task")), nil
+	}
+	cm, err := node.storageFactory.NewChunkManager(node.ctx, req.GetStorageConfig())
+	if err != nil {
+		return merr.Status(err), nil
+	}
+	taskCtx, taskCancel := context.WithCancel(node.ctx)
+	key := index.Key{ClusterID: req.GetClusterID(), TaskID: req.GetTaskId()}
+	info := &index.ClusterRefreshTaskInfo{
+		Version: req.GetVersion(),
+		Cancel:  taskCancel,
+		State:   indexpb.JobState_JobStateInProgress,
+	}
+	if oldInfo := node.taskManager.LoadOrStoreClusterRefreshTask(key.ClusterID, key.TaskID, info); oldInfo != nil {
+		taskCancel()
+		err := merr.WrapErrTaskDuplicate(taskcommon.ClusterStatsRefresh,
+			fmt.Sprintf("cluster refresh task already existed with %s-%d", req.GetClusterID(), req.GetTaskId()))
+		mlog.Warn(ctx, "duplicated cluster refresh task", mlog.Err(err))
+		return merr.Status(err), nil
+	}
+	t := index.NewClusterRefreshTask(taskCtx, taskCancel, req, cm, node.taskManager, info, nil, resource)
+	if err := node.taskScheduler.TaskQueue.Enqueue(t); err != nil {
+		taskCancel()
+		t.Reset()
+		node.taskManager.RemoveClusterRefreshTask(key, info)
+		mlog.Warn(ctx, "DataNode failed to schedule cluster refresh", mlog.Err(err))
+		return merr.Status(err), nil
+	}
+	mlog.Info(ctx, "DataNode cluster refresh job enqueued successfully")
+	return merr.Success(), nil
+}
+
+func (node *DataNode) queryClusterRefreshTask(ctx context.Context, clusterID string, taskID int64) (*workerpb.QueryTaskResponse, error) {
+	info := node.taskManager.GetClusterRefreshTaskInfo(clusterID, taskID)
+	if info == nil {
+		return &workerpb.QueryTaskResponse{
+			Status: merr.Status(merr.WrapErrServiceInternalMsg("cluster refresh task '%d' not found", taskID)),
+		}, nil
+	}
+	res := &workerpb.ClusterRefreshResult{
+		TaskId:            taskID,
+		Version:           info.Version,
+		State:             info.State,
+		FailReason:        info.FailReason,
+		PublishedSnapshot: info.PublishedSnapshot,
+		Operations:        info.Operations,
+	}
+	payload, err := proto.Marshal(res)
+	if err != nil {
+		return &workerpb.QueryTaskResponse{Status: merr.Status(err)}, nil
+	}
+	resProperties := taskcommon.NewProperties(nil)
+	resProperties.AppendTaskState(info.State)
+	resProperties.AppendReason(info.FailReason)
+	return &workerpb.QueryTaskResponse{
+		Status:     merr.Success(),
+		Payload:    payload,
+		Properties: resProperties,
+	}, nil
+}
+
+func (node *DataNode) dropClusterRefreshTask(ctx context.Context, clusterID string, taskID int64) (*commonpb.Status, error) {
+	infos := node.taskManager.DeleteClusterRefreshTaskInfos(ctx, []index.Key{{ClusterID: clusterID, TaskID: taskID}})
+	for _, info := range infos {
+		if info.Cancel != nil {
+			info.Cancel()
+		}
+	}
+	return merr.Success(), nil
 }
 
 func (node *DataNode) createStatsTask(ctx context.Context, req *workerpb.CreateStatsRequest, resource taskcommon.Resource) (*commonpb.Status, error) {
@@ -285,10 +381,12 @@ func (node *DataNode) queryAnalyzeTask(ctx context.Context, req *workerpb.QueryJ
 		info := node.taskManager.GetAnalyzeTaskInfo(req.GetClusterID(), taskID)
 		if info != nil {
 			results = append(results, &workerpb.AnalyzeResult{
-				TaskID:        taskID,
-				State:         info.State,
-				FailReason:    info.FailReason,
-				CentroidsFile: info.CentroidsFile,
+				TaskID:            taskID,
+				State:             info.State,
+				FailReason:        info.FailReason,
+				Version:           info.Version,
+				CentroidsFile:     info.CentroidsFile,
+				PublishedSnapshot: info.PublishedSnapshot,
 			})
 		}
 	}
