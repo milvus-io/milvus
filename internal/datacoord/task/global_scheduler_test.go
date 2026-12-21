@@ -1872,3 +1872,56 @@ func TestGlobalScheduler_StopJoinsInFlightQueryBeforePublication(t *testing.T) {
 		})
 	}
 }
+
+func TestGlobalScheduler_PublicationRetryToInProgressReservesIndexSlot(t *testing.T) {
+	s, limit := admissionScheduler(t)
+	defer s.Stop()
+	s.queryPollInterval = 0
+	limit(1)
+
+	recovered := newPublicationTestTask(t, 1)
+	recovered.state = taskcommon.Retry
+	recovered.publish = func() {
+		// Transient publication failure keeps the worker result by flipping Retry to InProgress.
+		recovered.state = taskcommon.InProgress
+	}
+	s.Enqueue(recovered)
+	require.False(t, s.indexSlots.blocked(), "recovered Retry does not hold an index slot before transitioning to InProgress")
+
+	// First async publication fails transiently and moves the task to InProgress: must reserve a slot.
+	checkPublicationRound(t, s.check)
+	s.publishWG.Wait()
+	require.Equal(t, 1, recovered.queries)
+	require.True(t, s.runningTasks.Contain(1))
+	require.True(t, s.indexSlots.blocked(), "Retry->InProgress transition must count toward maxInProgressIndexTasks")
+
+	next := newBuild(2)
+	s.Enqueue(next)
+	s.schedule()
+	require.Zero(t, next.creates, "new index build must stay blocked while recovered task holds the sole slot")
+	require.NotNil(t, s.pendingTasks.Get(2))
+
+	// A repeated transient InProgress round keeps the reservation idempotent.
+	checkPublicationRound(t, s.check)
+	s.publishWG.Wait()
+	require.Equal(t, 2, recovered.queries)
+	require.True(t, s.indexSlots.blocked())
+	s.schedule()
+	require.Zero(t, next.creates)
+
+	// Once publication reaches a terminal state, finishCheck drops the worker task and releases the slot.
+	recovered.publish = func() {
+		recovered.state = taskcommon.Finished
+	}
+	recovered.EXPECT().DropTaskOnWorker(s.cluster).Return().Once()
+	checkPublicationRound(t, s.check)
+	s.publishWG.Wait()
+	require.Equal(t, 3, recovered.queries)
+	require.False(t, s.tasks.Contain(1))
+	require.False(t, s.indexSlots.blocked())
+
+	// The queued index build is now admitted.
+	s.schedule()
+	require.Equal(t, 1, next.creates)
+	require.True(t, s.indexSlots.blocked())
+}
