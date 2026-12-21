@@ -45,7 +45,8 @@ func handleResult(result C.LoonFFIResult) error {
 		return nil
 	}
 	message := C.GoString(C.loon_ffi_get_errmsg(&result))
-	if C.loon_ffi_is_retryable_errcode(result.err_code) != 0 {
+	if C.loon_ffi_is_retryable_errcode(result.err_code) != 0 ||
+		(result.err_code == C.loon_errcode_arrow && objectstorage.IsTransientLoonArrowError(message)) {
 		return merr.Wrapf(objectstorage.ErrLoonTransient, "manifest operation failed (code=%d): %s", int(result.err_code), message)
 	}
 	return merr.Wrapf(objectstorage.ErrLoonPermanent, "manifest operation failed (code=%d): %s", int(result.err_code), message)

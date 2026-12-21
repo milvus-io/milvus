@@ -468,8 +468,12 @@ func HandleLoonFFIResult(ffiResult C.LoonFFIResult) error {
 		// flattening every failure to transient: the producer's own
 		// loon_ffi_is_retryable_errcode decides, so a 404/access-denied/
 		// corrupt-data failure stops retry loops instead of spinning them.
+		// For uncategorized LOON_ARROW_ERROR (code 3), apply the narrow
+		// consumer-side fallback until milvus-storage classifies S3
+		// IncompleteBody upstream (#57103).
 		code := int32(ffiResult.err_code)
-		if C.loon_ffi_is_retryable_errcode(C.int(code)) != 0 {
+		if C.loon_ffi_is_retryable_errcode(C.int(code)) != 0 ||
+			(code == int32(C.loon_errcode_arrow) && objectstorage.IsTransientLoonArrowError(errStr)) {
 			return merr.Wrapf(ErrLoonTransient,
 				"FFI operation failed (code=%d): %s", code, errStr)
 		}

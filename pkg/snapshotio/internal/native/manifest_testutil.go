@@ -108,3 +108,17 @@ func projectSyntheticLobManifest(lobFiles []LobFileInfo, opts syntheticNativeLob
 
 	return ProjectManifestFiles(unsafe.Pointer(&manifest), "test-manifest")
 }
+
+var (
+	testLoonArrow        = C.loon_errcode_arrow
+	testLoonAccessDenied = C.loon_errcode_aws_access_denied
+	testLoonNetwork      = C.loon_errcode_transient_network
+)
+
+func testLoonResult(code C.int, message string) C.LoonFFIResult {
+	return C.LoonFFIResult{err_code: code, message: C.CString(message)}
+}
+
+func testLoonSuccess() C.LoonFFIResult {
+	return C.LoonFFIResult{}
+}

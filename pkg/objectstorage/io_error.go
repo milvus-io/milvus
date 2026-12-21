@@ -60,6 +60,8 @@ const (
 	minioInvalidRange   = "InvalidRange"
 	minioEntityTooLarge = "EntityTooLarge"
 	minioMaxMessage     = "MaxMessageLengthExceeded"
+	minioIncompleteBody = "IncompleteBody"
+	minioRequestTimeout = "RequestTimeout"
 	// Aliyun OSS specific error codes (S3-compatible, via MinIO client)
 	// #nosec G101 -- cloud provider error code constants, not credentials.
 	ossSecurityTokenExpired = "SecurityTokenExpired"
@@ -124,6 +126,10 @@ func ToMilvusIoError(fileName string, err error) error {
 			return merr.WrapErrIoInvalidRange(fileName, err)
 		case minioEntityTooLarge, minioMaxMessage:
 			return merr.WrapErrIoEntityTooLarge(fileName, err)
+		case minioIncompleteBody:
+			return merr.WrapErrIoUnexpectEOF(fileName, err)
+		case minioRequestTimeout:
+			return merr.WrapErrServiceUnavailableErr(err, "object storage %s", fileName)
 		default:
 			return classifyHTTPStatusError(fileName, minioErr.StatusCode, err)
 		}
