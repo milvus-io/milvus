@@ -163,14 +163,23 @@ type metaCacheShard struct {
 	// Multi-batch trim state (protected by mu):
 	// trimTarget preserves the 95% low watermark across bounded batches so
 	// trimming converges all the way to lowWatermark rather than stopping at cap.
+	// trimGen records the MetaCache.trimGen epoch that started this trim cycle so
+	// any dynamic config change (cap raise, disable, zero) invalidates stale state.
 	// zeroEvictBatches counts consecutive scan-budget-exhausted batches with zero
 	// evictions so sustained between-batch re-heating cannot livelock trimming.
 	trimTarget       int64
+	trimGen          uint64
 	zeroEvictBatches int
 
 	// Map shrink peak watermarks
 	peakCollLen int
 	peakPartLen int
+}
+
+func (s *metaCacheShard) resetTrimStateLocked(gen uint64) {
+	s.trimTarget = 0
+	s.zeroEvictBatches = 0
+	s.trimGen = gen
 }
 
 func (s *metaCacheShard) ensureInitLocked() {
@@ -284,6 +293,17 @@ func recordEvictionMetric(cacheType, reason string) {
 	metrics.ProxyMetaCacheEvictionsTotal.WithLabelValues(paramtable.GetStringNodeID(), cacheType, reason).Inc()
 }
 
+func (m *MetaCache) loadMetaCachePolicyWithGen() (metaCachePolicy, uint64) {
+	gen1 := m.trimGen.Load()
+	policy := loadMetaCachePolicy()
+	gen2 := m.trimGen.Load()
+	if gen1 != gen2 {
+		// Config changed mid-read; configHandler is scheduling a fresh pass.
+		return metaCachePolicy{}, gen2
+	}
+	return policy, gen1
+}
+
 // evictShardBoundedLocked enforces the per-shard collection-count cap with 95%
 // low-watermark hysteresis, self-eviction protection for keepID, and bounded
 // per-call work (at most maxEvict evictions and maxScanSteps queue steps) so
@@ -297,33 +317,22 @@ func (m *MetaCache) evictShardBoundedLocked(
 	maxEvict int,
 	maxScanSteps int,
 ) (evictedCount int, remaining bool) {
-	policy := loadMetaCachePolicy()
+	policy, curGen := m.loadMetaCachePolicyWithGen()
 	if !policy.evictionEnabled || policy.shardMaxEntries <= 0 {
-		shard.trimTarget = 0
-		shard.zeroEvictBatches = 0
+		shard.resetTrimStateLocked(curGen)
 		return 0, false
 	}
 
 	curLen := int64(len(shard.collections))
 	wm := lowWatermark(policy.shardMaxEntries)
+	if shard.trimTarget > 0 && (shard.trimGen != curGen || shard.trimTarget != wm) {
+		shard.resetTrimStateLocked(curGen)
+	}
 	if curLen > policy.shardMaxEntries {
 		shard.trimTarget = wm
-	} else if shard.trimTarget > 0 {
-		if curLen <= wm {
-			shard.trimTarget = 0
-			shard.zeroEvictBatches = 0
-			return 0, false
-		}
-		if wm < shard.trimTarget {
-			shard.trimTarget = wm
-		}
-		if curLen <= shard.trimTarget {
-			shard.trimTarget = 0
-			shard.zeroEvictBatches = 0
-			return 0, false
-		}
-	} else {
-		shard.zeroEvictBatches = 0
+		shard.trimGen = curGen
+	} else if shard.trimTarget == 0 || curLen <= shard.trimTarget {
+		shard.resetTrimStateLocked(curGen)
 		return 0, false
 	}
 
@@ -373,8 +382,7 @@ func (m *MetaCache) evictShardBoundedLocked(
 
 	stillNeedsTrim := int64(len(shard.collections)) > targetEntries && hasEvictable()
 	if !stillNeedsTrim {
-		shard.trimTarget = 0
-		shard.zeroEvictBatches = 0
+		shard.resetTrimStateLocked(curGen)
 		return evictedCount, false
 	}
 
@@ -500,19 +508,45 @@ func (m *MetaCache) runTrimLoop() {
 			default:
 			}
 
-			policy := loadMetaCachePolicy()
+			policy, curGen := m.loadMetaCachePolicyWithGen()
+			shard := &m.shards[i]
 			if !policy.evictionEnabled || policy.shardMaxEntries <= 0 {
 				more = false
-				break
+				// Clear any stale multi-batch trim state using only shard.mu (never idxMu).
+				shard.mu.RLock()
+				hasStale := shard.trimTarget != 0 || shard.zeroEvictBatches != 0
+				shard.mu.RUnlock()
+				if hasStale {
+					shard.mu.Lock()
+					if shard.trimTarget != 0 || shard.zeroEvictBatches != 0 {
+						shard.resetTrimStateLocked(curGen)
+					}
+					shard.mu.Unlock()
+				}
+				continue
 			}
 
-			shard := &m.shards[i]
-			// O(1) fast path: skip shards already within cap and not mid-trim without touching idxMu.
+			wm := lowWatermark(policy.shardMaxEntries)
+			// O(1) fast path: skip shards already within cap and not actively mid-trim
+			// without touching idxMu, while clearing any stale trim state under shard.mu.
 			shard.mu.RLock()
 			curLen := int64(len(shard.collections))
-			needsTrim := curLen > policy.shardMaxEntries || (shard.trimTarget > 0 && curLen > shard.trimTarget)
+			staleTrim := shard.trimTarget > 0 && (shard.trimGen != curGen || shard.trimTarget != wm)
+			hasStaleZero := shard.trimTarget == 0 && shard.zeroEvictBatches != 0
+			activeTrim := shard.trimTarget > 0 && shard.trimGen == curGen && shard.trimTarget == wm && curLen > shard.trimTarget
+			needsTrim := curLen > policy.shardMaxEntries || activeTrim
 			shard.mu.RUnlock()
 			if !needsTrim {
+				if staleTrim || hasStaleZero {
+					shard.mu.Lock()
+					curLen = int64(len(shard.collections))
+					staleNow := (shard.trimTarget > 0 && (shard.trimGen != curGen || shard.trimTarget != wm)) ||
+						(shard.trimTarget == 0 && shard.zeroEvictBatches != 0)
+					if curLen <= policy.shardMaxEntries && staleNow {
+						shard.resetTrimStateLocked(curGen)
+					}
+					shard.mu.Unlock()
+				}
 				continue
 			}
 

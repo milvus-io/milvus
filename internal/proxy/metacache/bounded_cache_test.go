@@ -329,6 +329,16 @@ func TestS3FIFO_HotMainQueueEviction(t *testing.T) {
 
 		cache, err := NewMetaCache(root)
 		require.NoError(t, err)
+
+		// Register cleanup in LIFO order so any assertion failure first unblocks
+		// barriers and stops readers, then Close() drains runTrimLoop, and only
+		// after all goroutines exit clears testHookAfterTrimBatch.
+		var cleanupHook func()
+		defer func() {
+			if cleanupHook != nil {
+				cleanupHook()
+			}
+		}()
 		defer cache.Close()
 
 		ctx := t.Context()
@@ -375,6 +385,16 @@ func TestS3FIFO_HotMainQueueEviction(t *testing.T) {
 
 		cache, err := NewMetaCache(root)
 		require.NoError(t, err)
+
+		// Register cleanup in LIFO order so any assertion failure first unblocks
+		// barriers and stops readers, then Close() drains runTrimLoop, and only
+		// after all goroutines exit clears testHookAfterTrimBatch.
+		var cleanupHook func()
+		defer func() {
+			if cleanupHook != nil {
+				cleanupHook()
+			}
+		}()
 		defer cache.Close()
 
 		ctx := t.Context()
@@ -430,6 +450,16 @@ func TestS3FIFO_HotMainQueueEviction(t *testing.T) {
 
 		cache, err := NewMetaCache(root)
 		require.NoError(t, err)
+
+		// Register cleanup in LIFO order so any assertion failure first unblocks
+		// barriers and stops readers, then Close() drains runTrimLoop, and only
+		// after all goroutines exit clears testHookAfterTrimBatch.
+		var cleanupHook func()
+		defer func() {
+			if cleanupHook != nil {
+				cleanupHook()
+			}
+		}()
 		defer cache.Close()
 
 		ctx := t.Context()
@@ -843,6 +873,16 @@ func TestMetaCache_CapacityLimitAndSelfEvictionGuard(t *testing.T) {
 
 		cache, err := NewMetaCache(root)
 		require.NoError(t, err)
+
+		// Register cleanup in LIFO order so any assertion failure first unblocks
+		// barriers and stops readers, then Close() drains runTrimLoop, and only
+		// after all goroutines exit clears testHookAfterTrimBatch.
+		var cleanupHook func()
+		defer func() {
+			if cleanupHook != nil {
+				cleanupHook()
+			}
+		}()
 		defer cache.Close()
 
 		nodeID := paramtable.GetStringNodeID()
@@ -895,6 +935,16 @@ func TestMetaCache_CapacityLimitAndSelfEvictionGuard(t *testing.T) {
 
 		cache, err := NewMetaCache(root)
 		require.NoError(t, err)
+
+		// Register cleanup in LIFO order so any assertion failure first unblocks
+		// barriers and stops readers, then Close() drains runTrimLoop, and only
+		// after all goroutines exit clears testHookAfterTrimBatch.
+		var cleanupHook func()
+		defer func() {
+			if cleanupHook != nil {
+				cleanupHook()
+			}
+		}()
 		defer cache.Close()
 
 		id1, err := cache.GetCollectionID(t.Context(), "default", "first")
@@ -917,6 +967,16 @@ func TestMetaCache_ShardMapLowWatermarkShrink(t *testing.T) {
 		root := mocks.NewMockMixCoordClient(t)
 		cache, err := NewMetaCache(root)
 		require.NoError(t, err)
+
+		// Register cleanup in LIFO order so any assertion failure first unblocks
+		// barriers and stops readers, then Close() drains runTrimLoop, and only
+		// after all goroutines exit clears testHookAfterTrimBatch.
+		var cleanupHook func()
+		defer func() {
+			if cleanupHook != nil {
+				cleanupHook()
+			}
+		}()
 		defer cache.Close()
 
 		ids := idsForShard(0, mapShrinkMinPeak+10)
@@ -958,6 +1018,16 @@ func TestMetaCache_ShardMapLowWatermarkShrink(t *testing.T) {
 		root := mocks.NewMockMixCoordClient(t)
 		cache, err := NewMetaCache(root)
 		require.NoError(t, err)
+
+		// Register cleanup in LIFO order so any assertion failure first unblocks
+		// barriers and stops readers, then Close() drains runTrimLoop, and only
+		// after all goroutines exit clears testHookAfterTrimBatch.
+		var cleanupHook func()
+		defer func() {
+			if cleanupHook != nil {
+				cleanupHook()
+			}
+		}()
 		defer cache.Close()
 
 		ids := idsForShard(1, mapShrinkMinPeak+10)
@@ -1014,6 +1084,16 @@ func TestMetaCache_FourLocalBugFixes(t *testing.T) {
 
 		cache, err := NewMetaCache(root)
 		require.NoError(t, err)
+
+		// Register cleanup in LIFO order so any assertion failure first unblocks
+		// barriers and stops readers, then Close() drains runTrimLoop, and only
+		// after all goroutines exit clears testHookAfterTrimBatch.
+		var cleanupHook func()
+		defer func() {
+			if cleanupHook != nil {
+				cleanupHook()
+			}
+		}()
 		defer cache.Close()
 
 		ctx := t.Context()
@@ -1033,6 +1113,16 @@ func TestMetaCache_FourLocalBugFixes(t *testing.T) {
 		root := mocks.NewMockMixCoordClient(t)
 		cache, err := NewMetaCache(root)
 		require.NoError(t, err)
+
+		// Register cleanup in LIFO order so any assertion failure first unblocks
+		// barriers and stops readers, then Close() drains runTrimLoop, and only
+		// after all goroutines exit clears testHookAfterTrimBatch.
+		var cleanupHook func()
+		defer func() {
+			if cleanupHook != nil {
+				cleanupHook()
+			}
+		}()
 		defer cache.Close()
 
 		cache.SeedCollectionForTest("db_alias", "c1", 101, "a1", "a2")
@@ -1054,6 +1144,16 @@ func TestMetaCache_FourLocalBugFixes(t *testing.T) {
 
 		cache, err := NewMetaCache(root)
 		require.NoError(t, err)
+
+		// Register cleanup in LIFO order so any assertion failure first unblocks
+		// barriers and stops readers, then Close() drains runTrimLoop, and only
+		// after all goroutines exit clears testHookAfterTrimBatch.
+		var cleanupHook func()
+		defer func() {
+			if cleanupHook != nil {
+				cleanupHook()
+			}
+		}()
 		defer cache.Close()
 
 		ctx := t.Context()
@@ -1085,6 +1185,16 @@ func TestMetaCache_FourLocalBugFixes(t *testing.T) {
 
 		cache, err := NewMetaCache(root)
 		require.NoError(t, err)
+
+		// Register cleanup in LIFO order so any assertion failure first unblocks
+		// barriers and stops readers, then Close() drains runTrimLoop, and only
+		// after all goroutines exit clears testHookAfterTrimBatch.
+		var cleanupHook func()
+		defer func() {
+			if cleanupHook != nil {
+				cleanupHook()
+			}
+		}()
 		defer cache.Close()
 
 		cache.SeedCollectionForTest("default", "part_metric_coll", 77)
@@ -1439,6 +1549,16 @@ func TestMetaCache_BoundedBatchTrimDoesNotStarveOtherShardReads(t *testing.T) {
 		root := mocks.NewMockMixCoordClient(t)
 		cache, err := NewMetaCache(root)
 		require.NoError(t, err)
+
+		// Register cleanup in LIFO order so any assertion failure first unblocks
+		// barriers and stops readers, then Close() drains runTrimLoop, and only
+		// after all goroutines exit clears testHookAfterTrimBatch.
+		var cleanupHook func()
+		defer func() {
+			if cleanupHook != nil {
+				cleanupHook()
+			}
+		}()
 		defer cache.Close()
 
 		const backlog = 512
@@ -1485,6 +1605,16 @@ func TestMetaCache_BoundedBatchTrimDoesNotStarveOtherShardReads(t *testing.T) {
 
 		cache, err := NewMetaCache(root)
 		require.NoError(t, err)
+
+		// Register cleanup in LIFO order so any assertion failure first unblocks
+		// barriers and stops readers, then Close() drains runTrimLoop, and only
+		// after all goroutines exit clears testHookAfterTrimBatch.
+		var cleanupHook func()
+		defer func() {
+			if cleanupHook != nil {
+				cleanupHook()
+			}
+		}()
 		defer cache.Close()
 
 		// Seed 4,096 hot entries into shard 0 (all in Main with freq=3 so trim takes multiple batches).
@@ -1523,7 +1653,11 @@ func TestMetaCache_BoundedBatchTrimDoesNotStarveOtherShardReads(t *testing.T) {
 		var batch1Hit atomic.Bool
 		batch1Done := make(chan struct{})
 		releaseBatch2 := make(chan struct{})
-		cleanupHook := cache.SetAfterTrimBatchHookForTest(func() {
+		var releaseOnce sync.Once
+		releaseTrimmer := func() { releaseOnce.Do(func() { close(releaseBatch2) }) }
+		defer releaseTrimmer()
+
+		cleanupHook = cache.SetAfterTrimBatchHookForTest(func() {
 			if batch1Hit.CompareAndSwap(false, true) {
 				close(batch1Done)
 				select {
@@ -1532,13 +1666,18 @@ func TestMetaCache_BoundedBatchTrimDoesNotStarveOtherShardReads(t *testing.T) {
 				}
 			}
 		})
-		defer cleanupHook()
 
 		// Continuously read other shards by name & alias (acquiring idxMu.RLock) while shard 0 trims.
 		stopReaders := make(chan struct{})
+		var stopReadersOnce sync.Once
+		stopAllReaders := func() { stopReadersOnce.Do(func() { close(stopReaders) }) }
 		var readHits atomic.Int64
 		readErrCh := make(chan error, 4)
 		var wg sync.WaitGroup
+		defer func() {
+			stopAllReaders()
+			wg.Wait()
+		}()
 		for r := 0; r < 4; r++ {
 			wg.Add(1)
 			go func(idx int) {
@@ -1577,7 +1716,11 @@ func TestMetaCache_BoundedBatchTrimDoesNotStarveOtherShardReads(t *testing.T) {
 
 		// Wait until batch 1 has run and trimmer is paused mid-trim, then prove
 		// cross-shard reads make progress while shard 0 still has substantial backlog.
-		<-batch1Done
+		select {
+		case <-batch1Done:
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "timed out waiting for trimmer batch 1")
+		}
 		shard0.mu.RLock()
 		midTrimLen := len(shard0.collections)
 		shard0.mu.RUnlock()
@@ -1589,7 +1732,7 @@ func TestMetaCache_BoundedBatchTrimDoesNotStarveOtherShardReads(t *testing.T) {
 		}, 5*time.Second, 2*time.Millisecond, "cross-shard name/alias reads must progress while backlog trim is active")
 
 		// Release batch 2+ and wait for shard 0 to converge down to 95% low watermark.
-		close(releaseBatch2)
+		releaseTrimmer()
 		require.Eventually(t, func() bool {
 			shard0.mu.RLock()
 			n := len(shard0.collections)
@@ -1598,7 +1741,7 @@ func TestMetaCache_BoundedBatchTrimDoesNotStarveOtherShardReads(t *testing.T) {
 			return n <= int(lowWatermark(2)) && target == 0 && !isTrimmerRunningForTest(cache)
 		}, 10*time.Second, 10*time.Millisecond, "shard 0 backlog of 4096 hot entries must converge to low watermark")
 
-		close(stopReaders)
+		stopAllReaders()
 		wg.Wait()
 		select {
 		case rErr := <-readErrCh:
@@ -1632,118 +1775,146 @@ func TestMetaCache_TrimmerLifecycleNoGoroutineLeakAndConcurrentClose(t *testing.
 	).Maybe()
 
 	for iter := 0; iter < 10; iter++ {
-		paramtable.Get().Save(cfg.MetaCacheEvictionEnabled.Key, "false")
-		paramtable.Get().Save(cfg.MetaCacheMaxCollections.Key, "100000")
+		func() {
+			paramtable.Get().Save(cfg.MetaCacheEvictionEnabled.Key, "false")
+			paramtable.Get().Save(cfg.MetaCacheMaxCollections.Key, "100000")
 
-		cache, err := NewMetaCache(root)
-		require.NoError(t, err)
-		require.False(t, isTrimmerRunningForTest(cache), "new MetaCache must have zero idle trimmer goroutines")
-		require.Len(t, mgr.Dispatcher.Get(cfg.MetaCacheEvictionEnabled.Key), baseEnabledSubs+1)
-		require.Len(t, mgr.Dispatcher.Get(cfg.MetaCacheMaxCollections.Key), baseMaxSubs+1)
+			cache, err := NewMetaCache(root)
+			require.NoError(t, err)
 
-		// Seed entries across shards so dynamic config flips do real multi-batch trim work.
-		for s := 0; s < 16; s++ {
-			for j, id := range idsForShard(s, 80) {
-				cache.SeedCollectionForTest("default", fmt.Sprintf("seed_%d_%d", s, j), id)
-			}
-		}
-
-		// Deterministic barrier: wait until trimmer is actively mid-trim and at least
-		// one fill has executed before racing duplicate Close() calls.
-		var midTrimOnce atomic.Bool
-		midTrimCh := make(chan struct{})
-		cleanupHook := cache.SetAfterTrimBatchHookForTest(func() {
-			if midTrimOnce.CompareAndSwap(false, true) {
-				close(midTrimCh)
-				<-cache.stopCh
-			}
-		})
-
-		// Deterministically enter runTrimLoop and pause right after batch 1.
-		paramtable.Get().Save(cfg.MetaCacheMaxCollections.Key, "64")
-		paramtable.Get().Save(cfg.MetaCacheEvictionEnabled.Key, "true")
-		<-midTrimCh
-
-		stop := make(chan struct{})
-		fillStarted := make(chan struct{})
-		var fillOnce atomic.Bool
-		fillErrCh := make(chan error, 1)
-		var wg sync.WaitGroup
-
-		// Goroutine 1: rapidly toggle dynamic config keys while trimmer is mid-flight.
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			caps := []string{"64", "256", "1024"}
-			for i := 0; ; i++ {
-				select {
-				case <-stop:
-					return
-				default:
+			// LIFO cleanup guarantees workers stop, Close() drains runTrimLoop,
+			// and only then the test hook is removed — even on early failure.
+			var cleanupHook func()
+			defer func() {
+				if cleanupHook != nil {
+					cleanupHook()
 				}
-				if i%2 == 0 {
-					paramtable.Get().Save(cfg.MetaCacheEvictionEnabled.Key, "true")
-				} else {
-					paramtable.Get().Save(cfg.MetaCacheEvictionEnabled.Key, "false")
-				}
-				paramtable.Get().Save(cfg.MetaCacheMaxCollections.Key, caps[i%len(caps)])
-			}
-		}()
+			}()
+			defer cache.Close()
 
-		// Goroutine 2: concurrent fills while config flips and Close() races.
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			ctx := context.Background()
-			for i := 0; ; i++ {
-				select {
-				case <-stop:
-					return
-				default:
+			require.False(t, isTrimmerRunningForTest(cache), "new MetaCache must have zero idle trimmer goroutines")
+			require.Len(t, mgr.Dispatcher.Get(cfg.MetaCacheEvictionEnabled.Key), baseEnabledSubs+1)
+			require.Len(t, mgr.Dispatcher.Get(cfg.MetaCacheMaxCollections.Key), baseMaxSubs+1)
+
+			// Seed entries across shards so dynamic config flips do real multi-batch trim work.
+			for s := 0; s < 16; s++ {
+				for j, id := range idsForShard(s, 80) {
+					cache.SeedCollectionForTest("default", fmt.Sprintf("seed_%d_%d", s, j), id)
 				}
-				if _, fillErr := cache.GetCollectionID(ctx, "default", fmt.Sprintf("lc_%d", i%32)); fillErr != nil {
+			}
+
+			// Deterministic barrier: wait until trimmer is actively mid-trim and at least
+			// one fill has executed before racing duplicate Close() calls.
+			var midTrimOnce atomic.Bool
+			midTrimCh := make(chan struct{})
+			cleanupHook = cache.SetAfterTrimBatchHookForTest(func() {
+				if midTrimOnce.CompareAndSwap(false, true) {
+					close(midTrimCh)
+					<-cache.stopCh
+				}
+			})
+
+			// Deterministically enter runTrimLoop and pause right after batch 1.
+			paramtable.Get().Save(cfg.MetaCacheMaxCollections.Key, "64")
+			paramtable.Get().Save(cfg.MetaCacheEvictionEnabled.Key, "true")
+			select {
+			case <-midTrimCh:
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "timed out waiting for trimmer batch 1")
+			}
+
+			stop := make(chan struct{})
+			var stopOnce sync.Once
+			stopWorkers := func() { stopOnce.Do(func() { close(stop) }) }
+			fillStarted := make(chan struct{})
+			var fillOnce atomic.Bool
+			fillErrCh := make(chan error, 1)
+			var wg sync.WaitGroup
+			defer func() {
+				stopWorkers()
+				wg.Wait()
+			}()
+
+			// Goroutine 1: rapidly toggle dynamic config keys while trimmer is mid-flight.
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				caps := []string{"64", "256", "1024"}
+				for i := 0; ; i++ {
 					select {
-					case fillErrCh <- fillErr:
+					case <-stop:
+						return
 					default:
 					}
-					return
+					if i%2 == 0 {
+						paramtable.Get().Save(cfg.MetaCacheEvictionEnabled.Key, "true")
+					} else {
+						paramtable.Get().Save(cfg.MetaCacheEvictionEnabled.Key, "false")
+					}
+					paramtable.Get().Save(cfg.MetaCacheMaxCollections.Key, caps[i%len(caps)])
 				}
-				if fillOnce.CompareAndSwap(false, true) {
-					close(fillStarted)
+			}()
+
+			// Goroutine 2: concurrent fills while config flips and Close() races.
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ctx := context.Background()
+				for i := 0; ; i++ {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					if _, fillErr := cache.GetCollectionID(ctx, "default", fmt.Sprintf("lc_%d", i%32)); fillErr != nil {
+						select {
+						case fillErrCh <- fillErr:
+						default:
+						}
+						return
+					}
+					if fillOnce.CompareAndSwap(false, true) {
+						close(fillStarted)
+					}
 				}
+			}()
+
+			select {
+			case <-fillStarted:
+			case fErr := <-fillErrCh:
+				require.NoError(t, fErr)
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "timed out waiting for concurrent fill to start")
 			}
+
+			// Concurrently call Close() twice while trimmer is paused mid-flight and config toggles & fills are active.
+			var closeWG sync.WaitGroup
+			closeWG.Add(2)
+			go func() {
+				defer closeWG.Done()
+				cache.Close()
+			}()
+			go func() {
+				defer closeWG.Done()
+				cache.Close()
+			}()
+			closeWG.Wait()
+
+			stopWorkers()
+			wg.Wait()
+
+			select {
+			case fErr := <-fillErrCh:
+				require.NoError(t, fErr)
+			default:
+			}
+			require.False(t, isTrimmerRunningForTest(cache), "trimmer must be stopped after Close()")
+			require.Len(t, mgr.Dispatcher.Get(cfg.MetaCacheEvictionEnabled.Key), baseEnabledSubs,
+				"Close() must unregister evictionEnabled watcher")
+			require.Len(t, mgr.Dispatcher.Get(cfg.MetaCacheMaxCollections.Key), baseMaxSubs,
+				"Close() must unregister maxCollections watcher")
+			assertCacheInvariants(t, cache)
 		}()
-
-		<-fillStarted
-
-		// Concurrently call Close() twice while trimmer is paused mid-flight and config toggles & fills are active.
-		var closeWG sync.WaitGroup
-		closeWG.Add(2)
-		go func() {
-			defer closeWG.Done()
-			cache.Close()
-		}()
-		go func() {
-			defer closeWG.Done()
-			cache.Close()
-		}()
-		closeWG.Wait()
-
-		close(stop)
-		wg.Wait()
-		cleanupHook()
-
-		select {
-		case fErr := <-fillErrCh:
-			require.NoError(t, fErr)
-		default:
-		}
-		require.False(t, isTrimmerRunningForTest(cache), "trimmer must be stopped after Close()")
-		require.Len(t, mgr.Dispatcher.Get(cfg.MetaCacheEvictionEnabled.Key), baseEnabledSubs,
-			"Close() must unregister evictionEnabled watcher")
-		require.Len(t, mgr.Dispatcher.Get(cfg.MetaCacheMaxCollections.Key), baseMaxSubs,
-			"Close() must unregister maxCollections watcher")
-		assertCacheInvariants(t, cache)
 	}
 }
 
@@ -2071,4 +2242,125 @@ func TestMetaCache_EvictScanStepsStrictlyBounded(t *testing.T) {
 
 	shard.mu.Unlock()
 	cache.idxMu.Unlock()
+}
+
+func TestMetaCache_DynamicRaiseDisableZeroClearsStaleTrimState(t *testing.T) {
+	cfg := &paramtable.Get().ProxyCfg
+
+	scenarios := []struct {
+		name      string
+		midSwitch func()
+	}{
+		{
+			name: "raise maxCollections directly from 64 to 4096",
+			midSwitch: func() {
+				paramtable.Get().Save(cfg.MetaCacheMaxCollections.Key, "4096") // 64 per shard, lowWatermark=60
+			},
+		},
+		{
+			name: "disable eviction then raise to 4096 then re-enable",
+			midSwitch: func() {
+				paramtable.Get().Save(cfg.MetaCacheEvictionEnabled.Key, "false")
+				paramtable.Get().Save(cfg.MetaCacheMaxCollections.Key, "4096")
+				paramtable.Get().Save(cfg.MetaCacheEvictionEnabled.Key, "true")
+			},
+		},
+		{
+			name: "zero maxCollections then restore to 4096",
+			midSwitch: func() {
+				paramtable.Get().Save(cfg.MetaCacheMaxCollections.Key, "0")
+				paramtable.Get().Save(cfg.MetaCacheMaxCollections.Key, "4096")
+			},
+		},
+	}
+
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			saveMetaCacheParams(t, map[string]string{
+				cfg.MetaCacheEvictionEnabled.Key: "false",
+				cfg.MetaCacheMaxCollections.Key:  "64", // 1 per shard
+			})
+
+			root := mocks.NewMockMixCoordClient(t)
+			cache, err := NewMetaCache(root)
+			require.NoError(t, err)
+
+			var cleanupHook func()
+			defer func() {
+				if cleanupHook != nil {
+					cleanupHook()
+				}
+			}()
+			defer cache.Close()
+
+			// Seed 128 collections into shard 0: batch 1 evicts 64 -> leaves 64 with trimTarget=1.
+			for i, id := range idsForShard(0, 128) {
+				cache.SeedCollectionForTest("default", fmt.Sprintf("raise_%d", i), id)
+			}
+
+			var pausedOnce atomic.Bool
+			pausedAfterBatch1 := make(chan struct{})
+			releaseBatch2 := make(chan struct{})
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(releaseBatch2) }) }
+			defer release()
+
+			cleanupHook = cache.SetAfterTrimBatchHookForTest(func() {
+				if pausedOnce.CompareAndSwap(false, true) {
+					close(pausedAfterBatch1)
+					select {
+					case <-releaseBatch2:
+					case <-cache.stopCh:
+					}
+				}
+			})
+
+			// Start trimming with cap=1/shard and pause right after batch 1 (128 -> 64).
+			paramtable.Get().Save(cfg.MetaCacheEvictionEnabled.Key, "true")
+			select {
+			case <-pausedAfterBatch1:
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "timed out waiting for batch 1 pause")
+			}
+
+			shard0 := &cache.shards[0]
+			shard0.mu.Lock()
+			require.Equal(t, 64, len(shard0.collections))
+			require.Equal(t, int64(1), shard0.trimTarget)
+			// Simulate non-zero zeroEvictBatches accumulated before the dynamic switch.
+			shard0.zeroEvictBatches = 2
+			shard0.mu.Unlock()
+
+			// Apply the dynamic config switch while paused between batches, then release.
+			sc.midSwitch()
+			release()
+
+			require.Eventually(t, func() bool {
+				shard0.mu.RLock()
+				target := shard0.trimTarget
+				zeros := shard0.zeroEvictBatches
+				shard0.mu.RUnlock()
+				return target == 0 && zeros == 0 && !isTrimmerRunningForTest(cache)
+			}, 5*time.Second, 5*time.Millisecond, "stale trimTarget and zeroEvictBatches must reset after dynamic switch")
+
+			shard0.mu.RLock()
+			remainingAfterRaise := len(shard0.collections)
+			shard0.mu.RUnlock()
+			require.GreaterOrEqual(t, remainingAfterRaise, int(lowWatermark(64)),
+				"must preserve all entries within raised cap (got %d, want >= 60)", remainingAfterRaise)
+			require.Equal(t, 64, remainingAfterRaise, "must perform zero unnecessary evictions after cap raised to 64/shard")
+
+			// Subsequent dynamic cap reduction back to 64 (1/shard) must still converge to 1 without any fill.
+			paramtable.Get().Save(cfg.MetaCacheMaxCollections.Key, "64")
+			require.Eventually(t, func() bool {
+				shard0.mu.RLock()
+				n := len(shard0.collections)
+				target := shard0.trimTarget
+				shard0.mu.RUnlock()
+				return n == 1 && target == 0 && !isTrimmerRunningForTest(cache)
+			}, 5*time.Second, 5*time.Millisecond, "subsequent cap reduction to 64 must still converge to 1 without any fill")
+
+			assertCacheInvariants(t, cache)
+		})
+	}
 }

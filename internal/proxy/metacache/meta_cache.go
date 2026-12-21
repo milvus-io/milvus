@@ -286,6 +286,7 @@ type MetaCache struct {
 	testHookAfterTrimBatch func()
 
 	// On-demand background trimmer state (leaf lock; zero idle goroutines).
+	trimGen       atomic.Uint64
 	trimMu        sync.Mutex
 	trimRunning   bool
 	trimPending   bool
@@ -314,6 +315,7 @@ func NewMetaCache(mixCoord types.MixCoordClient) (*MetaCache, error) {
 	metaCache.configHandler = config.NewHandler(
 		fmt.Sprintf("metacache.trim.%p", metaCache),
 		func(*config.Event) {
+			metaCache.trimGen.Add(1)
 			metaCache.scheduleTrim()
 		},
 	)
