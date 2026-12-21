@@ -80,7 +80,7 @@ func (c *frozenBatchCatalog) Update(ctx context.Context, actions ...metastore.Up
 	}
 	if len(actions) == 1 && actions[0].Type != metastore.ActionDelete {
 		if job, ok := actions[0].Entry.(*datapb.ExternalCollectionRefreshJob); ok {
-			if err := c.StubCatalog.SaveExternalCollectionRefreshJob(ctx, job); err != nil {
+			if err := c.SaveExternalCollectionRefreshJob(ctx, job); err != nil {
 				return err
 			}
 			if c.failJobSave != nil {
