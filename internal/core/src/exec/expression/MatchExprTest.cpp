@@ -5918,6 +5918,12 @@ TEST_P(MatchExprStructText,
         std::vector<bool> committed;
     };
     const std::vector<Expectation> compound_cases{
+        // The nested AND must preserve uncommitted text as UNKNOWN before
+        // the OR and the exact-count quantifier consume it.
+        {R"(match_exact(reviews, (text_match($[body], "nonexistent") && $[score] != 999) || $[score] == 1, threshold=1))",
+         {false, true, false, true, false},
+         {true, true, true, true, false},
+         {false, true, false, true, true}},
         {R"(match_any(reviews, text_match($[body], "nonexistent") || $[score] == 1))",
          {false, true, false, true, true},
          {true, true, true, true, true},

@@ -1716,7 +1716,11 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplForIndex() {
         return res;
     };
     const IndexInnerType& val = value_arg_.GetValue<IndexInnerType>();
-    auto res = ProcessIndexChunks<T>(execute_sub_batch, val);
+    auto res = ProcessIndexChunksImpl<T>(
+        execute_sub_batch,
+        false,
+        op_type == proto::plan::Equal ? &val : nullptr,
+        val);
     AssertInfo(res->size() == real_batch_size,
                "internal error: expr processed rows {} not equal "
                "expect batch size {}",

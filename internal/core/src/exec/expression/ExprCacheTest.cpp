@@ -97,6 +97,87 @@ AssertBitsEqual(const milvus::TargetBitmap& a, const milvus::TargetBitmap& b) {
 
 // ---- Updated existing ExprResCacheManager tests (disk-backed) ----
 
+TEST(ExprResCacheManagerTest, BorrowUntilAdmittedThenReturnPrivateBitmaps) {
+    using namespace milvus;
+    using namespace milvus::exec;
+    auto& manager = ExprResCacheManager::Instance();
+    ExprResCacheManager::SetEnabled(false);
+    manager.Clear();
+    CacheConfig config;
+    config.mode = CacheMode::Memory;
+    config.mem_max_bytes = 1U << 20;
+    config.materialization_max_bytes = 1U << 20;
+    config.compression_enabled = false;
+    config.admission_threshold = 2;
+    config.mem_min_eval_duration_us = 0;
+    ASSERT_TRUE(manager.SetConfig(config));
+    ExprResCacheManager::SetEnabled(true);
+
+    auto schema = std::make_shared<Schema>();
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    auto segment = segcore::CreateSealedSegment(schema, empty_index_meta, 9011);
+    auto snapshot = segment->CaptureReadSnapshot();
+    auto bits = std::make_shared<TargetBitmap>(65, true);
+    bits->reset(64);
+    int calls = 0;
+    auto evaluate = [&]() {
+        return ExprCacheHelper::GetOrCompute(
+            segment.get(),
+            snapshot.get(),
+            [] { return std::string("shared-posting"); },
+            65,
+            [&]() -> ExprCacheHelper::ComputeResult {
+                ++calls;
+                return {TargetBitmap{},
+                        TargetBitmap{},
+                        BitmapValidity::Share(ValidityKind::Mixed, bits),
+                        bits};
+            });
+    };
+    auto first = evaluate();
+    ASSERT_TRUE(first.column);
+    EXPECT_EQ(first.column->BitmapWords(), bits->data());
+    EXPECT_FALSE(first.column->ValidAt(64));
+    auto second = evaluate();
+    ASSERT_TRUE(second.result && second.valid);
+    second.result->reset(0);
+    second.valid->set(64);
+    auto hit = evaluate();
+    ASSERT_TRUE(hit.result && hit.valid);
+    EXPECT_TRUE((*hit.result)[0]);
+    EXPECT_FALSE((*hit.valid)[64]);
+    EXPECT_TRUE((*bits)[0]);
+    EXPECT_FALSE((*bits)[64]);
+    EXPECT_EQ(calls, 2);
+    manager.Clear();
+    ExprResCacheManager::SetEnabled(false);
+}
+
+TEST(ExprResCacheManagerTest, SharedMissChecksLatencyBeforeFrequency) {
+    auto& manager = ExprResCacheManager::Instance();
+    ExprResCacheManager::SetEnabled(true);
+    milvus::exec::CacheConfig config;
+    config.mode = milvus::exec::CacheMode::Memory;
+    config.mem_max_bytes = 1U << 20;
+    config.admission_threshold = 2;
+    config.mem_min_eval_duration_us = 100;
+    ASSERT_TRUE(manager.SetConfig(config));
+    manager.Clear();
+    milvus::test::ExprCacheKey key{9002, "shared:latency"};
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_FALSE(
+            manager.ObserveMiss(key, 65, SegmentType::Sealed, 0).admitted);
+    }
+    EXPECT_FALSE(
+        manager.ObserveMiss(key, 65, SegmentType::Sealed, 99).admitted);
+    EXPECT_FALSE(
+        manager.ObserveMiss(key, 65, SegmentType::Sealed, 100).admitted);
+    EXPECT_TRUE(
+        manager.ObserveMiss(key, 65, SegmentType::Sealed, 101).admitted);
+    manager.Clear();
+    ExprResCacheManager::SetEnabled(false);
+}
+
 TEST(ExprResCacheManagerTest, BestEffortBoundaryContainsCacheExceptions) {
     int calls = 0;
     EXPECT_TRUE(milvus::exec::RunExprCacheBestEffort([&]() { ++calls; }));
@@ -2131,9 +2212,13 @@ TEST(ExprResCacheManagerTest, CostAdmissionSkipsFastExpressions) {
     got.active_count = 128;
     ASSERT_TRUE(mgr.Get(k2, got));
 
-    // eval_duration_us=0 means skip cost check: admitted
+    // A measured zero fails the gate. An untimed value bypasses it.
     milvus::test::ExprCacheKey k3{300, "no_duration_expr"};
     v.eval_duration_us = 0;
+    mgr.Put(k3, v);
+    got.active_count = 128;
+    EXPECT_FALSE(mgr.Get(k3, got));
+    v.eval_duration_us.reset();
     mgr.Put(k3, v);
     got.active_count = 128;
     ASSERT_TRUE(mgr.Get(k3, got));
@@ -3280,8 +3365,9 @@ TEST(EntryPoolV2Test, LatencyAdmission) {
         100, "expensive_expr", N, result, valid, /*eval_duration_us=*/2000);
     ASSERT_EQ(pool.GetEntryCount(), 1u);
 
-    // eval_duration = 0 → skip the latency check (legacy path), should be cached
-    pool.Put(100, "legacy_expr", N, result, valid, /*eval_duration_us=*/0);
+    pool.Put(100, "sub_microsecond", N, result, valid, 0);
+    ASSERT_EQ(pool.GetEntryCount(), 1u);
+    pool.Put(100, "untimed", N, result, valid);
     ASSERT_EQ(pool.GetEntryCount(), 2u);
 }
 
@@ -5115,9 +5201,13 @@ TEST(ExprResCacheManagerV2Test, DiskModeLatencyFilter) {
     ASSERT_TRUE(mgr.Get(k2, got));
     ASSERT_TRUE((*got.result)[0]);
 
-    // eval_duration_us=0 means skip cost check: admitted
+    // A measured zero fails the gate. An untimed value bypasses it.
     milvus::test::ExprCacheKey k3{500, "no_dur_disk_expr"};
     v.eval_duration_us = 0;
+    mgr.Put(k3, v);
+    got.active_count = 128;
+    EXPECT_FALSE(mgr.Get(k3, got));
+    v.eval_duration_us.reset();
     mgr.Put(k3, v);
     got.active_count = 128;
     ASSERT_TRUE(mgr.Get(k3, got));

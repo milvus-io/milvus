@@ -593,7 +593,8 @@ ExprResCacheManager::Put(const Key& key, const Value& value) noexcept {
 ExprResCacheManager::AdmissionTicket
 ExprResCacheManager::ObserveMiss(const Key& key,
                                  int64_t active_count,
-                                 SegmentType segment_type) {
+                                 SegmentType segment_type,
+                                 std::optional<int64_t> eval_duration_us) {
     AdmissionTicket ticket;
     if (!IsEnabled() || active_count < 0 || !CanCacheSegment(segment_type)) {
         return ticket;
@@ -601,6 +602,12 @@ ExprResCacheManager::ObserveMiss(const Key& key,
 
     std::shared_lock state_lock(state_mutex_);
     if (!IsEnabled() || (!key.generation || key.generation->IsRetired())) {
+        return ticket;
+    }
+
+    // Post-compute callers must apply the same latency gate as PutInternal
+    // before recording frequency. Pre-compute callers have no timing yet.
+    if (!config_.PassesLatencyGate(eval_duration_us)) {
         return ticket;
     }
 
@@ -669,6 +676,9 @@ ExprResCacheManager::PutInternal(const Key& key,
         return;
     }
 
+    if (!config_.PassesLatencyGate(value.eval_duration_us)) {
+        return;
+    }
     if (ticket != nullptr) {
         const auto key_hash = AdmissionKeyHash(key, value.active_count);
         if (!ticket->admitted ||
@@ -681,11 +691,6 @@ ExprResCacheManager::PutInternal(const Key& key,
 
     if (config_.mode == CacheMode::Memory) {
         if (!entry_pool_) {
-            return;
-        }
-        if (config_.mem_min_eval_duration_us > 0 &&
-            value.eval_duration_us > 0 &&
-            value.eval_duration_us < config_.mem_min_eval_duration_us) {
             return;
         }
         if (ticket == nullptr && !frequency_tracker_.RecordAndCheck(
@@ -715,13 +720,6 @@ ExprResCacheManager::PutInternal(const Key& key,
                 disk_ineligible_segments_.end()) {
                 return;
             }
-        }
-
-        // Latency admission (disk mode)
-        if (config_.disk_min_eval_duration_us > 0 &&
-            value.eval_duration_us > 0 &&
-            value.eval_duration_us < config_.disk_min_eval_duration_us) {
-            return;
         }
 
         // Frequency admission is mode-independent. Applying it before opening
