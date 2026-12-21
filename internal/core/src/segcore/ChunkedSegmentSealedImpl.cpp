@@ -2230,6 +2230,9 @@ ChunkedSegmentSealedImpl::GetMemoryUsageInBytes() const {
            (runtime ? runtime->memory_size +
                           (runtime->timestamps
                                ? runtime->timestamps->OwnedByteSize()
+                               : 0) +
+                          (runtime->source_location_map
+                               ? runtime->source_location_map->MemoryUsage()
                                : 0)
                     : 0);
 }
@@ -4408,15 +4411,6 @@ ChunkedSegmentSealedImpl::get_row_count() const {
     return runtime != nullptr ? runtime->row_count : 0;
 }
 
-size_t
-ChunkedSegmentSealedImpl::GetMemoryUsageInBytes() const {
-    const auto runtime = CaptureRuntimeResourceState();
-    const auto map_bytes = runtime && runtime->source_location_map
-                               ? runtime->source_location_map->MemoryUsage()
-                               : 0;
-    return stats_.mem_size.load() + deleted_record_->mem_size() + map_bytes;
-}
-
 int64_t
 ChunkedSegmentSealedImpl::get_field_avg_size(FieldId field_id) const {
     return EstimateFieldSize(field_id).avg_bytes;
@@ -4439,7 +4433,9 @@ ChunkedSegmentSealedImpl::EstimateFieldSizeFromState(
         ThrowInfo(FieldIDInvalid, "unsupported system field id");
     }
     if (state.fields->IsSourceLocationField(field_id)) {
-        return {RequireSourceLocationMap(state).MaxLocationBytes(), false};
+        return {static_cast<int64_t>(
+                    RequireSourceLocationMap(state).MaxLocationBytes()),
+                false};
     }
     auto& field_meta = (*state.fields)[field_id];
     // Even fixed-width values can grow on the wire (e.g. INT8 as a varint).
