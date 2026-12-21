@@ -167,6 +167,17 @@ func TestExplainSearch(t *testing.T) {
 		assert.Equal(t, testInt64Field, out.OutputFields[0].Name)
 	})
 
+	t.Run("order_by shows no output fields for the first search", func(t *testing.T) {
+		// A search with order_by fetches its output fields in the requery, so
+		// the plan of the first search carries none.
+		req := newRequest()
+		req.SearchParams = append(req.SearchParams, &commonpb.KeyValuePair{Key: OrderByFieldsKey, Value: testInt64Field + ":asc"})
+		out, err := ExplainSearch(ctx, node, req)
+		require.NoError(t, err)
+		assert.Equal(t, planparserv2.PlanTypeVectorSearch, out.PlanType)
+		assert.Empty(t, out.OutputFields)
+	})
+
 	t.Run("invalid expression returns the search error", func(t *testing.T) {
 		req := newRequest()
 		req.Dsl = "no_such_field > 3"
@@ -289,7 +300,7 @@ func TestExplainPreparedPlanFieldOrder(t *testing.T) {
 	assert.Equal(t, []planparserv2.FieldRef{{ID: 101}, {ID: 102}}, out.OutputFields)
 	assert.Equal(t, []string{"author", "year"}, out.DynamicFields)
 
-	task.needRequery = true
+	task.pipelineDef = searchWithRequeryPipe
 	out, err = task.explainPreparedPlan()
 	require.NoError(t, err)
 	assert.Equal(t, []planparserv2.FieldRef{{ID: 102}, {ID: 101}}, out.OutputFields)

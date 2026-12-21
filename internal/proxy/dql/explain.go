@@ -74,7 +74,7 @@ func (t *SearchTask) explainPreparedPlan() (*planparserv2.PlanExplanation, error
 	}
 	// The ordinary projection is collected from sets. Sort the decoded copy
 	// for display. A requery plan carries the reranker's input order.
-	if !t.needRequery {
+	if t.pipelineDef == nil || !t.pipelineDef.hasRequery() {
 		slices.Sort(plan.OutputFieldIds)
 		slices.Sort(plan.DynamicFields)
 	}

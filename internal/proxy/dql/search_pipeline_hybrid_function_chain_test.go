@@ -257,7 +257,6 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainRequeryInputDoesNotLeak() {
 		{"1", "2"},
 		{"3", "4"},
 	}, []string{"outputField"})
-	task.needRequery = true
 	task.schema.Fields = append(task.schema.Fields,
 		&schemapb.FieldSchema{FieldID: 102, Name: "outputField", DataType: schemapb.DataType_Int64})
 
@@ -287,6 +286,7 @@ func (s *SearchPipelineSuite) TestHybridFunctionChainRequeryInputDoesNotLeak() {
 	}, segcore.StorageCost{}, nil)
 	defer requeryMock.UnPatch()
 
+	task.pipelineDef = selectPipelineDef(task, true)
 	pipeline, err := newSearchPipeline(task)
 	s.Require().NoError(err)
 	s.Equal(hybridSearchWithRequeryAndRerankByFieldDataPipe.name, pipeline.name)
