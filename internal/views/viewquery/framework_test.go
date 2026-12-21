@@ -8,14 +8,18 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	sq "github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestFrameworkOptimizerOwnsPrivateRequest(t *testing.T) {
@@ -122,4 +126,43 @@ func TestFrameworkShutdownWakesFirstViewAcquisition(t *testing.T) {
 			require.True(t, viewerror.AsViewError(<-done).IsOnShutdown())
 		})
 	}
+}
+
+func TestFrameworkHybridExecutionOptions(t *testing.T) {
+	scheduler := sq.NewSQScheduler(0, metrics.QueryNodeSQScheduler)
+	defer scheduler.Close()
+	server := viewquery.NewFramework(&snview.SNQueryViewHandler{}, optimizer.NewNoopLocalOptimizer(), scheduler)
+	req := &viewpb.SearchOnViewRequest{
+		ShardId: &viewpb.ShardID{Vchannel: "p0_1v0"}, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}, Mvcc: &viewpb.QueryPlanMVCC{},
+		LegacyReq:           &internalpb.SearchRequest{IsAdvanced: true, SubReqs: []*internalpb.SubSearchRequest{{FieldId: 101}, {FieldId: 102}}},
+		ExecutionOptions:    &viewpb.SearchExecutionOptions{FilterOnly: true},
+		SubExecutionOptions: []*viewpb.SearchExecutionOptions{{EnableExprCache: true}},
+	}
+	_, err := server.SearchOnView(t.Context(), req)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	require.ErrorContains(t, err, "execution options")
+	req.SubExecutionOptions = append(req.SubExecutionOptions, nil)
+	defer mockey.Mock((*snview.SNQueryViewHandler).OpenScope).To(func(_ *snview.SNQueryViewHandler, _ context.Context, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
+		return &viewquery.OpenedReadScope{Release: func() {}, Pin: func(context.Context, *viewpb.SegmentSelection) (*sq.PinnedSegments, error) {
+			return sq.NewPinnedSegments(nil, 0, 0, scope.ShardID.VChannel, []sq.PinnedSegment{{}}, nil), nil
+		}}, nil
+	}).Build().UnPatch()
+	defer mockey.Mock((*sq.PinnedSegments).IDs).Return([]int64{1}).Build().UnPatch()
+	defer mockey.Mock((*execution.PreparedViewSearch).Release).Return().Build().UnPatch()
+	stop := viewerror.NewViewInvalidated("stop after preparing both plans")
+	var fields []int64
+	defer mockey.Mock(execution.PrepareViewSearch).To(func(_ context.Context, _ *segments.Collection, plan *querypb.SearchRequest, _ []segments.Segment, _ int64) (*execution.PreparedViewSearch, error) {
+		fields = append(fields, plan.Req.FieldId)
+		if plan.Req.FieldId == 101 {
+			require.True(t, plan.EnableExprCache)
+			require.False(t, plan.FilterOnly)
+			return &execution.PreparedViewSearch{}, nil
+		}
+		require.False(t, plan.EnableExprCache)
+		require.True(t, plan.FilterOnly)
+		return nil, stop
+	}).Build().UnPatch()
+	_, err = server.SearchOnView(t.Context(), req)
+	require.ErrorIs(t, err, stop)
+	require.Equal(t, []int64{101, 102}, fields)
 }

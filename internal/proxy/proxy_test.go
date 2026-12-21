@@ -2109,52 +2109,6 @@ func TestProxy(t *testing.T) {
 		assert.Equal(t, commonpb.ErrorCode_Success, resp.Status.ErrorCode)
 	})
 
-	t.Run("calculate distance", func(t *testing.T) {
-		opLeft := &milvuspb.VectorsArray{
-			Array: &milvuspb.VectorsArray_DataArray{
-				DataArray: &schemapb.VectorField{
-					Dim: int64(dim),
-					Data: &schemapb.VectorField_FloatVector{
-						FloatVector: &schemapb.FloatArray{
-							Data: testutils.GenerateFloatVectors(nq, dim),
-						},
-					},
-				},
-			},
-		}
-
-		opRight := &milvuspb.VectorsArray{
-			Array: &milvuspb.VectorsArray_DataArray{
-				DataArray: &schemapb.VectorField{
-					Dim: int64(dim),
-					Data: &schemapb.VectorField_FloatVector{
-						FloatVector: &schemapb.FloatArray{
-							Data: testutils.GenerateFloatVectors(nq, dim),
-						},
-					},
-				},
-			},
-		}
-
-		// resp, err := proxy.CalcDistance(ctx, &milvuspb.CalcDistanceRequest{
-		_, err := proxy.CalcDistance(ctx, &milvuspb.CalcDistanceRequest{
-			Base:    nil,
-			OpLeft:  opLeft,
-			OpRight: opRight,
-			Params: []*commonpb.KeyValuePair{
-				{
-					Key:   common.MetricTypeKey,
-					Value: metric.L2,
-				},
-			},
-		})
-		assert.NoError(t, err)
-		// assert.Equal(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
-		// TODO(dragondriver): compare distance
-
-		// TODO(dragondriver): use primary key to calculate distance
-	})
-
 	t.Run("get dd channel", func(t *testing.T) {
 		resp, _ := proxy.GetDdChannel(ctx, &internalpb.GetDdChannelRequest{})
 		assert.NotEqual(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())

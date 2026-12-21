@@ -227,21 +227,21 @@ func TestDeleteTaskExecuteSplitsBeforeAppend(t *testing.T) {
 			wal := mock_streaming.NewMockWALAccesser(t)
 			streaming.SetWALForTest(wal)
 			if !oversized {
-				wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+				waveIdx := 0
+				wal.EXPECT().AppendMessages(mock.Anything, mock.Anything).RunAndReturn(
 					func(ctx context.Context, messages ...message.MutableMessage) streaming.AppendResponses {
-						require.Len(t, messages, 3)
-						responses := streamingtypes.NewAppendResponseN(len(messages))
-						for index, msg := range messages {
-							typed := message.MustAsMutableDeleteMessageV1(msg)
-							body, err := typed.Body(ctx)
-							require.NoError(t, err)
-							require.LessOrEqual(t, proto.Size(body), limit)
-							require.Equal(t, uint64(1), typed.Header().Rows)
-							require.Equal(t, []string{input.GetStrId().Data[index]}, body.PrimaryKeys.GetStrId().Data)
-							responses.FillResponseAtIdx(streamingtypes.AppendResponse{AppendResult: &streamingtypes.AppendResult{TimeTick: uint64(100 + index)}}, index)
-						}
+						require.Len(t, messages, 1)
+						typed := message.MustAsMutableDeleteMessageV1(messages[0])
+						body, err := typed.Body(ctx)
+						require.NoError(t, err)
+						require.LessOrEqual(t, proto.Size(body), limit)
+						require.Equal(t, uint64(1), typed.Header().Rows)
+						require.Equal(t, []string{input.GetStrId().Data[waveIdx]}, body.PrimaryKeys.GetStrId().Data)
+						responses := streamingtypes.NewAppendResponseN(1)
+						responses.FillResponseAtIdx(streamingtypes.AppendResponse{AppendResult: &streamingtypes.AppendResult{TimeTick: uint64(100 + waveIdx)}}, 0)
+						waveIdx++
 						return responses
-					}).Once()
+					}).Times(3)
 			}
 			task := DeleteTask{
 				collectionID: 1,
