@@ -17,6 +17,7 @@
 package importv3
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"testing"
@@ -24,6 +25,10 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -48,4 +53,24 @@ func TestSourceReadErrClassifiesTruncation(t *testing.T) {
 		err := sourceReadErr(7, io.ErrClosedPipe)
 		require.False(t, errors.Is(err, merr.ErrImportFailed), "a raw read failure is not reclassified: %v", err)
 	})
+}
+
+func TestReshardRetriesFragmentFailureAfterEOF(t *testing.T) {
+	initReshardPipelineParams(t)
+	fix := newReshardPipelineFixture()
+	plan := fix.plan([]*internalpb.ImportFile{fix.source(1)}, 128)
+	req := fix.request(plan, 1)
+	req.ReadBasisBytes = 1024
+	injected := merr.Wrapf(packed.ErrLoonTransient, "fragment write failed after source EOF")
+	recorder := &reshardCallRecorder{onWrite: func(int, fragmentInput) error { return injected }}
+	mockReshardBoundaries(t, map[int64]reshardReaderBuilder{
+		1: staticReshardReader(&scriptReader{batches: []*storage.InsertData{fix.batch(1)}, size: 100}),
+	}, recorder)
+	s := newTestScheduler(1)
+	submitAdmit(t, s, newFakeTask(10, 1, 1, func(ctx context.Context) (any, error) {
+		return nil, executeReshardPlan(ctx, nil, req, plan, nil, nil, NewMetrics(1), nil, 0)
+	}))
+	snapshot := waitSnapshot(t, s, 10, 1, datapb.ImportTaskStateV2_Retry)
+	require.Equal(t, injected.Error(), snapshot.Reason)
+	require.Empty(t, recorder.published)
 }

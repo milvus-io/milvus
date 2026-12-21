@@ -55,7 +55,7 @@ TEST(InvertedIndexCacheTest, FreshSlotUsesEachReadersContext) {
         co_return std::make_unique<InvertedIndexStorage<int64_t>>(
             std::move(directory),
             std::move(engine),
-            std::make_shared<const std::vector<size_t>>(),
+            InvertedNullValidity{},
             DataType::INT64,
             false,
             true,

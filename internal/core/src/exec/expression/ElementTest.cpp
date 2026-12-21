@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <string>
@@ -1766,4 +1767,93 @@ TEST(FilterChunkCrossTest, Int64VaryingSizes) {
 
 TEST(FilterChunkCrossTest, FloatVaryingSizes) {
     VerifyFilterChunkVaryingSizes<float>("float");
+}
+
+TEST(ElementNaNTest, SimdBatchElementSkipsNaNInQueryAndData) {
+    const float f_nan = std::numeric_limits<float>::quiet_NaN();
+    const double d_nan = std::numeric_limits<double>::quiet_NaN();
+
+    // Test SimdBatchElement<float> with NaN in IN list and in data,
+    // covering both aligned SIMD bulk and unaligned head (bit_offset != 0).
+    {
+        std::vector<float> in_vals = {1.0f, 2.0f, f_nan};
+        SimdBatchElement<float> elem(in_vals);
+        EXPECT_FALSE(elem.Empty());
+        EXPECT_EQ(elem.Size(), 2U);
+        EXPECT_TRUE(
+            elem.In(MultiElement::ValueType(std::in_place_type<float>, 1.0f)));
+        EXPECT_TRUE(
+            elem.In(MultiElement::ValueType(std::in_place_type<float>, 2.0f)));
+        EXPECT_FALSE(
+            elem.In(MultiElement::ValueType(std::in_place_type<float>, 3.0f)));
+        EXPECT_FALSE(
+            elem.In(MultiElement::ValueType(std::in_place_type<float>, f_nan)));
+
+        std::vector<float> data = {
+            1.0f, f_nan, 2.0f, 3.0f, f_nan, 1.0f, 4.0f, 2.0f, f_nan, 5.0f};
+        const int n = static_cast<int>(data.size());
+        // Test unaligned view (offset = 3) so the scalar head binary_search path runs on NaN.
+        milvus::TargetBitmap bm(n + 3, false);
+        milvus::TargetBitmapView view = bm.view(3, n);
+        elem.FilterChunk(data.data(), n, view);
+        EXPECT_TRUE(view[0]);
+        EXPECT_FALSE(view[1]);
+        EXPECT_TRUE(view[2]);
+        EXPECT_FALSE(view[3]);
+        EXPECT_FALSE(view[4]);
+        EXPECT_TRUE(view[5]);
+        EXPECT_FALSE(view[6]);
+        EXPECT_TRUE(view[7]);
+        EXPECT_FALSE(view[8]);
+        EXPECT_FALSE(view[9]);
+    }
+
+    // Test SimdBatchElement<double> constructed solely from NaN.
+    {
+        std::vector<double> in_vals = {d_nan};
+        SimdBatchElement<double> elem(in_vals);
+        EXPECT_TRUE(elem.Empty());
+        EXPECT_FALSE(elem.In(
+            MultiElement::ValueType(std::in_place_type<double>, d_nan)));
+        EXPECT_FALSE(
+            elem.In(MultiElement::ValueType(std::in_place_type<double>, 1.0)));
+
+        std::vector<double> data = {1.0, d_nan, 2.0};
+        milvus::TargetBitmap bm(data.size(), false);
+        milvus::TargetBitmapView view(bm.data(), data.size());
+        elem.FilterChunk(data.data(), static_cast<int>(data.size()), view);
+        EXPECT_FALSE(view[0]);
+        EXPECT_FALSE(view[1]);
+        EXPECT_FALSE(view[2]);
+    }
+}
+
+TEST(ElementNaNTest, SetElementSkipsNaNAndPreservesNonEmptyFor3VL) {
+    const double d_nan = std::numeric_limits<double>::quiet_NaN();
+
+    // [NaN] alone must keep Empty() == false so JSON/Array 3VL paths do not
+    // short-circuit missing/null rows into valid-false (which NOT turns to true).
+    SetElement<double> nan_only(std::vector<double>{d_nan});
+    EXPECT_FALSE(nan_only.Empty());
+    EXPECT_EQ(nan_only.Size(), 0U);
+    EXPECT_FALSE(nan_only.In(
+        MultiElement::ValueType(std::in_place_type<double>, d_nan)));
+    EXPECT_FALSE(
+        nan_only.In(MultiElement::ValueType(std::in_place_type<double>, 1.0)));
+
+    SetElement<double> mixed(std::vector<double>{1.0, d_nan});
+    EXPECT_FALSE(mixed.Empty());
+    EXPECT_EQ(mixed.Size(), 1U);
+    EXPECT_TRUE(
+        mixed.In(MultiElement::ValueType(std::in_place_type<double>, 1.0)));
+    EXPECT_FALSE(
+        mixed.In(MultiElement::ValueType(std::in_place_type<double>, d_nan)));
+
+    std::vector<double> data = {1.0, d_nan, 2.0};
+    milvus::TargetBitmap bm(data.size(), false);
+    milvus::TargetBitmapView view(bm.data(), data.size());
+    mixed.FilterChunk(data.data(), static_cast<int>(data.size()), view);
+    EXPECT_TRUE(view[0]);
+    EXPECT_FALSE(view[1]);
+    EXPECT_FALSE(view[2]);
 }

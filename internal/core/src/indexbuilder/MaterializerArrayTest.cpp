@@ -14,10 +14,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <arrow/builder.h>
 #include <gtest/gtest.h>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <initializer_list>
@@ -35,17 +37,24 @@
 #include "indexbuilder/VectorBuildMaterializer.h"
 #include "indexbuilder/VectorDiskBuildMaterializer.h"
 #include "index/contracts/build/ScalarBuildInput.h"
+#include "storage/Util.h"
 
 namespace milvus::indexbuilder {
 namespace {
 template <typename Input>
 class InspectMaterializedInput final : public index::IArtifactBuilder<Input> {
  public:
-    explicit InspectMaterializedInput(std::function<void(const Input&)> inspect)
-        : inspect_(std::move(inspect)) {
+    explicit InspectMaterializedInput(std::function<void(const Input&)> inspect,
+                                      bool use_memory)
+        : inspect_(std::move(inspect)), use_memory_(use_memory) {
     }
+    index::BuilderInputSpec
+    InputSpec() const override {
+        return {.use_memory = use_memory_};
+    }
+
     storage::ArtifactPtr
-        Build(const Input& input) &&
+        Build(typename index::BuildArgument<Input>::type input) &&
         override {
         inspect_(input);
         return nullptr;
@@ -53,15 +62,18 @@ class InspectMaterializedInput final : public index::IArtifactBuilder<Input> {
 
  private:
     std::function<void(const Input&)> inspect_;
+    bool use_memory_;
 };
 
 template <typename Input>
 void
 RegisterInspector(const std::string& family,
-                  std::function<void(const Input&)> inspect) {
+                  std::function<void(const Input&)> inspect,
+                  bool use_memory = false) {
     index::BuilderRegistry<Input>::Instance().Register(
-        family, [inspect](const index::BuildParams&) {
-            return std::make_unique<InspectMaterializedInput<Input>>(inspect);
+        family, [inspect, use_memory](const index::BuildParams&) {
+            return std::make_unique<InspectMaterializedInput<Input>>(
+                inspect, use_memory);
         });
 }
 
@@ -264,6 +276,9 @@ CompactEmbeddingLists() {
 TEST(MaterializerArrayTest, ResidentEmbeddingListsUsePhysicalElements) {
     using Input = index::VectorBuildInput<float>;
     RegisterInspector<Input>("test_compact_vectors", [](const Input& input) {
+        ASSERT_NE(input.owned_tensor, nullptr);
+        EXPECT_EQ(reinterpret_cast<const float*>(input.owned_tensor.get()),
+                  input.physical_values.data());
         EXPECT_EQ(input.logical_rows, 2);
         EXPECT_EQ(input.physical_rows, 2);
         EXPECT_EQ((std::vector<float>(input.physical_values.begin(),
@@ -274,29 +289,95 @@ TEST(MaterializerArrayTest, ResidentEmbeddingListsUsePhysicalElements) {
                                        input.embedding_offsets->end())),
                   (std::vector<size_t>{0, 2, 2}));
     });
-    VectorBuildMaterializer materializer(DataType::VECTOR_ARRAY,
-                                         DataType::VECTOR_FLOAT,
-                                         2,
-                                         false,
-                                         2,
-                                         "test_compact_vectors",
-                                         EmbeddingListParams());
-    materializer.Add(CompactEmbeddingLists());
-    std::move(materializer).Build();
+    for (const int64_t bytes : {0, 8, 16, 64}) {
+        VectorBuildMaterializer materializer(DataType::VECTOR_ARRAY,
+                                             DataType::VECTOR_FLOAT,
+                                             2,
+                                             false,
+                                             2,
+                                             "test_compact_vectors",
+                                             EmbeddingListParams(),
+                                             nullptr,
+                                             bytes);
+        materializer.Add(CompactEmbeddingLists());
+        std::move(materializer).Build();
+    }
+}
+
+TEST(MaterializerArrayTest,
+     NullableEmbeddingListsKeepLogicalRowsAcrossBatches) {
+    using Input = index::VectorBuildInput<float>;
+    for (const bool all_null : {false, true}) {
+        const auto family = std::string("test_nullable_embedding_lists_") +
+                            (all_null ? "null" : "mixed");
+        RegisterInspector<Input>(family, [all_null](const Input& input) {
+            EXPECT_EQ(input.logical_rows, 4);
+            EXPECT_EQ(input.physical_rows, all_null ? 0 : 2);
+            EXPECT_EQ(input.owned_tensor != nullptr, !all_null);
+            EXPECT_EQ(input.physical_values.size(), all_null ? 0 : 4);
+            ASSERT_TRUE(input.embedding_offsets.has_value());
+            const std::vector<size_t> offsets(input.embedding_offsets->begin(),
+                                              input.embedding_offsets->end());
+            const auto expected = all_null ? std::vector<size_t>{0}
+                                           : std::vector<size_t>{0, 0, 2};
+            EXPECT_EQ(offsets, expected);
+            for (size_t row = 0; row < 4; ++row) {
+                EXPECT_EQ(input.parent_validity[row],
+                          !all_null && (row == 1 || row == 2));
+            }
+            if (!all_null) {
+                EXPECT_EQ((std::vector<float>(input.physical_values.begin(),
+                                              input.physical_values.end())),
+                          (std::vector<float>{1, 2, 3, 4}));
+            }
+        });
+        for (const int64_t bytes : {0, 64}) {
+            VectorBuildMaterializer materializer(DataType::VECTOR_ARRAY,
+                                                 DataType::VECTOR_FLOAT,
+                                                 2,
+                                                 false,
+                                                 4,
+                                                 family,
+                                                 EmbeddingListParams(),
+                                                 nullptr,
+                                                 bytes);
+            const float values[] = {1, 2, 3, 4};
+            VectorArray lists[] = {
+                VectorArray(nullptr, 0, 2, DataType::VECTOR_FLOAT),
+                VectorArray(values, 2, 2, DataType::VECTOR_FLOAT)};
+            for (size_t i = 0; i < 2; ++i) {
+                auto batch = std::make_shared<FieldData<VectorArray>>(
+                    2, DataType::VECTOR_FLOAT, true);
+                const uint8_t validity = all_null ? 0 : (i == 0 ? 2 : 1);
+                batch->FillFieldData(lists + i, &validity, 2, 0);
+                materializer.Add(batch);
+            }
+            std::move(materializer).Build();
+        }
+    }
 }
 
 TEST(MaterializerArrayTest, DiskEmbeddingListsUsePhysicalElements) {
     using Input = index::PreparedVectorBuildFiles<float>;
     RegisterInspector<Input>(
-        "test_compact_disk_vectors", [](const Input& input) {
+        "test_compact_disk_vectors",
+        [](const Input& input) {
             std::ifstream raw(input.raw_path, std::ios::binary);
             uint32_t header[2]{};
             raw.read(reinterpret_cast<char*>(header), sizeof(header));
             EXPECT_EQ(header[0], 2);
             EXPECT_EQ(header[1], 2);
             float values[4]{};
-            raw.read(reinterpret_cast<char*>(values), sizeof(values));
-            ASSERT_TRUE(raw.good());
+            if (input.dataset) {
+                EXPECT_FALSE(input.raw_file_complete);
+                auto tensor = input.dataset->TakeBuildTensor();
+                ASSERT_NE(tensor, nullptr);
+                std::memcpy(values, tensor.get(), sizeof(values));
+            } else {
+                EXPECT_TRUE(input.raw_file_complete);
+                raw.read(reinterpret_cast<char*>(values), sizeof(values));
+                ASSERT_TRUE(raw.good());
+            }
             EXPECT_EQ((std::vector<float>(values, values + 4)),
                       (std::vector<float>{1, 2, 3, 4}));
             EXPECT_EQ(raw.peek(), std::char_traits<char>::eof());
@@ -312,19 +393,24 @@ TEST(MaterializerArrayTest, DiskEmbeddingListsUsePhysicalElements) {
             ASSERT_TRUE(offsets.good());
             EXPECT_EQ((std::vector<size_t>(values_offsets, values_offsets + 3)),
                       (std::vector<size_t>{0, 2, 2}));
-        });
-    VectorDiskBuildMaterializer materializer("/tmp",
-                                             DataType::VECTOR_ARRAY,
-                                             DataType::VECTOR_FLOAT,
-                                             2,
-                                             false,
-                                             false,
-                                             2,
-                                             "test_compact_disk_vectors",
-                                             EmbeddingListParams());
-    materializer.Add(CompactEmbeddingLists());
-    materializer.FinishPrimary();
-    std::move(materializer).Build();
+        },
+        true);
+    for (const int64_t bytes : {0, 8, 16, 64}) {
+        VectorDiskBuildMaterializer materializer("/tmp",
+                                                 DataType::VECTOR_ARRAY,
+                                                 DataType::VECTOR_FLOAT,
+                                                 2,
+                                                 false,
+                                                 false,
+                                                 2,
+                                                 "test_compact_disk_vectors",
+                                                 EmbeddingListParams(),
+                                                 nullptr,
+                                                 bytes);
+        materializer.Add(CompactEmbeddingLists());
+        materializer.FinishPrimary();
+        std::move(materializer).Build();
+    }
 }
 
 // An element-level metric turns VECTOR_ARRAY into ordinary input in the
@@ -407,6 +493,179 @@ TEST(MaterializerArrayTest, DiskElementLevelWritesElementValidity) {
     EXPECT_TRUE(materializer.RequiresEngineBuild());
     std::move(materializer).Build();
     EXPECT_TRUE(inspected);
+}
+
+TEST(MaterializerArrayTest, StructElementLimitAcrossBatches) {
+    size_t count = 0;
+    AddNestedElementCount(count, std::numeric_limits<int32_t>::max() - 3);
+    AddNestedElementCount(count, 2);
+    AddNestedElementCount(count, 0);
+    EXPECT_THROW(AddNestedElementCount(count, 1), SegcoreError);
+    EXPECT_THROW(
+        AddNestedElementCount(count, std::numeric_limits<size_t>::max()),
+        SegcoreError);
+}
+
+TEST(MaterializerArrayTest, NestedElementNullableNativeListArrayMaterializes) {
+    auto make_native_list =
+        []<typename BuilderT, typename ElemT>(
+            proto::schema::DataType leaf_proto,
+            bool parent_nullable,
+            const std::vector<std::optional<std::vector<std::optional<ElemT>>>>&
+                rows) {
+            proto::schema::TypeSchema schema;
+            schema.set_nullable(parent_nullable);
+            auto* elem = schema.mutable_array_element();
+            elem->set_nullable(true);
+            elem->set_leaf_type(leaf_proto);
+
+            auto child = std::make_shared<BuilderT>();
+            arrow::ListBuilder list(arrow::default_memory_pool(), child);
+            for (const auto& row : rows) {
+                if (!row.has_value()) {
+                    EXPECT_TRUE(list.AppendNull().ok());
+                    continue;
+                }
+                EXPECT_TRUE(list.Append().ok());
+                for (const auto& v : *row) {
+                    EXPECT_TRUE((v.has_value() ? child->Append(*v)
+                                               : child->AppendNull())
+                                    .ok());
+                }
+            }
+            std::shared_ptr<arrow::Array> arr;
+            EXPECT_TRUE(list.Finish(&arr).ok());
+            auto fd = storage::CreateFieldData(
+                DataType::ARRAY, DataType::NONE, parent_nullable, 1, 0, schema);
+            fd->FillFieldData(arr);
+            return fd;
+        };
+
+    auto run_nested = []<typename InputT>(DataType elem_type,
+                                          int64_t expected_rows,
+                                          const std::string& tag,
+                                          const FieldDataPtr& fd,
+                                          auto&& inspect) {
+        bool inspected = false;
+        RegisterInspector<index::ScalarBuildInput<InputT>>(
+            tag, [&](const index::ScalarBuildInput<InputT>& input) {
+                inspected = true;
+                inspect(input);
+            });
+        auto m = MakeScalarBuildInputMaterializer(
+            DataType::ARRAY,
+            elem_type,
+            expected_rows,
+            tag,
+            {{"nested", true},
+             {"array_element_type", static_cast<int>(elem_type)},
+             {index::ELEMENT_NULLABLE, true}});
+        m->Add(fd);
+        std::move(*m).Build();
+        EXPECT_TRUE(inspected);
+    };
+
+    // Int64 native list with element nulls + null parent row + empty row.
+    {
+        using Row = std::optional<std::vector<std::optional<int64_t>>>;
+        auto fd =
+            make_native_list.template operator()<arrow::Int64Builder, int64_t>(
+                proto::schema::DataType::Int64,
+                true,
+                std::vector<Row>{
+                    std::vector<std::optional<int64_t>>{10, std::nullopt, 20},
+                    std::nullopt,
+                    std::vector<std::optional<int64_t>>{},
+                    std::vector<std::optional<int64_t>>{std::nullopt, 30}});
+
+        RegisterInspector<index::ScalarBuildInput<ArrayView>>(
+            "test_reject_native_array", [](const auto&) { FAIL(); });
+        auto ordinary = MakeScalarBuildInputMaterializer(
+            DataType::ARRAY,
+            DataType::INT64,
+            4,
+            "test_reject_native_array",
+            {{"array_element_type", static_cast<int>(DataType::INT64)}});
+        EXPECT_THROW(ordinary->Add(fd), SegcoreError);
+
+        run_nested.template operator()<int64_t>(
+            DataType::INT64,
+            4,
+            "test_nested_elem_null_i64",
+            fd,
+            [](const auto& input) {
+                ASSERT_EQ(input.batches.size(), 1);
+                const auto& batch = input.batches[0];
+                ASSERT_EQ(batch.values.size(), 5);
+                ASSERT_TRUE(batch.validity.is_packed());
+                EXPECT_EQ(batch.values[0], 10);
+                EXPECT_EQ(batch.values[2], 20);
+                EXPECT_EQ(batch.values[4], 30);
+                const std::array<bool, 5> expected{
+                    true, false, true, false, true};
+                for (size_t i = 0; i < 5; ++i) {
+                    EXPECT_EQ(batch.validity[i], expected[i]) << i;
+                }
+            });
+    }
+
+    // Bool native list with element nulls crossing a packed-byte boundary.
+    {
+        std::vector<std::optional<bool>> elems;
+        for (int i = 0; i < 18; ++i) {
+            elems.push_back((i == 9 || i == 16)
+                                ? std::nullopt
+                                : std::optional<bool>(i % 2 == 0));
+        }
+        auto fd =
+            make_native_list.template operator()<arrow::BooleanBuilder, bool>(
+                proto::schema::DataType::Bool, false, {elems});
+        run_nested.template operator()<bool>(
+            DataType::BOOL,
+            1,
+            "test_nested_elem_null_bool",
+            fd,
+            [](const auto& input) {
+                ASSERT_EQ(input.batches.size(), 1);
+                const auto& batch = input.batches[0];
+                ASSERT_EQ(batch.values.size(), 18);
+                ASSERT_TRUE(batch.validity.is_packed());
+                for (int i = 0; i < 18; ++i) {
+                    const bool valid = i != 9 && i != 16;
+                    EXPECT_EQ(batch.validity[i], valid) << i;
+                    EXPECT_EQ(batch.values[i], valid && i % 2 == 0) << i;
+                }
+            });
+    }
+
+    // VarChar native list with element nulls + null parent row.
+    {
+        using Row = std::optional<std::vector<std::optional<std::string>>>;
+        auto fd = make_native_list.template operator()<arrow::StringBuilder,
+                                                       std::string>(
+            proto::schema::DataType::VarChar,
+            true,
+            std::vector<Row>{
+                std::vector<std::optional<std::string>>{"alpha", std::nullopt},
+                std::nullopt,
+                std::vector<std::optional<std::string>>{"beta"}});
+        run_nested.template operator()<std::string_view>(
+            DataType::VARCHAR,
+            3,
+            "test_nested_elem_null_str",
+            fd,
+            [](const auto& input) {
+                ASSERT_EQ(input.batches.size(), 1);
+                const auto& batch = input.batches[0];
+                ASSERT_EQ(batch.values.size(), 3);
+                ASSERT_TRUE(static_cast<bool>(batch.validity));
+                EXPECT_TRUE(batch.validity[0]);
+                EXPECT_EQ(batch.values[0], "alpha");
+                EXPECT_FALSE(batch.validity[1]);
+                EXPECT_TRUE(batch.validity[2]);
+                EXPECT_EQ(batch.values[2], "beta");
+            });
+    }
 }
 }  // namespace
 }  // namespace milvus::indexbuilder

@@ -61,7 +61,7 @@ func TestRetrySegmentChangeRecovery(t *testing.T) {
 }
 
 // Exercise the real catalog encoder and ordered transaction fallback. Fail
-// either during the member chunks or before/after the final commit marker.
+// either during the member chunks or before/after the final atomic Update.
 type segmentChangeCrashKV struct {
 	kv.MetaKv
 	chunk        int
@@ -203,7 +203,7 @@ func TestSegmentChangeRecovery_PublishIgnoresStartupSnapshotBlock(t *testing.T) 
 	member.IsInvisible = false
 	parent := m.GetSegment(ctx, 2001).Clone()
 	parent.State = commonpb.SegmentState_Dropped
-	require.NoError(t, m.Catalog.Update(ctx, metastore.AlterSegment(member.SegmentInfo), metastore.AlterSegment(parent.SegmentInfo)))
+	require.NoError(t, m.Catalog.Update(ctx, metastore.UpdateSegment(member.SegmentInfo), metastore.UpdateSegment(parent.SegmentInfo)))
 	recovered := reloadSegmentChangeMeta(t, m)
 	protection := snapshot.CreateTestSnapshotMetaLoaded(t)
 	protection.SetSnapshotPending(10)
@@ -225,7 +225,7 @@ func reloadSegmentChangeMeta(t *testing.T, old *meta.Meta) *meta.Meta {
 }
 
 func TestSegmentChangeRecovery_ChunkedPublish(t *testing.T) {
-	for _, failure := range []string{"member_chunk", "commit_marker", "lost_response"} {
+	for _, failure := range []string{"member_chunk", "final_update", "lost_response"} {
 		t.Run(failure, func(t *testing.T) {
 			ctx := t.Context()
 			m, err := meta.NewMemoryMeta(t)
@@ -249,36 +249,40 @@ func TestSegmentChangeRecovery_ChunkedPublish(t *testing.T) {
 			switch failure {
 			case "member_chunk":
 				store.failChunk = 2
-			case "commit_marker":
+			case "final_update":
 				store.failCommit = true
 			case "lost_response":
 				store.loseResponse = true
 			}
 			catalog.MetaKv = store
-			// The first Update of a publish, as applySegmentChangesLocked
-			// builds it: record-only updates keep the original binlog keys.
+			// The first two Updates of a publish, as applySegmentChangesLocked
+			// builds them: record-only updates keep the original binlog keys.
 			// The first chunk flips two members; the second flips the third
-			// and retires the parent. The DataView is the commit op of the
-			// final txn. The terminal group is saved by a second Update only
-			// after this one succeeds, so every failure here leaves the group
-			// READY for the reconciler to complete.
+			// and retires the parent. The DataView lands in a later
+			// UpdateAtomic. The terminal group is saved by a third
+			// Update only after these succeed, so every failure here leaves
+			// the group READY for the reconciler to complete.
 			actions := make([]metastore.UpdateAction, 0)
 			for _, id := range g.NewSegmentIDs {
 				seg := m.GetSegment(ctx, id).Clone()
 				seg.IsInvisible = false
 				seg.CommitTimestamp = 500
-				actions = append(actions, metastore.AlterSegment(seg.SegmentInfo))
+				actions = append(actions, metastore.UpdateSegment(seg.SegmentInfo))
 			}
 			parent := m.GetSegment(ctx, 2001).Clone()
 			parent.State = commonpb.SegmentState_Dropped
-			actions = append(actions, metastore.AlterSegment(parent.SegmentInfo))
-			actions = append(actions, metastore.SaveDataView(&viewpb.DataViewOfCollection{
+			actions = append(actions, metastore.UpdateSegment(parent.SegmentInfo))
+			dataView := metastore.SaveDataView(&viewpb.DataViewOfCollection{
 				CollectionId: 10, DataVersion: &viewpb.DataVersion{StreamingVersion: 1, CompactVersion: 1},
 				Shards: []*viewpb.DataViewOfShard{{Vchannel: "ch-1", Partitions: []*viewpb.DataViewOfPartition{{
 					PartitionId: 100, SegmentIds: g.NewSegmentIDs, SegmentManifestVersions: []int64{0, 0, 0},
 				}}}},
-			}))
-			require.Error(t, catalog.Update(ctx, actions...))
+			})
+			err = catalog.Update(ctx, actions...)
+			if err == nil {
+				err = catalog.UpdateAtomic(ctx, dataView)
+			}
+			require.Error(t, err)
 			catalog.MetaKv = store.MetaKv
 			recovered := reloadSegmentChangeMeta(t, m)
 			if failure == "member_chunk" {
@@ -327,7 +331,7 @@ func (m *segmentChangeRecoveryManager) RecomputeNow(context.Context, int64, data
 
 func TestSegmentChangeRecovery_RequiresSuccessfulDataViewRebuild(t *testing.T) {
 	m, _ := seedStagedInspectorMeta(t)
-	dv := dataview.NewManager(m.Catalog.(dataview.Catalog), nil)
+	dv := dataview.NewManager(m.Catalog, nil)
 	manager := &segmentChangeRecoveryManager{Manager: dv, err: merr.WrapErrServiceUnavailableMsg("DataView catalog unavailable")}
 	require.ErrorIs(t, m.ReconcileSegmentChangeDataViews(t.Context(), manager), merr.ErrServiceUnavailable, "missing bootstrap must be retried before projection-only reconstruction")
 	_, err := dv.OnCreateCollection(t.Context(), dataview.CreateCollectionDataViewEvent{CollectionID: 10, VChannels: []string{"ch-1", "empty-channel"}})
@@ -397,7 +401,7 @@ func TestSegmentChangeVisibilityAndCompactionOwnership(t *testing.T) {
 }
 
 type segmentChangeReclaimCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	cancel context.CancelFunc
 	writes int
 }
@@ -408,7 +412,7 @@ func (c *segmentChangeReclaimCatalog) Update(ctx context.Context, actions ...met
 		c.cancel()
 		return ctx.Err()
 	}
-	return c.DataCoordCatalog.Update(ctx, actions...)
+	return c.GenericCatalog.Update(ctx, actions...)
 }
 
 func TestSegmentChangeReclamation_RetryAndParentSafety(t *testing.T) {
@@ -426,7 +430,7 @@ func TestSegmentChangeReclamation_RetryAndParentSafety(t *testing.T) {
 	require.ErrorIs(t, m.UpdateSegmentsInfoAndChangeGroups(ctx, []metastore.UpdateAction{metastore.DeleteSegmentChangeGroup(10, 1)}), merr.ErrDataIntegrity)
 
 	failedCtx, cancel := context.WithCancel(ctx)
-	catalog := &segmentChangeReclaimCatalog{DataCoordCatalog: m.Catalog, cancel: cancel}
+	catalog := &segmentChangeReclaimCatalog{GenericCatalog: m.Catalog, cancel: cancel}
 	m.Catalog = catalog
 	require.ErrorIs(t, m.ReclaimSegmentChangeGroup(failedCtx, g), context.Canceled)
 	require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(ctx, 1001).GetState())
@@ -472,7 +476,7 @@ func TestSegmentChangeRecovery_RejectsUnsafePartialPublish(t *testing.T) {
 				g.Source = model.SegmentChangeSourceMixCompaction
 				partial.CommitTimestamp = 0
 			}
-			require.NoError(t, m.Catalog.AlterSegments(ctx, []*datapb.SegmentInfo{partial.SegmentInfo}))
+			require.NoError(t, metastore.AlterSegments(ctx, m.Catalog, []*datapb.SegmentInfo{partial.SegmentInfo}))
 			require.NoError(t, m.Catalog.Update(ctx, metastore.SaveSegmentChangeGroup(g)))
 			recovered := reloadSegmentChangeMeta(t, m)
 			var alloc allocator.Allocator
@@ -495,7 +499,7 @@ func TestSegmentChangeRecovery_VisibleMemberNeverReclaimed(t *testing.T) {
 	g := seedPublishMeta(t, m, model.SegmentChangeSourceMixCompaction)
 	partial := m.GetSegment(ctx, 1001).Clone()
 	partial.IsInvisible = false
-	require.NoError(t, m.Catalog.AlterSegments(ctx, []*datapb.SegmentInfo{partial.SegmentInfo}))
+	require.NoError(t, metastore.AlterSegments(ctx, m.Catalog, []*datapb.SegmentInfo{partial.SegmentInfo}))
 	m.Segments.SetSegment(1001, partial)
 	g.State = model.SegmentChangeStateAborted
 	require.ErrorIs(t, m.UpdateSegmentChangeGroup(ctx, g), merr.ErrDataIntegrity)

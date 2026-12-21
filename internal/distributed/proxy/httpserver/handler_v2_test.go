@@ -8716,3 +8716,62 @@ func TestConditionalUpsertAllSkippedResponse(t *testing.T) {
 	assert.Equal(t, []interface{}{}, data["upsertIds"])
 	assert.Equal(t, []interface{}{}, data["succIndex"])
 }
+
+func TestImportJobProgressLogicalWriteBytesJSON(t *testing.T) {
+	endpoints := []string{
+		versionalV2(ImportJobCategory, GetProgressAction),
+		versionalV2(ImportJobCategory, DescribeAction),
+	}
+	testCases := []struct {
+		name              string
+		state             internalpb.ImportJobState
+		progress          int64
+		logicalWriteBytes int64
+	}{
+		{
+			name:              "completed reports logicalWriteBytes",
+			state:             internalpb.ImportJobState_Completed,
+			progress:          100,
+			logicalWriteBytes: 123456,
+		},
+		{
+			name:              "non-completed reports zero logicalWriteBytes",
+			state:             internalpb.ImportJobState_Importing,
+			progress:          60,
+			logicalWriteBytes: 0,
+		},
+	}
+
+	for _, tc := range testCases {
+		for _, endpoint := range endpoints {
+			t.Run(tc.name+" "+endpoint, func(t *testing.T) {
+				mp := mocks.NewMockProxy(t)
+				mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
+					Status:            &StatusSuccess,
+					State:             tc.state,
+					Progress:          tc.progress,
+					CollectionName:    DefaultCollectionName,
+					ImportedRows:      10,
+					TotalRows:         10,
+					LogicalWriteBytes: tc.logicalWriteBytes,
+				}, nil).Once()
+
+				testEngine := initHTTPServerV2(mp, false)
+				req := httptest.NewRequest(http.MethodPost, endpoint, bytes.NewReader([]byte(`{"jobId": "42"}`)))
+				w := httptest.NewRecorder()
+				testEngine.ServeHTTP(w, req)
+
+				require.Equal(t, http.StatusOK, w.Code)
+				var resp map[string]interface{}
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+				assert.EqualValues(t, merr.Code(nil), resp[HTTPReturnCode])
+				data, ok := resp[HTTPReturnData].(map[string]interface{})
+				require.True(t, ok)
+				rawBytes, exists := data["logicalWriteBytes"]
+				require.True(t, exists, "response data must contain logicalWriteBytes")
+				assert.EqualValues(t, tc.logicalWriteBytes, rawBytes)
+				assert.Equal(t, tc.state.String(), data["state"])
+			})
+		}
+	}
+}

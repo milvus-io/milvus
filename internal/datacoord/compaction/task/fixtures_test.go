@@ -41,7 +41,7 @@ type compactionTaskTestMetas struct {
 // loadCompactionTaskTestMetas returns a DomainMetaLoader that builds the index, analyze, partition stats,
 // compaction task and snapshot metas into out. It returns the index meta as the index catalog and the
 // snapshot meta as the compaction protection.
-func loadCompactionTaskTestMetas(catalog metastore.DataCoordCatalog, cm storage.ChunkManager, out *compactionTaskTestMetas) meta.DomainMetaLoader {
+func loadCompactionTaskTestMetas(catalog metastore.GenericCatalog, cm storage.ChunkManager, out *compactionTaskTestMetas) meta.DomainMetaLoader {
 	return func(ctx context.Context, collectionIDs []int64) (meta.SegmentIndexCatalog, meta.CompactionProtection, error) {
 		var err error
 		if out.indexMeta, err = index.NewIndexMeta(ctx, catalog, collectionIDs); err != nil {
@@ -64,8 +64,8 @@ func loadCompactionTaskTestMetas(catalog metastore.DataCoordCatalog, cm storage.
 }
 
 // withCompactionTaskTestMetas returns a factory of loaders that build the compaction-task-layer domain metas into out.
-func withCompactionTaskTestMetas(out *compactionTaskTestMetas) func(metastore.DataCoordCatalog, storage.ChunkManager) meta.DomainMetaLoader {
-	return func(catalog metastore.DataCoordCatalog, cm storage.ChunkManager) meta.DomainMetaLoader {
+func withCompactionTaskTestMetas(out *compactionTaskTestMetas) func(metastore.GenericCatalog, storage.ChunkManager) meta.DomainMetaLoader {
+	return func(catalog metastore.GenericCatalog, cm storage.ChunkManager) meta.DomainMetaLoader {
 		return loadCompactionTaskTestMetas(catalog, cm, out)
 	}
 }

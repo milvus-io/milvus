@@ -634,19 +634,22 @@ class TestCompactionOperation(TestcaseBase):
         assert len(search_res_one) == ct.default_nq
         assert all(len(hits) == ct.default_limit for hits in search_res_one)
 
-        # compact
+        collection_w.wait_for_compaction_eligible_segments(minimum_segment_count=2)
         collection_w.compact()
         collection_w.wait_for_compaction_completed()
         c_plans = collection_w.get_compaction_plans(check_task=CheckTasks.check_merge_compact)[0]
 
-        old_segmentIDs = c_plans.plans[0].sources
-        # waiting for handoff completed and search
+        source_ids = {source for plan in c_plans.plans for source in plan.sources}
+        target_ids = {plan.target for plan in c_plans.plans}
+        assert target_ids and target_ids.isdisjoint(source_ids)
+        # A Mix target can be unsorted. Check all placements before probing search.
         cost = 180
         start = time()
         while True:
             sleep(1)
             segment_info = self.utility_wrap.get_query_segment_info(collection_w.name)[0]
-            if len(segment_info) != 0 and segment_info[0].segmentID not in old_segmentIDs and segment_info[0].is_sorted:
+            loaded_ids = {s.segmentID for s in segment_info if s.nodeIds}
+            if target_ids <= loaded_ids and source_ids.isdisjoint(s.segmentID for s in segment_info):
                 log.debug(segment_info)
                 break
             if time() - start > cost:
@@ -1127,7 +1130,8 @@ class TestCompactionOperation(TestcaseBase):
         collection_w = self.collection_insert_multi_segments_one_shard(prefix, is_dup=False)
         collection_w.create_index(ct.default_float_vec_field_name, ct.default_index)
         log.debug(collection_w.index())
-        # compact and complete
+        # A one-row vector index can finish before either system PK lookup.
+        collection_w.wait_for_compaction_eligible_segments(minimum_segment_count=2)
         collection_w.compact()
         collection_w.wait_for_compaction_completed()
         collection_w.get_compaction_plans(check_task=CheckTasks.check_merge_compact)
@@ -1313,11 +1317,11 @@ class TestCompactionOperation(TestcaseBase):
             collection_properties={"collection.autocompaction.enabled": "false"},
         )
         deadline = monotonic() + 300
-        # Flush completion alone does not mean sorting has finished. Capture
+        # A flushed segment may still be building its PK lookup. Capture
         # stable inputs before the index workload and the manual Mix trigger.
         sources = collection_w.wait_for_compaction_eligible_segments(
             minimum_segment_count=num_of_segment,
-            timeout=min(60, remaining_time(deadline, "waiting for stable sorted inputs")),
+            timeout=min(60, remaining_time(deadline, "waiting for stable PK-ready inputs")),
         )
         source_ids = {segment.segment_id for segment in sources}
         assert len(source_ids) == len(sources), f"Duplicate source IDs: {sources}"
@@ -1368,7 +1372,7 @@ class TestCompactionOperation(TestcaseBase):
         assert len(selected_sources) == len(selected_source_ids), f"Repeated plan sources: {compaction_plans}"
         assert selected_source_ids <= source_ids, f"Unknown plan sources: {compaction_plans}, before={source_ids}"
         assert target_ids.isdisjoint(source_ids), f"Targets reuse source IDs: {compaction_plans}"
-        # Manual Mix may select only a subset, even with stable sorted inputs.
+        # Manual Mix may select only a subset, even with stable PK-ready inputs.
         expected_loaded_ids = (source_ids - selected_source_ids) | target_ids
 
         collection_w.load(timeout=remaining_time(deadline, "loading indexed compaction targets"))

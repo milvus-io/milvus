@@ -1778,9 +1778,11 @@ TEST_F(IndexEntryWriterV3Test, ReadEntryStreamMatchesReadEntry) {
 
 TEST_F(IndexEntryWriterV3Test, ReadEntryStreamToFileWritesEntry) {
     const auto previous_mode = FileWriter::GetMode();
-    auto restore =
-        folly::makeGuard([&] { FileWriter::SetMode(previous_mode); });
-    FileWriter::SetMode(FileWriter::WriteMode::DIRECT);
+    auto restore = folly::makeGuard([&] {
+        FileWriter::Configure(previous_mode, FileWriter::GetBufferSize());
+    });
+    FileWriter::Configure(FileWriter::WriteMode::DIRECT,
+                          FileWriter::GetBufferSize());
     const std::string file_path = kV3FilePath + "_stream_to_file";
     const size_t entry_size = 3 * 1024 * 1024 + 19;
     auto data = GeneratePattern(entry_size);
@@ -2283,9 +2285,11 @@ TEST_F(IndexEntryWriterV3Test, GetEntrySize) {
 // loop cannot reach future.get() until the worker releases that reservation.
 TEST_F(IndexEntryEncryptedV3Test, PositionedConsumerReleasesBeforeFutureGet) {
     const auto previous_mode = FileWriter::GetMode();
-    auto restore_mode =
-        folly::makeGuard([&] { FileWriter::SetMode(previous_mode); });
-    FileWriter::SetMode(FileWriter::WriteMode::DIRECT);
+    auto restore_mode = folly::makeGuard([&] {
+        FileWriter::Configure(previous_mode, FileWriter::GetBufferSize());
+    });
+    FileWriter::Configure(FileWriter::WriteMode::DIRECT,
+                          FileWriter::GetBufferSize());
     auto& budget = LoadAdmissionController::GetInstance();
     const auto previous = budget.CapacityBytes();
     auto restore = folly::makeGuard([&] { budget.SetCapacityBytes(previous); });
@@ -2457,9 +2461,11 @@ TEST_F(IndexEntryWriterV3Test, PositionedConsumerShortReadDrains) {
 TEST_F(IndexEntryWriterV3Test,
        PositionedConsumerPreservesUnalignedConcatenation) {
     const auto previous_mode = FileWriter::GetMode();
-    auto restore =
-        folly::makeGuard([&] { FileWriter::SetMode(previous_mode); });
-    FileWriter::SetMode(FileWriter::WriteMode::DIRECT);
+    auto restore = folly::makeGuard([&] {
+        FileWriter::Configure(previous_mode, FileWriter::GetBufferSize());
+    });
+    FileWriter::Configure(FileWriter::WriteMode::DIRECT,
+                          FileWriter::GetBufferSize());
     const auto path = kV3FilePath + "_positioned_concat";
     const auto first = GeneratePattern(kMinStreamSliceSize + 1);
     const auto second = GeneratePattern(997);

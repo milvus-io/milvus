@@ -74,3 +74,19 @@ target_link_libraries(bit_sliced_index_benchmark PRIVATE
         "${BSI_BENCHMARK_FMT_LIBRARY}")
 add_dependencies(bit_sliced_index_benchmark milvus_core)
 install(TARGETS bit_sliced_index_benchmark DESTINATION benchmark)
+
+# STL_SORT range, == and != over heap layouts against a raw int64 column scan.
+# main() refuses to run unless built with NDEBUG (CMAKE_BUILD_TYPE=Release).
+add_executable(sorted_range_benchmark SortedRangeBenchmark.cpp)
+target_include_directories(sorted_range_benchmark PRIVATE
+    ${CMAKE_HOME_DIRECTORY}/src
+    ${CMAKE_HOME_DIRECTORY}/src/thirdparty
+    ${KNOWHERE_INCLUDE_DIR}
+    ${MILVUS_STORAGE_INCLUDE_DIR}
+    ${MILVUS_COMMON_INCLUDE_DIR})
+target_link_libraries(sorted_range_benchmark PRIVATE milvus_core milvus_conan_deps benchmark::benchmark)
+if (LINUX)
+    # Same XXH symbol collision as the unit-test binaries, see unittest/CMakeLists.txt.
+    target_link_options(sorted_range_benchmark PRIVATE "LINKER:--allow-multiple-definition")
+endif ()
+install(TARGETS sorted_range_benchmark DESTINATION benchmark)

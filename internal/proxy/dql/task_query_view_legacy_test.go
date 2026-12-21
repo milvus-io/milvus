@@ -295,17 +295,17 @@ func TestQueryScanStreamComputedResultsMatchBatch(t *testing.T) {
 						batch, err := queryutil.NewReduceByPKWithTimestampOperator(0, 1<<20, internalLimit, testSchema()).Run(t.Context(), nil, inputs)
 						require.NoError(t, err)
 						batches = append(batches, batch[0].(*internalpb.RetrieveResults))
-						stream, err := queryreducestream.NewShardReduceStream(task.RetrieveRequest, testSchema(), children, chunkBytes)
+						stream, err := queryreducestream.NewShardReduceStream(t.Context(), task.RetrieveRequest, testSchema(), children, chunkBytes)
 						require.NoError(t, err)
 						shards = append(shards, stream)
 					}
-					stream, err := queryreducestream.NewReduceStream(task.RetrieveRequest, testSchema(), shards, chunkBytes)
+					stream, err := queryreducestream.NewReduceStream(t.Context(), task.RetrieveRequest, testSchema(), shards, chunkBytes)
 					require.NoError(t, err)
 					t.Cleanup(func() { require.NoError(t, stream.Close()) })
 					legacy.queryResult = &queryclient.LegacyQueryResult{Stream: stream}
 					require.NoError(t, task.Execute(t.Context()))
 					require.True(t, legacy.lastQueryRequest.AllowStreaming)
-					pipeline, err := NewQueryPipeline(testSchema(), limit, offset, 0, nil, nil, nil, nil, []int64{100}, nil)
+					pipeline, err := NewQueryPipeline(testSchema(), limit, offset, 0, nil, nil, nil, nil, []int64{100}, nil, nil)
 					require.NoError(t, err)
 					want, err := pipeline.Execute(t.Context(), batches)
 					require.NoError(t, err)
@@ -854,7 +854,7 @@ func TestQueryAndSearchNestedStreamPreservePrimaryError(t *testing.T) {
 				closeErr = fmt.Errorf("nested cleanup failed")
 			}
 			queryChild := &fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{err: primaryErr}}, closeErr: closeErr}
-			queryStream, err := queryreducestream.NewReduceStream(&internalpb.RetrieveRequest{Limit: 1}, nil, []queryreducestream.ReduceStream{queryChild}, 128)
+			queryStream, err := queryreducestream.NewReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: 1}, nil, []queryreducestream.ReduceStream{queryChild}, 128)
 			require.NoError(t, err)
 			queryTask := newQueryViewQueryTask(t, &fakeLegacyQueryClient{queryResult: &queryclient.LegacyQueryResult{Stream: queryStream}}, 1)
 			err = queryTask.Execute(t.Context())
@@ -916,7 +916,7 @@ func TestQueryAndSearchStreamCloseOnlyError(t *testing.T) {
 	closeErr := merr.WrapErrParameterInvalidMsg("cleanup failed")
 	t.Run("query", func(t *testing.T) {
 		child := &fakeLegacyQueryStream{closeErr: closeErr}
-		stream, err := queryreducestream.NewReduceStream(&internalpb.RetrieveRequest{Limit: 1}, nil, []queryreducestream.ReduceStream{child}, 128)
+		stream, err := queryreducestream.NewReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: 1}, nil, []queryreducestream.ReduceStream{child}, 128)
 		require.NoError(t, err)
 		task := newQueryViewQueryTask(t, &fakeLegacyQueryClient{queryResult: &queryclient.LegacyQueryResult{Stream: stream}}, 1)
 		err = task.Execute(t.Context())
@@ -988,12 +988,12 @@ func TestQueryTaskGlobalAggregationBatchParity(t *testing.T) {
 								children = append(children, worker)
 							}
 						}
-						stream, err := queryreducestream.NewShardReduceStream(task.RetrieveRequest, schema, children, chunkBytes)
+						stream, err := queryreducestream.NewShardReduceStream(t.Context(), task.RetrieveRequest, schema, children, chunkBytes)
 						require.NoError(t, err)
 						require.IsType(t, &queryreducestream.UnOrderedReduceStream{}, stream)
 						shards = append(shards, stream)
 					}
-					stream, err := queryreducestream.NewReduceStream(task.RetrieveRequest, schema, shards, chunkBytes)
+					stream, err := queryreducestream.NewReduceStream(t.Context(), task.RetrieveRequest, schema, shards, chunkBytes)
 					require.NoError(t, err)
 					t.Cleanup(func() { require.NoError(t, stream.Close()) })
 					legacy.queryResult = &queryclient.LegacyQueryResult{Stream: stream}
@@ -1011,7 +1011,7 @@ func TestQueryTaskGlobalAggregationBatchParity(t *testing.T) {
 						require.Equal(t, len(worker.recv), worker.next)
 						require.Equal(t, 1, worker.closeCalls)
 					}
-					pipeline, err := NewQueryPipeline(schema, typeutil.Unlimited, 0, 0, nil, nil, task.GetAggregates(), task.aggregationFieldMap, nil, nil)
+					pipeline, err := NewQueryPipeline(schema, typeutil.Unlimited, 0, 0, nil, nil, task.GetAggregates(), task.aggregationFieldMap, nil, nil, nil)
 					require.NoError(t, err)
 					want, err := pipeline.Execute(t.Context(), batches)
 					require.NoError(t, err)
@@ -1059,13 +1059,13 @@ func TestQueryTaskGroupedOrderByBatchParity(t *testing.T) {
 			for _, chunkBytes := range []int{1, 1 << 20} {
 				for _, offset := range []int64{0, 1, 10} {
 					t.Run(fmt.Sprintf("%s/asc=%v/bytes=%d/offset=%d", operation, ascending, chunkBytes, offset), func(t *testing.T) {
-						var operators []agg.AggregateBase
+						var operators []agg.LogicalAggregate
 						names := []string{"city", "region"} // Output order differs from the raw group layout.
 						if operation != "distinct" {
 							name := operation + "(value)"
-							var err error
-							operators, err = agg.NewAggregate(operation, 203, name, schemapb.DataType_Int64)
+							op, err := agg.NewAggregate(operation, 203, name, schemapb.DataType_Int64)
 							require.NoError(t, err)
+							operators = append(operators, op)
 							names = append(names, name)
 						}
 						outputMap, err := agg.NewAggregationFieldMap(names, []string{"region", "city"}, operators)
@@ -1076,9 +1076,11 @@ func TestQueryTaskGroupedOrderByBatchParity(t *testing.T) {
 						}
 						orderFields, err := translateOrderByFields([]string{"region:" + direction}, []int64{201, 202}, schema)
 						require.NoError(t, err)
+						compiled, err := agg.CompileAggregationPlan(operators)
+						require.NoError(t, err)
 						request := &internalpb.RetrieveRequest{
 							Limit: 2 + offset, GroupByFieldIds: []int64{201, 202},
-							Aggregates: agg.AggregatesToPB(operators), OrderByFields: orderFields,
+							Aggregates: compiled.Physical, OrderByFields: orderFields,
 						}
 						var batches []*internalpb.RetrieveResults
 						var shards []queryreducestream.ReduceStream
@@ -1090,10 +1092,10 @@ func TestQueryTaskGroupedOrderByBatchParity(t *testing.T) {
 								region := makeTestInt64Field(201, "region", []int64{1, 1, 2, 0})
 								typeutil.SetFieldDataValidData(region, []bool{true, true, true, false})
 								fields := []*schemapb.FieldData{region, makeTestInt64Field(202, "city", []int64{2, 1, 1, 1})}
-								for _, operator := range operators {
+								for _, operator := range compiled.Physical {
 									values := makeTestInt64Field(203, "value", []int64{10 * n, 20 * n, 0, 0})
 									typeutil.SetFieldDataValidData(values, []bool{true, true, true, false})
-									if operator.ToPB().GetOp() == planpb.AggregateOp_count {
+									if operator.GetOp() == planpb.AggregateOp_count {
 										values = makeTestInt64Field(203, "count", []int64{n + 1, n + 2, 1, 0})
 									}
 									fields = append(fields, values)
@@ -1109,11 +1111,11 @@ func TestQueryTaskGroupedOrderByBatchParity(t *testing.T) {
 								workers = append(workers, worker)
 								children = append(children, worker)
 							}
-							stream, err := queryreducestream.NewShardReduceStream(request, schema, children, chunkBytes)
+							stream, err := queryreducestream.NewShardReduceStream(t.Context(), request, schema, children, chunkBytes)
 							require.NoError(t, err)
 							shards = append(shards, stream)
 						}
-						stream, err := queryreducestream.NewReduceStream(request, schema, shards, chunkBytes)
+						stream, err := queryreducestream.NewReduceStream(t.Context(), request, schema, shards, chunkBytes)
 						require.NoError(t, err)
 						t.Cleanup(func() { require.NoError(t, stream.Close()) })
 						legacy := &fakeLegacyQueryClient{queryResult: &queryclient.LegacyQueryResult{Stream: stream}}
@@ -1133,7 +1135,7 @@ func TestQueryTaskGroupedOrderByBatchParity(t *testing.T) {
 						}
 						ordering, err := orderby.ConvertFromPlanOrderByFields(orderFields, schema)
 						require.NoError(t, err)
-						pipeline, err := NewQueryPipeline(schema, 2, offset, 0, ordering, request.GroupByFieldIds, request.Aggregates, outputMap, nil, nil)
+						pipeline, err := NewQueryPipeline(schema, 2, offset, 0, ordering, request.GroupByFieldIds, request.Aggregates, outputMap, nil, nil, nil)
 						require.NoError(t, err)
 						want, err := pipeline.Execute(t.Context(), batches)
 						require.NoError(t, err)
@@ -1185,7 +1187,7 @@ func TestQueryTaskGroupedOrderByEmptyStream(t *testing.T) {
 	task := newQueryViewQueryTask(t, nil, 1)
 	task.GroupByFieldIds = []int64{101}
 	task.OrderByFields = []*planpb.OrderByField{{FieldId: 101, Ascending: true}}
-	stream, err := queryreducestream.NewReduceStream(task.RetrieveRequest, testSchema(), nil, 1)
+	stream, err := queryreducestream.NewReduceStream(t.Context(), task.RetrieveRequest, testSchema(), nil, 1)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, stream.Close()) })
 	output, err := task.consumeQueryResultStream(stream)
@@ -1195,7 +1197,7 @@ func TestQueryTaskGroupedOrderByEmptyStream(t *testing.T) {
 	require.NoError(t, err)
 	ordering, err := orderby.ConvertFromPlanOrderByFields(task.OrderByFields, testSchema())
 	require.NoError(t, err)
-	pipeline, err := NewQueryPipeline(testSchema(), 1, 0, 0, ordering, task.GroupByFieldIds, nil, outputMap, nil, nil)
+	pipeline, err := NewQueryPipeline(testSchema(), 1, 0, 0, ordering, task.GroupByFieldIds, nil, outputMap, nil, nil, nil)
 	require.NoError(t, err)
 	result, err := pipeline.Execute(t.Context(), []*internalpb.RetrieveResults{output})
 	require.NoError(t, err)
@@ -1349,4 +1351,25 @@ func TestMissingViewQueryClient(t *testing.T) {
 		require.ErrorIs(t, err, merr.ErrServiceInternal)
 		require.ErrorContains(t, err, "view query client is not initialized")
 	}
+}
+
+func TestQueryTaskAggregationResponseQuota(t *testing.T) {
+	item := &paramtable.Get().QuotaConfig.MaxOutputSize
+	previous := item.GetValue()
+	t.Cleanup(func() { require.NoError(t, paramtable.Get().Save(item.Key, previous)) })
+	require.NoError(t, paramtable.Get().Save(item.Key, "256"))
+	task := newQueryViewQueryTask(t, &fakeLegacyQueryClient{}, typeutil.Unlimited)
+	task.ctx = t.Context()
+	task.schema = mustNewSchemaInfo(testSchema())
+	task.queryParams = &queryParams{limit: typeutil.Unlimited}
+	// The partial and the fixed-width result fit, but the final field name does not.
+	task.request.Expr, task.request.OutputFields = "pk >= 0", []string{"avg(" + strings.Repeat(" ", 300) + "val)"}
+	require.NoError(t, task.createPlan(t.Context()))
+	require.Len(t, task.GetAggregates(), 2)
+	task.resultBuf = typeutil.NewConcurrentSet[*internalpb.RetrieveResults]()
+	task.resultBuf.Insert(&internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{
+		makeTestInt64Field(101, "sum", []int64{10}), makeTestInt64Field(101, "count", []int64{2}),
+	}})
+	require.ErrorContains(t, task.PostExecute(t.Context()), "maxOutputSize")
+	require.Greater(t, proto.Size(task.result), 256)
 }

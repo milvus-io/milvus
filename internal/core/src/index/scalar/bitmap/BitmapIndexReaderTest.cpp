@@ -470,5 +470,66 @@ TEST(BitmapIndexReaderTest, ArrayRangeKeepsForwardSemantics) {
                 expected);
 }
 
+TEST(BitmapIndexReaderTest, NaNQueriesFollowIEEE754Semantics) {
+    constexpr size_t kRows = 4;  // rows 0=1.0, 1=2.0, 2=3.0, 3=NULL
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    TargetBitmap empty(kRows, false);
+    TargetBitmap row0(kRows, false);
+    row0.set(0);
+    TargetBitmap valid(kRows, true);
+    valid.reset(3);
+    TargetBitmap valid_except_row0(kRows, false);
+    valid_except_row0.set(1);
+    valid_except_row0.set(2);
+
+    auto check_reader = [&](const BitmapIndexReader<double>& reader) {
+        const std::array<double, 2> mixed{1.0, nan};
+        const std::array<double, 2> all_nan{nan, nan};
+        EXPECT_TRUE(reader.In(mixed.size(), mixed.data()) == row0);
+        EXPECT_TRUE(reader.In(all_nan.size(), all_nan.data()) == empty);
+        EXPECT_TRUE(reader.NotIn(mixed.size(), mixed.data()) ==
+                    valid_except_row0);
+        EXPECT_TRUE(reader.NotIn(all_nan.size(), all_nan.data()) == valid);
+
+        EXPECT_TRUE(reader.Range(nan, CompareOp::Equal) == empty);
+        EXPECT_TRUE(reader.Range(nan, CompareOp::NotEqual) == valid);
+        EXPECT_TRUE(reader.Range(nan, CompareOp::LessThan) == empty);
+        EXPECT_TRUE(reader.Range(nan, CompareOp::LessEqual) == empty);
+        EXPECT_TRUE(reader.Range(nan, CompareOp::GreaterThan) == empty);
+        EXPECT_TRUE(reader.Range(nan, CompareOp::GreaterEqual) == empty);
+
+        EXPECT_TRUE(reader.Range(1.0, true, nan, true) == empty);
+        EXPECT_TRUE(reader.Range(nan, true, 3.0, true) == empty);
+        EXPECT_TRUE(reader.Range(nan, true, nan, true) == empty);
+    };
+
+    {
+        BitmapRoaringPostingMap<double> postings;
+        postings[1.0].add(0);
+        postings[2.0].add(1);
+        postings[3.0].add(2);
+        auto reader = CreateBitmapIndexReader<double>(
+            std::move(postings),
+            BitmapStorageOptions{.valid_bitset = valid.clone(),
+                                 .total_num_rows = kRows,
+                                 .value_type = DataType::DOUBLE});
+        check_reader(*reader);
+    }
+    {
+        BitmapBitsetPostingMap<double> postings;
+        for (size_t i = 0; i < 3; ++i) {
+            TargetBitmap bm(kRows, false);
+            bm.set(i);
+            postings.emplace(static_cast<double>(i + 1), std::move(bm));
+        }
+        auto reader = CreateBitmapIndexReader<double>(
+            std::move(postings),
+            BitmapStorageOptions{.valid_bitset = valid.clone(),
+                                 .total_num_rows = kRows,
+                                 .value_type = DataType::DOUBLE});
+        check_reader(*reader);
+    }
+}
+
 }  // namespace
 }  // namespace milvus::index::test

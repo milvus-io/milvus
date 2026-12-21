@@ -107,7 +107,7 @@ func testCommitSegmentManifestIndexPublication(t *testing.T, writeToManifest boo
 		StorageVersion: storage.StorageV3,
 		ManifestPath:   oldManifest,
 	})))
-	manager, err := dataview.RecoverManager(ctx, mt.Catalog.(dataview.Catalog), func(context.Context, int64) (bool, error) { return true, nil }, mt.LoadableProjection, nil, nil)
+	manager, err := dataview.RecoverManager(ctx, mt.Catalog, func(context.Context, int64) (bool, error) { return true, nil }, mt.LoadableProjection, nil, nil)
 	require.NoError(t, err)
 	mt.DataViewManager = manager
 	loadable, err := mt.LoadableProjection(ctx, collectionID, nil)
@@ -164,7 +164,7 @@ func testCommitSegmentManifestIndexPublication(t *testing.T, writeToManifest boo
 			}},
 		},
 	}
-	failCatalog := mockey.Mock((*datacoord.Catalog).Update).Return(merr.ErrServiceUnavailable).Build()
+	failCatalog := mockey.Mock((*datacoord.Catalog).UpdateAtomic).Return(merr.ErrServiceUnavailable).Build()
 	defer failCatalog.UnPatch()
 	require.ErrorIs(t, mt.CommitSegmentManifest(ctx, request), merr.ErrServiceUnavailable)
 	require.Equal(t, oldManifest, mt.GetSegment(ctx, segmentID).GetManifestPath())
@@ -172,11 +172,11 @@ func testCommitSegmentManifestIndexPublication(t *testing.T, writeToManifest boo
 	pending, exists := dm.IndexMeta.GetIndexJob(buildID)
 	require.True(t, exists)
 	require.Equal(t, commonpb.IndexState_InProgress, pending.IndexState)
-	pendingRows, err := mt.Catalog.ListSegmentIndexes(ctx, collectionID)
+	pendingRows, err := metastore.ListSegmentIndexes(ctx, mt.Catalog, collectionID)
 	require.NoError(t, err)
 	require.Len(t, pendingRows, 1)
 	require.Equal(t, commonpb.IndexState_InProgress, pendingRows[0].IndexState)
-	failedSegments, err := mt.Catalog.ListSegments(ctx, collectionID)
+	failedSegments, err := metastore.ListSegments(ctx, mt.Catalog, collectionID, "")
 	require.NoError(t, err)
 	require.Len(t, failedSegments, 1)
 	require.Equal(t, oldManifest, failedSegments[0].GetManifestPath())
@@ -186,11 +186,11 @@ func testCommitSegmentManifestIndexPublication(t *testing.T, writeToManifest boo
 
 	require.Equal(t, newManifest, mt.GetSegment(context.Background(), segmentID).GetManifestPath())
 	require.True(t, mt.GetSegment(context.Background(), segmentID).GetManifestHasIndex())
-	persistedSegments, err := mt.Catalog.ListSegments(context.Background(), collectionID)
+	persistedSegments, err := metastore.ListSegments(context.Background(), mt.Catalog, collectionID, "")
 	require.NoError(t, err)
 	require.Len(t, persistedSegments, 1)
 	require.True(t, persistedSegments[0].GetManifestHasIndex())
-	finishedRows, err := mt.Catalog.ListSegmentIndexes(ctx, collectionID)
+	finishedRows, err := metastore.ListSegmentIndexes(ctx, mt.Catalog, collectionID)
 	require.NoError(t, err)
 	require.Empty(t, finishedRows)
 	require.Len(t, persistedSegments[0].GetIndexSummaries(), 1)
@@ -557,18 +557,18 @@ func TestCommitSegmentManifestRetiresIndexEtcdRowWhenGated(t *testing.T) {
 
 	var actionCount int
 	var indexDeletes int
-	update := mockey.Mock((*datacoord.Catalog).Update).To(
+	update := mockey.Mock((*datacoord.Catalog).UpdateAtomic).To(
 		func(_ *datacoord.Catalog, _ context.Context, actions ...metastore.UpdateAction) error {
 			actionCount = len(actions)
 			for _, action := range actions {
-				entry, ok := action.Entry.(metastore.SegmentIndexEntry)
+				segIdx, ok := action.Entry.(*model.SegmentIndex)
 				if !ok {
 					continue
 				}
 				switch action.Type {
 				case metastore.ActionDelete:
 					indexDeletes++
-					assert.Equal(t, buildID, entry.SegmentIndex.BuildID)
+					assert.Equal(t, buildID, segIdx.BuildID)
 				default:
 					t.Fatal("a manifest-published finished index must retire its etcd task row")
 				}
@@ -626,7 +626,7 @@ func TestCommitSegmentManifestDoesNotWaitForIndexDDL(t *testing.T) {
 	meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
 
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	SeedRestartTask(t, m, mDomains.IndexMeta)
 
@@ -694,7 +694,7 @@ func TestCommitSegmentManifestPublishesIndexSizeOutsideSegmentLock(t *testing.T)
 	meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
 
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	SeedRestartTask(t, m, mDomains.IndexMeta)
 	baseManifest := m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()
@@ -898,7 +898,7 @@ func testSummaryModeLateCompletion(t *testing.T, replaceColumn bool) {
 		require.Len(t, entries, 1)
 		require.Equal(t, []string{"new.bin"}, entries[0].IndexFileKeys)
 	}
-	rows, err := mt.Catalog.ListSegmentIndexes(ctx, 1)
+	rows, err := metastore.ListSegmentIndexes(ctx, mt.Catalog, 1)
 	require.NoError(t, err)
 	require.Empty(t, rows)
 	dm.IndexMeta.taskCounts.mu.Lock()
@@ -961,9 +961,9 @@ func TestCommitSegmentManifestReplaceBlocksIndexCreationUntilPublished(t *testin
 	enteredCatalog := make(chan struct{})
 	releaseCatalog := make(chan struct{})
 	mt.Catalog = &meta.BlockingManifestCatalog{
-		DataCoordCatalog: mt.Catalog,
-		Entered:          enteredCatalog,
-		Release:          releaseCatalog,
+		GenericCatalog: mt.Catalog,
+		Entered:        enteredCatalog,
+		Release:        releaseCatalog,
 	}
 
 	result := make(chan error, 1)
@@ -1074,7 +1074,7 @@ func TestCommitSegmentManifestClearsDroppedColumnStats(t *testing.T) {
 // enqueued after that point needs a new check round to reach its worker.
 func TestIndexPublicationDoesNotBlockCompactionQuery(t *testing.T) {
 	meta.WithSegmentIndexManifestWrites(t, true)
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	mt, dm := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	SeedRestartTask(t, mt, dm.IndexMeta)
 	record, ok := dm.IndexMeta.GetIndexJob(meta.RestartBuildID)
@@ -1151,4 +1151,78 @@ func TestIndexPublicationDoesNotBlockCompactionQuery(t *testing.T) {
 	release()
 	await(dropped)
 	require.EqualValues(t, 2, attempts.Load())
+}
+
+func TestPKLookupManifestPublicationRetry(t *testing.T) {
+	ctx := t.Context()
+	meta.WithSegmentIndexManifestWrites(t, true)
+	store := meta.NewFakeManifestStore(t)
+	mt, dm, err := NewMemoryMetaWithIndex(t)
+	require.NoError(t, err)
+	im := dm.IndexMeta
+	mt.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath("/tmp/milvus"))
+	mt.AddCollection(&meta.CollectionInfo{ID: 1, Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+	}}})
+	original := packed.MarshalManifestPath("/tmp/milvus/insert_log/1/10/210", 1)
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 210, CollectionID: 1, PartitionID: 10, InsertChannel: "pk-ch", NumOfRows: 1, State: commonpb.SegmentState_Flushed,
+		Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3, ManifestPath: original,
+	})))
+	// Ordinary flush is already visible before the lookup finishes.
+	manager, err := dataview.RecoverManager(ctx, mt.Catalog, func(context.Context, int64) (bool, error) { return true, nil }, mt.LoadableProjection, nil, nil)
+	require.NoError(t, err)
+	mt.DataViewManager = manager
+	loadable, err := mt.LoadableProjection(ctx, 1, nil)
+	require.NoError(t, err)
+	require.Len(t, loadable, 1)
+	_, err = manager.OnBootstrapCollection(ctx, dataview.BootstrapCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"pk-ch"}, Segments: loadable})
+	require.NoError(t, err)
+	previous, err := manager.Latest(ctx, 1)
+	require.NoError(t, err)
+	defer previous.Deref()
+	row := &model.SegmentIndex{
+		CollectionID: 1, PartitionID: 10, SegmentID: 210, NumRows: 1, IndexID: -100, IndexType: "STL_SORT",
+		BuildID: 102, IndexVersion: 1, IndexState: commonpb.IndexState_InProgress,
+		IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+	}
+	require.NoError(t, im.AddSegmentIndex(ctx, row))
+	task := NewIndexBuildTask(row, 1, mt, im, nil, nil, nil)
+	result := &workerpb.IndexTaskInfo{BuildID: 102, State: commonpb.IndexState_Finished, IndexFileKeys: []string{"0"}, SerializedSize: 1024, IndexStorePathVersion: row.IndexStorePathVersion}
+	fail := mockey.Mock((*datacoord.Catalog).UpdateAtomic).Return(merr.ErrServiceUnavailable).Build()
+	defer fail.UnPatch()
+	require.ErrorIs(t, task.SetJobInfo(result), merr.ErrServiceUnavailable)
+	require.Equal(t, original, mt.GetSegment(ctx, 210).GetManifestPath())
+	require.False(t, im.GetPKLookupIndexReady(1, 210, 100))
+	require.True(t, im.HasBuildInfo(102))
+	fail.UnPatch()
+	require.NoError(t, task.SetJobInfo(result))
+	seg := mt.GetSegment(ctx, 210)
+	require.NotEqual(t, original, seg.GetManifestPath())
+	_, revision, err := packed.UnmarshalManifestPath(seg.GetManifestPath())
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		next, err := manager.Latest(ctx, 1)
+		if err != nil || next == nil {
+			return false
+		}
+		defer next.Deref()
+		return next.Version().GetCompactVersion() == previous.Version().GetCompactVersion()+1 &&
+			next.DataView().GetShards()[0].GetPartitions()[0].GetSegmentManifestVersions()[0] == revision
+	}, 5*time.Second, time.Millisecond)
+	require.EqualValues(t, 1, previous.DataView().GetShards()[0].GetPartitions()[0].GetSegmentManifestVersions()[0])
+	entries := store.Revisions[seg.GetManifestPath()]
+	require.Len(t, entries, 1)
+	require.EqualValues(t, -100, entries[0].IndexID)
+	require.Equal(t, "STL_SORT", entries[0].IndexType)
+	require.Equal(t, "id", entries[0].ColumnName)
+	require.False(t, im.HasBuildInfo(102))
+	require.True(t, im.GetPKLookupIndexReady(1, 210, 100))
+	require.Empty(t, im.GetIndexesForCollection(1, ""))
+	records, _, err := meta.MergeSegmentIndexSummaries(seg.SegmentInfo, nil, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 102, records[-100].BuildID)
+	require.Empty(t, records[-100].IndexFileKeys)
+	inspector := &IndexInspector{meta: mt, indexMeta: im}
+	require.Empty(t, inspector.getUnIndexTaskSegments(ctx))
 }

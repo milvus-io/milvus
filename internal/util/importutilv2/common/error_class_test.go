@@ -34,6 +34,13 @@ import (
 // input data, and retry.Do aborts on InputError -- so the IO code has to survive
 // the wrap, including when the decoder wraps it first.
 func TestWrapDecodeErr(t *testing.T) {
+	t.Run("keeps a canceled range read", func(t *testing.T) {
+		for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+			err := WrapDecodeErr(errors.Wrap(cause, "parquet: footer"), "read parquet footer failed")
+			require.ErrorIs(t, err, cause)
+		}
+	})
+
 	t.Run("keeps a typed IO cause", func(t *testing.T) {
 		cause := merr.WrapErrIoFailed("a.parquet", errors.New("connection reset"))
 		got := WrapDecodeErr(cause, "read parquet footer failed")

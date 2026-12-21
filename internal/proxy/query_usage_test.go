@@ -70,8 +70,8 @@ func TestQueryReportsOneUsageValue(t *testing.T) {
 		usageBytes := querymeter.ReadBytes{Queried: 61, Returned: 12}
 		var execErr error
 		var cancel context.CancelFunc
-		mockey.Mock((*Proxy).executeQuery).To(func(_ *Proxy, _ context.Context, _ *milvuspb.QueryRequest, metered bool) (*milvuspb.QueryResults, querymeter.ReadBytes, error) {
-			require.True(t, metered)
+		mockey.Mock((*Proxy).executeQuery).To(func(_ *Proxy, _ context.Context, _ *milvuspb.QueryRequest, reporting requestUsage) (*milvuspb.QueryResults, querymeter.ReadBytes, error) {
+			require.True(t, reporting.collectRead)
 			if cancel != nil {
 				cancel()
 			}
@@ -137,7 +137,7 @@ func TestSearchReportsOneUsageValue(t *testing.T) {
 		attempts := 0
 		var cancel context.CancelFunc
 		var fail error
-		mockey.Mock((*Proxy).search).To(func(_ *Proxy, ctx context.Context, _ *milvuspb.SearchRequest, _, _, _ bool) (*milvuspb.SearchResults, bool, bool, bool, error) {
+		mockey.Mock((*Proxy).search).To(func(_ *Proxy, ctx context.Context, _ *milvuspb.SearchRequest, _ requestUsage, _, _, _ bool) (*milvuspb.SearchResults, bool, bool, bool, error) {
 			meter := querymeter.SearchUsageFromContext(ctx)
 			require.NotNil(t, meter)
 			attempts++
@@ -198,7 +198,7 @@ func TestHybridSearchReportsOneUsageValue(t *testing.T) {
 		t.Cleanup(func() { extension.SetRequestUsageReporter(oldReporter) })
 		mockey.Mock((*Proxy).ensureCollectionReady).Return(nil).Build()
 		var execErr error
-		mockey.Mock((*Proxy).hybridSearch).To(func(_ *Proxy, ctx context.Context, _ *milvuspb.HybridSearchRequest, _, _ bool) (*milvuspb.SearchResults, bool, bool, error) {
+		mockey.Mock((*Proxy).hybridSearch).To(func(_ *Proxy, ctx context.Context, _ *milvuspb.HybridSearchRequest, _ requestUsage, _, _ bool) (*milvuspb.SearchResults, bool, bool, error) {
 			meter := querymeter.SearchUsageFromContext(ctx)
 			require.NotNil(t, meter)
 			require.NoError(t, meter.AddRead(&internalpb.QueryReadUsage{DataBytes: 110}))
@@ -311,7 +311,8 @@ func testMutationUsageMetrics(t *testing.T, op string, usage mutationUsage) {
 	nodeID := paramtable.GetStringNodeID()
 	counter := metrics.ProxyReportValue.WithLabelValues(nodeID, op, db, GetCurUserFromContextOrDefault(ctx))
 	writeCounter := metrics.ProxyWriteUsageBytes.WithLabelValues(nodeID, op, db)
-	reportMutationUsage(ctx, merr.Success(), reporter, op, db, map[string]any{}, usage)
+	reporting := requestUsage{reporter: reporter, collectWrite: true}
+	reporting.reportMutation(ctx, merr.Success(), op, db, map[string]any{}, usage)
 	require.Len(t, reporter.reports, 1)
 	report := reporter.reports[0].(map[string]any)
 	require.Equal(t, op, report[hookutil.OpTypeKey])
@@ -325,10 +326,10 @@ func testMutationUsageMetrics(t *testing.T, op string, usage mutationUsage) {
 	require.Equal(t, float64(usage.writeBytes), testutil.ToFloat64(writeCounter))
 	assertReadUsageBytes(t, op, db, float64(usage.queryBytes), 0)
 
-	reportMutationUsage(ctx, merr.Status(merr.ErrServiceUnavailable), reporter, op, db, map[string]any{}, usage)
+	reporting.reportMutation(ctx, merr.Status(merr.ErrServiceUnavailable), op, db, map[string]any{}, usage)
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	reportMutationUsage(canceled, merr.Success(), reporter, op, db, map[string]any{}, usage)
+	reporting.reportMutation(canceled, merr.Success(), op, db, map[string]any{}, usage)
 	require.Len(t, reporter.reports, 1)
 	require.Equal(t, float64(7), testutil.ToFloat64(counter))
 	require.Equal(t, float64(usage.writeBytes), testutil.ToFloat64(writeCounter))

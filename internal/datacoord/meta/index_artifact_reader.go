@@ -23,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -55,7 +56,8 @@ func (m *Meta) ResolveSegmentIndexes(ctx context.Context, segment *datapb.Segmen
 			continue
 		}
 		fieldID := definition.GetFieldID()
-		if _, duplicate := seen[id]; duplicate || entry.BuildID <= 0 || (fieldID != 0 && entry.FieldID != fieldID) {
+		if _, duplicate := seen[id]; duplicate || entry.BuildID <= 0 ||
+			(id < 0 && !indexparams.IsPKLookupArtifact(id, entry.FieldID, entry.IndexType)) || (fieldID != 0 && entry.FieldID != fieldID) {
 			return nil, merr.WrapErrDataIntegrityMsg("invalid manifest index identity for segment %d index %d", segment.GetID(), id)
 		}
 		seen[id] = struct{}{}
@@ -82,7 +84,8 @@ func MergeSegmentIndexSummaries(segment *datapb.SegmentInfo, records map[int64]*
 	artifacts := make(map[int64]int64)
 	seen := make(map[int64]struct{}, len(segment.GetIndexSummaries()))
 	for _, summary := range segment.GetIndexSummaries() {
-		if summary.GetBuildId() <= 0 || summary.GetIndexId() <= 0 {
+		systemPK := summary.GetHasArtifact() && indexparams.IsPKLookupArtifact(summary.GetIndexId(), summary.GetFieldId(), summary.GetIndexType())
+		if summary.GetBuildId() <= 0 || (summary.GetIndexId() <= 0 && !systemPK) {
 			return nil, nil, merr.Wrapf(merr.ErrDataIntegrity, "invalid index summary for segment %d", segment.GetID())
 		}
 		id := summary.GetIndexId()

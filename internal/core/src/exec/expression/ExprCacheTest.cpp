@@ -5973,7 +5973,6 @@ TEST_P(ExprCacheGenerationTest, NullBackfillRecomputesRawAndWholeFilter) {
             staged.get(),
             current,
             delta,
-            /*is_proxy_column=*/true,
             [&] { EXPECT_EQ(evaluate(), 64); });
         EXPECT_NE(sealed->CaptureReadSnapshot()->GetExprCacheGeneration(),
                   old_generation);
@@ -6106,7 +6105,6 @@ TEST_P(ExprCacheGenerationTest,
             staged.get(),
             current,
             delta,
-            /*is_proxy_column=*/true,
             [&] { EXPECT_EQ(evaluate(), old_expected); });
         EXPECT_NE(sealed->CaptureReadSnapshot()->GetExprCacheGeneration(),
                   old_generation);
