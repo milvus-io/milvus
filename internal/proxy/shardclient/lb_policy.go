@@ -541,7 +541,10 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			// Check the caller context: a gRPC cancellation error does not
 			// unwrap to context.Canceled. Internal cancellation and deadline
 			// expiry keep the existing blacklist policy.
-			if errors.Is(ctx.Err(), context.Canceled) || grpcclient.IsRequestNotDispatched(err) {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return false, callerCanceledError(ctx, err)
+			}
+			if grpcclient.IsRequestNotDispatched(err) {
 				return false, err
 			}
 			// An input error is the request's own fault: re-dispatching it to

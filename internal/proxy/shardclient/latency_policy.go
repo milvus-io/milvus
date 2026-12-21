@@ -433,7 +433,10 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 		if err != nil {
 			// Stop retrying on caller cancellation, undispatched local errors, or
 			// input errors without excluding the replica.
-			if errors.Is(ctx.Err(), context.Canceled) || grpcclient.IsRequestNotDispatched(err) || merr.GetErrorType(err) == merr.InputError {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return false, callerCanceledError(ctx, err)
+			}
+			if grpcclient.IsRequestNotDispatched(err) || merr.GetErrorType(err) == merr.InputError {
 				return false, err
 			}
 			excludeNodes.Insert(node.NodeID)
