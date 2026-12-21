@@ -11,7 +11,10 @@
 
 #pragma once
 
+#include <folly/CancellationToken.h>
 #include <memory>
+#include "common/EasyAssert.h"
+#include "common/OpContext.h"
 #include "common/Types.h"
 #include "index/Index.h"
 #include "storage/FileManager.h"
@@ -20,6 +23,25 @@ namespace milvus::indexbuilder {
 class IndexCreatorBase {
  public:
     virtual ~IndexCreatorBase() = default;
+
+    void
+    Cancel() noexcept {
+        cancel_source_.requestCancellation();
+    }
+
+    void
+    CheckCancellation() const {
+        if (op_context_.cancellation_token.isCancellationRequested()) {
+            ThrowInfo(FollyCancel,
+                      "index build cancelled, build_id={}",
+                      op_context_.build_id);
+        }
+    }
+
+    milvus::OpContext*
+    GetOpContext() noexcept {
+        return &op_context_;
+    }
 
     virtual void
     Build(const milvus::DatasetPtr& dataset,
@@ -31,6 +53,7 @@ class IndexCreatorBase {
 
     virtual void
     LoadData() {
+        CheckCancellation();
         input_prepared_ = true;
     }
 
@@ -56,6 +79,8 @@ class IndexCreatorBase {
 
  protected:
     bool input_prepared_ = false;
+    folly::CancellationSource cancel_source_;
+    milvus::OpContext op_context_{cancel_source_.getToken()};
 };
 
 using IndexCreatorBasePtr = std::unique_ptr<IndexCreatorBase>;

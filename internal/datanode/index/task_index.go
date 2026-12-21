@@ -269,7 +269,7 @@ func (it *indexBuildTask) LoadData(ctx context.Context) error {
 			return err
 		}
 	}
-	if err := it.index.LoadData(); err != nil {
+	if err := it.index.LoadData(ctx); err != nil {
 		return err
 	}
 	loadDuration := time.Since(started)
@@ -424,7 +424,7 @@ func (it *indexBuildTask) Execute(ctx context.Context) error {
 		return merr.WrapErrServiceInternalMsg("index input has not been prepared")
 	}
 	started := time.Now()
-	if err := it.index.BuildPrepared(); err != nil {
+	if err := it.index.BuildPrepared(ctx); err != nil {
 		return err
 	}
 	buildDuration := time.Since(started)

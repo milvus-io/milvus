@@ -20,6 +20,7 @@ import (
 	"context"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"unsafe"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -60,16 +61,29 @@ type CodecIndex interface {
 // PreparedIndex retains downloaded input until build or cancellation.
 type PreparedIndex interface {
 	CodecIndex
-	LoadData() error
+	LoadData(ctx context.Context) error
 	TryReserveBuild() (bool, error)
-	BuildPrepared() error
+	BuildPrepared(ctx context.Context) error
 }
 
 var _ CodecIndex = (*CgoIndex)(nil)
 
+type cgoIndexState struct {
+	mu        sync.Mutex
+	cond      *sync.Cond
+	indexPtr  C.CIndex
+	inFlight  int
+	closing   bool
+	deleting  bool
+	closed    bool
+	deleteErr error
+}
+
+// Keep synchronization state in a separate heap allocation with no back-pointer
+// to CgoIndex so sync.NewCond(&state.mu) does not form a cycle on an object
+// carrying runtime.SetFinalizer.
 type CgoIndex struct {
-	indexPtr C.CIndex
-	close    bool
+	state *cgoIndexState
 }
 
 var (
@@ -111,15 +125,8 @@ func NewCgoIndex(dtype schemapb.DataType, typeParams, indexParams map[string]str
 		return nil, err
 	}
 
-	index := &CgoIndex{
-		indexPtr: indexPtr,
-		close:    false,
-	}
-
-	runtime.SetFinalizer(index, func(index *CgoIndex) {
-		if index != nil && !index.close {
-			mlog.Error(context.TODO(), "there is leakage in index object, please check.")
-		}
+	index := newCgoIndex(indexPtr, func() {
+		mlog.Error(context.Background(), "there is leakage in index object, please check.")
 	})
 
 	return index, nil
@@ -187,6 +194,11 @@ func (index *CgoIndex) buildTextFromArrow(ctx context.Context, reader array.Reco
 	if schema := reader.Schema(); schema == nil || schema.NumFields() != 1 || schema.Field(0).Type.ID() != arrow.STRING {
 		return merr.WrapErrDataIntegrityMsg("sorted text index input requires one string column")
 	}
+	ptr, err := index.beginOp()
+	if err != nil {
+		return err
+	}
+	defer index.endOp()
 	source := &textIndexReader{RecordReader: reader, ctx: ctx}
 	defer source.buffers.Unpin()
 	var stream cdata.CArrowArrayStream
@@ -194,7 +206,7 @@ func (index *CgoIndex) buildTextFromArrow(ctx context.Context, reader array.Reco
 	input := (*C.struct_ArrowArrayStream)(unsafe.Pointer(&stream))
 	// ImportRecordBatchReader moves the stream on success.
 	defer C.releaseTextIndexStream(input)
-	status := C.BuildTextIndexFromArrow(index.indexPtr, input)
+	status := C.BuildTextIndexFromArrow(ptr, input)
 	// Preserve the Go error that stopped the stream. A later cancellation
 	// must not mask a native failure such as a genuine row count mismatch.
 	if err := source.Err(); err != nil {
@@ -215,6 +227,11 @@ func CreateIndexBuilder(ctx context.Context, buildIndexInfo *indexcgopb.BuildInd
 }
 
 func createIndex(ctx context.Context, buildIndexInfo *indexcgopb.BuildIndexInfo, build bool) (*CgoIndex, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	buildIndexInfoBlob, err := schemautil.MarshalBuildIndexInfoForNative(buildIndexInfo)
 	if err != nil {
 		mlog.Warn(ctx, "marshal buildIndexInfo failed",
@@ -226,52 +243,142 @@ func createIndex(ctx context.Context, buildIndexInfo *indexcgopb.BuildIndexInfo,
 	var indexPtr C.CIndex
 	data := (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(buildIndexInfoBlob)))
 	size := C.uint64_t(len(buildIndexInfoBlob))
-	var status C.CStatus
-	if build {
-		status = C.CreateIndex(&indexPtr, data, size)
-	} else {
-		status = C.CreateIndexBuilder(&indexPtr, data, size)
-	}
+	status := C.CreateIndexBuilder(&indexPtr, data, size)
 	if err := HandleCStatus(&status, "failed to create index"); err != nil {
 		return nil, err
 	}
 
-	index := &CgoIndex{
-		indexPtr: indexPtr,
-		close:    false,
-	}
-
-	runtime.SetFinalizer(index, func(index *CgoIndex) {
-		if index != nil && !index.close {
-			mlog.Error(ctx, "there is leakage in index object, please check.")
-		}
+	index := newCgoIndex(indexPtr, func() {
+		mlog.Error(context.Background(), "there is leakage in index object, please check.")
 	})
+
+	if build {
+		if err := index.LoadData(ctx); err != nil {
+			_ = index.Delete()
+			return nil, err
+		}
+		admitted, err := index.TryReserveBuild()
+		if err == nil && !admitted {
+			err = merr.WrapErrServiceInternalMsg("index build admission denied")
+		}
+		if err != nil {
+			_ = index.Delete()
+			return nil, err
+		}
+		if err := index.BuildPrepared(ctx); err != nil {
+			_ = index.Delete()
+			return nil, err
+		}
+	}
 
 	return index, nil
 }
 
-func (index *CgoIndex) LoadData() error {
-	if index.close || index.indexPtr == nil {
-		return merr.WrapErrServiceInternalMsg("index builder is closed")
+func newCgoIndex(indexPtr C.CIndex, onLeak func()) *CgoIndex {
+	state := &cgoIndexState{
+		indexPtr: indexPtr,
 	}
-	status := C.LoadIndexData(index.indexPtr)
+	state.cond = sync.NewCond(&state.mu)
+
+	index := &CgoIndex{
+		state: state,
+	}
+	runtime.SetFinalizer(index, func(idx *CgoIndex) {
+		if idx == nil || idx.state == nil {
+			return
+		}
+		idx.state.mu.Lock()
+		closed := idx.state.closed
+		idx.state.mu.Unlock()
+		if !closed && onLeak != nil {
+			onLeak()
+		}
+	})
+	return index
+}
+
+func (index *CgoIndex) cancel() {
+	s := index.state
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.closed || s.closing || s.deleting || s.indexPtr == nil {
+		s.mu.Unlock()
+		return
+	}
+	ptr := s.indexPtr
+	s.inFlight++
+	s.mu.Unlock()
+
+	defer index.endOp()
+	status := C.CancelIndexBuild(ptr)
+	_ = HandleCStatus(&status, "failed to cancel index build")
+}
+
+func (index *CgoIndex) beginOp() (C.CIndex, error) {
+	s := index.state
+	if s == nil {
+		return nil, merr.WrapErrServiceInternalMsg("index builder is closed")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.closing || s.deleting || s.indexPtr == nil {
+		return nil, merr.WrapErrServiceInternalMsg("index builder is closed")
+	}
+	s.inFlight++
+	return s.indexPtr, nil
+}
+
+func (index *CgoIndex) endOp() {
+	s := index.state
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.inFlight--
+	if s.inFlight == 0 {
+		s.cond.Broadcast()
+	}
+	s.mu.Unlock()
+}
+
+func (index *CgoIndex) LoadData(ctx context.Context) error {
+	ptr, err := index.beginOp()
+	if err != nil {
+		return err
+	}
+	defer index.endOp()
+	if ctx != nil {
+		stop := context.AfterFunc(ctx, index.cancel)
+		defer stop()
+	}
+	status := C.LoadIndexData(ptr)
 	return HandleCStatus(&status, "failed to load index data")
 }
 
 func (index *CgoIndex) TryReserveBuild() (bool, error) {
-	if index.close || index.indexPtr == nil {
-		return false, merr.WrapErrServiceInternalMsg("index builder is closed")
+	ptr, err := index.beginOp()
+	if err != nil {
+		return false, err
 	}
+	defer index.endOp()
 	var admitted C.bool
-	status := C.TryReserveIndexBuild(index.indexPtr, &admitted)
+	status := C.TryReserveIndexBuild(ptr, &admitted)
 	return bool(admitted), HandleCStatus(&status, "failed to reserve index build")
 }
 
-func (index *CgoIndex) BuildPrepared() error {
-	if index.close || index.indexPtr == nil {
-		return merr.WrapErrServiceInternalMsg("index builder is closed")
+func (index *CgoIndex) BuildPrepared(ctx context.Context) error {
+	ptr, err := index.beginOp()
+	if err != nil {
+		return err
 	}
-	status := C.BuildIndex(index.indexPtr)
+	defer index.endOp()
+	if ctx != nil {
+		stop := context.AfterFunc(ctx, index.cancel)
+		defer stop()
+	}
+	status := C.BuildIndex(ptr)
 	return HandleCStatus(&status, "failed to build index")
 }
 
@@ -319,39 +426,44 @@ func CreateJSONKeyStats(ctx context.Context, buildIndexInfo *indexcgopb.BuildInd
 // TODO: this seems to be used only for test. We should mark the method
 // name with ForTest, or maybe move to test file.
 func (index *CgoIndex) Build(dataset *Dataset) error {
+	ptr, err := index.beginOp()
+	if err != nil {
+		return err
+	}
+	defer index.endOp()
 	switch dataset.DType {
 	case schemapb.DataType_None:
 		return merr.WrapErrParameterInvalidMsg("build index on supported data type: %s", dataset.DType.String())
 	case schemapb.DataType_FloatVector:
-		return index.buildFloatVecIndex(dataset)
+		return buildFloatVecIndex(ptr, dataset)
 	case schemapb.DataType_Float16Vector:
-		return index.buildFloat16VecIndex(dataset)
+		return buildFloat16VecIndex(ptr, dataset)
 	case schemapb.DataType_BFloat16Vector:
-		return index.buildBFloat16VecIndex(dataset)
+		return buildBFloat16VecIndex(ptr, dataset)
 	case schemapb.DataType_BinaryVector:
-		return index.buildBinaryVecIndex(dataset)
+		return buildBinaryVecIndex(ptr, dataset)
 	case schemapb.DataType_Int8Vector:
-		return index.buildInt8VecIndex(dataset)
+		return buildInt8VecIndex(ptr, dataset)
 	case schemapb.DataType_SparseFloatVector:
-		return index.buildSparseFloatVecIndex(dataset)
+		return buildSparseFloatVecIndex(ptr, dataset)
 	case schemapb.DataType_Bool:
-		return index.buildBoolIndex(dataset)
+		return buildBoolIndex(ptr, dataset)
 	case schemapb.DataType_Int8:
-		return index.buildInt8Index(dataset)
+		return buildInt8Index(ptr, dataset)
 	case schemapb.DataType_Int16:
-		return index.buildInt16Index(dataset)
+		return buildInt16Index(ptr, dataset)
 	case schemapb.DataType_Int32:
-		return index.buildInt32Index(dataset)
+		return buildInt32Index(ptr, dataset)
 	case schemapb.DataType_Int64:
-		return index.buildInt64Index(dataset)
+		return buildInt64Index(ptr, dataset)
 	case schemapb.DataType_Float:
-		return index.buildFloatIndex(dataset)
+		return buildFloatIndex(ptr, dataset)
 	case schemapb.DataType_Double:
-		return index.buildDoubleIndex(dataset)
+		return buildDoubleIndex(ptr, dataset)
 	case schemapb.DataType_String:
-		return index.buildStringIndex(dataset)
+		return buildStringIndex(ptr, dataset)
 	case schemapb.DataType_VarChar:
-		return index.buildStringIndex(dataset)
+		return buildStringIndex(ptr, dataset)
 	default:
 		return merr.WrapErrParameterInvalidMsg("build index on unsupported data type: %s", dataset.DType.String())
 	}
@@ -395,52 +507,52 @@ func validCount(validData []bool) int64 {
 	return count
 }
 
-func (index *CgoIndex) buildFloatVecIndex(dataset *Dataset) error {
+func buildFloatVecIndex(ptr C.CIndex, dataset *Dataset) error {
 	vectors := dataset.Data[keyRawArr].([]float32)
 	if validData, ok := dataset.Data[keyValidArr].([]bool); ok && len(validData) > 0 {
 		status := C.BuildFloatVecIndexWithValidData(
-			index.indexPtr,
+			ptr,
 			(C.int64_t)(len(vectors)),
 			cFloatPtr(vectors),
 			cBoolPtr(validData),
 			(C.int64_t)(len(validData)))
 		return HandleCStatus(&status, "failed to build float vector index with valid data")
 	}
-	status := C.BuildFloatVecIndex(index.indexPtr, (C.int64_t)(len(vectors)), cFloatPtr(vectors))
+	status := C.BuildFloatVecIndex(ptr, (C.int64_t)(len(vectors)), cFloatPtr(vectors))
 	return HandleCStatus(&status, "failed to build float vector index")
 }
 
-func (index *CgoIndex) buildFloat16VecIndex(dataset *Dataset) error {
+func buildFloat16VecIndex(ptr C.CIndex, dataset *Dataset) error {
 	vectors := dataset.Data[keyRawArr].([]byte)
 	if validData, ok := dataset.Data[keyValidArr].([]bool); ok && len(validData) > 0 {
 		status := C.BuildFloat16VecIndexWithValidData(
-			index.indexPtr,
+			ptr,
 			(C.int64_t)(len(vectors)),
 			cUint8Ptr(vectors),
 			cBoolPtr(validData),
 			(C.int64_t)(len(validData)))
 		return HandleCStatus(&status, "failed to build float16 vector index with valid data")
 	}
-	status := C.BuildFloat16VecIndex(index.indexPtr, (C.int64_t)(len(vectors)), cUint8Ptr(vectors))
+	status := C.BuildFloat16VecIndex(ptr, (C.int64_t)(len(vectors)), cUint8Ptr(vectors))
 	return HandleCStatus(&status, "failed to build float16 vector index")
 }
 
-func (index *CgoIndex) buildBFloat16VecIndex(dataset *Dataset) error {
+func buildBFloat16VecIndex(ptr C.CIndex, dataset *Dataset) error {
 	vectors := dataset.Data[keyRawArr].([]byte)
 	if validData, ok := dataset.Data[keyValidArr].([]bool); ok && len(validData) > 0 {
 		status := C.BuildBFloat16VecIndexWithValidData(
-			index.indexPtr,
+			ptr,
 			(C.int64_t)(len(vectors)),
 			cUint8Ptr(vectors),
 			cBoolPtr(validData),
 			(C.int64_t)(len(validData)))
 		return HandleCStatus(&status, "failed to build bfloat16 vector index with valid data")
 	}
-	status := C.BuildBFloat16VecIndex(index.indexPtr, (C.int64_t)(len(vectors)), cUint8Ptr(vectors))
+	status := C.BuildBFloat16VecIndex(ptr, (C.int64_t)(len(vectors)), cUint8Ptr(vectors))
 	return HandleCStatus(&status, "failed to build bfloat16 vector index")
 }
 
-func (index *CgoIndex) buildSparseFloatVecIndex(dataset *Dataset) error {
+func buildSparseFloatVecIndex(ptr C.CIndex, dataset *Dataset) error {
 	vectors, _ := dataset.Data[keyRawArr].([]byte)
 	if validData, ok := dataset.Data[keyValidArr].([]bool); ok && len(validData) > 0 {
 		validRows := validCount(validData)
@@ -448,7 +560,7 @@ func (index *CgoIndex) buildSparseFloatVecIndex(dataset *Dataset) error {
 			return merr.WrapErrParameterInvalidMsg("sparse float vector cgo build requires encoded sparse rows")
 		}
 		status := C.BuildSparseFloatVecIndexWithValidData(
-			index.indexPtr,
+			ptr,
 			(C.int64_t)(validRows),
 			(C.int64_t)(0),
 			cUint8Ptr(vectors),
@@ -459,42 +571,42 @@ func (index *CgoIndex) buildSparseFloatVecIndex(dataset *Dataset) error {
 	if len(vectors) == 0 {
 		return merr.WrapErrParameterInvalidMsg("sparse float vector cgo build requires encoded sparse rows")
 	}
-	status := C.BuildSparseFloatVecIndex(index.indexPtr, (C.int64_t)(len(vectors)), (C.int64_t)(0), cUint8Ptr(vectors))
+	status := C.BuildSparseFloatVecIndex(ptr, (C.int64_t)(len(vectors)), (C.int64_t)(0), cUint8Ptr(vectors))
 	return HandleCStatus(&status, "failed to build sparse float vector index")
 }
 
-func (index *CgoIndex) buildBinaryVecIndex(dataset *Dataset) error {
+func buildBinaryVecIndex(ptr C.CIndex, dataset *Dataset) error {
 	vectors := dataset.Data[keyRawArr].([]byte)
 	if validData, ok := dataset.Data[keyValidArr].([]bool); ok && len(validData) > 0 {
 		status := C.BuildBinaryVecIndexWithValidData(
-			index.indexPtr,
+			ptr,
 			(C.int64_t)(len(vectors)),
 			cUint8Ptr(vectors),
 			cBoolPtr(validData),
 			(C.int64_t)(len(validData)))
 		return HandleCStatus(&status, "failed to build binary vector index with valid data")
 	}
-	status := C.BuildBinaryVecIndex(index.indexPtr, (C.int64_t)(len(vectors)), cUint8Ptr(vectors))
+	status := C.BuildBinaryVecIndex(ptr, (C.int64_t)(len(vectors)), cUint8Ptr(vectors))
 	return HandleCStatus(&status, "failed to build binary vector index")
 }
 
-func (index *CgoIndex) buildInt8VecIndex(dataset *Dataset) error {
+func buildInt8VecIndex(ptr C.CIndex, dataset *Dataset) error {
 	vectors := dataset.Data[keyRawArr].([]int8)
 	if validData, ok := dataset.Data[keyValidArr].([]bool); ok && len(validData) > 0 {
 		status := C.BuildInt8VecIndexWithValidData(
-			index.indexPtr,
+			ptr,
 			(C.int64_t)(len(vectors)),
 			cInt8Ptr(vectors),
 			cBoolPtr(validData),
 			(C.int64_t)(len(validData)))
 		return HandleCStatus(&status, "failed to build int8 vector index with valid data")
 	}
-	status := C.BuildInt8VecIndex(index.indexPtr, (C.int64_t)(len(vectors)), cInt8Ptr(vectors))
+	status := C.BuildInt8VecIndex(ptr, (C.int64_t)(len(vectors)), cInt8Ptr(vectors))
 	return HandleCStatus(&status, "failed to build int8 vector index")
 }
 
 // TODO: investigate if we can pass an bool array to cgo.
-func (index *CgoIndex) buildBoolIndex(dataset *Dataset) error {
+func buildBoolIndex(ptr C.CIndex, dataset *Dataset) error {
 	arr := dataset.Data[keyRawArr].([]bool)
 	f := &schemapb.BoolArray{
 		Data: arr,
@@ -503,49 +615,49 @@ func (index *CgoIndex) buildBoolIndex(dataset *Dataset) error {
 	if err != nil {
 		return err
 	}
-	status := C.BuildScalarIndex(index.indexPtr, (C.int64_t)(len(data)), unsafe.Pointer(&data[0]))
+	status := C.BuildScalarIndex(ptr, (C.int64_t)(len(data)), unsafe.Pointer(&data[0]))
 	return HandleCStatus(&status, "failed to build scalar index")
 }
 
 // TODO: refactor these duplicated code after generic programming is supported.
 
-func (index *CgoIndex) buildInt8Index(dataset *Dataset) error {
+func buildInt8Index(ptr C.CIndex, dataset *Dataset) error {
 	data := dataset.Data[keyRawArr].([]int8)
-	status := C.BuildScalarIndex(index.indexPtr, (C.int64_t)(len(data)), unsafe.Pointer(&data[0]))
+	status := C.BuildScalarIndex(ptr, (C.int64_t)(len(data)), unsafe.Pointer(&data[0]))
 	return HandleCStatus(&status, "failed to build scalar index")
 }
 
-func (index *CgoIndex) buildInt16Index(dataset *Dataset) error {
+func buildInt16Index(ptr C.CIndex, dataset *Dataset) error {
 	data := dataset.Data[keyRawArr].([]int16)
-	status := C.BuildScalarIndex(index.indexPtr, (C.int64_t)(len(data)), unsafe.Pointer(&data[0]))
+	status := C.BuildScalarIndex(ptr, (C.int64_t)(len(data)), unsafe.Pointer(&data[0]))
 	return HandleCStatus(&status, "failed to build scalar index")
 }
 
-func (index *CgoIndex) buildInt32Index(dataset *Dataset) error {
+func buildInt32Index(ptr C.CIndex, dataset *Dataset) error {
 	data := dataset.Data[keyRawArr].([]int32)
-	status := C.BuildScalarIndex(index.indexPtr, (C.int64_t)(len(data)), unsafe.Pointer(&data[0]))
+	status := C.BuildScalarIndex(ptr, (C.int64_t)(len(data)), unsafe.Pointer(&data[0]))
 	return HandleCStatus(&status, "failed to build scalar index")
 }
 
-func (index *CgoIndex) buildInt64Index(dataset *Dataset) error {
+func buildInt64Index(ptr C.CIndex, dataset *Dataset) error {
 	data := dataset.Data[keyRawArr].([]int64)
-	status := C.BuildScalarIndex(index.indexPtr, (C.int64_t)(len(data)), unsafe.Pointer(&data[0]))
+	status := C.BuildScalarIndex(ptr, (C.int64_t)(len(data)), unsafe.Pointer(&data[0]))
 	return HandleCStatus(&status, "failed to build scalar index")
 }
 
-func (index *CgoIndex) buildFloatIndex(dataset *Dataset) error {
+func buildFloatIndex(ptr C.CIndex, dataset *Dataset) error {
 	data := dataset.Data[keyRawArr].([]float32)
-	status := C.BuildScalarIndex(index.indexPtr, (C.int64_t)(len(data)), unsafe.Pointer(&data[0]))
+	status := C.BuildScalarIndex(ptr, (C.int64_t)(len(data)), unsafe.Pointer(&data[0]))
 	return HandleCStatus(&status, "failed to build scalar index")
 }
 
-func (index *CgoIndex) buildDoubleIndex(dataset *Dataset) error {
+func buildDoubleIndex(ptr C.CIndex, dataset *Dataset) error {
 	data := dataset.Data[keyRawArr].([]float64)
-	status := C.BuildScalarIndex(index.indexPtr, (C.int64_t)(len(data)), unsafe.Pointer(&data[0]))
+	status := C.BuildScalarIndex(ptr, (C.int64_t)(len(data)), unsafe.Pointer(&data[0]))
 	return HandleCStatus(&status, "failed to build scalar index")
 }
 
-func (index *CgoIndex) buildStringIndex(dataset *Dataset) error {
+func buildStringIndex(ptr C.CIndex, dataset *Dataset) error {
 	arr := dataset.Data[keyRawArr].([]string)
 	f := &schemapb.StringArray{
 		Data: arr,
@@ -554,15 +666,20 @@ func (index *CgoIndex) buildStringIndex(dataset *Dataset) error {
 	if err != nil {
 		return err
 	}
-	status := C.BuildScalarIndex(index.indexPtr, (C.int64_t)(len(data)), unsafe.Pointer(&data[0]))
+	status := C.BuildScalarIndex(ptr, (C.int64_t)(len(data)), unsafe.Pointer(&data[0]))
 	return HandleCStatus(&status, "failed to build scalar index")
 }
 
 // test only
 func (index *CgoIndex) Serialize() ([]*Blob, error) {
+	ptr, err := index.beginOp()
+	if err != nil {
+		return nil, err
+	}
+	defer index.endOp()
 	var cBinarySet C.CBinarySet
 
-	status := C.SerializeIndexToBinarySet(index.indexPtr, &cBinarySet)
+	status := C.SerializeIndexToBinarySet(ptr, &cBinarySet)
 	defer func() {
 		if cBinarySet != nil {
 			C.DeleteBinarySet(cBinarySet)
@@ -599,9 +716,14 @@ func (index *CgoIndex) Serialize() ([]*Blob, error) {
 
 // Not inuse
 func (index *CgoIndex) GetIndexFileInfo() ([]*IndexFileInfo, error) {
+	ptr, err := index.beginOp()
+	if err != nil {
+		return nil, err
+	}
+	defer index.endOp()
 	var cBinarySet C.CBinarySet
 
-	status := C.SerializeIndexToBinarySet(index.indexPtr, &cBinarySet)
+	status := C.SerializeIndexToBinarySet(ptr, &cBinarySet)
 	defer func() {
 		if cBinarySet != nil {
 			C.DeleteBinarySet(cBinarySet)
@@ -632,6 +754,11 @@ func (index *CgoIndex) GetIndexFileInfo() ([]*IndexFileInfo, error) {
 }
 
 func (index *CgoIndex) Load(blobs []*Blob) error {
+	ptr, err := index.beginOp()
+	if err != nil {
+		return err
+	}
+	defer index.endOp()
 	var cBinarySet C.CBinarySet
 	status := C.NewBinarySet(&cBinarySet)
 	defer C.DeleteBinarySet(cBinarySet)
@@ -652,28 +779,92 @@ func (index *CgoIndex) Load(blobs []*Blob) error {
 			return err
 		}
 	}
-	status = C.LoadIndexFromBinarySet(index.indexPtr, cBinarySet)
+	status = C.LoadIndexFromBinarySet(ptr, cBinarySet)
 	return HandleCStatus(&status, "failed to load index")
 }
 
 func (index *CgoIndex) Delete() error {
-	if index.close {
+	s := index.state
+	if s == nil {
 		return nil
 	}
-	status := C.DeleteIndex(index.indexPtr)
-	index.close = true
-	return HandleCStatus(&status, "failed to delete index")
+	s.mu.Lock()
+	if s.closed {
+		err := s.deleteErr
+		s.mu.Unlock()
+		runtime.SetFinalizer(index, nil)
+		return err
+	}
+	needCancel := false
+	var cancelPtr C.CIndex
+	if !s.closing {
+		s.closing = true
+		if s.indexPtr != nil && s.inFlight > 0 {
+			needCancel = true
+			cancelPtr = s.indexPtr
+			s.inFlight++
+		}
+	}
+	if needCancel {
+		s.mu.Unlock()
+		status := C.CancelIndexBuild(cancelPtr)
+		_ = HandleCStatus(&status, "failed to cancel index build")
+		s.mu.Lock()
+		s.inFlight--
+		if s.inFlight == 0 {
+			s.cond.Broadcast()
+		}
+	}
+	for (s.inFlight > 0 || s.deleting) && !s.closed {
+		s.cond.Wait()
+	}
+	if s.closed {
+		err := s.deleteErr
+		s.mu.Unlock()
+		runtime.SetFinalizer(index, nil)
+		return err
+	}
+	ptr := s.indexPtr
+	s.indexPtr = nil
+	s.deleting = true
+	s.mu.Unlock()
+
+	var err error
+	if ptr != nil {
+		status := C.DeleteIndex(ptr)
+		err = HandleCStatus(&status, "failed to delete index")
+	}
+
+	s.mu.Lock()
+	s.deleting = false
+	s.closed = true
+	s.deleteErr = err
+	s.cond.Broadcast()
+	s.mu.Unlock()
+
+	runtime.SetFinalizer(index, nil)
+	return err
 }
 
 func (index *CgoIndex) CleanLocalData() error {
-	status := C.CleanLocalData(index.indexPtr)
+	ptr, err := index.beginOp()
+	if err != nil {
+		return err
+	}
+	defer index.endOp()
+	status := C.CleanLocalData(ptr)
 	return HandleCStatus(&status, "failed to clean cached data on disk")
 }
 
 func (index *CgoIndex) UpLoad() (*cgopb.IndexStats, error) {
+	ptr, err := index.beginOp()
+	if err != nil {
+		return nil, err
+	}
+	defer index.endOp()
 	result := C.CreateProtoLayout()
 	defer C.ReleaseProtoLayout(result)
-	status := C.SerializeIndexAndUpLoad(index.indexPtr, result)
+	status := C.SerializeIndexAndUpLoad(ptr, result)
 	if err := HandleCStatus(&status, "failed to serialize index and upload index"); err != nil {
 		return nil, err
 	}

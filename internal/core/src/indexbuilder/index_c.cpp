@@ -499,6 +499,17 @@ BuildIndex(CIndex index) {
 }
 
 CStatus
+CancelIndexBuild(CIndex index) {
+    try {
+        AssertInfo(index != nullptr,
+                   "failed to cancel index build, passed index was null");
+        static_cast<milvus::indexbuilder::IndexCreatorBase*>(index)->Cancel();
+        return CStatus{Success, ""};
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CStatus
 BuildJsonKeyIndex(ProtoLayoutInterface result,
                   const uint8_t* serialized_build_index_info,
                   const uint64_t len) {

@@ -77,10 +77,20 @@ class VectorMemIndex : public VectorIndex {
                      const Config& config = {}) override;
 
     void
+    BuildWithDataset(const DatasetPtr& dataset,
+                     const Config& config,
+                     milvus::OpContext* op_context);
+
+    void
     Build(const Config& config = {}) override;
 
     void
-    Prepare(const Config& config) override;
+    BuildWithContext(const Config& config,
+                     milvus::OpContext* op_context) override;
+
+    void
+    Prepare(const Config& config,
+            milvus::OpContext* op_context = nullptr) override;
 
     bool
     TryReserveBuild(const Config& config) override;
