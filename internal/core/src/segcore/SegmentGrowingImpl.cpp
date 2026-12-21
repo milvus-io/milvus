@@ -2933,7 +2933,8 @@ SegmentGrowingImpl::ApplyFieldValidDataByRange(
     FieldId field_id,
     int64_t logical_offset,
     int64_t count,
-    TargetBitmapView valid_result) const {
+    TargetBitmapView valid_result,
+    const SegmentReadSnapshot*) const {
     (void)op_ctx;
     if (count == 0) {
         return;
@@ -2960,7 +2961,8 @@ SegmentGrowingImpl::ApplyFieldValidDataByOffsets(
     FieldId field_id,
     const int64_t* offsets,
     int64_t count,
-    TargetBitmapView valid_result) const {
+    TargetBitmapView valid_result,
+    const SegmentReadSnapshot*) const {
     (void)op_ctx;
     if (count == 0) {
         return;
@@ -4134,7 +4136,8 @@ SegmentGrowingImpl::bulk_subscript(milvus::OpContext* op_ctx,
 void
 SegmentGrowingImpl::search_ids(BitsetType& bitset,
                                const IdArray& id_array,
-                               milvus::OpContext* /*op_ctx*/) const {
+                               milvus::OpContext* /*op_ctx*/,
+                               const SegmentReadSnapshot*) const {
     auto schema = get_schema_snapshot();
     auto field_id = schema->get_primary_field_id().value_or(FieldId(-1));
     AssertInfo(field_id.get() != -1, "Primary key is -1");
