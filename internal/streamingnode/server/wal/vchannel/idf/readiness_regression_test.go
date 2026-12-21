@@ -16,7 +16,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
@@ -62,7 +61,7 @@ func TestQueryViewReadyAfterOlderSchemaPreparation(t *testing.T) {
 				return true
 			}
 			build := func(*viewpb.QueryViewMeta) (walview.VChannelWALView, bool) { return view, true }
-			// S3 is rechecked after S2 completes, including a disabled S2 oracle.
+			// S3 is rechecked after S2 completes, including S2 without BM25.
 			// Load identities are hashes: a numerically lower identity is valid.
 			keys := []struct {
 				SchemaVersion   int32
@@ -93,36 +92,25 @@ func TestQueryViewReadyAfterOlderSchemaPreparation(t *testing.T) {
 	}
 }
 
-func TestReleaseAdvancesAllReadSchemasBeforeOldFilesCanDrop(t *testing.T) {
-	first, resource := newTestOracle(t)
-	second, _ := newTestOracle(t)
-	descriptor := resource(20, 2)
+func TestReleaseAdvancesAllGrowingFields(t *testing.T) {
+	first := newTestGrowing(t)
+	second := newTestGrowing(t)
 	version := qviews.DataVersion{StreamingVersion: 11}
-	resources := []*datapb.StreamingNodeBM25Resource{descriptor}
-	mockViewResources(t, first, &version, &resources)
-	require.NoError(t, first.PrepareDataVersion(t.Context(), version))
-	require.NoError(t, second.PrepareDataVersion(t.Context(), version))
-	module := &Runtime{minDataVersion: version, fields: map[fieldKey]*fieldResource{
-		{scope: "a", fieldID: 102}: {oracle: first}, {scope: "b", fieldID: 102}: {oracle: second},
+	module := &StatsManager{fields: map[fieldKey]*fieldResource{
+		{scope: "a", fieldID: 102}: {growing: first}, {scope: "b", fieldID: 102}: {growing: second},
 	}}
 	defer module.Close()
-	path := descriptor.GetBm25Binlogs()[0].GetBinlogs()[0].GetLogPath()
-	data, err := first.provider.chunkManager.Read(t.Context(), path)
-	require.NoError(t, err)
-	require.NoError(t, first.provider.chunkManager.Remove(t.Context(), path))
-	version.StreamingVersion++
-	resources = nil // advancing needs to subtract the old on-disk contribution
-	require.Error(t, module.BeforeRelease(t.Context(), version), "missing old stats must prevent Dropped")
-	require.Equal(t, version, module.minDataVersion, "a failed release must still fence new snapshots")
-	require.NoError(t, first.provider.chunkManager.Write(t.Context(), path, data))
+	for _, field := range []*growingRuntime{first, second} {
+		field.growingStore.registerSegment(20, 10, 1, &version)
+		field.growingStore.registerSegment(21, 10, 2, nil)
+	}
 	require.NoError(t, module.BeforeRelease(t.Context(), version))
-	require.Equal(t, version, first.currentVersion)
-	require.Equal(t, version, second.currentVersion)
-	require.Empty(t, first.currentSealed)
-	require.Empty(t, second.currentSealed)
-	require.NoError(t, first.provider.chunkManager.Remove(t.Context(), path))
 	require.NoError(t, module.BeforeRelease(t.Context(), qviews.DataVersion{StreamingVersion: 10}))
-	require.Equal(t, version, module.minDataVersion)
+	for _, field := range []*growingRuntime{first, second} {
+		require.Equal(t, version, field.floor)
+		require.NotContains(t, field.growingStore.segments, int64(20))
+		require.Contains(t, field.growingStore.segments, int64(21))
+	}
 }
 
 func TestSchemaPreparationAndReleaseShareDataViewFloor(t *testing.T) {
@@ -131,7 +119,7 @@ func TestSchemaPreparationAndReleaseShareDataViewFloor(t *testing.T) {
 	unblock := sync.OnceFunc(func() { close(resume) })
 	defer unblock()
 	captureVersions := make(chan qviews.DataVersion, 3)
-	module := &Runtime{}
+	module := &StatsManager{}
 	defer module.Close()
 	require.NoError(t, module.Prepare(t.Context(), walview.VChannelWALView{
 		Schema:          &schemapb.CollectionSchema{Version: 1},
@@ -168,7 +156,7 @@ func TestSchemaPreparationAndReleaseShareDataViewFloor(t *testing.T) {
 	meta.SchemaVersion = 2
 	require.NoError(t, module.BindView(proto.Clone(meta).(*viewpb.QueryViewMeta)).Prepare(t.Context(), nil))
 	require.EqualValues(t, 10, (<-captureVersions).StreamingVersion)
-	require.Equal(t, floor, <-captureVersions, "a disabled default oracle cannot erase the release floor")
+	require.Equal(t, floor, <-captureVersions, "a schema without BM25 cannot erase the release floor")
 	require.EqualValues(t, 10, meta.GetVersion().GetDataVersion().GetStreamingVersion(), "preparation must not mutate View metadata")
 	require.NoError(t, module.BeforeRelease(context.Background(), qviews.DataVersion{StreamingVersion: 15}))
 	meta.SchemaVersion = 4
@@ -177,13 +165,13 @@ func TestSchemaPreparationAndReleaseShareDataViewFloor(t *testing.T) {
 }
 
 func TestReleaseInFlightBlocksNewSchemaSnapshot(t *testing.T) {
-	oracle, _ := newTestOracle(t)
+	growing := newTestGrowing(t)
 	advancing, resume := make(chan qviews.DataVersion, 1), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(resume) })
 	defer unblock()
 	captures := 0
-	module := &Runtime{
-		fields:         map[fieldKey]*fieldResource{{fieldID: 102}: {oracle: oracle}},
+	module := &StatsManager{
+		fields:         map[fieldKey]*fieldResource{{fieldID: 102}: {growing: growing}},
 		minDataVersion: qviews.DataVersion{StreamingVersion: 10},
 	}
 	module.cond = sync.NewCond(&module.mu)
@@ -198,10 +186,9 @@ func TestReleaseInFlightBlocksNewSchemaSnapshot(t *testing.T) {
 		})
 		return true
 	}
-	patch := mockey.Mock((*oracleRuntime).PrepareDataVersion).To(func(_ *oracleRuntime, _ context.Context, target qviews.DataVersion) error {
+	patch := mockey.Mock((*growingRuntime).advanceFloor).To(func(_ *growingRuntime, target qviews.DataVersion) {
 		advancing <- target
 		<-resume
-		return nil
 	}).Build()
 	defer patch.UnPatch()
 	released := make(chan error, 1)
@@ -210,7 +197,7 @@ func TestReleaseInFlightBlocksNewSchemaSnapshot(t *testing.T) {
 	case target := <-advancing:
 		require.Equal(t, floor, target)
 	case <-time.After(5 * time.Second):
-		t.Fatal("release did not start advancing the retained oracle")
+		t.Fatal("release did not start advancing the retained growing field")
 	}
 	meta := &viewpb.QueryViewMeta{SchemaVersion: 2, Version: &viewpb.QueryViewVersion{DataVersion: (&qviews.DataVersion{StreamingVersion: 10}).IntoProto()}}
 	require.ErrorIs(t, module.BindView(proto.Clone(meta).(*viewpb.QueryViewMeta)).Prepare(t.Context(), nil), merr.ErrServiceNotReady)
@@ -219,34 +206,4 @@ func TestReleaseInFlightBlocksNewSchemaSnapshot(t *testing.T) {
 	require.NoError(t, <-released)
 	require.NoError(t, module.BindView(proto.Clone(meta).(*viewpb.QueryViewMeta)).Prepare(t.Context(), nil))
 	require.Equal(t, 1, captures)
-}
-
-func TestReleaseWaitsForCanceledLazyReaderToExit(t *testing.T) {
-	oracle := newLazyOracle(t)
-	module := &Runtime{fields: map[fieldKey]*fieldResource{{fieldID: 102}: {oracle: oracle}}}
-	defer module.Close()
-	entered, canceled, unwind := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	unblock := sync.OnceFunc(func() { close(unwind) })
-	defer unblock()
-	patch := mockey.Mock((*Provider).getSealedBM25Resources).To(func(_ *Provider, ctx context.Context, _ int64, _ string, _ qviews.DataVersion, _ []int64, _ uint64) ([]*datapb.StreamingNodeBM25Resource, error) {
-		close(entered)
-		<-ctx.Done()
-		close(canceled)
-		<-unwind
-		return nil, ctx.Err()
-	}).Build()
-	defer patch.UnPatch()
-	queryCtx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	queryDone := make(chan error, 1)
-	go func() { queryDone <- oracle.ensureMaterialized(queryCtx) }()
-	<-entered
-	cancel()
-	require.ErrorIs(t, <-queryDone, context.Canceled)
-	released := make(chan error, 1)
-	go func() { released <- module.BeforeRelease(t.Context(), qviews.DataVersion{StreamingVersion: 11}) }()
-	<-canceled
-	require.Never(t, func() bool { return len(released) > 0 }, 20*time.Millisecond, time.Millisecond)
-	unblock()
-	require.NoError(t, <-released)
 }

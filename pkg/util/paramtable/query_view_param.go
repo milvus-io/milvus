@@ -37,8 +37,7 @@ type queryViewConfig struct {
 	MirroringLinearLinearDuration          ParamItem `refreshable:"true"`
 	MirroringLinearLinearInitialRatio      ParamItem `refreshable:"true"`
 	MirroringLinearTimeout                 ParamItem `refreshable:"true"`
-	IDFLazyLoadSealedStats                 ParamItem `refreshable:"true"`
-	IDFSealedStatsLoadConcurrencyRatio     ParamItem `refreshable:"true"`
+	GlobalStatsLoadConcurrencyRatio        ParamItem `refreshable:"true"`
 	LeaseDuration                          ParamItem `refreshable:"false"`
 	LogicalSizeSource                      ParamItem `refreshable:"false"`
 	LogicalSizeBytesPerUnit                ParamItem `refreshable:"false"`
@@ -102,21 +101,12 @@ func (p *queryViewConfig) init(base *BaseTable) {
 	}
 	p.MirroringLinearTimeout.Init(base.mgr)
 
-	p.IDFLazyLoadSealedStats = ParamItem{
-		Key:          "queryView.idfOracle.lazyLoadSealedStats",
-		Version:      "3.1.0",
-		Export:       true,
-		DefaultValue: "false",
-		Doc:          "Whether QueryView IDF runtimes defer sealed BM25 resource discovery and stats materialization until the first BM25 search.",
-	}
-	p.IDFLazyLoadSealedStats.Init(base.mgr)
-
-	p.IDFSealedStatsLoadConcurrencyRatio = ParamItem{
-		Key:          "queryView.idfOracle.sealedStatsLoadConcurrencyRatio",
+	p.GlobalStatsLoadConcurrencyRatio = ParamItem{
+		Key:          "queryView.globalStats.loadConcurrencyRatio",
 		Version:      "3.1.0",
 		Export:       true,
 		DefaultValue: "4",
-		Doc:          "Maximum process-wide concurrency for loading sealed BM25 stats, expressed as a ratio of CPU cores.",
+		Doc:          "Process-wide limit on Global Stats file reads and decodes during View loading, relative to CPU count. Excludes legacy retirement.",
 		Formatter: func(v string) string {
 			if getAsFloat(v) <= 0 {
 				return "1"
@@ -124,7 +114,7 @@ func (p *queryViewConfig) init(base *BaseTable) {
 			return v
 		},
 	}
-	p.IDFSealedStatsLoadConcurrencyRatio.Init(base.mgr)
+	p.GlobalStatsLoadConcurrencyRatio.Init(base.mgr)
 
 	p.LeaseDuration = ParamItem{
 		Key:          "queryView.leaseDuration",

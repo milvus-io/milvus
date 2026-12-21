@@ -115,7 +115,7 @@ func (m *BM25Stats) SerializeGlobalMap() []byte {
 // SerializeMain writes signed int64 counts. A partition can temporarily contain
 // a negative contribution while the corresponding positive diff is still pending.
 func (s *BM25StatsSum) SerializeMain() ([]byte, error) {
-	if err := s.validateTotals(); err != nil {
+	if err := s.CheckCountOverflow(); err != nil {
 		return nil, err
 	}
 	keys := make([]uint32, 0, len(s.frequencies))
@@ -193,9 +193,14 @@ func GlobalBM25DiffPath(root string, collectionID int64, vchannel string, fieldI
 	return path.Join(globalBM25FieldPath(root, collectionID, vchannel, fieldID), metautil.JoinIDPath(fileID))
 }
 
+// GlobalBM25MainPrefix contains only this generation's channel and partition mains.
+func GlobalBM25MainPrefix(root string, collectionID int64, vchannel string, fieldID, globalID int64) string {
+	return path.Join(globalBM25FieldPath(root, collectionID, vchannel, fieldID), metautil.JoinIDPath(globalID)) + "/"
+}
+
 // GlobalBM25MainPath resolves a channel or partition baseline owned by one instance.
 func GlobalBM25MainPath(root string, collectionID int64, vchannel string, fieldID, globalID, fileID int64) string {
-	return path.Join(globalBM25FieldPath(root, collectionID, vchannel, fieldID), metautil.JoinIDPath(globalID, fileID))
+	return GlobalBM25MainPrefix(root, collectionID, vchannel, fieldID, globalID) + metautil.JoinIDPath(fileID)
 }
 
 // BM25StatsSum holds channel and partition mains and query aggregates.
@@ -325,14 +330,40 @@ func (s *BM25StatsSum) ValidateChange(delta *BM25StatsSum, subtract bool) error 
 	return nil
 }
 
-func (s *BM25StatsSum) validateTotals() error {
+// CheckCountOverflow allows signed totals until all contributions are combined.
+func (s *BM25StatsSum) CheckCountOverflow() error {
 	if !s.rows.IsInt64() || !s.tokens.IsInt64() {
 		return merr.WrapErrDataIntegrityMsg("BM25 aggregate count overflow")
 	}
 	return nil
 }
 
-// ValidateSnapshot checks the serving corpus without making a second vocabulary map.
+// NormalizeForQuery bounds the final, request-local counts. During recovery a
+// new main can temporarily overlap a deletion diff that it already includes.
+func (s *BM25StatsSum) NormalizeForQuery() (adjusted bool, err error) {
+	if err := s.CheckCountOverflow(); err != nil {
+		return false, err
+	}
+	if s.rows.Sign() < 0 {
+		s.rows.SetInt64(0)
+		adjusted = true
+	}
+	if s.tokens.Sign() < 0 {
+		s.tokens.SetInt64(0)
+		adjusted = true
+	}
+	rows := s.NumRow()
+	for term, df := range s.frequencies {
+		// Both the matching and non-matching document counts must be nonnegative.
+		if df < 0 || df > rows {
+			s.frequencies[term] = min(max(df, 0), rows)
+			adjusted = true
+		}
+	}
+	return adjusted, nil
+}
+
+// ValidateSnapshot strictly checks a snapshot without changing its counts.
 func (s *BM25StatsSum) ValidateSnapshot() error {
 	_, err := s.finish(nil, true)
 	return err
@@ -349,7 +380,7 @@ func (s *BM25StatsSum) SignedStats() (*BM25Stats, error) {
 }
 
 func (s *BM25StatsSum) finish(result *BM25Stats, snapshot bool) (*BM25Stats, error) {
-	if err := s.validateTotals(); err != nil {
+	if err := s.CheckCountOverflow(); err != nil {
 		return nil, err
 	}
 	rows, tokens := s.NumRow(), s.NumToken()

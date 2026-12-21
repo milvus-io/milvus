@@ -110,6 +110,24 @@ func TestManualBalance(t *testing.T) {
 	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 }
 
+func TestManualBalanceWaitsForInitializedGlobal(t *testing.T) {
+	cfg := cfgFor(1, 10, []int64{1}, []int64{101})
+	cfg.RequiredFields = cfg.LoadFields
+	c := newTestCache(cfg)
+	id := cacheShard(1, 10)
+	data := cacheData(1, id.VChannel, 10)
+	data.Shards[0].InitializedGlobalFields = []int64{101}
+	c.PublishDataView(1, data)
+	publishTestNodes(c, &NodeInfo{NodeID: 1, Alive: true, ResourceGroup: "rg1"}, &NodeInfo{NodeID: 2, Alive: true, ResourceGroup: "rg1"})
+	c.PublishShard(id, upStats(data.DataVersion, placement(1000, 1, 1, coordview.SegmentStateUp)))
+	c.MarkReady()
+	policy := NewDefaultBalancePolicy()
+	policy.Plan(c, []qviews.ShardID{id})
+	b := NewDefaultBalancer(c, emptyRegistry(t), policy, nil)
+	_, err := b.MoveSegments(t.Context(), cfg, 1, []int64{2}, []int64{1000})
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+}
+
 func TestManualBalancePreservesReplicaIsolation(t *testing.T) {
 	cfg := cfgFor(1, 10, nil, nil)
 	cfg.Replicas = append(cfg.Replicas, &loadmgr.ReplicaAssignment{ReplicaID: 11, ResourceGroup: "rg1"})

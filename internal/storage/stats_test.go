@@ -402,26 +402,6 @@ func TestBM25Stats_DeserializeFromReader(t *testing.T) {
 	})
 }
 
-func TestBM25StatsAtomicDeltaAndVocabularyCleanup(t *testing.T) {
-	aggregate, remove, add := NewBM25Stats(), NewBM25Stats(), NewBM25Stats()
-	for i := uint32(0); i < 2048; i++ {
-		remove.Append(map[uint32]float32{i: 2})
-	}
-	aggregate.Merge(remove)
-	add.Append(map[uint32]float32{9000: 3})
-	require.NoError(t, aggregate.ValidateDelta(add, remove))
-	aggregate.ApplyDelta(add, remove)
-	require.Equal(t, int64(1), aggregate.NumRow())
-	require.Equal(t, float64(3), aggregate.GetAvgdl())
-	require.Equal(t, 1, aggregate.rowsWithToken.len())
-	before := aggregate.Clone()
-	require.Error(t, aggregate.ValidateDelta(NewBM25Stats(), remove))
-	require.Equal(t, before, aggregate)
-	corrupt := NewBM25Stats()
-	corrupt.rowsWithToken.add(9000, 2)
-	require.Error(t, aggregate.ValidateDelta(NewBM25Stats(), corrupt))
-}
-
 // The optimized decoder preserves the original binary.Read field boundaries.
 func TestBM25DeserializeTruncatedBoundaries(t *testing.T) {
 	data := make([]byte, 36)

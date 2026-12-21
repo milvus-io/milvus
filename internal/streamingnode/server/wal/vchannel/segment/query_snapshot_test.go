@@ -66,8 +66,9 @@ func TestQuerySnapshotUsesDurableBaseAndAllUnpublishedChunks(t *testing.T) {
 
 func TestQuerySnapshotUsesCommittedSealedVersion(t *testing.T) {
 	view := newSegmentViewFromMeta(&streamingpb.SegmentAssignmentMeta{SegmentId: 1, Vchannel: "v1", State: streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED, CheckpointTimeTick: 10, SealedAtDataVersion: &viewpb.DataVersion{StreamingVersion: 2}}, nil)
-	_, ok := view.VisibleSnapshot("v1", qviews.DataVersion{StreamingVersion: 1})
+	visible, ok := view.VisibleSnapshot("v1", qviews.DataVersion{StreamingVersion: 1})
 	require.True(t, ok, "old view retains the committed segment as growing")
+	require.Equal(t, &qviews.DataVersion{StreamingVersion: 2}, visible.SealedAtDataVersion)
 	_, ok = view.VisibleSnapshot("v1", qviews.DataVersion{StreamingVersion: 2})
 	require.False(t, ok)
 	flushed, ok := view.FlushedSegmentSnapshot("v1", qviews.DataVersion{StreamingVersion: 2})
@@ -76,4 +77,9 @@ func TestQuerySnapshotUsesCommittedSealedVersion(t *testing.T) {
 	view.meta.SealedAtDataVersion = nil
 	_, ok = view.VisibleSnapshot("v1", qviews.DataVersion{})
 	require.False(t, ok, "discarded terminal segments have no query data")
+	_, ok = view.FlushedSegmentSnapshot("v1", qviews.DataVersion{})
+	require.False(t, ok, "discarded terminal segments have no sealed replay marker")
+	view.meta.SealedAtDataVersion = &viewpb.DataVersion{}
+	_, ok = view.FlushedSegmentSnapshot("v1", qviews.DataVersion{})
+	require.True(t, ok, "a recorded zero version is a seal boundary")
 }

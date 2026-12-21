@@ -1896,9 +1896,8 @@ queryView:
       linearDuration: 30s # Duration of the linear shift after mirroring in mirroringLinear policy. Non-positive values skip the linear shift.
       linearInitialRatio: 0.1 # Initial fraction of new plans routed to the target View when mirroringLinear enters its linear shift, in [0,1). Invalid values use immediate handoff.
       timeout: 5s # Time allowed for the target to finish warming after the source wins. Non-positive values cancel it immediately.
-  idfOracle:
-    lazyLoadSealedStats: false # Whether QueryView IDF runtimes defer sealed BM25 resource discovery and stats materialization until the first BM25 search.
-    sealedStatsLoadConcurrencyRatio: 4 # Maximum process-wide concurrency for loading sealed BM25 stats, expressed as a ratio of CPU cores.
+  globalStats:
+    loadConcurrencyRatio: 4 # Process-wide limit on Global Stats file reads and decodes during View loading, relative to CPU count. Excludes legacy retirement.
   leaseDuration: 5s # Renewable SN Up-view retention after query access. Delays normal Down; non-positive durations disable timed retention. Not refreshable.
   logicalSize:
     source: rowCount # LogicalSize source: rowCount uses physical rows; insertBytes uses ceil(segment insert_binlog_size / bytesPerUnit). Unsupported values use rowCount. Missing size falls back to rows, then segmentBaseCost is added. Sampled once when the DataView manager is initialized; requires coordinator restart.

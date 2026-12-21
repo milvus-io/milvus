@@ -21,7 +21,6 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
-	"maps"
 	"math"
 	"path"
 	"unsafe"
@@ -419,53 +418,6 @@ func (m *BM25Stats) Minus(meta *BM25Stats) {
 	m.rowsWithToken.apply(&meta.rowsWithToken, -1, nil, true)
 	m.numRow -= meta.numRow
 	m.numToken -= meta.numToken
-}
-
-// ValidateDelta checks a complete replacement before the caller publishes it.
-func (m *BM25Stats) ValidateDelta(add, remove *BM25Stats) error {
-	rows := m.numRow + add.numRow - remove.numRow
-	tokens := m.numToken + add.numToken - remove.numToken
-	if rows < 0 || tokens < 0 {
-		return merr.WrapErrDataIntegrityMsg("negative BM25 aggregate counts after replacement")
-	}
-	for _, delta := range []*BM25Stats{remove, add} {
-		for i, shard := range delta.rowsWithToken {
-			for key := range shard {
-				count := int64(m.rowsWithToken[i][key]) + int64(add.rowsWithToken[i][key]) - int64(remove.rowsWithToken[i][key])
-				if count < 0 || count > rows || count > math.MaxInt32 {
-					return merr.WrapErrDataIntegrityMsg("invalid BM25 document frequency for token %d", key)
-				}
-			}
-		}
-	}
-	return nil
-}
-
-// ApplyDelta applies a previously validated delta under the owner's write lock.
-// Remove zero-frequency keys and compact maps after a large vocabulary reduction.
-func (m *BM25Stats) ApplyDelta(add, remove *BM25Stats) {
-	previousSize := m.rowsWithToken.len()
-	m.Minus(remove)
-	m.Merge(add)
-	for i, shard := range remove.rowsWithToken {
-		for key := range shard {
-			if m.rowsWithToken[i][key] == 0 {
-				delete(m.rowsWithToken[i], key)
-			}
-		}
-	}
-	if previousSize > 1024 && m.rowsWithToken.len()*2 < previousSize {
-		applyBM25StatsShards(m.rowsWithToken.len(), func(i int) {
-			shard := m.rowsWithToken[i]
-			if len(shard) == 0 {
-				m.rowsWithToken[i] = nil
-				return
-			}
-			compact := make(map[uint32]int32, len(shard))
-			maps.Copy(compact, shard)
-			m.rowsWithToken[i] = compact
-		})
-	}
 }
 
 func (m *BM25Stats) Clone() *BM25Stats {

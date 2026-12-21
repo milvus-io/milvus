@@ -59,7 +59,7 @@ func TestUpsertBM25LiveAndSnapshotUseSameInsertContent(t *testing.T) {
 		MustBuildMutable().WithTxnContext(txnCtx).WithTimeTick(30).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(30))
 	txn, err := message.NewImmutableTxnMessageBuilder(message.MustAsImmutableBeginTxnMessageV2(begin)).Add(build(21, 20)).Build(message.MustAsImmutableCommitTxnMessageV2(commit))
 	require.NoError(t, err)
-	runtime, err := newOracleRuntime(t.Context(), nil, walview.VChannelWALView{Schema: schema, RequiredFields: testRequiredFields(schema), WriteSchema: schema, CollectionID: 1, VChannel: "v1"}, nil, true)
+	runtime, err := newGrowingRuntime(t.Context(), nil, walview.VChannelWALView{Schema: schema, RequiredFields: testRequiredFields(schema), WriteSchema: schema, CollectionID: 1, VChannel: "v1"})
 	require.NoError(t, err)
 	defer runtime.Close()
 	require.NoError(t, runtime.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: raw}))
@@ -68,13 +68,13 @@ func TestUpsertBM25LiveAndSnapshotUseSameInsertContent(t *testing.T) {
 		require.EqualValues(t, 1, runtime.growingStore.segments[segmentID].stats[102].NumRow())
 		require.EqualValues(t, 2, runtime.growingStore.segments[segmentID].stats[102].GetAvgdl())
 	}
-	recovered, err := newOracleRuntime(t.Context(), &Provider{}, walview.VChannelWALView{
+	recovered, err := newGrowingRuntime(t.Context(), &Provider{}, walview.VChannelWALView{
 		Schema: schema, RequiredFields: testRequiredFields(schema), WriteSchema: schema, CollectionID: 1, VChannel: "v1",
 		SegmentSnapshot: walview.VisibleSegmentSnapshot{Segments: []walview.VisibleSegment{
 			{SegmentID: 20, PartitionID: 10, Schema: schema, Data: walview.SegmentSnapshotData{InsertMessages: []message.ImmutableMessage{raw}}},
 			{SegmentID: 21, PartitionID: 10, Schema: schema, Data: walview.SegmentSnapshotData{InsertMessages: []message.ImmutableMessage{txn}}},
 		}},
-	}, nil, true)
+	})
 	require.NoError(t, err)
 	defer recovered.Close()
 	for _, segmentID := range []int64{20, 21} {

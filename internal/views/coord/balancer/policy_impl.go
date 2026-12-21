@@ -107,8 +107,14 @@ func (p *DefaultBalancePolicy) Plan(reader balancercache.Reader, dirty []qviews.
 			addRows(projectedRows, oldRows)
 			continue
 		}
+		builder := result.materialize(snap, candidate.shardID)
+		if builder == nil {
+			addRows(projectedRows, oldRows)
+			plan.Retries = append(plan.Retries, candidate.shardID)
+			continue
+		}
 		snap.acceptRows(candidate.shardID, result.rowsByNode)
-		plan.Prepares[candidate.shardID] = result.materialize(snap, candidate.shardID)
+		plan.Prepares[candidate.shardID] = builder
 		addRows(projectedRows, result.rowsByNode)
 	}
 

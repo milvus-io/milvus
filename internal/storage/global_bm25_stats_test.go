@@ -246,6 +246,8 @@ func TestGlobalBM25RangeCheckedOnFinalSum(t *testing.T) {
 	corpus.Accumulate(maxCounts, false)
 	corpus.Accumulate(&BM25Stats{numRow: 3, numToken: 3}, false)
 	require.ErrorIs(t, corpus.ValidateSnapshot(), merr.ErrDataIntegrity)
+	_, err = corpus.NormalizeForQuery()
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 }
 
 func oneTokenStatsForSelection() *BM25Stats {

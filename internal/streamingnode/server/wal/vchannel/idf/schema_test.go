@@ -46,7 +46,7 @@ func testRequiredFields(schema *schemapb.CollectionSchema) []*viewpb.LoadFieldCo
 	return fields
 }
 
-func prepareTestView(t *testing.T, r *Runtime, view walview.VChannelWALView) (*viewBinding, error) {
+func prepareTestView(t *testing.T, r *StatsManager, view walview.VChannelWALView) (*viewBinding, error) {
 	t.Helper()
 	if view.CaptureQueryView == nil {
 		view.CaptureQueryView = func(_ *viewpb.QueryViewMeta, capture func(walview.VChannelWALView)) bool { capture(view); return true }
@@ -63,12 +63,12 @@ func prepareTestView(t *testing.T, r *Runtime, view walview.VChannelWALView) (*v
 	if err := r.Prepare(t.Context(), view); err != nil {
 		return nil, err
 	}
-	b := r.BindView(&viewpb.QueryViewMeta{CollectionId: view.CollectionID, SchemaVersion: view.Schema.GetVersion(), LoadInfoVersion: view.LoadInfoVersion, Version: &viewpb.QueryViewVersion{DataVersion: view.SegmentSnapshot.DataVersion.IntoProto()}}).(*viewBinding)
+	b := r.BindView(&viewpb.QueryViewMeta{CollectionId: view.CollectionID, ReplicaId: 1, Vchannel: view.VChannel, SchemaVersion: view.Schema.GetVersion(), LoadInfoVersion: view.LoadInfoVersion, Version: &viewpb.QueryViewVersion{DataVersion: view.SegmentSnapshot.DataVersion.IntoProto()}}).(*viewBinding)
 	return b, b.Prepare(t.Context(), nil)
 }
 
 func TestAddFieldSharesExistingStatisticsAndReclaimsLastOwner(t *testing.T) {
-	r := &Runtime{provider: NewProvider(&mocks.MockMixCoordClient{})}
+	r := &StatsManager{provider: NewProvider(&mocks.MockMixCoordClient{})}
 	defer r.Close()
 	version := qviews.DataVersion{StreamingVersion: 10}
 	current := walview.VChannelWALView{CollectionID: 1, VChannel: "v1", Schema: fieldTestSchema(1, 102), PartitionIDs: []int64{10}, BaseGrowingTimeTick: 10, SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: version}}
@@ -79,56 +79,40 @@ func TestAddFieldSharesExistingStatisticsAndReclaimsLastOwner(t *testing.T) {
 		capture(next)
 		return true
 	}
-	reads := map[int64]int{}
-	mockey.PatchConvey("reuse actual loaded statistics and single event application", t, func() {
-		mockey.Mock((*Provider).getSealedBM25Resources).Return([]*datapb.StreamingNodeBM25Resource{{SegmentId: 30, PartitionId: 10}}, nil).Build()
-		mockey.Mock((*Provider).loadSealedContributions).To(func(_ *Provider, _ context.Context, _ map[int64]*datapb.StreamingNodeBM25Resource, fields bm25Stats) (bm25Stats, error) {
-			result := make(bm25Stats)
-			for field := range fields {
-				reads[field]++
-				stats := storage.NewBM25Stats()
-				stats.Append(map[uint32]float32{7: 2})
-				result[field] = stats
-			}
-			return result, nil
-		}).Build()
-		first, err := prepareTestView(t, r, current)
-		require.NoError(t, err)
-		old := first.fields[0]
-		bind := func(schema *schemapb.CollectionSchema, load uint64) *viewBinding {
-			current.Schema = schema
-			b := r.BindView(&viewpb.QueryViewMeta{SchemaVersion: schema.Version, LoadInfoVersion: load, Version: &viewpb.QueryViewVersion{DataVersion: version.IntoProto()}}).(*viewBinding)
-			require.NoError(t, b.Prepare(t.Context(), nil))
-			return b
-		}
-		ordinary := fieldTestSchema(2, 102)
-		ordinary.Fields = append(ordinary.Fields, &schemapb.FieldSchema{FieldID: 200, DataType: schemapb.DataType_Int64})
-		second := bind(ordinary, 20)
-		require.Same(t, old, second.fields[0])
-		require.Equal(t, 1, reads[int64(102)])
-		require.NoError(t, r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 4, 11)}))
-		require.EqualValues(t, 2, old.oracle.currentStats[102].NumRow(), "multiple View owners must not duplicate a WAL insert")
-		third := bind(fieldTestSchema(3, 102, 104), 30)
-		require.Same(t, old, third.fields[0])
-		require.Equal(t, 1, reads[int64(102)])
-		require.Equal(t, 1, reads[int64(104)])
-		first.Release()
-		second.Release()
-		require.False(t, old.oracle.closed)
-		require.Len(t, r.fields, 2)
-		third.Release()
-		require.True(t, old.oracle.closed)
-		require.Empty(t, r.fields)
-		recreated := bind(fieldTestSchema(3, 102), 30)
-		require.NotSame(t, old, recreated.fields[0])
-		require.Equal(t, 2, reads[int64(102)])
-		recreated.Release()
-		require.Empty(t, r.fields)
-	})
+	patch := mockey.Mock((*Provider).getSealedBM25Resources).Return(nil, nil).Build()
+	defer patch.UnPatch()
+	first, err := prepareTestView(t, r, current)
+	require.NoError(t, err)
+	old := first.fields[0]
+	bind := func(schema *schemapb.CollectionSchema, load uint64) *viewBinding {
+		current.Schema = schema
+		b := r.BindView(&viewpb.QueryViewMeta{SchemaVersion: schema.Version, LoadInfoVersion: load, Version: &viewpb.QueryViewVersion{DataVersion: version.IntoProto()}}).(*viewBinding)
+		require.NoError(t, b.Prepare(t.Context(), nil))
+		return b
+	}
+	ordinary := fieldTestSchema(2, 102)
+	ordinary.Fields = append(ordinary.Fields, &schemapb.FieldSchema{FieldID: 200, DataType: schemapb.DataType_Int64})
+	second := bind(ordinary, 20)
+	require.Same(t, old, second.fields[0])
+	require.NoError(t, r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 4, 11)}))
+	require.EqualValues(t, 1, old.growing.growingStore.segments[20].stats[102].NumRow(), "multiple View owners must not duplicate a WAL insert")
+	third := bind(fieldTestSchema(3, 102, 104), 30)
+	require.Same(t, old, third.fields[0])
+	first.Release()
+	second.Release()
+	require.False(t, old.growing.closed)
+	require.Len(t, r.fields, 2)
+	third.Release()
+	require.True(t, old.growing.closed)
+	require.Empty(t, r.fields)
+	recreated := bind(fieldTestSchema(3, 102), 30)
+	require.NotSame(t, old, recreated.fields[0])
+	recreated.Release()
+	require.Empty(t, r.fields)
 }
 
 func TestFieldSharingRequiresSamePartitionScopeAndSemantics(t *testing.T) {
-	r := &Runtime{provider: NewProvider(&mocks.MockMixCoordClient{})}
+	r := &StatsManager{provider: NewProvider(&mocks.MockMixCoordClient{})}
 	defer r.Close()
 	current := walview.VChannelWALView{Schema: fieldTestSchema(1, 102), PartitionIDs: []int64{2, 1}, SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: qviews.DataVersion{StreamingVersion: 10}}}
 	current.CaptureQueryView = func(_ *viewpb.QueryViewMeta, fn func(walview.VChannelWALView)) bool { fn(current); return true }
@@ -159,7 +143,7 @@ func TestFieldSharingRequiresSamePartitionScopeAndSemantics(t *testing.T) {
 }
 
 func TestFieldPreparationCancellationUnblocksFullEventQueue(t *testing.T) {
-	r := &Runtime{provider: NewProvider(&mocks.MockMixCoordClient{})}
+	r := &StatsManager{provider: NewProvider(&mocks.MockMixCoordClient{})}
 	defer r.Close()
 	version := qviews.DataVersion{StreamingVersion: 10}
 	view := walview.VChannelWALView{RequiredFields: []*viewpb.LoadFieldConfig{{FieldId: 102}}, Schema: fieldTestSchema(1, 102), SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: version}}
@@ -169,10 +153,10 @@ func TestFieldPreparationCancellationUnblocksFullEventQueue(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	reading := make(chan struct{})
-	patch := mockey.Mock((*Provider).getSealedBM25Resources).To(func(_ *Provider, ctx context.Context, _ int64, _ string, _ qviews.DataVersion, _ []int64, _ uint64) ([]*datapb.StreamingNodeBM25Resource, error) {
+	patch := mockey.Mock((*growingRuntime).loadInitialGrowing).To(func(_ *growingRuntime, ctx context.Context, _ walview.VChannelWALView) error {
 		close(reading)
 		<-ctx.Done()
-		return nil, ctx.Err()
+		return ctx.Err()
 	}).Build()
 	defer patch.UnPatch()
 	done := make(chan error, 1)
@@ -180,7 +164,7 @@ func TestFieldPreparationCancellationUnblocksFullEventQueue(t *testing.T) {
 	select {
 	case <-reading:
 	case <-time.After(5 * time.Second):
-		t.Fatal("field preparation did not start resource loading")
+		t.Fatal("field preparation did not start growing recovery")
 	}
 	event := walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{SegmentID: 20, SealedAtDataVersion: qviews.DataVersion{StreamingVersion: 11}}}
 	for i := 0; i < 1024; i++ {
@@ -201,21 +185,24 @@ func TestFieldPreparationCancellationUnblocksFullEventQueue(t *testing.T) {
 }
 
 func TestFieldPreparationUsesSnapshotTailWithoutDuplication(t *testing.T) {
-	r := &Runtime{provider: NewProvider(&mocks.MockMixCoordClient{})}
+	r := &StatsManager{provider: NewProvider(&mocks.MockMixCoordClient{})}
 	defer r.Close()
 	view := walview.VChannelWALView{CollectionID: 1, Schema: fieldTestSchema(1, 102), BaseGrowingTimeTick: 10, SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: qviews.DataVersion{StreamingVersion: 10}, Segments: []walview.VisibleSegment{{SegmentID: 20, PartitionID: 10, Data: walview.SegmentSnapshotData{InsertMessages: []message.ImmutableMessage{bm25Insert(t, 20, 4)}}}}}}
-	patch := mockey.Mock((*Provider).getSealedBM25Resources).To(func(*Provider, context.Context, int64, string, qviews.DataVersion, []int64, uint64) ([]*datapb.StreamingNodeBM25Resource, error) {
+	resources := mockey.Mock((*Provider).getSealedBM25Resources).Return(nil, nil).Build()
+	defer resources.UnPatch()
+	var original func(*growingRuntime, context.Context, walview.VChannelWALView) error
+	patch := mockey.Mock((*growingRuntime).loadInitialGrowing).Origin(&original).To(func(g *growingRuntime, ctx context.Context, snap walview.VChannelWALView) error {
 		require.NoError(t, r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 4)}))
 		require.NoError(t, r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 6, 11)}))
-		return nil, nil
+		return original(g, ctx, snap)
 	}).Build()
 	defer patch.UnPatch()
 	binding, err := prepareTestView(t, r, view)
 	require.NoError(t, err)
-	require.EqualValues(t, 2, binding.fields[0].oracle.currentStats[102].NumRow())
+	require.EqualValues(t, 2, binding.fields[0].growing.growingStore.segments[20].stats[102].NumRow())
 	// The dispatcher can also deliver snapshot-covered events after publication.
 	require.NoError(t, r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 4)}))
-	require.EqualValues(t, 2, binding.fields[0].oracle.currentStats[102].NumRow())
+	require.EqualValues(t, 2, binding.fields[0].growing.growingStore.segments[20].stats[102].NumRow())
 	binding.Release()
 }
 
@@ -223,7 +210,7 @@ func TestFieldPreparationUsesSnapshotTailWithoutDuplication(t *testing.T) {
 var _ queryresource.QueryViewResource = (*viewBinding)(nil)
 
 func TestNewFieldWaitsForSharedFieldSnapshotPrefix(t *testing.T) {
-	r := &Runtime{provider: NewProvider(&mocks.MockMixCoordClient{})}
+	r := &StatsManager{provider: NewProvider(&mocks.MockMixCoordClient{})}
 	defer r.Close()
 	current := walview.VChannelWALView{CollectionID: 1, Schema: fieldTestSchema(1, 102), BaseGrowingTimeTick: 10, SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: qviews.DataVersion{StreamingVersion: 10}}}
 	current.CaptureQueryView = func(_ *viewpb.QueryViewMeta, capture func(walview.VChannelWALView)) bool {
@@ -250,8 +237,8 @@ func TestNewFieldWaitsForSharedFieldSnapshotPrefix(t *testing.T) {
 	r.view.ResourceEventBarrier = func(context.Context) error {
 		barriers++
 		require.False(t, binding.resolved)
-		require.Zero(t, first.fields[0].oracle.currentStats[102].NumRow())
-		require.EqualValues(t, 1, binding.fields[1].oracle.currentStats[104].NumRow())
+		require.Empty(t, first.fields[0].growing.growingStore.segments)
+		require.EqualValues(t, 1, binding.fields[1].growing.growingStore.segments[20].stats[104].NumRow())
 		// Deliver the delayed event to the old field. The new field already covered it.
 		require.NoError(t, r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: event}))
 		return nil
@@ -259,8 +246,8 @@ func TestNewFieldWaitsForSharedFieldSnapshotPrefix(t *testing.T) {
 	require.NoError(t, binding.Prepare(t.Context(), nil))
 	require.Equal(t, 1, barriers)
 	require.Same(t, first.fields[0], binding.fields[0])
-	require.EqualValues(t, 1, binding.fields[0].oracle.currentStats[102].NumRow())
-	require.EqualValues(t, 1, binding.fields[1].oracle.currentStats[104].NumRow())
+	require.EqualValues(t, 1, binding.fields[0].growing.growingStore.segments[20].stats[102].NumRow())
+	require.EqualValues(t, 1, binding.fields[1].growing.growingStore.segments[20].stats[104].NumRow())
 	_, err = binding.BuildIDFBatch(t.Context(), []queryresource.IDFRequest{{FieldID: 102}, {FieldID: 104}})
 	require.NoError(t, err)
 }
@@ -270,7 +257,7 @@ func TestViewBindingUsesRequiredFieldAndPartitionScope(t *testing.T) {
 	future := syncutil.NewFuture[types.MixCoordClient]()
 	future.Set(client)
 	loadInfo := queryresource.NewFutureLoadInfoProvider(future)
-	r := &Runtime{provider: NewProvider(client)}
+	r := &StatsManager{provider: NewProvider(client)}
 	defer r.Close()
 	view := walview.VChannelWALView{CollectionID: 1, Schema: fieldTestSchema(1, 102, 104), SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: qviews.DataVersion{StreamingVersion: 10}}}
 	view.CaptureQueryView = func(_ *viewpb.QueryViewMeta, capture func(walview.VChannelWALView)) bool { capture(view); return true }
@@ -302,32 +289,43 @@ func TestViewBindingUsesRequiredFieldAndPartitionScope(t *testing.T) {
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 }
 
-func TestHybridBatchAlignsSharedFieldVersions(t *testing.T) {
-	r := &Runtime{provider: NewProvider(&mocks.MockMixCoordClient{})}
+func TestHybridBatchUsesBindingDataVersion(t *testing.T) {
+	r := &StatsManager{provider: NewProvider(&mocks.MockMixCoordClient{})}
 	defer r.Close()
 	patch := mockey.Mock((*Provider).getSealedBM25Resources).Return(nil, nil).Build()
 	defer patch.UnPatch()
-	binding, err := prepareTestView(t, r, walview.VChannelWALView{Schema: fieldTestSchema(1, 102, 104), SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: qviews.DataVersion{StreamingVersion: 10}}})
+	v := qviews.DataVersion{StreamingVersion: 10}
+	b, err := prepareTestView(t, r, walview.VChannelWALView{Schema: fieldTestSchema(1, 102, 104), SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: v}})
 	require.NoError(t, err)
-	defer binding.Release()
-	target := qviews.DataVersion{StreamingVersion: 11}
-	require.NoError(t, binding.fields[0].oracle.PrepareDataVersion(t.Context(), target))
-	// A different View may have advanced one shared field. Never return a hybrid
-	// result while its companion is still on the old DataView.
-	binding.fields[1].oracle.advanceMu.Lock()
-	_, err = binding.BuildIDFBatch(t.Context(), []queryresource.IDFRequest{{FieldID: 102}, {FieldID: 104}})
-	binding.fields[1].oracle.advanceMu.Unlock()
-	require.ErrorIs(t, err, merr.ErrServiceNotReady)
-	results, err := binding.BuildIDFBatch(t.Context(), []queryresource.IDFRequest{{FieldID: 102}, {FieldID: 104}})
+	defer b.Release()
+	for _, field := range b.fields {
+		store := field.growing.growingStore
+		stats := storage.NewBM25Stats()
+		stats.Append(map[uint32]float32{7: 4})
+		store.appendStats(20, 10, bm25Stats{field.key.fieldID: stats})
+		store.markSealed(20, qviews.DataVersion{StreamingVersion: 11})
+	}
+	req := []queryresource.IDFRequest{{FieldID: 102}, {FieldID: 104}, {FieldID: 102}}
+	results, err := b.BuildIDFBatch(t.Context(), req)
 	require.NoError(t, err)
-	require.Len(t, results, 2)
-	require.Equal(t, target, binding.fields[1].oracle.currentVersion)
+	require.Len(t, results, len(req))
+	for _, result := range results {
+		require.Equal(t, 4.0, result.Avgdl)
+	}
+	newer := r.BindView(&viewpb.QueryViewMeta{SchemaVersion: 1, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 11}}}).(*viewBinding)
+	defer newer.Release()
+	require.NoError(t, newer.Prepare(t.Context(), nil))
+	results, err = newer.BuildIDFBatch(t.Context(), req)
+	require.NoError(t, err)
+	for _, result := range results {
+		require.Equal(t, 1.0, result.Avgdl)
+	}
 }
 
 func TestEmptyRequiredFieldsDoNotCreateBM25Resources(t *testing.T) {
 	schema := fieldTestSchema(1, 102)
 	require.Empty(t, newBM25StatsFromSchema(schema, nil))
-	r := &Runtime{}
+	r := &StatsManager{}
 	defer r.Close()
 	view := walview.VChannelWALView{Schema: schema, RequiredFields: []*viewpb.LoadFieldConfig{}}
 	binding, err := prepareTestView(t, r, view)
@@ -338,21 +336,20 @@ func TestEmptyRequiredFieldsDoNotCreateBM25Resources(t *testing.T) {
 }
 
 func TestFieldPreparationCancellationDuringCatchup(t *testing.T) {
-	r := &Runtime{provider: NewProvider(&mocks.MockMixCoordClient{})}
+	r := &StatsManager{provider: NewProvider(&mocks.MockMixCoordClient{})}
 	defer r.Close()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	source := bm25Insert(t, 20, 2, 11)
 	msg := message.NewInsertMessageBuilderV2().WithVChannel("v1").WithHeader(&message.InsertMessageHeaderV2{CollectionId: 1, Partitions: message.MustAsImmutableInsertMessageV1(source).Header().Partitions}).WithBody(&message.InsertMessageBody{}).MustBuildMutable().WithTimeTick(11).WithLastConfirmedUseMessageID().IntoImmutableMessage(source.MessageID())
 	view := walview.VChannelWALView{CollectionID: 1, Schema: fieldTestSchema(1, 102), BaseGrowingTimeTick: 10, SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: qviews.DataVersion{StreamingVersion: 10}}}
-	resources := mockey.Mock((*Provider).getSealedBM25Resources).To(func(*Provider, context.Context, int64, string, qviews.DataVersion, []int64, uint64) ([]*datapb.StreamingNodeBM25Resource, error) {
-		require.NoError(t, r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: msg}))
-		return nil, nil
+	resources := mockey.Mock((*growingRuntime).loadInitialGrowing).To(func(*growingRuntime, context.Context, walview.VChannelWALView) error {
+		return r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: msg})
 	}).Build()
 	defer resources.UnPatch()
-	var apply func(*oracleRuntime, context.Context, message.ImmutableMessage) error
-	var staged *oracleRuntime
-	application := mockey.Mock((*oracleRuntime).applyLiveMessage).Origin(&apply).To(func(next *oracleRuntime, ctx context.Context, msg message.ImmutableMessage) error {
+	var apply func(*growingRuntime, context.Context, message.ImmutableMessage) error
+	var staged *growingRuntime
+	application := mockey.Mock((*growingRuntime).applyLiveMessage).Origin(&apply).To(func(next *growingRuntime, ctx context.Context, msg message.ImmutableMessage) error {
 		staged = next
 		cancel()
 		return apply(next, ctx, msg)
@@ -366,6 +363,6 @@ func TestFieldPreparationCancellationDuringCatchup(t *testing.T) {
 	require.ErrorIs(t, binding.Prepare(ctx, nil), context.Canceled)
 	require.NotNil(t, staged)
 	require.True(t, staged.closed)
-	require.Nil(t, binding.fields[0].oracle)
+	require.Nil(t, binding.fields[0].growing)
 	require.Nil(t, r.refresh)
 }
