@@ -448,6 +448,9 @@ func (m *IndexMeta) updateSegIndexMeta(segIdx *model.SegmentIndex, updateFunc fu
 //
 // Precondition: the caller holds keyLock for taskInfo.BuildID.
 func (m *IndexMeta) buildFinishedSegmentIndex(segIdx *model.SegmentIndex, taskInfo *workerpb.IndexTaskInfo) (*model.SegmentIndex, error) {
+	if segIdx.IndexID < 0 && taskInfo.GetState() == commonpb.IndexState_Finished && len(taskInfo.GetIndexFileKeys()) == 0 {
+		return nil, merr.WrapErrDataIntegrityMsg("PK lookup build %d returned no files", segIdx.BuildID)
+	}
 	actualPathVersion := taskInfo.GetIndexStorePathVersion()
 	// Failed/empty results may be synthesized by the scheduler without a
 	// worker payload. They carry no artifact layout; retain the dispatched
@@ -1308,20 +1311,73 @@ func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs 
 	return ret
 }
 
-// GetPKLookupIndexReady reports whether the segment's system PK lookup index
-// is Finished. The system index is addressed by the deterministic negative
-// IndexID -(pkFieldID) (design §System PK index identity): a Finished row at
-// that identity means a real implementation was built (DataCoord only
-// publishes Finished for a plan whose build_pk_index directive was set), so
-// readiness needs no IndexParams discriminator. This is the catalog query the
-// readiness predicate uses instead of a SegmentInfo mirror (design R1/R2).
-// The query reads the merged segment-index source — completed summaries plus
-// any retained tasks (segmentIndexSummaries) — so a build that completed and
-// retired under summary mode still reports Finished, matching GetIndexedSegments.
+// GetPKLookupIndexFailure shares the newest-build rule with readiness. A
+// superseded failed task must never trigger a replacement of a usable segment.
+func (m *IndexMeta) GetPKLookupIndexFailure(collectionID, segmentID, pkFieldID UniqueID) (string, bool) {
+	if pkFieldID <= 0 {
+		return "", false
+	}
+	var reason string
+	var failed bool
+	m.readSegmentIndexRecords(segmentID, func(records segmentIndexRecords) {
+		task, _ := records.lookup(-pkFieldID)
+		if task != nil && task.CollectionID == collectionID && !task.IsDeleted && task.IndexState == commonpb.IndexState_Failed {
+			reason, failed = task.FailReason, true
+		}
+	})
+	return reason, failed
+}
+
+// GetPKLookupIndexReady inspects the newest record without opening a manifest.
+// A successful no-file completion (valid for ordinary small indexes) cannot
+// serve as the access path for an unsorted segment.
 func (m *IndexMeta) GetPKLookupIndexReady(collectionID, segmentID, pkFieldID UniqueID) bool {
-	summaries := m.segmentIndexSummaries(segmentID)
-	summary := summaries[-pkFieldID]
-	return summary != nil && !summary.IsDeleted && summary.IndexState == commonpb.IndexState_Finished
+	if pkFieldID <= 0 {
+		return false
+	}
+	ready := false
+	m.readSegmentIndexRecords(segmentID, func(records segmentIndexRecords) {
+		task, summary := records.lookup(-pkFieldID)
+		if task != nil {
+			ready = task.CollectionID == collectionID && !task.IsDeleted && task.IndexState == commonpb.IndexState_Finished &&
+				task.IndexType == common.PKIndexTypeSTLSort && task.HasArtifact()
+		} else if summary != nil {
+			ready = summary.GetBuildId() > 0 && records.segment.GetCollectionID() == collectionID && summary.GetFieldId() == pkFieldID &&
+				summary.GetIndexType() == common.PKIndexTypeSTLSort && summary.GetHasArtifact() && records.segment.GetManifestHasIndex()
+		}
+	})
+	return ready
+}
+
+// System indexes have no collection DDL row. Derive the physical definition
+// even when the write policy changes, for recovery, loading and file ownership.
+func (m *IndexMeta) pkLookupDefinition(collectionID int64) *model.Index {
+	if m.getCollectionSchema == nil {
+		return nil
+	}
+	return pkLookupDefinition(collectionID, indexparams.PKLookupFieldID(m.getCollectionSchema(collectionID)))
+}
+
+func pkLookupDefinition(collectionID, fieldID int64) *model.Index {
+	if fieldID <= 0 {
+		return nil
+	}
+	return model.UnmarshalIndexModel(&indexpb.FieldIndex{IndexInfo: indexparams.PKLookupIndex(collectionID, fieldID)})
+}
+
+func (m *IndexMeta) definitionLocked(collectionID, indexID int64) *model.Index {
+	if indexID < 0 {
+		// Preserve ownership during schema-cache misses. Only the inspector
+		// can issue a new build, after validating the actual primary field.
+		if m.getCollectionSchema != nil {
+			schema := m.getCollectionSchema(collectionID)
+			if schema == nil || indexparams.PKLookupFieldID(schema) == -indexID {
+				return pkLookupDefinition(collectionID, -indexID)
+			}
+		}
+		return nil
+	}
+	return m.Indexes[collectionID][indexID]
 }
 
 // GetIndexesForCollection returns the live indexes of the collection, all of
@@ -1406,7 +1462,7 @@ func (m *IndexMeta) indexKindByID(collectionID, indexID UniqueID) indexKind {
 	classify := m.indexClassifier(collectionID)
 	m.fieldIndexLock.RLock()
 	defer m.fieldIndexLock.RUnlock()
-	return classify(m.Indexes[collectionID][indexID])
+	return classify(m.definitionLocked(collectionID, indexID))
 }
 
 func (m *IndexMeta) isJSONFlatIndexByID(collectionID, indexID UniqueID) bool {
@@ -1426,7 +1482,7 @@ func (m *IndexMeta) indexMigrationClassifier() func(UniqueID, UniqueID) indexKin
 		}
 		m.fieldIndexLock.RLock()
 		defer m.fieldIndexLock.RUnlock()
-		index := m.Indexes[collectionID][indexID]
+		index := m.definitionLocked(collectionID, indexID)
 		if index == nil || index.IsDeleted {
 			return indexAbsent
 		}
@@ -1624,6 +1680,11 @@ func (m *IndexMeta) GetQueryViewIndexSnapshot(collectionID UniqueID, segmentIDs 
 			indexes = append(indexes, index)
 		}
 	}
+	// Only physical snapshots include the implicit PK definition. It is
+	// deliberately absent from GetIndexesForCollection and public index DDL.
+	if pk := m.pkLookupDefinition(collectionID); pk != nil {
+		indexes = append(indexes, pk)
+	}
 	segmentIndexes := make(map[int64]map[UniqueID]*model.SegmentIndex, len(segmentIDs))
 	for _, segmentID := range segmentIDs {
 		readTasks := func() {
@@ -1720,13 +1781,8 @@ func (m *IndexMeta) GetSegmentIndexTasksLocked(collectionID, segmentID UniqueID,
 		return ret
 	}
 
-	fieldIndexes, ok := m.Indexes[collectionID]
-	if !ok {
-		return ret
-	}
-
 	for _, segIdx := range tasks.Values() {
-		if index, ok := fieldIndexes[segIdx.IndexID]; ok && !index.IsDeleted && !segIdx.IsDeleted && physical(index) {
+		if index := m.definitionLocked(collectionID, segIdx.IndexID); index != nil && !index.IsDeleted && !segIdx.IsDeleted && physical(index) {
 			ret[segIdx.IndexID] = model.CloneSegmentIndex(segIdx)
 		}
 	}
@@ -1752,11 +1808,8 @@ func (m *IndexMeta) rangeSegmentIndexesBySegment(fn func(segIdx *model.SegmentIn
 func (m *IndexMeta) GetFieldIDByIndexID(collID, indexID UniqueID) UniqueID {
 	m.fieldIndexLock.RLock()
 	defer m.fieldIndexLock.RUnlock()
-
-	if fieldIndexes, ok := m.Indexes[collID]; ok {
-		if index, ok := fieldIndexes[indexID]; ok {
-			return index.FieldID
-		}
+	if index := m.definitionLocked(collID, indexID); index != nil {
+		return index.FieldID
 	}
 	return 0
 }
@@ -1764,11 +1817,8 @@ func (m *IndexMeta) GetFieldIDByIndexID(collID, indexID UniqueID) UniqueID {
 func (m *IndexMeta) GetIndexNameByID(collID, indexID UniqueID) string {
 	m.fieldIndexLock.RLock()
 	defer m.fieldIndexLock.RUnlock()
-
-	if fieldIndexes, ok := m.Indexes[collID]; ok {
-		if index, ok := fieldIndexes[indexID]; ok {
-			return index.IndexName
-		}
+	if index := m.definitionLocked(collID, indexID); index != nil {
+		return index.IndexName
 	}
 	return ""
 }
@@ -1777,32 +1827,20 @@ func (m *IndexMeta) GetIndexNameByID(collID, indexID UniqueID) string {
 func (m *IndexMeta) GetIndexParams(collID, indexID UniqueID) []*commonpb.KeyValuePair {
 	m.fieldIndexLock.RLock()
 	defer m.fieldIndexLock.RUnlock()
-
-	fieldIndexes, ok := m.Indexes[collID]
-	if !ok {
-		return nil
+	if index := m.definitionLocked(collID, indexID); index != nil {
+		return index.IndexParams
 	}
-	index, ok := fieldIndexes[indexID]
-	if !ok {
-		return nil
-	}
-	return index.IndexParams
+	return nil
 }
 
 // GetTypeParams returns the stored TypeParams of the index.
 func (m *IndexMeta) GetTypeParams(collID, indexID UniqueID) []*commonpb.KeyValuePair {
 	m.fieldIndexLock.RLock()
 	defer m.fieldIndexLock.RUnlock()
-
-	fieldIndexes, ok := m.Indexes[collID]
-	if !ok {
-		return nil
+	if index := m.definitionLocked(collID, indexID); index != nil {
+		return index.TypeParams
 	}
-	index, ok := fieldIndexes[indexID]
-	if !ok {
-		return nil
-	}
-	return index.TypeParams
+	return nil
 }
 
 func (m *IndexMeta) GetIndexJob(buildID UniqueID) (*model.SegmentIndex, bool) {
@@ -1823,8 +1861,8 @@ func (m *IndexMeta) IsIndexExist(collID, indexID UniqueID) bool {
 }
 
 func (m *IndexMeta) GetLiveIndexFieldIDLocked(collectionID, indexID int64) (int64, bool) {
-	index, exists := m.Indexes[collectionID][indexID]
-	if !exists || index.IsDeleted {
+	index := m.definitionLocked(collectionID, indexID)
+	if index == nil || index.IsDeleted {
 		return 0, false
 	}
 	return index.FieldID, true
@@ -2513,6 +2551,11 @@ func (m *IndexMeta) RUnlockFieldIndexes() { m.fieldIndexLock.RUnlock() }
 // columns. The caller must hold the read side of fieldIndexLock.
 func (m *IndexMeta) LiveIndexIDsOnColumnsLocked(collectionID int64, columns map[string]struct{}) map[int64]struct{} {
 	indexIDs := make(map[int64]struct{})
+	if pk := m.pkLookupDefinition(collectionID); pk != nil {
+		if _, ok := columns[strconv.FormatInt(pk.FieldID, 10)]; ok {
+			indexIDs[pk.IndexID] = struct{}{}
+		}
+	}
 	for _, index := range m.Indexes[collectionID] {
 		if index.IsDeleted {
 			continue

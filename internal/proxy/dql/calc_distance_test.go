@@ -453,7 +453,7 @@ func TestCalcDistanceColumn_SurvivesProxyReduce(t *testing.T) {
 
 	t.Run("plain", func(t *testing.T) {
 		pipeline, err := NewQueryPipeline(schema, 10, 0, reduce.IReduceNoOrder,
-			nil, nil, nil, nil, []int64{100, common.CalcDistanceFieldID}, nil)
+			nil, nil, nil, nil, []int64{100, common.CalcDistanceFieldID}, nil, nil)
 		require.NoError(t, err)
 		result, err := pipeline.Execute(context.Background(), []*internalpb.RetrieveResults{r1, r2})
 		require.NoError(t, err)
@@ -465,7 +465,7 @@ func TestCalcDistanceColumn_SurvivesProxyReduce(t *testing.T) {
 	t.Run("order by", func(t *testing.T) {
 		pipeline, err := NewQueryPipeline(schema, 10, 0, reduce.IReduceNoOrder,
 			[]*orderby.OrderByField{{FieldID: 100, Ascending: true}}, nil, nil, nil,
-			[]int64{100, common.CalcDistanceFieldID}, nil)
+			[]int64{100, common.CalcDistanceFieldID}, nil, nil)
 		require.NoError(t, err)
 		result, err := pipeline.Execute(context.Background(), []*internalpb.RetrieveResults{r1, r2})
 		require.NoError(t, err)
@@ -484,7 +484,7 @@ func TestCalcDistanceColumn_SurvivesProxyReduce(t *testing.T) {
 		nr2.FieldsData[2].ValidData = []bool{true, true}
 
 		pipeline, err := NewQueryPipeline(schema, 10, 0, reduce.IReduceNoOrder,
-			nil, nil, nil, nil, []int64{100, common.CalcDistanceFieldID}, nil)
+			nil, nil, nil, nil, []int64{100, common.CalcDistanceFieldID}, nil, nil)
 		require.NoError(t, err)
 		result, err := pipeline.Execute(context.Background(), []*internalpb.RetrieveResults{nr1, nr2})
 		require.NoError(t, err)

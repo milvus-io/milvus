@@ -411,10 +411,15 @@ func autoGenDynamicFieldData(schema *schemapb.CollectionSchema, data [][]byte) *
 // Use validateFieldDataColumns before calling this function if validation is needed.
 
 func ValidateUsername(username string) error {
-	username = strings.TrimSpace(username)
-
-	if username == "" {
+	if strings.TrimSpace(username) == "" {
 		return merr.WrapErrParameterInvalidMsg("username must be not empty")
+	}
+
+	// Reject padded names instead of trimming them here: callers keep using the
+	// original string (e.g. to salt the stored password hash), while RootCoord
+	// stores the trimmed name, so the two would no longer match.
+	if strings.TrimSpace(username) != username {
+		return merr.WrapErrParameterInvalidMsg("invalid user name %q, username must not contain leading or trailing whitespace", username)
 	}
 
 	if len(username) > Params.ProxyCfg.MaxUsernameLength.GetAsInt() {

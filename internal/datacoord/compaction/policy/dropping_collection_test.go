@@ -41,6 +41,7 @@ func TestSecondaryIndexPoliciesSkipDroppingCollections(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()
 	pt.Save(pt.DataCoordCfg.EnableSortCompaction.Key, "true")
+	pt.Save(pt.DataCoordCfg.SegmentPKReadyPolicy.Key, "sorted")
 	pt.Save(pt.DataCoordCfg.StorageVersionCompactionEnabled.Key, "true")
 	pt.Save(pt.DataCoordCfg.StorageFormatCompactionEnabled.Key, "false")
 	pt.Save(pt.DataCoordCfg.StorageVersionCompactionRateLimitTokens.Key, "10")
@@ -48,6 +49,7 @@ func TestSecondaryIndexPoliciesSkipDroppingCollections(t *testing.T) {
 	pt.Save(pt.CommonCfg.UseLoonFFI.Key, "true")
 	defer func() {
 		pt.Reset(pt.DataCoordCfg.EnableSortCompaction.Key)
+		pt.Reset(pt.DataCoordCfg.SegmentPKReadyPolicy.Key)
 		pt.Reset(pt.DataCoordCfg.StorageVersionCompactionEnabled.Key)
 		pt.Reset(pt.DataCoordCfg.StorageFormatCompactionEnabled.Key)
 		pt.Reset(pt.DataCoordCfg.StorageVersionCompactionRateLimitTokens.Key)

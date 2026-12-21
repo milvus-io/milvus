@@ -77,6 +77,26 @@ func manifestTestStorageConfig(t *testing.T) *indexpb.StorageConfig {
 	return &indexpb.StorageConfig{StorageType: "local", RootPath: dir}
 }
 
+func TestLobFileSizesSurviveManifestReuse(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	files := []LobFileInfo{{
+		Path:    path.Join(cfg.RootPath, "lobs/101/_data/text.lob"),
+		FieldID: 101, TotalRows: 10, ValidRows: 8,
+		FileSizeBytes: 1024, TotalBytes: 4096,
+	}}
+	for _, segment := range []string{"source", "output"} {
+		base := MarshalManifestPath(path.Join(cfg.RootPath, segment), ManifestEarliest)
+		manifest, err := AddLobFilesToTransaction(base, cfg, files)
+		require.NoError(t, err)
+		got, err := GetManifestLobFiles(manifest, cfg)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.EqualValues(t, 4096, got[0].TotalBytes)
+		require.EqualValues(t, 1024, got[0].FileSizeBytes)
+		files = got
+	}
+}
+
 // TestCommitManifestUpdates_EmptyShortCircuit verifies that an empty
 // ManifestUpdates returns the unchanged manifest path without opening a
 // loon transaction (and therefore without bumping the version). The path comes

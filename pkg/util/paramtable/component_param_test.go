@@ -537,6 +537,22 @@ func TestProxyEnableAutoLoad(t *testing.T) {
 	assert.False(t, item.GetAsBool())
 }
 
+func TestProxyEnableByteUsageMetrics(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true))
+	params := proxyConfig{}
+	params.init(base)
+	item := &params.EnableByteUsageMetrics
+
+	assert.Equal(t, "proxy.enableByteUsageMetrics", item.Key)
+	assert.True(t, item.Export)
+	assert.Equal(t, "false", item.DefaultValue)
+	assert.False(t, item.GetAsBool())
+	assert.NoError(t, base.Save(item.Key, "true"))
+	assert.True(t, item.GetAsBool())
+	assert.NoError(t, base.Save(item.Key, "false"))
+	assert.False(t, item.GetAsBool())
+}
+
 func TestQueryCoordAutoRelease(t *testing.T) {
 	base := NewBaseTable(SkipRemote(true), SkipEnv(true))
 	params := queryCoordConfig{}
@@ -808,33 +824,76 @@ func TestResolveLoadAdmissionLimitsPreservesConfiguredSources(t *testing.T) {
 	}
 }
 
-func TestDiskWriteNumThreads(t *testing.T) {
-	configDir, err := filepath.Abs("../../../configs")
-	require.NoError(t, err)
-	t.Setenv("MILVUSCONF", configDir)
-	for _, tc := range []struct {
-		name  string
-		files []string
-	}{
-		{name: "unset"},
-		{name: "shipped yaml", files: []string{"milvus.yaml"}},
+func TestLocalFileIOWorkers(t *testing.T) {
+	patch := mockey.Mock(hardware.GetCPUNum).Return(50).Build()
+	defer patch.UnPatch()
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	params := &ComponentParam{}
+	params.Init(base)
+	cfg := &params.QueryNodeCfg
+	require.False(t, cfg.LocalFileIOThreadPoolSizeRatio.Export)
+	require.NoError(t, params.Save("common.diskWriteNumThreads", "0"))
+	require.Equal(t, 50, cfg.LocalFileIOWorkers())
+	for ratio, want := range map[string]int{
+		"0": 0, "0.14": 7, "0.1401": 8, "2": 100, "0.001": 1,
+		"-1": 50, "invalid": 50, "NaN": 50, "Inf": 50, "1e30": 50,
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(tc.files))
-			t.Cleanup(base.mgr.Close)
-			params := &ComponentParam{}
-			params.Init(base)
-			item := &params.CommonCfg.DiskWriteNumThreads
-			assert.False(t, item.Export)
-			assert.Equal(t, hardware.GetCPUNum(), item.GetAsInt())
-			for _, value := range []int{0, 3} {
-				require.NoError(t, params.Save(item.Key, fmt.Sprint(value)))
-				assert.Equal(t, value, item.GetAsInt())
-			}
-			require.NoError(t, params.Reset(item.Key))
-			assert.Equal(t, hardware.GetCPUNum(), item.GetAsInt())
-		})
+		require.NoError(t, params.Save(cfg.LocalFileIOThreadPoolSizeRatio.Key, ratio))
+		assert.Equal(t, want, cfg.LocalFileIOWorkers(), ratio)
 	}
+}
+
+func TestLocalFileIOCustomYAML(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("MILVUSCONF", dir)
+	const config = `queryNode:
+  segcore:
+    load:
+      localFileIO:
+        threadPoolSizeRatio: 0
+        writeMode: direct
+        writeBufferSizeKb: 128
+        rateLimiter:
+          refillPeriodUs: 50000
+          avgKBps: 4096
+          maxBurstKBps: 8192
+          highPriorityRatio: 4
+          middlePriorityRatio: 2
+          lowPriorityRatio: 1
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "milvus.yaml"), []byte(config), 0o600))
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files([]string{"milvus.yaml"}))
+	t.Cleanup(base.mgr.Close)
+	params := &ComponentParam{}
+	params.Init(base)
+	require.Equal(t, DiskWriterSettings{
+		Workers: 0, Mode: "direct", BufferSizeKb: 128,
+		RefillPeriodUs: 50000, AvgKBps: 4096, MaxBurstKBps: 8192,
+		HighPriorityRatio: 4, MiddlePriorityRatio: 2, LowPriorityRatio: 1,
+	}, params.QueryNodeCfg.ResolveDiskWriterSettings())
+}
+
+func TestQueryNodeDiskWriteFallback(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	params := &ComponentParam{}
+	params.Init(base)
+	cfg := &params.QueryNodeCfg
+	require.NoError(t, params.Save("common.diskWriteMode", "direct"))
+	require.NoError(t, params.Save("common.diskWriteBufferSizeKb", "128"))
+	require.Equal(t, "direct", cfg.DiskWriteMode.GetValue())
+	require.EqualValues(t, 128, cfg.ResolveDiskWriterSettings().BufferSizeKb)
+
+	item := &cfg.DiskWriteRateLimiterAvgKBps
+	const legacy = "common.diskWriteRateLimiter.avgKBps"
+	require.NoError(t, params.Save(item.Key, item.DefaultValue))
+	require.NoError(t, params.Save(legacy, "128"))
+	// A delayed numeric cache write must not hide a changed legacy limit.
+	require.True(t, base.mgr.CASCachedValue(item.Key, item.DefaultValue, int64(512)))
+	require.EqualValues(t, 128, cfg.ResolveDiskWriterSettings().AvgKBps)
+	require.NoError(t, params.Save(item.Key, "256"))
+	require.EqualValues(t, 256, cfg.ResolveDiskWriterSettings().AvgKBps)
 }
 
 func TestQueryNodeLoadConfigKeys(t *testing.T) {
@@ -1114,11 +1173,11 @@ func TestComponentParam(t *testing.T) {
 		assert.Equal(t, int64(67108864), Params.ArrowReaderRangeSizeLimitBytes.GetAsInt64())
 
 		assert.Equal(t, int32(-1), Params.StorageReaderThreadPoolSize.GetAsInt32())
-		assert.Equal(t, int64(-1), Params.IndexBuildReadWindowBytes.GetAsInt64())
+		assert.Equal(t, int64(4), Params.ReadBatchCount.GetAsInt64())
+		assert.Equal(t, int64(4), Params.WriteBufferCoefficient.GetAsInt64())
+		assert.Equal(t, int64(32), Params.WriterMemorySizeInMB.GetAsInt64())
 		params.Save(Params.StorageReaderThreadPoolSize.Key, "16")
-		params.Save(Params.IndexBuildReadWindowBytes.Key, "536870912")
 		assert.Equal(t, int32(16), Params.StorageReaderThreadPoolSize.GetAsInt32())
-		assert.Equal(t, int64(536870912), Params.IndexBuildReadWindowBytes.GetAsInt64())
 
 		defer params.Reset(Params.ExternalVectorPartialNullPolicy.Key)
 		assert.Equal(t, "error", Params.ExternalVectorPartialNullPolicy.GetValue())
@@ -1904,14 +1963,45 @@ func TestComponentParam(t *testing.T) {
 		assert.Equal(t, 200, Params.MaxSegmentsPerCopyTask.GetAsInt())
 
 		assert.Equal(t, int64(8), Params.TaskResourceVectorIndexCPU.GetAsInt64())
+		assert.Equal(t, int64(4), Params.TaskResourceScalarIndexCPU.GetAsInt64())
 		assert.Equal(t, int64(8), Params.TaskResourceAnalyzeCPU.GetAsInt64())
 		assert.Equal(t, int64(8), Params.TaskResourceClusteringCompactionCPU.GetAsInt64())
+		assert.Equal(t, int64(4), Params.TaskResourceMixCompactionCPU.GetAsInt64())
+		assert.Equal(t, int64(2), Params.TaskResourceL0CompactionCPU.GetAsInt64())
+		assert.Equal(t, int64(8), Params.TaskResourceStatsCPU.GetAsInt64())
+		assert.Equal(t, int64(2), Params.TaskResourceTextStatsCPU.GetAsInt64())
+		assert.Equal(t, int64(8), Params.TaskResourceJSONKeyStatsCPU.GetAsInt64())
+		assert.Equal(t, int64(4), Params.TaskResourceSortCPU.GetAsInt64())
+		assert.Equal(t, int64(4), Params.TaskResourcePreImportV2CPU.GetAsInt64())
+		assert.Equal(t, int64(8), Params.TaskResourceImportV2CPU.GetAsInt64())
+		assert.Equal(t, int64(2), Params.TaskResourcePreImportV3CPU.GetAsInt64())
+		assert.Equal(t, int64(1), Params.TaskResourcePreImportV3MetadataCPU.GetAsInt64())
+		assert.Equal(t, int64(8), Params.TaskResourceReshardCPU.GetAsInt64())
+		assert.Equal(t, int64(1), Params.TaskResourceImportV3CPU.GetAsInt64())
+		assert.Equal(t, int64(1), Params.TaskResourceExternalRefreshCPU.GetAsInt64())
 		assert.Equal(t, int64(1), Params.TaskResourceDefaultCPU.GetAsInt64())
 		assert.Equal(t, 2.0, Params.TaskResourceIndexMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourceScalarIndexMemoryFactor.GetAsFloat())
+		assert.Equal(t, 1.0, Params.TaskResourceFMIndexMemoryFactor.GetAsFloat())
 		assert.Equal(t, 2.0, Params.TaskResourceStatsMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourceTextStatsMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourceJSONKeyStatsMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourceSortMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourceMergeSortMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourceMergeSplitMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourceBumpSchemaVersionMemoryFactor.GetAsFloat())
 		assert.Equal(t, 2.0, Params.TaskResourceL0CompactionMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourceScalarClusteringMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourceVectorClusteringMemoryFactor.GetAsFloat())
 		assert.Equal(t, 2.0, Params.TaskResourceAnalyzeMemoryFactor.GetAsFloat())
-		assert.Equal(t, 2.0, Params.TaskResourceImportMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourcePreImportV2MemoryFactor.GetAsFloat())
+		assert.Equal(t, 3.0, Params.TaskResourceImportV2MemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourcePreImportV3MemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourcePreImportV3MetadataMemoryFactor.GetAsFloat())
+		assert.Equal(t, 3.0, Params.TaskResourceReshardMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourceImportV3MemoryFactor.GetAsFloat())
+		assert.Equal(t, 1.0, Params.TaskResourceCopySegmentMemoryFactor.GetAsFloat())
+		assert.Equal(t, 1.0, Params.TaskResourceExternalRefreshMemoryFactor.GetAsFloat())
 		assert.Equal(t, int64(64)<<20, Params.TaskResourceMinTaskMemory.GetAsSize())
 		assert.Equal(t, int64(1)<<30, Params.TaskResourceExternalRefreshMemory.GetAsSize())
 	})
@@ -1959,7 +2049,6 @@ func TestComponentParam(t *testing.T) {
 
 		assert.Equal(t, 4, Params.ImportConcurrencyPerCPUCore.GetAsInt())
 		assert.Equal(t, int64(16), Params.MaxImportFileSizeInGB.GetAsInt64())
-		assert.Equal(t, 16*1024*1024, Params.ImportBaseBufferSize.GetAsInt())
 		assert.Equal(t, 128*1024*1024, Params.ImportDeleteBufferSize.GetAsInt())
 		params.Save(Params.ImportDeleteBufferSize.Key, "16")
 		assert.Equal(t, 16*1024*1024, Params.ImportDeleteBufferSize.GetAsInt())
@@ -2007,10 +2096,6 @@ func TestComponentParam(t *testing.T) {
 		params.Save(Params.SortReadConcurrency.Key, "abc")
 		assert.Equal(t, defaultSortReadConcurrency, Params.SortReadConcurrency.GetAsInt(), "garbage falls back to the default")
 		params.Reset(Params.SortReadConcurrency.Key)
-		assert.Equal(t, int64(512*1024*1024), Params.SortReadBufferSize.GetAsSize())
-		params.Save(Params.SortReadBufferSize.Key, "128m")
-		assert.Equal(t, int64(128*1024*1024), Params.SortReadBufferSize.GetAsSize())
-		params.Reset(Params.SortReadBufferSize.Key)
 
 		assert.Equal(t, 4, Params.MaxVecIndexBuildConcurrency.GetAsInt())
 		assert.Equal(t, 8, Params.JSONStatsBuildMaxWorkers.GetAsInt())
@@ -2031,8 +2116,6 @@ func TestComponentParam(t *testing.T) {
 		params.Reset(Params.JSONStatsBuildMaxInflightBytes.Key)
 
 		// clustering compaction
-		params.Save("datanode.clusteringCompaction.memoryBufferRatio", "0.1")
-		assert.Equal(t, 0.1, Params.ClusteringCompactionMemoryBufferRatio.GetAsFloat())
 		params.Save("datanode.clusteringCompaction.workPoolSize", "2")
 		assert.Equal(t, int64(2), Params.ClusteringCompactionWorkerPoolSize.GetAsInt64())
 
@@ -2557,6 +2640,8 @@ func TestStorageRuntimeThreadPoolsRequireRestart(t *testing.T) {
 		&params.CommonCfg.ArrowCPUThreadPoolMaxCapacity,
 		&params.CommonCfg.ArrowIOThreadPoolCoefficient,
 		&params.CommonCfg.ArrowIOThreadPoolMaxCapacity,
+		&params.CommonCfg.DataNodeReaderThreadPoolCoefficient,
+		&params.CommonCfg.DataNodeIOThreadPoolCoefficient,
 	} {
 		t.Run(item.Key, func(t *testing.T) {
 			initial := item.GetValue()
@@ -2677,6 +2762,29 @@ func TestCredentialBrokerStartupPolicy(t *testing.T) {
 	defer bad.mgr.Close()
 	require.NoError(t, bad.Save(key, `["file:///tmp/broker"]`))
 	require.Panics(t, func() { var invalid ComponentParam; invalid.Init(bad) })
+}
+
+func TestExternalTableServerIdentityStartupPolicy(t *testing.T) {
+	const key = "common.security.allowExternalTableServerIdentity"
+	nodeIAM := map[string]string{specutil.ExtfsKeyUseIAM: "true"}
+	bt := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	defer bt.mgr.Close()
+	var params ComponentParam
+	params.Init(bt)
+	require.False(t, params.CommonCfg.AllowExternalTableServerIdentity.GetAsBool())
+	require.False(t, params.CommonCfg.CredentialBrokerPolicy().AllowsServerIdentity())
+	require.Error(t, params.CommonCfg.CredentialBrokerPolicy().Validate(nodeIAM))
+
+	allowed := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	defer allowed.mgr.Close()
+	require.NoError(t, allowed.Save(key, "true"))
+	var allowedParams ComponentParam
+	allowedParams.Init(allowed)
+	require.True(t, allowedParams.CommonCfg.CredentialBrokerPolicy().AllowsServerIdentity())
+	require.NoError(t, allowedParams.CommonCfg.CredentialBrokerPolicy().Validate(nodeIAM))
+	// Runtime updates cannot change the startup policy.
+	require.NoError(t, allowed.Save(key, "false"))
+	require.True(t, allowedParams.CommonCfg.CredentialBrokerPolicy().AllowsServerIdentity())
 }
 
 func TestCredentialBrokerStartupPolicyJSON(t *testing.T) {

@@ -290,7 +290,7 @@ SortedIndexBuilder<T>::Build(const ScalarBuildInput<T>& input) && {
         const auto n = batch.values.size();
         CheckAppend(total_values, n);
         total_values += n;
-        if (params_.nested || !batch.validity) {
+        if (!batch.validity) {
             valid_values += n;
         } else {
             for (size_t i = 0; i < n; ++i) {
@@ -305,8 +305,7 @@ SortedIndexBuilder<T>::Build(const ScalarBuildInput<T>& input) && {
         validity_.resize(total_num_rows_ + n, true);
         for (size_t i = 0; i < n; ++i) {
             const auto coordinate = total_num_rows_ + i;
-            const bool is_valid =
-                params_.nested || !batch.validity || batch.validity[i];
+            const bool is_valid = !batch.validity || batch.validity[i];
             if (is_valid) {
                 data_.emplace_back(batch.values[i],
                                    static_cast<int32_t>(coordinate));
@@ -346,8 +345,7 @@ SortedStringIndexBuilder::Build(
         validity_.resize(total_num_rows_ + n, true);
         for (size_t i = 0; i < n; ++i) {
             const auto coordinate = total_num_rows_ + i;
-            const bool is_valid =
-                params_.nested || !batch.validity || batch.validity[i];
+            const bool is_valid = !batch.validity || batch.validity[i];
             if (is_valid) {
                 AppendStringPosting(postings_,
                                     batch.values[i],

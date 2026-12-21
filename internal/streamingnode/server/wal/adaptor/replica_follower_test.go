@@ -23,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
+	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
@@ -35,6 +36,8 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -343,6 +346,79 @@ func TestSealHandoffDrainsInsertWaitingForSegment(t *testing.T) {
 	reader := w.Demote()
 	defer reader.Close()
 	require.True(t, reader.IsAvailable())
+}
+
+func TestColdReplicaWriterRecoversUpAfterBinding(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	opener, _, _ := coldReplicaTestOpener(t)
+	defer mockey.Mock((*openerAdaptorImpl).determineWALName).Return(message.WALNameTest, nil).Build().UnPatch()
+	channel := types.PChannelInfo{Name: t.Name() + uuid.NewString(), Term: 2, AccessMode: types.AccessModeRW, WALReplicaID: 1}
+	catalog := claimTestWriter(t, resource.Resource().StreamingNodeCatalog(), channel.Name, 1)
+	vc := channel.Name + "_1v0"
+	view := newQueryShutdownTestView(vc, 1, viewpb.QueryViewState_QueryViewStateUp)
+	schema := mock_segcore.GenTestCollectionSchema("cold-replica", schemapb.DataType_Int64, false)
+	view.Meta.SchemaVersion = schema.Version
+	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{
+		VChannels: map[string]*streamingpb.VChannelMeta{vc: {
+			Vchannel: vc, State: streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, CheckpointTimeTick: 1,
+			RecoveryVersion: utility.RecoveryMagicRecoveryStorageV2,
+			CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 1, Schemas: []*streamingpb.CollectionSchemaOfVChannel{{
+				Schema: schema, CheckpointTimeTick: 1, State: streamingpb.VChannelSchemaState_VCHANNEL_SCHEMA_STATE_NORMAL,
+			}}},
+		}},
+	}))
+	require.NoError(t, catalog.SaveQueryViews(ctx, channel.Name, []*viewpb.QueryViewOfShard{view}))
+
+	defer mockey.Mock(queryresource.NewFutureLoadInfoProvider).Return(nil).Build().UnPatch()
+	views := mockey.Mock(mockey.GetMethod(catalog, "ListQueryViews")).Build()
+	defer views.UnPatch()
+	channels := mockey.Mock(mockey.GetMethod(catalog, "ListVChannel")).Build()
+	defer channels.UnPatch()
+	segments := mockey.Mock(mockey.GetMethod(catalog, "ListSegmentAssignment")).Build()
+	defer segments.UnPatch()
+	snapshots := mockey.Mock(walsummary.ReadSnapshot).Build()
+	defer snapshots.UnPatch()
+	streams := mockey.Mock((*vchannel.PChannelRecoveryManager).SummaryStream).Build()
+	defer streams.UnPatch()
+	instance, err := opener.Open(ctx, &wal.OpenOption{Channel: channel, DisableFlusher: true})
+	require.NoError(t, err)
+	defer instance.Close()
+	writer := instance.(*walAdaptorImpl)
+	key := viewKey(view)
+	lease, err := writer.readSide.readViews.AcquireUpView(ctx, key.ShardID, key.QueryViewVersion)
+	require.NoError(t, err)
+	lease.Release()
+	require.Equal(t, 1, views.Times())
+	require.Positive(t, streams.Times(), "the recovered view must capture from the bound writer")
+	// Only writer metadata recovery reads these baselines. The Up view adds no reads.
+	require.Equal(t, 1, channels.Times())
+	require.Equal(t, 1, segments.Times())
+	require.Equal(t, 1, snapshots.Times())
+}
+
+func TestColdReplicaWriterClosesUnboundReader(t *testing.T) {
+	opener, _, _ := coldReplicaTestOpener(t)
+	defer mockey.Mock((*openerAdaptorImpl).determineWALName).Return(message.WALNameTest, nil).Build().UnPatch()
+	channel := types.PChannelInfo{Name: t.Name() + uuid.NewString(), Term: 1, AccessMode: types.AccessModeRW, WALReplicaID: 1}
+	var reader *roWALAdaptorImpl
+	catalog := resource.Resource().StreamingNodeCatalog()
+	defer mockey.Mock(mockey.GetMethod(catalog, "ListQueryViews")).To(func(context.Context, string) ([]*viewpb.QueryViewOfShard, error) {
+		opener.walInstances.Range(func(_ int64, instance wal.WAL) bool {
+			reader = instance.(*roWALAdaptorImpl)
+			return false
+		})
+		return nil, context.DeadlineExceeded
+	}).Build().UnPatch()
+	instance, err := opener.Open(t.Context(), &wal.OpenOption{Channel: channel, DisableFlusher: true})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Nil(t, instance)
+	require.NotNil(t, reader)
+	require.NotNil(t, reader.readQueries)
+	require.Nil(t, reader.readViews)
+	require.Nil(t, reader.follower)
+	require.ErrorIs(t, reader.availableCtx.Err(), context.Canceled, "reader close must not defer cancellation to the grace timer")
+	require.Zero(t, opener.walInstances.Len())
 }
 
 func TestColdReplicaWriterInitializesCleanupMembership(t *testing.T) {

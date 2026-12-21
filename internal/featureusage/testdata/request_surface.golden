@@ -49,6 +49,12 @@ enum	milvus.proto.milvus.WriteCondition.MissingRowPolicy.SKIP_IF_MISSING
 enum	milvus.proto.milvus.WriteCondition.Op.GT
 enum	milvus.proto.milvus.WriteCondition.Op.GTE
 enum	milvus.proto.milvus.WriteCondition.Op.OP_UNSPECIFIED
+enum	milvus.proto.plan.AggregateMergeRule.Function.ADD
+enum	milvus.proto.plan.AggregateMergeRule.Function.MAXIMUM
+enum	milvus.proto.plan.AggregateMergeRule.Function.MINIMUM
+enum	milvus.proto.plan.AggregateMergeRule.Function.PERCENTILE
+enum	milvus.proto.plan.AggregateMergeRule.Function.UNKNOWN
+enum	milvus.proto.plan.AggregateMergeRule.Function.VARIANCE
 enum	milvus.proto.plan.AggregateOp.avg
 enum	milvus.proto.plan.AggregateOp.count
 enum	milvus.proto.plan.AggregateOp.m2
@@ -967,8 +973,12 @@ field	milvus.proto.msg.MsgPosition.msgID
 field	milvus.proto.msg.MsgPosition.timestamp
 field	milvus.proto.plan.Aggregate.field_id
 field	milvus.proto.plan.Aggregate.input_type
+field	milvus.proto.plan.Aggregate.merge_rule
 field	milvus.proto.plan.Aggregate.op
 field	milvus.proto.plan.Aggregate.percentile
+field	milvus.proto.plan.AggregateMergeRule.function
+field	milvus.proto.plan.AggregateMergeRule.read_refs
+field	milvus.proto.plan.AggregateMergeRule.write_refs
 field	milvus.proto.plan.Array.array
 field	milvus.proto.plan.Array.element_type
 field	milvus.proto.plan.Array.same_type

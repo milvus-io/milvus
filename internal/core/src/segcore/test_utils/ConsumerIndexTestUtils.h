@@ -126,14 +126,14 @@ BuildVectorReader(DataType field_type,
         count = static_cast<size_t>(physical_rows) *
                 (field_type == DataType::VECTOR_BINARY ? dim / 8 : dim);
     }
-    const index::VectorBuildInput<T> input{
+    index::VectorBuildInput<T> input{
         .physical_values = {values, count},
         .logical_rows = rows,
         .physical_rows = physical_rows,
         .dim = dim,
         .parent_validity = parent_validity,
     };
-    auto artifact = std::move(*builder).Build(input);
+    auto artifact = std::move(*builder).Build(std::move(input));
 
     auto directory = storage::LocalDirectory::CreateOwned(
         TestRemotePath, "src-consumer-vector-XXXXXX", "consumer vector files");

@@ -331,13 +331,14 @@ var statsSubJobs = []indexpb.StatsSubJob{indexpb.StatsSubJob_TextIndexJob, index
 
 // statsFields lists the fields of a collection that need text or JSON key stats.
 type statsFields struct {
+	pk         meta.PKLookupPolicy
 	text, json []UniqueID
 	external   bool
 	staged     typeutil.UniqueSet
 }
 
 func getStatsFields(collection *meta.CollectionInfo) statsFields {
-	fields := statsFields{external: collection.IsExternal()}
+	fields := statsFields{external: collection.IsExternal(), pk: meta.NewPKLookupPolicy(collection)}
 	jsonEnabled := Params.CommonCfg.EnabledJSONKeyStats.GetAsBool() && !jsonShreddingDisabledByDeprecatedConfig()
 	if collection == nil || collection.Schema == nil {
 		return fields
@@ -367,7 +368,7 @@ func getStatsFields(collection *meta.CollectionInfo) statsFields {
 // segmentNeedsStats reports whether the segment itself lacks the stats of
 // subJobType. It reads only the segment, not the stats task meta.
 func segmentNeedsStats(segment *meta.SegmentInfo, fields statsFields, subJobType indexpb.StatsSubJob) bool {
-	allowUnsorted := fields.external || (!meta.EnableSortCompaction() && fields.staged.Contain(segment.GetID()))
+	allowUnsorted := fields.external || fields.pk.Builds(segment) || (!meta.EnableSortCompaction() && fields.staged.Contain(segment.GetID()))
 	switch subJobType {
 	case indexpb.StatsSubJob_TextIndexJob:
 		return meta.NeedDoTextIndex(segment, fields.text, allowUnsorted)

@@ -154,6 +154,9 @@ func (policy *SingleCompactionPolicy) TriggerSegmentSortCompaction(
 		log.Info(ctx, "skip sort compaction for external collection", mlog.FieldCollectionID(collection.ID))
 		return nil
 	}
+	if !meta.NewPKLookupPolicy(collection).AllowsSort(segment, policy.Meta.IndexCatalog) {
+		return nil
+	}
 	if !canTriggerSortCompaction(segment) {
 		log.Warn(ctx, "fail to apply triggerSegmentSortCompaction",
 			mlog.String("state", segment.GetState().String()),
@@ -240,9 +243,10 @@ func (policy *SingleCompactionPolicy) triggerSortCompactionLazy(
 	}
 	excluded := policy.Meta.SegmentChangeCompactionExclusions(collectionID)
 	groupSort := policy.Meta.GroupSortCandidates(collectionID)
+	pk := meta.NewPKLookupPolicy(collection)
 	triggerableSegments := policy.Meta.SelectSegments(ctx, meta.WithCollection(collectionID),
 		meta.SegmentFilterFunc(func(seg *meta.SegmentInfo) bool {
-			return (!excluded.Contain(seg.GetID()) || groupSort[seg.GetID()]) && canTriggerSortCompaction(seg) &&
+			return (!excluded.Contain(seg.GetID()) || groupSort[seg.GetID()]) && canTriggerSortCompaction(seg) && pk.AllowsSort(seg, policy.Meta.IndexCatalog) &&
 				!policy.Meta.IsSegmentCompactionProtected(seg.GetID())
 		}))
 	if len(triggerableSegments) == 0 {

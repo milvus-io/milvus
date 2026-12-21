@@ -19,12 +19,14 @@ package parquet
 import (
 	"context"
 	"io"
+	"runtime"
+	"sync/atomic"
 
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/apache/arrow/go/v17/parquet"
 	"github.com/apache/arrow/go/v17/parquet/file"
 	"github.com/apache/arrow/go/v17/parquet/pqarrow"
-	"go.uber.org/atomic"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -33,27 +35,20 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// TotalReadBufferSize is the fixed in-memory buffered-stream budget a parquet
-// reader holds for the whole read phase, split evenly across columns. The
-// import slot estimate charges it once per task because reshard reads its
-// sources sequentially with one reader at a time.
-const TotalReadBufferSize = int64(64 * 1024 * 1024)
-
 type reader struct {
 	ctx    context.Context
-	cm     storage.ChunkManager
-	cmr    storage.FileReader
 	schema *schemapb.CollectionSchema
+	r      *file.Reader
 
-	path string
-	r    *file.Reader
-
-	fileSize      *atomic.Int64
+	fileSize      int64
 	bufferSize    int
 	count         int64
+	roundRows     []int64
 	rowsPerBuffer int
+	rowsRead      int64
 
-	frs map[int64]*FieldReader // fieldID -> FieldReader
+	frs          map[int64]*FieldReader // fieldID -> FieldReader
+	decodeGroups [][]int64
 
 	structFills []structFill
 }
@@ -107,24 +102,20 @@ func (r *reader) fillMissingStructSubFields(insertData *storage.InsertData) erro
 }
 
 func NewReader(ctx context.Context, cm storage.ChunkManager, schema *schemapb.CollectionSchema, path string, bufferSize int) (*reader, error) {
-	cmReader, err := cm.Reader(ctx, path)
+	base, err := common.NewSizingReaderAt(ctx, cm, path)
 	if err != nil {
 		return nil, err
 	}
-	retryableReader := common.NewRetryableReader(ctx, path, cmReader)
+	ranges := &roundRangeReaderAt{SizingReaderAt: base, ctx: ctx}
 
-	allFields := typeutil.GetAllFieldSchemas(schema)
-	// Each ColumnReader consumes ReaderProperties.BufferSize memory independently.
-	// Therefore, the bufferSize should be divided by the number of columns
-	// to ensure total memory usage stays within the intended limit.
-	columnReaderBufferSize := TotalReadBufferSize / int64(len(allFields))
-
-	r, err := file.NewParquetReader(retryableReader, file.WithReadProps(&parquet.ReaderProperties{
-		BufferSize:            columnReaderBufferSize,
+	// The range reader owns remote prefetch. Parquet only needs its decoder scratch.
+	props := &parquet.ReaderProperties{
+		BufferSize:            parquet.DefaultBufSize,
 		BufferedStreamEnabled: true,
-	}))
+	}
+	r, err := file.NewParquetReader(ranges, file.WithReadProps(props))
 	if err != nil {
-		retryableReader.Close()
+		ranges.Close()
 		return nil, common.WrapDecodeErr(err, "new parquet reader failed")
 	}
 	mlog.Info(ctx, "parquet file info", mlog.Int("row group num", r.NumRowGroups()),
@@ -155,41 +146,85 @@ func NewReader(ctx context.Context, cm storage.ChunkManager, schema *schemapb.Co
 		r.Close()
 		return nil, err
 	}
+	// Sub-fields of one Parquet column can share a shape reader. Keep
+	// them on the same worker and decode independent columns in parallel.
+	groups := make([][]int64, min(len(crs), runtime.GOMAXPROCS(0)))
+	leaves := make(map[int]bool)
+	for id, cr := range crs {
+		i := cr.columnIndex % len(groups)
+		groups[i] = append(groups[i], id)
+		if cr.structReader != nil {
+			for leaf := range cr.structReader.includedLeaves {
+				leaves[leaf] = true
+			}
+		} else {
+			collectLeafColumnIndices(&fileReader.Manifest.Fields[cr.columnIndex], leaves)
+		}
+	}
+	roundRows := ranges.setParquetReader(r, int64(bufferSize), leaves)
 	return &reader{
 		ctx:           ctx,
-		cm:            cm,
-		cmr:           retryableReader,
 		schema:        schema,
-		fileSize:      atomic.NewInt64(0),
-		path:          path,
+		fileSize:      base.FileSize(),
 		r:             r,
 		bufferSize:    bufferSize,
 		count:         count,
+		roundRows:     roundRows,
 		rowsPerBuffer: bufferSize / sizePerRecord,
 		frs:           crs,
+		decodeGroups:  groups,
 		structFills:   newStructFills(schema, crs),
 	}, nil
 }
 
+// Keep all columns in the same prefetch round. Otherwise the first column
+// crossing a boundary evicts the round that the other columns still need.
+func (r *reader) nextReadCount() int64 {
+	for len(r.roundRows) > 0 && r.roundRows[0] == 0 {
+		r.roundRows = r.roundRows[1:]
+	}
+	if len(r.roundRows) == 0 {
+		return r.count
+	}
+	count := min(r.count, r.roundRows[0])
+	r.roundRows[0] -= count
+	return count
+}
+
 func (r *reader) Read() (*storage.InsertData, error) {
-	insertData, err := storage.NewInsertDataBuilder(r.schema).WithCapacity(r.rowsPerBuffer).WithFunctionOutputFields().Build()
+	remaining := r.r.NumRows() - r.rowsRead
+	if remaining <= 0 {
+		return nil, io.EOF
+	}
+	capacity := int(min(int64(r.rowsPerBuffer), remaining))
+	insertData, err := storage.NewInsertDataBuilder(r.schema).WithCapacity(capacity).WithFunctionOutputFields().WithMemoryTracking().Build()
 	if err != nil {
 		return nil, err
 	}
-OUTER:
 	for {
-		for fieldID, cr := range r.frs {
-			data, validData, err := cr.Next(r.count)
-			if err != nil {
-				return nil, err
-			}
-			if data == nil {
-				break OUTER
-			}
-			err = insertData.Data[fieldID].AppendRows(data, validData)
-			if err != nil {
-				return nil, err
-			}
+		count := r.nextReadCount()
+		var exhausted atomic.Bool
+		var decode errgroup.Group
+		for _, fields := range r.decodeGroups {
+			decode.Go(func() error {
+				for _, id := range fields {
+					ok, err := r.frs[id].appendNext(insertData.Data[id], count)
+					if err != nil {
+						return err
+					}
+					if !ok {
+						exhausted.Store(true)
+						return nil
+					}
+				}
+				return nil
+			})
+		}
+		if err := decode.Wait(); err != nil {
+			return nil, err
+		}
+		if exhausted.Load() {
+			break
 		}
 		// Fill the sub-fields the file omits chunk by chunk, before the
 		// memory check, so a batch stays within bufferSize plus one chunk
@@ -197,7 +232,7 @@ OUTER:
 		if err := r.fillMissingStructSubFields(insertData); err != nil {
 			return nil, err
 		}
-		if insertData.GetMemorySize() >= r.bufferSize {
+		if common.ReadBatchFull(r.schema, insertData, r.bufferSize) {
 			break
 		}
 	}
@@ -207,27 +242,20 @@ OUTER:
 		}
 	}
 	common.RemoveUnpopulatedFunctionOutputFields(r.schema, insertData)
+	r.rowsRead += int64(insertData.GetRowNum())
 	return insertData, nil
 }
 
 func (r *reader) Size() (int64, error) {
-	if size := r.fileSize.Load(); size != 0 {
-		return size, nil
-	}
-	size, err := r.cm.Size(r.ctx, r.path)
-	if err != nil {
-		return 0, err
-	}
-	r.fileSize.Store(size)
-	return size, nil
+	return r.fileSize, nil
 }
 
 func (r *reader) Close() {
+	releaseFieldReaders(r.frs)
+	r.frs = nil
+	r.decodeGroups = nil
 	err := r.r.Close()
 	if err != nil {
 		mlog.Warn(r.ctx, "close parquet reader failed", mlog.Err(err))
-	}
-	if r.cmr != nil {
-		r.cmr.Close()
 	}
 }

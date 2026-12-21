@@ -111,11 +111,13 @@ func TestQueryPipelinePercentileGroupOrderOffsetAndProjection(t *testing.T) {
 	name := "percentile_cont(val, 0.5)"
 	percentile, err := agg.NewPercentileAggregate("percentile_cont", 101, name, schemapb.DataType_Int64, 0.5)
 	require.NoError(t, err)
-	functions := []agg.AggregateBase{percentile}
-	plans := agg.AggregatesToPB(functions)
+	functions := []agg.LogicalAggregate{percentile}
+	compiled, err := agg.CompileAggregationPlan(functions)
+	require.NoError(t, err)
+	plans := compiled.Physical
 	mapping, err := agg.NewAggregationFieldMap([]string{name}, []string{"pk"}, functions)
 	require.NoError(t, err)
-	pipeline, err := NewQueryPipeline(testSchema(), 1, 1, reduce.IReduceNoOrder, []*orderby.OrderByField{orderby.NewOrderByField(100, "pk", schemapb.DataType_Int64)}, []int64{100}, plans, mapping, nil, nil)
+	pipeline, err := NewQueryPipeline(testSchema(), 1, 1, reduce.IReduceNoOrder, []*orderby.OrderByField{orderby.NewOrderByField(100, "pk", schemapb.DataType_Int64)}, []int64{100}, plans, mapping, nil, nil, nil)
 	require.NoError(t, err)
 	result, err := pipeline.Execute(context.Background(), []*internalpb.RetrieveResults{
 		percentileShard([]int64{3, 1}, []int64{30, 90}, []int64{1, 100}),
@@ -131,7 +133,7 @@ func TestPercentileReadUsageIncludesRescan(t *testing.T) {
 	name := "percentile_cont(val, 0.5)"
 	percentile, err := agg.NewPercentileAggregate("percentile_cont", 101, name, schemapb.DataType_Int64, 0.5)
 	require.NoError(t, err)
-	functions := []agg.AggregateBase{percentile}
+	functions := []agg.LogicalAggregate{percentile}
 	mapping, err := agg.NewAggregationFieldMap([]string{name}, []string{"pk"}, functions)
 	require.NoError(t, err)
 
@@ -159,7 +161,9 @@ func TestPercentileReadUsageIncludesRescan(t *testing.T) {
 	task.schema = mustNewSchemaInfo(testSchema())
 	task.queryParams = &queryParams{limit: 1}
 	task.GroupByFieldIds = []int64{100}
-	task.Aggregates = agg.AggregatesToPB(functions)
+	compiled, err := agg.CompileAggregationPlan(functions)
+	require.NoError(t, err)
+	task.Aggregates = compiled.Physical
 	task.aggregationFieldMap = mapping
 	task.CollectQueryReadUsage = true
 

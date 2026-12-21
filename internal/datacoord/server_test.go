@@ -2147,7 +2147,35 @@ func TestPostFlush(t *testing.T) {
 		meta.AssertBuildIndexEvents(t, 1)
 	})
 
+	t.Run("PK indexed flush triggers both index and stats builds", func(t *testing.T) {
+		svr := newPostFlushTestServer(&meta.CollectionInfo{
+			ID: 1,
+			Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+			}},
+		}, &datapb.SegmentInfo{
+			ID:           1,
+			CollectionID: 1,
+			State:        commonpb.SegmentState_Flushed,
+			Level:        datapb.SegmentLevel_L1,
+			NumOfRows:    10,
+		})
+		meta.DrainBuildIndexChForTest()
+		defer meta.DrainBuildIndexChForTest()
+		meta.DrainStatsTaskChForTest()
+		defer meta.DrainStatsTaskChForTest()
+		meta.DrainStatsBuildChForTest()
+		defer meta.DrainStatsBuildChForTest()
+
+		require.NoError(t, svr.postFlush(context.Background(), 1))
+		meta.AssertBuildIndexEvents(t, 1)
+		assert.Equal(t, []UniqueID{1}, meta.DrainStatsBuildChForTest())
+		meta.AssertNoStatsTaskEvent(t)
+	})
+
 	t.Run("sort compaction post flush only triggers stats task", func(t *testing.T) {
+		meta.DrainStatsBuildChForTest()
+		defer meta.DrainStatsBuildChForTest()
 		svr := newPostFlushTestServer(nil, &datapb.SegmentInfo{
 			ID:           1,
 			CollectionID: 1,
@@ -2166,6 +2194,7 @@ func TestPostFlush(t *testing.T) {
 		err := svr.postFlush(context.Background(), 1)
 		assert.NoError(t, err)
 		meta.AssertNoBuildIndexEvent(t)
+		assert.Empty(t, meta.DrainStatsBuildChForTest())
 		select {
 		case segID := <-meta.GetStatsTaskChSingleton():
 			assert.Equal(t, UniqueID(1), segID)

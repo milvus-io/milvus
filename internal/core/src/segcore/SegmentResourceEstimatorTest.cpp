@@ -24,6 +24,8 @@
 #include "gtest/gtest.h"
 #include "common/ChunkWriter.h"
 #include "index/LoadResource.h"
+#include "mmap/VortexColumn.h"
+#include "mmap/VortexColumnGroup.h"
 #include "tantivy-wrapper.h"
 #include "storage/Util.h"
 #include "segcore/memory_planner.h"
@@ -1593,9 +1595,9 @@ TEST_F(SegmentResourceEstimatorTest, ManifestProjectionSizesAndRows) {
     EXPECT_EQ(baseline.added_usage.memory_bytes, 48000);
     EXPECT_EQ(baseline.shared_overhead.memory_bytes, 48000);
     LoadDiff vortex;
-    vortex.column_groups_to_load = diff.column_groups_to_load;
-    vortex.column_group_formats.resize(8);
-    vortex.column_group_formats[7] = VortexColumnGroupLocalFormat::Vortex;
+    vortex.column_groups_to_load.emplace_back(
+        0, diff.column_groups_to_load.front().field_ids);
+    vortex.column_group_formats = {VortexColumnGroupLocalFormat::Vortex};
     request.set_mmap_scalar_field(true);
     const auto physical =
         EstimateFixtureDiff(request, target, vortex, layout).profile;
@@ -1603,14 +1605,15 @@ TEST_F(SegmentResourceEstimatorTest, ManifestProjectionSizesAndRows) {
     EXPECT_GT(physical.added_usage.memory_bytes, 0);
     EXPECT_EQ(physical.shared_overhead.memory_bytes, 0);
     EXPECT_EQ(physical.private_overhead.memory_bytes, 0);
-    auto groups = std::make_shared<milvus_storage::api::ColumnGroups>(8);
+    auto groups = std::make_shared<milvus_storage::api::ColumnGroups>();
     auto vortex_group = std::make_shared<milvus_storage::api::ColumnGroup>();
     auto& file = vortex_group->files.emplace_back();
+    file.path = "sized.vortex";
     file.start_index = 0;
     file.end_index = 1000;
     file.Set<uint64_t>(milvus_storage::api::kPropertyFileSize, 12345);
     file.Set<uint64_t>(milvus_storage::api::kPropertyFooterSize, 256);
-    groups->at(7) = vortex_group;
+    groups->push_back(vortex_group);
     SegmentLoadInfo cached(proto, layout);
     cached.SetCachedManifestMetadata({groups, {}});
     vortex.field_mmap_defaults = {true, false};
@@ -1620,10 +1623,11 @@ TEST_F(SegmentResourceEstimatorTest, ManifestProjectionSizesAndRows) {
     EXPECT_GE(mapped.added_usage.memory_bytes,
               physical.added_usage.memory_bytes + 256);
     EXPECT_EQ(mapped.shared_overhead.memory_bytes, 0);
-    EXPECT_EQ(mapped.private_overhead.memory_bytes, 0);
+    EXPECT_GT(mapped.private_overhead.memory_bytes, 0);
     file.end_index = 500;
     file.Set<uint64_t>(milvus_storage::api::kPropertyFileSize, 40000);
     auto& unsized = vortex_group->files.emplace_back();
+    unsized.path = "unsized.vortex";
     unsized.start_index = 500;
     unsized.end_index = 1000;
     EXPECT_EQ(EstimateLoadDiffResources(cached, vortex, layout)
@@ -2476,7 +2480,9 @@ TEST_F(SegmentResourceEstimatorTest, ExternalVortexKeepsMetadataWithoutWarmup) {
     diff.column_groups_to_lazyload.push_back({0, {id}, {}, true});
     const auto cold = EstimateLoadDiffResources(target, diff, layout);
     EXPECT_GT(cold.non_evictable.memory_bytes, 8192);
-    EXPECT_EQ(cold.profile.added_usage.memory_bytes,
+    const auto sweep = cold.profile.private_overhead.memory_bytes;
+    EXPECT_GT(sweep, 0);
+    EXPECT_EQ(cold.profile.added_usage.memory_bytes + sweep,
               cold.non_evictable.memory_bytes);
     EXPECT_EQ(cold.profile.shared_overhead.memory_bytes, 0);
     file.Set<uint64_t>(milvus_storage::api::kPropertyFooterSize, 0);
@@ -2501,10 +2507,53 @@ TEST_F(SegmentResourceEstimatorTest, ExternalVortexKeepsMetadataWithoutWarmup) {
               cold.non_evictable.memory_bytes);
     EXPECT_EQ(eager.profile.added_usage.memory_bytes,
               cold.profile.added_usage.memory_bytes + 32768);
+    action.policy.reuse_vortex = RetainedVortexSource{id, 32768, false, 1, 1};
+    action.defer_payload = true;
+    const auto reused = EstimateLoadDiffResources(target, diff, layout);
+    EXPECT_GT(reused.non_evictable.memory_bytes, 0);
+    EXPECT_EQ(reused.profile.private_overhead.memory_bytes, 0);
+    EXPECT_LT(reused.non_evictable.memory_bytes,
+              cold.non_evictable.memory_bytes - 8192);
+    EXPECT_EQ(reused.profile.added_usage.memory_bytes,
+              reused.non_evictable.memory_bytes);
+    ++action.policy.reuse_vortex->file_count;
+    EXPECT_EQ(
+        EstimateLoadDiffResources(target, diff, layout)
+            .non_evictable.memory_bytes,
+        reused.non_evictable.memory_bytes + VortexColumn::FileStateSize());
+    --action.policy.reuse_vortex->file_count;
+    action.defer_payload = false;
+    EXPECT_EQ(EstimateLoadDiffResources(target, diff, layout)
+                  .profile.added_usage.memory_bytes,
+              reused.profile.added_usage.memory_bytes + 32768);
+    action.policy.reuse_vortex.reset();
     file.Set<uint64_t>(milvus_storage::api::kPropertyFileSize, 512);
     EXPECT_EQ(EstimateLoadDiffResources(target, diff, layout)
                   .profile.added_usage.memory_bytes,
               cold.profile.added_usage.memory_bytes + 1000);
+
+    // A second slice shares the backing but adds metadata and sweep scratch.
+    action.policy.fields.enable_mmap = true;
+    file.path = "shared.vortex";
+    file.end_index = 5;
+    file.Set<uint64_t>(milvus_storage::api::kPropertyFileSize, 32768);
+    group->files.push_back(file);
+    auto& tail = group->files.back();
+    tail.start_index = 5;
+    tail.end_index = 10;
+    const auto sliced = EstimateLoadDiffResources(target, diff, layout);
+    EXPECT_EQ(sliced.profile.added_usage.disk_bytes,
+              mapped.profile.added_usage.disk_bytes);
+    EXPECT_EQ(sliced.profile.private_overhead.memory_bytes,
+              mapped.profile.private_overhead.memory_bytes + sweep);
+    EXPECT_EQ(sliced.non_evictable.memory_bytes,
+              mapped.non_evictable.memory_bytes + sweep +
+                  sizeof(VortexColumnGroup::Slice) + sizeof(int64_t));
+    group->files.front().Set<uint64_t>(milvus_storage::api::kPropertyFooterSize,
+                                       0);
+    EXPECT_EQ(EstimateLoadDiffResources(target, diff, layout)
+                  .non_evictable.memory_bytes,
+              sliced.non_evictable.memory_bytes + 32768 - 8192);
 }
 
 TEST_F(SegmentResourceEstimatorTest, ExternalMarginRequiresRawRead) {

@@ -5585,6 +5585,59 @@ TEST(SealedSegmentReopen, SchemaAwareReopenDiscardsOlderSchema) {
     EXPECT_TRUE(sealed->HasFieldData(new_field));
 }
 
+TEST(SealedSegmentReopen, EntrySnapshotPinsReadinessAndOutput) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto value = schema->AddDebugField("value", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    schema->set_schema_version(100);
+    auto dataset = DataGen(schema, 4);
+    auto segment = CreateSealedWithFieldDataLoaded(schema, dataset);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+
+    Plan plan(schema);
+    plan.plan_node_ = std::make_unique<VectorPlanNode>();
+    plan.extra_info_opt_.emplace(schema->get_field_id_bitset_size());
+    plan.extra_info_opt_->add_involved_field(value);
+    auto search = [&](const SegmentReadSnapshotPtr& snapshot) {
+        return sealed->SearchWithSnapshot(snapshot,
+                                          &plan,
+                                          nullptr,
+                                          MAX_TIMESTAMP,
+                                          {},
+                                          0,
+                                          0,
+                                          0,
+                                          /*filter_only=*/true);
+    };
+
+    RetrievePlan projection(schema);
+    projection.field_ids_ = {value};
+    const int64_t offsets[] = {2, 1};
+    auto retrieve = [&](const SegmentReadSnapshotPtr& snapshot) {
+        return sealed->RetrieveWithSnapshot(
+            snapshot, nullptr, &projection, offsets, 2, {});
+    };
+
+    // Replay an admitted request without a lease so publication can proceed.
+    auto pinned = sealed->CaptureReadSnapshot();
+    ASSERT_TRUE(sealed->FieldAccessible(value, pinned));
+    auto expected = retrieve(pinned);
+    ASSERT_EQ(expected->fields_data_size(), 1);
+    sealed->DropFieldData(value);
+
+    auto current = sealed->CaptureReadSnapshot();
+    EXPECT_FALSE(sealed->FieldAccessible(value, current));
+    EXPECT_THROW(search(current), SegcoreError);
+    EXPECT_TRUE(sealed->FieldAccessible(value, pinned));
+    auto result = search(pinned);
+    EXPECT_EQ(result->read_snapshot_, pinned);
+    EXPECT_EQ(result->valid_count_, 4);
+    EXPECT_EQ(retrieve(pinned)->fields_data(0).SerializeAsString(),
+              expected->fields_data(0).SerializeAsString());
+}
+
 TEST(SealedSegmentReopen, PinnedOutputSurvivesFieldRemoval) {
     auto schema = std::make_shared<Schema>();
     auto pk = schema->AddDebugField("pk", DataType::INT64);
@@ -6048,7 +6101,7 @@ TEST(SealedSegmentCowState, MiscRuntimeStateFollowsSnapshotLifetime) {
     EXPECT_EQ(old_state->runtime->mmap_field_ids.count(payload), 0);
     ASSERT_EQ(old_state->runtime->variable_fields_avg_size.count(payload), 1);
     auto old_avg_size =
-        old_state->runtime->variable_fields_avg_size.at(payload).second;
+        old_state->runtime->variable_fields_avg_size.at(payload).avg_bytes;
 
     auto next_runtime = sealed->TestCloneMutableRuntimeResourceState();
     next_runtime->row_count = row_count + 1;
@@ -6060,13 +6113,15 @@ TEST(SealedSegmentCowState, MiscRuntimeStateFollowsSnapshotLifetime) {
     ASSERT_NE(new_state->runtime, nullptr);
     EXPECT_EQ(new_state->runtime->row_count, row_count + 1);
     EXPECT_EQ(new_state->runtime->mmap_field_ids.count(payload), 1);
-    EXPECT_EQ(new_state->runtime->variable_fields_avg_size.at(payload).second,
-              123);
+    EXPECT_EQ(
+        new_state->runtime->variable_fields_avg_size.at(payload).avg_bytes,
+        123);
 
     EXPECT_EQ(old_state->runtime->row_count, row_count);
     EXPECT_EQ(old_state->runtime->mmap_field_ids.count(payload), 0);
-    EXPECT_EQ(old_state->runtime->variable_fields_avg_size.at(payload).second,
-              old_avg_size);
+    EXPECT_EQ(
+        old_state->runtime->variable_fields_avg_size.at(payload).avg_bytes,
+        old_avg_size);
 }
 
 TEST(SealedSegmentCowState,
@@ -6097,7 +6152,7 @@ TEST(SealedSegmentCowState,
     ASSERT_EQ(old_state->runtime->variable_fields_avg_size.count(payload), 1);
     auto old_avg_info =
         old_state->runtime->variable_fields_avg_size.at(payload);
-    ASSERT_GT(old_avg_info.second, 0);
+    ASSERT_GT(old_avg_info.avg_bytes, 0);
 
     sealed->DropFieldData(payload);
 
@@ -8010,7 +8065,6 @@ TEST(SealedSegmentCowState, ReplaceProxyColumnClearsStaleSkipMetrics) {
         staged.get(),
         current,
         final_delta,
-        /*is_proxy_column=*/true,
         [&] {
             auto staged_view =
                 FieldSkipMetricsView::FromProvider(runtime->fields.at(payload));
@@ -8645,13 +8699,7 @@ TEST(SealedSegmentCowState, ExternalSynthesizeRequiresRuntime) {
         staged_load_info, schema, nullptr));
 }
 
-// FreezeRuntimeResourceState copies the runtime state field by field, so every
-// member added to the struct has to be added to that copy by hand. Nothing in
-// the type system catches an omission, and the consequence is silent: every
-// geometry predicate on a segment published through the freeze path would fall
-// back to bulk_subscript + WKB re-parse forever, because the caches are built
-// once at column load and never rebuilt. Pin the copy for the one member whose
-// loss is invisible.
+// Losing the cache on freeze silently falls back to parsing WKB per query.
 TEST(SealedSegmentCowState, FreezePreservesGeometryCaches) {
     auto schema = std::make_shared<Schema>();
     auto pk = schema->AddDebugField("pk", DataType::INT64);

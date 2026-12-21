@@ -1419,7 +1419,7 @@ class TestUtilityAdvanced(TestcaseBase):
         expected:
             1. length of segment is greater than 0
             2. the sum num_rows of each segment is equal to num of entities
-            3. all segment is_sorted true
+            3. sealed segments serve shuffled primary keys from both batches
         """
         nb = 3000
         segment_num = 2
@@ -1439,7 +1439,7 @@ class TestUtilityAdvanced(TestcaseBase):
         )
 
         # Keep PKs unique across batches so search deduplication cannot reduce
-        # topK. Shuffle their insertion order to exercise segment sorting.
+        # topK. Shuffle insertion order to exercise both PK lookup layouts.
         primary_keys = list(range(nb * segment_num))
         if primary_field == "varchar_pk":
             primary_keys = [str(pk) for pk in primary_keys]
@@ -1453,7 +1453,6 @@ class TestUtilityAdvanced(TestcaseBase):
             self.collection_wrap.insert(data)
             self.collection_wrap.flush()
 
-        # flush -> index -> load -> sealed segments is sorted
         self.build_multi_index(index_params=DefaultVectorIndexParams.IVF_SQ8(ct.default_float_vec_field_name))
         self.collection_wrap.load()
 
@@ -1464,8 +1463,13 @@ class TestUtilityAdvanced(TestcaseBase):
         for r in res_sealed:
             log.info(f"segmentID {r.segmentID}: state: {r.state}; num_rows: {r.num_rows}; is_sorted: {r.is_sorted} ")
             cnt += r.num_rows
-            assert r.is_sorted is True
+            assert r.state == SegmentState.Sealed
         assert cnt == nb * segment_num
+
+        # Physical order is independent of lookup correctness. Probe both batches.
+        probes = [primary_keys[i] for i in (0, nb - 1, nb, 2 * nb - 1)]
+        rows, _ = self.collection_wrap.query(f"{primary_field} in {probes}", output_fields=[primary_field])
+        assert sorted(row[primary_field] for row in rows) == sorted(probes)
 
         # verify search
         self.collection_wrap.search(

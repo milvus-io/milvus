@@ -252,27 +252,18 @@ func (i *IndexInspector) getUnIndexTaskSegments(ctx context.Context, filters ...
 	if i.meta == nil || i.meta.Segments == nil {
 		return nil
 	}
-	sortCompactionEnabled := meta.EnableSortCompaction()
-	externalCollections := make(map[UniqueID]bool)
+	type collIndexPolicy struct {
+		pk          meta.PKLookupPolicy
+		requireSort bool
+	}
+	policyByCollection := make(map[UniqueID]collIndexPolicy)
 	segmentFilters := append([]meta.SegmentFilter{}, filters...)
 	segmentFilters = append(segmentFilters, meta.SegmentFilterFunc(func(segment *meta.SegmentInfo) bool {
-		if !meta.IsFlush(segment) {
-			return false
-		}
-		if segment.GetLevel() == datapb.SegmentLevel_L0 {
-			return false
-		}
-		if sortCompactionEnabled && !segment.GetIsSorted() {
-			isExternal, ok := externalCollections[segment.CollectionID]
-			if !ok {
-				isExternal = i.isExternalCollection(segment.CollectionID)
-				externalCollections[segment.CollectionID] = isExternal
-			}
-			return isExternal
-		}
-		return true
+		return meta.IsFlush(segment) && segment.GetLevel() != datapb.SegmentLevel_L0
 	}))
+
 	segmentIDsByCollection := make(map[UniqueID][]UniqueID)
+	var pkCandidatesByCollection map[UniqueID][]UniqueID
 	scanned := 0
 	i.meta.Segments.RangeReused(func(segment *meta.SegmentInfo) bool {
 		scanned++
@@ -282,7 +273,22 @@ func (i *IndexInspector) getUnIndexTaskSegments(ctx context.Context, filters ...
 			}
 			runtime.Gosched()
 		}
-		segmentIDsByCollection[segment.CollectionID] = append(segmentIDsByCollection[segment.CollectionID], segment.GetID())
+		collID := segment.CollectionID
+		pol, ok := policyByCollection[collID]
+		if !ok {
+			pk, requireSort := i.segmentIndexPolicy(collID)
+			pol = collIndexPolicy{pk: pk, requireSort: requireSort}
+			policyByCollection[collID] = pol
+		}
+		if pol.pk.Builds(segment) {
+			if pkCandidatesByCollection == nil {
+				pkCandidatesByCollection = make(map[UniqueID][]UniqueID)
+			}
+			pkCandidatesByCollection[collID] = append(pkCandidatesByCollection[collID], segment.GetID())
+		} else if pol.requireSort && !segment.GetIsSorted() {
+			return true
+		}
+		segmentIDsByCollection[collID] = append(segmentIDsByCollection[collID], segment.GetID())
 		return true
 	}, segmentFilters...)
 	if ctx.Err() != nil {
@@ -299,9 +305,59 @@ func (i *IndexInspector) getUnIndexTaskSegments(ctx context.Context, filters ...
 			}
 			runtime.Gosched()
 		}
-		unindexedIDs = append(unindexedIDs, i.indexMeta.GetUnIndexedSegmentIDsForIndexTask(collectionID, segIDs).Collect()...)
+		missing := i.missingIndexTaskIDs(collectionID, policyByCollection[collectionID].pk, pkCandidatesByCollection[collectionID], segIDs)
+		unindexedIDs = append(unindexedIDs, missing.Collect()...)
 	}
 	return unindexedIDs
+}
+
+// Resolve the write policy once per collection. With no local collection
+// cache the inspector can still process already sorted user-index tasks.
+func (i *IndexInspector) segmentIndexPolicy(collectionID int64) (meta.PKLookupPolicy, bool) {
+	var collection *meta.CollectionInfo
+	if i.meta != nil && i.meta.MetaStore != nil {
+		collection = i.meta.GetCollection(collectionID)
+	}
+	return meta.NewPKLookupPolicy(collection), meta.EnableSortCompaction() && !collection.IsExternal()
+}
+
+// missingIndexTasks also covers collections without user indexes. Retained
+// builds and retired manifest summaries both suppress duplicate scheduling.
+func (i *IndexInspector) missingIndexTasks(collectionID UniqueID, segments []*meta.SegmentInfo) typeutil.UniqueSet {
+	pk, requireSort := i.segmentIndexPolicy(collectionID)
+	ids := make([]UniqueID, 0, len(segments))
+	var pkCandidates []UniqueID
+	for _, segment := range segments {
+		if pk.Builds(segment) {
+			pkCandidates = append(pkCandidates, segment.GetID())
+		} else if requireSort && !segment.GetIsSorted() {
+			continue
+		}
+		ids = append(ids, segment.GetID())
+	}
+	return i.missingIndexTaskIDs(collectionID, pk, pkCandidates, ids)
+}
+
+func (i *IndexInspector) missingIndexTaskIDs(collectionID UniqueID, pk meta.PKLookupPolicy, pkCandidates, userCandidates []UniqueID) typeutil.UniqueSet {
+	missing := i.indexMeta.GetUnIndexedSegmentIDsForIndexTask(collectionID, userCandidates)
+	if len(pkCandidates) == 0 {
+		return missing
+	}
+	if missing == nil {
+		missing = typeutil.NewUniqueSet()
+	}
+	for _, segID := range pkCandidates {
+		if missing.Contain(segID) {
+			continue
+		}
+		i.indexMeta.readSegmentIndexRecords(segID, func(records segmentIndexRecords) {
+			task, summary := records.lookup(-pk.FieldID)
+			if (task == nil || task.IsDeleted) && summary == nil {
+				missing.Insert(segID)
+			}
+		})
+	}
+	return missing
 }
 
 func (i *IndexInspector) processIndexSegments(ctx context.Context, withPending bool) {
@@ -317,7 +373,7 @@ func (i *IndexInspector) processIndexSegments(ctx context.Context, withPending b
 			mlog.Warn(ctx, "segment is not exist, no need to build index", mlog.FieldSegmentID(segID))
 			continue
 		}
-		if !i.canCreateIndexForSegmentNow(segment) {
+		if !meta.IsFlush(segment) || segment.GetLevel() == datapb.SegmentLevel_L0 {
 			continue
 		}
 		segmentsByCollection[segment.CollectionID] = append(segmentsByCollection[segment.CollectionID], segment)
@@ -329,16 +385,12 @@ func (i *IndexInspector) processIndexSegments(ctx context.Context, withPending b
 }
 
 func (i *IndexInspector) processIndexSegmentsForCollection(ctx context.Context, collectionID UniqueID, segments []*meta.SegmentInfo) {
-	segIDs := make([]UniqueID, 0, len(segments))
-	for _, segment := range segments {
-		segIDs = append(segIDs, segment.GetID())
-	}
-	unindexedIDs := i.indexMeta.GetUnIndexedSegmentIDsForIndexTask(collectionID, segIDs)
+	unindexedIDs := i.missingIndexTasks(collectionID, segments)
 	if unindexedIDs.Len() == 0 {
 		return
 	}
 
-	processedIDs := make([]UniqueID, 0, unindexedIDs.Len())
+	processed := make([]*meta.SegmentInfo, 0, unindexedIDs.Len())
 	for _, segment := range segments {
 		segID := segment.GetID()
 		if !unindexedIDs.Contain(segID) {
@@ -351,28 +403,16 @@ func (i *IndexInspector) processIndexSegmentsForCollection(ctx context.Context, 
 			i.requeuePendingIndexSegments(segID)
 			continue
 		}
-		processedIDs = append(processedIDs, segID)
+		processed = append(processed, segment)
 	}
 
-	stillUnindexedIDs := i.indexMeta.GetUnIndexedSegmentIDsForIndexTask(collectionID, processedIDs)
+	stillUnindexedIDs := i.missingIndexTasks(collectionID, processed)
 	i.requeuePendingIndexSegments(stillUnindexedIDs.Collect()...)
 }
 
-func (i *IndexInspector) canCreateIndexForSegmentNow(segment *meta.SegmentInfo) bool {
-	if !meta.IsFlush(segment) {
-		return false
-	}
-	if segment.GetLevel() == datapb.SegmentLevel_L0 {
-		return false
-	}
-	if meta.EnableSortCompaction() && !segment.GetIsSorted() && !i.isExternalCollection(segment.CollectionID) {
-		return false
-	}
-	return true
-}
-
 func (i *IndexInspector) createIndexesForSegment(ctx context.Context, segment *meta.SegmentInfo) error {
-	if meta.EnableSortCompaction() && !segment.GetIsSorted() && !i.isExternalCollection(segment.CollectionID) {
+	pk, requireSort := i.segmentIndexPolicy(segment.CollectionID)
+	if requireSort && !segment.GetIsSorted() && !pk.Builds(segment) {
 		mlog.Debug(ctx, "segment is not sorted by pk, skip create indexes", mlog.FieldSegmentID(segment.GetID()))
 		return nil
 	}
@@ -383,6 +423,9 @@ func (i *IndexInspector) createIndexesForSegment(ctx context.Context, segment *m
 
 	classify := i.indexMeta.indexClassifier(segment.CollectionID)
 	indexes := i.indexMeta.GetIndexesForCollection(segment.CollectionID, "")
+	if pk.Builds(segment) {
+		indexes = append([]*model.Index{pkLookupDefinition(segment.CollectionID, pk.FieldID)}, indexes...)
+	}
 	// Keep cold-schema and retired builds visible while deduplicating; the
 	// physical projection must not hide a current task or completed summary.
 	indexSummaries := i.indexMeta.segmentIndexSummaries(segment.ID)
@@ -506,11 +549,6 @@ func (i *IndexInspector) createIndexForSegment(ctx context.Context, collection *
 		mlog.Int64("field size", fieldSize),
 		mlog.Int64("task slot", taskSlot))
 	return nil
-}
-
-func (i *IndexInspector) isExternalCollection(collectionID int64) bool {
-	coll := i.meta.GetCollection(collectionID)
-	return coll != nil && coll.IsExternal()
 }
 
 // estimateIndexFieldSize returns the amount of data the index build task reads

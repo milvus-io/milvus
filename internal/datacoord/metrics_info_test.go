@@ -23,6 +23,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 	"google.golang.org/grpc"
 
@@ -545,6 +546,34 @@ func TestGetDistJSON(t *testing.T) {
 		actualJSON := svr.getDistJSON(ctx, req)
 		assert.Equal(t, expectedJSON, actualJSON)
 	})
+}
+
+func TestServer_getSegmentsJSON_PKLookup(t *testing.T) {
+	coll := readinessCollection(readinessCollID, readinessVectorSchema())
+	im := newReadinessIndexMeta(readinessCollID, map[int64]*model.Index{}, map[int64][]*model.SegmentIndex{
+		1: {segmentIndex(1, -1, commonpb.IndexState_InProgress), segmentIndex(1, 100, commonpb.IndexState_Finished)},
+		2: {segmentIndex(2, -1, commonpb.IndexState_Finished)},
+	})
+	mt := readinessMeta(coll, im)
+	for id := int64(1); id <= 3; id++ {
+		seg := readyFlushedSegment(id)
+		seg.Level = datapb.SegmentLevel_L1
+		seg.IsSorted = id == 3
+		seg.IsInvisible = id == 2
+		mt.Segments.SetSegment(id, seg)
+	}
+	s := &Server{meta: mt, domainMetas: domainMetas{indexMeta: im}}
+	result, err := s.getSegmentsJSON(context.Background(), &milvuspb.GetMetricsRequest{}, gjson.Parse(`{"in":"dc"}`))
+	require.NoError(t, err)
+	segments := gjson.Parse(result).Array()
+	require.Len(t, segments, 3)
+	for _, seg := range segments {
+		id := seg.Get("segment_id").Int()
+		require.True(t, seg.Get("pk_lookup_ready").Exists())
+		assert.Equal(t, id != 1, seg.Get("pk_lookup_ready").Bool())
+		assert.Equal(t, id == 3, seg.Get("is_sorted").Bool())
+		assert.Equal(t, id == 2, seg.Get("is_invisible").Bool())
+	}
 }
 
 func TestServer_getSegmentsJSON(t *testing.T) {

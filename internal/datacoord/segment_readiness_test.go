@@ -133,13 +133,18 @@ func vectorIndex(fieldID int64, indexID int64) *model.Index {
 }
 
 func segmentIndex(segID, indexID int64, state commonpb.IndexState) *model.SegmentIndex {
-	return &model.SegmentIndex{
+	row := &model.SegmentIndex{
 		CollectionID: readinessCollID,
 		SegmentID:    segID,
 		IndexID:      indexID,
 		IndexState:   state,
 		IsDeleted:    false,
 	}
+	if indexID < 0 {
+		row.IndexType = "STL_SORT"
+		row.IndexFileKeys = []string{"file"}
+	}
+	return row
 }
 
 func TestSegmentReadiness_DataReady(t *testing.T) {
