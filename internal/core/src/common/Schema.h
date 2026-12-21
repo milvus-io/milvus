@@ -469,6 +469,17 @@ class Schema {
     }
 
     bool
+    has_encryption_zone() const {
+        return has_encryption_zone_;
+    }
+
+    bool
+    NeedsManifestKeyRetriever() const {
+        // A milvus-table snapshot can reference another collection's files.
+        return has_encryption_zone_ || is_milvus_table_external_collection();
+    }
+
+    bool
     is_external_collection() const {
         return !external_source_.empty();
     }
@@ -784,6 +795,7 @@ class Schema {
     std::unordered_set<FieldId> function_output_field_ids_;
 
     bool is_milvus_table_external_ = false;
+    bool has_encryption_zone_ = false;
 
     mutable ArrowSchemaPtr loon_arrow_lob_schema_cache_;
 };

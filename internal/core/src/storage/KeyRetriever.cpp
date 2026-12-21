@@ -16,6 +16,7 @@
 #include "glog/logging.h"
 #include "log/Log.h"
 #include "milvus-storage/common/extend_status.h"
+#include "milvus-storage/reader.h"
 #include "parquet/exception.h"
 #include "parquet/properties.h"
 #include "storage/PluginLoader.h"
@@ -29,6 +30,16 @@ parquet::ArrowReaderProperties arrow_reader_properties =
     parquet::default_arrow_reader_properties();
 
 }  // namespace
+
+void
+SetManifestKeyRetriever(milvus_storage::api::Reader& reader, bool needed) {
+    // A non-empty callback disables Parquet footer reuse even for plain files.
+    if (needed && PluginLoader::GetInstance().getCipherPlugin()) {
+        reader.set_keyretriever([](const std::string& key_metadata) {
+            return KeyRetriever().GetKey(key_metadata);
+        });
+    }
+}
 
 std::pair<std::string, std::string>
 GetWriterEncryptionParams(const CPluginContext* context) {
