@@ -20,7 +20,11 @@ func QueryViewLoadError(ctx context.Context, node taskmodel.TaskNode, collection
 	// Recv errors bypass the client's return-time conversion. Retry decisions must
 	// use the original error; only this terminal boundary maps it to public codes.
 	queryErr = queryclient.ToMilvusError(queryErr)
-	if !errors.IsAny(queryErr, merr.ErrQueryViewNotReady, merr.ErrServiceUnavailable) {
+	// A streaming node answers PartitionNotLoaded from the partition set of the
+	// view it leased, so it returns the same error for a partition that nobody
+	// loaded and for one whose load has not reached the view yet. Only the first
+	// is a mistake in the request, and only the Coordinator can tell.
+	if !errors.IsAny(queryErr, merr.ErrQueryViewNotReady, merr.ErrServiceUnavailable, merr.ErrPartitionNotLoaded) {
 		return queryErr
 	}
 	info, err := node.MixCoord().GetQueryViewLoadInfo(ctx, &querypb.GetQueryViewLoadInfoRequest{CollectionID: collectionID})
@@ -32,7 +36,9 @@ func QueryViewLoadError(ctx context.Context, node taskmodel.TaskNode, collection
 	}
 	for _, partitionID := range partitions {
 		if !slices.Contains(info.GetPartitionIDs(), partitionID) {
-			return merr.WrapErrPartitionNotLoaded(partitionID)
+			// A partition whose load is in progress is already in the load
+			// configuration, so this one was never loaded or was released.
+			return merr.WrapErrAsInputError(merr.WrapErrPartitionNotLoaded(partitionID))
 		}
 	}
 	return queryErr

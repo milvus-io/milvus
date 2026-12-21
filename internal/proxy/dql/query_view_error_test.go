@@ -26,7 +26,7 @@ func TestQueryViewLoadError(t *testing.T) {
 		response *querypb.GetQueryViewLoadInfoResponse
 		want     error
 	}{
-		{"released", &querypb.GetQueryViewLoadInfoResponse{Status: merr.Status(merr.WrapErrCollectionNotLoaded(1))}, merr.ErrCollectionNotLoaded},
+		{"released", &querypb.GetQueryViewLoadInfoResponse{Status: merr.Status(merr.WrapErrAsInputError(merr.WrapErrCollectionNotLoaded(1)))}, merr.ErrCollectionNotLoaded},
 		{"partition released", &querypb.GetQueryViewLoadInfoResponse{Status: merr.Success(), PartitionIDs: []int64{10}}, merr.ErrPartitionNotLoaded},
 		{"still loaded", &querypb.GetQueryViewLoadInfoResponse{Status: merr.Success(), PartitionIDs: []int64{20}}, nil},
 		{"coord unavailable", &querypb.GetQueryViewLoadInfoResponse{Status: merr.Status(merr.WrapErrServiceNotReadyMsg("recovering"))}, nil},
@@ -39,8 +39,11 @@ func TestQueryViewLoadError(t *testing.T) {
 				err := QueryViewLoadError(t.Context(), &namespaceRequeryMockNode{}, 1, []int64{20}, original)
 				if tc.want != nil {
 					require.ErrorIs(t, err, tc.want)
+					require.Equal(t, merr.InputError, merr.GetErrorType(err))
+					require.Equal(t, "true", merr.Status(err).GetExtraInfo()[merr.InputErrorFlagKey])
 				} else {
 					require.Same(t, original, err)
+					require.Equal(t, merr.SystemError, merr.GetErrorType(err))
 				}
 			})
 		})
@@ -49,6 +52,34 @@ func TestQueryViewLoadError(t *testing.T) {
 		got := QueryViewLoadError(t.Context(), nil, 1, nil, err)
 		require.True(t, errors.Is(got, err))
 		require.Equal(t, merr.Status(err).GetCode(), merr.Status(got).GetCode())
+	}
+}
+
+// A streaming node returns PartitionNotLoaded from its leased view. The current
+// load configuration decides whether the request or the system is at fault.
+func TestQueryViewLoadErrorConfirmsPartitionNotLoaded(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		response *querypb.GetQueryViewLoadInfoResponse
+		want     error
+		errType  merr.ErrorType
+	}{
+		{"never loaded", &querypb.GetQueryViewLoadInfoResponse{Status: merr.Success(), PartitionIDs: []int64{10}}, merr.ErrPartitionNotLoaded, merr.InputError},
+		{"load has not reached the view", &querypb.GetQueryViewLoadInfoResponse{Status: merr.Success(), PartitionIDs: []int64{10, 20}}, merr.ErrPartitionNotLoaded, merr.SystemError},
+		{"collection released meanwhile", &querypb.GetQueryViewLoadInfoResponse{Status: merr.Status(merr.WrapErrAsInputError(merr.WrapErrCollectionNotLoaded(1)))}, merr.ErrCollectionNotLoaded, merr.InputError},
+		{"coord unavailable", &querypb.GetQueryViewLoadInfoResponse{Status: merr.Status(merr.WrapErrServiceNotReadyMsg("recovering"))}, merr.ErrPartitionNotLoaded, merr.SystemError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockey.PatchConvey(tc.name, t, func() {
+				mockey.Mock((*namespaceRequeryMockNode).MixCoord).Return(&mocks.MockMixCoordClient{}).Build()
+				mockey.Mock((*mocks.MockMixCoordClient).GetQueryViewLoadInfo).Return(tc.response, nil).Build()
+				// as received from the streaming node, over the wire
+				remote := merr.Wrap(merr.Error(merr.Status(merr.WrapErrPartitionNotLoaded(20))), "fail to get query plan on StreamingNode 1")
+				err := QueryViewLoadError(t.Context(), &namespaceRequeryMockNode{}, 1, []int64{20}, remote)
+				require.ErrorIs(t, err, tc.want)
+				require.Equal(t, tc.errType, merr.GetErrorType(err))
+			})
+		})
 	}
 }
 
