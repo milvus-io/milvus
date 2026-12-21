@@ -9149,6 +9149,9 @@ ChunkedSegmentSealedImpl::LoadColumnGroupTasks(
     std::unordered_map<int, std::shared_ptr<ColumnSizeEstimateState>>
         size_estimate_states;
     size_estimate_states.reserve(tasks.size());
+    std::unordered_set<int> seen;
+    std::vector<ColumnGroupLoadTask*> batch;
+    bool has_split_group = false;
     for (auto& task : tasks) {
         const auto index = task.cg_index;
         CheckCancellation(op_ctx, id_, index, "LoadColumnGroupTasks()");
@@ -9177,6 +9180,13 @@ ChunkedSegmentSealedImpl::LoadColumnGroupTasks(
                                                         schema_snapshot,
                                                         task.eager_load,
                                                         task.warmup_policy);
+        if (!task.lazy_materialization) {
+            if (seen.insert(index).second) {
+                batch.push_back(&task);
+            } else {
+                has_split_group = true;
+            }
+        }
     }
 
     auto& pool = ThreadPools::GetThreadPool(milvus::ThreadPoolPriority::MIDDLE);
@@ -9185,26 +9195,25 @@ ChunkedSegmentSealedImpl::LoadColumnGroupTasks(
     auto futures_guard =
         folly::makeGuard([&] { storage::DrainFutures(futures); });
 
-    // Open one regular projection per physical group in parallel. Only these
-    // tasks occupy MIDDLE workers while the shared file metadata is cold.
-    std::unordered_set<int> seen;
-    for (auto& task : tasks) {
-        const auto index = task.cg_index;
-        if (task.lazy_materialization || !seen.insert(index).second) {
-            continue;
+    // Independent loads can open and warm up in the same worker. For split
+    // groups, open one reader per group before dispatching siblings.
+    if (has_split_group) {
+        for (auto* task : batch) {
+            const auto index = task->cg_index;
+            CheckCancellation(op_ctx, id_, index, "LoadColumnGroupTasks()");
+            auto columns = GetStorageColumnNames(
+                schema_snapshot, task->field_ids, &segment_load_info);
+            futures.emplace_back(
+                pool.Submit([&, task, index, columns = std::move(columns)] {
+                    CheckCancellation(
+                        op_ctx, id_, index, "LoadColumnGroupTasks()");
+                    task->preopened_reader =
+                        OpenChunkReader(*reader, index, columns, id_);
+                }));
         }
-        CheckCancellation(op_ctx, id_, index, "LoadColumnGroupTasks()");
-        auto columns = GetStorageColumnNames(
-            schema_snapshot, task.field_ids, &segment_load_info);
-        futures.emplace_back(
-            pool.Submit([&, index, columns = std::move(columns)] {
-                CheckCancellation(op_ctx, id_, index, "LoadColumnGroupTasks()");
-                task.preopened_reader =
-                    OpenChunkReader(*reader, index, columns, id_);
-            }));
+        storage::WaitAllFutures(futures);
+        futures.clear();
     }
-    storage::WaitAllFutures(futures);
-    futures.clear();
     CheckCancellation(op_ctx, id_, "LoadColumnGroupTasks()");
 
     // Reuse the first reader and compute the shared estimate on first use.

@@ -5146,7 +5146,7 @@ TEST(SealedSegmentCowState,
     EXPECT_EQ(estimate_calls->load(std::memory_order_relaxed), 1);
 }
 
-TEST(SealedSegmentCowState, MixedManifestTasksOnlyPreopenRegularReaders) {
+TEST(SealedSegmentCowState, MixedManifestTasksSkipPreopenForOneRegularReader) {
     LazyColumnGroupConfigGuard lazy_group_guard(true);
     auto schema = std::make_shared<Schema>();
     auto value = schema->AddDebugField("value", DataType::INT64);
@@ -5173,17 +5173,15 @@ TEST(SealedSegmentCowState, MixedManifestTasksOnlyPreopenRegularReaders) {
     auto estimates = std::make_shared<std::atomic<int>>(0);
     auto reader = std::make_shared<WarmupTestReader>(groups, opens, estimates);
 
-    // A leading lazy projection must not consume the group's preopen.
+    // A lazy sibling does not compete for the regular reader's footer.
     // RowID always uses a regular reader, even with warmup disabled.
     std::vector<std::shared_ptr<ChunkedColumnInterface>> columns;
     {
         int submitted = 0;
         milvus::ThreadPool::SubmitHook hook =
             [&](milvus::ThreadPool::SubmitPhase phase) {
-                if (phase == milvus::ThreadPool::SubmitPhase::kBeforeEnqueue &&
-                    submitted++ == 1) {
-                    EXPECT_EQ(opens->load(), 1);
-                    EXPECT_EQ(estimates->load(), 0);
+                if (phase == milvus::ThreadPool::SubmitPhase::kBeforeEnqueue) {
+                    ++submitted;
                 }
             };
         milvus::ThreadPool::SetSubmitHookForTest(&hook);
@@ -5196,7 +5194,7 @@ TEST(SealedSegmentCowState, MixedManifestTasksOnlyPreopenRegularReaders) {
             schema,
             std::move(reader),
             /*eager_load=*/false);
-        EXPECT_EQ(submitted, 3);
+        EXPECT_EQ(submitted, 2);
     }
     ASSERT_EQ(columns.size(), 2);
     auto lazy = std::dynamic_pointer_cast<ProxyChunkColumn>(columns[0]);
