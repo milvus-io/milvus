@@ -238,8 +238,7 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		}
 	}
 
-	field := typeutil.GetField(schema, req.GetFieldID())
-	if field != nil && field.GetDataType() == schemapb.DataType_Array && typeutil.IsNativeListArrayField(field) {
+	if field.GetDataType() == schemapb.DataType_Array && typeutil.IsNativeListArrayField(field) {
 		resolved := s.indexEngineVersionManager.ResolveScalarIndexVersion()
 		if err := index.CheckArrayIndexSupport(field, resolved); err != nil {
 			mlog.Warn(ctx, "unsupported ARRAY index",
