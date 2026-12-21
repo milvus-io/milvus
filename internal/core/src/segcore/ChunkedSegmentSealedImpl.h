@@ -2095,9 +2095,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     HasIndexFromState(const PublishedSegmentState& state,
                       FieldId field_id) const;
 
-    bool
-    HasFieldDataFromState(const PublishedSegmentState& state,
-                          FieldId field_id) const;
+    static bool
+    HasFieldDataFromState(const PublishedSegmentState& state, FieldId field_id);
 
     void
     RecordDefaultFieldsFilledLocked(const std::vector<FieldId>& field_ids);

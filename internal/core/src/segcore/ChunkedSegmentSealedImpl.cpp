@@ -1956,6 +1956,26 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
                    "non-null field layout and runtime");
     }
 
+    const FieldMeta&
+    GetFieldMeta(FieldId field_id) const override {
+        return (*state_->fields)[field_id];
+    }
+
+    bool
+    HasFieldData(FieldId field_id) const override {
+        return HasFieldDataFromState(*state_, field_id);
+    }
+
+    FieldIndexCapability
+    ResolveIndexCapability(OpContext* op_ctx, FieldId field_id) const override {
+        return state_->runtime->indexes.ResolveCapability(op_ctx, field_id);
+    }
+
+    index::IIndexReaderBasePtr
+    CreateIndexReader(OpContext* op_ctx, const IndexKey& key) const override {
+        return state_->runtime->indexes.CreateIndexReader(op_ctx, key);
+    }
+
     int64_t
     get_row_count() const override {
         return state_->runtime ? state_->runtime->row_count : 0;
@@ -8308,7 +8328,7 @@ ChunkedSegmentSealedImpl::HasJsonIndex(FieldId field_id) const {
 
 bool
 ChunkedSegmentSealedImpl::HasFieldDataFromState(
-    const PublishedSegmentState& snapshot, FieldId field_id) const {
+    const PublishedSegmentState& snapshot, FieldId field_id) {
     if (SystemProperty::Instance().IsSystem(field_id)) {
         return snapshot.system_field_ready;
     }
