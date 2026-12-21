@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 )
@@ -278,6 +279,31 @@ func TestIndexPendingLimitDynamic(t *testing.T) {
 	i.notifyIndexSegments(6)
 	i.processIndexSegments(ctx, false)
 	require.EqualValues(t, 6, allocated.Load())
+}
+
+func TestIndexPendingLimitPKLookupAndUserIndex(t *testing.T) {
+	i, allocated := newPendingInspector(t, "1")
+	i.meta.AddCollection(&meta.CollectionInfo{ID: 1, Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_VarChar},
+		{FieldID: 101, Name: "f101", DataType: schemapb.DataType_Int64},
+	}}})
+	i.indexMeta.SetCollectionSchemaGetter(func(id int64) *schemapb.CollectionSchema { return i.meta.GetCollection(id).Schema })
+	i.meta.Segments.SetSegment(9, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID: 9, CollectionID: 1, NumOfRows: 1, State: commonpb.SegmentState_Flushed,
+		Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3, ManifestPath: "files/manifest/1/1",
+	}})
+
+	i.notifyIndexSegments(9)
+	i.processIndexSegments(i.ctx, false)
+	require.EqualValues(t, 1, allocated.Load())
+	require.NotNil(t, i.indexMeta.GetSegmentIndexTasks(1, 9)[-100])
+	require.Contains(t, i.getUnIndexTaskSegments(i.ctx), int64(9))
+
+	i.scheduler.RemoveTask(1)
+	i.processIndexSegments(i.ctx, false)
+	require.EqualValues(t, 2, allocated.Load())
+	require.NotNil(t, i.indexMeta.GetSegmentIndexTasks(1, 9)[10])
+	require.NotContains(t, i.getUnIndexTaskSegments(i.ctx), int64(9))
 }
 
 func TestIndexPendingLimitMultiIndexAndFairness(t *testing.T) {

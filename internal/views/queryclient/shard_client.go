@@ -663,7 +663,7 @@ func (s *shardViewQueryClient) QueryStream(
 		})
 		var reducedStream queryreducestream.ReduceStream
 		if err == nil {
-			reducedStream, err = queryreducestream.NewShardReduceStream(req.Req, req.Schema, children, chunkBytes)
+			reducedStream, err = queryreducestream.NewShardReduceStream(ctx, req.Req, req.Schema, children, chunkBytes)
 		}
 		if err != nil {
 			cancelWorkers()
@@ -979,7 +979,7 @@ func retainShardPlan(response *viewpb.PlannedQuery, shardID qviews.ShardID, work
 		Selections:       plan.GetWorkNodes(),
 		ExecutionSummary: response.GetExecutionSummary(),
 	}
-	if request := plan.GetLegacyRetrieveRequest(); request != nil && agg.HasPercentile(request.GetAggregates()) {
+	if request := plan.GetLegacyRetrieveRequest(); request != nil && agg.RequiresSelection(request.GetAggregates()) {
 		retained.plannedRetrieve = request
 	}
 	return retained

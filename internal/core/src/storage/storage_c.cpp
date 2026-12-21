@@ -17,6 +17,7 @@
 #include "common/CGoCatch.h"
 #include "storage/storage_c.h"
 
+#include <algorithm>
 #include <exception>
 #include <memory>
 #include <string>
@@ -159,12 +160,11 @@ InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config) {
             rate_config.max_burst_bps);
         milvus::storage::LocalFileIOPool::GetInstance().Configure(
             c_disk_write_config.nr_threads);
-        milvus::storage::FileWriter::SetMode(mode);
-        if (mode == milvus::storage::FileWriter::WriteMode::DIRECT) {
-            // SetBufferSize normalizes the configured size and alignment.
-            milvus::storage::FileWriter::SetBufferSize(
-                c_disk_write_config.buffer_size_kb * 1024);
-        }
+        using milvus::storage::FileWriter;
+        const auto buffer_kib =
+            std::min<uint64_t>(c_disk_write_config.buffer_size_kb,
+                               FileWriter::MAX_BUFFER_SIZE / 1024);
+        FileWriter::Configure(mode, buffer_kib * 1024);
         // configure rate limiter
         milvus::storage::io::WriteRateLimiter::GetInstance().Configure(
             c_disk_write_config.rate_limiter_config.refill_period_us,

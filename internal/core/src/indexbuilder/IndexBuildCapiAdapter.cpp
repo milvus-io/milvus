@@ -176,6 +176,12 @@ AdaptParams(const proto::indexcgo::BuildIndexInfo& info) {
     params[DIM_KEY] = CanonicalBuildDimension(info);
     params[DATA_TYPE_KEY] = info.field_schema().data_type();
     params[ELEMENT_TYPE_KEY] = info.field_schema().element_type();
+    if (info.field_schema().data_type() == proto::schema::DataType::Array ||
+        info.field_schema().data_type() ==
+            proto::schema::DataType::ArrayOfVector) {
+        params[index::ELEMENT_NULLABLE] =
+            info.field_schema().element_nullable();
+    }
     if (!info.stats_base_path().empty()) {
         params[STATS_BASE_PATH_KEY] = info.stats_base_path();
     }

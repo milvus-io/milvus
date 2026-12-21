@@ -43,6 +43,11 @@ type MixCompactionTask struct {
 
 	slotUsage atomic.Int64
 	resource  taskresource.Cache
+
+	// Resource admission is cached. Pin the merge settings for dispatch
+	// even if the PK policy or reader limit changes while queued.
+	useMergeSort        bool
+	maxSegmentMergeSort int
 }
 
 func (t *MixCompactionTask) GetTaskID() int64 {
@@ -62,7 +67,7 @@ func (t *MixCompactionTask) GetTaskResource() taskcommon.Resource {
 	return t.resource.Get(func() (taskcommon.Resource, bool) {
 		taskProto := t.GetTaskProto()
 		if taskProto.GetType() != datapb.CompactionType_SortCompaction {
-			return mergeResource(t.Meta, taskProto)
+			return mergeResource(t.Meta, taskProto, t.compactionParams())
 		}
 		inputs := taskProto.GetInputSegments()
 		segment := t.Meta.GetHealthySegment(context.TODO(), inputs[0])
@@ -255,12 +260,21 @@ func NewMixCompactionTask(t *datapb.CompactionTask,
 	compactionTaskMeta *CompactionTaskMeta,
 	ievm index.IndexEngineVersionManager,
 ) *MixCompactionTask {
+	cfg := &paramtable.Get().DataNodeCfg
+	useMergeSort := cfg.UseMergeSort.GetAsBool()
+	if t.GetType() == datapb.CompactionType_MixCompaction && meta.PKLookupPolicyForSchema(t.GetSchema()).FieldID != 0 {
+		// Convert sorted inputs on their next ordinary mix, without an
+		// upgrade rewrite or changing their physical ordering flags.
+		useMergeSort = false
+	}
 	task := &MixCompactionTask{
-		Allocator:          allocator,
-		Meta:               mt,
-		compactionTaskMeta: compactionTaskMeta,
-		ievm:               ievm,
-		times:              taskcommon.NewTimes(),
+		useMergeSort:        useMergeSort,
+		maxSegmentMergeSort: cfg.MaxSegmentMergeSort.GetAsInt(),
+		Allocator:           allocator,
+		Meta:                mt,
+		compactionTaskMeta:  compactionTaskMeta,
+		ievm:                ievm,
+		times:               taskcommon.NewTimes(),
 	}
 	task.taskProto.Store(t)
 	return task
@@ -459,6 +473,13 @@ func (t *MixCompactionTask) SetTask(task *datapb.CompactionTask) {
 	t.taskProto.Store(task)
 }
 
+func (t *MixCompactionTask) compactionParams() compaction.Params {
+	params := compaction.GenParams()
+	params.UseMergeSort = t.useMergeSort
+	params.MaxSegmentMergeSort = t.maxSegmentMergeSort
+	return params
+}
+
 func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, error) {
 	taskProto := t.taskProto.Load().(*datapb.CompactionTask)
 	taskSchema := taskProto.GetSchema()
@@ -466,7 +487,7 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 		return nil, merr.WrapErrIllegalCompactionPlan("compaction task schema is nil")
 	}
 	taskSchemaVersion := taskSchema.GetVersion()
-	compactionParams, err := compaction.GenerateJSONParams(taskSchema)
+	compactionParams, err := t.compactionParams().MarshalForSchema(taskSchema)
 	if err != nil {
 		return nil, err
 	}
@@ -567,7 +588,7 @@ func (t *MixCompactionTask) GetSlotUsage() int64 {
 
 // Merge sort retains all delete maps and V1 reader windows. Merge split
 // handles one input at a time.
-func mergeResource(compactionMeta meta.CompactionMeta, taskProto *datapb.CompactionTask) (taskcommon.Resource, bool) {
+func mergeResource(compactionMeta meta.CompactionMeta, taskProto *datapb.CompactionTask, params compaction.Params) (taskcommon.Resource, bool) {
 	schema := taskProto.GetSchema()
 	pk, err := typeutil.GetPrimaryFieldSchema(schema)
 	if err != nil {
@@ -592,7 +613,7 @@ func mergeResource(compactionMeta meta.CompactionMeta, taskProto *datapb.Compact
 		largest = max(largest, resident)
 	}
 	size := taskresource.CompactionInputSize(segments, schema)
-	mergeSort := compaction.CanMergeSort(plan, compaction.GenParams())
+	mergeSort := compaction.CanMergeSort(plan, params)
 	resident := largest
 	if mergeSort {
 		resident = total

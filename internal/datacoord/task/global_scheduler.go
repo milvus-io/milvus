@@ -67,7 +67,16 @@ type GlobalScheduler interface {
 	Stop()
 }
 
-var _ GlobalScheduler = (*globalTaskScheduler)(nil)
+// IndexRecoveryGate lets the index inspector pause capped dispatch until it
+// has restored all running builds. BeginIndexRecovery returns the release function.
+type IndexRecoveryGate interface {
+	BeginIndexRecovery() func()
+}
+
+var (
+	_ GlobalScheduler   = (*globalTaskScheduler)(nil)
+	_ IndexRecoveryGate = (*globalTaskScheduler)(nil)
+)
 
 type globalTaskScheduler struct {
 	ctx    context.Context
@@ -76,6 +85,7 @@ type globalTaskScheduler struct {
 
 	mu           *lock.KeyLock[int64]
 	pendingTasks PriorityQueue
+	indexSlots   indexSlots
 	// Count registered index builds outside runningTasks. Heap membership is
 	// transient: a scheduling round can pop the entire backoff backlog.
 	pendingIndexes atomic.Int64
@@ -97,6 +107,62 @@ type globalTaskScheduler struct {
 	// per running task. Entries are cleared whenever the task leaves runningTasks.
 	nextChecks        *typeutil.ConcurrentMap[int64, time.Time]
 	queryPollInterval time.Duration
+}
+
+// indexSlots counts reservations and accepted builds together. IDs are owned
+// by the current registration under the per-task lock. Never take that lock
+// or call a worker while holding mu.
+type indexSlots struct {
+	mu         sync.Mutex
+	active     map[int64]struct{}
+	recovering bool
+}
+
+// BeginIndexRecovery fences only new capped index dispatches while the
+// inspector restores running builds in arbitrary order.
+func (s *globalTaskScheduler) BeginIndexRecovery() func() {
+	s.indexSlots.mu.Lock()
+	s.indexSlots.recovering = true
+	s.indexSlots.mu.Unlock()
+	return func() {
+		s.indexSlots.mu.Lock()
+		s.indexSlots.recovering = false
+		s.indexSlots.mu.Unlock()
+	}
+}
+
+func (slots *indexSlots) fullLocked(limit int) bool {
+	return limit > 0 && (slots.recovering || len(slots.active) >= limit)
+}
+
+func (slots *indexSlots) blocked() bool {
+	limit := paramtable.Get().DataCoordCfg.MaxInProgressIndexTasks.GetAsInt()
+	slots.mu.Lock()
+	defer slots.mu.Unlock()
+	return slots.fullLocked(limit)
+}
+
+// reserve admits recovered builds unconditionally. Even with no limit, track
+// every build so enabling the limit takes effect without a running-task scan.
+func (slots *indexSlots) reserve(id int64, recovered bool) (reserved, full bool) {
+	slots.mu.Lock()
+	defer slots.mu.Unlock()
+	limit := paramtable.Get().DataCoordCfg.MaxInProgressIndexTasks.GetAsInt()
+	if !recovered && slots.fullLocked(limit) {
+		return false, true
+	}
+	slots.active[id] = struct{}{}
+	return true, slots.fullLocked(limit)
+}
+
+func (slots *indexSlots) release(task Task) {
+	if task.GetTaskType() != taskcommon.Index {
+		return
+	}
+	id := task.GetTaskID()
+	slots.mu.Lock()
+	delete(slots.active, id)
+	slots.mu.Unlock()
 }
 
 // taskBackoff records how often a task failed on a worker and when it may be
@@ -164,13 +230,17 @@ func (s *globalTaskScheduler) Enqueue(task Task) {
 		return
 	}
 	task = &scheduledTask{Task: task}
-	switch task.GetTaskState() {
+	state := task.GetTaskState()
+	switch state {
 	case taskcommon.Init:
 		task.SetTaskTime(taskcommon.TimeQueue, time.Now())
 		s.adjustPendingIndexes(task, 1)
 		s.tasks.Insert(task.GetTaskID(), task)
 		s.pendingTasks.Push(task)
 	case taskcommon.InProgress, taskcommon.Retry:
+		if state == taskcommon.InProgress && task.GetTaskType() == taskcommon.Index {
+			s.indexSlots.reserve(task.GetTaskID(), true)
+		}
 		task.SetTaskTime(taskcommon.TimeStart, time.Now())
 		s.tasks.Insert(task.GetTaskID(), task)
 		s.runningTasks.Insert(task.GetTaskID(), task)
@@ -188,9 +258,7 @@ func (s *globalTaskScheduler) GetPendingTaskCount(taskType taskcommon.Type) int 
 	if taskType == taskcommon.Index {
 		return int(s.pendingIndexes.Load())
 	}
-	return s.pendingTasks.TaskCountBy(func(task Task) bool {
-		return task.GetTaskType() == taskType
-	})
+	return s.pendingTasks.TaskCountByType(taskType)
 }
 
 func (s *globalTaskScheduler) registered(task Task) bool {
@@ -201,8 +269,11 @@ func (s *globalTaskScheduler) registered(task Task) bool {
 // External removal holds the per-task write lock. Scheduler callbacks may remove
 // their own registration while holding the read lock.
 func (s *globalTaskScheduler) removeTask(taskID int64) {
-	if task, ok := s.tasks.GetAndRemove(taskID); ok && !s.runningTasks.Contain(taskID) {
-		s.adjustPendingIndexes(task, -1)
+	if task, ok := s.tasks.GetAndRemove(taskID); ok {
+		s.indexSlots.release(task)
+		if !s.runningTasks.Contain(taskID) {
+			s.adjustPendingIndexes(task, -1)
+		}
 	}
 	s.localTasks.Remove(taskID)
 	s.pendingTasks.Remove(taskID)
@@ -354,21 +425,35 @@ func pickNodeFromHeap(slotHeap typeutil.Heap[*nodeSlotEntry], taskSlot int64) in
 }
 
 func (s *globalTaskScheduler) schedule() {
-	pendingNum := s.pendingTasks.TaskCount()
+	pendingNum, indexes := s.pendingTasks.Counts()
 	if pendingNum == 0 {
 		return
 	}
+	indexBlocked := indexes > 0 && s.indexSlots.blocked()
+	if indexBlocked {
+		pendingNum -= indexes
+		if pendingNum == 0 {
+			s.completeLocalTasksBehind(0, true)
+			return
+		}
+	}
 	nodeSlots := s.cluster.QuerySlot()
-	mlog.Info(s.ctx, "scheduling pending tasks...", mlog.Int("num", pendingNum), mlog.Any("nodeSlots", nodeSlots))
+	mlog.RatedInfo(s.ctx, rate.Every(blockedRoundLogInterval), "scheduling pending tasks...", mlog.Int("num", pendingNum), mlog.Any("nodeSlots", nodeSlots))
 
 	// Build the picker once per round and reuse it across all picks, so each
 	// task is placed on the currently least-loaded node.
 	picker := newNodePicker(nodeSlots)
 	futures := make([]*conc.Future[struct{}], 0)
 	var delayed []Task
+	var blockedHead int64
 	// Bound the scan to the initial queue size; failure-backoff tasks give way.
-	for examined := 0; examined < pendingNum; examined++ {
-		task := s.pendingTasks.Pop()
+	for remaining := pendingNum; remaining > 0; remaining-- {
+		var task Task
+		if indexBlocked {
+			task = s.pendingTasks.PopNonIndex()
+		} else {
+			task = s.pendingTasks.Pop()
+		}
 		if task == nil {
 			break
 		}
@@ -399,6 +484,23 @@ func (s *globalTaskScheduler) schedule() {
 			s.completeOnCoordinator(task, local)
 			continue
 		}
+		// Reserve before pricing or charging the picker. A queued Create already
+		// occupies a slot, even if its worker RPC has not started yet.
+		isIndex := task.GetTaskType() == taskcommon.Index
+		if isIndex {
+			reserved, full := s.indexSlots.reserve(taskID, false)
+			if full {
+				// Skip the remaining index heap, including any tasks in backoff.
+				indexBlocked = true
+				total, queuedIndexes := s.pendingTasks.Counts()
+				remaining = min(remaining, 1+total-queuedIndexes)
+			}
+			if !reserved {
+				s.pendingTasks.Push(task)
+				s.mu.RUnlock(taskID)
+				continue
+			}
+		}
 		taskSlot := task.GetTaskSlot()
 		// Price once per round and reuse: the placement decision and the log
 		// below must agree, and a family that walks meta on a cache miss would
@@ -425,9 +527,11 @@ func (s *globalTaskScheduler) schedule() {
 					mlog.Float64("nodeMemoryShare", memoryShare),
 					mlog.Int("pendingBehind", s.pendingTasks.TaskCount()),
 					mlog.Any("resourceNodes", picker.remaining()))...)
+			s.indexSlots.release(task)
 			s.pendingTasks.Push(task)
 			s.mu.RUnlock(taskID)
-			s.completeLocalTasksBehind(taskID)
+			blockedHead = taskID
+			indexBlocked = s.indexSlots.blocked()
 			break
 		}
 		s.mu.RUnlock(task.GetTaskID())
@@ -439,10 +543,13 @@ func (s *globalTaskScheduler) schedule() {
 			}
 			mlog.Info(s.ctx, "processing task...",
 				WrapTaskLog(task, mlog.Stringer("resource", chargedResource))...)
+			// A recovered Retry may still be running on the previous worker.
+			// Only a reset to Init authorizes a new assignment.
 			if task.GetTaskState() == taskcommon.Init {
 				task.CreateTaskOnWorker(nodeID, s.cluster, chargedResource)
 				switch task.GetTaskState() {
 				case taskcommon.Init, taskcommon.Retry:
+					s.indexSlots.release(task)
 					s.recordTaskFailure(task)
 					s.pendingTasks.Push(task)
 				case taskcommon.InProgress:
@@ -471,7 +578,21 @@ func (s *globalTaskScheduler) schedule() {
 			}
 			return struct{}{}, nil
 		})
+		if isIndex && future.Done() && !future.OK() {
+			// A closed pool rejects submission without invoking the callback.
+			s.mu.Lock(taskID)
+			if s.registered(task) {
+				s.indexSlots.release(task)
+				s.pendingTasks.Push(task)
+			}
+			s.mu.Unlock(taskID)
+			break
+		}
 		futures = append(futures, future)
+	}
+	// Only queued builds can be completed here. Pending admissions also include in-flight creates.
+	if blockedHead != 0 || (indexBlocked && s.pendingTasks.TaskCountByType(taskcommon.Index) > 0) {
+		s.completeLocalTasksBehind(blockedHead, indexBlocked)
 	}
 	for _, task := range delayed {
 		s.mu.RLock(task.GetTaskID())
@@ -490,15 +611,39 @@ func (s *globalTaskScheduler) schedule() {
 
 // Leave waiting worker tasks in the priority queue so cancellation, metrics and
 // the next scheduling round still see them while local completions run.
-func (s *globalTaskScheduler) completeLocalTasksBehind(headID int64) {
-	for _, id := range s.pendingTasks.TaskIDs() {
-		if id <= headID {
+func (s *globalTaskScheduler) completeLocalTasksBehind(headID int64, indexBlocked bool) {
+	if indexBlocked {
+		_, pendingIndexes := s.pendingTasks.Counts()
+		mlog.RatedInfo(s.ctx, rate.Every(blockedRoundLogInterval), "index dispatch paused by admission control",
+			mlog.Int("pendingIndexTasks", pendingIndexes),
+			mlog.Int("maxInProgressIndexTasks", paramtable.Get().DataCoordCfg.MaxInProgressIndexTasks.GetAsInt()))
+	}
+	for _, id := range s.pendingTasks.LocalCandidates(indexBlocked, headID != 0) {
+		if !indexBlocked && id <= headID {
 			continue
 		}
-		s.mu.Lock(id)
+		// A capped build may be in the middle of an Abort RPC. This
+		// opportunistic pass must not wait for it before the next round.
+		if indexBlocked {
+			if !s.mu.TryLock(id) {
+				continue
+			}
+		} else {
+			s.mu.Lock(id)
+		}
 		task := s.pendingTasks.Get(id)
+		if task == nil {
+			s.mu.Unlock(id)
+			continue
+		}
+		state := task.GetTaskState()
+		if indexBlocked && task.GetTaskType() == taskcommon.Index && (state == taskcommon.None || state == taskcommon.Finished || state == taskcommon.Failed) {
+			s.removeTask(id)
+			s.mu.Unlock(id)
+			continue
+		}
 		local, ok := unwrapScheduledTask(task).(CoordinatorTask)
-		if !ok || task.GetTaskState() != taskcommon.Init || s.taskInBackoff(task) || !local.CanCompleteOnCoordinator() {
+		if !ok || state != taskcommon.Init || s.taskInBackoff(task) || !local.CanCompleteOnCoordinator() {
 			s.mu.Unlock(id)
 			continue
 		}
@@ -570,6 +715,7 @@ func (s *globalTaskScheduler) check() {
 			case taskcommon.Init, taskcommon.Retry:
 				s.recordTaskFailure(task)
 				s.adjustPendingIndexes(task, 1)
+				s.indexSlots.release(task)
 				s.runningTasks.Remove(task.GetTaskID())
 				s.nextChecks.Remove(task.GetTaskID())
 				s.pendingTasks.Push(task)
@@ -590,9 +736,15 @@ func (s *globalTaskScheduler) check() {
 }
 
 func (s *globalTaskScheduler) updateTaskTimeMetrics() {
+	type queueStats struct {
+		maxWait   time.Duration
+		oldestID  int64
+		slowCount int
+	}
+	slowThreshold := paramtable.Get().DataCoordCfg.TaskSlowThreshold.GetAsDuration(time.Second)
 	var (
 		taskNumByTypeAndState = make(map[string]map[string]int64) // taskType => [taskState => taskNum]
-		maxTaskQueueingTime   = make(map[string]int64)
+		queues                = make(map[taskcommon.Type]*queueStats)
 		maxTaskRunningTime    = make(map[string]int64)
 	)
 
@@ -612,14 +764,17 @@ func (s *globalTaskScheduler) updateTaskTimeMetrics() {
 		taskType := task.GetTaskType()
 
 		queueingTime := time.Since(task.GetTaskTime(taskcommon.TimeQueue))
-		if queueingTime > paramtable.Get().DataCoordCfg.TaskSlowThreshold.GetAsDuration(time.Second) {
-			mlog.Warn(s.ctx, "task queueing time is too long", mlog.FieldTaskID(taskID),
-				mlog.Int64("queueing time(ms)", queueingTime.Milliseconds()))
+		stats := queues[taskType]
+		if stats == nil {
+			stats = &queueStats{}
+			queues[taskType] = stats
 		}
-
-		maxQueueingTime, ok := maxTaskQueueingTime[taskType]
-		if !ok || maxQueueingTime < queueingTime.Milliseconds() {
-			maxTaskQueueingTime[taskType] = queueingTime.Milliseconds()
+		if queueingTime > stats.maxWait {
+			stats.maxWait = queueingTime
+			stats.oldestID = taskID
+		}
+		if queueingTime > slowThreshold {
+			stats.slowCount++
 		}
 
 		taskNumByTypeAndState[taskType][task.GetTaskState().String()]++
@@ -633,7 +788,7 @@ func (s *globalTaskScheduler) updateTaskTimeMetrics() {
 		taskType := task.GetTaskType()
 
 		runningTime := time.Since(task.GetTaskTime(taskcommon.TimeStart))
-		if runningTime > paramtable.Get().DataCoordCfg.TaskSlowThreshold.GetAsDuration(time.Second) {
+		if runningTime > slowThreshold {
 			mlog.Warn(s.ctx, "task running time is too long", mlog.FieldTaskID(task.GetTaskID()),
 				mlog.Int64("running time(ms)", runningTime.Milliseconds()))
 		}
@@ -657,9 +812,18 @@ func (s *globalTaskScheduler) updateTaskTimeMetrics() {
 		collectRunningMetricsFunc(task)
 	}
 
-	for taskType, queueingTime := range maxTaskQueueingTime {
+	for taskType, stats := range queues {
 		metrics.DataCoordTaskExecuteLatency.
-			WithLabelValues(taskType, metrics.Pending).Observe(float64(queueingTime))
+			WithLabelValues(taskType, metrics.Pending).Observe(float64(stats.maxWait.Milliseconds()))
+
+		// A slot can be free briefly between check and schedule. Bound the
+		// warning to one per type per metrics tick even in that window.
+		if stats.slowCount == 0 || (taskType == taskcommon.Index && s.indexSlots.blocked()) {
+			continue
+		}
+		mlog.Warn(s.ctx, "task queueing time is too long", mlog.String("taskType", taskType),
+			mlog.Int("slowTaskCount", stats.slowCount), mlog.FieldTaskID(stats.oldestID),
+			mlog.Int64("queueing time(ms)", stats.maxWait.Milliseconds()))
 	}
 
 	for taskType, runningTime := range maxTaskRunningTime {
@@ -685,6 +849,7 @@ func NewGlobalTaskScheduler(ctx context.Context, cluster session.Cluster) Global
 		wg:                sync.WaitGroup{},
 		mu:                lock.NewKeyLock[int64](),
 		pendingTasks:      NewPriorityQueuePolicy(),
+		indexSlots:        indexSlots{active: make(map[int64]struct{})},
 		tasks:             typeutil.NewConcurrentMap[int64, Task](),
 		runningTasks:      typeutil.NewConcurrentMap[int64, Task](),
 		localTasks:        typeutil.NewConcurrentMap[int64, Task](),

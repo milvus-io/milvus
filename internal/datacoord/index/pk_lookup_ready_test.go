@@ -33,9 +33,7 @@ import (
 // summary mode (segmentIndexSummaries merges completed summaries with
 // retained tasks, newest build wins). The system PK lookup index is
 // addressed by the deterministic negative IndexID -(pkFieldID) (design
-// R1/R2), so the negative-ID rows are injected directly instead of going
-// through AddSegmentIndex (whose indexKindByID classification rejects the
-// system identity as unknown).
+// R1/R2).
 func TestGetPKLookupIndexReadyMergedSource(t *testing.T) {
 	const collectionID, segmentID, pkFieldID = 1, 3, 7
 	const systemPKIndex = -pkFieldID
@@ -47,14 +45,14 @@ func TestGetPKLookupIndexReadyMergedSource(t *testing.T) {
 		store := metacache.NewMetaStore(nil)
 		store.LoadSegments([]*datapb.SegmentInfo{{
 			ID: segmentID, CollectionID: collectionID,
-			IndexSummaries: summaries,
+			ManifestHasIndex: true, IndexSummaries: summaries,
 		}})
 		return store
 	}
 	taskRow := func(state commonpb.IndexState, buildID int64, deleted bool) *model.SegmentIndex {
 		return &model.SegmentIndex{
 			CollectionID: collectionID, SegmentID: segmentID, IndexID: systemPKIndex,
-			BuildID: buildID, IndexState: state, IsDeleted: deleted,
+			IndexType: "STL_SORT", IndexFileKeys: []string{"file"}, BuildID: buildID, IndexState: state, IsDeleted: deleted,
 		}
 	}
 
@@ -66,6 +64,16 @@ func TestGetPKLookupIndexReadyMergedSource(t *testing.T) {
 		require.True(t, im.GetPKLookupIndexReady(collectionID, segmentID, pkFieldID))
 	})
 
+	t.Run("missing or mismatched artifact", func(t *testing.T) {
+		for _, summary := range []*datapb.SegmentIndexSummary{
+			{IndexId: systemPKIndex, FieldId: pkFieldID, BuildId: 30, IndexType: "STL_SORT"},
+			{IndexId: systemPKIndex, FieldId: pkFieldID, BuildId: 30, IndexType: "INVERTED", HasArtifact: true},
+			{IndexId: systemPKIndex, FieldId: pkFieldID + 1, BuildId: 30, IndexType: "STL_SORT", HasArtifact: true},
+		} {
+			im := &IndexMeta{SegmentIndexes: newTasks(), summarySource: summaryStore(summary)}
+			require.False(t, im.GetPKLookupIndexReady(collectionID, segmentID, pkFieldID))
+		}
+	})
 	t.Run("legacy task in progress", func(t *testing.T) {
 		im := &IndexMeta{SegmentIndexes: newTasks()}
 		tasks := typeutil.NewConcurrentMap[int64, *model.SegmentIndex]()
@@ -94,7 +102,7 @@ func TestGetPKLookupIndexReadyMergedSource(t *testing.T) {
 		im := &IndexMeta{
 			SegmentIndexes: newTasks(),
 			summarySource: summaryStore(&datapb.SegmentIndexSummary{
-				IndexId: systemPKIndex, FieldId: pkFieldID, BuildId: 30,
+				IndexType: "STL_SORT", HasArtifact: true, IndexId: systemPKIndex, FieldId: pkFieldID, BuildId: 30,
 			}),
 		}
 		require.True(t, im.GetPKLookupIndexReady(collectionID, segmentID, pkFieldID))
@@ -115,12 +123,14 @@ func TestGetPKLookupIndexReadyMergedSource(t *testing.T) {
 		im := &IndexMeta{
 			SegmentIndexes: newTasks(),
 			summarySource: summaryStore(&datapb.SegmentIndexSummary{
-				IndexId: systemPKIndex, FieldId: pkFieldID, BuildId: 30,
+				IndexType: "STL_SORT", HasArtifact: true, IndexId: systemPKIndex, FieldId: pkFieldID, BuildId: 30,
 			}),
 		}
 		tasks := typeutil.NewConcurrentMap[int64, *model.SegmentIndex]()
 		tasks.Insert(systemPKIndex, taskRow(commonpb.IndexState_Failed, 31, false))
 		im.SegmentIndexes.Insert(segmentID, tasks)
+		_, failed := im.GetPKLookupIndexFailure(collectionID, segmentID, pkFieldID)
+		require.True(t, failed)
 		require.False(t, im.GetPKLookupIndexReady(collectionID, segmentID, pkFieldID))
 	})
 
@@ -128,12 +138,14 @@ func TestGetPKLookupIndexReadyMergedSource(t *testing.T) {
 		im := &IndexMeta{
 			SegmentIndexes: newTasks(),
 			summarySource: summaryStore(&datapb.SegmentIndexSummary{
-				IndexId: systemPKIndex, FieldId: pkFieldID, BuildId: 31,
+				IndexType: "STL_SORT", HasArtifact: true, IndexId: systemPKIndex, FieldId: pkFieldID, BuildId: 31,
 			}),
 		}
 		tasks := typeutil.NewConcurrentMap[int64, *model.SegmentIndex]()
 		tasks.Insert(systemPKIndex, taskRow(commonpb.IndexState_Failed, 30, false))
 		im.SegmentIndexes.Insert(segmentID, tasks)
+		_, failed := im.GetPKLookupIndexFailure(collectionID, segmentID, pkFieldID)
+		require.False(t, failed)
 		require.True(t, im.GetPKLookupIndexReady(collectionID, segmentID, pkFieldID))
 	})
 
@@ -141,7 +153,7 @@ func TestGetPKLookupIndexReadyMergedSource(t *testing.T) {
 		im := &IndexMeta{
 			SegmentIndexes: newTasks(),
 			summarySource: summaryStore(&datapb.SegmentIndexSummary{
-				IndexId: systemPKIndex, FieldId: pkFieldID, BuildId: 30,
+				IndexType: "STL_SORT", HasArtifact: true, IndexId: systemPKIndex, FieldId: pkFieldID, BuildId: 30,
 			}),
 		}
 		tasks := typeutil.NewConcurrentMap[int64, *model.SegmentIndex]()

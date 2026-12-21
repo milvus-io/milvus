@@ -133,39 +133,19 @@ VisitSortedMatches(Iterator first,
                                 upper_bound_match);
         }
     } else {
-        if constexpr (std::is_floating_point_v<Value>) {
-            // NaN is not a strict weak ordering operand. Preserve the original
-            // lower/upper-bound behavior (and validator diagnostics) for these
-            // exceptional queries instead of feeding NaNs into sort/unique.
-            // Stored entries have the existing sorted-index precondition;
-            // inserting NaNs is rejected by scalar input validation.
-            if (std::any_of(values, values + n, [](Value value) {
-                    return std::isnan(value);
-                })) {
-                for (size_t i = 0; i < n; ++i) {
-                    auto lb =
-                        std::lower_bound(first,
-                                         last,
-                                         values[i],
-                                         [](const auto& entry, Value value) {
-                                             return entry.a_ < value;
-                                         });
-                    auto ub =
-                        std::upper_bound(lb,
-                                         last,
-                                         values[i],
-                                         [](Value value, const auto& entry) {
-                                             return value < entry.a_;
-                                         });
-                    for (; lb != ub; ++lb) {
-                        validate(values[i], *lb);
-                        visit(lb->idx_);
-                    }
+        std::vector<Value> queries;
+        queries.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            if constexpr (std::is_floating_point_v<Value>) {
+                if (std::isnan(values[i])) {
+                    continue;
                 }
-                return;
             }
+            queries.push_back(values[i]);
         }
-        std::vector<Value> queries(values, values + n);
+        if (queries.empty()) {
+            return;
+        }
         std::sort(queries.begin(), queries.end());
         queries.erase(std::unique(queries.begin(), queries.end()),
                       queries.end());
@@ -202,9 +182,8 @@ AppendSortedRange(SortedRanges& ranges, size_t begin, size_t end) {
 
 // Ranges of entries in [first, last) equal to any of `values`, found with two
 // searches per distinct query instead of a visit per matched entry.
-// Returns false, leaving `ranges` empty, when a floating point query is NaN:
-// NaN is not a strict weak ordering operand, so callers keep the per-entry
-// path for it.
+// Floating-point NaN query elements never match any indexed value under
+// IEEE-754 and are skipped before sorting and deduplicating finite queries.
 template <typename Iterator, typename Value>
 bool
 CollectSortedMatchRanges(Iterator first,
@@ -213,13 +192,22 @@ CollectSortedMatchRanges(Iterator first,
                          const Value* values,
                          SortedRanges& ranges) {
     ranges.clear();
-    if constexpr (std::is_floating_point_v<Value>) {
-        if (std::any_of(
-                values, values + n, [](Value v) { return std::isnan(v); })) {
-            return false;
-        }
+    if (n == 0 || first == last) {
+        return true;
     }
-    std::vector<Value> queries(values, values + n);
+    std::vector<Value> queries;
+    queries.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        if constexpr (std::is_floating_point_v<Value>) {
+            if (std::isnan(values[i])) {
+                continue;
+            }
+        }
+        queries.push_back(values[i]);
+    }
+    if (queries.empty()) {
+        return true;
+    }
     std::sort(queries.begin(), queries.end());
     queries.erase(std::unique(queries.begin(), queries.end()), queries.end());
     // Gallop from the previous match, so close queries cost O(log gap) and
