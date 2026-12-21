@@ -30,7 +30,11 @@ func (*testSegmentLifecycle) EnsureGrowingSegment(context.Context, *streamingpb.
 	return nil
 }
 
-func (l *testSegmentLifecycle) CommitL1Segment(context.Context, *streamingpb.SegmentAssignmentMeta) (*viewpb.DataVersion, error) {
+func (*testSegmentLifecycle) LookupL1Commit(context.Context, int64) (*viewpb.DataVersion, bool, error) {
+	return nil, false, nil
+}
+
+func (l *testSegmentLifecycle) CommitL1Segment(context.Context, *streamingpb.SegmentAssignmentMeta, uint64, []*datapb.GlobalStatsDelta) (*viewpb.DataVersion, error) {
 	l.calls++
 	return &viewpb.DataVersion{StreamingVersion: 1}, l.err
 }

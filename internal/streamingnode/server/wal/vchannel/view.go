@@ -593,6 +593,48 @@ func (info *VChannelView) hasSchemaVersionLocked(timetick uint64, schema *schema
 	return false
 }
 
+func startGlobalStats(meta *streamingpb.VChannelMeta, field int64, format string, tt uint64) {
+	for _, start := range meta.GlobalStatsStarts {
+		if start.FieldId == field && start.Format == format {
+			return // Replay and later activations preserve the first boundary.
+		}
+	}
+	meta.GlobalStatsStarts = append(meta.GlobalStatsStarts, &streamingpb.GlobalStatsStart{
+		FieldId: field, Format: format, StartTimeTick: tt,
+	})
+}
+
+func (info *VChannelView) observeGlobalStatsFlush(msg message.ImmutableManualFlushMessageV2) {
+	targets := msg.MustBody().GetGlobalStatsTargets()
+	if len(targets) == 0 || info == nil {
+		return
+	}
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	if !info.shouldObserveLocked(msg.TimeTick()) {
+		return
+	}
+	for _, target := range targets {
+		startGlobalStats(info.meta, target.GetFieldId(), target.GetFormat(), msg.TimeTick())
+	}
+	// Other partitions can persist newer assignments while the drop pins the checkpoint.
+	for _, drop := range info.pendingDrops {
+		drop.before.GlobalStatsStarts = info.meta.GlobalStatsStarts
+	}
+	info.meta.CheckpointTimeTick = msg.TimeTick()
+	info.dirty = true
+}
+
+// Starts are append-only. A segment only reads this prefix at construction.
+func (info *VChannelView) globalStatsStarts() []*streamingpb.GlobalStatsStart {
+	if info == nil {
+		return nil
+	}
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	return info.meta.GlobalStatsStarts
+}
+
 func (info *VChannelView) ObserveDropCollectionMessageV1(msg message.ImmutableDropCollectionMessageV1) bool {
 	info.mu.Lock()
 	defer info.mu.Unlock()

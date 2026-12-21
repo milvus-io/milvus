@@ -253,7 +253,7 @@ func (bw *BulkPackWriter) writeBM25Stasts(ctx context.Context, pack *SyncPack) (
 
 	if pack.isFlush {
 		if pack.level != datapb.SegmentLevel_L0 {
-			if hasBM25Function(bw.schema) {
+			if typeutil.HasBM25Function(bw.schema) {
 				mergedBM25Blob, err := serializer.serializeMergedBM25Stats(pack)
 				if err != nil {
 					return nil, err

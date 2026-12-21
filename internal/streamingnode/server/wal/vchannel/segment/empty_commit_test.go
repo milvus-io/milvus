@@ -126,6 +126,6 @@ func TestFinalCommitUsesCumulativeRows(t *testing.T) {
 	meta := newCommitL1SegmentTestMeta()
 	meta.Stat.ModifiedRows = 10
 	writer := &segmentLifecycleWriter{coord: &coordStub{}}
-	_, err := writer.CommitL1Segment(context.Background(), meta)
+	_, err := writer.CommitL1Segment(context.Background(), meta, 0, nil)
 	require.NoError(t, err)
 }

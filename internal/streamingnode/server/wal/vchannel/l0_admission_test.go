@@ -13,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/l0materializer"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/segment"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -33,7 +34,7 @@ func TestFlushWaitsForL1BeforeL0Completion(t *testing.T) {
 			}).Build()
 			defer patch.UnPatch()
 			lifecycle := segment.NewSegmentLifecycleWriter(nil, 1)
-			commit := mockey.Mock(mockey.GetMethod(lifecycle, "CommitL1SegmentWithTransformStart")).Return(&viewpb.DataVersion{StreamingVersion: 1}, nil).Build()
+			commit := mockey.Mock(mockey.GetMethod(lifecycle, "CommitL1Segment")).Return(&viewpb.DataVersion{StreamingVersion: 1}, nil).Build()
 			defer commit.UnPatch()
 			writeL0 := mockey.Mock((*l0materializer.SyncMaterializer).Materialize).Return(nil).Build()
 			defer writeL0.UnPatch()
@@ -45,7 +46,9 @@ func TestFlushWaitsForL1BeforeL0Completion(t *testing.T) {
 				L0Materializer: &l0materializer.SyncMaterializer{},
 			})
 			require.NoError(t, err)
-			flush := message.NewManualFlushMessageBuilderV2().WithVChannel("v1").WithHeader(&message.ManualFlushMessageHeader{}).WithBody(&message.ManualFlushMessageBody{}).MustBuildMutable()
+			flush := message.NewManualFlushMessageBuilderV2().WithVChannel("v1").WithUnreplicable().
+				WithHeader(&message.ManualFlushMessageHeader{CollectionId: 1}).
+				WithBody(&message.ManualFlushMessageBody{GlobalStatsTargets: []*datapb.GlobalStatsDiffTarget{{FieldId: 102, Format: "map"}}}).MustBuildMutable()
 			if l0First {
 				// The upgrade writer must release an idle Delete blocked by a pre-upgrade growing L1.
 				observeVChannelDelete(t, module, "v1", 150)
@@ -61,6 +64,11 @@ func TestFlushWaitsForL1BeforeL0Completion(t *testing.T) {
 			retained.Release()
 			owner.Release()
 			require.Empty(t, module.RecoverySnapshot().GrowingSegments)
+			if !l0First {
+				starts := module.segmentViewConfig().GlobalStatsStarts
+				require.Len(t, starts, 1)
+				require.EqualValues(t, 200, starts[0].StartTimeTick)
+			}
 			require.Len(t, tasks, 2)
 			first, second := 0, 1
 			if l0First {

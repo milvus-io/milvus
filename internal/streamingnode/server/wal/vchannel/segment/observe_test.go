@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -63,6 +64,10 @@ func TestObserveInsertSkipsPersistedCheckpoint(t *testing.T) {
 
 type durableSnapshotTestPackWriter struct {
 	pack *flushPack
+}
+
+func (*durableSnapshotTestPackWriter) FlushGlobalStats(context.Context, *streamingpb.SegmentAssignmentMeta, []int64, map[int64]*storage.BM25Stats) ([]*datapb.GlobalStatsDelta, error) {
+	return nil, nil
 }
 
 func (w *durableSnapshotTestPackWriter) FlushInsertBuffer(_ context.Context, pack *flushPack) (*flushResult, error) {

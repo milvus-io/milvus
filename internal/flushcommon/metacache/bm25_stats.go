@@ -42,6 +42,11 @@ func (s *SegmentBM25Stats) Merge(stats map[int64]*storage.BM25Stats) {
 	}
 }
 
+// Field borrows a field once all import writers have finished.
+func (s *SegmentBM25Stats) Field(fieldID int64) *storage.BM25Stats {
+	return s.stats[fieldID]
+}
+
 func (s *SegmentBM25Stats) Serialize() (map[int64][]byte, map[int64]int64, error) {
 	s.mut.Lock()
 	defer s.mut.Unlock()

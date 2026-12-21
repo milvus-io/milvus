@@ -22,6 +22,7 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -126,18 +127,26 @@ func (s *Server) Flush(ctx context.Context, req *datapb.FlushRequest) (*datapb.F
 }
 
 // broadcastManualFlush waits for L1 and L0 completion on every collection VChannel.
-func (s *Server) broadcastManualFlush(ctx context.Context, bc broadcaster.BroadcastAPI, coll *meta.CollectionInfo, msgID int64) error {
+func (s *Server) broadcastManualFlush(ctx context.Context, bc broadcaster.BroadcastAPI, coll *meta.CollectionInfo, msgID int64, targets ...*datapb.GlobalStatsDiffTarget) error {
 	// Proxy assigns one ID per Flush task. Direct calls without an ID must
 	// remain independent even when they target the same collection.
 	var key message.IdempotencyKey
 	if msgID != 0 {
 		key = message.NewCollectionScopedIdempotencyKey(coll.ID, strconv.FormatInt(msgID, 10))
+	} else if len(targets) > 0 {
+		// Reuse the activation key until the local WAL records the ordered field/format set.
+		var activation strings.Builder
+		activation.WriteString("global-stats")
+		for _, target := range targets {
+			fmt.Fprintf(&activation, "/%d/%s", target.FieldId, target.Format)
+		}
+		key = message.NewCollectionScopedIdempotencyKey(coll.ID, activation.String())
 	}
 	msg := message.NewManualFlushMessageBuilderV2().
 		WithUnreplicable().
 		WithIdempotencyKey(key).
 		WithHeader(&message.ManualFlushMessageHeader{CollectionId: coll.ID}).
-		WithBody(&message.ManualFlushMessageBody{}).
+		WithBody(&message.ManualFlushMessageBody{GlobalStatsTargets: targets}).
 		WithBroadcast(coll.VChannelNames, message.OptBuildBroadcastAckSyncUp()).
 		MustBuildBroadcast()
 	_, err := bc.Broadcast(ctx, msg)
@@ -724,6 +733,14 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 		meta.UpdateSaveBinlogStats(req),
 	)
 
+	globalOp, err := globalStatsFlushOperator(req)
+	if err != nil {
+		return merr.Status(err), nil
+	}
+	if globalOp != nil {
+		operators = append(operators, globalOp)
+	}
+
 	// Update segment info in memory and meta. Stale updates (segment already
 	// flushed / outdated time tick) are swallowed inside UpdateSegmentsInfo as
 	// benign no-ops, so any error here is a real failure.
@@ -801,6 +818,7 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 			}
 			flushView, commitView, abortView, err := s.dataViewManager.PrepareFlush(ctx, FlushDataViewEvent{
 				CollectionID:           seg.GetCollectionID(),
+				UpdatesGlobalStats:     globalOp != nil || s.meta.HasGlobalStats(seg.GetCollectionID(), seg.GetInsertChannel()),
 				GrowingTransformStarts: map[string]uint64{seg.GetInsertChannel(): req.GetGrowingTransformStartAfterTimetick()},
 				Segments: []dataview.LoadableSegment{{
 					SegmentID:                   seg.GetID(),
@@ -816,8 +834,7 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 				mlog.Warn(ctx, "failed to prepare DataView flush snapshot", mlog.Err(err))
 				return merr.Status(err), nil
 			}
-			// PrepareFlush holds the collection lock. Recheck after acquiring it:
-			// another flush may have committed while this RPC was waiting.
+			// A flush or drop may have committed while PrepareFlush waited for the collection lock.
 			current := s.meta.GetSegment(ctx, req.GetSegmentID())
 			if current == nil {
 				abortView()
@@ -838,10 +855,7 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 			}
 			committed, err := s.meta.UpdateSegmentsInfoAndDataView(ctx, flushView, operators...)
 			if err != nil {
-				// Catalog failures were already retried in-function until
-				// durably published; reaching here means the error is not
-				// recoverable (e.g. context canceled). Release the prepared
-				// snapshot and surface the error.
+				// Release the prepared snapshot when validation or persistence fails.
 				abortView()
 				mlog.Error(ctx, "save binlog, checkpoints and DataView failed", mlog.Err(err))
 				return merr.Status(err), nil

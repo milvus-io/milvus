@@ -2,6 +2,7 @@ package segment
 
 import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 )
 
 // ViewOwner receives segment-owned asynchronous state changes. One owner is
@@ -13,26 +14,29 @@ type ViewOwner interface {
 // ViewConfig contains dependencies shared by segment views owned by one
 // vchannel module.
 type ViewConfig struct {
-	Lifecycle  Lifecycle
-	PackWriter PackWriter
-	Runtime    moduleapi.Runtime
-	Owner      ViewOwner
+	GlobalStatsStarts []*streamingpb.GlobalStatsStart
+	Lifecycle         Lifecycle
+	PackWriter        PackWriter
+	Runtime           moduleapi.Runtime
+	Owner             ViewOwner
 }
 
 type runtimeConfig struct {
-	lifecycle   Lifecycle
-	packWriter  PackWriter
-	runtime     moduleapi.Runtime
-	flushPolicy flushPolicy
-	owner       ViewOwner
+	globalStatsStarts []*streamingpb.GlobalStatsStart
+	lifecycle         Lifecycle
+	packWriter        PackWriter
+	runtime           moduleapi.Runtime
+	flushPolicy       flushPolicy
+	owner             ViewOwner
 }
 
 func runtimeConfigFromViewConfig(config ViewConfig) runtimeConfig {
 	return runtimeConfig{
-		lifecycle:  config.Lifecycle,
-		packWriter: config.PackWriter,
-		runtime:    config.Runtime,
-		owner:      config.Owner,
+		globalStatsStarts: config.GlobalStatsStarts,
+		lifecycle:         config.Lifecycle,
+		packWriter:        config.PackWriter,
+		runtime:           config.Runtime,
+		owner:             config.Owner,
 	}
 }
 

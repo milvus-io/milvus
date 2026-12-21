@@ -5,6 +5,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/types"
@@ -55,24 +56,39 @@ func (w *segmentLifecycleWriter) EnsureGrowingSegment(ctx context.Context, meta 
 	return err
 }
 
-func (w *segmentLifecycleWriter) CommitL1Segment(ctx context.Context, meta *streamingpb.SegmentAssignmentMeta) (*viewpb.DataVersion, error) {
-	return w.CommitL1SegmentWithTransformStart(ctx, meta, 0)
+func (w *segmentLifecycleWriter) LookupL1Commit(ctx context.Context, segmentID int64) (*viewpb.DataVersion, bool, error) {
+	ctx = retry.WithMaxAttemptsContext(ctx, maxRPCAttempts)
+	resp, err := w.coord.GetSegmentInfo(ctx, &datapb.GetSegmentInfoRequest{SegmentIDs: []int64{segmentID}, IncludeUnHealthy: true})
+	if err = merr.CheckRPCCall(resp, err); err != nil {
+		if errors.Is(err, merr.ErrSegmentNotFound) {
+			return nil, true, nil
+		}
+		return nil, false, err
+	}
+	infos := resp.GetInfos()
+	if len(infos) != 1 || infos[0].GetID() != segmentID {
+		return nil, false, merr.WrapErrServiceInternalMsg("missing final commit lookup result for segment %d", segmentID)
+	}
+	info := infos[0]
+	done := info.GetSealedAtDataVersion() != nil || info.GetState() == commonpb.SegmentState_Flushed || info.GetState() == commonpb.SegmentState_Dropped
+	return info.GetSealedAtDataVersion(), done, nil
 }
 
-func (w *segmentLifecycleWriter) CommitL1SegmentWithTransformStart(ctx context.Context, meta *streamingpb.SegmentAssignmentMeta, startAfter uint64) (*viewpb.DataVersion, error) {
+func (w *segmentLifecycleWriter) CommitL1Segment(ctx context.Context, meta *streamingpb.SegmentAssignmentMeta, startAfter uint64, globals []*datapb.GlobalStatsDelta) (*viewpb.DataVersion, error) {
 	// All data packs have already published their positions. Preserve them on
 	// final commit, including retries recovered from SN metadata. Coord can
 	// still be processing the new writer report when the first request arrives.
 	ctx = retry.WithMaxAttemptsContext(ctx, maxRPCAttempts)
 	req := buildCommitL1SegmentRequest(w.serverID, meta)
 	req.GrowingTransformStartAfterTimetick = startAfter
+	req.GlobalStats = globals
 	resp, err := w.coord.SaveBinlogPaths(ctx, req)
 	if err = merr.CheckRPCCall(resp, err); err != nil {
 		if errors.IsAny(err, merr.ErrSegmentNotFound, merr.ErrChannelNotFound) {
 			// A retired segment/channel does not need a fabricated publication version.
 			return nil, nil
 		}
-		if merr.GetErrorType(err) == merr.InputError {
+		if errors.Is(err, merr.ErrDataIntegrity) || merr.GetErrorType(err) == merr.InputError {
 			err = retry.Unrecoverable(err)
 		}
 		return nil, err

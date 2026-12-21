@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -75,9 +76,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/logutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -1320,9 +1323,41 @@ func (s *Server) registerGlobalStats(ctx context.Context, coll *meta.CollectionI
 	}
 	// Publishing can fail after registration. Retry only the missing projection.
 	if !s.dataViewManager.HasGlobalStats(coll.ID, heads) {
-		_, err = s.dataViewManager.RecomputeNow(ctx, coll.ID, s.meta.LoadableProjection)
+		if _, err := s.dataViewManager.RecomputeNow(ctx, coll.ID, s.meta.LoadableProjection); err != nil {
+			return err
+		}
 	}
-	return err
+	targets, err := s.meta.GlobalStatsWriteTargets(coll.ID, coll.VChannelNames, coll.Schema)
+	if err != nil || len(targets) == 0 {
+		return err
+	}
+	// The local VChannel record proves that the format was observed. It does
+	// not certify completion of the flush or coverage of historical segments.
+	for _, channel := range coll.VChannelNames {
+		base, err := s.meta.StreamingNodeCatalog.GetVChannelBase(ctx, funcutil.ToPhysicalChannel(channel), channel)
+		if err != nil {
+			return err
+		}
+		for _, target := range targets {
+			if slices.ContainsFunc(base.GetGlobalStatsStarts(), func(start *streamingpb.GlobalStatsStart) bool {
+				return start.FieldId == target.FieldId && start.Format == target.Format
+			}) {
+				continue
+			}
+			bc, err := s.ddl.StartLocalFlushBroadcast(ctx, coll.ID)
+			if err != nil {
+				return err
+			}
+			defer bc.Close()
+			// A concurrent schema change will enqueue its own reconciliation.
+			current := s.meta.GetCollection(coll.ID)
+			if !current.IsCreated() || current.Schema.GetVersion() != coll.Schema.GetVersion() {
+				return nil
+			}
+			return s.broadcastManualFlush(ctx, bc, current, 0, targets...)
+		}
+	}
+	return nil
 }
 
 func (s *Server) startCollectMetaMetrics(ctx context.Context) {

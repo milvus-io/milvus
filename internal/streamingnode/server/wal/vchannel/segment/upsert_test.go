@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/l0materializer"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	upsertfixture "github.com/milvus-io/milvus/pkg/v3/streaming/util/message/testutils"
@@ -103,6 +104,10 @@ type upsertPersistenceWriter struct {
 	rows  int
 	fail  bool
 	write int
+}
+
+func (*upsertPersistenceWriter) FlushGlobalStats(context.Context, *streamingpb.SegmentAssignmentMeta, []int64, map[int64]*storage.BM25Stats) ([]*datapb.GlobalStatsDelta, error) {
+	return nil, nil
 }
 
 func (w *upsertPersistenceWriter) FlushInsertBuffer(ctx context.Context, pack *flushPack) (*flushResult, error) {

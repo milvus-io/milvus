@@ -104,6 +104,7 @@ func TestManualFlushSyncCompletion(t *testing.T) {
 			require.ElementsMatch(t, coll.VChannelNames, msg.BroadcastHeader().VChannels)
 			require.Zero(t, msg.BarrierTimeTick())
 			require.Zero(t, message.MustAsBroadcastManualFlushMessageV2(msg).Header().GetFlushTs())
+			require.Empty(t, message.MustAsBroadcastManualFlushMessageV2(msg).MustBody().GetGlobalStatsTargets())
 			select {
 			case <-done:
 				t.Fatal("Flush returned before consuming-side completion")

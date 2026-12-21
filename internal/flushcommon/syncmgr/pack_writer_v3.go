@@ -726,7 +726,7 @@ func (bw *BulkPackWriterV3) writeBM25Stasts(ctx context.Context, pack *SyncPack,
 	// per-batch BM25 blobs already persisted in the pre-commit manifest
 	// (priorBM25Paths, read once above) plus this flush batch — no metaCache
 	// history is consulted.
-	if pack.isFlush && pack.level != datapb.SegmentLevel_L0 && hasBM25Function(bw.schema) {
+	if pack.isFlush && pack.level != datapb.SegmentLevel_L0 && typeutil.HasBM25Function(bw.schema) {
 		combined, err := bw.loadPriorBM25Stats(ctx, priorBM25Paths)
 		if err != nil {
 			return nil, err
