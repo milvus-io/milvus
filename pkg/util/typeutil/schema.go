@@ -1683,8 +1683,7 @@ func AppendFieldData(dst, src []*schemapb.FieldData, idx int64, fieldIdxs ...int
 				} else {
 					dstScalar.GetBytesData().Data = append(dstScalar.GetBytesData().Data, srcScalar.BytesData.Data[idx])
 				}
-				/* #nosec G103 */
-				appendSize += int64(unsafe.Sizeof(srcScalar.BytesData.Data[idx]))
+				appendSize += int64(len(srcScalar.BytesData.Data[idx]))
 			case *schemapb.ScalarField_MolData:
 				if dstScalar.GetMolData() == nil {
 					dstScalar.Data = &schemapb.ScalarField_MolData{
@@ -1695,8 +1694,7 @@ func AppendFieldData(dst, src []*schemapb.FieldData, idx int64, fieldIdxs ...int
 				} else {
 					dstScalar.GetMolData().Data = append(dstScalar.GetMolData().Data, srcScalar.MolData.Data[idx])
 				}
-				/* #nosec G103 */
-				appendSize += int64(unsafe.Sizeof(srcScalar.MolData.Data[idx]))
+				appendSize += int64(len(srcScalar.MolData.Data[idx]))
 			}
 		case *schemapb.FieldData_Vectors:
 			dim := fieldType.Vectors.Dim
