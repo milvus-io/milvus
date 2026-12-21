@@ -105,6 +105,7 @@ func TestNoRawDataFinalEstimateKeepsOnlyIndexAndGeneratedColumns(t *testing.T) {
 		}
 	}
 }
+
 func TestEstimateTantivyValidityBitmapBytesWordAligned(t *testing.T) {
 	require.EqualValues(t, 0, estimateTantivyValidityBitmapBytes(-1))
 	require.EqualValues(t, 0, estimateTantivyValidityBitmapBytes(0))
