@@ -223,6 +223,7 @@ milvus_storage	internal/core/src/storage/FileManager.h
 milvus_storage	internal/core/src/storage/IndexEntryEncryptedLocalWriter.cpp
 milvus_storage	internal/core/src/storage/IndexEntryEncryptedLocalWriter.h
 milvus_storage	internal/core/src/storage/KeyRetriever.cpp
+milvus_storage	internal/core/src/storage/KeyRetriever.h
 milvus_storage	internal/core/src/storage/LegacyIndexFileIO.cpp
 milvus_storage	internal/core/src/storage/LegacyIndexFileIO.h
 milvus_storage	internal/core/src/storage/loon_ffi/ffi_reader_c.cpp
