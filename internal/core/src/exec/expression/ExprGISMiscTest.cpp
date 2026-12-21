@@ -885,6 +885,244 @@ TEST_P(ExprTest, TestFloatingPointModulo) {
     }
 }
 
+TEST(ExprTest, TestFloatingPointModuloSubOneHugeAndBitwiseRejected) {
+    auto schema = std::make_shared<Schema>();
+    auto float_fid = schema->AddDebugField("float_field", DataType::FLOAT);
+    auto double_fid = schema->AddDebugField("double_field", DataType::DOUBLE);
+    auto bool_fid = schema->AddDebugField("bool_field", DataType::BOOL);
+    auto json_fid = schema->AddDebugField("json_field", DataType::JSON);
+    auto int64_fid = schema->AddDebugField("int64_field", DataType::INT64);
+    schema->set_primary_field_id(int64_fid);
+
+    constexpr size_t N = 5;
+    auto raw_data = DataGen(schema, N);
+    const float float_vals[N] = {1.5f, 1.75f, 2.0f, 1e20f, -1e20f};
+    const double double_vals[N] = {1.5, 1.75, 2.0, 1e20, -1e20};
+    const std::string json_rows[N] = {R"({"a": 1})",
+                                      R"({"a": 2})",
+                                      R"({"a": 3})",
+                                      R"({"a": 4})",
+                                      R"({"a": 5})"};
+    bool replaced_float = false;
+    bool replaced_double = false;
+    bool replaced_json = false;
+    bool replaced_int = false;
+    for (int i = 0; i < raw_data.raw_->fields_data_size(); ++i) {
+        auto* field_data = raw_data.raw_->mutable_fields_data(i);
+        if (field_data->field_id() == float_fid.get()) {
+            auto* data = field_data->mutable_scalars()
+                             ->mutable_float_data()
+                             ->mutable_data();
+            data->Clear();
+            for (size_t j = 0; j < N; ++j) {
+                data->Add(float_vals[j]);
+            }
+            replaced_float = true;
+        } else if (field_data->field_id() == double_fid.get()) {
+            auto* data = field_data->mutable_scalars()
+                             ->mutable_double_data()
+                             ->mutable_data();
+            data->Clear();
+            for (size_t j = 0; j < N; ++j) {
+                data->Add(double_vals[j]);
+            }
+            replaced_double = true;
+        } else if (field_data->field_id() == json_fid.get()) {
+            auto* json_data =
+                field_data->mutable_scalars()->mutable_json_data();
+            json_data->clear_data();
+            for (size_t j = 0; j < N; ++j) {
+                json_data->add_data(json_rows[j]);
+            }
+            replaced_json = true;
+        } else if (field_data->field_id() == int64_fid.get()) {
+            auto* data = field_data->mutable_scalars()
+                             ->mutable_long_data()
+                             ->mutable_data();
+            data->Clear();
+            for (size_t j = 0; j < N; ++j) {
+                data->Add(static_cast<int64_t>(j));
+            }
+            replaced_int = true;
+        }
+    }
+    ASSERT_TRUE(replaced_float);
+    ASSERT_TRUE(replaced_double);
+    ASSERT_TRUE(replaced_json);
+    ASSERT_TRUE(replaced_int);
+
+    auto seg = CreateSealedWithFieldDataLoaded(schema, raw_data);
+
+    auto make_bool = [](bool v) {
+        proto::plan::GenericValue val;
+        val.set_bool_val(v);
+        return val;
+    };
+    auto make_double = [](double v) {
+        proto::plan::GenericValue val;
+        val.set_float_val(v);
+        return val;
+    };
+    auto make_int64 = [](int64_t v) {
+        proto::plan::GenericValue val;
+        val.set_int64_val(v);
+        return val;
+    };
+
+    // Sub-1.0 divisor (0.5) and out-of-int64-range values (1e20 / -1e20) must
+    // use std::fmod on the scalar path without integer truncation to 0 (SIGFPE)
+    // or float-cast-overflow UB.
+    for (const auto& [fid, dt] : std::vector<std::pair<FieldId, DataType>>{
+             {float_fid, DataType::FLOAT}, {double_fid, DataType::DOUBLE}}) {
+        auto mod_expr = std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+            expr::ColumnInfo(fid, dt),
+            proto::plan::OpType::Equal,
+            proto::plan::ArithOpType::Mod,
+            make_double(0.0),
+            make_double(0.5));
+        auto plan = std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID,
+                                                           mod_expr);
+        auto res = ExecuteQueryExpr(plan, seg.get(), N, MAX_TIMESTAMP);
+        ASSERT_EQ(res.size(), N);
+        EXPECT_TRUE(res[0]);   // fmod(1.5, 0.5) == 0.0
+        EXPECT_FALSE(res[1]);  // fmod(1.75, 0.5) == 0.25
+        EXPECT_TRUE(res[2]);   // fmod(2.0, 0.5) == 0.0
+        EXPECT_TRUE(res[3]);   // fmod(1e20, 0.5) == 0.0
+        EXPECT_TRUE(res[4]);   // fmod(-1e20, 0.5) == -0.0 == 0.0
+    }
+
+    // Bitwise operators on static FLOAT/DOUBLE columns must be rejected with
+    // ExprInvalid rather than casting to int64_t or silently returning FALSE.
+    for (const auto& [fid, dt] : std::vector<std::pair<FieldId, DataType>>{
+             {float_fid, DataType::FLOAT}, {double_fid, DataType::DOUBLE}}) {
+        for (auto bit_op : {proto::plan::ArithOpType::BitAnd,
+                            proto::plan::ArithOpType::BitOr,
+                            proto::plan::ArithOpType::BitXor}) {
+            auto bit_expr = std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+                expr::ColumnInfo(fid, dt),
+                proto::plan::OpType::Equal,
+                bit_op,
+                make_int64(0),
+                make_int64(1));
+            auto plan = std::make_shared<plan::FilterBitsNode>(
+                DEFAULT_PLANNODE_ID, bit_expr);
+            try {
+                ExecuteQueryExpr(plan, seg.get(), N, MAX_TIMESTAMP);
+                FAIL() << "expected ExprInvalid for floating-point bitwise op";
+            } catch (const milvus::SegcoreError& e) {
+                EXPECT_EQ(e.get_error_code(), ErrorCode::ExprInvalid)
+                    << e.what();
+            }
+        }
+
+        // Also check NOT((double_col & 1) == 0) rejects cleanly.
+        auto bit_and_expr = std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+            expr::ColumnInfo(fid, dt),
+            proto::plan::OpType::Equal,
+            proto::plan::ArithOpType::BitAnd,
+            make_int64(0),
+            make_int64(1));
+        auto not_expr = std::make_shared<expr::LogicalUnaryExpr>(
+            expr::LogicalUnaryExpr::OpType::LogicalNot, bit_and_expr);
+        auto not_plan = std::make_shared<plan::FilterBitsNode>(
+            DEFAULT_PLANNODE_ID, not_expr);
+        try {
+            ExecuteQueryExpr(not_plan, seg.get(), N, MAX_TIMESTAMP);
+            FAIL() << "expected ExprInvalid for NOT floating-point bitwise op";
+        } catch (const milvus::SegcoreError& e) {
+            EXPECT_EQ(e.get_error_code(), ErrorCode::ExprInvalid) << e.what();
+        }
+    }
+
+    // BOOL column bitwise ops must be rejected by the integer whitelist.
+    for (const auto& [val, rhs] : std::vector<
+             std::pair<proto::plan::GenericValue, proto::plan::GenericValue>>{
+             {make_bool(true), make_bool(true)},
+             {make_int64(0), make_int64(1)}}) {
+        auto bool_bit_expr = std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+            expr::ColumnInfo(bool_fid, DataType::BOOL),
+            proto::plan::OpType::Equal,
+            proto::plan::ArithOpType::BitAnd,
+            val,
+            rhs);
+        auto plan = std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID,
+                                                           bool_bit_expr);
+        try {
+            ExecuteQueryExpr(plan, seg.get(), N, MAX_TIMESTAMP);
+            FAIL() << "expected ExprInvalid for BOOL bitwise op";
+        } catch (const milvus::SegcoreError& e) {
+            EXPECT_EQ(e.get_error_code(), ErrorCode::ExprInvalid) << e.what();
+        }
+    }
+
+    // Non-integer right_operand on INT64 column must reject and name the right
+    // operand rather than blaming the column.
+    {
+        auto bad_rhs_expr = std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+            expr::ColumnInfo(int64_fid, DataType::INT64),
+            proto::plan::OpType::Equal,
+            proto::plan::ArithOpType::BitAnd,
+            make_int64(0),
+            make_double(1.5));
+        auto plan = std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID,
+                                                           bad_rhs_expr);
+        try {
+            ExecuteQueryExpr(plan, seg.get(), N, MAX_TIMESTAMP);
+            FAIL() << "expected ExprInvalid for float bitwise right operand";
+        } catch (const milvus::SegcoreError& e) {
+            EXPECT_EQ(e.get_error_code(), ErrorCode::ExprInvalid) << e.what();
+            EXPECT_NE(std::string(e.what()).find("right operand"),
+                      std::string::npos)
+                << e.what();
+        }
+    }
+
+    // JSON bitwise ops must reject non-integer right_operand (no 1.5 -> 1
+    // truncation or 1e20 overflow UB) and preserve INT64_MAX right_operand
+    // without double rounding when comparing against a float target.
+    auto json_col = expr::ColumnInfo(json_fid, DataType::JSON, {"a"});
+    for (const auto& [val, rhs] : std::vector<
+             std::pair<proto::plan::GenericValue, proto::plan::GenericValue>>{
+             {make_int64(1), make_double(1.5)},
+             {make_int64(0), make_double(1e20)}}) {
+        auto json_bad_rhs = std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+            json_col,
+            proto::plan::OpType::Equal,
+            proto::plan::ArithOpType::BitAnd,
+            val,
+            rhs);
+        auto plan = std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID,
+                                                           json_bad_rhs);
+        try {
+            ExecuteQueryExpr(plan, seg.get(), N, MAX_TIMESTAMP);
+            FAIL() << "expected ExprInvalid for JSON float bitwise rhs";
+        } catch (const milvus::SegcoreError& e) {
+            EXPECT_EQ(e.get_error_code(), ErrorCode::ExprInvalid) << e.what();
+            EXPECT_NE(std::string(e.what()).find("right operand"),
+                      std::string::npos)
+                << e.what();
+        }
+    }
+    {
+        auto json_i64max_rhs =
+            std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+                json_col,
+                proto::plan::OpType::Equal,
+                proto::plan::ArithOpType::BitAnd,
+                make_double(1.0),
+                make_int64(std::numeric_limits<int64_t>::max()));
+        auto plan = std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID,
+                                                           json_i64max_rhs);
+        auto res = ExecuteQueryExpr(plan, seg.get(), N, MAX_TIMESTAMP);
+        ASSERT_EQ(res.size(), N);
+        EXPECT_TRUE(res[0]);   // 1 & INT64_MAX == 1.0
+        EXPECT_FALSE(res[1]);  // 2 & INT64_MAX == 2 != 1.0
+        EXPECT_FALSE(res[2]);  // 3 & INT64_MAX == 3 != 1.0
+        EXPECT_FALSE(res[3]);  // 4 & INT64_MAX == 4 != 1.0
+        EXPECT_FALSE(res[4]);  // 5 & INT64_MAX == 5 != 1.0
+    }
+}
+
 // Regression for the GIS offset-input contract. PhyGISFunctionFilterExpr slices
 // only by its own batch cursor (GetNextBatchSize) and never reads the
 // offset-input list, but the SegmentExpr base defaults SupportOffsetInput() to

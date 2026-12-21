@@ -9011,3 +9011,176 @@ TEST(Expr, TestIndexedFloatArrayTermAndBinaryRangePrecision) {
         EXPECT_FALSE(not_oob_arith_res[i]) << "row " << i;
     }
 }
+
+TEST(Expr, TestFloatingArrayBitwiseRejectedAndIntLiteralArithSafe) {
+    auto schema = std::make_shared<Schema>();
+    auto i64_fid = schema->AddDebugField("id", DataType::INT64);
+    auto float_array_fid =
+        schema->AddDebugField("float_array", DataType::ARRAY, DataType::FLOAT);
+    auto double_array_fid = schema->AddDebugField(
+        "double_array", DataType::ARRAY, DataType::DOUBLE);
+    auto bool_array_fid =
+        schema->AddDebugField("bool_array", DataType::ARRAY, DataType::BOOL);
+    auto long_array_fid =
+        schema->AddDebugField("long_array", DataType::ARRAY, DataType::INT64);
+    schema->set_primary_field_id(i64_fid);
+
+    constexpr int N = 3;
+    auto raw_data = DataGen(schema, N, 11, 0, 1, 2);
+
+    bool replaced_float = false;
+    bool replaced_double = false;
+    bool replaced_long = false;
+    for (int i = 0; i < raw_data.raw_->fields_data_size(); ++i) {
+        auto* field_data = raw_data.raw_->mutable_fields_data(i);
+        if (field_data->field_id() == float_array_fid.get()) {
+            auto* arrays = field_data->mutable_scalars()
+                               ->mutable_array_data()
+                               ->mutable_data();
+            arrays->Clear();
+            arrays->Add()->mutable_float_data()->add_data(1.5f);
+            arrays->Add()->mutable_float_data()->add_data(2.0f);
+            arrays->Add()->mutable_float_data()->add_data(1e20f);
+            replaced_float = true;
+        } else if (field_data->field_id() == double_array_fid.get()) {
+            auto* arrays = field_data->mutable_scalars()
+                               ->mutable_array_data()
+                               ->mutable_data();
+            arrays->Clear();
+            arrays->Add()->mutable_double_data()->add_data(1.5);
+            arrays->Add()->mutable_double_data()->add_data(2.0);
+            arrays->Add()->mutable_double_data()->add_data(1e20);
+            replaced_double = true;
+        } else if (field_data->field_id() == long_array_fid.get()) {
+            auto* arrays = field_data->mutable_scalars()
+                               ->mutable_array_data()
+                               ->mutable_data();
+            arrays->Clear();
+            arrays->Add()->mutable_long_data()->add_data(
+                std::numeric_limits<int64_t>::max());
+            arrays->Add()->mutable_long_data()->add_data(4);
+            arrays->Add()->mutable_long_data()->add_data(5);
+            replaced_long = true;
+        }
+    }
+    ASSERT_TRUE(replaced_float);
+    ASSERT_TRUE(replaced_double);
+    ASSERT_TRUE(replaced_long);
+
+    auto seg = CreateSealedWithFieldDataLoaded(schema, raw_data);
+
+    auto make_int64 = [](int64_t v) {
+        proto::plan::GenericValue val;
+        val.set_int64_val(v);
+        return val;
+    };
+    auto make_double = [](double v) {
+        proto::plan::GenericValue val;
+        val.set_float_val(v);
+        return val;
+    };
+    auto eval_expr = [&](const expr::TypedExprPtr& expr_node) {
+        auto plan = std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID,
+                                                           expr_node);
+        return ExecuteQueryExpr(plan, seg.get(), N, MAX_TIMESTAMP);
+    };
+
+    auto float_col0 = expr::ColumnInfo(
+        float_array_fid, DataType::ARRAY, DataType::FLOAT, {"0"});
+    auto double_col0 = expr::ColumnInfo(
+        double_array_fid, DataType::ARRAY, DataType::DOUBLE, {"0"});
+    auto bool_col0 = expr::ColumnInfo(
+        bool_array_fid, DataType::ARRAY, DataType::BOOL, {"0"});
+    auto long_col0 = expr::ColumnInfo(
+        long_array_fid, DataType::ARRAY, DataType::INT64, {"0"});
+
+    // Bitwise ops on ARRAY<FLOAT>, ARRAY<DOUBLE>, and ARRAY<BOOL> must throw
+    // ExprInvalid for both kInt64Val and kFloatVal comparison targets instead
+    // of invoking get_data_unchecked<int64_t>.
+    for (const auto& col : {float_col0, double_col0, bool_col0}) {
+        for (auto bit_op : {proto::plan::ArithOpType::BitAnd,
+                            proto::plan::ArithOpType::BitOr,
+                            proto::plan::ArithOpType::BitXor}) {
+            for (const auto& target_val : {make_int64(0), make_double(0.0)}) {
+                auto expr_node =
+                    std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+                        col,
+                        proto::plan::OpType::Equal,
+                        bit_op,
+                        target_val,
+                        make_int64(1));
+                try {
+                    eval_expr(expr_node);
+                    FAIL() << "expected ExprInvalid for float array bitwise op";
+                } catch (const milvus::SegcoreError& e) {
+                    EXPECT_EQ(e.get_error_code(), ErrorCode::ExprInvalid)
+                        << e.what();
+                }
+            }
+        }
+    }
+
+    // Non-bitwise arithmetic on ARRAY<FLOAT/DOUBLE> with kInt64Val literals
+    // must dispatch as float/double so 1.5 is not truncated to 1 and 1e20 does
+    // not overflow int64_t.
+    for (const auto& col : {float_col0, double_col0}) {
+        auto add_expr = std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+            col,
+            proto::plan::OpType::Equal,
+            proto::plan::ArithOpType::Add,
+            make_int64(2),
+            make_int64(1));
+        auto add_res = eval_expr(add_expr);
+        ASSERT_EQ(add_res.size(), N);
+        EXPECT_FALSE(add_res[0]);  // 1.5 + 1 == 2.5 != 2
+        EXPECT_FALSE(add_res[1]);  // 2.0 + 1 == 3.0 != 2
+        EXPECT_FALSE(add_res[2]);  // 1e20 + 1 != 2
+
+        auto mod_expr = std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+            col,
+            proto::plan::OpType::Equal,
+            proto::plan::ArithOpType::Mod,
+            make_int64(0),
+            make_int64(2));
+        auto mod_res = eval_expr(mod_expr);
+        ASSERT_EQ(mod_res.size(), N);
+        EXPECT_FALSE(mod_res[0]);  // fmod(1.5, 2) == 1.5 != 0
+        EXPECT_TRUE(mod_res[1]);   // fmod(2.0, 2) == 0
+        EXPECT_TRUE(mod_res[2]);   // fmod(1e20, 2) == 0
+    }
+
+    // Integer array bitwise op with a float right_operand must reject and name
+    // the right operand rather than blaming ARRAY<INT64>.
+    {
+        auto bad_rhs_expr = std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+            long_col0,
+            proto::plan::OpType::Equal,
+            proto::plan::ArithOpType::BitAnd,
+            make_int64(0),
+            make_double(1.5));
+        try {
+            eval_expr(bad_rhs_expr);
+            FAIL() << "expected ExprInvalid for ARRAY<INT64> float bitwise rhs";
+        } catch (const milvus::SegcoreError& e) {
+            EXPECT_EQ(e.get_error_code(), ErrorCode::ExprInvalid) << e.what();
+            const std::string msg(e.what());
+            EXPECT_NE(msg.find("right operand"), std::string::npos) << msg;
+            EXPECT_EQ(msg.find("ARRAY<INT64>"), std::string::npos) << msg;
+        }
+    }
+
+    // Integer array bitwise op with a kFloatVal comparison target reads the
+    // element directly as int64_t, preserving INT64_MAX without double rounding
+    // overflow.
+    auto long_bit_expr = std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+        long_col0,
+        proto::plan::OpType::Equal,
+        proto::plan::ArithOpType::BitAnd,
+        make_double(1.0),
+        make_int64(1));
+    auto long_bit_res = eval_expr(long_bit_expr);
+    ASSERT_EQ(long_bit_res.size(), N);
+    EXPECT_TRUE(long_bit_res[0]);   // INT64_MAX & 1 == 1
+    EXPECT_FALSE(long_bit_res[1]);  // 4 & 1 == 0
+    EXPECT_TRUE(long_bit_res[2]);   // 5 & 1 == 1
+}
