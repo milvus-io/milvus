@@ -4619,6 +4619,20 @@ func TestSnapshotExportManager_TerminalCleanupAndRetention(t *testing.T) {
 	assert.False(t, ok)
 }
 
+func TestSnapshotExportChecker_LegacyJobWithoutEndTime(t *testing.T) {
+	job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+		JobId: 1, State: datapb.ExportSnapshotJobState_ExportSnapshotJobFailed,
+	}}
+	catalog := newSnapshotExportCatalogFake(job)
+	m, meta := newSnapshotExportWorkerTestManager(t, catalog)
+
+	m.checker.check()
+
+	_, exists := meta.GetJob(1)
+	require.True(t, exists)
+	require.Contains(t, catalog.jobs, int64(1))
+}
+
 func TestSnapshotExportManager_TerminalVisibilityUntilUnpin(t *testing.T) {
 	ctx := context.Background()
 	Params.Save(Params.DataCoordCfg.SnapshotRestorePinTTLSeconds.Key, "600")

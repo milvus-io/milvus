@@ -4354,6 +4354,22 @@ func TestSnapshotMeta_PinSnapshot_NotFound(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestSnapshotMeta_PinExpireAtMs_InvalidAndStalePins(t *testing.T) {
+	sm := CreateTestSnapshotMeta(t)
+	defer sm.Close()
+	sm.ensurePinMaps()
+	sm.pinID2SnapshotID.Insert(7001, 1)
+
+	for _, pinID := range []int64{0, -1, 7001} {
+		expiry, present := sm.PinExpireAtMs(pinID)
+		require.False(t, present)
+		require.Zero(t, expiry)
+	}
+
+	sm.SnapshotID2Info.Insert(1, &datapb.SnapshotInfo{Id: 1, PinIds: []int64{7002}})
+	require.False(t, sm.IsPinActive(7001))
+}
+
 func TestSnapshotMeta_PinSnapshot_WithTTL(t *testing.T) {
 	ctx := context.Background()
 
