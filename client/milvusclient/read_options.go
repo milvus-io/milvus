@@ -51,6 +51,7 @@ const (
 	spStrictGroupSize = `strict_group_size`
 	spOrderByFields   = `order_by_fields`
 	spTimezone        = `timezone`
+	spTimeFields      = `time_fields`
 	spGroupByFields   = `group_by_fields`
 )
 
@@ -79,6 +80,10 @@ type searchOption struct {
 	// Standalone search only: the server reads timezone from the hybrid main
 	// request params, not the sub-search params.
 	timezone string
+	// timeFields is a comma-separated list of time-field elements to extract
+	// from timestamptz fields, e.g. "year, month, day". Passed through verbatim
+	// in the search params; the server renders the listed components.
+	timeFields string
 	// orderByFields sorts search hits by the given scalar fields, each spec
 	// "fieldName" or "fieldName:asc" / "fieldName:desc" (default asc).
 	// Standalone search only: order_by is not supported for hybrid search.
@@ -475,6 +480,9 @@ func (opt *searchOption) Request() (*milvuspb.SearchRequest, error) {
 	if opt.timezone != "" {
 		request.SearchParams = appendSearchParam(request.SearchParams, spTimezone, opt.timezone)
 	}
+	if opt.timeFields != "" {
+		request.SearchParams = appendSearchParam(request.SearchParams, spTimeFields, opt.timeFields)
+	}
 	if len(opt.orderByFields) > 0 {
 		request.SearchParams = appendSearchParam(request.SearchParams, spOrderByFields, strings.Join(opt.orderByFields, ","))
 	}
@@ -600,6 +608,14 @@ func (opt *searchOption) WithRoundDecimal(roundDecimal int) *searchOption {
 // server reads timezone from the hybrid main request params.
 func (opt *searchOption) WithTimezone(timezone string) *searchOption {
 	opt.timezone = timezone
+	return opt
+}
+
+// WithTimeFields sets a comma-separated list of time-field elements to extract
+// from timestamptz output fields, e.g. "year, month, day". The server renders
+// the listed components into the result. Standalone search only.
+func (opt *searchOption) WithTimeFields(timeFields string) *searchOption {
+	opt.timeFields = timeFields
 	return opt
 }
 
@@ -745,6 +761,9 @@ type hybridSearchOption struct {
 	reranker       Reranker
 	functionScore  *entity.FunctionScore
 	functionChains []*functionchain.FunctionChain
+
+	timezone   string
+	timeFields string
 }
 
 func (opt *hybridSearchOption) WithConsistencyLevel(cl entity.ConsistencyLevel) *hybridSearchOption {
@@ -788,6 +807,23 @@ func (opt *hybridSearchOption) WithOutputFields(outputFields ...string) *hybridS
 
 func (opt *hybridSearchOption) WithReranker(reranker Reranker) *hybridSearchOption {
 	opt.reranker = reranker
+	return opt
+}
+
+// WithTimezone sets the IANA time zone ID used to render timestamptz output
+// fields. The default is the collection timezone. The timezone is carried in
+// the hybrid request rank params.
+func (opt *hybridSearchOption) WithTimezone(timezone string) *hybridSearchOption {
+	opt.timezone = timezone
+	return opt
+}
+
+// WithTimeFields sets a comma-separated list of time-field elements to extract
+// from timestamptz output fields, e.g. "year, month, day". The server renders
+// the listed components into the result. The time fields are carried in the
+// hybrid request rank params.
+func (opt *hybridSearchOption) WithTimeFields(timeFields string) *hybridSearchOption {
+	opt.timeFields = timeFields
 	return opt
 }
 
@@ -856,6 +892,12 @@ func (opt *hybridSearchOption) HybridRequest() (*milvuspb.HybridSearchRequest, e
 	if opt.offset > 0 {
 		params = append(params, &commonpb.KeyValuePair{Key: spOffset, Value: strconv.FormatInt(int64(opt.offset), 10)})
 	}
+	if opt.timezone != "" {
+		params = append(params, &commonpb.KeyValuePair{Key: spTimezone, Value: opt.timezone})
+	}
+	if opt.timeFields != "" {
+		params = append(params, &commonpb.KeyValuePair{Key: spTimeFields, Value: opt.timeFields})
+	}
 
 	r := &milvuspb.HybridSearchRequest{
 		FunctionChains:        chains,
@@ -908,6 +950,7 @@ type queryOption struct {
 	expr                       string
 	templateParams             map[string]any
 	timezone                   string
+	timeFields                 string
 	ignoreGrowing              bool
 	ignoreGrowingSet           bool
 	groupByFields              []string
@@ -930,6 +973,12 @@ func (opt *queryOption) Request() (*milvuspb.QueryRequest, error) {
 			opt.queryParams = make(map[string]string)
 		}
 		opt.queryParams[spTimezone] = opt.timezone
+	}
+	if opt.timeFields != "" {
+		if opt.queryParams == nil {
+			opt.queryParams = make(map[string]string)
+		}
+		opt.queryParams[spTimeFields] = opt.timeFields
 	}
 	if opt.ignoreGrowingSet {
 		if opt.queryParams == nil {
@@ -1026,6 +1075,14 @@ func (opt *queryOption) WithOutputFields(fieldNames ...string) *queryOption {
 // fields. The default is the collection timezone.
 func (opt *queryOption) WithTimezone(timezone string) *queryOption {
 	opt.timezone = timezone
+	return opt
+}
+
+// WithTimeFields sets a comma-separated list of time-field elements to extract
+// from timestamptz output fields, e.g. "year, month, day". The server renders
+// the listed components into the result.
+func (opt *queryOption) WithTimeFields(timeFields string) *queryOption {
+	opt.timeFields = timeFields
 	return opt
 }
 

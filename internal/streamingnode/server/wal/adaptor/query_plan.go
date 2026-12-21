@@ -2,7 +2,6 @@ package adaptor
 
 import (
 	"context"
-	"math"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
@@ -10,13 +9,11 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
-	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
@@ -362,15 +359,10 @@ func (w *walAdaptorImpl) buildPlannedQueryForLease(ctx context.Context, req *vie
 			planned.ExecutionSummary = &viewpb.ExecutionSummary{GlobalOptimizer: summary}
 		}
 	}
-	search := plan.GetLegacySearchRequest()
-	if search != nil && !search.GetIsAdvanced() && optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: search}, math.MaxInt) {
-		count := queryPlanSealedSegmentCount(plan, lease.View)
-		if count > 0 && optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: search}, int(count)) {
-			planned.ClientOptimizeInfo = &viewpb.QueryPlanClientOptimizeInfo{}
-			planned.ClientOptimizeInfo.SearchOptimization, err = readRuntime.SearchOptimizationInfo(search.GetFieldId(), count)
-			if err != nil {
-				return nil, err
-			}
+	if search := plan.GetLegacySearchRequest(); search != nil && !*skipSearch {
+		planned.ClientOptimizeInfo, err = searchOptimizationInfo(plan, lease.View, readRuntime)
+		if err != nil {
+			return nil, err
 		}
 	}
 	mlog.Debug(ctx, "query view plan created",
@@ -596,17 +588,47 @@ func queryPlanIncludesStreamingNode(view *viewpb.QueryViewOfShard, options query
 	)
 }
 
-// Count the intersection of each worker's selection and the search partition scope.
-// All selections need only partition lengths; partial selections scan IDs without
-// copying the View. Worker exclusions may also contain out-of-scope segments.
-func queryPlanSealedSegmentCount(plan *viewpb.QueryPlan, view *viewpb.QueryViewOfShard) uint32 {
-	partitions := typeutil.NewSet(plan.GetLegacySearchRequest().GetPartitionIDs()...)
+func searchOptimizationInfo(plan *viewpb.QueryPlan, view *viewpb.QueryViewOfShard, runtime *queryresource.ReadRuntime) (*viewpb.QueryPlanClientOptimizeInfo, error) {
+	search := plan.GetLegacySearchRequest()
+	if !search.GetIsAdvanced() {
+		count, rows := queryPlanSealedSegmentStats(plan, view, search.GetPartitionIDs(), -1)
+		info, err := runtime.SearchOptimizationInfo(search.GetFieldId(), count, rows)
+		if err != nil {
+			return nil, err
+		}
+		return &viewpb.QueryPlanClientOptimizeInfo{SearchOptimization: info}, nil
+	}
+
+	infos := make([]*viewpb.SearchOptimizationInfo, len(search.GetSubReqs()))
+	for i, sub := range search.GetSubReqs() {
+		if sub == nil || sub.GetSkip() {
+			infos[i] = &viewpb.SearchOptimizationInfo{}
+			continue
+		}
+		count, rows := queryPlanSealedSegmentStats(plan, view, sub.GetPartitionIDs(), i)
+		info, err := runtime.SearchOptimizationInfo(sub.GetFieldId(), count, rows)
+		if err != nil {
+			return nil, err
+		}
+		infos[i] = info
+	}
+	return &viewpb.QueryPlanClientOptimizeInfo{SubSearchOptimizations: infos}, nil
+}
+
+// Only partitions contributing selected segments must have complete row counts.
+func queryPlanSealedSegmentStats(plan *viewpb.QueryPlan, view *viewpb.QueryViewOfShard, partitionIDs []int64, subIndex int) (uint32, []int64) {
+	partitions := typeutil.NewSet(partitionIDs...)
 	selectedNodes := make(map[int64]*viewpb.SegmentSelection, len(plan.GetWorkNodes()))
 	for _, node := range plan.GetWorkNodes() {
 		if qn := node.GetQueryNode(); qn != nil {
-			selectedNodes[qn.GetNodeId()] = node.GetSegmentSelection()
+			selection := node.GetSegmentSelection()
+			if subIndex >= 0 && len(node.GetSubSelections()) == len(plan.GetLegacySearchRequest().GetSubReqs()) {
+				selection = node.GetSubSelections()[subIndex]
+			}
+			selectedNodes[qn.GetNodeId()] = selection
 		}
 	}
+	var rows []int64
 	var count uint32
 	for _, qn := range view.GetQueryNode() {
 		selection, selected := selectedNodes[qn.GetNodeId()]
@@ -618,16 +640,26 @@ func queryPlanSealedSegmentCount(plan *viewpb.QueryPlan, view *viewpb.QueryViewO
 			if partitions.Len() != 0 && !partitions.Contain(part.GetPartitionId()) {
 				continue
 			}
+			complete := len(part.SegmentRowCounts) == len(part.SegmentIds)
 			if selection.GetMode() == viewpb.SegmentSelection_All {
-				count += uint32(len(part.GetSegmentIds()))
+				count += uint32(len(part.SegmentIds))
+				if complete {
+					rows = append(rows, part.SegmentRowCounts...)
+				}
 				continue
 			}
-			for _, id := range part.GetSegmentIds() {
+			for i, id := range part.SegmentIds {
 				if accepts(id) {
 					count++
+					if complete {
+						rows = append(rows, part.SegmentRowCounts[i])
+					}
 				}
 			}
 		}
 	}
-	return count
+	if len(rows) != int(count) {
+		rows = nil
+	}
+	return count, rows
 }

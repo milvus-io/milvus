@@ -675,10 +675,9 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 		if req.GetDropped() {
 			operators = append(operators, meta.UpdateStatusOperator(req.GetSegmentID(), commonpb.SegmentState_Dropped))
 		} else if req.GetFlushed() {
-			// keep the original SegmentMeta persistence semantics: when sort
-			// compaction is enabled, a flushed non-L0 Segment stays invisible
-			// until its sorted output replaces it (see data_view.md TODO).
-			if meta.EnableSortCompaction() && req.GetSegLevel() != datapb.SegmentLevel_L0 {
+			// An indexed flush keeps its original row order and segment ID.
+			// Only the physical sort path waits for a replacement segment.
+			if meta.NeedsFlushSort(s.meta.GetCollection(req.GetCollectionID()), req.GetSegLevel()) {
 				operators = append(operators, meta.SetSegmentIsInvisible(req.GetSegmentID(), true))
 			}
 			// set segment to SegmentState_Flushed
@@ -2219,8 +2218,7 @@ func (s *Server) NotifyDropPartition(ctx context.Context, channel string, collec
 		mlog.String("channelname", channel),
 		mlog.FieldCollectionID(collectionID),
 		mlog.Any("partitionID", partitionIDs))
-	// release all segments of the partition.
-	if err := s.meta.DropSegmentsOfPartition(ctx, partitionIDs); err != nil {
+	if err := s.meta.DropPartitionSegmentsInChannel(ctx, channel, partitionIDs); err != nil {
 		return err
 	}
 	// The SegmentMeta mutation is committed (segments Dropped); reconcile the

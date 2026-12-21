@@ -26,6 +26,10 @@ func PackQueryViewFieldIndexInfo(definition *indexpb.IndexInfo, artifact *indexp
 			params[kv.GetKey()] = kv.GetValue()
 		}
 	}
+	delete(params, common.PKIndexTypeKey)
+	if indexparams.IsPKLookupArtifact(artifact.GetIndexID(), definition.GetFieldID(), artifact.GetIndexType()) {
+		params[common.PKIndexTypeKey] = common.PKIndexTypeSTLSort
+	}
 	// Legacy row domain belongs to the physical artifact, not the index definition.
 	for _, kv := range artifact.GetIndexParams() {
 		if kv.GetKey() == common.LegacyRowDomainKey {

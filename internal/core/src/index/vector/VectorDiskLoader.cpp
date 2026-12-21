@@ -17,9 +17,7 @@
 #include "common/OpContext.h"
 #include "storage/LocalFileIOPool.h"
 #include "index/vector/VectorDiskLoader.h"
-#include "index/LegacyIndexLoad.h"
-#include "index/SingleCellIndexStorageTranslator.h"
-#include "cachinglayer/Manager.h"
+#include "index/vector/VectorLoadExecution.h"
 #include "knowhere/index/index_factory.h"
 #include "index/vector/VectorLoadUtils.h"
 
@@ -334,6 +332,7 @@ MakeEngine(const RuntimeParams& params,
 // deserialize one reader.
 folly::coro::Task<std::unique_ptr<KnowhereEngine>>
 OpenEngine(bool use_async,
+           folly::Executor* executor,
            storage::FileSource& source,
            const RuntimeParams& params,
            const DiskOpenOptions& open_options,
@@ -347,7 +346,7 @@ OpenEngine(bool use_async,
     std::optional<KnowhereEngine> owned_engine;
     bool stream_backend = false;
     {
-        auto local_io = [&] {
+        auto engine_task = [&] {
             local_handle = source.OpenDiskEngineFiles(
                 storage::DiskEngineFileMode::LocalFiles, plan.engine_names);
             selected_handle = local_handle;
@@ -367,11 +366,7 @@ OpenEngine(bool use_async,
                 selected_handle = stream_handle;
             }
         };
-        if (use_async) {
-            co_await storage::RunLocalFileIOAsync(local_io, priority);
-        } else {
-            local_io();
-        }
+        co_await RunVectorEngineTask(executor, engine_task);
     }
     auto& engine = *owned_engine;
     const auto prefix = selected_handle->LocalPrefix();
@@ -383,26 +378,24 @@ OpenEngine(bool use_async,
             use_async, source, plan, params, prefix, validity_bytes);
     }
 
+    auto import_validity =
+        [&](const knowhere::LoadOptions& options) -> folly::coro::Task<void> {
+        if (options.validity.has_value()) {
+            auto engine_task = [&] {
+                const auto status = engine.native_index.ImportValidity(
+                    *options.validity, options.mmap);
+                if (status != knowhere::Status::success) {
+                    ThrowDeserializeError(status);
+                }
+            };
+            co_await RunVectorEngineTask(executor, engine_task);
+        }
+    };
     if (plan.state == ArtifactState::EmptyEmbeddingList) {
         auto empty = co_await DecodeEmptyEmbeddingList(use_async, source);
         engine.SetDim(empty.dim);
         engine.SetEmptyEmbListOffsets(std::move(empty.offsets));
-        if (input.validity.has_value()) {
-            {
-                auto local_io = [&] {
-                    const auto status = engine.native_index.ImportValidity(
-                        *input.validity, input.mmap);
-                    if (status != knowhere::Status::success) {
-                        ThrowDeserializeError(status);
-                    }
-                };
-                if (use_async && params.id_map_mmap.Any()) {
-                    co_await storage::RunLocalFileIOAsync(local_io, priority);
-                } else {
-                    local_io();
-                }
-            }
-        }
+        co_await import_validity(input);
         ValidateLoadedDimension(params,
                                 engine.Dim(),
                                 DimensionSource::PersistedArtifact,
@@ -414,22 +407,7 @@ OpenEngine(bool use_async,
                       "dim");
         }
         engine.SetDim(*params.runtime_dim);
-        if (input.validity.has_value()) {
-            {
-                auto local_io = [&] {
-                    const auto status = engine.native_index.ImportValidity(
-                        *input.validity, input.mmap);
-                    if (status != knowhere::Status::success) {
-                        ThrowDeserializeError(status);
-                    }
-                };
-                if (use_async && params.id_map_mmap.Any()) {
-                    co_await storage::RunLocalFileIOAsync(local_io, priority);
-                } else {
-                    local_io();
-                }
-            }
-        }
+        co_await import_validity(input);
         ValidateLoadedDimension(params,
                                 engine.Dim(),
                                 DimensionSource::RuntimeMetadata,
@@ -486,18 +464,14 @@ OpenEngine(bool use_async,
                 needs_external_validity =
                     requirements.value().needs_external_validity;
             };
-            if (use_async) {
-                co_await storage::RunLocalFileIOAsync(inspect, priority);
-            } else {
-                inspect();
-            }
+            co_await RunVectorEngineTask(executor, inspect);
             if (needs_external_validity) {
                 input = co_await ReadValidity(
                     use_async, source, plan, params, prefix, validity_bytes);
             }
         }
         {
-            auto local_io = [&] {
+            auto engine_task = [&] {
                 const auto status = engine.native_index.Deserialize(
                     knowhere::BinarySet{}, config, input);
                 selected_handle->RethrowFirstFailure();
@@ -510,11 +484,7 @@ OpenEngine(bool use_async,
                     ThrowDeserializeError(status);
                 }
             };
-            if (use_async) {
-                co_await storage::RunLocalFileIOAsync(local_io, priority);
-            } else {
-                local_io();
-            }
+            co_await RunVectorEngineTask(executor, engine_task);
         }
         engine.SetDim(engine.native_index.Dim());
         ValidateLoadedDimension(params,
@@ -558,19 +528,13 @@ VectorDiskLoader::Load(milvus::OpContext* context,
         cache_config.meta.support_eviction = false;
     }
     const auto open_options = ParseOpenOptions(options_.params, params);
-    const bool use_async = source_->use_async;
     auto source = std::move(*source_);
     source_.reset();
-    auto load = [source = std::move(source),
-                 options = options_](OpContext* ctx) mutable {
-        return RunLegacyLoad<std::unique_ptr<KnowhereEngine>>(
-            source, options, &LoadEngine, ctx);
-    };
-    auto slot =
-        cachinglayer::Manager::GetInstance().CreateCacheSlot<KnowhereEngine>(
-            std::make_unique<SingleCellIndexStorageTranslator<KnowhereEngine>>(
-                std::move(cache_config), use_async, std::move(load)),
-            context);
+    auto slot = CreateVectorSlot(std::move(source),
+                                 std::move(options_),
+                                 std::move(cache_config),
+                                 context,
+                                 &LoadEngine);
     return std::make_shared<VectorIndex>(std::move(slot),
                                          params.physical_type,
                                          params.index_type,
@@ -589,7 +553,8 @@ VectorDiskLoader::DeriveCaps(const Config& index_meta) {
 folly::coro::Task<std::unique_ptr<KnowhereEngine>>
 VectorDiskLoader::LoadEngine(storage::FileSource& source,
                              const storage::LoadOptions& opts,
-                             bool use_async) {
+                             bool use_async,
+                             folly::Executor* executor) {
     auto params = ParseDiskLoadMetadata(opts.params);
     const auto open_options = ParseOpenOptions(opts.params, params);
     ParseIdMapMmapMetadata(opts.params, params);
@@ -599,7 +564,7 @@ VectorDiskLoader::LoadEngine(storage::FileSource& source,
     }
     const auto plan = PlanEntries(source, params);
     co_return co_await OpenEngine(
-        use_async, source, params, open_options, plan, opts);
+        use_async, executor, source, params, open_options, plan, opts);
 }
 
 std::vector<std::string>

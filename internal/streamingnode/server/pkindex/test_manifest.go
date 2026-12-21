@@ -14,17 +14,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build test
+
 package pkindex
 
 import (
+	"fmt"
+
 	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
 )
 
-// fakeManifest is a manifest of one vchannel as a fake manifest service
+// fakeManifest aliases FakeManifest for in-package tests.
+type fakeManifest = FakeManifest
+
+// FakeManifest is a manifest of one vchannel as a fake manifest service
 // keeps it. Tests use it to fake a Committer.
-type fakeManifest struct {
+type FakeManifest struct {
 	View ManifestView
 	// LastFlushTerm is the term of the last flush that changed the manifest.
 	LastFlushTerm int64
@@ -34,13 +41,15 @@ type fakeManifest struct {
 }
 
 // clone returns a copy of m that shares no slice with m.
-func (m *fakeManifest) clone() *fakeManifest {
+func (m *FakeManifest) clone() *FakeManifest {
 	c := *m
 	c.View.SSTs = append([]sst.Info(nil), m.View.SSTs...)
 	return &c
 }
 
-// fakeFlush applies a flush to cur (nil when the vchannel has no manifest),
+var fakeFlush = FakeFlush
+
+// FakeFlush applies a flush to cur (nil when the vchannel has no manifest),
 // with the rules of the manifest service. assigned is the term of the
 // pchannel meta of the streaming coordinator, and basePath the SST base path
 // of a new manifest. It returns the manifest after the flush and whether the
@@ -54,7 +63,7 @@ func (m *fakeManifest) clone() *fakeManifest {
 //   - a table that is in cur or listed twice: ErrRejected,
 //   - a table at or below cur.MaxReclaimedSSTID: ErrSSTReclaimed,
 //   - else the next version with the new tables in front.
-func fakeFlush(cur *fakeManifest, assigned int64, args FlushArgs, basePath string) (*fakeManifest, bool, error) {
+func FakeFlush(cur *FakeManifest, assigned int64, args FlushArgs, basePath string) (*FakeManifest, bool, error) {
 	if args.PChannelTerm < assigned {
 		return nil, false, errors.Wrapf(ErrFenced, "vchannel %s: assigned term %d, flush term %d", args.VChannel, assigned, args.PChannelTerm)
 	}
@@ -62,7 +71,7 @@ func fakeFlush(cur *fakeManifest, assigned int64, args FlushArgs, basePath strin
 		return nil, false, errors.Wrapf(ErrRejected, "vchannel %s: term %d is not the assigned term", args.VChannel, args.PChannelTerm)
 	}
 	if cur == nil {
-		cur = &fakeManifest{View: ManifestView{SSTBasePath: basePath}}
+		cur = &FakeManifest{View: ManifestView{SSTBasePath: basePath}}
 	}
 	if args.CheckpointTimeTick <= cur.View.CheckpointTimeTick {
 		if args.PChannelTerm != cur.LastFlushTerm {
@@ -91,4 +100,17 @@ func fakeFlush(cur *fakeManifest, assigned int64, args FlushArgs, basePath strin
 	next.View.CheckpointTimeTick = args.CheckpointTimeTick
 	next.View.SSTs = append(append([]sst.Info(nil), args.AddSSTs...), cur.View.SSTs...)
 	return next, true, nil
+}
+
+// FakeRecoveryManifest returns the RecoveryManifest of a vchannel's
+// FakeManifest (nil when the vchannel has none).
+func FakeRecoveryManifest(vchannel string, cur *FakeManifest) RecoveryManifest {
+	if cur == nil {
+		return RecoveryManifest{}
+	}
+	return RecoveryManifest{
+		Found:   true,
+		Version: cur.View.Version,
+		BodyKey: fmt.Sprintf("manifest/%s/v%d", vchannel, cur.View.Version),
+	}
 }

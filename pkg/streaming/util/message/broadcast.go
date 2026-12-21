@@ -1,9 +1,12 @@
 package message
 
 import (
+	"reflect"
+
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -51,6 +54,34 @@ func decodeBroadcastAckMode(pb *messagespb.BroadcastHeader) BroadcastAckMode {
 	default:
 		panic(merr.Wrapf(merr.ErrServiceUnimplemented, "unsupported broadcast ACK mode %d", mode))
 	}
+}
+
+// BroadcastCollectionID reads the target ID without decoding the body. Import
+// carries its collection identity in the business VChannels instead of the header.
+func BroadcastCollectionID(msg BroadcastMutableMessage) int64 {
+	if msg.MessageType() == MessageTypeImport {
+		for _, ch := range msg.BroadcastHeader().VChannels {
+			if _, id, _, err := funcutil.ParseVChannel(ch); err == nil {
+				return id
+			}
+		}
+		return 0
+	}
+	typ, ok := GetSerializeType(msg.MessageTypeWithVersion())
+	if !ok {
+		return 0
+	}
+	header, ok := reflect.New(typ.HeaderType.Elem()).Interface().(interface {
+		proto.Message
+		GetCollectionId() int64
+	})
+	if !ok {
+		return 0
+	}
+	if err := readMessageHeader(msg, header); err != nil {
+		panic(err)
+	}
+	return header.GetCollectionId()
 }
 
 // IsAckBarrier identifies the common bidirectional Flush/ACK protocol.
@@ -105,6 +136,9 @@ func (br *BroadcastResult[H, B]) GetVChannelsWithoutControlChannel() []string {
 
 // AppendResult is the result of append operation.
 type AppendResult struct {
+	// DataView is borrowed for the duration of AckAll only.
+	DataView               func() *viewpb.DataViewOfCollection
+	AckDataVersion         *viewpb.DataVersion
 	MessageID              MessageID
 	LastConfirmedMessageID MessageID
 	TimeTick               uint64

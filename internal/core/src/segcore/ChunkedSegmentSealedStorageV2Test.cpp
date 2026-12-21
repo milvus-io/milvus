@@ -46,6 +46,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <set>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -81,6 +82,7 @@
 #include "exec/Task.h"
 #include "exec/expression/EvalCtx.h"
 #include "exec/expression/Expr.h"
+#include "exec/expression/ExprBatchTestUtils.h"
 #include "expr/ITypeExpr.h"
 #include "filemanager/InputStream.h"
 #include "futures/Executor.h"
@@ -127,6 +129,7 @@
 #include "test_utils/GenExprProto.h"
 #include "test_utils/ManifestTestUtil.h"
 #include "test_utils/cachinglayer_test_utils.h"
+#include "test_utils/skip_metrics_test_utils.h"
 
 using namespace milvus;
 using namespace milvus::segcore;
@@ -1144,7 +1147,7 @@ TEST_P(TestLazyManifest, StructOffsetsBuiltBeforePublicationAndDoNotReloadRaw) {
     const auto& source =
         plan->diff.struct_offsets_to_build.begin()->second.source;
     ASSERT_TRUE(source.has_value());
-    EXPECT_EQ(source.value(), label);
+    EXPECT_EQ(source->get(), label.get());
     const auto deferred = DeferredFields(plan->diff);
     EXPECT_TRUE(deferred.contains(ordinary));
     EXPECT_FALSE(deferred.contains(label));
@@ -5298,20 +5301,7 @@ LoadSkipMeasureV2Segment(const std::shared_ptr<Schema>& schema,
     return segment;
 }
 
-class DriverPrefetchGuard {
- public:
-    explicit DriverPrefetchGuard(bool enabled)
-        : old_(milvus::ENABLE_DRIVER_PREFETCH.load()) {
-        milvus::SetDefaultDriverPrefetchEnable(enabled);
-    }
-
-    ~DriverPrefetchGuard() {
-        milvus::SetDefaultDriverPrefetchEnable(old_);
-    }
-
- private:
-    bool old_;
-};
+using milvus::test::DriverPrefetchGuard;
 
 class ParquetStatsSkipIndexGuard {
  public:
@@ -6050,6 +6040,143 @@ TEST(SkipIndexPr51441, ConjunctBitmapInputStaysAlignedAcrossPrunedCells) {
     (void)fs->DeleteDir(root);
 }
 
+// Driver prefetch (off by default) through the real search path: Search ->
+// ExecPlanNodeVisitor -> Task/Driver, on a manifest segment whose raw vectors
+// are loaded lazily and are cold before the first query. With prefetch on,
+// MvccNode prefetches the timestamp column and VectorSearchNode the raw
+// vectors (no vector index is loaded) on the prefetch pool. The query
+// timestamp hides later inserts and one of two deletes, so MvccNode changes
+// the result, and the result must be the same with and without prefetch.
+TEST_P(TestLazyManifest, DriverPrefetchSearchMatchesNoPrefetch) {
+    LazyColumnGroupGuard lazy_group_guard(true);
+    auto warmup_policies =
+        milvus::cachinglayer::TieredStorageConfig::GetInstance()
+            .warmup_policies();
+    warmup_policies.vectorFieldCacheWarmupPolicy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+    CacheWarmupPolicyGuard warmup_guard(warmup_policies);
+
+    constexpr int64_t kNumRows = 1000;
+    constexpr int64_t kDim = 4;
+    constexpr Timestamp kQueryTs = 601;
+    auto schema = GenChunkedSegmentTestSchema(GetParam());
+    auto vec = schema->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, kDim, knowhere::metric::L2);
+    const auto base_path =
+        UniqueManifestTestPath(std::string("driver_prefetch_search_") +
+                               (GetParam() ? "varchar" : "int64"));
+    auto fs = milvus::segcore::GetDefaultArrowFileSystem();
+    StorageV2TempDirGuard dir_guard(fs, base_path);
+    milvus::test::V3SegmentTestData test_data(
+        schema,
+        1,
+        kNumRows,
+        kDim,
+        TestLocalPath,
+        base_path,
+        LazyManifestTestGroupPattern(schema));
+    auto segment = CreateV3ManifestSegment(
+        test_data, 3196 + (GetParam() ? 100 : 0), 0, schema);
+
+    // Row i has the insert timestamp i and int64 value i; delete the rows
+    // [0, 100) before the query timestamp and [100, 150) after it.
+    auto dataset = DataGen(schema, kNumRows, 42);
+    const auto pk_fid = schema->get_primary_field_id().value();
+    auto delete_rows = [&](int64_t begin, int64_t end, Timestamp timestamp) {
+        auto ids = std::make_unique<IdArray>();
+        if (GetParam()) {
+            auto pks = dataset.get_col<std::string>(pk_fid);
+            for (int64_t row = begin; row < end; ++row) {
+                ids->mutable_str_id()->add_data(pks[row]);
+            }
+        } else {
+            auto pks = dataset.get_col<int64_t>(pk_fid);
+            for (int64_t row = begin; row < end; ++row) {
+                ids->mutable_int_id()->add_data(pks[row]);
+            }
+        }
+        std::vector<Timestamp> timestamps(end - begin, timestamp);
+        LoadDeletedRecordInfo info = {
+            timestamps.data(), ids.get(), end - begin};
+        segment->LoadDeletedRecord(info);
+    };
+    delete_rows(0, 100, 300);
+    delete_rows(100, 150, 900);
+
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+    ASSERT_EQ(runtime->fields.count(TimestampFieldID), 1);
+    auto vector_column =
+        std::dynamic_pointer_cast<ProxyChunkColumn>(runtime->fields.at(vec));
+    ASSERT_NE(vector_column, nullptr);
+    ASSERT_TRUE(vector_column->IsLazy());
+    ASSERT_FALSE(vector_column->IsMaterialized());
+    auto timestamps = std::make_shared<PrefetchWorkerRecordingColumn>(
+        runtime->fields.at(TimestampFieldID));
+    auto vectors = std::make_shared<PrefetchWorkerRecordingColumn>(
+        runtime->fields.at(vec));
+    runtime->fields.insert_or_assign(TimestampFieldID, timestamps);
+    runtime->fields.insert_or_assign(vec, vectors);
+    sealed->TestPublishRuntimeResourceState(std::move(runtime));
+
+    ScopedSchemaHandle handle(*schema);
+    auto plan_bytes =
+        handle.ParseSearch("int64 % 2 == 0", "vec", kNumRows, "L2");
+    auto plan = query::CreateSearchPlanByExpr(
+        schema, plan_bytes.data(), plan_bytes.size());
+    auto ph_group_raw = CreatePlaceholderGroup(1, kDim, 1024);
+    auto ph_group = query::ParsePlaceholderGroup(
+        plan.get(), ph_group_raw.SerializeAsString());
+    auto search = [&](bool driver_prefetch) {
+        DriverPrefetchGuard prefetch_guard(driver_prefetch);
+        return segment->Search(plan.get(), ph_group.get(), kQueryTs);
+    };
+    std::set<int64_t> expected;
+    for (int64_t row = 100; row < kQueryTs; row += 2) {
+        expected.insert(row);
+    }
+    auto hits = [](const SearchResult& result) {
+        std::set<int64_t> rows;
+        for (auto offset : result.seg_offsets_) {
+            if (offset != INVALID_SEG_OFFSET) {
+                rows.insert(offset);
+            }
+        }
+        return rows;
+    };
+    auto all_chunks = [](const ChunkStorage& column) {
+        std::set<int64_t> ids;
+        for (int64_t id = 0; id < column.num_chunks(); ++id) {
+            ids.insert(id);
+        }
+        return ids;
+    };
+
+    // Search with prefetch first: the vectors are still cold, so the prefetch
+    // has real loading to do. A failing prefetch fails this search only; the
+    // search without prefetch below still runs.
+    std::unique_ptr<SearchResult> with_prefetch;
+    EXPECT_NO_THROW(with_prefetch = search(true));
+    const auto timestamp_requests = timestamps->WorkerRequests();
+    const auto vector_requests = vectors->WorkerRequests();
+
+    auto without_prefetch = search(false);
+    ASSERT_NE(without_prefetch, nullptr);
+    EXPECT_EQ(hits(*without_prefetch), expected);
+    EXPECT_EQ(timestamps->WorkerRequests(), timestamp_requests);
+    EXPECT_EQ(vectors->WorkerRequests(), vector_requests);
+
+    ASSERT_NE(with_prefetch, nullptr);
+    EXPECT_EQ(with_prefetch->seg_offsets_, without_prefetch->seg_offsets_);
+    EXPECT_EQ(with_prefetch->distances_, without_prefetch->distances_);
+    // Both operators requested every chunk of their column on the pool.
+    EXPECT_GE(timestamp_requests, 1);
+    EXPECT_EQ(timestamps->WorkerChunkIds(), all_chunks(*timestamps));
+    EXPECT_GE(vector_requests, 1);
+    EXPECT_EQ(vectors->WorkerChunkIds(), all_chunks(*vectors));
+}
+
 namespace {
 
 // A 2.6.0/2.6.1 StorageV2 segment: every column in column group 0 and no
@@ -6626,6 +6753,8 @@ TEST(LazyManifest, OrdinaryStructAddedChildRequiresRefreshedManifest) {
     ASSERT_TRUE(segment.HasFieldInLoadedManifest(FieldId(201)));
     ASSERT_FALSE(segment.HasFieldInLoadedManifest(FieldId(202)));
     ASSERT_FALSE(segment.HasFieldInLoadedManifest(FieldId(203)));
+    auto before_refresh =
+        segment.ToPublishedState(segment.CaptureReadSnapshot());
     auto expect_child = [&](int64_t id, int64_t expected) {
         int64_t offset = 0;
         auto result = segment.bulk_subscript(nullptr, FieldId(id), &offset, 1);
@@ -6721,6 +6850,12 @@ TEST(LazyManifest, OrdinaryStructAddedChildRequiresRefreshedManifest) {
     segment.Reopen(&ctx, info);
     EXPECT_TRUE(segment.HasFieldInLoadedManifest(FieldId(202)));
     EXPECT_TRUE(segment.HasFieldInLoadedManifest(FieldId(203)));
+    EXPECT_TRUE(segment.HasFieldInLoadedManifestFromState(*before_refresh,
+                                                          FieldId(201)));
+    EXPECT_FALSE(segment.HasFieldInLoadedManifestFromState(*before_refresh,
+                                                           FieldId(202)));
+    EXPECT_FALSE(segment.HasFieldInLoadedManifestFromState(*before_refresh,
+                                                           FieldId(203)));
     expect_child(201, 11);
     expect_child(202, 12);
 

@@ -740,6 +740,27 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         int64_t count,
         const std::vector<std::string>& dynamic_field_names) const;
 
+    // All entry checks for a request must use the same published version.
+    void
+    ValidateSchemaCompatibilityFromState(const PublishedSegmentState& state,
+                                         const SchemaPtr& plan_schema) const;
+
+    void
+    ValidateLogicalFieldsFromState(const PublishedSegmentState& state,
+                                   const std::vector<FieldId>& fields) const;
+
+    static bool
+    HasFieldInLoadedManifestFromState(const PublishedSegmentState& state,
+                                      FieldId field_id);
+
+    bool
+    FieldAccessibleFromState(const PublishedSegmentState& state,
+                             FieldId field_id) const;
+
+    void
+    CheckSearchFromState(const PublishedSegmentState& state,
+                         const query::Plan* plan) const;
+
     // Rebind a request-scoped SegmentReadSnapshot to the concrete published
     // state, sharing the snapshot's shared_ptr ownership (one ref-count bump)
     // and avoiding a second reference to the published state. Returns nullptr
@@ -2079,6 +2100,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     // (Phase 4): the per-field fill chain reads one pinned snapshot end to end
     // instead of re-capturing the published state per helper. Public entry
     // points keep their frozen signatures and delegate with a fresh capture.
+    bool
+    HasIndexFromState(const PublishedSegmentState& state,
+                      FieldId field_id) const;
+
     bool
     HasFieldDataFromState(const PublishedSegmentState& state,
                           FieldId field_id) const;

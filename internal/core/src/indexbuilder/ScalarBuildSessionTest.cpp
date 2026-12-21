@@ -11,6 +11,7 @@
 
 #include "index/test_utils/IndexCacheTestUtils.h"
 
+#include <arrow/api.h>
 #include <arrow/builder.h>
 #include <gtest/gtest.h>
 
@@ -44,11 +45,18 @@
 #include "index/scalar/json/JsonProjectedIndexLoad.h"
 #include "indexbuilder/BuildSession.h"
 #include "indexbuilder/IndexBuildCapiAdapter.h"
+#include "milvus-storage/column_groups.h"
+#include "milvus-storage/common/config.h"
+#include "milvus-storage/common/constants.h"
+#include "milvus-storage/properties.h"
+#include "milvus-storage/transaction/transaction.h"
+#include "milvus-storage/writer.h"
 #include "storage/InsertData.h"
 #include "storage/PayloadReader.h"
 #include "storage/Util.h"
 #include "simdjson/padded_string.h"
 #include "storage/artifact/LocalDirectory.h"
+#include "storage/loon_ffi/util.h"
 
 namespace milvus::indexbuilder {
 namespace {
@@ -127,12 +135,116 @@ class ScalarBuildSessionTest : public ::testing::Test {
         options.params = params;
         options.params = index::AnnotateJsonProjectionCompleteness(
             params, source.Directory(), source.Metadata());
+        const auto& field_schema = context.fieldDataMeta.field_schema;
+        if (field_schema.data_type() == proto::schema::DataType::Array) {
+            options.params[index::ELEMENT_NULLABLE] =
+                field_schema.element_nullable();
+        }
         return index::LoaderRegistry::Instance()
             .Lookup(resolved_family)
             .Load({index::OpenedIndexSource{std::move(source)},
                    std::move(options),
                    milvus::index::test::TestIndexCacheConfig()})
             ->CreateReader(nullptr);
+    }
+
+    proto::indexcgo::BuildIndexInfo
+    StructScalarInfo(const char* index_type,
+                     int64_t num_rows,
+                     const std::string& name = "items[scores]",
+                     bool nullable = true) const {
+        auto info = Info(DataType::ARRAY, index_type);
+        info.set_num_rows(num_rows);
+        info.set_current_scalar_index_version(6);
+        auto* field = info.mutable_field_schema();
+        field->set_name(name);
+        field->set_nullable(nullable);
+        field->set_element_type(proto::schema::DataType::Int64);
+        field->set_element_nullable(true);
+        return info;
+    }
+
+    struct ManifestFixture {
+        std::string path;
+        std::shared_ptr<milvus_storage::api::Properties> props;
+    };
+
+    ManifestFixture
+    WriteInt64ListManifest(
+        const std::string& dir_suffix,
+        const std::vector<std::optional<std::vector<std::optional<int64_t>>>>&
+            rows,
+        int64_t batch_max_rows = 1024) const {
+        auto value_builder = std::make_shared<arrow::Int64Builder>();
+        arrow::ListBuilder list_builder(arrow::default_memory_pool(),
+                                        value_builder);
+        for (const auto& row : rows) {
+            if (!row.has_value()) {
+                EXPECT_TRUE(list_builder.AppendNull().ok());
+                continue;
+            }
+            EXPECT_TRUE(list_builder.Append().ok());
+            for (const auto& elem : *row) {
+                EXPECT_TRUE(elem.has_value()
+                                ? value_builder->Append(*elem).ok()
+                                : value_builder->AppendNull().ok());
+            }
+        }
+        std::shared_ptr<arrow::Array> list_array;
+        EXPECT_TRUE(list_builder.Finish(&list_array).ok());
+
+        const auto base = root_->Path() + dir_suffix;
+        auto schema = arrow::schema(
+            {arrow::field("101",
+                          list_array->type(),
+                          true,
+                          arrow::key_value_metadata(
+                              {milvus_storage::ARROW_FIELD_ID_KEY}, {"101"}))});
+        auto props = std::make_shared<milvus_storage::api::Properties>();
+        milvus_storage::api::SetValue(
+            *props, PROPERTY_FS_STORAGE_TYPE, LOON_FS_TYPE_LOCAL);
+        milvus_storage::api::SetValue(
+            *props, PROPERTY_FS_ROOT_PATH, kLoonLocalFSRootPath);
+        EXPECT_FALSE(milvus_storage::api::SetValue(
+                         *props,
+                         PROPERTY_READER_RECORD_BATCH_MAX_ROWS,
+                         std::to_string(batch_max_rows).c_str())
+                         .has_value());
+        milvus_storage::api::SetValue(*props,
+                                      PROPERTY_WRITER_POLICY,
+                                      LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED);
+        milvus_storage::api::SetValue(
+            *props, PROPERTY_WRITER_SCHEMA_BASE_PATTERNS, "101");
+        auto policy =
+            milvus_storage::api::ColumnGroupPolicy::create_column_group_policy(
+                props, schema);
+        EXPECT_TRUE(policy.ok()) << policy.status();
+        auto writer = milvus_storage::api::Writer::create(
+            base, schema, std::move(policy).ValueOrDie(), props);
+        for (int64_t start = 0; start < list_array->length();
+             start += batch_max_rows) {
+            auto slice = list_array->Slice(start, batch_max_rows);
+            EXPECT_TRUE(writer
+                            ->write(arrow::RecordBatch::Make(
+                                schema, slice->length(), {slice}))
+                            .ok());
+        }
+        auto groups = writer->close();
+        EXPECT_TRUE(groups.ok()) << groups.status();
+
+        auto fs =
+            AdaptBuildIndexInfo(StructScalarInfo(index::BITMAP_INDEX_TYPE, 0),
+                                BuildPurpose::ScalarIndex)
+                .file_manager_context.fs;
+        auto txn_res =
+            milvus_storage::api::transaction::Transaction::Open(fs, base);
+        EXPECT_TRUE(txn_res.ok()) << txn_res.status();
+        auto txn = std::move(txn_res).ValueOrDie();
+        txn->AppendFiles(*groups.ValueOrDie());
+        auto ver = txn->Commit();
+        EXPECT_TRUE(ver.ok()) << ver.status();
+        return {Config{{"base_path", base}, {"ver", ver.ValueOrDie()}}.dump(),
+                std::move(props)};
     }
 
     std::shared_ptr<storage::LocalDirectory> root_;
@@ -707,6 +819,140 @@ TEST_F(ScalarBuildSessionTest, JsonIndexBuildsWithEmptyValidDocument) {
             EXPECT_EQ(exists.count(), rows - 2);
         }
     }
+}
+
+TEST_F(ScalarBuildSessionTest, RejectTopLevelElementNullableArray) {
+    auto prepared = AdaptBuildIndexInfo(
+        StructScalarInfo(index::BITMAP_INDEX_TYPE, 0, "scores", false),
+        BuildPurpose::ScalarIndex);
+    try {
+        BuildSession session(std::move(prepared.request),
+                             prepared.file_manager_context);
+        FAIL() << "expected unsupported ARRAY layout";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::Unsupported);
+    }
+}
+
+TEST_F(ScalarBuildSessionTest,
+       MissingHistoricalElementNullableStructSubFieldSkipsEmpty) {
+    // No insert files -> decoded_rows == 0 while expected_rows == 5.
+    auto prepared =
+        AdaptBuildIndexInfo(StructScalarInfo(index::BITMAP_INDEX_TYPE, 5),
+                            BuildPurpose::ScalarIndex);
+    BuildSession session(std::move(prepared.request),
+                         prepared.file_manager_context);
+    session.BuildFromSource();
+    EXPECT_TRUE(session.Publish().Files().empty());
+}
+
+TEST_F(ScalarBuildSessionTest,
+       ElementNullableStructScalarManifestStreamsBatchesAndValidatesRowCount) {
+    // 10 rows with null parents, empty parents, null elements, and values,
+    // split across multiple manifest record batches (max 4 rows/batch).
+    using RowSpec = std::optional<std::vector<std::optional<int64_t>>>;
+    const std::vector<RowSpec> rows{
+        std::vector<std::optional<int64_t>>{10, std::nullopt, 20},
+        std::nullopt,
+        std::vector<std::optional<int64_t>>{},
+        std::vector<std::optional<int64_t>>{std::nullopt, 20},
+        std::vector<std::optional<int64_t>>{30},
+        std::vector<std::optional<int64_t>>{std::nullopt, std::nullopt},
+        std::nullopt,
+        std::vector<std::optional<int64_t>>{20, 40},
+        std::vector<std::optional<int64_t>>{},
+        std::vector<std::optional<int64_t>>{std::nullopt, 10},
+    };
+    std::vector<std::optional<int64_t>> expected_elements;
+    for (const auto& row : rows) {
+        if (row.has_value()) {
+            expected_elements.insert(
+                expected_elements.end(), row->begin(), row->end());
+        }
+    }
+
+    auto manifest = WriteInt64ListManifest(
+        "/manifest-struct-scalar", rows, /*batch_max_rows=*/4);
+
+    for (const auto* index_type :
+         {index::BITMAP_INDEX_TYPE, index::INVERTED_INDEX_TYPE}) {
+        SCOPED_TRACE(index_type);
+        auto prepared =
+            AdaptBuildIndexInfo(StructScalarInfo(index_type, rows.size()),
+                                BuildPurpose::ScalarIndex);
+        prepared.file_manager_context.loon_ffi_properties = manifest.props;
+        prepared.request.source = ManifestBuildSource{manifest.path};
+        auto reader = BuildAndLoad(std::move(prepared));
+        ASSERT_NE(reader, nullptr);
+        EXPECT_EQ(reader->CoordDomain(), index::Domain::Element);
+        ASSERT_EQ(reader->Count(),
+                  static_cast<int64_t>(expected_elements.size()));
+
+        const auto* nulls =
+            dynamic_cast<const index::INullReader*>(reader.get());
+        const auto* pred =
+            dynamic_cast<const index::IScalarPredicateReader<int64_t>*>(
+                reader.get());
+        ASSERT_NE(nulls, nullptr);
+        ASSERT_NE(pred, nullptr);
+        const auto is_null = nulls->IsNull();
+        const int64_t key = 20;
+        const auto eq = pred->In(1, &key);
+        ASSERT_EQ(is_null.size(), expected_elements.size());
+        ASSERT_EQ(eq.size(), expected_elements.size());
+        for (size_t i = 0; i < expected_elements.size(); ++i) {
+            EXPECT_EQ(is_null[i], !expected_elements[i].has_value()) << i;
+            EXPECT_EQ(eq[i],
+                      expected_elements[i].has_value() &&
+                          *expected_elements[i] == key)
+                << i;
+        }
+    }
+
+    // Partial manifest (decoded_rows < expected_rows) must throw DataFormatBroken
+    // instead of prefix-padding.
+    auto bad_prepared = AdaptBuildIndexInfo(
+        StructScalarInfo(index::BITMAP_INDEX_TYPE, rows.size() + 3),
+        BuildPurpose::ScalarIndex);
+    bad_prepared.file_manager_context.loon_ffi_properties = manifest.props;
+    bad_prepared.request.source = ManifestBuildSource{manifest.path};
+    bad_prepared.request.staging_parent = root_->Path() + "/build-bad";
+    BuildSession bad_session(std::move(bad_prepared.request),
+                             bad_prepared.file_manager_context);
+    try {
+        bad_session.BuildFromSource();
+        FAIL() << "expected DataFormatBroken for short struct scalar manifest";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::DataFormatBroken);
+    }
+}
+
+TEST_F(ScalarBuildSessionTest,
+       UserElementNullableIndexParamDoesNotOverrideFieldSchema) {
+    auto manifest = WriteInt64ListManifest(
+        "/manifest-elem-nullable-param",
+        {std::vector<std::optional<int64_t>>{10, std::nullopt, 20}});
+    auto info = StructScalarInfo(index::INVERTED_INDEX_TYPE, 1);
+    auto* conflicting = info.add_index_params();
+    conflicting->set_key(index::ELEMENT_NULLABLE);
+    conflicting->set_value("false");
+
+    auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+    EXPECT_EQ(prepared.request.params.at(index::ELEMENT_NULLABLE), true);
+    prepared.file_manager_context.loon_ffi_properties = manifest.props;
+    // Also verify BuildSession directly ignores a conflicting request param.
+    prepared.request.params[index::ELEMENT_NULLABLE] = false;
+    prepared.request.source = ManifestBuildSource{manifest.path};
+    auto reader = BuildAndLoad(std::move(prepared));
+    ASSERT_NE(reader, nullptr);
+    ASSERT_EQ(reader->Count(), 3);
+    const auto* nulls = dynamic_cast<const index::INullReader*>(reader.get());
+    ASSERT_NE(nulls, nullptr);
+    const auto is_null = nulls->IsNull();
+    ASSERT_EQ(is_null.size(), 3);
+    EXPECT_FALSE(is_null[0]);
+    EXPECT_TRUE(is_null[1]);
+    EXPECT_FALSE(is_null[2]);
 }
 
 }  // namespace

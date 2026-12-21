@@ -191,8 +191,7 @@ struct ColumnSizeEstimateState {
     storagev2translator::ColumnSizeEstimateResult estimate_;
 };
 
-// Describes one independently loaded manifest projection. Only regular tasks
-// preopen a chunk reader when async loading is enabled.
+// Describes one independently loaded manifest projection.
 struct ManifestLoadTask {
     // Dispatch drains all workers before the plan can leave scope.
     const ColumnGroupLoadAction& action;
@@ -201,6 +200,12 @@ struct ManifestLoadTask {
     std::shared_ptr<ColumnSizeEstimateState> size_estimate_state;
     storagev2translator::ChunkReaderPtr preopened_chunk_reader;
     std::unordered_map<FieldId, FieldMeta> field_metas;
+
+    bool
+    NeedsReaderOpen() const {
+        return !use_vortex && !action.policy.lazy_materialization &&
+               !preopened_chunk_reader;
+    }
 };
 
 static inline bool
@@ -440,10 +445,8 @@ CheckStructProviderNotDropped(const SealedFieldLayout& schema,
     }
 }
 
-// Prepares manifest projections and shared size-estimate state per column group.
-// With async loading enabled, opens regular projections before worker dispatch.
-// Lazy projections defer reader opening and size estimation to materialization;
-// regular synchronous opens remain on their MIDDLE-pool workers.
+// Preopen async readers and split synchronous groups before dispatch.
+// LoadColumnGroup computes the shared size estimate on first use.
 void
 ChunkedSegmentSealedImpl::LoadColumnGroups(
     const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
@@ -504,44 +507,106 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
     if (tasks.empty()) {
         return;
     }
-    if (enable_async_load) {
-        std::vector<storagev2translator::ChunkReaderOpenSpec> open_specs;
-        open_specs.reserve(tasks.size());
-        for (const auto& task : tasks) {
-            if (task.use_vortex || task.action.policy.lazy_materialization) {
-                continue;
-            }
-            open_specs.push_back({
-                task.action.group_id,
-                GetStorageColumnNames(schema_snapshot, task.action.field_ids),
+
+    auto open_async = [&](const std::vector<ManifestLoadTask*>& batch) {
+        if (batch.empty()) {
+            return;
+        }
+        std::vector<storagev2translator::ChunkReaderOpenSpec> specs;
+        specs.reserve(batch.size());
+        for (const auto* task : batch) {
+            const auto& action = task->action;
+            CheckCancellation(
+                op_ctx, id_, action.group_id, "LoadColumnGroups()");
+            specs.push_back({
+                action.group_id,
+                GetStorageColumnNames(schema_snapshot, action.field_ids),
             });
         }
-        if (!open_specs.empty()) {
-            const auto expected_reader_count = open_specs.size();
-            auto chunk_readers = folly::coro::blockingWait(
-                storagev2translator::OpenChunkReadersAsync(
-                    op_ctx,
-                    id_,
-                    reader,
-                    std::move(open_specs),
-                    {.load_priority = segment_load_info.GetPriority()}));
-            AssertInfo(chunk_readers.size() == expected_reader_count,
-                       "async chunk reader count mismatch for segment {}: "
-                       "expected {}, got {}",
-                       id_,
-                       expected_reader_count,
-                       chunk_readers.size());
-            size_t reader_index = 0;
-            for (auto& task : tasks) {
-                if (task.use_vortex ||
-                    task.action.policy.lazy_materialization) {
-                    continue;
-                }
-                task.preopened_chunk_reader =
-                    std::move(chunk_readers[reader_index++]);
+        auto readers = folly::coro::blockingWait(
+            storagev2translator::OpenChunkReadersAsync(
+                op_ctx,
+                id_,
+                reader,
+                std::move(specs),
+                {.load_priority = segment_load_info.GetPriority()}));
+        AssertInfo(readers.size() == batch.size(),
+                   "async chunk reader count mismatch for segment {}: "
+                   "expected {}, got {}",
+                   id_,
+                   batch.size(),
+                   readers.size());
+        for (size_t i = 0; i < readers.size(); ++i) {
+            batch[i]->preopened_chunk_reader = std::move(readers[i]);
+        }
+    };
+
+    // Only one projection per group should occupy a worker or admission
+    // slot while shared metadata is cold. Tasks stay fixed until opens drain.
+    auto preopen_readers = [&] {
+        std::unordered_set<int64_t> seen;
+        std::vector<ManifestLoadTask*> batch;
+        bool has_split_group = false;
+        for (auto& task : tasks) {
+            if (!task.NeedsReaderOpen()) {
+                continue;
+            }
+            if (seen.insert(task.action.group_id).second) {
+                batch.push_back(&task);
+            } else {
+                has_split_group = true;
             }
         }
-    }
+        // Independent sync loads can open and warm up in the same worker.
+        if (batch.empty() || (!enable_async_load && !has_split_group)) {
+            return;
+        }
+        if (enable_async_load) {
+            open_async(batch);
+            batch.clear();
+            for (auto& task : tasks) {
+                if (task.NeedsReaderOpen()) {
+                    batch.push_back(&task);
+                }
+            }
+            open_async(batch);
+            return;
+        }
+
+        auto pool = ThreadPools::GetMiddleLoadExecutor(
+            op_ctx, segment_load_info.GetPriority());
+        std::vector<folly::SemiFuture<folly::Unit>> futures;
+        futures.reserve(batch.size());
+        auto guard = folly::makeGuard([&] { storage::DrainFutures(futures); });
+        for (auto* task : batch) {
+            const auto group = task->action.group_id;
+            CheckCancellation(op_ctx, id_, group, "LoadColumnGroups()");
+            auto columns =
+                GetStorageColumnNames(schema_snapshot, task->action.field_ids);
+            const auto submitted = milvus::monitor::QueryStageClock::now();
+            auto open = [this,
+                         submitted,
+                         op_ctx,
+                         reader,
+                         task,
+                         group,
+                         columns = std::move(columns)] {
+                milvus::monitor::QueryStageTaskTimer task_timer(
+                    milvus::monitor::QueryStage::LoadColumnGroupQueue,
+                    milvus::monitor::QueryStage::LoadColumnGroupRun,
+                    submitted);
+                CheckCancellation(op_ctx, id_, group, "LoadColumnGroups()");
+                task->preopened_chunk_reader =
+                    OpenChunkReaderSync(*reader, group, columns, id_);
+            };
+            futures.emplace_back(
+                folly::via(pool.get(), std::move(open)).semi());
+        }
+        milvus::monitor::QueryStageTimer wait_timer(
+            milvus::monitor::QueryStage::LoadColumnGroupsWait);
+        storage::WaitAllFutures(futures);
+    };
+    preopen_readers();
 
     auto pool = ThreadPools::GetMiddleLoadExecutor(
         op_ctx, segment_load_info.GetPriority());
@@ -1704,10 +1769,17 @@ ChunkedSegmentSealedImpl::CaptureFieldLayout() const {
 void
 ChunkedSegmentSealedImpl::ValidateLogicalFields(
     const std::vector<FieldId>& fields) const {
+    ValidateLogicalFieldsFromState(*CapturePublishedState(), fields);
+}
+
+void
+ChunkedSegmentSealedImpl::ValidateLogicalFieldsFromState(
+    const PublishedSegmentState& state,
+    const std::vector<FieldId>& fields) const {
     if (!read_state_fork_) {
         return;
     }
-    auto layout = CaptureFieldLayout();
+    const auto& layout = state.fields;
     if (!layout->HasExplicitLoadScope()) {
         return;
     }
@@ -1723,11 +1795,17 @@ ChunkedSegmentSealedImpl::ValidateLogicalFields(
 void
 ChunkedSegmentSealedImpl::ValidateSchemaCompatibility(
     const SchemaPtr& plan_schema) const {
+    ValidateSchemaCompatibilityFromState(*CapturePublishedState(), plan_schema);
+}
+
+void
+ChunkedSegmentSealedImpl::ValidateSchemaCompatibilityFromState(
+    const PublishedSegmentState& state, const SchemaPtr& plan_schema) const {
     if (plan_schema == nullptr) {
         return;
     }
 
-    auto published_schema = CaptureFieldLayout();
+    const auto& published_schema = state.fields;
     AssertInfo(published_schema != nullptr,
                "published schema is null for segment {}",
                id_);
@@ -1880,7 +1958,7 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
 
     int64_t
     get_row_count() const override {
-        return state_->runtime->row_count;
+        return state_->runtime ? state_->runtime->row_count : 0;
     }
 
     std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
@@ -2625,13 +2703,19 @@ ChunkedSegmentSealedImpl::ClearState(PublishedSegmentState& state) {
 
 bool
 ChunkedSegmentSealedImpl::HasFieldInLoadedManifest(FieldId field_id) const {
-    auto snapshot = CapturePublishedState();
-    if (!snapshot->load_info || !snapshot->load_info->HasManifestPath()) {
+    return HasFieldInLoadedManifestFromState(*CapturePublishedState(),
+                                             field_id);
+}
+
+bool
+ChunkedSegmentSealedImpl::HasFieldInLoadedManifestFromState(
+    const PublishedSegmentState& state, FieldId field_id) {
+    if (!state.load_info || !state.load_info->HasManifestPath()) {
         return true;
     }
-    return snapshot->fields->HasManifestBinding(field_id) &&
-           snapshot->load_info->HasManifestColumn(
-               snapshot->fields->get_storage_column_name(field_id));
+    return state.fields->HasManifestBinding(field_id) &&
+           state.load_info->HasManifestColumn(
+               state.fields->get_storage_column_name(field_id));
 }
 
 bool
@@ -5064,12 +5148,17 @@ ChunkedSegmentSealedImpl::DropIndex(const FieldId field_id,
 
 void
 ChunkedSegmentSealedImpl::check_search(const query::Plan* plan) const {
+    CheckSearchFromState(*CapturePublishedState(), plan);
+}
+
+void
+ChunkedSegmentSealedImpl::CheckSearchFromState(
+    const PublishedSegmentState& state, const query::Plan* plan) const {
     AssertInfo(plan, "Search plan is null");
     AssertInfo(plan->extra_info_opt_.has_value(),
                "Extra info of search plan doesn't have value");
 
-    auto snapshot = CapturePublishedState();
-    if (!snapshot->system_field_ready) {
+    if (!state.system_field_ready) {
         ThrowInfo(FieldNotLoaded,
                   "failed to load row ID or timestamp, potential missing "
                   "bin logs or "
@@ -5078,9 +5167,9 @@ ChunkedSegmentSealedImpl::check_search(const query::Plan* plan) const {
     }
 
     auto& request_fields = plan->extra_info_opt_.value().involved_fields_;
-    auto field_ready_bitset = snapshot->field_data_ready_bitset |
-                              snapshot->index_ready_bitset |
-                              snapshot->binlog_index_bitset;
+    auto field_ready_bitset = state.field_data_ready_bitset |
+                              state.index_ready_bitset |
+                              state.binlog_index_bitset;
 
     // A retained view can plan against an older schema while this segment
     // already has additional columns prepared for the next view. Readiness
@@ -8199,14 +8288,26 @@ ChunkedSegmentSealedImpl::BulkGetJsonData(
 }
 
 bool
+ChunkedSegmentSealedImpl::FieldAccessibleFromState(
+    const PublishedSegmentState& state, FieldId field_id) const {
+    return HasFieldDataFromState(state, field_id) ||
+           HasIndexFromState(state, field_id);
+}
+
+bool
 ChunkedSegmentSealedImpl::HasIndex(FieldId field_id) const {
-    auto snapshot = CapturePublishedState();
+    return HasIndexFromState(*CapturePublishedState(), field_id);
+}
+
+bool
+ChunkedSegmentSealedImpl::HasIndexFromState(const PublishedSegmentState& state,
+                                            FieldId field_id) const {
     if (!SystemProperty::Instance().IsSystem(field_id) &&
-        !field_exists_in_schema(snapshot->fields, field_id)) {
+        !field_exists_in_schema(state.fields, field_id)) {
         return false;
     }
-    return get_bit(snapshot->index_ready_bitset, field_id) ||
-           get_bit(snapshot->binlog_index_bitset, field_id);
+    return get_bit(state.index_ready_bitset, field_id) ||
+           get_bit(state.binlog_index_bitset, field_id);
 }
 
 bool
@@ -9645,11 +9746,10 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
         bool ready;
         bool has_raw;
     };
+    const auto pk = schema_snapshot->get_primary_field_id();
     const auto target_index = [&](FieldId field) -> IndexState {
         // LoadScalarIndex ignores user indexes on a sorted primary key.
-        if (!(is_sorted_by_pk_ &&
-              schema_snapshot->get_primary_field_id().value_or(FieldId(-1)) ==
-                  field) &&
+        if (!(is_sorted_by_pk_ && pk && pk->get() == field.get()) &&
             (diff.indexes_to_load.contains(field) ||
              diff.indexes_to_replace.contains(field))) {
             // Legacy nested scalar indexes can be skipped after inspection.
@@ -9663,7 +9763,6 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
     const bool prefer_field_data =
         SegcoreConfig::default_config()
             .get_prefer_field_data_when_index_has_raw_data();
-    const auto pk = schema_snapshot->get_primary_field_id();
     const auto capture_pk = [&](const auto& ids) {
         if (pk && std::find(ids.begin(), ids.end(), *pk) != ids.end()) {
             diff.pk_index_sorted = is_sorted_by_pk_;
@@ -10210,7 +10309,7 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
                         diff.struct_offsets_to_build.find(*parent);
                     return build != diff.struct_offsets_to_build.end() &&
                            (!build->second.source ||
-                            *build->second.source == id);
+                            build->second.source->get() == id.get());
                 });
             action.policy = {std::move(policy), lazy, reuse};
         }

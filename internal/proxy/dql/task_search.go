@@ -451,7 +451,7 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 		}
 	}
 
-	var aggs []agg.AggregateBase
+	var aggs []agg.LogicalAggregate
 	t.translatedOutputFields, t.userOutputFields, t.userDynamicFields, aggs, t.userRequestedPkFieldExplicitly, err = translateOutputFields(t.request.OutputFields, t.schema, true)
 	collectOutputFieldFeatures(t.userDynamicFields, t.translatedOutputFields, t.schema, t.featureSink())
 	if err != nil {
@@ -459,7 +459,7 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 		return err
 	}
 	if len(aggs) > 0 {
-		log.Warn(ctx, "aggregates are not supported in search request", mlog.Strings("aggregates", lo.Map(aggs, func(agg agg.AggregateBase, _ int) string { return agg.OriginalName() })))
+		log.Warn(ctx, "aggregates are not supported in search request", mlog.Strings("aggregates", lo.Map(aggs, func(agg agg.LogicalAggregate, _ int) string { return agg.OriginalName() })))
 		return merr.WrapErrParameterInvalidMsg("aggregates are not supported in search request")
 	}
 	log.Debug(ctx, "translate output fields",
@@ -1352,6 +1352,7 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		queryInfo.GroupByFieldIds = ids
 	}
 	if t.aggCtx != nil {
+		t.SearchType = internalpb.SearchType_DEFAULT
 		t.Topk = t.aggCtx.DerivedTopK
 		t.GroupSize = t.aggCtx.DerivedGroupSize
 		queryInfo.Topk = t.aggCtx.DerivedTopK
@@ -1568,6 +1569,10 @@ func (t *SearchTask) tryGeneratePlan(
 			mlog.String("anns field", annsFieldName), mlog.Any("query info", searchInfo.planInfo))
 		metrics.ProxyParseExpressionLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), "search", metrics.FailLabel).Observe(float64(time.Since(start).Microseconds()) / 1000.0)
 		return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, WrapPlanCreationError(planErr, "failed to create query plan")
+	}
+	// FilterOnly counts rows, while element_filter selects individual struct elements.
+	if plan.GetVectorAnns().GetPredicates().GetElementFilterExpr() != nil {
+		searchType = internalpb.SearchType_DEFAULT
 	}
 	collectExprTemplateFeatures(exprTemplateValues, t.featureSink())
 	collectExecFeatureBits(plan, t.collectFeatures)

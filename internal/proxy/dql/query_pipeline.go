@@ -64,7 +64,8 @@ const (
 //
 // GROUP BY (no ORDER BY):
 //
-//	input -> [reduce_by_groups] -> [slice] -> output
+//	input -> [reduce_by_groups] -> output (unlimited)
+//	input -> [reduce_by_groups(raw)] -> [slice] -> [agg_remap] -> output (paginated)
 //
 // GROUP BY + ORDER BY:
 //
@@ -86,7 +87,7 @@ func NewQueryPipeline(
 	aggregates []*planpb.Aggregate,
 	outputMap *agg.AggregationFieldMap,
 	outputFieldIDs []int64,
-	rescanPercentile agg.PercentileRescan,
+	rescan agg.AggregateRescan,
 	postProcessPlan *chain.QueryPostProcessPlan,
 ) (*QueryPipeline, error) {
 	hasAggregation := len(groupByFieldIDs) > 0 || len(aggregates) > 0
@@ -98,8 +99,13 @@ func NewQueryPipeline(
 
 	var p *queryutil.Pipeline
 	var err error
-	if hasAggregation && agg.HasPercentile(aggregates) {
-		p, err = buildPercentilePipeline(schema, limit, offset, orderByFields, groupByFieldIDs, aggregates, outputMap, rescanPercentile)
+	if hasAggregation && outputMap != nil {
+		if err := outputMap.ValidateLayout(len(groupByFieldIDs), aggregates); err != nil {
+			return nil, err
+		}
+	}
+	if hasAggregation && agg.RequiresSelection(aggregates) {
+		p, err = buildDeferredPipeline(schema, limit, offset, orderByFields, groupByFieldIDs, aggregates, outputMap, rescan)
 	} else if hasAggregation && hasOrderBy {
 		p, err = buildGroupByOrderByPipeline(schema, limit, offset, orderByFields, groupByFieldIDs, aggregates, outputMap)
 	} else if hasAggregation {
@@ -120,19 +126,19 @@ func NewQueryPipeline(
 	}, nil
 }
 
-func buildPercentilePipeline(
+func buildDeferredPipeline(
 	schema *schemapb.CollectionSchema,
 	limit, offset int64,
 	orderByFields []*orderby.OrderByField,
 	groupByFieldIDs []int64,
 	aggregates []*planpb.Aggregate,
 	outputMap *agg.AggregationFieldMap,
-	rescanPercentile agg.PercentileRescan,
+	rescan agg.AggregateRescan,
 ) (*queryutil.Pipeline, error) {
 	var positions []int
 	if len(orderByFields) > 0 {
 		var err error
-		positions, err = queryutil.ComputeGroupByOrderPositions(orderByFields, groupByFieldIDs, aggregates)
+		positions, err = queryutil.ComputeGroupByOrderPositions(orderByFields, groupByFieldIDs, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -142,7 +148,7 @@ func buildPercentilePipeline(
 		queryutil.OpReduceByGroups,
 		in(),
 		out(),
-		newPercentileReduceOperator(schema, limit, offset, orderByFields, positions, groupByFieldIDs, aggregates, outputMap, rescanPercentile),
+		newDeferredReduceOperator(schema, limit, offset, orderByFields, positions, groupByFieldIDs, aggregates, outputMap, rescan),
 	)
 	return builder.Build(), nil
 }
@@ -185,7 +191,7 @@ func buildOrderByPipeline(
 	return b.Build()
 }
 
-// buildGroupByPipeline: reduce_by_groups -> slice -> output
+// Paginated queries slice the physical states before expanding logical results.
 func buildGroupByPipeline(
 	schema *schemapb.CollectionSchema,
 	limit, offset int64,
@@ -194,8 +200,13 @@ func buildGroupByPipeline(
 	outputMap *agg.AggregationFieldMap,
 ) *queryutil.Pipeline {
 	b := queryutil.NewPipelineBuilder("proxy-query-groupby")
-	b.Add(queryutil.OpReduceByGroups, in(), ch(chanReduced), newReduceByGroupsOperator(schema, groupByFieldIDs, aggregates, outputMap))
-	b.Add(queryutil.OpSlice, ch(chanReduced), out(), queryutil.NewSliceOperator(limit, offset))
+	if limit == typeutil.Unlimited && offset == 0 {
+		b.Add(queryutil.OpReduceByGroups, in(), out(), newReduceByGroupsOperator(schema, groupByFieldIDs, aggregates, outputMap))
+	} else {
+		b.Add(queryutil.OpReduceByGroups, in(), ch(chanReduced), newRawReduceByGroupsOperator(schema, groupByFieldIDs, aggregates))
+		b.Add(queryutil.OpSlice, ch(chanReduced), ch(chanSliced), queryutil.NewSliceOperator(limit, offset))
+		b.Add(queryutil.OpRemap, ch(chanSliced), out(), newAggRemapOperator(outputMap))
+	}
 	return b.Build()
 }
 
@@ -306,7 +317,7 @@ func newComplementFieldOperator(schema *schemapb.CollectionSchema) queryutil.Ope
 	})
 }
 
-func newPercentileReduceOperator(
+func newDeferredReduceOperator(
 	schema *schemapb.CollectionSchema,
 	limit, offset int64,
 	orderByFields []*orderby.OrderByField,
@@ -314,7 +325,7 @@ func newPercentileReduceOperator(
 	groupByFieldIDs []int64,
 	aggregates []*planpb.Aggregate,
 	outputMap *agg.AggregationFieldMap,
-	rescanPercentile agg.PercentileRescan,
+	rescan agg.AggregateRescan,
 ) queryutil.Operator {
 	return queryutil.NewLambdaOperator(queryutil.OpReduceByGroups, func(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
 		results := inputs[0].([]*internalpb.RetrieveResults)
@@ -342,6 +353,7 @@ func newPercentileReduceOperator(
 				topK = offset + limit
 			}
 			indices, err = queryutil.SelectTopKRowIndices(
+				ctx,
 				&internalpb.RetrieveResults{FieldsData: reduced.GetFieldDatas()},
 				orderByFields,
 				orderPositions,
@@ -364,7 +376,7 @@ func newPercentileReduceOperator(
 		if err != nil {
 			return nil, err
 		}
-		rawFields, err := outputMap.FinalizePercentiles(ctx, selected, len(groupByFieldIDs), rescanPercentile)
+		rawFields, err := outputMap.FinalizeBatch(ctx, selected, rescan)
 		if err != nil {
 			return nil, err
 		}
@@ -393,16 +405,7 @@ func newReduceByGroupsOperator(
 		if err != nil {
 			return nil, err
 		}
-		merged, err := reducer.Merge(ctx, partials)
-		if err != nil {
-			return nil, err
-		}
-		reducedRes, err := reducer.Finalize(merged)
-		if err != nil {
-			return nil, err
-		}
-
-		reOrganizedFieldDatas, err := outputMap.Finalize(reducedRes.GetFieldDatas())
+		reOrganizedFieldDatas, err := reducer.ReduceAndFinalize(ctx, partials, outputMap)
 		if err != nil {
 			return nil, err
 		}
@@ -415,8 +418,7 @@ func newReduceByGroupsOperator(
 
 // newRawReduceByGroupsOperator aggregates results and outputs the
 // GroupAggReducer's raw layout [group_cols..., agg_cols...] without
-// reorganization. Used for GROUP BY + ORDER BY where downstream operators
-// need predictable field positions.
+// reorganization. Sorting and pagination operate on this layout.
 func newRawReduceByGroupsOperator(
 	schema *schemapb.CollectionSchema,
 	groupByFieldIDs []int64,
@@ -434,20 +436,20 @@ func newRawReduceByGroupsOperator(
 		if err != nil {
 			return nil, err
 		}
-		reducedRes, err := reducer.Finalize(merged)
+		reducedRes, err := reducer.EncodePartial(merged)
 		if err != nil {
 			return nil, err
 		}
 
 		return []any{&internalpb.RetrieveResults{
-			FieldsData: reducedRes.GetFieldDatas(),
+			FieldsData: reducedRes.GetFieldsData(),
 		}}, nil
 	})
 }
 
 // newAggRemapOperator reorganizes fields from the GroupAggReducer's raw layout
 // to the user's output_fields order, computing avg and variance results where needed.
-// Used after ORDER BY + slice in the GROUP BY + ORDER BY pipeline.
+// Runs after pagination with or without ORDER BY.
 func newAggRemapOperator(outputMap *agg.AggregationFieldMap) queryutil.Operator {
 	return queryutil.NewLambdaOperator(queryutil.OpRemap, func(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
 		result := inputs[0].(*internalpb.RetrieveResults)

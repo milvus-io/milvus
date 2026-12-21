@@ -156,7 +156,7 @@ func (reconciler *CompactionTargetReconciler) filterMixCompactionSelectable(
 ) []*meta.SegmentInfo {
 	selectable := make([]*meta.SegmentInfo, 0, len(segments))
 	for _, segment := range segments {
-		if policy.IsMixCompactionSelectable(segment) {
+		if policy.IsMixCompactionSelectable(reconciler.meta, segment) {
 			selectable = append(selectable, segment)
 		}
 	}
