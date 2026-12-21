@@ -19,7 +19,6 @@ package indexparams
 import (
 	"encoding/json"
 	"fmt"
-	"math"
 	"strconv"
 	"testing"
 
@@ -31,7 +30,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -50,12 +48,16 @@ func TestDiskIndexParameterPrecedence(t *testing.T) {
 				NumBuildThreadRatioKey: "0.5", SearchCacheBudgetRatioKey: "0.5", "quant_type": "PQ",
 			}
 			// Generic deployment defaults must not replace either SDK or legacy server values.
-			for _, key := range []string{MaxDegreeKey, SearchListSizeKey, PQCodeBudgetRatioKey, NumBuildThreadRatioKey, SearchCacheBudgetRatioKey} {
+			for _, key := range []string{MaxDegreeKey, SearchListSizeKey, PQCodeBudgetRatioKey, SearchCacheBudgetRatioKey} {
 				require.NoError(t, params.Save("knowhere.DISKANN.build."+key, "999"))
 			}
-			want := map[string]string{}
-			for key, value := range input {
-				want[key] = value
+			want := map[string]string{
+				MaxDegreeKey:              "32",
+				SearchListSizeKey:         "64",
+				PQCodeBudgetRatioKey:      "0.0625",
+				NumBuildThreadRatioKey:    params.CommonCfg.BuildNumThreadsRatio.GetValue(),
+				SearchCacheBudgetRatioKey: "0.5",
+				"quant_type":              "PQ",
 			}
 			if auto {
 				want[MaxDegreeKey], want[SearchListSizeKey] = "56", "100"
@@ -86,11 +88,7 @@ func TestDiskIndexParameterPrecedence(t *testing.T) {
 			assert.InDelta(t, 4*pqRatio, pqBudget, 1e-6)
 			threadRatio, err := strconv.ParseFloat(want[NumBuildThreadRatioKey], 64)
 			require.NoError(t, err)
-			expectedThreads := int(float64(hardware.GetCPUNum()) * threadRatio)
-			if expectedThreads < 1 {
-				expectedThreads = 1
-			}
-			assert.Equal(t, strconv.Itoa(expectedThreads), input[NumBuildThreadKey])
+			assert.Equal(t, strconv.Itoa(int(float32(hardware.GetCPUNum())*float32(threadRatio))), input[NumBuildThreadKey])
 			assert.Equal(t, want[MaxDegreeKey], input[MaxDegreeKey])
 			assert.Equal(t, want[SearchListSizeKey], input[SearchListSizeKey])
 		})
@@ -107,95 +105,24 @@ func TestDiskIndexParameterPrecedence(t *testing.T) {
 		assert.Equal(t, "0.25", input[PQCodeBudgetRatioKey])
 		assert.Equal(t, params.CommonCfg.MaxDegree.GetValue(), input[MaxDegreeKey])
 	})
-	t.Run("zero and empty values are present", func(t *testing.T) {
+	t.Run("Knowhere parameters pass through without Milvus validation", func(t *testing.T) {
 		var params paramtable.ComponentParam
 		params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
-		input := map[string]string{MaxDegreeKey: "", SearchListSizeKey: "0", PQCodeBudgetRatioKey: "0", NumBuildThreadRatioKey: "0.1", SearchCacheBudgetRatioKey: "0"}
+		input := map[string]string{
+			MaxDegreeKey: "", SearchListSizeKey: "-1",
+			PQCodeBudgetRatioKey: "abc", SearchCacheBudgetRatioKey: "0.8",
+		}
 		require.NoError(t, FillDiskIndexParams(&params, input))
 		assert.Equal(t, "", input[MaxDegreeKey])
-		assert.Equal(t, "0", input[SearchListSizeKey])
-		pairs := []*commonpb.KeyValuePair{{Key: SearchCacheBudgetRatioKey, Value: "0"}}
+		assert.Equal(t, "-1", input[SearchListSizeKey])
+		assert.Equal(t, "abc", input[PQCodeBudgetRatioKey])
+		assert.Equal(t, "0.8", input[SearchCacheBudgetRatioKey])
+
+		pairs := []*commonpb.KeyValuePair{{Key: SearchCacheBudgetRatioKey, Value: "0.8"}}
 		pairs, err := UpdateDiskIndexBuildParams(&params, pairs)
 		require.NoError(t, err)
-		assert.Equal(t, "0", GetIndexParams(pairs, SearchCacheBudgetRatioKey))
+		assert.Equal(t, "0.8", GetIndexParams(pairs, SearchCacheBudgetRatioKey))
 	})
-}
-
-func TestFillDiskIndexParamsValidationBoundary(t *testing.T) {
-	// Knowhere-owned parameters pass through FillDiskIndexParams without Go-side validation.
-	for _, key := range []string{MaxDegreeKey, SearchListSizeKey, PQCodeBudgetRatioKey, SearchCacheBudgetRatioKey} {
-		for _, value := range []string{"true", "<nil>", "abc", "", "-0.1", "1e305"} {
-			t.Run("passthrough/"+key+"/"+value, func(t *testing.T) {
-				var params paramtable.ComponentParam
-				params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
-				input := map[string]string{key: value}
-				require.NoError(t, FillDiskIndexParams(&params, input))
-				assert.Equal(t, value, input[key])
-			})
-		}
-	}
-
-	// Milvus-owned num_build_thread_ratio requires a finite positive float without an artificial upper cap.
-	for _, value := range []string{"true", "<nil>", "abc", "", "NaN", "nan", "+Inf", "-Inf", "Inf", "-0.1", "0"} {
-		t.Run("reject_thread_ratio/"+value, func(t *testing.T) {
-			var params paramtable.ComponentParam
-			params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
-			err := FillDiskIndexParams(&params, map[string]string{NumBuildThreadRatioKey: value})
-			require.ErrorIs(t, err, merr.ErrParameterInvalid)
-			assert.Contains(t, err.Error(), NumBuildThreadRatioKey)
-		})
-	}
-	for _, value := range []string{"65", "1000"} {
-		t.Run("allow_large_thread_ratio/"+value, func(t *testing.T) {
-			var params paramtable.ComponentParam
-			params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
-			input := map[string]string{NumBuildThreadRatioKey: value}
-			require.NoError(t, FillDiskIndexParams(&params, input))
-			assert.Equal(t, value, input[NumBuildThreadRatioKey])
-		})
-	}
-}
-
-func TestSetDiskIndexBuildParamsEdgeCases(t *testing.T) {
-	small := map[string]string{PQCodeBudgetRatioKey: "0.125", NumBuildThreadRatioKey: "0.0001"}
-	require.NoError(t, SetDiskIndexBuildParams(small, 4<<30))
-	assert.Equal(t, "1", small[NumBuildThreadKey])
-
-	large := map[string]string{PQCodeBudgetRatioKey: "0.125", NumBuildThreadRatioKey: "100"}
-	require.NoError(t, SetDiskIndexBuildParams(large, 4<<30))
-	assert.Equal(t, strconv.Itoa(hardware.GetCPUNum()*100), large[NumBuildThreadKey])
-
-	overflow := map[string]string{PQCodeBudgetRatioKey: "0.125", NumBuildThreadRatioKey: "1e20"}
-	require.NoError(t, SetDiskIndexBuildParams(overflow, 4<<30))
-	assert.Equal(t, strconv.Itoa(math.MaxInt32), overflow[NumBuildThreadKey])
-
-	for _, invalid := range []string{"0", "-1", "NaN", "+Inf", "abc"} {
-		require.Error(t, SetDiskIndexBuildParams(map[string]string{PQCodeBudgetRatioKey: "0.125", NumBuildThreadRatioKey: invalid}, 4<<30))
-	}
-
-	rabitqUnused := map[string]string{"quant_type": "RABITQ", PQCodeBudgetRatioKey: "abc", NumBuildThreadRatioKey: "1"}
-	require.NoError(t, SetDiskIndexBuildParams(rabitqUnused, 4<<30))
-	_, hasPQBudget := rabitqUnused[PQCodeBudgetKey]
-	assert.False(t, hasPQBudget)
-
-	for _, tc := range []struct {
-		ratio, explicit string
-		size            int64
-		want            float64
-	}{
-		{"0", "0.25", 4 << 30, 0.25},
-		{"0.125", "0.25", 4 << 30, 0.5},
-		{"0.0001", "", 6000 * 128 * 4, float64(6000*128*4) * 0.0001 / (1 << 30)},
-	} {
-		p := map[string]string{PQCodeBudgetRatioKey: tc.ratio, NumBuildThreadRatioKey: "1.0", SearchCacheBudgetRatioKey: tc.ratio}
-		if tc.explicit != "" {
-			p[PQCodeBudgetKey] = tc.explicit
-		}
-		require.NoError(t, SetDiskIndexBuildParams(p, tc.size))
-		got, err := strconv.ParseFloat(p[PQCodeBudgetKey], 64)
-		require.NoError(t, err)
-		assert.InDelta(t, tc.want, got, 1e-12)
-	}
 }
 
 func TestUpdateDiskIndexBuildParams(t *testing.T) {
@@ -205,8 +132,8 @@ func TestUpdateDiskIndexBuildParams(t *testing.T) {
 		stored       []*commonpb.KeyValuePair
 		want         string
 	}{
-		{"missing uses server default", "0.25", []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "DISKANN"}}, "0.25"},
-		{"small server default keeps precision and deduplicates empty entries", "0.0001", []*commonpb.KeyValuePair{{Key: SearchCacheBudgetRatioKey, Value: ""}, {Key: SearchCacheBudgetRatioKey, Value: ""}}, "0.0001"},
+		{"missing uses server default", "0.25", []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "DISKANN"}}, "0.250000"},
+		{"empty entries deduplicate and use server default", "0.25", []*commonpb.KeyValuePair{{Key: SearchCacheBudgetRatioKey, Value: ""}, {Key: SearchCacheBudgetRatioKey, Value: ""}}, "0.250000"},
 		{"existing non-empty value below default preserved", "0.25", []*commonpb.KeyValuePair{{Key: SearchCacheBudgetRatioKey, Value: "0.10"}}, "0.10"},
 		{"existing non-empty value above default preserved uncapped", "0.05", []*commonpb.KeyValuePair{{Key: SearchCacheBudgetRatioKey, Value: "0.5"}}, "0.5"},
 		{"explicit zero ratio preserved", "0.25", []*commonpb.KeyValuePair{{Key: SearchCacheBudgetRatioKey, Value: "0"}}, "0"},

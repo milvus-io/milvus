@@ -19,7 +19,6 @@ package indexparams
 import (
 	"encoding/json"
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -197,14 +196,6 @@ func NewBigDataExtraParamsFromMap(value map[string]string) (*BigDataIndexExtraPa
 	return ret, nil
 }
 
-func parseFiniteFloat(key, value string) (float64, error) {
-	parsed, err := strconv.ParseFloat(value, 64)
-	if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
-		return 0, merr.WrapErrParameterInvalidMsg("invalid float value, key: '%s', value: '%s'", key, value)
-	}
-	return parsed, nil
-}
-
 // FillDiskIndexParams fill ratio params to index param on proxy node
 // Which will be used to calculate build and load params
 func FillDiskIndexParams(params *paramtable.ComponentParam, indexParams map[string]string) error {
@@ -241,25 +232,17 @@ func FillDiskIndexParams(params *paramtable.ComponentParam, indexParams map[stri
 		searchCacheBudgetGBRatio = params.CommonCfg.SearchCacheBudgetGBRatio.GetValue()
 	}
 
-	// NumBuildThreadRatioKey is consumed only by Milvus's DataNode build bridge (not Knowhere ConfigCheck).
-	if value, exists := indexParams[NumBuildThreadRatioKey]; exists && !autoIndex {
-		parsed, err := parseFiniteFloat(NumBuildThreadRatioKey, value)
-		if err != nil {
-			return err
-		}
-		if parsed <= 0 {
-			return merr.WrapErrParameterInvalidMsg("param '%s' (%s) should be positive", NumBuildThreadRatioKey, value)
-		}
-	}
 	for key, value := range map[string]string{
-		MaxDegreeKey: maxDegree, SearchListSizeKey: searchListSize,
-		PQCodeBudgetRatioKey: pqCodeBudgetGBRatio, NumBuildThreadRatioKey: buildNumThreadsRatio,
+		MaxDegreeKey:              maxDegree,
+		SearchListSizeKey:         searchListSize,
+		PQCodeBudgetRatioKey:      pqCodeBudgetGBRatio,
 		SearchCacheBudgetRatioKey: searchCacheBudgetGBRatio,
 	} {
 		if _, exists := indexParams[key]; !exists || autoIndex {
 			indexParams[key] = value
 		}
 	}
+	indexParams[NumBuildThreadRatioKey] = buildNumThreadsRatio
 
 	return nil
 }
@@ -273,9 +256,8 @@ func GetIndexParams(indexParams []*commonpb.KeyValuePair, key string) string {
 	return ""
 }
 
-// UpdateDiskIndexBuildParams resolves the build-time search-cache ratio: when AutoIndex is disabled,
-// an existing non-empty value is preserved as-is and missing/empty entries fall back to server config;
-// AutoIndex remains server-controlled.
+// UpdateDiskIndexBuildParams updates build-time search_cache_budget_gb_ratio:
+// AutoIndex remains server-controlled; otherwise existing non-empty values pass through unchanged.
 func UpdateDiskIndexBuildParams(params *paramtable.ComponentParam, indexParams []*commonpb.KeyValuePair) ([]*commonpb.KeyValuePair, error) {
 	autoIndex := params.AutoIndexConfig.Enable.GetAsBool()
 	if !autoIndex {
@@ -286,20 +268,20 @@ func UpdateDiskIndexBuildParams(params *paramtable.ComponentParam, indexParams [
 		}
 	}
 
-	var effective string
+	var searchCacheBudgetGBRatio string
 	if autoIndex {
 		extraParams, err := NewBigDataExtraParamsFromJSON(params.AutoIndexConfig.ExtraParams.GetValue())
 		if err != nil {
 			// AutoIndexConfig is server-side configuration, not request input.
 			return indexParams, merr.WrapErrServiceInternalMsg("index param search_cache_budget_gb_ratio not exist in AutoIndex Config")
 		}
-		effective = fmt.Sprintf("%f", extraParams.SearchCacheBudgetGBRatio)
+		searchCacheBudgetGBRatio = fmt.Sprintf("%f", extraParams.SearchCacheBudgetGBRatio)
 	} else {
-		defaultRatio, err := parseFiniteFloat(SearchCacheBudgetRatioKey, params.CommonCfg.SearchCacheBudgetGBRatio.GetValue())
-		if err != nil || defaultRatio < 0 {
+		paramVal, err := strconv.ParseFloat(params.CommonCfg.SearchCacheBudgetGBRatio.GetValue(), 64)
+		if err != nil {
 			return indexParams, merr.WrapErrServiceInternalMsg("index param search_cache_budget_gb_ratio not exist in Config")
 		}
-		effective = strconv.FormatFloat(defaultRatio, 'g', -1, 64)
+		searchCacheBudgetGBRatio = fmt.Sprintf("%f", paramVal)
 	}
 
 	updatedParams := make([]*commonpb.KeyValuePair, 0, len(indexParams)+1)
@@ -309,7 +291,7 @@ func UpdateDiskIndexBuildParams(params *paramtable.ComponentParam, indexParams [
 			if !replaced {
 				updatedParams = append(updatedParams, &commonpb.KeyValuePair{
 					Key:   SearchCacheBudgetRatioKey,
-					Value: effective,
+					Value: searchCacheBudgetGBRatio,
 				})
 				replaced = true
 			}
@@ -323,7 +305,7 @@ func UpdateDiskIndexBuildParams(params *paramtable.ComponentParam, indexParams [
 	if !replaced {
 		updatedParams = append(updatedParams, &commonpb.KeyValuePair{
 			Key:   SearchCacheBudgetRatioKey,
-			Value: effective,
+			Value: searchCacheBudgetGBRatio,
 		})
 	}
 	return updatedParams, nil
@@ -332,62 +314,34 @@ func UpdateDiskIndexBuildParams(params *paramtable.ComponentParam, indexParams [
 // SetDiskIndexBuildParams set index build params with ratio params on indexNode
 // IndexNode cal build param with ratio params and cpu count, memory count...
 func SetDiskIndexBuildParams(indexParams map[string]string, fieldDataSize int64) error {
-	isRaBitQ := strings.EqualFold(indexParams["quant_type"], "rabitq")
-	dataSizeGB := float64(fieldDataSize) / (1 << 30)
-
-	pqCodeBudgetGBRatioStr, hasPQRatio := indexParams[PQCodeBudgetRatioKey]
-	if !hasPQRatio && !isRaBitQ {
+	pqCodeBudgetGBRatioStr, ok := indexParams[PQCodeBudgetRatioKey]
+	if !ok {
 		return merr.WrapErrParameterInvalidMsg("index param pqCodeBudgetGBRatio not exist")
 	}
-	if hasPQRatio {
-		pqCodeBudgetGBRatio, err := parseFiniteFloat(PQCodeBudgetRatioKey, pqCodeBudgetGBRatioStr)
-		if err == nil && pqCodeBudgetGBRatio >= 0 {
-			pqCodeBudget := dataSizeGB * pqCodeBudgetGBRatio
-			if existingStr, hasExisting := indexParams[PQCodeBudgetKey]; hasExisting && existingStr != "" {
-				existingBudget, parseErr := parseFiniteFloat(PQCodeBudgetKey, existingStr)
-				if parseErr != nil || existingBudget < 0 {
-					if !isRaBitQ {
-						return merr.WrapErrParameterInvalidMsg("invalid float value, key: '%s', value: '%s'", PQCodeBudgetKey, existingStr)
-					}
-				} else {
-					pqCodeBudget = math.Max(existingBudget, pqCodeBudget)
-				}
-			}
-			if !math.IsInf(pqCodeBudget, 0) {
-				indexParams[PQCodeBudgetKey] = strconv.FormatFloat(pqCodeBudget, 'g', -1, 64)
-			}
-		} else if !isRaBitQ {
-			return merr.WrapErrParameterInvalidMsg("invalid float value, key: '%s', value: '%s'", PQCodeBudgetRatioKey, pqCodeBudgetGBRatioStr)
-		}
+	pqCodeBudgetGBRatio, err := strconv.ParseFloat(pqCodeBudgetGBRatioStr, 64)
+	if err != nil {
+		return err
 	}
-
 	buildNumThreadsRatioStr, ok := indexParams[NumBuildThreadRatioKey]
 	if !ok {
 		return merr.WrapErrParameterInvalidMsg("index param buildNumThreadsRatio not exist")
 	}
-	buildNumThreadsRatio, err := parseFiniteFloat(NumBuildThreadRatioKey, buildNumThreadsRatioStr)
-	if err != nil || buildNumThreadsRatio <= 0 {
-		return merr.WrapErrParameterInvalidMsg("invalid float value, key: '%s', value: '%s'", NumBuildThreadRatioKey, buildNumThreadsRatioStr)
+	buildNumThreadsRatio, err := strconv.ParseFloat(buildNumThreadsRatioStr, 64)
+	if err != nil {
+		return err
 	}
 
-	if searchCacheBudgetGBRatioStr, hasCacheRatio := indexParams[SearchCacheBudgetRatioKey]; hasCacheRatio {
-		searchCacheBudgetGBRatio, err := parseFiniteFloat(SearchCacheBudgetRatioKey, searchCacheBudgetGBRatioStr)
-		if err != nil || searchCacheBudgetGBRatio < 0 {
-			return merr.WrapErrParameterInvalidMsg("invalid float value, key: '%s', value: '%s'", SearchCacheBudgetRatioKey, searchCacheBudgetGBRatioStr)
+	searchCacheBudgetGBRatioStr, ok := indexParams[SearchCacheBudgetRatioKey]
+	// set generate cache size when cache ratio param not set
+	if ok {
+		SearchCacheBudgetGBRatio, err := strconv.ParseFloat(searchCacheBudgetGBRatioStr, 64)
+		if err != nil {
+			return err
 		}
-		if cacheBudget := dataSizeGB * searchCacheBudgetGBRatio; !math.IsInf(cacheBudget, 0) {
-			indexParams[SearchCacheBudgetKey] = strconv.FormatFloat(cacheBudget, 'g', -1, 64)
-		}
+		indexParams[SearchCacheBudgetKey] = fmt.Sprintf("%f", float32(fieldDataSize)*float32(SearchCacheBudgetGBRatio)/(1<<30))
 	}
-
-	rawThreads := float64(hardware.GetCPUNum()) * buildNumThreadsRatio
-	numBuildThread := 1
-	if rawThreads >= math.MaxInt32 {
-		numBuildThread = math.MaxInt32
-	} else if int(rawThreads) > 1 {
-		numBuildThread = int(rawThreads)
-	}
-	indexParams[NumBuildThreadKey] = strconv.Itoa(numBuildThread)
+	indexParams[PQCodeBudgetKey] = fmt.Sprintf("%f", float32(fieldDataSize)*float32(pqCodeBudgetGBRatio)/(1<<30))
+	indexParams[NumBuildThreadKey] = strconv.Itoa(int(float32(hardware.GetCPUNum()) * float32(buildNumThreadsRatio)))
 	indexParams[BuildDramBudgetKey] = fmt.Sprintf("%f", float32(hardware.GetFreeMemoryCount())/(1<<30))
 	return nil
 }
