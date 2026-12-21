@@ -6,6 +6,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
+	"github.com/milvus-io/milvus/internal/views/coord/coordview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -56,12 +57,8 @@ func (s *Server) qviewsReplicaErrors(ctx context.Context, collectionID int64) ma
 			result[replica.ReplicaID] = merr.WrapErrServiceNotReadyMsg("collection %d has no channel metadata", collectionID)
 			continue
 		}
-		for _, channel := range channels {
-			stat := stats[qviews.ShardID{VChannel: channel, ReplicaID: replica.ReplicaID}]
-			if stat == nil || stat.UpVersion == nil || stat.UpLoadInfoVersion != version {
-				result[replica.ReplicaID] = merr.WrapErrServiceNotReadyMsg("replica %d has no current Up view for channel %s", replica.ReplicaID, channel)
-				break
-			}
+		if err := runtime.checkReplica(replica.ReplicaID, channels, stats, version); err != nil {
+			result[replica.ReplicaID] = err
 		}
 	}
 	current, currentVersion := runtime.loadConfigStore.GetConfigWithVersion(collectionID)
@@ -71,6 +68,30 @@ func (s *Server) qviewsReplicaErrors(ctx context.Context, collectionID int64) ma
 		}
 	}
 	return result
+}
+
+// During schema handoff the newest Up may still be private. Check one public
+// generation across all channels and only the workers used by those views.
+func (r *qviewsRuntime) checkReplica(id int64, channels []string, stats map[qviews.ShardID]*coordview.ShardStats, version uint64) error {
+	var schema *int32
+	for _, channel := range channels {
+		stat := stats[qviews.ShardID{VChannel: channel, ReplicaID: id}]
+		if stat == nil || stat.PublishedSchema == nil || (schema != nil && *schema != *stat.PublishedSchema) {
+			return merr.WrapErrServiceNotReadyMsg("replica %d has no consistent public schema for channel %s", id, channel)
+		}
+		schema = stat.PublishedSchema
+		up, ok := stat.UpBySchema[*schema]
+		if !ok || up.LoadInfoVersion != version {
+			return merr.WrapErrServiceNotReadyMsg("replica %d has no current Up view for channel %s", id, channel)
+		}
+		for _, worker := range up.RequiredNodes {
+			// Existing views survive a transfer, pause or graceful shutdown.
+			if n := r.balanceCache.GetNode(worker); n == nil || !n.Info().Alive {
+				return merr.WrapErrServiceNotReadyMsg("replica %d channel %s requires unavailable worker %d", id, channel, worker)
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Server) qviewsReplicasJSON(ctx context.Context) (string, error) {

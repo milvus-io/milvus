@@ -193,7 +193,7 @@ func (p *planningContext) CandidateNodes(name string) []int64 {
 	var nodes []int64
 	if group := p.GetResourceGroup(name); group != nil {
 		group.RangeNodes(func(id int64) bool {
-			if node := p.nodes[id]; node != nil && node.ResourceGroup == name && node.Alive && !node.Stopping {
+			if p.GetNode(id).EligibleFor(name) {
 				nodes = append(nodes, id)
 			}
 			return true
@@ -215,8 +215,6 @@ func (p *planningContext) CurrentSize(id qviews.ShardID) map[int64]int64 {
 
 // Refresh after publishing layout selectors, before accepting any candidate.
 func (p *planningContext) refreshTargetInputs() {
-	p.groups = make(map[string][]int64)
-	p.groupEntries = make(map[string]*balancercache.ResourceGroupEntry)
 	// Refresh target accounting without switching an in-flight plan to a
 	// different load (and hence different planning handles).
 	for id, pinned := range p.collections {
@@ -224,14 +222,13 @@ func (p *planningContext) refreshTargetInputs() {
 			p.collections[id] = current
 		}
 	}
-	p.nodeEntries = make(map[int64]*balancercache.NodeEntry)
-	p.nodes = make(map[int64]*BalanceNode)
-	p.RangeNodeIDs(func(id int64) bool {
-		if n := p.Reader.GetNode(id); n != nil {
+	// Layouts already use this batch's worker identities. Only refresh their
+	// accounting, even if a worker left and came back during publication.
+	for id, pinned := range p.nodeEntries {
+		if n := p.Reader.GetNode(id); pinned.SameEligibility(n) {
 			p.nodeEntries[id], p.nodes[id] = n, n.Info()
 		}
-		return true
-	})
+	}
 }
 
 func (p *planningContext) acceptRows(id qviews.ShardID, rows map[int64]int64) {

@@ -34,6 +34,12 @@ type ManualPlaceResult struct {
 // their source data and metadata. Results identify exact accepted versions,
 // including partial failure.
 func (b *DefaultBalancer) ManualPlace(ctx context.Context, scope PlacementScope, modify func(map[qviews.ShardID]*qviews.QueryViewAtCoordBuilder) error) (map[qviews.ShardID]ManualPlaceResult, error) {
+	return b.manualPlace(ctx, scope, func(_ *planningContext, builders map[qviews.ShardID]*qviews.QueryViewAtCoordBuilder) error {
+		return modify(builders)
+	})
+}
+
+func (b *DefaultBalancer) manualPlace(ctx context.Context, scope PlacementScope, modify func(*planningContext, map[qviews.ShardID]*qviews.QueryViewAtCoordBuilder) error) (map[qviews.ShardID]ManualPlaceResult, error) {
 	if err := b.cache.WaitForReady(ctx); err != nil {
 		return nil, err
 	}
@@ -46,6 +52,7 @@ func (b *DefaultBalancer) ManualPlace(ctx context.Context, scope PlacementScope,
 			return context.Cause(ctx)
 		}
 		ids := b.manualShards(scope)
+		reader := b.preparationPriorities()
 		builders := make(map[qviews.ShardID]*qviews.QueryViewAtCoordBuilder, len(ids))
 		originals := make(map[qviews.ShardID]*viewpb.QueryViewOfShard, len(ids))
 		managers := make(map[qviews.ShardID]*coordview.ShardViewManager, len(ids))
@@ -59,10 +66,11 @@ func (b *DefaultBalancer) ManualPlace(ctx context.Context, scope PlacementScope,
 				continue
 			}
 			original := builder.Build()
+			reader.pinManualTargets(original.GetMeta().GetCollectionId())
 			managers[id], originals[id] = manager, original
 			builders[id] = qviews.NewQueryViewAtCoordBuilderFromView(original)
 		}
-		if err := modify(builders); err != nil {
+		if err := modify(reader, builders); err != nil {
 			return err
 		}
 		// A callback may filter the snapshot, but cannot submit a new shard
@@ -72,7 +80,6 @@ func (b *DefaultBalancer) ManualPlace(ctx context.Context, scope PlacementScope,
 				return merr.WrapErrServiceInternalMsg("manual placement has no source snapshot for shard %s", id.String())
 			}
 		}
-		priorities := b.preparationPriorities()
 		changed := make(map[qviews.ShardID]*qviews.QueryViewAtCoordBuilder)
 		for _, id := range ids {
 			builder := builders[id]
@@ -84,11 +91,16 @@ func (b *DefaultBalancer) ManualPlace(ctx context.Context, scope PlacementScope,
 				results[id] = ManualPlaceResult{Version: qviews.FromProtoQueryViewVersion(before.GetMeta().GetVersion())}
 				continue
 			}
-			if err := validateManualPlacementData(before, after); err != nil {
+			destinations, err := validateManualPlacementData(before, after)
+			if err != nil {
 				return err
 			}
 			// Detach all callback-owned memory before publishing to managers.
-			changed[id] = qviews.NewQueryViewAtCoordBuilderFromView(after).SetPreparationPriority(priorities.preparationPriority(id))
+			changed[id] = qviews.NewQueryViewAtCoordBuilderFromView(after).SetPreparationPriority(reader.preparationPriority(id))
+			reader.bindPlacement(id, changed[id], destinations)
+			if !changed[id].PlacementCurrent() {
+				return merr.WrapErrServiceUnavailableMsg("placement for shard %s changed during manual balance", id.String())
+			}
 		}
 		for _, id := range ids {
 			builder := changed[id]
@@ -155,24 +167,30 @@ func (b *DefaultBalancer) manualShards(scope PlacementScope) []qviews.ShardID {
 // captured view, not the latest DataView: the source already encodes its selected
 // partitions, schema and physical versions. Validate every changed shard before
 // submitting any of them.
-func validateManualPlacementData(before, after *viewpb.QueryViewOfShard) error {
+func validateManualPlacementData(before, after *viewpb.QueryViewOfShard) ([]int64, error) {
 	if !proto.Equal(before.GetMeta(), after.GetMeta()) || !proto.Equal(before.GetStreamingNode(), after.GetStreamingNode()) {
-		return merr.WrapErrServiceInternalMsg("manual placement must preserve view metadata and streaming resources")
+		return nil, merr.WrapErrServiceInternalMsg("manual placement must preserve view metadata and streaming resources")
 	}
-	type member struct{ partition, manifest int64 }
+	type member struct{ node, partition, manifest int64 }
 	members := make(map[int64]member)
+	resident := make(map[int64]bool)
 	for _, node := range before.GetQueryNode() {
+		resident[node.GetNodeId()] = true
 		for _, partition := range node.GetPartitions() {
 			for i, segment := range partition.GetSegmentIds() {
 				var manifest int64
 				if i < len(partition.GetSegmentManifestVersions()) {
 					manifest = partition.GetSegmentManifestVersions()[i]
 				}
-				members[segment] = member{partition.GetPartitionId(), manifest}
+				members[segment] = member{node.GetNodeId(), partition.GetPartitionId(), manifest}
 			}
 		}
 	}
+	var destinations []int64
 	for _, node := range after.GetQueryNode() {
+		// A retained worker can keep its own segments during evacuation.
+		// Receiving even one other segment requires fresh admission.
+		receiving := !resident[node.GetNodeId()]
 		for _, partition := range node.GetPartitions() {
 			for i, segment := range partition.GetSegmentIds() {
 				var manifest int64
@@ -180,15 +198,19 @@ func validateManualPlacementData(before, after *viewpb.QueryViewOfShard) error {
 					manifest = partition.GetSegmentManifestVersions()[i]
 				}
 				original, ok := members[segment]
-				if !ok || original != (member{partition.GetPartitionId(), manifest}) {
-					return merr.WrapErrServiceInternalMsg("manual placement changed or duplicated segment %d", segment)
+				if !ok || original.partition != partition.GetPartitionId() || original.manifest != manifest {
+					return nil, merr.WrapErrServiceInternalMsg("manual placement changed or duplicated segment %d", segment)
 				}
+				receiving = receiving || original.node != node.GetNodeId()
 				delete(members, segment)
 			}
 		}
+		if receiving {
+			destinations = append(destinations, node.GetNodeId())
+		}
 	}
 	if len(members) != 0 {
-		return merr.WrapErrServiceInternalMsg("manual placement removed segments")
+		return nil, merr.WrapErrServiceInternalMsg("manual placement removed segments")
 	}
-	return nil
+	return destinations, nil
 }

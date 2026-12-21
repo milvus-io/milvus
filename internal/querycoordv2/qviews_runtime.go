@@ -72,9 +72,8 @@ type qviewsRuntime struct {
 	balanceCache      *cache.Cache
 	nodePublisher     *nodeview.QueryNodePublisher
 
-	queryNodeManager     qnmanager.ManagerClient
 	streamingCoordClient streamingcoordclient.Client
-	streamingNodeHandler snhandler.HandlerClient
+	closeClients         func()
 }
 
 type qviewsRuntimeDependencies struct {
@@ -94,6 +93,8 @@ type qviewsRuntimeDependencies struct {
 	streamingCoordClient        streamingcoordclient.Client
 	streamingNodeHandler        snhandler.HandlerClient
 	streamingNodeViewSyncClient snhandler.QueryViewSyncClient
+	// Only the default factory transfers ownership. Injected clients are borrowed.
+	closeClients func()
 
 	getCollectionInfo func(int64) (*metacache.CollectionInfo, error)
 	balancerFactory   func(*cache.Cache) qviewsBalancer
@@ -133,7 +134,12 @@ func reconcileSchemaVersionProvider(
 	}
 }
 
-func newQViewsRuntime(ctx context.Context, deps qviewsRuntimeDependencies) (*qviewsRuntime, error) {
+func newQViewsRuntime(ctx context.Context, deps qviewsRuntimeDependencies) (_ *qviewsRuntime, err error) {
+	defer func() {
+		if err != nil && deps.closeClients != nil {
+			deps.closeClients()
+		}
+	}()
 	if deps.queryViewCatalog == nil {
 		return nil, merr.WrapErrServiceInternalMsg("query view catalog is nil")
 	}
@@ -161,10 +167,6 @@ func newQViewsRuntime(ctx context.Context, deps qviewsRuntimeDependencies) (*qvi
 		if deps.streamingNodeViewSyncClient == nil {
 			return nil, merr.WrapErrServiceInternalMsg("streamingnode query view sync client is nil")
 		}
-		deps.viewSyncClient = syncer.NewDefaultViewSyncClient(
-			deps.queryNodeManager,
-			deps.streamingNodeViewSyncClient,
-		)
 	}
 
 	loadConfigStore, err := loadmgr.RecoverLoadConfigStore(ctx, deps.loadConfigDependencies)
@@ -175,13 +177,16 @@ func newQViewsRuntime(ctx context.Context, deps qviewsRuntimeDependencies) (*qvi
 	if err != nil {
 		return nil, err
 	}
+	if deps.viewSyncClient == nil {
+		deps.viewSyncClient = syncer.NewDefaultViewSyncClient(nodePublisher, deps.queryNodeManager, deps.streamingNodeViewSyncClient)
+	}
 	feedback := viewfeedback.New(loadConfigStore, deps.dataViewProvider)
 	reliableSyncer := syncer.NewReliableSyncer(deps.viewSyncClient, feedback, deps.pchannels)
 	shardViewRegistry, err := coordview.RecoverShardViewRegistryWithDataViews(ctx, deps.queryViewCatalog, reliableSyncer, deps.dataViewProvider, loadConfigStore)
 	if err != nil {
-		nodePublisher.Close()
 		_ = reliableSyncer.Close()
 		feedback.Close()
+		nodePublisher.Close()
 		return nil, err
 	}
 
@@ -213,9 +218,8 @@ func newQViewsRuntime(ctx context.Context, deps qviewsRuntimeDependencies) (*qvi
 		balancer:             balancerController,
 		balanceCache:         balanceCache,
 		nodePublisher:        nodePublisher,
-		queryNodeManager:     deps.queryNodeManager,
 		streamingCoordClient: deps.streamingCoordClient,
-		streamingNodeHandler: deps.streamingNodeHandler,
+		closeClients:         deps.closeClients,
 	}
 	runtime.resources = &qvresource.Resources{ViewFeedback: feedback, DataViews: deps.dataViewProvider, Balancer: balancerController, BalanceCache: balanceCache, LoadConfigs: loadConfigStore, LoadManager: loadManager, ShardViews: shardViewRegistry, Readiness: runtime.readyChanges, Reconciler: deps.dataViewReconciler, VChannels: deps.vchannels, RefreshVersions: &runtime.refreshVersions}
 	loadConfigStore.RegisterObserver(func(collectionID int64, released bool) {
@@ -261,22 +265,16 @@ func (r *qviewsRuntime) stop() {
 		if r.balanceCache != nil {
 			r.balanceCache.Close()
 		}
-		if r.nodePublisher != nil {
-			r.nodePublisher.Close()
-		}
 		if r.shardViewRegistry != nil {
 			r.shardViewRegistry.Close()
 		}
 		_ = r.syncer.Close()
 		r.viewFeedback.Close()
-		if r.queryNodeManager != nil {
-			r.queryNodeManager.Close()
+		if r.nodePublisher != nil {
+			r.nodePublisher.Close()
 		}
-		if r.streamingNodeHandler != nil {
-			r.streamingNodeHandler.Close()
-		}
-		if r.streamingCoordClient != nil {
-			r.streamingCoordClient.Close()
+		if r.closeClients != nil {
+			r.closeClients()
 		}
 	})
 }
@@ -386,6 +384,11 @@ func newDefaultQViewsRuntimeDependencies(
 		streamingCoordClient:        streamingCoordClient,
 		streamingNodeHandler:        streamingNodeHandler,
 		streamingNodeViewSyncClient: streamingNodeHandler.QueryViewSyncClient(),
+		closeClients: func() {
+			streamingNodeHandler.Close()
+			streamingCoordClient.Close()
+			queryNodeManager.Close()
+		},
 	}
 	return deps
 }

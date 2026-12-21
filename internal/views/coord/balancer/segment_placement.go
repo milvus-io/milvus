@@ -11,15 +11,15 @@ import (
 // MoveSegmentsAndWait is the segment API adapter to ManualPlace. It only edits the
 // supplied builders; admission, lifecycle and exact-version waits are shared.
 func (b *DefaultBalancer) MoveSegmentsAndWait(ctx context.Context, collectionID, source int64, destinations, segments []int64) (map[qviews.ShardID]ManualPlaceResult, error) {
-	return b.ManualPlace(ctx, PlacementScope{CollectionID: collectionID, NodeID: source}, func(builders map[qviews.ShardID]*qviews.QueryViewAtCoordBuilder) error {
+	return b.manualPlace(ctx, PlacementScope{CollectionID: collectionID, NodeID: source}, func(reader *planningContext, builders map[qviews.ShardID]*qviews.QueryViewAtCoordBuilder) error {
 		if source == 0 {
 			return merr.WrapErrParameterInvalidMsg("source query node is required")
 		}
-		if b.cache.GetNode(source) == nil {
+		if reader.GetNode(source) == nil {
 			return merr.WrapErrNodeNotFound(source, "source node not found in any replica")
 		}
 		if collectionID != 0 {
-			collection := b.cache.GetCollection(collectionID)
+			collection := reader.GetCollection(collectionID)
 			if collection == nil || collection.LoadConfig() == nil {
 				return merr.WrapErrCollectionNotLoaded(collectionID)
 			}
@@ -61,7 +61,7 @@ func (b *DefaultBalancer) MoveSegmentsAndWait(ctx context.Context, collectionID,
 			pl := placements[meta.GetCollectionId()]
 			if pl == nil {
 				var err error
-				pl, err = b.placementLocked(meta.GetCollectionId())
+				pl, err = b.placementLocked(reader, meta.GetCollectionId())
 				if err != nil {
 					return err
 				}
@@ -81,16 +81,16 @@ func (b *DefaultBalancer) MoveSegmentsAndWait(ctx context.Context, collectionID,
 			if len(candidates) == 0 {
 				return merr.WrapErrParameterInvalidMsg("no destination query node other than source")
 			}
+			replica := findReplica(pl.Config, meta.GetReplicaId())
 			for _, node := range candidates {
 				if !slices.Contains(pl.Nodes[meta.GetReplicaId()], node) {
 					return merr.WrapErrNodeNotFound(node, "destination node not found in the same replica")
 				}
+				if !reader.targetCurrent(node, replica.ResourceGroup) {
+					return merr.WrapErrServiceUnavailableMsg("destination node %d is unavailable", node)
+				}
 				if _, ok := rows[node]; !ok {
-					entry := b.cache.GetNode(node)
-					if entry == nil || !entry.Info().Alive || entry.Info().Stopping {
-						return merr.WrapErrServiceUnavailableMsg("destination node %d is unavailable", node)
-					}
-					rows[node] = entry.Info().TargetLogicalSize
+					rows[node] = reader.GetNode(node).Info().TargetLogicalSize
 				}
 			}
 			targets[id] = candidates
@@ -120,7 +120,7 @@ func (b *DefaultBalancer) MoveSegmentsAndWait(ctx context.Context, collectionID,
 						assignments[target] = make(map[int64][]int64)
 					}
 					assignments[target][partition] = append(assignments[target][partition], segment)
-					if data := b.cache.GetCollection(meta.GetCollectionId()).DataView(); data != nil {
+					if data := reader.GetCollection(meta.GetCollectionId()).DataView(); data != nil {
 						if info, ok := data.Segment(segment); ok {
 							rows[target] += info.LogicalSize
 						}
@@ -136,13 +136,6 @@ func (b *DefaultBalancer) MoveSegmentsAndWait(ctx context.Context, collectionID,
 				delete(assignments, source)
 			}
 		}
-		for collection, placement := range placements {
-			current := b.cache.GetCollection(collection)
-			if current == nil || current.LoadConfig() != placement.Config || current.ConfigVersion() != placement.ConfigVersion {
-				return merr.WrapErrServiceUnavailableMsg("load configuration changed during segment migration")
-			}
-		}
-
 		return nil
 	})
 }

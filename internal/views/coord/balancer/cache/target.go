@@ -131,8 +131,7 @@ func (c *Cache) selectTarget(entry *CollectionEntry, id qviews.ShardID, stats *c
 		return nil
 	}
 	eligible := func(node int64) bool {
-		n := c.GetNode(node)
-		return n != nil && n.info.Alive && !n.info.Stopping && n.info.ResourceGroup == group
+		return c.GetNode(node).EligibleFor(group)
 	}
 	target := stats.PreparingPlacement
 	if target != nil {

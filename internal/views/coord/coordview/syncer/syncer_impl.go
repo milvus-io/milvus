@@ -2,6 +2,7 @@ package syncer
 
 import (
 	"context"
+	"slices"
 	"sync"
 
 	"github.com/cockroachdb/errors"
@@ -28,8 +29,8 @@ type reliableSyncer struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	nodeChanged chan struct{}
-	drainWG     sync.WaitGroup
+	closeOnce sync.Once
+	drainWG   sync.WaitGroup
 }
 
 // NewReliableSyncer creates a new ReliableSyncer.
@@ -41,7 +42,6 @@ func NewReliableSyncer(client ViewSyncClient, feedbackHandler ViewFeedbackHandle
 		resumableSyncers: make(map[qviews.WorkNodeKey]*resumableSyncer),
 		ctx:              ctx,
 		cancel:           cancel,
-		nodeChanged:      make(chan struct{}, 1),
 	}
 	// Seed all known PChannels, including those temporarily without an owner.
 	// SyncViews adds targets introduced after this snapshot.
@@ -51,31 +51,13 @@ func NewReliableSyncer(client ViewSyncClient, feedbackHandler ViewFeedbackHandle
 			s.resumableSyncers[node.Key()] = newResumableSyncer(s.ctx, node, s.client, s.feedbackHandler)
 		}
 	}
-	s.drainWG.Add(1)
-	go s.watchNodeChanged()
-	client.RegisterNodeChangedNotifier(s.notifyNodeChanged)
-	return s
-}
-
-// notifyNodeChanged coalesces membership-change notifications without blocking
-// the service-discovery watcher that invokes the registered callback.
-func (s *reliableSyncer) notifyNodeChanged() {
-	select {
-	case s.nodeChanged <- struct{}{}:
-	default:
-	}
-}
-
-func (s *reliableSyncer) watchNodeChanged() {
-	defer s.drainWG.Done()
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-s.nodeChanged:
+	changes := client.NodeChanges()
+	s.drainWG.Go(func() {
+		for changes.Wait(ctx) == nil {
 			s.drainRemovedNodes()
 		}
-	}
+	})
+	return s
 }
 
 func (s *reliableSyncer) SyncViews(ctx context.Context, group SyncGroup) error {
@@ -89,8 +71,11 @@ func (s *reliableSyncer) SyncViews(ctx context.Context, group SyncGroup) error {
 			return ErrSyncerClosed
 		}
 		if len(lostViews) > 0 {
-			// Node not found — notify views immediately.
-			go notifyQueryNodeLostViews(lostViews)
+			// The work was registered under s.mu before Close can start waiting.
+			go func() {
+				defer s.drainWG.Done()
+				notifyQueryNodeLostViews(lostViews)
+			}()
 		}
 	}
 	return nil
@@ -113,11 +98,11 @@ func notifyQueryNodeLost(sv SyncView) {
 	sv.OnQueryNodeLost(qn)
 }
 
-// syncViewsToNode enqueues views to a live node under reliableSyncer.mu.
+// syncViewsToNode enqueues views to a pending or routable node under reliableSyncer.mu.
 // The enqueue is in the same critical section as node liveness check and syncer
 // lookup/creation, so node-change drain cannot miss views accepted by SyncViews.
 // Returns closed=true if ReliableSyncer is closed. Returns lostViews when the
-// node is not alive; caller must notify outside s.mu.
+// node is confirmed lost. The caller notifies outside s.mu.
 func (s *reliableSyncer) syncViewsToNode(ctx context.Context, nodeKey qviews.WorkNodeKey, views []SyncView) (closed bool, lostViews []SyncView) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -133,11 +118,11 @@ func (s *reliableSyncer) syncViewsToNode(ctx context.Context, nodeKey qviews.Wor
 	}
 	node := views[0].View.WorkNode()
 
-	// IsNodeAlive is a service-discovery cache lookup. Keep it under s.mu so a
-	// node-change drain cannot run between the alive check, syncer insertion, and
-	// the initial pending enqueue.
-	if !s.client.IsNodeAlive(ctx, node) {
-		return false, append([]SyncView(nil), views...)
+	// No I/O or upstream lock here. The stream loop can wait for a route
+	// while recovery and the flush scheduler continue to accept work.
+	if s.client.IsNodeLost(node) {
+		s.drainWG.Add(1)
+		return false, slices.Clone(views)
 	}
 
 	mlog.Info(ctx, "ReliableSyncer: node discovered on demand, creating ResumableSyncer",
@@ -149,79 +134,39 @@ func (s *reliableSyncer) syncViewsToNode(ctx context.Context, nodeKey qviews.Wor
 }
 
 func (s *reliableSyncer) Close() error {
-	s.mu.Lock()
-	if s.closed {
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		syncers := s.resumableSyncers
+		s.resumableSyncers = nil
 		s.mu.Unlock()
-		return nil
-	}
-	s.closed = true
-	s.mu.Unlock()
 
-	s.cancel()
-	s.drainWG.Wait()
-
-	// Close all remaining ResumableSyncers (graceful shutdown, no drain).
-	s.mu.Lock()
-	syncers := s.resumableSyncers
-	s.resumableSyncers = nil
-	s.mu.Unlock()
-
-	for _, rs := range syncers {
-		rs.Close()
-	}
+		s.cancel()
+		s.drainWG.Wait()
+		for _, rs := range syncers {
+			rs.Close()
+		}
+	})
 	return nil
 }
 
-// drainRemovedNodes drains ResumableSyncers whose target nodes are no longer alive.
-// SN targets remain alive across assignment gaps; only lost QNs are drained.
+// Check and detach in one critical section with SyncViews. The local lookup is
+// constant time per active syncer. Closing streams and callbacks can re-enter
+// the registry, so they run after releasing the map lock.
 func (s *reliableSyncer) drainRemovedNodes() {
 	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return
-	}
-	syncers := make(map[qviews.WorkNodeKey]*resumableSyncer, len(s.resumableSyncers))
-	for nodeKey, rs := range s.resumableSyncers {
-		syncers[nodeKey] = rs
+	var removed []*resumableSyncer
+	for key, rs := range s.resumableSyncers {
+		if s.client.IsNodeLost(rs.node) {
+			delete(s.resumableSyncers, key)
+			removed = append(removed, rs)
+		}
 	}
 	s.mu.Unlock()
 
-	// Find removed nodes — collect ResumableSyncers to close.
-	var removed []removedNode
-	for nodeKey, rs := range syncers {
-		if !s.client.IsNodeAlive(s.ctx, rs.node) {
-			removed = append(removed, removedNode{key: nodeKey, syncer: rs})
-		}
+	for _, rs := range removed {
+		mlog.Info(s.ctx, "ReliableSyncer: closing lost QueryNode stream", mlog.String("node", rs.node.Key()))
+		rs.Close()
+		rs.DrainPendingIfNodeLost()
 	}
-	if len(removed) == 0 {
-		return
-	}
-
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return
-	}
-	kept := removed[:0]
-	for _, r := range removed {
-		if s.resumableSyncers[r.key] == r.syncer {
-			delete(s.resumableSyncers, r.key)
-			kept = append(kept, r)
-		}
-	}
-	removed = kept
-	s.mu.Unlock()
-
-	// Close removed ResumableSyncers and drain pending views (node lost).
-	for _, r := range removed {
-		mlog.Info(s.ctx, "ReliableSyncer: node removed, closing ResumableSyncer",
-			mlog.String("node", r.key))
-		r.syncer.Close()
-		r.syncer.DrainPendingIfNodeLost()
-	}
-}
-
-type removedNode struct {
-	key    string
-	syncer *resumableSyncer
 }

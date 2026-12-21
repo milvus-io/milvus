@@ -865,12 +865,12 @@ are recomputed from these predictions, not written back to the cache.
 ### 4.3 Apply and Convergence
 
 The whole batch is planned before any of its actions are applied. Apply retains
-DataVersion non-regression and exact-version reference acquisition. A lost
-version or failed action requeues affected keys. Local prechecks may reject
-obviously superseded work, but do not form a cross-manager transaction. The
-refactor permits temporary stale plans that subsequent reconciliation corrects;
-stronger serialization of desired-state writes against plan acceptance is
-outside scope.
+DataVersion non-regression and exact-version reference acquisition. The
+[placement check](balancer_cache.md#7-applying-plans-from-mixed-time-reads)
+guards registration and admission, including the window while acquiring
+DataView and LoadInfo references. A stale placement requeues the affected
+loaded shard. Independent plans can proceed. Changes after admission follow
+normal reconciliation without cross-manager serialization.
 
 Apply does not hold a registry-wide Begin/Commit window: exact-version reference
 acquisition may wait for a DataView collection mutation that is doing I/O.
@@ -1211,6 +1211,23 @@ configuration after release). Store versions increase across release/reload, so
 old Up views cannot satisfy the new load. A successful check describes a point
 in time during the call; subsequent configuration changes require a new poll.
 
+`CheckReplicasServiceable` additionally checks availability for each replica
+independently. Every expected vchannel must have an Up at the same published
+schema and the current load-config version. An unknown public schema during
+recovery, a private target Up or a Preparing view cannot establish readiness.
+For each selected Up, the check reads the cache's `Alive` flag for every Worker
+with sealed segments, matching query planning. An SN-only Up has no Worker
+dependency. The complete resident footprint can still include empty partitions,
+older generations and views waiting for durable removal.
+
+Reachable Workers can serve existing views during suspension, reassignment
+or graceful shutdown. Missing or superseded sessions and missing routes
+prevent the affected replica from passing the check. Node publications wake
+the existing Balancer work for affected shards and groups. The explicit
+management check reads current state on each request. Load progress and
+AutoLoad waiters still use version coverage, so a collection can remain at
+100 percent while a dependent Worker is unavailable.
+
 **Loaded feature statistics** use the same current-config readiness check over
 metadata's complete vchannel set. Counts, replica-number buckets and resource
 groups come from the returned immutable LoadConfig, not legacy collection or
@@ -1297,8 +1314,8 @@ The callback receives an independent `map[ShardID]*QueryViewAtCoordBuilder`. It
 owns operation-specific filtering and validation, may remove entries, and decides
 whether missing matches are errors. The segment-move adapter implements source
 and target semantics, segment matching, replica/RG eligibility and configuration
-checks inside this callback. ManualPlace does not impose those policies or read
-ReplicaManager. The segment adapter validates all requested source segments
+checks inside this callback. ManualPlace also enforces the shared placement
+check for each changed builder. The segment adapter validates all requested source segments
 before checking destinations, and validates every selected shard before changing
 assignments. Invalid requests therefore submit no views, including mixed
 valid/missing segment requests when no other query node is available.
@@ -1314,11 +1331,15 @@ an entire shard means no submission for that shard; it does not remove its data.
 The comparison uses the captured source view, which already reflects partition
 selection, rather than requiring the latest full collection DataView.
 
-Under the reconcile lock, snapshot each manager's newest usable target
-(Preparing/Ready before an older Up), run the callback once, detach changed
-builders and submit them. The manager rechecks the exact source version before
-acceptance, including after acquiring DataView references. Lifecycle checks
-remain in the manager; topology changes are reconciled by the normal controller.
+Under the reconcile lock, pin worker eligibility, desired loads and target
+layouts and snapshot each manager's newest usable target (Preparing/Ready
+before an older Up). Run the callback once, detach changed builders and
+validate them before the first submission. Compare the original owner of
+each segment to its proposed owner. Moving a segment to an existing worker
+requires eligibility even when the worker set stays unchanged. The manager
+rechecks the exact source version and placement at admission after acquiring
+both references. The compatibility MoveSegments path checks the destinations
+of the requested moves at the same admission point.
 Unchanged builders create no views. Each accepted view carries a one-shot
 completion attached before callbacks can run, reporting its first Up or failed
 preparation; a newer successful view never completes an older request.

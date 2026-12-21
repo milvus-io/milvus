@@ -2,6 +2,7 @@ package balancer
 
 import (
 	"context"
+	"maps"
 	"slices"
 
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/cache"
@@ -39,11 +40,12 @@ func (b *DefaultBalancer) Placement(ctx context.Context, collectionID int64) (*C
 	}
 	b.reconcileMu.Lock()
 	defer b.reconcileMu.Unlock()
-	return b.placementLocked(collectionID)
+	return b.placementLocked(newPlanningContext(b.cache), collectionID)
 }
 
-func (b *DefaultBalancer) placementLocked(collectionID int64) (*CollectionPlacement, error) {
-	c := b.cache.GetCollection(collectionID)
+func (b *DefaultBalancer) placementLocked(reader *planningContext, collectionID int64) (*CollectionPlacement, error) {
+	reader.pinManualTargets(collectionID)
+	c := reader.GetCollection(collectionID)
 	result := &CollectionPlacement{Nodes: make(map[int64][]int64), Shards: make(map[qviews.ShardID]*coordview.ShardStats), LayoutReady: true}
 	if c == nil || c.LoadConfig() == nil {
 		return result, nil
@@ -53,7 +55,6 @@ func (b *DefaultBalancer) placementLocked(collectionID int64) (*CollectionPlacem
 	if !ok {
 		return nil, merr.Wrap(merr.ErrServiceUnimplemented, "balance policy does not expose replica placement")
 	}
-	reader := newPlanningContext(b.cache)
 	for _, replica := range result.Config.Replicas {
 		layout := c.Planning().Layout(replica.ResourceGroup)
 		if layout == nil {
@@ -87,7 +88,8 @@ func (b *DefaultBalancer) MoveSegments(ctx context.Context, cfg *loadmgr.LoadCon
 	}
 	b.reconcileMu.Lock()
 	defer b.reconcileMu.Unlock()
-	pl, err := b.placementLocked(cfg.CollectionID)
+	reader := b.preparationPriorities()
+	pl, err := b.placementLocked(reader, cfg.CollectionID)
 	if err != nil {
 		return nil, err
 	}
@@ -121,7 +123,7 @@ func (b *DefaultBalancer) MoveSegments(ctx context.Context, cfg *loadmgr.LoadCon
 	}
 	slices.Sort(eligible)
 	eligible = slices.Compact(eligible)
-	data := b.cache.GetCollection(cfg.CollectionID).DataView()
+	data := reader.GetCollection(cfg.CollectionID).DataView()
 	if data == nil {
 		return nil, merr.WrapErrServiceUnavailableMsg("DataView is not ready for manual balance")
 	}
@@ -161,11 +163,10 @@ func (b *DefaultBalancer) MoveSegments(ctx context.Context, cfg *loadmgr.LoadCon
 	}
 	rows := make(map[int64]int64, len(eligible))
 	for _, node := range eligible {
-		entry := b.cache.GetNode(node)
-		if entry == nil || !entry.Info().Alive || entry.Info().Stopping {
+		if !reader.targetCurrent(node, replica.ResourceGroup) {
 			return nil, merr.WrapErrServiceUnavailableMsg("destination node %d became unavailable", node)
 		}
-		rows[node] = entry.Info().TargetLogicalSize
+		rows[node] = reader.GetNode(node).Info().TargetLogicalSize
 	}
 	moves := make(map[qviews.ShardID]*SegmentMove)
 	for _, segment := range segments {
@@ -188,14 +189,15 @@ func (b *DefaultBalancer) MoveSegments(ctx context.Context, cfg *loadmgr.LoadCon
 		}
 		rows[destination] += info.LogicalSize
 	}
-	priorities := b.preparationPriorities()
 	builders := make(map[qviews.ShardID]*qviews.QueryViewAtCoordBuilder, len(moves))
 	for id, move := range moves {
 		stat := pl.Shards[id]
 		assignments := make(map[int64]map[int64][]int64)
+		receiving := make(map[int64]struct{})
 		for segment, node := range stat.UpPlacement.Assignments {
 			if destination, ok := move.Destinations[segment]; ok {
 				node = destination
+				receiving[node] = struct{}{}
 			}
 			info, ok := data.Segment(segment)
 			if !ok {
@@ -208,7 +210,11 @@ func (b *DefaultBalancer) MoveSegments(ctx context.Context, cfg *loadmgr.LoadCon
 		}
 		builders[id] = qviews.NewQueryViewAtCoordBuilder(id.ReplicaID, syntheticDataView(data, data.Shard(id.VChannel)), id.VChannel).
 			SetAssignments(assignments).SetLoadInfoVersion(pl.ConfigVersion).SetSchemaVersion(stat.UpSchemaVersion).
-			SetPreparationPriority(priorities.preparationPriority(id))
+			SetPreparationPriority(reader.preparationPriority(id))
+		reader.bindPlacement(id, builders[id], slices.Collect(maps.Keys(receiving)))
+		if !builders[id].PlacementCurrent() {
+			return nil, merr.WrapErrServiceUnavailableMsg("placement for shard %s changed during manual balance", id.String())
+		}
 	}
 	for id, builder := range builders {
 		// A concurrent data/schema change is handled by normal reconciliation;

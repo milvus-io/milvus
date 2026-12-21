@@ -136,6 +136,9 @@ Properties used by this design:
 - A newer sync for the same QueryView and node replaces the older pending sync
   and its callbacks.
 - `SyncViews` returns after the views have been accepted by the reliable syncer.
+- Only confirmed absence from QueryCoord's ordered session state permits
+  `OnQueryNodeLost`. An unavailable route leaves the pending entry intact.
+  [ViewSync](syncer.md) describes the startup and reconnect protocol.
 
 ### 2.4 CoordQueryViewStateMachine
 
@@ -339,11 +342,15 @@ Each accepted sync registers callbacks:
 - **OnQueryNodeLost**: Registered only for QueryNode targets. It applies
   `OnQueryNodeLost`, processes the resulting state, publishes stats, submits
   the resulting shard event, and unlocks.
-  In Preparing this makes the view Unrecoverable;
-  in Dropping it treats the lost QueryNode cleanup as complete. The resulting
+  In Preparing this makes the view Unrecoverable. In Dropping it counts
+  the lost QueryNode cleanup as complete. The resulting
   shard event is submitted before unlocking to preserve transition order.
 
 Callbacks for an already removed view stop tracking without creating new work.
+An Up view has no continuous QueryNode probe. Worker loss wakes the Balancer
+and affects explicit serviceability through the node projection. The manager
+retains the Up and its references until the existing handoff and cleanup
+protocol permits their removal.
 
 The `milvus_qv_view_state_max_age_seconds` metric measures time since the last
 state transition or resource progress, rather than total time in a state.
@@ -372,14 +379,16 @@ teardown can unload them. ShardStats now publishes per-view assignments/rows and
 evidence separately from merged segment statistics. Concrete node-side sharing
 remains an injected resource-manager contract.
 
-1. Under the manager lock, reject a released/closed manager or a DataVersion
-   older than any resident view.
-2. Unlock, build the view, and acquire its exact DataView reference. Acquisition
-   may wait for a collection mutation that is performing I/O; manager reads,
-   node callbacks and release must remain available during that wait.
-3. Re-lock and revalidate lifecycle and DataVersion, then check cancellation.
-   A rejected acquisition releases its reference after unlocking. A failed
-   first preparation retires the manager only if it is still empty.
+1. Build the candidate. Under the manager lock, validate lifecycle, DataVersion,
+   schema and any required manual or recovery source.
+2. Unlock and acquire the exact DataView and LoadInfo references. Manager
+   reads, node callbacks and release remain available during both waits.
+3. Re-lock, repeat the validations and check cancellation. Evaluate the
+   builder's [placement check](balancer_cache.md#7-applying-plans-from-mixed-time-reads)
+   using published records. A rejection leaves existing views and backoff
+   intact and releases acquired references outside the lock. A failed first
+   preparation retires the manager only if it is still empty. The predicate
+   is local to the builder and never enters the persisted view.
 4. Assign `max(QueryVersion for the same DataVersion) + 1`, or 1 for a new
    DataVersion, using the current state after acquisition.
 5. Preempt an existing Preparing/Ready view and advance Unrecoverable views to
@@ -463,9 +472,24 @@ The provider's `Deref` may wait on a collection mutation, so it must not run
 while holding the shard-manager lock. Registry removal and stats publication
 complete before that wait; the extra reference only delays DataView GC.
 
-On shutdown, the owner closes the Registry and its flush scheduler, then closes
-`ReliableSyncer`. This prevents a flush task
-from submitting new sync work after the syncer has closed.
+The runtime recovers the Registry during QueryCoord initialization, before
+the first QueryNode list in `Server.Start`. Repeated starts reuse the running
+session watcher and runtime. A recovery flush waits for the
+syncer to enqueue the work. Its per-node loops can wait for matching routes
+independently, so an unknown session neither blocks startup nor completes
+cleanup. A recovered Down still needs the SN response. Even after a Worker
+is confirmed lost, both LoadInfo and DataView references remain pinned
+until the Dropped deletion succeeds.
+
+On shutdown QueryCoord cancels the session producer and joins it before
+stopping consumers. The runtime stops planning and detaches the cache,
+closes the Registry and its flush scheduler, then joins `ReliableSyncer`.
+It detaches feedback and node subscriptions before closing the default
+StreamingNode handler, StreamingCoord client and QueryNode manager. The
+factory transfers ownership of these clients only on successful runtime
+construction. Validation, load recovery, subscription and Registry errors
+release the acquired resources in the constructor. Injected transports
+remain owned by their caller.
 
 ## 6. Thread Safety
 

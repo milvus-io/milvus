@@ -55,6 +55,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
 	"github.com/milvus-io/milvus/internal/views/coord/nodeview"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -555,10 +556,9 @@ func (suite *ServerSuite) newQueryCoord() (*Server, error) {
 	return server, err
 }
 
-// TestRewatchNodes tests the rewatchNodes function behavior
 func TestRewatchNodes(t *testing.T) {
 	// Arrange: Create simple server instance
-	server := createSimpleTestServer()
+	server := newWorkerTestServer(t, nil)
 
 	// Create test sessions
 	sessions := map[string]*sessionutil.Session{
@@ -568,38 +568,11 @@ func TestRewatchNodes(t *testing.T) {
 	}
 
 	// Pre-add some nodes to node manager to test removal logic
-	server.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-		NodeID:   1001,
-		Address:  "localhost:19530",
-		Hostname: "localhost",
-	}))
-	server.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-		NodeID:   1004, // This node will be removed as it's not in sessions
-		Address:  "localhost:19533",
-		Hostname: "localhost",
-	}))
+	server.seedTestNode(createTestSession(1001, "localhost:19530", false))
+	server.seedTestNode(createTestSession(1004, "localhost:19533", false))
 
-	// Mock external calls
-	mockHandleNodeUp := mockey.Mock((*Server).handleNodeUp).Return().Build()
-	defer mockHandleNodeUp.UnPatch()
-
-	mockHandleNodeDown := mockey.Mock((*Server).handleNodeDown).Return().Build()
-	defer mockHandleNodeDown.UnPatch()
-
-	mockHandleNodeStopping := mockey.Mock((*Server).handleNodeStopping).Return().Build()
-	defer mockHandleNodeStopping.UnPatch()
-
-	server.meta = &meta.Meta{
-		ResourceManager: meta.NewResourceManager(nil, nil),
-	}
-	mockCheckNodesInResourceGroup := mockey.Mock((*meta.ResourceManager).CheckNodesInResourceGroup).Return().Build()
-	defer mockCheckNodesInResourceGroup.UnPatch()
-
-	// Act: Call rewatchNodes
-	err := server.rewatchNodes(sessions)
-
-	// Assert: Verify no error occurred
-	assert.NoError(t, err)
+	// Act: Apply a session snapshot
+	server.listTestNodes(sessions)
 
 	// Verify node 1004 was removed
 	assert.Nil(t, server.nodeMgr.Get(1004), "Offline node should be removed")
@@ -607,41 +580,20 @@ func TestRewatchNodes(t *testing.T) {
 	// Verify nodes 1001, 1002 exist
 	assert.NotNil(t, server.nodeMgr.Get(1001), "Online node should exist")
 	assert.NotNil(t, server.nodeMgr.Get(1002), "Online node should exist")
-	assert.NotNil(t, server.nodeMgr.Get(1003), "Stopping node should exist")
+	require.NotNil(t, server.nodeMgr.Get(1003), "Stopping node should exist")
+	assert.True(t, server.nodeMgr.Get(1003).IsStoppingState())
 }
 
-// TestRewatchNodesWithEmptySessions tests rewatchNodes with empty sessions
 func TestRewatchNodesWithEmptySessions(t *testing.T) {
 	// Arrange: Create server with existing nodes
-	server := createSimpleTestServer()
+	server := newWorkerTestServer(t, nil)
 
 	// Add some existing nodes
-	server.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-		NodeID:   1001,
-		Address:  "localhost:19530",
-		Hostname: "localhost",
-	}))
-	server.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-		NodeID:   1002,
-		Address:  "localhost:19531",
-		Hostname: "localhost",
-	}))
+	server.seedTestNode(createTestSession(1001, "localhost:19530", false))
+	server.seedTestNode(createTestSession(1002, "localhost:19531", false))
 
-	// Mock external calls
-	mockHandleNodeDown := mockey.Mock((*Server).handleNodeDown).Return().Build()
-	defer mockHandleNodeDown.UnPatch()
-
-	server.meta = &meta.Meta{
-		ResourceManager: meta.NewResourceManager(nil, nil),
-	}
-	mockCheckNodesInResourceGroup := mockey.Mock((*meta.ResourceManager).CheckNodesInResourceGroup).Return().Build()
-	defer mockCheckNodesInResourceGroup.UnPatch()
-
-	// Act: Call rewatchNodes with empty sessions
-	err := server.rewatchNodes(nil)
-
-	// Assert: All nodes should be removed
-	assert.NoError(t, err)
+	// Act: Apply an empty session snapshot
+	server.listTestNodes(nil)
 	assert.Nil(t, server.nodeMgr.Get(1001), "All nodes should be removed when no sessions exist")
 	assert.Nil(t, server.nodeMgr.Get(1002), "All nodes should be removed when no sessions exist")
 }
@@ -649,7 +601,7 @@ func TestRewatchNodesWithEmptySessions(t *testing.T) {
 // TestHandleNodeUpWithMissingNode tests handleNodeUp when node doesn't exist
 func TestHandleNodeUpWithMissingNode(t *testing.T) {
 	// Arrange: Create server without adding the node
-	server := createSimpleTestServer()
+	server := createSimpleTestServer(t)
 
 	nodeID := int64(1001)
 
@@ -758,17 +710,18 @@ func TestNodeManagerStopping(t *testing.T) {
 }
 
 // Helper function to create a simple test server
-func createSimpleTestServer() *Server {
+func createSimpleTestServer(t *testing.T) *Server {
 	ctx := context.Background()
 	server := &Server{
-		ctx:     ctx,
-		nodeMgr: session.NewNodeManager(),
+		ctx:           ctx,
+		nodeMgr:       session.NewNodeManager(),
+		qviewsRuntime: testSessionRuntime(t),
 	}
 	return server
 }
 
 func TestInitMetaRequiresMetaView(t *testing.T) {
-	server := createSimpleTestServer()
+	server := createSimpleTestServer(t)
 	err := server.initMeta()
 	assert.ErrorIs(t, err, merr.ErrServiceInternal)
 	assert.Nil(t, server.meta)
@@ -777,11 +730,13 @@ func TestInitMetaRequiresMetaView(t *testing.T) {
 // Helper function to create a test session
 func createTestSession(nodeID int64, address string, stopping bool) *sessionutil.Session {
 	session := &sessionutil.Session{
+		Version: common.Version,
 		SessionRaw: sessionutil.SessionRaw{
-			ServerID: nodeID,
-			Address:  address,
-			Stopping: stopping,
-			HostName: "localhost",
+			ServerName: typeutil.QueryNodeRole,
+			ServerID:   nodeID,
+			Address:    address,
+			Stopping:   stopping,
+			HostName:   "localhost",
 		},
 	}
 	return session
@@ -821,34 +776,48 @@ func TestInitObserverRetainsFileResource(t *testing.T) {
 	assert.NotNil(t, server.resourceObserver)
 }
 
-type fakeSessionWatcher struct {
-	ch chan *sessionutil.SessionEvent
+func testSessionRuntime(t *testing.T) *qviewsRuntime {
+	t.Helper()
+	p, err := nodeview.NewQueryNodePublisher(t.Context(), &fakeRuntimeQueryNodeClient{}, &fakeRuntimeResourceGroupManager{})
+	require.NoError(t, err)
+	t.Cleanup(p.Close)
+	return &qviewsRuntime{nodePublisher: p}
 }
 
-func (f *fakeSessionWatcher) EventChannel() <-chan *sessionutil.SessionEvent {
-	return f.ch
+func (s *Server) seedTestNode(node *sessionutil.Session) {
+	if s.nodeSessions.byID == nil {
+		s.nodeSessions.byID = make(map[int64]*nodeview.Session)
+	}
+	info := s.nodeSessions.session(node)
+	s.nodeSessions.byID[node.ServerID] = info
+	s.installQueryNode(info)
 }
 
-func (f *fakeSessionWatcher) Stop() {}
+func (s *Server) listTestNodes(nodes map[string]*sessionutil.Session) {
+	if nodes == nil {
+		nodes = map[string]*sessionutil.Session{}
+	}
+	s.applySessionBatch(sessionutil.SessionBatch{Revision: s.nodeSessions.revision + 1, Snapshot: nodes})
+}
+
+func (s *Server) applyTestEvent(event *sessionutil.SessionEvent) {
+	if s.nodeSessions.byID == nil {
+		s.listTestNodes(nil)
+	}
+	s.applySessionBatch(sessionutil.SessionBatch{Revision: s.nodeSessions.revision + 1, Events: []sessionutil.SessionEvent{*event}})
+}
 
 func TestWatchNodesEvictStaleSameAddress(t *testing.T) {
 	t.Run("SessionAddEvent evicts older same-address node before adding newer node", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		server := &Server{
-			ctx:     ctx,
-			cancel:  cancel,
-			nodeMgr: session.NewNodeManager(),
+			ctx:           ctx,
+			cancel:        cancel,
+			nodeMgr:       session.NewNodeManager(),
+			qviewsRuntime: testSessionRuntime(t),
 		}
-		server.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-			NodeID:   10,
-			Address:  "10.0.0.1:21123",
-			Hostname: "pod-0",
-		}))
-		server.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-			NodeID:   11,
-			Address:  "10.0.0.2:21123",
-			Hostname: "pod-1",
-		}))
+		server.seedTestNode(createTestSession(10, "10.0.0.1:21123", false))
+		server.seedTestNode(createTestSession(11, "10.0.0.2:21123", false))
 
 		var mu sync.Mutex
 		var events []string
@@ -879,18 +848,14 @@ func TestWatchNodesEvictStaleSameAddress(t *testing.T) {
 		}).Build()
 		defer mockUp.UnPatch()
 
-		watcher := &fakeSessionWatcher{ch: make(chan *sessionutil.SessionEvent, 4)}
-		mockSession := sessionutil.NewMockSession(t)
-		mockSession.EXPECT().WatchServices(typeutil.QueryNodeRole, int64(2), mock.Anything).Return(watcher)
-		server.session = mockSession
-
+		batches := make(chan sessionutil.SessionBatch, 4)
 		server.wg.Add(1)
-		go server.watchNodes(1)
+		go func() { defer server.wg.Done(); server.watchNodes(batches) }()
 
-		watcher.ch <- &sessionutil.SessionEvent{
+		batches <- sessionutil.SessionBatch{Revision: 2, Events: []sessionutil.SessionEvent{{
 			EventType: sessionutil.SessionAddEvent,
 			Session:   createTestSession(20, "10.0.0.1:21123", false),
-		}
+		}}}
 		<-up20
 
 		assert.Nil(t, server.nodeMgr.Get(10), "stale same-address node should be evicted immediately")
@@ -902,15 +867,15 @@ func TestWatchNodesEvictStaleSameAddress(t *testing.T) {
 		mu.Unlock()
 
 		// Delayed SessionDelEvent for already-evicted node 10 must be a no-op.
-		watcher.ch <- &sessionutil.SessionEvent{
+		batches <- sessionutil.SessionBatch{Revision: 3, Events: []sessionutil.SessionEvent{{
 			EventType: sessionutil.SessionDelEvent,
 			Session:   createTestSession(10, "10.0.0.1:21123", false),
-		}
+		}}}
 		// Send a follow-up event for node 11 to synchronize the watcher loop.
-		watcher.ch <- &sessionutil.SessionEvent{
+		batches <- sessionutil.SessionBatch{Revision: 4, Events: []sessionutil.SessionEvent{{
 			EventType: sessionutil.SessionDelEvent,
 			Session:   createTestSession(11, "10.0.0.2:21123", false),
-		}
+		}}}
 		<-down11
 
 		cancel()
@@ -924,12 +889,8 @@ func TestWatchNodesEvictStaleSameAddress(t *testing.T) {
 	})
 
 	t.Run("out-of-order SessionAddEvent with older ServerID does not evict newer node", func(t *testing.T) {
-		server := createSimpleTestServer()
-		server.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-			NodeID:   20,
-			Address:  "10.0.0.1:21123",
-			Hostname: "pod-0",
-		}))
+		server := createSimpleTestServer(t)
+		server.seedTestNode(createTestSession(20, "10.0.0.1:21123", false))
 
 		var downCalled, upCalled []int64
 		mockDown := mockey.Mock((*Server).handleNodeDown).To(func(_ *Server, node int64) {
@@ -941,7 +902,7 @@ func TestWatchNodesEvictStaleSameAddress(t *testing.T) {
 		}).Build()
 		defer mockUp.UnPatch()
 
-		server.handleSessionEvent(&sessionutil.SessionEvent{
+		server.applyTestEvent(&sessionutil.SessionEvent{
 			EventType: sessionutil.SessionAddEvent,
 			Session:   createTestSession(10, "10.0.0.1:21123", false),
 		})
@@ -953,12 +914,8 @@ func TestWatchNodesEvictStaleSameAddress(t *testing.T) {
 	})
 
 	t.Run("duplicate SessionAddEvent with same ServerID does not self-evict", func(t *testing.T) {
-		server := createSimpleTestServer()
-		server.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-			NodeID:   20,
-			Address:  "10.0.0.1:21123",
-			Hostname: "pod-0",
-		}))
+		server := createSimpleTestServer(t)
+		server.seedTestNode(createTestSession(20, "10.0.0.1:21123", false))
 
 		var downCalled, upCalled []int64
 		mockDown := mockey.Mock((*Server).handleNodeDown).To(func(_ *Server, node int64) {
@@ -970,7 +927,7 @@ func TestWatchNodesEvictStaleSameAddress(t *testing.T) {
 		}).Build()
 		defer mockUp.UnPatch()
 
-		server.handleSessionEvent(&sessionutil.SessionEvent{
+		server.applyTestEvent(&sessionutil.SessionEvent{
 			EventType: sessionutil.SessionAddEvent,
 			Session:   createTestSession(20, "10.0.0.1:21123", false),
 		})
@@ -981,12 +938,8 @@ func TestWatchNodesEvictStaleSameAddress(t *testing.T) {
 	})
 
 	t.Run("empty address nodes are never evicted", func(t *testing.T) {
-		server := createSimpleTestServer()
-		server.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-			NodeID:   10,
-			Address:  "",
-			Hostname: "standalone",
-		}))
+		server := createSimpleTestServer(t)
+		server.seedTestNode(createTestSession(10, "", false))
 
 		var downCalled []int64
 		mockDown := mockey.Mock((*Server).handleNodeDown).To(func(_ *Server, node int64) {
@@ -996,7 +949,7 @@ func TestWatchNodesEvictStaleSameAddress(t *testing.T) {
 		mockUp := mockey.Mock((*Server).handleNodeUp).Return().Build()
 		defer mockUp.UnPatch()
 
-		server.handleSessionEvent(&sessionutil.SessionEvent{
+		server.applyTestEvent(&sessionutil.SessionEvent{
 			EventType: sessionutil.SessionAddEvent,
 			Session:   createTestSession(20, "", false),
 		})
@@ -1007,12 +960,8 @@ func TestWatchNodesEvictStaleSameAddress(t *testing.T) {
 	})
 
 	t.Run("delayed SessionUpdateEvent and SessionDelEvent for already-evicted node are no-ops", func(t *testing.T) {
-		server := createSimpleTestServer()
-		server.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-			NodeID:   20,
-			Address:  "10.0.0.1:21123",
-			Hostname: "pod-0",
-		}))
+		server := createSimpleTestServer(t)
+		server.seedTestNode(createTestSession(20, "10.0.0.1:21123", false))
 
 		var downCalled, stoppingCalled []int64
 		mockDown := mockey.Mock((*Server).handleNodeDown).To(func(_ *Server, node int64) {
@@ -1024,11 +973,11 @@ func TestWatchNodesEvictStaleSameAddress(t *testing.T) {
 		}).Build()
 		defer mockStopping.UnPatch()
 
-		server.handleSessionEvent(&sessionutil.SessionEvent{
+		server.applyTestEvent(&sessionutil.SessionEvent{
 			EventType: sessionutil.SessionUpdateEvent,
 			Session:   createTestSession(10, "10.0.0.1:21123", true),
 		})
-		server.handleSessionEvent(&sessionutil.SessionEvent{
+		server.applyTestEvent(&sessionutil.SessionEvent{
 			EventType: sessionutil.SessionDelEvent,
 			Session:   createTestSession(10, "10.0.0.1:21123", false),
 		})
@@ -1040,16 +989,13 @@ func TestWatchNodesEvictStaleSameAddress(t *testing.T) {
 	})
 
 	t.Run("embedded QueryNode in StreamingNode sharing same address is evicted", func(t *testing.T) {
-		server := createSimpleTestServer()
+		server := createSimpleTestServer(t)
 		embeddedLabels := map[string]string{
 			sessionutil.LabelStreamingNodeEmbeddedQueryNode: "1",
 		}
-		server.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-			NodeID:   10,
-			Address:  "10.0.0.5:22222",
-			Hostname: "sn-0",
-			Labels:   embeddedLabels,
-		}))
+		embedded := createTestSession(10, "10.0.0.5:22222", false)
+		embedded.ServerLabels = embeddedLabels
+		server.seedTestNode(embedded)
 
 		var events []string
 		mockDown := mockey.Mock((*Server).handleNodeDown).To(func(_ *Server, node int64) {
@@ -1063,7 +1009,7 @@ func TestWatchNodesEvictStaleSameAddress(t *testing.T) {
 
 		newSess := createTestSession(20, "10.0.0.5:22222", false)
 		newSess.ServerLabels = embeddedLabels
-		server.handleSessionEvent(&sessionutil.SessionEvent{
+		server.applyTestEvent(&sessionutil.SessionEvent{
 			EventType: sessionutil.SessionAddEvent,
 			Session:   newSess,
 		})
@@ -1078,24 +1024,18 @@ func TestWatchNodesEvictStaleSameAddress(t *testing.T) {
 func TestRewatchNodesDedupSameAddress(t *testing.T) {
 	t.Run("removes existing older same-address node and adds only highest ServerID", func(t *testing.T) {
 		for iter := 0; iter < 10; iter++ {
-			server := createSimpleTestServer()
-			server.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-				NodeID:   10,
-				Address:  "10.0.0.1:21123",
-				Hostname: "pod-0",
-			}))
-			server.meta = &meta.Meta{
-				ResourceManager: meta.NewResourceManager(nil, nil),
-			}
+			server := newWorkerTestServer(t, nil)
+			server.seedTestNode(createTestSession(10, "10.0.0.1:21123", false))
 
 			var events []string
 			mockDown := mockey.Mock((*Server).handleNodeDown).To(func(_ *Server, node int64) {
 				events = append(events, fmt.Sprintf("down:%d", node))
 			}).Build()
-			mockUp := mockey.Mock((*Server).handleNodeUp).To(func(_ *Server, node int64) {
-				events = append(events, fmt.Sprintf("up:%d", node))
+			var install func(*Server, *nodeview.Session)
+			mockUp := mockey.Mock((*Server).installQueryNode).Origin(&install).To(func(s *Server, node *nodeview.Session) {
+				install(s, node)
+				events = append(events, fmt.Sprintf("up:%d", node.ServerID))
 			}).Build()
-			mockCheckRG := mockey.Mock((*meta.ResourceManager).CheckNodesInResourceGroup).Return().Build()
 
 			sessions := map[string]*sessionutil.Session{
 				"querynode-10": createTestSession(10, "10.0.0.1:21123", false),
@@ -1104,12 +1044,9 @@ func TestRewatchNodesDedupSameAddress(t *testing.T) {
 				"querynode-40": createTestSession(40, "10.0.0.2:21123", false),
 			}
 
-			err := server.rewatchNodes(sessions)
+			server.listTestNodes(sessions)
 			mockDown.UnPatch()
 			mockUp.UnPatch()
-			mockCheckRG.UnPatch()
-
-			assert.NoError(t, err)
 			assert.Nil(t, server.nodeMgr.Get(10))
 			assert.Nil(t, server.nodeMgr.Get(20))
 			assert.NotNil(t, server.nodeMgr.Get(30))
@@ -1121,30 +1058,26 @@ func TestRewatchNodesDedupSameAddress(t *testing.T) {
 	})
 
 	t.Run("cold start with two same-address sessions adds only highest ServerID", func(t *testing.T) {
-		server := createSimpleTestServer()
-		server.meta = &meta.Meta{
-			ResourceManager: meta.NewResourceManager(nil, nil),
-		}
+		server := newWorkerTestServer(t, nil)
 
 		var downCalled, upCalled []int64
 		mockDown := mockey.Mock((*Server).handleNodeDown).To(func(_ *Server, node int64) {
 			downCalled = append(downCalled, node)
 		}).Build()
 		defer mockDown.UnPatch()
-		mockUp := mockey.Mock((*Server).handleNodeUp).To(func(_ *Server, node int64) {
-			upCalled = append(upCalled, node)
+		var install func(*Server, *nodeview.Session)
+		mockUp := mockey.Mock((*Server).installQueryNode).Origin(&install).To(func(s *Server, node *nodeview.Session) {
+			install(s, node)
+			upCalled = append(upCalled, node.ServerID)
 		}).Build()
 		defer mockUp.UnPatch()
-		mockCheckRG := mockey.Mock((*meta.ResourceManager).CheckNodesInResourceGroup).Return().Build()
-		defer mockCheckRG.UnPatch()
 
 		sessions := map[string]*sessionutil.Session{
 			"querynode-10": createTestSession(10, "10.0.0.1:21123", false),
 			"querynode-20": createTestSession(20, "10.0.0.1:21123", false),
 		}
 
-		err := server.rewatchNodes(sessions)
-		assert.NoError(t, err)
+		server.listTestNodes(sessions)
 		assert.Nil(t, server.nodeMgr.Get(10))
 		assert.NotNil(t, server.nodeMgr.Get(20))
 		assert.Empty(t, downCalled)
@@ -1152,23 +1085,14 @@ func TestRewatchNodesDedupSameAddress(t *testing.T) {
 	})
 
 	t.Run("empty addresses are not deduplicated", func(t *testing.T) {
-		server := createSimpleTestServer()
-		server.meta = &meta.Meta{
-			ResourceManager: meta.NewResourceManager(nil, nil),
-		}
-
-		mockUp := mockey.Mock((*Server).handleNodeUp).Return().Build()
-		defer mockUp.UnPatch()
-		mockCheckRG := mockey.Mock((*meta.ResourceManager).CheckNodesInResourceGroup).Return().Build()
-		defer mockCheckRG.UnPatch()
+		server := newWorkerTestServer(t, nil)
 
 		sessions := map[string]*sessionutil.Session{
 			"querynode-10": createTestSession(10, "", false),
 			"querynode-20": createTestSession(20, "", false),
 		}
 
-		err := server.rewatchNodes(sessions)
-		assert.NoError(t, err)
+		server.listTestNodes(sessions)
 		assert.NotNil(t, server.nodeMgr.Get(10))
 		assert.NotNil(t, server.nodeMgr.Get(20))
 	})
@@ -1193,18 +1117,18 @@ func TestSessionAddEventReplacesNodeInResourceGroup(t *testing.T) {
 		nodeMgr:             nodeMgr,
 		meta:                &meta.Meta{ResourceManager: rm},
 		metricsCacheManager: metricsinfo.NewMetricsCacheManager(),
-		qviewsRuntime:       &qviewsRuntime{},
+		qviewsRuntime:       testSessionRuntime(t),
 	}
 
 	// Register initial node 10 into rg1.
-	server.handleSessionEvent(&sessionutil.SessionEvent{
+	server.applyTestEvent(&sessionutil.SessionEvent{
 		EventType: sessionutil.SessionAddEvent,
 		Session:   createTestSession(10, "10.0.0.1:21123", false),
 	})
 	assert.Equal(t, "rg1", rm.GetResourceGroupByNodeID(10))
 
 	// Restarted node 20 comes up at the exact same address before node 10's lease expires.
-	server.handleSessionEvent(&sessionutil.SessionEvent{
+	server.applyTestEvent(&sessionutil.SessionEvent{
 		EventType: sessionutil.SessionAddEvent,
 		Session:   createTestSession(20, "10.0.0.1:21123", false),
 	})
@@ -1220,7 +1144,7 @@ func TestSessionAddEventReplacesNodeInResourceGroup(t *testing.T) {
 	}).Build()
 	defer mockRMDown.UnPatch()
 
-	server.handleSessionEvent(&sessionutil.SessionEvent{
+	server.applyTestEvent(&sessionutil.SessionEvent{
 		EventType: sessionutil.SessionDelEvent,
 		Session:   createTestSession(10, "10.0.0.1:21123", false),
 	})
@@ -1235,44 +1159,39 @@ func TestQueryViewPublishesWorkerDownBeforeResourceGroupRemoval(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		coldStart bool
-		depart    func(*Server) error
+		depart    func(*Server)
 	}{
 		{
 			name: "session deletion",
-			depart: func(s *Server) error {
-				s.handleSessionEvent(&sessionutil.SessionEvent{EventType: sessionutil.SessionDelEvent, Session: oldSession})
-				return nil
+			depart: func(s *Server) {
+				s.applyTestEvent(&sessionutil.SessionEvent{EventType: sessionutil.SessionDelEvent, Session: oldSession})
 			},
 		},
 		{
 			name: "relist misses the old session before a buffered add",
-			depart: func(s *Server) error {
-				if err := s.rewatchNodes(map[string]*sessionutil.Session{}); err != nil {
-					return err
-				}
-				s.handleSessionEvent(&sessionutil.SessionEvent{EventType: sessionutil.SessionAddEvent, Session: oldSession})
-				return nil
+			depart: func(s *Server) {
+				s.listTestNodes(nil)
+				s.applySessionBatch(sessionutil.SessionBatch{Revision: s.nodeSessions.revision - 1, Events: []sessionutil.SessionEvent{{EventType: sessionutil.SessionAddEvent, Session: oldSession}}})
 			},
 		},
 		{
 			name: "new session replaces the old address",
-			depart: func(s *Server) error {
-				s.handleSessionEvent(&sessionutil.SessionEvent{EventType: sessionutil.SessionAddEvent, Session: newSession})
-				return nil
+			depart: func(s *Server) {
+				s.applyTestEvent(&sessionutil.SessionEvent{EventType: sessionutil.SessionAddEvent, Session: newSession})
 			},
 		},
 		{
 			name:      "cold relist deduplicates the old address",
 			coldStart: true,
-			depart: func(s *Server) error {
-				return s.rewatchNodes(map[string]*sessionutil.Session{"querynode-10": oldSession, "querynode-20": newSession})
+			depart: func(s *Server) {
+				s.listTestNodes(map[string]*sessionutil.Session{"querynode-10": oldSession, "querynode-20": newSession})
 			},
 		},
 		{
 			name:      "cold relist only finds the old node in resource group metadata",
 			coldStart: true,
-			depart: func(s *Server) error {
-				return s.rewatchNodes(map[string]*sessionutil.Session{"querynode-20": newSession})
+			depart: func(s *Server) {
+				s.listTestNodes(map[string]*sessionutil.Session{"querynode-20": newSession})
 			},
 		},
 	} {
@@ -1280,7 +1199,7 @@ func TestQueryViewPublishesWorkerDownBeforeResourceGroupRemoval(t *testing.T) {
 			ctx := t.Context()
 			catalog := metastoreMocks.NewQueryCoordCatalog(t)
 			catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(nil).Maybe()
-			server := createSimpleTestServer()
+			server := createSimpleTestServer(t)
 			server.metricsCacheManager = metricsinfo.NewMetricsCacheManager()
 			rm := meta.NewResourceManager(catalog, server.nodeMgr)
 			server.meta = &meta.Meta{ResourceManager: rm}
@@ -1296,7 +1215,7 @@ func TestQueryViewPublishesWorkerDownBeforeResourceGroupRemoval(t *testing.T) {
 			replay := mockey.Mock((*fakeRuntimeQueryNodeClient).RegisterQueryNodeListener).To(
 				func(_ *fakeRuntimeQueryNodeClient, _ context.Context, listener func(int64, *qnmanager.NodeInfo)) (func(), error) {
 					onNode = listener
-					listener(10, &qnmanager.NodeInfo{ServerID: 10})
+					listener(10, &qnmanager.NodeInfo{ServerID: 10, Address: address})
 					return func() {}, nil
 				},
 			).Build()
@@ -1308,14 +1227,19 @@ func TestQueryViewPublishesWorkerDownBeforeResourceGroupRemoval(t *testing.T) {
 			live := make(map[int64]*api.NodeInfo)
 			t.Cleanup(publisher.RegisterNodeListener(func(id int64, info *api.NodeInfo) { live[id] = info }))
 			if !tc.coldStart {
-				server.handleSessionEvent(&sessionutil.SessionEvent{EventType: sessionutil.SessionAddEvent, Session: oldSession})
+				server.applyTestEvent(&sessionutil.SessionEvent{EventType: sessionutil.SessionAddEvent, Session: oldSession})
 			}
 			require.Equal(t, meta.DefaultResourceGroupName, rm.GetResourceGroupByNodeID(10))
-			require.True(t, live[10].Alive)
+			if tc.coldStart {
+				require.Nil(t, live[10], "resolver replay alone cannot authorize an unknown session")
+			} else {
+				require.True(t, live[10].Alive)
+			}
 			var hadOld bool
 			observedRemoval := false
-			t.Cleanup(rm.RegisterResourceGroupListener(func(group string, nodes []int64) {
-				if group != meta.DefaultResourceGroupName {
+			t.Cleanup(rm.RegisterResourceGroupListener(func(groups map[string][]int64, _ map[int64]bool) {
+				nodes, ok := groups[meta.DefaultResourceGroupName]
+				if !ok {
 					return
 				}
 				containsOld := slices.Contains(nodes, int64(10))
@@ -1325,13 +1249,17 @@ func TestQueryViewPublishesWorkerDownBeforeResourceGroupRemoval(t *testing.T) {
 				}
 				hadOld = containsOld
 			}))
-			require.NoError(t, tc.depart(server))
+			tc.depart(server)
 			require.Nil(t, live[10])
 			require.Nil(t, live[20], "placement must wait for resolver discovery")
 			require.True(t, observedRemoval)
-			onNode(10, &qnmanager.NodeInfo{ServerID: 10, ServerLabels: map[string]string{sessionutil.LabelResourceGroup: meta.DefaultResourceGroupName}})
+			onNode(10, &qnmanager.NodeInfo{ServerID: 10, Address: address, ServerLabels: map[string]string{sessionutil.LabelResourceGroup: meta.DefaultResourceGroupName}})
 			require.Nil(t, live[10], "an older resolver update must not reactivate the old node")
-			onNode(20, &qnmanager.NodeInfo{ServerID: 20})
+			onNode(20, &qnmanager.NodeInfo{ServerID: 20, Address: address})
+			if server.nodeMgr.Get(20) == nil {
+				require.Nil(t, live[20], "an unrelated route without a QC session cannot be alive")
+				server.applyTestEvent(&sessionutil.SessionEvent{EventType: sessionutil.SessionAddEvent, Session: newSession})
+			}
 			require.True(t, live[20].Alive)
 			onNode(10, nil)
 			require.Nil(t, live[10])
@@ -1378,7 +1306,7 @@ func TestRewatchNodesColdStartWithNodeFilter(t *testing.T) {
 		nodeMgr:             nodeMgr,
 		meta:                &meta.Meta{ResourceManager: rm},
 		metricsCacheManager: metricsinfo.NewMetricsCacheManager(),
-		qviewsRuntime:       &qviewsRuntime{},
+		qviewsRuntime:       testSessionRuntime(t),
 	}
 
 	oldSess := createTestSession(10, "10.0.0.1:21123", false)
@@ -1386,11 +1314,10 @@ func TestRewatchNodesColdStartWithNodeFilter(t *testing.T) {
 	newSess := createTestSession(20, "10.0.0.1:21123", false)
 	newSess.ServerLabels = map[string]string{"role": "search"}
 
-	err := server.rewatchNodes(map[string]*sessionutil.Session{
+	server.listTestNodes(map[string]*sessionutil.Session{
 		"querynode-10": oldSess,
 		"querynode-20": newSess,
 	})
-	assert.NoError(t, err)
 
 	assert.Nil(t, nodeMgr.Get(10), "stale node 10 should not enter nodeMgr")
 	assert.NotNil(t, nodeMgr.Get(20), "newer node 20 should be added to nodeMgr")
@@ -1408,7 +1335,7 @@ func TestRewatchNodesColdStartWithNodeFilter(t *testing.T) {
 	}).Build()
 	defer mockRMDown.UnPatch()
 
-	server.handleSessionEvent(&sessionutil.SessionEvent{
+	server.applyTestEvent(&sessionutil.SessionEvent{
 		EventType: sessionutil.SessionDelEvent,
 		Session:   oldSess,
 	})
