@@ -33,6 +33,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
@@ -123,6 +124,7 @@ func (node *Proxy) RunExecuteDQL(ctx context.Context, options ExecuteDQLOptions,
 	ctx, span := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-ExecuteDQL")
 	defer span.End()
 	defer func() { observeExecuteDQLBatch(ctx, nodeID, startedAt, len(items), results, err) }()
+	featureusage.Hit(featureusage.FeatureExecuteDQL)
 	if len(items) == 0 {
 		return nil, merr.WrapErrParameterMissingMsg("ExecuteDQL requires at least one operation")
 	}

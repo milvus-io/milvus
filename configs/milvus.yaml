@@ -1505,7 +1505,7 @@ common:
     # Whether to expose the feature usage report at GET /management/feature_usage on the Proxy
     # management port. The endpoint requires HTTP Basic Auth as root. See
     # docs/design-docs/design_docs/20260902-feature-usage-reporting.md.
-    featureUsageEnabled: false
+    featureUsageEnabled: true
     # Configured initial Broker URLs for External Tables, including legacy Azure Brokers.
     # Redirects follow storage SDK defaults; redirect targets are not checked.
     # JSON array string, not a YAML list or comma-separated URLs.
