@@ -92,7 +92,7 @@ func TestGetCompactableSegmentGroupByCollection(t *testing.T) {
 	t.Cleanup(sm.LoaderCancel)
 	sm.SetSnapshotPending(100)
 
-	groups := m.GetCompactableSegmentGroupByCollection()
+	groups := m.GetCompactableSegmentGroupByCollection(nil)
 	require.Len(t, groups, 3)
 	assert.Contains(t, groups, int64(200))
 	assert.Empty(t, groups[200])
@@ -142,7 +142,7 @@ func TestGetCompactableSegmentGroupByCollectionNonL0Allocations(t *testing.T) {
 		}
 		var groups map[int64][]*meta.SegmentInfo
 		count := minAllocsPerRun(func() {
-			groups = m.GetCompactableSegmentGroupByCollection()
+			groups = m.GetCompactableSegmentGroupByCollection(nil)
 		})
 		require.NotEmpty(t, groups[100])
 		return count

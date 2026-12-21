@@ -24,6 +24,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction"
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
@@ -118,6 +119,7 @@ func TestSegmentChangeRetainsL0WhilePublishing(t *testing.T) {
 	})))
 	l0 := &datapb.CompactionTask{
 		PlanID: 6000, CollectionID: 10, PartitionID: 100, Channel: "ch-1",
+		Pos:           &msgpb.MsgPosition{Timestamp: 100},
 		InputSegments: []int64{3001}, Type: datapb.CompactionType_Level0DeleteCompaction, State: datapb.CompactionTaskState_pipelining,
 	}
 	ci := compaction.NewSegmentChangeTestInspector(t, m, meta.NewMockAllocator(t))
@@ -162,6 +164,7 @@ func TestSegmentChangeRetainsL0DuringCopyAdmission(t *testing.T) {
 			})))
 			l0 := &datapb.CompactionTask{
 				PlanID: 6000, CollectionID: 10, PartitionID: 100, Channel: "ch-1",
+				Pos:           &msgpb.MsgPosition{Timestamp: 100},
 				InputSegments: []int64{3001}, Type: datapb.CompactionType_Level0DeleteCompaction, State: datapb.CompactionTaskState_pipelining,
 			}
 			copyMeta, err := copysegment.NewCopySegmentMeta(ctx, m.Catalog, m, nil, nil, nil)

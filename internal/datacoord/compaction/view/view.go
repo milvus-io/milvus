@@ -25,7 +25,10 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type CompactionView interface {
@@ -146,12 +149,11 @@ func GetViewsByInfo(segments ...*meta.SegmentInfo) []*SegmentView {
 	return lo.Map(segments, func(segment *meta.SegmentInfo, _ int) *SegmentView {
 		stats := segment.EnsureStats()
 		numOfRows := segment.GetNumOfRows()
+		deltaRows := stats.GetDeleteNumRows()
 		if segment.GetLevel() == datapb.SegmentLevel_L0 {
-			// L0 segments record deleted-row count under numOfRows for view
-			// purposes (no inserts). DeleteNumRows on Statistics is the
-			// persisted equivalent of the legacy CalcDelRowCountFromDeltaLog
-			// iteration.
-			numOfRows = stats.GetDeleteNumRows()
+			// L0 views count all pending DELETE and UPDATE PK operations.
+			deltaRows += stats.GetUpdateNumRows()
+			numOfRows = deltaRows
 		}
 		return &SegmentView{
 			ID: segment.ID,
@@ -168,13 +170,13 @@ func GetViewsByInfo(segments ...*meta.SegmentInfo) []*SegmentView {
 			startPos: segment.GetStartPosition(),
 			DmlPos:   segment.GetDmlPosition(),
 
-			// Aggregate metrics come from Statistics. StatslogCount stays on
+			// File sizes/counts come from Statistics. StatslogCount stays on
 			// the array path because Statistics has no per-segment stat-file
 			// count; V3 segments' empty statslogs read as 0, which matches
 			// the manifest-driven layout.
 			DeltaSize:     float64(stats.GetDeltaBinlogSize()),
 			DeltalogCount: int(stats.GetDeltaBinlogCount()),
-			DeltaRowCount: int(stats.GetDeleteNumRows()),
+			DeltaRowCount: int(deltaRows),
 
 			Size:          float64(stats.GetInsertBinlogSize()),
 			BinlogCount:   int(stats.GetInsertBinlogCount()),
@@ -207,6 +209,60 @@ func (v *SegmentView) String() string {
 func (v *SegmentView) LevelZeroString() string {
 	return fmt.Sprintf("<ID=%d, level=%s, deltaSize=%.2f, deltaLogCount=%d, deltaRowCount=%d>",
 		v.ID, v.Level.String(), v.DeltaSize, v.DeltalogCount, v.DeltaRowCount)
+}
+
+// ValidateL0Deltalogs checks explicit inputs against independent persisted counts.
+// Manifest-backed sources resolve their files on the worker.
+func ValidateL0Deltalogs(s *meta.SegmentInfo) error {
+	if s.GetManifestPath() != "" {
+		// The worker can resolve only DELETE logs from an L0 manifest.
+		if s.GetStats().GetUpdateNumRows() != 0 {
+			return merr.WrapErrDataIntegrityMsg("manifest-backed L0 input %d reports UPDATE keys", s.GetID())
+		}
+		return nil
+	}
+	if expected := s.GetStats().GetDeltaBinlogCount(); expected > 0 {
+		if count := GetBinlogCount(s.GetDeltalogs()); int64(count) != expected {
+			return merr.WrapErrDataIntegrityMsg("L0 input %d has %d delta files, expected %d", s.GetID(), count, expected)
+		}
+	}
+	ids, paths := typeutil.NewUniqueSet(), typeutil.NewSet[string]()
+	expected := s.GetStats().GetUpdateNumRows()
+	remaining := expected
+	remainingDeletes := s.GetStats().GetDeleteNumRows()
+	checkDeletes := remainingDeletes > 0
+	for _, field := range s.GetDeltalogs() {
+		for _, file := range field.GetBinlogs() {
+			id, path := file.GetLogID(), file.GetLogPath()
+			if (id != 0 && ids.Contain(id)) || (path != "" && paths.Contain(path)) {
+				return merr.WrapErrDataIntegrityMsg("L0 input %d repeats delta file %d (%s)", s.GetID(), id, path)
+			}
+			ids.Insert(id)
+			paths.Insert(path)
+			// A legacy DELETE without a count makes the total unverifiable.
+			if checkDeletes && file.GetUpdateKeys() == 0 {
+				if count := storage.DeleteKeyCount(file); count <= 0 {
+					checkDeletes = false
+				} else if remainingDeletes >= 0 {
+					remainingDeletes -= count
+				}
+			}
+			// Legacy statistics can omit the UPDATE count.
+			if expected > 0 {
+				if keys := file.GetUpdateKeys(); keys < 0 || keys > remaining {
+					return merr.WrapErrDataIntegrityMsg("L0 input %d has inconsistent UPDATE key counts", s.GetID())
+				}
+				remaining -= file.GetUpdateKeys()
+			}
+		}
+	}
+	if checkDeletes && remainingDeletes != 0 {
+		return merr.WrapErrDataIntegrityMsg("L0 input %d has inconsistent DELETE key counts", s.GetID())
+	}
+	if remaining > 0 {
+		return merr.WrapErrDataIntegrityMsg("L0 input %d is missing %d UPDATE keys", s.GetID(), remaining)
+	}
+	return nil
 }
 
 func GetBinlogCount(fieldBinlogs []*datapb.FieldBinlog) int {

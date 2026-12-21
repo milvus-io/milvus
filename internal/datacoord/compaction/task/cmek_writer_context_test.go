@@ -26,6 +26,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/hook"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
@@ -57,18 +58,18 @@ func TestCompactionRejectsUnavailableWriterContext(t *testing.T) {
 	} {
 		t.Run(kind.String(), func(t *testing.T) {
 			cipher.key = nil
-			mt := NewDefaultMockCompactionMeta(t)
+			mt := &meta.Meta{Segments: meta.NewSegmentsInfoWithSegments(map[int64]*meta.SegmentInfo{
+				31: {SegmentInfo: &datapb.SegmentInfo{
+					ID: 31, CollectionID: 23, PartitionID: 1, InsertChannel: "ch-1",
+					State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0,
+				}},
+				32: {SegmentInfo: &datapb.SegmentInfo{
+					ID: 32, CollectionID: 23, PartitionID: 1, InsertChannel: "ch-1",
+					State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+				}},
+			})}
 			catalog := mocks.NewGenericCatalog(t)
 			compactionTaskMeta := NewCompactionTaskMetaOverCatalog(catalog)
-			mt.EXPECT().GetHealthySegment(mock.Anything, int64(31)).Return(&meta.SegmentInfo{
-				SegmentInfo: &datapb.SegmentInfo{ID: 31, CollectionID: 23, Level: datapb.SegmentLevel_L0},
-			}).Maybe()
-			mt.EXPECT().GetHealthySegment(mock.Anything, int64(32)).Return(&meta.SegmentInfo{
-				SegmentInfo: &datapb.SegmentInfo{ID: 32, CollectionID: 23, Level: datapb.SegmentLevel_L1},
-			}).Maybe()
-			mt.EXPECT().SelectSegments(mock.Anything, mock.Anything, mock.Anything).Return([]*meta.SegmentInfo{
-				{SegmentInfo: &datapb.SegmentInfo{ID: 32, CollectionID: 23, Level: datapb.SegmentLevel_L1}},
-			}).Maybe()
 			alloc := allocator.NewMockAllocator(t)
 			taskProto := &datapb.CompactionTask{
 				PlanID: 1, CollectionID: 23, Type: kind,
@@ -83,6 +84,9 @@ func TestCompactionRejectsUnavailableWriterContext(t *testing.T) {
 			case datapb.CompactionType_BumpSchemaVersionCompaction:
 				task = NewBumpSchemaVersionTask(taskProto, alloc, mt, compactionTaskMeta, index.NewTestVersionManager())
 			case datapb.CompactionType_Level0DeleteCompaction:
+				taskProto.PartitionID = 1
+				taskProto.Pos = &msgpb.MsgPosition{Timestamp: 100}
+				taskProto.Channel = "ch-1"
 				task = NewL0CompactionTask(taskProto, alloc, mt, compactionTaskMeta)
 			default:
 				task = NewMixCompactionTask(taskProto, alloc, mt, compactionTaskMeta, index.NewTestVersionManager())

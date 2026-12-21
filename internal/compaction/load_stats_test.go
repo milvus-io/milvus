@@ -42,9 +42,10 @@ func requireInt64PKInBloomFilter(t *testing.T, stats *storage.PkStatistics, prim
 
 func TestLoadStatsFromPaths(t *testing.T) {
 	paramtable.Init()
+	pkField := &schemapb.FieldSchema{FieldID: 100, DataType: schemapb.DataType_Int64}
 
 	t.Run("empty paths", func(t *testing.T) {
-		stats, err := LoadStatsFromPaths(context.Background(), nil, 10, nil)
+		stats, err := LoadStatsFromPaths(context.Background(), nil, 10, nil, pkField)
 		require.NoError(t, err)
 		require.Nil(t, stats)
 	})
@@ -60,7 +61,7 @@ func TestLoadStatsFromPaths(t *testing.T) {
 		chunkManager := mock_storage.NewMockChunkManager(t)
 		chunkManager.EXPECT().MultiRead(mock.Anything, paths).Return([][]byte{writer.GetBuffer()}, nil).Once()
 
-		stats, err := LoadStatsFromPaths(context.Background(), chunkManager, 10, paths)
+		stats, err := LoadStatsFromPaths(context.Background(), chunkManager, 10, paths, pkField)
 		require.NoError(t, err)
 		require.Len(t, stats, 1)
 		require.True(t, stats[0].MinPK.EQ(storage.NewInt64PrimaryKey(10)))
@@ -83,7 +84,7 @@ func TestLoadStatsFromPaths(t *testing.T) {
 			Return([][]byte{writer.GetBuffer()}, nil).
 			Once()
 
-		stats, err := LoadStatsFromPaths(context.Background(), chunkManager, 10, paths)
+		stats, err := LoadStatsFromPaths(context.Background(), chunkManager, 10, paths, pkField)
 		require.NoError(t, err)
 		require.Len(t, stats, 1)
 		require.True(t, stats[0].MinPK.EQ(storage.NewInt64PrimaryKey(30)))
@@ -97,7 +98,7 @@ func TestLoadStatsFromPaths(t *testing.T) {
 		chunkManager := mock_storage.NewMockChunkManager(t)
 		chunkManager.EXPECT().MultiRead(mock.Anything, paths).Return(nil, readErr).Once()
 
-		stats, err := LoadStatsFromPaths(context.Background(), chunkManager, 10, paths)
+		stats, err := LoadStatsFromPaths(context.Background(), chunkManager, 10, paths, pkField)
 		require.ErrorIs(t, err, readErr)
 		require.Nil(t, stats)
 	})
@@ -107,7 +108,7 @@ func TestLoadStatsFromPaths(t *testing.T) {
 		chunkManager := mock_storage.NewMockChunkManager(t)
 		chunkManager.EXPECT().MultiRead(mock.Anything, paths).Return([][]byte{[]byte("corrupt")}, nil).Once()
 
-		stats, err := LoadStatsFromPaths(context.Background(), chunkManager, 10, paths)
+		stats, err := LoadStatsFromPaths(context.Background(), chunkManager, 10, paths, pkField)
 		require.Error(t, err)
 		require.Nil(t, stats)
 	})

@@ -3,6 +3,7 @@ package streamingnode
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -99,6 +101,40 @@ func (c *catalog) GetVChannelBase(ctx context.Context, pchannelName, vchannelNam
 	if err != nil {
 		return nil, err
 	}
+	return decodeVChannelBase(value, pchannelName, vchannelName)
+}
+
+// GetVChannelBases reads the same records as GetVChannelBase, without loading
+// schema history. Only cancellation aborts the entire scheduling round.
+func (c *catalog) GetVChannelBases(ctx context.Context, channels []string) (map[string]*streamingpb.VChannelMeta, error) {
+	bases := make(map[string]*streamingpb.VChannelMeta, len(channels))
+	for batch := range slices.Chunk(channels, max(1, c.metaKV.MaxTxnOps())) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		keys := make([]string, len(batch))
+		for i, channel := range batch {
+			keys[i] = buildVChannelKey(funcutil.ToPhysicalChannel(channel), channel)
+		}
+		values, err := c.metaKV.MultiLoad(ctx, keys)
+		// etcd and TiKV preserve positions for missing keys.
+		if (err != nil && !errors.Is(err, merr.ErrIoKeyNotFound)) || len(values) != len(keys) {
+			mlog.RatedWarn(ctx, 1, "deferring VChannel batch after incomplete metadata read", mlog.Int("channels", len(batch)), mlog.Err(err))
+			continue
+		}
+		for i, channel := range batch {
+			base, err := decodeVChannelBase(values[i], funcutil.ToPhysicalChannel(channel), channel)
+			if err != nil {
+				mlog.RatedWarn(ctx, 1, "deferring VChannel with unavailable base", mlog.FieldVChannel(channel), mlog.Err(err))
+				continue
+			}
+			bases[channel] = base
+		}
+	}
+	return bases, ctx.Err()
+}
+
+func decodeVChannelBase(value, pchannelName, vchannelName string) (*streamingpb.VChannelMeta, error) {
 	meta := &streamingpb.VChannelMeta{}
 	if err := proto.Unmarshal([]byte(value), meta); err != nil {
 		return nil, merr.WrapErrDataIntegrity(err, "invalid VChannel base metadata for %s/%s", pchannelName, vchannelName)

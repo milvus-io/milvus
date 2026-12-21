@@ -148,7 +148,13 @@ func (b basicBloomFilter) MarshalJSON() ([]byte, error) {
 
 func (b *basicBloomFilter) UnmarshalJSON(data []byte) error {
 	inner := &bloom.BloomFilter{}
-	inner.UnmarshalJSON(data)
+	if err := inner.UnmarshalJSON(data); err != nil {
+		return err
+	}
+	// A zero capacity is rejected separately by the stats loader.
+	if inner.BitSet() == nil || (inner.Cap() != 0 && inner.BitSet().Len() != inner.Cap()) {
+		return merr.WrapErrDataIntegrityMsg("missing basic bloom filter bitset or inconsistent capacity")
+	}
 	b.inner = inner
 	b.k = inner.K()
 	return nil
