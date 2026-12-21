@@ -183,7 +183,7 @@ func (s *catchupScanner) consumeWithScanner(ctx context.Context, scanner walimpl
 				messageID := msg.MessageID()
 				msg, err = newOldVersionImmutableMessage(ctx, s.innerWAL.Channel().Name, lastConfirmedMessageID, msg)
 				if errors.Is(err, vchantempstore.ErrNotFound) {
-					// Skip the message's vchannel is not found in the vchannel temp store.
+					// Skip legacy records with no vchannel on the scanned pchannel.
 					s.logger.Info(ctx, "skip the old version message because vchannel not found", mlog.Stringer("messageID", messageID))
 					continue
 				}

@@ -293,3 +293,40 @@ func TestCatchupScannerUsesConvertedOldTimeTickAsChunkBarrier(t *testing.T) {
 	require.Len(t, captured, 1, "the stale tail must not complete after the TimeTick barrier")
 	assert.Equal(t, message.MessageTypeTimeTick, captured[0].MessageType())
 }
+
+func TestCatchupScannerSkipsLegacyCreateCollectionControlCopy(t *testing.T) {
+	resource.InitForTest(t)
+
+	pchannel := newFirstTimeTickWALImpls(nil).Channel().Name
+	shardVChannel := pchannel + "_2v1"
+	controlCopy := &msgpb.CreateCollectionRequest{
+		Base:                 &commonpb.MsgBase{MsgType: commonpb.MsgType_CreateCollection, Timestamp: 100},
+		CollectionID:         1,
+		PhysicalChannelNames: []string{"other-pchannel"},
+		VirtualChannelNames:  []string{"other-pchannel_1v0"},
+		PartitionIDs:         []int64{1},
+	}
+	shardCopy := &msgpb.CreateCollectionRequest{
+		Base:                 &commonpb.MsgBase{MsgType: commonpb.MsgType_CreateCollection, Timestamp: 200},
+		CollectionID:         2,
+		PhysicalChannelNames: []string{"other-pchannel", pchannel},
+		VirtualChannelNames:  []string{"other-pchannel_2v0", shardVChannel},
+		PartitionIDs:         []int64{2},
+	}
+	controlPayload, err := proto.Marshal(controlCopy)
+	require.NoError(t, err)
+	shardPayload, err := proto.Marshal(shardCopy)
+	require.NoError(t, err)
+	shardMessageID := walimplstest.NewTestMessageID(2)
+
+	captured := runTraceTestCatchupScanner(t,
+		message.NewImmutableMesasge(walimplstest.NewTestMessageID(1), controlPayload, map[string]string{}),
+		message.NewImmutableMesasge(shardMessageID, shardPayload, map[string]string{}),
+	)
+	require.Len(t, captured, 1)
+	converted, err := message.AsImmutableCreateCollectionMessageV1(captured[0])
+	require.NoError(t, err)
+	assert.Equal(t, shardMessageID, converted.MessageID())
+	assert.Equal(t, shardVChannel, converted.VChannel())
+	assert.Equal(t, shardCopy.CollectionID, converted.Header().CollectionId)
+}
