@@ -63,6 +63,7 @@
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/filesystem/gcp/gcp_credential_provider.h"
 #include "milvus-storage/filesystem/s3/s3_filesystem_producer.h"
+#include "milvus-storage/filesystem/s3/s3_internal.h"
 #include "milvus-storage/filesystem/s3/s3_options.h"
 #include "monitor/Monitor.h"
 #include "prometheus/counter.h"
@@ -105,6 +106,31 @@ MilvusGcpProviders() {
 }
 
 }  // namespace
+
+SegcoreError
+S3ErrorToSegcoreError(const std::string& operation,
+                      const Aws::S3::S3Error& error,
+                      const std::string& params) {
+    // ErrorToStatus retains the operation in structured errors, so include
+    // the provider's original exception name and request context there.
+    const auto context = fmt::format("{}[errcode:{}, exception:{}, {}]",
+                                     operation,
+                                     static_cast<int>(error.GetResponseCode()),
+                                     error.GetExceptionName(),
+                                     params);
+    return milvus_storage::ToSegcoreError(
+        milvus_storage::fs::internal::ErrorToStatus(context, error));
+}
+
+template <typename... Args>
+[[noreturn]] static void
+ThrowS3Error(const std::string& func,
+             const Aws::S3::S3Error& err,
+             fmt::format_string<Args...> fmt_string,
+             Args&&... args) {
+    throw S3ErrorToSegcoreError(
+        func, err, fmt::format(fmt_string, std::forward<Args>(args)...));
+}
 
 void
 ConfigureGoogleCloudIAMHttpClientFactory(Aws::SDKOptions& sdk_options) {
