@@ -46,14 +46,12 @@ import (
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/datanode/testutil"
-	binlogio "github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/mocks/flushcommon/mock_util"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
@@ -163,14 +161,10 @@ func (s *ClusteringCompactionTaskSuite) TestContextDown() {
 	s.Require().Error(err)
 }
 
-func (s *ClusteringCompactionTaskSuite) TestIsVectorClusteringKey() {
+func (s *ClusteringCompactionTaskSuite) TestVectorPlanRequiresAnalyzeMode() {
 	s.task.plan.Schema = genCollectionSchema()
-	s.task.plan.ClusteringKeyField = 100
-	s.task.init()
-	s.Equal(false, s.task.isVectorClusteringKey)
 	s.task.plan.ClusteringKeyField = 103
-	s.task.init()
-	s.Equal(true, s.task.isVectorClusteringKey)
+	s.Require().ErrorContains(s.task.init(), "must use ClusterShuffleCompaction instead of legacy ClusteringCompaction")
 }
 
 func (s *ClusteringCompactionTaskSuite) TestCompactionWithEmptyBinlog() {
@@ -201,8 +195,8 @@ func (s *ClusteringCompactionTaskSuite) TestCompactionInit() {
 	err := s.task.init()
 	s.Require().NoError(err)
 	s.Equal(s.task.primaryKeyField, s.task.plan.Schema.Fields[2])
-	s.Equal(false, s.task.isVectorClusteringKey)
 	s.Positive(s.task.readBasis)
+	s.Positive(s.task.memoryLimit)
 	s.Equal(8, s.task.getWorkerPoolSize())
 	s.Equal(8, s.task.mappingPool.Cap())
 }
@@ -747,30 +741,14 @@ func (w *clusteringRecordObserver) Write(r storage.Record) error {
 }
 
 func (s *ClusteringCompactionTaskSuite) TestMappingAccumulatesRecords() {
-	s.checkMappingRecords(false, -1)
-}
-
-func (s *ClusteringCompactionTaskSuite) TestMappingVectorOffsetsAfterDelete() {
-	s.checkMappingRecords(true, -1)
+	s.checkMappingRecords(-1)
 }
 
 func (s *ClusteringCompactionTaskSuite) TestMappingRecordTTL() {
-	s.checkMappingRecords(false, 511)
+	s.checkMappingRecords(511)
 }
 
-type clusteringOffsetReader struct {
-	binlogio.BinlogIO
-	offsets []byte
-}
-
-func (r *clusteringOffsetReader) Download(ctx context.Context, paths []string) ([][]byte, error) {
-	if len(paths) == 1 && paths[0] == "offsets" {
-		return [][]byte{r.offsets}, nil
-	}
-	return r.BinlogIO.Download(ctx, paths)
-}
-
-func (s *ClusteringCompactionTaskSuite) checkMappingRecords(vector bool, ttlCutoff int64) {
+func (s *ClusteringCompactionTaskSuite) checkMappingRecords(ttlCutoff int64) {
 	s.preparScalarCompactionNormalTask()
 	s.Require().NoError(s.task.init())
 	defer s.task.cleanUp(context.Background())
@@ -792,27 +770,6 @@ func (s *ClusteringCompactionTaskSuite) checkMappingRecords(vector bool, ttlCuto
 		// through ttlCutoff expire, while the existing delete still filters 100.
 		s.task.ttlFieldID = 100
 		s.task.currentTime = time.UnixMicro(ttlCutoff)
-	}
-	if vector {
-		ids := make([]uint32, 10240)
-		for i := range ids {
-			ids[i] = uint32(i % 7)
-		}
-		encoded, err := proto.Marshal(&clusteringpb.ClusteringCentroidIdMappingStats{CentroidIdMapping: ids})
-		s.Require().NoError(err)
-		s.task.binlogIO = &clusteringOffsetReader{BinlogIO: s.mockBinlogIO, offsets: encoded}
-		s.task.isVectorClusteringKey = true
-		s.task.segmentIDOffsetMapping = map[int64]string{s.plan.SegmentBinlogs[0].SegmentID: "offsets"}
-		nextOffset := int64(0)
-		s.task.offsetToBufferFunc = func(offset int64, mapping []uint32) *ClusterBuffer {
-			if nextOffset == 100 {
-				nextOffset++
-			}
-			s.Equal(nextOffset, offset)
-			s.Equal(uint32(offset%7), mapping[offset])
-			nextOffset++
-			return buffer
-		}
 	}
 	defer buffer.Close()
 
@@ -1083,6 +1040,18 @@ func TestClusteringScalarRejectsMissingColumn(t *testing.T) {
 	})
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 	require.ErrorContains(t, err, "field 100")
+}
+
+func TestGlobalClusteringFlushableMemory(t *testing.T) {
+	const retained = uint64(8 << 20)
+	for _, version := range []int64{storage.StorageV1, storage.StorageV2, storage.StorageV3} {
+		writer := &MultiSegmentWriter{storageVersion: version, writer: &storage.BinlogValueWriter{BinlogRecordWriter: closeErrBinlogRecordWriter{writtenUncompressed: retained}}}
+		buffer := newClusterBuffer(0, writer, nil)
+		task := &clusteringCompactionTask{clusterBuffers: []*ClusterBuffer{buffer}, stable: &stableMapping{}}
+		require.EqualValues(t, buffer.pressureBytes(true), task.getBufferTotalUsedMemorySize())
+		task.stable = nil
+		require.EqualValues(t, retained, task.getBufferTotalUsedMemorySize())
+	}
 }
 
 func TestClusterBufferV3BatchUsesWriterSchema(t *testing.T) {
@@ -1397,17 +1366,6 @@ func TestClusteringCountsRepeatedKeysAcrossBatches(t *testing.T) {
 		storage.NewVarCharFieldValue("c"),
 	}, task.scalarBucketBounds(frequencies.counts))
 	require.Empty(t, task.scalarBucketBounds(map[any]int64{nil: 10}))
-}
-
-func TestClusteringMissingCentroidAssignment(t *testing.T) {
-	task := &clusteringCompactionTask{
-		plan:               &datapb.CompactionPlan{},
-		clusteringKeyField: &schemapb.FieldSchema{FieldID: 100, DataType: schemapb.DataType_FloatVector},
-	}
-	require.NoError(t, task.generatedVectorPlan(context.Background(), 0, nil))
-	require.Nil(t, task.offsetToBufferFunc(0, nil))
-	require.Nil(t, task.offsetToBufferFunc(1, []uint32{0}))
-	require.Nil(t, task.offsetToBufferFunc(0, []uint32{1}))
 }
 
 func TestClusterBufferCloseWritesPendingRowsOnce(t *testing.T) {

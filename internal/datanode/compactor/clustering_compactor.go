@@ -46,11 +46,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -74,31 +75,37 @@ type clusteringCompactionTask struct {
 	done        chan struct{}
 	tr          *timerecord.TimeRecorder
 	mappingPool *conc.Pool[any]
+	flushPool   *conc.Pool[any]
 
 	plan *datapb.CompactionPlan
+
+	// flush
+	flushCount      *atomic.Int64
+	pressureFlushMu sync.Mutex
 
 	// metrics, don't use
 	writtenRowNum *atomic.Int64
 
 	// inner field
-	collectionID          int64
-	partitionID           int64
-	currentTime           time.Time // for TTL
-	isVectorClusteringKey bool
-	clusteringKeyField    *schemapb.FieldSchema
-	primaryKeyField       *schemapb.FieldSchema
+	collectionID       int64
+	partitionID        int64
+	currentTime        time.Time // for TTL
+	clusteringKeyField *schemapb.FieldSchema
+	primaryKeyField    *schemapb.FieldSchema
 
 	ttlFieldID int64
 
+	memoryLimit    int64
+	bufferSize     int64
 	readBasis      int64
 	readBufferSize int64
 
+	stable         *stableMapping
 	clusterBuffers []*ClusterBuffer
+	sortByFieldIDs []int64
+	preserveSorted bool
 	// scalar
 	keyToBufferFunc func(interface{}) *ClusterBuffer
-	// vector
-	segmentIDOffsetMapping map[int64]string
-	offsetToBufferFunc     func(int64, []uint32) *ClusterBuffer
 	// bm25
 	bm25FieldIds []int64
 
@@ -158,6 +165,12 @@ func (b *ClusterBuffer) appendSelected(r storage.Record, rows []int) error {
 	}
 	for len(rows) > 0 {
 		limit := b.writer.batchBytes
+		if limit == 0 {
+			limit = expectedBinlogSize
+			if b.writer.binLogMaxSize > 0 && b.writer.binLogMaxSize < limit {
+				limit = b.writer.binLogMaxSize
+			}
+		}
 		remaining := limit - min(limit, b.builder.GetMemorySize())
 		n, err := b.builder.SelectedRowsWithin(r, rows, remaining)
 		if err == nil && n > 0 {
@@ -226,6 +239,17 @@ func (b *ClusterBuffer) Close() error {
 	return merr.Combine(closeErr, err)
 }
 
+func (b *ClusterBuffer) abortWithoutFlush() error {
+	b.lock.Lock()
+	defer b.lock.Unlock()
+	b.releaseBuilder()
+	if b.closed {
+		return nil
+	}
+	b.closed = true
+	return b.writer.Close()
+}
+
 func (b *ClusterBuffer) releaseBuilder() {
 	if b.builder != nil {
 		b.builder.Release()
@@ -239,6 +263,39 @@ func (b *ClusterBuffer) GetCompactionSegments() []*datapb.CompactionSegment {
 	return b.writer.GetCompactionSegments()
 }
 
+func (b *ClusterBuffer) WriteRecord(r storage.Record, row int) error {
+	var singleRow [1]int
+	singleRow[0] = row
+	b.lock.Lock()
+	defer b.lock.Unlock()
+	return b.appendSelected(r, singleRow[:])
+}
+
+func (b *ClusterBuffer) FlushChunk() error {
+	b.lock.Lock()
+	defer b.lock.Unlock()
+	if err := b.writeRecord(); err != nil {
+		return err
+	}
+	return b.writer.FlushChunk()
+}
+
+func (b *ClusterBuffer) GetBufferSize() uint64 { return b.pressureBytes(false) }
+
+func (b *ClusterBuffer) pressureBytes(global bool) uint64 {
+	b.lock.RLock()
+	defer b.lock.RUnlock()
+	var size uint64
+	// Packed multipart buffers cannot be released by FlushChunk. Their
+	// resident space is reserved separately by the stable mapping window.
+	if !global || b.writer.storageVersion == storage.StorageV1 {
+		size = b.writer.GetBufferUncompressed()
+	}
+	if b.builder != nil {
+		size += b.builder.GetMemorySize()
+	}
+	return size
+}
 func newClusterBuffer(id int, writer *MultiSegmentWriter, clusteringKeyFieldStats *storage.FieldStats) *ClusterBuffer {
 	return &ClusterBuffer{
 		id:                      id,
@@ -263,6 +320,7 @@ func NewClusteringCompactionTask(
 		tr:               timerecord.NewTimeRecorder("clustering_compaction"),
 		done:             make(chan struct{}, 1),
 		clusterBuffers:   make([]*ClusterBuffer, 0),
+		flushCount:       atomic.NewInt64(0),
 		writtenRowNum:    atomic.NewInt64(0),
 		compactionParams: compactionParams,
 	}
@@ -294,7 +352,8 @@ func (t *clusteringCompactionTask) GetCollection() int64 {
 }
 
 func (t *clusteringCompactionTask) init() error {
-	if t.plan.GetType() != datapb.CompactionType_ClusteringCompaction {
+	if t.plan.GetType() != datapb.CompactionType_ClusteringCompaction &&
+		t.plan.GetType() != datapb.CompactionType_ClusterShuffleCompaction {
 		return merr.WrapErrIllegalCompactionPlan("illegal compaction type")
 	}
 
@@ -340,13 +399,46 @@ func (t *clusteringCompactionTask) init() error {
 	t.primaryKeyField = pkField
 	t.clusteringKeyField = clusteringKeyField
 	t.ttlFieldID = getTTLFieldID(t.plan.GetSchema())
-	t.isVectorClusteringKey = typeutil.IsVectorType(t.clusteringKeyField.DataType)
+	if sortFields, sErr := resolveClusterSortFieldIDs(t.plan.GetSchema(), pkField); sErr == nil {
+		t.sortByFieldIDs = sortFields
+	}
+	if t.plan.GetType() == datapb.CompactionType_ClusterShuffleCompaction {
+		cmek, cErr := isCompactionPlanCMEKEnabled(t.plan, t.collectionID)
+		if cErr != nil {
+			return cErr
+		}
+		if cmek {
+			return merr.WrapErrParameterInvalidMsg("cluster index does not support CMEK-encrypted collections yet")
+		}
+	}
+	if t.plan.GetType() == datapb.CompactionType_ClusteringCompaction {
+		if typeutil.IsVectorType(t.clusteringKeyField.DataType) {
+			return merr.WrapErrDataIntegrityMsg("vector clustering plan %d must use ClusterShuffleCompaction instead of legacy ClusteringCompaction", t.plan.GetPlanID())
+		}
+		if t.clusteringKeyField.GetDataType() == schemapb.DataType_Bool {
+			return merr.WrapErrIllegalCompactionPlanMsg("bool clustering key plan %d must use ClusterShuffleCompaction instead of legacy ClusteringCompaction", t.plan.GetPlanID())
+		}
+		if t.plan.GetRouteSnapshot() != nil || t.plan.GetSpecialClusterGroupId() > 0 {
+			return merr.WrapErrIllegalCompactionPlanMsg("cluster snapshot plan %d must use ClusterShuffleCompaction instead of legacy ClusteringCompaction", t.plan.GetPlanID())
+		}
+		for _, seg := range t.plan.GetSegmentBinlogs() {
+			if clusterutil.HasClusterOwnership(seg) {
+				return merr.WrapErrIllegalCompactionPlanMsg(
+					"cluster-owned L2 segment %d in plan %d must use ClusterShuffleCompaction instead of legacy ClusteringCompaction",
+					seg.GetSegmentID(), t.plan.GetPlanID(),
+				)
+			}
+		}
+	}
 	t.currentTime = time.Now()
 	t.readBasis = compactionReadBasis(t.plan)
+	t.memoryLimit = max(1, t.getMemoryLimit())
 
 	workerPoolSize := t.getWorkerPoolSize()
+	t.bufferSize = max(1, int64(float64(t.memoryLimit)*0.2/float64(workerPoolSize)))
 	t.readBufferSize = taskcost.NewBudget(t.readBasis).ReadBatchBytes(min(workerPoolSize, len(t.plan.GetSegmentBinlogs())))
 	t.mappingPool = conc.NewPool[any](workerPoolSize)
+	t.flushPool = conc.NewPool[any](workerPoolSize)
 
 	mlog.Info(context.TODO(), "clustering compaction task initialized", mlog.Int64("read_basis_bytes", t.readBasis), mlog.Int("worker_pool_size", workerPoolSize))
 	return nil
@@ -380,10 +472,9 @@ func (t *clusteringCompactionTask) Compact() (*datapb.CompactionPlanResult, erro
 		return nil, err
 	}
 
-	// 2, get analyze result
-	if t.isVectorClusteringKey {
-		if err := t.getVectorAnalyzeResult(ctx); err != nil {
-			mlog.Error(context.TODO(), "failed in analyze vector", mlog.Err(err))
+	// 2, prepare ClusterShuffleCompaction mapping (Vector/Scalar) or legacy scalar clustering.
+	if t.plan.GetType() == datapb.CompactionType_ClusterShuffleCompaction {
+		if err := t.prepareClusterShuffle(ctx); err != nil {
 			return nil, err
 		}
 	} else {
@@ -395,14 +486,16 @@ func (t *clusteringCompactionTask) Compact() (*datapb.CompactionPlanResult, erro
 
 	// 3, mapping
 	mlog.Info(context.TODO(), "Clustering compaction start mapping", mlog.Int("bufferNum", len(t.clusterBuffers)))
-	uploadSegments, partitionStats, err := t.mapping(ctx)
-	if err != nil {
-		mlog.Error(context.TODO(), "failed in mapping", mlog.Err(err))
-		return nil, err
+	var uploadSegments []*datapb.CompactionSegment
+	if t.stable != nil {
+		uploadSegments, err = t.mapStableSinglePass(ctx)
+	} else {
+		var partitionStats *storage.PartitionStatsSnapshot
+		uploadSegments, partitionStats, err = t.mapping(ctx)
+		if err == nil {
+			err = t.uploadPartitionStats(ctx, t.collectionID, t.partitionID, partitionStats)
+		}
 	}
-
-	// 4, collect partition stats
-	err = t.uploadPartitionStats(ctx, t.collectionID, t.partitionID, partitionStats)
 	if err != nil {
 		return nil, err
 	}
@@ -415,8 +508,37 @@ func (t *clusteringCompactionTask) Compact() (*datapb.CompactionPlanResult, erro
 		Type:     t.plan.GetType(),
 		Channel:  t.plan.GetChannel(),
 	}
-
-	mlog.Info(context.TODO(), "Clustering compaction finished", mlog.Duration("elapse", t.tr.ElapseSpan()))
+	if t.stable != nil {
+		if !t.stable.isScalar && t.stable.deltaAcc != nil {
+			deltaLogID, dErr := uploadVectorPlanDeltaParquet(
+				ctx,
+				t.binlogIO.Upload,
+				t.logIDAlloc,
+				t.compactionParams.StorageConfig.GetRootPath(),
+				t.stable.scope,
+				t.stable.deltaAcc,
+				planResult.GetPlanID(),
+			)
+			if dErr != nil {
+				return nil, dErr
+			}
+			planResult.ClusterDeltaLogId = deltaLogID
+		}
+		planResult.GroupRowDeltas = pruneZeroDeltaMap(t.stable.groupRowDeltas)
+		planResult.ChangedRows = t.stable.changedRows
+		mlog.Info(ctx, "ClusterShuffleCompaction finished",
+			mlog.Int64("planID", t.GetPlanID()),
+			mlog.Bool("isScalar", t.stable.isScalar),
+			mlog.Bool("preserveSorted", t.preserveSorted),
+			mlog.Int("inputSegments", len(t.plan.GetSegmentBinlogs())),
+			mlog.Int("outputSegments", len(uploadSegments)),
+			mlog.Int64("writtenRows", t.writtenRowNum.Load()),
+			mlog.Duration("elapse", t.tr.ElapseSpan()))
+	} else {
+		mlog.Info(context.TODO(), "Clustering compaction finished", mlog.Duration("elapse", t.tr.ElapseSpan()))
+	}
+	// clear the buffer cache
+	t.keyToBufferFunc = nil
 	return planResult, nil
 }
 
@@ -462,104 +584,10 @@ func (t *clusteringCompactionTask) getScalarAnalyzeResult(ctx context.Context) e
 	return nil
 }
 
-func splitCentroids(centroids []int, num int) ([][]int, map[int]int) {
-	if num <= 0 {
-		return nil, nil
-	}
-
-	result := make([][]int, num)
-	resultIndex := make(map[int]int, len(centroids))
-	listLen := len(centroids)
-
-	for i := 0; i < listLen; i++ {
-		group := i % num
-		result[group] = append(result[group], centroids[i])
-		resultIndex[i] = group
-	}
-
-	return result, resultIndex
-}
-
-func (t *clusteringCompactionTask) generatedVectorPlan(ctx context.Context, bufferNum int, centroids []*schemapb.VectorField) error {
-	centroidsOffset := make([]int, len(centroids))
-	for i := 0; i < len(centroids); i++ {
-		centroidsOffset[i] = i
-	}
-	centroidGroups, groupIndex := splitCentroids(centroidsOffset, bufferNum)
-	for id, group := range centroidGroups {
-		fieldStats, err := storage.NewFieldStats(t.clusteringKeyField.FieldID, t.clusteringKeyField.DataType, 0)
-		if err != nil {
-			return err
-		}
-
-		centroidValues := make([]storage.VectorFieldValue, len(group))
-		for i, offset := range group {
-			centroidValues[i] = storage.NewVectorFieldValue(t.clusteringKeyField.DataType, centroids[offset])
-		}
-
-		fieldStats.SetVectorCentroids(centroidValues...)
-
-		writer, err := t.newBucketWriter(ctx)
-		if err != nil {
-			return err
-		}
-
-		buffer := newClusterBuffer(id, writer, fieldStats)
-		t.clusterBuffers = append(t.clusterBuffers, buffer)
-	}
-	t.offsetToBufferFunc = func(offset int64, idMapping []uint32) *ClusterBuffer {
-		if offset < 0 || offset >= int64(len(idMapping)) {
-			return nil
-		}
-		centroidGroupOffset, ok := groupIndex[int(idMapping[offset])]
-		if !ok {
-			return nil
-		}
-		return t.clusterBuffers[centroidGroupOffset]
-	}
-	return nil
-}
-
 // Plan the partition layout from the output target. The input-dependent
 // buffer budget only determines how often each bucket flushes.
 func (t *clusteringCompactionTask) bucketLimit() int64 {
 	return max(1, compactionTargetSegmentSize(t.plan)/expectedBinlogSize)
-}
-
-func (t *clusteringCompactionTask) switchPolicyForVectorPlan(ctx context.Context, centroids *clusteringpb.ClusteringCentroidsStats) error {
-	bufferNum := min(len(centroids.GetCentroids()), int(t.bucketLimit()))
-	return t.generatedVectorPlan(ctx, bufferNum, centroids.GetCentroids())
-}
-
-func (t *clusteringCompactionTask) getVectorAnalyzeResult(ctx context.Context) error {
-	ctx, span := otel.Tracer(typeutil.DataNodeRole).Start(ctx, fmt.Sprintf("getVectorAnalyzeResult-%d", t.GetPlanID()))
-	defer span.End()
-	analyzeResultPath := t.plan.AnalyzeResultPath
-	centroidFilePath := path.Join(analyzeResultPath, metautil.JoinIDPath(t.collectionID, t.partitionID, t.clusteringKeyField.FieldID), common.Centroids)
-	offsetMappingFiles := make(map[int64]string, 0)
-	for _, segmentID := range t.plan.AnalyzeSegmentIds {
-		path := path.Join(analyzeResultPath, metautil.JoinIDPath(t.collectionID, t.partitionID, t.clusteringKeyField.FieldID, segmentID), common.OffsetMapping)
-		offsetMappingFiles[segmentID] = path
-		mlog.Debug(context.TODO(), "read segment offset mapping file", mlog.Int64("segmentID", segmentID), mlog.String("path", path))
-	}
-	t.segmentIDOffsetMapping = offsetMappingFiles
-	centroidBytes, err := t.binlogIO.Download(ctx, []string{centroidFilePath})
-	if err != nil {
-		return err
-	}
-	if len(centroidBytes) != 1 {
-		return merr.WrapErrDataIntegrityMsg("missing clustering centroids at %s", centroidFilePath)
-	}
-	centroids := &clusteringpb.ClusteringCentroidsStats{}
-	err = proto.Unmarshal(centroidBytes[0], centroids)
-	if err != nil {
-		return err
-	}
-	mlog.Debug(context.TODO(), "read clustering centroids stats", mlog.String("path", centroidFilePath),
-		mlog.Int("centroidNum", len(centroids.GetCentroids())),
-		mlog.Any("offsetMappingFiles", t.segmentIDOffsetMapping))
-
-	return t.switchPolicyForVectorPlan(ctx, centroids)
 }
 
 // mapping read and split input segments into buffers
@@ -567,22 +595,58 @@ func (t *clusteringCompactionTask) mapping(ctx context.Context,
 ) ([]*datapb.CompactionSegment, *storage.PartitionStatsSnapshot, error) {
 	ctx, span := otel.Tracer(typeutil.DataNodeRole).Start(ctx, fmt.Sprintf("mapping-%d", t.GetPlanID()))
 	defer span.End()
-	// The completed plan includes scalar null buckets and grouped centroids.
-	plan := taskcost.NewBudget(t.readBasis).Writers(len(t.clusterBuffers), false)
-	spill := storage.OutputSpill{Share: plan.Share, Encrypted: encryptedCompaction(t.plan)}
-	defer spill.Close()
-	for _, buffer := range t.clusterBuffers {
-		buffer.writer.setWriteBudget(plan.Share)
-		if plan.Stage {
-			buffer.spill = &spill
-		}
-	}
 	mapStart := time.Now()
-	if err := t.forEachSegment(ctx, t.mappingSegment); err != nil {
-		return nil, nil, err
-	}
-	if err := t.flushAll(ctx, &spill, plan); err != nil {
-		return nil, nil, err
+	if t.stable == nil {
+		// The completed plan includes scalar null buckets and grouped centroids.
+		plan := taskcost.NewBudget(t.readBasis).Writers(len(t.clusterBuffers), false)
+		spill := storage.OutputSpill{Share: plan.Share, Encrypted: encryptedCompaction(t.plan)}
+		defer spill.Close()
+		for _, buffer := range t.clusterBuffers {
+			buffer.writer.setWriteBudget(plan.Share)
+			if plan.Stage {
+				buffer.spill = &spill
+			}
+		}
+		if err := t.forEachSegment(ctx, t.mappingSegment); err != nil {
+			return nil, nil, err
+		}
+		if err := t.flushAll(ctx, &spill, plan); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		inputSegments := t.plan.GetSegmentBinlogs()
+		ctx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		if t.preserveSorted {
+			if err := t.mapSegmentsSorted(ctx, inputSegments); err != nil {
+				return nil, nil, err
+			}
+		} else {
+			futures := make([]*conc.Future[any], 0, len(inputSegments))
+			for _, segment := range inputSegments {
+				future := t.mappingPool.Submit(func() (any, error) {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					err := t.mappingSegment(ctx, segment)
+					if err != nil {
+						cancel(err)
+					}
+					return struct{}{}, err
+				})
+				futures = append(futures, future)
+			}
+			// Join every worker before Compact's deferred cleanup releases shared buffers.
+			if err := conc.BlockOnAll(futures...); err != nil {
+				if cause := context.Cause(ctx); cause != nil {
+					return nil, nil, cause
+				}
+				return nil, nil, err
+			}
+		}
+		if err := t.flushAllStable(); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	resultSegments := make([]*datapb.CompactionSegment, 0)
@@ -594,6 +658,9 @@ func (t *clusteringCompactionTask) mapping(ctx context.Context,
 		mlog.Debug(context.TODO(), "compaction segments", mlog.Any("segments", segments))
 		resultSegments = append(resultSegments, segments...)
 
+		if t.stable != nil {
+			continue
+		}
 		for _, segment := range segments {
 			segmentStats := storage.SegmentStats{
 				FieldStats: []storage.FieldStats{buffer.clusteringKeyFieldStats.Clone()},
@@ -647,6 +714,14 @@ func (t *clusteringCompactionTask) forEachSegment(
 	return err
 }
 
+func (t *clusteringCompactionTask) getBufferTotalUsedMemorySize() int64 {
+	var totalBufferSize int64 = 0
+	for _, buffer := range t.clusterBuffers {
+		totalBufferSize = totalBufferSize + int64(buffer.pressureBytes(t.stable != nil))
+	}
+	return totalBufferSize
+}
+
 // read insert log of one segment, mappingSegment into buckets according to clusteringKey. flush data to file when necessary
 func (t *clusteringCompactionTask) mappingSegment(
 	ctx context.Context,
@@ -669,25 +744,65 @@ func (t *clusteringCompactionTask) mappingSegment(
 	}
 	entityFilter := compaction.NewEntityFilter(delta, t.plan.GetCollectionTtl(), t.currentTime, segment.GetCommitTimestamp())
 
-	mappingStats := &clusteringpb.ClusteringCentroidIdMappingStats{}
-	if t.isVectorClusteringKey {
-		offSetPath := t.segmentIDOffsetMapping[segment.SegmentID]
-		offsetBytes, err := t.binlogIO.Download(ctx, []string{offSetPath})
+	var rr storage.RecordReader
+	if t.stable == nil {
+		rr, err = t.openClusteringSegment(ctx, segment)
 		if err != nil {
 			return err
 		}
-		if len(offsetBytes) != 1 {
-			return merr.WrapErrDataIntegrityMsg("missing centroid mapping for segment %d", segment.GetSegmentID())
+	} else {
+		readerBudget := max(int64(1), t.bufferSize/2)
+		textDecodeConfigs, tErr := t.lobContext.GetSourceTextColumnConfigs(segment.GetManifest())
+		if tErr != nil {
+			return tErr
 		}
-		err = proto.Unmarshal(offsetBytes[0], mappingStats)
+		readCtx := ctx
+		if t.stable.specialGID > 0 {
+			readCtx = withSpecialClusterGroupID(ctx, t.stable.specialGID)
+		}
+		var existingFields map[int64]struct{}
+		rr, existingFields, err = newTextDecodedCompactionSegmentRecordReader(readCtx, segment, t.plan.Schema, t.compactionParams.StorageConfig, textDecodeConfigs,
+			storage.WithDownloader(func(ctx context.Context, paths []string) ([][]byte, error) {
+				return t.binlogIO.Download(ctx, paths)
+			}),
+			storage.WithCollectionID(t.GetCollection()),
+			storage.WithVersion(segment.StorageVersion),
+			storage.WithBufferSize(readerBudget),
+			storage.WithStorageConfig(t.compactionParams.StorageConfig),
+		)
 		if err != nil {
+			if err == sio.EOF {
+				return nil
+			}
+			mlog.Warn(context.TODO(), "new binlog record reader wrong", mlog.Err(err))
 			return err
 		}
+		materializer, mErr := NewRecordMaterializer(t.plan.Schema, t.plan.Schema.GetFunctions(), existingFields)
+		if mErr != nil {
+			rr.Close()
+			mlog.Warn(ctx, "new record materializer wrong", mlog.Err(mErr))
+			return mErr
+		}
+		rr = newMaterializedRecordReader(rr, materializer)
+		rr = wrapReaderWithTimestampOverwrite(rr, segment.GetCommitTimestamp())
 	}
+	isVectorStable := t.stable != nil && !t.stable.isScalar
+	isScalarStable := t.stable != nil && t.stable.isScalar
+	isInputL2 := segment.GetClusterGroupId() > 0
+	isNormalVecL2 := isInputL2 && isVectorStable && (t.stable.specialGID <= 0 || segment.GetClusterGroupId() != t.stable.specialGID)
 
-	rr, err := t.openClusteringSegment(ctx, segment)
-	if err != nil {
-		return err
+	var segDelta *clusterutil.PlanDeltaAccumulator
+	var segGroupDeltas map[int64]int64
+	var segChangedRows int64
+	if t.stable != nil {
+		segGroupDeltas = make(map[int64]int64)
+		if isVectorStable && t.stable.deltaAcc != nil {
+			segDelta, err = clusterutil.NewPlanDeltaAccumulator(t.stable.dtype, t.stable.dim, t.stable.metricType)
+			if err != nil {
+				rr.Close()
+				return err
+			}
+		}
 	}
 	defer rr.Close()
 
@@ -713,7 +828,22 @@ func (t *clusteringCompactionTask) mappingSegment(
 			mlog.Warn(context.TODO(), "compact wrong, failed to iter through data", mlog.Err(err))
 			return err
 		}
+		if r.Len() == 0 {
+			continue
+		}
 
+		var groups []int64
+		var clusterData *storage.VectorClusterRecordData
+		if isVectorStable {
+			groups, clusterData, err = t.stable.assignVectorBatch(ctx, segment.GetSegmentID(), segment.GetClusterGroupId(), r, t.clusteringKeyField.GetFieldID())
+			if err != nil {
+				return err
+			}
+		}
+		var recordsByGroup map[int64]storage.Record
+		if isVectorStable {
+			recordsByGroup = make(map[int64]storage.Record)
+		}
 		// clusteringScalarValue checks nil columns for PK, TTL, and scalar
 		// clustering keys; their lookup booleans are intentionally ignored.
 		// Timestamp is read directly, so validate its presence and type here.
@@ -727,10 +857,24 @@ func (t *clusteringCompactionTask) mappingSegment(
 		if hasTTLField {
 			ttlColumn, _ = storage.TryRecordColumn(r, t.ttlFieldID)
 		}
-		if !t.isVectorClusteringKey {
+		if t.stable == nil || isScalarStable {
 			clusteringKeyColumn, _ = storage.TryRecordColumn(r, t.clusteringKeyField.GetFieldID())
 		}
-		rowsByBuffer := make(map[*ClusterBuffer]*clusterRows, len(t.clusterBuffers))
+		var rowsByBuffer map[*ClusterBuffer]*clusterRows
+		if t.stable == nil {
+			rowsByBuffer = make(map[*ClusterBuffer]*clusterRows, len(t.clusterBuffers))
+		}
+		var deltaVecCol arrow.Array
+		var oldClusterData *storage.VectorClusterRecordData
+		if isVectorStable {
+			deltaVecCol, _ = storage.TryRecordColumn(r, t.clusteringKeyField.GetFieldID())
+			if isNormalVecL2 {
+				oldClusterData = storage.GetRecordVectorClusterData(r)
+				if oldClusterData == nil || len(oldClusterData.Stats.ClusterIDs) != r.Len() {
+					return merr.WrapErrDataIntegrityMsg("normal Vector L2 segment %d missing MCLV during ClusterShuffle", segment.GetSegmentID())
+				}
+			}
+		}
 		for row := 0; row < r.Len(); row++ {
 			select {
 			case <-done:
@@ -753,13 +897,119 @@ func (t *clusteringCompactionTask) mappingSegment(
 				}
 			}
 			if entityFilter.Filtered(pk, uint64(tsColumn.Value(row)), expireTs) {
+				if t.stable != nil && isInputL2 {
+					segChangedRows++
+					srcGID := segment.GetClusterGroupId()
+					if isNormalVecL2 {
+						rawVec, isNull, vErr := extractCompactionDenseVector(deltaVecCol, row, t.stable.vecByteWidth)
+						if vErr != nil {
+							return vErr
+						}
+						if isNull {
+							return merr.WrapErrDataIntegrityMsg("unexpected NULL vector in normal Vector L2 segment %d", segment.GetSegmentID())
+						}
+						oldKey := clusterutil.ClusterKey{
+							GroupID:   srcGID,
+							ClusterID: oldClusterData.Stats.ClusterIDs[row],
+						}
+						if err := segDelta.AddRawVector(oldKey, rawVec, -1); err != nil {
+							return err
+						}
+					} else {
+						segGroupDeltas[srcGID]--
+					}
+				}
 				continue
+			}
+
+			var dstGID int64
+			var dstCID int32
+			var scalarKey any
+			if isVectorStable {
+				dstGID = groups[row]
+				dstCID = clusterData.Stats.ClusterIDs[row]
+				rawVec, _, vErr := extractCompactionDenseVector(deltaVecCol, row, t.stable.vecByteWidth)
+				if vErr != nil {
+					return vErr
+				}
+				if !isInputL2 {
+					segChangedRows++
+					if dstGID != t.stable.specialGID {
+						if err := segDelta.AddRawVector(clusterutil.ClusterKey{GroupID: dstGID, ClusterID: dstCID}, rawVec, +1); err != nil {
+							return err
+						}
+					} else {
+						segGroupDeltas[dstGID]++
+					}
+				} else if isNormalVecL2 {
+					oldKey := clusterutil.ClusterKey{
+						GroupID:   segment.GetClusterGroupId(),
+						ClusterID: oldClusterData.Stats.ClusterIDs[row],
+					}
+					if dstGID == t.stable.specialGID {
+						if err := segDelta.AddRawVector(oldKey, rawVec, -1); err != nil {
+							return err
+						}
+						segGroupDeltas[dstGID]++
+					} else if newKey := (clusterutil.ClusterKey{GroupID: dstGID, ClusterID: dstCID}); newKey != oldKey {
+						if err := segDelta.AddRawVector(oldKey, rawVec, -1); err != nil {
+							return err
+						}
+						if err := segDelta.AddRawVector(newKey, rawVec, +1); err != nil {
+							return err
+						}
+					}
+				}
+			} else if isScalarStable {
+				scalarKey, err = clusteringScalarValue(clusteringKeyColumn, t.clusteringKeyField, row)
+				if err != nil {
+					return err
+				}
+				if scalarKey == nil && t.stable.scalarNullGID <= 0 {
+					return merr.WrapErrDataIntegrityMsg(
+						"NULL scalar clustering key encountered on segment %d without is_null_group group in snapshot v%d",
+						segment.GetSegmentID(), t.stable.snapshotVersion,
+					)
+				}
+				_, dstGID, err = clusterutil.FindScalarGroupWithNullGroup(
+					t.clusteringKeyField.GetDataType(), t.stable.scalarRanges, t.stable.scalarNullGID, scalarKey,
+				)
+				if err != nil {
+					return err
+				}
+				if !isInputL2 {
+					segChangedRows++
+					segGroupDeltas[dstGID]++
+				} else if dstGID != segment.GetClusterGroupId() {
+					srcGID := segment.GetClusterGroupId()
+					segGroupDeltas[srcGID]--
+					segGroupDeltas[dstGID]++
+				}
 			}
 
 			var clusterBuffer *ClusterBuffer
 			var key any
-			if t.isVectorClusteringKey {
-				clusterBuffer = t.offsetToBufferFunc(offset, mappingStats.GetCentroidIdMapping())
+			record := r
+			if isVectorStable {
+				g := dstGID
+				clusterBuffer = t.stable.groups[g]
+				if g != t.stable.specialGID {
+					record = recordsByGroup[g]
+					if record == nil {
+						d := *clusterData
+						d.GroupID = g
+						record, err = storage.WithRecordVectorClusterData(r, &d)
+						if err != nil {
+							return err
+						}
+						recordsByGroup[g] = record
+					}
+				}
+			} else if isScalarStable {
+				clusterBuffer = t.stable.groups[dstGID]
+				if clusterBuffer == nil {
+					return merr.WrapErrDataIntegrityMsg("scalar range routed to unknown group %d", dstGID)
+				}
 			} else {
 				key, err = clusteringScalarValue(clusteringKeyColumn, t.clusteringKeyField, row)
 				if err != nil {
@@ -767,17 +1017,28 @@ func (t *clusteringCompactionTask) mappingSegment(
 				}
 				clusterBuffer = t.keyToBufferFunc(key)
 			}
-			if clusterBuffer == nil {
-				return merr.WrapErrDataIntegrityMsg("invalid clustering centroid at source offset %d", offset)
-			}
-			group := rowsByBuffer[clusterBuffer]
-			if group == nil {
-				group = &clusterRows{}
-				rowsByBuffer[clusterBuffer] = group
-			}
-			group.rows = append(group.rows, row)
-			if key != nil {
-				group.stats.UpdateMinMax(storage.NewScalarFieldValue(t.clusteringKeyField.DataType, key))
+			if t.stable == nil {
+				if clusterBuffer == nil {
+					return merr.WrapErrDataIntegrityMsg("invalid clustering centroid at source offset %d", offset)
+				}
+				group := rowsByBuffer[clusterBuffer]
+				if group == nil {
+					group = &clusterRows{}
+					rowsByBuffer[clusterBuffer] = group
+				}
+				group.rows = append(group.rows, row)
+				if key != nil {
+					group.stats.UpdateMinMax(storage.NewScalarFieldValue(t.clusteringKeyField.DataType, key))
+				}
+			} else {
+				if err := clusterBuffer.WriteRecord(record, row); err != nil {
+					return err
+				}
+				if (remained+1)%100 == 0 && t.getBufferTotalUsedMemorySize() > t.getMemoryBufferHighWatermark() {
+					if err := t.flushLargestBuffers(ctx); err != nil {
+						return err
+					}
+				}
 			}
 			t.writtenRowNum.Inc()
 			remained++
@@ -810,8 +1071,10 @@ func (t *clusteringCompactionTask) mappingSegment(
 		}
 	}
 
-	if t.isVectorClusteringKey && offset+1 != int64(len(mappingStats.GetCentroidIdMapping())) {
-		return merr.WrapErrDataIntegrityMsg("segment %d has %d rows but %d centroid assignments", segment.GetSegmentID(), offset+1, len(mappingStats.GetCentroidIdMapping()))
+	if t.stable != nil {
+		if err := t.stable.mergeSegmentAccounting(segDelta, segGroupDeltas, segChangedRows); err != nil {
+			return err
+		}
 	}
 	missing := entityFilter.GetMissingDeleteCount()
 
@@ -824,8 +1087,10 @@ func (t *clusteringCompactionTask) mappingSegment(
 		mlog.Int64("written_row_num", t.writtenRowNum.Load()),
 		mlog.Duration("elapse", time.Since(processStart)))
 
-	metrics.DataNodeCompactionDeleteCount.WithLabelValues(fmt.Sprint(t.collectionID)).Add(float64(entityFilter.GetDeltalogDeleteCount()))
-	metrics.DataNodeCompactionMissingDeleteCount.WithLabelValues(fmt.Sprint(t.collectionID)).Add(float64(missing))
+	if t.stable != nil || (len(t.clusterBuffers) > 0 && t.clusterBuffers[0].id == 0) {
+		metrics.DataNodeCompactionDeleteCount.WithLabelValues(fmt.Sprint(t.collectionID)).Add(float64(entityFilter.GetDeltalogDeleteCount()))
+		metrics.DataNodeCompactionMissingDeleteCount.WithLabelValues(fmt.Sprint(t.collectionID)).Add(float64(missing))
+	}
 	return nil
 }
 
@@ -896,6 +1161,80 @@ func (t *clusteringCompactionTask) getWorkerPoolSize() int {
 	return int(math.Max(float64(paramtable.Get().DataNodeCfg.ClusteringCompactionWorkerPoolSize.GetAsInt()), 1.0))
 }
 
+// getMemoryLimit returns the maximum memory that a clustering compaction task is allowed to use
+func (t *clusteringCompactionTask) getMemoryLimit() int64 {
+	if t.compactionParams.TaskMemoryBytes > 0 {
+		return t.compactionParams.TaskMemoryBytes
+	}
+	return max(taskcost.MinTaskMemory(), max(t.readBasis*2, int64(float64(hardware.GetMemoryCount())*0.1)))
+}
+
+func (t *clusteringCompactionTask) getMemoryBufferLowWatermark() int64 {
+	return int64(float64(t.memoryLimit) * 0.3)
+}
+
+func (t *clusteringCompactionTask) getMemoryBufferHighWatermark() int64 {
+	return int64(float64(t.memoryLimit) * 0.7)
+}
+
+func (t *clusteringCompactionTask) flushLargestBuffers(ctx context.Context) error {
+	if t.stable != nil {
+		t.pressureFlushMu.Lock()
+		defer t.pressureFlushMu.Unlock()
+	}
+	currentMemorySize := t.getBufferTotalUsedMemorySize()
+	if currentMemorySize <= t.getMemoryBufferLowWatermark() {
+		mlog.Info(context.TODO(), "memory low water mark", mlog.Int64("memoryBufferSize", currentMemorySize))
+		return nil
+	}
+	_, span := otel.Tracer(typeutil.DataNodeRole).Start(ctx, "flushLargestBuffers")
+	defer span.End()
+	bufferIDs := make([]int, 0, len(t.clusterBuffers))
+	bufferSizes := make([]int64, 0, len(t.clusterBuffers))
+	for i, buffer := range t.clusterBuffers {
+		bufferIDs = append(bufferIDs, i)
+		bufferSizes = append(bufferSizes, int64(buffer.pressureBytes(t.stable != nil)))
+	}
+	sort.Slice(bufferIDs, func(i, j int) bool {
+		return bufferSizes[bufferIDs[i]] > bufferSizes[bufferIDs[j]]
+	})
+	mlog.Info(context.TODO(), "start flushLargestBuffers", mlog.Ints("bufferIDs", bufferIDs), mlog.Int64("currentMemorySize", currentMemorySize))
+
+	futures := make([]*conc.Future[any], 0)
+	for _, bufferId := range bufferIDs {
+		buffer := t.clusterBuffers[bufferId]
+		size := buffer.pressureBytes(t.stable != nil)
+		currentMemorySize -= int64(size)
+
+		mlog.Info(context.TODO(), "currentMemorySize after flush buffer binlog",
+			mlog.Int64("currentMemorySize", currentMemorySize),
+			mlog.Int("bufferID", bufferId),
+			mlog.Uint64("WrittenUncompressed", size))
+
+		future := t.flushPool.Submit(func() (any, error) {
+			err := buffer.FlushChunk()
+			if err != nil {
+				return nil, err
+			}
+			t.flushCount.Inc()
+			return struct{}{}, nil
+		})
+		futures = append(futures, future)
+		if currentMemorySize <= t.getMemoryBufferLowWatermark() {
+			break
+		}
+	}
+	return conc.BlockOnAll(futures...)
+}
+
+func (t *clusteringCompactionTask) flushAllStable() error {
+	var group errgroup.Group
+	for _, buffer := range t.clusterBuffers {
+		group.Go(buffer.Close)
+	}
+	return group.Wait()
+}
+
 func (t *clusteringCompactionTask) flushAll(ctx context.Context, spill *storage.OutputSpill, plan taskcost.WriterPlan) error {
 	if plan.Stage {
 		// All mapping workers have joined. Release every builder before
@@ -961,7 +1300,7 @@ func (t *clusteringCompactionTask) uploadPartitionStats(ctx context.Context, col
 	if err != nil {
 		return err
 	}
-	rootPath := strings.Split(t.plan.AnalyzeResultPath, common.AnalyzeStatsPath)[0]
+	rootPath := t.compactionParams.StorageConfig.GetRootPath()
 	newStatsPath := path.Join(rootPath, common.PartitionStatsPath, metautil.JoinIDPath(collectionID, partitionID), t.plan.GetChannel(), strconv.FormatInt(version, 10))
 	kv := map[string][]byte{
 		newStatsPath: partitionStatsBytes,
@@ -976,6 +1315,9 @@ func (t *clusteringCompactionTask) uploadPartitionStats(ctx context.Context, col
 
 // cleanUp try best to clean all temp datas
 func (t *clusteringCompactionTask) cleanUp(ctx context.Context) {
+	if t.stable != nil {
+		t.stable.close()
+	}
 	for _, buffer := range t.clusterBuffers {
 		buffer.lock.Lock()
 		buffer.releaseBuilder()
@@ -994,8 +1336,10 @@ func (t *clusteringCompactionTask) cleanUp(ctx context.Context) {
 	if t.mappingPool != nil {
 		t.mappingPool.Release()
 	}
+	if t.flushPool != nil {
+		t.flushPool.Release()
+	}
 	t.keyToBufferFunc = nil
-	t.offsetToBufferFunc = nil
 }
 
 // Each reader borrows keys from its current Arrow batch. Only the merged
@@ -1192,6 +1536,9 @@ func (t *clusteringCompactionTask) newBucketWriter(ctx context.Context) (*MultiS
 		return nil, err
 	}
 	writer.SetSegmentMaxRows(t.compactionParams.SegmentMaxRows)
+	if t.stable != nil {
+		writer.SetClusterSnapshotVersion(t.stable.snapshotVersion)
+	}
 	return writer, nil
 }
 
@@ -1206,6 +1553,10 @@ func (t *clusteringCompactionTask) GetStorageConfig() *indexpb.StorageConfig {
 // getWriterOpts returns common writer options for all cluster buffer writers.
 // Includes TEXT column configs when lobContext requires REWRITE_ALL.
 func (t *clusteringCompactionTask) getWriterOpts() []storage.RwOption {
+	return t.getWriterOptsWithMCLV(t.stable != nil && !t.stable.isScalar)
+}
+
+func (t *clusteringCompactionTask) getWriterOptsWithMCLV(enableMCLV bool) []storage.RwOption {
 	opts := []storage.RwOption{
 		storage.WithStorageConfig(t.compactionParams.StorageConfig),
 		storage.WithUseLoonFFI(t.compactionParams.UseLoonFFI),
@@ -1231,6 +1582,9 @@ func (t *clusteringCompactionTask) getWriterOpts() []storage.RwOption {
 		}
 	}
 
+	if enableMCLV {
+		opts = append(opts, storage.WithVectorClusterRows())
+	}
 	return opts
 }
 

@@ -71,9 +71,11 @@ type MultiSegmentWriter struct {
 	commits storage.OutputCommits[*datapb.CompactionSegment]
 	res     []*datapb.CompactionSegment
 
-	storageVersion int64
-	params         compaction.Params
-	rwOption       []storage.RwOption
+	storageVersion         int64
+	clusterGroupID         int64
+	clusterSnapshotVersion int64
+	params                 compaction.Params
+	rwOption               []storage.RwOption
 }
 
 type compactionAlloactor struct {
@@ -155,6 +157,15 @@ func (w *MultiSegmentWriter) SetSegmentMaxRows(maxRows int64) {
 	w.segmentMaxRows = max(maxRows, 0)
 }
 
+func (w *MultiSegmentWriter) SetClusterSnapshotVersion(version int64) {
+	w.clusterSnapshotVersion = version
+}
+
+func (w *MultiSegmentWriter) SetClusterOwnership(groupID, snapshotVersion int64) {
+	w.clusterGroupID = groupID
+	w.clusterSnapshotVersion = snapshotVersion
+}
+
 func finalizeCompactionWriter(
 	ctx context.Context,
 	writer *storage.BinlogValueWriter,
@@ -162,6 +173,8 @@ func finalizeCompactionWriter(
 	channel string,
 	segmentSize int64,
 	storageVersion int64,
+	clusterGroupID int64,
+	clusterSnapshotVersion int64,
 ) (*datapb.CompactionSegment, error) {
 	if err := writer.Close(); err != nil {
 		return nil, err
@@ -174,16 +187,28 @@ func finalizeCompactionWriter(
 	sortedInsertLogs := storage.SortFieldBinlogs(fieldBinlogs)
 	statslogsForStats := []*datapb.FieldBinlog{statsLog}
 	bm25LogsForStats := lo.Values(bm25Logs)
+	clusterStats := storage.GetWriterVectorClusterLogs(writer)
+	groupID := clusterStats.GetGroupID()
+	var clusterSnapVer int64
+	if clusterStats != nil {
+		clusterSnapVer = clusterSnapshotVersion
+	} else if clusterGroupID > 0 {
+		groupID = clusterGroupID
+		clusterSnapVer = clusterSnapshotVersion
+	}
 	result := &datapb.CompactionSegment{
-		SegmentID:           segmentID,
-		InsertLogs:          sortedInsertLogs,
-		Field2StatslogPaths: statslogsForStats,
-		NumOfRows:           rowNum,
-		Channel:             channel,
-		Bm25Logs:            bm25LogsForStats,
-		StorageVersion:      storageVersion,
-		Manifest:            manifest,
-		ExpirQuantiles:      expirQuantiles,
+		SegmentID:              segmentID,
+		ClusterGroupId:         groupID,
+		VectorClusterLogs:      clusterStats.GetStatsLogs(),
+		ClusterSnapshotVersion: clusterSnapVer,
+		InsertLogs:             sortedInsertLogs,
+		Field2StatslogPaths:    statslogsForStats,
+		NumOfRows:              rowNum,
+		Channel:                channel,
+		Bm25Logs:               bm25LogsForStats,
+		StorageVersion:         storageVersion,
+		Manifest:               manifest,
+		ExpirQuantiles:         expirQuantiles,
 		// Stats is the aggregate footprint of this output segment.
 		// The receiver copies it verbatim onto SegmentInfo.Stats and
 		// does not recompute. statsBlobSize is sourced from the
@@ -208,8 +233,9 @@ func (w *MultiSegmentWriter) sealWriter() error {
 	}
 	writer, id := w.writer, w.currentSegmentID
 	ctx, channel, size, version := w.ctx, w.channel, w.segmentSize, w.storageVersion
+	clusterGID, clusterSnapVer := w.clusterGroupID, w.clusterSnapshotVersion
 	finish := func() (*datapb.CompactionSegment, error) {
-		result, err := finalizeCompactionWriter(ctx, writer, id, channel, size, version)
+		result, err := finalizeCompactionWriter(ctx, writer, id, channel, size, version, clusterGID, clusterSnapVer)
 		if err != nil {
 			storage.AbortBinlogWriter(writer.BinlogRecordWriter)
 		}
