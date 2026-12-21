@@ -514,9 +514,12 @@ resource statistics and the certified Transform replay cursor must describe the
 same base; callers cannot combine a Manifest with a separately fetched cursor.
 
 A live SegmentResource shares the accepted snapshot across compatible View
-bindings. Reconciliation first reuses a compatible prepared ReadState. If an
-unmet binding needs a Manifest newer than the cached snapshot, or no snapshot
-exists, it performs Get outside resource/shard locks. NodeScheduler bounds
+bindings. Even with an unchanged Manifest, a compatible ReadState can be reused
+only if its base cursor reaches the incoming View's F or its caught-up
+registration has applied transforms through F. For an unmet binding, reconciliation
+performs Get outside resource/shard locks if the snapshot is missing, its
+Manifest is too old, or its cursor is below F. A response below F triggers
+backoff and retry without replacing the shared or binding snapshot. NodeScheduler bounds
 concurrent resource tasks, and the RPC has a timeout. The QN metadata adapter
 coalesces pending requests for the same Collection for up to 1 ms or 128 callers,
 deduplicates Segment IDs, then distributes individual results back to their

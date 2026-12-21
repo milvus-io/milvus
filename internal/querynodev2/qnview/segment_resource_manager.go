@@ -356,7 +356,10 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 			r.dirty = true
 			b = nil
 		}
-		if b != nil && (b.refreshSnapshot || r.snapshot == nil || snapshotManifestVersion(*r.snapshot) < b.manifest || (b.manifest == 0 && b.snapshot == nil)) {
+		if b != nil && (b.refreshSnapshot || r.snapshot == nil || snapshotManifestVersion(*r.snapshot) < b.manifest ||
+			r.snapshot.LoadInfo.GetTransformStartAfterTimetick() < b.view.req.Meta.GetTransformStartAfterTimetick() ||
+			(b.manifest == 0 && b.snapshot == nil)) {
+			requiredCursor := b.view.req.Meta.GetTransformStartAfterTimetick()
 			m.mu.Unlock()
 			ctx, cancel := mergeTaskContext(schedulerCtx, r.ctx)
 			fetchTimer := loadInfoFetch.Begin()
@@ -366,9 +369,20 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 			if err == nil {
 				err = r.validateSnapshot(snapshot)
 			}
+			if err == nil && snapshot.LoadInfo.GetTransformStartAfterTimetick() < requiredCursor {
+				err = merr.WrapErrServiceNotReadyMsg("segment %d replay cursor %d is behind view frontier %d", r.id, snapshot.LoadInfo.GetTransformStartAfterTimetick(), requiredCursor)
+			}
 			m.mu.Lock()
 			if r.closing {
 				continue
+			}
+			// A new manifest has its own cursor. Within a revision, keep the
+			// latest certified coverage for the other bindings.
+			if err == nil && r.snapshot != nil {
+				version, cached := snapshotManifestVersion(snapshot), snapshotManifestVersion(*r.snapshot)
+				if version < cached || (version == cached && snapshot.LoadInfo.GetTransformStartAfterTimetick() < r.snapshot.LoadInfo.GetTransformStartAfterTimetick()) {
+					err = merr.WrapErrServiceNotReadyMsg("segment %d loading metadata is behind the cached snapshot", r.id)
+				}
 			}
 			if err == nil {
 				if snapshotManifestVersion(snapshot) < b.manifest {
@@ -382,7 +396,7 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 					snapshot.ManifestIndexes = typeutil.Clone(snapshot.ManifestIndexes)
 					snapshot.LiveIndexIDs = maps.Clone(snapshot.LiveIndexIDs)
 					r.snapshot = &snapshot
-					if b.manifest == 0 {
+					if err == nil && b.manifest == 0 {
 						b.snapshot = r.snapshot
 					}
 				}
@@ -557,7 +571,17 @@ func readMatchesBinding(read *preparedSegmentRead, b *segmentBinding) bool {
 		}
 	}
 	return read.schema == b.view.req.Meta.GetSchemaVersion() && read.load == b.view.req.Meta.GetLoadInfoVersion() &&
-		read.manifest >= b.manifest && (!typeutil.IsExternalCollection(b.view.collection.Schema()) || b.manifest == 0 || read.manifest == b.manifest)
+		read.manifest >= b.manifest && (!typeutil.IsExternalCollection(b.view.collection.Schema()) || b.manifest == 0 || read.manifest == b.manifest) &&
+		read.base.coversViewCursorLocked(b.view.req.Meta.GetTransformStartAfterTimetick())
+}
+
+// A View can advance its retention frontier without changing the Manifest.
+func (base *segmentBase) coversViewCursorLocked(required uint64) bool {
+	if required == 0 {
+		return true
+	}
+	start := base.segment.TransformStartAfterTimeTick()
+	return start >= required || (base.caughtUp && base.registration != nil && base.registration.AppliedTimeTick() >= required)
 }
 
 func (r *segmentResource) validateSnapshot(snapshot SegmentLoadInfoSnapshot) error {
