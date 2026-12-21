@@ -200,12 +200,11 @@ func (bw *BulkPackWriterV3) Write(ctx context.Context, pack *SyncPack) (
 	// Phase 1: write files. Each helper returns its contribution to the
 	// final ManifestUpdates instead of mutating shared state.
 	var (
-		insertFiles          packed.WriterOutput
-		logicalWriteBytes    *int64
-		logicalWriteFallback *datapb.LogicalWriteFallback
-		statEntries          []packed.StatEntry
-		deltaEntries         []packed.DeltaLogEntry
-		bm25Entries          []packed.StatEntry
+		insertFiles       packed.WriterOutput
+		logicalWriteBytes *int64
+		statEntries       []packed.StatEntry
+		deltaEntries      []packed.DeltaLogEntry
+		bm25Entries       []packed.StatEntry
 	)
 	defer func() {
 		if insertFiles != nil {
@@ -213,7 +212,7 @@ func (bw *BulkPackWriterV3) Write(ctx context.Context, pack *SyncPack) (
 		}
 	}()
 
-	if inserts, insertFiles, logicalWriteBytes, logicalWriteFallback, err = bw.writeInserts(ctx, pack, basePath); err != nil {
+	if inserts, insertFiles, logicalWriteBytes, err = bw.writeInserts(ctx, pack, basePath); err != nil {
 		mlog.Warn(ctx, "failed to write insert data", mlog.Err(err))
 		return
 	}
@@ -259,7 +258,7 @@ func (bw *BulkPackWriterV3) Write(ctx context.Context, pack *SyncPack) (
 
 	// V3 feeds the tracked statsBlobSize instead of summing a stats array (it
 	// returns no stats array); finalizeStats produces the cumulative Statistics.
-	segmentStats, err = bw.finalizeStats(pack, digested, inserts, deltas, bw.statsBlobSize, logicalWriteBytes, logicalWriteFallback)
+	segmentStats, err = bw.finalizeStats(pack, digested, inserts, deltas, bw.statsBlobSize, logicalWriteBytes)
 	if err != nil {
 		// The manifest is already committed. A bookkeeping failure must not
 		// restart phase 1 and publish the same batch a second time.
@@ -284,21 +283,21 @@ func classifyStorageV3Err(err error) error {
 // the produced WriterOutput plus the per-column-group binlog metadata.
 // The returned WriterOutput is owned by the caller and must be Destroy'd
 // after the surrounding commit (success or failure).
-func (bw *BulkPackWriterV3) writeInserts(ctx context.Context, pack *SyncPack, basePath string) (logs map[int64]*datapb.FieldBinlog, files packed.WriterOutput, logicalWriteBytes *int64, logicalWriteFallback *datapb.LogicalWriteFallback, err error) {
+func (bw *BulkPackWriterV3) writeInserts(ctx context.Context, pack *SyncPack, basePath string) (logs map[int64]*datapb.FieldBinlog, files packed.WriterOutput, logicalWriteBytes *int64, err error) {
 	if !pack.hasInserts() {
-		return make(map[int64]*datapb.FieldBinlog), nil, nil, nil, nil
+		return make(map[int64]*datapb.FieldBinlog), nil, nil, nil
 	}
 
 	records, err := bw.serializeBinlog(ctx, pack)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer records.release()
 
 	tsFrom, tsTo := records.tsRange()
 	if pack.pluginContext == nil {
 		if ez := hookutil.GetEzByCollProperties(bw.schema.GetProperties(), pack.collectionID); ez != nil && !hookutil.IsClusterEncryptionEnabled() {
-			return nil, nil, nil, nil, retry.Unrecoverable(merr.WrapErrServiceUnavailable(fmt.Sprintf("cipher plugin is not enabled for ezID=%d, collectionID=%d", ez.EzID, ez.CollectionID)))
+			return nil, nil, nil, retry.Unrecoverable(merr.WrapErrServiceUnavailable(fmt.Sprintf("cipher plugin is not enabled for ezID=%d, collectionID=%d", ez.EzID, ez.CollectionID)))
 		}
 	}
 	var pluginContextPtr *indexcgopb.StoragePluginContext
@@ -315,11 +314,11 @@ func (bw *BulkPackWriterV3) writeInserts(ctx context.Context, pack *SyncPack, ba
 		return nil
 	}, bw.writeRetryOpts...)
 	if err != nil {
-		return nil, nil, nil, nil, retry.Unrecoverable(err)
+		return nil, nil, nil, retry.Unrecoverable(err)
 	}
 	writerFormat, schemaBasedFormats, err := bw.resolveInsertWriterFormats()
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	// LOB base path is at partition level: {basePath}/.. = {root}/insert_log/{coll}/{part}
@@ -339,14 +338,14 @@ func (bw *BulkPackWriterV3) writeInserts(ctx context.Context, pack *SyncPack, ba
 			bw.bufferSize, bw.multiPartUploadSize, bw.columnGroups, bw.storageConfig, pluginContextPtr, writerFormat, schemaBasedFormats)
 	}
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, err
 	}
 	if bw.collectLogicalWriteBytes {
 		if err = w.EnableFieldLogicalSizes(); err != nil {
 			if out, closeErr := w.Close(); closeErr == nil && out != nil {
 				out.Destroy()
 			}
-			return nil, nil, nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 
@@ -370,12 +369,12 @@ func (bw *BulkPackWriterV3) writeInserts(ctx context.Context, pack *SyncPack, ba
 				mlog.FieldCollectionID(pack.collectionID),
 				mlog.FieldSegmentID(pack.segmentID),
 				mlog.Err(err))
-			return nil, nil, nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 	closeAttempted = true
 	if files, err = w.Close(); err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	logs = buildV3ColumnGroupFieldBinlogs(
@@ -394,13 +393,11 @@ func (bw *BulkPackWriterV3) writeInserts(ctx context.Context, pack *SyncPack, ba
 		rows := w.GetWrittenRowNum()
 		if rows == 0 {
 			logicalWriteBytes = proto.Int64(0)
-		} else if total, missingID, ok := storage.SumLogicalWriteBytes(bw.schema, w.GetFieldLogicalSizes(), rows); ok {
+		} else if total, ok := storage.SumLogicalWriteBytes(bw.schema, w.GetFieldLogicalSizes(), rows); ok {
 			logicalWriteBytes = proto.Int64(total)
-		} else {
-			logicalWriteFallback = storage.LogicalWriteBytesFallback(pack.segmentID, missingID)
 		}
 	}
-	return logs, files, logicalWriteBytes, logicalWriteFallback, nil
+	return logs, files, logicalWriteBytes, nil
 }
 
 // setFieldValidElementCounts records the valid element counts of the

@@ -137,13 +137,8 @@ func NewImportSegmentInfo(syncTask syncmgr.Task, metaCaches map[string]metacache
 		Stats: segment.Statistics().Publish(),
 	}
 	if segment.ManifestPath() != "" {
-		if bytes, fallback, ok := segment.Statistics().LogicalWriteBytes(); ok {
+		if bytes, ok := segment.Statistics().LogicalWriteBytes(); ok {
 			info.LogicalWriteBytes = proto.Int64(bytes)
-		} else if fallback != nil {
-			if fallback.GetSegmentId() == 0 {
-				fallback.SegmentId = segmentID
-			}
-			info.LogicalWriteFallback = fallback
 		}
 	}
 	return info, nil

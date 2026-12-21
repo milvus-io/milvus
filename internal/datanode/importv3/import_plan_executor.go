@@ -186,13 +186,9 @@ func executeImportPlan(
 				if provider, ok := writer.(interface {
 					GetFieldLogicalSizes() *datapb.FieldLogicalSizes
 				}); ok {
-					if total, missingID, ok := storage.SumLogicalWriteBytes(plan.GetCollectionSchema(), provider.GetFieldLogicalSizes(), rows); ok {
+					if total, ok := storage.SumLogicalWriteBytes(plan.GetCollectionSchema(), provider.GetFieldLogicalSizes(), rows); ok {
 						segmentResult.LogicalWriteBytes = proto.Int64(total)
-					} else {
-						segmentResult.LogicalWriteFallback = storage.LogicalWriteBytesFallback(req.GetSegmentId(), missingID)
 					}
-				} else {
-					segmentResult.LogicalWriteFallback = storage.LogicalWriteBytesFallback(req.GetSegmentId(), 0)
 				}
 			}
 		} else {

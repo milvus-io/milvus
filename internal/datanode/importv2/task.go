@@ -155,7 +155,6 @@ func UpdateSegmentInfo(info *datapb.ImportSegmentInfo) UpdateAction {
 					segmentsInfo[segment].ManifestPath = info.GetManifestPath()
 					segmentsInfo[segment].Stats = info.GetStats()
 					segmentsInfo[segment].LogicalWriteBytes = info.LogicalWriteBytes
-					segmentsInfo[segment].LogicalWriteFallback = info.GetLogicalWriteFallback()
 				}
 				segmentsInfo[segment].Binlogs = mergeFn(segmentsInfo[segment].Binlogs, info.GetBinlogs())
 				segmentsInfo[segment].Statslogs = mergeFn(segmentsInfo[segment].Statslogs, info.GetStatslogs())

@@ -2129,11 +2129,11 @@ func TestNewImportSegmentInfoLogicalWriteBytes(t *testing.T) {
 	}, func(*datapb.SegmentInfo) pkoracle.PkStat { return pkoracle.NewBloomFilterSet() }, metacache.NewBM25StatsFactory)
 
 	statsV3 := metacache.NewEmptySegmentStats()
-	statsV3.DigestWithLogicalWriteBytes(nil, nil, 0, 10, 1, 10, proto.Int64(128), nil)
+	statsV3.DigestWithLogicalWriteBytes(nil, nil, 0, 10, 1, 10, proto.Int64(128))
 	mc.UpdateSegments(metacache.SetStatistics(statsV3), metacache.WithSegmentIDs(10))
 
 	statsV2 := metacache.NewEmptySegmentStats()
-	statsV2.DigestWithLogicalWriteBytes(nil, nil, 0, 10, 1, 10, proto.Int64(128), nil)
+	statsV2.DigestWithLogicalWriteBytes(nil, nil, 0, 10, 1, 10, proto.Int64(128))
 	mc.UpdateSegments(metacache.SetStatistics(statsV2), metacache.WithSegmentIDs(20))
 
 	syncTaskV3 := syncmgr.NewSyncTask().WithSyncPack(new(syncmgr.SyncPack).WithChannelName("v0").WithSegmentID(10))
@@ -2141,27 +2141,23 @@ func TestNewImportSegmentInfoLogicalWriteBytes(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, infoV3.LogicalWriteBytes)
 	require.EqualValues(t, 128, infoV3.GetLogicalWriteBytes())
-	require.Nil(t, infoV3.GetLogicalWriteFallback())
 	require.Nil(t, infoV3.GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
 
 	syncTaskV2 := syncmgr.NewSyncTask().WithSyncPack(new(syncmgr.SyncPack).WithChannelName("v0").WithSegmentID(20))
 	infoV2, err := NewImportSegmentInfo(syncTaskV2, map[string]metacache.MetaCache{"v0": mc})
 	require.NoError(t, err)
 	require.Nil(t, infoV2.LogicalWriteBytes)
-	require.Nil(t, infoV2.GetLogicalWriteFallback())
 	require.Nil(t, infoV2.GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
 
-	// Missing required field fallback propagates onto ImportSegmentInfo and survives UpdateSegmentInfo.
-	missingFB := storage.LogicalWriteBytesFallback(10, 101)
-	statsV3Fallback := metacache.NewEmptySegmentStats()
-	statsV3Fallback.DigestWithLogicalWriteBytes(nil, nil, 0, 10, 1, 10, nil, missingFB)
-	mc.UpdateSegments(metacache.SetStatistics(statsV3Fallback), metacache.WithSegmentIDs(10))
-	infoFallback, err := NewImportSegmentInfo(syncTaskV3, map[string]metacache.MetaCache{"v0": mc})
+	// Missing measurement leaves LogicalWriteBytes nil.
+	statsV3Missing := metacache.NewEmptySegmentStats()
+	statsV3Missing.DigestWithLogicalWriteBytes(nil, nil, 0, 10, 1, 10, nil)
+	mc.UpdateSegments(metacache.SetStatistics(statsV3Missing), metacache.WithSegmentIDs(10))
+	infoMissing, err := NewImportSegmentInfo(syncTaskV3, map[string]metacache.MetaCache{"v0": mc})
 	require.NoError(t, err)
-	require.Nil(t, infoFallback.LogicalWriteBytes)
-	require.True(t, proto.Equal(missingFB, infoFallback.GetLogicalWriteFallback()))
+	require.Nil(t, infoMissing.LogicalWriteBytes)
 
-	// UpdateSegmentInfo merges LogicalWriteBytes and LogicalWriteFallback across successive sync snapshots.
+	// UpdateSegmentInfo merges LogicalWriteBytes across successive sync snapshots.
 	importTask := NewImportTask(&datapb.ImportRequest{
 		JobID: 1, TaskID: 2, CollectionID: 1, PartitionIDs: []int64{2}, Vchannels: []string{"v0"},
 		Schema: schema,
@@ -2170,7 +2166,6 @@ func TestNewImportSegmentInfoLogicalWriteBytes(t *testing.T) {
 	require.EqualValues(t, 128, importTask.segmentsInfo[10].GetLogicalWriteBytes())
 	UpdateSegmentInfo(&datapb.ImportSegmentInfo{SegmentID: 10, ImportedRows: 20, LogicalWriteBytes: proto.Int64(256)})(importTask)
 	require.EqualValues(t, 256, importTask.segmentsInfo[10].GetLogicalWriteBytes())
-	UpdateSegmentInfo(&datapb.ImportSegmentInfo{SegmentID: 10, ImportedRows: 30, LogicalWriteBytes: nil, LogicalWriteFallback: missingFB})(importTask)
+	UpdateSegmentInfo(&datapb.ImportSegmentInfo{SegmentID: 10, ImportedRows: 30, LogicalWriteBytes: nil})(importTask)
 	require.Nil(t, importTask.segmentsInfo[10].LogicalWriteBytes)
-	require.True(t, proto.Equal(missingFB, importTask.segmentsInfo[10].GetLogicalWriteFallback()))
 }

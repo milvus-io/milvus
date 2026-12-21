@@ -98,8 +98,7 @@ func validateImportResults(results []*datapb.ImportTaskV3Result, segmentCount in
 				len(result.GetInsertLogs()) > 0 || result.GetPkLog() != nil ||
 				len(result.GetBm25Logs()) > 0 || result.GetManifestPath() != "" ||
 				len(result.GetExpirationQuantiles()) > 0 ||
-				(result.LogicalWriteBytes != nil && result.GetLogicalWriteBytes() != 0) ||
-				result.GetLogicalWriteFallback() != nil {
+				(result.LogicalWriteBytes != nil && result.GetLogicalWriteBytes() != 0) {
 				return merr.WrapErrDataIntegrityMsg("zero-row import segment result at index %d has output", index)
 			}
 		} else {

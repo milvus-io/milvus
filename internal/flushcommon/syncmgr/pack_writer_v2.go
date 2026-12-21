@@ -75,7 +75,6 @@ func (bw *BulkPackWriterV2) finalizeStats(
 	deltas *datapb.FieldBinlog,
 	statsBlobSize int64,
 	logicalWriteBytes *int64,
-	logicalWriteFallback *datapb.LogicalWriteFallback,
 ) (*datapb.Statistics, error) {
 	seg, ok := bw.metaCache.GetSegmentByID(pack.segmentID)
 	if !ok {
@@ -83,7 +82,7 @@ func (bw *BulkPackWriterV2) finalizeStats(
 	}
 	clone := seg.Statistics().Clone()
 	if digested {
-		clone.DigestWithLogicalWriteBytes(inserts, deltas, statsBlobSize, pack.batchRows, pack.tsFrom, pack.tsTo, logicalWriteBytes, logicalWriteFallback)
+		clone.DigestWithLogicalWriteBytes(inserts, deltas, statsBlobSize, pack.batchRows, pack.tsFrom, pack.tsTo, logicalWriteBytes)
 	}
 	bw.preparedStats = clone
 	return clone.Publish(), nil
@@ -154,7 +153,7 @@ func (bw *BulkPackWriterV2) Write(ctx context.Context, pack *SyncPack) (
 		}
 	}
 
-	segmentStats, err = bw.finalizeStats(pack, digested, inserts, deltas, statsBlobSize, nil, nil)
+	segmentStats, err = bw.finalizeStats(pack, digested, inserts, deltas, statsBlobSize, nil)
 	return
 }
 

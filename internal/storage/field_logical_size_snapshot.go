@@ -116,41 +116,19 @@ func LogicalWriteAllowedFieldIDs(schema *schemapb.CollectionSchema) []int64 {
 	return ids
 }
 
-const (
-	LogicalWriteFallbackMissingStats = "missing_stats"
-	LogicalWriteFallbackMissingField = "missing_field"
-)
-
-// LogicalWriteBytesFallback builds a structured fallback descriptor for an
-// unmeasured segment. When missingFieldID != 0 it classifies the failure as
-// missing_field; otherwise missing_stats.
-func LogicalWriteBytesFallback(segmentID, missingFieldID int64) *datapb.LogicalWriteFallback {
-	if missingFieldID != 0 {
-		return &datapb.LogicalWriteFallback{
-			Reason:    LogicalWriteFallbackMissingField,
-			SegmentId: segmentID,
-			FieldId:   missingFieldID,
-		}
-	}
-	return &datapb.LogicalWriteFallback{
-		Reason:    LogicalWriteFallbackMissingStats,
-		SegmentId: segmentID,
-	}
-}
-
 // SumLogicalWriteBytes sums PayloadBytes for the user-input fields counted by
-// bulk-import logical write metering (#56992). Returns (0, 0, false) if sizes
-// do not cover rows, or (0, missingFieldID, false) if any required field is
-// missing. Saturates at math.MaxInt64 on overflow.
-func SumLogicalWriteBytes(schema *schemapb.CollectionSchema, sizes *datapb.FieldLogicalSizes, rows int64) (int64, int64, bool) {
+// bulk-import logical write metering (#56992). Returns (0, false) if sizes do
+// not cover rows or any required field is missing. Saturates at math.MaxInt64
+// on overflow.
+func SumLogicalWriteBytes(schema *schemapb.CollectionSchema, sizes *datapb.FieldLogicalSizes, rows int64) (int64, bool) {
 	if !FieldLogicalSizesCover(sizes, rows) {
-		return 0, 0, false
+		return 0, false
 	}
 	var total uint64
 	for _, id := range LogicalWriteAllowedFieldIDs(schema) {
 		size := sizes.GetFields()[id]
 		if size == nil {
-			return 0, id, false
+			return 0, false
 		}
 		if size.GetPayloadBytes() > math.MaxInt64-total {
 			total = math.MaxInt64
@@ -158,5 +136,5 @@ func SumLogicalWriteBytes(schema *schemapb.CollectionSchema, sizes *datapb.Field
 			total += size.GetPayloadBytes()
 		}
 	}
-	return int64(total), 0, true
+	return int64(total), true
 }

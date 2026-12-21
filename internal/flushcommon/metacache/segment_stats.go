@@ -48,24 +48,24 @@ func NewSegmentStatsFromStats(stats *datapb.Statistics, numRows int64) *SegmentS
 
 // Digest folds one sync's writes into the cumulative collector.
 func (s *SegmentStats) Digest(inserts map[int64]*datapb.FieldBinlog, delta *datapb.FieldBinlog, statsBlobSize, rows int64, tsFrom, tsTo uint64) {
-	s.DigestWithLogicalWriteBytes(inserts, delta, statsBlobSize, rows, tsFrom, tsTo, nil, nil)
+	s.DigestWithLogicalWriteBytes(inserts, delta, statsBlobSize, rows, tsFrom, tsTo, nil)
 }
 
 // DigestWithLogicalWriteBytes folds one sync's writes and optional scalar
-// logical write bytes (or fallback reason) into the cumulative collector.
+// logical write bytes into the cumulative collector.
 func (s *SegmentStats) DigestWithLogicalWriteBytes(
 	inserts map[int64]*datapb.FieldBinlog, delta *datapb.FieldBinlog,
 	statsBlobSize, rows int64, tsFrom, tsTo uint64,
-	logicalWriteBytes *int64, fallback *datapb.LogicalWriteFallback,
+	logicalWriteBytes *int64,
 ) {
 	s.mut.Lock()
 	defer s.mut.Unlock()
-	s.collector.DigestWithLogicalWriteBytes(inserts, delta, statsBlobSize, rows, tsFrom, tsTo, logicalWriteBytes, fallback)
+	s.collector.DigestWithLogicalWriteBytes(inserts, delta, statsBlobSize, rows, tsFrom, tsTo, logicalWriteBytes)
 }
 
 // LogicalWriteBytes returns the cumulative scalar logical write bytes measured
-// for this segment, or (0, fallback, false) if unavailable.
-func (s *SegmentStats) LogicalWriteBytes() (int64, *datapb.LogicalWriteFallback, bool) {
+// for this segment, or (0, false) if unavailable.
+func (s *SegmentStats) LogicalWriteBytes() (int64, bool) {
 	s.mut.RLock()
 	defer s.mut.RUnlock()
 	return s.collector.LogicalWriteBytes()

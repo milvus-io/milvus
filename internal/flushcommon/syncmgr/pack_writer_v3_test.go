@@ -223,8 +223,7 @@ func (s *PackWriterV3Suite) TestTextFieldLogicalSizesAcrossSegmentSplits() {
 		s.Require().NotEqual(manifest, committed)
 		// Per-field FieldLogicalSizes is never populated on Statistics.
 		s.Nil(stats.GetFieldLogicalSizes()) //nolint:staticcheck
-		total, _, ok := w.PreparedStats().LogicalWriteBytes()
-		return total, ok
+		return w.PreparedStats().LogicalWriteBytes()
 	}
 
 	// Non-import flush skips logical write byte computation by default.

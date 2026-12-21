@@ -390,9 +390,6 @@ func TestExecuteImportPlanRejectsWriterRowMismatch(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, results[0].GetStatistics().GetFieldLogicalSizes()) //nolint:staticcheck
 	require.Nil(t, results[0].LogicalWriteBytes)
-	require.Equal(t, storage.LogicalWriteFallbackMissingStats, results[0].GetLogicalWriteFallback().GetReason())
-	require.Equal(t, req.GetSegmentId(), results[0].GetLogicalWriteFallback().GetSegmentId())
-	require.Zero(t, results[0].GetLogicalWriteFallback().GetFieldId())
 
 	// The snapshot covers both rows, but omits required user field 101.
 	fake.logicalSizes = &datapb.FieldLogicalSizes{
@@ -404,9 +401,6 @@ func TestExecuteImportPlanRejectsWriterRowMismatch(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, results[0].GetStatistics().GetFieldLogicalSizes()) //nolint:staticcheck
 	require.Nil(t, results[0].LogicalWriteBytes)
-	require.Equal(t, storage.LogicalWriteFallbackMissingField, results[0].GetLogicalWriteFallback().GetReason())
-	require.Equal(t, req.GetSegmentId(), results[0].GetLogicalWriteFallback().GetSegmentId())
-	require.EqualValues(t, 101, results[0].GetLogicalWriteFallback().GetFieldId())
 }
 
 func TestBuildImportV3WriterOptionsValidation(t *testing.T) {

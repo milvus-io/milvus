@@ -40,65 +40,49 @@ import (
 
 func TestStatisticsCollector_LogicalWriteBytesAcrossSyncs(t *testing.T) {
 	base := NewStatisticsCollector()
-	_, fb, ok := base.LogicalWriteBytes()
+	_, ok := base.LogicalWriteBytes()
 	require.False(t, ok)
-	require.Nil(t, fb)
 
-	base.DigestWithLogicalWriteBytes(nil, nil, 0, 2, 1, 2, proto.Int64(16), nil)
+	base.DigestWithLogicalWriteBytes(nil, nil, 0, 2, 1, 2, proto.Int64(16))
 	first := base.Publish()
 	require.Nil(t, first.GetFieldLogicalSizes()) //nolint:staticcheck
-	bytes, fb, ok := base.LogicalWriteBytes()
+	bytes, ok := base.LogicalWriteBytes()
 	require.True(t, ok)
-	require.Nil(t, fb)
 	require.Equal(t, int64(16), bytes)
 
 	// Cloning preserves the scalar accumulator independently.
 	prepared := base.Clone()
-	prepared.DigestWithLogicalWriteBytes(nil, nil, 0, 2, 3, 4, proto.Int64(0), nil)
-	bytes, fb, ok = prepared.LogicalWriteBytes()
+	prepared.DigestWithLogicalWriteBytes(nil, nil, 0, 2, 3, 4, proto.Int64(0))
+	bytes, ok = prepared.LogicalWriteBytes()
 	require.True(t, ok)
-	require.Nil(t, fb)
 	require.Equal(t, int64(16), bytes)
-	prepared.DigestWithLogicalWriteBytes(nil, nil, 0, 2, 5, 6, proto.Int64(24), nil)
-	bytes, fb, ok = prepared.LogicalWriteBytes()
+	prepared.DigestWithLogicalWriteBytes(nil, nil, 0, 2, 5, 6, proto.Int64(24))
+	bytes, ok = prepared.LogicalWriteBytes()
 	require.True(t, ok)
-	require.Nil(t, fb)
 	require.Equal(t, int64(40), bytes)
-	bytes, _, ok = base.LogicalWriteBytes()
+	bytes, ok = base.LogicalWriteBytes()
 	require.True(t, ok)
 	require.Equal(t, int64(16), bytes)
 
 	// Zero-row non-insert sync keeps the measured total.
 	prepared.Digest(nil, nil, 8, 0, 0, 0)
-	bytes, _, ok = prepared.LogicalWriteBytes()
+	bytes, ok = prepared.LogicalWriteBytes()
 	require.True(t, ok)
 	require.Equal(t, int64(40), bytes)
 
-	// An unmeasured non-empty batch records the first fallback reason and invalidates permanently.
-	missingFieldFB := LogicalWriteBytesFallback(77, 105)
-	prepared.DigestWithLogicalWriteBytes(nil, nil, 0, 1, 7, 7, nil, missingFieldFB)
-	_, fb, ok = prepared.LogicalWriteBytes()
+	// An unmeasured non-empty batch invalidates logical write bytes permanently.
+	prepared.DigestWithLogicalWriteBytes(nil, nil, 0, 1, 7, 7, nil)
+	_, ok = prepared.LogicalWriteBytes()
 	require.False(t, ok)
-	require.True(t, proto.Equal(missingFieldFB, fb))
-	// Subsequent syncs (valid or different fallback) do not overwrite the first failure.
-	prepared.DigestWithLogicalWriteBytes(nil, nil, 0, 2, 8, 9, proto.Int64(10), nil)
-	prepared.DigestWithLogicalWriteBytes(nil, nil, 0, 2, 10, 11, nil, LogicalWriteBytesFallback(77, 999))
-	_, fb, ok = prepared.LogicalWriteBytes()
+	prepared.DigestWithLogicalWriteBytes(nil, nil, 0, 2, 8, 9, proto.Int64(10))
+	_, ok = prepared.LogicalWriteBytes()
 	require.False(t, ok)
-	require.True(t, proto.Equal(missingFieldFB, fb))
-	// Cloned collector keeps an independent copy of the fallback.
-	clonedFail := prepared.Clone()
-	fb.FieldId = 0
-	_, clonedFB, ok := clonedFail.LogicalWriteBytes()
-	require.False(t, ok)
-	require.EqualValues(t, 105, clonedFB.GetFieldId())
 
 	// Zero-byte non-empty batch is explicitly measured as 0 (distinguished from unset).
 	zeroOnly := NewStatisticsCollector()
-	zeroOnly.DigestWithLogicalWriteBytes(nil, nil, 0, 3, 1, 2, proto.Int64(0), nil)
-	bytes, fb, ok = zeroOnly.LogicalWriteBytes()
+	zeroOnly.DigestWithLogicalWriteBytes(nil, nil, 0, 3, 1, 2, proto.Int64(0))
+	bytes, ok = zeroOnly.LogicalWriteBytes()
 	require.True(t, ok)
-	require.Nil(t, fb)
 	require.Equal(t, int64(0), bytes)
 	require.Nil(t, zeroOnly.Publish().GetFieldLogicalSizes()) //nolint:staticcheck
 
@@ -112,9 +96,9 @@ func TestStatisticsCollector_LogicalWriteBytesAcrossSyncs(t *testing.T) {
 	}
 	for _, old := range []*datapb.Statistics{nil, {}, legacyStats} {
 		legacy := NewStatisticsCollectorFromStats(old, 100)
-		legacy.DigestWithLogicalWriteBytes(nil, nil, 0, 2, 3, 4, proto.Int64(16), nil)
+		legacy.DigestWithLogicalWriteBytes(nil, nil, 0, 2, 3, 4, proto.Int64(16))
 		require.Nil(t, legacy.Publish().GetFieldLogicalSizes()) //nolint:staticcheck
-		_, _, ok = legacy.LogicalWriteBytes()
+		_, ok = legacy.LogicalWriteBytes()
 		require.False(t, ok)
 	}
 	historical := NewStatisticsCollectorFromStats(nil, 100)

@@ -1293,8 +1293,6 @@ message ImportSegmentInfo {
   // Presence distinguishes an explicit zero-byte measurement from an older
   // worker or non-V3 write that did not measure logical bytes.
   optional int64 logical_write_bytes = 9;
-  // Populated when logical_write_bytes could not be measured for this segment.
-  LogicalWriteFallback logical_write_fallback = 10;
 }
 
 message QueryImportResponse {
@@ -1735,8 +1733,6 @@ message ImportTaskV2 {
   // non-empty StorageV3 segments. Presence distinguishes a measured zero
   // from an unavailable measurement.
   optional int64 logical_write_bytes = 14;
-  // Populated when logical_write_bytes could not be measured for this task.
-  LogicalWriteFallback logical_write_fallback = 15;
 }
 
 // V3 tasks intentionally keep run_id on the task rather than introducing a
@@ -1798,8 +1794,6 @@ message ImportTaskV3 {
   // accepted. Presence distinguishes a measured zero from an unavailable
   // measurement.
   optional int64 logical_write_bytes = 18;
-  // Populated when logical_write_bytes could not be measured for this task.
-  LogicalWriteFallback logical_write_fallback = 19;
 }
 
 message ReshardTaskRequest {
@@ -1841,8 +1835,6 @@ message ImportTaskV3Result {
   // Presence distinguishes an explicit zero-byte measurement from an older
   // worker or non-V3 write that did not measure logical bytes.
   optional int64 logical_write_bytes = 8;
-  // Populated when logical_write_bytes could not be measured for this segment.
-  LogicalWriteFallback logical_write_fallback = 9;
 }
 
 message QueryReshardTaskRequest {
@@ -2637,16 +2629,4 @@ message SnapshotExportCopyResponse {
   repeated int64 resolved_build_ids = 8;
   // BuildIDs excluded from exported segment artifacts (e.g. retired JSON flat indexes).
   repeated int64 retired_build_ids = 9;
-}
-
-// LogicalWriteFallback records why logical_write_bytes could not be measured
-// for an import segment or task, preserving exact observability across
-// worker RPCs and DataCoord restarts without persisting per-field sizes on
-// SegmentInfo.
-// Keep this message at the end so adding it does not renumber descriptors for
-// existing messages in this file.
-message LogicalWriteFallback {
-  string reason = 1;
-  int64 segment_id = 2;
-  int64 field_id = 3;
 }

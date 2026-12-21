@@ -21,18 +21,15 @@ import (
 	"path"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/cockroachdb/errors"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/txn"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -212,30 +209,6 @@ func (kc *Catalog) Get(ctx context.Context, t *metastore.ModelType, coordinate [
 		return nil, 0, err
 	}
 	return v, metastore.Revision(revision), nil
-}
-
-// LoadRawSegmentInfo reads a single segment record directly from KV without
-// stripping deprecated FieldLogicalSizes / FieldLogicalSizesManifest. It is
-// used solely for one-time startup migration of in-flight Importing jobs'
-// legacy Completed tasks; callers must never retain the returned SegmentInfo.
-func (kc *Catalog) LoadRawSegmentInfo(ctx context.Context, collectionID, partitionID, segmentID int64) (*datapb.SegmentInfo, error) {
-	key, err := recordKey(metastore.SegmentType, []string{
-		strconv.FormatInt(collectionID, 10),
-		strconv.FormatInt(partitionID, 10),
-		strconv.FormatInt(segmentID, 10),
-	})
-	if err != nil {
-		return nil, err
-	}
-	value, err := kc.MetaKv.Load(ctx, key)
-	if err != nil {
-		return nil, err
-	}
-	segment := &datapb.SegmentInfo{}
-	if err := proto.Unmarshal([]byte(value), segment); err != nil {
-		return nil, merr.WrapErrDataIntegrity(err, "failed to unmarshal raw datapb.SegmentInfo for key %q", key)
-	}
-	return segment, nil
 }
 
 // List implements metastore.GenericCatalog.List. With the pageScanner

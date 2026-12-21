@@ -18,7 +18,6 @@ package meta
 
 import (
 	"bytes"
-	"strings"
 
 	"google.golang.org/protobuf/proto"
 
@@ -28,35 +27,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
-
-// Only a committed revision identifies immutable insert data. Legacy opaque
-// paths, the earliest revision (0), and a latest-version selector do not.
-func committedFieldSizeManifest(path string) bool {
-	base, version, err := packed.UnmarshalManifestPath(path)
-	return err == nil && strings.TrimSpace(base) != "" && version > packed.ManifestEarliest
-}
-
-// CheckFieldLogicalSizes validates a legacy absolute v1 report against its
-// committed output manifest and independent row count. Used during rolling
-// upgrade when extracting scalar bulk-import logical write bytes from an older
-// worker before discarding FieldLogicalSizes.
-func CheckFieldLogicalSizes(sizes *datapb.FieldLogicalSizes, rows int64, manifest string) error {
-	if sizes.GetVersion() != storage.FieldLogicalSizeVersion {
-		return nil
-	}
-	if !committedFieldSizeManifest(manifest) {
-		return merr.WrapErrDataIntegrityMsg("field logical sizes require a committed V3 manifest with a base path and positive revision")
-	}
-	if !storage.FieldLogicalSizesCover(sizes, rows) {
-		return merr.WrapErrDataIntegrityMsg("field logical sizes cover %d rows, segment has %d", sizes.GetRowCount(), rows)
-	}
-	for id, size := range sizes.GetFields() {
-		if size == nil {
-			return merr.WrapErrDataIntegrityMsg("nil logical size for field %d", id)
-		}
-	}
-	return nil
-}
 
 // SegmentFieldLogicalSizes always returns nil: SegmentInfo no longer persists
 // or retains per-field logical sizes. Callers fall back to their existing

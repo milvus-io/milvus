@@ -116,7 +116,7 @@ type taskStatsSegmentIDsSetter interface {
 }
 
 type taskLogicalWriteBytesSetter interface {
-	setLogicalWriteMetering(*int64, *datapb.LogicalWriteFallback)
+	setLogicalWriteBytes(*int64)
 }
 
 // Compile-time assertions documenting which task types implement which
@@ -243,10 +243,10 @@ func UpdateStatsSegmentIDs(segmentIDs []UniqueID) UpdateAction {
 	}
 }
 
-func UpdateLogicalWriteMetering(bytes *int64, fallback *datapb.LogicalWriteFallback) UpdateAction {
+func UpdateLogicalWriteBytes(bytes *int64) UpdateAction {
 	return func(t ImportTask) {
 		if setter, ok := t.(taskLogicalWriteBytesSetter); ok {
-			setter.setLogicalWriteMetering(bytes, fallback)
+			setter.setLogicalWriteBytes(bytes)
 		}
 	}
 }

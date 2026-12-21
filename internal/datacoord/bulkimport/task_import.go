@@ -157,29 +157,21 @@ func (t *Task) setStatsSegmentIDs(segmentIDs []UniqueID) {
 	t.Task.Load().SortedSegmentIDs = segmentIDs
 }
 
-func (t *Task) setLogicalWriteMetering(bytes *int64, fallback *datapb.LogicalWriteFallback) {
+func (t *Task) setLogicalWriteBytes(bytes *int64) {
 	p := t.Task.Load()
 	if bytes == nil {
 		p.LogicalWriteBytes = nil
 	} else {
 		p.LogicalWriteBytes = proto.Int64(*bytes)
 	}
-	if fallback == nil {
-		p.LogicalWriteFallback = nil
-	} else {
-		p.LogicalWriteFallback = proto.CloneOf(fallback)
-	}
 }
 
-func (t *Task) getLogicalWriteMetering() (int64, *datapb.LogicalWriteFallback, bool) {
+func (t *Task) getLogicalWriteBytes() (int64, bool) {
 	p := t.Task.Load()
-	if p == nil {
-		return 0, nil, false
+	if p == nil || p.LogicalWriteBytes == nil {
+		return 0, false
 	}
-	if p.LogicalWriteBytes != nil {
-		return p.GetLogicalWriteBytes(), nil, true
-	}
-	return 0, p.GetLogicalWriteFallback(), false
+	return p.GetLogicalWriteBytes(), true
 }
 
 // All V2 inputs share the V3 basis. Snapshot deletes remain resident
@@ -279,7 +271,7 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 				return
 			}
 		}
-		updateErr := t.ImportMeta.UpdateTask(context.TODO(), t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Pending), UpdateLogicalWriteMetering(nil, nil))
+		updateErr := t.ImportMeta.UpdateTask(context.TODO(), t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Pending), UpdateLogicalWriteBytes(nil))
 		if updateErr != nil {
 			mlog.Warn(context.TODO(), "failed to update import task state to pending", WrapTaskLog(t, mlog.Err(updateErr))...)
 		}
@@ -325,7 +317,7 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 	if resp.GetState() == datapb.ImportTaskStateV2_Completed {
 		totalRows := int64(0)
 		job := t.ImportMeta.GetJob(context.TODO(), t.GetJobID())
-		persistedLogicalBytes, persistedFallback := extractImportV2TaskLogicalWriteBytes(job, resp.GetImportSegmentsInfo())
+		persistedLogicalBytes := extractImportV2TaskLogicalWriteBytes(job, resp.GetImportSegmentsInfo())
 		for _, info := range resp.GetImportSegmentsInfo() {
 			// try to parse path and fill logID
 			err = binlog.CompressBinLogs(info.GetBinlogs(), info.GetDeltalogs(), info.GetStatslogs(), info.GetBm25Logs())
@@ -383,7 +375,7 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 		err = t.ImportMeta.UpdateTask(context.TODO(), t.GetTaskID(),
 			UpdateState(datapb.ImportTaskStateV2_Completed),
 			UpdateCompleteTime(completeTime),
-			UpdateLogicalWriteMetering(persistedLogicalBytes, persistedFallback))
+			UpdateLogicalWriteBytes(persistedLogicalBytes))
 		if err != nil {
 			mlog.Warn(context.TODO(), "update import task failed", WrapTaskLog(t, mlog.Err(err))...)
 			return
