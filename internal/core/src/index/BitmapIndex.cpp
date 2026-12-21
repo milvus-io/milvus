@@ -15,6 +15,9 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <folly/small_vector.h>
 #include "common/FastMem.h"
 #include <boost/algorithm/string.hpp>
 #include <folly/ScopeGuard.h>
@@ -103,25 +106,26 @@ BitmapIndex<T>::Build(size_t n, const T* data, const bool* valid_data) {
     }
 
     total_num_rows_ = n;
-    valid_bitset_ = TargetBitmap(total_num_rows_, false);
+    valid_bitset_ = std::make_shared<TargetBitmap>(total_num_rows_, false);
 
     T* p = const_cast<T*>(data);
     for (int i = 0; i < n; ++i, ++p) {
         if (valid_data == nullptr || valid_data[i]) {
             data_[*p].add(i);
-            valid_bitset_.set(i);
+            valid_bitset_->set(i);
         }
     }
 
     if (data_.size() < DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND) {
         for (auto it = data_.begin(); it != data_.end(); ++it) {
-            bitsets_[it->first] = ConvertRoaringToBitset(it->second);
+            (*bitsets_)[it->first] = ConvertRoaringToBitset(it->second);
         }
         build_mode_ = BitmapIndexBuildMode::BITSET;
     } else {
         build_mode_ = BitmapIndexBuildMode::ROARING;
     }
 
+    FinalizeValidity();
     is_built_ = true;
     ComputeByteSize();
 }
@@ -137,7 +141,7 @@ BitmapIndex<T>::BuildPrimitiveField(
             if (data->is_valid(i)) {
                 auto val = reinterpret_cast<const T*>(data->RawValue(i));
                 data_[*val].add(offset);
-                valid_bitset_.set(offset);
+                valid_bitset_->set(offset);
             }
             offset++;
         }
@@ -151,6 +155,7 @@ BitmapIndex<T>::BuildWithFieldData(
     if (schema_.data_type() == proto::schema::DataType::Array &&
         is_nested_index_) {
         BuildArrayFieldNested(field_datas);
+        FinalizeValidity();
         is_built_ = true;
         ComputeByteSize();
         return;
@@ -164,7 +169,7 @@ BitmapIndex<T>::BuildWithFieldData(
         ThrowInfo(DataIsEmpty, "scalar bitmap index can not build null values");
     }
     total_num_rows_ = total_num_rows;
-    valid_bitset_ = TargetBitmap(total_num_rows_, false);
+    valid_bitset_ = std::make_shared<TargetBitmap>(total_num_rows_, false);
 
     switch (schema_.data_type()) {
         case proto::schema::DataType::Bool:
@@ -187,6 +192,7 @@ BitmapIndex<T>::BuildWithFieldData(
                 fmt::format("Invalid data type: {} for build bitmap index",
                             proto::schema::DataType_Name(schema_.data_type())));
     }
+    FinalizeValidity();
     is_built_ = true;
     ComputeByteSize();
 }
@@ -205,7 +211,7 @@ BitmapIndex<T>::BuildArrayField(const std::vector<FieldDataPtr>& field_datas) {
                     auto val = array->get_data_unchecked<T>(j);
                     data_[val].add(offset);
                 }
-                valid_bitset_.set(offset);
+                valid_bitset_->set(offset);
             }
             offset++;
         }
@@ -243,7 +249,7 @@ BitmapIndex<T>::BuildArrayFieldNested(
                   "nested scalar bitmap index can not build null values");
     }
     total_num_rows_ = offset;
-    valid_bitset_ = TargetBitmap(total_num_rows_, true);
+    valid_bitset_ = std::make_shared<TargetBitmap>(total_num_rows_, true);
 }
 
 template <typename T>
@@ -287,7 +293,7 @@ BitmapIndex<T>::SerializeValidBitsetData() const {
         new uint8_t[valid_bitset_size]);
     memset(valid_bitset_data.get(), 0, valid_bitset_size);
     for (size_t i = 0; i < total_num_rows_; ++i) {
-        if (valid_bitset_[i]) {
+        if ((*valid_bitset_)[i]) {
             valid_bitset_data[i / 8] |= (1 << (i % 8));
         }
     }
@@ -336,11 +342,11 @@ BitmapIndex<T>::DeserializeValidBitsetData(const uint8_t* data_ptr,
                "bitmap valid_bitset size mismatch, expect {}, got {}",
                expected_size,
                data_size);
-    valid_bitset_ = TargetBitmap(total_num_rows_, false);
+    valid_bitset_ = std::make_shared<TargetBitmap>(total_num_rows_, false);
     for (size_t i = 0; i < total_num_rows_; ++i) {
         uint8_t byte = data_ptr[i / 8];
         if (byte & (1 << (i % 8))) {
-            valid_bitset_.set(i);
+            valid_bitset_->set(i);
         }
     }
 }
@@ -459,13 +465,13 @@ BitmapIndex<T>::DeserializeIndexData(const uint8_t* data_ptr,
         data_ptr += value.getSizeInBytes();
 
         if (build_mode_ == BitmapIndexBuildMode::BITSET) {
-            bitsets_[key] = ConvertRoaringToBitset(value);
+            (*bitsets_)[key] = ConvertRoaringToBitset(value);
         } else {
             data_[key] = value;
         }
         if (rebuild_validity_from_postings) {
             for (const auto& v : value) {
-                valid_bitset_.set(v);
+                valid_bitset_->set(v);
             }
         }
     }
@@ -492,7 +498,7 @@ BitmapIndex<T>::BuildOffsetCache() {
             }
         } else {
             bitsets_offsets_cache_.resize(total_num_rows_);
-            for (auto it = bitsets_.begin(); it != bitsets_.end(); it++) {
+            for (auto it = bitsets_->begin(); it != bitsets_->end(); it++) {
                 const auto& bits = it->second;
                 for (size_t i = 0; i < bits.size(); i++) {
                     if (bits[i]) {
@@ -526,13 +532,13 @@ BitmapIndex<std::string>::DeserializeIndexData(
         data_ptr += value.getSizeInBytes();
 
         if (build_mode_ == BitmapIndexBuildMode::BITSET) {
-            bitsets_[key] = ConvertRoaringToBitset(value);
+            (*bitsets_)[key] = ConvertRoaringToBitset(value);
         } else {
             data_[key] = value;
         }
         if (rebuild_validity_from_postings) {
             for (const auto& v : value) {
-                valid_bitset_.set(v);
+                valid_bitset_->set(v);
             }
         }
     }
@@ -585,7 +591,7 @@ BitmapIndex<T>::MMapIndexData(const std::string& file_name,
                 roaring::Roaring::read(reinterpret_cast<const char*>(data_ptr));
             if (rebuild_validity_from_postings) {
                 for (const auto& v : value) {
-                    valid_bitset_.set(v);
+                    valid_bitset_->set(v);
                 }
             }
 
@@ -640,8 +646,8 @@ BitmapIndex<T>::LoadWithoutAssemble(const BinarySet& binary_set,
                                            index_meta_buffer->size);
     auto index_length = index_meta.first;
     total_num_rows_ = index_meta.second;
-    valid_bitset_ =
-        TargetBitmap(total_num_rows_, is_nested_index_ || !schema_.nullable());
+    valid_bitset_ = std::make_shared<TargetBitmap>(
+        total_num_rows_, is_nested_index_ || !schema_.nullable());
     bool rebuild_validity_from_postings =
         schema_.nullable() && !is_nested_index_;
 
@@ -693,6 +699,7 @@ BitmapIndex<T>::LoadWithoutAssemble(const BinarySet& binary_set,
         file_index_meta.field_id,
         is_mmap_);
 
+    FinalizeValidity();
     is_built_ = true;
     ComputeByteSize();
 }
@@ -719,41 +726,94 @@ BitmapIndex<T>::Load(milvus::tracer::TraceContext ctx, const Config& config) {
 }
 
 template <typename T>
+void
+BitmapIndex<T>::FinalizeValidity() {
+    validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
+    single_posting_covers_valid_rows_ = false;
+    if (is_nested_index_ || build_mode_ != BitmapIndexBuildMode::ROARING) {
+        return;
+    }
+    const auto& postings = is_mmap_ ? bitmap_info_map_ : data_;
+    if (postings.size() == 1) {
+        const auto& posting = postings.begin()->second;
+        // Empty arrays may be valid but absent from all postings.
+        single_posting_covers_valid_rows_ =
+            posting.cardinality() == valid_bitset_->count() &&
+            std::all_of(posting.begin(), posting.end(), [&](auto row) {
+                return row < total_num_rows_ && (*valid_bitset_)[row];
+            });
+    }
+}
+
+template <typename T>
 const TargetBitmap
 BitmapIndex<T>::In(const size_t n, const T* values) {
     tracer::AutoSpan span("BitmapIndex::In", tracer::GetRootSpan());
 
     AssertInfo(is_built_, "index has not been built");
-    TargetBitmap res(total_num_rows_, false);
-
-    if (is_mmap_) {
+    if (!is_mmap_ && build_mode_ == BitmapIndexBuildMode::BITSET) {
+        // Read every matching posting once and write each output word
+        // once. In particular, avoid zero-fill + OR for one match.
+        const TargetBitmap* first = nullptr;
+        folly::small_vector<const uint64_t*, 8> others;
         for (size_t i = 0; i < n; ++i) {
-            const auto& val = values[i];
-            auto it = bitmap_info_map_.find(val);
-            if (it != bitmap_info_map_.end()) {
-                for (const auto& v : it->second) {
-                    res.set(v);
-                }
+            const auto it = FindPosting(*bitsets_, values[i]);
+            if (it == bitsets_->end()) {
+                continue;
+            }
+            if (!first) {
+                first = &it->second;
+            } else if (first != &it->second) {
+                others.push_back(it->second.data());
             }
         }
-        return res;
+        if (!first) {
+            return TargetBitmap(total_num_rows_, false);
+        }
+        if (others.empty()) {
+            return first->clone();
+        }
+        TargetBitmap result(total_num_rows_);
+        // Combine a cache line at a time so the compiler can vectorize
+        // across adjacent words and amortize each posting pointer load.
+        constexpr size_t width = 8;
+        size_t i = 0;
+        for (; i + width <= result.size_in_elements(); i += width) {
+            std::array<uint64_t, width> words;
+            std::copy_n(first->data() + i, width, words.begin());
+            for (const auto* posting : others) {
+                for (size_t j = 0; j < width; ++j) {
+                    words[j] |= posting[i + j];
+                }
+            }
+            std::copy_n(words.begin(), width, result.data() + i);
+        }
+        for (; i < result.size_in_elements(); ++i) {
+            auto word = first->data()[i];
+            for (const auto* posting : others) {
+                word |= posting[i];
+            }
+            result.data()[i] = word;
+        }
+        return result;
     }
-    if (build_mode_ == BitmapIndexBuildMode::ROARING) {
+
+    if (single_posting_covers_valid_rows_) {
+        const auto& postings = is_mmap_ ? bitmap_info_map_ : data_;
         for (size_t i = 0; i < n; ++i) {
-            const auto& val = values[i];
-            auto it = data_.find(val);
-            if (it != data_.end()) {
-                for (const auto& v : it->second) {
-                    res.set(v);
-                }
+            if (FindPosting(postings, values[i]) != postings.end()) {
+                return valid_bitset_->clone();
             }
         }
-    } else {
-        for (size_t i = 0; i < n; ++i) {
-            const auto& val = values[i];
-            auto it = bitsets_.find(val);
-            if (it != bitsets_.end()) {
-                res |= it->second;
+        return TargetBitmap(total_num_rows_, false);
+    }
+    TargetBitmap res(total_num_rows_, false);
+    const auto& postings = is_mmap_ ? bitmap_info_map_ : data_;
+    for (size_t i = 0; i < n; ++i) {
+        auto it = FindPosting(postings, values[i]);
+        if (it != postings.end()) {
+            for (auto row : it->second) {
+                res.set(row);
             }
         }
     }
@@ -767,11 +827,16 @@ BitmapIndex<T>::NotIn(const size_t n, const T* values) {
 
     AssertInfo(is_built_, "index has not been built");
     // NotIn must keep null rows false, so start from the validity bitmap.
-    auto res = valid_bitset_.clone();
+    auto res = valid_bitset_->clone();
 
     if (is_mmap_) {
         for (int i = 0; i < n; ++i) {
             const auto& val = values[i];
+            if constexpr (std::is_floating_point_v<T>) {
+                if (std::isnan(val)) {
+                    continue;
+                }
+            }
             auto it = bitmap_info_map_.find(val);
             if (it != bitmap_info_map_.end()) {
                 for (const auto& v : it->second) {
@@ -784,6 +849,11 @@ BitmapIndex<T>::NotIn(const size_t n, const T* values) {
     if (build_mode_ == BitmapIndexBuildMode::ROARING) {
         for (int i = 0; i < n; ++i) {
             const auto& val = values[i];
+            if constexpr (std::is_floating_point_v<T>) {
+                if (std::isnan(val)) {
+                    continue;
+                }
+            }
             auto it = data_.find(val);
             if (it != data_.end()) {
                 for (const auto& v : it->second) {
@@ -795,8 +865,8 @@ BitmapIndex<T>::NotIn(const size_t n, const T* values) {
     }
     for (size_t i = 0; i < n; ++i) {
         const auto& val = values[i];
-        auto it = bitsets_.find(val);
-        if (it != bitsets_.end()) {
+        auto it = FindPosting(*bitsets_, val);
+        if (it != bitsets_->end()) {
             res -= it->second;
         }
     }
@@ -809,7 +879,7 @@ BitmapIndex<T>::IsNull() {
     tracer::AutoSpan span("BitmapIndex::IsNull", tracer::GetRootSpan());
 
     AssertInfo(is_built_, "index has not been built");
-    auto res = valid_bitset_.clone();
+    auto res = valid_bitset_->clone();
     res.flip();
     return res;
 }
@@ -820,7 +890,7 @@ BitmapIndex<T>::IsNotNull() {
     tracer::AutoSpan span("BitmapIndex::IsNotNull", tracer::GetRootSpan());
 
     AssertInfo(is_built_, "index has not been built");
-    return valid_bitset_.clone();
+    return valid_bitset_->clone();
 }
 
 template <typename T>
@@ -833,13 +903,13 @@ BitmapIndex<T>::RangeForBitset(const T& value, const OpType op) {
     if (ShouldSkip(value, value, op)) {
         return res;
     }
-    auto lb = bitsets_.begin();
-    auto ub = bitsets_.end();
+    auto lb = bitsets_->begin();
+    auto ub = bitsets_->end();
 
     switch (op) {
         case OpType::LessThan: {
-            ub = std::lower_bound(bitsets_.begin(),
-                                  bitsets_.end(),
+            ub = std::lower_bound(bitsets_->begin(),
+                                  bitsets_->end(),
                                   std::make_pair(value, TargetBitmap()),
                                   [](const auto& lhs, const auto& rhs) {
                                       return lhs.first < rhs.first;
@@ -847,8 +917,8 @@ BitmapIndex<T>::RangeForBitset(const T& value, const OpType op) {
             break;
         }
         case OpType::LessEqual: {
-            ub = std::upper_bound(bitsets_.begin(),
-                                  bitsets_.end(),
+            ub = std::upper_bound(bitsets_->begin(),
+                                  bitsets_->end(),
                                   std::make_pair(value, TargetBitmap()),
                                   [](const auto& lhs, const auto& rhs) {
                                       return lhs.first < rhs.first;
@@ -856,8 +926,8 @@ BitmapIndex<T>::RangeForBitset(const T& value, const OpType op) {
             break;
         }
         case OpType::GreaterThan: {
-            lb = std::upper_bound(bitsets_.begin(),
-                                  bitsets_.end(),
+            lb = std::upper_bound(bitsets_->begin(),
+                                  bitsets_->end(),
                                   std::make_pair(value, TargetBitmap()),
                                   [](const auto& lhs, const auto& rhs) {
                                       return lhs.first < rhs.first;
@@ -865,8 +935,8 @@ BitmapIndex<T>::RangeForBitset(const T& value, const OpType op) {
             break;
         }
         case OpType::GreaterEqual: {
-            lb = std::lower_bound(bitsets_.begin(),
-                                  bitsets_.end(),
+            lb = std::lower_bound(bitsets_->begin(),
+                                  bitsets_->end(),
                                   std::make_pair(value, TargetBitmap()),
                                   [](const auto& lhs, const auto& rhs) {
                                       return lhs.first < rhs.first;
@@ -888,6 +958,12 @@ BitmapIndex<T>::RangeForBitset(const T& value, const OpType op) {
 template <typename T>
 const TargetBitmap
 BitmapIndex<T>::Range(const T& value, OpType op) {
+    if constexpr (std::is_floating_point_v<T>) {
+        if (std::isnan(value)) {
+            AssertInfo(is_built_, "index has not been built");
+            return TargetBitmap(total_num_rows_, false);
+        }
+    }
     if (is_mmap_) {
         return std::move(RangeForMmap(value, op));
     }
@@ -1043,19 +1119,19 @@ BitmapIndex<T>::RangeForBitset(const T& lower_value,
         return res;
     }
 
-    auto lb = bitsets_.begin();
-    auto ub = bitsets_.end();
+    auto lb = bitsets_->begin();
+    auto ub = bitsets_->end();
 
     if (lb_inclusive) {
-        lb = std::lower_bound(bitsets_.begin(),
-                              bitsets_.end(),
+        lb = std::lower_bound(bitsets_->begin(),
+                              bitsets_->end(),
                               std::make_pair(lower_value, TargetBitmap()),
                               [](const auto& lhs, const auto& rhs) {
                                   return lhs.first < rhs.first;
                               });
     } else {
-        lb = std::upper_bound(bitsets_.begin(),
-                              bitsets_.end(),
+        lb = std::upper_bound(bitsets_->begin(),
+                              bitsets_->end(),
                               std::make_pair(lower_value, TargetBitmap()),
                               [](const auto& lhs, const auto& rhs) {
                                   return lhs.first < rhs.first;
@@ -1063,15 +1139,15 @@ BitmapIndex<T>::RangeForBitset(const T& lower_value,
     }
 
     if (ub_inclusive) {
-        ub = std::upper_bound(bitsets_.begin(),
-                              bitsets_.end(),
+        ub = std::upper_bound(bitsets_->begin(),
+                              bitsets_->end(),
                               std::make_pair(upper_value, TargetBitmap()),
                               [](const auto& lhs, const auto& rhs) {
                                   return lhs.first < rhs.first;
                               });
     } else {
-        ub = std::lower_bound(bitsets_.begin(),
-                              bitsets_.end(),
+        ub = std::lower_bound(bitsets_->begin(),
+                              bitsets_->end(),
                               std::make_pair(upper_value, TargetBitmap()),
                               [](const auto& lhs, const auto& rhs) {
                                   return lhs.first < rhs.first;
@@ -1090,6 +1166,12 @@ BitmapIndex<T>::Range(const T& lower_value,
                       bool lb_inclusive,
                       const T& upper_value,
                       bool ub_inclusive) {
+    if constexpr (std::is_floating_point_v<T>) {
+        if (std::isnan(lower_value) || std::isnan(upper_value)) {
+            AssertInfo(is_built_, "index has not been built");
+            return TargetBitmap(total_num_rows_, false);
+        }
+    }
     if (is_mmap_) {
         return RangeForMmap(
             lower_value, lb_inclusive, upper_value, ub_inclusive);
@@ -1248,7 +1330,7 @@ BitmapIndex<T>::Reverse_Lookup(size_t idx) const {
     AssertInfo(idx < total_num_rows_, "out of range of total count");
     tracer::AutoSpan span("BitmapIndex::Reverse_Lookup", tracer::GetRootSpan());
 
-    if (!valid_bitset_[idx]) {
+    if (!(*valid_bitset_)[idx]) {
         return std::nullopt;
     }
 
@@ -1271,7 +1353,7 @@ BitmapIndex<T>::Reverse_Lookup(size_t idx) const {
                 }
             }
         } else {
-            for (auto it = bitsets_.begin(); it != bitsets_.end(); it++) {
+            for (auto it = bitsets_->begin(); it != bitsets_->end(); it++) {
                 if (it->second[idx]) {
                     return it->first;
                 }
@@ -1345,9 +1427,9 @@ BitmapIndex<T>::ShouldSkip(const T lower_value,
             return should_skip;
         }
     } else {
-        if (!bitsets_.empty()) {
-            auto lower_bound = bitsets_.begin()->first;
-            auto upper_bound = bitsets_.rbegin()->first;
+        if (!bitsets_->empty()) {
+            auto lower_bound = bitsets_->begin()->first;
+            auto upper_bound = bitsets_->rbegin()->first;
             bool should_skip = skip(op, lower_bound, upper_bound);
             return should_skip;
         }
@@ -1392,7 +1474,7 @@ BitmapIndex<std::string>::Query(const DatasetPtr& dataset) {
             }
         }
     } else {
-        for (auto it = bitsets_.begin(); it != bitsets_.end(); ++it) {
+        for (auto it = bitsets_->begin(); it != bitsets_->end(); ++it) {
             const auto& key = it->first;
             if (milvus::query::Match(key, val, op)) {
                 res |= it->second;
@@ -1441,8 +1523,8 @@ BitmapIndex<T>::LoadEntries(storage::IndexEntryReader& reader,
     auto index_length = reader.GetMeta<size_t>(BITMAP_INDEX_LENGTH);
     total_num_rows_ = reader.GetMeta<size_t>(BITMAP_INDEX_NUM_ROWS);
     is_nested_index_ = reader.GetMeta<bool>(BITMAP_INDEX_IS_NESTED_META, false);
-    valid_bitset_ =
-        TargetBitmap(total_num_rows_, is_nested_index_ || !schema_.nullable());
+    valid_bitset_ = std::make_shared<TargetBitmap>(
+        total_num_rows_, is_nested_index_ || !schema_.nullable());
     bool rebuild_validity_from_postings =
         schema_.nullable() && !is_nested_index_;
 
@@ -1533,6 +1615,7 @@ BitmapIndex<T>::LoadEntries(storage::IndexEntryReader& reader,
         file_index_meta.field_id,
         is_mmap_);
 
+    FinalizeValidity();
     is_built_ = true;
     ComputeByteSize();
 }

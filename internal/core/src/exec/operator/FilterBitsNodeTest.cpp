@@ -58,6 +58,32 @@ ToVector(TargetBitmapView bitmap) {
     return bits;
 }
 
+TEST(FilterBitsNodeTest, WholeColumnExcludesUnknownWithoutChangingSharedMask) {
+    for (size_t size : {0, 1, 63, 64, 65, 129}) {
+        for (auto kind : {ValidityKind::AllValid,
+                          ValidityKind::AllNull,
+                          ValidityKind::Mixed}) {
+            auto mask = std::make_shared<TargetBitmap>(size, false);
+            TargetBitmap data(size);
+            for (size_t i = 0; i < size; ++i) {
+                data[i] = i % 2 == 0;
+                (*mask)[i] = i % 3 != 0;
+            }
+            ColumnVector column(std::move(data),
+                                BitmapValidity::Share(kind, mask));
+            ConvertPredicateToFilteredBitset(column);
+            EXPECT_EQ(column.GetValidityKind(), ValidityKind::AllValid);
+            TargetBitmapView excluded(column.GetRawData(), size);
+            for (size_t i = 0; i < size; ++i) {
+                const bool valid = kind == ValidityKind::AllValid ||
+                                   (kind == ValidityKind::Mixed && i % 3 != 0);
+                EXPECT_EQ(bool(excluded[i]), !(i % 2 == 0 && valid));
+                EXPECT_EQ(bool((*mask)[i]), i % 3 != 0);
+            }
+        }
+    }
+}
+
 TEST(FilterBitsNodeTest, PredicateConversionUsesFastPathForAllValidResults) {
     auto data = MakeBitmap({true, false, true, false});
     TargetBitmap valid(data.size(), true);
