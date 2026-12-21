@@ -15,6 +15,8 @@
 // limitations under the License.
 
 #include "index/StringIndexSort.h"
+#include "index/SortedMembership.h"
+#include "index/SortedPositionScan.h"
 #include "common/FastMem.h"
 
 #include <assert.h>
@@ -42,6 +44,7 @@
 #include "fmt/core.h"
 #include "folly/small_vector.h"
 #include "glog/logging.h"
+#include "index/ArrayIndexElements.h"
 #include "index/Meta.h"
 #include "index/Utils.h"
 #include "knowhere/binaryset.h"
@@ -72,6 +75,72 @@ SetIdxToOffset(std::vector<int32_t>& idx_to_offsets,
                               idx_to_offsets.size()));
     }
     idx_to_offsets[row_id] = unique_idx;
+}
+
+// Rows holding the unique values at ordinals [begin, end).
+template <typename PostingSize, typename SetRows>
+TargetBitmap
+SelectOrdinals(size_t count,
+               const TargetBitmap& validity,
+               const int32_t* positions,
+               size_t begin,
+               size_t end,
+               PostingSize posting_size,
+               SetRows set_rows) {
+    if (positions != nullptr && begin < end) {
+        // Check the posting count alone first, so rows are summed only while
+        // the postings stay below the scan budget.
+        bool scan = detail::StringScanPays(count, end - begin, 0);
+        if (!scan) {
+            size_t rows = 0;
+            for (size_t i = begin; i < end; ++i) {
+                rows += posting_size(i);
+            }
+            scan = detail::StringScanPays(count, end - begin, rows);
+        }
+        if (scan) {
+            return detail::ScanPositions(
+                positions, count, validity, begin, end);
+        }
+    }
+    TargetBitmap bitset(count, false);
+    for (size_t i = begin; i < end; ++i) {
+        set_rows(bitset, i, true);
+    }
+    return bitset;
+}
+
+// IN (match) or NOT IN over `matched` unique value ordinals, ascending.
+template <typename PostingSize, typename SetRows>
+TargetBitmap
+SelectMembership(size_t count,
+                 const TargetBitmap& validity,
+                 const int32_t* positions,
+                 const std::vector<size_t>& matched,
+                 bool match,
+                 PostingSize posting_size,
+                 SetRows set_rows) {
+    if (positions != nullptr && !matched.empty()) {
+        detail::SortedRanges ranges;
+        size_t rows = 0;
+        for (const auto i : matched) {
+            detail::AppendSortedRange(ranges, i, i + 1);
+            rows += posting_size(i);
+        }
+        if (detail::StringScanPays(
+                count, matched.size(), rows, ranges.size())) {
+            return match ? detail::ScanPositionRanges(
+                               positions, count, validity, ranges)
+                         : detail::ScanPositionRangesComplement(
+                               positions, count, validity, ranges);
+        }
+    }
+    // NotIn must keep null rows false, so it starts from the validity bitmap.
+    auto bitset = match ? TargetBitmap(count, false) : validity.clone();
+    for (const auto i : matched) {
+        set_rows(bitset, i, match);
+    }
+    return bitset;
 }
 
 // Posting lists store row ids as uint32.
@@ -428,18 +497,7 @@ StringIndexSort::BuildWithFieldData(
     // Calculate total number of rows
     total_num_rows_ = 0;
     if (is_nested_index_) {
-        for (const auto& data : field_datas) {
-            auto n = data->get_num_rows();
-            for (int64_t i = 0; i < n; i++) {
-                if (data->is_valid(i)) {
-                    // RawValue maps logical->physical so compact nullable array
-                    // FieldData is read correctly (Data()[i] would overrun).
-                    total_num_rows_ +=
-                        reinterpret_cast<const Array*>(data->RawValue(i))
-                            ->length();
-                }
-            }
-        }
+        total_num_rows_ = CountNestedElements(field_datas);
     } else {
         for (const auto& data : field_datas) {
             total_num_rows_ += data->get_num_rows();
@@ -448,9 +506,6 @@ StringIndexSort::BuildWithFieldData(
 
     if (total_num_rows_ == 0) {
         ThrowInfo(DataIsEmpty, "StringIndexSort cannot build null values!");
-    }
-    if (is_nested_index_) {
-        CheckNestedIndexElementCount(total_num_rows_, "StringIndexSort");
     }
     CheckRowCount(total_num_rows_);
 
@@ -648,16 +703,26 @@ StringIndexSort::LoadWithoutAssemble(const BinarySet& binary_set,
     ComputeByteSize();
 }
 
+const int32_t*
+StringIndexSort::RowPositions() const {
+    // Each row or nested element holds at most one value, so the map exists
+    // whenever it is as long as the row count.
+    return total_num_rows_ != 0 && idx_to_offsets_size_ == total_num_rows_
+               ? idx_to_offsets_ptr_
+               : nullptr;
+}
+
 const TargetBitmap
 StringIndexSort::In(size_t n, const std::string* values) {
     assert(impl_ != nullptr);
-    return impl_->In(n, values, total_num_rows_);
+    return impl_->In(n, values, total_num_rows_, valid_bitset_, RowPositions());
 }
 
 const TargetBitmap
 StringIndexSort::NotIn(size_t n, const std::string* values) {
     assert(impl_ != nullptr);
-    return impl_->NotIn(n, values, total_num_rows_, valid_bitset_);
+    return impl_->NotIn(
+        n, values, total_num_rows_, valid_bitset_, RowPositions());
 }
 
 const TargetBitmap
@@ -675,7 +740,8 @@ StringIndexSort::IsNotNull() {
 const TargetBitmap
 StringIndexSort::Range(const std::string& value, OpType op) {
     assert(impl_ != nullptr);
-    return impl_->Range(value, op, total_num_rows_);
+    return impl_->Range(
+        value, op, total_num_rows_, valid_bitset_, RowPositions());
 }
 
 const TargetBitmap
@@ -688,7 +754,9 @@ StringIndexSort::Range(const std::string& lower_bound_value,
                         lb_inclusive,
                         upper_bound_value,
                         ub_inclusive,
-                        total_num_rows_);
+                        total_num_rows_,
+                        valid_bitset_,
+                        RowPositions());
 }
 
 const TargetBitmap
@@ -1047,23 +1115,14 @@ StringIndexSortMemoryImpl::BuildFromArrayDataNested(
     // Use map to collect unique values and their posting lists
     // std::map is sorted
     std::map<std::string, PostingList> map;
-    size_t element_id = 0;
-    for (const auto& field_data : field_datas) {
-        auto n = field_data->get_num_rows();
-        for (int64_t i = 0; i < n; i++) {
-            if (!field_data->is_valid(i)) {
-                continue;
+    VisitArrayElements<std::string>(
+        field_datas, [&](int64_t id, const std::string* value) {
+            if (value) {
+                map[*value].push_back(static_cast<int32_t>(id));
+                valid_bitset.set(id);
             }
-            auto* array =
-                reinterpret_cast<const Array*>(field_data->RawValue(i));
-            for (int64_t j = 0; j < array->length(); j++) {
-                auto value = array->get_data_unchecked<std::string>(j);
-                map[value].push_back(static_cast<int32_t>(element_id));
-                valid_bitset.set(element_id);
-                element_id++;
-            }
-        }
-    }
+            return true;
+        });
     BuildFromMap(std::move(map), total_num_rows, idx_to_offsets);
 }
 
@@ -1220,51 +1279,75 @@ StringIndexSortMemoryImpl::LoadFromData(const uint8_t* data,
     }
 }
 
-size_t
-StringIndexSortMemoryImpl::FindValueIndex(const std::string& value) const {
-    auto it =
-        std::lower_bound(unique_values_.begin(), unique_values_.end(), value);
-    if (it != unique_values_.end() && *it == value) {
-        return std::distance(unique_values_.begin(), it);
-    }
-    return std::numeric_limits<size_t>::max();
+std::vector<size_t>
+StringIndexSortMemoryImpl::MatchedOrdinals(size_t n,
+                                           const std::string* values) const {
+    std::vector<size_t> matched;
+    detail::VisitSortedStringMatches(
+        unique_values_.size(),
+        n,
+        values,
+        [&](size_t i) { return std::string_view(unique_values_[i]); },
+        [&](size_t i) { matched.push_back(i); });
+    return matched;
 }
+
+namespace {
+
+// Posting accessors of the memory layout.
+auto
+MemoryPostingSize(
+    const std::vector<StringIndexSortMemoryImpl::PostingList>& postings) {
+    return [&postings](size_t i) { return postings[i].size(); };
+}
+
+auto
+MemorySetRows(
+    const std::vector<StringIndexSortMemoryImpl::PostingList>& postings) {
+    return [&postings](TargetBitmap& bitset, size_t i, bool value) {
+        // Literal values keep the per-row write a plain set or reset.
+        if (value) {
+            for (uint32_t row : postings[i]) {
+                bitset[row] = true;
+            }
+        } else {
+            for (uint32_t row : postings[i]) {
+                bitset[row] = false;
+            }
+        }
+    };
+}
+
+}  // namespace
 
 const TargetBitmap
 StringIndexSortMemoryImpl::In(size_t n,
                               const std::string* values,
-                              size_t total_num_rows) {
-    TargetBitmap bitset(total_num_rows, false);
-
-    for (size_t i = 0; i < n; ++i) {
-        size_t idx = FindValueIndex(values[i]);
-        if (idx != std::numeric_limits<size_t>::max()) {
-            const auto& posting_list = posting_lists_[idx];
-            for (uint32_t row_id : posting_list) {
-                bitset[row_id] = true;
-            }
-        }
-    }
-
-    return bitset;
+                              size_t total_num_rows,
+                              const TargetBitmap& valid_bitset,
+                              const int32_t* positions) {
+    return SelectMembership(total_num_rows,
+                            valid_bitset,
+                            positions,
+                            MatchedOrdinals(n, values),
+                            true,
+                            MemoryPostingSize(posting_lists_),
+                            MemorySetRows(posting_lists_));
 }
 
 const TargetBitmap
 StringIndexSortMemoryImpl::NotIn(size_t n,
                                  const std::string* values,
                                  size_t total_num_rows,
-                                 const TargetBitmap& valid_bitset) {
-    auto in_bitset = In(n, values, total_num_rows);
-    in_bitset.flip();
-
-    // Reset null values
-    for (size_t i = 0; i < total_num_rows; ++i) {
-        if (!valid_bitset[i]) {
-            in_bitset.reset(i);
-        }
-    }
-
-    return in_bitset;
+                                 const TargetBitmap& valid_bitset,
+                                 const int32_t* positions) {
+    return SelectMembership(total_num_rows,
+                            valid_bitset,
+                            positions,
+                            MatchedOrdinals(n, values),
+                            false,
+                            MemoryPostingSize(posting_lists_),
+                            MemorySetRows(posting_lists_));
 }
 
 const TargetBitmap
@@ -1283,9 +1366,9 @@ StringIndexSortMemoryImpl::IsNotNull(const TargetBitmap& valid_bitset) {
 const TargetBitmap
 StringIndexSortMemoryImpl::Range(const std::string& value,
                                  OpType op,
-                                 size_t total_num_rows) {
-    TargetBitmap bitset(total_num_rows, false);
-
+                                 size_t total_num_rows,
+                                 const TargetBitmap& valid_bitset,
+                                 const int32_t* positions) {
     size_t start_idx = 0;
     size_t end_idx = unique_values_.size();
 
@@ -1320,15 +1403,13 @@ StringIndexSortMemoryImpl::Range(const std::string& value,
                 fmt::format("Invalid OperatorType: {}", static_cast<int>(op)));
     }
 
-    // Set bits for all posting lists in range
-    for (size_t i = start_idx; i < end_idx; ++i) {
-        const auto& posting_list = posting_lists_[i];
-        for (uint32_t row_id : posting_list) {
-            bitset[row_id] = true;
-        }
-    }
-
-    return bitset;
+    return SelectOrdinals(total_num_rows,
+                          valid_bitset,
+                          positions,
+                          start_idx,
+                          end_idx,
+                          MemoryPostingSize(posting_lists_),
+                          MemorySetRows(posting_lists_));
 }
 
 const TargetBitmap
@@ -1336,9 +1417,9 @@ StringIndexSortMemoryImpl::Range(const std::string& lower_bound_value,
                                  bool lb_inclusive,
                                  const std::string& upper_bound_value,
                                  bool ub_inclusive,
-                                 size_t total_num_rows) {
-    TargetBitmap bitset(total_num_rows, false);
-
+                                 size_t total_num_rows,
+                                 const TargetBitmap& valid_bitset,
+                                 const int32_t* positions) {
     auto start_it = lb_inclusive ? std::lower_bound(unique_values_.begin(),
                                                     unique_values_.end(),
                                                     lower_bound_value)
@@ -1356,14 +1437,13 @@ StringIndexSortMemoryImpl::Range(const std::string& lower_bound_value,
     size_t start_idx = std::distance(unique_values_.begin(), start_it);
     size_t end_idx = std::distance(unique_values_.begin(), end_it);
 
-    for (size_t i = start_idx; i < end_idx; ++i) {
-        const auto& posting_list = posting_lists_[i];
-        for (uint32_t row_id : posting_list) {
-            bitset[row_id] = true;
-        }
-    }
-
-    return bitset;
+    return SelectOrdinals(total_num_rows,
+                          valid_bitset,
+                          positions,
+                          start_idx,
+                          end_idx,
+                          MemoryPostingSize(posting_lists_),
+                          MemorySetRows(posting_lists_));
 }
 
 const TargetBitmap
@@ -1738,30 +1818,6 @@ StringIndexSortMmapImpl::MmapAndParse(size_t data_size,
 }
 
 size_t
-StringIndexSortMmapImpl::FindValueIndex(const std::string& value) const {
-    std::string_view search_value(value);
-    size_t left = 0;
-    size_t right = unique_count_;
-
-    while (left < right) {
-        size_t mid = left + (right - left) / 2;
-        MmapEntry entry = GetEntry(mid);
-        std::string_view entry_sv = entry.get_string_view();
-
-        int cmp = entry_sv.compare(search_value);
-        if (cmp < 0) {
-            left = mid + 1;
-        } else if (cmp > 0) {
-            right = mid;
-        } else {
-            return mid;
-        }
-    }
-
-    return unique_count_;
-}
-
-size_t
 StringIndexSortMmapImpl::LowerBound(const std::string_view& value) const {
     size_t left = 0, right = unique_count_;
     while (left < right) {
@@ -1789,40 +1845,47 @@ StringIndexSortMmapImpl::UpperBound(const std::string_view& value) const {
     return left;
 }
 
+std::vector<size_t>
+StringIndexSortMmapImpl::MatchedOrdinals(size_t n,
+                                         const std::string* values) const {
+    std::vector<size_t> matched;
+    detail::VisitSortedStringMatches(
+        unique_count_,
+        n,
+        values,
+        [&](size_t i) { return GetEntry(i).get_string_view(); },
+        [&](size_t i) { matched.push_back(i); });
+    return matched;
+}
+
 const TargetBitmap
 StringIndexSortMmapImpl::In(size_t n,
                             const std::string* values,
-                            size_t total_num_rows) {
-    TargetBitmap bitset(total_num_rows, false);
-
-    for (size_t i = 0; i < n; ++i) {
-        size_t idx = FindValueIndex(values[i]);
-        if (idx < unique_count_) {
-            MmapEntry entry = GetEntry(idx);
-            // Set bits for all row_ids in posting list
-            entry.for_each_row_id(
-                [&bitset](uint32_t row_id) { bitset.set(row_id); });
-        }
-    }
-
-    return bitset;
+                            size_t total_num_rows,
+                            const TargetBitmap& valid_bitset,
+                            const int32_t* positions) {
+    return SelectMembership(total_num_rows,
+                            valid_bitset,
+                            positions,
+                            MatchedOrdinals(n, values),
+                            true,
+                            PostingSize(),
+                            SetRows());
 }
 
 const TargetBitmap
 StringIndexSortMmapImpl::NotIn(size_t n,
                                const std::string* values,
                                size_t total_num_rows,
-                               const TargetBitmap& valid_bitset) {
-    auto in_bitset = In(n, values, total_num_rows);
-    in_bitset.flip();
-
-    for (size_t i = 0; i < total_num_rows; ++i) {
-        if (!valid_bitset[i]) {
-            in_bitset.reset(i);
-        }
-    }
-
-    return in_bitset;
+                               const TargetBitmap& valid_bitset,
+                               const int32_t* positions) {
+    return SelectMembership(total_num_rows,
+                            valid_bitset,
+                            positions,
+                            MatchedOrdinals(n, values),
+                            false,
+                            PostingSize(),
+                            SetRows());
 }
 
 const TargetBitmap
@@ -1841,9 +1904,9 @@ StringIndexSortMmapImpl::IsNotNull(const TargetBitmap& valid_bitset) {
 const TargetBitmap
 StringIndexSortMmapImpl::Range(const std::string& value,
                                OpType op,
-                               size_t total_num_rows) {
-    TargetBitmap bitset(total_num_rows, false);
-
+                               size_t total_num_rows,
+                               const TargetBitmap& valid_bitset,
+                               const int32_t* positions) {
     size_t start_idx = 0;
     size_t end_idx = unique_count_;
 
@@ -1866,14 +1929,13 @@ StringIndexSortMmapImpl::Range(const std::string& value,
                 fmt::format("Invalid OperatorType: {}", static_cast<int>(op)));
     }
 
-    // Set bits for all posting lists in range
-    for (size_t i = start_idx; i < end_idx; ++i) {
-        MmapEntry entry = GetEntry(i);
-        entry.for_each_row_id(
-            [&bitset](uint32_t row_id) { bitset.set(row_id); });
-    }
-
-    return bitset;
+    return SelectOrdinals(total_num_rows,
+                          valid_bitset,
+                          positions,
+                          start_idx,
+                          end_idx,
+                          PostingSize(),
+                          SetRows());
 }
 
 const TargetBitmap
@@ -1881,22 +1943,21 @@ StringIndexSortMmapImpl::Range(const std::string& lower_bound_value,
                                bool lb_inclusive,
                                const std::string& upper_bound_value,
                                bool ub_inclusive,
-                               size_t total_num_rows) {
-    TargetBitmap bitset(total_num_rows, false);
-
+                               size_t total_num_rows,
+                               const TargetBitmap& valid_bitset,
+                               const int32_t* positions) {
     size_t start_idx = lb_inclusive ? LowerBound(lower_bound_value)
                                     : UpperBound(lower_bound_value);
     size_t end_idx = ub_inclusive ? UpperBound(upper_bound_value)
                                   : LowerBound(upper_bound_value);
 
-    // Set bits for all posting lists in range
-    for (size_t i = start_idx; i < end_idx; ++i) {
-        MmapEntry entry = GetEntry(i);
-        entry.for_each_row_id(
-            [&bitset](uint32_t row_id) { bitset.set(row_id); });
-    }
-
-    return bitset;
+    return SelectOrdinals(total_num_rows,
+                          valid_bitset,
+                          positions,
+                          start_idx,
+                          end_idx,
+                          PostingSize(),
+                          SetRows());
 }
 
 const TargetBitmap

@@ -105,9 +105,8 @@ func (ca *CgoAnalyze) Delete() error {
 func (ca *CgoAnalyze) GetResult(size int) (string, int64, []string, []int64, error) {
 	cOffsetMappingFilesPath := make([]unsafe.Pointer, size)
 	cOffsetMappingFilesSize := make([]C.int64_t, size)
-	cCentroidsFilePath := C.CString("")
+	var cCentroidsFilePath *C.char
 	cCentroidsFileSize := C.int64_t(0)
-	defer C.free(unsafe.Pointer(cCentroidsFilePath))
 
 	status := C.GetAnalyzeResultMeta(ca.analyzePtr,
 		&cCentroidsFilePath,
@@ -115,7 +114,7 @@ func (ca *CgoAnalyze) GetResult(size int) (string, int64, []string, []int64, err
 		unsafe.Pointer(&cOffsetMappingFilesPath[0]),
 		&cOffsetMappingFilesSize[0],
 	)
-	if err := HandleCStatus(&status, "failed to delete analyze"); err != nil {
+	if err := HandleCStatus(&status, "failed to get analyze result"); err != nil {
 		return "", 0, nil, nil, err
 	}
 	offsetMappingFilesPath := make([]string, size)

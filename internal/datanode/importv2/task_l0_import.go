@@ -18,7 +18,6 @@ package importv2
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"time"
 
@@ -27,6 +26,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -38,7 +38,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -86,7 +85,7 @@ func NewL0ImportTask(req *datapb.ImportRequest,
 		syncMgr:      syncMgr,
 		cm:           cm,
 	}
-	task.metaCaches = NewMetaCache(req)
+	task.metaCaches = NewMetaCache(req, storage.StorageV2, false)
 	return task
 }
 
@@ -114,9 +113,12 @@ func (t *L0ImportTask) GetResource() taskcommon.Resource {
 	return t.resource
 }
 
-// L0 import task buffer size is fixed
+func (t *L0ImportTask) budget() taskcost.Budget {
+	return taskcost.NewBudget(taskcost.ImportReadBasis(t.req.GetReadBasisBytes(), t.resource.Memory))
+}
+
 func (t *L0ImportTask) GetBufferSize() int64 {
-	return paramtable.Get().DataNodeCfg.ImportBaseBufferSize.GetAsInt64()
+	return t.budget().ReadBatchBytes(len(t.req.GetFiles()))
 }
 
 func (t *L0ImportTask) Cancel() {
@@ -163,21 +165,13 @@ func (t *L0ImportTask) Execute() []*conc.Future[any] {
 	t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_InProgress))
 
 	req := t.req
+	outputs := t.newOutputs()
 
-	fn := func(file *internalpb.ImportFile) (err error) {
-		defer func() {
-			if err != nil {
-				reason := err.Error()
-				if len(t.req.GetFiles()) == 1 {
-					reason = fmt.Sprintf("error: %v, file: %s", err, t.req.GetFiles()[0].String())
-				}
-				mlog.Warn(t.ctx, "l0 import task execute failed", WrapLogFields(t, mlog.Any("file", t.req.GetFiles()), mlog.String("err", reason))...)
-				t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(reason))
-			}
-		}()
-
-		var pkField *schemapb.FieldSchema
-		pkField, err = typeutil.GetPrimaryFieldSchema(t.GetSchema())
+	fn := func(file *internalpb.ImportFile) error {
+		if err := outputs.ctx.Err(); err != nil {
+			return err
+		}
+		pkField, err := typeutil.GetPrimaryFieldSchema(t.GetSchema())
 		if err != nil {
 			return err
 		}
@@ -188,14 +182,13 @@ func (t *L0ImportTask) Execute() []*conc.Future[any] {
 			return err
 		}
 
-		var reader binlog.L0Reader
-		reader, err = binlog.NewL0Reader(t.ctx, t.cm, t.req.GetStorageConfig(), pkField, file, bufferSize, tsStart, tsEnd,
+		reader, err := binlog.NewL0Reader(outputs.ctx, t.cm, t.req.GetStorageConfig(), pkField, file, bufferSize, tsStart, tsEnd,
 			storage.WithPluginContext(t.importCipher.Source))
 		if err != nil {
 			return err
 		}
 		start := time.Now()
-		err = t.importL0(reader)
+		err = t.importL0(reader, outputs)
 		if err != nil {
 			return err
 		}
@@ -209,78 +202,70 @@ func (t *L0ImportTask) Execute() []*conc.Future[any] {
 	for _, file := range req.GetFiles() {
 		file := file
 		f := GetExecPool().Submit(func() (any, error) {
-			err := fn(file)
-			return err, err
+			if err := fn(file); err != nil {
+				mlog.Warn(t.ctx, "l0 import task execute failed", WrapLogFields(t, mlog.Any("file", file), mlog.Err(err))...)
+				return nil, outputs.failFile(file, err)
+			}
+			return nil, nil
 		})
 		futures = append(futures, f)
 	}
-	return futures
+	return outputs.finish(futures, t.manager, t.GetTaskID(), t.metaCaches)
 }
 
-func (t *L0ImportTask) importL0(reader binlog.L0Reader) error {
-	syncFutures := make([]*conc.Future[struct{}], 0)
-	syncTasks := make([]syncmgr.Task, 0)
+func (t *L0ImportTask) newOutputs() *importOutputs {
+	return newImportOutputs(t.ctx, t.req, t.budget(), t.syncMgr, t.cm, t.importCipher, t.deleteTask)
+}
+
+func (t *L0ImportTask) importL0(reader binlog.L0Reader, outputs *importOutputs) error {
 	for {
+		if err := outputs.ctx.Err(); err != nil {
+			return err
+		}
 		data, err := reader.Read()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
 			return err
 		}
 		delData, err := HashDeleteData(t, data)
 		if err != nil {
 			return err
 		}
-		fs, sts, err := t.syncDelete(delData)
-		if err != nil {
+		if err := t.syncDelete(delData, outputs); err != nil {
 			return err
 		}
-		syncFutures = append(syncFutures, fs...)
-		syncTasks = append(syncTasks, sts...)
 	}
-	err := conc.AwaitAll(syncFutures...)
-	if err != nil {
-		return err
-	}
-	for _, syncTask := range syncTasks {
-		segmentInfo, err := NewImportSegmentInfo(syncTask, t.metaCaches)
-		if err != nil {
-			return err
+}
+
+func (t *L0ImportTask) syncDelete(delData []*storage.DeleteData, outputs *importOutputs) error {
+	for channelIdx, bucket := range delData {
+		channel := t.GetVchannels()[channelIdx]
+		for start := 0; start < len(bucket.Pks); {
+			if err := outputs.ctx.Err(); err != nil {
+				return err
+			}
+			rows, size := storage.DeleteBatchSize(bucket.Pks[start:], nil, outputs.spill.Share)
+			end := start + rows
+			partitionID := t.GetPartitionIDs()[0]
+			segmentID, err := PickSegment(t.req.GetRequestSegments(), channel, partitionID)
+			if err != nil {
+				return err
+			}
+			if err := outputs.append(segmentID, size, func() (storage.Record, error) {
+				record, _, _, err := storage.BuildDeleteRecord(bucket.Pks[start:end], bucket.Tss[start:end])
+				return record, err
+			}); err != nil {
+				return err
+			}
+			start = end
 		}
-		t.manager.Update(t.GetTaskID(), UpdateSegmentInfo(segmentInfo))
-		mlog.Info(t.ctx, "sync l0 data done", WrapLogFields(t, mlog.Any("segmentInfo", segmentInfo))...)
 	}
 	return nil
 }
 
-func (t *L0ImportTask) syncDelete(delData []*storage.DeleteData) ([]*conc.Future[struct{}], []syncmgr.Task, error) {
-	mlog.Info(t.ctx, "start to sync l0 delete data", WrapLogFields(t)...)
-	futures := make([]*conc.Future[struct{}], 0)
-	syncTasks := make([]syncmgr.Task, 0)
-	for channelIdx, data := range delData {
-		channel := t.GetVchannels()[channelIdx]
-		if data.RowCount == 0 {
-			continue
-		}
-		partitionID := t.GetPartitionIDs()[0]
-		segmentID, err := PickSegment(t.req.GetRequestSegments(), channel, partitionID)
-		if err != nil {
-			return nil, nil, err
-		}
-		syncTask, err := NewSyncTask(t.ctx, t.allocator, t.metaCaches, t.req.GetTs(),
-			segmentID, partitionID, t.GetCollectionID(), channel, nil, data,
-			nil, storage.StorageV2, false, t.req.GetStorageConfig(), t.importCipher.Target)
-		if err != nil {
-			return nil, nil, err
-		}
-		future, err := t.syncMgr.SyncDataWithChunkManager(t.ctx, syncTask, t.cm)
-		if err != nil {
-			mlog.Error(t.ctx, "failed to sync l0 delete data", WrapLogFields(t, mlog.Err(err))...)
-			return nil, nil, err
-		}
-		futures = append(futures, future)
-		syncTasks = append(syncTasks, syncTask)
-	}
-	return futures, syncTasks, nil
+func (t *L0ImportTask) deleteTask(segment *datapb.ImportRequestSegment, batch storage.OutputBatch) (*syncmgr.SyncTask, error) {
+	pack := new(syncmgr.SyncPack).WithLevel(datapb.SegmentLevel_L0).WithDeleteBatch(batch)
+	return NewSyncTask(t.allocator, t.metaCaches, segment, t.GetCollectionID(), pack, t.req.GetStorageConfig(), t.importCipher.Target)
 }

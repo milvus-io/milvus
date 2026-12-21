@@ -196,50 +196,57 @@ TEST_F(StorageTest, ReadMediumTypeRejectsForeignMagicNumber) {
 }
 
 TEST_F(StorageTest, S3ErrorClassification) {
-    constexpr auto kNoCode = Aws::Http::HttpResponseCode::REQUEST_NOT_MADE;
+    using Error = Aws::S3::S3Errors;
+    using Code = Aws::Http::HttpResponseCode;
+    using S3Error = Aws::Client::AWSError<Error>;
+    const auto check = [](const Aws::S3::S3Error& error,
+                          const ErrorCode expected) {
+        const auto result = S3ErrorToSegcoreError(
+            "GetObjectBuffer", error, "bucket=test, object=key");
+        EXPECT_EQ(result.get_error_code(), expected) << result.what();
+    };
 
-    // The transient-vs-permanent decision is delegated to the AWS SDK's
-    // ShouldRetry() flag (passed here as the bool): whatever the SDK marks
-    // retryable becomes the retriable S3Error, the rest UnexpectedError.
-    for (auto error : {Aws::S3::S3Errors::THROTTLING,
-                       Aws::S3::S3Errors::REQUEST_EXPIRED,
-                       Aws::S3::S3Errors::REQUEST_TIME_TOO_SKEWED}) {
-        EXPECT_EQ(S3ErrorToErrorCode(error, kNoCode, /*should_retry=*/true),
-                  ErrorCode::S3Error);
+    for (const auto type : {Error::THROTTLING,
+                            Error::REQUEST_EXPIRED,
+                            Error::REQUEST_TIME_TOO_SKEWED}) {
+        check(S3Error(type, true), ErrorCode::StorageTransientError);
     }
-    for (auto error : {Aws::S3::S3Errors::ACCESS_DENIED,
-                       Aws::S3::S3Errors::SIGNATURE_DOES_NOT_MATCH,
-                       Aws::S3::S3Errors::INVALID_REQUEST}) {
-        EXPECT_EQ(S3ErrorToErrorCode(error, kNoCode, /*should_retry=*/false),
-                  ErrorCode::UnexpectedError);
+    for (const auto type : {Error::ACCESS_DENIED,
+                            Error::SIGNATURE_DOES_NOT_MATCH,
+                            Error::INVALID_REQUEST}) {
+        check(S3Error(type, false), ErrorCode::StorageError);
+    }
+    // Storage gives missing objects and buckets precedence over the SDK flag.
+    for (const auto type : {Error::NO_SUCH_BUCKET,
+                            Error::NO_SUCH_KEY,
+                            Error::RESOURCE_NOT_FOUND}) {
+        check(S3Error(type, true), ErrorCode::ObjectNotExist);
     }
 
-    // Specific permanent codes are decided by error identity and ignore the
-    // retry flag (a NoSuchBucket must not be retried even if flagged retryable).
-    EXPECT_EQ(
-        S3ErrorToErrorCode(
-            Aws::S3::S3Errors::NO_SUCH_BUCKET, kNoCode, /*should_retry=*/true),
-        ErrorCode::BucketInvalid);
-    EXPECT_EQ(
-        S3ErrorToErrorCode(
-            Aws::S3::S3Errors::NO_SUCH_KEY, kNoCode, /*should_retry=*/true),
-        ErrorCode::ObjectNotExist);
-    EXPECT_EQ(S3ErrorToErrorCode(Aws::S3::S3Errors::RESOURCE_NOT_FOUND,
-                                 kNoCode,
-                                 /*should_retry=*/true),
-              ErrorCode::ObjectNotExist);
+    // S3-compatible backends can return UNKNOWN with a false SDK retry flag.
+    S3Error unknown(Error::UNKNOWN, false);
+    for (const auto code : {Code::REQUEST_TIMEOUT,
+                            Code::TOO_MANY_REQUESTS,
+                            Code::INTERNAL_SERVER_ERROR,
+                            Code::BAD_GATEWAY,
+                            Code::SERVICE_UNAVAILABLE,
+                            Code::GATEWAY_TIMEOUT}) {
+        unknown.SetResponseCode(code);
+        check(unknown, ErrorCode::StorageTransientError);
+    }
+    for (const auto code :
+         {Code::FORBIDDEN, Code::CONFLICT, Code::PRECONDITION_FAILED}) {
+        unknown.SetResponseCode(code);
+        check(unknown, ErrorCode::StorageError);
+    }
 
-    // UNKNOWN (unmappable, e.g. S3-compatible services) falls back to the HTTP
-    // status rather than the SDK retry flag.
-    EXPECT_EQ(
-        S3ErrorToErrorCode(Aws::S3::S3Errors::UNKNOWN,
-                           Aws::Http::HttpResponseCode::SERVICE_UNAVAILABLE,
-                           /*should_retry=*/false),
-        ErrorCode::S3Error);
-    EXPECT_EQ(S3ErrorToErrorCode(Aws::S3::S3Errors::UNKNOWN,
-                                 Aws::Http::HttpResponseCode::FORBIDDEN,
-                                 /*should_retry=*/false),
-              ErrorCode::UnexpectedError);
+    // Some MinIO failures are transient by name alone.
+    unknown.SetResponseCode(Code::BAD_REQUEST);
+    for (const auto* name :
+         {"SlowDownWrite", "SlowDown", "XMinioServerNotInitialized"}) {
+        unknown.SetExceptionName(name);
+        check(unknown, ErrorCode::StorageTransientError);
+    }
 }
 
 TEST_F(StorageTest, GcpNativeErrorClassification) {
@@ -1565,37 +1572,17 @@ TEST_F(StorageTest, InitLoonReaderThreadPool) {
     EXPECT_EQ(milvus_storage::ThreadPoolHolder::GetParallelism(), 1);
 }
 
-TEST_F(StorageTest, InitIndexBuildReadWindow) {
-    auto status = InitIndexBuildReadWindow(-1);
-    EXPECT_EQ(status.error_code, ConfigInvalid);
-    FreeErrorStatus(status);
-    status = InitIndexBuildReadWindow(5LL * 1024 * 1024 * 1024);
-    EXPECT_EQ(status.error_code, ConfigInvalid);
-    FreeErrorStatus(status);
-
-    status = InitIndexBuildReadWindow(512LL * 1024 * 1024);
-    ASSERT_EQ(status.error_code, Success) << status.error_msg;
-    EXPECT_EQ(
-        LoonFFIPropertiesSingleton::GetInstance().GetIndexBuildReadWindow(),
-        512LL * 1024 * 1024);
-
-    // The configured window stamps into per-task properties.
+TEST_F(StorageTest, TaskReadBatchBytes) {
     milvus_storage::api::Properties props;
-    LoonFFIPropertiesSingleton::GetInstance().ApplyIndexBuildReadWindow(props);
+    SetReadBatchBytes(props, 512LL << 20);
     auto window = milvus_storage::api::GetValue<int64_t>(
         props, PROPERTY_READER_RECORD_BATCH_MAX_SIZE);
     ASSERT_TRUE(window.ok()) << window.status().ToString();
-    EXPECT_EQ(window.ValueOrDie(), 512LL * 1024 * 1024);
+    EXPECT_EQ(window.ValueOrDie(), 512LL << 20);
 
-    // Reset to 0: no stamping, the registry default (32MB) applies.
-    status = InitIndexBuildReadWindow(0);
-    ASSERT_EQ(status.error_code, Success) << status.error_msg;
     milvus_storage::api::Properties fresh;
-    LoonFFIPropertiesSingleton::GetInstance().ApplyIndexBuildReadWindow(fresh);
-    window = milvus_storage::api::GetValue<int64_t>(
-        fresh, PROPERTY_READER_RECORD_BATCH_MAX_SIZE);
-    ASSERT_TRUE(window.ok()) << window.status().ToString();
-    EXPECT_EQ(window.ValueOrDie(), 32LL * 1024 * 1024);
+    SetReadBatchBytes(fresh, 0);
+    EXPECT_FALSE(fresh.contains(PROPERTY_READER_RECORD_BATCH_MAX_SIZE));
 }
 
 // The two prebuffer limits are validated against each other downstream (the

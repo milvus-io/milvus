@@ -214,6 +214,16 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		}
 	}
 
+	field := typeutil.GetField(schema, req.GetFieldID())
+	if field != nil && field.GetDataType() == schemapb.DataType_Array && typeutil.IsNativeListArrayField(field) {
+		resolved := s.indexEngineVersionManager.ResolveScalarIndexVersion()
+		if err := index.CheckArrayIndexSupport(field, resolved); err != nil {
+			mlog.Warn(ctx, "unsupported ARRAY index",
+				mlog.String("fieldName", field.GetName()), mlog.Err(err))
+			return merr.Status(err), nil
+		}
+	}
+
 	if req.GetIndexName() == "" {
 		indexes := s.indexMeta.GetFieldIndexes(req.GetCollectionID(), req.GetFieldID(), req.GetIndexName())
 		fieldName, err := s.defaultIndexNameByID(schema, req.GetFieldID())

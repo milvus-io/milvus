@@ -158,10 +158,10 @@ func (it *indexBuildTask) GetTaskResource() taskcommon.Resource {
 				bound := taskresource.EstimateFieldSize(segment, nil, fieldID)
 				return taskresource.FMIndex(estimateFMIndexBuildPeakBytes(bound, segment.GetNumOfRows(), indexParams)), false
 			}
-			return taskresource.Index(taskresource.EstimateSegmentSize(segment, nil), false), false
+			return taskresource.UnresolvedIndex(taskresource.EstimateSegmentSize(segment, nil)), false
 		}
 		if indexType == "" || indexType == meta.InvalidIndexType {
-			return taskresource.Index(taskresource.EstimateSegmentSize(segment, coll.Schema), false), false
+			return taskresource.UnresolvedIndex(taskresource.EstimateSegmentSize(segment, coll.Schema)), false
 		}
 		isVectorIndex := vecindexmgr.GetVecIndexMgrInstance().IsVecIndex(indexType)
 		fieldID := it.indexMeta.GetFieldIDByIndexID(it.CollectionID, it.IndexID)
@@ -769,11 +769,16 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 
 	currentVecIndexVersion := it.indexEngineVersionManager.ResolveVecIndexVersion()
 	currentScalarIndexVersion := it.indexEngineVersionManager.ResolveScalarIndexVersion()
+	// A new segment or retry may run after the version changed since CreateIndex.
+	if err := CheckArrayIndexSupport(field, currentScalarIndexVersion); err != nil {
+		return nil, err
+	}
 
 	// Create the job request. The path layout (v0/v1) is propagated via
 	// IndexStorePathVersion; C++ indexbuilder assembles the remote prefix locally.
 	// external_source is passed raw (AWS-form or Milvus-form). C++ indexbuilder
 	// InjectExternalSpecProperties handles Tier-1/2 endpoint derivation + AWS-form swap.
+	fieldSize, readBasis := taskresource.IndexFieldSizes(segment, schema, field)
 	req := &workerpb.CreateJobRequest{
 		ClusterID:                 Params.CommonCfg.ClusterPrefix.GetValue(),
 		IndexFilePrefix:           path.Join(it.chunkManager.RootPath(), common.SegmentIndexV0Path),
@@ -784,6 +789,7 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 		IndexParams:               params,
 		TypeParams:                typeParams,
 		NumRows:                   segIndex.NumRows,
+		FieldSize:                 fieldSize,
 		CurrentIndexVersion:       currentVecIndexVersion,
 		CurrentScalarIndexVersion: currentScalarIndexVersion,
 		CollectionID:              segment.GetCollectionID(),
@@ -801,6 +807,7 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 		TaskSlot:                  it.taskSlot,
 		LackBinlogRows:            segIndex.NumRows - totalRows,
 		InsertLogs:                segment.GetBinlogs(),
+		ReadBasisBytes:            readBasis,
 		Manifest:                  segment.GetManifestPath(),
 		ExternalSource:            schema.GetExternalSource(),
 		ExternalSpec:              schema.GetExternalSpec(),

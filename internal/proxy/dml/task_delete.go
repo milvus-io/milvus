@@ -374,7 +374,10 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 	}
 
 	colTimezone := dql.GetColTimezone(colInfo)
-	visitorArgs := &planparserv2.ParserVisitorArgs{Timezone: colTimezone}
+	visitorArgs := &planparserv2.ParserVisitorArgs{
+		Timezone:                      colTimezone,
+		DisallowApproximateMembership: true,
+	}
 
 	parseDeletePlan := func(expr string) (*planpb.PlanNode, error) {
 		start := time.Now()
@@ -402,8 +405,7 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 	// 20260707-bloom-filter-expression). Exact Roaring/MRB1 kinds are
 	// allowed; anything whose kind cannot be proven exact is rejected.
 	if planparserv2.PlanContainsMembershipFilterUnsafeForDelete(dr.plan) {
-		return merr.WrapErrAsInputError(merr.WrapErrParameterInvalidMsg(
-			"membership_match with an approximate bloom filter blob cannot be used in delete expressions"))
+		return merr.WrapErrAsInputError(planparserv2.ErrApproximateMembershipUnsafeForDelete())
 	}
 
 	dr.plan.Namespace = dql.NamespaceForPlan(dr.schema.CollectionSchema, dr.req.Namespace)

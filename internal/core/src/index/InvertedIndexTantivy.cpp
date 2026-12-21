@@ -38,6 +38,7 @@
 #include "common/Tracer.h"
 #include "folly/SharedMutex.h"
 #include "glog/logging.h"
+#include "index/ArrayIndexElements.h"
 #include "index/InvertedIndexTantivy.h"
 #include "index/InvertedIndexUtil.h"
 #include "index/Utils.h"
@@ -103,7 +104,8 @@ InvertedIndexTantivy<T>::InvertedIndexTantivy(
       tantivy_index_version_(tantivy_index_version),
       inverted_index_single_segment_(inverted_index_single_segment),
       user_specified_doc_id_(user_specified_doc_id),
-      is_nested_index_(is_nested_index) {
+      is_nested_index_(is_nested_index),
+      element_nullable_(ctx.fieldDataMeta.field_schema.element_nullable()) {
     this->file_manager_ = std::make_shared<MemFileManager>(ctx);
     disk_file_manager_ = std::make_shared<DiskFileManager>(ctx);
     // push init wrapper to load process
@@ -241,6 +243,9 @@ InvertedIndexTantivy<T>::Load(milvus::tracer::TraceContext ctx,
     path_ = prefix;
     auto load_in_mmap =
         GetValueFromConfig<bool>(config, ENABLE_MMAP).value_or(true);
+    element_nullable_ =
+        schema_.element_nullable() ||
+        GetValueFromConfig<bool>(config, ELEMENT_NULLABLE).value_or(false);
     if (is_nested_index_ && config.contains(SCALAR_INDEX_ENGINE_VERSION)) {
         const auto scalar_version =
             GetValueFromConfig<int32_t>(config, SCALAR_INDEX_ENGINE_VERSION)
@@ -378,10 +383,10 @@ InvertedIndexTantivy<T>::IsNull() {
         return bitset;
     }
 
-    // Growing nested results are in the element domain, while null_offset_
-    // contains row offsets. Null rows emit no elements, so every indexed
-    // element is valid and none is null.
-    if (is_nested_index_) {
+    // Growing nested non-element-nullable results are in the element domain,
+    // while null_offset_ contains row offsets. Null rows emit no elements, so
+    // every indexed element is valid and none is null.
+    if (is_nested_index_ && !element_nullable_) {
         return TargetBitmap(count);
     }
 
@@ -408,18 +413,34 @@ InvertedIndexTantivy<T>::MaterializeValidBitmap() {
         return;
     }
     int64_t count = Count();
-    if (is_nested_index_ || null_offset_.empty()) {
+    const bool ignore_null_offsets = is_nested_index_ && !element_nullable_;
+    if (ignore_null_offsets || null_offset_.empty()) {
         // A non-null empty bitmap marks finalization without retaining a
         // rows/8 allocation for non-nullable fields or fields with no nulls.
-        // Nested results use the element domain: null rows emit no elements,
-        // so their materialized element validity is also all-valid even when
-        // null_offset_ still contains row offsets for persistence.
+        // Non-element-nullable nested results use the element domain while
+        // null_offset_ contains row offsets, so their materialized element
+        // validity is all-valid.
         // Share one empty sentinel per scalar type instead of allocating one
         // control block for every all-valid index.
         static const auto all_valid_bitmap =
             std::make_shared<const TargetBitmap>();
         valid_bitmap_ = all_valid_bitmap;
         return;
+    }
+    if (is_nested_index_ && element_nullable_) {
+        size_t previous = 0;
+        bool first = true;
+        for (const auto offset : null_offset_) {
+            if ((!first && offset <= previous) ||
+                offset >= static_cast<size_t>(count)) {
+                ThrowInfo(DataFormatBroken,
+                          "invalid inverted null offset {} for count {}",
+                          offset,
+                          count);
+            }
+            previous = offset;
+            first = false;
+        }
     }
     auto bitmap = std::make_shared<TargetBitmap>(count, true);
     auto end =
@@ -459,9 +480,10 @@ InvertedIndexTantivy<T>::ApplyValidityMask(TargetBitmap& bitset) {
         return;
     }
 
-    // Growing nested results are in the element domain, while null_offset_
-    // contains row offsets. Segment-level validity handles null rows.
-    if (is_nested_index_) {
+    // Growing nested non-element-nullable results are in the element domain,
+    // while null_offset_ contains row offsets. Segment-level validity handles
+    // null rows.
+    if (is_nested_index_ && !element_nullable_) {
         return;
     }
 
@@ -497,10 +519,10 @@ InvertedIndexTantivy<T>::IsNotNull() {
         return valid_bitmap_->clone();
     }
 
-    // Growing nested results are in the element domain, while null_offset_
-    // contains row offsets. Null rows emit no elements, so every indexed
-    // element is valid.
-    if (is_nested_index_) {
+    // Growing nested non-element-nullable results are in the element domain,
+    // while null_offset_ contains row offsets. Null rows emit no elements, so
+    // every indexed element is valid.
+    if (is_nested_index_ && !element_nullable_) {
         return TargetBitmap(count, true);
     }
 
@@ -804,7 +826,34 @@ InvertedIndexTantivy<T>::BuildWithFieldData(
         }
 
         case proto::schema::DataType::Array: {
-            if (is_nested_index_) {
+            if (is_nested_index_ && element_nullable_) {
+                if constexpr (std::is_same_v<T, uint64_t>) {
+                    ThrowInfo(Unsupported,
+                              "unsupported unsigned ARRAY element");
+                } else {
+                    if (CountNestedElements(field_datas) == 0) {
+                        ThrowInfo(DataIsEmpty,
+                                  "nested inverted index has no elements");
+                    }
+                    VisitArrayElements<T>(
+                        field_datas, [&](int64_t id, const T* value) {
+                            if (!value) {
+                                null_offset_.push_back(id);
+                            }
+                            // Empty documents keep Tantivy doc ids aligned with null slots.
+                            if (inverted_index_single_segment_) {
+                                wrapper_
+                                    ->add_array_data_by_single_segment_writer(
+                                        value, value ? 1 : 0);
+                            } else if (value) {
+                                wrapper_->add_data(value, 1, id);
+                            } else {
+                                wrapper_->add_array_data(value, 0, id);
+                            }
+                            return true;
+                        });
+                }
+            } else if (is_nested_index_) {
                 build_index_for_array_nested(field_datas);
             } else {
                 build_index_for_array(field_datas);
@@ -905,9 +954,10 @@ InvertedIndexTantivy<T>::build_index_for_array_nested(
     for (const auto& data : field_datas) {
         auto n = data->get_num_rows();
         for (int64_t i = 0; i < n; i++, row_offset++) {
-            if (schema_.nullable() && !data->is_valid(i)) {
-                // Record null row offset, no elements to add
-                null_offset_.push_back(row_offset);
+            if (!data->is_valid(i)) {
+                if (schema_.nullable()) {
+                    null_offset_.push_back(row_offset);
+                }
                 continue;
             }
             // RawValue maps logical->physical so compact nullable array
@@ -935,9 +985,10 @@ InvertedIndexTantivy<std::string>::build_index_for_array_nested(
     for (const auto& data : field_datas) {
         auto n = data->get_num_rows();
         for (int64_t i = 0; i < n; i++, row_offset++) {
-            if (schema_.nullable() && !data->is_valid(i)) {
-                // Record null row offset, no elements to add
-                null_offset_.push_back(row_offset);
+            if (!data->is_valid(i)) {
+                if (schema_.nullable()) {
+                    null_offset_.push_back(row_offset);
+                }
                 continue;
             }
             // RawValue maps logical->physical so compact nullable array
@@ -1035,6 +1086,9 @@ InvertedIndexTantivy<T>::LoadEntries(storage::IndexEntryReader& reader,
         GetValueFromConfig<milvus::proto::common::LoadPriority>(
             config, milvus::LOAD_PRIORITY)
             .value_or(milvus::proto::common::LoadPriority::HIGH);
+    element_nullable_ =
+        schema_.element_nullable() ||
+        GetValueFromConfig<bool>(config, ELEMENT_NULLABLE).value_or(false);
     reader.ReadEntriesStreamToFiles(
         pairs, storage::io::GetPriorityFromLoadPriority(load_priority));
 

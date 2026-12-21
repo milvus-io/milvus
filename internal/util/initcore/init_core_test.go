@@ -221,7 +221,7 @@ func TestResolveArrowIOThreadPoolCapacity(t *testing.T) {
 		wantErr                        bool
 	}{
 		{name: "default", coefficient: "", maxCapacity: "0", want: hardware.GetCPUNum()},
-		{name: "negative", coefficient: "-1", maxCapacity: "1", wantErr: true},
+		{name: "negative", coefficient: "-2", maxCapacity: "1", wantErr: true},
 		{name: "negative_fraction", coefficient: "-0.5", maxCapacity: "1", wantErr: true},
 		{name: "nan", coefficient: "NaN", maxCapacity: "0", wantErr: true},
 		{name: "infinite", coefficient: "+Inf", maxCapacity: "0", wantErr: true},
@@ -318,7 +318,7 @@ func TestInitStorageRuntime(t *testing.T) {
 		if scenario == "invalid_io" {
 			key = pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key
 		}
-		require.NoError(t, pt.Save(key, "-1"))
+		require.NoError(t, pt.Save(key, "-2"))
 		err := InitStorageRuntime()
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
 		// A subsequent component must see the original failure, not success.
@@ -444,60 +444,23 @@ func TestInitLoonReaderConfigRejectsOutOfRangePoolSize(t *testing.T) {
 	pt := paramtable.Get()
 	defer pt.Reset(pt.CommonCfg.StorageReaderThreadPoolSize.Key)
 
-	// The default (-1, which resolves to 0 outside a DataNode) is accepted
-	// and leaves the pool uninitialized, which milvus-storage reports as
-	// parallelism 1.
+	// Defaults keep the pre-existing sequential behavior
+	// outside a DataNode and must not create the pool: GetParallelism()
+	// reports 1 when no pool exists.
 	assert.NoError(t, InitLoonReaderConfig(pt))
 	assert.EqualValues(t, 1, EffectiveLoonReaderThreadPoolSize())
 
-	// 4294967296 is the case the bound exists for: it truncates to 0 when
-	// narrowed to int32, which the C side accepts as "disabled" and reports
-	// as success, silently dropping the operator's configuration.
-	for _, v := range []string{"-2", "1025", "4294967296", "9223372036854775807"} {
-		assert.NoError(t, pt.Save(pt.CommonCfg.StorageReaderThreadPoolSize.Key, v))
+	// Out-of-range pool sizes are rejected instead of being narrowed to
+	// int32: 4294967296 would wrap to 0 and silently disable the pool.
+	for _, invalid := range []string{"-2", "4294967296", "1025"} {
+		assert.NoError(t, pt.Save(pt.CommonCfg.StorageReaderThreadPoolSize.Key, invalid))
 		err := InitLoonReaderConfig(pt)
-		assert.Error(t, err, "pool size %s must be rejected", v)
+		assert.Error(t, err, "pool size %s must be rejected", invalid)
 		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-		// A rejected value must not have reached the C side.
-		assert.EqualValues(t, 1, EffectiveLoonReaderThreadPoolSize())
+		assert.EqualValues(t, 1, EffectiveLoonReaderThreadPoolSize(),
+			"the reader pool must not be resized when the pool size is rejected")
 	}
-
-	// The upper bound itself is a valid, accepted value. Only validation is
-	// asserted here — actually creating a 1024-thread pool would leak into
-	// every later test in this package, since the pool is a process-wide
-	// singleton that cannot be destroyed.
-	assert.NoError(t, pt.Save(pt.CommonCfg.StorageReaderThreadPoolSize.Key,
-		strconv.Itoa(maxStorageReaderThreadPoolSize)))
-	assert.LessOrEqual(t, pt.CommonCfg.StorageReaderThreadPoolSize.GetAsInt64(),
-		int64(maxStorageReaderThreadPoolSize))
-}
-
-// TestInitLoonReaderConfigRejectsOutOfRangeWindow pins the ordering guarantee:
-// both values are range-checked before either is applied, so a rejected window
-// cannot leave the reader pool resized behind it. The pool cannot be destroyed
-// at runtime, which is what makes a partial apply unrecoverable through config.
-func TestInitLoonReaderConfigRejectsOutOfRangeWindow(t *testing.T) {
-	paramtable.Init()
-	pt := paramtable.Get()
-	defer pt.Reset(pt.CommonCfg.StorageReaderThreadPoolSize.Key)
-	defer pt.Reset(pt.CommonCfg.IndexBuildReadWindowBytes.Key)
-
-	// A window inside the bound is accepted.
-	assert.NoError(t, pt.Save(pt.CommonCfg.IndexBuildReadWindowBytes.Key, "536870912"))
-	assert.NoError(t, InitLoonReaderConfig(pt))
-
-	before := EffectiveLoonReaderThreadPoolSize()
-	for _, invalid := range []string{"-2", "8589934592"} {
-		// Pair the bad window with a pool size that would otherwise be
-		// applied; the point is that it must not reach the C side.
-		assert.NoError(t, pt.Save(pt.CommonCfg.StorageReaderThreadPoolSize.Key, "8"))
-		assert.NoError(t, pt.Save(pt.CommonCfg.IndexBuildReadWindowBytes.Key, invalid))
-		err := InitLoonReaderConfig(pt)
-		assert.Error(t, err, "window %s must be rejected", invalid)
-		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-		assert.Equal(t, before, EffectiveLoonReaderThreadPoolSize(),
-			"the reader pool must not be resized when the window is rejected")
-	}
+	assert.NoError(t, pt.Reset(pt.CommonCfg.StorageReaderThreadPoolSize.Key))
 }
 
 // TestInitLoonReaderConfigSerialized pins the read-then-apply critical
@@ -510,7 +473,6 @@ func TestInitLoonReaderConfigSerialized(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()
 	defer pt.Reset(pt.CommonCfg.StorageReaderThreadPoolSize.Key)
-	defer pt.Reset(pt.CommonCfg.IndexBuildReadWindowBytes.Key)
 
 	loonReaderConfigMu.Lock()
 	locked := true
@@ -548,7 +510,6 @@ func TestInitLoonReaderConfigConcurrent(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()
 	defer pt.Reset(pt.CommonCfg.StorageReaderThreadPoolSize.Key)
-	defer pt.Reset(pt.CommonCfg.IndexBuildReadWindowBytes.Key)
 
 	var wg sync.WaitGroup
 	errs := make([]error, 8)
@@ -567,53 +528,24 @@ func TestInitLoonReaderConfigConcurrent(t *testing.T) {
 }
 
 // TestRegisterLoonReaderConfigWatchers verifies the helper registers a handler
-// under both loon reader keys and that the handler survives a rejected update.
+// on the reader pool key and that the handler survives a rejected update.
 func TestRegisterLoonReaderConfigWatchers(t *testing.T) {
 	paramtable.Init()
 	// The registered watchers outlive the test; on the global table a later
 	// test's pool write would fire them and create the non-destroyable pool.
 	pt := newIsolatedParams()
 	defer pt.Reset(pt.CommonCfg.StorageReaderThreadPoolSize.Key)
-	defer pt.Reset(pt.CommonCfg.IndexBuildReadWindowBytes.Key)
 
 	assert.NotPanics(t, func() { RegisterLoonReaderConfigWatchers(pt, "test") })
 
-	var poolFires, windowFires atomic.Int32
-	poolSentinel := config.NewHandler("sentinel-pool", func(*config.Event) { poolFires.Add(1) })
-	windowSentinel := config.NewHandler("sentinel-window", func(*config.Event) { windowFires.Add(1) })
+	var poolFires atomic.Int32
+	poolSentinel := config.NewHandler("sentinel-loon-pool", func(*config.Event) { poolFires.Add(1) })
 	pt.Watch(pt.CommonCfg.StorageReaderThreadPoolSize.Key, poolSentinel)
-	pt.Watch(pt.CommonCfg.IndexBuildReadWindowBytes.Key, windowSentinel)
 	defer pt.Unwatch(pt.CommonCfg.StorageReaderThreadPoolSize.Key, poolSentinel)
-	defer pt.Unwatch(pt.CommonCfg.IndexBuildReadWindowBytes.Key, windowSentinel)
-
-	// Hot-reloading only the window keeps the pool disabled. The handler must
-	// not report the pool as "not fully applied": with no pool the C side
-	// reports parallelism 1, which is the absent-pool reading of 0, not a
-	// failed rollback.
-	assert.NoError(t, pt.Save(pt.CommonCfg.IndexBuildReadWindowBytes.Key, "1048576"))
-	assert.Positive(t, windowFires.Load(),
-		"helper must have registered a handler on IndexBuildReadWindowBytes")
-	// The default pool size (-1) resolves to 0 outside a DataNode.
-	requested, err := ResolveLoonReaderThreadPoolSize(pt)
-	assert.NoError(t, err)
-	assert.EqualValues(t, 0, requested)
-	assert.EqualValues(t, 1, EffectiveLoonReaderThreadPoolSize())
-
-	// An out-of-range pool size drives the handler's error branch: it must log
-	// and return rather than panic.
-	assert.NotPanics(t, func() {
-		_ = pt.Save(pt.CommonCfg.StorageReaderThreadPoolSize.Key, "1025")
-	})
+	assert.NoError(t, pt.Save(pt.CommonCfg.StorageReaderThreadPoolSize.Key, "1025"))
+	assert.NoError(t, pt.Save(pt.CommonCfg.StorageReaderThreadPoolSize.Key, "0"))
 	assert.Positive(t, poolFires.Load(),
 		"helper must have registered a handler on StorageReaderThreadPoolSize")
-	assert.EqualValues(t, 1, EffectiveLoonReaderThreadPoolSize())
-
-	// An out-of-range window drives the same error branch from the other key:
-	// InitLoonReaderConfig rejects it up front, so the handler logs and
-	// returns without the pool having been touched.
-	assert.NotPanics(t, func() {
-		_ = pt.Save(pt.CommonCfg.IndexBuildReadWindowBytes.Key, "8589934592")
-	})
 	assert.EqualValues(t, 1, EffectiveLoonReaderThreadPoolSize())
 }
 

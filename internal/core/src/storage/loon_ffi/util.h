@@ -36,6 +36,11 @@
  */
 std::shared_ptr<milvus_storage::api::Properties>
 MakeInternalPropertiesFromStorageConfig(CStorageConfig c_storage_config);
+void
+SetReadBatchBytes(milvus_storage::api::Properties& properties, int64_t bytes);
+
+std::shared_ptr<milvus_storage::api::Properties>
+MakeScanProperties(const milvus_storage::api::Properties& properties);
 
 /**
  * @brief fs.root_path handed to the loon / Arrow filesystem for a storage

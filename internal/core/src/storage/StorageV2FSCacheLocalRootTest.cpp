@@ -85,6 +85,24 @@ TEST(StorageV2FSCacheLocalRootTest, LoonFSRootPathRule) {
     EXPECT_EQ(LoonFSRootPath("", "files"), "files");
 }
 
+TEST(StorageV2FSCacheLocalRootTest, ScanSplitStrategyRespectsOverrides) {
+    CStorageConfig config{};
+    config.storage_type = "local";
+    auto input = MakeInternalPropertiesFromStorageConfig(config);
+    auto scan = MakeScanProperties(*input);
+    EXPECT_EQ(std::get<std::string>(
+                  scan->at(PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY)),
+              "bytes");
+    EXPECT_FALSE(input->contains(PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY));
+
+    (*input)[PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY] =
+        std::string("parallelism");
+    scan = MakeScanProperties(*input);
+    EXPECT_EQ(std::get<std::string>(
+                  scan->at(PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY)),
+              "parallelism");
+}
+
 TEST(StorageV2FSCacheLocalRootTest, InternalPropertiesUseSlashForLocal) {
     CStorageConfig c_config{};
     c_config.root_path = "/var/lib/milvus/data";

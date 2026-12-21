@@ -1,7 +1,10 @@
+#include <arrow/builder.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <stdint.h>
 #include <cstdio>
+#include <algorithm>
+#include <utility>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
@@ -15,11 +18,17 @@
 #include <vector>
 
 #include "bitset/bitset.h"
+#include "common/FieldData.h"
+#include "common/FieldMeta.h"
 #include "common/Types.h"
 #include "common/protobuf_utils.h"
 #include "gtest/gtest.h"
 #include "index/Meta.h"
 #include "index/StringIndexSort.h"
+#include "milvus-storage/filesystem/fs.h"
+#include "storage/ChunkManager.h"
+#include "storage/FileManager.h"
+#include "storage/Util.h"
 #include "pb/plan.pb.h"
 #include "pb/schema.pb.h"
 #include "test_utils/Constants.h"
@@ -82,6 +91,148 @@ CorruptFirstPostingListRowId(BinarySet& binary_set, uint32_t row_id) {
 }
 
 }  // namespace
+
+namespace {
+struct StringSortMembershipLoadFixture {
+    explicit StringSortMembershipLoadFixture(std::string test_name)
+        : root_path(TestLocalPath + "/" + std::move(test_name)) {
+        std::filesystem::remove_all(root_path);
+        storage::StorageConfig storage_config;
+        storage_config.storage_type = "local";
+        storage_config.root_path = root_path;
+        chunk_manager = storage::CreateChunkManager(storage_config);
+        fs = storage::InitArrowFileSystem(storage_config);
+
+        field_schema.set_data_type(proto::schema::DataType::String);
+        field_meta = storage::FieldDataMeta{1, 2, 3, 101, field_schema};
+        index_meta = storage::IndexMeta{3, 101, 1000, 10000};
+        ctx = storage::FileManagerContext(
+            field_meta, index_meta, chunk_manager, fs);
+    }
+
+    ~StringSortMembershipLoadFixture() {
+        std::filesystem::remove_all(root_path);
+    }
+
+    std::string root_path;
+    proto::schema::FieldSchema field_schema;
+    storage::FieldDataMeta field_meta;
+    storage::IndexMeta index_meta;
+    storage::ChunkManagerPtr chunk_manager;
+    milvus_storage::ArrowFileSystemPtr fs;
+    storage::FileManagerContext ctx;
+};
+}  // namespace
+
+namespace {
+
+std::vector<std::string>
+StringMembershipRows() {
+    std::vector<std::string> rows{"",
+                                  "a",
+                                  "aa",
+                                  "ab",
+                                  std::string("a\0b", 3),
+                                  std::string("a\0c", 3),
+                                  "\x80",
+                                  "\xff",
+                                  "\xe4\xb8\xad\xe6\x96\x87",
+                                  std::string(8192, 'x'),
+                                  std::string(8192, 'x') + "a",
+                                  std::string(8192, 'x') + "b"};
+    for (size_t i = 0; i < 129; ++i) {
+        rows.push_back("prefix/" + std::to_string(i % 31));
+    }
+    std::reverse(rows.begin(), rows.end());
+    return rows;
+}
+
+void
+CheckStringMembership(StringIndexSort& index,
+                      const std::vector<std::string>& rows,
+                      const bool* valid) {
+    std::vector<std::vector<std::string>> queries{
+        {},
+        {""},
+        {"absent"},
+        {"a", "a", "aa", "missing"},
+        rows,
+        {std::string("a\0b", 3), std::string("a\0d", 3), "\x80", "\xff"},
+        {std::string(8192, 'x'), std::string(8192, 'x') + "c"},
+        std::vector<std::string>(512, "prefix/3")};
+    auto sorted = rows;
+    std::sort(sorted.begin(), sorted.end());
+    queries.push_back(sorted);
+    std::reverse(sorted.begin(), sorted.end());
+    queries.push_back(sorted);
+    ASSERT_EQ(index.Count(), rows.size());
+    for (const auto& query : queries) {
+        SCOPED_TRACE("query size=" + std::to_string(query.size()));
+        const auto original = query;
+        const auto* values = query.empty() ? nullptr : query.data();
+        const auto in = index.In(query.size(), values);
+        const auto not_in = index.NotIn(query.size(), values);
+        ASSERT_EQ(in.size(), rows.size());
+        ASSERT_EQ(not_in.size(), rows.size());
+        for (size_t row = 0; row < rows.size(); ++row) {
+            const bool hit =
+                std::find(query.begin(), query.end(), rows[row]) != query.end();
+            const bool is_valid = !valid || valid[row];
+            ASSERT_EQ(in[row], is_valid && hit) << "row=" << row;
+            ASSERT_EQ(not_in[row], is_valid && !hit) << "row=" << row;
+        }
+        EXPECT_EQ(query, original);
+    }
+}
+
+}  // namespace
+
+TEST(StringIndexSortMembershipTest, ScanOracleAndInputImmutability) {
+    for (size_t n : {1, 63, 64, 65, 129, 141}) {
+        auto rows = StringMembershipRows();
+        rows.resize(n);
+        for (int null_mode : {0, 1, 2}) {
+            auto valid = std::make_unique<bool[]>(n);
+            for (size_t i = 0; i < n; ++i) {
+                valid[i] = null_mode == 0 || (null_mode == 1 && i % 3 != 0);
+            }
+            const bool* validity = null_mode == 0 ? nullptr : valid.get();
+            StringIndexSort index;
+            index.Build(n, rows.data(), validity);
+            CheckStringMembership(index, rows, validity);
+        }
+    }
+}
+
+TEST(StringIndexSortMembershipTest, LegacyAndPackedReloads) {
+    StringSortMembershipLoadFixture fixture("string_sort_membership_reload");
+    const auto rows = StringMembershipRows();
+    auto valid = std::make_unique<bool[]>(rows.size());
+    for (bool all_null : {false, true}) {
+        SCOPED_TRACE("all_null=" + std::to_string(all_null));
+        for (size_t i = 0; i < rows.size(); ++i) {
+            valid[i] = !all_null && i % 3 != 0;
+        }
+        StringIndexSort built(fixture.ctx);
+        built.Build(rows.size(), rows.data(), valid.get());
+        const auto stats = built.UploadUnified({});
+        for (bool mmap : {false, true}) {
+            SCOPED_TRACE("mmap=" + std::to_string(mmap));
+            Config config;
+            if (mmap) {
+                config[MMAP_FILE_PATH] = fixture.root_path + "/mmap/membership";
+            }
+            config[milvus::LOAD_PRIORITY] = proto::common::LoadPriority::HIGH;
+            config[INDEX_FILES] = stats->GetIndexFiles();
+            StringIndexSort loaded(fixture.ctx);
+            loaded.LoadUnified(config);
+            CheckStringMembership(loaded, rows, valid.get());
+            StringIndexSort legacy(fixture.ctx);
+            legacy.Load(built.Serialize({}), config);
+            CheckStringMembership(legacy, rows, valid.get());
+        }
+    }
+}
 
 TEST_F(StringIndexSortTest, ConstructorMemory) {
     Config config;
@@ -1517,15 +1668,29 @@ TEST(StringIndexSortOver4GiBTest, MmapStringSectionWithWrappedOffsets) {
     EXPECT_EQ(idx_to_offsets, (std::vector<int32_t>{0, 1, 2, 3, 4, 5, -1}));
 
     const std::vector<std::string> in_values{"c", "fg", "zz"};
-    EXPECT_EQ(SetRows(impl.In(in_values.size(), in_values.data(), kRows)),
-              (Rows{2, 5}));
-    EXPECT_EQ(SetRows(impl.NotIn(1, in_values.data(), kRows, valid)),
-              (Rows{0, 1, 3, 4, 5}));
-    EXPECT_EQ(SetRows(impl.Range("c", milvus::OpType::GreaterEqual, kRows)),
-              (Rows{2, 3, 4, 5}));
-    EXPECT_EQ(SetRows(impl.Range("b", milvus::OpType::LessThan, kRows)),
-              (Rows{0}));
-    EXPECT_EQ(SetRows(impl.Range("c", true, "e", false, kRows)), (Rows{2, 3}));
+    // Without the row -> ordinal map rows come from postings; with it, from
+    // a scan of the map.
+    const int32_t* const position_maps[] = {nullptr, idx_to_offsets.data()};
+    for (const int32_t* positions : position_maps) {
+        SCOPED_TRACE(positions == nullptr ? "postings" : "positions");
+        EXPECT_EQ(
+            SetRows(impl.In(
+                in_values.size(), in_values.data(), kRows, valid, positions)),
+            (Rows{2, 5}));
+        EXPECT_EQ(
+            SetRows(impl.NotIn(1, in_values.data(), kRows, valid, positions)),
+            (Rows{0, 1, 3, 4, 5}));
+        EXPECT_EQ(
+            SetRows(impl.Range(
+                "c", milvus::OpType::GreaterEqual, kRows, valid, positions)),
+            (Rows{2, 3, 4, 5}));
+        EXPECT_EQ(SetRows(impl.Range(
+                      "b", milvus::OpType::LessThan, kRows, valid, positions)),
+                  (Rows{0}));
+        EXPECT_EQ(
+            SetRows(impl.Range("c", true, "e", false, kRows, valid, positions)),
+            (Rows{2, 3}));
+    }
     EXPECT_EQ(SetRows(impl.PrefixMatch("f", kRows)), (Rows{5}));
     EXPECT_EQ(SetRows(impl.PatternMatch("c%", PlanOpType::Match, kRows)),
               (Rows{2}));
@@ -1577,9 +1742,11 @@ TEST(StringIndexSortOver4GiBTest, MmapPostingSectionWithWrappedOffsets) {
                       /*skip_idx_to_offsets=*/true);
 
     const std::vector<std::string> in_values{"b", "c"};
-    EXPECT_EQ(SetRows(impl.In(in_values.size(), in_values.data(), kRows)),
+    EXPECT_EQ(SetRows(impl.In(
+                  in_values.size(), in_values.data(), kRows, valid, nullptr)),
               (Rows{1, 2}));
-    EXPECT_EQ(SetRows(impl.Range("a", milvus::OpType::GreaterThan, kRows)),
+    EXPECT_EQ(SetRows(impl.Range(
+                  "a", milvus::OpType::GreaterThan, kRows, valid, nullptr)),
               (Rows{1, 2}));
     EXPECT_EQ(impl.Reverse_Lookup(2, kRows, valid, idx_to_offsets.data(), kRows)
                   .value_or("<null>"),
@@ -1611,6 +1778,87 @@ TEST(StringIndexSortOver4GiBTest, LargePayloadWithBrokenOffsetTable) {
     ExpectSegcoreErrorCode(ErrorCode::DataFormatBroken, [&] {
         impl.LoadFromFile(size, 3, valid, idx_to_offsets);
     });
+}
+
+TEST_F(StringIndexSortTest,
+       NestedElementNullableNativeListRoundTripAndAllNull) {
+    storage::StorageConfig storage_config;
+    storage_config.storage_type = "local";
+    storage_config.root_path = TestLocalPath;
+    auto chunk_manager = storage::CreateChunkManager(storage_config);
+    auto fs = storage::InitArrowFileSystem(storage_config);
+
+    int64_t build_id = 9200;
+    for (const bool all_null : {false, true}) {
+        for (const bool enable_mmap : {false, true}) {
+            SCOPED_TRACE(
+                fmt::format("all_null={} mmap={}", all_null, enable_mmap));
+            proto::schema::FieldSchema schema;
+            schema.set_fieldid(101);
+            schema.set_name("items[tags]");
+            schema.set_data_type(proto::schema::DataType::Array);
+            schema.set_element_type(proto::schema::DataType::VarChar);
+            schema.set_nullable(false);
+            schema.set_element_nullable(true);
+            const auto meta = FieldMeta::ParseFrom(schema);
+
+            auto child = std::make_shared<arrow::StringBuilder>();
+            arrow::ListBuilder list(
+                arrow::default_memory_pool(), child, GetArrowDataType(meta));
+            ASSERT_TRUE(list.Append().ok());
+            if (all_null) {
+                ASSERT_TRUE(child->AppendNull().ok());
+                ASSERT_TRUE(child->AppendNull().ok());
+                ASSERT_TRUE(child->AppendNull().ok());
+            } else {
+                ASSERT_TRUE(child->Append("aa").ok());
+                ASSERT_TRUE(child->AppendNull().ok());
+                ASSERT_TRUE(child->Append("bb").ok());
+            }
+            std::shared_ptr<arrow::Array> arr;
+            ASSERT_TRUE(list.Finish(&arr).ok());
+            auto fd = storage::CreateFieldData(DataType::ARRAY,
+                                               DataType::NONE,
+                                               false,
+                                               1,
+                                               0,
+                                               meta.get_array_type_schema());
+            fd->FillFieldData(arr);
+
+            storage::FieldDataMeta fm_meta{1, 2, 3, 101, schema};
+            storage::IndexMeta idx_meta{3, 101, build_id, 1};
+            storage::FileManagerContext ctx(
+                fm_meta, idx_meta, chunk_manager, fs);
+            auto idx = std::make_shared<StringIndexSort>(ctx, true);
+            idx->BuildWithFieldData({fd});
+            auto files = idx->UploadUnified({})->GetIndexFiles();
+
+            ctx.set_for_loading_index(true);
+            auto loaded = std::make_shared<StringIndexSort>(ctx, true);
+            Config cfg;
+            cfg["index_files"] = files;
+            cfg[milvus::LOAD_PRIORITY] =
+                milvus::proto::common::LoadPriority::HIGH;
+            if (enable_mmap) {
+                cfg[MMAP_FILE_PATH] = fmt::format(
+                    "{}/str_elem_null_mmap_{}", TestLocalPath, build_id);
+            }
+            loaded->LoadUnified(cfg);
+
+            EXPECT_TRUE(loaded->IsNestedIndex());
+            EXPECT_EQ(loaded->Count(), 3);
+            const auto is_null = loaded->IsNull();
+            const std::string key = "aa";
+            const auto eq = loaded->In(1, &key);
+            const auto neq = loaded->NotIn(1, &key);
+            for (size_t i = 0; i < 3; ++i) {
+                EXPECT_EQ(bool(is_null[i]), all_null || i == 1) << i;
+                EXPECT_EQ(bool(eq[i]), !all_null && i == 0) << i;
+                EXPECT_EQ(bool(neq[i]), !all_null && i == 2) << i;
+            }
+            ++build_id;
+        }
+    }
 }
 
 }  // namespace milvus::index

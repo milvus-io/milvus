@@ -23,6 +23,7 @@
 #include <memory>
 #include <numeric>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -41,10 +42,12 @@
 #include "segcore/Utils.h"
 #include "segcore/memory_planner.h"
 #include "storage/KeyRetriever.h"
+#include "storage/LoadSequence.h"
 #include "storage/StatusToErrorCode.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/ThreadPool.h"
 #include "storage/ThreadPools.h"
+#include "storage/Util.h"
 
 namespace milvus::segcore {
 
@@ -430,6 +433,7 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
         FieldDataReadWindowBytes() >> 20);
 
     auto& pool = ThreadPools::GetThreadPool(milvus::PriorityForLoad(priority));
+    storage::ScopedLoadSequence load_sequence(op_ctx, &pool, priority);
     auto shared_factory =
         std::make_shared<BatchReaderFactory>(std::move(reader_factory));
     auto shared_finalizer =
@@ -439,6 +443,10 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
 
     std::vector<CellLoadFuture> futures;
     futures.reserve(batches.size());
+    // Submitted tasks borrow op_ctx and the translator until the caller takes over.
+    SCOPE_FAIL {
+        storage::DrainFutures(futures);
+    };
 
     auto append_failed_future = [&](std::exception_ptr error) {
         std::promise<LoadedCellBatch> promise;
@@ -528,6 +536,41 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
     }
 
     return futures;
+}
+
+std::vector<std::pair<int64_t, std::unique_ptr<GroupChunk>>>
+CollectCellBatches(OpContext* ctx,
+                   int64_t segment_id,
+                   const std::string& key,
+                   const std::string& operation,
+                   const std::vector<int64_t>& cids,
+                   std::vector<CellLoadFuture>& futures) {
+    std::unordered_map<int64_t, std::unique_ptr<GroupChunk>> completed;
+    completed.reserve(cids.size());
+    for (auto& future : futures) {
+        auto batch = future.get();
+        for (auto& cell : batch) {
+            CheckCancellation(ctx, segment_id, operation);
+            AssertInfo(cell.chunk != nullptr,
+                       "[StorageV2] translator {} cell {} is not finalized by "
+                       "batch task",
+                       key,
+                       cell.cid);
+            completed[cell.cid] = std::move(cell.chunk);
+        }
+    }
+
+    std::vector<std::pair<int64_t, std::unique_ptr<GroupChunk>>> cells;
+    cells.reserve(cids.size());
+    for (auto cid : cids) {
+        auto it = completed.find(cid);
+        AssertInfo(it != completed.end(),
+                   "[StorageV2] translator {} cell {} not loaded",
+                   key,
+                   cid);
+        cells.emplace_back(cid, std::move(it->second));
+    }
+    return cells;
 }
 
 BatchReaderFactory

@@ -23,6 +23,9 @@ type ParserVisitorArgs struct {
 	// hybrid sub-request and every scorer filter share one preflight budget and
 	// one validation cache. Nil means single-expression scope.
 	MembershipBudget *MembershipPreflightBudget
+	// DisallowApproximateMembership rejects approximate membership filters
+	// (such as MBF1 bloom blobs) before constant folding can erase them.
+	DisallowApproximateMembership bool
 }
 
 // int64OverflowError is a special error type used to handle the case where
@@ -1944,7 +1947,7 @@ func (v *ParserVisitor) VisitUnary(ctx *parser.UnaryContext) interface{} {
 				Expr: &planpb.Expr_UnaryExpr{
 					UnaryExpr: &planpb.UnaryExpr{
 						Op:    unaryLogicalOpMap[parser.PlanParserNOT],
-						Child: childExpr.expr,
+						Child: normalizeLogicalOperand(childExpr.expr),
 					},
 				},
 				IsTemplate: childExpr.expr.GetIsTemplate(),
@@ -2378,7 +2381,11 @@ func (v *ParserVisitor) VisitPower(ctx *parser.PowerContext) interface{} {
 
 	leftValue, rightValue := getGenericValue(left), getGenericValue(right)
 	if leftValue != nil && rightValue != nil {
-		return Power(leftValue, rightValue)
+		res, err := Power(leftValue, rightValue)
+		if err != nil {
+			return err
+		}
+		return res
 	}
 
 	return merr.WrapErrParameterInvalidMsg("power can only apply on constants: %s", ctx.GetText())

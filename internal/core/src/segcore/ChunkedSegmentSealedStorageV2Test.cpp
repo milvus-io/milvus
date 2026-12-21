@@ -105,6 +105,7 @@
 #include "storage/FileManager.h"
 #include "storage/Types.h"
 #include "storage/loon_ffi/property_singleton.h"
+#include "storage/LoadPriority.h"
 #include "storage/loon_ffi/util.h"
 #include "test_utils/Constants.h"
 #include "test_utils/DataGen.h"
@@ -1599,7 +1600,7 @@ TEST_P(TestLazyManifest, UnsortedPkInPreservesQueryLoadPriority) {
                     EXPECT_NE(ctx, nullptr);
                     if (ctx)
                         EXPECT_EQ(ctx->runtime_load_priority,
-                                  proto::common::LoadPriority::HIGH);
+                                  milvus::kUrgentRuntimeLoadPriority);
                 } else {
                     EXPECT_TRUE(ctx == nullptr ||
                                 !ctx->runtime_load_priority.has_value());
@@ -4497,6 +4498,8 @@ TEST(LazyManifest, OrdinaryStructAddedChildRequiresRefreshedManifest) {
     ASSERT_TRUE(segment.HasFieldInLoadedManifest(FieldId(201)));
     ASSERT_FALSE(segment.HasFieldInLoadedManifest(FieldId(202)));
     ASSERT_FALSE(segment.HasFieldInLoadedManifest(FieldId(203)));
+    auto before_refresh =
+        segment.ToPublishedState(segment.CaptureReadSnapshot());
     auto expect_child = [&](int64_t id, int64_t expected) {
         int64_t offset = 0;
         auto result = segment.bulk_subscript(nullptr, FieldId(id), &offset, 1);
@@ -4554,6 +4557,12 @@ TEST(LazyManifest, OrdinaryStructAddedChildRequiresRefreshedManifest) {
     segment.Reopen(&ctx, info);
     EXPECT_TRUE(segment.HasFieldInLoadedManifest(FieldId(202)));
     EXPECT_TRUE(segment.HasFieldInLoadedManifest(FieldId(203)));
+    EXPECT_TRUE(segment.HasFieldInLoadedManifestFromState(*before_refresh,
+                                                          FieldId(201)));
+    EXPECT_FALSE(segment.HasFieldInLoadedManifestFromState(*before_refresh,
+                                                           FieldId(202)));
+    EXPECT_FALSE(segment.HasFieldInLoadedManifestFromState(*before_refresh,
+                                                           FieldId(203)));
     expect_child(201, 11);
     expect_child(202, 12);
 

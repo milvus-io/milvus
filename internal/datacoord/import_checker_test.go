@@ -140,7 +140,6 @@ func (s *ImportCheckerSuite) SetupTest() {
 				},
 			},
 		},
-		Tr: timerecord.NewTimeRecorder("import job"),
 	}
 
 	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
@@ -305,14 +304,12 @@ func (s *ImportCheckerSuite) TestCheckJob() {
 
 func (s *ImportCheckerSuite) manuallyUpdateJob(jobID int64, actions ...bulkimport.UpdateJobAction) {
 	mt := s.importMeta.(*bulkimport.Meta)
-	mt.Mu.Lock()
-	defer mt.Mu.Unlock()
-	current := mt.Jobs[jobID].(*bulkimport.Job)
+	current := mt.GetJob(context.TODO(), jobID).(*bulkimport.Job)
 	cloned := current.Clone().(*bulkimport.Job)
 	for _, action := range actions {
 		action(cloned)
 	}
-	mt.Jobs[jobID] = cloned
+	mt.SetJobForTest(cloned)
 }
 
 // restampSuiteJobRanges clones the suite job with a non-nil reserved range on every file
@@ -982,7 +979,6 @@ func (s *ImportCheckerSuite) TestStateMachineProgressesWhileGCRollbackParked() {
 			State:          internalpb.ImportJobState_Failed,
 			CleanupTs:      tsoutil.ComposeTSByTime(time.Now().Add(24 * time.Hour)), // never GC-ready
 		},
-		Tr: timerecord.NewTimeRecorder("import job"),
 	}
 	s.NoError(s.importMeta.AddJob(context.TODO(), jobB))
 	taskProto := &datapb.ImportTaskV2{
@@ -1700,7 +1696,6 @@ func (s *ImportCheckerSuite) TestIDRangeGate_ExcludedJobsProceedWithoutHook() {
 					{Id: 2, Paths: []string{"b.json"}},
 				},
 			},
-			Tr: timerecord.NewTimeRecorder("import job"),
 		}
 		s.NoError(s.importMeta.AddJob(context.TODO(), job))
 		s.driveToPreImportDone(jobID, map[int64]int64{1: 10, 2: 20})
@@ -1804,7 +1799,6 @@ func (s *ImportCheckerSuite) TestIDRangeGate_ZeroRowsStillTakesTheRangeGate() {
 				{Id: 1, Paths: []string{"a.json"}},
 			},
 		},
-		Tr: timerecord.NewTimeRecorder("import job"),
 	}
 	s.NoError(s.importMeta.AddJob(context.TODO(), job))
 	s.driveToPreImportDone(jobID, map[int64]int64{1: 0})
@@ -1984,7 +1978,6 @@ func (s *ImportCheckerSuite) TestIDRangeGate_RestartRecovery() {
 				{Id: 2, Paths: []string{"b.json"}},
 			},
 		},
-		Tr: timerecord.NewTimeRecorder("import job"),
 	}
 	s.NoError(s.importMeta.AddJob(context.TODO(), job))
 	s.driveToPreImportDone(jobID, map[int64]int64{1: 10, 2: 20})
@@ -2114,7 +2107,6 @@ func TestImportCheckerCompaction(t *testing.T) {
 				},
 			},
 		},
-		Tr: timerecord.NewTimeRecorder("import job"),
 	}
 	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil).Once()
 	err = importMeta.AddJob(context.TODO(), job)
@@ -2162,7 +2154,6 @@ func TestImportCheckerCompaction(t *testing.T) {
 				},
 			},
 		},
-		Tr: timerecord.NewTimeRecorder("import job"),
 	}
 	err = importMeta.AddJob(context.TODO(), job2)
 	assert.NoError(t, err)

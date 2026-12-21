@@ -72,10 +72,16 @@ requires a separate lifecycle.
 ## Reporting statistics for a V3 delta
 
 A writer can set `statsContractVersion` to `1` at the result root together
-with the positive collection `schemaVersion`. Every segment in that result
-must contain `ops`, its full `rowCount`, and a `writeStats` object. For
-example, a writer adding field 105 to a 100,000-row segment read at manifest
-revision 7 would include this object in the segment entry.
+with the snapshot's explicit, non-negative `schemaVersion`. DataCoord checks
+it against the live schema before segment classification and again before
+each commit batch, including version zero for a new collection. An unavailable
+schema returns a retriable service error. A version mismatch requires a new
+backfill against the current schema.
+
+Every segment in that result must contain `ops`, its full `rowCount`, and a
+`writeStats` object. For example, a writer adding field 105 to a 100,000-row
+segment read at manifest revision 7 would include this object in the segment
+entry.
 
 ```json
 {

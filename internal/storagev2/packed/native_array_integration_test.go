@@ -88,7 +88,6 @@ func TestNativeArrayPackedParquetAndVortexRoundTrip(t *testing.T) {
 			defer reader.Close()
 			gotRec, err := reader.ReadNext()
 			require.NoError(t, err)
-			defer gotRec.Release()
 			require.Equal(t, int64(3), gotRec.NumRows())
 			for i, want := range rows {
 				got, err := storage.DeserializeNativeArrayRow(gotRec.Column(1), i, field)

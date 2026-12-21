@@ -472,8 +472,7 @@ func (c *Callbacks) CommitImportV2AckCallback(ctx context.Context, result messag
 	); err != nil {
 		return err
 	}
-
-	uncommittedDuration := job.GetTR().RecordSpan()
+	uncommittedDuration := job.StageElapsed()
 	mlog.Info(ctx, "import job uncommitted stage done",
 		mlog.FieldJobID(jobID),
 		mlog.Duration("jobTimeCost/uncommitted", uncommittedDuration))

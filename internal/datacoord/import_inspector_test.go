@@ -116,7 +116,6 @@ func (s *ImportInspectorSuite) TestProcessPreImport() {
 			TimeoutTs:    math.MaxUint64,
 			Schema:       &schemapb.CollectionSchema{},
 		},
-		Tr: timerecord.NewTimeRecorder("import job"),
 	}
 	err = s.importMeta.AddJob(context.TODO(), job)
 	s.NoError(err)
@@ -183,7 +182,6 @@ func (s *ImportInspectorSuite) TestProcessImport() {
 			Schema:       &schemapb.CollectionSchema{},
 			TimeoutTs:    math.MaxUint64,
 		},
-		Tr: timerecord.NewTimeRecorder("import job"),
 	}
 	err = s.importMeta.AddJob(context.TODO(), job)
 	s.NoError(err)
@@ -239,7 +237,6 @@ func (s *ImportInspectorSuite) TestProcessFailed() {
 			Schema:       &schemapb.CollectionSchema{},
 			TimeoutTs:    math.MaxUint64,
 		},
-		Tr: timerecord.NewTimeRecorder("import job"),
 	}
 	err = s.importMeta.AddJob(context.TODO(), job)
 	s.NoError(err)
@@ -285,7 +282,6 @@ func (s *ImportInspectorSuite) TestReloadFromMeta() {
 	}
 	job := &bulkimport.Job{
 		ImportJob: jobProto,
-		Tr:        timerecord.NewTimeRecorder("import job"),
 	}
 	s.catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
 	err := s.importMeta.AddJob(context.TODO(), job)
@@ -385,7 +381,6 @@ func (s *ImportInspectorSuite) TestReloadEnqueuesInProgressTasks() {
 				TimeoutTs:    math.MaxUint64,
 				Schema:       &schemapb.CollectionSchema{},
 			},
-			Tr: timerecord.NewTimeRecorder("import job"),
 		}
 		s.catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
 		s.NoError(s.importMeta.AddJob(context.TODO(), job))

@@ -37,6 +37,9 @@
 #include "log/Log.h"
 
 namespace milvus {
+namespace storage {
+class ScopedLoadSequence;
+}
 
 const int DEFAULT_CPU_NUM = 1;
 
@@ -86,7 +89,9 @@ ComputeThreadPoolMaxThreads(float thread_core_coefficient) {
 
 class ThreadPool {
  public:
-    explicit ThreadPool(const float thread_core_coefficient, std::string name);
+    explicit ThreadPool(float thread_core_coefficient,
+                        std::string name,
+                        bool order_loads_by_sequence = false);
     ~ThreadPool();
 
     ThreadPool(const ThreadPool&) = delete;
@@ -132,16 +137,15 @@ class ThreadPool {
         // Keep the callable out of the future's shared state. A rejected
         // submission must destroy its captures even if the caller retains
         // the broken-promise future. The packaged task stores only an invoker.
-        auto task =
-            std::make_shared<std::packaged_task<ReturnType(BoundTask&)>>(
-                [](BoundTask& callable) -> ReturnType { return callable(); });
-        auto future = task->get_future();
+        std::packaged_task<ReturnType(BoundTask&)> task(
+            [](BoundTask& callable) -> ReturnType { return callable(); });
+        auto future = task.get_future();
 
         auto enqueue_time = std::chrono::steady_clock::now();
         auto* queue_metric = metric_queue_duration_;
         auto* execute_metric = metric_execute_duration_;
         auto* completed_metric = metric_completed_;
-        auto wrap_func = [task,
+        auto wrap_func = [task = std::move(task),
                           bound = std::move(bound),
                           enqueue_time,
                           queue_metric,
@@ -165,7 +169,7 @@ class ThreadPool {
                 }
             };
             try {
-                (*task)(bound);
+                task(bound);
             } catch (...) {
                 observe_execute();
                 throw;
@@ -245,6 +249,7 @@ class ThreadPool {
                prometheus::Histogram* execute_duration);
 
  private:
+    friend class storage::ScopedLoadSequence;
     friend struct ThreadPoolsTestAccess;
     friend class ThreadPoolTest_WorkerSpawnFailureDoesNotFailQueuedTask_Test;
 

@@ -131,11 +131,16 @@ func newQueuedTask(task Task, enqueueTime time.Time) *queuedTask {
 	return queued
 }
 
-// maxQueueWait returns how long task may wait in the queue: maxQueueWaitRatio
-// of the time it has left when it is queued, at most maxQueueWait. A task
-// without a deadline gets maxQueueWait. Zero means no limit, which is the case
-// for tasks labeled DeleteQueryLabel or ReQueryLabel and when maxQueueWaitRatio
-// is not positive.
+// maxQueueWait returns how long task may wait in the queue.
+//
+// A task may wait maxQueueWaitRatio of its remaining time, capped by
+// maxQueueWait when multiple replicas are live, or by singleReplicaMaxQueueWait
+// when Proxy marks the task as targeting a single live replica (via
+// contextutil.WithSingleReplica). Without a deadline, the cap itself applies.
+//
+// Zero means no limit, which is the case for tasks labeled DeleteQueryLabel or
+// ReQueryLabel, when maxQueueWaitRatio is not positive, or for a task without a
+// deadline when its cap is not positive.
 func maxQueueWait(task Task, now time.Time) time.Duration {
 	// Delete-by-expression publishes writes while receiving QueryStream results.
 	// Another worker may already have produced deletes before this task is
@@ -143,7 +148,8 @@ func maxQueueWait(task Task, now time.Time) time.Duration {
 	// Stage-2 ReQuery retrieves output fields for searches that already passed
 	// Stage-1 admission and consumed vector search compute; its volume is
 	// bounded by admitted searches, so shedding it wastes completed work.
-	switch contextutil.GetQueryLabel(task.Context()) {
+	ctx := task.Context()
+	switch contextutil.GetQueryLabel(ctx) {
 	case metrics.DeleteQueryLabel, metrics.ReQueryLabel:
 		return 0
 	}
@@ -153,13 +159,16 @@ func maxQueueWait(task Task, now time.Time) time.Duration {
 		return 0
 	}
 	limit := cfg.MaxQueueWait.GetAsDurationByParse()
-	if deadline, ok := task.Context().Deadline(); ok {
+	if contextutil.IsSingleReplica(ctx) {
+		limit = cfg.SingleReplicaMaxQueueWait.GetAsDurationByParse()
+	}
+	if deadline, ok := ctx.Deadline(); ok {
 		// A task about to expire still gets a positive limit: zero would mean
 		// no limit. One that has expired is not queued, see
 		// handleAddTaskRequest.
-		byDeadline := max(time.Duration(float64(deadline.Sub(now))*ratio), time.Nanosecond)
-		if limit <= 0 || byDeadline < limit {
-			limit = byDeadline
+		byDeadline := float64(deadline.Sub(now)) * ratio
+		if limit <= 0 || byDeadline < float64(limit) {
+			limit = max(time.Duration(byDeadline), time.Nanosecond)
 		}
 	}
 	return max(limit, 0)

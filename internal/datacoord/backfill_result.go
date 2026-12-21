@@ -38,12 +38,9 @@ type BackfillResult struct {
 	Success              bool   `json:"success"`
 	CollectionID         int64  `json:"collectionId"`
 	PartitionID          int64  `json:"partitionId"`
-	// SchemaVersion is the collection schema version the backfill job read
-	// when it snapshotted the data. Spark-milvus stamps it from the snapshot
-	// metadata; the fence in CommitBackfillResult rejects a result whose
-	// version no longer matches the collection's current version (schema
-	// changed while the job was in flight).
-	SchemaVersion int32                      `json:"schemaVersion"`
+	// SchemaVersion is zero for a new collection. Only a legacy result
+	// without a snapshot schema version may skip the commit fence.
+	SchemaVersion *int32                     `json:"schemaVersion,omitempty"`
 	NewFieldNames []string                   `json:"newFieldNames"`
 	Segments      map[string]BackfillSegment `json:"segments"` // key = segmentID as decimal string
 }
