@@ -421,7 +421,7 @@ class PositionedFileWriter {
     bool
     UsingIoUring() const;
 
-    // Sync buffered writes on Finish, using IDLE for LOW final writeback.
+    // Sync buffered data before mapping or closing. Direct I/O skips this step.
     void
     SetFdatasyncOnFinish();
 
@@ -454,7 +454,7 @@ class PositionedFileWriter {
     OpenFlags() const;
     void
     SetDescriptor(int result);
-    void
+    folly::coro::Task<void>
     BeginFinish(bool fully_written);
     folly::coro::Task<void>
     CloseAsync();

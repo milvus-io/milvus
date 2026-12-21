@@ -131,6 +131,20 @@ AsyncFileIO::Open(const char* path, int flags, LoadOrder order) {
 }
 
 folly::coro::Task<int>
+AsyncFileIO::SyncData(int fd, LoadOrder order) {
+#ifdef __linux__
+    if (ring_) {
+        // All writes to this file have completed. No ring-wide drain needed.
+        io_uring_sqe sqe{};
+        io_uring_prep_fsync(&sqe, fd, IORING_FSYNC_DATASYNC);
+        co_return co_await folly::coro::co_withCancellation(
+            folly::CancellationToken{}, ring_->Submit(sqe, {}, order));
+    }
+#endif
+    co_return -EOPNOTSUPP;
+}
+
+folly::coro::Task<int>
 AsyncFileIO::Close(int& fd, LoadOrder order) {
 #ifdef __linux__
     if (ring_) {

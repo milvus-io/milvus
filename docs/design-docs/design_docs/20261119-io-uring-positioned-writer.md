@@ -18,11 +18,11 @@ migrating to avoid overriding an explicit default.
 
 | Setting | Effect |
 | --- | --- |
-| `writeBackend` | Defaults to `pool`. Select `io_uring` on Linux to submit open, write and close through liburing. Loads that dispatch mmap finalization capture the backend before dispatch and use it to open the file. Other writers pin the backend at creation. |
+| `writeBackend` | Defaults to `pool`. Select `io_uring` on Linux to submit open, write, optional data sync and close through liburing. Loads that dispatch mmap finalization capture the backend before dispatch and use it to open the file. Other writers pin the backend at creation. |
 | `writeLowPriorityIdle` | Defaults to true. Only a LOW write with effective LOW scheduling priority sets `IOPRIO_CLASS_IDLE`. All other SQEs keep priority zero. Disabling the option also leaves LOW at zero. Changes apply to the next SQE on open files. |
 | `writeMode` | Selects buffered or direct writes. An explicit per-file mode takes precedence. Otherwise HIGH uses buffered I/O. |
 | `threadPoolSizeRatio` | Sets dedicated local workers per effective CPU, default 1, capped at 1024 workers. Zero selects the shared async executor. The ring has its own request limit. |
-| `queryNode.mmap.writeback` | Requests a final data sync for buffered mmap chunks. LOW temporarily uses thread-local IDLE during sync. The guard never spans a coroutine suspension. |
+| `queryNode.mmap.writeback` | Requests a final data sync for buffered mmap chunks. The pool temporarily sets IDLE for LOW writeback. Native sync requests use the file's scheduling order and leave SQE priority at zero. |
 
 QueryNode applies all settings together after registering watchers and on
 each change. An invalid backend is rejected before mutating native state.
@@ -41,8 +41,13 @@ may lose the submitting priority.
    retries the remaining bytes without another rate charge.
 3. Join all started writes. Index files can contain holes, so truncate them
    to the declared length. A chunk plan writes every byte and needs truncation
-   only if direct I/O padded its tail. Optional data sync runs on the current
-   worker. In native mode its concurrency is independent of the local pool.
+   only if direct I/O padded its tail. When buffered writeback is enabled,
+   the pool calls `fdatasync` on its worker. The native path awaits
+   `IORING_OP_FSYNC` with `IORING_FSYNC_DATASYNC` before mapping or closing.
+   Both synchronize file data and metadata needed to retrieve it, including
+   file length. Neither requires unrelated metadata updates. Once finalization
+   begins, cancellation cannot interrupt the sync. A failed sync fails the
+   write and releases the descriptor through cleanup.
 4. Map a chunk through its original descriptor before closing. A failed close
    unmaps the region. The target retains cleanup responsibility until the
    chunk guard is installed. Close ignores cancellation. A close completion,
@@ -51,7 +56,7 @@ may lose the submitting priority.
 
 The loaders await file preparation, writes and finish. Native positioned
 writes and mmap chunk finalization bypass the local pool. Directory operations,
-mapping, necessary truncation and optional data sync remain synchronous.
+mapping and necessary truncation remain synchronous.
 Other users of the pool include local reads and third-party index operations.
 
 Both index readers keep slice buffers and admission leases alive through
@@ -86,7 +91,12 @@ block. Arrow input and range metadata are additional to the staging limit.
 `IoUringExecutor` owns a 128-entry ring on a Folly EventBase thread. A loop
 callback submits batches with at most 64 requests outstanding. It applies
 the configured URGENT, HIGH and LOW weights, then sequence order within
-each class. Unnumbered loads follow numbered ones. Equal sequences use FIFO.
+each class. Unnumbered loads follow numbered ones. Up to 16 of the 64 slots
+can run data syncs. When these slots are busy, other requests can still
+proceed. On equal sequences, an eligible sync takes precedence to release
+the file and its admission lease sooner. Each queue preserves FIFO order
+for ties.
+
 An eventfd wakes the completion handler. It consumes completion entries and
 releases slots before resuming callers, even when their executors are busy.
 
@@ -96,7 +106,7 @@ Linked, multishot and completion-suppressed operations are unsupported.
 
 | Condition | Handling |
 | --- | --- |
-| Unsupported platform, missing probe or missing OPENAT, WRITE or CLOSE | Use the pool. Setup, probe or eventfd registration errors ENOSYS, EPERM, EACCES and EOPNOTSUPP also select the pool. Other initialization errors propagate. |
+| Unsupported platform, missing probe or missing OPENAT, WRITE, FSYNC or CLOSE | Use the pool. Setup, probe or eventfd registration errors ENOSYS, EPERM, EACCES and EOPNOTSUPP also select the pool. Other initialization errors propagate. |
 | Cancellation | Remove pending requests even when the ring is full. Drain submitted I/O before releasing buffers. A real I/O error takes precedence. A backend ECANCELED counts as cancellation only with a cancelled token. |
 | Partial submission | Retry only the unaccepted suffix. Retry EINTR. A terminal submit failure drains accepted requests, tears down the ring and fails pending and future requests until restart. No replay through the pool. |
 | Individual completion failure | Fail that operation and leave the ring available. A zero-byte result for a nonempty write is a write failure. |
