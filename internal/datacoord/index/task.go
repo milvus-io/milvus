@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/pingcap/failpoint"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -36,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
+	"github.com/milvus-io/milvus/internal/util/pklookupfixture"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -655,6 +657,18 @@ func (it *indexBuildTask) CreateTaskOnWorker(nodeID int64, cluster session.Clust
 		}
 	}()
 
+	failpoint.Inject("bindPKLookupDispatch", func(value failpoint.Value) {
+		cfg := &Params.DataCoordCfg
+		pklookupfixture.Bind(value, req, it.IndexID, nodeID, map[string]string{
+			cfg.EnableCompaction.Key:               cfg.EnableCompaction.GetValue(),
+			cfg.EnableAutoCompaction.Key:           cfg.EnableAutoCompaction.GetValue(),
+			cfg.EnableSortCompaction.Key:           cfg.EnableSortCompaction.GetValue(),
+			cfg.SegmentPKReadyPolicy.Key:           cfg.SegmentPKReadyPolicy.GetValue(),
+			cfg.SegmentChangeEnabled.Key:           cfg.SegmentChangeEnabled.GetValue(),
+			cfg.WriteSegmentIndexToManifest.Key:    cfg.WriteSegmentIndexToManifest.GetValue(),
+			cfg.MinSegmentNumRowsToEnableIndex.Key: cfg.MinSegmentNumRowsToEnableIndex.GetValue(),
+		})
+	})
 	// Send request to worker
 	if err = cluster.CreateIndex(nodeID, req, resource); err != nil {
 		log.Warn(ctx, "failed to send job to worker", mlog.Err(err))

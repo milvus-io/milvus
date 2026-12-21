@@ -1,0 +1,219 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package pklookup
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"time"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/pklookupfixture"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/tests/integration"
+)
+
+type mutationStage int
+
+const (
+	originalRows mutationStage = iota
+	updated
+	deleted
+)
+
+func (s *dispatchSuite) TestUpdateDeleteDuringBuild() {
+	for _, pk := range []schemapb.DataType{schemapb.DataType_Int64, schemapb.DataType_VarChar} {
+		for _, mode := range []string{"baseline", "held"} {
+			s.Run(pk.String()+"_"+mode, func() {
+				s.runCase(dispatchCase{rows: 3, read: &readCase{pk: pk, rows: 3}, mutation: true, baseline: mode == "baseline"})
+			})
+		}
+	}
+}
+
+func (r *readCase) key(id int64) any {
+	if r.pk == schemapb.DataType_VarChar {
+		return strconv.FormatInt(id, 10)
+	}
+	return id
+}
+
+func (r *readCase) predicate(id int64) string { return fmt.Sprintf("pk in [%#v]", r.key(id)) }
+
+func (s *dispatchSuite) checkFilters(ctx context.Context, name string, r *readCase) {
+	c := s.Cluster.MilvusClient
+	count := func(expr string, want int64) {
+		res, err := c.Query(ctx, &milvuspb.QueryRequest{CollectionName: name, ConsistencyLevel: commonpb.ConsistencyLevel_Strong, Expr: expr, OutputFields: []string{"count(*)"}})
+		s.Require().NoError(merr.CheckRPCCall(res, err), expr)
+		s.Require().Len(res.GetFieldsData(), 1)
+		s.Require().Equal([]int64{want}, res.GetFieldsData()[0].GetScalars().GetLongData().GetData(), expr)
+	}
+	s.T().Logf("checking Strong counts and filtered Search stage=%d collection=%s", r.stage, name)
+	total, old, blue, neighbor := int64(3), int64(1), int64(0), int64(1)
+	if r.stage >= updated {
+		old, blue = 0, 1
+	}
+	if r.stage == deleted {
+		total, neighbor = 2, 0
+	}
+	count("", total)
+	for _, filter := range []string{"token == 1010", "revision == 1", `color == "red"`} {
+		count(r.predicate(10)+" and "+filter, old)
+	}
+	count(r.predicate(20), neighbor)
+	search := func(id int64, color string, want int64) {
+		expr := r.predicate(id) + fmt.Sprintf(" and color == %q", color)
+		req := integration.ConstructSearchRequestWithConsistencyLevel("", name, expr, integration.FloatVecField, schemapb.DataType_FloatVector, []string{"token", "revision", "color"}, "L2", map[string]any{}, 1, 8, 5, -1, false, commonpb.ConsistencyLevel_Strong)
+		res, err := c.Search(ctx, req)
+		s.Require().NoError(merr.CheckRPCCall(res, err), expr)
+		out := res.GetResults()
+		s.Require().NotNil(out)
+		s.Require().Equal([]int64{want}, out.GetTopks(), expr)
+		s.Require().Len(out.GetScores(), int(want), expr)
+		ints, strs := out.GetIds().GetIntId().GetData(), out.GetIds().GetStrId().GetData()
+		s.Require().EqualValues(want, len(ints)+len(strs), expr)
+		if want == 0 {
+			return
+		}
+		if r.pk == schemapb.DataType_Int64 {
+			s.Require().Equal([]int64{id}, ints)
+		} else {
+			s.Require().Equal([]string{strconv.FormatInt(id, 10)}, strs)
+		}
+		fields := map[string]*schemapb.FieldData{}
+		for _, f := range out.GetFieldsData() {
+			fields[f.GetFieldName()] = f
+		}
+		token, rev := id*101, int64(1)
+		if color == "blue" {
+			token, rev = 1011, 2
+		}
+		s.Require().Equal([]int64{token}, fields["token"].GetScalars().GetLongData().GetData())
+		s.Require().Equal([]int64{rev}, fields["revision"].GetScalars().GetLongData().GetData())
+		s.Require().Equal([]string{color}, fields["color"].GetScalars().GetStringData().GetData())
+	}
+	search(10, "red", old)
+	search(10, "blue", blue)
+	search(20, "red", neighbor)
+}
+
+func (s *dispatchSuite) mutate(ctx context.Context, name string, r *readCase) map[any]uint64 {
+	c := s.Cluster.MilvusClient
+	fields := (&readCase{pk: r.pk, rows: 1}).fields()
+	if r.pk == schemapb.DataType_Int64 {
+		fields[0].GetScalars().GetLongData().Data[0] = 10
+	} else {
+		fields[0].GetScalars().GetStringData().Data[0] = "10"
+	}
+	copy(fields[1].GetVectors().GetFloatVector().Data, vector(110))
+	fields[2].GetScalars().GetLongData().Data[0] = 1011
+	fields[3].GetScalars().GetLongData().Data[0] = 2
+	fields[4].GetScalars().GetStringData().Data[0] = "blue"
+	up, err := c.Upsert(ctx, &milvuspb.UpsertRequest{CollectionName: name, FieldsData: fields, NumRows: 1, HashKeys: integration.GenerateHashKeys(1)})
+	s.Require().NoError(merr.CheckRPCCall(up, err))
+	s.Require().EqualValues(1, up.GetUpsertCnt())
+	r.stage = updated
+	s.queryRows(ctx, name, r)
+	s.checkFilters(ctx, name, r)
+	del, err := c.Delete(ctx, &milvuspb.DeleteRequest{CollectionName: name, Expr: r.predicate(20)})
+	s.Require().NoError(merr.CheckRPCCall(del, err))
+	s.Require().EqualValues(1, del.GetDeleteCnt())
+	s.Require().Positive(up.GetTimestamp())
+	s.Require().Greater(del.GetTimestamp(), up.GetTimestamp())
+	r.stage = deleted
+	s.queryRows(ctx, name, r)
+	s.checkFilters(ctx, name, r)
+	flushed, err := c.Flush(ctx, &milvuspb.FlushRequest{CollectionNames: []string{name}})
+	s.Require().NoError(merr.CheckRPCCall(flushed, err))
+	s.WaitForFlush(ctx, flushed.GetFlushCollSegIDs()[name].GetData(), flushed.GetCollFlushTs()[name], "", name)
+	return map[any]uint64{r.key(10): up.GetTimestamp(), r.key(20): del.GetTimestamp()}
+}
+
+func (s *dispatchSuite) waitLookup(ctx context.Context, name string, pk, exclude int64) *datapb.SegmentInfo {
+	var match *datapb.SegmentInfo
+	s.Require().Eventually(func() bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		segs, err := s.Cluster.ShowSegmentsWithDB("", name)
+		if err != nil {
+			return false
+		}
+		for _, seg := range segs {
+			if seg.GetID() != exclude && seg.GetLevel() == datapb.SegmentLevel_L1 && summary(seg, -pk).GetHasArtifact() {
+				match = seg
+				return true
+			}
+		}
+		return false
+	}, time.Minute, 200*time.Millisecond, "missing published L1 lookup in %s excluding %d", name, exclude)
+	return match
+}
+
+func (s *dispatchSuite) exerciseMutation(ctx context.Context, name string, pk int64, r *readCase, before *datapb.SegmentInfo, target *pklookupfixture.Target, hit *pklookupfixture.Receipt) {
+	id := before.GetID()
+	initial := s.verifyL1(ctx, r, pk, before, []int64{10, 20, 30}, hit)
+	times := s.mutate(ctx, name, r)
+	live, deltas := s.checkDeltas(ctx, name, r, before.GetCollectionID(), times)
+	s.Require().Equal(before.GetManifestPath(), live[id].GetManifestPath())
+	// The old segment alone can still be reported while the second flush is
+	// changing the shard view. Wait for both IDs in one coordinator response.
+	// The new lookup must publish independently of the held build.
+	next := s.waitLookup(ctx, name, pk, id)
+	s.Require().Contains(live, next.GetID())
+	if target != nil {
+		s.verifyRead(ctx, name, r, before, "F", "pk2offset", next.GetID())
+		s.checkFilters(ctx, name, r)
+		s.Require().Equal(initial, s.verifyL1(ctx, r, pk, s.segment(name, id), []int64{10, 20, 30}, hit))
+		s.Require().True(time.Now().Before(target.Deadline))
+		s.Require().NoError(target.Release())
+		s.Require().Eventually(func() bool { return summary(s.segment(name, id), -pk).GetHasArtifact() }, time.Minute, 200*time.Millisecond)
+	}
+	old := s.segment(name, id)
+	s.Require().NotNil(old)
+	if hit != nil {
+		got := summary(old, -pk)
+		s.Require().Equal(hit.BuildID, got.GetBuildId())
+		s.Require().Equal(hit.IndexVersion, got.GetIndexVersion())
+		s.Require().Greater(manifestVersion(old), manifestVersion(before))
+	} else {
+		s.Require().Equal(before.GetManifestPath(), old.GetManifestPath())
+	}
+	var persisted mutationSnapshot
+	for _, phase := range []string{"I", "Reload"} {
+		if phase == "Reload" {
+			status, err := s.Cluster.MilvusClient.ReleaseCollection(ctx, &milvuspb.ReleaseCollectionRequest{CollectionName: name})
+			s.Require().NoError(merr.CheckRPCCall(status, err))
+			s.load(ctx, name)
+		}
+		s.verifyRead(ctx, name, r, old, phase, "system_reader")
+		s.verifyRead(ctx, name, r, next, phase, "system_reader")
+		s.checkFilters(ctx, name, r)
+		snapshot := s.verifyMutationStorage(ctx, name, r, pk, old, next, times)
+		s.Require().Equal(deltas, snapshot.deletes)
+		s.Require().Equal(initial, snapshot.original, "publishing lookup changed data or stats")
+		if phase == "Reload" {
+			s.Require().Equal(persisted, snapshot)
+		} else {
+			persisted = snapshot
+		}
+	}
+}
