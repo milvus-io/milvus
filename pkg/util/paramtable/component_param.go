@@ -2819,6 +2819,8 @@ type proxyConfig struct {
 	EnableCachedServiceProvider       ParamItem `refreshable:"true"`
 	EnableLocalCollectionVisibility   ParamItem `refreshable:"true"`
 	MetaCacheFillTimeout              ParamItem `refreshable:"true"`
+	MetaCacheEvictionEnabled          ParamItem `refreshable:"true"`
+	MetaCacheMaxCollections           ParamItem `refreshable:"true"`
 	MaxSearchAggregationResultEntries ParamItem `refreshable:"true"`
 	MaterializeEnabled                ParamItem `refreshable:"true"`
 
@@ -2847,6 +2849,16 @@ func positiveProxyLimitFormatter(defaultValue string) func(string) string {
 			return defaultValue
 		}
 		return v
+	}
+}
+
+func nonNegativeProxyLimitFormatter(defaultValue string) func(string) string {
+	return func(v string) string {
+		val, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil || val < 0 {
+			return defaultValue
+		}
+		return strconv.FormatInt(val, 10)
 	}
 }
 
@@ -3626,6 +3638,23 @@ Disabled if the value is less or equal to 0.`,
 		Export: false,
 	}
 	p.MetaCacheFillTimeout.Init(base.mgr)
+	p.MetaCacheEvictionEnabled = ParamItem{
+		Key:          "proxy.metaCache.evictionEnabled",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Doc:          "Enable bounded S3-FIFO eviction for Proxy MetaCache. Set to false to roll back immediately to unbounded caching.",
+		Export:       false,
+	}
+	p.MetaCacheEvictionEnabled.Init(base.mgr)
+	p.MetaCacheMaxCollections = ParamItem{
+		Key:          "proxy.metaCache.maxCollections",
+		Version:      "3.1.0",
+		DefaultValue: "100000",
+		Doc:          "Maximum number of collection entries cached in Proxy MetaCache when evictionEnabled is true. Set to 0 to disable the collection count limit.",
+		Formatter:    nonNegativeProxyLimitFormatter("100000"),
+		Export:       false,
+	}
+	p.MetaCacheMaxCollections.Init(base.mgr)
 	p.GracefulStopTimeout = ParamItem{
 		Key:          "proxy.gracefulStopTimeout",
 		Version:      "2.3.7",

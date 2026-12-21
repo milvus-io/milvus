@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"testing"
 	"time"
 
@@ -2879,4 +2880,44 @@ func TestLoadSequenceQueueEnabled(t *testing.T) {
 	assert.False(t, item.GetAsBool())
 	require.NoError(t, pt.Remove(item.Key))
 	assert.True(t, item.GetAsBool())
+}
+
+func TestProxyMetaCacheParams(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	var cfg proxyConfig
+	cfg.init(base)
+
+	// Verify refreshable tags on bounded MetaCache parameters.
+	cfgType := reflect.TypeOf(&cfg).Elem()
+	for _, fieldName := range []string{
+		"MetaCacheEvictionEnabled",
+		"MetaCacheMaxCollections",
+	} {
+		field, ok := cfgType.FieldByName(fieldName)
+		require.True(t, ok, fieldName)
+		assert.Equal(t, "true", field.Tag.Get("refreshable"), fieldName)
+	}
+
+	// Defaults.
+	assert.Equal(t, "proxy.metaCache.evictionEnabled", cfg.MetaCacheEvictionEnabled.Key)
+	assert.False(t, cfg.MetaCacheEvictionEnabled.GetAsBool())
+	assert.Equal(t, "proxy.metaCache.maxCollections", cfg.MetaCacheMaxCollections.Key)
+	assert.Equal(t, int64(100000), cfg.MetaCacheMaxCollections.GetAsInt64())
+
+	// Toggle evictionEnabled dynamically.
+	require.NoError(t, base.Save(cfg.MetaCacheEvictionEnabled.Key, "true"))
+	assert.True(t, cfg.MetaCacheEvictionEnabled.GetAsBool())
+	require.NoError(t, base.Save(cfg.MetaCacheEvictionEnabled.Key, "false"))
+	assert.False(t, cfg.MetaCacheEvictionEnabled.GetAsBool())
+
+	// maxCollections allows 0 (disabled) and rejects negatives / non-integers.
+	require.NoError(t, base.Save(cfg.MetaCacheMaxCollections.Key, "0"))
+	assert.Equal(t, int64(0), cfg.MetaCacheMaxCollections.GetAsInt64())
+	require.NoError(t, base.Save(cfg.MetaCacheMaxCollections.Key, strconv.FormatInt(500, 10)))
+	assert.Equal(t, int64(500), cfg.MetaCacheMaxCollections.GetAsInt64())
+	for _, bad := range []string{"-1", "-100", "invalid"} {
+		require.NoError(t, base.Save(cfg.MetaCacheMaxCollections.Key, bad))
+		assert.Equal(t, int64(100000), cfg.MetaCacheMaxCollections.GetAsInt64(), "maxCollections=%s", bad)
+	}
 }
