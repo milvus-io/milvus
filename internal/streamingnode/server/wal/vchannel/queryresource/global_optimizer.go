@@ -66,13 +66,27 @@ func (o globalOptimizer) optimizeAdvancedSearch(ctx context.Context, req *intern
 	if err != nil {
 		return optimizer.SearchOptimization{}, err
 	}
-	if err := o.optimizeRequests(ctx, requests); err != nil {
+	// Compact in order without losing the skipped positions in the parent.
+	active := requests[:0]
+	for i, sub := range req.GetSubReqs() {
+		if !sub.GetSkip() {
+			active = append(active, requests[i])
+		}
+	}
+	if len(active) == 0 {
+		return optimizer.SearchOptimization{Skip: true}, nil
+	}
+	if err := o.optimizeRequests(ctx, active); err != nil {
 		return optimizer.SearchOptimization{}, err
 	}
-	for i, sub := range req.GetSubReqs() {
-		if err := sharedviewquery.UpdateSubSearchRequest(sub, requests[i], false); err != nil {
+	for _, sub := range req.GetSubReqs() {
+		if sub.GetSkip() {
+			continue
+		}
+		if err := sharedviewquery.UpdateSubSearchRequest(sub, active[0], false); err != nil {
 			return optimizer.SearchOptimization{}, err
 		}
+		active = active[1:]
 	}
 	return optimizer.SearchOptimization{}, nil
 }

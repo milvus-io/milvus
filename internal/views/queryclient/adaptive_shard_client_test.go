@@ -484,7 +484,7 @@ func TestAdaptiveTwoStageAndRetainedWinner(t *testing.T) {
 				return nil, ctx.Err()
 			}
 		}
-		response := twoStageResponse(shard)
+		response := twoStageResponse(t, shard)
 		response.Primary.Plan.WorkNodes = response.Primary.Plan.WorkNodes[:1]
 		response.Primary.Plan.Mvcc.TransformingTimetick = uint64(shard.ReplicaID * 100)
 		response.Primary.Plan.GetLegacySearchRequest().CollectSearchReadUsage = req.GetLegacySearchRequest().GetCollectSearchReadUsage()
@@ -1601,7 +1601,7 @@ func TestMirrorAndHedgeCompeteForOneExtraAttempt(t *testing.T) {
 func TestMirrorSearchKeepsFilterResultsWithWinner(t *testing.T) {
 	enableTwoStageSearch(t)
 	planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
-		resp := twoStageResponse(shard)
+		resp := twoStageResponse(t, shard)
 		resp.Primary.Plan.GetLegacySearchRequest().PlaceholderGroup = []byte("optimized")
 		resp.Primary.Plan.Version.QueryVersion = 1
 		resp.Primary.Plan.WorkNodes = resp.Primary.Plan.WorkNodes[:1]
