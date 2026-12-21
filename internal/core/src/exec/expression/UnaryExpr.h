@@ -1127,6 +1127,20 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     std::optional<VectorPtr>
     ExecFMPatternCandidates(EvalCtx& context);
 
+    bool
+    SupportsJsonStatsIntegerPath() const override;
+
+    void
+    PrefetchJsonStatsPath(index::JsonKeyStats& stats,
+                          const std::string& pointer) const override;
+
+    bool
+    EvalJsonStatsArrayPrefixes(index::JsonKeyStats& stats,
+                               const std::string& pointer,
+                               proto::plan::OpType op,
+                               TargetBitmapView result,
+                               TargetBitmapView validity);
+
     void
     PrefetchRawData() override;
 
