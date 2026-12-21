@@ -46,6 +46,9 @@ type AssignmentService interface {
 	// Pass assignment.WithFreshRead() to force reading the latest state from the coord.
 	GetReplicateConfiguration(ctx context.Context, opts ...assignment.GetReplicateConfigurationOpt) (*replicateutil.ConfigHelper, error)
 
+	// TryGetLatestAssignments returns nil without waiting if discovery hasn't published its first snapshot.
+	TryGetLatestAssignments() (*types.VersionedStreamingNodeAssignments, error)
+
 	// GetLatestAssignments returns the latest assignment discovery result.
 	GetLatestAssignments(ctx context.Context) (*types.VersionedStreamingNodeAssignments, error)
 

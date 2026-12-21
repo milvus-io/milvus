@@ -22,22 +22,31 @@ import "context"
 // backoff. The callback must not perform any mutation.
 type ReadRetry func(context.Context, func(context.Context) error) error
 
-// DMLReadRetry runs a read retry loop without retaining a DML execution slot
-// during readiness waits. Each read callback and the caller's continuation run
-// with a slot. This is a serial, task-local boundary, not a goroutine executor.
-type DMLReadRetry func(context.Context, ReadRetry, func(context.Context) error) error
+// DMLExecutionSlot belongs to a single task. Its callbacks are synchronous;
+// a child query or a nested wait must not release the same slot again.
+type DMLExecutionSlot interface {
+	RetryRead(context.Context, ReadRetry, func(context.Context) error) error
+	WaitForWriter(context.Context, func(context.Context) error) error
+}
 
-type dmlReadRetryKey struct{}
+type dmlExecutionSlotKey struct{}
 
-func WithDMLReadRetry(ctx context.Context, run DMLReadRetry) context.Context {
-	return context.WithValue(ctx, dmlReadRetryKey{}, run)
+func WithDMLExecutionSlot(ctx context.Context, slot DMLExecutionSlot) context.Context {
+	return context.WithValue(ctx, dmlExecutionSlotKey{}, slot)
 }
 
 func RunDMLReadRetry(ctx context.Context, retry ReadRetry, read func(context.Context) error) error {
-	if run, ok := ctx.Value(dmlReadRetryKey{}).(DMLReadRetry); ok {
-		// Child query tasks must not borrow or release their parent's DML slot.
-		ctx = context.WithValue(ctx, dmlReadRetryKey{}, nil)
-		return run(ctx, retry, read)
+	if slot, ok := ctx.Value(dmlExecutionSlotKey{}).(DMLExecutionSlot); ok {
+		return slot.RetryRead(WithDMLExecutionSlot(ctx, nil), retry, read)
 	}
 	return retry(ctx, read)
+}
+
+// WaitForDMLWriter suspends a scheduled DML task only while it waits for
+// writer discovery. The callback must not perform a read or mutation.
+func WaitForDMLWriter(ctx context.Context, wait func(context.Context) error) error {
+	if slot, ok := ctx.Value(dmlExecutionSlotKey{}).(DMLExecutionSlot); ok {
+		return slot.WaitForWriter(WithDMLExecutionSlot(ctx, nil), wait)
+	}
+	return wait(ctx)
 }

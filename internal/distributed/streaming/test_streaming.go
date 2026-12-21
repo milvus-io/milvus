@@ -201,6 +201,14 @@ func (n *noopWALAccesser) ResolvePChannelInfo(ctx context.Context, vchannel stri
 	}, nil
 }
 
+func (n *noopWALAccesser) WaitForPChannelInfo(_ context.Context, pchannels []string, _ AssignmentWait) (map[string]types.PChannelInfo, error) {
+	infos := make(map[string]types.PChannelInfo, len(pchannels))
+	for _, name := range pchannels {
+		infos[name] = types.PChannelInfo{Name: name, Term: 1, AccessMode: types.AccessModeRW}
+	}
+	return infos, nil
+}
+
 func (n *noopWALAccesser) AppendMessages(ctx context.Context, msgs ...message.MutableMessage) AppendResponses {
 	return n.AppendMessagesWithOptions(ctx, msgs)
 }

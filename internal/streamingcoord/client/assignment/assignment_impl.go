@@ -71,6 +71,18 @@ func (c *AssignmentServiceImpl) GetLatestStreamingVersion(ctx context.Context) (
 	return c.watcher.GetLatestStreamingVersion(ctx)
 }
 
+// TryGetLatestAssignments reads the same immutable session snapshot as
+// GetLatestAssignments, without blocking a caller that holds an execution slot.
+func (c *AssignmentServiceImpl) TryGetLatestAssignments() (*types.VersionedStreamingNodeAssignments, error) {
+	if !c.lifetime.Add(typeutil.LifetimeStateWorking) {
+		return nil, status.NewOnShutdownError("assignment service client is closing")
+	}
+	defer c.lifetime.Done()
+	c.watcher.cond.L.Lock()
+	defer c.watcher.cond.L.Unlock()
+	return c.watcher.routes, nil
+}
+
 // GetLatestAssignments returns the latest assignment discovery result.
 func (c *AssignmentServiceImpl) GetLatestAssignments(ctx context.Context) (*types.VersionedStreamingNodeAssignments, error) {
 	if !c.lifetime.Add(typeutil.LifetimeStateWorking) {

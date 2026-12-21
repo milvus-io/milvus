@@ -58,6 +58,24 @@ func TestResolvePChannelInfo(t *testing.T) {
 	})
 }
 
+func TestWaitForPChannelInfoSupport(t *testing.T) {
+	previous := streaming.WAL()
+	t.Cleanup(func() { streaming.SetWALForTest(previous) })
+	streaming.SetWALForTest(&struct{ streaming.WALAccesser }{})
+	if _, err := streaming.WaitForPChannelInfo(t.Context(), nil, nil); err != nil {
+		t.Fatalf("no channels should require no discovery: %v", err)
+	}
+	if _, err := streaming.WaitForPChannelInfo(t.Context(), vChannels, nil); err == nil {
+		t.Fatal("expected unsupported waiter error")
+	}
+
+	streaming.SetupNoopWALForTest()
+	infos, err := streaming.WaitForPChannelInfo(t.Context(), vChannels, nil)
+	if err != nil || len(infos) != len(vChannels) || infos[vChannels[0]].Term != 1 {
+		t.Fatalf("unexpected writer assignments: %v, %v", infos, err)
+	}
+}
+
 func TestReplicate(t *testing.T) {
 	t.Skip("cat not running without streaming service at background")
 
