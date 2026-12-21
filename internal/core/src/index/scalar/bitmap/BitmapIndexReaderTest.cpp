@@ -180,6 +180,19 @@ TEST(BitmapIndexOwnershipTest, RequestViewsShareKeysAndRetainTheIndex) {
     std::weak_ptr<IIndex> index_lifetime = index;
     auto first = index->CreateReader(nullptr);
     auto second = index->CreateReader(nullptr);
+    const auto* nulls = dynamic_cast<const INullReader*>(first.get());
+    const auto* other = dynamic_cast<const INullReader*>(second.get());
+    ASSERT_NE(nulls, nullptr);
+    ASSERT_NE(other, nullptr);
+    auto shared = nulls->SharedValidity();
+    ASSERT_TRUE(shared.has_value());
+    EXPECT_EQ(shared->kind, ValidityKind::Mixed);
+    ASSERT_NE(shared->bits, nullptr);
+    auto another = other->SharedValidity();
+    ASSERT_TRUE(another.has_value());
+    EXPECT_EQ(shared->bits, another->bits);
+    EXPECT_TRUE((*shared->bits)[0]);
+    EXPECT_FALSE((*shared->bits)[shared->bits->size() - 1]);
     ASSERT_NE(first.get(), second.get());
     EXPECT_EQ(index->Metadata().count, 3);
     EXPECT_TRUE(index->Metadata().caps.cheap_value_lookup);
@@ -245,6 +258,87 @@ TEST(BitmapIndexReaderTest, AdvertisesPrimitivePredicateMatrix) {
     ExpectPredicateProfiles<float>("Float");
     ExpectPredicateProfiles<double>("Double");
     ExpectPredicateProfiles<std::string_view>("Varchar");
+}
+
+TEST(BitmapIndexReaderTest, DenseUnionAcrossBlocksAndTail) {
+    constexpr size_t rows = 1025;
+    BitmapBitsetPostingMap<int64_t> postings;
+    std::vector<int64_t> keys;
+    for (int64_t key = 0; key < 12; ++key) {
+        keys.push_back(key);
+        TargetBitmap bits(rows);
+        for (size_t i = key; i < rows; i += 13) {
+            bits.set(i);
+        }
+        postings.emplace(key, std::move(bits));
+    }
+    auto reader = CreateBitmapIndexReader<int64_t>(
+        std::move(postings),
+        BitmapStorageOptions{.valid_bitset = TargetBitmap(rows, true),
+                             .total_num_rows = rows});
+    auto matches = reader->In(keys.size(), keys.data());
+    for (size_t i = 0; i < rows; ++i) {
+        EXPECT_EQ(bool(matches[i]), i % 13 != 12);
+    }
+}
+
+TEST(BitmapIndexReaderTest, DenseUnionHandlesMissingAndDuplicateKeys) {
+    BitmapBitsetPostingMap<int64_t> postings;
+    for (int64_t key : {1, 2, 3}) {
+        TargetBitmap bits(65);
+        bits.set(key);
+        bits.set(64);
+        postings.emplace(key, std::move(bits));
+    }
+    auto index = CreateBitmapIndex<int64_t>(
+        std::move(postings),
+        BitmapStorageOptions{.valid_bitset = TargetBitmap(65, true),
+                             .total_num_rows = 65,
+                             .value_lookup = false});
+    auto reader = index->CreateReader(nullptr);
+    auto* predicate =
+        dynamic_cast<const IScalarPredicateReader<int64_t>*>(reader.get());
+    ASSERT_NE(predicate, nullptr);
+    const int64_t keys[] = {9, 1, 1, 2, 3};
+    EXPECT_FALSE(predicate->SharedPosting(9));
+    auto posting = predicate->SharedPosting(1);
+    ASSERT_TRUE(posting);
+    EXPECT_EQ(posting, predicate->SharedPosting(1));
+    EXPECT_TRUE(predicate->In(0, nullptr).none());
+    EXPECT_TRUE(predicate->In(1, keys).none());
+    EXPECT_EQ(predicate->In(3, keys).count(), 2);
+    auto hits = predicate->In(5, keys);
+    EXPECT_EQ(hits.count(), 4);
+    EXPECT_TRUE(hits[64]);
+    EXPECT_EQ(predicate->NotIn(5, keys).count(), 61);
+    reader.reset();
+    index.reset();
+    EXPECT_EQ(posting->count(), 2);
+    EXPECT_TRUE((*posting)[64]);
+}
+
+TEST(BitmapIndexReaderTest, SingleRoaringPostingRequiresExactValidityCoverage) {
+    for (bool covers : {false, true}) {
+        BitmapRoaringPostingMap<int64_t> postings;
+        postings[1].add(0);
+        TargetBitmap valid(3, false);
+        valid.set(0);
+        if (!covers)
+            valid.set(2);
+        auto index = CreateBitmapIndex<int64_t>(
+            std::move(postings),
+            BitmapStorageOptions{.valid_bitset = std::move(valid),
+                                 .total_num_rows = 3});
+        auto reader = index->CreateReader(nullptr);
+        auto* predicate =
+            dynamic_cast<const IScalarPredicateReader<int64_t>*>(reader.get());
+        ASSERT_NE(predicate, nullptr);
+        const int64_t keys[] = {9, 1};
+        EXPECT_EQ(bool(predicate->SharedPosting(1)), covers);
+        EXPECT_TRUE(predicate->In(1, keys).none());
+        EXPECT_EQ(predicate->In(2, keys).count(), 1);
+        EXPECT_EQ(predicate->NotIn(2, keys).count(), covers ? 0 : 1);
+    }
 }
 
 TEST(BitmapIndexReaderTest, ProvidesInt64Queries) {
@@ -470,6 +564,25 @@ TEST(BitmapIndexReaderTest, ArrayRangeKeepsForwardSemantics) {
                 expected);
 }
 
+TEST(BitmapIndexReaderTest, SinglePostingIgnoresNaN) {
+    BitmapRoaringPostingMap<double> postings;
+    postings[1.0].add(0);
+    TargetBitmap valid(2, false);
+    valid.set(0);
+    auto reader = CreateBitmapIndexReader<double>(
+        std::move(postings),
+        BitmapStorageOptions{.valid_bitset = valid.clone(),
+                             .total_num_rows = 2,
+                             .value_type = DataType::DOUBLE});
+    const std::array<double, 2> mixed{std::numeric_limits<double>::quiet_NaN(),
+                                      1.0};
+    EXPECT_FALSE(reader->SharedPosting(mixed[0]));
+    EXPECT_TRUE(reader->SharedPosting(1.0));
+    EXPECT_TRUE(reader->In(1, mixed.data()).none());
+    EXPECT_TRUE(reader->In(2, mixed.data()) == valid);
+    EXPECT_TRUE(reader->NotIn(1, mixed.data()) == valid);
+}
+
 TEST(BitmapIndexReaderTest, NaNQueriesFollowIEEE754Semantics) {
     constexpr size_t kRows = 4;  // rows 0=1.0, 1=2.0, 2=3.0, 3=NULL
     const double nan = std::numeric_limits<double>::quiet_NaN();
@@ -485,6 +598,7 @@ TEST(BitmapIndexReaderTest, NaNQueriesFollowIEEE754Semantics) {
     auto check_reader = [&](const BitmapIndexReader<double>& reader) {
         const std::array<double, 2> mixed{1.0, nan};
         const std::array<double, 2> all_nan{nan, nan};
+        EXPECT_FALSE(reader.SharedPosting(nan));
         EXPECT_TRUE(reader.In(mixed.size(), mixed.data()) == row0);
         EXPECT_TRUE(reader.In(all_nan.size(), all_nan.data()) == empty);
         EXPECT_TRUE(reader.NotIn(mixed.size(), mixed.data()) ==

@@ -976,7 +976,10 @@ PhyTermFilterExpr::ExecVisitorImplForIndex() {
             TargetBitmap(real_batch_size, false),
             TargetBitmap(real_batch_size, true));
     }
-    auto res = ProcessIndexChunks<ReaderType>(execute_sub_batch, args->values_);
+    const auto* point =
+        args->values_.size() == 1 ? args->values_.data() : nullptr;
+    auto res = ProcessIndexChunksImpl<ReaderType>(
+        execute_sub_batch, false, point, args->values_);
     AssertInfo(res->size() == real_batch_size,
                "internal error: expr processed rows {} not equal "
                "expect batch size {}",
@@ -1022,7 +1025,12 @@ PhyTermFilterExpr::ExecVisitorImplForIndex<bool>() {
             TargetBitmap(real_batch_size, false),
             TargetBitmap(real_batch_size, true));
     }
-    auto res = ProcessIndexChunks<bool>(execute_sub_batch, args->values_);
+    const auto* point =
+        args->values_.size() == 1
+            ? reinterpret_cast<const bool*>(args->values_.data())
+            : nullptr;
+    auto res = ProcessIndexChunksImpl<bool>(
+        execute_sub_batch, false, point, args->values_);
     return res;
 }
 

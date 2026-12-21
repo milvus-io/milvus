@@ -75,6 +75,21 @@ ConvertPredicateToFilteredBitset(TargetBitmapView data,
     return false;
 }
 
+// A complete column starts on a word boundary. Fold UNKNOWN into the
+// exclusion mask without scanning for all-valid or materializing validity.
+void
+ConvertPredicateToFilteredBitset(ColumnVector& column) {
+    TargetBitmapView data(column.MutableRawData(), column.size());
+    if (column.GetValidityKind() == ValidityKind::AllValid) {
+        data.flip();
+        return;
+    }
+    for (size_t i = 0; i < data.size_in_elements(); ++i) {
+        data.data()[i] = ~(data.data()[i] & column.ValidityWord(i));
+    }
+    column.SetValidity({ValidityKind::AllValid});
+}
+
 PhyFilterBitsNode::PhyFilterBitsNode(
     int32_t operator_id,
     DriverContext* driverctx,
@@ -260,8 +275,7 @@ PhyFilterBitsNode::GetOutput() {
 
         auto col_vec_size = col_vec->size();
         TargetBitmapView view(col_vec->GetRawData(), col_vec_size);
-        TargetBitmapView valid_view(col_vec->GetValidRawData(), col_vec_size);
-        ConvertPredicateToFilteredBitset(view, valid_view, col_vec_size);
+        ConvertPredicateToFilteredBitset(*col_vec);
         num_processed_rows_ = col_vec_size;
 
         AssertInfo(col_vec_size == need_process_rows_,
@@ -277,7 +291,8 @@ PhyFilterBitsNode::GetOutput() {
                     *expr_cache_key_);
                 ExprResCacheManager::Value v;
                 v.result = std::make_shared<TargetBitmap>(view);
-                v.valid_result = std::make_shared<TargetBitmap>(valid_view);
+                v.valid_result =
+                    std::make_shared<TargetBitmap>(col_vec_size, true);
                 v.active_count = need_process_rows_;
                 ExprResCacheManager::Instance().Put(key, v);
             });
@@ -290,6 +305,14 @@ PhyFilterBitsNode::GetOutput() {
 
         return std::make_shared<RowVector>(std::move(col_res));
     }
+
+    // The loop appends one batch at a time until the bitmaps cover the
+    // remaining rows. Appending past capacity reallocates to the exact new
+    // size and copies the whole prefix, so reserve the final size once.
+    const auto rows_to_process = static_cast<size_t>(
+        std::max<int64_t>(need_process_rows_ - num_processed_rows_, 0));
+    bitset.reserve(rows_to_process);
+    valid_bitset.reserve(rows_to_process);
 
     while (num_processed_rows_ < need_process_rows_) {
         exprs_->Eval(0, 1, true, eval_ctx, results_);

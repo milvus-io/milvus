@@ -93,6 +93,7 @@ struct InvertedIndexStorage {
     // into `valid_bitmap_` when null elements are present.
     bool all_valid_{false};
     TargetBitmap valid_bitmap_;
+    ValidityKind validity_kind_;
     std::shared_ptr<const TargetBitmap> json_exists;
     DataType value_type_{DataType::NONE};
     bool nested_{false};
@@ -204,6 +205,14 @@ class InvertedIndexReader final
 
     TargetBitmap
     IsNotNull() const override;
+
+    std::optional<BitmapValidity>
+    SharedValidity() const override {
+        const auto& pin = GetStorage();
+        return BitmapValidity::Share(
+            pin->validity_kind_,
+            std::shared_ptr<const TargetBitmap>(pin, &pin->valid_bitmap_));
+    }
 
  private:
     friend class InvertedIndex<T>;
