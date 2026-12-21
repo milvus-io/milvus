@@ -41,6 +41,7 @@
 #include "segcore/SegmentGrowingImpl.h"
 #include "segcore/Utils.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
+#include "mmap/ColumnGetter.h"
 #include "mmap/ChunkedColumn.h"
 #include "test_utils/cachinglayer_test_utils.h"
 #include "test_utils/DataGen.h"
@@ -669,6 +670,47 @@ TYPED_TEST(SegmentChunkReaderScalarTest,
 }
 
 TYPED_TEST(SegmentChunkReaderScalarTest,
+           ScalarGetterReusesTakeWithoutHoldingPins) {
+    using T = typename TestFixture::T;
+    for (const auto policy :
+         {GetterPinPolicy::Auto, GetterPinPolicy::Transient}) {
+        for (const bool nullable : {false, true}) {
+            auto schema = std::make_shared<Schema>();
+            auto field =
+                schema->AddDebugField("value", TypeParam::TypeKind, nullable);
+            auto stats = std::make_shared<ReaderStats>();
+            auto column =
+                this->MakeColumn((*schema)[field], {5, 0, 3, 9}, stats);
+            ASSERT_NE(column, nullptr);
+            ColumnGetter<T> getter(nullptr, *column, policy);
+            EXPECT_EQ(stats->takes, 0);
+            EXPECT_EQ(getter.GetOwn(3), TestFixture::Value(3));
+            // The next lookup in the same Cell must pin again. A failed pin
+            // must not invalidate the reusable result or hide the failure.
+            stats->fail_pin = true;
+            EXPECT_THROW(getter.GetOwn(4), SegcoreError);
+            stats->fail_pin = false;
+            for (const auto row : {4, 8, 3, 6, 14, 6}) {
+                const auto value = policy == GetterPinPolicy::Auto
+                                       ? getter.Get(row)
+                                       : getter.GetOwn(row);
+                if (nullable && (row == 6 || row == 14)) {
+                    EXPECT_FALSE(value.has_value());
+                } else {
+                    EXPECT_EQ(value, TestFixture::Value(row));
+                }
+            }
+            EXPECT_EQ(stats->takes, 1);
+            EXPECT_EQ(stats->pins, 7);
+            column->ManualEvictCache();
+            EXPECT_TRUE(this->lifetimes_[0].expired());
+            EXPECT_TRUE(this->lifetimes_[2].expired());
+            EXPECT_TRUE(this->lifetimes_[3].expired());
+        }
+    }
+}
+
+TYPED_TEST(SegmentChunkReaderScalarTest,
            ContinuousScanRetainsOnlyCurrentCellWithExplicitPolicy) {
     auto schema = std::make_shared<Schema>();
     auto pk = schema->AddDebugField("pk", DataType::INT64);
@@ -736,8 +778,7 @@ TEST_P(SegmentChunkReaderStringTest, StringAccessorsUseBoundSnapshot) {
     }
     Evaluate(*expression, 8192);
     Evaluate(*expression, 8194);
-    auto getter =
-        snapshot.GetColumn(field_)->OpenGetter<std::string_view>(nullptr);
+    ColumnGetter<std::string_view> getter(nullptr, *snapshot.GetColumn(field_));
     Check(getter.Get(8192), 8192);
     exec::OffsetVector offsets{8198, 0, 8198};
     Evaluate(*expression, 0, &offsets);
@@ -883,7 +924,7 @@ TEST_P(SegmentChunkReaderStringTest,
 
 TEST_P(SegmentChunkReaderStringTest, RandomGetterKeepsBorrowedDataPinned) {
     {
-        auto getter = column_->OpenGetter<std::string_view>(nullptr);
+        ColumnGetter<std::string_view> getter(nullptr, *column_);
         auto value = getter.Get(8192);
         column_->ManualEvictCache();
         EXPECT_FALSE(lifetimes_[1].expired());

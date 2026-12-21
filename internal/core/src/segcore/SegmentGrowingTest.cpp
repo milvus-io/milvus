@@ -63,6 +63,7 @@
 #include "query/Plan.h"
 #include "query/PlanNode.h"
 #include "query/SearchOnGrowing.h"
+#include "mmap/ColumnGetter.h"
 #include "segcore/ConcurrentVector.h"
 #include "segcore/InsertRecord.h"
 #include "segcore/SegcoreConfig.h"
@@ -153,7 +154,18 @@ TEST(Growing, ColumnReadsOnlyPublishedRowsAcrossBlocks) {
     auto cursor =
         column->Scan(nullptr, ScanOptions::ForData(1, TargetType::Int64));
     ASSERT_TRUE(cursor);
+    ColumnGetter<int64_t> cached(nullptr, *column);
+    ColumnGetter<int64_t> transient(
+        nullptr, *column, GetterPinPolicy::Transient);
     record.ack_responder_->AddSegment(5, 6);
+    // A getter keeps the published prefix it observed when opened, even if
+    // its first access is after another block has become visible.
+    EXPECT_THROW(cached.Get(5), SegcoreError);
+    EXPECT_THROW(transient.GetOwn(5), SegcoreError);
+    EXPECT_THROW(transient.Get(0), SegcoreError);
+    EXPECT_EQ(cached.Get(0), 10);
+    EXPECT_EQ(transient.GetOwn(3), 13);
+    EXPECT_FALSE(transient.GetOwn(1).has_value());
     ScanBatch batch;
     ASSERT_TRUE(cursor->Next(4, ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(batch.row_id_start, 1);
@@ -195,7 +207,7 @@ TEST(Growing, ColumnReadsOnlyPublishedRowsAcrossBlocks) {
     EXPECT_TRUE(owned.data_skipped[1]);
     EXPECT_FALSE(owned.validity[3]);
 
-    auto getter = column->OpenGetter<int64_t>(nullptr);
+    ColumnGetter<int64_t> getter(nullptr, *column);
     EXPECT_EQ(getter.Get(5), 15);
     EXPECT_FALSE(getter.Get(1).has_value());
 }
@@ -207,6 +219,8 @@ TEST(Growing, TextColumnOnlyExposesValidity) {
     InsertRecordGrowing record(schema, 2);
     const auto column = record.get_column(field);
     ASSERT_TRUE(column);
+    const ColumnInterface& logical = *column;
+    EXPECT_THROW(logical.GetChunkReadMode(TargetType::None), SegcoreError);
 
     // Validity reads must not dereference TEXT slots: body access belongs to LOB.
     DataArray data;

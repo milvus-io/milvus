@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "mmap/ColumnGetter.h"
 #include "mmap/VortexColumn.h"
 
 #include <array>
@@ -1207,6 +1208,40 @@ CheckOrderedTake(VortexColumn& column, DataType type, TakePinPolicy policy) {
 
 template <typename T>
 void
+CheckSlicedGetter(VortexColumn& column, DataType type) {
+    const int64_t physical[] = {8, 9, 10, 11, 2, 3, 4, 5};
+    ColumnGetter<T> cached(nullptr, column);
+    const auto first = cached.Get(0);
+    ASSERT_TRUE(first);
+    EXPECT_FALSE(cached.Get(1));
+    const auto second = cached.Get(4);
+    ASSERT_TRUE(second);
+    EXPECT_FALSE(cached.Get(7));
+
+    // Both decoded results must serve new rows without reloading the cells.
+    const int64_t offsets[] = {2, 6};
+    EXPECT_TRUE(column.CellsLoaded(offsets, 2));
+    column.ManualEvictCache();
+    for (const auto row : offsets) {
+        EXPECT_FALSE(column.CellsLoaded(&row, 1));
+        const auto hit = cached.Get(row);
+        ASSERT_TRUE(hit);
+        EXPECT_EQ(std::string_view(*hit), ExpectedString(type, physical[row]));
+        EXPECT_FALSE(column.CellsLoaded(&row, 1));
+    }
+    EXPECT_EQ(std::string_view(*first), ExpectedString(type, physical[0]));
+    EXPECT_EQ(std::string_view(*second), ExpectedString(type, physical[4]));
+
+    ColumnGetter<T> transient(nullptr, column, GetterPinPolicy::Transient);
+    const auto saved = transient.GetOwn(4);
+    ASSERT_TRUE(saved);
+    EXPECT_FALSE(transient.GetOwn(1));
+    column.ManualEvictCache();
+    EXPECT_EQ(std::string_view(*saved), ExpectedString(type, physical[4]));
+}
+
+template <typename T>
+void
 CheckCandidateTake(VortexColumn& column,
                    TakePinPolicy policy,
                    std::vector<int64_t> offsets) {
@@ -1440,8 +1475,7 @@ TEST(VortexColumnTest, MmapScanTakeReloadAndCleanup) {
         const ColumnInterface& logical = column;
         logical.PrefetchFrom(nullptr, 0, nullptr);
         EXPECT_FALSE(column.CellsLoaded(offsets.data(), 1));
-        auto getter = logical.OpenGetter<int32_t>(
-            nullptr, ColumnInterface::GetterPinPolicy::Auto);
+        ColumnGetter<int32_t> getter(nullptr, logical, GetterPinPolicy::Auto);
         EXPECT_EQ(getter.GetOwn(15), 150);
         group->ManualEvictCache();
         // Another row from the same file reuses the getter's decoded values.
@@ -1780,20 +1814,19 @@ TEST(VortexColumnTest, MultiFileTakeAndScan) {
     std::vector<int64_t> offsets{0, 15, 16, 17, 31, 16};
 
     {
-        using Policy = ColumnInterface::GetterPinPolicy;
+        using Policy = GetterPinPolicy;
         for (const auto policy : {Policy::Cache, Policy::Transient}) {
-            EXPECT_THROW(int_column.OpenGetter<double>(nullptr, policy),
+            EXPECT_THROW(ColumnGetter<double>(nullptr, int_column, policy),
                          SegcoreError);
         }
-        auto cached = int_column.OpenGetter<int32_t>(nullptr);
+        ColumnGetter<int32_t> cached(nullptr, int_column);
         EXPECT_EQ(cached.Get(17), 170);
         EXPECT_FALSE(int_column.CellsLoaded(first_file_offset, 1));
         int_column.ManualEvictCache();
         EXPECT_EQ(cached.GetOwn(16), 160);
         EXPECT_FALSE(int_column.CellsLoaded(second_file_offset, 1));
         EXPECT_EQ(cached.Get(1), 10);
-        auto transient =
-            int_column.OpenGetter<int32_t>(nullptr, Policy::Transient);
+        ColumnGetter<int32_t> transient(nullptr, int_column, Policy::Transient);
         EXPECT_THROW(transient.Get(31), SegcoreError);
         EXPECT_EQ(transient.GetOwn(31), 310);
     }
@@ -4410,6 +4443,23 @@ TEST(VortexColumnTest, NullableAllScalarTypesScanCorrectness) {
         for (const auto policy :
              {TakePinPolicy::CurrentCell, TakePinPolicy::Batch}) {
             CheckOrderedTake(column, type, policy);
+        }
+        if (type == DataType::VARCHAR || type == DataType::JSON) {
+            auto first = file_info;
+            first.start_index = 8;
+            first.end_index = 12;
+            auto second = file_info;
+            second.start_index = 2;
+            second.end_index = 6;
+            const auto name = std::to_string(field_id.get());
+            auto group = MakeColumnGroup({first, second}, properties, {name});
+            VortexColumn sliced(
+                field_id, MakeNullableFieldMeta(field_id, type), name, group);
+            if (type == DataType::VARCHAR) {
+                CheckSlicedGetter<std::string_view>(sliced, type);
+            } else {
+                CheckSlicedGetter<Json>(sliced, type);
+            }
         }
         if (type == DataType::JSON) {
             auto pinned = column.StringViews(nullptr, 0);
