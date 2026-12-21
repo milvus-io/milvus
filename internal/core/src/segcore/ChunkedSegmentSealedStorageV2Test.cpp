@@ -8265,8 +8265,8 @@ TEST_F(SourceLocationOutputTest, EnabledLoadKeepsMissingSourceColdWithWarmup) {
     auto plan = segment.PrepareLoadPlan(nullptr);
     EXPECT_TRUE(plan->diff.column_groups_to_load.empty());
     EXPECT_TRUE(plan->diff.column_groups_to_lazyload.empty());
-    const auto estimate = EstimateLoadDiffResources(
-        plan->load_info, plan->diff, plan->fields);
+    const auto estimate =
+        EstimateLoadDiffResources(plan->load_info, plan->diff, plan->fields);
     EXPECT_EQ(estimate.profile.added_usage.memory_bytes, 0);
     EXPECT_EQ(estimate.profile.added_usage.disk_bytes, 0);
     EXPECT_EQ(estimate.profile.private_overhead.memory_bytes, 0);
