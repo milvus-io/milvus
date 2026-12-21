@@ -316,3 +316,8 @@ func (m *MetaCache) SetAfterIdxLookupHookForTest(h func()) func() {
 	m.testHookAfterIdxLookup = h
 	return func() { m.testHookAfterIdxLookup = nil }
 }
+
+func (m *MetaCache) SetAfterTrimBatchHookForTest(h func()) func() {
+	m.testHookAfterTrimBatch = h
+	return func() { m.testHookAfterTrimBatch = nil }
+}

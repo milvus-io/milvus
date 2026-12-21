@@ -281,6 +281,10 @@ type MetaCache struct {
 	// after releasing idxMu.RLock() and before acquiring shard.mu.RLock().
 	testHookAfterIdxLookup func()
 
+	// testHookAfterTrimBatch, when non-nil (tests only), runs in runTrimLoop
+	// right after each bounded shard eviction batch releases its locks.
+	testHookAfterTrimBatch func()
+
 	// On-demand background trimmer state (leaf lock; zero idle goroutines).
 	trimMu        sync.Mutex
 	trimRunning   bool

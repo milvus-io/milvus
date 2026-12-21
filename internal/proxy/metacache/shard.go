@@ -19,6 +19,7 @@ package metacache
 import (
 	"container/list"
 	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 
@@ -159,6 +160,14 @@ type metaCacheShard struct {
 	mainQueue  list.List
 	ghost      ghostQueue
 
+	// Multi-batch trim state (protected by mu):
+	// trimTarget preserves the 95% low watermark across bounded batches so
+	// trimming converges all the way to lowWatermark rather than stopping at cap.
+	// zeroEvictBatches counts consecutive scan-budget-exhausted batches with zero
+	// evictions so sustained between-batch re-heating cannot livelock trimming.
+	trimTarget       int64
+	zeroEvictBatches int
+
 	// Map shrink peak watermarks
 	peakCollLen int
 	peakPartLen int
@@ -197,17 +206,39 @@ type metaCachePolicy struct {
 	shardMaxEntries int64
 }
 
+func parseMetaCacheBool(v string) bool {
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return false
+	}
+	return b
+}
+
+func parseMetaCacheInt64(v string) int64 {
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
 func loadMetaCachePolicy() metaCachePolicy {
 	cfg := &paramtable.Get().ProxyCfg
-	enabled1 := cfg.MetaCacheEvictionEnabled.GetAsBool()
+	// Read via GetValue() instead of GetAsBool()/GetAsInt64() so we bypass
+	// config.Manager's typed configCache. During an etcd CREATE event, exact
+	// watchers fire before the manager's prefix cache-reset handler; if a
+	// concurrent reader re-cached the default "false" before keySourceMap was
+	// updated, GetAsBool() would read stale "false" whereas GetValue() reads
+	// the already-published keySourceMap/source directly.
+	enabled1 := parseMetaCacheBool(cfg.MetaCacheEvictionEnabled.GetValue())
 	if !enabled1 {
 		return metaCachePolicy{}
 	}
-	maxColls1 := cfg.MetaCacheMaxCollections.GetAsInt64()
-	enabled2 := cfg.MetaCacheEvictionEnabled.GetAsBool()
-	maxColls2 := cfg.MetaCacheMaxCollections.GetAsInt64()
+	maxColls1 := parseMetaCacheInt64(cfg.MetaCacheMaxCollections.GetValue())
+	enabled2 := parseMetaCacheBool(cfg.MetaCacheEvictionEnabled.GetValue())
+	maxColls2 := parseMetaCacheInt64(cfg.MetaCacheMaxCollections.GetValue())
 	if !enabled2 || maxColls1 != maxColls2 {
-		// Mid-transition config change observed; skip eviction on this write
+		// Mid-transition config change observed; skip eviction on this pass
 		// rather than evicting with a torn pair.
 		return metaCachePolicy{}
 	}
@@ -257,8 +288,8 @@ func recordEvictionMetric(cacheType, reason string) {
 // low-watermark hysteresis, self-eviction protection for keepID, and bounded
 // per-call work (at most maxEvict evictions and maxScanSteps queue steps) so
 // idxMu + shard.mu are never held for long even under large backlogs.
-// Returns the number of evicted collections and whether the shard still exceeds
-// its configured cap with evictable entries remaining for background trimming.
+// Returns the number of evicted collections and whether the shard still needs
+// additional bounded batches to converge to its 95% low-watermark target.
 // Caller must hold idxMu.Lock() and shard.mu.Lock() (in that exact order).
 func (m *MetaCache) evictShardBoundedLocked(
 	shard *metaCacheShard,
@@ -268,16 +299,42 @@ func (m *MetaCache) evictShardBoundedLocked(
 ) (evictedCount int, remaining bool) {
 	policy := loadMetaCachePolicy()
 	if !policy.evictionEnabled || policy.shardMaxEntries <= 0 {
-		return 0, false
-	}
-	if int64(len(shard.collections)) <= policy.shardMaxEntries {
+		shard.trimTarget = 0
+		shard.zeroEvictBatches = 0
 		return 0, false
 	}
 
-	targetEntries := lowWatermark(policy.shardMaxEntries)
+	curLen := int64(len(shard.collections))
+	wm := lowWatermark(policy.shardMaxEntries)
+	if curLen > policy.shardMaxEntries {
+		shard.trimTarget = wm
+	} else if shard.trimTarget > 0 {
+		if curLen <= wm {
+			shard.trimTarget = 0
+			shard.zeroEvictBatches = 0
+			return 0, false
+		}
+		if wm < shard.trimTarget {
+			shard.trimTarget = wm
+		}
+		if curLen <= shard.trimTarget {
+			shard.trimTarget = 0
+			shard.zeroEvictBatches = 0
+			return 0, false
+		}
+	} else {
+		shard.zeroEvictBatches = 0
+		return 0, false
+	}
+
+	targetEntries := shard.trimTarget
 	ghostCap := computeGhostCapacity(policy.shardMaxEntries)
 	targetSmallEntries := max(int64(1), targetEntries/10)
 	scanSteps := 0
+	// After s3fifoMaxFreq+1 consecutive scan-exhausted batches with 0 evictions
+	// (continuous full-set re-heating between batches), force direct head eviction
+	// for this batch so convergence is strictly guaranteed.
+	forceEvict := shard.zeroEvictBatches >= int(s3fifoMaxFreq)+1
 
 	hasEvictable := func() bool {
 		return len(shard.collections) > 0 && (keepID == 0 || len(shard.collections) != 1 || shard.collections[keepID] == nil)
@@ -292,17 +349,17 @@ func (m *MetaCache) evictShardBoundedLocked(
 
 		var evicted bool
 		if preferSmall {
-			evicted, _ = m.evictOneFromSmallLocked(shard, keepID, ghostCap, &scanSteps, maxScanSteps)
+			evicted, _ = m.evictOneFromSmallLocked(shard, keepID, ghostCap, forceEvict, &scanSteps, maxScanSteps)
 			if !evicted && scanSteps < maxScanSteps {
-				evicted = m.evictOneFromMainLocked(shard, keepID, &scanSteps, maxScanSteps)
+				evicted = m.evictOneFromMainLocked(shard, keepID, forceEvict, &scanSteps, maxScanSteps)
 			}
 		} else {
-			evicted = m.evictOneFromMainLocked(shard, keepID, &scanSteps, maxScanSteps)
+			evicted = m.evictOneFromMainLocked(shard, keepID, forceEvict, &scanSteps, maxScanSteps)
 			if !evicted && scanSteps < maxScanSteps {
 				var promoted bool
-				evicted, promoted = m.evictOneFromSmallLocked(shard, keepID, ghostCap, &scanSteps, maxScanSteps)
+				evicted, promoted = m.evictOneFromSmallLocked(shard, keepID, ghostCap, forceEvict, &scanSteps, maxScanSteps)
 				if !evicted && promoted && scanSteps < maxScanSteps {
-					evicted = m.evictOneFromMainLocked(shard, keepID, &scanSteps, maxScanSteps)
+					evicted = m.evictOneFromMainLocked(shard, keepID, forceEvict, &scanSteps, maxScanSteps)
 				}
 			}
 		}
@@ -313,19 +370,33 @@ func (m *MetaCache) evictShardBoundedLocked(
 	}
 
 	shard.maybeShrinkMapsLocked()
-	remaining = int64(len(shard.collections)) > policy.shardMaxEntries && hasEvictable()
-	return evictedCount, remaining
+
+	stillNeedsTrim := int64(len(shard.collections)) > targetEntries && hasEvictable()
+	if !stillNeedsTrim {
+		shard.trimTarget = 0
+		shard.zeroEvictBatches = 0
+		return evictedCount, false
+	}
+
+	if evictedCount > 0 {
+		shard.zeroEvictBatches = 0
+	} else if scanSteps >= maxScanSteps {
+		shard.zeroEvictBatches++
+	}
+	return evictedCount, true
 }
 
 func (m *MetaCache) evictOneFromSmallLocked(
 	shard *metaCacheShard,
 	keepID typeutil.UniqueID,
 	ghostCap int,
+	forceEvict bool,
 	scanSteps *int,
 	maxScanSteps int,
 ) (evicted bool, promoted bool) {
 	skippedKeep := false
 	for shard.smallQueue.Len() > 0 && *scanSteps < maxScanSteps {
+		*scanSteps++
 		elem := shard.smallQueue.Front()
 		node := elem.Value.(*cacheNode)
 		if node.info.CollID == keepID {
@@ -333,12 +404,10 @@ func (m *MetaCache) evictOneFromSmallLocked(
 				return false, promoted
 			}
 			skippedKeep = true
-			*scanSteps++
 			shard.smallQueue.MoveToBack(elem)
 			continue
 		}
-		*scanSteps++
-		if node.freq.Load() > 0 {
+		if !forceEvict && node.freq.Load() > 0 {
 			shard.smallQueue.Remove(elem)
 			node.freq.Store(0)
 			node.queueKind = queueMain
@@ -357,13 +426,15 @@ func (m *MetaCache) evictOneFromSmallLocked(
 func (m *MetaCache) evictOneFromMainLocked(
 	shard *metaCacheShard,
 	keepID typeutil.UniqueID,
+	forceEvict bool,
 	scanSteps *int,
 	maxScanSteps int,
 ) bool {
-	if shard.mainQueue.Len() == 0 {
+	if shard.mainQueue.Len() == 0 || *scanSteps >= maxScanSteps {
 		return false
 	}
 	if shard.mainQueue.Len() == 1 && shard.mainQueue.Front().Value.(*cacheNode).info.CollID == keepID {
+		*scanSteps++
 		return false
 	}
 	maxMainSteps := (int(s3fifoMaxFreq) + 1) * shard.mainQueue.Len()
@@ -375,10 +446,12 @@ func (m *MetaCache) evictOneFromMainLocked(
 			shard.mainQueue.MoveToBack(elem)
 			continue
 		}
-		if freq := node.freq.Load(); freq > 0 {
-			node.freq.Store(freq - 1)
-			shard.mainQueue.MoveToBack(elem)
-			continue
+		if !forceEvict {
+			if freq := node.freq.Load(); freq > 0 {
+				node.freq.Store(freq - 1)
+				shard.mainQueue.MoveToBack(elem)
+				continue
+			}
 		}
 		m.evictCollectionEntryLocked(shard, node.info.CollID, metrics.MetaCacheEvictReasonCap)
 		return true
@@ -434,11 +507,12 @@ func (m *MetaCache) runTrimLoop() {
 			}
 
 			shard := &m.shards[i]
-			// O(1) fast path: skip shards already within cap without touching idxMu.
+			// O(1) fast path: skip shards already within cap and not mid-trim without touching idxMu.
 			shard.mu.RLock()
-			overCap := int64(len(shard.collections)) > policy.shardMaxEntries
+			curLen := int64(len(shard.collections))
+			needsTrim := curLen > policy.shardMaxEntries || (shard.trimTarget > 0 && curLen > shard.trimTarget)
 			shard.mu.RUnlock()
-			if !overCap {
+			if !needsTrim {
 				continue
 			}
 
@@ -451,6 +525,9 @@ func (m *MetaCache) runTrimLoop() {
 
 			if evicted > 0 {
 				m.reportSizeMetrics()
+			}
+			if h := m.testHookAfterTrimBatch; h != nil {
+				h()
 			}
 			if remaining {
 				more = true

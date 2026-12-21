@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks"
+	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -1517,6 +1518,22 @@ func TestMetaCache_BoundedBatchTrimDoesNotStarveOtherShardReads(t *testing.T) {
 			others = append(others, otherTarget{name: name, alias: alias, id: id})
 		}
 
+		// Pause trimmer deterministically after batch 1 (while shard 0 still has > 2 entries)
+		// to prove cross-shard name/alias reads progress freely DURING active backlog trimming.
+		var batch1Hit atomic.Bool
+		batch1Done := make(chan struct{})
+		releaseBatch2 := make(chan struct{})
+		cleanupHook := cache.SetAfterTrimBatchHookForTest(func() {
+			if batch1Hit.CompareAndSwap(false, true) {
+				close(batch1Done)
+				select {
+				case <-releaseBatch2:
+				case <-cache.stopCh:
+				}
+			}
+		})
+		defer cleanupHook()
+
 		// Continuously read other shards by name & alias (acquiring idxMu.RLock) while shard 0 trims.
 		stopReaders := make(chan struct{})
 		var readHits atomic.Int64
@@ -1558,13 +1575,28 @@ func TestMetaCache_BoundedBatchTrimDoesNotStarveOtherShardReads(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, triggerID, gotID)
 
-		// Wait for bounded background batches to finish converging shard 0.
+		// Wait until batch 1 has run and trimmer is paused mid-trim, then prove
+		// cross-shard reads make progress while shard 0 still has substantial backlog.
+		<-batch1Done
+		shard0.mu.RLock()
+		midTrimLen := len(shard0.collections)
+		shard0.mu.RUnlock()
+		require.Greater(t, midTrimLen, 2, "shard 0 must still be mid-trim when paused after batch 1")
+
+		hitsAtPause := readHits.Load()
+		require.Eventually(t, func() bool {
+			return readHits.Load()-hitsAtPause >= 100
+		}, 5*time.Second, 2*time.Millisecond, "cross-shard name/alias reads must progress while backlog trim is active")
+
+		// Release batch 2+ and wait for shard 0 to converge down to 95% low watermark.
+		close(releaseBatch2)
 		require.Eventually(t, func() bool {
 			shard0.mu.RLock()
 			n := len(shard0.collections)
+			target := shard0.trimTarget
 			shard0.mu.RUnlock()
-			return n <= 2 && !isTrimmerRunningForTest(cache)
-		}, 10*time.Second, 10*time.Millisecond, "shard 0 backlog of 4096 hot entries must converge to <= 2")
+			return n <= int(lowWatermark(2)) && target == 0 && !isTrimmerRunningForTest(cache)
+		}, 10*time.Second, 10*time.Millisecond, "shard 0 backlog of 4096 hot entries must converge to low watermark")
 
 		close(stopReaders)
 		wg.Wait()
@@ -1573,7 +1605,6 @@ func TestMetaCache_BoundedBatchTrimDoesNotStarveOtherShardReads(t *testing.T) {
 			require.NoError(t, rErr)
 		default:
 		}
-		require.Greater(t, readHits.Load(), int64(100), "cross-shard name/alias reads must progress freely during backlog trim")
 		assertCacheInvariants(t, cache)
 	})
 }
@@ -1586,6 +1617,10 @@ func TestMetaCache_TrimmerLifecycleNoGoroutineLeakAndConcurrentClose(t *testing.
 		cfg.MetaCacheMaxCollections.Key:  "100000",
 	})
 
+	mgr := paramtable.GetBaseTable().Manager()
+	baseEnabledSubs := len(mgr.Dispatcher.Get(cfg.MetaCacheEvictionEnabled.Key))
+	baseMaxSubs := len(mgr.Dispatcher.Get(cfg.MetaCacheMaxCollections.Key))
+
 	root := mocks.NewMockMixCoordClient(t)
 	root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).RunAndReturn(
 		func(_ context.Context, req *milvuspb.DescribeCollectionRequest, _ ...grpc.CallOption) (*milvuspb.DescribeCollectionResponse, error) {
@@ -1597,21 +1632,45 @@ func TestMetaCache_TrimmerLifecycleNoGoroutineLeakAndConcurrentClose(t *testing.
 	).Maybe()
 
 	for iter := 0; iter < 10; iter++ {
+		paramtable.Get().Save(cfg.MetaCacheEvictionEnabled.Key, "false")
+		paramtable.Get().Save(cfg.MetaCacheMaxCollections.Key, "100000")
+
 		cache, err := NewMetaCache(root)
 		require.NoError(t, err)
 		require.False(t, isTrimmerRunningForTest(cache), "new MetaCache must have zero idle trimmer goroutines")
+		require.Len(t, mgr.Dispatcher.Get(cfg.MetaCacheEvictionEnabled.Key), baseEnabledSubs+1)
+		require.Len(t, mgr.Dispatcher.Get(cfg.MetaCacheMaxCollections.Key), baseMaxSubs+1)
 
-		// Seed entries across shards so dynamic config flips do real trim work.
+		// Seed entries across shards so dynamic config flips do real multi-batch trim work.
 		for s := 0; s < 16; s++ {
-			for j, id := range idsForShard(s, 10) {
+			for j, id := range idsForShard(s, 80) {
 				cache.SeedCollectionForTest("default", fmt.Sprintf("seed_%d_%d", s, j), id)
 			}
 		}
 
+		// Deterministic barrier: wait until trimmer is actively mid-trim and at least
+		// one fill has executed before racing duplicate Close() calls.
+		var midTrimOnce atomic.Bool
+		midTrimCh := make(chan struct{})
+		cleanupHook := cache.SetAfterTrimBatchHookForTest(func() {
+			if midTrimOnce.CompareAndSwap(false, true) {
+				close(midTrimCh)
+				<-cache.stopCh
+			}
+		})
+
+		// Deterministically enter runTrimLoop and pause right after batch 1.
+		paramtable.Get().Save(cfg.MetaCacheMaxCollections.Key, "64")
+		paramtable.Get().Save(cfg.MetaCacheEvictionEnabled.Key, "true")
+		<-midTrimCh
+
 		stop := make(chan struct{})
+		fillStarted := make(chan struct{})
+		var fillOnce atomic.Bool
+		fillErrCh := make(chan error, 1)
 		var wg sync.WaitGroup
 
-		// Goroutine 1: rapidly toggle dynamic config keys.
+		// Goroutine 1: rapidly toggle dynamic config keys while trimmer is mid-flight.
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -1642,13 +1701,22 @@ func TestMetaCache_TrimmerLifecycleNoGoroutineLeakAndConcurrentClose(t *testing.
 					return
 				default:
 				}
-				_, _ = cache.GetCollectionID(ctx, "default", fmt.Sprintf("lc_%d", i%32))
+				if _, fillErr := cache.GetCollectionID(ctx, "default", fmt.Sprintf("lc_%d", i%32)); fillErr != nil {
+					select {
+					case fillErrCh <- fillErr:
+					default:
+					}
+					return
+				}
+				if fillOnce.CompareAndSwap(false, true) {
+					close(fillStarted)
+				}
 			}
 		}()
 
-		time.Sleep(15 * time.Millisecond)
+		<-fillStarted
 
-		// Concurrently call Close() twice while config toggles & fills are active.
+		// Concurrently call Close() twice while trimmer is paused mid-flight and config toggles & fills are active.
 		var closeWG sync.WaitGroup
 		closeWG.Add(2)
 		go func() {
@@ -1663,8 +1731,344 @@ func TestMetaCache_TrimmerLifecycleNoGoroutineLeakAndConcurrentClose(t *testing.
 
 		close(stop)
 		wg.Wait()
+		cleanupHook()
 
+		select {
+		case fErr := <-fillErrCh:
+			require.NoError(t, fErr)
+		default:
+		}
 		require.False(t, isTrimmerRunningForTest(cache), "trimmer must be stopped after Close()")
+		require.Len(t, mgr.Dispatcher.Get(cfg.MetaCacheEvictionEnabled.Key), baseEnabledSubs,
+			"Close() must unregister evictionEnabled watcher")
+		require.Len(t, mgr.Dispatcher.Get(cfg.MetaCacheMaxCollections.Key), baseMaxSubs,
+			"Close() must unregister maxCollections watcher")
 		assertCacheInvariants(t, cache)
 	}
+}
+
+type testDynamicConfigSource struct {
+	mu   sync.RWMutex
+	name string
+	kvs  map[string]string
+}
+
+func (s *testDynamicConfigSource) GetConfigurations() (map[string]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]string, len(s.kvs))
+	for k, v := range s.kvs {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (s *testDynamicConfigSource) GetConfigurationByKey(key string) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if v, ok := s.kvs[key]; ok {
+		return v, nil
+	}
+	return "", config.ErrKeyNotFound
+}
+
+func (s *testDynamicConfigSource) GetPriority() int                    { return config.HighPriority }
+func (s *testDynamicConfigSource) GetSourceName() string               { return s.name }
+func (s *testDynamicConfigSource) SetEventHandler(config.EventHandler) {}
+func (s *testDynamicConfigSource) SetManager(config.ConfigManager)     {}
+func (s *testDynamicConfigSource) UpdateOptions(config.Options)        {}
+func (s *testDynamicConfigSource) Close()                              {}
+
+func TestMetaCache_EtcdCreateStaleConfigCacheStillTrimsAllShards(t *testing.T) {
+	cfg := &paramtable.Get().ProxyCfg
+	mgr := paramtable.GetBaseTable().Manager()
+
+	// Ensure evictionEnabled is absent from runtime overlays (pure default "false").
+	paramtable.Get().Reset(cfg.MetaCacheEvictionEnabled.Key)
+	saveMetaCacheParams(t, map[string]string{
+		cfg.MetaCacheMaxCollections.Key: "128", // 2 per shard
+	})
+	t.Cleanup(func() {
+		paramtable.Get().Reset(cfg.MetaCacheEvictionEnabled.Key)
+	})
+
+	src := &testDynamicConfigSource{
+		name: fmt.Sprintf("TestEtcdCreateSource_%d", time.Now().UnixNano()),
+		kvs:  map[string]string{},
+	}
+	require.NoError(t, mgr.AddSource(src))
+
+	root := mocks.NewMockMixCoordClient(t)
+	cache, err := NewMetaCache(root)
+	require.NoError(t, err)
+	defer cache.Close()
+
+	// Populate 10 collections into every shard (640 total) while evictionEnabled defaults to false.
+	const perShard = 10
+	for s := 0; s < metaCacheShardCount; s++ {
+		for j, id := range idsForShard(s, perShard) {
+			cache.SeedCollectionForTest("default", fmt.Sprintf("etcd_s%d_%d", s, j), id)
+		}
+	}
+	require.Equal(t, perShard*metaCacheShardCount, cache.CollectionCountForTest())
+
+	formattedKey := config.FormatKey(cfg.MetaCacheEvictionEnabled.Key)
+
+	// Register an exact-key barrier handler AFTER cache.configHandler so that
+	// EventDispatcher runs cache.configHandler BEFORE hitting this barrier, and
+	// CANNOT reach Manager's prefix "" resetConfigCacheFunc until we release it.
+	barrierHit := make(chan struct{})
+	releaseBarrier := make(chan struct{})
+	var barrierOnce atomic.Bool
+	barrierHandler := config.NewHandler(
+		fmt.Sprintf("test.etcd.create.barrier.%p", cache),
+		func(*config.Event) {
+			if barrierOnce.CompareAndSwap(false, true) {
+				close(barrierHit)
+				<-releaseBarrier
+			}
+		},
+	)
+	paramtable.Get().Watch(cfg.MetaCacheEvictionEnabled.Key, barrierHandler)
+	t.Cleanup(func() {
+		paramtable.Get().Unwatch(cfg.MetaCacheEvictionEnabled.Key, barrierHandler)
+		src.mu.Lock()
+		delete(src.kvs, formattedKey)
+		src.mu.Unlock()
+		mgr.OnEvent(&config.Event{
+			EventSource: src.GetSourceName(),
+			EventType:   config.DeleteType,
+			Key:         formattedKey,
+		})
+	})
+
+	// Reproduce exact EtcdSource.update() CREATE interleaving:
+	// 1. Source snapshot publishes formattedKey="true" (keySourceMap NOT updated yet).
+	src.mu.Lock()
+	src.kvs[formattedKey] = "true"
+	src.mu.Unlock()
+	// 2. Pre-dispatch cache eviction runs.
+	mgr.EvictCacheValueByFormat(formattedKey)
+	// 3. Concurrent reader calls GetAsBool() before manager.updateEvent inserts keySourceMap ->
+	//    re-caches stale default false into manager.configCache!
+	require.False(t, cfg.MetaCacheEvictionEnabled.GetAsBool())
+	cachedVal, hasCached := mgr.GetCachedValue(cfg.MetaCacheEvictionEnabled.Key)
+	require.True(t, hasCached)
+	require.Equal(t, false, cachedVal, "manager.configCache must be poisoned with stale false before OnEvent")
+
+	// 4. Fire etcd CREATE event asynchronously; it updates keySourceMap, fires cache.configHandler,
+	//    then blocks at barrierHandler BEFORE prefix resetConfigCacheFunc can clear stale false.
+	eventDone := make(chan struct{})
+	go func() {
+		defer close(eventDone)
+		mgr.OnEvent(&config.Event{
+			EventSource: src.GetSourceName(),
+			EventType:   config.CreateType,
+			Key:         formattedKey,
+			Value:       "true",
+		})
+	}()
+
+	<-barrierHit
+	// Confirm stale false is STILL sitting in manager.configCache while trimmer runs!
+	cachedVal, hasCached = mgr.GetCachedValue(cfg.MetaCacheEvictionEnabled.Key)
+	require.True(t, hasCached)
+	require.Equal(t, false, cachedVal)
+
+	// Even with stale false in configCache and zero subsequent cache misses, all 64 shards must converge!
+	require.Eventually(t, func() bool {
+		return maxShardLenForTest(cache) <= 2 && !isTrimmerRunningForTest(cache)
+	}, 5*time.Second, 10*time.Millisecond, "all 64 shards must converge on first etcd CREATE despite stale false in configCache")
+
+	close(releaseBarrier)
+	<-eventDone
+	require.LessOrEqual(t, cache.CollectionCountForTest(), 128)
+	assertCacheInvariants(t, cache)
+}
+
+func TestMetaCache_CrossBatchPreservesLowWatermark(t *testing.T) {
+	cfg := &paramtable.Get().ProxyCfg
+
+	cases := []struct {
+		name            string
+		shardMaxEntries int64
+		startEntries    int
+		expectedTarget  int64
+	}{
+		{
+			name:            "cap 1562 from 1563 converges to 1483",
+			shardMaxEntries: 1562,
+			startEntries:    1563,
+			expectedTarget:  lowWatermark(1562), // 1483
+		},
+		{
+			name:            "cap 100 from 164 converges to 95",
+			shardMaxEntries: 100,
+			startEntries:    164,
+			expectedTarget:  lowWatermark(100), // 95
+		},
+		{
+			name:            "cap 100 from 163 converges to 95",
+			shardMaxEntries: 100,
+			startEntries:    163,
+			expectedTarget:  lowWatermark(100), // 95
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			saveMetaCacheParams(t, map[string]string{
+				cfg.MetaCacheEvictionEnabled.Key: "true",
+				cfg.MetaCacheMaxCollections.Key:  fmt.Sprintf("%d", tc.shardMaxEntries*metaCacheShardCount),
+			})
+
+			root := mocks.NewMockMixCoordClient(t)
+			cache, err := NewMetaCache(root)
+			require.NoError(t, err)
+			defer cache.Close()
+
+			for i, id := range idsForShard(0, tc.startEntries) {
+				cache.SeedCollectionForTest("default", fmt.Sprintf("wm_%d", i), id)
+			}
+
+			shard := &cache.shards[0]
+			// Batch 1 evicts evictBatchLimit=64 entries and must retain trimTarget + remaining=true
+			// even though len(shard.collections) is now <= shardMaxEntries.
+			cache.idxMu.Lock()
+			shard.mu.Lock()
+			evicted1, rem1 := cache.evictShardBoundedLocked(shard, 0, evictBatchLimit, evictScanBudget)
+			lenAfter1 := len(shard.collections)
+			targetAfter1 := shard.trimTarget
+			shard.mu.Unlock()
+			cache.idxMu.Unlock()
+
+			require.Equal(t, evictBatchLimit, evicted1)
+			require.True(t, rem1, "must keep trimming across batches down to 95%% low watermark")
+			require.Equal(t, tc.startEntries-evictBatchLimit, lenAfter1)
+			require.Equal(t, tc.expectedTarget, targetAfter1)
+
+			// Run remaining batches via scheduleTrim and assert convergence strictly to expectedTarget.
+			cache.scheduleTrim()
+			require.Eventually(t, func() bool {
+				shard.mu.RLock()
+				n := len(shard.collections)
+				target := shard.trimTarget
+				shard.mu.RUnlock()
+				return int64(n) == tc.expectedTarget && target == 0 && !isTrimmerRunningForTest(cache)
+			}, 5*time.Second, 5*time.Millisecond, "must converge strictly to 95%% low watermark %d and reset trimTarget", tc.expectedTarget)
+
+			assertCacheInvariants(t, cache)
+		})
+	}
+}
+
+func TestMetaCache_SustainedReheatBetweenBatchesConverges(t *testing.T) {
+	cfg := &paramtable.Get().ProxyCfg
+	const (
+		shardCap  = int64(512)
+		startSize = 1024
+	)
+	expectedTarget := lowWatermark(shardCap) // 486
+	saveMetaCacheParams(t, map[string]string{
+		cfg.MetaCacheEvictionEnabled.Key: "true",
+		cfg.MetaCacheMaxCollections.Key:  fmt.Sprintf("%d", shardCap*metaCacheShardCount),
+	})
+
+	root := mocks.NewMockMixCoordClient(t)
+	cache, err := NewMetaCache(root)
+	require.NoError(t, err)
+	defer cache.Close()
+
+	// Seed 1,024 entries into shard 0, all in Main with saturated freq=3.
+	for i, id := range idsForShard(0, startSize) {
+		cache.SeedCollectionForTest("default", fmt.Sprintf("reheat_%d", i), id)
+	}
+	shard := &cache.shards[0]
+	shard.mu.Lock()
+	for shard.smallQueue.Len() > 0 {
+		elem := shard.smallQueue.Front()
+		node := elem.Value.(*cacheNode)
+		shard.smallQueue.Remove(elem)
+		node.queueKind = queueMain
+		node.freq.Store(s3fifoMaxFreq)
+		node.elem = shard.mainQueue.PushBack(node)
+	}
+	shard.mu.Unlock()
+
+	// Run bounded batches while re-heating EVERY surviving entry back to freq=3 between batches.
+	const maxBatches = 100
+	converged := false
+	for batch := 0; batch < maxBatches; batch++ {
+		cache.idxMu.Lock()
+		shard.mu.Lock()
+		_, remaining := cache.evictShardBoundedLocked(shard, 0, evictBatchLimit, evictScanBudget)
+		// Re-heat all surviving entries to freq=3 before the next batch (worst-case re-heating).
+		for _, node := range shard.collections {
+			for k := uint32(0); k < s3fifoMaxFreq; k++ {
+				node.touch()
+			}
+		}
+		shard.mu.Unlock()
+		cache.idxMu.Unlock()
+
+		if !remaining {
+			converged = true
+			break
+		}
+	}
+
+	require.True(t, converged, "sustained between-batch re-heating must still converge within bounded batches")
+	shard.mu.RLock()
+	require.Equal(t, int(expectedTarget), len(shard.collections))
+	require.Zero(t, shard.trimTarget)
+	require.Zero(t, shard.zeroEvictBatches)
+	shard.mu.RUnlock()
+	assertCacheInvariants(t, cache)
+}
+
+func TestMetaCache_EvictScanStepsStrictlyBounded(t *testing.T) {
+	root := mocks.NewMockMixCoordClient(t)
+	cache, err := NewMetaCache(root)
+	require.NoError(t, err)
+	defer cache.Close()
+
+	keepID := idsForShard(0, 1)[0]
+	cache.SeedCollectionForTest("default", "only_keep", keepID)
+	shard := &cache.shards[0]
+
+	cache.idxMu.Lock()
+	shard.mu.Lock()
+
+	// Small queue with sole keepID: scanSteps must never exceed maxScanSteps.
+	steps := evictScanBudget
+	evicted, promoted := cache.evictOneFromSmallLocked(shard, keepID, minGhostCapacity, false, &steps, evictScanBudget)
+	require.False(t, evicted)
+	require.False(t, promoted)
+	require.Equal(t, evictScanBudget, steps)
+
+	steps = evictScanBudget - 1
+	evicted, promoted = cache.evictOneFromSmallLocked(shard, keepID, minGhostCapacity, false, &steps, evictScanBudget)
+	require.False(t, evicted)
+	require.False(t, promoted)
+	require.Equal(t, evictScanBudget, steps)
+
+	// Move sole keepID to Main queue and verify identical strict bound.
+	elem := shard.smallQueue.Front()
+	node := elem.Value.(*cacheNode)
+	shard.smallQueue.Remove(elem)
+	node.queueKind = queueMain
+	node.elem = shard.mainQueue.PushBack(node)
+
+	steps = evictScanBudget
+	evicted = cache.evictOneFromMainLocked(shard, keepID, false, &steps, evictScanBudget)
+	require.False(t, evicted)
+	require.Equal(t, evictScanBudget, steps)
+
+	steps = evictScanBudget - 1
+	evicted = cache.evictOneFromMainLocked(shard, keepID, false, &steps, evictScanBudget)
+	require.False(t, evicted)
+	require.Equal(t, evictScanBudget, steps)
+
+	shard.mu.Unlock()
+	cache.idxMu.Unlock()
 }
