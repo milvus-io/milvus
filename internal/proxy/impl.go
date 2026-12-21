@@ -2662,7 +2662,7 @@ func (node *Proxy) Search(ctx context.Context, request *milvuspb.SearchRequest) 
 	isTopkReduce := false
 	isRecallEvaluation := false
 	countFeatures := true
-	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), request.GetSearchParams(), func(ctx context.Context) (bool, error) {
+	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), isSearchIteratorRequest(request), func(ctx context.Context) (bool, error) {
 		rsp, resultSizeInsufficient, isTopkReduce, isRecallEvaluation, err = node.search(ctx, request, reporting, optimizedSearch, false, countFeatures)
 		countFeatures = false
 		if merr.Ok(rsp.GetStatus()) && optimizedSearch && resultSizeInsufficient && isTopkReduce && paramtable.Get().AutoIndexConfig.EnableResultLimitCheck.GetAsBool() {
@@ -2941,7 +2941,7 @@ func (node *Proxy) HybridSearch(ctx context.Context, request *milvuspb.HybridSea
 	resultSizeInsufficient := false
 	isTopkReduce := false
 	countFeatures := true
-	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), nil, func(ctx context.Context) (bool, error) {
+	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), false, func(ctx context.Context) (bool, error) {
 		rsp, resultSizeInsufficient, isTopkReduce, err = node.hybridSearch(ctx, request, reporting, optimizedSearch, countFeatures)
 		countFeatures = false
 		if merr.Ok(rsp.GetStatus()) && optimizedSearch && resultSizeInsufficient && isTopkReduce && paramtable.Get().AutoIndexConfig.EnableResultLimitCheck.GetAsBool() {
@@ -3696,7 +3696,7 @@ func (node *Proxy) Query(ctx context.Context, request *milvuspb.QueryRequest) (r
 	reporting := node.requestUsage()
 	var result *milvuspb.QueryResults
 	var usageBytes querymeter.ReadBytes
-	err := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), request.GetQueryParams(), func(ctx context.Context) (bool, error) {
+	err := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), isQueryIteratorRequest(request), func(ctx context.Context) (bool, error) {
 		var err error
 		result, usageBytes, err = node.executeQuery(ctx, request, reporting)
 		return false, merr.CheckRPCCall(result, err)

@@ -336,7 +336,7 @@ func (t *SearchTask) IsRecallEvaluation() bool {
 
 func (t *SearchTask) CanSkipAllocTimestamp() bool {
 	guarantee := t.request.GetGuaranteeTimestamp()
-	if isSearchIteratorRequest(t.request) {
+	if IsSearchIteratorRequest(t.request) {
 		// Only the first iterator page uses BeginTs as its fixed BarrierMVCC.
 		return guarantee != 0
 	}
@@ -346,14 +346,10 @@ func (t *SearchTask) CanSkipAllocTimestamp() bool {
 	return canSkipTimestampForTTL(t.ctx, t.GetMetaCache(), t.request)
 }
 
-func isSearchIteratorRequest(req *milvuspb.SearchRequest) bool {
+// IsSearchIteratorRequest identifies searches that need a fixed iterator snapshot.
+func IsSearchIteratorRequest(req *milvuspb.SearchRequest) bool {
 	// Hybrid searches use the top-level parameters for ranking.
-	if len(req.GetSubReqs()) > 0 {
-		return false
-	}
-	value, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(IteratorField, req.GetSearchParams())
-	// Match parseSearchInfo's accepted iterator values.
-	return value == "True" || value == "true"
+	return len(req.GetSubReqs()) == 0 && isSearchIterator(req.GetSearchParams())
 }
 
 func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
