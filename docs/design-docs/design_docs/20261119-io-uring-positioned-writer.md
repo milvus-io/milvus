@@ -93,7 +93,9 @@ callback submits batches with at most 64 requests outstanding. It applies
 the configured URGENT, HIGH and LOW weights, then sequence order within
 each class. Unnumbered loads follow numbered ones. Up to 16 of the 64 slots
 can run data syncs. When these slots are busy, other requests can still
-proceed. On equal sequences, an eligible sync takes precedence to release
+proceed. If every pending request is blocked, the scheduler keeps the
+current priority and its remaining quota until a request can run.
+On equal sequences, an eligible sync takes precedence to release
 the file and its admission lease sooner. Each queue preserves FIFO order
 for ties.
 

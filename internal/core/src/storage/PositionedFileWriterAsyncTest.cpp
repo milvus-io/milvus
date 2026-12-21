@@ -739,16 +739,22 @@ TEST_F(PositionedFileWriterAsyncTest, NativeExecutorSupportsReadAndSync) {
         EXPECT_EQ(result, 0);
 }
 
-TEST_F(PositionedFileWriterAsyncTest, SyncLimitLeavesRoomForOtherRequests) {
+TEST_F(PositionedFileWriterAsyncTest, SyncLimitPreservesProgressAndWeights) {
     if (!AsyncFileIO::GetInstance(AsyncFileIO::Backend::IoUring).UsingIoUring())
         GTEST_SKIP() << "io_uring unavailable";
 
+    constexpr int depth = 16;
+    const auto weights = GetLoadSchedulingWeights();
+    SCOPE_EXIT {
+        SetLoadSchedulingWeights(weights[0], weights[1], weights[2]);
+    };
+    // HIGH gets the first 16 syncs, a nop while full, then one more sync.
+    SetLoadSchedulingWeights(32, depth + 2, 1);
     const int gate = eventfd(0, EFD_CLOEXEC);
     ASSERT_GE(gate, 0);
     SCOPE_EXIT {
         close(gate);
     };
-    constexpr int depth = 16;
     std::promise<void> full;
     auto filled = full.get_future();
     native_submitted = &full;
@@ -758,11 +764,14 @@ TEST_F(PositionedFileWriterAsyncTest, SyncLimitLeavesRoomForOtherRequests) {
         for (auto i = r->sq.sqe_head; i != r->sq.sqe_tail; ++i) {
             auto& sqe = r->sq.sqes[i & r->sq.ring_mask];
             if (sqe.opcode == IORING_OP_FSYNC) {
+                const bool low = sqe.off == 1;
                 const auto data = sqe.user_data;
                 io_uring_prep_poll_add(&sqe, sqe.fd, POLLIN);
                 sqe.user_data = data;
                 if (++native_submit_calls == depth)
                     native_submitted->set_value();
+                if (low)
+                    EXPECT_EQ(native_submit_calls.load(), depth + 2);
             }
         }
         return io_uring_submit(r);
@@ -772,7 +781,10 @@ TEST_F(PositionedFileWriterAsyncTest, SyncLimitLeavesRoomForOtherRequests) {
     io_uring_prep_fsync(&sqe, gate, IORING_FSYNC_DATASYNC);
     std::vector<folly::coro::Task<int>> syncs;
     syncs.reserve(2 * depth);
-    for (int i = 0; i < 2 * depth; ++i) syncs.push_back(ring.Submit(sqe, {}));
+    for (int i = 0; i < 2 * depth - 1; ++i)
+        syncs.push_back(ring.Submit(sqe, {}));
+    sqe.off = 1;  // Mark the LOW sync for the submission hook.
+    syncs.push_back(ring.Submit(sqe, {}, {LoadSchedulingPriority::Low, 0}));
     folly::ManualExecutor worker;
     auto blocked = folly::coro::co_withExecutor(
                        &worker, folly::coro::collectAllRange(std::move(syncs)))
