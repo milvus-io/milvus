@@ -35,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
@@ -280,6 +281,14 @@ type MetaCache struct {
 	// after releasing idxMu.RLock() and before acquiring shard.mu.RLock().
 	testHookAfterIdxLookup func()
 
+	// On-demand background trimmer state (leaf lock; zero idle goroutines).
+	trimMu        sync.Mutex
+	trimRunning   bool
+	trimPending   bool
+	closed        bool
+	trimWG        sync.WaitGroup
+	configHandler config.EventHandler
+
 	stopCh    chan struct{}
 	closeOnce sync.Once
 }
@@ -297,6 +306,15 @@ func NewMetaCache(mixCoord types.MixCoordClient) (*MetaCache, error) {
 		metaCache.shards[i].collections = make(map[typeutil.UniqueID]*cacheNode)
 		metaCache.shards[i].partitionCache = make(map[typeutil.UniqueID]*PartitionInfos)
 	}
+	params := paramtable.Get()
+	metaCache.configHandler = config.NewHandler(
+		fmt.Sprintf("metacache.trim.%p", metaCache),
+		func(*config.Event) {
+			metaCache.scheduleTrim()
+		},
+	)
+	params.Watch(params.ProxyCfg.MetaCacheEvictionEnabled.Key, metaCache.configHandler)
+	params.Watch(params.ProxyCfg.MetaCacheMaxCollections.Key, metaCache.configHandler)
 	return metaCache, nil
 }
 
@@ -528,11 +546,14 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 		}
 	}
 
-	m.evictShardLocked(shard, collID)
+	_, remaining := m.evictShardBoundedLocked(shard, collID, evictBatchLimit, evictScanBudget)
 
 	shard.mu.Unlock()
 	m.idxMu.Unlock()
 
+	if remaining {
+		m.scheduleTrim()
+	}
 	m.reportSizeMetrics()
 	return info, nil
 }
@@ -1666,8 +1687,21 @@ func (m *MetaCache) stalePartitionCacheLocked(shard *metaCacheShard, collectionI
 
 func (m *MetaCache) Close() {
 	m.closeOnce.Do(func() {
+		m.trimMu.Lock()
+		m.closed = true
 		if m.stopCh != nil {
 			close(m.stopCh)
 		}
+		m.trimMu.Unlock()
+
+		// Unwatch outside trimMu to avoid any lock-order inversion with
+		// config.EventDispatcher -> configHandler -> scheduleTrim.
+		if m.configHandler != nil {
+			params := paramtable.Get()
+			params.Unwatch(params.ProxyCfg.MetaCacheEvictionEnabled.Key, m.configHandler)
+			params.Unwatch(params.ProxyCfg.MetaCacheMaxCollections.Key, m.configHandler)
+		}
+
+		m.trimWG.Wait()
 	})
 }
