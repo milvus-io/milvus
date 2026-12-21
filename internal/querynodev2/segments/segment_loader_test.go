@@ -652,6 +652,41 @@ func (suite *SegmentLoaderSuite) TearDownTest() {
 	suite.chunkManager.RemoveWithPrefix(ctx, suite.rootPath)
 }
 
+func (suite *SegmentLoaderSuite) TestFirstPlannedReopen() {
+	ctx := suite.T().Context()
+	schema := suite.schema
+	collection, err := NewCollection(suite.collectionID, schema, mock_segcore.GenTestIndexMeta(suite.collectionID, schema),
+		&querypb.LoadMetaInfo{CollectionID: suite.collectionID, SchemaBarrierTs: 100, LoadType: querypb.LoadType_LoadCollection})
+	suite.Require().NoError(err)
+	defer DeleteCollection(collection)
+	logs, stats, err := mock_segcore.SaveBinLog(ctx, suite.collectionID, suite.partitionID, suite.segmentID, 4, schema, suite.chunkManager)
+	suite.Require().NoError(err)
+	info := &querypb.SegmentLoadInfo{CollectionID: suite.collectionID, PartitionID: suite.partitionID, SegmentID: suite.segmentID, NumOfRows: 4, BinlogPaths: logs, Statslogs: stats}
+	segment, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{
+		Collection: collection.GetCCollection(), SegmentID: suite.segmentID, SegmentType: segcore.SegmentTypeSealed, LoadInfo: info,
+	})
+	suite.Require().NoError(err)
+	defer segment.Release()
+	suite.Require().NoError(segment.Load(ctx))
+	planner := segment.(segcore.ReopenPlanner)
+	schema, version := collection.SchemaAndSegcoreVersion()
+	suite.Require().Equal(uint64(100), version)
+	request := segcore.ReopenRequest{LoadInfo: info, Schema: schema, SchemaVersion: version, InitialSchemaVersion: collection.initialSegcoreVersion}
+	plan, err := planner.PlanReopen(ctx, &request)
+	suite.Require().NoError(err)
+	defer plan.Release()
+	suite.Empty(plan.Actions.Fallback)
+	suite.Empty(plan.Actions.Binlogs)
+	suite.Empty(plan.Actions.Indexes)
+	suite.Empty(plan.Actions.Groups)
+	request.SchemaVersion++
+	changed, err := planner.PlanReopen(ctx, &request)
+	suite.Require().NoError(err)
+	defer changed.Release()
+	suite.NotEmpty(changed.Actions.Fallback)
+	suite.Require().NoError(plan.Execute(ctx))
+}
+
 func (suite *SegmentLoaderSuite) TestLoad() {
 	ctx := context.Background()
 

@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -541,4 +542,141 @@ func TestConvertToSegcoreSegmentLoadInfo_V3ManifestErrorReturnsError(t *testing.
 
 	assert.Error(t, err)
 	assert.Nil(t, result)
+}
+
+func TestPlannedSealedReopen(t *testing.T) {
+	paramtable.Init()
+	initcore.InitExecExpressionFunctionFactory()
+	initcore.InitLocalChunkManager(t.TempDir())
+	require.NoError(t, initcore.InitMmapManager(paramtable.Get(), 1))
+	require.NoError(t, initcore.InitTieredStorage(paramtable.Get()))
+	schema := mock_segcore.GenTestCollectionSchema("reopen", schemapb.DataType_Int64, false)
+	collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{
+		CollectionID: 100, Schema: schema, IndexMeta: mock_segcore.GenTestIndexMeta(100, schema),
+	})
+	require.NoError(t, err)
+	defer collection.Release()
+	info := &querypb.SegmentLoadInfo{CollectionID: 100, PartitionID: 10, NumOfRows: 1, SegmentID: 12}
+	// The unchanged source paths must never be opened by a metadata-only reopen.
+	for _, field := range schema.GetFields() {
+		info.BinlogPaths = append(info.BinlogPaths, &datapb.FieldBinlog{
+			FieldID: field.GetFieldID(),
+			Binlogs: []*datapb.Binlog{{LogPath: "unchanged", EntriesNum: 1, MemorySize: 8}},
+		})
+	}
+	segment, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{Collection: collection, SegmentID: 12, SegmentType: segcore.SegmentTypeSealed, LoadInfo: info})
+	require.NoError(t, err)
+	defer segment.Release()
+	planner := segment.(segcore.ReopenPlanner)
+	require.Positive(t, planner.ReopenSourceBytes())
+	req := &segcore.ReopenRequest{LoadInfo: info, Schema: schema, SchemaVersion: 100}
+	ctx := t.Context()
+	require.NoError(t, segment.Reopen(ctx, req))
+	plan, err := planner.PlanReopen(ctx, req)
+	require.NoError(t, err)
+	defer plan.Release()
+	stale, err := planner.PlanReopen(ctx, req)
+	require.NoError(t, err)
+	defer stale.Release()
+	require.Empty(t, plan.Actions.Indexes)
+	require.Empty(t, plan.Actions.Groups)
+	require.Empty(t, plan.Actions.Binlogs)
+	require.NoError(t, plan.Execute(ctx))
+	require.Error(t, plan.Execute(ctx))
+	require.Error(t, stale.Execute(ctx))
+}
+
+func TestPlannedReopenManifestMetadata(t *testing.T) {
+	paramtable.Init()
+	dir := t.TempDir()
+	require.NoError(t, initcore.InitLocalArrowFileSystem(dir))
+	params := paramtable.Get()
+	oldType := params.CommonCfg.StorageType.SwapTempValue("local")
+	defer params.CommonCfg.StorageType.SwapTempValue(oldType)
+	oldPath := params.LocalStorageCfg.Path.SwapTempValue(dir)
+	defer params.LocalStorageCfg.Path.SwapTempValue(oldPath)
+
+	schema := &schemapb.CollectionSchema{Name: "reopen_manifest", Fields: []*schemapb.FieldSchema{
+		{FieldID: 0, Name: "RowID", DataType: schemapb.DataType_Int64},
+		{FieldID: 1, Name: "Timestamp", DataType: schemapb.DataType_Int64},
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "value", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: "max_length", Value: "32768"}}},
+	}}
+	collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{CollectionID: 1, Schema: schema})
+	require.NoError(t, err)
+	t.Cleanup(collection.Release)
+	// These files deliberately do not exist. Planning only needs the manifests.
+	base := filepath.Join(dir, "source")
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: dir}
+	group := func(file string, columns ...string) packed.ColumnGroupEntry {
+		return packed.ColumnGroupEntry{
+			Columns: columns, Format: "parquet",
+			Files: []packed.ColumnGroupFileEntry{{Path: filepath.Join(base, "_data", file), EndIndex: 1}},
+		}
+	}
+	manifest, err := packed.CommitManifestUpdates(base, packed.ManifestEarliest, cfg, &packed.ManifestUpdates{
+		ColumnGroups: []packed.ColumnGroupEntry{group("pk.parquet", "0", "1", "100")},
+	})
+	require.NoError(t, err)
+	initial := &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 3, PartitionID: 2, NumOfRows: 1, ManifestPath: manifest, StorageVersion: storage.StorageV3}
+	plannerFor := func(info *querypb.SegmentLoadInfo) segcore.ReopenPlanner {
+		t.Helper()
+		segment, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{
+			Collection: collection, SegmentID: 3, SegmentType: segcore.SegmentTypeSealed, LoadInfo: info,
+		})
+		require.NoError(t, err)
+		t.Cleanup(segment.Release)
+		return segment.(segcore.ReopenPlanner)
+	}
+
+	// An added column has no stale files. Keep its incremental estimate.
+	source := typeutil.Clone(initial)
+	_, version, err := packed.UnmarshalManifestPath(manifest)
+	require.NoError(t, err)
+	source.ManifestPath, err = packed.CommitManifestUpdates(base, version, cfg, &packed.ManifestUpdates{
+		ColumnGroups: []packed.ColumnGroupEntry{group("old.parquet", "101")},
+	})
+	require.NoError(t, err)
+	added, err := plannerFor(initial).PlanReopen(t.Context(), &segcore.ReopenRequest{Schema: schema, LoadInfo: source})
+	require.NoError(t, err)
+	defer added.Release()
+	require.Empty(t, added.Actions.Fallback)
+	require.Equal(t, [][]int64{{101}}, added.Actions.Groups)
+
+	planner := plannerFor(source)
+	// A sorted segment can retain insert logs until catalog recovery. Only
+	// the delta changed, so neither representation should plan a raw read.
+	target := typeutil.Clone(source)
+	target.ManifestPath, err = packed.AddDeltaLogsToManifest(source.ManifestPath, cfg,
+		[]packed.DeltaLogEntry{{Path: filepath.Join(base, "_delta", "1"), NumEntries: 1}})
+	require.NoError(t, err)
+	target.BinlogPaths = []*datapb.FieldBinlog{{FieldID: 0, ChildFields: []int64{0, 1, 100}, Binlogs: []*datapb.Binlog{{LogPath: "unused", EntriesNum: 1, MemorySize: 24}}}}
+	for range 2 {
+		update, err := planner.PlanReopen(t.Context(), &segcore.ReopenRequest{Schema: schema, LoadInfo: target})
+		require.NoError(t, err)
+		defer update.Release()
+		require.Positive(t, update.Actions.ManifestBytes)
+		require.Empty(t, update.Actions.Fallback)
+		require.Empty(t, update.Actions.Groups)
+		require.Empty(t, update.Actions.Binlogs)
+		target.BinlogPaths = nil
+	}
+
+	// Backfill replaces only the VARCHAR file. Field IDs and the old positive
+	// size still match, but the manifest cannot attest to the new size.
+	_, version, err = packed.UnmarshalManifestPath(target.ManifestPath)
+	require.NoError(t, err)
+	target.ManifestPath, err = packed.CommitManifestUpdates(base, version, cfg, &packed.ManifestUpdates{
+		DropColumns: []string{"101"}, ColumnGroups: []packed.ColumnGroupEntry{group("new.parquet", "101")},
+	})
+	require.NoError(t, err)
+	target.Stats = &datapb.Statistics{LoadResource: &datapb.LoadResourceStatistics{
+		ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 101, FieldIds: []int64{101}, MemorySize: 2048}},
+	}}
+	plan, err := planner.PlanReopen(t.Context(), &segcore.ReopenRequest{Schema: schema, LoadInfo: target})
+	require.NoError(t, err)
+	defer plan.Release()
+	require.Positive(t, plan.Actions.ManifestBytes)
+	require.Equal(t, "column group files changed", plan.Actions.Fallback)
+	require.Empty(t, plan.Actions.Groups)
 }

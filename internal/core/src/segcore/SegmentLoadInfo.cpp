@@ -60,6 +60,37 @@ SegmentLoadInfo::GetColumnGroups() const {
     return manifest_metadata_.groups;
 }
 
+size_t
+SegmentLoadInfo::AdditionalManifestBytes(const SegmentLoadInfo& source) const {
+    const auto& groups = manifest_metadata_.groups;
+    if (!groups || groups == source.manifest_metadata_.groups) {
+        return 0;
+    }
+    size_t bytes =
+        sizeof(*groups) + groups->capacity() * sizeof(groups->front());
+    for (const auto& group : *groups) {
+        if (!group) {
+            continue;
+        }
+        bytes += sizeof(*group) + group->format.capacity();
+        bytes += group->columns.capacity() * sizeof(std::string);
+        for (const auto& column : group->columns) {
+            bytes += column.capacity();
+        }
+        bytes += group->files.capacity() *
+                 sizeof(milvus_storage::api::ColumnGroupFile);
+        for (const auto& file : group->files) {
+            bytes += file.path.capacity();
+            bytes += file.properties.bucket_count() * sizeof(void*);
+            for (const auto& entry : file.properties) {
+                bytes += sizeof(entry) + entry.first.capacity() +
+                         entry.second.capacity();
+            }
+        }
+    }
+    return bytes;
+}
+
 void
 SegmentLoadInfo::BindManifestFields() {
     if (!schema_ || !schema_->is_external_collection() || !HasManifestPath()) {
@@ -585,7 +616,8 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
                     lazy_fields.emplace_back(field_id);
                 }
             } else if (is_replace_field) {
-                // Field was default-filled or moved between groups → replace
+                // A default-filled field has no previous files to invalidate.
+                diff.column_group_files_changed |= files_changed;
                 if (should_eager_load) {
                     replace_fields.emplace_back(field_id);
                 } else {

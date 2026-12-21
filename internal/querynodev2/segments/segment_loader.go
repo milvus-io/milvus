@@ -484,6 +484,10 @@ func (loader *segmentLoader) requestResource(ctx context.Context, infos ...*quer
 		return requestResourceResult{}, err
 	}
 
+	return loader.reserveEstimatedResource(ctx, logger, loadingUsage, maxSegmentSize, len(infos))
+}
+
+func (loader *segmentLoader) reserveEstimatedResource(ctx context.Context, logger *mlog.Logger, loadingUsage *ResourceUsage, maxSegmentSize uint64, count int) (_ requestResourceResult, err error) {
 	resource := LoadResource{MemorySize: loadingUsage.MemorySize, DiskSize: loadingUsage.DiskSize}
 	tieredEvictionEnabled := paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool()
 	reservedLoadingResource := false
@@ -518,7 +522,7 @@ func (loader *segmentLoader) requestResource(ctx context.Context, infos ...*quer
 		return result, merr.WrapErrServiceDiskLimitExceeded(float32(loader.committedResource.DiskSize+uint64(physicalDiskUsage)), float32(diskCap))
 	}
 
-	result.ConcurrencyLevel = funcutil.Min(hardware.GetCPUNum(), len(infos))
+	result.ConcurrencyLevel = funcutil.Min(hardware.GetCPUNum(), count)
 
 	if tieredEvictionEnabled && !reservedLoadingResource {
 		memUsage := physicalMemoryUsage + loader.committedResource.MemorySize
@@ -2133,8 +2137,14 @@ func (loader *segmentLoader) ReopenSegments(ctx context.Context,
 	infos := loader.prepare(ctx, commonpb.SegmentState_SegmentStateNone, loadInfos...)
 	defer loader.unregister(infos...)
 
-	// use full resource in case of whole segment reopen
-	// TODO use calculated resource from segcore after supported
+	mode := paramtable.Get().QueryNodeCfg.ReopenResourceEstimateMode.GetValue()
+	if mode == "incremental" && len(infos) != 0 {
+		if handled, err := loader.tryPlannedReopen(ctx, infos); handled {
+			return err
+		}
+	}
+
+	// Full and unsupported batches retain the original admission and execution order.
 	requestResourceResult, err := loader.requestResource(ctx, infos...)
 	if err != nil {
 		mlog.Warn(context.TODO(), "reopen segment request resource failed", mlog.Err(err))
@@ -2143,33 +2153,40 @@ func (loader *segmentLoader) ReopenSegments(ctx context.Context,
 	defer loader.freeRequestResource(requestResourceResult)
 
 	for _, info := range infos {
-		segment := loader.manager.Segment.GetSealed(info.GetSegmentID())
-		if segment == nil {
-			mlog.Warn(context.TODO(), "failed to reopen segment, segment not loaded", mlog.Int64("segmentID", info.GetSegmentID()))
-			continue
-		}
-		collection := loader.manager.Collection.Get(info.GetCollectionID())
-		if collection != nil {
-			configureUseTakeForOutput(info, collection.Schema())
-		}
-
-		var err error
-		local, ok := segment.(*LocalSegment)
-		if ok && collection != nil && typeutil.IsExternalCollection(collection.Schema()) &&
-			typeutil.NewStorageColumnResolver(collection.Schema()).IsMilvusTable() &&
-			!deltaSourceUnchanged(local.LoadInfo(), info) {
-			// External refresh may add deletes to the new manifest; replay them
-			// before the new load info is published.
-			err = local.reopen(ctx, info, func() error {
-				return loader.loadDeltalogs(ctx, local, info)
-			})
-		} else {
-			err = segment.Reopen(ctx, info)
-		}
-		if err != nil {
-			mlog.Warn(context.TODO(), "failed to reopen segment", mlog.Int64("segmentID", info.GetSegmentID()), mlog.Err(err))
+		if err := loader.reopenSegment(ctx, info); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func (loader *segmentLoader) reopenSegment(ctx context.Context, info *querypb.SegmentLoadInfo) error {
+	segment := loader.manager.Segment.GetSealed(info.GetSegmentID())
+	if segment == nil {
+		mlog.Warn(ctx, "failed to reopen segment, segment not loaded", mlog.FieldSegmentID(info.GetSegmentID()))
+		return nil
+	}
+	collection := loader.manager.Collection.Get(info.GetCollectionID())
+	if collection != nil {
+		configureUseTakeForOutput(info, collection.Schema())
+	}
+
+	var err error
+	local, ok := segment.(*LocalSegment)
+	if ok && collection != nil && typeutil.IsExternalCollection(collection.Schema()) &&
+		typeutil.NewStorageColumnResolver(collection.Schema()).IsMilvusTable() &&
+		!deltaSourceUnchanged(local.LoadInfo(), info) {
+		// External refresh may add deletes to the new manifest; replay them
+		// before the new load info is published.
+		err = local.reopen(ctx, info, func() error {
+			return loader.loadDeltalogs(ctx, local, info)
+		})
+	} else {
+		err = segment.Reopen(ctx, info)
+	}
+	if err != nil {
+		mlog.Warn(ctx, "failed to reopen segment", mlog.FieldSegmentID(info.GetSegmentID()), mlog.Err(err))
+		return err
 	}
 
 	return nil

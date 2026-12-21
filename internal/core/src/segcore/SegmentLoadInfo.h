@@ -88,6 +88,9 @@ struct LoadDiff {
     std::vector<std::pair<int, std::vector<FieldId>>>
         column_groups_to_lazyreplace;
 
+    // A planned raw read replaces files or row ranges for an existing field.
+    bool column_group_files_changed = false;
+
     std::vector<FieldId> fields_to_reload;
 
     // Indexes that need to be dropped (field_id set)
@@ -634,6 +637,15 @@ class SegmentLoadInfo {
         return field_index_has_raw_data_.count(field_id) > 0;
     }
 
+    // A per-field capability cannot identify which of several staged
+    // indexes will supply the final published capability.
+    [[nodiscard]] bool
+    SingleIndexSkipsRawFieldData(FieldId field) const {
+        auto it = field_index_id_cache_.find(field);
+        return it != field_index_id_cache_.end() && it->second.size() == 1 &&
+               IndexSkipsRawFieldData(field);
+    }
+
     [[nodiscard]] bool
     HasFieldInSchema(FieldId field_id) const {
         return field_id.get() < START_USER_FIELDID ||
@@ -910,6 +922,10 @@ class SegmentLoadInfo {
     // not parse the manifest on demand because query paths call this method.
     [[nodiscard]] bool
     HasManifestColumn(const std::string& column_name) const;
+
+    // Only count the cache retained by a new plan. Never open a manifest here.
+    [[nodiscard]] size_t
+    AdditionalManifestBytes(const SegmentLoadInfo& source) const;
 
     // Reuses manifest column groups when another load info points at the same
     // manifest path.
