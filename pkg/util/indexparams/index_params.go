@@ -50,10 +50,8 @@ const (
 	NumLoadThreadKey     = "num_load_thread"
 	BeamWidthKey         = "beamwidth"
 
-	MaxBuildThreadRatio = 64
-	MaxBuildThread      = 256
-	MaxLoadThread       = 64
-	MaxBeamWidth        = 16
+	MaxLoadThread = 64
+	MaxBeamWidth  = 16
 )
 
 var (
@@ -201,7 +199,7 @@ func NewBigDataExtraParamsFromMap(value map[string]string) (*BigDataIndexExtraPa
 
 func parseFiniteFloat(key, value string) (float64, error) {
 	parsed, err := strconv.ParseFloat(value, 64)
-	if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || math.Abs(parsed) > math.MaxFloat32 {
+	if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
 		return 0, merr.WrapErrParameterInvalidMsg("invalid float value, key: '%s', value: '%s'", key, value)
 	}
 	return parsed, nil
@@ -243,19 +241,14 @@ func FillDiskIndexParams(params *paramtable.ComponentParam, indexParams map[stri
 		searchCacheBudgetGBRatio = params.CommonCfg.SearchCacheBudgetGBRatio.GetValue()
 	}
 
-	// The build bridge parses caller-supplied ratios for every codec.
-	for _, key := range []string{PQCodeBudgetRatioKey, NumBuildThreadRatioKey, SearchCacheBudgetRatioKey} {
-		if value, exists := indexParams[key]; exists && !autoIndex {
-			parsed, err := parseFiniteFloat(key, value)
-			if err != nil {
-				return err
-			}
-			if key == NumBuildThreadRatioKey && (parsed <= 0 || parsed > MaxBuildThreadRatio) {
-				return merr.WrapErrParameterInvalidMsg("param '%s' (%s) should be in range (0, %d]", key, value, MaxBuildThreadRatio)
-			}
-			if parsed < 0 {
-				return merr.WrapErrParameterInvalidMsg("param '%s' (%s) should be in range [0, %g]", key, value, math.MaxFloat32)
-			}
+	// NumBuildThreadRatioKey is consumed only by Milvus's DataNode build bridge (not Knowhere ConfigCheck).
+	if value, exists := indexParams[NumBuildThreadRatioKey]; exists && !autoIndex {
+		parsed, err := parseFiniteFloat(NumBuildThreadRatioKey, value)
+		if err != nil {
+			return err
+		}
+		if parsed <= 0 {
+			return merr.WrapErrParameterInvalidMsg("param '%s' (%s) should be positive", NumBuildThreadRatioKey, value)
 		}
 	}
 	for key, value := range map[string]string{
@@ -339,46 +332,58 @@ func UpdateDiskIndexBuildParams(params *paramtable.ComponentParam, indexParams [
 // SetDiskIndexBuildParams set index build params with ratio params on indexNode
 // IndexNode cal build param with ratio params and cpu count, memory count...
 func SetDiskIndexBuildParams(indexParams map[string]string, fieldDataSize int64) error {
-	pqCodeBudgetGBRatioStr, ok := indexParams[PQCodeBudgetRatioKey]
-	if !ok {
+	isRaBitQ := strings.EqualFold(indexParams["quant_type"], "rabitq")
+	dataSizeGB := float64(fieldDataSize) / (1 << 30)
+
+	pqCodeBudgetGBRatioStr, hasPQRatio := indexParams[PQCodeBudgetRatioKey]
+	if !hasPQRatio && !isRaBitQ {
 		return merr.WrapErrParameterInvalidMsg("index param pqCodeBudgetGBRatio not exist")
 	}
-	pqCodeBudgetGBRatio, err := parseFiniteFloat(PQCodeBudgetRatioKey, pqCodeBudgetGBRatioStr)
-	if err != nil || pqCodeBudgetGBRatio < 0 {
-		return merr.WrapErrParameterInvalidMsg("invalid float value, key: '%s', value: '%s'", PQCodeBudgetRatioKey, pqCodeBudgetGBRatioStr)
+	if hasPQRatio {
+		pqCodeBudgetGBRatio, err := parseFiniteFloat(PQCodeBudgetRatioKey, pqCodeBudgetGBRatioStr)
+		if err == nil && pqCodeBudgetGBRatio >= 0 {
+			pqCodeBudget := dataSizeGB * pqCodeBudgetGBRatio
+			if existingStr, hasExisting := indexParams[PQCodeBudgetKey]; hasExisting && existingStr != "" {
+				existingBudget, parseErr := parseFiniteFloat(PQCodeBudgetKey, existingStr)
+				if parseErr != nil || existingBudget < 0 {
+					if !isRaBitQ {
+						return merr.WrapErrParameterInvalidMsg("invalid float value, key: '%s', value: '%s'", PQCodeBudgetKey, existingStr)
+					}
+				} else {
+					pqCodeBudget = math.Max(existingBudget, pqCodeBudget)
+				}
+			}
+			if !math.IsInf(pqCodeBudget, 0) {
+				indexParams[PQCodeBudgetKey] = strconv.FormatFloat(pqCodeBudget, 'g', -1, 64)
+			}
+		} else if !isRaBitQ {
+			return merr.WrapErrParameterInvalidMsg("invalid float value, key: '%s', value: '%s'", PQCodeBudgetRatioKey, pqCodeBudgetGBRatioStr)
+		}
 	}
+
 	buildNumThreadsRatioStr, ok := indexParams[NumBuildThreadRatioKey]
 	if !ok {
 		return merr.WrapErrParameterInvalidMsg("index param buildNumThreadsRatio not exist")
 	}
 	buildNumThreadsRatio, err := parseFiniteFloat(NumBuildThreadRatioKey, buildNumThreadsRatioStr)
-	if err != nil || buildNumThreadsRatio <= 0 || buildNumThreadsRatio > MaxBuildThreadRatio {
+	if err != nil || buildNumThreadsRatio <= 0 {
 		return merr.WrapErrParameterInvalidMsg("invalid float value, key: '%s', value: '%s'", NumBuildThreadRatioKey, buildNumThreadsRatioStr)
 	}
 
-	dataSizeGB := float64(fieldDataSize) / (1 << 30)
 	if searchCacheBudgetGBRatioStr, hasCacheRatio := indexParams[SearchCacheBudgetRatioKey]; hasCacheRatio {
 		searchCacheBudgetGBRatio, err := parseFiniteFloat(SearchCacheBudgetRatioKey, searchCacheBudgetGBRatioStr)
 		if err != nil || searchCacheBudgetGBRatio < 0 {
 			return merr.WrapErrParameterInvalidMsg("invalid float value, key: '%s', value: '%s'", SearchCacheBudgetRatioKey, searchCacheBudgetGBRatioStr)
 		}
-		indexParams[SearchCacheBudgetKey] = strconv.FormatFloat(dataSizeGB*searchCacheBudgetGBRatio, 'g', -1, 64)
-	}
-
-	pqCodeBudget := dataSizeGB * pqCodeBudgetGBRatio
-	if existingStr, hasExisting := indexParams[PQCodeBudgetKey]; hasExisting && existingStr != "" {
-		existingBudget, err := parseFiniteFloat(PQCodeBudgetKey, existingStr)
-		if err != nil || existingBudget < 0 {
-			return merr.WrapErrParameterInvalidMsg("invalid float value, key: '%s', value: '%s'", PQCodeBudgetKey, existingStr)
+		if cacheBudget := dataSizeGB * searchCacheBudgetGBRatio; !math.IsInf(cacheBudget, 0) {
+			indexParams[SearchCacheBudgetKey] = strconv.FormatFloat(cacheBudget, 'g', -1, 64)
 		}
-		pqCodeBudget = math.Max(existingBudget, pqCodeBudget)
 	}
-	indexParams[PQCodeBudgetKey] = strconv.FormatFloat(pqCodeBudget, 'g', -1, 64)
 
 	rawThreads := float64(hardware.GetCPUNum()) * buildNumThreadsRatio
 	numBuildThread := 1
-	if rawThreads >= float64(MaxBuildThread) {
-		numBuildThread = MaxBuildThread
+	if rawThreads >= math.MaxInt32 {
+		numBuildThread = math.MaxInt32
 	} else if int(rawThreads) > 1 {
 		numBuildThread = int(rawThreads)
 	}

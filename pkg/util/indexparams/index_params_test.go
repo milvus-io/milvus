@@ -19,6 +19,7 @@ package indexparams
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"testing"
 
@@ -88,8 +89,6 @@ func TestDiskIndexParameterPrecedence(t *testing.T) {
 			expectedThreads := int(float64(hardware.GetCPUNum()) * threadRatio)
 			if expectedThreads < 1 {
 				expectedThreads = 1
-			} else if expectedThreads > MaxBuildThread {
-				expectedThreads = MaxBuildThread
 			}
 			assert.Equal(t, strconv.Itoa(expectedThreads), input[NumBuildThreadKey])
 			assert.Equal(t, want[MaxDegreeKey], input[MaxDegreeKey])
@@ -122,25 +121,37 @@ func TestDiskIndexParameterPrecedence(t *testing.T) {
 	})
 }
 
-func TestDiskIndexRejectsMalformedRatios(t *testing.T) {
-	for _, key := range []string{PQCodeBudgetRatioKey, NumBuildThreadRatioKey, SearchCacheBudgetRatioKey} {
-		for _, value := range []string{"true", "<nil>", "abc", "", "NaN", "nan", "+Inf", "-Inf", "Inf", "-0.1", "1e305"} {
-			t.Run(key+"/"+value, func(t *testing.T) {
+func TestFillDiskIndexParamsValidationBoundary(t *testing.T) {
+	// Knowhere-owned parameters pass through FillDiskIndexParams without Go-side validation.
+	for _, key := range []string{MaxDegreeKey, SearchListSizeKey, PQCodeBudgetRatioKey, SearchCacheBudgetRatioKey} {
+		for _, value := range []string{"true", "<nil>", "abc", "", "-0.1", "1e305"} {
+			t.Run("passthrough/"+key+"/"+value, func(t *testing.T) {
 				var params paramtable.ComponentParam
 				params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
-				err := FillDiskIndexParams(&params, map[string]string{key: value, "quant_type": "RABITQ"})
-				require.ErrorIs(t, err, merr.ErrParameterInvalid)
-				assert.Contains(t, err.Error(), key)
+				input := map[string]string{key: value}
+				require.NoError(t, FillDiskIndexParams(&params, input))
+				assert.Equal(t, value, input[key])
 			})
 		}
 	}
-	for _, value := range []string{"0", "65"} {
-		t.Run("num_build_thread_ratio/"+value, func(t *testing.T) {
+
+	// Milvus-owned num_build_thread_ratio requires a finite positive float without an artificial upper cap.
+	for _, value := range []string{"true", "<nil>", "abc", "", "NaN", "nan", "+Inf", "-Inf", "Inf", "-0.1", "0"} {
+		t.Run("reject_thread_ratio/"+value, func(t *testing.T) {
 			var params paramtable.ComponentParam
 			params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
-			err := FillDiskIndexParams(&params, map[string]string{NumBuildThreadRatioKey: value, "quant_type": "RABITQ"})
+			err := FillDiskIndexParams(&params, map[string]string{NumBuildThreadRatioKey: value})
 			require.ErrorIs(t, err, merr.ErrParameterInvalid)
 			assert.Contains(t, err.Error(), NumBuildThreadRatioKey)
+		})
+	}
+	for _, value := range []string{"65", "1000"} {
+		t.Run("allow_large_thread_ratio/"+value, func(t *testing.T) {
+			var params paramtable.ComponentParam
+			params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
+			input := map[string]string{NumBuildThreadRatioKey: value}
+			require.NoError(t, FillDiskIndexParams(&params, input))
+			assert.Equal(t, value, input[NumBuildThreadRatioKey])
 		})
 	}
 }
@@ -150,16 +161,22 @@ func TestSetDiskIndexBuildParamsEdgeCases(t *testing.T) {
 	require.NoError(t, SetDiskIndexBuildParams(small, 4<<30))
 	assert.Equal(t, "1", small[NumBuildThreadKey])
 
-	large := map[string]string{PQCodeBudgetRatioKey: "0.125", NumBuildThreadRatioKey: strconv.Itoa(MaxBuildThreadRatio)}
+	large := map[string]string{PQCodeBudgetRatioKey: "0.125", NumBuildThreadRatioKey: "100"}
 	require.NoError(t, SetDiskIndexBuildParams(large, 4<<30))
-	threads, err := strconv.Atoi(large[NumBuildThreadKey])
-	require.NoError(t, err)
-	assert.True(t, threads >= 1 && threads <= MaxBuildThread)
+	assert.Equal(t, strconv.Itoa(hardware.GetCPUNum()*100), large[NumBuildThreadKey])
 
-	for _, invalid := range []string{"0", "-1", "NaN", "+Inf", "65", "1e305"} {
+	overflow := map[string]string{PQCodeBudgetRatioKey: "0.125", NumBuildThreadRatioKey: "1e20"}
+	require.NoError(t, SetDiskIndexBuildParams(overflow, 4<<30))
+	assert.Equal(t, strconv.Itoa(math.MaxInt32), overflow[NumBuildThreadKey])
+
+	for _, invalid := range []string{"0", "-1", "NaN", "+Inf", "abc"} {
 		require.Error(t, SetDiskIndexBuildParams(map[string]string{PQCodeBudgetRatioKey: "0.125", NumBuildThreadRatioKey: invalid}, 4<<30))
 	}
-	require.Error(t, SetDiskIndexBuildParams(map[string]string{PQCodeBudgetRatioKey: "1e305", NumBuildThreadRatioKey: "1"}, 4<<30))
+
+	rabitqUnused := map[string]string{"quant_type": "RABITQ", PQCodeBudgetRatioKey: "abc", NumBuildThreadRatioKey: "1"}
+	require.NoError(t, SetDiskIndexBuildParams(rabitqUnused, 4<<30))
+	_, hasPQBudget := rabitqUnused[PQCodeBudgetKey]
+	assert.False(t, hasPQBudget)
 
 	for _, tc := range []struct {
 		ratio, explicit string

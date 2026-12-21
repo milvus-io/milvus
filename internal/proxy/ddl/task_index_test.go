@@ -614,28 +614,27 @@ func Test_parseIndexParams_DiskANNPQBudget(t *testing.T) {
 		knowhere bool
 		auto     bool
 		want     float64
+		wantRaw  string
 		wantErr  string
 		codec    string
 	}{
-		{"shipped defaults preserve common", "", true, false, 0.25, "", ""},
-		{"SDK overrides both server settings", "0.0625", true, false, 0.0625, "", ""},
-		{"SDK with generic config disabled", "0.0625", false, false, 0.0625, "", ""},
-		{"common with generic config disabled", "", false, false, 0.25, "", ""},
-		{"AutoIndex remains server controlled", "0.0625", true, true, 0.1875, "", ""},
-		{"AutoIndex ignores invalid SDK ratio", "true", true, true, 0.1875, "", ""},
-		{"numeric string remains valid", `"0.1"`, true, false, 0.1, "", ""},
-		{"positive ratio above 0.25 remains valid", "0.5", true, false, 0.5, "", ""},
-		{"zero ratio rejected", "0", true, false, 0, "PQ navigation requires positive", ""},
-		{"zero ratio rejected with generic config disabled", "0", false, false, 0, "PQ navigation requires positive", ""},
-		{"negative ratio rejected", "-0.1", true, false, 0, "should be in range", ""},
-		{"boolean ratio rejected", "true", true, false, 0, "invalid float value", ""},
-		{"null ratio rejected", "null", true, false, 0, "invalid float value", ""},
-		{"RaBitQ boolean ratio rejected", "true", true, false, 0, "invalid float value", "RABITQ"},
-		{"RaBitQ null ratio rejected", "null", true, false, 0, "invalid float value", "RABITQ"},
-		{"RaBitQ nonnumeric string rejected", `"abc"`, true, false, 0, "invalid float value", "RABITQ"},
-		{"RaBitQ invalid ratio with generic config disabled", "true", false, false, 0, "invalid float value", "RABITQ"},
-		{"RaBitQ zero ratio remains unused", "0", true, false, 0, "", "RABITQ"},
-		{"RaBitQ numeric string remains valid", `"0.1"`, true, false, 0.1, "", "RABITQ"},
+		{"shipped defaults preserve common", "", true, false, 0.25, "", "", ""},
+		{"SDK overrides both server settings", "0.0625", true, false, 0.0625, "", "", ""},
+		{"SDK with generic config disabled", "0.0625", false, false, 0.0625, "", "", ""},
+		{"common with generic config disabled", "", false, false, 0.25, "", "", ""},
+		{"AutoIndex remains server controlled", "0.0625", true, true, 0.1875, "", "", ""},
+		{"AutoIndex ignores invalid SDK ratio", "true", true, true, 0.1875, "", "", ""},
+		{"numeric string remains valid", `"0.1"`, true, false, 0.1, "", "", ""},
+		{"positive ratio above 0.25 remains valid", "0.5", true, false, 0.5, "", "", ""},
+		{"zero ratio rejected by Knowhere", "0", true, false, 0, "", "PQ navigation requires positive", ""},
+		{"zero ratio rejected with generic config disabled", "0", false, false, 0, "", "PQ navigation requires positive", ""},
+		{"negative ratio rejected by Knowhere", "-0.1", true, false, 0, "", "should be in range", ""},
+		{"boolean ratio rejected by Knowhere", "true", true, false, 0, "", "invalid float value", ""},
+		{"null ratio rejected by Knowhere", "null", true, false, 0, "", "invalid float value", ""},
+		{"RaBitQ passes unused boolean PQ ratio through", "true", true, false, 0, "true", "", "RABITQ"},
+		{"RaBitQ passes unused nonnumeric PQ ratio through", `"abc"`, true, false, 0, "abc", "", "RABITQ"},
+		{"RaBitQ zero ratio remains unused", "0", true, false, 0, "", "", "RABITQ"},
+		{"RaBitQ numeric string remains valid", `"0.1"`, true, false, 0.1, "", "", "RABITQ"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			params := paramtable.Get()
@@ -645,7 +644,8 @@ func Test_parseIndexParams_DiskANNPQBudget(t *testing.T) {
 				params.CommonCfg.PQCodeBudgetGBRatio.Key, params.AutoIndexConfig.Enable.Key,
 				params.AutoIndexConfig.IndexParams.Key, params.AutoIndexConfig.ExtraParams.Key,
 			} {
-				t.Cleanup(func() { params.Reset(key) })
+				k := key
+				t.Cleanup(func() { params.Reset(k) })
 			}
 			// Keep the shipped generic default while tuning only the legacy server setting.
 			require.NoError(t, params.Reset(genericKey))
@@ -689,11 +689,15 @@ func Test_parseIndexParams_DiskANNPQBudget(t *testing.T) {
 			}
 			require.NoError(t, err)
 			built := funcutil.KeyValuePair2Map(task.newIndexParams)
+			assert.Equal(t, params.CommonCfg.MaxDegree.GetValue(), built[indexparams.MaxDegreeKey])
+			require.NoError(t, indexparams.SetDiskIndexBuildParams(built, 4<<30))
+			if tc.wantRaw != "" {
+				assert.Equal(t, tc.wantRaw, built[indexparams.PQCodeBudgetRatioKey])
+				return
+			}
 			ratio, err := strconv.ParseFloat(built[indexparams.PQCodeBudgetRatioKey], 64)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, ratio)
-			assert.Equal(t, params.CommonCfg.MaxDegree.GetValue(), built[indexparams.MaxDegreeKey])
-			require.NoError(t, indexparams.SetDiskIndexBuildParams(built, 4<<30))
 			budget, err := strconv.ParseFloat(built[indexparams.PQCodeBudgetKey], 64)
 			require.NoError(t, err)
 			assert.Equal(t, 4*tc.want, budget)
