@@ -76,13 +76,14 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 			metrics.QueryNodeSearchHitSegmentNum.WithLabelValues(paramtable.GetStringNodeID(), fmt.Sprint(collectionId), metrics.SearchLabel).Observe(float64(estSegmentNum))
 
 			withFilter := (plan.GetVectorAnns().GetPredicates() != nil)
+			hasGroupBy := queryInfo.GetGroupByFieldId() >= 0 || len(queryInfo.GetGroupByFieldIds()) > 0
 			params = map[string]any{
 				common.TopKKey:         queryInfo.GetTopk(),
 				common.SearchParamKey:  queryInfo.GetSearchParams(),
 				common.SegmentNumKey:   estSegmentNum,
 				common.WithFilterKey:   withFilter && !isSecondStageSearch,
 				common.DataTypeKey:     int32(plan.GetVectorAnns().GetVectorType()),
-				common.WithOptimizeKey: paramtable.Get().AutoIndexConfig.EnableOptimize.GetAsBool() && req.GetReq().GetIsTopkReduce() && queryInfo.GetGroupByFieldId() < 0,
+				common.WithOptimizeKey: paramtable.Get().AutoIndexConfig.EnableOptimize.GetAsBool() && req.GetReq().GetIsTopkReduce() && !hasGroupBy,
 				common.CollectionKey:   req.GetReq().GetCollectionID(),
 				common.RecallEvalKey:   req.GetReq().GetIsRecallEvaluation(),
 			}
@@ -95,7 +96,7 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 				isFloatVector := plan.GetVectorAnns().GetVectorType() <= planpb.VectorType_BFloat16Vector && plan.GetVectorAnns().GetVectorType() >= planpb.VectorType_FloatVector
 				minDimThreshold := paramtable.Get().AutoIndexConfig.GlobalRefineMinDimThreshold.GetAsInt64()
 				// Disable global refine for group_by, non-float vector queries, and low-dimension vectors
-				if queryInfo.GetGroupByFieldId() < 0 && isFloatVector && dimFunc(plan.GetVectorAnns().GetFieldId()) >= minDimThreshold {
+				if !hasGroupBy && isFloatVector && dimFunc(plan.GetVectorAnns().GetFieldId()) >= minDimThreshold {
 					params[common.SearchTopkRatioKey] = float32(paramtable.Get().AutoIndexConfig.GlobalRefineSearchTopkRatio.GetAsFloat())
 					params[common.RefineTopkRatioKey] = float32(paramtable.Get().AutoIndexConfig.GlobalRefineRefineTopkRatio.GetAsFloat())
 				}
@@ -119,7 +120,7 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 			}
 			req.Req.IsTopkReduce = isTopkReduce
 			if isRecallEvaluation, ok := params[common.RecallEvalKey]; ok {
-				req.Req.IsRecallEvaluation = isRecallEvaluation.(bool) && queryInfo.GetGroupByFieldId() < 0
+				req.Req.IsRecallEvaluation = isRecallEvaluation.(bool) && !hasGroupBy
 			} else {
 				req.Req.IsRecallEvaluation = false
 			}

@@ -16,7 +16,9 @@
 
 #pragma once
 
-#include "common/Types.h"
+#include <optional>
+
+#include "common/BitmapValidity.h"
 
 // Null predicates, independent of point/range support. Scalar predicate and
 // candidate families provide this mixin even when they do not implement
@@ -35,6 +37,12 @@ class INullReader {
 
     virtual TargetBitmap
     IsNotNull() const = 0;
+
+    // Optional immutable alternative in the same coordinate domain.
+    virtual std::optional<BitmapValidity>
+    SharedValidity() const {
+        return std::nullopt;
+    }
 };
 
 }  // namespace milvus::index

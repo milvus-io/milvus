@@ -217,8 +217,9 @@ func (r *Recovery) observe(ctx context.Context, msg message.ImmutableMessage) (f
 }
 
 // observeTxn applies a committed transaction as one write, at its commit time
-// tick. Transactions still occur for oversized standalone deletes split across
-// bodies and for historical WAL replay. The deletes and puts of every body
+// tick. Standalone 3.1 Deletes use independent autocommit waves (no WAL txn);
+// observeTxn is retained for historical WAL replay and 3.0
+// rolling-upgrade/replication compatibility. The deletes and puts of every body
 // form one Write so the index applies them in one batch with deletes first.
 func (r *Recovery) observeTxn(ctx context.Context, txn message.ImmutableTxnMessage) error {
 	t, ok := r.targets[txn.VChannel()]
