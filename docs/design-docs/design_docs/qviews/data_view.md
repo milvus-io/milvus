@@ -418,7 +418,12 @@ and GC serialization contract is unchanged.
 
 ### View consumer interfaces
 
-The current implementation exposes two consumer contracts:
+The current implementation exposes the following consumer contracts:
+
+- [Broadcaster BARRIER ACK](../wal/broadcast_ack_module.md#coordinator-dataview-pins)
+  uses `RecomputeNowWithRef` for each business VChannel and restores the
+  checkpointed version through exact `Get` before version GC. The task owns
+  the pin until its TOMBSTONE is durable or the coordinator shuts down.
 
 - `qviews.DataViewRefProvider.Get` supplies exact-version references to
   `ShardViewRegistry` through `RecoverShardViewRegistryWithDataViews`. Each

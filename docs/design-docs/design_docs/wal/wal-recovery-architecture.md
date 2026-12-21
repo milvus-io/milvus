@@ -75,8 +75,19 @@ not PChannel shares. QueryView release uses priority 5, build/ready the immutabl
 (default 0; shared build uses the maximum pending dependency priority),
 and ordinary data work -5 (promoted to 5 under recovery-tail pressure).
 Broadcast ACKs run in independent retry goroutines. Each VChannel and the
-CChannel preserve FIFO order. A PChannel-wide task orders all lanes. BARRIER
-holds later in-scope L1/L0 persistence until the local consuming ACK succeeds.
+CChannel preserve FIFO order. Every PChannel-wide task, including ForcePromote,
+waits for all earlier consuming ACKs and gates all later ACKs on that PChannel.
+The standby therefore registers earlier replicated tasks before promotion
+takes its repair snapshot. BARRIER holds later in-scope L1/L0 persistence
+until the local consuming ACK succeeds.
+
+No production DDL registers a business AckOnce callback. CommitImport exposes
+durable business-channel ACK positions through the broadcaster until AckAll
+persists the fences in `ImportJob.TransformCommitTimeticks` and the task
+reaches durable TOMBSTONE. TruncateCollection uses SYNC_UP. Compaction queries
+the broadcaster for active truncates by collection ID. Each BroadcastID stays
+indexed until its own TOMBSTONE is durable, including after recovery and when
+truncates overlap.
 See [Broadcast ACK ordering modes](broadcast_ack_mode.md).
 Standalone QueryView notifications use independent goroutines.
 See the
