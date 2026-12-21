@@ -27,6 +27,9 @@ void
 SegcoreSetChunkRows(const int64_t);
 
 void
+SegcoreSetMaxOutputSize(int64_t bytes);
+
+void
 SegcoreSetEnableInterminSegmentIndex(const bool);
 
 CStatus

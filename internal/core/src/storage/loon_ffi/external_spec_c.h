@@ -14,7 +14,15 @@ extern "C" {
 
 #include <stdint.h>
 
+#include "common/type_c.h"
 #include "milvus-storage/ffi_c.h"
+
+// Read persisted explore paths verbatim, before URI escaping. Generic manifest
+// loading resolves relative paths and can corrupt unescaped external object keys.
+CStatus
+DeserializeExternalExploreManifest(const uint8_t* data,
+                                   uint64_t size,
+                                   LoonManifest** out_manifest);
 
 /**
  * @brief Inject every external_spec-derived property into an existing

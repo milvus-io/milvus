@@ -307,6 +307,9 @@ func ApplyCollectionMmapSetting(schema *schemapb.CollectionSchema,
 	// field mmap enabled if collection-level mmap enabled or the field mmap enabled
 	collectionMmapEnabled, exist := common.IsMmapDataEnabled(collectionProperties...)
 	for _, field := range schema.GetFields() {
+		if typeutil.IsSourceLocationField(schema, field) {
+			continue
+		}
 		if exist &&
 			// field-level mmap setting has higher priority than collection-level mmap setting, skip if field-level mmap enabled
 			!common.FieldHasMmapKey(schema, field.GetFieldID()) {
@@ -388,6 +391,9 @@ func applyCollectionWarmupSetting(schema *schemapb.CollectionSchema,
 
 	// Apply collection-level warmup to regular fields
 	for _, field := range schema.GetFields() {
+		if typeutil.IsSourceLocationField(schema, field) {
+			continue
+		}
 		// field-level warmup setting has higher priority, skip if field already has warmup setting
 		if common.FieldHasWarmupKey(schema, field.GetFieldID()) {
 			continue

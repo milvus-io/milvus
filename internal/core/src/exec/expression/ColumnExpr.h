@@ -56,6 +56,7 @@ class PhyColumnExpr : public Expr {
           batch_size_(batch_size),
           expr_(expr) {
         auto schema = segment->get_schema_snapshot();
+        is_no_raw_data_mode_ = schema->is_no_raw_data_mode();
         auto& field_meta = (*schema)[expr_->GetColumn().field_id_];
         pinned_index_ = PinIndex(op_ctx_, segment, field_meta);
         is_indexed_ = pinned_index_.size() > 0;
@@ -175,6 +176,7 @@ class PhyColumnExpr : public Expr {
         return {pinned_index_.data(), pinned_index_.size()};
     }
 
+    bool is_no_raw_data_mode_{false};
     bool is_indexed_;
     bool use_index_data_;
 

@@ -27,7 +27,14 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+// IsCollectionLoaded reports whether collectionID currently has an active load
+// configuration in QueryCoord.
+func (s *Server) IsCollectionLoaded(ctx context.Context, collectionID int64) bool {
+	return s != nil && s.meta != nil && s.meta.GetCollection(ctx, collectionID) != nil
+}
 
 // broadcastAlterLoadConfigCollectionV2ForLoadCollection is called when the load collection request is received.
 func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx context.Context, req *querypb.LoadCollectionRequest) error {
@@ -40,6 +47,9 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx conte
 	// double check if the collection is already dropped
 	coll, err := s.broker.DescribeCollection(ctx, req.GetCollectionID())
 	if err != nil {
+		return err
+	}
+	if err := typeutil.ValidateNoRawDataFrozenForLoad(coll.Schema); err != nil {
 		return err
 	}
 

@@ -82,6 +82,8 @@ class SealedIndexTranslator
         std::string
             warmup_policy;  // "disable", "sync", or "async"; empty means use global config
         std::optional<LoadResourceRequest> load_resource_request;
+        bool no_raw_data_mode{false};
+        bool no_raw_data_ttl{false};
     };
 
     milvus::index::CreateIndexInfo index_info_;

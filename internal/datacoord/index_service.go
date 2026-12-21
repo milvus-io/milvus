@@ -75,6 +75,9 @@ func (s *Server) defaultIndexNameByID(schema *schemapb.CollectionSchema, fieldID
 }
 
 func (s *Server) getSchema(ctx context.Context, collID int64) (*schemapb.CollectionSchema, error) {
+	if s.broker == nil {
+		return nil, merr.WrapErrServiceNotReadyMsg("collection %d metadata is unavailable", collID)
+	}
 	resp, err := s.broker.DescribeCollectionInternal(ctx, collID)
 	if err := merr.CheckRPCCall(resp, err); err != nil {
 		return nil, err
@@ -145,13 +148,34 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		return merr.Status(err), nil
 	}
 	schema := coll.GetSchema()
+	if err := typeutil.ValidateNoRawDataNotFrozen(schema, "create index"); err != nil {
+		return merr.Status(err), nil
+	}
 
-	if !FieldExists(schema, req.GetFieldID()) {
+	field := typeutil.GetField(schema, req.GetFieldID())
+	if field == nil {
 		return merr.Status(merr.WrapErrFieldNotFound(req.GetFieldID())), nil
+	}
+	if typeutil.IsSourceLocationField(schema, field) {
+		return merr.Status(merr.WrapErrParameterInvalidMsg("cannot create index on the output-only field %s", field.GetName())), nil
+	}
+
+	// Reject unsupported no-raw-data index definitions immediately at
+	// CreateIndex because external.no_raw_data_mode is immutable and an
+	// excluded index can never be frozen or loaded. Freeze admission
+	// and QueryNode keep defense-in-depth validation in case cluster
+	// overrides change later.
+	if typeutil.IsExternalCollectionNoRawDataMode(schema) {
+		if defErr := indexparamcheck.ValidateNoRawDataIndexDefinition(schema, field, req.GetIndexParams(), req.GetTypeParams()); defErr != nil {
+			return merr.Status(defErr), nil
+		}
 	}
 
 	isJSON := isJSONField(schema, req.GetFieldID())
 	if isJSON {
+		if typeutil.IsExternalCollectionNoRawDataMode(schema) && indexparams.IsJSONFlatIndex(schemapb.DataType_JSON, req.GetIndexParams()) {
+			return merr.Status(merr.WrapErrParameterInvalidMsg("JSON flat index is deprecated and not supported in no-raw-data mode; create a typed JSON path index instead")), nil
+		}
 		// check json_path and json_cast_type exist
 		jsonPath, err := index.GetIndexParam(req.GetIndexParams(), common.JSONPathKey)
 		if err != nil {
@@ -214,8 +238,7 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		}
 	}
 
-	field := typeutil.GetField(schema, req.GetFieldID())
-	if field != nil && field.GetDataType() == schemapb.DataType_Array && typeutil.IsNativeListArrayField(field) {
+	if field.GetDataType() == schemapb.DataType_Array && typeutil.IsNativeListArrayField(field) {
 		resolved := s.indexEngineVersionManager.ResolveScalarIndexVersion()
 		if err := index.CheckArrayIndexSupport(field, resolved); err != nil {
 			mlog.Warn(ctx, "unsupported ARRAY index",
@@ -402,6 +425,9 @@ func (s *Server) AlterIndex(ctx context.Context, req *indexpb.AlterIndexRequest)
 	collInfo, err := s.handler.GetCollection(ctx, req.GetCollectionID())
 	if err != nil {
 		mlog.Warn(context.TODO(), "failed to get collection", mlog.Err(err))
+		return merr.Status(err), nil
+	}
+	if err := typeutil.ValidateNoRawDataNotFrozen(collInfo.Schema, "alter index"); err != nil {
 		return merr.Status(err), nil
 	}
 	schemaHelper, err := typeutil.CreateSchemaHelper(collInfo.Schema)
@@ -618,6 +644,9 @@ func (s *Server) selectSegmentIndexesStats(ctx context.Context, filters ...meta.
 		segments = s.meta.SelectSegments(ctx, filters...)
 	}
 	for _, info := range segments {
+		if meta.IsFrozenRefreshCandidate(info) {
+			continue
+		}
 		hasCompactionLineage = hasCompactionLineage || len(info.GetCompactionFrom()) > 0
 		is := &indexStats{
 			ID:                  info.GetID(),
@@ -1237,6 +1266,22 @@ func (s *Server) DropIndex(ctx context.Context, req *indexpb.DropIndexRequest) (
 		mlog.Info(ctx, fmt.Sprintf("there is no index on collection: %d with the index name: %s", req.CollectionID, req.IndexName))
 		return merr.Success(), nil
 	}
+
+	var cachedColl *meta.CollectionInfo
+	if s.meta != nil && s.meta.Collections != nil {
+		cachedColl = s.meta.GetCollection(req.GetCollectionID())
+	}
+	var schema *schemapb.CollectionSchema
+	if cachedColl == nil || cachedColl.Schema == nil || typeutil.IsExternalCollectionNoRawDataMode(cachedColl.Schema) {
+		schema, err = s.getSchema(ctx, req.GetCollectionID())
+		if err != nil {
+			return merr.Status(err), nil
+		}
+		if err := typeutil.ValidateNoRawDataNotFrozen(schema, "drop index"); err != nil {
+			return merr.Status(err), nil
+		}
+	}
+
 	// we do not support drop vector index on loaded collection
 	loaded, err := isCollectionLoaded(ctx, s.mixCoord, req.GetCollectionID())
 	if err != nil {
@@ -1244,9 +1289,11 @@ func (s *Server) DropIndex(ctx context.Context, req *indexpb.DropIndexRequest) (
 		return merr.Status(err), nil
 	}
 	if loaded {
-		schema, err := s.getSchema(ctx, req.GetCollectionID())
-		if err != nil {
-			return merr.Status(err), nil
+		if schema == nil {
+			schema, err = s.getSchema(ctx, req.GetCollectionID())
+			if err != nil {
+				return merr.Status(err), nil
+			}
 		}
 		// check if there is any vector index to drop
 		for _, idx := range indexes {
