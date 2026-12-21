@@ -35,7 +35,7 @@ const (
 	testVChannel     = "p_1v0"
 )
 
-// indexEnv is an env whose GC also recovers dropped indexes, with datacoord
+// indexEnv is an env whose GC also removes dropped indexes, with datacoord
 // facts that the test sets.
 type indexEnv struct {
 	*env
@@ -49,7 +49,7 @@ func newIndexEnv(t *testing.T) *indexEnv {
 	cfg := testConfig
 	cfg.DropTolerance, cfg.MissingTolerance = dropTolerance, missingTolerance
 	e := &indexEnv{env: newEnv(t, cfg), presence: IndexLive, collection: true}
-	e.gc.EnableIndexRecovery(IndexDeps{
+	e.gc.EnableDroppedIndexGC(IndexDeps{
 		IndexPresence: func(collectionID, indexID int64) IndexPresence { return e.presence },
 		HasCollection: func(ctx context.Context, collectionID int64) (bool, error) {
 			return e.collection, e.collectionErr

@@ -42,12 +42,12 @@ func IsPKIndex(idx *model.Index) bool {
 	return idx != nil && common.GetIndexType(idx.IndexParams) == common.PrimaryKeyIndexType
 }
 
-// BuiltPerSegment reports whether segments build idx: the index has a build
-// task and index files for each segment. The primary key index has neither,
-// so the segment index machinery (build, readiness, describe progress) skips
-// it.
-func BuiltPerSegment(idx *model.Index) bool {
-	return idx != nil && indexparamcheck.IsBuiltPerSegment(common.GetIndexType(idx.IndexParams))
+// IsSegmentLevelIndex reports whether segments build idx: the index has a build
+// task and index files for each segment. Channel-level indexes such as the
+// primary key index have neither, so the segment index machinery (build,
+// readiness, describe progress) skips them.
+func IsSegmentLevelIndex(idx *model.Index) bool {
+	return idx != nil && indexparamcheck.IsSegmentLevelIndex(common.GetIndexType(idx.IndexParams))
 }
 
 // HasLivePKIndex reports whether the collection has a primary key index that

@@ -65,10 +65,10 @@ type IndexDropper interface {
 	DropIndex(ctx context.Context, collectionID, indexID int64, vchannels []string) error
 }
 
-// EnableIndexRecovery makes each round also remove the pointers and the
+// EnableDroppedIndexGC makes each round also remove the pointers and the
 // objects of the indexes that datacoord dropped, see runIndexes. Call it
 // before Start.
-func (g *GC) EnableIndexRecovery(deps IndexDeps, dropper IndexDropper) {
+func (g *GC) EnableDroppedIndexGC(deps IndexDeps, dropper IndexDropper) {
 	g.indexDeps = &deps
 	g.dropper = dropper
 }

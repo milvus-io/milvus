@@ -108,7 +108,7 @@ type GC struct {
 	now       func() time.Time
 	observer  manifest.Observer
 
-	// indexDeps and dropper are set by EnableIndexRecovery; nil disables the
+	// indexDeps and dropper are set by EnableDroppedIndexGC; nil disables the
 	// GC by index ID.
 	indexDeps *IndexDeps
 	dropper   IndexDropper

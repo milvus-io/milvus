@@ -135,7 +135,7 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 			// Keep unresolved definitions in this prepared target set. Their
 			// classification may become physical after the schema cache warms.
 			for _, index := range m.IndexCatalog.GetIndexesForCollection(collection.ID, "") {
-				if !indexparamcheck.IsBuiltPerSegment(common.GetIndexType(index.IndexParams)) {
+				if !indexparamcheck.IsSegmentLevelIndex(common.GetIndexType(index.IndexParams)) {
 					continue
 				}
 				r.TargetFieldIDs = append(r.TargetFieldIDs, index.FieldID)

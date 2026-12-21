@@ -394,7 +394,7 @@ func (i *IndexInspector) createIndexesForSegment(ctx context.Context, segment *m
 	indexSummaries := i.indexMeta.segmentIndexSummaries(segment.ID)
 	for _, index := range indexes {
 		kind := classify(index)
-		if kind == indexLogicalOnlyJSONFlat || kind == indexNotBuiltPerSegment {
+		if kind == indexLogicalOnlyJSONFlat || kind == indexChannelLevel {
 			continue
 		}
 		if summary := indexSummaries[index.IndexID]; summary != nil && !summary.IsDeleted {

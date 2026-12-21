@@ -180,7 +180,7 @@ func (s *Server) initPKIndex(cm storage.ChunkManager) {
 			if paused != nil {
 				collectionPaused = paused
 			}
-			gc.EnableIndexRecovery(pkindexgc.IndexDeps{
+			gc.EnableDroppedIndexGC(pkindexgc.IndexDeps{
 				IndexPresence: func(collectionID, indexID int64) pkindexgc.IndexPresence {
 					idxs := s.indexMeta.GetIndexesByID(collectionID, []int64{indexID})
 					if len(idxs) == 0 {

@@ -168,7 +168,7 @@ func (s *Server) prepareAutoLoadRequest(ctx context.Context, coll *milvuspb.Desc
 	}
 	fieldIndexes := make(map[int64]int64)
 	for _, index := range indexes.GetIndexInfos() {
-		if !indexparamcheck.IsBuiltPerSegment(common.GetIndexType(index.GetIndexParams())) {
+		if !indexparamcheck.IsSegmentLevelIndex(common.GetIndexType(index.GetIndexParams())) {
 			continue
 		}
 		fieldIndexes[index.GetFieldID()] = index.GetIndexID()
