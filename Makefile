@@ -179,24 +179,38 @@ ifneq ($(filter ON on TRUE True true 1,$(WITH_GPU)),)
     endif
 endif
 
+ifneq ($(WITH_SSL),)
+ifneq ($(WITH_SSL)/$(OS),system/Linux)
+$(error WITH_SSL accepts system on Linux or can be left unset)
+endif
+# cgo uses the same OpenSSL prefix as the native dependency graph.
+system_openssl_dir := $(PWD)/cmake_build/conan/system-openssl
+override CGO_CPPFLAGS := -DMILVUS_SYSTEM_OPENSSL -I$(system_openssl_dir)/include $(CGO_CPPFLAGS)
+override CGO_LDFLAGS := -L$(system_openssl_dir)/lib $(CGO_LDFLAGS)
+export CGO_CPPFLAGS CGO_LDFLAGS
+endif
+
 # All Go artifacts loaded into the same process must use the same snapshot.
 # Go 1.26.10 resolves v1.0.0 to the certified v1.0.0-c2097c7c (CMVP #5247).
 override GO_FIPS_SNAPSHOT := v1.0.0
+override fips_build_tag := $(if $(filter ON,$(MILVUS_FIPS_ENABLED)),milvus_fips)
 ifeq ($(MILVUS_FIPS_ENABLED),ON)
 ifneq ($(filter rpm,$(MAKECMDGOALS)),)
 $(error MILVUS_FIPS_ENABLED=ON requires the Milvus container layout and is not supported by make rpm)
 endif
-ifneq ($(findstring ',$(MILVUS_GO_BUILD_TAGS))$(findstring ",$(MILVUS_GO_BUILD_TAGS)),)
-$(error FIPS build tags must not contain literal quote characters)
-endif
 	override GOFIPS140 := $(GO_FIPS_SNAPSHOT)
 	export GOFIPS140
-	# Normalize custom tags and use Conan's librdkafka in FIPS builds.
+endif
+ifneq ($(strip $(fips_build_tag) $(WITH_SSL)),)
+ifneq ($(findstring ',$(MILVUS_GO_BUILD_TAGS))$(findstring ",$(MILVUS_GO_BUILD_TAGS)),)
+$(error Go build tags must not contain literal quote characters)
+endif
+	# The static Kafka client embeds its own OpenSSL. Use the shared librdkafka.
 	empty :=
 	space := $(empty) $(empty)
 	comma := ,
-	fips_go_tags := $(subst $(comma), ,$(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag))
-	override MILVUS_GO_BUILD_TAGS := $(subst $(space),$(comma),$(strip dynamic $(filter-out dynamic milvus_fips,$(fips_go_tags)) milvus_fips))
+	native_go_tags := $(subst $(comma), ,$(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag))
+	override MILVUS_GO_BUILD_TAGS := $(subst $(space),$(comma),$(strip dynamic $(filter-out dynamic $(fips_build_tag),$(native_go_tags)) $(fips_build_tag)))
 else
 	MILVUS_GO_BUILD_TAGS := $(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag)
 endif
@@ -227,7 +241,10 @@ ifeq (${ENABLE_AZURE}, false)
 endif
 
 milvus: build-cpp print-build-info build-go build-pyudf-runtime-wheel
-ifeq ($(MILVUS_FIPS_ENABLED),ON)
+ifneq ($(MAKECMDGOALS),build-go)
+build-go: | $(if $(WITH_SSL),build-cpp)
+endif
+ifeq ($(MILVUS_FIPS_ENABLED)/$(WITH_SSL),ON/)
 milvus: build-fips-provider
 
 .PHONY: build-fips-provider
@@ -241,8 +258,12 @@ print-fips-go-module:
 	@printf '%s\n' "$$GOFIPS140"
 
 build-go:
+ifeq ($(WITH_SSL),system)
+	@test -f "$(system_openssl_dir)/lib/libssl.so" && test -f "$(system_openssl_dir)/lib/libcrypto.so" || \
+		{ echo "Run make build-cpp WITH_SSL=system with the OpenSSL 3 development package installed" >&2; exit 1; }
+endif
 	@echo "Building Milvus ..."
-	@source $(PWD)/scripts/setenv.sh && \
+	@source $(PWD)/scripts/setenv.sh --build && \
 		mkdir -p $(INSTALL_PATH) && go env -w CGO_ENABLED="1" && \
 		CGO_LDFLAGS="$(CGO_LDFLAGS)" CGO_CFLAGS="$(CGO_CFLAGS)" CGO_CXXFLAGS="$(CGO_CXXFLAGS)" GO111MODULE=on $(GO) build $(SERVER_COVERAGE_GO_FLAGS) -pgo=$(PGO_PATH)/default.pgo -ldflags="$(TSAN_GO_LDFLAGS) $(SONIC_PLUGIN_SYNC_LDFLAG) -r $${RPATH} -X '$(OBJPREFIX).BuildTags=$(BUILD_TAGS)' -X '$(OBJPREFIX).BuildTime=$(BUILD_TIME)' -X '$(OBJPREFIX).GitCommit=$(GIT_COMMIT)' -X '$(OBJPREFIX).GoVersion=$(GO_VERSION)' -X '$(OBJPREFIX).MilvusVersion=$(MILVUS_VERSION)'" \
 		-tags "$(MILVUS_GO_BUILD_TAGS)" -o $(INSTALL_PATH)/milvus $(PWD)/cmd/main.go 1>/dev/null
@@ -363,6 +384,11 @@ verifiers: build-cpp getdeps cppcheck rustcheck fmt static-check
 ifeq ($(OS),Linux)
 	@echo "Compiling and linking the FIPS package tests"
 	@cd pkg && CGO_ENABLED=1 GOFIPS140=$(GO_FIPS_SNAPSHOT) $(GO) test -tags=milvus_fips -c -o /dev/null ./util/fips
+	@if pkg-config --exists 'libssl >= 3' 'libssl < 4'; then \
+		bash "$(PWD)/scripts/test_system_openssl_build.sh" && \
+		cd pkg && CGO_ENABLED=1 CGO_CPPFLAGS="-DMILVUS_SYSTEM_OPENSSL $(CGO_CPPFLAGS)" GOFIPS140=$(GO_FIPS_SNAPSHOT) \
+			$(GO) test -tags=milvus_fips -count=1 ./util/fips; \
+	else echo "Skipping system OpenSSL test: Linux OpenSSL 3 development package unavailable"; fi
 endif
 
 # Build various components locally.
@@ -669,6 +695,9 @@ install: export MILVUS_AUDIT_AWS_RUNTIME ?= ON
 install: milvus build-pyudf-runtime-wheel
 	@echo "Installing binary to './bin'"
 	@(env GOPATH=$(GOPATH) LIBRARY_PATH=$(LIBRARY_PATH) MILVUS_FIPS_ENABLED="$(MILVUS_FIPS_ENABLED)" bash $(PWD)/scripts/install_milvus.sh)
+ifeq ($(MILVUS_FIPS_ENABLED),ON)
+	@python3 scripts/check_fips_s2n.py "$(LIBRARY_PATH)"
+endif
 	@echo "Installation successful."
 
 clean:
@@ -704,7 +733,7 @@ rpm: install
 	@cp -r lib ~/rpmbuild/BUILD/
 	@cp -r configs ~/rpmbuild/BUILD/
 	@cp -r build/rpm/services ~/rpmbuild/BUILD/
-	@QA_RPATHS="$$[ 0x001|0x0002|0x0020 ]" rpmbuild $(if $(wildcard $(LIBRARY_PATH)/libsvs_runtime.so),--with,--without) svs -ba ./build/rpm/milvus.spec
+	@QA_RPATHS="$$[ 0x001|0x0002|0x0020 ]" rpmbuild $(if $(filter system,$(WITH_SSL)),--with system_openssl) $(if $(wildcard $(LIBRARY_PATH)/libsvs_runtime.so),--with,--without) svs -ba ./build/rpm/milvus.spec
 
 generate-mockery-types: getdeps
 	# MixCoord

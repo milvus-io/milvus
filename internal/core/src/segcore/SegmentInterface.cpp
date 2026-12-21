@@ -223,8 +223,48 @@ SegmentInternalInterface::FillTargetEntry(const query::Plan* plan,
     }
 }
 
+bool
+SegmentInternalInterface::FieldAccessible(
+    FieldId field_id, const SegmentReadSnapshotPtr& snapshot) const {
+    if (auto* sealed = dynamic_cast<const ChunkedSegmentSealedImpl*>(this)) {
+        auto state = sealed->ToPublishedState(snapshot);
+        AssertInfo(state != nullptr,
+                   "sealed field check requires a read snapshot");
+        return sealed->FieldAccessibleFromState(*state, field_id);
+    }
+    return HasFieldData(field_id) || HasIndex(field_id);
+}
+
 std::unique_ptr<SearchResult>
 SegmentInternalInterface::Search(
+    const query::Plan* plan,
+    const query::PlaceholderGroup* placeholder_group,
+    Timestamp timestamp,
+    const folly::CancellationToken& cancel_token,
+    int32_t consistency_level,
+    Timestamp collection_ttl,
+    int64_t entity_ttl_physical_time_us,
+    bool filter_only,
+    bool enable_expr_cache,
+    milvus::tracer::SpanPtr trace_span,
+    const tracer::TraceContext* trace_ctx) const {
+    return SearchWithSnapshot(CaptureReadSnapshot(),
+                              plan,
+                              placeholder_group,
+                              timestamp,
+                              cancel_token,
+                              consistency_level,
+                              collection_ttl,
+                              entity_ttl_physical_time_us,
+                              filter_only,
+                              enable_expr_cache,
+                              std::move(trace_span),
+                              trace_ctx);
+}
+
+std::unique_ptr<SearchResult>
+SegmentInternalInterface::SearchWithSnapshot(
+    const SegmentReadSnapshotPtr& snapshot,
     const query::Plan* plan,
     const query::PlaceholderGroup* placeholder_group,
     Timestamp timestamp,
@@ -239,7 +279,13 @@ SegmentInternalInterface::Search(
     std::shared_lock lck(mutex_);
     milvus::tracer::AddEvent("obtained_segment_lock_mutex");
 
-    check_search(plan);
+    if (auto* sealed = dynamic_cast<const ChunkedSegmentSealedImpl*>(this)) {
+        auto state = sealed->ToPublishedState(snapshot);
+        AssertInfo(state != nullptr, "sealed search requires a read snapshot");
+        sealed->CheckSearchFromState(*state, plan);
+    } else {
+        check_search(plan);
+    }
     query::ExecPlanNodeVisitor visitor(*this,
                                        timestamp,
                                        placeholder_group,
@@ -249,6 +295,7 @@ SegmentInternalInterface::Search(
                                        entity_ttl_physical_time_us,
                                        std::move(trace_span),
                                        trace_ctx);
+    visitor.SetReadSnapshot(snapshot);
     visitor.SetReadSchema(plan->schema_);
     visitor.SetFilterOnly(filter_only);
     visitor.SetEnableExprCache(enable_expr_cache);
@@ -301,6 +348,32 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
                                    int32_t consistency_level,
                                    Timestamp collection_ttl,
                                    int64_t entity_ttl_physical_time_us) const {
+    return RetrieveWithSnapshot(CaptureReadSnapshot(),
+                                trace_ctx,
+                                plan,
+                                timestamp,
+                                limit_size,
+                                ignore_non_pk,
+                                cancel_token,
+                                consistency_level,
+                                collection_ttl,
+                                entity_ttl_physical_time_us);
+}
+
+std::unique_ptr<proto::segcore::RetrieveResults>
+SegmentInternalInterface::RetrieveWithSnapshot(
+    const SegmentReadSnapshotPtr& snapshot,
+    tracer::TraceContext* trace_ctx,
+    const query::RetrievePlan* plan,
+    Timestamp timestamp,
+    int64_t limit_size,
+    bool ignore_non_pk,
+    const folly::CancellationToken& cancel_token,
+    int32_t consistency_level,
+    Timestamp collection_ttl,
+    int64_t entity_ttl_physical_time_us) const {
+    AssertInfo(snapshot || type() == SegmentType::Growing,
+               "sealed retrieval requires a read snapshot");
     std::shared_lock lck(mutex_);
     tracer::AutoSpan span("Retrieve", tracer::GetRootSpan(), true);
     const bool candidates = plan->mode_ == query::RetrieveMode::Candidates;
@@ -328,6 +401,7 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
                                        consistency_level,
                                        collection_ttl,
                                        entity_ttl_physical_time_us);
+    visitor.SetReadSnapshot(snapshot);
     visitor.SetReadSchema(plan->schema_);
     if (candidates) {
         visitor.SetRetrieveCandidateBudget(limit_size);
@@ -406,14 +480,15 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
     // Size estimation is complete. Field reads use their own protection.
     lck.unlock();
     if (retrieve_results.field_data_.empty()) {
-        FillTargetEntry(trace_ctx,
-                        plan,
-                        results,
-                        retrieve_results.result_offsets_.data(),
-                        retrieve_results.result_offsets_.size(),
-                        ignore_non_pk,
-                        true,
-                        &fte_op_ctx);
+        FillTargetEntryWithSnapshot(snapshot,
+                                    trace_ctx,
+                                    plan,
+                                    results,
+                                    retrieve_results.result_offsets_.data(),
+                                    retrieve_results.result_offsets_.size(),
+                                    ignore_non_pk,
+                                    true,
+                                    &fte_op_ctx);
     } else if (!plan->plan_node_->pipeline_field_ids_.empty()) {
         // Non-aggregation ORDER BY (single-project or two-project mode):
         // Pipeline output contains [pk, sort_cols, ..., hidden columns].
@@ -657,6 +732,28 @@ SegmentInternalInterface::FillTargetEntry(
     bool ignore_non_pk,
     bool fill_ids,
     milvus::OpContext* op_ctx) const {
+    FillTargetEntryWithSnapshot(size == 0 ? nullptr : CaptureReadSnapshot(),
+                                trace_ctx,
+                                plan,
+                                results,
+                                offsets,
+                                size,
+                                ignore_non_pk,
+                                fill_ids,
+                                op_ctx);
+}
+
+void
+SegmentInternalInterface::FillTargetEntryWithSnapshot(
+    const SegmentReadSnapshotPtr& snapshot,
+    tracer::TraceContext* trace_ctx,
+    const query::RetrievePlan* plan,
+    const std::unique_ptr<proto::segcore::RetrieveResults>& results,
+    const int64_t* offsets,
+    int64_t size,
+    bool ignore_non_pk,
+    bool fill_ids,
+    milvus::OpContext* op_ctx) const {
     tracer::AutoSpan span("FillTargetEntry", tracer::GetRootSpan());
 
     if (size == 0) {
@@ -670,12 +767,7 @@ SegmentInternalInterface::FillTargetEntry(
         return;
     }
 
-    // Capture the request-scoped read snapshot once per FillTargetEntry so
-    // the per-field reads (take + bulk_subscript) don't re-capture the
-    // published state. Growing segments return a null snapshot and fall back
-    // to the virtual bulk_subscript with identical semantics.
     auto chunked = dynamic_cast<const ChunkedSegmentSealedImpl*>(this);
-    auto snapshot = CaptureReadSnapshot();
     auto pinned =
         chunked ? ChunkedSegmentSealedImpl::ToPublishedState(snapshot)
                 : std::shared_ptr<
@@ -685,6 +777,7 @@ SegmentInternalInterface::FillTargetEntry(
     // Use dynamic_cast to avoid adding new virtual methods (vtable layout
     // change causes SIGSEGV in cgo boundary).
     if (chunked) {
+        AssertInfo(pinned != nullptr, "sealed output requires a read snapshot");
         if (chunked->TryTakeForRetrieve(plan,
                                         results,
                                         offsets,
@@ -820,6 +913,18 @@ SegmentInternalInterface::Retrieve(
     const int64_t* offsets,
     int64_t size,
     const folly::CancellationToken& cancel_token) const {
+    return RetrieveWithSnapshot(
+        CaptureReadSnapshot(), trace_ctx, Plan, offsets, size, cancel_token);
+}
+
+std::unique_ptr<proto::segcore::RetrieveResults>
+SegmentInternalInterface::RetrieveWithSnapshot(
+    const SegmentReadSnapshotPtr& snapshot,
+    tracer::TraceContext* trace_ctx,
+    const query::RetrievePlan* Plan,
+    const int64_t* offsets,
+    int64_t size,
+    const folly::CancellationToken& cancel_token) const {
     tracer::AutoSpan span("RetrieveByOffsets", tracer::GetRootSpan());
     auto results = std::make_unique<proto::segcore::RetrieveResults>();
     std::chrono::high_resolution_clock::time_point get_target_entry_start =
@@ -830,8 +935,15 @@ SegmentInternalInterface::Retrieve(
     fte_op_ctx.runtime_load_priority =
         milvus::proto::common::LoadPriority::HIGH;
     fte_op_ctx.cancellation_token = cancel_token;
-    FillTargetEntry(
-        trace_ctx, Plan, results, offsets, size, false, false, &fte_op_ctx);
+    FillTargetEntryWithSnapshot(snapshot,
+                                trace_ctx,
+                                Plan,
+                                results,
+                                offsets,
+                                size,
+                                false,
+                                false,
+                                &fte_op_ctx);
     std::chrono::high_resolution_clock::time_point get_target_entry_end =
         std::chrono::high_resolution_clock::now();
     double get_entry_cost = std::chrono::duration<double, std::micro>(
@@ -844,6 +956,24 @@ SegmentInternalInterface::Retrieve(
 
 std::unique_ptr<proto::segcore::RetrieveResults>
 SegmentInternalInterface::RetrieveIdentitiesByOffsets(
+    tracer::TraceContext* trace_ctx,
+    const query::RetrievePlan* plan,
+    const int64_t* offsets,
+    int64_t size,
+    bool take_for_output_allowed,
+    const folly::CancellationToken& cancel_token) const {
+    return RetrieveIdentitiesByOffsetsWithSnapshot(CaptureReadSnapshot(),
+                                                   trace_ctx,
+                                                   plan,
+                                                   offsets,
+                                                   size,
+                                                   take_for_output_allowed,
+                                                   cancel_token);
+}
+
+std::unique_ptr<proto::segcore::RetrieveResults>
+SegmentInternalInterface::RetrieveIdentitiesByOffsetsWithSnapshot(
+    const SegmentReadSnapshotPtr& snapshot,
     tracer::TraceContext* trace_ctx,
     const query::RetrievePlan* plan,
     const int64_t* offsets,
@@ -864,8 +994,15 @@ SegmentInternalInterface::RetrieveIdentitiesByOffsets(
         results->mutable_offset()->Add(offsets, offsets + size);
     }
     milvus::OpContext op_ctx(cancel_token);
-    FillTargetEntry(
-        trace_ctx, &projection, results, offsets, size, true, true, &op_ctx);
+    FillTargetEntryWithSnapshot(snapshot,
+                                trace_ctx,
+                                &projection,
+                                results,
+                                offsets,
+                                size,
+                                true,
+                                true,
+                                &op_ctx);
     milvus::futures::throwIfCancelled(cancel_token);
     return results;
 }

@@ -288,6 +288,9 @@ func (c *PChannelIndexManager) LastObserved() uint64 { return c.lastObserved.Loa
 // finds the Index closed because a DropCollection detached it meanwhile.
 // Every other error of the engine write is returned as it is.
 func (c *PChannelIndexManager) Apply(ctx context.Context, vchannel string, w Write) error {
+	if c.ctx.Err() != nil {
+		return errClosed("pchannel " + c.info.Name)
+	}
 	idx := c.get(vchannel)
 	if idx == nil {
 		return nil
@@ -299,7 +302,7 @@ func (c *PChannelIndexManager) Apply(ctx context.Context, vchannel string, w Wri
 func (c *PChannelIndexManager) apply(ctx context.Context, idx *Index, w Write) error {
 	dirtied, err := idx.Apply(ctx, w)
 	if err != nil {
-		if errors.Is(err, engine.ErrClosed) && !c.attached(idx) {
+		if errors.Is(err, engine.ErrClosed) && !c.attached(idx) && c.ctx.Err() == nil {
 			// the collection was dropped after the lookup: the write is
 			// moot, and lastObserved must keep moving
 			return nil
@@ -403,6 +406,15 @@ func (c *PChannelIndexManager) deleteMetrics() {
 	metrics.StreamingNodePKIndexActiveBytes.DeleteLabelValues(nodeID, ch)
 	metrics.StreamingNodePKIndexCheckpointStallSeconds.DeleteLabelValues(nodeID, ch)
 	metrics.StreamingNodePKIndexCheckpointLagSeconds.DeleteLabelValues(nodeID, ch)
+}
+
+// observeVolatileTimeTick passes a non-persisted TimeTick to the Decider of
+// every vchannel so writes waiting on WaitUntil(T) can wake up, without moving
+// lastObserved, updating tail or waking the handover driver.
+func (c *PChannelIndexManager) observeVolatileTimeTick(tt uint64) {
+	for _, idx := range c.list() {
+		idx.Decider().Observe(tt, nil)
+	}
 }
 
 // trackStall starts the stall clock at tt when the index holds the WAL

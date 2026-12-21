@@ -1989,6 +1989,47 @@ class SegmentExpr : public Expr {
     // batch like an evaluation. Fields without null elements are not read.
     TargetBitmap
     ProcessElementValidity(OffsetVector* input, int64_t elem_count) {
+        if (is_element_nullable_ && UseIndexCursor()) {
+            const auto& bitmap = GetCachedIndexValidBitmap();
+            if (input != nullptr) {
+                AssertInfo(
+                    static_cast<int64_t>(input->size()) == elem_count,
+                    "element offset input size {} does not match expected {}",
+                    input->size(),
+                    elem_count);
+                TargetBitmap valid(elem_count, true);
+                if (!cached_index_all_valid_) {
+                    for (int64_t i = 0; i < elem_count; ++i) {
+                        const auto elem_id = (*input)[i];
+                        AssertInfo(elem_id >= 0 && static_cast<size_t>(
+                                                       elem_id) < bitmap.size(),
+                                   "element offset {} is outside index "
+                                   "validity size {}",
+                                   elem_id,
+                                   bitmap.size());
+                        valid[i] = bitmap[elem_id];
+                    }
+                }
+                return valid;
+            }
+            // Index validity is in element coordinates, but the cursor counts rows.
+            const auto offsets = GetStructElementOffsets(field_id_);
+            AssertInfo(offsets != nullptr,
+                       "StructElementOffsets not found for field {}",
+                       field_id_.get());
+            const auto start =
+                offsets->ElementIDRangeOfRow(current_index_chunk_pos_).first;
+            AssertInfo(
+                start + elem_count <= static_cast<int64_t>(bitmap.size()),
+                "index validity covers {} elements, batch needs [{}, {})",
+                bitmap.size(),
+                start,
+                start + elem_count);
+            TargetBitmap valid;
+            valid.append(bitmap, start, elem_count);
+            MoveCursorForIndex();
+            return valid;
+        }
         TargetBitmap valid(elem_count, true);
         if (!is_element_nullable_) {
             if (input == nullptr) {

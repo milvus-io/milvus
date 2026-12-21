@@ -1140,7 +1140,7 @@ TEST_P(TestLazyManifest, StructOffsetsBuiltBeforePublicationAndDoNotReloadRaw) {
     const auto& source =
         plan->diff.struct_offsets_to_build.begin()->second.source;
     ASSERT_TRUE(source.has_value());
-    EXPECT_EQ(source.value(), label);
+    EXPECT_EQ(source->get(), label.get());
     const auto deferred = DeferredFields(plan->diff);
     EXPECT_TRUE(deferred.contains(ordinary));
     EXPECT_FALSE(deferred.contains(label));
@@ -6404,6 +6404,8 @@ TEST(LazyManifest, OrdinaryStructAddedChildRequiresRefreshedManifest) {
     ASSERT_TRUE(segment.HasFieldInLoadedManifest(FieldId(201)));
     ASSERT_FALSE(segment.HasFieldInLoadedManifest(FieldId(202)));
     ASSERT_FALSE(segment.HasFieldInLoadedManifest(FieldId(203)));
+    auto before_refresh =
+        segment.ToPublishedState(segment.CaptureReadSnapshot());
     auto expect_child = [&](int64_t id, int64_t expected) {
         int64_t offset = 0;
         auto result = segment.bulk_subscript(nullptr, FieldId(id), &offset, 1);
@@ -6499,6 +6501,12 @@ TEST(LazyManifest, OrdinaryStructAddedChildRequiresRefreshedManifest) {
     segment.Reopen(&ctx, info);
     EXPECT_TRUE(segment.HasFieldInLoadedManifest(FieldId(202)));
     EXPECT_TRUE(segment.HasFieldInLoadedManifest(FieldId(203)));
+    EXPECT_TRUE(segment.HasFieldInLoadedManifestFromState(*before_refresh,
+                                                          FieldId(201)));
+    EXPECT_FALSE(segment.HasFieldInLoadedManifestFromState(*before_refresh,
+                                                           FieldId(202)));
+    EXPECT_FALSE(segment.HasFieldInLoadedManifestFromState(*before_refresh,
+                                                           FieldId(203)));
     expect_child(201, 11);
     expect_child(202, 12);
 

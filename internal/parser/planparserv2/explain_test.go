@@ -1524,22 +1524,24 @@ func TestExplainPlan_ZeroThresholdsAreKept(t *testing.T) {
 	assert.NotContains(t, string(js), `"distance"`)
 }
 
-// The parser lets NaN and ±Inf through in several places: a scorer weight of
-// "NaN" parses, constant folding turns `(-1.0) ** 0.5` into NaN and
-// `1e308 * 10` into +Inf, and the random_sample and st_dwithin range checks
-// are comparisons that NaN never fails. JSON cannot carry any of them, so the
-// explanation emits a {"non_finite": ...} object rather than failing to
-// marshal. Not a bare string: a JSON field compared with the string "NaN" is a
-// different plan from one compared with the number NaN.
+// Non-finite floats (NaN in hand-constructed plans or scorer weights, and ±Inf
+// from constant folding like `1e308 * 10`) cannot be marshaled directly to
+// JSON, so the explanation emits a {"non_finite": ...} object rather than
+// failing to marshal. Not a bare string: a JSON field compared with the string
+// "NaN" is a different plan from one compared with the number NaN.
 func TestExplainPlan_NonFiniteFloatsStillMarshal(t *testing.T) {
 	helper := newTestSchemaHelper(t)
 	fs := &schemapb.FunctionScore{Functions: []*schemapb.FunctionSchema{{Params: []*commonpb.KeyValuePair{
 		{Key: rerank.WeightKey, Value: "NaN"},
 		{Key: "reranker", Value: rerank.BoostName},
 	}}}}
-	plan, err := CreateSearchPlan(helper, `DoubleField > (-1.0) ** 0.5 && random_sample((-1.0) ** 0.5)`, "FloatVectorField",
+	plan, err := CreateSearchPlan(helper, `DoubleField > 1.0 && random_sample(0.5)`, "FloatVectorField",
 		&planpb.QueryInfo{Topk: 10, MetricType: "L2", GroupByFieldId: -1}, nil, fs)
 	require.NoError(t, err)
+	rs := plan.GetVectorAnns().GetPredicates().GetRandomSampleExpr()
+	require.NotNil(t, rs)
+	rs.SampleFactor = float32(math.NaN())
+	rs.Predicate.GetUnaryRangeExpr().Value = NewFloat(math.NaN())
 
 	got, err := ExplainPlan(plan, helper, nil)
 	require.NoError(t, err)
@@ -1561,7 +1563,11 @@ func TestExplainPlan_NonFiniteFloatsStillMarshal(t *testing.T) {
 	assert.Contains(t, got.Text(), "scorer[0]: FunctionTypeWeight weight=NaN\n")
 
 	t.Run("numeric NaN is not the string NaN", func(t *testing.T) {
-		numeric := explainRetrieve(t, helper, `JSONField["n"] == (-1.0) ** 0.5`)
+		numericPlan, err := CreateRetrievePlan(helper, `JSONField["n"] == 1.0`, nil)
+		require.NoError(t, err)
+		numericPlan.GetQuery().GetPredicates().GetUnaryRangeExpr().Value = NewFloat(math.NaN())
+		numeric, err := ExplainPlan(numericPlan, helper, nil)
+		require.NoError(t, err)
 		literal := explainRetrieve(t, helper, `JSONField["n"] == "NaN"`)
 		_, isFloat := numeric.Predicates.Value.(Float64)
 		require.True(t, isFloat, "%T", numeric.Predicates.Value)

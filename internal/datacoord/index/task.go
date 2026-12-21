@@ -52,6 +52,10 @@ import (
 
 const enableArraySortIndexKey = "enable_array_sort_index"
 
+// IndexVersion is the durable dispatch number, starting at one. Allow up to
+// three redispatches on an empty success. A worker Retry is never capped.
+const maxPKLookupEmptyResultRetries = 3
+
 type indexBuildTask struct {
 	*model.SegmentIndex
 
@@ -266,6 +270,14 @@ func (it *indexBuildTask) finishUnpublishedTask(ctx context.Context, result *wor
 	}
 	if result.GetState() == commonpb.IndexState_Finished {
 		it.meta.RecomputeDataView(ctx, it.CollectionID)
+	} else if it.IndexID < 0 && result.GetState() == commonpb.IndexState_Failed {
+		// Wake both consumers only after the failure is durable. They
+		// recheck the current policy and build before taking action.
+		it.meta.NotifySegmentChangeGroups(it.CollectionID)
+		select {
+		case meta.GetStatsTaskChSingleton() <- it.SegmentID:
+		default:
+		}
 	}
 	it.SetState(indexpb.JobState(result.GetState()), result.GetFailReason())
 	return nil
@@ -413,6 +425,9 @@ func (it *indexBuildTask) CanCompleteOnCoordinator() bool {
 		return false
 	}
 	indexType := meta.GetIndexType(it.indexMeta.GetIndexParams(segIndex.CollectionID, segIndex.IndexID))
+	if segIndex.IndexID < 0 {
+		return false
+	}
 	if isNoTrainIndex(indexType) {
 		return true
 	}
@@ -563,6 +578,10 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 		}
 	}
 	minRowsToBuildIndex := Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.GetAsInt64()
+	// A system PK index is required even on a one-row segment.
+	if segIndex.IndexID < 0 {
+		minRowsToBuildIndex = 0
+	}
 	rowCountBelowThreshold := effectiveRows < minRowsToBuildIndex
 	vectorArrayVectorCountBelowThreshold := false
 	indexDataBelowThreshold := rowCountBelowThreshold
@@ -574,7 +593,7 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 		indexDataBelowThreshold = vectorArrayVectorCountBelowThreshold ||
 			(isEmbeddingListIndex && rowCountBelowThreshold)
 	}
-	if isNoTrainIndex(indexType) || indexDataBelowThreshold {
+	if segIndex.IndexID >= 0 && (isNoTrainIndex(indexType) || indexDataBelowThreshold) {
 		log.Info(ctx, "segment does not need index really, marking as finished",
 			mlog.Int64("numRows", segIndex.NumRows),
 			mlog.Int64("effectiveRows", effectiveRows),
@@ -910,6 +929,10 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 
 	currentVecIndexVersion := it.indexEngineVersionManager.ResolveVecIndexVersion()
 	currentScalarIndexVersion := it.indexEngineVersionManager.ResolveScalarIndexVersion()
+	// A new segment or retry may run after the version changed since CreateIndex.
+	if err := CheckArrayIndexSupport(field, currentScalarIndexVersion); err != nil {
+		return nil, err
+	}
 
 	// Legacy layouts are assembled by C++; segment-rooted builds below carry
 	// the complete prefix derived from the owning manifest, including legacy bases.
@@ -1050,6 +1073,16 @@ func (it *indexBuildTask) QueryTaskOnWorker(cluster session.Cluster) {
 				log.Info(ctx, "query task index info successfully",
 					mlog.Int64("taskID", it.BuildID), mlog.String("result state", info.GetState().String()),
 					mlog.String("failReason", info.GetFailReason()))
+				if it.IndexID < 0 && info.GetState() == commonpb.IndexState_Finished && len(info.GetIndexFileKeys()) == 0 {
+					const reason = "PK lookup worker returned no artifact"
+					if segIndex.IndexVersion <= maxPKLookupEmptyResultRetries {
+						it.dropAndResetTaskOnWorker(cluster, reason)
+						return
+					}
+					// Use the ordinary terminal result path. If persistence fails,
+					// keep the worker result for the next poll of this attempt.
+					info = &workerpb.IndexTaskInfo{BuildID: it.BuildID, State: commonpb.IndexState_Failed, FailReason: reason}
+				}
 				if err := it.SetJobInfo(info); err != nil {
 					// Leave the task InProgress: the worker keeps the result
 					// until it is dropped, so the next query retries publication.

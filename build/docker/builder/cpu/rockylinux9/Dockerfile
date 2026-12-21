@@ -22,7 +22,7 @@ RUN dnf install -y dnf-plugins-core epel-release && \
     dnf install -y \
         wget g++ gcc gcc-gfortran gdb libatomic libstdc++-static ninja-build git make zip unzip tar which \
         autoconf automake perl-FindBin texinfo ccache \
-        pkg-config libuuid-devel libaio libaio-devel perl-IPC-Cmd perl-Digest-SHA \
+        pkg-config openssl-devel libuuid-devel libaio libaio-devel perl-IPC-Cmd perl-Digest-SHA \
         libasan tzdata libtool && \
     rm -rf /var/cache/dnf/*
 

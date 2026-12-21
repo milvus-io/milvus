@@ -515,6 +515,23 @@ TEST(PreparedInQueryTest, NumericBoundsPreserveExistingDecisions) {
         IntFieldChunkMetrics<int8_t>(10, 20, nullptr).CanSkipPreparedIn(mixed));
     EXPECT_FALSE(IntFieldChunkMetrics<int8_t>(10, 20, nullptr)
                      .CanSkipPreparedIn(PreparedInQuery({int64_t{100}})));
+
+    // Leading or trailing NaN must be ignored when computing float bounds, and
+    // a NaN-only list must fail open (false) without producing bounds.
+    const float f_nan = std::numeric_limits<float>::quiet_NaN();
+    FloatFieldChunkMetrics<float> float_metrics(0.0f, 10.0f);
+    EXPECT_FALSE(PreparedInQuery({f_nan}).Bounds().has_value());
+    EXPECT_FALSE(float_metrics.CanSkipIn({f_nan}));
+    EXPECT_FALSE(float_metrics.CanSkipPreparedIn(PreparedInQuery({f_nan})));
+    EXPECT_TRUE(float_metrics.CanSkipIn({f_nan, 20.0f}));
+    EXPECT_TRUE(
+        float_metrics.CanSkipPreparedIn(PreparedInQuery({f_nan, 20.0f})));
+    EXPECT_TRUE(float_metrics.CanSkipIn({20.0f, f_nan}));
+    EXPECT_TRUE(
+        float_metrics.CanSkipPreparedIn(PreparedInQuery({20.0f, f_nan})));
+    EXPECT_FALSE(float_metrics.CanSkipIn({f_nan, 5.0f}));
+    EXPECT_FALSE(
+        float_metrics.CanSkipPreparedIn(PreparedInQuery({f_nan, 5.0f})));
 }
 
 TEST(PreparedInQueryTest, BloomChecksKeepTheFullList) {

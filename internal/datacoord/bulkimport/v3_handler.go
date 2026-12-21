@@ -19,8 +19,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/cockroachdb/errors"
-
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -122,7 +120,7 @@ func (h failedHandler) Handle(jc *importV3JobContext) error {
 			errs = append(errs, err)
 		}
 	}
-	return errors.Join(errs...)
+	return merr.Combine(errs...)
 }
 
 // importingHandler waits for every ImportTaskV3 to complete, bumps the

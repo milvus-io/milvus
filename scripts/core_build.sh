@@ -247,7 +247,7 @@ export USE_SERVER_COVERAGE
 if [[ ! -d ${BUILD_OUTPUT_DIR} ]]; then
   mkdir ${BUILD_OUTPUT_DIR}
 fi
-source ${ROOT_DIR}/scripts/setenv.sh || exit 1
+source "${ROOT_DIR}/scripts/setenv.sh" --build || exit 1
 
 # Use Ninja if available for faster builds, fallback to Unix Makefiles
 if command -v ninja &> /dev/null; then
@@ -339,6 +339,7 @@ ${CMAKE_EXTRA_ARGS} \
 -DTANTIVY_ANALYZER_REMOTE_TLS=${TANTIVY_ANALYZER_REMOTE_TLS} \
 -DENABLE_AZURE_FS=${ENABLE_AZURE_FS} \
 -DWITH_CRT=${WITH_CRT} \
+-DWITH_SSL:STRING=${WITH_SSL:-} \
 -DMILVUS_USE_PCH=${USE_PCH} \
 -DMILVUS_UNITY_BUILD=${USE_UNITY_BUILD} \
 -DMILVUS_USE_SPLIT_DWARF=${USE_SPLIT_DWARF} \

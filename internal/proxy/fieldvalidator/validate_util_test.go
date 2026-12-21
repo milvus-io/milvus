@@ -9993,3 +9993,53 @@ func TestValidateElementNullableArrayRejectsNilLeafPayload(t *testing.T) {
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	assert.Contains(t, err.Error(), "nil leaf payload")
 }
+
+func TestValidateArrayElementRejectsNaNAndInf(t *testing.T) {
+	t.Run("float array", func(t *testing.T) {
+		schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{
+			Name:        "float_arr",
+			DataType:    schemapb.DataType_Array,
+			ElementType: schemapb.DataType_Float,
+		}}}
+		helper, err := typeutil.CreateSchemaHelper(schema)
+		require.NoError(t, err)
+
+		for _, badVal := range []float32{float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1))} {
+			field := &schemapb.FieldData{
+				FieldName: "float_arr",
+				Type:      schemapb.DataType_Array,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_ArrayData{
+					ArrayData: &schemapb.ArrayArray{Data: []*schemapb.ScalarField{{
+						Data: &schemapb.ScalarField_FloatData{FloatData: &schemapb.FloatArray{Data: []float32{1.0, badVal}}},
+					}}},
+				}}},
+			}
+			err = NewValidateUtil(WithNANCheck()).Validate([]*schemapb.FieldData{field}, helper, 1)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		}
+	})
+
+	t.Run("double array", func(t *testing.T) {
+		schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{
+			Name:        "double_arr",
+			DataType:    schemapb.DataType_Array,
+			ElementType: schemapb.DataType_Double,
+		}}}
+		helper, err := typeutil.CreateSchemaHelper(schema)
+		require.NoError(t, err)
+
+		for _, badVal := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+			field := &schemapb.FieldData{
+				FieldName: "double_arr",
+				Type:      schemapb.DataType_Array,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_ArrayData{
+					ArrayData: &schemapb.ArrayArray{Data: []*schemapb.ScalarField{{
+						Data: &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{Data: []float64{1.0, badVal}}},
+					}}},
+				}}},
+			}
+			err = NewValidateUtil(WithNANCheck()).Validate([]*schemapb.FieldData{field}, helper, 1)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		}
+	})
+}

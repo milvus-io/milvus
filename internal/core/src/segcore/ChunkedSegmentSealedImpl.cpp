@@ -1706,10 +1706,17 @@ ChunkedSegmentSealedImpl::CaptureFieldLayout() const {
 void
 ChunkedSegmentSealedImpl::ValidateLogicalFields(
     const std::vector<FieldId>& fields) const {
+    ValidateLogicalFieldsFromState(*CapturePublishedState(), fields);
+}
+
+void
+ChunkedSegmentSealedImpl::ValidateLogicalFieldsFromState(
+    const PublishedSegmentState& state,
+    const std::vector<FieldId>& fields) const {
     if (!read_state_fork_) {
         return;
     }
-    auto layout = CaptureFieldLayout();
+    const auto& layout = state.fields;
     if (!layout->HasExplicitLoadScope()) {
         return;
     }
@@ -1725,11 +1732,17 @@ ChunkedSegmentSealedImpl::ValidateLogicalFields(
 void
 ChunkedSegmentSealedImpl::ValidateSchemaCompatibility(
     const SchemaPtr& plan_schema) const {
+    ValidateSchemaCompatibilityFromState(*CapturePublishedState(), plan_schema);
+}
+
+void
+ChunkedSegmentSealedImpl::ValidateSchemaCompatibilityFromState(
+    const PublishedSegmentState& state, const SchemaPtr& plan_schema) const {
     if (plan_schema == nullptr) {
         return;
     }
 
-    auto published_schema = CaptureFieldLayout();
+    const auto& published_schema = state.fields;
     AssertInfo(published_schema != nullptr,
                "published schema is null for segment {}",
                id_);
@@ -1882,7 +1895,7 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
 
     int64_t
     get_row_count() const override {
-        return state_->runtime->row_count;
+        return state_->runtime ? state_->runtime->row_count : 0;
     }
 
     std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
@@ -2627,13 +2640,19 @@ ChunkedSegmentSealedImpl::ClearState(PublishedSegmentState& state) {
 
 bool
 ChunkedSegmentSealedImpl::HasFieldInLoadedManifest(FieldId field_id) const {
-    auto snapshot = CapturePublishedState();
-    if (!snapshot->load_info || !snapshot->load_info->HasManifestPath()) {
+    return HasFieldInLoadedManifestFromState(*CapturePublishedState(),
+                                             field_id);
+}
+
+bool
+ChunkedSegmentSealedImpl::HasFieldInLoadedManifestFromState(
+    const PublishedSegmentState& state, FieldId field_id) {
+    if (!state.load_info || !state.load_info->HasManifestPath()) {
         return true;
     }
-    return snapshot->fields->HasManifestBinding(field_id) &&
-           snapshot->load_info->HasManifestColumn(
-               snapshot->fields->get_storage_column_name(field_id));
+    return state.fields->HasManifestBinding(field_id) &&
+           state.load_info->HasManifestColumn(
+               state.fields->get_storage_column_name(field_id));
 }
 
 bool
@@ -5045,12 +5064,17 @@ ChunkedSegmentSealedImpl::DropIndex(const FieldId field_id,
 
 void
 ChunkedSegmentSealedImpl::check_search(const query::Plan* plan) const {
+    CheckSearchFromState(*CapturePublishedState(), plan);
+}
+
+void
+ChunkedSegmentSealedImpl::CheckSearchFromState(
+    const PublishedSegmentState& state, const query::Plan* plan) const {
     AssertInfo(plan, "Search plan is null");
     AssertInfo(plan->extra_info_opt_.has_value(),
                "Extra info of search plan doesn't have value");
 
-    auto snapshot = CapturePublishedState();
-    if (!snapshot->system_field_ready) {
+    if (!state.system_field_ready) {
         ThrowInfo(FieldNotLoaded,
                   "failed to load row ID or timestamp, potential missing "
                   "bin logs or "
@@ -5059,9 +5083,9 @@ ChunkedSegmentSealedImpl::check_search(const query::Plan* plan) const {
     }
 
     auto& request_fields = plan->extra_info_opt_.value().involved_fields_;
-    auto field_ready_bitset = snapshot->field_data_ready_bitset |
-                              snapshot->index_ready_bitset |
-                              snapshot->binlog_index_bitset;
+    auto field_ready_bitset = state.field_data_ready_bitset |
+                              state.index_ready_bitset |
+                              state.binlog_index_bitset;
 
     // A retained view can plan against an older schema while this segment
     // already has additional columns prepared for the next view. Readiness
@@ -8186,14 +8210,26 @@ ChunkedSegmentSealedImpl::BulkGetJsonData(
 }
 
 bool
+ChunkedSegmentSealedImpl::FieldAccessibleFromState(
+    const PublishedSegmentState& state, FieldId field_id) const {
+    return HasFieldDataFromState(state, field_id) ||
+           HasIndexFromState(state, field_id);
+}
+
+bool
 ChunkedSegmentSealedImpl::HasIndex(FieldId field_id) const {
-    auto snapshot = CapturePublishedState();
+    return HasIndexFromState(*CapturePublishedState(), field_id);
+}
+
+bool
+ChunkedSegmentSealedImpl::HasIndexFromState(const PublishedSegmentState& state,
+                                            FieldId field_id) const {
     if (!SystemProperty::Instance().IsSystem(field_id) &&
-        !field_exists_in_schema(snapshot->fields, field_id)) {
+        !field_exists_in_schema(state.fields, field_id)) {
         return false;
     }
-    return get_bit(snapshot->index_ready_bitset, field_id) ||
-           get_bit(snapshot->binlog_index_bitset, field_id);
+    return get_bit(state.index_ready_bitset, field_id) ||
+           get_bit(state.binlog_index_bitset, field_id);
 }
 
 bool
@@ -9632,11 +9668,10 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
         bool ready;
         bool has_raw;
     };
+    const auto pk = schema_snapshot->get_primary_field_id();
     const auto target_index = [&](FieldId field) -> IndexState {
         // LoadScalarIndex ignores user indexes on a sorted primary key.
-        if (!(is_sorted_by_pk_ &&
-              schema_snapshot->get_primary_field_id().value_or(FieldId(-1)) ==
-                  field) &&
+        if (!(is_sorted_by_pk_ && pk && pk->get() == field.get()) &&
             (diff.indexes_to_load.contains(field) ||
              diff.indexes_to_replace.contains(field))) {
             // Legacy nested scalar indexes can be skipped after inspection.
@@ -9650,7 +9685,6 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
     const bool prefer_field_data =
         SegcoreConfig::default_config()
             .get_prefer_field_data_when_index_has_raw_data();
-    const auto pk = schema_snapshot->get_primary_field_id();
     const auto capture_pk = [&](const auto& ids) {
         if (pk && std::find(ids.begin(), ids.end(), *pk) != ids.end()) {
             diff.pk_index_sorted = is_sorted_by_pk_;
@@ -10197,7 +10231,7 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
                         diff.struct_offsets_to_build.find(*parent);
                     return build != diff.struct_offsets_to_build.end() &&
                            (!build->second.source ||
-                            *build->second.source == id);
+                            build->second.source->get() == id.get());
                 });
             action.policy = {std::move(policy), lazy, reuse};
         }

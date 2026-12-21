@@ -3149,12 +3149,10 @@ TEST_F(AsyncLoadPipelineTest, PreservesFileWriteErrorAcrossLocalFileIOPool) {
     auto previous_mode = storage::FileWriter::GetMode();
     auto previous_buffer_size = storage::FileWriter::GetBufferSize();
     auto restore_writer_config = folly::makeGuard([&]() {
-        storage::FileWriter::SetMode(previous_mode);
-        storage::FileWriter::SetBufferSize(previous_buffer_size);
+        storage::FileWriter::Configure(previous_mode, previous_buffer_size);
     });
-    storage::FileWriter::SetMode(storage::FileWriter::WriteMode::BUFFERED);
-    storage::FileWriter::SetBufferSize(
-        storage::FileWriter::DEFAULT_BUFFER_SIZE);
+    storage::FileWriter::Configure(storage::FileWriter::WriteMode::BUFFERED,
+                                   storage::FileWriter::DEFAULT_BUFFER_SIZE);
     auto reader = std::make_shared<FakeChunkReader>(&executor_);
     std::vector<CellSpec> cells{{.cid = 0,
                                  .file_idx = 0,

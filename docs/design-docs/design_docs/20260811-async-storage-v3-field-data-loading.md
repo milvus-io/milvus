@@ -658,7 +658,7 @@ hop after the remote future completes.
 ### Mmap-backed fields
 
 Mmap finalization creates local files and performs blocking write syscalls.
-`common.diskWriteNumThreads` defaults to Milvus's effective CPU count when unset.
+`queryNode.segcore.load.localFileIO.threadPoolSizeRatio` defaults to one worker per effective CPU core.
 When the effective value is positive, the translator asks
 `LocalFileIOPool` for a keep-alive token only after the remote read succeeds and
 then schedules the complete finalization task there.
@@ -678,10 +678,9 @@ file pool limits concurrency only for tasks submitted to it; synchronous callers
 outside the pool have no additional global write-concurrency limit. The existing
 disk write rate limiter and load priority remain in effect.
 
-If `common.diskWriteNumThreads` is explicitly `0`, no dedicated local-file
+If `queryNode.segcore.load.localFileIO.threadPoolSizeRatio` is explicitly `0`, no dedicated local-file
 executor exists and mmap finalization falls back to the async load executor.
-Positive overrides are preserved. The shipped YAML leaves this key unset so
-default async loads isolate blocking local writes without a separate override.
+Positive ratios are multiplied by the effective CPU count and rounded up. The native pool allows more workers than CPU cores and caps the result at 1024 to limit accidental thread creation. Invalid or overflowing values use the default ratio of 1.
 
 ## Cancellation and Failure Propagation
 
@@ -773,11 +772,40 @@ remote record batches are not considered consumed until the final
 | `queryNode.segcore.load.fieldData.readWindowSizeBytes` | `16777216` (16 MiB) | watched dynamically; non-positive values fall back to 16 MiB | target loaded bytes per contiguous read window |
 | `queryNode.segcore.load.admission.transientBudgetBytes` | unset: `2 GiB` with async enabled, otherwise `0` | refreshable; explicit values override the switch | QueryNode admitted transient bytes across load paths |
 | `queryNode.segcore.load.admission.slots` | unset: `20 × CPUNUM` with async enabled, otherwise `0` | refreshable; explicit values override the switch | QueryNode admitted, unfinished load windows, batches, index stream slices, and async metadata preparation operations |
-| `common.diskWriteNumThreads` | `CPUNUM` when unset | applied through disk-writer configuration | local mmap-finalization executor and write concurrency limit; explicit `0` disables both |
+| `queryNode.segcore.load.localFileIO.threadPoolSizeRatio` | `1` | watched dynamically | dedicated local I/O workers per CPU core. Explicit `0` uses the async load executor |
 
-All six `queryNode.segcore.load` parameters and `common.diskWriteNumThreads`
-have `Export: false` and are absent from `milvus.yaml`. They remain available
-for explicit internal configuration.
+All keys in this table and the entire `queryNode.segcore.load.localFileIO`
+group are internal. They are omitted from the shipped YAML and can be set
+explicitly in custom configuration.
+
+Use the suffixes below under `queryNode.segcore.load.localFileIO` in custom
+YAML or dynamic configuration. For example, set
+`queryNode.segcore.load.localFileIO.threadPoolSizeRatio` to `0.5` for three
+workers on six effective cores.
+
+| Legacy key | New suffix | Default |
+|---|---|---|
+| `common.diskWriteNumThreads` (ignored) | `threadPoolSizeRatio` | `1` worker per effective core |
+| `common.diskWriteMode` | `writeMode` | `buffered` |
+| `common.diskWriteBufferSizeKb` | `writeBufferSizeKb` | `64` KiB |
+| `common.diskWriteRateLimiter.refillPeriodUs` | `rateLimiter.refillPeriodUs` | `100000` µs |
+| `common.diskWriteRateLimiter.avgKBps` | `rateLimiter.avgKBps` | `262144` KiB/s |
+| `common.diskWriteRateLimiter.maxBurstKBps` | `rateLimiter.maxBurstKBps` | `524288` KiB/s |
+| `common.diskWriteRateLimiter.highPriorityRatio` | `rateLimiter.highPriorityRatio` | `-1` (disabled) |
+| `common.diskWriteRateLimiter.middlePriorityRatio` | `rateLimiter.middlePriorityRatio` | `-1` (disabled) |
+| `common.diskWriteRateLimiter.lowPriorityRatio` | `rateLimiter.lowPriorityRatio` | `-1` (disabled) |
+
+To preserve an old worker count, divide it by the effective CPU count and
+set the ratio explicitly. Use zero to keep the dedicated pool disabled.
+The other eight legacy keys still apply when the new value is missing or
+equals its default. Remove the old keys when migrating.
+
+`writeBufferSizeKb` applies to each new sequential writer in both buffered
+and direct modes. Values are clamped to 4–65536 KiB and rounded up to a
+multiple of 4 KiB. Older buffered deployments could ignore an override.
+Check existing overrides before upgrading because larger buffers increase
+memory use per concurrent writer.
+
 The previous `queryNode.segcore.storageV2` loading keys and `common` admission
 keys are removed without aliases; existing overrides must use the keys above.
 Async reads are enabled by default for supported loaders. Without explicit
@@ -837,9 +865,9 @@ Deployment validation and rollback:
 1. Configure a positive `queryNode.segcore.load.admission.transientBudgetBytes` appropriate for the
    QueryNode memory envelope, and a positive `queryNode.segcore.load.admission.slots` to
    independently cap unfinished load work.
-2. The default `common.diskWriteNumThreads` isolates mmap finalization on a
-   local-file pool sized to the CPU count. Override it for the local disk workload;
-   this also limits synchronous FileWriter operations in legacy and index loads.
+2. The default `queryNode.segcore.load.localFileIO.threadPoolSizeRatio` isolates mmap finalization on a
+   local-file pool sized to the CPU count. Tune it for the local disk workload.
+   Synchronous FileWriter operations outside this pool run on the calling thread.
 3. Async reads are enabled by default. For a synchronous comparison cohort,
    explicitly set `queryNode.segcore.load.asyncReadEnabled=false`.
 4. Restart the affected QueryNodes after changing the mode so all translators

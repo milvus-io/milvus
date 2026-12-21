@@ -44,8 +44,10 @@ BitmapBuildParams
 ParseBuildParams(const Config& params, DataType default_type, bool array) {
     BitmapBuildParams parsed;
     parsed.nested = ReadNestedConfigParam(params, "bitmap").value_or(false);
-    parsed.nullable =
-        GetValueFromConfigOrFallback<bool>(params, "nullable", false);
+    parsed.nullable = parsed.nested ? GetValueFromConfigOrFallback<bool>(
+                                          params, ELEMENT_NULLABLE, false)
+                                    : GetValueFromConfigOrFallback<bool>(
+                                          params, "nullable", false);
     const auto field_type =
         ReadDataTypeParam(params, "field_type")
             .value_or(array ? DataType::ARRAY : default_type);
@@ -114,10 +116,7 @@ BitmapIndexBuilder<T>::Build(const ScalarBuildInput<T>& input) && {
         for (size_t i = 0; i < n; ++i) {
             const auto coordinate = total_num_rows_ + i;
 
-            // Nested callers already removed null/empty source rows and
-            // flattened elements. Every supplied item owns one coordinate.
-            const bool is_valid =
-                params_.nested || !batch.validity || batch.validity[i];
+            const bool is_valid = !batch.validity || batch.validity[i];
             if (is_valid) {
                 postings_[OwnValue(batch.values[i])].add(
                     static_cast<uint32_t>(coordinate));
