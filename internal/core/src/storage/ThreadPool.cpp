@@ -17,8 +17,11 @@
 #include "ThreadPool.h"
 
 #include <chrono>
+#include <memory>
+#include <utility>
 
 #include "log/Log.h"
+#include "storage/LoadScheduling.h"
 
 namespace milvus {
 
@@ -75,7 +78,9 @@ constexpr std::chrono::milliseconds kIdleThreadTimeout{2000};
 
 }  // namespace
 
-ThreadPool::ThreadPool(const float thread_core_coefficient, std::string name)
+ThreadPool::ThreadPool(float thread_core_coefficient,
+                       std::string name,
+                       bool order_loads_by_sequence)
     : name_(std::move(name)) {
     int max_threads = ComputeThreadPoolMaxThreads(thread_core_coefficient);
     max_threads_size_.store(max_threads);
@@ -88,9 +93,14 @@ ThreadPool::ThreadPool(const float thread_core_coefficient, std::string name)
     // (via setNumThreads(a)) and `b` as minThreads_. Therefore an elastic pool
     // that scales between 1 and max_threads workers is {max_threads, 1}, NOT
     // {1, max_threads} which would pin the pool to a single worker.
-    executor_ = std::make_unique<folly::CPUThreadPoolExecutor>(
-        std::pair<size_t, size_t>{static_cast<size_t>(max_threads), 1},
-        std::make_shared<folly::NamedThreadFactory>(name_));
+    const auto threads =
+        std::pair<size_t, size_t>{static_cast<size_t>(max_threads), 1};
+    auto factory = std::make_shared<folly::NamedThreadFactory>(name_);
+    executor_ =
+        order_loads_by_sequence
+            ? storage::MakeLoadPriorityExecutor(threads, std::move(factory))
+            : std::make_unique<folly::CPUThreadPoolExecutor>(
+                  threads, std::move(factory));
     // Reclaim idle workers after the same timeout the hand-rolled pool used
     // (WAIT_SECONDS=2). Use the per-instance setter rather than the global
     // folly "threadtimeout_ms" gflag: the flag is read once in the base

@@ -70,6 +70,16 @@ class InstrumentedRetrieveSegment : public SegmentGrowingImpl {
 
     using SegmentGrowingImpl::bulk_subscript;
 
+    std::pair<std::vector<OffsetMap::OffsetType>, bool>
+    find_first_n(int64_t limit,
+                 const BitsetTypeView& bitset,
+                 milvus::OpContext* ctx) const override {
+        if (before_select) {
+            before_select(ctx);
+        }
+        return SegmentGrowingImpl::find_first_n(limit, bitset, ctx);
+    }
+
     std::shared_ptr<const SegmentReadSnapshot>
     CaptureReadSnapshot() const override {
         ++read_snapshot_captures;
@@ -106,6 +116,7 @@ class InstrumentedRetrieveSegment : public SegmentGrowingImpl {
 
     mutable std::atomic<int> read_snapshot_captures{0};
     std::function<void()> before_snapshot;
+    std::function<void(milvus::OpContext*)> before_select;
     std::function<void(FieldId, milvus::OpContext*)> before_fetch;
     std::function<void(SystemFieldType, milvus::OpContext*)>
         before_system_fetch;
@@ -656,6 +667,38 @@ TEST_F(RetrieveOutputFieldsTest, OrderedArrowOutputUsesBothPoolsWithOneWorker) {
         EXPECT_EQ(segment->read_snapshot_captures.load(), 1);
         EXPECT_EQ(second->read_snapshot_captures.load(), 1);
     });
+}
+
+TEST_F(RetrieveOutputFieldsTest, DeferredReadsKeepSelectionSequenceAndToken) {
+    proto::plan::PlanNode node;
+    node.add_output_field_ids(pk.get());
+    node.add_output_field_ids(first.get());
+    node.mutable_query()->set_limit(4);
+    plan = query::ProtoParser(schema).CreateRetrievePlan(node);
+    folly::CancellationSource source;
+    uint64_t sequence = 0;
+    std::atomic<int> reads{0};
+    segment->before_select = [&](milvus::OpContext* ctx) {
+        ASSERT_NE(ctx, nullptr);
+        sequence = ctx->sequence_id;
+        EXPECT_EQ(ctx->cancellation_token, source.getToken());
+    };
+    segment->before_fetch = [&](FieldId, milvus::OpContext* ctx) {
+        ASSERT_NE(ctx, nullptr);
+        EXPECT_EQ(ctx->sequence_id, sequence);
+        EXPECT_EQ(ctx->cancellation_token, source.getToken());
+        ++reads;
+    };
+    segment->Retrieve(nullptr,
+                      plan.get(),
+                      MAX_TIMESTAMP,
+                      DEFAULT_MAX_OUTPUT_SIZE,
+                      false,
+                      source.getToken(),
+                      0,
+                      0);
+    EXPECT_NE(sequence, 0);
+    EXPECT_GT(reads.load(), 0);
 }
 
 TEST_F(RetrieveOutputFieldsTest, ConcurrentInsertCompletesDuringOutputReads) {

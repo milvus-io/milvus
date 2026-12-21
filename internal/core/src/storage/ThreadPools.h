@@ -20,7 +20,7 @@
 #include <atomic>
 
 #include "common/Common.h"
-#include "common/OpContext.h"
+#include "storage/LoadPriority.h"
 #include "ThreadPool.h"
 namespace milvus {
 
@@ -45,16 +45,6 @@ PriorityForLoad(const std::string& priority_str) {
         return milvus::proto::common::LoadPriority::LOW;
     }
     return milvus::proto::common::LoadPriority::HIGH;
-}
-
-// Query and async warmup overrides apply only to the current load.
-inline milvus::proto::common::LoadPriority
-ResolveLoadPriority(const milvus::OpContext* ctx,
-                    milvus::proto::common::LoadPriority configured_priority) {
-    return ctx == nullptr
-               ? configured_priority
-               : static_cast<milvus::proto::common::LoadPriority>(
-                     ctx->runtime_load_priority.value_or(configured_priority));
 }
 
 class ThreadPools {
