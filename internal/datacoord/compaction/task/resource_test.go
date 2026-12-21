@@ -68,8 +68,18 @@ func TestCompactionTaskResource_Mix(t *testing.T) {
 	assert.Equal(t, 2, calls) // cached after the first walk
 }
 
+// Exercise the legacy merge-sort estimates even when the default PK
+// policy sends all-sorted mix inputs through merge split.
+func useSortedPKPolicy(t *testing.T) {
+	t.Helper()
+	key := &paramtable.Get().DataCoordCfg.SegmentPKReadyPolicy
+	previous := key.SwapTempValue("sorted")
+	t.Cleanup(func() { key.SwapTempValue(previous) })
+}
+
 func TestCompactionTaskResource_InlineText(t *testing.T) {
 	paramtable.Init()
+	useSortedPKPolicy(t)
 	key := paramtable.Get().DataNodeCfg.UseMergeSort.Key
 	defer paramtable.Get().Reset(key)
 	assert.NoError(t, paramtable.Get().Save(key, "true"))
@@ -131,6 +141,7 @@ func TestCompactionTaskResource_MixBoundedByOutput(t *testing.T) {
 
 func TestCompactionTaskResource_MixDeleteMaps(t *testing.T) {
 	paramtable.Init()
+	useSortedPKPolicy(t)
 	for _, sorted := range []bool{false, true} {
 		mt := NewDefaultMockCompactionMeta(t)
 		for _, id := range []int64{10, 11} {
@@ -173,6 +184,7 @@ func TestCompactionTaskResource_MergeSplitResidentReader(t *testing.T) {
 
 func TestCompactionTaskResource_MergeSortResidentReaders(t *testing.T) {
 	paramtable.Init()
+	useSortedPKPolicy(t)
 	params := paramtable.Get()
 	params.Save(params.DataNodeCfg.UseMergeSort.Key, "true")
 	params.Save(params.DataNodeCfg.MaxSegmentMergeSort.Key, "30")
@@ -463,6 +475,7 @@ func TestCompactionTaskResource_RequestCarriesEstimate(t *testing.T) {
 
 func TestCompactionTaskResourcePackedMergeReaders(t *testing.T) {
 	paramtable.Init()
+	useSortedPKPolicy(t)
 	params := paramtable.Get()
 	params.Save(params.DataNodeCfg.UseMergeSort.Key, "true")
 	params.Save(params.DataNodeCfg.MaxSegmentMergeSort.Key, "30")

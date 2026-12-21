@@ -42,7 +42,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
@@ -139,7 +138,6 @@ func TestImportCheckerCompaction(t *testing.T) {
 				},
 			},
 		},
-		Tr: timerecord.NewTimeRecorder("import job"),
 	}
 	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil).Once()
 	err = importMeta.AddJob(context.TODO(), job)
@@ -187,7 +185,6 @@ func TestImportCheckerCompaction(t *testing.T) {
 				},
 			},
 		},
-		Tr: timerecord.NewTimeRecorder("import job"),
 	}
 	err = importMeta.AddJob(context.TODO(), job2)
 	assert.NoError(t, err)
@@ -395,7 +392,6 @@ func TestUpdateJobIDRanges_SetsRangesAndPersists(t *testing.T) {
 			State: internalpb.ImportJobState_PreImporting,
 			Files: []*internalpb.ImportFile{{Id: 10}, {Id: 11}},
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	require.NoError(t, importMeta.AddJob(ctx, job))
 

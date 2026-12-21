@@ -19,12 +19,13 @@ package format
 import "github.com/milvus-io/milvus/pkg/v3/storagev2"
 
 type LobFileInfo struct {
-	Path          string // relative path to the LOB file
-	FieldID       int64  // field ID this LOB file belongs to
-	TotalRows     int64  // total number of rows in the LOB file
-	ValidRows     int64  // number of valid (non-deleted) rows
-	FileSizeBytes int64  // size of the LOB file in bytes
-	TotalBytes    int64  // Arrow buffer bytes before encoding, zero if unavailable
+	Path          string            // relative path to the LOB file
+	FieldID       int64             // field ID this LOB file belongs to
+	TotalRows     int64             // total number of rows in the LOB file
+	ValidRows     int64             // number of valid (non-deleted) rows
+	FileSizeBytes int64             // size of the LOB file in bytes
+	TotalBytes    int64             // cumulative Arrow buffer bytes before encoding, or 0 if unavailable
+	Properties    map[string]string // optional key-value metadata
 }
 type NativeColumnGroupInfo struct {
 	FieldIDs []int64  // sorted numeric Milvus field IDs parsed from column names

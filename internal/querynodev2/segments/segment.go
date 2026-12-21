@@ -537,6 +537,10 @@ func (s *LocalSegment) MemSize() int64 {
 	}
 	defer s.ptrLock.Unpin()
 
+	// A sealed reopen/adoption publishes its byte count with the columns.
+	if s.Type() == SegmentTypeSealed {
+		return s.csegment.MemSize()
+	}
 	memSize := s.memSize.Load()
 	if memSize < 0 {
 		GetDynamicPool().Submit(func() (any, error) {

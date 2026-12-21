@@ -227,6 +227,14 @@ func (c *PChannelIndexManager) runHandover(ctx context.Context, idx *Index, trig
 		}
 	case errors.Is(err, context.Canceled):
 		// the Index or the scheduler is closing, this is not a failure
+	case errors.Is(err, ErrFenced):
+		// A higher writer term was persisted (e.g., cooperative WAL transfer
+		// awaiting Seal). Stop manifest publication and keep the checkpoint
+		// constraint without marking the WAL unavailable, matching
+		// RecoveryStorage / replica_views / snview on ErrRecoveryWriterFenced.
+		s.stopped.Store(true)
+		metrics.StreamingNodePKIndexHandoverFailuresTotal.WithLabelValues(nodeID, string(stageOf(err)), "fenced").Inc()
+		idx.logger.Info(ctx, "primary key index handover fenced, stopping manifest publication", mlog.Err(err))
 	case IsFatal(err):
 		s.stopped.Store(true)
 		metrics.StreamingNodePKIndexHandoverFailuresTotal.WithLabelValues(nodeID, string(stageOf(err)), "fatal").Inc()

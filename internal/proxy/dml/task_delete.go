@@ -277,7 +277,11 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 	colTimezone := dql.GetColTimezone(colInfo)
 	// Count the user's filter before the rewriter changes it.
 	var exprFeatures featureusage.FeatureSet
-	visitorArgs := &planparserv2.ParserVisitorArgs{Timezone: colTimezone, OnParsedExpr: dql.ExprFeatureObserver(&exprFeatures)}
+	visitorArgs := &planparserv2.ParserVisitorArgs{
+		Timezone:                      colTimezone,
+		OnParsedExpr:                  dql.ExprFeatureObserver(&exprFeatures),
+		DisallowApproximateMembership: true,
+	}
 
 	parseDeletePlan := func(expr string) (*planpb.PlanNode, error) {
 		start := time.Now()
@@ -311,8 +315,7 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 	// 20260707-bloom-filter-expression). Exact Roaring/MRB1 kinds are
 	// allowed; anything whose kind cannot be proven exact is rejected.
 	if planparserv2.PlanContainsMembershipFilterUnsafeForDelete(dr.plan) {
-		return merr.WrapErrAsInputError(merr.WrapErrParameterInvalidMsg(
-			"membership_match with an approximate bloom filter blob cannot be used in delete expressions"))
+		return merr.WrapErrAsInputError(planparserv2.ErrApproximateMembershipUnsafeForDelete())
 	}
 
 	// Set partitionIDs, could be empty if no partition name specified and no partition key

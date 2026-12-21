@@ -122,6 +122,26 @@ func CheckFMIndexEngineVersion(indexParams []*commonpb.KeyValuePair, resolvedSca
 	return nil
 }
 
+// CheckArrayIndexSupport validates the array layout and resolved QueryNode
+// version at creation, restore and build dispatch.
+func CheckArrayIndexSupport(field *schemapb.FieldSchema, resolvedScalarVersion int32) error {
+	if field.GetDataType() != schemapb.DataType_Array {
+		return nil
+	}
+	if err := indexparamcheck.ValidateArrayIndexField(field); err != nil {
+		return err
+	}
+	if !field.GetElementNullable() {
+		return nil
+	}
+	if resolvedScalarVersion < common.MinScalarIndexVersionForElementNullable {
+		return merr.WrapErrServiceNotReadyMsg(
+			"scalar index on element-nullable field %s requires scalar index engine version >= %d, current resolved version: %d (a rolling upgrade may still be in progress)",
+			field.GetName(), common.MinScalarIndexVersionForElementNullable, resolvedScalarVersion)
+	}
+	return nil
+}
+
 // updateBuildIndexParams applies the knowhere build-stage params for
 // indexType to params. KnowhereConfig.UpdateIndexParams writes the elements
 // of its input in place, and params usually are IndexMeta's shared,

@@ -599,6 +599,25 @@ func TestInitExternalSparseConversionConfig(t *testing.T) {
 	}
 }
 
+func TestDiskFileWriterConfigLocksBeforeReading(t *testing.T) {
+	params := &paramtable.ComponentParam{}
+	params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
+	read := false
+	params.QueryNodeCfg.DiskWriteMode.Formatter = func(string) string {
+		read = true
+		if diskFileWriterConfigMu.TryLock() {
+			diskFileWriterConfigMu.Unlock()
+			t.Fatal("read disk configuration outside the update lock")
+		}
+		// Reject the update before changing the process-wide native pool.
+		return "invalid"
+	}
+	require.Error(t, InitDiskFileWriterConfig(t.Context(), params))
+	require.True(t, read)
+	require.True(t, diskFileWriterConfigMu.TryLock())
+	diskFileWriterConfigMu.Unlock()
+}
+
 func TestInitLoonReaderConfig(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()

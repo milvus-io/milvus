@@ -252,10 +252,9 @@ func TestNewQueryPipeline_GroupBy(t *testing.T) {
 
 	// Build outputMap: user wants ["val", "count(*)"]
 	// GROUP BY val, count(*) aggregation
-	countAggs, err := agg.NewAggregate("count", 500, "count(*)", 0)
+	count, err := agg.NewAggregate("count", 500, "count(*)", 0)
 	require.NoError(t, err)
-	aggsBases := make([]agg.AggregateBase, len(countAggs))
-	copy(aggsBases, countAggs)
+	aggsBases := []agg.LogicalAggregate{count}
 	outputMap, err := agg.NewAggregationFieldMap(
 		[]string{"val", "count(*)"},
 		[]string{"val"},
@@ -299,9 +298,9 @@ func TestNewQueryPipeline_GroupBy(t *testing.T) {
 // state, [mean, count, m2] per group, with and without ORDER BY. Group 10 holds
 // {1, 3} and {5}, group 20 only {7}, so its sample deviation is NULL.
 func TestNewQueryPipeline_GroupByVariance(t *testing.T) {
-	aggs, err := agg.NewAggregate("stddev_samp", 101, "stddev_samp(val)", schemapb.DataType_Int64)
+	op, err := agg.NewAggregate("stddev_samp", 101, "stddev_samp(val)", schemapb.DataType_Int64)
 	require.NoError(t, err)
-	outputMap, err := agg.NewAggregationFieldMap([]string{"stddev_samp(val)", "pk"}, []string{"pk"}, aggs)
+	outputMap, err := agg.NewAggregationFieldMap([]string{"stddev_samp(val)", "pk"}, []string{"pk"}, []agg.LogicalAggregate{op})
 	require.NoError(t, err)
 	doubleField := func(vals []float64) *schemapb.FieldData {
 		return &schemapb.FieldData{
@@ -328,8 +327,10 @@ func TestNewQueryPipeline_GroupByVariance(t *testing.T) {
 		}
 	}
 	for _, orderBy := range [][]*orderby.OrderByField{nil, {orderby.NewOrderByField(100, "pk", schemapb.DataType_Int64)}} {
+		compiled, err := agg.CompileAggregationPlan([]agg.LogicalAggregate{op})
+		require.NoError(t, err)
 		pipeline, err := NewQueryPipeline(testSchema(), 10, 0, reduce.IReduceNoOrder, orderBy, []int64{100},
-			agg.AggregatesToPB(aggs), outputMap, nil, nil, nil)
+			compiled.Physical, outputMap, nil, nil, nil)
 		require.NoError(t, err)
 		result, err := pipeline.Execute(context.Background(), shards())
 		require.NoError(t, err)
@@ -351,10 +352,9 @@ func TestNewQueryPipeline_GroupByVariance(t *testing.T) {
 func TestNewQueryPipeline_GroupByCountStarWithStructSchema(t *testing.T) {
 	schema := testSchemaWithStructArray()
 
-	countAggs, err := agg.NewAggregate("count", 0, "count(*)", schemapb.DataType_None)
+	count, err := agg.NewAggregate("count", 0, "count(*)", schemapb.DataType_None)
 	require.NoError(t, err)
-	aggsBases := make([]agg.AggregateBase, len(countAggs))
-	copy(aggsBases, countAggs)
+	aggsBases := []agg.LogicalAggregate{count}
 	outputMap, err := agg.NewAggregationFieldMap(
 		[]string{"pk", "count(*)"},
 		[]string{"pk"},
@@ -413,10 +413,9 @@ func TestNewQueryPipeline_GroupByCountStarWithStructSchema(t *testing.T) {
 func TestNewQueryPipeline_GroupByOrderBy(t *testing.T) {
 	schema := testSchema()
 
-	countAggs, err := agg.NewAggregate("count", 500, "count(*)", 0)
+	count, err := agg.NewAggregate("count", 500, "count(*)", 0)
 	require.NoError(t, err)
-	aggsBases := make([]agg.AggregateBase, len(countAggs))
-	copy(aggsBases, countAggs)
+	aggsBases := []agg.LogicalAggregate{count}
 	outputMap, err := agg.NewAggregationFieldMap(
 		[]string{"val", "count(*)"},
 		[]string{"val"},
@@ -470,11 +469,11 @@ func TestGroupByLimitPreservesAggregateAcrossWorkers(t *testing.T) {
 	}}
 	groupBy := []int64{201, 202}
 	aggregates := []*planpb.Aggregate{{Op: planpb.AggregateOp_sum, FieldId: 203}}
-	sumAggs, err := agg.NewAggregate("sum", 203, "sum(value)", schemapb.DataType_Int64)
+	sum, err := agg.NewAggregate("sum", 203, "sum(value)", schemapb.DataType_Int64)
 	require.NoError(t, err)
 	outputMap, err := agg.NewAggregationFieldMap(
 		[]string{"region", "city", "sum(value)"},
-		[]string{"region", "city"}, sumAggs,
+		[]string{"region", "city"}, []agg.LogicalAggregate{sum},
 	)
 	require.NoError(t, err)
 
@@ -656,9 +655,11 @@ func TestNewQueryPipeline_GroupByOrderBy_InvalidField(t *testing.T) {
 }
 
 func TestQueryPipelineFinalizesEmptyAggregates(t *testing.T) {
-	operators, err := agg.NewAggregate("count", 500, "count(*)", 0)
+	operator, err := agg.NewAggregate("count", 500, "count(*)", 0)
 	require.NoError(t, err)
-	aggregates := agg.AggregatesToPB(operators)
+	compiled, err := agg.CompileAggregationPlan([]agg.LogicalAggregate{operator})
+	require.NoError(t, err)
+	aggregates := compiled.Physical
 	for _, grouped := range []bool{false, true} {
 		for _, ordered := range []bool{false, true} {
 			var groups []int64
@@ -669,7 +670,7 @@ func TestQueryPipelineFinalizesEmptyAggregates(t *testing.T) {
 				groupNames = []string{"val"}
 				names = []string{"val", "count(*)"}
 			}
-			outputMap, err := agg.NewAggregationFieldMap(names, groupNames, operators)
+			outputMap, err := agg.NewAggregationFieldMap(names, groupNames, []agg.LogicalAggregate{operator})
 			require.NoError(t, err)
 			var orderFields []*orderby.OrderByField
 			if ordered {
@@ -778,4 +779,60 @@ func TestQueryPipelineGrepElementPage(t *testing.T) {
 	require.Len(t, result.ElementIndices, 2)
 	require.Equal(t, []int64{3, 5}, result.ElementIndices[0].GetIndices().Data)
 	require.Equal(t, []int64{0}, result.ElementIndices[1].GetIndices().Data)
+}
+
+func TestQueryPipelineValidatesPhysicalLayoutBeforeSelection(t *testing.T) {
+	percentile, err := agg.NewPercentileAggregate("percentile_cont", 101, "p", schemapb.DataType_Int64, 0.5)
+	require.NoError(t, err)
+	avg := agg.NewAvgAggregate(101, "avg")
+	order := []*orderby.OrderByField{orderby.NewOrderByField(100, "pk", schemapb.DataType_Int64)}
+	for _, ops := range [][]agg.LogicalAggregate{{avg}, {percentile, avg}} {
+		p, err := agg.CompileAggregationPlan(ops)
+		require.NoError(t, err)
+		m, err := p.FieldMap([]string{"avg"}, []string{"pk"})
+		require.NoError(t, err)
+		wrong := append([]*planpb.Aggregate(nil), p.Physical...)
+		n := len(wrong)
+		wrong[n-1], wrong[n-2] = wrong[n-2], wrong[n-1]
+		_, err = NewQueryPipeline(testSchema(), 1, 0, reduce.IReduceNoOrder, order, []int64{100}, wrong, m, nil, nil, nil)
+		require.ErrorContains(t, err, "unexpected aggregate partial")
+		if len(ops) > 1 {
+			byValue := []*orderby.OrderByField{orderby.NewOrderByField(101, "val", schemapb.DataType_Int64)}
+			_, err = NewQueryPipeline(testSchema(), 1, 0, reduce.IReduceNoOrder, byValue, []int64{100}, p.Physical, m, nil, nil, nil)
+			require.Error(t, err)
+		}
+	}
+}
+
+func TestQueryPipelineAggregationQuotaAfterPagination(t *testing.T) {
+	item := &paramtable.Get().QuotaConfig.MaxOutputSize
+	previous := item.GetValue()
+	t.Cleanup(func() { require.NoError(t, paramtable.Get().Save(item.Key, previous)) })
+	require.NoError(t, paramtable.Get().Save(item.Key, "1024"))
+	p, err := agg.CompileAggregationPlan([]agg.LogicalAggregate{agg.NewAvgAggregate(101, "avg")})
+	require.NoError(t, err)
+	m, err := p.FieldMap([]string{"avg", "avg"}, []string{"pk"})
+	require.NoError(t, err)
+	values := make([]int64, 100)
+	for i := range values {
+		values[i] = int64(i + 1)
+	}
+	input := []*internalpb.RetrieveResults{{FieldsData: []*schemapb.FieldData{
+		makeTestInt64Field(100, "pk", values), makeTestInt64Field(101, "sum", values), makeTestInt64Field(101, "count", values),
+	}}}
+	order := []*orderby.OrderByField{orderby.NewOrderByField(100, "pk", schemapb.DataType_Int64)}
+	for _, fields := range [][]*orderby.OrderByField{nil, order} {
+		for _, limit := range []int64{1, 100} {
+			pipeline, err := NewQueryPipeline(testSchema(), limit, 0, reduce.IReduceNoOrder, fields, []int64{100}, p.Physical, m, nil, nil, nil)
+			require.NoError(t, err)
+			result, err := pipeline.Execute(t.Context(), input)
+			if limit == 100 {
+				require.ErrorContains(t, err, "maxOutputSize")
+				continue
+			}
+			require.NoError(t, err)
+			require.Len(t, result.FieldsData, 2)
+			require.Equal(t, []float64{1}, result.FieldsData[0].GetScalars().GetDoubleData().Data)
+		}
+	}
 }

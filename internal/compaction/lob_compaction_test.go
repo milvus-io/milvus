@@ -977,3 +977,88 @@ func TestLOBCompactionContext_MultiRoundReuseAll(t *testing.T) {
 	assert.Equal(t, int64(1000), fileMap["/lob/file1.vortex"].TotalRows)
 	assert.Equal(t, int64(500), fileMap["/lob/file2.vortex"].TotalRows)
 }
+
+func TestLobFileInfoPreservesTotalBytesAndClonesProperties(t *testing.T) {
+	srcProps := map[string]string{"codec": "zstd", "source": "orig"}
+	file1 := packed.LobFileInfo{
+		Path:          "/lob/file1.vortex",
+		FieldID:       101,
+		TotalRows:     100,
+		ValidRows:     80,
+		FileSizeBytes: 4096,
+		TotalBytes:    262144,
+		Properties:    srcProps,
+	}
+	file2 := packed.LobFileInfo{
+		Path:          "/lob/file2.vortex",
+		FieldID:       101,
+		TotalRows:     50,
+		ValidRows:     50,
+		FileSizeBytes: 2048,
+		TotalBytes:    131072,
+	}
+
+	t.Run("MergeLOBFiles", func(t *testing.T) {
+		merged := MergeLOBFiles([][]packed.LobFileInfo{{file1, file2}}, 101)
+		assert.Len(t, merged, 2)
+		byPath := make(map[string]packed.LobFileInfo, len(merged))
+		for _, f := range merged {
+			byPath[f.Path] = f
+		}
+		assert.Equal(t, int64(262144), byPath[file1.Path].TotalBytes)
+		assert.Equal(t, map[string]string{"codec": "zstd", "source": "orig"}, byPath[file1.Path].Properties)
+		assert.Nil(t, byPath[file2.Path].Properties)
+
+		byPath[file1.Path].Properties["source"] = "mutated"
+		assert.Equal(t, "orig", srcProps["source"])
+	})
+
+	t.Run("GetAllMergedLobFilesWithUpdatedStats and GetReuseAllLobFilesWithUpdatedStats", func(t *testing.T) {
+		ctx := NewLOBCompactionContext()
+		ctx.AddSegmentLobFiles(1, []packed.LobFileInfo{file1, file2})
+		ctx.AddSegmentLobFiles(2, []packed.LobFileInfo{
+			{
+				Path:          "/lob/file3.vortex",
+				FieldID:       101,
+				TotalRows:     20,
+				ValidRows:     20,
+				FileSizeBytes: 1024,
+				TotalBytes:    65536,
+				Properties:    map[string]string{"tag": "seg2"},
+			},
+		})
+		ctx.Decisions[101] = LOBCompactionDecision{FieldID: 101, Strategy: LOBStrategyReuseAll}
+		// Segment 1 has 50% deleted; segment 2 has no stats (nil stats branch).
+		ctx.SetSegmentRowStats(1, 100, 50)
+
+		for name, got := range map[string][]packed.LobFileInfo{
+			"GetMergedLobFiles":                    ctx.GetMergedLobFiles(101),
+			"GetAllMergedLobFiles":                 ctx.GetAllMergedLobFiles(),
+			"GetAllMergedLobFilesWithUpdatedStats": ctx.GetAllMergedLobFilesWithUpdatedStats(),
+			"GetReuseAllLobFilesWithUpdatedStats":  ctx.GetReuseAllLobFilesWithUpdatedStats(),
+		} {
+			assert.Len(t, got, 3, name)
+			byPath := make(map[string]packed.LobFileInfo, len(got))
+			for _, f := range got {
+				byPath[f.Path] = f
+			}
+			// REUSE_ALL retains full TotalBytes even when ValidRows decreases.
+			assert.Equal(t, int64(262144), byPath[file1.Path].TotalBytes, name)
+			assert.Equal(t, int64(131072), byPath[file2.Path].TotalBytes, name)
+			assert.Equal(t, int64(65536), byPath["/lob/file3.vortex"].TotalBytes, name)
+			if name == "GetAllMergedLobFilesWithUpdatedStats" || name == "GetReuseAllLobFilesWithUpdatedStats" {
+				assert.Equal(t, int64(40), byPath[file1.Path].ValidRows, name)
+				assert.Equal(t, int64(25), byPath[file2.Path].ValidRows, name)
+				assert.Equal(t, int64(20), byPath["/lob/file3.vortex"].ValidRows, name)
+			}
+			assert.Equal(t, map[string]string{"codec": "zstd", "source": "orig"}, byPath[file1.Path].Properties, name)
+			assert.Nil(t, byPath[file2.Path].Properties, name)
+			assert.Equal(t, map[string]string{"tag": "seg2"}, byPath["/lob/file3.vortex"].Properties, name)
+
+			byPath[file1.Path].Properties["source"] = "mutated-" + name
+			byPath["/lob/file3.vortex"].Properties["tag"] = "mutated-" + name
+			assert.Equal(t, "orig", srcProps["source"], name)
+			assert.Equal(t, "seg2", ctx.AllLobFiles[2][0].Properties["tag"], name)
+		}
+	})
+}

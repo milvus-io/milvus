@@ -586,7 +586,7 @@ func (c *Callbacks) CommitImportV2AckCallback(ctx context.Context, result messag
 	); err != nil {
 		return err
 	}
-	totalDuration := job.GetTR().ElapseSpan()
+	totalDuration := job.TotalElapsed()
 	metrics.ImportJobLatency.WithLabelValues(metrics.TotalLabel, job.GetVersion().String()).Observe(float64(totalDuration.Milliseconds()))
 	mlog.Info(ctx, "import job committed to Completed",
 		mlog.FieldJobID(jobID),

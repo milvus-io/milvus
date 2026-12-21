@@ -52,6 +52,25 @@ namespace {
 constexpr int64_t kMissingBatchMaxRows = 64 * 1024;
 constexpr size_t kMissingBatchTargetBytes = 4U << 20;
 
+void
+ValidateStructScalarRows(FieldId field_id,
+                         bool field_missing,
+                         int64_t decoded_rows,
+                         int64_t expected_rows) {
+    if (field_missing && decoded_rows == 0 && expected_rows > 0) {
+        ThrowInfo(DataIsEmpty,
+                  "struct sub-field {} is absent from the segment",
+                  field_id.get());
+    }
+    if (decoded_rows != expected_rows) {
+        ThrowInfo(DataFormatBroken,
+                  "struct sub-field {} decoded {} of {} segment rows",
+                  field_id.get(),
+                  decoded_rows,
+                  expected_rows);
+    }
+}
+
 BuildFieldSpec
 AdaptBuildField(const storage::FileManagerContext& context) {
     const auto& schema = context.fieldDataMeta.field_schema;
@@ -760,6 +779,16 @@ BuildSession::NormalizeAndValidateRequest() {
                                "element_type",
                                static_cast<int64_t>(element_type));
         }
+        if (field_spec_.element_nullable &&
+            !IsStructSubField(
+                file_manager_context_.fieldDataMeta.field_schema.name())) {
+            ThrowInfo(Unsupported,
+                      "cannot index top-level element-nullable ARRAY field {}",
+                      req_.field_id.get());
+        }
+        // Match the sealed loader: element nullability is owned by the field
+        // schema and must not be overridden by user index_params.
+        req_.params[index::ELEMENT_NULLABLE] = field_spec_.element_nullable;
     } else if (field_type == DataType::VECTOR_ARRAY) {
         ValidateOrSetInt64(
             req_.params, "element_type", static_cast<int64_t>(element_type));
@@ -834,18 +863,23 @@ BuildSession::Materialize() {
             IsStructSubField(
                 file_manager_context_.fieldDataMeta.field_schema.name());
 
-        // Native-list ARRAY<VarChar> stores null elements in Arrow's value
-        // validity bitmap. Text builds need the typed list decoder so those
-        // positions reach the text materializer along with the strings.
-        std::optional<proto::schema::TypeSchema> text_array_type;
-        if (req_.family == index::families::kText &&
+        const bool is_element_nullable_struct_scalar =
+            req_.family != index::families::kText &&
             field_spec_.field_type == DataType::ARRAY &&
-            field_spec_.element_type == DataType::VARCHAR &&
+            field_spec_.element_nullable &&
+            IsStructSubField(
+                file_manager_context_.fieldDataMeta.field_schema.name());
+
+        // Native-list ARRAY<T> with element_nullable stores element validity in
+        // Arrow's value validity bitmap. Text and scalar index builds need the
+        // typed list decoder so null elements reach the materializer along
+        // with their element coordinates.
+        std::optional<proto::schema::TypeSchema> array_type;
+        if (field_spec_.field_type == DataType::ARRAY &&
             field_spec_.element_nullable) {
-            text_array_type =
-                FieldMeta::ParseFrom(
-                    file_manager_context_.fieldDataMeta.field_schema)
-                    .get_array_type_schema();
+            array_type = FieldMeta::ParseFrom(
+                             file_manager_context_.fieldDataMeta.field_schema)
+                             .get_array_type_schema();
         }
 
         // Visits the primary field, hands each batch to consume, and returns
@@ -883,7 +917,7 @@ BuildSession::Materialize() {
                                 file_manager_context_,
                                 consume_batch,
                                 req_.read_batch_bytes,
-                                text_array_type);
+                                array_type);
             AssertInfo(outcome != storage::VisitOutcome::Stopped,
                        "always-continue {} visitor stopped early",
                        label);
@@ -893,6 +927,12 @@ BuildSession::Materialize() {
             const bool field_missing =
                 outcome == storage::VisitOutcome::FieldMissing ||
                 (v1 != nullptr && v1->files.empty());
+            if (is_element_nullable_struct_scalar) {
+                ValidateStructScalarRows(req_.field_id,
+                                         field_missing,
+                                         decoded_rows,
+                                         req_.expected_rows);
+            }
             if (is_struct_text && field_missing && decoded_rows == 0 &&
                 file_manager_context_.struct_text_source.has_value()) {
                 const auto& source = *file_manager_context_.struct_text_source;
@@ -1017,6 +1057,14 @@ BuildSession::Materialize() {
                                   materializer->AddMissingStructRows(rows,
                                                                      null_docs);
                               });
+                return;
+            }
+            if (is_element_nullable_struct_scalar) {
+                // Element-nullable struct scalar sub-fields never prefix-pad
+                // partial columns (ValidateStructScalarRows enforces either an
+                // absent column or expected_rows), so stream batches directly
+                // into the materializer.
+                visit_primary(label, req_.expected_rows, add, noop_missing);
                 return;
             }
             if (std::holds_alternative<V1BinlogBuildSource>(req_.source) ||
