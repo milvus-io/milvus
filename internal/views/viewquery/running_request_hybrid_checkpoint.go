@@ -22,13 +22,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
 )
 
+var hybridInvocation atomic.Uint64
+
 // Used by the instrumented List/Cancel test build.
-func holdRunningRequestHybridStream(ctx context.Context, collectionID int64, plan []byte) error {
+func holdRunningRequestHybridStream(ctx context.Context, collectionID int64, plan []byte, shard string) error {
 	gate := fmt.Sprintf("/tmp/milvus-go-rr-hybrid-%d", collectionID)
 	if _, err := os.Stat(gate + "/armed"); os.IsNotExist(err) {
 		return nil
@@ -37,10 +40,10 @@ func holdRunningRequestHybridStream(ctx context.Context, collectionID int64, pla
 	}
 
 	span := trace.SpanFromContext(ctx).SpanContext()
-	taskID := fmt.Sprintf("%x", sha256.Sum256(plan))
+	taskID := fmt.Sprintf("%x-%s-%d", sha256.Sum256(plan), span.SpanID(), hybridInvocation.Add(1))
 	write := func(event string, canceled bool) error {
 		data, err := json.Marshal(map[string]any{
-			"event": event, "trace": span.TraceID().String(), "task_id": taskID, "canceled": canceled,
+			"shard": shard, "span_id": span.SpanID().String(), "event": event, "trace": span.TraceID().String(), "task_id": taskID, "canceled": canceled,
 		})
 		if err != nil {
 			return err
@@ -60,7 +63,7 @@ func holdRunningRequestHybridStream(ctx context.Context, collectionID int64, pla
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		if err := write("exit", true); err != nil {
+		if err := write("exit", ctx.Err() == context.Canceled); err != nil {
 			return err
 		}
 		return context.Cause(ctx)

@@ -47,8 +47,11 @@ type Config struct {
 }
 
 func Enabled() bool {
-	v, e := failpoint.Eval("github.com/milvus-io/milvus/internal/util/rrcontrol/enabled")
-	return e == nil && v == true
+	active := false
+	failpoint.Inject("enabled", func(value failpoint.Value) {
+		active = value == true
+	})
+	return active
 }
 
 func Read(name string) (Config, bool) {

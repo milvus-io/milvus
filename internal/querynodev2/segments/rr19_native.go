@@ -18,6 +18,7 @@ package segments
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -47,31 +48,35 @@ func instrumentNative(ctx context.Context, col, seg, nq int64, state string, fil
 		return nil, merr.WrapErrServiceInternalMsg("T14 checkpoint requires a valid trace")
 	}
 	var nativeArm string
+	task := fmt.Sprintf("%s-%d", tid, seg)
 	if c.Stage == "compute_log" || c.Stage == "computing" {
 		if os.Getenv("RR_NATIVE_COMPUTE_CHECKPOINT") != "1" {
 			return nil, merr.WrapErrServiceInternalMsg("T14 native batch checkpoint not enabled in image")
 		}
-		nativeArm = "/tmp/milvus-rr19/native-" + tid + ".armed"
+		span := trace.SpanFromContext(ctx).SpanContext().SpanID()
+		if !span.IsValid() {
+			return nil, merr.WrapErrServiceInternalMsg("T14 checkpoint requires a valid branch span")
+		}
+		task = fmt.Sprintf("%s-%s-%d", tid, span.String(), seg)
+		nativeArm = "/tmp/milvus-rr19/native-" + task + ".armed"
 		f, err := os.CreateTemp(filepath.Dir(nativeArm), "native-arm-*.tmp")
 		if err != nil {
 			return nil, merr.WrapErrServiceInternalErr(err, "T14 native checkpoint arm file")
 		}
 		tmp := f.Name()
-		if _, err = fmt.Fprintf(f, "%d %d\n", nq, c.Expires); err != nil {
+		defer os.Remove(tmp)
+		if _, err = fmt.Fprintf(f, "%d %d hybrid\n", nq, c.Expires); err != nil {
 			f.Close()
-			os.Remove(tmp)
 			return nil, merr.WrapErrServiceInternalErr(err, "T14 native checkpoint arm file")
 		}
 		if err = f.Close(); err == nil {
-			err = os.Rename(tmp, nativeArm)
+			err = os.Link(tmp, nativeArm)
 		}
 		if err != nil {
-			os.Remove(tmp)
 			return nil, merr.WrapErrServiceInternalErr(err, "T14 native checkpoint arm file")
 		}
 	}
 
-	task := fmt.Sprintf("%s-%d", tid, seg)
 	event := map[string]any{"collection_id": col, "segment_id": seg, "segment_type": state, "filter_only": filterOnly, "trace_id": tid, "task_id": task, "stage": c.Stage, "node_id": paramtable.GetNodeID(), "clock_id": rrcontrol.Clock(), "started_at": rrcontrol.Stamp(), "business_wait": false, "wait_kind": "injected_checkpoint", "exclusive_execution": false}
 	if c.Stage == "observe" {
 		event["span_id"] = trace.SpanFromContext(ctx).SpanContext().SpanID().String()
@@ -81,13 +86,31 @@ func instrumentNative(ctx context.Context, col, seg, nq int64, state string, fil
 	}
 	if c.Stage == "waiting" {
 		rrcontrol.Event("t14-start", event)
-		err := rrcontrol.Wait(ctx, "t14.release")
-		canceled := ctx.Err() != nil
-		rrcontrol.Event("t14-exit", map[string]any{"trace_id": tid, "task_id": task, "node_id": paramtable.GetNodeID(), "clock_id": rrcontrol.Clock(), "cancel_arrived_at": rrcontrol.Stamp(), "exited_at": rrcontrol.Stamp(), "canceled": canceled, "wait_ended_by_cancel": canceled, "manual_release_at": nil, "completed_normally": err == nil, "started_followup": false, "exclusive_execution": false})
-		if err != nil {
-			return func(error) {}, err
+		waitErr := rrcontrol.Wait(ctx, "t14.release")
+		var releasedAt, canceledAt any
+		waitCanceled := waitErr != nil && errors.Is(ctx.Err(), context.Canceled)
+		if waitErr == nil {
+			releasedAt = rrcontrol.Stamp()
+		} else if waitCanceled {
+			canceledAt = rrcontrol.Stamp()
 		}
-		return func(error) {}, nil
+		finish := func(err error) {
+			canceled := waitCanceled || (waitErr == nil && nativeCanceled(ctx, err))
+			if canceled && canceledAt == nil {
+				canceledAt = rrcontrol.Stamp()
+			}
+			rrcontrol.Event("t14-exit", map[string]any{
+				"trace_id": tid, "task_id": task, "node_id": paramtable.GetNodeID(), "clock_id": rrcontrol.Clock(),
+				"cancel_arrived_at": canceledAt, "exited_at": rrcontrol.Stamp(), "canceled": canceled,
+				"wait_ended_by_cancel": waitCanceled, "manual_release_at": releasedAt, "completed_normally": err == nil,
+				"started_followup": false, "exclusive_execution": false,
+			})
+		}
+		if waitErr != nil {
+			finish(waitErr)
+			return nil, waitErr
+		}
+		return finish, nil
 	}
 	generation := rr19Starts.Add(1)
 	n := rr19Active.Add(1)
@@ -95,14 +118,16 @@ func instrumentNative(ctx context.Context, col, seg, nq int64, state string, fil
 	rrcontrol.Event("t14-start", event)
 	stopped := make(chan struct{})
 	joined := make(chan struct{})
-	var canceledAt float64
+	var canceledAt any
 	go func() {
 		defer close(joined)
 		select {
 		case <-ctx.Done():
-			canceledAt = rrcontrol.Stamp()
+			if errors.Is(ctx.Err(), context.Canceled) {
+				canceledAt = rrcontrol.Stamp()
+			}
 		case <-stopped:
-			if ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
 				canceledAt = rrcontrol.Stamp()
 			}
 		}
@@ -111,10 +136,15 @@ func instrumentNative(ctx context.Context, col, seg, nq int64, state string, fil
 		if nativeArm != "" {
 			defer os.Remove(nativeArm)
 		}
-		exit := rrcontrol.Stamp()
+
 		active := rr19Active.Add(-1)
 		close(stopped)
 		<-joined
-		rrcontrol.Event("t14-exit", map[string]any{"trace_id": tid, "task_id": task, "node_id": paramtable.GetNodeID(), "clock_id": rrcontrol.Clock(), "cancel_arrived_at": canceledAt, "exited_at": exit, "canceled": ctx.Err() != nil && err != nil, "wait_ended_by_cancel": false, "manual_release_at": nil, "completed_normally": err == nil, "started_followup": false, "exclusive_execution": n == 1 && active == 0 && rr19Starts.Load() == generation})
+		exit := rrcontrol.Stamp()
+		rrcontrol.Event("t14-exit", map[string]any{"trace_id": tid, "task_id": task, "node_id": paramtable.GetNodeID(), "clock_id": rrcontrol.Clock(), "cancel_arrived_at": canceledAt, "exited_at": exit, "canceled": nativeCanceled(ctx, err), "wait_ended_by_cancel": false, "manual_release_at": nil, "completed_normally": err == nil, "started_followup": false, "exclusive_execution": n == 1 && active == 0 && rr19Starts.Load() == generation})
 	}, nil
+}
+
+func nativeCanceled(ctx context.Context, err error) bool {
+	return errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, merr.ErrSegcoreFollyCancel)
 }

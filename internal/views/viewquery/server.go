@@ -116,7 +116,7 @@ func (s *Framework) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnVi
 
 	failpoint.Inject("rrHybridStream", func(enabled failpoint.Value) {
 		if enabled == true {
-			if err := holdRunningRequestHybridStream(stream.Context(), legacyRequest.GetCollectionID(), legacyRequest.GetSerializedExprPlan()); err != nil {
+			if err := holdRunningRequestHybridStream(stream.Context(), legacyRequest.GetCollectionID(), legacyRequest.GetSerializedExprPlan(), request.GetShardId().GetVchannel()); err != nil {
 				failpoint.Return(err)
 			}
 		}

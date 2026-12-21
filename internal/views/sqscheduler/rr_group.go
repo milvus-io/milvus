@@ -147,7 +147,7 @@ func rrPauseSelection(s *SQScheduler, members []*stageTask) bool {
 // mislabel the survivor. The release hook follows the branch through Poll.
 func (m *rrMember) observe(e *stageTask, run *handleExecution) {
 	<-run.done
-	canceled := run.err != nil && e.request.ctx.Err() == context.Canceled
+	canceled := run.err != nil && queueOutcome(run.err) == "canceled"
 	if canceled {
 		m.group.emit("cancel_arrived", m.trace)
 	}

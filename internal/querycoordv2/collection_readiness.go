@@ -128,7 +128,7 @@ func (s *Server) ensureCollectionReadyWithPath(ctx context.Context, req *querypb
 			return path, err
 		}
 		defer func() {
-			_ = writeRunningRequestAutoLoadEvent(gate, "exit", ctx.Err() != nil)
+			_ = writeRunningRequestAutoLoadEvent(gate, "exit", errors.Is(ctx.Err(), context.Canceled))
 		}()
 	}
 	callerTimer := autoLoadCallerWait.Begin()

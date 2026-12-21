@@ -236,7 +236,7 @@ func (s *SQScheduler) reserveWithPauseLocked(head *stageTask, pause *bool) *phys
 // Both inline Poll handoffs and dispatcher claims reach the scan callbacks.
 func (r *stageRequest) traceScanStart() {
 	failpoint.Inject("rrTrace", func(enabled failpoint.Value) {
-		if enabled == true {
+		if enabled == true && r.owner.scheduler.metrics == metrics.QueryNodeSQScheduler {
 			faultevidence.SearchStarted(r.ctx, r.owner.scheduler.NodeID(), "queryview")
 		}
 	})

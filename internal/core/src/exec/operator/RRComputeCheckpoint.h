@@ -19,6 +19,7 @@
 // Test-image only. Included by one translation unit behind an OFF-by-default
 // CMake option. This gate never fabricates a cancellation error.
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <utility>
 #include <chrono>
@@ -46,9 +47,18 @@ class ComputeCheckpoint {
             trace.find_first_not_of("0123456789abcdef") != std::string::npos) {
             return std::nullopt;
         }
-        const char* directory = std::getenv("RR_T14_NATIVE_GATE_ROOT");
-        std::string root = directory ? directory : "/tmp/milvus-rr19";
-        std::ifstream config(root + "/native-" + trace + ".armed");
+        const std::string root = "/tmp/milvus-rr19";
+        const auto base = root + "/native-" + trace;
+        std::ifstream config;
+        if (span.size() == 16 &&
+            span.find_first_not_of("0123456789abcdef") == std::string::npos) {
+            config.open(base + "-" + span + "-" + std::to_string(segment) +
+                        ".armed");
+        }
+        // External fixtures can arm a whole trace before the RPC starts.
+        const bool scoped = config.is_open();
+        if (!scoped)
+            config.open(base + ".armed");
         if (!config)
             return std::nullopt;
         int64_t expected_nq = 0, expires = 0;
@@ -75,6 +85,7 @@ class ComputeCheckpoint {
             nq,
             segment,
             mode.empty() ? "" : span,
+            scoped,
             std::chrono::steady_clock::now() + std::chrono::seconds(remaining));
     }
 
@@ -105,6 +116,7 @@ class ComputeCheckpoint {
                       int64_t nq,
                       int64_t segment,
                       const std::string& branch,
+                      bool scoped,
                       std::chrono::steady_clock::time_point deadline)
         : trace_(std::move(trace)),
           nq_(nq),
@@ -112,13 +124,17 @@ class ComputeCheckpoint {
           branch_(branch),
           deadline_(deadline) {
         prefix_ = root + "/native-" + trace_ + "-" + std::to_string(segment_);
-        if (!branch_.empty())
+        if (scoped)
+            prefix_ = root + "/native-" + trace_ + "-" + branch_ + "-" +
+                      std::to_string(segment_);
+        else if (!branch_.empty())
             prefix_ += "-" + branch_;
     }
     void
     Event(const std::string& state, bool canceled) const {
         const auto path = prefix_ + "." + state + ".json";
-        const auto temporary = path + ".tmp";
+        static std::atomic<uint64_t> sequence{0};
+        const auto temporary = path + ".tmp." + std::to_string(sequence++);
         std::ofstream out(temporary, std::ios::trunc);
         if (!out)
             ThrowInfo(ErrorCode::FileOpenFailed,

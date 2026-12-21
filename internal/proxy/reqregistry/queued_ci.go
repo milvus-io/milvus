@@ -86,14 +86,22 @@ func holdT04(ctx context.Context, info Info, prefix string) {
 // publishCheckpoint publishes a complete event once. Concurrent requests must
 // never overwrite a receipt already owned by a different request.
 func publishCheckpoint(name string, data []byte) bool {
+	return publishCheckpointFile(name, data) == nil
+}
+
+func publishCheckpointFile(name string, data []byte) error {
 	f, err := os.CreateTemp("/tmp", "milvus-rr-event-*")
 	if err != nil {
-		return false
+		return err
 	}
 	defer os.Remove(f.Name())
 	_, err = f.Write(data)
-	if closeErr := f.Close(); err != nil || closeErr != nil {
-		return false
+	closeErr := f.Close()
+	if err != nil {
+		return err
 	}
-	return os.Link(f.Name(), name) == nil
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Link(f.Name(), name)
 }

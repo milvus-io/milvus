@@ -5,6 +5,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 
+	"github.com/milvus-io/milvus/internal/proxy/faultevidence"
 	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
@@ -61,6 +62,7 @@ func (c *compositeViewQueryServiceClient) SearchOnView(ctx context.Context, node
 				}
 			}
 		})
+		recordQueryNodeAttempt(ctx, typed.ID)
 		return c.queryNode.SearchOnView(ctx, typed.ID, req)
 	default:
 		return nil, invalidWorkNodeError(node)
@@ -86,6 +88,7 @@ func (c *compositeViewQueryServiceClient) SearchOnViewStream(ctx context.Context
 				}
 			}
 		})
+		recordQueryNodeAttempt(ctx, typed.ID)
 		return c.queryNode.SearchOnViewStream(ctx, typed.ID, req)
 	default:
 		return nil, invalidWorkNodeError(node)
@@ -111,6 +114,7 @@ func (c *compositeViewQueryServiceClient) QueryOnView(ctx context.Context, node 
 				}
 			}
 		})
+		recordQueryNodeAttempt(ctx, typed.ID)
 		return c.queryNode.QueryOnView(ctx, typed.ID, req)
 	default:
 		return nil, invalidWorkNodeError(node)
@@ -136,6 +140,7 @@ func (c *compositeViewQueryServiceClient) QueryOnViewStream(ctx context.Context,
 				}
 			}
 		})
+		recordQueryNodeAttempt(ctx, typed.ID)
 		return c.queryNode.QueryOnViewStream(ctx, typed.ID, req)
 	default:
 		return nil, invalidWorkNodeError(node)
@@ -154,5 +159,14 @@ func (c *compositeViewQueryServiceClient) StatisticsOnView(ctx context.Context, 
 	if !ok {
 		return nil, invalidWorkNodeError(node)
 	}
+	recordQueryNodeAttempt(ctx, qn.ID)
 	return c.queryNode.StatisticsOnView(ctx, qn.ID, req)
+}
+
+func recordQueryNodeAttempt(ctx context.Context, id int64) {
+	failpoint.Inject("rrTrace", func(enabled failpoint.Value) {
+		if enabled == true {
+			faultevidence.Attempt(ctx, id)
+		}
+	})
 }

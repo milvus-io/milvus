@@ -68,7 +68,14 @@ func TestRRQueuedQuery(t *testing.T) {
 				defer r.Unregister(e)
 				done <- child
 			}()
-			want := tc.name == "target" && os.Getenv("RR_EXPECT_INSTRUMENTED") == "1"
+			active := false
+			failpoint.Inject("rrQueuedQuery", func(enabled failpoint.Value) {
+				active = enabled == true
+			})
+			if tc.name == "target" && os.Getenv("RR_EXPECT_INSTRUMENTED") == "1" {
+				require.True(t, active, "expected rewritten queued query failpoint")
+			}
+			want := tc.name == "target" && active
 			if want {
 				require.Eventually(t, func() bool { _, err := os.Stat(base + ".reached"); return err == nil }, 3*time.Second, 5*time.Millisecond)
 				data, err := os.ReadFile(base + ".reached")
