@@ -18,7 +18,6 @@ package bulkimport
 
 import (
 	"context"
-	"sort"
 	"sync"
 	"time"
 
@@ -30,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type ImportInspector interface {
@@ -46,6 +46,12 @@ type Inspector struct {
 	scheduler  task.GlobalScheduler
 	copyMeta   copysegment.CopySegmentMeta
 
+	// Epoll-style dirty set for event-driven task dispatch. The periodic ticker
+	// stays as a level-triggered resync fallback.
+	workMu   sync.Mutex
+	dirty    typeutil.UniqueSet
+	wakeChan chan struct{}
+
 	closeOnce sync.Once
 	closeChan chan struct{}
 }
@@ -57,12 +63,49 @@ func NewImportInspector(ctx context.Context, mt *meta.Meta, importMeta ImportMet
 		importMeta: importMeta,
 		scheduler:  scheduler,
 		copyMeta:   copyMeta,
+		dirty:      typeutil.NewUniqueSet(),
+		wakeChan:   make(chan struct{}, 1),
 		closeChan:  make(chan struct{}),
+	}
+}
+
+func (s *Inspector) wakeup() {
+	select {
+	case s.wakeChan <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Inspector) notifyJob(jobID int64) {
+	s.workMu.Lock()
+	s.dirty.Insert(jobID)
+	s.workMu.Unlock()
+	s.wakeup()
+}
+
+func (s *Inspector) onImportEvent(evt ImportEvent) {
+	e, ok := evt.(JobChangeEvent)
+	if !ok || e.After == nil {
+		return
+	}
+	afterState := e.After.GetState()
+	if e.Before != nil && e.Before.GetState() == afterState {
+		return
+	}
+	switch afterState {
+	case internalpb.ImportJobState_PreImporting,
+		internalpb.ImportJobState_Resharding,
+		internalpb.ImportJobState_Importing:
+		s.notifyJob(e.After.GetJobID())
 	}
 }
 
 func (s *Inspector) Start() {
 	mlog.Info(s.ctx, "start import inspector")
+	unsubscribe := s.importMeta.Subscribe(s.onImportEvent)
+	defer unsubscribe()
+	s.inspect()
+
 	ticker := time.NewTicker(Params.DataCoordCfg.ImportScheduleInterval.GetAsDuration(time.Second))
 	defer ticker.Stop()
 	for {
@@ -70,6 +113,8 @@ func (s *Inspector) Start() {
 		case <-s.closeChan:
 			mlog.Info(s.ctx, "import inspector exited")
 			return
+		case <-s.wakeChan:
+			s.inspectDirty()
 		case <-ticker.C:
 			s.inspect()
 		}
@@ -176,34 +221,62 @@ func (s *Inspector) reconcileOrphanImportSegments() {
 	}
 }
 
+func (s *Inspector) inspectDirty() {
+	s.workMu.Lock()
+	if s.dirty.Len() == 0 {
+		s.workMu.Unlock()
+		return
+	}
+	jobIDs := s.dirty.Collect()
+	clear(s.dirty)
+	s.workMu.Unlock()
+
+	for _, jobID := range jobIDs {
+		if job := s.importMeta.GetJob(s.ctx, jobID); job != nil {
+			s.inspectJob(job)
+		}
+	}
+}
+
 func (s *Inspector) inspect() {
-	jobs := s.importMeta.GetJobBy(s.ctx)
-	sort.Slice(jobs, func(i, j int) bool {
-		return jobs[i].GetJobID() < jobs[j].GetJobID()
-	})
+	s.workMu.Lock()
+	clear(s.dirty)
+	s.workMu.Unlock()
+
+	jobs := s.importMeta.GetJobBy(s.ctx, WithoutJobStates(internalpb.ImportJobState_Completed, internalpb.ImportJobState_Failed))
 	for _, job := range jobs {
-		tasks := s.importMeta.GetTaskByJob(s.ctx, job.GetJobID())
-		for _, task := range tasks {
-			switch task.GetState() {
-			case datapb.ImportTaskStateV2_Pending:
-				if job.GetState() == internalpb.ImportJobState_Failed || job.GetState() == internalpb.ImportJobState_Completed {
-					continue
-				}
-				switch task.GetType() {
-				case ReshardTaskType:
-					// A ReshardTask is persisted just before the job advances to
-					// Resharding (createReshardTasks). Enqueueing it
-					// earlier would race that transition; skip it until the job
-					// can accept the dispatch.
-					if reshardDispatchable(job.GetState()) {
-						s.processPendingTask(task)
-					}
-				case PreImportTaskType, ImportTaskType, ImportTaskV3Type, PreImportTaskV3Type:
+		s.inspectJob(job)
+	}
+
+	// special handling for import v2 failed jobs.
+	failedV2Jobs := s.importMeta.GetJobBy(s.ctx, WithJobVersions(internalpb.ImportVersion_ImportVersionV2), WithJobStates(internalpb.ImportJobState_Failed))
+	for _, job := range failedV2Jobs {
+		s.inspectJob(job)
+	}
+}
+
+func (s *Inspector) inspectJob(job ImportJob) {
+	tasks := s.importMeta.GetTaskByJob(s.ctx, job.GetJobID())
+	for _, task := range tasks {
+		switch task.GetState() {
+		case datapb.ImportTaskStateV2_Pending:
+			if job.GetState() == internalpb.ImportJobState_Failed || job.GetState() == internalpb.ImportJobState_Completed {
+				continue
+			}
+			switch task.GetType() {
+			case ReshardTaskType:
+				// A ReshardTask is persisted just before the job advances to
+				// Resharding (createReshardTasks). Enqueueing it
+				// earlier would race that transition; skip it until the job
+				// can accept the dispatch.
+				if reshardDispatchable(job.GetState()) {
 					s.processPendingTask(task)
 				}
-			case datapb.ImportTaskStateV2_Failed:
-				s.ProcessFailed(task)
+			case PreImportTaskType, ImportTaskType, ImportTaskV3Type, PreImportTaskV3Type:
+				s.processPendingTask(task)
 			}
+		case datapb.ImportTaskStateV2_Failed:
+			s.ProcessFailed(task)
 		}
 	}
 }

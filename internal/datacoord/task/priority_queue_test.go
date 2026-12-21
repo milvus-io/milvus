@@ -158,10 +158,14 @@ func TestFIFOQueue_RangeFrom(t *testing.T) {
 	}))
 
 	for id := int64(1); id <= 10; id++ {
-		queue.Push(newPriorityQueueTestTask(t, id, taskcommon.Index))
+		taskType := taskcommon.Index
+		if id > 5 {
+			taskType = taskcommon.Compaction
+		}
+		queue.Push(newPriorityQueueTestTask(t, id, taskType))
 	}
 
-	// Budgeted scan across multiple slices visits every element without duplicates.
+	// Budgeted scan across both heaps visits every element without duplicates.
 	seen := make(map[int64]int)
 	cursor := 0
 	for round := 0; round < 4; round++ {
@@ -177,6 +181,24 @@ func TestFIFOQueue_RangeFrom(t *testing.T) {
 	assert.Len(t, seen, 10)
 	for id := int64(1); id <= 10; id++ {
 		assert.Equal(t, 1, seen[id])
+	}
+
+	// RangeIndexesFrom visits only queued index tasks.
+	indexSeen := make(map[int64]int)
+	indexCursor := 0
+	for round := 0; round < 3; round++ {
+		indexCursor = queue.RangeIndexesFrom(indexCursor, 2, func(tk Task) bool {
+			indexSeen[tk.GetTaskID()]++
+			return true
+		})
+		if indexCursor == 0 {
+			break
+		}
+	}
+	assert.Equal(t, 0, indexCursor)
+	assert.Len(t, indexSeen, 5)
+	for id := int64(1); id <= 5; id++ {
+		assert.Equal(t, 1, indexSeen[id])
 	}
 
 	// Early stop returns next index after stopping point.
@@ -273,6 +295,26 @@ func TestFIFOQueue_TaskIDs(t *testing.T) {
 	assert.Equal(t, 2, len(taskIDs))
 	assert.Equal(t, int64(1), taskIDs[0])
 	assert.Equal(t, int64(2), taskIDs[1])
+}
+
+func TestPriorityQueueMixedOrder(t *testing.T) {
+	q := NewPriorityQueuePolicy()
+	for _, id := range []int64{7, 3, 1, 6, 4, 5, 2} {
+		task := newBuild(id)
+		if id%2 == 0 {
+			task.kind = "other"
+		}
+		q.Push(task)
+	}
+	q.Remove(5)
+	q.Remove(4)
+	assert.EqualValues(t, 1, q.Pop().GetTaskID())
+	assert.EqualValues(t, 2, q.PopNonIndex().GetTaskID())
+	assert.EqualValues(t, 6, q.PopNonIndex().GetTaskID())
+	assert.Nil(t, q.PopNonIndex())
+	assert.EqualValues(t, 3, q.Pop().GetTaskID())
+	assert.EqualValues(t, 7, q.Pop().GetTaskID())
+	assert.Nil(t, q.Pop())
 }
 
 func BenchmarkPriorityQueueRangeFrom(b *testing.B) {

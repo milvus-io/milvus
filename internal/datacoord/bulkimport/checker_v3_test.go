@@ -19,7 +19,10 @@ package bulkimport
 import (
 	"context"
 	"fmt"
+	"math"
 	"path"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,12 +37,15 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	task2 "github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
+	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	mocks2 "github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	importcommon "github.com/milvus-io/milvus/internal/util/importutilv2/common"
-	"github.com/milvus-io/milvus/internal/util/importutilv2/reshardmem"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
@@ -48,7 +54,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
+	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
@@ -132,65 +138,13 @@ func TestImportCheckerV3TimeoutRespectsCommitBroadcastMarker(t *testing.T) {
 func TestCalculateImportV3TaskSlots(t *testing.T) {
 	const mib = int64(1024 * 1024)
 
-	// The model charges the whole per-task footprint scaled by the expansion
-	// factor: fixed IO (the real parquet read stream 64MiB plus one packed
-	// writer buffer 32MiB per detached write) + 6R pipeline (96MiB) + resident
-	// buckets + detached fragment inputs + their structural overhead + one sort
-	// copy per detached write. With R=16MiB, F=128MiB, N=2, an explicit 1.2
-	// factor and a 15-field schema the single-bucket footprint is ~864MiB and
-	// the charge is ceil(1.2*864/160)=7. The explicit factor keeps these
-	// numbers independent of the configured default; the formula is what this
-	// test pins.
-	mem := reshardmem.Model{ReadBuffer: 16 * mib, FragmentTarget: 128 * mib, FlushConcurrency: 2, ExpansionFactor: 1.2}
-	require.Equal(t, int64(7), calculateReshardTaskSlot(mem, 160*mib, 1, 16, 15))
-	// A 340 MiB per-slot limit fits the ~1037 MiB working set in four slots.
-	require.Equal(t, int64(4), calculateReshardTaskSlot(mem, 340*mib, 1, 16, 15))
-	// Full in-flight coverage: each bucket up to the cap adds one scaled
-	// fragmentTarget, so the DataNode's resident ceiling covers every bucket
-	// (ceil(1498/160)=10 and ceil(3347.8/160)=21 slots).
-	require.Equal(t, int64(10), calculateReshardTaskSlot(mem, 160*mib, 4, 16, 15))
-	require.Equal(t, int64(21), calculateReshardTaskSlot(mem, 160*mib, 16, 16, 15))
-	// Beyond the cap the resident demand flattens (the excess in-flight data
-	// spills), but the structural term keeps growing with the bucket count:
-	// 128 buckets charge 22 slots, while 2048 buckets shred the live set enough
-	// to charge 27.
-	require.Equal(t, int64(22), calculateReshardTaskSlot(mem, 160*mib, 128, 16, 15))
-	require.Equal(t, int64(27), calculateReshardTaskSlot(mem, 160*mib, 2048, 16, 15))
-	// Degenerate inputs clamp to the single-bucket base estimate.
-	require.Equal(t, int64(7), calculateReshardTaskSlot(mem, 160*mib, 8, 0, 15))
-	require.Equal(t, int64(7), calculateReshardTaskSlot(mem, 160*mib, 0, 16, 15))
-	// What the detached concurrency costs a scheduler: one write instead of two
-	// drops one writer buffer, one in-flight fragment input and one sort copy,
-	// so the same shapes charge ceil(691.2/160)=5 and ceil(3002.2/160)=19.
-	serial := reshardmem.Model{ReadBuffer: 16 * mib, FragmentTarget: 128 * mib, FlushConcurrency: 1, ExpansionFactor: 1.2}
-	require.Equal(t, int64(5), calculateReshardTaskSlot(serial, 160*mib, 1, 16, 15))
-	require.Equal(t, int64(19), calculateReshardTaskSlot(serial, 160*mib, 16, 16, 15))
-	// The import (final merge) charge uses the same model and expansion factor:
-	// fanIn 16 readers at 2R each plus the 3R merge and the 32 MiB writer
-	// buffer is 1.2 * 592 MiB, which charges ceil(710.4/160) = 5 slots.
-	require.Equal(t, int64(5), calculateImportTaskV3Slot(mem, 160*mib, 32*mib, 0, 16))
-	// TEXT columns stage their LOB writer buffers beside the converted batch.
-	// 8 columns x the 16 MiB flush threshold raise the footprint to 1.2 * 720
-	// MiB, which charges ceil(864/160) = 6 slots.
-	require.Equal(t, int64(6), calculateImportTaskV3Slot(mem, 160*mib, 32*mib, 128*mib, 16))
-	require.Equal(t, int64(1), calculateImportV3Slots(1, 160*mib))
-	require.Equal(t, int64(2), calculateImportV3Slots(160*mib+1, 160*mib))
-	// The slot helper must not divide by zero when the configured per-slot
-	// memory limit is invalid; paramtable validation remains the primary guard.
-	require.Equal(t, int64(1), calculateImportV3Slots(1, 0))
-	require.Equal(t, int64(1), calculateImportV3Slots(1, -1))
-}
-
-func TestTextWriterBuffer(t *testing.T) {
-	cfg := importV3Config{textFlushThresholdBytes: 16 * 1024 * 1024}
-	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
-		{DataType: schemapb.DataType_Text},
-		{DataType: schemapb.DataType_VarChar},
-		{DataType: schemapb.DataType_Text},
-	}}
-	require.Equal(t, int64(2*16*1024*1024), textWriterBuffer(cfg, schema))
-	require.Zero(t, textWriterBuffer(cfg, nil))
-	require.Zero(t, textWriterBuffer(cfg, &schemapb.CollectionSchema{}))
+	fragments := []*importv3pb.FragmentRef{{Rows: 20, LogicalBytes: 60 * mib}, {Rows: 11, LogicalBytes: 40 * mib}}
+	decoded := sumDecodedBytes(fragments, (*importv3pb.FragmentRef).GetLogicalBytes)
+	require.Equal(t, 100*mib, decoded)
+	require.Zero(t, sumDecodedBytes(append(fragments, nil), (*importv3pb.FragmentRef).GetLogicalBytes))
+	require.EqualValues(t, math.MaxInt64, decodedImportBytes([]*datapb.ImportFileStats{{TotalMemorySize: math.MaxInt64}, {TotalMemorySize: 1}}))
+	require.Equal(t, int64(1), taskresource.MemorySlots(taskresource.ImportV3(decoded, 0).Memory))
+	require.Equal(t, int64(1), taskresource.MemorySlots(taskresource.ImportV3(100*mib, 50*mib).Memory))
 }
 
 func TestEffectiveImportV3FanIn(t *testing.T) {
@@ -226,7 +180,10 @@ func TestCreateImportV3TaskWritesPendingWithoutSegment(t *testing.T) {
 		newImportV3JobContext(checker, job),
 		&importv3pb.WriterSpec{StorageVersion: 1},
 		10, 100,
-		importTaskV3Spec{channel: "v0", partitionID: 4, fragments: []*importv3pb.FragmentRef{{Path: "f0", Rows: 1}}, rows: 5},
+		importTaskV3Spec{
+			channel: "v0", partitionID: 4, segmentTargetBytes: 128 << 20,
+			fragments: []*importv3pb.FragmentRef{{Path: "f0", Rows: 1, LogicalBytes: 1024}}, rows: 5,
+		},
 	)
 	require.NoError(t, err)
 	require.Equal(t, datapb.ImportTaskStateV2_Pending, task.GetState())
@@ -236,7 +193,8 @@ func TestCreateImportV3TaskWritesPendingWithoutSegment(t *testing.T) {
 	require.Equal(t, int64(4), p.GetPartitionId())
 	require.Len(t, p.GetFragments(), 1)
 	require.Equal(t, "f0", p.GetFragments()[0].GetPath())
-	require.Equal(t, int64(1), importSlot(len(p.GetFragments()), getImportV3Config(), job.GetSchema()))
+	require.Equal(t, int64(128<<20), p.GetSegmentTargetBytes())
+	require.Equal(t, int64(1), task.GetTaskSlot())
 	// Planning creates no segment record.
 	require.Nil(t, mt.GetSegment(ctx, 100))
 }
@@ -258,7 +216,7 @@ func TestCreateReshardTasksKeepsExistingAndAddsMissingSources(t *testing.T) {
 		JobID: 1, CollectionID: 2, Schema: schema, Vchannels: []string{"v0"}, PartitionIDs: []int64{3},
 		State: internalpb.ImportJobState_Pending,
 		Files: []*internalpb.ImportFile{{Id: 1, Paths: []string{"existing.json"}}, {Id: 2, Paths: []string{"missing.json"}}},
-	}, Tr: timerecord.NewTimeRecorder("import job")}
+	}}
 	existing := newReshardTask(&datapb.ReshardTask{
 		JobId: 1, TaskId: 10, CollectionId: 2, State: datapb.ImportTaskStateV2_InProgress, FileIds: []int64{1},
 	}, importMeta, checker.meta, alloc)
@@ -290,14 +248,8 @@ func TestCreateReshardTasksKeepsExistingAndAddsMissingSources(t *testing.T) {
 		}).Times(2)
 	importMeta.EXPECT().AddTask(mock.Anything, mock.Anything).Run(func(_ context.Context, added ImportTask) {
 		p := added.(*reshardTask).task.Load()
-		// One bucket, one temp-schema field and the default two detached
-		// writes: the whole per-task footprint (fixed IO 128 + pipeline 96 +
-		// resident 128 + in-flight 256 + sort 256 MiB, structural negligible)
-		// is expanded by the default 1.5 factor to ~1296MiB, which needs 3
-		// slots at the 512MiB node slot unit (8GiB / workerSlotUnit 16 /
-		// buildParallel 1). The slot is no longer persisted; it is derived at
-		// dispatch.
-		require.Equal(t, int64(3), reshardSlot(job, getImportV3Config()))
+		require.Zero(t, p.GetDecodedBytes(), "physical bytes are only a packing hint")
+		require.Positive(t, p.GetSegmentTargetBytes())
 		require.Equal(t, []int64{2}, p.GetFileIds())
 	}).Return(nil).Once()
 	importMeta.EXPECT().UpdateJob(mock.Anything, int64(1), mock.Anything).Return(nil).Once()
@@ -321,13 +273,13 @@ func TestGroupSourcesSizesFromPreImportV3Stats(t *testing.T) {
 			{Id: 2, Paths: []string{"b"}},
 			{Id: 3, Paths: []string{"c"}},
 		},
-	}, Tr: timerecord.NewTimeRecorder("import job")}
+	}}
 	sized := newPreImportTaskV3(&datapb.PreImportTaskV3{
 		JobId: 1, TaskId: 10, CollectionId: 2, State: datapb.ImportTaskStateV2_Completed,
 		FileStats: []*datapb.ImportV3FileStats{
-			{FileId: 1, FileSize: 7, TotalMemorySize: 200}, // decoded size wins
-			{FileId: 2, FileSize: 50, TotalMemorySize: 0},  // physical fallback
-			{FileId: 3, FileSize: 0, TotalMemorySize: 0},   // empty
+			{FileId: 1, FileSize: 7, TotalMemorySize: 200, DecodedBytes: 200},
+			{FileId: 2, FileSize: 50, TotalMemorySize: 0}, // physical fallback
+			{FileId: 3, FileSize: 0, TotalMemorySize: 0},  // empty
 		},
 	}, importMeta)
 	preimportProbe := newPreImportTaskV3(&datapb.PreImportTaskV3{}, importMeta)
@@ -344,6 +296,7 @@ func TestGroupSourcesSizesFromPreImportV3Stats(t *testing.T) {
 	// All three fit the default target, so one bin, sorted by the stats' sizes.
 	require.Len(t, groups, 1)
 	require.Len(t, groups[0], 3)
+	require.Equal(t, []int64{200, 0, 0}, []int64{groups[0][0].decoded, groups[0][1].decoded, groups[0][2].decoded})
 	require.Equal(t, []int64{200, 50, 0}, []int64{groups[0][0].size, groups[0][1].size, groups[0][2].size})
 	require.Equal(t, []int64{1, 2, 3}, []int64{
 		groups[0][0].file.GetId(), groups[0][1].file.GetId(), groups[0][2].file.GetId(),
@@ -369,7 +322,7 @@ func TestPendingHandlerBackupCreatesPreImportV3Tasks(t *testing.T) {
 			{Id: 1, Paths: []string{"insert", "delta"}},
 			{Id: 2, Paths: []string{"insert2"}},
 		},
-	}, Tr: timerecord.NewTimeRecorder("import job")}
+	}}
 	require.False(t, importV3NeedsIDRanges(job), "a backup job needs no ID ranges")
 
 	importMeta.EXPECT().GetTaskByJob(mock.Anything, int64(1), mock.Anything).Return(nil).Once()
@@ -543,6 +496,7 @@ func TestBuildImportV3SegmentPlansPacksDefaultFragmentTarget(t *testing.T) {
 	plans = buildImportV3SegmentPlans(oversized, []string{"v0"}, 1024*mib)
 	require.Len(t, plans, 2)
 	require.Equal(t, "big", plans[0].fragments[0].GetPath())
+	require.Equal(t, 2*1024*mib, plans[0].fragments[0].GetLogicalBytes())
 	require.Equal(t, "small", plans[1].fragments[0].GetPath())
 }
 
@@ -630,7 +584,7 @@ func TestBuildImportV3TaskPlanDerivesExecutionInput(t *testing.T) {
 		JobId: 1, TaskId: 10, CollectionId: 2, Vchannel: "v0", PartitionId: 4, Rows: 5,
 		Fragments: []*importv3pb.FragmentRef{{Path: "f0", Rows: 5}},
 	}
-	plan, _, err := importPlan(job, task, getImportV3Config())
+	plan, err := importPlan(job, task, getImportV3Config())
 	require.NoError(t, err)
 	require.Equal(t, int64(4), plan.GetPartitionId())
 	require.Equal(t, int64(5), plan.GetRows())
@@ -640,7 +594,7 @@ func TestBuildImportV3TaskPlanDerivesExecutionInput(t *testing.T) {
 	require.False(t, plan.GetBackup())
 
 	task.Rows = 0
-	_, _, err = importPlan(job, task, getImportV3Config())
+	_, err = importPlan(job, task, getImportV3Config())
 	require.Error(t, err)
 }
 
@@ -691,7 +645,7 @@ func TestImportCheckerV3PlanningQuotaFailsJob(t *testing.T) {
 			}
 			return []ImportTask{reshard}
 		}).Times(2)
-	importMeta.EXPECT().GetJobBy(mock.Anything).Return(nil).Once()
+	importMeta.EXPECT().GetJobBy(mock.Anything, mock.Anything).Return(nil).Once()
 
 	paramtable.Get().Save(paramtable.Get().QuotaConfig.DiskProtectionEnabled.Key, "true")
 	paramtable.Get().Save(paramtable.Get().QuotaConfig.DiskQuota.Key, "100")
@@ -861,7 +815,7 @@ func TestGroupSourcesBFDInvariants(t *testing.T) {
 		}
 		job := &Job{ImportJob: &datapb.ImportJob{
 			JobID: 1, CollectionID: 2, Vchannels: []string{"v0"}, PartitionIDs: []int64{3}, Files: files,
-		}, Tr: timerecord.NewTimeRecorder("import job")}
+		}}
 		checker := &importCheckerV3{ctx: context.Background(), meta: &meta.Meta{ChunkManager: mocks2.NewChunkManager(t)}, importMeta: importMeta}
 		sized := newPreImportTaskV3(&datapb.PreImportTaskV3{
 			JobId: 1, TaskId: 10, CollectionId: 2, State: datapb.ImportTaskStateV2_Completed, FileStats: stats,
@@ -1028,4 +982,657 @@ func TestImportCheckerV3CheckCollection(t *testing.T) {
 			checker.CheckCollection(2, []ImportJob{job})
 		})
 	}
+}
+
+func newTestImportMeta(t *testing.T) ImportMeta {
+	t.Helper()
+	catalog := mocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil).Maybe()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskV3Type)).Return(nil).Maybe()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ReshardTaskType)).Return(nil).Maybe()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskV3Type)).Return(nil).Maybe()
+	im, err := NewImportMeta(context.Background(), catalog, nil, nil)
+	require.NoError(t, err)
+	return im
+}
+
+func newAtomicAllocator(t *testing.T, start int64) *allocator.MockAllocator {
+	t.Helper()
+	var next atomic.Int64
+	next.Store(start)
+	alloc := allocator.NewMockAllocator(t)
+	alloc.EXPECT().AllocN(mock.Anything).RunAndReturn(func(n int64) (int64, int64, error) {
+		end := next.Add(n)
+		return end - n, end, nil
+	}).Maybe()
+	return alloc
+}
+
+func TestImportCheckerV3ParallelExecutionAndNoHeadOfLineBlocking(t *testing.T) {
+	ctx := context.Background()
+	im := newTestImportMeta(t)
+	alloc := newAtomicAllocator(t, 1000)
+
+	job1Started := make(chan struct{})
+	releaseJob1 := make(chan struct{})
+	var job1Once sync.Once
+
+	checker := NewImportCheckerV3(ctx, nil, nil, alloc, im, nil, ImportCheckerHooks{
+		AssignImportIDRange: func(callCtx context.Context, job ImportJob, fileRows []int64) error {
+			if job.GetJobID() == 1 {
+				job1Once.Do(func() { close(job1Started) })
+				select {
+				case <-releaseJob1:
+				case <-callCtx.Done():
+					return callCtx.Err()
+				}
+			}
+			ranges := make([]*commonpb.IDRange, len(fileRows))
+			var cursor int64 = 1
+			for i, rows := range fileRows {
+				ranges[i] = &commonpb.IDRange{Begin: cursor, End: cursor + rows}
+				cursor += rows
+			}
+			return im.UpdateJob(callCtx, job.GetJobID(), UpdateJobIDRanges(ranges))
+		},
+	}).(*importCheckerV3)
+	checker.workers = 4
+
+	schema := newPreimportV3TestSchema()
+	addAssigningJob := func(jobID int64) {
+		require.NoError(t, im.AddJob(ctx, &Job{
+			ImportJob: &datapb.ImportJob{
+				JobID:          jobID,
+				CollectionID:   10 + jobID,
+				Version:        internalpb.ImportVersion_ImportVersionV3,
+				State:          internalpb.ImportJobState_AssigningIDRange,
+				Vchannels:      []string{"v0"},
+				ReadyVchannels: []string{"v0"},
+				PartitionIDs:   []int64{100},
+				Schema:         schema,
+				Files:          []*internalpb.ImportFile{{Id: 1, Paths: []string{"a.parquet"}}},
+			},
+		}))
+		pt := newPreImportTaskV3(&datapb.PreImportTaskV3{
+			JobId:        jobID,
+			TaskId:       jobID * 10,
+			CollectionId: 10 + jobID,
+			State:        datapb.ImportTaskStateV2_Completed,
+			FileStats:    []*datapb.ImportV3FileStats{{FileId: 1, TotalRows: 50, TotalMemorySize: 1024}},
+		}, im)
+		require.NoError(t, im.AddTask(ctx, pt))
+	}
+
+	// Add only job 1 before Start so a serial regression cannot pass ~50% of the
+	// time by randomly picking job 2 first.
+	addAssigningJob(1)
+
+	oldInterval := Params.DataCoordCfg.ImportCheckIntervalHigh.SwapTempValue("60")
+	defer Params.DataCoordCfg.ImportCheckIntervalHigh.SwapTempValue(oldInterval)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		checker.Start()
+	}()
+	defer func() {
+		checker.Close()
+		<-done
+		checker.wg.Wait()
+	}()
+
+	<-job1Started
+	addAssigningJob(2)
+
+	// Job 2 must complete AssigningIDRange -> Resharding while job 1 is still
+	// parked inside AssignImportIDRange.
+	require.Eventually(t, func() bool {
+		return im.GetJob(ctx, 2).GetState() == internalpb.ImportJobState_Resharding
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, internalpb.ImportJobState_AssigningIDRange, im.GetJob(ctx, 1).GetState())
+	require.Len(t, im.GetTaskByJob(ctx, 2, WithType(ReshardTaskType)), 1)
+
+	close(releaseJob1)
+	require.Eventually(t, func() bool {
+		return im.GetJob(ctx, 1).GetState() == internalpb.ImportJobState_Resharding
+	}, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestImportCheckerV3PerJobMutualExclusionAndDirtyCoalescing(t *testing.T) {
+	ctx := context.Background()
+	im := newTestImportMeta(t)
+	alloc := newAtomicAllocator(t, 2000)
+
+	var activeCount atomic.Int32
+	var maxConcurrent atomic.Int32
+	var calls atomic.Int32
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var firstOnce sync.Once
+
+	checker := NewImportCheckerV3(ctx, nil, nil, alloc, im, nil, ImportCheckerHooks{
+		AssignImportIDRange: func(callCtx context.Context, job ImportJob, fileRows []int64) error {
+			cur := activeCount.Add(1)
+			for {
+				prev := maxConcurrent.Load()
+				if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer activeCount.Add(-1)
+
+			n := calls.Add(1)
+			if n == 1 {
+				firstOnce.Do(func() { close(firstEntered) })
+				<-releaseFirst
+				// Return transient error on first pass so the job stays in AssigningIDRange
+				// and the coalesced dirty flag drives a second pass.
+				return merr.WrapErrServiceUnavailable("transient")
+			}
+			ranges := []*commonpb.IDRange{{Begin: 1, End: 1 + fileRows[0]}}
+			return im.UpdateJob(callCtx, job.GetJobID(), UpdateJobIDRanges(ranges))
+		},
+	}).(*importCheckerV3)
+	checker.workers = 8
+
+	require.NoError(t, im.AddJob(ctx, &Job{
+		ImportJob: &datapb.ImportJob{
+			JobID:          1,
+			CollectionID:   10,
+			Version:        internalpb.ImportVersion_ImportVersionV3,
+			State:          internalpb.ImportJobState_AssigningIDRange,
+			Vchannels:      []string{"v0"},
+			ReadyVchannels: []string{"v0"},
+			PartitionIDs:   []int64{100},
+			Schema:         newPreimportV3TestSchema(),
+			Files:          []*internalpb.ImportFile{{Id: 1, Paths: []string{"a.parquet"}}},
+		},
+	}))
+	require.NoError(t, im.AddTask(ctx, newPreImportTaskV3(&datapb.PreImportTaskV3{
+		JobId:        1,
+		TaskId:       10,
+		CollectionId: 10,
+		State:        datapb.ImportTaskStateV2_Completed,
+		FileStats:    []*datapb.ImportV3FileStats{{FileId: 1, TotalRows: 10, TotalMemorySize: 256}},
+	}, im)))
+
+	oldInterval := Params.DataCoordCfg.ImportCheckIntervalHigh.SwapTempValue("60")
+	defer Params.DataCoordCfg.ImportCheckIntervalHigh.SwapTempValue(oldInterval)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		checker.Start()
+	}()
+	defer func() {
+		checker.Close()
+		<-done
+		checker.wg.Wait()
+	}()
+
+	<-firstEntered
+
+	// Burst notifications while job 1 is running: must coalesce into dirty and
+	// never execute two workers for job 1 concurrently.
+	for range 20 {
+		checker.notifyJob(1)
+	}
+	close(releaseFirst)
+
+	require.Eventually(t, func() bool {
+		return im.GetJob(ctx, 1).GetState() == internalpb.ImportJobState_Resharding
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, int32(1), maxConcurrent.Load(), "same jobID must never run concurrently")
+	require.Equal(t, int32(2), calls.Load(), "dirty wakeup must re-run the job once after the first pass")
+}
+
+func TestImportCheckerV3EventDrivenEndToEndChaining(t *testing.T) {
+	ctx := context.Background()
+	mt, indexMeta, cm, schema := newImportV3PlanningTestMeta(t)
+	baseMeta := newTestImportMeta(t)
+	inspectorMeta := &inspectReadyMeta{
+		ImportMeta:  baseMeta,
+		initialDone: make(chan struct{}),
+	}
+	checkerMeta := newSubscribeAwareMeta(baseMeta, 1)
+	im := baseMeta
+	alloc := newAtomicAllocator(t, 5000)
+
+	// Deduplicate scheduler.Enqueue by taskID just like GlobalScheduler does.
+	var seenMu sync.Mutex
+	seenTask := make(map[int64]bool)
+	enqueuedCh := make(chan ImportTask, 16)
+	scheduler := task2.NewMockGlobalScheduler(t)
+	scheduler.EXPECT().Enqueue(mock.Anything).Run(func(task task2.Task) {
+		it := task.(ImportTask)
+		seenMu.Lock()
+		first := !seenTask[it.GetTaskID()]
+		seenTask[it.GetTaskID()] = true
+		seenMu.Unlock()
+		if first {
+			enqueuedCh <- it
+		}
+	}).Maybe()
+
+	oldWait := Params.DataCoordCfg.WaitForIndex.SwapTempValue("false")
+	defer Params.DataCoordCfg.WaitForIndex.SwapTempValue(oldWait)
+	oldCheckInterval := Params.DataCoordCfg.ImportCheckIntervalHigh.SwapTempValue("60")
+	defer Params.DataCoordCfg.ImportCheckIntervalHigh.SwapTempValue(oldCheckInterval)
+	oldSchedInterval := Params.DataCoordCfg.ImportScheduleInterval.SwapTempValue("60")
+	defer Params.DataCoordCfg.ImportScheduleInterval.SwapTempValue(oldSchedInterval)
+
+	// Run Inspector and importCheckerV3 together with 60s tickers: all progress
+	// must be driven by ImportMeta events (Meta -> CheckerV3 -> Meta -> Inspector -> GlobalScheduler).
+	inspector := NewImportInspector(ctx, mt, inspectorMeta, scheduler, nil)
+	checker := NewImportCheckerV3(ctx, mt, indexMeta, alloc, checkerMeta, nil, ImportCheckerHooks{
+		AssignImportIDRange: func(callCtx context.Context, job ImportJob, fileRows []int64) error {
+			ranges := make([]*commonpb.IDRange, len(fileRows))
+			var cursor int64 = 1
+			for i, rows := range fileRows {
+				ranges[i] = &commonpb.IDRange{Begin: cursor, End: cursor + rows}
+				cursor += rows
+			}
+			return im.UpdateJob(callCtx, job.GetJobID(), UpdateJobIDRanges(ranges))
+		},
+		CommitImport: func(callCtx context.Context, job ImportJob) error {
+			return im.UpdateJob(callCtx, job.GetJobID(),
+				UpdateJobState(internalpb.ImportJobState_Completed),
+				UpdateJobCompleteTime(time.Now().Format(time.RFC3339)),
+			)
+		},
+	}).(*importCheckerV3)
+	checker.workers = 4
+
+	inspectorDone := make(chan struct{})
+	go func() {
+		defer close(inspectorDone)
+		inspector.Start()
+	}()
+	defer func() {
+		inspector.Close()
+		<-inspectorDone
+	}()
+
+	checkerDone := make(chan struct{})
+	go func() {
+		defer close(checkerDone)
+		checker.Start()
+	}()
+	defer func() {
+		checker.Close()
+		<-checkerDone
+		checker.wg.Wait()
+	}()
+
+	// Wait until Inspector has finished its initial inspect() pass and CheckerV3
+	// has subscribed so AddJob cannot race Inspector's startup scan.
+	<-inspectorMeta.initialDone
+	<-checkerMeta.subscribed
+
+	// 1. AddJob wakes CheckerV3 (Pending -> PreImporting) and Inspector dispatches PreImportTaskV3.
+	require.NoError(t, im.AddJob(ctx, &Job{
+		ImportJob: &datapb.ImportJob{
+			JobID:          1,
+			CollectionID:   2,
+			Version:        internalpb.ImportVersion_ImportVersionV3,
+			State:          internalpb.ImportJobState_Pending,
+			Vchannels:      []string{"v0"},
+			ReadyVchannels: []string{"v0"},
+			PartitionIDs:   []int64{3},
+			Schema:         schema,
+			DataTs:         100,
+			AutoCommit:     true,
+			Files:          []*internalpb.ImportFile{{Id: 1, Paths: []string{"f0.parquet"}}},
+		},
+	}))
+
+	var preImportTask ImportTask
+	select {
+	case preImportTask = <-enqueuedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for PreImportTaskV3 dispatch via Inspector")
+	}
+	require.Equal(t, PreImportTaskV3Type, preImportTask.GetType())
+	require.Equal(t, internalpb.ImportJobState_PreImporting, im.GetJob(ctx, 1).GetState())
+
+	// 2. Completing PreImportTaskV3 wakes CheckerV3 -> chains PreImporting -> AssigningIDRange -> Resharding,
+	// and Inspector immediately dispatches ReshardTask.
+	require.NoError(t, im.UpdateTask(ctx, preImportTask.GetTaskID(),
+		UpdateV3FileStats([]*datapb.ImportV3FileStats{{FileId: 1, TotalRows: 10, TotalMemorySize: 1024}}),
+		UpdateState(datapb.ImportTaskStateV2_Completed),
+	))
+	var reshard ImportTask
+	select {
+	case reshard = <-enqueuedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ReshardTask dispatch via Inspector")
+	}
+	require.Equal(t, ReshardTaskType, reshard.GetType())
+	require.Equal(t, internalpb.ImportJobState_Resharding, im.GetJob(ctx, 1).GetState())
+
+	// 3. Completing ReshardTask wakes CheckerV3 -> chains Resharding -> Planning -> Importing,
+	// and Inspector immediately dispatches ImportTaskV3.
+	manifest := &importv3pb.ReshardManifest{Fragments: []*importv3pb.FragmentDescriptor{{
+		Path: "frag-0.parquet", Rows: 10, LogicalBytes: 1024, VchannelIndex: 0, PartitionId: 3,
+	}}}
+	payload, err := proto.Marshal(manifest)
+	require.NoError(t, err)
+	reshardProto := reshard.(*reshardTask).task.Load()
+	manifestPath := path.Join(cm.RootPath(), metautil.BuildImportReshardResultPath(1, reshardProto.GetTaskId(), reshardProto.GetRunId()))
+	require.NoError(t, cm.Write(ctx, manifestPath, payload))
+
+	require.NoError(t, im.UpdateTask(ctx, reshard.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Completed)))
+	var importTask ImportTask
+	select {
+	case importTask = <-enqueuedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ImportTaskV3 dispatch via Inspector")
+	}
+	require.Equal(t, ImportTaskV3Type, importTask.GetType())
+	require.Equal(t, internalpb.ImportJobState_Importing, im.GetJob(ctx, 1).GetState())
+
+	// 4. Completing ImportTaskV3 wakes CheckerV3 -> chains Importing -> IndexBuilding -> Uncommitted -> Completed.
+	require.NoError(t, im.UpdateTask(ctx, importTask.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Completed)))
+	require.Eventually(t, func() bool {
+		return im.GetJob(ctx, 1).GetState() == internalpb.ImportJobState_Completed
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Empty(t, im.GetJobBy(ctx, WithoutJobStates(internalpb.ImportJobState_Completed, internalpb.ImportJobState_Failed)))
+	require.Zero(t, im.CountJobBy(ctx, WithoutJobStates(internalpb.ImportJobState_Completed, internalpb.ImportJobState_Failed)))
+}
+
+func TestImportCheckerV3ChainingStopsOnNonProgressStatesAndIgnoresV2(t *testing.T) {
+	ctx := context.Background()
+	im := newTestImportMeta(t)
+	var assignCalls atomic.Int32
+
+	checker := &importCheckerV3{
+		ctx:        ctx,
+		importMeta: im,
+		hooks: ImportCheckerHooks{
+			GetReplicationRole: func(context.Context) (replicateutil.Role, bool, error) {
+				assignCalls.Add(1)
+				return replicateutil.RoleSecondary, true, nil
+			},
+		},
+	}
+	require.NoError(t, im.AddJob(ctx, &Job{
+		ImportJob: &datapb.ImportJob{
+			JobID:          1,
+			CollectionID:   2,
+			Version:        internalpb.ImportVersion_ImportVersionV3,
+			State:          internalpb.ImportJobState_AssigningIDRange,
+			Vchannels:      []string{"v0"},
+			ReadyVchannels: []string{"v0"},
+			Files:          []*internalpb.ImportFile{{Id: 1}},
+		},
+	}))
+
+	// Secondary waits for replicated UpdateImport without looping.
+	checker.processJob(1)
+	require.Equal(t, int32(1), assignCalls.Load())
+	require.Equal(t, internalpb.ImportJobState_AssigningIDRange, im.GetJob(ctx, 1).GetState())
+
+	// Manual-commit Uncommitted job stops after one check.
+	require.NoError(t, im.AddJob(ctx, &Job{
+		ImportJob: &datapb.ImportJob{
+			JobID:          2,
+			CollectionID:   2,
+			Version:        internalpb.ImportVersion_ImportVersionV3,
+			State:          internalpb.ImportJobState_Uncommitted,
+			AutoCommit:     false,
+			Vchannels:      []string{"v0"},
+			ReadyVchannels: []string{"v0"},
+		},
+	}))
+	checker.processJob(2)
+	require.Equal(t, internalpb.ImportJobState_Uncommitted, im.GetJob(ctx, 2).GetState())
+
+	// V2 job passed to processJob must be ignored so V3 handlers never mutate V2 state.
+	require.NoError(t, im.AddJob(ctx, &Job{
+		ImportJob: &datapb.ImportJob{
+			JobID:          3,
+			CollectionID:   2,
+			Version:        internalpb.ImportVersion_ImportVersionV2,
+			State:          internalpb.ImportJobState_Pending,
+			Vchannels:      []string{"v0"},
+			ReadyVchannels: []string{"v0"},
+			Files:          []*internalpb.ImportFile{{Id: 1}},
+		},
+	}))
+	checker.processJob(3)
+	require.Equal(t, internalpb.ImportJobState_Pending, im.GetJob(ctx, 3).GetState())
+	require.Empty(t, im.GetTaskByJob(ctx, 3))
+}
+
+func TestImportCheckerV3CommitBroadcastTransientErrorDoesNotSpin(t *testing.T) {
+	ctx := context.Background()
+	im := newTestImportMeta(t)
+
+	var commitCalls atomic.Int32
+	firstCalled := make(chan struct{})
+	var firstOnce sync.Once
+
+	checker := NewImportCheckerV3(ctx, nil, nil, nil, im, nil, ImportCheckerHooks{
+		CommitImport: func(callCtx context.Context, job ImportJob) error {
+			// Mirror Server.broadcastCommitImportMessage when SegmentChangeEnabled=true:
+			// persist CommitBroadcastStarted in-place before returning a transient broadcast error.
+			if err := im.UpdateJob(callCtx, job.GetJobID(), UpdateJobCommitBroadcastStarted); err != nil {
+				return err
+			}
+			commitCalls.Add(1)
+			firstOnce.Do(func() { close(firstCalled) })
+			return merr.WrapErrServiceUnavailable("transient broadcast failure")
+		},
+	}).(*importCheckerV3)
+	checker.workers = 2
+
+	// Direct event-filter assertion: flipping CommitBroadcastStarted in-place must not dirty the job.
+	before := &Job{ImportJob: &datapb.ImportJob{
+		JobID: 1, CollectionID: 2, Version: internalpb.ImportVersion_ImportVersionV3,
+		State: internalpb.ImportJobState_Uncommitted, AutoCommit: true,
+		Vchannels: []string{"v0"}, ReadyVchannels: []string{"v0"},
+	}}
+	after := before.Clone()
+	UpdateJobCommitBroadcastStarted(after)
+	checker.onImportEvent(JobChangeEvent{Before: before, After: after})
+	checker.workMu.Lock()
+	dirtied := checker.dirty.Contain(1)
+	checker.workMu.Unlock()
+	require.False(t, dirtied, "in-place CommitBroadcastStarted update must not dirty the job")
+
+	require.NoError(t, im.AddJob(ctx, before))
+
+	oldInterval := Params.DataCoordCfg.ImportCheckIntervalHigh.SwapTempValue("60")
+	defer Params.DataCoordCfg.ImportCheckIntervalHigh.SwapTempValue(oldInterval)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		checker.Start()
+	}()
+	defer func() {
+		checker.Close()
+		<-done
+		checker.wg.Wait()
+	}()
+
+	select {
+	case <-firstCalled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for CommitImport")
+	}
+
+	// Wait until the worker releases job 1; dirty must remain empty and CommitImport runs once.
+	require.Eventually(t, func() bool {
+		checker.workMu.Lock()
+		defer checker.workMu.Unlock()
+		return checker.running.Len() == 0 && checker.dirty.Len() == 0
+	}, time.Second, 5*time.Millisecond)
+	require.Equal(t, int32(1), commitCalls.Load())
+	require.True(t, im.GetJob(ctx, 1).GetCommitBroadcastStarted())
+}
+
+func TestImportCheckerV3StartupCleansUpFailedJobWhileGCRollbackBlocked(t *testing.T) {
+	ctx := context.Background()
+	im := newTestImportMeta(t)
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+
+	// Job 1 is an expired Failed manual-commit job whose rollback broadcast parks
+	// runGCLoop on a collection lock.
+	gcJob := &Job{
+		ImportJob: &datapb.ImportJob{
+			JobID:        1,
+			CollectionID: 2,
+			Version:      internalpb.ImportVersion_ImportVersionV3,
+			State:        internalpb.ImportJobState_Failed,
+			AutoCommit:   false,
+			CleanupTs:    tsoutil.ComposeTSByTime(time.Now().Add(-time.Hour)),
+		},
+	}
+	gcJob.markObjCleaned()
+	require.NoError(t, im.AddJob(ctx, gcJob))
+
+	// Job 2 simulates a Failed V3 job restored on startup whose InProgress
+	// ReshardTask was not yet marked Failed before crash. Even while runGCLoop is
+	// parked on Job 1's rollback, the startup scan must hand Job 2 to workers.
+	require.NoError(t, im.AddJob(ctx, &Job{
+		ImportJob: &datapb.ImportJob{
+			JobID:        2,
+			CollectionID: 3,
+			Version:      internalpb.ImportVersion_ImportVersionV3,
+			State:        internalpb.ImportJobState_Failed,
+			Reason:       "simulated crash before task cleanup",
+			CleanupTs:    tsoutil.ComposeTSByTime(time.Now().Add(24 * time.Hour)),
+		},
+	}))
+	require.NoError(t, im.AddTask(ctx, newReshardTask(&datapb.ReshardTask{
+		JobId:  2,
+		TaskId: 20,
+		State:  datapb.ImportTaskStateV2_InProgress,
+		NodeId: 100,
+	}, im, nil, nil)))
+
+	gcBlocked := make(chan struct{})
+	releaseGC := make(chan struct{})
+	var gcOnce sync.Once
+	hooks := ImportCheckerHooks{
+		GetReplicationRole: func(context.Context) (replicateutil.Role, bool, error) {
+			return replicateutil.RolePrimary, true, nil
+		},
+		RollbackImport: func(_ context.Context, job ImportJob) error {
+			if job.GetJobID() == 1 {
+				gcOnce.Do(func() { close(gcBlocked) })
+				<-releaseGC
+			}
+			return errors.New("transient rollback error")
+		},
+	}
+
+	oldLow := Params.DataCoordCfg.ImportCheckIntervalLow.SwapTempValue("0.05")
+	defer Params.DataCoordCfg.ImportCheckIntervalLow.SwapTempValue(oldLow)
+	oldHigh := Params.DataCoordCfg.ImportCheckIntervalHigh.SwapTempValue("60")
+	defer Params.DataCoordCfg.ImportCheckIntervalHigh.SwapTempValue(oldHigh)
+
+	checker := NewImportCheckerV3(ctx, mt, nil, nil, im, nil, hooks).(*importCheckerV3)
+	checker.workers = 1
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		checker.Start()
+	}()
+	defer func() {
+		close(releaseGC)
+		checker.Close()
+		<-done
+		checker.wg.Wait()
+	}()
+
+	select {
+	case <-gcBlocked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for runGCLoop to park on Job 1 rollback")
+	}
+
+	require.Eventually(t, func() bool {
+		return im.GetTask(ctx, 20).GetState() == datapb.ImportTaskStateV2_Failed
+	}, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestImportCheckerV3RetriesFailedJobTaskCleanupOnTransientError(t *testing.T) {
+	ctx := context.Background()
+	catalog := mocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil).Maybe()
+
+	var failSaveAttempts atomic.Int32
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskV3Type)).RunAndReturn(mocks.OnSaved(
+		func(_ context.Context, task *datapb.PreImportTaskV3) error {
+			if task.GetState() == datapb.ImportTaskStateV2_Failed && failSaveAttempts.Add(1) == 1 {
+				return errors.New("transient catalog error")
+			}
+			return nil
+		}))
+
+	im, err := NewImportMeta(ctx, catalog, nil, nil)
+	require.NoError(t, err)
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+
+	require.NoError(t, im.AddJob(ctx, &Job{
+		ImportJob: &datapb.ImportJob{
+			JobID:        1,
+			CollectionID: 2,
+			Version:      internalpb.ImportVersion_ImportVersionV3,
+			State:        internalpb.ImportJobState_Failed,
+			Reason:       "failed with transient UpdateTask error",
+			CleanupTs:    tsoutil.ComposeTSByTime(time.Now().Add(24 * time.Hour)),
+		},
+	}))
+	require.NoError(t, im.AddTask(ctx, newPreImportTaskV3(&datapb.PreImportTaskV3{
+		JobId:  1,
+		TaskId: 10,
+		State:  datapb.ImportTaskStateV2_Pending,
+	}, im)))
+
+	// Disable GC loop by setting a huge low interval; retry must come solely from
+	// the state-machine loop's retrying set.
+	oldLow := Params.DataCoordCfg.ImportCheckIntervalLow.SwapTempValue("3600")
+	defer Params.DataCoordCfg.ImportCheckIntervalLow.SwapTempValue(oldLow)
+	oldHigh := Params.DataCoordCfg.ImportCheckIntervalHigh.SwapTempValue("0.05")
+	defer Params.DataCoordCfg.ImportCheckIntervalHigh.SwapTempValue(oldHigh)
+
+	checker := NewImportCheckerV3(ctx, mt, nil, nil, im, nil, ImportCheckerHooks{}).(*importCheckerV3)
+	checker.workers = 1
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		checker.Start()
+	}()
+	defer func() {
+		checker.Close()
+		<-done
+		checker.wg.Wait()
+	}()
+
+	require.Eventually(t, func() bool {
+		return im.GetTask(ctx, 10).GetState() == datapb.ImportTaskStateV2_Failed
+	}, 2*time.Second, 10*time.Millisecond)
+	require.GreaterOrEqual(t, failSaveAttempts.Load(), int32(2))
+	require.Eventually(t, func() bool {
+		checker.workMu.Lock()
+		defer checker.workMu.Unlock()
+		return checker.retrying.Len() == 0
+	}, time.Second, 5*time.Millisecond)
 }

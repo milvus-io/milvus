@@ -20,12 +20,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
+	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 )
 
@@ -142,7 +146,57 @@ func TestCompactionCandidateAndSelectability(t *testing.T) {
 
 			require.Equal(t, test.wantCandidate, policy.IsNormalManualCompactionCandidate(mt, segment))
 			require.Equal(t, test.wantShared, policy.IsSharedCompactionSelectable(mt, segment))
-			require.Equal(t, test.wantMix, policy.IsMixCompactionSelectable(segment))
+			require.Equal(t, test.wantMix, policy.IsMixCompactionSelectable(mt, segment))
 		})
 	}
+}
+
+func TestPKLookupMixSelection(t *testing.T) {
+	mt, dm, err := index.NewMemoryMetaWithIndex(t)
+	require.NoError(t, err)
+	mt.AddCollection(&meta.CollectionInfo{ID: 1, Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "id", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+	}}})
+	seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 3, CollectionID: 1, NumOfRows: 5, Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed,
+	})
+	require.False(t, policy.IsMixCompactionSelectable(mt, seg))
+	dm.IndexMeta.UpdateSegmentIndex(&model.SegmentIndex{
+		CollectionID: 1, SegmentID: 3, IndexID: -100, BuildID: 5,
+		IndexType: "STL_SORT", IndexState: commonpb.IndexState_Finished, IndexFileKeys: []string{"0"},
+	})
+	require.True(t, policy.IsMixCompactionSelectable(mt, seg))
+	seg.IsInvisible = true
+	require.False(t, policy.IsMixCompactionSelectable(mt, seg))
+}
+
+func TestPKLookupSortFallback(t *testing.T) {
+	mt, dm, err := index.NewMemoryMetaWithIndex(t)
+	require.NoError(t, err)
+	coll := &meta.CollectionInfo{ID: 1, Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+	}}}
+	mt.AddCollection(coll)
+	seg := meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 3, CollectionID: 1, PartitionID: 2, InsertChannel: "ch-1", NumOfRows: 5, Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed})
+	require.NoError(t, mt.AddSegment(t.Context(), seg))
+	handler := meta.NewNMockHandler(t)
+	handler.EXPECT().GetCollection(mock.Anything, int64(1)).Return(coll, nil)
+	single := policy.NewSingleCompactionPolicy(mt, dm.IndexMeta, meta.NewMockAllocator(t), handler)
+	key := &meta.Params.DataCoordCfg.SegmentPKReadyPolicy
+	previous := key.SwapTempValue("either")
+	t.Cleanup(func() { key.SwapTempValue(previous) })
+	check := func(want bool) {
+		t.Helper()
+		require.Equal(t, want, single.TriggerSegmentSortCompaction(t.Context(), 3) != nil)
+		_, _, visible, _, err := single.TriggerOneCollection(t.Context(), 1, false)
+		require.NoError(t, err)
+		require.Equal(t, want, len(visible) == 1)
+	}
+	check(false)
+	for _, state := range []commonpb.IndexState{commonpb.IndexState_InProgress, commonpb.IndexState_Retry, commonpb.IndexState_Failed} {
+		dm.IndexMeta.UpdateSegmentIndex(&model.SegmentIndex{CollectionID: 1, SegmentID: 3, IndexID: -100, BuildID: 5, IndexType: "STL_SORT", IndexState: state})
+		check(state == commonpb.IndexState_Failed)
+	}
+	key.SwapTempValue("pk_indexed")
+	check(false)
 }

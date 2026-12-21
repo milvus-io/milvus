@@ -47,7 +47,7 @@ R4 is the dominant gap. The most common vector-search analytics requests — "fo
 1. **ES semantics alignment.** Each level follows ES `multi_terms` (flat tuple keys per level). Hierarchy is expressed via a recursive `sub_group` just like ES nested `terms`.
 2. **Zero segcore rewrite for hierarchy.** Segcore keeps a single, flat composite-key contract; nested execution is reconstructed at the proxy. This is the same trade-off ES itself makes when splitting aggregation responsibilities between shards and the coordinator.
 3. **Strict layer isolation.** Segcore and the QN/Delegator know nothing about metrics, ordering, or levels. The proxy owns the entire aggregation model.
-4. **Reuse the query aggregation framework.** Metric accumulators (`AggregateBase`, type checking) already exist in `internal/agg/`. This MEP extends their use to the search path without reinventing them.
+4. **Reuse the query aggregation framework.** Search uses the logical aggregates and type checking in `internal/agg/`. Each invocation of the shared Core allocates one state column per physical aggregate, indexed by bucket ID.
 5. **Honest approximation.** Where exact semantics are incompatible with ANN early-stop, document the approximation and expose a tunable knob rather than pretend to be exact. Elasticsearch itself already operates this way at the shard level.
 
 ## Public Interfaces
@@ -289,11 +289,11 @@ func (c *SearchAggregationComputer) Compute() ([][]*AggBucketResult, error)
 
 1. group key canonicalization → bucket map insert
 2. `Count` increment (used by `order: _count`)
-3. Per-metric `AggregateBase.Update` for the alias set at that level
+3. Recording the source row index and dense bucket ID for metric inputs
 4. Top-K heap push if `TopHits` is configured
 5. `[]RowRef` collection (only if the level has a `sub_group`)
 
-After the sweep, finalize each bucket's metrics, apply `order`, truncate to `Size`, and recurse into `sub_group` with the per-bucket `[]RowRef`. The recursion is bounded by the user's `GroupBy` tree depth.
+After the sweep, `Core.Aggregate` passes projected input columns and row and bucket indices to each physical operator once per batch. Each logical operator finalizes its projected state columns through a borrowed `BatchView`. The computer maps the results to bucket aliases. Then apply `order`, truncate to `Size`, and recurse into `sub_group` with the per-bucket `[]RowRef`. The recursion is bounded by the user's `GroupBy` tree depth.
 
 #### 5.4.3 Pipeline integration
 
@@ -306,12 +306,12 @@ Metrics are accumulated at the proxy over the rows that reached the proxy from Q
 #### 5.5.1 Reuse vs new code
 
 **Reused from `internal/agg/`:**
-- `AggregateBase` interface, `SumAggregate`, `CountAggregate`, `MinAggregate`, `MaxAggregate`.
+- `LogicalAggregate` interface, `SumAggregate`, `CountAggregate`, `MinAggregate`, `MaxAggregate`.
 - Type check rules from `internal/agg/type_check.go`.
-- `FieldValue` / `FieldAccessor` for physical field reads.
+- `Core.BindInputs` for borrowed metric columns and compact nullable indices.
 
 **New in `search_agg/`:**
-- `bucketState` — pairs per-bucket `AggregateBase`s with the top-K heap and recursion rows.
+- `bucketState` — keeps the bucket ID, key, count, top-K heap and recursion rows.
 - `_score` synthetic source — reads `SearchResults.Scores[rowIdx]` instead of a segcore field, so metrics like `avg(_score)` / `max(_score)` work end-to-end. Restricted to `avg / max / min / sum` in Phase 1.
 - Metric proto (see §6) and response serialization.
 

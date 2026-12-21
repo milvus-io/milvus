@@ -16,6 +16,9 @@
 
 #include "storage/AsyncLoadExecutor.h"
 #include "index/test_utils/IndexCacheTestUtils.h"
+#include "index/test_utils/TestArtifactIO.h"
+#include "index/vector/VectorLoadExecution.h"
+#include "folly/system/ThreadName.h"
 
 #include <gtest/gtest.h>
 #include <array>
@@ -647,9 +650,12 @@ TEST_F(LegacyIndexLoadTest, SyncMaterializationUsesDirectIO) {
     storage::V1RemoteSource source(context_, paths, {});
     source.SetLoadContext(proto::common::LoadPriority::LOW, {});
     const auto old_mode = storage::FileWriter::GetMode();
-    auto restore =
-        folly::makeGuard([&] { storage::FileWriter::SetMode(old_mode); });
-    storage::FileWriter::SetMode(storage::FileWriter::WriteMode::DIRECT);
+    auto restore = folly::makeGuard([&] {
+        storage::FileWriter::Configure(old_mode,
+                                       storage::FileWriter::GetBufferSize());
+    });
+    storage::FileWriter::Configure(storage::FileWriter::WriteMode::DIRECT,
+                                   storage::FileWriter::GetBufferSize());
     auto read = [](const std::string& path) {
         std::ifstream input(path, std::ios::binary);
         return std::vector<uint8_t>(std::istreambuf_iterator<char>(input), {});
@@ -1706,6 +1712,67 @@ TEST_F(LegacyIndexLoadTest, MidReadCancellationDrainsThenRetriesSameSlot) {
     }
 }
 
+TEST(VectorLoadExecutionTest, SkipOperationCancelledWhileQueued) {
+    struct CancelOnDispatch : folly::Executor {
+        folly::CancellationSource source;
+
+        void
+        add(folly::Func task) override {
+            source.requestCancellation();
+            task();
+        }
+    } executor;
+    bool called = false;
+    auto task = RunVectorEngineTask(&executor, [&] { called = true; });
+    EXPECT_THROW(folly::coro::blockingWait(folly::coro::co_withCancellation(
+                     executor.source.getToken(), std::move(task))),
+                 SegcoreError);
+    EXPECT_FALSE(called);
+}
+
+TEST(VectorLoadExecutionTest, SyncWarmupReusesCallerAndLazyPinUsesMiddle) {
+    TestArtifactData data;
+    for (bool warmup : {true, false}) {
+        auto cache = TestIndexCacheConfig();
+        if (!warmup) {
+            cache.meta.cache_warmup_policy =
+                CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+        }
+        const auto caller = std::this_thread::get_id();
+        std::thread::id worker;
+        std::string name;
+        auto load = [&](storage::FileSource&,
+                        const storage::LoadOptions&,
+                        bool async,
+                        folly::Executor* executor)
+            -> folly::coro::Task<std::unique_ptr<KnowhereEngine>> {
+            EXPECT_TRUE(async);
+            auto deserialize = [&] {
+                worker = std::this_thread::get_id();
+                name = folly::getCurrentThreadName().value_or("");
+                throw std::runtime_error("deserialize failed");
+            };
+            co_await RunVectorEngineTask(executor, deserialize);
+            co_return nullptr;
+        };
+        auto attempt = [&] {
+            auto slot = CreateVectorSlot(
+                {std::make_shared<TestArtifactSource>(data), true},
+                {},
+                cache,
+                nullptr,
+                load);
+            slot->PinAllCells(nullptr).get();
+        };
+        EXPECT_THROW(attempt(), std::runtime_error);
+        if (warmup) {
+            EXPECT_EQ(worker, caller);
+        } else {
+            EXPECT_TRUE(name.starts_with("MIDD_SEGC_POOL")) << name;
+        }
+    }
+}
+
 TEST_F(LegacyIndexLoadTest, VectorHeapAndMmapPreserveNullableAndAllNullRows) {
     for (bool all_null : {false, true}) {
         for (bool mmap : {false, true}) {
@@ -1731,14 +1798,14 @@ TEST_F(LegacyIndexLoadTest, VectorHeapAndMmapPreserveNullableAndAllNullRows) {
                 all_null
                     ? std::vector<float>{}
                     : std::vector<float>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
-            const VectorBuildInput<float> input{
+            VectorBuildInput<float> input{
                 .physical_values = values,
                 .logical_rows = 4,
                 .physical_rows = all_null ? 0 : 3,
                 .dim = 4,
                 .parent_validity = ValidityView::FromExpanded(validity.data()),
             };
-            Persist(*std::move(*builder).Build(input));
+            Persist(*std::move(*builder).Build(std::move(input)));
             auto options = Options(adapted.params, mmap);
             LoadResourceRequest base{};
             base.final_memory_cost = 128;
@@ -1800,7 +1867,7 @@ TEST_F(LegacyIndexLoadTest, EmptyEmbeddingListsKeepValidParentRows) {
     ASSERT_NE(builder, nullptr);
     const std::array<bool, 3> validity{true, false, true};
     const std::array<size_t, 3> offsets{0, 0, 0};
-    const VectorBuildInput<float> input{
+    VectorBuildInput<float> input{
         .physical_values = {},
         .logical_rows = 3,
         .physical_rows = 0,
@@ -1808,7 +1875,7 @@ TEST_F(LegacyIndexLoadTest, EmptyEmbeddingListsKeepValidParentRows) {
         .parent_validity = ValidityView::FromExpanded(validity.data()),
         .embedding_offsets = std::span<const size_t>(offsets),
     };
-    Persist(*std::move(*builder).Build(input));
+    Persist(*std::move(*builder).Build(std::move(input)));
     // Check the writer separately: the loader also accepts the 3.0 sentinel.
     auto persisted = Run(storage::V1RemoteSource::OpenAsync(
         context_, paths_, Options(adapted.params, false)));
@@ -2040,7 +2107,7 @@ TEST_F(LegacyIndexLoadTest,
     // knowhere build itself still runs under the element-level metric from
     // the build params, as it did then.
     auto build_legacy = [&](const Config& params,
-                            const VectorBuildInput<float>& input) {
+                            VectorBuildInput<float>&& input) {
         VectorMemBuilder<float> builder(
             DataType::VECTOR_FLOAT,
             params.at(INDEX_TYPE).get<std::string>(),
@@ -2048,7 +2115,7 @@ TEST_F(LegacyIndexLoadTest,
             knowhere::Version::GetCurrentVersion().VersionNumber(),
             dim,
             params);
-        Persist(*std::move(builder).Build(input));
+        Persist(*std::move(builder).Build(std::move(input)));
     };
     auto load =
         [&](const Config& params, bool mmap, const std::string& family) {
@@ -2116,7 +2183,7 @@ TEST_F(LegacyIndexLoadTest,
                     } else {
                         offsets = {0, 2, 2, 2, 3};
                     }
-                    const VectorBuildInput<float> input{
+                    VectorBuildInput<float> input{
                         .physical_values = values,
                         .logical_rows = 4,
                         .physical_rows = empty ? 0 : 3,
@@ -2127,7 +2194,7 @@ TEST_F(LegacyIndexLoadTest,
                                 : ValidityView{},
                         .embedding_offsets = std::span<const size_t>(offsets),
                     };
-                    build_legacy(adapted.params, input);
+                    build_legacy(adapted.params, std::move(input));
 
                     auto reader = load(adapted.params, mmap, adapted.family);
                     const auto* vectors =

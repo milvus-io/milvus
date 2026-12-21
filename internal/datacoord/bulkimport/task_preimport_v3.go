@@ -27,7 +27,9 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/json"
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	importcommon "github.com/milvus-io/milvus/internal/util/importutilv2/common"
+	"github.com/milvus-io/milvus/internal/util/importutilv2/parquet"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -47,6 +49,7 @@ var _ ImportTask = (*preImportV3Task)(nil)
 // hashing and carries no hashed bucket stats.
 type preImportV3Task struct {
 	task atomic.Pointer[datapb.PreImportTaskV3]
+	mode atomic.Pointer[preImportMode]
 
 	importMeta ImportMeta
 	tr         *timerecord.TimeRecorder
@@ -114,25 +117,48 @@ func (p *preImportV3Task) GetTaskState() taskcommon.State {
 	return taskcommon.FromImportState(p.GetState())
 }
 
-// GetTaskSlot reports one slot. The count-only preimport reads only the
-// metadata of a parquet or numpy file (the footer or the header, bounded by
-// dataCoord.import.parquetFooterMaxSize) and, for a backup job, walks the object
-// list for sizes. A JSON or CSV file has no row count in its metadata and is
-// scanned through one read buffer (see GetTaskResource).
+// GetTaskSlot charges one legacy slot. Resource scheduling distinguishes
+// metadata reads from full scans in GetTaskResource.
 func (p *preImportV3Task) GetTaskSlot() int64 {
 	return 1
 }
 
-// GetTaskResource prices the count-only preimport at one base read buffer per
-// file, as the V2 preimport is priced. The worker counts every file of the task
-// at once, and a JSON or CSV file is scanned through a reader with a
-// dataNode.import.readBufferSizeInMB buffer. Parquet, numpy and backup files
-// hold no buffer, so they are over-priced; the price looks only at the task's
-// own file count, without resolving the files. A CSV reader checks its buffer
-// every few rows and can overshoot it; that is not modeled.
+// A pending scan has no decoded measurement. All files share one task budget.
 func (p *preImportV3Task) GetTaskResource() taskcommon.Resource {
-	base := Params.DataNodeCfg.ImportBaseBufferSize.GetAsInt64()
-	return taskresource.PreImport(int64(len(p.GetV3FileStats())) * base)
+	if metadataOnly, hasParquet := p.metadataMode(); metadataOnly {
+		if hasParquet {
+			// The ranged GET and Arrow destination coexist during the copy.
+			return taskresource.PreImportV3Metadata(parquet.FooterMaxSize())
+		}
+		return taskresource.PreImportV3Metadata(0)
+	}
+	return taskresource.PreImportV3Scan(p.task.Load().GetSegmentTargetBytes())
+}
+
+type preImportMode struct {
+	metadataOnly, hasParquet bool
+}
+
+// Resolve the frozen input files, independent of any statistics returned
+// by a previous attempt. Unresolved or mixed inputs keep the scan budget.
+func (p *preImportV3Task) metadataMode() (bool, bool) {
+	if mode := p.mode.Load(); mode != nil {
+		return mode.metadataOnly, mode.hasParquet
+	}
+	if p.importMeta == nil {
+		return false, false
+	}
+	job := p.importMeta.GetJob(context.TODO(), p.GetJobID())
+	if job == nil {
+		return false, false
+	}
+	files := preImportV3Files(p, job)
+	if len(files) == 0 || len(files) != len(p.GetV3FileStats()) {
+		return false, false
+	}
+	metadataOnly, hasParquet := importutilv2.PreImportV3Metadata(files, job.GetOptions())
+	p.mode.Store(&preImportMode{metadataOnly: metadataOnly, hasParquet: hasParquet})
+	return metadataOnly, hasParquet
 }
 
 func (p *preImportV3Task) SetTaskTime(timeType taskcommon.TimeType, time time.Time) {
@@ -175,6 +201,7 @@ func (p *preImportV3Task) setNodeID(nodeID int64) {
 
 func (p *preImportV3Task) setV3FileStats(fileStats []*datapb.ImportV3FileStats) {
 	p.task.Load().FileStats = fileStats
+	p.mode.Store(nil)
 }
 
 func (p *preImportV3Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
@@ -193,7 +220,8 @@ func (p *preImportV3Task) CreateTaskOnWorker(nodeID int64, cluster session.Clust
 		p.Fail(err.Error())
 		return
 	}
-	err = cluster.CreatePreImportV3(nodeID, req, p.GetTaskSlot(), resource)
+	req.ReadBasisBytes = taskresource.BoundedSegmentBasis(0, p.task.Load().GetSegmentTargetBytes())
+	err = cluster.CreatePreImportV3(nodeID, req, req.GetTaskSlot(), resource)
 	if err != nil {
 		mlog.Warn(context.TODO(), "preimport v3 failed", WrapTaskLog(p, mlog.Err(err))...)
 		// Raw transport errors are not terminal and retry; a deterministic
@@ -302,6 +330,7 @@ func (p *preImportV3Task) Clone() ImportTask {
 		times:      p.times,
 	}
 	cloned.task.Store(typeutil.Clone(p.task.Load()))
+	cloned.mode.Store(p.mode.Load())
 	return cloned
 }
 

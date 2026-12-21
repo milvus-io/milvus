@@ -17,6 +17,7 @@
 #include "common/CGoCatch.h"
 #include "storage/storage_c.h"
 
+#include <algorithm>
 #include <exception>
 #include <memory>
 #include <string>
@@ -159,12 +160,11 @@ InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config) {
             rate_config.max_burst_bps);
         milvus::storage::LocalFileIOPool::GetInstance().Configure(
             c_disk_write_config.nr_threads);
-        milvus::storage::FileWriter::SetMode(mode);
-        if (mode == milvus::storage::FileWriter::WriteMode::DIRECT) {
-            // SetBufferSize normalizes the configured size and alignment.
-            milvus::storage::FileWriter::SetBufferSize(
-                c_disk_write_config.buffer_size_kb * 1024);
-        }
+        using milvus::storage::FileWriter;
+        const auto buffer_kib =
+            std::min<uint64_t>(c_disk_write_config.buffer_size_kb,
+                               FileWriter::MAX_BUFFER_SIZE / 1024);
+        FileWriter::Configure(mode, buffer_kib * 1024);
         // configure rate limiter
         milvus::storage::io::WriteRateLimiter::GetInstance().Configure(
             c_disk_write_config.rate_limiter_config.refill_period_us,
@@ -274,31 +274,6 @@ int32_t
 GetLoonReaderThreadPoolSize() {
     return static_cast<int32_t>(
         milvus_storage::ThreadPoolHolder::GetParallelism());
-}
-
-CStatus
-InitIndexBuildReadWindow(int64_t window_bytes) {
-    try {
-        if (window_bytes < 0) {
-            return milvus::FailureCStatus(
-                milvus::ConfigInvalid,
-                "index build read window must be non-negative");
-        }
-        // milvus-storage validates reader.record_batch_max_size in
-        // [1, 4GB]; reject out-of-range here so a bad config fails at
-        // init/update time instead of at the first build task.
-        constexpr int64_t kMaxWindowBytes = 4LL * 1024 * 1024 * 1024;
-        if (window_bytes > kMaxWindowBytes) {
-            return milvus::FailureCStatus(
-                milvus::ConfigInvalid,
-                "index build read window must not exceed 4GB");
-        }
-        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
-            .SetIndexBuildReadWindow(window_bytes);
-        return milvus::SuccessCStatus();
-    } catch (std::exception& e) {
-        return milvus::FailureCStatus(&e);
-    }
 }
 
 CStatus
@@ -419,4 +394,10 @@ InitCredentialBrokerPolicy(const char* endpoints_json) {
     } catch (std::exception& e) {
         return milvus::FailureCStatus(&e);
     }
+}
+
+CStatus
+InitExternalServerIdentityPolicy(bool allowed) {
+    ::SetExternalServerIdentityAllowed(allowed);
+    return milvus::SuccessCStatus();
 }

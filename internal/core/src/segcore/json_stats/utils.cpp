@@ -305,11 +305,19 @@ JsonStatsMeta::Deserialize(const std::string& json_str) {
 }
 
 std::unordered_map<std::string, std::set<std::string>>
-JsonStatsMeta::DeserializeToKeyFieldMap(const std::string& json_str) {
+JsonStatsMeta::DeserializeToKeyFieldMap(const std::string& json_str,
+                                        bool* preserves_empty_strings) {
     std::unordered_map<std::string, std::set<std::string>> key_field_map;
 
     try {
         nlohmann::json root = nlohmann::json::parse(json_str);
+
+        if (preserves_empty_strings != nullptr) {
+            const auto capability = root.find(META_KEY_PRESERVES_EMPTY_STRINGS);
+            *preserves_empty_strings = capability != root.end() &&
+                                       capability->is_number_integer() &&
+                                       capability->get<int64_t>() == 1;
+        }
 
         auto it = root.find(META_KEY_LAYOUT_TYPE_MAP);
         if (it != root.end()) {
