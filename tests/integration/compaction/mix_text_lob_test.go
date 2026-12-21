@@ -50,6 +50,8 @@ func (s *MixTextLOBSuite) SetupSuite() {
 	s.WithMilvusConfig(p.CommonCfg.UseLoonFFI.Key, "true")
 	s.WithMilvusConfig(p.QuotaConfig.FlushLimitEnabled.Key, "false")
 	s.WithMilvusConfig(p.DataNodeCfg.TextInlineThreshold.Key, "8")
+	// The merge-sort path requires physically sorted inputs, even with a PK lookup index available.
+	s.WithMilvusConfig(p.DataCoordCfg.SegmentPKReadyPolicy.Key, "sorted")
 	s.WithMilvusConfig(p.DataNodeCfg.UseMergeSort.Key, "true")
 	s.WithMilvusConfig(p.DataNodeCfg.BinLogMaxSize.Key, "65536")
 	s.WithMilvusConfig(p.DataCoordCfg.SegmentMaxSize.Key, "1")
