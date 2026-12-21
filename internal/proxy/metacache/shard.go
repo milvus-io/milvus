@@ -196,20 +196,22 @@ type metaCachePolicy struct {
 
 func loadMetaCachePolicy() metaCachePolicy {
 	cfg := &paramtable.Get().ProxyCfg
-	if !cfg.MetaCacheEvictionEnabled.GetAsBool() {
+	enabled1 := cfg.MetaCacheEvictionEnabled.GetAsBool()
+	if !enabled1 {
 		return metaCachePolicy{}
 	}
-	maxColls := cfg.MetaCacheMaxCollections.GetAsInt64()
-	// Re-check evictionEnabled after reading maxCollections so a dynamic
-	// sequence of "disable eviction first, then lower maxCollections" cannot
-	// produce a torn (enabled=true, smallCap) snapshot.
-	if !cfg.MetaCacheEvictionEnabled.GetAsBool() {
+	maxColls1 := cfg.MetaCacheMaxCollections.GetAsInt64()
+	enabled2 := cfg.MetaCacheEvictionEnabled.GetAsBool()
+	maxColls2 := cfg.MetaCacheMaxCollections.GetAsInt64()
+	if !enabled2 || maxColls1 != maxColls2 {
+		// Mid-transition config change observed; skip eviction on this write
+		// rather than evicting with a torn pair.
 		return metaCachePolicy{}
 	}
 
 	var shardMaxEntries int64
-	if maxColls > 0 {
-		shardMaxEntries = max(int64(1), maxColls/metaCacheShardCount)
+	if maxColls1 > 0 {
+		shardMaxEntries = max(int64(1), maxColls1/metaCacheShardCount)
 	}
 
 	return metaCachePolicy{
@@ -273,14 +275,18 @@ func (m *MetaCache) evictShardLocked(shard *metaCacheShard, keepID typeutil.Uniq
 
 		var evicted bool
 		if preferSmall {
-			evicted = m.evictOneFromSmallLocked(shard, keepID, ghostCap)
+			evicted, _ = m.evictOneFromSmallLocked(shard, keepID, ghostCap)
 			if !evicted {
 				evicted = m.evictOneFromMainLocked(shard, keepID)
 			}
 		} else {
 			evicted = m.evictOneFromMainLocked(shard, keepID)
 			if !evicted {
-				evicted = m.evictOneFromSmallLocked(shard, keepID, ghostCap)
+				var promoted bool
+				evicted, promoted = m.evictOneFromSmallLocked(shard, keepID, ghostCap)
+				if !evicted && promoted {
+					evicted = m.evictOneFromMainLocked(shard, keepID)
+				}
 			}
 		}
 		if !evicted {
@@ -295,14 +301,14 @@ func (m *MetaCache) evictOneFromSmallLocked(
 	shard *metaCacheShard,
 	keepID typeutil.UniqueID,
 	ghostCap int,
-) bool {
+) (evicted bool, promoted bool) {
 	skippedKeep := false
 	for shard.smallQueue.Len() > 0 {
 		elem := shard.smallQueue.Front()
 		node := elem.Value.(*cacheNode)
 		if node.info.CollID == keepID {
 			if skippedKeep || shard.smallQueue.Len() == 1 {
-				return false
+				return false, promoted
 			}
 			skippedKeep = true
 			shard.smallQueue.MoveToBack(elem)
@@ -313,14 +319,15 @@ func (m *MetaCache) evictOneFromSmallLocked(
 			node.freq.Store(0)
 			node.queueKind = queueMain
 			node.elem = shard.mainQueue.PushBack(node)
+			promoted = true
 			continue
 		}
 		victimID := node.info.CollID
 		shard.ghost.add(victimID, ghostCap)
 		m.evictCollectionEntryLocked(shard, victimID, metrics.MetaCacheEvictReasonCap)
-		return true
+		return true, promoted
 	}
-	return false
+	return false, promoted
 }
 
 func (m *MetaCache) evictOneFromMainLocked(

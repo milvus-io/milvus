@@ -352,6 +352,57 @@ func TestS3FIFO_HotMainQueueEviction(t *testing.T) {
 		assertCacheInvariants(t, cache)
 	})
 
+	t.Run("small promotion to main retries main eviction under cap 1", func(t *testing.T) {
+		saveMetaCacheParams(t, map[string]string{
+			cfg.MetaCacheEvictionEnabled.Key: "true",
+			cfg.MetaCacheMaxCollections.Key:  "64", // 1 entry per shard
+		})
+
+		ids := idsForShard(0, 2)
+		byName := map[string]typeutil.UniqueID{
+			"A": ids[0],
+			"B": ids[1],
+		}
+
+		root := mocks.NewMockMixCoordClient(t)
+		root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).RunAndReturn(
+			func(_ context.Context, req *milvuspb.DescribeCollectionRequest, _ ...grpc.CallOption) (*milvuspb.DescribeCollectionResponse, error) {
+				name := req.GetCollectionName()
+				return makeDescribeResp("default", name, byName[name], 4), nil
+			},
+		)
+
+		cache, err := NewMetaCache(root)
+		require.NoError(t, err)
+		defer cache.Close()
+
+		ctx := t.Context()
+		// Exact 4-step sequence: A, B, B, A.
+		// After A, B, B: A is in ghost and B is in Small with freq=1.
+		// Re-reading A hits ghost -> inserts A(keepID) into Main; preferSmall is false,
+		// Main only has keepID, Small promotes B to Main (freq=0), and eviction must
+		// retry Main to evict B instead of breaking with 2 entries.
+		for _, name := range []string{"A", "B", "B", "A"} {
+			id, err := cache.GetCollectionID(ctx, "default", name)
+			require.NoError(t, err)
+			require.Equal(t, byName[name], id)
+		}
+
+		shard := &cache.shards[0]
+		shard.mu.RLock()
+		shardLen := len(shard.collections)
+		queueLen := shard.smallQueue.Len() + shard.mainQueue.Len()
+		_, aAlive := shard.collections[ids[0]]
+		_, bAlive := shard.collections[ids[1]]
+		shard.mu.RUnlock()
+
+		require.Equal(t, 1, shardLen, "shard must strictly obey cap 1 after Small->Main promotion")
+		require.Equal(t, 1, queueLen, "queue count must strictly equal 1")
+		require.True(t, aAlive, "newly re-inserted keepID A must survive")
+		require.False(t, bAlive, "promoted B must be evicted on Main retry")
+		assertCacheInvariants(t, cache)
+	})
+
 	t.Run("all hot main queue dynamic cap reduction hits low watermark", func(t *testing.T) {
 		const (
 			initialShardCap = 20
@@ -579,15 +630,17 @@ func TestMetaCache_DisableEvictionThenLowerCapNoTornRead(t *testing.T) {
 		}()
 
 		// Concurrent fill on shard 0 must never observe torn (enabled=true, maxCollections=64).
+		fillErrCh := make(chan error, 1)
 		go func() {
 			defer wg.Done()
 			<-startCh
 			_, fillErr := cache.GetCollectionID(ctx, "default", triggerName)
-			require.NoError(t, fillErr)
+			fillErrCh <- fillErr
 		}()
 
 		close(startCh)
 		wg.Wait()
+		require.NoError(t, <-fillErrCh)
 
 		shard.mu.RLock()
 		gotLen := len(shard.collections)
