@@ -318,11 +318,6 @@ type ImportReq struct {
 	Options        map[string]string `json:"options"`
 }
 
-const (
-	autoCommitTrue  = "true"
-	autoCommitFalse = "false"
-)
-
 func (req *ImportReq) UnmarshalJSON(data []byte) error {
 	type importReqAlias struct {
 		DbName         string             `json:"dbName"`
@@ -339,16 +334,15 @@ func (req *ImportReq) UnmarshalJSON(data []byte) error {
 	options := make(map[string]string, len(decoded.Options))
 	for key, value := range decoded.Options {
 		if value == nil {
-			if key == importutilv2.AutoCommitKey {
-				return merr.WrapErrParameterInvalidMsg("options.%s must be one of %q or %q", importutilv2.AutoCommitKey, autoCommitTrue, autoCommitFalse)
-			}
 			options[key] = ""
-			continue
+		} else {
+			options[key] = *value
 		}
-		if key == importutilv2.AutoCommitKey && strings.ToLower(*value) != autoCommitTrue && strings.ToLower(*value) != autoCommitFalse {
-			return merr.WrapErrParameterInvalidMsg("options.%s must be one of %q or %q", importutilv2.AutoCommitKey, autoCommitTrue, autoCommitFalse)
+		if key == importutilv2.AutoCommitKey {
+			if err := importutilv2.ValidateAutoCommit(options[key]); err != nil {
+				return err
+			}
 		}
-		options[key] = *value
 	}
 
 	req.DbName = decoded.DbName
