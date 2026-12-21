@@ -5,6 +5,7 @@ import (
 
 	"go.opentelemetry.io/otel/codes"
 
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -52,6 +53,12 @@ func (b *broadcasterWithRK) Broadcast(ctx context.Context, msg message.Broadcast
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
+		if IsBroadcastTaskNotCreated(err) && status.AsStreamingError(err).IsOnShutdown() {
+			// Classify pre-registration shutdown rejections as retriable service
+			// unavailability for coordinator callers while preserving the inner
+			// StreamingError and ErrBroadcastTaskNotCreated marker via Unwrap().
+			err = merr.WrapErrServiceUnavailableErr(err, "broadcast unavailable")
+		}
 		return nil, err
 	}
 	return result, nil
