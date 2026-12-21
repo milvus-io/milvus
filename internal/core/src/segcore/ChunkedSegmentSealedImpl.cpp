@@ -1233,6 +1233,26 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
                    "non-null schema and runtime");
     }
 
+    bool
+    HasIndex(FieldId field_id) const override {
+        return HasIndexFromState(*state_, field_id);
+    }
+
+    std::shared_ptr<const SkipIndex>
+    GetSkipIndex() const override {
+        return state_->runtime->skip_index;
+    }
+
+    bool
+    HasJsonIndex(FieldId field_id) const override {
+        return HasJsonIndexFromState(*state_, field_id);
+    }
+
+    cachinglayer::PinWrapper<index::TextMatchIndex*>
+    GetTextIndex(OpContext* op_ctx, FieldId field_id) const override {
+        return GetTextIndexFromState(state_, op_ctx, field_id);
+    }
+
     const FieldMeta&
     GetFieldMeta(FieldId field_id) const override {
         return (*state_->schema)[field_id];
@@ -1358,6 +1378,14 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
         return state_->schema;
     }
 
+    static const SealedReadSnapshot*
+    Checked(const SegmentReadSnapshot* snapshot) {
+        auto* sealed = dynamic_cast<const SealedReadSnapshot*>(snapshot);
+        AssertInfo(sealed != nullptr,
+                   "read_snapshot_ is not a sealed segment read snapshot");
+        return sealed;
+    }
+
     // Plain (non-virtual) accessor so the enclosing segment's ToPublishedState
     // can rebind the concrete published state. The facade itself stays opaque.
     const std::shared_ptr<const PublishedSegmentState>&
@@ -1385,19 +1413,19 @@ ChunkedSegmentSealedImpl::CaptureReadSnapshot() const {
 }
 
 std::shared_ptr<const ChunkedSegmentSealedImpl::PublishedSegmentState>
+ChunkedSegmentSealedImpl::StateForRead(
+    const SegmentReadSnapshot* snapshot) const {
+    return snapshot ? SealedReadSnapshot::Checked(snapshot)->GetPublishedState()
+                    : CapturePublishedState();
+}
+
+std::shared_ptr<const ChunkedSegmentSealedImpl::PublishedSegmentState>
 ChunkedSegmentSealedImpl::ToPublishedState(
     const std::shared_ptr<const SegmentReadSnapshot>& snapshot) {
     if (!snapshot) {
         return nullptr;
     }
-    // A non-SealedReadSnapshot would make the pointer reinterpretation below
-    // invalid. Sealed reads always come from CaptureReadSnapshot, so the
-    // downcast both guards every call site (including the export paths that
-    // bypass FillTargetEntry's cross-segment assertion) and yields direct
-    // access to the concrete state.
-    auto* sealed = dynamic_cast<const SealedReadSnapshot*>(snapshot.get());
-    AssertInfo(sealed != nullptr,
-               "read_snapshot_ is not a sealed segment read snapshot");
+    auto* sealed = SealedReadSnapshot::Checked(snapshot.get());
     // Alias constructor: shares the snapshot's shared_ptr control block (one
     // ref-count bump), so the concrete state stays owned by
     // SealedReadSnapshot::state_ for the request lifetime — no separate
@@ -2406,7 +2434,14 @@ ChunkedSegmentSealedImpl::PublishRuntimeStateLocked(
 cachinglayer::PinWrapper<index::TextMatchIndex*>
 ChunkedSegmentSealedImpl::GetTextIndex(milvus::OpContext* op_ctx,
                                        FieldId field_id) const {
-    auto snapshot = CapturePublishedState();
+    return GetTextIndexFromState(CapturePublishedState(), op_ctx, field_id);
+}
+
+cachinglayer::PinWrapper<index::TextMatchIndex*>
+ChunkedSegmentSealedImpl::GetTextIndexFromState(
+    const std::shared_ptr<const PublishedSegmentState>& snapshot,
+    OpContext* op_ctx,
+    FieldId field_id) {
     auto runtime = snapshot != nullptr ? snapshot->runtime : nullptr;
     if (runtime == nullptr) {
         ThrowInfo(milvus::ErrorCode::TextIndexNotFound,
@@ -3676,12 +3711,13 @@ ChunkedSegmentSealedImpl::ApplyFieldValidDataByRange(
     FieldId field_id,
     int64_t logical_offset,
     int64_t count,
-    TargetBitmapView valid_result) const {
+    TargetBitmapView valid_result,
+    const SegmentReadSnapshot* read_snapshot) const {
     if (count == 0) {
         return;
     }
 
-    auto snapshot = CapturePublishedState();
+    auto snapshot = StateForRead(read_snapshot);
     auto& field_meta = snapshot->schema->operator[](field_id);
     if (!field_meta.is_nullable()) {
         return;
@@ -3734,12 +3770,13 @@ ChunkedSegmentSealedImpl::ApplyFieldValidDataByOffsets(
     FieldId field_id,
     const int64_t* offsets,
     int64_t count,
-    TargetBitmapView valid_result) const {
+    TargetBitmapView valid_result,
+    const SegmentReadSnapshot* read_snapshot) const {
     if (count == 0) {
         return;
     }
 
-    auto snapshot = CapturePublishedState();
+    auto snapshot = StateForRead(read_snapshot);
     auto& field_meta = snapshot->schema->operator[](field_id);
     if (!field_meta.is_nullable()) {
         return;
@@ -4670,13 +4707,15 @@ ChunkedSegmentSealedImpl::CheckSearchFromState(
 }
 
 void
-ChunkedSegmentSealedImpl::search_pks(BitsetType& bitset,
-                                     const std::vector<PkType>& pks,
-                                     milvus::OpContext* op_ctx) const {
+ChunkedSegmentSealedImpl::search_pks(
+    BitsetType& bitset,
+    const std::vector<PkType>& pks,
+    milvus::OpContext* op_ctx,
+    const SegmentReadSnapshot* read_snapshot) const {
     if (pks.empty()) {
         return;
     }
-    auto snapshot = CapturePublishedState();
+    auto snapshot = StateForRead(read_snapshot);
     auto runtime = snapshot->runtime;
     BitsetTypeView bitset_view(bitset);
 
@@ -4924,11 +4963,13 @@ ChunkedSegmentSealedImpl::search_batch_pks(
 }
 
 void
-ChunkedSegmentSealedImpl::pk_range(milvus::OpContext* op_ctx,
-                                   proto::plan::OpType op,
-                                   const PkType& pk,
-                                   BitsetTypeView& bitset) const {
-    auto snapshot = CapturePublishedState();
+ChunkedSegmentSealedImpl::pk_range(
+    milvus::OpContext* op_ctx,
+    proto::plan::OpType op,
+    const PkType& pk,
+    BitsetTypeView& bitset,
+    const SegmentReadSnapshot* read_snapshot) const {
+    auto snapshot = StateForRead(read_snapshot);
     auto runtime = snapshot->runtime;
     // See Contain() — same zero-storage pk2offset fast path.
     if (runtime != nullptr && runtime->virtual_pk2offset != nullptr) {
@@ -4982,13 +5023,15 @@ ChunkedSegmentSealedImpl::search_sorted_pk_range(
 }
 
 void
-ChunkedSegmentSealedImpl::pk_binary_range(milvus::OpContext* op_ctx,
-                                          const PkType& lower_pk,
-                                          bool lower_inclusive,
-                                          const PkType& upper_pk,
-                                          bool upper_inclusive,
-                                          BitsetTypeView& bitset) const {
-    auto snapshot = CapturePublishedState();
+ChunkedSegmentSealedImpl::pk_binary_range(
+    milvus::OpContext* op_ctx,
+    const PkType& lower_pk,
+    bool lower_inclusive,
+    const PkType& upper_pk,
+    bool upper_inclusive,
+    BitsetTypeView& bitset,
+    const SegmentReadSnapshot* read_snapshot) const {
+    auto snapshot = StateForRead(read_snapshot);
     auto runtime = snapshot->runtime;
     // See Contain() — same zero-storage pk2offset fast path.
     if (runtime != nullptr && runtime->virtual_pk2offset != nullptr) {
@@ -7023,7 +7066,7 @@ ChunkedSegmentSealedImpl::HasIndex(FieldId field_id) const {
 
 bool
 ChunkedSegmentSealedImpl::HasIndexFromState(const PublishedSegmentState& state,
-                                            FieldId field_id) const {
+                                            FieldId field_id) {
     if (!SystemProperty::Instance().IsSystem(field_id) &&
         !field_exists_in_schema(state.schema, field_id)) {
         return false;
@@ -7034,11 +7077,16 @@ ChunkedSegmentSealedImpl::HasIndexFromState(const PublishedSegmentState& state,
 
 bool
 ChunkedSegmentSealedImpl::HasJsonIndex(FieldId field_id) const {
+    return HasJsonIndexFromState(*CapturePublishedState(), field_id);
+}
+
+bool
+ChunkedSegmentSealedImpl::HasJsonIndexFromState(
+    const PublishedSegmentState& state, FieldId field_id) {
     // Typed JSON-path indexes remain distinct from the
     // scalar/vector/binlog readiness bitsets, but their ownership now follows
     // the published runtime snapshot.
-    auto runtime = CaptureRuntimeResourceState();
-    for (const auto& index : runtime->json_indices) {
+    for (const auto& index : state.runtime->json_indices) {
         if (index.field_id == field_id) {
             return true;
         }
@@ -7171,10 +7219,13 @@ ChunkedSegmentSealedImpl::GetFieldDataType(milvus::FieldId field_id) const {
 }
 
 void
-ChunkedSegmentSealedImpl::search_ids(BitsetType& bitset,
-                                     const IdArray& id_array,
-                                     milvus::OpContext* op_ctx) const {
-    auto schema_snapshot = CaptureSchemaSnapshot();
+ChunkedSegmentSealedImpl::search_ids(
+    BitsetType& bitset,
+    const IdArray& id_array,
+    milvus::OpContext* op_ctx,
+    const SegmentReadSnapshot* read_snapshot) const {
+    auto schema_snapshot = read_snapshot ? read_snapshot->get_schema_snapshot()
+                                         : CaptureSchemaSnapshot();
     auto field_id =
         schema_snapshot->get_primary_field_id().value_or(FieldId(-1));
     AssertInfo(field_id.get() != -1, "Primary key is -1");
@@ -7184,7 +7235,7 @@ ChunkedSegmentSealedImpl::search_ids(BitsetType& bitset,
     std::vector<PkType> pks(ids_size);
     ParsePksFromIDs(pks, data_type, id_array);
 
-    this->search_pks(bitset, pks, op_ctx);
+    this->search_pks(bitset, pks, op_ctx, read_snapshot);
 }
 
 SegcoreError

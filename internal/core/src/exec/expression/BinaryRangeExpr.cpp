@@ -1177,7 +1177,8 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForPk(EvalCtx& context) {
                                   expr_->lower_inclusive_,
                                   upper_pk,
                                   expr_->upper_inclusive_,
-                                  cache_view);
+                                  cache_view,
+                                  snapshot_);
     }
 
     auto res = MoveOrSliceBitmap(
@@ -1327,7 +1328,7 @@ PhyBinaryRangeFilterExpr::PrefetchRawData() {
                            U>;
     H lower_val = GetValueWithCastNumber<H>(expr_->lower_val_);
     H upper_val = GetValueWithCastNumber<H>(expr_->upper_val_);
-    auto skip_index = segment_->GetSkipIndex();
+    auto skip_index = GetSkipIndex();
 
     std::vector<int64_t> chunks_may_hit;
     for (size_t i = RawDataPrefetchStartChunk(); i < num_data_chunk_; ++i) {
@@ -1342,7 +1343,7 @@ PhyBinaryRangeFilterExpr::PrefetchRawData() {
         }
     }
 
-    segment_->prefetch_chunks(op_ctx_, field_id_, chunks_may_hit);
+    PrefetchChunks(field_id_, chunks_may_hit);
 }
 }  // namespace exec
 }  // namespace milvus

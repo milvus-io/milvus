@@ -230,7 +230,8 @@ PhyNullExpr::ExecVectorNull(OffsetVector* input) {
                                                field_id_,
                                                offsets.data(),
                                                offsets.size(),
-                                               TargetBitmapView(valid_res));
+                                               TargetBitmapView(valid_res),
+                                               snapshot_);
         return BuildNullResult(std::move(valid_res));
     }
 
@@ -241,7 +242,8 @@ PhyNullExpr::ExecVectorNull(OffsetVector* input) {
                                          field_id_,
                                          current_data_global_pos_,
                                          batch_size,
-                                         TargetBitmapView(valid_res));
+                                         TargetBitmapView(valid_res),
+                                         snapshot_);
     current_data_global_pos_ += batch_size;
     return BuildNullResult(std::move(valid_res));
 }
