@@ -52,3 +52,24 @@ func TestFailedLoadCache(t *testing.T) {
 	err = GlobalFailedLoadCache.Get(colID)
 	assert.Equal(t, commonpb.ErrorCode_Success, merr.Status(err).ErrorCode)
 }
+
+func TestFailedLoadCacheRecordRelease(t *testing.T) {
+	const colID = int64(1)
+	cache := NewFailedLoadCache()
+
+	cache.RecordRelease(colID, "load collection timeout")
+	err := cache.Get(colID)
+	assert.ErrorIs(t, err, merr.ErrServiceInternal)
+	assert.Contains(t, err.Error(), "load collection timeout")
+
+	// the cause that a failed task recorded is more precise and is kept
+	cache.Remove(colID)
+	cache.Put(colID, merr.WrapErrServiceMemoryLimitExceeded(0, 0))
+	cache.RecordRelease(colID, "load collection timeout")
+	assert.ErrorIs(t, cache.Get(colID), merr.ErrServiceMemoryLimitExceeded)
+	assert.Len(t, cache.records[colID], 1)
+
+	// not initialized, as in unit tests of other packages
+	var none *FailedLoadCache
+	assert.NotPanics(t, func() { none.RecordRelease(colID, "ignored") })
+}

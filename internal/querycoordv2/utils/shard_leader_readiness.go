@@ -179,7 +179,6 @@ func ShardLeaderReadinessByResourceGroup(
 	if m.CalculateLoadPercentage(ctx, collectionID) < 0 {
 		// Defense in depth, not a tolerance this function can promise --
 		// see the matching note in LoadPercentageByResourceGroup.
-		// GlobalFailedLoadCache is the LAST piece initQueryCoord wires and
 		// Get dereferences a nil receiver; Server's entry point gates on
 		// CheckHealthy, and this check only keeps a direct utils-level
 		// caller from panicking.

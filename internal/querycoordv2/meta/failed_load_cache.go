@@ -99,6 +99,18 @@ func (l *FailedLoadCache) Put(collectionID int64, err error) {
 	)
 }
 
+// RecordRelease records why QueryCoord itself is about to drop the load meta of
+// a collection or of some of its partitions, for example on a load timeout.
+// Without a record a missing load meta means that nobody loaded the collection.
+// A record that is already there tells the cause more precisely, so it is kept.
+// Call it before the meta is removed.
+func (l *FailedLoadCache) RecordRelease(collectionID int64, reason string) {
+	if l == nil || l.Get(collectionID) != nil {
+		return
+	}
+	l.Put(collectionID, merr.WrapErrServiceInternalMsg("%s", reason))
+}
+
 func (l *FailedLoadCache) Remove(collectionID int64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
