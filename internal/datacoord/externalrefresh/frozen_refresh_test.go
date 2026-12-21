@@ -47,32 +47,53 @@ type frozenBatchCatalog struct {
 	writes       int
 }
 
-func (c *frozenBatchCatalog) SaveExternalCollectionRefreshJob(ctx context.Context, job *datapb.ExternalCollectionRefreshJob) error {
-	if err := c.StubCatalog.SaveExternalCollectionRefreshJob(ctx, job); err != nil {
-		return err
+func (c *frozenBatchCatalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	if metastore.Writes(actions, metastore.SegmentType) {
+		var saves []*datapb.SegmentInfo
+		var deletes []*datapb.SegmentInfo
+		for _, action := range actions {
+			seg, ok := action.Entry.(*datapb.SegmentInfo)
+			if !ok {
+				continue
+			}
+			if action.Type == metastore.ActionDelete {
+				deletes = append(deletes, seg)
+			} else {
+				saves = append(saves, seg)
+			}
+		}
+		for _, s := range deletes {
+			delete(c.durable, s.GetID())
+		}
+		if len(saves) > 0 {
+			c.writes++
+			for _, s := range saves {
+				if c.failAfterIDs == nil || c.failAfterIDs[s.GetID()] {
+					c.durable[s.GetID()] = proto.Clone(s).(*datapb.SegmentInfo)
+				}
+			}
+			if c.failAfterIDs != nil {
+				return merr.WrapErrServiceUnavailableMsg("partial catalog write")
+			}
+		}
+		return nil
 	}
-	if c.failJobSave != nil {
-		return c.failJobSave
-	}
-	return nil
-}
-
-func (c *frozenBatchCatalog) AlterSegments(_ context.Context, segments []*datapb.SegmentInfo, _ ...metastore.BinlogsIncrement) error {
-	c.writes++
-	for _, s := range segments {
-		if c.failAfterIDs == nil || c.failAfterIDs[s.GetID()] {
-			c.durable[s.GetID()] = proto.Clone(s).(*datapb.SegmentInfo)
+	if len(actions) == 1 && actions[0].Type != metastore.ActionDelete {
+		if job, ok := actions[0].Entry.(*datapb.ExternalCollectionRefreshJob); ok {
+			if err := c.StubCatalog.SaveExternalCollectionRefreshJob(ctx, job); err != nil {
+				return err
+			}
+			if c.failJobSave != nil {
+				return c.failJobSave
+			}
+			return nil
 		}
 	}
-	if c.failAfterIDs != nil {
-		return merr.WrapErrServiceUnavailableMsg("partial catalog write")
-	}
-	return nil
+	return c.StubCatalog.Update(ctx, actions...)
 }
 
-func (c *frozenBatchCatalog) DropSegment(_ context.Context, s *datapb.SegmentInfo) error {
-	delete(c.durable, s.GetID())
-	return nil
+func (c *frozenBatchCatalog) UpdateAtomic(ctx context.Context, actions ...metastore.UpdateAction) error {
+	return c.Update(ctx, actions...)
 }
 
 const frozenTestJob = int64(99)

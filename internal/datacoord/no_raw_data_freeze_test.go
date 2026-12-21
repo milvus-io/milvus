@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/stats"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -347,7 +348,7 @@ func TestValidateNoRawDataFreezeGates(t *testing.T) {
 			s.meta.Segments.SetSegment(1, seg)
 			require.NoError(t, im.AddSegmentIndex(t.Context(), noRawDataFreezeBuild(1, 10, 101, commonpb.IndexState_Finished, "HNSW", true, false)))
 			for _, task := range tasks {
-				require.NoError(t, s.meta.Catalog.SaveStatsTask(t.Context(), task))
+				require.NoError(t, s.meta.Catalog.Update(t.Context(), metastore.SaveStatsTask(task)))
 			}
 			stm, err := stats.NewStatsTaskMeta(t.Context(), s.meta.Catalog)
 			require.NoError(t, err)
@@ -412,7 +413,7 @@ func TestValidateNoRawDataFreezeGates(t *testing.T) {
 			s.meta.Segments.SetSegment(1, seg)
 			require.NoError(t, im.AddSegmentIndex(t.Context(), noRawDataFreezeBuild(1, 10, 101, commonpb.IndexState_Finished, "HNSW", true, false)))
 			for _, task := range tasks {
-				require.NoError(t, s.meta.Catalog.SaveStatsTask(t.Context(), task))
+				require.NoError(t, s.meta.Catalog.Update(t.Context(), metastore.SaveStatsTask(task)))
 			}
 			stm, err := stats.NewStatsTaskMeta(t.Context(), s.meta.Catalog)
 			require.NoError(t, err)
@@ -473,7 +474,7 @@ func TestValidateNoRawDataFreezeGates(t *testing.T) {
 			server := newJSONServer(nil, nil)
 			seg := server.meta.GetSegment(ctx, 1).Clone()
 			seg.IsInvisible = true
-			require.NoError(t, server.meta.Catalog.AddSegment(ctx, seg.SegmentInfo))
+			require.NoError(t, server.meta.Catalog.Update(ctx, metastore.AddSegment(seg.SegmentInfo)...))
 			server.meta.Segments.SetSegment(seg.GetID(), seg)
 			group := &model.SegmentChangeGroup{
 				GroupID: 42, CollectionID: 1, PartitionID: 1, NewSegmentIDs: []int64{seg.GetID()},

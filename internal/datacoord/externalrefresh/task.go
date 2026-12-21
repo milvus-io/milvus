@@ -680,7 +680,7 @@ func commitFrozenRefreshSegments(ctx context.Context, mt *meta.Meta, collectionI
 func abortFrozenRefreshSegments(ctx context.Context, mt *meta.Meta, collectionID, jobID int64, fallbackBaselineIDs []int64, fallbackNewSegments []*datapb.SegmentInfo) error {
 	for _, seg := range fallbackNewSegments {
 		if mt.Catalog != nil && mt.GetSegment(ctx, seg.GetID()) == nil {
-			if err := mt.Catalog.DropSegment(ctx, seg); err != nil {
+			if err := metastore.DropSegment(ctx, mt.Catalog, seg); err != nil {
 				return err
 			}
 		}
