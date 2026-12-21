@@ -285,6 +285,11 @@ type MetaCache struct {
 	// right after each bounded shard eviction batch releases its locks.
 	testHookAfterTrimBatch func()
 
+	// testHookBeforeTrimShardLock, when non-nil (tests only), runs in runTrimLoop
+	// after the read-only fast path decides to clear stale trim state and before
+	// acquiring shard.mu.Lock().
+	testHookBeforeTrimShardLock func()
+
 	// On-demand background trimmer state (leaf lock; zero idle goroutines).
 	trimGen       atomic.Uint64
 	trimMu        sync.Mutex

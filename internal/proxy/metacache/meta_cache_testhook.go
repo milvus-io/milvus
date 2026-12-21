@@ -321,3 +321,8 @@ func (m *MetaCache) SetAfterTrimBatchHookForTest(h func()) func() {
 	m.testHookAfterTrimBatch = h
 	return func() { m.testHookAfterTrimBatch = nil }
 }
+
+func (m *MetaCache) SetBeforeTrimShardLockHookForTest(h func()) func() {
+	m.testHookBeforeTrimShardLock = h
+	return func() { m.testHookBeforeTrimShardLock = nil }
+}

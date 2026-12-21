@@ -2325,11 +2325,13 @@ func TestMetaCache_DynamicRaiseDisableZeroClearsStaleTrimState(t *testing.T) {
 
 			shard0 := &cache.shards[0]
 			shard0.mu.Lock()
-			require.Equal(t, 64, len(shard0.collections))
-			require.Equal(t, int64(1), shard0.trimTarget)
+			pausedLen := len(shard0.collections)
+			pausedTarget := shard0.trimTarget
 			// Simulate non-zero zeroEvictBatches accumulated before the dynamic switch.
 			shard0.zeroEvictBatches = 2
 			shard0.mu.Unlock()
+			require.Equal(t, 64, pausedLen)
+			require.Equal(t, int64(1), pausedTarget)
 
 			// Apply the dynamic config switch while paused between batches, then release.
 			sc.midSwitch()
@@ -2363,4 +2365,185 @@ func TestMetaCache_DynamicRaiseDisableZeroClearsStaleTrimState(t *testing.T) {
 			assertCacheInvariants(t, cache)
 		})
 	}
+}
+
+func TestMetaCache_TrimShardLockReReadsLatestPolicyAndGen(t *testing.T) {
+	MockPublishedSchemaForTest(t)
+	cfg := &paramtable.Get().ProxyCfg
+	// Start at cap=200/shard (12800 total, lowWatermark=190).
+	saveMetaCacheParams(t, map[string]string{
+		cfg.MetaCacheEvictionEnabled.Key: "true",
+		cfg.MetaCacheMaxCollections.Key:  fmt.Sprintf("%d", 200*metaCacheShardCount),
+	})
+
+	ids := idsForShard(0, 170)
+	byName := make(map[string]typeutil.UniqueID, len(ids))
+	for i, id := range ids {
+		byName[fmt.Sprintf("race_gen_%d", i)] = id
+	}
+
+	root := mocks.NewMockMixCoordClient(t)
+	root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, req *milvuspb.DescribeCollectionRequest, _ ...grpc.CallOption) (*milvuspb.DescribeCollectionResponse, error) {
+			name := req.GetCollectionName()
+			return makeDescribeResp("default", name, byName[name], 4), nil
+		},
+	)
+
+	cache, err := NewMetaCache(root)
+	require.NoError(t, err)
+
+	var cleanupHook func()
+	defer func() {
+		if cleanupHook != nil {
+			cleanupHook()
+		}
+	}()
+	defer cache.Close()
+
+	// Seed 163 collections in shard 0 with stale trimTarget from an older generation
+	// so runTrimLoop under (cap=200, gen=g) sees !needsTrim && hasTrimState == true
+	// and enters the shard.mu.Lock() stale-cleanup path.
+	for i := 0; i < 163; i++ {
+		cache.SeedCollectionForTest("default", fmt.Sprintf("race_gen_%d", i), ids[i])
+	}
+	shard0 := &cache.shards[0]
+	shard0.mu.Lock()
+	shard0.trimTarget = 190
+	shard0.trimGen = cache.trimGen.Load() + 999 // force mismatch with current gen g
+	shard0.mu.Unlock()
+
+	var pausedOnce atomic.Bool
+	beforeLockHit := make(chan struct{})
+	releaseBeforeLock := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseBeforeLock) }) }
+	defer release()
+
+	cleanupHook = cache.SetBeforeTrimShardLockHookForTest(func() {
+		if pausedOnce.CompareAndSwap(false, true) {
+			close(beforeLockHit)
+			select {
+			case <-releaseBeforeLock:
+			case <-cache.stopCh:
+			}
+		}
+	})
+
+	// Trigger runTrimLoop under old (cap=200, gen=g) and pause right before shard0.mu.Lock().
+	cache.scheduleTrim()
+	select {
+	case <-beforeLockHit:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "timed out waiting for before-shard-lock hook")
+	}
+
+	// While runTrimLoop holds stale pre-lock snapshot (cap=200, gen=g):
+	// 1. Dynamically lower maxCollections to 6400 (cap=100, wm=95, gen=g+1).
+	paramtable.Get().Save(cfg.MetaCacheMaxCollections.Key, fmt.Sprintf("%d", 100*metaCacheShardCount))
+	newGen := cache.trimGen.Load()
+	// 2. Real inline fill adds the 164th entry and runs batch 1 (164 -> 100),
+	//    writing (trimGen=g+1, trimTarget=95) on shard 0.
+	_, err = cache.GetCollectionID(t.Context(), "default", "race_gen_163")
+	require.NoError(t, err)
+
+	shard0.mu.RLock()
+	lenAfterFill := len(shard0.collections)
+	genAfterFill := shard0.trimGen
+	targetAfterFill := shard0.trimTarget
+	shard0.mu.RUnlock()
+	require.Equal(t, 100, lenAfterFill)
+	require.Equal(t, newGen, genAfterFill)
+	require.Equal(t, int64(95), targetAfterFill)
+
+	// Release paused runTrimLoop: inside shard0.mu.Lock() it must re-read (cap=100, gen=g+1),
+	// preserve (trimGen=g+1, trimTarget=95), never roll trimGen backward, and converge to 95
+	// with zero subsequent fills.
+	release()
+	require.Eventually(t, func() bool {
+		shard0.mu.RLock()
+		n := len(shard0.collections)
+		target := shard0.trimTarget
+		gen := shard0.trimGen
+		shard0.mu.RUnlock()
+		return n == 95 && target == 0 && gen >= newGen && !isTrimmerRunningForTest(cache)
+	}, 5*time.Second, 5*time.Millisecond, "stale pre-lock cleanup must not clobber newer gen trimTarget; shard must converge to 95")
+
+	assertCacheInvariants(t, cache)
+}
+
+func TestMetaCache_SameGenDDLBelowTrimTargetClearsState(t *testing.T) {
+	MockPublishedSchemaForTest(t)
+	cfg := &paramtable.Get().ProxyCfg
+	saveMetaCacheParams(t, map[string]string{
+		cfg.MetaCacheEvictionEnabled.Key: "true",
+		cfg.MetaCacheMaxCollections.Key:  fmt.Sprintf("%d", 100*metaCacheShardCount), // cap=100, wm=95
+	})
+
+	ids := idsForShard(0, 170)
+	byName := make(map[string]typeutil.UniqueID, len(ids))
+	for i, id := range ids {
+		byName[fmt.Sprintf("ddl_wm_%d", i)] = id
+	}
+
+	root := mocks.NewMockMixCoordClient(t)
+	root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, req *milvuspb.DescribeCollectionRequest, _ ...grpc.CallOption) (*milvuspb.DescribeCollectionResponse, error) {
+			name := req.GetCollectionName()
+			return makeDescribeResp("default", name, byName[name], 4), nil
+		},
+	)
+
+	cache, err := NewMetaCache(root)
+	require.NoError(t, err)
+	defer cache.Close()
+
+	for i := 0; i < 164; i++ {
+		cache.SeedCollectionForTest("default", fmt.Sprintf("ddl_wm_%d", i), ids[i])
+	}
+
+	// Run batch 1 manually: 164 -> 100 with active trimTarget=95 at current trimGen.
+	shard0 := &cache.shards[0]
+	cache.idxMu.Lock()
+	shard0.mu.Lock()
+	evicted, rem := cache.evictShardBoundedLocked(shard0, 0, evictBatchLimit, evictScanBudget)
+	lenAfter1 := len(shard0.collections)
+	targetAfter1 := shard0.trimTarget
+	shard0.mu.Unlock()
+	cache.idxMu.Unlock()
+	require.Equal(t, evictBatchLimit, evicted)
+	require.True(t, rem)
+	require.Equal(t, 100, lenAfter1)
+	require.Equal(t, int64(95), targetAfter1)
+
+	// Before batch 2, same-gen DDL drops 5 live collections down to 95 (<= trimTarget).
+	removed := 0
+	for i := 0; i < 164 && removed < 5; i++ {
+		if len(cache.RemoveCollectionsByID(t.Context(), ids[i])) > 0 {
+			removed++
+		}
+	}
+	require.Equal(t, 5, removed)
+
+	// Schedule trimmer: must see curLen==95 <= trimTarget==95 and clear stale trimTarget to 0.
+	cache.scheduleTrim()
+	require.Eventually(t, func() bool {
+		shard0.mu.RLock()
+		target := shard0.trimTarget
+		zeros := shard0.zeroEvictBatches
+		shard0.mu.RUnlock()
+		return target == 0 && zeros == 0 && !isTrimmerRunningForTest(cache)
+	}, 5*time.Second, 5*time.Millisecond, "same-gen DDL reaching low watermark must clear trimTarget")
+
+	// Inserting 1 new collection (95 -> 96 <= 100) must NOT trigger unnecessary eviction.
+	_, err = cache.GetCollectionID(t.Context(), "default", "ddl_wm_164")
+	require.NoError(t, err)
+
+	shard0.mu.RLock()
+	finalLen := len(shard0.collections)
+	finalTarget := shard0.trimTarget
+	shard0.mu.RUnlock()
+	require.Equal(t, 96, finalLen, "insert from 95 -> 96 (<= cap 100) must not trigger spurious eviction")
+	require.Zero(t, finalTarget)
+	assertCacheInvariants(t, cache)
 }
