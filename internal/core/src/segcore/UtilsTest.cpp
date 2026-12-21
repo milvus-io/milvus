@@ -35,6 +35,7 @@
 #include "segcore/InsertRecord.h"
 #include "segcore/Record.h"
 #include "segcore/Utils.h"
+#include "storage/Util.h"
 
 TEST(Util_Segcore, UpperBound) {
     using milvus::Timestamp;
@@ -378,6 +379,27 @@ TEST(UtilSegcore, CheckCancellationCancelAfterCheck) {
     // Second check should throw
     EXPECT_THROW(CheckCancellation(&op_ctx, 123, "TestOperation"),
                  SegcoreError);
+}
+
+TEST(UtilSegcore, LoadFieldDatasFromRemotePreCancelled) {
+    using namespace milvus;
+    using namespace milvus::segcore;
+
+    folly::CancellationSource source;
+    source.requestCancellation();
+    auto channel = std::make_shared<FieldDataChannel>();
+
+    LoadFieldDatasFromRemote({"/nonexistent_remote_file"},
+                             channel,
+                             proto::common::LoadPriority::HIGH,
+                             source.getToken());
+
+    try {
+        (void)storage::CollectFieldDataChannel(channel);
+        FAIL() << "expected ErrorCode::FollyCancel";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
+    }
 }
 
 TEST(Util_Segcore, CreateVectorDataArrayFromNullableVectors) {

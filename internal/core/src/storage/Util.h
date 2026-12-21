@@ -21,6 +21,8 @@
 #include <vector>
 #include <future>
 
+#include <folly/CancellationToken.h>
+
 #include "common/FieldData.h"
 #include "common/LoadInfo.h"
 #include "knowhere/comp/index_param.h"
@@ -185,7 +187,8 @@ GetObjectData(
     ChunkManager* remote_chunk_manager,
     const std::vector<std::string>& remote_files,
     milvus::ThreadPoolPriority priority = milvus::ThreadPoolPriority::HIGH,
-    bool is_field_data = true);
+    bool is_field_data = true,
+    folly::CancellationToken cancel_token = {});
 
 // Helper function to wait for all futures and collect exceptions
 // This ensures all background threads complete before rethrowing exception
@@ -261,6 +264,37 @@ ProcessFuturesInOrder(std::vector<std::future<T>>& futures,
     }
     if (first_exception) {
         std::rethrow_exception(first_exception);
+    }
+}
+
+// Best-effort drain for cleanup paths (catch blocks / scope guards): wait for
+// every still-valid future and swallow its exception, so that background
+// tasks referencing the caller's stack state finish before the caller
+// unwinds (see #46958). Unlike WaitAllFutures, this never throws — use it
+// when another exception is already propagating.
+template <typename FutureContainer>
+void
+DrainFutures(FutureContainer& futures) noexcept {
+    for (auto& future : futures) {
+        if (!future.valid()) {
+            continue;
+        }
+        try {
+            future.get();
+        } catch (...) {
+        }
+    }
+}
+
+template <typename T>
+void
+DrainFuture(std::future<T>& future) noexcept {
+    if (!future.valid()) {
+        return;
+    }
+    try {
+        future.get();
+    } catch (...) {
     }
 }
 

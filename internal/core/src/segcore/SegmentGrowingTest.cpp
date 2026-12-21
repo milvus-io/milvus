@@ -9,6 +9,8 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include <folly/CancellationToken.h>
+#include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <stddef.h>
@@ -28,6 +30,7 @@
 #include "common/Types.h"
 #include "common/Geometry.h"
 #include "common/IndexMeta.h"
+#include "common/OpContext.h"
 #include "knowhere/comp/index_param.h"
 #include "query/Plan.h"
 #include "segcore/SegmentGrowing.h"
@@ -253,6 +256,47 @@ TEST(Growing, LoadStorageV3ManifestRejectsShortRequiredRows) {
     EXPECT_EQ(segment->get_row_count(), 0);
 
     std::filesystem::remove_all(base_path);
+}
+
+TEST(Growing, LoadStorageV3ManifestPreCancelled) {
+    auto schema = std::make_shared<Schema>();
+    AddStorageV3SystemFields(schema);
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+
+    auto base_path =
+        (std::filesystem::path(TestLocalPath) / "growing_recovery_precancelled")
+            .string();
+    std::filesystem::remove_all(base_path);
+    auto cleanup =
+        folly::makeGuard([&] { std::filesystem::remove_all(base_path); });
+    milvus::test::V3SegmentTestData test_data(
+        schema, 1, 2, 1, TestLocalPath, base_path);
+
+    milvus::proto::segcore::SegmentLoadInfo load_info;
+    load_info.set_collectionid(1);
+    load_info.set_partitionid(2);
+    load_info.set_segmentid(5);
+    load_info.set_storageversion(STORAGE_V2);
+    load_info.set_num_of_rows(test_data.TotalRows());
+    load_info.set_manifest_path(test_data.ManifestPathJson());
+    load_info.set_insert_channel("by-dev-rootcoord-dml_0_1v0");
+
+    auto segment =
+        CreateGrowingSegment(schema, empty_index_meta, load_info.segmentid());
+    segment->SetLoadInfo(load_info);
+
+    folly::CancellationSource cancel_source;
+    cancel_source.requestCancellation();
+    milvus::OpContext op_ctx(cancel_source.getToken());
+    milvus::tracer::TraceContext trace_ctx;
+    try {
+        segment->Load(trace_ctx, &op_ctx);
+        FAIL() << "expected ErrorCode::FollyCancel";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
+    }
+    EXPECT_EQ(segment->get_row_count(), 0);
 }
 
 class GrowingTest
