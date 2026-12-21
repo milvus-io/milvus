@@ -378,6 +378,16 @@ class ReaderSnapshot : public SegmentReadSnapshot {
     ReaderSnapshot(SchemaPtr schema, std::shared_ptr<ChunkStorage> column)
         : schema_(std::move(schema)), column_(std::move(column)) {
     }
+    bool
+    HasPkIndex() const override {
+        return false;
+    }
+
+    bool
+    IsPrimaryField(FieldId field_id) const override {
+        return schema_->get_primary_field_id() == field_id;
+    }
+
     const FieldMeta&
     GetFieldMeta(FieldId field_id) const override {
         return (*schema_)[field_id];

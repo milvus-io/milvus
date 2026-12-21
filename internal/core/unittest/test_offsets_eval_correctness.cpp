@@ -101,6 +101,16 @@ class SkipProbeSnapshot final : public SegmentReadSnapshot {
     explicit SkipProbeSnapshot(const SegmentInternalInterface& segment)
         : segment_(segment) {
     }
+    bool
+    HasPkIndex() const override {
+        return segment_.HasPkIndex();
+    }
+
+    bool
+    IsPrimaryField(FieldId field_id) const override {
+        return schema_->get_primary_field_id() == field_id;
+    }
+
     const FieldMeta&
     GetFieldMeta(FieldId field_id) const override {
         return (*schema_)[field_id];

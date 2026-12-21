@@ -849,6 +849,19 @@ is_pk_lookup_registration(const IndexRegistration& entry) {
 }
 
 static bool
+has_pk_lookup_index(const IndexInventory& indexes, FieldId field_id) {
+    // The pk_indexed fact is the DataCoord-declared PK lookup index, not any
+    // user scalar index on the PK field: a user INVERTED/Trie index must never
+    // substitute for pk2offset (design 20261119, review #56179).
+    for (const auto& registration : indexes.Entries(field_id)) {
+        if (is_pk_lookup_registration(registration)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool
 is_scalar_or_ngram_registration(const IndexRegistration& entry) {
     return entry.kind == IndexKind::Scalar || entry.kind == IndexKind::Ngram;
 }
@@ -1107,16 +1120,7 @@ ChunkedSegmentSealedImpl::HasPkIndex(
     if (runtime == nullptr) {
         return false;
     }
-    // The pk_indexed fact is the DataCoord-declared PK lookup index, not any
-    // user scalar index on the PK field: a user INVERTED/Trie index must never
-    // substitute for pk2offset (design 20261119, review #56179).
-    for (const auto& registration :
-         runtime->indexes.Entries(primary_key_field_id_)) {
-        if (is_pk_lookup_registration(registration)) {
-            return true;
-        }
-    }
-    return false;
+    return has_pk_lookup_index(runtime->indexes, primary_key_field_id_);
 }
 
 index::IIndexReaderBasePtr
@@ -1875,6 +1879,17 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
                        state_->runtime != nullptr,
                    "sealed read snapshot must hold a published state with a "
                    "non-null field layout and runtime");
+    }
+
+    bool
+    HasPkIndex() const override {
+        const auto pk = state_->fields->get_primary_field_id();
+        return pk && has_pk_lookup_index(state_->runtime->indexes, *pk);
+    }
+
+    bool
+    IsPrimaryField(FieldId field_id) const override {
+        return state_->fields->get_primary_field_id() == field_id;
     }
 
     const FieldMeta&
