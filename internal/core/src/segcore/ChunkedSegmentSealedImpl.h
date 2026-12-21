@@ -1924,9 +1924,28 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     PublishReopenState(const SchemaPtr& sch,
                        const std::shared_ptr<const SegmentLoadInfo>& published);
 
-    bool
-    HasRawDataFromState(const PublishedSegmentState& state,
-                        FieldId field_id) const;
+    static cachinglayer::PinWrapper<index::NgramInvertedIndex*>
+    GetNgramIndexFromState(const PublishedSegmentState& state,
+                           OpContext* op_ctx,
+                           FieldId field_id);
+
+    static cachinglayer::PinWrapper<index::NgramInvertedIndex*>
+    GetNgramIndexForJsonFromState(const PublishedSegmentState& state,
+                                  OpContext* op_ctx,
+                                  FieldId field_id,
+                                  const std::string& nested_path);
+
+    static bool
+    HasRawDataFromState(const PublishedSegmentState& state, FieldId field_id);
+
+    static std::vector<PinWrapper<const index::IndexBase*>>
+    PinJsonIndexFromState(const PublishedSegmentState& state,
+                          OpContext* op_ctx,
+                          FieldId field_id,
+                          const std::string& path,
+                          DataType data_type,
+                          bool any_type,
+                          bool is_array);
 
     bool
     IndexHasRawDataFromState(const PublishedSegmentState& state,

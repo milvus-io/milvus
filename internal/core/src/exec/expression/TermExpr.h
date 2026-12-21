@@ -56,7 +56,8 @@ class PhyTermFilterExpr : public SegmentExpr {
         milvus::Timestamp timestamp,
         int64_t batch_size,
         int32_t consistency_level,
-        const query::PlanOptions& plan_options = {})
+        const query::PlanOptions& plan_options = {},
+        const segcore::SegmentReadSnapshot* snapshot = nullptr)
         : SegmentExpr(std::move(input),
                       name,
                       op_ctx,
@@ -71,7 +72,8 @@ class PhyTermFilterExpr : public SegmentExpr {
                       consistency_level,
                       false,
                       false,
-                      plan_options),
+                      plan_options,
+                      snapshot),
           expr_(expr) {
         // DetermineExecPath();
     }

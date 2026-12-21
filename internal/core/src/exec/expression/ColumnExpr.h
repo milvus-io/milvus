@@ -50,18 +50,22 @@ class PhyColumnExpr : public Expr {
                   milvus::OpContext* op_ctx,
                   const segcore::SegmentInternalInterface* segment,
                   int64_t active_count,
-                  int64_t batch_size)
+                  int64_t batch_size,
+                  const segcore::SegmentReadSnapshot* snapshot = nullptr)
         : Expr(expr->type(), std::move(input), name, op_ctx),
           segment_chunk_reader_(op_ctx, segment, active_count),
           batch_size_(batch_size),
           expr_(expr) {
-        auto schema = segment->get_schema_snapshot();
+        segment_chunk_reader_.SetSnapshot(snapshot);
+        auto schema = segment_chunk_reader_.GetSchemaSnapshot();
         auto& field_meta = (*schema)[expr_->GetColumn().field_id_];
-        pinned_index_ = PinIndex(op_ctx_, segment, field_meta);
+        pinned_index_ = PinIndex(op_ctx_, segment, snapshot, field_meta);
         is_indexed_ = pinned_index_.size() > 0;
         use_index_data_ =
             is_indexed_ &&
-            segment->HasRawData(expr_->GetColumn().field_id_.get());
+            (snapshot
+                 ? snapshot->HasRawData(expr_->GetColumn().field_id_)
+                 : segment->HasRawData(expr_->GetColumn().field_id_.get()));
         if (segment->is_chunked()) {
             num_chunk_ = use_index_data_ ? pinned_index_.size()
                                          : segment_chunk_reader_.NumChunkData(
