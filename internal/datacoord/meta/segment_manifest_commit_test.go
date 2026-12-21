@@ -799,7 +799,7 @@ func TestApplySegmentCatalogTypedFields_V3ClearsFilesWithoutMutatingInput(t *tes
 	t.Run("V3 clears Files and preserves scalars", func(t *testing.T) {
 		seg := &SegmentInfo{
 			SegmentInfo: &datapb.SegmentInfo{
-				ID: 1, StorageVersion: storage.StorageV3, ManifestPath: "manifest",
+				ID: 1, StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath("files/insert_log/1/2/3", 1),
 			},
 		}
 		applySegmentCatalogTypedFields(seg, mutation)
@@ -823,6 +823,17 @@ func TestApplySegmentCatalogTypedFields_V3ClearsFilesWithoutMutatingInput(t *tes
 		// Caller's shared mutation structs must remain untouched.
 		assert.Equal(t, []string{"files/insert_log/1/2/3/_stats/text_index.100/index.bin"}, inText.Files)
 		assert.Equal(t, []string{"shared_key_index/.managed.json_0"}, inJSON.Files)
+	})
+
+	t.Run("V3 ManifestEarliest preserves Files", func(t *testing.T) {
+		seg := &SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID: 3, StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath("files/insert_log/1/2/3", packed.ManifestEarliest),
+			},
+		}
+		applySegmentCatalogTypedFields(seg, mutation)
+		assert.Equal(t, inText.Files, seg.TextStatsLogs[100].GetFiles())
+		assert.Equal(t, inJSON.Files, seg.JsonKeyStats[101].GetFiles())
 	})
 
 	t.Run("V2 preserves Files", func(t *testing.T) {

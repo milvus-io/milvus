@@ -17,6 +17,7 @@
 package metacache
 
 import (
+	"strings"
 	"unique"
 	"unsafe"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -67,6 +69,19 @@ func preserveV3Binlogs(seg *datapb.SegmentInfo, coll *CollectionInfo) bool {
 		return true
 	}
 	return coll.IsExternal()
+}
+
+// hasCommittedV3Manifest reports whether seg carries a committed StorageV3
+// manifest revision (non-empty base_path and ver > ManifestEarliest).
+// ManifestEarliest (ver=0) is only an uncommitted placeholder for newly
+// allocated Growing segments, and malformed paths do not own committed data
+// or stats files; neither may clear runtime Binlogs or Text/JSON stats Files.
+func hasCommittedV3Manifest(seg *datapb.SegmentInfo) bool {
+	if seg.GetStorageVersion() != storage.StorageV3 || seg.GetManifestPath() == "" {
+		return false
+	}
+	base, version, err := storagev2.UnmarshalManifestPath(seg.GetManifestPath())
+	return err == nil && strings.TrimSpace(base) != "" && version > storagev2.ManifestEarliest
 }
 
 // vchannelsOf returns coll's VChannelNames, or nil for a nil coll.
@@ -136,7 +151,7 @@ func normalizeWith(seg *datapb.SegmentInfo, vchannels []string, prunable map[int
 	if p := normalizePosition(seg.DmlPosition, vchannels, copyOnWrite); p != seg.DmlPosition {
 		seg.DmlPosition = p
 	}
-	if seg.GetStorageVersion() == storage.StorageV3 && seg.GetManifestPath() != "" {
+	if hasCommittedV3Manifest(seg) {
 		if seg.GetStats() != nil && !seg.GetIsImporting() &&
 			(seg.GetState() == commonpb.SegmentState_Flushed || seg.GetState() == commonpb.SegmentState_Dropped) {
 			// Manifest-backed V3 segments do not persist per-field binlog arrays;

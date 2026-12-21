@@ -1149,7 +1149,7 @@ func validateExpectedManifestUsage(commit SegmentManifestCommit) error {
 // onto a segment clone. It is shared by the single-segment applySegmentCatalogMutation
 // and the batch publish operator so both make the exact same field-level changes.
 func applySegmentCatalogTypedFields(segment *SegmentInfo, mutation SegmentCatalogMutation) {
-	isV3 := segment.GetStorageVersion() == storage.StorageV3 && segment.GetManifestPath() != ""
+	isV3 := segment.GetStorageVersion() == storage.StorageV3 && committedFieldSizeManifest(segment.GetManifestPath())
 	// A nil entry value retires the field's stats instead of installing one,
 	// so a commit that drops a column can invalidate its text/json-key stats
 	// atomically with the manifest pointer (see CommitSegmentManifest).

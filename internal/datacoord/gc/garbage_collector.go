@@ -2877,7 +2877,11 @@ func (gc *GarbageCollector) RecycleUnusedAnalyzeFiles(ctx context.Context, signa
 }
 
 func isV3ManifestSegment(info *meta.SegmentInfo) bool {
-	return info.GetStorageVersion() == storage.StorageV3 && info.GetManifestPath() != ""
+	if info.GetStorageVersion() != storage.StorageV3 || info.GetManifestPath() == "" {
+		return false
+	}
+	base, version, err := packed.UnmarshalManifestPath(info.GetManifestPath())
+	return err == nil && strings.TrimSpace(base) != "" && version > packed.ManifestEarliest
 }
 
 // recycleUnusedTextIndexFiles load meta file info and compares OSS keys

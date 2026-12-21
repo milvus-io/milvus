@@ -46,6 +46,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 type indexTaskSuite struct {
@@ -2040,4 +2041,125 @@ func TestVectorArrayNonElementNullableThresholdAfterV3Normalization(t *testing.T
 			}
 		})
 	}
+}
+
+func TestIndexBuildTask_V3ArrayOfVectorDiskANNCarriesFieldSizeAndCompatInsertLogs(t *testing.T) {
+	paramtable.Init()
+	const (
+		collID    = int64(10)
+		partID    = int64(20)
+		segID     = int64(300)
+		fieldID   = int64(103)
+		indexID   = int64(400)
+		buildID   = int64(500)
+		groupSize = int64(64 << 20)
+	)
+	manifest := packed.MarshalManifestPath("files/insert_log/10/20/300", 1)
+	vecArrayField := &schemapb.FieldSchema{
+		FieldID:     fieldID,
+		Name:        "clips[clip_embedding1]",
+		DataType:    schemapb.DataType_ArrayOfVector,
+		ElementType: schemapb.DataType_FloatVector,
+		TypeParams: []*commonpb.KeyValuePair{
+			{Key: common.DimKey, Value: "128"},
+		},
+	}
+	schema := &schemapb.CollectionSchema{
+		Name: "struct_diskann_test",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{
+			{
+				FieldID: 102,
+				Name:    "clips",
+				Fields:  []*schemapb.FieldSchema{vecArrayField},
+			},
+		},
+	}
+
+	ms := metacache.NewMetaStore(nil)
+	ms.PutCollection(&meta.CollectionInfo{
+		ID:         collID,
+		Schema:     schema,
+		Partitions: []int64{partID},
+	})
+	ms.PutSegment(&datapb.SegmentInfo{
+		ID:             segID,
+		CollectionID:   collID,
+		PartitionID:    partID,
+		InsertChannel:  "ch1",
+		NumOfRows:      3000,
+		MaxRowNum:      3000,
+		State:          commonpb.SegmentState_Flushed,
+		Level:          datapb.SegmentLevel_L2,
+		IsSorted:       true,
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   manifest,
+		Binlogs: []*datapb.FieldBinlog{{
+			FieldID:     fieldID,
+			ChildFields: []int64{fieldID},
+			Binlogs:     []*datapb.Binlog{{LogID: 1, EntriesNum: 3000, MemorySize: groupSize}},
+		}},
+		Stats: &datapb.Statistics{
+			InsertBinlogCount:  1,
+			InsertBinlogSize:   groupSize,
+			ValidElementCounts: map[int64]int64{fieldID: 9000},
+			LoadResource: &datapb.LoadResourceStatistics{
+				ColumnGroups: []*datapb.ColumnGroupStatistics{{
+					GroupId:    fieldID,
+					FieldIds:   []int64{fieldID},
+					MemorySize: groupSize,
+				}},
+			},
+		},
+	})
+
+	cached, ok := ms.GetSegment(segID)
+	require.True(t, ok)
+	require.Empty(t, cached.GetBinlogs(), "real metacache normalization must clear V3 Binlogs")
+
+	catalog := catalogmocks.NewGenericCatalog(t)
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Maybe()
+	mt := &meta.Meta{
+		MetaStore: ms,
+		Segments:  meta.NewSegmentsInfo(ms),
+	}
+	im := createIndexMetaWithSegment(catalog, collID, partID, segID, indexID, fieldID, buildID)
+	mt.IndexCatalog = im
+	im.Indexes[collID][indexID].IndexParams = []*commonpb.KeyValuePair{
+		{Key: common.IndexTypeKey, Value: "DISKANN"},
+		{Key: common.MetricTypeKey, Value: "MAX_SIM_COSINE"},
+	}
+	segIndex, ok := im.SegmentBuildInfo.Get(buildID)
+	require.True(t, ok)
+	segIndex.NumRows = 3000
+
+	handler := meta.NewNMockHandler(t)
+	handler.EXPECT().GetCollection(mock.Anything, collID).Return(&meta.CollectionInfo{
+		ID:         collID,
+		Schema:     schema,
+		Partitions: []int64{partID},
+	}, nil).Maybe()
+	cm := mocks.NewChunkManager(t)
+	cm.EXPECT().RootPath().Return("root").Maybe()
+
+	var capturedReq *workerpb.CreateJobRequest
+	cluster := session.NewMockCluster(t)
+	cluster.EXPECT().CreateIndex(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+		func(_ int64, req *workerpb.CreateJobRequest, _ taskcommon.Resource) error {
+			capturedReq = req
+			return nil
+		},
+	).Times(1)
+
+	it := NewIndexBuildTask(segIndex, 1, mt, im, handler, cm, NewIndexEngineVersionManager())
+	it.CreateTaskOnWorker(1, cluster, it.GetTaskResource())
+	require.Equal(t, indexpb.JobState_JobStateInProgress, indexpb.JobState(it.IndexState))
+	require.NotNil(t, capturedReq)
+	require.Equal(t, groupSize, capturedReq.GetFieldSize())
+	require.Len(t, capturedReq.GetInsertLogs(), 1)
+	require.Equal(t, fieldID, capturedReq.GetInsertLogs()[0].GetFieldID())
+	require.Len(t, capturedReq.GetInsertLogs()[0].GetBinlogs(), 1)
+	require.Equal(t, groupSize, capturedReq.GetInsertLogs()[0].GetBinlogs()[0].GetMemorySize())
 }

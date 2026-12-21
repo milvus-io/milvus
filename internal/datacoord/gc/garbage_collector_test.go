@@ -5273,13 +5273,25 @@ func TestGarbageCollector_V2OrphanStatsSkipsV3Segments(t *testing.T) {
 		TextStatsLogs:  map[int64]*datapb.TextIndexStats{100: {FieldID: 100, BuildID: 503, Version: 2}},
 		JsonKeyStats:   map[int64]*datapb.JsonKeyStats{101: {FieldID: 101, BuildID: 603, Version: 2, JsonKeyStatsDataFormat: 2}},
 	})
+	v3EarliestManifest := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             1005,
+		CollectionID:   10,
+		PartitionID:    20,
+		State:          commonpb.SegmentState_Flushed,
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   packed.MarshalManifestPath("files/insert_log/10/20/1005", packed.ManifestEarliest),
+		TextStatsLogs:  map[int64]*datapb.TextIndexStats{100: {FieldID: 100, BuildID: 504, Version: 2}},
+		JsonKeyStats:   map[int64]*datapb.JsonKeyStats{101: {FieldID: 101, BuildID: 604, Version: 2, JsonKeyStatsDataFormat: 2}},
+	})
 	require.NoError(t, m.AddSegment(ctx, v2WithManifest))
 	require.NoError(t, m.AddSegment(ctx, v3EmptyManifest))
+	require.NoError(t, m.AddSegment(ctx, v3EarliestManifest))
 
 	mismatchText1 := metautil.BuildTextIndexPrefix(cm.RootPath(), 502, 1, 10, 20, 1003, 100) + "/old.bin"
 	mismatchText2 := metautil.BuildTextIndexPrefix(cm.RootPath(), 503, 1, 10, 20, 1004, 100) + "/old.bin"
+	mismatchText3 := metautil.BuildTextIndexPrefix(cm.RootPath(), 504, 1, 10, 20, 1005, 100) + "/old.bin"
 	historicalFormat1 := fmt.Sprintf("%s/%s/1/legacy/old.bin", cm.RootPath(), common.JSONStatsPath)
-	for _, f := range []string{mismatchText1, mismatchText2, historicalFormat1} {
+	for _, f := range []string{mismatchText1, mismatchText2, mismatchText3, historicalFormat1} {
 		require.NoError(t, cm.Write(ctx, f, []byte("orphan")))
 	}
 
@@ -5288,6 +5300,7 @@ func TestGarbageCollector_V2OrphanStatsSkipsV3Segments(t *testing.T) {
 
 	assert.NoFileExists(t, mismatchText1)
 	assert.NoFileExists(t, mismatchText2)
+	assert.NoFileExists(t, mismatchText3)
 	assert.NoFileExists(t, historicalFormat1)
 }
 

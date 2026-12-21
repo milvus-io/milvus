@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 )
 
@@ -455,6 +456,17 @@ func TestNormalizeWith_V3ResidualBinlogs(t *testing.T) {
 	}{
 		{"IsImporting true", func(s *datapb.SegmentInfo) { s.IsImporting = true }},
 		{"ManifestPath empty", func(s *datapb.SegmentInfo) { s.ManifestPath = "" }},
+		{"ManifestEarliest uncommitted", func(s *datapb.SegmentInfo) {
+			s.ManifestPath = storagev2.MarshalManifestPath("files/insert_log/10/1/1", storagev2.ManifestEarliest)
+		}},
+		{"Dropped ManifestEarliest uncommitted", func(s *datapb.SegmentInfo) {
+			s.State = commonpb.SegmentState_Dropped
+			s.ManifestPath = storagev2.MarshalManifestPath("files/insert_log/10/1/1", storagev2.ManifestEarliest)
+		}},
+		{"ManifestPath malformed", func(s *datapb.SegmentInfo) { s.ManifestPath = "not-a-manifest" }},
+		{"ManifestPath empty base_path", func(s *datapb.SegmentInfo) {
+			s.ManifestPath = storagev2.MarshalManifestPath("   ", 1)
+		}},
 		{"Stats nil", func(s *datapb.SegmentInfo) { s.Stats = nil }},
 		{"State Growing", func(s *datapb.SegmentInfo) { s.State = commonpb.SegmentState_Growing }},
 		{"StorageV2", func(s *datapb.SegmentInfo) { s.StorageVersion = storage.StorageV2 }},
@@ -560,6 +572,7 @@ func TestNormalizeWith_V3ResidualBinlogs(t *testing.T) {
 }
 
 func TestNormalizeWith_V3StatsFilesCleared(t *testing.T) {
+	committedManifest := storagev2.MarshalManifestPath("files/insert_log/10/1/1", 1)
 	t.Run("V3 copyOnWrite clears Files without mutating shared structs and preserves scalars", func(t *testing.T) {
 		origText := &datapb.TextIndexStats{
 			FieldID: 100, Version: 2, BuildID: 11, LogSize: 123, MemorySize: 456, CurrentScalarIndexVersion: 3,
@@ -573,7 +586,7 @@ func TestNormalizeWith_V3StatsFilesCleared(t *testing.T) {
 		seg := &datapb.SegmentInfo{
 			ID:             1,
 			StorageVersion: storage.StorageV3,
-			ManifestPath:   "manifest",
+			ManifestPath:   committedManifest,
 			State:          commonpb.SegmentState_Flushed,
 			TextStatsLogs:  map[int64]*datapb.TextIndexStats{100: origText, 102: origTextNoFiles},
 			JsonKeyStats:   map[int64]*datapb.JsonKeyStats{101: origJSON},
@@ -614,7 +627,7 @@ func TestNormalizeWith_V3StatsFilesCleared(t *testing.T) {
 		origText := &datapb.TextIndexStats{FieldID: 100, BuildID: 11, Files: []string{"a.bin"}}
 		origJSON := &datapb.JsonKeyStats{FieldID: 101, BuildID: 22, Files: []string{"meta.json"}}
 		seg := &datapb.SegmentInfo{
-			ID: 2, StorageVersion: storage.StorageV3, ManifestPath: "manifest",
+			ID: 2, StorageVersion: storage.StorageV3, ManifestPath: committedManifest,
 			TextStatsLogs: map[int64]*datapb.TextIndexStats{100: origText},
 			JsonKeyStats:  map[int64]*datapb.JsonKeyStats{101: origJSON},
 		}
@@ -625,14 +638,27 @@ func TestNormalizeWith_V3StatsFilesCleared(t *testing.T) {
 		assert.Nil(t, origJSON.Files)
 	})
 
-	t.Run("V2 keeps Files intact", func(t *testing.T) {
-		seg := &datapb.SegmentInfo{
-			ID: 3, StorageVersion: storage.StorageV2,
-			TextStatsLogs: map[int64]*datapb.TextIndexStats{100: {FieldID: 100, Files: []string{"a.bin"}}},
-			JsonKeyStats:  map[int64]*datapb.JsonKeyStats{101: {FieldID: 101, Files: []string{"meta.json"}}},
+	t.Run("V2 and uncommitted or malformed V3 manifests keep Files intact", func(t *testing.T) {
+		cases := []struct {
+			name           string
+			storageVersion int64
+			manifestPath   string
+		}{
+			{"V2", storage.StorageV2, ""},
+			{"V3_earliest", storage.StorageV3, storagev2.MarshalManifestPath("files/insert_log/10/1/3", storagev2.ManifestEarliest)},
+			{"V3_malformed", storage.StorageV3, "manifest"},
 		}
-		normalizeWith(seg, nil, nil, false, true)
-		assert.Equal(t, []string{"a.bin"}, seg.TextStatsLogs[100].GetFiles())
-		assert.Equal(t, []string{"meta.json"}, seg.JsonKeyStats[101].GetFiles())
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				seg := &datapb.SegmentInfo{
+					ID: 3, StorageVersion: tc.storageVersion, ManifestPath: tc.manifestPath,
+					TextStatsLogs: map[int64]*datapb.TextIndexStats{100: {FieldID: 100, Files: []string{"a.bin"}}},
+					JsonKeyStats:  map[int64]*datapb.JsonKeyStats{101: {FieldID: 101, Files: []string{"meta.json"}}},
+				}
+				normalizeWith(seg, nil, nil, false, true)
+				assert.Equal(t, []string{"a.bin"}, seg.TextStatsLogs[100].GetFiles())
+				assert.Equal(t, []string{"meta.json"}, seg.JsonKeyStats[101].GetFiles())
+			})
+		}
 	})
 }
