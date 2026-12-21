@@ -34,7 +34,6 @@ import (
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
@@ -222,20 +221,16 @@ type MetaCache struct {
 	aliasInfo map[string]map[string]string            // normalized database -> alias -> target real name (positive entries only)
 
 	// Sharded primary store: 64 independent shards routed by CollectionID Fibonacci hash.
-	// Each shard owns its CollectionInfo entries, partitionCache entries, S3-FIFO queues,
-	// and optional shadow S3-FIFO state.
+	// Each shard owns its CollectionInfo entries, partitionCache entries, and S3-FIFO queues.
 	shards [metaCacheShardCount]metaCacheShard
 
 	// Global observability totals (atomically maintained; lock-free reads).
 	totalEntries     atomic.Int64
-	totalUsedBytes   atomic.Int64
 	totalPartEntries atomic.Int64
-	totalPartBytes   atomic.Int64
 
 	sfGlobal         conc.Singleflight[*CollectionInfo]
 	sfDB             conc.Singleflight[*DatabaseInfo]
 	sfPartitionCache conc.Singleflight[*PartitionInfos]
-	fillSem          fillSemaphore
 
 	idStart      int64
 	idCount      int64
@@ -279,47 +274,23 @@ type MetaCache struct {
 	// removes the explicit alias hint. Both fillMu and idxMu are still held.
 	testHookInvalidateCollectionMetaMidMutation func()
 
-	nowFunc func() int64
-
-	configHandler  config.EventHandler
-	stopCh         chan struct{}
-	cleanupWakeCh  chan struct{}
-	cleanupMu      sync.Mutex
-	cleanupStarted bool
-	closed         bool
-	cleanupWG      sync.WaitGroup
-	closeOnce      sync.Once
+	stopCh    chan struct{}
+	closeOnce sync.Once
 }
 
 // NewMetaCache creates a MetaCache with provided RootCoord and QueryNode
 func NewMetaCache(mixCoord types.MixCoordClient) (*MetaCache, error) {
 	metaCache := &MetaCache{
-		mixCoord:      mixCoord,
-		dbInfo:        map[string]*DatabaseInfo{},
-		aliasInfo:     map[string]map[string]string{},
-		nameIdx:       map[string]map[string]typeutil.UniqueID{},
-		stopCh:        make(chan struct{}),
-		cleanupWakeCh: make(chan struct{}, 1),
+		mixCoord:  mixCoord,
+		dbInfo:    map[string]*DatabaseInfo{},
+		aliasInfo: map[string]map[string]string{},
+		nameIdx:   map[string]map[string]typeutil.UniqueID{},
+		stopCh:    make(chan struct{}),
 	}
 	for i := range metaCache.shards {
 		metaCache.shards[i].collections = make(map[typeutil.UniqueID]*cacheNode)
-		metaCache.shards[i].partitionCache = make(map[typeutil.UniqueID]*partCacheNode)
+		metaCache.shards[i].partitionCache = make(map[typeutil.UniqueID]*PartitionInfos)
 	}
-
-	params := paramtable.Get()
-	handlerID := fmt.Sprintf("metacache.cleanup.%p", metaCache)
-	metaCache.configHandler = config.NewHandler(handlerID, func(*config.Event) {
-		metaCache.ensureCleanupLoop()
-		select {
-		case metaCache.cleanupWakeCh <- struct{}{}:
-		default:
-		}
-	})
-	params.Watch(params.ProxyCfg.MetaCacheEvictionEnabled.Key, metaCache.configHandler)
-	params.Watch(params.ProxyCfg.MetaCacheIdleTTL.Key, metaCache.configHandler)
-
-	metaCache.ensureCleanupLoop()
-
 	return metaCache, nil
 }
 
@@ -387,7 +358,6 @@ func (m *MetaCache) getCollection(database, collectionName string, collectionID 
 
 func (m *MetaCache) getCollectionByID(collectionID typeutil.UniqueID) (*CollectionInfo, bool) {
 	shard := m.shardFor(collectionID)
-	now := m.nowUnix()
 
 	shard.mu.RLock()
 	node, ok := shard.collections[collectionID]
@@ -395,28 +365,15 @@ func (m *MetaCache) getCollectionByID(collectionID typeutil.UniqueID) (*Collecti
 		shard.mu.RUnlock()
 		return nil, false
 	}
-	node.touch(now)
+	node.touch()
 	info := node.info
-	shadowMiss := false
-	estBytes := node.estBytes
-	if shard.shadow != nil {
-		if sn, exists := shard.shadow.entries[collectionID]; exists {
-			sn.touch()
-		} else {
-			shadowMiss = true
-		}
-	}
 	shard.mu.RUnlock()
 
-	if shadowMiss {
-		m.onShadowReadMiss(shard, collectionID, estBytes)
-	}
 	return info, info.isCollectionCached()
 }
 
 func (m *MetaCache) validateAndTouchShard(collectionID typeutil.UniqueID, normalizedDB, expectedName string) (*CollectionInfo, bool) {
 	shard := m.shardFor(collectionID)
-	now := m.nowUnix()
 
 	shard.mu.RLock()
 	node, ok := shard.collections[collectionID]
@@ -425,57 +382,17 @@ func (m *MetaCache) validateAndTouchShard(collectionID typeutil.UniqueID, normal
 		shard.mu.RUnlock()
 		return nil, false
 	}
-	node.touch(now)
+	node.touch()
 	info := node.info
-	shadowMiss := false
-	estBytes := node.estBytes
-	if shard.shadow != nil {
-		if sn, exists := shard.shadow.entries[collectionID]; exists {
-			sn.touch()
-		} else {
-			shadowMiss = true
-		}
-	}
 	shard.mu.RUnlock()
 
-	if shadowMiss {
-		m.onShadowReadMiss(shard, collectionID, estBytes)
-	}
 	return info, true
-}
-
-func (m *MetaCache) onShadowReadMiss(shard *metaCacheShard, collectionID typeutil.UniqueID, estBytes int64) {
-	policy := loadMetaCachePolicy()
-	if policy.evictionEnabled || !policy.shadowMode {
-		shard.mu.Lock()
-		shard.shadow = nil
-		shard.mu.Unlock()
-		return
-	}
-	shard.mu.Lock()
-	if _, ok := shard.collections[collectionID]; ok {
-		if shard.shadow == nil {
-			shard.shadow = newShadowShard()
-		}
-		shard.shadow.putCollection(collectionID, estBytes, policy.shardMaxBytes, policy.shardMaxEntries, func(cacheType string) {
-			recordEvictionMetric(cacheType, metrics.MetaCacheEvictReasonShadow)
-		})
-	}
-	shard.mu.Unlock()
 }
 
 func (m *MetaCache) update(ctx context.Context, database, collectionName string, collectionID typeutil.UniqueID) (*CollectionInfo, error) {
 	if collInfo, ok := m.getCollection(database, collectionName, collectionID); ok {
 		return collInfo, nil
 	}
-
-	fillLimit := paramtable.Get().ProxyCfg.MetaCacheMaxConcurrentFills.GetAsInt64()
-	if err := m.fillSem.acquire(ctx, fillLimit); err != nil {
-		return nil, err
-	}
-	defer func() {
-		m.fillSem.release(paramtable.Get().ProxyCfg.MetaCacheMaxConcurrentFills.GetAsInt64())
-	}()
 
 	collection, err := m.describeCollection(ctx, database, collectionName, collectionID)
 	if err != nil {
@@ -522,8 +439,6 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 	}
 
 	collID := collection.GetCollectionID()
-	estBytes := estimateCollectionBytes(info)
-	now := m.nowUnix()
 	policy := loadMetaCachePolicy()
 
 	shard := m.shardFor(collID)
@@ -534,7 +449,7 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 
 	// A fill can observe a rename before the rename broadcast arrives: the same
 	// id re-fills under a new canonical (database, name) location. Delete the
-	// previous name hint when either coordinate changed so nothing dangles.
+	// previous name/alias hints when coordinates changed so nothing dangles.
 	if prevNode, ok := shard.collections[collID]; ok {
 		prev := prevNode.info
 		if prev != nil && prev.Schema != nil {
@@ -561,22 +476,12 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 				}
 			}
 		}
-		delta := estBytes - prevNode.estBytes
 		prevNode.info = info
-		prevNode.estBytes = estBytes
-		prevNode.lastAccessUnix.Store(now)
-		prevNode.touch(now)
-		shard.usedCollBytes += delta
-		if prevNode.queueKind == queueSmall {
-			shard.smallBytes += delta
-		}
-		m.totalUsedBytes.Add(delta)
+		prevNode.touch()
 	} else {
 		node := &cacheNode{
-			info:     info,
-			estBytes: estBytes,
+			info: info,
 		}
-		node.lastAccessUnix.Store(now)
 		if shard.ghost.contains(collID) {
 			shard.ghost.remove(collID)
 			node.queueKind = queueMain
@@ -584,15 +489,12 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 		} else {
 			node.queueKind = queueSmall
 			node.elem = shard.smallQueue.PushBack(node)
-			shard.smallBytes += estBytes
 		}
 		shard.collections[collID] = node
 		if len(shard.collections) > shard.peakCollLen {
 			shard.peakCollLen = len(shard.collections)
 		}
-		shard.usedCollBytes += estBytes
 		m.totalEntries.Add(1)
-		m.totalUsedBytes.Add(estBytes)
 	}
 
 	if bucketDB != "" {
@@ -617,17 +519,7 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 	}
 
 	if policy.evictionEnabled {
-		shard.shadow = nil
 		m.evictShardLocked(shard, collID, policy)
-	} else if policy.shadowMode {
-		if shard.shadow == nil {
-			shard.shadow = newShadowShard()
-		}
-		shard.shadow.putCollection(collID, estBytes, policy.shardMaxBytes, policy.shardMaxEntries, func(cacheType string) {
-			recordEvictionMetric(cacheType, metrics.MetaCacheEvictReasonShadow)
-		})
-	} else if shard.shadow != nil {
-		shard.shadow = nil
 	}
 
 	shard.mu.Unlock()
@@ -1087,16 +979,13 @@ func (m *MetaCache) GetPartitionInfos(ctx context.Context, database, collectionN
 	}
 	collectionID := collection.CollID
 	shard := m.shardFor(collectionID)
-	now := m.nowUnix()
 
 	shard.mu.RLock()
-	pnode, ok := shard.partitionCache[collectionID]
-	if ok && pnode != nil && pnode.infos != nil {
-		pnode.touch(now)
+	cached, ok := shard.partitionCache[collectionID]
+	if ok && cached != nil {
 		if cnode, exists := shard.collections[collectionID]; exists {
-			cnode.touch(now)
+			cnode.touch()
 		}
-		cached := pnode.infos
 		shard.mu.RUnlock()
 		metrics.ProxyCacheStatsCounter.WithLabelValues(paramtable.GetStringNodeID(), method, metrics.CacheHitLabel).Inc()
 		return cached, nil
@@ -1118,14 +1007,6 @@ func (m *MetaCache) GetPartitionInfos(ctx context.Context, database, collectionN
 		fillCtx, cancel := newFillContext(ctx)
 		defer cancel()
 
-		fillLimit := paramtable.Get().ProxyCfg.MetaCacheMaxConcurrentFills.GetAsInt64()
-		if err := m.fillSem.acquire(fillCtx, fillLimit); err != nil {
-			return nil, fillError(fillCtx, err)
-		}
-		defer func() {
-			m.fillSem.release(paramtable.Get().ProxyCfg.MetaCacheMaxConcurrentFills.GetAsInt64())
-		}()
-
 		resp, err := m.showPartitions(fillCtx, rpcDB, "", collectionID)
 		if err != nil {
 			return nil, fillError(fillCtx, err)
@@ -1140,78 +1021,22 @@ func (m *MetaCache) GetPartitionInfos(ctx context.Context, database, collectionN
 			}
 		}
 		partitionsInfo := parsePartitionsValueInfo(entries, isPartitionKey)
-		estBytes := estimatePartitionsBytes(partitionsInfo)
-		writeNow := m.nowUnix()
-		policy := loadMetaCachePolicy()
 
-		// Step 1: write partitionCache under shard.mu.Lock() only (never reverse-upgrade
-		// to idxMu). Only cache the list while the collection's primary entry is still live.
-		needWholeCollectionEvict := false
+		// Write partitionCache under shard.mu.Lock() only while the collection's
+		// primary entry is still live (never leaves an orphan partitionCache entry).
 		shard.mu.Lock()
 		shard.ensureInitLocked()
 		if _, ok := shard.collections[collectionID]; ok {
-			if prev, existed := shard.partitionCache[collectionID]; existed {
-				delta := estBytes - prev.estBytes
-				prev.infos = partitionsInfo
-				prev.estBytes = estBytes
-				prev.lastAccessUnix.Store(writeNow)
-				if prev.elem != nil {
-					shard.partQueue.MoveToBack(prev.elem)
-				} else {
-					prev.elem = shard.partQueue.PushBack(prev)
-				}
-				shard.usedPartBytes += delta
-				m.totalPartBytes.Add(delta)
-			} else {
-				pn := &partCacheNode{
-					collID:   collectionID,
-					infos:    partitionsInfo,
-					estBytes: estBytes,
-				}
-				pn.lastAccessUnix.Store(writeNow)
-				pn.elem = shard.partQueue.PushBack(pn)
-				shard.partitionCache[collectionID] = pn
-				if len(shard.partitionCache) > shard.peakPartLen {
-					shard.peakPartLen = len(shard.partitionCache)
-				}
-				shard.usedPartBytes += estBytes
+			if _, existed := shard.partitionCache[collectionID]; !existed {
 				m.totalPartEntries.Add(1)
-				m.totalPartBytes.Add(estBytes)
 			}
-
-			if policy.evictionEnabled {
-				shard.shadow = nil
-				if policy.shardMaxBytes > 0 && shard.usedBytes() > policy.shardMaxBytes {
-					targetBytes := lowWatermark(policy.shardMaxBytes)
-					m.evictColdPartitionsLocked(shard, collectionID, targetBytes)
-					if shard.usedBytes() > policy.shardMaxBytes {
-						needWholeCollectionEvict = true
-					}
-					shard.maybeShrinkMapsLocked()
-				}
-			} else if policy.shadowMode {
-				if shard.shadow == nil {
-					shard.shadow = newShadowShard()
-				}
-				shard.shadow.putPartition(collectionID, estBytes, policy.shardMaxBytes, policy.shardMaxEntries, func(cacheType string) {
-					recordEvictionMetric(cacheType, metrics.MetaCacheEvictReasonShadow)
-				})
-			} else if shard.shadow != nil {
-				shard.shadow = nil
+			shard.partitionCache[collectionID] = partitionsInfo
+			if len(shard.partitionCache) > shard.peakPartLen {
+				shard.peakPartLen = len(shard.partitionCache)
 			}
+			shard.maybeShrinkMapsLocked()
 		}
 		shard.mu.Unlock()
-
-		// Step 2: if priority partition eviction was not enough to get below byte budget,
-		// re-acquire locks in strict global order (idxMu.Lock -> shard.mu.Lock) to run
-		// S3-FIFO whole-collection eviction.
-		if needWholeCollectionEvict {
-			m.idxMu.Lock()
-			shard.mu.Lock()
-			m.evictShardLocked(shard, collectionID, loadMetaCachePolicy())
-			shard.mu.Unlock()
-			m.idxMu.Unlock()
-		}
 
 		m.reportSizeMetrics()
 		metrics.ProxyUpdateCacheLatency.WithLabelValues(paramtable.GetStringNodeID(), method).Observe(float64(tr.ElapseSpan().Milliseconds()))
@@ -1508,7 +1333,7 @@ func (m *MetaCache) RemoveCollectionsByID(ctx context.Context, collectionID type
 // entry in hand:
 //  1. its declared alias hints (and deletes empty aliasInfo[db]);
 //  2. its name hint, only while it still points at this id (and deletes empty nameIdx[db]);
-//  3. its partition list and S3-FIFO / shadow bookkeeping.
+//  3. its partition list and S3-FIFO queue node.
 //
 // EVERY deletion from shard.collections must go through here.
 // Caller must hold idxMu.Lock() and shard.mu.Lock() (in that exact order).
@@ -1546,7 +1371,6 @@ func (m *MetaCache) evictCollectionEntryLocked(shard *metaCacheShard, collection
 	if node.elem != nil {
 		if node.queueKind == queueSmall {
 			shard.smallQueue.Remove(node.elem)
-			shard.smallBytes -= node.estBytes
 		} else {
 			shard.mainQueue.Remove(node.elem)
 		}
@@ -1555,12 +1379,7 @@ func (m *MetaCache) evictCollectionEntryLocked(shard *metaCacheShard, collection
 
 	m.stalePartitionCacheLocked(shard, collectionID, reason)
 	delete(shard.collections, collectionID)
-	shard.usedCollBytes -= node.estBytes
 	m.totalEntries.Add(-1)
-	m.totalUsedBytes.Add(-node.estBytes)
-	if shard.shadow != nil {
-		shard.shadow.remove(collectionID)
-	}
 	if reason != "" {
 		recordEvictionMetric(metrics.MetaCacheTypeCollection, reason)
 	}
@@ -1818,39 +1637,21 @@ func (m *MetaCache) RemovePartition(ctx context.Context, database string, collec
 // Caller must hold shard.mu.Lock(). Returns true if an entry existed.
 func (m *MetaCache) stalePartitionCacheLocked(shard *metaCacheShard, collectionID typeutil.UniqueID, reason string) bool {
 	m.sfPartitionCache.Forget(buildPartitionCacheKey(collectionID))
-	pn, ok := shard.partitionCache[collectionID]
-	if !ok {
+	if _, ok := shard.partitionCache[collectionID]; !ok {
 		return false
 	}
-	if pn != nil {
-		if pn.elem != nil {
-			shard.partQueue.Remove(pn.elem)
-			pn.elem = nil
-		}
-		shard.usedPartBytes -= pn.estBytes
-		m.totalPartEntries.Add(-1)
-		m.totalPartBytes.Add(-pn.estBytes)
-		if reason != "" {
-			recordEvictionMetric(metrics.MetaCacheTypePartition, reason)
-		}
-	}
 	delete(shard.partitionCache, collectionID)
+	m.totalPartEntries.Add(-1)
+	if reason != "" {
+		recordEvictionMetric(metrics.MetaCacheTypePartition, reason)
+	}
 	return true
 }
 
 func (m *MetaCache) Close() {
 	m.closeOnce.Do(func() {
-		if m.configHandler != nil {
-			params := paramtable.Get()
-			params.Unwatch(params.ProxyCfg.MetaCacheEvictionEnabled.Key, m.configHandler)
-			params.Unwatch(params.ProxyCfg.MetaCacheIdleTTL.Key, m.configHandler)
-		}
-		m.cleanupMu.Lock()
-		m.closed = true
 		if m.stopCh != nil {
 			close(m.stopCh)
 		}
-		m.cleanupMu.Unlock()
-		m.cleanupWG.Wait()
 	})
 }

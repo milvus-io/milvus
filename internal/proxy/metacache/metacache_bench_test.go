@@ -134,7 +134,7 @@ func BenchmarkMetaCache_GetPartitionInfo_64Partitions_Parallel64(b *testing.B) {
 
 // TestMetaCache_MemoryFootprintComparison measures real Go heap usage per
 // collection (typical 10-field/1-partition and wide 32-field/64-partition)
-// alongside EstimateBytes() so regressions in slimming or estimation are visible.
+// so regressions in SchemaInfo/PartitionInfos slimming are visible.
 func TestMetaCache_MemoryFootprintComparison(t *testing.T) {
 	measure := func(label string, count, numFields, numPartitions int) {
 		runtime.GC()
@@ -144,7 +144,6 @@ func TestMetaCache_MemoryFootprintComparison(t *testing.T) {
 
 		colls := make([]*CollectionInfo, count)
 		parts := make([]*PartitionInfos, count)
-		var estCollTotal, estPartTotal int64
 
 		for i := 0; i < count; i++ {
 			fields := make([]*schemapb.FieldSchema, numFields)
@@ -175,7 +174,6 @@ func TestMetaCache_MemoryFootprintComparison(t *testing.T) {
 				ShardsNum: 1,
 			}
 			colls[i] = ci
-			estCollTotal += estimateCollectionBytes(ci)
 
 			pEntries := make([]PartitionInfo, numPartitions)
 			for p := 0; p < numPartitions; p++ {
@@ -184,9 +182,7 @@ func TestMetaCache_MemoryFootprintComparison(t *testing.T) {
 					PartitionID: int64(i*1000 + p + 1),
 				}
 			}
-			pi := parsePartitionsValueInfo(pEntries, numPartitions > 1)
-			parts[i] = pi
-			estPartTotal += estimatePartitionsBytes(pi)
+			parts[i] = parsePartitionsValueInfo(pEntries, numPartitions > 1)
 		}
 
 		runtime.GC()
@@ -202,11 +198,9 @@ func TestMetaCache_MemoryFootprintComparison(t *testing.T) {
 			liveDelta = int64(after.HeapAlloc - before.HeapAlloc)
 		}
 		actualPerColl := liveDelta / int64(count)
-		estPerColl := (estCollTotal + estPartTotal) / int64(count)
-		t.Logf("%s: actual_heap=%d B/coll, estimated=%d B/coll (coll=%d B, part=%d B), live_objects_delta=%d",
-			label, actualPerColl, estPerColl, estCollTotal/int64(count), estPartTotal/int64(count),
-			int64(after.HeapObjects)-int64(before.HeapObjects))
-		require.Greater(t, estPerColl, int64(0))
+		t.Logf("%s: actual_heap=%d B/coll, live_objects_delta=%d",
+			label, actualPerColl, int64(after.HeapObjects)-int64(before.HeapObjects))
+		require.Greater(t, actualPerColl, int64(0))
 	}
 
 	measure("typical_10fields_1part", 500, 10, 1)

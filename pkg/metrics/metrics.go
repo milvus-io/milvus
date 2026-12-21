@@ -67,15 +67,12 @@ const (
 	CacheHitLabel    = "hit"
 	CacheMissLabel   = "miss"
 
-	MetaCacheTypeCollection    = "collection"
-	MetaCacheTypePartition     = "partition"
-	MetaCacheEvictReasonMemory = "memory"
-	MetaCacheEvictReasonCap    = "capacity"
-	MetaCacheEvictReasonTTL    = "ttl"
-	MetaCacheEvictReasonDDL    = "ddl"
-	MetaCacheEvictReasonShadow = "shadow"
-	TimetickLabel              = "timetick"
-	AllLabel                   = "all"
+	MetaCacheTypeCollection = "collection"
+	MetaCacheTypePartition  = "partition"
+	MetaCacheEvictReasonCap = "capacity"
+	MetaCacheEvictReasonDDL = "ddl"
+	TimetickLabel           = "timetick"
+	AllLabel                = "all"
 )
 
 const (

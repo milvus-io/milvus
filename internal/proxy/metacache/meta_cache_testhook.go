@@ -121,8 +121,6 @@ func (m *MetaCache) SeedCollectionForTest(db, name string, id typeutil.UniqueID,
 		Schema:  mustNewSchemaInfoForTest(name),
 		Aliases: slices.Clone(aliases),
 	}
-	estBytes := estimateCollectionBytes(info)
-	now := m.nowUnix()
 
 	shard := m.shardFor(id)
 	m.idxMu.Lock()
@@ -137,31 +135,18 @@ func (m *MetaCache) SeedCollectionForTest(db, name string, id typeutil.UniqueID,
 	}
 
 	if prev, ok := shard.collections[id]; ok {
-		delta := estBytes - prev.estBytes
 		prev.info = info
-		prev.estBytes = estBytes
-		prev.lastAccessUnix.Store(now)
-		shard.usedCollBytes += delta
-		if prev.queueKind == queueSmall {
-			shard.smallBytes += delta
-		}
-		m.totalUsedBytes.Add(delta)
 	} else {
 		node := &cacheNode{
 			info:      info,
-			estBytes:  estBytes,
 			queueKind: queueSmall,
 		}
-		node.lastAccessUnix.Store(now)
 		node.elem = shard.smallQueue.PushBack(node)
-		shard.smallBytes += estBytes
 		shard.collections[id] = node
 		if len(shard.collections) > shard.peakCollLen {
 			shard.peakCollLen = len(shard.collections)
 		}
-		shard.usedCollBytes += estBytes
 		m.totalEntries.Add(1)
-		m.totalUsedBytes.Add(estBytes)
 	}
 
 	normDB := normalizeDBName(db)
@@ -200,36 +185,18 @@ func newCollectionSchemaForTest(name string) *schemapb.CollectionSchema {
 
 func (m *MetaCache) SeedPartitionCacheForTest(collectionID typeutil.UniqueID, infos []*PartitionInfo, hasPartitionKey bool) {
 	parsed := parsePartitionsInfo(infos, hasPartitionKey)
-	estBytes := estimatePartitionsBytes(parsed)
-	now := m.nowUnix()
 
 	shard := m.shardFor(collectionID)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 	shard.ensureInitLocked()
-	if prev, ok := shard.partitionCache[collectionID]; ok {
-		delta := estBytes - prev.estBytes
-		prev.infos = parsed
-		prev.estBytes = estBytes
-		prev.lastAccessUnix.Store(now)
-		shard.usedPartBytes += delta
-		m.totalPartBytes.Add(delta)
-		return
+	if _, existed := shard.partitionCache[collectionID]; !existed {
+		m.totalPartEntries.Add(1)
 	}
-	pn := &partCacheNode{
-		collID:   collectionID,
-		infos:    parsed,
-		estBytes: estBytes,
-	}
-	pn.lastAccessUnix.Store(now)
-	pn.elem = shard.partQueue.PushBack(pn)
-	shard.partitionCache[collectionID] = pn
+	shard.partitionCache[collectionID] = parsed
 	if len(shard.partitionCache) > shard.peakPartLen {
 		shard.peakPartLen = len(shard.partitionCache)
 	}
-	shard.usedPartBytes += estBytes
-	m.totalPartEntries.Add(1)
-	m.totalPartBytes.Add(estBytes)
 }
 
 func (m *MetaCache) DeleteCollectionForTest(collectionID typeutil.UniqueID) {
@@ -240,15 +207,12 @@ func (m *MetaCache) DeleteCollectionForTest(collectionID typeutil.UniqueID) {
 		if node.elem != nil {
 			if node.queueKind == queueSmall {
 				shard.smallQueue.Remove(node.elem)
-				shard.smallBytes -= node.estBytes
 			} else {
 				shard.mainQueue.Remove(node.elem)
 			}
 			node.elem = nil
 		}
-		shard.usedCollBytes -= node.estBytes
 		m.totalEntries.Add(-1)
-		m.totalUsedBytes.Add(-node.estBytes)
 		delete(shard.collections, collectionID)
 	}
 }
@@ -261,15 +225,12 @@ func (m *MetaCache) DeleteCollectionAndNameHintForTest(database, name string, co
 		if node.elem != nil {
 			if node.queueKind == queueSmall {
 				shard.smallQueue.Remove(node.elem)
-				shard.smallBytes -= node.estBytes
 			} else {
 				shard.mainQueue.Remove(node.elem)
 			}
 			node.elem = nil
 		}
-		shard.usedCollBytes -= node.estBytes
 		m.totalEntries.Add(-1)
-		m.totalUsedBytes.Add(-node.estBytes)
 		delete(shard.collections, collectionID)
 	}
 	if ids, ok := m.nameIdx[normalizeDBName(database)]; ok {

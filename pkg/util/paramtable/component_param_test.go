@@ -2754,15 +2754,11 @@ func TestProxyMetaCacheParams(t *testing.T) {
 	var cfg proxyConfig
 	cfg.init(base)
 
-	// Verify refreshable tags on all 6 bounded MetaCache parameters.
+	// Verify refreshable tags on bounded MetaCache parameters.
 	cfgType := reflect.TypeOf(&cfg).Elem()
 	for _, fieldName := range []string{
 		"MetaCacheEvictionEnabled",
-		"MetaCacheShadowMode",
-		"MetaCacheMaxMemoryBytes",
 		"MetaCacheMaxCollections",
-		"MetaCacheIdleTTL",
-		"MetaCacheMaxConcurrentFills",
 	} {
 		field, ok := cfgType.FieldByName(fieldName)
 		require.True(t, ok, fieldName)
@@ -2772,42 +2768,22 @@ func TestProxyMetaCacheParams(t *testing.T) {
 	// Defaults.
 	assert.Equal(t, "proxy.metaCache.evictionEnabled", cfg.MetaCacheEvictionEnabled.Key)
 	assert.False(t, cfg.MetaCacheEvictionEnabled.GetAsBool())
-	assert.Equal(t, "proxy.metaCache.shadowMode", cfg.MetaCacheShadowMode.Key)
-	assert.False(t, cfg.MetaCacheShadowMode.GetAsBool())
-	assert.Equal(t, "proxy.metaCache.maxMemoryBytes", cfg.MetaCacheMaxMemoryBytes.Key)
-	assert.Equal(t, int64(536870912), cfg.MetaCacheMaxMemoryBytes.GetAsInt64())
 	assert.Equal(t, "proxy.metaCache.maxCollections", cfg.MetaCacheMaxCollections.Key)
 	assert.Equal(t, int64(100000), cfg.MetaCacheMaxCollections.GetAsInt64())
-	assert.Equal(t, "proxy.metaCache.idleTTL", cfg.MetaCacheIdleTTL.Key)
-	assert.Equal(t, int64(1800), cfg.MetaCacheIdleTTL.GetAsInt64())
-	assert.Equal(t, "proxy.metaCache.maxConcurrentFills", cfg.MetaCacheMaxConcurrentFills.Key)
-	assert.Equal(t, int64(64), cfg.MetaCacheMaxConcurrentFills.GetAsInt64())
 
-	// Non-negative params allow 0 (disabled) and reject negatives / non-integers.
-	for _, tc := range []struct {
-		item     *ParamItem
-		defVal   int64
-		validVal int64
-	}{
-		{&cfg.MetaCacheMaxMemoryBytes, 536870912, 1048576},
-		{&cfg.MetaCacheMaxCollections, 100000, 500},
-		{&cfg.MetaCacheIdleTTL, 1800, 300},
-	} {
-		require.NoError(t, base.Save(tc.item.Key, "0"))
-		assert.Equal(t, int64(0), tc.item.GetAsInt64(), tc.item.Key)
-		require.NoError(t, base.Save(tc.item.Key, strconv.FormatInt(tc.validVal, 10)))
-		assert.Equal(t, tc.validVal, tc.item.GetAsInt64(), tc.item.Key)
-		for _, bad := range []string{"-1", "-100", "invalid"} {
-			require.NoError(t, base.Save(tc.item.Key, bad))
-			assert.Equal(t, tc.defVal, tc.item.GetAsInt64(), "%s=%s", tc.item.Key, bad)
-		}
-	}
+	// Toggle evictionEnabled dynamically.
+	require.NoError(t, base.Save(cfg.MetaCacheEvictionEnabled.Key, "true"))
+	assert.True(t, cfg.MetaCacheEvictionEnabled.GetAsBool())
+	require.NoError(t, base.Save(cfg.MetaCacheEvictionEnabled.Key, "false"))
+	assert.False(t, cfg.MetaCacheEvictionEnabled.GetAsBool())
 
-	// Positive param rejects 0, negatives, and non-integers.
-	require.NoError(t, base.Save(cfg.MetaCacheMaxConcurrentFills.Key, "128"))
-	assert.Equal(t, int64(128), cfg.MetaCacheMaxConcurrentFills.GetAsInt64())
-	for _, bad := range []string{"0", "-1", "invalid"} {
-		require.NoError(t, base.Save(cfg.MetaCacheMaxConcurrentFills.Key, bad))
-		assert.Equal(t, int64(64), cfg.MetaCacheMaxConcurrentFills.GetAsInt64(), bad)
+	// maxCollections allows 0 (disabled) and rejects negatives / non-integers.
+	require.NoError(t, base.Save(cfg.MetaCacheMaxCollections.Key, "0"))
+	assert.Equal(t, int64(0), cfg.MetaCacheMaxCollections.GetAsInt64())
+	require.NoError(t, base.Save(cfg.MetaCacheMaxCollections.Key, strconv.FormatInt(500, 10)))
+	assert.Equal(t, int64(500), cfg.MetaCacheMaxCollections.GetAsInt64())
+	for _, bad := range []string{"-1", "-100", "invalid"} {
+		require.NoError(t, base.Save(cfg.MetaCacheMaxCollections.Key, bad))
+		assert.Equal(t, int64(100000), cfg.MetaCacheMaxCollections.GetAsInt64(), "maxCollections=%s", bad)
 	}
 }

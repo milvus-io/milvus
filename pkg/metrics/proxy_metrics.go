@@ -178,15 +178,6 @@ var (
 			Help:      "current number of entries cached in Proxy MetaCache",
 		}, []string{nodeIDLabelName, cacheTypeLabelName})
 
-	// ProxyMetaCacheEstimatedBytes records the estimated memory usage in bytes of Proxy MetaCache.
-	ProxyMetaCacheEstimatedBytes = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.ProxyRole,
-			Name:      "metacache_estimated_bytes",
-			Help:      "estimated memory usage in bytes of Proxy MetaCache",
-		}, []string{nodeIDLabelName, cacheTypeLabelName})
-
 	// ProxyMetaCacheEvictionsTotal records the total number of Proxy MetaCache evictions by cache type and reason.
 	ProxyMetaCacheEvictionsTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -195,24 +186,6 @@ var (
 			Name:      "metacache_evictions_total",
 			Help:      "total number of Proxy MetaCache evictions",
 		}, []string{nodeIDLabelName, cacheTypeLabelName, reasonLabelName})
-
-	// ProxyMetaCacheFillInflight records the current number of in-flight Proxy MetaCache miss-fill RPCs.
-	ProxyMetaCacheFillInflight = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.ProxyRole,
-			Name:      "metacache_fill_inflight",
-			Help:      "current number of in-flight Proxy MetaCache miss-fill RPCs",
-		}, []string{nodeIDLabelName})
-
-	// ProxyMetaCacheFillThrottledTotal records the total number of Proxy MetaCache miss-fill requests throttled by maxConcurrentFills.
-	ProxyMetaCacheFillThrottledTotal = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.ProxyRole,
-			Name:      "metacache_fill_throttled_total",
-			Help:      "total number of Proxy MetaCache miss-fill requests throttled by concurrency limit",
-		}, []string{nodeIDLabelName})
 
 	// ProxySyncTimeTickLag record Proxy synchronization timestamp statistics, differentiated by Channel.
 	ProxySyncTimeTickLag = prometheus.NewGaugeVec(
@@ -634,10 +607,7 @@ func RegisterProxy(registry *prometheus.Registry) {
 	registry.MustRegister(ProxyCacheStatsCounter)
 	registry.MustRegister(ProxyUpdateCacheLatency)
 	registry.MustRegister(ProxyMetaCacheEntries)
-	registry.MustRegister(ProxyMetaCacheEstimatedBytes)
 	registry.MustRegister(ProxyMetaCacheEvictionsTotal)
-	registry.MustRegister(ProxyMetaCacheFillInflight)
-	registry.MustRegister(ProxyMetaCacheFillThrottledTotal)
 
 	registry.MustRegister(ProxySyncTimeTickLag)
 	registry.MustRegister(ProxyApplyPrimaryKeyLatency)
