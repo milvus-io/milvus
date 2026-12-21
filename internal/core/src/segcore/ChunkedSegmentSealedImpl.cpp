@@ -4701,7 +4701,7 @@ ChunkedSegmentSealedImpl::CheckSearchFromState(
     }
 
     auto absent_fields = request_fields - field_ready_bitset;
-    if (filter_only) {
+    if (filter_only && state.schema->is_no_raw_data_mode()) {
         auto clear_if_present = [&](FieldId field_id) {
             if (field_id.get() >= START_USER_FIELDID) {
                 const auto bit =
