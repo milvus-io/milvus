@@ -2059,7 +2059,7 @@ func (s *statsTaskSuite) TestQueryTaskOnWorkerAbortsFrozenExternalStats() {
 	mt.FrozenRefreshBuildReady = nil
 
 	stm.catalog = &mockeyDataCoordCatalog{}
-	defer mockey.Mock((*mockeyDataCoordCatalog).DropStatsTask).Return(nil).Build().UnPatch()
+	defer mockey.Mock((*mockeyDataCoordCatalog).Update).Return(nil).Build().UnPatch()
 	drop := mockey.Mock((*mockeyStatsCluster).DropStats).Return(nil).Build()
 	defer drop.UnPatch()
 	st.QueryTaskOnWorker(&mockeyStatsCluster{})
