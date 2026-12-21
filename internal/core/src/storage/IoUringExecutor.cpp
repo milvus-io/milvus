@@ -222,27 +222,30 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
 
     Request*
     Pop() noexcept {
-        // Empty or throttled classes forfeit unused quota. Prefer a ready
-        // sync on equal sequence so completed files can release their leases.
+        // A full sync window must not reset the round on each completion.
+        auto priority = next_class;
+        auto quota = remaining;
         for (size_t i = 0; i < pending.size(); ++i) {
-            if (!remaining) {
-                next_class = (next_class + 1) % pending.size();
-                remaining = weights[next_class];
+            if (!quota) {
+                priority = (priority + 1) % pending.size();
+                quota = weights[priority];
             }
-            auto& io = pending[next_class];
-            auto& sync = sync_pending[next_class];
+            auto& io = pending[priority];
+            auto& sync = sync_pending[priority];
             const bool can_sync = syncing < kMaxSyncs && !sync.empty();
             if (io.empty() && !can_sync) {
-                remaining = 0;
+                quota = 0;
                 continue;
             }
+            // A sync wins sequence ties so a finished file can release its lease.
             const bool use_io =
                 !io.empty() && (!can_sync || *io.begin() < *sync.begin());
             auto& queue = use_io ? io : sync;
             auto* request = &*queue.begin();
             queue.erase(queue.begin());
             --waiting;
-            --remaining;
+            next_class = priority;
+            remaining = quota - 1;
             return request;
         }
         return nullptr;
