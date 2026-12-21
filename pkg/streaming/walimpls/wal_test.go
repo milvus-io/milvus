@@ -10,6 +10,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 type stubMessageID struct {
@@ -82,4 +83,10 @@ func TestVerifyStartPosition(t *testing.T) {
 
 	// Exact inclusive truncation at expected with actual > expected succeeds.
 	require.NoError(t, VerifyStartPosition(ctx, stubInspectingROWAL{truncated: id2}, id2, id3))
+
+	// ErrReplayStartTruncated must match by sentinel identity, never unrelated
+	// merr.ErrServiceUnavailable errors (such as rmq consumer channel close).
+	require.False(t, errors.Is(merr.WrapErrServiceUnavailable("mq consumer unexpected channel closed"), ErrReplayStartTruncated))
+	require.True(t, errors.Is(merr.WrapErrServiceUnavailableErr(ErrReplayStartTruncated, "truncated"), ErrReplayStartTruncated))
+	require.True(t, errors.Is(merr.WrapErrServiceUnavailableErr(ErrReplayStartTruncated, "truncated"), merr.ErrServiceUnavailable))
 }

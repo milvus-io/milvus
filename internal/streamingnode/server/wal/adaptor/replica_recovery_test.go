@@ -560,6 +560,37 @@ func TestReplicaReadRangeCrossAlterWALTargetTruncated(t *testing.T) {
 
 	got, err = roTrunc.ReadRange(ctx, cp0, 10, 30, "")
 	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.ErrorIs(t, err, walimpls.ErrReplayStartTruncated)
 	require.Nil(t, got)
 	require.Equal(t, []options.DeliverPolicy{options.DeliverPolicyStartFrom(targetAnchorID)}, targetTrunc.reads)
+}
+
+func TestCatchupScannerRetriesServiceUnavailable(t *testing.T) {
+	cp0 := walimplstest.NewTestMessageID(1)
+	m10 := recoveryTestMessage(t, message.MessageTypeTimeTick, 10).
+		WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(2))
+	m20 := recoveryTestMessage(t, message.MessageTypeTimeTick, 20).
+		WithLastConfirmed(m10.MessageID()).IntoImmutableMessage(walimplstest.NewTestMessageID(3))
+
+	// A non-replay scanner hitting a transient ServiceUnavailable (e.g., rmq consumer
+	// unexpected channel closed) must retry and recreate the reader instead of matching
+	// walimpls.ErrReplayStartTruncated and terminating.
+	backend := &reconnectBackend{
+		recoveryPhysicalWAL: recoveryPhysicalWAL{name: cp0.WALName()},
+		readers: []*reconnectReader{
+			newReconnectReader(merr.WrapErrServiceUnavailable("mq consumer unexpected channel closed"), m10),
+			newReconnectReader(nil, m10, m20),
+		},
+	}
+	out := make(chan message.ImmutableMessage, 4)
+	s := newSwithableScanner("normal", mlog.With(), backend, nil, options.DeliverPolicyStartFrom(cp0), out, nil)
+	_, err := s.Do(t.Context())
+	require.NoError(t, err)
+	require.Len(t, backend.reads, 2)
+	close(out)
+	var ticks []uint64
+	for msg := range out {
+		ticks = append(ticks, msg.TimeTick())
+	}
+	require.Equal(t, []uint64{10, 20}, ticks)
 }

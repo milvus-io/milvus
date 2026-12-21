@@ -7,7 +7,6 @@ import (
 
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 var (
@@ -15,7 +14,7 @@ var (
 	// ErrReplayStartTruncated is returned when a verified replay scan observes a
 	// first physical record past its requested start position without exact
 	// inclusive truncation at that start position.
-	ErrReplayStartTruncated = merr.WrapErrServiceUnavailable("replica replay start position was truncated")
+	ErrReplayStartTruncated = errors.New("replica replay start position was truncated")
 )
 
 // ROWALImpls is the underlying implementation for a read-only wal.

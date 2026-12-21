@@ -5,6 +5,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
@@ -311,6 +313,9 @@ func (w *roWALAdaptorImpl) ReadRange(ctx context.Context, startID message.Messag
 		case msg, ok := <-scanner.Chan():
 			if !ok {
 				if err := scanner.Error(); err != nil {
+					if errors.Is(err, walimpls.ErrReplayStartTruncated) {
+						return nil, merr.WrapErrServiceUnavailableErr(err, "replica replay start position was truncated")
+					}
 					return nil, err
 				}
 				return nil, merr.WrapErrServiceUnavailable("replica replay ended before requested frontier")
