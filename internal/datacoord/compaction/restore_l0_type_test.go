@@ -85,7 +85,7 @@ func TestRestoreL0ReloadUsesJobAndOrdinaryWorkerPlan(t *testing.T) {
 		require.Equal(t, 1, LevelPrioritizer(compaction))
 		require.Equal(t, 10, MixFirstPrioritizer(compaction))
 		require.Equal(t, maxCompactionTaskExecutionDuration[datapb.CompactionType_Level0DeleteCompaction], maxCompactionTaskExecutionDuration[plan.GetType()])
-		mockey.Mock(ctask.PreAllocateBinlogIDs).Return(&datapb.IDRange{Begin: 1000, End: 1100}, nil).Build()
+		mockey.Mock(ctask.PreAllocateL0BinlogIDs).Return(&datapb.IDRange{Begin: 1000, End: 1100}, nil).Build()
 		request, err := compaction.BuildCompactionRequest()
 		require.NoError(t, err)
 		require.Equal(t, datapb.CompactionType_Level0DeleteCompaction, request.GetType())

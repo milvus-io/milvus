@@ -594,3 +594,30 @@ func TestBM25Stats_Deserialize(t *testing.T) {
 		})
 	}
 }
+
+func TestPrimaryKeyStatsCorruptFilterDisablesRange(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload string
+		keys    []PrimaryKey
+	}{
+		{"legacy int64", `{"fieldID":100,"min":0,"max":10,"bf":"invalid"}`, []PrimaryKey{NewInt64PrimaryKey(-1), NewInt64PrimaryKey(11)}},
+		{"int64", `{"fieldID":100,"min":0,"max":0,"minPk":1,"maxPk":10,"bf":"invalid"}`, []PrimaryKey{NewInt64PrimaryKey(0), NewInt64PrimaryKey(11)}},
+		{"varchar", `{"fieldID":100,"pkType":21,"minPk":"b","maxPk":"y","bf":"invalid"}`, []PrimaryKey{NewVarCharPrimaryKey("a"), NewVarCharPrimaryKey("z")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stats PrimaryKeyStats
+			require.NoError(t, json.Unmarshal([]byte(tc.payload), &stats))
+			require.Equal(t, bloomfilter.AlwaysTrueBF, stats.BF.Type())
+			require.Nil(t, stats.MinPk)
+			require.Nil(t, stats.MaxPk)
+
+			filter := PkStatistics{PkFilter: stats.BF, MinPK: stats.MinPk, MaxPK: stats.MaxPk}
+			for _, key := range tc.keys {
+				require.True(t, filter.PkExist(key))
+			}
+			hits := filter.BatchPkExist(NewBatchLocationsCache(tc.keys), make([]bool, len(tc.keys)))
+			require.Equal(t, []bool{true, true}, hits)
+		})
+	}
+}

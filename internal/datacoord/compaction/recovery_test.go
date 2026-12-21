@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
 	globaltask "github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metastore"
@@ -44,7 +45,7 @@ func TestNewCompactionTaskHasNoAdmissionSideEffects(t *testing.T) {
 		datapb.CompactionType_BumpSchemaVersionCompaction,
 	} {
 		t.Run(kind.String(), func(t *testing.T) {
-			plan := &datapb.CompactionTask{PlanID: 10, Type: kind, State: datapb.CompactionTaskState_executing}
+			plan := &datapb.CompactionTask{PlanID: 10, PartitionID: 1, Type: kind, State: datapb.CompactionTaskState_executing}
 			before := proto.Clone(plan)
 			task, err := inspector.newCompactionTask(plan)
 			require.NoError(t, err)
@@ -125,7 +126,8 @@ func TestRecoverL0DoesNotApplyNewTaskExclusion(t *testing.T) {
 			mt := ctask.NewMockCompactionMeta(t)
 			plan := &datapb.CompactionTask{
 				PlanID: 10, Type: datapb.CompactionType_Level0DeleteCompaction,
-				State: state, Channel: "ch-1", InputSegments: []int64{1}, NodeID: 7,
+				State: state, PartitionID: 1, Channel: "ch-1", InputSegments: []int64{1}, NodeID: 7,
+				Pos: &msgpb.MsgPosition{Timestamp: 200},
 			}
 			mt.EXPECT().GetCompactionChangeGroup(plan).Return(nil, nil).Once()
 			mt.EXPECT().ValidateSegmentStateBeforeCompleteCompactionMutation(plan).Return(nil).Once()
@@ -245,7 +247,7 @@ func TestLoadMetaQueuesUnfinishedTaskWithoutRestamping(t *testing.T) {
 	defer inspector.Stop()
 	require.NoError(t, inspector.LoadMeta())
 	require.Equal(t, 1, inspector.queueTasks.Len())
-	restored, err := inspector.queueTasks.Dequeue()
+	restored, err := dequeueForTest(inspector.queueTasks)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(plan, restored.GetTaskProto()))
 }

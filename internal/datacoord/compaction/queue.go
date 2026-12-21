@@ -102,6 +102,7 @@ type CompactionQueue struct {
 	prioritizer     Prioritizer
 	prioritizerName *string
 	capacity        int
+	reservedSlots   int // Tasks being evaluated or deferred by the current scheduling pass.
 }
 
 func NewCompactionQueue(capacity int, prioritizer Prioritizer) *CompactionQueue {
@@ -116,15 +117,20 @@ func NewCompactionQueue(capacity int, prioritizer Prioritizer) *CompactionQueue 
 func (q *CompactionQueue) Enqueue(t ctask.CompactionTask) error {
 	q.lock.Lock()
 	defer q.lock.Unlock()
-	if q.capacity > 0 && len(q.pq) >= q.capacity {
+	if q.capacity > 0 && len(q.pq)+q.reservedSlots >= q.capacity {
 		return errFull
 	}
 
-	heap.Push(&q.pq, &Item[ctask.CompactionTask]{value: t, priority: q.prioritizer(t)})
+	q.pushLocked(&Item[ctask.CompactionTask]{value: t})
 	return nil
 }
 
-func (q *CompactionQueue) Dequeue() (ctask.CompactionTask, error) {
+func (q *CompactionQueue) pushLocked(item *Item[ctask.CompactionTask]) {
+	item.priority = q.prioritizer(item.value)
+	heap.Push(&q.pq, item)
+}
+
+func (q *CompactionQueue) dequeueAndReserve() (*Item[ctask.CompactionTask], error) {
 	q.lock.Lock()
 	defer q.lock.Unlock()
 
@@ -133,7 +139,19 @@ func (q *CompactionQueue) Dequeue() (ctask.CompactionTask, error) {
 	}
 
 	item := heap.Pop(&q.pq).(*Item[ctask.CompactionTask])
-	return item.value, nil
+	q.reservedSlots++
+	return item, nil
+}
+
+// releaseSlot returns a deferred task to its reserved slot, or frees the
+// slot when the task has left the pending state.
+func (q *CompactionQueue) releaseSlot(deferred *Item[ctask.CompactionTask]) {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+	q.reservedSlots--
+	if deferred != nil {
+		q.pushLocked(deferred)
+	}
 }
 
 // UpdatePrioritizer sets the prioritizer out of band, so the queue no longer
@@ -185,10 +203,11 @@ func (q *CompactionQueue) ForEach(f func(ctask.CompactionTask)) {
 	})
 }
 
+// Len includes pending tasks temporarily held by the scheduler.
 func (q *CompactionQueue) Len() int {
 	q.lock.RLock()
 	defer q.lock.RUnlock()
-	return len(q.pq)
+	return len(q.pq) + q.reservedSlots
 }
 
 var (

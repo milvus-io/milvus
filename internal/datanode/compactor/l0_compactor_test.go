@@ -46,6 +46,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -160,7 +161,7 @@ func (s *LevelZeroCompactionTaskSuite) TestProcessUploadByCheckFail() {
 		Type:   datapb.CompactionType_Level0DeleteCompaction,
 		SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{
 			{
-				SegmentID: 100, Level: datapb.SegmentLevel_L0, Deltalogs: []*datapb.FieldBinlog{
+				SegmentID: 100, PartitionID: common.AllPartitionsID, Level: datapb.SegmentLevel_L0, Deltalogs: []*datapb.FieldBinlog{
 					{
 						Binlogs: []*datapb.Binlog{
 							{LogPath: "a/b/c1", LogSize: 100},
@@ -211,8 +212,9 @@ func (s *LevelZeroCompactionTaskSuite) TestProcessUploadByCheckFail() {
 	})
 	l0Segments := []*datapb.CompactionSegmentBinlogs{
 		{
-			SegmentID: 100,
-			Level:     datapb.SegmentLevel_L0,
+			SegmentID:   100,
+			PartitionID: common.AllPartitionsID,
+			Level:       datapb.SegmentLevel_L0,
 			Deltalogs: []*datapb.FieldBinlog{
 				{
 					Binlogs: []*datapb.Binlog{
@@ -235,7 +237,7 @@ func (s *LevelZeroCompactionTaskSuite) TestCompactLinear() {
 		SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{
 			{
 				CollectionID: 1,
-				SegmentID:    100, Level: datapb.SegmentLevel_L0, Deltalogs: []*datapb.FieldBinlog{
+				SegmentID:    100, PartitionID: common.AllPartitionsID, Level: datapb.SegmentLevel_L0, Deltalogs: []*datapb.FieldBinlog{
 					{
 						Binlogs: []*datapb.Binlog{
 							{LogPath: "a/b/c1", LogSize: 100},
@@ -248,7 +250,7 @@ func (s *LevelZeroCompactionTaskSuite) TestCompactLinear() {
 			},
 			{
 				CollectionID: 1,
-				SegmentID:    101, Level: datapb.SegmentLevel_L0, Deltalogs: []*datapb.FieldBinlog{
+				SegmentID:    101, PartitionID: common.AllPartitionsID, Level: datapb.SegmentLevel_L0, Deltalogs: []*datapb.FieldBinlog{
 					{
 						Binlogs: []*datapb.Binlog{
 							{LogPath: "a/d/c1", LogSize: 100},
@@ -337,7 +339,7 @@ func (s *LevelZeroCompactionTaskSuite) TestCompactBatch() {
 		Type:   datapb.CompactionType_Level0DeleteCompaction,
 		SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{
 			{
-				SegmentID: 100, Level: datapb.SegmentLevel_L0, Deltalogs: []*datapb.FieldBinlog{
+				SegmentID: 100, PartitionID: common.AllPartitionsID, Level: datapb.SegmentLevel_L0, Deltalogs: []*datapb.FieldBinlog{
 					{
 						Binlogs: []*datapb.Binlog{
 							{LogPath: "a/b/c1", LogSize: 100},
@@ -349,7 +351,7 @@ func (s *LevelZeroCompactionTaskSuite) TestCompactBatch() {
 				},
 			},
 			{
-				SegmentID: 101, Level: datapb.SegmentLevel_L0, Deltalogs: []*datapb.FieldBinlog{
+				SegmentID: 101, PartitionID: common.AllPartitionsID, Level: datapb.SegmentLevel_L0, Deltalogs: []*datapb.FieldBinlog{
 					{
 						Binlogs: []*datapb.Binlog{
 							{LogPath: "a/d/c1", LogSize: 100},
@@ -426,8 +428,8 @@ func (s *LevelZeroCompactionTaskSuite) TestAggregateDeleteReadBuffer() {
 	s.task.plan.PluginContext = []*commonpb.KeyValuePair{{Key: hookutil.CipherConfigUnsafeEZK, Value: "7:AQID"}}
 	s.task.plan.ReadBasisBytes = 16 << 20
 	s.task.plan.SegmentBinlogs = []*datapb.CompactionSegmentBinlogs{
-		{CollectionID: 42, Level: datapb.SegmentLevel_L0, Manifest: "first"},
-		{CollectionID: 42, Level: datapb.SegmentLevel_L0, Manifest: "second"},
+		{CollectionID: 42, PartitionID: common.AllPartitionsID, Level: datapb.SegmentLevel_L0, Manifest: "first"},
+		{CollectionID: 42, PartitionID: common.AllPartitionsID, Level: datapb.SegmentLevel_L0, Manifest: "second"},
 		{CollectionID: 42, Level: datapb.SegmentLevel_L1, SegmentID: 1},
 	}
 	bfs := mockey.Mock((*LevelZeroCompactionTask).loadBF).Return(map[int64]*pkoracle.BloomFilterSet{}, nil).Build()
@@ -466,6 +468,10 @@ func (s *LevelZeroCompactionTaskSuite) TestPackedOutputPluginContext() {
 	s.ErrorIs(err, stop)
 }
 
+func deleteOnlyScan(scan deleteScan) l0Scan {
+	return l0Scan{deletes: map[int64]deleteScan{common.AllPartitionsID: scan}}
+}
+
 func (s *LevelZeroCompactionTaskSuite) scanDeletes(_ schemapb.DataType, visit func(*storage.DeleteBatch) error) error {
 	for i := range s.dData.Pks {
 		if err := visit(&storage.DeleteBatch{Pks: s.dData.Pks[i : i+1], Tss: s.dData.Tss[i : i+1]}); err != nil {
@@ -488,7 +494,7 @@ func (s *LevelZeroCompactionTaskSuite) TestSplitAndWrite() {
 	}
 
 	ctx := s.T().Context()
-	segments, err := s.task.splitAndWrite(ctx, s.scanDeletes, filters, taskcost.NewBudget(192), targets)
+	segments, err := s.task.splitAndWrite(ctx, deleteOnlyScan(s.scanDeletes), filters, taskcost.NewBudget(192), targets)
 	s.Require().NoError(err)
 	s.Require().Len(segments, len(targets))
 	s.mockBinlogIO.AssertNumberOfCalls(s.T(), "Upload", len(targets))
@@ -528,7 +534,11 @@ func (s *LevelZeroCompactionTaskSuite) TestSplitAndWriteAllocationFailure() {
 	// Both pieces for the first target use the same ID. Only opening the
 	// second target can fail, after the first upload has finished.
 	s.task.allocator = allocator.NewLocalAllocator(200, 201)
-	results, err := s.task.splitAndWrite(s.T().Context(), s.scanDeletes,
+	cm := mocks.NewChunkManager(s.T())
+	uploaded := metautil.BuildDeltaLogPath(s.task.compactionParams.StorageConfig.GetRootPath(), 0, 0, 100, 200)
+	cm.EXPECT().MultiRemove(mock.Anything, []string{uploaded}).Return(nil).Once()
+	s.task.cm = cm
+	results, err := s.task.splitAndWrite(s.T().Context(), deleteOnlyScan(s.scanDeletes),
 		map[int64]*pkoracle.BloomFilterSet{100: bf, 101: bf}, taskcost.NewBudget(128),
 		[]*datapb.CompactionSegmentBinlogs{{SegmentID: 100}, {SegmentID: 101}})
 	s.True(allocator.IsIDExhausted(err))
@@ -569,7 +579,7 @@ func (s *LevelZeroCompactionTaskSuite) TestSplitAndWriteV3ReturnsDeltaSummaryWit
 	).Build()
 	defer patchManifest.UnPatch()
 
-	segments, err := s.task.splitAndWrite(context.Background(), s.scanDeletes, map[int64]*pkoracle.BloomFilterSet{100: bf}, taskcost.NewBudget(64), s.task.plan.GetSegmentBinlogs())
+	segments, err := s.task.splitAndWrite(context.Background(), deleteOnlyScan(s.scanDeletes), map[int64]*pkoracle.BloomFilterSet{100: bf}, taskcost.NewBudget(64), s.task.plan.GetSegmentBinlogs())
 	s.NoError(err)
 	s.Require().Len(segments, 1)
 	s.Empty(segments[0].GetManifest())
@@ -617,7 +627,7 @@ func (s *LevelZeroCompactionTaskSuite) TestDirectDeletesDiscardLegacyLogOnScanFa
 		}
 		return scanErr
 	}
-	results, err := s.task.splitAndWrite(s.T().Context(), scan,
+	results, err := s.task.splitAndWrite(s.T().Context(), deleteOnlyScan(scan),
 		map[int64]*pkoracle.BloomFilterSet{100: bf}, taskcost.NewBudget(64<<20),
 		[]*datapb.CompactionSegmentBinlogs{{SegmentID: 100}})
 	s.ErrorIs(err, scanErr)
@@ -638,7 +648,7 @@ func (s *LevelZeroCompactionTaskSuite) TestPackedTargetStreamsAtWriterThreshold(
 		s.Zero(writer.closes)
 		return err
 	}
-	segments, err := s.task.splitAndWrite(s.T().Context(), scan, map[int64]*pkoracle.BloomFilterSet{100: bf}, taskcost.NewBudget(64<<20), targets)
+	segments, err := s.task.splitAndWrite(s.T().Context(), deleteOnlyScan(scan), map[int64]*pkoracle.BloomFilterSet{100: bf}, taskcost.NewBudget(64<<20), targets)
 	s.Require().NoError(err)
 	s.Require().Len(segments, 1)
 	s.EqualValues(2, segments[0].GetNumOfRows())
@@ -657,7 +667,7 @@ func (s *LevelZeroCompactionTaskSuite) TestSplitAndWriteClosesOnFailure() {
 	writer := &l0TestRecordWriter{writeErr: errors.New("write failed"), closeErr: errors.New("cleanup failed")}
 	patch := mockey.Mock(storage.NewDeltalogWriter).Return(writer, nil).Build()
 	defer patch.UnPatch()
-	results, err := s.task.splitAndWrite(s.T().Context(), s.scanDeletes, map[int64]*pkoracle.BloomFilterSet{100: bf}, taskcost.NewBudget(256), targets)
+	results, err := s.task.splitAndWrite(s.T().Context(), deleteOnlyScan(s.scanDeletes), map[int64]*pkoracle.BloomFilterSet{100: bf}, taskcost.NewBudget(256), targets)
 	s.ErrorIs(err, writer.writeErr)
 	s.Empty(results)
 	s.Equal(1, writer.closes)
@@ -676,7 +686,7 @@ func (s *LevelZeroCompactionTaskSuite) TestSplitAndWriteCancelledScanOpensNoPack
 		cancel()
 		return err
 	}
-	results, err := s.task.splitAndWrite(ctx, scan, map[int64]*pkoracle.BloomFilterSet{100: bf}, taskcost.NewBudget(256), targets)
+	results, err := s.task.splitAndWrite(ctx, deleteOnlyScan(scan), map[int64]*pkoracle.BloomFilterSet{100: bf}, taskcost.NewBudget(256), targets)
 	s.ErrorIs(err, context.Canceled)
 	s.Empty(results)
 	s.Zero(patch.Times())
@@ -697,7 +707,7 @@ func (s *LevelZeroCompactionTaskSuite) TestSplitAndWriteDiscardsSealedOutputsOnC
 		return ctx.Err() == nil && writer.closes == 1
 	}), []string{path.Join(basePath, "_delta", "200")}).Return(nil).Once()
 	s.task.cm = cm
-	results, err := s.task.splitAndWrite(ctx, s.scanDeletes, map[int64]*pkoracle.BloomFilterSet{100: bf}, taskcost.NewBudget(256), targets)
+	results, err := s.task.splitAndWrite(ctx, deleteOnlyScan(s.scanDeletes), map[int64]*pkoracle.BloomFilterSet{100: bf}, taskcost.NewBudget(256), targets)
 	s.ErrorIs(err, context.Canceled)
 	s.Empty(results)
 	s.Equal(1, writer.closes)
@@ -870,7 +880,7 @@ func (s *LevelZeroCompactionTaskSuite) TestLoadBFWithDecompression() {
 			Data: []int64{1, 2, 3, 4, 5},
 		}
 		sw := &storage.StatsWriter{}
-		err := sw.GenerateByData(common.RowIDField, schemapb.DataType_Int64, data)
+		err := sw.GenerateByData(1, schemapb.DataType_Int64, data)
 		s.NoError(err)
 
 		cm := mocks.NewChunkManager(s.T())
@@ -937,10 +947,10 @@ func (s *LevelZeroCompactionTaskSuite) TestLoadBFWithDecompression() {
 			Data: []int64{4, 5, 6},
 		}
 		sw1 := &storage.StatsWriter{}
-		err := sw1.GenerateByData(common.RowIDField, schemapb.DataType_Int64, data1)
+		err := sw1.GenerateByData(1, schemapb.DataType_Int64, data1)
 		s.NoError(err)
 		sw2 := &storage.StatsWriter{}
-		err = sw2.GenerateByData(common.RowIDField, schemapb.DataType_Int64, data2)
+		err = sw2.GenerateByData(1, schemapb.DataType_Int64, data2)
 		s.NoError(err)
 
 		cm := mocks.NewChunkManager(s.T())
@@ -986,10 +996,8 @@ func (s *LevelZeroCompactionTaskSuite) TestLoadBFWithDecompression() {
 		s.task.cm = cm
 
 		bfs, err := s.task.loadBF(context.Background(), plan.SegmentBinlogs)
-		s.NoError(err)
-		s.Len(bfs, 1)
-		s.Contains(bfs, int64(303))
-		// Bloom filter should be empty since no stats were loaded
+		s.ErrorContains(err, "missing bloom filter stats")
+		s.Empty(bfs)
 	})
 
 	s.Run("verify root path parameter usage", func() {
@@ -1032,7 +1040,7 @@ func (s *LevelZeroCompactionTaskSuite) TestLoadBFWithDecompression() {
 			Data: []int64{1, 2, 3},
 		}
 		sw := &storage.StatsWriter{}
-		err := sw.GenerateByData(common.RowIDField, schemapb.DataType_Int64, data)
+		err := sw.GenerateByData(1, schemapb.DataType_Int64, data)
 		s.NoError(err)
 
 		cm := mocks.NewChunkManager(s.T())

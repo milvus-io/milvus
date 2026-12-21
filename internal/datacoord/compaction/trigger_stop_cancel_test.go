@@ -600,7 +600,7 @@ func TestCompactionTriggerManagerStopCancelsPolicySweepAndManualTrigger(t *testi
 	require.Empty(t, inspector.snapshot())
 
 	// Subsequent ManualTrigger after Stop() must reject new work immediately.
-	_, err := mgr.ManualTrigger(context.Background(), &milvuspb.ManualCompactionRequest{
+	_, _, err := mgr.ManualTrigger(context.Background(), &milvuspb.ManualCompactionRequest{
 		CollectionID: 1001,
 		L0Compaction: true,
 	})
@@ -691,7 +691,7 @@ func TestCompactionTriggerManagerStopDuringInFlightManualTriggerAfterViewGenerat
 	resCh := make(chan manualResult, 1)
 	go func() {
 		// Keep the caller's own RPC ctx alive so only Stop() cancels the merged ctx.
-		id, err := mgr.ManualTrigger(context.Background(), &milvuspb.ManualCompactionRequest{
+		id, _, err := mgr.ManualTrigger(context.Background(), &milvuspb.ManualCompactionRequest{
 			CollectionID: collID,
 			L0Compaction: true,
 		})
@@ -794,7 +794,7 @@ func TestManualTriggerReturnsTriggerIDWhenEnqueuedBeforeStop(t *testing.T) {
 	}
 	resCh := make(chan manualResult, 1)
 	go func() {
-		id, err := mgr.ManualTrigger(context.Background(), &milvuspb.ManualCompactionRequest{
+		id, _, err := mgr.ManualTrigger(context.Background(), &milvuspb.ManualCompactionRequest{
 			CollectionID: collID,
 			L0Compaction: true,
 		})

@@ -58,6 +58,15 @@ type L0CompactionTaskSuite struct {
 
 func (s *L0CompactionTaskSuite) SetupTest() {
 	s.mockMeta = ctask.NewDefaultMockCompactionMeta(s.T())
+	// Distinguish the pending UPDATE check from the sealed target lookup.
+	s.mockMeta.EXPECT().SelectSegments(mock.Anything, mock.Anything, mock.MatchedBy(func(f meta.SegmentFilter) bool {
+		return f.Match(&meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			CollectionID: 1,
+			Level:        datapb.SegmentLevel_L0,
+			State:        commonpb.SegmentState_Flushed,
+			Deltalogs:    []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{UpdateKeys: 1}}}},
+		}})
+	})).Return(nil).Maybe()
 	s.mockCatalog = mocks.NewGenericCatalog(s.T())
 	s.compactionTaskMeta = ctask.NewCompactionTaskMetaOverCatalog(s.mockCatalog)
 	s.mockAlloc = allocator.NewMockAllocator(s.T())
@@ -219,6 +228,8 @@ func (s *L0CompactionTaskSuite) TestProcessRefreshPlan_NormalL0() {
 	s.mockMeta.EXPECT().GetHealthySegment(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, segID int64) *meta.SegmentInfo {
 		return &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 			ID:            segID,
+			CollectionID:  1,
+			PartitionID:   10,
 			Level:         datapb.SegmentLevel_L0,
 			InsertChannel: channel,
 			State:         commonpb.SegmentState_Flushed,
@@ -230,6 +241,7 @@ func (s *L0CompactionTaskSuite) TestProcessRefreshPlan_NormalL0() {
 		TriggerID:     19530,
 		CollectionID:  1,
 		PartitionID:   10,
+		Channel:       channel,
 		Type:          datapb.CompactionType_Level0DeleteCompaction,
 		NodeID:        1,
 		State:         datapb.CompactionTaskState_executing,
@@ -277,6 +289,8 @@ func (s *L0CompactionTaskSuite) TestProcessRefreshPlan_SelectZeroSegmentsL0() {
 	s.mockMeta.EXPECT().GetHealthySegment(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, segID int64) *meta.SegmentInfo {
 		return &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 			ID:            segID,
+			CollectionID:  1,
+			PartitionID:   10,
 			Level:         datapb.SegmentLevel_L0,
 			InsertChannel: channel,
 			State:         commonpb.SegmentState_Flushed,
@@ -290,6 +304,7 @@ func (s *L0CompactionTaskSuite) TestProcessRefreshPlan_SelectZeroSegmentsL0() {
 		TriggerID:     19530,
 		CollectionID:  1,
 		PartitionID:   10,
+		Channel:       channel,
 		Type:          datapb.CompactionType_Level0DeleteCompaction,
 		NodeID:        1,
 		State:         datapb.CompactionTaskState_executing,
@@ -336,6 +351,8 @@ func (s *L0CompactionTaskSuite) TestBuildCompactionRequestFailed_AllocFailed() {
 	s.mockMeta.EXPECT().GetHealthySegment(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, segID int64) *meta.SegmentInfo {
 		return &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 			ID:            segID,
+			CollectionID:  1,
+			PartitionID:   10,
 			Level:         datapb.SegmentLevel_L0,
 			InsertChannel: channel,
 			State:         commonpb.SegmentState_Flushed,
@@ -347,6 +364,7 @@ func (s *L0CompactionTaskSuite) TestBuildCompactionRequestFailed_AllocFailed() {
 		TriggerID:     19530,
 		CollectionID:  1,
 		PartitionID:   10,
+		Channel:       channel,
 		Type:          datapb.CompactionType_Level0DeleteCompaction,
 		NodeID:        1,
 		State:         datapb.CompactionTaskState_executing,
@@ -396,6 +414,8 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 		s.mockMeta.EXPECT().GetHealthySegment(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, segID int64) *meta.SegmentInfo {
 			return &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 				ID:            segID,
+				CollectionID:  1,
+				PartitionID:   10,
 				Level:         datapb.SegmentLevel_L0,
 				InsertChannel: channel,
 				State:         commonpb.SegmentState_Flushed,
@@ -437,6 +457,8 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 		s.mockMeta.EXPECT().GetHealthySegment(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, segID int64) *meta.SegmentInfo {
 			return &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 				ID:            segID,
+				CollectionID:  1,
+				PartitionID:   10,
 				Level:         datapb.SegmentLevel_L0,
 				InsertChannel: channel,
 				State:         commonpb.SegmentState_Flushed,

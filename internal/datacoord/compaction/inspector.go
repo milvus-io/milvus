@@ -33,10 +33,12 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/targets"
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
+	"github.com/milvus-io/milvus/internal/datacoord/compaction/view"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -223,6 +225,36 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 	}
 
 	l0ChannelExcludes := typeutil.NewSet[string]()
+	prefixEnabled := paramtable.Get().ProxyCfg.PKUpdateEnabled.GetAsBool()
+	// Queue priorities and recovery order need not follow WAL time. The
+	// policy gives every prefix in a manual chain the same scope label.
+	prefixScope := func(t *datapb.CompactionTask) view.CompactionGroupLabel {
+		return view.CompactionGroupLabel{CollectionID: t.GetCollectionID(), PartitionID: t.GetPartitionID(), Channel: t.GetChannel()}
+	}
+	firstPrefix := make(map[view.CompactionGroupLabel]uint64)
+	if prefixEnabled {
+		c.queueTasks.ForEach(func(t ctask.CompactionTask) {
+			if through := t.GetTaskProto().GetL0DispatchThrough(); through != 0 {
+				label := prefixScope(t.GetTaskProto())
+				if firstPrefix[label] == 0 || through < firstPrefix[label] {
+					firstPrefix[label] = through
+				}
+			}
+		})
+	}
+	l0Scopes := make(map[string]typeutil.Set[int64])
+	reserveL0 := func(t *datapb.CompactionTask) {
+		channel := t.GetChannel()
+		l0ChannelExcludes.Insert(channel)
+		// A running prefix still owns its scope if admission is turned off.
+		if !prefixEnabled && t.GetL0DispatchThrough() == 0 {
+			return
+		}
+		if l0Scopes[channel] == nil {
+			l0Scopes[channel] = typeutil.NewSet[int64]()
+		}
+		l0Scopes[channel].Insert(t.GetPartitionID())
+	}
 	mixChannelExcludes := typeutil.NewSet[string]()
 	clusterChannelExcludes := typeutil.NewSet[string]()
 	mixLabelExcludes := typeutil.NewSet[string]()
@@ -233,7 +265,7 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 	for _, t := range c.executingTasks {
 		switch t.GetTaskProto().GetType() {
 		case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
-			l0ChannelExcludes.Insert(t.GetTaskProto().GetChannel())
+			reserveL0(t.GetTaskProto())
 		case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
 			mixChannelExcludes.Insert(t.GetTaskProto().GetChannel())
 			mixLabelExcludes.Insert(t.GetLabel())
@@ -244,11 +276,11 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 	}
 	c.executingGuard.RUnlock()
 
-	excluded := make([]ctask.CompactionTask, 0)
+	excluded := make([]*Item[ctask.CompactionTask], 0)
 	defer func() {
 		// Add back the excluded tasks
-		for _, t := range excluded {
-			c.queueTasks.Enqueue(t)
+		for _, item := range excluded {
+			c.queueTasks.releaseSlot(item)
 		}
 	}()
 
@@ -256,10 +288,11 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 	// 1. no more task to schedule (the task queue is empty)
 	// 2. no available slots
 	for {
-		t, err := c.queueTasks.Dequeue()
+		item, err := c.queueTasks.dequeueAndReserve()
 		if err != nil {
 			break // 1. no more task to schedule
 		}
+		t := item.value
 
 		switch t.GetTaskProto().GetType() {
 		case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
@@ -271,10 +304,11 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 				failed.State = datapb.CompactionTaskState_failed
 				failed.FailReason = "L0 deferred while segment change publication is pending"
 				if err := c.compactionTaskMeta.SaveCompactionTask(context.TODO(), failed); err != nil {
-					excluded = append(excluded, t)
+					excluded = append(excluded, item)
 					continue
 				}
 				t.SetTask(failed)
+				c.queueTasks.releaseSlot(nil)
 				c.cleaningGuard.Lock()
 				c.cleaningTasks[t.GetTaskID()] = t
 				c.cleaningGuard.Unlock()
@@ -282,19 +316,29 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 				metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", t.GetTaskProto().GetNodeID()), t.GetTaskProto().GetType().String(), metrics.Done).Inc()
 				continue
 			}
-			if mixChannelExcludes.Contain(t.GetTaskProto().GetChannel()) ||
-				clusterChannelExcludes.Contain(t.GetTaskProto().GetChannel()) {
-				excluded = append(excluded, t)
+			if through := t.GetTaskProto().GetL0DispatchThrough(); prefixEnabled && through != 0 && firstPrefix[prefixScope(t.GetTaskProto())] != through {
+				excluded = append(excluded, item)
 				continue
 			}
-			l0ChannelExcludes.Insert(t.GetTaskProto().GetChannel())
+			scopes := l0Scopes[t.GetTaskProto().GetChannel()]
+			part := t.GetTaskProto().GetPartitionID()
+			if len(scopes) != 0 && (part == common.AllPartitionsID || scopes.Contain(part) || scopes.Contain(common.AllPartitionsID)) {
+				excluded = append(excluded, item)
+				continue
+			}
+			if mixChannelExcludes.Contain(t.GetTaskProto().GetChannel()) ||
+				clusterChannelExcludes.Contain(t.GetTaskProto().GetChannel()) {
+				excluded = append(excluded, item)
+				continue
+			}
+			reserveL0(t.GetTaskProto())
 			selected = append(selected, t)
 		case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
 			// BumpSchemaVersionCompaction shares the same exclusion rules as Mix/Sort:
 			// - Channel-level mutual exclusion with L0 (L0 may write delta logs to any segment on the channel)
 			// - Label-level exclusion registered for Clustering awareness
 			if l0ChannelExcludes.Contain(t.GetTaskProto().GetChannel()) {
-				excluded = append(excluded, t)
+				excluded = append(excluded, item)
 				continue
 			}
 			mixChannelExcludes.Insert(t.GetTaskProto().GetChannel())
@@ -304,7 +348,7 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 			if l0ChannelExcludes.Contain(t.GetTaskProto().GetChannel()) ||
 				mixLabelExcludes.Contain(t.GetLabel()) ||
 				clusterLabelExcludes.Contain(t.GetLabel()) {
-				excluded = append(excluded, t)
+				excluded = append(excluded, item)
 				continue
 			}
 			clusterChannelExcludes.Insert(t.GetTaskProto().GetChannel())
@@ -312,6 +356,7 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 			selected = append(selected, t)
 		}
 
+		c.queueTasks.releaseSlot(nil)
 		c.executingGuard.Lock()
 		c.executingTasks[t.GetTaskProto().GetPlanID()] = t
 		c.scheduler.Enqueue(t)
@@ -618,6 +663,9 @@ func (c *Inspector) newCompactionTask(t *datapb.CompactionTask) (ctask.Compactio
 	case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction:
 		task = ctask.NewMixCompactionTask(t, c.allocator, c.meta, c.compactionTaskMeta, c.ievm)
 	case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
+		if part := t.GetPartitionID(); part != common.AllPartitionsID && part <= 0 {
+			return nil, merr.WrapErrIllegalCompactionPlanMsg("invalid L0 partition ID %d in plan %d", part, t.GetPlanID())
+		}
 		l0 := ctask.NewL0CompactionTask(t, c.allocator, c.meta, c.compactionTaskMeta)
 		l0.LookupRestoreJob = c.LookupRestoreJob
 		task = l0
@@ -658,6 +706,11 @@ func (c *Inspector) admitCompactionTask(t *datapb.CompactionTask) (ctask.Compact
 // claimCompactionInputs validates input/snapshot state and atomically reserves
 // inputs. Both new tasks and recovered tasks without durable outputs need this.
 func (c *Inspector) claimCompactionInputs(t *datapb.CompactionTask) error {
+	if t.GetType() == datapb.CompactionType_Level0DeleteCompaction {
+		if _, err := ctask.L0TargetBoundary(t); err != nil {
+			return err
+		}
+	}
 	if err := c.meta.ValidateSegmentStateBeforeCompleteCompactionMutation(t); err != nil {
 		return err
 	}
@@ -755,7 +808,7 @@ func (c *Inspector) cleanFailedTasks() {
 // before planning and before each submission, so maxTaskNum is a soft cap.
 func (c *Inspector) isFull() bool {
 	pending := c.queueTasks.Len()
-	if pending >= c.queueTasks.capacity {
+	if c.queueTasks.capacity > 0 && pending >= c.queueTasks.capacity {
 		return true
 	}
 	maxTaskNum := Params.DataCoordCfg.CompactionMaxTaskNum.GetAsInt()
