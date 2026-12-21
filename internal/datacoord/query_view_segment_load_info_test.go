@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -511,4 +512,110 @@ func TestQueryViewFullManifestReadsAreBoundedAndIsolated(t *testing.T) {
 		require.Equal(t, result.GetSegmentID()+10, result.GetLoadInfo().GetIndexInfos()[0].GetBuildID())
 		require.Len(t, result.GetLoadInfo().GetIndexInfos()[0].GetIndexFilePaths(), 1)
 	}
+}
+
+func TestQueryViewMetadataOnlyExcludesSystemPKLookupIndexAndSorts(t *testing.T) {
+	const (
+		collectionID = int64(1)
+		pkFieldID    = int64(100)
+		pkIndexID    = -pkFieldID
+		segWithUser  = int64(10)
+		segPKOnly    = int64(11)
+	)
+	base := "files/insert_log/1/2/10"
+	manifestWithUser := packed.MarshalManifestPath(base, 7)
+	manifestPKOnly := packed.MarshalManifestPath("files/insert_log/1/2/11", 7)
+
+	pkDef := model.UnmarshalIndexModel(&indexpb.FieldIndex{
+		IndexInfo: indexparams.PKLookupIndex(collectionID, pkFieldID),
+	})
+	definitions := []*model.Index{
+		pkDef,
+		{CollectionID: collectionID, FieldID: 102, IndexID: 500, IndexName: "vec_hnsw"},
+		{CollectionID: collectionID, FieldID: 101, IndexID: 300, IndexName: "scalar_inv"},
+	}
+
+	segments := map[int64]*meta.SegmentInfo{
+		segWithUser: {SegmentInfo: &datapb.SegmentInfo{
+			ID: segWithUser, CollectionID: collectionID, PartitionID: 2,
+			StorageVersion: storage.StorageV3, ManifestPath: manifestWithUser, ManifestHasIndex: true,
+			TransformStartAfterTimetick: 100,
+			IndexSummaries: []*datapb.SegmentIndexSummary{
+				{IndexId: pkIndexID, FieldId: pkFieldID, BuildId: 200, HasArtifact: true, IndexType: common.PKIndexTypeSTLSort},
+				{IndexId: 500, FieldId: 102, BuildId: 202, HasArtifact: true, IndexType: "HNSW"},
+			},
+		}},
+		segPKOnly: {SegmentInfo: &datapb.SegmentInfo{
+			ID: segPKOnly, CollectionID: collectionID, PartitionID: 2,
+			StorageVersion: storage.StorageV3, ManifestPath: manifestPKOnly, ManifestHasIndex: true,
+			TransformStartAfterTimetick: 100,
+			IndexSummaries: []*datapb.SegmentIndexSummary{
+				{IndexId: pkIndexID, FieldId: pkFieldID, BuildId: 205, HasArtifact: true, IndexType: common.PKIndexTypeSTLSort},
+			},
+		}},
+	}
+
+	tasks := map[int64]map[int64]*model.SegmentIndex{
+		segWithUser: {
+			pkIndexID: {
+				CollectionID: collectionID, PartitionID: 2, SegmentID: segWithUser,
+				IndexID: pkIndexID, BuildID: 200, IndexState: commonpb.IndexState_Finished,
+				IndexType: common.PKIndexTypeSTLSort, IndexFileKeys: []string{"pk.bin"},
+			},
+			300: {
+				CollectionID: collectionID, PartitionID: 2, SegmentID: segWithUser,
+				IndexID: 300, BuildID: 201, IndexState: commonpb.IndexState_Finished,
+				IndexType: "INVERTED", IndexFileKeys: []string{"scalar.bin"},
+			},
+		},
+		segPKOnly: {
+			pkIndexID: {
+				CollectionID: collectionID, PartitionID: 2, SegmentID: segPKOnly,
+				IndexID: pkIndexID, BuildID: 205, IndexState: commonpb.IndexState_Finished,
+				IndexType: common.PKIndexTypeSTLSort, IndexFileKeys: []string{"pk.bin"},
+			},
+		},
+	}
+
+	im := &index.IndexMeta{}
+	s := &Server{
+		meta:        &meta.Meta{IndexCatalog: im, ChunkManager: storage.NewLocalChunkManager(objectstorage.RootPath("files"))},
+		domainMetas: domainMetas{indexMeta: im},
+	}
+	s.UpdateStateCode(commonpb.StateCode_Healthy)
+	defer mockLoadIndexSnapshot(definitions, tasks).UnPatch()
+	defer mockey.Mock((*meta.Meta).GetCollection).Return(&meta.CollectionInfo{Schema: &schemapb.CollectionSchema{}}).Build().UnPatch()
+	defer mockey.Mock((*meta.Meta).GetSegment).To(func(_ *meta.Meta, _ context.Context, id int64) *meta.SegmentInfo {
+		return segments[id]
+	}).Build().UnPatch()
+
+	// Metadata-only queries must never expose the implicit negative PK lookup
+	// index and must return user indexes in deterministic ascending IndexID order.
+	for range 20 {
+		results, returnedDefs, err := s.GetQueryViewSegmentLoadInfos(t.Context(), collectionID, []int64{segWithUser, segPKOnly}, types.QueryViewIndexMetadataOnly)
+		require.NoError(t, err)
+		require.Len(t, returnedDefs, 2)
+		for _, def := range returnedDefs {
+			require.Greater(t, def.GetIndexID(), int64(0))
+		}
+		require.Len(t, results, 2)
+		require.NoError(t, merr.Error(results[0].GetStatus()))
+		userInfos := results[0].GetLoadInfo().GetIndexInfos()
+		require.Len(t, userInfos, 2)
+		require.Equal(t, []int64{300, 500}, []int64{userInfos[0].GetIndexID(), userInfos[1].GetIndexID()})
+		require.Equal(t, []string{"scalar_inv", "vec_hnsw"}, []string{userInfos[0].GetIndexName(), userInfos[1].GetIndexName()})
+
+		require.NoError(t, merr.Error(results[1].GetStatus()))
+		require.Empty(t, results[1].GetLoadInfo().GetIndexInfos())
+	}
+
+	// Physical load modes must retain the implicit PK lookup index for QueryNode.
+	localResults, localDefs, err := s.GetQueryViewSegmentLoadInfos(t.Context(), collectionID, []int64{segWithUser}, types.QueryViewIndexResolveLocally)
+	require.NoError(t, err)
+	require.Len(t, localDefs, 3)
+	require.Contains(t, lo.Map(localDefs, func(d *indexpb.IndexInfo, _ int) int64 { return d.GetIndexID() }), pkIndexID)
+	require.NoError(t, merr.Error(localResults[0].GetStatus()))
+	require.Contains(t, lo.Map(localResults[0].GetManifestIndexes().GetFinishedTasks(), func(f *indexpb.IndexFilePathInfo, _ int) int64 {
+		return f.GetIndexID()
+	}), pkIndexID)
 }

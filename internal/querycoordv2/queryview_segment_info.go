@@ -91,10 +91,10 @@ func (s *Server) queryViewCollectionSegmentInfo(ctx context.Context, collectionI
 			info.IsSorted = meta.GetIsSorted()
 			info.StorageVersion = meta.GetStorageVersion()
 			info.IndexInfos = filterFieldIndexes(meta.GetIndexInfos(), func(index *querypb.FieldIndexInfo) bool {
-				return requiredIndexIDs.Contain(index.GetIndexID())
+				return index != nil && index.GetIndexID() > 0 && requiredIndexIDs.Contain(index.GetIndexID())
 			})
 			slices.SortFunc(info.IndexInfos, func(a, b *querypb.FieldIndexInfo) int {
-				return cmp.Compare(a.GetIndexID(), b.GetIndexID())
+				return cmp.Or(cmp.Compare(a.GetIndexID(), b.GetIndexID()), cmp.Compare(a.GetFieldID(), b.GetFieldID()))
 			})
 			if len(info.IndexInfos) > 0 {
 				info.IndexName = info.IndexInfos[0].GetIndexName()

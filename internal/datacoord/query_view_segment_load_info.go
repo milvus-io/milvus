@@ -1,8 +1,10 @@
 package datacoord
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/samber/lo"
 	"golang.org/x/sync/errgroup"
@@ -56,6 +58,13 @@ func (s *Server) GetQueryViewSegmentLoadInfos(ctx context.Context, collectionID 
 	segmentIDs = lo.Uniq(segmentIDs)
 	indexes, segmentIndexes, segments := s.captureLoadIndexSnapshot(ctx, collectionID, segmentIDs)
 	indexInfos := packQueryViewCollectionIndexInfos(indexes)
+	if indexMode == types.QueryViewIndexMetadataOnly {
+		// Public metadata inspection must not expose implicit system PK lookup
+		// indexes (reserved negative IndexID = -fieldID).
+		indexInfos = slices.DeleteFunc(indexInfos, func(index *indexpb.IndexInfo) bool {
+			return index.GetIndexID() <= 0
+		})
+	}
 	results := make([]*querypb.QueryViewSegmentLoadInfoResult, len(segmentIDs))
 	liveIndexes := lo.SliceToMap(indexInfos, func(index *indexpb.IndexInfo) (int64, *indexpb.IndexInfo) {
 		return index.GetIndexID(), index
@@ -101,7 +110,7 @@ func (s *Server) getQueryViewSegmentLoadInfo(ctx context.Context, collectionID, 
 	var err error
 	switch {
 	case indexMode == types.QueryViewIndexMetadataOnly:
-		live := func(indexID int64) bool { return indexInfos[indexID] != nil }
+		live := func(indexID int64) bool { return indexID > 0 && indexInfos[indexID] != nil }
 		segmentIndexes, _, err = meta.MergeSegmentIndexSummaries(segment.SegmentInfo, segmentIndexes, live)
 	case indexMode == types.QueryViewIndexResolveLocally && segment.GetStorageVersion() == storage.StorageV3 &&
 		segment.GetLevel() != datapb.SegmentLevel_L0 && segment.GetManifestPath() != "":
@@ -192,6 +201,9 @@ func (s *Server) packQueryViewFieldIndexInfos(segment *datapb.SegmentInfo, segme
 		if segmentIndex.IndexState != commonpb.IndexState_Finished {
 			continue
 		}
+		if !includeIndexFiles && segmentIndex.IndexID <= 0 {
+			continue
+		}
 		collectionIndex, ok := collectionIndexByID[segmentIndex.IndexID]
 		if !ok {
 			continue
@@ -206,5 +218,11 @@ func (s *Server) packQueryViewFieldIndexInfos(segment *datapb.SegmentInfo, segme
 		}
 		infos = append(infos, segmentutil.PackQueryViewFieldIndexInfo(collectionIndex, artifact))
 	}
+	slices.SortFunc(infos, func(a, b *querypb.FieldIndexInfo) int {
+		if c := cmp.Compare(a.GetIndexID(), b.GetIndexID()); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.GetFieldID(), b.GetFieldID())
+	})
 	return infos, nil
 }

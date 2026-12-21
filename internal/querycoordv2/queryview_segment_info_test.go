@@ -42,6 +42,13 @@ func TestQueryViewSegmentInfo(t *testing.T) {
 	var onRead func()
 	var readErr error
 	var segmentErr error
+	// Out-of-order selected indexes (9, 7) plus an unselected/hidden index (5):
+	// only {7, 9} must remain, sorted ascending so IndexID 7 ("FLAT") is first.
+	indexInfos := []*querypb.FieldIndexInfo{
+		{IndexID: 5, IndexName: "HIDDEN"},
+		{IndexID: 9, IndexName: "BITMAP"},
+		{IndexID: 7, IndexName: "FLAT"},
+	}
 	reads := 0
 	patches := []*mockey.Mocker{
 		mockey.Mock((*loadmgr.LoadConfigStore).GetConfigWithVersion).To(func(_ *loadmgr.LoadConfigStore, cid int64) (*loadmgr.LoadConfig, uint64) {
@@ -70,13 +77,7 @@ func TestQueryViewSegmentInfo(t *testing.T) {
 						NumOfRows:      100,
 						IsSorted:       true,
 						StorageVersion: 3,
-						// Out-of-order selected indexes (9, 7) plus an unselected/hidden index (5):
-						// only {7, 9} must remain, sorted ascending so IndexID 7 ("FLAT") is first.
-						IndexInfos: []*querypb.FieldIndexInfo{
-							{IndexID: 5, IndexName: "HIDDEN"},
-							{IndexID: 9, IndexName: "BITMAP"},
-							{IndexID: 7, IndexName: "FLAT"},
-						},
+						IndexInfos:     indexInfos,
 					},
 				})
 			}
@@ -225,5 +226,48 @@ func TestQueryViewSegmentInfo(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, infos)
 		require.Equal(t, before, reads)
+	})
+	t.Run("excludes system PK lookup index and sorts deterministically", func(t *testing.T) {
+		up(10, "v0", 6, 1, 108)
+		saved := indexInfos
+		savedCfg := cfg
+		defer func() {
+			indexInfos = saved
+			cfg = savedCfg
+		}()
+
+		cfg = &loadmgr.LoadConfig{
+			CollectionID:   1,
+			RequiredFields: []*viewpb.LoadFieldConfig{{FieldId: 100, IndexIds: []int64{-100, 12, 50}}},
+			Replicas:       savedCfg.Replicas,
+		}
+		indexInfos = []*querypb.FieldIndexInfo{
+			{IndexID: -100, FieldID: 100, IndexName: "__milvus_pk_lookup"},
+			{IndexID: 50, FieldID: 102, IndexName: "vec_idx"},
+			{IndexID: 12, FieldID: 101, IndexName: "scalar_idx"},
+		}
+		infos, err := get(1)
+		require.NoError(t, err)
+		require.Len(t, infos, 1)
+		require.Equal(t, int64(12), infos[0].GetIndexID())
+		require.Equal(t, "scalar_idx", infos[0].GetIndexName())
+		require.Len(t, infos[0].GetIndexInfos(), 2)
+		require.Equal(t, []int64{12, 50}, []int64{infos[0].GetIndexInfos()[0].GetIndexID(), infos[0].GetIndexInfos()[1].GetIndexID()})
+
+		indexInfos = []*querypb.FieldIndexInfo{
+			{IndexID: -100, FieldID: 100, IndexName: "__milvus_pk_lookup"},
+		}
+		infos, err = get(1)
+		require.NoError(t, err)
+		require.Len(t, infos, 1)
+		require.Empty(t, infos[0].GetIndexInfos())
+		require.Zero(t, infos[0].GetIndexID())
+		require.Empty(t, infos[0].GetIndexName())
+
+		indexInfos = nil
+		infos, err = get(1)
+		require.NoError(t, err)
+		require.Len(t, infos, 1)
+		require.Empty(t, infos[0].GetIndexInfos())
 	})
 }
