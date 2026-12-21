@@ -465,6 +465,15 @@ class Expr : public std::enable_shared_from_this<Expr> {
         return signature_;
     }
 
+    // Track boolean polarity before execution. AND/OR preserve polarity;
+    // NOT reverses it. Legacy EXISTS may omit matches only in positive contexts.
+    virtual void
+    SetFilterNegated(bool negated) {
+        for (auto& input : inputs_) {
+            input->SetFilterNegated(negated);
+        }
+    }
+
     // check if this expression can be executed all at once without batch iteration.
     virtual bool
     CanExecuteAllAtOnce() const {
@@ -491,7 +500,9 @@ class Expr : public std::enable_shared_from_this<Expr> {
     // whose operands keep that property (AND/OR) override this to accept the
     // mark and propagate it to their inputs; everywhere else (in particular
     // NOT, where FALSE and UNKNOWN produce different results) the default
-    // no-op stops the propagation.
+    // no-op stops the propagation. A marked expression need only preserve
+    // the set of TRUE rows. Its output may encode UNKNOWN as valid FALSE,
+    // so callers must not use validity to distinguish UNKNOWN from FALSE.
     virtual void
     MarkNullRejecting() {
     }
@@ -923,12 +934,6 @@ class SegmentExpr : public Expr {
             raw_data_prefetch_deferred_ = false;
         }
         return data_scan_cursor_.get();
-    }
-
-    static bool
-    UsesRawPrefetch(const ColumnInterface* column) {
-        return column == nullptr ||
-               column->GetLocalFormat() == ColumnInterface::LocalFormat::Raw;
     }
 
     static void
@@ -1768,10 +1773,7 @@ class SegmentExpr : public Expr {
         FixedVector<bool> valid_buffer;
         const bool use_skip = CanSkipElements(skip_func);
 
-        if (!prefetched_ &&
-            UsesRawPrefetch(CaptureDataScanResources().first.get())) {
-            EnsureRawDataPrefetched();
-        }
+        EnsureRawDataPrefetched();
 
         // A null row contributes no elements, matching StructElementOffsets.
         auto emit_rows =
@@ -1948,6 +1950,47 @@ class SegmentExpr : public Expr {
     // batch like an evaluation. Fields without null elements are not read.
     TargetBitmap
     ProcessElementValidity(OffsetVector* input, int64_t elem_count) {
+        if (is_element_nullable_ && UseIndexCursor()) {
+            const auto& bitmap = GetCachedIndexValidBitmap();
+            if (input != nullptr) {
+                AssertInfo(
+                    static_cast<int64_t>(input->size()) == elem_count,
+                    "element offset input size {} does not match expected {}",
+                    input->size(),
+                    elem_count);
+                TargetBitmap valid(elem_count, true);
+                if (!cached_index_all_valid_) {
+                    for (int64_t i = 0; i < elem_count; ++i) {
+                        const auto elem_id = (*input)[i];
+                        AssertInfo(elem_id >= 0 && static_cast<size_t>(
+                                                       elem_id) < bitmap.size(),
+                                   "element offset {} is outside index "
+                                   "validity size {}",
+                                   elem_id,
+                                   bitmap.size());
+                        valid[i] = bitmap[elem_id];
+                    }
+                }
+                return valid;
+            }
+            // Index validity is in element coordinates, but the cursor counts rows.
+            const auto offsets = GetStructElementOffsets(field_id_);
+            AssertInfo(offsets != nullptr,
+                       "StructElementOffsets not found for field {}",
+                       field_id_.get());
+            const auto start =
+                offsets->ElementIDRangeOfRow(current_index_chunk_pos_).first;
+            AssertInfo(
+                start + elem_count <= static_cast<int64_t>(bitmap.size()),
+                "index validity covers {} elements, batch needs [{}, {})",
+                bitmap.size(),
+                start,
+                start + elem_count);
+            TargetBitmap valid;
+            valid.append(bitmap, start, elem_count);
+            MoveCursorForIndex();
+            return valid;
+        }
         TargetBitmap valid(elem_count, true);
         if (!is_element_nullable_) {
             if (input == nullptr) {
@@ -2392,7 +2435,7 @@ class SegmentExpr : public Expr {
     template <typename T, typename FUNC, typename... ValTypes>
     VectorPtr
     ProcessIndexChunks(FUNC func, const ValTypes&... values) {
-        return ProcessIndexChunksImpl<T>(func, false, values...);
+        return ProcessIndexChunksImpl<T>(func, false, nullptr, values...);
     }
 
     // ProcessIndexChunks with func_returns_row_level flag
@@ -2401,7 +2444,7 @@ class SegmentExpr : public Expr {
     template <typename T, typename FUNC, typename... ValTypes>
     VectorPtr
     ProcessIndexChunksWithRowLevel(FUNC func, const ValTypes&... values) {
-        return ProcessIndexChunksImpl<T>(func, true, values...);
+        return ProcessIndexChunksImpl<T>(func, true, nullptr, values...);
     }
 
     TargetBitmap
@@ -2453,10 +2496,23 @@ class SegmentExpr : public Expr {
         return valid_result;
     }
 
+    // Partial batches, element coordinates and cache flights retain their
+    // existing ownership and slicing protocol.
+    std::optional<BitmapValidity>
+    FullIndexValidity() const {
+        if (!execute_all_at_once_ || selected_element_level_result_ ||
+            !null_reader_ || !selected_reader_ ||
+            selected_reader_->Count() != active_count_) {
+            return std::nullopt;
+        }
+        return null_reader_->SharedValidity();
+    }
+
     template <typename T, typename FUNC, typename... ValTypes>
     VectorPtr
     ProcessIndexChunksImpl(FUNC func,
                            bool func_returns_row_level,
+                           const index_value_t<T>* point,
                            const ValTypes&... values) {
         AssertInfo(num_index_chunk_ == 1,
                    "scalar index should have exactly 1 chunk, got {}",
@@ -2481,6 +2537,25 @@ class SegmentExpr : public Expr {
                 [this]() { return CacheSignature(); },
                 active_count_,
                 [&]() -> ExprCacheHelper::ComputeResult {
+                    if (auto validity = FullIndexValidity()) {
+                        if (point) {
+                            if (auto posting =
+                                    predicate->SharedPosting(*point)) {
+                                AssertInfo(posting->size() == active_count_,
+                                           "unexpected posting size");
+                                return {TargetBitmap{},
+                                        TargetBitmap{},
+                                        std::move(validity),
+                                        std::move(posting)};
+                            }
+                        }
+                        auto data = func(predicate, values...);
+                        AssertInfo(data.size() == active_count_,
+                                   "unexpected index result size");
+                        return {std::move(data),
+                                TargetBitmap{},
+                                std::move(validity)};
+                    }
                     TargetBitmap res = func(predicate, values...);
 
                     TargetBitmap valid_res;
@@ -2497,6 +2572,10 @@ class SegmentExpr : public Expr {
                 /*enable_cache_write=*/true,
                 feature_recorder_,
                 flight_eligible ? &flight_options : nullptr);
+            if (cached.column) {
+                current_index_chunk_pos_ += active_count_;
+                return std::move(cached.column);
+            }
             cached_index_chunk_res_ = cached.result;
             cached_index_chunk_valid_res_ = cached.valid;
             cached_index_chunk_id_ = 0;
@@ -3480,13 +3559,6 @@ class SegmentExpr : public Expr {
             selected_reader_->Prefetch();
         }
         if (exec_path_ == ExprExecPath::RawData) {
-            auto column = CaptureDataScanResources().first;
-            if (!UsesRawPrefetch(column.get())) {
-                // Non-raw formats own their cell selection and pinning.
-                // Legacy chunk prefetch would eagerly load the full column
-                // and defeat their cache policy.
-                return;
-            }
             if (ShouldPrefetchRawDataEagerly()) {
                 PrefetchRawData();
                 prefetched_ = true;

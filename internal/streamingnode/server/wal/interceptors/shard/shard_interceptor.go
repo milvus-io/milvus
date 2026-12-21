@@ -120,7 +120,9 @@ func (impl *shardInterceptor) handleCreateCollection(ctx context.Context, msg me
 	impl.shardManager.CreateCollection(message.MustAsImmutableCreateCollectionMessageV1(msg.IntoImmutableMessage(msgID)))
 	// Register the immutable snapshot retained by the shard manager, including
 	// schemas decoded from legacy CreateCollection messages.
-	impl.allocFunctionRunners(header.GetCollectionId(), createCollectionMsg.VChannel(), impl.shardManager.GetCollectionSchemaSnapshot(header.GetCollectionId()))
+	schema := impl.shardManager.GetCollectionSchemaSnapshot(header.GetCollectionId())
+	impl.allocFunctionRunners(header.GetCollectionId(), createCollectionMsg.VChannel(), schema)
+	impl.pkIndex.onCreateCollection(ctx, createCollectionMsg.VChannel(), header.GetCollectionId(), schema)
 	return msgID, nil
 }
 

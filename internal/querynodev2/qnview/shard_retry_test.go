@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -54,15 +53,18 @@ func (*retryPlanFixture) SubscribeReplicas(_ string, handler wal.ReplicaWatchHan
 
 func (p *retryPlanFixture) GetQueryPlan(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 	version := p.calls.Add(1)
-	return &viewpb.GetQueryPlanResponse{Plan: &viewpb.QueryPlan{
+	return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: &viewpb.QueryPlan{
 		ShardId: shard.IntoProto(), Version: qviews.QueryViewVersion{QueryVersion: version}.IntoProto(),
 		Mvcc:      &viewpb.QueryPlanMVCC{GrowingTimetick: uint64(version + 1), TransformingTimetick: uint64(version + 1)},
 		Request:   &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: req.GetLegacySearchRequest()},
 		WorkNodes: []*viewpb.QueryPlanWorkNode{{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: 705}}}},
-	}}, nil
+	}}}, nil
 }
 
-type retryScopeProvider struct{ handles []qnview.SealedSegmentHandle }
+type retryScopeProvider struct {
+	handles []qnview.SealedSegmentHandle
+	before  func(physicalScan) error
+}
 
 func (p retryScopeProvider) OpenScope(_ context.Context, scope sharedviewquery.ReadScope) (*sharedviewquery.OpenedReadScope, error) {
 	handles := p.handles
@@ -70,7 +72,9 @@ func (p retryScopeProvider) OpenScope(_ context.Context, scope sharedviewquery.R
 		handles = handles[1:]
 	}
 	return &sharedviewquery.OpenedReadScope{Release: func() {}, Pin: func(context.Context, *viewpb.SegmentSelection) (*sqscheduler.PinnedSegments, error) {
-		return pinnedSealedReads(append([]qnview.SealedSegmentHandle(nil), handles...), scope.MVCC.GetTransformingTimetick(), true), nil
+		reads := pinnedSealedReads(append([]qnview.SealedSegmentHandle(nil), handles...), scope.MVCC.GetTransformingTimetick(), true)
+		observeScans(reads, p.before)
+		return reads, nil
 	}}, nil
 }
 
@@ -84,9 +88,24 @@ func (r retrySearchRPC) SearchOnView(ctx context.Context, _ qviews.WorkNode, req
 }
 
 func testScheduledShardRetry(t *testing.T, scheduler *sqscheduler.SQScheduler, handles []qnview.SealedSegmentHandle) {
+	plans := new(retryPlanFixture)
+	ids := make(chan int64, 4)
+	business := merr.SegcoreError(2042, "invalid ef")
+	before := func(scan physicalScan) error {
+		ids <- scan.segment
+		switch plans.calls.Load() {
+		case 1:
+			if scan.segment == 2 {
+				return viewerror.NewViewInvalidated("retired after segment 1 completed")
+			}
+		case 3:
+			return business
+		}
+		return nil
+	}
 	listener := bufconn.Listen(1 << 20)
 	server := grpc.NewServer(grpc.UnaryInterceptor(serviceinterceptor.NewServiceUnaryServerInterceptor()))
-	viewpb.RegisterViewQueryServiceServer(server, sharedviewquery.NewFramework(retryScopeProvider{handles}, optimizer.NewNoopLocalOptimizer(), scheduler))
+	viewpb.RegisterViewQueryServiceServer(server, sharedviewquery.NewFramework(retryScopeProvider{handles: handles, before: before}, optimizer.NewNoopLocalOptimizer(), scheduler))
 	go func() { _ = server.Serve(listener) }()
 	defer server.Stop()
 	conn, err := grpc.NewClient("passthrough:///querynode",
@@ -95,26 +114,8 @@ func testScheduledShardRetry(t *testing.T, scheduler *sqscheduler.SQScheduler, h
 		grpc.WithUnaryInterceptor(serviceinterceptor.NewServiceUnaryClientInterceptor(typeutil.QueryNodeRole)))
 	require.NoError(t, err)
 	defer conn.Close()
-	plans := new(retryPlanFixture)
 	client := queryclient.NewLegacyViewQueryClient(queryclient.ViewQueryClientConfig{MaxRetries: 2}, plans, retrySearchRPC{rpc: viewpb.NewViewQueryServiceClient(conn)}, plans)
 	defer client.Close()
-	var origin func(context.Context, *segments.SearchRequest, []segments.Segment) ([]*segments.SearchResult, error)
-	ids := make(chan int64, 4)
-	business := merr.SegcoreError(2042, "invalid ef")
-	scan := mockey.Mock(segments.SearchSelectedSegments).Origin(&origin).To(func(ctx context.Context, req *segments.SearchRequest, selected []segments.Segment) ([]*segments.SearchResult, error) {
-		id := selected[0].ID()
-		ids <- id
-		switch plans.calls.Load() {
-		case 1:
-			if id == 2 {
-				return nil, viewerror.NewViewInvalidated("retired after segment 1 completed")
-			}
-		case 3:
-			return nil, business
-		}
-		return origin(ctx, req, selected)
-	}).Build()
-	defer scan.UnPatch()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	req := &queryclient.LegacySearchRequest{Req: schedulertest.FloatANN(t, 1)}
@@ -130,10 +131,13 @@ func testScheduledShardRetry(t *testing.T, scheduler *sqscheduler.SQScheduler, h
 	require.NoError(t, err)
 	require.Equal(t, []int64{2}, rows[0].GetIds().GetIntId().GetData())
 	require.Equal(t, []int64{1, 2, 2}, []int64{receive(t, ids), receive(t, ids), receive(t, ids)})
+	require.Empty(t, ids)
 
 	_, err = client.Legacy().Search(ctx, req)
 	require.Error(t, err)
 	require.EqualValues(t, 3, plans.calls.Load())
+	require.EqualValues(t, 2, receive(t, ids))
+	require.Empty(t, ids)
 	require.Equal(t, merr.Code(business), merr.Code(err))
 	require.Equal(t, merr.GetErrorType(business), merr.GetErrorType(err))
 	require.Equal(t, merr.IsRetryableErr(business), merr.IsRetryableErr(err))

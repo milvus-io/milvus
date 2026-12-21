@@ -16,6 +16,7 @@
 
 #include "index/skipindex_stats/SkipIndexStats.h"
 
+#include <cmath>
 #include <cstdint>
 
 #include "arrow/array/array_primitive.h"
@@ -45,16 +46,30 @@ PreparedInQuery::PreparedInQuery(std::vector<Metrics> values)
                     }
                     return std::nullopt;
                 };
-                // Seed from the first literal: "" is a valid bound. Preserve
-                // the existing left-to-right fold, including float NaNs.
-                T min = *extract(values_.front());
-                T max = min;
+                // Ignore floating-point NaNs when computing min/max bounds so
+                // a leading NaN cannot poison the range hull.
+                bool has_bound = false;
+                T min{};
+                T max{};
                 size_t min_index = 0;
                 size_t max_index = 0;
-                for (size_t i = 1; i < values_.size(); ++i) {
+                for (size_t i = 0; i < values_.size(); ++i) {
                     auto value = extract(values_[i]);
                     if (!value.has_value()) {
                         return;  // Mixed numeric types keep the old fallback.
+                    }
+                    if constexpr (std::is_floating_point_v<T>) {
+                        if (std::isnan(*value)) {
+                            continue;
+                        }
+                    }
+                    if (!has_bound) {
+                        min = *value;
+                        max = *value;
+                        min_index = i;
+                        max_index = i;
+                        has_bound = true;
+                        continue;
                     }
                     if (*value < min) {
                         min = *value;
@@ -65,9 +80,12 @@ PreparedInQuery::PreparedInQuery(std::vector<Metrics> values)
                         max_index = i;
                     }
                 }
-                // Copy owning strings rather than borrowing from values_, so
-                // copying/moving a prepared query cannot invalidate its bounds.
-                bounds_.emplace(values_[min_index], values_[max_index]);
+                if (has_bound) {
+                    // Copy owning strings rather than borrowing from values_, so
+                    // copying/moving a prepared query cannot invalidate its
+                    // bounds.
+                    bounds_.emplace(values_[min_index], values_[max_index]);
+                }
             }
         },
         values_.front());

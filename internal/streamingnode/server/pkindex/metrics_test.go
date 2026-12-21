@@ -76,12 +76,23 @@ func TestHandoverMetricsOnSuccessAndFailure(t *testing.T) {
 	assert.InDelta(t, (4 * time.Minute).Seconds(), testutil.ToFloat64(metrics.StreamingNodePKIndexCheckpointLagSeconds.WithLabelValues(nodeID, ch.info.Name)), 1.0)
 	assert.Greater(t, testutil.ToFloat64(metrics.StreamingNodePKIndexActiveBytes.WithLabelValues(nodeID, ch.info.Name)), float64(0))
 
-	// 4. Fatal commit error is counted under reason="fatal".
-	beforeFatal := testutil.ToFloat64(metrics.StreamingNodePKIndexHandoverFailuresTotal.WithLabelValues(nodeID, "commit", "fatal"))
+	// 4. Fenced commit error is counted under reason="fenced" without calling OnFatal,
+	// and a fatal commit error is counted under reason="fatal" and calls OnFatal.
+	beforeFenced := testutil.ToFloat64(metrics.StreamingNodePKIndexHandoverFailuresTotal.WithLabelValues(nodeID, "commit", "fenced"))
 	env.client.set(func(c *fakeCommitter) { c.commitErrs = []error{errors.Wrap(ErrFenced, "v0")} })
 	ch.RequestFlush("v0", tsAt(5*time.Minute))
 	ch.step(farFuture)
-	require.True(t, errors.Is(env.waitFatal(), ErrFenced))
+	assert.Empty(t, env.fatalList(), "fenced commit must not trigger OnFatal")
+	assert.Equal(t, beforeFenced+1, testutil.ToFloat64(metrics.StreamingNodePKIndexHandoverFailuresTotal.WithLabelValues(nodeID, "commit", "fenced")))
+
+	idx2 := env.add(ch, "v1")
+	insert(t, ch, idx2, 30, 4)
+	ch.ObserveTimeTick(tsAt(6*time.Minute), WALTailSnapshot{CompletedTimeTick: tsAt(6 * time.Minute)})
+	beforeFatal := testutil.ToFloat64(metrics.StreamingNodePKIndexHandoverFailuresTotal.WithLabelValues(nodeID, "commit", "fatal"))
+	env.client.set(func(c *fakeCommitter) { c.commitErrs = []error{errors.Wrap(ErrRejected, "v1")} })
+	ch.RequestFlush("v1", tsAt(6*time.Minute))
+	ch.step(farFuture)
+	require.True(t, errors.Is(env.waitFatal(), ErrRejected))
 	assert.Equal(t, beforeFatal+1, testutil.ToFloat64(metrics.StreamingNodePKIndexHandoverFailuresTotal.WithLabelValues(nodeID, "commit", "fatal")))
 
 	// 5. Close removes the per-pchannel gauge label series.

@@ -460,7 +460,6 @@ func TestPackedFFIReaderMilvusTableFieldMapping(t *testing.T) {
 	defer reader.Close()
 	got, err := reader.ReadNext()
 	require.NoError(t, err)
-	defer got.Release()
 	require.Equal(t, []int64{31, 32}, got.Column(0).(*array.Int64).Int64Values())
 	require.Equal(t, []int64{11, 12}, got.Column(1).(*array.Int64).Int64Values())
 
@@ -493,8 +492,20 @@ func TestPackedFFIReaderMilvusTableFieldMapping(t *testing.T) {
 	defer partialReader.Close()
 	partialBatch, err := partialReader.ReadNext()
 	require.NoError(t, err)
-	defer partialBatch.Release()
 	require.Equal(t, []int64{31, 32}, partialBatch.Column(0).(*array.Int64).Int64Values())
+
+	// Close before EOF. The stream drops its own reference while a retained
+	// record remains usable by a consumer, and a second close is harmless.
+	partialBatch.Retain()
+	defer partialBatch.Release()
+	stream := partialReader.recordReader
+	require.NoError(t, partialReader.Close())
+	require.Nil(t, stream.current)
+	require.Nil(t, stream.stream)
+	require.NoError(t, partialReader.Close())
+	require.Equal(t, []int64{31, 32}, partialBatch.Column(0).(*array.Int64).Int64Values())
+	_, err = partialReader.ReadNext()
+	require.ErrorIs(t, err, io.EOF)
 
 	// Non-canonical and unmapped target column names must be rejected.
 	_, err = NewFFIPackedReader(partialTarget, collidingSchema, []string{"0101"}, 8192, config, nil, ExternalReaderContext{})

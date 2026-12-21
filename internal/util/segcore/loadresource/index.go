@@ -54,22 +54,19 @@ type IndexResourceUsage struct {
 
 type Runner func(func() error) error
 
-func EstimateIndexLoadResource(ctx context.Context, field *schemapb.FieldSchema, segment *querypb.SegmentLoadInfo, index *querypb.FieldIndexInfo) (IndexResourceUsage, error) {
-	return EstimateIndexLoadResourceWithRunner(ctx, field, segment, index, nil)
+func EstimateIndexLoadResource(ctx context.Context, field *schemapb.FieldSchema, index *querypb.FieldIndexInfo) (IndexResourceUsage, error) {
+	return EstimateIndexLoadResourceWithRunner(ctx, field, index, nil)
 }
 
-func EstimateIndexLoadResourceWithRunner(_ context.Context, field *schemapb.FieldSchema, segment *querypb.SegmentLoadInfo, index *querypb.FieldIndexInfo, runner Runner) (IndexResourceUsage, error) {
+func EstimateIndexLoadResourceWithRunner(_ context.Context, field *schemapb.FieldSchema, index *querypb.FieldIndexInfo, runner Runner) (IndexResourceUsage, error) {
 	if field == nil {
 		return IndexResourceUsage{}, merr.WrapErrServiceInternalMsg("field schema is nil")
-	}
-	if segment == nil {
-		return IndexResourceUsage{}, merr.WrapErrServiceInternalMsg("segment load info is nil")
 	}
 	if index == nil {
 		return IndexResourceUsage{}, merr.WrapErrServiceInternalMsg("field index info is nil")
 	}
 
-	info, err := buildCLoadIndexInfo(field, segment, index)
+	info, err := buildCLoadIndexInfo(field, index)
 	if err != nil {
 		return IndexResourceUsage{}, err
 	}
@@ -116,7 +113,7 @@ func consumeCStatus(status *C.CStatus) error {
 	return merr.SegcoreError(int32(errorCode), errorMsg)
 }
 
-func buildCLoadIndexInfo(field *schemapb.FieldSchema, segment *querypb.SegmentLoadInfo, index *querypb.FieldIndexInfo) (*cgopb.LoadIndexInfo, error) {
+func buildCLoadIndexInfo(field *schemapb.FieldSchema, index *querypb.FieldIndexInfo) (*cgopb.LoadIndexInfo, error) {
 	indexParams := funcutil.KeyValuePair2Map(index.GetIndexParams())
 	delete(indexParams, common.MmapEnabledKey)
 
@@ -142,22 +139,14 @@ func buildCLoadIndexInfo(field *schemapb.FieldSchema, segment *querypb.SegmentLo
 	}
 
 	return &cgopb.LoadIndexInfo{
-		CollectionID:              segment.GetCollectionID(),
-		PartitionID:               segment.GetPartitionID(),
-		SegmentID:                 segment.GetSegmentID(),
 		Field:                     field,
 		EnableMmap:                isIndexMmapEnable(field, index),
-		IndexID:                   index.GetIndexID(),
-		IndexBuildID:              index.GetBuildID(),
-		IndexVersion:              index.GetIndexVersion(),
 		IndexParams:               indexParams,
-		IndexFiles:                index.GetIndexFilePaths(),
 		IndexEngineVersion:        index.GetCurrentIndexVersion(),
 		IndexFileSize:             index.GetIndexSize(),
 		NumRows:                   index.GetNumRows(),
 		CurrentScalarIndexVersion: index.GetCurrentScalarIndexVersion(),
 		EncryptionState:           index.GetEncryptionState(),
-		IndexStorePathVersion:     index.GetIndexStorePathVersion(),
 	}, nil
 }
 

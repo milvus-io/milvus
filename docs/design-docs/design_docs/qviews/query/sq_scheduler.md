@@ -8,17 +8,17 @@ A single Search RPC can touch thousands of segments. Limiting the number of RPCs
 SearchOnView / QueryOnView (unary or streaming)
   |
   +-- Framework admits the RPC
-  +-- BeginSQ registers the Search or Query coordinator
+  +-- BeginSQ registers the Search or Query handle
   +-- OpenScope waits for the View and MVCC to be readable
   +-- LocalOptimizer selects segments, then Pin retains them
   +-- Release the topology lease
   |
   +-- Use the SQHandle
   |     |
-  |     +-- Submit a ready stage to pendingQueue
+  |     +-- Submit all initial scans together
   |     +-- Dispatch an operator when a slot is available
-  |     +-- Wake the RPC goroutine through the Future
-  |     +-- Submit the next stage if needed
+  |     +-- Poll the claimed work and continue locally when possible
+  |     +-- Wake the RPC on final success or the first failure
   |
   +-- Close the handle, return the result and release RPC admission
 ```
@@ -27,27 +27,55 @@ SearchOnView / QueryOnView (unary or streaming)
 | --- | --- |
 | RPC service and Framework | The service checks whether the node can serve the request. The shared Framework validates, admits and coordinates Search, Query, their streaming variants, and Statistics. A stream holds its admission slot from before the first `Recv` through the last send until the RPC returns. Streaming Search supports ordinary ANN and Group By. Unary Hybrid Search can include multiple subqueries. |
 | Read scope | `SegmentHandleProvider.OpenScope(ctx, ReadScope)` binds the shard, View version, MVCC and segment selection scope. It returns a scope with `Local`, `Pin` and `Release`. Under the topology lease, the RPC goroutine runs the lightweight `LocalOptimizer` and calls `Pin` to acquire independent `PinnedSegments` references. QN can prune sealed segments using primary-key statistics. SN obtains handles from the growing-segment runtime. The provider also validates the scope when the selection is empty. |
-| Logical request | `BeginSQ(ctx, SQInput[SQMeta])` registers a Search or Query before its first View wait. Empty selections submit no execution stage. Its subqueries share the handle. Each submit method accepts ready inputs and returns a typed `Future[T]`. `Done` signals completion. `Await` returns the stage output or error. `Fail(cause)` propagates the first failure to associated work. `Close()` cancels the handle and releases its references, and is safe to call more than once. |
-| Scheduler and operators | The scheduler queues work, forms batches, reserves slots and reports completion. Operators in `internal/views/execution` scan, refine, reduce, fetch fields and encode results. The RPC goroutine waits for dependencies. A slot runs a stage only once its inputs are ready. Native Search request preparation, Query preparation and View/MVCC waits precede initial scan submission. |
+| Logical request | `BeginSQ(ctx, SQInput[SQMeta])` registers a Search or Query before its first View wait. Empty selections submit no execution stage. Its subqueries share the handle. The RPC submits its prepared execution once. Its typed future returns the final result or the first error. `Fail(cause)` propagates the first failure to associated work. `Close()` cancels the handle and releases its references, and is safe to call more than once. |
+| Scheduler and operators | The scheduler queues work, forms batches, reserves slots and reports completion. Operators in `internal/views/execution` scan, refine, reduce, fetch fields and encode results. The handle advances each chain as its dependencies finish. A slot runs a stage only once its inputs are ready. Native Search request preparation, Query preparation and View/MVCC waits precede initial scan submission. |
 | Statistics | Statistics shares Framework admission, `OpenScope` and `Pin`. The RPC goroutine reads `RowNum` from the pinned handles without acquiring an SQ handle or scan slot. Phase 1 obtains growing-segment statistics through a separate counting path. |
 
-The RPC goroutine advances each Hybrid subquery as soon as its current stage completes. It observes stage notifications on the shared handle and writes results at their original subquery indices. A subquery waiting for I/O leaves its siblings eligible for reduction and field retrieval.
+A Hybrid Search has one independent chain per executable subquery. The last successful visitor of a stage prepares its successor outside the scheduler lock. Once every physical visitor has reported completion, the handle transfers the chain to the successor. A slow scan in one chain leaves siblings eligible for reduction and field retrieval. The final future joins the chains in submission order. The RPC restores skipped and pruned positions and assembles its response.
 
-An ordinary Search scans each segment. For a refine-enabled Search with one pinned segment, the scan worker selects candidates, computes exact distances when the index supports refinement, fills primary keys and exports the result before releasing its slot. With several pinned segments, one worker-local task selects candidates across them and one task per segment finishes refinement and export. When requests share a segment scan, each member follows its own path after the NQ split. One SearchReduce task then merges the hits. Reranking first fetches its inputs and then scores them. When the caller requests output fields, the worker fetches rows from segments with hits. The last successful fetch assembles the fields. When reduction yields the final hits, the reduce worker encodes the response and collects its storage metadata in the same slot. A Search with pending L1 reranking or field reads uses a separate encoding task after those stages. A FilterOnly scan can finish as soon as it has the per-segment counts.
-
-Query scans per segment and uses one slot for worker-local reduction. Reduction finishes the response when all fields are available. If field reads are required, the last successful fetch finishes the response in its slot. [Framework](../../../../../internal/views/viewquery/framework.go) · [Search stages](../../../../../internal/views/sqscheduler/search_stages.go) · [Query stages](../../../../../internal/views/sqscheduler/query_stages.go)
-
-| SQHandle method | Inputs, outputs and completion |
-| --- | --- |
-| `SubmitSearchSegments` / `SubmitSubSearchSegments` | Accept a prepared Search, its pinned read set and execution request. The single-search method uses the batch method, which admits all inputs atomically and returns one candidate future per input in submission order. Successful submission transfers ownership of the prepared Search. On failure the caller releases it. |
-| `SubmitRefineSelection` / `SubmitLocalRefine` | For a multi-segment Search requiring refinement, select candidates across the worker's segments, then refine them per segment. Both stages must finish before reduction. |
-| `SubmitSearchReduce` | Merge the worker's candidates into `SearchHits`, preserving row order and source segment offsets. Return `ReadyResult` when no L1 reranking or field reads remain. In that case `search_reduce` includes encoding time. |
-| `SubmitRerankInputs` / `SubmitRerank` | Fetch segment inputs when the L1 chain needs them. A chain using only reduced columns goes directly to reranking. Rerank once and return updated `SearchHits`. |
-| `SubmitQuerySegments` / `SubmitQueryReduce` | Scan the pinned read set to produce per-segment `QueryCandidates`. Reduce them to `QueryRows` containing either a ready result or the selection for field reads. |
-| `SubmitFetchFields` | Accept a field selection from `SearchHits` or `QueryRows`. Fetch the selected rows from each contributing segment. The last successful task assembles the result. |
-| `SubmitSearchResult` | Encode the Search response after the remaining reranking or field-read stages complete. |
+`SubmitSearches` accepts prepared plans and pinned reads for ordinary or Hybrid Search. A successful submission transfers the plans and retains a reference to each read set. The caller releases its prepared plans if admission fails. `SubmitQuerySegments` prepares a Query over its pinned reads and returns the final Retrieve result. Execution stages retain their inputs through physical completion, including native drain after cancellation.
 
 Results preserve the requested fields, types, row order and boundaries between query vectors (NQ). If a scan returns zero hits, reduction uses the pinned plan's output fields to construct typed, zero-row columns. That member needs no field fetch. Other members of the same batch still fetch their hits from the corresponding segments. [Dynamic JSON regression tests](../../../../../tests/integration/hellomilvus/json_expr_test.go)
+
+### Execution stages
+
+Each Search subquery or Query runs a chain of stages. The dispatcher reserves one SQ slot per physical task, including Go-only work. Native threads are accounted for separately. After an NQ split, each member advances independently.
+
+| Path | Stage | Logical tasks | Work |
+| --- | --- | --- | --- |
+| Search | `search` | One per pinned segment | Scan and export candidates unless multi-segment refinement defers export. Single-segment refinement runs here. FilterOnly ends with counts. |
+| Search | `refine_selection` | One | Select candidates across segments for multi-segment refinement. |
+| Search | `local_refine` | One per pinned segment | Compute exact distances where supported, fill primary keys and export results. |
+| Search | `search_reduce` | One | Merge segment hits into worker-local TopK. |
+| Search | `rerank_inputs` | One per segment with input rows | Read fields needed by the L1 reranker. |
+| Search | `rerank` | One | Apply the L1 function chain to reduced hits. |
+| Query | `query` | One per pinned segment | Retrieve matching rows or offsets. |
+| Query | `query_reduce` | One | Merge segment results and select output rows. |
+| Both | `fetch_fields` | One per segment with output rows to read | Read selected fields. The last successful fetch assembles and finishes the response. |
+
+Both paths skip optional stages when their work is unnecessary. The worker that produces the final result finishes the response in its slot. Search encodes the result and collects storage metadata during reduction, reranking or the last field fetch. [Framework](../../../../../internal/views/viewquery/framework.go) · [Search stages](../../../../../internal/views/sqscheduler/search_stages.go) · [Query stages](../../../../../internal/views/sqscheduler/query_stages.go)
+
+### Worker loop and ownership
+
+Each worker calls [SQHandle.Poll](../../../../../internal/views/sqscheduler/poll.go) with an exclusive claim on a task. Several workers can poll distinct tasks of one handle concurrently. A poll executes one operator and returns a scheduling decision. The handle publishes the logical result or first error once through its future.
+
+| Decision | Worker action |
+| --- | --- |
+| `PollStop` | Return the slot. Sibling tasks may still be running, or the next task may need unavailable capacity. |
+| `PollContinue` | Run the next claimed task on this worker. It may be another segment, another branch or a successor such as `search_reduce`. |
+| `PollRequestSchedule` | Keep one claim and wake the dispatcher for newly published parallel work. |
+
+The handle chooses the next stage. Under the scheduler lock the worker reserves an eligible successor, or claims pending work from the same handle using the usual NQ matching and cancellation checks. A shared scan gives the primary handle first choice of the slot. Other members can use the dispatcher for their next stages. A GPU scan releases its GPU slot before CPU reduction. A CPU stage that needs a busy GPU queues its successor. The worker yields when no eligible work remains or the slot limit has shrunk.
+
+Only the last return from a stage publishes its successor. Any tasks left after the local claim remain available to other workers. A handle enters a resource heap only when its list of ready stages for that class changes from empty to nonempty. Concurrent polls remove claims from that same list under the lock, so they cannot dispatch a task twice or insert duplicate heap entries.
+
+### Progress and shutdown
+
+- With one execution slot, a worker can drain all runnable segments and branches of a handle in one dispatch. Workers never wait for siblings or capacity while holding a slot.
+- The dispatcher checks eligibility under the same lock used for publication and slot accounting. Submission, extra ready tasks, slot release, GPU-to-CPU handoff and capacity changes wake it to check again.
+- Only the RPC waits on the future. On shutdown, the scheduler stops admission, cancels handles and wakes the dispatcher before unlocking and joining workers. Each RPC must close its handle. Close releases finished branches outside the lock. If a physical task outlives its handle, shutdown also joins its deferred provider cleanup. A slow cleanup cannot hold a slot needed by a surviving NQ member.
+
+[Progress and handoff tests](../../../../../internal/views/sqscheduler/poll_test.go) · [Merged scans and cleanup](../../../../../internal/views/sqscheduler/nq_merge_index_test.go)
 
 ## Admission and execution capacity
 
@@ -64,17 +92,11 @@ Consider a worker with two slots. A five-segment Search A occupies both slots an
 
 The scheduler runs a dispatch loop and a cancellation loop. Under one lock, the dispatcher selects the primary task, freezes batch membership, removes the corresponding logical entries and reserves a physical slot. It runs the operator outside the lock and waits for a state change when no eligible slot is available. Context callbacks and queue timers wake the cancellation loop even when the pool is full. When GPU capacity is exhausted, ready CPU work can still use free execution slots. [Dispatch loop](../../../../../internal/views/sqscheduler/scheduler.go) · [Slot accounting](../../../../../internal/views/sqscheduler/execution_slots.go)
 
-### Dispatch order across stages
+### Dispatch order and NQ batching
 
-Each worker assigns an `SQHandle` a monotonically increasing rank when its first batch successfully enters the queue. Later stages and all subqueries of a Hybrid Search inherit that rank. At each free slot, the dispatcher selects the eligible task with the earliest handle rank. Tasks with the same rank dispatch in enqueue order, subject to readiness and GPU capacity. Independent segments can run in parallel.
+The first submission assigns a monotonically increasing rank. Each resource class (CPU or GPU) has one indexed heap ordered solely by handle rank. A handle appears once in a class while it has unclaimed tasks there. Its ready stages are FIFO within the class. A stage cursor tracks the next unclaimed task, so 3,000 pending segments add one heap entry and 3,000 logical tasks. The dispatcher picks the lowest eligible rank across classes. Inline continuations keep their worker without competing by rank. A wide early request can delay later narrow ones. [Pending queue](../../../../../internal/views/sqscheduler/pending_queue.go)
 
-Suppose A entered before B. While A waits for its last scan, B can use a free slot. Once A submits Reduce, A gets the next eligible slot. B's running scans finish normally. The same rule applies when A later submits field fetches. A follower can contribute its pending scan of the same pinned segment. Each request keeps its own rank for its remaining scans and subsequent stages.
-
-**Fairness TODO.** An early wide request with a steady supply of ready work can delay a later narrow request. Measure queue time and p99 latency for narrow requests under a mixed workload before deciding whether to bound how long one handle can dispatch ahead of another.
-
-### Queue representation and NQ batching
-
-The ready queue uses a `typeutil.IndexedHeap` for each resource class, CPU and GPU. An atomically submitted stage occupies one entry in its class's heap, and a cursor identifies its next segment. A stage with 3,000 segments therefore occupies one heap entry and contributes 3,000 logical tasks to queue depth. Dispatch still reserves a slot per physical segment. The slot covers vector concatenation, the native scan and result splitting. Other segments of those requests remain independently eligible. The legacy scheduler uses its own `scheduleReadPolicy.name=user-task-polling` policy, per-user limits and early cleanup interval. [Pending queue](../../../../../internal/views/sqscheduler/pending_queue.go)
+Under the dispatch lock, `nqMergeIndex` finds compatible pending scans and the scheduler claims all members together. Poll executes the shared scan and split outside the lock. Each member advances its own branch. Only one successor can inherit the shared slot. Other ready members return to their own handles at their original ranks.
 
 A search group represents one Search or hybrid subquery. SQScheduler compares FilterOnly, expression caching, the execution MVCC timestamp, effective TTL cutoffs and serialized plan bytes. The collection cutoff comes from the execution request (zero disables it). The entity TTL clock contributes only when the pinned read schema defines a TTL field. A zero clock resolves to the physical part of execution MVCC in microseconds, matching segcore. This applies to both ANN and FilterOnly scans. The pinned segment identity already identifies the collection binding and physical segment. Both workers execute the serialized plan directly. A 64-bit hash finds candidate buckets and an exact comparison resolves collisions. QN and SN apply each request’s partition scope before pinning segments. At dispatch, requests with different partition scopes can share a scan on a common pinned segment. Partition-key predicates in the serialized plan still participate in exact comparison. [QueryView scan signature](../../../../../internal/views/sqscheduler/nq_signature.go)
 
@@ -87,26 +109,47 @@ For each primary scan the dispatcher visits groups in bucket admission order, up
 
 ## Queue time budgets, cancellation and cleanup
 
+When Phase 2 RPC admission is full, the Framework asks the scheduler to clean up handles still waiting for their first claim. It removes canceled and expired handles and returns `DeadlineExceeded` to those within `queryNode.scheduler.scheduleReadPolicy.taskDeadlineAdvance` of their RPC deadline (default 50 ms). A zero advance preserves the actual deadline. Cleanup scans are spaced by `taskCleanupInterval` (default 1 ms, zero allows every attempt). Requests preparing reads, already running or sending results retain their RPC slots. Admission rechecks capacity after cleanup and refuses the incoming RPC if the limit still holds.
+
 `queryNode.scheduler.maxQueueWaitRatio` defaults to 0.15. A nonpositive ratio disables the additional queue time budget. `maxQueueWait` defaults to 1 s and applies only when the ratio is enabled. The handle's first initial scan submission starts one budget shared by all its segments and Hybrid subqueries. View and MVCC waits and plan preparation precede submission. The scheduler uses the earliest applicable limit.
 
 - If the RPC has a deadline, multiply its remaining time by `min(maxQueueWaitRatio, 1)`.
 - If `maxQueueWait > 0`, also cap the wait at that duration.
 
-If neither limit applies, the request context governs cancellation. For example, with 800 ms remaining, a ratio of 0.25 and a cap of 1 s, the initial scan has a 200 ms queue budget. The first dispatch as a primary ends the budget for the whole handle. Remaining segments, subqueries and later stages may wait for slots under the RPC deadline and caller cancellation. A handle that participates only as an NQ-batched follower keeps its budget until all its initial segments have dispatched. If the budget expires with initial segments still queued, the handle fails with `TooManyRequests`. A shared scan continues for its surviving members.
+While two Views race, each mirror fanout, including filter and ANN calls,
+stores the foreground deadline as a local context value. Local workers read
+it directly. For unary SearchOnView and QueryOnView on QN and SN, the gRPC
+picker converts it to remaining time on each successful connection pick.
+This deducts request preparation, connection waits and retry backoff. The
+relative `milvus-query-queue-timeout-ns` avoids cross-node clock skew and
+is zero when expired. Transit time after the pick is unaccounted for. `BeginSQ`
+records the earlier of that deadline and the RPC deadline before View waits.
+The scheduler applies the ratio at first submission. The hint affects only
+queue admission. It leaves cancellation, execution and NQ batching deadlines
+unchanged. After the source wins, subsequent background fanouts omit the hint
+and Proxy bounds warmup using the timeout supplied by SN.
 
-Caller cancellation, deadline expiry, budget exhaustion, worker shutdown and execution errors preserve their causes. Failure of a subquery or stage wakes waiters on the same handle. A canceled batch member can release its pending entries and finish its subscriptions while physical work continues for surviving members. A failure in the shared scan or split reaches every participating member. After the split, each member prepares and exports its slice under its own context. An export failure reaches only the owning handle. On shutdown the scheduler stops admission and cancels handles. Each RPC coordinator releases its own handle after its last use of stage outputs. Shutdown waits for coordinators and physical workers before tearing down native resources. QN keeps scheduling while Ready views migrate. If migration expires, QN cancels scheduler work before joining the remaining View references. On SN, WAL handoff wakes pending View and segment acquisition and preserves the retriable shutdown cause. View invalidation and Milvus errors use the existing RPC mappings. The client retries retriable View errors under its existing policy and discards partial results from the failed shard attempt when replanning. [Handle and future](../../../../../internal/views/sqscheduler/sq_handle.go) · [Subscriptions and error propagation](../../../../../internal/views/sqscheduler/stage.go) · [Client retries](query_client.md)
+Before publishing the initial scans, the scheduler refuses a submission with `TooManyRequests` if sustained wait exceeds half of its budget. Each resource class tracks handles waiting for their first claim in submission order. A handle that can start on either class uses the CPU queue. The estimate is the minimum of the current head's wait and the shortest wait to first claim observed over `queryNode.scheduler.queueWaitSustainWindow` (default 100 ms). A monotonic deque maintains this minimum in amortized constant time. An empty queue contributes zero at the start of a burst. With no recent observations or a zero window, only the current head counts.
+
+Each handle contributes one dispatch sample, including a first claim in a merged scan. Extra segments of running handles and later stage waits do not enter this estimate. Disabling the queue budget also disables early refusal. RPC capacity and cancellation still apply.
+
+If neither limit applies, the request context governs cancellation. For example, with 800 ms remaining, a ratio of 0.25 and a cap of 1 s, the initial scan has a 200 ms queue budget. The first primary claim ends the budget for the whole handle. This includes a merged follower taking over the worker for its own successor. The worker checks expiry before installing that successor and clears the budget when it claims the slot. Remaining segments, subqueries and later stages may wait for slots under the RPC deadline and caller cancellation. A handle that participates only as an NQ-batched follower keeps its budget until all its initial segments have dispatched. If the budget expires with initial segments still queued, the handle fails with `TooManyRequests`. A shared scan continues for its surviving members.
+
+Caller cancellation, deadline expiry, budget exhaustion, worker shutdown and execution errors preserve their causes. Failure of a subquery or stage wakes waiters on the same handle. A canceled batch member can release its pending entries and complete its future while physical work continues for surviving members. A failure in the shared scan or split reaches every participating member. After the split, each member prepares and exports its slice under its own context. An export failure reaches only the owning handle. On shutdown the scheduler stops admission and cancels handles. Each RPC coordinator releases its own handle after its last use of stage outputs. Shutdown waits for coordinators and physical workers before tearing down native resources. QN keeps scheduling while Ready views migrate. If migration expires, QN cancels scheduler work before joining the remaining View references. On SN, WAL handoff wakes pending View and segment acquisition and preserves the retriable shutdown cause. View invalidation and Milvus errors use the existing RPC mappings. The client retries retriable View errors under its existing policy and discards partial results from the failed shard attempt when replanning. [Handle and future](../../../../../internal/views/sqscheduler/sq_handle.go) · [Stage transitions](../../../../../internal/views/sqscheduler/stage.go) · [Client retries](query_client.md)
 
 The topology lease covers local optimization and pinning. After successful submission the stage owns independent read references. Each scan holds every member's prepared plan and read references until it exits. A physical scan is canceled when its last interested member leaves. Canceling a member can wake its RPC immediately, while native calls retain their inputs until the last physical user exits. In-flight scans therefore keep their original read state across View changes and early returns by the representative RPC. [Pinned read sets](../../../../../internal/views/sqscheduler/read_set.go)
 
 ## Observability and verification
 
-`SQInput[T].Payload` and `SQOutput[T].Payload` carry stage data. The output also includes an `Observation`. Its `QueueDuration` and `ExecutionDuration` sum the queue and execution intervals observed by that subscription across its tasks. Intervals from parallel segments can overlap, so the sum can exceed the RPC's wall-clock duration.
+`SQInput[T].Payload` and `SQOutput[T].Payload` carry request and result data. The output also includes an `Observation`. Its `HandleQueueDuration` counts wall time from submission to logical completion or cancellation during which no task of the handle held an SQ slot. A shared scan counts for every member. Inline handoffs keep the clock paused. If all workers leave and work remains, the clock resumes until the next claim. View preparation precedes this interval. This measurement leaves the initial queue budget unchanged.
+
+`QueueDuration` and `ExecutionDuration` sum the queue and execution intervals across individual tasks. Intervals from parallel segments can overlap, so the sum can exceed the RPC's wall-clock duration.
 
 | Metric suffix | Interpretation |
 | --- | --- |
 | `view_pending_segments` / `view_active_segments` | Logical tasks waiting and physical slots occupied, respectively. A batch can dispatch several logical tasks into one slot. |
 | `view_resident_requests` | Handles between `BeginSQ` and `Close`. Framework admission also covers View acquisition, stream I/O and Statistics. |
-| `view_segment_queue_wait_ms` / `view_request_queue_wait_ms` | The first samples each logical task's wait by exit reason, including `dispatched`, `budget_exhausted`, `deadline`, `canceled`, `shutdown` and `failed`. Histogram counts distinguish these outcomes. The second records the longest segment wait in a stage. RPCs rejected at Framework admission never enter either histogram. |
+| `view_segment_queue_wait_ms` / `view_request_queue_wait_ms` | Inline tasks contribute zero wait. The first histogram samples each logical task's wait by exit reason, including `dispatched`, `budget_exhausted`, `deadline`, `canceled`, `shutdown` and `failed`. Histogram counts distinguish these outcomes. The second records the longest segment wait in a stage. RPCs rejected at Framework admission never enter either histogram. |
 | `view_search_group_probes` | Candidate groups examined per physical Search scan, including misses. Compare with the number of accepted followers (group size minus one). |
 | `view_segment_execution_ms` / `search_group_size` / `search_group_nq` | Physical task duration, number of batch members and total NQ, respectively. Each role has its own series. The QN group histograms sample once per physical QueryView segment scan. |
 

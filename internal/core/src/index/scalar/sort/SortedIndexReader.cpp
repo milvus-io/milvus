@@ -18,6 +18,7 @@
 #include "index/scalar/sort/SortedMembership.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <sys/mman.h>
@@ -336,6 +337,19 @@ class PackedStringLayout final : public SortedStringLayout {
         return {data_ + offset + sizeof(uint32_t), count};
     }
 
+    // Postings are stored back to back as [u32 count][count x u32 row], so
+    // the rows in [begin, end) follow from two offsets without reading the
+    // postings in between.
+    size_t
+    PostingRows(size_t begin, size_t end) const override {
+        AssertInfo(begin <= end && end <= descriptor_.unique_count,
+                   "sorted string posting range [{}, {}) is out of range",
+                   begin,
+                   end);
+        const auto bytes = PostingOffset(end) - PostingOffset(begin);
+        return static_cast<size_t>(bytes / sizeof(uint32_t)) - (end - begin);
+    }
+
     int64_t
     MemoryUsage() const override {
         return ToInt64(memory_bytes_);
@@ -347,6 +361,19 @@ class PackedStringLayout final : public SortedStringLayout {
     }
 
  private:
+    // Offset of posting `index` within the posting section; unique_count
+    // maps to the end of the section.
+    uint64_t
+    PostingOffset(size_t index) const {
+        if (index == descriptor_.unique_count) {
+            return descriptor_.payload_end - descriptor_.posting_data;
+        }
+        return descriptor_.posting_table.Unwrap(
+            index,
+            ReadUint32(data_ + descriptor_.posting_offsets +
+                       index * sizeof(uint32_t)));
+    }
+
     std::shared_ptr<const void> owner_;
     const uint8_t* data_{nullptr};
     size_t memory_bytes_{0};
@@ -402,13 +429,18 @@ PrefixRange(const SortedStringLayout& layout, std::string_view prefix) {
     return {start, layout.UniqueCount()};
 }
 
-void
+[[noreturn, gnu::noinline, gnu::cold]] void
+ThrowNumericRowOutOfRange(size_t row, size_t count) {
+    ThrowInfo(
+        DataFormatBroken, "sorted numeric row {} exceeds count {}", row, count);
+}
+
+// Called once per matched row. Inlined, with the throw kept out of line,
+// because a call per row costs as much as the bit write.
+[[gnu::always_inline]] inline void
 SetNumericRow(TargetBitmap& result, size_t row, bool value) {
     if (row >= result.size()) {
-        ThrowInfo(DataFormatBroken,
-                  "sorted numeric row {} exceeds count {}",
-                  row,
-                  result.size());
+        ThrowNumericRowOutOfRange(row, result.size());
     }
     result[row] = value;
 }
@@ -439,6 +471,89 @@ ClearPosting(TargetBitmap& result, const SortedStringPostingView& posting) {
         }
         result.reset(row);
     }
+}
+
+// Scanning the row -> position map is one sequential pass with a fixed cost
+// per row, cheaper than a raw column scan at any selectivity. Writing matched
+// rows one at a time grows with the match: a random bit write per row, plus a
+// posting lookup per string value that costs a few row writes. These limits
+// are not a tuned crossover; they cap the per-row path at a small multiple of
+// one scan on any machine. Deciding reads O(1) entries for numeric data and
+// packed strings, the layout every loaded index uses. Scan
+// once the work of writing, in row units, exceeds count / divisor.
+constexpr size_t kNumericScanDivisor = 16;
+constexpr size_t kStringScanDivisor = 32;
+constexpr size_t kStringPostingWeight = 4;
+
+// IN values that are not adjacent in sorted order match several position
+// ranges, one vectorized scan each, so the budget grows with the scan count.
+// A scalar lookup per row costs about as much as writing every row, so it
+// never pays.
+bool
+NumericScanPays(size_t count, size_t matched, size_t scans) {
+    return scans <= kNumericScanDivisor &&
+           matched > scans * (count / kNumericScanDivisor);
+}
+
+bool
+StringScanPays(size_t count, size_t postings, size_t rows, size_t scans = 1) {
+    return scans <= kStringScanDivisor &&
+           postings * kStringPostingWeight + rows >
+               scans * (count / kStringScanDivisor);
+}
+
+// The row -> position map preserves value order, so the rows holding values
+// at positions [lo, hi) are exactly the rows r with lo <= positions[r] < hi.
+// Null rows map to -1 and never match.
+TargetBitmap
+ScanPositions(const int32_t* positions, size_t count, size_t lo, size_t hi) {
+    TargetBitmap result(count, false);
+    if (lo >= hi) {
+        return result;
+    }
+    AssertInfo(hi <= static_cast<size_t>(std::numeric_limits<int32_t>::max()),
+               "sorted position {} exceeds int32 domain",
+               hi);
+    result.inplace_within_range_val<int32_t, bitset::RangeType::IncExc>(
+        static_cast<int32_t>(lo), static_cast<int32_t>(hi), positions, count);
+    return result;
+}
+
+// Valid rows outside positions [lo, hi).
+TargetBitmap
+ScanPositionsComplement(const int32_t* positions,
+                        size_t count,
+                        const TargetBitmap& validity,
+                        size_t lo,
+                        size_t hi) {
+    auto result = ScanPositions(positions, count, lo, hi);
+    result.flip();
+    result &= validity;
+    return result;
+}
+
+// Rows whose positions fall in any of `ranges`, one scan per range.
+TargetBitmap
+ScanPositionRanges(const int32_t* positions,
+                   size_t count,
+                   const detail::SortedRanges& ranges) {
+    TargetBitmap result(count, false);
+    for (const auto& [lo, hi] : ranges) {
+        result |= ScanPositions(positions, count, lo, hi);
+    }
+    return result;
+}
+
+// Valid rows whose positions fall outside every range.
+TargetBitmap
+ScanPositionRangesComplement(const int32_t* positions,
+                             size_t count,
+                             const TargetBitmap& validity,
+                             const detail::SortedRanges& ranges) {
+    auto result = ScanPositionRanges(positions, count, ranges);
+    result.flip();
+    result &= validity;
+    return result;
 }
 
 }  // namespace
@@ -530,6 +645,15 @@ SortedStringPostingView::At(size_t index) const {
     return ReadUint32(data + index * sizeof(uint32_t));
 }
 
+size_t
+SortedStringLayout::PostingRows(size_t begin, size_t end) const {
+    size_t rows = 0;
+    for (size_t i = begin; i < end; ++i) {
+        rows += Posting(i).size;
+    }
+    return rows;
+}
+
 std::vector<int32_t>
 SortedStringLayout::BuildOffsets(size_t total_num_rows) const {
     if (UniqueCount() >
@@ -586,68 +710,164 @@ SortedStorageView<T>::SortedStorageView(OpenArgs args)
 }
 
 template <typename T>
-void
-SortedStorageView<T>::ApplyMembership(TargetBitmap& result,
-                                      size_t n,
-                                      const T* values,
-                                      bool match) const {
-    if (data_.size == 0) {
-        return;
+TargetBitmap
+SortedStorageView<T>::Membership(size_t count,
+                                 const TargetBitmap& validity,
+                                 const int32_t* positions,
+                                 size_t n,
+                                 const T* values,
+                                 bool match) const {
+    auto result = match ? TargetBitmap(count, false) : validity.clone();
+    if (data_.size == 0 || n == 0) {
+        return result;
     }
-    detail::VisitSortedMatches(
-        data_.data, data_.data + data_.size, n, values, [&](size_t offset) {
+    const auto* begin = data_.data;
+    const auto* end = begin + data_.size;
+    detail::SortedRanges ranges;
+    if (positions == nullptr ||
+        !detail::CollectSortedMatchRanges(begin, end, n, values, ranges)) {
+        detail::VisitSortedMatches(begin, end, n, values, [&](size_t offset) {
             SetNumericRow(result, offset, match);
         });
+        return result;
+    }
+    size_t matched = 0;
+    for (const auto& [lo, hi] : ranges) {
+        matched += hi - lo;
+    }
+    if (NumericScanPays(count, matched, ranges.size())) {
+        return match ? ScanPositionRanges(positions, count, ranges)
+                     : ScanPositionRangesComplement(
+                           positions, count, validity, ranges);
+    }
+    // Literal values let SetNumericRow inline to a plain set or reset.
+    for (const auto& [lo, hi] : ranges) {
+        if (match) {
+            for (auto it = begin + lo; it != begin + hi; ++it) {
+                SetNumericRow(result, static_cast<size_t>(it->idx_), true);
+            }
+        } else {
+            for (auto it = begin + lo; it != begin + hi; ++it) {
+                SetNumericRow(result, static_cast<size_t>(it->idx_), false);
+            }
+        }
+    }
+    return result;
 }
 
 template <typename T>
-void
-SortedStorageView<T>::SetEqual(TargetBitmap& result, const T& value) const {
+bool
+SortedStorageView<T>::Contain(const T& value) const {
     if (data_.size == 0) {
-        return;
+        return false;
+    }
+    if constexpr (std::is_floating_point_v<T>) {
+        if (std::isnan(value)) {
+            return false;
+        }
     }
     const auto* begin = data_.data;
     const auto* end = begin + data_.size;
     const auto range = std::equal_range(begin, end, IndexStructure<T>(value));
-    for (auto it = range.first; it != range.second; ++it) {
-        SetNumericRow(result, static_cast<size_t>(it->idx_), true);
-    }
+    return range.first != range.second;
 }
 
 template <typename T>
-void
-SortedStorageView<T>::ClearEqual(TargetBitmap& result, const T& value) const {
-    if (data_.size == 0) {
-        return;
+std::pair<std::vector<int64_t>, bool>
+SortedStorageView<T>::FindFirstN(int64_t limit,
+                                 const BitsetTypeView& bitset) const {
+    // Dedup contract (design 20261119, review #4830548202): one offset per PK
+    // value — the largest unfiltered row offset for that value, matching
+    // pk2offset's latest-per-key find_first_n. data_ is sorted by value only
+    // (IndexStructure::operator< compares a_ alone), so equal values are
+    // contiguous but their relative order is unspecified: the whole group must
+    // be scanned to find its largest passing offset.
+    auto size = bitset.size();
+    std::vector<int64_t> seg_offsets;
+    seg_offsets.reserve(limit > 0 && limit < static_cast<int64_t>(size)
+                            ? limit
+                            : static_cast<int64_t>(size));
+    int64_t hit_num = 0;
+    const auto* it = data_.data;
+    const auto* end = it + data_.size;
+    while (it != end) {
+        const auto value = it->a_;
+        int64_t group_latest = -1;
+        bool group_passing = false;
+        do {
+            auto seg_offset = static_cast<int64_t>(it->idx_);
+            ++it;
+            if (seg_offset < 0 || static_cast<size_t>(seg_offset) >= size) {
+                continue;
+            }
+            if (!bitset[seg_offset] && seg_offset > group_latest) {
+                group_latest = seg_offset;
+                group_passing = true;
+            }
+        } while (it != end && it->a_ == value);
+        if (!group_passing) {
+            continue;
+        }
+        if (limit <= 0 || hit_num < limit) {
+            seg_offsets.push_back(group_latest);
+            ++hit_num;
+        } else {
+            // A passing group exists beyond the already-filled limit.
+            return {std::move(seg_offsets), true};
+        }
     }
-    const auto* begin = data_.data;
-    const auto* end = begin + data_.size;
-    const auto range = std::equal_range(begin, end, IndexStructure<T>(value));
-    for (auto it = range.first; it != range.second; ++it) {
-        SetNumericRow(result, static_cast<size_t>(it->idx_), false);
-    }
+    return {std::move(seg_offsets), false};
 }
 
 template <typename T>
 TargetBitmap
 SortedStorageView<T>::Range(size_t count,
                             const TargetBitmap& validity,
-                            bool value_lookup,
+                            const int32_t* positions,
                             const T& value,
                             CompareOp op) const {
-    if (op == CompareOp::Equal) {
-        TargetBitmap result(count, false);
-        SetEqual(result, value);
-        return result;
-    }
-    if (op == CompareOp::NotEqual) {
+    if (op == CompareOp::Equal || op == CompareOp::NotEqual) {
+        const bool equal = op == CompareOp::Equal;
+        if constexpr (std::is_floating_point_v<T>) {
+            if (std::isnan(value)) {
+                return equal ? TargetBitmap(count, false) : validity.clone();
+            }
+        }
+        if (data_.size == 0) {
+            return equal ? TargetBitmap(count, false) : validity.clone();
+        }
+        const auto* begin = data_.data;
+        const auto [first, last] = std::equal_range(
+            begin, begin + data_.size, IndexStructure<T>(value));
+        const auto matched = static_cast<size_t>(last - first);
+        if (positions != nullptr && matched > count / kNumericScanDivisor) {
+            const auto lo = static_cast<size_t>(first - begin);
+            const auto hi = static_cast<size_t>(last - begin);
+            return equal ? ScanPositions(positions, count, lo, hi)
+                         : ScanPositionsComplement(
+                               positions, count, validity, lo, hi);
+        }
+        // Literal values let SetNumericRow inline to a plain set or reset.
+        if (equal) {
+            TargetBitmap result(count, false);
+            for (auto it = first; it != last; ++it) {
+                SetNumericRow(result, static_cast<size_t>(it->idx_), true);
+            }
+            return result;
+        }
         auto result = validity.clone();
-        ClearEqual(result, value);
+        for (auto it = first; it != last; ++it) {
+            SetNumericRow(result, static_cast<size_t>(it->idx_), false);
+        }
         return result;
     }
-    TargetBitmap result(count, false);
+    if constexpr (std::is_floating_point_v<T>) {
+        if (std::isnan(value)) {
+            return TargetBitmap(count, false);
+        }
+    }
     if (data_.size == 0 || ShouldSkip(value, value, op)) {
-        return result;
+        return TargetBitmap(count, false);
     }
     const auto* begin = data_.data;
     const auto* end = begin + data_.size;
@@ -671,35 +891,26 @@ SortedStorageView<T>::Range(size_t count,
         case CompareOp::NotEqual:
             break;
     }
-    if (value_lookup && static_cast<size_t>(last - first) > count / 2) {
-        result = validity.clone();
-        for (auto it = begin; it != first; ++it) {
-            SetNumericRow(result, static_cast<size_t>(it->idx_), false);
-        }
-        for (auto it = last; it != end; ++it) {
-            SetNumericRow(result, static_cast<size_t>(it->idx_), false);
-        }
-    } else {
-        for (auto it = first; it != last; ++it) {
-            SetNumericRow(result, static_cast<size_t>(it->idx_), true);
-        }
-    }
-    return result;
+    return SelectPositions(count, validity, positions, first, last);
 }
 
 template <typename T>
 TargetBitmap
 SortedStorageView<T>::Range(size_t count,
                             const TargetBitmap& validity,
-                            bool value_lookup,
+                            const int32_t* positions,
                             const T& lo,
                             bool lo_inc,
                             const T& hi,
                             bool hi_inc) const {
-    TargetBitmap result(count, false);
+    if constexpr (std::is_floating_point_v<T>) {
+        if (std::isnan(lo) || std::isnan(hi)) {
+            return TargetBitmap(count, false);
+        }
+    }
     if (data_.size == 0 || hi < lo || (lo == hi && !(lo_inc && hi_inc)) ||
         ShouldSkip(lo, hi, CompareOp::Equal)) {
-        return result;
+        return TargetBitmap(count, false);
     }
     const auto* begin = data_.data;
     const auto* end = begin + data_.size;
@@ -709,18 +920,42 @@ SortedStorageView<T>::Range(size_t count,
     const auto last = hi_inc
                           ? std::upper_bound(begin, end, IndexStructure<T>(hi))
                           : std::lower_bound(begin, end, IndexStructure<T>(hi));
-    if (value_lookup && static_cast<size_t>(last - first) > count / 2) {
-        result = validity.clone();
+    return SelectPositions(count, validity, positions, first, last);
+}
+
+template <typename T>
+TargetBitmap
+SortedStorageView<T>::SelectPositions(size_t count,
+                                      const TargetBitmap& validity,
+                                      const int32_t* positions,
+                                      const IndexStructure<T>* first,
+                                      const IndexStructure<T>* last) const {
+    const auto* begin = data_.data;
+    const auto* end = begin + data_.size;
+    const auto matched = static_cast<size_t>(last - first);
+    // The complement over validity is exact only with one value per row,
+    // which is also when the row -> position map exists.
+    const bool complement = positions != nullptr && matched > count / 2;
+    const auto written = complement ? data_.size - matched : matched;
+    if (positions != nullptr && written > count / kNumericScanDivisor) {
+        return ScanPositions(positions,
+                             count,
+                             static_cast<size_t>(first - begin),
+                             static_cast<size_t>(last - begin));
+    }
+    if (complement) {
+        auto result = validity.clone();
         for (auto it = begin; it != first; ++it) {
             SetNumericRow(result, static_cast<size_t>(it->idx_), false);
         }
         for (auto it = last; it != end; ++it) {
             SetNumericRow(result, static_cast<size_t>(it->idx_), false);
         }
-    } else {
-        for (auto it = first; it != last; ++it) {
-            SetNumericRow(result, static_cast<size_t>(it->idx_), true);
-        }
+        return result;
+    }
+    TargetBitmap result(count, false);
+    for (auto it = first; it != last; ++it) {
+        SetNumericRow(result, static_cast<size_t>(it->idx_), true);
     }
     return result;
 }
@@ -739,12 +974,6 @@ template <typename T>
 bool
 SortedStorageView<T>::ValidReverseIndex(int32_t index) const {
     return index >= 0 && static_cast<size_t>(index) < data_.size;
-}
-
-template <typename T>
-bool
-SortedStorageView<T>::Empty() const {
-    return data_.size == 0;
 }
 
 template <typename T>
@@ -808,6 +1037,7 @@ SortedIndexStorage<T>::SortedIndexStorage(OpenArgs args)
                "sorted reader validity owner is null");
     AssertInfo(state.valid_bitset->size() == state.total_num_rows,
                "sorted reader validity size mismatch");
+    validity_kind = BitmapValidity::Classify(*state.valid_bitset);
 }
 
 template <typename T>
@@ -951,40 +1181,43 @@ SortedIndexStorage<T>::CellByteSize() const {
             ToInt64(state.idx_to_offsets_file_bytes) + values.FileUsage()};
 }
 
+namespace {
+
+const int32_t*
+RowPositions(const sorted_reader_detail::SortedReaderState& state) {
+    return state.value_lookup && state.idx_to_offsets_size != 0
+               ? state.idx_to_offsets
+               : nullptr;
+}
+
+}  // namespace
+
 template <typename T>
 TargetBitmap
 SortedIndexReader<T>::In(size_t n, const T* values) const {
     const auto& storage = GetStorage();
     AssertInfo(n == 0 || values != nullptr,
                "sorted In received null values with non-zero count");
-    TargetBitmap result(storage->state.total_num_rows, false);
-    if constexpr (!std::is_same_v<T, std::string_view>) {
-        if (storage->values.Empty()) {
-            return result;
-        }
-    }
-    storage->values.ApplyMembership(result, n, values, true);
-    return result;
+    return storage->values.Membership(storage->state.total_num_rows,
+                                      *storage->state.valid_bitset,
+                                      RowPositions(storage->state),
+                                      n,
+                                      values,
+                                      true);
 }
 
 template <typename T>
 TargetBitmap
 SortedIndexReader<T>::NotIn(size_t n, const T* values) const {
     const auto& storage = GetStorage();
-    if constexpr (std::is_same_v<T, std::string_view>) {
-        AssertInfo(n == 0 || values != nullptr,
-                   "sorted NotIn received null values with non-zero count");
-    }
-    auto result = storage->state.valid_bitset->clone();
-    if constexpr (!std::is_same_v<T, std::string_view>) {
-        if (storage->values.Empty()) {
-            return result;
-        }
-        AssertInfo(n == 0 || values != nullptr,
-                   "sorted NotIn received null values with non-zero count");
-    }
-    storage->values.ApplyMembership(result, n, values, false);
-    return result;
+    AssertInfo(n == 0 || values != nullptr,
+               "sorted NotIn received null values with non-zero count");
+    return storage->values.Membership(storage->state.total_num_rows,
+                                      *storage->state.valid_bitset,
+                                      RowPositions(storage->state),
+                                      n,
+                                      values,
+                                      false);
 }
 
 template <typename T>
@@ -993,7 +1226,7 @@ SortedIndexReader<T>::Range(const T& value, CompareOp op) const {
     const auto& storage = GetStorage();
     return storage->values.Range(storage->state.total_num_rows,
                                  *storage->state.valid_bitset,
-                                 storage->state.value_lookup,
+                                 RowPositions(storage->state),
                                  value,
                                  op);
 }
@@ -1007,11 +1240,26 @@ SortedIndexReader<T>::Range(const T& lo,
     const auto& storage = GetStorage();
     return storage->values.Range(storage->state.total_num_rows,
                                  *storage->state.valid_bitset,
-                                 storage->state.value_lookup,
+                                 RowPositions(storage->state),
                                  lo,
                                  lo_inc,
                                  hi,
                                  hi_inc);
+}
+
+template <typename T>
+bool
+SortedIndexReader<T>::Contain(const T& value) const {
+    const auto& storage = GetStorage();
+    return storage->values.Contain(value);
+}
+
+template <typename T>
+std::pair<std::vector<int64_t>, bool>
+SortedIndexReader<T>::FindFirstN(int64_t limit,
+                                 const BitsetTypeView& bitset) const {
+    const auto& storage = GetStorage();
+    return storage->values.FindFirstN(limit, bitset);
 }
 
 template <typename T>
@@ -1041,6 +1289,12 @@ SortedIndexReader<T>::Lookup(int64_t offset) const {
                   row);
     }
     return owned_t<T>(storage->values.ValueAt(static_cast<size_t>(index)));
+}
+
+template <typename T>
+bool
+SortedIndexReader<T>::HasValueLookup() const {
+    return GetStorage()->state.value_lookup;
 }
 
 template <typename T>
@@ -1108,59 +1362,123 @@ SortedStorageView<std::string_view>::SortedStorageView(OpenArgs args)
     AssertInfo(layout_ != nullptr, "sorted string layout must not be null");
 }
 
-void
-SortedStorageView<std::string_view>::ApplyMembership(
-    TargetBitmap& result,
-    size_t n,
-    const std::string_view* values,
-    bool match) const {
+TargetBitmap
+SortedStorageView<std::string_view>::Membership(size_t count,
+                                                const TargetBitmap& validity,
+                                                const int32_t* positions,
+                                                size_t n,
+                                                const std::string_view* values,
+                                                bool match) const {
+    auto result = match ? TargetBitmap(count, false) : validity.clone();
+    // Matched unique ordinals, ascending; looking them up reads no postings.
+    std::vector<size_t> matched;
     detail::VisitSortedStringMatches(
         layout_->UniqueCount(),
         n,
         values,
         [&](size_t i) { return layout_->Value(i); },
-        [&](size_t i) {
-            const auto posting = layout_->Posting(i);
-            if (match) {
-                SetPosting(result, posting);
-            } else {
-                ClearPosting(result, posting);
+        [&](size_t i) { matched.push_back(i); });
+    if (matched.empty()) {
+        return result;
+    }
+    if (positions != nullptr) {
+        detail::SortedRanges ranges;
+        size_t rows = 0;
+        for (const auto i : matched) {
+            detail::AppendSortedRange(ranges, i, i + 1);
+            rows += layout_->PostingRows(i, i + 1);
+        }
+        if (StringScanPays(count, matched.size(), rows, ranges.size())) {
+            return match ? ScanPositionRanges(positions, count, ranges)
+                         : ScanPositionRangesComplement(
+                               positions, count, validity, ranges);
+        }
+    }
+    for (const auto i : matched) {
+        const auto posting = layout_->Posting(i);
+        if (match) {
+            SetPosting(result, posting);
+        } else {
+            ClearPosting(result, posting);
+        }
+    }
+    return result;
+}
+
+bool
+SortedStorageView<std::string_view>::Contain(
+    const std::string_view& value) const {
+    const auto index = LowerBound(*layout_, value);
+    return index < layout_->UniqueCount() && layout_->Value(index) == value &&
+           layout_->Posting(index).size > 0;
+}
+
+std::pair<std::vector<int64_t>, bool>
+SortedStorageView<std::string_view>::FindFirstN(
+    int64_t limit, const BitsetTypeView& bitset) const {
+    // Dedup contract (design 20261119, review #4830548202): one offset per
+    // unique value — the largest unfiltered posting offset, matching
+    // pk2offset's latest-per-key find_first_n. layout_ stores unique values in
+    // PK order; each posting holds that value's rows, so a value-ordered scan
+    // IS a PK-ordered row scan.
+    auto size = bitset.size();
+    std::vector<int64_t> seg_offsets;
+    seg_offsets.reserve(limit > 0 && limit < static_cast<int64_t>(size)
+                            ? limit
+                            : static_cast<int64_t>(size));
+    int64_t hit_num = 0;
+    for (size_t i = 0; i < layout_->UniqueCount(); ++i) {
+        const auto posting = layout_->Posting(i);
+        int64_t group_latest = -1;
+        bool group_passing = false;
+        for (size_t k = 0; k < posting.size; ++k) {
+            auto seg_offset = static_cast<int64_t>(posting.At(k));
+            if (seg_offset < 0 || static_cast<size_t>(seg_offset) >= size) {
+                continue;
             }
-        });
-}
-
-void
-SortedStorageView<std::string_view>::SetEqual(
-    TargetBitmap& result, const std::string_view& value) const {
-    const auto index = LowerBound(*layout_, value);
-    if (index < layout_->UniqueCount() && layout_->Value(index) == value) {
-        SetPosting(result, layout_->Posting(index));
+            if (!bitset[seg_offset] && seg_offset > group_latest) {
+                group_latest = seg_offset;
+                group_passing = true;
+            }
+        }
+        if (!group_passing) {
+            continue;
+        }
+        if (limit <= 0 || hit_num < limit) {
+            seg_offsets.push_back(group_latest);
+            ++hit_num;
+        } else {
+            // A passing group exists beyond the already-filled limit.
+            return {std::move(seg_offsets), true};
+        }
     }
-}
-
-void
-SortedStorageView<std::string_view>::ClearEqual(
-    TargetBitmap& result, const std::string_view& value) const {
-    const auto index = LowerBound(*layout_, value);
-    if (index < layout_->UniqueCount() && layout_->Value(index) == value) {
-        ClearPosting(result, layout_->Posting(index));
-    }
+    return {std::move(seg_offsets), false};
 }
 
 TargetBitmap
 SortedStorageView<std::string_view>::Range(size_t count,
                                            const TargetBitmap& validity,
-                                           bool,
+                                           const int32_t* positions,
                                            const std::string_view& value,
                                            CompareOp op) const {
-    if (op == CompareOp::Equal) {
-        TargetBitmap result(count, false);
-        SetEqual(result, value);
-        return result;
-    }
-    if (op == CompareOp::NotEqual) {
-        auto result = validity.clone();
-        ClearEqual(result, value);
+    if (op == CompareOp::Equal || op == CompareOp::NotEqual) {
+        const bool equal = op == CompareOp::Equal;
+        auto result = equal ? TargetBitmap(count, false) : validity.clone();
+        const auto index = LowerBound(*layout_, value);
+        if (index >= layout_->UniqueCount() || layout_->Value(index) != value) {
+            return result;
+        }
+        const auto posting = layout_->Posting(index);
+        if (positions != nullptr && StringScanPays(count, 1, posting.size)) {
+            return equal ? ScanPositions(positions, count, index, index + 1)
+                         : ScanPositionsComplement(
+                               positions, count, validity, index, index + 1);
+        }
+        if (equal) {
+            SetPosting(result, posting);
+        } else {
+            ClearPosting(result, posting);
+        }
         return result;
     }
     size_t begin = 0;
@@ -1182,29 +1500,41 @@ SortedStorageView<std::string_view>::Range(size_t count,
         case CompareOp::NotEqual:
             break;
     }
-    TargetBitmap result(count, false);
-    for (size_t i = begin; i < end; ++i) {
-        SetPosting(result, layout_->Posting(i));
-    }
-    return result;
+    return SelectValues(count, positions, begin, end);
 }
 
 TargetBitmap
 SortedStorageView<std::string_view>::Range(size_t count,
                                            const TargetBitmap&,
-                                           bool,
+                                           const int32_t* positions,
                                            const std::string_view& lo,
                                            bool lo_inc,
                                            const std::string_view& hi,
                                            bool hi_inc) const {
-    TargetBitmap result(count, false);
     if (hi < lo || (lo == hi && !(lo_inc && hi_inc))) {
-        return result;
+        return TargetBitmap(count, false);
     }
     const auto begin =
         lo_inc ? LowerBound(*layout_, lo) : UpperBound(*layout_, lo);
     const auto end =
         hi_inc ? UpperBound(*layout_, hi) : LowerBound(*layout_, hi);
+    return SelectValues(count, positions, begin, end);
+}
+
+TargetBitmap
+SortedStorageView<std::string_view>::SelectValues(size_t count,
+                                                  const int32_t* positions,
+                                                  size_t begin,
+                                                  size_t end) const {
+    // Check the posting count alone first, so a layout that sums rows one
+    // posting at a time is never asked to sum more than the scan budget.
+    if (positions != nullptr && begin < end &&
+        (StringScanPays(count, end - begin, 0) ||
+         StringScanPays(
+             count, end - begin, layout_->PostingRows(begin, end)))) {
+        return ScanPositions(positions, count, begin, end);
+    }
+    TargetBitmap result(count, false);
     for (size_t i = begin; i < end; ++i) {
         SetPosting(result, layout_->Posting(i));
     }

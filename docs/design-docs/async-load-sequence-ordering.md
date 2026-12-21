@@ -81,7 +81,7 @@ outcomes for `urgent`, `high` and `low`.
 ## MIDDLE and LocalFileIOPool executors
 
 `ThreadPools::GetExecutor(MIDDLE)` and `LocalFileIOPool` (when
-`common.diskWriteNumThreads > 0`) use the same grouped priority/sequence queue
+`queryNode.segcore.load.localFileIO.threadPoolSizeRatio > 0`) use the same grouped priority/sequence queue
 with independent registries, heaps and `32:8:1` weighted rounds, while
 retaining their existing thread factories, metrics and resize/drain lifecycles.
 Sealed segment field, column-group, index and JSON-stats submissions to

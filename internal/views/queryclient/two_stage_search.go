@@ -4,13 +4,17 @@ import (
 	"context"
 	"sync"
 
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
+	"github.com/milvus-io/milvus/internal/util/shallowcopy"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -19,33 +23,177 @@ import (
 // A new value is constructed for every shard attempt. Only successful ANN
 // responses enter reduction; filter counts never enter the search reducer.
 type twoStageSearch struct {
-	options   *viewpb.SearchExecutionOptions
-	filters   map[int64]*internalpb.SearchResults
-	completed bool
+	options            *viewpb.SearchExecutionOptions
+	filters            map[int64]*internalpb.SearchResults
+	completed          bool
+	isTopkReduce       bool
+	isRecallEvaluation bool
 }
 
-func (s *shardViewQueryClient) prepareTwoStageSearch(ctx context.Context, response *viewpb.GetQueryPlanResponse, shardID qviews.ShardID, channelNum int32, stage *twoStageSearch) error {
+type searchOptimization struct {
+	stages     []twoStageSearch
+	options    *viewpb.SearchExecutionOptions
+	subOptions []*viewpb.SearchExecutionOptions
+}
+
+func effectiveSealedSegmentNum(hook optimizers.QueryHook, info *viewpb.SearchOptimizationInfo, topk int64) int {
+	if rows := info.GetSealedSegmentRowCounts(); len(rows) > 0 && len(rows) == int(info.GetSealedSegmentCount()) {
+		return optimizers.CalculateEffectiveSegmentNum(hook, rows, topk)
+	}
+	return int(info.GetSealedSegmentCount())
+}
+
+// Each attempt owns its filter results. Streams keep the expanded requests so
+// each child retains its own recall and TopK flags, which the parent aggregates.
+func (s *shardViewQueryClient) prepareSearchOptimization(ctx context.Context, response *viewpb.PlannedQuery, shardID qviews.ShardID, channelNum int32, stage *searchOptimization, streams []*internalpb.SearchRequest) error {
 	plan := response.GetPlan()
-	info := response.GetClientOptimizeInfo().GetSearchOptimization()
 	req := plan.GetLegacySearchRequest()
-	if req.GetIsAdvanced() || info.GetSealedSegmentCount() == 0 ||
-		!optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: req}, int(info.GetSealedSegmentCount())) {
+	info := response.GetClientOptimizeInfo()
+	*stage = searchOptimization{}
+	if !req.GetIsAdvanced() {
+		stage.stages = make([]twoStageSearch, 1)
+		optimized, err := s.optimizeSearch(ctx, plan, shardID, channelNum, req, info.GetSearchOptimization(), -1, &stage.stages[0])
+		if err != nil {
+			return err
+		}
+		stage.options = stage.stages[0].options
+		plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: optimized}
+		if streams != nil {
+			streams[0] = optimized
+		}
 		return nil
 	}
 
+	requests := streams
+	if requests == nil {
+		var err error
+		requests, err = viewquery.BuildSubSearchRequests(req)
+		if err != nil {
+			return err
+		}
+	}
+	infos := info.GetSubSearchOptimizations()
+	if len(infos) != 0 && len(infos) != len(requests) {
+		return merr.WrapErrServiceInternalMsg("hybrid optimization inputs do not match subrequests")
+	}
+	stage.stages = make([]twoStageSearch, len(requests))
+	group, groupCtx := errgroup.WithContext(ctx)
+	for i, sub := range requests {
+		if req.SubReqs[i].GetSkip() {
+			continue
+		}
+		group.Go(func() error {
+			var subInfo *viewpb.SearchOptimizationInfo
+			if len(infos) != 0 {
+				subInfo = infos[i]
+			}
+			optimized, err := s.optimizeSearch(groupCtx, plan, shardID, channelNum, sub, subInfo, i, &stage.stages[i])
+			if err == nil {
+				requests[i] = optimized
+			}
+			return err
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return err
+	}
+	if streams != nil {
+		// Streams dispatch the expanded requests and their individual stages.
+		// The parent may be shared across vchannels and must remain read-only.
+		return nil
+	}
+
+	req.IsTopkReduce, req.IsRecallEvaluation = false, false
+	for i, optimized := range requests {
+		if req.SubReqs[i].GetSkip() || optimized.GetSerializedExprPlan() == nil {
+			continue
+		}
+		req.IsTopkReduce = req.IsTopkReduce || optimized.GetIsTopkReduce()
+		req.IsRecallEvaluation = req.IsRecallEvaluation || optimized.GetIsRecallEvaluation()
+		if err := viewquery.UpdateSubSearchRequest(req.SubReqs[i], optimized, false); err != nil {
+			return err
+		}
+		if opts := stage.stages[i].options; opts != nil {
+			if stage.subOptions == nil {
+				stage.subOptions = make([]*viewpb.SearchExecutionOptions, len(requests))
+			}
+			stage.subOptions[i] = opts
+		}
+	}
+	return nil
+}
+
+// Older planners can label element filters as ordinary row filters. Leave
+// malformed plans to OptimizeSearchParams for validation before dispatch.
+func supportsFilterOnly(serializedPlan []byte) bool {
+	var plan planpb.PlanNode
+	return proto.Unmarshal(serializedPlan, &plan) == nil && plan.GetVectorAnns().GetPredicates().GetElementFilterExpr() == nil
+}
+
+func (s *shardViewQueryClient) optimizeSearch(ctx context.Context, plan *viewpb.QueryPlan, shardID qviews.ShardID, channelNum int32, req *internalpb.SearchRequest, info *viewpb.SearchOptimizationInfo, subIndex int, stage *twoStageSearch) (*internalpb.SearchRequest, error) {
+	if len(plan.GetWorkNodes()) == 0 || req.GetSerializedExprPlan() == nil {
+		return req, nil
+	}
+	effective := effectiveSealedSegmentNum(s.queryHook, info, req.GetTopk())
+	if info.GetSealedSegmentCount() > 0 && optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: req}, effective) &&
+		supportsFilterOnly(req.GetSerializedExprPlan()) {
+		counts, err := s.filterSearch(ctx, plan, shardID, req, subIndex, stage)
+		if err != nil {
+			return nil, err
+		}
+		if len(counts) == int(info.GetSealedSegmentCount()) {
+			effective = optimizers.CalculateEffectiveSegmentNum(s.queryHook, counts, req.GetTopk())
+			stage.options = &viewpb.SearchExecutionOptions{EnableExprCache: true}
+		}
+	}
+	// Tuning replaces the serialized plan and flags. The vector payload stays read-only.
+	optimized, err := optimizers.OptimizeSearchParams(ctx, &querypb.SearchRequest{
+		Req: shallowcopy.Message(req), TotalChannelNum: max(1, channelNum),
+	}, s.queryHook, effective, stage.options != nil, func(int64) int64 { return info.GetVectorDim() }, info.GetIndexType())
+	if err != nil {
+		return nil, err
+	}
+	stage.completed = stage.options != nil
+	stage.isTopkReduce = optimized.Req.GetIsTopkReduce()
+	stage.isRecallEvaluation = optimized.Req.GetIsRecallEvaluation()
+	return optimized.Req, nil
+}
+
+func (s *shardViewQueryClient) filterSearch(ctx context.Context, plan *viewpb.QueryPlan, shardID qviews.ShardID, req *internalpb.SearchRequest, subIndex int, stage *twoStageSearch) ([]int64, error) {
+	selections := make(map[int64]*viewpb.SegmentSelection)
 	nodes := make([]qviews.WorkNode, 0, len(plan.GetWorkNodes()))
-	for _, node := range workNodesFromPlan(plan) {
-		if node.NodeType() == qviews.NodeTypeQueryNode {
-			nodes = append(nodes, node)
+	for _, worker := range plan.GetWorkNodes() {
+		if worker.GetQueryNode() == nil {
+			continue
+		}
+		qn := qviews.NewQueryNode(worker.GetQueryNode().GetNodeId())
+		selection := worker.GetSegmentSelection()
+		if subIndex >= 0 && len(worker.GetSubSelections()) > 0 {
+			if len(worker.GetSubSelections()) != len(plan.GetLegacySearchRequest().GetSubReqs()) {
+				return nil, merr.WrapErrServiceInternalMsg("hybrid segment selections do not match subrequests")
+			}
+			selection = worker.SubSelections[subIndex]
+		}
+		if selection.GetMode() != viewpb.SegmentSelection_None {
+			selections[qn.ID] = selection
+			nodes = append(nodes, qn)
 		}
 	}
 	stage.filters = make(map[int64]*internalpb.SearchResults, len(nodes))
+	// A mirrored worker must not mutate payloads borrowed by the other
+	// branch or by a subsequent ANN round.
+	copyRequest := shallowcopy.Message[*internalpb.SearchRequest]
+	if ctx.Value(mirrorRaceKey{}) != nil {
+		copyRequest = proto.CloneOf[*internalpb.SearchRequest]
+	}
 	var mu sync.Mutex
 	err := s.fanOutToWorkNodes(ctx, nodes, plan, shardID, func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shardID qviews.ShardID) error {
+		workerReq := copyRequest(req)
+		workerReq.MvccTimestamp = legacyMVCCForNode(plan.GetMvcc(), node)
 		response, err := s.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
-			LegacyReq: legacySearchRequestForNode(plan, node),
+			LegacyReq: workerReq,
 			ShardId:   shardID.IntoProto(), Version: plan.Version, Mvcc: plan.GetMvcc(),
-			SegmentSelection: qviews.WorkNodeSelection(plan, node).GetSegmentSelection(),
+			SegmentSelection: selections[node.(qviews.QueryNode).ID],
 			ExecutionOptions: &viewpb.SearchExecutionOptions{FilterOnly: true, EnableExprCache: true},
 		})
 		if err != nil {
@@ -64,43 +212,41 @@ func (s *shardViewQueryClient) prepareTwoStageSearch(ctx context.Context, respon
 		return nil
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	counts := make([]int64, 0, info.GetSealedSegmentCount())
-	seen := make(map[int64]struct{}, info.GetSealedSegmentCount())
+	var counts []int64
+	seen := make(map[int64]struct{})
 	for _, result := range stage.filters {
 		if len(result.GetFilterValidCounts()) != len(result.GetSealedSegmentIDsSearched()) {
 			// Old executors may not supply statistics. Search normally rather
 			// than tuning against partial cardinalities.
-			return nil
+			return nil, nil
 		}
 		for i, count := range result.GetFilterValidCounts() {
 			if count < 0 {
-				return merr.WrapErrServiceInternalMsg("filter-only search returned negative count %d", count)
+				return nil, merr.WrapErrServiceInternalMsg("filter-only search returned negative count %d", count)
 			}
 			id := result.GetSealedSegmentIDsSearched()[i]
 			if _, duplicate := seen[id]; duplicate {
-				return merr.WrapErrServiceInternalMsg("filter-only search returned duplicate segment %d", id)
+				return nil, merr.WrapErrServiceInternalMsg("filter-only search returned duplicate segment %d", id)
 			}
 			seen[id] = struct{}{}
 			counts = append(counts, count)
 		}
 	}
-	if len(counts) != int(info.GetSealedSegmentCount()) {
-		return nil
-	}
+	return counts, nil
+}
 
-	effective := optimizers.CalculateEffectiveSegmentNum(s.queryHook, counts, req.GetTopk())
-	optimized, err := optimizers.OptimizeSearchParams(ctx, &querypb.SearchRequest{
-		Req: proto.Clone(req).(*internalpb.SearchRequest), TotalChannelNum: max(1, channelNum),
-	}, s.queryHook, effective, true, func(int64) int64 { return info.GetVectorDim() }, info.GetIndexType())
-	if err != nil {
-		return err
+func (s *searchOptimization) merge(node qviews.WorkNode, response *viewpb.SearchOnViewResponse, collect bool) error {
+	for i := range s.stages {
+		if collect && merr.Ok(response.GetLegacyResults().GetStatus()) {
+			if err := s.stages[i].mergeReadUsage(node, response.GetLegacyResults()); err != nil {
+				return err
+			}
+		}
+		s.stages[i].mergeFeatures(node, response)
 	}
-	plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: optimized.Req}
-	stage.options = &viewpb.SearchExecutionOptions{EnableExprCache: true}
-	stage.completed = true
 	return nil
 }
 
@@ -124,6 +270,9 @@ func (s *twoStageSearch) mergeFeatures(node qviews.WorkNode, response *viewpb.Se
 	if result == nil {
 		return
 	}
+	// Older workers omit tuning flags on non-empty results.
+	result.IsTopkReduce = result.IsTopkReduce || s.isTopkReduce
+	result.IsRecallEvaluation = result.IsRecallEvaluation || s.isRecallEvaluation
 	if qn, ok := node.(qviews.QueryNode); ok {
 		if filter := s.filters[qn.ID]; filter != nil {
 			result.FeatureBits |= filter.GetFeatureBits()

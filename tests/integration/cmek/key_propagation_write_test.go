@@ -201,12 +201,14 @@ func (s *propagationImportSuite) SetupSuite() {
 	s.WithMilvusConfig("dataCoord.import.enableImportV3", strconv.FormatBool(s.protocol == 3))
 	s.WithMilvusConfig("dataCoord.compaction.bumpSchemaVersion.enabled", "true")
 	s.WithMilvusConfig("dataCoord.import.enableIDRangeMsg", "true")
-	// Each tick advances one job state, including the states after the last
-	// writer. Keep a window for stopping the previous DN and verify that the
-	// next stage has not been dispatched, even if a slow stop misses the tick.
+	// V2 advances one state per tick. Leave time to stop the previous DataNode.
+	// V3 also advances on task completion. Cap retry backoff for the stage gates
+	// and keep GC from removing reshard objects during inspection.
 	s.WithMilvusConfig("dataCoord.import.checkIntervalHigh", "6")
+	s.WithMilvusConfig("dataCoord.import.checkIntervalLow", "600")
 	s.WithMilvusConfig("dataCoord.import.scheduleInterval", "0.1")
 	s.WithMilvusConfig("dataCoord.taskCheckInterval", "1")
+	s.WithMilvusConfig("dataCoord.taskRetryBackoffMaxInterval", "2")
 	s.setupRawData(2) // backup input is a real packed-binlog collection
 }
 
@@ -339,13 +341,38 @@ func (s *propagationImportSuite) importBackup(backup importBackup, targetEncrypt
 	target := s.prepareRawDataCollection(ctx, consumerCampaign("target"))
 	collectionID := target.GetCollectionID()
 	nodeID := s.coldDataNode(s.fixture)
+	stages := []string{"preimport", "import"}
+	if s.protocol == 3 {
+		stages = []string{"preimport", "reshard", "import"}
+	}
 	callers := map[string]string{"preimport": "assemblePreImportRequest", "import": "AssembleImportRequest", "reshard": "(*reshardTask).CreateTaskOnWorker"}
 	if s.protocol == 3 {
 		callers["import"] = "(*importTaskV3).CreateTaskOnWorker"
 	}
-	fault := keyFaultControl{Role: "mixcoord", EZID: s.ezID, CollectionID: collectionID, Operation: "unsafe", Caller: callers[faultStage]}
-	if faultStage != "none" {
-		s.fixture.setFault(s.T(), fault)
+	stageFault := func(stage string) keyFaultControl {
+		return keyFaultControl{Role: "mixcoord", EZID: s.ezID, CollectionID: collectionID, Operation: "unsafe", Caller: callers[stage]}
+	}
+	// With event-driven Import V3 dispatch, stage i+1 is enqueued immediately
+	// once stage i finishes. When target encryption is active, pre-arming the
+	// next stage's mixcoord key fault holds stage i+1 Pending (nodeID <= 0)
+	// until the test finishes assertions and swaps in a cold DataNode. On
+	// protocol 3 with an unencrypted target, no target key is ever registered
+	// and only reshard reads the source, so a single cold DataNode suffices.
+	replaceBetweenStages := targetEncrypted || s.protocol == 2
+	armNextStageGate := func(stageIdx int) {
+		if !targetEncrypted {
+			return
+		}
+		if stageIdx+1 < len(stages) {
+			s.fixture.setFault(s.T(), stageFault(stages[stageIdx+1]))
+		} else {
+			s.fixture.restore(s.T())
+		}
+	}
+	if faultStage == "preimport" {
+		s.fixture.setFault(s.T(), stageFault("preimport"))
+	} else {
+		armNextStageGate(0)
 	}
 	response, err := s.Cluster.ProxyClient.ImportV2(ctx, &internalpb.ImportRequest{
 		DbName: s.dbName, CollectionName: target.GetCollectionName(),
@@ -356,24 +383,22 @@ func (s *propagationImportSuite) importBackup(backup importBackup, targetEncrypt
 	jobID, err := strconv.ParseInt(response.GetJobID(), 10, 64)
 	s.Require().NoError(err)
 	prefixes := []string{fmt.Sprintf("insert_log/%d", collectionID), fmt.Sprintf("stats_log/%d", collectionID), fmt.Sprintf("import_v3/%d", jobID)}
-
-	stages := []string{"preimport", "import"}
-	if s.protocol == 3 {
-		stages = []string{"preimport", "reshard", "import"}
-	}
 	for i, stage := range stages {
-		if i > 0 {
+		if i > 0 && replaceBetweenStages {
 			s.stopDataNodes()
 			for _, task := range s.stageTasks(ctx, jobID, stage) {
 				s.Require().LessOrEqual(task.nodeID, int64(0), "stage %s was dispatched before cold-node replacement", stage)
 				s.Require().NotEqual(datapb.ImportTaskStateV2_Completed, task.state)
 			}
 			nodeID = s.startColdDataNode(s.fixture)
+			if stage != faultStage {
+				armNextStageGate(i)
+			}
 		}
 		var blocked map[int64]propagationImportTask
 		if stage == faultStage {
 			before := s.objectSnapshot(ctx, prefixes...)
-			s.fixture.waitForRetry(s.T(), fault, func() {
+			s.fixture.waitForRetry(s.T(), stageFault(stage), func() {
 				s.Require().True(maps.Equal(before, s.objectSnapshot(ctx, prefixes...)), "unavailable key produced target output")
 				s.fixture.assertNotRegistered(s.T(), nodeID, s.ezID)
 				blocked = s.stageTasks(ctx, jobID, stage)
@@ -383,7 +408,7 @@ func (s *propagationImportSuite) importBackup(backup importBackup, targetEncrypt
 				}
 			})
 			s.Require().NotEmpty(blocked)
-			s.fixture.restore(s.T())
+			armNextStageGate(i)
 		}
 		var completed map[int64]propagationImportTask
 		s.Require().Eventually(func() bool {

@@ -104,7 +104,7 @@ state. It waits for Transform on the exact registrations behind those handles. T
 conversion and successful responses contain only `row_count`.
 
 SN Phase 1 calls `SNQueryViewHandler.Statistics`, which also uses `CountRows`, while selecting the statistics View and returns the
-result in `GetQueryPlanResponse.growing_inline_response.statistics_response`.
+result in `GetQueryPlanResponse.primary.growing_inline_response.statistics_response`.
 The client consumes that response before QN dispatch and discards it together
 with partial QN results on a shard retry. QueryPlan stays reusable without
 embedding execution results; no second execution request is sent to SN. See the
@@ -519,9 +519,10 @@ Scheduler non-responsibilities:
 - segment handle acquisition.
 
 In production, SN and QN provide their own pinned segment handles to a shared
-Framework. The RPC goroutine coordinates ready stages through one SQHandle.
+Framework. The RPC submits the prepared work once. One SQHandle advances ready
+stages and signals the final result.
 Each worker runs a node-local SQScheduler for segment execution and local
-reduction. See the [SQScheduler design](sq_scheduler.md) for the stage APIs,
+reduction. See the [SQScheduler design](sq_scheduler.md) for the worker loop,
 admission limits, handle-ordered dispatch, batching and cancellation contracts.
 
 ## 10. Release and Failure Cleanup

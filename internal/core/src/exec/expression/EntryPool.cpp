@@ -127,7 +127,7 @@ EntryPool::Put(ExprCacheSegmentKey segment_id,
                int64_t active_count,
                const TargetBitmap& result,
                const TargetBitmap& valid,
-               int64_t eval_duration_us) {
+               std::optional<int64_t> eval_duration_us) {
     Key key{segment_id, signature};
     bool compression_enabled;
     {
@@ -137,8 +137,7 @@ EntryPool::Put(ExprCacheSegmentKey segment_id,
             active_count < existing->second->payload->active_count) {
             return;
         }
-        if (min_eval_duration_us_ > 0 && eval_duration_us > 0 &&
-            eval_duration_us < min_eval_duration_us_) {
+        if (eval_duration_us && *eval_duration_us < min_eval_duration_us_) {
             return;
         }
         compression_enabled = compression_enabled_;

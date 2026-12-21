@@ -27,7 +27,7 @@ func TestHandlerClientGetQueryPlanRoutesByShardPChannel(t *testing.T) {
 		VChannel:  funcutil.GetVirtualChannel("p0", 100, 0),
 	}
 	planReq := &viewpb.GetQueryPlanRequest{ShardId: shardID.IntoProto()}
-	planResp := &viewpb.GetQueryPlanResponse{Plan: &viewpb.QueryPlan{ShardId: shardID.IntoProto()}}
+	planResp := &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: &viewpb.QueryPlan{ShardId: shardID.IntoProto()}}}
 	queryPlanService := &fakeQueryPlanServiceClient{
 		getQueryPlan: func(ctx context.Context, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			serverID, ok := contextutil.GetPickServerID(ctx)

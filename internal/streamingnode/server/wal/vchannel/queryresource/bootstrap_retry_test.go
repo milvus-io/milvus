@@ -3,10 +3,12 @@ package queryresource
 import (
 	"context"
 	"io"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
@@ -16,12 +18,76 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 )
+
+func TestBootstrapReleasesCapturedView(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		loadInfoVersion uint64
+	}{
+		{"delayed", 1},
+		{"ready", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scheduler := &capturedNodeScheduler{}
+			dispatcher := NewDispatcher(1)
+			defer dispatcher.Close()
+			var summary weak.Pointer[walsummary.Manager]
+			var segment weak.Pointer[walview.VisibleSegment]
+			var barrier func(context.Context) error
+			patch := mockey.Mock((*versionedQueryRuntimeModule).Prepare).To(func(_ *versionedQueryRuntimeModule, _ context.Context, view walview.VChannelWALView) error {
+				barrier = view.ResourceEventBarrier
+				return nil
+			}).Build()
+			defer patch.UnPatch()
+			manager := NewManager(Config{
+				Scheduler: scheduler, Dispatcher: dispatcher,
+				Builders:         []QueryRuntimeModuleBuilder{versionedQueryRuntimeModuleBuilder{prepare: func(context.Context, qviews.DataVersion) error { return nil }}},
+				LoadInfoProvider: fakeLoadInfoProvider{err: merr.ErrServiceNotReady},
+				CaptureView: func(ctx context.Context, meta *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) error {
+					reader := walsummary.NewManager(walsummary.ManagerConfig{})
+					view := testWALView(1, meta.Vchannel, qviews.DataVersion{})
+					view.TransformLogStream = walsummary.NewStreamWithContext(ctx, reader)
+					view.SegmentSnapshot.Segments = []walview.VisibleSegment{{SegmentID: 1}}
+					summary = weak.Make(reader)
+					segment = weak.Make(&view.SegmentSnapshot.Segments[0])
+					view.LoadInfoVersion = meta.LoadInfoVersion
+					install(view)
+					return nil
+				},
+			})
+			defer manager.Close()
+			meta, key := testManagerQueryViewMetaAndKey(1)
+			meta.LoadInfoVersion = tc.loadInfoVersion
+			ready := false
+			manager.AcquireLocked(snview.AcquireResource{Key: key, Meta: meta, OnReady: func() { ready = true }}, nil)
+			err := scheduler.task.Execute(t.Context())
+			if tc.loadInfoVersion != 0 {
+				require.True(t, errors.Is(err, nodescheduler.ErrDelay))
+				require.NotNil(t, manager.task)
+			} else {
+				require.NoError(t, err)
+				require.NoError(t, scheduler.task.Execute(t.Context()))
+				require.True(t, ready)
+			}
+
+			// Keep the delayed task or the ready runtime and barrier alive across GC.
+			runtime.GC()
+			require.Nil(t, segment.Value(), "bootstrap snapshot is still reachable")
+			require.Nil(t, summary.Value(), "bootstrap stream still retains its reader")
+			if ready {
+				require.NoError(t, barrier(t.Context()))
+				require.NoError(t, manager.runtime.PrepareQueryView(t.Context()))
+			}
+		})
+	}
+}
 
 func TestBootstrapRetryCapturesFreshSnapshotAndLiveEvents(t *testing.T) {
 	scheduler := &capturedNodeScheduler{}
