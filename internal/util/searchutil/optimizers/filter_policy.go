@@ -126,18 +126,8 @@ func ResolveSearchFilterStrategy(
 		return false, nil
 	}
 
-	// autoFilterStrategy.enable == false (default): follow explicit request hint.
+	// autoFilterStrategy.enable == false (default): strictly follow explicit request hint.
 	useInFilter := explicitHint == inFilterHint && !isRange && anns.GetPredicates() != nil
-	if policyHook != nil && anns.GetPredicates() != nil {
-		useInFilter, _ = policyHook.ShouldUseInFilter(extension.FilterStrategyInput{
-			AutoFilterEnabled: false,
-			IndexType:         effectiveIndexType,
-			ExplicitHint:      explicitHint,
-			IsRangeSearch:     isRange,
-			ScalarIndexTypes:  scalarIndexTypes,
-			Anns:              anns,
-		})
-	}
 	if useInFilter {
 		needUpdate := hadInternal
 		if queryInfo.GetHints() != inFilterHint {

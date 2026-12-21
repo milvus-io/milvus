@@ -19,9 +19,9 @@ package optimizers
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"testing"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -58,9 +58,6 @@ func (f *fakePolicyQueryHook) CalculateEffectiveSegmentNum(rowCounts []int64, _ 
 func (f *fakePolicyQueryHook) ShouldUseInFilter(input extension.FilterStrategyInput) (bool, int32) {
 	copied := input
 	f.observedInput = &copied
-	if !input.AutoFilterEnabled {
-		return input.ExplicitHint == "in_filter" && !input.IsRangeSearch, 0
-	}
 	rows := f.sampleRows
 	if rows <= 0 {
 		rows = 24
@@ -131,6 +128,7 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), req, hook, "HNSW", nil)
 		require.NoError(t, err)
 		assert.False(t, skipTwoStage)
+		assert.Nil(t, hook.observedInput)
 		assert.True(t, ShouldUseTwoStageSearch(req, 8))
 		var outPlan planpb.PlanNode
 		require.NoError(t, proto.Unmarshal(req.GetReq().GetSerializedExprPlan(), &outPlan))
@@ -153,6 +151,7 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), req, hook, "HNSW", nil)
 		require.NoError(t, err)
 		assert.True(t, skipTwoStage)
+		assert.Nil(t, hook.observedInput)
 
 		optimized, err := OptimizeSearchParams(context.Background(), req, hook, 4, false, func(int64) int64 { return 768 }, "HNSW")
 		require.NoError(t, err)
