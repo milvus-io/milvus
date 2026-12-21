@@ -155,6 +155,9 @@ class VectorIndexReader final : public IIndexReaderBase, public IVectorReader {
     IndexType
     KnowhereIndexType() const override;
 
+    bool
+    MatchesClusterExpectedRows(int64_t rows) const override;
+
     int64_t
     Dim() const override;
 

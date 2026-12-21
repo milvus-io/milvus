@@ -483,6 +483,7 @@ VectorBuildMaterializer::VectorBuildMaterializer(
       physical_elements_(other.physical_elements_),
       element_validity_(std::move(other.element_validity_)),
       scalar_info_(std::move(other.scalar_info_)),
+      cluster_data_(std::move(other.cluster_data_)),
       consumed_(other.consumed_),
       state_(std::move(other.state_)),
       op_context_(other.op_context_),
@@ -511,6 +512,7 @@ VectorBuildMaterializer::operator=(VectorBuildMaterializer&& other) noexcept {
     physical_elements_ = other.physical_elements_;
     element_validity_ = std::move(other.element_validity_);
     scalar_info_ = std::move(other.scalar_info_);
+    cluster_data_ = std::move(other.cluster_data_);
     consumed_ = other.consumed_;
     state_ = std::move(other.state_);
     op_context_ = other.op_context_;
@@ -622,7 +624,8 @@ VectorBuildMaterializer::TryReserveBuild() {
         .embedding_list_count =
             embedding_list_
                 ? static_cast<int64_t>(embedding_offsets_.size() - 1)
-                : 0};
+                : 0,
+        .has_cluster_data = cluster_data_ != nullptr};
     return std::visit(
         [&shape](auto& state) {
             using S = std::decay_t<decltype(state)>;
@@ -715,6 +718,7 @@ VectorBuildMaterializer::BuildTyped(
         .scalar_fields = field_views,
         .op_context = op_context_,
         .owned_tensor = std::move(tensor),
+        .cluster_data = cluster_data_,
     };
     auto builder = std::move(state.builder);
     try {

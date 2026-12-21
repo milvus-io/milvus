@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -29,6 +30,7 @@
 #include "index/contracts/build/IArtifactBuilder.h"
 #include "knowhere/dataset.h"
 #include "knowhere/sparse_utils.h"
+#include "knowhere/comp/cluster_data.h"
 
 namespace milvus::index {
 
@@ -90,6 +92,8 @@ struct VectorBuildInput {
     std::span<const VectorScalarFieldGroups> scalar_fields;
     milvus::OpContext* op_context{nullptr};
     OwnedVectorTensor owned_tensor{};
+    // Optional per-row cluster IDs in physical row order forwarded via Knowhere ClusterData.
+    std::shared_ptr<const knowhere::ClusterData> cluster_data;
 
     // Transferring ownership also invalidates the view into the allocation.
     OwnedVectorTensor
@@ -131,6 +135,7 @@ struct PreparedVectorBuildFiles {
     // validity or other borrowed metadata to this caller-owned DataSet.
     knowhere::DataSetPtr dataset;
     bool raw_file_complete{true};
+    std::shared_ptr<const knowhere::ClusterData> cluster_data;
 };
 
 }  // namespace milvus::index
