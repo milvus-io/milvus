@@ -1,0 +1,422 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package dml
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"testing"
+
+	"github.com/cockroachdb/errors"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/allocator"
+	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+)
+
+func testDeleteMutableMsgWithRows(vchannel string, rows uint64) message.MutableMessage {
+	return message.NewDeleteMessageBuilderV1().
+		WithVChannel(vchannel).
+		WithHeader(&message.DeleteMessageHeader{CollectionId: 1, Rows: rows}).
+		WithBody(&msgpb.DeleteRequest{}).
+		MustBuildMutable()
+}
+
+func TestSplitMessagesIntoWaves(t *testing.T) {
+	t.Run("empty input returns nil", func(t *testing.T) {
+		assert.Nil(t, splitMessagesIntoWaves(nil))
+		assert.Nil(t, splitMessagesIntoWaves([]message.MutableMessage{}))
+	})
+
+	t.Run("single message per vchannel returns one wave", func(t *testing.T) {
+		m0 := testDeleteMutableMsgWithRows("v0", 1)
+		m1 := testDeleteMutableMsgWithRows("v1", 2)
+		m2 := testDeleteMutableMsgWithRows("v2", 3)
+
+		waves := splitMessagesIntoWaves([]message.MutableMessage{m0, m1, m2})
+		require.Len(t, waves, 1)
+		assert.Equal(t, []message.MutableMessage{m0, m1, m2}, waves[0])
+	})
+
+	t.Run("uneven multi-vchannel waves preserve unique vchannels and per-vchannel order", func(t *testing.T) {
+		v0m0 := testDeleteMutableMsgWithRows("v0", 1)
+		v0m1 := testDeleteMutableMsgWithRows("v0", 2)
+		v0m2 := testDeleteMutableMsgWithRows("v0", 3)
+		v1m0 := testDeleteMutableMsgWithRows("v1", 10)
+		v2m0 := testDeleteMutableMsgWithRows("v2", 20)
+		v2m1 := testDeleteMutableMsgWithRows("v2", 21)
+
+		cases := []struct {
+			name string
+			msgs []message.MutableMessage
+		}{
+			{
+				name: "grouped by vchannel",
+				msgs: []message.MutableMessage{v0m0, v0m1, v0m2, v1m0, v2m0, v2m1},
+			},
+			{
+				name: "interleaved across vchannels",
+				msgs: []message.MutableMessage{v0m0, v1m0, v0m1, v2m0, v0m2, v2m1},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				waves := splitMessagesIntoWaves(tc.msgs)
+				require.Len(t, waves, 3)
+				assert.Len(t, waves[0], 3)
+				assert.Len(t, waves[1], 2)
+				assert.Len(t, waves[2], 1)
+
+				perVChannel := make(map[string][]uint64)
+				for _, wave := range waves {
+					seen := make(map[string]struct{}, len(wave))
+					for _, msg := range wave {
+						vc := msg.VChannel()
+						_, dup := seen[vc]
+						require.False(t, dup, "duplicate vchannel %s in same wave", vc)
+						seen[vc] = struct{}{}
+						perVChannel[vc] = append(perVChannel[vc], message.MustAsMutableDeleteMessageV1(msg).Header().Rows)
+					}
+				}
+				assert.Equal(t, map[string][]uint64{
+					"v0": {1, 2, 3},
+					"v1": {10},
+					"v2": {20, 21},
+				}, perVChannel)
+			})
+		}
+	})
+}
+
+func buildDeleteKeysPerVChannel(t *testing.T, vChannels []string, counts []int) (*schemapb.IDs, map[string][]string) {
+	t.Helper()
+	require.Len(t, counts, len(vChannels))
+
+	expectedByVChannel := make(map[string][]string, len(vChannels))
+	var allKeys []string
+	totalNeeded := 0
+	for _, c := range counts {
+		totalNeeded += c
+	}
+
+	for seq := 0; len(allKeys) < totalNeeded; seq++ {
+		key := fmt.Sprintf("pk-%061d", seq)
+		singleID := &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{key}}}}
+		hashed, err := typeutil.HashPK2Channels(singleID, vChannels)
+		require.NoError(t, err)
+		chIdx := int(hashed[0])
+		vc := vChannels[chIdx]
+		if len(expectedByVChannel[vc]) < counts[chIdx] {
+			expectedByVChannel[vc] = append(expectedByVChannel[vc], key)
+			allKeys = append(allKeys, key)
+		}
+	}
+
+	return &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: allKeys}}}, expectedByVChannel
+}
+
+func singleDeleteMsgSizeLimit(t *testing.T, vchannel, key string) int {
+	t.Helper()
+	prev := paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue("-1")
+	defer paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue(prev)
+
+	singleID := &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{key}}}}
+	msgs, _, err := repackDeleteMessages(
+		t.Context(), singleID, []string{vchannel}, allocator.NewLocalAllocator(200, 300),
+		1000, 1, "collection", 2, "partition", "default",
+	)
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	// Add a small margin for msgID varint length while still rejecting 2 keys (~70+ extra bytes).
+	return msgs[0].Size() + 10
+}
+
+func newTestDeleteTaskForWaves(vChannels []string, keys *schemapb.IDs, ts uint64) DeleteTask {
+	return DeleteTask{
+		collectionID: 1,
+		partitionID:  2,
+		vChannels:    vChannels,
+		ts:           ts,
+		idAllocator:  allocator.NewLocalAllocator(200, 300),
+		primaryKeys:  keys,
+		req: &milvuspb.DeleteRequest{
+			CollectionName: "collection",
+			PartitionName:  "partition",
+			DbName:         "default",
+			Expr:           "pk in [...]",
+		},
+	}
+}
+
+func TestDeleteTaskExecuteWaves(t *testing.T) {
+	paramtable.Init()
+	oldLimit := paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue("-1")
+	oldWAL := streaming.WAL()
+	t.Cleanup(func() {
+		paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue(oldLimit)
+		streaming.SetWALForTest(oldWAL)
+	})
+
+	vChannels3 := []string{"vchan-0", "vchan-1", "vchan-2"}
+	keys3, expected3 := buildDeleteKeysPerVChannel(t, vChannels3, []int{3, 1, 2})
+	singleLimit := singleDeleteMsgSizeLimit(t, vChannels3[0], expected3[vChannels3[0]][0])
+
+	t.Run("empty msgs skips AppendMessages and keeps zero sessionTS and count", func(t *testing.T) {
+		paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue("-1")
+		wal := mock_streaming.NewMockWALAccesser(t)
+		streaming.SetWALForTest(wal)
+
+		emptyKeys := &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{}}}
+		task := newTestDeleteTaskForWaves(vChannels3, emptyKeys, 1000)
+		require.NoError(t, task.Execute(t.Context()))
+		assert.Zero(t, task.count)
+		assert.Zero(t, task.sessionTS)
+	})
+
+	t.Run("single wave when each vchannel fits within MaxDeleteSize", func(t *testing.T) {
+		paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue("-1")
+		wal := mock_streaming.NewMockWALAccesser(t)
+		streaming.SetWALForTest(wal)
+
+		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+			func(ctx context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
+				require.Len(t, msgs, 3)
+				resp := types.NewAppendResponseN(3)
+				tts := []uint64{110, 130, 120}
+				for i, msg := range msgs {
+					assert.Equal(t, vChannels3[i], msg.VChannel())
+					resp.FillResponseAtIdx(types.AppendResponse{AppendResult: &types.AppendResult{TimeTick: tts[i]}}, i)
+				}
+				return resp
+			}).Once()
+
+		task := newTestDeleteTaskForWaves(vChannels3, keys3, 1000)
+		require.NoError(t, task.Execute(t.Context()))
+		assert.Equal(t, int64(6), task.count)
+		assert.Equal(t, uint64(130), task.sessionTS)
+	})
+
+	t.Run("multi-vchannel uneven split appends sequential waves and tracks max sessionTS", func(t *testing.T) {
+		paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue(strconv.Itoa(singleLimit))
+		wal := mock_streaming.NewMockWALAccesser(t)
+		streaming.SetWALForTest(wal)
+
+		receivedByVChannel := make(map[string][]string, len(vChannels3))
+		waveOrder := 0
+		recordWave := func(ctx context.Context, expectedWave int, expectedVCs []string, tts []uint64, msgs []message.MutableMessage) streaming.AppendResponses {
+			require.Equal(t, expectedWave, waveOrder)
+			waveOrder++
+			require.Len(t, msgs, len(expectedVCs))
+			resp := types.NewAppendResponseN(len(msgs))
+			seen := make(map[string]struct{}, len(msgs))
+			for i, msg := range msgs {
+				vc := msg.VChannel()
+				assert.Equal(t, expectedVCs[i], vc)
+				_, dup := seen[vc]
+				require.False(t, dup)
+				seen[vc] = struct{}{}
+
+				typed := message.MustAsMutableDeleteMessageV1(msg)
+				body, err := typed.Body(ctx)
+				require.NoError(t, err)
+				assert.LessOrEqual(t, proto.Size(body), singleLimit)
+				assert.Equal(t, uint64(1), typed.Header().Rows)
+				receivedByVChannel[vc] = append(receivedByVChannel[vc], body.PrimaryKeys.GetStrId().Data...)
+				resp.FillResponseAtIdx(types.AppendResponse{AppendResult: &types.AppendResult{TimeTick: tts[i]}}, i)
+			}
+			return resp
+		}
+
+		// Wave 0 has 3 msgs (v0, v1, v2) and holds the global max TimeTick (350) to verify max across waves.
+		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+			func(ctx context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
+				return recordWave(ctx, 0, []string{"vchan-0", "vchan-1", "vchan-2"}, []uint64{100, 350, 200}, msgs)
+			}).Once()
+		// Wave 1 has 2 msgs (v0, v2).
+		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+			func(ctx context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
+				return recordWave(ctx, 1, []string{"vchan-0", "vchan-2"}, []uint64{250, 260}, msgs)
+			}).Once()
+		// Wave 2 has 1 msg (v0).
+		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything).RunAndReturn(
+			func(ctx context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
+				return recordWave(ctx, 2, []string{"vchan-0"}, []uint64{300}, msgs)
+			}).Once()
+
+		task := newTestDeleteTaskForWaves(vChannels3, keys3, 1000)
+		require.NoError(t, task.Execute(t.Context()))
+		assert.Equal(t, 3, waveOrder)
+		assert.Equal(t, expected3, receivedByVChannel)
+		assert.Equal(t, int64(6), task.count)
+		assert.Equal(t, uint64(350), task.sessionTS)
+	})
+
+	vChannels2 := []string{"vchan-0", "vchan-1"}
+	keys2, _ := buildDeleteKeysPerVChannel(t, vChannels2, []int{2, 2})
+
+	t.Run("fail-fast on wave 0 unrecoverable error skips remaining waves", func(t *testing.T) {
+		paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue(strconv.Itoa(singleLimit))
+		wal := mock_streaming.NewMockWALAccesser(t)
+		streaming.SetWALForTest(wal)
+
+		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).Return(streaming.AppendResponses{
+			Responses: []streaming.AppendResponse{
+				{Error: status.NewUnrecoverableError("unrecoverable delete error")},
+				{AppendResult: &types.AppendResult{TimeTick: 100}},
+			},
+		}).Once()
+
+		task := newTestDeleteTaskForWaves(vChannels2, keys2, 1000)
+		err := task.Execute(t.Context())
+		require.Error(t, err)
+		assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
+		assert.Zero(t, task.count)
+	})
+
+	t.Run("fail-fast on mid-sequence wave 1 error skips remaining waves", func(t *testing.T) {
+		paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue(strconv.Itoa(singleLimit))
+		wal := mock_streaming.NewMockWALAccesser(t)
+		streaming.SetWALForTest(wal)
+
+		// Wave 0 (3 msgs: v0, v1, v2) succeeds.
+		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(streaming.AppendResponses{
+			Responses: []streaming.AppendResponse{
+				{AppendResult: &types.AppendResult{TimeTick: 100}},
+				{AppendResult: &types.AppendResult{TimeTick: 101}},
+				{AppendResult: &types.AppendResult{TimeTick: 102}},
+			},
+		}).Once()
+		// Wave 1 (2 msgs: v0, v2) fails; Wave 2 (1 msg: v0) is intentionally not mocked and must not be called.
+		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).Return(streaming.AppendResponses{
+			Responses: []streaming.AppendResponse{
+				{Error: status.NewUnrecoverableError("wave 1 failed")},
+				{AppendResult: &types.AppendResult{TimeTick: 200}},
+			},
+		}).Once()
+
+		task := newTestDeleteTaskForWaves(vChannels3, keys3, 1000)
+		err := task.Execute(t.Context())
+		require.Error(t, err)
+		assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
+		assert.ErrorContains(t, err, "wave 1 failed")
+		// On error DeleteRunner does not report DeleteCnt; earlier waves remain persisted
+		// and callers explicitly decide whether to retry.
+		assert.Zero(t, task.count)
+		assert.Zero(t, task.sessionTS)
+	})
+
+	t.Run("wave 0 rate limit preserves ErrServiceRateLimit for SDK retry", func(t *testing.T) {
+		paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue(strconv.Itoa(singleLimit))
+		wal := mock_streaming.NewMockWALAccesser(t)
+		streaming.SetWALForTest(wal)
+
+		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).Return(streaming.AppendResponses{
+			Responses: []streaming.AppendResponse{
+				{Error: merr.WrapErrServiceRateLimit(0, "reach the limit")},
+				{AppendResult: &types.AppendResult{TimeTick: 100}},
+			},
+		}).Once()
+
+		task := newTestDeleteTaskForWaves(vChannels2, keys2, 1000)
+		err := task.Execute(t.Context())
+		require.Error(t, err)
+		assert.ErrorIs(t, err, merr.ErrServiceRateLimit)
+		assert.True(t, merr.IsRetryableErr(err))
+		st := merr.Status(err)
+		assert.Equal(t, int32(8), st.GetCode())
+		assert.True(t, st.GetRetriable())
+		assert.Equal(t, commonpb.ErrorCode_RateLimit, st.GetErrorCode())
+		assert.Zero(t, task.count)
+	})
+
+	t.Run("mid-sequence wave 1 rate limit maps to non-retriable ErrServiceWriteOutcomeUnknown", func(t *testing.T) {
+		paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue(strconv.Itoa(singleLimit))
+		wal := mock_streaming.NewMockWALAccesser(t)
+		streaming.SetWALForTest(wal)
+
+		// Wave 0 (3 msgs: v0, v1, v2) succeeds.
+		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(streaming.AppendResponses{
+			Responses: []streaming.AppendResponse{
+				{AppendResult: &types.AppendResult{TimeTick: 100}},
+				{AppendResult: &types.AppendResult{TimeTick: 101}},
+				{AppendResult: &types.AppendResult{TimeTick: 102}},
+			},
+		}).Once()
+		// Wave 1 (2 msgs: v0, v2) hits rate limit; Wave 2 (1 msg: v0) is intentionally not mocked and must not be called.
+		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).Return(streaming.AppendResponses{
+			Responses: []streaming.AppendResponse{
+				{Error: merr.WrapErrServiceRateLimit(0, "reach the limit")},
+				{AppendResult: &types.AppendResult{TimeTick: 200}},
+			},
+		}).Once()
+
+		task := newTestDeleteTaskForWaves(vChannels3, keys3, 1000)
+		err := task.Execute(t.Context())
+		require.Error(t, err)
+		assert.ErrorIs(t, err, merr.ErrServiceWriteOutcomeUnknown)
+		assert.NotErrorIs(t, err, merr.ErrServiceRateLimit)
+		assert.False(t, merr.IsRetryableErr(err))
+		st := merr.Status(err)
+		assert.Equal(t, int32(13), st.GetCode())
+		assert.False(t, st.GetRetriable())
+		assert.Equal(t, commonpb.ErrorCode_UnexpectedError, st.GetErrorCode())
+		assert.Equal(t, merr.SystemError, merr.GetErrorType(err))
+		assert.Zero(t, task.count)
+		assert.Zero(t, task.sessionTS)
+	})
+
+	t.Run("wave error unwrapping preserves per-wave vchannel index alignment", func(t *testing.T) {
+		// Autocommit Delete does not emit MarkAppendOutcomeUnknown on its own (only local
+		// CAS Upsert does). We inject it here strictly to verify DeleteTask.Execute passes
+		// the current wave slice ([vchan-0, vchan-1]) rather than the full msgs slice
+		// ([vchan-0, vchan-0, vchan-1, vchan-1]) into unwrapStreamingMutationError(resp, wave),
+		// so index 1 maps to vchan-1 instead of vchan-0.
+		paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue(strconv.Itoa(singleLimit))
+		wal := mock_streaming.NewMockWALAccesser(t)
+		streaming.SetWALForTest(wal)
+
+		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).Return(streaming.AppendResponses{
+			Responses: []streaming.AppendResponse{
+				{AppendResult: &types.AppendResult{TimeTick: 100}},
+				{Error: status.MarkAppendOutcomeUnknown(errors.New("timeout"))},
+			},
+		}).Once()
+
+		task := newTestDeleteTaskForWaves(vChannels2, keys2, 1000)
+		err := task.Execute(t.Context())
+		require.Error(t, err)
+		assert.ErrorIs(t, err, merr.ErrServiceWriteOutcomeUnknown)
+		assert.Contains(t, err.Error(), "vchannel=vchan-1")
+		assert.Zero(t, task.count)
+	})
+}
