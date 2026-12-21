@@ -11,6 +11,7 @@ use crate::{
 };
 use crate::{
     bitset_wrapper::BitsetWrapper, direct_bitset_collector::DirectBitsetCollector, error::Result,
+    text_match_cursor::TextMatchCursor,
 };
 
 impl IndexReaderWrapper {
@@ -47,6 +48,26 @@ impl IndexReaderWrapper {
         searcher
             .search(&query, &collector)
             .map_err(TantivyBindingError::TantivyError)
+    }
+
+    // Opens a cursor that answers match_query / match_query_with_minimum for
+    // chosen documents only. Returns None when document ids are not row
+    // offsets (an index keyed by a doc_id fast field, or a legacy index with
+    // several segments); callers then use the segment-wide query.
+    pub(crate) fn text_match_cursor(
+        &self,
+        q: &str,
+        min_should_match: usize,
+    ) -> Result<Option<TextMatchCursor>> {
+        let searcher = self.reader.searcher();
+        if self.id_field.is_some()
+            || (!self.user_specified_doc_id && searcher.segment_readers().len() > 1)
+        {
+            return Ok(None);
+        }
+        let terms = self.tokenize_terms(q).into_iter().map(|(_, t)| t).collect();
+        let min_should_match = u32::try_from(min_should_match).unwrap_or(u32::MAX);
+        TextMatchCursor::new(searcher, terms, min_should_match).map(Some)
     }
 
     pub(crate) fn match_query_with_minimum(
@@ -447,5 +468,150 @@ mod tests {
         assert!(reader
             .fuzzy_match_query("alergy", 256, &mut res as *mut _ as *mut c_void)
             .is_err());
+    }
+    // The cursor must agree with the segment-wide queries for every candidate
+    // subset, across several index segments, repeated tokens, and lookups
+    // that move backward.
+    #[test]
+    fn test_text_match_cursor_agrees_with_match_query() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut writer = IndexWriterWrapper::create_text_writer(
+            "text",
+            dir.path().to_str().unwrap(),
+            "default",
+            "",
+            "",
+            1,
+            50_000_000,
+            false,
+            false,
+            TantivyIndexVersion::default_version(),
+        )
+        .unwrap();
+
+        let vocab = [
+            "senior", "staff", "software", "engineer", "manager", "sales", "data", "lead",
+        ];
+        let mut seed: u64 = 42;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        let num_docs: u32 = 3000;
+        for doc in 0..num_docs {
+            let words = 1 + next() % 4;
+            let text: Vec<&str> = (0..words).map(|_| vocab[next() % vocab.len()]).collect();
+            writer
+                .add(text.join(" ").as_str(), Some(doc as i64))
+                .unwrap();
+            if doc % 1000 == 999 {
+                writer.commit().unwrap();
+            }
+        }
+        writer.commit().unwrap();
+        let reader = writer.create_reader(set_bitset).unwrap();
+
+        let queries = [
+            "engineer",
+            "senior engineer",
+            "staff staff lead",
+            "data sales lead manager",
+            "absent",
+            "",
+        ];
+        for query in queries {
+            for min_should_match in [0usize, 1, 2, 3] {
+                let mut expected: HashSet<u32> = HashSet::new();
+                let bitset = &mut expected as *mut _ as *mut c_void;
+                if min_should_match > 1 {
+                    reader
+                        .match_query_with_minimum(query, min_should_match, bitset)
+                        .unwrap();
+                } else {
+                    reader.match_query(query, bitset).unwrap();
+                }
+
+                let mut cursor = reader
+                    .text_match_cursor(query, min_should_match)
+                    .unwrap()
+                    .unwrap();
+                // Forward batches, then a batch that starts over from zero.
+                let mut starts: Vec<u32> = (0..num_docs).step_by(512).collect();
+                starts.push(0);
+                for start in starts {
+                    let end = (start + 512).min(num_docs);
+                    let docs: Vec<u32> = (start..end).filter(|_| next() % 7 == 0).collect();
+                    let mut hits = vec![0u8; docs.len()];
+                    cursor.match_docs(&docs, &mut hits).unwrap();
+                    for (doc, hit) in docs.iter().zip(hits) {
+                        assert_eq!(
+                            hit == 1,
+                            expected.contains(doc),
+                            "query {:?} min {} doc {}",
+                            query,
+                            min_should_match,
+                            doc
+                        );
+                    }
+                }
+            }
+        }
+
+        // The same candidate twice in one call, as offsets can carry.
+        let mut cursor = reader.text_match_cursor("engineer", 1).unwrap().unwrap();
+        let mut expected: HashSet<u32> = HashSet::new();
+        reader
+            .match_query("engineer", &mut expected as *mut _ as *mut c_void)
+            .unwrap();
+        let repeated: Vec<u32> = (0..64).flat_map(|doc| [doc, doc]).collect();
+        let mut hits = vec![0u8; repeated.len()];
+        cursor.match_docs(&repeated, &mut hits).unwrap();
+        for (doc, hit) in repeated.iter().zip(hits) {
+            assert_eq!(hit == 1, expected.contains(doc), "doc {}", doc);
+        }
+
+        let mut hits = vec![0u8; 2];
+        assert!(cursor.match_docs(&[5, 3], &mut hits).is_err());
+        assert!(cursor.match_docs(&[3], &mut hits).is_err());
+    }
+
+    // A V5 text index keeps row offsets in a doc_id fast field, not in the
+    // document ids its posting lists hold, so it has no cursor and callers
+    // use the segment-wide query.
+    #[test]
+    fn test_text_match_cursor_declines_v5_index() {
+        use crate::index_reader::IndexReaderWrapper;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut writer = IndexWriterWrapper::create_text_writer(
+            "text",
+            path,
+            "default",
+            "",
+            "",
+            1,
+            50_000_000,
+            false,
+            false,
+            TantivyIndexVersion::V5,
+        )
+        .unwrap();
+        for (row, text) in ["senior engineer", "sales lead", "staff engineer"]
+            .into_iter()
+            .enumerate()
+        {
+            writer.add(text, Some(row as i64)).unwrap();
+        }
+        writer.finish().unwrap();
+        let reader = IndexReaderWrapper::load(path, false, set_bitset).unwrap();
+
+        assert!(reader.text_match_cursor("engineer", 1).unwrap().is_none());
+        let mut hits: HashSet<u32> = HashSet::new();
+        reader
+            .match_query("engineer", &mut hits as *mut _ as *mut c_void)
+            .unwrap();
+        assert_eq!(hits, HashSet::from([0, 2]));
     }
 }

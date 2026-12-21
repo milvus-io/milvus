@@ -18,6 +18,8 @@
 
 #include <string.h>
 
+#include <algorithm>
+
 #include "common/Consts.h"
 #include "gflags/gflags.h"
 #include "glog/logging.h"
@@ -34,6 +36,8 @@ std::atomic<int64_t> DELETE_DUMP_BATCH_SIZE(DEFAULT_DELETE_DUMP_BATCH_SIZE);
 std::atomic<bool> ENABLE_LATEST_DELETE_SNAPSHOT_OPTIMIZATION(
     DEFAULT_ENABLE_LATEST_DELETE_SNAPSHOT_OPTIMIZATION);
 std::atomic<bool> OPTIMIZE_EXPR_ENABLED(DEFAULT_OPTIMIZE_EXPR_ENABLED);
+std::atomic<double> TEXT_MATCH_CANDIDATE_RATIO(
+    DEFAULT_TEXT_MATCH_CANDIDATE_RATIO);
 std::atomic<bool> ENABLE_DRIVER_PREFETCH(DEFAULT_ENABLE_DRIVER_PREFETCH);
 
 std::atomic<bool> JSON_KEY_STATS_ENABLED(DEFAULT_JSON_KEY_STATS_ENABLED);
@@ -92,6 +96,14 @@ SetDefaultOptimizeExprEnable(bool val) {
     OPTIMIZE_EXPR_ENABLED.store(val);
     LOG_INFO("set default optimize expr enabled: {}",
              OPTIMIZE_EXPR_ENABLED.load());
+}
+
+void
+SetTextMatchCandidateRatio(double val) {
+    // A share of rows: NaN and negative values turn the candidate path off.
+    TEXT_MATCH_CANDIDATE_RATIO.store(val > 0 ? std::min(val, 1.0) : 0.0);
+    LOG_INFO("set text match candidate ratio: {}",
+             TEXT_MATCH_CANDIDATE_RATIO.load());
 }
 
 void

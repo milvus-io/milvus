@@ -71,6 +71,18 @@ class SharedValidityBitmap {
             return words_ ? words_->capacity() * sizeof(uint64_t) : 0;
         }
 
+        // Whether row `row` (below Count()) holds a value.
+        bool
+        IsValid(size_t row) const noexcept {
+            if (!words_) {
+                return true;
+            }
+            const auto word = row / kWordBits;
+            const auto bits =
+                word < count_ / kWordBits ? (*words_)[word] : tail_;
+            return (bits >> (row % kWordBits)) & 1;
+        }
+
         TargetBitmap
         ToBitmap() const {
             // The constructor sets padding bits to 1 as well. Copy complete

@@ -155,6 +155,9 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	cOptimizeExprEnabled := C.bool(paramtable.Get().CommonCfg.EnabledOptimizeExpr.GetAsBool())
 	C.SetDefaultOptimizeExprEnable(cOptimizeExprEnabled)
 
+	cTextMatchCandidateRatio := C.double(paramtable.Get().QueryNodeCfg.TextMatchCandidateRatio.GetAsFloat())
+	C.SetTextMatchCandidateRatio(cTextMatchCandidateRatio)
+
 	cDriverPrefetchEnabled := C.bool(paramtable.Get().CommonCfg.EnableDriverPrefetch.GetAsBool())
 	C.SetDefaultDriverPrefetchEnable(cDriverPrefetchEnabled)
 

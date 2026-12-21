@@ -342,6 +342,56 @@ TextIndexReader::FuzzyMatchQuery(std::string_view query,
     return bitset;
 }
 
+namespace {
+
+// Keeps the storage that owns the tantivy reader alive with the cursor.
+class TantivyMatchCursor final : public ITextMatchCursor {
+ public:
+    TantivyMatchCursor(std::shared_ptr<const TextIndexStorage> storage,
+                       std::unique_ptr<milvus::tantivy::TextMatchCursor> cursor)
+        : storage_(std::move(storage)), cursor_(std::move(cursor)) {
+    }
+
+    void
+    Match(std::span<const uint32_t> docs,
+          std::span<uint8_t> hits,
+          std::span<uint8_t> valid) override {
+        AssertInfo(docs.size() == hits.size() && docs.size() == valid.size(),
+                   "text match cursor got {} documents, {} hit slots and {} "
+                   "valid slots",
+                   docs.size(),
+                   hits.size(),
+                   valid.size());
+        const auto& validity = storage_->validity_;
+        for (size_t i = 0; i < docs.size(); ++i) {
+            AssertInfo(docs[i] < validity.Count(),
+                       "text match cursor document {} is outside {} rows",
+                       docs[i],
+                       validity.Count());
+            valid[i] = validity.IsValid(docs[i]);
+        }
+        cursor_->match(docs.data(), docs.size(), hits.data());
+    }
+
+ private:
+    std::shared_ptr<const TextIndexStorage> storage_;
+    std::unique_ptr<milvus::tantivy::TextMatchCursor> cursor_;
+};
+
+}  // namespace
+
+std::unique_ptr<ITextMatchCursor>
+TextIndexReader::OpenMatchCursor(std::string_view query,
+                                 uint32_t min_should_match) const {
+    const auto& storage = GetStorage();
+    auto cursor =
+        storage->engine_->create_text_match_cursor(query, min_should_match);
+    if (cursor == nullptr) {
+        return nullptr;
+    }
+    return std::make_unique<TantivyMatchCursor>(storage, std::move(cursor));
+}
+
 std::shared_ptr<const SharedValidityBitmap::Snapshot>
 TextIndexReader::Validity() const {
     const auto& storage = GetStorage();

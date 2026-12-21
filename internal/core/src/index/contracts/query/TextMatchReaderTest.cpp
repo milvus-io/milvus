@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "index/Meta.h"
+#include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/ITextMatchReader.h"
 #include "index/test_utils/AssertHelpers.h"
 #include "index/test_utils/CaseTestDriver.h"
@@ -58,6 +59,59 @@ RunTextQuery(const ITextMatchReader& reader, const TextQueryArgs& args) {
             return reader.FuzzyMatchQuery(args.query, args.parameter);
     }
     throw std::logic_error("unknown text query kind");
+}
+
+// A Tantivy V5 text index, which scalar index engine version 1 builds, keeps
+// row offsets in a fast field: its document ids are not row offsets.
+bool
+KeepsDocumentsAtRowOffsets(const ReaderBackend& backend) {
+    const auto& params = backend.BuildParams();
+    return !params.contains(SCALAR_INDEX_ENGINE_VERSION) ||
+           params.at(SCALAR_INDEX_ENGINE_VERSION).get<int>() > 1;
+}
+
+// A reader whose documents are not at row offsets declines a cursor, and
+// callers then use MatchQuery. Any other reader provides one that agrees with
+// MatchQuery and IsNotNull on every document, whether asked for all of them,
+// for some, for none, or again from the start.
+void
+ExpectMatchCursor(const ReaderBackend& backend,
+                  const ITextMatchReader& text_reader,
+                  const IIndexReaderBase& reader,
+                  const TextQueryArgs& args) {
+    auto cursor = text_reader.OpenMatchCursor(args.query, args.parameter);
+    if (!KeepsDocumentsAtRowOffsets(backend)) {
+        EXPECT_EQ(cursor, nullptr);
+        return;
+    }
+    ASSERT_NE(cursor, nullptr);
+    const auto* null_reader = dynamic_cast<const INullReader*>(&reader);
+    ASSERT_NE(null_reader, nullptr);
+    const auto match = text_reader.MatchQuery(args.query, args.parameter);
+    const auto not_null = null_reader->IsNotNull();
+    ASSERT_EQ(match.size(), not_null.size());
+
+    const auto check = [&](const std::vector<uint32_t>& docs) {
+        std::vector<uint8_t> hits(docs.size(), 2);
+        std::vector<uint8_t> valid(docs.size(), 2);
+        cursor->Match(docs, hits, valid);
+        for (size_t i = 0; i < docs.size(); ++i) {
+            EXPECT_EQ(hits[i], match[docs[i]] ? 1 : 0) << "doc " << docs[i];
+            EXPECT_EQ(valid[i], not_null[docs[i]] ? 1 : 0) << "doc " << docs[i];
+        }
+    };
+    std::vector<uint32_t> all(match.size());
+    std::vector<uint32_t> odd;
+    for (size_t doc = 0; doc < match.size(); ++doc) {
+        all[doc] = static_cast<uint32_t>(doc);
+        if (doc % 2 == 1) {
+            odd.push_back(static_cast<uint32_t>(doc));
+        }
+    }
+    check(all);
+    check({});
+    check(odd);
+    check(all);
 }
 
 bool
@@ -97,7 +151,7 @@ AddTextCase(IndexTestCases& cases,
                 .run =
                     [args = std::move(args),
                      expected_offsets = std::move(expected_offsets)](
-                        const ReaderBackend&,
+                        const ReaderBackend& backend,
                         const ScalarTestData<std::string_view>& data,
                         IIndexReaderBasePtr& reader) {
                         ASSERT_TRUE(reader->Caps().text_match);
@@ -111,6 +165,10 @@ AddTextCase(IndexTestCases& cases,
                         auto actual = RunTextQuery(*text_reader, args);
                         ExpectBitmap(actual, expected);
                         ExpectNullState(data, *reader);
+                        if (args.kind == TextQueryKind::Match) {
+                            ExpectMatchCursor(
+                                backend, *text_reader, *reader, args);
+                        }
                     },
             },
     });

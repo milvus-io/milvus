@@ -201,6 +201,10 @@ class TextIndexReader final : public IIndexReaderBase,
     FuzzyMatchQuery(std::string_view query,
                     uint32_t max_edit_distance) const override;
 
+    std::unique_ptr<ITextMatchCursor>
+    OpenMatchCursor(std::string_view query,
+                    uint32_t min_should_match) const override;
+
     // ---- INullReader ---------------------------------------------
 
     TargetBitmap

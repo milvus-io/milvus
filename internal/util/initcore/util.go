@@ -98,6 +98,10 @@ func UpdateDefaultOptimizeExprEnable(enable bool) {
 	C.SetDefaultOptimizeExprEnable(C.bool(enable))
 }
 
+func UpdateTextMatchCandidateRatio(ratio float64) {
+	C.SetTextMatchCandidateRatio(C.double(ratio))
+}
+
 func UpdateDefaultDriverPrefetchEnable(enable bool) {
 	C.SetDefaultDriverPrefetchEnable(C.bool(enable))
 }

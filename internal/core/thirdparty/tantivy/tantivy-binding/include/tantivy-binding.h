@@ -332,6 +332,18 @@ RustResult tantivy_match_query(void *ptr,
                                uintptr_t min_should_match,
                                void *bitset);
 
+RustResult tantivy_create_text_match_cursor(void *ptr,
+                                            const char *query,
+                                            uintptr_t query_len,
+                                            uintptr_t min_should_match);
+
+RustResult tantivy_text_match_cursor_match(void *cursor,
+                                           const uint32_t *docs,
+                                           uintptr_t len,
+                                           uint8_t *hits);
+
+void tantivy_free_text_match_cursor(void *cursor);
+
 RustResult tantivy_phrase_match_query(void *ptr,
                                       const char *query,
                                       uintptr_t query_len,

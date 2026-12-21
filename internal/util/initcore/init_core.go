@@ -683,6 +683,25 @@ func watchKnowhereFetchThreadPoolSize(pt *paramtable.ComponentParam, apply func(
 	pt.Watch(cfg.KnowhereFetchThreadPoolMaxSize.Key, handler)
 }
 
+// watchTextMatchCandidateRatio sends the effective ratio to segcore whenever it
+// changes. The ratio is the switch that turns the text match candidate path
+// off, so it must follow every way the value can change. A ParamItem callback
+// does not: it misses a value written through /management/config/alter, the
+// first time an override is set, and its removal.
+func watchTextMatchCandidateRatio(pt *paramtable.ComponentParam, apply func(float64)) {
+	item := &pt.QueryNodeCfg.TextMatchCandidateRatio
+	var mu sync.Mutex
+	handler := config.NewHandler("querynode.segcore.textMatchCandidateRatio", func(event *config.Event) {
+		if !event.HasUpdated {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		apply(item.GetAsFloat())
+	})
+	pt.Watch(item.Key, handler)
+}
+
 var coreParamCallbackInitOnce sync.Once
 
 func SetupCoreConfigChangelCallback() {
@@ -819,6 +838,8 @@ func SetupCoreConfigChangelCallback() {
 			UpdateDefaultExprEvalBatchSize(size)
 			return nil
 		})
+
+		watchTextMatchCandidateRatio(paramtable.Get(), UpdateTextMatchCandidateRatio)
 
 		paramtable.Get().QueryNodeCfg.DeleteDumpBatchSize.RegisterCallback(func(ctx context.Context, key, oldValue, newValue string) error {
 			size, err := strconv.Atoi(newValue)

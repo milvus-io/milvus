@@ -17,6 +17,8 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <span>
 #include <string_view>
 
 #include "common/Types.h"
@@ -27,6 +29,22 @@
 // IAppendable<TextBatch> and IGrowingIndex separately.
 
 namespace milvus::index {
+
+// Answers MatchQuery for chosen documents without decoding whole posting
+// lists. Use it from one thread at a time.
+class ITextMatchCursor {
+ public:
+    virtual ~ITextMatchCursor() = default;
+
+    // hits[i] = 1 when docs[i] matches, else 0; valid[i] = 1 when docs[i]
+    // holds a value, else 0 (what IsNotNull reports for it). docs ascend and
+    // each is below the reader's Count(). A call that starts below the
+    // previous call's last document costs a reopen of the postings.
+    virtual void
+    Match(std::span<const uint32_t> docs,
+          std::span<uint8_t> hits,
+          std::span<uint8_t> valid) = 0;
+};
 
 class ITextMatchReader {
  public:
@@ -42,6 +60,14 @@ class ITextMatchReader {
     virtual TargetBitmap
     FuzzyMatchQuery(std::string_view query,
                     uint32_t max_edit_distance) const = 0;
+
+    // Cursor over the same query as MatchQuery(query, min_should_match), for
+    // evaluating it on a few candidates. nullptr when the reader cannot do
+    // that; callers then use MatchQuery.
+    virtual std::unique_ptr<ITextMatchCursor>
+    OpenMatchCursor(std::string_view query, uint32_t min_should_match) const {
+        return nullptr;
+    }
 };
 
 }  // namespace milvus::index
