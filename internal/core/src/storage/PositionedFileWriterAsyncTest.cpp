@@ -60,6 +60,11 @@ class PositionedFileWriterTestAccessor {
         return writer.async_backend_;
     }
 
+    static int&
+    Descriptor(PositionedFileWriter& writer) {
+        return writer.fd_;
+    }
+
     static void
     SetWriteHook(PositionedFileWriter& writer,
                  decltype(PositionedFileWriter::write_hook_for_test_) hook) {
@@ -606,14 +611,35 @@ HoldNativeSubmit(io_uring* ring) {
 }
 }  // namespace
 
-TEST_F(PositionedFileWriterAsyncTest, NativeFileLifecycleDrainsClose) {
+TEST_F(PositionedFileWriterAsyncTest, FailedSyncClosesFileBeforeMapping) {
+    for (const auto backend :
+         {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
+        AsyncFileIO::SetBackend(backend);
+        PositionedFileWriter writer(
+            Path(), 4096, io::Priority::LOW, Mode::BUFFERED);
+        writer.SetFdatasyncOnFinish();
+        // An eventfd is valid but cannot be synced or mapped.
+        auto& fd = PositionedFileWriterTestAccessor::Descriptor(writer);
+        ASSERT_EQ(close(fd), 0);
+        fd = eventfd(0, EFD_CLOEXEC);
+        ASSERT_GE(fd, 0);
+        ExpectCode([&] { blockingWait(writer.FinishAndMapAsync(false)); },
+                   ErrorCode::FileWriteFailed);
+        EXPECT_EQ(fd, -1);
+    }
+}
+
+TEST_F(PositionedFileWriterAsyncTest, NativeFileLifecycleDrainsSyncAndClose) {
     native_submit_calls = 0;
     auto backend = AsyncFileIOTestAccessor::NativeBackend([](io_uring* ring) {
-        constexpr int ops[] = {IORING_OP_OPENAT, IORING_OP_CLOSE};
+        constexpr int ops[] = {
+            IORING_OP_OPENAT, IORING_OP_FSYNC, IORING_OP_CLOSE};
         const auto& sqe = ring->sq.sqes[ring->sq.sqe_head & ring->sq.ring_mask];
         const int index = native_submit_calls++;
-        if (index < 2)
+        if (index < 3)
             EXPECT_EQ(sqe.opcode, ops[index]);
+        if (index == 1)
+            EXPECT_EQ(sqe.fsync_flags, IORING_FSYNC_DATASYNC);
         EXPECT_EQ(sqe.ioprio, 0);
         return io_uring_submit(ring);
     });
@@ -624,10 +650,13 @@ TEST_F(PositionedFileWriterAsyncTest, NativeFileLifecycleDrainsClose) {
     folly::CancellationSource cancel;
     cancel.requestCancellation();
     EXPECT_EQ(blockingWait(folly::coro::co_withCancellation(
+                  cancel.getToken(), backend->SyncData(fd, {}))),
+              0);
+    EXPECT_EQ(blockingWait(folly::coro::co_withCancellation(
                   cancel.getToken(), backend->Close(fd, {}))),
               0);
     EXPECT_EQ(fd, -1);
-    EXPECT_EQ(native_submit_calls, 2);
+    EXPECT_EQ(native_submit_calls, 3);
 }
 
 TEST_F(PositionedFileWriterAsyncTest, FailedCloseCompletionConsumesDescriptor) {
@@ -635,6 +664,7 @@ TEST_F(PositionedFileWriterAsyncTest, FailedCloseCompletionConsumesDescriptor) {
     if (!backend->UsingIoUring())
         GTEST_SKIP() << "io_uring unavailable";
     int fd = std::numeric_limits<int>::max();
+    EXPECT_EQ(blockingWait(backend->SyncData(fd, {})), -EBADF);
     EXPECT_EQ(blockingWait(backend->Close(fd, {})), -EBADF);
     EXPECT_EQ(fd, -1);
 }
@@ -707,6 +737,61 @@ TEST_F(PositionedFileWriterAsyncTest, NativeExecutorSupportsReadAndSync) {
     for (int result :
          blockingWait(folly::coro::collectAllRange(std::move(requests))))
         EXPECT_EQ(result, 0);
+}
+
+TEST_F(PositionedFileWriterAsyncTest, SyncLimitLeavesRoomForOtherRequests) {
+    if (!AsyncFileIO::GetInstance(AsyncFileIO::Backend::IoUring).UsingIoUring())
+        GTEST_SKIP() << "io_uring unavailable";
+
+    const int gate = eventfd(0, EFD_CLOEXEC);
+    ASSERT_GE(gate, 0);
+    SCOPE_EXIT {
+        close(gate);
+    };
+    constexpr int depth = 16;
+    std::promise<void> full;
+    auto filled = full.get_future();
+    native_submitted = &full;
+    native_submit_calls = 0;
+    IoUringExecutor ring([](io_uring* r) {
+        // Hold the sync completions until a non-sync operation gets through.
+        for (auto i = r->sq.sqe_head; i != r->sq.sqe_tail; ++i) {
+            auto& sqe = r->sq.sqes[i & r->sq.ring_mask];
+            if (sqe.opcode == IORING_OP_FSYNC) {
+                const auto data = sqe.user_data;
+                io_uring_prep_poll_add(&sqe, sqe.fd, POLLIN);
+                sqe.user_data = data;
+                if (++native_submit_calls == depth)
+                    native_submitted->set_value();
+            }
+        }
+        return io_uring_submit(r);
+    });
+    ASSERT_EQ(ring.Init(), 0);
+    io_uring_sqe sqe{};
+    io_uring_prep_fsync(&sqe, gate, IORING_FSYNC_DATASYNC);
+    std::vector<folly::coro::Task<int>> syncs;
+    syncs.reserve(2 * depth);
+    for (int i = 0; i < 2 * depth; ++i) syncs.push_back(ring.Submit(sqe, {}));
+    folly::ManualExecutor worker;
+    auto blocked = folly::coro::co_withExecutor(
+                       &worker, folly::coro::collectAllRange(std::move(syncs)))
+                       .start();
+    worker.drain();
+    EXPECT_EQ(filled.wait_for(std::chrono::seconds(3)),
+              std::future_status::ready);
+    sqe = {};
+    io_uring_prep_nop(&sqe);
+    auto other = std::async(std::launch::async,
+                            [&] { return blockingWait(ring.Submit(sqe, {})); });
+    EXPECT_EQ(other.wait_for(std::chrono::seconds(3)),
+              std::future_status::ready);
+    EXPECT_EQ(native_submit_calls.load(), depth);
+    EXPECT_EQ(eventfd_write(gate, 1), 0);
+    while (!blocked.isReady()) worker.drive();
+    EXPECT_EQ(other.get(), 0);
+    for (auto result : std::move(blocked).get()) EXPECT_GT(result, 0);
+    EXPECT_EQ(native_submit_calls.load(), 2 * depth);
 }
 
 TEST_F(PositionedFileWriterAsyncTest,
@@ -924,9 +1009,11 @@ TEST_F(PositionedFileWriterAsyncTest, NativeSubmissionFailureDoesNotReplay) {
     };
     const char byte = 'x';
     std::vector<folly::coro::Task<int>> writes;
+    writes.reserve(160);
     for (size_t i = 0; i < 160; ++i) {
         writes.push_back(
-            backend->Write(fd, &byte, 1, i, io::Priority::LOW, {}));
+            i % 2 == 0 ? backend->Write(fd, &byte, 1, i, io::Priority::LOW, {})
+                       : backend->SyncData(fd, {}));
     }
     for (int result :
          blockingWait(folly::coro::collectAllRange(std::move(writes)))) {

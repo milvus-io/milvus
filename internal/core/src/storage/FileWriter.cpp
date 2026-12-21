@@ -842,7 +842,7 @@ PositionedFileWriter::SetFdatasyncOnFinish() {
     fdatasync_on_finish_ = true;
 }
 
-void
+folly::coro::Task<void>
 PositionedFileWriter::BeginFinish(bool fully_written) {
     AssertInfo(!finished_, "Finish() has already been called");
     finished_ = true;
@@ -859,14 +859,21 @@ PositionedFileWriter::BeginFinish(bool fully_written) {
                   filename_,
                   strerror(error));
     }
-    // Keep optional writeback on the current worker, including LOW's
-    // thread-scoped IDLE priority. Never suspend inside the guard.
     if (!fdatasync_on_finish_ || use_direct_io_) {
-        return;
+        co_return;
     }
-    const ScopedWritebackPriority writeback_priority(priority_, true);
-    if (SyncData(fd_) != 0) {
-        const auto error = errno;
+    auto& io = AsyncFileIO::GetInstance(async_backend_);
+    int error = 0;
+    if (io.UsingIoUring()) {
+        error = -(co_await io.SyncData(
+            fd_, ResolveOrder(co_await folly::coro::co_current_executor)));
+    } else {
+        // The priority guard is thread-local. Never suspend inside it.
+        const ScopedWritebackPriority writeback_priority(priority_, true);
+        if (SyncData(fd_) != 0)
+            error = errno;
+    }
+    if (error != 0) {
         Cleanup();
         ThrowInfo(ErrorCode::FileWriteFailed,
                   "Failed to sync file data: {}, error: {}",
@@ -897,13 +904,13 @@ PositionedFileWriter::CloseAsync() {
 
 folly::coro::Task<void>
 PositionedFileWriter::FinishAsync() {
-    BeginFinish(false);
+    co_await BeginFinish(false);
     co_await CloseAsync();
 }
 
 folly::coro::Task<char*>
 PositionedFileWriter::FinishAndMapAsync(bool populate) {
-    BeginFinish(true);
+    co_await BeginFinish(true);
     int flags = MAP_SHARED;
 #ifdef MAP_POPULATE
     if (populate)

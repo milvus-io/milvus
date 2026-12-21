@@ -55,6 +55,11 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         LoadOrder order;
         boost::intrusive::set_member_hook<> hook{};
         bool
+        IsSync() const noexcept {
+            return sqe.opcode == IORING_OP_FSYNC;
+        }
+
+        bool
         operator<(const Request& other) const noexcept {
             // Sequence zero follows numbered loads.
             return order.sequence - 1 < other.order.sequence - 1;
@@ -72,7 +77,12 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         Request,
         boost::intrusive::
             member_hook<Request, decltype(Request::hook), &Request::hook>>;
+    // Keep sync waiters separate so a full writeback window cannot block
+    // writes or closes. Both queues share the 64-request ring and weights.
+    static constexpr size_t kMaxSyncs = 16;
+    size_t syncing{0};
     std::array<Queue, 3> pending;
+    std::array<Queue, 3> sync_pending;
     size_t waiting{0};
     std::array<size_t, 3> weights{};
     size_t next_class{2};
@@ -125,6 +135,7 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         if (rc < 0)
             return rc == -EINVAL ? -EOPNOTSUPP : rc;
         if (!io_uring_opcode_supported(probe, IORING_OP_WRITE) ||
+            !io_uring_opcode_supported(probe, IORING_OP_FSYNC) ||
             !io_uring_opcode_supported(probe, IORING_OP_OPENAT) ||
             !io_uring_opcode_supported(probe, IORING_OP_CLOSE))
             return -EOPNOTSUPP;
@@ -179,7 +190,8 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
             return;
         }
         // Boost inserts before upper_bound, preserving FIFO for equal sequences.
-        pending[PriorityIndex(request->order.priority)].insert(*request);
+        auto& queues = request->IsSync() ? sync_pending : pending;
+        queues[PriorityIndex(request->order.priority)].insert(*request);
         ++waiting;
         if (inflight < kMaxRequests && !isLoopCallbackScheduled())
             worker->getEventBase()->runInLoop(this);
@@ -193,13 +205,15 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
             return;
         worker->getEventBase()->runInEventBaseThreadAlwaysEnqueue([this] {
             cancellation_pending.store(false);
-            for (auto& queue : pending) {
-                for (auto it = queue.begin(); it != queue.end();) {
-                    auto* request = &*it++;
-                    if (request->token.isCancellationRequested()) {
-                        queue.erase(queue.iterator_to(*request));
-                        --waiting;
-                        Complete(request, -ECANCELED);
+            for (auto* queues : {&pending, &sync_pending}) {
+                for (auto& queue : *queues) {
+                    for (auto it = queue.begin(); it != queue.end();) {
+                        auto* request = &*it++;
+                        if (request->token.isCancellationRequested()) {
+                            queue.erase(queue.iterator_to(*request));
+                            --waiting;
+                            Complete(request, -ECANCELED);
+                        }
                     }
                 }
             }
@@ -208,17 +222,30 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
 
     Request*
     Pop() noexcept {
-        // Empty classes forfeit unused quota. Ties in each class are FIFO.
-        while (remaining == 0 || pending[next_class].empty()) {
-            next_class = (next_class + 1) % pending.size();
-            remaining = weights[next_class];
+        // Empty or throttled classes forfeit unused quota. Prefer a ready
+        // sync on equal sequence so completed files can release their leases.
+        for (size_t i = 0; i < pending.size(); ++i) {
+            if (!remaining) {
+                next_class = (next_class + 1) % pending.size();
+                remaining = weights[next_class];
+            }
+            auto& io = pending[next_class];
+            auto& sync = sync_pending[next_class];
+            const bool can_sync = syncing < kMaxSyncs && !sync.empty();
+            if (io.empty() && !can_sync) {
+                remaining = 0;
+                continue;
+            }
+            const bool use_io =
+                !io.empty() && (!can_sync || *io.begin() < *sync.begin());
+            auto& queue = use_io ? io : sync;
+            auto* request = &*queue.begin();
+            queue.erase(queue.begin());
+            --waiting;
+            --remaining;
+            return request;
         }
-        auto& queue = pending[next_class];
-        auto* request = &*queue.begin();
-        queue.erase(queue.begin());
-        --waiting;
-        --remaining;
-        return request;
+        return nullptr;
     }
 
     // Stop the ring only after accepted operations have produced their CQEs.
@@ -245,9 +272,13 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         size_t prepared = 0;
         while (waiting && inflight + prepared < kMaxRequests) {
             auto* request = Pop();
+            if (!request)
+                break;
             if (request->token.isCancellationRequested()) {
                 Complete(request, -ECANCELED);
             } else {
+                if (request->IsSync())
+                    ++syncing;
                 auto* sqe = io_uring_get_sqe(&ring);
                 *sqe = request->sqe;
                 io_uring_sqe_set_data(sqe, request);
@@ -266,9 +297,10 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
                     rejected[rejected_count++] = batch[i];
                 }
                 waiting = 0;
-                for (auto& queue : pending)
-                    queue.clear_and_dispose(
-                        [this](Request* r) { Complete(r, failure); });
+                for (auto* queues : {&pending, &sync_pending})
+                    for (auto& queue : *queues)
+                        queue.clear_and_dispose(
+                            [this](Request* r) { Complete(r, failure); });
                 FinishFailure();
                 return;
             }
@@ -296,6 +328,8 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         if (waiting && !isLoopCallbackScheduled())
             worker->getEventBase()->runInLoop(this);
         for (size_t i = 0; i < count; ++i) {
+            if (completed[i].first->IsSync())
+                --syncing;
             completed[i].first->received_cqe = true;
             Complete(completed[i].first, completed[i].second);
         }
