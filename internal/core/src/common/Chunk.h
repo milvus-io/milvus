@@ -550,6 +550,16 @@ class ArrayChunk : public Chunk {
         return offsets_lens_[2 * idx + 1];
     }
 
+    // Element counts of rows [start, start + count), as LengthAt.
+    template <typename T>
+    void
+    CopyLengths(int64_t start, int64_t count, T* __restrict out) const {
+        const uint32_t* __restrict lens = offsets_lens_ + 2 * start + 1;
+        for (int64_t i = 0; i < count; ++i) {
+            out[i] = static_cast<T>(lens[2 * i]);
+        }
+    }
+
  private:
     milvus::DataType element_type_;
     uint32_t* offsets_lens_;

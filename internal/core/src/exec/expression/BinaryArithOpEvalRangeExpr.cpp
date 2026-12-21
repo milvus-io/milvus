@@ -1320,9 +1320,9 @@ PhyBinaryArithOpEvalRangeExpr::ExecArrayLengthFromChunks(
     const auto value = value_arg_.GetValue<ValueType>();
     const auto& column = *array_length_column_;
 
-    // The operator is fixed per expression: select the comparison once and
-    // run a tight loop over `count` rows of one chunk starting at `first`
-    // (sequential) or at the rows named by `rows` (offset input).
+    // Offset input: the operator is fixed per expression, so select the
+    // comparison once and run a tight loop over the `count` rows of one chunk
+    // named by `row_in_chunk`.
     auto fill = [&](const ArrayChunk& chunk,
                     auto&& row_in_chunk,
                     int64_t out_start,
@@ -1392,6 +1392,39 @@ PhyBinaryArithOpEvalRangeExpr::ExecArrayLengthFromChunks(
     }
 
     // Sequential batch starting at the data cursor; one chunk at a time.
+    // The lengths of up to kLengthRun rows are copied into `lengths` and
+    // compared at once with the vectorized kernel; then the NULL rows of the
+    // chunk range are cleared in the result and the validity. A length is a
+    // uint32, which converts exactly to int64 and to double, so the kernel
+    // compares the same values with the same operator as the row loop above.
+    bitset::CompareOpType cmp_op;
+    switch (expr_->op_type_) {
+        case proto::plan::OpType::Equal:
+            cmp_op = bitset::CompareOpType::EQ;
+            break;
+        case proto::plan::OpType::NotEqual:
+            cmp_op = bitset::CompareOpType::NE;
+            break;
+        case proto::plan::OpType::GreaterThan:
+            cmp_op = bitset::CompareOpType::GT;
+            break;
+        case proto::plan::OpType::GreaterEqual:
+            cmp_op = bitset::CompareOpType::GE;
+            break;
+        case proto::plan::OpType::LessThan:
+            cmp_op = bitset::CompareOpType::LT;
+            break;
+        case proto::plan::OpType::LessEqual:
+            cmp_op = bitset::CompareOpType::LE;
+            break;
+        default:
+            ThrowInfo(UnexpectedError,
+                      "unsupported operator type for ARRAY length "
+                      "expression: {}",
+                      expr_->op_type_);
+    }
+    constexpr int64_t kLengthRun = 1024;
+    std::vector<ValueType> lengths(std::min(real_batch_size, kLengthRun));
     int64_t done = 0;
     while (done < real_batch_size) {
         auto [cid, first] =
@@ -1403,13 +1436,14 @@ PhyBinaryArithOpEvalRangeExpr::ExecArrayLengthFromChunks(
         AssertInfo(count > 0,
                    "empty chunk range at row {}",
                    current_data_global_pos_ + done);
-        fill(
-            chunk,
-            [first = static_cast<int64_t>(first)](int64_t k) {
-                return first + k;
-            },
-            done,
-            count);
+        for (int64_t k = 0; k < count; k += kLengthRun) {
+            const auto n = std::min(count - k, kLengthRun);
+            chunk.CopyLengths(first + k, n, lengths.data());
+            res.view(done + k, n)
+                .inplace_compare_val(lengths.data(), n, value, cmp_op);
+        }
+        chunk.ApplyValidityMask(first, count, res.view(done, count));
+        chunk.ApplyValidityMask(first, count, valid_res.view(done, count));
         done += count;
     }
     MoveCursorForData();
