@@ -356,25 +356,26 @@ func registerQueryNodeAsyncLoadThreadPoolConfig(ctx context.Context, pt *paramta
 	if ctx == nil {
 		ctx = context.TODO()
 	}
-	item := &pt.QueryNodeCfg.LoadExecutorThreads
+	cfg := &pt.QueryNodeCfg
 	var mu sync.Mutex
 	syncConfig := func() error {
 		mu.Lock()
 		defer mu.Unlock()
-		threads := item.GetAsInt()
+		threads := cfg.AsyncLoadExecutorSize()
 		if err := apply(threads); err != nil {
 			return err
 		}
 		mlog.Info(ctx, "Async load executor configuration updated", mlog.Int("threads", threads))
 		return nil
 	}
-	pt.Watch(item.Key, config.NewHandler(item.Key+".querynode", func(evt *config.Event) {
+	handler := config.NewHandler("querynode.asyncLoadExecutor", func(evt *config.Event) {
 		if evt.HasUpdated {
 			if err := syncConfig(); err != nil {
 				mlog.Warn(ctx, "Failed to update async load executor configuration", mlog.Err(err))
 			}
 		}
-	}))
+	})
+	pt.Watch(cfg.LoadExecutorThreadsRatio.Key, handler)
 	return syncConfig()
 }
 

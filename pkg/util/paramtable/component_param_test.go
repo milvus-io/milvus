@@ -925,7 +925,7 @@ func TestQueryNodeLoadConfigKeys(t *testing.T) {
 		value      string
 	}{
 		{&cfg.LoadAsyncReadEnabled, "queryNode.segcore.load.asyncReadEnabled", "queryNode.segcore.storageV2.enableAsyncLoad", "false"},
-		{&cfg.LoadExecutorThreads, "queryNode.segcore.load.executorThreads", "queryNode.segcore.storageV2.asyncLoadThreadPoolSize", "3"},
+		{&cfg.LoadExecutorThreadsRatio, "queryNode.segcore.load.executorThreadsRatio", "queryNode.segcore.load.executorThreads", "3"},
 		{&cfg.LoadTransientBudgetBytes, "queryNode.segcore.load.admission.transientBudgetBytes", "common.loadTransientBudgetBytes", "1234"},
 		{&cfg.LoadAdmissionSlots, "queryNode.segcore.load.admission.slots", "common.loadAdmissionSlots", "9"},
 		{&cfg.LoadFieldDataCellTargetSizeBytes, "queryNode.segcore.load.fieldData.cellTargetSizeBytes", "queryNode.segcore.storageV2.cellTargetSizeBytes", "8388608"},
@@ -945,21 +945,27 @@ func TestQueryNodeLoadConfigKeys(t *testing.T) {
 	}
 }
 
-func TestLoadExecutorThreads(t *testing.T) {
+func TestAsyncLoadExecutorSize(t *testing.T) {
+	patch := mockey.Mock(hardware.GetCPUNum).Return(50).Build()
+	defer patch.UnPatch()
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
 	pt := &ComponentParam{}
-	pt.Init(NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil)))
-	item := &pt.QueryNodeCfg.LoadExecutorThreads
-	wantDefault := max(1, min(hardware.GetCPUNum(), 16))
-	assert.False(t, item.Export)
-	assert.Equal(t, wantDefault, item.GetAsInt())
-	for _, invalid := range []string{"0", "-1", "typo", "", "1.5", "2147483648"} {
-		require.NoError(t, pt.Save(item.Key, invalid))
-		assert.Equal(t, wantDefault, item.GetAsInt(), invalid)
+	pt.Init(base)
+	cfg := &pt.QueryNodeCfg
+	key := cfg.LoadExecutorThreadsRatio.Key
+	require.Equal(t, 100, cfg.AsyncLoadExecutorSize())
+	require.NoError(t, pt.Save("queryNode.segcore.storageV2.asyncLoadThreadPoolSize", "3"))
+	require.NoError(t, pt.Save("queryNode.segcore.load.executorThreads", "3"))
+	require.Equal(t, 100, cfg.AsyncLoadExecutorSize())
+	require.NoError(t, pt.Save(key, "0.51"))
+	require.Equal(t, 26, cfg.AsyncLoadExecutorSize())
+	require.NoError(t, pt.Save(cfg.LoadPoolSizeRatio.Key, "1"))
+	require.Equal(t, 26, cfg.AsyncLoadExecutorSize())
+	for _, value := range []string{"0", "-1", "bad", "NaN", "+Inf", "50000000"} {
+		require.NoError(t, pt.Save(key, value))
+		require.Equal(t, 100, cfg.AsyncLoadExecutorSize(), value)
 	}
-	require.NoError(t, pt.Save(item.Key, "3"))
-	assert.Equal(t, 3, item.GetAsInt())
-	require.NoError(t, pt.Remove(item.Key))
-	assert.Equal(t, wantDefault, item.GetAsInt())
 }
 
 func TestComponentParam_LazyColumnGroupEnabled(t *testing.T) {
@@ -2919,5 +2925,33 @@ func TestProxyMetaCacheParams(t *testing.T) {
 	for _, bad := range []string{"-1", "-100", "invalid"} {
 		require.NoError(t, base.Save(cfg.MetaCacheMaxCollections.Key, bad))
 		assert.Equal(t, int64(100000), cfg.MetaCacheMaxCollections.GetAsInt64(), "maxCollections=%s", bad)
+	}
+}
+
+func TestQueryNodeLoadPoolSize(t *testing.T) {
+	patch := mockey.Mock(hardware.GetCPUNum).Return(50).Build()
+	defer patch.UnPatch()
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	pt := &ComponentParam{}
+	pt.Init(base)
+	key := pt.QueryNodeCfg.LoadPoolSizeRatio.Key
+	require.Equal(t, "queryNode.load.poolSizeRatio", key)
+	require.Equal(t, 250, pt.LoadPoolSize())
+	legacy := pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key
+	require.NoError(t, pt.Save(legacy, "0.5"))
+	require.Equal(t, 25, pt.LoadPoolSize())
+	for _, value := range []string{"0", "-2", "bad", "NaN", "+Inf", "2147483647", "999999999999999999999"} {
+		require.NoError(t, pt.Save(legacy, value))
+		require.Equal(t, 250, pt.LoadPoolSize(), value)
+	}
+	require.NoError(t, pt.Save(legacy, "7"))
+	for _, value := range []string{"0", "-2", "bad", "NaN", "+Inf", "1e309", "50000000"} {
+		require.NoError(t, pt.Save(key, value))
+		require.Equal(t, 350, pt.LoadPoolSize(), value)
+	}
+	for value, want := range map[string]int{"0.001": 1, "0.14": 7, "0.25": 13, "1.5": 75} {
+		require.NoError(t, pt.Save(key, value))
+		require.Equal(t, want, pt.LoadPoolSize(), value)
 	}
 }

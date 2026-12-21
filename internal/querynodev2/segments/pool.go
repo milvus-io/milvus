@@ -162,7 +162,7 @@ func initDynamicPool() {
 func initLoadPool() {
 	loadOnce.Do(func() {
 		pt := paramtable.Get()
-		poolSize := hardware.GetCPUNum() * pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetAsInt()
+		poolSize := pt.LoadPoolSize()
 		pool := conc.NewPool[any](
 			poolSize,
 			conc.WithPreAlloc(false),
@@ -173,10 +173,25 @@ func initLoadPool() {
 			}), // lock os thread for cgo thread disposal
 		)
 
+		var mu sync.Mutex
+		resize := func() {
+			mu.Lock()
+			defer mu.Unlock()
+			if size := pt.LoadPoolSize(); size != pool.Cap() {
+				resizePool(pool, size, "LoadPool")
+			}
+		}
+		handler := config.NewHandler("qn.loadpool", func(evt *config.Event) {
+			if evt.HasUpdated {
+				resize()
+			}
+		})
+		pt.Watch(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key, handler)
+		pt.Watch(pt.QueryNodeCfg.LoadPoolSizeRatio.Key, handler)
+		// Catch updates between initial sizing and watcher registration.
+		resize()
 		loadPool.Store(pool)
-
-		pt.Watch(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key, config.NewHandler("qn.loadpool.middlepriority", ResizeLoadPool))
-		mlog.Info(context.TODO(), "init loadPool done", mlog.Int("size", poolSize))
+		mlog.Info(context.TODO(), "init loadPool done", mlog.Int("size", pool.Cap()))
 	})
 }
 
@@ -239,14 +254,6 @@ func ResizeSQPool(evt *config.Event) {
 		pool := GetSQPool()
 		resizePool(pool, newSize, "SQPool")
 		conc.WarmupPool(pool, runtime.LockOSThread)
-	}
-}
-
-func ResizeLoadPool(evt *config.Event) {
-	if evt.HasUpdated {
-		pt := paramtable.Get()
-		newSize := hardware.GetCPUNum() * pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetAsInt()
-		resizePool(GetLoadPool(), newSize, "LoadPool")
 	}
 }
 

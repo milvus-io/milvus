@@ -11,10 +11,10 @@ import "C"
 import (
 	"context"
 	"math"
+	"sync"
 
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -37,19 +37,21 @@ func initExecutor() {
 	pt.Watch(pt.QueryNodeCfg.MaxReadConcurrency.Key, config.NewHandler("cgo.search."+pt.QueryNodeCfg.MaxReadConcurrency.Key, resetSearchThreadNum))
 	pt.Watch(pt.QueryNodeCfg.CGOPoolSizeRatio.Key, config.NewHandler("cgo.search."+pt.QueryNodeCfg.CGOPoolSizeRatio.Key, resetSearchThreadNum))
 
-	// Initialize load executor pool.
-	loadPoolSize := hardware.GetCPUNum() * pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetAsInt()
-	C.executor_set_load_thread_num(C.int(loadPoolSize))
-
-	resetLoadThreadNum := func(evt *config.Event) {
-		if evt.HasUpdated {
-			pt := paramtable.Get()
-			newSize := hardware.GetCPUNum() * pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetAsInt()
-			mlog.Info(context.TODO(), "reset cgo load thread num", mlog.Int("thread_num", newSize))
-			C.executor_set_load_thread_num(C.int(newSize))
-		}
+	// Subscribe before applying the initial size so a concurrent update cannot be lost.
+	var loadMu sync.Mutex
+	syncLoadSize := func() {
+		loadMu.Lock()
+		defer loadMu.Unlock()
+		C.executor_set_load_thread_num(C.int(pt.LoadPoolSize()))
 	}
-	pt.Watch(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key, config.NewHandler("cgo.load."+pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key, resetLoadThreadNum))
+	handler := config.NewHandler("cgo.load", func(evt *config.Event) {
+		if evt.HasUpdated {
+			syncLoadSize()
+		}
+	})
+	pt.Watch(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key, handler)
+	pt.Watch(pt.QueryNodeCfg.LoadPoolSizeRatio.Key, handler)
+	syncLoadSize()
 }
 
 func setSearchThreadNum(size int) {

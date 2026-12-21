@@ -2763,8 +2763,8 @@ TEST_F(AsyncLoadPipelineTest, FinalizesOnLocalFileIOPoolWhenRequested) {
         [this, &finalized_on_io_pool](const auto& tables, int64_t) {
             EXPECT_FALSE(tables.empty());
             auto thread_name = folly::getCurrentThreadName().value_or("");
-            finalized_on_io_pool = !executor_.IsRunning() &&
-                                   thread_name.rfind("MILVUS_LF_IO_", 0) == 0;
+            finalized_on_io_pool =
+                !executor_.IsRunning() && thread_name.rfind("SEGC_IO_", 0) == 0;
             return std::make_unique<GroupChunk>();
         },
         std::move(options)));

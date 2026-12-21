@@ -74,7 +74,7 @@ getSearchFanoutCPUExecutor() {
             executor(new folly::CPUThreadPoolExecutor(
                          std::pair<size_t, size_t>{threads, 1},
                          std::make_shared<folly::NamedThreadFactory>(
-                             "SRCH_FAN_POOL")),
+                             "SEGC_SQ_FAN_")),
                      drain_and_delete);
         executor->setThreadDeathTimeout(std::chrono::seconds(2));
         executor->addTaskObserver(std::make_unique<SearchFanoutTaskMetrics>());
@@ -126,7 +126,7 @@ getSearchCPUExecutor() {
     static folly::CPUThreadPoolExecutor executor(
         thread_num,
         folly::CPUThreadPoolExecutor::makeDefaultPriorityQueue(kNumPriority),
-        std::make_shared<folly::NamedThreadFactory>("MILVUS_SEARCH_"));
+        std::make_shared<folly::NamedThreadFactory>("SEGC_SQ_"));
     return &executor;
 }
 
@@ -136,7 +136,7 @@ getLoadCPUExecutor() {
     static folly::CPUThreadPoolExecutor executor(
         thread_num,
         folly::CPUThreadPoolExecutor::makeDefaultPriorityQueue(kNumPriority),
-        std::make_shared<folly::NamedThreadFactory>("MILVUS_LOAD_"));
+        std::make_shared<folly::NamedThreadFactory>("SEGC_LOAD_"));
     return &executor;
 }
 
@@ -147,8 +147,7 @@ getJsonStatsBuildExecutor() {
         std::pair<size_t, size_t>{max_thread_num, kJsonStatsBuildMinThreads},
         folly::CPUThreadPoolExecutor::makeDefaultPriorityQueue(
             kJsonStatsBuildNumPriority),
-        std::make_shared<folly::NamedThreadFactory>(
-            "MILVUS_JSON_STATS_BUILD_"));
+        std::make_shared<folly::NamedThreadFactory>("SEGC_JSON_"));
     return &executor;
 }
 

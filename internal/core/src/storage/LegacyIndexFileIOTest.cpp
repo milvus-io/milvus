@@ -671,8 +671,8 @@ class CheckingLocalChunkManager : public LocalChunkManager {
     using LocalChunkManager::LocalChunkManager;
     uint64_t
     Size(const std::string& path) override {
-        EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
-            "MILVUS_LF_IO_"));
+        EXPECT_TRUE(
+            folly::getCurrentThreadName().value_or("").starts_with("SEGC_IO_"));
         return LocalChunkManager::Size(path);
     }
     uint64_t
@@ -680,8 +680,8 @@ class CheckingLocalChunkManager : public LocalChunkManager {
          uint64_t offset,
          void* data,
          uint64_t bytes) override {
-        EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
-            "MILVUS_LF_IO_"));
+        EXPECT_TRUE(
+            folly::getCurrentThreadName().value_or("").starts_with("SEGC_IO_"));
         return LocalChunkManager::Read(path, offset, data, bytes);
     }
 };

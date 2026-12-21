@@ -196,7 +196,7 @@ TEST_P(RetrieveOutputFieldsPKTest,
     parent_ctx.storage_usage.scanned_total_bytes = 2000;
     segment->before_fetch = [&](FieldId field_id, milvus::OpContext* ctx) {
         EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
-            "SRCH_FAN_POOL"));
+            "SEGC_SQ_FAN_"));
         EXPECT_EQ(segment->read_snapshot_captures.load(), 1);
         EXPECT_NE(ctx, &parent_ctx);
         EXPECT_EQ(ctx->runtime_load_priority, parent_ctx.runtime_load_priority);
@@ -524,14 +524,15 @@ TEST_P(RetrieveOutputFieldsPKTest, RetrieveByOffsetsUsesParallelFieldReads) {
             [&] { search->setNumThreads(original_search_size); });
         segment->read_snapshot_captures = 0;
         segment->before_snapshot = [] {
-            EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
-                "MILVUS_SEARCH_"));
+            const auto thread_name = folly::getCurrentThreadName().value_or("");
+            EXPECT_TRUE(thread_name.starts_with("SEGC_SQ_"));
+            EXPECT_FALSE(thread_name.starts_with("SEGC_SQ_FAN_"));
         };
         std::promise<void> last_started;
         auto last_ready = last_started.get_future();
         segment->before_fetch = [&](FieldId field_id, milvus::OpContext*) {
             EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
-                "SRCH_FAN_POOL"));
+                "SEGC_SQ_FAN_"));
             EXPECT_EQ(segment->read_snapshot_captures.load(), 1);
             if (field_id.get() == first.get()) {
                 EXPECT_EQ(last_ready.wait_for(5s), std::future_status::ready);
@@ -615,14 +616,15 @@ TEST_F(RetrieveOutputFieldsTest, OrderedArrowOutputUsesBothPoolsWithOneWorker) {
         for (auto* current : {segment.get(), second.get()}) {
             current->read_snapshot_captures = 0;
             current->before_snapshot = [] {
-                EXPECT_TRUE(
-                    folly::getCurrentThreadName().value_or("").starts_with(
-                        "MILVUS_SEARCH_"));
+                const auto thread_name =
+                    folly::getCurrentThreadName().value_or("");
+                EXPECT_TRUE(thread_name.starts_with("SEGC_SQ_"));
+                EXPECT_FALSE(thread_name.starts_with("SEGC_SQ_FAN_"));
             };
             current->before_fetch = [](FieldId, milvus::OpContext*) {
                 EXPECT_TRUE(
                     folly::getCurrentThreadName().value_or("").starts_with(
-                        "SRCH_FAN_POOL"));
+                        "SEGC_SQ_FAN_"));
             };
         }
         plan->field_ids_ = {last, first};

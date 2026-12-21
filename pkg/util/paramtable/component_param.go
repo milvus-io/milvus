@@ -72,6 +72,7 @@ const (
 	DefaultStorageIopsInitialRate              = uint32(2000)
 	DefaultStorageIopsMaxRate                  = uint32(5000)
 	DefaultSearchFanoutPoolSizeRatio           = 2
+	defaultLoadExecutorThreadsRatio            = 2
 	DefaultKnowhereFetchThreadPoolMaxSize      = 100
 
 	DefaultSessionTTL        = 15 // s
@@ -919,7 +920,7 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 		Key:          "common.threadCoreCoefficient.middlePriority",
 		Version:      "2.0.0",
 		DefaultValue: strconv.Itoa(DefaultMiddlePriorityThreadCoreCoefficient),
-		Doc:          "Thread-to-core ratio for the middle priority pool; follows maxThreadsSize.",
+		Doc:          "CPU multiplier for the native middle-priority pool, capped by maxThreadsSize. Also supplies the uncapped load pool multiplier when queryNode.load.poolSizeRatio is unset or zero.",
 		Export:       true,
 	}
 	p.MiddlePriorityThreadCoreCoefficient.Init(base.mgr)
@@ -4940,9 +4941,11 @@ type queryNodeConfig struct {
 	DiskWriteRateLimiterMiddlePriorityRatio ParamItem `refreshable:"true"`
 	DiskWriteRateLimiterLowPriorityRatio    ParamItem `refreshable:"true"`
 
+	LoadPoolSizeRatio ParamItem `refreshable:"true"`
+
 	// Load settings are internal and independent of the persisted storage format.
 	LoadAsyncReadEnabled             ParamItem `refreshable:"true"`
-	LoadExecutorThreads              ParamItem `refreshable:"true"`
+	LoadExecutorThreadsRatio         ParamItem `refreshable:"true"`
 	LoadTransientBudgetBytes         ParamItem `refreshable:"true"`
 	LoadAdmissionSlots               ParamItem `refreshable:"true"`
 	LoadFieldDataCellTargetSizeBytes ParamItem `refreshable:"true"`
@@ -5075,6 +5078,37 @@ func (p *queryNodeConfig) LocalFileIOWorkers() int {
 		workers = math.Nextafter(workers, 0)
 	}
 	return int(math.Ceil(workers))
+}
+
+// loadWorkers returns zero to use the caller's fallback. Native pools take a C int.
+func loadWorkers(cpu int, ratio float64) int {
+	workers := float64(cpu) * ratio
+	if !(workers > 0 && workers <= math.MaxInt32) {
+		return 0
+	}
+	// Decimal ratios such as 0.14 on 50 CPUs can round one ULP above an integer.
+	return max(1, int(math.Ceil(math.Nextafter(workers, 0))))
+}
+
+// LoadPoolSize is shared by the Go LoadPool and the native load CPU executor.
+func (p *ComponentParam) LoadPoolSize() int {
+	cpu := max(1, hardware.GetCPUNum())
+	if size := loadWorkers(cpu, p.QueryNodeCfg.LoadPoolSizeRatio.GetAsFloat()); size > 0 {
+		return size
+	}
+	if size := loadWorkers(cpu, p.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetAsFloat()); size > 0 {
+		return size
+	}
+	return cpu * DefaultMiddlePriorityThreadCoreCoefficient
+}
+
+// AsyncLoadExecutorSize resolves the storage executor independently of the CGO load pool.
+func (p *queryNodeConfig) AsyncLoadExecutorSize() int {
+	cpu := max(1, hardware.GetCPUNum())
+	if size := loadWorkers(cpu, p.LoadExecutorThreadsRatio.GetAsFloat()); size > 0 {
+		return size
+	}
+	return cpu * defaultLoadExecutorThreadsRatio
 }
 
 // ResolveLoadAdmissionLimits returns QueryNode's effective byte and slot limits.
@@ -6510,6 +6544,15 @@ user-task-polling:
 	}
 	p.DeletePoolSizeFactor.Init(base.mgr)
 
+	p.LoadPoolSizeRatio = ParamItem{
+		Key:          "queryNode.load.poolSizeRatio",
+		Version:      "3.1.0",
+		DefaultValue: "0",
+		Export:       true,
+		Doc:          "Workers per CPU for both the Go LoadPool and C++ LoadCPUExecutor, rounded up. Zero or invalid values inherit common.threadCoreCoefficient.middlePriority (default 5).",
+	}
+	p.LoadPoolSizeRatio.Init(base.mgr)
+
 	p.LoadTransientBudgetBytes = ParamItem{
 		Key:          "queryNode.segcore.load.admission.transientBudgetBytes",
 		Version:      "3.1.0",
@@ -6626,26 +6669,14 @@ user-task-polling:
 	}
 	p.LoadAsyncReadEnabled.Init(base.mgr)
 
-	p.LoadExecutorThreads = ParamItem{
-		Key:          "queryNode.segcore.load.executorThreads",
+	p.LoadExecutorThreadsRatio = ParamItem{
+		Key:          "queryNode.segcore.load.executorThreadsRatio",
 		Version:      "3.1.0",
-		DefaultValue: strconv.Itoa(max(1, min(hardware.GetCPUNum(), DefaultThreadPoolMaxThreadsSize))),
-		Doc: `Worker count for the shared QueryNode async-load executor. ` +
-			`Must be a positive integer; defaults to min(CPUNUM, 16). ` +
-			`Independent of admission slots and the legacy load-pool thread coefficients. ` +
-			`The executor is created on first use; updates resize the existing executor.`,
-		Export: false,
-		Formatter: func(v string) string {
-			parsed, err := strconv.ParseInt(v, 10, 32)
-			if err != nil || parsed <= 0 {
-				mlog.Warn(context.TODO(), "queryNode.segcore.load.executorThreads must be a positive int32, using default",
-					mlog.String("configured", v))
-				return p.LoadExecutorThreads.DefaultValue
-			}
-			return v
-		},
+		DefaultValue: strconv.Itoa(defaultLoadExecutorThreadsRatio),
+		Export:       false,
+		Doc:          "Async storage load workers per CPU, rounded up. Non-positive or invalid ratios use the default of 2 workers per CPU.",
 	}
-	p.LoadExecutorThreads.Init(base.mgr)
+	p.LoadExecutorThreadsRatio.Init(base.mgr)
 
 	p.LoadSequenceQueueEnabled = ParamItem{
 		Key:          "queryNode.segcore.load.useSequenceQueue",

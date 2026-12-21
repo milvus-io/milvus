@@ -133,18 +133,20 @@ func TestQueryNodeAsyncLoadThreadPoolConfig(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, updateLoadExecutorThreads(previous)) })
 	pt := &paramtable.ComponentParam{}
 	pt.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
-	item := &pt.QueryNodeCfg.LoadExecutorThreads
-	wantDefault := max(1, min(hardware.GetCPUNum(), 16))
+	key := pt.QueryNodeCfg.LoadExecutorThreadsRatio.Key
+	cpu := hardware.GetCPUNum()
+	wantDefault := 2 * cpu
 	// The first synchronization must pick up an override set before registration.
-	require.NoError(t, pt.Save(item.Key, "3"))
+	require.NoError(t, pt.Save(key, "1"))
 	require.NoError(t, registerQueryNodeAsyncLoadThreadPoolConfig(t.Context(), pt, updateLoadExecutorThreads))
-	assert.Equal(t, 3, getLoadExecutorThreads())
-	require.NoError(t, pt.Save(item.Key, "2"))
-	assert.Equal(t, 2, getLoadExecutorThreads())
-	require.NoError(t, pt.Save(item.Key, "typo"))
+	assert.Equal(t, cpu, getLoadExecutorThreads())
+	ratio := strconv.FormatFloat(3.5/float64(cpu), 'g', -1, 64)
+	require.NoError(t, pt.Save(key, ratio))
+	assert.Equal(t, 4, getLoadExecutorThreads())
+	require.NoError(t, pt.Remove(key))
 	assert.Equal(t, wantDefault, getLoadExecutorThreads())
-	require.NoError(t, pt.Save(item.Key, "1"))
-	require.NoError(t, pt.Remove(item.Key))
+	require.NoError(t, pt.Save(key, "1"))
+	require.NoError(t, pt.Save(key, "typo"))
 	assert.Equal(t, wantDefault, getLoadExecutorThreads())
 	// Native callers also reject zero instead of stranding queued work.
 	require.Error(t, updateLoadExecutorThreads(0))
@@ -161,7 +163,7 @@ func TestQueryNodeAsyncLoadThreadPoolConfigReportsInitialFailure(t *testing.T) {
 func TestQueryNodeAsyncLoadThreadPoolConfigSerializesUpdates(t *testing.T) {
 	pt := &paramtable.ComponentParam{}
 	pt.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
-	item := &pt.QueryNodeCfg.LoadExecutorThreads
+	item := &pt.QueryNodeCfg.LoadExecutorThreadsRatio
 	require.NoError(t, pt.Save(item.Key, "1"))
 	firstApply := make(chan struct{})
 	releaseFirst := make(chan struct{})
@@ -194,13 +196,13 @@ func TestQueryNodeAsyncLoadThreadPoolConfigSerializesUpdates(t *testing.T) {
 		defer tasks.Done()
 		assert.NoError(t, pt.Save(item.Key, "2"))
 	}()
-	updated := assert.Eventually(t, func() bool { return item.GetAsInt() == 2 }, 2*time.Second, time.Millisecond)
+	updated := assert.Eventually(t, func() bool { return item.GetAsFloat() == 2 }, 2*time.Second, time.Millisecond)
 	release()
 	tasks.Wait()
 	require.True(t, updated)
 	assert.False(t, overlap.Load())
 	assert.EqualValues(t, 2, calls.Load())
-	assert.EqualValues(t, 2, lastThreads.Load())
+	assert.EqualValues(t, 2*hardware.GetCPUNum(), lastThreads.Load())
 }
 
 func TestQueryNodeLoadConfigInvalidLimitsStayBounded(t *testing.T) {

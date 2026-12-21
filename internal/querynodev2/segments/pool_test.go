@@ -37,6 +37,7 @@ func TestResizePools(t *testing.T) {
 		pt.Reset(pt.QueryNodeCfg.MaxReadConcurrency.Key)
 		pt.Reset(pt.QueryNodeCfg.CGOPoolSizeRatio.Key)
 		pt.Reset(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key)
+		pt.Reset(pt.QueryNodeCfg.LoadPoolSizeRatio.Key)
 	}()
 
 	t.Run("SQPool", func(t *testing.T) {
@@ -77,24 +78,22 @@ func TestResizePools(t *testing.T) {
 	})
 
 	t.Run("LoadPool", func(t *testing.T) {
-		expectedCap := hardware.GetCPUNum() * pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetAsInt()
+		cpu := max(1, hardware.GetCPUNum())
+		pool := GetLoadPool()
+		legacy := pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key
+		ratio := pt.QueryNodeCfg.LoadPoolSizeRatio.Key
+		assert.Equal(t, pt.LoadPoolSize(), pool.Cap())
 
-		ResizeLoadPool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, expectedCap, GetLoadPool().Cap())
-
-		pt.Save(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key, strconv.FormatFloat(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetAsFloat()*2, 'f', 10, 64))
-		ResizeLoadPool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, expectedCap, GetLoadPool().Cap())
-
-		pt.Save(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key, "0")
-		ResizeLoadPool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, expectedCap, GetLoadPool().Cap())
+		assert.NoError(t, pt.Save(legacy, "2"))
+		assert.Equal(t, 2*cpu, pool.Cap())
+		assert.NoError(t, pt.Save(ratio, "0.5"))
+		assert.Equal(t, (cpu+1)/2, pool.Cap())
+		assert.NoError(t, pt.Save(legacy, "3"))
+		assert.Equal(t, (cpu+1)/2, pool.Cap())
+		assert.NoError(t, pt.Save(ratio, "0"))
+		assert.Equal(t, 3*cpu, pool.Cap())
+		assert.NoError(t, pt.Save(legacy, "0"))
+		assert.Equal(t, cpu*paramtable.DefaultMiddlePriorityThreadCoreCoefficient, pool.Cap())
 	})
 
 	t.Run("MutatePool", func(t *testing.T) {
