@@ -114,7 +114,7 @@ func TestResetDuringInFlightHandoverDiscardsStaleCommit(t *testing.T) {
 
 	// Release the in-flight CommitFlush; it must NOT install key 1 back or advance LastCommittedTimeTick.
 	close(block)
-	require.Eventually(t, func() bool { return !idx.schedule.running.Load() }, waitTimeout, time.Millisecond)
+	require.Eventually(t, func() bool { return !idx.schedule.isRunning() }, waitTimeout, time.Millisecond)
 	assert.Zero(t, segmentOf(t, idx, 1), "stale handover must not resurrect truncated keys")
 	assert.EqualValues(t, 0, idx.LastCommittedTimeTick())
 	assert.True(t, idx.dirty())

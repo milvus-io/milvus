@@ -10336,13 +10336,14 @@ type streamingConfig struct {
 	PartialUpdateRecoveryDecodeTimeout ParamItem `refreshable:"true"`
 
 	// primary key index
-	PKIndexEnabled             ParamItem `refreshable:"false"`
-	PKIndexBlockCacheSize      ParamItem `refreshable:"false"`
-	PKIndexMaxOpenFiles        ParamItem `refreshable:"false"`
-	PKIndexMemTableSize        ParamItem `refreshable:"false"`
-	PKIndexHandoverActiveBytes ParamItem `refreshable:"true"`
-	PKIndexHandoverTailBytes   ParamItem `refreshable:"true"`
-	PKIndexHandoverMaxBackoff  ParamItem `refreshable:"true"`
+	PKIndexEnabled                 ParamItem `refreshable:"false"`
+	PKIndexBlockCacheSize          ParamItem `refreshable:"false"`
+	PKIndexMaxOpenFiles            ParamItem `refreshable:"false"`
+	PKIndexMemTableSize            ParamItem `refreshable:"false"`
+	PKIndexHandoverActiveBytes     ParamItem `refreshable:"true"`
+	PKIndexHandoverTailBytes       ParamItem `refreshable:"true"`
+	PKIndexHandoverMaxBackoff      ParamItem `refreshable:"true"`
+	PKIndexManifestRefreshInterval ParamItem `refreshable:"true"`
 
 	// memory usage control
 	FlushMemoryThreshold                 ParamItem `refreshable:"true"`
@@ -10836,6 +10837,15 @@ so that a row write of an existing primary key carries an all-partitions delete 
 		Export:       true,
 	}
 	p.PKIndexHandoverMaxBackoff.Init(base.mgr)
+
+	p.PKIndexManifestRefreshInterval = ParamItem{
+		Key:          "streaming.pkindex.manifestRefreshInterval",
+		Version:      "3.0.0",
+		Doc:          "Interval between periodic streaming node checks for compacted primary key index manifests. Set to 0 to disable.",
+		DefaultValue: "60s",
+		Export:       true,
+	}
+	p.PKIndexManifestRefreshInterval.Init(base.mgr)
 
 	p.FlushMemoryThreshold = ParamItem{
 		Key:     "streaming.flush.memoryThreshold",

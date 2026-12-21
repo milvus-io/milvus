@@ -1955,6 +1955,7 @@ streaming:
     blockCacheSize: 512m # The size of the block cache that all primary key indexes on one streaming node share.
     maxOpenFiles: 4096 # The maximum number of open files in the table cache that all primary key indexes on one streaming node share.
     memTableSize: 4m # The memtable size of the primary key index of one vchannel.
+    manifestRefreshInterval: 60s # Interval between periodic streaming node checks for compacted primary key index manifests. Set to 0 to disable.
     handover:
       activeBytes: 64m # A vchannel hands over its primary key index writes to object storage after this many bytes of writes.
       tailBytes: 2g # When the unpublished WAL tail reaches this size, the vchannel with the oldest committed primary key index hands over. Keep it below streaming.walRecovery.tail.lowWatermark.

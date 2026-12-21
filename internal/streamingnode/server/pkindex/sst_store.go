@@ -30,7 +30,9 @@ import (
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // errResetDuringCommit signals that a TruncateCollection Reset ran after the
@@ -105,6 +107,42 @@ func (s *sstStore) removeLinks(ctx context.Context, paths map[sst.ID]string) {
 	}
 }
 
+// removeObsolete removes local SST files that left the installed manifest set
+// (or orphan downloads from an aborted install), ignoring already-absent files.
+func (s *sstStore) removeObsolete(ctx context.Context, paths map[sst.ID]string) {
+	if len(paths) == 0 {
+		return
+	}
+	nodeID := paramtable.GetStringNodeID()
+	for id, path := range paths {
+		if err := os.Remove(path); err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				s.logger.Warn(ctx, "failed to remove obsolete local primary key index sst",
+					mlog.Int64("sstID", int64(id)), mlog.String("path", path), mlog.Err(err))
+			}
+			continue
+		}
+		metrics.StreamingNodePKIndexLocalSSTRemovedTotal.WithLabelValues(nodeID).Inc()
+	}
+}
+
+// diffRemovedPaths returns all entries across sources whose table ID is not in keep.
+func diffRemovedPaths(keep map[sst.ID]string, sources ...map[sst.ID]string) map[sst.ID]string {
+	var obsolete map[sst.ID]string
+	for _, src := range sources {
+		for id, path := range src {
+			if _, ok := keep[id]; ok {
+				continue
+			}
+			if obsolete == nil {
+				obsolete = make(map[sst.ID]string)
+			}
+			obsolete[id] = path
+		}
+	}
+	return obsolete
+}
+
 // version returns the version of the installed manifest, 0 when none is installed.
 func (s *sstStore) version() int64 {
 	s.mu.Lock()
@@ -146,54 +184,97 @@ func (s *sstStore) installIfNewer(ctx context.Context, eng *engine.Engine, m Man
 	s.mu.Unlock()
 
 	if !newer {
-		return s.retireCovered(ctx, eng, m, guard, gens)
+		return s.retireCovered(ctx, eng, m, local, guard, gens)
 	}
 
 	tables := make([]engine.CommittedTable, 0, len(m.SSTs))
+	var downloaded map[sst.ID]string
 	for _, ref := range m.SSTs {
-		path, err := s.resolveLocal(ctx, m.SSTBasePath, ref, local, known)
+		path, didDownload, err := s.resolveLocal(ctx, m.SSTBasePath, ref, local, known)
 		if err != nil {
+			s.cleanupOrphanDownloads(ctx, downloaded)
 			return err
+		}
+		if didDownload {
+			if downloaded == nil {
+				downloaded = make(map[sst.ID]string)
+			}
+			downloaded[ref.ID] = path
 		}
 		tables = append(tables, engine.CommittedTable{Info: ref, Path: path})
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if guard.checkEpoch && s.resetEpoch != guard.epoch {
+		orphans := diffRemovedPaths(s.installedPaths, downloaded)
+		s.mu.Unlock()
+		s.removeObsolete(ctx, orphans)
 		return errResetDuringCommit
 	}
 	if guard.resetTT != nil && m.CheckpointTimeTick < guard.resetTT.Load() {
+		orphans := diffRemovedPaths(s.installedPaths, downloaded)
+		s.mu.Unlock()
+		s.removeObsolete(ctx, orphans)
 		return nil
 	}
 	if m.Version <= s.installedVersion {
-		return s.retireCoveredLocked(ctx, eng, m, gens)
-	}
-	if err := eng.InstallCommitted(ctx, tables, gens...); err != nil {
+		err := s.retireCoveredLocked(ctx, eng, m, gens)
+		obsolete := diffRemovedPaths(s.installedPaths, local, downloaded)
+		s.mu.Unlock()
+		s.removeObsolete(ctx, obsolete)
 		return err
 	}
-	// TODO: no code deletes a local SST file. A compaction must delete
-	// the files of the tables that leave the set.
+	if err := eng.InstallCommitted(ctx, tables, gens...); err != nil {
+		orphans := diffRemovedPaths(s.installedPaths, downloaded)
+		s.mu.Unlock()
+		s.removeObsolete(ctx, orphans)
+		return err
+	}
 	paths := make(map[sst.ID]string, len(tables))
 	for _, t := range tables {
 		paths[t.Info.ID] = t.Path
 	}
+	// Once InstallCommitted returns nil, readers for every table that left the
+	// set are already closed and no MultiGet references them. Remove only the
+	// exact obsolete files (never scan s.dir, so uncommitted links of an
+	// in-flight handover remain untouched).
+	obsolete := diffRemovedPaths(paths, s.installedPaths, local)
 	s.installedVersion = m.Version
 	s.installedPaths = paths
+	s.mu.Unlock()
+	s.removeObsolete(ctx, obsolete)
 	return nil
 }
 
-// retireCovered drops gens when a newer manifest than m is installed.
-func (s *sstStore) retireCovered(ctx context.Context, eng *engine.Engine, m ManifestView, guard installGuard, gens []engine.Generation) error {
-	if len(gens) == 0 {
+// cleanupOrphanDownloads removes newly downloaded files that are not in the
+// currently installed set.
+func (s *sstStore) cleanupOrphanDownloads(ctx context.Context, downloaded map[sst.ID]string) {
+	if len(downloaded) == 0 {
+		return
+	}
+	s.mu.Lock()
+	orphans := diffRemovedPaths(s.installedPaths, downloaded)
+	s.mu.Unlock()
+	s.removeObsolete(ctx, orphans)
+}
+
+// retireCovered drops gens when a newer manifest than m is installed, and
+// removes any local hard-links from this handover that are no longer in the
+// installed manifest set.
+func (s *sstStore) retireCovered(ctx context.Context, eng *engine.Engine, m ManifestView, local map[sst.ID]string, guard installGuard, gens []engine.Generation) error {
+	if len(gens) == 0 && len(local) == 0 {
 		return nil
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if guard.checkEpoch && s.resetEpoch != guard.epoch {
+		s.mu.Unlock()
 		return errResetDuringCommit
 	}
-	return s.retireCoveredLocked(ctx, eng, m, gens)
+	err := s.retireCoveredLocked(ctx, eng, m, gens)
+	obsolete := diffRemovedPaths(s.installedPaths, local)
+	s.mu.Unlock()
+	s.removeObsolete(ctx, obsolete)
+	return err
 }
 
 // retireCoveredLocked drops gens when the installed manifest is not older than
@@ -213,40 +294,41 @@ func (s *sstStore) retireCoveredLocked(ctx context.Context, eng *engine.Engine, 
 	return nil
 }
 
-// resolveLocal returns the local file of table ref. A file in the sst dir is
-// reused when its size matches the manifest, else it is replaced by a download.
-// The paths of local and known were installed by this process under the same
-// table ID, so they are reused without a size check.
-func (s *sstStore) resolveLocal(ctx context.Context, basePath string, ref sst.Info, local, known map[sst.ID]string) (string, error) {
+// resolveLocal returns the local file of table ref and whether this call
+// downloaded it from remote storage. A file in the sst dir is reused when its
+// size matches the manifest, else it is replaced by a download. The paths of
+// local and known were installed by this process under the same table ID, so
+// they are reused without a size check.
+func (s *sstStore) resolveLocal(ctx context.Context, basePath string, ref sst.Info, local, known map[sst.ID]string) (string, bool, error) {
 	id := ref.ID
 	if p, ok := local[id]; ok {
-		return p, nil
+		return p, false, nil
 	}
 	if p, ok := known[id]; ok {
-		return p, nil
+		return p, false, nil
 	}
 	path := sstPath(s.dir, id)
 	fi, err := os.Stat(path)
 	switch {
 	case err == nil && fi.Size() == ref.Size:
-		return path, nil
+		return path, false, nil
 	case err == nil:
 		s.logger.Warn(ctx, "a local committed primary key index table has the wrong size, downloading it again",
 			mlog.Int64("sstID", int64(id)), mlog.Int64("localSize", fi.Size()), mlog.Int64("size", ref.Size))
 		if err := os.Remove(path); err != nil {
-			return "", pkroot.MarkIO(err, "remove local sst %s", path)
+			return "", false, pkroot.MarkIO(err, "remove local sst %s", path)
 		}
 	case !os.IsNotExist(err):
-		return "", pkroot.MarkIO(err, "stat local sst %s", path)
+		return "", false, pkroot.MarkIO(err, "stat local sst %s", path)
 	}
 	if err := os.MkdirAll(s.dir, 0o755); err != nil {
-		return "", pkroot.MarkIO(err, "create sst dir %s", s.dir)
+		return "", false, pkroot.MarkIO(err, "create sst dir %s", s.dir)
 	}
 	if err := s.remote.DownloadFile(ctx, pkroot.SSTKey(basePath, int64(id)), path); err != nil {
-		return "", err
+		return "", false, err
 	}
 	s.logger.Info(ctx, "downloaded a committed primary key index table", mlog.Int64("sstID", int64(id)))
-	return path, nil
+	return path, true, nil
 }
 
 // reconcileDir removes the files of the sst dir that the manifest does not

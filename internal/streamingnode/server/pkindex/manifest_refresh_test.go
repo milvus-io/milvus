@@ -1,0 +1,587 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package pkindex
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/cockroachdb/errors"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	pkroot "github.com/milvus-io/milvus/internal/pkindex"
+	"github.com/milvus-io/milvus/internal/pkindex/codec"
+	"github.com/milvus-io/milvus/internal/pkindex/sst"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+)
+
+// listSSTFiles returns the sorted file names inside dir (empty if dir does not exist).
+func listSSTFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	ents, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	require.NoError(t, err)
+	names := make([]string, 0, len(ents))
+	for _, e := range ents {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+// buildAndUploadCompactedSST writes a real SST containing the given (pk -> segID)
+// entries directly to the fake object store under basePath and returns its sst.Info.
+func buildAndUploadCompactedSST(t *testing.T, store pkroot.Store, basePath string, id sst.ID, entries []struct {
+	pk  int64
+	seg int64
+},
+) sst.Info {
+	t.Helper()
+	dir := t.TempDir()
+	w, err := sst.NewWriter(dir, id)
+	require.NoError(t, err)
+	for _, e := range entries {
+		require.NoError(t, w.Add(codec.EncodeInt64PK(e.pk), codec.EncodePKEntry(codec.PKEntry{SegmentID: e.seg})))
+	}
+	info, err := w.Close()
+	require.NoError(t, err)
+	require.NoError(t, store.UploadFile(context.Background(), pkroot.SSTKey(basePath, int64(id)), filepath.Join(dir, sst.FileName(id))))
+	return info
+}
+
+func TestSSTStoreRemovesObsoleteLocalFilesOnCompaction(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	ch := env.channel(0)
+	idx := env.add(ch, "v0")
+
+	// Flush two separate L0 SSTs (version 1 and version 2).
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1, 2), TimeTick: 1}))
+	ch.ObserveTimeTick(1, WALTailSnapshot{})
+	ch.step(farFuture)
+	require.EqualValues(t, 1, idx.sstStore.version())
+
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(20, 3, 4), TimeTick: 2}))
+	ch.ObserveTimeTick(2, WALTailSnapshot{})
+	ch.step(farFuture)
+	require.EqualValues(t, 2, idx.sstStore.version())
+
+	v2 := env.client.manifest("v0")
+	require.Len(t, v2.SSTs, 2)
+	oldIDs := []sst.ID{v2.SSTs[0].ID, v2.SSTs[1].ID}
+	require.ElementsMatch(t, []string{
+		filepath.Base(sstPath(idx.sstStore.dir, oldIDs[0])),
+		filepath.Base(sstPath(idx.sstStore.dir, oldIDs[1])),
+	}, listSSTFiles(t, idx.sstStore.dir))
+
+	// Compact both L0 SSTs into a single new SST (ID 900) at version 3.
+	compactedInfo := buildAndUploadCompactedSST(t, env.store, v2.SSTBasePath, 900, []struct {
+		pk  int64
+		seg int64
+	}{
+		{1, 10}, {2, 10}, {3, 20}, {4, 20},
+	})
+	v3 := ManifestView{
+		Version:            3,
+		SSTBasePath:        v2.SSTBasePath,
+		CheckpointTimeTick: v2.CheckpointTimeTick,
+		SSTs:               []sst.Info{compactedInfo},
+	}
+
+	removedCounter := metrics.StreamingNodePKIndexLocalSSTRemovedTotal.WithLabelValues(paramtable.GetStringNodeID())
+	beforeRemoved := testutil.ToFloat64(removedCounter)
+
+	require.NoError(t, idx.sstStore.installIfNewer(ctx, idx.eng, v3, nil, installGuard{resetTT: &idx.resetTT}))
+	assert.EqualValues(t, 3, idx.sstStore.version())
+
+	// Old L0 SSTs must be deleted immediately; only the compacted SST remains.
+	assert.Equal(t, []string{"900.sst"}, listSSTFiles(t, idx.sstStore.dir))
+	assert.GreaterOrEqual(t, testutil.ToFloat64(removedCounter), beforeRemoved+2)
+
+	// All PKs remain readable from the newly installed compacted SST.
+	assert.EqualValues(t, 10, segmentOf(t, idx, 1))
+	assert.EqualValues(t, 10, segmentOf(t, idx, 2))
+	assert.EqualValues(t, 20, segmentOf(t, idx, 3))
+	assert.EqualValues(t, 20, segmentOf(t, idx, 4))
+}
+
+func TestSSTStorePreservesInFlightPendingHandoverLinks(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	ch := env.channel(0)
+	idx := env.add(ch, "v0")
+
+	// Commit version 1 (SST A).
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+	ch.ObserveTimeTick(1, WALTailSnapshot{})
+	ch.step(farFuture)
+	v1 := env.client.manifest("v0")
+	require.Len(t, v1.SSTs, 1)
+
+	// Prepare a second handover (links a new uncommitted SST B into sst/) without committing.
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(20, 2), TimeTick: 2}))
+	ch.ObserveTimeTick(2, WALTailSnapshot{})
+	p, err := idx.prepare(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, p)
+	require.Len(t, p.local, 1)
+	var inFlightID sst.ID
+	var inFlightPath string
+	for id, path := range p.local {
+		inFlightID, inFlightPath = id, path
+	}
+
+	// Meanwhile install a compacted version 2 replacing SST A with SST 901.
+	compactedInfo := buildAndUploadCompactedSST(t, env.store, v1.SSTBasePath, 901, []struct {
+		pk  int64
+		seg int64
+	}{{1, 10}})
+	v2 := ManifestView{
+		Version:            2,
+		SSTBasePath:        v1.SSTBasePath,
+		CheckpointTimeTick: v1.CheckpointTimeTick,
+		SSTs:               []sst.Info{compactedInfo},
+	}
+	require.NoError(t, idx.sstStore.installIfNewer(ctx, idx.eng, v2, nil, installGuard{resetTT: &idx.resetTT}))
+
+	// Old SST A is gone, compacted SST 901 is present, and in-flight SST B is UNTOUCHED.
+	_, err = os.Stat(inFlightPath)
+	assert.NoError(t, err, "in-flight uncommitted handover SST link must not be deleted")
+	assert.ElementsMatch(t, []string{
+		"901.sst",
+		filepath.Base(sstPath(idx.sstStore.dir, inFlightID)),
+	}, listSSTFiles(t, idx.sstStore.dir))
+}
+
+func TestSSTStoreRemovesCompactedLocalLinksOnLostAckRetry(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	ch := env.channel(0)
+	idx := env.add(ch, "v0")
+
+	// Commit version 1 first.
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+	ch.ObserveTimeTick(1, WALTailSnapshot{})
+	ch.step(farFuture)
+	v1 := env.client.manifest("v0")
+	require.Len(t, v1.SSTs, 1)
+
+	// Prepare handover 2 so its staged table is hard-linked in sst/.
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(20, 2), TimeTick: 2}))
+	ch.ObserveTimeTick(2, WALTailSnapshot{})
+	p, err := idx.prepare(ctx)
+	require.NoError(t, err)
+	require.Len(t, p.local, 1)
+
+	// Simulate DataNode having already compacted both v1 and p.local into SST 902
+	// by the time the retried CommitFlush response arrives (version 3, newer).
+	compactedInfo := buildAndUploadCompactedSST(t, env.store, v1.SSTBasePath, 902, []struct {
+		pk  int64
+		seg int64
+	}{{1, 10}, {2, 20}})
+	v3 := ManifestView{
+		Version:            3,
+		SSTBasePath:        v1.SSTBasePath,
+		CheckpointTimeTick: 2,
+		SSTs:               []sst.Info{compactedInfo},
+	}
+	require.NoError(t, idx.sstStore.installIfNewer(ctx, idx.eng, v3, p.local, installGuard{checkEpoch: true, epoch: p.epoch}, p.gens...))
+
+	// Both old v1 SST and p.local SST must be removed; only 902.sst remains.
+	assert.Equal(t, []string{"902.sst"}, listSSTFiles(t, idx.sstStore.dir))
+
+	// Now test the !newer branch (retireCovered): prepare handover 3, but
+	// installIfNewer receives m.Version <= installedVersion (version 3).
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(30, 3), TimeTick: 3}))
+	ch.ObserveTimeTick(3, WALTailSnapshot{})
+	p3, err := idx.prepare(ctx)
+	require.NoError(t, err)
+	require.Len(t, p3.local, 1)
+
+	require.NoError(t, idx.sstStore.installIfNewer(ctx, idx.eng, v3, p3.local, installGuard{checkEpoch: true, epoch: p3.epoch}, p3.gens...))
+	assert.Equal(t, []string{"902.sst"}, listSSTFiles(t, idx.sstStore.dir), "!newer path must also clean obsolete local links")
+}
+
+func TestSSTStoreCleansOrphanDownloadsOnFailure(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	ch := env.channel(0)
+	idx := env.add(ch, "v0")
+
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+	ch.ObserveTimeTick(1, WALTailSnapshot{})
+	ch.step(farFuture)
+	v1 := env.client.manifest("v0")
+	require.Len(t, v1.SSTs, 1)
+	v1File := filepath.Base(sstPath(idx.sstStore.dir, v1.SSTs[0].ID))
+
+	// Version 2 references SST 910 (present in remote store) AND SST 911 (missing from remote store).
+	goodInfo := buildAndUploadCompactedSST(t, env.store, v1.SSTBasePath, 910, []struct {
+		pk  int64
+		seg int64
+	}{{1, 10}})
+	v2 := ManifestView{
+		Version:            2,
+		SSTBasePath:        v1.SSTBasePath,
+		CheckpointTimeTick: v1.CheckpointTimeTick,
+		SSTs:               []sst.Info{goodInfo, {ID: 911, Size: 128}},
+	}
+	err := idx.sstStore.installIfNewer(ctx, idx.eng, v2, nil, installGuard{resetTT: &idx.resetTT})
+	require.Error(t, err)
+
+	// 910.sst downloaded before 911 failed must be cleaned up, while v1 remains intact.
+	assert.Equal(t, []string{v1File}, listSSTFiles(t, idx.sstStore.dir))
+	assert.EqualValues(t, 1, idx.sstStore.version())
+	assert.EqualValues(t, 10, segmentOf(t, idx, 1))
+}
+
+func TestSSTStoreConcurrentMultiGetAndCompactionInstall(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	ch := env.channel(0)
+	idx := env.add(ch, "v0")
+
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1, 2, 3), TimeTick: 1}))
+	ch.ObserveTimeTick(1, WALTailSnapshot{})
+	ch.step(farFuture)
+	v1 := env.client.manifest("v0")
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var readErr atomic.Pointer[error]
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					vals, err := idx.eng.MultiGet(ctx, [][]byte{codec.EncodeInt64PK(1), codec.EncodeInt64PK(2), codec.EncodeInt64PK(3)})
+					if err != nil {
+						readErr.Store(&err)
+						return
+					}
+					if len(vals) != 3 || vals[0] == nil || vals[1] == nil || vals[2] == nil {
+						e := errors.New("missing key during concurrent compaction install")
+						readErr.Store(&e)
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	// Repeatedly install compacted manifests and delete previous local SSTs while
+	// readers hammer MultiGet.
+	for ver := int64(2); ver <= 8; ver++ {
+		newID := sst.ID(920 + ver)
+		info := buildAndUploadCompactedSST(t, env.store, v1.SSTBasePath, newID, []struct {
+			pk  int64
+			seg int64
+		}{{1, 10}, {2, 10}, {3, 10}})
+		m := ManifestView{
+			Version:            ver,
+			SSTBasePath:        v1.SSTBasePath,
+			CheckpointTimeTick: v1.CheckpointTimeTick,
+			SSTs:               []sst.Info{info},
+		}
+		require.NoError(t, idx.sstStore.installIfNewer(ctx, idx.eng, m, nil, installGuard{resetTT: &idx.resetTT}))
+		assert.Equal(t, []string{filepath.Base(sstPath(idx.sstStore.dir, newID))}, listSSTFiles(t, idx.sstStore.dir))
+	}
+
+	close(stop)
+	wg.Wait()
+	if errPtr := readErr.Load(); errPtr != nil {
+		require.NoError(t, *errPtr)
+	}
+}
+
+func TestManifestRefreshQuietVChannelInstallsCompactedAndDeletesOldSSTs(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	ch := env.channel(0)
+	idx := env.add(ch, "v0")
+
+	// Write two L0 SSTs and commit so the Index is clean (dirty == false).
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1, 2), TimeTick: 1}))
+	ch.ObserveTimeTick(1, WALTailSnapshot{})
+	ch.step(farFuture)
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(20, 3, 4), TimeTick: 2}))
+	ch.ObserveTimeTick(2, WALTailSnapshot{})
+	ch.step(farFuture)
+	require.False(t, idx.dirty())
+	require.EqualValues(t, 2, idx.sstStore.version())
+
+	v2 := env.client.manifest("v0")
+	require.Len(t, v2.SSTs, 2)
+
+	// Simulate DataNode compaction advancing the remote manifest to version 3
+	// while the vchannel receives zero new writes.
+	compactedInfo := buildAndUploadCompactedSST(t, env.store, v2.SSTBasePath, 950, []struct {
+		pk  int64
+		seg int64
+	}{{1, 10}, {2, 10}, {3, 20}, {4, 20}})
+	env.client.SetManifest("v0", &FakeManifest{
+		View: ManifestView{
+			Version:            3,
+			SSTBasePath:        v2.SSTBasePath,
+			CheckpointTimeTick: v2.CheckpointTimeTick,
+			SSTs:               []sst.Info{compactedInfo},
+		},
+		LastFlushTerm: 1,
+	})
+
+	// Trigger one periodic refresh pass.
+	ch.refreshManifests(ctx)
+
+	assert.EqualValues(t, 3, idx.sstStore.version())
+	assert.Equal(t, []string{"950.sst"}, listSSTFiles(t, idx.sstStore.dir))
+	assert.Equal(t, 1, idx.eng.Stats().CommittedTables)
+	assert.EqualValues(t, 10, segmentOf(t, idx, 1))
+	assert.EqualValues(t, 20, segmentOf(t, idx, 4))
+
+	env.client.mu.Lock()
+	cachedCalls := len(env.client.cachedLookups)
+	env.client.mu.Unlock()
+	assert.Equal(t, 1, cachedCalls, "periodic refresh must use GetCachedManifests")
+}
+
+func TestManifestRefreshSkipsUncommittedReset(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	ch := env.channel(0)
+	idx := env.add(ch, "v0")
+
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+	ch.ObserveTimeTick(1, WALTailSnapshot{})
+	ch.step(farFuture)
+	v1 := env.client.manifest("v0")
+
+	// Apply TruncateCollection Reset at tt=10 without handing over yet.
+	require.NoError(t, ch.ResetIndex(ctx, "v0", 10))
+	assert.Zero(t, segmentOf(t, idx, 1))
+
+	// Remote compaction advances manifest to version 2, still with CheckpointTimeTick=1 < resetTT(10).
+	compactedInfo := buildAndUploadCompactedSST(t, env.store, v1.SSTBasePath, 960, []struct {
+		pk  int64
+		seg int64
+	}{{1, 10}})
+	env.client.SetManifest("v0", &FakeManifest{
+		View: ManifestView{
+			Version:            2,
+			SSTBasePath:        v1.SSTBasePath,
+			CheckpointTimeTick: 1,
+			SSTs:               []sst.Info{compactedInfo},
+		},
+		LastFlushTerm: 1,
+	})
+
+	ch.refreshManifests(ctx)
+
+	// Truncated key must NOT be resurrected and SST dir must stay empty.
+	assert.Zero(t, segmentOf(t, idx, 1))
+	assert.Empty(t, listSSTFiles(t, idx.sstStore.dir))
+	assert.EqualValues(t, 1, idx.sstStore.version())
+
+	// Even if installIfNewer were invoked directly with the pre-truncate manifest
+	// (racing Reset), installGuard{resetTT} must block it and leave sst/ clean.
+	require.NoError(t, idx.sstStore.installIfNewer(ctx, idx.eng, ManifestView{
+		Version:            2,
+		SSTBasePath:        v1.SSTBasePath,
+		CheckpointTimeTick: 1,
+		SSTs:               []sst.Info{compactedInfo},
+	}, nil, installGuard{resetTT: &idx.resetTT}))
+	assert.Zero(t, segmentOf(t, idx, 1))
+	assert.Empty(t, listSSTFiles(t, idx.sstStore.dir))
+}
+
+func TestManifestRefreshErrorsAreNeverFatal(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	ch := env.channel(0)
+	idx := env.add(ch, "v0")
+
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+	ch.ObserveTimeTick(1, WALTailSnapshot{})
+	ch.step(farFuture)
+	v1 := env.client.manifest("v0")
+
+	// Case 1: Lookup RPC error -> non-fatal.
+	env.client.SetLookupFailures(1)
+	ch.refreshManifests(ctx)
+	assert.Empty(t, env.fatalList(), "refresh lookup error must never trigger OnFatal")
+
+	// Case 2: ReadManifest returns ErrCorrupted (e.g. GC reclaimed an older body) -> non-fatal.
+	compactedInfo := buildAndUploadCompactedSST(t, env.store, v1.SSTBasePath, 970, []struct {
+		pk  int64
+		seg int64
+	}{{1, 10}})
+	env.client.SetManifest("v0", &FakeManifest{
+		View: ManifestView{
+			Version:            2,
+			SSTBasePath:        v1.SSTBasePath,
+			CheckpointTimeTick: v1.CheckpointTimeTick,
+			SSTs:               []sst.Info{compactedInfo},
+		},
+		LastFlushTerm: 1,
+	})
+	env.client.mu.Lock()
+	env.client.readErr = errors.Wrap(pkroot.ErrCorrupted, "manifest body reclaimed by gc")
+	env.client.mu.Unlock()
+
+	ch.refreshManifests(ctx)
+	assert.Empty(t, env.fatalList(), "refresh ErrCorrupted on body read must never trigger OnFatal")
+	assert.EqualValues(t, 1, idx.sstStore.version())
+
+	// Case 3: Next refresh succeeds once the latest manifest is readable.
+	env.client.mu.Lock()
+	env.client.readErr = nil
+	env.client.mu.Unlock()
+
+	ch.refreshManifests(ctx)
+	assert.Empty(t, env.fatalList())
+	assert.EqualValues(t, 2, idx.sstStore.version())
+	assert.Equal(t, []string{"970.sst"}, listSSTFiles(t, idx.sstStore.dir))
+}
+
+func TestManifestRefreshSingleflightWithHandoverAndSkipRules(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	ch := env.channel(0)
+	idx := env.add(ch, "v0")
+
+	// Unflushed index (version == 0) is not polled.
+	ch.refreshManifests(ctx)
+	env.client.mu.Lock()
+	assert.Empty(t, env.client.cachedLookups)
+	env.client.mu.Unlock()
+
+	// Commit version 1.
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+	ch.ObserveTimeTick(1, WALTailSnapshot{})
+	ch.step(farFuture)
+	v1 := env.client.manifest("v0")
+
+	compactedInfo := buildAndUploadCompactedSST(t, env.store, v1.SSTBasePath, 980, []struct {
+		pk  int64
+		seg int64
+	}{{1, 10}})
+	env.client.SetManifest("v0", &FakeManifest{
+		View: ManifestView{
+			Version:            2,
+			SSTBasePath:        v1.SSTBasePath,
+			CheckpointTimeTick: v1.CheckpointTimeTick,
+			SSTs:               []sst.Info{compactedInfo},
+		},
+		LastFlushTerm: 1,
+	})
+
+	// While handover holds idx.schedule.running, refresh must skip.
+	idx.schedule.running.Store(scheduleHandover)
+	ch.refreshManifests(ctx)
+	assert.EqualValues(t, 1, idx.sstStore.version())
+	idx.schedule.running.Store(scheduleIdle)
+
+	// While refresh holds idx.schedule.running even with a stale completed
+	// handover handle present, reapHandover must NOT clobber scheduleRefresh.
+	require.NotNil(t, idx.schedule.handle)
+	idx.schedule.running.Store(scheduleRefresh)
+	ch.reapHandover(&idx.schedule)
+	assert.Equal(t, scheduleRefresh, idx.schedule.running.Load(), "reapHandover must not clear scheduleRefresh")
+	assert.True(t, idx.schedule.isRunning())
+	idx.schedule.running.Store(scheduleIdle)
+
+	// While index is stopped (fenced), refresh must skip.
+	idx.schedule.stopped.Store(true)
+	ch.refreshManifests(ctx)
+	assert.EqualValues(t, 1, idx.sstStore.version())
+	idx.schedule.stopped.Store(false)
+
+	// Once idle and not stopped, refresh installs version 2.
+	ch.refreshManifests(ctx)
+	assert.EqualValues(t, 2, idx.sstStore.version())
+}
+
+func TestManifestRefreshDriverTimerAndDisabledInterval(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("disabled when ManifestRefreshInterval is zero", func(t *testing.T) {
+		env := newTestEnv(t, syncScheduler{})
+		env.setParams(func(p *Params) { p.ManifestRefreshInterval = 0 })
+		ch := env.channel(0)
+		idx := env.add(ch, "v0")
+
+		require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+		ch.ObserveTimeTick(1, WALTailSnapshot{})
+		next := ch.step(time.Now())
+		assert.True(t, next.IsZero())
+		assert.EqualValues(t, 1, idx.sstStore.version())
+		env.client.mu.Lock()
+		assert.Empty(t, env.client.cachedLookups)
+		env.client.mu.Unlock()
+	})
+
+	t.Run("driver timer periodically refreshes quiet compacted vchannel", func(t *testing.T) {
+		env := newTestEnv(t, asyncScheduler{})
+		env.setParams(func(p *Params) { p.ManifestRefreshInterval = 30 * time.Millisecond })
+		ch := env.openChannel(0)
+		ch.Start()
+		defer ch.Close()
+		idx := env.add(ch, "v0")
+
+		require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+		ch.ObserveTimeTick(1, WALTailSnapshot{})
+		ch.RequestFlush("v0", 1)
+		require.Eventually(t, func() bool {
+			return idx.sstStore.version() == 1 && !idx.dirty()
+		}, 5*time.Second, 10*time.Millisecond)
+
+		v1 := env.client.manifest("v0")
+		compactedInfo := buildAndUploadCompactedSST(t, env.store, v1.SSTBasePath, 990, []struct {
+			pk  int64
+			seg int64
+		}{{1, 10}})
+		env.client.SetManifest("v0", &FakeManifest{
+			View: ManifestView{
+				Version:            2,
+				SSTBasePath:        v1.SSTBasePath,
+				CheckpointTimeTick: v1.CheckpointTimeTick,
+				SSTs:               []sst.Info{compactedInfo},
+			},
+			LastFlushTerm: 1,
+		})
+
+		// Without any further writes or handovers, the driver timer refreshes to v2
+		// and deletes the old local SST.
+		require.Eventually(t, func() bool {
+			return idx.sstStore.version() == 2
+		}, 5*time.Second, 10*time.Millisecond)
+		assert.Equal(t, []string{"990.sst"}, listSSTFiles(t, idx.sstStore.dir))
+		assert.EqualValues(t, 10, segmentOf(t, idx, 1))
+	})
+}

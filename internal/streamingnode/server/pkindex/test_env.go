@@ -60,8 +60,11 @@ type FakeCommitter struct {
 	lookupErrs  []error
 	lookupBlock chan struct{}
 	// itemErrs are the per-item errors of the lookups, by vchannel.
-	itemErrs map[string][]error
-	lookups  [][]VChannelRef
+	itemErrs      map[string][]error
+	lookups       [][]VChannelRef
+	cachedLookups [][]VChannelRef
+	// readErr overrides ReadManifest when non-nil.
+	readErr error
 
 	commitErrs []error
 	loseNext   bool
@@ -120,6 +123,14 @@ func (c *FakeCommitter) SetLookupErr(err error) {
 	c.lookupErr = err
 }
 
+// GetCachedManifests implements Committer.
+func (c *FakeCommitter) GetCachedManifests(ctx context.Context, refs []VChannelRef) ([]RecoveryManifest, error) {
+	c.mu.Lock()
+	c.cachedLookups = append(c.cachedLookups, append([]VChannelRef(nil), refs...))
+	c.mu.Unlock()
+	return c.GetRecoveryManifests(ctx, refs)
+}
+
 // GetRecoveryManifests implements Committer.
 func (c *FakeCommitter) GetRecoveryManifests(ctx context.Context, refs []VChannelRef) ([]RecoveryManifest, error) {
 	c.mu.Lock()
@@ -159,6 +170,9 @@ func (c *FakeCommitter) GetRecoveryManifests(ctx context.Context, refs []VChanne
 func (c *FakeCommitter) ReadManifest(ctx context.Context, bodyKey string) (ManifestView, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.readErr != nil {
+		return ManifestView{}, c.readErr
+	}
 	for vchannel, m := range c.manifests {
 		if FakeRecoveryManifest(vchannel, m).BodyKey == bodyKey {
 			return m.View, nil

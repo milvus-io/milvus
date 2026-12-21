@@ -78,6 +78,12 @@ type PChannelIndexManager struct {
 	wake chan struct{}
 	// steps counts the driver steps, for the tests.
 	steps atomic.Int64
+	// refreshRunning ensures at most one periodic manifest refresh task is
+	// in flight on this pchannel at a time.
+	refreshRunning atomic.Bool
+	// nextRefreshAt is the next instant the driver should submit a periodic
+	// manifest refresh pass. Owned exclusively by the driver goroutine.
+	nextRefreshAt time.Time
 
 	// opMu serializes OpenIndex, DropIndex and Close, so that the engine IO
 	// of an open happens outside mu.

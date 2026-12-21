@@ -105,9 +105,14 @@ type RecoveryManifest struct {
 // fences a flush through the pchannel meta of the streaming coordinator.
 type ManifestReader interface {
 	// GetRecoveryManifests returns the manifest pointer of every vchannel in
-	// refs, in the same order as refs. An item that fails has its own Err. The
-	// caller sends at most MaxRecoveryManifests refs in one call.
+	// refs, in the same order as refs, reading strongly from the meta store.
+	// An item that fails has its own Err. The caller sends at most
+	// MaxRecoveryManifests refs in one call.
 	GetRecoveryManifests(ctx context.Context, refs []VChannelRef) ([]RecoveryManifest, error)
+	// GetCachedManifests returns the manifest pointer of every vchannel in
+	// refs, allowing the coordinator to serve from its in-memory pointer cache.
+	// Periodic manifest refresh uses it to avoid steady-state etcd read load.
+	GetCachedManifests(ctx context.Context, refs []VChannelRef) ([]RecoveryManifest, error)
 	// ReadManifest reads the manifest body at bodyKey, the BodyKey of a
 	// RecoveryManifest. A body that does not exist or does not decode returns
 	// an error marked pkroot.ErrCorrupted.
