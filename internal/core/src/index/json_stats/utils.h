@@ -475,6 +475,9 @@ inline constexpr const char* META_KEY_NUM_ROWS = "num_rows";
 inline constexpr const char* META_KEY_NUM_SHREDDING_COLUMNS =
     "num_shredding_columns";
 inline constexpr const char* META_CURRENT_VERSION = "1";
+// Optional capability marker. Legacy writers encoded empty strings as null.
+inline constexpr const char* META_KEY_PRESERVES_EMPTY_STRINGS =
+    "preserves_empty_strings";
 
 // Generic metadata container for JSON stats
 // Supports storing various key-value pairs and can be serialized to/from JSON file
@@ -535,7 +538,8 @@ class JsonStatsMeta {
     Deserialize(const std::string& json_str);
 
     static std::unordered_map<std::string, std::set<std::string>>
-    DeserializeToKeyFieldMap(const std::string& json_str);
+    DeserializeToKeyFieldMap(const std::string& json_str,
+                             bool* preserves_empty_strings = nullptr);
 
     size_t
     GetSerializedSize() const {

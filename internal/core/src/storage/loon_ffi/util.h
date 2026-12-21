@@ -36,6 +36,11 @@
  */
 std::shared_ptr<milvus_storage::api::Properties>
 MakeInternalPropertiesFromStorageConfig(CStorageConfig c_storage_config);
+void
+SetReadBatchBytes(milvus_storage::api::Properties& properties, int64_t bytes);
+
+std::shared_ptr<milvus_storage::api::Properties>
+MakeScanProperties(const milvus_storage::api::Properties& properties);
 
 /**
  * @brief fs.root_path handed to the loon / Arrow filesystem for a storage
@@ -166,3 +171,8 @@ arrow::Status
 InitCredentialBrokerPolicy(const std::string& endpoints_json);
 arrow::Status
 CheckCredentialBrokerEndpoint(const std::string& endpoint);
+// Server-owned startup policy for External Table specs that read with this
+// process's own cloud identity (use_iam, role_arn or gcp_target_service_account
+// without a Broker). Denied until set to true.
+void
+SetExternalServerIdentityAllowed(bool allowed);

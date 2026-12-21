@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <atomic>
 #include <mutex>
 #include <regex>
 #include <cctype>
@@ -62,6 +63,7 @@ using json = nlohmann::json;
 namespace {
 std::mutex broker_policy_mutex;
 std::optional<std::unordered_set<std::string>> broker_allowed_endpoints;
+std::atomic<bool> server_identity_allowed{false};
 }  // namespace
 
 std::optional<int64_t>
@@ -459,6 +461,11 @@ CheckCredentialBrokerEndpoint(const std::string& endpoint) {
     return arrow::Status::OK();
 }
 
+void
+SetExternalServerIdentityAllowed(bool allowed) {
+    server_identity_allowed.store(allowed);
+}
+
 std::shared_ptr<milvus_storage::api::Properties>
 MakeInternalPropertiesFromStorageConfig(CStorageConfig c_storage_config) {
     auto properties_map = std::make_shared<milvus_storage::api::Properties>();
@@ -639,6 +646,25 @@ MakeInternalPropertiesFromStorageConfig(CStorageConfig c_storage_config) {
         .ApplyArrowReaderConfig(*properties_map);
 
     return properties_map;
+}
+
+void
+SetReadBatchBytes(milvus_storage::api::Properties& properties, int64_t bytes) {
+    if (bytes > 0) {
+        // The storage property accepts at most 4 GiB.
+        milvus_storage::api::SetValue(
+            properties,
+            PROPERTY_READER_RECORD_BATCH_MAX_SIZE,
+            std::to_string(std::min<int64_t>(bytes, 4LL << 30)).c_str());
+    }
+}
+
+std::shared_ptr<milvus_storage::api::Properties>
+MakeScanProperties(const milvus_storage::api::Properties& properties) {
+    auto result = std::make_shared<milvus_storage::api::Properties>(properties);
+    result->try_emplace(PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY,
+                        std::string("bytes"));
+    return result;
 }
 
 // kAllowedExtfsSpecKeys is the C++-side defense-in-depth allowlist for extfs
@@ -1205,6 +1231,12 @@ InjectExternalSpecProperties(
                         if (val.empty()) {
                             continue;
                         }
+                        // External Tables read object storage only. Layer 1
+                        // already selected it.
+                        if (key == "storage_type" && val != "remote") {
+                            return arrow::Status::Invalid(
+                                "extfs.storage_type must be \"remote\"");
+                        }
                         if (key == "credential_endpoint" ||
                             key == "azure_credential_endpoint") {
                             ARROW_ASSIGN_OR_RAISE(auto endpoint,
@@ -1271,6 +1303,16 @@ InjectExternalSpecProperties(
     const bool use_iam =
         arrow::internal::AsciiEqualsCaseInsensitive(value("use_iam"), "true");
     const bool has_target = !value("gcp_target_service_account").empty();
+    // Without a Broker, use_iam, role_arn and a GCP target all read with this
+    // process's own cloud identity. Keep in sync with Go BrokerPolicy.Validate.
+    if (broker_endpoint.empty() &&
+        (use_iam || has_target || !value("role_arn").empty()) &&
+        !server_identity_allowed.load()) {
+        return arrow::Status::Invalid(
+            "extfs.use_iam=true, extfs.role_arn and "
+            "extfs.gcp_target_service_account require a credential broker "
+            "unless common.security.allowExternalTableServerIdentity is true");
+    }
     const auto validate_token_lifetime = [&](const char* mode) {
         const auto lifetime = value("load_frequency");
         if (lifetime.empty()) {
@@ -1560,7 +1602,6 @@ InjectExternalSpecProperties(
         ARROW_RETURN_NOT_OK(validate_token_lifetime("GCP Bearer credentials"));
     }
 
-    const bool origin_only = value("storage_type") == "local";
     for (const auto* key : {PROPERTY_FS_TALON_MODE,
                             PROPERTY_FS_TALON_OPEN_ONLY,
                             PROPERTY_FS_TALON_SMALL_READ_THRESHOLD,
@@ -1573,9 +1614,7 @@ InjectExternalSpecProperties(
                                      : key;
         const auto value = PropertyValueAsString(properties, source_key);
         const auto extfs_key = ExternalFsPropertyKey(extfs_prefix, key);
-        if (origin_only) {
-            properties.erase(extfs_key);
-        } else if (value.has_value()) {
+        if (value.has_value()) {
             properties[extfs_key] = *value;
         }
     }

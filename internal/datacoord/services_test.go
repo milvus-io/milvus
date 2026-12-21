@@ -4421,6 +4421,23 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		assert.Error(t, merr.Error(resp.GetStatus()))
 	})
 
+	t.Run("schema_unavailable_is_retriable", func(t *testing.T) {
+		m, _, err := index.NewMemoryMetaWithIndex(t)
+		require.NoError(t, err)
+		result := `{"success":true,"collectionId":100,"schemaVersion":0,"segments":{"501":{"version":10}}}`
+		// The default broker returns a collection description without a schema.
+		server := newServerForCommit(t, m, nil, []byte(result))
+
+		resp, err := server.CommitBackfillResult(context.Background(), &datapb.CommitBackfillResultRequest{
+			ResultPath: "s3a://bkt/result.json",
+		})
+		require.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceUnavailable)
+		assert.True(t, resp.GetStatus().GetRetriable())
+		assert.Zero(t, resp.GetCommittedSegments())
+		assert.Equal(t, int32(1), resp.GetFailedSegments())
+	})
+
 	t.Run("schema_version_mismatch_rejected", func(t *testing.T) {
 		ctx := context.Background()
 		m, _, err := index.NewMemoryMetaWithIndex(t)
@@ -4457,7 +4474,8 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 			ResultPath: "s3a://bkt/result.json",
 		})
 		assert.NoError(t, err)
-		assert.Error(t, merr.Error(resp.GetStatus()))
+		assert.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrCollectionSchemaMismatch)
+		assert.False(t, resp.GetStatus().GetRetriable())
 		assert.Equal(t, int32(1), resp.GetTotalSegments())
 		assert.Equal(t, int32(0), resp.GetCommittedSegments())
 		assert.Equal(t, int32(1), resp.GetFailedSegments())
@@ -4528,13 +4546,13 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		jsonStr := `{
           "success": true,
           "collectionId": 100,
-          "schemaVersion": 5,
+          "schemaVersion": 0,
           "segments": {
             "504": {"version": 10, "rowCount": 1, "outputPath": "x", "manifestPaths": []}
           }
         }`
-		// First read (fast-fail) sees version 5; the second read (immediately
-		// before the batch commit) sees version 6, as if an alter/drop-function
+		// First read (fast-fail) sees version 0; the second read (immediately
+		// before the batch commit) sees version 1, as if an alter/drop-function
 		// committed between the two.
 		mockBroker := broker.NewMockBroker(t)
 		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
@@ -4542,14 +4560,14 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 				Status:         merr.Success(),
 				DbName:         "default",
 				CollectionName: "c",
-				Schema:         &schemapb.CollectionSchema{Version: 5},
+				Schema:         &schemapb.CollectionSchema{Version: 0},
 			}, nil).Once()
 		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).
 			Return(&milvuspb.DescribeCollectionResponse{
 				Status:         merr.Success(),
 				DbName:         "default",
 				CollectionName: "c",
-				Schema:         &schemapb.CollectionSchema{Version: 6},
+				Schema:         &schemapb.CollectionSchema{Version: 1},
 			}, nil).Once()
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
@@ -4566,9 +4584,8 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		assert.Contains(t, resp.GetSegmentStatuses()[0].GetReason(), "schema version")
 	})
 
-	// Schema-version fence: a result that carries no schema version (0 — legacy
-	// producer that does not stamp it) is exempt from the fence.
-	t.Run("schema_version_zero_exempt", func(t *testing.T) {
+	// A legacy producer may omit the schema version entirely.
+	t.Run("schema_version_omitted_exempt", func(t *testing.T) {
 		ctx := context.Background()
 		m, _, err := index.NewMemoryMetaWithIndex(t)
 		require.NoError(t, err)
@@ -4577,8 +4594,6 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 			StorageVersion: storage.StorageV3,
 			ManifestPath:   packed.MarshalManifestPath("/seg/503", 1),
 		}})
-		// No schemaVersion field in JSON -> 0, which must pass even though the
-		// collection is now at version 9.
 		jsonStr := `{
           "success": true,
           "collectionId": 100,
@@ -5002,6 +5017,87 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		assert.Contains(t, resp.GetSegmentStatuses()[0].GetReason(), "not greater than current")
 	})
 
+	t.Run("v3_replace_without_write_stats_invalidates_only_replaced_counts", func(t *testing.T) {
+		ctx := t.Context()
+		root := t.TempDir()
+		paramtable.Get().Save(Params.CommonCfg.StorageType.Key, "local")
+		paramtable.Get().Save(Params.LocalStorageCfg.Path.Key, root)
+		defer paramtable.Get().Reset(Params.CommonCfg.StorageType.Key)
+		defer paramtable.Get().Reset(Params.LocalStorageCfg.Path.Key)
+		base := path.Join(root, "seg805")
+		data := path.Join(base, "_data")
+		seed := &packed.ManifestUpdates{}
+		for _, col := range []string{"103", "104", "105"} {
+			seed.ColumnGroups = append(seed.ColumnGroups, packed.ColumnGroupEntry{
+				Columns: []string{col}, Format: "parquet",
+				Files: []packed.ColumnGroupFileEntry{{Path: path.Join(data, col+".parquet"), EndIndex: 250000}},
+			})
+		}
+		manifest, err := packed.CommitManifestUpdates(base, packed.ManifestEarliest, meta.CreateStorageConfig(), seed)
+		require.NoError(t, err)
+		m, _, err := index.NewMemoryMetaWithIndex(t)
+		require.NoError(t, err)
+		schema := &schemapb.CollectionSchema{Version: 7, Fields: []*schemapb.FieldSchema{
+			{FieldID: 103, DataType: schemapb.DataType_FloatVector, Nullable: true},
+			{FieldID: 104, DataType: schemapb.DataType_ArrayOfVector, ElementNullable: true},
+			{FieldID: 105, DataType: schemapb.DataType_ArrayOfVector, ElementNullable: true},
+		}}
+		mockBroker := broker.NewMockBroker(t)
+		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, int64(100)).
+			Return(&milvuspb.DescribeCollectionResponse{Status: merr.Success(), Schema: schema}, nil)
+		require.NoError(t, m.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID: 805, CollectionID: 100, State: commonpb.SegmentState_Flushed,
+			StorageVersion: storage.StorageV3, NumOfRows: 250000, ManifestPath: manifest,
+			Stats: &datapb.Statistics{
+				NullCounts:         map[int64]int64{103: 250000, 104: 0, 105: 0},
+				ValidElementCounts: map[int64]int64{104: 0, 105: 1234},
+				InsertBinlogCount:  3, InsertBinlogSize: 6000000,
+				LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
+					{GroupId: 103, FieldIds: []int64{103}, MemorySize: 1000000},
+					{GroupId: 104, FieldIds: []int64{104}, MemorySize: 2000000},
+					{GroupId: 105, FieldIds: []int64{105}, MemorySize: 3000000},
+				}},
+			},
+		}}))
+		commit := func(result string) *datapb.SegmentInfo {
+			t.Helper()
+			server := newServerForCommit(t, m, mockBroker, []byte(result))
+			resp, err := server.CommitBackfillResult(ctx, &datapb.CommitBackfillResultRequest{ResultPath: "result.json"})
+			require.NoError(t, err)
+			require.EqualValues(t, 1, resp.GetCommittedSegments(), "%v", resp.GetSegmentStatuses())
+			seg := m.GetSegment(ctx, 805)
+			persisted, err := m.Catalog.ListSegments(ctx, 100)
+			require.NoError(t, err)
+			require.Len(t, persisted, 1)
+			require.Equal(t, seg.GetManifestPath(), persisted[0].GetManifestPath())
+			require.Equal(t, seg.EnsureStats().GetNullCounts(), persisted[0].GetStats().GetNullCounts())
+			require.Equal(t, seg.EnsureStats().GetValidElementCounts(), persisted[0].GetStats().GetValidElementCounts())
+			return persisted[0]
+		}
+
+		// Field 105 already has the requested file. Its counts must survive this partial replay.
+		before := m.GetSegment(ctx, 805)
+		result := fmt.Sprintf(`{"success":true,"collectionId":100,"schemaVersion":7,"segments":{"805":{"rowCount":250000,"ops":[
+			{"type":"replace","columns":["103"],"format":"parquet","files":[{"path":%q,"endIndex":250000}]},
+			{"type":"replace","columns":["104"],"format":"parquet","files":[{"path":%q,"endIndex":250000}]},
+			{"type":"replace","columns":["105"],"format":"parquet","files":[{"path":%q,"endIndex":250000}]}
+		]}}}`, path.Join(data, "new103.parquet"), path.Join(data, "new104.parquet"), path.Join(data, "105.parquet"))
+		updated := commit(result)
+		require.NotEqual(t, manifest, updated.GetManifestPath())
+		require.EqualValues(t, 250000, before.GetStats().GetNullCounts()[103])
+		require.Equal(t, map[int64]int64{105: 0}, updated.Stats.NullCounts)
+		require.Equal(t, map[int64]int64{105: 1234}, updated.Stats.ValidElementCounts)
+		require.Equal(t, updated.GetManifestPath(), commit(result).GetManifestPath())
+
+		// A measured replacement installs its explicit zero instead of invalidating it.
+		_, version, err := packed.UnmarshalManifestPath(updated.GetManifestPath())
+		require.NoError(t, err)
+		measured := fmt.Sprintf(`{"success":true,"collectionId":100,"schemaVersion":7,"statsContractVersion":1,"segments":{"805":{"rowCount":250000,
+			"ops":[{"type":"replace","columns":["103"],"format":"parquet","files":[{"path":%[1]q,"endIndex":250000}]}],
+			"writeStats":{"baseVersion":%[2]d,"groups":[{"fieldIds":[103],"format":"parquet","files":[{"path":%[1]q,"endIndex":250000,"memorySize":32000000,"fields":{"103":{"nullCount":0}}}]}]}}}}`, path.Join(data, "measured.parquet"), version)
+		require.Equal(t, map[int64]int64{103: 0, 105: 0}, commit(measured).GetStats().GetNullCounts())
+	})
+
 	t.Run("v3_measured_add_retires_fake_finished_nullable_index", func(t *testing.T) {
 		ctx := context.Background()
 		localRoot := t.TempDir()
@@ -5024,7 +5120,7 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		m, dm, err := index.NewMemoryMetaWithIndex(t)
 		require.NoError(t, err)
 		mockBroker := broker.NewMockBroker(t)
-		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, int64(100)).Return(&milvuspb.DescribeCollectionResponse{Status: merr.Success(), Schema: &schemapb.CollectionSchema{Version: 7, Fields: []*schemapb.FieldSchema{{FieldID: 105, Name: "v", DataType: schemapb.DataType_FloatVector, Nullable: true}}}}, nil)
+		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, int64(100)).Return(&milvuspb.DescribeCollectionResponse{Status: merr.Success(), Schema: &schemapb.CollectionSchema{Version: 0, Fields: []*schemapb.FieldSchema{{FieldID: 105, Name: "v", DataType: schemapb.DataType_FloatVector, Nullable: true}}}}, nil)
 		require.NoError(t, m.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 			ID: 803, CollectionID: 100, State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3,
 			NumOfRows: 100000, ManifestPath: manifest, Stats: &datapb.Statistics{InsertBinlogCount: 1, InsertBinlogSize: 4000000, LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 7, FieldIds: []int64{101}, MemorySize: 4000000}}}},
@@ -5032,7 +5128,7 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 100, FieldID: 105, IndexID: 10, IndexName: "vec"}))
 		require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{CollectionID: 100, SegmentID: 803, IndexID: 10, BuildID: 500, IndexState: commonpb.IndexState_Finished}))
 		dataFile := path.Join(base, "_data", "vec.parquet")
-		result := fmt.Sprintf(`{"success":true,"collectionId":100,"schemaVersion":7,"statsContractVersion":1,"segments":{"803":{"rowCount":100000,
+		result := fmt.Sprintf(`{"success":true,"collectionId":100,"schemaVersion":0,"statsContractVersion":1,"segments":{"803":{"rowCount":100000,
             "ops":[{"type":"add","columns":["105"],"format":"parquet","files":[{"path":%[1]q,"endIndex":100000}]}],
             "writeStats":{"baseVersion":1,"groups":[{"fieldIds":[105],"format":"parquet","files":[{"path":%[1]q,"endIndex":100000,"memorySize":51200000,"fields":{"105":{"nullCount":0}}}]}]}}}}`, dataFile)
 		server := newServerForCommit(t, m, mockBroker, []byte(result))

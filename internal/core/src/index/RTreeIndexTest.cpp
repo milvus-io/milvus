@@ -498,7 +498,7 @@ TEST_F(RTreeIndexTest, Build_ConfigAndMetaJson) {
     // Prepare one insert file via storage pipeline
     std::vector<std::string> wkbs = {CreateWkbFromWkt("POINT(0 0)"),
                                      CreateWkbFromWkt("POINT(1 1)")};
-    auto remote_file = (temp_path_.get() / "geom.parquet").string();
+    auto remote_file = (temp_path_.get() / "1").string();
     WriteGeometryInsertFile(chunk_manager_, field_meta_, remote_file, wkbs);
     milvus::storage::FileManagerContext ctx(
         field_meta_, index_meta_, chunk_manager_, fs_);
@@ -571,7 +571,7 @@ TEST_F(RTreeIndexTest, Build_EndToEnd_FromInsertFiles) {
     // prepare remote file via InsertData serialization
     std::vector<std::string> wkbs = {CreateWkbFromWkt("POINT(0 0)"),
                                      CreateWkbFromWkt("POINT(2 2)")};
-    auto remote_file = (temp_path_.get() / "geom3.parquet").string();
+    auto remote_file = (temp_path_.get() / "1").string();
     WriteGeometryInsertFile(chunk_manager_, field_meta_, remote_file, wkbs);
 
     milvus::storage::FileManagerContext ctx(
@@ -609,7 +609,7 @@ TEST_F(RTreeIndexTest, Build_Upload_Load_LargeDataset) {
     }
 
     // Write one insert file into remote storage
-    auto remote_file = (temp_path_.get() / "geom_large.parquet").string();
+    auto remote_file = (temp_path_.get() / "1").string();
     WriteGeometryInsertFile(chunk_manager_, field_meta_, remote_file, wkbs);
 
     // Build from insert_files (not using BuildWithRawDataForUT)
@@ -663,7 +663,7 @@ TEST_F(RTreeIndexTest, Build_BulkLoad_Nulls_And_BadWKB) {
     wkbs[3].resize(wkbs[3].size() / 2);
 
     // write to remote storage file (chunk manager's root directory)
-    auto remote_file = (temp_path_.get() / "geom_bulk.parquet").string();
+    auto remote_file = (temp_path_.get() / "1").string();
     WriteGeometryInsertFile(chunk_manager_, field_meta_, remote_file, wkbs);
 
     // build (default to bulk load)
@@ -960,7 +960,7 @@ TEST_F(RTreeIndexTest, GIS_Index_Exact_Filtering) {
     // build geometry R-Tree index files and load into sealed
     // Write a single parquet for geometry to simulate build input
     // wkbs already prepared above
-    auto remote_file = (temp_path_.get() / "rtree_e2e.parquet").string();
+    auto remote_file = (temp_path_.get() / "1").string();
     WriteGeometryInsertFile(chunk_manager_, field_meta_, remote_file, wkbs);
 
     // build index files by invoking RTreeIndex::Build
@@ -1121,7 +1121,7 @@ TEST_F(RTreeIndexTest, GIS_SplitFusion_Equivalence_Indexed) {
     fusion_field_meta.field_schema.set_data_type(
         ::milvus::proto::schema::DataType::Geometry);
     milvus::storage::IndexMeta fusion_index_meta{1, 200, 1, 1};
-    auto remote_file = (temp_path_.get() / "rtree_fusion.parquet").string();
+    auto remote_file = (temp_path_.get() / "1").string();
     WriteGeometryInsertFile(
         chunk_manager_, fusion_field_meta, remote_file, wkbs);
     milvus::storage::FileManagerContext fm_ctx(
@@ -1312,7 +1312,7 @@ TEST_F(RTreeIndexTest, GIS_Index_Refine_ToleratesUnparseableCandidate) {
     bad_field_meta.field_schema.set_data_type(
         ::milvus::proto::schema::DataType::Geometry);
     milvus::storage::IndexMeta bad_index_meta{1, 300, 1, 1};
-    auto remote_file = (temp_path_.get() / "rtree_bad_refine.parquet").string();
+    auto remote_file = (temp_path_.get() / "1").string();
     WriteGeometryInsertFile(chunk_manager_, bad_field_meta, remote_file, wkbs);
     milvus::storage::FileManagerContext fm_ctx(
         bad_field_meta, bad_index_meta, chunk_manager_, fs_);
@@ -2349,7 +2349,7 @@ TEST_F(RTreeIndexTest, GIS_DWithin_IndexPathMatchesRawPath) {
     // path (empty rows get the placeholder MBR there).
     // Distinct field/index ids: the build temp dir is process-global and keyed
     // by them (see QueryBadAllocIsClassifiedAsMemAllocateFailed).
-    auto remote_file = (temp_path_.get() / "rtree_dwithin.parquet").string();
+    auto remote_file = (temp_path_.get() / "1").string();
     milvus::storage::FieldDataMeta dw_field_meta{1, 1, 1, 54138};
     dw_field_meta.field_schema.set_data_type(
         ::milvus::proto::schema::DataType::Geometry);

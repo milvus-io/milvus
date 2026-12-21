@@ -32,6 +32,20 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+func TestMinioConfigConnectionDefaults(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	var params MinioConfig
+	params.Init(base)
+	assert.Equal(t, 250, params.MaxConnections.GetAsInt())
+	assert.EqualValues(t, 250, params.CRTQueueSizes.GetAsUint32())
+
+	require.NoError(t, base.Save("minio.crt_queues_size", "180"))
+	assert.EqualValues(t, 180, params.CRTQueueSizes.GetAsUint32())
+	require.NoError(t, base.Save("minio.crt_queue_sizes", "125"))
+	assert.EqualValues(t, 125, params.CRTQueueSizes.GetAsUint32())
+}
+
 func TestMinioConfig_MultipartCopyThreshold(t *testing.T) {
 	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files([]string{}))
 	t.Cleanup(base.mgr.Close)

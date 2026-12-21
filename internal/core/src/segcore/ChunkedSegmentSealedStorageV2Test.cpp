@@ -103,8 +103,10 @@
 #include "segcore/storagev2translator/SystemIndexTranslator.h"
 #include "segcore/storagev1translator/ChunkTranslator.h"
 #include "storage/FileManager.h"
+#include "storage/ThreadPool.h"
 #include "storage/Types.h"
 #include "storage/loon_ffi/property_singleton.h"
+#include "storage/LoadPriority.h"
 #include "storage/loon_ffi/util.h"
 #include "test_utils/Constants.h"
 #include "test_utils/DataGen.h"
@@ -1599,7 +1601,7 @@ TEST_P(TestLazyManifest, UnsortedPkInPreservesQueryLoadPriority) {
                     EXPECT_NE(ctx, nullptr);
                     if (ctx)
                         EXPECT_EQ(ctx->runtime_load_priority,
-                                  proto::common::LoadPriority::HIGH);
+                                  milvus::kUrgentRuntimeLoadPriority);
                 } else {
                     EXPECT_TRUE(ctx == nullptr ||
                                 !ctx->runtime_load_priority.has_value());
@@ -2934,6 +2936,23 @@ TEST(LazyManifest, ExternalMappedColumnsStayColdUntilRead) {
     info.set_manifest_path(data.ManifestPathJson());
     segment->SetLoadInfo(info);
     milvus::tracer::TraceContext trace_ctx;
+    {
+        // The group's single preopen fails on the missing footer. No field
+        // tasks should run before the retry with lazy loading enabled.
+        LazyColumnGroupGuard regular(false);
+        int submitted = 0;
+        milvus::ThreadPool::SubmitHook hook =
+            [&](milvus::ThreadPool::SubmitPhase phase) {
+                if (phase == milvus::ThreadPool::SubmitPhase::kBeforeEnqueue) {
+                    ++submitted;
+                }
+            };
+        milvus::ThreadPool::SetSubmitHookForTest(&hook);
+        auto reset_hook = folly::makeGuard(
+            [] { milvus::ThreadPool::SetSubmitHookForTest(nullptr); });
+        EXPECT_THROW(segment->Load(trace_ctx, nullptr), SegcoreError);
+        EXPECT_EQ(submitted, 1);
+    }
     ASSERT_NO_THROW(segment->Load(trace_ctx, nullptr));
     auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
     ASSERT_NE(sealed, nullptr);
@@ -4497,6 +4516,8 @@ TEST(LazyManifest, OrdinaryStructAddedChildRequiresRefreshedManifest) {
     ASSERT_TRUE(segment.HasFieldInLoadedManifest(FieldId(201)));
     ASSERT_FALSE(segment.HasFieldInLoadedManifest(FieldId(202)));
     ASSERT_FALSE(segment.HasFieldInLoadedManifest(FieldId(203)));
+    auto before_refresh =
+        segment.ToPublishedState(segment.CaptureReadSnapshot());
     auto expect_child = [&](int64_t id, int64_t expected) {
         int64_t offset = 0;
         auto result = segment.bulk_subscript(nullptr, FieldId(id), &offset, 1);
@@ -4554,6 +4575,12 @@ TEST(LazyManifest, OrdinaryStructAddedChildRequiresRefreshedManifest) {
     segment.Reopen(&ctx, info);
     EXPECT_TRUE(segment.HasFieldInLoadedManifest(FieldId(202)));
     EXPECT_TRUE(segment.HasFieldInLoadedManifest(FieldId(203)));
+    EXPECT_TRUE(segment.HasFieldInLoadedManifestFromState(*before_refresh,
+                                                          FieldId(201)));
+    EXPECT_FALSE(segment.HasFieldInLoadedManifestFromState(*before_refresh,
+                                                           FieldId(202)));
+    EXPECT_FALSE(segment.HasFieldInLoadedManifestFromState(*before_refresh,
+                                                           FieldId(203)));
     expect_child(201, 11);
     expect_child(202, 12);
 

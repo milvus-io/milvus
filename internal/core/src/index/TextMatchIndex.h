@@ -77,6 +77,9 @@ class TextMatchIndex : public InvertedIndexTantivy<std::string> {
     Build(const Config& config = {}) override;
 
     void
+    BuildFromArrow(arrow::RecordBatchReader& reader, int64_t rows);
+
+    void
     BuildWithFieldData(const std::vector<FieldDataPtr>& field_datas) override;
 
     void

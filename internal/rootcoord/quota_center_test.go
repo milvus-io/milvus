@@ -1993,3 +1993,41 @@ func TestDatabaseForceDenyDDL(t *testing.T) {
 		}
 	})
 }
+
+func TestQuotaCenterWatchQuotaAndLimitInitializesDiskQuotaScopes(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	nodeID := paramtable.GetStringNodeID()
+
+	for key, value := range map[string]string{
+		pt.QuotaConfig.DiskProtectionEnabled.Key:  "true",
+		pt.QuotaConfig.DiskQuota.Key:              "2048",
+		pt.QuotaConfig.DiskQuotaPerDB.Key:         "1024",
+		pt.QuotaConfig.DiskQuotaPerCollection.Key: "512",
+		pt.QuotaConfig.DiskQuotaPerPartition.Key:  "256",
+	} {
+		require.NoError(t, pt.Save(key, value))
+		defer pt.Reset(key)
+	}
+
+	scopes := []string{"cluster", "db", "collection", "partition"}
+	for _, scope := range scopes {
+		metrics.DiskQuota.DeleteLabelValues(nodeID, scope)
+	}
+
+	meta := mockrootcoord.NewIMetaTable(t)
+	quotaCenter := NewQuotaCenter(proxyutil.NewMockProxyClientManager(t), mocks.NewMixCoord(t), newMockTsoAllocator(), meta)
+	quotaCenter.watchQuotaAndLimit()
+
+	want := map[string]float64{
+		"cluster":    pt.QuotaConfig.DiskQuota.GetAsFloat(),
+		"db":         pt.QuotaConfig.DiskQuotaPerDB.GetAsFloat(),
+		"collection": pt.QuotaConfig.DiskQuotaPerCollection.GetAsFloat(),
+		"partition":  pt.QuotaConfig.DiskQuotaPerPartition.GetAsFloat(),
+	}
+	// A gauge that was never set reads 0, so require a non-zero partition quota.
+	require.NotZero(t, want["partition"])
+	for _, scope := range scopes {
+		assert.Equal(t, want[scope], testutil.ToFloat64(metrics.DiskQuota.WithLabelValues(nodeID, scope)), scope)
+	}
+}

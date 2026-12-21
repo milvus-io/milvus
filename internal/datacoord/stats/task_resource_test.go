@@ -20,11 +20,14 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -32,15 +35,81 @@ import (
 func TestTaskResource_Stats(t *testing.T) {
 	paramtable.Init()
 	mt := taskresource.NewFixtureMeta(false)
-	// No field in the fixture schema has text match enabled, so the sub job
-	// targets nothing specific and the whole segment is charged.
 	st := newStatsTask(&indexpb.StatsTask{CollectionID: 1, SegmentID: 3, TaskID: 7, SubJobType: indexpb.StatsSubJob_TextIndexJob}, 1, mt, nil, nil, nil, nil)
-	assert.Equal(t, taskresource.Stats(taskresource.FixtureSegmentSize), st.GetTaskResource())
-	assert.Equal(t, taskresource.Stats(taskresource.FixtureSegmentSize), st.GetTaskResource()) // cached
+	assert.Equal(t, taskcommon.Resource{CPU: 2, Memory: 1 << 30}, st.GetTaskResource())
+	assert.Equal(t, taskcommon.Resource{CPU: 2, Memory: 1 << 30}, st.GetTaskResource()) // cached
 
 	orphan := newStatsTask(&indexpb.StatsTask{CollectionID: 1, SegmentID: 999, TaskID: 8}, 1, mt, nil, nil, nil, nil)
 	assert.Equal(t, taskresource.Default(), orphan.GetTaskResource())
 	assert.Equal(t, taskresource.Default(), orphan.GetTaskResource())
+}
+
+func TestTaskResource_JSONDictionary(t *testing.T) {
+	paramtable.Init()
+	schema := taskresource.FixtureSchema()
+	for _, id := range []int64{101, 102} {
+		field := typeutil.GetFieldByID(schema, id)
+		field.DataType = schemapb.DataType_JSON
+		field.TypeParams = nil
+	}
+	require.Len(t, taskresource.StatsTargetFields(schema, indexpb.StatsSubJob_JsonKeyIndexJob), 2)
+	for _, tc := range []struct {
+		fieldSize, wantMemory int64
+	}{
+		{128 << 20, 1 << 30},
+		{384 << 20, 1536 << 20},
+	} {
+		mt := taskresource.NewFixtureMeta(false)
+		taskresource.PutFixtureSchema(mt, schema)
+		taskresource.UpdateFixtureSegment(mt, func(seg *datapb.SegmentInfo) {
+			seg.Stats.InsertBinlogSize = 2 * tc.fieldSize
+			seg.Stats.LoadResource = &datapb.LoadResourceStatistics{
+				ColumnGroups: []*datapb.ColumnGroupStatistics{
+					{GroupId: 101, MemorySize: tc.fieldSize},
+					{GroupId: 102, MemorySize: tc.fieldSize},
+				},
+			}
+		})
+		st := newStatsTask(&indexpb.StatsTask{
+			CollectionID: 1, SegmentID: 3, TaskID: 7, SubJobType: indexpb.StatsSubJob_JsonKeyIndexJob,
+		}, 1, mt, nil, nil, nil, nil)
+		assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: tc.wantMemory}, st.GetTaskResource())
+	}
+}
+
+func TestTaskResource_SortDictionary(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	key := params.CommonCfg.EnabledJSONKeyStats.Key
+	defer params.Reset(key)
+	require.NoError(t, params.Save(key, "true"))
+	for _, tc := range []struct {
+		name       string
+		size, want int64
+		isJSON     bool
+	}{
+		{"text small", 100, 1024, false},
+		{"text large", 768, 1536, false},
+		{"JSON small", 400, 1024, true},
+		{"JSON large", 768, 1536, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mt := taskresource.NewFixtureMeta(false)
+			schema := taskresource.FixtureSchema()
+			field := typeutil.GetFieldByID(schema, 102)
+			if tc.isJSON {
+				field.DataType = schemapb.DataType_JSON
+			} else {
+				field.TypeParams = append(field.TypeParams,
+					&commonpb.KeyValuePair{Key: "enable_match", Value: "true"},
+					&commonpb.KeyValuePair{Key: "enable_analyzer", Value: "true"})
+			}
+			taskresource.PutFixtureSchema(mt, schema)
+			taskresource.UpdateFixtureSegment(mt, func(seg *datapb.SegmentInfo) { seg.Stats.InsertBinlogSize = tc.size << 20 })
+			st := newStatsTask(&indexpb.StatsTask{CollectionID: 1, SegmentID: 3, TaskID: 7, SubJobType: indexpb.StatsSubJob_Sort}, 1, mt, nil, nil, nil, nil)
+			assert.Equal(t, taskcommon.Resource{CPU: 4, Memory: tc.want << 20}, st.GetTaskResource())
+		})
+	}
 }
 
 // TestTaskResource_StatsTargetsFields: a text-match stats task reads only the
@@ -48,8 +117,7 @@ func TestTaskResource_Stats(t *testing.T) {
 // dominates the segment.
 func TestTaskResource_StatsTargetsFields(t *testing.T) {
 	paramtable.Init()
-	// bigFamilyMeta, so that the field price clears the floor and is
-	// distinguishable from the whole-segment price.
+	// The whole segment exceeds the dictionary floor, the text column does not.
 	mt := taskresource.NewFixtureMeta(true)
 	schema := taskresource.FixtureSchema()
 	str := typeutil.GetFieldByID(schema, 102)
@@ -60,10 +128,13 @@ func TestTaskResource_StatsTargetsFields(t *testing.T) {
 
 	st := newStatsTask(&indexpb.StatsTask{CollectionID: 1, SegmentID: 3, TaskID: 7, SubJobType: indexpb.StatsSubJob_TextIndexJob}, 1, mt, nil, nil, nil, nil)
 	// No binlogs in meta: the varchar's schema bound, max_length plus the
-	// Arrow offset, 68 bytes a row.
-	assert.Equal(t, taskresource.Stats(taskresource.BigFixtureRows*68), st.GetTaskResource())
-	assert.Equal(t, taskresource.Stats(taskresource.BigFixtureRows*68), st.GetTaskResource()) // cached
-	assert.Less(t, st.GetTaskResource().Memory, taskresource.Stats(taskresource.BigFixtureRows*(taskresource.SystemFieldsBytesPerRow+8+512+64)).Memory)
+	// Arrow offset, 68 bytes a row. Admission applies the floor afterward.
+	input, readBasis := taskresource.StatsInputSizes(mt.Segments.GetSegment(3), schema, st.GetSubJobType())
+	assert.EqualValues(t, taskresource.BigFixtureRows*68, input)
+	assert.Equal(t, input, readBasis)
+	assert.Equal(t, taskcommon.Resource{CPU: 2, Memory: 1 << 30}, st.GetTaskResource())
+	assert.Equal(t, taskcommon.Resource{CPU: 2, Memory: 1 << 30}, st.GetTaskResource()) // cached
+	assert.Less(t, st.GetTaskResource().Memory, 2*taskresource.BigFixtureSegmentSize)
 }
 
 // TestTaskResource_StatsSchemaCacheMiss: without a schema the targeted fields
@@ -72,7 +143,6 @@ func TestTaskResource_StatsTargetsFields(t *testing.T) {
 func TestTaskResource_StatsSchemaCacheMiss(t *testing.T) {
 	paramtable.Init()
 	mt := taskresource.NewFixtureMeta(true)
-	segmentSize := taskresource.BigFixtureRows * (taskresource.SystemFieldsBytesPerRow + 8 + 512 + 64)
 	schema := taskresource.FixtureSchema()
 	str := typeutil.GetFieldByID(schema, 102)
 	str.TypeParams = append(str.TypeParams,
@@ -81,11 +151,11 @@ func TestTaskResource_StatsSchemaCacheMiss(t *testing.T) {
 	taskresource.DropFixtureSchema(mt)
 
 	st := newStatsTask(&indexpb.StatsTask{CollectionID: 1, SegmentID: 3, TaskID: 7, SubJobType: indexpb.StatsSubJob_TextIndexJob}, 1, mt, nil, nil, nil, nil)
-	assert.Equal(t, taskresource.Stats(segmentSize), st.GetTaskResource())
-	assert.Equal(t, taskresource.Stats(segmentSize), st.GetTaskResource())
+	assert.Equal(t, taskcommon.Resource{CPU: 2, Memory: 2 * taskresource.BigFixtureSegmentSize}, st.GetTaskResource())
+	assert.Equal(t, taskcommon.Resource{CPU: 2, Memory: 2 * taskresource.BigFixtureSegmentSize}, st.GetTaskResource())
 
 	taskresource.PutFixtureSchema(mt, schema)
-	assert.Equal(t, taskresource.Stats(taskresource.BigFixtureRows*68), st.GetTaskResource())
+	assert.Equal(t, taskcommon.Resource{CPU: 2, Memory: 1 << 30}, st.GetTaskResource())
 }
 
 // TestTaskResource_StatsUnsizedSegment covers a segment with neither Stats nor
