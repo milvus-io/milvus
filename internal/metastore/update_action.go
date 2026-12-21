@@ -18,6 +18,7 @@ package metastore
 
 import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 )
 
 // ActionType classifies the intent of an UpdateAction.
@@ -51,6 +52,17 @@ type CollectionEntry struct {
 	Collection *model.Collection
 }
 
+// ClusterDeltaLedgerEntry targets a ClusterScope's pure inline double-buffered
+// delta ledger (or a collection/partition prefix for ActionDelete when PrefixOnly is set).
+type ClusterDeltaLedgerEntry struct {
+	Scope          *clusteringpb.ClusterScope
+	Ledger         *clusteringpb.ClusterDeltaLedgerProto
+	ExpectedLedger *clusteringpb.ClusterDeltaLedgerProto // non-nil when ConditionalCAS == true and key must match
+	ConditionalCAS bool                                  // if true: ExpectedLedger==nil -> predicates.KeyNotExist(key); ExpectedLedger!=nil -> predicates.ValueEqual(key, expectedBytes)
+	CollectionID   int64
+	PartitionID    int64
+	PrefixOnly     bool
+}
 // UpdateAction is a single composable write against a metastore catalog,
 // applied via that catalog's composite Update. Entry is what to write: a
 // value of a registered ModelType, a Subtree, or a typed entry
@@ -144,4 +156,41 @@ func CreateCollection(coll *model.Collection) UpdateAction {
 // DropCollection returns an UpdateAction that drops coll.
 func DropCollection(coll *model.Collection) UpdateAction {
 	return UpdateAction{Type: ActionDelete, Entry: CollectionEntry{Collection: coll}}
+}
+
+// SaveClusterDeltaLedger returns a commit-marked UpdateAction that persists a
+// ClusterScope's pure inline double-buffered delta ledger atomically with its DataView.
+func SaveClusterDeltaLedger(scope *clusteringpb.ClusterScope, ledger *clusteringpb.ClusterDeltaLedgerProto) UpdateAction {
+	return UpdateAction{Type: ActionUpdate, Entry: ClusterDeltaLedgerEntry{Scope: scope, Ledger: ledger}}
+}
+
+// SaveClusterDeltaLedgerCAS returns a conditional UpdateAction guarded by an Etcd
+// transaction predicate (KeyNotExist when expected == nil, ValueEqual when expected != nil)
+// so DataView + ClusterDeltaLedger execute in one atomic non-chunked transaction.
+func SaveClusterDeltaLedgerCAS(scope *clusteringpb.ClusterScope, expected, next *clusteringpb.ClusterDeltaLedgerProto) UpdateAction {
+	return UpdateAction{
+		Type: ActionUpdate,
+		Entry: ClusterDeltaLedgerEntry{
+			Scope:          scope,
+			Ledger:         next,
+			ExpectedLedger: expected,
+			ConditionalCAS: true,
+		},
+	}
+}
+
+// DeleteClusterDeltaLedger returns a commit-marked UpdateAction that removes a
+// ClusterScope's delta ledger record.
+func DeleteClusterDeltaLedger(scope *clusteringpb.ClusterScope) UpdateAction {
+	return UpdateAction{Type: ActionDelete, Entry: ClusterDeltaLedgerEntry{Scope: scope}}
+}
+
+// DeleteCollectionClusterDeltaLedgers removes all cluster delta ledgers under collectionID.
+func DeleteCollectionClusterDeltaLedgers(collectionID int64) UpdateAction {
+	return UpdateAction{Type: ActionDelete, Entry: ClusterDeltaLedgerEntry{CollectionID: collectionID, PrefixOnly: true}}
+}
+
+// DeletePartitionClusterDeltaLedgers removes all cluster delta ledgers under (collectionID, partitionID).
+func DeletePartitionClusterDeltaLedgers(collectionID, partitionID int64) UpdateAction {
+	return UpdateAction{Type: ActionDelete, Entry: ClusterDeltaLedgerEntry{CollectionID: collectionID, PartitionID: partitionID, PrefixOnly: true}}
 }

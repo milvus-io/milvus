@@ -18,12 +18,15 @@ package model
 
 import (
 	"fmt"
+	"slices"
 
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/json"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
 // SegmentChangeState is the lifecycle state of a SegmentChangeGroup.
@@ -84,6 +87,7 @@ const (
 	SegmentChangeSourceCopySegment
 	SegmentChangeSourceExternalRefresh
 	SegmentChangeSourceCDCReplicated
+	SegmentChangeSourceClusterShuffle
 )
 
 // PreservesLogicalData reports whether publication only replaces the physical layout.
@@ -118,9 +122,89 @@ func (s SegmentChangeSource) String() string {
 		return "ExternalRefresh"
 	case SegmentChangeSourceCDCReplicated:
 		return "CDCReplicated"
+	case SegmentChangeSourceClusterShuffle:
+		return "ClusterShuffle"
 	default:
 		return fmt.Sprintf("SegmentChangeSource(%d)", int32(s))
 	}
+}
+
+// ClusterChangeState encapsulates post-hoc ClusterShuffleCompaction publication metadata on a SegmentChangeGroup.
+type ClusterChangeState struct {
+	BaseSnapshotVersion int64                            `json:"baseSnapshotVersion,omitempty"`
+	ExpectedSnapshot    *clusteringpb.ClusterSnapshotRef `json:"expectedSnapshot,omitempty"`
+	SpecialGroupID      int64                            `json:"specialGroupId,omitempty"`
+	RepairGroupIDs      []int64                          `json:"repairGroupIds,omitempty"`
+}
+
+// ClusterDeltaCommit carries pure inline committed CompactionDelta log ID and per-group physical
+// signed row/null deltas attached to any SegmentChangeGroup (ClusterShuffle or L2 Mix/Sort/BumpSchema).
+type ClusterDeltaCommit struct {
+	Scope               *clusteringpb.ClusterScope `json:"scope,omitempty"`
+	BaseSnapshotVersion int64                      `json:"baseSnapshotVersion,omitempty"`
+	AnalyzeVersion      int64                      `json:"analyzeVersion,omitempty"`
+	DeltaLogID          int64                      `json:"deltaLogId,omitempty"`
+	ExtraDeltaLogIDs    []int64                    `json:"extraDeltaLogIds,omitempty"`
+	GroupRowDeltas      map[int64]int64            `json:"groupRowDeltas,omitempty"`
+	ChangedRows         int64                      `json:"changedRows,omitempty"`
+}
+
+func (d *ClusterDeltaCommit) AllDeltaLogIDs() []int64 {
+	if d == nil {
+		return nil
+	}
+	var out []int64
+	if d.DeltaLogID > 0 {
+		out = append(out, d.DeltaLogID)
+	}
+	for _, id := range d.ExtraDeltaLogIDs {
+		if id > 0 && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func (d *ClusterDeltaCommit) Clone() *ClusterDeltaCommit {
+	if d == nil {
+		return nil
+	}
+	out := &ClusterDeltaCommit{
+		BaseSnapshotVersion: d.BaseSnapshotVersion,
+		AnalyzeVersion:      d.AnalyzeVersion,
+		DeltaLogID:          d.DeltaLogID,
+		ExtraDeltaLogIDs:    slices.Clone(d.ExtraDeltaLogIDs),
+		ChangedRows:         d.ChangedRows,
+	}
+	if d.Scope != nil {
+		out.Scope = proto.Clone(d.Scope).(*clusteringpb.ClusterScope)
+	}
+	if len(d.GroupRowDeltas) > 0 {
+		out.GroupRowDeltas = make(map[int64]int64, len(d.GroupRowDeltas))
+		for k, v := range d.GroupRowDeltas {
+			out.GroupRowDeltas[k] = v
+		}
+	}
+	return out
+}
+
+func (c *ClusterChangeState) Scope() *clusteringpb.ClusterScope {
+	if c == nil {
+		return nil
+	}
+	return c.ExpectedSnapshot.GetScope()
+}
+
+func (c *ClusterChangeState) Clone() *ClusterChangeState {
+	if c == nil {
+		return nil
+	}
+	out := *c
+	if c.ExpectedSnapshot != nil {
+		out.ExpectedSnapshot = proto.Clone(c.ExpectedSnapshot).(*clusteringpb.ClusterSnapshotRef)
+	}
+	out.RepairGroupIDs = slices.Clone(c.RepairGroupIDs)
+	return &out
 }
 
 // SegmentChangeGroup is one atomic publication unit of batch segment changes.
@@ -145,6 +229,8 @@ type SegmentChangeGroup struct {
 	// completion path may replace NewSegmentIDs, recording the durable lineage.
 	InitialSegmentIDs []int64                        `json:"initialSegmentIds,omitempty"`
 	SortJobs          map[int64]SegmentChangeSortJob `json:"sortJobs,omitempty"`
+	Cluster           *ClusterChangeState            `json:"cluster,omitempty"`
+	ClusterDelta      *ClusterDeltaCommit            `json:"clusterDelta,omitempty"`
 	// Publication side effects belong to the group, so restart can finish them
 	// without reconstructing a producer task or exposing the segments first.
 	PartitionStats *datapb.PartitionStatsInfo `json:"partitionStats,omitempty"`
@@ -180,12 +266,18 @@ type SegmentChangeGroup struct {
 	FailReason   string `json:"failReason"`
 }
 
+func (g *SegmentChangeGroup) HasCluster() bool {
+	return g != nil && g.Cluster != nil
+}
+
 // Clone returns a deep copy of the group.
 func (g *SegmentChangeGroup) Clone() *SegmentChangeGroup {
 	if g == nil {
 		return nil
 	}
 	clone := *g
+	clone.Cluster = g.Cluster.Clone()
+	clone.ClusterDelta = g.ClusterDelta.Clone()
 	clone.NewSegmentIDs = append([]int64(nil), g.NewSegmentIDs...)
 	clone.InitialSegmentIDs = append([]int64(nil), g.InitialSegmentIDs...)
 	if g.SortJobs != nil {
@@ -371,6 +463,11 @@ func (g *SegmentChangeGroup) Validate() error {
 	if g.PreserveMemberTimestamps && g.Source != SegmentChangeSourceCopySegment {
 		return merr.WrapErrDataIntegrityMsg("unexpected timestamp preservation policy in group %d", g.GroupID)
 	}
+	if g.Cluster != nil {
+		if err := g.validateCluster(g.Cluster); err != nil {
+			return err
+		}
+	}
 	if g.PartitionStats != nil && (g.Source != SegmentChangeSourceClustering || g.PartitionStats.GetCollectionID() != g.CollectionID || g.PartitionStats.GetPartitionID() != g.PartitionID || g.PartitionStats.GetVersion() != g.SourceJobID || g.PartitionStats.GetVChannel() != g.VChannel) {
 		return merr.WrapErrDataIntegrityMsg("invalid partition stats identity in group %d", g.GroupID)
 	}
@@ -395,6 +492,26 @@ func (g *SegmentChangeGroup) Validate() error {
 			return merr.WrapErrDataIntegrityMsg("segment change group %d segment %d is both new and superseded", g.GroupID, id)
 		}
 		seen[id] = struct{}{}
+	}
+	return nil
+}
+
+func (g *SegmentChangeGroup) validateCluster(c *ClusterChangeState) error {
+	if g.SourceJobID <= 0 {
+		return merr.WrapErrDataIntegrityMsg("unexpected cluster publication source job in group %d", g.GroupID)
+	}
+	if g.Source != SegmentChangeSourceClusterShuffle && g.Source != SegmentChangeSourceClustering {
+		return merr.WrapErrDataIntegrityMsg("unexpected shuffle cluster source in group %d", g.GroupID)
+	}
+	if c.ExpectedSnapshot == nil || !metautil.MatchesClusterStatsSnapshotPath(c.ExpectedSnapshot) {
+		return merr.WrapErrDataIntegrityMsg("shuffle cluster group %d has invalid expected snapshot", g.GroupID)
+	}
+	scope := c.Scope()
+	if scope == nil || scope.GetCollectionId() != g.CollectionID || scope.GetPartitionId() != g.PartitionID || scope.GetChannel() != g.VChannel || scope.GetFieldId() <= 0 {
+		return merr.WrapErrDataIntegrityMsg("cluster publication scope mismatches group %d", g.GroupID)
+	}
+	if c.BaseSnapshotVersion <= 0 {
+		return merr.WrapErrDataIntegrityMsg("shuffle cluster group %d requires positive base snapshot version", g.GroupID)
 	}
 	return nil
 }

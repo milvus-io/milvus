@@ -16,12 +16,14 @@
 
 package datacoord
 
-// The key prefixes that the index metadata mode check reads outside the
-// generic catalog.
+// The key prefixes that the index metadata mode check and cluster delta ledger
+// read outside the generic catalog.
 const (
-	MetaPrefix           = "datacoord-meta"
-	SegmentPrefix        = MetaPrefix + "/s"
-	ImportJobPrefix      = MetaPrefix + "/import-job"
-	CopySegmentJobPrefix = MetaPrefix + "/copy-segment-job"
-	SnapshotPrefix       = MetaPrefix + "/snapshot"
+	MetaPrefix               = "datacoord-meta"
+	SegmentPrefix            = MetaPrefix + "/s"
+	ImportJobPrefix          = MetaPrefix + "/import-job"
+	CopySegmentJobPrefix     = MetaPrefix + "/copy-segment-job"
+	SnapshotPrefix           = MetaPrefix + "/snapshot"
+	DataViewPrefix           = "coord/dv"
+	ClusterDeltaLedgerPrefix = "cluster_delta_ledger"
 )
