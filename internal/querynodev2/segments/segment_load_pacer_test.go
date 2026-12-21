@@ -143,9 +143,9 @@ func TestSegmentLoadPacerNativePlanIntegration(t *testing.T) {
 		SharedOverhead: LoadResource{MemorySize: 400},
 		NativeLoading:  loadresource.SegmentResourceUsage{MemoryBytes: 110},
 	}
-	a, err := loader.admitNativePlan(context.Background(), nil, &querypb.SegmentLoadInfo{SegmentID: 1}, plan, skipPK, 0)
+	a, err := loader.admitNativePlan(context.Background(), nil, &querypb.SegmentLoadInfo{SegmentID: 1}, plan, skipPK)
 	require.NoError(t, err)
-	b, err := loader.admitNativePlan(context.Background(), nil, &querypb.SegmentLoadInfo{SegmentID: 2}, plan, skipPK, 0)
+	b, err := loader.admitNativePlan(context.Background(), nil, &querypb.SegmentLoadInfo{SegmentID: 2}, plan, skipPK)
 	require.NoError(t, err)
 	require.EqualValues(t, 720, loader.pacer.ledger.reserved().MemorySize)
 	plan.SharedOverhead = LoadResource{}

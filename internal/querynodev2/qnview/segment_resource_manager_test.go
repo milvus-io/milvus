@@ -18,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -304,6 +305,107 @@ func resourceSnapshot(collectionID, segmentID, manifest int64) SegmentLoadInfoSn
 		CollectionID: collectionID, SegmentID: segmentID, PartitionID: 10, NumOfRows: 10,
 		ManifestPath: packed.MarshalManifestPath("test", manifest), StorageVersion: storage.StorageV3, TransformStartAfterTimetick: 50,
 	}}
+}
+
+func TestSegmentResourceBaseReuseCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		name                               string
+		cursor, applied                    uint64
+		pending, poisoned, external, reuse bool
+	}{
+		{name: "equal cursor during catchup", cursor: 50, pending: true, reuse: true},
+		{name: "gap during catchup", cursor: 80, pending: true, applied: 90},
+		{name: "gap after catchup", cursor: 80, applied: 79},
+		{name: "covered through cursor", cursor: 80, applied: 80, reuse: true},
+		{name: "covered beyond cursor", cursor: 80, applied: 90, reuse: true},
+		{name: "external refresh", cursor: 80, applied: 90, external: true},
+		{name: "poisoned at equal cursor", cursor: 50, applied: 90, poisoned: true},
+		{name: "earlier cursor", cursor: 40, applied: 90},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockey.PatchConvey("a replacement View keeps only a compatible base", t, func() {
+				f := setupResourceTest(t, nil)
+				defer f.manager.Close()
+				f.getMock.UnPatch()
+				mockey.Mock((*resourceTestMetadata).GetQueryViewSegmentLoadInfo).To(func(_ *resourceTestMetadata, _ context.Context, collectionID, segmentID int64) (SegmentLoadInfoSnapshot, error) {
+					snapshot := resourceSnapshot(collectionID, segmentID, f.manifest.Load())
+					snapshot.LoadInfo.Level = datapb.SegmentLevel_L1
+					if snapshotManifestVersion(snapshot) == 2 {
+						snapshot.LoadInfo.TransformStartAfterTimetick = tc.cursor
+					}
+					return snapshot, nil
+				}).Build()
+				if tc.external {
+					f.dependencyMock.UnPatch()
+					schema := &schemapb.CollectionSchema{
+						ExternalSpec: `{"format":"milvus-table"}`,
+						Fields:       []*schemapb.FieldSchema{{FieldID: 100, ExternalField: "id"}},
+					}
+					mockey.Mock((*fakeQueryViewCollectionRuntimeManager).Acquire).Return(&fakeCollectionRuntimeGuard{schema: schema}, false, nil).Build()
+				}
+				// Count initial loads separately from reopen calls in the test loader.
+				load := mockey.Mock((*resourceTestLoader).LoadBase).To(func(_ *resourceTestLoader, _ context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (TransformSegment, segments.ReadState, error) {
+					return &fakeTransformSegment{id: info.SegmentID}, &resourceTestRead{}, nil
+				}).Build()
+				first := newFakeTransformRegistration()
+				first.appliedTimeTick.Store(tc.applied)
+				if !tc.pending {
+					close(first.waitCh)
+				}
+				f.registerMock.UnPatch()
+				var registrations atomic.Int32
+				mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).To(func(_ *fakeTransformLogBuffer, _ context.Context, _ TransformSegment) (TransformRegistration, error) {
+					if registrations.Add(1) == 1 {
+						return first, nil
+					}
+					return instantTransformRegistration{}, nil
+				}).Build()
+				old := f.acquire(1, 1, 1)
+				if tc.pending {
+					require.Eventually(t, func() bool { return registrations.Load() == 1 }, time.Second, time.Millisecond)
+				} else {
+					f.await(t, 1)
+				}
+				if tc.poisoned {
+					first.onFailure(merr.ErrServiceInternal)
+				}
+
+				f.manifest.Store(2)
+				next := f.request(2, 2, 1)
+				next.Meta.TransformStartAfterTimetick = tc.cursor
+				next.View.Partitions[0].SegmentManifestVersions[0] = 2
+				f.manager.Acquire(next)
+				if tc.pending && tc.reuse {
+					require.Eventually(t, func() bool { return f.prepares.Load() == 1 }, time.Second, time.Millisecond)
+					require.Empty(t, f.ready)
+					f.drop(t, old)
+					close(first.waitCh)
+					f.await(t, 2)
+				} else {
+					// A fresh base can become Ready even while the old one is blocked.
+					f.await(t, 2)
+					f.drop(t, old)
+					if tc.pending {
+						close(first.waitCh)
+					}
+				}
+				wantLoads, wantCursor := 2, tc.cursor
+				if tc.reuse {
+					wantLoads, wantCursor = 1, 50
+				}
+				require.Equal(t, wantLoads, load.Times())
+				require.EqualValues(t, 2-wantLoads, f.prepares.Load())
+				handles, err := f.manager.AcquireSealedSegmentHandles(t.Context(), next.Key, next.View, 0)
+				require.NoError(t, err)
+				gotCursor := handles[0].Segment().TransformStartAfterTimeTick()
+				handles[0].Release()
+				require.Equal(t, wantCursor, gotCursor)
+				f.drop(t, next)
+				require.True(t, first.unregistered)
+				require.EqualValues(t, wantLoads, f.releases.Load())
+			})
+		})
+	}
 }
 
 func TestSegmentResourceReleaseWhileDependenciesPending(t *testing.T) {

@@ -579,6 +579,22 @@ func (r *segmentResource) validateSnapshot(snapshot SegmentLoadInfoSnapshot) err
 	return nil
 }
 
+// canReuseLocked checks the physical row domain and the transform prefix
+// that will remain covered when the old View releases its retention pin.
+func (base *segmentBase) canReuseLocked(info *querypb.SegmentLoadInfo, external bool) bool {
+	start, next := base.segment.TransformStartAfterTimeTick(), info.GetTransformStartAfterTimetick()
+	if base.catchupErr != nil || start > next {
+		return false
+	}
+	sameManifest := info.GetManifestPath() != "" && packed.SameManifestPath(base.snapshot.LoadInfo.GetManifestPath(), info.GetManifestPath())
+	if !sameManifest && (external || base.snapshot.LoadInfo.GetNumOfRows() != info.GetNumOfRows()) {
+		return false
+	}
+	// The incoming View protects replay after next. Only this registration's
+	// applied progress can bridge an earlier start without loading a new base.
+	return start == next || (base.caughtUp && base.registration != nil && base.registration.AppliedTimeTick() >= next)
+}
+
 func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collection CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (_ *preparedSegmentRead, err error) {
 	totalTimer := segmentLoadTotal.Begin()
 	m := r.manager
@@ -592,9 +608,10 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 		totalTimer.EndResult(timing.result)
 	}()
 	info := proto.Clone(snapshot.LoadInfo).(*querypb.SegmentLoadInfo)
+	external := typeutil.IsExternalCollection(collection.Schema())
 	var storageConfig *indexpb.StorageConfig
 	if m.openManifest != nil && info.GetStorageVersion() == storage.StorageV3 &&
-		info.GetLevel() != datapb.SegmentLevel_L0 && !typeutil.IsExternalCollection(collection.Schema()) {
+		info.GetLevel() != datapb.SegmentLevel_L0 && !external {
 		storageConfig = packed.CreateStorageConfig()
 		manifest, err := m.openManifest(ctx, info.GetManifestPath(), storageConfig)
 		if err != nil {
@@ -644,12 +661,9 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 	}()
 	var base *segmentBase
 	var reuse segments.ReadState
-	// Normal sealed same-ID additive manifests preserve the row domain. External
-	// snapshots may replace it, so they require the same manifest revision to share.
 	m.mu.Lock()
 	for _, candidate := range r.bases {
-		sameManifest := info.GetManifestPath() != "" && packed.SameManifestPath(candidate.snapshot.LoadInfo.GetManifestPath(), info.GetManifestPath())
-		if candidate.segment.TransformStartAfterTimeTick() <= info.GetTransformStartAfterTimetick() && (sameManifest || (!typeutil.IsExternalCollection(collection.Schema()) && candidate.snapshot.LoadInfo.GetNumOfRows() == info.GetNumOfRows())) {
+		if candidate.canReuseLocked(info, external) {
 			base = candidate
 			break
 		}

@@ -79,6 +79,7 @@ type Loader interface {
 	LoadSegment(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo, startPK func(lazy bool)) (LoadResourceReservation, error)
 
 	// PrepareReadState requires the private info returned by PrepareSegmentLoadInfo.
+	// Supply loadPK only for a new L0 base. A nil callback reuses PK and delete state.
 	PrepareReadState(ctx context.Context, segment *LocalSegment, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection, loadPK func(lazy bool) error) (ReadState, error)
 
 	LoadBloomFilterSetWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, lazy bool, infos ...*querypb.SegmentLoadInfo) ([]*pkoracle.BloomFilterSet, error)
@@ -597,7 +598,7 @@ func (loader *segmentLoader) LoadSegment(ctx context.Context,
 	}
 	defer plan.Close()
 	pk := newBasePKMode(schema)
-	reservation, err = loader.admitNativePlan(ctx, schema, loadInfo, plan, pk, 0)
+	reservation, err = loader.admitNativePlan(ctx, schema, loadInfo, plan, pk)
 	if err != nil {
 		return nil, err
 	}
@@ -1409,7 +1410,7 @@ func eagerBloomPeak(ctx context.Context, info *querypb.SegmentLoadInfo, pkID int
 }
 
 // admitNativePlan admits the native plan and companion work as a single peak.
-func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, plan *segcore.SegmentLoadPlan, pk pkLoadMode, watermark uint64) (LoadResourceReservation, error) {
+func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, plan *segcore.SegmentLoadPlan, pk pkLoadMode) (LoadResourceReservation, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1418,9 +1419,7 @@ func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schema
 		return nil, err
 	}
 	var extra uint64
-	if pk == reusePK {
-		extra = loadresource.EstimateDeltaLoadingBytesSince(schema, info, plan.DeltaDataExpansionFactor, watermark)
-	} else {
+	if pk != reusePK {
 		var pkPeak *uint64
 		if pk == eagerPK {
 			peak, err := eagerBloomPeak(ctx, info, GetPkField(schema).GetFieldID())
@@ -1460,8 +1459,8 @@ func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schema
 	return admission, nil
 }
 
-// PrepareReadState admits historical deletes with the private plan. Only a
-// new L0 base needs a PK candidate here, since it skips the sealed data load.
+// PrepareReadState loads PKs and historical deletes only for a new L0 base.
+// Reopens share the existing base's PK candidate and delete state.
 func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *LocalSegment, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection, loadPK func(lazy bool) error) (ReadState, error) {
 	var reservation LoadResourceReservation
 	defer func() {
@@ -1479,22 +1478,7 @@ func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *Loca
 		if loadPK != nil {
 			pk = newBasePKMode(collection.Schema())
 		}
-		// Reuse one watermark for admission, allocation and explicit downloads.
-		watermark := deltaWatermark(segment, prepared)
-		// Ordinary manifests read all paths even when explicit stats are present.
-		// Only real-PK Milvus tables prefer explicit files over their manifest.
-		explicitWatermark := watermark
-		if len(prepared.GetChildManifestPaths()) > 0 {
-			// Child manifests carry paths without sizes. Preserve the previous
-			// allowance for mixed overlays until their costs can be separated.
-			explicitWatermark = 0
-		} else if watermark != 0 && prepared.GetManifestPath() != "" {
-			metadata := segment.sealedMetadata
-			if metadata == nil || !metadata.delta.milvusTableRealPK {
-				explicitWatermark = 0
-			}
-		}
-		reservation, err = loader.admitNativePlan(ctx, collection.Schema(), prepared, plan, pk, explicitWatermark)
+		reservation, err = loader.admitNativePlan(ctx, collection.Schema(), prepared, plan, pk)
 		if err != nil {
 			return err
 		}
@@ -1502,9 +1486,9 @@ func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *Loca
 			if err := loadPK(pk == lazyPK); err != nil {
 				return err
 			}
-		}
-		if err := loader.loadDeltalogs(ctx, segment, prepared, watermark); err != nil {
-			return err
+			if err := loader.loadDeltalogs(ctx, segment, prepared, deltaWatermark(segment, prepared)); err != nil {
+				return err
+			}
 		}
 		return plan.Execute(ctx)
 	})

@@ -267,13 +267,31 @@ Physical preparation includes:
 1. preparing a private load-info copy with QueryNode-local index parameters;
 2. resolving index metadata and reserving execution resources;
 3. loading or reopening required fields, indexes and materialized Function data;
-4. loading historical deltalogs and required PK/Bloom Filter resources;
+4. loading historical deltalogs and required PK/Bloom Filter resources once
+   per new physical base;
 5. validating required capabilities and publishing a pinned ReadState.
 
-Reservations and temporary resources are released on every outcome. A reopened
-Manifest is not complete until its associated historical deltas are applied.
-External formats follow their storage-specific contracts; milvus-table source
-deletes and real-PK filtering remain part of preparation when applicable.
+Reservations and temporary resources are released on every outcome. `LoadBase`
+owns historical deletes. A new non-L0 base loads them after the sealed data
+load. A new L0 base supplies a PK callback to `PrepareReadState` so its private
+plan admits and loads both PK and delta resources. Reopening an existing base
+shares its PK candidate and delete state. The reopen reserves only the work
+required by its native plan and skips historical deltalog loading.
+
+For a new ReadState, the resource skips bases with a recorded catch-up or live
+application failure. Sharing requires the same Manifest, or an ordinary sealed
+Segment with the same row count. External collections require the same Manifest
+even when row counts match. A refreshed milvus-table Manifest gets a new base
+that loads its source deletes and prepares real-PK filtering when applicable.
+
+Let `C_base` be the physical base's exclusive replay start and `C_new` the
+cursor in the fetched snapshot. A base with `C_base > C_new` is ineligible.
+For equal cursors, preparation can share a base during catch-up because the
+incoming View retains the suffix after `F <= C_new`. For `C_base < C_new`,
+reuse requires completed catch-up and an active registration with
+`AppliedTimeTick() >= C_new`. Otherwise, once the older View drops, Summary
+GC could remove required Deletes in `(C_base, C_new]` before replay reaches
+them. If no base qualifies, `LoadBase` loads the snapshot at `C_new`.
 
 With `queryNode.segcore.tieredStorage.lazyBloomFilterEnabled` (default
 `false`), ordinary sealed segments register a PK candidate during preparation
@@ -552,8 +570,8 @@ its exclusive replay start. It is fetched atomically with Manifest/binlogs in
 SegmentLoadInfo, never inferred from DeltaPosition/StartPosition. QueryView does
 not duplicate per-Segment cursors. A normal sealed View specifies a minimum
 Manifest version; external bases require the exact Manifest. An existing base
-keeps its original cursor/transform registration when compatible data resources
-are reused; a different fetched cursor never rewrites that registration. The buffer retains history required by live range
+keeps its original cursor and transform registration when reused under the
+coverage rules in Section 6. The buffer retains history required by live range
 references and unfinished replay. Compatible Views reuse one buffer and its
 subscription; moving a Segment within that covered range does not create an
 independent remote subscription for the Segment.
@@ -755,7 +773,7 @@ false Ready or silent indefinite waiting.
 | Schema owner retires while physical caches remain | Retained layouts own Schema/index metadata; Delete keeps independent PK state |
 | Original View exits before preparation completes | Reusable result has no dangling logical-schema borrow |
 | Result outlives native execution | Reduce, refill and zero-copy consumption retain all dependencies |
-| Same-ID Manifest update | Required content and deltas are applied before readiness |
+| Same-ID Manifest update | Reopen shares delete state only with compatible cursor coverage. A gap or changed external Manifest requires a fresh base with historical deltas. |
 | Query outlives View release and same-ID reconstruction | Its handles retain the exact resources and release their own owner |
 | Queued cancellation, running cancellation and shutdown | No leaked operation references or unresolved release completion |
 | Empty assignment, partial failure and reconnect | Complete readiness accounting and retained partial success |
