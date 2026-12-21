@@ -165,6 +165,16 @@ func singleDeleteMsgSizeLimit(t *testing.T, vchannel, key string) int {
 	return msgs[0].Size() + 10
 }
 
+type stubTsoAllocator struct {
+	alloc func(ctx context.Context) (Timestamp, error)
+	calls int
+}
+
+func (s *stubTsoAllocator) AllocOne(ctx context.Context) (Timestamp, error) {
+	s.calls++
+	return s.alloc(ctx)
+}
+
 func newTestDeleteTaskForWaves(vChannels []string, keys *schemapb.IDs, ts uint64) DeleteTask {
 	return DeleteTask{
 		collectionID: 1,
@@ -172,6 +182,7 @@ func newTestDeleteTaskForWaves(vChannels []string, keys *schemapb.IDs, ts uint64
 		vChannels:    vChannels,
 		ts:           ts,
 		idAllocator:  allocator.NewLocalAllocator(200, 300),
+		tsoAllocator: &mockTsoAllocator{},
 		primaryKeys:  keys,
 		req: &milvuspb.DeleteRequest{
 			CollectionName: "collection",
@@ -225,9 +236,14 @@ func TestDeleteTaskExecuteWaves(t *testing.T) {
 			}).Once()
 
 		task := newTestDeleteTaskForWaves(vChannels3, keys3, 1000)
+		tso := &stubTsoAllocator{alloc: func(context.Context) (Timestamp, error) {
+			return 9999, nil
+		}}
+		task.tsoAllocator = tso
 		require.NoError(t, task.Execute(t.Context()))
 		assert.Equal(t, int64(6), task.count)
 		assert.Equal(t, uint64(130), task.sessionTS)
+		assert.Zero(t, tso.calls, "non-ignored delete must not allocate an extra post-append TSO")
 	})
 
 	t.Run("multi-vchannel uneven split appends sequential waves and tracks max sessionTS", func(t *testing.T) {
@@ -424,8 +440,74 @@ func TestDeleteTaskExecuteWaves(t *testing.T) {
 		assert.Zero(t, task.count)
 	})
 
-	t.Run("all waves ignored falls back sessionTS to task ts", func(t *testing.T) {
+	t.Run("all waves ignored allocates fresh post-append TSO covering earlier concurrent delete", func(t *testing.T) {
 		paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue(strconv.Itoa(singleLimit))
+		wal := mock_streaming.NewMockWALAccesser(t)
+		streaming.SetWALForTest(wal)
+
+		// Simulate a concurrent delete committing at WAL timetick 2000 (later than
+		// this task's pre-append dt.ts=1000) before our waves are ignored.
+		globalClock := uint64(1000)
+		concurrentDeleteTT := uint64(2000)
+		appends := 0
+		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+			func(context.Context, ...message.MutableMessage) streaming.AppendResponses {
+				appends++
+				if globalClock < concurrentDeleteTT {
+					globalClock = concurrentDeleteTT
+				}
+				return streaming.AppendResponses{
+					Responses: []streaming.AppendResponse{
+						{Error: status.NewIgnoreOperation("no matching pks")},
+						{Error: status.NewIgnoreOperation("no matching pks")},
+					},
+				}
+			}).Times(2)
+
+		tso := &stubTsoAllocator{alloc: func(context.Context) (Timestamp, error) {
+			require.Equal(t, 2, appends, "fresh TSO must be allocated after all waves finish")
+			globalClock++
+			return globalClock, nil
+		}}
+
+		task := newTestDeleteTaskForWaves(vChannels2, keys2, 1000)
+		task.tsoAllocator = tso
+		require.NoError(t, task.Execute(t.Context()))
+		assert.Equal(t, int64(4), task.count)
+		assert.Equal(t, 1, tso.calls)
+		assert.GreaterOrEqual(t, task.sessionTS, concurrentDeleteTT, "ignored delete must not return pre-append dt.ts earlier than the delete that removed the row")
+		assert.Equal(t, uint64(2001), task.sessionTS)
+	})
+
+	t.Run("partial ignored vchannel allocates fresh post-append TSO above earlier concurrent delete", func(t *testing.T) {
+		paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue("-1")
+		wal := mock_streaming.NewMockWALAccesser(t)
+		streaming.SetWALForTest(wal)
+
+		// vchan-0 commits at timetick 1500, while vchan-1 is ignored because an
+		// earlier concurrent delete removed its keys at WAL timetick 2200.
+		concurrentDeleteTT := uint64(2200)
+		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).Return(streaming.AppendResponses{
+			Responses: []streaming.AppendResponse{
+				{AppendResult: &types.AppendResult{TimeTick: 1500}},
+				{Error: status.NewIgnoreOperation("no matching pks")},
+			},
+		}).Once()
+
+		tso := &stubTsoAllocator{alloc: func(context.Context) (Timestamp, error) {
+			return concurrentDeleteTT + 1, nil
+		}}
+
+		task := newTestDeleteTaskForWaves(vChannels2, keys2, 1000)
+		task.tsoAllocator = tso
+		require.NoError(t, task.Execute(t.Context()))
+		assert.Equal(t, int64(4), task.count)
+		assert.Equal(t, 1, tso.calls)
+		assert.Equal(t, uint64(2201), task.sessionTS)
+	})
+
+	t.Run("post-append TSO failure preserves retryable error when nothing committed", func(t *testing.T) {
+		paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue("-1")
 		wal := mock_streaming.NewMockWALAccesser(t)
 		streaming.SetWALForTest(wal)
 
@@ -434,12 +516,42 @@ func TestDeleteTaskExecuteWaves(t *testing.T) {
 				{Error: status.NewIgnoreOperation("no matching pks")},
 				{Error: status.NewIgnoreOperation("no matching pks")},
 			},
-		}).Times(2)
+		}).Once()
 
 		task := newTestDeleteTaskForWaves(vChannels2, keys2, 1000)
-		require.NoError(t, task.Execute(t.Context()))
-		assert.Equal(t, int64(4), task.count)
-		assert.Equal(t, uint64(1000), task.sessionTS)
+		task.tsoAllocator = &stubTsoAllocator{alloc: func(context.Context) (Timestamp, error) {
+			return 0, merr.WrapErrServiceUnavailable("tso unavailable")
+		}}
+		err := task.Execute(t.Context())
+		require.Error(t, err)
+		assert.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		assert.True(t, merr.IsRetryableErr(err))
+		assert.Zero(t, task.count)
+		assert.Zero(t, task.sessionTS)
+	})
+
+	t.Run("post-append TSO failure maps retryable error to ErrServiceWriteOutcomeUnknown when another vchannel committed", func(t *testing.T) {
+		paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue("-1")
+		wal := mock_streaming.NewMockWALAccesser(t)
+		streaming.SetWALForTest(wal)
+
+		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).Return(streaming.AppendResponses{
+			Responses: []streaming.AppendResponse{
+				{AppendResult: &types.AppendResult{TimeTick: 1500}},
+				{Error: status.NewIgnoreOperation("no matching pks")},
+			},
+		}).Once()
+
+		task := newTestDeleteTaskForWaves(vChannels2, keys2, 1000)
+		task.tsoAllocator = &stubTsoAllocator{alloc: func(context.Context) (Timestamp, error) {
+			return 0, merr.WrapErrServiceUnavailable("tso unavailable")
+		}}
+		err := task.Execute(t.Context())
+		require.Error(t, err)
+		assert.ErrorIs(t, err, merr.ErrServiceWriteOutcomeUnknown)
+		assert.False(t, merr.IsRetryableErr(err))
+		assert.Zero(t, task.count)
+		assert.Zero(t, task.sessionTS)
 	})
 
 	t.Run("wave 0 all ignored followed by wave 1 rate limit preserves retryable error", func(t *testing.T) {
@@ -473,7 +585,7 @@ func TestDeleteTaskExecuteWaves(t *testing.T) {
 func TestUnwrapStreamingDeleteError(t *testing.T) {
 	msgs := []message.MutableMessage{testDeleteMutableMsg("v0"), testDeleteMutableMsg("v1")}
 
-	t.Run("all vchannels ignored returns nil and MaxTimeTick is 0", func(t *testing.T) {
+	t.Run("all vchannels ignored returns hasIgnored=true, nil error, and MaxTimeTick is 0", func(t *testing.T) {
 		ignored := errors.Mark(status.NewIgnoreOperation("no matching pks"), errors.New("ignored sentinel"))
 		resp := streaming.AppendResponses{
 			Responses: []streaming.AppendResponse{
@@ -481,19 +593,35 @@ func TestUnwrapStreamingDeleteError(t *testing.T) {
 				{Error: status.NewIgnoreOperation("no matching pks")},
 			},
 		}
-		require.NoError(t, unwrapStreamingDeleteError(resp, msgs))
+		hasIgnored, err := unwrapStreamingDeleteError(resp, msgs)
+		require.NoError(t, err)
+		assert.True(t, hasIgnored)
 		assert.Equal(t, uint64(0), resp.MaxTimeTick())
 	})
 
-	t.Run("mixed success and ignored returns nil and keeps MaxTimeTick", func(t *testing.T) {
+	t.Run("mixed success and ignored returns hasIgnored=true, nil error, and keeps MaxTimeTick", func(t *testing.T) {
 		resp := streaming.AppendResponses{
 			Responses: []streaming.AppendResponse{
 				{AppendResult: &types.AppendResult{TimeTick: 200}},
 				{Error: status.NewIgnoreOperation("no matching pks")},
 			},
 		}
-		require.NoError(t, unwrapStreamingDeleteError(resp, msgs))
+		hasIgnored, err := unwrapStreamingDeleteError(resp, msgs)
+		require.NoError(t, err)
+		assert.True(t, hasIgnored)
 		assert.Equal(t, uint64(200), resp.MaxTimeTick())
+	})
+
+	t.Run("no ignored returns hasIgnored=false and nil error", func(t *testing.T) {
+		resp := streaming.AppendResponses{
+			Responses: []streaming.AppendResponse{
+				{AppendResult: &types.AppendResult{TimeTick: 200}},
+				{AppendResult: &types.AppendResult{TimeTick: 250}},
+			},
+		}
+		hasIgnored, err := unwrapStreamingDeleteError(resp, msgs)
+		require.NoError(t, err)
+		assert.False(t, hasIgnored)
 	})
 
 	t.Run("mixed ignored and unknown outcome preserves exact vchannel index", func(t *testing.T) {
@@ -504,7 +632,8 @@ func TestUnwrapStreamingDeleteError(t *testing.T) {
 				{Error: unknownErr},
 			},
 		}
-		err := unwrapStreamingDeleteError(resp, msgs)
+		hasIgnored, err := unwrapStreamingDeleteError(resp, msgs)
+		assert.True(t, hasIgnored)
 		require.Error(t, err)
 		assert.ErrorIs(t, err, merr.ErrServiceWriteOutcomeUnknown)
 		assert.Contains(t, err.Error(), "vchannel=v1")
@@ -518,7 +647,8 @@ func TestUnwrapStreamingDeleteError(t *testing.T) {
 				{Error: status.NewIgnoreOperation("no matching pks")},
 			},
 		}
-		err := unwrapStreamingDeleteError(resp, msgs)
+		hasIgnored, err := unwrapStreamingDeleteError(resp, msgs)
+		assert.True(t, hasIgnored)
 		require.Error(t, err)
 		assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
 	})
