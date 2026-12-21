@@ -97,7 +97,7 @@ func clonePortableStats(stats *datapb.Statistics) *datapb.Statistics {
 		return nil
 	}
 	cloned := proto.Clone(stats).(*datapb.Statistics)
-	cloned.FieldLogicalSizes = nil
+	cloned.FieldLogicalSizes = nil //nolint:staticcheck // clear deprecated field
 	return cloned
 }
 

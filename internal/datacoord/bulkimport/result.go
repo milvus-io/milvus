@@ -97,15 +97,17 @@ func validateImportResults(results []*datapb.ImportTaskV3Result, segmentCount in
 			if result.GetStatistics() != nil ||
 				len(result.GetInsertLogs()) > 0 || result.GetPkLog() != nil ||
 				len(result.GetBm25Logs()) > 0 || result.GetManifestPath() != "" ||
-				len(result.GetExpirationQuantiles()) > 0 {
+				len(result.GetExpirationQuantiles()) > 0 ||
+				(result.LogicalWriteBytes != nil && result.GetLogicalWriteBytes() != 0) ||
+				result.GetLogicalWriteFallback() != nil {
 				return merr.WrapErrDataIntegrityMsg("zero-row import segment result at index %d has output", index)
 			}
 		} else {
 			if result.GetStatistics() == nil || result.GetStatistics().GetTimestampFrom() > result.GetStatistics().GetTimestampTo() {
 				return merr.WrapErrDataIntegrityMsg("non-empty import segment result at index %d has invalid statistics", index)
 			}
-			if err := meta.CheckFieldLogicalSizes(result.GetStatistics().GetFieldLogicalSizes(), result.GetRows(), result.GetManifestPath()); err != nil {
-				return merr.Wrapf(err, "import segment result at index %d", index)
+			if result.LogicalWriteBytes != nil && result.GetLogicalWriteBytes() < 0 {
+				return merr.WrapErrDataIntegrityMsg("non-empty import segment result at index %d has negative logical write bytes", index)
 			}
 		}
 	}
@@ -207,8 +209,7 @@ func importV3SegmentStatsNonZero(stats *datapb.Statistics) bool {
 		stats.GetDeltaTimestampFrom() != 0 ||
 		stats.GetDeltaTimestampTo() != 0 ||
 		len(stats.GetNullCounts()) > 0 ||
-		len(stats.GetValidElementCounts()) > 0 ||
-		stats.GetFieldLogicalSizes() != nil
+		len(stats.GetValidElementCounts()) > 0
 }
 
 func validateImportResultSegmentOperator(collectionID, segmentID int64, result *datapb.ImportTaskV3Result, sorted bool) meta.UpdateOperator {
@@ -284,12 +285,21 @@ func updateImportResultProjectionOperator(segmentID int64, result *datapb.Import
 	}
 }
 
+func stripDeprecatedFieldLogicalSizes(stats *datapb.Statistics) *datapb.Statistics {
+	if stats == nil || stats.GetFieldLogicalSizes() == nil { //nolint:staticcheck // compare ignoring stripped deprecated field
+		return stats
+	}
+	cloned := proto.Clone(stats).(*datapb.Statistics)
+	cloned.FieldLogicalSizes = nil //nolint:staticcheck // compare ignoring stripped deprecated field
+	return cloned
+}
+
 func acceptedImportSegmentMatches(segment *meta.SegmentInfo, result *datapb.ImportTaskV3Result, sorted bool) bool {
 	if segment.GetNumOfRows() != result.GetRows() || segment.GetManifestPath() != result.GetManifestPath() ||
 		segment.GetStartPosition().GetTimestamp() != result.GetStatistics().GetTimestampFrom() || segment.GetDmlPosition().GetTimestamp() != result.GetStatistics().GetTimestampTo() ||
 		segment.GetIsSorted() != sorted ||
 		!slices.Equal(segment.GetExpirQuantiles(), result.GetExpirationQuantiles()) ||
-		!proto.Equal(segment.GetStats(), result.GetStatistics()) {
+		!proto.Equal(stripDeprecatedFieldLogicalSizes(segment.GetStats()), stripDeprecatedFieldLogicalSizes(result.GetStatistics())) {
 		return false
 	}
 	// Manifest-backed segments intentionally do not persist FieldBinlog arrays.

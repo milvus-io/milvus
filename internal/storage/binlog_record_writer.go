@@ -94,20 +94,21 @@ func SegmentPartitionBasePath(rootPath string, collectionID, partitionID UniqueI
 
 type packedBinlogRecordWriterBase struct {
 	// attributes
-	collectionID         UniqueID
-	partitionID          UniqueID
-	segmentID            UniqueID
-	schema               *schemapb.CollectionSchema
-	BlobsWriter          ChunkedBlobsWriter
-	allocator            allocator.Interface
-	maxRowNum            int64
-	arrowSchema          *arrow.Schema
-	bufferSize           int64
-	multiPartUploadSize  int64
-	columnGroups         []storagecommon.ColumnGroup
-	storageConfig        *indexpb.StorageConfig
-	storagePluginContext *indexcgopb.StoragePluginContext
-	writerFormat         string
+	collectionID             UniqueID
+	partitionID              UniqueID
+	segmentID                UniqueID
+	schema                   *schemapb.CollectionSchema
+	BlobsWriter              ChunkedBlobsWriter
+	allocator                allocator.Interface
+	maxRowNum                int64
+	arrowSchema              *arrow.Schema
+	bufferSize               int64
+	collectFieldLogicalSizes bool
+	multiPartUploadSize      int64
+	columnGroups             []storagecommon.ColumnGroup
+	storageConfig            *indexpb.StorageConfig
+	storagePluginContext     *indexcgopb.StoragePluginContext
+	writerFormat             string
 	// basePath is the segment data root, populated by initWriters. The
 	// underlying packed batch writers do not return a manifest path; the
 	// caller builds the manifest update against this base path.
@@ -553,6 +554,13 @@ func (pw *PackedManifestRecordWriter) initWriters(r Record) error {
 		if err != nil {
 			return merr.WrapErrStorage(err, "can not new packed record writer")
 		}
+		if pw.collectFieldLogicalSizes {
+			if err := pw.writer.EnableFieldLogicalSizes(); err != nil {
+				pw.writer.Abort()
+				pw.writer = nil
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -798,6 +806,13 @@ func (pw *PackedTextManifestRecordWriter) initWriters(r Record) error {
 		pw.writer, err = NewPackedTextBatchWriter(pw.storageConfig.GetBucketName(), pw.basePath, pw.schema, pw.bufferSize, pw.multiPartUploadSize, pw.columnGroups, pw.storageConfig, pw.textColumnConfigs, nil, writerFormat, schemaBasedFormats)
 		if err != nil {
 			return merr.WrapErrStorage(err, "can not new packed text writer")
+		}
+		if pw.collectFieldLogicalSizes {
+			if err := pw.writer.EnableFieldLogicalSizes(); err != nil {
+				pw.writer.Abort()
+				pw.writer = nil
+				return err
+			}
 		}
 	}
 	return nil

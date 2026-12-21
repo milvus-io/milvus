@@ -196,7 +196,9 @@ func TestExecuteImportPlanManifestLastWrite(t *testing.T) {
 	require.Empty(t, results[0].GetInsertLogs(), "Storage V3 crosses the boundary by manifest only")
 	require.Nil(t, results[0].GetPkLog())
 	require.Empty(t, results[0].GetBm25Logs())
-	require.Equal(t, fake.logicalSizes, results[0].GetStatistics().GetFieldLogicalSizes())
+	require.Nil(t, results[0].GetStatistics().GetFieldLogicalSizes()) //nolint:staticcheck
+	require.NotNil(t, results[0].LogicalWriteBytes)
+	require.EqualValues(t, 27, results[0].GetLogicalWriteBytes())
 	require.EqualValues(t, 71, results[0].GetStatistics().GetStatsBinlogSize())
 	// The merged record reached the formal writer exactly once.
 	require.Equal(t, 1, fake.writeCount)
@@ -248,13 +250,13 @@ func TestExecuteImportPlanFinalLogicalSizes(t *testing.T) {
 			require.Len(t, result, 1)
 			segment := result[0]
 			require.NotEmpty(t, segment.ManifestPath)
-			sizes := segment.GetStatistics().GetFieldLogicalSizes()
-			require.EqualValues(t, 1, sizes.GetVersion())
-			require.EqualValues(t, 3, sizes.GetRowCount())
-			require.Equal(t, map[int64]*datapb.FieldLogicalSize{
-				100: {PayloadBytes: 24}, 101: {PayloadBytes: uint64(len("猫hello"))},
-				common.RowIDField: {PayloadBytes: 24}, common.TimeStampField: {PayloadBytes: 24},
-			}, sizes.GetFields())
+			require.Nil(t, segment.GetStatistics().GetFieldLogicalSizes()) //nolint:staticcheck
+			if backup {
+				require.Nil(t, segment.LogicalWriteBytes)
+			} else {
+				require.NotNil(t, segment.LogicalWriteBytes)
+				require.EqualValues(t, 24+len("猫hello"), segment.GetLogicalWriteBytes())
+			}
 
 			reader, err := storage.NewRecordReaderFromManifest(segment.ManifestPath, typeutil.AppendSystemFields(schema), 64<<10, cfg, nil)
 			require.NoError(t, err)
@@ -354,7 +356,8 @@ func TestExecuteImportPlanBinlogBranch(t *testing.T) {
 	require.Len(t, results, 1)
 	require.Equal(t, int64(2), results[0].GetRows())
 	require.Empty(t, results[0].GetManifestPath())
-	require.Nil(t, results[0].GetStatistics().GetFieldLogicalSizes())
+	require.Nil(t, results[0].GetStatistics().GetFieldLogicalSizes()) //nolint:staticcheck
+	require.Nil(t, results[0].LogicalWriteBytes)
 	require.Len(t, results[0].GetInsertLogs(), 1)
 	require.Equal(t, int64(100), results[0].GetInsertLogs()[0].GetFieldID())
 	require.Same(t, statsLog, results[0].GetPkLog())
@@ -385,7 +388,25 @@ func TestExecuteImportPlanRejectsWriterRowMismatch(t *testing.T) {
 	fake.logicalSizes = &datapb.FieldLogicalSizes{Version: 1, RowCount: 1}
 	results, err := runExecuteImportPlan(t, fake, sources, req)
 	require.NoError(t, err)
-	require.Nil(t, results[0].GetStatistics().GetFieldLogicalSizes())
+	require.Nil(t, results[0].GetStatistics().GetFieldLogicalSizes()) //nolint:staticcheck
+	require.Nil(t, results[0].LogicalWriteBytes)
+	require.Equal(t, storage.LogicalWriteFallbackMissingStats, results[0].GetLogicalWriteFallback().GetReason())
+	require.Equal(t, req.GetSegmentId(), results[0].GetLogicalWriteFallback().GetSegmentId())
+	require.Zero(t, results[0].GetLogicalWriteFallback().GetFieldId())
+
+	// The snapshot covers both rows, but omits required user field 101.
+	fake.logicalSizes = &datapb.FieldLogicalSizes{
+		Version:  1,
+		RowCount: 2,
+		Fields:   map[int64]*datapb.FieldLogicalSize{100: {PayloadBytes: 16}},
+	}
+	results, err = runExecuteImportPlan(t, fake, sources, req)
+	require.NoError(t, err)
+	require.Nil(t, results[0].GetStatistics().GetFieldLogicalSizes()) //nolint:staticcheck
+	require.Nil(t, results[0].LogicalWriteBytes)
+	require.Equal(t, storage.LogicalWriteFallbackMissingField, results[0].GetLogicalWriteFallback().GetReason())
+	require.Equal(t, req.GetSegmentId(), results[0].GetLogicalWriteFallback().GetSegmentId())
+	require.EqualValues(t, 101, results[0].GetLogicalWriteFallback().GetFieldId())
 }
 
 func TestBuildImportV3WriterOptionsValidation(t *testing.T) {

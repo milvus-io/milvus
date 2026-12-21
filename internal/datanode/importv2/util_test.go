@@ -32,10 +32,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
+	"github.com/milvus-io/milvus/internal/flushcommon/metacache"
+	"github.com/milvus-io/milvus/internal/flushcommon/metacache/pkoracle"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
@@ -2105,4 +2108,69 @@ func Test_ImportFlowFillsMissingStructSubFields(t *testing.T) {
 		assert.Equal(t, 3, data.Data[enNestedID].RowNum())
 		assert.Equal(t, 3, data.Data[enNullVecID].RowNum())
 	})
+}
+
+func TestNewImportSegmentInfoLogicalWriteBytes(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: common.RowIDField, Name: common.RowIDFieldName, DataType: schemapb.DataType_Int64},
+		{FieldID: common.TimeStampField, Name: common.TimeStampFieldName, DataType: schemapb.DataType_Int64},
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+	}}
+	mc := metacache.NewMetaCache(&datapb.ChannelWatchInfo{
+		Schema: schema,
+		Vchan: &datapb.VchannelInfo{
+			CollectionID: 1,
+			ChannelName:  "v0",
+			UnflushedSegments: []*datapb.SegmentInfo{
+				{ID: 10, CollectionID: 1, PartitionID: 2, StorageVersion: storage.StorageV3, ManifestPath: `{"base_path":"files/insert_log/1/2/10","ver":1}`},
+				{ID: 20, CollectionID: 1, PartitionID: 2, StorageVersion: storage.StorageV2},
+			},
+		},
+	}, func(*datapb.SegmentInfo) pkoracle.PkStat { return pkoracle.NewBloomFilterSet() }, metacache.NewBM25StatsFactory)
+
+	statsV3 := metacache.NewEmptySegmentStats()
+	statsV3.DigestWithLogicalWriteBytes(nil, nil, 0, 10, 1, 10, proto.Int64(128), nil)
+	mc.UpdateSegments(metacache.SetStatistics(statsV3), metacache.WithSegmentIDs(10))
+
+	statsV2 := metacache.NewEmptySegmentStats()
+	statsV2.DigestWithLogicalWriteBytes(nil, nil, 0, 10, 1, 10, proto.Int64(128), nil)
+	mc.UpdateSegments(metacache.SetStatistics(statsV2), metacache.WithSegmentIDs(20))
+
+	syncTaskV3 := syncmgr.NewSyncTask().WithSyncPack(new(syncmgr.SyncPack).WithChannelName("v0").WithSegmentID(10))
+	infoV3, err := NewImportSegmentInfo(syncTaskV3, map[string]metacache.MetaCache{"v0": mc})
+	require.NoError(t, err)
+	require.NotNil(t, infoV3.LogicalWriteBytes)
+	require.EqualValues(t, 128, infoV3.GetLogicalWriteBytes())
+	require.Nil(t, infoV3.GetLogicalWriteFallback())
+	require.Nil(t, infoV3.GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
+
+	syncTaskV2 := syncmgr.NewSyncTask().WithSyncPack(new(syncmgr.SyncPack).WithChannelName("v0").WithSegmentID(20))
+	infoV2, err := NewImportSegmentInfo(syncTaskV2, map[string]metacache.MetaCache{"v0": mc})
+	require.NoError(t, err)
+	require.Nil(t, infoV2.LogicalWriteBytes)
+	require.Nil(t, infoV2.GetLogicalWriteFallback())
+	require.Nil(t, infoV2.GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
+
+	// Missing required field fallback propagates onto ImportSegmentInfo and survives UpdateSegmentInfo.
+	missingFB := storage.LogicalWriteBytesFallback(10, 101)
+	statsV3Fallback := metacache.NewEmptySegmentStats()
+	statsV3Fallback.DigestWithLogicalWriteBytes(nil, nil, 0, 10, 1, 10, nil, missingFB)
+	mc.UpdateSegments(metacache.SetStatistics(statsV3Fallback), metacache.WithSegmentIDs(10))
+	infoFallback, err := NewImportSegmentInfo(syncTaskV3, map[string]metacache.MetaCache{"v0": mc})
+	require.NoError(t, err)
+	require.Nil(t, infoFallback.LogicalWriteBytes)
+	require.True(t, proto.Equal(missingFB, infoFallback.GetLogicalWriteFallback()))
+
+	// UpdateSegmentInfo merges LogicalWriteBytes and LogicalWriteFallback across successive sync snapshots.
+	importTask := NewImportTask(&datapb.ImportRequest{
+		JobID: 1, TaskID: 2, CollectionID: 1, PartitionIDs: []int64{2}, Vchannels: []string{"v0"},
+		Schema: schema,
+	}, NewTaskManager(), nil, nil, taskcommon.Resource{}).(*ImportTask)
+	UpdateSegmentInfo(infoV3)(importTask)
+	require.EqualValues(t, 128, importTask.segmentsInfo[10].GetLogicalWriteBytes())
+	UpdateSegmentInfo(&datapb.ImportSegmentInfo{SegmentID: 10, ImportedRows: 20, LogicalWriteBytes: proto.Int64(256)})(importTask)
+	require.EqualValues(t, 256, importTask.segmentsInfo[10].GetLogicalWriteBytes())
+	UpdateSegmentInfo(&datapb.ImportSegmentInfo{SegmentID: 10, ImportedRows: 30, LogicalWriteBytes: nil, LogicalWriteFallback: missingFB})(importTask)
+	require.Nil(t, importTask.segmentsInfo[10].LogicalWriteBytes)
+	require.True(t, proto.Equal(missingFB, importTask.segmentsInfo[10].GetLogicalWriteFallback()))
 }

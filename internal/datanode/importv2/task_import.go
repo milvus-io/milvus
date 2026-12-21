@@ -355,5 +355,12 @@ func (t *ImportTask) insertTask(segment *datapb.ImportRequestSegment, batch stor
 		bm25Stats[id] = stats
 	}
 	pack.WithBM25Stats(bm25Stats)
-	return NewSyncTask(t.allocator, t.metaCaches, segment, t.GetCollectionID(), pack, t.req.GetStorageConfig(), t.importCipher.Target)
+	task, err := NewSyncTask(t.allocator, t.metaCaches, segment, t.GetCollectionID(), pack, t.req.GetStorageConfig(), t.importCipher.Target)
+	if err != nil {
+		return nil, err
+	}
+	if !importutilv2.IsBackup(t.req.GetOptions()) {
+		task.WithCollectLogicalWriteBytes(true)
+	}
+	return task, nil
 }

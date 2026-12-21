@@ -36,8 +36,10 @@ func committedFieldSizeManifest(path string) bool {
 	return err == nil && strings.TrimSpace(base) != "" && version > packed.ManifestEarliest
 }
 
-// CheckFieldLogicalSizes validates an absolute v1 report against its committed
-// output manifest and independent row count. Unknown versions are opaque.
+// CheckFieldLogicalSizes validates a legacy absolute v1 report against its
+// committed output manifest and independent row count. Used during rolling
+// upgrade when extracting scalar bulk-import logical write bytes from an older
+// worker before discarding FieldLogicalSizes.
 func CheckFieldLogicalSizes(sizes *datapb.FieldLogicalSizes, rows int64, manifest string) error {
 	if sizes.GetVersion() != storage.FieldLogicalSizeVersion {
 		return nil
@@ -56,149 +58,39 @@ func CheckFieldLogicalSizes(sizes *datapb.FieldLogicalSizes, rows int64, manifes
 	return nil
 }
 
-// SegmentFieldLogicalSizes is a read-only view of the known totals for this
-// exact manifest-backed segment. Never infer coverage from its binlog cache.
-func SegmentFieldLogicalSizes(segment *datapb.SegmentInfo) *datapb.FieldLogicalSizes {
-	sizes := segment.GetStats().GetFieldLogicalSizes()
-	if sizes.GetVersion() == storage.FieldLogicalSizeVersion && segment.GetStorageVersion() == storage.StorageV3 && segment.GetLevel() != datapb.SegmentLevel_L0 &&
-		segment.GetFieldLogicalSizesManifest() != "" && packed.SameManifestPath(segment.GetFieldLogicalSizesManifest(), segment.GetManifestPath()) &&
-		CheckFieldLogicalSizes(sizes, segment.GetNumOfRows(), segment.GetManifestPath()) == nil {
-		return sizes
-	}
+// SegmentFieldLogicalSizes always returns nil: SegmentInfo no longer persists
+// or retains per-field logical sizes. Callers fall back to their existing
+// size estimates.
+func SegmentFieldLogicalSizes(_ *datapb.SegmentInfo) *datapb.FieldLogicalSizes {
 	return nil
 }
 
-// installReportedStats adopts the absolute statistics of an insert output. Its
-// manifest and authoritative row count must already be on the pending segment.
+// installReportedStats adopts the absolute statistics of an insert output while
+// smoothly stripping any deprecated FieldLogicalSizes reported by older nodes
+// during rolling upgrades.
 func (m *Meta) installReportedStats(segment *datapb.SegmentInfo, stats *datapb.Statistics) error {
-	if sizes := stats.GetFieldLogicalSizes(); sizes.GetVersion() == storage.FieldLogicalSizeVersion {
-		if segment.GetStorageVersion() != storage.StorageV3 || segment.GetLevel() == datapb.SegmentLevel_L0 || m.GetCollection(segment.GetCollectionID()).IsExternal() {
-			return merr.WrapErrDataIntegrityMsg("field logical sizes require an ordinary V3 insert segment, segmentID=%d", segment.GetID())
-		}
-		if err := CheckFieldLogicalSizes(sizes, segment.GetNumOfRows(), segment.GetManifestPath()); err != nil {
-			return err
-		}
-	}
 	segment.Stats = copyStatistics(stats)
-	bindFieldLogicalSizes(segment)
+	ClearFieldLogicalSizes(segment)
 	return nil
 }
 
-// bindFieldLogicalSizes applies only after establishing which insert values
-// the current statistics describe. The stamp belongs to the segment catalog,
-// so worker results and copied field totals stay independent of storage paths.
-func bindFieldLogicalSizes(segment *datapb.SegmentInfo) {
-	segment.FieldLogicalSizesManifest = ""
-	if segment.GetStats().GetFieldLogicalSizes().GetVersion() == storage.FieldLogicalSizeVersion {
-		if !committedFieldSizeManifest(segment.GetManifestPath()) {
-			segment.Stats.FieldLogicalSizes = nil
-			return
-		}
-		segment.FieldLogicalSizesManifest = packed.ManifestPathKey(segment.GetManifestPath())
-	}
-}
-
+// ClearFieldLogicalSizes clears the deprecated per-field logical size fields
+// from segment in place.
 func ClearFieldLogicalSizes(segment *datapb.SegmentInfo) {
+	if segment == nil {
+		return
+	}
 	if segment.GetStats() != nil {
-		segment.Stats.FieldLogicalSizes = nil
+		segment.Stats.FieldLogicalSizes = nil //nolint:staticcheck // clear deprecated field
 	}
-	segment.FieldLogicalSizesManifest = ""
+	segment.FieldLogicalSizesManifest = "" //nolint:staticcheck // clear deprecated field
 }
 
-// moveFieldLogicalSizes carries only sizes already anchored on the old
-// revision. Column-replacing callers invalidate or update touched IDs first.
+// moveFieldLogicalSizes advances ManifestPath and clears deprecated logical
+// size fields.
 func moveFieldLogicalSizes(segment *datapb.SegmentInfo, manifest string) {
-	if segment.GetStats().GetFieldLogicalSizes() != nil && SegmentFieldLogicalSizes(segment) == nil {
-		ClearFieldLogicalSizes(segment)
-	}
 	segment.ManifestPath = manifest
-	bindFieldLogicalSizes(segment)
-}
-
-func checkCompactionFieldSizeReplay(segment *datapb.SegmentInfo, result *datapb.CompactionSegment) error {
-	return CheckFieldLogicalSizesReplay(segment, result.GetManifest(), result.GetNumOfRows(), result.GetStats().GetFieldLogicalSizes())
-}
-
-// CheckFieldLogicalSizesReplay compares reports for the same immutable output.
-// A later in-place rewrite may have changed its row set or column values.
-func CheckFieldLogicalSizesReplay(segment *datapb.SegmentInfo, manifest string, rows int64, sizes *datapb.FieldLogicalSizes) error {
-	if sizes.GetVersion() != storage.FieldLogicalSizeVersion || segment.GetManifestPath() == "" || !packed.SameManifestPath(segment.GetManifestPath(), manifest) {
-		return nil
-	}
-	if rows != segment.GetNumOfRows() {
-		return merr.WrapErrDataIntegrityMsg("replay for segment %d changed its output row count from %d to %d", segment.GetID(), segment.GetNumOfRows(), rows)
-	}
-	if err := CheckFieldLogicalSizes(sizes, rows, manifest); err != nil {
-		return err
-	}
-	return checkFieldSizeConflict(segment.GetID(), SegmentFieldLogicalSizes(segment), sizes)
-}
-
-// CheckMaterializationFieldSizeReplay checks only columns the original update
-// could install. A partial or legacy report was already treated as unmeasured.
-func CheckMaterializationFieldSizeReplay(segment *datapb.SegmentInfo, result *datapb.CompactionSegment) error {
-	known := SegmentFieldLogicalSizes(segment)
-	report := result.GetStats().GetFieldLogicalSizes()
-	if known == nil || result.GetNumOfRows() != segment.GetNumOfRows() || !storage.FieldLogicalSizesCover(report, segment.GetNumOfRows()) {
-		return nil
-	}
-	for _, id := range result.GetFieldLogicalSizeUpdateIds() {
-		if previous, size := known.GetFields()[id], report.GetFields()[id]; previous != nil && size != nil && !proto.Equal(previous, size) {
-			return merr.WrapErrDataIntegrityMsg("conflicting materialization replay for segment %d field %d", segment.GetID(), id)
-		}
-	}
-	return nil
-}
-
-// InvalidateReplacedManifestFieldSizes forgets every column on adoption of an
-// opaque prepared revision. Replaying the installed revision changes no values.
-func InvalidateReplacedManifestFieldSizes(segmentID int64, manifest string) UpdateOperator {
-	return func(pack *UpdateSegmentPack) bool {
-		segment := pack.Get(segmentID)
-		if segment == nil || segment.GetStats().GetFieldLogicalSizes() == nil || packed.SameManifestPath(segment.GetManifestPath(), manifest) {
-			return false
-		}
-		ClearFieldLogicalSizes(segment.SegmentInfo)
-		return true
-	}
-}
-
-// InvalidateExternalFieldSizes runs in the same transaction as a structured
-// Spark backfill. An opaque group leaves no insert-column total safe.
-func InvalidateExternalFieldSizes(segmentID int64, groups []packed.ColumnGroupEntry) UpdateOperator {
-	var ids []int64
-	for _, group := range groups {
-		fields := droppedColumnFieldIDs(group.Columns)
-		if len(fields) == 0 || len(fields) != len(group.Columns) {
-			ids = nil
-			break
-		}
-		ids = append(ids, fields...)
-	}
-	return func(pack *UpdateSegmentPack) bool {
-		segment := pack.Get(segmentID)
-		if segment == nil || segment.GetStats().GetFieldLogicalSizes() == nil {
-			return false
-		}
-		sizes := segment.Stats.FieldLogicalSizes
-		if len(ids) == 0 || SegmentFieldLogicalSizes(segment.SegmentInfo) == nil {
-			ClearFieldLogicalSizes(segment.SegmentInfo)
-		} else {
-			for _, id := range ids {
-				delete(sizes.Fields, id)
-			}
-		}
-		return true
-	}
-}
-
-func checkFieldSizeConflict(segmentID int64, committed, report *datapb.FieldLogicalSizes) error {
-	for id, size := range report.GetFields() {
-		if previous := committed.GetFields()[id]; previous != nil && !proto.Equal(previous, size) {
-			return merr.WrapErrDataIntegrityMsg("conflicting logical size for segment %d field %d at the same insert row set", segmentID, id)
-		}
-	}
-	return nil
+	ClearFieldLogicalSizes(segment)
 }
 
 // saveBinlogCoverage compares the *reported* checkpoint and manifest with the
@@ -219,13 +111,7 @@ func saveBinlogCoverage(current *datapb.SegmentInfo, req *datapb.SaveBinlogPaths
 	}
 	if manifest := req.GetManifestPath(); manifest != "" && current.GetManifestPath() != "" {
 		cmp, err := packed.CompareManifestPath(manifest, current.GetManifestPath())
-		if err != nil {
-			// Older writers can carry opaque locations. They cannot establish
-			// continuity for field sizes, but their file statistics still apply.
-			if req.GetStats().GetFieldLogicalSizes().GetVersion() == storage.FieldLogicalSizeVersion {
-				return nil, false, false, err
-			}
-		} else {
+		if err == nil {
 			if cmp < 0 {
 				return cp, false, true, nil
 			}
@@ -246,31 +132,10 @@ func saveBinlogCoverage(current *datapb.SegmentInfo, req *datapb.SaveBinlogPaths
 	return cp, sameManifest, false, nil
 }
 
-// CheckSealedFieldSizeReplay also checks the fast path which returns an already
-// published DataView version without running any catalog operators. A newer
-// index/backfill manifest must not be compared with a historical flush result.
-func CheckSealedFieldSizeReplay(segment *datapb.SegmentInfo, req *datapb.SaveBinlogPathsRequest) error {
-	sizes := req.GetStats().GetFieldLogicalSizes()
-	if sizes.GetVersion() != storage.FieldLogicalSizeVersion || segment.GetManifestPath() == "" || !packed.SameManifestPath(segment.GetManifestPath(), req.GetManifestPath()) {
-		return nil
-	}
-	cp, _, stale, err := saveBinlogCoverage(segment, req)
-	if err != nil || stale {
-		return err
-	}
-	if len(req.GetCheckPoints()) != 0 && (cp == nil || cp.GetNumOfRows() != segment.GetNumOfRows()) {
-		return merr.WrapErrDataIntegrityMsg("sealed field logical sizes for segment %d have no matching checkpoint", segment.GetID())
-	}
-	if err := CheckFieldLogicalSizes(sizes, segment.GetNumOfRows(), segment.GetManifestPath()); err != nil {
-		return err
-	}
-	return checkFieldSizeConflict(segment.GetID(), SegmentFieldLogicalSizes(segment), sizes)
-}
-
 // UpdateSaveBinlogStats runs after the row-count, binlog and manifest operators,
 // under the same writer lock. Other Statistics fields keep their existing
-// wholesale/array-fallback semantics. Only insert-column totals need to survive
-// an unmetered checkpoint that did not add any rows.
+// wholesale/array-fallback semantics, while deprecated FieldLogicalSizes from
+// older nodes are smoothly discarded without failing the request.
 func UpdateSaveBinlogStats(req *datapb.SaveBinlogPathsRequest) UpdateOperator {
 	return func(pack *UpdateSegmentPack) bool {
 		id := req.GetSegmentID()
@@ -283,63 +148,15 @@ func UpdateSaveBinlogStats(req *datapb.SaveBinlogPathsRequest) UpdateOperator {
 		}
 		current := pack.Peek(id)
 		if current.GetState() == commonpb.SegmentState_Flushed && !req.GetDropped() {
-			if err := CheckSealedFieldSizeReplay(current.SegmentInfo, req); err != nil {
-				return pack.Fail(err)
-			}
 			return pack.Fail(errIgnoredSegmentMetaOperation)
 		}
-		cp, sameManifest, stale, err := saveBinlogCoverage(current.SegmentInfo, req)
+		_, _, stale, err := saveBinlogCoverage(current.SegmentInfo, req)
 		if err != nil {
 			return pack.Fail(err)
 		}
 		if stale {
 			return pack.Fail(errIgnoredSegmentMetaOperation)
 		}
-		reported := req.GetStats().GetFieldLogicalSizes()
-		rows := segment.GetNumOfRows() // what UpdateCheckPointOperator actually installed
-		if err := CheckFieldLogicalSizes(reported, rows, req.GetManifestPath()); err != nil {
-			return pack.Fail(err)
-		}
-		// Sealing via the WAL lifecycle reports no checkpoint: all chunks have
-		// already published and the final request refers to the same manifest.
-		provedRows := cp != nil && cp.GetPosition().GetTimestamp() != 0 && cp.GetNumOfRows() == rows
-		knownManifest := sameManifest && len(req.GetCheckPoints()) == 0
-		if reported.GetVersion() == storage.FieldLogicalSizeVersion && (req.GetManifestPath() == "" || (!provedRows && !knownManifest)) {
-			return pack.Fail(merr.WrapErrDataIntegrityMsg("field logical sizes for segment %d have no matching checkpoint or manifest", id))
-		}
-		if !UpdateSegmentStats(id, req.GetStats())(pack) {
-			return false
-		}
-		// A growing segment only appends inserts. Equal authoritative counts
-		// identify an unchanged insert prefix; an unanchored manifest advance
-		// does not, even if the old cached row count happened to stay the same.
-		hasManifestOrBinlogs := req.GetManifestPath() != "" || len(req.GetField2BinlogPaths()) != 0
-		if rows != current.GetNumOfRows() || (!provedRows && !sameManifest && hasManifestOrBinlogs) {
-			return true
-		}
-		known := SegmentFieldLogicalSizes(current.SegmentInfo)
-		if known == nil {
-			return true
-		}
-		if reported.GetVersion() != storage.FieldLogicalSizeVersion {
-			if _, err := packed.CompareManifestPath(current.GetManifestPath(), segment.GetManifestPath()); err != nil {
-				return true
-			}
-			segment.Stats.FieldLogicalSizes = proto.Clone(known).(*datapb.FieldLogicalSizes)
-			bindFieldLogicalSizes(segment.SegmentInfo)
-			return true
-		}
-		if err := checkFieldSizeConflict(id, known, reported); err != nil {
-			return pack.Fail(err)
-		}
-		for fieldID, size := range known.GetFields() {
-			if _, ok := reported.GetFields()[fieldID]; !ok {
-				if segment.Stats.FieldLogicalSizes.Fields == nil {
-					segment.Stats.FieldLogicalSizes.Fields = make(map[int64]*datapb.FieldLogicalSize)
-				}
-				segment.Stats.FieldLogicalSizes.Fields[fieldID] = proto.Clone(size).(*datapb.FieldLogicalSize)
-			}
-		}
-		return true
+		return UpdateSegmentStats(id, req.GetStats())(pack)
 	}
 }

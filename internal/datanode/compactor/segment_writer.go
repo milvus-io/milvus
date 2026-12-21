@@ -189,7 +189,7 @@ func finalizeCompactionWriter(
 		// does not recompute. statsBlobSize is sourced from the
 		// writer's tracked counter (works for V2 array-emitting
 		// writers and V3 manifest-embedded-stats writers alike).
-		Stats: buildCompactionOutputStats(sortedInsertLogs, nil, writer.BinlogRecordWriter, rowNum),
+		Stats: buildCompactionOutputStats(sortedInsertLogs, nil, writer.BinlogRecordWriter),
 	}
 
 	mlog.Info(ctx, "created new segment",
@@ -335,14 +335,6 @@ func (w *MultiSegmentWriter) GetCompactionSegments() []*datapb.CompactionSegment
 }
 
 func (w *MultiSegmentWriter) Write(r storage.Record) error {
-	return w.write(r, nil)
-}
-
-// A successful write can cover only a slice of the input batch. The callback
-// borrows that slice and receives its starting row in the original batch.
-type onSegmentWrite func(segmentID int64, record storage.Record, offset int)
-
-func (w *MultiSegmentWriter) write(r storage.Record, onWritten onSegmentWrite) error {
 	// A record is a whole batch, which for narrow rows is hundreds of
 	// thousands of rows. Under a row cap the batch that crosses the cap is
 	// split, so that a segment ends at segmentMaxRows rows and not one batch
@@ -363,10 +355,10 @@ func (w *MultiSegmentWriter) write(r storage.Record, onWritten onSegmentWrite) e
 			end = start + int(room)
 		}
 		if start == 0 && end == r.Len() {
-			if err := w.writeRecord(r, start, onWritten); err != nil {
+			if err := w.writeRecord(r); err != nil {
 				return err
 			}
-		} else if err := w.writeSlice(r, start, end, onWritten); err != nil {
+		} else if err := w.writeSlice(r, start, end); err != nil {
 			return err
 		}
 		w.currentRows += int64(end - start)
@@ -378,7 +370,7 @@ func (w *MultiSegmentWriter) write(r storage.Record, onWritten onSegmentWrite) e
 }
 
 // writeSlice writes rows [start, end) of r to the current segment.
-func (w *MultiSegmentWriter) writeSlice(r storage.Record, start, end int, onWritten onSegmentWrite) error {
+func (w *MultiSegmentWriter) writeSlice(r storage.Record, start, end int) error {
 	rb := storage.NewRecordBuilder(w.schema)
 	defer rb.Release()
 	if err := rb.Append(r, start, end); err != nil {
@@ -386,15 +378,12 @@ func (w *MultiSegmentWriter) writeSlice(r storage.Record, start, end int, onWrit
 	}
 	slice := rb.Build()
 	defer slice.Release()
-	return w.writeRecord(slice, start, onWritten)
+	return w.writeRecord(slice)
 }
 
-func (w *MultiSegmentWriter) writeRecord(r storage.Record, offset int, onWritten onSegmentWrite) error {
+func (w *MultiSegmentWriter) writeRecord(r storage.Record) error {
 	if err := w.writer.Write(r); err != nil {
 		return err
-	}
-	if onWritten != nil {
-		onWritten(w.currentSegmentID, r, offset)
 	}
 	if w.textIndexes != nil {
 		w.textIndexes.capture(r)

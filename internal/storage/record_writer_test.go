@@ -82,7 +82,7 @@ func TestPackedRecordBatchWriterFieldLogicalSizes(t *testing.T) {
 	defer inline.Release()
 	defer external.Release()
 	w := &packedRecordBatchWriter{
-		v3BatchStats: v3BatchStats{columnGroupUncompressed: make(map[int64]uint64)},
+		v3BatchStats: v3BatchStats{columnGroupUncompressed: make(map[int64]uint64), collectFieldLogicalSizes: true},
 		writer:       &packed.FFIPackedWriter{}, schema: schema, arrowSchema: target,
 		columnGroups: []storagecommon.ColumnGroup{{GroupID: 7, Columns: []int{0, 1}, Fields: []int64{100, 101}}},
 	}
@@ -176,7 +176,7 @@ func TestPackedRecordBatchWriterFieldLogicalSizesAcrossGroups(t *testing.T) {
 			})
 			require.NoError(t, err)
 			w := &packedRecordBatchWriter{
-				v3BatchStats: v3BatchStats{columnGroupUncompressed: make(map[int64]uint64)},
+				v3BatchStats: v3BatchStats{columnGroupUncompressed: make(map[int64]uint64), collectFieldLogicalSizes: true},
 				writer:       native,
 				schema:       schema,
 				arrowSchema:  target,
@@ -241,6 +241,7 @@ func TestPackedRecordBatchWriterCopiedTextFieldLogicalSizes(t *testing.T) {
 	w, err := NewPartialPackedRecordBatchWriterWithTextRefsAsBinary(cfg.RootPath, schema, 0, 0, groups, cfg, nil, "parquet", nil)
 	require.NoError(t, err)
 	defer w.Abort()
+	w.EnableFieldLogicalSizes()
 	before, err := storagev2.GetFilesystemMetricsWithConfig(cfg)
 	require.NoError(t, err)
 	require.Contains(t, before, "origin")
@@ -257,47 +258,6 @@ func TestPackedRecordBatchWriterCopiedTextFieldLogicalSizes(t *testing.T) {
 	require.Contains(t, after, "origin")
 	require.Equal(t, before["origin"].ReadCount, after["origin"].ReadCount)
 	require.Equal(t, before["origin"].ReadBytes, after["origin"].ReadBytes)
-}
-
-func TestPartialPackedBatchWriterFieldLogicalSizes(t *testing.T) {
-	ages := &schemapb.FieldSchema{FieldID: 201, Name: "age", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int16, ElementNullable: true, Nullable: true}
-	names := &schemapb.FieldSchema{FieldID: 202, Name: "name", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar, ElementNullable: true, Nullable: true}
-	scalar := &schemapb.FieldSchema{FieldID: 100, DataType: schemapb.DataType_Int64, Nullable: true}
-	target := &schemapb.CollectionSchema{
-		Fields:            []*schemapb.FieldSchema{scalar, {FieldID: 101, DataType: schemapb.DataType_VarChar}},
-		StructArrayFields: []*schemapb.StructArrayFieldSchema{{FieldID: 200, Nullable: true, Fields: []*schemapb.FieldSchema{ages, names}}},
-	}
-	// The partial writer receives only physical FieldSchemas (not their
-	// parents), interleaved with a top-level field in native group order.
-	projected := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{names, scalar, ages}}
-	arrowSchema, err := ConvertToArrowSchema(projected, true)
-	require.NoError(t, err)
-	w := &packedRecordBatchWriter{writer: &packed.FFIPackedWriter{}, schema: projected, arrowSchema: arrowSchema}
-	require.NoError(t, w.SetFieldLogicalSizeSchema(target))
-	b := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
-	defer b.Release()
-	nameList := b.Field(0).(*array.ListBuilder)
-	nameList.Append(true)
-	nameList.ValueBuilder().(*array.StringBuilder).AppendValues([]string{"猫", ""}, nil)
-	nameList.AppendNull()
-	b.Field(1).AppendEmptyValues(2)
-	ageList := b.Field(2).(*array.ListBuilder)
-	ageList.Append(true)
-	ageList.ValueBuilder().(*array.Int16Builder).AppendValues([]int16{7, 0}, []bool{true, false})
-	ageList.AppendNull()
-	rec := NewSimpleArrowRecord(b.NewRecord(), map[FieldID]int{202: 0, 100: 1, 201: 2})
-	defer rec.Release()
-	write := mockey.Mock((*packed.FFIPackedWriter).WriteRecordBatch).Return(nil).Build()
-	defer write.UnPatch()
-	require.NoError(t, w.Write(rec))
-	require.ErrorIs(t, w.SetFieldLogicalSizeSchema(target), merr.ErrServiceInternal)
-	snapshot := w.GetFieldLogicalSizes()
-	require.Len(t, snapshot.Fields, 4)
-	requireLogicalSize(t, snapshot.Fields[200], 0, 2) // one shared row mask
-	requireLogicalSize(t, snapshot.Fields[201], 2, 2) // only element validity
-	requireLogicalSize(t, snapshot.Fields[202], 3, 2)
-	requireLogicalSize(t, snapshot.Fields[100], 16, 2)
-	require.NotContains(t, snapshot.Fields, int64(101))
 }
 
 func TestPackedTextBatchWriterNativeFieldLogicalSizes(t *testing.T) {
@@ -326,7 +286,8 @@ func TestPackedTextBatchWriterNativeFieldLogicalSizes(t *testing.T) {
 	defer rec.Release()
 
 	w := &packedTextBatchWriter{v3BatchStats: v3BatchStats{
-		logicalLayout: newLogicalSizeLayout(schema, schema, typeutil.NewUniqueSet(rewritten, missingTotal)),
+		collectFieldLogicalSizes: true,
+		logicalLayout:            newLogicalSizeLayout(schema, schema, typeutil.NewUniqueSet(rewritten, missingTotal)),
 	}}
 	require.NoError(t, w.writeBatch(rec, schema, nil, func(uint64) error { return nil }))
 	before := w.GetFieldLogicalSizes()
@@ -578,4 +539,29 @@ func TestToWriterRecordRejectsNonNullTextTypeMismatch(t *testing.T) {
 		require.Nil(t, converted)
 		require.Nil(t, release)
 	})
+}
+
+func TestPackedRecordBatchWriterDisabledFieldLogicalSizesByDefault(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, DataType: schemapb.DataType_VarChar},
+	}}
+	target, err := ConvertToArrowSchema(schema, true)
+	require.NoError(t, err)
+	b := array.NewRecordBuilder(memory.DefaultAllocator, target)
+	defer b.Release()
+	b.Field(0).(*array.StringBuilder).Append("hello")
+	rec := NewSimpleArrowRecord(b.NewRecord(), map[FieldID]int{100: 0})
+	defer rec.Release()
+
+	w := &packedRecordBatchWriter{
+		v3BatchStats: v3BatchStats{columnGroupUncompressed: make(map[int64]uint64)},
+		writer:       &packed.FFIPackedWriter{}, schema: schema, arrowSchema: target,
+		columnGroups: []storagecommon.ColumnGroup{{GroupID: 0, Columns: []int{0}, Fields: []int64{100}}},
+	}
+	write := mockey.Mock((*packed.FFIPackedWriter).WriteRecordBatch).Return(nil).Build()
+	defer write.UnPatch()
+
+	require.NoError(t, w.Write(rec))
+	require.EqualValues(t, 1, w.GetWrittenRowNum())
+	require.Nil(t, w.GetFieldLogicalSizes())
 }

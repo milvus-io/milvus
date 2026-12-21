@@ -24,6 +24,7 @@ import (
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storagecommon"
@@ -55,20 +56,22 @@ type quantileEntry struct {
 //
 // Not safe for concurrent use — the metacache SegmentStats wrapper guards it.
 type StatisticsCollector struct {
-	numRows            int64
-	unmeasuredPrefix   bool // A recovered nonempty segment had no Statistics to seed its collector.
-	fieldLogicalSizes  *datapb.FieldLogicalSizes
-	insertBinlogSize   int64
-	insertBinlogCount  int64
-	statsBinlogSize    int64
-	deltaBinlogSize    int64
-	deltaBinlogCount   int64
-	deleteNumRows      int64
-	deltaTimestampFrom uint64
-	deltaTimestampTo   uint64
-	timestampFrom      uint64
-	timestampTo        uint64
-	nullCounts         map[int64]int64
+	numRows              int64
+	logicalWriteBytes    int64
+	hasLogicalWriteBytes bool
+	logicalWriteInvalid  bool
+	logicalWriteFallback *datapb.LogicalWriteFallback
+	insertBinlogSize     int64
+	insertBinlogCount    int64
+	statsBinlogSize      int64
+	deltaBinlogSize      int64
+	deltaBinlogCount     int64
+	deleteNumRows        int64
+	deltaTimestampFrom   uint64
+	deltaTimestampTo     uint64
+	timestampFrom        uint64
+	timestampTo          uint64
+	nullCounts           map[int64]int64
 	// validElementCounts holds the VectorArray fields whose every binlog so
 	// far carried a valid element count; validElementUnknown the fields that
 	// lost it (see digestValidElementCounts).
@@ -96,12 +99,9 @@ func NewStatisticsCollector() *StatisticsCollector {
 // and existing statistics such as quantiles still start with the first new batch.
 func NewStatisticsCollectorFromStats(stats *datapb.Statistics, numRows int64) *StatisticsCollector {
 	if stats == nil {
-		return &StatisticsCollector{unmeasuredPrefix: numRows > 0}
+		return &StatisticsCollector{logicalWriteInvalid: numRows > 0}
 	}
-	c := &StatisticsCollector{numRows: numRows}
-	if sizes := stats.GetFieldLogicalSizes(); FieldLogicalSizesCover(sizes, numRows) {
-		c.fieldLogicalSizes = cloneFieldLogicalSizes(sizes)
-	}
+	c := &StatisticsCollector{numRows: numRows, logicalWriteInvalid: numRows > 0}
 	c.insertBinlogSize = stats.GetInsertBinlogSize()
 	c.insertBinlogCount = stats.GetInsertBinlogCount()
 	c.statsBinlogSize = stats.GetStatsBinlogSize()
@@ -249,17 +249,37 @@ func (c *StatisticsCollector) Digest(
 	statsBlobSize, rows int64,
 	tsFrom, tsTo uint64,
 ) {
-	c.DigestWithFieldSizes(inserts, delta, statsBlobSize, rows, tsFrom, tsTo, nil)
+	c.DigestWithLogicalWriteBytes(inserts, delta, statsBlobSize, rows, tsFrom, tsTo, nil, nil)
 }
 
-// DigestWithFieldSizes records one sync. sizes describes the inserted rows of
-// this sync, before they become part of the segment's committed prefix.
-func (c *StatisticsCollector) DigestWithFieldSizes(
+// DigestWithLogicalWriteBytes records one sync. logicalWriteBytes, when
+// non-nil, carries the scalar logical user payload bytes measured for this
+// sync's inserted rows (used only by bulk-import V2 writers; never published
+// onto SegmentInfo.Stats). When logicalWriteBytes is nil on a non-empty sync,
+// fallback preserves the first failure classification (reason, segment, field).
+func (c *StatisticsCollector) DigestWithLogicalWriteBytes(
 	inserts map[int64]*datapb.FieldBinlog, delta *datapb.FieldBinlog,
-	statsBlobSize, rows int64, tsFrom, tsTo uint64, sizes *datapb.FieldLogicalSizes,
+	statsBlobSize, rows int64, tsFrom, tsTo uint64,
+	logicalWriteBytes *int64, fallback *datapb.LogicalWriteFallback,
 ) {
-	if !c.unmeasuredPrefix && (rows != 0 || c.fieldLogicalSizes == nil) {
-		c.fieldLogicalSizes = AppendFieldLogicalSizes(c.fieldLogicalSizes, c.numRows, sizes, rows)
+	if rows > 0 {
+		if logicalWriteBytes == nil || *logicalWriteBytes < 0 {
+			if !c.logicalWriteInvalid && fallback != nil && fallback.GetReason() != "" {
+				c.logicalWriteFallback = proto.CloneOf(fallback)
+			}
+			c.logicalWriteInvalid = true
+			c.hasLogicalWriteBytes = false
+			c.logicalWriteBytes = 0
+		} else if !c.logicalWriteInvalid {
+			if *logicalWriteBytes > math.MaxInt64-c.logicalWriteBytes {
+				c.logicalWriteBytes = math.MaxInt64
+			} else {
+				c.logicalWriteBytes += *logicalWriteBytes
+			}
+			c.hasLogicalWriteBytes = true
+		}
+	} else if logicalWriteBytes != nil && *logicalWriteBytes == 0 && !c.logicalWriteInvalid && !c.hasLogicalWriteBytes {
+		c.hasLogicalWriteBytes = true
 	}
 	c.numRows += rows
 	c.digestValidElementCounts(inserts)
@@ -374,11 +394,24 @@ func (c *StatisticsCollector) digestValidElementCounts(inserts map[int64]*datapb
 	}
 }
 
+// LogicalWriteBytes returns the cumulative scalar logical write bytes measured
+// across all digested batches, or (0, fallback, false) if any non-empty batch
+// lacked a valid measurement or no batch was measured.
+func (c *StatisticsCollector) LogicalWriteBytes() (int64, *datapb.LogicalWriteFallback, bool) {
+	if c.logicalWriteInvalid || !c.hasLogicalWriteBytes {
+		if c.logicalWriteFallback != nil {
+			return 0, proto.CloneOf(c.logicalWriteFallback), false
+		}
+		return 0, nil, false
+	}
+	return c.logicalWriteBytes, nil, true
+}
+
 // Publish returns the cumulative Statistics digested so far, or nil if nothing
 // has been digested. No scaling — the value reflects exactly what the collector
 // has seen.
 func (c *StatisticsCollector) Publish() *datapb.Statistics {
-	if c.numRows == 0 && c.fieldLogicalSizes == nil && c.deltaBinlogCount == 0 && c.statsBinlogSize == 0 && c.insertBinlogCount == 0 && c.columnGroups == nil {
+	if c.numRows == 0 && c.deltaBinlogCount == 0 && c.statsBinlogSize == 0 && c.insertBinlogCount == 0 && c.columnGroups == nil {
 		return nil
 	}
 	var nullCounts map[int64]int64
@@ -416,7 +449,6 @@ func (c *StatisticsCollector) Publish() *datapb.Statistics {
 		TimestampTo:        c.timestampTo,
 		NullCounts:         nullCounts,
 		ValidElementCounts: validElementCounts,
-		FieldLogicalSizes:  cloneFieldLogicalSizes(c.fieldLogicalSizes),
 		TimestampQuantiles: c.quantiles(),
 		Formats:            formats,
 	}
@@ -463,7 +495,9 @@ func (c *StatisticsCollector) quantiles() []int64 {
 // SegmentStats wrapper to share the accumulator by pointer across Clone().
 func (c *StatisticsCollector) Clone() *StatisticsCollector {
 	cp := *c
-	cp.fieldLogicalSizes = cloneFieldLogicalSizes(c.fieldLogicalSizes)
+	if c.logicalWriteFallback != nil {
+		cp.logicalWriteFallback = proto.CloneOf(c.logicalWriteFallback)
+	}
 	if c.nullCounts != nil {
 		cp.nullCounts = make(map[int64]int64, len(c.nullCounts))
 		for f, n := range c.nullCounts {

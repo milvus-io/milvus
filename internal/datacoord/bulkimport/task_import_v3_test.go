@@ -77,7 +77,7 @@ func TestImportTaskV3PrepareRetryRecordsOldSegmentInOneWrite(t *testing.T) {
 	// Exactly one task write, carrying the new run/segment/log range, the old
 	// segment id appended to old_segment_ids, and the reset state/node/reason.
 	importMeta.EXPECT().UpdateTask(mock.Anything, int64(10),
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
+		mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
 	).RunAndReturn(func(_ context.Context, _ int64, actions ...UpdateAction) error {
 		updates++
 		clone := task.Clone()
@@ -178,7 +178,7 @@ func TestImportTaskV3PrepareRetrySurvivesTransientRepoint(t *testing.T) {
 	alloc.EXPECT().AllocID(mock.Anything).Return(int64(200), nil).Once()
 	alloc.EXPECT().AllocN(mock.Anything).Return(int64(5000), int64(6000), nil).Once()
 	importMeta.EXPECT().UpdateTask(mock.Anything, int64(10),
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
+		mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
 	).Return(errRetryUpdate).Once()
 
 	task.prepareRetry(cluster)
@@ -366,7 +366,7 @@ func TestImportTaskV3AcceptanceNotifiesIndexAndStatsBuild(t *testing.T) {
 	}, nil).Once()
 	// One GetJob for the Completed-race guard, one inside acceptResult.
 	importMeta.EXPECT().GetJob(mock.Anything, int64(1)).Return(job).Twice()
-	importMeta.EXPECT().UpdateTask(mock.Anything, int64(10), mock.Anything).Return(nil).Once()
+	importMeta.EXPECT().UpdateTask(mock.Anything, int64(10), mock.Anything, mock.Anything).Return(nil).Once()
 
 	task.QueryTaskOnWorker(cluster)
 
@@ -388,7 +388,7 @@ func TestImportTaskV3AcceptanceNotifiesIndexAndStatsBuild(t *testing.T) {
 		Segments: []*datapb.ImportTaskV3Result{{Rows: 0}},
 	}, nil).Once()
 	importMeta.EXPECT().GetJob(mock.Anything, int64(1)).Return(job).Twice()
-	importMeta.EXPECT().UpdateTask(mock.Anything, int64(11), mock.Anything).Return(nil).Once()
+	importMeta.EXPECT().UpdateTask(mock.Anything, int64(11), mock.Anything, mock.Anything).Return(nil).Once()
 
 	task2.QueryTaskOnWorker(cluster)
 
@@ -473,7 +473,7 @@ func TestImportTaskV3QueryRetryPreparesFreshRun(t *testing.T) {
 	alloc.EXPECT().AllocID(mock.Anything).Return(int64(200), nil).Once()
 	alloc.EXPECT().AllocN(mock.Anything).Return(int64(5000), int64(6000), nil).Once()
 	importMeta.EXPECT().UpdateTask(mock.Anything, int64(10),
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
+		mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
 	).RunAndReturn(func(_ context.Context, _ int64, actions ...UpdateAction) error {
 		clone := task.Clone()
 		for _, action := range actions {
@@ -560,7 +560,7 @@ func TestImportTaskV3QueryRPCErrorClassification(t *testing.T) {
 			alloc.EXPECT().AllocID(mock.Anything).Return(int64(200), nil).Once()
 			alloc.EXPECT().AllocN(mock.Anything).Return(int64(5000), int64(6000), nil).Once()
 			importMeta.EXPECT().UpdateTask(mock.Anything, int64(10),
-				mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
+				mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
 			).Run(func(_ context.Context, _ int64, actions ...UpdateAction) {
 				clone := task.Clone().(*importTaskV3)
 				for _, action := range actions {
@@ -722,7 +722,7 @@ func TestImportTaskV3CreateRPCErrorVerdict(t *testing.T) {
 				alloc.EXPECT().AllocID(mock.Anything).Return(int64(200), nil).Once()
 				alloc.EXPECT().AllocN(mock.Anything).Return(int64(5000), int64(6000), nil).Once()
 				importMeta.EXPECT().UpdateTask(mock.Anything, int64(10),
-					mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
+					mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
 				).Run(func(_ context.Context, _ int64, actions ...UpdateAction) {
 					clone := task.Clone().(*importTaskV3)
 					for _, action := range actions {

@@ -141,6 +141,31 @@ func (t *importTaskV3) setOldSegmentIDs(segmentIDs []UniqueID) {
 	t.task.Load().OldSegmentIds = append([]int64(nil), segmentIDs...)
 }
 
+func (t *importTaskV3) setLogicalWriteMetering(bytes *int64, fallback *datapb.LogicalWriteFallback) {
+	p := t.task.Load()
+	if bytes == nil {
+		p.LogicalWriteBytes = nil
+	} else {
+		p.LogicalWriteBytes = proto.Int64(*bytes)
+	}
+	if fallback == nil {
+		p.LogicalWriteFallback = nil
+	} else {
+		p.LogicalWriteFallback = proto.CloneOf(fallback)
+	}
+}
+
+func (t *importTaskV3) getLogicalWriteMetering() (int64, *datapb.LogicalWriteFallback, bool) {
+	p := t.task.Load()
+	if p == nil {
+		return 0, nil, false
+	}
+	if p.LogicalWriteBytes != nil {
+		return p.GetLogicalWriteBytes(), nil, true
+	}
+	return 0, p.GetLogicalWriteFallback(), false
+}
+
 func (t *importTaskV3) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
 	p := t.task.Load()
 	if p.GetRunId() == 0 || p.GetLogRange() == nil {
@@ -253,8 +278,8 @@ func (t *importTaskV3) QueryTaskOnWorker(cluster session.Cluster) {
 		}
 		// A Completed reply that races timeout/abort/new-run ownership must be a
 		// no-op; accepting it would publish segment metadata under a terminal job.
-		if job := t.importMeta.GetJob(context.TODO(), p.GetJobId()); job == nil ||
-			job.GetState() != internalpb.ImportJobState_Importing {
+		job := t.importMeta.GetJob(context.TODO(), p.GetJobId())
+		if job == nil || job.GetState() != internalpb.ImportJobState_Importing {
 			return
 		}
 		segment := t.meta.GetSegment(context.TODO(), p.GetSegmentId())
@@ -270,11 +295,14 @@ func (t *importTaskV3) QueryTaskOnWorker(cluster session.Cluster) {
 			mlog.Warn(context.TODO(), "accept import result failed transiently, will retry", WrapTaskLog(t, mlog.Err(err))...)
 			return
 		}
+		persistedLogicalBytes, persistedFallback := extractImportV3TaskLogicalWriteBytes(job, []int64{p.GetSegmentId()}, resp.GetSegments())
 		if results := resp.GetSegments(); len(results) == 1 && results[0].GetRows() > 0 {
 			meta.NotifySegmentIndexBuild(p.GetSegmentId())
 			meta.NotifySegmentStatsBuild(p.GetSegmentId())
 		}
-		if err := t.importMeta.UpdateTask(context.TODO(), t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Completed)); err != nil {
+		if err := t.importMeta.UpdateTask(context.TODO(), t.GetTaskID(),
+			UpdateState(datapb.ImportTaskStateV2_Completed),
+			UpdateLogicalWriteMetering(persistedLogicalBytes, persistedFallback)); err != nil {
 			mlog.Warn(context.TODO(), "persist accepted import v3 result marker failed", WrapTaskLog(t, mlog.Err(err))...)
 			return
 		}
@@ -364,6 +392,7 @@ func (t *importTaskV3) prepareRetry(cluster session.Cluster) {
 		UpdateNodeID(meta.NullNodeID),
 		UpdateState(datapb.ImportTaskStateV2_Pending),
 		UpdateReason(""),
+		UpdateLogicalWriteMetering(nil, nil),
 	); err != nil {
 		// The write outcome is unknown (a timed-out etcd op may have committed).
 		// Nothing was created, so there is nothing to roll back; retrying on the

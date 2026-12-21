@@ -693,15 +693,11 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 		for id, jsonStats := range segInfo.GetJsonKeyStats() {
 			uncompressedJSONStats[id] = uncompressJSONStats(h, segInfo, jsonStats)
 		}
-		var fieldSizes *datapb.FieldLogicalSizes
-		if !collInfo.IsExternal() {
-			fieldSizes = meta.SegmentFieldLogicalSizes(segInfo)
-		}
 		var stats *datapb.Statistics
 		if segInfo.GetStorageVersion() >= storage.StorageV3 {
-			stats = segInfo.GetStats()
-			if stats != nil {
-				stats.FieldLogicalSizes = nil
+			if rawStats := segInfo.GetStats(); rawStats != nil {
+				stats = proto.Clone(rawStats).(*datapb.Statistics)
+				stats.FieldLogicalSizes = nil //nolint:staticcheck // omit deprecated field from snapshot stats
 			}
 			if !snapshotstorage.HasNonEmptySegmentStats(stats) {
 				stats = nil
@@ -727,7 +723,6 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 			TextIndexFiles:    segInfo.GetTextStatsLogs(),
 			ManifestPath:      segInfo.GetManifestPath(),
 			ManifestHasIndex:  proto.Bool(segInfo.GetManifestHasIndex()),
-			FieldLogicalSizes: fieldSizes,
 			Stats:             stats,
 		})
 	}

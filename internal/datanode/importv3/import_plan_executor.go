@@ -22,6 +22,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
@@ -109,6 +110,9 @@ func executeImportPlan(
 	// the BlobsWriter callback, so it needs an uploader even for StorageV2/V3;
 	// without it the writer dereferences a nil callback on the first stats write.
 	writerOptions = append(writerOptions, storage.WithPluginContext(pluginContext), storage.WithUploader(flushio.NewBinlogIO(cm).Upload))
+	if !plan.GetBackup() && writerSpec.GetStorageVersion() == storage.StorageV3 {
+		writerOptions = append(writerOptions, storage.WithCollectFieldLogicalSizes(true))
+	}
 	fragments := plan.GetFragments()
 	basis := taskcost.ImportReadBasis(req.GetReadBasisBytes(), memoryBudget)
 	// Intermediate and final passes run serially, with one output at a time.
@@ -178,11 +182,17 @@ func executeImportPlan(
 			// coordinator persists SegmentInfo from the manifest/stats, not from
 			// FieldBinlog arrays.
 			segmentResult.ManifestPath = manifestPath
-			if provider, ok := writer.(interface {
-				GetFieldLogicalSizes() *datapb.FieldLogicalSizes
-			}); ok {
-				if sizes := provider.GetFieldLogicalSizes(); storage.FieldLogicalSizesCover(sizes, rows) {
-					statistics.FieldLogicalSizes = sizes
+			if !plan.GetBackup() {
+				if provider, ok := writer.(interface {
+					GetFieldLogicalSizes() *datapb.FieldLogicalSizes
+				}); ok {
+					if total, missingID, ok := storage.SumLogicalWriteBytes(plan.GetCollectionSchema(), provider.GetFieldLogicalSizes(), rows); ok {
+						segmentResult.LogicalWriteBytes = proto.Int64(total)
+					} else {
+						segmentResult.LogicalWriteFallback = storage.LogicalWriteBytesFallback(req.GetSegmentId(), missingID)
+					}
+				} else {
+					segmentResult.LogicalWriteFallback = storage.LogicalWriteBytesFallback(req.GetSegmentId(), 0)
 				}
 			}
 		} else {

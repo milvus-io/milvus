@@ -377,6 +377,9 @@ func NewImportMeta(ctx context.Context, catalog metastore.GenericCatalog, alloc 
 	for _, job := range jobs {
 		importMeta.indexJob(nil, job)
 	}
+	if err := migrateInFlightLegacyImportTasks(ctx, catalog, mt, importMeta); err != nil {
+		return nil, err
+	}
 	return importMeta, nil
 }
 

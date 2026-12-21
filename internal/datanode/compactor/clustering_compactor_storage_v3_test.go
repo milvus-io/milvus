@@ -206,9 +206,7 @@ func (s *ClusteringCompactionTaskStorageV3Suite) TestScalarCompactionWithManifes
 	var totalRows int64
 	for _, segment := range compactionResult.GetSegments() {
 		totalRows += segment.GetNumOfRows()
-		sizes := segment.GetStats().GetFieldLogicalSizes()
-		s.EqualValues(segment.GetNumOfRows(), sizes.GetRowCount())
-		s.EqualValues(segment.GetNumOfRows()*8, sizes.GetFields()[common.RowIDField].GetPayloadBytes())
+		s.Nil(segment.GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
 		s.EqualValues(storage.StorageV3, segment.GetStorageVersion())
 		s.NotEmpty(segment.GetManifest())
 		s.NotEmpty(segment.GetInsertLogs())
@@ -412,7 +410,7 @@ func (s *MixCompactionTaskStorageV3Suite) TestMergeSortPreservesTextLobFiles() {
 	s.EqualValues(storage.StorageV3, segment.GetStorageVersion())
 	s.NotEmpty(segment.GetManifest())
 	s.True(segment.GetIsSorted())
-	s.EqualValues(4*(256+len("segment-10-row-0-")), segment.GetStats().GetFieldLogicalSizes().GetFields()[StringField].GetPayloadBytes())
+	s.Nil(segment.GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
 
 	outputLobFiles, err := packed.GetManifestLobFiles(segment.GetManifest(), s.task.compactionParams.StorageConfig)
 	s.Require().NoError(err)
@@ -577,18 +575,16 @@ func (s *MixCompactionTaskStorageV3Suite) TestMergeSortRoutesReusedTextToActualO
 	s.task.compactionParams = compaction.GenParams()
 	s.task.compactionParams.UseMergeSort, s.task.compactionParams.BinLogMaxSize = true, 1
 	alloc := allocator.NewLocalAllocator(7777777, math.MaxInt64)
-	expected := make(map[int64]uint64)
+	expected := make(map[int64]struct{})
 	for _, id := range []int64{1000, 9} {
 		_, _, _, _, manifest, _, stats, err := s.initTextLOBStorageV3Segment(1, id, alloc)
 		s.Require().NoError(err)
-		payload := uint64(len(fmt.Sprintf("segment-%d-row-0-", id)) + 256)
-		s.Require().EqualValues(payload, stats.GetFieldLogicalSizes().GetFields()[StringField].GetPayloadBytes())
-		expected[id*100] = payload
+		s.Nil(stats.GetFieldLogicalSizes()) //nolint:staticcheck
+		expected[id*100] = struct{}{}
 		// Missing group-size estimates allow REUSE despite the real rotation.
 		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
 			CollectionID: CollectionID, PartitionID: PartitionID, SegmentID: id,
 			StorageVersion: storage.StorageV3, Manifest: manifest, IsSorted: true,
-			FieldLogicalSizes: stats.GetFieldLogicalSizes(),
 		})
 	}
 	cfg := s.task.compactionParams.StorageConfig
@@ -602,9 +598,7 @@ func (s *MixCompactionTaskStorageV3Suite) TestMergeSortRoutesReusedTextToActualO
 		s.Require().Equal(1, rows)
 		pk := cols[Int64Field][0].(int64)
 		s.Require().Contains(expected, pk)
-		sizes := out.GetStats().GetFieldLogicalSizes()
-		s.EqualValues(1, sizes.GetRowCount())
-		s.EqualValues(expected[pk], sizes.GetFields()[StringField].GetPayloadBytes())
+		s.Nil(out.GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
 		delete(expected, pk)
 	}
 	s.Empty(expected)
@@ -652,10 +646,7 @@ func TestCompactionRewrittenTextSizesAfterDeleteTTLAndSplit(t *testing.T) {
 				withFillValue(func(i int, _ uint64, v map[int64]any) {
 					v[bumpFxPKField], v[nameID], v[bodyID] = int64(i+1), names[i], bodies[i]
 				}))
-			input := fix.segment.GetFieldLogicalSizes()
-			require.EqualValues(t, 4, input.GetRowCount())
-			require.Equal(t, &datapb.FieldLogicalSize{PayloadBytes: 5, ValidityBits: 4}, input.GetFields()[nameID])
-			require.Equal(t, &datapb.FieldLogicalSize{PayloadBytes: 155544}, input.GetFields()[bodyID])
+			require.Nil(t, fix.segment.GetFieldLogicalSizes()) //nolint:staticcheck
 
 			fix.task.plan.MaxSize, fix.task.compactionParams.BinLogMaxSize = 1, 1
 			var result *datapb.CompactionPlanResult
@@ -696,10 +687,7 @@ func TestCompactionRewrittenTextSizesAfterDeleteTTLAndSplit(t *testing.T) {
 				_, err = reader.Next()
 				require.ErrorIs(t, err, io.EOF)
 				require.NoError(t, reader.Close())
-				sizes := out.GetStats().GetFieldLogicalSizes()
-				require.EqualValues(t, 1, sizes.GetRowCount())
-				require.Equal(t, &datapb.FieldLogicalSize{PayloadBytes: uint64(len(names[i].(string))), ValidityBits: 1}, sizes.GetFields()[nameID])
-				require.Equal(t, &datapb.FieldLogicalSize{PayloadBytes: uint64(len(bodies[i]))}, sizes.GetFields()[bodyID])
+				require.Nil(t, out.GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
 			}
 		})
 	}
@@ -750,8 +738,7 @@ func TestCompactionReusedTextLogicalSizes(t *testing.T) {
 			refs := readTextRefs(t, fix, fix.sourceManifest, textID)
 			require.Equal(t, byte(1), refs[0][0])
 			require.Equal(t, tc.keepInline, refs[1][0] == 0)
-			sourceSize := uint64(len(bodies[0]) + len(bodies[1]))
-			require.Equal(t, &datapb.FieldLogicalSize{PayloadBytes: sourceSize, ValidityBits: 2}, fix.segment.GetFieldLogicalSizes().GetFields()[textID])
+			require.Nil(t, fix.segment.GetFieldLogicalSizes()) //nolint:staticcheck
 			lobDir := path.Join(storage.SegmentPartitionBasePath(fix.cfg.GetRootPath(), CollectionID, PartitionID), "lobs", fmt.Sprint(textID))
 			require.NoError(t, os.Rename(lobDir, lobDir+".unavailable"))
 
@@ -781,18 +768,7 @@ func TestCompactionReusedTextLogicalSizes(t *testing.T) {
 			var rowCount int64
 			for _, out := range result.GetSegments() {
 				rowCount += out.GetNumOfRows()
-				sizes := out.GetStats().GetFieldLogicalSizes()
-				require.Equal(t, out.GetNumOfRows(), sizes.GetRowCount())
-				require.EqualValues(t, sizes.GetRowCount()*8, sizes.GetFields()[bumpFxPKField].GetPayloadBytes())
-				require.NotContains(t, sizes.GetFields(), bumpFxTextField) // dropped from target schema
-				switch {
-				case tc.keepInline:
-					require.Equal(t, &datapb.FieldLogicalSize{PayloadBytes: 3, ValidityBits: 1}, sizes.GetFields()[textID])
-				case tc.deleteFirst || tc.split:
-					require.NotContains(t, sizes.GetFields(), textID)
-				default:
-					require.Equal(t, &datapb.FieldLogicalSize{PayloadBytes: sourceSize, ValidityBits: 2}, sizes.GetFields()[textID])
-				}
+				require.Nil(t, out.GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
 				for pk, ref := range readTextRefs(t, fix, out.GetManifest(), textID) {
 					require.Equal(t, refs[pk], ref)
 				}

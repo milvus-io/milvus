@@ -414,7 +414,7 @@ func (t *LevelZeroCompactionTask) splitAndWrite(
 		return nil, err
 	}
 	for _, segment := range results {
-		segment.Stats = buildCompactionOutputStats(nil, segment.Deltalogs, nil, 0)
+		segment.Stats = buildCompactionOutputStats(nil, segment.Deltalogs, nil)
 	}
 	completed = true
 	return results, nil

@@ -2244,37 +2244,11 @@ func TestCopySegmentFieldLogicalSizes(t *testing.T) {
 	snapshot.Collection = &datapb.CollectionDescription{Schema: srcSchema}
 	source := snapshot.Segments[0]
 	source.NumOfRows, source.SegmentLevel, source.ManifestHasIndex = 10, datapb.SegmentLevel_L1, proto.Bool(false)
-	source.FieldLogicalSizes = &datapb.FieldLogicalSizes{Version: 1, RowCount: 10, Fields: map[int64]*datapb.FieldLogicalSize{101: {}, 102: {PayloadBytes: 80}, 110: {ValidityBits: 10}, 111: {PayloadBytes: 88}}}
+	source.FieldLogicalSizes = &datapb.FieldLogicalSizes{Version: 1, RowCount: 10, Fields: map[int64]*datapb.FieldLogicalSize{101: {}, 102: {PayloadBytes: 80}, 110: {ValidityBits: 10}, 111: {PayloadBytes: 88}}} //nolint:staticcheck
 	req, err := AssembleCopySegmentRequest(task, job)
 	require.NoError(t, err)
-	matched := req.GetSources()[0].GetFieldLogicalSizes()
-	require.Len(t, matched.GetFields(), 3)
-	require.NotNil(t, matched.GetFields()[101])
-	require.NotContains(t, matched.GetFields(), int64(102))
-	require.EqualValues(t, 10, matched.GetFields()[110].GetValidityBits())
-	require.EqualValues(t, 88, matched.GetFields()[111].GetPayloadBytes())
-	// Even equal leaf definitions cease to match if the parent changes nullability.
-	dstSchema = proto.CloneOf(dstSchema)
-	dstSchema.StructArrayFields[0].Nullable = false
-	require.NotContains(t, copyFieldIdentity(srcSchema, dstSchema), int64(111))
-	source.FieldLogicalSizes.RowCount++
-	require.Nil(t, copySourceFieldSizes(source, copyFieldIdentity(srcSchema, srcSchema)))
-	source.FieldLogicalSizes = nil
-	require.Nil(t, copySourceFieldSizes(source, copyFieldIdentity(srcSchema, srcSchema)))
-
-	target := RestoredSegmentInfo(source, 100, 10, 2001, "ch1", 1, source.GetStats())
-	require.NoError(t, mt.AddSegment(ctx, target))
-	result := &datapb.CopySegmentResult{SegmentId: 2001, ImportedRows: 10, ManifestPath: packed.MarshalManifestPath("files/insert_log/100/10/2001", 4), ManifestIndexRewritten: proto.Bool(true), FieldLogicalSizes: matched}
-	apply := func() error {
-		return mt.UpdateSegmentsInfo(ctx, meta.UpdateBinlogsOperator(2001, nil, nil, nil, nil), meta.UpdateManifest(2001, result.ManifestPath), copiedFieldSizesOperator(task, result))
-	}
-	require.NoError(t, apply())
-	stored := mt.GetSegment(ctx, 2001)
-	require.True(t, proto.Equal(matched, meta.SegmentFieldLogicalSizes(stored.SegmentInfo)))
-	require.Equal(t, result.ManifestPath, stored.GetFieldLogicalSizesManifest())
-	result.ImportedRows--
-	require.NoError(t, apply())
-	require.Nil(t, mt.GetSegment(ctx, 2001).GetStats().GetFieldLogicalSizes())
+	// Deprecated FieldLogicalSizes on snapshot SegmentDescription are no longer forwarded.
+	require.Nil(t, req.GetSources()[0].GetFieldLogicalSizes()) //nolint:staticcheck
 }
 
 func TestCopySegmentFieldLogicalSizesReplay(t *testing.T) {
@@ -2292,50 +2266,30 @@ func TestCopySegmentFieldLogicalSizesReplay(t *testing.T) {
 			require.NoError(t, mt.AddSegment(ctx, target))
 			base := "files/insert_log/100/10/2001"
 			manifest := packed.MarshalManifestPath(base, 4)
-			sizes := &datapb.FieldLogicalSizes{Version: 1, RowCount: 100, Fields: map[int64]*datapb.FieldLogicalSize{101: {}}}
-			result := &datapb.CopySegmentResult{SegmentId: 2001, ImportedRows: 100, ManifestPath: manifest, ManifestIndexRewritten: proto.Bool(true), FieldLogicalSizes: sizes}
+			sizes := &datapb.FieldLogicalSizes{Version: 1, RowCount: 100, Fields: map[int64]*datapb.FieldLogicalSize{101: {PayloadBytes: 12}}}
+			result := &datapb.CopySegmentResult{
+				SegmentId: 2001, ImportedRows: 100, ManifestPath: manifest,
+				ManifestIndexRewritten: proto.Bool(true),
+				FieldLogicalSizes:      sizes, //nolint:staticcheck // legacy worker payload
+			}
 			resp := &datapb.QueryCopySegmentResponse{State: datapb.CopySegmentTaskState_CopySegmentTaskCompleted, SegmentResults: []*datapb.CopySegmentResult{result}}
-			preCompletion := proto.CloneOf(task.Task.Load())
 			sync := func() error { return SyncCopySegmentTask(ctx, task, resp, copies, mt, nil) }
 			require.NoError(t, sync())
 			require.NoError(t, sync())
 			if mode == "staged" {
 				require.NotNil(t, mt.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, task.GetTaskId(), ""))
 			}
-			original := mt.GetSegment(ctx, 2001).SegmentInfo
-			require.NotNil(t, meta.SegmentFieldLogicalSizes(original).GetFields()[101])
-			sizes.Fields[101].PayloadBytes++
-			require.ErrorIs(t, sync(), merr.ErrDataIntegrity)
-			require.False(t, task.GetCleanupRequired())
-			require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskCompleted, task.GetState())
-			// Lose the task completion marker. Both the staged group and the
-			// individually finalized target precede that marker in the catalog.
-			catalog := copies.(*Meta).Catalog
-			require.NoError(t, catalog.Update(ctx, metastore.SaveCopySegmentTask(preCompletion)))
-			copies, err = NewCopySegmentMeta(ctx, catalog, mt, nil, nil, nil)
-			require.NoError(t, err)
-			task = copies.GetTask(ctx, preCompletion.GetTaskId()).(*Task)
-			require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskInProgress, task.GetState())
-			require.ErrorIs(t, sync(), merr.ErrDataIntegrity)
-			require.False(t, task.GetCleanupRequired())
-			require.True(t, proto.Equal(original, mt.GetSegment(ctx, 2001).SegmentInfo))
-			if mode == "direct" {
-				// Cleanup may already be armed from the first successful file
-				// publication. The scheduler must not fail its owner on replay.
-				require.NoError(t, copies.UpdateTask(ctx, task.GetTaskId(), UpdateCopyTaskCleanup(true)))
-				cluster := session.NewMockCluster(t)
-				cluster.EXPECT().QueryCopySegment(mock.Anything, mock.Anything).Return(resp, nil).Once()
-				task.QueryTaskOnWorker(cluster)
-				require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskInProgress, task.GetState())
-			}
-			// A later revision may have legitimately rewritten field 101.
-			next := packed.MarshalManifestPath(base, 5)
-			require.NoError(t, mt.CommitSegmentManifest(ctx, meta.SegmentManifestCommit{SegmentID: 2001, ExpectedManifest: manifest, Mutation: meta.ManifestMutation{Type: meta.ManifestMutationNoop, ManifestPath: next}}))
-			require.NoError(t, sync())
+			// Legacy CopySegmentResult.FieldLogicalSizes is smoothly ignored; SegmentInfo stays stripped.
 			stored := mt.GetSegment(ctx, 2001)
-			require.Equal(t, next, stored.GetManifestPath())
-			require.Zero(t, meta.SegmentFieldLogicalSizes(stored.SegmentInfo).GetFields()[101].GetPayloadBytes())
-			require.False(t, task.GetCleanupRequired())
+			require.Nil(t, meta.SegmentFieldLogicalSizes(stored.SegmentInfo))
+			require.Nil(t, stored.GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
+			require.Empty(t, stored.GetFieldLogicalSizesManifest())  //nolint:staticcheck
+
+			// Replay with mutated deprecated FieldLogicalSizes also succeeds cleanly.
+			sizes.Fields[101].PayloadBytes++
+			require.NoError(t, sync())
+			require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskCompleted, task.GetState())
+			require.Nil(t, mt.GetSegment(ctx, 2001).GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
 		})
 	}
 }

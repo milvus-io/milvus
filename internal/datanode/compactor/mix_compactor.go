@@ -242,18 +242,17 @@ func (t *mixCompactionTask) mergeSplit(
 		return nil, err
 	}
 
-	lineage := newTextSizeLineage(writerSchema, t.lobContext, t.plan.GetSegmentBinlogs())
 	readBasis := compactionReadBasis(t.plan)
 	budget := taskcost.NewBudget(readBasis)
 	mWriter.setWriteBudget(budget.WriteBufferBytes(1))
 	readBufferSize := budget.ReadBatchBytes(1)
-	for i, seg := range t.plan.GetSegmentBinlogs() {
+	for _, seg := range t.plan.GetSegmentBinlogs() {
 		input, err := t.prepareMixSegment(ctx, seg, pkField, readBufferSize)
 		if err != nil {
 			_ = mWriter.Abort()
 			return nil, err
 		}
-		del, exp, err := t.writeSegment(ctx, seg, input, mWriter, pkField, writerSchema, lineage, i)
+		del, exp, err := t.writeSegment(ctx, seg, input, mWriter, pkField, writerSchema)
 		input.close()
 		if err != nil {
 			_ = mWriter.Abort()
@@ -267,7 +266,6 @@ func (t *mixCompactionTask) mergeSplit(
 		return nil, err
 	}
 	res := mWriter.GetCompactionSegments()
-	lineage.finish(res)
 	if len(res) == 0 {
 		// append an empty segment
 		id, err := segIDAlloc.AllocOne()
@@ -340,7 +338,7 @@ func (t *mixCompactionTask) prepareMixSegment(ctx context.Context,
 func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	seg *datapb.CompactionSegmentBinlogs, input *mixSegmentInput,
 	mWriter *MultiSegmentWriter, pkField *schemapb.FieldSchema,
-	writerSchema *schemapb.CollectionSchema, lineage *textSizeLineage, source int,
+	writerSchema *schemapb.CollectionSchema,
 ) (deletedRowCount, expiredRowCount int64, err error) {
 	entityFilter := compaction.NewEntityFilter(input.delta, t.plan.GetCollectionTtl(), t.currentTime, seg.GetCommitTimestamp())
 
@@ -351,13 +349,6 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	}
 	defer materializer.Close()
 
-	var onWritten onSegmentWrite
-	if lineage != nil {
-		lineage.sources[source].present = input.existingFields
-		onWritten = func(segmentID int64, r storage.Record, _ int) {
-			lineage.recordRange(segmentID, source, r, 0, r.Len())
-		}
-	}
 	hasTTLField := t.ttlFieldID >= common.StartOfUserFieldID
 	var totalRowsRead int64
 
@@ -454,7 +445,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 					if out != rec {
 						defer out.Release()
 					}
-					return mWriter.write(out, onWritten)
+					return mWriter.Write(out)
 				}()
 				if err != nil {
 					rb.Release()
@@ -465,7 +456,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 			rb.Release()
 		} else {
 			out := overwriteRecordTimestamps(r, seg.GetCommitTimestamp())
-			err := mWriter.write(out, onWritten)
+			err := mWriter.Write(out)
 			if out != r {
 				out.Release()
 			}
@@ -477,9 +468,6 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 		cleanupMaterializedRecord(r)
 	}
 
-	if lineage != nil {
-		lineage.sources[source].read = totalRowsRead
-	}
 	deltalogDeleteEntriesCount := len(input.delta)
 	deletedRowCount = int64(entityFilter.GetDeletedCount())
 	expiredRowCount = int64(entityFilter.GetExpiredCount())

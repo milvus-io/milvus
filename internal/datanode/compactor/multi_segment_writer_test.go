@@ -450,29 +450,6 @@ func (s *MultiSegmentWriterSuite) TestWriteRotatesOnMaxRows() {
 		})
 		s.Equal([]int64{300, 300, 300, 100}, rows)
 	})
-	s.Run("source rows follow the actual output slices", func() {
-		writer := newWriter()
-		writer.SetSegmentMaxRows(2)
-		lineage := &textSizeLineage{sources: make([]textSizeSource, 2), outputs: make(map[int64]map[int]*textSizePortion)}
-		tracked := &mergeTextSizeWriter{MultiSegmentWriter: writer, lineage: lineage}
-		var values []*storage.Value
-		for i, source := range []int{0, 1, 1, 1, 0} {
-			values = append(values, s.genTestValue(int64(i)))
-			tracked.RecordSourceRow(source)
-		}
-		record, err := storage.ValueSerializer(values, schema)
-		s.Require().NoError(err)
-		defer record.Release()
-		s.Require().NoError(tracked.Write(record))
-		s.Require().NoError(writer.Close())
-		segments := writer.GetCompactionSegments()
-		s.Require().Len(segments, 3)
-		first := lineage.outputs[segments[0].GetSegmentID()]
-		s.EqualValues(1, first[0].rows)
-		s.EqualValues(1, first[1].rows)
-		s.EqualValues(2, lineage.outputs[segments[1].GetSegmentID()][1].rows)
-		s.EqualValues(1, lineage.outputs[segments[2].GetSegmentID()][0].rows)
-	})
 	s.Run("no row cap keeps one segment", func() {
 		writer := newWriter()
 		writer.SetSegmentMaxRows(0)
