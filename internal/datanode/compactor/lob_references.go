@@ -18,6 +18,7 @@ package compactor
 
 import (
 	"cmp"
+	"maps"
 	"path"
 	"slices"
 
@@ -99,6 +100,8 @@ func (refs reusedLOBs) takeFiles() ([]packed.LobFileInfo, error) {
 				return nil, merr.WrapErrDataIntegrityMsg("missing TEXT LOB file %s for field %d in source manifests", fileID, id)
 			}
 			file.ValidRows = rows
+			// Each output owns its metadata while it is finalized asynchronously.
+			file.Properties = maps.Clone(file.Properties)
 			files = append(files, file)
 		}
 		clear(field.counts)

@@ -92,7 +92,8 @@ func TestReusedLOBs(t *testing.T) {
 	id := uuid.MustParse("12345678-1234-5678-9abc-def012345678")
 	file := packed.LobFileInfo{
 		FieldID: fieldID, Path: "lobs/105/" + id.String() + ".vx",
-		TotalRows: 4, ValidRows: 4, FileSizeBytes: 4096,
+		TotalRows: 4, ValidRows: 4, FileSizeBytes: 4096, TotalBytes: 8192,
+		Properties: map[string]string{"codec": "zstd"},
 	}
 	lob := compaction.NewLOBCompactionContext()
 	lob.AddSegmentLobFiles(1, []packed.LobFileInfo{file})
@@ -111,13 +112,24 @@ func TestReusedLOBs(t *testing.T) {
 		next := ref
 		next[20] = 1 // Same file, next row offset.
 		require.NoError(t, count(refs, newBinaryArray(t, [][]byte{next[:]})))
-		files, err := refs.takeFiles()
+		first, err := refs.takeFiles()
 		require.NoError(t, err)
 		want := file
 		want.ValidRows = 2
-		require.Equal(t, []packed.LobFileInfo{want}, files)
+		require.Equal(t, []packed.LobFileInfo{want}, first)
+
+		next[20] = 2
+		require.NoError(t, count(refs, newBinaryArray(t, [][]byte{next[:]})))
+		second, err := refs.takeFiles()
+		require.NoError(t, err)
+		want.ValidRows = 1
+		require.Equal(t, []packed.LobFileInfo{want}, second)
 		require.Equal(t, file, lob.AllLobFiles[1][0])
-		files, err = refs.takeFiles()
+
+		first[0].Properties["codec"] = "changed"
+		require.Equal(t, "zstd", second[0].Properties["codec"])
+		require.Equal(t, "zstd", lob.AllLobFiles[1][0].Properties["codec"])
+		files, err := refs.takeFiles()
 		require.NoError(t, err)
 		require.Empty(t, files)
 	})
