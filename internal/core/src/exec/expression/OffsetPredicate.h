@@ -22,9 +22,9 @@
 #include <mutex>
 #include <optional>
 
+#include "common/BitsetView.h"
 #include "exec/QueryContext.h"
 #include "expr/ITypeExpr.h"
-#include "knowhere/candidate_evaluator.h"
 
 namespace milvus::exec {
 
@@ -34,7 +34,7 @@ class OffsetPredicate {
     OffsetPredicate(expr::TypedExprPtr predicate, QueryContext* query);
     ~OffsetPredicate();
 
-    const knowhere::CandidateEvaluatorView&
+    const CandidateEvaluatorView&
     view() const {
         return view_;
     }
@@ -73,7 +73,7 @@ class OffsetPredicate {
 
     expr::TypedExprPtr predicate_;
     QueryContext* query_;
-    knowhere::CandidateEvaluatorView view_;
+    CandidateEvaluatorView view_;
     mutable std::mutex mutex_;
     mutable std::unique_ptr<Worker> prebuilt_worker_;
     mutable std::exception_ptr failure_;

@@ -195,7 +195,7 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
                 query_context_->get_segment()->SupportsFilterStrategy(
                     query_context_->get_op_context(),
                     info.field_id_,
-                    knowhere::FilterStrategy::In)) {
+                    FilterStrategy::In)) {
                 const auto sampled_ratio =
                     pred->SampleFilterRatio(kDefaultExplicitSampleRows);
                 commit_deferred(std::move(pred), sampled_ratio);
@@ -205,7 +205,7 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
                    query_context_->get_segment()->SupportsFilterStrategy(
                        query_context_->get_op_context(),
                        info.field_id_,
-                       knowhere::FilterStrategy::In,
+                       FilterStrategy::In,
                        &is_disk_index)) {
             const auto sampled_ratio =
                 pred->SampleFilterRatio(info.auto_in_filter_sample_rows);

@@ -110,11 +110,11 @@ SetInt64Field(GeneratedData& ds,
 expr::TypedExprPtr
 ParseFilterExpr(const SchemaPtr& schema, const std::string& expr_str) {
     ScopedSchemaHandle handle(*schema);
-    auto bytes = handle.ParseSearch(expr_str, "vec", 10, "L2", R"({"ef":32})");
+    auto bytes = handle.Parse(expr_str);
     proto::plan::PlanNode node;
     AssertInfo(node.ParseFromArray(bytes.data(), bytes.size()),
                "failed to parse PlanNode proto");
-    return ProtoParser(schema).ParseExprs(node.vector_anns().predicates());
+    return ProtoParser(schema).ParseExprs(node.query().predicates());
 }
 
 void

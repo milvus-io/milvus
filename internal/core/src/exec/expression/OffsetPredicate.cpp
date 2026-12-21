@@ -104,7 +104,7 @@ CollectColdSamplingWindows(
 }
 }  // namespace
 
-using EvalStatus = knowhere::CandidateEvalStatus;
+using EvalStatus = CandidateEvalStatus;
 
 struct OffsetPredicate::Worker {
     explicit Worker(const OffsetPredicate& owner)

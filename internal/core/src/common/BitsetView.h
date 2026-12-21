@@ -20,6 +20,7 @@
 
 #include <boost_ext/dynamic_bitset_ext.hpp>
 #include <deque>
+#include <exception>
 
 #include "bitset/detail/element_wise.h"
 #include "common/Types.h"
@@ -27,6 +28,10 @@
 #include "knowhere/bitsetview.h"
 
 namespace milvus {
+
+using CandidateEvaluatorView = knowhere::CandidateEvaluatorView;
+using CandidateEvalStatus = knowhere::CandidateEvalStatus;
+using FilterStrategy = knowhere::FilterStrategy;
 
 class BitsetView : public knowhere::BitsetView {
  public:
@@ -110,6 +115,17 @@ class BitsetView : public knowhere::BitsetView {
                    size,
                    this->size());
         return {data() + (offset >> 3), size};
+    }
+
+    void
+    attach_in_filter(const CandidateEvaluatorView* evaluator) {
+        try {
+            set_candidate_evaluator(evaluator, FilterStrategy::In);
+        } catch (const std::exception& e) {
+            ThrowInfo(ErrorCode::InvalidParameter,
+                      "failed to attach in_filter candidate evaluator: {}",
+                      e.what());
+        }
     }
 };
 

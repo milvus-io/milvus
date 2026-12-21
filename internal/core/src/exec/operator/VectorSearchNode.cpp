@@ -36,7 +36,6 @@
 #include "exec/expression/Utils.h"
 #include "exec/operator/Utils.h"
 #include "index/contracts/query/IVectorReader.h"
-#include "knowhere/comp/index_param.h"
 #include "monitor/Monitor.h"
 #include "query/Utils.h"
 #include "opentelemetry/trace/span.h"
@@ -203,8 +202,7 @@ PhyVectorSearchNode::GetOutput() {
     const auto& predicate = query_context_->offset_predicate;
     auto op_context = query_context_->get_op_context();
     if (predicate != nullptr) {
-        search_view.set_candidate_evaluator(&predicate->view(),
-                                            knowhere::FilterStrategy::In);
+        search_view.attach_in_filter(&predicate->view());
     }
     try {
         segment_->vector_search(search_info_,
