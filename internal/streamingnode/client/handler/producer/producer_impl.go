@@ -333,8 +333,13 @@ func (p *producerImpl) recvLoop() (err error) {
 						Rate:  0,
 					})
 				}
+				var respErr error = statusErr
+				if produceResp.Error.GetAppendNotSubmitted() {
+					// The server rejected the append before the WAL started writing it.
+					respErr = status.MarkAppendNotSubmitted(statusErr)
+				}
 				result = produceResponse{
-					err: statusErr,
+					err: respErr,
 				}
 			default:
 				// unreachable code.

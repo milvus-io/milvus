@@ -64,8 +64,11 @@ ignored operations. Transport errors, cancellation, shutdown, fencing and
 unclassified failures after submission stop producer resend. They carry a client-side typed
 unknown-outcome marker preserving the cause; no new wire code is introduced.
 Failures obtaining a producer, failing in the client handler before enqueue, or
-failing in the in-process WAL adaptor before interceptor execution retain the
-existing behavior.
+failing in the WAL adaptor before interceptor execution retain the existing
+behavior. A remote StreamingNode reports the last case by setting
+`StreamingError.append_not_submitted` in the produce response. This is a flag
+on the existing error, not a new code. Older StreamingNodes leave it unset, so
+their rejections remain ambiguous to the client.
 Backend retries within the same logical append remain unchanged.
 
 Proxy projects this marker to the existing `ErrServiceWriteOutcomeUnknown`.

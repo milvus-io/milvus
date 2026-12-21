@@ -30,8 +30,10 @@ func IsAppendOutcomeUnknown(err error) bool {
 	return errors.As(err, &outcome)
 }
 
-// appendNotSubmitted marks a client-side failure returned before the message
-// was handed off for transmission, proving it was never persisted.
+// appendNotSubmitted marks a failure that proves the message was never
+// persisted: the client failed before handing it off for transmission, or the
+// WAL rejected it before starting to write it. A StreamingNode carries the WAL
+// mark to remote producers in StreamingError.append_not_submitted.
 type appendNotSubmitted struct {
 	cause error
 }

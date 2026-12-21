@@ -354,6 +354,10 @@ enum StreamingCode {
 message StreamingError {
     StreamingCode code = 1;
     string cause       = 2;
+    // append_not_submitted is set only on a produce response whose append was
+    // rejected before the WAL started writing it, so the message was never persisted.
+    // False means unknown; older servers never set it.
+    bool append_not_submitted = 3;
 }
 
 //

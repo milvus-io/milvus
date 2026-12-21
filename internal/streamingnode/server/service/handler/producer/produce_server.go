@@ -275,7 +275,7 @@ func (p *ProduceServer) sendProduceResult(ctx context.Context, reqID int64, appe
 	}
 	if err != nil {
 		p.logger.Warn(ctx, "append message to wal failed", mlog.Int64("requestID", reqID), mlog.Err(err))
-		resp.Response = &streamingpb.ProduceMessageResponse_Error{Error: status.AsStreamingError(err).AsPBError()}
+		resp.Response = &streamingpb.ProduceMessageResponse_Error{Error: produceErrorToPB(err)}
 	} else {
 		resp.Response = &streamingpb.ProduceMessageResponse_Result{Result: appendResult.IntoProto()}
 	}
@@ -288,5 +288,16 @@ func (p *ProduceServer) sendProduceResult(ctx context.Context, reqID int64, appe
 	case <-p.produceServer.Context().Done():
 		p.logger.Warn(ctx, "stream closed before produce message response sent", mlog.Int64("requestID", reqID), mlog.Any("appendResult", appendResult), mlog.Err(err))
 		return
+	}
+}
+
+// produceErrorToPB keeps the WAL's not-submitted mark on the wire. The client
+// treats an unmarked error after submission as a possibly persisted append.
+func produceErrorToPB(err error) *streamingpb.StreamingError {
+	se := status.AsStreamingError(err)
+	return &streamingpb.StreamingError{
+		Code:               se.Code,
+		Cause:              se.Cause,
+		AppendNotSubmitted: status.IsAppendNotSubmitted(err),
 	}
 }

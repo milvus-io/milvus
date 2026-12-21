@@ -429,7 +429,7 @@ func (w *walAdaptorImpl) appendOne(ctx context.Context, msg message.MutableMessa
 // AppendAsync writes a record to the log asynchronously.
 func (w *walAdaptorImpl) AppendAsync(ctx context.Context, msg message.MutableMessage, cb func(*wal.AppendResult, error)) {
 	if !w.lifetime.Add(typeutil.LifetimeStateWorking) {
-		cb(nil, status.NewOnShutdownError("wal is on shutdown"))
+		cb(nil, status.MarkAppendNotSubmitted(status.NewOnShutdownError("wal is on shutdown")))
 		return
 	}
 

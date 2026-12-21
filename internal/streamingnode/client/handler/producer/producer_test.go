@@ -167,6 +167,78 @@ func TestProducer(t *testing.T) {
 	assert.False(t, producer.IsAvailable())
 }
 
+func TestProducerAppendCarriesServerNotSubmitted(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		notSubmitted bool
+	}{
+		{"marked by the server", true},
+		{"unmarked, as from an older server", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := mock_streamingpb.NewMockStreamingNodeHandlerServiceClient(t)
+			cc := mock_streamingpb.NewMockStreamingNodeHandlerService_ProduceClient(t)
+			recvCh := make(chan *streamingpb.ProduceResponse, 10)
+			cc.EXPECT().Recv().RunAndReturn(func() (*streamingpb.ProduceResponse, error) {
+				msg, ok := <-recvCh
+				if !ok {
+					return nil, io.EOF
+				}
+				return msg, nil
+			})
+			sendCh := make(chan struct{}, 5)
+			cc.EXPECT().Send(mock.Anything).RunAndReturn(func(*streamingpb.ProduceRequest) error {
+				sendCh <- struct{}{}
+				return nil
+			})
+			c.EXPECT().Produce(mock.Anything, mock.Anything).Return(cc, nil)
+			cc.EXPECT().CloseSend().RunAndReturn(func() error {
+				recvCh <- &streamingpb.ProduceResponse{Response: &streamingpb.ProduceResponse_Close{}}
+				close(recvCh)
+				return nil
+			})
+
+			recvCh <- &streamingpb.ProduceResponse{
+				Response: &streamingpb.ProduceResponse_Create{Create: &streamingpb.CreateProducerResponse{}},
+			}
+			producer, err := CreateProducer(context.Background(), &ProducerOptions{
+				Assignment: &types.PChannelInfoAssigned{
+					Channel: types.PChannelInfo{Name: "test", Term: 1},
+					Node:    types.StreamingNodeInfo{ServerID: 1, Address: "localhost"},
+				},
+			}, c)
+			require.NoError(t, err)
+
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := producer.Append(context.Background(), message.CreateTestEmptyInsertMesage(1, nil))
+				errCh <- err
+			}()
+			<-sendCh
+			recvCh <- &streamingpb.ProduceResponse{
+				Response: &streamingpb.ProduceResponse_Produce{
+					Produce: &streamingpb.ProduceMessageResponse{
+						RequestId: 1,
+						Response: &streamingpb.ProduceMessageResponse_Error{
+							Error: &streamingpb.StreamingError{
+								Code:               streamingpb.StreamingCode_STREAMING_CODE_ON_SHUTDOWN,
+								Cause:              "wal is on shutdown",
+								AppendNotSubmitted: tc.notSubmitted,
+							},
+						},
+					},
+				},
+			}
+			err = <-errCh
+			require.True(t, status.AsStreamingError(err).IsOnShutdown())
+			require.Equal(t, tc.notSubmitted, status.IsAppendNotSubmitted(err))
+			// Either way the producer stops taking writes, so the caller moves on.
+			require.False(t, producer.IsAvailable())
+			producer.Close()
+		})
+	}
+}
+
 func TestProducerAppendOverwritesTraceContextDuringSerialization(t *testing.T) {
 	exporter := tracetest.NewInMemoryExporter()
 	tp := sdktrace.NewTracerProvider(

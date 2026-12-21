@@ -1041,3 +1041,37 @@ func TestProduceRejectsInvalidFrame(t *testing.T) {
 	err := (&ProduceServer{}).validateMessage(m)
 	assert.True(t, status.AsStreamingError(err).IsInvalidArgument())
 }
+
+func TestProduceServerSendProduceResultCarriesAppendNotSubmitted(t *testing.T) {
+	grpcProduceServer := mock_streamingpb.NewMockStreamingNodeHandlerService_ProduceServer(t)
+	grpcProduceServer.EXPECT().Context().Return(context.Background())
+	p := &ProduceServer{
+		produceServer: &produceGrpcServerHelper{
+			StreamingNodeHandlerService_ProduceServer: grpcProduceServer,
+		},
+		logger:           mlog.With(),
+		produceMessageCh: make(chan *streamingpb.ProduceMessageResponse, 1),
+	}
+
+	shutdown := status.NewOnShutdownError("wal is on shutdown")
+	for _, tc := range []struct {
+		name         string
+		err          error
+		code         streamingpb.StreamingCode
+		notSubmitted bool
+	}{
+		{"rejected before the WAL wrote it", status.MarkAppendNotSubmitted(shutdown), streamingpb.StreamingCode_STREAMING_CODE_ON_SHUTDOWN, true},
+		{"unmarked streaming error", status.NewChannelFenced("test"), streamingpb.StreamingCode_STREAMING_CODE_CHANNEL_FENCED, false},
+		{"unmarked non-streaming error", errors.New("append error"), streamingpb.StreamingCode_STREAMING_CODE_UNKNOWN, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p.sendProduceResult(context.Background(), 1, nil, tc.err)
+			resp := <-p.produceMessageCh
+			pbErr := resp.Response.(*streamingpb.ProduceMessageResponse_Error).Error
+			assert.Equal(t, tc.code, pbErr.GetCode())
+			assert.Equal(t, tc.notSubmitted, pbErr.GetAppendNotSubmitted())
+		})
+	}
+	// The response carries a copy; the shared error value is not modified.
+	assert.False(t, shutdown.AppendNotSubmitted)
+}
