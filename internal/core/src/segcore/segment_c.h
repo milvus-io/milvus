@@ -295,6 +295,31 @@ AsyncSearch(CTraceContext c_trace,
             bool filter_only,
             bool enable_expr_cache);
 
+// Same full-NQ search contract; optional Sparse Active-Query CSR hints are copied before dispatch.
+CFuture*
+AsyncSearchWithClusterHints(CTraceContext c_trace,
+                            CSegmentInterface c_segment,
+                            CSearchPlan c_plan,
+                            CPlaceholderGroup c_placeholder_group,
+                            uint64_t timestamp,
+                            int32_t consistency_level,
+                            uint64_t collection_ttl,
+                            uint64_t entity_ttl_physical_time_us,
+                            bool filter_only,
+                            bool enable_expr_cache,
+                            int64_t expected_rows,
+                            int64_t field_id,
+                            int64_t nq,
+                            const uint32_t* query_indices,
+                            const uint32_t* cluster_counts,
+                            int64_t active_count,
+                            const int32_t* cluster_ids,
+                            int64_t cluster_id_count,
+                            const int32_t* topks,
+                            int64_t topks_count,
+                            const int32_t* search_budgets,
+                            int64_t search_budgets_count);
+
 void
 DeleteRetrieveResult(CRetrieveResult* retrieve_result);
 
