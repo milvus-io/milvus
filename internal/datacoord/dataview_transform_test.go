@@ -246,7 +246,7 @@ func TestImportTransformBoundsAcrossAckAll(t *testing.T) {
 	job := &bulkimport.Job{ImportJob: &datapb.ImportJob{
 		JobID: 10, CollectionID: 100, Vchannels: []string{"v1", "v2"}, State: internalpb.ImportJobState_Uncommitted,
 	}}
-	imports := &bulkimport.Meta{Jobs: map[int64]bulkimport.ImportJob{10: job}}
+	imports := bulkimport.NewMetaForTest(nil, job)
 	view := &viewpb.DataViewOfCollection{CollectionId: 100}
 	acks := map[string]uint64{"v1": 200, "v2": 300}
 	defer mockey.Mock(broadcast.PendingCommitImportAckTimeTick).To(func(collectionID, jobID int64, channel string) uint64 {
@@ -266,6 +266,7 @@ func TestImportTransformBoundsAcrossAckAll(t *testing.T) {
 	check(map[string]uint64{"v1": 200, "v2": 300})
 	job.State = internalpb.ImportJobState_Committing
 	job.TransformCommitTimeticks = map[string]uint64{"v1": 180, "v2": 310}
+	imports.SetJobForTest(job)
 	check(map[string]uint64{"v1": 180, "v2": 300})
 	job.TransformCommitTimeticks["v2"] = 300
 	acks = nil
