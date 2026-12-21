@@ -3,6 +3,7 @@ package queryresource
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -14,6 +15,8 @@ import (
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -124,6 +127,7 @@ type readSchema struct {
 	mu          sync.Mutex
 	collection  *segcore.CCollection
 	functionKey string
+	indexInfos  []*indexpb.IndexInfo
 	refs        int // pool base reference plus native execution handles
 	owners      int // View guards, protected by pool.mu
 	key         collectionSchemaKey
@@ -148,7 +152,7 @@ func (p *readSchemaPool) acquire(ctx context.Context, view walview.VChannelWALVi
 	if err != nil {
 		return nil, err
 	}
-	schema := &readSchema{collection: collection, refs: 1, owners: 1, key: key, functionKey: fmt.Sprintf("query-read/%d/%d/%d", key.collectionID, key.schemaVersion, readSchemaGeneration.Add(1))}
+	schema := &readSchema{collection: collection, indexInfos: view.IndexInfos, refs: 1, owners: 1, key: key, functionKey: fmt.Sprintf("query-read/%d/%d/%d", key.collectionID, key.schemaVersion, readSchemaGeneration.Add(1))}
 	if err := function.GetManager().Alloc(view.CollectionID, schema.functionKey, view.Schema); err != nil {
 		collection.Release()
 		return nil, err
@@ -291,7 +295,61 @@ func (h *readSchemaHandle) dropRef() {
 }
 
 func (r *ReadRuntime) GlobalOptimizer() optimizer.GlobalOptimizer {
-	return globalOptimizer{resources: r.resources, schema: r.Schema(), partitionStats: r.partitionStats, idf: r.idf, functionRunnerKey: r.schema.functionKey}
+	return globalOptimizer{resources: r.resources, schema: r.Schema(), readSchema: r.schema, indexInfos: r.schema.indexInfos, partitionStats: r.partitionStats, idf: r.idf, functionRunnerKey: r.schema.functionKey}
 }
 
 func (r *ReadRuntime) Schema() *schemapb.CollectionSchema { return r.schema.collection.Schema() }
+
+func resolveSingleFieldIndexType(indexes []*indexpb.IndexInfo, fieldID int64) string {
+	if fieldID <= 0 || len(indexes) == 0 {
+		return ""
+	}
+	resolved := ""
+	for _, index := range indexes {
+		if index == nil || index.GetFieldID() != fieldID {
+			continue
+		}
+		idxType := strings.TrimSpace(common.GetIndexType(index.GetIndexParams()))
+		if idxType == "" {
+			idxType = strings.TrimSpace(common.GetIndexType(index.GetTypeParams()))
+		}
+		if idxType == "" {
+			return ""
+		}
+		if resolved != "" && !strings.EqualFold(resolved, idxType) {
+			return ""
+		}
+		resolved = idxType
+	}
+	return resolved
+}
+
+func (s *readSchema) fieldIndexType(fieldID int64) string {
+	if s == nil || fieldID <= 0 {
+		return ""
+	}
+	if len(s.indexInfos) > 0 {
+		return resolveSingleFieldIndexType(s.indexInfos, fieldID)
+	}
+	if s.collection == nil || s.collection.IndexMeta() == nil {
+		return ""
+	}
+	resolved := ""
+	for _, index := range s.collection.IndexMeta().GetIndexMetas() {
+		if index == nil || index.GetFieldID() != fieldID {
+			continue
+		}
+		idxType := strings.TrimSpace(common.GetIndexType(index.GetIndexParams()))
+		if idxType == "" {
+			idxType = strings.TrimSpace(common.GetIndexType(index.GetTypeParams()))
+		}
+		if idxType == "" {
+			return ""
+		}
+		if resolved != "" && !strings.EqualFold(resolved, idxType) {
+			return ""
+		}
+		resolved = idxType
+	}
+	return resolved
+}

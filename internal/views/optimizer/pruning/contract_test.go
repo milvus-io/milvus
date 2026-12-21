@@ -127,15 +127,21 @@ func TestVectorPruningConservativeInputs(t *testing.T) {
 			s := proto.Clone(schema).(*schemapb.CollectionSchema)
 			r := proto.Clone(req).(*internalpb.SearchRequest)
 			tc.change(s.Fields[0], r)
-			excluded, flags := Exclude(t.Context(), s, stats, map[int64][]int64{2: {10, 11}}, r, nil, 0.5)
+			excluded, flags := Exclude(t.Context(), s, stats, map[int64][]int64{2: {10, 11}}, r, nil, 0.5, "HNSW")
 			require.Empty(t, excluded)
 			require.Equal(t, NoPruningFlags, flags)
 		})
 	}
+	// Exact or unknown vector index types must never discard candidates.
+	for _, idxType := range []string{"", "FLAT", "SVS_FLAT", "GPU_BRUTE_FORCE", "GPU_CUVS_BRUTE_FORCE"} {
+		excluded, flags := Exclude(t.Context(), schema, stats, map[int64][]int64{2: {10, 11}}, req, nil, 0.5, idxType)
+		require.Empty(t, excluded, idxType)
+		require.Equal(t, NoPruningFlags, flags, idxType)
+	}
 	// An oversized candidate budget must retain all segments for every metric.
 	for _, metric := range []string{"IP", "COSINE", "L2"} {
 		req.MetricType = metric
-		excluded, _ := Exclude(t.Context(), schema, stats, map[int64][]int64{2: {10, 11}}, req, nil, 10)
+		excluded, _ := Exclude(t.Context(), schema, stats, map[int64][]int64{2: {10, 11}}, req, nil, 10, "HNSW")
 		require.Empty(t, excluded, "a budget exceeding the partition size keeps every candidate")
 	}
 }

@@ -173,6 +173,27 @@ var (
 	}, WALMessageTypeLabelName)
 
 	// StreamingNode Producer Server Metrics.
+	StreamingNodeClusterHeadScopes = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "cluster_head_scopes_total",
+		Help: "Pinned scopes containing eligible leaves, by head routing result.",
+	}, "result")
+
+	ClusterSNFallbackGroups = newStreamingNodeGaugeVec(prometheus.GaugeOpts{
+		Name: "cluster_fallback_groups",
+		Help: "Number of cluster groups currently marked FallbackGroups on StreamingNode",
+	})
+
+	ClusterSNMCLVTailReadTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "cluster_mclv_tail_read_total",
+		Help: "Total number of MCLV Parquet footer two-step tail reads on StreamingNode by RTT count",
+	}, "rtt")
+
+	ClusterSNMCLVSummaryReadLatencyMs = newStreamingNodeHistogramVec(prometheus.HistogramOpts{
+		Name:    "cluster_mclv_summary_read_latency_ms",
+		Help:    "Latency in milliseconds of reading MCLV Parquet footer cluster_counts_summary on StreamingNode",
+		Buckets: buckets,
+	})
+
 	StreamingNodeProducerTotal = newStreamingNodeGaugeVec(prometheus.GaugeOpts{
 		Name: "producer_total",
 		Help: "Total of producers on current streaming node",
@@ -776,6 +797,10 @@ func RegisterStreamingNode(registry *prometheus.Registry) {
 	StreamingNodeSQScheduler.register(registry)
 	registry.MustRegister(QVHandoffPlans)
 	registry.MustRegister(QVHandoffWindows)
+	registry.MustRegister(StreamingNodeClusterHeadScopes)
+	registry.MustRegister(ClusterSNFallbackGroups)
+	registry.MustRegister(ClusterSNMCLVTailReadTotal)
+	registry.MustRegister(ClusterSNMCLVSummaryReadLatencyMs)
 	registry.MustRegister(StreamingNodeProducerTotal)
 	registry.MustRegister(StreamingNodeProduceInflightTotal)
 	registry.MustRegister(StreamingNodeConsumerTotal)
