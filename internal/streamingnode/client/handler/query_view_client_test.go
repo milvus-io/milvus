@@ -839,3 +839,85 @@ func TestQueryPlanWakesOnRouteUpdate(t *testing.T) {
 		})
 	}
 }
+
+func TestReplicaBoundPhaseTwoCallOptions(t *testing.T) {
+	mockey.PatchConvey("replica-bound RPCs disable transport retries", t, func() {
+		svc := &fakeViewQueryServiceClient{}
+		owner := newTestHandlerClient(nil, svc, nil)
+		routes := queryTestRoutes()
+		owner.watcher = fakeAssignmentWatcher{assignment: &routes[0], replicas: routes}
+		route := routes[1]
+		ctx := contextutil.WithQueryWALReplica(t.Context(), &route)
+		check := func(ctx context.Context, opts []grpc.CallOption) {
+			require.True(t, contextutil.IsFailFastPick(ctx))
+			id, ok := contextutil.GetPickServerID(ctx)
+			require.True(t, ok)
+			require.Equal(t, route.Node.ServerID, id)
+			require.Equal(t, []grpc.CallOption{grpc.WaitForReady(false), grpc.MaxRetryRPCBufferSize(0)}, opts)
+		}
+		failure := viewerror.NewOnShutdownError("closed WAL")
+		mockey.Mock((*fakeViewQueryServiceClient).SearchOnView).To(func(_ *fakeViewQueryServiceClient, ctx context.Context, _ *viewpb.SearchOnViewRequest, opts ...grpc.CallOption) (*viewpb.SearchOnViewResponse, error) {
+			check(ctx, opts)
+			return nil, failure
+		}).Build()
+		mockey.Mock((*fakeViewQueryServiceClient).QueryOnView).To(func(_ *fakeViewQueryServiceClient, ctx context.Context, _ *viewpb.QueryOnViewRequest, opts ...grpc.CallOption) (*viewpb.QueryOnViewResponse, error) {
+			check(ctx, opts)
+			return nil, failure
+		}).Build()
+		mockey.Mock((*fakeViewQueryServiceClient).SearchOnViewStream).To(func(_ *fakeViewQueryServiceClient, ctx context.Context, opts ...grpc.CallOption) (viewpb.ViewQueryService_SearchOnViewStreamClient, error) {
+			check(ctx, opts)
+			return nil, failure
+		}).Build()
+		mockey.Mock((*fakeViewQueryServiceClient).QueryOnViewStream).To(func(_ *fakeViewQueryServiceClient, ctx context.Context, opts ...grpc.CallOption) (viewpb.ViewQueryService_QueryOnViewStreamClient, error) {
+			check(ctx, opts)
+			return nil, failure
+		}).Build()
+		client := owner.QueryViewClient()
+		_, err := client.SearchOnView(ctx, route.Channel, &viewpb.SearchOnViewRequest{})
+		require.Same(t, failure, err)
+		_, err = client.QueryOnView(ctx, route.Channel, &viewpb.QueryOnViewRequest{})
+		require.Same(t, failure, err)
+		_, err = client.SearchOnViewStream(ctx, route.Channel, &viewpb.SearchOnViewRequest{})
+		require.Same(t, failure, err)
+		_, err = client.QueryOnViewStream(ctx, route.Channel, &viewpb.QueryOnViewRequest{})
+		require.Same(t, failure, err)
+	})
+}
+
+func TestStrongFailFastQueryPlan(t *testing.T) {
+	mockey.PatchConvey("use current writer exactly once", t, func() {
+		svc := &fakeQueryPlanServiceClient{}
+		owner := newTestHandlerClient(svc, nil, nil)
+		owner.rebalanceTrigger = &analyzerTrigger{}
+		reports := mockey.Mock((*analyzerTrigger).ReportAssignmentError).Return(nil).Build()
+		route := queryTestRoutes()[0]
+		req := &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Strong}}
+		ctx := contextutil.WithFailFastQueryPlan(t.Context())
+		var attempt atomic.Pointer[types.PChannelInfoAssigned]
+		ctx = contextutil.WithQueryWALReplicaAttemptSink(ctx, &attempt)
+		failure := viewerror.NewNotPrimaryError("writer moved")
+		call := mockey.Mock((*fakeQueryPlanServiceClient).GetQueryPlan).To(func(_ *fakeQueryPlanServiceClient, ctx context.Context, _ *viewpb.GetQueryPlanRequest, opts ...grpc.CallOption) (*viewpb.GetQueryPlanResponse, error) {
+			id, ok := contextutil.GetPickServerID(ctx)
+			require.True(t, ok)
+			require.Equal(t, route.Node.ServerID, id)
+			require.True(t, contextutil.IsFailFastPick(ctx))
+			channel, err := decodeOutgoingQueryViewPChannel(ctx)
+			require.NoError(t, err)
+			require.Equal(t, route.Channel.Term, channel.Term)
+			require.Equal(t, route.Channel.Name, channel.Name)
+			require.Equal(t, []grpc.CallOption{grpc.WaitForReady(false), grpc.MaxRetryRPCBufferSize(0)}, opts)
+			return nil, failure
+		}).Build()
+		owner.watcher = fakeAssignmentWatcher{}
+		_, err := owner.QueryViewClient().GetQueryPlan(ctx, "p0_100v0", req)
+		require.True(t, viewerror.AsViewError(err).IsAllCandidatesExcluded())
+		require.Zero(t, call.Times())
+		require.Nil(t, attempt.Load())
+		owner.watcher = fakeAssignmentWatcher{assignment: &route}
+		_, err = owner.QueryViewClient().GetQueryPlan(ctx, "p0_100v0", req)
+		require.Same(t, failure, err)
+		require.Equal(t, &route, attempt.Load())
+		require.Equal(t, 1, call.Times())
+		require.Equal(t, 1, reports.Times())
+	})
+}

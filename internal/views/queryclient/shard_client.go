@@ -241,16 +241,17 @@ type shardRetryState struct {
 	planExtraUsed     bool
 	hasAlternativeWAL bool
 
-	attempts       int
-	lastErr        error
-	overload       error
-	refusedReplica int64
-	lastReplica    int64
-	hasAlternative bool
-	extraUsed      bool
-	mirrorUsed     bool
-	failedNodes    map[int64]localNodeExclusion
-	failedViews    map[qviews.QueryViewKey]time.Time
+	exclusionStarted time.Time
+	attempts         int
+	lastErr          error
+	overload         error
+	refusedReplica   int64
+	lastReplica      int64
+	hasAlternative   bool
+	extraUsed        bool
+	mirrorUsed       bool
+	failedNodes      map[int64]localNodeExclusion
+	failedViews      map[qviews.QueryViewKey]time.Time
 }
 
 func isOverloadErr(err error) bool {
@@ -326,7 +327,6 @@ func (s *shardViewQueryClient) executeShard(
 	}
 	lastErr := r.lastErr
 	immediate := isOverloadErr(lastErr)
-	var exclusionStarted time.Time
 	for ; ; r.attempts++ {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -369,10 +369,10 @@ func (s *shardViewQueryClient) executeShard(
 		}
 		ve := viewerror.AsViewError(err)
 		if ve.IsAllCandidatesExcluded() {
-			if exclusionStarted.IsZero() {
-				exclusionStarted = time.Now()
+			if r.exclusionStarted.IsZero() {
+				r.exclusionStarted = time.Now()
 			}
-			remainingWait := s.breaker.cfg.MaxRoutingWait - time.Since(exclusionStarted)
+			remainingWait := s.breaker.cfg.MaxRoutingWait - time.Since(r.exclusionStarted)
 			if remainingWait <= 0 {
 				return nil, err
 			}

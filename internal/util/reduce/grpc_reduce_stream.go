@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -46,7 +47,7 @@ type grpcReduceStream[T any] struct {
 }
 
 // NewQueryGRPCReduceStream opens QueryOnViewStream and sends its initial request.
-func NewQueryGRPCReduceStream(ctx context.Context, client viewpb.ViewQueryServiceClient, request *viewpb.QueryOnViewRequest) (ReduceStream[*internalpb.RetrieveResults], error) {
+func NewQueryGRPCReduceStream(ctx context.Context, client viewpb.ViewQueryServiceClient, request *viewpb.QueryOnViewRequest, opts ...grpc.CallOption) (ReduceStream[*internalpb.RetrieveResults], error) {
 	if client == nil {
 		return nil, merr.WrapErrServiceInternalMsg("NewGRPCReduceStream requires a gRPC client")
 	}
@@ -55,7 +56,7 @@ func NewQueryGRPCReduceStream(ctx context.Context, client viewpb.ViewQueryServic
 	}
 
 	streamContext, cancel := context.WithCancel(ctx)
-	clientStream, err := client.QueryOnViewStream(streamContext)
+	clientStream, err := client.QueryOnViewStream(streamContext, opts...)
 	if err != nil {
 		cancel()
 		return nil, err
@@ -95,7 +96,7 @@ func NewQueryGRPCReduceStream(ctx context.Context, client viewpb.ViewQueryServic
 }
 
 // NewSearchGRPCReduceStream opens SearchOnViewStream and sends its initial request.
-func NewSearchGRPCReduceStream(ctx context.Context, client viewpb.ViewQueryServiceClient, request *viewpb.SearchOnViewRequest) (ReduceStream[*internalpb.SearchResults], error) {
+func NewSearchGRPCReduceStream(ctx context.Context, client viewpb.ViewQueryServiceClient, request *viewpb.SearchOnViewRequest, opts ...grpc.CallOption) (ReduceStream[*internalpb.SearchResults], error) {
 	if client == nil {
 		return nil, merr.WrapErrServiceInternalMsg("NewGRPCReduceStream requires a gRPC client")
 	}
@@ -104,7 +105,7 @@ func NewSearchGRPCReduceStream(ctx context.Context, client viewpb.ViewQueryServi
 	}
 
 	streamContext, cancel := context.WithCancel(ctx)
-	clientStream, err := client.SearchOnViewStream(streamContext)
+	clientStream, err := client.SearchOnViewStream(streamContext, opts...)
 	if err != nil {
 		cancel()
 		return nil, err

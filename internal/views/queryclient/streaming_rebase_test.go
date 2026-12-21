@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -853,4 +854,36 @@ func TestStreamingShardReplansOnStreamingNode(t *testing.T) {
 			require.EqualValues(t, 2, retained.ShardID.ReplicaID)
 		})
 	}
+}
+
+func TestStreamingRestartSharesRoutingWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var plans atomic.Int32
+		source := &legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+			// One admission poll precedes setup. All replans after Recv fail.
+			if plans.Add(1) != 2 {
+				return nil, viewerror.NewAllCandidatesExcluded()
+			}
+			plan := legacySearchPlan(qviews.ShardID{VChannel: vc, ReplicaID: 1}, qviews.NewQueryNode(11))
+			plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: req.GetLegacyRetrieveRequest()}
+			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
+		}}
+		worker := &fakeQueryStream{recv: []fakeQueryStreamRecv{{err: status.Error(codes.Unavailable, "restart before output")}}}
+		service := &legacyServiceClient{queryOnViewStream: func(context.Context, qviews.WorkNode, *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
+			return worker, nil
+		}}
+		client := newShardViewQueryClient(3, source, service)
+		defer client.Close()
+		const budget = 3 * time.Second
+		client.breaker = NewQueryViewCircuitBreaker(QueryViewCircuitBreakerConfig{MaxRoutingWait: budget})
+		start := time.Now()
+		stream, _, err := client.QueryStream(t.Context(), &ShardQueryRequest{VChannel: "p_1v0", Req: &internalpb.RetrieveRequest{Limit: 1}}, 128)
+		require.NoError(t, err)
+		require.Equal(t, time.Second, time.Since(start))
+		_, err = stream.Recv()
+		require.True(t, IsAllCandidatesExcluded(err))
+		require.Equal(t, budget, time.Since(start))
+		require.NoError(t, stream.Close())
+		require.Equal(t, 1, worker.closeCount())
+	})
 }

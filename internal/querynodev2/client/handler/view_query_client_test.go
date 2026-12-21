@@ -223,7 +223,7 @@ func TestQueryNodeReplacementIsSessionUnavailable(t *testing.T) {
 			owner := &clientImpl{lifetime: typeutil.NewLifetime(), availability: balancer.NewNodeAvailability()}
 			_, changed := owner.availability.Snapshot()
 			client := &queryViewClient{owner: owner, service: fakeLazyService[viewpb.ViewQueryServiceClient]{}}
-			_, err := executeViewQueryRPC(t.Context(), client, 11, func(ctx context.Context, _ viewpb.ViewQueryServiceClient) (*viewpb.QueryOnViewResponse, error) {
+			_, err := executeViewQueryRPC(t.Context(), client, 11, func(ctx context.Context, _ viewpb.ViewQueryServiceClient, _ <-chan struct{}) (*viewpb.QueryOnViewResponse, error) {
 				require.True(t, contextutil.IsFailFastPick(ctx))
 				// A picker update during dispatch must not hide the captured revision.
 				owner.availability = balancer.NewNodeAvailability()
@@ -420,4 +420,66 @@ func TestQueryNodePickerReportsReadinessByNodeID(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 	server22.Stop()
 	waitFor([]int64{22})
+}
+
+func TestViewStreamSessionFailure(t *testing.T) {
+	for _, failure := range []error{viewerror.NewGRPCStatusFromError(viewerror.NewNotPrimaryError("replaced")).Err(), picker.ErrSubConnNotExist} {
+		mockey.PatchConvey(failure.Error(), t, func() {
+			mockey.Mock((*fakeSearchOnViewClientStream).Recv).Return(nil, failure).Build()
+			mockey.Mock((*fakeQueryOnViewClientStream).Recv).Return(nil, failure).Build()
+			for _, gone := range []bool{false, true} {
+				owner := &clientImpl{lifetime: typeutil.NewLifetime(), availability: balancer.NewNodeAvailability(), sessionChanges: &sessionChanges{}}
+				_, changed := owner.availability.Snapshot()
+				searchRPC, queryRPC := &fakeSearchOnViewClientStream{}, &fakeQueryOnViewClientStream{}
+				service := &fakeViewQueryServiceClient{
+					searchOnViewStream: func(context.Context) (viewpb.ViewQueryService_SearchOnViewStreamClient, error) { return searchRPC, nil },
+					queryOnViewStream:  func(context.Context) (viewpb.ViewQueryService_QueryOnViewStreamClient, error) { return queryRPC, nil },
+				}
+				client := &queryViewClient{owner: owner, service: fakeLazyService[viewpb.ViewQueryServiceClient]{service: service}}
+				search, err := client.SearchOnViewStream(t.Context(), 11, &viewpb.SearchOnViewRequest{})
+				require.NoError(t, err)
+				query, err := client.QueryOnViewStream(t.Context(), 11, &viewpb.QueryOnViewRequest{})
+				require.NoError(t, err)
+				// Discovery can change between dispatch and the first response.
+				owner.availability = balancer.NewNodeAvailability()
+				if gone {
+					owner.sessionChanges.gone = map[int64]time.Time{11: time.Now().Add(time.Minute)}
+				}
+				_, searchErr := search.Recv()
+				_, queryErr := query.Recv()
+				for _, err := range []error{searchErr, queryErr} {
+					var missing *viewerror.NodeSessionUnavailable
+					require.ErrorAs(t, err, &missing)
+					require.Same(t, failure, missing.Cause)
+					require.Equal(t, changed, missing.Changed)
+					require.Equal(t, gone, missing.Gone)
+				}
+				require.NoError(t, search.Close())
+				require.NoError(t, query.Close())
+				require.Equal(t, 1, searchRPC.closeCalls)
+				require.Equal(t, 1, queryRPC.closeCalls)
+			}
+		})
+	}
+}
+
+func TestViewSessionFailureAtDispatch(t *testing.T) {
+	mockey.PatchConvey("synchronous failures retain the picker revision", t, func() {
+		mockey.Mock((*grpc.ClientConn).NewStream).Return(nil, picker.ErrSubConnNotExist).Build()
+		mockey.Mock((*grpc.ClientConn).Invoke).Return(picker.ErrSubConnNotExist).Build()
+		owner := &clientImpl{lifetime: typeutil.NewLifetime(), availability: balancer.NewNodeAvailability()}
+		_, changed := owner.availability.Snapshot()
+		client := &queryViewClient{owner: owner, service: fakeLazyService[viewpb.ViewQueryServiceClient]{service: viewpb.NewViewQueryServiceClient(&grpc.ClientConn{})}}
+		search, searchErr := client.SearchOnViewStream(t.Context(), 11, &viewpb.SearchOnViewRequest{})
+		query, queryErr := client.QueryOnViewStream(t.Context(), 11, &viewpb.QueryOnViewRequest{})
+		_, statsErr := client.StatisticsOnView(t.Context(), 11, &viewpb.StatisticsOnViewRequest{})
+		require.Nil(t, search)
+		require.Nil(t, query)
+		for _, err := range []error{searchErr, queryErr, statsErr} {
+			var missing *viewerror.NodeSessionUnavailable
+			require.ErrorAs(t, err, &missing)
+			require.Equal(t, changed, missing.Changed)
+			require.False(t, missing.Gone)
+		}
+	})
 }

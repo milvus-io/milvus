@@ -262,3 +262,22 @@ func TestToMilvusErrorPreservesStreamingContext(t *testing.T) {
 		})
 	}
 }
+
+func TestAllCandidatesExcludedMarker(t *testing.T) {
+	source := viewerror.NewAllCandidatesExcluded()
+	public := merr.Wrap(merr.ErrServiceUnavailable, source.Cause)
+	for _, err := range []error{source, viewerror.NewGRPCStatusFromError(source).Err()} {
+		require.True(t, IsAllCandidatesExcluded(err))
+		got := ToMilvusError(err)
+		requireBusinessError(t, got)
+		require.True(t, IsAllCandidatesExcluded(merr.Wrap(got, "legacy")))
+		require.True(t, errors.Is(got, merr.ErrServiceUnavailable))
+		require.Equal(t, merr.SystemError, merr.GetErrorType(got))
+		require.True(t, merr.IsRetryableErr(got))
+		require.Equal(t, merr.Status(public), merr.Status(got))
+		require.NotContains(t, got.Error(), "VIEW_CODE_")
+		require.False(t, IsAllCandidatesExcluded(merr.Error(merr.Status(got))))
+	}
+	require.False(t, IsAllCandidatesExcluded(nil))
+	require.False(t, IsAllCandidatesExcluded(public))
+}

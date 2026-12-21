@@ -1674,7 +1674,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 			if enableReduceStream && ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if enableReduceStream && viewerror.AsViewError(err).IsRetryable() {
+			if enableReduceStream && !queryclient.IsAllCandidatesExcluded(err) && viewerror.AsViewError(err).IsRetryable() {
 				lastErr = err
 				continue
 			}
@@ -1721,7 +1721,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 			reducedResult, reducedScoreInfo, recvErr = t.consumeSearchResultStream(result.Stream, searchRequest, scoreInfo, collectMetadata)
 			closeErr = result.Stream.Close()
 		}
-		retryable := recvErr != nil && (viewerror.AsViewError(recvErr).IsRetryable() || status.Code(recvErr) == codes.Unavailable)
+		retryable := recvErr != nil && !queryclient.IsAllCandidatesExcluded(recvErr) && (viewerror.AsViewError(recvErr).IsRetryable() || status.Code(recvErr) == codes.Unavailable)
 		if recvErr != nil {
 			if closeErr != nil {
 				mlog.Warn(ctx, "failed to close Search result stream", mlog.Err(closeErr))

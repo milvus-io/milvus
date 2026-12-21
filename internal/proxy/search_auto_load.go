@@ -39,7 +39,7 @@ import (
 func (node *Proxy) retryDQL(ctx context.Context, dbName, collectionName string, params []*commonpb.KeyValuePair, execute func(context.Context) (bool, error)) error {
 	iteratorValue, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(IteratorField, params)
 	isIterator, _ := strconv.ParseBool(iteratorValue)
-	refreshes := 0
+	viewRetries := 0
 	autoLoad := Params.ProxyCfg.EnableAutoLoad.GetAsBool()
 	timing := getDQLTiming(ctx)
 	defer timing.Stop()
@@ -72,9 +72,8 @@ func (node *Proxy) retryDQL(ctx context.Context, dbName, collectionName string, 
 			timing.RetryWait()
 			return true, err
 		}
-		if !isIterator && shouldRefreshDQLView(ctx, err, refreshes) {
-			refreshes++
-			node.GetMetaCache().RemoveCollection(ctx, dbName, collectionName)
+		if !isIterator && node.retryViewError(ctx, dbName, collectionName, err, viewRetries) {
+			viewRetries++
 			again = true
 		}
 		if again {
@@ -99,20 +98,26 @@ func (node *Proxy) shouldLoadCollection(lastReadErr error) bool {
 	return errors.Is(lastReadErr, merr.ErrCollectionNotLoaded)
 }
 
-func shouldRefreshDQLView(ctx context.Context, err error, refreshes int) bool {
-	return refreshes < 3 && ctx.Err() == nil && errors.Is(err, merr.ErrQueryViewSchemaMismatch) &&
-		!merr.IsCanceledOrTimeout(err) && merr.GetErrorType(err) != merr.InputError
+func (node *Proxy) retryViewError(ctx context.Context, dbName, collectionName string, err error, retries int) bool {
+	if err == nil || retries >= 3 || ctx.Err() != nil || merr.IsCanceledOrTimeout(err) || merr.GetErrorType(err) == merr.InputError {
+		return false
+	}
+	if errors.Is(err, merr.ErrQueryViewSchemaMismatch) {
+		node.GetMetaCache().RemoveCollection(ctx, dbName, collectionName)
+		return true
+	}
+	// A retired retained plan needs a fresh request with the same schema.
+	return errors.Is(err, merr.ErrQueryViewNotReady)
 }
 
 // RetryRead implements taskmodel.QueryRunner.
 func (node *Proxy) RetryRead(ctx context.Context, dbName, collectionName string, read func(context.Context) error) error {
 	return taskmodel.RunDMLReadRetry(ctx, func(ctx context.Context, read func(context.Context) error) error {
-		refreshes := 0
+		viewRetries := 0
 		return node.retryDMLRead(ctx, dbName, collectionName, func(ctx context.Context) (bool, error) {
 			err := read(ctx)
-			if shouldRefreshDQLView(ctx, err, refreshes) {
-				refreshes++
-				node.GetMetaCache().RemoveCollection(ctx, dbName, collectionName)
+			if node.retryViewError(ctx, dbName, collectionName, err, viewRetries) {
+				viewRetries++
 				return true, err
 			}
 			return false, err

@@ -19,8 +19,9 @@ import (
 func QueryViewLoadError(ctx context.Context, node taskmodel.TaskNode, collectionID int64, partitions []int64, queryErr error) error {
 	// Recv errors bypass the client's return-time conversion. Retry decisions must
 	// use the original error; only this terminal boundary maps it to public codes.
+	skipLoadInfo := queryclient.IsAllCandidatesExcluded(queryErr)
 	queryErr = queryclient.ToMilvusError(queryErr)
-	if !errors.IsAny(queryErr, merr.ErrQueryViewNotReady, merr.ErrServiceUnavailable) {
+	if skipLoadInfo || !errors.IsAny(queryErr, merr.ErrQueryViewNotReady, merr.ErrServiceUnavailable) {
 		return queryErr
 	}
 	info, err := node.MixCoord().GetQueryViewLoadInfo(ctx, &querypb.GetQueryViewLoadInfoRequest{CollectionID: collectionID})

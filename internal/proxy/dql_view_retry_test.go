@@ -44,7 +44,10 @@ func TestDQLViewRefresh(t *testing.T) {
 				merr.Wrap(merr.ErrQueryViewSchemaMismatch, "old schema retired"),
 				merr.Wrap(merr.Wrap(merr.ErrQueryViewSchemaMismatch, "schema changed again"), "requery"),
 			}, calls: 3, refreshes: 2},
-			{name: "view unavailable keeps schema", failures: []error{merr.ErrQueryViewNotReady}, calls: 1},
+			{name: "view unavailable keeps schema", failures: []error{merr.ErrQueryViewNotReady}, calls: 2},
+			{name: "view retry bounded", failures: []error{merr.ErrQueryViewNotReady, merr.ErrQueryViewNotReady, merr.ErrQueryViewNotReady, merr.ErrQueryViewNotReady}, calls: 4},
+			{name: "iterator keeps view", params: []*commonpb.KeyValuePair{{Key: IteratorField, Value: "true"}}, failures: []error{merr.ErrQueryViewNotReady}, calls: 1},
+			{name: "input view error", failures: []error{merr.WrapErrAsInputError(merr.ErrQueryViewNotReady)}, calls: 1},
 			{name: "bounded", failures: []error{merr.Wrap(merr.ErrQueryViewSchemaMismatch, "missing"), merr.Wrap(merr.ErrQueryViewSchemaMismatch, "missing"), merr.Wrap(merr.ErrQueryViewSchemaMismatch, "missing"), merr.Wrap(merr.ErrQueryViewSchemaMismatch, "missing")}, calls: 4, refreshes: 3},
 			{name: "iterator keeps binding", params: []*commonpb.KeyValuePair{{Key: IteratorField, Value: "True"}}, failures: []error{merr.Wrap(merr.ErrQueryViewSchemaMismatch, "expired")}, calls: 1},
 
@@ -81,4 +84,32 @@ func TestDQLViewRefresh(t *testing.T) {
 		}
 	}
 	require.Zero(t, ready.Times(), "View refreshes must not call EnsureCollectionReady")
+}
+
+func TestRetryReadViewErrors(t *testing.T) {
+	node := &Proxy{metaCache: &metacache.MetaCache{}}
+	node.UpdateStateCode(commonpb.StateCode_Healthy)
+	for _, tc := range []struct {
+		name                     string
+		err                      error
+		wantCalls, wantEvictions int
+	}{
+		{"retained plan", merr.Wrap(merr.ErrQueryViewNotReady, "retired"), 4, 0},
+		{"stale schema", merr.ErrQueryViewSchemaMismatch, 4, 3},
+		{"input", merr.WrapErrAsInputError(merr.ErrQueryViewNotReady), 1, 0},
+		{"timeout", context.DeadlineExceeded, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remove := mockey.Mock((*metacache.MetaCache).RemoveCollection).Return().Build()
+			defer remove.UnPatch()
+			calls := 0
+			err := node.RetryRead(t.Context(), "db", "collection", func(context.Context) error {
+				calls++
+				return tc.err
+			})
+			require.ErrorIs(t, err, tc.err)
+			require.Equal(t, tc.wantCalls, calls)
+			require.Equal(t, tc.wantEvictions, remove.Times())
+		})
+	}
 }

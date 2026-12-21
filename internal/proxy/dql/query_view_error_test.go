@@ -92,6 +92,7 @@ func TestQueryViewStreamTerminalError(t *testing.T) {
 			lookups  int
 			closeErr error
 		}{
+			{"all excluded", viewerror.NewGRPCStatusFromError(viewerror.NewAllCandidatesExcluded()).Err(), merr.ErrServiceUnavailable, 1, 0, nil},
 			{"missing view", viewerror.NewGRPCStatusFromError(viewerror.NewViewNotFound("missing")).Err(), merr.ErrQueryViewNotReady, 2, 1, nil},
 			{"invalidated view", viewerror.NewGRPCStatusFromError(viewerror.NewViewInvalidated("retired")).Err(), merr.ErrQueryViewNotReady, 2, 1, nil},
 			{"shutdown", viewerror.NewGRPCStatusFromError(viewerror.NewOnShutdownError("closing")).Err(), merr.ErrServiceUnavailable, 2, 1, nil},
@@ -185,4 +186,23 @@ func TestQueryViewStreamTerminalError(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestExcludedCandidatesSkipLegacyRetryAndLoadInfo(t *testing.T) {
+	mockey.PatchConvey("initial errors keep the routing decision", t, func() {
+		lookup := mockey.Mock((*namespaceRequeryMockNode).MixCoord).Return(&mocks.MockMixCoordClient{}).Build()
+		raw := viewerror.NewAllCandidatesExcluded()
+		for _, failure := range []error{raw, queryclient.ToMilvusError(raw)} {
+			legacy := &fakeLegacyQueryClient{maxRetries: 3, err: failure}
+			query := newQueryViewQueryTask(t, legacy, 2)
+			query.node = &namespaceRequeryMockNode{}
+			require.True(t, errors.Is(query.Execute(t.Context()), merr.ErrServiceUnavailable))
+			require.Equal(t, 1, legacy.queryCalled)
+			search := newQueryViewSearchTask(t, legacy, 2)
+			search.node = &namespaceRequeryMockNode{}
+			require.True(t, errors.Is(search.Execute(t.Context()), merr.ErrServiceUnavailable))
+			require.Equal(t, 1, legacy.searchCalled)
+		}
+		require.Zero(t, lookup.Times())
+	})
 }

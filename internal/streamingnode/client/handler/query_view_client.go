@@ -3,7 +3,9 @@ package handler
 import (
 	"context"
 	"sync"
+	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
 
@@ -79,6 +81,9 @@ func (qvc *queryViewClient) GetQueryPlan(ctx context.Context, vchannel string, r
 		return qvc.planOnReplica(ctx, funcutil.ToPhysicalChannel(vchannel), req)
 	}
 	resp, route, err := executeQueryPlanRPC(ctx, qvc, vchannel, strong, viewpb.QueryPlanService_GetQueryPlan_FullMethodName, func(ctx context.Context, client viewpb.QueryPlanServiceClient) (*viewpb.GetQueryPlanResponse, error) {
+		if contextutil.FailFastQueryPlan(ctx) {
+			return client.GetQueryPlan(ctx, req, grpc.WaitForReady(false), grpc.MaxRetryRPCBufferSize(0))
+		}
 		return client.GetQueryPlan(ctx, req)
 	})
 	if err == nil {
@@ -95,29 +100,29 @@ func (qvc *queryViewClient) GetMVCCTimestamp(ctx context.Context, shardID qviews
 }
 
 func (qvc *queryViewClient) SearchOnView(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
-	result, err := executeViewQueryRPC(ctx, qvc, pchannel, viewpb.ViewQueryService_SearchOnView_FullMethodName, func(ctx context.Context, client viewpb.ViewQueryServiceClient) (*viewpb.SearchOnViewResponse, error) {
-		return client.SearchOnView(ctx, req)
+	result, err := executeViewQueryRPC(ctx, qvc, pchannel, viewpb.ViewQueryService_SearchOnView_FullMethodName, func(ctx context.Context, client viewpb.ViewQueryServiceClient, opts ...grpc.CallOption) (*viewpb.SearchOnViewResponse, error) {
+		return client.SearchOnView(ctx, req, opts...)
 	})
 	return result, err
 }
 
 func (qvc *queryViewClient) SearchOnViewStream(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
-	result, err := executeViewQueryRPC(ctx, qvc, pchannel, "ViewQueryService.SearchOnViewStream", func(ctx context.Context, client viewpb.ViewQueryServiceClient) (searchreducestream.ReduceStream, error) {
-		return reduce.NewSearchGRPCReduceStream(ctx, client, req)
+	result, err := executeViewQueryRPC(ctx, qvc, pchannel, "ViewQueryService.SearchOnViewStream", func(ctx context.Context, client viewpb.ViewQueryServiceClient, opts ...grpc.CallOption) (searchreducestream.ReduceStream, error) {
+		return reduce.NewSearchGRPCReduceStream(ctx, client, req, opts...)
 	})
 	return result, err
 }
 
 func (qvc *queryViewClient) QueryOnView(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
-	result, err := executeViewQueryRPC(ctx, qvc, pchannel, viewpb.ViewQueryService_QueryOnView_FullMethodName, func(ctx context.Context, client viewpb.ViewQueryServiceClient) (*viewpb.QueryOnViewResponse, error) {
-		return client.QueryOnView(ctx, req)
+	result, err := executeViewQueryRPC(ctx, qvc, pchannel, viewpb.ViewQueryService_QueryOnView_FullMethodName, func(ctx context.Context, client viewpb.ViewQueryServiceClient, opts ...grpc.CallOption) (*viewpb.QueryOnViewResponse, error) {
+		return client.QueryOnView(ctx, req, opts...)
 	})
 	return result, err
 }
 
 func (qvc *queryViewClient) QueryOnViewStream(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
-	result, err := executeViewQueryRPC(ctx, qvc, pchannel, "ViewQueryService.QueryOnViewStream", func(ctx context.Context, client viewpb.ViewQueryServiceClient) (queryreducestream.ReduceStream, error) {
-		return reduce.NewQueryGRPCReduceStream(ctx, client, req)
+	result, err := executeViewQueryRPC(ctx, qvc, pchannel, "ViewQueryService.QueryOnViewStream", func(ctx context.Context, client viewpb.ViewQueryServiceClient, opts ...grpc.CallOption) (queryreducestream.ReduceStream, error) {
+		return reduce.NewQueryGRPCReduceStream(ctx, client, req, opts...)
 	})
 	return result, err
 }
@@ -148,7 +153,7 @@ func executeViewQueryRPC[T any](
 	qvc *queryViewClient,
 	pchannel types.PChannelInfo,
 	method string,
-	call func(context.Context, viewpb.ViewQueryServiceClient) (T, error),
+	call func(context.Context, viewpb.ViewQueryServiceClient, ...grpc.CallOption) (T, error),
 ) (T, error) {
 	logger := mlog.With(mlog.FieldPChannel(pchannel.Name), mlog.String("handler", method))
 	if source := contextutil.QueryWALReplica(ctx); source != nil {
@@ -169,7 +174,7 @@ func executeViewQueryRPC[T any](
 		if err != nil {
 			return zero, err
 		}
-		return call(ctx, client)
+		return call(ctx, client, grpc.WaitForReady(false), grpc.MaxRetryRPCBufferSize(0))
 	}
 	resp, _, err := executeViewRPC(ctx, qvc, logger, pchannel.Name, false, method, func(ctx context.Context, _ *types.PChannelInfoAssigned) (viewRPCResult[T], error) {
 		client, err := qvc.viewQueryService.GetService(ctx)
@@ -198,6 +203,27 @@ func executeViewRPC[T any](
 	defer qvc.owner.lifetime.Done()
 	if err := ctx.Err(); err != nil {
 		return zero, nil, err
+	}
+	if method == viewpb.QueryPlanService_GetQueryPlan_FullMethodName && contextutil.FailFastQueryPlan(ctx) {
+		// A speculative replan can use the current writer, but cannot wait for
+		// the next assignment. Strong sampling must retain the writer term.
+		assign := qvc.owner.watcher.Get(ctx, pchannel)
+		if assign == nil {
+			return zero, nil, viewerror.NewAllCandidatesExcluded()
+		}
+		rpcCtx := contextutil.WithFailFastPick(contextutil.WithPickServerID(ctx, assign.Node.ServerID))
+		rpcCtx = worknodehandler.EncodeQueryViewPChannelToOutgoingContext(rpcCtx, assign.Channel)
+		result, err := call(rpcCtx, assign)
+		if err != nil {
+			return zero, nil, err
+		}
+		if isPermanentFailureUntilNewAssignment(result.err) {
+			reportCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+			defer cancel()
+			reportErr := qvc.owner.rebalanceTrigger.ReportAssignmentError(reportCtx, assign.Channel, result.err)
+			logger.Info(ctx, "report query writer assignment error", mlog.NamedError("assignmentError", result.err), mlog.Err(reportErr))
+		}
+		return result.resp, result.source, result.err
 	}
 	// Wait for readiness through the WAL handler's assignment watch and backoff.
 	// A successful connection does not imply that its assigned WAL is still ready.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -326,4 +327,79 @@ func TestReplicaQueryMVCCWatchWire(t *testing.T) {
 	apply(legacy)
 	_, ok = reader.ReplicaSnapshot("v", 0)
 	require.False(t, ok)
+}
+
+func TestEmptyRangeDoesNotWaitForCatalogCommit(t *testing.T) {
+	p := NewPublisher(nil)
+	defer p.Close()
+	writer := mvcc.NewQueryMVCCManager(100)
+	p.SetQueryMVCC(writer)
+	p.SetMembers(&streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}, true)
+	key := qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: "v", ReplicaID: 20}, QueryViewVersion: qviews.QueryViewVersion{QueryVersion: 1}}
+	p.PublishView(&viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{Vchannel: key.ShardID.VChannel, ReplicaId: key.ShardID.ReplicaID, Version: key.QueryViewVersion.IntoProto()}}, viewpb.QueryViewState_QueryViewStatePreparing)
+	sub, _, err := p.Subscribe(2)
+	require.NoError(t, err)
+	const ready = viewpb.QueryViewState_QueryViewStateReady
+	sub.Report(&streamingpb.WALQueryViewReport{View: &viewpb.QueryViewKey{Shard: key.ShardID.IntoProto(), Version: key.QueryViewVersion.IntoProto()}, LocalState: ready})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	entered, release := make(chan struct{}), make(chan struct{})
+	committed := make(chan error, 1)
+	go func() {
+		committed <- p.WithReports(ctx, key, ready, func(*streamingpb.WALReplicaTopology) error {
+			close(entered)
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("commit did not start")
+	}
+	published := make(chan struct{})
+	go func() {
+		writer.Confirm(200, false)
+		close(published)
+	}()
+	select {
+	case <-published:
+	case <-time.After(time.Second):
+		t.Fatal("confirmation waited for catalog commit")
+	}
+	close(release)
+	require.NoError(t, <-committed)
+	frame, err := sub.Next(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 100, frame.EmptyAfter)
+	require.EqualValues(t, 200, frame.EmptyThrough)
+}
+
+func TestEmptyRangeWakesSubscriberAndCloseReleasesWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewPublisher(nil)
+		p.SetMembers(&streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}, true)
+		sub, _, err := p.Subscribe(2)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		frames := make(chan *streamingpb.WALReplicaState, 1)
+		go func() { frame, _ := sub.Next(ctx); frames <- frame }()
+		synctest.Wait()
+		p.PublishEmptyRange(100, 200)
+		require.EqualValues(t, 200, (<-frames).GetEmptyThrough())
+		waiters := make(chan error, 3)
+		for range cap(waiters) {
+			go func() { _, err := sub.Next(ctx); waiters <- err }()
+		}
+		synctest.Wait()
+		p.Close()
+		for range cap(waiters) {
+			require.ErrorIs(t, <-waiters, io.EOF)
+		}
+	})
 }

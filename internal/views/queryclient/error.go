@@ -16,6 +16,14 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+var errAllCandidatesExcluded = errors.New("query routing candidates exhausted")
+
+// IsAllCandidatesExcluded recognizes both raw stream failures and the local
+// marker retained after collection-level error conversion.
+func IsAllCandidatesExcluded(err error) bool {
+	return err != nil && (errors.Is(err, errAllCandidatesExcluded) || viewerror.AsViewError(err).IsAllCandidatesExcluded())
+}
+
 // ToMilvusError converts terminal errors after retry decisions, including stream
 // receive errors that arrive after the client returns. Restore structured business
 // errors before protocol codes; an UNKNOWN ViewError can carry a precise code.
@@ -107,7 +115,9 @@ func viewMilvusError(code viewpb.ViewCode, cause string) error {
 		return merr.Wrap(merr.ErrQueryViewSchemaMismatch, cause)
 	case viewpb.ViewCode_VIEW_CODE_VIEW_NOT_FOUND, viewpb.ViewCode_VIEW_CODE_VIEW_INVALIDATED:
 		return merr.Wrap(merr.ErrQueryViewNotReady, cause)
-	case viewpb.ViewCode_VIEW_CODE_ON_SHUTDOWN, viewpb.ViewCode_VIEW_CODE_NOT_PRIMARY, viewpb.ViewCode_VIEW_CODE_ALL_CANDIDATES_EXCLUDED:
+	case viewpb.ViewCode_VIEW_CODE_ALL_CANDIDATES_EXCLUDED:
+		return merr.Mark(merr.Wrap(merr.ErrServiceUnavailable, cause), errAllCandidatesExcluded)
+	case viewpb.ViewCode_VIEW_CODE_ON_SHUTDOWN, viewpb.ViewCode_VIEW_CODE_NOT_PRIMARY:
 		return merr.Wrap(merr.ErrServiceUnavailable, cause)
 	default:
 		return merr.Wrap(merr.ErrServiceInternal, cause)
