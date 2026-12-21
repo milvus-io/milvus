@@ -550,7 +550,19 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 				zap.Error(err))
 			// Stop retrying on caller cancellation, undispatched local errors, or
 			// input errors without excluding the replica.
-			if errors.Is(ctx.Err(), context.Canceled) || grpcclient.IsRequestNotDispatched(err) || merr.GetErrorType(err) == merr.InputError {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				// The caller gave up. An RPC that was in flight reports that as
+				// a gRPC status (codes.Canceled), which is not context.Canceled:
+				// merr.Code would map it to the unexpected-error code and the
+				// request would count as a system failure. Combine it with the
+				// caller's own context error: the last error is the cause, which
+				// decides the code, and the RPC error stays in the chain.
+				if !errors.Is(err, context.Canceled) {
+					err = merr.Combine(err, ctx.Err())
+				}
+				return false, err
+			}
+			if grpcclient.IsRequestNotDispatched(err) || merr.GetErrorType(err) == merr.InputError {
 				return false, err
 			}
 			excludeNodes.Insert(targetNode.NodeID)
