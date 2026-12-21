@@ -70,9 +70,11 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 		mlog.Duration("prepare duration", dt.tr.RecordSpan()))
 
 	var maxTS uint64
+	var anyIgnored bool
 	for i, wave := range splitMessagesIntoWaves(msgs) {
 		resp := streaming.WAL().AppendMessages(ctx, wave...)
-		if err := unwrapStreamingDeleteError(resp, wave); err != nil {
+		hasIgnored, err := unwrapStreamingDeleteError(resp, wave)
+		if err != nil {
 			mlog.Warn(ctx, "append messages to wal failed", mlog.Int("wave", i), mlog.Err(err))
 			if maxTS > 0 && merr.IsRetryableErr(err) {
 				// Earlier waves are already persisted; project retryable errors to
@@ -82,15 +84,26 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 			}
 			return err
 		}
+		anyIgnored = anyIgnored || hasIgnored
 		maxTS = max(maxTS, resp.MaxTimeTick())
 	}
-	dt.sessionTS = maxTS
-	if len(msgs) > 0 && dt.sessionTS == 0 {
-		// All waves/vchannels returned IgnoreOperation (0 matching PKs in target
-		// partition). Fall back to the scheduler-assigned DeleteTask timestamp
-		// so session consistency never regresses to 0.
-		dt.sessionTS = dt.ts
+	if anyIgnored {
+		// At least one wave/vchannel skipped appending via IgnoreOperation
+		// because the keys were already absent or deleted. Allocate a fresh
+		// global TSO after AppendMessages returns so sessionTS strictly covers
+		// any earlier WAL delete that caused the ignore (both all-ignored and
+		// partially-ignored deletes) without falling back to pre-append dt.ts.
+		ts, err := dt.tsoAllocator.AllocOne(ctx)
+		if err != nil {
+			mlog.Warn(ctx, "allocate fresh TSO for ignored delete failed", mlog.Err(err))
+			if maxTS > 0 && merr.IsRetryableErr(err) {
+				return merr.Wrapf(merr.ErrServiceWriteOutcomeUnknown, "allocate post-delete TSO failed after earlier delete waves committed")
+			}
+			return err
+		}
+		maxTS = max(maxTS, ts)
 	}
+	dt.sessionTS = maxTS
 	dt.count += numRows
 	return nil
 }
@@ -120,15 +133,18 @@ func splitMessagesIntoWaves(msgs []message.MutableMessage) [][]message.MutableMe
 // unwrapStreamingDeleteError ignores IgnoreOperation responses (returned when
 // primary key index verification finds zero matching PKs in the target
 // partition) while preserving index-aligned error mapping for real failures.
-func unwrapStreamingDeleteError(resp streaming.AppendResponses, msgs []message.MutableMessage) error {
+// It also reports whether any response in resp was IgnoreOperation.
+func unwrapStreamingDeleteError(resp streaming.AppendResponses, msgs []message.MutableMessage) (bool, error) {
 	filtered := streaming.AppendResponses{
 		Responses: make([]streaming.AppendResponse, len(resp.Responses)),
 	}
+	hasIgnored := false
 	for i, r := range resp.Responses {
 		if r.Error != nil && status.AsStreamingError(r.Error).IsIgnoredOperation() {
+			hasIgnored = true
 			continue
 		}
 		filtered.Responses[i] = r
 	}
-	return unwrapStreamingMutationError(filtered, msgs)
+	return hasIgnored, unwrapStreamingMutationError(filtered, msgs)
 }
