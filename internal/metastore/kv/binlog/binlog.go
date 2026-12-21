@@ -21,6 +21,7 @@ import (
 	"strings"
 
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
@@ -63,6 +64,10 @@ func CompressCompactionBinlogs(binlogs []*datapb.CompactionSegment) error {
 			return err
 		}
 		err = CompressFieldBinlogs(binlog.GetBm25Logs())
+		if err != nil {
+			return err
+		}
+		err = CompressFieldBinlogs(binlog.GetVectorClusterLogs())
 		if err != nil {
 			return err
 		}
@@ -122,6 +127,12 @@ func DecompressCompactionBinlogsWithRootPath(rootPath string, binlogs []*datapb.
 		if err != nil {
 			return err
 		}
+		if binlog.GetManifest() == "" {
+			err = DecompressBinLogWithRootPath(rootPath, storage.ClusterStatsBinlog, collectionID, partitionID, segmentID, binlog.GetVectorClusterLogs())
+			if err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -149,6 +160,12 @@ func DecompressBinLogs(s *datapb.SegmentInfo) error {
 	err = DecompressBinLog(storage.BM25Binlog, collectionID, partitionID, segmentID, s.GetBm25Statslogs())
 	if err != nil {
 		return err
+	}
+	if s.GetManifestPath() == "" {
+		err = DecompressBinLog(storage.ClusterStatsBinlog, collectionID, partitionID, segmentID, s.GetVectorClusterLogs())
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -212,6 +229,8 @@ func BuildLogPathWithRootPath(chunkManagerRootPath string, binlogType storage.Bi
 		return metautil.BuildStatsLogPath(chunkManagerRootPath, collectionID, partitionID, segmentID, fieldID, logID), nil
 	case storage.BM25Binlog:
 		return metautil.BuildBm25LogPath(chunkManagerRootPath, collectionID, partitionID, segmentID, fieldID, logID), nil
+	case storage.ClusterStatsBinlog:
+		return metautil.BuildVectorClusterLogPath(chunkManagerRootPath, collectionID, partitionID, segmentID, fieldID, logID), nil
 	}
 	// should not happen
 	return "", merr.WrapErrParameterInvalidMsg("invalid binlog type")
@@ -226,6 +245,13 @@ func GetLogIDFromBingLogPath(logPath string) (int64, error) {
 	}
 	var err error
 	logPathStr := logPath[(idx + 1):]
+	if strings.HasSuffix(logPathStr, ".parquet") &&
+		(strings.HasPrefix(logPath, common.SegmentClusterStatsLogPath+"/") ||
+			strings.Contains(logPath, "/"+common.SegmentClusterStatsLogPath+"/") ||
+			strings.HasPrefix(logPath, "_stats/cluster.") ||
+			strings.Contains(logPath, "/_stats/cluster.")) {
+		logPathStr = strings.TrimSuffix(logPathStr, ".parquet")
+	}
 	logID, err = strconv.ParseInt(logPathStr, 10, 64)
 	if err != nil {
 		// The path was written by a worker into the persisted result: a
