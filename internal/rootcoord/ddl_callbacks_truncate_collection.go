@@ -65,19 +65,21 @@ func (c *Core) broadcastTruncateCollection(ctx context.Context, req *milvuspb.Tr
 func (c *DDLCallback) truncateCollectionV2AckCallback(ctx context.Context, result message.BroadcastResultTruncateCollectionMessageV2) error {
 	msg := result.Message
 	header := msg.Header()
-
-	flushTsList := make(map[string]uint64)
-	for vchannel, result := range result.Results {
-		if funcutil.IsControlChannel(vchannel) {
-			continue
-		}
-		flushTs := result.TimeTick
-		flushTsList[vchannel] = flushTs
+	if err := c.checkCollectionNotRestoring(ctx, header.CollectionId); err != nil {
+		return err
 	}
 
-	// Drop segments that were updated before the flush timestamp
-	if err := c.mixCoord.DropSegmentsByTime(ctx, header.CollectionId, flushTsList); err != nil {
-		return merr.Wrap(err, "when dropping segments by time")
+	// Apply the persisted local cuts in CChannel order after earlier imports publish.
+	flushTsList := make(map[string]uint64, len(result.Results))
+	for channel, ack := range result.Results {
+		if !funcutil.IsControlChannel(channel) {
+			flushTsList[channel] = ack.TimeTick
+		}
+	}
+	if len(flushTsList) > 0 {
+		if err := c.mixCoord.DropSegmentsByTime(ctx, header.CollectionId, flushTsList); err != nil {
+			return merr.Wrap(err, "when dropping segments by time")
+		}
 	}
 
 	// Publish the post-truncate DataView and wait for serving QueryView handoff.
@@ -91,26 +93,6 @@ func (c *DDLCallback) truncateCollectionV2AckCallback(ctx context.Context, resul
 			return nil
 		}
 		return merr.Wrap(err, "when truncating collection")
-	}
-	return nil
-}
-
-// truncateCollectionV2AckOnceCallback is called when the truncate collection message is acknowledged once
-func (c *DDLCallback) truncateCollectionV2AckOnceCallback(ctx context.Context, result message.AckResultTruncateCollectionMessageV2) error {
-	msg := result.Message
-	// When the ack callback of truncate collection operation is executing,
-	// the compaction and flush operation may be executed in parallel.
-	// So if some vchannel flush a new segment which order after the truncate collection operation,
-	// the segment should not be dropped, but the compaction may compact it with the segment which order before the truncate collection operation.
-	// the new compacted segment can not be dropped as whole, break the design of truncate collection operation.
-	// we need to forbid the compaction of current collection here.
-	collectionID := msg.Header().CollectionId
-	if err := c.meta.BeginTruncateCollection(ctx, collectionID); err != nil {
-		if errors.Is(err, errAlterCollectionNotFound) {
-			mlog.Warn(ctx, "begin to truncate a non-existent collection, ignore it", mlog.FieldMessage(result.Message))
-			return nil
-		}
-		return merr.Wrap(err, "when beginning truncate collection")
 	}
 	return nil
 }

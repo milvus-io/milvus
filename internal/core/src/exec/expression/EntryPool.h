@@ -21,6 +21,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -204,7 +205,7 @@ class EntryPool {
         int64_t active_count,
         const TargetBitmap& result,
         const TargetBitmap& valid,
-        int64_t eval_duration_us = 0);
+        std::optional<int64_t> eval_duration_us = std::nullopt);
 
     // Erase all entries belonging to a segment. Returns number erased.
     size_t

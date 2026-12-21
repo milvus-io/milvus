@@ -1151,13 +1151,14 @@ class TestCompactionWorkload:
 
 
 @pytest.mark.tags(CaseLabel.L0)
-def test_orm_waits_for_sorted_stable_inputs_with_call_context(monkeypatch):
+def test_orm_waits_for_stable_pk_ready_inputs_with_call_context(monkeypatch):
     from base.collection_wrapper import ApiCollectionWrapper
 
     clock = FakeClock()
     calls = []
-    # Sorting rewrites segment 2 to 3; do not snapshot either the unsorted
-    # inputs or the first observation of the new topology.
+    # A pending unsorted source is replaced by a sorted one. Observe the
+    # replacement twice before returning the new topology.
+    monkeypatch.setattr(compaction_utils, "_pk_ready_segment_ids", lambda collection_id, timeout: set())
     snapshots = iter([[(1, True), (2, False)], [(1, True), (3, True)], [(1, True), (3, True)]])
 
     def observe(request, timeout, metadata):

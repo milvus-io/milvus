@@ -1389,10 +1389,7 @@ func (s *Server) startFlushLoop(ctx context.Context) {
 	}()
 }
 
-// post function after flush is done
-// 1. check segment id is valid
-// 2. notify RootCoord segment is flushed
-// 3. change segment state to `Flushed` in meta
+// postFlush schedules work for a flushed segment and records file counts.
 func (s *Server) postFlush(ctx context.Context, segmentID UniqueID) error {
 	seg := s.meta.GetHealthySegment(ctx, segmentID)
 	if seg == nil {
@@ -1400,13 +1397,18 @@ func (s *Server) postFlush(ctx context.Context, segmentID UniqueID) error {
 	}
 
 	collection := s.meta.GetCollection(seg.GetCollectionID())
-	if meta.EnableSortCompaction() && (collection == nil || !collection.IsExternal()) {
+	buildPK := meta.NewPKLookupPolicy(collection).Builds(seg)
+	if meta.EnableSortCompaction() && !collection.IsExternal() && !buildPK {
 		select {
 		case meta.GetStatsTaskChSingleton() <- segmentID:
 		default:
 		}
 	} else {
 		meta.NotifySegmentIndexBuild(segmentID)
+		if buildPK {
+			// No sort output will trigger text and JSON stats for this segment.
+			meta.NotifySegmentStatsBuild(segmentID)
+		}
 	}
 
 	// Insert / delta counts come from Statistics. Stats array is iterated
@@ -1449,7 +1451,7 @@ func (s *Server) flushFlushingSegment(ctx context.Context, segmentID UniqueID) e
 	return retry.Do(ctx, func() error {
 		// set segment to SegmentState_Flushed
 		var operators []meta.UpdateOperator
-		if meta.EnableSortCompaction() {
+		if seg := s.meta.GetSegment(ctx, segmentID); seg != nil && meta.NeedsFlushSort(s.meta.GetCollection(seg.GetCollectionID()), seg.GetLevel()) {
 			operators = append(operators, meta.SetSegmentIsInvisible(segmentID, true))
 		}
 		operators = append(operators, meta.UpdateStatusOperator(segmentID, commonpb.SegmentState_Flushed))

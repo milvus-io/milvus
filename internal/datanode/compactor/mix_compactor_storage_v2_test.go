@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -130,7 +131,7 @@ func (s *MixCompactionTaskStorageV2Suite) TestCompactDupPK_MixToV2Format() {
 	s.task.plan.SegmentBinlogs = make([]*datapb.CompactionSegmentBinlogs, 0)
 	for _, segID := range segments {
 		s.initSegBuffer(1, segID)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 		s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.MatchedBy(func(keys []string) bool {
 			left, right := lo.Difference(keys, lo.Keys(kvs))
@@ -244,11 +245,14 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSingleOutputBloomFilter(ver
 	const rowsPerSegment, deletedPerSegment = 100, 90
 	segments := []int64{1001, 1002, 1003}
 	statsBlobs := make(map[string][]byte)
+	var statsMu sync.Mutex
 	if version == storage.StorageV2 {
 		s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, kvs map[string][]byte) error {
 			for k, v := range kvs {
 				if strings.Contains(k, common.SegmentStatslogPath) {
+					statsMu.Lock()
 					statsBlobs[k] = v
+					statsMu.Unlock()
 				}
 			}
 			return nil
@@ -259,7 +263,7 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSingleOutputBloomFilter(ver
 	s.task.plan.SegmentBinlogs = make([]*datapb.CompactionSegmentBinlogs, 0)
 	for _, segID := range segments {
 		s.initMultiRowsSegBuffer(segID, rowsPerSegment, 3)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 		s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.MatchedBy(func(keys []string) bool {
 			left, right := lo.Difference(keys, lo.Keys(kvs))
@@ -372,11 +376,14 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSizesBloomFilterPerOutputSe
 	s.task.plan.MaxSize = 1
 	s.task.plan.SegmentBinlogs = nil
 	statsBlobs := make(map[string][]byte)
+	var statsMu sync.Mutex
 	if version == storage.StorageV2 {
 		s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, kvs map[string][]byte) error {
 			for k, v := range kvs {
 				if strings.Contains(k, common.SegmentStatslogPath) {
+					statsMu.Lock()
 					statsBlobs[k] = v
+					statsMu.Unlock()
 				}
 			}
 			return nil
@@ -386,7 +393,7 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSizesBloomFilterPerOutputSe
 	for i, n := range rows {
 		seed := int64(1000 * (i + 1))
 		s.initMultiRowsSegBuffer(seed, n, 1)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 		s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.MatchedBy(func(keys []string) bool {
 			left, right := lo.Difference(keys, lo.Keys(kvs))
@@ -533,6 +540,19 @@ func (s *MixCompactionTaskStorageV2Suite) TestCompactSortedSegment() {
 	s.EqualValues(7, len(segment.InsertLogs))
 	s.EqualValues(1, len(segment.Field2StatslogPaths))
 	s.Empty(segment.Deltalogs)
+}
+
+func (s *MixCompactionTaskStorageV2Suite) TestCompactSortedInputsForPKLookup() {
+	s.prepareCompactSortedSegment()
+	// The coordinator disables merge sort in the plan even for sorted inputs.
+	s.task.compactionParams.UseMergeSort = false
+	result, err := s.task.Compact()
+	s.Require().NoError(err)
+	s.Require().Len(result.GetSegments(), 1)
+	segment := result.GetSegments()[0]
+	s.False(segment.GetIsSorted())
+	s.EqualValues(291, segment.GetNumOfRows()) // Three inputs of 100 rows, each with three deletes.
+	s.Empty(segment.GetDeltalogs())
 }
 
 func (s *MixCompactionTaskStorageV2Suite) TestMergeNoExpiration_V1ToV2Format() {

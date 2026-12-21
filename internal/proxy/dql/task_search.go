@@ -451,7 +451,7 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 		}
 	}
 
-	var aggs []agg.AggregateBase
+	var aggs []agg.LogicalAggregate
 	t.translatedOutputFields, t.userOutputFields, t.userDynamicFields, aggs, t.userRequestedPkFieldExplicitly, err = translateOutputFields(t.request.OutputFields, t.schema, true)
 	collectOutputFieldFeatures(t.userDynamicFields, t.translatedOutputFields, t.schema, t.featureSink())
 	if err != nil {
@@ -459,7 +459,7 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 		return err
 	}
 	if len(aggs) > 0 {
-		log.Warn(ctx, "aggregates are not supported in search request", mlog.Strings("aggregates", lo.Map(aggs, func(agg agg.AggregateBase, _ int) string { return agg.OriginalName() })))
+		log.Warn(ctx, "aggregates are not supported in search request", mlog.Strings("aggregates", lo.Map(aggs, func(agg agg.LogicalAggregate, _ int) string { return agg.OriginalName() })))
 		return merr.WrapErrParameterInvalidMsg("aggregates are not supported in search request")
 	}
 	log.Debug(ctx, "translate output fields",
@@ -1021,6 +1021,16 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			return err
 		}
 		sp.AddEvent("Call-function-udf")
+		for _, subReq := range t.SubReqs {
+			// Only subrequests on a function output field were rewritten; the
+			// others keep the placeholders validated during conversion.
+			if !embedding.HasNonBM25AndMinHashFunctions(t.schema.Functions, []int64{subReq.GetFieldId()}) {
+				continue
+			}
+			if err := t.validateFunctionOutputDimensions(subReq.GetPlaceholderGroup(), subReq.GetFieldId()); err != nil {
+				return err
+			}
+		}
 	}
 
 	t.GroupByFieldId = t.rankParams.GetGroupByFieldId()
@@ -1245,6 +1255,12 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		}
 	}
 	t.FieldId = queryInfo.GetQueryFieldId()
+	// Convert and validate query vectors before doing the remaining request setup.
+	var placeholderType commonpb.PlaceholderType
+	t.PlaceholderGroup, placeholderType, err = t.convertPlaceholderIfNeeded(t.request.GetPlaceholderGroup(), t.FieldId)
+	if err != nil {
+		return err
+	}
 
 	if err := t.addHighlightTask(t.request.GetHighlighter(), queryInfo.GetMetricType(), queryInfo.GetQueryFieldId(), t.request.GetPlaceholderGroup(), t.GetAnalyzerName()); err != nil {
 		return err
@@ -1336,6 +1352,7 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		queryInfo.GroupByFieldIds = ids
 	}
 	if t.aggCtx != nil {
+		t.SearchType = internalpb.SearchType_DEFAULT
 		t.Topk = t.aggCtx.DerivedTopK
 		t.GroupSize = t.aggCtx.DerivedGroupSize
 		queryInfo.Topk = t.aggCtx.DerivedTopK
@@ -1350,12 +1367,6 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 	t.PkFilter = checkSegmentFilter(plan)
 	if typeutil.IsFieldSparseFloatVector(t.schema.CollectionSchema, t.FieldId) {
 		metrics.ProxySearchSparseNumNonZeros.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), t.request.GetDbName(), t.collectionName, metrics.SearchLabel, strconv.FormatInt(t.FieldId, 10)).Observe(float64(typeutil.EstimateSparseVectorNNZFromPlaceholderGroup(t.request.GetPlaceholderGroup(), int(t.request.GetNq()))))
-	}
-	// Convert placeholder group vector type if needed (e.g., fp32 -> fp16/bf16)
-	var placeholderType commonpb.PlaceholderType
-	t.PlaceholderGroup, placeholderType, err = t.convertPlaceholderIfNeeded(t.request.GetPlaceholderGroup(), t.FieldId)
-	if err != nil {
-		return err
 	}
 	collectSubSearchUnits(t.schema.CollectionSchema, t.FieldId, placeholderType, t.request.GetNq(), t.unitSink())
 	if err := validateElementFilterVectorSearch(plan, t.schema.CollectionSchema, t.FieldId, placeholderType); err != nil {
@@ -1427,6 +1438,9 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 			return err
 		}
 		sp.AddEvent("Call-function-udf")
+		if err := t.validateFunctionOutputDimensions(t.PlaceholderGroup, t.FieldId); err != nil {
+			return err
+		}
 	}
 
 	logSearchPlaceholders(ctx, log, t.request, t.queryInfos)
@@ -1460,11 +1474,32 @@ func (t *SearchTask) retainRerankDynamicFields(plan *planpb.PlanNode) {
 // convertPlaceholderIfNeeded converts fp32 vectors to fp16/bf16 if the target field uses lower precision.
 // Returns converted bytes and the original placeholder type (before any conversion).
 func (t *SearchTask) convertPlaceholderIfNeeded(phgBytes []byte, fieldID int64) ([]byte, commonpb.PlaceholderType, error) {
-	field := typeutil.GetFieldByID(t.schema.CollectionSchema, fieldID)
-	if field == nil {
-		return phgBytes, 0, nil
+	field, err := t.getSearchFieldSchema(fieldID)
+	if err != nil {
+		return nil, commonpb.PlaceholderType_None, err
 	}
 	return ConvertPlaceholderGroup(phgBytes, field)
+}
+
+func (t *SearchTask) validateFunctionOutputDimensions(phgBytes []byte, fieldID int64) error {
+	field, err := t.getSearchFieldSchema(fieldID)
+	if err != nil {
+		return err
+	}
+	return validatePlaceholderGroupDimensions(phgBytes, field, merr.WrapErrFunctionFailedMsg)
+}
+
+func (t *SearchTask) getSearchFieldSchema(fieldID int64) (*schemapb.FieldSchema, error) {
+	if t.schema == nil || t.schema.CollectionSchema == nil {
+		return nil, merr.WrapErrServiceInternalMsg("collection schema is unavailable for search field %d", fieldID)
+	}
+
+	field := typeutil.GetFieldByID(t.schema.CollectionSchema, fieldID)
+	if field == nil {
+		return nil, merr.WrapErrServiceInternalMsg(
+			"search field %d not found in collection schema %q", fieldID, t.schema.GetName())
+	}
+	return field, nil
 }
 
 func (t *SearchTask) tryGeneratePlan(
@@ -1534,6 +1569,10 @@ func (t *SearchTask) tryGeneratePlan(
 			mlog.String("anns field", annsFieldName), mlog.Any("query info", searchInfo.planInfo))
 		metrics.ProxyParseExpressionLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), "search", metrics.FailLabel).Observe(float64(time.Since(start).Microseconds()) / 1000.0)
 		return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, WrapPlanCreationError(planErr, "failed to create query plan")
+	}
+	// FilterOnly counts rows, while element_filter selects individual struct elements.
+	if plan.GetVectorAnns().GetPredicates().GetElementFilterExpr() != nil {
+		searchType = internalpb.SearchType_DEFAULT
 	}
 	collectExprTemplateFeatures(exprTemplateValues, t.featureSink())
 	collectExecFeatureBits(plan, t.collectFeatures)
@@ -2080,16 +2119,8 @@ func regroupFinalSearchResult(data *schemapb.SearchResultData, groupByFieldIDs [
 }
 
 func isEmbeddingListPlaceholderType(pt commonpb.PlaceholderType) bool {
-	switch pt {
-	case commonpb.PlaceholderType_EmbListFloatVector,
-		commonpb.PlaceholderType_EmbListFloat16Vector,
-		commonpb.PlaceholderType_EmbListBFloat16Vector,
-		commonpb.PlaceholderType_EmbListBinaryVector,
-		commonpb.PlaceholderType_EmbListInt8Vector:
-		return true
-	default:
-		return false
-	}
+	_, ok := embeddingListPlaceholderTypeToDataType[pt]
+	return ok
 }
 
 func validateElementNullableVectorArraySearch(field *schemapb.FieldSchema, placeholderType commonpb.PlaceholderType) error {

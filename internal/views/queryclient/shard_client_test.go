@@ -23,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -183,7 +184,7 @@ func TestShardSearchStreamReturnsPerVChannelReduceStream(t *testing.T) {
 	rightNode := qviews.NewQueryNode(12)
 	request := newTestSearchRequest(3)
 	request.PlaceholderGroup = []byte("vectors")
-	request.SerializedExprPlan = []byte("filter plan")
+	request.SerializedExprPlan = annPlan(t, 101, &planpb.QueryInfo{Topk: 3})
 	plan := newTestSearchQueryPlan(shardID, &viewpb.QueryPlanMVCC{})
 	plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.Clone(request).(*internalpb.SearchRequest)}
 	planResponse := &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}

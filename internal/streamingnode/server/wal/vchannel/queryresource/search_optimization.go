@@ -36,13 +36,15 @@ func (s *readSchema) cachedFieldIndexTypes() map[int64]*viewpb.FieldIndexTypes {
 }
 
 // SearchOptimizationInfo borrows the selected View's metadata during planning.
-// Only scalar tuning inputs cross the wire, never a Schema or segment row array.
-func (r *ReadRuntime) SearchOptimizationInfo(fieldID int64, count uint32) (*viewpb.SearchOptimizationInfo, error) {
+func (r *ReadRuntime) SearchOptimizationInfo(fieldID int64, count uint32, rowCounts []int64) (*viewpb.SearchOptimizationInfo, error) {
 	field := typeutil.GetField(r.Schema(), fieldID)
 	if field == nil {
 		return nil, merr.WrapErrServiceInternalMsg("search optimization field %d is missing from view schema", fieldID)
 	}
 	info := &viewpb.SearchOptimizationInfo{SealedSegmentCount: count}
+	if count > 0 && len(rowCounts) == int(count) {
+		info.SealedSegmentRowCounts = rowCounts
+	}
 	if field.GetDataType() != schemapb.DataType_SparseFloatVector {
 		dim, err := typeutil.GetDim(field)
 		if err != nil {

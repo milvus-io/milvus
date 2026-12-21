@@ -185,6 +185,8 @@ message QueryViewOfPartition {
     // Minimum physical base version required before this view reports Ready.
     // Parallel to segment_ids; zero preserves legacy metadata resolution.
     repeated int64 segment_manifest_versions = 4 [packed = true];
+    // Physical rows parallel to segment_ids. Ignore absent or misaligned counts.
+    repeated int64 segment_row_counts = 5 [packed = true];
 }
 
 // SyncRequest carries an atomic state-machine input or closes the stream.
@@ -498,6 +500,8 @@ message SearchOnViewRequest {
     repeated SegmentSelection sub_selections = 6;
     SearchExecutionOptions execution_options = 7;
     int64 stream_chunk_bytes = 8;
+    // Positional overrides parallel to legacy_req.sub_reqs for hybrid ANN.
+    repeated SearchExecutionOptions sub_execution_options = 9;
 }
 
 message SearchOnViewResponse {
@@ -562,8 +566,10 @@ message VChannelReplicas {
 message QueryPlanClientOptimizeInfo {
     // Restore only explicitly marked payloads, preserving intentional clearing.
     QueryPayloadReuse reused_payloads = 1;
-    // Present only for eligible filter-first ANN searches.
+    // Inputs for regular ANN tuning, including growing-only searches.
     SearchOptimizationInfo search_optimization = 2;
+    // Parallel to sub_reqs. Skipped searches retain an empty slot.
+    repeated SearchOptimizationInfo sub_search_optimizations = 3;
 }
 
 message FieldIndexTypes {
@@ -574,7 +580,9 @@ message SearchOptimizationInfo {
     uint32 sealed_segment_count = 1;
     int64 vector_dim = 2;
     string index_type = 3;
-    map<int64, FieldIndexTypes> field_index_types = 4;
+    // One row count per selected sealed segment, omitted if incomplete.
+    repeated int64 sealed_segment_row_counts = 4 [packed = true];
+    map<int64, FieldIndexTypes> field_index_types = 5;
 }
 
 message SearchExecutionOptions {

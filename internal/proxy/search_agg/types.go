@@ -97,8 +97,9 @@ func (c *SearchAggregationContext) AllGroupByFieldIDs() []int64 {
 type LevelContext struct {
 	OwnFieldIDs []int64
 	Metrics     map[string]MetricSpec
-	// metricPlans mirror Metrics so computeLevel can delegate state lifecycle to internal/agg.
-	metricPlans []metricPlan
+	// Metric order binds raw readers and result aliases to the same Core.
+	metricPlans []agg.LogicalAggregate
+	core        *agg.Core
 	TopHits     *TopHitsConfig
 	Order       []OrderCriterion
 	Size        int64
@@ -109,13 +110,6 @@ type MetricSpec struct {
 	Op        string
 	FieldID   int64
 	FieldType schemapb.DataType
-}
-
-// metricPlan is the executable form of a MetricSpec.
-type metricPlan struct {
-	alias     string
-	spec      MetricSpec
-	aggregate agg.AggregateBase
 }
 
 type TopHitsConfig struct {

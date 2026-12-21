@@ -1665,7 +1665,12 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplForIndex() {
         return res;
     };
     const IndexInnerType& val = value_arg_.GetValue<IndexInnerType>();
-    auto res = ProcessIndexChunks<T>(execute_sub_batch, val);
+    const ReaderType point = val;
+    auto res = ProcessIndexChunksImpl<T>(
+        execute_sub_batch,
+        false,
+        op_type == proto::plan::Equal ? &point : nullptr,
+        val);
     AssertInfo(res->size() == real_batch_size,
                "internal error: expr processed rows {} not equal "
                "expect batch size {}",
@@ -2113,7 +2118,10 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
                                    return element.val_case() == expected_case;
                                });
         };
+        // Whole native lists need ArrayValueView. The candidate recheck
+        // only supports ArrayView, so Eval will use the raw scan cursor.
         const auto can_use_array_index =
+            !is_native_list_array_ &&
             val_case == proto::plan::GenericValue::ValCase::kArrayVal &&
             array.array_size() > 0 && literal_matches_index_type() &&
             (expr_->op_type_ == proto::plan::OpType::Equal ||
