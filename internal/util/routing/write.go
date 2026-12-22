@@ -28,15 +28,10 @@ type WriteRoute struct {
 	Table    *ShardRoutingTable
 	Channels []string
 	byName   map[string]RouteTarget
-	counts   []int
 }
 
 func NewWriteRoute(table *ShardRoutingTable) *WriteRoute {
 	r := &WriteRoute{Table: table, Channels: make([]string, len(table.targets)), byName: make(map[string]RouteTarget, len(table.targets))}
-	r.counts = make([]int, len(table.targets))
-	for _, slot := range table.slots {
-		r.counts[slot-1]++
-	}
 	for i, t := range table.targets {
 		r.Channels[i] = t.LogicalVChannel
 		r.byName[t.LogicalVChannel] = t
@@ -53,14 +48,11 @@ func (r *WriteRoute) Target(channel string) RouteTarget {
 	return r.byName[channel]
 }
 
-func (r *WriteRoute) OffsetIndex(offset uint64) uint32 {
-	return uint32(r.Table.slots[offset%uint64(len(r.Table.slots))] - 1)
-}
-
 func (r *WriteRoute) HashIndexes(ids *schemapb.IDs, legacy []string) ([]uint32, error) {
 	if r == nil {
 		return typeutil.HashPK2Channels(ids, legacy)
 	}
+	modulus := uint32(len(r.Table.slots))
 	size := typeutil.GetSizeOfIDs(ids)
 	indexes := make([]uint32, size)
 	switch v := ids.GetIdField().(type) {
@@ -70,11 +62,12 @@ func (r *WriteRoute) HashIndexes(ids *schemapb.IDs, legacy []string) ([]uint32, 
 			if err != nil {
 				return nil, err
 			}
-			indexes[i] = r.OffsetIndex(uint64(h))
+			indexes[i] = uint32(r.Table.slots[h%modulus] - 1)
 		}
 	case *schemapb.IDs_StrId:
 		for i, pk := range v.StrId.Data {
-			indexes[i] = r.OffsetIndex(uint64(typeutil.HashString2Uint32(pk)))
+			h := typeutil.HashString2Uint32(pk)
+			indexes[i] = uint32(r.Table.slots[h%modulus] - 1)
 		}
 	default:
 		return nil, merr.WrapErrServiceInternalMsg("missing primary key column in shard routing")
@@ -87,20 +80,4 @@ func (r *WriteRoute) ChannelNames(legacy []string) []string {
 		return legacy
 	}
 	return r.Channels
-}
-
-// MinBucketEstimate returns the approximate number of candidates needed to
-// hit the rarest requested residue set on this routing generation.
-func (r *WriteRoute) MinBucketEstimate(required []int, buckets [][]int64, legacy int) int {
-	if r == nil {
-		return legacy
-	}
-	count := 0
-	for i, need := range required {
-		if need > len(buckets[i]) {
-			slots := r.counts[i]
-			count = max(count, (len(r.Table.slots)+slots-1)/slots)
-		}
-	}
-	return count
 }

@@ -25,7 +25,7 @@ import (
 )
 
 func TestPreparingWriteIndexes(t *testing.T) {
-	table, err := Compile([]string{"s", "u", "t1", "t2"}, []*etcdpb.CollectionShardInfo{{State: etcdpb.ShardState_ShardSplitSourcePreparing}, {Residues: []uint32{1, 3}}, {State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{0}}, {State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{2}}}, 4)
+	table, err := Compile([]string{"s", "u", "t1", "t2"}, []*etcdpb.CollectionShardInfo{{State: etcdpb.ShardState_ShardSplitSourcePreparing}, {Residues: []uint32{1, 3}}, {State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}}, {State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{2}}}, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,22 +60,8 @@ func TestWriteRouteSamplingUsesTheRarestRequestedOwner(t *testing.T) {
 	if names := route.ChannelNames(nil); len(names) != 3 || names[0] != "u" {
 		t.Fatal(names)
 	}
-	cases := []struct {
-		need    []int
-		buckets [][]int64
-		want    int
-	}{
-		{[]int{3, 0, 0}, [][]int64{{1}, {}, {}}, 2},
-		{[]int{3, 1, 0}, [][]int64{{1}, {}, {}}, 4},
-		{[]int{1, 0, 0}, [][]int64{{1}, {}, {}}, 0},
-	}
-	for _, c := range cases {
-		if got := route.MinBucketEstimate(c.need, c.buckets, 3); got != c.want {
-			t.Fatalf("need %v, got %d, want %d", c.need, got, c.want)
-		}
-	}
 	var legacy *WriteRoute
-	if legacy.MinBucketEstimate(nil, nil, 3) != 3 || len(legacy.ChannelNames([]string{"s"})) != 1 {
+	if len(legacy.ChannelNames([]string{"s"})) != 1 {
 		t.Fatal("legacy sampling")
 	}
 	ids := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}}

@@ -85,13 +85,13 @@ func TestSplitWriteRetriesOnlyRejectedPhysicalTransactions(t *testing.T) {
 	require.Empty(t, rejected)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err = refreshSplitRoute(ctx, nil, 9, 20)
+	_, err = refreshSplitRoute(ctx, nil, 9, 20, 0)
 	require.ErrorIs(t, err, context.Canceled)
 	cache := NewMockCache(t)
 	info := &collectionInfo{CollID: 9, VChannels: []string{"t1", "t2"}}
 	cache.EXPECT().RemoveCollectionsByID(mock.Anything, int64(9)).Return(nil).Once()
 	cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", int64(9)).Return(info, nil).Once()
-	got, err := refreshSplitRoute(t.Context(), cache, 9, 0)
+	got, err := refreshSplitRoute(t.Context(), cache, 9, 0, 0)
 	require.NoError(t, err)
 	require.Same(t, info, got)
 }
@@ -116,7 +116,7 @@ func TestMutationsRepackAfterSourceFence(t *testing.T) {
 	previous := mq.SwapTempValue("pulsar")
 	t.Cleanup(func() { mq.SwapTempValue(previous) })
 	names := []string{"s", "u", "a", "b"}
-	info := []*etcdpb.CollectionShardInfo{{State: etcdpb.ShardState_ShardSplitSourcePreparing}, {Residues: []uint32{1, 3}}, {State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{0}}, {State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{2}}}
+	info := []*etcdpb.CollectionShardInfo{{State: etcdpb.ShardState_ShardSplitSourcePreparing}, {Residues: []uint32{1, 3}}, {State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}}, {State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{2}}}
 	table, err := routing.Compile(names, info, 4)
 	require.NoError(t, err)
 	preparing := routing.NewWriteRoute(table)
@@ -127,7 +127,7 @@ func TestMutationsRepackAfterSourceFence(t *testing.T) {
 	for i := range ids {
 		ids[i] = int64(100 + i)
 	}
-	for _, operation := range []string{"insert", "keyed insert", "upsert", "delete"} {
+	for _, operation := range []string{"insert", "upsert", "delete"} {
 		t.Run(operation, func(t *testing.T) {
 			ut := partialUpdateCASRealPackTestTask(t, ids, ids, ids)
 			cache := NewMockCache(t)
@@ -176,28 +176,27 @@ func TestMutationsRepackAfterSourceFence(t *testing.T) {
 						}
 						require.Nil(t, splitTarget)
 						require.Equal(t, want, msg.VChannel())
-						if attempt == 1 && want == "u" {
-							require.Equal(t, "keyed insert", operation)
-							continue
-						}
 						committed[msg.MessageType()] = append(committed[msg.MessageType()], pk)
 					}
 				}
 				require.True(t, seen["a"])
-				require.True(t, seen["b"])
-				require.Equal(t, attempt == 0 || operation == "keyed insert", seen["u"])
+				if operation != "delete" || attempt > 0 {
+					require.True(t, seen["b"])
+				} else {
+					// Delete sends at most one message per physical vchannel ("s") per wave,
+					// so once wave 0 hits ShardFenced on "s" for "a", wave 1 ("b" on "s")
+					// is held back and repacked directly onto "b" after route refresh.
+					require.False(t, seen["b"])
+				}
+				require.Equal(t, attempt == 0, seen["u"])
 				attempt++
 				return result
 			}}
 			p := mockey.Mock(streaming.WAL).Return(wal).Build()
 			defer p.UnPatch()
 			switch operation {
-			case "insert", "keyed insert":
+			case "insert":
 				it := &InsertTask{baseTask: baseTask{MetaCache: cache}, ctx: t.Context(), collectionID: ut.collectionID, vChannels: names, writeRoute: preparing, schema: ut.schema.CollectionSchema, insertMsg: ut.upsertMsg.InsertMsg, result: ut.result}
-				if operation == "keyed insert" {
-					it.idempotencyEnabled = true
-					it.idempotencyKey = "same-operation"
-				}
 				require.NoError(t, it.Execute(t.Context()))
 				require.NoError(t, merr.Error(it.result.Status))
 			case "upsert":
@@ -215,7 +214,7 @@ func TestMutationsRepackAfterSourceFence(t *testing.T) {
 			}
 			require.Equal(t, 2, attempt)
 			switch operation {
-			case "insert", "keyed insert":
+			case "insert":
 				require.ElementsMatch(t, ids, committed[message.MessageTypeInsert])
 			case "upsert":
 				require.ElementsMatch(t, ids, committed[message.MessageTypeUpsert])
@@ -234,8 +233,8 @@ func TestSplitRelativeUpdateHonorsCommitOutcome(t *testing.T) {
 	preparing, err := routing.Compile(names, []*etcdpb.CollectionShardInfo{
 		{State: etcdpb.ShardState_ShardSplitSourcePreparing},
 		{Residues: []uint32{1, 3}},
-		{State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{0}},
-		{State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{2}},
+		{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}},
+		{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{2}},
 	}, 4)
 	require.NoError(t, err)
 	active, err := routing.Compile([]string{"u", "a", "b"}, []*etcdpb.CollectionShardInfo{
@@ -414,7 +413,7 @@ func TestSplitRouteRetryBoundsStalledAndTotalAttempts(t *testing.T) {
 		cache := NewMockCache(t)
 		stalled := &collectionInfo{CollID: 21, UpdateTimestamp: 100}
 		cache.EXPECT().RemoveCollectionsByID(mock.Anything, int64(21)).Return(nil).Times(4)
-		cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", int64(21)).Return(stalled, nil).Times(4)
+		cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", int64(21)).Return(stalled, nil).Times(7)
 
 		var retry splitRouteRetry
 		for i := 0; i < 3; i++ {
@@ -429,7 +428,7 @@ func TestSplitRouteRetryBoundsStalledAndTotalAttempts(t *testing.T) {
 	t.Run("resets stalled count on advance and stops at total cap", func(t *testing.T) {
 		cache := NewMockCache(t)
 		var ts uint64 = 100
-		cache.EXPECT().RemoveCollectionsByID(mock.Anything, int64(22)).Return(nil).Times(5)
+		cache.EXPECT().RemoveCollectionsByID(mock.Anything, int64(22)).Return(nil).Once()
 		cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", int64(22)).RunAndReturn(func(context.Context, string, string, int64) (*collectionInfo, error) {
 			ts++
 			return &collectionInfo{CollID: 22, UpdateTimestamp: ts}, nil
@@ -449,8 +448,8 @@ func TestSplitRouteRetryBoundsStalledAndTotalAttempts(t *testing.T) {
 		table, err := routing.Compile(names, []*etcdpb.CollectionShardInfo{
 			{State: etcdpb.ShardState_ShardSplitSourcePreparing},
 			{Residues: []uint32{1, 3}},
-			{State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{0}},
-			{State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{2}},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{2}},
 		}, 4)
 		require.NoError(t, err)
 		preparing := routing.NewWriteRoute(table)
@@ -474,7 +473,7 @@ func TestSplitRouteRetryBoundsStalledAndTotalAttempts(t *testing.T) {
 				cache := NewMockCache(t)
 				cache.EXPECT().GetPartitionID(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(int64(12), nil).Maybe()
 				cache.EXPECT().RemoveCollectionsByID(mock.Anything, ut.collectionID).Return(nil).Times(4)
-				cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", ut.collectionID).Return(&stalledInfo, nil).Times(4)
+				cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", ut.collectionID).Return(&stalledInfo, nil).Times(7)
 
 				switch op {
 				case "insert":
@@ -497,4 +496,120 @@ func TestSplitRouteRetryBoundsStalledAndTotalAttempts(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestSplitRouteRefreshSkipsEvictionWhenCacheAlreadyAdvanced(t *testing.T) {
+	origBase, origMax := splitWriteRetryBaseDelay, splitWriteRetryMaxDelay
+	splitWriteRetryBaseDelay, splitWriteRetryMaxDelay = time.Microsecond, time.Microsecond
+	t.Cleanup(func() { splitWriteRetryBaseDelay, splitWriteRetryMaxDelay = origBase, origMax })
+
+	t.Run("refreshSplitRoute reuses already-advanced cache without RemoveCollectionsByID", func(t *testing.T) {
+		cache := NewMockCache(t)
+		advanced := &collectionInfo{CollID: 77, UpdateTimestamp: 200, VChannels: []string{"a", "b"}}
+		cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", int64(77)).Return(advanced, nil).Once()
+
+		retry := newSplitRouteRetry(100)
+		got, err := retry.refresh(t.Context(), cache, 77)
+		require.NoError(t, err)
+		require.Same(t, advanced, got)
+		require.Equal(t, uint64(200), retry.knownUpdateTS)
+	})
+
+	t.Run("resolveWriteSchemaWithSplitRefresh reuses already-advanced cache without RemoveCollectionsByID", func(t *testing.T) {
+		stale := &collectionInfo{CollID: 88, UpdateTimestamp: 100, VChannels: []string{"s"}}
+		fresh := &collectionInfo{CollID: 88, UpdateTimestamp: 200, VChannels: []string{"a", "b"}}
+		wantSchema := mustNewSchemaInfo(&schemapb.CollectionSchema{
+			Name:   "c",
+			Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
+		})
+		patch := mockey.Mock((*collectionInfo).GetWriteSchema).To(func(info *collectionInfo, _ context.Context) (*schemaInfo, error) {
+			if info.VChannels[0] == "s" {
+				return nil, status.NewShardFenced("retired source shard")
+			}
+			return wantSchema, nil
+		}).Build()
+		defer patch.UnPatch()
+
+		cache := NewMockCache(t)
+		cache.EXPECT().GetCollectionInfo(mock.Anything, "default", "", int64(88)).Return(fresh, nil).Once()
+
+		gotInfo, gotSchema, err := resolveWriteSchemaWithSplitRefresh(t.Context(), cache, "default", 88, stale)
+		require.NoError(t, err)
+		require.Same(t, fresh, gotInfo)
+		require.Same(t, wantSchema, gotSchema)
+	})
+}
+
+func TestDeleteWaveMidSplitFenceRetriesRemainingOffsets(t *testing.T) {
+	origBase, origMax := splitWriteRetryBaseDelay, splitWriteRetryMaxDelay
+	splitWriteRetryBaseDelay, splitWriteRetryMaxDelay = time.Microsecond, time.Microsecond
+	t.Cleanup(func() { splitWriteRetryBaseDelay, splitWriteRetryMaxDelay = origBase, origMax })
+
+	names := []string{"s", "u", "a", "b"}
+	table, err := routing.Compile(names, []*etcdpb.CollectionShardInfo{
+		{State: etcdpb.ShardState_ShardSplitSourcePreparing},
+		{Residues: []uint32{1, 3}},
+		{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}},
+		{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{2}},
+	}, 4)
+	require.NoError(t, err)
+	preparing := routing.NewWriteRoute(table)
+	active, err := routing.Compile([]string{"u", "a", "b"}, []*etcdpb.CollectionShardInfo{
+		{Residues: []uint32{1, 3}},
+		{Residues: []uint32{0}},
+		{Residues: []uint32{2}},
+	}, 4)
+	require.NoError(t, err)
+	final := routing.NewWriteRoute(active)
+
+	var ids []int64
+	for pk := int64(1); len(ids) < 16; pk++ {
+		ids = append(ids, pk)
+	}
+	cache := NewMockCache(t)
+	// Known UpdateTimestamp=10 -> cache already holds 20 -> zero RemoveCollectionsByID calls!
+	cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", int64(99)).Return(&collectionInfo{
+		CollID:          99,
+		UpdateTimestamp: 20,
+		VChannels:       final.Channels,
+		WriteRoute:      final,
+	}, nil).Once()
+
+	var committed []int64
+	callIdx := 0
+	wal := &splitRefusalWAL{append: func(msgs []message.MutableMessage) types.AppendResponses {
+		resp := types.NewAppendResponseN(len(msgs))
+		for i, msg := range msgs {
+			pks := message.MustAsMutableDeleteMessageV1(msg).MustBody().PrimaryKeys.GetIntId().GetData()
+			if callIdx == 1 && msg.VChannel() == "s" {
+				// Wave 0 ("u" + "s" for "a") succeeded; wave 1 ("s" for "b") hits fence!
+				resp.Responses[i].Error = status.NewShardFenced("fenced between waves")
+				continue
+			}
+			resp.Responses[i].AppendResult = &types.AppendResult{TimeTick: uint64(300 + callIdx)}
+			committed = append(committed, pks...)
+		}
+		callIdx++
+		return resp
+	}}
+	patch := mockey.Mock(streaming.WAL).Return(wal).Build()
+	defer patch.UnPatch()
+
+	dt := &DeleteTask{
+		baseTask:      baseTask{MetaCache: cache},
+		ctx:           t.Context(),
+		ts:            123,
+		collectionID:  99,
+		routeUpdateTS: 10,
+		req:           &milvuspb.DeleteRequest{CollectionName: "c", Expr: "pk >= 1"},
+		vChannels:     preparing.Channels,
+		writeRoute:    preparing,
+		primaryKeys:   partialUpdateCASIDs(ids),
+		idAllocator:   &mockIDAllocatorInterface{},
+	}
+	require.NoError(t, dt.Execute(t.Context()))
+	require.Equal(t, 3, callIdx)
+	require.EqualValues(t, len(ids), dt.count)
+	require.Equal(t, uint64(302), dt.sessionTS)
+	require.ElementsMatch(t, ids, committed)
 }

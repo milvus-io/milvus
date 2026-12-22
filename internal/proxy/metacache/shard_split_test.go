@@ -41,7 +41,7 @@ func TestSplitDescribeRefreshUsesCoherentImage(t *testing.T) {
 	defer cache.Close()
 	probe := &milvuspb.DescribeCollectionResponse{Status: merr.Success(), CollectionID: 12, RoutingModulus: 2, UpdateTimestamp: 1}
 	fresh := &milvuspb.DescribeCollectionResponse{Status: merr.Success(), DbName: "db", CollectionID: 12, RoutingModulus: 2, UpdateTimestamp: 2, VirtualChannelNames: []string{"a", "b"}, Schema: &schemapb.CollectionSchema{Name: "c", Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}}}
-	image := &etcdpb.ShardRoutingImage{ShardModulus: 2, VirtualChannelNames: []string{"a", "b"}, ShardInfos: []*etcdpb.CollectionShardInfo{{Residues: []uint32{0}}, {Residues: []uint32{1}}}, PublishedShardTopology: &etcdpb.PublishedShardTopology{ReadShardEpoch: 2, ReadVchannels: []string{"a", "b"}}}
+	image := &etcdpb.ShardRoutingImage{ShardModulus: 2, VirtualChannelNames: []string{"a", "b"}, ShardInfos: []*etcdpb.CollectionShardInfo{{Residues: []uint32{0}}, {Residues: []uint32{1}}}}
 	root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(probe, nil).Twice()
 	root.EXPECT().DescribeCollectionForRouting(mock.Anything, mock.Anything).Return(&rootcoordpb.DescribeCollectionForRoutingResponse{Collection: fresh, Routing: image}, nil).Once()
 	desc, got, err := cache.describeCollection(t.Context(), "db", "c", 0)
@@ -71,7 +71,15 @@ func TestPrepareCachesInitialReadEpoch(t *testing.T) {
 	defer p.UnPatch()
 	p = mockey.Mock((*schemaTestClient).GetSchemaVersion).Return(info, nil).Build()
 	defer p.UnPatch()
-	image := &etcdpb.ShardRoutingImage{ShardModulus: 2, VirtualChannelNames: []string{"s", "a", "b"}, ShardInfos: []*etcdpb.CollectionShardInfo{{State: etcdpb.ShardState_ShardSplitSourcePreparing}, {State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{0}}, {State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{1}}}, PublishedShardTopology: &etcdpb.PublishedShardTopology{ReadVchannels: []string{"s"}}}
+	image := &etcdpb.ShardRoutingImage{
+		ShardModulus:        2,
+		VirtualChannelNames: []string{"s", "a", "b"},
+		ShardInfos: []*etcdpb.CollectionShardInfo{
+			{State: etcdpb.ShardState_ShardSplitSourcePreparing},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{1}},
+		},
+	}
 	root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(desc, nil).Twice()
 	root.EXPECT().DescribeCollectionForRouting(mock.Anything, mock.Anything).Return(&rootcoordpb.DescribeCollectionForRoutingResponse{Collection: desc, Routing: image}, nil).Twice()
 	coll, err := cache.GetCollectionInfo(t.Context(), "db", "c", 12)
@@ -82,7 +90,7 @@ func TestPrepareCachesInitialReadEpoch(t *testing.T) {
 		require.Equal(t, "s", coll.WriteRoute.Target(child).PhysicalWriteVChannel)
 	}
 	cache.RemoveCollectionsByID(t.Context(), 12)
-	image.PublishedShardTopology.ReadVchannels = nil
+	image.ShardInfos[0].State = etcdpb.ShardState_ShardFenced
 	_, err = cache.GetCollectionInfo(t.Context(), "db", "c", 12)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 }
@@ -100,8 +108,24 @@ func TestMetaCacheFillRetriesLoadSchemaOnRetiredShard(t *testing.T) {
 	schema := &schemapb.CollectionSchema{Name: "c", Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}}
 	staleDesc := &milvuspb.DescribeCollectionResponse{Status: merr.Success(), CollectionID: 12, RoutingModulus: 2, DbName: "db", VirtualChannelNames: []string{"s"}, Schema: schema, UpdateTimestamp: 1}
 	freshDesc := &milvuspb.DescribeCollectionResponse{Status: merr.Success(), CollectionID: 12, RoutingModulus: 2, DbName: "db", VirtualChannelNames: []string{"a", "b"}, Schema: schema, UpdateTimestamp: 2}
-	staleImage := &etcdpb.ShardRoutingImage{ShardModulus: 2, VirtualChannelNames: []string{"s", "a", "b"}, ShardInfos: []*etcdpb.CollectionShardInfo{{State: etcdpb.ShardState_ShardFenced}, {Residues: []uint32{0}}, {Residues: []uint32{1}}}, PublishedShardTopology: &etcdpb.PublishedShardTopology{ReadVchannels: []string{"s"}}}
-	freshImage := &etcdpb.ShardRoutingImage{ShardModulus: 2, VirtualChannelNames: []string{"a", "b"}, ShardInfos: []*etcdpb.CollectionShardInfo{{Residues: []uint32{0}}, {Residues: []uint32{1}}}, PublishedShardTopology: &etcdpb.PublishedShardTopology{ReadShardEpoch: 1, ReadVchannels: []string{"a", "b"}}}
+	staleImage := &etcdpb.ShardRoutingImage{
+		ShardModulus:        2,
+		VirtualChannelNames: []string{"s", "a", "b"},
+		ShardInfos: []*etcdpb.CollectionShardInfo{
+			{State: etcdpb.ShardState_ShardFenced},
+			{Residues: []uint32{0}},
+			{Residues: []uint32{1}},
+		},
+	}
+	freshImage := &etcdpb.ShardRoutingImage{
+		ShardModulus:        2,
+		VirtualChannelNames: []string{"s", "a", "b"},
+		ShardInfos: []*etcdpb.CollectionShardInfo{
+			{State: etcdpb.ShardState_ShardRetired},
+			{Residues: []uint32{0}},
+			{Residues: []uint32{1}},
+		},
+	}
 	info, err := NewSchemaInfo(schema)
 	require.NoError(t, err)
 	wal, client := &schemaTestWAL{}, &schemaTestClient{}

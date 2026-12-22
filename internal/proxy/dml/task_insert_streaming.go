@@ -39,7 +39,7 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 	}
 
 	rows := &splitWriteRows{}
-	var routeRetry splitRouteRetry
+	routeRetry := newSplitRouteRetry(it.routeUpdateTS)
 	for {
 		channelNames = it.writeRoute.ChannelNames(channelNames)
 		mlog.Debug(ctx, "send insert request to virtual channels",
@@ -80,18 +80,10 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 				return err
 			}
 			it.writeRoute = info.WriteRoute
+			it.routeUpdateTS = info.UpdateTimestamp
 			channelNames = info.VChannels
 			it.result.Timestamp = max(it.result.Timestamp, resp.MaxTimeTick())
-			if it.idempotencyEnabled {
-				rows = &splitWriteRows{}
-				if it.generatedPK != nil {
-					if err = it.reassignAutoIDForStableIdempotency(it.generatedPK, channelNames); err != nil {
-						return err
-					}
-				}
-			} else {
-				rows.retry(refused)
-			}
+			rows.retry(refused)
 			continue
 		}
 		// Update result.Timestamp for session consistency.

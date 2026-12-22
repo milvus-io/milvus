@@ -167,7 +167,7 @@ func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.Ciphe
 	if ut.partialState == nil {
 		ut.splitRows = &splitWriteRows{}
 	}
-	var routeRetry splitRouteRetry
+	routeRetry := newSplitRouteRetry(ut.routeUpdateTS)
 	for {
 		messages, err := ut.packUpsertMessages(ctx, ez)
 		if err != nil {
@@ -371,6 +371,7 @@ func (ut *UpsertTask) useCollectionRoute(info *collectionInfo) {
 	ut.writeRoute = info.WriteRoute
 	ut.vChannels = info.VChannels
 	ut.readShardEpoch = info.ReadShardEpoch
+	ut.routeUpdateTS = info.UpdateTimestamp
 }
 
 // A Strong read can replan onto the published children after the write task
@@ -384,7 +385,7 @@ func (ut *UpsertTask) reconcilePartialReadTopology(ctx context.Context, readTs *
 		if readTs.Contain(channel) {
 			continue
 		}
-		fresh, err := refreshSplitRoute(ctx, ut.GetMetaCache(), ut.collectionID, 0)
+		fresh, err := refreshSplitRoute(ctx, ut.GetMetaCache(), ut.collectionID, 0, ut.routeUpdateTS)
 		if err != nil {
 			return err
 		}

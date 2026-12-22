@@ -418,6 +418,7 @@ func packDeleteMessages(
 		}
 		totalRows += len(groups[channel])
 	}
+	filter.resetMessages()
 	messages := make([]*msgstream.DeleteMsg, 0, len(vChannels))
 	maxDeleteSize := paramtable.Get().QuotaConfig.MaxDeleteSize.GetAsInt()
 	for channel, vchannel := range vChannels {
@@ -457,6 +458,7 @@ func packDeleteMessages(
 				msg.HashValues[row] = uint32(channel)
 			}
 			messages = append(messages, msg)
+			filter.recordMessage(selected[:rows])
 			selected = selected[rows:]
 		}
 	}

@@ -473,14 +473,14 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 		if err != nil {
 			return nil, err
 		}
-		published := image.GetPublishedShardTopology()
+		readVChannels := routing.PublishedReadVChannels(image.GetVirtualChannelNames(), image.GetShardInfos())
 		// Prepare preserves the initial published read generation (epoch zero).
-		if len(published.GetReadVchannels()) == 0 {
+		if len(readVChannels) == 0 {
 			return nil, merr.WrapErrDataIntegrityMsg("collection %d is missing its published shard topology", collection.GetCollectionID())
 		}
 		info.WriteRoute = routing.NewWriteRoute(route)
-		info.ReadShardEpoch = published.GetReadShardEpoch()
-		info.ReadVChannels = published.GetReadVchannels()
+		info.ReadShardEpoch = routing.PublishedReadShardEpoch(image.GetShardInfos())
+		info.ReadVChannels = readVChannels
 	}
 	bucketDB := collection.GetDbName()
 	if bucketDB == "" {

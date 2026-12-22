@@ -22,6 +22,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 )
 
@@ -32,7 +33,8 @@ func publicSplitPlacement(coll *model.Collection, resp *milvuspb.DescribeCollect
 	if coll.ShardModulus == 0 {
 		return
 	}
-	channels := coll.PublishedShardTopology.GetReadVchannels()
+	wire := model.MarshalCollectionModel(coll)
+	channels := routing.PublishedReadVChannels(wire.GetVirtualChannelNames(), wire.GetShardInfos())
 	resp.VirtualChannelNames = slices.Clone(channels)
 	resp.PhysicalChannelNames = make([]string, len(channels))
 	resp.ShardsNum = int32(len(channels))
@@ -43,14 +45,24 @@ func publicSplitPlacement(coll *model.Collection, resp *milvuspb.DescribeCollect
 			break
 		}
 	}
+	var preparingSource string
+	for _, name := range coll.VirtualChannelNames {
+		if info := coll.ShardInfos[name]; info != nil && info.State == etcdpb.ShardState_ShardSplitSourcePreparing {
+			preparingSource = name
+			break
+		}
+	}
 	byOwner := make(map[string][]uint64, len(channels))
 	physical := make(map[string]string, len(coll.VirtualChannelNames))
 	for i, name := range coll.VirtualChannelNames {
 		physical[name] = coll.PhysicalChannelNames[i]
 		info := coll.ShardInfos[name]
+		if info == nil {
+			continue
+		}
 		owner := name
-		if info.PhysicalWriteVChannel != "" {
-			owner = info.PhysicalWriteVChannel
+		if info.State == etcdpb.ShardState_ShardSplitTargetPreparing && preparingSource != "" {
+			owner = preparingSource
 		}
 		for _, r := range info.Residues {
 			byOwner[owner] = append(byOwner[owner], uint64(r))
@@ -60,7 +72,15 @@ func publicSplitPlacement(coll *model.Collection, resp *milvuspb.DescribeCollect
 		resp.PhysicalChannelNames[i] = physical[name]
 		buckets := byOwner[name]
 		slices.Sort(buckets)
-		resp.ShardInfos = append(resp.ShardInfos, &schemapb.CollectionShardInfo{VchannelName: name, LastTruncateTimeTick: coll.ShardInfos[name].LastTruncateTimeTick, Routing: &schemapb.CollectionShardInfo_HashRouting{HashRouting: &schemapb.HashRouting{Buckets: buckets}}})
+		var lastTruncate uint64
+		if info := coll.ShardInfos[name]; info != nil {
+			lastTruncate = info.LastTruncateTimeTick
+		}
+		resp.ShardInfos = append(resp.ShardInfos, &schemapb.CollectionShardInfo{
+			VchannelName:         name,
+			LastTruncateTimeTick: lastTruncate,
+			Routing:              &schemapb.CollectionShardInfo_HashRouting{HashRouting: &schemapb.HashRouting{Buckets: buckets}},
+		})
 	}
 }
 
@@ -69,5 +89,10 @@ func splitImage(coll *model.Collection) *etcdpb.ShardRoutingImage {
 		return nil
 	}
 	wire := model.MarshalCollectionModel(coll)
-	return &etcdpb.ShardRoutingImage{ShardModulus: wire.GetShardModulus(), NextVchannelIndex: wire.GetNextVchannelIndex(), VirtualChannelNames: wire.GetVirtualChannelNames(), PhysicalChannelNames: wire.GetPhysicalChannelNames(), ShardInfos: wire.GetShardInfos(), PublishedShardTopology: wire.GetPublishedShardTopology()}
+	return &etcdpb.ShardRoutingImage{
+		ShardModulus:         wire.GetShardModulus(),
+		VirtualChannelNames:  wire.GetVirtualChannelNames(),
+		PhysicalChannelNames: wire.GetPhysicalChannelNames(),
+		ShardInfos:           wire.GetShardInfos(),
+	}
 }
