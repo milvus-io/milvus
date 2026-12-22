@@ -106,7 +106,6 @@
 #include "milvus-storage/lob_column/lob_column_reader.h"
 #include "milvus-storage/lob_column/lob_reference.h"
 #include "segcore/TextColumnCache.h"
-#include "storage/StatusToErrorCode.h"
 
 namespace milvus::segcore {
 
@@ -2628,32 +2627,18 @@ SegmentGrowingImpl::load_column_group_data_internal(
             column_group_id.get(),
             num_rows);
 
-        // Get all row groups for each file
+        auto prepared_files = PrepareGrowingParquetFiles(insert_files,
+                                                         fs,
+                                                         infos.load_priority,
+                                                         op_ctx,
+                                                         id_,
+                                                         column_group_id.get());
         std::vector<std::vector<int64_t>> row_group_lists;
-        row_group_lists.reserve(insert_files.size());
-        PreparedParquetFiles prepared_files;
-        prepared_files.reserve(insert_files.size());
-        for (const auto& file : insert_files) {
-            CheckCancellation(
-                op_ctx,
-                id_,
-                column_group_id.get(),
-                "SegmentGrowingImpl::load_column_group_data_internal()");
-            auto result = milvus_storage::PreparedParquetFile::Open(
-                fs, file, storage::GetReaderProperties());
-            if (!result.ok()) {
-                ThrowInfo(
-                    milvus::storage::ArrowStatusToErrorCode(result.status()),
-                    "[StorageV2] Failed to prepare file {}: {}",
-                    file,
-                    result.status().ToString());
-            }
-            auto prepared = std::move(result).ValueOrDie();
-            auto row_group_num = prepared->row_group_metadata().size();
-            std::vector<int64_t> all_row_groups(row_group_num);
-            std::iota(all_row_groups.begin(), all_row_groups.end(), 0);
-            row_group_lists.push_back(all_row_groups);
-            prepared_files.push_back(std::move(prepared));
+        row_group_lists.reserve(prepared_files.size());
+        for (const auto& prepared : prepared_files) {
+            auto& groups = row_group_lists.emplace_back(
+                prepared->row_group_metadata().size());
+            std::iota(groups.begin(), groups.end(), 0);
         }
 
         // create parallel degree split strategy

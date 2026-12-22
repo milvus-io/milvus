@@ -63,6 +63,20 @@ PositiveBytes(int64_t bytes, int64_t fallback) {
     return bytes > 0 ? bytes : fallback;
 }
 
+std::shared_ptr<milvus_storage::PreparedParquetFile>
+OpenParquetFile(const milvus_storage::ArrowFileSystemPtr& fs,
+                const std::string& file) {
+    auto result = milvus_storage::PreparedParquetFile::Open(
+        fs, file, storage::GetReaderProperties());
+    if (!result.ok()) {
+        ThrowInfo(storage::ArrowStatusToErrorCode(result.status()),
+                  "[StorageV2] Failed to prepare file {}: {}",
+                  file,
+                  result.status().ToString());
+    }
+    return std::move(result).ValueOrDie();
+}
+
 }  // namespace
 
 int64_t
@@ -192,6 +206,26 @@ ParallelDegreeSplitStrategy::split(
     return create_continuous_blocks(avg_block_size);
 }
 
+PreparedParquetFiles
+PrepareGrowingParquetFiles(const std::vector<std::string>& files,
+                           const milvus_storage::ArrowFileSystemPtr& fs,
+                           proto::common::LoadPriority /*priority*/,
+                           OpContext* ctx,
+                           int64_t segment_id,
+                           int64_t column_group_id) {
+    PreparedParquetFiles prepared;
+    prepared.reserve(files.size());
+    for (const auto& file : files) {
+        CheckCancellation(
+            ctx,
+            segment_id,
+            column_group_id,
+            "SegmentGrowingImpl::load_column_group_data_internal()");
+        prepared.push_back(OpenParquetFile(fs, file));
+    }
+    return prepared;
+}
+
 void
 LoadWithStrategy(const std::vector<std::string>& remote_files,
                  std::shared_ptr<ArrowReaderChannel> channel,
@@ -224,21 +258,8 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
                 continue;
             }
 
-            std::shared_ptr<milvus_storage::PreparedParquetFile> prepared;
-            if (prepared_files.empty()) {
-                auto result = milvus_storage::PreparedParquetFile::Open(
-                    fs, file, milvus::storage::GetReaderProperties());
-                if (!result.ok()) {
-                    ThrowInfo(milvus::storage::ArrowStatusToErrorCode(
-                                  result.status()),
-                              "[StorageV2] Failed to prepare file {}: {}",
-                              file,
-                              result.status().ToString());
-                }
-                prepared = std::move(result).ValueOrDie();
-            } else {
-                prepared = prepared_files[file_idx];
-            }
+            auto prepared = prepared_files.empty() ? OpenParquetFile(fs, file)
+                                                   : prepared_files[file_idx];
             AssertInfo(prepared != nullptr,
                        "[StorageV2] Prepared file {} is null",
                        file);
