@@ -27,14 +27,18 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // broadcastAlterLoadConfigCollectionV2ForLoadCollection is called when the load collection request is received.
@@ -47,6 +51,12 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx conte
 
 	// double check if the collection is already dropped
 	coll, err := s.meta.GetCollectionInfo(req.GetCollectionID())
+	if err != nil {
+		return err
+	}
+
+	loadFields := loadmgr.PreloadFieldIDsForSchema(coll.Schema, req.GetLoadFields())
+	fieldIndexIDs, err := s.validateAndResolveLoadFieldIndexes(ctx, coll, loadFields, req.GetFieldIndexID())
 	if err != nil {
 		return err
 	}
@@ -115,8 +125,8 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx conte
 		Expected: job.ExpectedLoadConfig{
 			ExpectedPartitionIDs:             partitionIDs,
 			ExpectedReplicaNumber:            expectedReplicasNumber,
-			ExpectedFieldIndexID:             req.GetFieldIndexID(),
-			ExpectedLoadFields:               loadmgr.PreloadFieldIDsForSchema(coll.Schema, req.GetLoadFields()),
+			ExpectedFieldIndexID:             fieldIndexIDs,
+			ExpectedLoadFields:               loadFields,
 			ExpectedRequiredFields:           loadmgr.FieldsToMessage(loadmgr.RequiredFieldsForSchema(coll.Schema)),
 			ExpectedPriority:                 req.GetPriority(),
 			ExpectedUserSpecifiedReplicaMode: userSpecifiedReplicaMode,
@@ -128,7 +138,7 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx conte
 	msg, err := s.generateAlterLoadConfigMessageForLoadCollection(ctx, coll, currentLoadConfig, qviewsExpectedLoadConfig{
 		PartitionIDs:             partitionIDs,
 		ReplicaNumber:            expectedReplicasNumber,
-		FieldIndexID:             req.GetFieldIndexID(),
+		FieldIndexID:             fieldIndexIDs,
 		LoadFields:               req.GetLoadFields(),
 		Priority:                 req.GetPriority(),
 		UserSpecifiedReplicaMode: userSpecifiedReplicaMode,
@@ -153,6 +163,62 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx conte
 	}
 	recordLoadResourceDemand(metrics.LoadDemandSourceLoad, requiredByRG)
 	return nil
+}
+
+type collectionIndexInfoSource interface {
+	QueryViewCollectionIndexInfos(collectionID int64, indexIDs ...int64) []*indexpb.IndexInfo
+}
+
+// validateAndResolveLoadFieldIndexes re-reads live physical indexes under the
+// collection broadcast lock so a concurrent DropIndex cannot leave a loaded
+// collection missing a required vector index or carrying stale index IDs.
+func (s *Server) validateAndResolveLoadFieldIndexes(
+	ctx context.Context,
+	coll *metacache.CollectionInfo,
+	loadFields []int64,
+	fallback map[int64]int64,
+) (map[int64]int64, error) {
+	source, ok := s.mixCoord.(collectionIndexInfoSource)
+	if !ok {
+		return fallback, nil
+	}
+	fieldIndexIDs := visibleFieldIndexIDByField(source.QueryViewCollectionIndexInfos(coll.ID))
+	loadFieldsSet := typeutil.NewSet(loadFields...)
+	unindexedVecFields := make([]string, 0)
+	for _, field := range typeutil.GetAllFieldSchemas(coll.Schema) {
+		if typeutil.IsVectorType(field.GetDataType()) && loadFieldsSet.Contain(field.GetFieldID()) {
+			if _, exists := fieldIndexIDs[field.GetFieldID()]; !exists {
+				unindexedVecFields = append(unindexedVecFields, field.GetName())
+			}
+		}
+	}
+	if len(unindexedVecFields) != 0 {
+		mlog.Warn(ctx, "reject load because vector index is missing under collection lock",
+			mlog.Int64("collectionID", coll.ID),
+			mlog.Strings("unindexedVecFields", unindexedVecFields))
+		return nil, merr.WrapErrParameterInvalidMsg(
+			"there is no vector index on field: %v, please create index firstly",
+			unindexedVecFields,
+		)
+	}
+	return fieldIndexIDs, nil
+}
+
+func visibleFieldIndexIDByField(infos []*indexpb.IndexInfo) map[int64]int64 {
+	fieldIndexIDs := make(map[int64]int64)
+	for _, index := range infos {
+		if index == nil || index.GetIndexID() <= 0 {
+			continue
+		}
+		if visible, _ := common.IsIndexVisible(index.GetIndexParams()...); !visible {
+			continue
+		}
+		fid := index.GetFieldID()
+		if cur, ok := fieldIndexIDs[fid]; !ok || index.GetIndexID() < cur {
+			fieldIndexIDs[fid] = index.GetIndexID()
+		}
+	}
+	return fieldIndexIDs
 }
 
 // getLoadReplicaConfigForRequest resolves the replica configuration a load
