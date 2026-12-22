@@ -29,6 +29,7 @@ import (
 
 	"github.com/samber/lo"
 
+	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -120,7 +121,7 @@ func planImportV3(jc *importV3JobContext) error {
 	// For a row capped collection a segment plan is also closed on the rows of
 	// its fragments, which the reshard manifests record: no row size is
 	// estimated here.
-	maxRows := importSegmentMaxRows(job)
+	maxRows := policy.GetSegmentMaxRows()
 	// Empty input job (zero total rows): shortcut to Uncommitted/Completed
 	// exactly like the legacy import path does for empty preimports. The
 	// Reshard-stage latency was already recorded by the resharding handler; only

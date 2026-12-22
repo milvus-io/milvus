@@ -18,11 +18,11 @@ package bulkimport
 
 import (
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -47,52 +47,34 @@ func rowCapTestJob() *Job {
 }
 
 // A fragment is never split by segment planning, so under the row cap a
-// fragment is limited to half the cap in rows; the byte target is lowered as
-// well for a DataNode that cuts on bytes alone.
-func TestImportV3FragmentSizeRowCap(t *testing.T) {
-	const mib = int64(1024 * 1024)
+// fragment is limited to half the cap in rows. The byte target of a fragment
+// is the configured one with or without a cap.
+func TestImportV3FragmentMaxRows(t *testing.T) {
 	paramtable.Init()
 	job := rowCapTestJob()
 	cfg := getImportV3Config()
 	configured, err := importFragmentSizeBytes(cfg)
 	require.NoError(t, err)
+	task := &datapb.ReshardTask{JobId: 1, TaskId: 10, CollectionId: 2, FileIds: []int64{1}}
 
-	// 2.4 M rows of 36 decoded bytes.
-	const bytes, rows = int64(86_400_000), int64(2_400_000)
-
-	setSegmentMaxRows(t, "0")
-	got, err := importV3FragmentSize(job, cfg, bytes, rows)
-	require.NoError(t, err)
-	require.Equal(t, configured, got, "no cap: the configured fragment size")
-	require.Zero(t, importV3FragmentMaxRows(job), "no cap: no row limit")
-
-	setSegmentMaxRows(t, "400000")
-	got, err = importV3FragmentSize(job, cfg, bytes, rows)
-	require.NoError(t, err)
-	require.Equal(t, int64(400_000*36/2), got, "half the bytes of maxRows rows")
-
-	// Wide rows: maxRows rows take more than the configured fragment, which is kept.
-	got, err = importV3FragmentSize(job, cfg, 400_000*4096, 400_000)
-	require.NoError(t, err)
-	require.Equal(t, configured, got)
-
-	// No decoded size (a backup job): nothing to estimate from.
-	got, err = importV3FragmentSize(job, cfg, 0, 0)
-	require.NoError(t, err)
-	require.Equal(t, configured, got)
-
-	// A tiny cap still yields a positive target.
-	setSegmentMaxRows(t, "1")
-	got, err = importV3FragmentSize(job, cfg, 10, 100)
-	require.NoError(t, err)
-	require.Equal(t, int64(1), got)
-
-	setSegmentMaxRows(t, "400000")
-	plan, err := reshardPlan(job, &datapb.ReshardTask{JobId: 1, TaskId: 10, CollectionId: 2, FileIds: []int64{1}}, cfg, bytes, rows)
-	require.NoError(t, err)
-	require.Equal(t, int64(400_000*36/2), plan.GetFragmentSize())
-	require.Equal(t, int64(200_000), plan.GetFragmentMaxRows(), "half the row cap")
-	require.Less(t, plan.GetFragmentSize(), 128*mib)
+	for _, c := range []struct {
+		maxRows string
+		want    int64
+	}{
+		{"0", 0},
+		{"-1", 0},
+		{"1", 1},
+		{"3", 1},
+		{"400000", 200_000},
+		{"9223372036854775807", math.MaxInt64 / 2},
+	} {
+		setSegmentMaxRows(t, c.maxRows)
+		require.Equal(t, c.want, importV3FragmentMaxRows(), "maxRows=%s", c.maxRows)
+		plan, err := reshardPlan(job, task, cfg)
+		require.NoError(t, err)
+		require.Equal(t, c.want, plan.GetFragmentMaxRows(), "maxRows=%s", c.maxRows)
+		require.Equal(t, configured, plan.GetFragmentSize(), "maxRows=%s: the row cap does not change the byte target", c.maxRows)
+	}
 }
 
 // Segment planning closes a plan on the counted rows of its fragments, so a
@@ -153,42 +135,4 @@ func TestImportV3SegmentPlansPackByRows(t *testing.T) {
 	// Without a cap only the bytes close a plan.
 	plans = buildImportV3SegmentPlans(big, []string{"v0"}, segmentSize, 0)
 	require.Len(t, plans, 1)
-}
-
-func TestImportSegmentMaxRows(t *testing.T) {
-	job := rowCapTestJob()
-	setSegmentMaxRows(t, "0")
-	require.Zero(t, importSegmentMaxRows(job))
-	require.Zero(t, importV3FragmentMaxRows(job))
-	setSegmentMaxRows(t, "400000")
-	require.Equal(t, int64(400_000), importSegmentMaxRows(job))
-	require.Equal(t, int64(200_000), importV3FragmentMaxRows(job))
-	setSegmentMaxRows(t, "1")
-	require.Equal(t, int64(1), importV3FragmentMaxRows(job), "a tiny cap still yields a positive limit")
-
-	l0 := rowCapTestJob()
-	l0.Options = []*commonpb.KeyValuePair{{Key: "l0_import", Value: "true"}}
-	setSegmentMaxRows(t, "400000")
-	require.Zero(t, importSegmentMaxRows(l0), "an L0 import is not row capped")
-}
-
-func TestPreImportV3Totals(t *testing.T) {
-	tasks := []ImportTask{
-		newPreImportTaskV3(&datapb.PreImportTaskV3{FileStats: []*datapb.ImportV3FileStats{
-			{FileId: 1, TotalRows: 100, TotalMemorySize: 3600},
-			{FileId: 2, TotalRows: 50, TotalMemorySize: 1800},
-		}}, nil),
-		newPreImportTaskV3(&datapb.PreImportTaskV3{FileStats: []*datapb.ImportV3FileStats{
-			// Sized by physical bytes only (backup path): not counted.
-			{FileId: 3, TotalRows: 0, FileSize: 999},
-			{FileId: 4, TotalRows: 70, TotalMemorySize: 0, FileSize: 999},
-		}}, nil),
-	}
-	bytes, rows := preImportV3Totals(tasks)
-	require.Equal(t, int64(5400), bytes)
-	require.Equal(t, int64(150), rows)
-
-	bytes, rows = preImportV3Totals(nil)
-	require.Zero(t, bytes)
-	require.Zero(t, rows)
 }

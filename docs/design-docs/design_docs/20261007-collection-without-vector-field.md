@@ -620,19 +620,19 @@ rows in both:
   the fragment limit is half the cap.
 
 No row size is estimated in either step, so the bound holds when row sizes
-differ between partitions. Measured with `maxRows` 400 k and automatic
-compaction off (Section 6.3): 2.4 M rows of 12 B and of 28 B give segments of
-400 k rows, rows of 268 B give 378 k at most (the lowered byte target
-described below is reached first, at 76 k rows, and five such fragments fit
-under the cap), and a job whose two partitions hold rows of 20 B and of 416 B
-gives 396 k at most in both.
+differ between partitions, and the row cap does not change the byte target of
+a fragment. Measured with `maxRows` 400 k and automatic compaction off
+(Section 6.3): 2.4 M rows of 12 B, of 28 B and of 268 B give six segments of
+400 k rows each, and a job whose two partitions hold rows of 20 B and of
+416 B gives six segments of 400 k rows in both. A segment holds fewer rows
+than the cap where a bucket ends: the last fragment of a bucket in a reshard
+run is not full, and a job of several reshard runs has one such fragment per
+run and bucket.
 
-The reshard plan also lowers the byte target of a fragment to half of
-`maxRows ×` the pre-scan bytes per row. A DataNode of an earlier version does
-not read the row limit and cuts on bytes alone; during a rolling upgrade this
-byte target keeps its fragments near `maxRows / 2` rows as long as the rows
-of a bucket are not much narrower than the job average. A fragment such a
-node writes with more than `maxRows` rows becomes a segment of its own.
+The row limit is a field of the reshard plan that a DataNode of an earlier
+version does not read. During a rolling upgrade such a node cuts fragments on
+bytes alone, as it did before the upgrade, and a fragment it writes with more
+than `maxRows` rows becomes a segment of its own.
 
 A segment above `maxRows`, which the legacy path can produce, is full to the
 planners and stays as it is until a compaction rewrites it for another
@@ -877,18 +877,17 @@ standalone, 2026-11-12, each part on a new instance.
 | Import (legacy path) with automatic compaction off, default `maxRows` (4 M), rows of 12 B | 12 M rows: 4.20 M, 4.20 M, 3.61 M. 20 M rows: 4.20 M × 4, 3.21 M. The largest segment is 1.05 × `maxRows` |
 | The same, `maxRows` 400 k, rows of 12 B (one read batch is about 1.4 M rows) | 1.2 M rows: one segment of 1.2 M. 6 M rows: 1.40 M × 4, 0.40 M: one batch per segment, 3.5 × `maxRows` |
 | The same, `maxRows` 400 k, rows of 268 B (one read batch is 60 k rows) | 1.2 M rows: 420 k, 420 k, 360 k. 4 M rows: 420 k × 6, 400 k, 360 k × 3. The largest segment is 1.05 × `maxRows` |
-| Import V3 (`enableImportV3=true`), automatic compaction off, zilliz-dgx, 2026-12-09 (see the note below the table) | `maxRows` 400 k, 2.4 M rows: rows of 12 B, 400 k × 5, 399 k, 1 k; rows of 28 B, 400 k × 6; rows of 268 B, 378 k × 6, 132 k. 24 M rows of 12 B: 61 segments, 400 k at most. Two partitions with rows of 20 B and 416 B, 2.4 M rows each: 396 k × 6, 24 k in both. 2 shards, 4 partitions, three files, 6 M rows of 30–230 B: 385 k at most over 20 segments. `maxRows` 1,000, 50 k rows of 28 B: 50 segments of 1,000. Default `maxRows`, 12 M rows of 12 B: 3.61 M, 2.80 M × 3. In every run the row count, ten range counts and 150–400 sampled rows were read back correctly. With `maxRows` 0 the segment layout of three of these data sets is identical to that of a control build without the row limit |
+| Import V3 (`enableImportV3=true`), automatic compaction off, zilliz-dgx, 2026-12-22 (see the note below the table) | `maxRows` 400 k, 2.4 M rows: rows of 12 B, of 28 B and of 268 B, 400 k × 6 each. 24 M rows of 12 B: 400 k × 60. Two partitions with rows of 20 B and 416 B, 2.4 M rows each: 400 k × 6 in both. 2 shards, 4 partitions, three files, 6 M rows of 30–230 B: 20 segments, 400 k × 12 and one remainder of 68 k–304 k per shard of a partition. A `VARCHAR` primary key, 2.4 M rows: 400 k × 6. A BM25 function, 1 M rows: 400 k, 400 k, 200 k. A JSON source, 600 k rows: 400 k, 200 k. `maxRows` 1,000, 50 k rows of 28 B: 50 segments of 1,000. Default `maxRows`, 12 M rows of 12 B: 4 M × 3. In every run the row count, ten range counts and 150–400 sampled rows were read back correctly. With `maxRows` 0 the segment layout of two of these data sets is identical to that of a control build without the row limit |
 | StorageV3 instance, `maxRows` 400 k: BM25 backfill script (4 cases with controls) | pass |
 | Default configuration: `test_milvus_client_vector_field_conversion.py`, `test_milvus_client_collection_without_vector.py`, and the existing `test_milvus_client_alter.py` and `test_milvus_client_compact.py` | 69 passed, 7 skipped by their own marks |
 
-The Import V3 row was run on master `b2d36d2ea6` with the row limit, aarch64
+The Import V3 row was run on master `78500dd30f8` with the row limit, aarch64
 standalone, a new instance per configuration. Rows of 12 B are a collection
 without a vector field (`int64`, `int32`); rows of 28 B and 268 B add a float
-vector of dimension 4 and 64. Controls on the same master without the row
-limit of a fragment and with the byte conversion only, `maxRows` 400 k: rows
-of 12 B gave 1.40 M at most, rows of 28 B 600 k, and the narrow partition of
-the two-partition job 2.20 M. A 24 M-row import during which the instance
-was restarted completed with the same 61 segments.
+vector of dimension 4 and 64. Controls on master `b2d36d2ea6` (2026-12-09)
+without the row limit of a fragment and with the byte conversion only,
+`maxRows` 400 k: rows of 12 B gave 1.40 M at most, rows of 28 B 600 k, and
+the narrow partition of the two-partition job 2.20 M.
 
 **Function fields added to capped segments.** A collection without a vector
 field, 1.2 M rows of short text (11 B per row stored), `maxRows` 400 k,

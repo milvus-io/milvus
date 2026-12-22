@@ -26,6 +26,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -109,11 +110,7 @@ func writerSpec(segmentSchema *schemapb.CollectionSchema, cfg importV3Config) (*
 // reshardPlan re-derives the complete execution input of one ReshardTask at
 // dispatch time from the frozen job, the task's source ownership and the
 // configuration snapshot.
-//
-// totalBytes and totalRows are the decoded bytes and rows the job's preimport
-// measured (preImportV3Totals); they bound the fragment bytes of a row capped
-// collection for a DataNode that cuts on bytes alone, see importV3FragmentSize.
-func reshardPlan(job ImportJob, p *datapb.ReshardTask, cfg importV3Config, totalBytes, totalRows int64) (*importv3pb.ReshardTaskPlan, error) {
+func reshardPlan(job ImportJob, p *datapb.ReshardTask, cfg importV3Config) (*importv3pb.ReshardTaskPlan, error) {
 	jobFiles := lo.SliceToMap(job.GetFiles(), func(file *internalpb.ImportFile) (int64, *internalpb.ImportFile) {
 		return file.GetId(), file
 	})
@@ -135,7 +132,7 @@ func reshardPlan(job ImportJob, p *datapb.ReshardTask, cfg importV3Config, total
 			}
 		}
 	}
-	fragmentSize, err := importV3FragmentSize(job, cfg, totalBytes, totalRows)
+	fragmentSize, err := importFragmentSizeBytes(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +144,7 @@ func reshardPlan(job ImportJob, p *datapb.ReshardTask, cfg importV3Config, total
 		Files:            append([]*internalpb.ImportFile(nil), files...),
 		Options:          append([]*commonpb.KeyValuePair(nil), job.GetOptions()...),
 		FragmentSize:     fragmentSize,
-		FragmentMaxRows:  importV3FragmentMaxRows(job),
+		FragmentMaxRows:  importV3FragmentMaxRows(),
 	}, nil
 }
 
@@ -211,36 +208,15 @@ func importFragmentSizeBytes(cfg importV3Config) (int64, error) {
 //
 // Segment planning packs whole fragments and never splits one, so a fragment
 // has to hold fewer rows than a segment may. The DataNode counts the rows of a
-// bucket and cuts it before a chunk would take it past this limit; half the
-// cap lets planning pack two fragments into one segment.
-func importV3FragmentMaxRows(job ImportJob) int64 {
-	maxRows := importSegmentMaxRows(job)
+// bucket and starts a new fragment at this limit; half the cap lets planning
+// pack two fragments into one segment. The limit is independent of the byte
+// target (FragmentSize): a fragment is closed by whichever is reached first.
+func importV3FragmentMaxRows() int64 {
+	maxRows := policy.GetSegmentMaxRows()
 	if maxRows <= 0 {
 		return 0
 	}
 	return max(maxRows/2, 1)
-}
-
-// importV3FragmentSize is the byte target of one fragment of a reshard run:
-// the configured fragment size and, for a row capped collection, at most half
-// the bytes that maxRows rows of this job take.
-//
-// The row cap is enforced by importV3FragmentMaxRows, on counted rows. The
-// byte bound here covers a DataNode that does not know that field (a rolling
-// upgrade): it cuts on bytes alone, and with the default 128 MiB fragment
-// narrow rows would put millions of rows in one fragment. The row size is the
-// job's preimport estimate (decoded bytes / rows), so on such a node the bound
-// holds only while the rows of a bucket are at least half that size.
-func importV3FragmentSize(job ImportJob, cfg importV3Config, totalBytes, totalRows int64) (int64, error) {
-	fragmentSize, err := importFragmentSizeBytes(cfg)
-	if err != nil {
-		return 0, err
-	}
-	capped := CapSegmentMaxSizeByRows(job, math.MaxInt64, totalBytes, totalRows)
-	if capped == math.MaxInt64 {
-		return fragmentSize, nil
-	}
-	return max(min(fragmentSize, capped/2), 1), nil
 }
 
 // bm25OutputFieldCount returns the number of BM25 function output columns in

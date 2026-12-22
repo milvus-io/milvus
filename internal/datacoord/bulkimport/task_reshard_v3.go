@@ -199,17 +199,11 @@ func (t *reshardTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, 
 		return
 	}
 	cfg := getImportV3Config()
-	totalBytes, totalRows := preImportV3Totals(t.importMeta.GetTaskByJob(context.TODO(), p.GetJobId(), WithType(PreImportTaskV3Type)))
-	plan, err := reshardPlan(job, p, cfg, totalBytes, totalRows)
+	plan, err := reshardPlan(job, p, cfg)
 	if err != nil {
 		t.Fail(err.Error())
 		return
 	}
-	mlog.Info(context.TODO(), "reshard task fragment size",
-		WrapTaskLog(t, mlog.Int64("fragmentSize", plan.GetFragmentSize()),
-			mlog.Int64("fragmentMaxRows", plan.GetFragmentMaxRows()),
-			mlog.Int64("configuredFragmentSize", cfg.fragmentSizeInMB*1024*1024),
-			mlog.Int64("preimportBytes", totalBytes), mlog.Int64("preimportRows", totalRows))...)
 	req := &datapb.ReshardTaskRequest{
 		ReadBasisBytes: taskresource.BoundedSegmentBasis(p.GetDecodedBytes(), p.GetSegmentTargetBytes()),
 		JobId:          p.GetJobId(), TaskId: p.GetTaskId(), RunId: p.GetRunId(),

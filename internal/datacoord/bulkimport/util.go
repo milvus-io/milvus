@@ -231,18 +231,14 @@ func CapSegmentMaxSizeByRows(job ImportJob, segmentMaxSize int64, totalBytes int
 	if maxRows <= 0 || totalBytes <= 0 || totalRows <= 0 {
 		return segmentMaxSize
 	}
-	rowSize := float64(totalBytes) / float64(totalRows)
-	return max(min(segmentMaxSize, int64(float64(maxRows)*rowSize)), 1)
-}
-
-// importSegmentMaxRows is the row cap of a segment this import job writes
-// (see policy.GetSegmentMaxRows), 0 for none. An L0 import writes delete
-// records and is not capped.
-func importSegmentMaxRows(job ImportJob) int64 {
-	if importutilv2.IsL0Import(job.GetOptions()) {
-		return 0
+	// The product is compared as a float64 and converted only when it is below
+	// segmentMaxSize: a float64 outside the int64 range does not convert to a
+	// defined value, and a huge maxRows would otherwise turn the target into 1.
+	capped := float64(maxRows) * (float64(totalBytes) / float64(totalRows))
+	if capped >= float64(segmentMaxSize) {
+		return max(segmentMaxSize, 1)
 	}
-	return max(policy.GetSegmentMaxRows(), 0)
+	return max(int64(capped), 1)
 }
 
 func importStorageVersion(isL0Import bool) int64 {
