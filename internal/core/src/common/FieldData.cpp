@@ -84,7 +84,6 @@ FieldData<ArrayValue>::FillFieldData(
     }
 
     if (this->nullable_) {
-        this->null_count_ += array->null_count();
         return Base::FillFieldData(values.data(),
                                    array->null_bitmap_data(),
                                    element_count,
@@ -112,7 +111,6 @@ FieldData<ArrayValue>::FillFieldData(
     const auto null_value = ArrayValue::FromProto(null_row, array_type_);
     std::vector<ArrayValue> values(element_count, null_value);
     std::vector<uint8_t> valid_data((element_count + 7) / 8, 0);
-    this->null_count_ += element_count;
     Base::FillFieldData(values.data(), valid_data.data(), element_count, 0);
 }
 
@@ -189,12 +187,8 @@ FieldDataImpl<Type, is_type_entire_row>::FillFieldData(
         std::copy_n(source_data, count, target_data);
     }
 
-    // Note: if 'nullable == true` and valid_data is nullptr
-    // means null_count == 0, will fill it with 0xFF
-    if (valid_data != nullptr) {
-        bitset::detail::ElementWiseBitsetPolicy<uint8_t>::op_copy(
-            valid_data, offset, valid_data_.data(), length_, element_count);
-    }
+    // A null valid_data means every row is valid.
+    AppendValidity(valid_data, offset, element_count);
 
     length_ += element_count;
 }
@@ -231,13 +225,24 @@ void
 FieldDataImpl<Type, is_type_entire_row>::FillFieldData(
     const std::shared_ptr<arrow::Array> array) {
     AssertInfo(array != nullptr, "null arrow array");
-    auto element_count = array->length();
-    if (element_count == 0) {
+    if (array->length() == 0) {
         return;
     }
-    if (!(nullable_ && IsVectorDataType(data_type_))) {
+    AppendArrowValues(array);
+    // Nullable data counted its nulls from the validity it stored.
+    // Non-nullable data stores none, so count the nulls of its input once
+    // the rows are in.
+    if (!nullable_) {
+        std::lock_guard lck(tell_mutex_);
         null_count_ += array->null_count();
     }
+}
+
+template <typename Type, bool is_type_entire_row>
+void
+FieldDataImpl<Type, is_type_entire_row>::AppendArrowValues(
+    const std::shared_ptr<arrow::Array>& array) {
+    auto element_count = array->length();
     switch (data_type_) {
         case DataType::BOOL: {
             AssertInfo(array->type()->id() == arrow::Type::type::BOOL,

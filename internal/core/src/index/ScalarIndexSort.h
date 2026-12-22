@@ -255,6 +255,24 @@ class ScalarIndexSort : public ScalarIndex<T> {
                       size_t size,
                       milvus::proto::common::LoadPriority priority);
 
+    // Map mmap_meta_filepath_ read-only as the published row -> position map.
+    // Removes the file if it cannot be mapped.
+    void
+    MapOffsetsFile();
+
+    // Check a persisted row -> position map in one pass and rebuild it and
+    // valid_bitset_ from the entries if a valid row is misplaced.
+    void
+    RepairPersistedRowPositions();
+
+    // Rebuild the map in `offsets` and valid_bitset_ from the entries.
+    void
+    RebuildRowPositions(int32_t* offsets);
+
+    // Rebuild the mapped map in its local file and map it read-only again.
+    void
+    RebuildOffsetsFile();
+
     void
     setup_data_pointers() const {
         if (is_mmap_) {

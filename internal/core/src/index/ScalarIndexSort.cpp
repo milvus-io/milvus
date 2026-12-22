@@ -41,6 +41,7 @@
 #include "common/Tracer.h"
 #include "common/Types.h"
 #include "fmt/core.h"
+#include "folly/ScopeGuard.h"
 #include "glog/logging.h"
 #include "index/ArrayIndexElements.h"
 #include "index/ScalarIndex.h"
@@ -79,6 +80,62 @@ IsScalarArrayField(const storage::FileManagerContext& file_manager_context) {
     return file_manager_context.Valid() &&
            file_manager_context.fieldDataMeta.field_schema.data_type() ==
                proto::schema::DataType::Array;
+}
+
+// Sets offsets[row] to the sorted position of the entry for `row`, and -1 for
+// rows without an entry; marks rows with an entry in `validity` when given.
+// An entry for a row outside [0, rows) throws `error`: UnexpectedError when
+// the entries come from this process's build, DataFormatBroken when they come
+// from a persisted file.
+template <typename T>
+void
+FillRowPositions(const IndexStructure<T>* entries,
+                 size_t count,
+                 size_t rows,
+                 int32_t* offsets,
+                 TargetBitmap* validity,
+                 ErrorCode error) {
+    std::fill_n(offsets, rows, -1);
+    for (size_t i = 0; i < count; ++i) {
+        const auto row = entries[i].idx_;
+        if (row < 0 || static_cast<size_t>(row) >= rows) {
+            ThrowInfo(error,
+                      "sorted index entry {} holds row {}, outside {} rows",
+                      i,
+                      row,
+                      rows);
+        }
+        offsets[row] = static_cast<int32_t>(i);
+        if (validity != nullptr) {
+            validity->set(row);
+        }
+    }
+}
+
+// Valid rows whose position lies outside [0, index_length). One sequential
+// pass over the map and the validity words; writes nothing.
+size_t
+CountMisplacedValidRows(const int32_t* offsets,
+                        const TargetBitmap& validity,
+                        size_t index_length) {
+    using Word = TargetBitmap::data_type;
+    constexpr size_t kWordBits = sizeof(Word) * 8;
+    const auto rows = validity.size();
+    const auto* words = validity.data();
+    // A negative position converts to a value above any index_length.
+    const auto limit = static_cast<uint32_t>(index_length);
+    size_t misplaced = 0;
+    for (size_t begin = 0; begin < rows; begin += kWordBits) {
+        const auto word = words[begin / kWordBits];
+        const auto bits = std::min(kWordBits, rows - begin);
+        for (size_t bit = 0; bit < bits; ++bit) {
+            const size_t valid = (word >> bit) & 1;
+            const size_t outside =
+                static_cast<uint32_t>(offsets[begin + bit]) >= limit;
+            misplaced += valid & outside;
+        }
+    }
+    return misplaced;
 }
 
 }  // namespace
@@ -140,9 +197,12 @@ ScalarIndexSort<T>::Build(size_t n, const T* values, const bool* valid_data) {
     }
 
     std::sort(data_.begin(), data_.end());
-    for (size_t i = 0; i < data_.size(); ++i) {
-        idx_to_offsets_[data_[i].idx_] = i;
-    }
+    FillRowPositions(data_.data(),
+                     data_.size(),
+                     n,
+                     idx_to_offsets_.data(),
+                     nullptr,
+                     ErrorCode::UnexpectedError);
     idx_to_offsets_ptr_ = idx_to_offsets_.data();
     idx_to_offsets_size_ = idx_to_offsets_.size();
     validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
@@ -163,16 +223,18 @@ ScalarIndexSort<T>::BuildWithFieldData(
         return;
     }
 
-    int64_t length = 0;
+    // The valid row count only sizes the reservation; the map is filled from
+    // the entries collected below.
+    int64_t valid_rows = 0;
     for (const auto& data : field_datas) {
         total_num_rows_ += data->get_num_rows();
-        length += data->get_num_rows() - data->get_null_count();
+        valid_rows += data->get_valid_rows();
     }
     if (total_num_rows_ == 0) {
         ThrowInfo(DataIsEmpty, "ScalarIndexSort cannot build null values!");
     }
 
-    data_.reserve(length);
+    data_.reserve(std::max<int64_t>(valid_rows, 0));
     valid_bitset_ = std::make_shared<TargetBitmap>(total_num_rows_, false);
     int64_t offset = 0;
     for (const auto& data : field_datas) {
@@ -188,13 +250,12 @@ ScalarIndexSort<T>::BuildWithFieldData(
     }
     std::sort(data_.begin(), data_.end());
     idx_to_offsets_.resize(total_num_rows_);
-    for (size_t i = 0; i < length; ++i) {
-        // TODO: there is an existing bug here, data_[i].idx_ is out of range, should be fixed
-        if (data_[i].idx_ < 0 || data_[i].idx_ >= total_num_rows_) {
-            continue;
-        }
-        idx_to_offsets_[data_[i].idx_] = i;
-    }
+    FillRowPositions(data_.data(),
+                     data_.size(),
+                     total_num_rows_,
+                     idx_to_offsets_.data(),
+                     nullptr,
+                     ErrorCode::UnexpectedError);
     idx_to_offsets_ptr_ = idx_to_offsets_.data();
     idx_to_offsets_size_ = idx_to_offsets_.size();
     validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
@@ -222,10 +283,13 @@ ScalarIndexSort<T>::BuildWithArrayDataNested(
         return true;
     });
     std::sort(data_.begin(), data_.end());
-    idx_to_offsets_.assign(total_num_rows_, -1);
-    for (size_t i = 0; i < data_.size(); ++i) {
-        idx_to_offsets_[data_[i].idx_] = i;
-    }
+    idx_to_offsets_.resize(total_num_rows_);
+    FillRowPositions(data_.data(),
+                     data_.size(),
+                     total_num_rows_,
+                     idx_to_offsets_.data(),
+                     nullptr,
+                     ErrorCode::UnexpectedError);
     idx_to_offsets_ptr_ = idx_to_offsets_.data();
     idx_to_offsets_size_ = idx_to_offsets_.size();
     validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
@@ -401,12 +465,12 @@ ScalarIndexSort<T>::LoadWithoutAssemble(const BinarySet& index_binary,
 
     idx_to_offsets_.resize(total_num_rows_);
     valid_bitset_ = std::make_shared<TargetBitmap>(total_num_rows_, false);
-
-    for (size_t i = 0; i < Size(); ++i) {
-        const auto& item = operator[](i);
-        idx_to_offsets_[item.idx_] = i;
-        valid_bitset_->set(item.idx_);
-    }
+    FillRowPositions(begin(),
+                     size_,
+                     total_num_rows_,
+                     idx_to_offsets_.data(),
+                     valid_bitset_.get(),
+                     ErrorCode::DataFormatBroken);
     idx_to_offsets_ptr_ = idx_to_offsets_.data();
     idx_to_offsets_size_ = idx_to_offsets_.size();
 
@@ -858,8 +922,9 @@ ScalarIndexSort<T>::LoadEntries(storage::IndexEntryReader& reader,
 
     // Load persisted idx_to_offsets and valid_bitset if both are available,
     // otherwise recompute (backward compat with older V3 files).
-    if (reader.HasEntry("idx_to_offsets") && reader.HasEntry("valid_bitset") &&
-        is_mmap_) {
+    const bool persisted =
+        reader.HasEntry("idx_to_offsets") && reader.HasEntry("valid_bitset");
+    if (persisted && is_mmap_) {
         // mmap path: stream idx_to_offsets to disk, then mmap it. valid_bitset
         // stays heap-resident for query masking, matching StringIndexSort.
         mmap_meta_filepath_ =
@@ -878,28 +943,10 @@ ScalarIndexSort<T>::LoadEntries(storage::IndexEntryReader& reader,
             storage::io::GetPriorityFromLoadPriority(load_priority));
 
         mmap_meta_size_ = offsets_bytes;
-        auto meta_file = File::Open(mmap_meta_filepath_, O_RDONLY);
-        mmap_meta_data_ = static_cast<char*>(mmap(NULL,
-                                                  mmap_meta_size_,
-                                                  PROT_READ,
-                                                  MAP_PRIVATE,
-                                                  meta_file.Descriptor(),
-                                                  0));
-        if (mmap_meta_data_ == MAP_FAILED) {
-            meta_file.Close();
-            remove(mmap_meta_filepath_.c_str());
-            ThrowInfo(ErrorCode::UnexpectedError,
-                      "failed to mmap meta: {}",
-                      strerror(errno));
-        }
-        meta_file.Close();
-
-        idx_to_offsets_ptr_ = reinterpret_cast<const int32_t*>(mmap_meta_data_);
-        idx_to_offsets_size_ = offsets_bytes / sizeof(int32_t);
+        MapOffsetsFile();
 
         load_valid_bitset();
-    } else if (reader.HasEntry("idx_to_offsets") &&
-               reader.HasEntry("valid_bitset")) {
+    } else if (persisted) {
         // memory path: stream into vector
         auto offsets_bytes = get_idx_to_offsets_bytes();
         idx_to_offsets_.resize(total_num_rows_);
@@ -924,22 +971,141 @@ ScalarIndexSort<T>::LoadEntries(storage::IndexEntryReader& reader,
         // Backward compat: recompute from index_data
         idx_to_offsets_.resize(total_num_rows_);
         valid_bitset_ = std::make_shared<TargetBitmap>(total_num_rows_, false);
-        for (size_t i = 0; i < Size(); ++i) {
-            const auto& item = operator[](i);
-            idx_to_offsets_[item.idx_] = i;
-            valid_bitset_->set(item.idx_);
-        }
+        FillRowPositions(begin(),
+                         size_,
+                         total_num_rows_,
+                         idx_to_offsets_.data(),
+                         valid_bitset_.get(),
+                         ErrorCode::DataFormatBroken);
         idx_to_offsets_ptr_ = idx_to_offsets_.data();
         idx_to_offsets_size_ = idx_to_offsets_.size();
     }
 
     validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
+    if (persisted) {
+        RepairPersistedRowPositions();
+    }
     is_built_ = true;
     ComputeByteSize();
 
     LOG_DEBUG("LoadEntries ScalarIndexSort done, field_id: {}, is_mmap:{}",
               field_id_,
               is_mmap_);
+}
+
+template <typename T>
+void
+ScalarIndexSort<T>::MapOffsetsFile() {
+    auto remove_file =
+        folly::makeGuard([&] { ::unlink(mmap_meta_filepath_.c_str()); });
+    const auto fd = ::open(mmap_meta_filepath_.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        const auto saved_errno = errno;
+        ThrowInfo(ErrorCode::FileOpenFailed,
+                  "failed to open sorted index offsets {}: {}",
+                  mmap_meta_filepath_,
+                  strerror(saved_errno));
+    }
+    auto* mapped =
+        ::mmap(nullptr, mmap_meta_size_, PROT_READ, MAP_PRIVATE, fd, 0);
+    const auto saved_errno = errno;
+    ::close(fd);
+    if (mapped == MAP_FAILED) {
+        ThrowInfo(ErrorCode::MmapError,
+                  "failed to map sorted index offsets {}: {}",
+                  mmap_meta_filepath_,
+                  strerror(saved_errno));
+    }
+    remove_file.dismiss();
+    mmap_meta_data_ = static_cast<char*>(mapped);
+    idx_to_offsets_ptr_ = reinterpret_cast<const int32_t*>(mmap_meta_data_);
+    idx_to_offsets_size_ = mmap_meta_size_ / sizeof(int32_t);
+}
+
+// Builds before the fix for issue #57291 wrote maps that differ from the
+// current builder in two ways. They left null rows at position 0 instead of
+// -1, which readers tolerate because they mask null rows with validity. And
+// when FieldData under-reported its null count, their offset loop ran past
+// the sorted entries and overwrote rows with positions at or past the index
+// length; a valid row hit this way lost its position. Both need a null row,
+// so a map whose rows are all valid or all null is not read here.
+template <typename T>
+void
+ScalarIndexSort<T>::RepairPersistedRowPositions() {
+    if (validity_kind_ != ValidityKind::Mixed) {
+        return;
+    }
+    const auto misplaced =
+        CountMisplacedValidRows(idx_to_offsets_ptr_, *valid_bitset_, size_);
+    if (misplaced == 0) {
+        return;
+    }
+    LOG_WARN(
+        "sorted index of field {} places {} of {} rows outside its {} entries, "
+        "as written by an older build (issue #57291); rebuilding row positions "
+        "and validity from the entries",
+        field_id_,
+        misplaced,
+        total_num_rows_,
+        size_);
+    if (mmap_meta_data_ != nullptr) {
+        RebuildOffsetsFile();
+    } else {
+        RebuildRowPositions(idx_to_offsets_.data());
+    }
+    validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
+}
+
+template <typename T>
+void
+ScalarIndexSort<T>::RebuildRowPositions(int32_t* offsets) {
+    valid_bitset_->reset();
+    FillRowPositions(begin(),
+                     size_,
+                     total_num_rows_,
+                     offsets,
+                     valid_bitset_.get(),
+                     ErrorCode::DataFormatBroken);
+}
+
+// Whether a private mapping sees later writes to its file is unspecified, so
+// the checked mapping is removed before the rewrite and the published mapping
+// is created after it. The map stays file-backed.
+template <typename T>
+void
+ScalarIndexSort<T>::RebuildOffsetsFile() {
+    ::munmap(mmap_meta_data_, mmap_meta_size_);
+    mmap_meta_data_ = nullptr;
+    idx_to_offsets_ptr_ = nullptr;
+    idx_to_offsets_size_ = 0;
+
+    auto remove_file =
+        folly::makeGuard([&] { ::unlink(mmap_meta_filepath_.c_str()); });
+    const auto fd = ::open(mmap_meta_filepath_.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        const auto saved_errno = errno;
+        ThrowInfo(ErrorCode::FileOpenFailed,
+                  "failed to open sorted index offsets {} for rebuild: {}",
+                  mmap_meta_filepath_,
+                  strerror(saved_errno));
+    }
+    auto* mapped = ::mmap(
+        nullptr, mmap_meta_size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    const auto saved_errno = errno;
+    ::close(fd);
+    if (mapped == MAP_FAILED) {
+        ThrowInfo(ErrorCode::MmapError,
+                  "failed to map sorted index offsets {} for rebuild: {}",
+                  mmap_meta_filepath_,
+                  strerror(saved_errno));
+    }
+    {
+        auto unmap =
+            folly::makeGuard([&] { ::munmap(mapped, mmap_meta_size_); });
+        RebuildRowPositions(static_cast<int32_t*>(mapped));
+    }
+    remove_file.dismiss();
+    MapOffsetsFile();
 }
 
 template class ScalarIndexSort<bool>;

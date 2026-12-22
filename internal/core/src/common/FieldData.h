@@ -368,10 +368,11 @@ class FieldDataVectorImpl : public FieldDataImpl<Type, is_type_entire_row> {
 
     int64_t
     get_valid_rows() const override {
+        std::shared_lock lck(this->tell_mutex_);
         if (this->nullable_) {
             return this->valid_count_;
         }
-        return this->get_num_rows();
+        return this->length_;
     }
 };
 

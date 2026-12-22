@@ -16,6 +16,7 @@
 
 #include <arrow/api.h>
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -381,6 +382,390 @@ TEST(FieldDataOwnershipTest, VectorArraysKeepCompactedNullableLayout) {
                 }
             }
         }
+    }
+}
+
+// The null count of nullable data must equal the unset validity bits over the
+// filled rows, and the valid-row count the rest, whichever producer filled the
+// rows. Non-nullable data filled from input without nulls passes too; with
+// nulls in its Arrow input it is checked by ExpectArrowNullsCounted.
+void
+ExpectNullCount(const FieldDataBase& field, int64_t nulls) {
+    int64_t unset = 0;
+    for (size_t row = 0; row < field.Length(); ++row) {
+        unset += field.is_valid(row) ? 0 : 1;
+    }
+    EXPECT_EQ(unset, nulls);
+    EXPECT_EQ(field.get_null_count(), nulls);
+    EXPECT_EQ(field.get_valid_rows(),
+              static_cast<int64_t>(field.Length()) - nulls);
+}
+
+// Non-nullable data keeps no validity, so every row reads as valid, while the
+// null count is the total of the nulls its Arrow input carried.
+void
+ExpectArrowNullsCounted(const FieldDataBase& field, int64_t nulls) {
+    ASSERT_FALSE(field.IsNullable());
+    for (size_t row = 0; row < field.Length(); ++row) {
+        EXPECT_TRUE(field.is_valid(row));
+    }
+    EXPECT_EQ(field.get_null_count(), nulls);
+    EXPECT_EQ(field.get_valid_rows(),
+              static_cast<int64_t>(field.Length()) - nulls);
+}
+
+// Pack `valid` LSB first, starting at bit `offset`. The bits before `offset`
+// are unset, so a reader that ignores the offset sees extra nulls.
+std::vector<uint8_t>
+PackValidity(const std::vector<bool>& valid, size_t offset) {
+    std::vector<uint8_t> bits((offset + valid.size() + 7) / 8, 0);
+    for (size_t i = 0; i < valid.size(); ++i) {
+        if (valid[i]) {
+            const auto bit = offset + i;
+            bits[bit / 8] |= static_cast<uint8_t>(1u << (bit % 8));
+        }
+    }
+    return bits;
+}
+
+int64_t
+CountNulls(const std::vector<bool>& valid) {
+    return std::count(valid.begin(), valid.end(), false);
+}
+
+// Fill batches through the four-argument overload: bitmaps that start at bit
+// offsets 0, 3 and 13, rows that start at unaligned field positions, and a
+// batch without a bitmap.
+template <typename T>
+void
+ExpectFourArgumentFillsCountNulls(DataType type, const T& value) {
+    for (int capacity : {0, 64}) {
+        SCOPED_TRACE(::testing::Message() << "type=" << static_cast<int>(type)
+                                          << " capacity=" << capacity);
+        FieldData<T> data(type, true, capacity);
+        // Subclasses hide the inherited overload; production calls it
+        // through the base class too.
+        FieldDataBase& field = data;
+        int64_t nulls = 0;
+        for (size_t offset : {0, 3, 13}) {
+            std::vector<bool> valid(11);
+            for (size_t i = 0; i < valid.size(); ++i) {
+                valid[i] = (i + offset) % 3 != 0;
+            }
+            const auto bits = PackValidity(valid, offset);
+            std::vector<T> values(valid.size(), value);
+            field.FillFieldData(
+                values.data(), bits.data(), valid.size(), offset);
+            nulls += CountNulls(valid);
+        }
+        std::vector<T> values(5, value);
+        field.FillFieldData(values.data(), nullptr, values.size(), 0);
+        ASSERT_EQ(field.Length(), 38);
+        ExpectNullCount(field, nulls);
+    }
+}
+
+TEST(FieldDataNullCountTest, FourArgumentFillCountsNullsAtAnyBitOffset) {
+    ExpectFourArgumentFillsCountNulls<int32_t>(DataType::INT32, 7);
+    ExpectFourArgumentFillsCountNulls<double>(DataType::DOUBLE, 1.5);
+    ExpectFourArgumentFillsCountNulls<std::string>(DataType::VARCHAR, "text");
+    ExpectFourArgumentFillsCountNulls<Array>(DataType::ARRAY, Array());
+}
+
+TEST(FieldDataNullCountTest, NumericArrowBatchesCountEachNullOnce) {
+    for (bool nullable : {false, true}) {
+        for (int capacity : {0, 64}) {
+            SCOPED_TRACE(::testing::Message() << "nullable=" << nullable
+                                              << " capacity=" << capacity);
+            FieldData<int64_t> numbers(DataType::INT64, nullable, capacity);
+            FieldData<bool> flags(DataType::BOOL, nullable, capacity);
+            int64_t nulls = 0;
+            for (int batch = 0; batch < 3; ++batch) {
+                arrow::Int64Builder number_builder;
+                arrow::BooleanBuilder flag_builder;
+                // A leading null that the slice drops.
+                ASSERT_TRUE(number_builder.AppendNull().ok());
+                ASSERT_TRUE(flag_builder.AppendNull().ok());
+                for (int row = 0; row < 9; ++row) {
+                    if (nullable && batch != 1 && row % 4 == batch) {
+                        ASSERT_TRUE(number_builder.AppendNull().ok());
+                        ASSERT_TRUE(flag_builder.AppendNull().ok());
+                        ++nulls;
+                    } else {
+                        ASSERT_TRUE(number_builder.Append(row).ok());
+                        ASSERT_TRUE(flag_builder.Append(row % 2 == 0).ok());
+                    }
+                }
+                std::shared_ptr<arrow::Array> number_array;
+                std::shared_ptr<arrow::Array> flag_array;
+                ASSERT_TRUE(number_builder.Finish(&number_array).ok());
+                ASSERT_TRUE(flag_builder.Finish(&flag_array).ok());
+                numbers.FillFieldData(number_array->Slice(1, 9));
+                flags.FillFieldData(flag_array->Slice(1, 9));
+            }
+            ASSERT_EQ(numbers.Length(), 27);
+            ASSERT_EQ(flags.Length(), 27);
+            ExpectNullCount(numbers, nulls);
+            ExpectNullCount(flags, nulls);
+        }
+    }
+}
+
+TEST(FieldDataNullCountTest, StringAndBinaryArrowBatchesCountEachNullOnce) {
+    for (bool nullable : {false, true}) {
+        SCOPED_TRACE(nullable);
+        FieldData<std::string> field(DataType::VARCHAR, nullable);
+        int64_t nulls = 0;
+        const auto fill = [&](auto& builder, int batch) {
+            ASSERT_TRUE(builder.AppendNull().ok());
+            for (int row = 0; row < 7; ++row) {
+                if (nullable && row % 3 == batch % 3) {
+                    ASSERT_TRUE(builder.AppendNull().ok());
+                    ++nulls;
+                } else {
+                    ASSERT_TRUE(builder.Append(std::to_string(row)).ok());
+                }
+            }
+            std::shared_ptr<arrow::Array> array;
+            ASSERT_TRUE(builder.Finish(&array).ok());
+            field.FillFieldData(array->Slice(1, 7));
+        };
+        for (int batch = 0; batch < 4; ++batch) {
+            if (batch % 2 == 0) {
+                arrow::StringBuilder builder;
+                fill(builder, batch);
+            } else {
+                arrow::BinaryBuilder builder;
+                fill(builder, batch);
+            }
+        }
+        ASSERT_EQ(field.Length(), 28);
+        ExpectNullCount(field, nulls);
+    }
+}
+
+// JSON and GEOMETRY batches used to overwrite the count with the last batch's
+// nulls.
+TEST(FieldDataNullCountTest, JsonAndGeometryArrowBatchesAccumulateNulls) {
+    for (bool nullable : {false, true}) {
+        SCOPED_TRACE(nullable);
+        FieldData<Json> json(DataType::JSON, nullable);
+        FieldData<Geometry> geometry(DataType::GEOMETRY, nullable);
+        int64_t nulls = 0;
+        for (int batch = 0; batch < 3; ++batch) {
+            arrow::BinaryBuilder builder;
+            ASSERT_TRUE(builder.Append("{}").ok());
+            for (int row = 0; row < 7; ++row) {
+                if (nullable && row % 3 == batch) {
+                    ASSERT_TRUE(builder.AppendNull().ok());
+                    ++nulls;
+                } else {
+                    ASSERT_TRUE(
+                        builder.Append("{\"a\":" + std::to_string(row) + "}")
+                            .ok());
+                }
+            }
+            std::shared_ptr<arrow::Array> array;
+            ASSERT_TRUE(builder.Finish(&array).ok());
+            json.FillFieldData(array->Slice(1, 7));
+            geometry.FillFieldData(array->Slice(1, 7));
+        }
+        ASSERT_EQ(json.Length(), 21);
+        ASSERT_EQ(geometry.Length(), 21);
+        ExpectNullCount(json, nulls);
+        ExpectNullCount(geometry, nulls);
+    }
+}
+
+// Non-nullable field data counts the nulls of every Arrow batch it is filled
+// from: INT64 through the generic fill, VARCHAR through the StringArray and
+// BinaryArray fills, JSON and GEOMETRY through their BinaryArray fills. Fills
+// from raw pointers carry no validity and add no nulls.
+TEST(FieldDataNullCountTest, NonNullableArrowBatchesAccumulateArrowNulls) {
+    FieldData<int64_t> numbers(DataType::INT64, false);
+    FieldData<std::string> strings(DataType::VARCHAR, false);
+    FieldData<std::string> binaries(DataType::VARCHAR, false);
+    FieldData<Json> json(DataType::JSON, false);
+    FieldData<Geometry> geometry(DataType::GEOMETRY, false);
+    int64_t nulls = 0;
+    for (int batch = 0; batch < 3; ++batch) {
+        arrow::Int64Builder number_builder;
+        arrow::StringBuilder string_builder;
+        arrow::BinaryBuilder binary_builder;
+        // A leading null that the slice drops.
+        ASSERT_TRUE(number_builder.AppendNull().ok());
+        ASSERT_TRUE(string_builder.AppendNull().ok());
+        ASSERT_TRUE(binary_builder.AppendNull().ok());
+        for (int row = 0; row < 7; ++row) {
+            if (row % 3 == batch) {
+                ASSERT_TRUE(number_builder.AppendNull().ok());
+                ASSERT_TRUE(string_builder.AppendNull().ok());
+                ASSERT_TRUE(binary_builder.AppendNull().ok());
+                ++nulls;
+            } else {
+                const auto text = "{\"a\":" + std::to_string(row) + "}";
+                ASSERT_TRUE(number_builder.Append(row).ok());
+                ASSERT_TRUE(string_builder.Append(text).ok());
+                ASSERT_TRUE(binary_builder.Append(text).ok());
+            }
+        }
+        std::shared_ptr<arrow::Array> number_array;
+        std::shared_ptr<arrow::Array> string_array;
+        std::shared_ptr<arrow::Array> binary_array;
+        ASSERT_TRUE(number_builder.Finish(&number_array).ok());
+        ASSERT_TRUE(string_builder.Finish(&string_array).ok());
+        ASSERT_TRUE(binary_builder.Finish(&binary_array).ok());
+        numbers.FillFieldData(number_array->Slice(1, 7));
+        strings.FillFieldData(string_array->Slice(1, 7));
+        binaries.FillFieldData(binary_array->Slice(1, 7));
+        json.FillFieldData(binary_array->Slice(1, 7));
+        geometry.FillFieldData(binary_array->Slice(1, 7));
+    }
+    ASSERT_EQ(nulls, 7);
+
+    FieldDataBase& number_base = numbers;
+    std::vector<int64_t> more_numbers(4, 9);
+    number_base.FillFieldData(more_numbers.data(), more_numbers.size());
+    FieldDataBase& string_base = strings;
+    std::vector<std::string> more_strings(4, "x");
+    string_base.FillFieldData(more_strings.data(), more_strings.size());
+
+    ASSERT_EQ(numbers.Length(), 25);
+    ASSERT_EQ(strings.Length(), 25);
+    ASSERT_EQ(binaries.Length(), 21);
+    ASSERT_EQ(json.Length(), 21);
+    ASSERT_EQ(geometry.Length(), 21);
+    ExpectArrowNullsCounted(numbers, nulls);
+    ExpectArrowNullsCounted(strings, nulls);
+    ExpectArrowNullsCounted(binaries, nulls);
+    ExpectArrowNullsCounted(json, nulls);
+    ExpectArrowNullsCounted(geometry, nulls);
+}
+
+TEST(FieldDataNullCountTest, ArrayValueListBatchesCountEachNullOnce) {
+    proto::schema::TypeSchema type;
+    type.set_nullable(true);
+    type.mutable_array_element()->set_leaf_type(proto::schema::Int64);
+    FieldData<ArrayValue> field(type, true);
+    int64_t nulls = 0;
+    for (int batch = 0; batch < 3; ++batch) {
+        arrow::ListBuilder builder(arrow::default_memory_pool(),
+                                   std::make_shared<arrow::Int64Builder>());
+        auto* values =
+            static_cast<arrow::Int64Builder*>(builder.value_builder());
+        ASSERT_TRUE(builder.AppendNull().ok());
+        for (int row = 0; row < 6; ++row) {
+            if (row % 3 == batch) {
+                ASSERT_TRUE(builder.AppendNull().ok());
+                ++nulls;
+            } else {
+                ASSERT_TRUE(builder.Append().ok());
+                ASSERT_TRUE(values->Append(row).ok());
+            }
+        }
+        std::shared_ptr<arrow::Array> array;
+        ASSERT_TRUE(builder.Finish(&array).ok());
+        field.FillFieldData(array->Slice(1, 6));
+    }
+    ASSERT_EQ(field.Length(), 18);
+    ExpectNullCount(field, nulls);
+}
+
+TEST(FieldDataNullCountTest, ConstructorsAndNullFillsCountNullsOnce) {
+    FieldData<int64_t> numbers(DataType::INT64, true, 10, std::nullopt);
+    ExpectNullCount(numbers, 10);
+    // Later rows share the last validity byte with the null rows.
+    std::vector<int64_t> more(5, 3);
+    numbers.FillFieldData(more.data(), nullptr, more.size(), 0);
+    ExpectNullCount(numbers, 10);
+
+    FieldData<int64_t> defaulted(
+        DataType::INT64, true, 10, std::optional<int64_t>(4));
+    ExpectNullCount(defaulted, 0);
+
+    FieldData<std::string> strings(DataType::VARCHAR, true, 6, std::nullopt);
+    ExpectNullCount(strings, 6);
+
+    FieldData<Json> json(DataType::JSON, true, 3, std::nullopt);
+    ExpectNullCount(json, 3);
+    json.add_json_data({Json(simdjson::padded_string(std::string("{}"))),
+                        Json(simdjson::padded_string(std::string("[1]")))});
+    ExpectNullCount(json, 3);
+
+    // An added ARRAY field is filled with null rows.
+    proto::schema::TypeSchema type;
+    type.set_nullable(true);
+    type.mutable_array_element()->set_leaf_type(proto::schema::Int64);
+    FieldData<ArrayValue> arrays(type, true);
+    arrays.FillFieldData(std::optional<DefaultValueType>(), 4);
+    ExpectNullCount(arrays, 4);
+
+    // Rows 1, 3, 6 and 8 are null.
+    using Owned = FieldDataImpl<int64_t, true>;
+    Owned owned(1,
+                DataType::INT64,
+                true,
+                FixedVector<int64_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10},
+                FixedVector<uint8_t>{0b10110101, 0b00000010});
+    ExpectNullCount(owned, 4);
+    EXPECT_ANY_THROW(Owned(1,
+                           DataType::INT64,
+                           true,
+                           FixedVector<int64_t>(size_t{9}, int64_t{1}),
+                           FixedVector<uint8_t>(size_t{1}, uint8_t{0xFF})));
+}
+
+// get_valid_rows() of vector field data counts filled rows, not the buffered
+// capacity, and nullable vectors count each null once.
+TEST(FieldDataNullCountTest, VectorValidRowsCountFilledRows) {
+    using SparseRow = knowhere::sparse::SparseRow<SparseValueType>;
+    constexpr int64_t dim = 4;
+    for (int capacity : {0, 32}) {
+        SCOPED_TRACE(capacity);
+        FieldData<FloatVector> dense_data(
+            dim, DataType::VECTOR_FLOAT, false, capacity);
+        FieldDataBase& dense = dense_data;
+        std::vector<float> vectors(3 * dim, 1.0f);
+        dense.FillFieldData(vectors.data(), 3);
+        ExpectNullCount(dense, 0);
+
+        FieldData<SparseFloatVector> sparse_data(
+            DataType::VECTOR_SPARSE_U32_F32, false, capacity);
+        FieldDataBase& sparse = sparse_data;
+        std::vector<SparseRow> rows(3);
+        sparse.FillFieldData(rows.data(), rows.size());
+        ExpectNullCount(sparse, 0);
+
+        FieldData<FloatVector> nullable_dense_data(
+            dim, DataType::VECTOR_FLOAT, true, capacity);
+        FieldData<SparseFloatVector> nullable_sparse_data(
+            DataType::VECTOR_SPARSE_U32_F32, true, capacity);
+        FieldDataBase& nullable_dense = nullable_dense_data;
+        FieldDataBase& nullable_sparse = nullable_sparse_data;
+        int64_t nulls = 0;
+        for (size_t offset : {0, 5}) {
+            std::vector<bool> valid(9);
+            for (size_t i = 0; i < valid.size(); ++i) {
+                valid[i] = (i + offset) % 2 == 0;
+            }
+            const auto bits = PackValidity(valid, offset);
+            const auto valid_rows =
+                valid.size() - static_cast<size_t>(CountNulls(valid));
+            std::vector<float> compact(valid_rows * dim, 2.0f);
+            nullable_dense.FillFieldData(
+                compact.data(), bits.data(), valid.size(), offset);
+            std::vector<SparseRow> sparse_rows(valid_rows);
+            nullable_sparse.FillFieldData(
+                sparse_rows.data(), bits.data(), valid.size(), offset);
+            nulls += CountNulls(valid);
+        }
+        std::vector<float> compact(2 * dim, 3.0f);
+        nullable_dense.FillFieldData(compact.data(), nullptr, 2, 0);
+        std::vector<SparseRow> sparse_rows(2);
+        nullable_sparse.FillFieldData(sparse_rows.data(), nullptr, 2, 0);
+        ASSERT_EQ(nullable_dense.Length(), 20);
+        ExpectNullCount(nullable_dense, nulls);
+        ExpectNullCount(nullable_sparse, nulls);
     }
 }
 
