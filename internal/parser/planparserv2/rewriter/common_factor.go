@@ -87,7 +87,7 @@ func (v *visitor) factorCommonOrPredicates(parts []*planpb.Expr) *planpb.Expr {
 		}
 	}
 
-	factors, residuals, absorbed := v.splitCommonFactors(branches, keys, common, last, planpb.BinaryExpr_LogicalOr)
+	factors, residuals, residualPos, absorbed := v.splitCommonFactors(branches, keys, common, last, planpb.BinaryExpr_LogicalOr)
 	if absorbed >= 0 {
 		// The branch is exactly F, so F absorbs the OR: F OR (F AND R) = F.
 		return v.mergeAndParts(factors)
@@ -95,7 +95,7 @@ func (v *visitor) factorCommonOrPredicates(parts []*planpb.Expr) *planpb.Expr {
 	// The residual OR and the new AND are normalized with the same rules a
 	// second rewrite would apply, which keeps the rewrite idempotent.
 	residual := v.mergeOrParts(residuals)
-	return v.mergeAndParts(appendFlattened(factors, residual, planpb.BinaryExpr_LogicalAnd))
+	return v.mergeAndParts(insertFlattened(factors, residualPos, residual, planpb.BinaryExpr_LogicalAnd))
 }
 
 // factorCommonAndPredicates is the dual of factorCommonOrPredicates. It
@@ -223,13 +223,13 @@ func (v *visitor) groupCommonClauses(parts []*planpb.Expr, clauses [][]*planpb.E
 	for g, i := range group {
 		groupClauses[g], groupKeys[g] = clauses[i], keys[i]
 	}
-	factors, residuals, absorbed := v.splitCommonFactors(groupClauses, groupKeys, common, last, planpb.BinaryExpr_LogicalAnd)
+	factors, residuals, residualPos, absorbed := v.splitCommonFactors(groupClauses, groupKeys, common, last, planpb.BinaryExpr_LogicalAnd)
 	if absorbed >= 0 {
 		// The clause is exactly F, already in merged form.
 		return parts[group[absorbed]]
 	}
 	residual := v.mergeAndParts(residuals)
-	return v.mergeOrParts(appendFlattened(factors, residual, planpb.BinaryExpr_LogicalOr))
+	return v.mergeOrParts(insertFlattened(factors, residualPos, residual, planpb.BinaryExpr_LogicalOr))
 }
 
 // splitCommonFactors is the factor and residual pass shared by both
@@ -242,16 +242,26 @@ func (v *visitor) groupCommonClauses(parts []*planpb.Expr, clauses [][]*planpb.E
 // repeated inside an operand is emitted once (emitted keys are marked with
 // last+1, so common is modified). residuals are the operands with the factors
 // removed, each merged again with the inner op and spliced into a flat op
-// chain. When an operand is exactly the shared set, absorbed is its index and
-// residuals is nil; otherwise absorbed is -1.
+// chain. residualPos is the number of factors that precede the first
+// non-factor operand of operands[0]: the residual takes that position among
+// the factors, so the rewrite keeps the written order of operands[0]. When an
+// operand is exactly the shared set, absorbed is its index and residuals is
+// nil; otherwise absorbed is -1.
 func (v *visitor) splitCommonFactors(operands [][]*planpb.Expr, keys [][]string, common map[string]int, last int,
 	op planpb.BinaryExpr_BinaryOp,
-) (factors, residuals []*planpb.Expr, absorbed int) {
+) (factors, residuals []*planpb.Expr, residualPos, absorbed int) {
 	factors = make([]*planpb.Expr, 0, len(operands[0]))
+	residualPos = -1
 	for j, e := range operands[0] {
-		if k := keys[0][j]; k != "" && common[k] == last {
+		k := keys[0][j]
+		switch {
+		case k != "" && common[k] == last:
 			factors = append(factors, e)
 			common[k] = last + 1
+		case k != "" && common[k] == last+1:
+			// A repeated factor; it was emitted at its first occurrence.
+		case residualPos < 0:
+			residualPos = len(factors)
 		}
 	}
 
@@ -264,7 +274,7 @@ func (v *visitor) splitCommonFactors(operands [][]*planpb.Expr, keys [][]string,
 			}
 		}
 		if len(rest) == 0 {
-			return factors, nil, i
+			return factors, nil, residualPos, i
 		}
 		// A single remaining operand is already normalized. A longer
 		// remainder is merged again: removing a factor can change a
@@ -280,7 +290,7 @@ func (v *visitor) splitCommonFactors(operands [][]*planpb.Expr, keys [][]string,
 		}
 		residuals = appendFlattened(residuals, residual, op)
 	}
-	return factors, residuals, -1
+	return factors, residuals, residualPos, -1
 }
 
 // flattenLogical splits e into the operands of its op chain (AND conjuncts or
@@ -314,6 +324,19 @@ func appendFlattened(parts []*planpb.Expr, e *planpb.Expr, op planpb.BinaryExpr_
 		return append(parts, flattenLogicalExpr(be)...)
 	}
 	return append(parts, e)
+}
+
+// insertFlattened returns factors with e inserted at position pos (pos < 0
+// appends it), splicing in the operands of a same-op chain like
+// appendFlattened.
+func insertFlattened(factors []*planpb.Expr, pos int, e *planpb.Expr, op planpb.BinaryExpr_BinaryOp) []*planpb.Expr {
+	if pos < 0 || pos > len(factors) {
+		pos = len(factors)
+	}
+	out := make([]*planpb.Expr, 0, len(factors)+2)
+	out = append(out, factors[:pos]...)
+	out = appendFlattened(out, e, op)
+	return append(out, factors[pos:]...)
 }
 
 // spliceLogicalParts flattens operands that became same-op chains after being

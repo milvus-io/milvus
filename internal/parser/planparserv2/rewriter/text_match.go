@@ -12,22 +12,17 @@ func (v *visitor) combineOrTextMatchToMerged(parts []*planpb.Expr) []*planpb.Exp
 		origIndices []int
 		literals    []string
 	}
-	others := make([]*planpb.Expr, 0, len(parts))
 	groups := make(map[string]*group)
-	indexToExpr := parts
 	for idx, e := range parts {
 		u := e.GetUnaryRangeExpr()
 		if u == nil || u.GetOp() != planpb.OpType_TextMatch || u.GetValue() == nil {
-			others = append(others, e)
 			continue
 		}
 		if len(u.GetExtraValues()) > 0 {
-			others = append(others, e)
 			continue
 		}
 		col := u.GetColumnInfo()
 		if col == nil {
-			others = append(others, e)
 			continue
 		}
 		key := columnKey(col)
@@ -40,25 +35,15 @@ func (v *visitor) combineOrTextMatchToMerged(parts []*planpb.Expr) []*planpb.Exp
 		g.literals = append(g.literals, literal)
 		g.origIndices = append(g.origIndices, idx)
 	}
-	out := make([]*planpb.Expr, 0, len(parts))
-	out = append(out, others...)
+	var merges []operandMerge
 	for _, g := range groups {
 		if len(g.origIndices) <= 1 {
-			for _, i := range g.origIndices {
-				out = append(out, indexToExpr[i])
-			}
-			continue
-		}
-		if len(g.literals) == 0 {
-			for _, i := range g.origIndices {
-				out = append(out, indexToExpr[i])
-			}
 			continue
 		}
 		merged := strings.Join(g.literals, " ")
-		out = append(out, newTextMatchExpr(g.col, merged))
+		merges = append(merges, operandMerge{members: g.origIndices, expr: newTextMatchExpr(g.col, merged)})
 	}
-	return out
+	return applyOperandMerges(parts, merges)
 }
 
 func newTextMatchExpr(col *planpb.ColumnInfo, literal string) *planpb.Expr {

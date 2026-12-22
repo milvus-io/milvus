@@ -101,6 +101,15 @@ CreateTwoChunkSealed(const milvus::SchemaPtr& schema,
                      const GeneratedData& first,
                      const GeneratedData& second);
 
+// Chunks are read from the binlogs lazily, so segments that are alive at the
+// same time need distinct `segment_id`s: binlogs written later under the same
+// id replace the data of the earlier segment.
+std::unique_ptr<milvus::segcore::SegmentSealed>
+CreateTwoChunkSealed(const milvus::SchemaPtr& schema,
+                     const GeneratedData& first,
+                     const GeneratedData& second,
+                     int64_t segment_id);
+
 std::unique_ptr<milvus::segcore::SegmentGrowing>
 CreateGrowingWithFieldDataLoaded(milvus::SchemaPtr schema,
                                  milvus::IndexMetaPtr indexMeta,

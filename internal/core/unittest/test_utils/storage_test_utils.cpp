@@ -217,6 +217,14 @@ std::unique_ptr<milvus::segcore::SegmentSealed>
 CreateTwoChunkSealed(const milvus::SchemaPtr& schema,
                      const GeneratedData& first,
                      const GeneratedData& second) {
+    return CreateTwoChunkSealed(schema, first, second, kSegmentID);
+}
+
+std::unique_ptr<milvus::segcore::SegmentSealed>
+CreateTwoChunkSealed(const milvus::SchemaPtr& schema,
+                     const GeneratedData& first,
+                     const GeneratedData& second,
+                     int64_t segment_id) {
     std::unordered_map<int64_t, std::vector<FieldDataPtr>> field_chunks;
 
     auto append_dataset = [&](const GeneratedData& dataset) {
@@ -250,7 +258,7 @@ CreateTwoChunkSealed(const milvus::SchemaPtr& schema,
     for (auto& [field_id, chunks] : field_chunks) {
         auto field_load_info = PrepareSingleFieldInsertBinlog(kCollectionID,
                                                               kPartitionID,
-                                                              kSegmentID,
+                                                              segment_id,
                                                               field_id,
                                                               std::move(chunks),
                                                               cm);
