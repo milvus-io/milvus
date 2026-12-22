@@ -15,6 +15,7 @@
 // limitations under the License.
 #include <cxxabi.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <exception>
@@ -215,7 +216,7 @@ ParallelDegreeSplitStrategy::split(
 PreparedParquetFiles
 PrepareGrowingParquetFiles(const std::vector<std::string>& files,
                            const milvus_storage::ArrowFileSystemPtr& fs,
-                           proto::common::LoadPriority /*priority*/,
+                           proto::common::LoadPriority priority,
                            OpContext* ctx,
                            int64_t segment_id,
                            int64_t column_group_id) {
@@ -225,9 +226,32 @@ PrepareGrowingParquetFiles(const std::vector<std::string>& files,
     };
     PreparedParquetFiles prepared;
     prepared.reserve(files.size());
-    for (const auto& file : files) {
+    auto open_file = [&](size_t index) {
         check_cancel();
-        prepared.push_back(OpenParquetFile(fs, file));
+        return OpenParquetFile(fs, files[index]);
+    };
+    if (files.size() == 1) {
+        prepared.push_back(open_file(0));
+    } else if (!files.empty()) {
+        constexpr size_t kMaxConcurrentFooterReads = 4;
+        priority = ResolveLoadPriority(ctx, priority);
+        auto& pool = ThreadPools::GetThreadPool(PriorityForLoad(priority));
+        storage::ScopedLoadSequence sequence(ctx, &pool, priority);
+        std::array<std::future<PreparedParquetFiles::value_type>,
+                   kMaxConcurrentFooterReads>
+            pending;
+        // Workers borrow the file list and context even after a partial submission.
+        auto drain = folly::makeGuard([&] { storage::DrainFutures(pending); });
+        for (size_t first = 0; first < files.size(); first += pending.size()) {
+            const auto count = std::min(pending.size(), files.size() - first);
+            for (size_t i = 0; i < count; ++i) {
+                check_cancel();
+                pending[i] = pool.Submit(open_file, first + i);
+            }
+            for (size_t i = 0; i < count; ++i) {
+                prepared.push_back(pending[i].get());
+            }
+        }
     }
     check_cancel();
     return prepared;
