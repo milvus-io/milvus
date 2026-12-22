@@ -161,7 +161,7 @@ class MilvusConan(ConanFile):
         self.requires("boost/1.83.0@milvus/dev#b28dcffaf033d2578693838cde973f64", force=True)
         self.requires(
             self._system_openssl_ref
-            or "openssl/3.3.2#9f9f130d58e7c13e76bb8a559f0a6a8b",
+            or "openssl/3.5.10#da9860195189fb3a5812dc3243ec7869",
             force=True,
         )
         self.requires(

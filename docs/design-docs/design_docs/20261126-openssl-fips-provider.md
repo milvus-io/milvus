@@ -13,8 +13,8 @@ selection also determines who supplies the provider and its integrity configurat
 
 | Linux build | Native OpenSSL | FIPS provider | S3 CRT backend |
 | --- | --- | --- | --- |
-| `make install` | Conan 3.3.2 | Off | Standard s2n |
-| `make install MILVUS_FIPS_ENABLED=ON` | Conan 3.3.2 | Bundled 3.1.2 | s2n with private AWS-LC FIPS 4.0.0 |
+| `make install` | Conan 3.5.10 | Off | Standard s2n |
+| `make install MILVUS_FIPS_ENABLED=ON` | Conan 3.5.10 | Bundled 3.1.2 | s2n with private AWS-LC FIPS 4.0.0 |
 | `make install WITH_SSL=system` | System 3.x | Off | Standard s2n |
 | `make install WITH_SSL=system MILVUS_FIPS_ENABLED=ON` | System 3.x | System provider | Prebuilt s2n with private AWS-LC FIPS |
 
