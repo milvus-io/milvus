@@ -201,7 +201,7 @@ func TestMissingSessionCarriesPickerRevision(t *testing.T) {
 	_, err := client.QueryOnView(t.Context(), 11, &viewpb.QueryOnViewRequest{})
 	var unavailable *viewerror.NodeSessionUnavailable
 	require.ErrorAs(t, err, &unavailable)
-	require.Equal(t, (<-chan struct{})(changed), unavailable.Changed)
+	require.Equal(t, changed, unavailable.Changed)
 	require.True(t, picker.IsErrSubConnNoExist(unavailable.Cause))
 	require.Equal(t, codes.Unavailable, status.Code(err))
 	require.NotEmpty(t, err.Error())
@@ -233,7 +233,7 @@ func TestQueryNodeReplacementIsSessionUnavailable(t *testing.T) {
 				var unavailable *viewerror.NodeSessionUnavailable
 				require.ErrorAs(t, err, &unavailable)
 				require.Same(t, tc.failure, unavailable.Cause)
-				require.Equal(t, (<-chan struct{})(changed), unavailable.Changed)
+				require.Equal(t, changed, unavailable.Changed)
 			} else {
 				require.Equal(t, tc.failure, err)
 			}
