@@ -61,8 +61,9 @@ func Open(ctx context.Context, deps OpenDeps) *Manager {
 	maxOpenFiles := cfg.PKIndexMaxOpenFiles.GetAsInt()
 	checkOpenFileLimit(ctx, maxOpenFiles)
 
+	blockCacheBytes := cfg.PKIndexBlockCacheSize.GetAsSize()
 	shared := engine.NewSharedResources(engine.SharedConfig{
-		CacheBytes:   cfg.PKIndexBlockCacheSize.GetAsSize(),
+		CacheBytes:   blockCacheBytes,
 		MaxOpenFiles: maxOpenFiles,
 	})
 	mgr := NewManager(ManagerConfig{
@@ -79,7 +80,7 @@ func Open(ctx context.Context, deps OpenDeps) *Manager {
 	mgr.ownShared = true
 	mlog.Info(ctx, "primary key index manager created",
 		mlog.String("root", root),
-		mlog.Int64("blockCacheBytes", cfg.PKIndexBlockCacheSize.GetAsSize()),
+		mlog.Int64("blockCacheBytes", blockCacheBytes),
 		mlog.Int("maxOpenFiles", maxOpenFiles))
 	return mgr
 }

@@ -21,11 +21,13 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -95,4 +97,47 @@ func TestOpenOnBuildsAndClosesOwnShared(t *testing.T) {
 	assert.True(t, mgr.ownShared)
 	assert.Equal(t, filepath.Join(localRoot, common.PKIndexPath, "_streaming"), mgr.cfg.Root)
 	mgr.Close()
+}
+
+func TestOpenBlockCacheSizeUsesCgroupAutoAndExplicitOverride(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	localRoot := t.TempDir()
+	params.Save(params.LocalStorageCfg.Path.Key, localRoot)
+	defer params.Reset(params.LocalStorageCfg.Path.Key)
+
+	runOpenCapturingCacheBytes := func() int64 {
+		var gotCacheBytes int64
+		var sharedPatch *mockey.Mocker
+		sharedPatch = mockey.Mock(engine.NewSharedResources).To(func(cfg engine.SharedConfig) *engine.SharedResources {
+			gotCacheBytes = cfg.CacheBytes
+			sharedPatch.UnPatch()
+			// Use a tiny real cache in tests so we don't reserve large test cache metadata.
+			cfg.CacheBytes = 8 << 20
+			return engine.NewSharedResources(cfg)
+		}).Build()
+		defer sharedPatch.UnPatch()
+
+		mgr := Open(context.Background(), OpenDeps{
+			Store:           newFakeStore(),
+			StorageRootPath: fakeStorageRoot,
+			AllocID:         func(context.Context) (int64, error) { return 1, nil },
+			Committer:       newFakeCommitter(),
+		})
+		mgr.Close()
+		return gotCacheBytes
+	}
+
+	// Auto-size: 8% of 32 GiB cgroup memory.
+	memPatch := mockey.Mock(hardware.GetMemoryCount).Return(uint64(32) << 30).Build()
+	params.Save(params.StreamingCfg.PKIndexBlockCacheSize.Key, "0")
+	gotAuto := runOpenCapturingCacheBytes()
+	memPatch.UnPatch()
+	assert.Equal(t, int64(2748779069), gotAuto)
+
+	// Explicit override respected.
+	params.Save(params.StreamingCfg.PKIndexBlockCacheSize.Key, "256m")
+	defer params.Reset(params.StreamingCfg.PKIndexBlockCacheSize.Key)
+	gotExplicit := runOpenCapturingCacheBytes()
+	assert.Equal(t, int64(256<<20), gotExplicit)
 }

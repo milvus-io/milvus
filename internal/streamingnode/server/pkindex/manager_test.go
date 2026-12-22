@@ -34,7 +34,7 @@ func TestParamsFromConfig(t *testing.T) {
 	assert.EqualValues(t, 64<<20, p.ActiveBytes)
 	assert.EqualValues(t, 2<<30, p.TailBytes)
 	assert.EqualValues(t, 8<<30, p.SoftWatermark)
-	assert.EqualValues(t, 4<<20, p.MemTableSize)
+	assert.EqualValues(t, 16<<20, p.MemTableSize)
 }
 
 // TestNewManagerWithoutACommitterPanics checks that a Manager needs a

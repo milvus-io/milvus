@@ -2475,7 +2475,7 @@ func TestCachedParam(t *testing.T) {
 	assert.Equal(t, int64(8589934592), params.DataCoordCfg.PKIndexCompactionMaxInputBytes.GetAsInt64())
 	assert.Equal(t, 64, params.DataCoordCfg.PKIndexCompactionMaxInputTables.GetAsInt())
 	assert.Equal(t, 16, params.DataCoordCfg.PKIndexCompactionMaxConcurrent.GetAsInt())
-	assert.Equal(t, int64(134217728), params.DataCoordCfg.PKIndexCompactionTargetFileSize.GetAsInt64())
+	assert.Equal(t, int64(33554432), params.DataCoordCfg.PKIndexCompactionTargetFileSize.GetAsInt64())
 	assert.Equal(t, 4, params.DataCoordCfg.PKIndexCompactionSlotUsage.GetAsInt())
 	assert.Equal(t, 600*time.Second, params.DataNodeCfg.PKIndexCompactionTerminalTaskTTL.GetAsDuration(time.Second))
 	assert.Equal(t, 4, params.DataNodeCfg.PKIndexCompactionParallelism.GetAsInt())
@@ -2658,15 +2658,19 @@ func TestPartialUpdateRecoveryDecodeTimeoutConfig(t *testing.T) {
 }
 
 func TestPKIndexEnabledConfig(t *testing.T) {
+	patch := mockey.Mock(hardware.GetMemoryCount).Return(uint64(32) << 30).Build()
+	defer patch.UnPatch()
+
 	params := &ComponentParam{}
 	params.Init(NewBaseTable(SkipRemote(true)))
 	item := &params.StreamingCfg.PKIndexEnabled
 	assert.Equal(t, "streaming.pkindex.enabled", item.Key)
 	assert.False(t, item.Export)
 	assert.False(t, item.GetAsBool())
-	assert.Equal(t, int64(512*1024*1024), params.StreamingCfg.PKIndexBlockCacheSize.GetAsSize())
+	// 8% of 32 GiB cgroup memory = 2748779069 bytes (~2.56 GiB).
+	assert.Equal(t, int64(2748779069), params.StreamingCfg.PKIndexBlockCacheSize.GetAsSize())
 	assert.Equal(t, 4096, params.StreamingCfg.PKIndexMaxOpenFiles.GetAsInt())
-	assert.Equal(t, int64(4*1024*1024), params.StreamingCfg.PKIndexMemTableSize.GetAsSize())
+	assert.Equal(t, int64(16*1024*1024), params.StreamingCfg.PKIndexMemTableSize.GetAsSize())
 	assert.Equal(t, int64(64*1024*1024), params.StreamingCfg.PKIndexHandoverActiveBytes.GetAsSize())
 	assert.Equal(t, int64(2*1024*1024*1024), params.StreamingCfg.PKIndexHandoverTailBytes.GetAsSize())
 	assert.Equal(t, 60*time.Second, params.StreamingCfg.PKIndexHandoverMaxBackoff.GetAsDurationByParse())
@@ -2682,6 +2686,49 @@ func TestPKIndexEnabledConfig(t *testing.T) {
 	} {
 		assert.True(t, startupItem.Forbidden, startupItem.Key)
 	}
+}
+
+func TestPKIndexBlockCacheSizeAutoAndOverride(t *testing.T) {
+	t.Run("auto 8% of cgroup memory", func(t *testing.T) {
+		patch := mockey.Mock(hardware.GetMemoryCount).Return(uint64(16) << 30).Build()
+		defer patch.UnPatch()
+
+		params := &ComponentParam{}
+		params.Init(NewBaseTable(SkipRemote(true)))
+		want := int64((uint64(16)<<30)/100*8 + ((uint64(16)<<30)%100)*8/100)
+		assert.Equal(t, want, params.StreamingCfg.PKIndexBlockCacheSize.GetAsSize())
+	})
+
+	t.Run("floor 64 MiB for tiny or unknown memory", func(t *testing.T) {
+		for _, mem := range []uint64{0, 256 << 20, 512 << 20} {
+			patch := mockey.Mock(hardware.GetMemoryCount).Return(mem).Build()
+			params := &ComponentParam{}
+			params.Init(NewBaseTable(SkipRemote(true)))
+			assert.Equal(t, int64(64<<20), params.StreamingCfg.PKIndexBlockCacheSize.GetAsSize())
+			patch.UnPatch()
+		}
+	})
+
+	t.Run("explicit positive override respected and non-positive falls back to auto", func(t *testing.T) {
+		patch := mockey.Mock(hardware.GetMemoryCount).Return(uint64(32) << 30).Build()
+		defer patch.UnPatch()
+
+		params := &ComponentParam{}
+		params.Init(NewBaseTable(SkipRemote(true)))
+		key := params.StreamingCfg.PKIndexBlockCacheSize.Key
+
+		require.NoError(t, params.Save(key, "512m"))
+		assert.Equal(t, int64(512<<20), params.StreamingCfg.PKIndexBlockCacheSize.GetAsSize())
+
+		require.NoError(t, params.Save(key, "2g"))
+		assert.Equal(t, int64(2<<30), params.StreamingCfg.PKIndexBlockCacheSize.GetAsSize())
+
+		require.NoError(t, params.Save(key, "0"))
+		assert.Equal(t, int64(2748779069), params.StreamingCfg.PKIndexBlockCacheSize.GetAsSize())
+
+		require.NoError(t, params.Save(key, "-1"))
+		assert.Equal(t, int64(2748779069), params.StreamingCfg.PKIndexBlockCacheSize.GetAsSize())
+	})
 }
 
 func TestSnapshotDescriptionLengthConfig(t *testing.T) {

@@ -34,7 +34,7 @@ import (
 // generation is staged as several tables with disjoint key ranges. It matches
 // the default target size of a compaction output table. It is a var only so
 // that tests can lower it.
-var stagedTableTargetBytes uint64 = 128 << 20
+var stagedTableTargetBytes uint64 = 32 << 20
 
 // stage writes a frozen generation out and stages it as merged tables:
 //

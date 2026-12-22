@@ -8351,7 +8351,7 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 	p.PKIndexCompactionTargetFileSize = ParamItem{
 		Key:          "dataCoord.pkindex.compaction.targetFileSize",
 		Version:      "3.1.0-beta",
-		DefaultValue: "134217728",
+		DefaultValue: "33554432",
 		Doc:          "An output table is closed when its entries reach this many bytes, unit: byte. Positive values below 1 MiB are raised to 1 MiB.",
 		Export:       true,
 	}
@@ -10786,9 +10786,15 @@ so that a row write of an existing primary key carries an all-partitions delete 
 		Key:          "streaming.pkindex.blockCacheSize",
 		Version:      "3.0.0",
 		Forbidden:    true,
-		Doc:          "The size of the block cache that all primary key indexes on one streaming node share.",
-		DefaultValue: "512m",
-		Export:       true,
+		Doc:          "The size of the block cache that all primary key indexes on one streaming node share. 0 (or non-positive) auto-sizes to 8% of the streaming node's cgroup memory (floor 64 MiB).",
+		DefaultValue: "0",
+		Formatter: func(v string) string {
+			if parseSize(v) > 0 {
+				return v
+			}
+			return strconv.FormatInt(defaultPKIndexBlockCacheBytes(), 10)
+		},
+		Export: true,
 	}
 	p.PKIndexBlockCacheSize.Init(base.mgr)
 
@@ -10806,7 +10812,7 @@ so that a row write of an existing primary key carries an all-partitions delete 
 		Key:          "streaming.pkindex.memTableSize",
 		Version:      "3.0.0",
 		Doc:          "The memtable size of the primary key index of one vchannel.",
-		DefaultValue: "4m",
+		DefaultValue: "16m",
 		Export:       true,
 	}
 	p.PKIndexMemTableSize.Init(base.mgr)
@@ -11485,6 +11491,30 @@ func (params *ComponentParam) Reset(key string) error {
 
 func (params *ComponentParam) GetWithDefault(key string, dft string) string {
 	return params.baseTable.GetWithDefault(key, dft)
+}
+
+const (
+	// defaultPKIndexBlockCachePercent is the fraction of cgroup-aware streaming
+	// node memory allocated to the shared PKIndex block cache when
+	// streaming.pkindex.blockCacheSize is 0 (auto-sized).
+	defaultPKIndexBlockCachePercent = 8
+	// minPKIndexBlockCacheBytes floors the auto-sized PKIndex block cache so
+	// tiny containers or environments with unavailable memory reporting still
+	// keep a usable cache.
+	minPKIndexBlockCacheBytes uint64 = 64 << 20
+)
+
+func defaultPKIndexBlockCacheBytes() int64 {
+	mem := hardware.GetMemoryCount()
+	// Exact 8% without uint64 overflow.
+	bytes := (mem/100)*defaultPKIndexBlockCachePercent + ((mem%100)*defaultPKIndexBlockCachePercent)/100
+	if bytes < minPKIndexBlockCacheBytes {
+		return int64(minPKIndexBlockCacheBytes)
+	}
+	if bytes > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(bytes)
 }
 
 // CredentialBrokerPolicy returns the immutable policy captured during initialization.

@@ -544,8 +544,8 @@ func (pi *ParamItem) GetAsDurationByParse() time.Duration {
 	return durationVal
 }
 
-func (pi *ParamItem) GetAsSize() int64 {
-	valueStr := strings.ToLower(pi.GetValue())
+func parseSize(raw string) int64 {
+	valueStr := strings.ToLower(strings.TrimSpace(raw))
 	if strings.HasSuffix(valueStr, "g") || strings.HasSuffix(valueStr, "gb") {
 		size, err := strconv.ParseInt(strings.Split(valueStr, "g")[0], 10, 64)
 		if err != nil {
@@ -570,6 +570,10 @@ func (pi *ParamItem) GetAsSize() int64 {
 		return 0
 	}
 	return size
+}
+
+func (pi *ParamItem) GetAsSize() int64 {
+	return parseSize(pi.GetValue())
 }
 
 type CompositeParamItem struct {
