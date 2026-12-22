@@ -131,6 +131,9 @@ type ManagerConfig struct {
 	// Params returns the current params. The primary key index calls it on every
 	// use, because some params are refreshable.
 	Params func() Params
+	// DownloadConcurrency bounds node-wide concurrent SST downloads across all
+	// vchannels. Non-positive values default to clamp(4 * GOMAXPROCS, 8, 64).
+	DownloadConcurrency int
 }
 
 // Manager owns the primary key indexes of one streaming node. It opens one
@@ -140,9 +143,10 @@ type ManagerConfig struct {
 // and the caller releases it after Close returns. When created via Open, the
 // Manager owns its SharedResources and releases them in Close.
 type Manager struct {
-	cfg       ManagerConfig
-	ownShared bool
-	lifetime  *typeutil.Lifetime
+	cfg          ManagerConfig
+	ownShared    bool
+	downloadPool *downloadPool
+	lifetime     *typeutil.Lifetime
 
 	mu       sync.Mutex
 	channels map[string]*PChannelIndexManager // by pchannel name
@@ -156,9 +160,10 @@ func NewManager(cfg ManagerConfig) *Manager {
 		panic("the primary key index manager needs a Committer")
 	}
 	return &Manager{
-		cfg:      cfg,
-		lifetime: typeutil.NewLifetime(),
-		channels: make(map[string]*PChannelIndexManager),
+		cfg:          cfg,
+		downloadPool: newDownloadPool(cfg.DownloadConcurrency),
+		lifetime:     typeutil.NewLifetime(),
+		channels:     make(map[string]*PChannelIndexManager),
 	}
 }
 
@@ -229,6 +234,7 @@ func (m *Manager) Close() {
 	for _, c := range channels {
 		c.Close()
 	}
+	m.downloadPool.close()
 	if m.ownShared && m.cfg.Shared != nil {
 		m.cfg.Shared.Release()
 	}

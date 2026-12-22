@@ -142,7 +142,7 @@ func openIndex(ctx context.Context, ch *PChannelIndexManager, spec IndexSpec) (*
 		pkDataType:     spec.PKDataType,
 		enableTimeTick: spec.EnableTimeTick,
 		eng:            eng,
-		sstStore:       newSSTStore(sstDir, sstBasePath, cfg.Store, logger),
+		sstStore:       newSSTStore(sstDir, sstBasePath, cfg.Store, ch.m.downloadPool, logger),
 		logger:         logger,
 		ctx:            idxCtx,
 		cancel:         cancel,
