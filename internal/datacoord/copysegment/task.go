@@ -2627,6 +2627,8 @@ func loadCopySnapshotWithSegments(ctx context.Context, job CopySegmentJob, snaps
 			if err == nil {
 				err = snapshotstorage.ResolveSnapshotIndexFilesWithStats(ctx, loaded, resolved.ForeignStorageConfig, readManifestIndexes, readManifestMeta)
 			}
+		} else if job.GetPinId() > 0 {
+			loaded, err = snapshots.ReadSnapshotDataByPin(ctx, job.GetSourceCollectionId(), job.GetSnapshotName(), true, job.GetPinId())
 		} else {
 			loaded, err = snapshots.ReadSnapshotData(ctx, job.GetSourceCollectionId(), job.GetSnapshotName(), true)
 		}

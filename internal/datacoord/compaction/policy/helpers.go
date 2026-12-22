@@ -39,8 +39,18 @@ func HasPendingTruncate(collectionID int64) bool {
 	return broadcast.HasPendingBroadcast(collectionID, message.MessageTypeTruncateCollection)
 }
 
+// HasPendingSnapshot protects late-published imports until the snapshot's
+// per-shard cuts and referenced objects have been committed.
+func HasPendingSnapshot(collectionID int64) bool {
+	return broadcast.HasPendingBroadcast(collectionID, message.MessageTypeCreateSnapshot)
+}
+
+func HasPendingTruncateOrSnapshot(collectionID int64) bool {
+	return broadcast.HasPendingBroadcast(collectionID, message.MessageTypeTruncateCollection, message.MessageTypeCreateSnapshot)
+}
+
 func IsCollectionAutoCompactionEnabled(coll *meta.CollectionInfo) bool {
-	if coll == nil || HasPendingTruncate(coll.ID) {
+	if coll == nil || HasPendingTruncateOrSnapshot(coll.ID) {
 		return false
 	}
 	if coll.IsExternal() {

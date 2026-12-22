@@ -234,8 +234,12 @@ func (c *MiniClusterV3) initMilvusClient() {
 		panic(err)
 	}
 
-	// wait for proxy ready.
-	clientConn, err := grpc.DialContext(c.ctx, "localhost:19530", getGrpcDialOpt()...)
+	// Multi-cluster tests bind independent Proxy endpoints.
+	port := c.extraEnv["PROXY_PORT"]
+	if port == "" {
+		port = "19530"
+	}
+	clientConn, err := grpc.DialContext(c.ctx, "localhost:"+port, getGrpcDialOpt()...)
 	if err != nil {
 		panic(err)
 	}

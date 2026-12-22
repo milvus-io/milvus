@@ -122,7 +122,7 @@ func (policy *ClusteringCompactionPolicy) checkAllL2SegmentsContains(ctx context
 }
 
 func (policy *ClusteringCompactionPolicy) TriggerOneCollection(ctx context.Context, collectionID int64, manual bool) ([]view.CompactionView, int64, error) {
-	if HasPendingTruncate(collectionID) {
+	if HasPendingTruncateOrSnapshot(collectionID) {
 		return nil, 0, nil
 	}
 	log := mlog.With(mlog.FieldCollectionID(collectionID))

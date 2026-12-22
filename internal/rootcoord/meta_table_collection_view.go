@@ -80,23 +80,33 @@ func (mt *MetaTable) buildCollectionViewLocked(coll *model.Collection) *metacach
 	if shardsNum == 0 {
 		shardsNum = int32(len(coll.VirtualChannelNames))
 	}
+	var truncates map[string]uint64
+	for channel, shard := range coll.ShardInfos {
+		if shard.LastTruncateTimeTick != 0 {
+			if truncates == nil {
+				truncates = make(map[string]uint64, len(coll.ShardInfos))
+			}
+			truncates[channel] = shard.LastTruncateTimeTick
+		}
+	}
 	schema := collectionSchemaPB(coll, dbName)
 	return &metacache.CollectionInfo{
-		ID:                 coll.CollectionID,
-		Schema:             schema,
-		State:              state,
-		Partitions:         partitions,
-		DroppingPartitions: dropping,
-		PartitionIDsByName: idsByName,
-		VChannelNames:      coll.VirtualChannelNames,
-		Properties:         schema.Properties,
-		DatabaseName:       dbName,
-		DatabaseID:         coll.DBID,
-		StartPositions:     coll.StartPositions,
-		CreatedAt:          coll.CreateTime,
-		UpdateTimestamp:    coll.UpdateTimestamp,
-		ShardsNum:          shardsNum,
-		ConsistencyLevel:   coll.ConsistencyLevel,
+		ID:                    coll.CollectionID,
+		Schema:                schema,
+		State:                 state,
+		Partitions:            partitions,
+		DroppingPartitions:    dropping,
+		PartitionIDsByName:    idsByName,
+		VChannelNames:         coll.VirtualChannelNames,
+		LastTruncateTimeTicks: truncates,
+		Properties:            schema.Properties,
+		DatabaseName:          dbName,
+		DatabaseID:            coll.DBID,
+		StartPositions:        coll.StartPositions,
+		CreatedAt:             coll.CreateTime,
+		UpdateTimestamp:       coll.UpdateTimestamp,
+		ShardsNum:             shardsNum,
+		ConsistencyLevel:      coll.ConsistencyLevel,
 	}
 }
 

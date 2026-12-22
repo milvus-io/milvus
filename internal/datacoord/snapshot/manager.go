@@ -129,9 +129,10 @@ type SnapshotManager interface {
 	//   - error: If name already exists, allocation fails, or save fails
 	CreateSnapshot(ctx context.Context, collectionID int64, name, description string, compactionProtectionSeconds int64, positions []*msgpb.MsgPosition) (int64, error)
 
-	// CreateSnapshotWithID reuses the stable WAL snapshot ID across replays.
-	// Legacy messages pass zero to allocate an ID in the manager.
 	CreateSnapshotWithID(ctx context.Context, snapshotID, collectionID int64, name, description string, compactionProtectionSeconds int64, positions []*msgpb.MsgPosition) (int64, error)
+
+	// CreateSnapshotFromAck applies the generation allocated by the primary.
+	CreateSnapshotFromAck(ctx context.Context, header *message.CreateSnapshotMessageHeader, positions []*msgpb.MsgPosition, acks map[string]*message.AppendResult, replicable bool) (int64, error)
 
 	// DropSnapshot deletes an existing snapshot by name within a collection.
 	// It removes the snapshot from memory cache, etcd, and S3 storage.
@@ -144,6 +145,9 @@ type SnapshotManager interface {
 	// Returns:
 	//   - error: If snapshot not found or deletion fails
 	DropSnapshot(ctx context.Context, collectionID int64, name string) error
+
+	// DropSnapshotWithID cannot remove a later snapshot reusing the same name.
+	DropSnapshotWithID(ctx context.Context, collectionID int64, name string, snapshotID int64) error
 
 	// DropSnapshotsByCollection deletes all snapshots for a collection.
 	// Used during drop collection cascade cleanup.
@@ -478,6 +482,26 @@ func (sm *Manager) CreateSnapshotWithID(
 	compactionProtectionSeconds int64,
 	positions []*msgpb.MsgPosition,
 ) (int64, error) {
+	return sm.CreateSnapshotFromAck(ctx, &message.CreateSnapshotMessageHeader{SnapshotId: snapshotID,
+		CollectionId: collectionID, Name: name, Description: description, CompactionProtectionSeconds: compactionProtectionSeconds,
+	}, positions, nil, false)
+}
+
+type dataViewSnapshotGenerator interface {
+	GenSnapshotFromDataViews(context.Context, int64, []*msgpb.MsgPosition, map[string]*message.AppendResult) (*snapshotstorage.SnapshotData, error)
+}
+
+// CreateSnapshotFromAck runs synchronously inside AckAll. The broadcaster owns
+// the DataView references until the durable task has finished.
+func (sm *Manager) CreateSnapshotFromAck(
+	ctx context.Context,
+	header *message.CreateSnapshotMessageHeader,
+	positions []*msgpb.MsgPosition,
+	acks map[string]*message.AppendResult,
+	replicable bool,
+) (int64, error) {
+	collectionID, name, snapshotID := header.GetCollectionId(), header.GetName(), header.GetSnapshotId()
+	compactionProtectionSeconds := header.GetCompactionProtectionSeconds()
 	// Lock to prevent TOCTOU race on snapshot name uniqueness check
 	sm.createSnapshotLocks.Lock(collectionID)
 	defer sm.createSnapshotLocks.Unlock(collectionID)
@@ -485,20 +509,27 @@ func (sm *Manager) CreateSnapshotWithID(
 		return 0, err
 	}
 
-	mlog.Info(context.TODO(), "create snapshot request received",
-		mlog.String("description", description),
+	mlog.Info(ctx, "create snapshot request received",
+		mlog.String("description", header.GetDescription()),
 		mlog.Int64("compactionProtectionSeconds", compactionProtectionSeconds))
 
-	// Validate snapshot name uniqueness within the locked collection.
-	preAllocated := snapshotID > 0
+	preAllocated := snapshotID != 0
+	// A crash after catalog commit but before the broadcaster's tombstone
+	// replays the same generation. A different ID is never an equivalent cut.
 	if existing, err := sm.snapshotMeta.GetSnapshot(ctx, collectionID, name); err == nil {
-		if !preAllocated {
+		if snapshotID == 0 {
 			sm.clearLegacyPendingID(collectionID, name)
+			return 0, merr.WrapErrParameterInvalidMsg("snapshot name %s already exists", name)
 		}
-		if snapshotID > 0 && existing.GetId() == snapshotID {
-			return existing.GetId(), nil
+		if existing.GetId() == snapshotID && existing.GetState() == datapb.SnapshotState_SnapshotStateCommitted {
+			return snapshotID, nil
 		}
-		return 0, merr.WrapErrParameterInvalidMsg("snapshot name %s already exists", name)
+		if !replicable {
+			return 0, merr.WrapErrParameterInvalidMsg("snapshot name %s already exists", name)
+		}
+		return 0, merr.WrapErrDataIntegrityMsg("snapshot %s in collection %d has ID %d, expected committed ID %d", name, collectionID, existing.GetId(), snapshotID)
+	} else if !errors.Is(err, merr.ErrSnapshotNotFound) {
+		return 0, err
 	}
 
 	// Block compaction commit for this collection during snapshot creation.
@@ -538,17 +569,27 @@ func (sm *Manager) CreateSnapshotWithID(
 		}
 	}
 
-	// Generate snapshot data
-	snapshotData, err := sm.handler.GenSnapshot(ctx, collectionID, positions)
+	var err error
+	var snapshotData *snapshotstorage.SnapshotData
+	if header.GetSnapshotId() != 0 && acks != nil {
+		generator, ok := sm.handler.(dataViewSnapshotGenerator)
+		if !ok {
+			return 0, merr.WrapErrServiceInternalMsg("missing DataView snapshot generator")
+		}
+		snapshotData, err = generator.GenSnapshotFromDataViews(ctx, collectionID, positions, acks)
+	} else {
+		snapshotData, err = sm.handler.GenSnapshot(ctx, collectionID, positions)
+	}
 	if err != nil {
-		mlog.Error(context.TODO(), "failed to generate snapshot", mlog.Err(err))
+		mlog.Error(ctx, "failed to generate snapshot", mlog.Err(err))
 		return 0, err
 	}
 
 	// Set snapshot metadata
 	snapshotData.SnapshotInfo.Id = snapshotID
 	snapshotData.SnapshotInfo.Name = name
-	snapshotData.SnapshotInfo.Description = description
+	snapshotData.SnapshotInfo.Description = header.GetDescription()
+	snapshotData.SnapshotInfo.Replicable = replicable && header.GetSnapshotId() != 0
 
 	// Set compaction protection if requested
 	if compactionProtectionSeconds > 0 {
@@ -560,7 +601,7 @@ func (sm *Manager) CreateSnapshotWithID(
 		if !preAllocated {
 			sm.setLegacyPendingID(collectionID, name, snapshotID)
 		}
-		mlog.Error(context.TODO(), "failed to save snapshot", mlog.Err(err))
+		mlog.Error(ctx, "failed to save snapshot", mlog.Err(err))
 		return 0, err
 	}
 	if !preAllocated {
@@ -604,35 +645,35 @@ func (sm *Manager) clearLegacyPendingID(collectionID int64, name string) {
 // DropSnapshot deletes an existing snapshot by name.
 // This operation is idempotent - if the snapshot doesn't exist, it returns nil.
 func (sm *Manager) DropSnapshot(ctx context.Context, collectionID int64, name string) error {
-	mlog.Info(context.TODO(), "drop snapshot request received")
-
-	// Check if snapshot exists first (idempotent for not-found, propagate other errors)
-	_, err := sm.snapshotMeta.GetSnapshot(ctx, collectionID, name)
-	if err != nil {
+	if err := sm.snapshotMeta.DropSnapshot(ctx, collectionID, name); err != nil {
 		if errors.Is(err, merr.ErrSnapshotNotFound) {
-			mlog.Info(context.TODO(), "snapshot not found, skip drop (idempotent)")
 			return nil
 		}
 		return err
 	}
-
-	// Delete snapshot
-	if err := sm.snapshotMeta.DropSnapshot(ctx, collectionID, name); err != nil {
-		mlog.Error(context.TODO(), "failed to drop snapshot", mlog.Err(err))
-		return err
-	}
-
 	deleteSnapshotActivePinsGauge(collectionID, name)
-	mlog.Info(context.TODO(), "snapshot dropped successfully")
 	return nil
+}
+
+// DropSnapshotWithID only clears the name metric when this call retired the
+// named generation. Redelivery of an old ID cannot affect its successor.
+func (sm *Manager) DropSnapshotWithID(ctx context.Context, collectionID int64, name string, snapshotID int64) error {
+	if snapshotID == 0 {
+		return sm.DropSnapshot(ctx, collectionID, name)
+	}
+	dropped, err := sm.snapshotMeta.dropSnapshot(ctx, collectionID, name, snapshotID)
+	if dropped {
+		deleteSnapshotActivePinsGauge(collectionID, name)
+	}
+	return err
 }
 
 // DropSnapshotsByCollection deletes all snapshots for a collection and drops
 // their active_pins gauge series. The meta layer returns the names it
-// successfully dropped (pinned/not-found/failed ones are excluded), so metric
+// successfully dropped (missing or failed ones are excluded), so metric
 // cleanup is symmetric with the per-snapshot DropSnapshot path.
 func (sm *Manager) DropSnapshotsByCollection(ctx context.Context, collectionID int64) error {
-	mlog.Info(context.TODO(), "drop all snapshots for collection")
+	mlog.Info(ctx, "drop all snapshots for collection")
 
 	dropped, err := sm.snapshotMeta.DropSnapshotsByCollection(ctx, collectionID)
 	// Clear metric series for whatever was dropped, even if the overall call
@@ -641,11 +682,11 @@ func (sm *Manager) DropSnapshotsByCollection(ctx context.Context, collectionID i
 		deleteSnapshotActivePinsGauge(collectionID, n)
 	}
 	if err != nil {
-		mlog.Error(context.TODO(), "failed to drop snapshots for collection", mlog.Err(err))
+		mlog.Error(ctx, "failed to drop snapshots for collection", mlog.Err(err))
 		return err
 	}
 
-	mlog.Info(context.TODO(), "all snapshots dropped for collection", mlog.Int("droppedCount", len(dropped)))
+	mlog.Info(ctx, "all snapshots dropped for collection", mlog.Int("droppedCount", len(dropped)))
 	return nil
 }
 
@@ -824,7 +865,7 @@ func (sm *Manager) RestoreSnapshot(
 	}()
 
 	// Phase 1: Read snapshot data (now protected by the refcount guard)
-	snapshotData, err := sm.ReadSnapshotData(ctx, sourceCollectionID, snapshotName)
+	snapshotData, err := sm.snapshotMeta.ReadSnapshotDataByPin(ctx, sourceCollectionID, snapshotName, true, pinID)
 	if err != nil {
 		return 0, merr.Wrap(err, "failed to read snapshot data")
 	}
@@ -1482,6 +1523,8 @@ func (sm *Manager) restoreData(
 			snapshotS3Location,
 			true,
 		)
+	} else if pinID > 0 {
+		snapshotData, err = sm.snapshotMeta.ReadSnapshotDataByPin(ctx, sourceCollectionID, snapshotName, true, pinID)
 	} else {
 		snapshotData, err = sm.ReadSnapshotData(ctx, sourceCollectionID, snapshotName)
 	}

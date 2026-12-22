@@ -136,7 +136,7 @@ func TestCopyResultKeepsImportProtectionThroughIndexInstall(t *testing.T) {
 	ctx := context.Background()
 	m, _, copies, task, result, _ := copyPublicationFixture(t)
 	gc := &GarbageCollector{Meta: m, Option: GcOption{Cli: m.ChunkManager, IndexMeta: m.IndexCatalog.(*index.IndexMeta)}}
-	require.False(t, gc.newIndexFileReclaimChecker(ctx)("copied-index", meta.RestartCollID, meta.RestartSegID, meta.RestartBuildID))
+	require.False(t, gc.fileProtection().newIndexFileReclaimChecker(ctx)("copied-index", meta.RestartCollID, meta.RestartSegID, meta.RestartBuildID))
 	// Inspect the target after the real vector/scalar installer returns,
 	// before finalization publishes the summaries and clears import protection.
 	patch := mockey.Mock(copysegment.SyncJSONKeyIndexesForTest).When(func(ctx context.Context, _ *datapb.CopySegmentResult,
@@ -145,7 +145,7 @@ func TestCopyResultKeepsImportProtectionThroughIndexInstall(t *testing.T) {
 		segment := m.GetSegment(ctx, meta.RestartSegID)
 		require.True(t, segment.GetIsImporting())
 		require.Equal(t, commonpb.SegmentState_Importing, segment.GetState())
-		require.False(t, gc.newIndexFileReclaimChecker(ctx)("copied-index", meta.RestartCollID, meta.RestartSegID, meta.RestartBuildID))
+		require.False(t, gc.fileProtection().newIndexFileReclaimChecker(ctx)("copied-index", meta.RestartCollID, meta.RestartSegID, meta.RestartBuildID))
 		require.False(t, m.GetSegmentManifestLocks().TryLock(meta.RestartSegID), "migration must wait until target finalization")
 		return false
 	}).Build()
@@ -177,7 +177,7 @@ func TestCopyResultGCFinalizationReadOrdering(t *testing.T) {
 	}).Build()
 	t.Cleanup(func() { patch.UnPatch() })
 	file := "/tmp/test-restart/insert_log/300/30/8001/_index/8100/1/index.bin"
-	require.False(t, gc.newIndexFileReclaimChecker(ctx)(file, meta.RestartCollID, meta.RestartSegID, meta.RestartBuildID))
+	require.False(t, gc.fileProtection().newIndexFileReclaimChecker(ctx)(file, meta.RestartCollID, meta.RestartSegID, meta.RestartBuildID))
 	require.True(t, finalized)
 }
 

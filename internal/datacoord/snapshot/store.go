@@ -296,15 +296,11 @@ func (s *hybridSnapshotStore) adoptCommittedFromCatalog(
 		return persisted, exists, false, nil
 	}
 	if persisted.GetStorageMode() == datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV {
-		payload, payloadErr := s.loadPayload(reconcileCtx, persisted)
-		if payloadErr != nil {
-			return persisted, true, false, merr.Wrap(payloadErr, "failed to load reconciled snapshot payload")
+		refData, refErr := s.loadRefMetadata(reconcileCtx, persisted)
+		if refErr != nil {
+			return persisted, true, false, merr.Wrap(refErr, "failed to load reconciled snapshot payload")
 		}
-		if idErr := verifySnapshotPayloadIdentity(persisted, payload); idErr != nil {
-			return persisted, true, false, idErr
-		}
-		data.SegmentIDs = payload.GetSegmentIds()
-		data.BuildIDs = payload.GetBuildIds()
+		data.SegmentIDs, data.BuildIDs, data.StorageManifests = refData.SegmentIDs, refData.BuildIDs, refData.StorageManifests
 		s.setChargedExact(snapshotID, persisted.GetMetakvPayloadBytes())
 	} else {
 		if persisted.GetS3Location() != "" {
@@ -314,6 +310,7 @@ func (s *hybridSnapshotStore) adoptCommittedFromCatalog(
 			}
 			data.SegmentIDs = refData.SegmentIDs
 			data.BuildIDs = refData.BuildIDs
+			data.StorageManifests = refData.StorageManifests
 		}
 		s.release(snapshotID)
 	}
@@ -499,21 +496,21 @@ func (s *hybridSnapshotStore) loadPayload(ctx context.Context, info *datapb.Snap
 	return decodeSnapshotPayload(info, encoded)
 }
 
-func verifySnapshotPayloadIdentity(info *datapb.SnapshotInfo, payload *datapb.SnapshotMetaKVPayload) error {
+func snapshotPayloadReferences(info *datapb.SnapshotInfo, payload *datapb.SnapshotMetaKVPayload) (*snapshotstorage.SnapshotData, error) {
 	metadata, err := snapshotio.ParseSnapshotMetadata(payload.GetMetadataJson())
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if metadata.GetFormatVersion() != payload.GetFormatVersion() {
-		return merr.WrapErrDataIntegrityMsg("inline snapshot metadata format version disagrees with payload")
+		return nil, merr.WrapErrDataIntegrityMsg("inline snapshot metadata format version disagrees with payload")
 	}
 	if metadata.GetSnapshotInfo().GetId() != info.GetId() || metadata.GetSnapshotInfo().GetCollectionId() != info.GetCollectionId() {
-		return merr.WrapErrDataIntegrityMsg("inline snapshot content identity disagrees with catalog")
+		return nil, merr.WrapErrDataIntegrityMsg("inline snapshot content identity disagrees with catalog")
 	}
 	if !slices.Equal(metadata.GetSegmentIds(), payload.GetSegmentIds()) || !slices.Equal(metadata.GetBuildIds(), payload.GetBuildIds()) {
-		return merr.WrapErrDataIntegrityMsg("inline snapshot reference IDs disagree with metadata")
+		return nil, merr.WrapErrDataIntegrityMsg("inline snapshot reference IDs disagree with metadata")
 	}
-	return nil
+	return &snapshotstorage.SnapshotData{SegmentIDs: payload.GetSegmentIds(), BuildIDs: payload.GetBuildIds(), StorageManifests: metadata.GetStoragev2ManifestList()}, nil
 }
 
 func (s *hybridSnapshotStore) Load(ctx context.Context, info *datapb.SnapshotInfo, includeSegments bool) (*snapshotstorage.SnapshotData, error) {
@@ -611,15 +608,9 @@ func (s *hybridSnapshotStore) LoadMetadataBatch(ctx context.Context, infos []*da
 			}
 			delete(pendingMetaKV, key)
 			payload, err := decodeSnapshotPayload(info, value)
-			if err == nil {
-				err = verifySnapshotPayloadIdentity(info, payload)
-			}
 			var data *snapshotstorage.SnapshotData
 			if err == nil {
-				data = &snapshotstorage.SnapshotData{
-					SegmentIDs: payload.GetSegmentIds(),
-					BuildIDs:   payload.GetBuildIds(),
-				}
+				data, err = snapshotPayloadReferences(info, payload)
 			}
 			onEach(info.GetId(), data, err)
 			return nil
@@ -670,13 +661,7 @@ func (s *hybridSnapshotStore) loadRefMetadata(ctx context.Context, info *datapb.
 	if err != nil {
 		return nil, err
 	}
-	if err := verifySnapshotPayloadIdentity(info, payload); err != nil {
-		return nil, err
-	}
-	return &snapshotstorage.SnapshotData{
-		SegmentIDs: payload.GetSegmentIds(),
-		BuildIDs:   payload.GetBuildIds(),
-	}, nil
+	return snapshotPayloadReferences(info, payload)
 }
 
 // EnsureS3Location publishes a read-only S3 copy of a MetaKV snapshot at its
@@ -748,7 +733,7 @@ func (s *hybridSnapshotStore) materializeOnce(opCtx context.Context, current *da
 	if err != nil {
 		return "", err
 	}
-	if err := verifySnapshotPayloadIdentity(current, payload); err != nil {
+	if _, err := snapshotPayloadReferences(current, payload); err != nil {
 		return "", err
 	}
 	return s.writer.PublishSnapshotPayload(opCtx, payload)

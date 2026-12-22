@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
@@ -54,7 +53,8 @@ var snapshotManifestReadPermits = make(chan struct{}, 16)
 // 1. Create: Save complete snapshot data to S3, then save metadata to catalog
 // 2. Read: Get snapshot info from memory, read complete data from S3 if needed
 // 3. List: Query memory cache with optional collection/partition filtering
-// 4. Drop: Remove from memory, delete from catalog, delete from S3
+// 4. Drop: Hide the name, keep the generation until its last pin expires,
+//    then delete objects, catalog entry and in-memory references
 // 5. Reload: Restore memory cache from catalog on DataCoord restart
 //
 // REFERENCE TRACKING:
@@ -90,6 +90,8 @@ type SnapshotRefIndex struct {
 	loadState  RefIndexLoadState
 	segmentIDs typeutil.UniqueSet
 	buildIDs   typeutil.UniqueSet
+	// A segment can point at a newer manifest by the time LOB GC runs.
+	manifests map[int64]string
 }
 
 // NewSnapshotRefIndex creates a new empty SnapshotRefIndex.
@@ -110,12 +112,16 @@ func NewLoadedSnapshotRefIndex(segmentIDs, buildIDs []int64) *SnapshotRefIndex {
 
 // SetLoaded sets the segment and build IDs and marks the RefIndex as loaded.
 // This is called by the async loader after reading data from S3.
-func (r *SnapshotRefIndex) SetLoaded(segmentIDs, buildIDs []int64) {
+func (r *SnapshotRefIndex) SetLoaded(segmentIDs, buildIDs []int64, manifests ...*datapb.StorageV2SegmentManifest) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.loadState = RefIndexStateLoaded
 	r.segmentIDs = typeutil.NewUniqueSet(segmentIDs...)
 	r.buildIDs = typeutil.NewUniqueSet(buildIDs...)
+	r.manifests = make(map[int64]string, len(manifests))
+	for _, manifest := range manifests {
+		r.manifests[manifest.GetSegmentId()] = manifest.GetManifest()
+	}
 }
 
 // ContainsSegment checks if segment exists.
@@ -223,6 +229,7 @@ type SnapshotMeta struct {
 	// These are therefore maintained as two independent sets of precise state under the
 	// same lock, rebuilt atomically by rebuildAllSegmentProtection.
 	SegmentProtectionMu sync.RWMutex
+	manifestGeneration  uint64
 	pendingProtections  map[int64]pendingSnapshotProtection // guarded by SegmentProtectionMu
 
 	// In-flight index reclamation by collection, including the group for unknown
@@ -378,7 +385,7 @@ func (sm *SnapshotMeta) saveSnapshotInfoLocked(ctx context.Context, current, upd
 			sm.pinMu.Unlock()
 			return current, true, err
 		}
-		if !exists || persisted.GetState() == datapb.SnapshotState_SnapshotStateDeleting || proto.Equal(persisted, updated) {
+		if !exists || proto.Equal(persisted, updated) || (current.GetState() != updated.GetState() && persisted.GetState() == datapb.SnapshotState_SnapshotStateDeleting) {
 			return persisted, exists, nil
 		}
 		return persisted, true, err
@@ -404,11 +411,7 @@ func (sm *SnapshotMeta) reconcileSnapshotInfoLocked(ctx context.Context, current
 		sm.evictSnapshotLocked(current)
 		return nil, false, nil
 	}
-	if persisted.GetState() == datapb.SnapshotState_SnapshotStateDeleting {
-		if dropping {
-			// The caller evicts this entry before releasing the writer lock.
-			return persisted, true, nil
-		}
+	if persisted.GetState() == datapb.SnapshotState_SnapshotStateDeleting && !dropping && countActivePins(persisted) == 0 {
 		sm.evictSnapshotFromMemoryLocked(current)
 		return nil, false, nil
 	}
@@ -498,9 +501,9 @@ func NewSnapshotMeta(ctx context.Context, catalog metastore.GenericCatalog, chun
 //
 // Process flow:
 //  1. List all snapshots from catalog (persistent storage)
-//  2. For each committed snapshot:
-//     a. Insert placeholder into in-memory cache (without S3 data)
-//     b. Build secondary indexes
+//  2. Insert reference placeholders for committed snapshots and deleting
+//     generations that still have readers.
+//  3. Publish secondary indexes only for visible generations.
 //
 // This design allows reload() to return quickly without waiting for S3 I/O,
 // significantly improving DataCoord startup time when there are many snapshots.
@@ -513,16 +516,16 @@ func NewSnapshotMeta(ctx context.Context, catalog metastore.GenericCatalog, chun
 func (sm *SnapshotMeta) reload(ctx context.Context) error {
 	snapshots, err := metastore.ListValues[*datapb.SnapshotInfo](ctx, sm.catalog, metastore.SnapshotType, nil)
 	if err != nil {
-		mlog.Info(context.TODO(), "failed to list snapshots from kv", mlog.Err(err))
+		mlog.Info(ctx, "failed to list snapshots from kv", mlog.Err(err))
 		return err
 	}
 
 	sm.getStore().restoreBudget(snapshots)
 
 	for _, snapshot := range snapshots {
-		if snapshot.GetState() == datapb.SnapshotState_SnapshotStatePending ||
-			snapshot.GetState() == datapb.SnapshotState_SnapshotStateDeleting {
-			mlog.Warn(context.TODO(), "skipping snapshot during reload, will be cleaned by GC",
+		deleting := snapshot.GetState() == datapb.SnapshotState_SnapshotStateDeleting
+		if snapshot.GetState() == datapb.SnapshotState_SnapshotStatePending || (deleting && countActivePins(snapshot) == 0) {
+			mlog.Warn(ctx, "skipping snapshot during reload, will be cleaned by GC",
 				mlog.String("name", snapshot.GetName()),
 				mlog.Int64("id", snapshot.GetId()),
 				mlog.String("state", snapshot.GetState().String()))
@@ -535,8 +538,11 @@ func (sm *SnapshotMeta) reload(ctx context.Context) error {
 		// Create pending RefIndex (will be loaded by background goroutine)
 		sm.SnapshotID2RefIndex.Insert(snapshot.GetId(), NewSnapshotRefIndex())
 
-		// Build secondary indexes for O(1) lookup
-		sm.addToSecondaryIndexes(snapshot)
+		// A retired generation is addressable only by ID. Its name may
+		// already belong to a different generation in this same catalog.
+		if !deleting {
+			sm.addToSecondaryIndexes(snapshot)
+		}
 
 		// Rebuild pin reverse index from persisted PinIds so Unpin lookups
 		// are O(1) after restart.
@@ -544,7 +550,7 @@ func (sm *SnapshotMeta) reload(ctx context.Context) error {
 			sm.pinID2SnapshotID.Insert(pid, snapshot.GetId())
 		}
 
-		mlog.Info(context.TODO(), "loaded snapshot metadata from catalog",
+		mlog.Info(ctx, "loaded snapshot metadata from catalog",
 			mlog.String("name", snapshot.GetName()),
 			mlog.Int64("id", snapshot.GetId()))
 	}
@@ -653,7 +659,7 @@ func (sm *SnapshotMeta) loadUnloadedRefIndexes() bool {
 				mlog.Err(err))
 			refIndex.SetFailed()
 		} else {
-			refIndex.SetLoaded(snapshotData.SegmentIDs, snapshotData.BuildIDs)
+			refIndex.SetLoaded(snapshotData.SegmentIDs, snapshotData.BuildIDs, snapshotData.StorageManifests...)
 			mlog.Info(sm.loaderCtx, "loaded RefIndex",
 				mlog.Int64("id", id))
 		}
@@ -705,6 +711,12 @@ func (sm *SnapshotMeta) SaveSnapshot(ctx context.Context, snapshot *snapshotstor
 	segmentIDs, buildIDs := snapshotstorage.CollectSnapshotReferenceIDs(snapshot)
 	snapshot.SegmentIDs = segmentIDs
 	snapshot.BuildIDs = buildIDs
+	snapshot.StorageManifests = nil
+	for _, segment := range snapshot.Segments {
+		if segment.GetManifestPath() != "" {
+			snapshot.StorageManifests = append(snapshot.StorageManifests, &datapb.StorageV2SegmentManifest{SegmentId: segment.GetSegmentId(), Manifest: segment.GetManifestPath()})
+		}
+	}
 
 	// Step 2: Persist via hybridSnapshotStore (MetaKV atomic MultiSave for eligible small
 	// snapshots, or existing 2PC object-storage flow).
@@ -718,7 +730,7 @@ func (sm *SnapshotMeta) SaveSnapshot(ctx context.Context, snapshot *snapshotstor
 	snapshot.SnapshotInfo = committed
 
 	// Catalog committed — safe to insert into in-memory cache and register protection.
-	sm.adoptCommittedSnapshot(committed, snapshot.SegmentIDs, snapshot.BuildIDs)
+	sm.adoptCommittedSnapshot(snapshot)
 	sm.clearPendingProtection(snapshotID)
 
 	mlog.Info(ctx, "snapshot saved successfully",
@@ -730,44 +742,44 @@ func (sm *SnapshotMeta) SaveSnapshot(ctx context.Context, snapshot *snapshotstor
 	return nil
 }
 
-// DropSnapshot removes a snapshot from memory, catalog, and S3.
-//
-// This implements a two-phase delete to prevent orphaned S3 files:
-//  1. Mark snapshot as Deleting in catalog (persistent, survives restart)
-//  2. Remove from in-memory cache (user immediately sees deletion)
-//  3. Delete S3 data (may fail, GC will retry)
-//  4. Delete catalog record (final cleanup)
-//
-// If S3 deletion fails, the function returns success. The snapshot is already
-// invisible to users (removed from memory), and GC will clean up the S3 data
-// by finding snapshots in Deleting state.
-//
-// Parameters:
-//   - ctx: Context for cancellation and timeout control
-//   - collectionID: Collection ID to scope the snapshot lookup
-//   - snapshotName: Name of the snapshot to delete (unique within collection)
-//
-// Returns:
-//   - error: Error if snapshot not found or catalog update fails
+// DropSnapshot resolves legacy name-only requests once. All later steps,
+// including retries and cleanup, operate on a single generation.
 func (sm *SnapshotMeta) DropSnapshot(ctx context.Context, collectionID int64, snapshotName string) error {
-	// Step 1: Lookup snapshot by name within collection
-	snapshot, err := sm.getSnapshotByName(ctx, collectionID, snapshotName)
+	snapshot, err := sm.GetSnapshot(ctx, collectionID, snapshotName)
 	if err != nil {
 		mlog.Error(ctx, "failed to get snapshot by name", mlog.Err(err))
 		return err
 	}
+	_, err = sm.dropSnapshot(ctx, collectionID, snapshotName, snapshot.GetId())
+	return err
+}
 
-	sm.ensurePinMaps()
+func (sm *SnapshotMeta) dropSnapshot(ctx context.Context, collectionID int64, name string, id int64) (bool, error) {
 	store := sm.getStore()
-
-	store.opLocks.Lock(snapshot.GetId())
-	defer store.opLocks.Unlock(snapshot.GetId())
-
-	plan, err := sm.prepareDropSnapshotLocked(ctx, snapshot.GetId(), snapshotName, store)
-	defer store.finishDropGate(snapshot.GetId(), err == nil)
-	if err != nil || plan == nil {
-		return err
+	store.opLocks.Lock(id)
+	defer store.opLocks.Unlock(id)
+	current, ok := sm.SnapshotID2Info.Get(id)
+	if !ok || current.GetState() == datapb.SnapshotState_SnapshotStateDeleting {
+		return false, nil
 	}
+	if current.GetCollectionId() != collectionID || current.GetName() != name {
+		return false, merr.WrapErrDataIntegrityMsg("snapshot ID %d does not match %d/%s", id, collectionID, name)
+	}
+	plan, err := sm.prepareDropSnapshotLocked(ctx, id, store)
+	if err != nil {
+		store.finishDropGate(id, false)
+		return false, err
+	}
+	if plan != nil {
+		sm.cleanupRetiredSnapshot(ctx, plan)
+	}
+	return true, nil
+}
+
+// The caller holds opLocks. A pinned retirement leaves materialization open.
+func (sm *SnapshotMeta) cleanupRetiredSnapshot(ctx context.Context, plan *dropSnapshotPlan) {
+	store := sm.getStore()
+	defer store.finishDropGate(plan.deleting.GetId(), true)
 	updated := plan.deleting
 	// Drain a materialization outside the pin lock so no late PUT can land
 	// after S3 deletion. GC takes over if the request is canceled.
@@ -778,7 +790,7 @@ func (sm *SnapshotMeta) DropSnapshot(ctx context.Context, collectionID int64, sn
 		case <-ctx.Done():
 			mlog.Warn(ctx, "context canceled while waiting for snapshot materialization, will be cleaned by GC",
 				mlog.Int64("snapshotID", updated.GetId()), mlog.Err(ctx.Err()))
-			return nil
+			return
 		}
 	}
 
@@ -787,11 +799,11 @@ func (sm *SnapshotMeta) DropSnapshot(ctx context.Context, collectionID int64, sn
 		mlog.Warn(ctx, "failed to finish snapshot deletion, will be cleaned by GC",
 			mlog.Int64("snapshotID", updated.GetId()),
 			mlog.Err(err))
-		return nil
+		return
 	}
 
 	mlog.Info(ctx, "snapshot deleted successfully", mlog.Int64("snapshotID", updated.GetId()))
-	return nil
+	return
 }
 
 type dropSnapshotPlan struct {
@@ -807,7 +819,6 @@ type dropSnapshotPlan struct {
 func (sm *SnapshotMeta) prepareDropSnapshotLocked(
 	ctx context.Context,
 	snapshotID int64,
-	snapshotName string,
 	store *hybridSnapshotStore,
 ) (*dropSnapshotPlan, error) {
 	lock := sm.getPinLock(snapshotID)
@@ -822,10 +833,12 @@ func (sm *SnapshotMeta) prepareDropSnapshotLocked(
 		return nil, nil
 	}
 
-	// Reject if any pin is still active.
-	if activePins := countActivePins(current); activePins > 0 {
-		return nil, merr.WrapErrSnapshotPinned(snapshotName,
-			fmt.Sprintf("%d active pins, unpin before dropping", activePins))
+	// Replicas may still have local readers. Hide the name now and let
+	// the last reader release the generation before closing the drop gate.
+	if countActivePins(current) > 0 {
+		updated := deletingSnapshot(current)
+		_, _, err := sm.saveSnapshotInfoLocked(ctx, current, updated)
+		return nil, err
 	}
 
 	// Non-blocking barrier preventing any new S3 materialization from starting.
@@ -846,6 +859,7 @@ func (sm *SnapshotMeta) prepareDropSnapshotLocked(
 		}
 		if deleted {
 			sm.evictSnapshotLocked(current)
+			store.finishDropGate(snapshotID, true)
 			sm.pinLocks.Remove(current.GetId())
 			return nil, nil
 		}
@@ -871,12 +885,20 @@ func (sm *SnapshotMeta) prepareDropSnapshotLocked(
 			return nil, err
 		}
 		if !stillExists {
+			store.finishDropGate(snapshotID, true)
 			sm.pinLocks.Remove(current.GetId())
 			return nil, nil
 		}
 		updated = persisted
 	}
 
+	if countActivePins(updated) > 0 {
+		sm.pinMu.Lock()
+		sm.swapSnapshotInfoLocked(current, updated)
+		sm.pinMu.Unlock()
+		store.finishDropGate(snapshotID, false)
+		return nil, nil
+	}
 	// Step 3 & 4: Evict from in-memory cache/indexes and rebuild protection
 	// unconditionally (even for TTL=0 or failed-RefIndex snapshots).
 	sm.evictSnapshotFromMemoryLocked(current)
@@ -884,74 +906,47 @@ func (sm *SnapshotMeta) prepareDropSnapshotLocked(
 	return &dropSnapshotPlan{deleting: updated, cancel: gateCancel, done: gateDone}, nil
 }
 
-// DropSnapshotsByCollection deletes all snapshots belonging to a collection.
-// Used during drop collection cascade cleanup. Each snapshot goes through the
-// same delete flow as individual DropSnapshot.
-//
-// Returns the names of snapshots that were successfully dropped so callers
-// (manager layer) can clear per-snapshot metric series. Snapshots that were
-// skipped (pinned, not-found) or failed are NOT included.
-//
-// Note: a concurrent SaveSnapshot between Step 1 (snapshot ID copy) and Step 3 (drop loop)
-// could create a snapshot that is missed by this cascade. The GC orphan detection serves
-// as a fallback to clean up such snapshots.
+func deletingSnapshot(current *datapb.SnapshotInfo) *datapb.SnapshotInfo {
+	updated := cloneSnapshotInfo(current)
+	pruneExpiredPins(updated, time.Now().UnixMilli())
+	updated.State = datapb.SnapshotState_SnapshotStateDeleting
+	return updated
+}
+
+// forgetSnapshot runs under the generation lock, only after its last pin is
+// gone. Never touch the name index here, it may already point to a successor.
+func (sm *SnapshotMeta) forgetSnapshot(id int64) {
+	sm.pinMu.Lock()
+	sm.SnapshotID2Info.Remove(id)
+	sm.SnapshotID2RefIndex.Remove(id)
+	sm.pinMu.Unlock()
+	sm.pinLocks.Remove(id)
+	sm.RebuildAllSegmentProtection()
+}
+
+// DropSnapshotsByCollection retires the generations visible at cascade start.
+// Existing pins retain exactly the same protection as for an individual drop.
 func (sm *SnapshotMeta) DropSnapshotsByCollection(ctx context.Context, collectionID int64) ([]string, error) {
-	// Step 1: Get all snapshot IDs for this collection.
-	// Copy IDs under lock since UniqueSet (raw map) is not thread-safe for concurrent read/write.
 	sm.collectionIndexMu.RLock()
-	snapshotIDs, ok := sm.CollectionID2Snapshots.Get(collectionID)
-	var ids []int64
-	if ok {
-		ids = snapshotIDs.Collect()
-	}
+	snapshotIDs, _ := sm.CollectionID2Snapshots.Get(collectionID)
+	ids := snapshotIDs.Collect()
 	sm.collectionIndexMu.RUnlock()
-	if len(ids) == 0 {
-		mlog.Info(context.TODO(), "no snapshots found for collection, skip")
-		return nil, nil
-	}
 
-	// Step 2: Collect snapshot names before deletion (using copied IDs, safe without lock)
-	var snapshotNames []string
-	for _, id := range ids {
-		if info, exists := sm.SnapshotID2Info.Get(id); exists {
-			snapshotNames = append(snapshotNames, info.GetName())
-		}
-	}
-
-	// Step 3: Delete each snapshot through the standard flow.
-	// DropSnapshot handles pin check internally (with expired-pin cleanup under pinMu).
-	// Pinned snapshots will return error — treat as non-fatal skip.
 	var errs []error
 	var dropped []string
-	for _, name := range snapshotNames {
-		if err := sm.DropSnapshot(ctx, collectionID, name); err != nil {
-			if errors.Is(err, merr.ErrSnapshotPinned) {
-				mlog.Info(context.TODO(), "skip pinned snapshot during collection cleanup, GC will retry after TTL/unpin",
-					mlog.String("snapshotName", name),
-					mlog.Err(err))
-				continue
+	for _, id := range ids {
+		if info, ok := sm.SnapshotID2Info.Get(id); ok {
+			retired, err := sm.dropSnapshot(ctx, collectionID, info.GetName(), id)
+			if err != nil {
+				errs = append(errs, err)
+			} else if retired {
+				dropped = append(dropped, info.GetName())
 			}
-			if errors.Is(err, merr.ErrSnapshotNotFound) {
-				mlog.Info(context.TODO(), "skip not-found snapshot during collection cleanup",
-					mlog.String("snapshotName", name),
-					mlog.Err(err))
-				continue
-			}
-			errs = append(errs, err)
-			mlog.Warn(context.TODO(), "failed to drop snapshot during collection cleanup, continuing",
-				mlog.String("snapshotName", name),
-				mlog.Err(err))
-			continue
 		}
-		dropped = append(dropped, name)
-		mlog.Info(context.TODO(), "dropped snapshot during collection cleanup",
-			mlog.String("snapshotName", name))
 	}
-
 	if len(errs) > 0 {
-		return dropped, merr.WrapErrServiceInternalErr(merr.Combine(errs...), "failed to drop %d/%d snapshots for collection %d", len(errs), len(snapshotNames), collectionID)
+		return dropped, merr.Wrapf(merr.Combine(errs...), "failed to drop %d/%d snapshots for collection %d", len(errs), len(ids), collectionID)
 	}
-
 	return dropped, nil
 }
 
@@ -991,7 +986,7 @@ func (sm *SnapshotMeta) ListSnapshots(ctx context.Context, collectionID int64, p
 		// Iterate only snapshots in this collection
 		snapshotIDs.Range(func(snapshotID int64) bool {
 			info, ok := sm.SnapshotID2Info.Get(snapshotID)
-			if !ok {
+			if !ok || info.GetState() == datapb.SnapshotState_SnapshotStateDeleting {
 				return true // Continue iteration (index inconsistency, skip)
 			}
 
@@ -1014,7 +1009,7 @@ func (sm *SnapshotMeta) ListSnapshots(ctx context.Context, collectionID int64, p
 		// Check partition filter (snapshot contains this partition)
 		partitionMatch := partitionID <= 0 || slices.Contains(info.GetPartitionIds(), partitionID)
 
-		if partitionMatch {
+		if partitionMatch && info.GetState() != datapb.SnapshotState_SnapshotStateDeleting {
 			ret = append(ret, &datapb.SnapshotSummary{
 				Name:        info.GetName(),
 				CreateTs:    info.GetCreateTs(),
@@ -1076,13 +1071,51 @@ func (sm *SnapshotMeta) GetSnapshot(ctx context.Context, collectionID int64, sna
 //     SegmentIDs always populated for new format snapshots)
 //   - error: Error if snapshot not found or S3 read fails
 func (sm *SnapshotMeta) ReadSnapshotData(ctx context.Context, collectionID int64, snapshotName string, includeSegments bool) (*snapshotstorage.SnapshotData, error) {
-	// Step 1: Get snapshot metadata from memory to find S3 location
 	snapshotInfo, err := sm.getSnapshotByName(ctx, collectionID, snapshotName)
 	if err != nil {
 		mlog.Error(ctx, "failed to get snapshot by name", mlog.Err(err))
 		return nil, err
 	}
+	return sm.readSnapshotData(ctx, snapshotInfo, includeSegments)
+}
 
+// ReadSnapshotDataByID reads an exact generation. Only existing holders may
+// access a retired generation while its pins still protect the source files.
+func (sm *SnapshotMeta) ReadSnapshotDataByID(ctx context.Context, collectionID int64, name string, includeSegments bool, id int64) (*snapshotstorage.SnapshotData, error) {
+	info, ok := sm.SnapshotID2Info.Get(id)
+	if !ok || info.GetCollectionId() != collectionID || info.GetName() != name ||
+		(info.GetState() == datapb.SnapshotState_SnapshotStateDeleting && countActivePins(info) == 0) {
+		return nil, merr.WrapErrSnapshotNotFound(name, fmt.Sprintf("snapshot ID %d", id))
+	}
+	return sm.readSnapshotData(ctx, info, includeSegments)
+}
+
+// snapshotForPin never resolves a positive pin by name, even on failure.
+// A legacy job without a pin retains the old name lookup.
+func (sm *SnapshotMeta) snapshotForPin(ctx context.Context, collectionID int64, name string, pinID int64) (*datapb.SnapshotInfo, error) {
+	if pinID == 0 {
+		return sm.GetSnapshot(ctx, collectionID, name)
+	}
+	info := sm.activePinSnapshot(pinID)
+	if info != nil && info.GetCollectionId() == collectionID && info.GetName() == name {
+		return info, nil
+	}
+	return nil, merr.WrapErrSnapshotNotFound(name, fmt.Sprintf("snapshot pin %d is no longer active", pinID))
+}
+
+func (sm *SnapshotMeta) ReadSnapshotDataByPin(ctx context.Context, collectionID int64, name string, includeSegments bool, pinID int64) (*snapshotstorage.SnapshotData, error) {
+	if pinID == 0 {
+		return sm.ReadSnapshotData(ctx, collectionID, name, includeSegments)
+	}
+	info, err := sm.snapshotForPin(ctx, collectionID, name, pinID)
+	if err != nil {
+		return nil, err
+	}
+	return sm.readSnapshotData(ctx, info, includeSegments)
+}
+
+func (sm *SnapshotMeta) readSnapshotData(ctx context.Context, snapshotInfo *datapb.SnapshotInfo, includeSegments bool) (*snapshotstorage.SnapshotData, error) {
+	collectionID := snapshotInfo.GetCollectionId()
 	mlog.Info(ctx, "got snapshot from memory before ReadSnapshot",
 		mlog.String("name", snapshotInfo.GetName()),
 		mlog.Int64("id", snapshotInfo.GetId()),
@@ -1198,9 +1231,13 @@ func (sm *SnapshotMeta) getSnapshotByName(ctx context.Context, collectionID int6
 
 	// O(1) lookup from primary index
 	info, ok := sm.SnapshotID2Info.Get(snapshotID)
-	if !ok {
-		// Index inconsistency: clean up orphan name index entry
-		nameMap.Remove(snapshotName)
+	if !ok || info.GetState() == datapb.SnapshotState_SnapshotStateDeleting {
+		// A concurrent create may have reused the name since the first read.
+		sm.collectionIndexMu.Lock()
+		if id, exists := nameMap.Get(snapshotName); exists && id == snapshotID {
+			nameMap.Remove(snapshotName)
+		}
+		sm.collectionIndexMu.Unlock()
 		return nil, merr.WrapErrSnapshotNotFound(snapshotName, fmt.Sprintf("collection %d", collectionID))
 	}
 
@@ -1288,6 +1325,37 @@ func (sm *SnapshotMeta) GetDeletingSnapshots(ctx context.Context) ([]*datapb.Sna
 	return deletingSnapshots, nil
 }
 
+// Serialize the durable claim with pin updates and the materialization intent.
+// Once empty, a deleting generation cannot acquire new pins or start S3 I/O.
+func (sm *SnapshotMeta) claimUnpinnedSnapshot(ctx context.Context, snapshot *datapb.SnapshotInfo, timeout time.Duration) (*datapb.SnapshotInfo, error) {
+	id := snapshot.GetId()
+	lock := sm.getPinLock(id)
+	lock.Lock()
+	defer lock.Unlock()
+	current, err := sm.getStore().claimCleanup(ctx, snapshot, timeout)
+	if current == nil || err != nil {
+		return nil, err
+	}
+	resident, ok := sm.SnapshotID2Info.Get(id)
+	if !ok {
+		sm.pinLocks.Remove(id)
+	} else if resident.GetState() == datapb.SnapshotState_SnapshotStateDeleting && sm.getStore().payloadCatalog == nil {
+		current = resident
+	}
+	if countActivePins(current) > 0 {
+		return nil, nil
+	}
+	if ok && len(current.GetPinIds()) > 0 {
+		updated := deletingSnapshot(current)
+		persisted, exists, err := sm.saveSnapshotInfoLocked(ctx, current, updated)
+		if err != nil || !exists || len(persisted.GetPinIds()) > 0 {
+			return nil, err
+		}
+		current = persisted
+	}
+	return current, nil
+}
+
 // CancelAndCheckMaterializing evicts any stale in-memory cache for a DELETING
 // snapshot under its per-snapshot lock, installs a persistent drop gate so no
 // new materialization can start while GC cleans S3 and MetaKV, cancels any
@@ -1300,7 +1368,7 @@ func (sm *SnapshotMeta) CancelAndCheckMaterializing(snapshotID int64) bool {
 	sm.pinMu.RLock()
 	current, ok := sm.SnapshotID2Info.Get(snapshotID)
 	sm.pinMu.RUnlock()
-	if ok {
+	if ok && current.GetState() != datapb.SnapshotState_SnapshotStateDeleting {
 		sm.evictSnapshotFromMemoryLocked(current)
 	}
 	return sm.getStore().cancelAndCheckMaterializing(snapshotID)
@@ -1321,7 +1389,7 @@ func (sm *SnapshotMeta) cleanupSnapshot(ctx context.Context, snapshot *datapb.Sn
 	id := snapshot.GetId()
 	store.opLocks.Lock(id)
 	defer store.opLocks.Unlock(id)
-	current, err := store.claimCleanup(ctx, snapshot, pendingTimeout)
+	current, err := sm.claimUnpinnedSnapshot(ctx, snapshot, pendingTimeout)
 	if err != nil || current == nil {
 		return false, err
 	}
@@ -1337,6 +1405,12 @@ func (sm *SnapshotMeta) cleanupSnapshot(ctx context.Context, snapshot *datapb.Sn
 	}
 	if err := store.deleteRecords(ctx, current); err != nil {
 		return false, err
+	}
+	if sm.SnapshotID2Info.Contain(id) {
+		lock := sm.getPinLock(id)
+		lock.Lock()
+		sm.forgetSnapshot(id)
+		lock.Unlock()
 	}
 	if isMetaKV {
 		store.finishDropGate(id, true)
@@ -1361,7 +1435,7 @@ func (sm *SnapshotMeta) prepareMaterialization(ctx context.Context, id int64) (*
 	lock.Lock()
 	defer lock.Unlock()
 	current, exists := sm.SnapshotID2Info.Get(id)
-	if !exists || current.GetState() == datapb.SnapshotState_SnapshotStateDeleting {
+	if !exists || (current.GetState() == datapb.SnapshotState_SnapshotStateDeleting && countActivePins(current) == 0) {
 		return nil, false, merr.WrapErrSnapshotNotFound(fmt.Sprint(id), "snapshot not found")
 	}
 	if current.GetStorageMode() == datapb.SnapshotStorageMode_SnapshotStorageModeObjectStorage || current.GetS3Materialized() {
@@ -1383,13 +1457,13 @@ func (sm *SnapshotMeta) prepareMaterialization(ctx context.Context, id int64) (*
 // This should be called after inserting into the primary indexes (snapshotID2Info and snapshotID2RefIndex).
 func (sm *SnapshotMeta) addToSecondaryIndexes(snapshotInfo *datapb.SnapshotInfo) {
 	// Add to name index (per-collection, thread-safe via ConcurrentMap)
+	sm.collectionIndexMu.Lock()
+	defer sm.collectionIndexMu.Unlock()
 	collID := snapshotInfo.GetCollectionId()
 	nameMap, _ := sm.SnapshotName2ID.GetOrInsert(collID, typeutil.NewConcurrentMap[string, UniqueID]())
 	nameMap.Insert(snapshotInfo.GetName(), snapshotInfo.GetId())
 
 	// Add to collection index (requires lock since UniqueSet is not thread-safe)
-	sm.collectionIndexMu.Lock()
-	defer sm.collectionIndexMu.Unlock()
 
 	collectionID := snapshotInfo.GetCollectionId()
 	snapshotIDs, ok := sm.CollectionID2Snapshots.Get(collectionID)
@@ -1404,19 +1478,21 @@ func (sm *SnapshotMeta) addToSecondaryIndexes(snapshotInfo *datapb.SnapshotInfo)
 	sm.updateSnapshotCountMetricLocked(collectionID, snapshotIDs.Len())
 }
 
-// removeFromSecondaryIndexes removes a snapshot from the secondary indexes (name and collection).
-// This should be called when removing from the primary indexes (snapshotID2Info and snapshotID2RefIndex).
+// removeFromSecondaryIndexes hides the name and collection listing while
+// leaving the ID and reference index available to existing readers.
 func (sm *SnapshotMeta) removeFromSecondaryIndexes(snapshotInfo *datapb.SnapshotInfo) {
 	// Remove from name index (per-collection, thread-safe via ConcurrentMap).
 	// Do NOT remove empty nameMap to avoid TOCTOU race with concurrent addToSecondaryIndexes.
+	sm.collectionIndexMu.Lock()
+	defer sm.collectionIndexMu.Unlock()
 	collID := snapshotInfo.GetCollectionId()
 	if nameMap, ok := sm.SnapshotName2ID.Get(collID); ok {
-		nameMap.Remove(snapshotInfo.GetName())
+		if id, exists := nameMap.Get(snapshotInfo.GetName()); exists && id == snapshotInfo.GetId() {
+			nameMap.Remove(snapshotInfo.GetName())
+		}
 	}
 
 	// Remove from collection index (requires lock since UniqueSet is not thread-safe)
-	sm.collectionIndexMu.Lock()
-	defer sm.collectionIndexMu.Unlock()
 
 	collectionID := snapshotInfo.GetCollectionId()
 	snapshotIDs, ok := sm.CollectionID2Snapshots.Get(collectionID)
@@ -1664,14 +1740,48 @@ func (sm *SnapshotMeta) IsBuildIDGCBlocked(collectionID, buildID int64) bool {
 	return sm.buildIDReferencedByGC.Contain(buildID)
 }
 
-func (sm *SnapshotMeta) adoptCommittedSnapshot(committed *datapb.SnapshotInfo, segmentIDs, buildIDs []int64) {
-	if committed == nil {
-		return
+// RetainedManifests returns the exact manifest paths of every published
+// generation, including hidden ones with active pins. LOB files can be shared
+// across segments, so an incomplete inventory blocks the entire sweep.
+func (sm *SnapshotMeta) RetainedManifests() (map[int64][]string, uint64, bool) {
+	sm.SegmentProtectionMu.RLock()
+	defer sm.SegmentProtectionMu.RUnlock()
+	if sm.gcBlockedCollections.Len() != 0 || len(sm.pendingProtections) > 0 {
+		return nil, 0, false
 	}
+	paths := make(map[int64][]string)
+	complete := true
+	sm.SnapshotID2RefIndex.Range(func(_ int64, refs *SnapshotRefIndex) bool {
+		refs.mu.RLock()
+		defer refs.mu.RUnlock()
+		if refs.loadState != RefIndexStateLoaded {
+			complete = false
+			return false
+		}
+		for segmentID, manifest := range refs.manifests {
+			paths[segmentID] = append(paths[segmentID], manifest)
+		}
+		return true
+	})
+	return paths, sm.manifestGeneration, complete
+}
+
+// ManifestGenerationMatches revalidates a queued LOB deletion under the
+// snapshot GC guard. Newly published snapshots require a fresh mark phase.
+func (sm *SnapshotMeta) ManifestGenerationMatches(generation uint64) bool {
+	sm.SegmentProtectionMu.RLock()
+	defer sm.SegmentProtectionMu.RUnlock()
+	return sm.manifestGeneration == generation && sm.gcBlockedCollections.Len() == 0 && len(sm.pendingProtections) == 0
+}
+
+func (sm *SnapshotMeta) adoptCommittedSnapshot(data *snapshotstorage.SnapshotData) {
+	committed, segmentIDs, buildIDs := data.SnapshotInfo, data.SegmentIDs, data.BuildIDs
+	refs := NewSnapshotRefIndex()
+	refs.SetLoaded(segmentIDs, buildIDs, data.StorageManifests...)
 	sm.SegmentProtectionMu.Lock()
 	defer sm.SegmentProtectionMu.Unlock()
 	sm.SnapshotID2Info.Insert(committed.GetId(), committed)
-	sm.SnapshotID2RefIndex.Insert(committed.GetId(), NewLoadedSnapshotRefIndex(segmentIDs, buildIDs))
+	sm.SnapshotID2RefIndex.Insert(committed.GetId(), refs)
 	sm.addToSecondaryIndexes(committed)
 	// Register both compaction protection (TTL-bound) and GC protection (unconditional)
 	// for the referenced segments/buildIDs. Must run for ANY snapshot, including those
@@ -1764,6 +1874,7 @@ func (sm *SnapshotMeta) RegisterSnapshotProtection(
 
 func (sm *SnapshotMeta) registerReferencesLocked(protectionUntil uint64, segmentIDs, buildIDs []int64) {
 	// GC protection (unconditional) — runs for every snapshot, TTL=0 included.
+	sm.manifestGeneration++
 	for _, segID := range segmentIDs {
 		sm.segmentReferencedByGC.Insert(segID)
 	}
@@ -1819,6 +1930,7 @@ func (sm *SnapshotMeta) registerSnapshotProtectionLocked(info *datapb.SnapshotIn
 func (sm *SnapshotMeta) RebuildAllSegmentProtection() {
 	sm.SegmentProtectionMu.Lock()
 	defer sm.SegmentProtectionMu.Unlock()
+	sm.manifestGeneration++
 
 	// Reset all protection state — the rebuild produces a complete, consistent snapshot.
 	// NOTE: snapshotPendingCollections is intentionally NOT reset here. It is a short-lived
@@ -1944,6 +2056,9 @@ func (sm *SnapshotMeta) getPinLock(snapshotID UniqueID) *sync.Mutex {
 func (sm *SnapshotMeta) swapSnapshotInfoLocked(old, updated *datapb.SnapshotInfo) {
 	sm.ensurePinMaps()
 	sm.SnapshotID2Info.Insert(updated.GetId(), updated)
+	if updated.GetState() == datapb.SnapshotState_SnapshotStateDeleting && old.GetState() != updated.GetState() {
+		sm.removeFromSecondaryIndexes(updated)
+	}
 	delete(sm.pinSyncRequired, updated.GetId())
 	// Reconcile reverse index: any pinID present in old but not in new is removed,
 	// any pinID present in new is inserted. Small lists — linear diff is fine.
@@ -2077,22 +2192,30 @@ func (sm *SnapshotMeta) HasActivePins(ctx context.Context, collectionID int64, s
 // yet expired. Takes pinMu.RLock just long enough to read the SnapshotInfo
 // pointer — no etcd IO under lock.
 func (sm *SnapshotMeta) IsPinActive(pinID int64) bool {
+	return sm.activePinSnapshot(pinID) != nil
+}
+
+// Resolve the reverse index and immutable snapshot pointer under the same
+// lock. This also covers Deleting generations retained during reload.
+func (sm *SnapshotMeta) activePinSnapshot(pinID int64) *datapb.SnapshotInfo {
 	if pinID <= 0 {
-		return false
+		return nil
 	}
 	sm.ensurePinMaps()
+	sm.pinMu.RLock()
+	defer sm.pinMu.RUnlock()
 	snapshotID, ok := sm.pinID2SnapshotID.Get(pinID)
 	if !ok {
-		return false
+		return nil
 	}
-	sm.pinMu.RLock()
 	current, exists := sm.SnapshotID2Info.Get(snapshotID)
-	sm.pinMu.RUnlock()
 	if !exists || !slices.Contains(current.GetPinIds(), pinID) {
-		return false
+		return nil
 	}
-	expireAt, hasExpiry := current.GetPinExpireAtMs()[pinID]
-	return !hasExpiry || expireAt <= 0 || expireAt >= time.Now().UnixMilli()
+	if expireAt := current.GetPinExpireAtMs()[pinID]; expireAt > 0 && expireAt < time.Now().UnixMilli() {
+		return nil
+	}
+	return current
 }
 
 // countActivePins returns the number of non-expired pins on a snapshot.
@@ -2142,11 +2265,17 @@ func (sm *SnapshotMeta) UnpinSnapshot(ctx context.Context, pinID int64) (int64, 
 		return 0, "", 0, nil
 	}
 
+	// A retired name may already label a successor's gauge. This includes
+	// an idempotent unpin that lost the race for the generation lock.
+	name := current.GetName()
+	if current.GetState() == datapb.SnapshotState_SnapshotStateDeleting {
+		name = ""
+	}
 	// Pin may have been removed by a concurrent cleanExpired / Drop between
 	// the reverse index lookup and the per-snapshot lock acquisition.
 	if !slices.Contains(current.GetPinIds(), pinID) {
 		sm.pinID2SnapshotID.Remove(pinID)
-		return current.GetCollectionId(), current.GetName(), countActivePins(current), nil
+		return current.GetCollectionId(), name, countActivePins(current), nil
 	}
 
 	updated := cloneSnapshotInfo(current)
@@ -2176,7 +2305,7 @@ func (sm *SnapshotMeta) UnpinSnapshot(ctx context.Context, pinID int64) (int64, 
 		mlog.Int64("pinID", pinID),
 		mlog.Int("pinCount", len(updated.GetPinIds())),
 		mlog.Int("activePins", active))
-	return updated.GetCollectionId(), updated.GetName(), active, nil
+	return updated.GetCollectionId(), name, active, nil
 }
 
 // cleanExpiredPinsForCollection removes expired pins from snapshots of a
@@ -2221,38 +2350,14 @@ func (sm *SnapshotMeta) cleanExpiredPinsForSnapshot(ctx context.Context, snapsho
 	lock.Lock()
 	defer lock.Unlock()
 
-	sm.pinMu.RLock()
 	current, exists := sm.SnapshotID2Info.Get(snapshotID)
-	sm.pinMu.RUnlock()
-	if !exists || len(current.GetPinIds()) == 0 {
+	if !exists || len(current.GetPinIds()) == 0 || current.GetState() == datapb.SnapshotState_SnapshotStateDeleting {
 		return current, false
-	}
-
-	var expired []int64
-	for _, pinID := range current.GetPinIds() {
-		expireAt, hasExpiry := current.GetPinExpireAtMs()[pinID]
-		if hasExpiry && expireAt > 0 && expireAt < now {
-			expired = append(expired, pinID)
-		}
-	}
-	if len(expired) == 0 {
-		return current, false
-	}
-
-	expiredSet := make(map[int64]struct{}, len(expired))
-	for _, pid := range expired {
-		expiredSet[pid] = struct{}{}
 	}
 	updated := cloneSnapshotInfo(current)
-	newPinIds := make([]int64, 0, len(updated.PinIds)-len(expired))
-	for _, pid := range updated.PinIds {
-		if _, isExpired := expiredSet[pid]; !isExpired {
-			newPinIds = append(newPinIds, pid)
-		}
-	}
-	updated.PinIds = newPinIds
-	for _, pid := range expired {
-		delete(updated.PinExpireAtMs, pid)
+	expired := pruneExpiredPins(updated, now)
+	if expired == 0 {
+		return current, false
 	}
 
 	persisted, stillExists, err := sm.saveSnapshotInfoLocked(ctx, current, updated)
@@ -2269,9 +2374,22 @@ func (sm *SnapshotMeta) cleanExpiredPinsForSnapshot(ctx context.Context, snapsho
 	mlog.Info(ctx, "cleaned expired pins from snapshot",
 		mlog.String("name", updated.GetName()),
 		mlog.Int64("collectionID", updated.GetCollectionId()),
-		mlog.Int("expiredCount", len(expired)),
+		mlog.Int("expiredCount", expired),
 		mlog.Int("remainingPins", len(updated.GetPinIds())))
 	return updated, true
+}
+
+// pruneExpiredPins mutates only a private clone. Expiry zero is permanent.
+func pruneExpiredPins(info *datapb.SnapshotInfo, now int64) int {
+	before := len(info.PinIds)
+	info.PinIds = slices.DeleteFunc(info.PinIds, func(id int64) bool {
+		if expires := info.PinExpireAtMs[id]; expires > 0 && expires < now {
+			delete(info.PinExpireAtMs, id)
+			return true
+		}
+		return false
+	})
+	return before - len(info.PinIds)
 }
 
 // generatePinID generates a cryptographically random positive int64 that

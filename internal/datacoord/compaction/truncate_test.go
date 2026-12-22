@@ -2,6 +2,7 @@ package compaction
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -28,8 +29,7 @@ func TestPendingTruncateBlocksCompaction(t *testing.T) {
 	defer tr.cancel()
 	active := true
 	defer mockey.Mock(broadcast.HasPendingBroadcast).To(func(collectionID int64, types ...message.MessageType) bool {
-		require.Equal(t, []message.MessageType{message.MessageTypeTruncateCollection}, types)
-		return active && collectionID == id
+		return active && collectionID == id && slices.Contains(types, message.MessageTypeTruncateCollection)
 	}).Build().UnPatch()
 
 	coll := collections[id]
@@ -136,4 +136,85 @@ func TestCompactionRechecksCollectionAfterTruncate(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	_, _, _, _, err = single.TriggerOneCollection(canceled, id, false)
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestPendingSnapshotDefersCompaction(t *testing.T) {
+	ctx := t.Context()
+	const id int64 = 1001
+	m, im, collections := buildTestMetaWithCandidateGroups(t, 1, datapb.SegmentLevel_L1)
+	_, alloc := newIncrementingRootCoordAllocator(t)
+	handler := meta.NewMockHandlerWithMeta(m)
+	recorder := &recordingInspector{}
+	tr := NewCompactionTrigger(m, im, recorder, alloc, handler, index.NewTestVersionManager())
+	defer tr.cancel()
+
+	active := true
+	defer mockey.Mock(broadcast.HasPendingBroadcast).To(func(collectionID int64, types ...message.MessageType) bool {
+		return active && collectionID == id && slices.Contains(types, message.MessageTypeCreateSnapshot)
+	}).Build().UnPatch()
+	require.True(t, policy.HasPendingSnapshot(id))
+	require.False(t, policy.HasPendingTruncate(id))
+	require.False(t, policy.IsCollectionAutoCompactionEnabled(collections[id]))
+	for _, force := range []bool{true, false} {
+		require.NoError(t, tr.handleSignal(NewCompactionSignal().WithCollectionID(id).WithIsForce(force)))
+	}
+	require.Empty(t, recorder.snapshot())
+	for _, typ := range []datapb.CompactionType{datapb.CompactionType_MixCompaction, datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_ClusteringCompaction} {
+		require.ErrorIs(t, enqueueCompaction(ctx, recorder, &datapb.CompactionTask{CollectionID: id, Type: typ}), merr.ErrCompactionPlanConflict)
+	}
+	l0 := policy.NewL0CompactionPolicy(m, alloc)
+	views, _, err := l0.TriggerOneCollection(ctx, id)
+	require.NoError(t, err)
+	require.Empty(t, views)
+	views, _, err = policy.NewForceMergeCompactionPolicy(m, im, alloc, handler).TriggerOneCollection(ctx, id, 1024)
+	require.NoError(t, err)
+	require.Empty(t, views)
+	views, _, err = policy.NewClusteringCompactionPolicy(m, nil, nil, alloc, handler).TriggerOneCollection(ctx, id, true)
+	require.NoError(t, err)
+	require.Empty(t, views)
+	single := policy.NewSingleCompactionPolicy(m, im, alloc, handler)
+	views, _, visible, _, err := single.TriggerOneCollection(ctx, id, false)
+	require.NoError(t, err)
+	require.Empty(t, views)
+	require.Empty(t, visible)
+	seg := m.SelectSegments(ctx, meta.WithCollection(id))[0]
+	require.Nil(t, single.TriggerSegmentSortCompaction(ctx, seg.GetID()))
+	_, err = (&Inspector{meta: m}).admitCompactionTask(&datapb.CompactionTask{
+		CollectionID: id, Type: datapb.CompactionType_SortCompaction, InputSegments: []int64{seg.GetID()},
+	})
+	require.ErrorIs(t, err, merr.ErrCompactionPlanConflict)
+	active = false
+	require.NoError(t, tr.handleSignal(NewCompactionSignal().WithCollectionID(id).WithIsForce(true)))
+	require.NotEmpty(t, recorder.snapshot())
+}
+
+func TestPendingSnapshotAllowsPrivateSort(t *testing.T) {
+	ctx := t.Context()
+	const id int64 = 1001
+	m, im, _ := buildTestMetaWithCandidateGroups(t, 1, datapb.SegmentLevel_L1)
+	key := Params.DataCoordCfg.EnableSortCompaction.Key
+	require.NoError(t, Params.Save(key, "true"))
+	t.Cleanup(func() { Params.Reset(key) })
+	_, alloc := newIncrementingRootCoordAllocator(t)
+	single := policy.NewSingleCompactionPolicy(m, im, alloc, meta.NewMockHandlerWithMeta(m))
+	visible := m.SelectSegments(ctx, meta.WithCollection(id))[0].Clone()
+	visible.IsSorted = false
+	private := visible.Clone()
+	private.ID++
+	private.IsInvisible = true
+	m.Segments.SetSegment(visible.ID, visible)
+	m.Segments.SetSegment(private.ID, private)
+
+	pending := true
+	defer mockey.Mock(broadcast.HasPendingBroadcast).To(func(collectionID int64, types ...message.MessageType) bool {
+		return pending && collectionID == id && slices.Contains(types, message.MessageTypeCreateSnapshot)
+	}).Build().UnPatch()
+	_, invisibleSort, visibleSort, _, err := single.TriggerOneCollection(ctx, id, false)
+	require.NoError(t, err)
+	require.Len(t, invisibleSort, 1)
+	require.Empty(t, visibleSort)
+	require.NotNil(t, single.TriggerSegmentSortCompaction(ctx, private.ID))
+	require.Nil(t, single.TriggerSegmentSortCompaction(ctx, visible.ID))
+	pending = false
+	require.NotNil(t, single.TriggerSegmentSortCompaction(ctx, visible.ID))
 }

@@ -74,6 +74,8 @@ type CollectionInfo struct {
 	// partition may share it with a Dropping one; the live one wins.
 	PartitionIDsByName map[string]int64
 	VChannelNames      []string
+	// LastTruncateTimeTicks holds the most recent completed local cut per shard.
+	LastTruncateTimeTicks map[string]uint64
 	// Properties holds the collection properties in RootCoord's order,
 	// as describe reports them.
 	Properties     []*commonpb.KeyValuePair

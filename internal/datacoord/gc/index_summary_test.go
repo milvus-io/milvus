@@ -165,7 +165,7 @@ func TestSummaryGCProtectsManifestWithoutResidentBuild(t *testing.T) {
 	}
 	read := mockey.Mock(packed.GetManifestIndexInfosAsync).Return([]packed.ManifestIndexInfo{entry}, nil).Build()
 	defer read.UnPatch()
-	reclaim := gc.newIndexFileReclaimChecker(ctx)
+	reclaim := gc.fileProtection().newIndexFileReclaimChecker(ctx)
 	require.False(t, reclaim(path.Join(entry.Path, "index"), 1, 3, 5))
 	require.True(t, reclaim(path.Join(entry.Path, "obsolete"), 1, 3, 5))
 	require.True(t, reclaim(path.Join(base, "_index/6/1/orphan"), 1, 3, 6))
@@ -180,7 +180,7 @@ func TestSummaryGCProtectsManifestWithoutResidentBuild(t *testing.T) {
 	read.UnPatch()
 	read = mockey.Mock(packed.GetManifestIndexInfosAsync).Return(nil, merr.ErrServiceUnavailable).Build()
 	defer read.UnPatch()
-	reclaim = gc.newIndexFileReclaimChecker(ctx)
+	reclaim = gc.fileProtection().newIndexFileReclaimChecker(ctx)
 	require.False(t, reclaim(path.Join(entry.Path, "index"), 1, 3, 5))
 	require.False(t, reclaim(path.Join(base, "_index/6/1/orphan"), 1, 3, 6))
 }
@@ -216,7 +216,7 @@ func TestSummaryGCRefreshesSegmentAfterTaskRetirement(t *testing.T) {
 	}).Build()
 	defer read.UnPatch()
 	gc := NewGarbageCollector(mt, meta.NewMockHandler(), GcTestDomainOption(dm, GcOption{Cli: cm}))
-	require.False(t, gc.newIndexFileReclaimChecker(t.Context())(path.Join(entry.Path, "index"), 1, 3, 5))
+	require.False(t, gc.fileProtection().newIndexFileReclaimChecker(t.Context())(path.Join(entry.Path, "index"), 1, 3, 5))
 }
 
 func TestSummaryGCLoadsFileDetailsExplicitly(t *testing.T) {
@@ -255,10 +255,10 @@ func TestSummaryGCLoadsFileDetailsExplicitly(t *testing.T) {
 			}).Build()
 			defer read.UnPatch()
 			removed := 0
-			remove := mockey.Mock((*GarbageCollector).RemoveObjectFiles).To(func(_ *GarbageCollector, _ context.Context, files map[string]struct{}) error {
+			remove := mockey.Mock((*GarbageCollector).RemoveObjectFiles).To(func(_ *GarbageCollector, _ context.Context, files map[string]struct{}, _ func() bool) error {
 				removed++
 				if hasArtifact {
-					require.Equal(t, map[string]struct{}{path.Join(entry.Path, "index"): {}}, files)
+					require.Contains(t, files, path.Join(entry.Path, "index"))
 				} else {
 					require.Empty(t, files)
 				}
@@ -289,7 +289,12 @@ func TestSummaryGCLoadsFileDetailsExplicitly(t *testing.T) {
 			} else {
 				require.Len(t, dm.IndexMeta.GetAllSegmentIndexSummaries(3), 1, "unresolved or undeleted files must retain inventory for retry")
 			}
-			require.False(t, dm.IndexMeta.HasBuildInfo(5))
+			require.Equal(t, scenario == "remove failure", dm.IndexMeta.HasBuildInfo(5))
+			if scenario == "remove failure" {
+				tombstone, _ := dm.IndexMeta.GetIndexJob(5)
+				require.True(t, tombstone.IsDeleted)
+				require.Empty(t, mt.GetSegment(t.Context(), 3).GetIndexSummaries())
+			}
 		})
 	}
 }
@@ -314,7 +319,7 @@ func TestSummaryGCRechecksPinAfterTaskLookup(t *testing.T) {
 	defer lookup.UnPatch()
 
 	gc := &GarbageCollector{Meta: mt, Option: GcTestDomainOption(dm, GcOption{})}
-	reclaim := gc.newIndexFileReclaimChecker(ctx)
+	reclaim := gc.fileProtection().newIndexFileReclaimChecker(ctx)
 	require.False(t, reclaim("files/insert_log/1/2/3/_index/5/1/index", 1, 3, 5))
 	require.False(t, reclaim("files/insert_log/1/2/3/_index/5/1/index", 1, 3, 5))
 	require.Equal(t, 1, lookup.Times())
@@ -345,7 +350,7 @@ func TestSummaryGCRetiresDroppedIndexReadinessBeforeFileRemoval(t *testing.T) {
 		}).Build()
 	defer discover.UnPatch()
 	remove := mockey.Mock((*GarbageCollector).RemoveDroppedSegmentFiles).To(
-		func(_ *GarbageCollector, _ context.Context, _ *meta.SegmentInfo, files map[string]struct{}) error {
+		func(_ *GarbageCollector, _ context.Context, _ *meta.SegmentInfo, files map[string]struct{}, _ func() bool) error {
 			require.Contains(t, files, "index")
 			require.Empty(t, im.GetIndexedSegments(1, []int64{3}, []int64{100, 101}))
 			return merr.ErrServiceUnavailable

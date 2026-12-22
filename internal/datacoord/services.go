@@ -2276,7 +2276,7 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 		return merr.Status(err), nil
 	}
 
-	mlog.Info(context.TODO(), "receive CreateSnapshot request", mlog.String("name", req.GetName()),
+	mlog.Info(ctx, "receive CreateSnapshot request", mlog.String("name", req.GetName()),
 		mlog.String("description", req.GetDescription()),
 		mlog.Int64("compactionProtectionSeconds", req.GetCompactionProtectionSeconds()))
 
@@ -2297,10 +2297,10 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	// other error (etcd timeout, decode failure, ctx cancel) — those must surface
 	// rather than be silently swallowed by falling through to the broadcast path.
 	if _, err := s.snapshotManager.GetSnapshot(ctx, req.GetCollectionId(), req.GetName()); err == nil {
-		mlog.Warn(context.TODO(), "CreateSnapshot failed: snapshot name already exists in collection")
+		mlog.Warn(ctx, "CreateSnapshot failed: snapshot name already exists in collection")
 		return merr.Status(merr.WrapErrParameterInvalidMsg("snapshot name %s already exists in collection %d", req.GetName(), req.GetCollectionId())), nil
 	} else if !errors.Is(err, merr.ErrSnapshotNotFound) {
-		mlog.Warn(context.TODO(), "CreateSnapshot: failed to check snapshot existence", mlog.Err(err))
+		mlog.Warn(ctx, "CreateSnapshot: failed to check snapshot existence", mlog.Err(err))
 		return merr.Status(err), nil
 	}
 
@@ -2309,11 +2309,11 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	// handler.GetCollection, which retries a miss for a bounded time.
 	coll, err := s.handler.GetCollection(ctx, req.GetCollectionId())
 	if err != nil {
-		mlog.Warn(context.TODO(), "CreateSnapshot failed to resolve collection", mlog.Err(err))
+		mlog.Warn(ctx, "CreateSnapshot failed to resolve collection", mlog.Err(err))
 		return merr.Status(err), nil
 	}
 	if coll == nil {
-		mlog.Warn(context.TODO(), "CreateSnapshot: collection not found")
+		mlog.Warn(ctx, "CreateSnapshot: collection not found")
 		return merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionId())), nil
 	}
 	dbName := coll.DatabaseName
@@ -2350,7 +2350,7 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 		if !collectionCreated() {
 			recordDuration = false
 		}
-		mlog.Warn(context.TODO(), "CreateSnapshot failed to start broadcast", mlog.Err(err))
+		mlog.Warn(ctx, "CreateSnapshot failed to start broadcast", mlog.Err(err))
 		return merr.Status(err), nil
 	}
 	defer broadcaster.Close()
@@ -2362,7 +2362,7 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	// can no longer generate a valid snapshot.
 	if !s.meta.GetCollection(req.GetCollectionId()).IsCreated() {
 		recordDuration = false
-		mlog.Warn(context.TODO(), "CreateSnapshot: collection not found after lock")
+		mlog.Warn(ctx, "CreateSnapshot: collection not found after lock")
 		return merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionId())), nil
 	}
 	// A restore of the snapshot would copy the rows without the writes of the
@@ -2377,27 +2377,22 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	// ErrSnapshotNotFound as "good to proceed"; surface every other error.
 	if _, err := s.snapshotManager.GetSnapshot(ctx, req.GetCollectionId(), req.GetName()); err == nil {
 		recordDuration = false
-		mlog.Warn(context.TODO(), "CreateSnapshot failed: snapshot name already exists in collection")
+		mlog.Warn(ctx, "CreateSnapshot failed: snapshot name already exists in collection")
 		return merr.Status(merr.WrapErrParameterInvalidMsg("snapshot name %s already exists in collection %d", req.GetName(), req.GetCollectionId())), nil
 	} else if !errors.Is(err, merr.ErrSnapshotNotFound) {
-		mlog.Warn(context.TODO(), "CreateSnapshot: failed to re-check snapshot existence after lock", mlog.Err(err))
+		mlog.Warn(ctx, "CreateSnapshot: failed to re-check snapshot existence after lock", mlog.Err(err))
 		return merr.Status(err), nil
 	}
 
-	// Pre-allocate a stable snapshot ID before broadcasting so WAL ACK retries
-	// and post-restart replays converge idempotently on the exact same catalog key
-	// under KeyNotExist CAS.
-	var snapshotID int64
-	if s.allocator != nil {
-		snapshotID, err = s.allocator.AllocID(ctx)
-		if err != nil {
-			mlog.Warn(ctx, "CreateSnapshot failed to allocate snapshot ID", mlog.Err(err))
-			return merr.Status(err), nil
-		}
+	if err := s.validateSnapshotBases(ctx, req.GetCollectionId()); err != nil {
+		return merr.Status(err), nil
+	}
+	snapshotID, err := s.allocator.AllocID(ctx)
+	if err != nil {
+		return merr.Status(err), nil
 	}
 
-	// Business-channel Acks prove L1/L0 persistence through each snapshot fence.
-	// Broadcast CreateSnapshot message via DDL framework.
+	// Replicas use the primary's generation ID and their own shard-local cuts.
 	if _, err := broadcaster.Broadcast(ctx, message.NewCreateSnapshotMessageBuilderV2().
 		WithHeader(&message.CreateSnapshotMessageHeader{
 			CollectionId:                req.GetCollectionId(),
@@ -2407,15 +2402,14 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 			SnapshotId:                  snapshotID,
 		}).
 		WithBody(&message.CreateSnapshotMessageBody{}).
-		WithBroadcast(coll.VChannelNames, message.OptBuildBroadcastAckSyncUp()).
-		WithUnreplicable().
+		WithBroadcast(coll.VChannelNames, message.OptBuildBroadcastAckBarrier()).
 		MustBuildBroadcast(),
 	); err != nil {
-		mlog.Error(context.TODO(), "CreateSnapshot broadcast failed", mlog.Err(err))
+		mlog.Error(ctx, "CreateSnapshot broadcast failed", mlog.Err(err))
 		return merr.Status(err), nil
 	}
 
-	mlog.Info(context.TODO(), "CreateSnapshot completed successfully")
+	mlog.Info(ctx, "CreateSnapshot completed successfully")
 	status = metrics.SuccessLabel
 	return merr.Success(), nil
 }
@@ -2475,17 +2469,17 @@ func (s *Server) DropSnapshot(ctx context.Context, req *datapb.DropSnapshotReque
 	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
 		return merr.Status(err), nil
 	}
-	mlog.Info(context.TODO(), "receive DropSnapshot request")
+	mlog.Info(ctx, "receive DropSnapshot request")
 
 	// Check if snapshot exists - if not, return success (idempotent).
 	// Only treat ErrSnapshotNotFound as idempotent success; other errors (etcd timeout,
 	// decode failure, ctx cancel) must surface so they can be retried or reported.
 	if _, err := s.snapshotManager.GetSnapshot(ctx, req.GetCollectionId(), req.GetName()); err != nil {
 		if errors.Is(err, merr.ErrSnapshotNotFound) {
-			mlog.Info(context.TODO(), "DropSnapshot: snapshot not found, returning success (idempotent)")
+			mlog.Info(ctx, "DropSnapshot: snapshot not found, returning success (idempotent)")
 			return merr.Success(), nil
 		}
-		mlog.Warn(context.TODO(), "DropSnapshot: failed to check snapshot existence", mlog.Err(err))
+		mlog.Warn(ctx, "DropSnapshot: failed to check snapshot existence", mlog.Err(err))
 		return merr.Status(err), nil
 	}
 
@@ -2498,11 +2492,11 @@ func (s *Server) DropSnapshot(ctx context.Context, req *datapb.DropSnapshotReque
 	// retries a miss briefly in case RootCoord has not applied the collection.
 	coll, err := s.handler.GetCollection(ctx, req.GetCollectionId())
 	if err != nil {
-		mlog.Warn(context.TODO(), "DropSnapshot failed to resolve collection", mlog.Err(err))
+		mlog.Warn(ctx, "DropSnapshot failed to resolve collection", mlog.Err(err))
 		return merr.Status(err), nil
 	}
 	if coll == nil {
-		mlog.Warn(context.TODO(), "DropSnapshot: collection not found")
+		mlog.Warn(ctx, "DropSnapshot: collection not found")
 		return merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionId())), nil
 	}
 	dbName := coll.DatabaseName
@@ -2517,41 +2511,31 @@ func (s *Server) DropSnapshot(ctx context.Context, req *datapb.DropSnapshotReque
 		message.NewExclusiveSnapshotNameResourceKey(req.GetCollectionId(), req.GetName()),
 	)
 	if err != nil {
-		mlog.Error(context.TODO(), "DropSnapshot failed to start broadcast", mlog.Err(err))
+		mlog.Error(ctx, "DropSnapshot failed to start broadcast", mlog.Err(err))
 		return merr.Status(err), nil
 	}
 	defer broadcaster.Close()
 
 	// Double-check after acquiring lock - another goroutine may have dropped it.
-	if _, err := s.snapshotManager.GetSnapshot(ctx, req.GetCollectionId(), req.GetName()); err != nil {
+	info, err := s.snapshotManager.GetSnapshot(ctx, req.GetCollectionId(), req.GetName())
+	if err != nil {
 		if errors.Is(err, merr.ErrSnapshotNotFound) {
-			mlog.Info(context.TODO(), "DropSnapshot: snapshot not found after lock, returning success (idempotent)")
+			mlog.Info(ctx, "DropSnapshot: snapshot not found after lock, returning success (idempotent)")
 			return merr.Success(), nil
 		}
-		mlog.Warn(context.TODO(), "DropSnapshot: failed to re-check snapshot existence after lock", mlog.Err(err))
+		mlog.Warn(ctx, "DropSnapshot: failed to re-check snapshot existence after lock", mlog.Err(err))
 		return merr.Status(err), nil
 	}
 
-	// Pre-flight pin check UNDER the broadcast lock.
-	//
-	// Why it must be under the lock: PinSnapshotData acquires the same
-	// (collectionID, snapshotName) resource key in shared mode. Because we
-	// hold the key in EXCLUSIVE mode here, no concurrent Pin can add new pins
-	// between this check and the ack callback execution — the pin count we
-	// observe now is authoritative for the rest of this broadcast. This closes
-	// the race that would otherwise let a Pin slip in, cause the ack callback
-	// to observe ErrSnapshotPinned, and trigger retry-forever (holding this
-	// very lock → throughput deadlock on the snapshot control plane).
-	//
-	// Rejecting here (instead of in the ack callback) means clients get a
-	// synchronous, non-retrying error and the broadcast is never initiated.
+	// Primary admission holds the same name key as PinSnapshotData.
+	// Replicas can still have their own active readers when the drop arrives.
 	pinned, err := s.snapshotManager.HasActivePins(ctx, req.GetCollectionId(), req.GetName())
 	if err != nil {
-		mlog.Warn(context.TODO(), "DropSnapshot: failed to check active pins", mlog.Err(err))
+		mlog.Warn(ctx, "DropSnapshot: failed to check active pins", mlog.Err(err))
 		return merr.Status(err), nil
 	}
 	if pinned {
-		mlog.Warn(context.TODO(), "DropSnapshot rejected: snapshot has active pins")
+		mlog.Warn(ctx, "DropSnapshot rejected: snapshot has active pins")
 		return merr.Status(merr.WrapErrSnapshotPinned(req.GetName(), "active pins exist, unpin before dropping")), nil
 	}
 
@@ -2559,18 +2543,18 @@ func (s *Server) DropSnapshot(ctx context.Context, req *datapb.DropSnapshotReque
 	if _, err := broadcaster.Broadcast(ctx, message.NewDropSnapshotMessageBuilderV2().
 		WithHeader(&message.DropSnapshotMessageHeader{
 			Name:         req.GetName(),
+			SnapshotId:   info.GetId(),
 			CollectionId: req.GetCollectionId(),
 		}).
 		WithBody(&message.DropSnapshotMessageBody{}).
-		WithUnreplicable().
 		WithControlChannelBroadcast().
 		MustBuildBroadcast(),
 	); err != nil {
-		mlog.Error(context.TODO(), "DropSnapshot broadcast failed", mlog.Err(err))
+		mlog.Error(ctx, "DropSnapshot broadcast failed", mlog.Err(err))
 		return merr.Status(err), nil
 	}
 
-	mlog.Info(context.TODO(), "DropSnapshot completed successfully")
+	mlog.Info(ctx, "DropSnapshot completed successfully")
 	return merr.Success(), nil
 }
 

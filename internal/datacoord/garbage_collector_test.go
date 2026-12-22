@@ -138,7 +138,7 @@ func TestGarbageCollector_recycleDroppedSegments_SnapshotReference(t *testing.T)
 	}).Build()
 	defer mock8.UnPatch()
 
-	mock9 := mockey.Mock((*gc.GarbageCollector).RemoveObjectFiles).To(func(gcx *gc.GarbageCollector, ctx context.Context, logs map[string]struct{}) error {
+	mock9 := mockey.Mock((*gc.GarbageCollector).RemoveObjectFiles).To(func(gcx *gc.GarbageCollector, ctx context.Context, logs map[string]struct{}, _ func() bool) error {
 		return nil
 	}).Build()
 	defer mock9.UnPatch()
@@ -255,7 +255,7 @@ func TestGarbageCollector_recycleUnusedSegIndexes_SnapshotReference(t *testing.T
 	defer mock6.UnPatch()
 
 	removeCallCount := 0
-	mock7 := mockey.Mock((*gc.GarbageCollector).RemoveObjectFiles).To(func(gcx *gc.GarbageCollector, ctx context.Context, logs map[string]struct{}) error {
+	mock7 := mockey.Mock((*gc.GarbageCollector).RemoveObjectFiles).To(func(gcx *gc.GarbageCollector, ctx context.Context, logs map[string]struct{}, _ func() bool) error {
 		removeCallCount++
 		return nil
 	}).Build()
@@ -1471,7 +1471,7 @@ func TestGarbageCollector_recycleDroppedSegments_V3(t *testing.T) {
 
 	// Mock removeObjectFiles for V1 segment
 	mockRemoveObjectFiles := mockey.Mock((*gc.GarbageCollector).RemoveObjectFiles).To(
-		func(gcx *gc.GarbageCollector, ctx context.Context, logs map[string]struct{}) error {
+		func(gcx *gc.GarbageCollector, ctx context.Context, logs map[string]struct{}, _ func() bool) error {
 			removeObjectFilesCalled = true
 			return nil
 		}).Build()

@@ -115,7 +115,7 @@ func TestSnapshotManager_CreateSnapshot_Success(t *testing.T) {
 
 	// Mock snapshotMeta methods using mockey
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found") // Name doesn't exist
+		return nil, merr.WrapErrSnapshotNotFound(name) // Name doesn't exist
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -278,7 +278,7 @@ func TestSnapshotManager_CreateSnapshot_WithCompactionProtection(t *testing.T) {
 	mockHandler.EXPECT().GenSnapshot(mock.Anything, int64(100), mock.Anything).Return(snapshotData, nil).Once()
 
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -350,7 +350,7 @@ func TestSnapshotManager_CreateSnapshot_AllocatorError(t *testing.T) {
 
 	// Mock snapshotMeta.GetSnapshot to return not found
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -388,7 +388,7 @@ func TestSnapshotManager_CreateSnapshot_GenSnapshotError(t *testing.T) {
 
 	// Mock snapshotMeta.GetSnapshot to return not found
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -428,7 +428,7 @@ func TestSnapshotManager_CreateSnapshot_SaveError(t *testing.T) {
 
 	// Mock snapshotMeta methods
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -470,7 +470,7 @@ func TestSnapshotManager_CreateSnapshot_ClearsSnapshotPendingOnGenSnapshotError(
 	mockHandler.EXPECT().GenSnapshot(mock.Anything, int64(100), mock.Anything).Return(nil, expectedErr).Once()
 
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -508,7 +508,7 @@ func TestSnapshotManager_CreateSnapshot_ClearsSnapshotPendingOnSaveError(t *test
 	mockHandler.EXPECT().GenSnapshot(mock.Anything, int64(100), mock.Anything).Return(snapshotData, nil).Once()
 
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -561,7 +561,7 @@ func TestSnapshotManager_CreateSnapshot_PendingHeldEvenWithoutLongTermProtection
 	mockHandler.EXPECT().GenSnapshot(mock.Anything, int64(100), mock.Anything).Return(snapshotData, nil).Once()
 
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -604,7 +604,7 @@ func TestSnapshotManager_CreateSnapshot_ClearsSnapshotPendingOnAllocError(t *tes
 	mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(0), expectedErr).Once()
 
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -1448,7 +1448,7 @@ func TestRestoreSnapshot_ValidationFailsCloseBroadcasterBeforeRollback(t *testin
 	defer mUnpin.UnPatch()
 
 	// Mock ReadSnapshotData
-	m1 := mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(&snapshotstorage.SnapshotData{
+	m1 := mockey.Mock((*SnapshotMeta).ReadSnapshotDataByPin).Return(&snapshotstorage.SnapshotData{
 		SnapshotInfo: &datapb.SnapshotInfo{Name: "snap1"},
 		Segments:     []*datapb.SegmentDescription{},
 		Indexes:      nil,
@@ -1540,7 +1540,7 @@ func TestRestoreSnapshot_ValidationFailsRollbackAlsoFails(t *testing.T) {
 	mUnpin := mockey.Mock((*SnapshotMeta).UnpinSnapshot).Return(int64(0), "", 0, nil).Build()
 	defer mUnpin.UnPatch()
 
-	m1 := mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(&snapshotstorage.SnapshotData{
+	m1 := mockey.Mock((*SnapshotMeta).ReadSnapshotDataByPin).Return(&snapshotstorage.SnapshotData{
 		SnapshotInfo: &datapb.SnapshotInfo{Name: "snap1"},
 		Segments:     []*datapb.SegmentDescription{},
 	}, nil).Build()
@@ -1609,7 +1609,7 @@ func TestRestoreSnapshot_ValidationPassesThenBroadcastSucceeds(t *testing.T) {
 		}).Build()
 	defer mUnpin.UnPatch()
 
-	m1 := mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(&snapshotstorage.SnapshotData{
+	m1 := mockey.Mock((*SnapshotMeta).ReadSnapshotDataByPin).Return(&snapshotstorage.SnapshotData{
 		SnapshotInfo: &datapb.SnapshotInfo{Name: "snap1"},
 		Segments:     []*datapb.SegmentDescription{},
 	}, nil).Build()
@@ -1699,7 +1699,7 @@ func TestRestoreSnapshot_PinTTLReadFromParamtable(t *testing.T) {
 	defer mUnpin.UnPatch()
 
 	// Fail early so we only exercise Phase 0.
-	mRead := mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(nil, errors.New("stop here")).Build()
+	mRead := mockey.Mock((*SnapshotMeta).ReadSnapshotDataByPin).Return(nil, merr.ErrServiceNotReady).Build()
 	defer mRead.UnPatch()
 
 	sm := &Manager{
@@ -1749,7 +1749,7 @@ func TestRestoreSnapshot_FailurePathUnpinsWithCorrectPinID(t *testing.T) {
 	defer mUnpin.UnPatch()
 
 	// Fail in Phase 1 (ReadSnapshotData) so the defer executes the pin release.
-	m1 := mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(nil, errors.New("read failed")).Build()
+	m1 := mockey.Mock((*SnapshotMeta).ReadSnapshotDataByPin).Return(nil, merr.ErrServiceNotReady).Build()
 	defer m1.UnPatch()
 
 	sm := &Manager{
@@ -1800,7 +1800,7 @@ func TestRestoreSnapshot_PostPhase2FailurePathsUnpinAndRollback(t *testing.T) {
 			name: "restore_collection_fails",
 			setup: func() []*mockey.Mocker {
 				m := []*mockey.Mocker{
-					mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(&snapshotstorage.SnapshotData{SnapshotInfo: &datapb.SnapshotInfo{Name: "s"}}, nil).Build(),
+					mockey.Mock((*SnapshotMeta).ReadSnapshotDataByPin).Return(&snapshotstorage.SnapshotData{SnapshotInfo: &datapb.SnapshotInfo{Name: "s"}}, nil).Build(),
 					mockey.Mock((*Manager).validateCMEKCompatibility).Return(nil).Build(),
 					mockey.Mock((*Manager).RestoreCollection).Return(int64(0), errors.New("rc fail")).Build(),
 				}
@@ -1813,7 +1813,7 @@ func TestRestoreSnapshot_PostPhase2FailurePathsUnpinAndRollback(t *testing.T) {
 			name: "restore_indexes_fails",
 			setup: func() []*mockey.Mocker {
 				return []*mockey.Mocker{
-					mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(&snapshotstorage.SnapshotData{SnapshotInfo: &datapb.SnapshotInfo{Name: "s"}}, nil).Build(),
+					mockey.Mock((*SnapshotMeta).ReadSnapshotDataByPin).Return(&snapshotstorage.SnapshotData{SnapshotInfo: &datapb.SnapshotInfo{Name: "s"}}, nil).Build(),
 					mockey.Mock((*Manager).validateCMEKCompatibility).Return(nil).Build(),
 					mockey.Mock((*Manager).RestoreCollection).Return(int64(200), nil).Build(),
 					mockey.Mock((*Manager).RestoreIndexes).Return(errors.New("idx fail")).Build(),
@@ -1900,7 +1900,7 @@ func TestRestoreSnapshot_AllocIDFailureUnpinsAndRollsBack(t *testing.T) {
 		}).Build()
 	defer mUnpin.UnPatch()
 
-	m1 := mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(&snapshotstorage.SnapshotData{
+	m1 := mockey.Mock((*SnapshotMeta).ReadSnapshotDataByPin).Return(&snapshotstorage.SnapshotData{
 		SnapshotInfo: &datapb.SnapshotInfo{Name: "s"},
 	}, nil).Build()
 	defer m1.UnPatch()
@@ -2198,7 +2198,7 @@ func TestRestoreSnapshot_StartBroadcasterFailureUnpinsAndRollsBack(t *testing.T)
 		}).Build()
 	defer mUnpin.UnPatch()
 
-	m1 := mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(&snapshotstorage.SnapshotData{
+	m1 := mockey.Mock((*SnapshotMeta).ReadSnapshotDataByPin).Return(&snapshotstorage.SnapshotData{
 		SnapshotInfo: &datapb.SnapshotInfo{Name: "s"},
 	}, nil).Build()
 	defer m1.UnPatch()
@@ -3691,12 +3691,19 @@ func TestSnapshotExportManager_SubmitDurableJob(t *testing.T) {
 		assert.False(t, unpinCalled, "must not release source pin while catalog presence of job is still uncertain")
 	})
 
-	t.Run("prepareWorkerRequest rejects missing or expired source pin", func(t *testing.T) {
+	t.Run("prepareWorkerRequest resolves only the held generation", func(t *testing.T) {
 		nowMs := time.Now().UnixMilli()
 		for _, tc := range []struct {
 			name string
 			info *datapb.SnapshotInfo
 		}{
+			{
+				name: "active pin on a retired generation",
+				info: &datapb.SnapshotInfo{
+					Id: 1, CollectionId: 100, Name: "snapshot-1", S3Location: "files/snapshots/100/metadata/1.json",
+					State: datapb.SnapshotState_SnapshotStateDeleting, PinIds: []int64{7001},
+				},
+			},
 			{
 				name: "missing pin",
 				info: &datapb.SnapshotInfo{Id: 1, CollectionId: 100, Name: "snapshot-1", S3Location: "files/snapshots/100/metadata/1.json"},
@@ -3714,8 +3721,15 @@ func TestSnapshotExportManager_SubmitDurableJob(t *testing.T) {
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).Return(tc.info, nil).Build()
-				defer mockGetSnapshot.UnPatch()
+				sm := CreateTestSnapshotMeta(t)
+				t.Cleanup(sm.Close)
+				sm.pinMu.Lock()
+				sm.swapSnapshotInfoLocked(nil, tc.info)
+				sm.pinMu.Unlock()
+				InsertTestSnapshot(sm, &datapb.SnapshotInfo{
+					Id: 2, CollectionId: 100, Name: "snapshot-1", S3Location: "files/snapshots/100/metadata/2.json",
+					State: datapb.SnapshotState_SnapshotStateCommitted,
+				}, nil, nil)
 				job := &snapshotExportJobView{
 					record: &datapb.ExportSnapshotJob{
 						JobId:        9001,
@@ -3729,8 +3743,14 @@ func TestSnapshotExportManager_SubmitDurableJob(t *testing.T) {
 				}
 				meta, err := NewSnapshotExportMeta(context.Background(), newSnapshotExportCatalogFake(job))
 				require.NoError(t, err)
-				manager := newSnapshotExportManagerWithWorkers(t, context.Background(), meta, &Manager{snapshotMeta: &SnapshotMeta{}})
-				_, err = manager.prepareWorkerRequest(context.Background(), job)
+				manager := newSnapshotExportManagerWithWorkers(t, t.Context(), meta, &Manager{snapshotMeta: sm})
+				prepared, err := manager.prepareWorkerRequest(t.Context(), job)
+				if tc.info.GetState() == datapb.SnapshotState_SnapshotStateDeleting {
+					require.NoError(t, err)
+					require.EqualValues(t, 1, prepared.record.GetCopyRequest().GetSnapshotId())
+					require.Equal(t, tc.info.GetS3Location(), prepared.record.GetCopyRequest().GetSnapshotMetadataPath())
+					return
+				}
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), "pin 7001 is no longer active")
 			})
@@ -6154,7 +6174,7 @@ func TestRestoreSnapshot_ConcurrentTargetAdmission(t *testing.T) {
 					return 0, "", 0, nil
 				}).Build()
 			defer mUnpin.UnPatch()
-			mRead := mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(snapshotData, nil).Build()
+			mRead := mockey.Mock((*SnapshotMeta).ReadSnapshotDataByPin).Return(snapshotData, nil).Build()
 			defer mRead.UnPatch()
 			mCMEK := mockey.Mock((*Manager).validateCMEKCompatibility).Return(nil).Build()
 			defer mCMEK.UnPatch()
@@ -6519,7 +6539,7 @@ func TestRestoreSnapshot_PinOwnershipOnFailure(t *testing.T) {
 			defer mPin.UnPatch()
 			mUnpin := mockey.Mock((*SnapshotMeta).UnpinSnapshot).Return(int64(100), "snap", 0, tc.unpinErr).Build()
 			defer mUnpin.UnPatch()
-			mRead := mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(createTestSnapshotDataForMeta(), nil).Build()
+			mRead := mockey.Mock((*SnapshotMeta).ReadSnapshotDataByPin).Return(createTestSnapshotDataForMeta(), nil).Build()
 			defer mRead.UnPatch()
 			mCMEK := mockey.Mock((*Manager).validateCMEKCompatibility).Return(tc.cmekErr).Build()
 			defer mCMEK.UnPatch()

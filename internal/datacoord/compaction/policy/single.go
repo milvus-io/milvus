@@ -116,6 +116,9 @@ func (policy *SingleCompactionPolicy) TriggerSegmentSortCompaction(
 		log.Warn(ctx, "fail to apply triggerSegmentSortCompaction, segment not healthy")
 		return nil
 	}
+	if !segment.GetIsInvisible() && !segment.GetIsImporting() && HasPendingSnapshot(segment.GetCollectionID()) {
+		return nil
+	}
 	if policy.Meta.SegmentChangeCompactionExclusions(segment.GetCollectionID()).Contain(segmentID) && !policy.Meta.GroupSortCandidates(segment.GetCollectionID())[segmentID] {
 		return nil
 	}
@@ -296,6 +299,10 @@ func (policy *SingleCompactionPolicy) TriggerOneCollection(ctx context.Context, 
 	if err != nil {
 		mlog.Warn(ctx, "failed to apply singleCompactionPolicy, trigger sort compaction failed", mlog.FieldCollectionID(collectionID), mlog.Err(err))
 		return nil, nil, nil, 0, err
+	}
+	// Earlier imports and staged change groups can depend on private sorts.
+	if HasPendingSnapshot(collectionID) {
+		return nil, invisibleSortViews, nil, 0, nil
 	}
 	if !IsCollectionAutoCompactionEnabled(collection) {
 		mlog.RatedInfo(ctx, rate.Limit(20), "collection auto compaction disabled", mlog.FieldCollectionID(collectionID))

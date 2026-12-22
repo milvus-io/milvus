@@ -24,12 +24,12 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 )
 
-func (gc *GarbageCollector) recycleSummaryIndexes(ctx context.Context, io *packed.ManifestIOContext, signal <-chan gcCmd) {
+func (gc *GarbageCollector) recycleSummaryIndexes(ctx context.Context, io *packed.ManifestIOContext, signal <-chan gcCmd, p *fileGCProtection) {
 	for _, segment := range gc.Meta.SelectSegments(ctx) {
 		if ctx.Err() != nil {
 			return
 		}
-		gc.recycleUnusedSegIndexesForSegment(ctx, io, segment.GetID(), gc.Option.IndexMeta.GetAllSegmentIndexSummaries(segment.GetID()), signal)
+		gc.recycleUnusedSegIndexesForSegment(ctx, io, segment.GetID(), gc.Option.IndexMeta.GetAllSegmentIndexSummaries(segment.GetID()), signal, p)
 	}
 	// Tasks may outlive their segment row. Completed artifacts never enter this map.
 	for _, task := range gc.Option.IndexMeta.GetAllSegIndexes() {
@@ -37,7 +37,7 @@ func (gc *GarbageCollector) recycleSummaryIndexes(ctx context.Context, io *packe
 			return
 		}
 		if gc.Meta.GetSegment(ctx, task.SegmentID) == nil {
-			gc.recycleUnusedSegIndexesForSegment(ctx, io, task.SegmentID, []*model.SegmentIndexSummary{model.SummarizeSegmentIndex(task)}, signal)
+			gc.recycleUnusedSegIndexesForSegment(ctx, io, task.SegmentID, []*model.SegmentIndexSummary{model.SummarizeSegmentIndex(task)}, signal, p)
 		}
 	}
 }
@@ -130,7 +130,7 @@ func (gc *GarbageCollector) referencedSummaryBuild(ctx context.Context, cache *i
 // dispatched after the scan has advanced. A pending snapshot owns its selected
 // revisions until its durable pins are installed.
 func (gc *GarbageCollector) guardIndexGC(collectionID int64) (func(), bool) {
-	if gc.Option.SnapshotMeta == nil || !gc.Option.IndexMeta.UsesSegmentSummaries() {
+	if gc.Option.SnapshotMeta == nil {
 		return func() {}, true
 	}
 	return gc.Option.SnapshotMeta.TryGuardIndexGC(collectionID)

@@ -15,8 +15,8 @@ All broadcast messages implicitly carry **SharedCluster** via the Broadcaster.
 | CreateIndex | Broadcast: CChannel. `KV` (primary key): VChannels + CChannel (AckSyncUp) | Yes (data VChannels only, so only `KV`) | SharedDBName + ExclusiveCollectionName |
 | AlterIndex | Broadcast: CChannel | No | SharedDBName + ExclusiveCollectionName |
 | DropIndex | Broadcast: CChannel. Header `index_type=KV`: VChannels + CChannel | Yes (data VChannels only, so only `KV`) | SharedDBName + ExclusiveCollectionName |
-| CreateSnapshot | Broadcast: All Collection VChannels + CChannel (AckSyncUp) | Yes | SharedDBName + ExclusiveCollectionName + ExclusiveSnapshotName |
-| DropSnapshot | Broadcast: CChannel | No | ExclusiveSnapshotName |
+| CreateSnapshot | Broadcast: All Collection VChannels + CChannel (BARRIER) | Yes | SharedDBName + ExclusiveCollectionName + ExclusiveSnapshotName |
+| DropSnapshot | Broadcast: CChannel | No | SharedDBName + ExclusiveCollectionName + ExclusiveSnapshotName |
 | RestoreSnapshot | Broadcast: target VChannels + CChannel (AckSyncUp); legacy messages CChannel-only | Yes (VChannel) | SharedDBName + ExclusiveCollectionName |
 | DropSnapshotsByCollection | Broadcast: CChannel | No | SharedDBName + SharedCollectionName |
 | Import | Broadcast: VChannels + CChannel | No | SharedDBName + ExclusiveCollectionName |
@@ -45,8 +45,8 @@ All broadcast messages implicitly carry **SharedCluster** via the Broadcaster.
   - A DropIndex whose `index_ids` hold the primary key index, or that drops all indexes of a collection that has one, carries `index_type=KV` and goes to every VChannel. The StreamingNode clears `pk_index` and closes the index.
   - `AlterIndex` on a `KV` index is rejected (`ParameterInvalid`).
   - The control-channel copy of both messages takes the shared lock. See [primary key index DDL](../../../design-docs/design_docs/primary-key-index/ddl.md).
-- **CreateSnapshot**: Broadcasts to all collection VChannels plus CChannel with AckSyncUp. Flushes earlier L1/L0 data and uses each business channel's message position as the snapshot cut.
-- **DropSnapshot** / **DropSnapshotsByCollection**: Deletes collection snapshots. CChannel-only.
+- **CreateSnapshot** allocates a snapshot ID on the primary. Each cluster pins its own DataView at each business VChannel's BARRIER ACK. AckAll publishes a local snapshot under that ID. A replay of the same committed generation succeeds without regenerating it.
+- **DropSnapshot** targets the generation ID captured under the name lock. The primary rejects active pins before broadcasting. A replica with local readers hides the name immediately and keeps the deleting generation by ID until the last pin expires or is released. **DropSnapshotsByCollection** retires each visible generation the same way during the CChannel drop callback.
 - **RestoreSnapshot**: Restores a collection through target VChannels plus CChannel with AckSyncUp. Legacy messages remain CChannel-only.
 - **Import**: Initiates a bulk import job for a collection through its broadcast callback; CChannel is excluded from the job's data-channel list.
 - **CommitImport** uses durable broadcast checkpoints for per-channel Transform fences before AckAll. AckAll persists those fences on the ImportJob with Committing. For coordinator-owned jobs it publishes imported segment visibility at each business VChannel's own append TimeTick, then persists Completed. The broadcast task retries failures. New jobs carry `commit_by_coordinator=true` and do not require a StreamingNode Flush or per-channel commit RPC. Legacy messages keep the per-channel RPC before BroadcastAckModule Ack and the counter-based checker completion.
@@ -77,7 +77,10 @@ behavior, and standalone Delete keeps its namespace routing. See the
 
 ## Replication Compatibility
 
-Current producers explicitly mark these collection-scoped broadcast messages with `Unreplicable` (`_ur`): CreateSnapshot, DropSnapshot, RestoreSnapshot, BatchUpdateManifest, RefreshExternalCollection, and ManualFlush. Replication skips the concrete marked messages instead of classifying the whole message type as permanently unsupported, so newly generated messages can become replicable later by no longer setting `_ur`.
+New CreateSnapshot and DropSnapshot messages replicate with a stable `snapshot_id`.
+Legacy records with `Unreplicable` (`_ur`) remain skipped. On local replay a zero
+ID uses the original allocation or name lookup. RestoreSnapshot,
+BatchUpdateManifest, RefreshExternalCollection and ManualFlush still set `_ur`.
 
 ## Data Lifecycle Ordering Invariants
 

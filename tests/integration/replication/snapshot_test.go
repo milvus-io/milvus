@@ -1,0 +1,322 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package replication
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"golang.org/x/sync/errgroup"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
+	"github.com/milvus-io/milvus/internal/metastore"
+	datacatalog "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
+	streamingcatalog "github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
+	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metric"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/tests/integration"
+	"github.com/milvus-io/milvus/tests/integration/cluster"
+)
+
+type snapshotReplica struct {
+	*cluster.MiniClusterV3
+	config  *commonpb.MilvusCluster
+	catalog *datacatalog.Catalog
+}
+
+func newSnapshotReplica(t *testing.T, ctx context.Context) *snapshotReplica {
+	t.Helper()
+	port := strconv.Itoa(funcutil.GetAvailablePort())
+	c := cluster.NewMiniClusterV3(ctx, cluster.WithMetricsPorts(), cluster.WithExtraEnv(map[string]string{
+		"PROXY_PORT": port, "PROXY_INTERNALPORT": strconv.Itoa(funcutil.GetAvailablePort()),
+		"ROOTCOORD_PORT":        strconv.Itoa(funcutil.GetAvailablePort()),
+		"DATACOORD_GC_INTERVAL": "2", "COMMON_SESSION_TTL": "10",
+		"STREAMING_WALBALANCER_BALANCEPOLICY_MINREBALANCEINTERVALTHRESHOLD": "1ms",
+	}))
+	t.Cleanup(c.Stop)
+	root := c.RootPath()
+	// #nosec G204 -- the only variable argument is the test cluster's generated UUID.
+	cmd := exec.CommandContext(ctx, "./bin/milvus", "run", "cdc", "-alias", root)
+	cmd.Dir = os.Getenv(cluster.MilvusWorkDirEnvKey)
+	cmd.Env = append(os.Environ(), "ETCD_ROOTPATH="+root, "ETCD_ENDPOINTS="+strings.Join(c.EtcdCli.Endpoints(), ","),
+		"MSGCHANNEL_CHANNAMEPREFIX_CLUSTER="+root, "MINIO_ROOTPATH="+root, "MQ_TYPE=pulsar",
+		"METRICS_PORT="+strconv.Itoa(funcutil.GetAvailablePort()))
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 10 * time.Second
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		_ = cmd.Wait()
+	})
+	t.Logf("snapshot CDC cluster %s port %s", root, port)
+	return &snapshotReplica{
+		MiniClusterV3: c,
+		config: &commonpb.MilvusCluster{
+			ClusterId:       root,
+			Pchannels:       replicationPChannels(root),
+			ConnectionParam: &commonpb.ConnectionParam{Uri: "http://127.0.0.1:" + port},
+		},
+		catalog: datacatalog.NewCatalog(etcdkv.NewEtcdKV(c.EtcdCli, path.Join(root, "meta")), ""),
+	}
+}
+
+func configureSnapshotReplication(t *testing.T, ctx context.Context, source, target *snapshotReplica) {
+	t.Helper()
+	config := &commonpb.ReplicateConfiguration{
+		Clusters:             []*commonpb.MilvusCluster{source.config, target.config},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{{SourceClusterId: source.RootPath(), TargetClusterId: target.RootPath()}},
+	}
+	var g errgroup.Group
+	for _, c := range []*snapshotReplica{source, target} {
+		g.Go(func() error {
+			resp, err := c.MilvusClient.UpdateReplicateConfiguration(ctx, &milvuspb.UpdateReplicateConfigurationRequest{
+				ReplicateConfiguration: proto.Clone(config).(*commonpb.ReplicateConfiguration),
+			})
+			return merr.CheckRPCCall(resp, err)
+		})
+	}
+	require.NoError(t, g.Wait())
+}
+
+func (r *snapshotReplica) waitForGeneration(t *testing.T, ctx context.Context, id int64, state datapb.SnapshotState) *datapb.SnapshotInfo {
+	t.Helper()
+	var result *datapb.SnapshotInfo
+	require.Eventually(t, func() bool {
+		rows, err := metastore.ListValues[*datapb.SnapshotInfo](ctx, r.catalog, metastore.SnapshotType, nil)
+		if err != nil {
+			return false
+		}
+		for _, row := range rows {
+			if id == 0 && row.GetState() != state || id != 0 && row.GetId() != id {
+				continue
+			}
+			result = row
+			return row.GetState() == state
+		}
+		return state == datapb.SnapshotState_SnapshotStateUnknown
+	}, time.Minute, 100*time.Millisecond, "cluster %s snapshot %d state %s", r.RootPath(), id, state)
+	return result
+}
+
+// Crash only the test's replica coordinator once a shard checkpoint has
+// actually reached etcd. Recovery must reattach it before the first GC pass.
+func (r *snapshotReplica) restartAtSnapshotBarrier(t *testing.T, ctx context.Context, create func() error) {
+	t.Helper()
+	watchCtx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	prefix := path.Join(r.RootPath(), "meta", streamingcatalog.BroadcastTaskPrefix) + "/"
+	watch := r.EtcdCli.Watch(watchCtx, prefix, clientv3.WithPrefix(), clientv3.WithCreatedNotify())
+	require.True(t, (<-watch).Created)
+	var request errgroup.Group
+	request.Go(create)
+	for response := range watch {
+		require.NoError(t, response.Err())
+		for _, event := range response.Events {
+			task := &streamingpb.BroadcastTask{}
+			require.NoError(t, proto.Unmarshal(event.Kv.Value, task))
+			if task.GetState() != streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED {
+				continue
+			}
+			msg := message.NewBroadcastMutableMessageBeforeAppend(task.Message.Payload, task.Message.Properties)
+			if msg.MessageType() != message.MessageTypeCreateSnapshot {
+				continue
+			}
+			require.True(t, message.IsAckBarrier(msg))
+			for _, checkpoint := range task.GetAckedCheckpoints() {
+				if checkpoint.GetAckDataVersion() == nil {
+					continue
+				}
+				_ = r.DefaultMixCoord().Kill()
+				require.False(t, r.DefaultMixCoord().IsWorking())
+				persisted, err := r.EtcdCli.Get(ctx, string(event.Kv.Key))
+				require.NoError(t, err)
+				require.Len(t, persisted.Kvs, 1)
+				require.NoError(t, proto.Unmarshal(persisted.Kvs[0].Value, task))
+				require.Equal(t, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED, task.GetState())
+				t.Logf("restarting %s with persisted CreateSnapshot ACK %v", r.RootPath(), checkpoint.GetAckDataVersion())
+				// Kill leaves a lease behind. Process discovery dials the first
+				// address it sees, so wait for the dead coordinator to disappear.
+				session := path.Join(r.RootPath(), "meta/session/mixcoord")
+				require.Eventually(t, func() bool {
+					resp, err := r.EtcdCli.Get(ctx, session)
+					return err == nil && len(resp.Kvs) == 0
+				}, time.Minute, 100*time.Millisecond)
+				replacement := r.AddMixCoord(cluster.WithoutWaitForReady())
+				readyCtx, cancelReady := context.WithTimeout(ctx, time.Minute)
+				defer cancelReady()
+				_, err = replacement.GetClient(readyCtx)
+				require.NoError(t, err)
+				require.NoError(t, request.Wait())
+				return
+			}
+		}
+	}
+	require.NoError(t, request.Wait())
+	t.Fatal("no replicated snapshot checkpoint observed")
+}
+
+// Physical channels, manifests and segment IDs belong to the local cluster.
+// The logical shard index identifies the matching cut on the other cluster.
+func (r *snapshotReplica) readCut(t *testing.T, ctx context.Context, info *datapb.SnapshotInfo) [2]int64 {
+	t.Helper()
+	data, err := snapshotstorage.NewSnapshotReader(r.ChunkManager).ReadSnapshot(ctx, info.GetS3Location(), true)
+	require.NoError(t, err)
+	require.Equal(t, info.GetId(), data.SnapshotInfo.GetId())
+	require.True(t, data.SnapshotInfo.GetReplicable())
+	require.NotEmpty(t, data.Segments)
+	var rows [2]int64
+	shards := make(map[string]int)
+	for _, cut := range data.SnapshotInfo.GetChannelSeekPositions() {
+		_, collection, shard, err := funcutil.ParseVChannel(cut.GetChannelName())
+		require.NoError(t, err)
+		require.Equal(t, info.GetCollectionId(), collection)
+		require.Positive(t, cut.GetTimestamp())
+		require.GreaterOrEqual(t, shard, 0)
+		require.Less(t, shard, len(rows))
+		shards[cut.GetChannelName()] = shard
+	}
+	require.Len(t, shards, len(rows))
+	for _, seg := range data.Segments {
+		require.Contains(t, seg.GetManifestPath(), r.RootPath())
+		require.Contains(t, shards, seg.GetChannelName())
+		rows[shards[seg.GetChannelName()]] += seg.GetNumOfRows()
+	}
+	t.Logf("cluster %s snapshot %d rows by shard %v", r.RootPath(), info.GetId(), rows)
+	return rows
+}
+
+func TestSnapshotReplicationWithPinnedSecondary(t *testing.T) {
+	paramtable.Init()
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
+	t.Cleanup(cancel)
+	a, b := newSnapshotReplica(t, ctx), newSnapshotReplica(t, ctx)
+	configureSnapshotReplication(t, ctx, a, b)
+	const collection = "snapshot_cdc"
+	const name = "replicated_cut"
+	schema, err := proto.Marshal(integration.ConstructSchema(collection, 8, false))
+	require.NoError(t, err)
+	status, err := a.MilvusClient.CreateCollection(ctx, &milvuspb.CreateCollectionRequest{CollectionName: collection, Schema: schema, ShardsNum: 2})
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	insert := func(start int64) error {
+		result, err := a.MilvusClient.Insert(ctx, &milvuspb.InsertRequest{
+			CollectionName: collection, NumRows: 256,
+			FieldsData: []*schemapb.FieldData{
+				integration.NewInt64FieldDataWithStart(integration.Int64Field, 256, start),
+				integration.NewFloatVectorFieldData(integration.FloatVecField, 256, 8),
+			},
+		})
+		return merr.CheckRPCCall(result, err)
+	}
+	require.NoError(t, insert(1))
+	description, err := a.MilvusClient.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{CollectionName: collection})
+	require.NoError(t, merr.CheckRPCCall(description, err))
+	flush, err := a.MilvusClient.Flush(ctx, &milvuspb.FlushRequest{CollectionNames: []string{collection}})
+	require.NoError(t, merr.CheckRPCCall(flush, err))
+	require.NoError(t, insert(257))
+	create := &milvuspb.CreateSnapshotRequest{CollectionName: collection, Name: name}
+	drop := &milvuspb.DropSnapshotRequest{CollectionName: collection, Name: name}
+	var group errgroup.Group
+	group.Go(func() error { return insert(513) })
+	group.Go(func() error {
+		resp, err := a.MilvusClient.CreateIndex(ctx, &milvuspb.CreateIndexRequest{
+			CollectionName: collection, FieldName: integration.FloatVecField, IndexName: "v",
+			ExtraParams: integration.ConstructIndexParam(8, integration.IndexFaissIDMap, metric.L2),
+		})
+		return merr.CheckRPCCall(resp, err)
+	})
+	group.Go(func() error {
+		resp, err := a.MilvusClient.ManualCompaction(ctx, &milvuspb.ManualCompactionRequest{CollectionID: description.GetCollectionID()})
+		return merr.CheckRPCCall(resp, err)
+	})
+	group.Go(func() error {
+		resp, err := a.MilvusClient.CreateSnapshot(ctx, create)
+		return merr.CheckRPCCall(resp, err)
+	})
+	require.NoError(t, group.Wait())
+	first := a.waitForGeneration(t, ctx, 0, datapb.SnapshotState_SnapshotStateCommitted)
+	require.Positive(t, first.GetId())
+	second := b.waitForGeneration(t, ctx, first.GetId(), datapb.SnapshotState_SnapshotStateCommitted)
+	require.Equal(t, first.GetCollectionId(), second.GetCollectionId())
+	require.NotEqual(t, first.GetS3Location(), second.GetS3Location())
+	for _, info := range []*datapb.SnapshotInfo{first, second} {
+		require.True(t, info.GetReplicable())
+		require.Equal(t, name, info.GetName())
+	}
+	rows := a.readCut(t, ctx, first)
+	require.GreaterOrEqual(t, rows[0]+rows[1], int64(512))
+	require.LessOrEqual(t, rows[0]+rows[1], int64(768))
+	require.Equal(t, rows, b.readCut(t, ctx, second))
+
+	// Pin on the current primary, then switch roles. The new primary has no
+	// local pin and its Drop must not wait for the old primary's reader.
+	pin, err := a.MilvusClient.PinSnapshotData(ctx, &milvuspb.PinSnapshotDataRequest{CollectionName: collection, Name: name})
+	require.NoError(t, merr.CheckRPCCall(pin, err))
+	require.Positive(t, pin.GetPinId())
+	status, err = a.MilvusClient.DropSnapshot(ctx, drop)
+	require.ErrorIs(t, merr.CheckRPCCall(status, err), merr.ErrSnapshotPinned)
+	configureSnapshotReplication(t, ctx, b, a)
+	status, err = b.MilvusClient.DropSnapshot(ctx, drop)
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	retired := a.waitForGeneration(t, ctx, first.GetId(), datapb.SnapshotState_SnapshotStateDeleting)
+	require.Equal(t, []int64{pin.GetPinId()}, retired.GetPinIds())
+	require.Equal(t, rows, a.readCut(t, ctx, retired))
+	desc, err := a.MilvusClient.DescribeSnapshot(ctx, &milvuspb.DescribeSnapshotRequest{CollectionName: collection, Name: name})
+	require.ErrorIs(t, merr.CheckRPCCall(desc, err), merr.ErrSnapshotNotFound)
+	a.restartAtSnapshotBarrier(t, ctx, func() error {
+		result, err := b.MilvusClient.CreateSnapshot(ctx, create)
+		return merr.CheckRPCCall(result, err)
+	})
+	successor := b.waitForGeneration(t, ctx, 0, datapb.SnapshotState_SnapshotStateCommitted)
+	require.NotEqual(t, first.GetId(), successor.GetId())
+	replicated := a.waitForGeneration(t, ctx, successor.GetId(), datapb.SnapshotState_SnapshotStateCommitted)
+	latest := b.readCut(t, ctx, successor)
+	require.Equal(t, int64(768), latest[0]+latest[1])
+	require.Equal(t, latest, a.readCut(t, ctx, replicated))
+	retired = a.waitForGeneration(t, ctx, first.GetId(), datapb.SnapshotState_SnapshotStateDeleting)
+	require.Equal(t, []int64{pin.GetPinId()}, retired.GetPinIds())
+	require.Equal(t, rows, a.readCut(t, ctx, retired))
+	status, err = a.MilvusClient.UnpinSnapshotData(ctx, &milvuspb.UnpinSnapshotDataRequest{PinId: pin.GetPinId()})
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	a.waitForGeneration(t, ctx, first.GetId(), datapb.SnapshotState_SnapshotStateUnknown)
+	exists, err := a.ChunkManager.Exist(ctx, first.GetS3Location())
+	require.NoError(t, err)
+	require.False(t, exists)
+	a.waitForGeneration(t, ctx, successor.GetId(), datapb.SnapshotState_SnapshotStateCommitted)
+	status, err = b.MilvusClient.DropSnapshot(ctx, drop)
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	a.waitForGeneration(t, ctx, successor.GetId(), datapb.SnapshotState_SnapshotStateUnknown)
+}

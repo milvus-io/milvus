@@ -27,6 +27,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -122,9 +123,11 @@ func (c *lobManifestCache) Size() int {
 
 // lobGCContext holds context for LOB garbage collection
 type lobGCContext struct {
-	gc            *GarbageCollector
-	cache         *lobManifestCache
-	storageConfig *indexpb.StorageConfig
+	gc                 *GarbageCollector
+	cache              *lobManifestCache
+	storageConfig      *indexpb.StorageConfig
+	protection         dataview.RetainedDataViewProtection
+	snapshotGeneration uint64
 }
 
 // newLOBGCContext creates a new LOB GC context
@@ -203,6 +206,60 @@ func (lobCtx *lobGCContext) collectUsedLOBFiles(ctx context.Context) (typeutil.S
 		}
 	}
 	protected := gc.dataViewCompactionProtection(children)
+	if len(protected.BusyCollections) != 0 {
+		return nil, merr.WrapErrServiceNotReadyMsg("a retained DataView is busy during LOB GC")
+	}
+	lobCtx.protection = protected.RetainedDataViewProtection
+	// The same LOB may be reachable only from an older immutable manifest.
+	// Include both in-flight readers and snapshots which have released their
+	// DataViews after publication. The cache deduplicates repeated revisions.
+	for id, versions := range protected.PinnedManifestVersions {
+		segment := gc.Meta.GetSegment(ctx, id)
+		if segment == nil {
+			return nil, merr.WrapErrServiceNotReadyMsg("missing pinned LOB segment %d", id)
+		}
+		base, current, err := packed.UnmarshalManifestPath(segment.GetManifestPath())
+		if err != nil || base == "" {
+			return nil, merr.WrapErrDataIntegrityMsg("invalid pinned LOB manifest for segment %d", id)
+		}
+		for _, version := range versions {
+			if version > current {
+				return nil, merr.WrapErrServiceNotReadyMsg("LOB manifest for segment %d has not reached %d", id, version)
+			}
+			if err := lobCtx.collectManifestLOBs(ctx, io, id, packed.MarshalManifestPath(base, version), usedFiles); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if sm := gc.Option.SnapshotMeta; sm != nil {
+		manifests, generation, complete := sm.RetainedManifests()
+		if !complete {
+			return nil, merr.WrapErrServiceNotReadyMsg("snapshot manifests unavailable during LOB GC")
+		}
+		lobCtx.snapshotGeneration = generation
+		for id, paths := range manifests {
+			for _, manifest := range paths {
+				if manifest == "" {
+					return nil, merr.WrapErrDataIntegrityMsg("empty snapshot LOB manifest for segment %d", id)
+				}
+				if local, ok := gc.Option.Cli.(*storage.LocalChunkManager); ok {
+					seg := gc.Meta.GetSegment(ctx, id)
+					if seg == nil {
+						return nil, merr.WrapErrServiceNotReadyMsg("missing local snapshot segment %d", id)
+					}
+					var err error
+					manifest, err = meta.NormalizeLocalManifestPath(manifest, local.RootPath(), Params.MinioCfg.RootPath.GetValue(),
+						seg.GetCollectionID(), seg.GetPartitionID(), id)
+					if err != nil {
+						return nil, merr.Wrapf(err, "normalize snapshot LOB manifest for segment %d", id)
+					}
+				}
+				if err := lobCtx.collectManifestLOBs(ctx, io, id, manifest, usedFiles); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
 	for _, segment := range segments {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -229,17 +286,20 @@ func (lobCtx *lobGCContext) collectUsedLOBFiles(ctx context.Context) (typeutil.S
 // Returns error if the manifest cannot be read, so the caller can abort GC
 // and avoid deleting files that may still be referenced.
 func (lobCtx *lobGCContext) collectLOBFilesFromSegment(ctx context.Context, io *packed.ManifestIOContext, segment *meta.SegmentInfo, usedFiles typeutil.Set[string]) error {
+	return lobCtx.collectManifestLOBs(ctx, io, segment.GetID(), segment.GetManifestPath(), usedFiles)
+}
+
+func (lobCtx *lobGCContext) collectManifestLOBs(ctx context.Context, io *packed.ManifestIOContext, segmentID int64, manifestPath string, usedFiles typeutil.Set[string]) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	manifestPath := segment.GetManifestPath()
 	if manifestPath == "" {
 		return nil
 	}
 
 	lobFiles, err := lobCtx.cache.Get(ctx, io, manifestPath, lobCtx.storageConfig)
 	if err != nil {
-		return merr.WrapErrServiceInternalErr(err, "failed to get LOB files from manifest for segment %d (path=%s)", segment.GetID(), manifestPath)
+		return merr.Wrapf(err, "failed to get LOB files from manifest for segment %d (path=%s)", segmentID, manifestPath)
 	}
 
 	for _, lobFile := range lobFiles {
@@ -314,6 +374,17 @@ func (lobCtx *lobGCContext) removeOrphanLOBFiles(ctx context.Context, orphanFile
 	for _, file := range orphanFiles {
 		filePath := file.FilePath
 		future := lobCtx.gc.Option.RemoveObjectPool.Submit(func() (struct{}, error) {
+			release, ok := lobCtx.gc.guardIndexGC(-1)
+			if !ok {
+				return struct{}{}, nil
+			}
+			defer release()
+			if !lobCtx.protection.CoversPins(-1) {
+				return struct{}{}, nil
+			}
+			if sm := lobCtx.gc.Option.SnapshotMeta; sm != nil && !sm.ManifestGenerationMatches(lobCtx.snapshotGeneration) {
+				return struct{}{}, nil
+			}
 			if err := lobCtx.gc.Option.Cli.Remove(ctx, filePath); err != nil {
 				mlog.Warn(ctx, "failed to remove orphan LOB file",
 					mlog.String("filePath", filePath),
