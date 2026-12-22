@@ -159,7 +159,9 @@ offsets and supplies bounded plaintext ranges. Other index families can use
 the same single-file API with their own layouts.
 
 In-tree implementations provide an [`inverted::InvertedBackend<Key>`](../../../internal/core/thirdparty/avocet/include/internal/avocet/inverted/backend.h).
-Only library initialization and tests use `inverted::detail::RegisterInvertedBackend<Key>`.
+The application archive contains backend lookup. Only in-tree backends and
+tests link the [registration implementation](../../../internal/core/thirdparty/avocet/src/inverted/backend_registration.cpp).
+They call `inverted::detail::RegisterInvertedBackend<Key>` during initialization.
 The first lookup for a key type freezes its registry, even on a miss.
 Empty or duplicate IDs, null implementations and late registrations fail.
 The registry retains registered backends for the lifetime of the process.

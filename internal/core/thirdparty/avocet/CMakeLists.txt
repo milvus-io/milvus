@@ -37,10 +37,19 @@ endif()
 option(AVOCET_BUILD_TESTS "Build Avocet tests" OFF)
 if(AVOCET_BUILD_TESTS)
     enable_testing()
+    if(UNIX AND CMAKE_NM)
+        add_test(NAME avocet_registration_boundary
+            COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}" "-DARCHIVE=$<TARGET_FILE:avocet>"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_registration.cmake")
+    endif()
     find_package(GTest CONFIG REQUIRED)
 
-    add_executable(avocet_facade_contract_test tests/inverted/facade_contract_test.cpp)
-    target_include_directories(avocet_facade_contract_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include/internal")
+    # Only the recording backend needs registration in this framework build.
+    add_executable(avocet_facade_contract_test
+        tests/inverted/facade_contract_test.cpp
+        src/inverted/backend_registration.cpp)
+    target_include_directories(avocet_facade_contract_test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/include/internal")
     target_link_libraries(avocet_facade_contract_test PRIVATE avocet::avocet GTest::gtest_main)
     add_test(NAME avocet_facade_contract_test COMMAND avocet_facade_contract_test)
     # Bound the regression test for reentrant backend destruction.

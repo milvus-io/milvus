@@ -3,16 +3,13 @@
 
 #include "avocet/inverted_index.h"
 #include "inverted/row_validity.h"
-#include "avocet/inverted/backend.h"
+#include "inverted/backend_registry.h"
 #include "inverted/build_serializer.h"
 
 #include <arrow/api.h>
 #include <arrow/util/bitmap_ops.h>
 #include <arrow/util/utf8.h>
-#include <folly/Indestructible.h>
 #include <algorithm>
-#include <mutex>
-#include <unordered_map>
 #include <utility>
 
 #include "avocet/cancellation.h"
@@ -25,13 +22,10 @@
 namespace avocet {
 
 using namespace inverted;
+using inverted::detail::InvalidBackend;
+using inverted::detail::Registry;
 
 namespace {
-
-[[noreturn]] void
-InvalidBackend(const char* message) {
-    throw milvus::SegcoreError(milvus::Unsupported, message);
-}
 
 [[noreturn]] void
 InvalidState(const char* message) {
@@ -297,52 +291,6 @@ ValidateRows(const arrow::Array& rows,
             "Avocet positions require a list of term/position structs");
     else
         ValidateKeys<Key>(rows, context);
-}
-
-template <ScalarKey Key>
-class BackendRegistry {
- public:
-    BackendRegistry() = default;
-
-    void
-    Register(std::string id,
-             std::shared_ptr<const inverted::InvertedBackend<Key>> backend) {
-        if (id.empty() || !backend)
-            InvalidBackend("Avocet backend registration is incomplete");
-        std::lock_guard guard(mutex_);
-        if (frozen_)
-            InvalidBackend("Avocet backend registration is already frozen");
-        // Keep an owner outside the lock even if insertion throws. A host
-        // deleter may reenter this registry.
-        if (!backends_.try_emplace(std::move(id), backend).second)
-            InvalidBackend("Avocet backend ID is already registered");
-    }
-
-    std::shared_ptr<const inverted::InvertedBackend<Key>>
-    Find(const std::string& id) {
-        std::lock_guard guard(mutex_);
-        frozen_ = true;
-        const auto found = backends_.find(id);
-        if (found == backends_.end())
-            InvalidBackend("Avocet backend is unavailable");
-        return found->second;
-    }
-
- private:
-    std::mutex mutex_;
-    bool frozen_{false};
-    std::unordered_map<std::string,
-                       std::shared_ptr<const inverted::InvertedBackend<Key>>>
-        backends_;
-};
-
-template <ScalarKey Key>
-BackendRegistry<Key>&
-Registry() {
-    // Host deleters can call back into this registry. Keep registered
-    // backends alive for the process lifetime, including static teardown.
-    static folly::Indestructible<BackendRegistry<Key>> registry;
-    return *registry;
 }
 
 [[noreturn]] void
@@ -821,30 +769,14 @@ InvertedIndex<Key>::OpenAsync(Source input,
     }
 }
 
-namespace inverted::detail {
-
-template <ScalarKey Key>
-Result<void>
-RegisterInvertedBackend(
-    std::string id,
-    std::shared_ptr<const InvertedBackend<Key>> backend) noexcept {
-    return avocet::detail::Capture(
-        [&] { Registry<Key>().Register(std::move(id), std::move(backend)); });
-}
-
-}  // namespace inverted::detail
-
-#define AVOCET_INSTANTIATE_INDEX(Key)                                     \
-    template class InvertedIndex<Key>;                                    \
-    template class InvertedIndexBuilder<Key>;                             \
-    template class inverted::InvertedBackend<Key>;                        \
-    template class InvertedIndexBuildResult<Key>;                         \
-    static_assert(IndexContract<InvertedIndex<Key>, Key> &&               \
-                  LoadableIndex<InvertedIndex<Key>>);                     \
-    template class inverted::detail::BuildSerializer<Key>;                \
-    template Result<void> inverted::detail::RegisterInvertedBackend<Key>( \
-        std::string,                                                      \
-        std::shared_ptr<const inverted::InvertedBackend<Key>>) noexcept
+#define AVOCET_INSTANTIATE_INDEX(Key)                       \
+    template class InvertedIndex<Key>;                      \
+    template class InvertedIndexBuilder<Key>;               \
+    template class inverted::InvertedBackend<Key>;          \
+    template class InvertedIndexBuildResult<Key>;           \
+    static_assert(IndexContract<InvertedIndex<Key>, Key> && \
+                  LoadableIndex<InvertedIndex<Key>>);       \
+    template class inverted::detail::BuildSerializer<Key>
 
 AVOCET_INSTANTIATE_INDEX(bool);
 AVOCET_INSTANTIATE_INDEX(int8_t);
