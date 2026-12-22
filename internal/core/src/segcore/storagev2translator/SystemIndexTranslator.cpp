@@ -281,11 +281,16 @@ PkIndexTranslator::get_cells(milvus::OpContext* ctx,
         pk2offset = create_offset_map(data_type_);
     }
 
+    if (is_int64) {
+        // Keep the INT64 index even when a zero-cell Raw column cannot be scanned.
+        offset2pk = std::make_unique<CompressedInt64PkArray>();
+    }
+
     if (!is_int64 && !pk2offset) {
         // Sorted VARCHAR has no index payload, but still honors PK warmup.
         column_->PrefetchFrom(ctx, 0, nullptr);
-    } else {
-        const auto rows = static_cast<int64_t>(column_->NumRows());
+    } else if (const auto rows = static_cast<int64_t>(column_->NumRows());
+               rows > 0) {
         auto all_pks = is_int64
                            ? std::make_unique_for_overwrite<int64_t[]>(rows)
                            : nullptr;
@@ -343,7 +348,6 @@ PkIndexTranslator::get_cells(milvus::OpContext* ctx,
         if (is_int64) {
             // Release the last source pin before compressing the owned keys.
             cursor.reset();
-            offset2pk = std::make_unique<CompressedInt64PkArray>();
             offset2pk->build(all_pks.get(), rows);
         }
     }

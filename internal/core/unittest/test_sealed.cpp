@@ -8200,6 +8200,43 @@ TEST(SealedSegmentCowState, ReplacePkStateIsInvisibleUntilFinalPublish) {
     EXPECT_EQ(current->runtime->pk_index_slot, old_pk_index_slot);
 }
 
+TEST(PkIndexTranslatorTest, EmptyRawPrimaryKey) {
+    const auto group = std::make_shared<ChunkedColumnGroup>(
+        std::make_unique<TestGroupChunkTranslator>(
+            1,
+            std::vector<int64_t>{},
+            "empty_pk",
+            std::vector<std::unique_ptr<GroupChunk>>{}));
+    ASSERT_EQ(group->num_chunks(), 0);
+
+    for (const auto type : {DataType::INT64, DataType::VARCHAR}) {
+        Schema schema;
+        const auto pk = schema.AddDebugField("pk", type);
+        const auto column =
+            std::make_shared<ProxyChunkColumn>(group, pk, schema[pk]);
+        const bool is_int64 = type == DataType::INT64;
+        for (const bool sorted : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "is_int64=" << is_int64 << ", sorted=" << sorted);
+            storagev2translator::PkIndexTranslator translator(
+                1, column, type, sorted);
+            const auto cells = translator.get_cells(nullptr, {0});
+            ASSERT_EQ(cells.size(), 1u);
+            const auto& cell = cells.front().second;
+            ASSERT_NE(cell, nullptr);
+            EXPECT_TRUE(cell->empty_pks());
+            EXPECT_EQ(cell->has_int64_pk_index(), is_int64);
+            ASSERT_EQ(cell->has_pk2offset(), !sorted);
+            if (!sorted) {
+                // find() also verifies that the empty map was sealed.
+                const auto key =
+                    is_int64 ? PkType{int64_t{1}} : PkType{std::string("a")};
+                EXPECT_TRUE(cell->pk2offset().find(key).empty());
+            }
+        }
+    }
+}
+
 TEST(SealedSegmentCowState, PublishPrimaryKeyWithoutChunkStorage) {
     for (const auto type : {DataType::INT64, DataType::VARCHAR}) {
         auto schema = std::make_shared<Schema>();
@@ -8257,18 +8294,30 @@ TEST(SealedSegmentCowState, PublishPrimaryKeyWithoutChunkStorage) {
         EXPECT_EQ(runtime->memory_size +
                       current->runtime->fields.at(pk)->DataByteSize(),
                   current->runtime->memory_size);
+
+        // Each key must resolve to its segment offset, even in the second batch.
+        const auto check_pk_lookup = [&](const auto& keys) {
+            for (int64_t row = 0; row < rows; ++row) {
+                SCOPED_TRACE(row);
+                EXPECT_TRUE(sealed->Contain(keys[row]));
+                BitsetType matches(rows, false);
+                sealed->search_pks(matches, {keys[row]}, nullptr);
+                EXPECT_EQ(matches.count(), 1);
+                EXPECT_TRUE(matches[row]);
+            }
+        };
         const int64_t offsets[] = {3, 0, 3};
         const auto result = sealed->bulk_subscript(nullptr, pk, offsets, 3);
         if (type == DataType::INT64) {
             const auto keys = data.get_col<int64_t>(pk);
-            EXPECT_TRUE(sealed->Contain(keys[3]));
+            check_pk_lookup(keys);
             for (int i = 0; i < 3; ++i) {
                 EXPECT_EQ(result->scalars().long_data().data(i),
                           keys[offsets[i]]);
             }
         } else {
             const auto keys = data.get_col<std::string>(pk);
-            EXPECT_TRUE(sealed->Contain(keys[3]));
+            check_pk_lookup(keys);
             for (int i = 0; i < 3; ++i) {
                 EXPECT_EQ(result->scalars().string_data().data(i),
                           keys[offsets[i]]);
