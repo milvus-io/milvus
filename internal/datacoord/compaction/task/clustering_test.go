@@ -123,6 +123,7 @@ func (s *ClusteringCompactionTaskSuite) TestClusteringCompactionSegmentMetaChang
 	task := s.generateBasicTask(false)
 
 	cluster := session.NewMockCluster(s.T())
+	cluster.EXPECT().QueryCompaction(int64(1), mock.Anything).Return(&datapb.CompactionPlanResult{PlanID: 1, State: datapb.CompactionTaskState_failed}, nil).Maybe()
 	cluster.EXPECT().DropCompaction(mock.Anything, mock.Anything).Return(nil).Maybe()
 	cluster.EXPECT().CreateCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 	task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())
@@ -364,6 +365,7 @@ func (s *ClusteringCompactionTaskSuite) generateBasicTask(vectorClusteringKey bo
 
 func (s *ClusteringCompactionTaskSuite) TestProcessRetryLogic() {
 	task := s.generateBasicTask(false)
+	task.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_pipelining), SetNodeID(meta.NullNodeID))
 	task.maxRetryTimes = 3
 	// process pipelining fail
 	cluster := session.NewMockCluster(s.T())
@@ -383,8 +385,12 @@ func (s *ClusteringCompactionTaskSuite) TestCreateTaskOnWorker() {
 		task := s.generateBasicTask(false)
 		task.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_pipelining))
 		cluster := session.NewMockCluster(s.T())
+		// Previous NodeID=1 is verified and confirmed dropped BEFORE BuildCompactionRequest fails.
+		cluster.EXPECT().QueryCompaction(int64(1), mock.Anything).Return(&datapb.CompactionPlanResult{PlanID: 1, State: datapb.CompactionTaskState_failed}, nil).Once()
+		cluster.EXPECT().DropCompaction(int64(1), int64(1)).Return(nil).Once()
 		task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())
 		s.Equal(datapb.CompactionTaskState_failed, task.GetTaskProto().GetState())
+		s.Equal(int64(meta.NullNodeID), task.GetTaskProto().GetNodeID())
 	})
 
 	s.Run("CreateTaskOnWorker succeed, scalar clustering key", func() {
@@ -407,6 +413,7 @@ func (s *ClusteringCompactionTaskSuite) TestCreateTaskOnWorker() {
 		})
 		task.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_pipelining))
 		cluster := session.NewMockCluster(s.T())
+		cluster.EXPECT().QueryCompaction(int64(1), mock.Anything).Return(&datapb.CompactionPlanResult{PlanID: 1, State: datapb.CompactionTaskState_failed}, nil).Maybe()
 		cluster.EXPECT().DropCompaction(mock.Anything, mock.Anything).Return(nil).Maybe()
 		cluster.EXPECT().CreateCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 		task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())
@@ -489,6 +496,11 @@ func (s *ClusteringCompactionTaskSuite) TestQueryTaskOnWorker() {
 		s.Equal(datapb.CompactionTaskState_executing, task.GetTaskProto().GetState())
 
 		cluster.EXPECT().QueryCompaction(mock.Anything, mock.Anything).Return(nil, nil).Once()
+		task.QueryTaskOnWorker(cluster)
+		s.Equal(datapb.CompactionTaskState_executing, task.GetTaskProto().GetState())
+
+		cluster.EXPECT().QueryCompaction(mock.Anything, mock.Anything).Return(nil, merr.WrapErrCompactionResultNotFound("1")).Once()
+		cluster.EXPECT().DropCompaction(mock.Anything, mock.Anything).Return(nil).Once()
 		task.QueryTaskOnWorker(cluster)
 		s.Equal(datapb.CompactionTaskState_pipelining, task.GetTaskProto().GetState())
 	})
@@ -1023,8 +1035,11 @@ func (s *ClusteringCompactionTaskSuite) TestRetryableWorkerFailureRequeueIsRecov
 		s.Equal(int32(0), task.GetTaskProto().GetRetryTimes())
 
 		// Fault-inject: the FIRST persistence attempt fails (transient etcd),
-		// the second succeeds. No DropCompaction may be issued in this branch --
-		// the worker keeps the failed entry until doCompact drops it.
+		// the second and third succeed. Requeue intent is persisted FIRST
+		// before DropCompaction, so Poll 1 fails before touching the worker
+		// (0 DropCompaction calls), and Poll 2 re-queries, persists the
+		// counted requeue intent, confirms DropCompaction once, and clears
+		// NodeID + marker to (pipelining, NullNodeID, RetryTimes=1).
 		realCatalog := s.dm.compactionTaskMeta.catalog
 		failing := catalogmocks.NewDataCoordCatalog(s.T())
 		calls := 0
@@ -1041,24 +1056,23 @@ func (s *ClusteringCompactionTaskSuite) TestRetryableWorkerFailureRequeueIsRecov
 
 		cluster := session.NewMockCluster(s.T())
 		cluster.EXPECT().QueryCompaction(mock.Anything, mock.Anything).Return(retryableResult(), nil).Times(2)
-		// Deliberately NO DropCompaction expectation: mockery would fail the
-		// test if the requeue branch issued one.
+		cluster.EXPECT().DropCompaction(int64(7), int64(1)).Return(nil).Once()
 
-		// Poll 1: persistence fails -> in-memory task must remain exactly as
-		// it was (executing on node 7, RetryTimes 0), NOT terminally failed.
+		// Poll 1: Requeue persistence fails BEFORE DropCompaction -> task stays
+		// executing on Node 7 with RetryTimes 0 and worker still holds result.
 		task.QueryTaskOnWorker(cluster)
 		s.Equal(datapb.CompactionTaskState_executing, task.GetTaskProto().GetState())
 		s.Equal(int64(7), task.GetTaskProto().GetNodeID())
 		s.Equal(int32(0), task.GetTaskProto().GetRetryTimes())
 		s.Empty(task.GetTaskProto().GetFailReason())
 
-		// Poll 2: the worker still holds the FailStatus, so the same branch
-		// runs again and this time persists the requeue.
+		// Poll 2: Re-queries worker, persists counted requeue intent, confirms
+		// DropCompaction once, and clears to (pipelining, NullNodeID, RetryTimes=1).
 		task.QueryTaskOnWorker(cluster)
 		s.Equal(datapb.CompactionTaskState_pipelining, task.GetTaskProto().GetState())
 		s.Equal(int32(1), task.GetTaskProto().GetRetryTimes())
-		// The previous node is kept so doCompact knows where to drop.
-		s.Equal(int64(7), task.GetTaskProto().GetNodeID())
+		s.Equal(int64(meta.NullNodeID), task.GetTaskProto().GetNodeID())
+		s.Empty(task.GetTaskProto().GetFailReason())
 	})
 
 	s.Run("resubmission drops the stale plan on the previous node first", func() {
@@ -1081,8 +1095,10 @@ func (s *ClusteringCompactionTaskSuite) TestRetryableWorkerFailureRequeueIsRecov
 		task.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_pipelining), SetNodeID(7), setRetryTimes(1))
 
 		cluster := session.NewMockCluster(s.T())
-		// Order matters: the drop on the previous node precedes the create.
+		// Order matters: verify + drop on the previous node precedes the create.
 		var seq []string
+		cluster.EXPECT().QueryCompaction(int64(7), &datapb.CompactionStateRequest{PlanID: 1}).
+			Return(&datapb.CompactionPlanResult{PlanID: 1, State: datapb.CompactionTaskState_failed}, nil).Once()
 		cluster.EXPECT().DropCompaction(int64(7), int64(1)).RunAndReturn(func(nodeID, planID int64) error {
 			seq = append(seq, "drop")
 			return nil
@@ -1099,7 +1115,7 @@ func (s *ClusteringCompactionTaskSuite) TestRetryableWorkerFailureRequeueIsRecov
 		s.Equal(int64(9), task.GetTaskProto().GetNodeID())
 	})
 
-	s.Run("drop failure at resubmission is not terminal", func() {
+	s.Run("drop failure at resubmission defers create without burning retries", func() {
 		task := s.generateBasicTask(false)
 		s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{
 			SegmentInfo: &datapb.SegmentInfo{
@@ -1119,17 +1135,26 @@ func (s *ClusteringCompactionTaskSuite) TestRetryableWorkerFailureRequeueIsRecov
 		task.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_pipelining), SetNodeID(7), setRetryTimes(1))
 
 		cluster := session.NewMockCluster(s.T())
-		cluster.EXPECT().DropCompaction(int64(7), int64(1)).Return(errors.New("old node unreachable"))
-		// The create still proceeds; if it lands on another node the stale
-		// entry is harmless, if it is rejected as a duplicate retryOnError
-		// brings the task back for another attempt.
-		cluster.EXPECT().CreateCompaction(int64(9), mock.Anything, mock.Anything, mock.Anything).Return(nil)
+		cluster.EXPECT().QueryCompaction(int64(7), &datapb.CompactionStateRequest{PlanID: 1}).
+			Return(&datapb.CompactionPlanResult{PlanID: 1, State: datapb.CompactionTaskState_failed}, nil).Twice()
+		cluster.EXPECT().DropCompaction(int64(7), int64(1)).Return(errors.New("old node unreachable")).Once()
+		// CreateCompaction(9) MUST NOT be called until DropCompaction(7) is confirmed.
+		err := task.doCompact(9, cluster, task.GetTaskResource())
+		s.ErrorIs(err, errClusteringPrevNodeDropPending)
+		task.retryOnError(err)
+		s.Equal(datapb.CompactionTaskState_pipelining, task.GetTaskProto().GetState())
+		s.Equal(int64(7), task.GetTaskProto().GetNodeID())
+		s.Equal(int32(1), task.GetTaskProto().GetRetryTimes())
 
+		// Next attempt: DropCompaction(7) succeeds, then CreateCompaction(9) proceeds.
+		cluster.EXPECT().DropCompaction(int64(7), int64(1)).Return(nil).Once()
+		cluster.EXPECT().CreateCompaction(int64(9), mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
 		s.NoError(task.doCompact(9, cluster, task.GetTaskResource()))
 		s.Equal(datapb.CompactionTaskState_executing, task.GetTaskProto().GetState())
+		s.Equal(int64(9), task.GetTaskProto().GetNodeID())
 	})
 
-	s.Run("create failure keeps the previous node so the next attempt still drops", func() {
+	s.Run("drop failure keeps the previous node so the next attempt still drops", func() {
 		task := s.generateBasicTask(false)
 		s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{
 			SegmentInfo: &datapb.SegmentInfo{
@@ -1148,13 +1173,12 @@ func (s *ClusteringCompactionTaskSuite) TestRetryableWorkerFailureRequeueIsRecov
 		})
 		task.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_pipelining), SetNodeID(7), setRetryTimes(1))
 
-		// Attempt 1: the drop fails AND the same-node resubmission is rejected
-		// as a duplicate. The previous node must survive in the meta.
+		// Attempt 1: drop fails transiently -> previous node survives without calling CreateCompaction.
 		cluster := session.NewMockCluster(s.T())
+		cluster.EXPECT().QueryCompaction(int64(7), &datapb.CompactionStateRequest{PlanID: 1}).
+			Return(&datapb.CompactionPlanResult{PlanID: 1, State: datapb.CompactionTaskState_failed}, nil).Twice()
 		cluster.EXPECT().DropCompaction(int64(7), int64(1)).Return(errors.New("rpc blip")).Once()
-		cluster.EXPECT().CreateCompaction(int64(7), mock.Anything, mock.Anything, mock.Anything).
-			Return(merr.WrapErrCompactionPlanConflict("duplicated plan")).Once()
-		s.Error(task.doCompact(7, cluster, task.GetTaskResource()))
+		s.ErrorIs(task.doCompact(7, cluster, task.GetTaskResource()), errClusteringPrevNodeDropPending)
 		s.Equal(datapb.CompactionTaskState_pipelining, task.GetTaskProto().GetState())
 		s.Equal(int64(7), task.GetTaskProto().GetNodeID())
 
@@ -1189,6 +1213,8 @@ func (s *ClusteringCompactionTaskSuite) TestRetryableWorkerFailureRequeueIsRecov
 		task.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_pipelining), SetNodeID(7), setRetryTimes(0))
 
 		cluster := session.NewMockCluster(s.T())
+		cluster.EXPECT().QueryCompaction(int64(7), &datapb.CompactionStateRequest{PlanID: 1}).
+			Return(&datapb.CompactionPlanResult{PlanID: 1, State: datapb.CompactionTaskState_failed}, nil).Once()
 		cluster.EXPECT().DropCompaction(int64(7), int64(1)).Return(nil).Once()
 		cluster.EXPECT().CreateCompaction(int64(9), mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
 		s.NoError(task.doCompact(9, cluster, task.GetTaskResource()))

@@ -38,25 +38,50 @@ var _ PriorityQueue = &priorityQueuePolicy{}
 // priorityQueuePolicy implements a priority queue that sorts tasks by taskID (smaller taskID has higher priority)
 type priorityQueuePolicy struct {
 	lock  sync.RWMutex
-	tasks map[int64]Task
+	tasks map[int64]*taskHeapItem
 	heap  *taskHeap
 }
 
+type taskHeapItem struct {
+	task     Task
+	cachedID int64
+	index    int
+}
+
+type cachedTaskID interface {
+	cachedID() int64
+}
+
+func heapTaskID(t Task) int64 {
+	if c, ok := t.(cachedTaskID); ok {
+		return c.cachedID()
+	}
+	return t.GetTaskID()
+}
+
 // taskHeap implements a min-heap for Task objects, sorted by taskID
-type taskHeap []Task
+type taskHeap []*taskHeapItem
 
 func (h taskHeap) Len() int           { return len(h) }
-func (h taskHeap) Less(i, j int) bool { return h[i].GetTaskID() < h[j].GetTaskID() }
-func (h taskHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h taskHeap) Less(i, j int) bool { return h[i].cachedID < h[j].cachedID }
+func (h taskHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index = i
+	h[j].index = j
+}
 
 func (h *taskHeap) Push(x interface{}) {
-	*h = append(*h, x.(Task))
+	item := x.(*taskHeapItem)
+	item.index = len(*h)
+	*h = append(*h, item)
 }
 
 func (h *taskHeap) Pop() interface{} {
 	old := *h
 	n := len(old)
 	item := old[n-1]
+	old[n-1] = nil  // avoid retaining reference in backing array
+	item.index = -1 // mark removed
 	*h = old[0 : n-1]
 	return item
 }
@@ -66,20 +91,21 @@ func NewPriorityQueuePolicy() *priorityQueuePolicy {
 	h := &taskHeap{}
 	heap.Init(h)
 	return &priorityQueuePolicy{
-		tasks: make(map[int64]Task),
+		tasks: make(map[int64]*taskHeapItem),
 		heap:  h,
 		lock:  sync.RWMutex{},
 	}
 }
 
 func (pqp *priorityQueuePolicy) Push(task Task) {
+	taskID := heapTaskID(task)
 	pqp.lock.Lock()
 	defer pqp.lock.Unlock()
 
-	taskID := task.GetTaskID()
 	if _, exists := pqp.tasks[taskID]; !exists {
-		pqp.tasks[taskID] = task
-		heap.Push(pqp.heap, task)
+		item := &taskHeapItem{task: task, cachedID: taskID}
+		pqp.tasks[taskID] = item
+		heap.Push(pqp.heap, item)
 	}
 }
 
@@ -91,16 +117,19 @@ func (pqp *priorityQueuePolicy) Pop() Task {
 		return nil
 	}
 
-	task := heap.Pop(pqp.heap).(Task)
-	delete(pqp.tasks, task.GetTaskID())
-	return task
+	item := heap.Pop(pqp.heap).(*taskHeapItem)
+	delete(pqp.tasks, item.cachedID)
+	return item.task
 }
 
 func (pqp *priorityQueuePolicy) Get(taskID int64) Task {
 	pqp.lock.RLock()
 	defer pqp.lock.RUnlock()
 
-	return pqp.tasks[taskID]
+	if item, exists := pqp.tasks[taskID]; exists {
+		return item.task
+	}
+	return nil
 }
 
 func (pqp *priorityQueuePolicy) TaskCount() int {
@@ -115,8 +144,8 @@ func (pqp *priorityQueuePolicy) TaskCountBy(filter func(Task) bool) int {
 	defer pqp.lock.RUnlock()
 
 	count := 0
-	for _, task := range pqp.tasks {
-		if filter(task) {
+	for _, item := range pqp.tasks {
+		if filter(item.task) {
 			count++
 		}
 	}
@@ -128,8 +157,8 @@ func (pqp *priorityQueuePolicy) TaskIDs() []int64 {
 	defer pqp.lock.RUnlock()
 
 	taskIDs := make([]int64, 0, len(pqp.tasks))
-	for _, t := range *pqp.heap {
-		taskIDs = append(taskIDs, t.GetTaskID())
+	for _, item := range *pqp.heap {
+		taskIDs = append(taskIDs, item.cachedID)
 	}
 	return taskIDs
 }
@@ -138,17 +167,11 @@ func (pqp *priorityQueuePolicy) Remove(taskID int64) {
 	pqp.lock.Lock()
 	defer pqp.lock.Unlock()
 
-	if _, exists := pqp.tasks[taskID]; !exists {
+	item, exists := pqp.tasks[taskID]
+	if !exists {
 		return
 	}
 
 	delete(pqp.tasks, taskID)
-
-	// Find and remove from heap
-	for i, task := range *pqp.heap {
-		if task.GetTaskID() == taskID {
-			heap.Remove(pqp.heap, i)
-			break
-		}
-	}
+	heap.Remove(pqp.heap, item.index)
 }

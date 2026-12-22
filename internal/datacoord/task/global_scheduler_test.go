@@ -19,6 +19,7 @@ package task
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -376,25 +377,16 @@ func TestGlobalScheduler_FinalizeStopsSlotCalculationAfterPop(t *testing.T) {
 	state := &atomic.Int32{}
 	state.Store(int32(taskcommon.Init))
 	var armed atomic.Bool
-	var identityReads atomic.Int32
 	taskPopped := make(chan struct{})
 	releasePopped := make(chan struct{})
 	task := NewMockTask(t)
 	task.EXPECT().GetTaskResource().Return(taskcommon.Resource{CPU: 1, Memory: 1}).Maybe()
-	task.EXPECT().GetTaskID().RunAndReturn(func() int64 {
-		// Pop's first identity read removes the task from its queue map.
-		// The next read happens after Pop returns, before taking its key lock.
-		if armed.Load() && identityReads.Add(1) == 2 {
-			close(taskPopped)
-			<-releasePopped
-		}
-		return 1
-	})
+	task.EXPECT().GetTaskID().Return(int64(1)).Maybe()
 	task.EXPECT().GetTaskState().RunAndReturn(func() taskcommon.State {
 		return taskcommon.State(state.Load())
-	})
-	task.EXPECT().GetTaskType().Return(taskcommon.Import)
-	task.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return()
+	}).Maybe()
+	task.EXPECT().GetTaskType().Return(taskcommon.Import).Maybe()
+	task.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return().Maybe()
 	var slotCalculations atomic.Int32
 	task.EXPECT().GetTaskSlot().RunAndReturn(func() int64 {
 		// Real import slot calculation dereferences the job. GC has removed
@@ -403,6 +395,15 @@ func TestGlobalScheduler_FinalizeStopsSlotCalculationAfterPop(t *testing.T) {
 		return 1
 	}).Maybe()
 	scheduler.Enqueue(task)
+	var origPop func(*priorityQueuePolicy) Task
+	defer mockey.Mock((*priorityQueuePolicy).Pop).Origin(&origPop).To(func(q *priorityQueuePolicy) Task {
+		picked := origPop(q)
+		if picked != nil && armed.CompareAndSwap(true, false) {
+			close(taskPopped)
+			<-releasePopped
+		}
+		return picked
+	}).Build().UnPatch()
 	armed.Store(true)
 	scheduleDone := make(chan struct{})
 	go func() { scheduler.schedule(); close(scheduleDone) }()
@@ -1552,4 +1553,862 @@ func TestGlobalScheduler_CheckPollInterval(t *testing.T) {
 	assert.Equal(t, int32(5), queries.Load())
 	assert.False(t, scheduler.nextChecks.Contain(1))
 	assert.Zero(t, scheduler.tasks.Len())
+}
+
+type cancelableTestTask struct {
+	id         int64
+	taskType   taskcommon.Type
+	slot       int64
+	state      atomic.Int32
+	canceled   atomic.Bool
+	onCreate   func(nodeID int64, cluster session.Cluster, resource taskcommon.Resource)
+	onQuery    func(cluster session.Cluster)
+	onDrop     func(cluster session.Cluster)
+	createNode atomic.Int64
+}
+
+func newCancelableTestTask(id int64, initial taskcommon.State) *cancelableTestTask {
+	tk := &cancelableTestTask{
+		id:       id,
+		taskType: taskcommon.Compaction,
+		slot:     1,
+	}
+	tk.state.Store(int32(initial))
+	tk.createNode.Store(-999)
+	return tk
+}
+
+func (t *cancelableTestTask) GetTaskID() int64                           { return t.id }
+func (t *cancelableTestTask) GetTaskType() taskcommon.Type               { return t.taskType }
+func (t *cancelableTestTask) GetTaskState() taskcommon.State             { return taskcommon.State(t.state.Load()) }
+func (t *cancelableTestTask) GetTaskSlot() int64                         { return t.slot }
+func (t *cancelableTestTask) GetTaskResource() taskcommon.Resource       { return taskcommon.Resource{} }
+func (t *cancelableTestTask) GetTaskVersion() int64                      { return 1 }
+func (t *cancelableTestTask) SetTaskTime(taskcommon.TimeType, time.Time) {}
+func (t *cancelableTestTask) GetTaskTime(taskcommon.TimeType) time.Time  { return time.Time{} }
+func (t *cancelableTestTask) Cancel()                                    { t.canceled.Store(true) }
+func (t *cancelableTestTask) IsCanceled() bool                           { return t.canceled.Load() }
+
+func (t *cancelableTestTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
+	t.createNode.Store(nodeID)
+	if t.onCreate != nil {
+		t.onCreate(nodeID, cluster, resource)
+	}
+}
+
+func (t *cancelableTestTask) QueryTaskOnWorker(cluster session.Cluster) {
+	if t.onQuery != nil {
+		t.onQuery(cluster)
+	}
+}
+
+func (t *cancelableTestTask) DropTaskOnWorker(cluster session.Cluster) {
+	if t.onDrop != nil {
+		t.onDrop(cluster)
+	}
+}
+
+func TestGlobalScheduler_TryRemovePendingTask(t *testing.T) {
+	cluster := session.NewMockCluster(t)
+	scheduler := NewGlobalTaskScheduler(context.Background(), cluster).(*globalTaskScheduler)
+	defer scheduler.Stop()
+
+	// 1. Unknown/already-exited task returns true.
+	require.True(t, scheduler.TryRemovePendingTask(999))
+
+	// 2. Pending Init task is removed non-blockingly without worker RPC.
+	pending := newCancelableTestTask(1, taskcommon.Init)
+	scheduler.Enqueue(pending)
+	scheduler.backoffs.Insert(1, &taskBackoff{failures: 1, notBefore: time.Now().Add(time.Minute)})
+	scheduler.nextChecks.Insert(1, time.Now().Add(time.Minute))
+	require.True(t, scheduler.HasTask(1))
+
+	require.True(t, scheduler.TryRemovePendingTask(1))
+	require.False(t, scheduler.HasTask(1))
+	require.Zero(t, scheduler.pendingTasks.TaskCount())
+	require.Zero(t, scheduler.tasks.Len())
+	require.Zero(t, scheduler.backoffs.Len())
+	require.Zero(t, scheduler.nextChecks.Len())
+
+	// 3. Running task is NOT removed.
+	running := newCancelableTestTask(2, taskcommon.InProgress)
+	scheduler.Enqueue(running)
+	require.False(t, scheduler.TryRemovePendingTask(2))
+	require.True(t, scheduler.HasTask(2))
+	require.True(t, scheduler.runningTasks.Contain(2))
+
+	// 4. Local task is NOT removed.
+	local := newCancelableTestTask(3, taskcommon.Init)
+	scheduler.Enqueue(local)
+	popped := scheduler.pendingTasks.Pop()
+	scheduler.localTasks.Insert(3, popped)
+	require.False(t, scheduler.TryRemovePendingTask(3))
+	require.True(t, scheduler.HasTask(3))
+
+	// 5. In-flight callback holding s.mu.RLock returns false immediately (non-blocking).
+	inFlight := newCancelableTestTask(4, taskcommon.Init)
+	scheduler.Enqueue(inFlight)
+	scheduler.mu.RLock(4)
+	require.False(t, scheduler.TryRemovePendingTask(4))
+	scheduler.mu.RUnlock(4)
+	require.True(t, scheduler.TryRemovePendingTask(4))
+	require.False(t, scheduler.HasTask(4))
+}
+
+func TestGlobalScheduler_HasTaskWaitsForCallbackExit(t *testing.T) {
+	cluster := session.NewMockCluster(t)
+	scheduler := NewGlobalTaskScheduler(context.Background(), cluster).(*globalTaskScheduler)
+	defer scheduler.Stop()
+
+	dropEntered := make(chan struct{})
+	dropRelease := make(chan struct{})
+	running := newCancelableTestTask(10, taskcommon.InProgress)
+	running.onQuery = func(session.Cluster) {
+		running.state.Store(int32(taskcommon.Failed))
+	}
+	running.onDrop = func(session.Cluster) {
+		close(dropEntered)
+		<-dropRelease
+	}
+
+	scheduler.Enqueue(running)
+
+	checkDone := make(chan struct{})
+	go func() {
+		defer close(checkDone)
+		scheduler.check()
+	}()
+
+	<-dropEntered
+	require.True(t, scheduler.HasTask(10), "HasTask must return true while DropTaskOnWorker is in flight")
+	close(dropRelease)
+	<-checkDone
+	require.False(t, scheduler.HasTask(10), "HasTask must return false after check callback fully exits")
+
+	// Even after removeTask clears s.tasks, if a callback still holds s.mu.RLock,
+	// HasTask MUST return true until s.mu.RUnlock releases the callback.
+	afterRemove := newCancelableTestTask(11, taskcommon.InProgress)
+	scheduler.Enqueue(afterRemove)
+	scheduler.mu.RLock(11)
+	scheduler.removeTask(11)
+	require.False(t, scheduler.tasks.Contain(11))
+	require.True(t, scheduler.HasTask(11), "HasTask must return true while callback still holds s.mu after removeTask")
+	scheduler.mu.RUnlock(11)
+	require.False(t, scheduler.HasTask(11))
+}
+
+func TestGlobalScheduler_CanceledPendingTaskBypassesFullSlots(t *testing.T) {
+	t.Run("canceled task at head retires with zero slots", func(t *testing.T) {
+		cluster := session.NewMockCluster(t)
+		cluster.EXPECT().QuerySlot().Return(map[int64]*session.WorkerSlots{
+			1: {NodeID: 1, AvailableSlots: 0},
+		}).Once()
+
+		scheduler := NewGlobalTaskScheduler(context.Background(), cluster).(*globalTaskScheduler)
+		defer scheduler.Stop()
+
+		tk := newCancelableTestTask(20, taskcommon.Init)
+		tk.Cancel()
+		tk.onCreate = func(nodeID int64, _ session.Cluster, _ taskcommon.Resource) {
+			tk.state.Store(int32(taskcommon.Failed))
+		}
+		scheduler.Enqueue(tk)
+		scheduler.schedule()
+
+		require.Equal(t, int64(NullNodeID), tk.createNode.Load())
+		require.False(t, scheduler.HasTask(20))
+		require.Zero(t, scheduler.pendingTasks.TaskCount())
+	})
+
+	t.Run("canceled task behind blocked head retires via completeLocalTasksBehind", func(t *testing.T) {
+		cluster := session.NewMockCluster(t)
+		cluster.EXPECT().QuerySlot().Return(map[int64]*session.WorkerSlots{
+			1: {NodeID: 1, AvailableSlots: 0},
+		}).Once()
+
+		scheduler := NewGlobalTaskScheduler(context.Background(), cluster).(*globalTaskScheduler)
+		defer scheduler.Stop()
+
+		head := newCancelableTestTask(21, taskcommon.Init)
+		behind := newCancelableTestTask(22, taskcommon.Init)
+		behind.Cancel()
+		retired := make(chan struct{})
+		behind.onCreate = func(nodeID int64, _ session.Cluster, _ taskcommon.Resource) {
+			behind.state.Store(int32(taskcommon.Failed))
+			close(retired)
+		}
+
+		scheduler.Enqueue(head)
+		scheduler.Enqueue(behind)
+		scheduler.schedule()
+
+		select {
+		case <-retired:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for canceled task behind blocked head to retire")
+		}
+		scheduler.localWG.Wait()
+
+		require.Equal(t, int64(NullNodeID), behind.createNode.Load())
+		require.False(t, scheduler.HasTask(22))
+		require.True(t, scheduler.HasTask(21), "non-canceled head task must remain queued")
+		require.Equal(t, 1, scheduler.pendingTasks.TaskCount())
+	})
+}
+
+func TestGlobalScheduler_TryRemoveAndHasTaskConcurrentRace(t *testing.T) {
+	cluster := session.NewMockCluster(t)
+	cluster.EXPECT().QuerySlot().Return(map[int64]*session.WorkerSlots{
+		1: {NodeID: 1, AvailableSlots: 4},
+	}).Maybe()
+
+	scheduler := NewGlobalTaskScheduler(context.Background(), cluster).(*globalTaskScheduler)
+	defer scheduler.Stop()
+
+	const numTasks = 64
+	tasks := make([]*cancelableTestTask, numTasks)
+	for i := 0; i < numTasks; i++ {
+		tk := newCancelableTestTask(int64(i+1), taskcommon.Init)
+		tk.onCreate = func(nodeID int64, _ session.Cluster, _ taskcommon.Resource) {
+			if tk.IsCanceled() {
+				tk.state.Store(int32(taskcommon.Failed))
+				return
+			}
+			tk.state.Store(int32(taskcommon.InProgress))
+		}
+		tk.onQuery = func(session.Cluster) {
+			if tk.IsCanceled() {
+				tk.state.Store(int32(taskcommon.Failed))
+			} else {
+				tk.state.Store(int32(taskcommon.Finished))
+			}
+		}
+		tasks[i] = tk
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		for _, tk := range tasks {
+			scheduler.Enqueue(tk)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			scheduler.schedule()
+			scheduler.check()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < numTasks; i++ {
+			tasks[i].Cancel()
+			_ = scheduler.TryRemovePendingTask(int64(i + 1))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < numTasks*2; i++ {
+			_ = scheduler.HasTask(int64(i%numTasks + 1))
+			_ = scheduler.GetPendingTaskCount(taskcommon.Compaction)
+		}
+	}()
+	wg.Wait()
+	scheduler.localWG.Wait()
+}
+
+type dropConfirmableTestTask struct {
+	*cancelableTestTask
+	onDropWithErr func(session.Cluster) error
+}
+
+func (d *dropConfirmableTestTask) DropTaskOnWorkerWithError(cluster session.Cluster) error {
+	if d.onDropWithErr != nil {
+		return d.onDropWithErr(cluster)
+	}
+	return nil
+}
+
+func TestGlobalScheduler_DropConfirmableRetriesUntilSuccessAndSkipsReQuery(t *testing.T) {
+	pt := paramtable.Get()
+	pt.Save(pt.DataCoordCfg.TaskRetryBackoffInterval.Key, "0")
+	defer pt.Reset(pt.DataCoordCfg.TaskRetryBackoffInterval.Key)
+
+	cluster := session.NewMockCluster(t)
+	scheduler := NewGlobalTaskScheduler(context.Background(), cluster).(*globalTaskScheduler)
+	defer scheduler.Stop()
+	scheduler.queryPollInterval = 0
+
+	var queryCalls, dropCalls atomic.Int32
+	base := newCancelableTestTask(301, taskcommon.InProgress)
+	base.onQuery = func(session.Cluster) {
+		queryCalls.Add(1)
+		base.state.Store(int32(taskcommon.Failed))
+	}
+	tk := &dropConfirmableTestTask{
+		cancelableTestTask: base,
+		onDropWithErr: func(session.Cluster) error {
+			if dropCalls.Add(1) == 1 {
+				return context.DeadlineExceeded
+			}
+			return nil
+		},
+	}
+
+	scheduler.Enqueue(tk)
+
+	// Tick 1: Query transitions to Failed, first Drop fails -> MUST stay tracked in runningTasks.
+	scheduler.check()
+	require.Equal(t, int32(1), queryCalls.Load())
+	require.Equal(t, int32(1), dropCalls.Load())
+	require.True(t, scheduler.HasTask(301), "task must stay tracked when DropTaskOnWorkerWithError fails")
+	require.True(t, scheduler.runningTasks.Contain(301))
+
+	// Tick 2: Task is already Failed -> MUST skip QueryTaskOnWorker and retry only Drop!
+	scheduler.check()
+	require.Equal(t, int32(1), queryCalls.Load(), "must NOT re-run QueryTaskOnWorker while retrying failed Drop")
+	require.Equal(t, int32(2), dropCalls.Load())
+	require.False(t, scheduler.HasTask(301), "task must be removed once DropTaskOnWorkerWithError succeeds")
+	require.Zero(t, scheduler.tasks.Len())
+	require.Zero(t, scheduler.runningTasks.Len())
+	require.Zero(t, scheduler.backoffs.Len())
+	require.Zero(t, scheduler.nextChecks.Len())
+}
+
+func TestGlobalScheduler_CanceledRetryTaskRoutesToRunningForDrop(t *testing.T) {
+	t.Run("zero slots at head moves canceled Retry task to runningTasks without slots", func(t *testing.T) {
+		cluster := session.NewMockCluster(t)
+		cluster.EXPECT().QuerySlot().Return(map[int64]*session.WorkerSlots{
+			1: {NodeID: 1, AvailableSlots: 0},
+		}).Once()
+
+		scheduler := NewGlobalTaskScheduler(context.Background(), cluster).(*globalTaskScheduler)
+		defer scheduler.Stop()
+		scheduler.queryPollInterval = 0
+
+		var dropCalls atomic.Int32
+		base := newCancelableTestTask(401, taskcommon.Init)
+		base.onQuery = func(session.Cluster) {
+			base.state.Store(int32(taskcommon.Failed))
+		}
+		tk := &dropConfirmableTestTask{
+			cancelableTestTask: base,
+			onDropWithErr: func(session.Cluster) error {
+				dropCalls.Add(1)
+				return nil
+			},
+		}
+
+		scheduler.Enqueue(tk)
+		// Simulate timeout -> Retry pushed back to pendingTasks with backoff, then Cancel arrives.
+		base.state.Store(int32(taskcommon.Retry))
+		scheduler.backoffs.Insert(401, &taskBackoff{failures: 1, notBefore: time.Now().Add(time.Minute)})
+		tk.Cancel()
+
+		scheduler.schedule()
+		require.True(t, scheduler.runningTasks.Contain(401), "canceled Retry task must move to runningTasks even with 0 slots")
+		require.Zero(t, scheduler.pendingTasks.TaskCount())
+
+		scheduler.check()
+		require.Equal(t, int32(1), dropCalls.Load())
+		require.False(t, scheduler.HasTask(401))
+	})
+
+	t.Run("zero slots behind blocked head moves canceled Retry task to runningTasks", func(t *testing.T) {
+		cluster := session.NewMockCluster(t)
+		cluster.EXPECT().QuerySlot().Return(map[int64]*session.WorkerSlots{
+			1: {NodeID: 1, AvailableSlots: 0},
+		}).Once()
+
+		scheduler := NewGlobalTaskScheduler(context.Background(), cluster).(*globalTaskScheduler)
+		defer scheduler.Stop()
+		scheduler.queryPollInterval = 0
+
+		head := newCancelableTestTask(402, taskcommon.Init)
+		var dropCalls atomic.Int32
+		base := newCancelableTestTask(403, taskcommon.Init)
+		base.onQuery = func(session.Cluster) {
+			base.state.Store(int32(taskcommon.Failed))
+		}
+		behind := &dropConfirmableTestTask{
+			cancelableTestTask: base,
+			onDropWithErr: func(session.Cluster) error {
+				dropCalls.Add(1)
+				return nil
+			},
+		}
+
+		scheduler.Enqueue(head)
+		scheduler.Enqueue(behind)
+		base.state.Store(int32(taskcommon.Retry))
+		behind.Cancel()
+
+		scheduler.schedule()
+		require.True(t, scheduler.runningTasks.Contain(403))
+		require.Equal(t, 1, scheduler.pendingTasks.TaskCount())
+
+		scheduler.check()
+		require.Equal(t, int32(1), dropCalls.Load())
+		require.False(t, scheduler.HasTask(403))
+		require.True(t, scheduler.HasTask(402))
+	})
+
+	t.Run("available slots dispatch path routes canceled Retry task to runningTasks", func(t *testing.T) {
+		cluster := session.NewMockCluster(t)
+		cluster.EXPECT().QuerySlot().Return(map[int64]*session.WorkerSlots{
+			1: {NodeID: 1, AvailableSlots: 4},
+		}).Once()
+
+		scheduler := NewGlobalTaskScheduler(context.Background(), cluster).(*globalTaskScheduler)
+		defer scheduler.Stop()
+		scheduler.queryPollInterval = 0
+
+		var dropCalls atomic.Int32
+		base := newCancelableTestTask(404, taskcommon.Init)
+		base.onQuery = func(session.Cluster) {
+			base.state.Store(int32(taskcommon.Failed))
+		}
+		tk := &dropConfirmableTestTask{
+			cancelableTestTask: base,
+			onDropWithErr: func(session.Cluster) error {
+				dropCalls.Add(1)
+				return nil
+			},
+		}
+
+		scheduler.Enqueue(tk)
+		base.state.Store(int32(taskcommon.Retry))
+		tk.Cancel()
+
+		scheduler.schedule()
+		require.True(t, scheduler.runningTasks.Contain(404))
+		scheduler.check()
+		require.Equal(t, int32(1), dropCalls.Load())
+		require.False(t, scheduler.HasTask(404))
+	})
+
+	t.Run("non-canceled DropConfirmable Retry task in execPool routes to runningTasks for Drop", func(t *testing.T) {
+		cluster := session.NewMockCluster(t)
+		cluster.EXPECT().QuerySlot().Return(map[int64]*session.WorkerSlots{
+			1: {NodeID: 1, AvailableSlots: 4},
+		}).Once()
+
+		scheduler := NewGlobalTaskScheduler(context.Background(), cluster).(*globalTaskScheduler)
+		defer scheduler.Stop()
+		scheduler.queryPollInterval = 0
+
+		var dropCalls atomic.Int32
+		base := newCancelableTestTask(405, taskcommon.Init)
+		base.onQuery = func(session.Cluster) {
+			// Simulate Inspector detaching/canceling or worker moving to terminal failed.
+			base.state.Store(int32(taskcommon.Failed))
+		}
+		tk := &dropConfirmableTestTask{
+			cancelableTestTask: base,
+			onDropWithErr: func(session.Cluster) error {
+				dropCalls.Add(1)
+				return nil
+			},
+		}
+
+		scheduler.Enqueue(tk)
+		// Task is NOT canceled when schedule() pops it with available slots in taskcommon.Retry.
+		base.state.Store(int32(taskcommon.Retry))
+		require.False(t, tk.IsCanceled())
+
+		scheduler.schedule()
+		require.True(t, scheduler.HasTask(405), "non-canceled DropConfirmable Retry task must NOT be silently dropped")
+		require.True(t, scheduler.runningTasks.Contain(405))
+
+		scheduler.check()
+		require.Equal(t, int32(1), dropCalls.Load())
+		require.False(t, scheduler.HasTask(405))
+	})
+}
+
+type pendingDropSafetyTask struct {
+	*dropConfirmableTestTask
+	pendingDrop atomic.Bool
+}
+
+func (p *pendingDropSafetyTask) HasPendingWorkerDrop() bool {
+	return p.pendingDrop.Load()
+}
+
+func TestGlobalScheduler_FinishCreateSafetyValveRoutesPendingDropToRunning(t *testing.T) {
+	for _, terminalState := range []taskcommon.State{taskcommon.Failed, taskcommon.Finished} {
+		t.Run(terminalState.String(), func(t *testing.T) {
+			cluster := session.NewMockCluster(t)
+			cluster.EXPECT().QuerySlot().Return(map[int64]*session.WorkerSlots{
+				1: {NodeID: 1, AvailableSlots: 4},
+			}).Once()
+
+			scheduler := NewGlobalTaskScheduler(context.Background(), cluster).(*globalTaskScheduler)
+			defer scheduler.Stop()
+			scheduler.queryPollInterval = 0
+
+			var queryCalls, dropCalls atomic.Int32
+			base := newCancelableTestTask(406, taskcommon.Init)
+			tk := &pendingDropSafetyTask{
+				dropConfirmableTestTask: &dropConfirmableTestTask{
+					cancelableTestTask: base,
+				},
+			}
+			tk.pendingDrop.Store(true)
+			base.onCreate = func(int64, session.Cluster, taskcommon.Resource) {
+				// CreateTaskOnWorker reaches terminal state while still retaining an un-dropped worker node.
+				base.state.Store(int32(terminalState))
+			}
+			base.onQuery = func(session.Cluster) {
+				queryCalls.Add(1)
+			}
+			tk.onDropWithErr = func(session.Cluster) error {
+				dropCalls.Add(1)
+				tk.pendingDrop.Store(false)
+				return nil
+			}
+
+			scheduler.Enqueue(tk)
+			scheduler.schedule()
+
+			require.True(t, scheduler.HasTask(406), "finishCreate safety valve must keep %s task tracked when HasPendingWorkerDrop is true", terminalState)
+			require.True(t, scheduler.runningTasks.Contain(406))
+
+			scheduler.check()
+			require.Zero(t, queryCalls.Load(), "already-terminal DropConfirmable task must skip QueryTaskOnWorker")
+			require.Equal(t, int32(1), dropCalls.Load())
+			require.False(t, scheduler.HasTask(406))
+		})
+	}
+}
+
+func TestGlobalScheduler_TerminalTasksBehindZeroSlotHeadNeverStarve(t *testing.T) {
+	cluster := session.NewMockCluster(t)
+	cluster.EXPECT().QuerySlot().Return(map[int64]*session.WorkerSlots{
+		1: {NodeID: 1, AvailableSlots: 0},
+	}).Once()
+
+	scheduler := NewGlobalTaskScheduler(context.Background(), cluster).(*globalTaskScheduler)
+	defer scheduler.Stop()
+	scheduler.queryPollInterval = 0
+
+	// Head task A (lower ID) is blocked on zero worker slots.
+	head := newCancelableTestTask(501, taskcommon.Init)
+
+	// Behind task B (no pending worker drop) became Failed without Cancel().
+	behindNoDrop := &pendingDropSafetyTask{
+		dropConfirmableTestTask: &dropConfirmableTestTask{
+			cancelableTestTask: newCancelableTestTask(502, taskcommon.Init),
+		},
+	}
+
+	// Behind task C (has pending worker drop) became Finished without Cancel().
+	var dropCalls atomic.Int32
+	behindWithDrop := &pendingDropSafetyTask{
+		dropConfirmableTestTask: &dropConfirmableTestTask{
+			cancelableTestTask: newCancelableTestTask(503, taskcommon.Init),
+			onDropWithErr: func(session.Cluster) error {
+				dropCalls.Add(1)
+				return nil
+			},
+		},
+	}
+	behindWithDrop.pendingDrop.Store(true)
+
+	scheduler.Enqueue(head)
+	scheduler.Enqueue(behindNoDrop)
+	scheduler.Enqueue(behindWithDrop)
+
+	behindNoDrop.state.Store(int32(taskcommon.Failed))
+	behindWithDrop.state.Store(int32(taskcommon.Finished))
+
+	scheduler.schedule()
+
+	require.True(t, scheduler.HasTask(501), "head task A remains queued behind 0 slots")
+	require.Equal(t, 1, scheduler.pendingTasks.TaskCount())
+	require.False(t, scheduler.HasTask(502), "terminal task B without pending drop must be unregistered immediately")
+	require.True(t, scheduler.runningTasks.Contain(503), "terminal task C with pending drop must move to runningTasks")
+
+	scheduler.check()
+	require.Equal(t, int32(1), dropCalls.Load())
+	require.False(t, scheduler.HasTask(503))
+}
+
+func TestGlobalScheduler_CancelTaskBeforeEnqueue(t *testing.T) {
+	t.Run("Init task pre-canceled before Enqueue never dispatches even with free slots", func(t *testing.T) {
+		cluster := session.NewMockCluster(t)
+		cluster.EXPECT().QuerySlot().Return(map[int64]*session.WorkerSlots{
+			1: {NodeID: 1, AvailableSlots: 8},
+		}).Once()
+
+		scheduler := NewGlobalTaskScheduler(context.Background(), cluster).(*globalTaskScheduler)
+		defer scheduler.Stop()
+
+		// Cancel arrives BEFORE Enqueue (mirrors compactionInspector.LoadMeta -> analyzeInspector.Start).
+		scheduler.CancelTask(601)
+
+		var dispatchedNode atomic.Int64
+		tk := newCancelableTestTask(601, taskcommon.Init)
+		tk.onCreate = func(nodeID int64, _ session.Cluster, _ taskcommon.Resource) {
+			dispatchedNode.Store(nodeID)
+			require.True(t, tk.IsCanceled())
+			tk.state.Store(int32(taskcommon.Failed))
+		}
+
+		scheduler.Enqueue(tk)
+		require.True(t, tk.IsCanceled(), "Enqueue must immediately apply pending CancelTask")
+
+		scheduler.schedule()
+		require.Equal(t, int64(NullNodeID), dispatchedNode.Load(), "pre-canceled Init task must retire via NullNodeID without worker dispatch")
+		require.False(t, scheduler.HasTask(601))
+	})
+
+	t.Run("InProgress task pre-canceled before Enqueue enters runningTasks already canceled", func(t *testing.T) {
+		cluster := session.NewMockCluster(t)
+		scheduler := NewGlobalTaskScheduler(context.Background(), cluster).(*globalTaskScheduler)
+		defer scheduler.Stop()
+		scheduler.queryPollInterval = 0
+
+		scheduler.CancelTask(602)
+
+		var sawCanceledOnFirstQuery atomic.Bool
+		tk := newCancelableTestTask(602, taskcommon.InProgress)
+		tk.onQuery = func(session.Cluster) {
+			sawCanceledOnFirstQuery.Store(tk.IsCanceled())
+			tk.state.Store(int32(taskcommon.Failed))
+		}
+
+		scheduler.Enqueue(tk)
+		require.True(t, tk.IsCanceled())
+		require.True(t, scheduler.runningTasks.Contain(602))
+
+		scheduler.check()
+		require.True(t, sawCanceledOnFirstQuery.Load())
+		require.False(t, scheduler.HasTask(602))
+	})
+
+	t.Run("ClearPendingCancel drops unused pre-cancel entry", func(t *testing.T) {
+		cluster := session.NewMockCluster(t)
+		scheduler := NewGlobalTaskScheduler(context.Background(), cluster).(*globalTaskScheduler)
+		defer scheduler.Stop()
+
+		scheduler.CancelTask(603)
+		scheduler.ClearPendingCancel(603)
+
+		tk := newCancelableTestTask(603, taskcommon.Init)
+		scheduler.Enqueue(tk)
+		require.False(t, tk.IsCanceled())
+	})
+}
+
+func TestGlobalScheduler_TryRemovePendingTask_PreservesPendingWorkerDrop(t *testing.T) {
+	cluster := session.NewMockCluster(t)
+	scheduler := NewGlobalTaskScheduler(context.Background(), cluster).(*globalTaskScheduler)
+	defer scheduler.Stop()
+
+	tk := &pendingDropSafetyTask{
+		dropConfirmableTestTask: &dropConfirmableTestTask{
+			cancelableTestTask: newCancelableTestTask(610, taskcommon.Init),
+		},
+	}
+	tk.pendingDrop.Store(true)
+
+	scheduler.Enqueue(tk)
+	require.False(t, scheduler.TryRemovePendingTask(610), "TryRemovePendingTask must return false while HasPendingWorkerDrop is true")
+	require.True(t, scheduler.HasTask(610))
+
+	tk.pendingDrop.Store(false)
+	require.True(t, scheduler.TryRemovePendingTask(610), "TryRemovePendingTask must succeed once pending worker drop is cleared")
+	require.False(t, scheduler.HasTask(610))
+}
+
+type prevWorkerVerifierTestTask struct {
+	*cancelableTestTask
+	hasPrev  atomic.Bool
+	onVerify func(session.Cluster) bool
+}
+
+func (p *prevWorkerVerifierTestTask) HasPrevWorkerToVerify() bool {
+	return p.hasPrev.Load()
+}
+
+func (p *prevWorkerVerifierTestTask) VerifyPrevWorker(cluster session.Cluster) bool {
+	if p.onVerify != nil {
+		return p.onVerify(cluster)
+	}
+	return false
+}
+
+func TestGlobalScheduler_PrevWorkerVerifier_BypassesSlotAllocation(t *testing.T) {
+	t.Run("zero-slot cluster adopts pipelining+prevNodeID at head and behind blocked head", func(t *testing.T) {
+		cluster := session.NewMockCluster(t)
+		cluster.EXPECT().QuerySlot().Return(map[int64]*session.WorkerSlots{
+			1: {NodeID: 1, AvailableSlots: 0},
+		}).Once()
+
+		scheduler := NewGlobalTaskScheduler(context.Background(), cluster).(*globalTaskScheduler)
+		defer scheduler.Stop()
+
+		// Head task 701: has prev worker to verify -> adopted into runningTasks despite 0 slots!
+		headVerify := &prevWorkerVerifierTestTask{
+			cancelableTestTask: newCancelableTestTask(701, taskcommon.Init),
+		}
+		headVerify.hasPrev.Store(true)
+		headVerify.onVerify = func(session.Cluster) bool {
+			headVerify.hasPrev.Store(false)
+			headVerify.state.Store(int32(taskcommon.InProgress))
+			return true
+		}
+
+		// Task 702: normal fresh task -> blocks on 0 slots.
+		blocked := newCancelableTestTask(702, taskcommon.Init)
+
+		// Task 703 behind blocked 702: has prev worker to verify -> adopted via completeLocalTasksBehind!
+		behindVerify := &prevWorkerVerifierTestTask{
+			cancelableTestTask: newCancelableTestTask(703, taskcommon.Init),
+		}
+		behindVerify.hasPrev.Store(true)
+		behindAdopted := make(chan struct{})
+		behindVerify.onVerify = func(session.Cluster) bool {
+			behindVerify.hasPrev.Store(false)
+			behindVerify.state.Store(int32(taskcommon.InProgress))
+			close(behindAdopted)
+			return true
+		}
+
+		scheduler.Enqueue(headVerify)
+		scheduler.Enqueue(blocked)
+		scheduler.Enqueue(behindVerify)
+
+		scheduler.schedule()
+		select {
+		case <-behindAdopted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for behind prev-worker verification")
+		}
+		scheduler.localWG.Wait()
+
+		require.True(t, scheduler.runningTasks.Contain(701), "head pipelining+prevNodeID must be adopted even with 0 slots")
+		require.True(t, scheduler.runningTasks.Contain(703), "behind pipelining+prevNodeID must be adopted even behind 0-slot head")
+		require.True(t, scheduler.HasTask(702), "fresh task 702 remains queued")
+		require.Equal(t, 1, scheduler.pendingTasks.TaskCount())
+	})
+
+	t.Run("available-slot cluster adopts prev worker without charging nodePicker slots", func(t *testing.T) {
+		cluster := session.NewMockCluster(t)
+		// Exactly 1 real slot available on node 1.
+		cluster.EXPECT().QuerySlot().Return(map[int64]*session.WorkerSlots{
+			1: {NodeID: 1, AvailableSlots: 1},
+		}).Once()
+
+		scheduler := NewGlobalTaskScheduler(context.Background(), cluster).(*globalTaskScheduler)
+		defer scheduler.Stop()
+
+		// Task 711 (lower ID): pipelining+prevNodeID -> MUST NOT consume node 1's single slot!
+		adopted := &prevWorkerVerifierTestTask{
+			cancelableTestTask: newCancelableTestTask(711, taskcommon.Init),
+		}
+		adopted.hasPrev.Store(true)
+		adopted.onVerify = func(session.Cluster) bool {
+			adopted.hasPrev.Store(false)
+			adopted.state.Store(int32(taskcommon.InProgress))
+			return true
+		}
+
+		// Task 712 (higher ID): fresh Init task requiring 1 slot -> MUST get node 1's slot in the SAME round!
+		fresh := newCancelableTestTask(712, taskcommon.Init)
+		fresh.onCreate = func(nodeID int64, _ session.Cluster, _ taskcommon.Resource) {
+			fresh.state.Store(int32(taskcommon.InProgress))
+		}
+
+		scheduler.Enqueue(adopted)
+		scheduler.Enqueue(fresh)
+		scheduler.schedule()
+
+		require.True(t, scheduler.runningTasks.Contain(711), "prev worker task must be adopted into runningTasks")
+		require.Equal(t, int64(-999), adopted.createNode.Load(), "adopted task must not invoke CreateTaskOnWorker")
+		require.True(t, scheduler.runningTasks.Contain(712), "fresh task must receive the uncharged real slot in the same round")
+		require.Equal(t, int64(1), fresh.createNode.Load())
+	})
+
+	t.Run("cleared prev worker requeues without failure backoff and dispatches next round", func(t *testing.T) {
+		cluster := session.NewMockCluster(t)
+		cluster.EXPECT().QuerySlot().Return(map[int64]*session.WorkerSlots{
+			1: {NodeID: 1, AvailableSlots: 2},
+		}).Twice()
+
+		scheduler := NewGlobalTaskScheduler(context.Background(), cluster).(*globalTaskScheduler)
+		defer scheduler.Stop()
+
+		tk := &prevWorkerVerifierTestTask{
+			cancelableTestTask: newCancelableTestTask(721, taskcommon.Init),
+		}
+		tk.hasPrev.Store(true)
+		tk.onVerify = func(session.Cluster) bool {
+			// Prev worker confirmed absent/dropped and NodeID cleared -> ready for fresh slot!
+			tk.hasPrev.Store(false)
+			return false
+		}
+		tk.onCreate = func(nodeID int64, _ session.Cluster, _ taskcommon.Resource) {
+			tk.state.Store(int32(taskcommon.InProgress))
+		}
+
+		scheduler.Enqueue(tk)
+		// Round 1: verifies and clears prev worker without backoff.
+		scheduler.schedule()
+		require.False(t, scheduler.taskInBackoff(tk), "clean prev worker clearance must not apply failure backoff")
+		require.Equal(t, 1, scheduler.pendingTasks.TaskCount())
+
+		// Round 2: immediately allocates fresh slot and dispatches.
+		scheduler.schedule()
+		require.True(t, scheduler.runningTasks.Contain(721))
+		require.Equal(t, int64(1), tk.createNode.Load())
+	})
+}
+
+func TestGlobalScheduler_CanceledRetryFromFinishCreate_PreservesBackoff(t *testing.T) {
+	paramtable.Get().Save(paramtable.Get().DataCoordCfg.TaskRetryBackoffInterval.Key, "1")
+	defer paramtable.Get().Reset(paramtable.Get().DataCoordCfg.TaskRetryBackoffInterval.Key)
+
+	cluster := session.NewMockCluster(t)
+	cluster.EXPECT().QuerySlot().Return(map[int64]*session.WorkerSlots{}).Once()
+	scheduler := NewGlobalTaskScheduler(context.Background(), cluster).(*globalTaskScheduler)
+	defer scheduler.Stop()
+	scheduler.queryPollInterval = 0
+
+	tk := newCancelableTestTask(730, taskcommon.Init)
+	tk.Cancel()
+	var queryCalls atomic.Int32
+	tk.onCreate = func(int64, session.Cluster, taskcommon.Resource) {
+		tk.state.Store(int32(taskcommon.Retry))
+	}
+	tk.onQuery = func(session.Cluster) {
+		queryCalls.Add(1)
+		tk.state.Store(int32(taskcommon.Failed))
+	}
+
+	scheduler.Enqueue(tk)
+	// schedule() retires canceled Init tasks via CreateTaskOnWorker(NullNodeID)
+	// -> finishCreate(); when CreateTaskOnWorker returns Retry, finishCreate must
+	// route it to runningTasks AND record backoff + future nextChecks instead
+	// of clearing them.
+	scheduler.schedule()
+
+	require.True(t, scheduler.runningTasks.Contain(730))
+	require.True(t, scheduler.backoffs.Contain(730), "canceled Retry from finishCreate must record backoff")
+	nextCheck, ok := scheduler.nextChecks.Get(730)
+	require.True(t, ok, "canceled Retry from finishCreate must schedule nextChecks in the future")
+	require.True(t, nextCheck.After(time.Now()), "nextChecks must be in the future")
+
+	// Immediate check() must respect nextChecks backoff and skip polling!
+	scheduler.check()
+	require.Zero(t, queryCalls.Load(), "immediate check() must skip polling while nextChecks backoff is active")
+
+	// Once nextChecks expires, check() polls and converges cleanly.
+	scheduler.nextChecks.Insert(730, time.Now().Add(-time.Millisecond))
+	scheduler.check()
+	require.Equal(t, int32(1), queryCalls.Load())
+	require.False(t, scheduler.HasTask(730))
 }

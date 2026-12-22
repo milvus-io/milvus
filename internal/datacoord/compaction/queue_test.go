@@ -18,6 +18,7 @@ package compaction
 
 import (
 	"fmt"
+	"reflect"
 	"sync"
 	"testing"
 
@@ -528,26 +529,6 @@ func TestCompactionQueue_RemoveByChannel(t *testing.T) {
 		assertQueueInvariants(t, cq)
 	})
 
-	t.Run("struct literal with nil itemsByChannel lazily rebuilds index", func(t *testing.T) {
-		cq := &CompactionQueue{
-			pq: PriorityQueue[ctask.CompactionTask]{
-				{value: newTestMixQueueTask(3, "ch1"), priority: 3},
-				{value: newTestMixQueueTask(1, "ch2"), priority: 1},
-				{value: newTestMixQueueTask(2, "ch1"), priority: 2},
-			},
-			prioritizer: DefaultPrioritizer,
-		}
-		removed := cq.removeByChannel("ch1")
-		require.Len(t, removed, 2)
-		require.Equal(t, 1, cq.Len())
-		assertQueueInvariants(t, cq)
-
-		tk, err := cq.Dequeue()
-		require.NoError(t, err)
-		require.Equal(t, int64(1), tk.GetTaskProto().GetPlanID())
-		assertQueueInvariants(t, cq)
-	})
-
 	t.Run("concurrent enqueue dequeue removeByChannel removeAll race test", func(t *testing.T) {
 		cq := NewCompactionQueue(0, DefaultPrioritizer)
 		var wg sync.WaitGroup
@@ -584,4 +565,67 @@ func TestCompactionQueue_RemoveByChannel(t *testing.T) {
 		wg.Wait()
 		assertQueueInvariants(t, cq)
 	})
+}
+
+func TestCompactionQueue_SelectForSchedulePreservesBucketsAndItemRemoval(t *testing.T) {
+	cq := NewCompactionQueue(32, DefaultPrioritizer)
+	require.NoError(t, cq.Enqueue(newTestMixQueueTask(1, "ch-keep")))
+	require.NoError(t, cq.Enqueue(newTestMixQueueTask(2, "ch-sel")))
+	require.NoError(t, cq.Enqueue(newTestMixQueueTask(3, "ch-keep")))
+	require.NoError(t, cq.Enqueue(newTestMixQueueTask(4, "ch-defer")))
+	assertQueueInvariants(t, cq)
+
+	cq.lock.RLock()
+	keepBucketPtrBefore := reflect.ValueOf(cq.itemsByChannel["ch-keep"]).Pointer()
+	deferBucketPtrBefore := reflect.ValueOf(cq.itemsByChannel["ch-defer"]).Pointer()
+	cq.lock.RUnlock()
+
+	for round := 0; round < 10; round++ {
+		selected, deferred := cq.selectForSchedule(func(tk ctask.CompactionTask) scheduleDecision {
+			switch tk.GetTaskProto().GetChannel() {
+			case "ch-sel":
+				return scheduleSelect
+			case "ch-defer":
+				return scheduleDeferL0
+			default:
+				return scheduleKeep
+			}
+		})
+		if round == 0 {
+			require.Len(t, selected, 1)
+			require.Equal(t, int64(2), selected[0].GetTaskProto().GetPlanID())
+		} else {
+			require.Empty(t, selected)
+		}
+		require.Len(t, deferred, 1)
+		require.Equal(t, int64(4), deferred[0].value.GetTaskProto().GetPlanID())
+		assertQueueInvariants(t, cq)
+
+		cq.lock.RLock()
+		_, hasSel := cq.itemsByChannel["ch-sel"]
+		keepBucketPtrAfter := reflect.ValueOf(cq.itemsByChannel["ch-keep"]).Pointer()
+		deferBucketPtrAfter := reflect.ValueOf(cq.itemsByChannel["ch-defer"]).Pointer()
+		cq.lock.RUnlock()
+
+		require.False(t, hasSel, "selected channel bucket must be removed once empty")
+		require.Equal(t, keepBucketPtrBefore, keepBucketPtrAfter, "excluded channel bucket must not be deleted/reallocated")
+		require.Equal(t, deferBucketPtrBefore, deferBucketPtrAfter, "deferred channel bucket must not be deleted/reallocated")
+
+		if round == 9 {
+			require.Equal(t, 3, cq.Len())
+			require.True(t, cq.removeItem(deferred[0]))
+			require.Equal(t, 2, cq.Len())
+			require.False(t, cq.removeItem(deferred[0]))
+			assertQueueInvariants(t, cq)
+		}
+	}
+
+	require.Equal(t, 2, cq.Len())
+	tk1, err := cq.Dequeue()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), tk1.GetTaskProto().GetPlanID())
+	tk2, err := cq.Dequeue()
+	require.NoError(t, err)
+	require.Equal(t, int64(3), tk2.GetTaskProto().GetPlanID())
+	assertQueueInvariants(t, cq)
 }

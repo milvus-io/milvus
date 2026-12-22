@@ -75,6 +75,7 @@ type ClusteringCompactionTask struct {
 
 	times    *taskcommon.Times
 	resource taskresource.Cache
+	cancelFlag
 }
 
 func (t *ClusteringCompactionTask) GetTaskID() int64 {
@@ -86,7 +87,182 @@ func (t *ClusteringCompactionTask) GetTaskType() taskcommon.Type {
 }
 
 func (t *ClusteringCompactionTask) GetTaskState() taskcommon.State {
+	if t.IsRestartVerifyDrop() {
+		return taskcommon.InProgress
+	}
 	return taskcommon.FromCompactionState(t.GetTaskProto().GetState())
+}
+
+func (t *ClusteringCompactionTask) HasPrevWorkerToVerify() bool {
+	if t.IsCanceled() {
+		return false
+	}
+	p := t.GetTaskProto()
+	return p.GetState() == datapb.CompactionTaskState_pipelining && p.GetNodeID() > 0
+}
+
+func (t *ClusteringCompactionTask) VerifyPrevWorker(cluster session.Cluster) bool {
+	taskProto := t.GetTaskProto()
+	prev := taskProto.GetNodeID()
+	if prev <= 0 {
+		return false
+	}
+	planID := taskProto.GetPlanID()
+
+	// Case A: Already-counted retryable worker failure requeue persisted before
+	// DropCompaction (or crashed before clearing NodeID). Skip QueryCompaction
+	// (DN may already have deleted the entry and return bare failed), confirm
+	// idempotent DropCompaction, and clear NodeID + marker without touching RetryTimes.
+	if taskProto.GetFailReason() == clusteringRetryRequeueMarker {
+		if !t.IsWorkerDropConfirmed() {
+			if dropErr := cluster.DropCompaction(prev, planID); dropErr != nil && !errors.Is(dropErr, merr.ErrNodeNotFound) {
+				mlog.Warn(context.TODO(), "clusteringCompactionTask failed to confirm drop for counted retry requeue",
+					mlog.Int64("planID", planID), mlog.FieldNodeID(prev), mlog.Err(dropErr))
+				if t.IsCanceled() {
+					if _, saveErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+						return cur.GetState() == datapb.CompactionTaskState_pipelining && cur.GetNodeID() == prev
+					}, SetState(datapb.CompactionTaskState_executing), SetNodeID(prev), setFailReason("")); saveErr != nil {
+						t.setTaskInMemoryLocked(SetState(datapb.CompactionTaskState_executing), SetNodeID(prev), setFailReason(""))
+					}
+				}
+				return true
+			}
+			t.MarkWorkerDropConfirmed()
+		}
+		if _, saveErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+			return cur.GetState() == datapb.CompactionTaskState_pipelining && cur.GetNodeID() == prev
+		}, SetNodeID(meta.NullNodeID), setFailReason("")); saveErr != nil {
+			mlog.Warn(context.TODO(), "clusteringCompactionTask failed to clear NodeID after counted retry drop",
+				mlog.Int64("planID", planID), mlog.FieldNodeID(prev), mlog.Err(saveErr))
+			return true
+		}
+		t.ClearDispatchedNode()
+		t.ClearWorkerDropConfirmed()
+		return false
+	}
+
+	// Case B: Uncounted Phase 1 dispatch intent persisted immediately before
+	// CreateCompaction. Any real worker FailStatus (retryable or permanent) is
+	// adopted into (executing, prev) so QueryTaskOnWorker accounts for it
+	// uniformly; bare failed / ErrCompactionResultNotFound / ErrNodeNotFound
+	// confirms Drop and increments RetryTimes (failing at budget) to prevent
+	// unbounded Create timeout loops.
+	if taskProto.GetFailReason() == clusteringDispatchIntentMarker {
+		switch verifyOrClearPrevWorker(planID, prev, cluster, &t.cancelFlag, func() error {
+			_, saveErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+				return cur.GetState() == datapb.CompactionTaskState_pipelining && cur.GetNodeID() == prev
+			}, func(task *datapb.CompactionTask) {
+				task.NodeID = meta.NullNodeID
+				if task.RetryTimes < t.maxRetryTimes {
+					task.RetryTimes++
+					task.FailReason = ""
+				} else {
+					task.State = datapb.CompactionTaskState_failed
+					task.FailReason = "clustering compaction dispatch failed: worker has no plan"
+					task.EndTime = time.Now().Unix()
+				}
+			})
+			return saveErr
+		}) {
+		case prevWorkerAdopted:
+			if _, saveErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+				return cur.GetState() == datapb.CompactionTaskState_pipelining && cur.GetNodeID() == prev
+			}, SetState(datapb.CompactionTaskState_executing), SetNodeID(prev), setFailReason("")); saveErr != nil {
+				t.setTaskInMemoryLocked(SetState(datapb.CompactionTaskState_executing), SetNodeID(prev), setFailReason(""))
+			}
+			return true
+		case prevWorkerRetryLater:
+			if t.IsCanceled() {
+				if _, saveErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+					return cur.GetState() == datapb.CompactionTaskState_pipelining && cur.GetNodeID() == prev
+				}, SetState(datapb.CompactionTaskState_executing), SetNodeID(prev), setFailReason("")); saveErr != nil {
+					t.setTaskInMemoryLocked(SetState(datapb.CompactionTaskState_executing), SetNodeID(prev), setFailReason(""))
+				}
+			}
+			return true
+		default:
+			return t.GetTaskProto().GetState() == datapb.CompactionTaskState_failed
+		}
+	}
+
+	// Case C: Rolling-upgrade legacy KV shape (pipelining + prevNodeID > 0 +
+	// empty FailReason written by pre-PR DataCoord after retryable worker
+	// failure or create rollback, where RetryTimes was already incremented).
+	// Adopt running/completed or permanent FailStatus; for retryable FailStatus
+	// or bare failed, confirm Drop and clear NodeID WITHOUT incrementing
+	// RetryTimes again.
+	if !t.IsWorkerDropConfirmed() {
+		res, err := cluster.QueryCompaction(prev, &datapb.CompactionStateRequest{PlanID: planID})
+		if err != nil {
+			if errors.Is(err, merr.ErrNodeNotFound) {
+				t.MarkWorkerDropConfirmed()
+			} else if errors.Is(err, merr.ErrCompactionResultNotFound) {
+				if dropErr := cluster.DropCompaction(prev, planID); dropErr != nil && !errors.Is(dropErr, merr.ErrNodeNotFound) {
+					mlog.Warn(context.TODO(), "clusteringCompactionTask failed to drop legacy previous worker after result not found",
+						mlog.Int64("planID", planID), mlog.FieldNodeID(prev), mlog.Err(dropErr))
+					return true
+				}
+				t.MarkWorkerDropConfirmed()
+			} else {
+				mlog.Warn(context.TODO(), "clusteringCompactionTask transient query error verifying legacy previous worker",
+					mlog.Int64("planID", planID), mlog.FieldNodeID(prev), mlog.Err(err))
+				if t.IsCanceled() {
+					if _, saveErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+						return cur.GetState() == datapb.CompactionTaskState_pipelining && cur.GetNodeID() == prev
+					}, SetState(datapb.CompactionTaskState_executing), SetNodeID(prev)); saveErr != nil {
+						t.setTaskInMemoryLocked(SetState(datapb.CompactionTaskState_executing), SetNodeID(prev))
+					}
+				}
+				return true
+			}
+		} else if res == nil {
+			return true
+		} else {
+			switch res.GetState() {
+			case datapb.CompactionTaskState_pipelining,
+				datapb.CompactionTaskState_executing,
+				datapb.CompactionTaskState_completed:
+				if _, saveErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+					return cur.GetState() == datapb.CompactionTaskState_pipelining && cur.GetNodeID() == prev
+				}, SetState(datapb.CompactionTaskState_executing), SetNodeID(prev)); saveErr != nil {
+					t.setTaskInMemoryLocked(SetState(datapb.CompactionTaskState_executing), SetNodeID(prev))
+				}
+				return true
+			case datapb.CompactionTaskState_failed:
+				if failStatus := res.GetFailStatus(); failStatus != nil && !merr.Ok(failStatus) && !merr.IsRetryableErr(merr.Error(failStatus)) {
+					if _, saveErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+						return cur.GetState() == datapb.CompactionTaskState_pipelining && cur.GetNodeID() == prev
+					}, SetState(datapb.CompactionTaskState_executing), SetNodeID(prev)); saveErr != nil {
+						t.setTaskInMemoryLocked(SetState(datapb.CompactionTaskState_executing), SetNodeID(prev))
+					}
+					return true
+				}
+				if dropErr := cluster.DropCompaction(prev, planID); dropErr != nil && !errors.Is(dropErr, merr.ErrNodeNotFound) {
+					mlog.Warn(context.TODO(), "clusteringCompactionTask failed to drop legacy previous worker before redispatch",
+						mlog.Int64("planID", planID), mlog.FieldNodeID(prev), mlog.Err(dropErr))
+					return true
+				}
+				t.MarkWorkerDropConfirmed()
+			default:
+				if dropErr := cluster.DropCompaction(prev, planID); dropErr != nil && !errors.Is(dropErr, merr.ErrNodeNotFound) {
+					mlog.Warn(context.TODO(), "clusteringCompactionTask failed to drop legacy previous worker before redispatch",
+						mlog.Int64("planID", planID), mlog.FieldNodeID(prev), mlog.Err(dropErr))
+					return true
+				}
+				t.MarkWorkerDropConfirmed()
+			}
+		}
+	}
+	if _, saveErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+		return cur.GetState() == datapb.CompactionTaskState_pipelining && cur.GetNodeID() == prev
+	}, SetNodeID(meta.NullNodeID)); saveErr != nil {
+		mlog.Warn(context.TODO(), "clusteringCompactionTask failed to clear legacy previous NodeID after drop",
+			mlog.Int64("planID", planID), mlog.FieldNodeID(prev), mlog.Err(saveErr))
+		return true
+	}
+	t.ClearDispatchedNode()
+	t.ClearWorkerDropConfirmed()
+	return false
 }
 
 // GetTaskResource: a clustering compaction buckets its input in memory up to
@@ -118,23 +294,129 @@ func (t *ClusteringCompactionTask) GetTaskVersion() int64 {
 	return int64(t.GetTaskProto().GetRetryTimes())
 }
 
+var errClusteringPrevNodeDropPending = errors.New("previous worker drop pending")
+
 func (t *ClusteringCompactionTask) retryOnError(err error) {
+	if err == nil || errors.Is(err, errClusteringPrevNodeDropPending) {
+		return
+	}
+	mlog.Warn(context.TODO(), "clustering compaction task failed", mlog.Err(err))
+	if merr.IsRetryableErr(err) && t.GetTaskProto().RetryTimes < t.maxRetryTimes {
+		// retry in next Process
+		err = t.UpdateAndSaveTaskMeta(setRetryTimes(t.GetTaskProto().RetryTimes + 1))
+	} else {
+		mlog.Error(context.TODO(), "task fail with unretryable reason or meet max retry times", mlog.Err(err))
+		err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error()))
+	}
 	if err != nil {
-		mlog.Warn(context.TODO(), "clustering compaction task failed", mlog.Err(err))
-		if merr.IsRetryableErr(err) && t.GetTaskProto().RetryTimes < t.maxRetryTimes {
-			// retry in next Process
-			err = t.UpdateAndSaveTaskMeta(setRetryTimes(t.GetTaskProto().RetryTimes + 1))
+		mlog.Warn(context.TODO(), "Failed to updateAndSaveTaskMeta", mlog.Err(err))
+	}
+}
+
+// retryOnErrorIfState applies retry/failure accounting only while the task
+// remains in expectedState at expectedGen under stateMu, preventing a delayed
+// error handler (such as QueryTaskOnWorker after processMetaSaved) from
+// mutating RetryTimes or failing a subsequent stage already advanced by
+// Inspector.Process().
+func (t *ClusteringCompactionTask) retryOnErrorIfState(err error, expectedState datapb.CompactionTaskState, expectedGen uint64) {
+	if err == nil || errors.Is(err, errClusteringPrevNodeDropPending) {
+		return
+	}
+	mlog.Warn(context.TODO(), "clustering compaction task failed", mlog.Err(err))
+	_, saveErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+		return cur.GetState() == expectedState && t.stateGen.Load() == expectedGen
+	}, func(task *datapb.CompactionTask) {
+		if merr.IsRetryableErr(err) && task.RetryTimes < t.maxRetryTimes {
+			task.RetryTimes++
 		} else {
 			mlog.Error(context.TODO(), "task fail with unretryable reason or meet max retry times", mlog.Err(err))
-			err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error()))
+			SetState(datapb.CompactionTaskState_failed)(task)
+			setFailReason(err.Error())(task)
 		}
-		if err != nil {
-			mlog.Warn(context.TODO(), "Failed to updateAndSaveTaskMeta", mlog.Err(err))
+	})
+	if saveErr != nil {
+		mlog.Warn(context.TODO(), "Failed to updateAndSaveTaskMeta in retryOnErrorIfState", mlog.Err(saveErr))
+	}
+}
+
+// retryOnErrorForProcess guards Process()-side error transitions against racing
+// with a concurrent doCompact/CreateTaskOnWorker that has already dispatched
+// the task to a DataNode (executing or NodeID > 0) or changed task state.
+func (t *ClusteringCompactionTask) retryOnErrorForProcess(err error, startState datapb.CompactionTaskState, expectedGen uint64) {
+	if err == nil {
+		return
+	}
+	isNotFound := errors.Is(err, merr.ErrCollectionNotFound)
+	var rejectedActive bool
+	updated, saveErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+		state := cur.GetState()
+		if state == datapb.CompactionTaskState_executing ||
+			(state == datapb.CompactionTaskState_pipelining && (cur.GetNodeID() > 0 || t.LastDispatchedNodeID() > 0)) ||
+			state != startState ||
+			t.stateGen.Load() != expectedGen {
+			rejectedActive = true
+			return false
 		}
+		return true
+	}, func(task *datapb.CompactionTask) {
+		if merr.IsRetryableErr(err) && task.RetryTimes < t.maxRetryTimes {
+			task.RetryTimes++
+		} else {
+			SetState(datapb.CompactionTaskState_failed)(task)
+			setFailReason(err.Error())(task)
+		}
+	})
+	if saveErr != nil {
+		mlog.Warn(context.TODO(), "Failed to updateAndSaveTaskMeta in retryOnErrorForProcess", mlog.Err(saveErr))
+		return
+	}
+	if !updated && rejectedActive && isNotFound {
+		mlog.Warn(context.TODO(), "collection not found while clustering task active on worker, canceling cooperatively",
+			mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
+			mlog.Int64("collectionID", t.GetTaskProto().GetCollectionID()))
+		t.Cancel()
 	}
 }
 
 func (t *ClusteringCompactionTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
+	if t.IsCanceled() {
+		// If a previous worker attempt may still hold plan state (from an earlier
+		// retryable failure or a Query transient-error race), restore executing +
+		// trackedNode so globalTaskScheduler moves it to runningTasks and confirms
+		// terminal state + DropTaskOnWorkerWithError with retry.
+		trackedNode := t.GetTaskProto().GetNodeID()
+		if trackedNode <= 0 {
+			trackedNode = t.LastDispatchedNodeID()
+		}
+		if trackedNode > 0 {
+			if saveErr := t.UpdateAndSaveTaskMeta(
+				SetState(datapb.CompactionTaskState_executing),
+				SetNodeID(trackedNode),
+				clearInternalFailReasonMarker(),
+			); saveErr != nil {
+				mlog.Warn(context.TODO(), "clusteringCompactionTask failed to restore executing state for canceled tracked node; retaining in memory",
+					mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
+					mlog.Int64("previousNodeID", trackedNode),
+					mlog.Err(saveErr))
+				t.setTaskInMemoryLocked(
+					SetState(datapb.CompactionTaskState_executing),
+					SetNodeID(trackedNode),
+					clearInternalFailReasonMarker(),
+				)
+			}
+			return
+		}
+		if saveErr := t.UpdateAndSaveTaskMeta(
+			SetState(datapb.CompactionTaskState_failed),
+			setFailReason(CanceledChannelDropReason),
+			setEndTime(time.Now().Unix()),
+		); saveErr != nil {
+			mlog.Warn(context.TODO(), "clusteringCompactionTask failed to persist canceled state",
+				mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.Err(saveErr))
+		}
+		return
+	}
+
 	var err error
 	defer func() {
 		t.retryOnError(err)
@@ -151,23 +433,80 @@ func (t *ClusteringCompactionTask) CreateTaskOnWorker(nodeID int64, cluster sess
 		}
 	} else {
 		err = t.doCompact(nodeID, cluster, resource)
-		if err != nil {
+		if err != nil && !errors.Is(err, errClusteringPrevNodeDropPending) {
 			mlog.Warn(context.TODO(), "fail to submit compaction task", mlog.Err(err))
 			err = merr.WrapErrClusteringCompactionSubmitTaskFail("compact", err)
 		}
 	}
 }
 
+func (t *ClusteringCompactionTask) isAnalyzeFinished() bool {
+	analyzeID := t.GetTaskProto().GetAnalyzeTaskID()
+	if analyzeID <= 0 {
+		return true
+	}
+	if ptr, ok := t.analyzeScheduler.(globalTask.PendingTaskRemover); ok {
+		if ptr.HasTask(analyzeID) {
+			// Best-effort remove if pending (e.g. raced with Enqueue or fell back
+			// to Init on error under full worker slots).
+			if !ptr.TryRemovePendingTask(analyzeID) {
+				return false
+			}
+		}
+		return true
+	}
+	if t.analyzeMeta == nil {
+		return true
+	}
+	at := t.analyzeMeta.GetTask(analyzeID)
+	return at == nil ||
+		at.GetState() == indexpb.JobState_JobStateFinished ||
+		at.GetState() == indexpb.JobState_JobStateFailed
+}
+
 func (t *ClusteringCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
-	if t.meta.GetProducerChangeGroup(model.SegmentChangeSourceClustering, t.GetTaskProto().GetPlanID(), t.GetTaskProto().GetChannel()) != nil {
+	if g := t.meta.GetProducerChangeGroup(model.SegmentChangeSourceClustering, t.GetTaskProto().GetPlanID(), t.GetTaskProto().GetChannel()); g != nil {
+		if t.IsCanceled() {
+			opts := []compactionTaskOpt{setEndTime(time.Now().Unix())}
+			if g.State == model.SegmentChangeStateCommitted {
+				opts = append(opts, PromotePublishedCompleted())
+			} else {
+				opts = append(opts, PromoteCanceledFailed(CanceledChannelDropReason))
+			}
+			if saveErr := t.UpdateAndSaveTaskMeta(opts...); saveErr != nil {
+				mlog.Warn(context.TODO(), "clusteringCompactionTask failed to persist canceled group state",
+					mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.Err(saveErr))
+				return
+			}
+			t.ClearRestartVerifyDrop()
+			return
+		}
 		t.Process()
 		return
 	}
-	// If task is in analyzing state, skip querying the DataNode — the compaction has not been
-	// submitted yet. The state transition (analyzing → pipelining) is driven by Process() /
-	// processAnalyzing(). Once the state becomes pipelining, the scheduler will move the task
-	// back to pendingTasks and CreateTaskOnWorker will call doCompact.
-	if t.GetTaskProto().GetState() == datapb.CompactionTaskState_analyzing {
+	taskProto := t.GetTaskProto()
+	nodeID := taskProto.GetNodeID()
+	if nodeID <= 0 {
+		nodeID = t.LastDispatchedNodeID()
+	}
+	// If task is in analyzing state (or canceled with no worker NodeID), skip
+	// querying the DataNode — the compaction has not been submitted yet.
+	if taskProto.GetState() == datapb.CompactionTaskState_analyzing || (t.IsCanceled() && nodeID <= 0) {
+		if t.IsCanceled() && t.isAnalyzeFinished() {
+			if taskProto.GetState() == datapb.CompactionTaskState_completed {
+				t.ClearRestartVerifyDrop()
+				return
+			}
+			if saveErr := t.UpdateAndSaveTaskMeta(
+				PromoteCanceledFailed(CanceledChannelDropReason),
+				setEndTime(time.Now().Unix()),
+			); saveErr != nil {
+				mlog.Warn(context.TODO(), "clusteringCompactionTask failed to persist canceled analyzing state",
+					mlog.Int64("planID", taskProto.GetPlanID()), mlog.Err(saveErr))
+				return
+			}
+			t.ClearRestartVerifyDrop()
+		}
 		return
 	}
 
@@ -177,27 +516,79 @@ func (t *ClusteringCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 	}()
 
 	var result *datapb.CompactionPlanResult
-	result, err = cluster.QueryCompaction(t.GetTaskProto().GetNodeID(), &datapb.CompactionStateRequest{
-		PlanID: t.GetTaskProto().GetPlanID(),
+	result, err = cluster.QueryCompaction(nodeID, &datapb.CompactionStateRequest{
+		PlanID: taskProto.GetPlanID(),
 	})
 	if err != nil || result == nil {
-		if errors.Is(err, merr.ErrCompactionResultNotFound) {
-			if dropErr := cluster.DropCompaction(t.GetTaskProto().GetNodeID(), t.GetTaskProto().GetPlanID()); dropErr != nil {
+		if errors.Is(err, merr.ErrCompactionResultNotFound) && !t.IsWorkerDropConfirmed() {
+			if dropErr := cluster.DropCompaction(nodeID, taskProto.GetPlanID()); dropErr != nil && !errors.Is(dropErr, merr.ErrNodeNotFound) {
 				mlog.Warn(context.TODO(), "clusteringCompactionTask failed to drop task with unavailable result", mlog.Err(dropErr))
 				// Keep querying this worker; retryOnError must not fail the task.
 				err = nil
 				return
 			}
+			t.MarkWorkerDropConfirmed()
 		}
 		mlog.Warn(context.TODO(), "clusteringCompactionTask failed to get compaction result", mlog.Err(err))
-		err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_pipelining), SetNodeID(meta.NullNodeID))
-		if err != nil {
-			mlog.Warn(context.TODO(), "update clustering compaction task meta failed", mlog.Err(err))
+		if errors.Is(err, merr.ErrNodeNotFound) || errors.Is(err, merr.ErrCompactionResultNotFound) || t.IsWorkerDropConfirmed() {
+			if t.IsCanceled() {
+				if errors.Is(err, merr.ErrNodeNotFound) {
+					t.MarkWorkerDropConfirmed()
+				}
+				if taskProto.GetState() == datapb.CompactionTaskState_completed {
+					t.ClearRestartVerifyDrop()
+					err = nil
+					return
+				}
+				// Preserve workerDropConfirmed=true so DropTaskOnWorkerWithError
+				// skips a duplicate DropCompaction RPC and only clears NodeID.
+				if saveErr := t.UpdateAndSaveTaskMeta(
+					PromoteCanceledFailed(CanceledChannelDropReason),
+					setEndTime(time.Now().Unix()),
+				); saveErr != nil {
+					mlog.Warn(context.TODO(), "clusteringCompactionTask failed to persist canceled state on query error", mlog.Err(saveErr))
+				} else {
+					t.ClearRestartVerifyDrop()
+				}
+				err = nil
+				return
+			}
+			t.ClearDispatchedNode()
+			err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_pipelining), SetNodeID(meta.NullNodeID))
+			if err != nil {
+				mlog.Warn(context.TODO(), "update clustering compaction task meta failed", mlog.Err(err))
+				return
+			}
+			t.ClearWorkerDropConfirmed()
+			return
 		}
+		// Transient query error (regardless of cancellation): keep executing + NodeID
+		// and do not spend retryOnError budget or reset NodeID to NullNodeID.
+		err = nil
 		return
 	}
 	mlog.Debug(context.TODO(), "compaction result", mlog.String("result state", result.GetState().String()),
 		mlog.Int("result segments num", len(result.GetSegments())), mlog.Int("result string length", len(result.String())))
+	switch result.GetState() {
+	case datapb.CompactionTaskState_pipelining, datapb.CompactionTaskState_executing:
+		return
+	default:
+		if t.IsCanceled() {
+			if taskProto.GetState() == datapb.CompactionTaskState_completed {
+				t.ClearRestartVerifyDrop()
+				return
+			}
+			if saveErr := t.UpdateAndSaveTaskMeta(
+				PromoteCanceledFailed(CanceledChannelDropReason),
+				setEndTime(time.Now().Unix()),
+			); saveErr != nil {
+				mlog.Warn(context.TODO(), "clusteringCompactionTask failed to persist canceled terminal state", mlog.Err(saveErr))
+				return
+			}
+			t.ClearRestartVerifyDrop()
+			return
+		}
+	}
 	switch result.GetState() {
 	case datapb.CompactionTaskState_completed:
 		t.result = result
@@ -235,47 +626,70 @@ func (t *ClusteringCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 			mlog.Warn(context.TODO(), "update clustering compaction task meta failed", mlog.Err(err))
 			return
 		}
-		err = t.processMetaSaved()
-		if err != nil {
-			mlog.Warn(context.TODO(), "processMetaSaved failed", mlog.Err(err))
+		metaSavedGen := t.stateGen.Load()
+		if _, advanceErr := t.processMetaSaved(); advanceErr != nil {
+			mlog.Warn(context.TODO(), "processMetaSaved failed", mlog.Err(advanceErr))
+			t.retryOnErrorIfState(advanceErr, datapb.CompactionTaskState_meta_saved, metaSavedGen)
 		}
-	case datapb.CompactionTaskState_pipelining, datapb.CompactionTaskState_executing:
-		return
 	case datapb.CompactionTaskState_failed:
-		// The worker now carries the typed failure in FailStatus: a retryable
-		// error (OOM, transient storage) requeues within the existing retry
-		// budget instead of terminating, and a permanent one persists its
-		// code/reason instead of a bare `failed`.
+		// The worker carries the typed failure in FailStatus: for a retryable
+		// error within retry budget, persist the counted requeue intent FIRST
+		// (pipelining, prevNodeID, RetryTimes+1, clusteringRetryRequeueMarker)
+		// BEFORE calling DropCompaction. That way:
+		//   1) If the requeue KV save fails, the worker still holds the failed
+		//      result untouched and the next poll redoes this branch.
+		//   2) If DropCompaction times out after deleting the DN entry or
+		//      DataCoord restarts before NodeID is cleared, KV durably retains
+		//      the counted requeue intent so VerifyPrevWorker confirms idempotent
+		//      Drop and clears NodeID without double-counting or failing early.
+		//   3) Once DropCompaction confirms, NodeID and marker are cleared to
+		//      NullNodeID so the approved retry dispatches immediately.
 		if failErr := merr.Error(result.GetFailStatus()); failErr != nil &&
 			merr.IsRetryableErr(failErr) &&
 			t.GetTaskProto().RetryTimes < t.maxRetryTimes {
-			mlog.Info(context.TODO(), "clustering compaction worker failure is retryable, requeueing",
+			mlog.Info(context.TODO(), "clustering compaction worker failure is retryable, persisting requeue before drop",
 				mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
+				mlog.FieldNodeID(nodeID),
 				mlog.Int32("retryTimes", t.GetTaskProto().GetRetryTimes()),
 				mlog.Err(failErr))
-			// Persist the requeue FIRST and produce no worker-side effect here.
-			// This makes the transition recoverable in both orders: if the meta
-			// write fails, nothing has changed on the worker -- it still holds
-			// the failed task with its FailStatus -- so the next poll simply
-			// redoes this branch. The stale entry on the old node is removed
-			// idempotently by doCompact right before the resubmission (see
-			// there), which is why the old NodeID is kept instead of being reset
-			// to NullNodeID: the scheduler picks the next node from the slot
-			// heap and never reads it, and doCompact needs it to know where to
-			// drop.
-			// Deliberately NOT assigned to `err`: the deferred retryOnError
-			// would treat a transient etcd failure here as a task failure and
-			// spend retry budget (or, past the budget, persist a terminal
-			// failure) for something the next poll simply redoes.
-			if saveErr := t.UpdateAndSaveTaskMeta(
-				SetState(datapb.CompactionTaskState_pipelining),
-				setRetryTimes(t.GetTaskProto().GetRetryTimes()+1)); saveErr != nil {
+			updated, saveErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+				return cur.GetState() == datapb.CompactionTaskState_executing && cur.GetRetryTimes() < t.maxRetryTimes
+			}, SetState(datapb.CompactionTaskState_pipelining),
+				SetNodeID(nodeID),
+				setRetryTimes(t.GetTaskProto().GetRetryTimes()+1),
+				setFailReason(clusteringRetryRequeueMarker))
+			if saveErr != nil {
 				mlog.Warn(context.TODO(),
-					"failed to persist clustering compaction requeue; the worker "+
-						"still holds the failed task, the next poll will retry",
+					"failed to persist clustering compaction requeue; worker still holds failed task, next poll will retry",
 					mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
 					mlog.Err(saveErr))
+				return
 			}
+			if !updated {
+				return
+			}
+			if !t.IsWorkerDropConfirmed() && nodeID > 0 {
+				if dropErr := cluster.DropCompaction(nodeID, t.GetTaskProto().GetPlanID()); dropErr != nil && !errors.Is(dropErr, merr.ErrNodeNotFound) {
+					mlog.Warn(context.TODO(),
+						"failed to drop retryable clustering failure after requeue persist; VerifyPrevWorker will confirm drop",
+						mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
+						mlog.FieldNodeID(nodeID),
+						mlog.Err(dropErr))
+					return
+				}
+				t.MarkWorkerDropConfirmed()
+			}
+			if _, clearErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+				return cur.GetState() == datapb.CompactionTaskState_pipelining && cur.GetNodeID() == nodeID
+			}, SetNodeID(meta.NullNodeID), setFailReason("")); clearErr != nil {
+				mlog.Warn(context.TODO(),
+					"failed to clear NodeID after retryable clustering drop; VerifyPrevWorker will finish clearance",
+					mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
+					mlog.Err(clearErr))
+				return
+			}
+			t.ClearDispatchedNode()
+			t.ClearWorkerDropConfirmed()
 			return
 		}
 		err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed),
@@ -290,6 +704,14 @@ func (t *ClusteringCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 			mlog.Warn(context.TODO(), "update clustering compaction task meta failed", mlog.Err(err))
 			return
 		}
+		if t.IsCanceled() {
+			if saveErr := t.UpdateAndSaveTaskMeta(
+				PromoteCanceledFailed(CanceledChannelDropReason),
+				setEndTime(time.Now().Unix()),
+			); saveErr != nil {
+				mlog.Warn(context.TODO(), "clusteringCompactionTask failed to promote canceled timeout to failed", mlog.Err(saveErr))
+			}
+		}
 	default:
 		mlog.Error(context.TODO(), "not support compaction task state", mlog.String("state", result.GetState().String()))
 		err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed),
@@ -301,10 +723,57 @@ func (t *ClusteringCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 	}
 }
 
-func (t *ClusteringCompactionTask) DropTaskOnWorker(cluster session.Cluster) {
-	if err := cluster.DropCompaction(t.GetTaskProto().GetNodeID(), t.GetTaskProto().GetPlanID()); err != nil {
-		mlog.Warn(context.TODO(), "clusteringCompactionTask unable to drop compaction plan", mlog.Err(err))
+func (t *ClusteringCompactionTask) HasPendingWorkerDrop() bool {
+	return t.GetTaskProto().GetNodeID() > 0 || t.LastDispatchedNodeID() > 0
+}
+
+func (t *ClusteringCompactionTask) DropTaskOnWorkerWithError(cluster session.Cluster) error {
+	nodeID := t.GetTaskProto().GetNodeID()
+	if nodeID <= 0 {
+		nodeID = t.LastDispatchedNodeID()
 	}
+	if nodeID <= 0 {
+		return nil
+	}
+	if !t.IsWorkerDropConfirmed() {
+		if err := cluster.DropCompaction(nodeID, t.GetTaskProto().GetPlanID()); err != nil && !errors.Is(err, merr.ErrNodeNotFound) {
+			mlog.Warn(context.TODO(), "clusteringCompactionTask unable to drop compaction plan",
+				mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
+				mlog.FieldNodeID(nodeID),
+				mlog.Err(err))
+			return err
+		}
+		t.MarkWorkerDropConfirmed()
+	}
+	if t.compactionTaskMeta != nil {
+		_, saveErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+			if cur.GetNodeID() <= 0 {
+				return false
+			}
+			switch cur.GetState() {
+			case datapb.CompactionTaskState_failed,
+				datapb.CompactionTaskState_completed,
+				datapb.CompactionTaskState_meta_saved,
+				datapb.CompactionTaskState_indexing,
+				datapb.CompactionTaskState_statistic:
+				return true
+			default:
+				return false
+			}
+		}, SetNodeID(meta.NullNodeID))
+		if saveErr != nil {
+			mlog.Warn(context.TODO(), "clusteringCompactionTask failed to clear NodeID after DropCompaction, will retry",
+				mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.Err(saveErr))
+			return saveErr
+		}
+	}
+	t.ClearDispatchedNode()
+	t.ClearWorkerDropConfirmed()
+	return nil
+}
+
+func (t *ClusteringCompactionTask) DropTaskOnWorker(cluster session.Cluster) {
+	_ = t.DropTaskOnWorkerWithError(cluster)
 }
 
 func (t *ClusteringCompactionTask) GetTaskProto() *datapb.CompactionTask {
@@ -331,6 +800,7 @@ func NewClusteringCompactionTask(t *datapb.CompactionTask, allocator allocator.A
 		times:                 taskcommon.NewTimes(),
 	}
 	task.taskProto.Store(t)
+	task.RecordDispatchedNode(t.GetNodeID())
 	return task
 }
 
@@ -338,32 +808,35 @@ func NewClusteringCompactionTask(t *datapb.CompactionTask, allocator allocator.A
 // ONLY return True for Completed, Failed or Timeout
 func (t *ClusteringCompactionTask) Process() bool {
 	ctx := context.TODO()
-	lastState := t.GetTaskProto().GetState().String()
-	err := t.retryableProcess(ctx)
+	startGen := t.stateGen.Load()
+	startProto := t.GetTaskProto()
+	startState := startProto.GetState()
+	startLastStateStartTime := startProto.GetLastStateStartTime()
+	lastState := startState.String()
+	selfAdvanced, err := t.retryableProcess(ctx)
 	if err != nil {
-		t.retryOnError(err)
+		t.retryOnErrorForProcess(err, startState, startGen)
 	}
-	// task state update, refresh retry times count
-	currentState := t.GetTaskProto().State.String()
-	if currentState != lastState {
+	// RetryTimes=0, LastStateStartTime, and EndTime are persisted atomically
+	// inside each stage-transition save (processAnalyzing/processMetaSaved/
+	// processStats/completeTask) so Process() never performs a post-lock
+	// metadata write that could race with a concurrent scheduler dispatch +
+	// retry increment.
+	afterProto := t.GetTaskProto()
+	afterState := afterProto.GetState()
+	currentState := afterState.String()
+	if selfAdvanced && err == nil {
 		ts := time.Now().Unix()
-		lastStateDuration := ts - t.GetTaskProto().GetLastStateStartTime()
+		lastStateDuration := ts - startLastStateStartTime
 		metrics.DataCoordCompactionLatency.
-			WithLabelValues(fmt.Sprint(typeutil.IsVectorType(t.GetTaskProto().GetClusteringKeyField().DataType)), t.GetTaskProto().Channel, datapb.CompactionType_ClusteringCompaction.String(), lastState).
+			WithLabelValues(fmt.Sprint(typeutil.IsVectorType(startProto.GetClusteringKeyField().DataType)), startProto.Channel, datapb.CompactionType_ClusteringCompaction.String(), lastState).
 			Observe(float64(lastStateDuration * 1000))
-		updateOps := []compactionTaskOpt{setRetryTimes(0), setLastStateStartTime(ts)}
-
-		if t.GetTaskProto().State == datapb.CompactionTaskState_completed || t.GetTaskProto().State == datapb.CompactionTaskState_cleaned {
-			updateOps = append(updateOps, setEndTime(ts))
-			elapse := ts - t.GetTaskProto().StartTime
+		if afterState == datapb.CompactionTaskState_completed || afterState == datapb.CompactionTaskState_cleaned {
+			elapse := ts - startProto.StartTime
 			mlog.Info(context.TODO(), "clustering compaction task total elapse", mlog.Duration("costs", time.Duration(elapse)*time.Second))
 			metrics.DataCoordCompactionLatency.
-				WithLabelValues(fmt.Sprint(typeutil.IsVectorType(t.GetTaskProto().GetClusteringKeyField().DataType)), t.GetTaskProto().Channel, datapb.CompactionType_ClusteringCompaction.String(), "total").
+				WithLabelValues(fmt.Sprint(typeutil.IsVectorType(startProto.GetClusteringKeyField().DataType)), startProto.Channel, datapb.CompactionType_ClusteringCompaction.String(), "total").
 				Observe(float64(elapse * 1000))
-		}
-		err = t.UpdateAndSaveTaskMeta(updateOps...)
-		if err != nil {
-			mlog.Warn(context.TODO(), "Failed to updateAndSaveTaskMeta", mlog.Err(err))
 		}
 		mlog.Info(context.TODO(), "clustering compaction task state changed", mlog.String("lastState", lastState), mlog.String("currentState", currentState), mlog.Int64("elapse seconds", lastStateDuration))
 	}
@@ -376,37 +849,73 @@ func (t *ClusteringCompactionTask) Process() bool {
 
 // retryableProcess process task's state transfer, return error if not work as expected
 // the outer Process will set state and retry times according to the error type(retryable or not-retryable)
-func (t *ClusteringCompactionTask) retryableProcess(ctx context.Context) error {
-	if t.GetTaskProto().State == datapb.CompactionTaskState_completed ||
-		t.GetTaskProto().State == datapb.CompactionTaskState_cleaned ||
-		t.GetTaskProto().State == datapb.CompactionTaskState_failed ||
-		t.GetTaskProto().State == datapb.CompactionTaskState_timeout {
-		return nil
+func (t *ClusteringCompactionTask) retryableProcess(ctx context.Context) (bool, error) {
+	state := t.GetTaskProto().GetState()
+	if state == datapb.CompactionTaskState_completed ||
+		state == datapb.CompactionTaskState_cleaned ||
+		state == datapb.CompactionTaskState_failed ||
+		state == datapb.CompactionTaskState_timeout {
+		return false, nil
+	}
+
+	// While the worker is actively executing compaction (or analyzing), Process()
+	// must NOT transition the task to failed on GetCollection failures or a
+	// dropped collection: failing early would invoke DropTaskOnWorker while
+	// DataNode is still running (which DataNode ignores, leaking e.tasks).
+	// Instead, cooperatively cancel so QueryTaskOnWorker waits for worker
+	// completion and then performs confirmed DropTaskOnWorkerWithError.
+	if state == datapb.CompactionTaskState_executing || state == datapb.CompactionTaskState_analyzing {
+		coll, err := t.handler.GetCollection(ctx, t.GetTaskProto().GetCollectionID())
+		if err != nil {
+			if errors.Is(err, merr.ErrCollectionNotFound) {
+				mlog.Warn(context.TODO(), "collection not found while clustering task active on worker, canceling cooperatively",
+					mlog.Int64("collectionID", t.GetTaskProto().GetCollectionID()), mlog.Err(err))
+				t.Cancel()
+				return false, nil
+			}
+			mlog.Warn(context.TODO(), "fail to get collection while clustering task active on worker",
+				mlog.Int64("collectionID", t.GetTaskProto().GetCollectionID()), mlog.Err(err))
+			return false, nil
+		}
+		if coll == nil {
+			mlog.Warn(context.TODO(), "collection not found while clustering task active on worker, canceling cooperatively",
+				mlog.Int64("collectionID", t.GetTaskProto().GetCollectionID()))
+			t.Cancel()
+			return false, nil
+		}
+		if state == datapb.CompactionTaskState_analyzing {
+			return t.processAnalyzing()
+		}
+		return false, nil
 	}
 
 	coll, err := t.handler.GetCollection(ctx, t.GetTaskProto().GetCollectionID())
 	if err != nil {
+		if errors.Is(err, merr.ErrCollectionNotFound) {
+			mlog.Warn(context.TODO(), "collection not found, it may be dropped, stop clustering compaction task",
+				mlog.Int64("collectionID", t.GetTaskProto().GetCollectionID()), mlog.Err(err))
+			return false, err
+		}
 		// retryable
 		mlog.Warn(context.TODO(), "fail to get collection", mlog.Int64("collectionID", t.GetTaskProto().GetCollectionID()), mlog.Err(err))
-		return merr.WrapErrClusteringCompactionGetCollectionFail(t.GetTaskProto().GetCollectionID(), err)
+		return false, merr.WrapErrClusteringCompactionGetCollectionFail(t.GetTaskProto().GetCollectionID(), err)
 	}
 	if coll == nil {
 		// not-retryable fail fast if collection is dropped
 		mlog.Warn(context.TODO(), "collection not found, it may be dropped, stop clustering compaction task", mlog.Int64("collectionID", t.GetTaskProto().GetCollectionID()))
-		return merr.WrapErrCollectionNotFound(t.GetTaskProto().GetCollectionID())
+		return false, merr.WrapErrCollectionNotFound(t.GetTaskProto().GetCollectionID())
 	}
 
-	switch t.GetTaskProto().State {
-	case datapb.CompactionTaskState_analyzing:
-		return t.processAnalyzing()
+	switch state {
 	case datapb.CompactionTaskState_meta_saved:
 		return t.processMetaSaved()
 	case datapb.CompactionTaskState_indexing:
-		return t.processIndexing()
+		err := t.processIndexing()
+		return err == nil && t.GetTaskProto().GetState() != state, err
 	case datapb.CompactionTaskState_statistic:
 		return t.processStats()
 	}
-	return nil
+	return false, nil
 }
 
 func (t *ClusteringCompactionTask) Clean() bool {
@@ -474,21 +983,36 @@ func (t *ClusteringCompactionTask) BuildCompactionRequest() (*datapb.CompactionP
 	return plan, nil
 }
 
-func (t *ClusteringCompactionTask) processMetaSaved() error {
+func (t *ClusteringCompactionTask) processMetaSaved() (bool, error) {
 	// to ensure compatibility, if a task upgraded from version 2.4 has a status of MetaSave,
 	// its TmpSegments will be empty, so skip the stats task, to build index.
+	// Guard both transitions under stateMu with cur.GetState() == meta_saved so a
+	// delayed QueryTaskOnWorker call cannot overwrite RetryTimes after Process()
+	// has already advanced the task out of meta_saved.
+	ts := time.Now().Unix()
 	if len(t.GetTaskProto().GetTmpSegments()) == 0 {
 		mlog.Info(context.TODO(), "tmp segments is nil, skip stats task")
-		if err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_indexing)); err != nil {
-			return err
+		updated, err := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+			return cur.GetState() == datapb.CompactionTaskState_meta_saved
+		}, SetState(datapb.CompactionTaskState_indexing),
+			setRetryTimes(0),
+			setLastStateStartTime(ts))
+		if err != nil {
+			return false, err
 		}
-		meta.NotifySegmentIndexBuild(t.GetTaskProto().GetResultSegments()...)
-		return nil
+		if updated {
+			meta.NotifySegmentIndexBuild(t.GetTaskProto().GetResultSegments()...)
+		}
+		return updated, nil
 	}
-	return t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_statistic))
+	return t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+		return cur.GetState() == datapb.CompactionTaskState_meta_saved
+	}, SetState(datapb.CompactionTaskState_statistic),
+		setRetryTimes(0),
+		setLastStateStartTime(ts))
 }
 
-func (t *ClusteringCompactionTask) processStats() error {
+func (t *ClusteringCompactionTask) processStats() (bool, error) {
 	// just the memory step, if it crashes at this step, the state after recovery is CompactionTaskState_statistic.
 	resultSegments := make([]int64, 0, len(t.GetTaskProto().GetTmpSegments()))
 	if Params.DataCoordCfg.EnableSortCompaction.GetAsBool() {
@@ -513,18 +1037,18 @@ func (t *ClusteringCompactionTask) processStats() error {
 		}
 
 		if existNonStats {
-			return nil
+			return false, nil
 		}
 
-		task := t.ShadowClone(setResultSegments(resultSegments))
-		err := t.saveTaskMeta(task)
-		if err != nil {
-			return merr.WrapErrClusteringCompactionMetaError("setResultSegments", err)
+		if _, err := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+			return cur.GetState() == datapb.CompactionTaskState_statistic
+		}, setResultSegments(resultSegments)); err != nil {
+			return false, merr.WrapErrClusteringCompactionMetaError("setResultSegments", err)
 		}
 
 		if err := t.regeneratePartitionStats(tmpToResultSegments); err != nil {
 			mlog.Warn(context.TODO(), "regenerate partition stats failed, wait for retry", mlog.Err(err))
-			return merr.WrapErrClusteringCompactionMetaError("regeneratePartitionStats", err)
+			return false, merr.WrapErrClusteringCompactionMetaError("regeneratePartitionStats", err)
 		}
 	} else {
 		mlog.Info(context.TODO(), "stats task is not enable, set tmp segments to result segments")
@@ -535,11 +1059,19 @@ func (t *ClusteringCompactionTask) processStats() error {
 		mlog.Int64s("tmp segments", t.GetTaskProto().GetTmpSegments()),
 		mlog.Int64s("result segments", resultSegments))
 
-	if err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_indexing), setResultSegments(resultSegments)); err != nil {
-		return err
+	updated, err := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+		return cur.GetState() == datapb.CompactionTaskState_statistic
+	}, SetState(datapb.CompactionTaskState_indexing),
+		setResultSegments(resultSegments),
+		setRetryTimes(0),
+		setLastStateStartTime(time.Now().Unix()))
+	if err != nil {
+		return false, err
 	}
-	meta.NotifySegmentIndexBuild(resultSegments...)
-	return nil
+	if updated {
+		meta.NotifySegmentIndexBuild(resultSegments...)
+	}
+	return updated, nil
 }
 
 // this is just a temporary solution. A more long-term solution should be for the datanode
@@ -672,12 +1204,22 @@ func (t *ClusteringCompactionTask) completeTask() error {
 		}
 		if handled {
 			if g.State == model.SegmentChangeStateFailed || g.State == model.SegmentChangeStateAborted {
-				return t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(g.FailReason))
+				_, err = t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+					return cur.GetState() == datapb.CompactionTaskState_indexing
+				}, SetState(datapb.CompactionTaskState_failed), setFailReason(g.FailReason))
+				return err
 			}
 			if g.State != model.SegmentChangeStateCommitted {
 				return nil
 			}
-			return t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_completed))
+			ts := time.Now().Unix()
+			_, err = t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+				return cur.GetState() == datapb.CompactionTaskState_indexing
+			}, SetState(datapb.CompactionTaskState_completed),
+				setRetryTimes(0),
+				setLastStateStartTime(ts),
+				setEndTime(ts))
+			return err
 		}
 	}
 	var err error
@@ -703,7 +1245,13 @@ func (t *ClusteringCompactionTask) completeTask() error {
 		return merr.WrapErrClusteringCompactionMetaError("SavePartitionStatsAndVersion", err)
 	}
 
-	if err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_completed)); err != nil {
+	ts := time.Now().Unix()
+	if _, err = t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+		return cur.GetState() == datapb.CompactionTaskState_indexing
+	}, SetState(datapb.CompactionTaskState_completed),
+		setRetryTimes(0),
+		setLastStateStartTime(ts),
+		setEndTime(ts)); err != nil {
 		mlog.Warn(context.TODO(), "completeTask update task state to completed failed", mlog.Err(err))
 		return err
 	}
@@ -724,11 +1272,11 @@ func (t *ClusteringCompactionTask) completeTask() error {
 	return nil
 }
 
-func (t *ClusteringCompactionTask) processAnalyzing() error {
+func (t *ClusteringCompactionTask) processAnalyzing() (bool, error) {
 	analyzeTask := t.analyzeMeta.GetTask(t.GetTaskProto().GetAnalyzeTaskID())
 	if analyzeTask == nil {
 		mlog.Warn(context.TODO(), "analyzeTask not found", mlog.Int64("id", t.GetTaskProto().GetAnalyzeTaskID()))
-		return merr.WrapErrAnalyzeTaskNotFound(t.GetTaskProto().GetAnalyzeTaskID()) // retryable
+		return false, merr.WrapErrAnalyzeTaskNotFound(t.GetTaskProto().GetAnalyzeTaskID()) // retryable
 	}
 	mlog.Info(context.TODO(), "check analyze task state", mlog.Int64("id", t.GetTaskProto().GetAnalyzeTaskID()),
 		mlog.Int64("version", analyzeTask.GetVersion()), mlog.String("state", analyzeTask.State.String()))
@@ -736,32 +1284,66 @@ func (t *ClusteringCompactionTask) processAnalyzing() error {
 	case indexpb.JobState_JobStateFinished:
 		if analyzeTask.GetCentroidsFile() == "" {
 			// not retryable, fake finished vector clustering is not supported in opensource
-			return merr.WrapErrClusteringCompactionNotSupportVector()
-		} else {
-			t.GetTaskProto().AnalyzeVersion = analyzeTask.GetVersion()
-			return t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_pipelining))
+			return false, merr.WrapErrClusteringCompactionNotSupportVector()
 		}
+		// Atomically advance analyzing -> pipelining with RetryTimes=0 and
+		// LastStateStartTime under stateMu so a concurrent scheduler dispatch +
+		// retry increment can never have its RetryTimes wiped after lock release.
+		return t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+			return !t.IsCanceled() && cur.GetState() == datapb.CompactionTaskState_analyzing
+		}, setAnalyzeVersion(analyzeTask.GetVersion()),
+			SetState(datapb.CompactionTaskState_pipelining),
+			setRetryTimes(0),
+			setLastStateStartTime(time.Now().Unix()))
 	case indexpb.JobState_JobStateFailed:
 		mlog.Warn(context.TODO(), "analyze task fail", mlog.Int64("analyzeID", t.GetTaskProto().GetAnalyzeTaskID()))
-		return merr.WrapErrServiceInternalMsg(analyzeTask.FailReason)
+		return false, merr.WrapErrServiceInternalMsg(analyzeTask.FailReason)
 	default:
 	}
-	return nil
+	return false, nil
 }
 
 func (t *ClusteringCompactionTask) resetSegmentCompacting() {
 	t.meta.SetSegmentsCompacting(context.TODO(), t.GetTaskProto().GetInputSegments(), false)
 }
 
+func (t *ClusteringCompactionTask) isPublished() bool {
+	taskProto := t.GetTaskProto()
+	if taskProto == nil {
+		return false
+	}
+	if taskProto.GetState() == datapb.CompactionTaskState_completed ||
+		taskProto.GetTerminalState() == datapb.CompactionTaskState_completed {
+		return true
+	}
+	if t.meta != nil {
+		if g := t.meta.GetProducerChangeGroup(model.SegmentChangeSourceClustering, taskProto.GetPlanID(), taskProto.GetChannel()); g != nil && g.State == model.SegmentChangeStateCommitted {
+			return true
+		}
+	}
+	if t.partitionStatsMeta != nil {
+		collID := taskProto.GetCollectionID()
+		partID := taskProto.GetPartitionID()
+		ch := taskProto.GetChannel()
+		planID := taskProto.GetPlanID()
+		if t.partitionStatsMeta.GetPartitionStats(collID, partID, ch, planID) != nil ||
+			t.partitionStatsMeta.GetCurrentPartitionStatsVersion(collID, partID, ch) == planID {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *ClusteringCompactionTask) doClean() error {
+	if t.isPublished() && (t.GetTaskProto().GetState() != datapb.CompactionTaskState_completed ||
+		t.GetTaskProto().GetTerminalState() != datapb.CompactionTaskState_completed) {
+		if err := t.UpdateAndSaveTaskMeta(PromotePublishedCompleted()); err != nil {
+			return err
+		}
+	}
 	{
 		m := t.meta
 		g := m.GetProducerChangeGroup(model.SegmentChangeSourceClustering, t.GetTaskProto().GetPlanID(), t.GetTaskProto().GetChannel())
-		if g != nil && g.State == model.SegmentChangeStateCommitted && t.GetTaskProto().GetState() != datapb.CompactionTaskState_completed {
-			if err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_completed)); err != nil {
-				return err
-			}
-		}
 		if g != nil && !g.IsTerminal() {
 			if err := m.AbortProducerChange(context.TODO(), g, "clustering task cleaned before publication"); err != nil {
 				return err
@@ -839,18 +1421,31 @@ func (t *ClusteringCompactionTask) doClean() error {
 			}
 		}
 
-		// drop partition stats if uploaded
-		partitionStatsInfo := &datapb.PartitionStatsInfo{
-			CollectionID: t.GetTaskProto().GetCollectionID(),
-			PartitionID:  t.GetTaskProto().GetPartitionID(),
-			VChannel:     t.GetTaskProto().GetChannel(),
-			Version:      t.GetTaskProto().GetPlanID(),
-			SegmentIDs:   t.GetTaskProto().GetResultSegments(),
-		}
-		err := t.partitionStatsCleaner.CleanPartitionStatsInfo(context.TODO(), partitionStatsInfo)
-		if err != nil {
-			mlog.Warn(context.TODO(), "gcPartitionStatsInfo fail", mlog.Err(err))
-			return merr.WrapErrCleanPartitionStatsFail(fmt.Sprintf("%d-%d-%s-%d", t.GetTaskProto().GetCollectionID(), t.GetTaskProto().GetPartitionID(), t.GetTaskProto().GetChannel(), t.GetTaskProto().GetPlanID()))
+		// drop partition stats (and associated AnalyzeTask) if uploaded/created
+		if t.partitionStatsCleaner != nil {
+			partitionStatsInfo := &datapb.PartitionStatsInfo{
+				CollectionID:  t.GetTaskProto().GetCollectionID(),
+				PartitionID:   t.GetTaskProto().GetPartitionID(),
+				VChannel:      t.GetTaskProto().GetChannel(),
+				Version:       t.GetTaskProto().GetPlanID(),
+				SegmentIDs:    t.GetTaskProto().GetResultSegments(),
+				AnalyzeTaskID: t.GetTaskProto().GetAnalyzeTaskID(),
+			}
+			err := t.partitionStatsCleaner.CleanPartitionStatsInfo(context.TODO(), partitionStatsInfo)
+			if err != nil {
+				mlog.Warn(context.TODO(), "gcPartitionStatsInfo fail", mlog.Err(err))
+				return merr.WrapErrCleanPartitionStatsFail(fmt.Sprintf("%d-%d-%s-%d", t.GetTaskProto().GetCollectionID(), t.GetTaskProto().GetPartitionID(), t.GetTaskProto().GetChannel(), t.GetTaskProto().GetPlanID()))
+			}
+		} else if analyzeID := t.GetTaskProto().GetAnalyzeTaskID(); analyzeID > 0 && t.analyzeMeta != nil {
+			if at := t.analyzeMeta.GetTask(analyzeID); at != nil &&
+				at.GetState() != indexpb.JobState_JobStateFinished &&
+				at.GetState() != indexpb.JobState_JobStateFailed {
+				if err := t.analyzeMeta.UpdateStateAndNodeID(analyzeID, indexpb.JobState_JobStateFailed, CanceledChannelDropReason, 0); err != nil {
+					mlog.Warn(context.TODO(), "failed to mark orphaned analyze task failed during clean",
+						mlog.Int64("analyzeTaskID", analyzeID), mlog.Err(err))
+					return err
+				}
+			}
 		}
 	}
 
@@ -868,6 +1463,17 @@ func (t *ClusteringCompactionTask) doClean() error {
 }
 
 func (t *ClusteringCompactionTask) doAnalyze() error {
+	if t.IsCanceled() {
+		if saveErr := t.UpdateAndSaveTaskMeta(
+			SetState(datapb.CompactionTaskState_failed),
+			setFailReason(CanceledChannelDropReason),
+			setEndTime(time.Now().Unix()),
+		); saveErr != nil {
+			mlog.Warn(context.TODO(), "clusteringCompactionTask failed to persist canceled state before AddAnalyzeTask",
+				mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.Err(saveErr))
+		}
+		return nil
+	}
 	analyzeTask := &indexpb.AnalyzeTask{
 		CollectionID: t.GetTaskProto().GetCollectionID(),
 		PartitionID:  t.GetTaskProto().GetPartitionID(),
@@ -878,83 +1484,183 @@ func (t *ClusteringCompactionTask) doAnalyze() error {
 		TaskID:       t.GetTaskProto().GetAnalyzeTaskID(),
 		State:        indexpb.JobState_JobStateInit,
 	}
+	if t.IsCanceled() || t.GetTaskProto().GetState() != datapb.CompactionTaskState_pipelining {
+		return nil
+	}
 	err := t.analyzeMeta.AddAnalyzeTask(analyzeTask)
 	if err != nil {
 		mlog.Warn(context.TODO(), "failed to create analyze task", mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.Err(err))
 		return err
 	}
+	// Atomically verify the task is still pipelining and not canceled BEFORE
+	// enqueueing into analyzeScheduler so a concurrent Process() failure or
+	// RemoveTasksByChannel cancellation can never be overwritten back to analyzing.
+	updated, saveErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+		return !t.IsCanceled() && cur.GetState() == datapb.CompactionTaskState_pipelining
+	}, SetState(datapb.CompactionTaskState_analyzing), setAnalyzeTaskID(analyzeTask.GetTaskID()))
+	if saveErr != nil {
+		if stateErr := t.analyzeMeta.UpdateState(analyzeTask.GetTaskID(), indexpb.JobState_JobStateFailed, saveErr.Error()); stateErr != nil {
+			mlog.Warn(context.TODO(), "failed to mark analyze task failed after analyzing meta save failure",
+				mlog.Int64("analyzeTaskID", analyzeTask.GetTaskID()), mlog.Err(stateErr))
+		}
+		return saveErr
+	}
+	if !updated {
+		if stateErr := t.analyzeMeta.UpdateState(analyzeTask.GetTaskID(), indexpb.JobState_JobStateFailed, CanceledChannelDropReason); stateErr != nil {
+			mlog.Warn(context.TODO(), "failed to mark aborted analyze task failed before enqueue",
+				mlog.Int64("analyzeTaskID", analyzeTask.GetTaskID()), mlog.Err(stateErr))
+		}
+		if t.IsCanceled() {
+			if _, cancelSaveErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+				return cur.GetState() == datapb.CompactionTaskState_pipelining
+			}, PromoteCanceledFailed(CanceledChannelDropReason), setEndTime(time.Now().Unix())); cancelSaveErr != nil {
+				mlog.Warn(context.TODO(), "clusteringCompactionTask failed to persist canceled state before analyze enqueue",
+					mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.Err(cancelSaveErr))
+			}
+		}
+		return nil
+	}
+
+	if t.IsCanceled() {
+		if stateErr := t.analyzeMeta.UpdateState(analyzeTask.GetTaskID(), indexpb.JobState_JobStateFailed, CanceledChannelDropReason); stateErr != nil {
+			mlog.Warn(context.TODO(), "failed to mark canceled analyze task failed after analyzing save",
+				mlog.Int64("analyzeTaskID", analyzeTask.GetTaskID()), mlog.Err(stateErr))
+		}
+		if _, revertErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+			return cur.GetState() == datapb.CompactionTaskState_analyzing
+		}, PromoteCanceledFailed(CanceledChannelDropReason), SetNodeID(meta.NullNodeID), setEndTime(time.Now().Unix())); revertErr != nil {
+			mlog.Warn(context.TODO(), "clusteringCompactionTask failed to revert canceled analyzing state before enqueue",
+				mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.Err(revertErr))
+		}
+		return nil
+	}
 
 	t.analyzeScheduler.Enqueue(analyze.NewAnalyzeTask(proto.Clone(analyzeTask).(*indexpb.AnalyzeTask), t.meta, t.analyzeMeta))
-
 	mlog.Info(context.TODO(), "submit analyze task", mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()), mlog.Int64("collectionID", t.GetTaskProto().GetCollectionID()), mlog.Int64("id", t.GetTaskProto().GetAnalyzeTaskID()))
-	return t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_analyzing))
+	return nil
 }
 
 func (t *ClusteringCompactionTask) doCompact(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) error {
+	// A task in (pipelining, prevNodeID > 0) may come from either a retryable
+	// worker failure OR an earlier crash/ambiguous CreateCompaction timeout.
+	// Verify prevNodeID BEFORE BuildCompactionRequest:
+	//   - running/completed -> adopt (executing, prevNodeID) without double-dispatch
+	//   - failed/timeout/not-found -> confirm Drop(prevNodeID) + clear NodeID
+	//   - transient error -> keep (pipelining, prevNodeID) without burning RetryTimes
+	if t.VerifyPrevWorker(cluster) {
+		st := t.GetTaskProto().GetState()
+		if st == datapb.CompactionTaskState_executing || st == datapb.CompactionTaskState_failed {
+			return nil
+		}
+		return errClusteringPrevNodeDropPending
+	}
+
 	var err error
 	t.plan, err = t.BuildCompactionRequest()
 	if err != nil {
 		mlog.Warn(context.TODO(), "Failed to BuildCompactionRequest", mlog.Err(err))
 		return err
 	}
-	// A task requeued after a retryable worker failure still has its plan
-	// registered on the previous node (the DataNode only removes a failed entry
-	// on DropCompactionPlan). Drop it idempotently before resubmitting --
-	// RemoveTask is a no-op for an unknown planID and DropCompactionPlan always
-	// reports success -- so a resubmission to the same node is not rejected
-	// with ErrDuplicatedCompactionTask, and a resubmission to a different node
-	// does not leak the stale entry. A failure here is only logged: if the old
-	// node is gone its entry went with it, and if it is alive but unreachable
-	// the resubmission below either lands on another node or is rejected as a
-	// duplicate, and retryOnError brings the task back here for another go.
-	// Any task with a real previous node may have left a plan entry there
-	// (the DataNode only removes a failed entry on DropCompactionPlan), so the
-	// gate is NodeID alone. It must NOT also require RetryTimes > 0: the
-	// CreateCompaction failure below returns with the NodeID kept, and
-	// Process's state-change refresh resets RetryTimes to 0 when it interleaves
-	// with the scheduler-side requeue -- either would skip the drop and every
-	// same-node resubmission would then be rejected as a duplicate until the
-	// budget ran out. A fresh task has NodeID 0 (proto zero value) or
-	// NullNodeID(-1) and issues no drop; for anything else the drop is
-	// idempotent, so dropping when there was nothing to drop is a no-op.
-	if prev := t.GetTaskProto().GetNodeID(); prev > 0 {
-		if dropErr := cluster.DropCompaction(prev, t.GetTaskProto().GetPlanID()); dropErr != nil {
-			mlog.Warn(context.TODO(),
-				"failed to drop the previous plan before resubmitting clustering compaction",
-				mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
-				mlog.Int64("previousNodeID", prev),
-				mlog.Err(dropErr))
-		}
+
+	// Two-phase dispatch:
+	// Phase 1: Persist dispatch intent (pipelining, nodeID, dispatch marker)
+	// BEFORE sending CreateCompaction so a crash or ambiguous timeout never
+	// loses nodeID, stays distinct from already-counted retry requeues and
+	// legacy HEAD KV shapes, and bounds repeated undelivered Create timeouts.
+	t.RecordDispatchedNode(nodeID)
+	updated, metaErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+		return !t.IsCanceled() && cur.GetState() == datapb.CompactionTaskState_pipelining
+	}, SetState(datapb.CompactionTaskState_pipelining), SetNodeID(nodeID), setFailReason(clusteringDispatchIntentMarker))
+	if metaErr != nil {
+		t.ClearDispatchedNode()
+		mlog.Warn(context.TODO(), "clusteringCompactionTask failed to persist dispatch intent before CreateCompaction",
+			mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.FieldNodeID(nodeID), mlog.Err(metaErr))
+		return metaErr
 	}
+	if !updated {
+		t.ClearDispatchedNode()
+		if t.IsCanceled() {
+			if _, saveErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+				return cur.GetState() == datapb.CompactionTaskState_pipelining
+			}, PromoteCanceledFailed(CanceledChannelDropReason), SetNodeID(meta.NullNodeID), setEndTime(time.Now().Unix())); saveErr != nil {
+				mlog.Warn(context.TODO(), "clusteringCompactionTask failed to persist canceled state before dispatch", mlog.Err(saveErr))
+			}
+		}
+		return nil
+	}
+	if t.IsCanceled() {
+		if _, revertErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+			return cur.GetState() == datapb.CompactionTaskState_pipelining && cur.GetNodeID() == nodeID
+		}, PromoteCanceledFailed(CanceledChannelDropReason), SetNodeID(meta.NullNodeID), setEndTime(time.Now().Unix())); revertErr != nil {
+			mlog.Warn(context.TODO(), "clusteringCompactionTask failed to revert canceled pre-dispatch state; keeping tracked for Query+Drop",
+				mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.FieldNodeID(nodeID), mlog.Err(revertErr))
+			t.setTaskInMemoryLocked(SetState(datapb.CompactionTaskState_executing), SetNodeID(nodeID), setFailReason(""))
+			return nil
+		}
+		t.ClearDispatchedNode()
+		return nil
+	}
+
 	err = cluster.CreateCompaction(nodeID, t.GetPlan(), t.GetTaskProto().GetCollectionID(), resource)
 	if err != nil {
-		originNodeID := t.GetTaskProto().GetNodeID()
 		mlog.Warn(context.TODO(), "Failed to notify compaction tasks to DataNode",
 			mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
-			mlog.Int64("nodeID", originNodeID),
+			mlog.FieldNodeID(nodeID),
 			mlog.Err(err))
-		// Keep the NodeID: if the drop above failed and this create was to the
-		// same node (rejected as a duplicate), resetting to NullNodeID would
-		// erase the only record of where the stale plan lives -- the next
-		// attempt would skip the drop and be rejected again until the retry
-		// budget ran out, and the terminal cleanup would target NullNodeID and
-		// leave the entry on the worker until restart. Keeping it costs
-		// nothing: the scheduler picks the next node from the slot heap and
-		// never reads it.
-		if metaErr := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_pipelining)); metaErr != nil {
-			mlog.Warn(context.TODO(), "updateAndSaveTaskMeta fail", mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.Err(metaErr))
-			return metaErr
+		if t.IsCanceled() {
+			if isDefiniteCreateReject(err) {
+				t.ClearDispatchedNode()
+				if saveErr := t.UpdateAndSaveTaskMeta(
+					PromoteCanceledFailed(CanceledChannelDropReason),
+					SetNodeID(meta.NullNodeID),
+					setEndTime(time.Now().Unix()),
+				); saveErr != nil {
+					mlog.Warn(context.TODO(), "clusteringCompactionTask failed to persist canceled state after reject", mlog.Err(saveErr))
+				}
+				return nil
+			}
+			// Ambiguous create failure while canceled: transition to (executing, nodeID)
+			// so runningTasks confirms Query + Drop on nodeID.
+			if _, saveErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+				return cur.GetState() == datapb.CompactionTaskState_pipelining && cur.GetNodeID() == nodeID
+			}, SetState(datapb.CompactionTaskState_executing), SetNodeID(nodeID), setFailReason("")); saveErr != nil {
+				t.setTaskInMemoryLocked(SetState(datapb.CompactionTaskState_executing), SetNodeID(nodeID), setFailReason(""))
+			}
+			return nil
 		}
-		metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", originNodeID), t.GetTaskProto().GetType().String(), metrics.Executing).Dec()
-		metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", meta.NullNodeID), t.GetTaskProto().GetType().String(), metrics.Pending).Inc()
-		// Return the ORIGINAL submission error after rolling the metadata back
-		// to pipelining: falling through to executing would record the task as
-		// running on a node that rejected it, the next poll would synthesize a
-		// terminal failed for the never-created worker task, and retryOnError's
-		// budget/reschedule would be bypassed entirely.
-		return err
+		if isDefiniteCreateReject(err) || errors.Is(err, merr.ErrCompactionPlanConflict) {
+			opts := []compactionTaskOpt{SetState(datapb.CompactionTaskState_pipelining)}
+			if !errors.Is(err, merr.ErrCompactionPlanConflict) {
+				t.ClearDispatchedNode()
+				opts = append(opts, SetNodeID(meta.NullNodeID), setFailReason(""))
+			}
+			if metaErr := t.UpdateAndSaveTaskMeta(opts...); metaErr != nil {
+				mlog.Warn(context.TODO(), "updateAndSaveTaskMeta fail", mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.Err(metaErr))
+				return metaErr
+			}
+			return err
+		}
+		// Ambiguous transport/timeout failure while NOT canceled: keep persisted
+		// (pipelining, nodeID, clusteringDispatchIntentMarker) so next tick
+		// verifies prevNodeID without double-dispatch and bounds retries on bare failed.
+		return nil
 	}
-	return t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_executing), SetNodeID(nodeID))
+	// Phase 2: Worker accepted the plan -> promote to (executing, nodeID) and clear dispatch marker.
+	if _, saveErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+		return cur.GetState() == datapb.CompactionTaskState_pipelining && cur.GetNodeID() == nodeID
+	}, SetState(datapb.CompactionTaskState_executing), SetNodeID(nodeID), setFailReason("")); saveErr != nil {
+		mlog.Warn(context.TODO(), "clusteringCompactionTask failed to persist executing state after CreateCompaction; retaining in memory",
+			mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.FieldNodeID(nodeID), mlog.Err(saveErr))
+		t.setTaskInMemoryLocked(SetState(datapb.CompactionTaskState_executing), SetNodeID(nodeID), setFailReason(""))
+	}
+	return nil
+}
+
+func (t *ClusteringCompactionTask) setTaskInMemoryLocked(opts ...compactionTaskOpt) {
+	t.stateMu.Lock()
+	defer t.stateMu.Unlock()
+	t.SetTask(t.ShadowClone(opts...))
+	t.stateGen.Add(1)
 }
 
 func (t *ClusteringCompactionTask) ShadowClone(opts ...compactionTaskOpt) *datapb.CompactionTask {
@@ -965,12 +1671,19 @@ func (t *ClusteringCompactionTask) ShadowClone(opts ...compactionTaskOpt) *datap
 	return taskClone
 }
 
-func (t *ClusteringCompactionTask) UpdateAndSaveTaskMeta(opts ...compactionTaskOpt) error {
+func (t *ClusteringCompactionTask) updateAndSaveTaskMetaIf(predicate func(*datapb.CompactionTask) bool, opts ...compactionTaskOpt) (bool, error) {
+	t.stateMu.Lock()
+	defer t.stateMu.Unlock()
+
+	cur := t.GetTaskProto()
+	if predicate != nil && !predicate(cur) {
+		return false, nil
+	}
 	// if task state is completed, cleaned, failed, timeout, then do append end time and save
-	if t.GetTaskProto().State == datapb.CompactionTaskState_completed ||
-		t.GetTaskProto().State == datapb.CompactionTaskState_cleaned ||
-		t.GetTaskProto().State == datapb.CompactionTaskState_failed ||
-		t.GetTaskProto().State == datapb.CompactionTaskState_timeout {
+	if cur.State == datapb.CompactionTaskState_completed ||
+		cur.State == datapb.CompactionTaskState_cleaned ||
+		cur.State == datapb.CompactionTaskState_failed ||
+		cur.State == datapb.CompactionTaskState_timeout {
 		ts := time.Now().Unix()
 		opts = append(opts, setEndTime(ts))
 	}
@@ -979,11 +1692,19 @@ func (t *ClusteringCompactionTask) UpdateAndSaveTaskMeta(opts ...compactionTaskO
 	err := t.saveTaskMeta(task)
 	if err != nil {
 		mlog.Warn(context.TODO(), "Failed to saveTaskMeta", mlog.Err(err))
-		return merr.WrapErrClusteringCompactionMetaError("updateAndSaveTaskMeta", err) // retryable
+		return false, merr.WrapErrClusteringCompactionMetaError("updateAndSaveTaskMeta", err) // retryable
+	}
+	if task.GetState() != cur.GetState() {
+		t.stateGen.Add(1)
 	}
 	t.SetTask(task)
 	mlog.Info(context.TODO(), "updateAndSaveTaskMeta success", mlog.String("task state", t.GetTaskProto().GetState().String()))
-	return nil
+	return true, nil
+}
+
+func (t *ClusteringCompactionTask) UpdateAndSaveTaskMeta(opts ...compactionTaskOpt) error {
+	_, err := t.updateAndSaveTaskMetaIf(nil, opts...)
+	return err
 }
 
 func (t *ClusteringCompactionTask) saveTaskMeta(task *datapb.CompactionTask) error {

@@ -63,6 +63,44 @@ type CoordinatorTask interface {
 	CompleteOnCoordinator(context.Context, session.Cluster) CoordinatorResult
 }
 
+// Cancelable is optionally implemented by tasks that support cooperative
+// cancellation while remaining tracked in the scheduler until any in-flight
+// worker execution finishes and DropTaskOnWorker cleans up the worker entry.
+type Cancelable interface {
+	Cancel()
+	IsCanceled() bool
+}
+
+// DropConfirmable is optionally implemented by tasks that require worker-side
+// Drop confirmation before the scheduler unregisters the task. When
+// DropTaskOnWorkerWithError returns a non-nil error, the scheduler keeps the
+// task in runningTasks and retries only Drop (without re-running
+// QueryTaskOnWorker) until Drop succeeds or confirms the worker is gone.
+type DropConfirmable interface {
+	DropTaskOnWorkerWithError(cluster session.Cluster) error
+}
+
+// PendingWorkerDropChecker is optionally implemented by DropConfirmable tasks
+// so finishCreate can detect when a task reached Finished/Failed while still
+// retaining an un-dropped worker assignment and route it into runningTasks for
+// confirmed DropTaskOnWorkerWithError instead of unregistering early.
+type PendingWorkerDropChecker interface {
+	HasPendingWorkerDrop() bool
+}
+
+// PrevWorkerVerifier is optionally implemented by tasks that persist a prior
+// worker dispatch intent (e.g. pipelining + NodeID > 0) and must reconcile
+// that prior worker before requesting a new worker slot.
+type PrevWorkerVerifier interface {
+	HasPrevWorkerToVerify() bool
+	// VerifyPrevWorker reconciles the prior worker assignment. It returns true
+	// when the task was adopted into running/terminal state or hit a transient
+	// error requiring backoff (no new slot needed this round), and false once
+	// the prior worker has been cleared and NodeID reset so the task is ready
+	// for normal slot allocation.
+	VerifyPrevWorker(cluster session.Cluster) bool
+}
+
 func WrapTaskLog(task Task, fields ...mlog.Field) []mlog.Field {
 	res := []mlog.Field{
 		mlog.Int64("ID", task.GetTaskID()),

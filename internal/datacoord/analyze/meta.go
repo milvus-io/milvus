@@ -157,6 +157,41 @@ func (m *AnalyzeMeta) UpdateState(taskID int64, state indexpb.JobState, failReas
 	return m.saveTask(cloneT)
 }
 
+func (m *AnalyzeMeta) UpdateStateAndNodeID(taskID int64, state indexpb.JobState, failReason string, nodeID int64) error {
+	m.Lock()
+	defer m.Unlock()
+
+	t, ok := m.Tasks[taskID]
+	if !ok {
+		return merr.WrapErrServiceInternalMsg("there is no task with taskID: %d", taskID)
+	}
+
+	cloneT := proto.Clone(t).(*indexpb.AnalyzeTask)
+	cloneT.State = state
+	cloneT.FailReason = failReason
+	cloneT.NodeID = nodeID
+	mlog.Info(m.Ctx, "update analyze task state and nodeID", mlog.FieldTaskID(taskID), mlog.String("state", state.String()),
+		mlog.FieldNodeID(nodeID), mlog.String("failReason", failReason))
+
+	return m.saveTask(cloneT)
+}
+
+func (m *AnalyzeMeta) ClearNodeID(taskID int64) error {
+	m.Lock()
+	defer m.Unlock()
+
+	t, ok := m.Tasks[taskID]
+	if !ok || t.NodeID == 0 {
+		return nil
+	}
+
+	cloneT := proto.Clone(t).(*indexpb.AnalyzeTask)
+	cloneT.NodeID = 0
+	mlog.Info(m.Ctx, "clear analyze task nodeID", mlog.FieldTaskID(taskID), mlog.String("state", cloneT.State.String()))
+
+	return m.saveTask(cloneT)
+}
+
 func (m *AnalyzeMeta) FinishTask(taskID int64, result *workerpb.AnalyzeResult) error {
 	m.Lock()
 	defer m.Unlock()

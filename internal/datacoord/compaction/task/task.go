@@ -17,11 +17,268 @@
 package task
 
 import (
+	"context"
 	"fmt"
+	"sync"
+	"sync/atomic"
 
+	"github.com/cockroachdb/errors"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+const CanceledChannelDropReason = "compaction task canceled: channel dropped"
+
+var (
+	_ task.PrevWorkerVerifier = (*MixCompactionTask)(nil)
+	_ task.PrevWorkerVerifier = (*L0CompactionTask)(nil)
+	_ task.PrevWorkerVerifier = (*ClusteringCompactionTask)(nil)
+	_ task.PrevWorkerVerifier = (*BumpSchemaVersionTask)(nil)
+)
+
+// RestartDropVerifier is implemented by compaction tasks recovered on restart
+// that still reference a worker NodeID or AnalyzeTaskID. While enabled,
+// GetTaskState returns taskcommon.InProgress so globalTaskScheduler tracks them
+// in runningTasks until worker completion and confirmed DropTaskOnWorkerWithError.
+type RestartDropVerifier interface {
+	MarkRestartVerifyDrop()
+}
+
+// DispatchedNodeTracker exposes the last worker node ID persisted/dispatched
+// for a task so RemoveTasksByChannel never removes a task from pendingTasks
+// while a prior worker still requires confirmed Drop.
+type DispatchedNodeTracker interface {
+	LastDispatchedNodeID() int64
+}
+
+type cancelFlag struct {
+	canceled             atomic.Bool
+	lastDispatchedNodeID atomic.Int64
+	restartVerifyDrop    atomic.Bool
+	workerDropConfirmed  atomic.Bool
+	// stateMu serializes read-modify-save task metadata updates across
+	// concurrent Process() and scheduler callbacks (Create/Query/Drop).
+	stateMu  sync.Mutex
+	stateGen atomic.Uint64
+}
+
+func (f *cancelFlag) Cancel() {
+	f.canceled.Store(true)
+}
+
+func (f *cancelFlag) IsCanceled() bool {
+	return f.canceled.Load()
+}
+
+func (f *cancelFlag) RecordDispatchedNode(nodeID int64) {
+	if nodeID > 0 {
+		f.workerDropConfirmed.Store(false)
+		f.lastDispatchedNodeID.Store(nodeID)
+	}
+}
+
+func (f *cancelFlag) ClearDispatchedNode() {
+	f.lastDispatchedNodeID.Store(0)
+}
+
+func (f *cancelFlag) MarkWorkerDropConfirmed() {
+	f.workerDropConfirmed.Store(true)
+}
+
+func (f *cancelFlag) ClearWorkerDropConfirmed() {
+	f.workerDropConfirmed.Store(false)
+}
+
+func (f *cancelFlag) IsWorkerDropConfirmed() bool {
+	return f.workerDropConfirmed.Load()
+}
+
+type prevWorkerCheckOutcome int
+
+const (
+	// prevWorkerCleared means any prior worker assignment is confirmed absent or
+	// dropped and NodeID has been persisted as NullNodeID; caller may dispatch.
+	prevWorkerCleared prevWorkerCheckOutcome = iota
+	// prevWorkerAdopted means the prior worker is actively executing or already
+	// completed the plan; caller must adopt (executing, prevNodeID) into
+	// runningTasks without double-dispatching.
+	prevWorkerAdopted
+	// prevWorkerRetryLater means QueryCompaction, DropCompaction, or clearing
+	// NodeID failed transiently; keep (pipelining, prevNodeID) and retry later.
+	prevWorkerRetryLater
+)
+
+// verifyOrClearPrevWorker reconciles a persisted (pipelining, prevNodeID > 0)
+// dispatch intent before building/re-dispatching a compaction plan:
+//   - executing/pipelining/completed on prevNodeID -> adopt without double-dispatch
+//   - failed with real FailStatus (non-nil, non-OK) -> adopt so normal
+//     QueryTaskOnWorker preserves failure reason and retry accounting uniformly
+//   - bare failed (nil/OK FailStatus) / timeout / unknown / ErrCompactionResultNotFound
+//     -> confirm Drop then clear NodeID
+//   - ErrNodeNotFound -> clear NodeID directly
+//   - transient Query/Drop/save error -> keep (pipelining, prevNodeID) for retry
+func verifyOrClearPrevWorker(
+	planID int64,
+	prevNodeID int64,
+	cluster session.Cluster,
+	flag *cancelFlag,
+	clearNodeID func() error,
+) prevWorkerCheckOutcome {
+	if prevNodeID <= 0 {
+		return prevWorkerCleared
+	}
+	if !flag.IsWorkerDropConfirmed() {
+		res, err := cluster.QueryCompaction(prevNodeID, &datapb.CompactionStateRequest{PlanID: planID})
+		if err != nil {
+			if errors.Is(err, merr.ErrNodeNotFound) {
+				flag.MarkWorkerDropConfirmed()
+			} else if errors.Is(err, merr.ErrCompactionResultNotFound) {
+				if dropErr := cluster.DropCompaction(prevNodeID, planID); dropErr != nil && !errors.Is(dropErr, merr.ErrNodeNotFound) {
+					mlog.Warn(context.TODO(), "failed to drop previous worker plan after result not found",
+						mlog.Int64("planID", planID), mlog.FieldNodeID(prevNodeID), mlog.Err(dropErr))
+					return prevWorkerRetryLater
+				}
+				flag.MarkWorkerDropConfirmed()
+			} else {
+				mlog.Warn(context.TODO(), "transient query error verifying previous worker before redispatch",
+					mlog.Int64("planID", planID), mlog.FieldNodeID(prevNodeID), mlog.Err(err))
+				return prevWorkerRetryLater
+			}
+		} else if res == nil {
+			mlog.Warn(context.TODO(), "nil query result verifying previous worker before redispatch",
+				mlog.Int64("planID", planID), mlog.FieldNodeID(prevNodeID))
+			return prevWorkerRetryLater
+		} else {
+			switch res.GetState() {
+			case datapb.CompactionTaskState_pipelining,
+				datapb.CompactionTaskState_executing,
+				datapb.CompactionTaskState_completed:
+				return prevWorkerAdopted
+			case datapb.CompactionTaskState_failed:
+				if res.GetFailStatus() != nil && !merr.Ok(res.GetFailStatus()) {
+					return prevWorkerAdopted
+				}
+				if dropErr := cluster.DropCompaction(prevNodeID, planID); dropErr != nil && !errors.Is(dropErr, merr.ErrNodeNotFound) {
+					mlog.Warn(context.TODO(), "failed to drop previous worker plan before redispatch",
+						mlog.Int64("planID", planID), mlog.FieldNodeID(prevNodeID), mlog.Err(dropErr))
+					return prevWorkerRetryLater
+				}
+				flag.MarkWorkerDropConfirmed()
+			default:
+				if dropErr := cluster.DropCompaction(prevNodeID, planID); dropErr != nil && !errors.Is(dropErr, merr.ErrNodeNotFound) {
+					mlog.Warn(context.TODO(), "failed to drop previous worker plan before redispatch",
+						mlog.Int64("planID", planID), mlog.FieldNodeID(prevNodeID), mlog.Err(dropErr))
+					return prevWorkerRetryLater
+				}
+				flag.MarkWorkerDropConfirmed()
+			}
+		}
+	}
+	if err := clearNodeID(); err != nil {
+		mlog.Warn(context.TODO(), "failed to clear previous NodeID after worker drop confirmation",
+			mlog.Int64("planID", planID), mlog.FieldNodeID(prevNodeID), mlog.Err(err))
+		return prevWorkerRetryLater
+	}
+	flag.ClearDispatchedNode()
+	flag.ClearWorkerDropConfirmed()
+	return prevWorkerCleared
+}
+
+func verifyPrevWorkerTask(
+	getProto func() *datapb.CompactionTask,
+	cluster session.Cluster,
+	flag *cancelFlag,
+	updateIf func(func(*datapb.CompactionTask) bool, ...compactionTaskOpt) (bool, error),
+	setInMemory func(...compactionTaskOpt),
+) bool {
+	prev := getProto().GetNodeID()
+	if prev <= 0 {
+		return false
+	}
+	switch verifyOrClearPrevWorker(getProto().GetPlanID(), prev, cluster, flag, func() error {
+		_, saveErr := updateIf(func(cur *datapb.CompactionTask) bool {
+			return cur.GetNodeID() == prev
+		}, SetNodeID(task.NullNodeID))
+		return saveErr
+	}) {
+	case prevWorkerAdopted:
+		if _, saveErr := updateIf(func(cur *datapb.CompactionTask) bool {
+			return cur.GetState() == datapb.CompactionTaskState_pipelining && cur.GetNodeID() == prev
+		}, SetState(datapb.CompactionTaskState_executing), SetNodeID(prev)); saveErr != nil {
+			setInMemory(SetState(datapb.CompactionTaskState_executing), SetNodeID(prev))
+		}
+		return true
+	case prevWorkerRetryLater:
+		if flag.IsCanceled() {
+			if _, saveErr := updateIf(func(cur *datapb.CompactionTask) bool {
+				return cur.GetState() == datapb.CompactionTaskState_pipelining && cur.GetNodeID() == prev
+			}, SetState(datapb.CompactionTaskState_executing), SetNodeID(prev)); saveErr != nil {
+				setInMemory(SetState(datapb.CompactionTaskState_executing), SetNodeID(prev))
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (f *cancelFlag) LastDispatchedNodeID() int64 {
+	return f.lastDispatchedNodeID.Load()
+}
+
+func (f *cancelFlag) MarkRestartVerifyDrop() {
+	f.workerDropConfirmed.Store(false)
+	f.restartVerifyDrop.Store(true)
+}
+
+func (f *cancelFlag) ClearRestartVerifyDrop() {
+	f.restartVerifyDrop.Store(false)
+}
+
+func (f *cancelFlag) IsRestartVerifyDrop() bool {
+	return f.restartVerifyDrop.Load()
+}
+
+// isDefiniteCreateReject reports whether a CreateCompaction error proves the
+// worker did not enqueue the plan (e.g. missing node or pre-enqueue validation
+// rejection). Ambiguous transport/timeout errors and ErrDuplicatedCompactionTask
+// return false so canceled tasks keep tracking the target worker via Query + Drop.
+func isDefiniteCreateReject(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, merr.ErrDuplicatedCompactionTask) ||
+		errors.Is(err, merr.ErrServiceUnavailable) ||
+		errors.Is(err, merr.ErrIoFailed) {
+		return false
+	}
+	if errors.Is(err, merr.ErrNodeNotFound) ||
+		errors.Is(err, merr.ErrServiceNotReady) ||
+		errors.Is(err, merr.ErrParameterInvalid) ||
+		errors.Is(err, merr.ErrIllegalCompactionPlan) ||
+		errors.Is(err, merr.ErrServiceUnimplemented) ||
+		errors.Is(err, merr.ErrServiceInternal) {
+		return true
+	}
+	if st, ok := status.FromError(err); ok {
+		switch st.Code() {
+		case codes.InvalidArgument, codes.FailedPrecondition, codes.Unimplemented, codes.PermissionDenied, codes.Unauthenticated:
+			return true
+		case codes.DeadlineExceeded, codes.Unavailable, codes.Canceled, codes.Unknown, codes.Aborted, codes.ResourceExhausted, codes.Internal:
+			return false
+		}
+	}
+	return false
+}
 
 type CompactionTask interface {
 	task.Task
@@ -75,6 +332,41 @@ func compactionFailReason(result *datapb.CompactionPlanResult) string {
 		st.GetCode(), st.GetRetriable(), st.GetReason())
 }
 
+const (
+	// clusteringRetryRequeueMarker marks a persisted (pipelining, prevNodeID > 0)
+	// task whose RetryTimes was ALREADY incremented by QueryTaskOnWorker after a
+	// retryable worker failure and only needs confirmed DropCompaction + NodeID
+	// clearance before dispatching the approved retry.
+	clusteringRetryRequeueMarker = "clustering compaction worker failure retryable: pending worker drop"
+	// clusteringDispatchIntentMarker marks a Phase 1 (pipelining, nodeID > 0)
+	// dispatch intent persisted immediately before CreateCompaction whose
+	// RetryTimes has NOT yet been incremented for this attempt.
+	clusteringDispatchIntentMarker = "clustering compaction dispatch pending"
+)
+
+// IsInternalFailReasonMarker reports whether reason is an internal compaction
+// state-machine marker stored in FailReason rather than a user-facing failure.
+func IsInternalFailReasonMarker(reason string) bool {
+	return reason == clusteringRetryRequeueMarker || reason == clusteringDispatchIntentMarker
+}
+
+// SanitizeFailReason strips internal state-machine markers so public APIs and
+// metrics never expose them as user-facing failure reasons.
+func SanitizeFailReason(reason string) string {
+	if IsInternalFailReasonMarker(reason) {
+		return ""
+	}
+	return reason
+}
+
+func clearInternalFailReasonMarker() compactionTaskOpt {
+	return func(task *datapb.CompactionTask) {
+		if IsInternalFailReasonMarker(task.FailReason) {
+			task.FailReason = ""
+		}
+	}
+}
+
 func setFailReason(reason string) compactionTaskOpt {
 	return func(task *datapb.CompactionTask) {
 		task.FailReason = reason
@@ -112,7 +404,7 @@ func SetState(state datapb.CompactionTaskState) compactionTaskOpt {
 			task.TerminalState = task.GetState()
 		}
 		task.State = state
-		if task.FailReason != "" {
+		if task.FailReason != "" && !IsInternalFailReasonMarker(task.FailReason) {
 			return
 		}
 		switch state {
@@ -157,6 +449,38 @@ func setLastStateStartTime(lastStateStartTime int64) compactionTaskOpt {
 func setAnalyzeTaskID(id int64) compactionTaskOpt {
 	return func(task *datapb.CompactionTask) {
 		task.AnalyzeTaskID = id
+	}
+}
+
+func setAnalyzeVersion(version int64) compactionTaskOpt {
+	return func(task *datapb.CompactionTask) {
+		task.AnalyzeVersion = version
+	}
+}
+
+// PromotePublishedCompleted corrects a task whose outputs/partition stats were
+// already published to completed, syncing TerminalState and clearing FailReason.
+func PromotePublishedCompleted() compactionTaskOpt {
+	return func(task *datapb.CompactionTask) {
+		task.State = datapb.CompactionTaskState_completed
+		task.TerminalState = datapb.CompactionTaskState_completed
+		task.FailReason = ""
+	}
+}
+
+// PromoteCanceledFailed transitions a canceled task (including one that raced
+// with DataNode timeout) to failed, syncing TerminalState and FailReason.
+func PromoteCanceledFailed(reason string) compactionTaskOpt {
+	return func(task *datapb.CompactionTask) {
+		task.State = datapb.CompactionTaskState_failed
+		task.TerminalState = datapb.CompactionTaskState_failed
+		if task.FailReason == "" || IsInternalFailReasonMarker(task.FailReason) {
+			if reason != "" {
+				task.FailReason = reason
+			} else {
+				task.FailReason = CanceledChannelDropReason
+			}
+		}
 	}
 }
 

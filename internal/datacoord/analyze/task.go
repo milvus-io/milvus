@@ -20,8 +20,11 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"golang.org/x/exp/slices"
 
@@ -35,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -53,10 +57,47 @@ type analyzeTask struct {
 	meta        analyzeTaskMeta
 	analyzeMeta *AnalyzeMeta
 
-	resource taskresource.Cache
+	resource             taskresource.Cache
+	canceled             atomic.Bool
+	dropPending          atomic.Bool
+	dropConfirmed        atomic.Bool
+	lastDispatchedNodeID atomic.Int64
+	retryPersistedNode   atomic.Int64
 }
 
-var _ globalTask.Task = (*analyzeTask)(nil)
+var (
+	_ globalTask.Task                     = (*analyzeTask)(nil)
+	_ globalTask.Cancelable               = (*analyzeTask)(nil)
+	_ globalTask.DropConfirmable          = (*analyzeTask)(nil)
+	_ globalTask.PendingWorkerDropChecker = (*analyzeTask)(nil)
+)
+
+func (at *analyzeTask) Cancel() {
+	at.canceled.Store(true)
+}
+
+func (at *analyzeTask) IsCanceled() bool {
+	return at.canceled.Load()
+}
+
+func (at *analyzeTask) trackedNodeID() int64 {
+	if id := at.lastDispatchedNodeID.Load(); id > 0 {
+		return id
+	}
+	if at.NodeID > 0 && at.GetState() != indexpb.JobState_JobStateInit {
+		return at.NodeID
+	}
+	return 0
+}
+
+func (at *analyzeTask) HasPendingWorkerDrop() bool {
+	return at.trackedNodeID() > 0
+}
+
+func (at *analyzeTask) hasPersistedRetryForCurrentNode() bool {
+	trackedNode := at.trackedNodeID()
+	return trackedNode > 0 && at.GetState() == indexpb.JobState_JobStateRetry && at.retryPersistedNode.Load() == trackedNode
+}
 
 func NewAnalyzeTask(t *indexpb.AnalyzeTask, mt analyzeTaskMeta, analyzeMeta *AnalyzeMeta) *analyzeTask {
 	task := &analyzeTask{
@@ -65,9 +106,16 @@ func NewAnalyzeTask(t *indexpb.AnalyzeTask, mt analyzeTaskMeta, analyzeMeta *Ana
 		meta:        mt,
 		analyzeMeta: analyzeMeta,
 	}
-	coll := mt.GetCollection(t.CollectionID)
-	if coll != nil {
-		task.schema = coll.Schema
+	if t.GetNodeID() > 0 {
+		task.lastDispatchedNodeID.Store(t.GetNodeID())
+		if t.GetState() == indexpb.JobState_JobStateRetry {
+			task.retryPersistedNode.Store(t.GetNodeID())
+		}
+	}
+	if mt != nil {
+		if coll := mt.GetCollection(t.CollectionID); coll != nil {
+			task.schema = coll.Schema
+		}
 	}
 
 	return task
@@ -171,12 +219,69 @@ func (at *analyzeTask) setJobInfo(result *workerpb.AnalyzeResult) error {
 	return nil
 }
 
+func (at *analyzeTask) updateStateAndNodeIDWithMeta(state indexpb.JobState, failReason string, nodeID int64) error {
+	if err := at.analyzeMeta.UpdateStateAndNodeID(at.GetTaskID(), state, failReason, nodeID); err != nil {
+		return err
+	}
+	at.SetState(state, failReason)
+	at.NodeID = nodeID
+	if state == indexpb.JobState_JobStateRetry && nodeID > 0 {
+		at.retryPersistedNode.Store(nodeID)
+	} else {
+		at.retryPersistedNode.Store(0)
+	}
+	if nodeID <= 0 {
+		at.lastDispatchedNodeID.Store(0)
+		at.dropConfirmed.Store(false)
+		at.dropPending.Store(false)
+	}
+	return nil
+}
+
 func (at *analyzeTask) resetTask(reason string) {
-	at.UpdateStateWithMeta(indexpb.JobState_JobStateInit, reason)
+	if err := at.updateStateAndNodeIDWithMeta(indexpb.JobState_JobStateInit, reason, 0); err != nil {
+		mlog.Warn(context.TODO(), "failed to reset analyze task state and nodeID",
+			mlog.FieldTaskID(at.GetTaskID()), mlog.Err(err))
+	}
 }
 
 func (at *analyzeTask) dropAndResetTaskOnWorker(cluster session.Cluster, reason string) {
-	if err := at.tryDropTaskOnWorker(cluster); err != nil {
+	if !at.dropConfirmed.Load() {
+		if trackedNode := at.trackedNodeID(); trackedNode > 0 {
+			// Persist JobStateRetry for the CURRENT trackedNode BEFORE calling
+			// DropAnalyze regardless of cancellation status so that if Cancel()
+			// arrives in flight and DropAnalyze deletes the DN entry before
+			// timing out (or DataCoord restarts), subsequent ticks skip
+			// QueryAnalyze (avoiding ErrServiceInternal stalls) and retry
+			// idempotent DropAnalyze.
+			if !at.hasPersistedRetryForCurrentNode() {
+				if err := at.updateStateAndNodeIDWithMeta(indexpb.JobState_JobStateRetry, reason, trackedNode); err != nil {
+					mlog.Warn(context.TODO(), "failed to persist retry state before dropping analyze task",
+						mlog.FieldTaskID(at.GetTaskID()), mlog.FieldNodeID(trackedNode), mlog.Err(err))
+					return
+				}
+			}
+			at.dropPending.Store(true)
+		}
+		if err := at.tryDropTaskOnWorker(cluster); err != nil {
+			return
+		}
+		at.dropConfirmed.Store(true)
+		at.dropPending.Store(false)
+	}
+	if at.IsCanceled() {
+		if reason == "" {
+			reason = at.FailReason
+		}
+		if reason == "" {
+			reason = "analyze task canceled"
+		}
+		at.FailReason = reason
+		if err := at.updateStateAndNodeIDWithMeta(indexpb.JobState_JobStateFailed, reason, 0); err != nil {
+			mlog.Warn(context.TODO(), "failed to persist failed state for canceled analyze task",
+				mlog.FieldTaskID(at.GetTaskID()), mlog.Err(err))
+			return
+		}
 		return
 	}
 	at.resetTask(reason)
@@ -185,6 +290,65 @@ func (at *analyzeTask) dropAndResetTaskOnWorker(cluster session.Cluster, reason 
 func (at *analyzeTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
 	ctx := context.TODO()
 	log := mlog.With(mlog.FieldTaskID(at.GetTaskID()))
+
+	if at.IsCanceled() {
+		if trackedNode := at.trackedNodeID(); trackedNode > 0 {
+			if at.dropConfirmed.Load() {
+				if err := at.updateStateAndNodeIDWithMeta(indexpb.JobState_JobStateFailed, "analyze task canceled", 0); err != nil {
+					log.Warn(context.TODO(), "failed to persist failed state for canceled analyze task after confirmed drop", mlog.Err(err))
+				}
+				return
+			}
+			// Persist (JobStateRetry, trackedNode) BEFORE setting dropPending or
+			// issuing DropAnalyze. If KV persistence fails, return without
+			// calling DropAnalyze so KV can never remain InProgress after the
+			// DataNode entry has been deleted.
+			if err := at.updateStateAndNodeIDWithMeta(indexpb.JobState_JobStateRetry, "analyze task canceled", trackedNode); err != nil {
+				log.Warn(context.TODO(), "failed to persist retry state for canceled analyze task with pending worker drop; deferring drop",
+					mlog.FieldNodeID(trackedNode), mlog.Err(err))
+				return
+			}
+			at.dropPending.Store(true)
+			return
+		}
+		if err := at.updateStateAndNodeIDWithMeta(indexpb.JobState_JobStateFailed, "analyze task canceled", 0); err != nil {
+			log.Warn(context.TODO(), "failed to persist canceled state of analyze task", mlog.Err(err))
+		}
+		return
+	}
+
+	// If a previous CreateAnalyze/InProgress failure left an unconfirmed worker
+	// drop on a prior node, persist JobStateRetry for that prior node, confirm
+	// Drop, and atomically reset to (JobStateInit, NodeID=0) BEFORE dispatching
+	// to a new worker so stale JobStateRetry never bleeds into the new attempt.
+	if at.HasPendingWorkerDrop() {
+		if !at.dropConfirmed.Load() && !at.hasPersistedRetryForCurrentNode() {
+			if err := at.updateStateAndNodeIDWithMeta(indexpb.JobState_JobStateRetry, "retry before analyze redispatch", at.trackedNodeID()); err != nil {
+				log.Warn(context.TODO(), "failed to persist retry state before dropping previous analyze worker",
+					mlog.FieldNodeID(at.trackedNodeID()), mlog.Err(err))
+				return
+			}
+		}
+		if !at.dropConfirmed.Load() {
+			if err := at.tryDropTaskOnWorker(cluster); err != nil {
+				log.Warn(context.TODO(), "failed to confirm drop of previous analyze worker before redispatch",
+					mlog.FieldNodeID(at.trackedNodeID()), mlog.Err(err))
+				return
+			}
+			at.dropConfirmed.Store(true)
+			at.dropPending.Store(false)
+		}
+		if at.IsCanceled() {
+			if err := at.updateStateAndNodeIDWithMeta(indexpb.JobState_JobStateFailed, "analyze task canceled", 0); err != nil {
+				log.Warn(context.TODO(), "failed to persist canceled state of analyze task after prior drop", mlog.Err(err))
+			}
+			return
+		}
+		if err := at.updateStateAndNodeIDWithMeta(indexpb.JobState_JobStateInit, "", 0); err != nil {
+			log.Warn(context.TODO(), "failed to reset analyze task to Init after prior worker drop; deferring redispatch", mlog.Err(err))
+			return
+		}
+	}
 
 	// Check if task still exists in meta
 	task := at.analyzeMeta.GetTask(at.GetTaskID())
@@ -227,8 +391,8 @@ func (at *analyzeTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster,
 		if info == nil {
 			log.Warn(context.TODO(), "analyze task is processing, but segment is nil, fail the task",
 				mlog.FieldSegmentID(segID))
-			if err := at.UpdateStateWithMeta(indexpb.JobState_JobStateFailed,
-				fmt.Sprintf("segmentInfo with ID: %d is nil", segID)); err != nil {
+			if err := at.updateStateAndNodeIDWithMeta(indexpb.JobState_JobStateFailed,
+				fmt.Sprintf("segmentInfo with ID: %d is nil", segID), 0); err != nil {
 				// State is left untouched, so the scheduler re-enqueues the task and retries.
 				log.Warn(context.TODO(), "failed to persist the failed state of the analyze task", mlog.Err(err))
 			}
@@ -267,7 +431,7 @@ func (at *analyzeTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster,
 						mlog.Float64("raw data size", totalSegmentsRawDataSize),
 						mlog.Int64("num clusters", numClusters),
 						mlog.Int64("minimum num clusters required", Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.GetAsInt64()))
-					if err := at.UpdateStateWithMeta(indexpb.JobState_JobStateFinished, ""); err != nil {
+					if err := at.updateStateAndNodeIDWithMeta(indexpb.JobState_JobStateFinished, "", 0); err != nil {
 						// State is left untouched, so the scheduler re-enqueues the task and retries.
 						log.Warn(context.TODO(), "failed to persist the finished state of the analyze task", mlog.Err(err))
 					}
@@ -293,11 +457,45 @@ func (at *analyzeTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster,
 		return
 	}
 
+	if at.IsCanceled() {
+		if err := at.updateStateAndNodeIDWithMeta(indexpb.JobState_JobStateFailed, "analyze task canceled", 0); err != nil {
+			log.Warn(context.TODO(), "failed to persist canceled state of analyze task before dispatch", mlog.Err(err))
+		}
+		return
+	}
+
+	at.lastDispatchedNodeID.Store(nodeID)
+	at.retryPersistedNode.Store(0)
+	at.dropConfirmed.Store(false)
+	at.dropPending.Store(false)
+
 	var err error
 	defer func() {
 		if err != nil {
 			log.Warn(context.TODO(), "assign analyze task to worker failed, try drop task on worker", mlog.Err(err))
-			at.tryDropTaskOnWorker(cluster)
+			// Persist (JobStateRetry, nodeID) BEFORE compensatory DropAnalyze.
+			// If this persistence fails (e.g. InProgress actually committed to
+			// KV before timing out on reply), NEVER call DropAnalyze or set
+			// dropPending — keep lastDispatchedNodeID intact so retries or a
+			// restart never poll a deleted DataNode entry from KV=InProgress.
+			if persistErr := at.updateStateAndNodeIDWithMeta(indexpb.JobState_JobStateRetry, err.Error(), nodeID); persistErr != nil {
+				log.Warn(context.TODO(), "failed to persist retry state before compensatory analyze drop; deferring drop", mlog.Err(persistErr))
+				return
+			}
+			at.dropPending.Store(true)
+			if dropErr := at.tryDropTaskOnWorker(cluster); dropErr == nil {
+				at.dropConfirmed.Store(true)
+				at.dropPending.Store(false)
+				if at.IsCanceled() {
+					if saveErr := at.updateStateAndNodeIDWithMeta(indexpb.JobState_JobStateFailed, "analyze task canceled", 0); saveErr != nil {
+						log.Warn(context.TODO(), "failed to persist failed state after compensatory analyze drop", mlog.Err(saveErr))
+					}
+				} else {
+					if saveErr := at.updateStateAndNodeIDWithMeta(indexpb.JobState_JobStateInit, err.Error(), 0); saveErr != nil {
+						log.Warn(context.TODO(), "failed to reset state after compensatory analyze drop", mlog.Err(saveErr))
+					}
+				}
+			}
 		}
 	}()
 	err = cluster.CreateAnalyze(nodeID, req, resource)
@@ -309,22 +507,50 @@ func (at *analyzeTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster,
 	log.Info(context.TODO(), "analyze task assigned successfully")
 	if err = at.UpdateStateWithMeta(indexpb.JobState_JobStateInProgress, ""); err != nil {
 		log.Warn(context.TODO(), "failed to update task state to inProgress", mlog.Err(err))
+		return
 	}
 	log.Info(context.TODO(), "update task state to inProgress successfully")
+}
+
+// isAnalyzeTaskNotFoundErr reports whether err is the exact DataNode
+// queryAnalyzeTask missing-task status for taskID
+// (internal/datanode/index_services.go: merr.WrapErrServiceInternalMsg("tasks '%v' not found", req.GetTaskIDs())).
+// It deliberately refuses generic ErrServiceInternal errors or mismatches on taskID.
+func isAnalyzeTaskNotFoundErr(err error, taskID int64) bool {
+	if !errors.Is(err, merr.ErrServiceInternal) {
+		return false
+	}
+	return strings.Contains(err.Error(), fmt.Sprintf("tasks '[%d]' not found", taskID))
 }
 
 func (at *analyzeTask) QueryTaskOnWorker(cluster session.Cluster) {
 	log := mlog.With(
 		mlog.FieldTaskID(at.GetTaskID()),
-		mlog.FieldNodeID(at.NodeID),
+		mlog.FieldNodeID(at.trackedNodeID()),
 	)
 
-	resp, err := cluster.QueryAnalyze(at.NodeID, &workerpb.QueryJobsRequest{
+	// Fast paths for analyze tasks that have already committed to dropping the
+	// worker entry (confirmed Drop waiting on KV persistence, or dropPending /
+	// persisted JobStateRetry for the CURRENT trackedNode waiting on idempotent
+	// Drop): never query the worker again (which would hit ErrServiceInternal
+	// once the DN entry is gone).
+	if at.dropConfirmed.Load() || at.dropPending.Load() || at.hasPersistedRetryForCurrentNode() {
+		at.dropAndResetTaskOnWorker(cluster, at.FailReason)
+		return
+	}
+
+	resp, err := cluster.QueryAnalyze(at.trackedNodeID(), &workerpb.QueryJobsRequest{
 		ClusterID: Params.CommonCfg.ClusterPrefix.GetValue(),
 		TaskIDs:   []int64{at.GetTaskID()},
 	})
 	if err != nil {
 		log.Warn(context.TODO(), "query analyze task result from worker failed", mlog.Err(err))
+		if at.IsCanceled() && !errors.Is(err, merr.ErrNodeNotFound) && !isAnalyzeTaskNotFoundErr(err, at.GetTaskID()) {
+			// Transient network/timeout or generic ErrServiceInternal on a
+			// plain InProgress canceled analyze task: keep polling until the
+			// live worker finishes or deregisters.
+			return
+		}
 		at.dropAndResetTaskOnWorker(cluster, err.Error())
 		return
 	}
@@ -354,16 +580,30 @@ func (at *analyzeTask) QueryTaskOnWorker(cluster session.Cluster) {
 	}
 
 	log.Warn(context.TODO(), "query analyze task info failed, worker does not have task info")
-	at.UpdateStateWithMeta(indexpb.JobState_JobStateInit, "analyze result is not in info response")
+	if at.IsCanceled() {
+		if err := at.updateStateAndNodeIDWithMeta(indexpb.JobState_JobStateFailed, "analyze result is not in info response", 0); err != nil {
+			log.Warn(context.TODO(), "failed to persist failed state for canceled analyze task missing from worker response", mlog.Err(err))
+		}
+		return
+	}
+	at.resetTask("analyze result is not in info response")
 }
 
 func (at *analyzeTask) tryDropTaskOnWorker(cluster session.Cluster) error {
+	nodeID := at.trackedNodeID()
+	if nodeID <= 0 {
+		return nil
+	}
 	log := mlog.With(
 		mlog.FieldTaskID(at.GetTaskID()),
-		mlog.FieldNodeID(at.NodeID),
+		mlog.FieldNodeID(nodeID),
 	)
 
-	if err := cluster.DropAnalyze(at.NodeID, at.GetTaskID()); err != nil {
+	if err := cluster.DropAnalyze(nodeID, at.GetTaskID()); err != nil {
+		if errors.Is(err, merr.ErrNodeNotFound) {
+			log.Info(context.TODO(), "analyze worker node already gone, treating drop as complete")
+			return nil
+		}
 		log.Warn(context.TODO(), "failed to drop analyze task on worker", mlog.Err(err))
 		return err
 	}
@@ -372,6 +612,31 @@ func (at *analyzeTask) tryDropTaskOnWorker(cluster session.Cluster) error {
 	return nil
 }
 
+func (at *analyzeTask) DropTaskOnWorkerWithError(cluster session.Cluster) error {
+	if !at.HasPendingWorkerDrop() {
+		return nil
+	}
+	if !at.dropConfirmed.Load() {
+		if err := at.tryDropTaskOnWorker(cluster); err != nil {
+			return err
+		}
+		at.dropConfirmed.Store(true)
+		at.dropPending.Store(false)
+	}
+	if at.analyzeMeta != nil {
+		if err := at.analyzeMeta.ClearNodeID(at.GetTaskID()); err != nil {
+			mlog.Warn(context.TODO(), "failed to clear nodeID after analyze worker drop",
+				mlog.FieldTaskID(at.GetTaskID()), mlog.Err(err))
+			return err
+		}
+	}
+	at.NodeID = 0
+	at.lastDispatchedNodeID.Store(0)
+	at.dropConfirmed.Store(false)
+	at.dropPending.Store(false)
+	return nil
+}
+
 func (at *analyzeTask) DropTaskOnWorker(cluster session.Cluster) {
-	at.tryDropTaskOnWorker(cluster)
+	_ = at.DropTaskOnWorkerWithError(cluster)
 }
