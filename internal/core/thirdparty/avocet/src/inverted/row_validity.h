@@ -4,9 +4,9 @@
 
 #include <vector>
 
-#include "avocet/index.h"
+#include "avocet/inverted_index.h"
 #include "folly/coro/Task.h"
-#include "avocet/inverted/multi_file.h"
+#include "avocet/inverted/component.h"
 
 namespace arrow {
 class Array;
@@ -41,7 +41,7 @@ class RowValidity final {
     }
 
     void
-    Write(const avocet::inverted::FileWriter& writer,
+    Write(const avocet::inverted::ComponentWriter& writer,
           milvus::OpContext* context) const;
 
  private:

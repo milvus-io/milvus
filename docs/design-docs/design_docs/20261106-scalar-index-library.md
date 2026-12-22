@@ -36,11 +36,9 @@ positions. Avocet checks that the selected composition can read them
 together. Extensions handle [registration](#inverted-backend-extensions)
 at initialization.
 
-The ordinary caller passes one stream per index. Avocet owns the file
-layout, range planning and optional block encryption. An adapter that
-already manages [separate files](../../../internal/core/thirdparty/avocet/docs/example.md#one-file-per-component)
-can use the optional named-file extension. The backend ID only selects a
-compatible combination of readers and writers.
+The host supplies one stream per index. Avocet owns the file layout,
+range planning, checksums and optional block encryption. The backend ID
+selects a compatible combination of readers and writers.
 
 ## From rows to matches
 
@@ -80,9 +78,8 @@ selects the backend within that family.
   completed build to a shared `Index<Key>`. It needs no file round trip.
 - **From a saved file**, `InvertedIndex<Key>::Open(source, config, ctx)`
   returns a shared `InvertedIndex<Key>`. Use `OpenAsync` to await the read.
-  Both accept one `IndexFile`. The optional `inverted::OpenFiles` and
-  `inverted::OpenFilesAsync` extensions use a lookup by file name.
-  Both paths check the directory and formats before backend dispatch.
+  Both accept one `IndexFile` and check the directory and formats before
+  dispatching to the backend.
 
 Opening belongs to the family. Another family, such as a sorted index,
 can take a different source and validate a different layout. The common
@@ -90,8 +87,7 @@ can take a different source and validate a different layout. The common
 returned pointer directly to code that only needs the shared interface.
 
 In this revision the file codec used by `WriteTo` and `Open` returns
-`NotImplemented`. The [multi-file adapter](#inverted-backend-extensions)
-can resolve names, then stops at the directory decoder with the same error.
+`NotImplemented`.
 
 ### Why keep a build result?
 
@@ -159,19 +155,14 @@ application target exposes one file through `BuildResultBase::WriteTo`
 and `InvertedIndex::Open`. Other families can implement the same build
 contract without knowing the layout of an inverted index.
 
-A [multi-file adapter](../../../internal/core/thirdparty/avocet/docs/api.md#multi-file-adapters)
-links `avocet::extensions` and includes
-[`avocet/inverted/multi_file.h`](../../../internal/core/thirdparty/avocet/extensions/include/avocet/inverted/multi_file.h).
-On write, Avocet supplies a logical name and the bytes to produce. On
-open, the adapter resolves each name to an immutable range or reports it
-absent. Only the inverted family assembles the backend's `Components`
-and interprets required files. Both paths apply the same format checks.
+Backend authors also link `avocet::avocet`. The [component contract](../../../internal/core/thirdparty/avocet/include/avocet/inverted/component.h)
+identifies each component by kind. During a write the encoder provides a
+component-relative stream to the backend. During an open the decoder supplies
+bounded plaintext ranges. The decoder resolves the file offsets.
+Shared implementation headers under `include/internal/` are outside the
+public contract.
 
-Backend implementations also link `avocet::extensions`. This target adds
-`extensions/include`. Keep it private when only a registration function
-is visible to the host.
-
-An extension supplies an [`inverted::InvertedBackend<Key>`](../../../internal/core/thirdparty/avocet/extensions/include/avocet/inverted/backend.h)
+An extension supplies an [`inverted::InvertedBackend<Key>`](../../../internal/core/thirdparty/avocet/include/avocet/inverted/backend.h)
 and calls `inverted::RegisterInvertedBackend<Key>` during initialization.
 The first lookup for a key type freezes its registry, even on a miss.
 Empty or duplicate IDs, null implementations and late registrations fail.
@@ -184,7 +175,7 @@ bitmap from builder to result to index and verifies the row count.
 | Family class | Backend hooks |
 | --- | --- |
 | `InvertedIndexBuilder` | `DoAddRows` appends validated rows. `DoFinish` produces the completed result. |
-| [`InvertedIndexBuildResult`](../../../internal/core/thirdparty/avocet/extensions/include/avocet/inverted/backend.h) | `PayloadBytes` and `WritePayload` describe and emit the components. `OpenBuilt` transfers the payload to an index. |
+| [`InvertedIndexBuildResult`](../../../internal/core/thirdparty/avocet/include/avocet/inverted/backend.h) | `PayloadBytes` reports memory use. `WritePayload` emits the components and `Describe` supplies their metadata. `OpenBuilt` transfers the payload to an index. |
 | `InvertedIndex` | `Count`, `TermCount` and `Caps` describe the artifact. `DoCreateSearcher` binds request state. |
 | `InvertedSearcher` | `DoSearch` runs a query. `DoCount` returns the number of matching rows. Override `DoSearchAsync` and `DoCountAsync` for reads that suspend. |
 
@@ -192,10 +183,10 @@ The default count hook returns `Unsupported`. The asynchronous hooks call
 their synchronous counterparts unless the backend overrides them.
 Backend authors use `InvertedIndexInfo` to check formats and `ComponentStats`
 to describe the serialized sizes. These declarations live with the
-[backend interface](../../../internal/core/thirdparty/avocet/extensions/include/avocet/inverted/backend.h).
+[backend interface](../../../internal/core/thirdparty/avocet/include/avocet/inverted/backend.h).
 
-For admission from saved properties, implement `Describe` on the result
-and `EstimateResources` on the backend. The
+Implement `Describe` on the result to persist the index. To support admission
+from the returned metadata, implement `EstimateResources` on the backend. The
 [recording backend](../../../internal/core/thirdparty/avocet/tests/inverted/facade_contract_test.cpp)
 shows all four types and exercises the error paths.
 
@@ -248,9 +239,8 @@ handle. Temporary build data and decrypted cache files have independent
 protection requirements.
 
 [Open](../../../internal/core/thirdparty/avocet/docs/api.md#open) resolves ranges
-inside one file. [OpenFiles](../../../internal/core/thirdparty/avocet/docs/api.md#openfiles)
-asks the adapter for each range by name. Both select a backend before
-reading any bytes or calling the adapter. Avocet checks the
+inside one file. Both synchronous and asynchronous opens select a backend
+before reading any bytes. Avocet checks the
 directory prefix, component extents and compatibility with the selected
 backend before handing it the data. The backend validates its own payloads.
 

@@ -22,17 +22,10 @@ add_library(avocet STATIC
     src/inverted/row_validity.cpp)
 add_library(avocet::avocet ALIAS avocet)
 
-# Backend authors opt into the component headers. Applications only need avocet.
-add_library(avocet_extensions INTERFACE)
-add_library(avocet::extensions ALIAS avocet_extensions)
-target_link_libraries(avocet_extensions INTERFACE avocet)
-target_include_directories(avocet_extensions INTERFACE
-    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/extensions/include>")
-
 target_link_libraries(avocet PRIVATE OpenSSL::Crypto)
 target_compile_features(avocet PUBLIC cxx_std_20)
 target_include_directories(avocet PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
-    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/extensions/include")
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/include/internal")
 target_link_libraries(avocet PUBLIC milvus-common::milvus-common Arrow::arrow_static)
 
 # The current Folly package leaves its Linux libaio symbols unresolved.
@@ -47,7 +40,7 @@ if(AVOCET_BUILD_TESTS)
     find_package(GTest CONFIG REQUIRED)
 
     add_executable(avocet_facade_contract_test tests/inverted/facade_contract_test.cpp)
-    target_link_libraries(avocet_facade_contract_test PRIVATE avocet::extensions GTest::gtest_main)
+    target_link_libraries(avocet_facade_contract_test PRIVATE avocet::avocet GTest::gtest_main)
     add_test(NAME avocet_facade_contract_test COMMAND avocet_facade_contract_test)
     # Bound the regression test for reentrant backend destruction.
     set_tests_properties(avocet_facade_contract_test PROPERTIES TIMEOUT 60)

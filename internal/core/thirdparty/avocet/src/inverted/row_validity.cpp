@@ -57,7 +57,7 @@ RowValidity::View() const noexcept {
 }
 
 void
-RowValidity::Write(const avocet::inverted::FileWriter& writer,
+RowValidity::Write(const avocet::inverted::ComponentWriter& writer,
                    milvus::OpContext* context) const {
     WriteComponent(
         writer,

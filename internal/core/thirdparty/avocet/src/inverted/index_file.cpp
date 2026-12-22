@@ -16,7 +16,9 @@ MissingStorage(milvus::OpContext* context) {
 }  // namespace
 
 LoadingResourceUsage
-FileOverhead(std::string_view) {
+FileOverhead(std::string_view format) {
+    if (format == "plain.v1")
+        return {};
     MissingStorage(nullptr);
 }
 
@@ -24,7 +26,7 @@ uint64_t
 WriteFile(milvus::OutputStream&,
           milvus::OpContext* context,
           const FileKey*,
-          folly::FunctionRef<void(const FileWriter&)>) {
+          folly::FunctionRef<void(const ComponentWriter&)>) {
     MissingStorage(context);
 }
 

@@ -1,6 +1,7 @@
 // Copyright 2026 Zilliz
 // SPDX-License-Identifier: Apache-2.0
 
+#include "../support/serialization.h"
 #include "avocet/config.h"
 #include "avocet/inverted/backend.h"
 #include "avocet/inverted_index.h"
@@ -68,41 +69,6 @@ static_assert(!AsyncOnTemporary<Searcher<int64_t>>);
 static_assert(std::same_as<decltype(Family::OpenAsync(
                                std::declval<IndexFile>(), {}, nullptr)),
                            folly::coro::Task<Result<std::shared_ptr<Family>>>>);
-
-TEST(AvocetFileAdapter, RejectsOtherIndexFamilies) {
-    // A single-file family has no named-file methods to implement.
-    struct SingleFile final : BuildResult<int64_t> {
-        bool
-        IsUsable() const noexcept override {
-            return true;
-        }
-        size_t
-        MemoryUsage() const noexcept override {
-            return 0;
-        }
-        Result<WrittenIndex>
-        WriteTo(milvus::OutputStream&,
-                milvus::OpContext*,
-                const FileKey*) const noexcept override {
-            return WrittenIndex{};
-        }
-        Result<std::shared_ptr<avocet::Index<int64_t>>>
-        IntoIndex(milvus::OpContext*) && noexcept override {
-            return std::shared_ptr<avocet::Index<int64_t>>{};
-        }
-    } built;
-    auto write = WriteFiles(
-        built,
-        [](std::string_view, const FileProducer&) {
-            FAIL() << "A different index family must not write inverted files";
-        },
-        nullptr);
-    ASSERT_FALSE(write);
-    EXPECT_EQ(write.error().Code(), avocet::ErrorCode::Unsupported);
-    auto metadata = GetFileMetadata(built);
-    ASSERT_FALSE(metadata);
-    EXPECT_EQ(metadata.error().Code(), avocet::ErrorCode::Unsupported);
-}
 
 struct State {
     LoadingResourceUsage estimate{{256, 128}, {64, 8}, {32, 4}};
@@ -215,7 +181,7 @@ class Built final : public InvertedIndexBuildResult<Key> {
     }
 
     void
-    WritePayload(const FileWriter&, milvus::OpContext*) const override {
+    WritePayload(const ComponentWriter&, milvus::OpContext*) const override {
         state_.calls.push_back("write");
         if (state_.fail_write)
             throw milvus::SegcoreError(milvus::FollyCancel,
@@ -236,6 +202,27 @@ class Built final : public InvertedIndexBuildResult<Key> {
  private:
     State& state_;
 };
+
+TEST(AvocetBuildResult, SerializationGuardsReleaseOnFailure) {
+    State state;
+    Built<int64_t> built(state);
+    milvus::MemoryOutputStream output;
+    {
+        inverted::detail::BuildSerializer<int64_t> in_progress(built, nullptr);
+        EXPECT_FALSE(built.WriteTo(output, nullptr));
+        EXPECT_FALSE(std::move(built).IntoIndex(nullptr));
+        EXPECT_TRUE(built.IsUsable());
+        EXPECT_TRUE(state.calls.empty());
+    }
+    state.fail_write = true;
+    const ComponentWriter sink = [](ComponentKind, const ComponentProducer&) {};
+    auto failed = avocet::test::EmitComponents(built, sink, nullptr);
+    ASSERT_FALSE(failed);
+    EXPECT_EQ(failed.error().NativeCode(), milvus::FollyCancel);
+    state.fail_write = false;
+    EXPECT_TRUE(avocet::test::EmitComponents(built, sink, nullptr));
+    EXPECT_TRUE(built.IsUsable());
+}
 
 template <ScalarKey Key>
 class Builder final : public InvertedIndexBuilder<Key> {
@@ -526,11 +513,12 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
                      Result<std::shared_ptr<avocet::Index<int64_t>>>>);
     const BuildResultBase& serializable = *result;
     EXPECT_EQ(serializable.MemoryUsage(), 123);
-    const FileWriter writer = [](std::string_view, const FileProducer&) {};
+    const ComponentWriter writer = [](ComponentKind, const ComponentProducer&) {
+    };
     for (int attempt = 0; attempt < 2; ++attempt)
-        WriteFiles(*result, writer, nullptr).value();
+        avocet::test::EmitComponents(*result, writer, nullptr).value();
 
-    const auto metadata = GetFileMetadata(*result).value();
+    const auto metadata = avocet::test::DescribeBuild(*result).value();
     EXPECT_EQ(GetIndexFamily(metadata).value(), IndexFamily::Inverted);
     EXPECT_FALSE(metadata.contains("private_key"));
     const LoadConfig admission{.options = options};
@@ -575,8 +563,8 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     state->supports = true;
 
     auto index = std::move(*result).IntoIndex(nullptr).value();
-    EXPECT_FALSE(GetFileMetadata(*result));
-    EXPECT_FALSE(WriteFiles(*result, writer, nullptr));
+    EXPECT_FALSE(avocet::test::DescribeBuild(*result));
+    EXPECT_FALSE(avocet::test::EmitComponents(*result, writer, nullptr));
     EXPECT_FALSE(std::move(*result).IntoIndex(nullptr));
     EXPECT_EQ(index->Count(), 2);
     auto inverted_index =
@@ -663,68 +651,20 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
                 milvus::ConfigInvalid);
     LoadConfig load;
     load.options = empty_selector;
-    expect_code(OpenFiles<int64_t>({}, load, nullptr), milvus::ConfigInvalid);
-    expect_code(
-        folly::coro::blockingWait(OpenFilesAsync<int64_t>({}, load, nullptr)),
-        milvus::ConfigInvalid);
+    expect_code(Family::Open(IndexFile{nullptr}, load, nullptr),
+                milvus::ConfigInvalid);
+    expect_code(folly::coro::blockingWait(
+                    Family::OpenAsync(IndexFile{nullptr}, load, nullptr)),
+                milvus::ConfigInvalid);
 
     load.options = {{"inverted_backend", "missing"}};
-    expect_code(OpenFiles<int64_t>({}, load, nullptr), milvus::Unsupported);
     // Backend selection must finish before reading the file size.
     expect_code(Family::Open(IndexFile{nullptr}, load, nullptr),
                 milvus::Unsupported);
     expect_code(folly::coro::blockingWait(
                     Family::OpenAsync(IndexFile{nullptr}, load, nullptr)),
                 milvus::Unsupported);
-    expect_code(
-        folly::coro::blockingWait(OpenFilesAsync<int64_t>({}, load, nullptr)),
-        milvus::Unsupported);
     EXPECT_EQ(state->calls, before_config);
-
-    // No storage calls are allowed until a backend has been selected.
-    size_t lookups = 0;
-    const FileReader missing = [&](std::string_view) {
-        ++lookups;
-        return std::nullopt;
-    };
-    expect_code(OpenFiles<int64_t>(missing, load, nullptr),
-                milvus::Unsupported);
-    EXPECT_EQ(lookups, 0);
-    const LoadConfig file_load{.options = options};
-    expect_code(OpenFiles<int64_t>({}, file_load, nullptr),
-                milvus::InvalidParameter);
-    expect_code(OpenFiles<int64_t>(missing, file_load, nullptr),
-                milvus::DataFormatBroken);
-    EXPECT_EQ(lookups, 1);
-    auto pending_open = OpenFilesAsync<int64_t>(missing, file_load, nullptr);
-    EXPECT_EQ(lookups, 1);
-    expect_code(folly::coro::blockingWait(std::move(pending_open)),
-                milvus::DataFormatBroken);
-    EXPECT_EQ(lookups, 2);
-
-    const FileReader failed_read =
-        [](std::string_view) -> std::optional<FileRange> {
-        throw milvus::SegcoreError(milvus::StorageTransientError, "read");
-    };
-    expect_code(OpenFiles<int64_t>(failed_read, file_load, nullptr),
-                milvus::StorageTransientError);
-    expect_code(folly::coro::blockingWait(
-                    OpenFilesAsync<int64_t>(failed_read, file_load, nullptr)),
-                milvus::StorageTransientError);
-
-    for (const auto required : {"index_directory", "dictionary", "postings"}) {
-        bool queried = false;
-        auto absent = [&](std::string_view name) -> std::optional<FileRange> {
-            if (name == required) {
-                queried = true;
-                return std::nullopt;
-            }
-            return FileRange{};
-        };
-        expect_code(OpenFiles<int64_t>(absent, file_load, nullptr),
-                    milvus::DataFormatBroken);
-        EXPECT_TRUE(queried);
-    }
 
     state->null_builder = true;
     expect_code(Family::Builder::Create({.row_count = 0, .options = options}),
@@ -841,10 +781,6 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
                 milvus::FollyCancel);
     EXPECT_EQ(unpublished.Tell(), 0);
     EXPECT_TRUE(validated_result->IsUsable());
-    expect_code(WriteFiles(*validated_result, FileWriter{}, nullptr),
-                milvus::InvalidParameter);
-    expect_code(WriteFiles(*validated_result, writer, &cancelled),
-                milvus::FollyCancel);
     expect_code(std::move(*validated_result).IntoIndex(&cancelled),
                 milvus::FollyCancel);
     EXPECT_EQ(state->calls, before);
@@ -854,10 +790,11 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     EXPECT_EQ(unpublished.Tell(), 0);
     EXPECT_TRUE(validated_result->IsUsable());
     state->fail_write = true;
-    expect_code(WriteFiles(*validated_result, writer, nullptr),
-                milvus::FollyCancel);
+    expect_code(
+        avocet::test::EmitComponents(*validated_result, writer, nullptr),
+        milvus::FollyCancel);
     state->fail_write = false;
-    WriteFiles(*validated_result, writer, nullptr).value();
+    avocet::test::EmitComponents(*validated_result, writer, nullptr).value();
 
     auto valid_index = std::move(*validated_result).IntoIndex(nullptr).value();
     before = state->calls;
@@ -912,7 +849,7 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     }
     EXPECT_EQ(state->indexes, 0);
 
-    // A host can use a generic builder and opt in to named file output.
+    // Validity is emitted by the family before the backend payload.
     for (bool validity : {false, true}) {
         auto concrete =
             InvertedIndexBuilder<int64_t>::Create({.row_count = 2,
@@ -933,22 +870,21 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
         EXPECT_FALSE(input.IsUsable());
         const BuildResultBase& storage = *built;
         EXPECT_GE(storage.MemoryUsage(), 123);
-        expect_code(WriteFiles(*built, {}, nullptr), milvus::InvalidParameter);
         if (validity) {
-            auto failed = WriteFiles(
+            auto failed = avocet::test::EmitComponents(
                 *built,
-                [](std::string_view name, const FileProducer&) {
-                    EXPECT_EQ(name, "validity");
+                [](ComponentKind kind, const ComponentProducer&) {
+                    EXPECT_EQ(kind, ComponentKind::Validity);
                     throw milvus::SegcoreError(milvus::FollyCancel, "write");
                 },
                 nullptr);
             expect_code(failed, milvus::FollyCancel);
         }
         milvus::MemoryOutputStream output;
-        WriteFiles(
+        avocet::test::EmitComponents(
             *built,
-            [&](std::string_view name, const FileProducer& produce) {
-                EXPECT_EQ(name, "validity");
+            [&](ComponentKind kind, const ComponentProducer& produce) {
+                EXPECT_EQ(kind, ComponentKind::Validity);
                 produce(output);
             },
             nullptr)
@@ -994,14 +930,6 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     expect_code(folly::coro::blockingWait(
                     Family::OpenAsync(IndexFile{nullptr}, load, &cancelled)),
                 milvus::FollyCancel);
-    expect_code(OpenFiles<int64_t>(missing, file_load, &cancelled),
-                milvus::FollyCancel);
-    expect_code(folly::coro::blockingWait(
-                    OpenFilesAsync<int64_t>(missing, file_load, &cancelled)),
-                milvus::FollyCancel);
-
-    EXPECT_EQ(lookups, 2);
-
     for (bool return_null : {false, true}) {
         state->fail_finish = !return_null;
         state->null_finish = return_null;
@@ -1028,7 +956,8 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
                 .value();
         auto built = std::move(*builder).Finish(nullptr).value();
         ++state->documents;
-        expect_code(GetFileMetadata(*built), milvus::UnexpectedError);
+        expect_code(avocet::test::DescribeBuild(*built),
+                    milvus::UnexpectedError);
         EXPECT_TRUE(built->IsUsable());
         expect_code(std::move(*built).IntoIndex(nullptr),
                     milvus::UnexpectedError);
@@ -1049,7 +978,7 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
         before = state->calls;
         EXPECT_FALSE(built->IsUsable());
         EXPECT_EQ(built->MemoryUsage(), 0);
-        expect_code(WriteFiles(*built, writer, nullptr),
+        expect_code(avocet::test::EmitComponents(*built, writer, nullptr),
                     milvus::UnexpectedError);
         expect_code(std::move(*built).IntoIndex(nullptr),
                     milvus::UnexpectedError);
@@ -1183,7 +1112,7 @@ CheckScalarInput(Value value) {
     EXPECT_EQ(state->last_rows, rows->data());
     auto built = std::move(*builder).Finish(nullptr).value();
     EXPECT_TRUE(InvertedIndex<Key>::EstimateResources(
-        GetFileMetadata(*built).value(), {}));
+        avocet::test::DescribeBuild(*built).value(), {}));
     EXPECT_FALSE((InvertedIndexBuilder<Key>::Create(
         {.row_count = 1, .options = {{"inverted_backend", "missing"}}})));
 }

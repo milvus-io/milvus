@@ -4,7 +4,7 @@
 #include "avocet/inverted_index.h"
 #include "inverted/row_validity.h"
 #include "avocet/inverted/backend.h"
-#include "avocet/inverted/component_writer.h"
+#include "inverted/build_serializer.h"
 
 #include <arrow/api.h>
 #include <arrow/util/bitmap_ops.h>
@@ -18,7 +18,6 @@
 #include "capture.h"
 #include "properties_convert.h"
 #include "inverted/index_file.h"
-#include "folly/ScopeGuard.h"
 
 namespace avocet {
 
@@ -425,19 +424,20 @@ InvertedIndexBuildResult<Key>::Describe() const {
 
 template <ScalarKey Key>
 Properties
-InvertedIndexBuildResult<Key>::Metadata() const {
-    CheckUsable();
-    const auto stats = Describe();
+inverted::detail::BuildSerializer<Key>::Metadata(bool encrypted) const {
+    const auto stats = built_.Describe();
     const auto& info = stats.info;
     if (!ValidStats(stats) ||
-        (validity_ && validity_->View().RowCount() != info.row_count))
+        (built_.validity_ &&
+         built_.validity_->View().RowCount() != info.row_count))
         InvalidState("Invalid Avocet build metadata");
     Properties m{
         {"avocet.family", "inverted"},
+        {"avocet.file", encrypted ? "encrypted.v1" : "plain.v1"},
         {"avocet.version", "1"},
         {"avocet.key", KeyName<Key>()},
         {"avocet.rows", std::to_string(info.row_count)},
-        {"avocet.validity", validity_ ? "true" : "false"},
+        {"avocet.validity", built_.validity_ ? "true" : "false"},
         {"avocet.envelope_version", std::to_string(info.envelope_version)},
         {"avocet.directory_bytes", std::to_string(stats.directory_bytes)},
         {"avocet.dictionary", info.dictionary_format.id},
@@ -457,22 +457,27 @@ InvertedIndexBuildResult<Key>::Metadata() const {
 }
 
 template <ScalarKey Key>
-auto
-InvertedIndexBuildResult<Key>::BeginWrite(milvus::OpContext* context) const {
-    CheckUsable();
+inverted::detail::BuildSerializer<Key>::BuildSerializer(
+    const InvertedIndexBuildResult<Key>& built, milvus::OpContext* context)
+    : built_(built), context_(context) {
+    built_.CheckUsable();
     CheckCancelled(context);
-    if (writing_.test_and_set())
+    if (built_.writing_.test_and_set())
         InvalidState("Avocet serialization is already in progress");
-    return folly::makeGuard([this] { writing_.clear(); });
+}
+
+template <ScalarKey Key>
+inverted::detail::BuildSerializer<Key>::~BuildSerializer() {
+    built_.writing_.clear();
 }
 
 template <ScalarKey Key>
 void
-InvertedIndexBuildResult<Key>::WriteAll(const FileWriter& writer,
-                                        milvus::OpContext* context) const {
-    if (validity_)
-        validity_->Write(writer, context);
-    WritePayload(writer, context);
+inverted::detail::BuildSerializer<Key>::Write(
+    const ComponentWriter& writer) const {
+    if (built_.validity_)
+        built_.validity_->Write(writer, context_);
+    built_.WritePayload(writer, context_);
 }
 
 template <ScalarKey Key>
@@ -481,51 +486,17 @@ InvertedIndexBuildResult<Key>::WriteTo(milvus::OutputStream& output,
                                        milvus::OpContext* context,
                                        const FileKey* key) const noexcept {
     try {
-        auto guard = BeginWrite(context);
+        inverted::detail::BuildSerializer<Key> serializer(*this, context);
         const auto bytes = inverted::detail::WriteFile(
-            output, context, key, [&](const FileWriter& writer) {
-                WriteAll(writer, context);
+            output, context, key, [&](const ComponentWriter& writer) {
+                serializer.Write(writer);
             });
         // Numeric encoders only know their final sizes after serialization.
-        auto metadata = Metadata();
-        metadata["avocet.file"] = key ? "encrypted.v1" : "plain.v1";
+        auto metadata = serializer.Metadata(key != nullptr);
         return WrittenIndex{bytes, key != nullptr, std::move(metadata)};
     } catch (...) {
         return avocet::detail::CurrentFailure();
     }
-}
-
-namespace {
-template <ScalarKey Key>
-const InvertedIndexBuildResult<Key>&
-InvertedBuild(const BuildResult<Key>& built) {
-    auto* result = dynamic_cast<const InvertedIndexBuildResult<Key>*>(&built);
-    if (!result)
-        InvalidBackend("Avocet file adapter requires an inverted build");
-    return *result;
-}
-}  // namespace
-
-template <ScalarKey Key>
-Result<Properties>
-inverted::GetFileMetadata(const BuildResult<Key>& built) noexcept {
-    return avocet::detail::Capture(
-        [&] { return InvertedBuild(built).Metadata(); });
-}
-
-template <ScalarKey Key>
-Result<void>
-inverted::WriteFiles(const BuildResult<Key>& built,
-                     const FileWriter& writer,
-                     milvus::OpContext* context) noexcept {
-    return avocet::detail::Capture([&] {
-        const auto& result = InvertedBuild(built);
-        auto guard = result.BeginWrite(context);
-        if (!writer)
-            throw milvus::SegcoreError(milvus::InvalidParameter,
-                                       "Avocet file writer is empty");
-        result.WriteAll(writer, context);
-    });
 }
 
 template <ScalarKey Key>
@@ -569,19 +540,18 @@ InvertedIndex<Key>::EstimateResources(const Properties& metadata,
         CheckFormats(*backend, stats.info);
         auto usage = backend->EstimateResources(stats, config);
         CheckUsage(usage);
-        if (auto file = metadata.find("avocet.file"); file != metadata.end()) {
-            const auto extra = inverted::detail::FileOverhead(file->second);
-            if (usage.resident.memory_bytes >
-                INT64_MAX - usage.private_overhead.memory_bytes -
-                    usage.shared_overhead.memory_bytes -
-                    extra.resident.memory_bytes -
-                    extra.private_overhead.memory_bytes)
-                throw milvus::SegcoreError(milvus::InsufficientResource,
-                                           "Avocet file estimate overflows");
-            usage.resident.memory_bytes += extra.resident.memory_bytes;
-            usage.private_overhead.memory_bytes +=
-                extra.private_overhead.memory_bytes;
-        }
+        const auto extra =
+            inverted::detail::FileOverhead(Required(metadata, "avocet.file"));
+        if (usage.resident.memory_bytes >
+            INT64_MAX - usage.private_overhead.memory_bytes -
+                usage.shared_overhead.memory_bytes -
+                extra.resident.memory_bytes -
+                extra.private_overhead.memory_bytes)
+            throw milvus::SegcoreError(milvus::InsufficientResource,
+                                       "Avocet file estimate overflows");
+        usage.resident.memory_bytes += extra.resident.memory_bytes;
+        usage.private_overhead.memory_bytes +=
+            extra.private_overhead.memory_bytes;
         if (*validity) {
             const auto bytes = sizeof(inverted::detail::RowValidity) +
                                inverted::detail::RowValidity::EncodedSize(
@@ -729,46 +699,15 @@ InvertedIndexBuilder<Key>::Finish(milvus::OpContext* context) && noexcept {
     });
 }
 
-namespace {
-Components
-ResolveFiles(const FileReader& read, milvus::OpContext* context) {
-    if (!read)
-        throw milvus::SegcoreError(milvus::InvalidParameter,
-                                   "Avocet file reader is empty");
-    auto lookup = [&](ComponentKind kind) {
-        CheckCancelled(context);
-        return read(kComponentNames[static_cast<size_t>(kind)]);
-    };
-    auto require = [&](ComponentKind kind) {
-        auto file = lookup(kind);
-        if (!file)
-            throw milvus::SegcoreError(
-                milvus::DataFormatBroken,
-                "Missing required Avocet file: " +
-                    std::string(kComponentNames[static_cast<size_t>(kind)]));
-        return std::move(*file);
-    };
-    return {require(ComponentKind::IndexDirectory),
-            require(ComponentKind::Dictionary),
-            require(ComponentKind::Postings),
-            lookup(ComponentKind::Positions),
-            lookup(ComponentKind::Validity)};
-}
-
-template <ScalarKey Key, class Input>
+template <ScalarKey Key>
 Result<std::shared_ptr<InvertedIndex<Key>>>
-OpenImpl(Input&& input,
-         const LoadConfig& config,
-         milvus::OpContext* context) noexcept {
+InvertedIndex<Key>::Open(Source input,
+                         const LoadConfig& config,
+                         milvus::OpContext* context) noexcept {
     return avocet::detail::Capture([&] {
         CheckCancelled(context);
         auto backend = Registry<Key>().Find(SelectedBackend(config.options));
-        auto source = [&] {
-            if constexpr (std::same_as<Input, IndexFile>)
-                return inverted::detail::ReadFile(std::move(input), context);
-            else
-                return ResolveFiles(input, context);
-        }();
+        auto source = inverted::detail::ReadFile(std::move(input), context);
         const auto info = inverted::detail::ReadInfo(source, context);
         CheckFormats(*backend, info);
 
@@ -779,21 +718,19 @@ OpenImpl(Input&& input,
     });
 }
 
-template <ScalarKey Key, class Input>
+template <ScalarKey Key>
 folly::coro::Task<Result<std::shared_ptr<InvertedIndex<Key>>>>
-OpenAsyncImpl(Input input, LoadConfig config, milvus::OpContext* context) {
+InvertedIndex<Key>::OpenAsync(Source input,
+                              LoadConfig config,
+                              milvus::OpContext* context) {
     try {
         const auto token = co_await folly::coro::co_current_cancellation_token;
         if (token.isCancellationRequested())
             avocet::detail::ThrowCancelled();
         CheckCancelled(context);
         auto backend = Registry<Key>().Find(SelectedBackend(config.options));
-        Components source;
-        if constexpr (std::same_as<Input, IndexFile>)
-            source = co_await inverted::detail::ReadFileAsync(std::move(input),
-                                                              context);
-        else
-            source = ResolveFiles(input, context);
+        auto source =
+            co_await inverted::detail::ReadFileAsync(std::move(input), context);
         const auto info =
             co_await inverted::detail::ReadInfoAsync(source, context);
         CheckFormats(*backend, info);
@@ -806,40 +743,6 @@ OpenAsyncImpl(Input input, LoadConfig config, milvus::OpContext* context) {
     } catch (...) {
         co_return avocet::detail::CurrentFailure();
     }
-}
-
-}  // namespace
-
-template <ScalarKey Key>
-Result<std::shared_ptr<InvertedIndex<Key>>>
-InvertedIndex<Key>::Open(Source source,
-                         const LoadConfig& config,
-                         milvus::OpContext* context) noexcept {
-    return OpenImpl<Key>(std::move(source), config, context);
-}
-
-template <ScalarKey Key>
-folly::coro::Task<Result<std::shared_ptr<InvertedIndex<Key>>>>
-InvertedIndex<Key>::OpenAsync(Source source,
-                              LoadConfig config,
-                              milvus::OpContext* context) {
-    return OpenAsyncImpl<Key>(std::move(source), std::move(config), context);
-}
-
-template <ScalarKey Key>
-Result<std::shared_ptr<InvertedIndex<Key>>>
-inverted::OpenFiles(const FileReader& read,
-                    const LoadConfig& config,
-                    milvus::OpContext* context) noexcept {
-    return OpenImpl<Key>(read, config, context);
-}
-
-template <ScalarKey Key>
-folly::coro::Task<Result<std::shared_ptr<InvertedIndex<Key>>>>
-inverted::OpenFilesAsync(FileReader read,
-                         LoadConfig config,
-                         milvus::OpContext* context) {
-    return OpenAsyncImpl<Key>(std::move(read), std::move(config), context);
 }
 
 namespace inverted {
@@ -855,26 +758,16 @@ RegisterInvertedBackend(
 
 }  // namespace inverted
 
-#define AVOCET_INSTANTIATE_INDEX(Key)                                          \
-    template class InvertedIndex<Key>;                                         \
-    template class InvertedIndexBuilder<Key>;                                  \
-    template class inverted::InvertedBackend<Key>;                             \
-    template class InvertedIndexBuildResult<Key>;                              \
-    static_assert(IndexContract<InvertedIndex<Key>, Key> &&                    \
-                  LoadableIndex<InvertedIndex<Key>>);                          \
-    template Result<Properties> inverted::GetFileMetadata<Key>(                \
-        const BuildResult<Key>&) noexcept;                                     \
-    template Result<void> inverted::WriteFiles<Key>(                           \
-        const BuildResult<Key>&,                                               \
-        const FileWriter&,                                                     \
-        milvus::OpContext*) noexcept;                                          \
-    template Result<std::shared_ptr<InvertedIndex<Key>>>                       \
-    inverted::OpenFiles<Key>(                                                  \
-        const FileReader&, const LoadConfig&, milvus::OpContext*) noexcept;    \
-    template folly::coro::Task<Result<std::shared_ptr<InvertedIndex<Key>>>>    \
-    inverted::OpenFilesAsync<Key>(FileReader, LoadConfig, milvus::OpContext*); \
-    template Result<void> inverted::RegisterInvertedBackend<Key>(              \
-        std::string,                                                           \
+#define AVOCET_INSTANTIATE_INDEX(Key)                             \
+    template class InvertedIndex<Key>;                            \
+    template class InvertedIndexBuilder<Key>;                     \
+    template class inverted::InvertedBackend<Key>;                \
+    template class InvertedIndexBuildResult<Key>;                 \
+    static_assert(IndexContract<InvertedIndex<Key>, Key> &&       \
+                  LoadableIndex<InvertedIndex<Key>>);             \
+    template class inverted::detail::BuildSerializer<Key>;        \
+    template Result<void> inverted::RegisterInvertedBackend<Key>( \
+        std::string,                                              \
         std::shared_ptr<const inverted::InvertedBackend<Key>>) noexcept
 
 AVOCET_INSTANTIATE_INDEX(bool);

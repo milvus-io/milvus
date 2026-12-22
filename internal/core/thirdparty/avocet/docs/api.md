@@ -1,7 +1,7 @@
 # Avocet C++ API reference
 
 Declarations are in `avocet` unless qualified. Each type links to its
-public header. For complete programs and adapters, see the
+public header. For usage and integration guidance, see the
 [integer example](example.md) and [Milvus integration](milvus.md).
 
 | Interface | Types and functions |
@@ -12,11 +12,10 @@ public header. For complete programs and adapters, see the
 | [Index access](#index-access) | [Index](#index), [ValidityView](#validityview), [Searcher](#searcher), [Query](#query), [BitmapCollector](#bitmapcollector), [CountCollector](#countcollector) |
 | [Inverted index](#inverted-index) | [InvertedIndexBuilder](#invertedindexbuilder), [InvertedIndex](#invertedindex), [InvertedSearcher](#invertedsearcher), [GetIndexFamily](#getindexfamily), [EstimateResources](#estimateresources), [Open](#open) |
 | [Storage interfaces](#storage-interfaces) | [WriteTo](#writeto), [WrittenIndex](#writtenindex), [FileKey](#filekey), [IndexFile](#indexfile) |
-| [Multi-file adapters](#multi-file-adapters) | [WriteFiles](#writefiles), [GetFileMetadata](#getfilemetadata), [FileRange](#filerange), [OpenFiles](#openfiles) |
 
 **Availability.** This framework revision has a test backend only.
 [WriteTo](#writeto) and [Open](#open) return `NotImplemented` at the file
-codec. [OpenFiles](#openfiles) stops at the directory decoder.
+codec.
 [IntoIndex](#intoindex) uses a completed build directly.
 
 ## Which headers do I need?
@@ -34,11 +33,11 @@ smaller part of the API or request an additional operation.
 | Supply build, load or search options | [`avocet/config.h`](../include/avocet/config.h) |
 | Supply a file, byte range or key | [`avocet/index_file.h`](../include/avocet/index_file.h) |
 | Check a result or status | [`avocet/result.h`](../include/avocet/result.h) |
+| [Register a backend](../../../../../docs/design-docs/design_docs/20261106-scalar-index-library.md#inverted-backend-extensions) | [`avocet/inverted/backend.h`](../include/avocet/inverted/backend.h) |
 
-[Multi-file adapters](#multi-file-adapters) link `avocet::extensions` and include
-[`avocet/inverted/multi_file.h`](../extensions/include/avocet/inverted/multi_file.h).
-[Backend authors](../../../../../docs/design-docs/design_docs/20261106-scalar-index-library.md#inverted-backend-extensions)
-link `avocet::extensions` for the registry and component implementations.
+Backend implementations link `avocet::avocet`. The encoder calls the backend
+to emit typed components into one file. The decoder returns a bounded
+[`FileRange`](../include/avocet/inverted/component.h) for each component.
 
 ## Common types
 
@@ -239,7 +238,7 @@ Check `IsUsable()` on the object that received the call. For example,
 | --- | --- | --- |
 | `AddRows` | Correct and retry this batch. | Replay all batches on a new builder. |
 | `Finish` | Supply missing rows or a live context and retry. | Rebuild from the original rows. |
-| `WriteTo`, [WriteFiles](#writefiles) | Discard partial output and retry with new streams. | A write never consumes a usable result. |
+| `WriteTo` | Discard partial output and retry with a fresh stream. | A write never consumes a usable result. |
 | `IntoIndex` | Retry with a live context. | Rebuild or open a previously saved copy. |
 
 `std::move(*builder)` and `std::move(*result)` select the consuming overload
@@ -455,11 +454,12 @@ EstimateResources(const Properties& metadata,
 ```
 
 Estimates a load from [WrittenIndex::metadata](#writtenindex) without
-opening a stream, resolving a key or reserving resources. A multi-file
-adapter passes the result of [GetFileMetadata](#getfilemetadata).
-Use the same artifact and configuration for [Open](#open) or
-[OpenFiles](#openfiles). The estimate includes stored validity. Opening
-still checks the stored data.
+opening a stream, resolving a key or reserving resources. Use the same
+artifact and configuration for [Open](#open) or `OpenAsync`. The estimate
+includes stored validity and file-format overhead. The required
+`avocet.file` property identifies the format (`plain.v1` or `encrypted.v1`)
+so the estimate includes any decryption buffers. Opening still checks
+the stored data.
 
 `LoadingResourceUsage` aliases `milvus::cachinglayer::LoadingResourceUsage`.
 Each field reports `memory_bytes` and `file_bytes`.
@@ -574,98 +574,3 @@ earlier reads. Discard the failed operation's output.
 Only set the bounds when the file occupies part of a larger object. The
 stream and any backing buffers must remain readable and unchanged while
 the index, its searchers or pending reads can still access them.
-
-## Multi-file adapters
-
-Link `avocet::extensions` and include
-[`avocet/inverted/multi_file.h`](../extensions/include/avocet/inverted/multi_file.h).
-The declarations below belong to `avocet::inverted`. The
-[adapter](example.md#one-file-per-component) maps logical names to files.
-Avocet decides which files to request and validates their layout.
-Use [WriteTo](#writeto) and [Open](#open) for a single file.
-
-### WriteFiles
-
-```cpp
-using FileProducer = std::function<void(milvus::OutputStream&)>;
-using FileWriter = std::function<void(std::string_view name, const FileProducer&)>;
-
-template <ScalarKey Key>
-[[nodiscard]] Result<void>
-WriteFiles(const BuildResult<Key>& built,
-           const FileWriter& write,
-           milvus::OpContext* context) noexcept;
-```
-
-For each logical name, open an unpublished stream, invoke the producer
-synchronously exactly once and close the stream. Neither the name nor
-the producer may escape the callback. Record the length and CRC-32C of
-each plaintext range. Throw on write or close failure. The adapter
-controls file locations and any encryption outside Avocet.
-
-An empty writer returns `InvalidParameter`. A build from a different family
-returns `Unsupported`. The build remains usable after a write. Discard
-partial output on failure and retry with fresh streams. Serialize one
-attempt at a time, before [IntoIndex](#intoindex).
-
-### GetFileMetadata
-
-```cpp
-template <ScalarKey Key>
-[[nodiscard]] Result<Properties>
-GetFileMetadata(const BuildResult<Key>& built) noexcept;
-```
-
-Call after [WriteFiles](#writefiles), when the final sizes are known.
-Publish the properties and file references together. Pass the saved
-properties to [EstimateResources](#estimateresources) before opening.
-A backend without metadata support or a different index family returns
-`Unsupported`. For a single file use [WrittenIndex::metadata](#writtenindex).
-
-### FileRange
-
-| Field | Contract |
-| --- | --- |
-| `input` | Shared `milvus::InputStream` supporting concurrent reads. Implement `ReadAtAsync` for asynchronous reads. |
-| `offset` | Plaintext byte offset relative to the stream. |
-| `length` | Plaintext size in bytes. |
-| `crc32c` | CRC-32C of the plaintext range. |
-
-Several ranges may share a stream. Keep any borrowed buffers alive and
-immutable while the index, its searchers or outstanding reads can use them.
-
-### OpenFiles
-
-```cpp
-using FileReader = std::function<std::optional<FileRange>(std::string_view name)>;
-
-template <ScalarKey Key>
-[[nodiscard]] Result<std::shared_ptr<InvertedIndex<Key>>>
-OpenFiles(const FileReader& read,
-          const LoadConfig& config,
-          milvus::OpContext* context) noexcept;
-
-template <ScalarKey Key>
-[[nodiscard]] folly::coro::Task<Result<std::shared_ptr<InvertedIndex<Key>>>>
-OpenFilesAsync(FileReader read, LoadConfig config, milvus::OpContext* context);
-```
-
-Return the recorded [range](#filerange) for each requested name in one
-immutable build. Return `std::nullopt` for a name absent from the catalog.
-Throw on lookup failures. Use `milvus::SegcoreError` to preserve the native
-error code. The asynchronous task owns the callback and configuration.
-Name lookup runs synchronously when the task starts. Keep `context` and
-borrowed callback state alive until completion.
-
-| Logical name | Required when |
-| --- | --- |
-| `index_directory`, `dictionary`, `postings` | Always. |
-| `positions` | Exactly when the directory declares positions, even for an empty index. |
-| `validity` | To restore saved row validity. Omitting it leaves `Validity()` empty. |
-
-An empty reader returns `InvalidParameter`. An absent required range
-returns `CorruptData`. Both entry points share the directory and backend
-compatibility checks of [Open](#open).
-
-**Availability.** This revision stops at the directory decoder and returns
-`NotImplemented` for a complete set of files.

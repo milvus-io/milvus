@@ -4,33 +4,19 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
-#include <string_view>
 #include <exception>
 #include <span>
 
-#include "avocet/inverted/multi_file.h"
+#include "avocet/inverted/component.h"
 #include "avocet/cancellation.h"
 #include "filemanager/OutputStream.h"
 
 namespace avocet::inverted {
 
-enum class ComponentKind {
-    IndexDirectory,
-    Dictionary,
-    Postings,
-    Positions,
-    Validity
-};
-
-// Only the inverted family interprets component names.
-inline constexpr std::array<std::string_view, 5> kComponentNames{
-    "index_directory", "dictionary", "postings", "positions", "validity"};
-
 inline void
-WriteComponent(const FileWriter& writer,
+WriteComponent(const ComponentWriter& writer,
                ComponentKind kind,
-               const FileProducer& produce,
+               const ComponentProducer& produce,
                milvus::OpContext* context) {
     CheckCancelled(context);
     if (!writer)
@@ -39,7 +25,7 @@ WriteComponent(const FileWriter& writer,
 
     size_t calls = 0;
     std::exception_ptr failure;
-    writer(kComponentNames.at(static_cast<size_t>(kind)),
+    writer(kind,
            [&](milvus::OutputStream& output) {
                if (++calls != 1)
                    throw milvus::SegcoreError(
@@ -54,7 +40,7 @@ WriteComponent(const FileWriter& writer,
                }
            });
 
-    // A host callback must not turn failed serialization into a completed component.
+    // A writer must not turn failed serialization into a completed component.
     if (failure)
         std::rethrow_exception(failure);
     if (calls != 1)

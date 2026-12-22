@@ -9,9 +9,14 @@
 #include <optional>
 #include <string>
 
-#include "avocet/inverted/multi_file.h"
+#include "avocet/inverted/component.h"
+#include "avocet/inverted_index.h"
 
 namespace avocet::inverted {
+namespace detail {
+template <ScalarKey Key>
+class BuildSerializer;
+}  // namespace detail
 
 /** @brief The ranges available to an inverted backend. */
 struct Components {
@@ -129,33 +134,22 @@ class InvertedIndexBuildResult : public BuildResult<Key> {
     // Payload hooks exclude the row bitmap, which the family handles.
     virtual size_t
     PayloadBytes() const noexcept = 0;
-    // Override to support metadata-based admission.
+    // Override to supply the metadata returned by WriteTo.
     virtual inverted::ComponentStats
     Describe() const;
     virtual void
-    WritePayload(const inverted::FileWriter&, milvus::OpContext*) const = 0;
+    WritePayload(const inverted::ComponentWriter&,
+                 milvus::OpContext*) const = 0;
     // Transfer ownership to a fresh index. Dispatch consumes the result.
     virtual std::shared_ptr<InvertedIndex<Key>>
     OpenBuilt(milvus::OpContext*) && = 0;
 
  private:
     friend class InvertedIndexBuilder<Key>;
-    friend Result<void>
-    inverted::WriteFiles<Key>(const BuildResult<Key>&,
-                              const inverted::FileWriter&,
-                              milvus::OpContext*) noexcept;
-    friend Result<Properties>
-    inverted::GetFileMetadata<Key>(const BuildResult<Key>&) noexcept;
+    friend class inverted::detail::BuildSerializer<Key>;
 
-    Properties
-    Metadata() const;
     void
     CheckUsable() const;
-    auto
-    BeginWrite(milvus::OpContext* context) const;
-    void
-    WriteAll(const inverted::FileWriter& writer,
-             milvus::OpContext* context) const;
 
     std::unique_ptr<inverted::detail::RowValidity> validity_;
     bool usable_ = true;

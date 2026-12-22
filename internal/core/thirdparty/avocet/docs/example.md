@@ -11,8 +11,7 @@ hits or count ← Searcher ← Index ← Open ← admission
 ```
 
 The file in this example lives in a byte buffer. The same calls work with
-a file stream. To give each part its own filename, see the optional
-[.dict and .pst example](#one-file-per-component).
+a file stream.
 
 **Availability.** Running this example requires the integer backend and
 file reader. This revision provides contracts and test fixtures.
@@ -138,42 +137,3 @@ For immediate queries, call `std::move(*built).IntoIndex(nullptr).value()`
 after `Build`. This consumes the result and skips serialization. In both
 paths, `CreateSearcher` returns a pointer to the common search interface.
 The inverted searcher keeps the index alive for the request.
-
-## One file per component
-
-This optional adapter links `avocet::extensions` and includes
-[`avocet/inverted/multi_file.h`](../extensions/include/avocet/inverted/multi_file.h).
-The single-file example above needs only `avocet::avocet`.
-
-For example, an adapter can save the same index in a directory and
-publish a catalog so another process can reopen it. The adapter chooses
-the filenames for each logical component.
-
-```text
-demo/
-├── index.dir     index_directory
-├── index.dict    dictionary
-├── index.pst     postings
-└── index.json    file lengths, CRC-32C checksums and Avocet properties
-```
-
-The adapter publishes only a complete set of files. It receives plaintext
-and owns checksums and any encryption of the separate files. For Avocet
-file encryption use the single-file path above.
-
-1. **Write.** `inverted::WriteFiles(*built, write, ctx)` invokes `write`
-   with a logical name and a producer. Open the corresponding output stream,
-   call `produce(output)` once, close it and record its size and checksum.
-2. **Publish.** After `inverted::GetFileMetadata(*built)` succeeds, save
-   the properties alongside those records. Rename the temporary catalog to
-   `index.json`. On failure retry with a fresh directory.
-3. **Reopen.** Pass the saved properties to `Index::EstimateResources`.
-   Call `inverted::OpenFiles<Key>(read, config, ctx)`. For each requested name,
-   `read` looks up the catalog record and returns a stream, offset, length
-   and checksum in a `FileRange`. Return `std::nullopt` for absent names.
-   Avocet checks which files are required.
-4. **Query.** Create a searcher and run `value IN (7, 9)`. The query process
-   needs only the published directory.
-
-For a positioned text index the same convention could use `index.pos`
-for `positions` and `index.validity` for saved row validity.
