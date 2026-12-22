@@ -112,8 +112,11 @@ class SkipProbeSnapshot final : public SegmentReadSnapshot {
     }
 
     segcore::FieldIndexCapability
-    ResolveIndexCapability(OpContext* op_ctx, FieldId field_id) const override {
-        return segment_.ResolveIndexCapability(op_ctx, field_id);
+    ResolveIndexCapability(
+        OpContext* op_ctx,
+        FieldId field_id,
+        segcore::CapabilityResolveOption option = {}) const override {
+        return segment_.ResolveIndexCapability(op_ctx, field_id, option);
     }
 
     index::IIndexReaderBasePtr

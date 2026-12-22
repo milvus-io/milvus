@@ -23,12 +23,15 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/cmd/components"
 	"github.com/milvus-io/milvus/internal/storagev2"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
+	"github.com/milvus-io/milvus/internal/util/pathutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
@@ -324,4 +327,101 @@ func TestShouldInitCipherAtStartup(t *testing.T) {
 			assert.Equal(t, tc.want, tc.roles.shouldInitCipherAtStartup())
 		})
 	}
+}
+
+func TestStreamingNodeRootCacheCleanup(t *testing.T) {
+	paramtable.Init()
+	cfg := paramtable.Get()
+	old := cfg.LocalStorageCfg.Path.SwapTempValue(t.TempDir())
+	defer cfg.LocalStorageCfg.Path.SwapTempValue(old)
+	defer mockey.Mock(components.NewStreamingNode).Return(nil, context.Canceled).Build().UnPatch()
+	for _, tc := range []struct {
+		posix       string
+		query, keep bool
+	}{
+		{"false", false, false}, {"true", false, true}, {"false", true, true},
+	} {
+		oldMode := cfg.CommonCfg.EnablePosixMode.SwapTempValue(tc.posix)
+		dir := pathutil.GetPath(pathutil.WALReadAheadPath, 10)
+		other := pathutil.GetPath(pathutil.LocalChunkPath, 10)
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+		require.NoError(t, os.MkdirAll(other, 0o700))
+		roles := &MilvusRoles{EnableQueryNode: tc.query}
+		_, err := roles.runStreamingNode(t.Context(), true).Await()
+		cfg.CommonCfg.EnablePosixMode.SwapTempValue(oldMode)
+		require.ErrorIs(t, err, context.Canceled)
+		require.DirExists(t, other)
+		if tc.keep {
+			require.DirExists(t, dir)
+		} else {
+			require.NoDirExists(t, dir)
+		}
+	}
+}
+
+func TestStreamingNodeRootCacheCleanupBestEffort(t *testing.T) {
+	paramtable.Init()
+	cfg := paramtable.Get()
+	oldPath := cfg.LocalStorageCfg.Path.SwapTempValue(t.TempDir())
+	defer cfg.LocalStorageCfg.Path.SwapTempValue(oldPath)
+	oldMode := cfg.CommonCfg.EnablePosixMode.SwapTempValue("false")
+	defer cfg.CommonCfg.EnablePosixMode.SwapTempValue(oldMode)
+	oldCap := cfg.StreamingCfg.WALReplicaReadAheadBufferDiskCapacity.SwapTempValue("0")
+	defer cfg.StreamingCfg.WALReplicaReadAheadBufferDiskCapacity.SwapTempValue(oldCap)
+	defer mockey.Mock(components.NewStreamingNode).Return(nil, context.Canceled).Build().UnPatch()
+
+	// 1. ReadDir permission error must not panic startup (even when disk capacity is 0).
+	mockey.PatchConvey("ReadDir failure logs and continues startup", t, func() {
+		mockey.Mock(os.ReadDir).Return(nil, os.ErrPermission).Build()
+		roles := &MilvusRoles{EnableQueryNode: false}
+		_, err := roles.runStreamingNode(t.Context(), true).Await()
+		require.ErrorIs(t, err, context.Canceled)
+	})
+
+	// 2. Stat / RemoveAll failure on one node dir must not panic and still cleans sibling dirs.
+	root := pathutil.GetPath(pathutil.RootCachePath, 0)
+	require.NoError(t, os.MkdirAll(root, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "marker.txt"), []byte("ok"), 0o600))
+
+	dir10 := pathutil.GetPath(pathutil.WALReadAheadPath, 10)
+	dir20 := pathutil.GetPath(pathutil.WALReadAheadPath, 20)
+	require.NoError(t, os.MkdirAll(dir10, 0o700))
+	require.NoError(t, os.MkdirAll(dir20, 0o700))
+
+	mockey.PatchConvey("Stat failure on one dir continues cleaning sibling", t, func() {
+		origStat := os.Stat
+		var statMock *mockey.Mocker
+		statMock = mockey.Mock(os.Stat).To(func(name string) (os.FileInfo, error) {
+			if name == dir10 {
+				return nil, os.ErrPermission
+			}
+			statMock.UnPatch()
+			defer statMock.Patch()
+			return origStat(name)
+		}).Build()
+		roles := &MilvusRoles{EnableQueryNode: false}
+		_, err := roles.runStreamingNode(t.Context(), true).Await()
+		require.ErrorIs(t, err, context.Canceled)
+		require.DirExists(t, dir10)
+		require.NoDirExists(t, dir20)
+	})
+
+	require.NoError(t, os.MkdirAll(dir20, 0o700))
+	mockey.PatchConvey("RemoveAll failure on one dir continues cleaning sibling", t, func() {
+		origRemoveAll := os.RemoveAll
+		var removeMock *mockey.Mocker
+		removeMock = mockey.Mock(os.RemoveAll).To(func(path string) error {
+			if path == dir10 {
+				return os.ErrPermission
+			}
+			removeMock.UnPatch()
+			defer removeMock.Patch()
+			return origRemoveAll(path)
+		}).Build()
+		roles := &MilvusRoles{EnableQueryNode: false}
+		_, err := roles.runStreamingNode(t.Context(), true).Await()
+		require.ErrorIs(t, err, context.Canceled)
+		require.DirExists(t, dir10)
+		require.NoDirExists(t, dir20)
+	})
 }

@@ -3131,8 +3131,15 @@ class SegmentExpr : public Expr {
 
     bool
     SelectAndCreateIndexReader(const ExprIndexRequirement& req) {
+        const segcore::CapabilityResolveOption resolve_option{
+            .json_path = req.is_json_field
+                             ? std::optional<std::string_view>(req.json_path)
+                             : std::nullopt,
+        };
         auto capabilities = segment_->ResolveIndexCapability(
-            path_resolution_ctx_ ? path_resolution_ctx_ : op_ctx_, field_id_);
+            path_resolution_ctx_ ? path_resolution_ctx_ : op_ctx_,
+            field_id_,
+            resolve_option);
         auto decision = exec::DetermineExecPath(req, capabilities);
         exec_path_ = decision.path;
         if (!decision.key.has_value()) {
@@ -3156,6 +3163,20 @@ class SegmentExpr : public Expr {
             AssertInfo(segcore::SameCaps(entry->caps, selected_reader_->Caps()),
                        "growing index metadata does not match reader caps");
         } else {
+            // Static capability metadata can defer lazy slot resolution until
+            // CreateIndexReader. When running under a speculative prefetch
+            // context, resolve the chosen entry with path_resolution_ctx_ first
+            // so lazy initialization honors prefetch cancellation and
+            // speculative isolation, then bind the long-lived reader to
+            // op_ctx_ for demand and retries.
+            if (path_resolution_ctx_ && path_resolution_ctx_->speculative) {
+                if (!segment_->CreateIndexReader(path_resolution_ctx_,
+                                                 *decision.key)) {
+                    ClearSelectedIndex();
+                    exec_path_ = ExprExecPath::RawData;
+                    return false;
+                }
+            }
             // The reader outlives path selection. Bind the request for demand
             // (including retries), and lend it a context only for Prefetch.
             selected_index_reader_ =

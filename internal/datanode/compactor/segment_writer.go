@@ -155,6 +155,24 @@ func (w *MultiSegmentWriter) SetSegmentMaxRows(maxRows int64) {
 	w.segmentMaxRows = max(maxRows, 0)
 }
 
+// bloomFilterRows is the row count the primary key bloom filter of a new
+// output segment is sized for. maxRows is the row count of the whole plan; a
+// writer that cuts on rows puts at most segmentMaxRows rows into one segment,
+// so sizing every output for the whole plan would multiply the bloom filter
+// bytes by the number of outputs. Only when the preallocated segment IDs run
+// out does the last segment grow past segmentMaxRows; its filter then has a
+// higher false positive rate, which costs lookups but not correctness.
+//
+// The count is used only when the writer options carry no primary key stats
+// config, that is with dataNode.compaction.enableDeferredBloomFilter off. With
+// it on, the filter is sized from the rows written to the segment.
+func (w *MultiSegmentWriter) bloomFilterRows() int64 {
+	if w.segmentMaxRows > 0 && w.segmentMaxRows < w.maxRows {
+		return w.segmentMaxRows
+	}
+	return w.maxRows
+}
+
 func finalizeCompactionWriter(
 	ctx context.Context,
 	writer *storage.BinlogValueWriter,
@@ -272,7 +290,7 @@ func (w *MultiSegmentWriter) openWriter(segmentID typeutil.UniqueID) error {
 		storage.WithVersion(w.storageVersion),
 	)
 	rw, err := storage.NewBinlogRecordWriter(w.ctx, w.collectionID, w.partitionID, segmentID,
-		w.schema, w.allocator.logIDAlloc, w.binLogMaxSize, w.maxRows, options...,
+		w.schema, w.allocator.logIDAlloc, w.binLogMaxSize, w.bloomFilterRows(), options...,
 	)
 	if err != nil {
 		return err
