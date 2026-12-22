@@ -10,6 +10,7 @@
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
 #include <folly/futures/Future.h>
+#include <folly/coro/Baton.h>
 #include <folly/coro/BlockingWait.h>
 #include <folly/coro/WithCancellation.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
@@ -2326,13 +2327,15 @@ TEST_F(IndexEntryEncryptedV3Test, PositionedConsumerReleasesBeforeFutureGet) {
         ASSERT_EQ(budget.CapacityBytes(), 1);
         auto task = std::async(std::launch::async, [&] {
             const auto caller = std::this_thread::get_id();
-            reader->ReadEntryStreamAt(
-                "data", [&](size_t offset, const uint8_t* bytes, size_t len) {
+            folly::coro::blockingWait(reader->ReadEntryStreamAtAsync(
+                "data",
+                [&](size_t offset, const uint8_t* bytes, size_t len)
+                    -> folly::coro::Task<void> {
                     if (std::this_thread::get_id() == caller)
                         caller_wrote = true;
-                    writer.WriteAt(offset, bytes, len);
+                    co_await writer.WriteAtAsync(offset, bytes, len);
                     ++writes;
-                });
+                }));
         });
         const auto status = task.wait_for(std::chrono::seconds(10));
         // Release a stuck submitter before reporting the regression.
@@ -2485,14 +2488,14 @@ TEST_F(IndexEntryWriterV3Test,
                       first.size() + second.size(),
                       io::Priority::LOW,
                       FileWriter::WriteMode::BUFFERED);
-    reader->ReadEntryStreamAt(
+    folly::coro::blockingWait(reader->ReadEntryStreamAtAsync(
         "first", [&](size_t offset, const uint8_t* data, size_t len) {
-            writer.WriteAt(offset, data, len);
-        });
-    reader->ReadEntryStreamAt(
+            return writer.WriteAtAsync(offset, data, len);
+        }));
+    folly::coro::blockingWait(reader->ReadEntryStreamAtAsync(
         "second", [&](size_t offset, const uint8_t* data, size_t len) {
-            writer.WriteAt(first.size() + offset, data, len);
-        });
+            return writer.WriteAtAsync(first.size() + offset, data, len);
+        }));
     EXPECT_EQ(writer.Finish(), first.size() + second.size());
     std::vector<uint8_t> expected(first);
     expected.insert(expected.end(), second.begin(), second.end());
@@ -2603,6 +2606,68 @@ TEST_F(IndexEntryEncryptedV3Test, PositionedFailureStopsFurtherReads) {
     }
 }
 
+TEST_F(IndexEntryWriterV3Test, StreamKeepsSliceAndLeaseUntilWriteDrains) {
+    IndexEntryStreamConfigGuard restore;
+    const auto data = GeneratePattern(kMinStreamSliceSize);
+    const auto path = kV3FilePath + "_suspended_write";
+    {
+        IndexEntryDirectStreamWriter writer(CreateOutputStream(path));
+        writer.WriteEntry("data", data.data(), data.size());
+        writer.Finish();
+    }
+    auto reader =
+        IndexEntryReader::Open(CreateInputStream(path), GetFileSize(path));
+    auto& budget = LoadAdmissionController::GetInstance();
+    budget.SetCapacitySlots(1);
+    const std::string name = "data";
+    for (bool positioned : {false, true}) {
+        SCOPED_TRACE(positioned);
+        folly::CancellationSource cancel;
+        folly::coro::Baton release;
+        std::promise<void> entered;
+        auto consume = [&](const uint8_t* bytes,
+                           size_t size) -> folly::coro::Task<void> {
+            entered.set_value();
+            co_await release;
+            EXPECT_EQ(size, data.size());
+            EXPECT_EQ(std::memcmp(bytes, data.data(), size), 0);
+            ThrowInfo(milvus::ErrorCode::FileWriteFailed, "late write error");
+        };
+        auto task =
+            positioned
+                ? reader->ReadEntryStreamAtAsync(
+                      name,
+                      [&](size_t offset, const uint8_t* bytes, size_t size) {
+                          EXPECT_EQ(offset, 0);
+                          return consume(bytes, size);
+                      })
+                : reader->ReadEntryStreamAsync(name, consume);
+        auto load = std::async(std::launch::async, [&] {
+            folly::coro::blockingWait(folly::coro::co_withCancellation(
+                cancel.getToken(), std::move(task)));
+        });
+        EXPECT_EQ(entered.get_future().wait_for(std::chrono::seconds(2)),
+                  std::future_status::ready);
+        cancel.requestCancellation();
+        EXPECT_EQ(load.wait_for(std::chrono::milliseconds(20)),
+                  std::future_status::timeout);
+        if (budget.TryAcquire({0, 1}, LoadSchedulingPriority::High)) {
+            budget.Release({0, 1});
+            ADD_FAILURE() << "released admission before write completed";
+        }
+        release.post();
+        try {
+            load.get();
+            FAIL() << "lost async write failure";
+        } catch (const milvus::SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(),
+                      milvus::ErrorCode::FileWriteFailed);
+        }
+        ASSERT_TRUE(budget.TryAcquire({0, 1}, LoadSchedulingPriority::High));
+        budget.Release({0, 1});
+    }
+}
+
 TEST_F(IndexEntryWriterV3Test, AsyncStreamAdmissionLeavesCallerResponsive) {
     IndexEntryStreamConfigGuard config;
     const auto data = GeneratePattern(kMinStreamSliceSize);
@@ -2629,9 +2694,18 @@ TEST_F(IndexEntryWriterV3Test, AsyncStreamAdmissionLeavesCallerResponsive) {
             positioned
                 ? reader->ReadEntryStreamAtAsync(
                       entry_name,
-                      [&](size_t, const uint8_t*, size_t) { ++callbacks; })
+                      [&](size_t,
+                          const uint8_t*,
+                          size_t) -> folly::coro::Task<void> {
+                          ++callbacks;
+                          co_return;
+                      })
                 : reader->ReadEntryStreamAsync(
-                      entry_name, [&](const uint8_t*, size_t) { ++callbacks; });
+                      entry_name,
+                      [&](const uint8_t*, size_t) -> folly::coro::Task<void> {
+                          ++callbacks;
+                          co_return;
+                      });
         auto load = std::async(std::launch::async, [&] {
             folly::coro::blockingWait(folly::coro::co_withCancellation(
                 cancel.getToken(),
@@ -2690,11 +2764,18 @@ TEST_F(IndexEntryWriterV3Test, AsyncStreamReadDrainsOnInheritedCancellation) {
                  }}});
         auto reader = IndexEntryReader::Open(input, GetFileSize(path));
         folly::CancellationSource cancel;
-        auto task = positioned
-                        ? reader->ReadEntryStreamAtAsync(
-                              entry_name, [](size_t, const uint8_t*, size_t) {})
-                        : reader->ReadEntryStreamAsync(
-                              entry_name, [](const uint8_t*, size_t) {});
+        auto task =
+            positioned
+                ? reader->ReadEntryStreamAtAsync(
+                      entry_name,
+                      [](size_t,
+                         const uint8_t*,
+                         size_t) -> folly::coro::Task<void> { co_return; })
+                : reader->ReadEntryStreamAsync(
+                      entry_name,
+                      [](const uint8_t*, size_t) -> folly::coro::Task<void> {
+                          co_return;
+                      });
         auto load = std::async(std::launch::async, [&] {
             folly::coro::blockingWait(folly::coro::co_withCancellation(
                 cancel.getToken(),

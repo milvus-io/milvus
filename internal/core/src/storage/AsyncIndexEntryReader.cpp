@@ -26,7 +26,6 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -196,37 +195,6 @@ namespace {
 struct RangeCrc {
     uint32_t crc{0};
     size_t length{0};
-};
-
-class FailureState {
- public:
-    void
-    RecordAndCancel(std::exception_ptr error) {
-        {
-            std::lock_guard lock(mutex_);
-            if (first_error_ != nullptr) {
-                return;
-            }
-            first_error_ = std::move(error);
-        }
-        cancellation_source_.requestCancellation();
-    }
-
-    std::exception_ptr
-    FirstError() const {
-        std::lock_guard lock(mutex_);
-        return first_error_;
-    }
-
-    folly::CancellationToken
-    Token() const {
-        return cancellation_source_.getToken();
-    }
-
- private:
-    mutable std::mutex mutex_;
-    std::exception_ptr first_error_;
-    folly::CancellationSource cancellation_source_;
 };
 
 struct Slice {
@@ -438,10 +406,9 @@ TryReadContiguous(
     InputStream& input,
     const IndexEntryDirectory& directory,
     const std::vector<EntryLoadPlan>& entries,
-    LoadSchedulingPriority admission_priority,
-    uint64_t sequence_id,
+    LoadOrder order,
     folly::CancellationToken token,
-    std::optional<proto::common::LoadPriority> async_priority = std::nullopt) {
+    bool async) {
     struct Piece {
         uint64_t offset;
         const EntryMeta* source;
@@ -487,9 +454,9 @@ TryReadContiguous(
     try {
         lease = co_await cachinglayer::LoadAdmissionController::GetInstance()
                     .AcquireAsync({bytes + largest_file, 1},
-                                  admission_priority,
+                                  order.priority,
                                   token,
-                                  sequence_id);
+                                  order.sequence);
     } catch (const folly::OperationCancelled&) {
         ThrowInfo(FollyCancel, "packed range admission cancelled");
     }
@@ -505,12 +472,12 @@ TryReadContiguous(
             continue;
         }
         auto* dest = buffer.data() + first.destination;
-        if (async_priority) {
+        if (async) {
             co_await ReadInputStreamExactlyAsync(
                 input, first.offset, dest, length, token);
         } else {
             auto& pool =
-                ThreadPools::GetExecutor(PriorityForLoad(admission_priority));
+                ThreadPools::GetExecutor(PriorityForLoad(order.priority));
             auto read =
                 folly::via(&pool, [&] {
                     ThrowIfCancelled(token, "read adjacent index entries");
@@ -542,22 +509,20 @@ TryReadContiguous(
         }
     }
     if (largest_file) {
-        auto write_files = [&] {
-            for (const auto& piece : pieces) {
-                if (const auto* file =
-                        std::get_if<FileEntryTarget>(&piece.plan->target)) {
-                    ThrowIfCancelled(token, "write adjacent index entries");
-                    file->staging->WriteAt(0,
-                                           buffer.data() + piece.destination,
-                                           piece.source->plaintext_size);
-                    file->staging->Finish();
-                }
+        const auto priority = order.priority == LoadSchedulingPriority::Low
+                                  ? proto::common::LoadPriority::LOW
+                                  : proto::common::LoadPriority::HIGH;
+        for (const auto& piece : pieces) {
+            if (const auto* file =
+                    std::get_if<FileEntryTarget>(&piece.plan->target)) {
+                ThrowIfCancelled(token, "write adjacent index entries");
+                co_await file->staging->WriteAtAsync(
+                    0,
+                    buffer.data() + piece.destination,
+                    piece.source->plaintext_size,
+                    token);
+                co_await file->staging->FinishAsync(priority, token);
             }
-        };
-        if (async_priority) {
-            co_await RunLocalFileIOAsync(write_files, *async_priority);
-        } else {
-            write_files();
         }
     }
     co_return true;
@@ -571,9 +536,9 @@ IndexEntryReader::TryReadContiguousAsync(
     return TryReadContiguous(*input_,
                              Directory(),
                              entries,
-                             admission_priority_,
-                             sequence_id_,
-                             cancellation_token_);
+                             {admission_priority_, sequence_id_},
+                             cancellation_token_,
+                             false);
 }
 
 folly::coro::Task<bool>
@@ -586,10 +551,9 @@ AsyncIndexEntryReader::TryReadContiguousAsync(
         *input_,
         Directory(),
         entries,
-        ResolveLoadSchedulingPriority(executor, priority),
-        GetLoadSequence(executor),
+        GetLoadOrder(executor, nullptr, priority),
         std::move(token),
-        priority);
+        true);
 }
 
 // Keeps failure-cleanup ownership in the caller until every issued slice has
@@ -630,7 +594,7 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
         states.push_back(std::move(state));
     }
 
-    auto failure_state = std::make_shared<FailureState>();
+    auto failure_state = std::make_shared<EntryStreamFailure>();
     auto effective_cancellation_token = folly::cancellation_token_merge(
         operation_cancellation_token, failure_state->Token());
     auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
@@ -640,7 +604,7 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
                           size_t slice_index,
                           cachinglayer::LoadAdmissionLease lease,
                           folly::CancellationToken cancellation_token,
-                          std::shared_ptr<FailureState> failure_state)
+                          std::shared_ptr<EntryStreamFailure> failure_state)
         -> folly::coro::Task<void> {
         bool decremented = false;
         try {

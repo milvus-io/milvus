@@ -1,8 +1,8 @@
 # Asynchronous file writes for QueryNode loads
 
 QueryNode uses one `FileWriter` for sequential streams and known-size files.
-The two backends share range validation, direct
-I/O alignment, [write rate admission](20261117-async-local-write-admission.md)
+The two backends share range validation, direct I/O alignment,
+[write rate admission](20261117-async-local-write-admission.md)
 and error handling.
 
 ## Configuration
@@ -34,8 +34,8 @@ The caller chooses the layout when opening the file.
 
 - With no declared size, serialize `WriteAsync` calls on the file. The writer
   buffers partial blocks and submits each block at the number of bytes already
-  written. Only a completed block advances the offset. A failed append prevents
-  further writes and a successful finish. Synchronous callers use `Write` and
+  written. Only a completed block advances the offset. A failed block write
+  invalidates the stream. Synchronous callers use `Write` and
   `Finish` with the same pinned backend.
 - With a declared size, including zero, use `WriteAtAsync` for disjoint ranges
   or `WriteChunkAsync` for a complete chunk. These writers allocate no sequential
@@ -44,8 +44,8 @@ The caller chooses the layout when opening the file.
 1. Prepare the directory on the selected worker. Open the file through the
    selected backend. Cancellation before submission leaves an existing file
    untouched. A successful open transfers cleanup responsibility to the target.
-2. Write sequential blocks or disjoint ranges. Each task owns any direct-I/O alignment buffer and
-   borrows its descriptor and input until completion. Individual submissions
+2. Write sequential blocks or disjoint ranges. Each task owns any direct-I/O
+   alignment buffer and borrows its descriptor and input until completion. Individual submissions
    are capped at 64 MiB. Short writes advance the offset and buffer. EINTR
    retries the remaining bytes without another rate charge.
 3. Join all started writes. Index files can contain holes, so truncate them
@@ -63,15 +63,16 @@ The caller chooses the layout when opening the file.
    including an error, consumes the descriptor. If submission failed before
    acceptance the destructor still owns the descriptor.
 
-Native sequential and positioned writes and mmap chunk finalization bypass
-the local pool. Directory operations,
-mapping and necessary truncation remain synchronous.
+Native writes and mmap chunk finalization bypass the local pool.
+Directory operations, mapping and necessary truncation remain synchronous.
 Other users of the pool include local reads and third-party index operations.
 
-Both index readers keep slice buffers and admission leases alive through
-the write. Pool-backed async index writes schedule `pwrite` on the local
-executor. Pool open, close and chunk writes run inline on their worker so a
-single occupied worker never waits for a task queued behind itself.
+Both index readers await each slice callback before releasing its input and
+admission lease. A failure cancels pending work. All started slices drain
+before cleanup. Checksums are combined in entry order. Pool-backed index
+writes schedule `pwrite` on the local executor. Pool open, close, sequential
+and chunk writes run inline on their worker so a single occupied worker
+never waits for a task queued behind itself.
 
 ## Chunk materialization
 

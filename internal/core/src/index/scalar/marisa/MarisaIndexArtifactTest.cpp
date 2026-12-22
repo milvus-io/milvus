@@ -806,10 +806,12 @@ ExpectUnvisitedMarisaMappings() {
     for (const auto& entry : plan.entries) {
         const auto& bytes = artifact.entries.at(entry.name);
         const auto& file = std::get<storage::FileEntryTarget>(entry.target);
-        file.staging->WriteAt(file.offset, bytes.data(), bytes.size());
+        folly::coro::blockingWait(file.staging->WriteAtAsync(
+            file.offset, bytes.data(), bytes.size()));
     }
     for (const auto& file : files) {
-        file->Finish();
+        folly::coro::blockingWait(
+            file->FinishAsync(milvus::proto::common::HIGH, {}));
     }
     const auto& ids =
         std::get<storage::FileEntryTarget>(plan.At(MARISA_STR_IDS).target);

@@ -27,11 +27,11 @@
 #include <deque>
 #include <functional>
 #include <folly/futures/Future.h>
+#include <folly/coro/AsyncScope.h>
 #include <folly/coro/BlockingWait.h>
 #include <folly/coro/WithCancellation.h>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -138,7 +138,7 @@ IndexEntryReader::ReadOrderedEntryStream(
     size_t num_slices,
     uint32_t expected_crc,
     const std::string& crc_error_context,
-    const std::function<void(const uint8_t* data, size_t len)>& slice_consumer,
+    const SliceConsumer& slice_consumer,
     const std::function<size_t(size_t)>& slice_transient_bytes,
     const std::function<std::vector<uint8_t>(size_t)>& load_slice) const {
     const auto caller_token =
@@ -268,20 +268,6 @@ IndexEntryReader::ReadOrderedEntryStream(
         }
     };
 
-    auto deliverSlice = [&](const std::shared_ptr<StreamSliceResult>& c) {
-        try {
-            ThrowIfCancelled(cancellation_token, "ReadEntryStream");
-            uint32_t slice_crc = Crc32cValue(c->data.data(), c->data.size());
-            running_crc =
-                first ? slice_crc
-                      : Crc32cCombine(running_crc, slice_crc, c->data.size());
-            first = false;
-            slice_consumer(c->data.data(), c->data.size());
-        } catch (...) {
-            rememberError(std::current_exception());
-        }
-    };
-
     try {
         co_await refill();
     } catch (...) {
@@ -304,7 +290,20 @@ IndexEntryReader::ReadOrderedEntryStream(
         }
 
         if (!first_error) {
-            deliverSlice(task.result);
+            try {
+                ThrowIfCancelled(cancellation_token, "ReadEntryStream");
+                const auto& data = task.result->data;
+                const auto crc = Crc32cValue(data.data(), data.size());
+                running_crc =
+                    first ? crc : Crc32cCombine(running_crc, crc, data.size());
+                first = false;
+                co_await folly::coro::co_withCancellation(
+                    cancellation_token,
+                    slice_consumer(data.data(), data.size()));
+                ThrowIfCancelled(cancellation_token, "ReadEntryStream");
+            } catch (...) {
+                rememberError(std::current_exception());
+            }
         }
 
         std::vector<uint8_t>{}.swap(task.result->data);
@@ -426,7 +425,13 @@ void
 IndexEntryReader::ReadEntryStreamAt(
     const std::string& name,
     std::function<void(size_t, const uint8_t*, size_t)> write) {
-    folly::coro::blockingWait(ReadEntryStreamAtAsync(name, std::move(write)));
+    folly::coro::blockingWait(ReadEntryStreamAtAsync(
+        name,
+        [&](size_t offset, const uint8_t* data, size_t size)
+            -> folly::coro::Task<void> {
+            write(offset, data, size);
+            co_return;
+        }));
 }
 
 void
@@ -434,8 +439,13 @@ IndexEntryReader::ReadEntryStream(
     const std::string& name,
     std::function<void(const uint8_t*, size_t)> consume,
     size_t slice_size) {
-    folly::coro::blockingWait(
-        ReadEntryStreamAsync(name, std::move(consume), slice_size));
+    folly::coro::blockingWait(ReadEntryStreamAsync(
+        name,
+        [&](const uint8_t* data, size_t size) -> folly::coro::Task<void> {
+            consume(data, size);
+            co_return;
+        },
+        slice_size));
 }
 
 void
@@ -492,15 +502,6 @@ IndexEntryReader::DownloadTaskCount(const EntryMeta& meta) {
         return std::get<EncryptedEntrySource>(meta.source).slices.size();
     }
     return DownloadRangeCount(meta.plaintext_size);
-}
-
-size_t
-IndexEntryReader::StreamDownloadTaskCount(const EntryMeta& meta) {
-    if (std::holds_alternative<EncryptedEntrySource>(meta.source)) {
-        return std::get<EncryptedEntrySource>(meta.source).slices.size();
-    }
-    return PlainStreamSliceCount(meta.plaintext_size,
-                                 DefaultEntryStreamSliceSize());
 }
 
 folly::coro::Task<Entry>
@@ -861,326 +862,151 @@ IndexEntryReader::SubmitEntryDownloadTasks(
 void
 IndexEntryReader::FinalizeEntryDownload(EntryDownloadState& state) {
     CheckCancelled("IndexEntryReader::FinalizeEntryDownload");
-    uint32_t combined_crc = 0;
-    if (!state.range_crcs.empty()) {
-        combined_crc = state.range_crcs[0].crc;
-        for (size_t i = 1; i < state.range_crcs.size(); i++) {
-            combined_crc = Crc32cCombine(
-                combined_crc, state.range_crcs[i].crc, state.range_crcs[i].len);
-        }
-    }
-    if (!(combined_crc == state.expected_crc)) {
-        ThrowInfo(ErrorCode::DataFormatBroken,
-                  "CRC-32C mismatch for entry '{}': expected {}, got {}",
-                  state.name,
-                  Crc32cToHex(state.expected_crc),
-                  Crc32cToHex(combined_crc));
-    }
-
+    VerifyRangeCrcs(state.name, state.expected_crc, state.range_crcs);
     ::close(state.fd);
     state.fd = -1;
 }
 
-IndexEntryReader::EntryStreamDownloadState
-IndexEntryReader::PrepareEntryStreamDownload(const std::string& name,
-                                             const std::string& local_path,
-                                             const EntryMeta& meta,
-                                             io::Priority write_priority) {
-    CheckCancelled("IndexEntryReader::PrepareEntryStreamDownload");
-    auto slice_size = DefaultEntryStreamSliceSize();
-    AssertInfo(slice_size >= kMinStreamSliceSize,
-               "ReadEntriesStreamToFiles slice_size must be at least {} bytes, "
-               "got {}",
-               kMinStreamSliceSize,
-               slice_size);
-    AssertInfo(IsStreamSliceSizeAligned(slice_size),
-               "ReadEntriesStreamToFiles slice_size must be {}-byte aligned, "
-               "got {}",
-               kStreamSliceAlignment,
-               slice_size);
-
-    EntryStreamDownloadState state;
-    state.name = name;
-    if (std::holds_alternative<EncryptedEntrySource>(meta.source)) {
-        state.expected_crc = meta.expected_crc;
-        state.range_crcs.resize(
-            std::get<EncryptedEntrySource>(meta.source).slices.size());
-        state.writer = std::make_unique<FileWriter>(
-            local_path, meta.plaintext_size, write_priority);
-    } else {
-        state.expected_crc = meta.expected_crc;
-        state.range_crcs.resize(
-            PlainStreamSliceCount(meta.plaintext_size, slice_size));
-        state.writer = std::make_unique<FileWriter>(
-            local_path, meta.plaintext_size, write_priority);
-    }
-    state.write = [writer = state.writer.get()](
-                      size_t offset, const uint8_t* data, size_t bytes) {
-        writer->WriteAt(offset, data, bytes);
-    };
-    return state;
-}
-
-// Each submitted slice releases admission when its execution scope exits,
-// before the caller drains futures. Future state may retain the task closure.
-// One failure domain per operation, including all entries in a bulk load.
-// Record the original exception before cancellation wakes admission waiters.
-struct IndexEntryReader::EntryStreamFailure {
-    void
-    RecordAndCancel(std::exception_ptr error) {
-        {
-            std::lock_guard lock(mutex);
-            if (first_error) {
-                return;
-            }
-            first_error = std::move(error);
-        }
-        cancellation.requestCancellation();
-    }
-
-    std::exception_ptr
-    FirstError() {
-        std::lock_guard lock(mutex);
-        return first_error;
-    }
-
-    std::mutex mutex;
-    std::exception_ptr first_error;
-    folly::CancellationSource cancellation;
-};
-
-folly::coro::Task<void>
-IndexEntryReader::SubmitEntryStreamDownloadTasks(
-    const EntryMeta& meta,
-    EntryStreamDownloadState& state,
-    std::vector<folly::SemiFuture<folly::Unit>>& futures,
-    EntryStreamFailure& failure) {
-    auto& pool = ThreadPools::GetExecutor(priority_);
-    auto input = input_;
-    const auto caller_token =
-        co_await folly::coro::co_current_cancellation_token;
-    const auto cancellation_token = folly::cancellation_token_merge(
-        cancellation_token_, failure.cancellation.getToken(), caller_token);
-    futures.reserve(futures.size() + StreamDownloadTaskCount(meta));
-
-    if (std::holds_alternative<EncryptedEntrySource>(meta.source)) {
-        const auto& em = std::get<EncryptedEntrySource>(meta.source);
-        auto cipher_plugin = cipher_plugin_;
-        auto edek = encryption_->edek;
-        int64_t ez_id = encryption_->ez_id;
-        int64_t collection_id = collection_id_;
-
-        for (size_t i = 0; i < em.slices.size(); i++) {
-            auto slice = em.slices[i];
-            const auto output_offset = slice.plaintext_offset;
-            const auto plain_len = slice.plaintext_bytes;
-            auto budget_guard = co_await AcquireEntrySlice(
-                SaturatingAdd(
-                    EncryptedStreamBudgetBytes(slice.remote_bytes, plain_len),
-                    2 * FileWriter::ALIGNMENT_MASK),
-                admission_priority_,
-                sequence_id_,
-                cancellation_token);
-
-            ThrowIfCancelled(
-                cancellation_token,
-                "IndexEntryReader::SubmitEntryStreamDownloadTasks");
-            futures.push_back(
-                folly::via(
-                    &pool,
-                    [input,
-                     cipher_plugin,
-                     ez_id,
-                     collection_id,
-                     edek,
-                     slice,
-                     output_offset,
-                     plain_len,
-                     i,
-                     &state,
-                     &failure,
-                     cancellation_token,
-                     budget_guard = std::move(budget_guard)]() mutable {
-                        // Release the reservation before publishing task completion.
-                        auto reservation = std::move(budget_guard);
-                        try {
-                            ThrowIfCancelled(
-                                cancellation_token,
-                                "IndexEntryReader::ReadEntriesStreamToFiles");
-
-                            std::vector<uint8_t> cipher(slice.remote_bytes);
-                            size_t n = input->ReadAt(cipher.data(),
-                                                     slice.remote_offset,
-                                                     slice.remote_bytes);
-                            ThrowIfCancelled(
-                                cancellation_token,
-                                "IndexEntryReader::ReadEntriesStreamToFiles");
-                            if (!(n == slice.remote_bytes)) {
-                                ThrowInfo(ErrorCode::FileReadFailed,
-                                          "Failed to read encrypted slice");
-                            }
-
-                            auto dec = cipher_plugin->GetDecryptor(
-                                ez_id, collection_id, edek);
-                            auto plain =
-                                dec->Decrypt(cipher.data(), cipher.size());
-
-                            if (!(plain.size() == plain_len)) {
-                                ThrowInfo(ErrorCode::DataFormatBroken,
-                                          "Decrypted size mismatch: expected "
-                                          "{}, got {}",
-                                          plain_len,
-                                          plain.size());
-                            }
-                            ThrowIfCancelled(
-                                cancellation_token,
-                                "IndexEntryReader::ReadEntriesStreamToFiles");
-                            state.write(
-                                output_offset,
-                                reinterpret_cast<const uint8_t*>(plain.data()),
-                                plain.size());
-                            state.range_crcs[i] = {
-                                Crc32cValue(reinterpret_cast<const uint8_t*>(
-                                                plain.data()),
-                                            plain.size()),
-                                plain.size()};
-                        } catch (...) {
-                            failure.RecordAndCancel(std::current_exception());
-                            throw;
-                        }
-                    })
-                    .semi());
-        }
-    } else {
-        auto pm = std::get<PlainEntrySource>(meta.source);
-        auto slice_size = DefaultEntryStreamSliceSize();
-        auto num_slices =
-            PlainStreamSliceCount(meta.plaintext_size, slice_size);
-
-        for (size_t seq = 0; seq < num_slices; seq++) {
-            size_t output_offset = seq * slice_size;
-            size_t len = PlainStreamSliceBytes(
-                meta.plaintext_size, slice_size, num_slices, seq);
-            size_t src_offset = pm.remote_offset + output_offset;
-            auto budget_guard = co_await AcquireEntrySlice(
-                SaturatingAdd(
-                    SaturatingMultiply(len, kFileStreamBufferMultiplier),
-                    2 * FileWriter::ALIGNMENT_MASK),
-                admission_priority_,
-                sequence_id_,
-                cancellation_token);
-
-            ThrowIfCancelled(
-                cancellation_token,
-                "IndexEntryReader::SubmitEntryStreamDownloadTasks");
-            futures.push_back(
-                folly::via(
-                    &pool,
-                    [input,
-                     output_offset,
-                     src_offset,
-                     len,
-                     seq,
-                     &state,
-                     &failure,
-                     cancellation_token,
-                     budget_guard = std::move(budget_guard)]() mutable {
-                        auto reservation = std::move(budget_guard);
-                        try {
-                            ThrowIfCancelled(
-                                cancellation_token,
-                                "IndexEntryReader::ReadEntriesStreamToFiles");
-
-                            std::vector<uint8_t> buf(len);
-                            size_t n =
-                                input->ReadAt(buf.data(), src_offset, len);
-                            ThrowIfCancelled(
-                                cancellation_token,
-                                "IndexEntryReader::ReadEntriesStreamToFiles");
-                            if (!(n == len)) {
-                                ThrowInfo(ErrorCode::FileReadFailed,
-                                          "Failed to read entry slice");
-                            }
-
-                            state.write(output_offset, buf.data(), len);
-                            state.range_crcs[seq] = {
-                                Crc32cValue(buf.data(), len), len};
-                        } catch (...) {
-                            failure.RecordAndCancel(std::current_exception());
-                            throw;
-                        }
-                    })
-                    .semi());
-        }
-    }
-}
-
 void
-IndexEntryReader::FinalizeEntryStreamDownload(EntryStreamDownloadState& state) {
-    CheckCancelled("IndexEntryReader::FinalizeEntryStreamDownload");
-    uint32_t combined_crc = 0;
-    if (!state.range_crcs.empty()) {
-        combined_crc = state.range_crcs[0].crc;
-        for (size_t i = 1; i < state.range_crcs.size(); i++) {
-            combined_crc = Crc32cCombine(
-                combined_crc, state.range_crcs[i].crc, state.range_crcs[i].len);
-        }
+IndexEntryReader::VerifyRangeCrcs(const std::string& name,
+                                  uint32_t expected,
+                                  const std::vector<RangeCrc>& crcs) {
+    uint32_t combined_crc = crcs.empty() ? 0 : crcs.front().crc;
+    for (size_t i = 1; i < crcs.size(); ++i) {
+        combined_crc = Crc32cCombine(combined_crc, crcs[i].crc, crcs[i].len);
     }
-    if (!(combined_crc == state.expected_crc)) {
+    if (combined_crc != expected) {
         ThrowInfo(ErrorCode::DataFormatBroken,
                   "CRC-32C mismatch for entry '{}': expected {}, got {}",
-                  state.name,
-                  Crc32cToHex(state.expected_crc),
+                  name,
+                  Crc32cToHex(expected),
                   Crc32cToHex(combined_crc));
-    }
-
-    if (state.writer) {
-        state.writer->Finish();
-        state.writer.reset();
     }
 }
 
 folly::coro::Task<void>
-IndexEntryReader::ReadEntryStreamAtAsync(
-    const std::string& name,
-    std::function<void(size_t, const uint8_t*, size_t)> write) {
-    const auto caller_token =
-        co_await folly::coro::co_current_cancellation_token;
-    const auto token =
-        folly::cancellation_token_merge(cancellation_token_, caller_token);
-    ThrowIfCancelled(token, "IndexEntryReader::ReadEntryStreamAt");
+IndexEntryReader::ReadEntrySlicesAsync(
+    std::span<EntryStreamDownloadState> states, SliceWriter write) {
     const auto slice_size = DefaultEntryStreamSliceSize();
     AssertInfo(slice_size >= kMinStreamSliceSize &&
                    IsStreamSliceSizeAligned(slice_size),
                "Invalid positioned entry slice size: {}",
                slice_size);
-    const auto& meta = directory_.At(name);
-    const auto crc = meta.expected_crc;
-    EntryStreamDownloadState state;
-    state.name = name;
-    state.expected_crc = crc;
-    state.range_crcs.resize(StreamDownloadTaskCount(meta));
-    state.write = std::move(write);
+    auto& pool = ThreadPools::GetExecutor(priority_);
     EntryStreamFailure failure;
-    std::vector<folly::SemiFuture<folly::Unit>> futures;
-    std::exception_ptr first_error;
+    const auto token = folly::cancellation_token_merge(
+        cancellation_token_,
+        failure.Token(),
+        co_await folly::coro::co_current_cancellation_token);
+
+    // The scope joins before the reader, callbacks or staged files can go away.
+    auto read_slice = [&](EntryStreamDownloadState& state,
+                          size_t seq,
+                          const EncryptedSliceSource* slice,
+                          size_t offset,
+                          size_t len,
+                          cachinglayer::LoadAdmissionLease lease) -> folly::coro::Task<void> {
+        try {
+            ThrowIfCancelled(token, "IndexEntryReader::ReadSlice");
+            const auto source =
+                slice ? slice->remote_offset
+                      : std::get<PlainEntrySource>(state.meta.source)
+                                .remote_offset +
+                            offset;
+            std::vector<uint8_t> buffer(slice ? slice->remote_bytes : len);
+            auto n = input_->ReadAt(buffer.data(), source, buffer.size());
+            ThrowIfCancelled(token, "IndexEntryReader::ReadSlice");
+            if (n != buffer.size())
+                ThrowInfo(ErrorCode::FileReadFailed,
+                          "Failed to read entry slice");
+
+            std::string plain;
+            const uint8_t* data = buffer.data();
+            if (slice) {
+                auto dec = cipher_plugin_->GetDecryptor(
+                    encryption_->ez_id, collection_id_, encryption_->edek);
+                plain = dec->Decrypt(buffer.data(), buffer.size());
+                if (plain.size() != len) {
+                    ThrowInfo(ErrorCode::DataFormatBroken,
+                              "Decrypted size mismatch: expected {}, got {}",
+                              len,
+                              plain.size());
+                }
+                data = reinterpret_cast<const uint8_t*>(plain.data());
+                ThrowIfCancelled(token, "IndexEntryReader::ReadSlice");
+            }
+            if (state.writer) {
+                co_await state.writer->WriteAtAsync(offset, data, len, token);
+            } else {
+                co_await folly::coro::co_withCancellation(
+                    token, write(offset, data, len));
+            }
+            state.range_crcs[seq] = {Crc32cValue(data, len), len};
+        } catch (...) {
+            failure.RecordAndCancel(std::current_exception());
+        }
+        lease.Release();
+    };
+
+    folly::coro::AsyncScope scope;
     try {
-        co_await SubmitEntryStreamDownloadTasks(meta, state, futures, failure);
+        for (auto& state : states) {
+            const auto& meta = state.meta;
+            const auto* encrypted =
+                std::get_if<EncryptedEntrySource>(&meta.source);
+            const auto count = encrypted ? encrypted->slices.size()
+                                         : PlainStreamSliceCount(
+                                               meta.plaintext_size, slice_size);
+            state.range_crcs.resize(count);
+            for (size_t i = 0; i < count; ++i) {
+                const auto* slice = encrypted ? &encrypted->slices[i] : nullptr;
+                const auto offset =
+                    slice ? slice->plaintext_offset : i * slice_size;
+                const auto len =
+                    slice ? slice->plaintext_bytes
+                          : PlainStreamSliceBytes(
+                                meta.plaintext_size, slice_size, count, i);
+                const auto bytes =
+                    slice
+                        ? EncryptedStreamBudgetBytes(slice->remote_bytes, len)
+                        : SaturatingMultiply(len, kFileStreamBufferMultiplier);
+                auto lease = co_await AcquireEntrySlice(
+                    SaturatingAdd(bytes, 2 * FileWriter::ALIGNMENT_MASK),
+                    admission_priority_,
+                    sequence_id_,
+                    token);
+                ThrowIfCancelled(token, "IndexEntryReader::SubmitSlice");
+                scope.add(folly::coro::co_withExecutor(
+                    &pool,
+                    read_slice(
+                        state, i, slice, offset, len, std::move(lease))));
+            }
+        }
     } catch (...) {
-        first_error = std::current_exception();
-        failure.RecordAndCancel(first_error);
+        failure.RecordAndCancel(std::current_exception());
     }
-    // Both submission failures and worker failures must drain before the caller
-    // can destroy its destination. Preserve the original exception and code.
-    co_await DrainFuturesAsync(futures, first_error);
-    if (auto root_error = failure.FirstError()) {
-        first_error = root_error;
+    co_await folly::coro::co_withCancellation(folly::CancellationToken{},
+                                              scope.joinAsync());
+    if (auto error = failure.FirstError())
+        std::rethrow_exception(error);
+    for (auto& state : states) {
+        ThrowIfCancelled(token, "IndexEntryReader::FinalizeEntryStream");
+        VerifyRangeCrcs(
+            state.meta.name, state.meta.expected_crc, state.range_crcs);
+        if (state.writer)
+            co_await state.writer->FinishAsync();
     }
-    if (first_error) {
-        std::rethrow_exception(first_error);
-    }
-    ThrowIfCancelled(token, "IndexEntryReader::ReadEntryStreamAt");
-    FinalizeEntryStreamDownload(state);
+}
+
+folly::coro::Task<void>
+IndexEntryReader::ReadEntryStreamAtAsync(const std::string& name,
+                                         SliceWriter write) {
+    ThrowIfCancelled(folly::cancellation_token_merge(
+                         cancellation_token_,
+                         co_await folly::coro::co_current_cancellation_token),
+                     "IndexEntryReader::ReadEntryStreamAt");
+    EntryStreamDownloadState state{directory_.At(name), nullptr, {}};
+    co_await ReadEntrySlicesAsync({&state, 1}, std::move(write));
 }
 
 void
@@ -1260,13 +1086,13 @@ IndexEntryReader::ReadEntryStreamToFileAsync(const std::string& name,
     if (!directory_.HasEntry(name)) {
         ThrowInfo(ErrorCode::DataFormatBroken, "Entry not found: {}", name);
     }
-    FileWriter writer(local_path, GetEntrySize(name), write_priority);
+    const auto& meta = directory_.At(name);
+    auto writer = co_await folly::coro::co_withCancellation(
+        token,
+        FileWriter::OpenAsync(local_path, meta.plaintext_size, write_priority));
+    EntryStreamDownloadState state{meta, std::move(writer), {}};
     try {
-        co_await ReadEntryStreamAtAsync(
-            name, [&](size_t offset, const uint8_t* data, size_t len) {
-                writer.WriteAt(offset, data, len);
-            });
-        writer.Finish();
+        co_await ReadEntrySlicesAsync({&state, 1});
     } catch (...) {
         // The await drains workers before the destination can be removed.
         ::unlink(local_path.c_str());
@@ -1292,36 +1118,14 @@ IndexEntryReader::ReadEntriesStreamToFilesAsync(
     ThrowIfCancelled(token, "IndexEntryReader::ReadEntriesStreamToFiles");
     std::vector<EntryStreamDownloadState> states;
     states.reserve(name_path_pairs.size());
-    EntryStreamFailure failure;
-    std::vector<folly::SemiFuture<folly::Unit>> futures;
-    std::exception_ptr error;
-    try {
-        size_t count = 0;
-        for (const auto& [name, path] : name_path_pairs) {
-            const auto& meta = directory_.At(name);
-            states.push_back(
-                PrepareEntryStreamDownload(name, path, meta, write_priority));
-            count += StreamDownloadTaskCount(meta);
-        }
-        futures.reserve(count);
-        for (size_t i = 0; i < name_path_pairs.size(); ++i) {
-            co_await SubmitEntryStreamDownloadTasks(
-                directory_.At(name_path_pairs[i].first),
-                states[i],
-                futures,
-                failure);
-        }
-    } catch (...) {
-        error = std::current_exception();
-        failure.RecordAndCancel(error);
+    for (const auto& [name, path] : name_path_pairs) {
+        const auto& meta = directory_.At(name);
+        auto writer = co_await folly::coro::co_withCancellation(
+            token,
+            FileWriter::OpenAsync(path, meta.plaintext_size, write_priority));
+        states.push_back({meta, std::move(writer), {}});
     }
-    co_await DrainFuturesAsync(futures, error);
-    if (auto root = failure.FirstError())
-        error = root;
-    if (error)
-        std::rethrow_exception(error);
-    ThrowIfCancelled(token, "IndexEntryReader::ReadEntriesStreamToFiles");
-    for (auto& state : states) FinalizeEntryStreamDownload(state);
+    co_await ReadEntrySlicesAsync(states);
 }
 
 size_t
@@ -1331,10 +1135,9 @@ IndexEntryReader::GetEntrySize(const std::string& name) const {
 }
 
 folly::coro::Task<void>
-IndexEntryReader::ReadEntryStreamAsync(
-    const std::string& name,
-    std::function<void(const uint8_t* data, size_t len)> slice_consumer,
-    size_t slice_size) {
+IndexEntryReader::ReadEntryStreamAsync(const std::string& name,
+                                       SliceConsumer slice_consumer,
+                                       size_t slice_size) {
     CheckCancelled("IndexEntryReader::ReadEntryStream");
     const auto& meta = directory_.At(name);
 
@@ -1346,10 +1149,9 @@ IndexEntryReader::ReadEntryStreamAsync(
 }
 
 folly::coro::Task<void>
-IndexEntryReader::ReadPlainEntryStream(
-    const EntryMeta& meta,
-    const std::function<void(const uint8_t* data, size_t len)>& slice_consumer,
-    size_t slice_size) {
+IndexEntryReader::ReadPlainEntryStream(const EntryMeta& meta,
+                                       const SliceConsumer& slice_consumer,
+                                       size_t slice_size) {
     const auto& pm = std::get<PlainEntrySource>(meta.source);
     AssertInfo(slice_size >= kMinStreamSliceSize,
                "ReadEntryStream slice_size must be at least {} bytes, got {}",
@@ -1397,9 +1199,7 @@ IndexEntryReader::ReadPlainEntryStream(
 
 folly::coro::Task<void>
 IndexEntryReader::ReadEncryptedEntryStream(
-    const EntryMeta& meta,
-    const std::function<void(const uint8_t* data, size_t len)>&
-        slice_consumer) {
+    const EntryMeta& meta, const SliceConsumer& slice_consumer) {
     const auto& em = std::get<EncryptedEntrySource>(meta.source);
     size_t num_slices = em.slices.size();
     auto slicePlainBytes = [&em](size_t seq) {

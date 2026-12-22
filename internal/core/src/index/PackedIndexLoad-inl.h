@@ -66,8 +66,7 @@ RunPackedIndexLoad(PackedIndexSource& source,
     if (const auto* sync =
             std::get_if<std::shared_ptr<storage::IndexEntryReader>>(
                 &source.reader)) {
-        // Keep planning and finalization on the synchronous caller. Stream
-        // tasks consume their slices on the existing HIGH/LOW executor.
+        // HIGH/LOW workers read slices and release the worker while writes drain.
         auto& entry_reader = **sync;
         entry_reader.SetLoadContext(context, token);
         auto reset =
@@ -77,7 +76,7 @@ RunPackedIndexLoad(PackedIndexSource& source,
             entry_reader.Directory(), entry_reader.IndexMeta(), options);
         const auto files = storage::CollectIndexFileTargets(plan.entries);
         for (const auto& file : files) {
-            file->Prepare(storage::io::GetPriorityFromLoadPriority(priority));
+            co_await file->PrepareAsync(priority, token);
         }
         const bool combined =
             plan.coalesce &&
@@ -92,7 +91,9 @@ RunPackedIndexLoad(PackedIndexSource& source,
             AssertInfo(expected <= storage::EntryTargetSize(entry.target),
                        "packed entry exceeds planned destination: {}",
                        entry.name);
-            auto write = [&](size_t offset, const uint8_t* bytes, size_t size) {
+            auto write = [&](size_t offset,
+                             const uint8_t* bytes,
+                             size_t size) -> folly::coro::Task<void> {
                 storage::ThrowIfCancelled(token, "read packed index");
                 AssertInfo(offset <= expected && size <= expected - offset,
                            "packed entry exceeds declared size: {}",
@@ -124,7 +125,7 @@ RunPackedIndexLoad(PackedIndexSource& source,
                         file.staging->write_mode !=
                             storage::FileWriter::WriteMode::BUFFERED) {
                         // Match the async plan's per-entry alignment region.
-                        // Aligned scratch avoids another bounce buffer in WriteAt.
+                        // Aligned scratch avoids another bounce buffer in WriteAtAsync.
                         AssertInfo(offset <= file.bytes &&
                                        size <= file.bytes - offset &&
                                        padding <= file.bytes - offset - size &&
@@ -140,15 +141,16 @@ RunPackedIndexLoad(PackedIndexSource& source,
                             const auto prefix =
                                 size & ~storage::FileWriter::ALIGNMENT_MASK;
                             if (prefix != 0) {
-                                file.staging->WriteAt(absolute, bytes, prefix);
+                                co_await file.staging->WriteAtAsync(
+                                    absolute, bytes, prefix);
                             }
                             std::vector<uint8_t> tail(size - prefix + padding,
                                                       0);
                             std::memcpy(
                                 tail.data(), bytes + prefix, size - prefix);
-                            file.staging->WriteAt(
+                            co_await file.staging->WriteAtAsync(
                                 absolute + prefix, tail.data(), tail.size());
-                            return;
+                            co_return;
                         }
                         auto* padded = static_cast<uint8_t*>(std::aligned_alloc(
                             storage::FileWriter::ALIGNMENT_BYTES,
@@ -161,9 +163,11 @@ RunPackedIndexLoad(PackedIndexSource& source,
                             folly::makeGuard([&] { std::free(padded); });
                         std::memcpy(padded, bytes, size);
                         std::memset(padded + size, 0, padding);
-                        file.staging->WriteAt(absolute, padded, size + padding);
+                        co_await file.staging->WriteAtAsync(
+                            absolute, padded, size + padding);
                     } else {
-                        file.staging->WriteAt(absolute, bytes, size);
+                        co_await file.staging->WriteAtAsync(
+                            absolute, bytes, size);
                     }
                 }
             };
@@ -172,8 +176,10 @@ RunPackedIndexLoad(PackedIndexSource& source,
             } else {
                 size_t offset = 0;
                 co_await entry_reader.ReadEntryStreamAsync(
-                    entry.name, [&](const uint8_t* bytes, size_t size) {
-                        write(offset, bytes, size);
+                    entry.name,
+                    [&](const uint8_t* bytes,
+                        size_t size) -> folly::coro::Task<void> {
+                        co_await write(offset, bytes, size);
                         offset += size;
                     });
                 AssertInfo(
@@ -181,7 +187,7 @@ RunPackedIndexLoad(PackedIndexSource& source,
             }
         }
         for (const auto& file : files) {
-            file->Finish();
+            co_await file->FinishAsync(priority, token);
         }
         storage::ThrowIfCancelled(token, "initialize packed index");
         auto reader = co_await detail::FinishPackedLoad<Result>(

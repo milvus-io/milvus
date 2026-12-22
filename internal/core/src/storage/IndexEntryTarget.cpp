@@ -83,12 +83,6 @@ IndexFileTarget::PrepareAsync(proto::common::LoadPriority priority,
     }
 }
 
-void
-IndexFileTarget::WriteAt(size_t offset, const void* data, size_t bytes) {
-    AssertInfo(writer_ != nullptr, "Staging file '{}' is not open", path);
-    writer_->WriteAt(offset, data, bytes);
-}
-
 folly::coro::Task<void>
 IndexFileTarget::WriteAtAsync(size_t offset,
                               const void* data,
@@ -96,16 +90,6 @@ IndexFileTarget::WriteAtAsync(size_t offset,
                               folly::CancellationToken token) {
     AssertInfo(writer_ != nullptr, "Staging file '{}' is not open", path);
     return writer_->WriteAtAsync(offset, data, bytes, std::move(token));
-}
-
-void
-IndexFileTarget::Finish() {
-    if (!finished_) {
-        AssertInfo(writer_ != nullptr, "Staging file '{}' is not open", path);
-        writer_->Finish();
-        writer_.reset();
-        finished_ = true;
-    }
 }
 
 folly::coro::Task<void>

@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -90,6 +91,38 @@ ReadInputStreamExactlyAsync(milvus::InputStream& input,
                             uint8_t* destination,
                             size_t bytes,
                             folly::CancellationToken token);
+
+// Record the first failure before cancellation wakes sibling slices and waiters.
+class EntryStreamFailure {
+ public:
+    void
+    RecordAndCancel(std::exception_ptr error) {
+        {
+            std::lock_guard lock(mutex_);
+            if (first_error_ != nullptr) {
+                return;
+            }
+            first_error_ = std::move(error);
+        }
+        cancellation_source_.requestCancellation();
+    }
+
+    std::exception_ptr
+    FirstError() const {
+        std::lock_guard lock(mutex_);
+        return first_error_;
+    }
+
+    folly::CancellationToken
+    Token() const {
+        return cancellation_source_.getToken();
+    }
+
+ private:
+    mutable std::mutex mutex_;
+    std::exception_ptr first_error_;
+    folly::CancellationSource cancellation_source_;
+};
 
 // A slice read from a V3 entry. `error` carries an exception captured in the
 // producer task so the consumer can rethrow instead of hanging.

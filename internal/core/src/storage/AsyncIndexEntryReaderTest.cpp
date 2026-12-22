@@ -434,7 +434,8 @@ TEST_F(AsyncIndexEntryReaderTest, FileTargetCleanupPreservesOwnership) {
         for (bool commit : {false, true}) {
             auto target = std::make_shared<IndexFileTarget>(path, 0, retain);
             target->Prepare(io::Priority::MIDDLE);
-            target->Finish();
+            folly::coro::blockingWait(
+                target->FinishAsync(milvus::proto::common::LOW, {}));
             if (commit) {
                 target->Commit();
             }
@@ -1355,7 +1356,9 @@ TEST_F(AsyncIndexEntryReaderTest,
               std::future_status::ready);
     auto plan = load.get();
     EXPECT_EQ(ReadLocalFileBytes(local), data);
-    EXPECT_THROW(staging->WriteAt(0, nullptr, 0), milvus::SegcoreError);
+    EXPECT_THROW(
+        folly::coro::blockingWait(staging->WriteAtAsync(0, nullptr, 0)),
+        milvus::SegcoreError);
     const bool released =
         budget.TryAcquire({1, 1}, LoadSchedulingPriority::High);
     EXPECT_TRUE(released);
@@ -1434,7 +1437,9 @@ TEST_F(AsyncIndexEntryReaderTest,
                                milvus::proto::common::LoadPriority::HIGH));
 
         ASSERT_TRUE(staging->Prepared());
-        EXPECT_THROW(staging->WriteAt(0, nullptr, 0), milvus::SegcoreError);
+        EXPECT_THROW(
+            folly::coro::blockingWait(staging->WriteAtAsync(0, nullptr, 0)),
+            milvus::SegcoreError);
         EXPECT_TRUE(std::filesystem::exists(staging_path));
     }
     EXPECT_FALSE(std::filesystem::exists(staging_path));
@@ -1666,7 +1671,8 @@ TEST_F(AsyncIndexEntryReaderTest,
         EXPECT_EQ(load.wait_for(std::chrono::milliseconds(0)),
                   std::future_status::timeout);
         ASSERT_TRUE(staging->Prepared());
-        EXPECT_NO_THROW(staging->WriteAt(0, nullptr, 0));
+        EXPECT_NO_THROW(
+            folly::coro::blockingWait(staging->WriteAtAsync(0, nullptr, 0)));
         EXPECT_TRUE(std::filesystem::exists(staging_path));
         blocker.Release();
         if (outcome != Outcome::Success) {
@@ -1682,7 +1688,9 @@ TEST_F(AsyncIndexEntryReaderTest,
         } else {
             auto plan = load.get();
 
-            EXPECT_THROW(staging->WriteAt(0, nullptr, 0), milvus::SegcoreError);
+            EXPECT_THROW(
+                folly::coro::blockingWait(staging->WriteAtAsync(0, nullptr, 0)),
+                milvus::SegcoreError);
         }
         EXPECT_FALSE(std::filesystem::exists(staging_path));
     }
@@ -1735,7 +1743,9 @@ TEST_F(AsyncIndexEntryReaderTest,
     direct_file->Complete(0);
     auto plan = load.get();
 
-    EXPECT_THROW(staging->WriteAt(0, nullptr, 0), milvus::SegcoreError);
+    EXPECT_THROW(
+        folly::coro::blockingWait(staging->WriteAtAsync(0, nullptr, 0)),
+        milvus::SegcoreError);
 }
 
 TEST_F(AsyncIndexEntryReaderTest,
