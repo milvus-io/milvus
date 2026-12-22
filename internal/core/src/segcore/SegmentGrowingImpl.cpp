@@ -92,7 +92,6 @@
 #include "storage/Util.h"
 #include "storage/loon_ffi/property_singleton.h"
 #include "storage/loon_ffi/util.h"
-#include "storage/StatusToErrorCode.h"
 #include "milvus-storage/format/parquet/file_reader.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/common/constants.h"
@@ -1133,7 +1132,7 @@ SegmentGrowingImpl::LoadFieldData(const LoadFieldDataInfo& infos,
         op_ctx, nullptr, infos.load_priority);
     switch (infos.storage_version) {
         case STORAGE_V2:
-            load_column_group_data_internal(infos);
+            load_column_group_data_internal(infos, op_ctx);
             break;
         default:
             load_field_data_internal(infos);
@@ -1409,7 +1408,9 @@ SegmentGrowingImpl::load_field_data_common(
 
 void
 SegmentGrowingImpl::load_column_group_data_internal(
-    const LoadFieldDataInfo& infos) {
+    const LoadFieldDataInfo& infos, milvus::OpContext* op_ctx) {
+    CheckCancellation(
+        op_ctx, id_, "SegmentGrowingImpl::load_column_group_data_internal()");
     auto schema = get_schema_snapshot();
     AssertInfo(!LoadInfoHasTextField(infos, *schema),
                "TEXT growing segment cannot be loaded from StorageV2 column "
@@ -1442,27 +1443,18 @@ SegmentGrowingImpl::load_column_group_data_internal(
             column_group_id.get(),
             num_rows);
 
-        // Get all row groups for each file
+        auto prepared_files = PrepareGrowingParquetFiles(insert_files,
+                                                         fs,
+                                                         infos.load_priority,
+                                                         op_ctx,
+                                                         id_,
+                                                         column_group_id.get());
         std::vector<std::vector<int64_t>> row_group_lists;
-        row_group_lists.reserve(insert_files.size());
-        PreparedParquetFiles prepared_files;
-        prepared_files.reserve(insert_files.size());
-        for (const auto& file : insert_files) {
-            auto result = milvus_storage::PreparedParquetFile::Open(
-                fs, file, storage::GetReaderProperties());
-            if (!result.ok()) {
-                ThrowInfo(
-                    milvus::storage::ArrowStatusToErrorCode(result.status()),
-                    "[StorageV2] Failed to prepare file {}: {}",
-                    file,
-                    result.status().ToString());
-            }
-            auto prepared = std::move(result).ValueOrDie();
-            auto row_group_num = prepared->row_group_metadata().size();
-            std::vector<int64_t> all_row_groups(row_group_num);
-            std::iota(all_row_groups.begin(), all_row_groups.end(), 0);
-            row_group_lists.push_back(all_row_groups);
-            prepared_files.push_back(std::move(prepared));
+        row_group_lists.reserve(prepared_files.size());
+        for (const auto& prepared : prepared_files) {
+            auto& groups = row_group_lists.emplace_back(
+                prepared->row_group_metadata().size());
+            std::iota(groups.begin(), groups.end(), 0);
         }
 
         // create parallel degree split strategy
