@@ -1,6 +1,7 @@
 package segcore
 
 import (
+	"context"
 	"encoding/base64"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -74,7 +76,7 @@ func TestCollectionCipherContextRotationWithOverlappingViews(t *testing.T) {
 		lookup := mockey.Mock(hookutil.GetCollectionPluginContext).Return(keys, nil).Build()
 		var updates []string
 		var updateErr error
-		mockey.Mock(PutOrRefPluginContext).To(func(ez *hookutil.EZ, keyset string) error {
+		register := mockey.Mock(PutOrRefPluginContext).To(func(ez *hookutil.EZ, keyset string) error {
 			require.Equal(t, hookutil.EZ{EzID: 19, CollectionID: id}, *ez)
 			if updateErr != nil {
 				return updateErr
@@ -99,14 +101,31 @@ func TestCollectionCipherContextRotationWithOverlappingViews(t *testing.T) {
 
 		updateErr = merr.ErrServiceUnavailable
 		require.ErrorIs(t, RefreshCollectionCipherContext(properties, id), updateErr)
-		failed, err := CreateCCollection(req)
-		require.ErrorIs(t, err, updateErr)
-		require.Nil(t, failed)
+		warn := mockey.Mock(mlog.Warn).To(func(_ context.Context, msg string, fields ...mlog.Field) {
+			require.Equal(t, "failed to refresh collection cipher context; keeping existing context", msg)
+			require.Contains(t, fields, mlog.FieldCollectionID(id))
+			require.Contains(t, fields, mlog.Err(merr.ErrServiceUnavailable))
+		}).Build()
+		onUpdateFailure, err := CreateCCollection(req)
+		require.NoError(t, err)
+		require.Equal(t, 1, warn.Times())
+		require.Equal(t, 5, register.Times())
+
+		updateErr = nil
+		lookup.Return(nil, merr.ErrServiceUnavailable)
+		onLookupFailure, err := CreateCCollection(req)
+		require.NoError(t, err)
+		require.Equal(t, 2, warn.Times())
+		require.Equal(t, 5, register.Times(), "a failed lookup must not overwrite the native context")
+		require.Equal(t, []string{"K1", "K1,K2", "K1,K2,K3"}, updates)
 		require.Zero(t, unref.Times())
 		first.Release()
-		require.Zero(t, unref.Times(), "the second View still owns the context")
 		second.Release()
-		require.Equal(t, 1, unref.Times(), "refresh and failed acquire must not retain references")
+		require.Zero(t, unref.Times(), "both new Views still own the context")
+		onUpdateFailure.Release()
+		require.Zero(t, unref.Times(), "the last View still owns the context")
+		onLookupFailure.Release()
+		require.Equal(t, 1, unref.Times())
 		requireNoCipherEntry(t, id)
 
 		lookups := lookup.Times()
@@ -144,6 +163,7 @@ func TestCollectionCipherContextCreationFailure(t *testing.T) {
 				require.NoError(t, err)
 				collection.Release()
 				require.Equal(t, 1, release.Times(), "failed creation must not leave a context reference")
+				requireNoCipherEntry(t, collectionID)
 			})
 		})
 	}

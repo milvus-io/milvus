@@ -80,7 +80,12 @@ func acquireCollectionCipherContext(properties []*commonpb.KeyValuePair, collect
 	defer entry.unlock(*ez)
 	// EZ keys can rotate while earlier Views still hold the context.
 	if err := refreshCollectionCipherContextLocked(properties, ez); err != nil {
-		return nil, err
+		if entry.refs == 0 {
+			return nil, err
+		}
+		// A live shell pins the registered keyset for new consumers such as growing segments.
+		mlog.Warn(context.TODO(), "failed to refresh collection cipher context; keeping existing context",
+			mlog.Int64("collectionID", collectionID), mlog.Err(err))
 	}
 	entry.refs++
 	return func() {
