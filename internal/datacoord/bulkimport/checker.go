@@ -306,7 +306,8 @@ func (c *Checker) CheckPendingJob(job ImportJob) {
 	}
 	fileGroups := groupPreImportFiles(lacks, Params.DataCoordCfg.FilesPerPreImportTask.GetAsInt())
 
-	newTasks, err := NewPreImportTasks(fileGroups, job, c.alloc, c.ImportMeta, GetSegmentMaxSize(job, c.IndexMeta))
+	fileSizes := preImportFileSizes(c.Ctx, c.Meta, job, lacks)
+	newTasks, err := NewPreImportTasks(fileGroups, job, c.alloc, c.ImportMeta, GetSegmentMaxSize(job, c.IndexMeta), fileSizes)
 	if err != nil {
 		log.Warn(c.Ctx, "new preimport tasks failed", mlog.Err(err))
 		return

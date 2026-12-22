@@ -218,6 +218,7 @@ func TestPreImportTask_QueryTaskOnWorker(t *testing.T) {
 			CollectionID: 3,
 			NodeID:       7,
 			State:        datapb.ImportTaskStateV2_InProgress,
+			FileStats:    []*datapb.ImportFileStats{{ImportFile: &internalpb.ImportFile{Id: 1}, FileSize: 8 << 20}},
 		}
 		task := &PreImportTask{
 			ImportMeta: im,
@@ -228,9 +229,16 @@ func TestPreImportTask_QueryTaskOnWorker(t *testing.T) {
 		assert.NoError(t, err)
 
 		cluster := session.NewMockCluster(t)
-		cluster.EXPECT().QueryPreImport(mock.Anything, mock.Anything).Return(nil, errors.New("mock err"))
+		cluster.EXPECT().QueryPreImport(mock.Anything, mock.Anything).Return(&datapb.QueryPreImportResponse{
+			State:     datapb.ImportTaskStateV2_InProgress,
+			FileStats: []*datapb.ImportFileStats{{ImportFile: &internalpb.ImportFile{Id: 1}}},
+		}, nil).Once()
+		cluster.EXPECT().QueryPreImport(mock.Anything, mock.Anything).Return(nil, errors.New("mock err")).Once()
+		task.QueryTaskOnWorker(cluster)
+		assert.EqualValues(t, 8<<20, task.ioBasis())
 		task.QueryTaskOnWorker(cluster)
 		assert.Equal(t, datapb.ImportTaskStateV2_Pending, task.GetState())
+		assert.EqualValues(t, 8<<20, task.ioBasis())
 	})
 
 	t.Run("preimport failed", func(t *testing.T) {

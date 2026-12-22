@@ -30,5 +30,5 @@ func TestTaskResource_CopySegment(t *testing.T) {
 	paramtable.Init()
 	copyTask := &Task{Times: taskcommon.NewTimes()}
 	copyTask.Task.Store(&datapb.CopySegmentTask{TaskId: 1, JobId: 2})
-	assert.EqualValues(t, 1<<30, copyTask.GetTaskResource().Memory)
+	assert.EqualValues(t, 2<<30, copyTask.GetTaskResource().Memory)
 }

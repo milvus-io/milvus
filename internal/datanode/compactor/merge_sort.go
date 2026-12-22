@@ -12,7 +12,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
-	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/datanode/util"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -46,9 +45,10 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 	}
 	writer.SetSegmentMaxRows(plan.GetMaxSegmentRows())
 	writer.reusedLOBs = newReusedLOBs(lobContext)
-	basis := compactionReadBasis(plan)
-	budget := taskcost.NewBudget(basis)
+	budget := compactionBudget(plan, compactionParams.TaskMemoryBytes)
 	writer.setWriteBudget(budget.WriteBufferBytes(1))
+	// MergeSort owns the asynchronous record handoff, including segment finalization.
+	writer.syncClose = true
 
 	pkField, err := typeutil.GetPrimaryFieldSchema(plan.GetSchema())
 	if err != nil {

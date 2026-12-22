@@ -65,11 +65,10 @@ func getReshardPolicy(req *datapb.ReshardTaskRequest, plan *importv3pb.ReshardTa
 	if plan.GetFragmentSize() <= 0 {
 		return nil, merr.WrapErrImportSysFailedMsg("invalid ReshardTask fragment size %d", plan.GetFragmentSize())
 	}
-	basis := taskcost.ImportReadBasis(req.GetReadBasisBytes(), memoryBudget)
-	budget := taskcost.NewBudget(basis)
+	budget := taskcost.NewTaskBudget(memoryBudget, req.GetReadBasisBytes())
 	return &reshardPolicy{
 		slot:         max(1, req.GetSlot()),
-		basis:        basis,
+		basis:        budget.BasisBytes(),
 		memoryBudget: memoryBudget,
 		source: sourceSpec{
 			collectionSchema: plan.GetCollectionSchema(),

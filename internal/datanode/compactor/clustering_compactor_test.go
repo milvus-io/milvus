@@ -202,7 +202,7 @@ func (s *ClusteringCompactionTaskSuite) TestCompactionInit() {
 	s.Require().NoError(err)
 	s.Equal(s.task.primaryKeyField, s.task.plan.Schema.Fields[2])
 	s.Equal(false, s.task.isVectorClusteringKey)
-	s.Positive(s.task.readBasis)
+	s.Positive(s.task.budget.BasisBytes())
 	s.Equal(8, s.task.getWorkerPoolSize())
 	s.Equal(8, s.task.mappingPool.Cap())
 }
@@ -392,14 +392,14 @@ func (s *ClusteringCompactionTaskSuite) prepareScalarCompactionWithSmallTarget()
 
 func TestClusteringBucketLayoutIndependentOfBufferBudget(t *testing.T) {
 	task := &clusteringCompactionTask{
-		plan:      &datapb.CompactionPlan{MaxSize: 1 << 30, MaxSegmentRows: 2, PreferSegmentRows: 2},
-		readBasis: 1 << 20,
+		plan:   &datapb.CompactionPlan{MaxSize: 1 << 30, MaxSegmentRows: 2, PreferSegmentRows: 2},
+		budget: taskcost.NewBudget(1 << 20),
 	}
 	task.clusteringKeyField = &schemapb.FieldSchema{DataType: schemapb.DataType_Int64}
 	counts := map[any]int64{int64(1): 1, int64(2): 1, int64(3): 1, int64(4): 1}
 	want := []storage.ScalarFieldValue{storage.NewInt64FieldValue(2), storage.NewInt64FieldValue(4)}
 	require.Equal(t, want, task.scalarBucketBounds(counts))
-	task.readBasis = 1 << 30
+	task.budget = taskcost.NewBudget(1 << 30)
 	require.Equal(t, want, task.scalarBucketBounds(counts))
 }
 
@@ -779,8 +779,8 @@ func (s *ClusteringCompactionTaskSuite) checkMappingRecords(vector bool, ttlCuto
 		s.plan.MaxSize, s.plan.Schema, s.task.compactionParams, s.plan.MaxSegmentRows,
 		PartitionID, CollectionID, "", 100, storage.WithStorageConfig(s.task.compactionParams.StorageConfig))
 	s.Require().NoError(err)
-	s.task.readBasis = 1 << 30
-	writer.setWriteBudget(taskcost.NewBudget(s.task.readBasis).WriteBufferBytes(1))
+	s.task.budget = taskcost.NewBudget(1 << 30)
+	writer.setWriteBudget(s.task.budget.WriteBufferBytes(1))
 	s.Require().NoError(writer.rotateWriter())
 	observer := &clusteringRecordObserver{BinlogRecordWriter: writer.writer.BinlogRecordWriter, captureValues: true}
 	writer.writer = storage.NewBinlogValueWriter(observer, 100)
@@ -817,6 +817,7 @@ func (s *ClusteringCompactionTaskSuite) checkMappingRecords(vector bool, ttlCuto
 	defer buffer.Close()
 
 	s.Require().NoError(s.task.mappingSegment(context.Background(), s.plan.SegmentBinlogs[0]))
+	s.Require().NoError(buffer.output.Wait())
 	s.Empty(observer.rows, "input Record boundaries must not submit underfilled output batches")
 	s.Require().NoError(buffer.Close())
 	expectedRows := 10239
@@ -1163,6 +1164,7 @@ func TestClusterBufferRecordBatches(t *testing.T) {
 					require.Empty(t, observer.rows)
 				}
 			}
+			require.NoError(t, buffer.output.Wait())
 			require.Equal(t, []int{3, 3}, observer.rows)
 			require.GreaterOrEqual(t, buffer.builder.GetMemorySize(), uint64(8192))
 			require.NoError(t, buffer.Close())
@@ -1265,12 +1267,13 @@ func TestClusterBufferOversizedRowAndWriteError(t *testing.T) {
 	record := clusteringTestRecord(t, clusteringWideSchema(), 1, 2)
 	defer record.Release()
 	require.NoError(t, buffer.writeClusterRows(record, &clusterRows{rows: []int{0}}))
+	require.NoError(t, buffer.output.Wait())
 	require.Equal(t, []int{1}, observer.rows)
 	want := errors.New("write record failed")
 	observer.writeError = want
-	require.ErrorIs(t, buffer.writeClusterRows(record, &clusterRows{rows: []int{1}}), want)
-	observer.writeError = nil
+	require.NoError(t, buffer.writeClusterRows(record, &clusterRows{rows: []int{1}}))
 	require.ErrorIs(t, buffer.writeClusterRows(record, &clusterRows{rows: []int{0}}), want, "a failed write must poison the bucket")
+	observer.writeError = nil
 	require.Equal(t, []int{1}, observer.rows, "later rows must not reach the writer")
 	require.ErrorIs(t, buffer.Close(), want)
 	require.Nil(t, buffer.builder)
@@ -1447,6 +1450,7 @@ func TestClusterBufferAccountsForNullColumns(t *testing.T) {
 	for range 33 {
 		require.NoError(t, buffer.writeClusterRows(record, &clusterRows{rows: []int{0}}))
 	}
+	require.NoError(t, buffer.output.Wait())
 	require.NotEmpty(t, observer.rows, "allocated capacity must trigger a batch before payload bytes reach the threshold")
 }
 

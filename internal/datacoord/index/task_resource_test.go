@@ -129,12 +129,12 @@ func TestTaskResource_ScalarSchemaCacheMiss(t *testing.T) {
 func TestTaskResource_IndexFieldLogicalSizeFallsBackSafely(t *testing.T) {
 	paramtable.Init()
 	params := paramtable.Get()
-	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceIndexMemoryFactor.Key, "2"))
+	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceVectorIndexMemoryFactor.Key, "2"))
 	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceMinTaskMemory.Key, "1MB"))
 	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceDefaultCPU.Key, "1"))
 	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceVectorIndexCPU.Key, "8"))
 	t.Cleanup(func() {
-		params.Reset(params.DataCoordCfg.TaskResourceIndexMemoryFactor.Key)
+		params.Reset(params.DataCoordCfg.TaskResourceVectorIndexMemoryFactor.Key)
 		params.Reset(params.DataCoordCfg.TaskResourceMinTaskMemory.Key)
 		params.Reset(params.DataCoordCfg.TaskResourceDefaultCPU.Key)
 		params.Reset(params.DataCoordCfg.TaskResourceVectorIndexCPU.Key)
@@ -207,11 +207,11 @@ func TestTaskResource_IndexFieldLogicalSizeFallsBackSafely(t *testing.T) {
 func TestTaskResource_IndexTextUsesRecordedGroupSize(t *testing.T) {
 	paramtable.Init()
 	params := paramtable.Get()
-	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceIndexMemoryFactor.Key, "2"))
+	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceVectorIndexMemoryFactor.Key, "2"))
 	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceMinTaskMemory.Key, "1MB"))
 	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceDefaultCPU.Key, "1"))
 	t.Cleanup(func() {
-		params.Reset(params.DataCoordCfg.TaskResourceIndexMemoryFactor.Key)
+		params.Reset(params.DataCoordCfg.TaskResourceVectorIndexMemoryFactor.Key)
 		params.Reset(params.DataCoordCfg.TaskResourceMinTaskMemory.Key)
 		params.Reset(params.DataCoordCfg.TaskResourceDefaultCPU.Key)
 	})
@@ -266,7 +266,7 @@ func TestTaskResource_IndexFMIndex(t *testing.T) {
 	fieldSize := taskresource.EstimateFieldSize(mt.Segments.GetSegment(3), taskresource.FixtureSchema(), 102)
 	assert.Positive(t, fieldSize)
 	want := taskresource.FMIndex(EstimateFMIndexBuildPeakBytes(fieldSize, taskresource.BigFixtureRows, idx.IndexParams))
-	assert.Equal(t, taskresource.ClampMemory(EstimateFMIndexBuildPeakBytes(fieldSize, taskresource.BigFixtureRows, idx.IndexParams)), want.Memory)
+	assert.Equal(t, 2*taskresource.ClampMemory(EstimateFMIndexBuildPeakBytes(fieldSize, taskresource.BigFixtureRows, idx.IndexParams)), want.Memory)
 
 	it := bigFixtureIndexTask(mt, im)
 	assert.Equal(t, want, it.GetTaskResource())

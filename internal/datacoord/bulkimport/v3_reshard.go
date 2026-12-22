@@ -80,7 +80,7 @@ func createTask(jc *importV3JobContext, taskID int64, sources []reshardSource) e
 		return err
 	}
 	target := GetSegmentMaxSize(job, jc.indexMeta)
-	decoded := sumDecodedBytes(sources, func(source reshardSource) int64 { return source.decoded })
+	decoded := sumKnownBytes(sources, func(source reshardSource) int64 { return source.decoded })
 	task := newReshardTask(&datapb.ReshardTask{
 		SegmentTargetBytes: target,
 		DecodedBytes:       decoded,

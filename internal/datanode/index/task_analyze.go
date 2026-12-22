@@ -105,7 +105,7 @@ func (at *analyzeTask) PreExecute(ctx context.Context) error {
 	return nil
 }
 
-func buildAnalyzeInfo(req *workerpb.AnalyzeRequest) *clusteringpb.AnalyzeInfo {
+func buildAnalyzeInfo(req *workerpb.AnalyzeRequest, memoryBytes int64) *clusteringpb.AnalyzeInfo {
 	storageConfig := &clusteringpb.StorageConfig{
 		Address:                     req.GetStorageConfig().GetAddress(),
 		AccessKeyID:                 req.GetStorageConfig().GetAccessKeyID(),
@@ -168,9 +168,16 @@ func buildAnalyzeInfo(req *workerpb.AnalyzeRequest) *clusteringpb.AnalyzeInfo {
 		}
 	}
 
+	trainSize := int64(float64(hardware.GetMemoryCount()) * req.GetMaxTrainSizeRatio())
+	minMemory := taskcost.MinTaskMemory()
+	if memoryBytes > 0 {
+		basis := taskcost.NewTaskBudget(memoryBytes, 0).BasisBytes()
+		trainSize = min(trainSize, basis)
+		minMemory = min(minMemory, basis)
+	}
 	return &clusteringpb.AnalyzeInfo{
 		ReadBatchCount:  taskcost.ReadBatchCount(),
-		MinTaskMemory:   taskcost.MinTaskMemory(),
+		MinTaskMemory:   minMemory,
 		ClusterID:       req.GetClusterID(),
 		BuildID:         req.GetTaskID(),
 		CollectionID:    req.GetCollectionID(),
@@ -179,7 +186,7 @@ func buildAnalyzeInfo(req *workerpb.AnalyzeRequest) *clusteringpb.AnalyzeInfo {
 		Dim:             req.GetDim(),
 		StorageConfig:   storageConfig,
 		NumClusters:     req.GetNumClusters(),
-		TrainSize:       int64(float64(hardware.GetMemoryCount()) * req.GetMaxTrainSizeRatio()),
+		TrainSize:       trainSize,
 		MinClusterRatio: req.GetMinClusterSizeRatio(),
 		MaxClusterRatio: req.GetMaxClusterSizeRatio(),
 		MaxClusterSize:  req.GetMaxClusterSize(),
@@ -199,7 +206,7 @@ func (at *analyzeTask) Execute(ctx context.Context) error {
 
 	log.Info(ctx, "Begin to build analyze task")
 
-	analyzeInfo := buildAnalyzeInfo(at.req)
+	analyzeInfo := buildAnalyzeInfo(at.req, at.resource.Memory)
 
 	at.analyze, err = analyzecgowrapper.Analyze(ctx, analyzeInfo, at.pluginContext)
 	if err != nil {

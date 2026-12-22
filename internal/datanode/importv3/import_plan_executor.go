@@ -114,9 +114,8 @@ func executeImportPlan(
 		writerOptions = append(writerOptions, storage.WithCollectFieldLogicalSizes(true))
 	}
 	fragments := plan.GetFragments()
-	basis := taskcost.ImportReadBasis(req.GetReadBasisBytes(), memoryBudget)
 	// Intermediate and final passes run serially, with one output at a time.
-	budget := taskcost.NewBudget(basis)
+	budget := taskcost.NewTaskBudget(memoryBudget, req.GetReadBasisBytes())
 	writeBytes := budget.WriteBufferBytes(1)
 	writerOptions = append(writerOptions, storage.WithBufferSize(writeBytes))
 	// Only one fan-in group is open at a time, including on intermediate passes.

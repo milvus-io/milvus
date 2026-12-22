@@ -78,9 +78,11 @@ func Sort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordReader
 	phaseStart := time.Now()
 	var fetchCost time.Duration
 	for _, r := range rr {
+		input := NewRecordIterator(r)
+		defer input.Release()
 		for {
 			fetchStart := time.Now()
-			rec, err := r.Next()
+			rec, err := input.Next()
 			fetchCost += time.Since(fetchStart)
 			if err == nil {
 				rec.Retain()
@@ -354,6 +356,7 @@ func MergeSort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordR
 
 	rb := NewRecordBuilder(schema)
 	defer rb.Release()
+
 	outputColumns := make([][]arrow.Array, len(rr))
 	for i := range outputColumns {
 		outputColumns[i] = make([]arrow.Array, len(rb.fields))
@@ -416,10 +419,7 @@ func MergeSort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordR
 		if err := extractKeys(ri); err != nil {
 			return err
 		}
-		for fi, field := range rb.fields {
-			outputColumns[ri][fi] = rec.Column(field.FieldID)
-		}
-		return nil
+		return rb.resolveSelectedColumns(rec, outputColumns[ri])
 	}
 
 	// compareKeys orders two rows that are both currently live in the heap.
@@ -481,11 +481,29 @@ func MergeSort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordR
 		}
 	}
 
+	var output RecordOutput
+	defer output.Wait()
+	lineage, _ := rw.(interface{ RecordSourceRow(readerIndex int) })
+	type sourceRun struct {
+		reader, rows int
+	}
+	var sources []sourceRun
 	writeRecord := func() error {
 		rec := rb.Build()
 		defer rec.Release()
 		if rec.Len() > 0 {
-			return rw.Write(rec)
+			batchSources := sources
+			sources = nil
+			return output.Write(rec, func(record Record) error {
+				if lineage != nil {
+					for _, source := range batchSources {
+						for range source.rows {
+							lineage.RecordSourceRow(source.reader)
+						}
+					}
+				}
+				return rw.Write(record)
+			})
 		}
 		return nil
 	}
@@ -541,37 +559,59 @@ func MergeSort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordR
 		hasLast = true
 	}
 
-	// A compaction writer may need the input of each row in its next batch.
-	// Report emission, not predicate evaluation: seedNext reads one head ahead
-	// per reader, which need not land in the output currently being written.
-	lineage, _ := rw.(interface{ RecordSourceRow(readerIndex int) })
+	// Consume a run from the same reader until its next row would follow a
+	// competing reader's head. Preserve stable ordering and evaluate each
+	// predicate exactly once, including rows filtered out within the run.
+	var selected []int
 	for h.len() > 0 {
 		idx := h.pop()
-
-		if hasLast && compareWithLast(idx) < 0 {
-			return 0, merr.WrapErrDataIntegrityMsg(
-				"input record is not sorted by the merge key: reader %d record %d row %d out of order, merge key fields %v",
-				idx.ri, recNo[idx.ri], idx.i, sortedByFieldIDs)
+		ri := int(idx.ri)
+		r := recs[ri]
+		selected = selected[:0]
+		for pos[ri] < int32(r.Len()) {
+			row := rowIndex{ri: idx.ri, i: pos[ri]}
+			if row.i != idx.i {
+				if h.len() > 0 && h.less(h.items[0], row) {
+					break
+				}
+				if !predicate(r, ri, int(row.i)) {
+					pos[ri]++
+					continue
+				}
+			}
+			if hasLast && compareWithLast(row) < 0 {
+				return 0, merr.WrapErrDataIntegrityMsg(
+					"input record is not sorted by the merge key: reader %d record %d row %d out of order, merge key fields %v",
+					ri, recNo[ri], row.i, sortedByFieldIDs)
+			}
+			saveLast(row)
+			selected = append(selected, int(row.i))
+			pos[ri]++
 		}
-		saveLast(idx)
 
-		if err := rb.appendColumns(outputColumns[idx.ri], int(idx.i), int(idx.i)+1); err != nil {
-			return 0, err
-		}
-		if lineage != nil {
-			lineage.RecordSourceRow(int(idx.ri))
-		}
-		numRows++
-
-		// Capacity includes validity bits, offsets and allocated vector space.
-		if rb.GetMemorySize() >= batchSize {
-			if err := writeRecord(); err != nil {
+		for rows := selected; len(rows) > 0; {
+			remaining := batchSize - min(batchSize, rb.GetMemorySize())
+			n, err := rb.selectedRowsWithin(outputColumns[ri], rows, remaining)
+			if err != nil {
 				return 0, err
 			}
+			if n > 0 {
+				if err := rb.appendSelectedColumns(outputColumns[ri], rows[:n]); err != nil {
+					return 0, err
+				}
+				if lineage != nil {
+					sources = append(sources, sourceRun{reader: ri, rows: n})
+				}
+				numRows += n
+				rows = rows[n:]
+			}
+			if len(rows) > 0 || rb.GetMemorySize() >= batchSize {
+				if err := writeRecord(); err != nil {
+					return 0, err
+				}
+			}
 		}
-
-		pos[idx.ri]++
-		if err := seedNext(int(idx.ri)); err != nil {
+		if err := seedNext(ri); err != nil {
 			return 0, err
 		}
 	}
@@ -583,5 +623,8 @@ func MergeSort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordR
 		}
 	}
 
+	if err := output.Wait(); err != nil {
+		return 0, err
+	}
 	return numRows, nil
 }

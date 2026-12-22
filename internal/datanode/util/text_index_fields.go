@@ -96,12 +96,18 @@ func (columns SortedTextColumns) Release() {
 }
 
 // ReadBatchBytes shares the read basis only among fields that need storage.
-func (columns SortedTextColumns) ReadBatchBytes(logs []*datapb.FieldBinlog, fields []*schemapb.FieldSchema, basis int64, concurrency int) int64 {
+func (columns SortedTextColumns) ReadBatchBytes(logs []*datapb.FieldBinlog, fields []*schemapb.FieldSchema, memoryBytes, basis int64, concurrency int) int64 {
 	var stored []*schemapb.FieldSchema
 	for _, field := range fields {
 		if columns[field.GetFieldID()] == nil {
 			stored = append(stored, field)
 		}
+	}
+	if len(stored) == 0 {
+		return 0
+	}
+	if memoryBytes > 0 {
+		return taskcost.NewTaskBudget(memoryBytes, basis).ReadBatchBytes(min(concurrency, len(stored)))
 	}
 	return taskcost.FieldReadBatchBytes(logs, stored, basis, concurrency)
 }

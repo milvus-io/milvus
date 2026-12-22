@@ -57,7 +57,7 @@ type importTaskV3 struct {
 
 func NewImportTaskV3(p *datapb.ImportTaskV3, importMeta ImportMeta, mt *meta.Meta, alloc allocator.Allocator) *importTaskV3 {
 	t := &importTaskV3{
-		sourceBytes: sumDecodedBytes(p.GetFragments(), (*importv3pb.FragmentRef).GetLogicalBytes),
+		sourceBytes: sumKnownBytes(p.GetFragments(), (*importv3pb.FragmentRef).GetLogicalBytes),
 		importMeta:  importMeta,
 		meta:        mt,
 		alloc:       alloc,
