@@ -29,7 +29,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v2/milvuspb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	metastoremocks "github.com/milvus-io/milvus/internal/metastore/mocks"
@@ -101,9 +103,10 @@ func waitForError(t *testing.T, ch <-chan error, desc string) error {
 }
 
 // runWithGrpcReCallRetry mirrors distributed MixCoord client ReCall retry behavior
-// (internal/util/grpcclient/client.go:656-662): it retries only when the status or
-// reconstructed error is marked retriable.
-func runWithGrpcReCallRetry(maxAttempts int, fn func() error) (int, error) {
+// (internal/util/grpcclient/client.go:656-662): it serializes status through protobuf
+// wire round-trip and retries only when the reconstructed error is marked retriable.
+func runWithGrpcReCallRetry(t *testing.T, maxAttempts int, fn func() error) (int, error) {
+	t.Helper()
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		lastErr = fn()
@@ -111,7 +114,11 @@ func runWithGrpcReCallRetry(maxAttempts int, fn func() error) (int, error) {
 			return attempt, nil
 		}
 		status := merr.Status(lastErr)
-		if !status.GetRetriable() && !merr.IsRetryableErr(merr.Error(status)) {
+		raw, err := proto.Marshal(status)
+		require.NoError(t, err)
+		var wireStatus commonpb.Status
+		require.NoError(t, proto.Unmarshal(raw, &wireStatus))
+		if !wireStatus.GetRetriable() && !merr.IsRetryableErr(merr.Error(&wireStatus)) {
 			return attempt, lastErr
 		}
 	}
@@ -284,6 +291,25 @@ func TestBroadcastDropPartitionLoadCheck(t *testing.T) {
 		bapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
 	})
 
+	t.Run("fails_closed_on_non_retriable_status_error_unchanged", func(t *testing.T) {
+		core, mixCoord, bapi, recorder := setupCore(t, false)
+		nonRetriableErr := merr.WrapErrIoFailedReason("storage metadata read failed")
+		mixCoord.EXPECT().ShowLoadPartitions(mock.Anything, mock.Anything).Return(&querypb.ShowPartitionsResponse{
+			Status: merr.Status(nonRetriableErr),
+		}, nil).Once()
+
+		attempts, err := runWithGrpcReCallRetry(t, 3, func() error {
+			return core.broadcastDropPartition(context.Background(), dropReq("p1"))
+		})
+		require.ErrorIs(t, err, merr.ErrIoFailed)
+		assert.False(t, errors.Is(err, merr.ErrCollectionDDLConflict))
+		assert.False(t, merr.IsRetryableErr(err))
+		assert.False(t, merr.Status(err).GetRetriable())
+		assert.Equal(t, 1, attempts)
+		require.Equal(t, [][]message.ResourceKey{expectedCollectionResourceKeys(dbName, collName)}, recorder.snapshot())
+		bapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
+	})
+
 	t.Run("fails_closed_on_retryable_status_error_without_wrapping_retryable_sentinel", func(t *testing.T) {
 		retryableCases := []struct {
 			name        string
@@ -314,41 +340,47 @@ func TestBroadcastDropPartitionLoadCheck(t *testing.T) {
 					Status: merr.Status(tc.err),
 				}, nil).Once()
 
-				err := core.broadcastDropPartition(context.Background(), dropReq("p1"))
-				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+				attempts, err := runWithGrpcReCallRetry(t, 3, func() error {
+					return core.broadcastDropPartition(context.Background(), dropReq("p1"))
+				})
+				require.ErrorIs(t, err, merr.ErrCollectionDDLConflict)
 				assert.False(t, errors.Is(err, merr.ErrServiceInternal))
+				assert.False(t, errors.Is(err, merr.ErrParameterInvalid))
 				assert.False(t, errors.Is(err, tc.err), "must not %%w-wrap retryable sentinel")
-				assert.Equal(t, int32(1100), merr.Code(err))
+				assert.Equal(t, int32(113), merr.Code(err))
 				assert.Equal(t, merr.SystemError, merr.GetErrorType(err))
 				assert.ErrorContains(t, err, tc.wantContain)
 				assert.False(t, merr.IsRetryableErr(err))
 				status := merr.Status(err)
+				assert.Equal(t, int32(113), status.GetCode())
 				assert.False(t, status.GetRetriable())
-				assert.False(t, merr.IsRetryableErr(merr.Error(status)))
+				wireErr := merr.Error(status)
+				assert.ErrorIs(t, wireErr, merr.ErrCollectionDDLConflict)
+				assert.False(t, merr.IsRetryableErr(wireErr))
+				assert.Equal(t, 1, attempts)
 				require.Equal(t, [][]message.ResourceKey{expectedCollectionResourceKeys(dbName, collName)}, recorder.snapshot())
 				bapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
 			})
 		}
 	})
 
-	t.Run("fails_closed_when_mixcoord_nil_non_retriable", func(t *testing.T) {
-		core, _, bapi, recorder := setupCore(t, false)
-		core.mixCoord = nil
+	t.Run("fails_fast_before_lock_when_mixcoord_nil", func(t *testing.T) {
+		metaMock := rootcoordmocks.NewIMetaTable(t)
+		recorder := &resourceKeyRecorder{}
+		patch := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
+			func(_ context.Context, rks ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+				recorder.record(rks)
+				return nil, errors.New("lock must not be acquired when mixCoord is nil")
+			},
+		).Build()
+		t.Cleanup(func() { patch.UnPatch() })
 
-		attempts, err := runWithGrpcReCallRetry(3, func() error {
-			return core.broadcastDropPartition(context.Background(), dropReq("p1"))
-		})
-		require.ErrorIs(t, err, merr.ErrParameterInvalid)
-		assert.False(t, errors.Is(err, merr.ErrServiceNotReady))
-		assert.False(t, errors.Is(err, merr.ErrServiceInternal))
-		assert.Equal(t, merr.SystemError, merr.GetErrorType(err))
+		core := &Core{meta: metaMock, mixCoord: nil}
+		err := core.broadcastDropPartition(context.Background(), dropReq("p1"))
+		require.ErrorIs(t, err, merr.ErrServiceNotReady)
 		assert.ErrorContains(t, err, "mixCoord is not initialized")
-		assert.False(t, merr.IsRetryableErr(err))
-		assert.False(t, merr.Status(err).GetRetriable())
-		assert.False(t, merr.IsRetryableErr(merr.Error(merr.Status(err))))
-		assert.Equal(t, 1, attempts)
-		require.Equal(t, [][]message.ResourceKey{expectedCollectionResourceKeys(dbName, collName)}, recorder.snapshot())
-		bapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
+		assert.Empty(t, recorder.snapshot())
+		metaMock.AssertNotCalled(t, "GetCollectionByName", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 	})
 
 	t.Run("rejects_default_partition", func(t *testing.T) {
@@ -473,7 +505,7 @@ func TestBroadcastDropPartitionRenameAndAlterAliasBarriers(t *testing.T) {
 		}
 		resCh := make(chan retryResult, 1)
 		go func() {
-			attempts, err := runWithGrpcReCallRetry(3, func() error {
+			attempts, err := runWithGrpcReCallRetry(t, 3, func() error {
 				return core.broadcastDropPartition(ctx, &milvuspb.DropPartitionRequest{
 					DbName:         "", // empty DB normalizes to "default"
 					CollectionName: aliasName,
@@ -498,8 +530,10 @@ func TestBroadcastDropPartitionRenameAndAlterAliasBarriers(t *testing.T) {
 			require.FailNow(t, "timed out waiting for alter_alias retry result")
 		}
 
-		require.ErrorIs(t, res.err, merr.ErrParameterInvalid)
+		require.ErrorIs(t, res.err, merr.ErrCollectionDDLConflict)
+		assert.Equal(t, int32(113), merr.Code(res.err))
 		assert.False(t, errors.Is(res.err, merr.ErrServiceInternal))
+		assert.False(t, errors.Is(res.err, merr.ErrParameterInvalid))
 		assert.Equal(t, merr.SystemError, merr.GetErrorType(res.err))
 		assert.False(t, merr.IsRetryableErr(res.err))
 		assert.False(t, merr.Status(res.err).GetRetriable())
@@ -590,7 +624,7 @@ func TestBroadcastDropPartitionRenameAndAlterAliasBarriers(t *testing.T) {
 		}
 		resCh := make(chan retryResult, 1)
 		go func() {
-			attempts, err := runWithGrpcReCallRetry(3, func() error {
+			attempts, err := runWithGrpcReCallRetry(t, 3, func() error {
 				return core.broadcastDropPartition(ctx, &milvuspb.DropPartitionRequest{
 					DbName:         util.DefaultDBName,
 					CollectionName: "coll_a",
@@ -615,8 +649,10 @@ func TestBroadcastDropPartitionRenameAndAlterAliasBarriers(t *testing.T) {
 			require.FailNow(t, "timed out waiting for drop+recreate retry result")
 		}
 
-		require.ErrorIs(t, res.err, merr.ErrParameterInvalid)
+		require.ErrorIs(t, res.err, merr.ErrCollectionDDLConflict)
+		assert.Equal(t, int32(113), merr.Code(res.err))
 		assert.False(t, errors.Is(res.err, merr.ErrServiceInternal))
+		assert.False(t, errors.Is(res.err, merr.ErrParameterInvalid))
 		assert.Equal(t, merr.SystemError, merr.GetErrorType(res.err))
 		assert.False(t, merr.IsRetryableErr(res.err))
 		assert.False(t, merr.Status(res.err).GetRetriable())
@@ -769,15 +805,17 @@ func TestBroadcastDropPartitionRenameAndAlterAliasBarriers(t *testing.T) {
 		mixCoord := mocks.NewMixCoord(t)
 		core := &Core{meta: metaMock, mixCoord: mixCoord}
 
-		attempts, err := runWithGrpcReCallRetry(3, func() error {
+		attempts, err := runWithGrpcReCallRetry(t, 3, func() error {
 			return core.broadcastDropPartition(context.Background(), &milvuspb.DropPartitionRequest{
 				DbName:         util.DefaultDBName,
 				CollectionName: aliasName,
 				PartitionName:  "p1",
 			})
 		})
-		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorIs(t, err, merr.ErrCollectionDDLConflict)
+		assert.Equal(t, int32(113), merr.Code(err))
 		assert.False(t, errors.Is(err, merr.ErrServiceInternal))
+		assert.False(t, errors.Is(err, merr.ErrParameterInvalid))
 		assert.Equal(t, merr.SystemError, merr.GetErrorType(err))
 		assert.False(t, merr.IsRetryableErr(err))
 		assert.False(t, merr.Status(err).GetRetriable())
@@ -868,16 +906,18 @@ func TestBroadcastDropPartitionRenameAndAlterAliasBarriers(t *testing.T) {
 
 		core := &Core{meta: metaMock, mixCoord: mixCoord}
 
-		attempts, err := runWithGrpcReCallRetry(3, func() error {
+		attempts, err := runWithGrpcReCallRetry(t, 3, func() error {
 			return core.broadcastDropPartition(ctx, &milvuspb.DropPartitionRequest{
 				DbName:         util.DefaultDBName,
 				CollectionName: aliasName,
 				PartitionName:  "p1",
 			})
 		})
-		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorIs(t, err, merr.ErrCollectionDDLConflict)
+		assert.Equal(t, int32(113), merr.Code(err))
 		assert.False(t, errors.Is(err, merr.ErrServiceNotReady))
 		assert.False(t, errors.Is(err, merr.ErrServiceInternal))
+		assert.False(t, errors.Is(err, merr.ErrParameterInvalid))
 		assert.Equal(t, merr.SystemError, merr.GetErrorType(err))
 		assert.ErrorContains(t, err, "querycoord restarting")
 		assert.False(t, merr.IsRetryableErr(err))
@@ -1089,8 +1129,10 @@ func TestStartBroadcastWithAliasOrCollectionLockEdgeCases(t *testing.T) {
 
 		core := &Core{meta: metaMock}
 		_, _, _, err := core.startBroadcastWithAliasOrCollectionLock(context.Background(), util.DefaultDBName, "alias_x")
-		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorIs(t, err, merr.ErrCollectionDDLConflict)
+		assert.Equal(t, int32(113), merr.Code(err))
 		assert.False(t, errors.Is(err, merr.ErrServiceInternal))
+		assert.False(t, errors.Is(err, merr.ErrParameterInvalid))
 		assert.Equal(t, merr.SystemError, merr.GetErrorType(err))
 		assert.False(t, merr.IsRetryableErr(err))
 		assert.False(t, merr.Status(err).GetRetriable())

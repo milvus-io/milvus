@@ -683,6 +683,10 @@ func WrapErrCollectionSchemaMisMatch(collection any, msg ...string) error {
 	return err
 }
 
+func WrapErrCollectionDDLConflictMsg(format string, args ...any) error {
+	return wrapMsg(ErrCollectionDDLConflict, format, args...)
+}
+
 func WrapErrAliasNotFound(db any, alias any, msg ...string) error {
 	err := wrapFields(ErrAliasNotFound,
 		value("database", db),

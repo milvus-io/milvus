@@ -37,6 +37,9 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 	if in.GetPartitionName() == Params.CommonCfg.DefaultPartitionName.GetValue() {
 		return merr.WrapErrParameterInvalidMsg("default partition cannot be deleted")
 	}
+	if c.mixCoord == nil {
+		return merr.WrapErrServiceNotReadyMsg("mixCoord is not initialized")
+	}
 
 	broadcaster, collMeta, dbName, err := c.startBroadcastWithAliasOrCollectionLock(ctx, in.GetDbName(), in.GetCollectionName())
 	if err != nil {
@@ -59,9 +62,6 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 	// Once target collection identity has been resolved, never return a retriable
 	// error here: grpcclient.ReCall would automatically resend DropPartition after
 	// lock release and could re-resolve an alias to a different collection.
-	if c.mixCoord == nil {
-		return merr.WrapErrAsSysError(merr.WrapErrParameterInvalidMsg("failed to check partition load status: mixCoord is not initialized"))
-	}
 	resp, err := c.mixCoord.ShowLoadPartitions(ctx, &querypb.ShowPartitionsRequest{
 		CollectionID: collMeta.CollectionID,
 		PartitionIDs: []int64{partID},
@@ -71,7 +71,7 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 			if merr.IsRetryableErr(err) {
 				// Preserve the cause message text without %w/wrapInner wrapping the
 				// retryable sentinel so merr.IsRetryableErr and merr.Status stay non-retriable.
-				return merr.WrapErrAsSysError(merr.WrapErrParameterInvalidMsg("failed to check partition load status: %s", err.Error()))
+				return merr.WrapErrCollectionDDLConflictMsg("failed to check partition load status after resolving target collection; refusing automatic retry: %s", err.Error())
 			}
 			return err
 		}
