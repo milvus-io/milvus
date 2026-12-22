@@ -126,17 +126,22 @@ func TestCommitBumpV3MaterializationHappyPath(t *testing.T) {
 			assert.Equal(t, "parquet", updates.ColumnGroups[0].Format)
 			require.Len(t, updates.ColumnGroups[0].Files, 1)
 			assert.Equal(t, "cg/9001", updates.ColumnGroups[0].Files[0].Path)
+			assert.Equal(t, []packed.VoeGroup{{Fields: []int64{materializationOutputFID}, Files: []string{basePath + "/_voe/backfill.voe"}}}, updates.VoeGroups)
 			return meta.MockManifestUpdateResult(newManifest, updates), nil
 		},
 	).Build()
 	defer commit.UnPatch()
 
 	task := newMaterializationTask(mt, dm.compactionTaskMeta, 7)
-	ids, err := task.commitBumpV3Materialization(context.Background(), materializationResult(&datapb.Statistics{
+	result := materializationResult(&datapb.Statistics{
 		InsertBinlogSize:  256,
 		InsertBinlogCount: 1,
 		StatsBinlogSize:   64,
-	}))
+	})
+	result.Segments[0].ManifestDelta.VoeGroups = []*datapb.ManifestVoeGroup{
+		{Fields: []int64{materializationOutputFID}, Files: []string{basePath + "/_voe/backfill.voe"}},
+	}
+	ids, err := task.commitBumpV3Materialization(context.Background(), result)
 	require.NoError(t, err)
 	require.Equal(t, []UniqueID{materializationSegmentID}, ids)
 

@@ -577,6 +577,7 @@ func (t *BumpSchemaVersionTask) commitBumpV3Materialization(ctx context.Context,
 			Type: meta.ManifestMutationCommitUpdates,
 			Updates: &packed.ManifestUpdates{
 				ColumnGroups: packed.ColumnGroupEntriesFromProto(delta.GetColumnGroups()),
+				VoeGroups:    packed.VoeGroupsFromProto(delta.GetVoeGroups()),
 				Stats:        packed.StatEntriesFromProto(delta.GetStats()),
 			},
 		},

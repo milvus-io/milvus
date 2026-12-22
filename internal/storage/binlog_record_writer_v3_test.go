@@ -224,6 +224,16 @@ func TestSortVoeSlicedStructArrayValidityAndOffsets(t *testing.T) {
 	sliced := array.NewSlice(arrays, 1, 4)
 	defer sliced.Release()
 	rec := &compositeRecord{index: map[FieldID]int16{child: 0}, recs: []arrow.Array{sliced}}
+	sibling := &schemapb.FieldSchema{FieldID: 202, DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64}
+	backfill, err := NewBackfillVoeWriter(&schemapb.CollectionSchema{StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+		FieldID: parent, Nullable: true, Fields: []*schemapb.FieldSchema{sibling, field},
+	}}}, []*schemapb.FieldSchema{field}, "", nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, backfill.Append(rec))
+	require.Equal(t, []FieldID{child}, backfill.fields)
+	require.Len(t, backfill.streams, 1)
+	require.Equal(t, []byte{1}, backfill.streams[0].Bitmap)
+	require.Equal(t, 2, backfill.streams[0].BitCount)
 	var offsets []int64
 	for range 2 {
 		require.NoError(t, w.Append(rec))

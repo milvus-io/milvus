@@ -263,6 +263,37 @@ TEST_F(VoeColumnTest, ReopenPlansStructOffsetsOnlyForChangedParent) {
     EXPECT_TRUE(rebuilds(Bind({101, 200})));
 }
 
+TEST_F(VoeColumnTest, BackfilledChildRetainsParentAndOldSnapshot) {
+    BindArrays();
+    WriteArrays();
+    const auto old = columns.at(FieldId(202));
+    const auto child = (dir.get() / "child.voe").string();
+    const uint8_t valid[] = {0x07};
+    const int64_t boundaries[] = {0, 1, 1, 3};
+    const storage::VoeFileWriter::Input streams[] = {
+        {"validity/202", 3, valid, nullptr},
+        {"offsets/202", 4, nullptr, boundaries}};
+    storage::VoeFileWriter::Write(
+        GetDefaultArrowFileSystem(), child, nullptr, streams);
+    proto.set_manifest_path(R"({"base_path":"s","ver":4})");
+    Bind({101, 200}, child);
+    const auto updated = columns.at(FieldId(202));
+    EXPECT_TRUE(updated->SameRoot(*old));
+    EXPECT_TRUE(updated->SameRoot(*columns.at(FieldId(201))));
+    const VoeColumn::Domain elements{1, 3};
+    EXPECT_EQ(updated->ReadArrayLengths(nullptr, Range{0, 4}),
+              (std::vector<int64_t>{2, -1, 0, 1}));
+    EXPECT_EQ(updated->ReadArrayLengths(nullptr, Range{0, 3}, elements),
+              (std::vector<int64_t>{1, 0, 2}));
+    EXPECT_EQ(old->ReadArrayLengths(nullptr, Range{0, 3}, elements),
+              (std::vector<int64_t>{2, -1, 0}));
+    Bind({101}, child);
+    const auto legacy = columns.at(FieldId(202));
+    EXPECT_FALSE(legacy->ReadStructOffsets(nullptr, 4));
+    EXPECT_EQ(legacy->ReadArrayLengths(nullptr, Range{0, 3}, elements),
+              (std::vector<int64_t>{1, 0, 2}));
+}
+
 TEST_F(VoeColumnTest, ArrayRightBoundaryFailureDiscardsBatch) {
     BindArrays();
     WriteArrays();

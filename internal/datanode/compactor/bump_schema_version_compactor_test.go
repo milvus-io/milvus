@@ -448,8 +448,10 @@ func schemaBumpBaseFields() []*schemapb.FieldSchema {
 }
 
 func (s *BumpSchemaVersionCompactionTaskSuite) initSegBufferForSchemaBumpWithFields(segID int64, fields []*schemapb.FieldSchema, fillValue func(int, map[int64]interface{})) {
-	schema := &schemapb.CollectionSchema{Fields: fields}
+	s.initSegBufferForSchemaBumpWithSchema(segID, &schemapb.CollectionSchema{Fields: fields}, fillValue)
+}
 
+func (s *BumpSchemaVersionCompactionTaskSuite) initSegBufferForSchemaBumpWithSchema(segID int64, schema *schemapb.CollectionSchema, fillValue func(int, map[int64]interface{})) {
 	// Create allocator for MultiSegmentWriter
 	// Use segID as the starting point for segmentID allocation to ensure consistent paths
 	segIDAlloc := allocator.NewLocalAllocator(segID, math.MaxInt64)
@@ -544,6 +546,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) materializeAdditiveManifest(segme
 	s.Require().NotEmpty(delta.GetColumnGroups())
 	manifest, err := packed.CommitManifestUpdates(segment.GetBaseManifest(), s.task.compactionParams.StorageConfig, &packed.ManifestUpdates{
 		ColumnGroups: packed.ColumnGroupEntriesFromProto(delta.GetColumnGroups()),
+		VoeGroups:    packed.VoeGroupsFromProto(delta.GetVoeGroups()),
 		Stats:        packed.StatEntriesFromProto(delta.GetStats()),
 	})
 	s.Require().NoError(err)
@@ -568,6 +571,14 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestAdditiveReconciliationPersist
 	s.EqualValues(3, segment.GetNumOfRows())
 	manifest := s.materializeAdditiveManifest(segment)
 	s.NotEqual(segment.GetBaseManifest(), manifest)
+	groups, err := packed.GetManifestVoeGroups(manifest, s.task.compactionParams.StorageConfig)
+	s.Require().NoError(err)
+	s.Require().Len(groups, 1)
+	s.Equal([]int64{ordinaryFieldID}, groups[0].Fields)
+	s.Require().Len(groups[0].Files, 1)
+	before, err := packed.GetManifestVoeGroups(segment.GetBaseManifest(), s.task.compactionParams.StorageConfig)
+	s.Require().NoError(err)
+	s.Empty(before)
 	s.Require().Len(segment.GetInsertLogs(), 1)
 	s.EqualValues(ordinaryFieldID, segment.GetInsertLogs()[0].GetFieldID())
 	s.EqualValues(3, segment.GetInsertLogs()[0].GetBinlogs()[0].GetEntriesNum())
@@ -576,6 +587,20 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestAdditiveReconciliationPersist
 	fields, err := packed.GetManifestFieldIDs(manifest, s.task.compactionParams.StorageConfig)
 	s.Require().NoError(err)
 	s.Contains(fields, ordinaryFieldID)
+}
+
+func (s *BumpSchemaVersionCompactionTaskSuite) TestAdditiveVoeFailureAbortsPublication() {
+	s.task.plan.Schema.Functions = nil
+	s.task.plan.Schema.Fields = append(s.task.plan.Schema.Fields[:4], &schemapb.FieldSchema{
+		FieldID: 103, Name: "added_nullable", DataType: schemapb.DataType_Int64, Nullable: true,
+	})
+	s.prepareBumpSchemaVersionCompaction()
+	fault := merr.SegcoreError(int32(merr.CodeFileWriteFailed), "injected VOE write failure")
+	patch := mockey.Mock(packed.WriteVoeFile).Return(fault).Build()
+	defer patch.UnPatch()
+	result, err := s.task.Compact()
+	s.ErrorIs(err, fault)
+	s.Nil(result)
 }
 
 func (s *BumpSchemaVersionCompactionTaskSuite) TestAdditiveReconciliationPersistsOrdinaryDefaultField() {
@@ -690,6 +715,48 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestAdditiveReconciliationPersist
 	s.Equal(3, column.NullN())
 }
 
+func (s *BumpSchemaVersionCompactionTaskSuite) TestBackfillVoeAddsChildWithoutRewritingParent() {
+	child := func(id int64, name string, nullable bool) *schemapb.FieldSchema {
+		return &schemapb.FieldSchema{
+			FieldID: id, Name: name, DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
+			ElementNullable: nullable, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}},
+		}
+	}
+	old := child(201, "items[old]", false)
+	added := child(202, "items[added]", true)
+	s.task.plan.Schema = &schemapb.CollectionSchema{Fields: schemaBumpBaseFields(), StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+		FieldID: 200, Name: "items", Fields: []*schemapb.FieldSchema{old, added},
+	}}}
+	s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).Return(nil).Maybe()
+	original := &schemapb.CollectionSchema{Fields: schemaBumpBaseFields(), StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+		FieldID: 200, Name: "items", Fields: []*schemapb.FieldSchema{old},
+	}}}
+	s.initSegBufferForSchemaBumpWithSchema(100, original, func(i int, value map[int64]interface{}) {
+		value[201] = &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{
+			LongData: &schemapb.LongArray{Data: []int64{1, 2}[:i]},
+		}}
+	})
+	s.finishBumpSchemaVersionSegment()
+	source := s.task.plan.SegmentBinlogs[0]
+	cfg := s.task.compactionParams.StorageConfig
+	before, err := packed.GetManifestVoeGroups(source.GetManifest(), cfg)
+	s.Require().NoError(err)
+	s.Require().Len(before, 1)
+	parent := before[0]
+	s.Equal([]int64{200}, parent.Fields)
+	s.Require().Len(parent.Files, 1)
+	result, err := s.task.Compact()
+	s.Require().NoError(err)
+	manifest := s.materializeAdditiveManifest(result.GetSegments()[0])
+	groups, err := packed.GetManifestVoeGroups(manifest, cfg)
+	s.Require().NoError(err)
+	s.Require().Len(groups, 2)
+	s.Equal(parent, groups[0])
+	s.Equal([]int64{202}, groups[1].Fields)
+	s.Require().Len(groups[1].Files, 1)
+	s.NotEqual(parent.Files[0], groups[1].Files[0])
+}
+
 func (s *BumpSchemaVersionCompactionTaskSuite) TestAdditiveReconciliationPersistsNullableStructChildren() {
 	const structFieldID = int64(200)
 	children := []*schemapb.FieldSchema{
@@ -751,6 +818,10 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestAdditiveReconciliationPersist
 	manifestFields, err := packed.GetManifestFieldIDs(manifest, s.task.compactionParams.StorageConfig)
 	s.Require().NoError(err)
 	s.NotContains(manifestFields, structFieldID)
+	groups, err := packed.GetManifestVoeGroups(manifest, s.task.compactionParams.StorageConfig)
+	s.Require().NoError(err)
+	s.Require().Len(groups, 1)
+	s.Equal([]int64{structFieldID}, groups[0].Fields)
 	for _, child := range children {
 		s.Contains(manifestFields, child.GetFieldID())
 		s.EqualValues(3, segment.GetStats().GetNullCounts()[child.GetFieldID()])
