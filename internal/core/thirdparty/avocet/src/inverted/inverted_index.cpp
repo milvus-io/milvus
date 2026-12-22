@@ -365,16 +365,13 @@ KeyName() {
 bool
 ValidStats(const inverted::ComponentStats& stats) {
     const auto& info = stats.info;
-    const auto valid = [](const inverted::ComponentFormat& format) {
-        return !format.id.empty() && format.version != 0;
-    };
     return info.row_count <= (uint64_t{1} << 32) && stats.directory_bytes &&
            stats.directory_bytes <= INT64_MAX &&
            stats.dictionary_bytes <= INT64_MAX &&
            stats.posting_bytes <= INT64_MAX &&
-           stats.position_bytes <= INT64_MAX && valid(info.dictionary_format) &&
-           valid(info.posting_format) &&
-           (info.position_format ? valid(*info.position_format)
+           stats.position_bytes <= INT64_MAX &&
+           info.dictionary_format.Valid() && info.posting_format.Valid() &&
+           (info.position_format ? info.position_format->Valid()
                                  : stats.position_bytes == 0);
 }
 
@@ -396,7 +393,7 @@ ReadStats(const Properties& m) {
         Number(m, "avocet.posting_bytes"),
         Number(m, "avocet.position_bytes")};
     if (m.contains("avocet.position") || m.contains("avocet.position_version"))
-        stats.info.position_format = inverted::ComponentFormat{
+        stats.info.position_format = internal::ComponentFormat{
             Required(m, "avocet.position"),
             Number<uint32_t>(m, "avocet.position_version")};
     if (!ValidStats(stats))

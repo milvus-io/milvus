@@ -5,21 +5,11 @@
 
 #include <cstdint>
 #include <functional>
-#include <memory>
 
+#include "avocet/component.h"
 #include "avocet/index_file.h"
 
 namespace avocet::inverted {
-
-/** @brief Immutable plaintext range supplied to a backend by the file reader.
- * The stream owns its backing storage. CRC32C covers exactly this range.
- */
-struct FileRange {
-    std::shared_ptr<milvus::InputStream> input;
-    uint64_t offset;
-    uint64_t length;
-    uint32_t crc32c;
-};
 
 // Ordinals are persisted in the file footer as one-based component IDs.
 enum class ComponentKind : uint8_t {

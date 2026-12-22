@@ -18,31 +18,22 @@ class BuildSerializer;
 
 /** @brief The ranges available to an inverted backend. */
 struct Components {
-    FileRange index_directory;
-    FileRange dictionary;
-    FileRange postings;
+    internal::FileRange index_directory;
+    internal::FileRange dictionary;
+    internal::FileRange postings;
 
     // Required exactly when the directory declares positions, even if empty.
-    std::optional<FileRange> positions;
+    std::optional<internal::FileRange> positions;
     // The inverted family handles validity before backend dispatch.
-    std::optional<FileRange> validity = std::nullopt;
-};
-
-/** @brief Owned component format identifier. Versions start at one. */
-struct ComponentFormat {
-    std::string id;
-    uint32_t version = 0;
-
-    bool
-    operator==(const ComponentFormat&) const = default;
+    std::optional<internal::FileRange> validity = std::nullopt;
 };
 
 struct IndexInfo {
     uint64_t row_count;
-    ComponentFormat dictionary_format;
-    ComponentFormat posting_format;
+    internal::ComponentFormat dictionary_format;
+    internal::ComponentFormat posting_format;
     // Absence means no positions, including for empty indexes.
-    std::optional<ComponentFormat> position_format;
+    std::optional<internal::ComponentFormat> position_format;
     // Zero indicates a built-in directory. Envelopes have positive versions.
     uint32_t envelope_version = 0;
 };
