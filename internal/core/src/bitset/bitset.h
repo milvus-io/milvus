@@ -38,6 +38,331 @@
 namespace milvus {
 namespace bitset {
 
+namespace detail {
+
+inline int32_t*
+GetSparseRadixScratch(const size_t n,
+                      std::unique_ptr<int32_t[]>& transient_owner) {
+    static constexpr size_t kMaxThreadLocalInts = 262144;  // 1 MiB per thread
+    struct TlsScratchBuffer {
+        std::unique_ptr<int32_t[]> ptr;
+        size_t cap = 0;
+    };
+    thread_local TlsScratchBuffer tls;
+    if (n <= kMaxThreadLocalInts) {
+        if (n > tls.cap) {
+            size_t new_cap = std::max<size_t>(4096, std::bit_ceil(n));
+            new_cap = std::min<size_t>(new_cap, kMaxThreadLocalInts);
+            tls.ptr.reset(new int32_t[new_cap]);
+            tls.cap = new_cap;
+        }
+        return tls.ptr.get();
+    }
+    transient_owner.reset(new int32_t[n]);
+    return transient_owner.get();
+}
+
+// Fast 8-wide zero-write scan for the common no-duplicate case, followed by
+// branchless in-place compaction only if duplicates are present.
+inline void
+DeduplicateSortedInPlace(std::vector<int32_t>& vec) {
+    const size_t n = vec.size();
+    if (n <= 1) {
+        return;
+    }
+    int32_t* __restrict data = vec.data();
+    size_t first_dup = n;
+    size_t i = 1;
+    for (; i + 8 <= n; i += 8) {
+        const uint32_t eq =
+            static_cast<uint32_t>(data[i + 0] == data[i - 1]) |
+            (static_cast<uint32_t>(data[i + 1] == data[i + 0]) << 1) |
+            (static_cast<uint32_t>(data[i + 2] == data[i + 1]) << 2) |
+            (static_cast<uint32_t>(data[i + 3] == data[i + 2]) << 3) |
+            (static_cast<uint32_t>(data[i + 4] == data[i + 3]) << 4) |
+            (static_cast<uint32_t>(data[i + 5] == data[i + 4]) << 5) |
+            (static_cast<uint32_t>(data[i + 6] == data[i + 5]) << 6) |
+            (static_cast<uint32_t>(data[i + 7] == data[i + 6]) << 7);
+        if (eq != 0) {
+            first_dup = i + static_cast<size_t>(std::countr_zero(eq));
+            break;
+        }
+    }
+    if (first_dup == n) {
+        for (; i < n; ++i) {
+            if (data[i] == data[i - 1]) {
+                first_dup = i;
+                break;
+            }
+        }
+    }
+    if (first_dup == n) {
+        return;
+    }
+    size_t out = first_dup;
+    int32_t prev = data[first_dup - 1];
+    for (size_t j = first_dup + 1; j < n; ++j) {
+        const int32_t v = data[j];
+        data[out] = v;
+        out += static_cast<size_t>(v != prev);
+        prev = v;
+    }
+    vec.resize(out);
+}
+
+// Single-pass branchless copy + deduplicate when active radix pass count is odd.
+inline void
+CopyAndDeduplicateSorted(const int32_t* __restrict src,
+                         const size_t n,
+                         std::vector<int32_t>& dst_vec) {
+    int32_t* __restrict dst = dst_vec.data();
+    int32_t prev = src[0];
+    dst[0] = prev;
+    size_t out = 1;
+    for (size_t i = 1; i < n; ++i) {
+        const int32_t v = src[i];
+        dst[out] = v;
+        out += static_cast<size_t>(v != prev);
+        prev = v;
+    }
+    dst_vec.resize(out);
+}
+
+// 8-bit LSD Radix Sort (256 buckets): keeps all 256 active write-stream cache
+// lines (16 KiB) + 3 KiB histogram resident in L1d for medium and large inputs.
+inline void
+RadixSort8AndDedup(std::vector<int32_t>& vec) {
+    const size_t n = vec.size();
+    uint32_t count0[256] = {0};
+    uint32_t count1[256] = {0};
+    uint32_t count2[256] = {0};
+    const int32_t* __restrict in = vec.data();
+    const uint32_t first_u = static_cast<uint32_t>(in[0]);
+    uint32_t or_all = 0;
+    uint32_t diff_or = 0;
+
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t u = static_cast<uint32_t>(in[i]);
+        or_all |= u;
+        diff_or |= (u ^ first_u);
+        ++count0[u & 0xFFu];
+        ++count1[(u >> 8) & 0xFFu];
+        ++count2[(u >> 16) & 0xFFu];
+    }
+
+    if ((or_all & 0x80000000u) != 0) [[unlikely]] {
+        std::sort(vec.begin(), vec.end());
+        DeduplicateSortedInPlace(vec);
+        return;
+    }
+    if (diff_or == 0) [[unlikely]] {
+        vec.resize(1);
+        return;
+    }
+
+    uint32_t sum0 = 0;
+    uint32_t sum1 = 0;
+    uint32_t sum2 = 0;
+    for (size_t b = 0; b < 256; ++b) {
+        const uint32_t c0 = count0[b];
+        const uint32_t c1 = count1[b];
+        const uint32_t c2 = count2[b];
+        count0[b] = sum0;
+        count1[b] = sum1;
+        count2[b] = sum2;
+        sum0 += c0;
+        sum1 += c1;
+        sum2 += c2;
+    }
+
+    std::unique_ptr<int32_t[]> transient_scratch;
+    int32_t* cur_src = vec.data();
+    int32_t* cur_dst = GetSparseRadixScratch(n, transient_scratch);
+
+    if ((diff_or & 0xFFu) != 0) {
+        int32_t* __restrict s = cur_src;
+        int32_t* __restrict d = cur_dst;
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t v = s[i];
+            d[count0[static_cast<uint32_t>(v) & 0xFFu]++] = v;
+        }
+        std::swap(cur_src, cur_dst);
+    }
+    if (((diff_or >> 8) & 0xFFu) != 0) {
+        int32_t* __restrict s = cur_src;
+        int32_t* __restrict d = cur_dst;
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t v = s[i];
+            d[count1[(static_cast<uint32_t>(v) >> 8) & 0xFFu]++] = v;
+        }
+        std::swap(cur_src, cur_dst);
+    }
+    if (((diff_or >> 16) & 0xFFu) != 0) {
+        int32_t* __restrict s = cur_src;
+        int32_t* __restrict d = cur_dst;
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t v = s[i];
+            d[count2[(static_cast<uint32_t>(v) >> 16) & 0xFFu]++] = v;
+        }
+        std::swap(cur_src, cur_dst);
+    }
+    if ((diff_or >> 24) != 0) [[unlikely]] {
+        uint32_t count3[128] = {0};
+        int32_t* __restrict s = cur_src;
+        int32_t* __restrict d = cur_dst;
+        for (size_t i = 0; i < n; ++i) {
+            ++count3[static_cast<uint32_t>(s[i]) >> 24];
+        }
+        uint32_t sum3 = 0;
+        for (size_t b = 0; b < 128; ++b) {
+            const uint32_t c3 = count3[b];
+            count3[b] = sum3;
+            sum3 += c3;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t v = s[i];
+            d[count3[static_cast<uint32_t>(v) >> 24]++] = v;
+        }
+        std::swap(cur_src, cur_dst);
+    }
+
+    if (cur_src == vec.data()) {
+        DeduplicateSortedInPlace(vec);
+    } else {
+        CopyAndDeduplicateSorted(cur_src, n, vec);
+    }
+}
+
+// 12-bit LSD Radix Sort (4,096 buckets): completes up to 2^24 rows in 2 passes
+// (with an adaptive 3rd 7-bit pass for segments >= 2^24 rows).
+inline void
+RadixSort12AndDedup(std::vector<int32_t>& vec) {
+    const size_t n = vec.size();
+    uint32_t count0[4096] = {0};
+    uint32_t count1[4096] = {0};
+    const int32_t* __restrict in = vec.data();
+    const uint32_t first_u = static_cast<uint32_t>(in[0]);
+    uint32_t or_all = 0;
+    uint32_t diff_or = 0;
+
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t u = static_cast<uint32_t>(in[i]);
+        or_all |= u;
+        diff_or |= (u ^ first_u);
+        ++count0[u & 0xFFFu];
+        ++count1[(u >> 12) & 0xFFFu];
+    }
+
+    if ((or_all & 0x80000000u) != 0) [[unlikely]] {
+        std::sort(vec.begin(), vec.end());
+        DeduplicateSortedInPlace(vec);
+        return;
+    }
+    if (diff_or == 0) [[unlikely]] {
+        vec.resize(1);
+        return;
+    }
+
+    const bool need_pass0 = (diff_or & 0xFFFu) != 0;
+    const bool need_pass1 = ((diff_or >> 12) & 0xFFFu) != 0;
+    const bool need_pass2 = (diff_or >> 24) != 0;
+
+    if (need_pass0 && need_pass1) {
+        uint32_t sum0 = 0;
+        uint32_t sum1 = 0;
+        for (size_t b = 0; b < 4096; ++b) {
+            const uint32_t c0 = count0[b];
+            const uint32_t c1 = count1[b];
+            count0[b] = sum0;
+            count1[b] = sum1;
+            sum0 += c0;
+            sum1 += c1;
+        }
+    } else if (need_pass0) {
+        uint32_t sum0 = 0;
+        for (size_t b = 0; b < 4096; ++b) {
+            const uint32_t c0 = count0[b];
+            count0[b] = sum0;
+            sum0 += c0;
+        }
+    } else if (need_pass1) {
+        uint32_t sum1 = 0;
+        for (size_t b = 0; b < 4096; ++b) {
+            const uint32_t c1 = count1[b];
+            count1[b] = sum1;
+            sum1 += c1;
+        }
+    }
+
+    std::unique_ptr<int32_t[]> transient_scratch;
+    int32_t* cur_src = vec.data();
+    int32_t* cur_dst = GetSparseRadixScratch(n, transient_scratch);
+
+    if (need_pass0) {
+        int32_t* __restrict s = cur_src;
+        int32_t* __restrict d = cur_dst;
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t v = s[i];
+            d[count0[static_cast<uint32_t>(v) & 0xFFFu]++] = v;
+        }
+        std::swap(cur_src, cur_dst);
+    }
+    if (need_pass1) {
+        int32_t* __restrict s = cur_src;
+        int32_t* __restrict d = cur_dst;
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t v = s[i];
+            d[count1[(static_cast<uint32_t>(v) >> 12) & 0xFFFu]++] = v;
+        }
+        std::swap(cur_src, cur_dst);
+    }
+    if (need_pass2) [[unlikely]] {
+        uint32_t count2[128] = {0};
+        int32_t* __restrict s = cur_src;
+        int32_t* __restrict d = cur_dst;
+        for (size_t i = 0; i < n; ++i) {
+            ++count2[static_cast<uint32_t>(s[i]) >> 24];
+        }
+        uint32_t sum2 = 0;
+        for (size_t b = 0; b < 128; ++b) {
+            const uint32_t c2 = count2[b];
+            count2[b] = sum2;
+            sum2 += c2;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t v = s[i];
+            d[count2[static_cast<uint32_t>(v) >> 24]++] = v;
+        }
+        std::swap(cur_src, cur_dst);
+    }
+
+    if (cur_src == vec.data()) {
+        DeduplicateSortedInPlace(vec);
+    } else {
+        CopyAndDeduplicateSorted(cur_src, n, vec);
+    }
+}
+
+inline void
+NormalizeSparseExceptions(std::vector<int32_t>& exceptions) {
+    const size_t n = exceptions.size();
+    if (n <= 1) {
+        return;
+    }
+    if (n <= 128) {
+        std::sort(exceptions.begin(), exceptions.end());
+        DeduplicateSortedInPlace(exceptions);
+        return;
+    }
+    if (n >= 2048 && n <= 24576) {
+        RadixSort12AndDedup(exceptions);
+        return;
+    }
+    RadixSort8AndDedup(exceptions);
+}
+
+}  // namespace detail
+
 namespace {
 
 // A supporting facility for checking out of range.
@@ -1512,6 +1837,24 @@ class Bitset
         }
     }
 
+    // Upfront hint when caller knows `distinct_count` unique positions
+    // differing from sparse default_bit are about to be set (e.g.
+    // ScalarIndexSort::Range). Reserves the sparse buffer within exception_cap,
+    // or promotes directly to Dense when guaranteed to exceed exception_cap.
+    inline void
+    PrepareDistinctExceptions(const size_t distinct_count) {
+        if (!sparse_ || distinct_count == 0) {
+            return;
+        }
+        if (sparse_->exceptions.size() + distinct_count >
+            sparse_->exception_cap) {
+            EnsureDense("threshold_exceeded");
+        } else {
+            sparse_->exceptions.reserve(sparse_->exceptions.size() +
+                                        distinct_count);
+        }
+    }
+
     // Irreversible one-way transition from Sparse to Dense storage.
     // Once executed, sparse_ becomes nullptr permanently and never reverts.
     void
@@ -1520,7 +1863,6 @@ class Bitset
             return;
         }
         auto state = std::move(sparse_);
-        state->Normalize();
         EmitSparseBitsetDebugLog("sparse_to_dense",
                                  reason != nullptr ? reason : "unknown",
                                  state->segment_id,
@@ -1876,9 +2218,7 @@ class Bitset
             if (sorted_unique.load(std::memory_order_relaxed)) {
                 return;
             }
-            std::sort(exceptions.begin(), exceptions.end());
-            exceptions.erase(std::unique(exceptions.begin(), exceptions.end()),
-                             exceptions.end());
+            detail::NormalizeSparseExceptions(exceptions);
             sorted_unique.store(true, std::memory_order_release);
         }
     };
@@ -1916,7 +2256,8 @@ class Bitset
         }
         if (sparse_->exceptions.size() < sparse_->exception_cap) {
             if (!sparse_->exceptions.empty() &&
-                row_id <= sparse_->exceptions.back()) {
+                row_id <= sparse_->exceptions.back() &&
+                sparse_->sorted_unique.load(std::memory_order_relaxed)) {
                 sparse_->sorted_unique.store(false, std::memory_order_relaxed);
             }
             sparse_->exceptions.push_back(row_id);
@@ -1932,7 +2273,8 @@ class Bitset
         }
         if (sparse_->exceptions.size() < sparse_->exception_cap) {
             if (!sparse_->exceptions.empty() &&
-                row_id <= sparse_->exceptions.back()) {
+                row_id <= sparse_->exceptions.back() &&
+                sparse_->sorted_unique.load(std::memory_order_relaxed)) {
                 sparse_->sorted_unique.store(false, std::memory_order_relaxed);
             }
             sparse_->exceptions.push_back(row_id);

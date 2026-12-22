@@ -572,6 +572,7 @@ ScalarIndexSort<T>::Range(const T& value, const OpType op) {
     } else {
         // Fewer elements are in range, initialize with false and set matching to true
         TargetBitmap bitset(total_count);
+        bitset.PrepareDistinctExceptions(hit_count);
         for (; lb < ub; ++lb) {
             bitset[lb->idx_] = true;
         }
@@ -631,6 +632,7 @@ ScalarIndexSort<T>::Range(const T& lower_bound_value,
     } else {
         // Fewer elements are in range, initialize with false and set matching to true
         TargetBitmap bitset(total_count);
+        bitset.PrepareDistinctExceptions(hit_count);
         for (; lb < ub; ++lb) {
             bitset[lb->idx_] = true;
         }
