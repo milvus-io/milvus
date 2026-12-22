@@ -540,7 +540,8 @@ KmeansClustering::Run(const milvus::proto::clustering::AnalyzeInfo& config) {
     auto cluster_node_obj = knowhere::ClusterFactory::Instance().Create<float>(
         KMEANS_CLUSTER,
         knowhere::Json{{MAX_RATIO, balance_ratio},
-                       {TOTAL_ROWS, total_assign_rows}});
+                       {TOTAL_ROWS, total_assign_rows},
+                       {knowhere::meta::METRIC_TYPE, metric_type}});
     knowhere::Cluster<knowhere::ClusterNode> cluster_node;
     if (cluster_node_obj.has_value()) {
         cluster_node = std::move(cluster_node_obj.value());
