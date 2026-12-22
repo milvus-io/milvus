@@ -11,6 +11,11 @@
 
 FROM ghcr.io/astral-sh/uv:0.13.17 AS uv
 
+# The distribution CLI disables fipsinstall. Use Jammy's CLI with the
+# bundled libraries only when configuring a bundled provider.
+FROM ubuntu:22.04 AS openssl-cli
+RUN apt-get update && apt-get install -y --no-install-recommends openssl && rm -rf /var/lib/apt/lists/*
+
 FROM rockylinux/rockylinux:9
 
 ARG TARGETARCH
@@ -69,12 +74,14 @@ ENV OPENSSL_MODULES=/milvus/lib/ossl-modules
 # Use the distribution's module directory with system OpenSSL. Only bundled
 # builds ship providers, with a precomputed integrity file for FIPS builds.
 USER milvus:milvus
-RUN if [ -e /milvus/lib/libcrypto.so.3 ]; then \
+RUN --mount=from=openssl-cli,source=/usr/bin/openssl,target=/milvus/bin/bundled-openssl \
+    if [ -e /milvus/lib/libcrypto.so.3 ]; then \
         test -e /milvus/lib/libssl.so.3 && test ! -e /milvus/lib/milvus-system-fips && \
         if [ -e /milvus/configs/ssl/fipsmodule-validated.cnf ]; then \
             test -s /milvus/configs/ssl/fipsmodule-validated.cnf && test -s /milvus/lib/ossl-modules/fips.so; \
         else \
-            openssl fipsinstall -out /milvus/configs/ssl/fipsmodule.cnf -module /milvus/lib/ossl-modules/fips.so; \
+            /milvus/bin/bundled-openssl fipsinstall -out /milvus/configs/ssl/fipsmodule.cnf -module /milvus/lib/ossl-modules/fips.so && \
+            /milvus/bin/bundled-openssl fipsinstall -verify -in /milvus/configs/ssl/fipsmodule.cnf -module /milvus/lib/ossl-modules/fips.so; \
         fi; \
     else \
         test ! -e /milvus/lib/libssl.so.3 && test ! -e /milvus/lib/ossl-modules && \
