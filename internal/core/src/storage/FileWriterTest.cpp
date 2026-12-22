@@ -34,6 +34,7 @@
 #include "common/ChunkTarget.h"
 #include "common/EasyAssert.h"
 #include "folly/ScopeGuard.h"
+#include "folly/coro/BlockingWait.h"
 #include "folly/futures/Promise.h"
 #include "folly/system/ThreadName.h"
 #include "gtest/gtest.h"
@@ -608,12 +609,16 @@ TEST_F(FileWriterTest, PositionedWriterBufferedWritesOutOfOrder) {
 
     {
         FileWriter writer(filename, data.size());
-        writer.WriteAt(kBufferSize * 2, data.data() + kBufferSize * 2, 17);
-        writer.WriteAt(0, data.data(), kBufferSize);
-        writer.WriteAt(kBufferSize, data.data() + kBufferSize, kBufferSize);
-        writer.WriteAt(kBufferSize * 2 + 17,
-                       data.data() + kBufferSize * 2 + 17,
-                       kBufferSize);
+        folly::coro::blockingWait(writer.WriteAtAsync(
+            kBufferSize * 2, data.data() + kBufferSize * 2, 17));
+        folly::coro::blockingWait(
+            writer.WriteAtAsync(0, data.data(), kBufferSize));
+        folly::coro::blockingWait(writer.WriteAtAsync(
+            kBufferSize, data.data() + kBufferSize, kBufferSize));
+        folly::coro::blockingWait(
+            writer.WriteAtAsync(kBufferSize * 2 + 17,
+                                data.data() + kBufferSize * 2 + 17,
+                                kBufferSize));
         writer.Finish();
     }
 
@@ -635,9 +640,11 @@ TEST_F(FileWriterTest, PositionedWriterDirectIOHandlesUnalignedInputAndTail) {
 
     {
         FileWriter writer(filename, data_size);
-        writer.WriteAt(kBufferSize, data + kBufferSize, kBufferSize);
-        writer.WriteAt(0, data, kBufferSize);
-        writer.WriteAt(kBufferSize * 2, data + kBufferSize * 2, 17);
+        folly::coro::blockingWait(
+            writer.WriteAtAsync(kBufferSize, data + kBufferSize, kBufferSize));
+        folly::coro::blockingWait(writer.WriteAtAsync(0, data, kBufferSize));
+        folly::coro::blockingWait(
+            writer.WriteAtAsync(kBufferSize * 2, data + kBufferSize * 2, 17));
         writer.Finish();
     }
 
@@ -656,7 +663,8 @@ TEST_F(FileWriterTest, PositionedWriterDirectIORejectsUnalignedOffset) {
     std::vector<char> data(kBufferSize);
 
     FileWriter writer(filename, data.size());
-    EXPECT_THROW(writer.WriteAt(1, data.data(), data.size()),
+    EXPECT_THROW(folly::coro::blockingWait(
+                     writer.WriteAtAsync(1, data.data(), data.size())),
                  std::runtime_error);
 }
 
@@ -668,7 +676,8 @@ TEST_F(FileWriterTest, PositionedWriterDirectIORejectsMiddleUnalignedWrite) {
     std::vector<char> data(kBufferSize * 2 + 17);
 
     FileWriter writer(filename, data.size());
-    EXPECT_THROW(writer.WriteAt(kBufferSize, data.data(), 17),
+    EXPECT_THROW(folly::coro::blockingWait(
+                     writer.WriteAtAsync(kBufferSize, data.data(), 17)),
                  std::runtime_error);
 }
 
@@ -682,10 +691,13 @@ TEST_F(FileWriterTest, PositionedWriterKeepsFileOpenAfterWriteAtError) {
 
     {
         FileWriter writer(filename, data.size());
-        EXPECT_THROW(writer.WriteAt(kBufferSize, data.data(), 17),
+        EXPECT_THROW(folly::coro::blockingWait(
+                         writer.WriteAtAsync(kBufferSize, data.data(), 17)),
                      std::runtime_error);
-        writer.WriteAt(0, data.data(), kBufferSize);
-        writer.WriteAt(kBufferSize, data.data() + kBufferSize, kBufferSize);
+        folly::coro::blockingWait(
+            writer.WriteAtAsync(0, data.data(), kBufferSize));
+        folly::coro::blockingWait(writer.WriteAtAsync(
+            kBufferSize, data.data() + kBufferSize, kBufferSize));
         writer.Finish();
     }
 
@@ -709,9 +721,10 @@ TEST_F(FileWriterTest, PositionedWriterDirectIOSupportsConcurrentWrites) {
         std::vector<std::thread> threads;
         for (size_t i = 0; i < 8; ++i) {
             threads.emplace_back([&, i]() {
-                writer.WriteAt(i * kBufferSize,
-                               data.data() + i * kBufferSize,
-                               kBufferSize);
+                folly::coro::blockingWait(
+                    writer.WriteAtAsync(i * kBufferSize,
+                                        data.data() + i * kBufferSize,
+                                        kBufferSize));
             });
         }
         for (auto& thread : threads) {

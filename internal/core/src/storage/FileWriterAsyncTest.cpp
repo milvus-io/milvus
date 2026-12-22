@@ -343,17 +343,13 @@ TEST_F(FileWriterAsyncTest, AsyncReleaseHonorsCallerCancellation) {
 
 TEST_F(FileWriterAsyncTest, BlockWritesRetainWaitBudget) {
     auto& limiter = io::WriteRateLimiter::GetInstance();
-    for (bool async : {false, true}) {
-        AsyncFileIO::SetBackend(async ? AsyncFileIO::Backend::IoUring
-                                      : AsyncFileIO::Backend::Pool);
+    for (const auto backend :
+         {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
+        AsyncFileIO::SetBackend(backend);
         FileWriter writer(Path(), 2, io::Priority::LOW, Mode::BUFFERED);
         io::WriteRateLimiter::WaitState waits{FileWriter::MAX_EMPTY_LOOPS, 0};
         auto write = [&](size_t offset) {
-            if (async) {
-                blockingWait(writer.WriteAtAsync(offset, "x", 1, {}, &waits));
-            } else {
-                writer.WriteAt(offset, "x", 1, {}, &waits);
-            }
+            blockingWait(writer.WriteAtAsync(offset, "x", 1, {}, &waits));
         };
         limiter.Configure(100000, 81920, 327680, -1, -1, -1);
         write(0);
@@ -725,7 +721,7 @@ TEST_F(FileWriterAsyncTest, PoolSyncRestoresThreadIoPriority) {
              {io::Priority::HIGH, io::Priority::MIDDLE, io::Priority::LOW}) {
             FileWriter writer(Path(), 1, priority, Mode::BUFFERED);
             writer.SetFdatasyncOnFinish();
-            writer.WriteAt(0, "x", 1);
+            blockingWait(writer.WriteAtAsync(0, "x", 1));
             EXPECT_EQ(writer.Finish(), 1);
             EXPECT_EQ(syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0), previous);
         }
@@ -1284,7 +1280,7 @@ TEST_F(FileWriterAsyncTest, EmptyAndInvalidRanges) {
 }
 
 TEST_F(FileWriterAsyncTest, SyncCallsKeepNativeBackendAfterSwitch) {
-    FileWriter writer(Path(), 4, io::Priority::HIGH, Mode::BUFFERED);
+    FileWriter writer(Path(), io::Priority::HIGH);
     if (!writer.UsingIoUring())
         GTEST_SKIP();
     AsyncFileIO::SetBackend(AsyncFileIO::Backend::Pool);
@@ -1296,9 +1292,10 @@ TEST_F(FileWriterAsyncTest, SyncCallsKeepNativeBackendAfterSwitch) {
             ++submitted;
             co_return pwrite(fd, data, bytes, offset);
         });
-    writer.WriteAt(0, "data", 4);
-    EXPECT_EQ(submitted, 1);
+    writer.Write("data", 4);
+    EXPECT_TRUE(writer.UsingIoUring());
     EXPECT_EQ(writer.Finish(), 4);
+    EXPECT_EQ(submitted, 1);
     EXPECT_EQ(Read(), "data");
 }
 
@@ -1547,7 +1544,8 @@ TEST_F(FileWriterAsyncTest, SharedIndexTargetFinishesAfterAsyncWrites) {
     target.Prepare(io::Priority::LOW);
     blockingWait(target.WriteAtAsync(4096, data.data() + 4096, 4096));
     blockingWait(target.WriteAtAsync(0, data.data(), 4096));
-    target.Finish();
+    folly::coro::blockingWait(
+        target.FinishAsync(milvus::proto::common::LOW, {}));
     target.Commit();
     EXPECT_EQ(Read(), data);
     EXPECT_THROW(blockingWait(target.WriteAtAsync(0, data.data(), 1)),

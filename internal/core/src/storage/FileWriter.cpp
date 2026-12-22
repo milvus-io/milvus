@@ -524,21 +524,6 @@ FileWriter::PrepareWrite(size_t file_offset,
     return {buffer.get(), write_size, std::move(buffer)};
 }
 
-void
-FileWriter::WriteAt(size_t file_offset,
-                    const void* data,
-                    size_t size,
-                    const folly::CancellationToken& token,
-                    io::WriteRateLimiter::WaitState* waits) {
-    if (UsingIoUring()) {
-        folly::coro::blockingWait(
-            WriteAtAsync(file_offset, data, size, token, waits));
-        return;
-    }
-    const auto write = PrepareWrite(file_offset, data, size);
-    WriteInline(file_offset, write.data, write.size, token, waits);
-}
-
 // A blocking caller may already own the only local file worker.
 void
 FileWriter::WriteInline(size_t offset,
@@ -692,7 +677,8 @@ FileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
                 co_await WriteAtAsync(offset, data, bytes, token, &waits);
             } else {
                 // The finalizer may occupy the only local file worker.
-                WriteAt(offset, data, bytes, token, &waits);
+                const auto write = PrepareWrite(offset, data, bytes);
+                WriteInline(offset, write.data, write.size, token, &waits);
             }
             offset += bytes;
         }

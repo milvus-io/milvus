@@ -1026,9 +1026,10 @@ TEST(ScalarIndexV3LoadTest, BitmapFrozenConversionYieldsBetweenBatches) {
                     const auto& file =
                         std::get<storage::FileEntryTarget>(entry.target);
                     file.staging->Prepare(storage::io::Priority::HIGH);
-                    file.staging->WriteAt(
-                        file.offset, bytes.data(), bytes.size());
-                    file.staging->Finish();
+                    folly::coro::blockingWait(file.staging->WriteAtAsync(
+                        file.offset, bytes.data(), bytes.size()));
+                    folly::coro::blockingWait(file.staging->FinishAsync(
+                        milvus::proto::common::HIGH, {}));
                 }
             }
             auto task = LoaderTestAccess::
@@ -1354,7 +1355,8 @@ TEST(ScalarIndexV3ErrorCodeTest, MmapFailureKeepsItsCodeAndCleansTargets) {
                     std::get_if<storage::FileEntryTarget>(&entry.target)) {
                 paths.push_back(file->staging->path);
                 file->staging->Prepare(storage::io::Priority::HIGH);
-                file->staging->Finish();
+                folly::coro::blockingWait(file->staging->FinishAsync(
+                    milvus::proto::common::HIGH, {}));
             }
         }
         ASSERT_EQ(paths.size(), 2);

@@ -317,14 +317,6 @@ class FileWriter {
     [[nodiscard]] folly::coro::Task<void>
     WriteAsync(const void* data, size_t size);
 
-    // A worker writing successive blocks may retain its own wait state.
-    void
-    WriteAt(size_t file_offset,
-            const void* data,
-            size_t size,
-            const folly::CancellationToken& token = {},
-            io::WriteRateLimiter::WaitState* waits = nullptr);
-
     // Borrows this writer and data until completion, including cancellation
     // drain. Concurrent non-overlapping writes are allowed; Finish/destruction
     // must wait for every write. Reports cancellation as ErrorCode::FollyCancel.
@@ -339,8 +331,7 @@ class FileWriter {
     [[nodiscard]] folly::coro::Task<void>
     WriteChunkAsync(const ChunkWritePlan& plan);
 
-    // Resolve the pinned backend before a synchronous caller decides whether
-    // to await writes or execute pwrite inline (avoids waiting on its own pool).
+    // Reports the backend pinned at open, including any fallback.
     bool
     UsingIoUring() const;
 

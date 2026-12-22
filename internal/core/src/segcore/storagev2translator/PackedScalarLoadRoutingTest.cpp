@@ -274,7 +274,9 @@ FinishPayload(index::IndexLoadPlan& plan, const storage::LoadOptions&, bool) {
         std::memcpy(&state->payload, memory->data, sizeof(state->payload));
     } else {
         const auto& file = std::get<storage::FileEntryTarget>(target);
-        EXPECT_THROW(file.staging->WriteAt(0, nullptr, 0), SegcoreError);
+        EXPECT_THROW(folly::coro::blockingWait(
+                         file.staging->WriteAtAsync(0, nullptr, 0)),
+                     SegcoreError);
         std::ifstream input(file.staging->path, std::ios::binary);
         input.read(reinterpret_cast<char*>(&state->payload),
                    sizeof(state->payload));

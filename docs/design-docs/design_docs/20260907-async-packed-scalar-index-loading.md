@@ -95,7 +95,9 @@ internal index. `LoadUnifiedAsync` is a private implementation of `LoadUnified`.
 The synchronous path keeps `IndexEntryReader` and its HIGH/LOW worker pools.
 Queued stream slices use the operation's Urgent, High or Low admission class
 and sequence ID. The reader copies these values and the merged cancellation
-token for each load and clears them before reuse. The async path uses
+token for each load and clears them before reuse. A read worker can suspend
+while a file write completes. Bitmap consumes slices in order. Other packed
+plans allow concurrent writes to disjoint ranges. The async path uses
 `AsyncIndexEntryReader` for both directory and entry reads. Both
 readers reuse pure footer validation and directory parsing in `IndexEntryFormat`,
 which directly constructs `IndexEntryDirectory` during `Open`. Each `EntryMeta`
@@ -136,7 +138,7 @@ executor.
 | Write file slices and close files after all writes drain | `LocalFileIOPool` or the shared io_uring executor |
 | Deserialize, open engines/read-only mappings, restore query state | Shared `AsyncLoadExecutor` |
 | Convert Bitmap postings to frozen representation | Shared `AsyncLoadExecutor` |
-| Write Bitmap's derived frozen file and release file-backed staging resources | `LocalFileIOPool` |
+| Append Bitmap's frozen postings | `LocalFileIOPool` or the shared io_uring executor |
 
 The shared executor lives in `storage/AsyncLoadExecutor`, alongside admission and
 local file I/O. A positive `queryNode.segcore.load.executorPoolSizeFactor`
@@ -274,7 +276,7 @@ placement finish and temporary buffers are released. Memory-target plain slices
 charge their length; encrypted slices charge twice the ciphertext length plus
 plaintext length. File targets add one plaintext-slice buffer and up to 8190 bytes
 of padding across the slice buffer and direct-I/O scratch buffer to this bound. The lease covers waiting for a local worker,
-waiting for a disk-write permit, and the complete positioned write. Remote-read
+waiting for the rate limiter, and the complete positioned write. Remote-read
 scratch and direct-write scratch are used in separate phases.
 Final destinations are reserved separately. Magic/footer and directory reads
 bypass admission; the metadata entry is admitted like other payloads.
@@ -373,7 +375,7 @@ completion, async open with cached size and typed failures, shared admission
 with one async worker, cancellation/draining (including stream retries),
 checksum and target validation, file cleanup, index-specific restoration, and
 resource estimates. They include packed heap/mmap round trips and checks that
-engine restoration uses the async executor while file work uses the local pool.
+engine restoration uses the async executor and file writes use the selected backend.
 Existing synchronous and field-data tests provide compatibility coverage.
 
 Native I/O failures are simulated with test readers. Real object-storage fault

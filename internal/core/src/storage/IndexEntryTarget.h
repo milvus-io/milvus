@@ -74,18 +74,13 @@ struct IndexFileTarget {
     Prepared() const noexcept {
         return writer_ != nullptr || finished_;
     }
-    // Writes a non-overlapping range using the shared write limiter.
-    void
-    WriteAt(size_t offset, const void* data, size_t bytes);
     // Borrows data and the prepared target until submitted writes have drained.
-    folly::coro::Task<void>
+    [[nodiscard]] folly::coro::Task<void>
     WriteAtAsync(size_t offset,
                  const void* data,
                  size_t bytes,
                  folly::CancellationToken token = {});
     // Closes the writer, retaining ownership for failure cleanup.
-    void
-    Finish();
     folly::coro::Task<void>
     FinishAsync(proto::common::LoadPriority priority,
                 folly::CancellationToken token);

@@ -22,6 +22,7 @@
 #include <folly/futures/Future.h>
 #include <folly/coro/Task.h>
 #include <memory>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -69,14 +70,19 @@ class IndexEntryReader {
     folly::coro::Task<Entry>
     ReadEntryAsync(const std::string& name);
 
+    // The reader retains the slice and its admission lease until the callback
+    // completes. Positioned callbacks can run concurrently, ordered ones cannot.
+    using SliceWriter = std::function<folly::coro::Task<void>(
+        size_t offset, const uint8_t* data, size_t bytes)>;
+    using SliceConsumer = std::function<folly::coro::Task<void>(
+        const uint8_t* data, size_t bytes)>;
+
     folly::coro::Task<void>
-    ReadEntryStreamAtAsync(
-        const std::string& name,
-        std::function<void(size_t, const uint8_t*, size_t)> write);
+    ReadEntryStreamAtAsync(const std::string& name, SliceWriter write);
 
     folly::coro::Task<void>
     ReadEntryStreamAsync(const std::string& name,
-                         std::function<void(const uint8_t*, size_t)> consume,
+                         SliceConsumer consume,
                          size_t slice_size = DefaultEntryStreamSliceSize());
 
     folly::coro::Task<void>
@@ -187,22 +193,19 @@ class IndexEntryReader {
 
     folly::coro::Task<void>
     ReadPlainEntryStream(const EntryMeta& meta,
-                         const std::function<void(const uint8_t* data,
-                                                  size_t len)>& slice_consumer,
+                         const SliceConsumer& slice_consumer,
                          size_t slice_size);
 
     folly::coro::Task<void>
-    ReadEncryptedEntryStream(
-        const EntryMeta& meta,
-        const std::function<void(const uint8_t* data, size_t len)>&
-            slice_consumer);
+    ReadEncryptedEntryStream(const EntryMeta& meta,
+                             const SliceConsumer& slice_consumer);
 
     folly::coro::Task<void>
     ReadOrderedEntryStream(
         size_t num_slices,
         uint32_t expected_crc,
         const std::string& crc_error_context,
-        const std::function<void(const uint8_t*, size_t)>& slice_consumer,
+        const SliceConsumer& slice_consumer,
         const std::function<size_t(size_t)>& slice_transient_bytes,
         const std::function<std::vector<uint8_t>(size_t)>& load_slice) const;
 
@@ -226,10 +229,8 @@ class IndexEntryReader {
     };
 
     struct EntryStreamDownloadState {
-        std::string name;
+        const EntryMeta& meta;
         std::unique_ptr<FileWriter> writer;
-        std::function<void(size_t, const uint8_t*, size_t)> write;
-        uint32_t expected_crc;
         std::vector<RangeCrc> range_crcs;
     };
 
@@ -256,26 +257,14 @@ class IndexEntryReader {
     void
     FinalizeEntryDownload(EntryDownloadState& state);
 
-    EntryStreamDownloadState
-    PrepareEntryStreamDownload(const std::string& name,
-                               const std::string& local_path,
-                               const EntryMeta& meta,
-                               io::Priority write_priority);
-
-    struct EntryStreamFailure;
+    static void
+    VerifyRangeCrcs(const std::string& name,
+                    uint32_t expected,
+                    const std::vector<RangeCrc>& crcs);
 
     folly::coro::Task<void>
-    SubmitEntryStreamDownloadTasks(
-        const EntryMeta& meta,
-        EntryStreamDownloadState& state,
-        std::vector<folly::SemiFuture<folly::Unit>>& futures,
-        EntryStreamFailure& failure);
-
-    static size_t
-    StreamDownloadTaskCount(const EntryMeta& meta);
-
-    void
-    FinalizeEntryStreamDownload(EntryStreamDownloadState& state);
+    ReadEntrySlicesAsync(std::span<EntryStreamDownloadState> states,
+                         SliceWriter write = {});
 
     std::shared_ptr<milvus::InputStream> input_;
     int64_t file_size_ = 0;
