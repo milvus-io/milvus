@@ -247,7 +247,7 @@ the queue when the request is enqueued.`,
 	p.CompressionEnabled = ParamItem{
 		Key:          "proxy.http.compression.enabled",
 		DefaultValue: "true",
-		Version:      "3.0.8",
+		Version:      "3.0.9",
 		Doc: `Whether the RESTful API can serve gzip and zstd responses. A client that requires compression receives HTTP 406
 if no enabled coding is acceptable, or HTTP 503 if every encoder slot is occupied. These responses have no body and
 the route is not invoked. With either setting, the RESTful API decodes gzip and zstd requests after authentication and any applicable
@@ -260,7 +260,7 @@ on a shared port are not affected.`,
 	p.CompressionMinResponseSize = ParamItem{
 		Key:          "proxy.http.compression.minResponseSize",
 		DefaultValue: "1024",
-		Version:      "3.0.8",
+		Version:      "3.0.9",
 		Doc: "Responses smaller than this many bytes can be sent uncompressed when the client accepts identity. " +
 			"Up to this many bytes of each response are held in memory until that is known, so keep it small. Unit: byte",
 		Export: true,
