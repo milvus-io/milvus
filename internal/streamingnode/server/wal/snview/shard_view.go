@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -26,13 +25,11 @@ import (
 // contracts require that all callbacks are asynchronous, so this does not
 // cause deadlocks.
 type snShardView struct {
-	replicas              *replicaDirectory
-	maxUpVersion          *qviews.QueryViewVersion
-	maxUpLoadInfoBySchema map[int32]uint64
-	persistedUpBySchema   map[int32]map[qviews.QueryViewVersion]*viewpb.QueryViewMeta
-	preparingViews        int
-	mu                    sync.Mutex
-	recoveryChanged       chan struct{}
+	replicas        *replicaDirectory
+	maxUpVersion    *qviews.QueryViewVersion
+	preparingViews  int
+	mu              sync.Mutex
+	recoveryChanged chan struct{}
 	// queriesStopped fails acquisitions with a shutdown error; set by WAL
 	// shutdown before it waits for in-flight queries.
 	queriesStopped  bool
@@ -101,55 +98,12 @@ func recoverSnShardView(
 		catalog:  catalog,
 		resMgr:   resMgr,
 	}
-	for version, sm := range views {
+	for _, sm := range views {
 		s.setCollectionIDLocked(sm.Meta().GetCollectionId())
-		s.recordUpLoadInfoLocked(sm.Meta())
-		s.trackPersistedUpLocked(version, sm.Meta())
+		break
 	}
 
 	return s
-}
-
-func (s *snShardView) trackPersistedUpLocked(version qviews.QueryViewVersion, meta *viewpb.QueryViewMeta) {
-	if meta == nil {
-		return
-	}
-	schema := meta.GetSchemaVersion()
-	if s.persistedUpBySchema == nil {
-		s.persistedUpBySchema = make(map[int32]map[qviews.QueryViewVersion]*viewpb.QueryViewMeta)
-	}
-	bucket := s.persistedUpBySchema[schema]
-	if bucket == nil {
-		bucket = make(map[qviews.QueryViewVersion]*viewpb.QueryViewMeta)
-		s.persistedUpBySchema[schema] = bucket
-	}
-	bucket[version] = proto.CloneOf(meta)
-}
-
-// recordUpLoadInfoLocked advances the monotonic persisted-Up LoadInfoVersion
-// floor for meta's schema. Caller must hold s.mu.
-func (s *snShardView) recordUpLoadInfoLocked(meta *viewpb.QueryViewMeta) {
-	if meta == nil {
-		return
-	}
-	schema := meta.GetSchemaVersion()
-	loadInfo := meta.GetLoadInfoVersion()
-	if s.maxUpLoadInfoBySchema == nil {
-		s.maxUpLoadInfoBySchema = make(map[int32]uint64)
-	}
-	if loadInfo > s.maxUpLoadInfoBySchema[schema] {
-		s.maxUpLoadInfoBySchema[schema] = loadInfo
-	}
-}
-
-// isSupersededByLoadInfoLocked reports whether a strictly higher LoadInfoVersion
-// has already persisted Up for entry's schema on this shard. Caller must hold s.mu.
-func (s *snShardView) isSupersededByLoadInfoLocked(entry *snViewEntry) bool {
-	if len(s.maxUpLoadInfoBySchema) == 0 {
-		return false
-	}
-	meta := planningMeta(entry)
-	return meta.GetLoadInfoVersion() < s.maxUpLoadInfoBySchema[meta.GetSchemaVersion()]
 }
 
 // startRecoveryVersions registers recovered views after all shards are published.
@@ -487,65 +441,15 @@ func (s *snShardView) consumeAndPersist(entry *snViewEntry) bool {
 		entry.sm.ConsumePersist()
 		return true
 	}
-	schema := persist.Meta.GetSchemaVersion()
-	loadInfo := persist.Meta.GetLoadInfoVersion()
-	version := entry.View.QueryViewKey().QueryViewVersion
-	isUp := qviews.QueryViewState(persist.Meta.GetState()) == qviews.QueryViewStateUp
-
-	// Never write a superseded LoadInfoVersion back to KV after a higher
-	// same-schema LoadInfoVersion has already persisted Up.
-	if isUp && loadInfo < s.maxUpLoadInfoBySchema[schema] {
-		entry.sm.ConsumePersist()
-		return true
-	}
-
-	viewsToPersist := []*viewpb.QueryViewOfShard{persist}
-	var deletedVersions []qviews.QueryViewVersion
-	// On both Up and non-Up (Down/Dropped) commits, atomically remove any
-	// potentially-persisted older same-schema LoadInfoVersion records in the
-	// same transaction. This closes both legacy dual-Up recovery (where V2
-	// completes Down before V1 drains) and ambiguous/failed earlier Up writes.
-	if bucket := s.persistedUpBySchema[schema]; len(bucket) > 0 {
-		for oldVer, oldMeta := range bucket {
-			if oldVer == version {
-				continue
-			}
-			if oldMeta.GetLoadInfoVersion() < loadInfo {
-				downMeta := proto.CloneOf(oldMeta)
-				downMeta.State = viewpb.QueryViewState_QueryViewStateDown
-				viewsToPersist = append(viewsToPersist, &viewpb.QueryViewOfShard{Meta: downMeta})
-				deletedVersions = append(deletedVersions, oldVer)
-			}
-		}
-	}
-
-	// Track before attempting an Up write so an ambiguous/fenced failure keeps
-	// this key tracked for deletion by subsequent higher-version commits.
-	if isUp {
-		s.trackPersistedUpLocked(version, persist.Meta)
-	}
-
 	qvobserve.Observe(s.ctx, qvobserve.StreamingNodePersistViewEvent{View: entry.View.QueryViewKey(), State: qviews.QueryViewState(persist.Meta.State)})
 	persistTimer := snCatalogSave.Begin()
-	persistErr := s.catalog.SaveQueryViews(s.ctx, s.pchannel, viewsToPersist)
+	persistErr := s.catalog.SaveQueryViews(s.ctx, s.pchannel, []*viewpb.QueryViewOfShard{persist})
 	persistTimer.End(persistErr)
 	if err := persistErr; err != nil {
 		if s.ctx.Err() != nil || errors.Is(err, metastore.ErrRecoveryWriterFenced) {
 			return false
 		}
 		panic(merr.Wrapf(err, "persist query view %s failed", persist.GetMeta().GetVchannel()))
-	}
-
-	if !isUp {
-		deletedVersions = append(deletedVersions, version)
-	}
-	if bucket := s.persistedUpBySchema[schema]; bucket != nil {
-		for _, v := range deletedVersions {
-			delete(bucket, v)
-		}
-		if len(bucket) == 0 {
-			delete(s.persistedUpBySchema, schema)
-		}
 	}
 	// A re-push must pass the same persistence gate before it can report or release.
 	entry.sm.ConsumePersist()
@@ -610,9 +514,6 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 	for version, entry := range s.views {
 		s.advancePendingDownLocked(version, entry)
 		if schema != nil && planningMeta(entry).GetSchemaVersion() != *schema {
-			continue
-		}
-		if s.isSupersededByLoadInfoLocked(entry) {
 			continue
 		}
 		// A fenced (unpersisted) Up transition has servingView == nil and must
@@ -741,9 +642,6 @@ func (s *snShardView) publishReplicaLocked(entry *snViewEntry) {
 		}
 		entry.preparing = preparing
 	}
-	if state == qviews.QueryViewStateUp {
-		s.recordUpLoadInfoLocked(entry.sm.Meta())
-	}
 	up := state == qviews.QueryViewStateUp && !entry.leaseDisabled
 	wasUp := entry.servingView != nil
 	if wasUp == up && !preparingChanged {
@@ -754,14 +652,14 @@ func (s *snShardView) publishReplicaLocked(entry *snViewEntry) {
 		version := entry.View.QueryViewKey().QueryViewVersion
 		if up {
 			entry.servingView = entry.sm.buildReport()
-			if !s.isSupersededByLoadInfoLocked(entry) && (s.maxUpVersion == nil || version.GT(*s.maxUpVersion)) {
+			if s.maxUpVersion == nil || version.GT(*s.maxUpVersion) {
 				s.maxUpVersion = &version
 			}
 		} else if s.maxUpVersion != nil && version.EQ(*s.maxUpVersion) {
 			s.maxUpVersion = nil
 			// Only retirement of the advertised maximum scans retained versions.
 			for candidate, other := range s.views {
-				if other.servingView != nil && !s.isSupersededByLoadInfoLocked(other) && (s.maxUpVersion == nil || candidate.GT(*s.maxUpVersion)) {
+				if other.servingView != nil && (s.maxUpVersion == nil || candidate.GT(*s.maxUpVersion)) {
 					v := candidate
 					s.maxUpVersion = &v
 				}

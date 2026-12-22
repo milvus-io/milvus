@@ -18,6 +18,7 @@ package querycoordv2
 
 import (
 	"context"
+	"slices"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/querycoordv2/job"
@@ -25,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -41,11 +43,16 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForReleasePartitions(ctx co
 		return true, s.waitQueryViewsReleased(ctx, req.GetCollectionID())
 	}
 	waitHandoff := func() error {
-		// Keep the collection broadcast lock until the current configuration is
-		// serving on every expected shard/replica, including on a repeated release.
-		return loadstatus.Wait(ctx, s.qviewsRuntime.loadConfigStore,
+		// Wait until the current configuration is serving on every expected
+		// shard/replica, then ensure older views covering the released partitions
+		// confirm Down/Dropped on StreamingNode so a subsequent DropPartition can
+		// proceed immediately.
+		if err := loadstatus.Wait(ctx, s.qviewsRuntime.loadConfigStore,
 			s.qviewsRuntime.shardViewRegistry, s.qviewsRuntime.readyChanges,
-			req.GetCollectionID(), coll.VChannelNames, 0, qviews.DataVersion{})
+			req.GetCollectionID(), coll.VChannelNames, 0, qviews.DataVersion{}); err != nil {
+			return err
+		}
+		return s.waitReleasedPartitionsStopped(ctx, req.GetCollectionID(), req.GetPartitionIDs())
 	}
 
 	// remove the partitions that should be released.
@@ -103,4 +110,58 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForReleasePartitions(ctx co
 	}
 	// Full release already waits for final cleanup in the DropLoadConfig callback.
 	return collectionReleased, err
+}
+
+// waitReleasedPartitionsStopped waits until all older QueryViews (< targetVersion)
+// covering any still-released partition in releasedPartitionIDs have confirmed
+// Down/Dropped on StreamingNode, strengthening already-Down older views with
+// PreemptServingLease so timed LeaseDuration retention does not delay handoff.
+func (s *Server) waitReleasedPartitionsStopped(ctx context.Context, collectionID int64, releasedPartitionIDs []int64) error {
+	runtime := s.qviewsRuntime
+	if runtime == nil || runtime.shardViewRegistry == nil || runtime.loadConfigStore == nil || len(releasedPartitionIDs) == 0 {
+		return nil
+	}
+	cfg, targetVersion := runtime.loadConfigStore.GetConfigWithVersion(collectionID)
+	if cfg == nil {
+		return merr.WrapErrCollectionNotLoaded(collectionID)
+	}
+	pending := make([]int64, 0, len(releasedPartitionIDs))
+	for _, pid := range releasedPartitionIDs {
+		if !slices.Contains(cfg.PartitionIDs, pid) && !slices.Contains(pending, pid) {
+			pending = append(pending, pid)
+		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	versionMatches := func(version uint64) bool {
+		return runtime.loadConfigStore.VersionContainsAnyPartition(collectionID, version, pending)
+	}
+	subscription := runtime.readyChanges.Subscribe(collectionID)
+	defer subscription.Close()
+	for {
+		if err := ctx.Err(); err != nil {
+			return context.Cause(ctx)
+		}
+		select {
+		case <-runtime.readyChanges.Done():
+			return merr.WrapErrServiceUnavailableMsg("querycoord stopped while waiting for released partitions to stop serving, collection=%d", collectionID)
+		default:
+		}
+		changed, released := subscription.Observe()
+		runtime.shardViewRegistry.PreemptDownViewsForPartitionsBeforeVersion(ctx, collectionID, targetVersion, pending, versionMatches)
+		if !runtime.shardViewRegistry.HasActiveViewForPartitionsBeforeVersion(collectionID, targetVersion, pending, versionMatches) {
+			return nil
+		}
+		if released {
+			return merr.WrapErrCollectionNotLoaded(collectionID)
+		}
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-runtime.readyChanges.Done():
+			return merr.WrapErrServiceUnavailableMsg("querycoord stopped while waiting for released partitions to stop serving, collection=%d", collectionID)
+		case <-changed:
+		}
+	}
 }

@@ -843,13 +843,56 @@ func TestRegistry_HasActiveViewForPartition(t *testing.T) {
 		// ShardB handed off to V2, but shardA still serves V1 -> p2 still blocked.
 		require.True(t, reg.HasActiveViewForPartition(collID, p2, versionHasPartition(p2)))
 
-		// Hand off shardA to V2 -> V1 transitions to Down while V2 becomes Up -> p2 unblocked immediately.
+		// Hand off shardA to V2 -> V1 transitions Up -> Down (SN not yet confirmed Down)
+		// while V2 becomes Up -> p2 MUST still remain blocked until SN confirms V1 Down!
+		v1VerA := testVersion(1, 0, 1)
 		require.NoError(t, mgrA.AddPreparing(t.Context(), makeBuilder(1, shardA.VChannel, 2, p1, 1002, v2)))
 		require.NoError(t, reg.flushScheduler.Flush(t.Context()))
 		driveToUp(t, reg, transport, shardA, testVersion(2, 0, 1))
+		require.Equal(t, qviews.QueryViewStateDown, mgrA.views[v1VerA].State())
+		require.True(t, reg.HasActiveViewForPartition(collID, p2, versionHasPartition(p2)), "unconfirmed Down V1 must still block even when V2 is Up")
 
+		// Once SN confirms Down for V1 on shardA, p2 unblocks immediately.
+		snA := qviews.StreamingNode{PChannel: funcutil.ToPhysicalChannel(shardA.VChannel)}
+		cbSN := transport.findOnSyncResponse(snA, v1VerA)
+		require.NotNil(t, cbSN)
+		cbSN(qviews.NewQueryViewAtStreamingNode(&viewpb.QueryViewMeta{
+			CollectionId: collID, ReplicaId: shardA.ReplicaID, Vchannel: shardA.VChannel,
+			Version: v1VerA.IntoProto(), State: viewpb.QueryViewState_QueryViewStateDown,
+		}, &viewpb.QueryViewOfStreamingNode{}))
+		require.NoError(t, reg.flushScheduler.Flush(t.Context()))
 		require.False(t, reg.HasActiveViewForPartition(collID, p2, versionHasPartition(p2)))
 		require.True(t, reg.HasActiveViewForPartition(collID, p1, versionHasPartition(p1)))
+
+		// A delayed out-of-order Up report from SN must not clear sticky snConfirmedStopped.
+		cbSN(qviews.NewQueryViewAtStreamingNode(&viewpb.QueryViewMeta{
+			CollectionId: collID, ReplicaId: shardA.ReplicaID, Vchannel: shardA.VChannel,
+			Version: v1VerA.IntoProto(), State: viewpb.QueryViewState_QueryViewStateUp,
+		}, &viewpb.QueryViewOfStreamingNode{}))
+		require.NoError(t, reg.flushScheduler.Flush(t.Context()))
+		require.False(t, reg.HasActiveViewForPartition(collID, p2, versionHasPartition(p2)))
+	})
+
+	t.Run("coord_recovery_resets_sn_confirmed_stopped_fail_closed", func(t *testing.T) {
+		downView := makeBuilder(1, "by-dev-rootcoord-dml_0_100v0", 1, p1, 1001, v1).SetQueryVersion(1).Build()
+		downView.Meta.State = viewpb.QueryViewState_QueryViewStateDown
+		catalog, transport := newMockCatalog(), newMockSyncer()
+		catalog.listed = []*viewpb.QueryViewOfShard{downView}
+		reg := newTestRegistry(t, catalog, transport)
+		// Recovered Down view starts with snConfirmedStopped=false (fail-closed).
+		require.True(t, reg.HasActiveViewForPartition(collID, p2, versionHasPartition(p2)))
+
+		// Once SN re-confirms Down, it unblocks.
+		shard := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
+		sn := qviews.StreamingNode{PChannel: funcutil.ToPhysicalChannel(shard.VChannel)}
+		cbSN := transport.findOnSyncResponse(sn, testVersion(1, 0, 1))
+		require.NotNil(t, cbSN)
+		cbSN(qviews.NewQueryViewAtStreamingNode(&viewpb.QueryViewMeta{
+			CollectionId: collID, ReplicaId: shard.ReplicaID, Vchannel: shard.VChannel,
+			Version: testVersion(1, 0, 1).IntoProto(), State: viewpb.QueryViewState_QueryViewStateDown,
+		}, &viewpb.QueryViewOfStreamingNode{}))
+		require.NoError(t, reg.flushScheduler.Flush(t.Context()))
+		require.False(t, reg.HasActiveViewForPartition(collID, p2, versionHasPartition(p2)))
 	})
 
 	t.Run("unrecoverable_blocks_and_legacy_zero_version_matches_partition", func(t *testing.T) {
@@ -870,68 +913,57 @@ func TestRegistry_HasActiveViewForPartition(t *testing.T) {
 		require.False(t, regLegacy.HasActiveViewForPartition(collID, p1, nil))
 	})
 
-	t.Run("preempted_ready_to_dropping_blocks_until_sn_confirms_dropped_or_v2_up", func(t *testing.T) {
-		for _, resolution := range []string{"sn_confirms_dropped", "same_schema_v2_reaches_up"} {
-			t.Run(resolution, func(t *testing.T) {
-				catalog, transport := newMockCatalog(), newMockSyncer()
-				reg := newTestRegistry(t, catalog, transport)
-				shard := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
-				sn := qviews.StreamingNode{PChannel: funcutil.ToPhysicalChannel(shard.VChannel)}
-				mgr := reg.Ensure(shard)
+	t.Run("preempted_ready_to_dropping_blocks_until_sn_confirms_dropped", func(t *testing.T) {
+		catalog, transport := newMockCatalog(), newMockSyncer()
+		reg := newTestRegistry(t, catalog, transport)
+		shard := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
+		sn := qviews.StreamingNode{PChannel: funcutil.ToPhysicalChannel(shard.VChannel)}
+		mgr := reg.Ensure(shard)
 
-				// Drive V1 (schema 0, LoadInfoVersion=v1, covers p1+p2) to Ready on Coord
-				// (simulating SN persisted Up while its Up report is delayed).
-				v1Ver := testVersion(1, 0, 1)
-				require.NoError(t, mgr.AddPreparing(t.Context(), makeBuilder(1, shard.VChannel, 1, p1, 1001, v1)))
-				require.NoError(t, reg.flushScheduler.Flush(t.Context()))
-				cbQN := transport.findOnSyncResponse(testQN1, v1Ver)
-				require.NotNil(t, cbQN)
-				cbQN(qviews.NewQueryViewAtQueryNode(&viewpb.QueryViewMeta{
-					CollectionId: collID, ReplicaId: shard.ReplicaID, Vchannel: shard.VChannel,
-					Version: v1Ver.IntoProto(), State: viewpb.QueryViewState_QueryViewStateReady,
-				}, &viewpb.QueryViewOfQueryNode{NodeId: testQN1.ID}))
-				cbSN := transport.findOnSyncResponse(sn, v1Ver)
-				require.NotNil(t, cbSN)
-				cbSN(qviews.NewQueryViewAtStreamingNode(&viewpb.QueryViewMeta{
-					CollectionId: collID, ReplicaId: shard.ReplicaID, Vchannel: shard.VChannel,
-					Version: v1Ver.IntoProto(), State: viewpb.QueryViewState_QueryViewStateReady,
-				}, &viewpb.QueryViewOfStreamingNode{}))
-				require.NoError(t, reg.flushScheduler.Flush(t.Context()))
-				require.Equal(t, qviews.QueryViewStateReady, mgr.views[v1Ver].State())
+		// Drive V1 (schema 0, LoadInfoVersion=v1, covers p1+p2) to Ready on Coord.
+		v1Ver := testVersion(1, 0, 1)
+		require.NoError(t, mgr.AddPreparing(t.Context(), makeBuilder(1, shard.VChannel, 1, p1, 1001, v1)))
+		require.NoError(t, reg.flushScheduler.Flush(t.Context()))
+		cbQN := transport.findOnSyncResponse(testQN1, v1Ver)
+		require.NotNil(t, cbQN)
+		cbQN(qviews.NewQueryViewAtQueryNode(&viewpb.QueryViewMeta{
+			CollectionId: collID, ReplicaId: shard.ReplicaID, Vchannel: shard.VChannel,
+			Version: v1Ver.IntoProto(), State: viewpb.QueryViewState_QueryViewStateReady,
+		}, &viewpb.QueryViewOfQueryNode{NodeId: testQN1.ID}))
+		cbSN := transport.findOnSyncResponse(sn, v1Ver)
+		require.NotNil(t, cbSN)
+		cbSN(qviews.NewQueryViewAtStreamingNode(&viewpb.QueryViewMeta{
+			CollectionId: collID, ReplicaId: shard.ReplicaID, Vchannel: shard.VChannel,
+			Version: v1Ver.IntoProto(), State: viewpb.QueryViewState_QueryViewStateReady,
+		}, &viewpb.QueryViewOfStreamingNode{}))
+		require.NoError(t, reg.flushScheduler.Flush(t.Context()))
+		require.Equal(t, qviews.QueryViewStateReady, mgr.views[v1Ver].State())
 
-				// V2 (schema 0, LoadInfoVersion=v2, covers p1 only) preempts V1:
-				// Coord moves V1 Ready -> Unrecoverable -> Dropping while Dropped sync
-				// is still undelivered to SN and V2 is still Preparing (not Up yet).
-				v2Ver := testVersion(2, 0, 1)
-				require.NoError(t, mgr.AddPreparing(t.Context(), makeBuilder(1, shard.VChannel, 2, p1, 1002, v2)))
-				require.NoError(t, reg.flushScheduler.Flush(t.Context()))
-				require.Equal(t, qviews.QueryViewStateDropping, mgr.views[v1Ver].State())
-				require.Equal(t, qviews.QueryViewStatePreparing, mgr.views[v2Ver].State())
+		// V2 (schema 0, LoadInfoVersion=v2, covers p1 only) preempts V1:
+		// Coord moves V1 Ready -> Unrecoverable -> Dropping while Dropped sync
+		// is still undelivered to SN.
+		v2Ver := testVersion(2, 0, 1)
+		require.NoError(t, mgr.AddPreparing(t.Context(), makeBuilder(1, shard.VChannel, 2, p1, 1002, v2)))
+		require.NoError(t, reg.flushScheduler.Flush(t.Context()))
+		require.Equal(t, qviews.QueryViewStateDropping, mgr.views[v1Ver].State())
+		require.Equal(t, qviews.QueryViewStatePreparing, mgr.views[v2Ver].State())
 
-				// MUST still block p2: SN has not confirmed Dropped and V2 is not Up yet.
-				require.True(t, reg.HasActiveViewForPartition(collID, p2, versionHasPartition(p2)))
+		// MUST block p2 while SN has not confirmed Dropped, even if V2 reaches Up.
+		require.True(t, reg.HasActiveViewForPartition(collID, p2, versionHasPartition(p2)))
+		driveToUp(t, reg, transport, shard, v2Ver)
+		require.True(t, reg.HasActiveViewForPartition(collID, p2, versionHasPartition(p2)), "V2 Up alone must not bypass SN confirmation for V1 Dropping")
 
-				if resolution == "sn_confirms_dropped" {
-					// Once SN reports Dropped for V1 (even before QN finishes dropping),
-					// SN cannot lease V1 anymore -> p2 unblocks immediately.
-					cbSNDrop := transport.findOnSyncResponse(sn, v1Ver)
-					require.NotNil(t, cbSNDrop)
-					cbSNDrop(qviews.NewQueryViewAtStreamingNode(&viewpb.QueryViewMeta{
-						CollectionId: collID, ReplicaId: shard.ReplicaID, Vchannel: shard.VChannel,
-						Version: v1Ver.IntoProto(), State: viewpb.QueryViewState_QueryViewStateDropped,
-					}, &viewpb.QueryViewOfStreamingNode{}))
-					require.NoError(t, reg.flushScheduler.Flush(t.Context()))
-					require.Equal(t, qviews.QueryViewStateDropping, mgr.views[v1Ver].State(), "QN has not dropped yet")
-					require.False(t, reg.HasActiveViewForPartition(collID, p2, versionHasPartition(p2)))
-				} else {
-					// Same-schema V2 reaches Up -> SN fences older LoadInfoVersion v1
-					// even while V1's Dropped ACK is still in flight -> p2 unblocks immediately.
-					driveToUp(t, reg, transport, shard, v2Ver)
-					require.False(t, reg.HasActiveViewForPartition(collID, p2, versionHasPartition(p2)))
-					require.True(t, reg.HasActiveViewForPartition(collID, p1, versionHasPartition(p1)))
-				}
-			})
-		}
+		// Once SN reports Dropped for V1 (even before QN finishes dropping), p2 unblocks immediately.
+		cbSNDrop := transport.findOnSyncResponse(sn, v1Ver)
+		require.NotNil(t, cbSNDrop)
+		cbSNDrop(qviews.NewQueryViewAtStreamingNode(&viewpb.QueryViewMeta{
+			CollectionId: collID, ReplicaId: shard.ReplicaID, Vchannel: shard.VChannel,
+			Version: v1Ver.IntoProto(), State: viewpb.QueryViewState_QueryViewStateDropped,
+		}, &viewpb.QueryViewOfStreamingNode{}))
+		require.NoError(t, reg.flushScheduler.Flush(t.Context()))
+		require.Equal(t, qviews.QueryViewStateDropping, mgr.views[v1Ver].State(), "QN has not dropped yet")
+		require.False(t, reg.HasActiveViewForPartition(collID, p2, versionHasPartition(p2)))
+		require.True(t, reg.HasActiveViewForPartition(collID, p1, versionHasPartition(p1)))
 	})
 
 	t.Run("multi_schema_down_view_blocks_until_sn_confirms_down", func(t *testing.T) {
@@ -998,5 +1030,87 @@ func TestRegistry_HasActiveViewForPartition(t *testing.T) {
 		}, &viewpb.QueryViewOfStreamingNode{}))
 		require.NoError(t, reg.flushScheduler.Flush(t.Context()))
 		require.False(t, reg.HasActiveViewForPartition(collID, p2, versionHasPartition(p2)))
+	})
+
+	t.Run("before_version_filter_and_preempt_down_views", func(t *testing.T) {
+		const v3 = uint64(103)
+		versionContainsP2 := func(version uint64) bool {
+			return version == v1 || version == v3
+		}
+		catalog, transport := newMockCatalog(), newMockSyncer()
+		reg := newTestRegistry(t, catalog, transport)
+		shard := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
+		sn := qviews.StreamingNode{PChannel: funcutil.ToPhysicalChannel(shard.VChannel)}
+		mgr := reg.Ensure(shard)
+
+		// V1 (covers p1+p2) reaches Up; V2 (covers p1 only) replaces V1 -> V1 enters ordinary Down (PreemptServingLease=false).
+		v1Ver := testVersion(1, 0, 1)
+		v2Ver := testVersion(2, 0, 1)
+		require.NoError(t, mgr.AddPreparing(t.Context(), makeBuilder(1, shard.VChannel, 1, p1, 1001, v1)))
+		require.NoError(t, reg.flushScheduler.Flush(t.Context()))
+		driveToUp(t, reg, transport, shard, v1Ver)
+
+		require.NoError(t, mgr.AddPreparing(t.Context(), makeBuilder(1, shard.VChannel, 2, p1, 1002, v2)))
+		require.NoError(t, reg.flushScheduler.Flush(t.Context()))
+		driveToUp(t, reg, transport, shard, v2Ver)
+		require.Equal(t, qviews.QueryViewStateDown, mgr.views[v1Ver].State())
+		require.False(t, mgr.views[v1Ver].View().GetMeta().GetControl().GetPreemptServingLease())
+
+		// Concurrent LoadPartitions adds V3 (LoadInfoVersion=103 >= v2, covers p2).
+		v3Ver := testVersion(3, 0, 1)
+		require.NoError(t, mgr.AddPreparing(t.Context(), makeBuilder(1, shard.VChannel, 3, p2, 1003, v3)))
+		require.NoError(t, reg.flushScheduler.Flush(t.Context()))
+
+		// HasActiveViewForPartitionsBeforeVersion(v2) sees V1 (< v2), ignores V3 (>= v2).
+		require.True(t, reg.HasActiveViewForPartitionsBeforeVersion(collID, v2, []int64{p2}, versionContainsP2))
+		require.False(t, reg.HasActiveViewForPartitionsBeforeVersion(collID, v2, nil, versionContainsP2))
+
+		// PreemptDownViewsForPartitionsBeforeVersion strengthens ONLY V1 (Down, < v2) with PreemptServingLease=true.
+		reg.PreemptDownViewsForPartitionsBeforeVersion(t.Context(), collID, v2, []int64{p2}, versionContainsP2)
+		require.NoError(t, reg.flushScheduler.Flush(t.Context()))
+		require.True(t, mgr.views[v1Ver].View().GetMeta().GetControl().GetPreemptServingLease())
+		require.False(t, mgr.views[v2Ver].View().GetMeta().GetControl().GetPreemptServingLease(), "Up V2 must not be preempted")
+		require.False(t, mgr.views[v3Ver].View().GetMeta().GetControl().GetPreemptServingLease(), "Preparing V3 >= v2 must not be preempted")
+
+		// Idempotent: second call does not trigger extra sync calls.
+		syncCallsBefore := transport.numSyncCalls()
+		reg.PreemptDownViewsForPartitionsBeforeVersion(t.Context(), collID, v2, []int64{p2}, versionContainsP2)
+		require.NoError(t, reg.flushScheduler.Flush(t.Context()))
+		require.Equal(t, syncCallsBefore, transport.numSyncCalls())
+
+		// Once SN confirms V1 Down, HasActiveViewForPartitionsBeforeVersion(v2) becomes false
+		// even though V3 (LoadInfoVersion=103 >= v2) is still Preparing with p2!
+		cbSN := transport.findOnSyncResponse(sn, v1Ver)
+		require.NotNil(t, cbSN)
+		cbSN(qviews.NewQueryViewAtStreamingNode(&viewpb.QueryViewMeta{
+			CollectionId: collID, ReplicaId: shard.ReplicaID, Vchannel: shard.VChannel,
+			Version: v1Ver.IntoProto(), State: viewpb.QueryViewState_QueryViewStateDown,
+		}, &viewpb.QueryViewOfStreamingNode{}))
+		require.NoError(t, reg.flushScheduler.Flush(t.Context()))
+		require.False(t, reg.HasActiveViewForPartitionsBeforeVersion(collID, v2, []int64{p2}, versionContainsP2))
+		require.True(t, reg.HasActiveViewForPartition(collID, p2, versionContainsP2), "DropPartition check still sees V3")
+	})
+
+	t.Run("legacy_version_zero_preempt_down_views", func(t *testing.T) {
+		catalog, transport := newMockCatalog(), newMockSyncer()
+		shard := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
+		v1Legacy := makeBuilder(1, shard.VChannel, 1, p2, 1001, 0).Build()
+		v1Legacy.Meta.State = viewpb.QueryViewState_QueryViewStateDown
+		v2Legacy := makeBuilder(1, shard.VChannel, 2, p1, 1002, 0).Build()
+		v2Legacy.Meta.State = viewpb.QueryViewState_QueryViewStateDown
+		catalog.listed = []*viewpb.QueryViewOfShard{v1Legacy, v2Legacy}
+
+		reg, err := RecoverShardViewRegistry(t.Context(), catalog, transport)
+		require.NoError(t, err)
+		t.Cleanup(reg.Close)
+
+		mgr := reg.Get(shard)
+		require.NotNil(t, mgr)
+		reg.PreemptDownViewsForPartitionsBeforeVersion(t.Context(), collID, v2, []int64{p2}, nil)
+		require.NoError(t, reg.flushScheduler.Flush(t.Context()))
+		require.True(t, mgr.views[testVersion(1, 0, 1)].View().GetMeta().GetControl().GetPreemptServingLease(),
+			"legacy Down view covering p2 must be strengthened")
+		require.False(t, mgr.views[testVersion(2, 0, 1)].View().GetMeta().GetControl().GetPreemptServingLease(),
+			"legacy Down view not covering p2 must stay untouched")
 	})
 }

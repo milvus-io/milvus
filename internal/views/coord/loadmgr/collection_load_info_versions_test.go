@@ -413,4 +413,12 @@ func TestLoadConfigVersionContainsPartition(t *testing.T) {
 	require.False(t, store.VersionContainsPartition(1, 0, 10))
 	require.False(t, store.VersionContainsPartition(1, 9999, 10))
 	require.False(t, store.VersionContainsPartition(999, v1, 10))
+
+	require.True(t, store.VersionContainsAnyPartition(1, v1, []int64{30, 20}))
+	require.False(t, store.VersionContainsAnyPartition(1, v1, []int64{30, 40}))
+	require.False(t, store.VersionContainsAnyPartition(1, v2, []int64{20, 30}))
+	require.True(t, store.VersionContainsAnyPartition(1, v2, []int64{20, 10}))
+	require.False(t, store.VersionContainsAnyPartition(1, v1, nil))
+	require.False(t, store.VersionContainsAnyPartition(1, 0, []int64{10}))
+	require.False(t, store.VersionContainsAnyPartition(1, 9999, []int64{10}))
 }

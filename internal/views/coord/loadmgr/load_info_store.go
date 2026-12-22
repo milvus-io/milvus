@@ -80,6 +80,26 @@ func (s *LoadConfigStore) VersionContainsPartition(collectionID int64, version u
 	return cfg != nil && slices.Contains(cfg.PartitionIDs, partitionID)
 }
 
+// VersionContainsAnyPartition reports whether the load configuration snapshot
+// identified by (collectionID, version) includes any partition in partitionIDs.
+func (s *LoadConfigStore) VersionContainsAnyPartition(collectionID int64, version uint64, partitionIDs []int64) bool {
+	if version == 0 || len(partitionIDs) == 0 {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cfg := s.history[collectionID][version]
+	if cfg == nil {
+		return false
+	}
+	for _, pid := range partitionIDs {
+		if slices.Contains(cfg.PartitionIDs, pid) {
+			return true
+		}
+	}
+	return false
+}
+
 // AcquireLoadInfo pins requirements through final durable View removal. It is
 // serialized with deletion, including creation before the View is persisted.
 func (s *LoadConfigStore) AcquireLoadInfo(ctx context.Context, collectionID int64, version uint64) (func(), error) {

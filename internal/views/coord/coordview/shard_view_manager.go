@@ -1130,56 +1130,40 @@ func (m *ShardViewManager) releaseEmptyAfterFailedPrepareLocked() {
 }
 
 // activeViewPartitionCheck returns the distinct non-zero LoadInfoVersions of
-// views on this shard that can still serve or admit new query plans on
-// StreamingNode, and reports whether any legacy version-0 such view directly
-// references partitionID. Callers resolve version partition membership after
-// m.mu is released to avoid lock nesting with LoadConfigStore.
+// views on this shard whose StreamingNode serving has not yet been confirmed
+// stopped, and reports whether any legacy version-0 such view directly
+// references any partition in partitionIDs. Callers resolve version partition
+// membership after m.mu is released to avoid lock nesting with LoadConfigStore.
 //
-// A view cannot admit new query plans on StreamingNode only when:
-//   - it has reached Dropped (SN already confirmed Dropped), or
-//   - it is Down or Dropping AND either:
-//     (a) StreamingNode already confirmed Down or Dropped (sm.snState), or
-//     (b) a same-schema Up view exists on this shard with a strictly higher
-//     LoadInfoVersion (SN persists Up before reporting it to Coord and
-//     fences all older LoadInfoVersions of that schema in
-//     tryAcquireUpViewForSchema).
-func (m *ShardViewManager) activeViewPartitionCheck(partitionID int64) (versions []uint64, legacyMatch bool) {
+// A view is excluded only when:
+//   - it has reached Dropped (all nodes, including SN, confirmed Dropped), or
+//   - it is Down or Dropping AND StreamingNode has already confirmed Down or
+//     Dropped (sm.snConfirmedStopped, reset to false on Coord recovery).
+//
+// When limitVersion is true, non-zero LoadInfoVersions >= beforeVersion are
+// ignored so ReleasePartitions waiting on targetVersion cannot be blocked by a
+// subsequent LoadPartitions publishing a higher LoadInfoVersion.
+func (m *ShardViewManager) activeViewPartitionCheck(partitionIDs []int64, beforeVersion uint64, limitVersion bool) (versions []uint64, legacyMatch bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	var maxUpLoadInfoBySchema map[int32]uint64
 	for _, sm := range m.views {
-		if sm.State() != qviews.QueryViewStateUp {
-			continue
-		}
-		meta := sm.View().GetMeta()
-		schemaVer := meta.GetSchemaVersion()
-		loadInfoVer := meta.GetLoadInfoVersion()
-		if maxUpLoadInfoBySchema == nil {
-			maxUpLoadInfoBySchema = make(map[int32]uint64)
-		}
-		if loadInfoVer > maxUpLoadInfoBySchema[schemaVer] {
-			maxUpLoadInfoBySchema[schemaVer] = loadInfoVer
-		}
-	}
-
-	for _, sm := range m.views {
-		meta := sm.View().GetMeta()
 		switch sm.State() {
 		case qviews.QueryViewStateDropped:
 			continue
 		case qviews.QueryViewStateDown, qviews.QueryViewStateDropping:
-			if sm.snState == qviews.QueryViewStateDown || sm.snState == qviews.QueryViewStateDropped {
-				continue
-			}
-			if maxUp, ok := maxUpLoadInfoBySchema[meta.GetSchemaVersion()]; ok && maxUp > meta.GetLoadInfoVersion() {
+			if sm.snConfirmedStopped {
 				continue
 			}
 		case qviews.QueryViewStatePreparing, qviews.QueryViewStateReady, qviews.QueryViewStateUp, qviews.QueryViewStateUnrecoverable:
 		default:
 			continue
 		}
-		if version := meta.GetLoadInfoVersion(); version != 0 {
+		version := sm.View().GetMeta().GetLoadInfoVersion()
+		if limitVersion && version != 0 && version >= beforeVersion {
+			continue
+		}
+		if version != 0 {
 			if !slices.Contains(versions, version) {
 				versions = append(versions, version)
 			}
@@ -1187,13 +1171,97 @@ func (m *ShardViewManager) activeViewPartitionCheck(partitionID int64) (versions
 		}
 		for _, node := range sm.View().GetQueryNode() {
 			for _, part := range node.GetPartitions() {
-				if part.GetPartitionId() == partitionID {
+				if slices.Contains(partitionIDs, part.GetPartitionId()) {
 					return versions, true
 				}
 			}
 		}
 	}
 	return versions, false
+}
+
+type preemptDownCandidate struct {
+	version         qviews.QueryViewVersion
+	loadInfoVersion uint64
+	legacyMatch     bool
+}
+
+// collectPreemptableDownCandidates returns already-Down views on this shard
+// that have not yet received SN stop confirmation or PreemptServingLease
+// control and whose LoadInfoVersion precedes beforeVersion (or is legacy 0).
+func (m *ShardViewManager) collectPreemptableDownCandidates(partitionIDs []int64, beforeVersion uint64) []preemptDownCandidate {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var candidates []preemptDownCandidate
+	for ver, sm := range m.views {
+		if sm.State() != qviews.QueryViewStateDown || sm.snConfirmedStopped {
+			continue
+		}
+		meta := sm.View().GetMeta()
+		if meta.GetControl().GetPreemptServingLease() {
+			continue
+		}
+		loadVer := meta.GetLoadInfoVersion()
+		if loadVer != 0 && loadVer >= beforeVersion {
+			continue
+		}
+		if loadVer != 0 {
+			candidates = append(candidates, preemptDownCandidate{version: ver, loadInfoVersion: loadVer})
+			continue
+		}
+		matched := false
+		for _, node := range sm.View().GetQueryNode() {
+			for _, part := range node.GetPartitions() {
+				if slices.Contains(partitionIDs, part.GetPartitionId()) {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				break
+			}
+		}
+		if matched {
+			candidates = append(candidates, preemptDownCandidate{version: ver, legacyMatch: true})
+		}
+	}
+	return candidates
+}
+
+// preemptDownViews strengthens already-Down views with PreemptServingLease so
+// StreamingNode bypasses timed LeaseDuration retention while still draining
+// active queryRefs.
+func (m *ShardViewManager) preemptDownViews(ctx context.Context, targets []qviews.QueryViewVersion) {
+	if len(targets) == 0 {
+		return
+	}
+	control := &viewpb.QueryViewControl{PreemptServingLease: true}
+	m.mu.Lock()
+	changed := false
+	for _, ver := range targets {
+		sm, ok := m.views[ver]
+		if !ok || sm.State() != qviews.QueryViewStateDown || sm.snConfirmedStopped {
+			continue
+		}
+		key, before := m.keyForStateMachine(sm), sm.State()
+		if !sm.EnterDownWithControl(control) {
+			continue
+		}
+		changed = true
+		qvobserve.Observe(ctx, qvobserve.CoordViewReleaseRequestedEvent{
+			ViewStateTransition: qvobserve.ViewStateTransition{
+				CollectionID: m.collectionIDForStateMachine(sm), View: key, From: before, To: sm.State(),
+			},
+		})
+		m.processStateMachine(sm)
+	}
+	if changed {
+		event := m.consumeDirtyEventLocked()
+		m.publishStatsLocked()
+		m.submitDirtyEvent(event)
+	}
+	m.mu.Unlock()
 }
 
 // abortRecovery prevents late sync callbacks from touching a failed instance.

@@ -220,43 +220,4 @@ func TestQueryViewPublicationFencedDuringHandoff(t *testing.T) {
 	stored, err = successor.ListQueryViews(ctx, "p1")
 	require.NoError(t, err)
 	require.Empty(t, stored)
-
-	// Atomic multi-view CommitReplicaQueryView saves V2 (Up) and removes superseded V1 (Down) in one txn.
-	v1 := &viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{
-		State: viewpb.QueryViewState_QueryViewStateUp, CollectionId: 1, Vchannel: "p1_1v0",
-		LoadInfoVersion: 1, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 1}, QueryVersion: 1},
-	}}
-	require.NoError(t, successor.CommitReplicaQueryView(ctx, next, v1))
-	v2 := &viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{
-		State: viewpb.QueryViewState_QueryViewStateUp, CollectionId: 1, Vchannel: "p1_1v0",
-		LoadInfoVersion: 2, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 2}, QueryVersion: 1},
-	}}
-	v1Down := proto.CloneOf(v1)
-	v1Down.Meta.State = viewpb.QueryViewState_QueryViewStateDown
-
-	// Negative CAS check: stale writer term or stale topology revision must reject
-	// the entire multi-view txn so neither V2 is written nor V1 is deleted.
-	require.ErrorIs(t, old.CommitReplicaQueryView(ctx, topology, v2, v1Down), metastore.ErrRecoveryWriterFenced)
-	staleRev := proto.CloneOf(next)
-	staleRev.Revision--
-	require.True(t, errors.Is(successor.CommitReplicaQueryView(ctx, staleRev, v2, v1Down), predicates.ErrNotMet))
-	stored, err = successor.ListQueryViews(ctx, "p1")
-	require.NoError(t, err)
-	require.Len(t, stored, 1, "rejected multi-view CAS must not delete V1 or write V2")
-	require.EqualValues(t, 1, stored[0].GetMeta().GetLoadInfoVersion())
-
-	// Valid multi-view CAS atomically saves V2 and removes V1.
-	require.NoError(t, successor.CommitReplicaQueryView(ctx, next, v2, v1Down))
-	stored, err = successor.ListQueryViews(ctx, "p1")
-	require.NoError(t, err)
-	require.Len(t, stored, 1)
-	require.EqualValues(t, 2, stored[0].GetMeta().GetLoadInfoVersion())
-
-	// Duplicate delete keys in a single batch must be deduplicated cleanly for etcd.
-	v2Down := proto.CloneOf(v2)
-	v2Down.Meta.State = viewpb.QueryViewState_QueryViewStateDown
-	require.NoError(t, successor.CommitReplicaQueryView(ctx, next, v2Down, v2Down, v1Down, v1Down))
-	stored, err = successor.ListQueryViews(ctx, "p1")
-	require.NoError(t, err)
-	require.Empty(t, stored)
 }

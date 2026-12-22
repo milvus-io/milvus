@@ -344,28 +344,45 @@ func (r *ShardViewRegistry) HasCollectionShards(collectionID int64) bool {
 }
 
 // HasActiveViewForPartition reports whether any resident shard of collectionID
-// still has a QueryView that can serve or admit new query plans for
-// partitionID. Preparing, Ready, Up, and Unrecoverable views always count as
-// active; Down and Dropping views are excluded only once StreamingNode has
-// confirmed Down/Dropped or a same-schema Up view with a strictly higher
-// LoadInfoVersion already fences them on StreamingNode.
+// still has a QueryView whose StreamingNode serving has not been confirmed
+// stopped and that covers partitionID. Preparing, Ready, Up, and Unrecoverable
+// views always count as active; Down and Dropping views are excluded only once
+// StreamingNode has confirmed Down or Dropped.
 func (r *ShardViewRegistry) HasActiveViewForPartition(collectionID, partitionID int64, versionContainsPartition func(version uint64) bool) bool {
-	r.mu.RLock()
-	managers := make([]*ShardViewManager, 0, len(r.collectionShards[collectionID]))
-	for shardID := range r.collectionShards[collectionID] {
-		if mgr := r.shards[shardID]; mgr != nil {
-			managers = append(managers, mgr)
-		}
-	}
-	r.mu.RUnlock()
+	return r.hasActiveViewForPartitions(collectionID, []int64{partitionID}, 0, false, versionContainsPartition)
+}
 
+// HasActiveViewForPartitionsBeforeVersion reports whether any resident shard of
+// collectionID still has a QueryView with LoadInfoVersion < beforeLoadInfoVersion
+// (or legacy version 0) whose StreamingNode serving has not been confirmed
+// stopped and that covers any partition in partitionIDs.
+func (r *ShardViewRegistry) HasActiveViewForPartitionsBeforeVersion(
+	collectionID int64,
+	beforeLoadInfoVersion uint64,
+	partitionIDs []int64,
+	versionContainsAnyPartition func(version uint64) bool,
+) bool {
+	if len(partitionIDs) == 0 {
+		return false
+	}
+	return r.hasActiveViewForPartitions(collectionID, partitionIDs, beforeLoadInfoVersion, true, versionContainsAnyPartition)
+}
+
+func (r *ShardViewRegistry) hasActiveViewForPartitions(
+	collectionID int64,
+	partitionIDs []int64,
+	beforeLoadInfoVersion uint64,
+	limitVersion bool,
+	versionMatches func(version uint64) bool,
+) bool {
+	managers := r.snapshotCollectionManagers(collectionID)
 	var checked map[uint64]bool
 	for _, mgr := range managers {
-		versions, legacyMatch := mgr.activeViewPartitionCheck(partitionID)
+		versions, legacyMatch := mgr.activeViewPartitionCheck(partitionIDs, beforeLoadInfoVersion, limitVersion)
 		if legacyMatch {
 			return true
 		}
-		if versionContainsPartition == nil {
+		if versionMatches == nil {
 			continue
 		}
 		for _, version := range versions {
@@ -375,13 +392,73 @@ func (r *ShardViewRegistry) HasActiveViewForPartition(collectionID, partitionID 
 			if _, seen := checked[version]; seen {
 				continue
 			}
-			if versionContainsPartition(version) {
+			if versionMatches(version) {
 				return true
 			}
 			checked[version] = false
 		}
 	}
 	return false
+}
+
+// PreemptDownViewsForPartitionsBeforeVersion strengthens already-Down views on
+// collectionID with LoadInfoVersion < beforeLoadInfoVersion (or legacy 0) that
+// cover any partition in partitionIDs with PreemptServingLease so StreamingNode
+// finishes Down promptly without waiting out LeaseDuration.
+func (r *ShardViewRegistry) PreemptDownViewsForPartitionsBeforeVersion(
+	ctx context.Context,
+	collectionID int64,
+	beforeLoadInfoVersion uint64,
+	partitionIDs []int64,
+	versionContainsAnyPartition func(version uint64) bool,
+) {
+	if len(partitionIDs) == 0 {
+		return
+	}
+	managers := r.snapshotCollectionManagers(collectionID)
+	var checked map[uint64]bool
+	for _, mgr := range managers {
+		candidates := mgr.collectPreemptableDownCandidates(partitionIDs, beforeLoadInfoVersion)
+		if len(candidates) == 0 {
+			continue
+		}
+		var targets []qviews.QueryViewVersion
+		for _, cand := range candidates {
+			if cand.legacyMatch {
+				targets = append(targets, cand.version)
+				continue
+			}
+			if versionContainsAnyPartition == nil {
+				continue
+			}
+			if checked == nil {
+				checked = make(map[uint64]bool, len(candidates))
+			}
+			matched, seen := checked[cand.loadInfoVersion]
+			if !seen {
+				matched = versionContainsAnyPartition(cand.loadInfoVersion)
+				checked[cand.loadInfoVersion] = matched
+			}
+			if matched {
+				targets = append(targets, cand.version)
+			}
+		}
+		if len(targets) > 0 {
+			mgr.preemptDownViews(ctx, targets)
+		}
+	}
+}
+
+func (r *ShardViewRegistry) snapshotCollectionManagers(collectionID int64) []*ShardViewManager {
+	r.mu.RLock()
+	managers := make([]*ShardViewManager, 0, len(r.collectionShards[collectionID]))
+	for shardID := range r.collectionShards[collectionID] {
+		if mgr := r.shards[shardID]; mgr != nil {
+			managers = append(managers, mgr)
+		}
+	}
+	r.mu.RUnlock()
+	return managers
 }
 
 // RequestCollectionRelease captures the withdrawn collection's managers under

@@ -30,8 +30,9 @@ type CoordQueryViewStateMachine struct {
 	view        *viewpb.QueryViewOfShard
 
 	// Per-node reported states.
-	snState  qviews.QueryViewState
-	qnStates map[int64]qviews.QueryViewState
+	snState            qviews.QueryViewState
+	snConfirmedStopped bool // Sticky once SN reports Down or Dropped; reset to false on Coord recovery.
+	qnStates           map[int64]qviews.QueryViewState
 
 	// Per-QN ready segment IDs reported during Preparing.
 	// Used by Balancer/Manager for progress tracking and decision-making.
@@ -450,6 +451,9 @@ func (sm *CoordQueryViewStateMachine) updateNodeState(report qviews.QueryViewAtW
 		sm.updateQNReadySegments(n.ID, report)
 	case qviews.StreamingNode:
 		sm.snState = report.State()
+		if report.State() == qviews.QueryViewStateDown || report.State() == qviews.QueryViewStateDropped {
+			sm.snConfirmedStopped = true
+		}
 	}
 }
 

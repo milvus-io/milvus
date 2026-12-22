@@ -1185,9 +1185,11 @@ func TestBroadcastDropPartitionPendingReleaseHandoff(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, broadcasts)
 
-	// Step 3: Complete handoff to V2 ([p2] only) on the shard -> V2 reaches Up, V1 moves to Down.
+	// Step 3: Complete handoff to V2 ([p2] only) on the shard -> V2 reaches Up, V1 moves to Down
+	// (SN has NOT confirmed V1 Down yet) -> DropPartition("p1") MUST STILL reject with 113!
 	mgr := registry.Get(qviews.ShardID{ReplicaID: 1, VChannel: vchannel})
 	require.NotNil(t, mgr)
+	v1Ver := qviews.QueryViewVersion{DataVersion: qviews.DataVersion{StreamingVersion: 1}, QueryVersion: 1}
 	v2Builder := qviews.NewQueryViewAtCoordBuilder(1, &viewpb.DataViewOfCollection{
 		CollectionId: collID,
 		DataVersion:  &viewpb.DataVersion{StreamingVersion: 2},
@@ -1205,10 +1207,26 @@ func TestBroadcastDropPartitionPendingReleaseHandoff(t *testing.T) {
 		testSyncer.report(collID, sn, v2Ver, qviews.QueryViewStateReady)
 		testSyncer.report(collID, sn, v2Ver, qviews.QueryViewStateUp)
 		stat := mgr.Stats()
-		return stat.UpLoadInfoVersion == v2
+		return stat.UpLoadInfoVersion == v2 && testSyncer.hasPushedState(sn, v1Ver, qviews.QueryViewStateDown)
 	}, 5*time.Second, 10*time.Millisecond)
 
-	// Step 4: Now that V2 is Up and V1 is Down, DropPartition("p1") succeeds immediately.
+	err = core.broadcastDropPartition(context.Background(), &milvuspb.DropPartitionRequest{
+		DbName:         dbName,
+		CollectionName: collName,
+		PartitionName:  "p1",
+	})
+	require.ErrorIs(t, err, merr.ErrCollectionDDLConflict)
+	require.Equal(t, int32(113), merr.Code(err))
+	require.Equal(t, 1, broadcasts)
+
+	// Step 4: Once SN confirms V1 Down, DropPartition("p1") succeeds immediately.
+	require.Eventually(t, func() bool {
+		testSyncer.report(collID, sn, v1Ver, qviews.QueryViewStateDown)
+		return !registry.HasActiveViewForPartition(collID, p1ID, func(version uint64) bool {
+			return store.VersionContainsPartition(collID, version, p1ID)
+		})
+	}, 5*time.Second, 10*time.Millisecond)
+
 	err = core.broadcastDropPartition(context.Background(), &milvuspb.DropPartitionRequest{
 		DbName:         dbName,
 		CollectionName: collName,
