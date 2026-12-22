@@ -1,5 +1,6 @@
 import io
 import json
+import math
 import os
 import posixpath
 import re
@@ -79,16 +80,6 @@ class TestMilvusClientSnapshotBase(TestMilvusClientV2Base):
                 return path[len(bucket_prefix) :]
             return path
         return loc.lstrip("/")
-
-    @classmethod
-    def _snapshot_root_path(cls, s3_location, bucket):
-        """Derive Milvus MinIO root_path from a snapshot s3_location."""
-        key = cls._snapshot_uri_object_key(s3_location, bucket)
-        if "/snapshots/" in key:
-            return key.split("/snapshots/", 1)[0].strip("/")
-        if key.startswith("snapshots/"):
-            return ""
-        return os.getenv("MILVUS_MINIO_ROOT_PATH", "files").strip("/")
 
     @staticmethod
     def _read_minio_bytes(store, bucket, key):
@@ -1463,10 +1454,12 @@ class TestMilvusClientSnapshotDataOperations(TestMilvusClientSnapshotBase):
             name: {seg["channel_name"] for seg in data if int(seg["partition_id"]) == pid}
             for name, pid in partitions.items()
         }
+        common_channels = channels["_default"]
         if (
             counts != {"_default": 100, "part_a": 115, "part_b": 100}
             or sum(counts.values()) != 315
-            or any(len(chs) != 2 for chs in channels.values())
+            or len(common_channels) != 2
+            or any(chs != common_channels for chs in channels.values())
         ):
             return False
 
@@ -1486,11 +1479,9 @@ class TestMilvusClientSnapshotDataOperations(TestMilvusClientSnapshotBase):
             else:
                 return False
 
-        if not part_a_by_channel or not coll_by_channel:
+        if set(part_a_by_channel) != common_channels:
             return False
-        if not set(part_a_by_channel) <= channels["part_a"]:
-            return False
-        if not set(coll_by_channel) <= (channels["_default"] & channels["part_b"]):
+        if set(coll_by_channel) != common_channels:
             return False
 
         # Each PK routes to one vchannel; channel-scoped delete sets must be disjoint and complete.
@@ -1919,8 +1910,18 @@ class TestMilvusClientSnapshotIndex(TestMilvusClientSnapshotBase):
                 limit=10,
                 output_fields=["id"],
             )
-            assert len(bm25_res[0]) == 10
-            assert all(hit["id"] in expected_text_ids for hit in bm25_res[0])
+            bm25_hits = bm25_res[0]
+            assert len(bm25_hits) == 10
+            bm25_ids = [hit["id"] for hit in bm25_hits]
+            assert len(set(bm25_ids)) == 10, f"Expected 10 distinct BM25 hit IDs, got {bm25_ids}"
+            assert set(bm25_ids) <= expected_text_ids, f"Unexpected BM25 hit IDs: {bm25_ids}"
+            bm25_scores = [hit["distance"] for hit in bm25_hits]
+            assert all(math.isfinite(score) and score > 0 for score in bm25_scores), (
+                f"Expected finite positive BM25 scores, got {bm25_scores}"
+            )
+            assert bm25_scores == sorted(bm25_scores, reverse=True), (
+                f"Expected non-increasing BM25 scores, got {bm25_scores}"
+            )
 
             # 3. JSON Path index filters (VARCHAR + DOUBLE)
             expected_path_ids = {i for i in range(nb) if categories[i % len(categories)] == "gamma" and (i % 100) >= 95}
@@ -2339,33 +2340,69 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
 
     @classmethod
     def _verify_restored_lob_manifests(
-        cls, store, bucket, root_path, source_collection_id, restored_collection_id, field_id
+        cls,
+        store,
+        bucket,
+        s3_location,
+        source_collection_id,
+        restored_collection_id,
+        field_id,
+        expected_total_rows=None,
     ):
-        """Verify restored Storage V3 segment manifests reference target-owned LOB paths and objects exist."""
+        """Verify Storage V3 segment manifests published by a verification snapshot reference target-owned LOBs."""
         import fastavro
+        from common.snapshot_import_common import snapshot_manifest_versions
 
-        target_prefix = (
-            f"{root_path}/insert_log/{restored_collection_id}/"
-            if root_path
-            else f"insert_log/{restored_collection_id}/"
-        )
-        all_keys = [obj.object_name for obj in store.list_objects(bucket, prefix=target_prefix, recursive=True)]
-        manifest_re = re.compile(r"^(.*)/_metadata/manifest-(\d+)\.avro$")
-        latest_manifests = {}
-        for key in all_keys:
-            m = manifest_re.match(key)
-            if not m:
+        metadata_key = cls._snapshot_uri_object_key(s3_location, bucket)
+        anchor = re.fullmatch(r"(?:(.*)/)?snapshots/[0-9]+/metadata/[0-9]+\.json", metadata_key)
+        assert anchor, f"Unexpected snapshot metadata key format: {metadata_key}"
+        root = anchor.group(1) or ""
+        metadata = json.loads(cls._read_minio_bytes(store, bucket, metadata_key))
+        manifest_list = metadata.get("manifest_list") or []
+        assert manifest_list, f"Snapshot {metadata_key} has no segment manifests: {metadata}"
+
+        packed_manifests = snapshot_manifest_versions(metadata)
+        assert packed_manifests, f"Snapshot {metadata_key} has no storagev2_manifest_list entries: {metadata}"
+
+        data_segments = []
+        for raw_path in manifest_list:
+            seg_key = cls._snapshot_uri_object_key(raw_path, bucket)
+            seg_records = list(fastavro.reader(io.BytesIO(cls._read_minio_bytes(store, bucket, seg_key))))
+            assert len(seg_records) == 1, f"Expected 1 record in {seg_key}, got {len(seg_records)}"
+            rec = seg_records[0]
+            if int(rec.get("segment_level", 0)) == 1 or int(rec.get("num_of_rows", 0)) <= 0:
                 continue
-            seg_base, version = m.group(1), int(m.group(2))
-            if seg_base not in latest_manifests or version > latest_manifests[seg_base][0]:
-                latest_manifests[seg_base] = (version, key)
-        assert latest_manifests, (
-            f"Expected Storage V3 segment manifest under {target_prefix} in bucket {bucket}, got keys={all_keys}"
+            data_segments.append(rec)
+        assert data_segments, f"No L1 data segments in snapshot {metadata_key}"
+        data_seg_ids = {int(seg["segment_id"]) for seg in data_segments}
+        assert len(data_seg_ids) == len(data_segments), f"Duplicate segment IDs in snapshot {metadata_key}"
+        if metadata.get("segment_ids") is not None:
+            assert data_seg_ids <= {int(seg_id) for seg_id in metadata["segment_ids"]}, (
+                f"Data segment IDs {sorted(data_seg_ids)} missing from metadata.segment_ids={metadata['segment_ids']}"
+            )
+        assert set(packed_manifests) == data_seg_ids, (
+            f"Snapshot {metadata_key} storagev2_manifest_list segment IDs {sorted(packed_manifests)} "
+            f"!= data segment IDs {sorted(data_seg_ids)}"
         )
+        if expected_total_rows is not None:
+            assert sum(int(seg["num_of_rows"]) for seg in data_segments) == expected_total_rows, (
+                f"Snapshot row count mismatch: expected {expected_total_rows}, got {data_segments}"
+            )
 
-        verified_lob_keys = set()
+        target_prefix = posixpath.join(root, f"insert_log/{restored_collection_id}") + "/"
         source_segment_marker = f"/insert_log/{source_collection_id}/"
-        for seg_base, (_, manifest_key) in sorted(latest_manifests.items()):
+        verified_lob_keys = set()
+        for seg in sorted(data_segments, key=lambda s: int(s["segment_id"])):
+            seg_id = int(seg["segment_id"])
+            part_id = int(seg["partition_id"])
+            raw_base_path, version = packed_manifests[seg_id]
+            seg_base = cls._snapshot_uri_object_key(raw_base_path, bucket).rstrip("/")
+            expected_base = posixpath.join(root, f"insert_log/{restored_collection_id}/{part_id}/{seg_id}")
+            assert seg_base == expected_base, (
+                f"Segment {seg_id} manifest base_path {seg_base!r} != expected {expected_base!r}"
+            )
+            manifest_key = f"{seg_base}/_metadata/manifest-{version}.avro"
+            assert store.stat_object(bucket, manifest_key).size > 0, f"Empty packed manifest {manifest_key}"
             avro_bytes = cls._read_minio_bytes(store, bucket, manifest_key)
             records = list(fastavro.reader(io.BytesIO(avro_bytes)))
             assert len(records) == 1, f"Expected 1 record in {manifest_key}, got {len(records)}"
@@ -2396,7 +2433,8 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
                 verified_lob_keys.add(lob_key)
 
         assert verified_lob_keys, (
-            f"Restored manifests under {target_prefix} registered no lob_files for field_id={field_id}: {latest_manifests}"
+            f"Restored verification snapshot {metadata_key} registered no lob_files for field_id={field_id}: "
+            f"{packed_manifests}"
         )
         return sorted(verified_lob_keys)
 
@@ -2697,6 +2735,7 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
         client = self._client()
         collection_name = cf.gen_collection_name_by_testcase_name()
         snapshot_name = cf.gen_unique_str(prefix)
+        verify_snapshot_name = cf.gen_unique_str(prefix + "_verify_lob")
         restored_collection_name = cf.gen_unique_str(prefix + "_restored")
 
         schema, _ = self.create_schema(client, enable_dynamic_field=False, auto_id=False)
@@ -2719,6 +2758,7 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
         self.create_collection(client, collection_name, schema=schema, index_params=index_params, num_shards=1)
 
         snapshot_created = False
+        verify_snapshot_created = False
         restored_created = False
         try:
             rng = np.random.default_rng(seed=56346)
@@ -2749,7 +2789,6 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
 
             self.create_snapshot(client, snapshot_name, collection_name)
             snapshot_created = True
-            snap_info, _ = self.describe_snapshot(client, snapshot_name, collection_name)
 
             job_id, _ = self.restore_snapshot(client, snapshot_name, collection_name, restored_collection_name)
             restored_created = True
@@ -2759,24 +2798,31 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
             restored_collection_id = str(restored_desc["collection_id"])
             content_field_id = next(int(f["field_id"]) for f in restored_desc["fields"] if f["name"] == "content")
 
-            # Drop source snapshot and collection, then verify restored Storage V3 manifests point only
-            # at target-owned LOB objects (not source paths masked by the 1h LOB GC safety window).
+            # Drop source snapshot and collection, then capture a verification snapshot before load
+            # to verify the exact DataCoord-published Storage V3 manifest revisions point only at
+            # target-owned LOB objects (not source paths masked by the 1h LOB GC safety window).
             self.drop_snapshot(client, snapshot_name, collection_name)
             snapshot_created = False
             self.drop_collection(client, collection_name)
 
+            self.create_snapshot(client, verify_snapshot_name, restored_collection_name)
+            verify_snapshot_created = True
+            verify_snap_info, _ = self.describe_snapshot(client, verify_snapshot_name, restored_collection_name)
+
             minio_cfg = etc.get_minio_config(minio_host, minio_bucket)
             store = etc.new_minio_client(minio_cfg)
-            root_path = self._snapshot_root_path(snap_info.s3_location, minio_cfg["bucket"])
             verified_lobs = self._verify_restored_lob_manifests(
                 store,
                 minio_cfg["bucket"],
-                root_path,
+                verify_snap_info.s3_location,
                 source_collection_id,
                 restored_collection_id,
                 content_field_id,
+                expected_total_rows=len(expected_texts),
             )
             log.info(f"Verified target-owned restored LOB objects: {verified_lobs}")
+            self.drop_snapshot(client, verify_snapshot_name, restored_collection_name)
+            verify_snapshot_created = False
 
             self.load_collection(client, restored_collection_name)
             res, _ = self.query(
@@ -2787,6 +2833,10 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
                 limit=50,
             )
             assert len(res) == len(expected_texts)
+            assert {row["id"] for row in res} == set(expected_texts), (
+                f"Restored LOB readback PK set mismatch: expected {sorted(expected_texts)}, "
+                f"got {sorted(row['id'] for row in res)}"
+            )
             for row in res:
                 pk = row["id"]
                 assert row["content"] == expected_texts[pk], (
@@ -2813,6 +2863,10 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
             )
             assert {hit["id"] for hit in bm25_res[0]} == expected_match_ids
         finally:
+            if verify_snapshot_created:
+                self.drop_snapshot(
+                    client, verify_snapshot_name, restored_collection_name, check_task=CheckTasks.check_nothing
+                )
             if snapshot_created:
                 self.drop_snapshot(client, snapshot_name, collection_name, check_task=CheckTasks.check_nothing)
             if restored_created:
