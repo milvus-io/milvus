@@ -978,28 +978,29 @@ class SegmentExpr : public Expr {
         return *cached_index_valid_res_;
     }
 
+    // Segment row at which the next sequential batch starts.
     int64_t
-    GetNextBatchSize() {
+    GetCurrentPosition() {
         EnsureExecPathDetermined();
         if (exec_path_ == ExprExecPath::JsonStats) {
-            const auto remaining = active_count_ - current_data_global_pos_;
-            return remaining <= 0 ? 0 : std::min(batch_size_, remaining);
+            return current_data_global_pos_;
         }
         auto current_chunk =
             UseIndexCursor() ? current_index_chunk_ : current_data_chunk_;
         auto current_chunk_pos = UseIndexCursor() ? current_index_chunk_pos_
                                                   : current_data_chunk_pos_;
-        auto current_rows = 0;
         if (segment_->is_chunked()) {
-            current_rows =
-                UseIndexCursor() && segment_->type() == SegmentType::Sealed
-                    ? current_chunk_pos
-                    : NumRowsUntilChunk(field_id_, current_chunk) +
-                          current_chunk_pos;
-        } else {
-            current_rows = current_chunk * size_per_chunk_ + current_chunk_pos;
+            return UseIndexCursor() && segment_->type() == SegmentType::Sealed
+                       ? current_chunk_pos
+                       : NumRowsUntilChunk(field_id_, current_chunk) +
+                             current_chunk_pos;
         }
-        const auto remaining = active_count_ - current_rows;
+        return current_chunk * size_per_chunk_ + current_chunk_pos;
+    }
+
+    int64_t
+    GetNextBatchSize() {
+        const auto remaining = active_count_ - GetCurrentPosition();
         return remaining <= 0 ? 0 : std::min(batch_size_, remaining);
     }
 
