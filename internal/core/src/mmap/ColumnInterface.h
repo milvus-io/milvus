@@ -114,13 +114,6 @@ class ColumnInterface {
     Prepare(milvus::OpContext* op_ctx) const {
     }
 
-    // Optional eager warmup, from this segment row to the end of the column.
-    virtual void
-    PrefetchFrom(OpContext*,
-                 int64_t start,
-                 const detail::ColumnFilterPtr&) const {
-    }
-
     // True means preloaded statistics rule out all matches. Callers that
     // distinguish NULL from FALSE still need row validity.
     // Missing statistics or an empty column are not proof of exclusion.

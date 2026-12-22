@@ -187,8 +187,10 @@ PrefetchCanceled(OpContext* ctx) {
 void
 PrefetchStatsColumn(OpContext* ctx,
                     const std::shared_ptr<ColumnInterface>& column) {
-    if (!PrefetchCanceled(ctx)) {
-        column->PrefetchFrom(ctx, 0, nullptr);
+    if (!PrefetchCanceled(ctx) && column->NumRows() != 0) {
+        auto options = ScanOptions::ForData(0, TargetType::None);
+        options.prefetch = true;
+        column->Scan(ctx, options);
     }
 }
 
