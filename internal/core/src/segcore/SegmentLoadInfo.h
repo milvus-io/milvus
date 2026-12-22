@@ -775,6 +775,48 @@ class SegmentLoadInfo {
         return field_index_has_raw_data_.count(field_id) > 0;
     }
 
+    // Whether a field whose index provides raw data is allowed to skip loading
+    // its raw column. For VECTOR_ARRAY, element-nullable fields keep the raw
+    // column (element validity bitmaps live there), and struct-child
+    // VECTOR_ARRAY fields require another live, in-scope non-VECTOR_ARRAY
+    // sibling column to build StructElementOffsets.
+    [[nodiscard]] bool
+    CanIndexSkipRawFieldData(FieldId field_id,
+                             const SealedFieldLayoutPtr& fields) const {
+        if (!fields || !fields->has_field(field_id)) {
+            return false;
+        }
+        const auto& field_meta = (*fields)[field_id];
+        if (field_meta.get_data_type() != DataType::VECTOR_ARRAY) {
+            return true;
+        }
+        if (field_meta.is_element_nullable()) {
+            return false;
+        }
+        const auto struct_name = GetStructNameForArrayField(field_meta);
+        if (!struct_name.has_value()) {
+            // Standalone VECTOR_ARRAY does not participate in struct offsets.
+            return true;
+        }
+        const auto row_columns = CollectRowColumnFields();
+        for (const auto sibling_id : fields->get_field_ids()) {
+            if (sibling_id == field_id || !HasFieldInSchema(sibling_id) ||
+                !fields->IsFieldInLoadScope(sibling_id)) {
+                continue;
+            }
+            const auto& sibling = (*fields)[sibling_id];
+            if (sibling.get_data_type() == DataType::VECTOR_ARRAY ||
+                GetStructNameForArrayField(sibling) != struct_name) {
+                continue;
+            }
+            if (row_columns.count(sibling_id) > 0 &&
+                !IsFieldFilledWithDefault(sibling_id)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     [[nodiscard]] bool
     ShouldEagerLoadManifestField(FieldId field_id,
                                  const SealedFieldLayoutPtr& fields,
@@ -1411,7 +1453,8 @@ class SegmentLoadInfo {
     bool
     IndexSkipsRawFieldData(FieldId field_id,
                            const SealedFieldLayoutPtr& fields) const {
-        return FieldIndexHasRawData(field_id) ||
+        return (FieldIndexHasRawData(field_id) &&
+                CanIndexSkipRawFieldData(field_id, fields)) ||
                (field_index_id_cache_.count(field_id) != 0 &&
                 fields->IsBM25FunctionOutput(field_id));
     }
