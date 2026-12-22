@@ -25,7 +25,7 @@ import (
 	"strings"
 
 	"github.com/cockroachdb/errors"
-	"github.com/hamba/avro/v2/ocf"
+	"github.com/iskorotkov/avro/v2/ocf"
 	strictjson "sigs.k8s.io/json"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
