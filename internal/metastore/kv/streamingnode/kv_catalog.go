@@ -273,8 +273,8 @@ func (c *catalog) SaveQueryViews(ctx context.Context, pChannelName string, views
 }
 
 // CommitReplicaQueryView checks the desired topology and catalog writer term
-// in the transaction publishing Up or removing its durable record.
-func (c *catalog) CommitReplicaQueryView(ctx context.Context, t *streamingpb.WALReplicaTopology, v *viewpb.QueryViewOfShard) error {
+// in the transaction publishing Up or removing durable records.
+func (c *catalog) CommitReplicaQueryView(ctx context.Context, t *streamingpb.WALReplicaTopology, views ...*viewpb.QueryViewOfShard) error {
 	topo, err := proto.Marshal(t)
 	if err != nil {
 		return err
@@ -282,7 +282,7 @@ func (c *catalog) CommitReplicaQueryView(ctx context.Context, t *streamingpb.WAL
 	if c.writer == nil || c.writer.value != strconv.FormatInt(t.WriterTerm, 10) {
 		return metastore.ErrRecoveryWriterFenced
 	}
-	return c.saveQueryViews(ctx, t.Pchannel, []*viewpb.QueryViewOfShard{v}, predicates.ValueEqual(streamingcoord.TopologyKey(t.Pchannel), string(topo)))
+	return c.saveQueryViews(ctx, t.Pchannel, views, predicates.ValueEqual(streamingcoord.TopologyKey(t.Pchannel), string(topo)))
 }
 
 func (c *catalog) saveQueryViews(ctx context.Context, pChannelName string, views []*viewpb.QueryViewOfShard, guards ...predicates.Predicate) error {

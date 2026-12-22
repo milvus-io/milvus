@@ -487,10 +487,11 @@ func (m *ShardViewManager) addPreparing(ctx context.Context, builder *qviews.Que
 	view := builder.Build()
 	m.mu.Lock()
 	err := m.validateManualPreparationLocked(view, source, preparation)
-	m.mu.Unlock()
 	if err != nil {
+		m.releaseEmptyAfterFailedPrepareLocked()
 		return err
 	}
+	m.mu.Unlock()
 
 	// Get pins the exact version against GC, but may wait for collection I/O.
 	// Keep both construction and acquisition outside the manager lock so node

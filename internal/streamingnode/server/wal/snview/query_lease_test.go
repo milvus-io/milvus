@@ -383,3 +383,117 @@ func TestSNStillLeasesV1UntilDroppedOrSameSchemaV2Up(t *testing.T) {
 	require.EqualValues(t, 2, lease.Meta.GetLoadInfoVersion(), "same-schema V2 Up fences V1")
 	lease.Release()
 }
+
+func TestReplicaRetirementNeverReselectsOrResurrectsSupersededLoadInfo(t *testing.T) {
+	cat, mgr, reports := newMockCatalog(), newMockResourceManager(), &reportCollector{}
+	h := recoverSNQueryViewHandler(t.Context(), testPChannel, cat, mgr, nil)
+	h.leaseDuration = time.Hour
+
+	applyAndDriveUp := func(dv int64, schema int32, loadInfo uint64) qviews.QueryViewKey {
+		t.Helper()
+		prep := newPreparingSNView(dv).IntoProto()
+		prep.Meta.SchemaVersion = schema
+		prep.Meta.LoadInfoVersion = loadInfo
+		prepView := qviews.NewQueryViewAtWorkNodeFromProto(prep)
+		h.ApplyViews([]handler.ApplyView{{View: prepView, OnReport: reports.onReport}})
+		res, ok := mgr.getAcquired(prepView.QueryViewKey())
+		require.True(t, ok)
+		res.OnReady()
+		up := newSNViewWithState(dv, viewpb.QueryViewState_QueryViewStateUp).IntoProto()
+		up.Meta.SchemaVersion = schema
+		up.Meta.LoadInfoVersion = loadInfo
+		h.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(up), OnReport: reports.onReport}})
+		return prepView.QueryViewKey()
+	}
+
+	// Step 1: V1 (schema=0, LoadInfoVersion=1) becomes Up and an active query pins it.
+	v1Key := applyAndDriveUp(1, 0, 1)
+	shardID := v1Key.ShardID
+	v1Lease, err := h.AcquireLatestUpView(t.Context(), shardID)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, v1Lease.Meta.GetLoadInfoVersion())
+
+	// Step 2: Partial ReleasePartitions brings same-schema V2 (LoadInfoVersion=2) Up
+	// (no active queries on V2). V1's KV record is atomically removed when V2 persists Up.
+	v2Key := applyAndDriveUp(2, 0, 2)
+	persisted, err := cat.ListQueryViews(t.Context(), testPChannel)
+	require.NoError(t, err)
+	require.Len(t, persisted, 1, "superseded V1 must be removed from KV when V2 persists Up")
+	require.EqualValues(t, 2, persisted[0].GetMeta().GetLoadInfoVersion())
+
+	// Step 3: Replica retirement pushes ordinary Down (nil control) to both V1 and V2.
+	// V2 (queryRefs==0) completes Down immediately while V1 (queryRefs==1) is still draining.
+	v1Down := newSNViewWithState(1, viewpb.QueryViewState_QueryViewStateDown).IntoProto()
+	v1Down.Meta.LoadInfoVersion = 1
+	v2Down := newSNViewWithState(2, viewpb.QueryViewState_QueryViewStateDown).IntoProto()
+	v2Down.Meta.LoadInfoVersion = 2
+	h.ApplyViews([]handler.ApplyView{
+		{View: qviews.NewQueryViewAtWorkNodeFromProto(v1Down), OnReport: reports.onReport},
+		{View: qviews.NewQueryViewAtWorkNodeFromProto(v2Down), OnReport: reports.onReport},
+	})
+
+	shard := h.shards[shardID]
+	shard.mu.Lock()
+	require.Equal(t, qviews.QueryViewStateDown, shard.views[v2Key.QueryViewVersion].sm.State())
+	require.Equal(t, qviews.QueryViewStateUp, shard.views[v1Key.QueryViewVersion].sm.State(), "V1 still drains active query")
+	require.Nil(t, shard.maxUpVersion, "retiring V2 must not re-advertise superseded V1 in replica directory")
+	shard.mu.Unlock()
+
+	// Step 4: New query planning (Latest, AtSchema(0), unfiltered Planning) MUST NOT select V1.
+	_, err = h.AcquireLatestUpView(t.Context(), shardID)
+	require.Error(t, err)
+	_, err = h.AcquireUpViewAtSchema(t.Context(), shardID, 0)
+	require.Error(t, err)
+	_, err = h.AcquireUpViewForPlanning(t.Context(), shardID, nil, PlanningOptions{BypassHandoff: true})
+	require.Error(t, err)
+
+	// Step 5: SN restart right in this window (V2 Down completed, V1 still draining)
+	// MUST NOT resurrect V1 from KV catalog.
+	persistedAfterV2Down, err := cat.ListQueryViews(t.Context(), testPChannel)
+	require.NoError(t, err)
+	require.Empty(t, persistedAfterV2Down, "KV catalog must not retain superseded V1 after V2 completes Down")
+	restarted := recoverSNQueryViewHandler(t.Context(), testPChannel, cat, newMockResourceManager(), persistedAfterV2Down)
+	_, err = restarted.AcquireLatestUpView(t.Context(), shardID)
+	require.Error(t, err)
+	_, err = restarted.AcquireUpViewAtSchema(t.Context(), shardID, 0)
+	require.Error(t, err)
+
+	// Step 6: Delayed stale Up push (schema=0, LoadInfoVersion=1) after floor=2 must not
+	// persist to KV or become selectable for new planning.
+	applyAndDriveUp(3, 0, 1)
+	persistedAfterStaleUp, err := cat.ListQueryViews(t.Context(), testPChannel)
+	require.NoError(t, err)
+	require.Empty(t, persistedAfterStaleUp, "stale LoadInfoVersion must not write back to KV")
+	_, err = h.AcquireLatestUpView(t.Context(), shardID)
+	require.Error(t, err)
+
+	// Step 7: Existing in-flight query on V1 still drains cleanly and releases V1.
+	v1Lease.Release()
+	// Also test multi-schema isolation: schema=1 LoadInfoVersion=2 does NOT supersede schema=0 LoadInfoVersion=1.
+	cat2, mgr2, rep2 := newMockCatalog(), newMockResourceManager(), &reportCollector{}
+	h2 := recoverSNQueryViewHandler(t.Context(), testPChannel, cat2, mgr2, nil)
+	drive := func(dv int64, schema int32, loadInfo uint64) qviews.ShardID {
+		prep := newPreparingSNView(dv).IntoProto()
+		prep.Meta.SchemaVersion = schema
+		prep.Meta.LoadInfoVersion = loadInfo
+		pv := qviews.NewQueryViewAtWorkNodeFromProto(prep)
+		h2.ApplyViews([]handler.ApplyView{{View: pv, OnReport: rep2.onReport}})
+		r, ok := mgr2.getAcquired(pv.QueryViewKey())
+		require.True(t, ok)
+		r.OnReady()
+		up := newSNViewWithState(dv, viewpb.QueryViewState_QueryViewStateUp).IntoProto()
+		up.Meta.SchemaVersion = schema
+		up.Meta.LoadInfoVersion = loadInfo
+		h2.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(up), OnReport: rep2.onReport}})
+		return pv.ShardID()
+	}
+	sid2 := drive(1, 0, 1)
+	drive(2, 1, 2)
+	views2, err := cat2.ListQueryViews(t.Context(), testPChannel)
+	require.NoError(t, err)
+	require.Len(t, views2, 2, "different SchemaVersion must not evict older schema's KV record")
+	l0, err := h2.AcquireUpViewAtSchema(t.Context(), sid2, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, l0.Meta.GetLoadInfoVersion())
+	l0.Release()
+}

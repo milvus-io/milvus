@@ -220,4 +220,22 @@ func TestQueryViewPublicationFencedDuringHandoff(t *testing.T) {
 	stored, err = successor.ListQueryViews(ctx, "p1")
 	require.NoError(t, err)
 	require.Empty(t, stored)
+
+	// Atomic multi-view CommitReplicaQueryView saves V2 (Up) and removes superseded V1 (Down) in one txn.
+	v1 := &viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{
+		State: viewpb.QueryViewState_QueryViewStateUp, CollectionId: 1, Vchannel: "p1_1v0",
+		LoadInfoVersion: 1, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 1}, QueryVersion: 1},
+	}}
+	require.NoError(t, successor.CommitReplicaQueryView(ctx, next, v1))
+	v2 := &viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{
+		State: viewpb.QueryViewState_QueryViewStateUp, CollectionId: 1, Vchannel: "p1_1v0",
+		LoadInfoVersion: 2, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 2}, QueryVersion: 1},
+	}}
+	v1Down := proto.CloneOf(v1)
+	v1Down.Meta.State = viewpb.QueryViewState_QueryViewStateDown
+	require.NoError(t, successor.CommitReplicaQueryView(ctx, next, v2, v1Down))
+	stored, err = successor.ListQueryViews(ctx, "p1")
+	require.NoError(t, err)
+	require.Len(t, stored, 1)
+	require.EqualValues(t, 2, stored[0].GetMeta().GetLoadInfoVersion())
 }

@@ -698,3 +698,48 @@ func TestRetiredViewCancelsStalePreparingBeforeReaderVotes(t *testing.T) {
 	}
 	t.Fatal("retired view missing from replica snapshot")
 }
+
+func TestWriterViewControlUpAtomicallyRemovesSupersededLoadInfo(t *testing.T) {
+	f := newReplicaPreparationTest(t)
+	// v1 (LoadInfoVersion=0) is durable Up; pin v1 with an active query so v1 stays Up while draining.
+	v1Lease, err := f.views.AcquireUpView(f.ctx, f.v1.ShardID, f.v1.QueryViewVersion)
+	require.NoError(t, err)
+	defer v1Lease.Release()
+
+	// Advance template (V2) to LoadInfoVersion=2 and drive it to Up through writerViewControl.
+	f.template.Meta.LoadInfoVersion = 2
+	f.local.OnReady()
+	f.subscribe(2)(viewpb.QueryViewState_QueryViewStateReady)
+	f.subscribe(3)(viewpb.QueryViewState_QueryViewStateReady)
+	f.expectReport(qviews.QueryViewStateReady)
+	f.reports = f.push(qviews.QueryViewStateUp)
+	f.expectReport(qviews.QueryViewStateUp)
+
+	// V2's Up commit must have atomically deleted superseded v1 from KV catalog.
+	persisted, err := f.catalog.ListQueryViews(f.ctx, "p")
+	require.NoError(t, err)
+	require.Len(t, persisted, 1)
+	require.EqualValues(t, 2, persisted[0].GetMeta().GetLoadInfoVersion())
+
+	// A stale confirm(Up) for LoadInfoVersion=1 must be skipped without writing back to KV.
+	stale := proto.CloneOf(f.template)
+	stale.Meta.Version.QueryVersion++
+	stale.Meta.LoadInfoVersion = 1
+	stale.Meta.State = viewpb.QueryViewState_QueryViewStateUp
+	staleKey := viewKey(stale)
+	f.control.publisher.PublishView(stale, viewpb.QueryViewState_QueryViewStatePreparing)
+	for _, rid := range []int64{2, 3} {
+		sub, _, subErr := f.control.publisher.Subscribe(rid)
+		require.NoError(t, subErr)
+		sub.Report(&streamingpb.WALQueryViewReport{
+			View:       &viewpb.QueryViewKey{Shard: staleKey.ShardID.IntoProto(), Version: staleKey.QueryViewVersion.IntoProto()},
+			LocalState: viewpb.QueryViewState_QueryViewStateReady,
+		})
+		defer sub.Close()
+	}
+	require.True(t, f.control.confirm(f.ctx, staleKey, viewpb.QueryViewState_QueryViewStateReady, stale))
+	persisted, err = f.catalog.ListQueryViews(f.ctx, "p")
+	require.NoError(t, err)
+	require.Len(t, persisted, 1, "stale LoadInfoVersion must not write back to KV")
+	require.EqualValues(t, 2, persisted[0].GetMeta().GetLoadInfoVersion())
+}

@@ -150,3 +150,56 @@ func TestLoadInfoStaleVersionRejectedAfterAcquire(t *testing.T) {
 	require.Empty(t, manager.views, "stale V1 must never register after LoadConfig moved to V2")
 	require.Nil(t, reg.Get(testShardID), "empty manager must be removed after failed initial Prepare")
 }
+
+func TestLoadInfoStaleVersionBeforeAcquireRemovesEmptyManager(t *testing.T) {
+	var acquireCalls atomic.Int32
+	patch := mockey.Mock((*stubLoadInfoRefs).AcquireLoadInfo).To(func(context.Context, int64, uint64) (func(), error) {
+		acquireCalls.Add(1)
+		return func() {}, nil
+	}).Build()
+	defer patch.UnPatch()
+
+	loadInfoRefs := &stubLoadInfoRefs{}
+	loadInfoRefs.currentVersion.Store(55)
+	catalog, transport := newMockCatalog(), newMockSyncer()
+	reg := newTestRegistry(t, catalog, transport)
+	reg.loadInfoRefs = loadInfoRefs
+
+	// Track observer notifications (same mechanism Balancer cache uses).
+	var observedMu sync.Mutex
+	observedStats := make(map[qviews.ShardID]*ShardStats)
+	reg.RegisterStatsObserver(func(id qviews.ShardID, stats *ShardStats) {
+		observedMu.Lock()
+		defer observedMu.Unlock()
+		if stats == nil {
+			delete(observedStats, id)
+		} else {
+			observedStats[id] = stats
+		}
+	})
+
+	// EnsureIf publishes an empty manager, then LoadConfig advances to V2 (56)
+	// before AddPreparing runs its first validation check.
+	manager := reg.EnsureIf(testShardID, func() bool { return true })
+	require.NotNil(t, manager)
+	loadInfoRefs.currentVersion.Store(56)
+
+	err := manager.AddPreparing(t.Context(), testBuilder(1, 1, 1).SetLoadInfoVersion(55))
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.Zero(t, acquireCalls.Load(), "stale Prepare should fail before AcquireLoadInfo")
+	require.Nil(t, reg.Get(testShardID), "registry must not retain an empty manager after first-check failure")
+	require.False(t, reg.HasCollectionShards(testCollectionID), "collection shard index must not retain an empty manager")
+	observedMu.Lock()
+	_, cached := observedStats[testShardID]
+	observedMu.Unlock()
+	require.False(t, cached, "stats observers / cache must not retain an empty manager")
+
+	// Non-empty manager must remain usable when a subsequent stale Prepare fails its first check.
+	mgr2 := reg.EnsureIf(testShardID, func() bool { return true })
+	require.NotNil(t, mgr2)
+	require.NoError(t, mgr2.AddPreparing(t.Context(), testBuilder(1, 1, 1).SetLoadInfoVersion(56)))
+	loadInfoRefs.currentVersion.Store(57)
+	err = mgr2.AddPreparing(t.Context(), testBuilder(2, 1, 1).SetLoadInfoVersion(56))
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.Same(t, mgr2, reg.Get(testShardID), "non-empty manager must remain registered after stale Prepare failure")
+}
