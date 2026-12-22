@@ -723,6 +723,7 @@ func (h *testSyncApplyHandler) ApplyViews([]worknodehandler.ApplyView) {
 		h.onApply()
 	}
 }
+
 func (*testSyncApplyHandler) TakeViewFeedback() qviews.ViewFeedbackWindow {
 	return qviews.ViewFeedbackWindow{}
 }
