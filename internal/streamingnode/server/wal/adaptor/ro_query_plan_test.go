@@ -468,7 +468,7 @@ func TestROQueryPlanFollowWriterBaseline(t *testing.T) {
 	reader.follower = newFollower("p", reader.readViews, nil)
 	defer mockey.Mock((*clientmanager.WALReplicaClient).Follow).To(func(_ *clientmanager.WALReplicaClient, ctx context.Context, _ types.PChannelInfo, apply func(context.Context, *streamingpb.WALReplicaState, bool) error, reports func(context.Context) (*streamingpb.WatchWALReplicaStateRequest, error)) {
 		state := &streamingpb.WALReplicaState{
-			Checkpoint:  &streamingpb.WALCheckpoint{TimeTick: 100},
+			Checkpoint:  &streamingpb.WALCheckpoint{MessageId: walimplstest.NewTestMessageID(100).IntoProto(), TimeTick: 100},
 			MvccThrough: 200, VchannelMvcc: map[string]*viewpb.QueryPlanMVCC{replicaVC: {GrowingTimetick: 95, TransformingTimetick: 80}},
 			EmptyAfter: 100, EmptyThrough: 200,
 		}
