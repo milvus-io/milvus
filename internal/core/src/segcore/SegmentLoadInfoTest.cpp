@@ -3546,6 +3546,15 @@ MakeSchemaWithFieldIds(std::initializer_list<int64_t> field_ids) {
 
 }  // namespace
 
+TEST(SealedFieldLayoutTest, RejectNullManifestGroupBeforeCaching) {
+    SegmentLoadInfo info(MakeManifestProto("/manifest/v1"),
+                         MakeSchemaWithFieldIds({100}));
+    auto groups = MakeColumnGroups({{{100}, {"/pk"}}});
+    groups->push_back(nullptr);
+    EXPECT_THROW(info.SetColumnGroupsForTesting(groups), SegcoreError);
+    EXPECT_EQ(info.GetCachedColumnGroups(), nullptr);
+}
+
 TEST(SealedFieldLayoutTest, ManifestBindingIsIndependentOfLogicalAndOldViews) {
     auto schema = MakeSchemaWithFieldIds({101, 103});
     schema->set_external_source("s3://bucket/snapshot");
@@ -4477,6 +4486,67 @@ ColumnGroupFieldPresent(const std::vector<ColumnGroupLoadAction>& groups,
     return false;
 }
 
+TEST(SealedFieldLayoutTest, RegroupingCanChangeBackendWithoutChangingFiles) {
+    for (bool both_vortex : {false, true}) {
+        auto schema = MakeSchemaWithFieldIds({100});
+        for (int64_t id : {105, 106}) {
+            schema->AddField(FieldMeta(FieldName("field_" + std::to_string(id)),
+                                       FieldId(id),
+                                       DataType::INT64,
+                                       false,
+                                       std::nullopt,
+                                       "",
+                                       id == 105 || both_vortex
+                                           ? LOCAL_FORMAT_VORTEX
+                                           : LOCAL_FORMAT_RAW));
+        }
+        const auto fields = LoadFieldsFor(schema);
+        auto mixed = MakeColumnGroups({{{105, 106}, {"/shared"}}});
+        auto split =
+            MakeColumnGroups({{{106}, {"/shared"}}, {{105}, {"/shared"}}});
+        mixed->front()->format = "vortex";
+        for (const auto& group : *split) {
+            group->format = "vortex";
+        }
+        SegmentLoadInfo before(MakeManifestProto("/manifest/old"), fields);
+        SegmentLoadInfo after(MakeManifestProto("/manifest/new"), fields);
+        before.SetColumnGroupsForTesting(mixed);
+        after.SetColumnGroupsForTesting(split);
+        auto reversed = MakeColumnGroups({{{106, 105}, {"/shared"}}});
+        reversed->front()->format = "vortex";
+        SegmentLoadInfo reordered(MakeManifestProto("/manifest/reordered"),
+                                  fields);
+        reordered.SetColumnGroupsForTesting(reversed);
+        const auto unchanged = before.ComputeDiff(reordered, fields);
+        EXPECT_TRUE(unchanged.column_groups_to_load.empty());
+        EXPECT_TRUE(unchanged.column_groups_to_lazyload.empty());
+        // Only Vortex revalidates a newly declared file size. A missing
+        // size on the next revision must not invalidate a known backing.
+        reversed->front()->files.front().Set(
+            milvus_storage::api::kPropertyFileSize, uint64_t{4096});
+        const auto declared = before.ComputeDiff(reordered, fields);
+        EXPECT_EQ(
+            ColumnGroupFieldPresent(declared.column_groups_to_replace, 105) ||
+                ColumnGroupFieldPresent(declared.column_groups_to_lazyreplace,
+                                        105),
+            both_vortex);
+        const auto absent = reordered.ComputeDiff(before, fields);
+        EXPECT_TRUE(absent.column_groups_to_replace.empty());
+        EXPECT_TRUE(absent.column_groups_to_lazyreplace.empty());
+        for (const auto& diff : {before.ComputeDiff(after, fields),
+                                 after.ComputeDiff(before, fields)}) {
+            EXPECT_TRUE(
+                ColumnGroupFieldPresent(diff.column_groups_to_load, 105) ||
+                ColumnGroupFieldPresent(diff.column_groups_to_lazyload, 105));
+            EXPECT_EQ(
+                ColumnGroupFieldPresent(diff.column_groups_to_load, 106) ||
+                    ColumnGroupFieldPresent(diff.column_groups_to_lazyload,
+                                            106),
+                both_vortex);
+        }
+    }
+}
+
 // Attach a scalar index (index_type) to a field so BuildCache populates
 // field_index_has_raw_data_ (ASCENDING_SORT/STL_SORT => has raw data,
 // INVERTED => no raw data).
@@ -4495,6 +4565,44 @@ AddScalarIndex(proto::segcore::SegmentLoadInfo& proto,
 }
 
 }  // namespace
+
+TEST(SealedFieldLayoutTest, VortexIndexCoverageChangesGroupWarmup) {
+    auto& config = SegcoreConfig::default_config();
+    const auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard(
+        [&] { config.set_prefer_field_data_when_index_has_raw_data(prefer); });
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+    auto schema = MakeSchemaWithFieldIds({100});
+    for (int64_t id : {105, 106}) {
+        schema->AddField(FieldMeta(FieldName("f" + std::to_string(id)),
+                                   FieldId(id),
+                                   DataType::INT64,
+                                   false,
+                                   std::nullopt,
+                                   "",
+                                   LOCAL_FORMAT_VORTEX));
+    }
+    auto groups = MakeColumnGroups({{{105, 106}, {"/shared"}}});
+    groups->front()->format = "vortex";
+    auto target = MakeManifestProto("/manifest");
+    AddScalarIndex(target, 105, 6001, milvus::index::ASCENDING_SORT);
+    for (bool eager_sibling : {false, true}) {
+        const auto fields = std::make_shared<const SealedFieldLayout>(
+            schema,
+            eager_sibling ? LoadScope({105, 106}, {105, 106})
+                          : LoadScope({105, 106}, {105}));
+        SegmentLoadInfo before(MakeManifestProto("/manifest"), fields);
+        SegmentLoadInfo after(target, fields);
+        before.SetColumnGroupsForTesting(groups);
+        after.SetColumnGroupsForTesting(groups);
+        ASSERT_TRUE(after.FieldIndexHasRawData(FieldId(105)));
+        const auto diff = before.ComputeDiff(after, fields);
+        EXPECT_TRUE(diff.column_groups_to_load.empty());
+        EXPECT_EQ(ColumnGroupFieldPresent(diff.column_groups_to_lazyload, 105),
+                  !eager_sibling);
+        EXPECT_TRUE(diff.field_data_to_drop.empty());
+    }
+}
 
 TEST_F(SegmentLoadInfoTest, SparseColumnRequiresRawDataUntilBM25IndexExists) {
     const auto ordinary =
@@ -5095,6 +5203,7 @@ TEST_F(SegmentLoadInfoTest, InterimPlanKeepsCompactedManifestIndexIdentity) {
     current.CompactRuntimeInfoForManifest();
     target.CompactRuntimeInfoForManifest();
     ASSERT_FALSE(target.HasIndexInfo(FieldId(101)));
+    ASSERT_TRUE(target.HasPersistedIndex(FieldId(101)));
     auto diff = current.ComputeDiff(target, fields);
     ASSERT_FALSE(diff.column_groups_to_replace.empty());
     ASSERT_TRUE(diff.indexes_to_load.empty());
@@ -5302,6 +5411,24 @@ TEST_F(SegmentLoadInfoTest, TextBuildNeedsNoDefaultsForExternalColumns) {
             .ComputeDiff(target, fields, ExistingSnapshot(fields, {text_field}))
             .text_indexes_to_create.count(text_field),
         1);
+
+    current.SetTextIndexCreated(text_field);
+    const auto snapshot = ExistingSnapshot(fields, {text_field});
+    SegmentLoadInfo same(MakeManifestProto("/manifest/v1"), fields);
+    same.SetColumnGroupsForTesting(groups);
+    same.SetTextIndexCreated(text_field);
+    EXPECT_TRUE(current.ComputeDiff(same, fields, snapshot)
+                    .text_indexes_to_create.empty());
+    EXPECT_TRUE(same.HasTextIndexCreated(text_field));
+    auto redirected = std::make_shared<Schema>(*schema);
+    redirected->set_external_source("s3://other-bucket/table");
+    const auto changed = LoadFieldsFor(redirected);
+    SegmentLoadInfo rebound(MakeManifestProto("/manifest/v1"), changed);
+    rebound.SetColumnGroupsForTesting(groups);
+    rebound.SetTextIndexCreated(text_field);
+    EXPECT_TRUE(current.ComputeDiff(rebound, changed, snapshot)
+                    .text_indexes_to_create.contains(text_field));
+    EXPECT_FALSE(rebound.HasTextIndexCreated(text_field));
 }
 
 TEST_F(SegmentLoadInfoTest, InterimPlanPreservesGroupBuildConcurrency) {
@@ -5334,6 +5461,7 @@ TEST_F(SegmentLoadInfoTest, InterimPlanPreservesGroupBuildConcurrency) {
 }
 
 TEST_F(SegmentLoadInfoTest, ExternalInterimGroupsFollowVectorIndexWarmup) {
+    const auto vector_index = proto_.index_infos(0);
     proto_.clear_index_infos();
     const auto groups =
         MakeExternalColumnGroups({{{"101", "111"}, {"vectors.parquet"}}});
@@ -5349,6 +5477,7 @@ TEST_F(SegmentLoadInfoTest, ExternalInterimGroupsFollowVectorIndexWarmup) {
             auto* field = schema_proto.add_fields();
             field->set_fieldid(id);
             field->set_name(std::to_string(id));
+            field->set_external_field(field->name());
             field->set_data_type(proto::schema::DataType::FloatVector);
             auto* dim = field->add_type_params();
             dim->set_key("dim");
@@ -5357,6 +5486,9 @@ TEST_F(SegmentLoadInfoTest, ExternalInterimGroupsFollowVectorIndexWarmup) {
         auto* warmup = schema_proto.add_properties();
         warmup->set_key("warmup.vectorIndex");
         warmup->set_value(policy);
+        auto* field_warmup = schema_proto.add_properties();
+        field_warmup->set_key("warmup.vectorField");
+        field_warmup->set_value("disable");
         auto schema = Schema::ParseFrom(schema_proto);
         schema->set_external_source("s3://bucket/table");
         const auto fields = WithInterimIndexDefinitions(
@@ -5369,6 +5501,24 @@ TEST_F(SegmentLoadInfoTest, ExternalInterimGroupsFollowVectorIndexWarmup) {
             EXPECT_EQ(plan.interim_indexes_to_build,
                       (std::vector<std::vector<FieldId>>{
                           {FieldId(101), FieldId(111)}}));
+            auto target = proto_;
+            *target.add_index_infos() = vector_index;
+            for (const auto* format : {"parquet", "vortex"}) {
+                auto physical = MakeExternalColumnGroups(
+                    {{{"101", "111"}, {"vectors.data"}}});
+                physical->front()->format = format;
+                SegmentLoadInfo current(proto_, fields);
+                SegmentLoadInfo indexed(target, fields);
+                current.SetColumnGroupsForTesting(physical);
+                indexed.SetColumnGroupsForTesting(physical);
+                const auto diff = current.ComputeDiff(
+                    indexed,
+                    fields,
+                    ExistingSnapshot(fields, {FieldId(101), FieldId(111)}));
+                EXPECT_EQ(diff.load_external_manifest,
+                          std::string_view(format) == "vortex");
+                EXPECT_TRUE(diff.interim_indexes_to_build.empty());
+            }
         } else {
             ASSERT_EQ(plan.interim_indexes_to_build.size(), 2);
             for (const auto& group : plan.interim_indexes_to_build) {
@@ -5385,6 +5535,18 @@ TEST_F(SegmentLoadInfoTest, ExternalInterimGroupsFollowVectorIndexWarmup) {
         for (const auto& group : split_plan.interim_indexes_to_build) {
             EXPECT_EQ(group.size(), 1);
         }
+        // Raw fallback may follow either vector policy on reopen.
+        for (const auto* key : {"warmup.vectorIndex", "warmup.vectorField"}) {
+            auto changed = schema_proto;
+            auto* option = changed.mutable_properties(0);
+            if (std::string_view(key) == "warmup.vectorField") {
+                option = changed.mutable_properties(1);
+            }
+            option->set_value("async");
+            SealedFieldLayout next(Schema::ParseFrom(changed),
+                                   LoadScope({101, 111}, {101, 111}));
+            EXPECT_FALSE(fields->SameVortexLoadPolicy(FieldId(101), next));
+        }
     }
 }
 
@@ -5395,11 +5557,15 @@ TEST_F(SegmentLoadInfoTest, PlansInventoryOnlySchemaRemovals) {
     LoadDiffInputState existing;
     existing.fields = fields;
     existing.stored_fields = {FieldId(101), FieldId(999)};
+    existing.interim_index_fields = {FieldId(101), FieldId(999)};
     const IndexKey retained{FieldId(101), IndexIdentity::SegmentLocal(1)};
     const IndexKey removed{FieldId(999), IndexIdentity::SegmentLocal(2)};
     existing.text_indexes = {retained, removed};
     const auto diff = current.ComputeDiffFromState(current, fields, existing);
     EXPECT_EQ(diff.schema_fields_to_drop, (std::vector<FieldId>{FieldId(999)}));
+    EXPECT_EQ(diff.interim_indexes_to_retire,
+              (std::unordered_set<FieldId>{FieldId(999)}));
+    EXPECT_TRUE(diff.interim_indexes_to_build.empty());
     EXPECT_EQ(diff.schema_text_indexes_to_drop,
               (std::vector<IndexKey>{removed}));
     EXPECT_TRUE(diff.HasChanges());
@@ -5408,6 +5574,8 @@ TEST_F(SegmentLoadInfoTest, PlansInventoryOnlySchemaRemovals) {
         current.ComputeDiffFromState(current, fields, existing);
     EXPECT_TRUE(retired.field_data_to_drop.contains(FieldId(999)));
     EXPECT_TRUE(retired.schema_fields_to_drop.empty());
+    EXPECT_EQ(retired.interim_indexes_to_retire,
+              diff.interim_indexes_to_retire);
     existing.stored_fields.clear();
     existing.text_indexes.clear();
     EXPECT_EQ(diff.schema_text_indexes_to_drop,

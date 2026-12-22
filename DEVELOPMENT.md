@@ -44,6 +44,12 @@ make
 
 The compiled binary will be at `bin/milvus`.
 
+On Linux, use `make install WITH_SSL=system` in a fresh build tree to use
+the distribution's OpenSSL 3 development package and shared libraries.
+If you also set `MILVUS_FIPS_ENABLED=ON`, supply a prebuilt s2n with private
+AWS-LC FIPS and its headers on the build host, plus the OpenSSL FIPS provider
+in the runtime image. See [System OpenSSL on Linux](docs/design-docs/design_docs/20261126-openssl-fips-provider.md#system-openssl-on-linux).
+
 ## Building Milvus with Docker
 
 Our official Milvus versions are releases as Docker images. To build Milvus Docker on your own, please follow [these instructions](https://github.com/milvus-io/milvus/blob/master/build/README.md).

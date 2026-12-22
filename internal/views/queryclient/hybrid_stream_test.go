@@ -41,7 +41,8 @@ func TestHybridStreamsShareOptimizedShardPlan(t *testing.T) {
 				Node: &viewpb.QueryPlanWorkNode_StreamingNode{StreamingNode: &viewpb.StreamingWorkNode{Pchannel: "by-dev-rootcoord-dml_0"}},
 			})
 			planned := proto.Clone(request).(*internalpb.SearchRequest)
-			planned.SubReqs[0].SerializedExprPlan = []byte("optimized first plan")
+			firstPlan := annPlan(t, 101, &planpb.QueryInfo{Topk: 3})
+			planned.SubReqs[0].SerializedExprPlan = firstPlan
 			planned.SubReqs[1].Skip = skipped
 			plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: planned}
 			planClient := &fakeQueryPlanClient{plan: plan}
@@ -55,7 +56,7 @@ func TestHybridStreamsShareOptimizedShardPlan(t *testing.T) {
 				require.Equal(t, legacyMVCCForNode(plan.GetMvcc(), node), req.GetLegacyReq().GetMvccTimestamp())
 				require.EqualValues(t, 20, req.GetStreamChunkBytes())
 				if req.GetLegacyReq().GetFieldId() == 101 {
-					require.Equal(t, []byte("optimized first plan"), req.GetLegacyReq().GetSerializedExprPlan())
+					require.Equal(t, firstPlan, req.GetLegacyReq().GetSerializedExprPlan())
 					require.EqualValues(t, 3, req.GetLegacyReq().GetTopk())
 				} else {
 					require.False(t, skipped)
@@ -146,7 +147,7 @@ func TestHybridStreamsPreserveElementAndEmbeddingListRequests(t *testing.T) {
 			Placeholders: []*commonpb.PlaceholderValue{{Tag: "$0", Type: kind, Values: [][]byte{{1, 2, 3, 4}}}},
 		})
 		require.NoError(t, err)
-		request.SubReqs[index].SerializedExprPlan = []byte{byte(index + 1)}
+		request.SubReqs[index].SerializedExprPlan = annPlan(t, request.SubReqs[index].FieldId, &planpb.QueryInfo{Topk: request.SubReqs[index].Topk})
 	}
 	shard := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	plan := legacySearchPlan(shard, qviews.NewQueryNode(11))

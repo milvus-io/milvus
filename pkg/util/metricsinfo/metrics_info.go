@@ -151,17 +151,18 @@ type DmChannel struct {
 }
 
 type Segment struct {
-	SegmentID    int64  `json:"segment_id,omitempty,string"`
-	CollectionID int64  `json:"collection_id,omitempty,string"`
-	PartitionID  int64  `json:"partition_id,omitempty,string"`
-	Channel      string `json:"channel,omitempty"`
-	NumOfRows    int64  `json:"num_of_rows,omitempty,string"`
-	State        string `json:"state,omitempty"`
-	IsImporting  bool   `json:"is_importing,omitempty"`
-	Compacted    bool   `json:"compacted,omitempty"`
-	Level        string `json:"level,omitempty"`
-	IsSorted     bool   `json:"is_sorted,omitempty"`
-	NodeID       int64  `json:"node_id,omitempty"`
+	SegmentID     int64  `json:"segment_id,omitempty,string"`
+	CollectionID  int64  `json:"collection_id,omitempty,string"`
+	PartitionID   int64  `json:"partition_id,omitempty,string"`
+	Channel       string `json:"channel,omitempty"`
+	NumOfRows     int64  `json:"num_of_rows,omitempty,string"`
+	State         string `json:"state,omitempty"`
+	IsImporting   bool   `json:"is_importing,omitempty"`
+	Compacted     bool   `json:"compacted,omitempty"`
+	Level         string `json:"level,omitempty"`
+	IsSorted      bool   `json:"is_sorted,omitempty"`
+	PKLookupReady *bool  `json:"pk_lookup_ready,omitempty"` // DataCoord only, omitted when the schema is unavailable.
+	NodeID        int64  `json:"node_id,omitempty"`
 
 	// load related
 	IsInvisible          bool            `json:"is_invisible,omitempty"`

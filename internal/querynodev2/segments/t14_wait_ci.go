@@ -42,7 +42,11 @@ func holdT14SegmentWait(ctx context.Context, logger *mlog.Logger) error {
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		logger.Info(ctx, "T14 segment wait exited on cancellation", mlog.Err(ctx.Err()))
+		if ctx.Err() == context.DeadlineExceeded {
+			logger.Info(ctx, "T14 segment wait exited on caller deadline", mlog.Err(ctx.Err()))
+		} else {
+			logger.Info(ctx, "T14 segment wait exited on cancellation", mlog.Err(ctx.Err()))
+		}
 		return ctx.Err()
 	case <-timer.C:
 		logger.Warn(ctx, "T14 segment wait expired")

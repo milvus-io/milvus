@@ -542,6 +542,19 @@ func (s *MixCompactionTaskStorageV2Suite) TestCompactSortedSegment() {
 	s.Empty(segment.Deltalogs)
 }
 
+func (s *MixCompactionTaskStorageV2Suite) TestCompactSortedInputsForPKLookup() {
+	s.prepareCompactSortedSegment()
+	// The coordinator disables merge sort in the plan even for sorted inputs.
+	s.task.compactionParams.UseMergeSort = false
+	result, err := s.task.Compact()
+	s.Require().NoError(err)
+	s.Require().Len(result.GetSegments(), 1)
+	segment := result.GetSegments()[0]
+	s.False(segment.GetIsSorted())
+	s.EqualValues(291, segment.GetNumOfRows()) // Three inputs of 100 rows, each with three deletes.
+	s.Empty(segment.GetDeltalogs())
+}
+
 func (s *MixCompactionTaskStorageV2Suite) TestMergeNoExpiration_V1ToV2Format() {
 	s.TestMergeNoExpiration()
 }

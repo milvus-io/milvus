@@ -104,6 +104,20 @@ class SegmentReadSnapshot {
  public:
     virtual ~SegmentReadSnapshot() = default;
 
+    // Choose the data source and open it against this same generation.
+    // The returned metadata is borrowed for the lifetime of this snapshot.
+    virtual const FieldMeta&
+    GetFieldMeta(FieldId field_id) const = 0;
+
+    virtual bool
+    HasFieldData(FieldId field_id) const = 0;
+
+    virtual FieldIndexCapability
+    ResolveIndexCapability(OpContext* op_ctx, FieldId field_id) const = 0;
+
+    virtual index::IIndexReaderBasePtr
+    CreateIndexReader(OpContext* op_ctx, const IndexKey& key) const = 0;
+
     virtual exec::ExprCacheGenerationPtr
     GetExprCacheGeneration() const {
         return nullptr;
@@ -131,6 +145,8 @@ class SegmentReadSnapshot {
     virtual std::shared_ptr<const IStructElementOffsets>
     GetStructElementOffsets(FieldId field_id) const = 0;
 };
+
+using SegmentReadSnapshotPtr = std::shared_ptr<const SegmentReadSnapshot>;
 
 // common interface of SegmentSealed and SegmentGrowing used by C API
 class SegmentInterface {
@@ -361,6 +377,14 @@ class SegmentInterface {
     virtual bool
     IsIndexRefineEnabled(FieldId field_id) const {
         return IsIndexRefineEnabled(nullptr, field_id);
+    }
+
+    virtual bool
+    SupportsFilterStrategy(milvus::OpContext* op_ctx,
+                           FieldId field_id,
+                           knowhere::FilterStrategy strategy,
+                           bool* out_is_disk_index = nullptr) const {
+        return strategy == knowhere::FilterStrategy::Pre;
     }
 
     virtual void
@@ -606,6 +630,22 @@ class SegmentInternalInterface : public SegmentInterface {
            milvus::tracer::SpanPtr trace_span = nullptr,
            const tracer::TraceContext* trace_ctx = nullptr) const override;
 
+    // C entry points pass the snapshot they validated under the read lease.
+    // Direct callers use Search/Retrieve to pin once at the C++ entry.
+    std::unique_ptr<SearchResult>
+    SearchWithSnapshot(const SegmentReadSnapshotPtr& snapshot,
+                       const query::Plan* Plan,
+                       const query::PlaceholderGroup* placeholder_group,
+                       Timestamp timestamp,
+                       const folly::CancellationToken& cancel_token,
+                       int32_t consistency_level,
+                       Timestamp collection_ttl,
+                       int64_t entity_ttl_physical_time_us = 0,
+                       bool filter_only = false,
+                       bool enable_expr_cache = false,
+                       milvus::tracer::SpanPtr trace_span = nullptr,
+                       const tracer::TraceContext* trace_ctx = nullptr) const;
+
     void
     FillPrimaryKeys(const query::Plan* plan,
                     SearchResult& results,
@@ -631,11 +671,31 @@ class SegmentInternalInterface : public SegmentInterface {
              int64_t entity_ttl_physical_time_us = 0) const override;
 
     std::unique_ptr<proto::segcore::RetrieveResults>
+    RetrieveWithSnapshot(const SegmentReadSnapshotPtr& snapshot,
+                         tracer::TraceContext* trace_ctx,
+                         const query::RetrievePlan* Plan,
+                         Timestamp timestamp,
+                         int64_t limit_size,
+                         bool ignore_non_pk,
+                         const folly::CancellationToken& cancel_token,
+                         int32_t consistency_level,
+                         Timestamp collection_ttl,
+                         int64_t entity_ttl_physical_time_us = 0) const;
+
+    std::unique_ptr<proto::segcore::RetrieveResults>
     Retrieve(tracer::TraceContext* trace_ctx,
              const query::RetrievePlan* Plan,
              const int64_t* offsets,
              int64_t size,
              const folly::CancellationToken& cancel_token) const override;
+
+    std::unique_ptr<proto::segcore::RetrieveResults>
+    RetrieveWithSnapshot(const SegmentReadSnapshotPtr& snapshot,
+                         tracer::TraceContext* trace_ctx,
+                         const query::RetrievePlan* Plan,
+                         const int64_t* offsets,
+                         int64_t size,
+                         const folly::CancellationToken& cancel_token) const;
 
     // Materialize only PK and timestamp for rows surviving Grep, independently
     // of the output projection. IDs, offsets and timestamp preserve row order.
@@ -649,13 +709,27 @@ class SegmentInternalInterface : public SegmentInterface {
         bool take_for_output_allowed,
         const folly::CancellationToken& cancel_token = {}) const;
 
+    std::unique_ptr<proto::segcore::RetrieveResults>
+    RetrieveIdentitiesByOffsetsWithSnapshot(
+        const SegmentReadSnapshotPtr& snapshot,
+        tracer::TraceContext* trace_ctx,
+        const query::RetrievePlan* plan,
+        const int64_t* offsets,
+        int64_t size,
+        bool take_for_output_allowed,
+        const folly::CancellationToken& cancel_token = {}) const;
+
     virtual bool
     HasIndex(FieldId field_id) const = 0;
 
     bool
     FieldAccessible(FieldId field_id) const {
-        return HasFieldData(field_id) || HasIndex(field_id);
+        return FieldAccessible(field_id, CaptureReadSnapshot());
     }
+
+    bool
+    FieldAccessible(FieldId field_id,
+                    const SegmentReadSnapshotPtr& snapshot) const;
 
     // Returns whether the segment's loaded manifest contains the storage
     // column. Non-manifest segment types default to true.
@@ -861,6 +935,18 @@ class SegmentInternalInterface : public SegmentInterface {
 
     void
     FillTargetEntry(
+        tracer::TraceContext* trace_ctx,
+        const query::RetrievePlan* plan,
+        const std::unique_ptr<proto::segcore::RetrieveResults>& results,
+        const int64_t* offsets,
+        int64_t size,
+        bool ignore_non_pk,
+        bool fill_ids,
+        milvus::OpContext* op_ctx = nullptr) const;
+
+    void
+    FillTargetEntryWithSnapshot(
+        const SegmentReadSnapshotPtr& snapshot,
         tracer::TraceContext* trace_ctx,
         const query::RetrievePlan* plan,
         const std::unique_ptr<proto::segcore::RetrieveResults>& results,

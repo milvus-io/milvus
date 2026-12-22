@@ -121,18 +121,20 @@ PhyNullExpr::Eval(EvalCtx& context, VectorPtr& result) {
 
 void
 PhyNullExpr::DetermineExecPath() {
-    // Element validity is read from raw data; a field without null elements
-    // is not read at all.
-    if (expr_->column_.element_level_ ||
+    // A field without null elements produces a constant result without
+    // touching raw data or pinning an index.
+    if ((expr_->column_.element_level_ && !is_element_nullable_) ||
         IsVectorDataType(expr_->column_.data_type_)) {
         exec_path_ = ExprExecPath::RawData;
         return;
     }
 
     auto req = MakeIndexRequirement(RequiredReader::Null);
-    req.value_type = expr_->column_.data_type_;
+    req.value_type = expr_->column_.element_level_
+                         ? expr_->column_.element_type_
+                         : expr_->column_.data_type_;
     SelectAndCreateIndexReader(req);
-    if (SelectedIndexIsNested()) {
+    if (expr_->column_.element_level_ != SelectedIndexIsNested()) {
         ClearSelectedIndex();
         exec_path_ = ExprExecPath::RawData;
     }
@@ -169,7 +171,7 @@ PhyNullExpr::CanExecuteAllAtOnce() const {
 void
 PhyNullExpr::PrefetchRawData() {
     if (expr_->column_.element_level_) {
-        if (is_element_nullable_) {
+        if (is_element_nullable_ && exec_path_ == ExprExecPath::RawData) {
             SegmentExpr::PrefetchRawData();
         }
         return;

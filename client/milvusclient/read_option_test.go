@@ -234,6 +234,21 @@ func (s *SearchOptionSuite) TestFunctionScore() {
 	})
 }
 
+func (s *SearchOptionSuite) TestHybridSearchTimezoneAndTimeFields() {
+	collName := "hybrid_timezone_option"
+	vector := entity.FloatVector([]float32{0.1, 0.2})
+
+	hybridReq, err := NewHybridSearchOption(collName, 10, NewAnnRequest("vector", 10, vector)).
+		WithTimezone("Asia/Shanghai").
+		WithTimeFields("year, month, day").
+		HybridRequest()
+	s.Require().NoError(err)
+
+	params := entity.KvPairsMap(hybridReq.GetRankParams())
+	s.Equal("Asia/Shanghai", params[spTimezone])
+	s.Equal("year, month, day", params[spTimeFields])
+}
+
 func (s *SearchOptionSuite) TestWithNamespace() {
 	collName := "namespace_read_option"
 	namespace := "tenant_a"
@@ -317,6 +332,7 @@ func (s *SearchOptionSuite) TestNewDQLParams() {
 			WithANNSField("vector").
 			WithRoundDecimal(3).
 			WithTimezone("Asia/Shanghai").
+			WithTimeFields("year, month, day").
 			WithOrderByFields("price:desc", "name:asc").
 			Request()
 		s.Require().NoError(err)
@@ -324,6 +340,7 @@ func (s *SearchOptionSuite) TestNewDQLParams() {
 		params := entity.KvPairsMap(req.GetSearchParams())
 		s.Equal("3", params[spRoundDecimal])
 		s.Equal("Asia/Shanghai", params[spTimezone])
+		s.Equal("year, month, day", params[spTimeFields])
 		s.Equal("price:desc,name:asc", params[spOrderByFields])
 		// the caller's limit is passed through untouched: the server validates
 		// the range [1, 16384], and the SDK does not inject a default
@@ -382,6 +399,7 @@ func (s *SearchOptionSuite) TestNewDQLParams() {
 		req, err := NewQueryOption(collName).
 			WithFilter("id > 0").
 			WithTimezone("UTC").
+			WithTimeFields("year, month, day").
 			WithIgnoreGrowing(true).
 			WithGroupByFields("category", "region").
 			Request()
@@ -392,6 +410,7 @@ func (s *SearchOptionSuite) TestNewDQLParams() {
 		s.Empty(req.GetOutputFields())
 		params := entity.KvPairsMap(req.GetQueryParams())
 		s.Equal("UTC", params[spTimezone])
+		s.Equal("year, month, day", params[spTimeFields])
 		s.Equal("true", params[spIgnoreGrowing])
 		s.Equal("category,region", params[spGroupByFields])
 	})

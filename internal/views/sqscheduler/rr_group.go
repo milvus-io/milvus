@@ -98,12 +98,38 @@ func (g *rrGroup) run() {
 	}
 }
 
-// Called after the real canBatch decision, before dequeue. Yield to incoming
-// work, expiry and cancellation. Never hold up unrelated pending entries.
+// A group that already published merged must not gain a third member,
+// including when Poll selects an unrelated scan as its primary.
+func rrGroupOf(r *stageRequest) *rrGroup {
+	if r.search != nil {
+		if m := rrLookup(r); m != nil {
+			return m.group
+		}
+	}
+	return nil
+}
+
+// Called under scheduler.mu only while a fixture is paused. Keep the
+// original queue intact so deadline checks and cancellation still work.
+func rrOtherHead(s *SQScheduler) *stageTask {
+	var next *stageTask
+	for h := range s.handles {
+		e := h.pendingLocked()
+		if e == nil || rrGroupOf(e.request) != nil {
+			continue
+		}
+		if next == nil || h.rank < next.request.owner.rank {
+			next = e
+		}
+	}
+	return next
+}
+
+// Called after the real canBatch decision, before dequeue.
 func rrPauseSelection(s *SQScheduler, members []*stageTask) bool {
 	r := members[0].request
 	m := rrLookup(r)
-	if m == nil || s.queue.len() != len(members) || time.Since(r.enqueued) > 10*time.Second {
+	if m == nil || time.Since(r.enqueued) > 10*time.Second {
 		return false
 	}
 	if m.group != nil {
@@ -113,6 +139,10 @@ func rrPauseSelection(s *SQScheduler, members []*stageTask) bool {
 		default:
 			return true
 		}
+	}
+	// Queue depth only controls initial admission, never an armed pair.
+	if s.queue.len() != len(members) {
+		return false
 	}
 	if len(members) == 1 {
 		return time.Since(r.enqueued) < 250*time.Millisecond

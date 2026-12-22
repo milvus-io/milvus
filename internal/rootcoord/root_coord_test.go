@@ -319,6 +319,9 @@ func initStreamingSystemAndCore(t *testing.T) *Core {
 		if msg.MessageType() == message.MessageTypeAlterCollection {
 			require.Equal(t, message.BroadcastAckModeSyncUp, msg.BroadcastHeader().AckMode, "schema updates must reach SN history before cache invalidation")
 		}
+		if msg.MessageType() == message.MessageTypeDropPartition || msg.MessageType() == message.MessageTypeTruncateCollection {
+			require.Equal(t, message.BroadcastAckModeSyncUp, msg.BroadcastHeader().AckMode)
+		}
 		// Stamp the header the way the real broadcaster does, control channel included.
 		msg = msg.OverwriteBroadcastHeader(1)
 		msg = message.WithBroadcastControlChannel(msg, controlChannel)
@@ -518,6 +521,21 @@ func TestRootCoord_DropCollection(t *testing.T) {
 		assert.NoError(t, err)
 		assert.NotEqual(t, commonpb.ErrorCode_Success, resp.GetErrorCode())
 	})
+}
+
+func TestRetirementBroadcastAdmissionFailure(t *testing.T) {
+	ctx := t.Context()
+	core := &Core{meta: &MetaTable{}}
+	defer mockey.Mock((*MetaTable).GetCollectionByName).Return(&model.Collection{Name: "coll"}, nil).Build().UnPatch()
+	admit := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(nil, merr.ErrServiceNotReady).Build()
+	defer admit.UnPatch()
+
+	drop := &milvuspb.DropPartitionRequest{CollectionName: "coll", PartitionName: Params.CommonCfg.DefaultPartitionName.GetValue()}
+	require.ErrorIs(t, core.broadcastDropPartition(ctx, drop), merr.ErrParameterInvalid)
+	require.Zero(t, admit.Times())
+	drop.PartitionName = "p"
+	require.ErrorIs(t, core.broadcastDropPartition(ctx, drop), merr.ErrServiceNotReady)
+	require.ErrorIs(t, core.broadcastTruncateCollection(ctx, &milvuspb.TruncateCollectionRequest{CollectionName: "coll"}), merr.ErrServiceNotReady)
 }
 
 func TestRootCoord_TruncateCollection(t *testing.T) {

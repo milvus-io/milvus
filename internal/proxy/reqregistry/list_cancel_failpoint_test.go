@@ -46,6 +46,12 @@ func rrGate(t *testing.T, prefix string) (string, string) {
 func TestRRQueuedQuery(t *testing.T) {
 	t.Setenv("RR_CHECKPOINTS", "1")
 	const key = "github.com/milvus-io/milvus/internal/proxy/reqregistry/rrQueuedQuery"
+	// The test image may enable this hook at process startup via GO_FAILPOINTS.
+	// Start from a real off state and restore the original setting after all cases.
+	if original, err := failpoint.Status(key); err == nil {
+		require.NoError(t, failpoint.Disable(key))
+		t.Cleanup(func() { require.NoError(t, failpoint.Enable(key, original)) })
+	}
 	for _, tc := range []struct{ name, mode, kind string }{
 		{"off", "", TypeQuery},
 		{"false", "return(false)", TypeQuery},

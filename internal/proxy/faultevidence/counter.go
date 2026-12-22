@@ -42,10 +42,11 @@ func TrackCancel(ctx context.Context, cancel context.CancelCauseFunc) context.Ca
 		return cancel
 	}
 	return func(cause error) {
-		if cause != nil && cause != context.Canceled {
+		cancel(cause)
+		// The parent RPC may already have won the cancellation race.
+		if cause != nil && cause != context.Canceled && context.Cause(ctx) == cause {
 			c.effective.CompareAndSwap(0, time.Now().UnixNano())
 		}
-		cancel(cause)
 	}
 }
 

@@ -28,6 +28,41 @@
 
 namespace milvus::index {
 
+// Half-open prefix of non-empty physical rows, including the entire chunk
+// crossing the threshold. A single non-empty chunk is always borrowed.
+struct InterimBuildBatch {
+    size_t first = 0;
+    size_t end = 0;
+    int64_t rows = 0;
+
+    bool
+    NeedsMerge() const {
+        return end > first + 1;
+    }
+};
+
+// Both cache admission and the builder must use compact (non-null) row counts.
+template <typename RowsAt>
+InterimBuildBatch
+PlanInterimBuild(size_t count, int64_t threshold, RowsAt rows_at) {
+    InterimBuildBatch batch;
+    for (size_t i = 0; i < count; ++i) {
+        const auto rows = rows_at(i);
+        if (rows == 0) {
+            continue;
+        }
+        if (batch.rows == 0) {
+            batch.first = i;
+        }
+        batch.end = i + 1;
+        batch.rows += rows;
+        if (batch.rows >= threshold) {
+            break;
+        }
+    }
+    return batch;
+}
+
 // Complete chunked input used only by the sealed interim DataView path. The
 // ordered spans form one compact physical row domain. Build borrows them
 // synchronously; the separately injected ViewData callback owns the column
@@ -41,6 +76,7 @@ struct InterimVectorBuildInput {
     int64_t physical_rows{0};
     int64_t dim{0};
     ValidityView parent_validity;
+    int64_t build_threshold{0};
 };
 
 // One-shot builder for resident knowhere families. The ordinary path takes

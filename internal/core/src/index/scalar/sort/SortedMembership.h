@@ -23,6 +23,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace milvus::index::detail {
@@ -132,39 +133,19 @@ VisitSortedMatches(Iterator first,
                                 upper_bound_match);
         }
     } else {
-        if constexpr (std::is_floating_point_v<Value>) {
-            // NaN is not a strict weak ordering operand. Preserve the original
-            // lower/upper-bound behavior (and validator diagnostics) for these
-            // exceptional queries instead of feeding NaNs into sort/unique.
-            // Stored entries have the existing sorted-index precondition;
-            // inserting NaNs is rejected by scalar input validation.
-            if (std::any_of(values, values + n, [](Value value) {
-                    return std::isnan(value);
-                })) {
-                for (size_t i = 0; i < n; ++i) {
-                    auto lb =
-                        std::lower_bound(first,
-                                         last,
-                                         values[i],
-                                         [](const auto& entry, Value value) {
-                                             return entry.a_ < value;
-                                         });
-                    auto ub =
-                        std::upper_bound(lb,
-                                         last,
-                                         values[i],
-                                         [](Value value, const auto& entry) {
-                                             return value < entry.a_;
-                                         });
-                    for (; lb != ub; ++lb) {
-                        validate(values[i], *lb);
-                        visit(lb->idx_);
-                    }
+        std::vector<Value> queries;
+        queries.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            if constexpr (std::is_floating_point_v<Value>) {
+                if (std::isnan(values[i])) {
+                    continue;
                 }
-                return;
             }
+            queries.push_back(values[i]);
         }
-        std::vector<Value> queries(values, values + n);
+        if (queries.empty()) {
+            return;
+        }
         std::sort(queries.begin(), queries.end());
         queries.erase(std::unique(queries.begin(), queries.end()),
                       queries.end());
@@ -182,6 +163,85 @@ VisitSortedMatches(Iterator first,
                    Visitor visit) {
     VisitSortedMatches(
         first, last, n, values, visit, [](const auto&, const auto&) {});
+}
+
+// Sorted, disjoint [begin, end) index ranges; adjacent ranges are merged.
+using SortedRanges = std::vector<std::pair<size_t, size_t>>;
+
+inline void
+AppendSortedRange(SortedRanges& ranges, size_t begin, size_t end) {
+    if (begin == end) {
+        return;
+    }
+    if (!ranges.empty() && ranges.back().second == begin) {
+        ranges.back().second = end;
+    } else {
+        ranges.emplace_back(begin, end);
+    }
+}
+
+// Ranges of entries in [first, last) equal to any of `values`, found with two
+// searches per distinct query instead of a visit per matched entry.
+// Floating-point NaN query elements never match any indexed value under
+// IEEE-754 and are skipped before sorting and deduplicating finite queries.
+template <typename Iterator, typename Value>
+bool
+CollectSortedMatchRanges(Iterator first,
+                         Iterator last,
+                         size_t n,
+                         const Value* values,
+                         SortedRanges& ranges) {
+    ranges.clear();
+    if (n == 0 || first == last) {
+        return true;
+    }
+    std::vector<Value> queries;
+    queries.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        if constexpr (std::is_floating_point_v<Value>) {
+            if (std::isnan(values[i])) {
+                continue;
+            }
+        }
+        queries.push_back(values[i]);
+    }
+    if (queries.empty()) {
+        return true;
+    }
+    std::sort(queries.begin(), queries.end());
+    queries.erase(std::unique(queries.begin(), queries.end()), queries.end());
+    // Gallop from the previous match, so close queries cost O(log gap) and
+    // not a search of the whole remaining range each.
+    const auto gallop = [&](Iterator cursor, auto before) {
+        const auto remaining = static_cast<size_t>(last - cursor);
+        if (remaining == 0 || !before(cursor[0])) {
+            return cursor;
+        }
+        size_t lo = 0;
+        size_t hi = 1;
+        while (hi < remaining && before(cursor[hi])) {
+            lo = hi;
+            hi = hi > remaining / 2 ? remaining : hi * 2;
+        }
+        return std::partition_point(cursor + lo + 1, cursor + hi, before);
+    };
+    auto cursor = first;
+    for (const auto value : queries) {
+        if (cursor == last) {
+            break;
+        }
+        // Never subtract values: signed extremes and infinities are ordinary
+        // comparison operands.
+        const auto lo =
+            gallop(cursor, [&](const auto& entry) { return entry.a_ < value; });
+        const auto hi =
+            gallop(lo, [&](const auto& entry) { return !(value < entry.a_); });
+        AppendSortedRange(ranges,
+                          static_cast<size_t>(lo - first),
+                          static_cast<size_t>(hi - first));
+        cursor = hi;
+    }
+    return true;
 }
 
 // Borrow only string views for the duration of the synchronous query. Sorting

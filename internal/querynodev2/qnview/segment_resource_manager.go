@@ -22,6 +22,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
@@ -608,6 +609,13 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 			continue
 		}
 		selected[index.GetIndexID()] = index
+	}
+	// The system lookup is part of the physical segment, never a user
+	// selection in LoadCollection. Local resolution still requires a live ID
+	// from this exact metadata response.
+	if pk := indexparams.PKLookupFieldID(collection.Schema()); pk != 0 &&
+		(snapshot.ManifestIndexes == nil || snapshot.LiveIndexIDs.Contain(-pk)) {
+		selected[-pk] = indexparams.PKLookupIndex(info.GetCollectionID(), pk)
 	}
 	if snapshot.ManifestIndexes != nil {
 		manifest := packed.LoadManifestFromContext(ctx, info.GetManifestPath())

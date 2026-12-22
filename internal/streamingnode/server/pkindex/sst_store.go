@@ -131,7 +131,7 @@ func (s *sstStore) installIfNewer(ctx context.Context, eng *engine.Engine, m Man
 
 	tables := make([]engine.CommittedTable, 0, len(m.SSTs))
 	for _, ref := range m.SSTs {
-		path, err := s.resolveLocal(ctx, m.SSTBasePath, ref.ID, local, known)
+		path, err := s.resolveLocal(ctx, m.SSTBasePath, ref, local, known)
 		if err != nil {
 			return err
 		}
@@ -184,9 +184,12 @@ func (s *sstStore) retireCoveredLocked(ctx context.Context, eng *engine.Engine, 
 	return nil
 }
 
-// resolveLocal returns the local file of table id, downloading it from remote
-// when no local copy exists.
-func (s *sstStore) resolveLocal(ctx context.Context, basePath string, id sst.ID, local, known map[sst.ID]string) (string, error) {
+// resolveLocal returns the local file of table ref. A file in the sst dir is
+// reused when its size matches the manifest, else it is replaced by a download.
+// The paths of local and known were installed by this process under the same
+// table ID, so they are reused without a size check.
+func (s *sstStore) resolveLocal(ctx context.Context, basePath string, ref sst.Info, local, known map[sst.ID]string) (string, error) {
+	id := ref.ID
 	if p, ok := local[id]; ok {
 		return p, nil
 	}
@@ -194,9 +197,17 @@ func (s *sstStore) resolveLocal(ctx context.Context, basePath string, id sst.ID,
 		return p, nil
 	}
 	path := sstPath(s.dir, id)
-	if _, err := os.Stat(path); err == nil {
+	fi, err := os.Stat(path)
+	switch {
+	case err == nil && fi.Size() == ref.Size:
 		return path, nil
-	} else if !os.IsNotExist(err) {
+	case err == nil:
+		s.logger.Warn(ctx, "a local committed primary key index table has the wrong size, downloading it again",
+			mlog.Int64("sstID", int64(id)), mlog.Int64("localSize", fi.Size()), mlog.Int64("size", ref.Size))
+		if err := os.Remove(path); err != nil {
+			return "", pkroot.MarkIO(err, "remove local sst %s", path)
+		}
+	case !os.IsNotExist(err):
 		return "", pkroot.MarkIO(err, "stat local sst %s", path)
 	}
 	if err := os.MkdirAll(s.dir, 0o755); err != nil {
@@ -207,6 +218,35 @@ func (s *sstStore) resolveLocal(ctx context.Context, basePath string, id sst.ID,
 	}
 	s.logger.Info(ctx, "downloaded a committed primary key index table", mlog.Int64("sstID", int64(id)))
 	return path, nil
+}
+
+// reconcileDir removes the files of the sst dir that the manifest does not
+// list: tables that a compaction replaced, and temporary files of downloads
+// that did not finish.
+func (s *sstStore) reconcileDir(ctx context.Context, view *ManifestView) error {
+	ents, err := os.ReadDir(s.dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return pkroot.MarkIO(err, "list sst dir %s", s.dir)
+	}
+	listed := make(map[string]struct{}, len(view.SSTs))
+	for _, ref := range view.SSTs {
+		listed[filepath.Base(sstPath(s.dir, ref.ID))] = struct{}{}
+	}
+	for _, ent := range ents {
+		name := ent.Name()
+		if _, ok := listed[name]; ok {
+			continue
+		}
+		path := filepath.Join(s.dir, name)
+		if err := os.RemoveAll(path); err != nil {
+			return pkroot.MarkIO(err, "remove %s", path)
+		}
+		s.logger.Info(ctx, "removed a local file the primary key index manifest does not list", mlog.String("file", name))
+	}
+	return nil
 }
 
 // wipeLeftoverDirs removes all of dirs when any of them exists and is non-empty,

@@ -20,7 +20,6 @@
 
 #include <algorithm>
 #include <exception>
-#include <thread>
 #include <utility>
 
 #include "folly/executors/thread_factory/NamedThreadFactory.h"
@@ -45,29 +44,6 @@ RunLocalFileIOAsync(std::function<void()> operation,
                 GetLoadSequence(co_await folly::coro::co_current_executor)),
             run()));
 }
-namespace {
-
-// Clamps configured workers to the executor's supported local range.
-[[nodiscard]] int
-ClampWorkerCount(const int worker_count) {
-    if (worker_count < 0) {
-        LOG_WARN("Invalid local file I/O worker count {}, using 0",
-                 worker_count);
-        return 0;
-    }
-
-    const auto max_workers = std::max(1u, std::thread::hardware_concurrency());
-    if (static_cast<unsigned int>(worker_count) > max_workers) {
-        LOG_WARN("Local file I/O worker count {} exceeds {}, using {}",
-                 worker_count,
-                 max_workers,
-                 max_workers);
-        return static_cast<int>(max_workers);
-    }
-    return worker_count;
-}
-
-}  // namespace
 
 LocalFileIOPool&
 LocalFileIOPool::GetInstance() {
@@ -77,7 +53,14 @@ LocalFileIOPool::GetInstance() {
 
 void
 LocalFileIOPool::Configure(const int worker_count) {
-    const int effective_worker_count = ClampWorkerCount(worker_count);
+    // Blocking file operations can use more workers than available CPUs.
+    constexpr int kMaxWorkers = 1024;
+    const int effective_worker_count = std::clamp(worker_count, 0, kMaxWorkers);
+    if (effective_worker_count != worker_count) {
+        LOG_WARN("Local file I/O worker count {} out of range, using {}",
+                 worker_count,
+                 effective_worker_count);
+    }
     std::lock_guard configure_lock(configure_mutex_);
 
     std::shared_ptr<Executor> executor_to_resize;

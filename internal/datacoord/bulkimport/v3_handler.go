@@ -93,7 +93,7 @@ func (h committingHandler) Handle(jc *importV3JobContext) error {
 	if err := jc.transitionTo(internalpb.ImportJobState_Completed, UpdateJobCompleteTime(completeTime)); err != nil {
 		return nil
 	}
-	totalDuration := jc.job.GetTR().ElapseSpan()
+	totalDuration := jc.job.TotalElapsed()
 	jc.metrics.observeTotal(totalDuration)
 	jc.log.Info(jc.ctx, "import job Committing done, all vchannels committed",
 		mlog.Duration("jobTimeCost/total", totalDuration))
@@ -112,15 +112,15 @@ func (h failedHandler) Handle(jc *importV3JobContext) error {
 	}
 	jc.log.Warn(jc.ctx, "Import job has failed, all tasks with the same jobID will be marked as failed",
 		mlog.String("reason", jc.job.GetReason()))
+	var errs []error
 	for _, task := range tasks {
-		err := jc.importMeta.UpdateTask(jc.ctx, task.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed),
-			UpdateReason(jc.job.GetReason()))
-		if err != nil {
+		if err := jc.importMeta.UpdateTask(jc.ctx, task.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed),
+			UpdateReason(jc.job.GetReason())); err != nil {
 			jc.log.Warn(jc.ctx, "failed to update import task state to failed", WrapTaskLog(task, mlog.Err(err))...)
-			continue
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return merr.Combine(errs...)
 }
 
 // importingHandler waits for every ImportTaskV3 to complete, bumps the

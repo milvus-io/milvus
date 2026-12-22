@@ -797,7 +797,7 @@ func TestImportUtil_CheckImportV3DiskQuota(t *testing.T) {
 		t.Run("cache="+cacheEnabled, func(t *testing.T) {
 			Params.Save(Params.QuotaConfig.CollectionStatsCacheEnabled.Key, cacheEnabled)
 			importMeta := NewMockImportMeta(t)
-			importMeta.EXPECT().GetJobBy(mock.Anything).Return([]ImportJob{otherJob, sameColJob, job})
+			importMeta.EXPECT().GetJobBy(mock.Anything, mock.Anything).Return([]ImportJob{otherJob, sameColJob, job})
 
 			// Total usage = 4000MB, total requested = 3000MB, request = 2000MB -> 9000MB.
 			// Col 100 usage = 2500MB, col 100 requested = 1000MB, request = 2000MB -> 5500MB.

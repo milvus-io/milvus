@@ -194,6 +194,11 @@ func (s *SQScheduler) reserveWithPauseLocked(head *stageTask, pause *bool) *phys
 		probes := s.queue.visitMatches(head, limit, func(candidate *stageTask) bool {
 			next := candidate.request
 			next.owner.checkExpiredLocked(now)
+			failpoint.Inject("rrGroup", func(enabled failpoint.Value) {
+				if enabled == true && candidate.queued && rrGroupOf(r) != rrGroupOf(next) {
+					failpoint.Return(true)
+				}
+			})
 			if candidate.queued && canBatch(members, next, nq, minNQ, topK) {
 				members = append(members, candidate)
 				n := next.search.req.Req.Nq
@@ -211,6 +216,12 @@ func (s *SQScheduler) reserveWithPauseLocked(head *stageTask, pause *bool) *phys
 		}
 		failpoint.Inject("rrGroup", func(enabled failpoint.Value) {
 			if enabled == true && pause != nil && rrPauseSelection(s, members) {
+				if s.queue.len() > len(members) {
+					if other := rrOtherHead(s); other != nil {
+						// A nil pause prevents another yield during this handoff.
+						failpoint.Return(s.reserveLocked(other))
+					}
+				}
 				*pause = true
 				failpoint.Return(nil)
 			}

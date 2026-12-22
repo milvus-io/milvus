@@ -27,6 +27,9 @@ type ReplicateManagerRecoverParam struct {
 	CurrentClusterID       string
 	InitialRecoverSnapshot *recovery.RecoverySnapshot     // the initial recover snapshot of the replicate manager.
 	SalvageCheckpoints     []*utility.ReplicateCheckpoint // loaded from etcd, one per source cluster
+	// OnPromote is called with the promotion message's TimeTick when the
+	// cluster transitions from secondary to primary.
+	OnPromote func(promotionTT uint64)
 }
 
 // RecoverReplicateManager recovers the replicate manager from the initial recover snapshot.
@@ -48,6 +51,7 @@ func RecoverReplicateManager(param *ReplicateManagerRecoverParam) (ReplicatesMan
 		pchannel:              param.ChannelInfo,
 		replicateConfigHelper: replicateConfigHelper,
 		salvageCheckpoints:    salvageCheckpoints,
+		onPromote:             param.OnPromote,
 	}
 	if !rm.isPrimaryRole() {
 		// if current cluster is not the primary role,
@@ -67,6 +71,7 @@ type replicatesManagerImpl struct {
 	replicateConfigHelper *replicateutil.ConfigHelper
 	secondaryState        *secondaryState                         // if the current cluster is not the primary role, it will have secondaryState.
 	salvageCheckpoints    map[string]*utility.ReplicateCheckpoint // captured on force promote, keyed by source clusterID
+	onPromote             func(promotionTT uint64)
 }
 
 // beginAlterReplicateConfig runs under the exclusive PChannel WAL lock.
@@ -91,7 +96,11 @@ func (impl *replicatesManagerImpl) beginAlterReplicateConfig(ctx context.Context
 	return replicateAckerImpl(func(err error) {
 		defer impl.mu.Unlock()
 		if err == nil {
+			wasSecondary := !impl.isPrimaryRole()
 			impl.switchReplicateMode(newGraph, header.ForcePromote)
+			if wasSecondary && impl.isPrimaryRole() && impl.onPromote != nil && msg.Properties().Exist("_tt") {
+				impl.onPromote(msg.TimeTick())
+			}
 		}
 	}), nil
 }

@@ -21,7 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sync/atomic"
+	"sync"
 
 	"github.com/cockroachdb/errors"
 	"go.opentelemetry.io/otel"
@@ -32,10 +32,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-var (
-	rr19Active atomic.Int64
-	rr19Starts atomic.Int64
-)
+// Update the generation and active count together. Never hold the lock
+// across native execution, cancellation handling or evidence I/O.
+var rr19Execution struct {
+	mu     sync.Mutex
+	active int
+	starts uint64
+}
 
 // instrumentNative brackets the real native call; the finish callback must run
 // immediately on return, before error translation, reduction, or serialization.
@@ -123,9 +126,13 @@ func instrumentNative(ctx context.Context, col, seg, nq int64, state string, fil
 		}
 		return ctx, finish, nil
 	}
-	generation := rr19Starts.Add(1)
-	n := rr19Active.Add(1)
-	event["exclusive_execution"] = n == 1
+	rr19Execution.mu.Lock()
+	rr19Execution.starts++
+	rr19Execution.active++
+	generation := rr19Execution.starts
+	aloneAtStart := rr19Execution.active == 1
+	rr19Execution.mu.Unlock()
+	event["exclusive_execution"] = aloneAtStart
 	rrcontrol.Event("t14-start", event)
 	stopped := make(chan struct{})
 	joined := make(chan struct{})
@@ -149,11 +156,14 @@ func instrumentNative(ctx context.Context, col, seg, nq int64, state string, fil
 			defer os.Remove(nativeArm)
 		}
 
-		active := rr19Active.Add(-1)
+		rr19Execution.mu.Lock()
+		rr19Execution.active--
+		exclusive := aloneAtStart && rr19Execution.starts == generation
+		rr19Execution.mu.Unlock()
 		close(stopped)
 		<-joined
 		exit := rrcontrol.Stamp()
-		rrcontrol.Event("t14-exit", map[string]any{"trace_id": tid, "task_id": task, "node_id": paramtable.GetNodeID(), "clock_id": rrcontrol.Clock(), "cancel_arrived_at": canceledAt, "exited_at": exit, "canceled": nativeCanceled(ctx, err), "wait_ended_by_cancel": false, "manual_release_at": nil, "completed_normally": err == nil, "started_followup": false, "exclusive_execution": n == 1 && active == 0 && rr19Starts.Load() == generation})
+		rrcontrol.Event("t14-exit", map[string]any{"trace_id": tid, "task_id": task, "node_id": paramtable.GetNodeID(), "clock_id": rrcontrol.Clock(), "cancel_arrived_at": canceledAt, "exited_at": exit, "canceled": nativeCanceled(ctx, err), "wait_ended_by_cancel": false, "manual_release_at": nil, "completed_normally": err == nil, "started_followup": false, "exclusive_execution": exclusive})
 	}, nil
 }
 

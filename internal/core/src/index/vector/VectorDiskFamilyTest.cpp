@@ -546,7 +546,8 @@ template <typename T>
 void
 RunOrdinaryDiskSearch(bool mmap,
                       bool resident = false,
-                      bool defer_load = false) {
+                      bool defer_load = false,
+                      bool use_async_load = false) {
     auto files = storage::LocalDirectory::CreateOwned(
         "/tmp", "vector_disk_family_XXXXXX", "vector disk family test");
     const auto raw_path = files->Path() + "/raw";
@@ -558,7 +559,8 @@ RunOrdinaryDiskSearch(bool mmap,
               opened,
               {.mmap = mmap,
                .tensor = resident ? values.data() : nullptr,
-               .defer_load = defer_load});
+               .defer_load = defer_load,
+               .use_async_load = use_async_load});
     ASSERT_NE(opened.base, nullptr);
     const auto* reader = dynamic_cast<const IVectorReader*>(opened.base.get());
     ASSERT_NE(reader, nullptr);
@@ -942,7 +944,10 @@ TEST(VectorDiskCacheTest, NativeLazyEngineUsesAdmissionAndResidentAccounting) {
 }
 
 TEST(VectorDiskFamilyTest, CachedFloatBuildLoadSearchAndRawCapability) {
-    RunOrdinaryDiskSearch<float>(false, false, true);
+    for (bool async : {false, true}) {
+        SCOPED_TRACE(async);
+        RunOrdinaryDiskSearch<float>(false, false, true, async);
+    }
 }
 
 TEST(VectorDiskFamilyTest, FloatBuildLoadSearchAndRawCapability) {

@@ -185,14 +185,15 @@ func TestFencedCommitStopsTheHandovers(t *testing.T) {
 	ch.ObserveTimeTick(10, WALTailSnapshot{})
 	ch.step(farFuture)
 
-	err := env.waitFatal()
-	assert.True(t, errors.Is(err, ErrFenced))
+	assert.Empty(t, env.fatalList(), "fenced handover must not call OnFatal")
 	assert.True(t, idx.schedule.stopped.Load())
 	assert.Len(t, idx.eng.FrozenGenerations(), 1, "the generations stay frozen")
-	// the Index keeps serving writes, but it does not hand over again
+	assert.Equal(t, uint64(0), ch.LastAcked(), "checkpoint constraint stays pinned after fencing")
+	// the Index keeps serving writes until Seal, but it does not hand over again
 	insert(t, ch, idx, 2, 2)
 	ch.ObserveTimeTick(20, WALTailSnapshot{})
 	assert.True(t, idx.dirty())
+	assert.Equal(t, uint64(0), ch.LastAcked())
 	assert.Empty(t, picks(ch, farFuture))
 	assert.EqualValues(t, 2, segmentOf(t, idx, 2))
 }
