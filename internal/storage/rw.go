@@ -795,6 +795,12 @@ func NewBinlogRecordWriter(ctx context.Context, collectionID, partitionID, segme
 			rwOptions.pkStatsConfig,
 		)
 	case StorageV3:
+		// Every complete segment gets fresh streams in its final row order,
+		// including each output of a multi-segment compaction.
+		voe, err := newSegmentVoeWriter(schema)
+		if err != nil {
+			return nil, err
+		}
 		// if TEXT column configs are provided, use the text writer with TEXT column support
 		if len(rwOptions.textColumnConfigs) > 0 {
 			w, err := NewPackedTextManifestRecordWriter(collectionID, partitionID, segmentID, schema,
@@ -810,6 +816,7 @@ func NewBinlogRecordWriter(ctx context.Context, collectionID, partitionID, segme
 				return nil, err
 			}
 			w.collectFieldLogicalSizes = rwOptions.collectFieldLogicalSizes
+			w.voe = voe
 			return w, nil
 		}
 		w, err := newPackedManifestRecordWriter(collectionID, partitionID, segmentID, schema,
@@ -825,6 +832,7 @@ func NewBinlogRecordWriter(ctx context.Context, collectionID, partitionID, segme
 			return nil, err
 		}
 		w.collectFieldLogicalSizes = rwOptions.collectFieldLogicalSizes
+		w.voe = voe
 		return w, nil
 	}
 	return nil, merr.WrapErrServiceInternalMsg("unsupported storage version %d", rwOptions.version)

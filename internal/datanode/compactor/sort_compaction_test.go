@@ -19,6 +19,7 @@ package compactor
 import (
 	"context"
 	"math"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -45,7 +46,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
+	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -611,6 +614,44 @@ func (s *SortCompactionTaskSuite) TestSortCompactionFail() {
 	s.NoError(err) // Should not return error, but result should indicate failure
 	s.NotNil(result)
 	s.Equal(datapb.CompactionTaskState_failed, result.GetState())
+	s.Contains(result.GetFailStatus().GetReason(), "exactly one segment")
+}
+
+func (s *SortCompactionTaskSuite) TestVoeWriteErrorReachesExecutor() {
+	paramtable.Get().Save(paramtable.Get().DataNodeCfg.StorageFormat.Key, "parquet")
+	defer paramtable.Get().Reset(paramtable.Get().DataNodeCfg.StorageFormat.Key)
+	paramtable.Get().Save(paramtable.Get().CommonCfg.UseLoonFFI.Key, "true")
+	initcore.CleanArrowFileSystem()
+	s.Require().NoError(initcore.InitLocalArrowFileSystem(paramtable.Get().LocalStorageCfg.Path.GetValue()))
+	s.task.compactionParams = compaction.GenParams()
+	cfg := s.task.compactionParams.StorageConfig
+	schema := w6bCompactionSchema()
+	s.task.plan.Schema = schema
+	s.task.sortByFieldIDs = []int64{w6bCompactionPK}
+	s.task.plan.SegmentBinlogs = []*datapb.CompactionSegmentBinlogs{
+		w6bWriteLegacyV2CompactionSource(s.T(), cfg, schema, 10, []int64{4, 2, 1, 3}),
+	}
+	s.task.plan.TotalRows = 4
+	err := merr.SegcoreError(int32(merr.CodeFileWriteFailed), "injected VOE write failure")
+	fault := mockey.Mock(packed.WriteVoeFile).Return(err).Build()
+	defer fault.UnPatch()
+	exec := NewExecutor()
+	ok, err := exec.Enqueue(s.task, taskcommon.Resource{})
+	s.Require().NoError(err)
+	s.Require().True(ok)
+	exec.executeTask(s.task)
+	results := exec.GetResults(s.task.GetPlanID())
+	s.Require().Len(results, 1)
+	result := results[0]
+	s.Require().Equal(datapb.CompactionTaskState_failed, result.GetState())
+	s.Require().Empty(result.GetSegments())
+	s.Require().Equal(int32(merr.CodeFileWriteFailed), result.GetFailStatus().GetCode())
+	s.Require().True(result.GetFailStatus().GetRetriable())
+	s.Require().Contains(result.GetFailStatus().GetReason(), "injected VOE write failure")
+	base := storage.SegmentManifestBasePath(cfg.GetRootPath(), CollectionID, PartitionID, s.task.plan.PreAllocatedSegmentIDs.Begin)
+	manifests, err := filepath.Glob(filepath.Join(base, "_metadata", "*.avro"))
+	s.Require().NoError(err)
+	s.Require().Empty(manifests)
 }
 
 func (s *SortCompactionTaskSuite) TestTaskInterface() {

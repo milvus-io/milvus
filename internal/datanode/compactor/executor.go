@@ -281,6 +281,16 @@ func compactionOutcome(result *datapb.CompactionPlanResult, err error) string {
 	}
 }
 
+func failedCompactionResult(task Compactor, err error) *datapb.CompactionPlanResult {
+	return &datapb.CompactionPlanResult{
+		PlanID:     task.GetPlanID(),
+		State:      datapb.CompactionTaskState_failed,
+		Channel:    task.GetChannelName(),
+		Type:       task.GetCompactionType(),
+		FailStatus: merr.Status(err),
+	}
+}
+
 func (e *executor) executeTask(task Compactor) {
 	planID := task.GetPlanID()
 	e.mu.Lock()
@@ -312,13 +322,7 @@ func (e *executor) executeTask(task Compactor) {
 		// Carry the typed error back to DataCoord instead of reducing it to a
 		// bare failed state: the code/reason let DataCoord persist a diagnosable
 		// fail_reason and decide retryability (e.g. requeue an OOM).
-		e.completeTask(task.GetPlanID(), &datapb.CompactionPlanResult{
-			PlanID:     task.GetPlanID(),
-			State:      datapb.CompactionTaskState_failed,
-			Channel:    task.GetChannelName(),
-			Type:       task.GetCompactionType(),
-			FailStatus: merr.Status(err),
-		})
+		e.completeTask(task.GetPlanID(), failedCompactionResult(task, err))
 		return
 	}
 

@@ -114,6 +114,7 @@ type packedBinlogRecordWriterBase struct {
 	// caller builds the manifest update against this base path.
 	basePath string
 
+	voe                 *VoeWriter
 	pkCollector         *PkStatsCollector
 	bm25Collector       *Bm25StatsCollector
 	tsFrom              typeutil.Timestamp
@@ -263,7 +264,14 @@ func (pw *packedBinlogRecordWriterBase) GetStatsBlobSize() int64 {
 }
 
 func (pw *packedBinlogRecordWriterBase) FlushChunk() error {
-	return nil // do nothing
+	w := pw.voe
+	if w == nil || w.rows == 0 || w.used == 0 {
+		return nil
+	}
+	if w.flushErr == nil {
+		w.flushErr = w.writeFile()
+	}
+	return w.flushErr
 }
 
 func (pw *packedBinlogRecordWriterBase) Schema() *schemapb.CollectionSchema {
@@ -271,7 +279,11 @@ func (pw *packedBinlogRecordWriterBase) Schema() *schemapb.CollectionSchema {
 }
 
 func (pw *packedBinlogRecordWriterBase) GetBufferUncompressed() uint64 {
-	return uint64(pw.multiPartUploadSize)
+	size := uint64(pw.multiPartUploadSize)
+	if pw.voe != nil {
+		size += uint64(pw.voe.allocated)
+	}
+	return size
 }
 
 func (pw *packedBinlogRecordWriterBase) collectNullCounts(r Record) {
@@ -525,9 +537,13 @@ func (pw *PackedManifestRecordWriter) Write(r Record) error {
 
 	pw.collectNullCounts(r)
 
-	err := pw.writer.Write(r)
-	if err != nil {
-		return merr.WrapErrStorage(err, "write record batch error")
+	if err := pw.voe.Append(r); err != nil {
+		pw.Abort()
+		return err
+	}
+	if err := pw.writer.Write(r); err != nil {
+		pw.Abort()
+		return merr.Wrap(err, "write record batch")
 	}
 	pw.writtenUncompressed = pw.writer.GetWrittenUncompressed()
 	return nil
@@ -535,8 +551,10 @@ func (pw *PackedManifestRecordWriter) Write(r Record) error {
 
 // Abort discards the open writer without committing a manifest.
 func (pw *PackedManifestRecordWriter) Abort() {
+	pw.voe = nil
 	if pw.writer != nil {
 		pw.writer.Abort()
+		pw.writer = nil
 	}
 }
 
@@ -560,6 +578,10 @@ func (pw *PackedManifestRecordWriter) initWriters(r Record) error {
 				pw.writer = nil
 				return err
 			}
+		}
+		if pw.voe != nil {
+			pw.voe.base, pw.voe.config, pw.voe.plugin = pw.basePath, pw.storageConfig, pw.storagePluginContext
+			pw.writer.binaryArraySizes = pw.voe.binaryArraySizes
 		}
 	}
 	return nil
@@ -598,7 +620,7 @@ func (pw *PackedManifestRecordWriter) finalizeBinlogs() {
 // Close finalizes the V3 segment. It closes the underlying packed writer to
 // get column groups, serializes bloom filter / BM25 stat blobs, writes
 // those blobs to storage, then performs a single packed.CommitManifestUpdates
-// that registers inserts + all stats atomically.
+// that registers data, stats, and any VOE groups atomically.
 func (pw *PackedManifestRecordWriter) Close() error {
 	if pw.writer == nil {
 		return nil
@@ -615,16 +637,25 @@ func (pw *PackedManifestRecordWriter) Close() error {
 		return nil
 	}
 
-	updates := &packed.ManifestUpdates{NewFiles: out}
+	return pw.commitV3Output(out)
+}
+
+func (pw *packedBinlogRecordWriterBase) commitV3Output(out packed.WriterOutput) error {
+	voe, err := pw.voe.Flush(pw.rowNum)
+	if err != nil {
+		return err
+	}
+	updates := &packed.ManifestUpdates{NewFiles: out, VoeGroups: voe}
 	if err := pw.appendV3Stats(updates); err != nil {
 		return err
 	}
 	newManifest, err := packed.CommitManifestUpdates(
 		packed.MarshalManifestPath(pw.basePath, packed.ManifestEarliest), pw.storageConfig, updates)
 	if err != nil {
-		return merr.Wrap(err, "PackedManifestRecordWriter.Close commit")
+		return merr.Wrap(err, "commit V3 segment output")
 	}
 	pw.manifest = newManifest
+	pw.voe = nil
 	return nil
 }
 
@@ -786,8 +817,12 @@ func (pw *PackedTextManifestRecordWriter) Write(r Record) error {
 
 	pw.collectNullCounts(r)
 
-	err := pw.writer.Write(r)
-	if err != nil {
+	if err := pw.voe.Append(r); err != nil {
+		pw.Abort()
+		return err
+	}
+	if err := pw.writer.Write(r); err != nil {
+		pw.Abort()
 		return merr.Wrap(err, "write record batch error")
 	}
 	pw.writtenUncompressed = pw.writer.GetWrittenUncompressed()
@@ -814,6 +849,10 @@ func (pw *PackedTextManifestRecordWriter) initWriters(r Record) error {
 				pw.writer = nil
 				return err
 			}
+		}
+		if pw.voe != nil {
+			pw.voe.base, pw.voe.config, pw.voe.plugin = pw.basePath, pw.storageConfig, pw.storagePluginContext
+			pw.writer.binaryArraySizes = pw.voe.binaryArraySizes
 		}
 	}
 	return nil
@@ -867,23 +906,15 @@ func (pw *PackedTextManifestRecordWriter) Close() error {
 		return nil
 	}
 
-	updates := &packed.ManifestUpdates{NewFiles: out}
-	if err := pw.appendV3Stats(updates); err != nil {
-		return err
-	}
-	newManifest, err := packed.CommitManifestUpdates(
-		packed.MarshalManifestPath(pw.basePath, packed.ManifestEarliest), pw.storageConfig, updates)
-	if err != nil {
-		return merr.Wrap(err, "PackedTextManifestRecordWriter.Close commit")
-	}
-	pw.manifest = newManifest
-	return nil
+	return pw.commitV3Output(out)
 }
 
 // Abort aborts the underlying V3 writer without committing a manifest.
 func (pw *PackedTextManifestRecordWriter) Abort() {
+	pw.voe = nil
 	if pw.writer != nil {
 		pw.writer.Abort()
+		pw.writer = nil
 	}
 }
 

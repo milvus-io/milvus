@@ -277,7 +277,7 @@ func (t *logicalValueType) addArrow(size *datapb.FieldLogicalSize, col arrow.Arr
 					continue
 				}
 				var row schemapb.ScalarField
-				if err := proto.Unmarshal(a.Value(i), &row); err != nil || !t.element.addProtoElements(size, &row) {
+				if err := proto.Unmarshal(a.Value(i), &row); err != nil || !t.element.addProtoElements(size, &row, nil) {
 					return false
 				}
 			}
@@ -297,14 +297,12 @@ func (t *logicalValueType) addArrow(size *datapb.FieldLogicalSize, col arrow.Arr
 	return false
 }
 
-// addProtoElements counts the elements inside a binary ScalarField row. The
-// integer wire representation is int32 even when each logical value is Int8
-// or Int16. Never charge protobuf framing or NULL placeholders.
-func (t *logicalValueType) addProtoElements(size *datapb.FieldLogicalSize, row *schemapb.ScalarField) bool {
-	var n int
+// A compact payload omits NULL elements. The validity length still covers
+// every logical position, including rows whose payload is completely empty.
+func (t *logicalValueType) protoElementCounts(row *schemapb.ScalarField) (n, nonNull int, ok bool) {
 	switch {
 	case row == nil:
-		return false
+		return 0, 0, false
 	case row.GetData() == nil && len(row.ProtoReflect().GetUnknown()) == 0:
 		// An empty row or an all-NULL compact payload.
 	case t.kind == schemapb.DataType_Array && row.GetArrayData() != nil:
@@ -317,14 +315,14 @@ func (t *logicalValueType) addProtoElements(size *datapb.FieldLogicalSize, row *
 		var err error
 		n, err = nativeArrayLength(row, leaf)
 		if err != nil {
-			return false
+			return 0, 0, false
 		}
 	}
 	valid := typeutil.GetArrayElementValidData(row)
-	nonNull := n
+	nonNull = n
 	if len(valid) > 0 {
 		if !t.nullable {
-			return false
+			return 0, 0, false
 		}
 		nonNull = 0
 		for _, present := range valid {
@@ -333,10 +331,26 @@ func (t *logicalValueType) addProtoElements(size *datapb.FieldLogicalSize, row *
 			}
 		}
 		if n != len(valid) && n != nonNull {
-			return false
+			return 0, 0, false
 		}
 	}
-	if t.nullable && !addLogicalCount(&size.ValidityBits, uint64(max(n, len(valid)))) {
+	return n, nonNull, true
+}
+
+// addProtoElements counts the elements inside a binary ScalarField row. The
+// integer wire representation is int32 even when each logical value is Int8
+// or Int16. Never charge protobuf framing or NULL placeholders.
+func (t *logicalValueType) addProtoElements(size *datapb.FieldLogicalSize, row *schemapb.ScalarField, length *int64) bool {
+	n, nonNull, ok := t.protoElementCounts(row)
+	if !ok {
+		return false
+	}
+	valid := typeutil.GetArrayElementValidData(row)
+	positions := max(n, len(valid))
+	if length != nil {
+		*length = int64(positions)
+	}
+	if t.nullable && !addLogicalCount(&size.ValidityBits, uint64(positions)) {
 		return false
 	}
 	if t.width != 0 {
@@ -352,7 +366,7 @@ func (t *logicalValueType) addProtoElements(size *datapb.FieldLogicalSize, row *
 				return false
 			}
 		case schemapb.DataType_Array:
-			if !t.element.addProtoElements(size, row.GetArrayData().GetData()[i]) {
+			if !t.element.addProtoElements(size, row.GetArrayData().GetData()[i], nil) {
 				return false
 			}
 		default:

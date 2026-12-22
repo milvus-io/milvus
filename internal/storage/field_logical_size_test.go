@@ -229,6 +229,11 @@ func TestFieldLogicalSizeNestedArrays(t *testing.T) {
 	legacy := logicalBinaryForTest(encoded, []byte{}, nil)
 	defer legacy.Release()
 	requireLogicalSize(t, logicalSizeForTest(f, legacy, 3), 3, 7)
+	for _, input := range []arrow.Array{col, legacy} {
+		offsets, err := appendVoeOffsets(nil, f, input, nil, 0, input.Len())
+		require.NoError(t, err)
+		require.Equal(t, []int64{0, 2, 2, 2}, offsets)
+	}
 }
 
 func TestFieldLogicalSizeVectorArrays(t *testing.T) {
