@@ -192,7 +192,7 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
         """
         name, db, state = targets
         vectors = [[0.2, 0.0], [7.3, 0.0]]
-        first = search(name, data=vectors, output_fields=["source"])
+        first = search(name, data=vectors, output_fields=["source", "v"])
         batch = [
             first,
             search(name, db_name=db, limit=1, output_fields=["source"]),
@@ -212,11 +212,13 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
                 q = float(np.float32(x))
                 distances = [(hit["id"] - 1000 - q) ** 2 for hit in hits]
                 assert [hit["distance"] for hit in hits] == pytest.approx(distances)
-                assert [hit["entity"]["source"] for hit in hits] == [1000, 1000]
+                assert [dict(hit["entity"]) for hit in hits] == [
+                    {"source": 1000, "v": [float(hit["id"] - 1000), 0.0]} for hit in hits
+                ]
         assert ids(results[1]) == [[2000]]
         other = results[1].result[0][0]
         assert other["distance"] == pytest.approx(0.04)
-        assert other["entity"]["source"] == 2000
+        assert dict(other["entity"]) == {"source": 2000}
         assert ids(results[2]) == [[]]
         if state == "mixed":
             assert ids(results[4]) == [[1300]]
@@ -277,6 +279,7 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
         assert dict(a.result[0][0]["entity"]) == {"labels": [2, 3], "v": [2.0, 0.0], "title": None, "source": 1000}
         assert_failed(bad, 1100, "expression", "id ==")
         assert ids(b) == [[1003]]
+        assert dict(b.result[0][0]["entity"]) == {}
 
 
 # The ordered batch already exercises both clients at L0.
@@ -331,7 +334,8 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         errors = await execute(api, [search(name) for name in absent])
         for item, name in zip(errors, absent, strict=True):
             assert_failed(item, 100, name)
-        assert ids((await execute(api, [valid]))[0]) == [[1000, 1001]]
+        (recovered,) = await execute(api, [valid])
+        assert ids(recovered) == [[1000, 1001]]
 
     @sync_smoke_async_nightly
     @pytest.mark.asyncio
@@ -415,7 +419,8 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
             with pytest.raises(ParamError, match=f"timeout.*{reason}"):
                 await execute(api, q, timeout=bad)
         for concurrency, timeout in [(0, None), (1, 1.25), (2**32 - 1, 9223372036.854)]:
-            assert ids((await execute(api, q, max_concurrency=concurrency, timeout=timeout))[0]) == [[1000]]
+            (item,) = await execute(api, q, max_concurrency=concurrency, timeout=timeout)
+            assert ids(item) == [[1000]]
         (item,) = await execute(api, q, timeout=0.0001)
         if item.ok:
             assert ids(item) == [[1000]]
@@ -480,16 +485,21 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
             (reference,) = native.agg_buckets
             for bucket, baseline, pk in zip(group, reference, expected_ids, strict=True):
                 assert bucket.key == baseline.key
-                assert bucket.key[0]["value"] == pk % 2
-                assert bucket.count == baseline.count > 0
+                (key,) = bucket.key
+                assert (key["field_name"], key["value"]) == ("tag", pk % 2)
+                # Each query retrieves two rows, one of each parity.
+                assert bucket.count == baseline.count == 1
                 (child,) = bucket.sub_groups
                 (expected_child,) = baseline.sub_groups
                 assert child.key == expected_child.key
                 assert child.count == expected_child.count == 1
                 (hit,) = child.hits
                 (expected_hit,) = expected_child.hits
-                assert hit.pk == expected_hit.pk == child.key[0]["value"] == pk
-                assert hit.score == pytest.approx(expected_hit.score)
+                (child_key,) = child.key
+                assert (child_key["field_name"], child_key["value"]) == ("id", pk)
+                assert hit.pk == expected_hit.pk == pk
+                distance = (pk - 1000 - float(np.float32(vector[0]))) ** 2
+                assert [hit.score, expected_hit.score] == pytest.approx([distance, distance])
         assert ids(ranged) == [[1001, 1002]]
         assert [hit["distance"] for hit in ranged.result[0]] == pytest.approx([0.64, 3.24])
         # PyMilvus exposes NQ on the hits even when there are no serialized buckets.
@@ -498,6 +508,7 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         with pytest.raises(ParamError, match="search_aggregation.*group_by_field"):
             await execute(api, [search(docs), search(docs, search_aggregation=agg, group_by_field="tag")])
         assert ids(plain) == [[1000, 1001]]
+        assert plain.result.agg_buckets == []
 
     @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.asyncio
@@ -583,7 +594,8 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         iterator = client.search_iterator(docs, data=[[0.2, 0.0]], anns_field="v", batch_size=2, limit=4)
         try:
             assert [hit["id"] for hit in iterator.next()] == [1000, 1001]
-            assert ids(client.execute_dql([search(docs)])[0]) == [[1000, 1001]]
+            (item,) = client.execute_dql([search(docs)])
+            assert ids(item) == [[1000, 1001]]
             assert [hit["id"] for hit in iterator.next()] == [1002, 1003]
             assert not iterator.next()
         finally:
@@ -651,7 +663,8 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
             try:
                 first = cursor.next()
                 assert len(first) == 2
-                assert ids(client.execute_dql([search(docs)])[0]) == [[1000, 1001]]
+                (item,) = client.execute_dql([search(docs)])
+                assert ids(item) == [[1000, 1001]]
                 assert [hit.id for hit in future.result()[0]] == [1000, 1001]
                 assert callbacks == [[1000, 1001]]
                 second = cursor.next()
@@ -695,7 +708,8 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
                 await closed
         with pytest.raises(MilvusException, match="session is closed"):
             await execute(session, queries)
-        assert ids((await execute(api, [search(name)]))[0]) == [[1000, 1001]]
+        (item,) = await execute(api, [search(name)])
+        assert ids(item) == [[1000, 1001]]
 
     @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.asyncio
@@ -747,7 +761,8 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
         with pytest.raises(MilvusException, match=missing) as exc:
             await execute(api, [first, search(missing, data=[a.tobytes()])])
         assert exc.value.code == 100
-        assert ids((await execute(api, [first]))[0]) == [[1007]]
+        (item,) = await execute(api, [first])
+        assert ids(item) == [[1007]]
 
     @pytest.mark.tags(CaseLabel.L2)
     def test_writes_and_consistency(self, clients, request):
@@ -987,16 +1002,23 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
         )
         results = client.execute_dql(reqs)
         assert len(results) == len(reqs)
-        expected_ids = [["k0", "k1", "k2"], ["k4095", "k4094", "k4093"], ["k5"], ["k2047"], ["k63"], ["k4032"]]
-        for result, query, expected in zip(results[: len(queries)], queries, expected_ids, strict=True):
-            native = client.search(name, **query)
-            assert ids(result) == [[hit["id"] for hit in native[0]]] == [expected], query["anns_field"]
-            assert [hit["entity"]["parity"] for hit in result.result[0]] == [int(pk[1:]) % 2 for pk in expected]
-            assert [hit["distance"] for hit in result.result[0]] == pytest.approx(
-                [hit["distance"] for hit in native[0]]
-            )
-        for item, scores in zip(results[:2], ([1, 2**-0.5, 5**-0.5], [4095, 4094, 4093]), strict=True):
-            assert [hit["distance"] for hit in item.result[0]] == pytest.approx(scores, abs=1e-5)
+        # Expected keys and scores follow the input field order. At each typed IP
+        # maximum both coordinates are 63, with query weights summing to 2, 3 or 4.
+        expected = [
+            (["k0", "k1", "k2"], [1, 2**-0.5, 5**-0.5]),
+            (["k4095", "k4094", "k4093"], [4095, 4094, 4093]),
+            (["k5"], [0]),
+            (["k2047"], [126]),
+            (["k63"], [189]),
+            (["k4032"], [252]),
+        ]
+        for result, query, (keys, scores) in zip(results[: len(queries)], queries, expected, strict=True):
+            (native,) = client.search(name, **query)
+            (hits,) = result.unwrap()
+            for group in (hits, native):
+                assert [hit["id"] for hit in group] == keys, query["anns_field"]
+                assert [hit["distance"] for hit in group] == pytest.approx(scores, abs=1e-5), query["anns_field"]
+                assert [dict(hit["entity"]) for hit in group] == [{"parity": int(pk[1:]) % 2} for pk in keys]
         grouped, ranged = results[-5:-3]
         assert ids(grouped) == [["k4095", "k4093", "k4094", "k4092"]]
         assert [hit["entity"]["parity"] for hit in grouped.result[0]] == [1, 1, 0, 0]
@@ -1034,7 +1056,7 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
         client.load_collection(name)
         tensor = EmbeddingList()
         tensor.add(x)
-        tensor.add(y)
+        tensor.add([0.0, 3.0, 4.0, 0.0])
         query = dict(
             data=[tensor if embedding_list else x], anns_field=field, limit=1, search_params={"metric_type": metric}
         )
@@ -1043,8 +1065,8 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
         (group,) = result.unwrap()
         (hit,) = group
         assert hit["id"] == 1
-        # MaxSim sums one exact match for each of x and y. Element search only uses x.
-        assert hit["distance"] == pytest.approx(2.0 if embedding_list else 1.0)
+        # Document 1 scores 1 + 3/5. Duplicating x would give 2 and dropping the second vector gives 1.
+        assert hit["distance"] == pytest.approx(1.6 if embedding_list else 1.0)
         if not embedding_list:
             assert hit["offset"] == 1
         (reference,) = native

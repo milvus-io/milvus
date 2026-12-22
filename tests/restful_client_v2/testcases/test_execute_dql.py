@@ -52,8 +52,19 @@ def run_batch(endpoint, token, searches, options=None, **headers):
         if item["code"] == 0:
             assert item["search"]["code"] == 0, item
         else:
-            assert item["message"] and "search" not in item, item
+            # A rejected item must not expose hits in search, data or another payload.
+            assert item["message"] and set(item) == {"code", "message"}, item
     return batch["data"]
+
+
+def int64_value(value):
+    """Accept only an integer or its exact decimal representation, never a truncated float."""
+    if isinstance(value, str):
+        parsed = int(value)
+        assert str(parsed) == value, value
+        return parsed
+    assert isinstance(value, int) and not isinstance(value, bool), value
+    return value
 
 
 def assert_hits(result, first_id, offsets, topks, scores, *, as_json=None):
@@ -67,7 +78,7 @@ def assert_hits(result, first_id, offsets, topks, scores, *, as_json=None):
             assert all(isinstance(v, as_json) for v in values), (field, values)
             assert values == [as_json(v) for v in expected], field
         else:
-            assert [int(hit[field]) for hit in hits] == expected, field
+            assert [int64_value(hit[field]) for hit in hits] == expected, field
     assert [hit["distance"] for hit in hits] == pytest.approx(scores)
 
 
@@ -192,9 +203,9 @@ class TestExecuteDQL:
         assert_hits(results[1]["search"], 21, [0, 1, 1, 0], [2, 2], [1, 0, 1, 0], as_json=as_json)
         assert_hits(results[2]["search"], BASE_ID, [1], [1], [1], as_json=as_json)
         assert_empty_search(results[3]["search"], 2)
-        for missing, malformed in (results[4:], run_batch(endpoint, token, searches[4:])):
-            assert_error(missing, 1802, "collectionName")
-            assert_error(malformed, 1801, "data")
+        missing, malformed = results[4:]
+        assert_error(missing, 1802, "collectionName")
+        assert_error(malformed, 1801, "data")
 
     def test_high_concurrency_preserves_every_result(self, endpoint, token, search_targets):
         _, shared, other, _ = search_targets
@@ -235,6 +246,11 @@ class TestExecuteDQL:
             batch = post_search(endpoint, token, "execute_dql", payload).json()
             assert_error(batch, code, reason)
             assert "data" not in batch, batch
+        # A valid envelope can contain only failures. Each must name its own missing target.
+        absent = [shared + "_missing", other + "_missing"]
+        failed = run_batch(endpoint, token, [search_request(name) for name in absent])
+        for item, name in zip(failed, absent, strict=True):
+            assert_error(item, 100, name)
         searches = [search_request(shared), search_request(other)]
         for options in ({}, {"timeoutMs": 0}, {"timeoutMs": 10000}):
             items = run_batch(endpoint, token, searches, {"maxConcurrency": 1, **options})
@@ -300,7 +316,7 @@ class TestExecuteDQLValidation:
                 },
             ).json()
             assert result["code"] == 0, result
-            return sorted((int(row["id"]), int(row["marker"])) for row in result["data"])
+            return sorted((int64_value(row["id"]), int64_value(row["marker"])) for row in result["data"])
 
         for op in ("union", "rerank", "lookup", "subQuery", "executeDql"):
             self._assert_invalid_operation(endpoint, token, default_targets, {op: {}})
@@ -333,9 +349,9 @@ class TestExecuteDQLValidation:
         no_input = {k: v for k, v in valid.items() if k != "data"}
         right = search_request(other, data=[[0.0, 1.0]], limit=1, ids=[])
         neighbors = [post_search(endpoint, token, "search", query).json() for query in (valid, right)]
-        for response, expected in zip(neighbors, (21, 22), strict=True):
+        for offset, response in enumerate(neighbors):
             assert response["code"] == 0, response
-            assert [int(hit["id"]) for hit in response["data"]] == [expected]
+            assert_hits(response, 21, [offset], [1], [1])
         for invalid, code, keywords in (
             (no_input, 1802, ("ids", "data")),
             ({**no_input, "ids": []}, 1802, ("ids",)),
@@ -350,8 +366,7 @@ class TestExecuteDQLValidation:
             left_result, failure, right_result = run_batch(endpoint, token, [valid, invalid, right])
             assert_error(failure, code, *keywords)
             for item, expected in zip((left_result, right_result), neighbors, strict=True):
-                assert item["code"] == 0, item
-                assert item["search"]["topks"] == [1]
+                assert item["search"]["topks"] == expected["topks"]
                 assert item["search"]["data"] == expected["data"]
 
     @pytest.mark.tags(CaseLabel.L1)
@@ -469,12 +484,12 @@ class TestExecuteDQLValidation:
                     elif operation == "entities/search":
                         hits = result["data"]
                     elif operation == "entities/query":
-                        assert [int(row["id"]) for row in result["data"]] == [21]
+                        assert [int64_value(row["id"]) for row in result["data"]] == [21]
                         continue
                     else:
                         assert result["data"]["collectionName"] == other
                         continue
-                    assert [int(hit["id"]) for hit in hits] == [21, 22, 22, 21]
+                    assert [int64_value(hit["id"]) for hit in hits] == [21, 22, 22, 21]
                     assert [hit["distance"] for hit in hits] == pytest.approx([1, 0, 1, 0])
 
     @pytest.mark.tags(CaseLabel.L2)
@@ -498,11 +513,11 @@ class TestExecuteDQLValidation:
             (bucket,) = group["buckets"]
             (key,) = bucket["key"]
             assert key["fieldName"] == "marker"
-            assert int(key["value"]) == FIRST_MARKER[21] + i
-            assert int(bucket["count"]) == 1
+            assert int64_value(key["value"]) == FIRST_MARKER[21] + i
+            assert int64_value(bucket["count"]) == 1
             (hit,) = bucket["hits"]
-            assert int(hit["id"]) == 21 + i
-            assert int(hit["marker"]) == FIRST_MARKER[21] + i
+            assert int64_value(hit["id"]) == 21 + i
+            assert int64_value(hit["marker"]) == FIRST_MARKER[21] + i
             assert hit["distance"] == pytest.approx(1.0)
         assert_hits(result[3]["search"], 21, [0, 1], [1, 1], [1, 1])
 
@@ -510,7 +525,7 @@ class TestExecuteDQLValidation:
     def test_write_and_projection_round_trip(self, endpoint, token, request):
         """R02/R04. Preserve nulls, vectors and dynamic values after an invalid insert.
         1. Insert two rows, vary projection in a batch and read them via Search, Get and Query.
-        2. Compare full results with both written rows and require only the requested title in the second item.
+        2. Compare scalar, vector and struct fields across ordinary and fused searches. Check title-only projection.
         """
         name = gen_unique_str("dql_projection")
         collections = CollectionClient(endpoint, token)
@@ -531,6 +546,19 @@ class TestExecuteDQLValidation:
                         },
                         {"fieldName": "vector", "dataType": "FloatVector", "elementTypeParams": {"dim": "2"}},
                     ],
+                    "structFields": [
+                        {
+                            "fieldName": "parts",
+                            "fields": [
+                                {
+                                    "fieldName": "position",
+                                    "dataType": "Array",
+                                    "elementDataType": "Int32",
+                                    "elementTypeParams": {"max_capacity": "2"},
+                                }
+                            ],
+                        }
+                    ],
                 },
                 "indexParams": [{"fieldName": "vector", "indexName": "flat", "indexType": "FLAT", "metricType": "IP"}],
             }
@@ -538,8 +566,14 @@ class TestExecuteDQLValidation:
         assert created["code"] == 0, created
         collections.wait_load_completed(name, timeout=90)
         rows = [
-            {"id": 7, "vector": [1.0, 0.0], "title": None, "source": "docs"},
-            {"id": 8, "vector": [0.0, 1.0], "title": "faq", "source": "faq"},
+            {"id": 7, "vector": [1.0, 0.0], "title": None, "source": "docs", "parts": [{"position": 1}]},
+            {
+                "id": 8,
+                "vector": [0.0, 1.0],
+                "title": "faq",
+                "source": "faq",
+                "parts": [{"position": 2}, {"position": 3}],
+            },
         ]
         with requests.Session() as session:
             if token:
@@ -549,43 +583,59 @@ class TestExecuteDQLValidation:
             assert_error(malformed.json(), 1801, "json")
             rsp = session.post(url, json={"collectionName": name, "data": rows}, timeout=30)
             assert rsp.json()["code"] == 0, rsp.text
-        fields = ["vector", "title", "source"]
+        fields = ["vector", "title", "source", "parts"]
+
+        def check_rows(values):
+            for value, row in zip(values, rows, strict=True):
+                assert int64_value(value["id"]) == row["id"]
+                assert {key: value[key] for key in fields} == {key: row[key] for key in fields}
+
         query = search_request(name, limit=1, outputFields=fields)
-        result = run_batch(endpoint, token, [query, {**query, "outputFields": ["title"]}])
+        full, limited = run_batch(endpoint, token, [query, {**query, "outputFields": ["title"]}])
         native = post_search(endpoint, token, "search", query).json()
         assert native["code"] == 0, native
-        hits = result[0]["search"]["data"]
+        hits = full["search"]["data"]
         assert hits == native["data"]
-        assert result[0]["search"]["topks"] == [1, 1]
-        assert [int(hit["id"]) for hit in hits] == [row["id"] for row in rows]
+        assert full["search"]["topks"] == limited["search"]["topks"] == [1, 1]
+        check_rows(hits)
         assert [hit["distance"] for hit in hits] == pytest.approx([1, 1])
-        for hit, row in zip(hits, rows, strict=True):
-            assert {key: hit[key] for key in fields} == {key: row[key] for key in fields}
-        projected = result[1]["search"]
-        assert projected["topks"] == [1, 1]
-        assert [int(h["id"]) for h in projected["data"]] == [7, 8]
-        assert [h["title"] for h in projected["data"]] == [None, "faq"]
-        assert all("source" not in h and "vector" not in h for h in projected["data"])
+        assert limited["search"]["data"] == [{k: hit[k] for k in ("id", "distance", "title")} for hit in hits]
+
         for op, selector in [("get", {"id": [7, 8]}), ("query", {"filter": "id in [7,8]"})]:
             body = {"collectionName": name, "outputFields": fields, "consistencyLevel": "Strong", **selector}
             data = post_search(endpoint, token, op, body).json()
             assert data["code"] == 0, data
-            values = sorted(data["data"], key=lambda row: int(row["id"]))
-            for value, row in zip(values, rows, strict=True):
-                assert int(value["id"]) == row["id"]
-                assert {key: value[key] for key in fields} == {key: row[key] for key in fields}
+            check_rows(sorted(data["data"], key=lambda row: int64_value(row["id"])))
+
+        # Both IP searches rank 7 before 8. RRF keeps the order and adds the two reciprocal ranks.
+        fused = {
+            "collectionName": name,
+            "search": [{"annsField": "vector", "data": [v], "limit": 2} for v in ([1.0, 0.0], [0.8, 0.2])],
+            "rerank": {"strategy": "rrf", "params": {"k": 60}},
+            "limit": 2,
+            "outputFields": fields,
+            "consistencyLevel": "Strong",
+        }
+        for op in ("advanced_search", "hybrid_search"):
+            data = post_search(endpoint, token, op, fused).json()
+            assert data["code"] == 0, data
+            check_rows(data["data"])
+            assert [hit["distance"] for hit in data["data"]] == pytest.approx([2 / 61, 2 / 62])
 
 
 @pytest.mark.tags(CaseLabel.RBAC)
 class TestExecuteDQLRBAC:
-    def test_invalid_credentials_rejected(self, endpoint, search_targets):
+    def test_invalid_credentials_rejected(self, endpoint, token, search_targets):
         _, shared, _, _ = search_targets
-        response = post_search(
-            endpoint, "unknown:bad", "execute_dql", {"requests": [{"search": search_request(shared)}]}
-        )
-        result = response.json()
-        assert_error(result, 1800, "authenticated")
-        assert "data" not in result, result
+        query = search_request(shared)
+        (allowed,) = run_batch(endpoint, token, [query])
+        assert_two_vector_hits(allowed, BASE_ID)
+        for credentials in (None, "unknown:bad"):
+            response = post_search(endpoint, credentials, "execute_dql", {"requests": [{"search": query}]})
+            assert response.status_code == 401, response.text
+            result = response.json()
+            assert_error(result, 1800, "authenticated")
+            assert "data" not in result, result
 
     def test_cached_targets_still_require_search_privilege(self, endpoint, token, search_targets, request):
         db, shared, other, _ = search_targets

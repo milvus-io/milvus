@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -2009,6 +2010,65 @@ func TestMetaCache_AllocID(t *testing.T) {
 		id, err := cache.AllocID(ctx)
 		assert.NoError(t, err)
 		assert.Equal(t, id, int64(11198))
+	})
+
+	t.Run("canceled waiters leave the shared ID range intact", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			coord := mocks.NewMockMixCoordClient(t)
+			entered, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			coord.EXPECT().AllocID(mock.Anything, mock.Anything).RunAndReturn(func(context.Context, *rootcoordpb.AllocIDRequest, ...grpc.CallOption) (*rootcoordpb.AllocIDResponse, error) {
+				close(entered)
+				<-release
+				return &rootcoordpb.AllocIDResponse{Status: merr.Success(), ID: 41, Count: 4}, nil
+			}).Once()
+			cache, err := NewMetaCache(coord)
+			require.NoError(t, err)
+			type allocation struct {
+				id  int64
+				err error
+			}
+			allocate := func(ctx context.Context, out chan<- allocation) {
+				id, err := cache.AllocID(ctx)
+				out <- allocation{id, err}
+			}
+			live := make(chan allocation, 3)
+			canceled := make(chan allocation, 2)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			go allocate(t.Context(), live)
+			<-entered
+			for range 2 {
+				go allocate(ctx, canceled)
+				go allocate(t.Context(), live)
+			}
+			// All four waiters are blocked on the same outstanding refill.
+			synctest.Wait()
+			require.Empty(t, canceled)
+			cancel()
+			synctest.Wait()
+			require.Len(t, canceled, 2)
+			for range 2 {
+				result := <-canceled
+				require.ErrorIs(t, result.err, context.Canceled)
+				require.Zero(t, result.id)
+			}
+			require.Empty(t, live)
+			unblock()
+			synctest.Wait()
+			require.Len(t, live, 3)
+			var ids []int64
+			for range 3 {
+				result := <-live
+				require.NoError(t, result.err)
+				ids = append(ids, result.id)
+			}
+			require.ElementsMatch(t, []int64{41, 42, 43}, ids)
+			next, err := cache.AllocID(t.Context())
+			require.NoError(t, err)
+			require.EqualValues(t, 44, next)
+		})
 	})
 
 	t.Run("expired refiller preserves all allocated IDs", func(t *testing.T) {
