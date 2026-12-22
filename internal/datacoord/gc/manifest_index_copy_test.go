@@ -39,7 +39,7 @@ func TestManifestIndexMigrationRetainsLayoutAliases(t *testing.T) {
 	record, _ := m.IndexCatalog.(*index.IndexMeta).GetIndexJob(meta.RestartBuildID)
 	gc := NewGarbageCollector(m, nil, GcOption{Cli: m.ChunkManager, IndexMeta: m.IndexCatalog.(*index.IndexMeta)})
 	defer gc.Close()
-	canReclaim := gc.newIndexFileReclaimChecker(ctx)
+	canReclaim := gc.fileProtection().newIndexFileReclaimChecker(ctx)
 	var files []string
 	for _, version := range []indexpb.IndexStorePathVersion{0, 1, 2} {
 		candidate := model.CloneSegmentIndex(record)
@@ -51,15 +51,15 @@ func TestManifestIndexMigrationRetainsLayoutAliases(t *testing.T) {
 	}
 	require.NoError(t, index.NewMigrationBackfillInspector(ctx, m).BackfillIndexesForTest(ctx, meta.RestartSegID, meta.RestartBuildID))
 	// Also exercise the decision cached before the placement change.
-	for _, check := range []func(string, int64, int64, int64) bool{canReclaim, gc.newIndexFileReclaimChecker(ctx)} {
+	for _, check := range []func(string, int64, int64, int64) bool{canReclaim, gc.fileProtection().newIndexFileReclaimChecker(ctx)} {
 		for _, file := range files {
 			require.False(t, check(file, meta.RestartCollID, meta.RestartSegID, meta.RestartBuildID), file)
 		}
 	}
-	require.True(t, gc.newIndexFileReclaimChecker(ctx)(files[0]+"-unrecorded", meta.RestartCollID, meta.RestartSegID, meta.RestartBuildID))
+	require.True(t, gc.fileProtection().newIndexFileReclaimChecker(ctx)(files[0]+"-unrecorded", meta.RestartCollID, meta.RestartSegID, meta.RestartBuildID))
 	require.NoError(t, m.IndexCatalog.(*index.IndexMeta).MarkIndexAsDeleted(ctx, meta.RestartCollID, []int64{meta.RestartIndexID}))
 	gc.RecycleUnusedSegIndexes(ctx, nil)
 	for _, file := range files {
-		require.True(t, gc.newIndexFileReclaimChecker(ctx)(file, meta.RestartCollID, meta.RestartSegID, meta.RestartBuildID), file)
+		require.True(t, gc.fileProtection().newIndexFileReclaimChecker(ctx)(file, meta.RestartCollID, meta.RestartSegID, meta.RestartBuildID), file)
 	}
 }

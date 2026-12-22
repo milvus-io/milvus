@@ -32,6 +32,8 @@ import (
 type SnapshotSource interface {
 	// ReadSnapshotData reads the snapshot data of a named snapshot of a collection from object storage.
 	ReadSnapshotData(ctx context.Context, collectionID int64, snapshotName string, includeSegments bool) (*snapshotstorage.SnapshotData, error)
+	// ReadSnapshotDataByPin resolves the original generation while the job holds a pin.
+	ReadSnapshotDataByPin(ctx context.Context, collectionID int64, snapshotName string, includeSegments bool, pinID int64) (*snapshotstorage.SnapshotData, error)
 	// ReadExternalSnapshotDataWithChunkManager reads the snapshot data at an external location through the given chunk manager.
 	ReadExternalSnapshotDataWithChunkManager(
 		ctx context.Context,

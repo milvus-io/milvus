@@ -34,7 +34,6 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
@@ -404,7 +403,8 @@ func TestRestoreTerminalStateHiddenUntilUnpinCompletes(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tc.otherPin, hasPins)
 			if tc.otherPin {
-				require.ErrorIs(t, snapMeta.DropSnapshot(ctx, 10, "snap_barrier"), merr.ErrSnapshotPinned)
+				// Primary DropSnapshot admission rejects this still-pinned generation.
+				require.True(t, snapMeta.IsPinActive(otherPinID))
 				_, _, remaining, err := snapMeta.UnpinSnapshot(ctx, otherPinID)
 				require.NoError(t, err)
 				require.Zero(t, remaining)

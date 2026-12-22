@@ -3109,6 +3109,42 @@ func testCopyIndexMeta(m *meta.Meta) *index.IndexMeta {
 
 type snapshotReadTarget struct{ SnapshotSource }
 
+func TestLoadCopySnapshotKeepsPinnedGeneration(t *testing.T) {
+	ctx := t.Context()
+	source := &snapshotReadTarget{}
+	byName := mockey.Mock((*snapshotReadTarget).ReadSnapshotData).Return(&snapshotstorage.SnapshotData{
+		SnapshotInfo: &datapb.SnapshotInfo{Id: 11},
+	}, nil).Build()
+	defer byName.UnPatch()
+	byPin := mockey.Mock((*snapshotReadTarget).ReadSnapshotDataByPin).To(func(_ *snapshotReadTarget, _ context.Context, collectionID int64, name string, includeSegments bool, pinID int64) (*snapshotstorage.SnapshotData, error) {
+		require.EqualValues(t, 1, collectionID)
+		require.Equal(t, "cut", name)
+		require.True(t, includeSegments)
+		if pinID != 900 {
+			return nil, merr.ErrSnapshotNotFound
+		}
+		return &snapshotstorage.SnapshotData{SnapshotInfo: &datapb.SnapshotInfo{Id: 10}}, nil
+	}).Build()
+	defer byPin.UnPatch()
+	load := func(pinID int64) (*snapshotstorage.SnapshotData, error) {
+		job := &Job{
+			CopySegmentJob: &datapb.CopySegmentJob{JobId: 12, SourceCollectionId: 1, SnapshotName: "cut", PinId: pinID},
+			SnapshotCache:  &CopySegmentSnapshotCache{},
+		}
+		return loadCopySnapshot(ctx, job, source, nil)
+	}
+	old, err := load(900)
+	require.NoError(t, err)
+	require.EqualValues(t, 10, old.SnapshotInfo.GetId())
+	_, err = load(901)
+	require.ErrorIs(t, err, merr.ErrSnapshotNotFound)
+	require.Zero(t, byName.Times(), "an expired pin must not resolve a namesake")
+	current, err := load(0)
+	require.NoError(t, err)
+	require.EqualValues(t, 11, current.SnapshotInfo.GetId())
+	require.Equal(t, 1, byName.Times())
+}
+
 func (s *CopySegmentTaskSuite) TestSyncCopySegmentTask_NewCollectionRemainsImporting() {
 	ctx := context.Background()
 	task, copies, m, resp, _ := s.newCopiedResultsFixture(2, storage.StorageV3)

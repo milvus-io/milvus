@@ -145,6 +145,9 @@ type Manager interface {
 	Get(ctx context.Context, collectionID int64, dataVersion *viewpb.DataVersion) (DataViewRef, error)
 	// ReferencedSegments snapshots the IDs in retained DataViews for one GC sweep.
 	ReferencedSegments() map[int64]struct{}
+	// SnapshotGCProtection captures retained versions and active manifest pins
+	// without waiting for catalog I/O on a busy collection.
+	SnapshotGCProtection() RetainedDataViewProtection
 	// DataViewRetention returns per-shard F from each collection's oldest retained view.
 	DataViewRetention(pchannel string) map[string]uint64
 	GarbageCollect(ctx context.Context, collectionID int64, retainLatest int) error

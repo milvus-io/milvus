@@ -2411,28 +2411,28 @@ func TestGarbageCollector_removeObjectPool(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
 		call := cm.EXPECT().Remove(mock.Anything, mock.Anything).Return(nil)
 		defer call.Unset()
-		b := gc.RemoveObjectFiles(context.TODO(), logs)
+		b := gc.RemoveObjectFiles(context.TODO(), logs, nil)
 		assert.NoError(t, b)
 	})
 
 	t.Run("oss not found error", func(t *testing.T) {
 		call := cm.EXPECT().Remove(mock.Anything, mock.Anything).Return(merr.WrapErrIoKeyNotFound("not found"))
 		defer call.Unset()
-		b := gc.RemoveObjectFiles(context.TODO(), logs)
+		b := gc.RemoveObjectFiles(context.TODO(), logs, nil)
 		assert.NoError(t, b)
 	})
 
 	t.Run("oss server error", func(t *testing.T) {
 		call := cm.EXPECT().Remove(mock.Anything, mock.Anything).Return(merr.WrapErrIoFailed("server error", errors.New("err")))
 		defer call.Unset()
-		b := gc.RemoveObjectFiles(context.TODO(), logs)
+		b := gc.RemoveObjectFiles(context.TODO(), logs, nil)
 		assert.Error(t, b)
 	})
 
 	t.Run("other type error", func(t *testing.T) {
 		call := cm.EXPECT().Remove(mock.Anything, mock.Anything).Return(errors.New("other error"))
 		defer call.Unset()
-		b := gc.RemoveObjectFiles(context.TODO(), logs)
+		b := gc.RemoveObjectFiles(context.TODO(), logs, nil)
 		assert.Error(t, b)
 	})
 }
@@ -2926,8 +2926,8 @@ func TestGarbageCollector_recycleDroppedSegments_NoIndexCollection(t *testing.T)
 			handler.EXPECT().ListLoadedSegments(mock.Anything).Return(nil, nil).Once()
 
 			recycled := make([]int64, 0, 1)
-			mockRecycle := mockey.Mock((*GarbageCollector).RecycleDroppedSegment).
-				To(func(_ *GarbageCollector, _ context.Context, _ *packed.ManifestIOContext, segmentID int64) {
+			mockRecycle := mockey.Mock((*GarbageCollector).recycleDroppedSegment).
+				To(func(_ *GarbageCollector, _ context.Context, _ *packed.ManifestIOContext, segmentID int64, _ *fileGCProtection) {
 					recycled = append(recycled, segmentID)
 				}).Build()
 			defer mockRecycle.UnPatch()
@@ -2990,8 +2990,8 @@ func TestGarbageCollector_recycleDroppedSegments_LoadedSegments(t *testing.T) {
 			handler.EXPECT().ListLoadedSegments(mock.Anything).Return(test.loaded, test.err).Once()
 
 			var recycled []int64
-			mockRecycle := mockey.Mock((*GarbageCollector).RecycleDroppedSegment).
-				To(func(_ *GarbageCollector, _ context.Context, _ *packed.ManifestIOContext, segmentID int64) {
+			mockRecycle := mockey.Mock((*GarbageCollector).recycleDroppedSegment).
+				To(func(_ *GarbageCollector, _ context.Context, _ *packed.ManifestIOContext, segmentID int64, _ *fileGCProtection) {
 					recycled = append(recycled, segmentID)
 				}).Build()
 			defer mockRecycle.UnPatch()
@@ -3212,7 +3212,7 @@ func TestGarbageCollector_recycleDroppedSegments_IndexSnapshotReference(t *testi
 
 	removeObjectFilesCalled := false
 	mockRemoveObjectFiles := mockey.Mock((*GarbageCollector).RemoveObjectFiles).To(
-		func(gc *GarbageCollector, ctx context.Context, logs map[string]struct{}) error {
+		func(gc *GarbageCollector, ctx context.Context, logs map[string]struct{}, _ func() bool) error {
 			removeObjectFilesCalled = true
 			return nil
 		}).Build()
@@ -3297,7 +3297,7 @@ func TestGarbageCollector_recycleDroppedSegment_CancellationShortCircuit(t *test
 
 		var removeCalled atomic.Bool
 		mockRemove := mockey.Mock((*GarbageCollector).RemoveObjectFiles).To(
-			func(gc *GarbageCollector, ctx context.Context, files map[string]struct{}) error {
+			func(gc *GarbageCollector, ctx context.Context, files map[string]struct{}, _ func() bool) error {
 				removeCalled.Store(true)
 				return nil
 			}).Build()
@@ -3320,7 +3320,7 @@ func TestGarbageCollector_recycleDroppedSegment_CancellationShortCircuit(t *test
 
 		ctx, cancel := context.WithCancel(context.Background())
 		mockRemove := mockey.Mock((*GarbageCollector).RemoveObjectFiles).To(
-			func(gc *GarbageCollector, c context.Context, files map[string]struct{}) error {
+			func(gc *GarbageCollector, c context.Context, files map[string]struct{}, _ func() bool) error {
 				cancel()
 				return nil
 			}).Build()
@@ -3472,7 +3472,7 @@ func TestGarbageCollector_removeDroppedSegmentFilesV3(t *testing.T) {
 
 		err := gc.RemoveDroppedSegmentFiles(ctx, segment, map[string]struct{}{
 			"root/index_files/40/1/10/2001/idx-file": {},
-		})
+		}, nil)
 		assert.NoError(t, err)
 	})
 
@@ -3482,7 +3482,7 @@ func TestGarbageCollector_removeDroppedSegmentFilesV3(t *testing.T) {
 		invalid := segment.Clone()
 		invalid.ManifestPath = "invalid"
 
-		assert.Error(t, gc.RemoveDroppedSegmentFiles(ctx, invalid, nil))
+		assert.Error(t, gc.RemoveDroppedSegmentFiles(ctx, invalid, nil, nil))
 	})
 
 	t.Run("remove base path failed", func(t *testing.T) {
@@ -3491,7 +3491,7 @@ func TestGarbageCollector_removeDroppedSegmentFilesV3(t *testing.T) {
 		cm.EXPECT().RemoveWithPrefix(mock.Anything, basePath+"/").Return(errors.New("remove failed")).Once()
 		gc := NewGarbageCollector(nil, nil, GcOption{Cli: cm})
 
-		assert.Error(t, gc.RemoveDroppedSegmentFiles(ctx, segment, nil))
+		assert.Error(t, gc.RemoveDroppedSegmentFiles(ctx, segment, nil, nil))
 	})
 
 	t.Run("remote not found semantics unchanged", func(t *testing.T) {
@@ -3500,7 +3500,7 @@ func TestGarbageCollector_removeDroppedSegmentFilesV3(t *testing.T) {
 		cm.EXPECT().RemoveWithPrefix(mock.Anything, basePath+"/").Return(os.ErrNotExist).Once()
 		gc := NewGarbageCollector(nil, nil, GcOption{Cli: cm})
 
-		assert.ErrorIs(t, gc.RemoveDroppedSegmentFiles(ctx, segment, nil), os.ErrNotExist)
+		assert.ErrorIs(t, gc.RemoveDroppedSegmentFiles(ctx, segment, nil, nil), os.ErrNotExist)
 	})
 
 	t.Run("remove index file failed", func(t *testing.T) {
@@ -3514,7 +3514,7 @@ func TestGarbageCollector_removeDroppedSegmentFilesV3(t *testing.T) {
 
 		err := gc.RemoveDroppedSegmentFiles(ctx, segment, map[string]struct{}{
 			"root/index_files/40/1/10/2001/idx-file": {},
-		})
+		}, nil)
 		assert.Error(t, err)
 	})
 
@@ -3543,7 +3543,7 @@ func TestGarbageCollector_removeDroppedSegmentFilesV3(t *testing.T) {
 		require.NoError(t, gc.RemoveDroppedSegmentFiles(ctx, segment, map[string]struct{}{
 			"root/index_files/40/1/10/2001/idx-file":  {},
 			"root/index_files/40/1/10/2001/idx-file2": {},
-		}))
+		}, nil))
 		require.Len(t, calls, 3)
 		assert.Equal(t, basePath+"/", calls[len(calls)-1])
 	})
@@ -3622,7 +3622,7 @@ func TestGarbageCollectorRemoveDroppedSegmentFilesRejectsUnsafeLocalManifestRoot
 				StorageVersion: storage.StorageV3,
 				ManifestPath:   packed.MarshalManifestPath(basePath, 1),
 			}}
-			err := gc.RemoveDroppedSegmentFiles(ctx, segment, nil)
+			err := gc.RemoveDroppedSegmentFiles(ctx, segment, nil, nil)
 			require.Error(t, err)
 			content, readErr := cli.Read(ctx, sentinelPath)
 			require.NoError(t, readErr)
@@ -3648,7 +3648,7 @@ func TestGarbageCollectorRemoveDroppedSegmentFilesUsesSegmentBoundary(t *testing
 		StorageVersion: storage.StorageV3,
 		ManifestPath:   packed.MarshalManifestPath(path.Join(root, "files/insert_log/100/10/2001"), 1),
 	}}
-	require.NoError(t, gc.RemoveDroppedSegmentFiles(ctx, segment, nil))
+	require.NoError(t, gc.RemoveDroppedSegmentFiles(ctx, segment, nil, nil))
 
 	segmentExists, err := cli.Exist(ctx, segmentFile)
 	require.NoError(t, err)
@@ -3674,7 +3674,7 @@ func TestGarbageCollectorRemoveDroppedSegmentFilesRejectsForeignLocalRoot(t *tes
 				StorageVersion: storage.StorageV3,
 				ManifestPath:   packed.MarshalManifestPath(basePath, 1),
 			}}
-			require.ErrorIs(t, gc.RemoveDroppedSegmentFiles(ctx, segment, nil), merr.ErrDataIntegrity)
+			require.ErrorIs(t, gc.RemoveDroppedSegmentFiles(ctx, segment, nil, nil), merr.ErrDataIntegrity)
 			content, err := cli.Read(ctx, sentinelPath)
 			require.NoError(t, err)
 			assert.Equal(t, "keep foreign data", string(content))
@@ -3698,7 +3698,7 @@ func TestGarbageCollectorRemoveDroppedSegmentFilesLocalFilesystemRoot(t *testing
 		StorageVersion: storage.StorageV3,
 		ManifestPath:   packed.MarshalManifestPath(basePath, 1),
 	}}
-	require.NoError(t, gc.RemoveDroppedSegmentFiles(ctx, segment, nil))
+	require.NoError(t, gc.RemoveDroppedSegmentFiles(ctx, segment, nil, nil))
 	assert.NoFileExists(t, filePath)
 }
 
@@ -3719,13 +3719,13 @@ func TestGarbageCollectorRemoveDroppedSegmentFilesAllowsMissingLocalSuffix(t *te
 			indexFile := path.Join(root, "index_files/40/1/10/2001/idx-file")
 			require.NoError(t, cli.Write(ctx, indexFile, []byte("remove index")))
 			segment.ID = 20010
-			require.ErrorIs(t, gc.RemoveDroppedSegmentFiles(ctx, segment, map[string]struct{}{indexFile: {}}), merr.ErrDataIntegrity)
+			require.ErrorIs(t, gc.RemoveDroppedSegmentFiles(ctx, segment, map[string]struct{}{indexFile: {}}, nil), merr.ErrDataIntegrity)
 			require.FileExists(t, indexFile, "a missing base must not bypass segment identity validation")
 			segment.ID = 2001
 			for range 2 {
 				// Exercise the real local prefix walker: a missing base returns
 				// ENOENT unless GC recognizes that data removal is already done.
-				require.NoError(t, gc.RemoveDroppedSegmentFiles(ctx, segment, map[string]struct{}{indexFile: {}}))
+				require.NoError(t, gc.RemoveDroppedSegmentFiles(ctx, segment, map[string]struct{}{indexFile: {}}, nil))
 				assert.NoFileExists(t, indexFile)
 				assert.NoDirExists(t, basePath)
 			}
@@ -3776,14 +3776,14 @@ func TestGarbageCollectorRemoveDroppedSegmentFilesRejectsInvalidConfiguredRoot(t
 		cli := storage.NewLocalChunkManager(objectstorage.RootPath("data"))
 		gc := &GarbageCollector{Option: GcOption{Cli: cli}}
 		segment.ManifestPath = packed.MarshalManifestPath(path.Join(t.TempDir(), "insert_log/100/10/2001"), 1)
-		require.ErrorIs(t, gc.RemoveDroppedSegmentFiles(context.Background(), segment, nil), merr.ErrDataIntegrity)
+		require.ErrorIs(t, gc.RemoveDroppedSegmentFiles(context.Background(), segment, nil, nil), merr.ErrDataIntegrity)
 	})
 	for _, root := range []string{"/", "/files", "s3://bucket/files"} {
 		t.Run(fmt.Sprintf("remote_root_%q", root), func(t *testing.T) {
 			cli := &gcRootedChunkManager{root: root}
 			gc := &GarbageCollector{Option: GcOption{Cli: cli}}
 			segment.ManifestPath = packed.MarshalManifestPath("files/insert_log/100/10/2001", 1)
-			require.ErrorIs(t, gc.RemoveDroppedSegmentFiles(context.Background(), segment, nil), merr.ErrDataIntegrity)
+			require.ErrorIs(t, gc.RemoveDroppedSegmentFiles(context.Background(), segment, nil, nil), merr.ErrDataIntegrity)
 			assert.False(t, cli.removeCalled)
 		})
 	}
@@ -3830,7 +3830,7 @@ func TestGarbageCollectorRemoveDroppedSegmentFilesRejectsMalformedRemoteManifest
 				StorageVersion: storage.StorageV3,
 				ManifestPath:   packed.MarshalManifestPath(basePath, 1),
 			}}
-			err := gc.RemoveDroppedSegmentFiles(context.Background(), segment, nil)
+			err := gc.RemoveDroppedSegmentFiles(context.Background(), segment, nil, nil)
 			require.ErrorIs(t, err, merr.ErrDataIntegrity)
 			assert.False(t, cli.removeCalled)
 		})
@@ -3866,7 +3866,7 @@ func TestGarbageCollectorRemoveDroppedSegmentFilesUsesCompleteRemoteKey(t *testi
 				ManifestPath:   packed.MarshalManifestPath(tc.base, 1),
 			}}
 
-			require.NoError(t, gc.RemoveDroppedSegmentFiles(context.Background(), segment, nil))
+			require.NoError(t, gc.RemoveDroppedSegmentFiles(context.Background(), segment, nil, nil))
 			assert.True(t, cli.removeCalled)
 			assert.Equal(t, strings.TrimRight(tc.base, "/")+"/", cli.removedPrefix)
 		})
@@ -3885,13 +3885,13 @@ func TestGarbageCollectorRemoveDroppedSegmentFilesRemoteBucketRoot(t *testing.T)
 				StorageVersion: storage.StorageV3,
 				ManifestPath:   packed.MarshalManifestPath(path.Join(root, "insert_log/100/10/2001"), 1),
 			}}
-			require.NoError(t, gc.RemoveDroppedSegmentFiles(context.Background(), segment, nil))
+			require.NoError(t, gc.RemoveDroppedSegmentFiles(context.Background(), segment, nil, nil))
 			assert.Equal(t, "insert_log/100/10/2001/", cli.removedPrefix)
 
 			for _, unsafeBase := range []string{"", ".", "..", "insert_log/100/10/20010"} {
 				cli.removeCalled = false
 				segment.ManifestPath = packed.MarshalManifestPath(unsafeBase, 1)
-				require.Error(t, gc.RemoveDroppedSegmentFiles(context.Background(), segment, nil))
+				require.Error(t, gc.RemoveDroppedSegmentFiles(context.Background(), segment, nil, nil))
 				assert.False(t, cli.removeCalled)
 			}
 		})
@@ -4241,7 +4241,7 @@ func TestGarbageCollector_removeDroppedSegmentFiles_LegacyJSONLogs(t *testing.T)
 	}
 
 	indexFiles := map[string]struct{}{indexFile: {}}
-	require.NoError(t, gc.RemoveDroppedSegmentFiles(ctx, segment, indexFiles))
+	require.NoError(t, gc.RemoveDroppedSegmentFiles(ctx, segment, indexFiles, nil))
 
 	expectedJSON := path.Join("root", common.JSONIndexPath, "11", "1", "100", "10", "7001", "102", jsonFile)
 	mu.Lock()
@@ -4288,7 +4288,7 @@ func TestGarbageCollector_removeDroppedSegmentFiles_JSONStatsV2(t *testing.T) {
 	}
 
 	indexFiles := map[string]struct{}{indexFile: {}}
-	require.NoError(t, gc.RemoveDroppedSegmentFiles(ctx, segment, indexFiles))
+	require.NoError(t, gc.RemoveDroppedSegmentFiles(ctx, segment, indexFiles, nil))
 
 	expectedJSON := path.Join("root", common.JSONStatsPath, "3", "11", "1", "100", "10", "7001", "102", jsonFile)
 	mu.Lock()
@@ -4428,7 +4428,7 @@ func TestGarbageCollector_recycleUnusedSegIndexes_BatchesSameSegmentManifestRetr
 		"the same revision must preserve manifest entries not selected by this GC batch")
 }
 
-func TestGarbageCollector_recycleUnusedSegIndexes_BatchCommitsOnlyDeletedFiles(t *testing.T) {
+func TestGarbageCollector_recycleUnusedSegIndexes_BatchRetainsFailedDeletion(t *testing.T) {
 	m, dm, newManifest, _ := setupV3SegIndexGC(t)
 	addV3GCFinishedIndex(t, dm.IndexMeta, 401, 4200)
 
@@ -4439,7 +4439,7 @@ func TestGarbageCollector_recycleUnusedSegIndexes_BatchCommitsOnlyDeletedFiles(t
 	defer mockey.Mock((*snapshot.SnapshotMeta).IsBuildIDGCBlocked).Return(false).Build().UnPatch()
 	defer mockey.Mock(packed.CommitManifestUpdatesWithResultAsync).To(
 		func(_ context.Context, _ *packed.ManifestIOContext, _ string, _ *indexpb.StorageConfig, updates *packed.ManifestUpdates) (packed.ManifestUpdateResult, error) {
-			require.Equal(t, []packed.DropIndexEntry{{IndexID: 400, ExpectedBuildID: 4100}}, updates.DropIndexes)
+			require.ElementsMatch(t, []packed.DropIndexEntry{{IndexID: 400, ExpectedBuildID: 4100}, {IndexID: 401, ExpectedBuildID: 4200}}, updates.DropIndexes)
 			return meta.MockManifestUpdateResult(newManifest, updates), nil
 		}).Build().UnPatch()
 
@@ -4457,7 +4457,11 @@ func TestGarbageCollector_recycleUnusedSegIndexes_BatchCommitsOnlyDeletedFiles(t
 	_, firstExists := dm.IndexMeta.SegmentBuildInfo.Get(4100)
 	_, secondExists := dm.IndexMeta.SegmentBuildInfo.Get(4200)
 	assert.False(t, firstExists)
-	assert.True(t, secondExists, "a failed file deletion must leave its manifest entry and etcd record for retry")
+	require.True(t, secondExists)
+	tombstone, ok := dm.IndexMeta.GetIndexJob(4200)
+	require.True(t, ok)
+	require.True(t, tombstone.IsDeleted)
+	require.ElementsMatch(t, []string{"manifest-file", "etcd-file"}, tombstone.IndexFileKeys)
 	assert.Equal(t, newManifest, m.GetSegment(context.TODO(), 4001).GetManifestPath())
 }
 
@@ -4504,10 +4508,13 @@ func TestGarbageCollector_recycleUnusedSegIndexes_BatchKeepsSnapshotPinnedIndex(
 	gc.RecycleUnusedSegIndexes(context.TODO(), nil)
 
 	assert.Equal(t, 1, store.ReadCount, "read ownership once; commit returns its marker without a read")
-	assert.True(t, m.GetSegment(context.TODO(), 4001).GetManifestHasIndex())
+	assert.False(t, m.GetSegment(t.Context(), 4001).GetManifestHasIndex())
 	assert.Equal(t, 1, store.CommitCount)
-	require.Len(t, store.Revisions[newManifest], 1)
-	assert.Equal(t, int64(401), store.Revisions[newManifest][0].IndexID)
+	require.Empty(t, store.Revisions[newManifest])
+	require.Len(t, store.Revisions[originalManifest], 2)
+	tombstone, ok := dm.IndexMeta.GetIndexJob(4200)
+	require.True(t, ok)
+	require.True(t, tombstone.IsDeleted)
 	_, unpinnedExists := dm.IndexMeta.SegmentBuildInfo.Get(4100)
 	_, pinnedExists := dm.IndexMeta.SegmentBuildInfo.Get(4200)
 	assert.False(t, unpinnedExists)
@@ -4644,10 +4651,7 @@ func TestGarbageCollector_recycleUnusedSegIndexes_V3DeletesFilesBeforeMeta(t *te
 	assert.Contains(t, removed, "root/index_v1/100/10/4001/4100/1/etcd-file")
 }
 
-// A deletion failure must leave BOTH the record and the manifest entry intact,
-// so the next cycle re-drives the whole step. This is the property the ordering
-// exists for: a COLLECTION_ROOTED artifact whose record was already removed is
-// unreclaimable, because recycleUnusedIndexFilesV1 is meta-driven.
+// File deletion can retry from the durable tombstone without republishing.
 func TestGarbageCollector_recycleUnusedSegIndexes_V3FileDeletionFailureRetriesFromMeta(t *testing.T) {
 	m, dm, newManifest, _ := setupV3SegIndexGC(t)
 	mockV3ManifestIndexEntry(t, newManifest)
@@ -4662,8 +4666,11 @@ func TestGarbageCollector_recycleUnusedSegIndexes_V3FileDeletionFailureRetriesFr
 
 	_, ok := dm.IndexMeta.SegmentBuildInfo.Get(4100)
 	assert.True(t, ok, "a failed delete must leave the record to re-drive the retry from")
-	assert.Equal(t, originalManifest, m.GetSegment(context.TODO(), 4001).GetManifestPath(),
-		"the manifest entry must not be retracted while its bytes are still there")
+	assert.Equal(t, newManifest, m.GetSegment(t.Context(), 4001).GetManifestPath())
+	tombstone, ok := dm.IndexMeta.GetIndexJob(4100)
+	require.True(t, ok)
+	require.True(t, tombstone.IsDeleted)
+	require.ElementsMatch(t, []string{"manifest-file", "etcd-file"}, tombstone.IndexFileKeys)
 	assert.NotEqual(t, newManifest, originalManifest)
 }
 

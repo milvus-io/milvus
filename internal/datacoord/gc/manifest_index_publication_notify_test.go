@@ -109,7 +109,7 @@ func TestManifestIndexGCNotifiesAfterBatchUnlock(t *testing.T) {
 	summary := model.SegmentIndexSummaryFromProto(segment.SegmentInfo, segment.GetIndexSummaries()[0])
 	gc := NewGarbageCollector(m, nil, GcOption{Cli: m.ChunkManager, IndexMeta: m.IndexCatalog.(*index.IndexMeta)})
 	t.Cleanup(gc.Close)
-	gc.recycleManifestSegmentIndexes(context.Background(), []segmentIndexGCItem{{summary: summary}})
+	gc.recycleManifestSegmentIndexes(context.Background(), []segmentIndexGCItem{{summary: summary}}, gc.fileProtection())
 	require.Equal(t, []string{m.GetSegment(context.Background(), meta.RestartSegID).GetManifestPath()}, *paths)
 	require.Empty(t, m.GetSegment(context.Background(), meta.RestartSegID).GetIndexSummaries())
 }

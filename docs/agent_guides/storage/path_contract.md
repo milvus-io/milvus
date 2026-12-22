@@ -294,6 +294,19 @@ behavior.
   pre-seal DataView can still read it as growing. The independent TEXT LOB
   sweep also retains files referenced by the manifests of these segments and
   of segments protected by retained sealed views or their compaction lineage.
+- For each VChannel, compacted L0 segments remain protected above the minimum
+  of the growing and compacted Transform starts across all retained DataViews.
+  An unknown end or a missing frontier on a live collection defers GC.
+- Index GC retracts an obsolete build by publishing a new manifest revision
+  and a deleted SegmentIndex row in one transaction. The row keeps the file
+  inventory across restarts. Physical deletion, including orphan cleanup in
+  all three index layouts, waits for pinned revisions and published snapshots
+  to release that build. A loaded reader at the new revision allows cleanup.
+- Historical TEXT and JSON files wait for readers of older revisions. TEXT
+  LOB GC also reads pinned and published snapshot manifests and abandons the
+  sweep if any required revision cannot be read. Object deletion workers
+  recheck reader and snapshot protection after queueing. A busy collection
+  defers the affected deletions.
 
 - V1/V2: delete recorded files and periodically scan standard layouts for
   orphans, including independent `bm25_stats` files.

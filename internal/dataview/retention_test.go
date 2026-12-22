@@ -12,8 +12,10 @@ import (
 )
 
 func TestDataViewRetentionSkipsLockedCollections(t *testing.T) {
+	// The first manager may initialize process-wide config watchers. Keep
+	// their network I/O outside the synctest bubble even in a shuffled run.
+	m := newManager(t.Context(), &fakeDataViewCatalog{}, nil)
 	synctest.Test(t, func(t *testing.T) {
-		m := newManager(t.Context(), &fakeDataViewCatalog{}, nil)
 		for _, event := range []CreateCollectionDataViewEvent{
 			{CollectionID: 1, VChannels: []string{"other_1v0"}, TransformStarts: map[string]uint64{"other_1v0": 10}},
 			{CollectionID: 2, VChannels: []string{"p_2v0"}, TransformStarts: map[string]uint64{"p_2v0": 20}},
@@ -108,4 +110,88 @@ func TestDataViewRetentionFailedRecoveryBootstrap(t *testing.T) {
 	_, err = m.OnCreateCollection(t.Context(), CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"p_1v0"}, TransformStarts: map[string]uint64{"p_1v0": 10}})
 	require.NoError(t, err)
 	require.Equal(t, map[string]uint64{"p_1v0": 10, "p_2v0": 100}, m.DataViewRetention("p"))
+}
+
+func TestSnapshotGCProtection(t *testing.T) {
+	m := newManager(t.Context(), &fakeDataViewCatalog{}, nil)
+	state := newCollectionState(1)
+	m.states[1] = state
+	add := func(v, manifest int64, w, a uint64) *versionEntry {
+		view := &viewpb.DataViewOfCollection{
+			CollectionId: 1, DataVersion: version(v, 0),
+			Shards: []*viewpb.DataViewOfShard{{
+				Vchannel: "v", GrowingTransformStartAfterTimetick: w, CompactedTransformStartAfterTimetick: a,
+				Partitions: []*viewpb.DataViewOfPartition{{
+					SegmentIds: []int64{10, 100 + v}, SegmentManifestVersions: []int64{manifest, 0},
+				}},
+			}, {Vchannel: "empty", GrowingTransformStartAfterTimetick: 500, CompactedTransformStartAfterTimetick: 1}},
+		}
+		entry := &versionEntry{view: view, refs: &versionRefCounter{}}
+		state.versions[protoVersionToStruct(view.DataVersion)] = entry
+		state.latest = entry
+		return entry
+	}
+	add(1, 1, 0, 0).isTombstone = true
+	add(2, 2, 10, 20) // retained without a reader
+	add(3, 3, 30, 20)
+	add(4, 3, 35, 25)
+	add(5, 4, 40, 30)
+	var refs []DataViewRef
+	for _, v := range []int64{3, 4, 5} {
+		ref, err := m.Get(t.Context(), 1, version(v, 0))
+		require.NoError(t, err)
+		refs = append(refs, ref)
+	}
+	before := m.SnapshotGCProtection()
+	require.Equal(t, map[int64]struct{}{10: {}, 102: {}, 103: {}, 104: {}, 105: {}}, before.Segments)
+	require.Equal(t, map[int64][]int64{10: {3, 4}}, before.PinnedManifestVersions)
+	require.Equal(t, map[string]uint64{"v": 10, "empty": 1}, before.MinRetainedTransformStarts)
+	require.Empty(t, before.BusyCollections)
+	require.True(t, before.CoversPins(1))
+	require.True(t, before.CoversPins(-1))
+	other, err := m.Get(t.Context(), 1, version(2, 0))
+	require.NoError(t, err)
+	require.False(t, before.CoversPins(1))
+	require.False(t, before.CoversPins(-1))
+	other.Deref()
+	require.True(t, before.CoversPins(1))
+	for _, ref := range refs {
+		ref.Deref()
+	}
+	require.Empty(t, m.SnapshotGCProtection().PinnedManifestVersions)
+	require.Equal(t, []int64{3, 4}, before.PinnedManifestVersions[10])
+	require.NoError(t, m.GarbageCollect(t.Context(), 1, 1))
+	after := m.SnapshotGCProtection()
+	require.Equal(t, map[int64]struct{}{10: {}, 105: {}}, after.Segments)
+	require.Equal(t, uint64(30), after.MinRetainedTransformStarts["v"])
+}
+
+func TestSnapshotGCProtectionBusyCollection(t *testing.T) {
+	m := newManager(t.Context(), &fakeDataViewCatalog{}, nil)
+	synctest.Test(t, func(t *testing.T) {
+		for _, id := range []int64{1, 2} {
+			_, err := m.OnCreateCollection(t.Context(), CreateCollectionDataViewEvent{
+				CollectionID: id, VChannels: []string{"v"}, TransformStarts: map[string]uint64{"v": uint64(id)},
+			})
+			require.NoError(t, err)
+		}
+		before := m.SnapshotGCProtection()
+		m.states[1].mu.Lock()
+		require.False(t, before.CoversPins(1))
+		done := make(chan RetainedDataViewProtection, 1)
+		go func() { done <- m.SnapshotGCProtection() }()
+		synctest.Wait()
+		m.states[1].mu.Unlock()
+		select {
+		case result := <-done:
+			require.Equal(t, map[int64]struct{}{1: {}}, result.BusyCollections)
+			require.False(t, result.CoversPins(1))
+			require.False(t, result.CoversPins(-1))
+			require.True(t, result.CoversPins(2))
+			require.Equal(t, uint64(2), result.MinRetainedTransformStarts["v"])
+		default:
+			t.Fatal("GC waited for a collection lock")
+		}
+		require.Empty(t, m.SnapshotGCProtection().BusyCollections)
+	})
 }
