@@ -17,6 +17,7 @@
 package indexparamcheck
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -515,6 +516,36 @@ func TestValidateFieldIndexParams(t *testing.T) {
 			common.MRLDimKey:     "32",
 		}
 		assert.Error(t, ValidateFieldIndexParams(binaryField, params))
+	})
+
+	t.Run("preserves ngram normalization when mrl is absent", func(t *testing.T) {
+		varcharField := &schemapb.FieldSchema{
+			FieldID:  104,
+			Name:     "text",
+			DataType: schemapb.DataType_VarChar,
+		}
+		params := map[string]string{
+			common.IndexTypeKey: IndexNGRAM,
+			MinGramKey:          "+2",
+			MaxGramKey:          "+4",
+		}
+		assert.NoError(t, ValidateFieldIndexParams(varcharField, params))
+		assert.Equal(t, "2", params[MinGramKey])
+		assert.Equal(t, "4", params[MaxGramKey])
+	})
+
+	t.Run("preserves fm defaults when mrl is absent", func(t *testing.T) {
+		varcharField := &schemapb.FieldSchema{
+			FieldID:  105,
+			Name:     "text",
+			DataType: schemapb.DataType_VarChar,
+		}
+		params := map[string]string{
+			common.IndexTypeKey: IndexFMINDEX,
+		}
+		assert.NoError(t, ValidateFieldIndexParams(varcharField, params))
+		assert.Equal(t, strconv.Itoa(FmSaSampleRateDefault), params[FmSaSampleRateKey])
+		assert.Equal(t, strconv.Itoa(FmBlockBytesDefault), params[FmBlockBytesKey])
 	})
 }
 

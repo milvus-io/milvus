@@ -553,6 +553,12 @@ func ValidateFieldIndexParams(field *schemapb.FieldSchema, indexParamsMap map[st
 }
 
 func prepareMRLTrainParams(field *schemapb.FieldSchema, indexParams map[string]string) (map[string]string, error) {
+	_, hasMRLDim := indexParams[common.MRLDimKey]
+	_, hasWithRefine := indexParams[common.WithMRLRefineKey]
+	if !hasMRLDim && !hasWithRefine {
+		return indexParams, nil
+	}
+
 	trainParams := make(map[string]string, len(indexParams))
 	for key, value := range indexParams {
 		trainParams[key] = value

@@ -460,6 +460,54 @@ func Test_parseIndexParamsAllowsParsableParamsWithinSize(t *testing.T) {
 	assert.Contains(t, cit.newIndexParams, &commonpb.KeyValuePair{Key: "custom_param", Value: strings.Repeat("A", 1024)})
 }
 
+func Test_parseIndexParamsPreservesScalarCheckerMutations(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().AutoIndexConfig.ScalarAutoIndexEnable.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().AutoIndexConfig.ScalarAutoIndexEnable.Key)
+
+	varcharField := &schemapb.FieldSchema{
+		FieldID:  101,
+		Name:     "text",
+		DataType: schemapb.DataType_VarChar,
+	}
+
+	t.Run("ngram normalizes leading plus in outgoing index params", func(t *testing.T) {
+		cit := &CreateIndexTask{
+			req: &milvuspb.CreateIndexRequest{
+				ExtraParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: indexparamcheck.IndexNGRAM},
+					{Key: indexparamcheck.MinGramKey, Value: "+2"},
+					{Key: indexparamcheck.MaxGramKey, Value: "+4"},
+				},
+			},
+			fieldSchema: varcharField,
+		}
+		assert.NoError(t, cit.parseIndexParams(context.TODO()))
+		assert.Contains(t, cit.newIndexParams, &commonpb.KeyValuePair{Key: indexparamcheck.MinGramKey, Value: "2"})
+		assert.Contains(t, cit.newIndexParams, &commonpb.KeyValuePair{Key: indexparamcheck.MaxGramKey, Value: "4"})
+	})
+
+	t.Run("fm fills default params in outgoing index params", func(t *testing.T) {
+		cit := &CreateIndexTask{
+			req: &milvuspb.CreateIndexRequest{
+				ExtraParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: indexparamcheck.IndexFMINDEX},
+				},
+			},
+			fieldSchema: varcharField,
+		}
+		assert.NoError(t, cit.parseIndexParams(context.TODO()))
+		assert.Contains(t, cit.newIndexParams, &commonpb.KeyValuePair{
+			Key:   indexparamcheck.FmSaSampleRateKey,
+			Value: strconv.Itoa(indexparamcheck.FmSaSampleRateDefault),
+		})
+		assert.Contains(t, cit.newIndexParams, &commonpb.KeyValuePair{
+			Key:   indexparamcheck.FmBlockBytesKey,
+			Value: strconv.Itoa(indexparamcheck.FmBlockBytesDefault),
+		})
+	})
+}
+
 func Test_parseIndexParamsRejectsConfiguredMaxIndexParamsSize(t *testing.T) {
 	paramtable.Init()
 	paramtable.Get().Save(paramtable.Get().ProxyCfg.MaxIndexParamsSize.Key, "64")
