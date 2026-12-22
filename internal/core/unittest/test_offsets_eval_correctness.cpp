@@ -1560,7 +1560,7 @@ TEST_F(OffsetsEvalCorrectnessTest,
     auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(sealed_.get());
     ASSERT_NE(sealed, nullptr);
     auto runtime = sealed->TestCloneMutableRuntimeResourceState();
-    auto source = runtime->fields.at(array_fid_);
+    auto source = runtime->GetChunkColumn(array_fid_);
     std::vector<int64_t> expected_values;
     for (int64_t cell = 0; cell < source->num_chunks(); ++cell) {
         auto pin = source->ArrayViews(nullptr, cell, std::nullopt);

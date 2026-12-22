@@ -7570,7 +7570,7 @@ TEST(SealedSegmentCowState, PlannedVectorIndexSkipsInterim) {
     ASSERT_NE(data_sealed, nullptr);
     auto data_runtime = data_sealed->TestCloneMutableRuntimeResourceState();
     ASSERT_TRUE(data_runtime->fields.count(vec));
-    auto loaded_column = data_runtime->fields.at(vec);
+    auto loaded_column = data_runtime->GetChunkColumn(vec);
     auto row_count = dataset.raw_->num_rows();
 
     auto unstaged_segment = CreateSealedSegment(schema, index_meta, 0, config);
@@ -8200,6 +8200,89 @@ TEST(SealedSegmentCowState, ReplacePkStateIsInvisibleUntilFinalPublish) {
     EXPECT_EQ(current->runtime->pk_index_slot, old_pk_index_slot);
 }
 
+TEST(SealedSegmentCowState, PublishPrimaryKeyWithoutChunkStorage) {
+    for (const auto type : {DataType::INT64, DataType::VARCHAR}) {
+        auto schema = std::make_shared<Schema>();
+        const auto pk = schema->AddDebugField("pk", type);
+        schema->set_primary_field_id(pk);
+        constexpr int64_t rows = 4;
+        auto segment = CreateSealedWithFieldDataLoaded(
+            schema, DataGen(schema, rows, /*seed=*/17, 0, /*repeat_count=*/2));
+        auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+        ASSERT_NE(sealed, nullptr);
+
+        // Force two scan batches on a real column without ChunkStorage.
+        auto config = SegcoreConfig::default_config();
+        config.set_chunk_rows(2);
+        auto source = CreateGrowingSegment(schema, empty_index_meta, 1, config);
+        const auto data = DataGen(schema, rows);
+        const auto start = source->PreInsert(rows);
+        // Insert moves VARCHAR primary keys out of its input.
+        source->Insert(start,
+                       rows,
+                       data.row_ids_.data(),
+                       data.timestamps_.data(),
+                       std::make_shared<InsertRecordProto>(*data.raw_));
+        const auto column = source->GetColumn(pk);
+        ASSERT_NE(column, nullptr);
+        ASSERT_EQ(std::dynamic_pointer_cast<ChunkStorage>(column), nullptr);
+
+        const auto current = sealed->TestGetPublishedStateSnapshot();
+        const auto old = sealed->CaptureReadSnapshot();
+        auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+        ChunkedSegmentSealedImpl::StateDelta delta;
+        delta.runtime = runtime;
+        auto staged = sealed->TestBuildNextPublishedState(current, delta);
+        sealed->TestStageLoadFieldDataThenPublish(
+            pk,
+            column,
+            rows,
+            type,
+            schema,
+            runtime,
+            staged.get(),
+            current,
+            delta,
+            [&] { EXPECT_NE(sealed->GetColumn(pk), column); });
+
+        EXPECT_EQ(sealed->GetColumn(pk), column);
+        EXPECT_EQ(sealed->GetDataScanResources(pk).first, column);
+        EXPECT_EQ(old->GetColumn(pk), current->runtime->fields.at(pk).get());
+        const auto read = sealed->CaptureReadSnapshot();
+        EXPECT_EQ(read->GetColumn(pk), column.get());
+        const auto [bound, metrics] = read->GetDataScanResources(pk);
+        EXPECT_EQ(bound, column);
+        EXPECT_FALSE(metrics.HasMetrics());
+        EXPECT_FALSE(sealed->GetFieldSkipMetrics(pk).HasMetrics());
+        EXPECT_EQ(runtime->memory_size +
+                      current->runtime->fields.at(pk)->DataByteSize(),
+                  current->runtime->memory_size);
+        const int64_t offsets[] = {3, 0, 3};
+        const auto result = sealed->bulk_subscript(nullptr, pk, offsets, 3);
+        if (type == DataType::INT64) {
+            const auto keys = data.get_col<int64_t>(pk);
+            EXPECT_TRUE(sealed->Contain(keys[3]));
+            for (int i = 0; i < 3; ++i) {
+                EXPECT_EQ(result->scalars().long_data().data(i),
+                          keys[offsets[i]]);
+            }
+        } else {
+            const auto keys = data.get_col<std::string>(pk);
+            EXPECT_TRUE(sealed->Contain(keys[3]));
+            for (int i = 0; i < 3; ++i) {
+                EXPECT_EQ(result->scalars().string_data().data(i),
+                          keys[offsets[i]]);
+            }
+        }
+        try {
+            (void)sealed->num_chunk(pk);
+            FAIL() << "expected a physical chunk access error";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::Unsupported);
+        }
+    }
+}
+
 TEST(SealedSegmentCowState, ReplaceProxyColumnClearsStaleSkipMetrics) {
     auto schema = std::make_shared<Schema>();
     auto pk = schema->AddDebugField("pk", DataType::INT64);
@@ -8254,8 +8337,8 @@ TEST(SealedSegmentCowState, ReplaceProxyColumnClearsStaleSkipMetrics) {
         current,
         final_delta,
         [&] {
-            auto staged_view =
-                FieldSkipMetricsView::FromProvider(runtime->fields.at(payload));
+            auto staged_view = FieldSkipMetricsView::FromProvider(
+                runtime->GetChunkColumn(payload));
             EXPECT_FALSE(staged_view.CanSkipUnaryRange<int64_t>(
                 0, proto::plan::OpType::GreaterThan, 100));
             EXPECT_TRUE(
