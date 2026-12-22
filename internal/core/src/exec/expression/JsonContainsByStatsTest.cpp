@@ -3181,6 +3181,26 @@ class JsonStatsReadSnapshot : public segcore::SegmentReadSnapshot {
           field_(field),
           column_(std::move(column)) {
     }
+    const FieldMeta&
+    GetFieldMeta(FieldId field_id) const override {
+        return source_->GetFieldMeta(field_id);
+    }
+
+    bool
+    HasFieldData(FieldId field_id) const override {
+        return source_->HasFieldData(field_id);
+    }
+
+    segcore::FieldIndexCapability
+    ResolveIndexCapability(OpContext* op_ctx, FieldId field_id) const override {
+        return source_->ResolveIndexCapability(op_ctx, field_id);
+    }
+
+    index::IIndexReaderBasePtr
+    CreateIndexReader(OpContext* op_ctx,
+                      const segcore::IndexKey& key) const override {
+        return source_->CreateIndexReader(op_ctx, key);
+    }
     exec::ExprCacheGenerationPtr
     GetExprCacheGeneration() const override {
         return source_->GetExprCacheGeneration();
