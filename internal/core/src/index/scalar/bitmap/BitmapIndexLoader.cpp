@@ -608,13 +608,10 @@ DecodeFrozenPostings(const uint8_t* data,
             file.emplace(
                 CreateTemporaryFile(opts.mmap_dir_path, "bitmap_frozen"));
             file->Close();
-            writer = co_await storage::FileWriter::OpenAsync(
+            writer = co_await storage::FileWriter::OpenSequentialAsync(
                 file->Path(),
-                std::nullopt,
-                storage::io::GetPriorityFromLoadPriority(priority),
-                std::nullopt,
-                std::nullopt,
-                backend);
+                {.priority = storage::io::GetPriorityFromLoadPriority(priority),
+                 .backend = backend});
         };
         co_await run_write(open_file());
         std::map<T, std::pair<size_t, size_t>> locations;

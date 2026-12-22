@@ -639,9 +639,14 @@ SparseFloatVectorChunkWriter::WriteToTarget(
     }
 }
 
+int64_t
+ChunkWriteMemoryEstimate::MmapBufferBytes(size_t cell_count) noexcept {
+    return cell_count == 0 ? 0 : storage::FileWriter::kMaxChunkBufferBytes;
+}
+
 ChunkWriteMemoryEstimate::ChunkWriteMemoryEstimate(
     const std::unordered_map<FieldId, FieldMeta>& fields, bool use_mmap)
-    : fixed_bytes_(use_mmap ? storage::FileWriter::kMaxChunkBufferBytes : 0) {
+    : fixed_bytes_(use_mmap ? MmapBufferBytes() : 0) {
     for (const auto& [id, field] : fields) {
         const auto type = field.get_data_type();
         if (type == DataType::ARRAY) {

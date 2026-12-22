@@ -69,6 +69,7 @@ struct IndexFileTarget {
     Prepare(io::Priority priority);
     folly::coro::Task<void>
     PrepareAsync(proto::common::LoadPriority priority,
+                 AsyncFileIO::Backend backend,
                  folly::CancellationToken token);
     bool
     Prepared() const noexcept {

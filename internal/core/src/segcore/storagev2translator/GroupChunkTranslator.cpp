@@ -293,6 +293,7 @@ GroupChunkTranslator::cell_id_of(milvus::cachinglayer::uid_t uid) const {
 
 CellSpec
 GroupChunkTranslator::BuildCellSpec(int64_t cid) const {
+    assert(cid >= 0 && static_cast<size_t>(cid) < num_cells());
     auto [rg_start, rg_end] = meta_.get_row_group_range(cid);
     auto [file_idx, local_off] = GetFileAndRowGroupOffset(rg_start);
     return {cid,
@@ -310,12 +311,10 @@ milvus::cachinglayer::LoadingResourceUsage
 GroupChunkTranslator::estimated_loading_usage(
     const std::vector<milvus::cachinglayer::cid_t>& cids) const {
     const auto [cell_bytes, overhead_bytes] =
-        EstimateCellLoadBytes(cids,
-                              meta_.chunk_memory_size_,
-                              write_memory_.HasArray(),
-                              use_mmap_,
-                              std::nullopt,
-                              [this](auto cid) { return BuildCellSpec(cid); });
+        use_mmap_
+            ? EstimateMmapLoadBytes(
+                  cids, [this](auto cid) { return BuildCellSpec(cid); })
+            : meta_.EstimateMemoryLoadBytes(cids, write_memory_.HasArray());
     const cachinglayer::ResourceUsage overhead{overhead_bytes,
                                                use_mmap_ ? cell_bytes : 0};
     return {use_mmap_ ? cachinglayer::ResourceUsage{0, cell_bytes}
@@ -390,6 +389,7 @@ GroupChunkTranslator::get_cells_async(
     const auto priority = ResolveLoadPriority(ctx);
     const auto order = storage::GetLoadOrder(
         co_await folly::coro::co_current_executor, ctx, priority);
+    const ChunkWriteContext write_context{ctx->cancellation_token, order};
     CheckCancellation(ctx, segment_id_, "GroupChunkTranslator::get_cells()");
 
     std::vector<std::pair<milvus::cachinglayer::cid_t,
@@ -449,13 +449,13 @@ GroupChunkTranslator::get_cells_async(
     auto factory =
         milvus::segcore::MakeFileReaderFactory(std::move(prepared_files));
     auto finalize_cell =
-        [this, priority, order, token = operation.cancellation_token](
+        [this, priority, write_context](
             const std::vector<std::shared_ptr<arrow::Table>>& tables,
             int64_t cid) {
             return LoadGroupChunk(tables,
                                   static_cast<milvus::cachinglayer::cid_t>(cid),
                                   priority,
-                                  {token, order});
+                                  write_context);
         };
     auto loaded_batches = co_await milvus::segcore::LoadCellBatchesAsync(
         ctx,

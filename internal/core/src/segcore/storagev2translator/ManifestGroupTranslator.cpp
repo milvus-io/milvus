@@ -654,6 +654,7 @@ ManifestGroupTranslator::cell_id_of(milvus::cachinglayer::uid_t uid) const {
 
 CellSpec
 ManifestGroupTranslator::BuildCellSpec(int64_t cid) const {
+    assert(cid >= 0 && static_cast<size_t>(cid) < num_cells());
     const auto [start, end] = meta_.get_row_group_range(cid);
     return {cid,
             /*file_idx=*/0,
@@ -669,14 +670,15 @@ ManifestGroupTranslator::BuildCellSpec(int64_t cid) const {
 milvus::cachinglayer::LoadingResourceUsage
 ManifestGroupTranslator::estimated_loading_usage(
     const std::vector<milvus::cachinglayer::cid_t>& cids) const {
-    const auto [cell_bytes, overhead_bytes] = EstimateCellLoadBytes(
-        cids,
-        meta_.chunk_memory_size_,
-        write_memory_.HasArray(),
-        use_mmap_,
-        enable_async_load_ ? std::optional<size_t>(async_read_window_bytes_)
-                           : std::nullopt,
-        [this](auto cid) { return BuildCellSpec(cid); });
+    const auto [cell_bytes, overhead_bytes] =
+        use_mmap_
+            ? EstimateMmapLoadBytes(
+                  cids,
+                  [this](auto cid) { return BuildCellSpec(cid); },
+                  enable_async_load_
+                      ? std::optional<size_t>(async_read_window_bytes_)
+                      : std::nullopt)
+            : meta_.EstimateMemoryLoadBytes(cids, write_memory_.HasArray());
     const cachinglayer::ResourceUsage overhead{overhead_bytes,
                                                use_mmap_ ? cell_bytes : 0};
     return {use_mmap_ ? cachinglayer::ResourceUsage{0, cell_bytes}
@@ -752,14 +754,14 @@ ManifestGroupTranslator::GetCellsLegacy(
 
     // Submit cell-batch loading tasks
     auto finalize_cell =
-        [this, priority, order, token](
+        [this, priority, write_context = ChunkWriteContext{token, order}](
             const std::vector<std::shared_ptr<arrow::Table>>& tables,
             const int64_t cid) {
             return folly::coro::blockingWait(
                 LoadGroupChunk(tables,
                                static_cast<milvus::cachinglayer::cid_t>(cid),
                                priority,
-                               {token, order}));
+                               write_context));
         };
     auto loaded_batches = co_await milvus::segcore::LoadCellBatchesAsync(
         ctx,

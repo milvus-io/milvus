@@ -407,7 +407,8 @@ ReadEntriesForTest(AsyncIndexEntryReader& reader,
                    folly::CancellationToken token = {}) {
     milvus::index::IndexLoadPlan plan;
     plan.entries = std::move(entries);
-    co_await reader.ReadEntriesAsync(plan.entries, priority, token);
+    co_await reader.ReadEntriesAsync(
+        plan.entries, priority, AsyncFileIO::GetBackend(), token);
     co_return std::move(plan);
 }
 
@@ -1536,10 +1537,9 @@ TEST_F(AsyncIndexEntryReaderTest, NativeMmapBypassesBusyLocalFilePool) {
                 source->Complete(0);
         });
         ASSERT_TRUE(source->WaitForCallCount(1));
-        if (outcome == Outcome::Success) {
-            // The open file must keep using the ring after a config switch.
-            AsyncFileIO::SetBackend(AsyncFileIO::Backend::Pool);
-        } else if (outcome == Outcome::Cancelled) {
+        // Finish and failure cleanup must both bypass the occupied pool.
+        AsyncFileIO::SetBackend(AsyncFileIO::Backend::Pool);
+        if (outcome == Outcome::Cancelled) {
             cancellation.requestCancellation();
         }
         source->Complete(0);
@@ -1551,7 +1551,15 @@ TEST_F(AsyncIndexEntryReaderTest, NativeMmapBypassesBusyLocalFilePool) {
             auto plan = load.get();
             EXPECT_EQ(ReadLocalFileBytes(path), data);
         } else {
-            EXPECT_THROW((void)load.get(), milvus::SegcoreError);
+            try {
+                (void)load.get();
+                FAIL() << "expected failed materialization";
+            } catch (const milvus::SegcoreError& error) {
+                EXPECT_EQ(error.get_error_code(),
+                          outcome == Outcome::Cancelled
+                              ? milvus::ErrorCode::FollyCancel
+                              : milvus::ErrorCode::DataFormatBroken);
+            }
         }
         EXPECT_FALSE(std::filesystem::exists(path));
     }
@@ -1613,7 +1621,6 @@ TEST_F(AsyncIndexEntryReaderTest,
     const auto previous = AsyncFileIO::GetBackend();
     auto restore_backend =
         folly::makeGuard([&] { AsyncFileIO::SetBackend(previous); });
-    AsyncFileIO::SetBackend(AsyncFileIO::Backend::Pool);
     milvus::test::ScopedLoadTransientBudget budget(/*capacity_bytes=*/0);
     auto& pool = LocalFileIOPool::GetInstance();
     pool.Configure(1);
@@ -1630,6 +1637,7 @@ TEST_F(AsyncIndexEntryReaderTest,
     for (auto outcome :
          {Outcome::Success, Outcome::Corrupt, Outcome::Cancelled}) {
         SCOPED_TRACE(static_cast<int>(outcome));
+        AsyncFileIO::SetBackend(AsyncFileIO::Backend::Pool);
         milvus::test::ControlledDirectReadFile* direct_file = nullptr;
         auto reader = milvus::test::OpenDirectIndexEntryReader(
             ReadLocalFileBytes(GetRootPath() + "/" + file_path), &direct_file);
@@ -1661,6 +1669,7 @@ TEST_F(AsyncIndexEntryReaderTest,
         ASSERT_TRUE(direct_file->WaitForCallCount(1));
         // Preparation has finished. Occupy the pool before completing the read.
         LocalFileIOBlocker blocker;
+        AsyncFileIO::SetBackend(AsyncFileIO::Backend::IoUring);
         if (outcome == Outcome::Cancelled) {
             cancellation.requestCancellation();
             EXPECT_EQ(load.wait_for(std::chrono::milliseconds(0)),
@@ -1680,10 +1689,10 @@ TEST_F(AsyncIndexEntryReaderTest,
                 (void)load.get();
                 FAIL() << "expected failed materialization";
             } catch (const milvus::SegcoreError& error) {
-                if (outcome == Outcome::Cancelled) {
-                    EXPECT_EQ(error.get_error_code(),
-                              milvus::ErrorCode::FollyCancel);
-                }
+                EXPECT_EQ(error.get_error_code(),
+                          outcome == Outcome::Cancelled
+                              ? milvus::ErrorCode::FollyCancel
+                              : milvus::ErrorCode::DataFormatBroken);
             }
         } else {
             auto plan = load.get();

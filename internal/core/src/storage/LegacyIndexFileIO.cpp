@@ -140,8 +140,8 @@ Admit(size_t bytes,
     try {
         const auto order = GetLoadOrder(
             co_await folly::coro::co_current_executor, nullptr, priority);
-        co_return co_await cachinglayer::LoadAdmissionController::GetInstance().AcquireAsync(
-            {bytes, 1}, order.priority, token, order.sequence);
+        co_return co_await cachinglayer::LoadAdmissionController::GetInstance()
+            .AcquireAsync({bytes, 1}, order.priority, token, order.sequence);
     } catch (const folly::OperationCancelled&) {
         ThrowInfo(FollyCancel, "Legacy index admission cancelled");
     }
@@ -809,6 +809,7 @@ ReadLegacyIndexFilesAsync(std::span<const LegacyIndexFile> files,
                           const milvus_storage::ArrowFileSystemPtr& fs,
                           const EntryTarget& target,
                           proto::common::LoadPriority priority,
+                          AsyncFileIO::Backend backend,
                           folly::CancellationToken token) {
     token = folly::cancellation_token_merge(
         token, co_await folly::coro::co_current_cancellation_token);
@@ -816,7 +817,7 @@ ReadLegacyIndexFilesAsync(std::span<const LegacyIndexFile> files,
     std::exception_ptr failure;
     try {
         if (disk) {
-            co_await disk->staging->PrepareAsync(priority, token);
+            co_await disk->staging->PrepareAsync(priority, backend, token);
         }
         co_await StreamLegacyIndexFilesAsync(
             files, chunk_manager, fs, target, priority, token);
@@ -833,9 +834,9 @@ ReadLegacyIndexFilesAsync(std::span<const LegacyIndexFile> files,
         failure = std::current_exception();
     }
     if (failure) {
-        if (disk) {
-            co_await RunLocalFileWriteAsync([&] { disk->staging->Cleanup(); },
-                                            priority);
+        if (disk && disk->staging->Prepared()) {
+            co_await RunLocalFileWriteAsync(
+                [&] { disk->staging->Cleanup(); }, priority, backend);
         }
         std::rethrow_exception(failure);
     }

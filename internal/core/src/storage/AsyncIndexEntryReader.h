@@ -65,6 +65,7 @@ class AsyncIndexEntryReader {
     folly::coro::Task<void>
     ReadEntriesAsync(const std::vector<EntryLoadPlan>& entries,
                      proto::common::LoadPriority priority,
+                     AsyncFileIO::Backend backend,
                      folly::CancellationToken token = {});
 
     // Read adjacent plain entries in bounded ranges. Returns false without
@@ -90,6 +91,7 @@ class AsyncIndexEntryReader {
     ReadEntriesAsyncImpl(
         const std::vector<EntryLoadPlan>& entries,
         proto::common::LoadPriority priority,
+        AsyncFileIO::Backend backend,
         const std::vector<std::shared_ptr<IndexFileTarget>>& cleanup_targets,
         folly::CancellationToken token);
 

@@ -251,7 +251,7 @@ ReadCellsAsyncImpl(
     const auto* const priority_name =
         order.priority == LoadSchedulingPriority::Urgent ? "urgent"
         : order.priority == LoadSchedulingPriority::High ? "high"
-                                                                  : "low";
+                                                         : "low";
     LOG_INFO(
         "[StorageV3] async load pipeline: segment {} loads {} cells in {} "
         "windows (read_window={}MB, budget_capacity={}MB, slot_capacity={}, "
@@ -434,13 +434,13 @@ ReadCellsAsync(const milvus::OpContext* ctx,
                AsyncLoadPipelineOptions options) {
     AsyncCellReadCallback consume;
     if (consume_cell) {
-        consume = [callback = std::move(consume_cell)](
-                      auto batches,
-                      const CellSpec& cell,
-                      size_t index,
-                      const folly::CancellationToken& token)
-            -> folly::coro::Task<void> {
-            callback(batches, cell, index, token);
+        consume =
+            [callback = std::move(consume_cell)](
+                auto batches,
+                const CellSpec& cell,
+                size_t index,
+                const folly::CancellationToken&) -> folly::coro::Task<void> {
+            callback(batches, cell, index);
             co_return;
         };
     }

@@ -16,7 +16,7 @@ value. Remove the corresponding legacy setting when migrating.
 
 | Setting | Effect |
 | --- | --- |
-| `writeBackend` | Defaults to `pool`. Select `io_uring` on Linux to submit open, write, optional data sync and close through liburing. Loads that dispatch mmap finalization capture the backend before dispatch and use it to open the file. Other writers pin the backend at creation. |
+| `writeBackend` | Defaults to `pool`. Select `io_uring` on Linux to submit open, write, optional data sync and close through liburing. Configuration changes apply to subsequent loads. |
 | `writeLowPriorityIdle` | Defaults to true. Only a LOW write with effective LOW scheduling priority sets `IOPRIO_CLASS_IDLE`. All other SQEs keep priority zero. Disabling the option also leaves LOW at zero. Changes apply to the next SQE on open files. |
 | `writeMode` | Selects buffered or direct writes. An explicit per-file mode takes precedence. Otherwise HIGH uses buffered I/O. |
 | `threadPoolSizeFactor` | Sets dedicated local workers per effective CPU, default 1, capped at 1024 workers. Zero selects the shared async executor. The ring has its own request limit. |
@@ -30,14 +30,19 @@ may lose the submitting priority.
 
 ## File lifecycle
 
-The caller chooses the layout when opening the file.
+Chunk loaders select the backend once per load. Packed and legacy index loads
+use the same selection for staging, opening files, publishing and cleanup.
+Cleanup skips unopened targets so it cannot retry failed ring initialization.
+Standalone writers select the backend when opened.
 
-- With no declared size, serialize `WriteAsync` calls on the file. The writer
+- For streams of unknown size, use `OpenSequentialAsync` and serialize
+  `WriteAsync` calls on the file. The writer
   buffers partial blocks and submits each block at the number of bytes already
   written. Only a completed block advances the offset. A failed block write
   invalidates the stream. Synchronous callers use `Write` and
   `Finish` with the same pinned backend.
-- With a declared size, including zero, use `WriteAtAsync` for disjoint ranges
+- Pass the exact size, including zero, to `OpenPositionedAsync`.
+  Use `WriteAtAsync` for disjoint ranges
   or `WriteChunkAsync` for a complete chunk. These writers allocate no sequential
   buffer. The caller keeps each source alive through completion.
 

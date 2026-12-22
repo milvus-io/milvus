@@ -57,6 +57,7 @@
 #include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/reader.h"
 #include "segcore/storagev2translator/AsyncChunkReader.h"
+#include "segcore/storagev2translator/GroupCTMeta.h"
 #include "storage/LoadConfig.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/FileWriter.h"
@@ -825,7 +826,14 @@ class AsyncLoadPipelineTest : public ::testing::Test {
 };
 
 TEST_F(AsyncLoadPipelineTest, ScratchIsChargedOncePerPhysicalReadWindow) {
-    const std::vector<int64_t> sizes{4, 4, 4, 4};
+    GroupCTMeta meta(1,
+                     cachinglayer::StorageType::MEMORY,
+                     cachinglayer::CellIdMappingMode::IDENTICAL,
+                     {},
+                     {},
+                     false);
+    meta.chunk_memory_size_ = {4, 4, 4, 4};
+    const auto& sizes = meta.chunk_memory_size_;
     auto cell = [&](int64_t id) {
         return CellSpec{id,
                         0,
@@ -836,22 +844,20 @@ TEST_F(AsyncLoadPipelineTest, ScratchIsChargedOncePerPhysicalReadWindow) {
                         static_cast<size_t>(id + 1)};
     };
     // Cells 0 and 1 share a window. The gap before cell 3 starts another.
-    const auto [data, overhead] =
-        EstimateCellLoadBytes({3, 1, 0}, sizes, true, true, 12, cell);
+    const auto [data, overhead] = EstimateMmapLoadBytes({3, 1, 0}, cell, 12);
     EXPECT_EQ(data, 12);
     EXPECT_EQ(overhead, 24 + 2 + 4);
-    const auto memory =
-        EstimateCellLoadBytes({3, 1, 0}, sizes, true, false, 12, cell);
+    const auto memory = meta.EstimateMemoryLoadBytes({3, 1, 0}, true);
     EXPECT_EQ(memory.first, data);
     EXPECT_EQ(memory.second, 24);
+    EXPECT_EQ(meta.EstimateMemoryLoadBytes({1}, false).second, 4);
+    EXPECT_EQ(EstimateMmapLoadBytes({}, cell).second, 0);
 }
 
 TEST_F(AsyncLoadPipelineTest, ContextInheritsBoundSequenceUnlessSpecified) {
     folly::ManualExecutor worker;
-    auto executor =
-        storage::ResolveLoadExecutor(folly::getKeepAliveToken(&worker),
-                                     storage::LoadSchedulingPriority::Low,
-                                     42);
+    auto executor = storage::ResolveLoadExecutor(
+        folly::getKeepAliveToken(&worker), LoadSchedulingPriority::Low, 42);
     OpContext ctx({}, 0);
     EXPECT_EQ(storage::GetLoadOrder(executor.get(), &ctx, proto::common::LOW)
                   .sequence,
@@ -2131,10 +2137,7 @@ TEST_F(AsyncLoadPipelineTest,
         kTestSegmentId,
         std::move(cells),
         reader,
-        [&results](auto batches,
-                   const CellSpec& cell,
-                   size_t request_index,
-                   const auto&) {
+        [&results](auto batches, const CellSpec& cell, size_t request_index) {
             EXPECT_EQ(batches.size(), 1);
             const auto value = std::static_pointer_cast<arrow::Int64Array>(
                                    batches.front()->column(0))
@@ -2211,9 +2214,7 @@ TEST_F(AsyncLoadPipelineTest, ReadCellsCancelsRefillAndDrainsPeersOnFailure) {
         kTestSegmentId,
         {{0, 0, 0, 1, 1}, {1, 0, 1, 1, 1}, {2, 0, 2, 1, 1}},
         reader,
-        [&finalized](auto, const CellSpec&, size_t, const auto&) {
-            ++finalized;
-        },
+        [&finalized](auto, const CellSpec&, size_t) { ++finalized; },
         std::move(options)));
     EXPECT_EQ(reader->requests.size(), 2);
     reader->promises[0].setException(

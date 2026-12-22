@@ -86,18 +86,7 @@ class MmapChunkTarget : public ChunkTarget {
                              storage::io::Priority io_prio,
                              MmapChunkWritebackMode writeback_mode =
                                  MmapChunkWritebackMode::Disabled,
-                             const ChunkWriteContext& context = {})
-        : MmapChunkTarget(std::move(file_path), populate, cap, context.token) {
-        file_writer_ = std::make_unique<storage::FileWriter>(file_path_,
-                                                             cap_,
-                                                             io_prio,
-                                                             std::nullopt,
-                                                             context.order,
-                                                             context.backend);
-        if (writeback_mode == MmapChunkWritebackMode::FdatasyncOnFinish) {
-            file_writer_->SetFdatasyncOnFinish();
-        }
-    }
+                             const ChunkWriteContext& context = {});
 
     static folly::coro::Task<std::shared_ptr<MmapChunkTarget>>
     CreateAsync(std::string file_path,

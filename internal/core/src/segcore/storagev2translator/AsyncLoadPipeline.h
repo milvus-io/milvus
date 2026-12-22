@@ -66,8 +66,7 @@ struct AsyncLoadPipelineOptions {
 using CellReadCallback =
     std::function<void(std::span<std::shared_ptr<arrow::RecordBatch>>,
                        const CellSpec&,
-                       size_t request_index,
-                       const folly::CancellationToken&)>;
+                       size_t request_index)>;
 
 // Uses shared admission and concurrent windows, draining all started work on
 // failure. Callbacks run under the window lease; the first failure cancels peers.
