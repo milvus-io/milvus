@@ -294,7 +294,9 @@ behavior.
 
 DataCoord batches eligible deletions while retaining the existing ownership and
 protection rules. Segment catalog cleanup removes all binlog prefixes before
-exact main-record deletion; partial failures remain retryable. See the
+exact main-record deletion (skipping Phase 1 binlog prefix scans for clean
+StorageV3 segments with a manifest and empty binlog slices); partial failures
+remain retryable. See the
 [batch GC design](../../design-docs/design_docs/20261112-datacoord-batch-gc.md).
 
 - A dropped segment with a seal version remains protected while a retained

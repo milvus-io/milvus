@@ -26,6 +26,7 @@ import (
 
 	memkv "github.com/milvus-io/milvus/internal/kv/mem"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/storagecommon"
 	basekv "github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -213,4 +214,106 @@ func TestCatalogDropSegmentsNoWritesForInvalidLimitOrCanceledContext(t *testing.
 	require.NoError(t, metastore.DropSegments(context.Background(), catalog, []*datapb.SegmentInfo{nil}))
 	require.Zero(t, store.prefixCalls)
 	require.Zero(t, store.recordCalls)
+}
+
+func TestCatalogDropSegmentsSkipsBinlogSubtreeForCleanStorageV3(t *testing.T) {
+	ctx := context.Background()
+	newV3Segment := func(id int64) *datapb.SegmentInfo {
+		return &datapb.SegmentInfo{
+			CollectionID:   1,
+			PartitionID:    2,
+			ID:             id,
+			StorageVersion: storagecommon.StorageV3,
+			ManifestPath:   fmt.Sprintf(`{"base_path":"insert_log/1/2/%d","ver":1}`, id),
+		}
+	}
+
+	t.Run("clean StorageV3 batch skips all binlog subtree scans", func(t *testing.T) {
+		store := &segmentDeleteKV{data: memkv.NewMemoryKV(), limit: 64}
+		catalog := &Catalog{MetaKv: store}
+		segs := []*datapb.SegmentInfo{newV3Segment(12), newV3Segment(14), newV3Segment(16)}
+		for _, seg := range segs {
+			require.NoError(t, store.data.Save(ctx, testSegmentRecordKey(1, 2, seg.ID), "segment"))
+		}
+		require.NoError(t, store.data.Save(ctx, testSegmentRecordKey(1, 2, 123), "sibling"))
+
+		require.NoError(t, metastore.DropSegments(ctx, catalog, segs))
+		require.Zero(t, store.prefixCalls, "clean StorageV3 segments should skip Phase 1 binlog prefix scans")
+		require.Equal(t, 1, store.recordCalls, "all clean StorageV3 main records should delete in one exact batch")
+		for _, seg := range segs {
+			assertSegmentRecordExists(t, store, seg.ID, false)
+		}
+		assertSegmentRecordExists(t, store, 123, true)
+	})
+
+	t.Run("clean StorageV3 DropSegment skips binlog subtree scan", func(t *testing.T) {
+		store := &segmentDeleteKV{data: memkv.NewMemoryKV(), limit: 64}
+		catalog := &Catalog{MetaKv: store}
+		seg := newV3Segment(20)
+		require.NoError(t, store.data.Save(ctx, testSegmentRecordKey(1, 2, seg.ID), "segment"))
+
+		require.NoError(t, metastore.DropSegment(ctx, catalog, seg))
+		require.Zero(t, store.prefixCalls)
+		require.Equal(t, 1, store.recordCalls)
+		assertSegmentRecordExists(t, store, seg.ID, false)
+	})
+
+	t.Run("StorageV3 with legacy binlogs or empty manifest still runs Phase 1", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(*datapb.SegmentInfo)
+		}{
+			{name: "non-empty Binlogs", mutate: func(s *datapb.SegmentInfo) { s.Binlogs = []*datapb.FieldBinlog{{FieldID: 100}} }},
+			{name: "non-empty Deltalogs", mutate: func(s *datapb.SegmentInfo) { s.Deltalogs = []*datapb.FieldBinlog{{FieldID: 100}} }},
+			{name: "non-empty Statslogs", mutate: func(s *datapb.SegmentInfo) { s.Statslogs = []*datapb.FieldBinlog{{FieldID: 100}} }},
+			{name: "non-empty Bm25Statslogs", mutate: func(s *datapb.SegmentInfo) { s.Bm25Statslogs = []*datapb.FieldBinlog{{FieldID: 100}} }},
+			{name: "empty ManifestPath", mutate: func(s *datapb.SegmentInfo) { s.ManifestPath = "" }},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				store := &segmentDeleteKV{data: memkv.NewMemoryKV(), limit: 64}
+				catalog := &Catalog{MetaKv: store}
+				seg := newV3Segment(30)
+				tc.mutate(seg)
+				require.NoError(t, store.data.Save(ctx, testSegmentRecordKey(1, 2, seg.ID), "segment"))
+				for _, namespace := range segmentBinlogRoots {
+					require.NoError(t, store.data.Save(ctx, fmt.Sprintf("%s/1/2/%d/100", namespace, seg.ID), "log"))
+				}
+
+				require.NoError(t, metastore.DropSegments(ctx, catalog, []*datapb.SegmentInfo{seg}))
+				require.Equal(t, 1, store.prefixCalls, "must still run Phase 1 subtree delete")
+				require.Equal(t, 1, store.recordCalls)
+				assertSegmentRecordExists(t, store, seg.ID, false)
+				for _, namespace := range segmentBinlogRoots {
+					exists, err := store.data.Has(ctx, fmt.Sprintf("%s/1/2/%d/100", namespace, seg.ID))
+					require.NoError(t, err)
+					require.False(t, exists)
+				}
+			})
+		}
+	})
+
+	t.Run("mixed V2 and clean StorageV3 batch scans prefixes only for V2", func(t *testing.T) {
+		store := &segmentDeleteKV{data: memkv.NewMemoryKV(), limit: 4}
+		catalog := &Catalog{MetaKv: store}
+		v2Seg := &datapb.SegmentInfo{CollectionID: 1, PartitionID: 2, ID: 40, StorageVersion: storagecommon.StorageV2}
+		v3Seg := newV3Segment(41)
+		for _, seg := range []*datapb.SegmentInfo{v2Seg, v3Seg} {
+			require.NoError(t, store.data.Save(ctx, testSegmentRecordKey(1, 2, seg.ID), "segment"))
+		}
+		for _, namespace := range segmentBinlogRoots {
+			require.NoError(t, store.data.Save(ctx, fmt.Sprintf("%s/1/2/%d/100", namespace, v2Seg.ID), "log"))
+		}
+
+		require.NoError(t, metastore.DropSegments(ctx, catalog, []*datapb.SegmentInfo{v2Seg, v3Seg}))
+		require.Equal(t, 1, store.prefixCalls, "only the single V2 segment (4 prefixes == limit 4) should trigger Phase 1")
+		require.Equal(t, 1, store.recordCalls)
+		assertSegmentRecordExists(t, store, v2Seg.ID, false)
+		assertSegmentRecordExists(t, store, v3Seg.ID, false)
+		for _, namespace := range segmentBinlogRoots {
+			exists, err := store.data.Has(ctx, fmt.Sprintf("%s/1/2/%d/100", namespace, v2Seg.ID))
+			require.NoError(t, err)
+			require.False(t, exists)
+		}
+	})
 }
