@@ -45,7 +45,6 @@
 #include "common/EasyAssert.h"
 #include "common/Utils.h"
 #include "filemanager/InputStream.h"
-#include "test_utils/Constants.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "storage/IndexEntryDirectStreamWriter.h"
 #include "storage/IndexEntryEncryptedLocalWriter.h"
@@ -54,11 +53,11 @@
 #include "storage/LocalChunkManager.h"
 #include "storage/MemFileManagerImpl.h"
 #include "storage/PluginLoader.h"
-#include "storage/RemoteInputStream.h"
-#include "storage/RemoteOutputStream.h"
 #include "storage/ThreadPools.h"
+#include "storage/test_utils/V3FileTestUtils.h"
 
 using namespace milvus::storage;
+using namespace milvus::storage::v3_test;
 using milvus::LoadSchedulingPriority;
 using milvus::cachinglayer::LoadAdmissionController;
 
@@ -81,148 +80,6 @@ class IndexEntryStreamConfigGuard {
     LoadAdmissionController& budget_;
     size_t capacity_bytes_;
     size_t capacity_slots_;
-};
-
-constexpr size_t kMockTagSize = 4;
-constexpr char kMockTag[kMockTagSize] = {'M', 'O', 'C', 'K'};
-
-// Simple XOR-based mock cipher for testing (NOT for production use!)
-class MockEncryptor : public plugin::IEncryptor {
- public:
-    explicit MockEncryptor(uint8_t key) : key_(key) {
-    }
-
-    std::string
-    Encrypt(const std::string& plaintext) const override {
-        return Encrypt(plaintext.data(), plaintext.size());
-    }
-
-    std::string
-    Encrypt(std::string_view plaintext) const override {
-        return Encrypt(plaintext.data(), plaintext.size());
-    }
-
-    std::string
-    Encrypt(const void* data, size_t len) const override {
-        // Mimics an AEAD: a fixed tag is encrypted together with the payload so
-        // that decrypting with the wrong key fails loudly instead of returning
-        // garbage. The ciphertext must NOT carry its own key - the DEK can only
-        // come from the EDEK persisted next to the data.
-        std::string result;
-        result.reserve(kMockTagSize + len);
-        for (size_t i = 0; i < kMockTagSize; i++) {
-            result.push_back(static_cast<char>(kMockTag[i] ^ key_));
-        }
-        const auto* src = static_cast<const uint8_t*>(data);
-        for (size_t i = 0; i < len; i++) {
-            result.push_back(static_cast<char>(src[i] ^ key_));
-        }
-        return result;
-    }
-
-    std::string
-    GetKey() const override {
-        return std::string(1, static_cast<char>(key_));
-    }
-
- private:
-    uint8_t key_;
-};
-
-class MockDecryptor : public plugin::IDecryptor {
- public:
-    explicit MockDecryptor(uint8_t key) : key_(key) {
-    }
-
-    std::string
-    Decrypt(const std::string& ciphertext) const override {
-        return Decrypt(ciphertext.data(), ciphertext.size());
-    }
-
-    std::string
-    Decrypt(std::string_view ciphertext) const override {
-        return Decrypt(ciphertext.data(), ciphertext.size());
-    }
-
-    std::string
-    Decrypt(const void* data, size_t len) const override {
-        if (len < kMockTagSize) {
-            throw std::runtime_error("Decryption failed: ciphertext too short");
-        }
-        const auto* src = static_cast<const uint8_t*>(data);
-        for (size_t i = 0; i < kMockTagSize; i++) {
-            if (static_cast<uint8_t>(src[i] ^ key_) !=
-                static_cast<uint8_t>(kMockTag[i])) {
-                // Same failure mode as a real AEAD fed the wrong DEK.
-                throw std::runtime_error(
-                    "Decryption failed: mock authentication tag mismatch");
-            }
-        }
-        std::string result;
-        result.reserve(len - kMockTagSize);
-        for (size_t i = kMockTagSize; i < len; i++) {
-            result.push_back(static_cast<char>(src[i] ^ key_));
-        }
-        return result;
-    }
-
-    std::string
-    GetKey() const override {
-        return std::string(1, static_cast<char>(key_));
-    }
-
- private:
-    uint8_t key_;
-};
-
-class MockCipherPlugin : public plugin::ICipherPlugin {
- public:
-    std::string
-    getPluginName() const override {
-        return "CipherPlugin";
-    }
-
-    void
-    Update(int64_t, int64_t, const std::string&) override {
-    }
-
-    // Mint a fresh DEK on every call, exactly like the production cipher
-    // plugin does. Whoever encrypts must persist the matching EDEK, otherwise
-    // the data can never be decrypted again.
-    std::pair<std::shared_ptr<plugin::IEncryptor>, std::string>
-    GetEncryptor(int64_t, int64_t) const override {
-        // 1..255, never 0: a zero XOR key would turn encryption into a no-op.
-        auto key = static_cast<uint8_t>(1 + next_key_.fetch_add(1) % 255);
-        return {std::make_shared<MockEncryptor>(key),
-                std::string(1, static_cast<char>(key))};
-    }
-
-    std::shared_ptr<plugin::IDecryptor>
-    GetDecryptor(int64_t, int64_t, const std::string& edek) const override {
-        if (edek.size() != 1) {
-            throw std::runtime_error(
-                "Get decryptor failed: mock edek must carry exactly one key");
-        }
-        return std::make_shared<MockDecryptor>(static_cast<uint8_t>(edek[0]));
-    }
-
-    std::pair<std::shared_ptr<plugin::IEncryptor>, std::string>
-    GetEncryptorForKeyset(int64_t ez_id,
-                          int64_t coll_id,
-                          const std::string&) override {
-        return GetEncryptor(ez_id, coll_id);
-    }
-
-    std::shared_ptr<plugin::IDecryptor>
-    GetDecryptorForKeyset(int64_t ez_id,
-                          int64_t coll_id,
-                          const std::string&,
-                          const std::string& edek) const override {
-        return GetDecryptor(ez_id, coll_id, edek);
-    }
-
- private:
-    mutable std::atomic<uint32_t> next_key_{0};
 };
 
 class ExpandingMockEncryptor : public plugin::IEncryptor {
@@ -283,129 +140,6 @@ class ExpandingMockCipherPlugin : public plugin::ICipherPlugin {
                           const std::string& safe_key) const override {
         return GetDecryptor(ez_id, coll_id, safe_key);
     }
-};
-
-class DelayedFailingInputStream : public milvus::InputStream {
- public:
-    struct Rule {
-        size_t offset;
-        std::chrono::milliseconds delay;
-        bool fail;
-        std::function<void()> before_read{};
-    };
-
-    DelayedFailingInputStream(std::shared_ptr<milvus::InputStream> base,
-                              std::vector<Rule> rules)
-        : base_(std::move(base)), rules_(std::move(rules)) {
-    }
-
-    size_t
-    Size() const override {
-        return base_->Size();
-    }
-
-    bool
-    Seek(int64_t offset) override {
-        return base_->Seek(offset);
-    }
-
-    size_t
-    Tell() const override {
-        return base_->Tell();
-    }
-
-    bool
-    Eof() const override {
-        return base_->Eof();
-    }
-
-    size_t
-    Read(void* ptr, size_t size) override {
-        return base_->Read(ptr, size);
-    }
-
-    size_t
-    ReadAt(void* ptr, size_t offset, size_t size) override {
-        for (const auto& rule : rules_) {
-            if (rule.offset == offset) {
-                if (rule.before_read) {
-                    rule.before_read();
-                }
-                std::this_thread::sleep_for(rule.delay);
-                if (rule.fail) {
-                    return 0;
-                }
-                break;
-            }
-        }
-        return base_->ReadAt(ptr, offset, size);
-    }
-
-    size_t
-    Read(int fd, size_t size) override {
-        return base_->Read(fd, size);
-    }
-
- private:
-    std::shared_ptr<milvus::InputStream> base_;
-    std::vector<Rule> rules_;
-};
-
-class RecordingInputStream : public milvus::InputStream {
- public:
-    struct ReadRange {
-        size_t offset;
-        size_t size;
-    };
-
-    explicit RecordingInputStream(std::shared_ptr<milvus::InputStream> base)
-        : base_(std::move(base)) {
-    }
-
-    const std::vector<ReadRange>&
-    ReadRanges() const {
-        return read_ranges_;
-    }
-
-    size_t
-    Size() const override {
-        return base_->Size();
-    }
-
-    bool
-    Seek(int64_t offset) override {
-        return base_->Seek(offset);
-    }
-
-    size_t
-    Tell() const override {
-        return base_->Tell();
-    }
-
-    bool
-    Eof() const override {
-        return base_->Eof();
-    }
-
-    size_t
-    Read(void* ptr, size_t size) override {
-        return base_->Read(ptr, size);
-    }
-
-    size_t
-    ReadAt(void* ptr, size_t offset, size_t size) override {
-        read_ranges_.push_back({offset, size});
-        return base_->ReadAt(ptr, offset, size);
-    }
-
-    size_t
-    Read(int fd, size_t size) override {
-        return base_->Read(fd, size);
-    }
-
- private:
-    std::shared_ptr<milvus::InputStream> base_;
-    std::vector<ReadRange> read_ranges_;
 };
 
 class TrackingDelayedInputStream : public milvus::InputStream {
@@ -494,24 +228,7 @@ class TrackingDelayedInputStream : public milvus::InputStream {
     std::atomic<size_t> max_active_reads_{0};
 };
 
-}  // namespace
-
-namespace {
-
-std::string
-GetRootPath() {
-    return TestLocalPath + "index_writer_test";
-}
 const std::string kV3FilePath = "test_v3_index";
-
-std::vector<uint8_t>
-GeneratePattern(size_t size) {
-    std::vector<uint8_t> data(size);
-    for (size_t i = 0; i < size; ++i) {
-        data[i] = static_cast<uint8_t>(i % 256);
-    }
-    return data;
-}
 
 void
 VerifyPattern(const std::vector<uint8_t>& data, size_t expected_size) {
@@ -524,51 +241,7 @@ VerifyPattern(const std::vector<uint8_t>& data, size_t expected_size) {
 
 }  // namespace
 
-class IndexEntryWriterV3Test : public testing::Test {
- public:
-    void
-    SetUp() override {
-        auto conf = milvus_storage::ArrowFileSystemConfig();
-        conf.storage_type = "local";
-        conf.root_path = GetRootPath();
-        auto result = milvus_storage::CreateArrowFileSystem(conf);
-        ASSERT_TRUE(result.ok()) << result.status().ToString();
-        fs_ = result.ValueOrDie();
-    }
-
-    void
-    TearDown() override {
-        if (fs_) {
-            fs_->DeleteDirContents("");
-        }
-    }
-
- protected:
-    std::shared_ptr<milvus::OutputStream>
-    CreateOutputStream(const std::string& path) {
-        auto result = fs_->OpenOutputStream(path);
-        EXPECT_TRUE(result.ok()) << result.status().ToString();
-        return std::make_shared<RemoteOutputStream>(
-            std::move(result.ValueOrDie()));
-    }
-
-    std::shared_ptr<milvus::InputStream>
-    CreateInputStream(const std::string& path) {
-        auto result = fs_->OpenInputFile(path);
-        EXPECT_TRUE(result.ok()) << result.status().ToString();
-        return std::make_shared<RemoteInputStream>(
-            std::move(result.ValueOrDie()));
-    }
-
-    int64_t
-    GetFileSize(const std::string& path) {
-        auto info = fs_->GetFileInfo(path);
-        EXPECT_TRUE(info.ok()) << info.status().ToString();
-        return info.ValueOrDie().size();
-    }
-
-    milvus_storage::ArrowFileSystemPtr fs_;
-};
+using IndexEntryWriterV3Test = V3FileTest;
 
 TEST_F(IndexEntryWriterV3Test, SmallMemoryEntryRoundtrip) {
     const std::string file_path = kV3FilePath + "_small";
@@ -1172,23 +845,8 @@ TEST_F(IndexEntryWriterV3Test, LargeMetaEntryMultiRange) {
 // Encrypted Entry Tests (using MockCipherPlugin)
 // =============================================================================
 
-class IndexEntryEncryptedV3Test : public IndexEntryWriterV3Test {
+class IndexEntryEncryptedV3Test : public EncryptedV3FileTest {
  protected:
-    void
-    SetUp() override {
-        IndexEntryWriterV3Test::SetUp();
-        mock_cipher_ = std::make_shared<MockCipherPlugin>();
-        // The read path resolves the cipher plugin through the loader
-        // singleton, so the same mock must be visible there.
-        PluginLoader::GetInstance().registerPluginForTest(mock_cipher_);
-    }
-
-    void
-    TearDown() override {
-        PluginLoader::GetInstance().unregisterPluginForTest("CipherPlugin");
-        IndexEntryWriterV3Test::TearDown();
-    }
-
     // Reads an entry back through the public reader, using nothing but what
     // the file itself persisted. This is what lets these tests catch a writer
     // that encrypts with a DEK whose EDEK was never stored.
@@ -1203,8 +861,6 @@ class IndexEntryEncryptedV3Test : public IndexEntryWriterV3Test {
         ASSERT_EQ(entry.data.size(), expected_size);
         VerifyPattern(entry.data, expected_size);
     }
-
-    std::shared_ptr<MockCipherPlugin> mock_cipher_;
 };
 
 TEST_F(IndexEntryEncryptedV3Test, UnifiedWriterRequiresCipherPlugin) {

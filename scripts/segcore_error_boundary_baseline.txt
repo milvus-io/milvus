@@ -175,6 +175,10 @@ arrow	internal/core/src/storage/RemoteOutputStream.h
 arrow	internal/core/src/storage/StatusToErrorCode.h
 arrow	internal/core/src/storage/Util.cpp
 arrow	internal/core/src/storage/Util.h
+arrow	internal/core/src/storage/VoeFileWriter.cpp
+arrow	internal/core/src/storage/VoeFileWriter.h
+arrow	internal/core/src/storage/VoeStream.cpp
+arrow	internal/core/src/storage/VoeStream.h
 milvus_storage	internal/core/src/clustering/analyze_c.cpp
 milvus_storage	internal/core/src/common/Schema.cpp
 milvus_storage	internal/core/src/common/StorageTrace.cpp
@@ -244,6 +248,8 @@ milvus_storage	internal/core/src/storage/StatusToErrorCode.h
 milvus_storage	internal/core/src/storage/storage_c.cpp
 milvus_storage	internal/core/src/storage/Util.cpp
 milvus_storage	internal/core/src/storage/Util.h
+milvus_storage	internal/core/src/storage/VoeFileWriter.cpp
+milvus_storage	internal/core/src/storage/VoeStream.cpp
 tantivy	internal/core/src/common/Common.cpp
 tantivy	internal/core/src/indexbuilder/index_c.cpp
 tantivy	internal/core/src/index/growing/TantivyGrowingTextIndex.cpp

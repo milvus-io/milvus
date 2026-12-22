@@ -75,6 +75,16 @@ accounting published. An obsolete entry can be detached under the oracle lock
 and physically removed after unlocking without waiting for a replacement's
 remote download. The sync still waits for that entry's local readers and removal.
 
+## VOE files
+
+A VOE file lives under the segment manifest base at `_voe/<uuid>`. Readers use
+the recorded name regardless of extension. Scalar V3 entry `__meta__` stores
+the integer `voe_version` and the `voe` range directory. A missing version
+denotes version 1. Stream keys are `validity/<fieldID>` and `offsets/<fieldID>`
+with one `[]` per anonymous Array item since the last named field. Struct
+children share their parent's outer offsets. Empty domains omit validity and
+keep one zero Array boundary.
+
 ## Manifest index artifacts
 
 When `dataCoord.index.writeSegmentIndexToManifest` is enabled, new StorageV3
