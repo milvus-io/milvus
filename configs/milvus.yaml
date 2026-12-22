@@ -863,7 +863,7 @@ queryNode:
   forwardBatchSize: 4194304 # the batch size delegator uses for forwarding stream delete in loading procedure
   delegatorPostLoadConcurrencyFactor: 1 # delegator post-load concurrency factor after worker LoadSegments returns. Concurrency is hardware.GetCPUNum * factor
   load:
-    poolSizeRatio: 0 # Workers per CPU for both the Go LoadPool and C++ LoadCPUExecutor, rounded up. Zero or invalid values inherit common.threadCoreCoefficient.middlePriority (default 5).
+    poolSizeRatio: 0 # Workers per CPU for the Go LoadPool and C++ LoadCPUExecutor, rounded up. Zero, invalid ratios or requests above 1024 workers per pool use common.threadCoreCoefficient.middlePriority. An invalid or oversized fallback uses 5 workers per CPU, capped at 1024.
   exprCache:
     enabled: true # enable expression result cache
     mode: disk # cache mode: 'disk' or 'memory' (sealed segments only)
@@ -1411,7 +1411,7 @@ common:
   indexSliceSize: 16 # Index slice size in MB
   threadCoreCoefficient:
     highPriority: 10 # This parameter specify how many times the number of threads is the number of cores in high priority pool
-    middlePriority: 5 # CPU multiplier for the native middle-priority pool, capped by maxThreadsSize. Also supplies the uncapped load pool multiplier when queryNode.load.poolSizeRatio is unset or zero.
+    middlePriority: 5 # CPU multiplier for the native middle-priority pool, capped by maxThreadsSize. Also supplies the fallback ratio for queryNode.load.poolSizeRatio.
     lowPriority: 1 # This parameter specify how many times the number of threads is the number of cores in low priority pool
     maxThreadsSize: 16 # Maximum thread count for the high, middle and low priority pools; only effective when greater than 0. Does not limit the search fanout pool.
   buildIndexThreadPoolRatio: 0.75

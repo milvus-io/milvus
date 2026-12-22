@@ -32,6 +32,7 @@ import (
 
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -943,6 +944,47 @@ func TestQueryNodeLoadConfigKeys(t *testing.T) {
 			assert.Equal(t, before, tc.item.GetValue())
 		})
 	}
+}
+
+func TestLoadWorkerLimits(t *testing.T) {
+	cores := 64
+	patch := mockey.Mock(hardware.GetCPUNum).To(func() int { return cores }).Build()
+	defer patch.UnPatch()
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	pt := &ComponentParam{}
+	pt.Init(base)
+	cfg := &pt.QueryNodeCfg
+	pool, async := cfg.LoadPoolSizeRatio.Key, cfg.LoadExecutorThreadsRatio.Key
+	sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn", Format: "json"})
+
+	require.Equal(t, 320, pt.LoadPoolSize())
+	require.NotContains(t, sink.String(), pool)
+	require.NoError(t, pt.Save(pool, "16"))
+	require.NoError(t, pt.Save(async, "16"))
+	require.Equal(t, 1024, pt.LoadPoolSize())
+	require.Equal(t, 1024, cfg.AsyncLoadExecutorSize())
+
+	require.NoError(t, pt.Save(pool, "64"))
+	require.NoError(t, pt.Save(async, "16.001"))
+	require.Equal(t, 320, pt.LoadPoolSize())
+	require.Equal(t, 128, cfg.AsyncLoadExecutorSize())
+	require.Contains(t, sink.String(), pool)
+	require.Contains(t, sink.String(), async)
+	require.Contains(t, sink.String(), `"configured":"16.001"`)
+	require.Contains(t, sink.String(), `"workers":128`)
+
+	require.NoError(t, pt.Save(pool, "0.5x"))
+	require.NoError(t, pt.Save(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key, "0.5"))
+	require.Equal(t, 32, pt.LoadPoolSize())
+	require.Contains(t, sink.String(), `"configured":"0.5x"`)
+	require.Contains(t, sink.String(), `"workers":32`)
+	require.NoError(t, pt.Save(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key, "64"))
+	require.Equal(t, 320, pt.LoadPoolSize())
+
+	cores = 1024
+	require.Equal(t, 1024, pt.LoadPoolSize())
+	require.Equal(t, 1024, cfg.AsyncLoadExecutorSize())
 }
 
 func TestAsyncLoadExecutorSize(t *testing.T) {

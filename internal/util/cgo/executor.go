@@ -42,6 +42,7 @@ func initExecutor() {
 	syncLoadSize := func() {
 		loadMu.Lock()
 		defer loadMu.Unlock()
+		// TODO: Report the effective native size so Go can account for failed resizes.
 		C.executor_set_load_thread_num(C.int(pt.LoadPoolSize()))
 	}
 	handler := config.NewHandler("cgo.load", func(evt *config.Event) {

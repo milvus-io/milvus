@@ -445,7 +445,7 @@ Reader preparation and cell loading share the default process-wide
 `folly::CPUThreadPoolExecutor` through `ResolveLoadExecutor`.
 
 - A worker limit of `ceil(CPU_NUM × queryNode.segcore.load.executorThreadsRatio)`
-  with a default of 2 workers per CPU and no 16-thread cap.
+  with a default of 2 workers per CPU and a maximum of 1,024 workers.
 - Weighted URGENT, HIGH and LOW queues by default, or two Folly priorities
   when `queryNode.segcore.load.useSequenceQueue` is disabled.
 - Thread name prefix `SEGC_ALOAD_`.
@@ -768,7 +768,7 @@ remote record batches are not considered consumed until the final
 | Parameter | Default | Refresh behavior | Purpose |
 |---|---:|---|---|
 | `queryNode.segcore.load.asyncReadEnabled` | `true` | restart QueryNode; existing readers retain their mode | selects asynchronous storage reads for supported loaders |
-| `queryNode.segcore.load.executorThreadsRatio` | `2` | watched dynamically | Workers per CPU, rounded up, independent of admission slots. Non-positive or invalid values restore the default. |
+| `queryNode.segcore.load.executorThreadsRatio` | `2` | watched dynamically | Workers per CPU, rounded up, independent of admission slots. Invalid ratios and requests above 1,024 workers restore the default. |
 | `queryNode.segcore.load.fieldData.cellTargetSizeBytes` | `4194304` (4 MiB) | watched dynamically; applies to newly built cells | target average field-data cell size, independent of async reads and cache eviction |
 | `queryNode.segcore.load.fieldData.readWindowSizeBytes` | `16777216` (16 MiB) | watched dynamically; non-positive values fall back to 16 MiB | target loaded bytes per contiguous read window |
 | `queryNode.segcore.load.admission.transientBudgetBytes` | unset: `2 GiB` with async enabled, otherwise `0` | refreshable; explicit values override the switch | QueryNode admitted transient bytes across load paths |
@@ -825,9 +825,9 @@ index loading is covered by the separate index design documents.
 
 Admission limits must be non-negative integers. Malformed strings, values outside
 int64, and negative values fall back to their declared defaults (2 GiB and
-20 × CPUNUM). An explicit zero still disables that limit. If the calculated
-async executor size exceeds the positive int32 range, QueryNode falls back
-to 2 workers per CPU.
+20 × CPUNUM). An explicit zero still disables that limit. If the async executor
+ratio is non-positive, malformed or would request more than 1,024 workers,
+QueryNode logs the rejected value and uses 2 workers per CPU, capped at 1,024.
 
 Disk writer configuration validates the mode and rate-limiter parameters before
 changing the mode, buffer size, or local-file pool. Pool configuration precedes

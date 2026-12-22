@@ -137,8 +137,8 @@ executor.
 
 The shared executor lives in `storage/AsyncLoadExecutor`, alongside admission and
 local file I/O. A positive `queryNode.segcore.load.executorThreadsRatio`
-sets workers per CPU, rounded up. The default is 2 workers per CPU with
-no 16-thread cap. HIGH and LOW are priority
+sets workers per CPU, rounded up. Requests above 1,024 workers fall back to
+the default of 2 workers per CPU, capped at 1,024. HIGH and LOW are priority
 views of that executor on the async path; both use Linux workers with nice 19,
 including workers added during resizing. CPU contention can therefore slow
 foreground loads as well as warmup. There is no second async executor or

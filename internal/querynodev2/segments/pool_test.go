@@ -85,15 +85,17 @@ func TestResizePools(t *testing.T) {
 		assert.Equal(t, pt.LoadPoolSize(), pool.Cap())
 
 		assert.NoError(t, pt.Save(legacy, "2"))
-		assert.Equal(t, 2*cpu, pool.Cap())
+		assert.Equal(t, pt.LoadPoolSize(), pool.Cap())
 		assert.NoError(t, pt.Save(ratio, "0.5"))
 		assert.Equal(t, (cpu+1)/2, pool.Cap())
 		assert.NoError(t, pt.Save(legacy, "3"))
 		assert.Equal(t, (cpu+1)/2, pool.Cap())
+		assert.NoError(t, pt.Save(ratio, "4096"))
+		assert.Equal(t, pt.LoadPoolSize(), pool.Cap())
 		assert.NoError(t, pt.Save(ratio, "0"))
-		assert.Equal(t, 3*cpu, pool.Cap())
+		assert.Equal(t, pt.LoadPoolSize(), pool.Cap())
 		assert.NoError(t, pt.Save(legacy, "0"))
-		assert.Equal(t, cpu*paramtable.DefaultMiddlePriorityThreadCoreCoefficient, pool.Cap())
+		assert.Equal(t, pt.LoadPoolSize(), pool.Cap())
 	})
 
 	t.Run("MutatePool", func(t *testing.T) {

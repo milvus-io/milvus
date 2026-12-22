@@ -75,6 +75,9 @@ const (
 	defaultLoadExecutorThreadsRatio            = 2
 	DefaultKnowhereFetchThreadPoolMaxSize      = 100
 
+	// Match LocalFileIOPool's per-pool safeguard against excessive OS threads.
+	maxLoadWorkers = 1024
+
 	DefaultSessionTTL        = 15 // s
 	DefaultSessionRetryTimes = 30
 
@@ -920,7 +923,7 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 		Key:          "common.threadCoreCoefficient.middlePriority",
 		Version:      "2.0.0",
 		DefaultValue: strconv.Itoa(DefaultMiddlePriorityThreadCoreCoefficient),
-		Doc:          "CPU multiplier for the native middle-priority pool, capped by maxThreadsSize. Also supplies the uncapped load pool multiplier when queryNode.load.poolSizeRatio is unset or zero.",
+		Doc:          "CPU multiplier for the native middle-priority pool, capped by maxThreadsSize. Also supplies the fallback ratio for queryNode.load.poolSizeRatio.",
 		Export:       true,
 	}
 	p.MiddlePriorityThreadCoreCoefficient.Init(base.mgr)
@@ -5080,35 +5083,37 @@ func (p *queryNodeConfig) LocalFileIOWorkers() int {
 	return int(math.Ceil(workers))
 }
 
-// loadWorkers returns zero to use the caller's fallback. Native pools take a C int.
-func loadWorkers(cpu int, ratio float64) int {
-	workers := float64(cpu) * ratio
-	if !(workers > 0 && workers <= math.MaxInt32) {
-		return 0
-	}
+func loadWorkers(cpu int, item, inherited *ParamItem, defaultRatio int) int {
+	raw := item.GetValue()
+	ratio, err := strconv.ParseFloat(raw, 64)
 	// Decimal ratios such as 0.14 on 50 CPUs can round one ULP above an integer.
-	return max(1, int(math.Ceil(math.Nextafter(workers, 0))))
+	workers := math.Nextafter(float64(cpu)*ratio, 0)
+	if err == nil && ratio > 0 && workers <= maxLoadWorkers {
+		return max(1, int(math.Ceil(workers)))
+	}
+
+	size := min(cpu*defaultRatio, maxLoadWorkers)
+	if inherited != nil {
+		size = loadWorkers(cpu, inherited, nil, defaultRatio)
+		if err == nil && ratio == 0 {
+			return size
+		}
+	}
+	mlog.Warn(context.TODO(), "invalid load worker ratio, using fallback",
+		mlog.String("key", item.Key), mlog.String("configured", raw),
+		mlog.Int("cpus", cpu), mlog.Int("maxWorkers", maxLoadWorkers), mlog.Int("workers", size))
+	return size
 }
 
 // LoadPoolSize is shared by the Go LoadPool and the native load CPU executor.
 func (p *ComponentParam) LoadPoolSize() int {
-	cpu := max(1, hardware.GetCPUNum())
-	if size := loadWorkers(cpu, p.QueryNodeCfg.LoadPoolSizeRatio.GetAsFloat()); size > 0 {
-		return size
-	}
-	if size := loadWorkers(cpu, p.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetAsFloat()); size > 0 {
-		return size
-	}
-	return cpu * DefaultMiddlePriorityThreadCoreCoefficient
+	return loadWorkers(max(1, hardware.GetCPUNum()), &p.QueryNodeCfg.LoadPoolSizeRatio,
+		&p.CommonCfg.MiddlePriorityThreadCoreCoefficient, DefaultMiddlePriorityThreadCoreCoefficient)
 }
 
 // AsyncLoadExecutorSize resolves the storage executor independently of the CGO load pool.
 func (p *queryNodeConfig) AsyncLoadExecutorSize() int {
-	cpu := max(1, hardware.GetCPUNum())
-	if size := loadWorkers(cpu, p.LoadExecutorThreadsRatio.GetAsFloat()); size > 0 {
-		return size
-	}
-	return cpu * defaultLoadExecutorThreadsRatio
+	return loadWorkers(max(1, hardware.GetCPUNum()), &p.LoadExecutorThreadsRatio, nil, defaultLoadExecutorThreadsRatio)
 }
 
 // ResolveLoadAdmissionLimits returns QueryNode's effective byte and slot limits.
@@ -6549,7 +6554,7 @@ user-task-polling:
 		Version:      "3.1.0",
 		DefaultValue: "0",
 		Export:       true,
-		Doc:          "Workers per CPU for both the Go LoadPool and C++ LoadCPUExecutor, rounded up. Zero or invalid values inherit common.threadCoreCoefficient.middlePriority (default 5).",
+		Doc:          "Workers per CPU for the Go LoadPool and C++ LoadCPUExecutor, rounded up. Zero, invalid ratios or requests above 1024 workers per pool use common.threadCoreCoefficient.middlePriority. An invalid or oversized fallback uses 5 workers per CPU, capped at 1024.",
 	}
 	p.LoadPoolSizeRatio.Init(base.mgr)
 
@@ -6674,7 +6679,7 @@ user-task-polling:
 		Version:      "3.1.0",
 		DefaultValue: strconv.Itoa(defaultLoadExecutorThreadsRatio),
 		Export:       false,
-		Doc:          "Async storage load workers per CPU, rounded up. Non-positive or invalid ratios use the default of 2 workers per CPU.",
+		Doc:          "Async storage load workers per CPU, rounded up. Non-positive or invalid ratios and requests above 1024 workers use the default of 2 workers per CPU, capped at 1024.",
 	}
 	p.LoadExecutorThreadsRatio.Init(base.mgr)
 

@@ -135,14 +135,17 @@ func TestQueryNodeAsyncLoadThreadPoolConfig(t *testing.T) {
 	pt.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
 	key := pt.QueryNodeCfg.LoadExecutorThreadsRatio.Key
 	cpu := hardware.GetCPUNum()
-	wantDefault := 2 * cpu
+	wantDefault := pt.QueryNodeCfg.AsyncLoadExecutorSize()
 	// The first synchronization must pick up an override set before registration.
 	require.NoError(t, pt.Save(key, "1"))
 	require.NoError(t, registerQueryNodeAsyncLoadThreadPoolConfig(t.Context(), pt, updateLoadExecutorThreads))
-	assert.Equal(t, cpu, getLoadExecutorThreads())
+	assert.Equal(t, pt.QueryNodeCfg.AsyncLoadExecutorSize(), getLoadExecutorThreads())
 	ratio := strconv.FormatFloat(3.5/float64(cpu), 'g', -1, 64)
 	require.NoError(t, pt.Save(key, ratio))
 	assert.Equal(t, 4, getLoadExecutorThreads())
+	require.NoError(t, pt.Save(key, "4096"))
+	assert.Equal(t, wantDefault, getLoadExecutorThreads())
+	require.NoError(t, pt.Save(key, ratio))
 	require.NoError(t, pt.Remove(key))
 	assert.Equal(t, wantDefault, getLoadExecutorThreads())
 	require.NoError(t, pt.Save(key, "1"))
@@ -202,7 +205,7 @@ func TestQueryNodeAsyncLoadThreadPoolConfigSerializesUpdates(t *testing.T) {
 	require.True(t, updated)
 	assert.False(t, overlap.Load())
 	assert.EqualValues(t, 2, calls.Load())
-	assert.EqualValues(t, 2*hardware.GetCPUNum(), lastThreads.Load())
+	assert.EqualValues(t, pt.QueryNodeCfg.AsyncLoadExecutorSize(), lastThreads.Load())
 }
 
 func TestQueryNodeLoadConfigInvalidLimitsStayBounded(t *testing.T) {
