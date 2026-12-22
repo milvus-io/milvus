@@ -5290,3 +5290,30 @@ func TestGarbageCollector_DeletingScanSkipsReusedSnapshotID(t *testing.T) {
 	require.Equal(t, current.Name, persisted.GetName())
 	require.Equal(t, current.State, persisted.GetState())
 }
+
+func TestRestoreCollectionGCBeforeSegmentRegistration(t *testing.T) {
+	ctx := t.Context()
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
+	store := metacache.NewMetaStore(catalog)
+	m := &meta.Meta{Ctx: ctx, Catalog: catalog, MetaStore: store, ChannelSync: meta.NewChannelSync()}
+	gc := NewGarbageCollector(m, nil, GcOption{})
+	t.Cleanup(gc.Close)
+	const channel = "cluster-id-rootcoord-dm_0_123v0"
+	pos := &msgpb.MsgPosition{ChannelName: channel, Timestamp: 7}
+	require.NoError(t, catalog.Update(ctx, metastore.SaveChannelCheckpoint(channel, pos)))
+	store.LoadChannelCheckpoints(map[string]*msgpb.MsgPosition{channel: pos})
+	l0 := meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 3, CollectionID: 123, InsertChannel: channel, Level: datapb.SegmentLevel_L0, Compacted: true})
+	for _, state := range []etcdpb.CollectionState{etcdpb.CollectionState_CollectionRestoring, etcdpb.CollectionState_CollectionRestoreFailed, etcdpb.CollectionState_CollectionDropping} {
+		store.PutCollection(&metacache.CollectionInfo{ID: 123, State: state})
+		require.True(t, store.GcConfirm(ctx, 123, -1), "no segment is registered")
+		gc.RecycleChannelCPMeta(ctx, nil)
+		keep := state != etcdpb.CollectionState_CollectionDropping
+		require.Equal(t, keep, gc.fileProtection().retainsL0(l0))
+		_, ok := store.GetChannelCheckpoints()[channel]
+		require.Equal(t, keep, ok, state.String())
+		persisted, err := metastore.ListChannelCheckpoints(ctx, catalog)
+		require.NoError(t, err)
+		_, ok = persisted[channel]
+		require.Equal(t, keep, ok, state.String())
+	}
+}

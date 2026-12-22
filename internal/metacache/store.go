@@ -61,8 +61,8 @@ import (
 type CollectionInfo struct {
 	ID     int64
 	Schema *schemapb.CollectionSchema
-	// State is Created or Dropping. A Dropping collection stays visible
-	// until RootCoord removes it.
+	// State distinguishes live collections, both unavailable restore states
+	// and tombstones awaiting removal.
 	State etcdpb.CollectionState
 	// Partitions lists Created partitions only; DroppingPartitions lists
 	// the ones dropped but not yet removed.
@@ -97,9 +97,23 @@ type DatabaseInfo struct {
 	Properties []*commonpb.KeyValuePair
 }
 
-// IsCreated reports whether the collection is live, i.e. not being dropped.
+// IsCreated reports whether the collection is publicly visible.
 func (c *CollectionInfo) IsCreated() bool {
 	return c != nil && c.State == etcdpb.CollectionState_CollectionCreated
+}
+
+func (c *CollectionInfo) IsRestoring() bool {
+	return c != nil && c.State == etcdpb.CollectionState_CollectionRestoring
+}
+
+func (c *CollectionInfo) IsRestoreFailed() bool {
+	return c != nil && c.State == etcdpb.CollectionState_CollectionRestoreFailed
+}
+
+// IsDropped is the GC predicate for an authoritative collection view.
+// An unpublished restore still owns its checkpoints and local data.
+func (c *CollectionInfo) IsDropped() bool {
+	return c == nil || c.State == etcdpb.CollectionState_CollectionDropping || c.State == etcdpb.CollectionState_CollectionDropped
 }
 
 // LivePartitionID returns the ID of the Created partition named name. It

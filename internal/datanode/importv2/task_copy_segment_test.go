@@ -315,7 +315,7 @@ func TestCopySegmentTask_CleanupUsesTargetManager(t *testing.T) {
 	assert.Empty(t, task.(*CopySegmentTask).copiedFiles)
 	copyTask := manager.Get(task.GetTaskID()).(*CopySegmentTask)
 	assert.Len(t, copyTask.copiedFiles, 1)
-	copyTask.CleanupCopiedFiles()
+	assert.NoError(t, copyTask.CleanupCopiedFiles())
 
 	assert.Empty(t, sourceRemovedFiles)
 	assert.Len(t, targetRemovedFiles, 1)
@@ -736,10 +736,15 @@ func TestCopySegmentTask_CleanupCopiedFiles(t *testing.T) {
 			manager, original := newTask(targetCM)
 			manager.Update(original.GetTaskID(), UpdateCopiedFiles(files))
 			task := manager.Get(original.GetTaskID()).(*CopySegmentTask)
-			assert.NotPanics(t, task.CleanupCopiedFiles)
+			err := task.CleanupCopiedFiles()
+			if scenario == "remove failure" {
+				assert.ErrorContains(t, err, "cleanup failed")
+			} else {
+				assert.NoError(t, err)
+			}
 			switch scenario {
 			case "repeat":
-				task.CleanupCopiedFiles()
+				assert.NoError(t, task.CleanupCopiedFiles())
 				assert.Equal(t, 2, calls)
 			case "empty":
 				assert.Zero(t, calls)
@@ -775,7 +780,7 @@ func TestCopySegmentTask_CleanupCopiedFiles(t *testing.T) {
 				}
 				manager.Update(task.GetTaskID(), UpdateCopiedFiles(append([]string{lob, otherPartitionLOB, lob}, private...)))
 				task = manager.Get(task.GetTaskID()).(*CopySegmentTask)
-				task.CleanupCopiedFiles()
+				assert.NoError(t, task.CleanupCopiedFiles())
 				assert.Equal(t, private, removed)
 				assert.Len(t, task.copiedFiles, 7, "cleanup must not mutate the manager-owned file list")
 			})
@@ -791,7 +796,7 @@ func TestCopySegmentTask_CleanupCopiedFiles(t *testing.T) {
 			}).Build().UnPatch()
 		manager, task := newTask(targetCM)
 		manager.Update(task.GetTaskID(), UpdateCopiedFiles([]string{"files/insert_log/444/555/lobs/101/_data/shared.vx"}))
-		manager.Get(task.GetTaskID()).(*CopySegmentTask).CleanupCopiedFiles()
+		assert.NoError(t, manager.Get(task.GetTaskID()).(*CopySegmentTask).CleanupCopiedFiles())
 	})
 
 	t.Run("failed task preserves completed task's shared LOB", func(t *testing.T) {
@@ -818,7 +823,7 @@ func TestCopySegmentTask_CleanupCopiedFiles(t *testing.T) {
 		manager.Update(1001, UpdateCopiedFiles([]string{lobPaths[1], private}), UpdateState(datapb.ImportTaskStateV2_Failed))
 		failed := manager.Get(1001).(*CopySegmentTask)
 		for i := 0; i < 2; i++ {
-			failed.CleanupCopiedFiles()
+			assert.NoError(t, failed.CleanupCopiedFiles())
 			exists, err := cm.Exist(ctx, lobPaths[0])
 			assert.NoError(t, err)
 			assert.True(t, exists)

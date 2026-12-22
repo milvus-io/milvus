@@ -34,6 +34,9 @@ import (
 // createSnapshotV2AckCallback handles the callback for CreateSnapshot DDL message.
 // The primary allocates the ID. Legacy messages allocate locally in the manager.
 func (c *Callbacks) CreateSnapshotV2AckCallback(ctx context.Context, result message.BroadcastResultCreateSnapshotMessageV2) error {
+	if skip, err := c.checkRestoreDDL(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType()); skip || err != nil {
+		return err
+	}
 	header := result.Message.Header()
 	log := mlog.With(
 		mlog.FieldCollectionID(header.CollectionId),
@@ -80,6 +83,9 @@ func (c *Callbacks) CreateSnapshotV2AckCallback(ctx context.Context, result mess
 // DropSnapshotV2AckCallback retires the exact generation. A replica can have
 // local readers even though the primary checked its pins before broadcasting.
 func (c *Callbacks) DropSnapshotV2AckCallback(ctx context.Context, result message.BroadcastResultDropSnapshotMessageV2) error {
+	if skip, err := c.checkRestoreDDL(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType()); skip || err != nil {
+		return err
+	}
 	header := result.Message.Header()
 	log := mlog.With(
 		mlog.String("snapshotName", header.Name),
@@ -131,6 +137,9 @@ func (c *Callbacks) RestoreSnapshotV2AckCallback(ctx context.Context, result mes
 		return nil
 	}
 	header := result.Message.Header()
+	if skip, err := c.checkRestoreDDL(ctx, header.GetCollectionId(), result.Message.MessageType()); skip || err != nil {
+		return err
+	}
 	log := mlog.With(
 		mlog.String("snapshotName", header.SnapshotName),
 		mlog.FieldCollectionID(header.CollectionId),

@@ -1944,7 +1944,7 @@ func TestDeriveSnapshotSourceRootURI_ByLayout(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := deriveSnapshotSourceRootURI(tt.location, tt.layout)
+			got, err := DeriveSnapshotSourceRootURI(tt.location, tt.layout)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
 		})
@@ -2773,7 +2773,7 @@ func (s *CopySegmentTaskSuite) TestSyncCopySegmentTask_ForeignManifestIndexEntry
 
 	err := SyncCopySegmentTask(context.TODO(), task, resp, copyMeta, m, testCopyIndexMeta(m))
 	s.Require().Error(err)
-	s.ErrorIs(err, merr.ErrServiceInternal)
+	s.ErrorIs(err, merr.ErrDataIntegrity)
 	s.Contains(err.Error(), "2001", "the error must name the segment")
 	s.Contains(err.Error(), "5001", "the error must name the foreign index ID")
 
@@ -3126,6 +3126,25 @@ func TestLoadCopySnapshotKeepsPinnedGeneration(t *testing.T) {
 		return &snapshotstorage.SnapshotData{SnapshotInfo: &datapb.SnapshotInfo{Id: 10}}, nil
 	}).Build()
 	defer byPin.UnPatch()
+	generation := int64(10)
+	byID := mockey.Mock((*snapshotReadTarget).ReadSnapshotDataByID).To(func(_ *snapshotReadTarget, _ context.Context, collectionID int64, name string, segments bool, id int64) (*snapshotstorage.SnapshotData, error) {
+		require.EqualValues(t, 1, collectionID)
+		require.Equal(t, "cut", name)
+		require.True(t, segments)
+		require.EqualValues(t, 10, id)
+		return &snapshotstorage.SnapshotData{SnapshotInfo: &datapb.SnapshotInfo{Id: generation}}, nil
+	}).Build()
+	defer byID.UnPatch()
+	exact := &Job{CopySegmentJob: &datapb.CopySegmentJob{JobId: 12, SourceCollectionId: 1, SnapshotName: "cut", PinId: 901, SnapshotId: 10}, SnapshotCache: &CopySegmentSnapshotCache{}}
+	data, err := loadCopySnapshot(ctx, exact, source, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 10, data.SnapshotInfo.GetId())
+	generation = 11
+	exact.SnapshotCache = &CopySegmentSnapshotCache{}
+	_, err = loadCopySnapshot(ctx, exact, source, nil)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.Zero(t, byPin.Times())
+	require.Zero(t, byName.Times())
 	load := func(pinID int64) (*snapshotstorage.SnapshotData, error) {
 		job := &Job{
 			CopySegmentJob: &datapb.CopySegmentJob{JobId: 12, SourceCollectionId: 1, SnapshotName: "cut", PinId: pinID},

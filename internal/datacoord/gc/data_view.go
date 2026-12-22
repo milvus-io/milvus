@@ -60,7 +60,7 @@ func (p *fileGCProtection) retainsL0(seg *meta.SegmentInfo) bool {
 	}
 	floor, ok := p.MinRetainedTransformStarts[seg.GetInsertChannel()]
 	if !ok {
-		return p.gc.Meta.GetCollection(seg.GetCollectionID()).IsCreated()
+		return !p.gc.Meta.GetCollection(seg.GetCollectionID()).IsDropped()
 	}
 	end := meta.SegmentEffectiveDmlTs(seg.SegmentInfo)
 	return end == 0 || end > floor

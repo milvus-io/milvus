@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -38,11 +39,14 @@ import (
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metastore"
 	datacatalog "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
+	rootcatalog "github.com/milvus-io/milvus/internal/metastore/kv/rootcoord"
 	streamingcatalog "github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
@@ -60,7 +64,7 @@ type snapshotReplica struct {
 func newSnapshotReplica(t *testing.T, ctx context.Context) *snapshotReplica {
 	t.Helper()
 	port := strconv.Itoa(funcutil.GetAvailablePort())
-	c := cluster.NewMiniClusterV3(ctx, cluster.WithMetricsPorts(), cluster.WithExtraEnv(map[string]string{
+	c := cluster.NewMiniClusterV3(ctx, cluster.WithMetricsPorts(), cluster.WithQueryAndStreamingOnProxy(), cluster.WithExtraEnv(map[string]string{
 		"PROXY_PORT": port, "PROXY_INTERNALPORT": strconv.Itoa(funcutil.GetAvailablePort()),
 		"ROOTCOORD_PORT":        strconv.Itoa(funcutil.GetAvailablePort()),
 		"DATACOORD_GC_INTERVAL": "2", "COMMON_SESSION_TTL": "10",
@@ -319,4 +323,410 @@ func TestSnapshotReplicationWithPinnedSecondary(t *testing.T) {
 	status, err = b.MilvusClient.DropSnapshot(ctx, drop)
 	require.NoError(t, merr.CheckRPCCall(status, err))
 	a.waitForGeneration(t, ctx, successor.GetId(), datapb.SnapshotState_SnapshotStateUnknown)
+}
+
+func (r *snapshotReplica) insertRestoreRows(t *testing.T, ctx context.Context, collection, partition string, start int64, count int) {
+	t.Helper()
+	response, err := r.MilvusClient.Insert(ctx, &milvuspb.InsertRequest{
+		CollectionName: collection, PartitionName: partition, NumRows: uint32(count),
+		FieldsData: []*schemapb.FieldData{integration.NewInt64FieldDataWithStart(integration.Int64Field, count, start), integration.NewFloatVectorFieldData(integration.FloatVecField, count, 8)},
+	})
+	require.NoError(t, merr.CheckRPCCall(response, err))
+	require.EqualValues(t, count, response.GetInsertCnt())
+}
+
+func (r *snapshotReplica) createRestoreSource(t *testing.T, ctx context.Context, collection, name string) *datapb.SnapshotInfo {
+	t.Helper()
+	schema, err := proto.Marshal(integration.ConstructSchema(collection, 8, false))
+	require.NoError(t, err)
+	status, err := r.MilvusClient.CreateCollection(ctx, &milvuspb.CreateCollectionRequest{CollectionName: collection, Schema: schema, ShardsNum: 2})
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	status, err = r.MilvusClient.CreatePartition(ctx, &milvuspb.CreatePartitionRequest{CollectionName: collection, PartitionName: "extra"})
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	status, err = r.MilvusClient.CreateIndex(ctx, &milvuspb.CreateIndexRequest{CollectionName: collection, FieldName: integration.FloatVecField, IndexName: "by_vector", ExtraParams: integration.ConstructIndexParam(8, integration.IndexFaissIDMap, metric.L2)})
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	r.insertRestoreRows(t, ctx, collection, "_default", 1, 256)
+	r.insertRestoreRows(t, ctx, collection, "extra", 257, 256)
+	flushed, err := r.MilvusClient.Flush(ctx, &milvuspb.FlushRequest{CollectionNames: []string{collection}})
+	require.NoError(t, merr.CheckRPCCall(flushed, err))
+	require.Eventually(t, func() bool {
+		resp, err := r.MilvusClient.GetFlushState(ctx, &milvuspb.GetFlushStateRequest{CollectionName: collection, SegmentIDs: flushed.GetFlushCollSegIDs()[collection].GetData(), FlushTs: flushed.GetCollFlushTs()[collection]})
+		return merr.CheckRPCCall(resp, err) == nil && resp.GetFlushed()
+	}, time.Minute, 200*time.Millisecond)
+	deleted, err := r.MilvusClient.Delete(ctx, &milvuspb.DeleteRequest{CollectionName: collection, Expr: integration.Int64Field + " in [3, 4, 301, 302]"})
+	require.NoError(t, merr.CheckRPCCall(deleted, err))
+	require.EqualValues(t, 4, deleted.GetDeleteCnt())
+	created, err := r.MilvusClient.CreateSnapshot(ctx, &milvuspb.CreateSnapshotRequest{CollectionName: collection, Name: name})
+	require.NoError(t, merr.CheckRPCCall(created, err))
+	info := r.waitForGeneration(t, ctx, 0, datapb.SnapshotState_SnapshotStateCommitted)
+	require.Equal(t, name, info.GetName())
+	return info
+}
+
+func (r *snapshotReplica) verifyRestoreRecipe(t *testing.T, ctx context.Context, snapshotID int64) *datapb.SnapshotInfo {
+	t.Helper()
+	info := r.waitForGeneration(t, ctx, snapshotID, datapb.SnapshotState_SnapshotStateCommitted)
+	data, err := snapshotstorage.NewSnapshotReader(r.ChunkManager).ReadSnapshot(ctx, info.GetS3Location(), true)
+	require.NoError(t, err)
+	require.True(t, info.GetReplicable())
+	require.Len(t, data.Collection.GetPartitions(), 2)
+	require.Len(t, data.Collection.GetVirtualChannelNames(), 2)
+	require.Len(t, data.Indexes, 1)
+	var deletes, baseRows int64
+	for _, segment := range data.Segments {
+		require.Contains(t, segment.GetChannelName(), r.RootPath())
+		if segment.GetSegmentLevel() == datapb.SegmentLevel_L0 {
+			require.NotEmpty(t, segment.GetDeltalogs())
+			deletes++
+		} else {
+			require.NotEmpty(t, segment.GetManifestPath())
+			baseRows += segment.GetNumOfRows()
+		}
+	}
+	require.Positive(t, deletes)
+	require.EqualValues(t, 512, baseRows)
+	t.Logf("cluster %s generation %d has %d base rows and %d L0 segments", r.RootPath(), snapshotID, baseRows, deletes)
+	return info
+}
+
+func (r *snapshotReplica) restore(t *testing.T, ctx context.Context, source, snapshot, target string) int64 {
+	t.Helper()
+	response, err := r.MilvusClient.RestoreSnapshot(ctx, &milvuspb.RestoreSnapshotRequest{Name: snapshot, CollectionName: source, TargetCollectionName: target})
+	require.NoError(t, merr.CheckRPCCall(response, err))
+	require.Positive(t, response.GetJobId())
+	t.Logf("cluster %s restore %s into %s job %d", r.RootPath(), snapshot, target, response.GetJobId())
+	return response.GetJobId()
+}
+
+func (r *snapshotReplica) waitRestoreJob(t *testing.T, ctx context.Context, jobID int64, want datapb.CopySegmentJobState) *datapb.CopySegmentJob {
+	t.Helper()
+	var result *datapb.CopySegmentJob
+	require.Eventually(t, func() bool {
+		rows, err := metastore.ListValues[*datapb.CopySegmentJob](ctx, r.catalog, metastore.CopySegmentJobType, nil)
+		if err != nil {
+			return false
+		}
+		for _, job := range rows {
+			if job.GetJobId() == jobID {
+				result = job
+				return job.GetState() == want || job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed
+			}
+		}
+		return false
+	}, 90*time.Second, 200*time.Millisecond, "cluster %s job %d expected %s", r.RootPath(), jobID, want)
+	require.Equal(t, want, result.GetState(), result.GetReason())
+	require.True(t, result.GetCreatesCollection())
+	require.Equal(t, jobID, result.GetPinId())
+	for source, target := range result.GetChannelMapping() {
+		require.Contains(t, source, r.RootPath())
+		require.Contains(t, target, r.RootPath())
+		_, _, sourceIdx, err := funcutil.ParseVChannel(source)
+		require.NoError(t, err)
+		_, _, targetIdx, err := funcutil.ParseVChannel(target)
+		require.NoError(t, err)
+		require.Equal(t, sourceIdx, targetIdx)
+	}
+	t.Logf("cluster %s restore job %d snapshot %d collection %d %s %s", r.RootPath(), jobID, result.GetSnapshotId(), result.GetCollectionId(), want, result.GetReason())
+	return result
+}
+
+func (r *snapshotReplica) waitRestoreCollection(t *testing.T, ctx context.Context, id int64, state etcdpb.CollectionState) {
+	t.Helper()
+	key := path.Join(r.RootPath(), "meta", rootcatalog.BuildCollectionKey(util.DefaultDBID, id))
+	require.Eventually(t, func() bool {
+		response, err := r.EtcdCli.Get(ctx, key)
+		if err != nil {
+			return false
+		}
+		if len(response.Kvs) == 0 {
+			return state == etcdpb.CollectionState_CollectionDropping
+		}
+		info := &etcdpb.CollectionInfo{}
+		if proto.Unmarshal(response.Kvs[0].Value, info) != nil {
+			return false
+		}
+		// DropCollection publishes a tombstone immediately. The periodic
+		// sweeper may remove it only after segment GC confirms retirement.
+		if state == etcdpb.CollectionState_CollectionDropping && info.GetState() == etcdpb.CollectionState_CollectionDropped {
+			return true
+		}
+		return info.GetState() == state
+	}, time.Minute, 200*time.Millisecond, "cluster %s collection %d expected %s", r.RootPath(), id, state)
+}
+
+func (r *snapshotReplica) waitRestoreRows(t *testing.T, ctx context.Context, collection string, count int64) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		resp, err := r.MilvusClient.Query(ctx, &milvuspb.QueryRequest{CollectionName: collection, OutputFields: []string{"count(*)"}, ConsistencyLevel: commonpb.ConsistencyLevel_Eventually})
+		if merr.CheckRPCCall(resp, err) != nil || len(resp.GetFieldsData()) != 1 {
+			return false
+		}
+		return slices.Equal(resp.GetFieldsData()[0].GetScalars().GetLongData().GetData(), []int64{count})
+	}, 90*time.Second, 500*time.Millisecond, "cluster %s collection %s expected %d rows", r.RootPath(), collection, count)
+	resp, err := r.MilvusClient.Query(ctx, &milvuspb.QueryRequest{CollectionName: collection, Expr: integration.Int64Field + " in [2, 3, 4, 301, 302, 303]", OutputFields: []string{integration.Int64Field}, ConsistencyLevel: commonpb.ConsistencyLevel_Eventually})
+	require.NoError(t, merr.CheckRPCCall(resp, err))
+	require.Len(t, resp.GetFieldsData(), 1)
+	require.ElementsMatch(t, []int64{2, 303}, resp.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+	t.Logf("cluster %s query %s verified %d rows and cross-partition deletes", r.RootPath(), collection, count)
+}
+
+func TestRestoreSnapshotReplication(t *testing.T) {
+	paramtable.Init()
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
+	t.Cleanup(cancel)
+	a, b := newSnapshotReplica(t, ctx), newSnapshotReplica(t, ctx)
+	configureSnapshotReplication(t, ctx, a, b)
+	const source, name, target = "restore_source", "restore_cut", "restore_target"
+	info := a.createRestoreSource(t, ctx, source, name)
+	both := []*snapshotReplica{a, b}
+	for _, r := range both {
+		local := r.verifyRestoreRecipe(t, ctx, info.GetId())
+		rejected, err := r.MilvusClient.RestoreExternalSnapshot(ctx, &milvuspb.RestoreExternalSnapshotRequest{
+			TargetCollectionName: target, SnapshotMetadataUri: local.GetS3Location(),
+		})
+		reason := merr.CheckRPCCall(rejected, err)
+		require.ErrorIs(t, reason, merr.ErrOperationNotSupported)
+		require.ErrorContains(t, reason, "external snapshot restore is not supported on a replicating cluster")
+		require.Zero(t, rejected.GetJobId())
+	}
+	a.insertRestoreRows(t, ctx, source, "extra", 513, 10)
+	id := a.restore(t, ctx, source, name, target)
+	var collectionID int64
+	for _, r := range both {
+		job := r.waitRestoreJob(t, ctx, id, datapb.CopySegmentJobState_CopySegmentJobCompleted)
+		require.Equal(t, info.GetId(), job.GetSnapshotId())
+		require.Len(t, job.GetChannelMapping(), 2)
+		if collectionID == 0 {
+			collectionID = job.GetCollectionId()
+		}
+		require.Equal(t, collectionID, job.GetCollectionId())
+		r.waitRestoreCollection(t, ctx, collectionID, etcdpb.CollectionState_CollectionCreated)
+		indexes, err := r.MilvusClient.DescribeIndex(ctx, &milvuspb.DescribeIndexRequest{CollectionName: target, IndexName: "by_vector"})
+		require.NoError(t, merr.CheckRPCCall(indexes, err))
+		require.Len(t, indexes.GetIndexDescriptions(), 1)
+		partitions, err := r.MilvusClient.ShowPartitions(ctx, &milvuspb.ShowPartitionsRequest{CollectionName: target})
+		require.NoError(t, merr.CheckRPCCall(partitions, err))
+		require.ElementsMatch(t, []string{"_default", "extra"}, partitions.GetPartitionNames())
+	}
+	status, err := a.MilvusClient.LoadCollection(ctx, &milvuspb.LoadCollectionRequest{CollectionName: target})
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	for _, r := range both {
+		r.waitRestoreRows(t, ctx, target, 508)
+	}
+	status, err = a.MilvusClient.CreatePartition(ctx, &milvuspb.CreatePartitionRequest{CollectionName: target, PartitionName: "after_restore"})
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	a.insertRestoreRows(t, ctx, target, "after_restore", 600, 8)
+	for _, r := range both {
+		r.waitRestoreRows(t, ctx, target, 516)
+	}
+	configureSnapshotReplication(t, ctx, b, a)
+	status, err = b.MilvusClient.CreatePartition(ctx, &milvuspb.CreatePartitionRequest{CollectionName: target, PartitionName: "after_switch"})
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	b.insertRestoreRows(t, ctx, target, "after_switch", 700, 4)
+	for _, r := range both {
+		r.waitRestoreRows(t, ctx, target, 520)
+	}
+	status, err = b.MilvusClient.DropCollection(ctx, &milvuspb.DropCollectionRequest{CollectionName: target})
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	for _, r := range both {
+		r.waitRestoreCollection(t, ctx, collectionID, etcdpb.CollectionState_CollectionDropping)
+	}
+
+	// After switchover the new primary can restore the same generation.
+	// Leave the replica mid-copy when DropSnapshot retires that generation,
+	// then force-promote it. The job must finish using its local pin alone.
+	const resumed = "restore_after_switch"
+	require.NoError(t, a.DefaultDataNode().Stop())
+	next := b.restore(t, ctx, source, name, resumed)
+	active := a.waitRestoreJob(t, ctx, next, datapb.CopySegmentJobState_CopySegmentJobExecuting)
+	require.Equal(t, info.GetId(), active.GetSnapshotId())
+	a.waitRestorePin(t, ctx, info.GetId(), next, true)
+	b.waitRestoreJob(t, ctx, next, datapb.CopySegmentJobState_CopySegmentJobCompleted)
+	b.waitRestorePin(t, ctx, info.GetId(), next, false)
+	status, err = b.MilvusClient.DropSnapshot(ctx, &milvuspb.DropSnapshotRequest{CollectionName: source, Name: name})
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	retired := a.waitForGeneration(t, ctx, info.GetId(), datapb.SnapshotState_SnapshotStateDeleting)
+	require.Equal(t, []int64{next}, retired.GetPinIds())
+	a.forcePromote(t, ctx)
+	a.Reset() // Restart the copy worker while retaining the colocated Proxy roles.
+	a.waitRestoreJob(t, ctx, next, datapb.CopySegmentJobState_CopySegmentJobCompleted)
+	a.waitForGeneration(t, ctx, info.GetId(), datapb.SnapshotState_SnapshotStateUnknown)
+	status, err = a.MilvusClient.LoadCollection(ctx, &milvuspb.LoadCollectionRequest{CollectionName: resumed})
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	a.waitRestoreRows(t, ctx, resumed, 508)
+}
+
+func (r *snapshotReplica) forcePromote(t *testing.T, ctx context.Context) {
+	t.Helper()
+	status, err := r.MilvusClient.UpdateReplicateConfiguration(ctx, &milvuspb.UpdateReplicateConfigurationRequest{
+		ReplicateConfiguration: &commonpb.ReplicateConfiguration{Clusters: []*commonpb.MilvusCluster{r.config}}, ForcePromote: true,
+	})
+	require.NoError(t, merr.CheckRPCCall(status, err))
+}
+
+func (r *snapshotReplica) waitRestorePin(t *testing.T, ctx context.Context, generation, jobID int64, pinned bool) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		snapshots, err := metastore.ListValues[*datapb.SnapshotInfo](ctx, r.catalog, metastore.SnapshotType, nil)
+		if err != nil {
+			return false
+		}
+		for _, info := range snapshots {
+			if info.GetId() == generation {
+				return slices.Contains(info.GetPinIds(), jobID) == pinned
+			}
+		}
+		return false
+	}, time.Minute, 200*time.Millisecond, "cluster %s generation %d job %d pinned=%v", r.RootPath(), generation, jobID, pinned)
+}
+
+func (r *snapshotReplica) waitRestoreAbort(t *testing.T, ctx context.Context, job *datapb.CopySegmentJob) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		tasks, err := metastore.ListValues[*datapb.CopySegmentTask](ctx, r.catalog, metastore.CopySegmentTaskType, nil)
+		if err != nil {
+			return false
+		}
+		for _, task := range tasks {
+			if task.GetJobId() == job.GetJobId() && task.GetState() != datapb.CopySegmentTaskState_CopySegmentTaskFailed {
+				return false
+			}
+		}
+		segments, err := metastore.ListValues[*datapb.SegmentInfo](ctx, r.catalog, metastore.SegmentType, nil)
+		if err != nil {
+			return false
+		}
+		for _, seg := range segments {
+			if seg.GetCollectionID() == job.GetCollectionId() && (seg.GetState() != commonpb.SegmentState_Dropped || seg.GetIsImporting()) {
+				return false
+			}
+		}
+		return true
+	}, time.Minute, 200*time.Millisecond, "cluster %s job %d abandoned work is still live", r.RootPath(), job.GetJobId())
+	r.waitRestorePin(t, ctx, job.GetSnapshotId(), job.GetJobId(), false)
+}
+
+func TestRestoreSnapshotDropAndReuse(t *testing.T) {
+	paramtable.Init()
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
+	t.Cleanup(cancel)
+	a, b := newSnapshotReplica(t, ctx), newSnapshotReplica(t, ctx)
+	configureSnapshotReplication(t, ctx, a, b)
+	const source, name, target = "abort_source", "abort_cut", "reusable"
+	info := a.createRestoreSource(t, ctx, source, name)
+	both := []*snapshotReplica{a, b}
+	// Stop only the copy workers owned by these temporary clusters. Wait for
+	// durable tasks on both sides before dropping the still-invisible target.
+	for _, r := range both {
+		r.verifyRestoreRecipe(t, ctx, info.GetId())
+		require.NoError(t, r.DefaultDataNode().Stop())
+	}
+	original := a.restore(t, ctx, source, name, target)
+	for _, r := range both {
+		job := r.waitRestoreJob(t, ctx, original, datapb.CopySegmentJobState_CopySegmentJobExecuting)
+		r.waitRestorePin(t, ctx, info.GetId(), original, true)
+		r.waitRestoreCollection(t, ctx, job.GetCollectionId(), etcdpb.CollectionState_CollectionRestoring)
+		visible, err := r.MilvusClient.HasCollection(ctx, &milvuspb.HasCollectionRequest{CollectionName: target})
+		require.NoError(t, merr.CheckRPCCall(visible, err))
+		require.False(t, visible.GetValue())
+	}
+	status, err := a.MilvusClient.DropCollection(ctx, &milvuspb.DropCollectionRequest{CollectionName: target})
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	replacement := a.restore(t, ctx, source, name, target)
+	require.NotEqual(t, original, replacement)
+	for _, r := range both {
+		terminated := r.waitRestoreJob(t, ctx, original, datapb.CopySegmentJobState_CopySegmentJobFailed)
+		require.Contains(t, terminated.GetReason(), "target collection dropped")
+		r.waitRestoreAbort(t, ctx, terminated)
+		next := r.waitRestoreJob(t, ctx, replacement, datapb.CopySegmentJobState_CopySegmentJobExecuting)
+		require.NotEqual(t, terminated.GetCollectionId(), next.GetCollectionId())
+		r.waitRestorePin(t, ctx, info.GetId(), replacement, true)
+	}
+	// Both jobs are already durable, but neither copy has yet completed.
+	configureSnapshotReplication(t, ctx, b, a)
+	for _, r := range both {
+		r.AddDataNode()
+	}
+	for _, r := range both {
+		r.waitRestoreJob(t, ctx, replacement, datapb.CopySegmentJobState_CopySegmentJobCompleted)
+		r.waitRestorePin(t, ctx, info.GetId(), replacement, false)
+	}
+	status, err = b.MilvusClient.LoadCollection(ctx, &milvuspb.LoadCollectionRequest{CollectionName: target})
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	for _, r := range both {
+		r.waitRestoreRows(t, ctx, target, 508)
+	}
+}
+
+// Corrupt only the test replica's top-level snapshot metadata. Restore the
+// original bytes immediately after the callback has persisted its failed job.
+func (r *snapshotReplica) corruptRestoreRecipe(t *testing.T, ctx context.Context, info *datapb.SnapshotInfo) func() {
+	t.Helper()
+	key := snapshotstorage.NormalizeSnapshotObjectPath(info.GetS3Location())
+	require.True(t, strings.HasPrefix(key, r.RootPath()+"/"), "unexpected test object %q", key)
+	original, err := r.ChunkManager.Read(ctx, key)
+	require.NoError(t, err)
+	restored := false
+	restore := func() {
+		if !restored {
+			require.NoError(t, r.ChunkManager.Write(ctx, key, original))
+			restored = true
+		}
+	}
+	t.Cleanup(restore)
+	require.NoError(t, r.ChunkManager.Write(ctx, key, []byte("invalid snapshot metadata")))
+	return restore
+}
+
+func TestRestoreSnapshotFailedSecondary(t *testing.T) {
+	paramtable.Init()
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
+	t.Cleanup(cancel)
+	a, b := newSnapshotReplica(t, ctx), newSnapshotReplica(t, ctx)
+	configureSnapshotReplication(t, ctx, a, b)
+	const source, name, target = "failure_source", "failure_cut", "failed_target"
+	info := a.createRestoreSource(t, ctx, source, name)
+	secondary := b.verifyRestoreRecipe(t, ctx, info.GetId())
+	require.NotEqual(t, info.GetS3Location(), secondary.GetS3Location())
+	failSecondary := func() int64 {
+		repair := b.corruptRestoreRecipe(t, ctx, secondary)
+		jobID := a.restore(t, ctx, source, name, target)
+		failed := b.waitRestoreJob(t, ctx, jobID, datapb.CopySegmentJobState_CopySegmentJobFailed)
+		require.NotEmpty(t, failed.GetReason())
+		repair()
+		b.waitRestorePin(t, ctx, info.GetId(), jobID, false)
+		b.waitRestoreCollection(t, ctx, failed.GetCollectionId(), etcdpb.CollectionState_CollectionRestoreFailed)
+		visible, err := b.MilvusClient.HasCollection(ctx, &milvuspb.HasCollectionRequest{CollectionName: target})
+		require.NoError(t, merr.CheckRPCCall(visible, err))
+		require.False(t, visible.GetValue())
+		primary := a.waitRestoreJob(t, ctx, jobID, datapb.CopySegmentJobState_CopySegmentJobCompleted)
+		require.Equal(t, primary.GetCollectionId(), failed.GetCollectionId())
+		return jobID
+	}
+	id := failSecondary()
+	failed := b.waitRestoreJob(t, ctx, id, datapb.CopySegmentJobState_CopySegmentJobFailed)
+	status, err := a.MilvusClient.CreatePartition(ctx, &milvuspb.CreatePartitionRequest{CollectionName: target, PartitionName: "post_failure"})
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	status, err = a.MilvusClient.DropPartition(ctx, &milvuspb.DropPartitionRequest{CollectionName: target, PartitionName: "post_failure"})
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	snap, err := a.MilvusClient.CreateSnapshot(ctx, &milvuspb.CreateSnapshotRequest{CollectionName: target, Name: "post_failure_barrier"})
+	require.NoError(t, merr.CheckRPCCall(snap, err))
+	status, err = a.MilvusClient.DropCollection(ctx, &milvuspb.DropCollectionRequest{CollectionName: target})
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	for _, r := range []*snapshotReplica{a, b} {
+		r.waitRestoreCollection(t, ctx, failed.GetCollectionId(), etcdpb.CollectionState_CollectionDropping)
+	}
+	// A second failed target must remain hidden and droppable even if the
+	// secondary loses its primary and takes over without a planned switch.
+	id = failSecondary()
+	failed = b.waitRestoreJob(t, ctx, id, datapb.CopySegmentJobState_CopySegmentJobFailed)
+	b.forcePromote(t, ctx)
+	state, err := b.MilvusClient.GetRestoreSnapshotState(ctx, &milvuspb.GetRestoreSnapshotStateRequest{JobId: id})
+	require.NoError(t, merr.CheckRPCCall(state, err))
+	require.Equal(t, milvuspb.RestoreSnapshotState_RestoreSnapshotFailed, state.GetInfo().GetState())
+	description, err := b.MilvusClient.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{CollectionName: target})
+	require.ErrorIs(t, merr.CheckRPCCall(description, err), merr.ErrCollectionNotFound)
+	status, err = b.MilvusClient.DropCollection(ctx, &milvuspb.DropCollectionRequest{CollectionName: target})
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	b.waitRestoreCollection(t, ctx, failed.GetCollectionId(), etcdpb.CollectionState_CollectionDropping)
 }

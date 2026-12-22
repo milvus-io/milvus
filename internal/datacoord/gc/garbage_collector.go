@@ -1650,7 +1650,7 @@ func (gc *GarbageCollector) RecycleChannelCPMeta(ctx context.Context, signal <-c
 		}
 		// A Dropping collection counts as dropped here: its checkpoints go as
 		// soon as GcConfirm sees its segment meta removed.
-		if gc.Meta.GetCollection(collectionID).IsCreated() {
+		if !gc.Meta.GetCollection(collectionID).IsDropped() {
 			skippedCnt++
 			continue
 		}
@@ -3166,7 +3166,7 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 
 			// Step 2: if the collection was dropped, cascade-delete orphan
 			// snapshots. A Dropping collection counts as dropped.
-			if gc.Meta.GetCollection(collectionID).IsCreated() {
+			if !gc.Meta.GetCollection(collectionID).IsDropped() {
 				// Collection still exists, not an orphan — expired pins already reaped above.
 				continue
 			}
