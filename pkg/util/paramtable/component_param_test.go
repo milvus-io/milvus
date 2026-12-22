@@ -713,6 +713,22 @@ func TestQueryCoordAutoRelease(t *testing.T) {
 	assert.Equal(t, 10*time.Second, params.AutoReleaseCheckInterval.GetAsDuration(time.Second))
 }
 
+func TestComponentParam_SystemColumnClusteringKeyOptIn(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	params := &ComponentParam{}
+	params.Init(base)
+
+	cfg := &params.CommonCfg
+	assert.True(t, cfg.Stv2SplitSystemColumn.GetAsBool())
+	assert.True(t, cfg.Stv2SystemColumnIncludePK.GetAsBool())
+	assert.True(t, cfg.Stv2SystemColumnIncludePartitionKey.GetAsBool())
+	assert.False(t, cfg.Stv2SystemColumnIncludeClusteringKey.GetAsBool())
+
+	require.NoError(t, params.Save("common.storage.stv2.splitSystemColumn.includeClusteringKey", "true"))
+	assert.True(t, cfg.Stv2SystemColumnIncludeClusteringKey.GetAsBool())
+}
+
 func TestComponentParam_StorageIopsParams(t *testing.T) {
 	params := &ComponentParam{}
 	params.Init(NewBaseTable(SkipRemote(true), SkipEnv(true)))

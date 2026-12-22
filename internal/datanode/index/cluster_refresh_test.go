@@ -620,6 +620,63 @@ func TestClusterRefreshBoundedVectorSplitAndV1V2SelectiveStridedSampling(t *test
 	require.True(t, readAny)
 	require.Equal(t, refreshSplitMaxRowsPerTarget, len(resMap[1]))
 
+	t.Run("publish_scalar_sample", func(t *testing.T) {
+		seg := writeVecSeg(storage.StorageV2, 818, 1024)
+		scope := &clusteringpb.ClusterScope{CollectionId: 10, PartitionId: 20, Channel: "ch", FieldId: 101}
+		prev := &clusteringpb.ClusterStatsSnapshot{
+			FormatVersion: clusterutil.SnapshotFormatVersion, Scope: scope, Version: 1, AnalyzeVersion: 1, DataType: schemapb.DataType_FloatVector,
+			Groups: []*clusteringpb.GroupState{{GroupId: 50, GroupTotalRows: 1024, TotalCentroids: 2}},
+			Spec: &clusteringpb.ClusterStatsSnapshot_Vector{Vector: &clusteringpb.VectorClusterSpec{
+				MetricType: "L2", Dim: 2, NumCentroids: 2, CentroidsFile: "old/centroids.parquet", CentroidsFileSize: 1,
+				HeadIndexFiles: []string{"old/head/index"}, HeadIndexVersion: 1, HeadIndexParams: map[string]string{"index_type": "FLAT"},
+			}},
+		}
+		snap, err := clusterutil.NewSnapshot(prev)
+		require.NoError(t, err)
+		state := &refreshMutableState{
+			isVector: true, dtype: prev.DataType, metricType: "L2", dim: 2, version: 1, nextVer: 2, nextVer32: 2, groups: snap.Metadata().Groups,
+			centroids: []clusterutil.CentroidRow{
+				{GroupID: 50, ClusterLocalID: 1, RowCount: 512, Centroid: []float32{256, 1}},
+				{GroupID: 50, ClusterLocalID: 2, RowCount: 512, Centroid: []float32{768, 1}},
+			},
+		}
+		// A split leaves its parent slots in the head until reclamation. One
+		// is also individually disabled. Neither can receive new assignments.
+		state.groups = append(state.groups, &clusteringpb.GroupState{GroupId: 51, DisableVersion: 2})
+		state.centroids = append(state.centroids,
+			clusterutil.CentroidRow{GroupID: 51, ClusterLocalID: 1, Centroid: []float32{128, 1}},
+			clusterutil.CentroidRow{GroupID: 51, ClusterLocalID: 2, DisableVersion: 2, Centroid: []float32{640, 1}},
+		)
+		prefix := metautil.BuildClusterStatsSnapshotAttemptDir(root, 10, 20, "ch", 101, 1, 2, metautil.NewClusterSnapshotAttemptID())
+		ref := &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 2, Path: prefix + metautil.ClusterSnapshotFile}
+		next, err := task.runRefreshStep4FinalizeAndPublish(ctx, state, snap, prev, ref, prefix, root, schema, schema.Fields[3], map[int64][]*datapb.CompactionSegmentBinlogs{50: {seg}})
+		require.NoError(t, err)
+		require.EqualValues(t, 4, next.GetVector().GetNumCentroids())
+		require.EqualValues(t, 1, next.GetGroups()[1].GetDisabledCentroids())
+		require.Equal(t, 2, state.writableCentroids)
+		require.NoError(t, clusterutil.ValidatePublicationArtifacts(next, prev, ref, root))
+		raw, err := cm.Read(ctx, ref.Path)
+		require.NoError(t, err)
+		stored, err := clusterutil.UnmarshalSnapshot(raw)
+		require.NoError(t, err)
+		vec := stored.Metadata().GetVector()
+		require.Equal(t, prefix+metautil.ClusterScalarSampleFile, vec.GetScalarSampleFile())
+		sample := readScalarSample(t, cm, vec)
+		require.EqualValues(t, 512, sample.NumRows)
+		require.Len(t, sample.FieldsData, 1)
+		require.EqualValues(t, 100, sample.FieldsData[0].FieldId)
+		require.True(t, state.opSeen["score"])
+
+		prefix = metautil.BuildClusterStatsSnapshotAttemptDir(root, 10, 20, "ch", 101, 1, 2, metautil.NewClusterSnapshotAttemptID())
+		ref.Path = prefix + metautil.ClusterSnapshotFile
+		task.cm = &scalarSampleStorageProbe{ChunkManager: cm, failWrite: true}
+		_, err = task.runRefreshStep4FinalizeAndPublish(ctx, state, snap, prev, ref, prefix, root, schema, schema.Fields[3], map[int64][]*datapb.CompactionSegmentBinlogs{50: {seg}})
+		require.ErrorIs(t, err, merr.ErrIoFailed)
+		exists, err := cm.Exist(ctx, ref.Path)
+		require.NoError(t, err)
+		require.False(t, exists)
+	})
+
 	t.Run("missing_mclv_in_step3_fails_closed", func(t *testing.T) {
 		task.cm = cm
 		segMissingMCLV := &datapb.CompactionSegmentBinlogs{

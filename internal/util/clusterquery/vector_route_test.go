@@ -23,14 +23,18 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
+	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -295,19 +299,19 @@ func TestIsClusterSupportedVectorIndexTypeAndDefaultHeadTopK(t *testing.T) {
 		req := buildTestSearchRequest(t, "L2", `{"index_type":"`+supported+`","nprobe":64}`, 10, encodeFP32Vec(1, 0))
 		shape, ok := RequestProbeShape(req)
 		require.True(t, ok, "expected search_params index_type=%s to be supported", supported)
-		require.Zero(t, shape.fixedHeadTopK)
-		require.EqualValues(t, 37, shape.probeCount(5805))
-		require.EqualValues(t, 12, shape.probeCount(12))
+		require.Zero(t, shape.policy.fixed)
+		require.EqualValues(t, 37, shape.probeCount(5805, 0, 1))
+		require.EqualValues(t, 12, shape.probeCount(12, 0, 1))
 	}
 
 	require.NoError(t, pt.Save(pt.DataCoordCfg.ClusterIndexVectorHeadTopK.Key, "48"))
 	shape48, ok := RequestProbeShape(buildTestSearchRequest(t, "L2", `{"ef": 128}`, 10, encodeFP32Vec(1, 0)))
 	require.True(t, ok)
-	require.EqualValues(t, 48, shape48.probeCount(1000))
+	require.EqualValues(t, 48, shape48.probeCount(1000, 0, 1))
 
 	// Zero selects adaptive probing.
 	require.NoError(t, pt.Save(pt.DataCoordCfg.ClusterIndexVectorHeadTopK.Key, "0"))
-	require.Zero(t, runtimeRoutingConfig().fixedHeadTopK)
+	require.Zero(t, runtimeRoutingConfig().policy.fixed)
 
 	for _, blacklisted := range []string{
 		"", "   ", "FLAT", "flat", "BIN_FLAT", "BINFLAT", "SVS_FLAT",
@@ -535,4 +539,524 @@ func TestLargeNq16384Times500SegmentsSparseCSRStaysCompactWithoutSlotCircuitBrea
 	}
 	require.Less(t, defaultWire, 2<<20)
 
+	// 2. Hook mode: per-query Topks & SearchBudgets stay < 4 MiB total wire.
+	paramtable.Init()
+	pt := paramtable.Get()
+	require.NoError(t, pt.Save(pt.AutoIndexConfig.Enable.Key, "true"))
+	t.Cleanup(func() {
+		pt.Reset(pt.AutoIndexConfig.Enable.Key)
+		optimizers.SetActiveClusterRouteHook(nil)
+	})
+	optimizers.SetActiveClusterRouteHook(&testClusterHeadHook{
+		testClusterRouteHook: &testClusterRouteHook{
+			planSegFn: func(_ map[string]any, _ []extension.ClusterProbedCentroid, cands []extension.ClusterSegmentMCCC) ([]extension.ClusterRoutedSegmentDecision, error) {
+				out := make([]extension.ClusterRoutedSegmentDecision, len(cands))
+				for i, c := range cands {
+					out[i] = extension.ClusterRoutedSegmentDecision{
+						SegmentID:    c.SegmentID,
+						SegmentTopK:  10,
+						SearchBudget: 128,
+					}
+				}
+				return out, nil
+			},
+		},
+		planHeadFn: func(map[string]any) (int64, error) { return 2, nil },
+	})
+	hookReq := buildTestSearchRequest(t, "L2", `{"policy": "auto"}`, 10, vecs...)
+	hookHints := Route(context.Background(), []*Binding{binding}, hookReq, visible)
+	require.Len(t, hookHints, totalSegments)
+	var hookWire int
+	for id, h := range hookHints {
+		hookWire += proto.Size(h)
+		if id <= hitSegments {
+			require.Len(t, h.GetTopks(), nq)
+			require.Len(t, h.GetSearchBudgets(), nq)
+		} else {
+			require.True(t, Empty(h, nq))
+		}
+	}
+	require.Less(t, hookWire, 4<<20)
+}
+
+type testClusterRouteHook struct {
+	planSegFn func(params map[string]any, probed []extension.ClusterProbedCentroid, candidates []extension.ClusterSegmentMCCC) ([]extension.ClusterRoutedSegmentDecision, error)
+}
+
+func (h *testClusterRouteHook) PlanClusterSegments(
+	params map[string]any,
+	probed []extension.ClusterProbedCentroid,
+	candidates []extension.ClusterSegmentMCCC,
+) ([]extension.ClusterRoutedSegmentDecision, error) {
+	return h.planSegFn(params, probed, candidates)
+}
+
+type testClusterHeadHook struct {
+	*testClusterRouteHook
+	planHeadFn func(map[string]any) (int64, error)
+}
+
+func (h *testClusterHeadHook) PlanClusterHeadTopK(params map[string]any) (int64, error) {
+	return h.planHeadFn(params)
+}
+
+func TestClusterRouteHookPruningSearchBudgetAndFailOpen(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	// Model a segment-only hook using the configured built-in fallback
+	// (2 probes without a filter and 3 at 5% passing), plus a head hook that
+	// scales with custom search_param (narrow -> 2 unfiltered / 3 filtered, wide -> 3).
+	require.NoError(t, pt.Save(pt.DataCoordCfg.ClusterIndexVectorHeadTopK.Key, "__head_topk = 1 + __topk / __pass_ratio / 1500"))
+	t.Cleanup(func() { pt.Reset(pt.DataCoordCfg.ClusterIndexVectorHeadTopK.Key) })
+	wantPassRatio := 1.0
+	require.NoError(t, pt.Save(pt.AutoIndexConfig.Enable.Key, "true"))
+	t.Cleanup(func() {
+		pt.Reset(pt.AutoIndexConfig.Enable.Key)
+		optimizers.SetActiveClusterRouteHook(nil)
+	})
+
+	// Routing must pass plugin-specific parameters and per-segment IndexType through unchanged without
+	// applying built-in head_topk request overrides in hook mode.
+	const narrow = `{"policy":"narrow","head_topk":3}`
+	const wide = `{"policy":"wide"}`
+	hook := &testClusterRouteHook{
+		planSegFn: func(params map[string]any, probed []extension.ClusterProbedCentroid, candidates []extension.ClusterSegmentMCCC) ([]extension.ClusterRoutedSegmentDecision, error) {
+			require.Equal(t, wantPassRatio, params[extension.ClusterRoutePassRatioKey])
+			require.EqualValues(t, 3, params[extension.ClusterRouteActiveCentroidsKey])
+			require.EqualValues(t, 3000, params[extension.ClusterRouteTotalRowsKey])
+			require.EqualValues(t, 100, params[extension.ClusterRouteGlobalTopKKey])
+			require.Len(t, candidates, len(probed))
+			require.EqualValues(t, len(probed), params[extension.ClusterRouteHeadTopKKey])
+			idxBySeg := make(map[int64]string, len(candidates))
+			for _, c := range candidates {
+				idxBySeg[c.SegmentID] = c.IndexType
+			}
+			require.Equal(t, "HNSW", idxBySeg[101])
+			require.Equal(t, "DISKANN", idxBySeg[201])
+			out := []extension.ClusterRoutedSegmentDecision{
+				{SegmentID: 101, SegmentTopK: 120, SearchBudget: 250},
+				{SegmentID: 201, SegmentTopK: 36, SearchBudget: 96},
+			}
+			if params[extension.ClusterRouteSearchParamsKey] == wide {
+				require.Equal(t, "EXTERNAL_ANN", idxBySeg[301])
+				out[0].SearchBudget = 340
+				out = append(out, extension.ClusterRoutedSegmentDecision{SegmentID: 301, SegmentTopK: 18, SearchBudget: 56})
+			}
+			return out, nil
+		},
+	}
+	optimizers.SetActiveClusterRouteHook(hook)
+
+	topo, err := clusterutil.NewVectorTopology([]int64{10, 20, 30}, []int32{1, 1, 1}, nil)
+	require.NoError(t, err)
+	snap := buildVectorTestSnapshot("L2", 3, []*clusteringpb.GroupState{
+		{GroupId: 10, TotalCentroids: 1},
+		{GroupId: 20, TotalCentroids: 1},
+		{GroupId: 30, TotalCentroids: 1},
+	})
+	viewMCCC := map[int64]map[int32]int64{10: {1: 1000}, 20: {1: 1000}, 30: {1: 1000}}
+	head := &fakeMaskedHead{
+		fn: func(nq, topk int64, _ []byte, _ int) ([]int64, []float32, error) {
+			allOff := []int64{0, 1, 2}
+			allDist := []float32{1.0, 1.1, 1.8}
+			outOff := make([]int64, 0, nq*topk)
+			outDist := make([]float32, 0, nq*topk)
+			for q := int64(0); q < nq; q++ {
+				if q%2 == 1 {
+					// Second query swaps preference between seg 201 and seg 101!
+					swappedOff := []int64{1, 0, 2}
+					outOff = append(outOff, swappedOff[:topk]...)
+				} else {
+					outOff = append(outOff, allOff[:topk]...)
+				}
+				outDist = append(outDist, allDist[:topk]...)
+			}
+			return outOff, outDist, nil
+		},
+	}
+	binding := &Binding{
+		Snapshot:        snap,
+		Topology:        topo,
+		Head:            head,
+		ViewMCCC:        viewMCCC,
+		NonZeroClusters: 3,
+		SegmentMCCC: map[int64]map[int32]int64{
+			101: {1: 1000},
+			201: {1: 1000},
+			301: {1: 1000},
+		},
+	}
+	visible := []Segment{
+		{ID: 101, Partition: 2, Group: 10, Rows: 1000, IndexType: "HNSW"},
+		{ID: 201, Partition: 2, Group: 20, Rows: 1000, IndexType: "DISKANN"},
+		{ID: 301, Partition: 2, Group: 30, Rows: 1000, IndexType: "EXTERNAL_ANN"},
+	}
+
+	narrowReq := buildTestSearchRequest(t, "L2", narrow, 100, encodeFP32Vec(1, 0))
+	narrowHints := Route(context.Background(), []*Binding{binding}, narrowReq, visible)
+	require.EqualValues(t, 2, head.lastTopK)
+	require.Equal(t, []uint32{0}, narrowHints[101].GetQueryIndices())
+	require.Equal(t, []uint32{1}, narrowHints[101].GetClusterCounts())
+	require.Equal(t, []int32{100}, narrowHints[101].GetTopks())
+	require.Equal(t, []int32{250}, narrowHints[101].GetSearchBudgets())
+	require.Equal(t, []uint32{0}, narrowHints[201].GetQueryIndices())
+	require.Equal(t, []int32{36}, narrowHints[201].GetTopks())
+	require.Equal(t, []int32{96}, narrowHints[201].GetSearchBudgets())
+	require.True(t, Empty(narrowHints[301], 1))
+
+	// Only the probe budget should grow. The hook still receives topK=100.
+	filtered := proto.Clone(narrowReq).(*internalpb.SearchRequest)
+	plan := &planpb.PlanNode{}
+	require.NoError(t, proto.Unmarshal(filtered.GetSerializedExprPlan(), plan))
+	pred := &planpb.Expr{Expr: &planpb.Expr_UnaryRangeExpr{UnaryRangeExpr: &planpb.UnaryRangeExpr{
+		ColumnInfo: &planpb.ColumnInfo{FieldId: 100, DataType: schemapb.DataType_Int64},
+		Op:         planpb.OpType_LessThan, Value: &planpb.GenericValue{Val: &planpb.GenericValue_Int64Val{Int64Val: 300}},
+	}}}
+	plan.GetVectorAnns().Predicates = pred
+	filtered.SerializedExprPlan, err = proto.Marshal(plan)
+	require.NoError(t, err)
+	calls := 0
+	binding.EstimatePassRatio = func(_ context.Context, raw string) (float64, bool) {
+		got := &planpb.Expr{}
+		require.NoError(t, proto.Unmarshal([]byte(raw), got))
+		require.True(t, proto.Equal(pred, got))
+		calls++
+		return 0.05, true
+	}
+	wantPassRatio = 0.05
+	filteredHints := Route(context.Background(), []*Binding{binding}, filtered, visible)
+	require.Equal(t, 1, calls)
+	require.EqualValues(t, 3, head.lastTopK)
+	require.Equal(t, []int32{100}, filteredHints[101].GetTopks())
+	require.EqualValues(t, 100, filtered.GetTopk())
+
+	// A newer hook sees the validated scope inputs before SearchMasked.
+	for _, tc := range []struct {
+		budget int64
+		err    error
+		want   int64
+	}{
+		{2, nil, 2}, {999, nil, 3}, {0, nil, 3}, {1, errors.New("bad formula"), 3},
+	} {
+		optimizers.SetActiveClusterRouteHook(&testClusterHeadHook{hook, func(p map[string]any) (int64, error) {
+			require.Equal(t, 0.05, p[extension.ClusterRoutePassRatioKey])
+			require.Equal(t, narrow, p[extension.ClusterRouteSearchParamsKey])
+			require.EqualValues(t, 1, p[extension.ClusterRouteNQKey])
+			require.EqualValues(t, 100, p[extension.ClusterRouteGlobalTopKKey])
+			require.EqualValues(t, 3, p[extension.ClusterRouteActiveCentroidsKey])
+			require.EqualValues(t, 3000, p[extension.ClusterRouteTotalRowsKey])
+			require.NotContains(t, p, extension.ClusterRouteHeadTopKKey)
+			return tc.budget, tc.err
+		}})
+		require.NotEmpty(t, Route(context.Background(), []*Binding{binding}, filtered, visible))
+		require.Equal(t, tc.want, head.lastTopK)
+	}
+	optimizers.SetActiveClusterRouteHook(&testClusterHeadHook{hook, func(p map[string]any) (int64, error) {
+		rawSP, _ := p[extension.ClusterRouteSearchParamsKey].(string)
+		pr, _ := p[extension.ClusterRoutePassRatioKey].(float64)
+		if rawSP == wide || pr < 1 {
+			return 3, nil
+		}
+		return 2, nil
+	}})
+	require.Equal(t, 5, calls)
+	wantPassRatio = 1
+	wideReq := buildTestSearchRequest(t, "L2", wide, 100, encodeFP32Vec(1, 0))
+	wideHints := Route(context.Background(), []*Binding{binding}, wideReq, visible)
+	require.Equal(t, 5, calls, "no predicate must skip sampling")
+	require.EqualValues(t, 3, head.lastTopK)
+	require.Equal(t, []uint32{0}, wideHints[301].GetQueryIndices())
+	require.Equal(t, []int32{18}, wideHints[301].GetTopks())
+	require.Equal(t, []int32{56}, wideHints[301].GetSearchBudgets())
+	require.Greater(t, wideHints[101].GetSearchBudgets()[0], narrowHints[101].GetSearchBudgets()[0])
+
+	// A bad estimate must fall back to the same pass ratio in both budgets.
+	binding.EstimatePassRatio = func(context.Context, string) (float64, bool) {
+		return math.NaN(), true
+	}
+	require.Equal(t, narrowHints, Route(context.Background(), []*Binding{binding}, filtered, visible))
+	require.EqualValues(t, 2, head.lastTopK)
+
+	// Multi-NQ heterogeneous per-query per-segment allocation (q0=(101:100/250, 201:1/16), q1=(101:1/16, 201:100/250))
+	// preserves independent (topk, search_budget) per query on the same segment without max() inflation!
+	hook.planSegFn = func(_ map[string]any, probed []extension.ClusterProbedCentroid, _ []extension.ClusterSegmentMCCC) ([]extension.ClusterRoutedSegmentDecision, error) {
+		if probed[0].GroupID == 10 {
+			return []extension.ClusterRoutedSegmentDecision{
+				{SegmentID: 101, SegmentTopK: 100, SearchBudget: 250},
+				{SegmentID: 201, SegmentTopK: 1, SearchBudget: 16},
+			}, nil
+		}
+		return []extension.ClusterRoutedSegmentDecision{
+			{SegmentID: 101, SegmentTopK: 1, SearchBudget: 16},
+			{SegmentID: 201, SegmentTopK: 100, SearchBudget: 250},
+		}, nil
+	}
+	multiReq := buildTestSearchRequest(t, "L2", narrow, 100, encodeFP32Vec(1, 0), encodeFP32Vec(0, 1))
+	multiHints := Route(context.Background(), []*Binding{binding}, multiReq, visible)
+	require.Equal(t, []uint32{0, 1}, multiHints[101].GetQueryIndices())
+	require.Equal(t, []int32{100, 1}, multiHints[101].GetTopks())
+	require.Equal(t, []int32{250, 16}, multiHints[101].GetSearchBudgets())
+	require.Equal(t, []uint32{0, 1}, multiHints[201].GetQueryIndices())
+	require.Equal(t, []int32{1, 100}, multiHints[201].GetTopks())
+	require.Equal(t, []int32{16, 250}, multiHints[201].GetSearchBudgets())
+
+	// Fail-Open: when PlanClusterSegments errors or returns empty decisions, fall back to deterministic keeping.
+	hook.planSegFn = func(map[string]any, []extension.ClusterProbedCentroid, []extension.ClusterSegmentMCCC) ([]extension.ClusterRoutedSegmentDecision, error) {
+		return nil, errors.New("hook failure")
+	}
+	hintsFallback := Route(context.Background(), []*Binding{binding}, wideReq, visible)
+	require.Equal(t, []uint32{0}, hintsFallback[101].GetQueryIndices())
+	require.Equal(t, []uint32{0}, hintsFallback[201].GetQueryIndices())
+	require.Equal(t, []uint32{0}, hintsFallback[301].GetQueryIndices())
+	require.Equal(t, []int32{100}, hintsFallback[301].GetTopks())
+	require.Equal(t, []int32{0}, hintsFallback[301].GetSearchBudgets())
+}
+
+func TestValidateSegmentDecisions(t *testing.T) {
+	matches := map[int64][]int32{1: {9, 2, 5}, 2: {4}, 3: {6}, 4: {8}}
+	got := validateSegmentDecisions([]extension.ClusterRoutedSegmentDecision{
+		{SegmentID: 1, ClusterIDs: []int32{5, 5, 7, 9}, SegmentTopK: 120, SearchBudget: 240},
+		{SegmentID: 2, SegmentTopK: 10, SearchBudget: -1},
+		{SegmentID: 3, SegmentTopK: 0},
+		{SegmentID: 4, SegmentTopK: 30, SearchBudget: 64},
+		{SegmentID: 5, SegmentTopK: 1},
+	}, matches, 100)
+	require.Len(t, got, 2)
+	require.Equal(t, []int32{9, 5}, got[1].ClusterIDs)
+	require.EqualValues(t, 100, got[1].SegmentTopK)
+	require.EqualValues(t, 240, got[1].SearchBudget)
+	require.Equal(t, []int32{8}, got[4].ClusterIDs)
+	require.Equal(t, []int32{9, 2, 5}, matches[1])
+}
+
+func TestSqrtProbeCount(t *testing.T) {
+	paramtable.Init()
+	shape := ProbeShape{policy: runtimeRoutingConfig().policy, topk: 100}
+	for _, tc := range []struct {
+		k    int64
+		pass float64
+		want int64
+	}{
+		{10, 1, 37},
+		{100, 1, 64},
+		{10, .01, 151},
+		{100, .1, 151},
+		{100, 5.0 / 512, 429},
+	} {
+		shape.topk = tc.k
+		require.Equal(t, tc.want, shape.probeCount(97229, 95115340, tc.pass))
+	}
+	shape.topk = 100
+	for _, p := range []float64{-1, 0, 1.1, math.NaN(), math.Inf(1)} {
+		require.EqualValues(t, 64, shape.probeCount(97229, 95115340, p))
+	}
+	require.Zero(t, shape.probeCount(0, 0, 1))
+	require.EqualValues(t, 30, shape.probeCount(30, 100, 1))
+	require.EqualValues(t, 1000, shape.probeCount(1000, 10000, .0001))
+	require.EqualValues(t, 800, shape.probeCount(1000, 10000, .0125))
+	shape.policy.fixed = 7
+	require.EqualValues(t, 7, shape.probeCount(1000, 10000, .01))
+}
+
+func TestCustomHeadFormulaAndOpaqueSearchParamsPassthrough(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	policy := loadHeadPolicy("__head_topk = max(min(__topk / __pass_ratio, __total_rows) / max(1, __total_rows / __active_centroids), 0.118 * sqrt(__active_centroids) * (1 + 0.30 * log2(max(1, cap(__topk / __pass_ratio, __total_rows) / 10))))")
+	require.NotNil(t, policy.formula)
+	shape := ProbeShape{policy: policy}
+	shape.topk = 10
+	require.EqualValues(t, 38, shape.probeCount(98603, 95115340, 1))
+	shape.topk = 100
+	require.EqualValues(t, 74, shape.probeCount(98603, 95115340, 1))
+	shape.topk = 10
+	require.EqualValues(t, 74, shape.probeCount(98603, 95115340, 0.1))
+	require.EqualValues(t, 25, shape.probeCount(100, 400, 0.1))
+	require.EqualValues(t, 100, shape.probeCount(100, 400, 0.001))
+	for _, bad := range []float64{0, -1, 2, math.NaN(), math.Inf(1)} {
+		require.EqualValues(t, 38, shape.probeCount(98603, 95115340, bad))
+	}
+
+	// Unrecognized custom search_params keys are ignored in default mode and forwarded raw in hook mode.
+	baseShape, ok := RequestProbeShape(buildTestSearchRequest(t, "L2", `{}`, 10, encodeFP32Vec(1, 0)))
+	require.True(t, ok)
+	for _, custom := range []string{`{"custom_key":5}`, `{"custom_key":0}`, `{"custom_key":"abc"}`} {
+		got, ok := RequestProbeShape(buildTestSearchRequest(t, "L2", custom, 10, encodeFP32Vec(1, 0)))
+		require.True(t, ok, "default mode must ignore %s", custom)
+		require.Equal(t, baseShape.probeCount(97229, 95115340, 1), got.probeCount(97229, 95115340, 1))
+	}
+
+	require.NoError(t, pt.Save(pt.AutoIndexConfig.Enable.Key, "true"))
+	optimizers.SetActiveClusterRouteHook(&testClusterRouteHook{})
+	t.Cleanup(func() {
+		pt.Reset(pt.AutoIndexConfig.Enable.Key)
+		optimizers.SetActiveClusterRouteHook(nil)
+	})
+	hookShape, ok := RequestProbeShape(buildTestSearchRequest(t, "L2", `{"custom_key":5,"head_topk":9}`, 10, encodeFP32Vec(1, 0)))
+	require.True(t, ok)
+	require.Zero(t, hookShape.policy.fixed)
+	require.Equal(t, `{"custom_key":5,"head_topk":9}`, hookShape.rawSearchParams)
+}
+
+func TestHeadTopKFormulaReload(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	key := pt.DataCoordCfg.ClusterIndexVectorHeadTopK.Key
+	t.Cleanup(func() { pt.Reset(key); loadHeadPolicy(paramtable.DefaultClusterHeadTopK) })
+	snapshot := func(value string) ProbeShape {
+		t.Helper()
+		require.NoError(t, pt.Save(key, value))
+		req := buildTestSearchRequest(t, "L2", `{"ef":64}`, 100, encodeFP32Vec(1, 0))
+		shape, ok := RequestProbeShape(req)
+		require.True(t, ok)
+		return shape
+	}
+	first := snapshot("__head_topk = sqrt(__topk / __pass_ratio) + __nq + __active_centroids / __total_rows")
+	require.NotNil(t, first.policy.formula)
+	require.EqualValues(t, 22, first.probeCount(1000, 10000, 0.25))
+	require.EqualValues(t, 100, first.topk)
+	require.Same(t, first.policy.formula, runtimeRoutingConfig().policy.formula)
+	for _, bad := range []string{"__head_topk = sqrt(", "__head_topk = __unknown + 10", "__head_topk = __custom", "__ef = 10", "-1", "sqrt(-1)", "1 / 0", "NaN", "__topk > 1", "__head_topk = " + strings.Repeat("1", 4096)} {
+		require.Same(t, first.policy.formula, snapshot(bad).policy.formula, bad)
+	}
+	second := snapshot("2 * __nq + __topk")
+	require.EqualValues(t, 102, second.probeCount(1000, 10000, 0.25))
+	require.EqualValues(t, 22, first.probeCount(1000, 10000, 0.25))
+	badResult := snapshot("__head_topk = 1 / (1 - __pass_ratio)")
+	require.EqualValues(t, 64, badResult.probeCount(97229, 95115340, 1))
+	require.EqualValues(t, 2, badResult.probeCount(97229, 95115340, 0.5))
+	require.EqualValues(t, 1, snapshot("__head_topk = 0.1").probeCount(10, 5000, 1))
+	require.EqualValues(t, 10, snapshot("__head_topk = 5000").probeCount(10, 5000, 1))
+	require.EqualValues(t, 64, snapshot("0").probeCount(97229, 95115340, 1))
+	require.EqualValues(t, 64, snapshot(paramtable.DefaultClusterHeadTopK).probeCount(97229, 95115340, 1))
+}
+
+func TestRuntimeRoutingVectorSettings(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	const prefix = "dataCoord.clusterIndex.vector."
+	t.Cleanup(func() {
+		pt.Reset(prefix + "enableRouting")
+		pt.Reset(prefix + "headTopK")
+		pt.Reset(prefix + "scalarFallbackPassRatio")
+	})
+	require.NoError(t, pt.Save(prefix+"headTopK", "48"))
+	require.NoError(t, pt.Save(prefix+"enableRouting", "false"))
+	require.NoError(t, pt.Save(prefix+"scalarFallbackPassRatio", "0.05"))
+	cfg := runtimeRoutingConfig()
+	require.EqualValues(t, 48, cfg.policy.fixed)
+	require.False(t, cfg.enableRouting)
+	require.InDelta(t, 0.05, cfg.scalarFallbackPassRatio, 1e-9)
+	require.NoError(t, pt.Reset(prefix+"headTopK"))
+	require.NoError(t, pt.Reset(prefix+"enableRouting"))
+	require.NoError(t, pt.Reset(prefix+"scalarFallbackPassRatio"))
+	require.Zero(t, runtimeRoutingConfig().policy.fixed)
+	require.True(t, runtimeRoutingConfig().enableRouting)
+	require.InDelta(t, DefaultScalarFallbackPassRatio, runtimeRoutingConfig().scalarFallbackPassRatio, 1e-9)
+}
+
+func TestScalarFallbackPassRatioSkipsHeadSearchAndPruning(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	fallbackKey := pt.DataCoordCfg.ClusterIndexVectorScalarFallbackPassRatio.Key
+	headKey := pt.DataCoordCfg.ClusterIndexVectorHeadTopK.Key
+	t.Cleanup(func() {
+		pt.Reset(fallbackKey)
+		pt.Reset(headKey)
+	})
+	require.NoError(t, pt.Save(headKey, "1"))
+
+	topo, err := clusterutil.NewVectorTopology([]int64{10, 20}, []int32{1, 1}, nil)
+	require.NoError(t, err)
+	snap := buildVectorTestSnapshot("L2", 2, []*clusteringpb.GroupState{
+		{GroupId: 10, TotalCentroids: 1},
+		{GroupId: 20, TotalCentroids: 1},
+	})
+	headCalls := 0
+	head := &fakeMaskedHead{
+		fn: func(nq, topk int64, _ []byte, _ int) ([]int64, []float32, error) {
+			headCalls++
+			return []int64{0}, []float32{0.5}, nil
+		},
+	}
+	var currentRatio float64
+	binding := &Binding{
+		Snapshot:        snap,
+		Topology:        topo,
+		Head:            head,
+		ViewMCCC:        map[int64]map[int32]int64{10: {1: 1000}, 20: {1: 1000}},
+		NonZeroClusters: 2,
+		SegmentMCCC:     map[int64]map[int32]int64{101: {1: 1000}, 201: {1: 1000}},
+		EstimatePassRatio: func(context.Context, string) (float64, bool) {
+			return currentRatio, true
+		},
+	}
+	visible := []Segment{
+		{ID: 101, Partition: 2, Group: 10, Rows: 1000, IndexType: "HNSW"},
+		{ID: 201, Partition: 2, Group: 20, Rows: 1000, IndexType: "HNSW"},
+	}
+
+	req := buildTestSearchRequest(t, "L2", `{"ef":64}`, 10, encodeFP32Vec(1, 0))
+	planNode := &planpb.PlanNode{}
+	require.NoError(t, proto.Unmarshal(req.GetSerializedExprPlan(), planNode))
+	planNode.GetVectorAnns().Predicates = &planpb.Expr{Expr: &planpb.Expr_UnaryRangeExpr{UnaryRangeExpr: &planpb.UnaryRangeExpr{
+		ColumnInfo: &planpb.ColumnInfo{FieldId: 100, DataType: schemapb.DataType_Int64},
+		Op:         planpb.OpType_Equal,
+		Value:      &planpb.GenericValue{Val: &planpb.GenericValue_Int64Val{Int64Val: 42}},
+	}}}
+	req.SerializedExprPlan, err = proto.Marshal(planNode)
+	require.NoError(t, err)
+
+	// 1. Default scalarFallbackPassRatio = 0.01 (1%): passRatio = 0.005 (< 1%) skips HeadIndex search and pruning!
+	currentRatio = 0.005
+	hintsLow := Route(context.Background(), []*Binding{binding}, req, visible)
+	require.Empty(t, hintsLow, "low pass ratio must skip head search and emit zero pruning hints")
+	require.Zero(t, headCalls, "HeadIndex.SearchMasked must not be invoked when passRatio < scalarFallbackPassRatio")
+
+	// Also verify RoutePinnedView leaves all segments and QueryWorkNodes unpruned and records fallback scope.
+	pinned := &PinnedClusterView{
+		Partitions: map[int64]*Binding{2: binding},
+		Segments: map[int64]Segment{
+			101: visible[0],
+			201: visible[1],
+		},
+	}
+	view := &viewpb.QueryViewOfShard{
+		Meta: &viewpb.QueryViewMeta{CollectionId: 1, Vchannel: "v1"},
+		QueryNode: []*viewpb.QueryViewOfQueryNode{
+			{NodeId: 1, Partitions: []*viewpb.QueryViewOfPartition{{PartitionId: 2, SegmentIds: []int64{101}}}},
+			{NodeId: 2, Partitions: []*viewpb.QueryViewOfPartition{{PartitionId: 2, SegmentIds: []int64{201}}}},
+		},
+	}
+	qPlan := &viewpb.QueryPlan{
+		Request: &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: req},
+		WorkNodes: []*viewpb.QueryPlanWorkNode{
+			{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: 1}}},
+			{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: 2}}},
+		},
+	}
+	routed, fallback, pruned := RoutePinnedView(context.Background(), qPlan, view, pinned)
+	require.Equal(t, 0, routed)
+	require.Equal(t, 1, fallback)
+	require.False(t, pruned)
+	require.Len(t, qPlan.GetWorkNodes(), 2, "both QueryWorkNodes must remain unpruned on low-pass-ratio fallback")
+	require.Empty(t, qPlan.GetWorkNodes()[0].GetVectorClusterHints())
+	require.Empty(t, qPlan.GetWorkNodes()[1].GetVectorClusterHints())
+	require.Zero(t, headCalls)
+
+	// 2. passRatio = 0.02 (>= 1%) executes HeadIndex search and prunes segment 201!
+	currentRatio = 0.02
+	routed, fallback, pruned = RoutePinnedView(context.Background(), qPlan, view, pinned)
+	require.Equal(t, 1, routed)
+	require.Equal(t, 0, fallback)
+	require.True(t, pruned)
+	require.Equal(t, 1, headCalls)
+	require.Len(t, qPlan.GetWorkNodes(), 1)
+	require.EqualValues(t, 1, qPlan.GetWorkNodes()[0].GetQueryNode().GetNodeId())
+
+	// 3. Setting scalarFallbackPassRatio = 0 disables fallback even when passRatio = 0.001.
+	require.NoError(t, pt.Save(fallbackKey, "0"))
+	currentRatio = 0.001
+	hintsDisabled := Route(context.Background(), []*Binding{binding}, req, visible)
+	require.NotEmpty(t, hintsDisabled)
+	require.Equal(t, 2, headCalls)
 }

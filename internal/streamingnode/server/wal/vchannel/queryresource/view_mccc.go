@@ -630,6 +630,7 @@ type clusterViewEpochKey struct {
 }
 
 type clusterEpochState struct {
+	samples         []*sampleFilter
 	key             clusterViewEpochKey
 	degraded        bool
 	pinned          *clusterquery.PinnedClusterView
@@ -777,6 +778,9 @@ func (m *clusterViewModule) releaseEpoch(ep *clusterEpochState) {
 	}
 	m.mu.Unlock()
 	if last {
+		for _, s := range ep.samples {
+			s.close()
+		}
 		m.mccc.Release(ep.pinnedParts, ep.pinnedSegs)
 		for _, h := range ep.pinnedHeads {
 			m.heads.Release(h)
@@ -1113,6 +1117,7 @@ func (b *clusterViewBinding) Prepare(ctx context.Context, loadInfoProvider LoadI
 	}
 
 	var acquiredHeads []*HeadSnapshotBinding
+	var samples []*sampleFilter
 	var acquiredParts []int64
 	var acquiredSegs []*segMCCCEntry
 	abortCleanup := func() {
@@ -1188,6 +1193,11 @@ func (b *clusterViewBinding) Prepare(ctx context.Context, loadInfoProvider LoadI
 			EmptyClusterBitset: preparedMCCC.emptyBitset,
 			FallbackGroups:     preparedMCCC.fallbackGroups,
 		}
+		if len(headBinding.sample) > 0 && schema != nil && (b.meta.GetSchemaVersion() == 0 || b.meta.GetSchemaVersion() == schema.GetVersion()) {
+			filter := &sampleFilter{snapshot: headBinding.Snapshot, schema: schema, compressed: headBinding.sample}
+			samples = append(samples, filter)
+			partBindings[partID].EstimatePassRatio = filter.estimate
+		}
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -1205,6 +1215,7 @@ func (b *clusterViewBinding) Prepare(ctx context.Context, loadInfoProvider LoadI
 		pinned:          pinnedView,
 		viewFallbackSet: viewFallbackSet,
 		pinnedHeads:     acquiredHeads,
+		samples:         samples,
 		pinnedParts:     acquiredParts,
 		pinnedSegs:      acquiredSegs,
 		refs:            1,

@@ -2465,6 +2465,10 @@ func (t *clusterRefreshTask) runRefreshStep4FinalizeAndPublish(
 	}
 	applyExactDisabledCentroidRatio(state)
 
+	if err := t.writeScalarSample(ctx, nextMeta, artifactPrefix, schema, segsByGroup, now); err != nil {
+		return nil, merr.Wrap(err, "sample scalar rows for vector cluster snapshot")
+	}
+
 	if err := prevSnap.ValidateSuccessor(nextMeta); err != nil {
 		return nil, err
 	}
@@ -3898,26 +3902,4 @@ func (t *clusterRefreshTask) sampleBinlogChunksStrided(
 		}
 	}
 	return got, true, nil
-}
-
-func isRefreshSampleGroup(g *clusteringpb.GroupState, segments map[int64][]*datapb.CompactionSegmentBinlogs) bool {
-	return !g.GetIsNullGroup() && g.GetDisableVersion() == 0 && g.GetGroupTotalRows() > 0 && len(segments[g.GetGroupId()]) > 0
-}
-
-type clusterSampleReader struct {
-	cm            storage.ChunkManager
-	config        *indexpb.StorageConfig
-	pluginContext *indexcgopb.StoragePluginContext
-}
-
-func (t *clusterRefreshTask) sampleReader() clusterSampleReader {
-	return clusterSampleReader{cm: t.cm, config: t.req.GetStorageConfig(), pluginContext: t.pluginContext}
-}
-
-func (t clusterSampleReader) options() []storage.RwOption {
-	opts := []storage.RwOption{storage.WithDownloader(t.cm.MultiRead), storage.WithStorageConfig(t.config)}
-	if t.pluginContext != nil {
-		opts = append(opts, storage.WithPluginContext(t.pluginContext))
-	}
-	return opts
 }

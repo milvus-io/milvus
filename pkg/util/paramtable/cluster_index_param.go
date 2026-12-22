@@ -27,7 +27,7 @@ import (
 )
 
 // DefaultClusterHeadTopK is also the fallback when a custom formula cannot be evaluated.
-const DefaultClusterHeadTopK = "0"
+const DefaultClusterHeadTopK = "__head_topk = max(min(__topk / __pass_ratio, __total_rows) / max(1, __total_rows / __active_centroids), 24 + 4 * sqrt(cap(__topk / __pass_ratio, __total_rows)))"
 
 func (p *dataCoordConfig) initClusterIndexVectorParams(base *BaseTable) {
 	p.ClusterIndexVectorType = ParamItem{
