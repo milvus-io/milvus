@@ -47,9 +47,13 @@ class PhyNullExpr : public SegmentExpr {
                       DataType::NONE,
                       active_count,
                       batch_size,
-                      consistency_level),
+                      consistency_level,
+                      /*allow_any_json_cast_type=*/false,
+                      /*is_json_contains=*/false,
+                      /*plan_options=*/{},
+                      /*structure_only=*/
+                      !IsOrdinaryVectorDataType(expr->column_.data_type_)),
           expr_(expr) {
-        // DetermineExecPath();
     }
 
     void

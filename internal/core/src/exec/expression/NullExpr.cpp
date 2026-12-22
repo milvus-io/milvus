@@ -171,12 +171,15 @@ PhyNullExpr::CanExecuteAllAtOnce() const {
 void
 PhyNullExpr::PrefetchRawData() {
     if (expr_->column_.element_level_) {
-        if (is_element_nullable_ && exec_path_ == ExprExecPath::RawData) {
+        if (is_element_nullable_ && exec_path_ == ExprExecPath::RawData &&
+            !GetVoeColumn()) {
             SegmentExpr::PrefetchRawData();
         }
         return;
     }
-    if (IsOrdinaryVectorDataType(expr_->column_.data_type_)) {
+    if (IsOrdinaryVectorDataType(expr_->column_.data_type_) || GetVoeColumn()) {
+        // Pin only the requested VOE Cells. A fallback can open the raw
+        // cursor at the original row without an eager whole-column prefetch.
         return;
     }
     SegmentExpr::PrefetchRawData();

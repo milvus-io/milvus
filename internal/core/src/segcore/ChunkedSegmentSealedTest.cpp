@@ -2263,6 +2263,13 @@ TEST(test_chunk_segment, ReopenSharesCachedColumnGroupsForSameManifest) {
     }
 
     LoonManifest next_manifest{};
+    int64_t member = pk.get();
+    char path[] = "segment/_voe/file.voe";
+    const char* file = path;
+    LoonVoeGroup voe[] = {{0, nullptr, 0, nullptr, 0},
+                          {1, &member, 1, &file, 1}};
+    next_manifest.voe_groups = voe;
+    next_manifest.num_voe_groups = 2;
     info.set_manifest_path(R"({"ver":4,"base_path":"segment"})");
     auto status = reopen(*second, next_manifest);
     ASSERT_EQ(status.error_code, 0) << status.error_msg;
@@ -2270,6 +2277,18 @@ TEST(test_chunk_segment, ReopenSharesCachedColumnGroupsForSameManifest) {
         second->TestGetLoadInfoSnapshot()->GetCachedColumnGroups();
     EXPECT_NE(next_groups, nullptr);
     EXPECT_NE(next_groups, groups);
+    member = -1;
+    path[0] = 'x';
+    const auto imported =
+        second->TestGetLoadInfoSnapshot()->GetCachedManifestMetadata().voe;
+    ASSERT_TRUE(imported);
+    ASSERT_EQ(imported->size(), 2);
+    EXPECT_EQ(imported->front().group_id, 0);
+    EXPECT_TRUE(imported->front().fields.empty());
+    EXPECT_EQ((*imported)[1].group_id, 1);
+    EXPECT_EQ((*imported)[1].fields, std::vector<int64_t>{pk.get()});
+    EXPECT_EQ((*imported)[1].files,
+              std::vector<std::string>{"segment/_voe/file.voe"});
     EXPECT_EQ(first->TestGetLoadInfoSnapshot()->GetCachedColumnGroups(),
               groups);
 }

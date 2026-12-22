@@ -241,6 +241,11 @@ SegmentLoadInfo::LoadPlanningMetadata() const {
     manifest_metadata_ = {std::make_shared<milvus_storage::api::ColumnGroups>(
                               loon_manifest->columnGroups()),
                           ReadExternalStructBindings(*loon_manifest)};
+    if (!loon_manifest->voeGroups().empty()) {
+        manifest_metadata_.voe =
+            std::make_shared<ManifestFieldMetadata::VoeGroups>(
+                loon_manifest->voeGroups());
+    }
     return manifest_metadata_.groups;
 }
 

@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <limits>
@@ -83,6 +84,7 @@
 #include "exec/expression/EvalCtx.h"
 #include "exec/expression/Expr.h"
 #include "exec/expression/ExprBatchTestUtils.h"
+#include "exec/expression/NullExpr.h"
 #include "expr/ITypeExpr.h"
 #include "filemanager/InputStream.h"
 #include "gtest/gtest.h"
@@ -106,7 +108,10 @@
 #include "segcore/SegmentResourceEstimator.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegcoreConfig.h"
+#include "storage/IndexEntryDirectStreamWriter.h"
 #include "storage/LoadConfig.h"
+#include "storage/RemoteOutputStream.h"
+#include "storage/VoeStream.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/search_result_export_c.h"
 #include "segcore/Types.h"
@@ -865,6 +870,147 @@ LazyTestIndexOwner(const IndexInventory& inventory, FieldId field) {
         }
     }
     return nullptr;
+}
+
+TEST_P(TestLazyManifest, VoeOnlyReopenAndNullQueries) {
+    const bool lazy = GetParam();
+    LazyColumnGroupGuard lazy_group_guard(lazy);
+    auto policies =
+        cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
+    policies.scalarFieldCacheWarmupPolicy = CacheWarmupPolicy_Disable;
+    CacheWarmupPolicyGuard warmup_guard(policies);
+    auto fs = GetDefaultArrowFileSystem();
+    const auto path = UniqueManifestTestPath("voe");
+    StorageV2TempDirGuard cleanup(fs, path);
+    constexpr int64_t rows = 16;
+    milvus::test::V3SegmentTestData data(schema_,
+                                         1,
+                                         rows,
+                                         128,
+                                         TestLocalPath,
+                                         path,
+                                         LazyManifestTestGroupPattern(schema_));
+    auto info = MakeV3ManifestLoadInfo(data, 3179);
+    auto segment = CreateSegmentByLoadInfo(info, false);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    const auto field = fields.at("int64");
+    const auto old = sealed->CaptureReadSnapshot();
+    ASSERT_EQ(old->GetVoeColumn(field), nullptr);
+
+    const auto dir = data.BasePath() + "/_voe";
+    const auto file = dir + "/group.voe";
+    ASSERT_TRUE(fs->CreateDir(dir).ok());
+    // DataGen makes even rows valid. Small Cells exercise the boundary.
+    auto write_file = [&](uint8_t first) {
+        auto output = fs->OpenOutputStream(file);
+        ASSERT_TRUE(output.ok());
+        storage::IndexEntryDirectStreamWriter entries(
+            std::make_shared<storage::RemoteOutputStream>(
+                std::move(output).ValueOrDie()));
+        storage::VoeFileWriter writer(entries);
+        const uint8_t last = 0x55;
+        const auto name = fmt::format("validity/{}", field.get());
+        writer.WriteCell(name, "p0", 0, 8, {&first, 1});
+        writer.WriteCell(name, "p1", 8, 8, {&last, 1});
+        writer.Finish();
+    };
+    write_file(0x55);
+    auto txn =
+        milvus_storage::api::transaction::Transaction::Open(fs, data.BasePath())
+            .ValueOrDie();
+    txn->AddVoeGroup({field.get()}, {file});
+    const auto version = txn->Commit().ValueOrDie();
+    info.set_manifest_path(
+        nlohmann::json({{"base_path", data.BasePath()}, {"ver", version}})
+            .dump());
+    OpContext ctx;
+    sealed->Reopen(&ctx, info);
+    auto snapshot = sealed->CaptureReadSnapshot();
+    ASSERT_NE(snapshot->GetVoeColumn(field), nullptr);
+    EXPECT_EQ(old->GetVoeColumn(field), nullptr);
+    ASSERT_EQ(old->GetColumn(field), snapshot->GetColumn(field));
+    const auto* raw =
+        dynamic_cast<const ProxyChunkColumn*>(snapshot->GetColumn(field));
+    ASSERT_NE(raw, nullptr);
+    ASSERT_EQ(raw->IsLazy(), lazy);
+    const int64_t first = 0;
+    ASSERT_FALSE(raw->CellsLoaded(&first, 1));
+    if (!lazy) {
+        // An eager bind already has the directory. The payload remains valid.
+        std::fstream header(file,
+                            std::ios::in | std::ios::out | std::ios::binary);
+        header.put('X');
+        header.close();
+        ASSERT_TRUE(header);
+    }
+
+    auto check = [&](ChunkedSegmentSealedImpl* owner,
+                     const SegmentReadSnapshot* view,
+                     bool is_null) {
+        auto logical = std::make_shared<expr::NullExpr>(
+            expr::ColumnInfo(field, DataType::INT64, {}, true),
+            is_null ? proto::plan::NullExpr_NullOp_IsNull
+                    : proto::plan::NullExpr_NullOp_IsNotNull);
+        exec::PhyNullExpr expression(
+            {}, logical, "null", &ctx, owner, rows, 10, 0);
+        expression.SetSnapshot(view);
+        expression.PrefetchRawData();
+        exec::EvalCtx eval(nullptr);
+        VectorPtr result;
+        for (int64_t start : {0, 10}) {
+            expression.Eval(eval, result);
+            auto column = std::dynamic_pointer_cast<ColumnVector>(result);
+            ASSERT_NE(column, nullptr);
+            ASSERT_EQ(column->size(), std::min<int64_t>(10, rows - start));
+            TargetBitmapView matches(column->GetRawData(), column->size());
+            for (int64_t i = 0; i < column->size(); ++i) {
+                EXPECT_EQ(matches[i], ((i + start) % 2 == 1) == is_null);
+            }
+        }
+        exec::OffsetVector offsets{9, 0, 9, 8};
+        eval.set_offset_input(&offsets);
+        expression.Eval(eval, result);
+        auto column = std::dynamic_pointer_cast<ColumnVector>(result);
+        ASSERT_NE(column, nullptr);
+        ASSERT_EQ(column->size(), offsets.size());
+        TargetBitmapView matches(column->GetRawData(), column->size());
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            EXPECT_EQ(matches[i], (offsets[i] % 2 == 1) == is_null);
+        }
+    };
+    check(sealed, snapshot.get(), true);
+    check(sealed, snapshot.get(), false);
+    EXPECT_FALSE(raw->CellsLoaded(&first, 1));
+    if (lazy) {
+        EXPECT_FALSE(raw->IsMaterialized());
+    }
+    check(sealed, old.get(), true);
+    EXPECT_TRUE(raw->CellsLoaded(&first, 1));
+
+    // Eager Load sees a missing file. For lazy Load, make the first
+    // Cell disagree with the binlog, then break the second Cell's CRC.
+    // A correct replay must discard even the already verified first Cell.
+    if (lazy) {
+        write_file(0xaa);
+        std::fstream bad(file, std::ios::in | std::ios::out | std::ios::binary);
+        ASSERT_TRUE(bad);
+        bad.seekp(storage::MILVUS_V3_MAGIC_SIZE + 1);
+        bad.put(0);
+        bad.close();
+        ASSERT_TRUE(bad);
+    } else {
+        ASSERT_TRUE(fs->DeleteFile(file).ok());
+    }
+    auto fallback = CreateSegmentByLoadInfo(info, false);
+    auto* fallback_impl =
+        dynamic_cast<ChunkedSegmentSealedImpl*>(fallback.get());
+    ASSERT_NE(fallback_impl, nullptr);
+    auto fallback_view = fallback_impl->CaptureReadSnapshot();
+    ASSERT_NE(fallback_view->GetVoeColumn(field), nullptr);
+    check(fallback_impl, fallback_view.get(), true);
+    check(fallback_impl, fallback_view.get(), false);
+    EXPECT_TRUE(fallback_view->GetColumn(field)->CellsLoaded(&first, 1));
 }
 
 TEST_P(TestLazyManifest, LazyManifestPreparesInterimIndex) {
