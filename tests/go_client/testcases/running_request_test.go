@@ -1573,18 +1573,24 @@ func (w *runningIteratorWire) HandleRPC(ctx context.Context, event stats.RPCStat
 	case *stats.OutPayload:
 		switch req := e.Payload.(type) {
 		case *milvuspb.SearchRequest:
-			w.rpc = runningIteratorRPC{kind: "Search", collection: req.GetCollectionName(), db: req.GetDbName(),
-				expr: req.GetDsl(), params: entity.KvPairsMap(req.GetSearchParams()), guarantee: req.GetGuaranteeTimestamp()}
+			w.rpc = runningIteratorRPC{
+				kind: "Search", collection: req.GetCollectionName(), db: req.GetDbName(),
+				expr: req.GetDsl(), params: entity.KvPairsMap(req.GetSearchParams()), guarantee: req.GetGuaranteeTimestamp(),
+			}
 		case *milvuspb.QueryRequest:
-			w.rpc = runningIteratorRPC{kind: "Query", collection: req.GetCollectionName(), db: req.GetDbName(),
-				expr: req.GetExpr(), params: entity.KvPairsMap(req.GetQueryParams()), guarantee: req.GetGuaranteeTimestamp()}
+			w.rpc = runningIteratorRPC{
+				kind: "Query", collection: req.GetCollectionName(), db: req.GetDbName(),
+				expr: req.GetExpr(), params: entity.KvPairsMap(req.GetQueryParams()), guarantee: req.GetGuaranteeTimestamp(),
+			}
 		}
 	case *stats.InPayload:
 		switch res := e.Payload.(type) {
 		case *milvuspb.SearchResults:
 			info := res.GetResults().GetSearchIteratorV2Results()
-			w.rpc.next = runningIteratorPosition{session: res.GetSessionTs(), token: info.GetToken(),
-				cursor: info.GetCursor(), bound: fmt.Sprint(info.GetLastBound())}
+			w.rpc.next = runningIteratorPosition{
+				session: res.GetSessionTs(), token: info.GetToken(),
+				cursor: info.GetCursor(), bound: fmt.Sprint(info.GetLastBound()),
+			}
 		case *milvuspb.QueryResults:
 			w.rpc.next.session = res.GetSessionTs()
 		}

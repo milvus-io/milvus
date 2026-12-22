@@ -21,7 +21,6 @@ from common.running_requests import (
     DIM,
     INDEXED_BM25_ROWS,
     INDEXED_ROWS,
-    NQ,
     ROWS,
     STRUCT_DIM,
     STRUCT_ROWS,
@@ -82,6 +81,7 @@ from pymilvus.client.utils import check_status
 from pymilvus.exceptions import ParamError
 
 LIFECYCLE_ROWS = 30_000
+CANCEL_SEARCH_NQ = 4096
 AUTHENTICATED_USER = object()
 
 
@@ -350,7 +350,7 @@ class TestRunningRequestsLifecycle:
         assert_l2_baseline(baseline, LIFECYCLE_ROWS)
         assert_exact_topk(baseline[0], probe_distances[0])
         with dql_rpc_attempts(app) as attempts, ThreadPoolExecutor(max_workers=1) as pool:
-            call = pool.submit(search, vectors, client_request_id=trace_id)
+            call = pool.submit(search, vectors[:CANCEL_SEARCH_NQ], client_request_id=trace_id)
             deadline = monotonic() + 30
             while monotonic() < deadline:
                 matches = records()
@@ -369,7 +369,7 @@ class TestRunningRequestsLifecycle:
             assert row.db_name == database and row.proxy_id == node_id, row
             assert row.trace_id == trace_id, row
             assert_live_request(row, expected_user=request_user(running_requests_endpoint, token))
-            assert (row.expr, row.nq, row.topk) == (expr, NQ, TOPK), row
+            assert (row.expr, row.nq, row.topk) == (expr, CANCEL_SEARCH_NQ, TOPK), row
             data = row.to_dict()
             assert data["request_id"] == row.request_id
             assert type(data["elapsed_ms"]) is int
@@ -608,7 +608,7 @@ class TestRunningRequestsLifecycle:
             control_baseline = baselines(control_expr)
             # The control runs to completion. Keep the targets larger so List
             # can observe both before they finish.
-            control_nq = 4096
+            target_nq, control_nq = 4096, 2048
             control_vectors = probes[np.arange(control_nq) % len(probes)]
             start = Barrier(len(expressions))
 
@@ -618,7 +618,9 @@ class TestRunningRequestsLifecycle:
 
             def live_search(expr):
                 if expr != control_expr:
-                    return search_for_management(app, collection, vectors, expr, client_request_id=traces[expr])
+                    return search_for_management(
+                        app, collection, vectors[:target_nq], expr, client_request_id=traces[expr]
+                    )
                 started = monotonic()
                 try:
                     return search_for_management(
@@ -630,7 +632,7 @@ class TestRunningRequestsLifecycle:
             with dql_rpc_attempts(app, start_barrier=start) as attempts:
                 calls = {expr: pool.submit(live_search, expr) for expr in expressions}
                 expected = {
-                    expr: (traces[expr], control_nq if expr == control_expr else len(vectors), TOPK)
+                    expr: (traces[expr], control_nq if expr == control_expr else target_nq, TOPK)
                     for expr in expressions
                 }
                 live = wait_for_requests(
@@ -1172,7 +1174,7 @@ class TestRunningRequestsDatabaseScope:
                         barrier.wait()
                         return client.search(
                             collection,
-                            vectors,
+                            vectors[:CANCEL_SEARCH_NQ],
                             anns_field="vector",
                             filter=expr,
                             limit=TOPK,
@@ -1192,7 +1194,7 @@ class TestRunningRequestsDatabaseScope:
                         for row in rows:
                             assert row["type"] == "Search" and row["collectionName"] == collection, row
                             assert row["state"] in {"Queued", "Running"}, row
-                            assert (row["expr"], row["nq"], row["topk"]) == (expr, NQ, TOPK), row
+                            assert (row["expr"], row["nq"], row["topk"]) == (expr, CANCEL_SEARCH_NQ, TOPK), row
                             assert row["dbName"] in traces and row["traceId"] == traces[row["dbName"]], row
                         current = {row["dbName"]: row for row in rows}
                         assert len(current) == len(rows), rows
@@ -1236,7 +1238,7 @@ class TestRunningRequestsDatabaseScope:
                         assert_live_request(snapshot)
                         previous = latest[name]
                         assert (snapshot.collection_name, snapshot.type, snapshot.expr) == (collection, "Search", expr)
-                        assert (snapshot.nq, snapshot.topk) == (NQ, TOPK)
+                        assert (snapshot.nq, snapshot.topk) == (CANCEL_SEARCH_NQ, TOPK)
                         assert (snapshot.user, snapshot.start_time_ms) == (previous["user"], previous["startTimeMs"])
                         assert snapshot.client_addr == previous["clientAddr"]
                         assert snapshot.elapsed_ms >= previous["elapsedMs"]
@@ -1290,11 +1292,10 @@ class TestRunningRequestsDQL:
         query_limit = 12_000
         reason = f"dql-{uuid4().hex}"
         target_expr, control_expr = (f"id < {2 * query_limit} and id % 2 == {parity}" for parity in (0, 1))
-        target_nq = 2048 if request_type == "HybridSearch" else 12_288
-        control_nq = 1024 if request_type == "HybridSearch" else 4096
-        if index_type == "IVF_FLAT":
-            # The surviving Search must reach List without occupying the CI executor for too long.
-            control_nq = 2048
+        if request_type == "HybridSearch":
+            target_nq, control_nq = 1024, 512
+        else:
+            target_nq, control_nq = 4096, 2048
 
         if index_type == "FLAT" and request_type != "HybridSearch":
             collection, shared_vectors, _, expected_vectors = request.getfixturevalue("shared_flat_dataset")
@@ -2357,29 +2358,15 @@ class TestRunningRequestsIterators:
 
 @pytest.fixture(scope="class")
 def readonly_schema_dataset(request, dataset_owner):
-    def build(setup, variant):
-        assert variant in {"mmap", "nullable", "add-field"}
-        collection, vectors = prepare_running_request_schema_collection(setup, dataset_owner, variant)
-        explicit_vector = None
-        if variant == "add-field":
-            dataset_owner.add_collection_field(
-                collection, "extra", DataType.INT64, nullable=True, default_value=7, timeout=60
-            )
-            explicit_vector = np.full(vectors.shape[1], 8, dtype=np.float32)
-            inserted = dataset_owner.insert(
-                collection, [{"id": len(vectors), "vector": explicit_vector.tolist(), "extra": 9}], timeout=60
-            )
-            assert inserted["insert_count"] == 1
-            dataset_owner.flush(collection, timeout=60)
-        load_running_request_schema_collection(dataset_owner, collection, variant)
-        if variant == "add-field":
-            (count,) = dataset_owner.query(
-                collection, filter="", output_fields=["count(*)"], consistency_level="Strong", timeout=30
-            )
-            assert sdk_int64(count["count(*)"]) == len(vectors) + 1, (collection, count)
-        return collection, vectors, explicit_vector
+    # Both transports reuse the same completed build and rollback state for each variant.
+    datasets = {}
 
-    return cached_dataset(request.addfinalizer, build)
+    def prepare(variant, build):
+        if variant not in datasets:
+            datasets[variant] = cached_dataset(request.addfinalizer, build)
+        return datasets[variant](variant)
+
+    return prepare
 
 
 class TestRunningRequestsSchema:
@@ -2399,13 +2386,38 @@ class TestRunningRequestsSchema:
         variant,
         transport,
         management_clients,
+        dataset_owner,
         readonly_schema_dataset,
         token,
     ):
         app, operator = management_clients
         sdk_search = transport == "python"
         expected_user = request_user(running_requests_endpoint, token, rest=not sdk_search)
-        collection, vectors, explicit_vector = readonly_schema_dataset(variant)
+
+        def build(setup, variant):
+            assert variant in {"mmap", "nullable", "add-field"}
+            # Insert and flush the original rows before evolving the schema.
+            collection, vectors = prepare_running_request_schema_collection(setup, dataset_owner, variant)
+            explicit_vector = None
+            if variant == "add-field":
+                dataset_owner.add_collection_field(
+                    collection, "extra", DataType.INT64, nullable=True, default_value=7, timeout=60
+                )
+                explicit_vector = np.full(vectors.shape[1], 8, dtype=np.float32)
+                inserted = dataset_owner.insert(
+                    collection, [{"id": len(vectors), "vector": explicit_vector.tolist(), "extra": 9}], timeout=60
+                )
+                assert inserted["insert_count"] == 1
+                dataset_owner.flush(collection, timeout=60)
+            load_running_request_schema_collection(dataset_owner, collection, variant)
+            if variant == "add-field":
+                (count,) = dataset_owner.query(
+                    collection, filter="", output_fields=["count(*)"], consistency_level="Strong", timeout=30
+                )
+                assert sdk_int64(count["count(*)"]) == len(vectors) + 1, (collection, count)
+            return collection, vectors, explicit_vector
+
+        collection, vectors, explicit_vector = readonly_schema_dataset(variant, build)
         assert not management_records(operator, collection_name=collection)
         explicit_expr = "extra == 9"
         expr = f"id >= -{int(uuid4().hex[:7], 16)}"
@@ -2686,7 +2698,7 @@ class TestRunningRequestsSnapshots:
                 search = asyncio.create_task(
                     caller.search(
                         collection,
-                        vectors,
+                        vectors[:CANCEL_SEARCH_NQ],
                         anns_field="vector",
                         limit=TOPK,
                         search_params={"metric_type": "L2"},
@@ -2716,7 +2728,7 @@ class TestRunningRequestsSnapshots:
                     assert rows[0].expr == "" and not search.done(), row
                     request_id = row["request_id"]
                     assert isinstance(request_id, str) and request_id == rows[0].request_id, row
-                    assert row["type"] == "Search" and row["nq"] == NQ and row["topk"] == TOPK
+                    assert row["type"] == "Search" and row["nq"] == CANCEL_SEARCH_NQ and row["topk"] == TOPK
                     assert type(row["elapsed_ms"]) is int and row["elapsed_ms"] >= 0
                     assert isinstance(row["task_ids"], list) and all(type(task) is int for task in row["task_ids"])
                     rpc_start = monotonic()
