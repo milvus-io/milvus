@@ -62,12 +62,19 @@ SelectedBackend(const Properties& options) {
     return selected->second;
 }
 
-// Format compatibility is checked on the selected composition, never by fallback.
+template <ScalarKey Key>
+constexpr bool
+AcceptsPositions(bool positioned) noexcept {
+    return !positioned || std::same_as<Key, Utf8>;
+}
+
+// Check family requirements before asking the selected backend about codecs.
 template <ScalarKey Key>
 void
 CheckFormats(const inverted::Backend<Key>& backend,
              const inverted::IndexInfo& info) {
-    if (!backend.Supports(info))
+    if (!AcceptsPositions<Key>(info.position_format.has_value()) ||
+        !backend.Supports(info))
         throw milvus::SegcoreError(
             milvus::ConfigInvalid,
             "Inverted backend selection disagrees with persisted formats");
@@ -419,6 +426,7 @@ BuildResult<Key>::BuildResult() = default;
 template <ScalarKey Key>
 BuildResult<Key>::BuildResult(BuildResult&& other) noexcept
     : validity_(std::move(other.validity_)),
+      expected_positions_(other.expected_positions_),
       usable_(std::exchange(other.usable_, false)) {
 }
 
@@ -450,7 +458,10 @@ Properties
 BuildSerializer<Key>::Metadata(bool encrypted) const {
     const auto stats = built_.Describe();
     const auto& info = stats.info;
-    if (!stats.Valid() ||
+    const bool positioned = info.position_format.has_value();
+    if (!stats.Valid() || !AcceptsPositions<Key>(positioned) ||
+        (built_.expected_positions_ &&
+         *built_.expected_positions_ != positioned) ||
         (built_.validity_ &&
          built_.validity_->View().RowCount() != info.row_count))
         InvalidState("Invalid Avocet build metadata");
@@ -642,12 +653,9 @@ InvertedIndexBuilder<Key>::Create(const BuildConfig& config) noexcept {
         if (config.row_count > (uint64_t{1} << 32))
             throw milvus::SegcoreError(milvus::InvalidParameter,
                                        "Avocet supports at most 2^32 rows");
-        if constexpr (!std::same_as<Key, Utf8>) {
-            if (config.with_positions)
-                throw milvus::SegcoreError(
-                    milvus::InvalidParameter,
-                    "Avocet positions require Utf8 keys");
-        }
+        if (!AcceptsPositions<Key>(config.with_positions))
+            throw milvus::SegcoreError(milvus::InvalidParameter,
+                                       "Avocet positions require Utf8 keys");
         auto backend =
             inverted::Registry<Key>().Find(SelectedBackend(config.options));
         auto builder = backend->CreateBuilder(config);
@@ -724,6 +732,7 @@ InvertedIndexBuilder<Key>::Finish(milvus::OpContext* context) && noexcept {
         if (!built)
             InvalidState("Avocet backend returned a null build result");
         built->validity_ = std::move(validity);
+        built->expected_positions_ = with_positions_;
         return built;
     });
 }

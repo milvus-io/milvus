@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <exception>
+#include <optional>
 #include <arrow/api.h>
 #include <arrow/io/api.h>
 #include <arrow/ipc/api.h>
@@ -94,6 +95,7 @@ struct State {
     std::shared_ptr<arrow::ArrayData> last_rows;
     std::vector<int64_t> keys;
     uint64_t documents = 0;
+    std::optional<internal::ComponentFormat> position_format;
     int indexes = 0;
     int destroyed_searchers = 0;
     std::exception_ptr append_failure;
@@ -190,7 +192,10 @@ class Built final : public inverted::BuildResult<Key> {
 
     inverted::ComponentStats
     Describe() const override {
-        return {{state_.documents, {"test.dict", 1}, {"test.post", 1}, {}},
+        return {{state_.documents,
+                 {"test.dict", 1},
+                 {"test.post", 1},
+                 state_.position_format},
                 64,
                 128,
                 256};
@@ -295,6 +300,32 @@ class Builder final : public InvertedIndexBuilder<Key> {
  private:
     State& state_;
 };
+
+TEST(AvocetComponents, EmptyIndexPreservesRequestedPositionMode) {
+    for (bool positioned : {false, true}) {
+        State state;
+        Builder<Utf8> builder({.row_count = 0, .with_positions = positioned},
+                              state);
+        auto built = std::move(builder).Finish(nullptr).value();
+        for (bool reported : {false, true}) {
+            state.position_format.reset();
+            if (reported)
+                state.position_format =
+                    internal::ComponentFormat{"test.positions", 1};
+            auto metadata = avocet::test::DescribeBuild(*built);
+            if (reported != positioned) {
+                ASSERT_FALSE(metadata);
+                EXPECT_EQ(metadata.error().NativeCode(),
+                          milvus::UnexpectedError);
+                EXPECT_TRUE(built->IsUsable());
+            } else {
+                ASSERT_TRUE(metadata);
+                EXPECT_EQ(metadata->contains("avocet.position"), positioned);
+                EXPECT_EQ(metadata->at("avocet.position_bytes"), "0");
+            }
+        }
+    }
+}
 
 template <ScalarKey Key>
 class RecordingBackend final : public inverted::Backend<Key> {
@@ -647,6 +678,16 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     invalid = metadata;
     invalid["avocet.rows"] = "2x";
     EXPECT_EQ(estimate(invalid).error().Code(), avocet::ErrorCode::CorruptData);
+    invalid = metadata;
+    // The recording backend accepts every format. The family still rejects
+    // positions for integer keys, even with an empty positions component.
+    invalid["avocet.position"] = "test.positions";
+    invalid["avocet.position_version"] = "1";
+    EXPECT_EQ(estimate(invalid).error().Code(),
+              ErrorCode::InvalidConfiguration);
+    invalid = metadata;
+    invalid["avocet.position_bytes"] = "1";
+    EXPECT_EQ(estimate(invalid).error().Code(), ErrorCode::CorruptData);
     invalid = metadata;
     invalid["avocet.posting_bytes"] = "9223372036854775808";
     EXPECT_EQ(estimate(invalid).error().Code(), avocet::ErrorCode::CorruptData);

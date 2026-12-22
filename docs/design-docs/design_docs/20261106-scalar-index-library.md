@@ -197,8 +197,10 @@ The default count hook returns `Unsupported`. The asynchronous hooks call
 their synchronous counterparts unless the backend overrides them.
 Backends check the combination of format IDs and versions in
 `inverted::IndexInfo` and report serialized sizes in `inverted::ComponentStats`.
-A position format records support for positions even when the component
-contains zero bytes.
+Only `Utf8` supports positions. The position format must match the requested
+`with_positions` mode even when the component contains zero bytes. The family
+checks the key type before asking a backend to accept the formats during
+estimation and open.
 
 Implement `Describe` on the result to persist the index. To support admission
 from the returned metadata, implement `EstimateResources` on the backend. The

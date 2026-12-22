@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "avocet/inverted/component.h"
@@ -99,6 +100,8 @@ class BuildResult : public avocet::BuildResult<Key> {
     CheckUsable() const;
 
     std::unique_ptr<internal::RowValidity> validity_;
+    // Finish records the requested mode independently of backend metadata.
+    std::optional<bool> expected_positions_;
     bool usable_ = true;
     mutable std::atomic_flag writing_{};
 };
