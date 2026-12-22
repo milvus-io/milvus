@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "segcore/json_stats/JsonStatsLoadPlan.h"
 #include "segcore/storagev2translator/JsonStatsTranslator.h"
 
 #include <utility>
@@ -95,11 +96,14 @@ JsonStatsTranslator::cell_id_of(milvus::cachinglayer::uid_t) const {
 
 milvus::cachinglayer::LoadingResourceUsage
 JsonStatsTranslator::estimated_loading_usage(
-    const std::vector<milvus::cachinglayer::cid_t>&) const {
-    // This coordination cell does not own another copy of the JSON payload.
-    // JsonKeyStats metadata remains segment-management overhead; the inner
-    // GroupChunk and BSON slots account for their own payloads.
-    return {};
+    const std::vector<milvus::cachinglayer::cid_t>& cids) const {
+    // The inner slots account for columns and BSON. Only the key map and
+    // its input buffer belong to the coordination cell.
+    const auto bytes = JsonStatsLoadPlan::Prepare(*info_proto_).metadata_bytes;
+    if (cids.empty() || !bytes) {
+        return {};
+    }
+    return {{bytes, 0}, {bytes, 0}};
 }
 
 int64_t
@@ -152,7 +156,9 @@ JsonStatsTranslator::get_cells(
     if (!info_proto_->warmup_policy().empty()) {
         config[milvus::index::WARMUP] = info_proto_->warmup_policy();
     }
-    config[milvus::index::INDEX_SIZE] = info_proto_->stats_size();
+    config[milvus::index::INDEX_SIZE] =
+        milvus::segcore::JsonStatsLoadPlan::Prepare(*info_proto_)
+            .shared_index_bytes;
     if (!info_proto_->base_path().empty()) {
         config[STATS_BASE_PATH_KEY] = info_proto_->base_path();
     }

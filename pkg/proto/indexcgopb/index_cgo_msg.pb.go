@@ -1367,19 +1367,20 @@ type LoadJsonKeyIndexInfo struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	FieldID      int64                 `protobuf:"varint,1,opt,name=FieldID,proto3" json:"FieldID,omitempty"`
-	Version      int64                 `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"`
-	BuildID      int64                 `protobuf:"varint,3,opt,name=buildID,proto3" json:"buildID,omitempty"`
-	Files        []string              `protobuf:"bytes,4,rep,name=files,proto3" json:"files,omitempty"`
-	Schema       *schemapb.FieldSchema `protobuf:"bytes,5,opt,name=schema,proto3" json:"schema,omitempty"`
-	CollectionID int64                 `protobuf:"varint,6,opt,name=collectionID,proto3" json:"collectionID,omitempty"`
-	PartitionID  int64                 `protobuf:"varint,7,opt,name=partitionID,proto3" json:"partitionID,omitempty"`
-	LoadPriority commonpb.LoadPriority `protobuf:"varint,8,opt,name=load_priority,json=loadPriority,proto3,enum=milvus.proto.common.LoadPriority" json:"load_priority,omitempty"`
-	EnableMmap   bool                  `protobuf:"varint,9,opt,name=enable_mmap,json=enableMmap,proto3" json:"enable_mmap,omitempty"`
-	MmapDirPath  string                `protobuf:"bytes,10,opt,name=mmap_dir_path,json=mmapDirPath,proto3" json:"mmap_dir_path,omitempty"`
-	StatsSize    int64                 `protobuf:"varint,11,opt,name=stats_size,json=statsSize,proto3" json:"stats_size,omitempty"`
-	WarmupPolicy string                `protobuf:"bytes,12,opt,name=warmup_policy,json=warmupPolicy,proto3" json:"warmup_policy,omitempty"` // "disable", "sync", or "async"; empty means use global config
-	BasePath     string                `protobuf:"bytes,13,opt,name=base_path,json=basePath,proto3" json:"base_path,omitempty"`             // remote base path; files are relative to this path
+	FieldID      int64                   `protobuf:"varint,1,opt,name=FieldID,proto3" json:"FieldID,omitempty"`
+	Version      int64                   `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"`
+	BuildID      int64                   `protobuf:"varint,3,opt,name=buildID,proto3" json:"buildID,omitempty"`
+	Files        []string                `protobuf:"bytes,4,rep,name=files,proto3" json:"files,omitempty"`
+	Schema       *schemapb.FieldSchema   `protobuf:"bytes,5,opt,name=schema,proto3" json:"schema,omitempty"`
+	CollectionID int64                   `protobuf:"varint,6,opt,name=collectionID,proto3" json:"collectionID,omitempty"`
+	PartitionID  int64                   `protobuf:"varint,7,opt,name=partitionID,proto3" json:"partitionID,omitempty"`
+	LoadPriority commonpb.LoadPriority   `protobuf:"varint,8,opt,name=load_priority,json=loadPriority,proto3,enum=milvus.proto.common.LoadPriority" json:"load_priority,omitempty"`
+	EnableMmap   bool                    `protobuf:"varint,9,opt,name=enable_mmap,json=enableMmap,proto3" json:"enable_mmap,omitempty"`
+	MmapDirPath  string                  `protobuf:"bytes,10,opt,name=mmap_dir_path,json=mmapDirPath,proto3" json:"mmap_dir_path,omitempty"`
+	StatsSize    int64                   `protobuf:"varint,11,opt,name=stats_size,json=statsSize,proto3" json:"stats_size,omitempty"`
+	WarmupPolicy string                  `protobuf:"bytes,12,opt,name=warmup_policy,json=warmupPolicy,proto3" json:"warmup_policy,omitempty"` // "disable", "sync", or "async"; empty means use global config
+	BasePath     string                  `protobuf:"bytes,13,opt,name=base_path,json=basePath,proto3" json:"base_path,omitempty"`             // remote base path; files are relative to this path
+	Sizes        *indexpb.JsonStatsSizes `protobuf:"bytes,14,opt,name=sizes,proto3" json:"sizes,omitempty"`
 }
 
 func (x *LoadJsonKeyIndexInfo) Reset() {
@@ -1503,6 +1504,13 @@ func (x *LoadJsonKeyIndexInfo) GetBasePath() string {
 		return x.BasePath
 	}
 	return ""
+}
+
+func (x *LoadJsonKeyIndexInfo) GetSizes() *indexpb.JsonStatsSizes {
+	if x != nil {
+		return x.Sizes
+	}
+	return nil
 }
 
 var File_index_cgo_msg_proto protoreflect.FileDescriptor
@@ -1813,7 +1821,7 @@ var file_index_cgo_msg_proto_rawDesc = []byte{
 	0x0c, 0x20, 0x01, 0x28, 0x09, 0x52, 0x0c, 0x77, 0x61, 0x72, 0x6d, 0x75, 0x70, 0x50, 0x6f, 0x6c,
 	0x69, 0x63, 0x79, 0x12, 0x1b, 0x0a, 0x09, 0x62, 0x61, 0x73, 0x65, 0x5f, 0x70, 0x61, 0x74, 0x68,
 	0x18, 0x0d, 0x20, 0x01, 0x28, 0x09, 0x52, 0x08, 0x62, 0x61, 0x73, 0x65, 0x50, 0x61, 0x74, 0x68,
-	0x22, 0xe8, 0x03, 0x0a, 0x14, 0x4c, 0x6f, 0x61, 0x64, 0x4a, 0x73, 0x6f, 0x6e, 0x4b, 0x65, 0x79,
+	0x22, 0xa2, 0x04, 0x0a, 0x14, 0x4c, 0x6f, 0x61, 0x64, 0x4a, 0x73, 0x6f, 0x6e, 0x4b, 0x65, 0x79,
 	0x49, 0x6e, 0x64, 0x65, 0x78, 0x49, 0x6e, 0x66, 0x6f, 0x12, 0x18, 0x0a, 0x07, 0x46, 0x69, 0x65,
 	0x6c, 0x64, 0x49, 0x44, 0x18, 0x01, 0x20, 0x01, 0x28, 0x03, 0x52, 0x07, 0x46, 0x69, 0x65, 0x6c,
 	0x64, 0x49, 0x44, 0x12, 0x18, 0x0a, 0x07, 0x76, 0x65, 0x72, 0x73, 0x69, 0x6f, 0x6e, 0x18, 0x02,
@@ -1843,11 +1851,15 @@ var file_index_cgo_msg_proto_rawDesc = []byte{
 	0x6d, 0x75, 0x70, 0x5f, 0x70, 0x6f, 0x6c, 0x69, 0x63, 0x79, 0x18, 0x0c, 0x20, 0x01, 0x28, 0x09,
 	0x52, 0x0c, 0x77, 0x61, 0x72, 0x6d, 0x75, 0x70, 0x50, 0x6f, 0x6c, 0x69, 0x63, 0x79, 0x12, 0x1b,
 	0x0a, 0x09, 0x62, 0x61, 0x73, 0x65, 0x5f, 0x70, 0x61, 0x74, 0x68, 0x18, 0x0d, 0x20, 0x01, 0x28,
-	0x09, 0x52, 0x08, 0x62, 0x61, 0x73, 0x65, 0x50, 0x61, 0x74, 0x68, 0x42, 0x35, 0x5a, 0x33, 0x67,
-	0x69, 0x74, 0x68, 0x75, 0x62, 0x2e, 0x63, 0x6f, 0x6d, 0x2f, 0x6d, 0x69, 0x6c, 0x76, 0x75, 0x73,
-	0x2d, 0x69, 0x6f, 0x2f, 0x6d, 0x69, 0x6c, 0x76, 0x75, 0x73, 0x2f, 0x70, 0x6b, 0x67, 0x2f, 0x76,
-	0x33, 0x2f, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x2f, 0x69, 0x6e, 0x64, 0x65, 0x78, 0x63, 0x67, 0x6f,
-	0x70, 0x62, 0x62, 0x06, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x33,
+	0x09, 0x52, 0x08, 0x62, 0x61, 0x73, 0x65, 0x50, 0x61, 0x74, 0x68, 0x12, 0x38, 0x0a, 0x05, 0x73,
+	0x69, 0x7a, 0x65, 0x73, 0x18, 0x0e, 0x20, 0x01, 0x28, 0x0b, 0x32, 0x22, 0x2e, 0x6d, 0x69, 0x6c,
+	0x76, 0x75, 0x73, 0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x2e, 0x69, 0x6e, 0x64, 0x65, 0x78, 0x2e,
+	0x4a, 0x73, 0x6f, 0x6e, 0x53, 0x74, 0x61, 0x74, 0x73, 0x53, 0x69, 0x7a, 0x65, 0x73, 0x52, 0x05,
+	0x73, 0x69, 0x7a, 0x65, 0x73, 0x42, 0x35, 0x5a, 0x33, 0x67, 0x69, 0x74, 0x68, 0x75, 0x62, 0x2e,
+	0x63, 0x6f, 0x6d, 0x2f, 0x6d, 0x69, 0x6c, 0x76, 0x75, 0x73, 0x2d, 0x69, 0x6f, 0x2f, 0x6d, 0x69,
+	0x6c, 0x76, 0x75, 0x73, 0x2f, 0x70, 0x6b, 0x67, 0x2f, 0x76, 0x33, 0x2f, 0x70, 0x72, 0x6f, 0x74,
+	0x6f, 0x2f, 0x69, 0x6e, 0x64, 0x65, 0x78, 0x63, 0x67, 0x6f, 0x70, 0x62, 0x62, 0x06, 0x70, 0x72,
+	0x6f, 0x74, 0x6f, 0x33,
 }
 
 var (
@@ -1884,6 +1896,7 @@ var file_index_cgo_msg_proto_goTypes = []interface{}{
 	(*schemapb.FieldSchema)(nil),       // 17: milvus.proto.schema.FieldSchema
 	(indexpb.IndexStorePathVersion)(0), // 18: milvus.proto.index.IndexStorePathVersion
 	(commonpb.LoadPriority)(0),         // 19: milvus.proto.common.LoadPriority
+	(*indexpb.JsonStatsSizes)(nil),     // 20: milvus.proto.index.JsonStatsSizes
 }
 var file_index_cgo_msg_proto_depIdxs = []int32{
 	16, // 0: milvus.proto.indexcgo.TypeParams.params:type_name -> milvus.proto.common.KeyValuePair
@@ -1907,11 +1920,12 @@ var file_index_cgo_msg_proto_depIdxs = []int32{
 	19, // 18: milvus.proto.indexcgo.LoadTextIndexInfo.load_priority:type_name -> milvus.proto.common.LoadPriority
 	17, // 19: milvus.proto.indexcgo.LoadJsonKeyIndexInfo.schema:type_name -> milvus.proto.schema.FieldSchema
 	19, // 20: milvus.proto.indexcgo.LoadJsonKeyIndexInfo.load_priority:type_name -> milvus.proto.common.LoadPriority
-	21, // [21:21] is the sub-list for method output_type
-	21, // [21:21] is the sub-list for method input_type
-	21, // [21:21] is the sub-list for extension type_name
-	21, // [21:21] is the sub-list for extension extendee
-	0,  // [0:21] is the sub-list for field type_name
+	20, // 21: milvus.proto.indexcgo.LoadJsonKeyIndexInfo.sizes:type_name -> milvus.proto.index.JsonStatsSizes
+	22, // [22:22] is the sub-list for method output_type
+	22, // [22:22] is the sub-list for method input_type
+	22, // [22:22] is the sub-list for extension type_name
+	22, // [22:22] is the sub-list for extension extendee
+	0,  // [0:22] is the sub-list for field type_name
 }
 
 func init() { file_index_cgo_msg_proto_init() }

@@ -16,8 +16,11 @@ package packed
 
 import (
 	"fmt"
+	"math"
+	"strings"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 )
 
 // FieldBinlogStatEntry builds a StatEntry from a FieldBinlog with the given key prefix.
@@ -73,6 +76,39 @@ func JSONKeyStatEntries(jsonStats map[int64]*datapb.JsonKeyStats) []StatEntry {
 				"json_key_stats_data_format": fmt.Sprintf("%d", js.GetJsonKeyStatsDataFormat()),
 			},
 		})
+		if s := js.GetSizes(); s != nil {
+			m := entries[len(entries)-1].Metadata
+			m["sizes_version"] = fmt.Sprint(int32(s.GetVersion()))
+			m["metadata_bytes"] = fmt.Sprint(s.GetMetadataBytes())
+			m["shredding_bytes"] = fmt.Sprint(s.GetShreddingBytes())
+			m["shared_index_bytes"] = fmt.Sprint(s.GetSharedIndexBytes())
+		}
 	}
 	return entries
+}
+
+// JSONStatsSizes preserves the aggregate-only format for unknown layouts.
+func JSONStatsSizes(files map[string]int64) *indexpb.JsonStatsSizes {
+	if files["meta.json"] <= 0 {
+		return nil
+	}
+	sizes := &indexpb.JsonStatsSizes{Version: indexpb.JsonStatsSizes_V1}
+	var total int64
+	for name, n := range files {
+		if n < 0 || n > math.MaxInt64-total {
+			return nil
+		}
+		total += n
+		switch {
+		case name == "meta.json":
+			sizes.MetadataBytes = n
+		case strings.HasPrefix(name, "shredding_data/"):
+			sizes.ShreddingBytes += n
+		case strings.HasPrefix(name, "shared_key_index/"):
+			sizes.SharedIndexBytes += n
+		default:
+			return nil
+		}
+	}
+	return sizes
 }

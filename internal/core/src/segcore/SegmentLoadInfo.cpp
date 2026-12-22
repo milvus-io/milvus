@@ -399,7 +399,14 @@ SegmentLoadInfo::ConvertJsonKeyStatsToLoadJsonKeyIndexInfo(
     info->set_collectionid(GetCollectionID());
     info->set_partitionid(GetPartitionID());
     info->set_load_priority(GetPriority());
-    info->set_stats_size(json_key_stats.log_size());
+    // A legacy memory hint can size BSON, but cannot validate encoded components.
+    const auto encoded = json_key_stats.log_size();
+    info->set_stats_size(encoded == 0 && json_key_stats.memory_size() > 0
+                             ? json_key_stats.memory_size()
+                             : encoded);
+    if (encoded > 0 && json_key_stats.has_sizes()) {
+        *info->mutable_sizes() = json_key_stats.sizes();
+    }
 
     auto& mmap_config = storage::MmapManager::GetInstance().GetMmapConfig();
     info->set_enable_mmap(mmap_config.GetJsonStatsEnableMmap());
@@ -1186,6 +1193,10 @@ SegmentLoadInfo::ComputeDiffJsonKeyStats(LoadDiff& diff,
         return;
     }
 
+    // TODO: Resolve JSON layout metadata during Prepare, like the segment
+    // manifest. Once builds preserve stable component IDs and versions, diff
+    // shredded column groups and the shared BSON index independently so adding
+    // a JSON path can reuse unchanged components without warming their data.
     const auto expected_format = CurrentJsonStatsDataFormatVersion();
     std::set<FieldId> current_fields;
     for (const auto& [field_id, stats] : GetJsonKeyStatsLogs()) {

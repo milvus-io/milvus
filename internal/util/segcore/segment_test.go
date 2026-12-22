@@ -519,7 +519,7 @@ func TestConvertToSegcoreSegmentLoadInfo_LegacyStatsRoot(t *testing.T) {
 							106: {FieldID: 106, BuildID: 10, Version: 1, Files: inputText},
 						},
 						JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{
-							107: {FieldID: 107, BuildID: 11, Version: 1, JsonKeyStatsDataFormat: 3, Files: inputJSON},
+							107: {FieldID: 107, BuildID: 11, Version: 1, JsonKeyStatsDataFormat: 3, Files: inputJSON, LogSize: 10, Sizes: &indexpb.JsonStatsSizes{Version: indexpb.JsonStatsSizes_V1, MetadataBytes: 2, ShreddingBytes: 3, SharedIndexBytes: 5}},
 						},
 					}
 					original := proto.Clone(src)
@@ -529,6 +529,7 @@ func TestConvertToSegcoreSegmentLoadInfo_LegacyStatsRoot(t *testing.T) {
 					assert.Equal(t, jsonBase, result.JsonKeyStatsLogs[107].BasePath)
 					assert.Equal(t, textFiles, result.TextStatsLogs[106].Files)
 					assert.Equal(t, jsonFiles, result.JsonKeyStatsLogs[107].Files)
+					require.EqualValues(t, 2, result.JsonKeyStatsLogs[107].GetSizes().GetMetadataBytes())
 					assert.True(t, proto.Equal(original, src), "conversion must not rewrite source metadata")
 				}
 			}

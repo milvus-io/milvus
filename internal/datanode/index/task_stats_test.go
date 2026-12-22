@@ -460,7 +460,7 @@ func TestStandaloneJSONKeyJobNegotiatesManifestCommit(t *testing.T) {
 
 		buildMock := mockey.Mock(indexcgowrapper.CreateJSONKeyStats).To(
 			func(_ context.Context, _ *indexcgopb.BuildIndexInfo) (*indexcgowrapper.JSONKeyStatsResult, error) {
-				return &indexcgowrapper.JSONKeyStatsResult{MemSize: 10, Files: map[string]int64{"json-stats": 10}}, nil
+				return &indexcgowrapper.JSONKeyStatsResult{MemSize: 10, Files: map[string]int64{"meta.json": 2, "shredding_data/0/0": 3, "shared_key_index/0": 5}}, nil
 			}).Build()
 		defer buildMock.UnPatch()
 		commitErr := errors.New("injected manifest commit failure")
@@ -481,12 +481,14 @@ func TestStandaloneJSONKeyJobNegotiatesManifestCommit(t *testing.T) {
 		info := mgr.GetStatsTaskInfo(clusterID, taskID)
 		require.Equal(t, baseManifest, info.BaseManifest)
 		require.NotEmpty(t, info.JSONKeyStatsLogs[fieldID].GetFiles())
+		require.EqualValues(t, 5, info.JSONKeyStatsLogs[fieldID].GetSizes().GetSharedIndexBytes())
 		_, stats, err := packed.NewStatsResolver(info.Manifest, cfg).WithJSONKeyStats(info.JSONKeyStatsLogs).TextAndJSONIndexStats()
 		require.NoError(t, err)
 		if !enableDelta || sub == indexpb.StatsSubJob_Sort {
 			require.NotEqual(t, baseManifest, info.Manifest)
 			require.NotNil(t, stats[fieldID], "worker must commit stats for legacy requests and Sort")
 			require.Equal(t, taskID, stats[fieldID].GetBuildID())
+			require.EqualValues(t, 3, stats[fieldID].GetSizes().GetShreddingBytes())
 			require.Equal(t, info.JSONKeyStatsLogs[fieldID].GetFiles(), stats[fieldID].GetFiles())
 		} else {
 			require.Equal(t, baseManifest, info.Manifest)

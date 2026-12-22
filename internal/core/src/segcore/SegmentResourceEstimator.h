@@ -16,44 +16,15 @@
 
 #pragma once
 
-#include <cstdint>
-#include <vector>
-
-#include "pb/cgo_msg.pb.h"
 #include "segcore/SegmentLoadInfo.h"
-#include "segcore/segment_resource_c.h"
+#include "segcore/load_action/LoadAction.h"
+#include "segcore/load_resource/ResourceEstimate.h"
 
 namespace milvus::segcore {
-
-// Native estimate; protobuf conversion belongs to the stateless API boundary.
-struct SegmentResourceUsage {
-    uint64_t final_memory_bytes{0};
-    uint64_t final_disk_bytes{0};
-    uint64_t timestamp_memory_bytes{0};
-    uint64_t interim_index_bytes{0};
-    uint64_t mmap_field_count{0};
-
-    bool
-    operator==(const SegmentResourceUsage&) const = default;
-};
-
-// Stateless estimates report residency and timestamps without starting load executors.
-std::vector<SegmentResourceUsage>
-EstimateSegmentResources(const proto::cgo::BatchLoadResourceRequest& request,
-                         double string_json_memory_factor = 1);
 
 // Node-wide allowance for concurrent streamed reads.
 CLoadResourceUsage
 SharedLoadOverheadLimit();
-
-// Metadata-only profile for one execution. Replacements count new allocations
-// without deducting old resources. resources.final_* are not part of this API.
-struct LoadDiffResourceEstimate {
-    SegmentResourceUsage resources;
-    CLoadResourceProfile profile{};
-    // Subset of added usage and private scratch retained by tiered admission.
-    CLoadResourceUsage non_evictable{};
-};
 
 // Estimates only actions in diff, without estimating whole-target occupancy.
 // All metadata comes from the prepared plan. No field/index payload is read.
@@ -62,5 +33,12 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                           const LoadDiff& diff,
                           const SealedFieldLayoutPtr& fields,
                           CSegmentLoadEstimateOptions options = {});
+
+LoadDiffResourceEstimate
+EstimateSelectedLoadActions(const SegmentLoadInfo& target,
+                            const LoadDiff& diff,
+                            const SealedFieldLayoutPtr& fields,
+                            CSegmentLoadEstimateOptions options,
+                            const LoadActions& actions);
 
 }  // namespace milvus::segcore

@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -31,6 +32,10 @@
 namespace arrow::fs {
 class FileSystem;
 }  // namespace arrow::fs
+
+namespace milvus_storage::api {
+struct ColumnGroup;
+}  // namespace milvus_storage::api
 
 namespace milvus_storage::vortex {
 class VortexCellGuard;
@@ -50,9 +55,28 @@ template <typename T>
 class CacheSlot;
 }  // namespace cachinglayer
 
+/// @brief Physical file coverage and metadata allocated before payload warmup.
+struct VortexLoadEstimate {
+    uint64_t file_bytes{0};
+    uint64_t rows{0};
+    uint64_t unsized_rows{0};
+    uint64_t metadata_bytes{0};
+    uint64_t coverage_scratch{0};
+
+    // The fallback covers the entire projection, including files of known size.
+    uint64_t
+    EstimatePayloadBytes(uint64_t fallback) const;
+};
+
 class VortexColumnGroup {
  public:
     using FileInfo = milvus_storage::api::ColumnGroupFile;
+
+    // A null group charges only the group and projected column objects.
+    static VortexLoadEstimate
+    EstimateLoadCost(const milvus_storage::api::ColumnGroup* group,
+                     size_t projected_field_count,
+                     std::optional<size_t> reused_files = std::nullopt);
 
     struct Options {
         SparseVortexFileBacking sparse_file_backing =

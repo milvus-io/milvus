@@ -85,6 +85,7 @@
 #include "segcore/SegmentReadLease.h"
 #include "segcore/SegmentInterface.h"
 #include "segcore/SegmentLoadInfo.h"
+#include "segcore/load_action/LoadAction.h"
 #include "segcore/Types.h"
 #include "segcore/storagev2translator/GroupCTMeta.h"
 #include "storage/MmapChunkManager.h"
@@ -465,6 +466,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         SegmentLoadInfo load_info;
         SealedFieldLayoutPtr fields;
         LoadDiff diff;
+        const LoadActions actions = SelectLoadActions(load_info, diff);
         // Estimates borrow the actions until execution takes ownership.
         std::mutex action_mutex{};
         bool consumed{false};
@@ -1650,6 +1652,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                const IdArray& id_array,
                milvus::OpContext* op_ctx = nullptr) const override;
 
+    friend struct LoadExecutionContext;
     class StagedStateCommitter;
 
     void
@@ -2008,6 +2011,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             FieldId,
             std::shared_ptr<milvus::proto::indexcgo::LoadJsonKeyIndexInfo>>&
             infos,
+        size_t width,
         const SegmentLoadInfo& segment_load_info,
         const SealedFieldLayoutPtr& schema_snapshot,
         StagedStateCommitter& committer);
@@ -2405,6 +2409,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                   LoadDiff& load_diff,
                   const SealedFieldLayoutPtr& schema_snapshot,
                   StagedStateCommitter& committer,
+                  const LoadActions& actions,
                   milvus::monitor::SegmentLoadTiming* timing = nullptr);
 
     void
@@ -2419,6 +2424,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                   SegmentLoadInfo& segment_load_info,
                   LoadDiff& load_diff,
                   const SealedFieldLayoutPtr& schema_snapshot,
+                  const LoadActions& actions,
                   milvus::monitor::SegmentLoadTiming* timing = nullptr);
 
     using FieldWarmups = std::unordered_map<FieldId, std::string>;

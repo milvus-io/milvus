@@ -20,6 +20,7 @@
 #include <folly/ScopeGuard.h>
 #include <folly/Try.h>
 #include <folly/coro/BlockingWait.h>
+#include <folly/coro/CurrentExecutor.h>
 #include <simdjson.h>
 #include <algorithm>
 #include <array>
@@ -52,6 +53,7 @@
 #include "NamedType/named_type_impl.hpp"
 #include "Types.h"
 #include "Utils.h"
+#include "segcore/load_action/LoadExecutionContext.h"
 #include "arrow/array.h"
 #include "arrow/result.h"
 #include "arrow/table.h"
@@ -7615,44 +7617,59 @@ ChunkedSegmentSealedImpl::LoadBatchJsonKeyIndexes(
     const std::unordered_map<
         FieldId,
         std::shared_ptr<milvus::proto::indexcgo::LoadJsonKeyIndexInfo>>& infos,
+    size_t width,
     const SegmentLoadInfo& segment_load_info,
     const SealedFieldLayoutPtr& schema_snapshot,
     StagedStateCommitter& committer) {
     auto pool = ThreadPools::GetMiddleLoadExecutor(
         op_ctx, segment_load_info.GetPriority());
+    const auto workers = std::min(width, infos.size());
+    std::mutex cursor_mutex;
+    auto cursor = infos.begin();
     std::vector<folly::SemiFuture<folly::Unit>> load_index_futures;
-    load_index_futures.reserve(infos.size());
+    load_index_futures.reserve(workers);
+    auto run = [&]() -> folly::coro::Task<void> {
+        // Stop assigning new fields after a worker fails. Already issued work drains.
+        auto stop = folly::makeGuard([&] {
+            std::lock_guard lock(cursor_mutex);
+            cursor = infos.end();
+        });
+        while (true) {
+            std::unique_lock lock(cursor_mutex);
+            if (cursor == infos.end()) {
+                stop.dismiss();
+                co_return;
+            }
+            const auto& [field_id, info] = *cursor++;
+            const bool more = cursor != infos.end();
+            lock.unlock();
+            AssertInfo(field_exists_in_schema(schema_snapshot, field_id),
+                       "field {} not found in schema when loading json stats",
+                       field_id.get());
+            auto slot = BuildJsonKeyStatsIndex(
+                op_ctx, info, segment_load_info.GetInsertChannel());
+            if (slot) {
+                committer.Commit([field_id, slot = std::move(slot)](
+                                     RuntimeResourceState& runtime,
+                                     PublishedSegmentState&) mutable {
+                    runtime.json_stats[field_id] = std::move(slot);
+                });
+            }
+            if (!more) {
+                stop.dismiss();
+                co_return;
+            }
+            // Let the weighted executor select the next priority between fields.
+            co_await folly::coro::co_reschedule_on_current_executor;
+        }
+    };
     auto futures_guard = folly::makeGuard(
         [&load_index_futures]() { storage::DrainFutures(load_index_futures); });
 
-    for (const auto& [field_id, info_proto] : infos) {
-        AssertInfo(field_exists_in_schema(schema_snapshot, field_id),
-                   "field {} not found in schema when loading json stats",
-                   field_id.get());
-        auto future =
-            folly::via(
-                pool.get(),
-                [this,
-                 op_ctx,
-                 field_id = field_id,
-                 info = info_proto,
-                 &segment_load_info,
-                 &committer]() {
-                    auto slot = BuildJsonKeyStatsIndex(
-                        op_ctx, info, segment_load_info.GetInsertChannel());
-                    if (slot == nullptr) {
-                        return;
-                    }
-                    committer.Commit([field_id, slot = std::move(slot)](
-                                         RuntimeResourceState& runtime,
-                                         PublishedSegmentState&) mutable {
-                        runtime.json_stats[field_id] = std::move(slot);
-                    });
-                })
-                .semi();
-        load_index_futures.emplace_back(std::move(future));
+    for (size_t i = 0; i < workers; ++i) {
+        load_index_futures.emplace_back(
+            folly::coro::co_withExecutor(pool.copy(), run()).start());
     }
-
     storage::WaitAllFutures(load_index_futures);
 }
 
@@ -9841,33 +9858,6 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
     };
     prepare_binlogs(diff.binlogs_to_load, false);
     prepare_binlogs(diff.binlogs_to_replace, true);
-    // Text builds run before drops. A retained column or a surviving binlog
-    // projection takes precedence over the scalar index, even when mmap'd.
-    if (!diff.text_indexes_to_create.empty()) {
-        for (auto& [id, build] : diff.text_indexes_to_create) {
-            if (const auto it = existing.raw_proxies.find(id);
-                it != existing.raw_proxies.end()) {
-                build.retained_source_mmap = it->second.mmap;
-            } else if (const auto source = existing.vortex_sources.find(id);
-                       source != existing.vortex_sources.end()) {
-                build.retained_vortex = source->second;
-            } else if (!segment_load_info.HasManifestPath()) {
-                build.reads_scalar_index =
-                    !existing.stored_fields.contains(id) &&
-                    target_index(id).has_raw;
-            }
-        }
-        for (const auto& [ids, policy] : diff.binlog_policies) {
-            for (const auto id : ids) {
-                auto it = diff.text_indexes_to_create.find(id);
-                if (it != diff.text_indexes_to_create.end()) {
-                    it->second.reads_scalar_index = false;
-                    it->second.retained_source_mmap.reset();
-                    it->second.retained_vortex.reset();
-                }
-            }
-        }
-    }
     const bool build_interim = ShouldBuildInterimIndexes();
     if (!build_interim || diff.load_external_manifest) {
         diff.interim_indexes_to_build.clear();
@@ -9969,15 +9959,6 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
                                prior,
                                op_ctx);
     diff.ForEachColumnGroup([&](const auto& action) {
-        if (!diff.text_indexes_to_create.empty()) {
-            for (const auto id : action.field_ids) {
-                if (auto it = diff.text_indexes_to_create.find(id);
-                    it != diff.text_indexes_to_create.end()) {
-                    it->second.retained_source_mmap.reset();
-                    it->second.retained_vortex.reset();
-                }
-            }
-        }
         if (!action.policy.lazy_materialization) {
             capture_pk(action.field_ids);
         }
@@ -9999,9 +9980,6 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
             build.element_count = counts->second.elements;
         }
     }
-    if (diff.fields_to_fill_default.empty()) {
-        return;
-    }
     std::erase_if(diff.fields_to_fill_default, [&](FieldId field) {
         if (existing.raw_ready_fields.contains(field) ||
             projected.contains(field) || target_index(field).has_raw ||
@@ -10015,6 +9993,44 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
                 {field}, segment_load_info, schema_snapshot, config, false));
         return false;
     });
+    // Validate the actual producers, not loaded_column_fields: it includes
+    // logical binlogs that were skipped in favor of an index.
+    if (!diff.text_indexes_to_create.empty()) {
+        const auto& builds = diff.text_indexes_to_create;
+        std::unordered_set<FieldId> produced;
+        produced.reserve(builds.size());
+        auto record = [&](const auto& ids) {
+            for (auto id : ids) {
+                if (builds.contains(id)) {
+                    produced.insert(id);
+                }
+            }
+        };
+        for (const auto& [ids, policy] : diff.binlog_policies) {
+            record(ids);
+        }
+        diff.ForEachColumnGroup(
+            [&](const auto& group) { record(group.field_ids); });
+        for (auto& [id, build] : diff.text_indexes_to_create) {
+            if (!produced.contains(id)) {
+                if (auto it = existing.raw_proxies.find(id);
+                    it != existing.raw_proxies.end()) {
+                    build.retained_source_mmap = it->second.mmap;
+                } else if (auto it = existing.vortex_sources.find(id);
+                           it != existing.vortex_sources.end()) {
+                    build.retained_vortex = it->second;
+                }
+            }
+            const bool column = produced.contains(id) ||
+                                diff.default_field_policies.contains(id) ||
+                                existing.stored_fields.contains(id);
+            build.reads_scalar_index = !column && target_index(id).has_raw;
+            AssertInfo(column || build.reads_scalar_index,
+                       "text index build for field {} requires a column or "
+                       "a scalar index with raw data",
+                       id.get());
+        }
+    }
     if (diff.text_indexes_to_create.empty() ||
         diff.default_field_policies.empty()) {
         return;
@@ -10369,6 +10385,7 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
     LoadDiff& diff,
     const SealedFieldLayoutPtr& schema_snapshot,
     StagedStateCommitter& committer,
+    const LoadActions& actions,
     milvus::monitor::SegmentLoadTiming* timing) {
     milvus::tracer::TraceContext trace_ctx;
 
@@ -10389,208 +10406,34 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
                   rows,
                   segment_load_info.GetNumOfRows());
     }
-    if (!diff.indexes_to_load.empty()) {
-        LoadBatchIndexes(trace_ctx,
-                         diff.indexes_to_load,
-                         schema_snapshot,
-                         op_ctx,
-                         false,
-                         committer);
-    }
-
-    CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
-    if (!diff.indexes_to_replace.empty()) {
-        LoadBatchIndexes(trace_ctx,
-                         diff.indexes_to_replace,
-                         schema_snapshot,
-                         op_ctx,
-                         true,
-                         committer);
-    }
-
-    milvus::monitor::SegmentLoadTiming::SwitchTo(
-        timing, milvus::monitor::SegmentLoadPhase::ColumnGroups);
-    CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
-    if (diff.load_external_manifest) {
-        LoadColumnGroups(segment_load_info,
-                         schema_snapshot,
-                         op_ctx,
-                         /*is_replace=*/diff.manifest_updated,
-                         committer,
-                         diff);
-    } else {
-        if (diff.HasColumnGroupActions()) {
-            const auto& storage_properties =
-                milvus::storage::LoonFFIPropertiesSingleton::GetInstance();
-            auto properties = storage_properties.GetProperties(
-                {.talon_stage = milvus::storage::kTalonStageLoadOpen});
-            auto column_groups = segment_load_info.GetColumnGroups();
-            auto arrow_schema = schema_snapshot->ConvertToLoonArrowSchema(
-                /*text_lob_as_binary=*/true);
-            auto needed_columns = std::make_shared<std::vector<std::string>>();
-            for (const auto& field_id : schema_snapshot->get_field_ids()) {
-                needed_columns->push_back(std::to_string(field_id.get()));
-            }
-            auto reader = std::shared_ptr<milvus_storage::api::Reader>(
-                milvus_storage::api::Reader::create(
-                    column_groups, arrow_schema, needed_columns, properties)
-                    .release());
-            if (storage::PluginLoader::GetInstance().getCipherPlugin()) {
-                reader->set_keyretriever([](const std::string& key_metadata) {
-                    return storage::KeyRetriever().GetKey(key_metadata);
-                });
-            }
-            committer.Commit(
-                [reader = std::move(reader)](RuntimeResourceState& runtime,
-                                             PublishedSegmentState&) mutable {
-                    runtime.reader = std::move(reader);
-                });
-
-            const auto& column_groups_to_load = diff.column_groups_to_load;
-            const auto& column_groups_to_lazyload =
-                diff.column_groups_to_lazyload;
-            const auto& column_groups_to_replace =
-                diff.column_groups_to_replace;
-            const auto& column_groups_to_lazyreplace =
-                diff.column_groups_to_lazyreplace;
-            const auto& local_formats = diff.column_group_formats;
-
-            // The external overload times its entire operation, including
-            // system-field synthesis. Internal loads time each batch here.
-            using Groups = decltype(diff.column_groups_to_load);
-            auto load_batch =
-                [&](const Groups& eager, const Groups& lazy, bool replace) {
-                    if (eager.empty() && lazy.empty()) {
-                        return;
-                    }
-                    milvus::monitor::QueryStageTimer batch_timer(
-                        milvus::monitor::QueryStage::LoadColumnGroupsBatch);
-                    LoadColumnGroups(column_groups,
-                                     properties,
-                                     eager,
-                                     lazy,
-                                     local_formats,
-                                     segment_load_info,
-                                     schema_snapshot,
-                                     op_ctx,
-                                     replace,
-                                     committer);
-                };
-            load_batch(column_groups_to_load, column_groups_to_lazyload, false);
-            load_batch(column_groups_to_replace, {}, true);
-            load_batch({}, column_groups_to_lazyreplace, true);
-        }
-    }
-
-    milvus::monitor::SegmentLoadTiming::SwitchTo(
-        timing, milvus::monitor::SegmentLoadPhase::TextLob);
-    CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
-    if (segment_load_info.HasManifestPath()) {
-        InitTextLobPaths(
-            segment_load_info.GetManifestPath(), schema_snapshot, committer);
-    }
-
-    milvus::monitor::SegmentLoadTiming::SwitchTo(
-        timing, milvus::monitor::SegmentLoadPhase::FieldData);
-    CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
-    if (!diff.binlogs_to_load.empty()) {
-        LoadBatchFieldData(trace_ctx,
-                           diff.binlogs_to_load,
-                           segment_load_info,
-                           schema_snapshot,
-                           op_ctx,
-                           false,
-                           committer,
-                           diff.binlog_policies);
-    }
-
-    CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
-    if (!diff.binlogs_to_replace.empty()) {
-        LoadBatchFieldData(trace_ctx,
-                           diff.binlogs_to_replace,
-                           segment_load_info,
-                           schema_snapshot,
-                           op_ctx,
-                           true,
-                           committer,
-                           diff.binlog_policies);
-    }
-
-    if (!diff.struct_offsets_to_build.empty()) {
-        std::unordered_set<FieldId> excluded_fields(
-            diff.fields_to_fill_default.begin(),
-            diff.fields_to_fill_default.end());
-        excluded_fields.insert(diff.default_fields_to_mark_only.begin(),
-                               diff.default_fields_to_mark_only.end());
-        committer.Commit(
-            [&](RuntimeResourceState& runtime, PublishedSegmentState&) {
-                BuildStructElementOffsets(runtime,
-                                          schema_snapshot,
-                                          segment_load_info,
-                                          diff.struct_offsets_to_build,
-                                          op_ctx,
-                                          diff.loaded_column_fields,
-                                          excluded_fields);
-            });
-    }
-
-    milvus::monitor::SegmentLoadTiming::SwitchTo(
-        timing, milvus::monitor::SegmentLoadPhase::TextIndexes);
-    CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
-    if (!diff.text_indexes_to_load.empty()) {
-        LoadBatchTextIndexes(op_ctx,
-                             diff.text_indexes_to_load,
-                             schema_snapshot,
+    // All payload work must come from the same actions used by admission.
+    // Adding a direct loader here silently bypasses its resource estimate.
+    LoadExecutionContext ctx{*this,
+                             op_ctx,
                              segment_load_info,
-                             committer);
-        for (const auto& [field_id, _] : diff.text_indexes_to_load) {
-            segment_load_info.ClearTextIndexCreated(field_id);
-        }
+                             diff,
+                             schema_snapshot,
+                             committer,
+                             trace_ctx};
+    const auto run = [&](const auto& action) {
+        milvus::monitor::SegmentLoadTiming::SwitchTo(timing, action->phase);
+        CheckCancellation(op_ctx, id_, "ExecuteLoadAction");
+        action->Execute(ctx);
+    };
+    using Phase = milvus::monitor::SegmentLoadPhase;
+    auto it = actions.begin();
+    for (; it != actions.end() && (*it)->phase != Phase::Finalize; ++it) {
+        run(*it);
     }
-
-    milvus::monitor::SegmentLoadTiming::SwitchTo(
-        timing, milvus::monitor::SegmentLoadPhase::JsonStats);
-    CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
-    if (!diff.json_stats_to_load.empty()) {
-        LoadBatchJsonKeyIndexes(op_ctx,
-                                diff.json_stats_to_load,
-                                segment_load_info,
-                                schema_snapshot,
-                                committer);
-    }
-    if (!diff.json_stats_to_replace.empty()) {
-        LoadBatchJsonKeyIndexes(op_ctx,
-                                diff.json_stats_to_replace,
-                                segment_load_info,
-                                schema_snapshot,
-                                committer);
-    }
-
-    milvus::monitor::SegmentLoadTiming::SwitchTo(
-        timing, milvus::monitor::SegmentLoadPhase::DefaultFields);
-    CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
-    if (!diff.fields_to_fill_default.empty()) {
-        FillDefaultValueFields(diff.fields_to_fill_default,
-                               segment_load_info,
-                               schema_snapshot,
-                               committer,
-                               diff.default_field_policies);
-    }
-
-    milvus::monitor::SegmentLoadTiming::SwitchTo(
-        timing, milvus::monitor::SegmentLoadPhase::CreateTextIndexes);
-    CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
-    if (!diff.text_indexes_to_create.empty()) {
-        for (const auto& [field_id, build] : diff.text_indexes_to_create) {
-            CreateTextIndexWithSchema(
-                field_id, schema_snapshot, build, op_ctx, committer);
-            RecordTextIndexCreated(segment_load_info, field_id);
-            committer.Commit([&](RuntimeResourceState&,
-                                 PublishedSegmentState& staged_state) {
-                staged_state.load_info =
-                    std::make_shared<const SegmentLoadInfo>(segment_load_info);
-            });
-        }
+    // Retire obsolete inputs even in a drop-only plan. Interim builders
+    // consume the surviving columns after this transaction boundary.
+    milvus::monitor::SegmentLoadTiming::SwitchTo(timing, Phase::Finalize);
+    FinalizeLoadDiff(
+        op_ctx, segment_load_info, diff, schema_snapshot, committer);
+    for (; it != actions.end(); ++it) {
+        AssertInfo((*it)->phase == Phase::Finalize,
+                   "staging action registered after finalization");
+        run(*it);
     }
 }
 
@@ -10697,8 +10540,6 @@ ChunkedSegmentSealedImpl::FinalizeLoadDiff(
             committer.RetireCacheIndexingLocked(runtime.indexes.Drop(key));
         }
     });
-    BuildInterimIndexes(
-        diff.interim_indexes_to_build, schema_snapshot, op_ctx, committer);
 }
 
 void
@@ -10791,8 +10632,8 @@ ChunkedSegmentSealedImpl::ReopenSchemaLocked(milvus::OpContext* op_ctx,
     PrepareLoadActions(new_local, diff, sch, existing, current.get(), op_ctx);
     StagedStateCommitter committer(
         *this, current, next_runtime.get(), staged.get(), diff.pk_index_warmup);
-    StageLoadDiff(op_ctx, new_local, diff, sch, committer);
-    FinalizeLoadDiff(op_ctx, new_local, diff, sch, committer);
+    const auto actions = SelectLoadActions(new_local, diff);
+    StageLoadDiff(op_ctx, new_local, diff, sch, committer, actions);
     new_local.CompactRuntimeInfoForManifest();
     auto published = std::make_shared<const SegmentLoadInfo>(new_local);
     auto delta = MakeStateDelta(sch,
@@ -10892,8 +10733,8 @@ ChunkedSegmentSealedImpl::Reopen(
         new_local, diff, target_schema, existing, current.get(), op_ctx);
     StagedStateCommitter committer(
         *this, current, next_runtime.get(), staged.get(), diff.pk_index_warmup);
-    StageLoadDiff(op_ctx, new_local, diff, target_schema, committer);
-    FinalizeLoadDiff(op_ctx, new_local, diff, target_schema, committer);
+    const auto actions = SelectLoadActions(new_local, diff);
+    StageLoadDiff(op_ctx, new_local, diff, target_schema, committer, actions);
     new_local.CompactRuntimeInfoForManifest();
     auto published = std::make_shared<const SegmentLoadInfo>(new_local);
     auto delta = MakeStateDelta(target_schema,
@@ -10997,7 +10838,8 @@ ChunkedSegmentSealedImpl::ExecuteLoadPlan(milvus::OpContext* op_ctx,
         timing.End(true);
         return false;
     }
-    ApplyLoadDiff(op_ctx, plan.load_info, plan.diff, plan.fields, &timing);
+    ApplyLoadDiff(
+        op_ctx, plan.load_info, plan.diff, plan.fields, plan.actions, &timing);
     return true;
 }
 
@@ -11007,6 +10849,7 @@ ChunkedSegmentSealedImpl::ApplyLoadDiff(
     SegmentLoadInfo& segment_load_info,
     LoadDiff& diff,
     const SealedFieldLayoutPtr& schema_snapshot,
+    const LoadActions& actions,
     milvus::monitor::SegmentLoadTiming* timing) {
     milvus::monitor::SegmentLoadTiming::SwitchTo(
         timing, milvus::monitor::SegmentLoadPhase::CloneState);
@@ -11023,12 +10866,13 @@ ChunkedSegmentSealedImpl::ApplyLoadDiff(
     NormalizePublishedState(*staged);
     StagedStateCommitter committer(
         *this, current, next_runtime.get(), staged.get(), diff.pk_index_warmup);
-    StageLoadDiff(
-        op_ctx, segment_load_info, diff, schema_snapshot, committer, timing);
-    milvus::monitor::SegmentLoadTiming::SwitchTo(
-        timing, milvus::monitor::SegmentLoadPhase::Finalize);
-    FinalizeLoadDiff(
-        op_ctx, segment_load_info, diff, schema_snapshot, committer);
+    StageLoadDiff(op_ctx,
+                  segment_load_info,
+                  diff,
+                  schema_snapshot,
+                  committer,
+                  actions,
+                  timing);
     milvus::monitor::SegmentLoadTiming::SwitchTo(
         timing, milvus::monitor::SegmentLoadPhase::Publish);
     segment_load_info.CompactRuntimeInfoForManifest();
@@ -12271,7 +12115,8 @@ ChunkedSegmentSealedImpl::Load(milvus::tracer::TraceContext& trace_ctx,
 
     PrepareLoadActions(
         mutable_copy, diff, fields, existing, snapshot.get(), op_ctx);
-    ApplyLoadDiff(op_ctx, mutable_copy, diff, fields, &timing);
+    const auto actions = SelectLoadActions(mutable_copy, diff);
+    ApplyLoadDiff(op_ctx, mutable_copy, diff, fields, actions, &timing);
 
     LOG_DEBUG("Successfully loaded segment {} with {} rows", id_, num_rows);
 }

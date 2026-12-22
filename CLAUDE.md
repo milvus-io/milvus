@@ -43,6 +43,19 @@ NEVER answer based on documentation alone or code alone. NEVER skip Step 2 — t
     - A state change depends on a value that is local to one cluster. For example: a segment ID, a node ID, an ID from the local TSO, or a local file path. Allocate such a value on the primary before the broadcast and carry it in the message. Otherwise, do not use it in the state change.
 - [**Storage Paths**](docs/agent_guides/storage/path_contract.md): Read before changing storage paths, manifests, local migration, or GC.
 
+## Sealed segment loading
+
+Register new physical work in `internal/core/src/segcore/load_action/`.
+Keep selection, resource demand and execution together. Add an execution
+fixture for the handler. If a change makes an existing batch allocate more,
+materialize a lazy source or run more tasks at once, update its estimate
+and peak-memory test in the same change.
+
+Keep payload reads out of preparation, retirement and publication. A direct
+loader call there or in the dispatcher bypasses admission. Reuse the prepared
+policy for both paths. Keep historical metadata inference in the resolver.
+See [the migration plan](docs/design-docs/segcore-load-actions.md).
+
 ## Testing
 
 Go tests MUST use `-tags dynamic,test` and `-gcflags="all=-N -l"` (disable optimizations/inlining) or they won't compile / mockey-based monkey patching will fail:

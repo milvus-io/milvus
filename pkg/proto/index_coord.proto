@@ -388,3 +388,16 @@ enum StatsSubJob {
     BM25Job=3;
     JsonKeyIndexJob = 4;
 }
+
+// Encoded file bytes per JSON stats component. Absent on historical builds.
+message JsonStatsSizes {
+    // Independent of the JSON index file format. Unknown versions use aggregate sizes.
+    enum Version {
+        UNKNOWN = 0;
+        V1 = 1;
+    }
+    Version version = 4;
+    int64 metadata_bytes = 1;
+    int64 shredding_bytes = 2;
+    int64 shared_index_bytes = 3;
+}
