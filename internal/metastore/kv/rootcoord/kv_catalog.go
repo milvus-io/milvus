@@ -697,8 +697,6 @@ func (kc *Catalog) alterModifyCollection(ctx context.Context, oldColl *model.Col
 	oldCollClone.SchemaVersion = newColl.SchemaVersion
 	oldCollClone.ShardInfos = newColl.ShardInfos
 	oldCollClone.ShardModulus = newColl.ShardModulus
-	oldCollClone.NextVChannelIndex = newColl.NextVChannelIndex
-	oldCollClone.PublishedShardTopology = proto.CloneOf(newColl.PublishedShardTopology)
 	oldCollClone.ExternalSource = newColl.ExternalSource
 	oldCollClone.ExternalSpec = newColl.ExternalSpec
 

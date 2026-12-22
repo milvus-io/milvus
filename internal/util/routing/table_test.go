@@ -29,14 +29,14 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func TestRepeatedSplitPreservesSiblingOffsets(t *testing.T) {
+func TestRepeatedSplitPreservesSiblingHashes(t *testing.T) {
 	names := []string{"s", "u", "v"}
 	table, err := Compile(names, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for generation := 0; generation < 12; generation++ {
-		source := table.LocateByRawOffset(0).LogicalVChannel
+		source := table.LocateByHash(0).LogicalVChannel
 		children := [2]string{fmt.Sprintf("left%d", generation), fmt.Sprintf("right%d", generation)}
 		modulus, residues, err := table.SplitResidues(source, children)
 		if err != nil {
@@ -52,15 +52,15 @@ func TestRepeatedSplitPreservesSiblingOffsets(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for offset := uint64(0); offset < uint64(modulus)*2; offset++ {
-			before := table.LocateByRawOffset(offset).LogicalVChannel
-			after := next.LocateByHash(uint32(offset)).LogicalVChannel
+		for hash := uint32(0); hash < modulus*2; hash++ {
+			before := table.LocateByHash(hash).LogicalVChannel
+			after := next.LocateByHash(hash).LogicalVChannel
 			if before == source {
 				if after != children[0] && after != children[1] {
-					t.Fatalf("offset %d moved to %s", offset, after)
+					t.Fatalf("hash %d moved to %s", hash, after)
 				}
 			} else if before != after {
-				t.Fatalf("sibling offset %d migrated from %s to %s", offset, before, after)
+				t.Fatalf("sibling hash %d migrated from %s to %s", hash, before, after)
 			}
 		}
 		table = next
@@ -69,8 +69,8 @@ func TestRepeatedSplitPreservesSiblingOffsets(t *testing.T) {
 
 func TestPreparingTargetsSharePhysicalSource(t *testing.T) {
 	source := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardSplitSourcePreparing}
-	left := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{0}}
-	right := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{2}}
+	left := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}}
+	right := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{2}}
 	sibling := &etcdpb.CollectionShardInfo{Residues: []uint32{1, 3}}
 	retired := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardRetired}
 	names := []string{"s", "u", "old", "left", "right"}
@@ -91,7 +91,7 @@ func TestPreparingTargetsSharePhysicalSource(t *testing.T) {
 			t.Fatalf("unexpected route %+v", dst)
 		}
 	}
-	if got := table.LocateByRawOffset(1<<35 + 1); got.Preparing() || got.PhysicalWriteVChannel != "u" {
+	if got := table.LocateByHash(3); got.Preparing() || got.PhysicalWriteVChannel != "u" {
 		t.Fatalf("sibling routed to %+v", got)
 	}
 	right.Residues[0] = 1
@@ -106,7 +106,7 @@ func TestPreparingTargetsSharePhysicalSource(t *testing.T) {
 func TestCompileRejectsIncompleteImages(t *testing.T) {
 	normal := &etcdpb.CollectionShardInfo{}
 	source := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardSplitSourcePreparing}
-	target := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}, PhysicalWriteVchannel: "s"}
+	target := &etcdpb.CollectionShardInfo{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}}
 	cases := []struct {
 		channels []string
 		infos    []*etcdpb.CollectionShardInfo
@@ -125,7 +125,7 @@ func TestCompileRejectsIncompleteImages(t *testing.T) {
 		{[]string{"s"}, []*etcdpb.CollectionShardInfo{{Residues: []uint32{1}}}, 1},
 		{[]string{"s"}, []*etcdpb.CollectionShardInfo{{State: 200}}, 1},
 		{[]string{"s"}, []*etcdpb.CollectionShardInfo{{State: etcdpb.ShardState_ShardFenced, Residues: []uint32{0}}}, 1},
-		{[]string{"s"}, []*etcdpb.CollectionShardInfo{{PhysicalWriteVchannel: "wrong"}}, 1},
+		{[]string{"s1", "s2"}, []*etcdpb.CollectionShardInfo{source, source}, 2},
 		{[]string{"s"}, []*etcdpb.CollectionShardInfo{source}, 1},
 		{[]string{"s", "t"}, []*etcdpb.CollectionShardInfo{source, target}, 1},
 		{[]string{"t"}, []*etcdpb.CollectionShardInfo{target}, 1},
@@ -212,8 +212,8 @@ func TestSplitResiduesRejectsPreparingTable(t *testing.T) {
 	infos := []*etcdpb.CollectionShardInfo{
 		{State: etcdpb.ShardState_ShardSplitSourcePreparing},
 		{Residues: []uint32{1, 3}},
-		{State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{0}},
-		{State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s", Residues: []uint32{2}},
+		{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}},
+		{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{2}},
 	}
 	table, err := Compile(names, infos, 4)
 	if err != nil {
@@ -223,6 +223,79 @@ func TestSplitResiduesRejectsPreparingTable(t *testing.T) {
 		if _, _, err := table.SplitResidues(source, [2]string{"c0", "c1"}); !errors.Is(err, merr.ErrServiceInternal) || merr.GetErrorType(err) != merr.SystemError {
 			t.Fatalf("expected SplitResidues(%q) to reject preparing table with SystemError, got %v", source, err)
 		}
+	}
+}
+
+func TestDerivedPublishedTopologyAndTransitions(t *testing.T) {
+	vcs := []string{"p0_10v0", "p1_10v1"}
+	pcs := []string{"p0", "p1"}
+	if got := PublishedReadVChannels(vcs, nil); len(got) != 2 || got[0] != "p0_10v0" || got[1] != "p1_10v1" {
+		t.Fatalf("unexpected initial read channels %v", got)
+	}
+	if got := PublishedReadShardEpoch(nil); got != 0 {
+		t.Fatalf("unexpected initial epoch %d", got)
+	}
+	nextIdx, err := NextVChannelIndex(vcs)
+	if err != nil || nextIdx != 2 {
+		t.Fatalf("NextVChannelIndex=(%d,%v), want (2,nil)", nextIdx, err)
+	}
+
+	vcs1, pcs1, infos1, mod1, changed, err := ApplyPrepare(vcs, pcs, []*etcdpb.CollectionShardInfo{{LastTruncateTimeTick: 42}, {}}, 0, "p0_10v0", [2]string{"p2_10v2", "p3_10v3"})
+	if err != nil || !changed || mod1 != 4 {
+		t.Fatalf("ApplyPrepare failed: changed=%v mod=%d err=%v", changed, mod1, err)
+	}
+	if got := PublishedReadVChannels(vcs1, infos1); len(got) != 2 || got[0] != "p0_10v0" || got[1] != "p1_10v1" {
+		t.Fatalf("prepare must keep source in read topology, got %v", got)
+	}
+	if got := PublishedReadShardEpoch(infos1); got != 0 {
+		t.Fatalf("prepare must keep epoch 0, got %d", got)
+	}
+	if infos1[2].GetLastTruncateTimeTick() != 42 || infos1[3].GetLastTruncateTimeTick() != 42 {
+		t.Fatalf("preparing targets did not inherit truncate timetick: %+v %+v", infos1[2], infos1[3])
+	}
+	// Idempotent Prepare replay.
+	_, _, _, _, changed, err = ApplyPrepare(vcs1, pcs1, infos1, mod1, "p0_10v0", [2]string{"p2_10v2", "p3_10v3"})
+	if err != nil || changed {
+		t.Fatalf("expected idempotent ApplyPrepare replay, got changed=%v err=%v", changed, err)
+	}
+
+	// Switch transitions source to Fenced and targets to Normal.
+	infos2, changed, err := ApplySwitch(vcs1, infos1, mod1, "p0_10v0", [2]string{"p2_10v2", "p3_10v3"})
+	if err != nil || !changed {
+		t.Fatalf("ApplySwitch failed: changed=%v err=%v", changed, err)
+	}
+	if got := PublishedReadVChannels(vcs1, infos2); len(got) != 3 || got[0] != "p1_10v1" || got[1] != "p2_10v2" || got[2] != "p3_10v3" {
+		t.Fatalf("switch must replace source with targets, got %v", got)
+	}
+	if got := PublishedReadShardEpoch(infos2); got != 1 {
+		t.Fatalf("switch must advance epoch to 1, got %d", got)
+	}
+	// Idempotent Switch replay (both Fenced and Retired).
+	_, changed, err = ApplySwitch(vcs1, infos2, mod1, "p0_10v0", [2]string{"p2_10v2", "p3_10v3"})
+	if err != nil || changed {
+		t.Fatalf("expected idempotent ApplySwitch replay, got changed=%v err=%v", changed, err)
+	}
+	infos2[0].State = etcdpb.ShardState_ShardRetired
+	if got := PublishedReadShardEpoch(infos2); got != 1 {
+		t.Fatalf("retire must preserve epoch 1, got %d", got)
+	}
+	nextIdx, err = NextVChannelIndex(vcs1)
+	if err != nil || nextIdx != 4 {
+		t.Fatalf("NextVChannelIndex after split=(%d,%v), want (4,nil)", nextIdx, err)
+	}
+
+	// Reject malformed inputs.
+	if _, err := NextVChannelIndex([]string{"bad"}); err == nil {
+		t.Fatal("expected invalid vchannel error")
+	}
+	if _, _, _, _, _, err := ApplyPrepare(vcs, []string{"p0"}, nil, 0, "p0_10v0", [2]string{"p2_10v2", "p3_10v3"}); err == nil {
+		t.Fatal("expected channel count mismatch error")
+	}
+	if _, _, _, _, _, err := ApplyPrepare(vcs, pcs, nil, 0, "p0_10v0", [2]string{"p2_10v2", "p2_10v3"}); err == nil {
+		t.Fatal("expected same-pchannel target rejection")
+	}
+	if _, _, err := ApplySwitch(vcs, nil, 0, "p0_10v0", [2]string{"p2_10v2", "p3_10v3"}); err == nil {
+		t.Fatal("expected uninitialized switch rejection")
 	}
 }
 

@@ -5289,11 +5289,6 @@ func TestCatalog_AlterCollectionPreservesShardSplitRouting(t *testing.T) {
 	newColl.VirtualChannelNames = []string{"p0_101v0", "p1_101v1", "p2_101v2"}
 	newColl.PhysicalChannelNames = []string{"p0", "p1", "p2"}
 	newColl.ShardModulus = 2
-	newColl.NextVChannelIndex = 3
-	newColl.PublishedShardTopology = &pb.PublishedShardTopology{
-		ReadShardEpoch: 0,
-		ReadVchannels:  []string{"p0_101v0"},
-	}
 	newColl.ShardInfos = map[string]*model.ShardInfo{
 		"p0_101v0": {
 			VChannelName: "p0_101v0",
@@ -5301,20 +5296,16 @@ func TestCatalog_AlterCollectionPreservesShardSplitRouting(t *testing.T) {
 			State:        pb.ShardState_ShardSplitSourcePreparing,
 		},
 		"p1_101v1": {
-			VChannelName:          "p1_101v1",
-			PChannelName:          "p1",
-			State:                 pb.ShardState_ShardSplitTargetPreparing,
-			Residues:              []uint32{0},
-			PhysicalWriteVChannel: "p0_101v0",
-			SwitchTimeTick:        15,
+			VChannelName: "p1_101v1",
+			PChannelName: "p1",
+			State:        pb.ShardState_ShardSplitTargetPreparing,
+			Residues:     []uint32{0},
 		},
 		"p2_101v2": {
-			VChannelName:          "p2_101v2",
-			PChannelName:          "p2",
-			State:                 pb.ShardState_ShardSplitTargetPreparing,
-			Residues:              []uint32{1},
-			PhysicalWriteVChannel: "p0_101v0",
-			SwitchTimeTick:        15,
+			VChannelName: "p2_101v2",
+			PChannelName: "p2",
+			State:        pb.ShardState_ShardSplitTargetPreparing,
+			Residues:     []uint32{1},
 		},
 	}
 
@@ -5323,10 +5314,10 @@ func TestCatalog_AlterCollectionPreservesShardSplitRouting(t *testing.T) {
 	reloaded, err := kc.GetCollectionByID(ctx, util.DefaultDBID, 20, oldColl.CollectionID)
 	require.NoError(t, err)
 	require.Equal(t, uint32(2), reloaded.ShardModulus)
-	require.Equal(t, uint32(3), reloaded.NextVChannelIndex)
-	require.True(t, proto.Equal(newColl.PublishedShardTopology, reloaded.PublishedShardTopology))
 
 	wire := model.MarshalCollectionModel(reloaded)
+	require.Equal(t, []string{"p0_101v0"}, routing.PublishedReadVChannels(wire.GetVirtualChannelNames(), wire.GetShardInfos()))
+	require.Zero(t, routing.PublishedReadShardEpoch(wire.GetShardInfos()))
 	table, err := routing.Compile(wire.GetVirtualChannelNames(), wire.GetShardInfos(), wire.GetShardModulus())
 	require.NoError(t, err)
 	require.Equal(t, "p1_101v1", table.LocateByHash(0).LogicalVChannel)

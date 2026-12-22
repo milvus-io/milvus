@@ -7,7 +7,6 @@ option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/messagespb";
 import "common.proto";
 import "schema.proto";
 import "data_coord.proto"; // for SegmentLevel, but it's a basic type should not be in datacoord.proto.
-import "etcd_meta.proto";
 import "index_coord.proto";
 import "internal.proto";
 import "milvus.proto";
@@ -405,7 +404,6 @@ message PrepareShardSplitMessageHeader {
 message PrepareShardSplitMessageBody {
     schema.CollectionSchema schema = 1;
     repeated int64 partition_ids = 2;
-    etcd.ShardRoutingImage routing_post_image = 3;
 }
 
 message SwitchShardSplitMessageHeader {
@@ -417,9 +415,7 @@ message SwitchShardSplitMessageHeader {
     repeated int64 sealed_segment_ids = 6; // Filled by Stage 1 on source WAL when sealing residual growing segments.
 }
 
-message SwitchShardSplitMessageBody {
-    etcd.ShardRoutingImage routing_post_image = 1;
-}
+message SwitchShardSplitMessageBody {}
 
 message RetireSplitSourceMessageHeader {
     int64 collection_id = 1;

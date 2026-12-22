@@ -840,8 +840,9 @@ enum ShardSplitTaskState {
   ShardSplitDone = 7;
 }
 
-message Uint32List {
-  repeated uint32 values = 1;
+message ShardResidues {
+  string vchannel = 1;
+  repeated uint32 residues = 2;
 }
 
 message ShardSplitTaskInfo {
@@ -849,17 +850,9 @@ message ShardSplitTaskInfo {
   int64 collection_id = 2;
   string source_vchannel = 3;
   repeated string target_vchannels = 4; // Ordinal order, immutable for the task.
-  repeated string target_pchannels = 5;
-  uint32 new_shard_modulus = 6;
-  map<string, Uint32List> target_residues = 7;
-  ShardSplitTaskState state = 8;
-  uint64 prepare_time_tick = 9;
-  uint64 switch_time_tick = 10;
-  uint64 target_switch_time_tick = 11;
-  view.DataVersion target_dataview_version = 12;
-  uint64 replicate_topology_version = 13;
-  uint64 local_replication_revision = 14; // Configuration revision pinned at replicated Prepare.
-  bool collection_dropping = 15;
+  ShardSplitTaskState state = 5;
+  uint64 switch_time_tick = 6;
+  bool collection_dropping = 7;
 }
 
 // Immutable per-plan routing projection for HashSplitCompaction workers and
@@ -869,8 +862,7 @@ message HashSplitRouting {
   int64 task_id = 1;
   string source_vchannel = 2;
   uint32 new_shard_modulus = 3;
-  repeated string target_vchannels = 4; // Ordinal order.
-  map<string, Uint32List> target_residues = 5;
+  repeated ShardResidues targets = 4; // Ordinal order.
 }
 
 enum CompactionType {

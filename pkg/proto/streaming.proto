@@ -874,42 +874,17 @@ message VChannelMeta {
     // Recovery format of this VChannel and its schema history. Absent on legacy records.
     int64 recovery_version = 8;
     VChannelSplitState split = 9;
-    IdempotencySeedRef idempotency_seed_ref = 10; // Cluster-local, survives target reassignments.
-    // Immutable target activation TimeTick; written once and preserved across consecutive splits.
-    uint64 split_genesis_time_tick = 11;
 }
 
 // Local WAL split metadata paired with VChannelMeta.state.
 // switch_time_tick strictly records the source shard's Stage 1 cutover
 // TimeTick (T_switch), written on the source in Stage 1 and propagated to
-// targets in Stage 2; target activation TimeTick (G_i) lives solely on
-// VChannelMeta.split_genesis_time_tick.
+// targets in Stage 2.
 message VChannelSplitState {
     int64 split_task_id = 1;
     string source_vchannel = 2;
     repeated string target_vchannels = 3; // Local names in ordinal order.
-    uint64 prepare_time_tick = 4;
-    uint64 switch_time_tick = 5; // Source cutover TimeTick (T_switch) only.
-}
-
-message IdempotencySeedRef {
-    int64 task_id = 1;
-    uint64 expire_ts = 2;
-}
-
-// Stored in local object storage by the source. The complete result for each
-// committed key is installed into both targets, including original offsets.
-message IdempotencySeed {
-    int64 collection_id = 1;
-    int64 task_id = 2;
-    string source_vchannel = 3;
-    uint64 switch_time_tick = 4;
-    repeated IdempotencySeedEntry entries = 5;
-}
-
-message IdempotencySeedEntry {
-    VChannelSummaryIdempotencyRecord idempotency = 1;
-    VChannelSummaryInsertRecord insert = 2;
+    uint64 switch_time_tick = 4; // Source cutover TimeTick (T_switch) only.
 }
 
 // CollectionInfoOfVChannel is the collection info in vchannel.
