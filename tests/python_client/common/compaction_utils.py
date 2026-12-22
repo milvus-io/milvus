@@ -378,11 +378,10 @@ def _index_coverage(descriptions, names, required_rows, collection_name):
     return ready and progress.keys() == names, progress
 
 
-def pk_lookup_snapshot(collection_id, timeout):
-    """Read DataCoord's PK gate for this collection. User index progress excludes system indexes."""
+def management_get(path, params, timeout, endpoint=None):
     from common.common_func import param_info
 
-    endpoint = os.environ.get("MILVUS_MANAGEMENT_URI")
+    endpoint = endpoint or os.environ.get("MILVUS_MANAGEMENT_URI")
     if not endpoint:
         uri = param_info.param_uri or f"http://{param_info.param_host}:{param_info.param_port}"
         address = urlsplit(uri if "://" in uri else f"//{uri}")
@@ -393,17 +392,35 @@ def pk_lookup_snapshot(collection_id, timeout):
         endpoint = f"{scheme}://{host}:9091"
     token = param_info.param_token
     response = requests.get(
-        endpoint.rstrip("/") + "/api/v1/_dc/segments",
-        params={"in": "dc", "collection_id": collection_id},
+        endpoint.rstrip("/") + path,
+        params=params,
         headers={"X-Milvus-Admin-Request": "true"},
         auth=tuple(token.split(":", 1)) if token and ":" in token else None,
         allow_redirects=False,
         timeout=timeout,
     )
     response.raise_for_status()
+    return response.json()
+
+
+def pk_ready_policy(timeout):
+    """Read the coordinator's own configuration, including per-process overrides."""
+    key = "dataCoord.segmentPKReadyPolicy"
+    payload = management_get(
+        "/management/config/get", {"keys": key}, timeout, os.environ.get("MILVUS_MIXCOORD_MANAGEMENT_URI")
+    )
+    values = [item.get("value") for item in payload["configs"] if item["key"] == key and not item.get("error")]
+    if len(values) != 1 or not values[0]:
+        raise ValueError(f"cannot verify {key}")
+    return values[0]
+
+
+def pk_lookup_snapshot(collection_id, timeout):
+    """Read DataCoord's PK gate for this collection. User index progress excludes system indexes."""
+    segments = management_get("/api/v1/_dc/segments", {"in": "dc", "collection_id": collection_id}, timeout)
     return {
         int(s["segment_id"]): s.get("pk_lookup_ready")
-        for s in response.json()
+        for s in segments
         if int(s["collection_id"]) == collection_id
         and s.get("state") == "Flushed"
         and s.get("level") == "L1"

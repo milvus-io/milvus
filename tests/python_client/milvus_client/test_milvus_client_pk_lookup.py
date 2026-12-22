@@ -9,6 +9,7 @@ from common.common_type import CaseLabel
 from common.pk_lookup_oracle import (
     assert_filtered_search,
     assert_rows,
+    assert_version,
     assert_visible,
     create_pk_collection,
     make_row,
@@ -68,20 +69,26 @@ class TestMilvusClientPKLookup(TestMilvusClientV2Base):
         client = self._client()
         name = create_pk_collection(self, client, dtype)
         keep, old, deleted = [make_row(dtype, i) for i in (30, 10, 20)]
-        client.insert(name, [keep, old, deleted])
+        assert client.insert(name, [keep, old, deleted])["insert_count"] == 3
         client.flush(name)
+        assert_visible(client, name, [keep, old, deleted])
+        for row in (old, deleted):
+            assert_version(client, name, row, visible=True)
         new = make_row(dtype, 10, 2)
-        client.upsert(name, [new])
-        client.delete(name, ids=[deleted["id"]])
+        assert client.upsert(name, [new])["upsert_count"] == 1
+        assert_visible(client, name, [keep, new, deleted])
+        assert_version(client, name, old, visible=False)
+        assert_version(client, name, new, visible=True)
+        assert_version(client, name, deleted, visible=True)
+        assert client.delete(name, ids=[deleted["id"]])["delete_count"] == 1
         for reload in (False, True):
             if reload:
                 client.flush(name)
                 reload_collection(client, name)
             assert_visible(client, name, [keep, new], [deleted["id"]])
-            for predicate in ('color == "red"', 'row_token == "row_10_v1"'):
-                expr = f"id == {json.dumps(old['id'])} and {predicate}"
-                assert not client.query(name, filter=expr)
-                assert_filtered_search(client, name, expr, {}, old["vector"])
+            assert_version(client, name, new, visible=True)
+            for row in (old, deleted):
+                assert_version(client, name, row, visible=False)
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("dtype", PK_TYPES)
@@ -112,6 +119,7 @@ class TestMilvusClientPKLookup(TestMilvusClientV2Base):
         expected = {r["id"]: r for r in rows if lo <= r["id"] < hi}
         assert_rows(client.query(name, filter=expr, output_fields=["*"]), expected)
         assert_filtered_search(client, name, expr, expected, rows[0]["vector"])
+        assert_filtered_search(client, name, expr, expected, rows[0]["vector"], top_k=3)
         for size in (1, 2, 3):
             _check_iterator(client, name, {k: v["row_token"] for k, v in expected.items()}, size, expr)
 
@@ -165,10 +173,16 @@ class TestMilvusClientPKLookup(TestMilvusClientV2Base):
             client.delete(name, ids=deleted)
             assert_visible(client, name, keep, deleted)
         fresh = [make_row(dtype, i, 2) for i in range(0, 4096, 4)]
-        client.insert(name, fresh)
-        client.flush(name)
-        reload_collection(client, name)
-        assert_visible(client, name, keep + fresh, set_deleted - {r["id"] for r in fresh})
+        assert client.insert(name, fresh)["insert_count"] == len(fresh)
+        missing = set_deleted - {r["id"] for r in fresh}
+        probes = [0, 2048, 4092]
+        for reload in (False, True):
+            if reload:
+                client.flush(name)
+                reload_collection(client, name)
+            assert_visible(client, name, keep + fresh, missing, affected=[pk_value(dtype, i) for i in probes])
+            for i in probes:
+                assert_version(client, name, make_row(dtype, i), visible=False)
 
     @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.parametrize("dtype", PK_TYPES)
@@ -257,7 +271,9 @@ class TestMilvusClientPKLookup(TestMilvusClientV2Base):
         client.insert(name, [fresh])
         client.upsert(name, [changed])
         expected = [dict(rows[0], extra=7), changed, dict(rows[2], extra=7), fresh]
-        assert_visible(client, name, expected)
+        assert_visible(client, name, expected, affected=[fresh["id"], changed["id"]])
+        assert_version(client, name, rows[1], visible=False)
         client.flush(name)
         reload_collection(client, name)
-        assert_visible(client, name, expected)
+        assert_visible(client, name, expected, affected=[fresh["id"], changed["id"]])
+        assert_version(client, name, rows[1], visible=False)

@@ -70,6 +70,7 @@ from common.snapshot_import_common import (
     scalar_rows,
     snapshot_file_fingerprints,
     snapshot_manifest_versions,
+    wait_for_owned_indexes,
     wait_for_snapshot_export,
 )
 from minio.credentials import StaticProvider
@@ -3012,17 +3013,7 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
 
     def _assert_owned_snapshot_search(self, client, name, rows, index, evidence):
         index_name, index_type, index_params = index
-        eligible = set(evidence["eligible_segments"])
-        loaded = [
-            segment for segment in client.list_loaded_segments(name, timeout=30) if segment.segment_id in eligible
-        ]
-        missing = eligible - {segment.segment_id for segment in loaded}
-        assert not missing, f"FN-17 eligible segments missing from the loaded collection: {sorted(missing)}"
-        # QueryView reports the built index type in index_name. The legacy path can report the user name.
-        assert all(
-            segment.index_id == evidence["index_id"] and segment.index_name in (index_name, index_type)
-            for segment in loaded
-        ), loaded
+        wait_for_owned_indexes(client, name, evidence, index_name, index_type, len(rows))
         exact = index_type == "IVF_FLAT"
         search_params = {"nprobe": index_params["nlist"]} if exact else {"ef": 128}
         queries = [rows[pk]["vec"] for pk in (0, 2048, 4095)]

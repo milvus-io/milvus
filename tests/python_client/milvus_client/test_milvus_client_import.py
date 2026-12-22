@@ -16,7 +16,14 @@ from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common.common_type import CaseLabel, CheckTasks
 from common.compaction_utils import reload_compaction_outputs, wait_for_stable_flushed_segments
-from common.pk_lookup_oracle import assert_visible, create_pk_collection, make_row, pk_value, reload_collection
+from common.pk_lookup_oracle import (
+    assert_version,
+    assert_visible,
+    create_pk_collection,
+    make_row,
+    pk_value,
+    reload_collection,
+)
 from common.text_lob_utils import new_minio_client
 from minio import Minio
 from minio.commonconfig import CopySource
@@ -584,35 +591,57 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         )
         rows = [make_row(dtype, i) for i in range(4096)]
         # Independent jobs keep both inputs available for the manual merge.
+        sources = []
+        previous = set()
         for part in range(2):
             path = tmp_path / f"part_{part}.parquet"
-            self._write_rows(path, rows[part::2][::-1], schema)
+            table = pa.Table.from_pylist(rows[part::2][::-1], schema=schema)
+            pq.write_table(table, path, row_group_size=512)
+            assert pq.ParquetFile(path).num_row_groups == 4
             self._import_and_wait(name, [[upload_import_file(path)]])
+            segments = self.wait_for_compaction_eligible_segments(
+                client, name, part + 1, index_name="vector", expected_rows=2048 * (part + 1), timeout=180
+            )
+            current = {segment.segment_id for segment in segments}
+            assert previous < current
+            sources.append(current - previous)
+            previous = current
         self.refresh_load(client, name)
         assert_visible(client, name, rows, [pk_value(dtype, 4096)])
+        old = [rows[i] for i in (0, 4095, 1, 4094)]
+        affected = [row["id"] for row in old]
         changed = [make_row(dtype, i, 2) for i in (0, 4095)]
-        client.upsert(name, changed)
+        assert client.upsert(name, changed)["upsert_count"] == 2
         rows[0], rows[-1] = changed
-        assert_visible(client, name, rows)
-        deleted = [rows[i]["id"] for i in (1, 4094)]
-        client.delete(name, ids=deleted)
-        assert_visible(client, name, [r for r in rows if r["id"] not in deleted], deleted)
+        assert_visible(client, name, rows, affected=affected)
+        for row in old[:2]:
+            assert_version(client, name, row, visible=False)
+        deleted = affected[2:]
+        assert client.delete(name, ids=deleted)["delete_count"] == 2
+        assert_visible(client, name, [r for r in rows if r["id"] not in deleted], deleted, affected=affected)
         rows[1] = make_row(dtype, 1, 3)
-        client.insert(name, [rows[1]])
+        assert client.insert(name, [rows[1]])["insert_count"] == 1
         rows.pop(4094)
+
+        def check_mutations():
+            assert_visible(client, name, rows, deleted[1:], affected=affected)
+            for row in old:
+                assert_version(client, name, row, visible=False)
+
+        check_mutations()
         client.flush(name)
         reload_collection(client, name)
-        assert_visible(client, name, rows, deleted[1:])
+        check_mutations()
         segments = self.wait_for_compaction_eligible_segments(client, name, 2, index_name="vector", timeout=180)
         compact_id = self.compact(client, name)[0]
         self.wait_for_compaction_ready(client, compact_id, timeout=180)
         plans = client.get_compaction_plans(compact_id).plans
-        assert any(len(set(plan.sources)) >= 2 for plan in plans), plans
+        assert any(all(group & set(plan.sources) for group in sources) for plan in plans), (sources, plans)
         retired = {sid for plan in plans for sid in plan.sources}
         before = {s.segment_id for s in segments}
         assert retired <= before
         reload_compaction_outputs(client, name, (before - retired) | {plan.target for plan in plans}, retired)
-        assert_visible(client, name, rows, deleted[1:])
+        check_mutations()
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_import_multi_file_auto_id_preserves_rows_and_file_progress(self, minio_host, minio_bucket, tmp_path):

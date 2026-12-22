@@ -67,23 +67,46 @@ def assert_rows(actual, expected):
                 assert r[field] == value, (r["id"], field, r[field], value)
 
 
-def assert_filtered_search(client, name, expr, expected, probe):
-    hits = client.search(
+def assert_filtered_search(client, name, expr, expected, probe, *, top_k=None):
+    results = client.search(
         name,
         data=[probe],
         filter=expr,
-        limit=len(expected) + 1,
+        limit=top_k if top_k is not None else len(expected) + 1,
         anns_field="vector",
         search_params={"metric_type": "L2"},
         output_fields=["*"],
-    )[0]
-    assert_rows([dict(hit["entity"], id=hit["id"]) for hit in hits], expected)
+    )
+    assert len(results) == 1, f"expected one query, received {len(results)}"
+    hits = results[0]
+    distances = {}
+    for key, row in expected.items():
+        delta = np.asarray(row["vector"], dtype=np.float64) - probe
+        distances[key] = float(delta @ delta)
+    nearest = sorted(distances.values())[:top_k]
+    assert len(hits) == len(nearest)
+    actual = []
     for hit in hits:
-        delta = np.asarray(expected[hit["id"]]["vector"]) - probe
-        np.testing.assert_allclose(hit["distance"], delta @ delta, rtol=1e-5, atol=1e-5)
+        key, entity = hit["id"], hit["entity"]
+        assert key in expected, key
+        assert "id" not in entity or entity["id"] == key, (key, entity.get("id"))
+        actual.append(dict(entity, id=key))
+        np.testing.assert_allclose(hit["distance"], distances[key], rtol=1e-5, atol=1e-5)
+    # Compare ordered scores independently of the returned IDs. Any subset
+    # tied at the cutoff is valid, but repeated keys and farther hits are not.
+    assert [distances[row["id"]] for row in actual] == nearest
+    assert_rows(actual, {row["id"]: expected[row["id"]] for row in actual})
 
 
-def assert_visible(client, name, rows, missing=()):
+def assert_version(client, name, row, *, visible):
+    for field in ("row_token", "color"):
+        expr = f"id == {json.dumps(row['id'])} and {field} == {json.dumps(row[field])}"
+        expected = {row["id"]: row} if visible else {}
+        assert_rows(client.query(name, filter=expr, output_fields=["*"]), expected)
+        assert_filtered_search(client, name, expr, expected, row["vector"])
+
+
+def assert_visible(client, name, rows, missing=(), *, affected=()):
     """Compare the full logical set and point reads, including negative probes."""
     expected = {r["id"]: r for r in rows}
     assert len(rows) == len(expected)
@@ -96,7 +119,8 @@ def assert_visible(client, name, rows, missing=()):
         subset = {key: expected[key] for key in batch if key in expected}
         assert_rows(client.get(name, ids=batch, output_fields=["*"]), subset)
         assert_rows(client.query(name, filter=f"id in {json.dumps(batch)}", output_fields=["*"]), subset)
-    sample = probes[:3] + sorted(missing)[:3]
+    sample = list(dict.fromkeys(probes[:3] + sorted(missing)[:3] + list(affected)))
+    assert set(sample) <= expected.keys() | set(missing)
     if sample:
         assert_filtered_search(
             client,

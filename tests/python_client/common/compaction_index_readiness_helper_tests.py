@@ -251,3 +251,63 @@ def test_pk_readiness_requires_visible_matching_segment(monkeypatch, uri, manage
     assert get.call_args.kwargs["params"] == {"in": "dc", "collection_id": 1}
     assert get.call_args.kwargs["timeout"] == 3
     response.raise_for_status.assert_called_once()
+
+
+def test_snapshot_config_uses_authenticated_management_request(monkeypatch):
+    from common.common_func import param_info
+    from common.snapshot_import_common import ownership_runtime_config
+
+    monkeypatch.setenv("MILVUS_MANAGEMENT_URI", "http://proxy:9091/")
+    monkeypatch.setattr(param_info, "param_token", "tester:test-only")
+    response = Mock()
+    response.json.return_value = {
+        "commonstorageuseloonffi": "true[FileSource]",
+        "datanodetextinlinethreshold": "65536[FileSource]",
+        "indexcoordsegmentminsegmentnumrowstoenableindex": "1024[FileSource]",
+    }
+    get = Mock(return_value=response)
+    monkeypatch.setattr(compaction_utils.requests, "get", get)
+    assert ownership_runtime_config()["target_storage_version"] == 3
+    assert get.call_args.args == ("http://proxy:9091/api/v1/_cluster/configs",)
+    assert get.call_args.kwargs["auth"] == ("tester", "test-only")
+    assert get.call_args.kwargs["allow_redirects"] is False
+    assert get.call_args.kwargs["headers"]["X-Milvus-Admin-Request"] == "true"
+
+
+@pytest.mark.parametrize("bad", [None, "wrong_pk", "wrong_type", "wrong_vector", "pending", "coverage", "missing_gate"])
+def test_snapshot_handoff_requires_matching_indexes(monkeypatch, bad):
+    from common import snapshot_import_common as snapshot
+
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "pk_indexed")
+    monkeypatch.setattr(snapshot, "pk_ready_policy", lambda timeout: "pk_indexed")
+    monkeypatch.setattr(snapshot.time, "sleep", lambda seconds: None)
+    gate = Mock(side_effect=[{21: False}, {21: None if bad == "missing_gate" else True}])
+    monkeypatch.setattr(snapshot, "pk_lookup_snapshot", gate)
+    client = Mock()
+    client.describe_collection.return_value = {"collection_id": 11, "fields": [{"is_primary": True, "field_id": 102}]}
+    segment = SimpleNamespace(segment_id=21, index_id=-102, index_name="STL_SORT")
+    if bad == "wrong_pk":
+        segment.index_id = -100
+    if bad == "wrong_type":
+        segment.index_name = "INVERTED"
+    if bad == "wrong_vector":
+        segment.index_id, segment.index_name = 6, "IVF_FLAT"
+    client.list_loaded_segments.side_effect = [[SimpleNamespace(segment_id=20)], [segment]]
+    client.describe_index.return_value = {
+        "field_name": "vec",
+        "index_type": "IVF_FLAT",
+        "pending_index_rows": int(bad == "pending"),
+        "indexed_rows": 4095 if bad == "coverage" else 4096,
+    }
+
+    def check():
+        snapshot.wait_for_owned_indexes(
+            client, "test", {"eligible_segments": [21], "index_id": 7}, "vec_index", "IVF_FLAT", 4096
+        )
+
+    if bad:
+        with pytest.raises(AssertionError):
+            check()
+    else:
+        check()
+    assert gate.call_count == 2

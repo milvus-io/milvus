@@ -28,6 +28,7 @@ import requests
 import urllib3
 from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
+from common.compaction_utils import management_get, pk_lookup_snapshot, pk_ready_policy
 from common.external_table_common import build_external_spec, get_minio_config, new_minio_client
 from fastavro import reader, schemaless_reader
 from minio.commonconfig import CopySource
@@ -1684,16 +1685,7 @@ class IndexEvidencePending(Exception):
 
 def ownership_runtime_config():
     """Read only three exported settings; never print or persist the full config response."""
-    endpoint = os.environ.get("MILVUS_MANAGEMENT_URI")
-    if not endpoint:
-        uri = cf.param_info.param_uri or f"http://{cf.param_info.param_host}:{cf.param_info.param_port}"
-        host = urlsplit(uri).hostname
-        assert host, "FN-17 requires a valid Proxy URI or MILVUS_MANAGEMENT_URI override"
-        host = f"[{host}]" if ":" in host else host
-        endpoint = f"http://{host}:9091"
-    response = requests.get(endpoint.rstrip("/") + "/api/v1/_cluster/configs", timeout=30)
-    response.raise_for_status()
-    config = response.json()
+    config = management_get("/api/v1/_cluster/configs", {}, timeout=30)
 
     def value(key):
         """Look up a config key in canonical or lowercased form and return its value as text."""
@@ -1926,6 +1918,53 @@ def inspect_snapshot_ownership(
     found["eligible_segments"] = sorted(eligible_segments)
     log.info(f"SI-FN-17 {layout} storage evidence={found}")
     return found
+
+
+def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_rows):
+    """Correlate a captured target manifest with the serving segments."""
+    eligible = set(evidence["eligible_segments"])
+    assert eligible
+    # Import can finish with a sorted L1 before its system index is scheduled.
+    # Strict mode allows one DataCoord reconciliation (10 x 60s by default).
+    strict = os.getenv("MILVUS_EXPECTED_PK_POLICY") == "pk_indexed"
+    schema = client.describe_collection(name)
+    if strict:
+        assert pk_ready_policy(10) == "pk_indexed"
+        collection_id = schema["collection_id"]
+    started = time.monotonic()
+    deadline = started + (660 if strict else 90)
+    observed, readiness = [], {}
+    while (remaining := deadline - time.monotonic()) > 0:
+        observed = client.list_loaded_segments(name, timeout=min(30, remaining))
+        loaded = [segment for segment in observed if segment.segment_id in eligible]
+        missing = eligible - {segment.segment_id for segment in loaded}
+        if strict:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                continue
+            readiness = pk_lookup_snapshot(collection_id, min(10, remaining))
+            absent = [sid for sid in eligible if sid in readiness and not isinstance(readiness[sid], bool)]
+            assert not absent, f"FN-17 missing DataCoord readiness for {absent}"
+        if not missing and (not strict or all(readiness.get(sid) is True for sid in eligible)):
+            log.info(f"FN-17 {name} serving {eligible} after {time.monotonic() - started:.1f}s")
+            break
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+    else:
+        raise AssertionError(f"FN-17 expected {eligible} in {name}, loaded={observed}, pk_ready={readiness}")
+    # QueryView sorts required indexes by signed ID and exposes only
+    # the first through GetQuerySegmentInfo. A system lookup can occupy
+    # this slot. The snapshot already proves the vector ID/type/files
+    # on every eligible segment. Also require current public coverage.
+    pk = next(field["field_id"] for field in schema["fields"] if field.get("is_primary"))
+    for segment in loaded:
+        if segment.index_id < 0:
+            assert (segment.index_id, segment.index_name) == (-pk, "STL_SORT"), segment
+        else:
+            assert segment.index_id == evidence["index_id"], segment
+            assert segment.index_name in (index_name, index_type), segment
+    vector = client.describe_index(name, index_name)
+    assert vector["field_name"] == "vec" and vector["index_type"] == index_type, vector
+    assert vector["pending_index_rows"] == 0 and vector["indexed_rows"] == num_rows, vector
 
 
 def assert_owned_index_search(results, queries, rows, required_hits):

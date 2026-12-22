@@ -16,6 +16,13 @@ from pymilvus.client.types import Plan, SegmentInfo
 pytestmark = pytest.mark.tags("CompactionIntegrityUnit")
 
 
+@pytest.fixture(autouse=True)
+def isolate_pk_environment(monkeypatch):
+    for key in ("MILVUS_EXPECTED_PK_POLICY", "MILVUS_MANAGEMENT_URI", "MILVUS_MIXCOORD_MANAGEMENT_URI"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(integrity.requests, "get", Mock(side_effect=AssertionError("unexpected management request")))
+
+
 @pytest.fixture
 def continuous():
     from milvus_client import test_milvus_client_continuous_data_integrity
@@ -1564,8 +1571,13 @@ def test_v2_ddl_workload_validates_each_stage_and_restores_bump_config(monkeypat
     ],
 )
 def test_active_pk_policy(monkeypatch, policy, ordered, ready, expected):
+    monkeypatch.setattr(integrity, "pk_ready_policy", lambda timeout: "pk_indexed")
     snapshot = Mock(return_value={20: ready, 21: True})
     monkeypatch.setattr(integrity, "pk_lookup_snapshot", snapshot)
+    if ready is None and (policy == "pk_indexed" or (policy == "either" and not ordered)):
+        with pytest.raises(AssertionError, match="BLOCKED"):
+            integrity._active_pk_ready({20: {"is_sorted": ordered}}, 1, policy, 3)
+        return
     assert integrity._active_pk_ready({20: {"is_sorted": ordered}}, 1, policy, 3) is expected
     if policy in {"none", "sorted"} or (policy == "either" and ordered):
         snapshot.assert_not_called()
@@ -1587,3 +1599,74 @@ def test_pk_checkpoint_restarts_on_regression_and_replacement(monkeypatch):
     checkpoint = integrity._wait_for_compaction_integrity_checkpoint(client, "c", 10, {}, transition_policy="stable")
     assert snapshot.call_count == len(ids)
     assert checkpoint["active"][21]["pk_lookup_ready"] is True
+
+
+@pytest.mark.parametrize("actual", ["none", "either", "sorted", "auto"])
+def test_pk_indexed_rejects_weaker_gate(monkeypatch, actual):
+    monkeypatch.setenv("MILVUS_MIXCOORD_MANAGEMENT_URI", "http://coord:9091")
+    response = Mock()
+    response.json.return_value = {"configs": [{"key": "dataCoord.segmentPKReadyPolicy", "value": actual}]}
+    get = Mock(return_value=response)
+    monkeypatch.setattr(integrity.requests, "get", get)
+    monkeypatch.setattr(integrity, "pk_lookup_snapshot", Mock(return_value={20: True}))
+    with pytest.raises(AssertionError, match="MixCoord"):
+        integrity._active_pk_ready({20: {"is_sorted": True}}, 1, "pk_indexed", 3)
+    assert get.call_args.args == ("http://coord:9091/management/config/get",)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        integrity.requests.Timeout(),
+        integrity.requests.HTTPError(response=SimpleNamespace(status_code=403)),
+        ValueError(),
+    ],
+)
+def test_pk_policy_unavailable(monkeypatch, error):
+    monkeypatch.setattr(integrity, "pk_ready_policy", Mock(side_effect=error))
+    with pytest.raises(pytest.fail.Exception, match="BLOCKED"):
+        integrity._active_pk_ready({20: {"is_sorted": True}}, 1, "pk_indexed", 3)
+
+
+def test_pk_policy_waits_for_new_segment(monkeypatch):
+    monkeypatch.setattr(integrity, "pk_ready_policy", lambda timeout: "pk_indexed")
+    monkeypatch.setattr(integrity, "pk_lookup_snapshot", Mock(return_value={21: True}))
+    assert not integrity._active_pk_ready({20: {"is_sorted": True}}, 1, "pk_indexed", 3)
+
+
+@pytest.mark.parametrize("bad", ["nq", "entity", "order", "duplicate", "score", "farther", "extra", "missing"])
+def test_pk_search_top_k(bad):
+    from common.pk_lookup_oracle import assert_filtered_search
+
+    expected = {i: {"id": i, "vector": [float(i)]} for i in (0, 1, -1, 3)}
+    client = Mock()
+
+    def hit(i):
+        return {"id": i, "entity": dict(expected[i]), "distance": i * i}
+
+    def check():
+        assert_filtered_search(client, "c", "", expected, [0.0], top_k=2)
+
+    for tied in (1, -1):
+        client.search.return_value = [[hit(0), hit(tied)]]
+        check()
+    hits = [hit(0), hit(1)]
+    client.search.return_value = [hits]
+    if bad == "nq":
+        client.search.return_value.append([])
+    elif bad == "entity":
+        hits[0]["entity"]["id"] = 3
+    elif bad == "order":
+        hits.reverse()
+    elif bad == "duplicate":
+        hits[1] = hits[0]
+    elif bad == "score":
+        hits[1]["distance"] = 2
+    elif bad == "farther":
+        hits[1] = hit(3)
+    elif bad == "extra":
+        hits.append(hit(-1))
+    else:
+        hits.pop()
+    with pytest.raises(AssertionError):
+        check()

@@ -1036,15 +1036,20 @@ class TestMilvusClientUpsertValid(TestMilvusClientV2Base):
 
         exp = f"int64 >= {start} && int64 < {upsert_nb + start}"
         fields = [pk, default_float_field_name, default_float_vec_field_name]
-        res = self.query(client, collection_name, filter="int64 >= 0", output_fields=fields)[0]
-        assert len(res) == len(expected) == initial_nb
-        assert {row[pk] for row in res} == expected.keys()
-        for row in res:
-            truth = expected[row[pk]]
-            assert row[default_float_field_name] == np.float32(truth[default_float_field_name])
-            np.testing.assert_array_equal(
-                row[default_float_vec_field_name], np.asarray(truth[default_float_vec_field_name], dtype=np.float32)
-            )
+
+        def check_range(expr, keys):
+            res = self.query(client, collection_name, filter=expr, output_fields=fields)[0]
+            assert len(res) == len(keys)
+            assert {row[pk] for row in res} == keys
+            for row in res:
+                truth = expected[row[pk]]
+                assert row[default_float_field_name] == np.float32(truth[default_float_field_name])
+                np.testing.assert_array_equal(
+                    row[default_float_vec_field_name], np.asarray(truth[default_float_vec_field_name], dtype=np.float32)
+                )
+
+        check_range("int64 >= 0", set(range(initial_nb)))
+        check_range(exp, set(range(start, start + upsert_nb)))
         assert not client.query(collection_name, filter=f"({exp}) and {default_float_field_name} >= 0")
 
         self.drop_collection(client, collection_name)

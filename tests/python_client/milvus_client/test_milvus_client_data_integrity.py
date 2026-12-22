@@ -10,11 +10,12 @@ from contextlib import contextmanager
 
 import numpy as np
 import pytest
+import requests
 from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common import common_type as ct
 from common.common_type import CaseLabel
-from common.compaction_utils import pk_lookup_snapshot
+from common.compaction_utils import pk_lookup_snapshot, pk_ready_policy
 from pymilvus import BulkInsertState, DataType, DefaultConfig, FieldSchema, Function, FunctionType, MilvusException
 from pymilvus.bulk_writer import BulkFileType, RemoteBulkWriter
 from utils.etcd_config import MilvusEtcdConfigController
@@ -2323,7 +2324,27 @@ def _active_pk_ready(active, collection_id, policy, timeout):
     required = set(active) if policy == "pk_indexed" else unsorted
     if not required:
         return True
-    snapshot = pk_lookup_snapshot(collection_id, timeout)
+    # pk_lookup_ready is policy-dependent. A sorted segment under "either"
+    # and every segment under "none" may be ready without a system index.
+    try:
+        if policy == "pk_indexed":
+            deadline = time.monotonic() + timeout
+            actual = pk_ready_policy(timeout)
+            assert actual == policy, f"expected {policy}, MixCoord reports {actual}"
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                return False
+        snapshot = pk_lookup_snapshot(collection_id, timeout)
+    except (requests.RequestException, KeyError, TypeError, ValueError) as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        pytest.fail(
+            f"BLOCKED PK readiness for collection {collection_id}, policy={policy}, "
+            f"{type(exc).__name__}, HTTP status={status}. Check MILVUS_MANAGEMENT_URI "
+            "and the MixCoord endpoint MILVUS_MIXCOORD_MANAGEMENT_URI for pk_indexed.",
+            pytrace=False,
+        )
+    unavailable = [sid for sid in required if sid in snapshot and not isinstance(snapshot[sid], bool)]
+    assert not unavailable, f"BLOCKED missing DataCoord pk_lookup_ready for segments {unavailable}"
     for sid in required:
         active[sid]["pk_lookup_ready"] = snapshot.get(sid)
     return all(snapshot.get(sid) is True for sid in required)
