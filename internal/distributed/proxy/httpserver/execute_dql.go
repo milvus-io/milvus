@@ -59,11 +59,42 @@ type ExecuteDQLReqV2 struct {
 	Requests       []stdjson.RawMessage `json:"requests"`
 	MaxConcurrency uint32               `json:"maxConcurrency"`
 	TimeoutMs      *int64               `json:"timeoutMs"`
+	Union          stdjson.RawMessage   `json:"union,omitempty"`
+	Rerank         stdjson.RawMessage   `json:"rerank,omitempty"`
+	Limit          stdjson.RawMessage   `json:"limit,omitempty"`
+	Offset         stdjson.RawMessage   `json:"offset,omitempty"`
 
 	headerTimeout *time.Duration
 }
 
 func (req *ExecuteDQLReqV2) GetDbName() string { return req.DbName }
+
+func validateExecuteDQLBatchOptions(req *ExecuteDQLReqV2) error {
+	for _, option := range []struct {
+		name  string
+		value stdjson.RawMessage
+	}{
+		{"union", req.Union},
+		{"rerank", req.Rerank},
+		{"limit", req.Limit},
+		{"offset", req.Offset},
+	} {
+		if len(option.value) > 0 {
+			return merr.WrapErrParameterInvalidMsg("ExecuteDQL does not support batch %q option", option.name)
+		}
+	}
+	return nil
+}
+
+func validateExecuteDQLSearchOptions(timeoutMs, dependsOn stdjson.RawMessage) error {
+	if len(timeoutMs) > 0 {
+		return merr.WrapErrParameterInvalidMsg("ExecuteDQL search does not support %q option", "timeoutMs")
+	}
+	if len(dependsOn) > 0 {
+		return merr.WrapErrParameterInvalidMsg("ExecuteDQL search does not support %q option", "dependsOn")
+	}
+	return nil
+}
 
 type executeDQLProxy interface {
 	CheckExecuteDQLAdmission() error
@@ -263,6 +294,9 @@ func (h *HandlersV2) executeDQL(ctx context.Context, c *gin.Context, anyReq any,
 	if err := proxy.CheckExecuteDQLBatchSize(len(req.Requests)); err != nil {
 		return fail(err)
 	}
+	if err := validateExecuteDQLBatchOptions(req); err != nil {
+		return fail(err)
+	}
 	receivedAt := executeDQLReceivedAt(ctx)
 	deadline, err := proxy.ExecuteDQLExecutionDeadline(receivedAt, req.TimeoutMs)
 	if err != nil {
@@ -362,7 +396,12 @@ func renderExecuteDQLItemFailure(status *commonpb.Status) gin.H {
 }
 
 func (h *HandlersV2) prepareExecuteDQLItem(ctx context.Context, body []byte, fallbackDB string) (*milvuspb.SearchRequest, *schemapb.CollectionSchema, error) {
-	var httpReq SearchReqV2
+	type executeDQLSearchReq struct {
+		SearchReqV2
+		TimeoutMs stdjson.RawMessage `json:"timeoutMs,omitempty"`
+		DependsOn stdjson.RawMessage `json:"dependsOn,omitempty"`
+	}
+	var httpReq executeDQLSearchReq
 	if err := stdjson.Unmarshal(body, &httpReq); err != nil {
 		return nil, nil, restSearchError{
 			responseError: merr.ErrIncorrectParameterFormat,
@@ -370,7 +409,10 @@ func (h *HandlersV2) prepareExecuteDQLItem(ctx context.Context, body []byte, fal
 			cause:         err,
 		}
 	}
-	if err := binding.Validator.ValidateStruct(&httpReq); err != nil {
+	if err := validateExecuteDQLSearchOptions(httpReq.TimeoutMs, httpReq.DependsOn); err != nil {
+		return nil, nil, err
+	}
+	if err := binding.Validator.ValidateStruct(&httpReq.SearchReqV2); err != nil {
 		return nil, nil, restSearchError{
 			responseError: merr.ErrMissingRequiredParameters,
 			message:       merr.ErrMissingRequiredParameters.Error() + ", error: " + err.Error(),
@@ -382,7 +424,7 @@ func (h *HandlersV2) prepareExecuteDQLItem(ctx context.Context, body []byte, fal
 		dbName = fallbackDB
 	}
 	ctx = contextutil.SetToIncomingContext(ctx, util.HeaderDBName, dbName)
-	req, err := newRESTSearchRequest(ctx, &httpReq, dbName)
+	req, err := newRESTSearchRequest(ctx, &httpReq.SearchReqV2, dbName)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -404,7 +446,7 @@ func (h *HandlersV2) prepareExecuteDQLItem(ctx context.Context, body []byte, fal
 	if schema == nil || schema.CollectionSchema == nil {
 		return nil, nil, merr.WrapErrServiceInternalMsg("Search collection metadata has no schema")
 	}
-	if err := prepareRESTSearch(ctx, req, &httpReq, schema.CollectionSchema, string(body)); err != nil {
+	if err := prepareRESTSearch(ctx, req, &httpReq.SearchReqV2, schema.CollectionSchema, string(body)); err != nil {
 		return nil, nil, err
 	}
 	if err := dql.NormalizeExecuteDQLNQ(req); err != nil {

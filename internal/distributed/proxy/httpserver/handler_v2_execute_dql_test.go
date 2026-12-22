@@ -74,11 +74,13 @@ type executeDQLAdmissionProxy struct {
 	precheckErr error
 	enqueueErr  error
 	results     []*milvuspb.DQLResult
+	runCalls    atomic.Int32
 }
 
 func (p *executeDQLAdmissionProxy) CheckExecuteDQLAdmission() error { return p.precheckErr }
 
 func (p *executeDQLAdmissionProxy) RunExecuteDQL(context.Context, proxy.ExecuteDQLOptions, []proxy.ExecuteDQLPrepare, proxy.ExecuteDQLExecute) ([]*milvuspb.DQLResult, error) {
+	p.runCalls.Add(1)
 	return p.results, p.enqueueErr
 }
 
@@ -642,6 +644,192 @@ func TestExecuteDQLStructuralFailureStopsWholeBatch(t *testing.T) {
 	unauthenticated := initHTTPServerV2(mock, true)
 	response = postJSONBody(unauthenticated, path, `{"requests":[{"search":{"collectionName":"papers","data":[[1,0]]}}]}`)
 	require.Equal(t, http.StatusUnauthorized, response.Code)
+}
+
+func TestExecuteDQLRejectsUnsupportedBatchOptions(t *testing.T) {
+	mock := &executeDQLAdmissionProxy{}
+	server := initHTTPServerV2(mock, false)
+	path := versionalV2(EntityCategory, ExecuteDQLAction)
+	for _, tc := range []struct {
+		field string
+		value string
+	}{
+		{"union", "true"},
+		{"rerank", "{}"},
+		{"limit", "1"},
+		{"offset", "9"},
+		{"union", "false"},
+		{"rerank", "null"},
+		{"limit", "0"},
+		{"offset", "0"},
+	} {
+		t.Run(tc.field+"/"+tc.value, func(t *testing.T) {
+			request := fmt.Sprintf(`{"requests":[{"search":{"collectionName":"papers","data":[[1,0]]}}],%q:%s}`, tc.field, tc.value)
+			response := postJSONBody(server, path, request)
+			require.Equal(t, http.StatusOK, response.Code)
+			var body struct {
+				ReturnErrMsg
+				Data any
+			}
+			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+			require.Equal(t, int32(1100), body.Code)
+			require.Contains(t, body.Message, fmt.Sprintf("batch %q option", tc.field))
+			require.Nil(t, body.Data)
+			require.Zero(t, mock.runCalls.Load())
+		})
+	}
+}
+
+func newExecuteDQLOptionsTestProxy(t *testing.T, search func(context.Context, *milvuspb.SearchRequest) (*milvuspb.SearchResults, error)) *executeDQLRESTProxy {
+	t.Helper()
+	quota := &paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled
+	old := quota.SwapTempValue("false")
+	t.Cleanup(func() { quota.SwapTempValue(old) })
+
+	schema, err := metacache.NewSchemaInfo(&schemapb.CollectionSchema{
+		Name: "papers",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{
+				FieldID: 101, Name: "embedding", DataType: schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "2"}},
+			},
+		},
+	})
+	require.NoError(t, err)
+	return &executeDQLRESTProxy{cache: &executeDQLRESTCache{schema: schema}, search: search}
+}
+
+func TestExecuteDQLRejectsUnsupportedSearchOptions(t *testing.T) {
+	for _, tc := range []struct {
+		field string
+		value string
+	}{
+		{"timeoutMs", "0"},
+		{"timeoutMs", "null"},
+		{"dependsOn", "1"},
+		{"dependsOn", "null"},
+	} {
+		t.Run(tc.field+"/"+tc.value, func(t *testing.T) {
+			var searches atomic.Int32
+			mock := newExecuteDQLOptionsTestProxy(t, func(_ context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+				searches.Add(1)
+				id := int64(1)
+				if req.GetCollectionName() == "guidelines" {
+					id = 2
+				}
+				return &milvuspb.SearchResults{
+					Status: merr.Success(),
+					Results: &schemapb.SearchResultData{
+						TopK: 1, NumQueries: 1, Topks: []int64{1}, Scores: []float32{0.1},
+						Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{
+							IntId: &schemapb.LongArray{Data: []int64{id}},
+						}},
+					},
+				}, nil
+			})
+			server := initHTTPServerV2(mock, false)
+			request := fmt.Sprintf(`{"requests":[
+				{"search":{"collectionName":"papers","data":[[1,0]]}},
+				{"search":{"collectionName":"papers","data":[[1,0]],%q:%s}},
+				{"search":{"collectionName":"guidelines","data":[[0,1]]}}
+			]}`, tc.field, tc.value)
+			response := postJSONBody(server, versionalV2(EntityCategory, ExecuteDQLAction), request)
+			require.Equal(t, http.StatusOK, response.Code)
+			var body executeDQLRESTResponse
+			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+			require.Zero(t, body.Code)
+			require.Len(t, body.Data, 3)
+			require.Equal(t, int32(1100), body.Data[1].Code)
+			require.Contains(t, body.Data[1].Message, fmt.Sprintf("search does not support %q option", tc.field))
+			require.Nil(t, body.Data[1].Search)
+			for i, id := range map[int]string{0: "1", 2: "2"} {
+				require.Zero(t, body.Data[i].Code)
+				require.NotNil(t, body.Data[i].Search)
+				require.Zero(t, body.Data[i].Search.Code)
+				require.Len(t, body.Data[i].Search.Data, 1)
+				require.Equal(t, id, body.Data[i].Search.Data[0]["id"])
+			}
+			require.EqualValues(t, 2, searches.Load())
+		})
+	}
+}
+
+func TestExecuteDQLPreservesSupportedAndExtensionOptions(t *testing.T) {
+	searches := make(chan *milvuspb.SearchRequest, 1)
+	mock := newExecuteDQLOptionsTestProxy(t, func(_ context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+		searches <- req
+		return &milvuspb.SearchResults{Status: merr.Success(), Results: &schemapb.SearchResultData{}}, nil
+	})
+	server := initHTTPServerV2(mock, false)
+	response := postJSONBody(server, versionalV2(EntityCategory, ExecuteDQLAction), `{
+		"timeoutMs":30000,"maxConcurrency":2,"batchExtension":true,
+		"requests":[{"search":{
+			"collectionName":"papers","data":[[1,0]],"filter":"id > {timeoutMs} and id != {dependsOn}",
+			"limit":3,"offset":2,
+			"searchParams":{"metric_type":"L2","params":{"timeoutMs":0,"dependsOn":1}},
+			"exprParams":{"timeoutMs":0,"dependsOn":1},"searchExtension":{}
+		}}]
+	}`)
+	require.Equal(t, http.StatusOK, response.Code)
+	var body executeDQLRESTResponse
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+	require.Zero(t, body.Code)
+	require.Len(t, body.Data, 1)
+	require.Zero(t, body.Data[0].Code, body.Data[0].Message)
+	require.NotNil(t, body.Data[0].Search)
+	require.Zero(t, body.Data[0].Search.Code)
+	require.Len(t, searches, 1)
+	req := <-searches
+	require.Equal(t, "papers", req.GetCollectionName())
+	require.EqualValues(t, 1, req.GetNq())
+	for k, want := range map[string]string{"topk": "3", "offset": "2", "metric_type": "L2"} {
+		value, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(k, req.GetSearchParams())
+		require.True(t, ok, k)
+		require.Equal(t, want, value)
+	}
+	params, ok := funcutil.TryGetAttrByKeyFromRepeatedKV("params", req.GetSearchParams())
+	require.True(t, ok)
+	require.JSONEq(t, `{"metric_type":"L2","timeoutMs":0,"dependsOn":1}`, params)
+	require.Contains(t, req.GetExprTemplateValues(), "timeoutMs")
+	require.EqualValues(t, 0, req.GetExprTemplateValues()["timeoutMs"].GetInt64Val())
+	require.Contains(t, req.GetExprTemplateValues(), "dependsOn")
+	require.EqualValues(t, 1, req.GetExprTemplateValues()["dependsOn"].GetInt64Val())
+}
+
+func TestExecuteDQLUnsupportedOptionPrecedence(t *testing.T) {
+	mock := &executeDQLAdmissionProxy{}
+	server := initHTTPServerV2(mock, false)
+	path := versionalV2(EntityCategory, ExecuteDQLAction)
+	for _, tc := range []struct {
+		options string
+		field   string
+	}{
+		{`"offset":0,"limit":0,"rerank":null,"union":false`, "union"},
+		{`"offset":0,"limit":0,"rerank":null`, "rerank"},
+		{`"offset":0,"limit":0`, "limit"},
+	} {
+		response := postJSONBody(server, path, `{"requests":[{"search":{}}],`+tc.options+"}")
+		require.Equal(t, http.StatusOK, response.Code)
+		var body ReturnErrMsg
+		require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+		require.Equal(t, int32(1100), body.Code)
+		require.Contains(t, body.Message, fmt.Sprintf("batch %q option", tc.field))
+		require.Zero(t, mock.runCalls.Load())
+	}
+
+	server = initHTTPServerV2(&executeDQLRESTProxy{}, false)
+	for _, options := range []string{`"dependsOn":null,"timeoutMs":0`, `"timeoutMs":null,"dependsOn":1`} {
+		response := postJSONBody(server, path, `{"requests":[{"search":{`+options+"}}]}")
+		require.Equal(t, http.StatusOK, response.Code)
+		var body executeDQLRESTResponse
+		require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+		require.Zero(t, body.Code)
+		require.Len(t, body.Data, 1)
+		require.Equal(t, int32(1100), body.Data[0].Code)
+		require.Contains(t, body.Data[0].Message, `search does not support "timeoutMs" option`)
+		require.Nil(t, body.Data[0].Search)
+	}
 }
 
 func TestExecuteDQLRejectsMissingSearchResult(t *testing.T) {
