@@ -59,6 +59,16 @@ def clients(request):
     return main, other, db
 
 
+def create_test_collection(request, client, name, schema, **options):
+    # With index_params the SDK can fail during indexing or loading after the collection exists.
+    def drop_if_created():
+        if client.has_collection(name):
+            client.drop_collection(name)
+
+    request.addfinalizer(drop_if_created)
+    client.create_collection(name, schema=schema, consistency_level="Strong", **options)
+
+
 def create_target(request, client, name, start, *, sealed=True, vector_type=DataType.FLOAT_VECTOR):
     schema = client.create_schema(auto_id=False, enable_dynamic_field=True)
     schema.add_field("id", DataType.INT64, is_primary=True)
@@ -69,8 +79,7 @@ def create_target(request, client, name, start, *, sealed=True, vector_type=Data
     schema.add_field("labels", DataType.ARRAY, element_type=DataType.INT64, max_capacity=4)
     index = client.prepare_index_params()
     index.add_index("v", index_type="FLAT", metric_type="L2")
-    client.create_collection(name, schema=schema, index_params=index, consistency_level="Strong")
-    request.addfinalizer(lambda: client.drop_collection(name))
+    create_test_collection(request, client, name, schema, index_params=index)
     rows = [
         dict(
             id=start + i,
@@ -538,7 +547,7 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
     def test_ranker_and_chain(self, clients, docs):
         """F08. Apply reranking independently.
         1. Compare a function chain, a ranker and a plain sibling with separate Search calls.
-        2. Check per-item IDs and scores and reject a request combining both rerankers.
+        2. Verify the chain changes the order, decay changes scores and combining both is rejected.
         """
         from pymilvus.function_chain import col, fn
 
@@ -558,11 +567,18 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         queries = [dict(data=[[0.2, 0.0]], limit=4, anns_field="v", **params) for params in options]
         results = client.execute_dql([search(docs, **q) for q in queries])
         assert len(results) == len(queries)
-        for item, query in zip(results, queries):
+        for item, query in zip(results, queries, strict=True):
             native = client.search(docs, **query)
             assert ids(item) == [[hit["id"] for hit in native[0]]]
             assert [h["distance"] for h in item.result[0]] == pytest.approx([h["distance"] for h in native[0]])
-        assert ids(results[0]) != ids(results[2])
+        chained, ranked, plain = results
+        assert ids(chained) != ids(plain)
+        # Decay can preserve the order. Compare scores for the same primary keys.
+        plain_scores = {hit["id"]: hit["distance"] for hit in plain.result[0]}
+        ranked_scores = {hit["id"]: hit["distance"] for hit in ranked.result[0]}
+        assert plain_scores == pytest.approx({1000: 0.04, 1001: 0.64, 1002: 3.24, 1003: 7.84})
+        assert ranked_scores.keys() == plain_scores.keys()
+        assert ranked_scores != pytest.approx(plain_scores)
         with pytest.raises(ParamError, match="function_chains.*ranker"):
             client.execute_dql([search(docs), search(docs, ranker=ranker, function_chains=chain)])
 
@@ -805,8 +821,7 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
 
     @staticmethod
     def _load_indexed(client, request, name, schema, index, rows):
-        client.create_collection(name, schema=schema, consistency_level="Strong", num_shards=1)
-        request.addfinalizer(lambda: client.drop_collection(name))
+        create_test_collection(request, client, name, schema, num_shards=1)
         assert client.insert(name, rows)["insert_count"] == len(rows)
         client.flush(name)
         client.create_index(name, index)
@@ -904,8 +919,7 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
         metric = "MAX_SIM_COSINE" if embedding_list else "COSINE"
         index = client.prepare_index_params()
         index.add_index(field, index_type="HNSW", metric_type=metric, params={"M": 8, "efConstruction": 64})
-        client.create_collection(name, schema=schema, index_params=index, consistency_level="Strong")
-        request.addfinalizer(lambda: client.drop_collection(name))
+        create_test_collection(request, client, name, schema, index_params=index)
         x, y, z = np.eye(4, dtype=np.float32).tolist()[:3]
         client.insert(name, [dict(id=1, parts=[{"feature": y}, {"feature": x}]), dict(id=2, parts=[{"feature": z}])])
         client.flush(name)
@@ -941,8 +955,7 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
             index = client.prepare_index_params()
             index.add_index("v", index_type="FLAT", metric_type="L2")
             opts = {"num_partitions": 2} if keyed else {}
-            client.create_collection(name, schema=schema, index_params=index, consistency_level="Strong", **opts)
-            request.addfinalizer(lambda target=name: client.drop_collection(target))
+            create_test_collection(request, client, name, schema, index_params=index, **opts)
             for key in (1, 2):
                 row = dict(id=(100 if keyed else 0) + key, tenant=key, v=[float(key), 0.0])
                 if keyed:

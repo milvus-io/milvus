@@ -346,11 +346,12 @@ class TestExecuteDQLValidation:
     def test_batch_options_do_not_merge_hits(self, endpoint, token, default_targets):
         """Keep overlapping search results independent.
         1. Set each unsupported batch option around searches with distinct offsets.
-        2. Expect the same ordered ID groups and projections as the baseline.
+        2. Expect per-query topks of [2] and [1] and unchanged ordered hits and projections.
         """
         _, other = default_targets
         queries = [search_request(other, data=[[1.0, 0.0]], limit=k, offset=offset) for k, offset in [(2, 0), (1, 1)]]
         baseline = run_batch(endpoint, token, queries)
+        assert [item["search"]["topks"] for item in baseline] == [[2], [1]]
         expected = [item["search"]["data"] for item in baseline]
         assert [[int(hit["id"]) for hit in hits] for hits in expected] == [[21, 22], [22]]
         # Unsupported top-level options currently have no effect on the independent results (#57032).
@@ -361,6 +362,7 @@ class TestExecuteDQLValidation:
             ("limit", 1),
         ):
             items = run_batch(endpoint, token, queries, {key: value})
+            assert [item["search"]["topks"] for item in items] == [[2], [1]], key
             assert [item["search"]["data"] for item in items] == expected, key
 
     @pytest.mark.tags(CaseLabel.L2)
@@ -427,7 +429,7 @@ class TestExecuteDQLValidation:
     def test_mixed_aggregation(self, endpoint, token, default_targets):
         """F06. Isolate aggregation conflicts.
         1. Mix two invalid aggregations with valid aggregated and ordinary searches.
-        2. Check each error cause and top IDs 21 and 22 in both successful results.
+        2. Check both errors and one marker bucket per query with a single score-1 hit for ID 21 or 22.
         """
         _, other = default_targets
         valid = search_request(other, limit=1)
@@ -439,7 +441,17 @@ class TestExecuteDQLValidation:
         assert_error(result[2], 1100, "offset", "searchAggregation")
         aggregated = result[0]["search"]
         assert aggregated["aggTopks"] == [1, 1]
-        assert [int(q["buckets"][0]["hits"][0]["id"]) for q in aggregated["data"]] == [21, 22]
+        assert len(aggregated["data"]) == 2
+        for i, group in enumerate(aggregated["data"]):
+            (bucket,) = group["buckets"]
+            (key,) = bucket["key"]
+            assert key["fieldName"] == "marker"
+            assert int(key["value"]) == BASE_ID + i
+            assert int(bucket["count"]) == 1
+            (hit,) = bucket["hits"]
+            assert int(hit["id"]) == 21 + i
+            assert int(hit["marker"]) == BASE_ID + i
+            assert hit["distance"] == pytest.approx(1.0)
         assert result[3]["search"]["topks"] == [1, 1]
         assert [int(hit["id"]) for hit in result[3]["search"]["data"]] == [21, 22]
 
