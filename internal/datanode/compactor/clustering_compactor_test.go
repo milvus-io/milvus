@@ -1574,8 +1574,8 @@ func TestClusterBufferWideReadback(t *testing.T) {
 	}
 }
 
-// The second Next releases the input and pauses while the bucket still owns an
-// underfilled batch. This exercises Compact's cleanup after real mapping work.
+// The second Next releases the input and pauses the prefetch. The test waits
+// for mapping to buffer both records before injecting an error.
 type pausedClusteringReader struct {
 	ctx    context.Context
 	record storage.Record
@@ -1675,11 +1675,16 @@ func TestClusteringReleasesPendingBuildersOnFailure(t *testing.T) {
 					t.Fatal("mapping did not reach the pending batch")
 				}
 			}
-			builder := buffer.builder
-			require.NotNil(t, builder)
-			require.Positive(t, builder.GetMemorySize())
-			require.Equal(t, 2, buffer.builder.GetRowNum())
-			require.Empty(t, observer.rows)
+			var builder *storage.RecordBuilder
+			require.Eventually(t, func() bool {
+				buffer.lock.RLock()
+				defer buffer.lock.RUnlock()
+				if buffer.builder == nil || buffer.builder.GetRowNum() != len(readers) {
+					return false
+				}
+				builder = buffer.builder
+				return builder.GetMemorySize() > 0 && len(observer.rows) == 0
+			}, 10*time.Second, time.Millisecond)
 			if cancelTask {
 				cancel()
 			} else {
