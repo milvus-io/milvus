@@ -6,7 +6,8 @@ import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from fcntl import LOCK_EX, LOCK_NB, flock
+from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, flock
+from pathlib import Path
 from time import monotonic, sleep, time
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -288,9 +289,9 @@ def check_live_snapshot(previous, current):
 
 
 @contextmanager
-def rest_workload_slot(tmp_path_factory):
+def rest_workload_slot(directory):
     # Local xdist workers share a parent basetemp even under the default scheduler.
-    path = tmp_path_factory.getbasetemp().parent / "running-requests-rest-workload.lock"
+    path = directory / "running-requests-rest-workload.lock"
     with path.open("a") as slot:
         deadline = monotonic() + 240
         while monotonic() < deadline:
@@ -304,21 +305,120 @@ def rest_workload_slot(tmp_path_factory):
         pytest.fail("Timed out waiting for the REST running-request workload slot")
 
 
-@pytest.fixture(autouse=True)
-def isolate_rest_search_workload(request, tmp_path_factory):
-    if hasattr(request.config, "workerinput") and "rest_search_workload" in request.fixturenames:
-        with rest_workload_slot(tmp_path_factory):
-            yield
-    else:
-        yield
+class RestWorkload:
+    """One private collection per pytest run, including local xdist workers."""
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.state = directory / "running-requests.json"
+        self.data = None
+        # All workers collect before scheduling. Even a late user needs a lease.
+        self.lease = (directory / "running-requests.users").open("a")
+        flock(self.lease, LOCK_SH)
+
+    def save(self, state):
+        pending = self.state.with_suffix(".tmp")
+        pending.write_text(json.dumps(state))
+        pending.replace(self.state)
+
+    def cleanup(self, rest):
+        if not self.state.exists():
+            return
+        state = json.loads(self.state.read_text())
+        try:
+            drop_rest_collection(rest, state["collection"], state["owner"], uncertain=not state["ready"])
+        except Exception:
+            self.state.replace(self.state.with_suffix(".failed"))
+            raise
+        self.state.unlink()
+
+    def pytest_sessionfinish(self, session):
+        # Fallback for -x, interrupted setup or a crashed peer. The last worker
+        # may never have run this fixture, so don't rely on its fixture cache.
+        with self.lease:
+            flock(self.lease, LOCK_UN)
+            try:
+                flock(self.lease, LOCK_EX | LOCK_NB)
+            except BlockingIOError:
+                return
+            if self.state.exists():
+                option = session.config.getoption
+                try:
+                    self.cleanup(running_requests_rest_client(option("--endpoint"), option("--token")))
+                except Exception:
+                    # xdist can discard sessionfinish exceptions. This worker may have no
+                    # current test, so send a failure independent of any test item.
+                    session.config.hook.pytest_collectreport(
+                        report=pytest.CollectReport(
+                            nodeid="REST running-request cleanup",
+                            outcome="failed",
+                            result=None,
+                            longrepr=str(pytest.ExceptionInfo.from_current().getrepr(style="short")),
+                        )
+                    )
+
+
+def pytest_generate_tests(metafunc):
+    config = metafunc.config
+    if "rest_search_workload" not in metafunc.fixturenames or not hasattr(config, "workerinput"):
+        return
+    plugins = config.pluginmanager
+    if not plugins.hasplugin("running-requests-workload"):
+        directory = Path(config.getoption("basetemp")).parent
+        plugins.register(RestWorkload(directory), "running-requests-workload")
 
 
 @pytest.fixture(scope="module")
-def rest_search_workload(rest, request, single_proxy_id, tmp_path_factory):
-    if hasattr(request.config, "workerinput"):
-        with rest_workload_slot(tmp_path_factory):
-            return prepare_rest_search_workload(rest, request, single_proxy_id)
-    return prepare_rest_search_workload(rest, request, single_proxy_id)
+def rest_workload(request, tmp_path_factory, rest):
+    shared = request.config.pluginmanager.getplugin("running-requests-workload")
+    if shared is not None:
+        yield shared
+        shared.data = None
+        return
+    local = RestWorkload(tmp_path_factory.mktemp("running-requests"))
+    request.addfinalizer(local.lease.close)
+    request.addfinalizer(lambda: local.cleanup(rest))
+    yield local
+
+
+@pytest.fixture
+def rest_search_workload(rest, request, single_proxy_id, rest_workload):
+    shared = rest_workload
+    with rest_workload_slot(shared.directory):
+        if shared.state.exists():
+            state = json.loads(shared.state.read_text())
+            if not state["ready"]:
+                pytest.fail("Shared REST collection setup was interrupted")
+        else:
+            state = {
+                "collection": f"running_requests_{uuid4().hex}",
+                "owner": uuid4().hex,
+                "ready": False,
+                "remaining": [
+                    item.nodeid
+                    for item in request.session.items
+                    if item.path == request.node.path and "rest_search_workload" in item.fixturenames
+                ],
+            }
+            # Persist ownership before Create so even a lost response can be reconciled.
+            shared.save(state)
+        if state.get("active"):
+            # The previous worker died while holding the slot. Its Search may still be live.
+            listed = successful(rest, "requests/running/list", {"collectionName": state["collection"]})
+            assert single_node_id(listed) == single_proxy_id and not listed["requests"], listed
+        if shared.data is None:
+            shared.data = prepare_rest_search_workload(rest, single_proxy_id, state)
+        state.update(ready=True, active=True)
+        shared.save(state)
+        try:
+            yield shared.data
+        finally:
+            state["active"] = False
+            state["remaining"].remove(request.node.nodeid)
+            if state["remaining"]:
+                shared.save(state)
+            else:
+                shared.cleanup(rest)
 
 
 def drop_owned_resource(lookup, drop, *, uncertain, drop_timeout=10):
@@ -369,13 +469,8 @@ def drop_owned_resource(lookup, drop, *, uncertain, drop_timeout=10):
         raise
 
 
-def prepare_rest_search_workload(rest, request, single_proxy_id):
-    collection = f"running_requests_{uuid4().hex}"
+def drop_rest_collection(rest, collection, owner, *, uncertain):
     filters = {"collectionName": collection}
-    node_id = single_proxy_id
-
-    owner = uuid4().hex
-    created = False
 
     def collection_call(action, timeout):
         reply = rest(f"collections/{action}", filters, timeout=timeout)
@@ -391,15 +486,37 @@ def prepare_rest_search_workload(rest, request, single_proxy_id):
             raise RuntimeError(f"Refusing to drop collection {collection} without its test owner marker")
         return True
 
-    def cleanup():
-        drop_owned_resource(
-            owned_collection_exists,
-            lambda timeout: collection_call("drop", timeout),
-            uncertain=not created,
-            drop_timeout=60,
-        )
+    drop_owned_resource(
+        owned_collection_exists,
+        lambda timeout: collection_call("drop", timeout),
+        uncertain=uncertain,
+        drop_timeout=60,
+    )
 
-    request.addfinalizer(cleanup)
+
+def prepare_rest_search_workload(rest, node_id, state):
+    collection = state["collection"]
+    filters = {"collectionName": collection}
+    generator = np.random.default_rng(1113)
+    inserted_vectors = generator.random((30_000, 128), dtype=np.float32)
+    batch_size = 5000
+    if not state["ready"]:
+        load_rest_collection(rest, filters, state["owner"], inserted_vectors, batch_size)
+
+    vectors = generator.random((NQ, 128), dtype=np.float32).astype("float64").round(6).tolist()
+    probe = np.asarray(vectors[0], dtype=np.float32).astype(np.float64)
+    distances = np.empty(len(inserted_vectors), dtype=np.float64)
+    for start in range(0, len(inserted_vectors), batch_size):
+        batch = slice(start, start + batch_size)
+        differences = inserted_vectors[batch] - probe
+        distances[batch] = np.einsum("ij,ij->i", differences, differences)
+    top_ids = np.argsort(distances)[:TOPK]
+    expected = ([str(pk) for pk in top_ids], distances[top_ids])
+    return filters, node_id, vectors, expected
+
+
+def load_rest_collection(rest, filters, owner, inserted_vectors, batch_size):
+    collection = filters["collectionName"]
     successful(
         rest,
         "collections/create",
@@ -421,13 +538,8 @@ def prepare_rest_search_workload(rest, request, single_proxy_id):
         },
         timeout=120,
     )
-    created = True
-    generator = np.random.default_rng(1113)
-    inserted_vectors = np.empty((30_000, 128), dtype=np.float32)
-    batch_size = 5000
     for start in range(0, len(inserted_vectors), batch_size):
         batch = inserted_vectors[start : start + batch_size]
-        batch[:] = generator.random(batch.shape, dtype=np.float32)
         vectors = batch.tolist()
         inserted = successful(
             rest,
@@ -446,17 +558,6 @@ def prepare_rest_search_workload(rest, request, single_proxy_id):
     while successful(rest, "collections/get_load_state", filters)["loadState"] != "LoadStateLoaded":
         assert monotonic() < deadline, "Collection did not load"
         sleep(0.5)
-
-    vectors = generator.random((NQ, 128), dtype=np.float32).astype("float64").round(6).tolist()
-    probe = np.asarray(vectors[0], dtype=np.float32).astype(np.float64)
-    distances = np.empty(len(inserted_vectors), dtype=np.float64)
-    for start in range(0, len(inserted_vectors), batch_size):
-        batch = slice(start, start + batch_size)
-        differences = inserted_vectors[batch] - probe
-        distances[batch] = np.einsum("ij,ij->i", differences, differences)
-    top_ids = np.argsort(distances)[:TOPK]
-    expected = ([str(pk) for pk in top_ids], distances[top_ids])
-    return filters, node_id, vectors, expected
 
 
 @pytest.mark.tags(CaseLabel.L1)
@@ -653,6 +754,15 @@ def test_rest_list_rejects_additional_invalid_filter_types(rest, payload):
 @pytest.mark.tags(CaseLabel.L1)
 @pytest.mark.xdist_group("test_running_requests_workload")
 def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_workload, expected_request_user):
+    # The lifecycle case cancels immediately. Here allow elapsedMs to advance,
+    # shortening the interval once only if this Search demonstrably succeeded.
+    for interval in (0.02, 0.002):
+        if cancel_after_filter_checks(rest, rest_search_workload, expected_request_user, interval):
+            return
+    pytest.fail("Search completed normally before the snapshot checks finished on both attempts")
+
+
+def cancel_after_filter_checks(rest, rest_search_workload, expected_request_user, interval):
     filters, node_id, vectors, _ = rest_search_workload
     trace_id = uuid4().hex
     expr = "id >= 0"
@@ -672,6 +782,17 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
             trace_id=trace_id,
             timeout=90,
         )
+
+        def require_normal_completion():
+            # A successful Search may still be in transit after unregistration.
+            # Recheck the private collection without the filters under test first.
+            remaining = records()
+            assert not remaining, ("Search still registered", remaining)
+            outcome = call.result(timeout=2)
+            assert outcome["code"] == 0, search_summary(outcome)
+            assert outcome["topks"] == [TOPK] * len(vectors), search_summary(outcome)
+            assert len(outcome["data"]) == TOPK * len(vectors), search_summary(outcome)
+
         deadline = monotonic() + 30
         first = None
         while monotonic() < deadline:
@@ -679,7 +800,10 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
             rows = records()
             first_end = monotonic()
             first_wall_ms = time() * 1000
-            if rows or first is not None:
+            if not rows and first is not None:
+                require_normal_completion()
+                return False
+            if rows:
                 row = live_search_row(rows)
                 check_search_identity(
                     row, filters["collectionName"], node_id, expr, trace_id, expected_request_user, previous=first
@@ -688,7 +812,8 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
                 if first["state"] == "Running":
                     break
             if call.done():
-                pytest.fail(f"Search completed before List captured it: {search_summary(call.result())}")
+                require_normal_completion()
+                return False
             sleep(0.02)
         else:
             pytest.fail("List did not capture a Search in the Running state")
@@ -709,10 +834,13 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
             delta = row["elapsedMs"] - previous["elapsedMs"]
             assert (begin - previous_end) * 1000 - 10 <= delta <= (end - previous_begin) * 1000 + 10, (previous, row)
 
-        sleep(0.2)
+        sleep(interval)
         next_begin = monotonic()
         matches = records(dbName=first["dbName"], user=first["user"], minElapsedMs=max(1, first["elapsedMs"]))
         next_end = monotonic()
+        if not matches:
+            require_normal_completion()
+            return False
         second = live_search_row(matches)
         check_snapshot(second, first, first_begin, first_end, next_begin, next_end)
         assert second["elapsedMs"] > first["elapsedMs"], (first, second)
@@ -725,25 +853,47 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
         payload = {**filters, "minElapsedMs": 2**63}
         overflow = rest("requests/running/list", payload)
         assert_binding_error(overflow, "minElapsedMs", payload)
-        # Prove the same request remained registered through the negative filters.
+        wrong_user = f"missing_{uuid4().hex}"
+        assert records(user=wrong_user) == []
+        rejected_reason = f"wrong-user-{trace_id}"
+        missed = successful(
+            rest,
+            "requests/running/cancel",
+            {"requestIds": [request_id], "user": wrong_user, "reason": rejected_reason},
+        )
+        assert single_node_id(missed) == node_id
+        assert missed["notFound"] == [request_id] and missed["canceled"] == missed["undetermined"] == [], missed
+        # The same request must survive the negative filters and the rejected Cancel.
         last_begin = monotonic()
-        still_running = records(minElapsedMs=-1)
+        still_running = records(user=first["user"], minElapsedMs=-1)
         last_end = monotonic()
+        if not still_running:
+            require_normal_completion()
+            return False
         last = live_search_row(still_running)
         check_snapshot(last, second, next_begin, next_end, last_begin, last_end)
-        assert not call.done(), "Search completed during the snapshot checks"
+        if call.done():
+            require_normal_completion()
+            return False
         reason = "reason-start-" + "cancelreason" * 1024 + "-reason-end"
         cancel_begin = monotonic()
-        result = successful(rest, "requests/running/cancel", {"requestIds": [request_id], "reason": reason})
+        result = successful(
+            rest, "requests/running/cancel", {"requestIds": [request_id], "user": first["user"], "reason": reason}
+        )
         cancel_end = monotonic()
         assert single_node_id(result) == node_id
+        if result["notFound"] == [request_id] and result["canceled"] == result["undetermined"] == []:
+            require_normal_completion()
+            return False
         (canceled,) = result["canceled"]
         check_snapshot(canceled, last, last_begin, last_end, cancel_begin, cancel_end)
         assert result["notFound"] == result["undetermined"] == []
         outcome = call.result(timeout=95)
         assert outcome["code"] == 3002 and reason in outcome["message"], search_summary(outcome)
+        assert rejected_reason not in outcome["message"]
     remaining = records()
     assert not remaining, remaining
+    return True
 
 
 @pytest.mark.tags(CaseLabel.L1)

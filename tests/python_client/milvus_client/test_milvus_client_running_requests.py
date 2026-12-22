@@ -437,20 +437,53 @@ class TestRunningRequestsLifecycle:
     ):
         app, operator = management_clients
         collection, vectors, _ = clean_lifecycle_dataset
-        expr = "id >= 0"
+        for attempt in range(2):
+            if attempt:
+                # Adjust only after a proven normal completion, within the NQ limit.
+                vectors = np.resize(vectors, (16_384, DIM))
+            if self._cancel_filtered_search(app, operator, collection, vectors, running_requests_endpoint, token):
+                return
+        pytest.fail("Search completed normally before the filter checks finished on both attempts")
 
+    def _cancel_filtered_search(self, app, operator, collection, vectors, running_requests_endpoint, token):
+        expr = "id >= 0"
         trace_id = uuid4().hex
         with dql_rpc_attempts(app) as attempts, ThreadPoolExecutor(max_workers=1) as pool:
             call = pool.submit(search_for_management, app, collection, vectors, expr, client_request_id=trace_id)
             database = running_requests_database(running_requests_endpoint)
-            target = wait_for_requests(
-                operator,
-                collection,
-                {expr: call},
-                expected_user=request_user(running_requests_endpoint, token),
-                expected={expr: (trace_id, len(vectors), TOPK)},
-            )[expr]
-            assert target.db_name == database, target
+
+            def require_normal_completion(*, owner=None):
+                # The Proxy unregisters Search before the SDK finishes decoding it.
+                # Never wait for a still-live request to turn a bad miss into a pass.
+                rows = management_records(
+                    operator, collection_name=collection, expected_owners={owner} if owner is not None else ()
+                )
+                assert not rows, ("Search still registered", rows)
+                hits = call.result(timeout=2)
+                assert len(hits) == len(vectors) and all(len(page) == TOPK for page in hits)
+                assert attempts == {expr: 1}, attempts
+
+            deadline = monotonic() + 30
+            while monotonic() < deadline:
+                matches = management_records(operator, collection_name=collection)
+                live = checked_live_requests(
+                    matches,
+                    collection,
+                    "Search",
+                    {expr: (trace_id, len(vectors), TOPK)},
+                    database,
+                    request_user(running_requests_endpoint, token),
+                    {},
+                )
+                if call.done():
+                    require_normal_completion()
+                    return False
+                if live:
+                    target = live[expr]
+                    break
+                sleep(0.02)
+            else:
+                pytest.fail("List did not capture Search before the filter checks")
             previous = target
             request_id = target.request_id
             combined = {
@@ -460,9 +493,9 @@ class TestRunningRequestsLifecycle:
                 "min_elapsed_ms": max(1, target.elapsed_ms),
             }
 
-            def filtered_ids(client, filters):
+            def filtered_ids(filters):
                 nonlocal previous
-                records = management_records(client, expected_owners={target.proxy_id}, **filters)
+                records = management_records(operator, expected_owners={target.proxy_id}, **filters)
                 for row in records:
                     for field in ("db_name", "collection_name", "user"):
                         if filters.get(field):
@@ -482,30 +515,50 @@ class TestRunningRequestsLifecycle:
                 {"collection_name": collection},
                 {"user": target.user},
                 {"min_elapsed_ms": 0},
-                combined,
             ):
-                assert filtered_ids(operator, filters).count(request_id) == 1, filters
+                ids = filtered_ids(filters)
+                if request_id not in ids:
+                    require_normal_completion(owner=target.proxy_id)
+                    return False
+                assert ids.count(request_id) == 1, filters
             for key, value in {
                 "db_name": f"missing_{uuid4().hex}",
                 "collection_name": f"missing_{uuid4().hex}",
                 "min_elapsed_ms": 90_000,
             }.items():
                 filters = {**combined, key: value}
-                assert request_id not in filtered_ids(operator, filters), filters
-            assert not call.done(), "Search completed during the filter checks"
+                assert request_id not in filtered_ids(filters), filters
+
+            wrong_user = f"missing_{uuid4().hex}"
+            assert not filtered_ids({"db_name": database, "collection_name": collection, "user": wrong_user})
+            rejected_reason = f"wrong-user-{trace_id}"
+            missed = operator.cancel_requests([request_id], user=wrong_user, reason=rejected_reason, timeout=10)
+            assert_complete_cancel_nodes(missed, {target.proxy_id})
+            assert missed.not_found == [request_id] and missed.canceled == missed.undetermined == [], missed
+            surviving = filtered_ids(combined)
+            assert surviving in ([], [request_id]), surviving
+            if not surviving or call.done():
+                require_normal_completion(owner=target.proxy_id)
+                return False
             reason = f"filters-{uuid4().hex}"
             rpc_start = monotonic()
-            canceled = operator.cancel_requests([request_id], reason=reason, timeout=10)
+            canceled = operator.cancel_requests([request_id], user=target.user, reason=reason, timeout=10)
             assert_sdk_snapshots(canceled.canceled, rpc_start)
             assert_running_request_owner_answer(canceled, target.proxy_id)
+            if canceled.not_found == [request_id] and canceled.canceled == canceled.undetermined == []:
+                assert_complete_cancel_nodes(canceled, {target.proxy_id})
+                require_normal_completion(owner=target.proxy_id)
+                return False
             assert canceled.not_found == canceled.undetermined == [], canceled
             (snapshot,) = canceled.canceled
             assert_request_progress(previous, snapshot)
             with pytest.raises(MilvusException) as error:
                 call.result(timeout=60)
             assert error.value.code == 3002 and reason in error.value.message
+            assert rejected_reason not in error.value.message
             assert attempts == {expr: 1}, attempts
             assert not management_records(operator, expected_owners={target.proxy_id}, collection_name=collection)
+            return True
 
     @pytest.mark.xdist_group("running_request_lifecycle")
     @pytest.mark.tags(CaseLabel.L1)
@@ -740,6 +793,46 @@ class TestRunningRequestsLifecycle:
     def test_client_exit_removes_running_request(
         self, exit_kind, management_clients, monkeypatch, request, running_requests_endpoint, token
     ):
+        _, operator = management_clients
+        if exit_kind == "deadline":
+            collection = f"running_requests_client_exit_{uuid4().hex}"
+            # The larger deadline workload can take longer to drop on distributed CI.
+            dataset = search_collection(operator, collection, rows=150_000, drop_timeout=120)
+        else:
+            collection, shared_vectors, _ = request.getfixturevalue("clean_lifecycle_dataset")
+            dataset = nullcontext(shared_vectors)
+
+        with dataset as vectors:
+            deadline_seconds = 3 if exit_kind == "deadline" else 90
+            for _ in range(2):
+                completed_in = self._check_client_exit(
+                    management_clients,
+                    collection,
+                    vectors,
+                    running_requests_endpoint,
+                    token,
+                    monkeypatch,
+                    exit_kind,
+                    deadline_seconds,
+                )
+                if completed_in is None:
+                    return
+                # Leave enough time to observe the RPC, but expire before its measured completion.
+                deadline_seconds = max(0.1, completed_in * 0.75)
+            pytest.fail("Search completed normally before both client deadlines")
+
+    def _check_client_exit(
+        self,
+        management_clients,
+        collection,
+        vectors,
+        running_requests_endpoint,
+        token,
+        monkeypatch,
+        exit_kind,
+        deadline_seconds,
+    ) -> float | None:
+        """Return the wire duration only when a normal Search beat the deadline."""
         database = running_requests_database(running_requests_endpoint)
         app, operator = management_clients
         expr = "id >= 0"
@@ -748,7 +841,6 @@ class TestRunningRequestsLifecycle:
         original = handler._stub.Search
         ready = Event()
         calls = []
-        deadline_seconds = 3
         rpc_timings = []
 
         def capture(*args, **kwargs):
@@ -762,15 +854,7 @@ class TestRunningRequestsLifecycle:
             finally:
                 rpc_timings.append((rpc_timeout, monotonic() - started))
 
-        if exit_kind == "deadline":
-            collection = f"running_requests_client_exit_{uuid4().hex}"
-            # The larger deadline workload can take longer to drop on distributed CI.
-            dataset = search_collection(operator, collection, rows=150_000, drop_timeout=120)
-        else:
-            collection, shared_vectors, _ = request.getfixturevalue("clean_lifecycle_dataset")
-            dataset = nullcontext(shared_vectors)
-
-        with dataset as vectors, monkeypatch.context() as patch:
+        with monkeypatch.context() as patch:
             patch.setattr(handler._stub, "Search", capture)
             with ThreadPoolExecutor(max_workers=1) as pool:
                 search = pool.submit(
@@ -780,10 +864,11 @@ class TestRunningRequestsLifecycle:
                     vectors,
                     expr,
                     client_request_id=trace_id,
-                    timeout=deadline_seconds if exit_kind == "deadline" else 90,
+                    timeout=deadline_seconds,
                 )
                 assert ready.wait(30), "Search RPC was not issued"
                 if exit_kind == "deadline":
+                    observed_live = False
                     observation_deadline = monotonic() + deadline_seconds
                     while monotonic() < observation_deadline and not search.done():
                         matches = management_records(operator, collection_name=collection)
@@ -798,10 +883,22 @@ class TestRunningRequestsLifecycle:
                             ), row
                             assert (row.trace_id, row.nq, row.topk) == (trace_id, len(vectors), TOPK), row
                             if not calls[0].done():
+                                observed_live = True
                                 break
                         sleep(0.02)
-                    else:
-                        pytest.fail("List did not observe the Search before the client deadline")
+                    # A normal return is not evidence of a deadline. Only this path
+                    # may use a fresh trace and a shorter deadline on the same table.
+                    error = search.exception(timeout=95)
+                    if error is None:
+                        hits = search.result()
+                        assert len(hits) == len(vectors) and all(len(page) == TOPK for page in hits)
+                        (wire_call,) = calls
+                        check_status(wire_call.result().status)
+                        ((rpc_timeout, elapsed),) = rpc_timings
+                        assert rpc_timeout == deadline_seconds and elapsed < deadline_seconds, rpc_timings
+                        assert not management_records(operator, collection_name=collection)
+                        return elapsed
+                    assert observed_live, f"Search was not observed live before the deadline: {error}"
                 else:
                     row = wait_for_requests(
                         operator,
@@ -820,9 +917,6 @@ class TestRunningRequestsLifecycle:
                     if isinstance(disconnected.value, grpc.RpcError):
                         assert disconnected.value.code() == grpc.StatusCode.CANCELLED, disconnected.value
 
-                with pytest.raises((grpc.RpcError, grpc.FutureCancelledError, MilvusException)) as failure:
-                    search.result(timeout=95)
-                error = failure.value
                 if exit_kind == "deadline":
                     # The server can report the propagated deadline just before gRPC closes the call.
                     try:
@@ -847,6 +941,9 @@ class TestRunningRequestsLifecycle:
                         assert isinstance(error, MilvusException) and error.code == 10001, error
                         assert "context deadline exceeded" in str(error).lower(), error
                 else:
+                    with pytest.raises((grpc.RpcError, grpc.FutureCancelledError, MilvusException)) as failure:
+                        search.result(timeout=95)
+                    error = failure.value
                     if isinstance(error, MilvusException):
                         assert error.code == 1, error
                         error = error.__cause__
@@ -882,6 +979,7 @@ class TestRunningRequestsLifecycle:
                 pytest.fail(
                     f"Requests remained registered after {exit_kind}: {[item.request_id for item in remaining]}"
                 )
+        return None
 
     @pytest.mark.xdist_group("running_request_lifecycle")
     @pytest.mark.tags(CaseLabel.L1)
@@ -2157,7 +2255,7 @@ class TestRunningRequestsIterators:
         expected_metadata = (1 if kind == "Search" else 0, batch_size)
 
         @contextmanager
-        def observe_page(client, trace, *, previous=None):
+        def observe_page(client, trace, snapshot, *, previous=None):
             # List describes ordinary DQL and iterator pages alike. Check the actual page RPC.
             stub = client._get_connection()._stub
             page = {}
@@ -2175,10 +2273,9 @@ class TestRunningRequestsIterators:
                     assert params.get("iterator") == "True", params
                     assert int(params["limit" if query else "topk"]) == batch_size, params
                     page.update(collection_id=int(params["collection_id"]), timestamp=request.guarantee_timestamp)
-                    assert page["collection_id"] > 0 and page["timestamp"] > 0, page
+                    assert page["collection_id"] > 0 and page["timestamp"] == snapshot, page
                     if previous is not None:
                         assert page["collection_id"] == previous["collection_id"]
-                        assert page["timestamp"] == previous["timestamp"]
                     if query:
                         expected_expr = expr if previous is None else f"id > {previous['last_id']} and ({expr})"
                         assert request.expr == expected_expr, request.expr
@@ -2209,7 +2306,7 @@ class TestRunningRequestsIterators:
 
         with ExitStack() as resources:
 
-            def iterator(client, *, client_request_id=None):
+            def create_iterator(client, client_request_id):
                 if kind == "Search":
                     return client.search_iterator(
                         collection,
@@ -2232,14 +2329,35 @@ class TestRunningRequestsIterators:
                     timeout=90,
                 )
 
-            trace_id = uuid4().hex
-            target = iterator(app, client_request_id=trace_id)
-            resources.enter_context(cleanup_on_exit(target.close))
-            control_trace = uuid4().hex
-            reference = iterator(operator, client_request_id=control_trace)
-            resources.callback(reference.close)
+            def iterator(stack, client):
+                # PyMilvus falls back to a client timestamp when the one-row
+                # probe returns zero. Check the server snapshot before paging.
+                trace = uuid4().hex
+                stub = client._get_connection()._stub
+                send = getattr(stub, kind)
+                sessions = []
 
-            with observe_page(operator, control_trace) as (first_page, _), monkeypatch.context() as patch:
+                def probe(request, *args, **kwargs):
+                    assert request.collection_name == collection and request.guarantee_timestamp == 0
+                    response = send(request, *args, **kwargs)
+                    sessions.append(response.session_ts)
+                    return response
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(stub, kind, probe)
+                    it = create_iterator(client, trace)
+                stack.enter_context(cleanup_on_exit(it.close))
+                (session,) = sessions
+                assert session > 0, (kind, session)
+                return it, trace, session
+
+            target, trace_id, target_session = iterator(resources, app)
+            reference, control_trace, control_session = iterator(resources, operator)
+
+            with (
+                observe_page(operator, control_trace, control_session) as (first_page, _),
+                monkeypatch.context() as patch,
+            ):
                 if kind == "Query":
                     handler = operator._get_connection()
                     query = handler.query
@@ -2253,10 +2371,11 @@ class TestRunningRequestsIterators:
             first_ids = iterator_page_ids(first, kind, batch_size, row_count)
             if kind == "Search":
                 with ExitStack() as baseline_resources:
-                    baseline = iterator(operator)
-                    baseline_resources.enter_context(cleanup_on_exit(baseline.close))
-                    baseline_first = baseline.next()
-                    baseline_next = baseline.next()
+                    baseline, baseline_trace, baseline_session = iterator(baseline_resources, operator)
+                    with observe_page(operator, baseline_trace, baseline_session) as (baseline_page, _):
+                        baseline_first = baseline.next()
+                    with observe_page(operator, baseline_trace, baseline_session, previous=baseline_page):
+                        baseline_next = baseline.next()
 
                 by_id = flat_l2_distances(inserted_vectors, vectors[0])
                 oracle = (by_id, np.sort(by_id))
@@ -2267,7 +2386,10 @@ class TestRunningRequestsIterators:
                 first_page["last_id"] = first_ids[-1]
                 assert_query_iterator_page(first, first_ids, 0, batch_size, inserted_vectors)
 
-            with observe_page(app, trace_id) as (target_page, attempts), ThreadPoolExecutor(max_workers=2) as pool:
+            with (
+                observe_page(app, trace_id, target_session) as (target_page, attempts),
+                ThreadPoolExecutor(max_workers=2) as pool,
+            ):
                 observation_ready = Event()
                 call = None
 
@@ -2336,7 +2458,7 @@ class TestRunningRequestsIterators:
                 assert error.value.code == 3002 and reason in error.value.message
             remaining = management_records(operator, expected_owners={owning_proxy_id}, collection_name=collection)
             assert not remaining, remaining
-            with observe_page(operator, control_trace, previous=first_page):
+            with observe_page(operator, control_trace, control_session, previous=first_page):
                 following = reference.next()
             following_ids = iterator_page_ids(following, kind, batch_size, row_count)
             assert set(first_ids).isdisjoint(following_ids)

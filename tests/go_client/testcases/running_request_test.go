@@ -250,34 +250,119 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	baseline, err := controlSearch()
 	require.NoError(t, err)
 	checkControl(baseline)
+	// Keep the immediate cancellation independent of the snapshot and filter RPCs.
+	run := func(filters bool, reason string) *entity.RunningRequest {
+		t.Helper()
+		batch := vectors
+		for attempt := 0; attempt < 2; attempt++ {
+			if attempt == 1 {
+				t.Log("Search completed normally before cancellation; doubling NQ once")
+				batch = append(slices.Clone(vectors), vectors...)
+			}
+			snapshot := cancelRunningSearch(t, ctx, mc.Client, counter, schema.CollectionName, expr, reason, batch, filters)
+			if snapshot != nil {
+				return snapshot
+			}
+		}
+		t.Fatal("Search completed normally before cancellation on both attempts")
+		return nil
+	}
+	snapshot := run(false, reason)
+	controlBefore := counter.sent.Load()
+	control, err := controlSearch()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, counter.sent.Load()-controlBefore, "post-cancel control Search must use one RPC")
+	checkControl(control)
+	require.Equal(t, baseline[0].IDs, control[0].IDs)
+	require.InDeltaSlice(t, baseline[0].Scores, control[0].Scores, 1e-5)
+
+	// Canceling the same id again: it is gone, so it is reported as not found.
+	again, err := mc.CancelRequests(ctx, client.NewCancelRequestsOption(snapshot.ID))
+	common.CheckErr(t, err, true)
+	requireCompleteRunningRequestNodes(t, again.NodeResults)
+	requireRunningRequestOwnerAnswer(t, again.NodeResults, snapshot.ProxyID)
+	require.Empty(t, again.Canceled)
+	require.Equal(t, []string{snapshot.ID}, again.NotFound)
+	require.Empty(t, again.Undetermined)
+
+	run(true, "go filter cancel-"+client.NewClientRequestID())
+	t.Run("mixed-batch", func(t *testing.T) {
+		beforeBatch := counter.sent.Load()
+		assertMixedRunningSearchBatch(t, ctx, mc.Client, schema.CollectionName, snapshot, vectors)
+		require.EqualValues(t, 2, counter.sent.Load()-beforeBatch, "mixed batch must send exactly the two original Search RPCs")
+	})
+	checkRunningExpressionBoundaries(t, ctx, mc.Client, schema.CollectionName, vectors, counter)
+	t.Run("cancel-isolates-control", func(t *testing.T) {
+		assertRunningSearchCancelIsolation(t, ctx, mc.Client, schema.CollectionName, vectors, inserted, counter)
+	})
+}
+
+// A nil snapshot signals a missed window, never an accepted cancellation.
+func cancelRunningSearch(t *testing.T, ctx context.Context, mc *client.Client, counter *runningRequestSearchWireCounter, collection, expr, reason string, vectors []entity.Vector, filters bool) *entity.RunningRequest {
+	t.Helper()
+	const limit = 10
 	before := counter.sent.Load()
 	searchCtx, cancelSearch := context.WithCancel(ctx)
 	searchErr := make(chan error, 1)
-	defer finishRunningDQL(t, cancelSearch, mc.Client, schema.CollectionName, searchErr)
+	defer finishRunningDQL(t, cancelSearch, mc, collection, searchErr)
 	submitted := time.Now()
 	traceID := client.NewClientRequestID()
 	var firstListStart, firstListEnd time.Time
+	var results []client.ResultSet
 	go func() {
 		defer close(searchErr)
-		_, err := mc.Search(client.WithClientRequestID(searchCtx, traceID), client.NewSearchOption(schema.CollectionName, limit, vectors).
+		var err error
+		results, err = mc.Search(client.WithClientRequestID(searchCtx, traceID), client.NewSearchOption(collection, limit, vectors).
 			WithFilter(expr).
 			WithConsistencyLevel(entity.ClStrong))
 		searchErr <- err
 	}()
 
+	// Before the first observation an empty List is normal. After a miss,
+	// only wait for response delivery if the owning Proxy confirms removal.
+	finishedNormally := func(missing *entity.RunningRequest) bool {
+		t.Helper()
+		var err error
+		if missing == nil {
+			select {
+			case err = <-searchErr:
+			default:
+				return false
+			}
+		} else {
+			checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			listed, listErr := mc.ListRunningRequests(checkCtx, client.NewListRunningRequestsOption().WithCollectionName(collection))
+			require.NoError(t, listErr)
+			requireCompleteRunningRequestNodes(t, listed.NodeResults)
+			requireRunningRequestOwnerAnswer(t, listed.NodeResults, missing.ProxyID)
+			require.Empty(t, listed.Requests, "Search %s still registered", missing.ID)
+			select {
+			case err = <-searchErr:
+			case <-checkCtx.Done():
+				t.Fatalf("Search %s disappeared without a successful response: %v", missing.ID, checkCtx.Err())
+			}
+		}
+		require.NoError(t, err)
+		require.EqualValues(t, 1, counter.sent.Load()-before)
+		require.Len(t, results, len(vectors))
+		for _, page := range results {
+			require.NoError(t, page.Err)
+			require.Equal(t, limit, page.ResultCount)
+		}
+		return true
+	}
 	var previous []*entity.RunningRequest
 	var running *entity.RunningRequest
 	deadline := time.Now().Add(30 * time.Second)
 	listCtx, stopList := context.WithDeadline(ctx, deadline)
 	defer stopList()
 	for running == nil && time.Now().Before(deadline) {
-		select {
-		case err := <-searchErr:
-			t.Fatalf("Search finished before List captured it: %v", err)
-		default:
+		if finishedNormally(nil) {
+			return nil
 		}
 		firstListStart = time.Now()
-		list, err := mc.ListRunningRequests(listCtx, client.NewListRunningRequestsOption().WithCollectionName(schema.CollectionName))
+		list, err := mc.ListRunningRequests(listCtx, client.NewListRunningRequestsOption().WithCollectionName(collection))
 		firstListEnd = time.Now()
 		require.NoError(t, err)
 		requireRunningSnapshots(t, firstListStart, list.Requests, nil)
@@ -285,50 +370,60 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 		// This private collection has exactly one outstanding Search.
 		require.LessOrEqual(t, len(list.Requests), 1)
 		for _, row := range list.Requests {
-			require.EqualValues(t, nq, row.NQ)
+			require.EqualValues(t, len(vectors), row.NQ)
 			require.EqualValues(t, limit, row.TopK)
 			requireLiveRequestMetadata(t, row)
 			require.Equal(t, traceID, row.TraceID)
 			require.Equal(t, "Search", row.Type)
 			require.Equal(t, runningRequestsDatabase(t), row.DBName)
 			require.Equal(t, expr, row.Expr)
-			require.Equal(t, schema.CollectionName, row.CollectionName)
+			require.Equal(t, collection, row.CollectionName)
 			requireRunningRequestOwnerAnswer(t, list.NodeResults, row.ProxyID)
 			if row.State == "Running" {
 				running = row
 			}
 		}
+		if len(list.Requests) == 0 && len(previous) != 0 {
+			finishedNormally(previous[0])
+			return nil
+		}
 		requireSearchPollProgress(t, previous, list.Requests)
 		previous = list.Requests
 
-		time.Sleep(10 * time.Millisecond)
+		if running == nil {
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 	require.NotNil(t, running, "the search never showed up in ListRunningRequests")
 
-	latest := assertRunningSearchSnapshot(t, ctx, mc.Client, running, submitted, firstListStart, firstListEnd)
-	latest = assertRunningSearchFilters(t, ctx, mc.Client, latest)
-
-	select {
-	case err := <-searchErr:
-		t.Fatalf("Search finished before the matching Cancel: %v", err)
-	default:
+	latest := running
+	if filters {
+		latest = assertRunningSearchSnapshot(t, ctx, mc, running, submitted, firstListStart, firstListEnd)
+		if latest != nil {
+			latest = assertRunningSearchFilters(t, ctx, mc, latest)
+		}
+	}
+	if latest == nil {
+		finishedNormally(running)
+		return nil
+	}
+	if finishedNormally(nil) {
+		return nil
 	}
 	cancelStart := time.Now()
 	res, err := mc.CancelRequests(ctx, client.NewCancelRequestsOption(running.ID).
 		WithUser(running.User).WithReason(reason))
 	common.CheckErr(t, err, true)
 	requireRunningSnapshots(t, cancelStart, res.Canceled, nil)
-	if slices.Contains(res.NotFound, running.ID) {
-		// Distinguish a missed cancellation window from a live request that
-		// was incorrectly reported as missing. Both fail this lifecycle test.
-		select {
-		case err := <-searchErr:
-			t.Fatalf("Search finished before Cancel: %v", err)
-		case <-time.After(30 * time.Second):
-			t.Fatal("CancelRequests reported the id as not found, but the search is still running")
-		}
-	}
 	requireRunningRequestOwnerAnswer(t, res.NodeResults, running.ProxyID)
+	if len(res.NotFound) != 0 {
+		requireCompleteRunningRequestNodes(t, res.NodeResults)
+		require.Equal(t, []string{running.ID}, res.NotFound)
+		require.Empty(t, res.Canceled)
+		require.Empty(t, res.Undetermined)
+		finishedNormally(running)
+		return nil
+	}
 	require.Len(t, res.Canceled, 1)
 	snapshot := res.Canceled[0]
 	requireLiveRequestProgress(t, latest, snapshot)
@@ -342,6 +437,7 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 		require.True(t, errors.As(err, &coded), "Search error has no server code: %v", err)
 		require.EqualValues(t, 3002, coded.Code())
 		require.ErrorContains(t, err, reason)
+		require.NotContains(t, err.Error(), wrongUserCancelReason)
 	case <-time.After(60 * time.Second):
 		t.Fatal("the search did not return within 60s of being canceled")
 	}
@@ -349,7 +445,7 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	require.EqualValues(t, 1, counter.sent.Load()-before, "operator-canceled Search must not be retransmitted")
 
 	// Match the Python lifecycle: check List once immediately after error 3002.
-	listed, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(schema.CollectionName))
+	listed, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(collection))
 	require.NoError(t, err)
 	requireRunningRequestOwnerAnswer(t, listed.NodeResults, running.ProxyID)
 	for _, node := range listed.NodeResults {
@@ -357,32 +453,7 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 		require.False(t, node.Unimplemented)
 	}
 	require.Empty(t, listed.Requests, "private collection still has a registered request")
-	controlBefore := counter.sent.Load()
-	control, err := controlSearch()
-	require.NoError(t, err)
-	require.EqualValues(t, 1, counter.sent.Load()-controlBefore, "post-cancel control Search must use one RPC")
-	checkControl(control)
-	require.Equal(t, baseline[0].IDs, control[0].IDs)
-	require.InDeltaSlice(t, baseline[0].Scores, control[0].Scores, 1e-5)
-
-	// Canceling the same id again: it is gone, so it is reported as not found.
-	again, err := mc.CancelRequests(ctx, client.NewCancelRequestsOption(running.ID))
-	common.CheckErr(t, err, true)
-	requireCompleteRunningRequestNodes(t, again.NodeResults)
-	requireRunningRequestOwnerAnswer(t, again.NodeResults, running.ProxyID)
-	require.Empty(t, again.Canceled)
-	require.Equal(t, []string{running.ID}, again.NotFound)
-	require.Empty(t, again.Undetermined)
-
-	t.Run("mixed-batch", func(t *testing.T) {
-		beforeBatch := counter.sent.Load()
-		assertMixedRunningSearchBatch(t, ctx, mc.Client, schema.CollectionName, snapshot, vectors)
-		require.EqualValues(t, 2, counter.sent.Load()-beforeBatch, "mixed batch must send exactly the two original Search RPCs")
-	})
-	checkRunningExpressionBoundaries(t, ctx, mc.Client, schema.CollectionName, vectors, counter)
-	t.Run("cancel-isolates-control", func(t *testing.T) {
-		assertRunningSearchCancelIsolation(t, ctx, mc.Client, schema.CollectionName, vectors, inserted, counter)
-	})
+	return snapshot
 }
 
 // TestCancelRequestsEmptyIDs rejects empty/nil IDs before any management RPC.
@@ -1609,8 +1680,12 @@ func (w *runningIteratorWire) check(t *testing.T, kind, collection, expr string,
 	require.Equal(t, runningRequestsDatabase(t), cmp.Or(rpc.db, "default"))
 	require.Equal(t, expr, rpc.expr)
 	require.Equal(t, "true", rpc.params[client.IteratorKey])
-	if previous.session != 0 {
-		require.Equal(t, previous.session, rpc.guarantee)
+	// A zero initial session must not silently disable all snapshot checks.
+	require.Equal(t, previous.session, rpc.guarantee)
+	if previous.session == 0 {
+		require.Positive(t, rpc.next.session, "%s iterator did not establish a snapshot", kind)
+	} else if rpc.next.session != 0 {
+		require.Equal(t, previous.session, rpc.next.session, "%s iterator changed snapshot", kind)
 	}
 	if kind == "Search" {
 		require.Equal(t, "true", rpc.params[client.IteratorSearchV2Key])
@@ -2351,7 +2426,8 @@ func assertRunningSearchSnapshot(t *testing.T, ctx context.Context, mc *client.C
 	require.InDelta(t, firstEnd.Sub(first.StartTime).Milliseconds(), first.Elapsed.Milliseconds(),
 		float64((skew + firstEnd.Sub(firstBegin) + 100*time.Millisecond).Milliseconds()))
 
-	time.Sleep(200 * time.Millisecond)
+	// Allow millisecond-resolution elapsed time to advance beyond the 10 ms tolerance.
+	time.Sleep(20 * time.Millisecond)
 	nextBegin := time.Now()
 	listed, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().
 		WithCollectionName(first.CollectionName).WithUser(first.User))
@@ -2359,6 +2435,9 @@ func assertRunningSearchSnapshot(t *testing.T, ctx context.Context, mc *client.C
 	require.NoError(t, err)
 	requireRunningSnapshots(t, nextBegin, listed.Requests, nil)
 	requireRunningRequestOwnerAnswer(t, listed.NodeResults, first.ProxyID)
+	if len(listed.Requests) == 0 {
+		return nil
+	}
 	require.Len(t, listed.Requests, 1)
 	next := listed.Requests[0]
 	requireLiveRequestProgress(t, first, next)
@@ -2370,6 +2449,8 @@ func assertRunningSearchSnapshot(t *testing.T, ctx context.Context, mc *client.C
 	require.LessOrEqual(t, delta, nextEnd.Sub(firstBegin)+10*time.Millisecond)
 	return next
 }
+
+const wrongUserCancelReason = "go sdk wrong user cancel"
 
 // assertRunningSearchFilters checks the live record using the same endpoint as
 // Search, so Go CI can exercise the contract on either deployment shape.
@@ -2389,6 +2470,9 @@ func assertRunningSearchFilters(t *testing.T, ctx context.Context, mc *client.Cl
 	require.NoError(t, err)
 	requireRunningSnapshots(t, listStart, listed.Requests, nil)
 	requireRunningRequestOwnerAnswer(t, listed.NodeResults, running.ProxyID)
+	if len(listed.Requests) == 0 {
+		return nil
+	}
 	require.Len(t, listed.Requests, 1)
 	current := listed.Requests[0]
 	requireLiveRequestProgress(t, running, current)
@@ -2401,6 +2485,7 @@ func assertRunningSearchFilters(t *testing.T, ctx context.Context, mc *client.Cl
 	}{
 		{"database", client.NewListRunningRequestsOption().WithDBName(missing).WithCollectionName(running.CollectionName)},
 		{"collection", client.NewListRunningRequestsOption().WithDBName(running.DBName).WithCollectionName(missing)},
+		{"user", client.NewListRunningRequestsOption().WithCollectionName(running.CollectionName).WithUser(missing)},
 		{"elapsed", client.NewListRunningRequestsOption().WithCollectionName(running.CollectionName).WithMinElapsed(2 * time.Minute)},
 		{"elapsed-large", client.NewListRunningRequestsOption().WithCollectionName(running.CollectionName).WithMinElapsed(1_000_000_000 * time.Millisecond)},
 		{"elapsed-sdk-max", client.NewListRunningRequestsOption().WithCollectionName(running.CollectionName).WithMinElapsed(1<<63 - 1)},
@@ -2414,14 +2499,26 @@ func assertRunningSearchFilters(t *testing.T, ctx context.Context, mc *client.Cl
 		}
 		require.Empty(t, excluded.Requests, test.name)
 	}
+	missed, err := mc.CancelRequests(ctx, client.NewCancelRequestsOption(running.ID).
+		WithUser(missing).WithReason(wrongUserCancelReason))
+	require.NoError(t, err)
+	requireCompleteRunningRequestNodes(t, missed.NodeResults)
+	requireRunningRequestOwnerAnswer(t, missed.NodeResults, running.ProxyID)
+	require.Equal(t, []string{running.ID}, missed.NotFound)
+	require.Empty(t, missed.Canceled)
+	require.Empty(t, missed.Undetermined)
+
 	for _, duration := range []time.Duration{-time.Millisecond, 0} {
 		includedStart := time.Now()
 		included, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().
-			WithCollectionName(running.CollectionName).WithMinElapsed(duration))
+			WithCollectionName(running.CollectionName).WithUser(running.User).WithMinElapsed(duration))
 		require.NoError(t, err)
 		requireRunningSnapshots(t, includedStart, included.Requests, nil)
 		requireRunningRequestOwnerAnswer(t, included.NodeResults, running.ProxyID)
-		require.Len(t, included.Requests, 1, "live target must survive excluded elapsed checks")
+		if len(included.Requests) == 0 {
+			return nil
+		}
+		require.Len(t, included.Requests, 1, "live target must survive negative filters and wrong-user Cancel")
 		requireLiveRequestProgress(t, current, included.Requests[0])
 		current = included.Requests[0]
 	}
