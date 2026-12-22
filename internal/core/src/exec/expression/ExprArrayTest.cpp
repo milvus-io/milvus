@@ -2301,6 +2301,25 @@ TEST(Expr, TestArrayLengthExprServedFromChunks) {
 
     auto sealed_segment = CreateSealedWithFieldDataLoaded(schema, raw_data);
 
+    // Dense offsets have no backing array. Check both backends across the
+    // batch boundary with NULL, empty and non-empty arrays.
+    const std::array<const SegmentInternalInterface*, 2> segments = {
+        growing_segment, sealed_segment.get()};
+    for (const auto* segment : segments) {
+        const auto column = segment->GetColumn(long_array_fid);
+        ASSERT_NE(column, nullptr);
+        std::vector<int64_t> lengths;
+        const auto append = [&](auto batch) {
+            lengths.insert(lengths.end(), batch.begin(), batch.end());
+        };
+        column->ReadArrayLengths(nullptr, OffsetView::Range(8190, 5), append);
+        EXPECT_EQ(lengths, (std::vector<int64_t>{-1, 0, 1, 2, 3}));
+        const auto missing =
+            OffsetView::From(static_cast<const int32_t*>(nullptr), 1);
+        EXPECT_THROW(column->ReadArrayLengths(nullptr, missing, append),
+                     SegcoreError);
+    }
+
     // Unordered offset input covering NULL, empty and valued rows.
     milvus::exec::OffsetVector offset_input;
     for (int i = N - 1; i >= 0; i -= 3) {
@@ -2340,11 +2359,6 @@ TEST(Expr, TestArrayLengthExprServedFromChunks) {
                                     std::to_string(static_cast<int>(op)) +
                                     " target " + std::to_string(target);
 
-                std::array<const SegmentInternalInterface*, 2> segments = {
-                    static_cast<const SegmentInternalInterface*>(
-                        growing_segment),
-                    static_cast<const SegmentInternalInterface*>(
-                        sealed_segment.get())};
                 for (auto* segment : segments) {
                     auto seg_label =
                         label + " segment " +

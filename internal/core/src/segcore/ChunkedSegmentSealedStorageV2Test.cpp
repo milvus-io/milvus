@@ -95,6 +95,7 @@
 #include "milvus-storage/format/vortex/vortex_writer.h"
 #include "milvus-storage/packed/writer.h"
 #include "milvus-storage/transaction/transaction.h"
+#include "mmap/ColumnGetter.h"
 #include "mmap/ChunkedColumnGroup.h"
 #include "mmap/VortexColumn.h"
 #include "pb/plan.pb.h"
@@ -4020,8 +4021,7 @@ TEST_P(TestChunkSegmentStorageV2,
 TEST_P(TestChunkSegmentStorageV2, ColumnGetterReadsRawFieldWithoutAnIndex) {
     auto column = segment->GetColumn(fields.at("int64"));
     ASSERT_NE(column, nullptr);
-    auto getter = column->OpenGetter<int64_t>(
-        nullptr, ColumnInterface::GetterPinPolicy::Transient);
+    ColumnGetter<int64_t> getter(nullptr, *column, GetterPinPolicy::Transient);
     EXPECT_EQ(getter.GetOwn(7), 7);
 }
 

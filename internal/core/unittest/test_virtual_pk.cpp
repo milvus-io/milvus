@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include "common/VirtualPK.h"
+#include "mmap/ColumnGetter.h"
 #include "mmap/ChunkedColumnFilter.h"
 #include "mmap/VirtualPKChunkedColumn.h"
 
@@ -203,13 +204,30 @@ TEST_F(VirtualPKChunkedColumnTest, GetVirtualPKAt) {
     int64_t num_rows = 50;
 
     TrackingVirtualPKChunkedColumn column(segment_id, num_rows);
-    using Policy = ColumnInterface::GetterPinPolicy;
-    auto cached = column.OpenGetter<int64_t>(nullptr);
-    auto automatic = column.OpenGetter<int64_t>(nullptr, Policy::Auto);
-    auto transient = column.OpenGetter<int64_t>(nullptr, Policy::Transient);
-    EXPECT_THROW(column.OpenGetter<double>(nullptr), SegcoreError);
+    using Policy = GetterPinPolicy;
+    ColumnGetter<int64_t> cached(nullptr, column);
+    ColumnGetter<int64_t> automatic(nullptr, column, Policy::Auto);
+    ColumnGetter<int64_t> transient(nullptr, column, Policy::Transient);
+    EXPECT_THROW(ColumnGetter<double>(nullptr, column), SegcoreError);
     EXPECT_THROW(transient.Get(0), SegcoreError);
+    EXPECT_THROW(cached.Get(-1), SegcoreError);
     EXPECT_THROW(automatic.Get(num_rows), SegcoreError);
+    EXPECT_THROW(transient.GetOwn(num_rows), SegcoreError);
+    auto range =
+        column.Take(nullptr, {OffsetView::Range(7, 3), TargetType::Int64});
+    ASSERT_NE(range, nullptr);
+    EXPECT_FALSE(range->IsOwned());
+    EXPECT_EQ(range->Get<int64_t>(2).value, GetVirtualPK(segment_id, 9));
+    auto values = range->GetOwn();
+    EXPECT_TRUE(range->IsOwned());
+    EXPECT_EQ(range->Get<int64_t>(0).value, GetVirtualPK(segment_id, 7));
+    range.reset();
+    ASSERT_EQ(values.size, 3);
+    EXPECT_EQ(values.values.data_as<int64_t>()[1], GetVirtualPK(segment_id, 8));
+    EXPECT_THROW(
+        column.Take(nullptr,
+                    {OffsetView::Range(num_rows - 1, 2), TargetType::Int64}),
+        SegcoreError);
 
     for (int64_t i = 0; i < num_rows; i++) {
         int64_t expected = GetVirtualPK(segment_id, i);
