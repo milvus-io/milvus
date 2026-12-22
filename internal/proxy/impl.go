@@ -94,7 +94,7 @@ const moduleName = "Proxy"
 // A materialized view can flush its independently owned segments.
 func checkCollectionWriteOperation(ctx context.Context, metaCache Cache, dbName, collName, operation string) error {
 	collSchema, _ := metaCache.GetCollectionSchema(ctx, dbName, collName)
-	if collSchema != nil && collSchema.IsMaterializedView && operation != "flush" {
+	if collSchema != nil && collSchema.CollectionType == milvuspb.CollectionType_MaterializedView && operation != "flush" {
 		return merr.WrapErrParameterInvalidMsg("%s operation is not supported for materialized view %s", operation, collName)
 	}
 	if collSchema != nil && typeutil.IsExternalCollection(collSchema.CollectionSchema) {

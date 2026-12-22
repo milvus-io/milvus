@@ -46,6 +46,6 @@ func loadCollectionSchema(ctx context.Context, collection *milvuspb.DescribeColl
 	if err != nil {
 		return nil, err
 	}
-	info.IsMaterializedView = collection.GetIsMaterializedView()
+	info.CollectionType = collection.GetCollectionType()
 	return info, nil
 }

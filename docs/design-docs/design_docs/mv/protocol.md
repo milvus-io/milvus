@@ -37,9 +37,9 @@ message CreateMaterializedViewResponse {
 
 message DropMaterializedViewRequest {
   option (common.privilege_ext_obj) = {
-    object_type: Collection // Check the target collection resource.
+    object_type: Global // Check the database-scoped global resource.
     object_privilege: PrivilegeDropMaterializedView // Privilege required to drop the target.
-    object_name_index: 2 // Field 2 supplies the target name for authorization.
+    object_name_index: -1 // The global resource has no object-name argument.
   };
   string db_name = 1; // Database containing the target.
   string materialized_view_name = 2; // Canonical name of the MV to drop.
@@ -49,17 +49,24 @@ message DropMaterializedViewResponse {
   common.Status status = 1; // Outcome of the drop request.
 }
 
+enum CollectionType {
+  Normal = 0; // Default for non-view collections and responses from older servers.
+  MaterializedView = 1; // Includes cataloged views awaiting backfill.
+}
+
 message DescribeCollectionResponse {
-  bool is_materialized_view = 23; // True for a cataloged MV, including one awaiting backfill.
+  CollectionType collection_type = 23;
 }
 ```
 
 ```proto
 enum ObjectPrivilege {
   PrivilegeCreateMaterializedView = 97; // Create an MV in the database. RootCoord also checks Query on the source.
-  PrivilegeDropMaterializedView = 98; // Drop the named target collection as an MV.
+  PrivilegeDropMaterializedView = 98; // Drop an MV in the database.
 }
 ```
+
+Both MV privileges belong to the database admin group. Proxy and RootCoord check the corresponding privilege on the Global object `*` in the target database. The collection DDL privileges alone do not authorize MV DDL.
 
 Proxy forwards the name-based request and the authenticated caller identity. RootCoord resolves the source and target under the DDL locks. [RootCoord service](../../../../pkg/proto/root_coord.proto)
 

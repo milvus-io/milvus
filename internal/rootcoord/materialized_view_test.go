@@ -84,6 +84,8 @@ func TestMaterializedViewDependenciesAndPartitionReplay(t *testing.T) {
 	info.Meta.MaterializedViewId = 200
 	info.Meta.Shards = []*etcdpb.MaterializedViewShard{{PhysicalChannel: "p", Offset: 0}}
 	view := model.CollectionFromMaterializedView(info)
+	require.Equal(t, milvuspb.CollectionType_Normal, convertModelToDesc(source, nil, "default").CollectionType)
+	require.Equal(t, milvuspb.CollectionType_MaterializedView, convertModelToDesc(view, nil, "default").CollectionType)
 	view.State = etcdpb.CollectionState_CollectionCreated
 	mt.setCollectionLocked(view)
 	mt.partitionName2ID[200] = map[string]int64{}
@@ -413,4 +415,39 @@ func TestMaterializedViewLockRechecksAlias(t *testing.T) {
 			require.Equal(t, []string{"db:original", "db:replacement"}, attempts)
 		})
 	}
+}
+
+func TestMaterializedViewDatabasePrivileges(t *testing.T) {
+	key := Params.CommonCfg.AuthorizationEnabled.Key
+	old := Params.CommonCfg.AuthorizationEnabled.GetValue()
+	Params.Save(key, "true")
+	t.Cleanup(func() { Params.Save(key, old) })
+	core := newTestCore(withMeta(newMockMetaTable()))
+	ctx := contextutil.AppendToIncomingContext(t.Context(), util.HeaderAuthorize, crypto.Base64Encode("creator:password"))
+	role := &milvuspb.RoleEntity{Name: "mv_role"}
+	users := []*milvuspb.UserResult{{Roles: []*milvuspb.RoleEntity{role}}}
+	defer mockey.Mock(mockMetaTable.SelectUser).Return(users, nil).Build().UnPatch()
+	defer mockey.Mock(mockMetaTable.ListPrivilegeGroups).Return(nil, nil).Build().UnPatch()
+	grant := func(db, name, action string) *milvuspb.GrantEntity {
+		return &milvuspb.GrantEntity{
+			Role: role, DbName: db, ObjectName: name,
+			Grantor: &milvuspb.GrantorEntity{Privilege: &milvuspb.PrivilegeEntity{Name: action}},
+		}
+	}
+	grants := []*milvuspb.GrantEntity{
+		grant("db", "*", "DropCollection"),
+		grant("other", "*", "DropMaterializedView"),
+		grant("db", "*", "CreateMaterializedView"),
+	}
+	policies := mockey.Mock(mockMetaTable.ListPolicy).Return(grants, nil).Build()
+	defer policies.UnPatch()
+	require.ErrorContains(t, core.authorizeMaterializedView(ctx, "db", "target", false), "PrivilegeDropMaterializedView")
+	require.ErrorContains(t, core.authorizeMaterializedView(ctx, "db", "source", true), "PrivilegeQuery")
+	grants = append(grants, grant("db", "*", "DropMaterializedView"))
+	policies.Return(grants, nil)
+	require.NoError(t, core.authorizeMaterializedView(ctx, "db", "target", false))
+	require.ErrorContains(t, core.authorizeMaterializedView(ctx, "db", "source", true), "PrivilegeQuery")
+	policies.Return(append(grants, grant("db", "source", "Query")), nil)
+	require.NoError(t, core.authorizeMaterializedView(ctx, "db", "source", true))
+	require.ErrorContains(t, core.authorizeMaterializedView(ctx, "db", "another", true), "PrivilegeQuery")
 }

@@ -31,6 +31,8 @@ Create succeeds once the complete history has been published, including an empty
 
 DropMaterializedView takes the database and canonical target name, for example `{"dbName":"default","materializedViewName":"selected_events"}`. An authorized drop of an absent target succeeds. Both RPCs have dedicated responses for synchronous and asynchronous clients. [Protocol definitions](protocol.md)
 
+`DescribeCollection` reports `collection_type` for both kinds of collection. PyMilvus exposes this field in `describe_collection()` as `CollectionType.Normal` or `CollectionType.MaterializedView`. A cataloged MV has the latter type even while backfill is pending. The type does not indicate load readiness.
+
 ## Creation and visibility
 
 1. RootCoord resolves the source, binds fields and allocates independent target collection and partition IDs. It broadcasts the full definition to the source VChannels and the ControlChannel.
@@ -45,7 +47,7 @@ The target owns its schema, partitions, segments, indexes, load state and grants
 | Operation | Admission and effects |
 | --- | --- |
 | Create or drop an MV | RootCoord takes a shared database-name lock and exclusive locks on the canonical source and requested target names. It resolves the names again under the locks. Load and dependent partition DDL serialize on the source. |
-| Authorize access | Create requires CreateMaterializedView in the database and Query on the resolved source. Drop requires DropMaterializedView on the target. Direct reads use the target's grants. Existing role and wildcard grants apply. Source grants stay with the source. |
+| Authorize access | CreateMaterializedView and DropMaterializedView are separate database privileges, scoped like CreateCollection and DropCollection. Grant each on `*` in the target database. Create also requires Query on the canonical source resolved under the DDL locks. Drop needs no source grant. Direct reads use the target's own grants. |
 | CreatePartition on the source | Each MV inherits a same-named partition with a new target partition ID recorded in the broadcast. A partition created after the cut receives online writes only. |
 | DropPartition on the source | Load intent and preparing or serving QueryViews must release the source and mapped target partitions. DataCoord excludes the original partition ID from pending jobs and drains its work before removing data. Reusing the name allocates fresh IDs. |
 | DropMaterializedView | A SyncUp broadcast removes the binding from the source shards. The callback cancels pending work and drains workers before tearing down this target. Recreating its name starts a new generation at fresh cuts. |

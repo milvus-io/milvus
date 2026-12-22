@@ -177,7 +177,7 @@ func (h *historyFixture) pending() int64 {
 	var id int64
 	h.Require().Eventually(func() bool {
 		desc, err := client.DescribeCollection(h.ctx, &milvuspb.DescribeCollectionRequest{CollectionName: h.target})
-		if merr.CheckRPCCall(desc, err) != nil || !desc.IsMaterializedView {
+		if merr.CheckRPCCall(desc, err) != nil || desc.CollectionType != milvuspb.CollectionType_MaterializedView {
 			return false
 		}
 		id = desc.CollectionID

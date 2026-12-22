@@ -4532,3 +4532,15 @@ func TestMaterializedViewDDLRejectsInvalidRequests(t *testing.T) {
 		require.Empty(t, drop.DbName)
 	}
 }
+
+func TestMaterializedViewWriteOperations(t *testing.T) {
+	cache := &metacache.MetaCache{}
+	schema := &metacache.SchemaInfo{CollectionSchema: &schemapb.CollectionSchema{Name: "c"}}
+	defer mockey.Mock((*metacache.MetaCache).GetCollectionSchema).Return(schema, nil).Build().UnPatch()
+	require.NoError(t, checkCollectionWriteOperation(t.Context(), cache, "db", "c", "insert"))
+	schema.CollectionType = milvuspb.CollectionType_MaterializedView
+	for _, op := range []string{"insert", "delete", "upsert", "import"} {
+		require.ErrorContains(t, checkCollectionWriteOperation(t.Context(), cache, "db", "c", op), "materialized view")
+	}
+	require.NoError(t, checkCollectionWriteOperation(t.Context(), cache, "db", "c", "flush"))
+}

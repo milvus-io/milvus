@@ -402,6 +402,7 @@ func TestDescribeCollectionCachedAndRemoteProjectionEquivalent(t *testing.T) {
 	raw := &milvuspb.DescribeCollectionResponse{
 		Status:               merr.Success(),
 		CollectionID:         collectionID,
+		CollectionType:       milvuspb.CollectionType(42), // Preserve future types through both paths.
 		CollectionName:       collectionName,
 		DbName:               database,
 		DbId:                 10,
@@ -455,13 +456,15 @@ func TestDescribeCollectionCachedAndRemoteProjectionEquivalent(t *testing.T) {
 	assert.NoError(t, finalizeDescribeCollectionResponse(remoteResp))
 
 	cacheSchema := proto.Clone(raw.GetSchema()).(*schemapb.CollectionSchema)
+	info := mustNewSchemaInfo(cacheSchema)
+	info.CollectionType = raw.CollectionType
 	cache := NewMockCache(t)
 	cache.EXPECT().GetCollectionID(mock.Anything, database, collectionName).Return(collectionID, nil)
 	cache.EXPECT().GetCollectionInfo(mock.Anything, database, collectionName, collectionID).Return(&collectionInfo{
 		CollID:              collectionID,
 		DBID:                raw.GetDbId(),
 		DBName:              database,
-		Schema:              mustNewSchemaInfo(cacheSchema),
+		Schema:              info,
 		CreatedTimestamp:    raw.GetCreatedTimestamp(),
 		CreatedUtcTimestamp: raw.GetCreatedUtcTimestamp(),
 		ConsistencyLevel:    raw.GetConsistencyLevel(),
@@ -477,6 +480,7 @@ func TestDescribeCollectionCachedAndRemoteProjectionEquivalent(t *testing.T) {
 		&milvuspb.DescribeCollectionRequest{DbName: database, CollectionName: collectionName})
 	assert.NoError(t, err)
 	assert.NoError(t, finalizeDescribeCollectionResponse(cachedResp))
+	assert.Equal(t, raw.CollectionType, remoteResp.CollectionType)
 	assert.True(t, proto.Equal(remoteResp, cachedResp), "cached and remote responses differ:\nremote=%s\ncached=%s", remoteResp, cachedResp)
 	assert.IsType(t, &schemapb.ValueField_TimestamptzData{}, cacheSchema.GetFields()[2].GetDefaultValue().GetData(),
 		"cached provider must preserve the canonical TIMESTAMPTZ default")

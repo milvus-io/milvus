@@ -1197,9 +1197,11 @@ func (c *Core) describeCollection(ctx context.Context, in *milvuspb.DescribeColl
 
 func convertModelToDesc(collInfo *model.Collection, aliases []string, dbName string) *milvuspb.DescribeCollectionResponse {
 	resp := &milvuspb.DescribeCollectionResponse{
-		IsMaterializedView: collInfo.MaterializedView != nil,
-		Status:             merr.Success(),
-		DbName:             dbName,
+		Status: merr.Success(),
+		DbName: dbName,
+	}
+	if collInfo.MaterializedView != nil {
+		resp.CollectionType = milvuspb.CollectionType_MaterializedView
 	}
 
 	// Use the dbName parameter (resolved from the request) for consistency

@@ -87,5 +87,5 @@ func (c *Core) authorizeMaterializedView(ctx context.Context, db, name string, c
 		}
 		return check(commonpb.ObjectType_Collection, name, commonpb.ObjectPrivilege_PrivilegeQuery)
 	}
-	return check(commonpb.ObjectType_Collection, name, commonpb.ObjectPrivilege_PrivilegeDropMaterializedView)
+	return check(commonpb.ObjectType_Global, util.AnyWord, commonpb.ObjectPrivilege_PrivilegeDropMaterializedView)
 }
