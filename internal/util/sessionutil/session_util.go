@@ -457,6 +457,84 @@ func (s *Session) LookupActiveCoordEpoch(ctx context.Context) (uint64, bool, err
 	return LookupActiveCoordEpoch(ctx, s.etcdCli, s.metaRoot)
 }
 
+// WatchActiveCoordEpoch watches the active MixCoord session key in etcd and
+// invokes onChange whenever a MixCoord election is observed (initial Get and
+// subsequent PUT events), exiting cleanly when ctx is canceled.
+func WatchActiveCoordEpoch(ctx context.Context, etcdCli *clientv3.Client, metaRoot string, onChange func(liveEpoch uint64, supportsEpoch bool)) {
+	if etcdCli == nil || onChange == nil {
+		return
+	}
+	key := path.Join(metaRoot, DefaultServiceRoot, typeutil.MixCoordRole)
+	hadActive := false
+	for ctx.Err() == nil {
+		getCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		resp, err := etcdCli.Get(getCtx, key)
+		cancel()
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
+			continue
+		}
+		if len(resp.Kvs) > 0 {
+			hadActive = true
+			var raw SessionRaw
+			if err := json.Unmarshal(resp.Kvs[0].Value, &raw); err == nil {
+				onChange(uint64(resp.Kvs[0].ModRevision), raw.ServerLabels[LabelQueryViewSyncEpoch] == "1")
+			}
+		} else if hadActive {
+			hadActive = false
+			if rev := resp.Header.GetRevision(); rev > 0 {
+				onChange(uint64(rev), false)
+			}
+		}
+		watchCh := etcdCli.Watch(ctx, key, clientv3.WithRev(resp.Header.GetRevision()+1))
+		for wresp := range watchCh {
+			if wresp.Err() != nil {
+				break
+			}
+			for _, ev := range wresp.Events {
+				switch ev.Type {
+				case mvccpb.PUT:
+					hadActive = true
+					var raw SessionRaw
+					if err := json.Unmarshal(ev.Kv.Value, &raw); err == nil {
+						onChange(uint64(ev.Kv.ModRevision), raw.ServerLabels[LabelQueryViewSyncEpoch] == "1")
+					}
+				case mvccpb.DELETE:
+					hadActive = false
+					// Active MixCoord lost its lease or exited; advance the
+					// observed floor to the delete revision so any lingering
+					// legacy stream from the expired election is revoked
+					// immediately without waiting for the next election.
+					if ev.Kv != nil && ev.Kv.ModRevision > 0 {
+						onChange(uint64(ev.Kv.ModRevision), false)
+					}
+				}
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// WatchActiveCoordEpoch watches the active MixCoord session key using this
+// session's etcd client and metaRoot.
+func (s *Session) WatchActiveCoordEpoch(ctx context.Context, onChange func(liveEpoch uint64, supportsEpoch bool)) {
+	if s == nil {
+		return
+	}
+	WatchActiveCoordEpoch(ctx, s.etcdCli, s.metaRoot, onChange)
+}
+
 // isCoordinator checks if the session needs to check the version.
 func (s *Session) isCoordinator() bool {
 	return s.ServerName == typeutil.MixCoordRole ||

@@ -285,3 +285,101 @@ func TestQueryNodeViewSyncLegacyCoordTakeover(t *testing.T) {
 	_, err = untagged.Recv()
 	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
 }
+
+func TestQueryNodeViewSyncLegacyNonPreemptionAndWatchAdvancement(t *testing.T) {
+	var (
+		mu            sync.Mutex
+		liveEpoch     uint64 = 40
+		supportsEpoch        = false
+		pauseNext            = false
+		pausedCh             = make(chan struct{})
+		releaseCh            = make(chan struct{})
+	)
+	resolver := func(context.Context) (uint64, bool, error) {
+		mu.Lock()
+		e, sup, pause := liveEpoch, supportsEpoch, pauseNext
+		if pause {
+			pauseNext = false
+		}
+		mu.Unlock()
+		if pause {
+			close(pausedCh)
+			<-releaseCh
+		}
+		return e, sup, nil
+	}
+
+	server := grpc.NewServer()
+	h := qnview.NewQNQueryViewHandler(noopQNSegmentManager{})
+	syncSrv := registerQueryViewSyncHandler(server, h, resolver)
+	conn := dialViewServer(t, server)
+	client := viewpb.NewViewSyncServiceClient(conn)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	// 1. Dual legacy non-preemption: D connects at (40, false); delayed B reading (40, false)
+	// MUST be rejected without closing D!
+	streamD, err := client.SyncQueryView(ctx)
+	require.NoError(t, err)
+	// Wait until D is registered by sending an empty batch.
+	require.NoError(t, streamD.Send(&viewpb.SyncRequest{Request: &viewpb.SyncRequest_Views{Views: &viewpb.SyncQueryViewsRequest{}}}))
+	require.Eventually(t, func() bool {
+		dupB, dupErr := client.SyncQueryView(ctx)
+		if dupErr != nil {
+			return false
+		}
+		_, recvErr := dupB.Recv()
+		return grpcstatus.Code(recvErr) == codes.Aborted
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// 2. Paused legacy B2 reads (40, false) and pauses; watch notifies upgraded C (50, true)
+	// BEFORE C opens -> revokes active streamD AND rejects paused B2!
+	mu.Lock()
+	pauseNext = true
+	mu.Unlock()
+	errChB2 := make(chan error, 1)
+	go func() {
+		s, openErr := client.SyncQueryView(ctx)
+		if openErr != nil {
+			errChB2 <- openErr
+			return
+		}
+		_, recvErr := s.Recv()
+		errChB2 <- recvErr
+	}()
+	<-pausedCh
+
+	mu.Lock()
+	liveEpoch, supportsEpoch = 50, true
+	mu.Unlock()
+	syncSrv.AdvanceObservedCoord(50, true)
+
+	// Active streamD receives SyncCloseResponse and cannot apply views anymore.
+	respD, err := streamD.Recv()
+	require.NoError(t, err)
+	require.NotNil(t, respD.GetClose())
+	require.NoError(t, streamD.Send(&viewpb.SyncRequest{Request: &viewpb.SyncRequest_Views{Views: &viewpb.SyncQueryViewsRequest{}}}))
+	_, err = streamD.Recv()
+	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
+
+	// Paused B2 is rejected upon resume.
+	close(releaseCh)
+	require.Equal(t, codes.Aborted, grpcstatus.Code(<-errChB2))
+
+	// 3. Upgraded C (50, 1) connects and closes cleanly; delayed legacy is still rejected.
+	streamC, err := client.SyncQueryView(handler.EncodeQueryViewSyncStreamToOutgoingContext(ctx, 50, 1))
+	require.NoError(t, err)
+	staleB, err := client.SyncQueryView(ctx)
+	require.NoError(t, err)
+	_, err = staleB.Recv()
+	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
+
+	require.NoError(t, streamC.Send(&viewpb.SyncRequest{Request: &viewpb.SyncRequest_Close{Close: &viewpb.SyncCloseRequest{}}}))
+	respC, err := streamC.Recv()
+	require.NoError(t, err)
+	require.NotNil(t, respC.GetClose())
+	require.NoError(t, streamC.CloseSend())
+	_, err = streamC.Recv()
+	require.ErrorIs(t, err, io.EOF)
+}

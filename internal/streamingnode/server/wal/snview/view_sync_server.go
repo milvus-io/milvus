@@ -39,8 +39,10 @@ type PChannelViewSyncServer struct {
 	walManager         pchannelWALProvider
 	coordOwnerResolver handler.CoordOwnerResolver
 
-	mu    sync.Mutex
-	slots map[string]*pchannelSyncSlot
+	mu                    sync.Mutex
+	slots                 map[string]*pchannelSyncSlot
+	observedEpoch         uint64
+	observedSupportsEpoch bool
 }
 
 func NewPChannelViewSyncServer(walManager pchannelWALProvider) *PChannelViewSyncServer {
@@ -51,6 +53,37 @@ func NewPChannelViewSyncServerWithCoordResolver(walManager pchannelWALProvider, 
 	return &PChannelViewSyncServer{
 		walManager:         walManager,
 		coordOwnerResolver: resolver,
+	}
+}
+
+// AdvanceObservedCoord propagates a newly observed active MixCoord election to
+// all resident pchannel ViewSyncServers without holding s.mu or slot.mu while
+// acquiring ViewSyncServer.applyMu.
+func (s *PChannelViewSyncServer) AdvanceObservedCoord(liveEpoch uint64, supportsEpoch bool) {
+	if liveEpoch == 0 {
+		return
+	}
+	s.mu.Lock()
+	if liveEpoch > s.observedEpoch || (liveEpoch == s.observedEpoch && supportsEpoch && !s.observedSupportsEpoch) {
+		s.observedEpoch = liveEpoch
+		s.observedSupportsEpoch = supportsEpoch
+	}
+	slots := make([]*pchannelSyncSlot, 0, len(s.slots))
+	for _, slot := range s.slots {
+		slots = append(slots, slot)
+	}
+	s.mu.Unlock()
+
+	servers := make([]*handler.ViewSyncServer, 0, len(slots))
+	for _, slot := range slots {
+		slot.mu.Lock()
+		if slot.entry != nil {
+			servers = append(servers, slot.entry.server)
+		}
+		slot.mu.Unlock()
+	}
+	for _, srv := range servers {
+		srv.AdvanceObservedCoord(liveEpoch, supportsEpoch)
 	}
 }
 
@@ -178,20 +211,22 @@ func (s *PChannelViewSyncServer) resolveSyncServer(
 		pchannel: pchannel.Name,
 		handler:  queryViewHandler,
 	}, s.coordOwnerResolver)
-	entry := &pchannelSyncServerEntry{
-		term:     pchannel.Term,
-		handler:  queryViewHandler,
-		server:   srv,
-		replaced: make(chan struct{}),
-	}
-	slot.entry = entry
 	s.mu.Lock()
+	obsEpoch, obsSupports := s.observedEpoch, s.observedSupportsEpoch
 	slot.hasEntry = true
 	if unavailable := curWAL.Unavailable(); unavailable != nil {
 		// Hold a slot reference for the watcher so s.slots[pchannel.Name] is
 		// cleaned up only after this entry is removed or replaced.
 		slot.refs++
 		s.mu.Unlock()
+		srv.AdvanceObservedCoord(obsEpoch, obsSupports)
+		entry := &pchannelSyncServerEntry{
+			term:     pchannel.Term,
+			handler:  queryViewHandler,
+			server:   srv,
+			replaced: make(chan struct{}),
+		}
+		slot.entry = entry
 		go func() {
 			defer s.releaseSlot(pchannel.Name, slot)
 			select {
@@ -202,6 +237,13 @@ func (s *PChannelViewSyncServer) resolveSyncServer(
 		}()
 	} else {
 		s.mu.Unlock()
+		srv.AdvanceObservedCoord(obsEpoch, obsSupports)
+		slot.entry = &pchannelSyncServerEntry{
+			term:     pchannel.Term,
+			handler:  queryViewHandler,
+			server:   srv,
+			replaced: make(chan struct{}),
+		}
 	}
 	slot.mu.Unlock()
 

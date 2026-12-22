@@ -45,6 +45,15 @@ func (s *Server) registerQueryViewServers() {
 			return sessionutil.LookupActiveCoordEpoch(ctx, etcdCli, metaRoot)
 		}
 	}
-	registerQueryViewSyncHandler(s.grpcServer, handler, coordResolver)
+	syncServer := registerQueryViewSyncHandler(s.grpcServer, handler, coordResolver)
+	if s.etcdCli != nil {
+		etcdCli := s.etcdCli
+		metaRoot := paramtable.Get().EtcdCfg.MetaRootPath.GetValue()
+		watchCtx := s.ctx
+		if watchCtx == nil {
+			watchCtx = context.Background()
+		}
+		go sessionutil.WatchActiveCoordEpoch(watchCtx, etcdCli, metaRoot, syncServer.AdvanceObservedCoord)
+	}
 	viewpb.RegisterViewQueryServiceServer(s.grpcServer, viewquery.NewFramework(handler, handler.LocalOptimizer(), scheduler))
 }

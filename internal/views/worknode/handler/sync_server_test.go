@@ -804,3 +804,128 @@ func TestViewSyncServer_LegacyCoordTakeoverWithResolver(t *testing.T) {
 	cancelC()
 	<-errChC
 }
+
+func TestViewSyncServer_DualLegacyNonPreemptionAndFloorAdvancement(t *testing.T) {
+	withStreamID := func(coordEpoch, seq uint64) context.Context {
+		out := EncodeQueryViewSyncStreamToOutgoingContext(context.Background(), coordEpoch, seq)
+		md, _ := metadata.FromOutgoingContext(out)
+		return metadata.NewIncomingContext(context.Background(), md)
+	}
+
+	t.Run("dual_legacy_duplicate_cannot_preempt_active_stream", func(t *testing.T) {
+		h := newMockHandler()
+		var applied []int64
+		var mu sync.Mutex
+		h.applyFn = func(views []ApplyView) {
+			mu.Lock()
+			for _, v := range views {
+				applied = append(applied, v.View.Version().QueryVersion)
+			}
+			mu.Unlock()
+		}
+		server := NewViewSyncServerWithCoordResolver(h, func(context.Context) (uint64, bool, error) {
+			return 40, false, nil
+		})
+
+		// Legitimate legacy D connects at (40, false).
+		ctxD, cancelD := context.WithCancel(context.Background())
+		streamD := newMockServerStream(ctxD)
+		errChD := make(chan error, 1)
+		go func() { errChD <- server.SyncQueryView(streamD) }()
+		streamD.injectViewsRequest(newTestQNView(1, 1, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+		require.Eventually(t, func() bool { return h.getApplyCalls() == 1 }, time.Second, 5*time.Millisecond)
+
+		// Delayed legacy B arrives reading D's (40, false) -> MUST be rejected without closing D!
+		errB := server.SyncQueryView(newMockServerStream(context.Background()))
+		require.Equal(t, codes.Aborted, grpcstatus.Code(errB))
+
+		// D stays active and can still apply views cleanly.
+		streamD.injectViewsRequest(newTestQNView(1, 2, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+		require.Eventually(t, func() bool { return h.getApplyCalls() == 2 }, time.Second, 5*time.Millisecond)
+		mu.Lock()
+		require.Equal(t, []int64{1, 2}, applied)
+		mu.Unlock()
+
+		// Once D disconnects cleanly, D's own reconnect at (40, false) succeeds.
+		cancelD()
+		<-errChD
+		ctxD2, cancelD2 := context.WithCancel(context.Background())
+		streamD2 := newMockServerStream(ctxD2)
+		errChD2 := make(chan error, 1)
+		go func() { errChD2 <- server.SyncQueryView(streamD2) }()
+		streamD2.injectViewsRequest(newTestQNView(1, 3, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+		require.Eventually(t, func() bool { return h.getApplyCalls() == 3 }, time.Second, 5*time.Millisecond)
+		cancelD2()
+		<-errChD2
+	})
+
+	t.Run("paused_legacy_open_and_active_stream_revoked_before_upgraded_C_connects", func(t *testing.T) {
+		h := newMockHandler()
+		var (
+			mu            sync.Mutex
+			liveEpoch     uint64 = 20
+			supportsEpoch        = false
+			pauseNext            = false
+			pausedCh             = make(chan struct{})
+			releaseCh            = make(chan struct{})
+		)
+		server := NewViewSyncServerWithCoordResolver(h, func(context.Context) (uint64, bool, error) {
+			mu.Lock()
+			e, sup, pause := liveEpoch, supportsEpoch, pauseNext
+			if pause {
+				pauseNext = false
+			}
+			mu.Unlock()
+			if pause {
+				close(pausedCh)
+				<-releaseCh
+			}
+			return e, sup, nil
+		})
+
+		// Active legacy stream B1 opens at (20, false).
+		ctxB1, cancelB1 := context.WithCancel(context.Background())
+		defer cancelB1()
+		streamB1 := newMockServerStream(ctxB1)
+		errChB1 := make(chan error, 1)
+		go func() { errChB1 <- server.SyncQueryView(streamB1) }()
+		streamB1.injectViewsRequest(newTestQNView(1, 1, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+		require.Eventually(t, func() bool { return h.getApplyCalls() == 1 }, time.Second, 5*time.Millisecond)
+
+		// Second legacy B2 calls resolver, gets (20, false), and pauses BEFORE applyMu!
+		mu.Lock()
+		pauseNext = true
+		mu.Unlock()
+		errChB2 := make(chan error, 1)
+		go func() { errChB2 <- server.SyncQueryView(newMockServerStream(context.Background())) }()
+		<-pausedCh
+
+		// Upgraded Coord C (30, true) wins election in etcd (BEFORE C connects):
+		// AdvanceObservedCoord (or a rejected untagged probe) advances floor to (30, true)
+		// and revokes B1 immediately!
+		mu.Lock()
+		liveEpoch, supportsEpoch = 30, true
+		mu.Unlock()
+		server.AdvanceObservedCoord(30, true)
+
+		// Active stream B1 cannot apply views anymore (rejected with Aborted).
+		streamB1.injectViewsRequest(newTestQNView(1, 2, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+		require.Equal(t, codes.Aborted, grpcstatus.Code(<-errChB1))
+		require.Equal(t, 1, h.getApplyCalls())
+
+		// Paused B2 resumes with stale (20, false) -> MUST be rejected with Aborted!
+		close(releaseCh)
+		require.Equal(t, codes.Aborted, grpcstatus.Code(<-errChB2))
+
+		// Upgraded Coord C (30, 1) connects and applies cleanly; delayed B is still rejected.
+		ctxC, cancelC := context.WithCancel(withStreamID(30, 1))
+		streamC := newMockServerStream(ctxC)
+		errChC := make(chan error, 1)
+		go func() { errChC <- server.SyncQueryView(streamC) }()
+		streamC.injectViewsRequest(newTestQNView(1, 3, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+		require.Eventually(t, func() bool { return h.getApplyCalls() == 2 }, time.Second, 5*time.Millisecond)
+		require.Equal(t, codes.Aborted, grpcstatus.Code(server.SyncQueryView(newMockServerStream(context.Background()))))
+		cancelC()
+		<-errChC
+	})
+}

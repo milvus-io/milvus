@@ -930,3 +930,108 @@ func TestPChannelViewSyncServerLegacyCoordTakeover(t *testing.T) {
 	mu.Unlock()
 	require.Equal(t, codes.Aborted, grpcstatus.Code(server.SyncQueryView(newTestSyncQueryViewServerStream(newCtx(0, 0)))))
 }
+
+func TestPChannelViewSyncServerLegacyNonPreemptionAndWatchAdvancement(t *testing.T) {
+	walDone := make(chan struct{})
+	t.Cleanup(func() { close(walDone) })
+
+	h := &recordingQueryViewHandler{}
+	var (
+		mu            sync.Mutex
+		liveEpoch     uint64 = 20
+		supportsEpoch        = false
+		pauseNext            = false
+		pausedCh             = make(chan struct{})
+		releaseCh            = make(chan struct{})
+	)
+	resolver := func(context.Context) (uint64, bool, error) {
+		mu.Lock()
+		e, sup, pause := liveEpoch, supportsEpoch, pauseNext
+		if pause {
+			pauseNext = false
+		}
+		mu.Unlock()
+		if pause {
+			close(pausedCh)
+			<-releaseCh
+		}
+		return e, sup, nil
+	}
+	server := NewPChannelViewSyncServerWithCoordResolver(&fakeViewSyncWALManager{
+		wal: &handlerBackedViewSyncWAL{unavailable: walDone, handler: h},
+	}, resolver)
+
+	newCtx := func(epoch, seq uint64) context.Context {
+		out := worknodehandler.EncodeQueryViewPChannelToOutgoingContext(context.Background(), types.PChannelInfo{
+			Name:       "p0",
+			Term:       1,
+			AccessMode: types.AccessModeRW,
+		})
+		out = worknodehandler.EncodeQueryViewSyncStreamToOutgoingContext(out, epoch, seq)
+		md, _ := metadata.FromOutgoingContext(out)
+		return metadata.NewIncomingContext(context.Background(), md)
+	}
+	req := &viewpb.SyncRequest{
+		Request: &viewpb.SyncRequest_Views{
+			Views: &viewpb.SyncQueryViewsRequest{
+				QueryViews: []*viewpb.QueryViewOfShard{{
+					Meta: &viewpb.QueryViewMeta{
+						CollectionId: 100,
+						ReplicaId:    1,
+						Vchannel:     "p0_100v0",
+						Version:      &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 1}, QueryVersion: 1},
+						State:        viewpb.QueryViewState_QueryViewStatePreparing,
+					},
+					StreamingNode: &viewpb.QueryViewOfStreamingNode{},
+				}},
+			},
+		},
+	}
+
+	// 1. Dual legacy non-preemption: D connects at (20, false); delayed legacy B reading (20, false)
+	// MUST be rejected without closing D!
+	sD := newTestSyncQueryViewServerStream(newCtx(0, 0))
+	errChD := make(chan error, 1)
+	go func() { errChD <- server.SyncQueryView(sD) }()
+	<-sD.recvStarted
+	sD.recvCh <- req
+	require.Eventually(t, func() bool { return h.getCalls() == 1 }, 2*time.Second, 5*time.Millisecond)
+
+	require.Equal(t, codes.Aborted, grpcstatus.Code(server.SyncQueryView(newTestSyncQueryViewServerStream(newCtx(0, 0)))))
+	sD.recvCh <- req
+	require.Eventually(t, func() bool { return h.getCalls() == 2 }, 2*time.Second, 5*time.Millisecond)
+
+	// 2. Paused legacy open B2 reads (20, false) and pauses; watch notifies upgraded C (30, true)
+	// BEFORE C opens -> revokes active sD AND rejects paused B2!
+	mu.Lock()
+	pauseNext = true
+	mu.Unlock()
+	errChB2 := make(chan error, 1)
+	go func() { errChB2 <- server.SyncQueryView(newTestSyncQueryViewServerStream(newCtx(0, 0))) }()
+	<-pausedCh
+
+	mu.Lock()
+	liveEpoch, supportsEpoch = 30, true
+	mu.Unlock()
+	server.AdvanceObservedCoord(30, true)
+
+	// Active sD is revoked and rejects further ApplyViews with Aborted.
+	sD.recvCh <- req
+	require.Equal(t, codes.Aborted, grpcstatus.Code(<-errChD))
+	require.Equal(t, 2, h.getCalls())
+
+	// Paused B2 is rejected upon resume.
+	close(releaseCh)
+	require.Equal(t, codes.Aborted, grpcstatus.Code(<-errChB2))
+
+	// 3. Upgraded C (30, 1) connects and applies cleanly; delayed legacy is still rejected.
+	sC := newTestSyncQueryViewServerStream(newCtx(30, 1))
+	errChC := make(chan error, 1)
+	go func() { errChC <- server.SyncQueryView(sC) }()
+	<-sC.recvStarted
+	sC.recvCh <- req
+	require.Eventually(t, func() bool { return h.getCalls() == 3 }, 2*time.Second, 5*time.Millisecond)
+	require.Equal(t, codes.Aborted, grpcstatus.Code(server.SyncQueryView(newTestSyncQueryViewServerStream(newCtx(0, 0)))))
+	close(sC.recvCh)
+	require.NoError(t, <-errChC)
+}

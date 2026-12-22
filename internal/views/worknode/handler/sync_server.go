@@ -31,12 +31,13 @@ type ViewSyncServer struct {
 	// applyMu serializes stream registration and ApplyViews execution so a
 	// superseded stream can never replay a stale command or overwrite the
 	// active stream's OnReport callbacks after a newer stream takes over.
-	applyMu         sync.Mutex
-	closed          bool
-	activeStreamGen uint64
-	activeClose     chan struct{}
-	maxCoordEpoch   uint64
-	maxStreamSeq    uint64
+	applyMu            sync.Mutex
+	closed             bool
+	activeStreamGen    uint64
+	activeClose        chan struct{}
+	maxCoordEpoch      uint64
+	maxStreamSeq       uint64
+	ownerRequiresEpoch bool
 }
 
 // NewViewSyncServer creates a new ViewSyncServer with the given handler.
@@ -51,6 +52,34 @@ func NewViewSyncServerWithCoordResolver(handler QueryViewHandler, resolver Coord
 	return &ViewSyncServer{
 		handler:            handler,
 		coordOwnerResolver: resolver,
+	}
+}
+
+// AdvanceObservedCoord monotonically advances the observed active coordinator
+// epoch floor and revokes any active stream belonging to a superseded epoch.
+// Never performs I/O.
+func (s *ViewSyncServer) AdvanceObservedCoord(liveEpoch uint64, supportsEpoch bool) {
+	if liveEpoch == 0 {
+		return
+	}
+	s.applyMu.Lock()
+	s.advanceObservedCoordLocked(liveEpoch, supportsEpoch)
+	s.applyMu.Unlock()
+}
+
+func (s *ViewSyncServer) advanceObservedCoordLocked(liveEpoch uint64, supportsEpoch bool) {
+	if liveEpoch == 0 {
+		return
+	}
+	if liveEpoch > s.maxCoordEpoch || (liveEpoch == s.maxCoordEpoch && supportsEpoch && !s.ownerRequiresEpoch) {
+		s.maxCoordEpoch = liveEpoch
+		s.maxStreamSeq = 0
+		s.ownerRequiresEpoch = supportsEpoch
+		s.activeStreamGen++
+		if s.activeClose != nil {
+			close(s.activeClose)
+			s.activeClose = nil
+		}
 	}
 }
 
@@ -98,6 +127,7 @@ func (s *ViewSyncServer) registerStream(ctx context.Context) (uint64, chan struc
 		}
 		s.maxCoordEpoch = id.CoordEpoch
 		s.maxStreamSeq = id.Seq
+		s.ownerRequiresEpoch = true
 	} else if s.coordOwnerResolver != nil {
 		if resolveErr != nil {
 			return 0, nil, grpcstatus.Errorf(
@@ -106,26 +136,39 @@ func (s *ViewSyncServer) registerStream(ctx context.Context) (uint64, chan struc
 				resolveErr,
 			)
 		}
-		if supportsEpoch {
+		// Advance the floor immediately whenever etcd reports a newer election
+		// (including an upgraded coordinator that has not connected yet), revoking
+		// any lingering legacy stream from a superseded epoch.
+		if liveEpoch > 0 {
+			s.advanceObservedCoordLocked(liveEpoch, supportsEpoch)
+		}
+		if supportsEpoch || s.ownerRequiresEpoch {
 			return 0, nil, grpcstatus.Errorf(
 				codes.Aborted,
-				"untagged query view sync stream rejected: active coordinator epoch=%d supports epoch metadata",
-				liveEpoch,
+				"untagged query view sync stream rejected: active coordinator epoch=%d requires epoch metadata",
+				s.maxCoordEpoch,
 			)
 		}
 		if liveEpoch == 0 {
 			return 0, nil, grpcstatus.Errorf(codes.Aborted, "untagged query view sync stream rejected: no active coordinator")
 		}
-		if liveEpoch < s.maxCoordEpoch || (liveEpoch == s.maxCoordEpoch && s.maxStreamSeq > 0) {
+		if liveEpoch < s.maxCoordEpoch {
 			return 0, nil, grpcstatus.Errorf(
 				codes.Aborted,
-				"stale untagged query view sync stream: live epoch=%d <= active epoch=%d seq=%d",
-				liveEpoch, s.maxCoordEpoch, s.maxStreamSeq,
+				"stale untagged query view sync stream: live epoch=%d < active epoch=%d",
+				liveEpoch, s.maxCoordEpoch,
 			)
 		}
-		s.maxCoordEpoch = liveEpoch
-		s.maxStreamSeq = 0
-	} else if s.maxCoordEpoch > 0 {
+		// Same legacy election epoch: never allow a duplicate untagged stream
+		// (e.g. stale legacy B reading D's election) to preempt D's active stream.
+		if s.activeClose != nil {
+			return 0, nil, grpcstatus.Errorf(
+				codes.Aborted,
+				"duplicate untagged query view sync stream rejected while epoch=%d stream is active",
+				liveEpoch,
+			)
+		}
+	} else if s.ownerRequiresEpoch || s.maxCoordEpoch > 0 {
 		// Without a resolver to verify legacy coordinator takeover, fail closed
 		// once an epoch-tagged coordinator owns this server.
 		return 0, nil, grpcstatus.Errorf(

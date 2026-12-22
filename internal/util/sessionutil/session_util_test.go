@@ -1533,3 +1533,101 @@ func TestSession_LookupActiveCoordEpochAndCapabilityLabel(t *testing.T) {
 	require.Greater(t, epochB, epochA)
 	require.False(t, supportsB)
 }
+
+func TestSession_WatchActiveCoordEpoch(t *testing.T) {
+	ctx := context.Background()
+	etcdCli, err := etcd.GetEtcdClient(
+		paramtable.Get().EtcdCfg.UseEmbedEtcd.GetAsBool(),
+		paramtable.Get().EtcdCfg.EtcdUseSSL.GetAsBool(),
+		paramtable.Get().EtcdCfg.Endpoints.GetAsStrings(),
+		paramtable.Get().EtcdCfg.EtcdTLSCert.GetValue(),
+		paramtable.Get().EtcdCfg.EtcdTLSKey.GetValue(),
+		paramtable.Get().EtcdCfg.EtcdTLSCACert.GetValue(),
+		paramtable.Get().EtcdCfg.EtcdTLSMinVersion.GetValue(),
+	)
+	require.NoError(t, err)
+	defer etcdCli.Close()
+
+	metaRoot := fmt.Sprintf("test-watch-coord-epoch-%d", time.Now().UnixNano())
+	defer etcdCli.Delete(ctx, metaRoot, clientv3.WithPrefix())
+
+	type observed struct {
+		epoch    uint64
+		supports bool
+	}
+	events := make(chan observed, 8)
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		WatchActiveCoordEpoch(watchCtx, etcdCli, metaRoot, func(epoch uint64, supports bool) {
+			events <- observed{epoch: epoch, supports: supports}
+		})
+	}()
+
+	waitEvent := func(wantSupports bool, minEpoch uint64) observed {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case ev := <-events:
+				if ev.epoch > minEpoch && ev.supports == wantSupports {
+					return ev
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for watch event supports=%v > %d", wantSupports, minEpoch)
+			}
+		}
+	}
+
+	// 1. Upgraded MixCoord A activates.
+	sA := NewSessionWithEtcd(ctx, metaRoot, etcdCli, WithResueNodeID(false))
+	require.NoError(t, sA.Init(typeutil.MixCoordRole, "127.0.0.1:19540", true))
+	sA.SetServerLabel(LabelQueryViewSyncEpoch, "1")
+	sA.SetEnableActiveStandBy(true)
+	require.NoError(t, sA.Register())
+	require.NoError(t, sA.ProcessActiveStandBy(nil))
+	evA := waitEvent(true, 0)
+	require.EqualValues(t, sA.GetRegisteredRevision(), evA.epoch)
+
+	// 2. A exits (DELETE advances floor immediately) -> Legacy MixCoord B activates.
+	sA.Stop()
+	evDelA := waitEvent(false, evA.epoch)
+	require.Greater(t, evDelA.epoch, evA.epoch)
+
+	sB := NewSessionWithEtcd(ctx, metaRoot, etcdCli, WithResueNodeID(false))
+	require.NoError(t, sB.Init(typeutil.MixCoordRole, "127.0.0.1:19541", true))
+	sB.SetEnableActiveStandBy(true)
+	require.NoError(t, sB.Register())
+	require.NoError(t, sB.ProcessActiveStandBy(nil))
+	evB := waitEvent(false, evDelA.epoch)
+	require.EqualValues(t, sB.GetRegisteredRevision(), evB.epoch)
+
+	// 3. B exits (DELETE advances floor immediately) -> Upgraded MixCoord C activates.
+	sB.Stop()
+	evDelB := waitEvent(false, evB.epoch)
+	require.Greater(t, evDelB.epoch, evB.epoch)
+
+	sC := NewSessionWithEtcd(ctx, metaRoot, etcdCli, WithResueNodeID(false))
+	require.NoError(t, sC.Init(typeutil.MixCoordRole, "127.0.0.1:19542", true))
+	sC.SetServerLabel(LabelQueryViewSyncEpoch, "1")
+	sC.SetEnableActiveStandBy(true)
+	require.NoError(t, sC.Register())
+	require.NoError(t, sC.ProcessActiveStandBy(nil))
+	defer sC.Stop()
+	evC := waitEvent(true, evDelB.epoch)
+	require.EqualValues(t, sC.GetRegisteredRevision(), evC.epoch)
+
+	// Cancel watcher and verify clean exit with no goroutine leak.
+	cancelWatch()
+	select {
+	case <-watchDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("WatchActiveCoordEpoch did not exit on ctx cancel")
+	}
+
+	// Nil session/client safety.
+	var nilSession *Session
+	nilSession.WatchActiveCoordEpoch(ctx, func(uint64, bool) {})
+	WatchActiveCoordEpoch(ctx, nil, metaRoot, func(uint64, bool) {})
+}

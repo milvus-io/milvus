@@ -10,7 +10,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	grpcstatus "google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	worknodehandler "github.com/milvus-io/milvus/internal/views/worknode/handler"
@@ -669,4 +671,88 @@ func TestReliableSyncer_RemovedSyncerCannotAllocateHigherSeqOrStealReplacement(t
 	require.Equal(t, uint64(2), identities[1].Seq)
 	mu.Unlock()
 	require.Nil(t, sB.Context().Err())
+
+	// Also verify that if A had ALREADY pre-allocated seq=1 BEFORE removal and
+	// paused before reaching ViewSyncServer while B registered seq=2, ViewSyncServer
+	// rejects A (seq=1 < seq=2) with Aborted and leaves B open.
+	var applied int
+	var applyMu sync.Mutex
+	srv := worknodehandler.NewViewSyncServer(&testSyncApplyHandler{onApply: func() {
+		applyMu.Lock()
+		applied++
+		applyMu.Unlock()
+	}})
+	inCtx := func(epoch, seq uint64) context.Context {
+		out := worknodehandler.EncodeQueryViewSyncStreamToOutgoingContext(context.Background(), epoch, seq)
+		md, _ := metadata.FromOutgoingContext(out)
+		return metadata.NewIncomingContext(context.Background(), md)
+	}
+	srvB := newTestServerStream(inCtx(coordEpoch, 2))
+	errChSrvB := make(chan error, 1)
+	go func() { errChSrvB <- srv.SyncQueryView(srvB) }()
+	srvB.recvCh <- &viewpb.SyncRequest{Request: &viewpb.SyncRequest_Views{Views: &viewpb.SyncQueryViewsRequest{
+		QueryViews: []*viewpb.QueryViewOfShard{newTestQNView(1, 2).IntoProto()},
+	}}}
+	require.Eventually(t, func() bool {
+		applyMu.Lock()
+		defer applyMu.Unlock()
+		return applied == 1
+	}, 2*time.Second, 5*time.Millisecond)
+
+	// Pre-allocated stale A (seq=1) arrives AFTER B (seq=2) -> rejected with Aborted, B stays active!
+	srvA := newTestServerStream(inCtx(coordEpoch, 1))
+	require.Equal(t, codes.Aborted, grpcstatus.Code(srv.SyncQueryView(srvA)))
+	srvB.recvCh <- &viewpb.SyncRequest{Request: &viewpb.SyncRequest_Views{Views: &viewpb.SyncQueryViewsRequest{
+		QueryViews: []*viewpb.QueryViewOfShard{newTestQNView(1, 3).IntoProto()},
+	}}}
+	require.Eventually(t, func() bool {
+		applyMu.Lock()
+		defer applyMu.Unlock()
+		return applied == 2
+	}, 2*time.Second, 5*time.Millisecond)
+	close(srvB.recvCh)
+	require.NoError(t, <-errChSrvB)
 }
+
+type testSyncApplyHandler struct {
+	onApply func()
+}
+
+func (h *testSyncApplyHandler) ApplyViews([]worknodehandler.ApplyView) {
+	if h.onApply != nil {
+		h.onApply()
+	}
+}
+func (*testSyncApplyHandler) TakeViewFeedback() qviews.ViewFeedbackWindow {
+	return qviews.ViewFeedbackWindow{}
+}
+func (*testSyncApplyHandler) ViewFeedbackReady() <-chan struct{} { return nil }
+
+type testServerStream struct {
+	ctx    context.Context
+	recvCh chan *viewpb.SyncRequest
+	sendCh chan *viewpb.SyncResponse
+}
+
+func newTestServerStream(ctx context.Context) *testServerStream {
+	return &testServerStream{
+		ctx:    ctx,
+		recvCh: make(chan *viewpb.SyncRequest, 8),
+		sendCh: make(chan *viewpb.SyncResponse, 8),
+	}
+}
+
+func (s *testServerStream) Send(r *viewpb.SyncResponse) error { s.sendCh <- r; return nil }
+func (s *testServerStream) Recv() (*viewpb.SyncRequest, error) {
+	r, ok := <-s.recvCh
+	if !ok {
+		return nil, io.EOF
+	}
+	return r, nil
+}
+func (s *testServerStream) SetHeader(metadata.MD) error  { return nil }
+func (s *testServerStream) SendHeader(metadata.MD) error { return nil }
+func (s *testServerStream) SetTrailer(metadata.MD)       {}
+func (s *testServerStream) Context() context.Context     { return s.ctx }
+func (s *testServerStream) SendMsg(any) error            { return nil }
+func (s *testServerStream) RecvMsg(any) error            { return nil }
