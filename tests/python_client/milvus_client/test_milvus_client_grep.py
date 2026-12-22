@@ -446,10 +446,7 @@ class TestMilvusClientGrep(TestMilvusClientV2Base):
             309: "ab",
             310: ("x" * 70000 + "\nrare_timeout") if text_type == DataType.TEXT else ("x" * 4096 + "\nrare_timeout"),
         }
-        rows = [
-            self._row(pk, special.get(pk, f"{pad} row_{pk}"), pk)
-            for pk in range(2048)
-        ]
+        rows = [self._row(pk, special.get(pk, f"{pad} row_{pk}"), pk) for pk in range(2048)]
         for name in (indexed, raw):
             self.release_collection(client, name)
         fmindex = client.prepare_index_params()

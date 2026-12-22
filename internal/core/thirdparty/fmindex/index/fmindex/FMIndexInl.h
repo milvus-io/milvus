@@ -38,7 +38,8 @@ FMIndex::Build(const std::vector<std::string_view>& docs,
                uint32_t sa_sample_rate,
                bool case_insensitive,
                bool force_wide,
-               uint32_t block_bytes) {
+               uint32_t block_bytes,
+               bool force_sa64) {
     // Internal layout: each document's bytes are remapped to dense content ids,
     // and a separator symbol (dense id 1, OUTSIDE the byte alphabet) is injected
     // after each. That separator makes every query document-scoped: no query
@@ -65,7 +66,8 @@ FMIndex::Build(const std::vector<std::string_view>& docs,
 
     // Suffix array is built with 32-bit indices under 2 GiB (compact) and 64-bit
     // indices at or above it. The length including the sentinel must fit int64.
-    const bool use64 = force_wide || len >= (static_cast<size_t>(INT32_MAX));
+    const bool use64 =
+        force_wide || force_sa64 || len >= static_cast<size_t>(INT32_MAX);
     if (len >= static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
         throw std::length_error(
             "FMIndex: corpus and sentinel exceed int64 capacity");

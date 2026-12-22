@@ -63,11 +63,7 @@ class FMIndex {
     //                   match case-insensitively with zero query-time cost. Only
     //                   ASCII case is folded; non-ASCII / UTF-8 bytes are left
     //                   exact. Extract still returns lowercase for folded letters.
-    //   force_wide      normally the suffix array is built with 32-bit indices
-    //                   under 2 GiB (less memory) and 64-bit indices above; set
-    //                   true to force the 64-bit path regardless (to exercise the
-    //                   wide path on small inputs in tests). The index is
-    //                   identical either way.
+    //   force_wide      force both 64-bit suffix construction and 8-byte samples.
     //   block_bytes     rank-directory block granularity, in bytes; a power-of-
     //                   two multiple of 8 in [8, 128]. One rel_ sample (8 B) is
     //                   kept per block, so the wavelet rank directory — the part
@@ -77,12 +73,14 @@ class FMIndex {
     //                   8-byte block at essentially no rank-throughput cost
     //                   across corpus sizes. Pure space/latency knob, zero
     //                   effect on correctness.
+    //   force_sa64     force only 64-bit suffix construction for transition tests.
     void
     Build(const std::vector<std::string_view>& docs,
           uint32_t sa_sample_rate = 32,
           bool case_insensitive = false,
           bool force_wide = false,
-          uint32_t block_bytes = 64);
+          uint32_t block_bytes = 64,
+          bool force_sa64 = false);
 
     // Half-open SA interval [lo, hi) for pattern; lo==hi means no match.
     std::pair<size_t, size_t>

@@ -331,17 +331,14 @@ func TestTaskResource_TextFMIndex(t *testing.T) {
 			if tc.known {
 				assert.Greater(t, got.Memory, taskresource.Default().Memory)
 				assert.Less(t, got.Memory, EstimateFMIndexBuildPeakBytes(tc.payload+rows/8, rows, idx.IndexParams))
-				taskresource.DropFixtureSchema(mt)
-				assert.Equal(t, want, bigFixtureIndexTask(mt, im).GetTaskResource())
 			}
+			taskresource.DropFixtureSchema(mt)
+			assert.Equal(t, want, bigFixtureIndexTask(mt, im).GetTaskResource())
 		})
 	}
 }
 
-// TestTaskResource_IndexFMIndexSchemaCacheMiss: while the schema is missing an
-// FM-index is still bounded by its own peak model, on the field's upper bound
-// without a schema, because the generic factor on the whole segment falls
-// below an FM-index build whose text is a large share of the segment.
+// Without a schema even a VARCHAR field must be priced as possible TEXT until repriced.
 func TestTaskResource_IndexFMIndexSchemaCacheMiss(t *testing.T) {
 	paramtable.Init()
 	mt, im := fixtureIndexMeta(t, taskresource.NewFixtureMeta(true))
@@ -351,8 +348,7 @@ func TestTaskResource_IndexFMIndexSchemaCacheMiss(t *testing.T) {
 	taskresource.DropFixtureSchema(mt)
 
 	segment := mt.Segments.GetSegment(3)
-	bound := taskresource.EstimateFieldSize(segment, nil, 102)
-	assert.Positive(t, bound)
+	bound := max(taskresource.EstimateFieldSize(segment, nil, 102), taskresource.BigFixtureRows*64*1024)
 	want := taskresource.FMIndex(EstimateFMIndexBuildPeakBytes(bound, taskresource.BigFixtureRows, idx.IndexParams))
 
 	it := bigFixtureIndexTask(mt, im)
@@ -459,6 +455,21 @@ func TestTaskResource_IndexUnpriceableField(t *testing.T) {
 	it := NewIndexBuildTask(&model.SegmentIndex{CollectionID: 1, SegmentID: 3, IndexID: 4, BuildID: 5, NumRows: 1000}, 1, mt, im, nil, nil, nil)
 	assert.Equal(t, taskresource.Default(), it.GetTaskResource())
 	assert.Equal(t, taskresource.Default(), it.GetTaskResource())
+
+	idx := im.Indexes[1][4]
+	idx.FieldID = 102
+	idx.IndexParams = []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexFMINDEX}}
+	fm := NewIndexBuildTask(&model.SegmentIndex{CollectionID: 1, SegmentID: 3, IndexID: 4, BuildID: 6, NumRows: 1000}, 1, mt, im, nil, nil, nil)
+	assert.Equal(t, taskresource.Default(), fm.GetTaskResource())
+	taskresource.UpdateFixtureSegment(mt, func(seg *datapb.SegmentInfo) {
+		seg.NumOfRows = taskresource.BigFixtureRows
+		seg.Stats = &datapb.Statistics{
+			InsertBinlogSize: taskresource.BigFixtureSegmentSize,
+		}
+	})
+	fieldSize := taskresource.EstimateFieldSize(mt.Segments.GetSegment(3), taskresource.FixtureSchema(), 102)
+	want := taskresource.FMIndex(EstimateFMIndexBuildPeakBytes(fieldSize, taskresource.BigFixtureRows, idx.IndexParams))
+	assert.Equal(t, want, fm.GetTaskResource())
 }
 
 func TestTaskResource_DroppedIndexBypassesCachedPrice(t *testing.T) {

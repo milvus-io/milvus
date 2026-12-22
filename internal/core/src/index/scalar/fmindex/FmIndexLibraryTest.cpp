@@ -65,11 +65,18 @@ TEST(FmIndexLibraryTest, WideAndCompactQueriesMatchAfterRoundTrip) {
         "", "aba\0ba"sv, "ba", padding, "\0aba"sv, "ababa", ""};
     fmindex::FMIndex compact;
     compact.Build(docs, 4);
-    for (bool wide : {false, true}) {
-        SCOPED_TRACE(wide);
+    const auto compact_blob = compact.Serialize();
+    for (auto [sa64, wide] :
+         {std::pair{false, false}, {true, false}, {true, true}}) {
+        SCOPED_TRACE(testing::Message() << "sa64=" << sa64 << " wide=" << wide);
         fmindex::FMIndex built;
-        built.Build(docs, 4, false, wide);
+        built.Build(docs, 4, false, wide, 64, sa64);
         const auto blob = built.Serialize();
+        if (wide) {
+            EXPECT_GT(blob.size(), compact_blob.size());
+        } else {
+            EXPECT_EQ(blob, compact_blob);
+        }
         std::vector<uint64_t> backing((blob.size() + 7) / 8);
         std::memcpy(backing.data(), blob.data(), blob.size());
         auto loaded = fmindex::FMIndex::LoadView(

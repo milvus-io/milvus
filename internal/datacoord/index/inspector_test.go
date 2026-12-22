@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -672,6 +673,29 @@ func TestIndexInspector_CreateIndexForSegment_FMIndexUsesMemoryBasedSlots(t *tes
 					Binlogs: []*datapb.Binlog{{MemorySize: 200 * 1024 * 1024}},
 				}},
 			}}
+			if tc.storageVersion == 3 {
+				mt.AddCollection(&meta.CollectionInfo{
+					ID: segment.CollectionID,
+					Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+						{FieldID: 101, DataType: schemapb.DataType_Text},
+					}},
+				})
+				const rows = 10000
+				segment.NumOfRows = rows
+				segment.ManifestPath = packed.MarshalManifestPath("files/insert_log/2/3/1", 1)
+				segment.FieldLogicalSizesManifest = segment.ManifestPath
+				segment.Binlogs = nil
+				segment.Stats = &datapb.Statistics{
+					InsertBinlogSize: rows * 24,
+					LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
+						{GroupId: 101, FieldIds: []int64{101}, MemorySize: rows * 24},
+					}},
+					FieldLogicalSizes: &datapb.FieldLogicalSizes{
+						Version: 1, RowCount: rows,
+						Fields: map[int64]*datapb.FieldLogicalSize{101: {PayloadBytes: 200 << 20}},
+					},
+				}
+			}
 			mt.Segments.SetSegment(segment.GetID(), segment)
 			im.Indexes[2] = map[UniqueID]*model.Index{
 				5: {
@@ -695,10 +719,12 @@ func TestIndexInspector_CreateIndexForSegment_FMIndexUsesMemoryBasedSlots(t *tes
 			scheduler.EXPECT().Enqueue(mock.Anything).Run(func(scheduled task.Task) {
 				assert.Equal(t, int64(4), scheduled.GetTaskSlot())
 				queued.Enqueue(scheduled)
-			}).Return()
+			}).Return().Twice()
 
 			assert.NoError(t, inspector.createIndexForSegment(ctx, mt.GetCollection(segment.CollectionID), segment, 5))
 			assert.Equal(t, 1, queued.GetPendingTaskCount(taskcommon.Index))
+			mt.DropCollection(segment.CollectionID)
+			inspector.reloadFromMeta()
 		})
 	}
 }
@@ -1353,7 +1379,7 @@ func TestIndexInspector_estimateIndexFieldSize(t *testing.T) {
 	}
 
 	t.Run("collection not found falls back to binlog size", func(t *testing.T) {
-		assert.Equal(t, groupSize, inspector.estimateIndexFieldSize(ctx, m.GetCollection(collID), externalSegment, vecField))
+		assert.Equal(t, groupSize, inspector.estimateIndexFieldSize(ctx, m.GetCollection(collID), externalSegment, vecField, "HNSW"))
 	})
 
 	t.Run("shared column group is attributed per field", func(t *testing.T) {
@@ -1375,7 +1401,7 @@ func TestIndexInspector_estimateIndexFieldSize(t *testing.T) {
 				},
 			},
 		})
-		assert.Equal(t, int64(128*4)*numRows, inspector.estimateIndexFieldSize(ctx, m.GetCollection(collID), externalSegment, vecField))
+		assert.Equal(t, int64(128*4)*numRows, inspector.estimateIndexFieldSize(ctx, m.GetCollection(collID), externalSegment, vecField, "HNSW"))
 	})
 
 	t.Run("single field column group keeps the measured size", func(t *testing.T) {
@@ -1397,7 +1423,7 @@ func TestIndexInspector_estimateIndexFieldSize(t *testing.T) {
 				},
 			},
 		}
-		assert.Equal(t, groupSize, inspector.estimateIndexFieldSize(ctx, m.GetCollection(collID), segment, vecField))
+		assert.Equal(t, groupSize, inspector.estimateIndexFieldSize(ctx, m.GetCollection(collID), segment, vecField, "HNSW"))
 	})
 
 	t.Run("storage v2 shared group falls back to the group size", func(t *testing.T) {
@@ -1419,19 +1445,19 @@ func TestIndexInspector_estimateIndexFieldSize(t *testing.T) {
 				},
 			},
 		}
-		assert.Equal(t, groupSize, inspector.estimateIndexFieldSize(ctx, m.GetCollection(collID), segment, vecField))
+		assert.Equal(t, groupSize, inspector.estimateIndexFieldSize(ctx, m.GetCollection(collID), segment, vecField, "HNSW"))
 	})
 
 	t.Run("external collection estimates from schema", func(t *testing.T) {
 		// all user fields are nullable, so the vector is charged its width
 		// plus the nullable encoding overhead instead of the whole group
 		m.AddCollection(&meta.CollectionInfo{ID: collID, Schema: externalSchema})
-		assert.Equal(t, int64(128*4+meta.NullableFixedWidthPadPerRow)*numRows, inspector.estimateIndexFieldSize(ctx, m.GetCollection(collID), externalSegment, vecField))
+		assert.Equal(t, int64(128*4+meta.NullableFixedWidthPadPerRow)*numRows, inspector.estimateIndexFieldSize(ctx, m.GetCollection(collID), externalSegment, vecField, "HNSW"))
 	})
 
 	t.Run("external collection falls back on unknown field", func(t *testing.T) {
 		m.AddCollection(&meta.CollectionInfo{ID: collID, Schema: externalSchema})
-		assert.Equal(t, groupSize, inspector.estimateIndexFieldSize(ctx, m.GetCollection(collID), externalSegment, 999))
+		assert.Equal(t, groupSize, inspector.estimateIndexFieldSize(ctx, m.GetCollection(collID), externalSegment, 999, "HNSW"))
 	})
 }
 

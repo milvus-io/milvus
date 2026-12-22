@@ -1515,7 +1515,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImpl(EvalCtx& context) {
         // the exact answer. Never let such a reader reach
         // UnaryIndexFuncForMatch, which returns the reader's bitmap as the
         // final result and would pass rows the pattern does not match. Either
-        // recheck the candidates on the sealed VARCHAR column (ExecFMPatternCandidates),
+        // recheck the candidates on the sealed VARCHAR or TEXT column (ExecFMPatternCandidates),
         // or fall back to the raw scan. The gate is the reader contract's own
         // exactness declaration, so any future candidates-only pattern reader
         // is covered by the same guard.
@@ -2605,7 +2605,7 @@ PhyUnaryRangeFilterExpr::ExecFMPatternCandidates(EvalCtx& context) {
                "field_id: {}",
                field_id_.get());
     AssertInfo(has_data_rows_at_init_,
-               "FMINDEX pattern recheck needs sealed VARCHAR field data");
+               "FMINDEX pattern recheck needs sealed VARCHAR or TEXT field data");
 
     // Phase 1: one segment-level index query, cached for every later batch.
     if (cached_phase1_res_ == nullptr) {
@@ -2646,7 +2646,7 @@ PhyUnaryRangeFilterExpr::ExecFMPatternCandidates(EvalCtx& context) {
     }
 
     // Phase 2: recheck surviving LIKE/regex candidates with the canonical
-    // matcher on sealed VARCHAR. Only this result may reach logical NOT.
+    // matcher on sealed VARCHAR or TEXT. Only this result may reach logical NOT.
     if (!batch_candidates.none()) {
         EnsureLikeMatcherCache();
         EnsureRegexCache();
