@@ -349,8 +349,13 @@ func TestComponentParam_IndexTaskPendingLimit(t *testing.T) {
 		raw  string
 		want int
 	}{
-		{"17", 17}, {"4096x", 4096}, {"0", 0}, {"", 4096},
-		{"-1", -1}, {"9223372036854775808", 4096}, {"-42", -42},
+		{"17", 17},
+		{"4096x", 4096},
+		{"0", 0},
+		{"", 4096},
+		{"-1", -1},
+		{"9223372036854775808", 4096},
+		{"-42", -42},
 	} {
 		require.NoError(t, params.Save(limit.Key, tc.raw))
 		require.Equal(t, tc.want, limit.GetAsInt(), "raw=%q", tc.raw)
