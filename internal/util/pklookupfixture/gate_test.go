@@ -217,3 +217,27 @@ func TestExpiredBindingCannotStartHold(t *testing.T) {
 		require.False(t, g.Hold(req.ClusterID, req.BuildID))
 	})
 }
+
+func TestRejectLoad(t *testing.T) {
+	id := LoadIdentity{Collection: 2, Segment: 3, Index: -100, Build: 4, Version: 1}
+	g := LoadGate{Dir: t.TempDir(), LoadIdentity: id, Deadline: time.Now().Add(time.Minute)}
+	path := filepath.Join(g.Dir, "load.json")
+	require.NoError(t, g.Arm(path))
+	for _, other := range []LoadIdentity{{1, 3, -100, 4, 1}, {2, 4, -100, 4, 1}, {2, 3, 100, 4, 1}, {2, 3, -100, 5, 1}, {2, 3, -100, 4, 2}} {
+		require.False(t, RejectLoad(path, other, "other"))
+	}
+	_, ok := g.Captured()
+	require.False(t, ok)
+	require.True(t, RejectLoad(path, id, "first"))
+	require.True(t, RejectLoad(path, id, "second"))
+	got, ok := g.Captured()
+	require.True(t, ok)
+	require.Equal(t, RejectedLoad{id, "first", os.Getpid()}, got)
+	g.Deadline = time.Now().Add(-time.Second)
+	require.NoError(t, g.Arm(path))
+	require.False(t, RejectLoad(path, id, "expired"))
+	g.Deadline = time.Now().Add(time.Minute)
+	require.NoError(t, g.Arm(path))
+	require.NoError(t, g.Release())
+	require.False(t, RejectLoad(path, id, "released"))
+}

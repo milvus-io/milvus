@@ -82,6 +82,7 @@ func (s *dispatchSuite) newPipeline(ctx context.Context, stats bool) pipelineTab
 		}
 	}
 	s.Require().Positive(table.pk)
+	table.reader.pkField = table.pk
 	for _, spec := range []struct {
 		name, field string
 		params      []*commonpb.KeyValuePair
@@ -199,9 +200,10 @@ func (s *pipelineSuite) TestStatsCoexistence() {
 			}, remaining(ctx, time.Minute), 250*time.Millisecond)
 			s.Require().Greater(manifestVersion(after), manifestVersion(before))
 			s.checkStats(ctx, table, after, hit, true)
-			s.Require().Equal(initial, s.verifyL1(ctx, table.reader, table.pk, after, table.reader.orderedIDs(), nil))
+			published := s.verifyL1(ctx, table.reader, table.pk, after, table.reader.orderedIDs(), nil)
+			s.verifyStatsPublication(initial, published, table, hit.Field)
 			table.reader.growingID = hit.Segment
-			s.verifyStaticReload(ctx, table.name, table.reader, table.pk, after, table.reader.orderedIDs(), initial)
+			s.verifyStaticReload(ctx, table.name, table.reader, table.pk, after, table.reader.orderedIDs(), published)
 			s.checkStatsQuery(ctx, table)
 		})
 	}
@@ -309,10 +311,33 @@ func (s *pipelineSuite) TestMixPublication() {
 			s.Require().Equal(mode == "staged", output.GetIsInvisible())
 			initial := s.verifyL1(ctx, table.reader, table.pk, output, table.reader.orderedIDs(), &hit)
 			s.verifyProbe(ctx, table.name, table.reader, "MixHeld", want, fullReadLimit)
+			// Keep the original sealed-only variant for sorted parents.
+			verifyLive := func() { s.queryRows(ctx, table.name, table.reader, fullReadLimit) }
+			if mode != "sorted_inputs" {
+				live := *table.reader
+				s.checkFilters(ctx, table.name, &live)
+				removed, err := c.Delete(ctx, &milvuspb.DeleteRequest{CollectionName: table.name, Expr: live.predicate(10)})
+				s.Require().NoError(merr.CheckRPCCall(removed, err))
+				s.Require().EqualValues(1, removed.GetDeleteCnt())
+				table.reader.omitTen = true
+				s.queryRows(ctx, table.name, table.reader, fullReadLimit)
+				inserted, err := c.Insert(ctx, &milvuspb.InsertRequest{CollectionName: table.name, FieldsData: live.updatedFields(), NumRows: 1, HashKeys: integration.GenerateHashKeys(1)})
+				s.Require().NoError(merr.CheckRPCCall(inserted, err))
+				s.Require().EqualValues(1, inserted.GetInsertCnt())
+				s.Require().Greater(inserted.GetTimestamp(), removed.GetTimestamp())
+				live.stage = updated
+				verifyLive = func() {
+					s.queryRows(ctx, table.name, &live, fullReadLimit)
+					s.checkFilters(ctx, table.name, &live)
+				}
+			}
+			for range 3 {
+				verifyLive()
+			}
 			s.Require().True(time.Now().Before(hit.HoldDeadline))
 			s.Require().NoError(target.Release())
 			var after *datapb.SegmentInfo
-			s.Require().Eventually(func() bool {
+			s.waitForMix(ctx, verifyLive, func() bool {
 				state, err := c.GetCompactionState(ctx, &milvuspb.GetCompactionStateRequest{CompactionID: compact.GetCompactionID()})
 				if merr.CheckRPCCall(state, err) != nil || state.GetState() != commonpb.CompactionState_Completed {
 					return false
@@ -331,13 +356,15 @@ func (s *pipelineSuite) TestMixPublication() {
 					}
 				}
 				return true
-			}, remaining(ctx, 90*time.Second), 500*time.Millisecond, "mix did not replace its parents")
+			})
 			s.Require().Equal(hit.BuildID, summary(after, -table.pk).GetBuildId())
 			published := s.verifyL1(ctx, table.reader, table.pk, after, table.reader.orderedIDs(), nil)
 			s.verifyPublication(initial, published, -table.pk)
 			table.reader.growingID = hit.SegmentID
+			verifyLive()
 			s.verifyRead(ctx, table.name, table.reader, after, "I", "system_reader")
 			s.verifyStaticReload(ctx, table.name, table.reader, table.pk, after, table.reader.orderedIDs(), published)
+			verifyLive()
 		})
 	}
 }
@@ -480,10 +507,12 @@ func (s *dispatchSuite) prepareMix(ctx context.Context, table pipelineTable, sor
 		s.Require().EqualValues(table.reader.rows/2, parent.GetNumOfRows())
 		ids = append(ids, id)
 		path := "system_reader"
+		indexID := -table.pk
 		if sorted {
 			path = "sorted"
+			indexID = 0
 		}
-		want = append(want, observation.Read{Node: node, Segment: id, Manifest: manifestVersion(parent), Path: path, Returned: parent.GetNumOfRows()})
+		want = append(want, observation.Read{Node: node, Segment: id, Manifest: manifestVersion(parent), IndexID: indexID, Path: path, Returned: parent.GetNumOfRows()})
 	}
 	if sorted {
 		reset := s.Cluster.MustModifyMilvusConfig(map[string]string{"dataCoord.segmentPKReadyPolicy": "either"})
@@ -594,9 +623,32 @@ func (s *pipelineSuite) TestMixPrerequisites() {
 			}
 			s.Require().Greater(manifestVersion(after), manifestVersion(before))
 			s.checkStats(ctx, table, after, stats, true)
-			s.Require().Equal(initial, s.verifyL1(ctx, r, table.pk, after, r.orderedIDs(), nil))
-			s.verifyStaticReload(ctx, table.name, r, table.pk, after, r.orderedIDs(), initial)
+			published := s.verifyL1(ctx, r, table.pk, after, r.orderedIDs(), nil)
+			if kind == "" {
+				s.verifyPublication(initial, published, table.scalar)
+			} else {
+				s.verifyStatsPublication(initial, published, table, stats.Field)
+			}
+			s.verifyStaticReload(ctx, table.name, r, table.pk, after, r.orderedIDs(), published)
 			s.checkStatsQuery(ctx, table)
 		})
+	}
+}
+
+// Keep assertions on the suite goroutine. Check the complete logical state
+// during convergence, even if the first metadata poll already sees takeover.
+func (s *dispatchSuite) waitForMix(ctx context.Context, verify func(), ready func() bool) {
+	wait, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	for {
+		verify()
+		if ready() {
+			return
+		}
+		select {
+		case <-wait.Done():
+			s.FailNow("mix did not replace its parents")
+		case <-time.After(250 * time.Millisecond):
+		}
 	}
 }

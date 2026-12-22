@@ -122,8 +122,20 @@ func (s *dispatchSuite) dropUserAndVerify(ctx context.Context, name string, r *r
 	s.Require().Equal(summary(seg, -pk).GetBuildId(), summary(current, -pk).GetBuildId())
 	s.verifyRead(ctx, name, r, current, "Reload", "system_reader")
 	// A dropped user index may still have a physical summary until GC.
-	s.verifyManifest(ctx, current)
-	s.Require().Equal(prior.indexes[-pk].buildID, summary(current, -pk).GetBuildId())
+	var retained []int64
+	for _, idx := range current.GetIndexSummaries() {
+		if idx.GetFieldId() == pk && idx.GetIndexId() > 0 {
+			s.Require().Contains(prior.indexes, idx.GetIndexId())
+			retained = append(retained, idx.GetIndexId())
+		}
+	}
+	now := s.verifyL1(ctx, r, pk, current, ids, nil, retained...)
+	for id, index := range prior.indexes {
+		if id > 0 && index.field == pk && summary(current, id) == nil {
+			delete(prior.indexes, id)
+		}
+	}
+	s.Require().Equal(prior, now)
 }
 
 func (s *recoverySuite) TestTerminalFailure() {
@@ -187,4 +199,8 @@ func (s *dispatchSuite) verifyTerminalFailure(ctx context.Context, name string, 
 		Path: "sorted", Returned: int64(r.rows),
 	}}, fullReadLimit)
 	s.checkFilters(ctx, name, r)
+}
+
+func (s *readSuite) TestLoadFailure() {
+	s.runCase(dispatchCase{rows: 3, read: &readCase{pk: schemapb.DataType_Int64, rows: 3}, rejectLoad: true})
 }

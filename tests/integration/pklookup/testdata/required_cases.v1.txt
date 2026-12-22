@@ -30,6 +30,7 @@ TestPKLookupPipeline/TestMixPublication/sorted_inputs
 TestPKLookupPipeline/TestMixPublication/staged
 TestPKLookupPipeline/TestStatsCoexistence/JsonKeyIndexJob
 TestPKLookupPipeline/TestStatsCoexistence/TextIndexJob
+TestPKLookupRead/TestLoadFailure
 TestPKLookupRead/TestLookupBoundary/Int64_1023
 TestPKLookupRead/TestLookupBoundary/Int64_1024
 TestPKLookupRead/TestLookupBoundary/Int64_1025

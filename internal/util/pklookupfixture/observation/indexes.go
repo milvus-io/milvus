@@ -55,5 +55,29 @@ func CheckIndexes(seg *datapb.SegmentInfo, entries []storagev2.ManifestIndexInfo
 	if !slices.Equal(manifest, want) || !slices.Equal(summaries, want) {
 		return merr.WrapErrServiceInternalMsg("segment %d field %d: expected index IDs %v, manifest %v, summaries %v", seg.GetID(), pk, want, manifest, summaries)
 	}
+	// Non-PK artifacts share the same manifest. A metadata-only completion
+	// (for example a small FLAT index) must not fabricate a physical entry.
+	byID := make(map[int64]*datapb.SegmentIndexSummary)
+	for _, meta := range seg.GetIndexSummaries() {
+		id := meta.GetIndexId()
+		if id == 0 || byID[id] != nil || (meta.GetFieldId() == pk && !meta.GetHasArtifact()) {
+			return merr.WrapErrServiceInternalMsg("invalid or duplicate summary %d for segment %d", id, seg.GetID())
+		}
+		byID[id] = meta
+	}
+	for _, entry := range entries {
+		meta := byID[entry.IndexID]
+		if !meta.GetHasArtifact() || meta.GetFieldId() != entry.FieldID || meta.GetBuildId() != entry.BuildID ||
+			meta.GetIndexVersion() != entry.IndexVersion || meta.GetIndexType() != entry.IndexType ||
+			meta.GetNumRows() != entry.NumRows || int64(meta.GetSerializedSize()) != entry.SerializedSize {
+			return merr.WrapErrServiceInternalMsg("unmatched manifest artifact %d for segment %d", entry.IndexID, seg.GetID())
+		}
+		delete(byID, entry.IndexID)
+	}
+	for id, meta := range byID {
+		if meta.GetHasArtifact() {
+			return merr.WrapErrServiceInternalMsg("missing manifest artifact %d for segment %d", id, seg.GetID())
+		}
+	}
 	return nil
 }

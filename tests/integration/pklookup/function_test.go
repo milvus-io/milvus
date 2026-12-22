@@ -103,6 +103,9 @@ func (s *pipelineSuite) TestFunctionMaterialization() {
 			s.Require().Equal(hit.BuildID, summary(after, -table.pk).GetBuildId())
 			data := s.verifyL1(ctx, r, table.pk, after, r.orderedIDs(), nil)
 			s.Require().True(hasColumn(data, sparse))
+			for id, snapshot := range initial.indexes {
+				s.Require().Equal(snapshot, data.indexes[id], "materialization changed index %d", id)
+			}
 			for file, digest := range initial.dataDigests {
 				s.Require().Equal(digest, data.dataDigests[file])
 			}

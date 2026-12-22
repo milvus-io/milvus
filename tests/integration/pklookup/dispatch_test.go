@@ -82,6 +82,7 @@ func (s *dispatchSuite) SetupSuite() {
 		switch role {
 		case "querynode":
 			env["GO_FAILPOINTS"] = fmt.Sprintf("%s=return(%q)", pklookupfixture.PinPoint, filepath.Join(filepath.Dir(path), "pin.json"))
+			env["GO_FAILPOINTS"] += fmt.Sprintf(";%s=return(%q)", pklookupfixture.LoadPoint, filepath.Join(filepath.Dir(path), "load.json"))
 		case "mixcoord":
 			env["DATACOORD_INDEX_WRITESEGMENTINDEXTOMANIFEST"] = s.config[writeModeKey]
 			env["GO_FAILPOINTS"] = fmt.Sprintf("%s=return(%q);%s=return(%q);%s=return(%q)", pklookupfixture.BindPoint, path, pklookupfixture.ResultPoint, path, pklookupfixture.CommitPoint, path)
@@ -131,13 +132,13 @@ func (s *basicSuite) TestHoldUserOnly() {
 }
 
 type dispatchCase struct {
-	switchMode         bool
-	pin, evolve        bool
-	fault              string
-	rows               int
-	withUser, holdUser bool
-	read               *readCase
-	mutation, baseline bool
+	switchMode, rejectLoad bool
+	pin, evolve            bool
+	fault                  string
+	rows                   int
+	withUser, holdUser     bool
+	read                   *readCase
+	mutation, baseline     bool
 }
 
 func remaining(ctx context.Context, maxWait time.Duration) time.Duration {
@@ -171,6 +172,7 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 	}
 	s.Require().Positive(pk)
 	if tc.read != nil {
+		tc.read.pkField = pk
 		s.setupRead(ctx, name)
 	}
 	var userID int64
@@ -369,6 +371,16 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 			return
 		}
 	}
+	var gate pklookupfixture.LoadGate
+	if tc.rejectLoad {
+		dir, err := os.MkdirTemp(s.root, "reject-")
+		s.Require().NoError(err)
+		gate = pklookupfixture.LoadGate{Dir: dir, Deadline: time.Now().Add(2 * time.Minute), LoadIdentity: pklookupfixture.LoadIdentity{
+			Collection: hit.CollectionID, Segment: hit.SegmentID, Index: selected, Build: hit.BuildID, Version: hit.IndexVersion,
+		}}
+		s.Require().NoError(gate.Arm(filepath.Join(s.root, "load.json")))
+		defer func() { _ = gate.Release() }()
+	}
 	s.Require().NoError(heldCtx.Err(), "expired before manual release")
 	s.Require().NoError(target.Release())
 	s.Require().Eventually(func() bool {
@@ -403,6 +415,16 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 	s.Require().Greater(manifestVersion(after), manifestVersion(before))
 	published := s.verifyL1(ctx, reader, pk, after, ids, nil, userID)
 	s.verifyPublication(initial, published, selected)
+	if tc.rejectLoad {
+		s.Require().Eventually(func() bool { _, ok := gate.Captured(); return ok }, 45*time.Second, 100*time.Millisecond, "QN never attempted the published build")
+		rejected, _ := gate.Captured()
+		s.Require().Equal(gate.LoadIdentity, rejected.LoadIdentity)
+		s.Require().Equal(after.GetManifestPath(), rejected.Manifest)
+		s.Require().Equal(s.Cluster.GetAllQueryNodes()[0].PID(), rejected.PID)
+		s.verifyRead(ctx, name, reader, before, "Rejected", "pk2offset")
+		s.Require().True(time.Now().Before(gate.Deadline))
+		s.Require().NoError(gate.Release())
+	}
 	if tc.read != nil {
 		s.verifyRead(ctx, name, tc.read, after, "I", "system_reader")
 		if finishPinned != nil {

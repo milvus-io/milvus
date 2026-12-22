@@ -55,12 +55,14 @@ func (s *dispatchSuite) runReads(baseline bool) {
 }
 
 type readCase struct {
-	replay    bool
-	lexical   bool
-	growingID int64
-	pk        schemapb.DataType
-	rows      int
-	stage     mutationStage
+	replay            bool
+	lexical           bool
+	growingID         int64
+	pkField           int64
+	omitTen, restored bool
+	pk                schemapb.DataType
+	rows              int
+	stage             mutationStage
 }
 
 func varchar(name string) *schemapb.FieldSchema {
@@ -190,12 +192,22 @@ func (s *dispatchSuite) assertRows(res *milvuspb.QueryResults, r *readCase, limi
 		fields[f.GetFieldName()] = f
 	}
 	ids := r.orderedIDs()
+	if r.omitTen {
+		ids = slices.DeleteFunc(ids, func(id int64) bool { return id == 10 })
+	}
 	ids = ids[:min(limit, len(ids))]
 	var tokens, revs []int64
 	var keys, colors []string
 	var vectors []float32
 	for _, id := range ids {
 		keys = append(keys, strconv.FormatInt(id, 10))
+		if id == 20 && r.restored {
+			tokens = append(tokens, 2022)
+			revs = append(revs, 3)
+			colors = append(colors, "green")
+			vectors = append(vectors, vector(220)...)
+			continue
+		}
 		if id == 10 && r.stage >= updated {
 			tokens = append(tokens, 1011)
 			revs = append(revs, 2)
@@ -255,14 +267,22 @@ func (s *dispatchSuite) verifyRead(ctx context.Context, name string, r *readCase
 			reader = "system_reader"
 		}
 		rows := int64(r.rows)
+		if r.omitTen {
+			rows--
+		}
 		if r.stage == deleted {
 			// Only key 30 survives on the original L1. The new L1 owns key 10.
 			rows = 1
 		}
 		ids = append(ids, current.GetID())
+		var indexID int64
+		if reader == "system_reader" {
+			s.Require().Positive(r.pkField)
+			indexID = -r.pkField
+		}
 		want = append(want, observation.Read{
 			Node: nodes[0].GetNodeID(), Segment: current.GetID(),
-			Manifest: manifest.ManifestVersion, Path: reader, Returned: rows,
+			Manifest: manifest.ManifestVersion, IndexID: indexID, Path: reader, Returned: rows,
 		})
 	}
 	s.Require().Eventually(func() bool {

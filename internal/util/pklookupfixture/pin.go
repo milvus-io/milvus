@@ -66,3 +66,43 @@ func PinRead(ctx context.Context, value any, h Handle) {
 	}
 	target.wait(ctx, p.Deadline)
 }
+
+const LoadPoint = "github.com/milvus-io/milvus/internal/querynodev2/segments/rejectPKLookupLoad"
+
+type LoadIdentity struct {
+	Collection, Segment, Index, Build, Version int64
+}
+type LoadGate struct {
+	LoadIdentity
+	Dir      string
+	Deadline time.Time
+}
+type RejectedLoad struct {
+	LoadIdentity
+	Manifest string
+	PID      int
+}
+
+func (g LoadGate) Arm(path string) error { return write(path, g) }
+func (g LoadGate) Release() error        { return (Target{Dir: g.Dir}).Release() }
+func (g LoadGate) Captured() (RejectedLoad, bool) {
+	var hit RejectedLoad
+	ok := read(filepath.Join(g.Dir, "rejected.json"), &hit)
+	return hit, ok
+}
+
+// RejectLoad fails every attempt for one exact physical build until release.
+// Capture the first attempt only, including the manifest actually opened.
+func RejectLoad(value any, id LoadIdentity, manifest string) bool {
+	path, ok := value.(string)
+	var g LoadGate
+	if !ok || id.Index >= 0 || !read(path, &g) || g.LoadIdentity != id || !(Target{Dir: g.Dir}).activeUntil(g.Deadline) {
+		return false
+	}
+	if os.Mkdir(filepath.Join(g.Dir, "first"), 0o700) == nil {
+		if err := write(filepath.Join(g.Dir, "rejected.json"), RejectedLoad{id, manifest, os.Getpid()}); err != nil {
+			panic(err)
+		}
+	}
+	return true
+}

@@ -42,7 +42,14 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
+type statsSnapshot struct {
+	entry packed.ManifestStat
+	files map[string][32]byte
+}
+
 type indexSnapshot struct {
+	field            int64
+	kind             string
 	buildID, version int64
 	files            map[string][32]byte
 }
@@ -50,6 +57,7 @@ type indexSnapshot struct {
 // The old physical rows and their Bloom filter survive logical deletes.
 // Compare immutable data separately from the changing manifest revision.
 type physicalData struct {
+	stats       map[string]statsSnapshot
 	indexes     map[int64]indexSnapshot
 	groups      []packed.ColumnGroupEntry
 	statsPath   string
@@ -70,6 +78,20 @@ func (s *dispatchSuite) verifyPublication(before, after physicalData, published 
 	after.indexes = maps.Clone(after.indexes)
 	delete(after.indexes, published)
 	s.Require().Equal(before, after, "publishing index %d changed existing objects", published)
+}
+
+func (s *dispatchSuite) verifyStatsPublication(before, after physicalData, table pipelineTable, field int64) {
+	key := fmt.Sprintf("text_index.%d", field)
+	if field == table.attrs {
+		key = fmt.Sprintf("json_stats.%d", field)
+	} else {
+		s.Require().Equal(table.body, field)
+	}
+	s.Require().NotContains(before.stats, key)
+	s.Require().Contains(after.stats, key)
+	after.stats = maps.Clone(after.stats)
+	delete(after.stats, key)
+	s.Require().Equal(before, after, "publishing %s changed a peer", key)
 }
 
 func manifestVersion(seg *datapb.SegmentInfo) int64 {
@@ -168,11 +190,26 @@ func (s *dispatchSuite) verifyL1(ctx context.Context, r *readCase, pk int64, seg
 	if hit != nil {
 		s.verifyLookup(ctx, seg, pk, hit.IndexID, entries, hit)
 	}
-	indexes := make(map[int64]indexSnapshot, len(expected))
-	for _, id := range expected {
-		indexes[id] = s.verifyLookup(ctx, seg, pk, id, entries, nil)
+	indexes := make(map[int64]indexSnapshot, len(entries))
+	for _, entry := range entries {
+		if entry.FieldID == pk {
+			s.Require().Equal(common.PKIndexTypeSTLSort, entry.IndexType)
+		}
+		indexes[entry.IndexID] = s.verifyLookup(ctx, seg, entry.FieldID, entry.IndexID, entries, nil)
 	}
-	return physicalData{indexes: indexes, groups: groups, statsPath: paths[0], statsDigest: sha256.Sum256(blob), dataDigests: dataDigests}
+	refs := make(map[string]statsSnapshot)
+	for key, entry := range stats {
+		files := make(map[string][32]byte)
+		for _, file := range entry.Paths {
+			s.Require().NotContains(files, file)
+			data, err := s.Cluster.ChunkManager.Read(ctx, file)
+			s.Require().NoError(err, file)
+			s.Require().NotEmpty(data, file)
+			files[file] = sha256.Sum256(data)
+		}
+		refs[key] = statsSnapshot{entry: entry, files: files}
+	}
+	return physicalData{indexes: indexes, stats: refs, groups: groups, statsPath: paths[0], statsDigest: sha256.Sum256(blob), dataDigests: dataDigests}
 }
 
 func (s *dispatchSuite) verifyLookup(ctx context.Context, seg *datapb.SegmentInfo, pk, indexID int64, entries []packed.ManifestIndexInfo, hit *pklookupfixture.Receipt) indexSnapshot {
@@ -217,7 +254,7 @@ func (s *dispatchSuite) verifyLookup(ctx context.Context, seg *datapb.SegmentInf
 	s.Require().Positive(build)
 	s.Require().Equal(pk, idx.GetFieldId())
 	s.Require().Equal(seg.GetNumOfRows(), idx.GetNumRows())
-	s.Require().Equal(common.PKIndexTypeSTLSort, idx.GetIndexType())
+	s.Require().NotEmpty(idx.GetIndexType())
 	s.Require().Len(matches, 1)
 	entry := matches[0]
 	s.Require().Equal(pk, entry.FieldID)
@@ -242,7 +279,7 @@ func (s *dispatchSuite) verifyLookup(ctx context.Context, seg *datapb.SegmentInf
 	}
 	s.Equal(entry.SerializedSize, size, "serialized size mismatch for index %d", indexID)
 	s.T().Logf("published segment=%d index=%d build=%d version=%d files=%d bytes=%d serialized=%d", seg.GetID(), entry.IndexID, build, entry.IndexVersion, len(seen), size, entry.SerializedSize)
-	return indexSnapshot{buildID: build, version: entry.IndexVersion, files: seen}
+	return indexSnapshot{field: entry.FieldID, kind: entry.IndexType, buildID: build, version: entry.IndexVersion, files: seen}
 }
 
 func (s *dispatchSuite) verifyMutationStorage(ctx context.Context, name string, r *readCase, pk int64, old, next *datapb.SegmentInfo, want map[any]uint64) mutationSnapshot {

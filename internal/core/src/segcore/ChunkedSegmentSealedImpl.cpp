@@ -1147,7 +1147,8 @@ ChunkedSegmentSealedImpl::HasPkIndex(
 index::IIndexReaderBasePtr
 ChunkedSegmentSealedImpl::CreatePkIndexReader(
     milvus::OpContext* op_ctx,
-    const std::shared_ptr<const RuntimeResourceState>& runtime) const {
+    const std::shared_ptr<const RuntimeResourceState>& runtime,
+    int64_t* selected_id) const {
     if (runtime == nullptr) {
         return nullptr;
     }
@@ -1155,6 +1156,10 @@ ChunkedSegmentSealedImpl::CreatePkIndexReader(
          runtime->indexes.Entries(primary_key_field_id_)) {
         if (!is_pk_lookup_registration(registration)) {
             continue;
+        }
+        if (selected_id != nullptr) {
+            const auto* id = registration.key.identity.prebuilt_id();
+            *selected_id = id == nullptr ? 0 : *id;
         }
         return runtime->indexes.CreateIndexReader(op_ctx, registration.key);
     }
@@ -5823,7 +5828,9 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
     // implementation (limit <= 0).
     // Record only completed calls. A registered index can still fall
     // back to pk2offset when a compatible reader is unavailable.
-    const auto record_path = [&](const char* path, int64_t returned) {
+    const auto record_path = [&](const char* path,
+                                 int64_t returned,
+                                 int64_t index_id = 0) {
         if (!tracer::IsTraceEnabled()) {
             return;
         }
@@ -5833,6 +5840,7 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
         }
         span->SetAttribute("segment_id", get_segment_id());
         span->SetAttribute("pk_lookup.path", path);
+        span->SetAttribute("pk_lookup.index_id", index_id);
         span->SetAttribute("pk_lookup.returned", returned);
         // Avoid reporting a newer publication's version for this read.
         auto state = CapturePublishedState();
@@ -5847,7 +5855,9 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
     };
     if (!is_sorted_by_pk_) {
         if (HasPkIndex(runtime)) {
-            auto pk_reader = CreatePkIndexReader(nullptr, runtime);
+            int64_t selected_id = 0;
+            auto pk_reader =
+                CreatePkIndexReader(nullptr, runtime, &selected_id);
             if (pk_reader != nullptr) {
                 switch (primary_key_type_) {
                     case DataType::INT64: {
@@ -5856,7 +5866,9 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
                             pk_reader.get());
                         if (reader != nullptr) {
                             auto result = reader->FindFirstN(limit, bitset);
-                            record_path("system_reader", result.first.size());
+                            record_path("system_reader",
+                                        result.first.size(),
+                                        selected_id);
                             return {std::move(result.first), result.second};
                         }
                         break;
@@ -5867,7 +5879,9 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
                             pk_reader.get());
                         if (reader != nullptr) {
                             auto result = reader->FindFirstN(limit, bitset);
-                            record_path("system_reader", result.first.size());
+                            record_path("system_reader",
+                                        result.first.size(),
+                                        selected_id);
                             return {std::move(result.first), result.second};
                         }
                         break;

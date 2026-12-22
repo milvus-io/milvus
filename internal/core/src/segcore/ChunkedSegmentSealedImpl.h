@@ -2595,7 +2595,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     index::IIndexReaderBasePtr
     CreatePkIndexReader(
         milvus::OpContext* op_ctx,
-        const std::shared_ptr<const RuntimeResourceState>& runtime) const;
+        const std::shared_ptr<const RuntimeResourceState>& runtime,
+        int64_t* selected_id = nullptr) const;
 
     // STL_SORT scalar-index operators for PK lookups (design 20261119).
     // Reader bitmaps live in the segment's row domain; OR only after a size

@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/pklookupfixture"
+	"github.com/milvus-io/milvus/internal/util/pklookupfixture/observation"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -82,7 +83,7 @@ func (s *dispatchSuite) checkFilters(ctx context.Context, name string, r *readCa
 		s.Require().Equal([]int64{want}, res.GetFieldsData()[0].GetScalars().GetLongData().GetData(), expr)
 	}
 	s.T().Logf("checking Strong counts and filtered Search stage=%d collection=%s", r.stage, name)
-	total, old, blue, neighbor := int64(3), int64(1), int64(0), int64(1)
+	total, old, blue, neighbor := int64(r.rows), int64(1), int64(0), int64(1)
 	if r.stage >= updated {
 		old, blue = 0, 1
 	}
@@ -139,8 +140,7 @@ func (s *dispatchSuite) checkFilters(ctx context.Context, name string, r *readCa
 	search(20, "red", neighbor)
 }
 
-func (s *dispatchSuite) mutate(ctx context.Context, name string, r *readCase) map[any]uint64 {
-	c := s.Cluster.MilvusClient
+func (r *readCase) updatedFields() []*schemapb.FieldData {
 	fields := (&readCase{pk: r.pk, rows: 1}).fields()
 	if r.pk == schemapb.DataType_Int64 {
 		fields[0].GetScalars().GetLongData().Data[0] = 10
@@ -151,6 +151,12 @@ func (s *dispatchSuite) mutate(ctx context.Context, name string, r *readCase) ma
 	fields[2].GetScalars().GetLongData().Data[0] = 1011
 	fields[3].GetScalars().GetLongData().Data[0] = 2
 	fields[4].GetScalars().GetStringData().Data[0] = "blue"
+	return fields
+}
+
+func (s *dispatchSuite) mutate(ctx context.Context, name string, r *readCase) map[any]uint64 {
+	c := s.Cluster.MilvusClient
+	fields := r.updatedFields()
 	var times map[any]uint64
 	if r.replay {
 		removed, err := c.Delete(ctx, &milvuspb.DeleteRequest{CollectionName: name, Expr: fmt.Sprintf("pk in [%#v, %#v]", r.key(10), r.key(20))})
@@ -260,10 +266,11 @@ func (s *dispatchSuite) exerciseMutation(ctx, heldCtx context.Context, name stri
 		}
 		if phase == "restart_SN" {
 			node := s.Cluster.GetAllStreamingNodes()[0]
-			nextNode := s.Cluster.AddStreamingNode()
 			var exit *exec.ExitError
 			s.Require().ErrorAs(node.Kill(), &exit)
 			s.Require().False(exit.Success())
+			nextNode := s.Cluster.AddStreamingNode()
+			s.Require().Len(s.Cluster.GetAllStreamingNodes(), 1)
 			s.Require().NotEqual(node.GetNodeID(), nextNode.GetNodeID())
 		}
 		if phase == "restart_QN" || phase == "restart_SN" {
@@ -288,6 +295,9 @@ func (s *dispatchSuite) exerciseMutation(ctx, heldCtx context.Context, name stri
 			s.Require().Equal(persisted, snapshot)
 		} else {
 			persisted = snapshot
+		}
+		if phase == "restart_SN" {
+			s.verifyReassignedChannel(ctx, name, r, old, next, times[r.key(20)])
 		}
 	}
 }
@@ -326,4 +336,59 @@ func (s *dispatchSuite) awaitRestart(ctx context.Context, name string, r *readCa
 		}
 	}
 	s.FailNowf("restart did not converge", "node=%d segments=%d,%d last error=%v", node, first, second, last)
+}
+
+// A Strong read of sealed data alone can succeed before WAL reassignment.
+// Reuse the deleted key on this single shard, trace its new growing reader,
+// then verify the same segment crossed the flush watermark on that channel.
+func (s *dispatchSuite) verifyReassignedChannel(ctx context.Context, name string, r *readCase, old, next *datapb.SegmentInfo, deletedAt uint64) {
+	c := s.Cluster.MilvusClient
+	node := s.Cluster.GetAllStreamingNodes()[0].GetNodeID()
+	fields := (&readCase{pk: r.pk, rows: 1}).fields()
+	if r.pk == schemapb.DataType_Int64 {
+		fields[0].GetScalars().GetLongData().Data[0] = 20
+	} else {
+		fields[0].GetScalars().GetStringData().Data[0] = "20"
+	}
+	copy(fields[1].GetVectors().GetFloatVector().Data, vector(220))
+	fields[2].GetScalars().GetLongData().Data[0] = 2022
+	fields[3].GetScalars().GetLongData().Data[0] = 3
+	result, err := c.Insert(ctx, &milvuspb.InsertRequest{CollectionName: name, FieldsData: fields, NumRows: 1, HashKeys: integration.GenerateHashKeys(1)})
+	s.Require().NoError(merr.CheckRPCCall(result, err))
+	s.Require().EqualValues(1, result.GetInsertCnt())
+	s.Require().Greater(result.GetTimestamp(), deletedAt)
+	r.stage, r.restored = updated, true
+	trace := s.queryRows(ctx, name, r, fullReadLimit)
+	flushed, err := c.Flush(ctx, &milvuspb.FlushRequest{CollectionNames: []string{name}})
+	s.Require().NoError(merr.CheckRPCCall(flushed, err))
+	// AckSyncUp completes the flush before this RPC returns. Its channel
+	// checkpoints were sampled before sealing. Verify the acknowledged
+	// segment and its own persisted DML position instead.
+	watermark := result.GetTimestamp()
+	all, err := s.Cluster.ShowSegmentsWithDB("", name)
+	s.Require().NoError(err)
+	var fresh []*datapb.SegmentInfo
+	for _, seg := range all {
+		if seg.GetID() != old.GetID() && seg.GetID() != next.GetID() && seg.GetLevel() == datapb.SegmentLevel_L1 && seg.GetState() == commonpb.SegmentState_Flushed {
+			fresh = append(fresh, seg)
+		}
+	}
+	s.Require().Len(fresh, 1)
+	seg := fresh[0]
+	s.Require().Contains(flushed.GetFlushCollSegIDs()[name].GetData(), seg.GetID())
+	s.Require().NotEmpty(old.GetInsertChannel())
+	s.Require().Equal(old.GetInsertChannel(), seg.GetInsertChannel())
+	s.Require().GreaterOrEqual(seg.GetDmlPosition().GetTimestamp(), watermark)
+	s.Require().EqualValues(1, seg.GetNumOfRows())
+	want := []observation.Read{{Node: node, Segment: seg.GetID(), Returned: 1, Path: "growing_pk2offset"}}
+	for _, peer := range []*datapb.SegmentInfo{old, next} {
+		want = append(want, observation.Read{Node: s.Cluster.GetAllQueryNodes()[0].GetNodeID(), Segment: peer.GetID(), Path: "system_reader", IndexID: -r.pkField, Manifest: manifestVersion(peer), Returned: 1})
+	}
+	wait, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	got, ready, err := s.reads.AwaitProbe(wait, trace, want, false)
+	s.Require().NoError(err)
+	s.Require().True(ready)
+	s.T().Logf("reassigned channel=%s insert=%d persisted=%d trace=%s reads=%+v", seg.GetInsertChannel(), watermark, seg.GetDmlPosition().GetTimestamp(), trace, got)
+	s.queryRows(ctx, name, r, fullReadLimit)
 }

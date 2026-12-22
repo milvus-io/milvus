@@ -39,8 +39,8 @@ import (
 // Collect only completed Find Limit Pk calls. A trace ID belongs to one
 // request and cannot be reused by later probes, even across Release/Load.
 type Read struct {
-	Node, Segment, Manifest, Readable, Returned int64
-	Path                                        string
+	Node, Segment, Manifest, Readable, Returned, IndexID int64
+	Path                                                 string
 }
 
 type Collector struct {
@@ -102,7 +102,8 @@ func (c *Collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				c.calls[key] = append(c.calls[key], Read{
 					Node: node, Segment: attr(a, "segment_id").GetIntValue(),
 					Manifest: attr(a, "manifest_version").GetIntValue(),
-					Readable: attr(a, "readable_version").GetIntValue(),
+					Readable: readableVersion(a),
+					IndexID:  attr(a, "pk_lookup.index_id").GetIntValue(),
 					Returned: returnedRows(a),
 					Path:     attr(a, "pk_lookup.path").GetStringValue(),
 				})
@@ -113,11 +114,20 @@ func (c *Collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK) // Empty ExportTraceServiceResponse.
 }
 
-// A missing or malformed count must never look like an explicit zero.
-func returnedRows(attrs []*common.KeyValue) int64 {
+func readableVersion(attrs []*common.KeyValue) int64 {
+	if attr(attrs, "pk_lookup.path").GetStringValue() == "growing_pk2offset" {
+		return 0
+	}
+	return nonNegative(attrs, "readable_version")
+}
+
+// Neither an absent version nor a malformed count is an explicit zero.
+func returnedRows(attrs []*common.KeyValue) int64 { return nonNegative(attrs, "pk_lookup.returned") }
+
+func nonNegative(attrs []*common.KeyValue, key string) int64 {
 	var count int64 = -1
 	for _, kv := range attrs {
-		if kv.GetKey() != "pk_lookup.returned" {
+		if kv.GetKey() != key {
 			continue
 		}
 		value, ok := kv.GetValue().GetValue().(*common.AnyValue_IntValue)
@@ -159,7 +169,7 @@ func (c *Collector) validLocked(trace string, segments []int64) bool {
 		}
 	}
 	for _, call := range c.calls[trace] {
-		if call.Returned < 0 {
+		if call.Returned < 0 || call.Readable < 0 {
 			return false
 		}
 		if slices.Contains(segments, 0) || slices.Contains(segments, call.Segment) {
@@ -181,7 +191,7 @@ func (c *Collector) confirm(trace string, segments []int64, sealed ...Read) erro
 	// A fresh query under immediate handoff may wait for the first
 	// publication, but must not regress after observing a system reader.
 	for _, obs := range sealed {
-		if prev, ok := c.sealed[obs.Segment]; ok && (obs.Manifest < prev.Manifest || (prev.Path == "system_reader" && obs.Path != "system_reader")) {
+		if prev, ok := c.sealed[obs.Segment]; ok && (obs.Manifest < prev.Manifest || obs.Readable < prev.Readable || (prev.Path == "system_reader" && obs.Path != "system_reader")) {
 			return merr.WrapErrServiceInternalMsg("reader regressed on trace %s: previous %+v, observed %+v", trace, prev, obs)
 		}
 	}
@@ -252,10 +262,10 @@ func (c *Collector) AwaitProbe(ctx context.Context, trace string, want []Read, a
 		ids = append(ids, expected.Segment)
 		got = append(got, obs)
 		if obs.Node == expected.Node && obs.Returned == expected.Returned {
-			if obs.Path == expected.Path && obs.Manifest == expected.Manifest {
+			if obs.Path == expected.Path && obs.Manifest == expected.Manifest && obs.IndexID == expected.IndexID && obs.Readable == expected.Readable {
 				continue
 			}
-			if allowOlder && expected.Path == "system_reader" && obs.Path == "pk2offset" && obs.Manifest > 0 && obs.Manifest < expected.Manifest {
+			if allowOlder && expected.Path == "system_reader" && obs.Path == "pk2offset" && obs.IndexID == 0 && obs.Readable <= expected.Readable && obs.Manifest > 0 && obs.Manifest < expected.Manifest {
 				ready = false
 				continue
 			}
@@ -318,7 +328,7 @@ func (c *Collector) AwaitPinned(ctx context.Context, trace string, want Read) er
 	if err != nil {
 		return err
 	}
-	if got.Path != want.Path || got.Node != want.Node || got.Manifest != want.Manifest || got.Returned != want.Returned {
+	if got != want {
 		return merr.WrapErrServiceInternalMsg("pinned trace %s: expected %+v, observed %+v", trace, want, got)
 	}
 	return c.confirm(trace, []int64{want.Segment})

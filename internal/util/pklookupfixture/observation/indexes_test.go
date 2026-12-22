@@ -30,9 +30,9 @@ func TestPKIndexMetadata(t *testing.T) {
 	system := storagev2.ManifestIndexInfo{FieldID: pk, IndexID: -pk}
 	user := storagev2.ManifestIndexInfo{FieldID: pk, IndexID: 42}
 	vector := storagev2.ManifestIndexInfo{FieldID: 101, IndexID: 43}
-	systemSummary := &datapb.SegmentIndexSummary{FieldId: pk, IndexId: -pk}
-	userSummary := &datapb.SegmentIndexSummary{FieldId: pk, IndexId: 42}
-	vectorSummary := &datapb.SegmentIndexSummary{FieldId: 101, IndexId: 43}
+	systemSummary := &datapb.SegmentIndexSummary{HasArtifact: true, FieldId: pk, IndexId: -pk}
+	userSummary := &datapb.SegmentIndexSummary{HasArtifact: true, FieldId: pk, IndexId: 42}
+	vectorSummary := &datapb.SegmentIndexSummary{HasArtifact: true, FieldId: 101, IndexId: 43}
 	seg := &datapb.SegmentInfo{ID: 7}
 	require.NoError(t, CheckIndexes(seg, nil, pk, nil))
 	require.ErrorContains(t, CheckIndexes(seg, []storagev2.ManifestIndexInfo{vector}, pk, nil), "manifest_has_index")
@@ -52,6 +52,15 @@ func TestPKIndexMetadata(t *testing.T) {
 	require.ErrorContains(t, CheckIndexes(seg, entries, pk, want), "summaries")
 	seg.IndexSummaries = []*datapb.SegmentIndexSummary{systemSummary, userSummary, vectorSummary}
 	require.NoError(t, CheckIndexes(seg, entries, pk, want))
+	require.ErrorContains(t, CheckIndexes(seg, []storagev2.ManifestIndexInfo{user, system}, pk, want), "missing manifest")
+	require.Error(t, CheckIndexes(seg, append(entries, vector), pk, want))
+	vectorSummary.BuildId = 7
+	require.Error(t, CheckIndexes(seg, entries, pk, want))
+	vectorSummary.BuildId = 0
+	vectorSummary.HasArtifact = false
+	require.Error(t, CheckIndexes(seg, entries, pk, want))
+	require.NoError(t, CheckIndexes(seg, []storagev2.ManifestIndexInfo{user, system}, pk, want))
+	vectorSummary.HasArtifact = true
 	require.Error(t, CheckIndexes(seg, entries, pk, []int64{-pk}))
 	require.Error(t, CheckIndexes(seg, entries[:2], pk, want))
 	misplaced := system
@@ -65,10 +74,10 @@ func TestPKIndexMetadata(t *testing.T) {
 	require.Error(t, CheckIndexes(seg, append(entries, ghost), pk, want))
 	seg.IndexSummaries = append(seg.IndexSummaries, systemSummary)
 	require.Error(t, CheckIndexes(seg, entries, pk, want))
-	seg.IndexSummaries[3] = &datapb.SegmentIndexSummary{FieldId: pk, IndexId: 99}
+	seg.IndexSummaries[3] = &datapb.SegmentIndexSummary{HasArtifact: true, FieldId: pk, IndexId: 99}
 	require.Error(t, CheckIndexes(seg, entries, pk, want))
 	for _, id := range []int64{-101, -888} {
-		seg.IndexSummaries[3] = &datapb.SegmentIndexSummary{FieldId: 101, IndexId: id}
+		seg.IndexSummaries[3] = &datapb.SegmentIndexSummary{HasArtifact: true, FieldId: 101, IndexId: id}
 		require.ErrorContains(t, CheckIndexes(seg, entries, pk, want), "belongs to field")
 		seg.IndexSummaries = seg.IndexSummaries[:3]
 		extra := storagev2.ManifestIndexInfo{FieldID: 101, IndexID: id}

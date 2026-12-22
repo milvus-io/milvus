@@ -3,7 +3,7 @@
 `TestPKLookupBasic` checks the publication boundary for an unsorted Storage V3
 segment. It uses a subprocess MiniCluster with one shard and a
 fresh collection for each case. The dispatch cases use unique INT64 keys. The
-read cases also cover VARCHAR. The package has 54 leaf cases. Worker crash cases start a second
+read cases also cover VARCHAR. The package has 55 leaf cases. Worker crash cases start a second
 DataNode so the cluster can dispatch a replacement build.
 
 | Case | Rows | Result held at the DataNode | Expected while held |
@@ -58,7 +58,11 @@ The suite starts a loopback OTLP/HTTP receiver. Each query has its own trace
 ID. Segcore annotates the sampled `Find Limit Pk` span after the operator
 completes. For the same unsorted segment, the test requires `pk2offset` in the
 held phase and `system_reader` after publication and reload. It checks the
-QueryNode ID, manifest revision and native row count for each segment. The
+QueryNode ID, manifest revision, readable version and native row count for
+each segment. The reader must report the signed prebuilt index ID from the
+selected registration. An identically typed positive user index cannot
+satisfy a system read. The initial readable version is explicitly zero for
+these fixtures. The
 receiver checks pending spans once more at the export deadline. During the
 first publication of each segment, the test permits an older fallback view.
 Once a segment serves a system reader, a later query cannot revert to a
@@ -91,11 +95,13 @@ Each dispatch and read case resolves the persisted V3 manifest and checks the
 column group row ranges, data object digests, PK stats object digest, bounds
 and Bloom membership for every inserted key. The expected physical rows are
 independent of the visible query result. Releasing the gate must preserve these
-objects. For each expected STL_SORT index, compare the signed index ID, field,
+objects. For every artifact, including vector and scalar indexes, compare the signed index ID, field,
 build, version, type, row count and serialized size with the segment summary
 and the actual file sizes. When a user index is present these checks apply to
 both indexes. The previously published peer must retain its build ID, version,
-file paths and SHA-256 digests across publication.
+file paths and SHA-256 digests across publication. Retain all stats metadata,
+paths and object digests, permitting only the selected addition. A metadata-only
+completion may have no physical files.
 
 ## Upsert and delete during publication
 
@@ -139,6 +145,10 @@ same-segment comparison.
   `TestEmptyFlush` checks that an empty collection creates no lookup artifact.
   `TestUserIndexRead` holds each index in turn, then drops the user index and
   verifies the system reader again.
+- `TestLoadFailure` rejects the selected QueryNode load after resource
+  admission and before native execution. Check the manifest, attempt, build
+  and process in the rejection receipt. Strong reads must still use the
+  original view until release, then adopt the published reader and reload it.
 - `TestPinnedRead` pauses a query after it pins a fallback view. It releases the
   query only after another query has used the published reader. Each query
   must return its own expected rows on its own trace.
@@ -149,7 +159,9 @@ same-segment comparison.
   `TestTerminalFailure` distinguishes sort replacement under `either` from
   fallback on the original unsorted segment under `pk_indexed`.
 - `TestVersionReplay` deletes two keys and reinserts one, then verifies
-  visibility across QueryNode and StreamingNode restarts.
+  visibility across QueryNode and StreamingNode restarts. After killing the
+  old StreamingNode, verify a new write on the same shard, a native growing
+  read on the replacement node and a flush watermark covering that write.
   `TestWriteModeSwitch` restarts MixCoord with a changed manifest write mode.
 - `TestReplaceFieldDuringBuild` drops and re-adds a scalar field under the
   same name with a new ID. `TestFunctionMaterialization` orders BM25
@@ -158,6 +170,9 @@ same-segment comparison.
   publishes. It checks the stored build IDs, manifest references and objects.
   `TestMixPublication` exercises explicit compaction with ordinary, staged
   and sorted input cases. The replacement must reference the original inputs.
+  Ordinary and staged cases also delete and reinsert a key while the lookup
+  is held. Check the live row set and filtered searches while waiting for
+  takeover and again after reload.
 - The Mix prerequisites cases delay a scalar index in ordinary and staged
   mode. With a vector index ready and forceAllIndexReady disabled, the staged
   output must take over before the scalar index publishes. Two cases hold
@@ -175,8 +190,9 @@ for reader and field transitions, `TestPKLookupRecovery` for worker faults,
 `TestPKLookupPipeline` for compaction, stats and BM25, and
 `TestPKLookupRestart` for restart and replay cases.
 
-`testdata/required_cases.v1.txt` lists the 54 required leaf tests by full Go
-name. Compare the sorted leaf RUN and PASS events against this list to detect
+`testdata/required_cases.v1.txt` lists the 55 required leaf tests by full Go
+name. The Make targets check gotestsum JSON run and pass events against the
+selected leaves and their parents. The check rejects
 missing, skipped, duplicate or unexpected cases. The list is independent of
 test discovery. Update it when the intended suite changes.
 
@@ -185,8 +201,14 @@ available, run the package alone or run both failpoint suites with a shared
 fixture.
 
 ```bash
-bash scripts/run_intergration_test.sh --package ./pklookup
+# Default PR coverage, 17 leaves plus the idempotency package
 make integration-test-failpoint
+# Reader and pipeline changes, 44 leaves including Basic
+make integration-test-pklookup MILVUS_PK_LOOKUP_SUITE=related
+# Full regression including recovery and process restarts, 55 leaves
+make integration-test-pklookup MILVUS_PK_LOOKUP_SUITE=full
+# Direct local debugging, all suites without the CI inventory check
+bash scripts/run_intergration_test.sh --package ./pklookup
 ```
 
 Only the private fixture build rewrites the PingCAP markers. The base
