@@ -636,7 +636,14 @@ func (sd *shardDelegator) search(ctx context.Context, req *querypb.SearchRequest
 		mlog.Int("effectiveSegmentNum", effectiveSegmentNum),
 	)
 
-	if optimizers.ShouldUseTwoStageSearch(req, effectiveSegmentNum) {
+	indexType := sd.collection.GetIndexType(req.GetReq().GetFieldId())
+	skipTwoStage, err := optimizers.ResolveSearchFilterStrategy(ctx, req, sd.queryHook, indexType, sd.collection.GetFieldIndexTypes)
+	if err != nil {
+		mlog.Warn(ctx, "failed to resolve search filter strategy", mlog.Err(err))
+		return nil, err
+	}
+
+	if !skipTwoStage && optimizers.ShouldUseTwoStageSearch(req, effectiveSegmentNum) {
 		results, fallback, err := sd.twoStageSearch(ctx, req, sealed, growing, sealedRowCount)
 		if err != nil {
 			return nil, err
@@ -649,7 +656,6 @@ func (sd *shardDelegator) search(ctx context.Context, req *querypb.SearchRequest
 	}
 
 	const isSecondStageSearch = false
-	indexType := sd.collection.GetIndexType(req.GetReq().GetFieldId())
 	req, err = optimizers.OptimizeSearchParams(ctx, req, sd.queryHook, effectiveSegmentNum, isSecondStageSearch, sd.getVectorFieldDim, indexType)
 	if err != nil {
 		mlog.Warn(ctx, "failed to optimize search params", mlog.Err(err))

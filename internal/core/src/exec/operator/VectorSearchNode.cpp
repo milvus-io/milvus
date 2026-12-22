@@ -15,9 +15,11 @@
 // limitations under the License.
 
 #include "VectorSearchNode.h"
+#include "exec/expression/OffsetPredicate.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <ratio>
 #include <utility>
@@ -40,6 +42,7 @@
 #include "prometheus/histogram.h"
 #include "query/PlanImpl.h"
 #include "segcore/SegmentInterface.h"
+#include "segcore/Utils.h"
 
 namespace milvus {
 namespace exec {
@@ -195,15 +198,29 @@ PhyVectorSearchNode::GetOutput() {
         !search_view.empty()) {
         search_result.vector_search_filter_owner_ = GetColumnVector(input_);
     }
+    const auto& predicate = query_context_->offset_predicate;
     auto op_context = query_context_->get_op_context();
-    segment_->vector_search(search_info_,
-                            src_data,
-                            src_offsets,
-                            num_queries,
-                            query_timestamp_,
-                            search_view,
-                            op_context,
-                            search_result);
+    if (predicate != nullptr) {
+        search_view.attach_in_filter(&predicate->view());
+    }
+    try {
+        segment_->vector_search(search_info_,
+                                src_data,
+                                src_offsets,
+                                num_queries,
+                                query_timestamp_,
+                                search_view,
+                                op_context,
+                                search_result);
+    } catch (...) {
+        if (predicate != nullptr) {
+            predicate->RethrowIfFailed();
+        }
+        throw;
+    }
+    if (predicate != nullptr) {
+        predicate->RethrowIfFailed();
+    }
 
     search_result.total_data_cnt_ = data_cnt;
     search_result.element_level_ = ph.element_level_;

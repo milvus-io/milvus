@@ -28,6 +28,7 @@
 #include "exec/expression/Expr.h"
 #include "exec/expression/Element.h"
 #include "index/Meta.h"
+#include "index/HybridScalarIndex.h"
 #include "index/ScalarIndex.h"
 #include "segcore/SegmentInterface.h"
 #include "query/Utils.h"
@@ -1042,6 +1043,59 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
 
     void
     Eval(EvalCtx& context, VectorPtr& result) override;
+
+    bool
+    IsLinearScanScalarIndexPath() const override {
+        if (num_index_chunk_ != 1 || pinned_index_.empty() ||
+            pinned_index_[0].get() == nullptr) {
+            return false;
+        }
+        const auto* str_idx =
+            dynamic_cast<const index::ScalarIndex<std::string>*>(
+                pinned_index_[0].get());
+        if (str_idx == nullptr) {
+            return false;
+        }
+        auto idx_type = str_idx->GetIndexType();
+        if (idx_type == index::ScalarIndexType::HYBRID) {
+            if (const auto* hyb =
+                    dynamic_cast<const index::HybridScalarIndex<std::string>*>(
+                        str_idx);
+                hyb != nullptr && hyb->internal_index_ != nullptr) {
+                idx_type = hyb->internal_index_->GetIndexType();
+            }
+        }
+        if (expr_->op_type_ == proto::plan::OpType::InnerMatch ||
+            expr_->op_type_ == proto::plan::OpType::PostfixMatch) {
+            return idx_type == index::ScalarIndexType::STLSORT ||
+                   idx_type == index::ScalarIndexType::MARISA;
+        }
+        if (expr_->op_type_ == proto::plan::OpType::Match) {
+            if (idx_type == index::ScalarIndexType::MARISA) {
+                return true;
+            }
+            if (idx_type == index::ScalarIndexType::STLSORT ||
+                idx_type == index::ScalarIndexType::INVERTED) {
+                return extract_fixed_prefix_from_pattern(
+                           expr_->val_.string_val())
+                    .empty();
+            }
+        }
+        return false;
+    }
+
+    bool
+    IsLinearScanJsonStatsPath() const override {
+        if (expr_->op_type_ == proto::plan::OpType::InnerMatch ||
+            expr_->op_type_ == proto::plan::OpType::PostfixMatch) {
+            return true;
+        }
+        if (expr_->op_type_ == proto::plan::OpType::Match) {
+            return extract_fixed_prefix_from_pattern(expr_->val_.string_val())
+                .empty();
+        }
+        return false;
+    }
 
     bool
     SupportsJsonStatsExecPath() const override {

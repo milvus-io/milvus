@@ -845,6 +845,10 @@ VectorDiskAnnIndex<T>::Query(const DatasetPtr dataset,
     auto topk = search_info.topk_;
 
     knowhere::Json search_config = PrepareSearchParams(search_info);
+    if (!bitset.is_bitmap() && search_config.contains("radius")) {
+        ThrowInfo(ErrorCode::InvalidParameter,
+                  "deferred filter requires ordinary sealed Search");
+    }
 
     if (IsAllNullNullable(index_) || IsEmptyEmbListIndex()) {
         auto offsets =

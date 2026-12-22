@@ -572,6 +572,144 @@ class SegmentExpr : public Expr {
         return true;
     }
 
+    static bool
+    ScalarIndexSupportsFastValueLookup(const index::IndexBase* idx) {
+        if (idx == nullptr || idx->IsNestedIndex() || !idx->HasRawData()) {
+            return false;
+        }
+        auto check = [idx](auto tag) {
+            using T = decltype(tag);
+            const auto* s = dynamic_cast<const index::ScalarIndex<T>*>(idx);
+            return s != nullptr && s->SupportFastReverseLookup();
+        };
+        return check(bool{}) || check(int8_t{}) || check(int16_t{}) ||
+               check(int32_t{}) || check(int64_t{}) || check(float{}) ||
+               check(double{}) || check(std::string{});
+    }
+
+    bool
+    PinnedIndexSupportsCheapValueLookup() const {
+        if (num_index_chunk_ != 1 || pinned_index_.empty() ||
+            field_type_ == DataType::JSON) {
+            return false;
+        }
+        return ScalarIndexSupportsFastValueLookup(pinned_index_[0].get());
+    }
+
+    bool
+    CanEvaluateByOffsets() const {
+        if (segment_ == nullptr || segment_->type() != SegmentType::Sealed ||
+            IsElementLevelExpression()) {
+            return false;
+        }
+        const auto path = GetExecPath();
+        if (has_field_data_at_init_ && num_data_chunk_ > 0) {
+            return true;
+        }
+        if (path != ExprExecPath::ScalarIndex || num_index_chunk_ != 1) {
+            return false;
+        }
+        if (IsNullOnlyOffsetLookup()) {
+            return true;
+        }
+        return PinnedIndexSupportsCheapValueLookup();
+    }
+
+    bool
+    IsHeavyScanForInFilter() const {
+        if (!CanEvaluateByOffsets() || is_pk_field_ || CanUseNgramIndex()) {
+            return false;
+        }
+        const auto path = GetExecPath();
+        return path == ExprExecPath::RawData ||
+               (path == ExprExecPath::ScalarIndex &&
+                IsLinearScanScalarIndexPath()) ||
+               (path == ExprExecPath::JsonStats && IsLinearScanJsonStatsPath());
+    }
+
+    virtual bool
+    IsLinearScanScalarIndexPath() const {
+        return false;
+    }
+
+    virtual bool
+    IsLinearScanJsonStatsPath() const {
+        return false;
+    }
+
+    // Returns [row_begin, row_end) of up to 2 representative chunks when this
+    // leaf reads a multi-chunk raw-data column whose sampled cells are not yet
+    // resident in memory/cache, avoiding synchronous cold loading of dozens of
+    // chunks just to estimate the filter ratio.
+    std::vector<std::pair<int64_t, int64_t>>
+    GetColdSamplingChunkWindows(const int64_t* probe_offsets,
+                                int64_t probe_count) const {
+        if (!has_field_data_at_init_ || num_data_chunk_ <= 0 ||
+            segment_ == nullptr || !segment_->is_chunked()) {
+            return {};
+        }
+        const auto path = GetExecPath();
+        const bool uses_index_value_lookup =
+            path == ExprExecPath::ScalarIndex && num_index_chunk_ == 1 &&
+            (IsNullOnlyOffsetLookup() || PinnedIndexSupportsCheapValueLookup());
+        if (uses_index_value_lookup || CanUseNgramIndex() ||
+            path == ExprExecPath::PkIndex || path == ExprExecPath::TextIndex ||
+            (path == ExprExecPath::JsonStats && !IsLinearScanJsonStatsPath())) {
+            return {};
+        }
+        std::shared_ptr<const segcore::SegmentReadSnapshot> snap_holder;
+        const segcore::SegmentReadSnapshot* snap = snapshot_;
+        if (snap == nullptr) {
+            snap_holder = segment_->CaptureReadSnapshot();
+            snap = snap_holder.get();
+        }
+        if (snap == nullptr) {
+            return {};
+        }
+        auto col = snap->GetDataScanResources(field_id_);
+        if (col == nullptr || col->CellsLoaded(probe_offsets, probe_count)) {
+            return {};
+        }
+        const int64_t num_chunks = col->num_chunks();
+        if (num_chunks <= 1) {
+            return {};
+        }
+        std::vector<std::pair<int64_t, int64_t>> warm_windows;
+        for (int64_t c = 0; c < num_chunks && warm_windows.size() < 2; ++c) {
+            const int64_t sz = col->chunk_row_nums(c);
+            if (sz <= 0) {
+                continue;
+            }
+            const int64_t start = col->GetNumRowsUntilChunk(c);
+            if (start < active_count_ && col->CellsLoaded(&start, 1)) {
+                warm_windows.emplace_back(start,
+                                          std::min(start + sz, active_count_));
+            }
+        }
+        if (!warm_windows.empty()) {
+            return warm_windows;
+        }
+        std::vector<std::pair<int64_t, int64_t>> cold_windows;
+        const int64_t first_sz = col->chunk_row_nums(0);
+        if (first_sz > 0) {
+            cold_windows.emplace_back(0, std::min(first_sz, active_count_));
+        }
+        const int64_t last_c = num_chunks - 1;
+        if (last_c > 0) {
+            const int64_t last_start = col->GetNumRowsUntilChunk(last_c);
+            const int64_t last_sz = col->chunk_row_nums(last_c);
+            if (last_sz > 0 && last_start < active_count_) {
+                cold_windows.emplace_back(
+                    last_start, std::min(last_start + last_sz, active_count_));
+            }
+        }
+        return cold_windows;
+    }
+
+    virtual bool
+    IsNullOnlyOffsetLookup() const {
+        return false;
+    }
     void
     SetSnapshot(const segcore::SegmentReadSnapshot* snapshot) override {
         snapshot_ = snapshot;

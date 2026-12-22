@@ -77,6 +77,14 @@ class PhyNullExpr : public SegmentExpr {
         return true;
     }
 
+    bool
+    IsNullOnlyOffsetLookup() const override {
+        return field_type_ != DataType::JSON &&
+               (pinned_index_.empty() ||
+                (pinned_index_[0].get() != nullptr &&
+                 !pinned_index_[0].get()->IsNestedIndex()));
+    }
+
     std::optional<milvus::expr::ColumnInfo>
     GetColumnInfo() const override {
         return expr_->column_;

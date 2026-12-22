@@ -392,6 +392,9 @@ const (
 	SearchTopkRatioKey = "search_topk_ratio"
 	RefineTopkRatioKey = "refine_topk_ratio"
 
+	AutoInFilterKey           = "__auto_in_filter"
+	AutoInFilterSampleRowsKey = "__auto_in_filter_sample_rows"
+
 	ParamsKey      = "params"
 	IndexTypeKey   = "index_type"
 	MetricTypeKey  = "metric_type"
