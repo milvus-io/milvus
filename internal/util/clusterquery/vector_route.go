@@ -603,6 +603,8 @@ func routeDecodedWithBudget(
 			return true
 		}
 
+		// recordHit copies the IDs into each hint, so the next segment can reuse this buffer.
+		var matchScratch []int32
 		for origQ := 0; origQ < nq; origQ++ {
 			localIdx := localIdxByOrigQ[origQ]
 			if localIdx < 0 {
@@ -668,7 +670,7 @@ func routeDecodedWithBudget(
 						h.ClusterCounts = append(h.ClusterCounts, 0)
 						continue
 					}
-					var matches []int32
+					matches := matchScratch[:0]
 					for _, cid := range groupHits {
 						if segCounts[cid] > 0 {
 							matches = append(matches, cid)
@@ -677,6 +679,7 @@ func routeDecodedWithBudget(
 					if len(matches) == 0 {
 						continue
 					}
+					matchScratch = matches
 					if !recordHit(seg.ID, origQ, matches) {
 						budgetExceeded = true
 						break
