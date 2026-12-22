@@ -28,6 +28,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -653,6 +654,54 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<VectorArrayWriterTestParam>& info) {
         return info.param.test_name;
     });
+
+TEST(ChunkWriterPlanTest, EstimatesRetainedTablesOncePerChunk) {
+    using namespace milvus;
+    std::unordered_map<FieldId, FieldMeta> fields;
+    for (bool nullable : {false, true}) {
+        const FieldId id(1302 + nullable);
+        fields.try_emplace(id,
+                           FieldName("profile[embeddings]"),
+                           id,
+                           DataType::VECTOR_ARRAY,
+                           DataType::VECTOR_FLOAT,
+                           8,
+                           std::nullopt,
+                           true,
+                           nullable);
+    }
+    fields.try_emplace(FieldId(1304),
+                       FieldName("sparse"),
+                       FieldId(1304),
+                       DataType::VECTOR_SPARSE_U32_F32,
+                       0,
+                       std::nullopt,
+                       false,
+                       std::nullopt);
+    const ChunkWriteMemoryEstimate vectors(fields, true);
+    EXPECT_FALSE(vectors.HasArray());
+    for (size_t rows : {0, 1, 250000}) {
+        EXPECT_EQ(vectors.MmapBytes(rows),
+                  FileWriter::kMaxChunkBufferBytes +
+                      (2 * rows + 1 + 3 * rows + 1) * sizeof(uint32_t) +
+                      (rows + 1) * sizeof(uint64_t));
+    }
+
+    fields.try_emplace(FieldId(1305),
+                       FieldName("tags"),
+                       FieldId(1305),
+                       DataType::ARRAY,
+                       DataType::INT64,
+                       false,
+                       false,
+                       std::nullopt);
+    const ChunkWriteMemoryEstimate memory(fields, false);
+    EXPECT_TRUE(memory.HasArray());
+    EXPECT_EQ(memory.MmapBytes(250000), 0);
+    const ChunkWriteMemoryEstimate mixed(fields, true);
+    EXPECT_TRUE(mixed.HasArray());
+    EXPECT_EQ(mixed.MmapBytes(250000), vectors.MmapBytes(250000));
+}
 
 TEST(ChunkWriterPlanTest, SlicedValiditySpansTwoWriteBlocks) {
     using namespace milvus;

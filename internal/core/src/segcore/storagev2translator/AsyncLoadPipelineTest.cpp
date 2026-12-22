@@ -846,25 +846,6 @@ TEST_F(AsyncLoadPipelineTest, ScratchIsChargedOncePerPhysicalReadWindow) {
     EXPECT_EQ(memory.second, 24);
 }
 
-TEST_F(AsyncLoadPipelineTest, MmapScratchIncludesAllVectorArrayTables) {
-    std::unordered_map<FieldId, FieldMeta> fields;
-    for (int i = 0; i < 4; ++i) {
-        const FieldId id(1302 + i);
-        fields.emplace(id,
-                       FieldMeta(FieldName("profile[embeddings]"),
-                                 id,
-                                 DataType::VECTOR_ARRAY,
-                                 DataType::VECTOR_FLOAT,
-                                 8,
-                                 std::nullopt,
-                                 true,
-                                 true));
-    }
-    EXPECT_EQ(GetMmapWriteScratch(fields).Bytes(250000),
-              storage::FileWriter::kMaxChunkBufferBytes +
-                  4 * (3 * 250000 + 1) * sizeof(uint32_t));
-}
-
 TEST_F(AsyncLoadPipelineTest, ContextInheritsBoundSequenceUnlessSpecified) {
     folly::ManualExecutor worker;
     auto executor =

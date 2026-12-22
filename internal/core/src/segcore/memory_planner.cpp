@@ -28,7 +28,6 @@
 #include "arrow/api.h"
 #include "common/Channel.h"
 #include "common/Common.h"
-#include "storage/FileWriter.h"
 #include "common/EasyAssert.h"
 #include "common/Utils.h"
 #include "common/protobuf_utils.h"
@@ -65,22 +64,6 @@ PositiveBytes(int64_t bytes, int64_t fallback) {
 }
 
 }  // namespace
-
-MmapWriteScratch
-GetMmapWriteScratch(const std::unordered_map<FieldId, FieldMeta>& fields) {
-    MmapWriteScratch scratch{storage::FileWriter::kMaxChunkBufferBytes};
-    for (const auto& [id, field] : fields) {
-        if (field.get_data_type() == DataType::VECTOR_ARRAY) {
-            const size_t words = field.is_element_nullable() ? 3 : 2;
-            scratch.fixed += sizeof(uint32_t);
-            scratch.per_row += words * sizeof(uint32_t);
-        } else if (field.get_data_type() == DataType::VECTOR_SPARSE_U32_F32) {
-            scratch.fixed += sizeof(uint64_t);
-            scratch.per_row += sizeof(uint64_t);
-        }
-    }
-    return scratch;
-}
 
 int64_t
 CellLoadingOverhead(int64_t bytes, bool has_array, int64_t scratch) {

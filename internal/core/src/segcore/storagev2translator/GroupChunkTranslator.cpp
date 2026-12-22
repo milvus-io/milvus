@@ -144,12 +144,7 @@ GroupChunkTranslator::GroupChunkTranslator(
             column_group_info.shard),
       use_mmap_(use_mmap),
       mmap_populate_(mmap_populate),
-      has_array_field_(std::any_of(field_metas_.begin(),
-                                   field_metas_.end(),
-                                   [](const auto& field) {
-                                       return field.second.get_data_type() ==
-                                              DataType::ARRAY;
-                                   })),
+      write_memory_(field_metas_, use_mmap),
       writeback_mode_(writeback_mode),
       load_priority_(load_priority) {
     AssertInfo(insert_files_.size() == row_group_meta_list_.size(),
@@ -230,9 +225,7 @@ GroupChunkTranslator::GroupChunkTranslator(
         meta_.num_rows_until_chunk_.push_back(cumulative_rows);
         meta_.chunk_memory_size_.push_back(cell_size);
     }
-    if (use_mmap_)
-        write_scratch_ = GetMmapWriteScratch(field_metas_);
-    const auto max_scratch = write_scratch_.Bytes(max_rows);
+    const auto max_scratch = write_memory_.MmapBytes(max_rows);
 
     if (!(meta_.num_rows_until_chunk_.back() == column_group_info_.row_count)) {
         ThrowInfo(
@@ -259,8 +252,8 @@ GroupChunkTranslator::GroupChunkTranslator(
         !meta_.chunk_memory_size_.empty()) {
         int64_t max_cell_sz = *std::max_element(
             meta_.chunk_memory_size_.begin(), meta_.chunk_memory_size_.end());
-        auto max_overhead_size =
-            CellLoadingOverhead(max_cell_sz, has_array_field_, max_scratch);
+        auto max_overhead_size = CellLoadingOverhead(
+            max_cell_sz, write_memory_.HasArray(), max_scratch);
         auto max_memory_runtime_unit =
             std::max(FieldDataLoadBatchTargetBytes(), max_overhead_size);
         auto max_file_runtime_unit =
@@ -302,15 +295,15 @@ CellSpec
 GroupChunkTranslator::BuildCellSpec(int64_t cid) const {
     auto [rg_start, rg_end] = meta_.get_row_group_range(cid);
     auto [file_idx, local_off] = GetFileAndRowGroupOffset(rg_start);
-    return {
-        cid,
-        file_idx,
-        static_cast<int64_t>(local_off),
-        static_cast<int64_t>(rg_end - rg_start),
-        meta_.chunk_memory_size_[cid],
-        CellLoadingOverhead(meta_.chunk_memory_size_[cid], has_array_field_),
-        write_scratch_.Bytes(meta_.num_rows_until_chunk_[cid + 1] -
-                             meta_.num_rows_until_chunk_[cid])};
+    return {cid,
+            file_idx,
+            static_cast<int64_t>(local_off),
+            static_cast<int64_t>(rg_end - rg_start),
+            meta_.chunk_memory_size_[cid],
+            CellLoadingOverhead(meta_.chunk_memory_size_[cid],
+                                write_memory_.HasArray()),
+            write_memory_.MmapBytes(meta_.num_rows_until_chunk_[cid + 1] -
+                                    meta_.num_rows_until_chunk_[cid])};
 }
 
 milvus::cachinglayer::LoadingResourceUsage
@@ -319,7 +312,7 @@ GroupChunkTranslator::estimated_loading_usage(
     const auto [cell_bytes, overhead_bytes] =
         EstimateCellLoadBytes(cids,
                               meta_.chunk_memory_size_,
-                              has_array_field_,
+                              write_memory_.HasArray(),
                               use_mmap_,
                               std::nullopt,
                               [this](auto cid) { return BuildCellSpec(cid); });
