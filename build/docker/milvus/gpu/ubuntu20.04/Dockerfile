@@ -10,12 +10,11 @@
 # or implied. See the License for the specific language governing permissions and limitations under the License.
 ARG MILVUS_BASE_IMAGE_REPO="milvusdb/milvus-base"
 ARG MILVUS_BASE_IMAGE_TAG="gpu-20230822-34f9067"
-FROM ghcr.io/astral-sh/uv:0.12.24 AS uv
+FROM ghcr.io/astral-sh/uv:0.13.17 AS uv
 FROM ${MILVUS_BASE_IMAGE_REPO}:${MILVUS_BASE_IMAGE_TAG}
 
 ARG MILVUS_RUNTIME_USER=milvus:milvus
 
-COPY --from=uv /uv /usr/local/bin/uv
 ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
 ENV UV_PYTHON_BIN_DIR=/usr/local/bin
 ENV PYTHON=python3.12
@@ -25,7 +24,8 @@ RUN apt-get update && \
     apt-get upgrade -y openssl libssl1.1 curl libcurl4 tar zlib1g libc6 libc-bin && \
     rm -rf /var/lib/apt/lists/*
 
-RUN uv --no-cache python install 3.12.13 && \
+RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
+    uv --no-cache python install 3.12.13 && \
     ln -s /usr/local/bin/python3.12 /usr/local/bin/python3 && \
     rm -rf /opt/uv/python/*/lib/python3.12/site-packages/pip* && \
     uv --no-cache pip install --python python3.12 --system --break-system-packages \
@@ -39,7 +39,8 @@ COPY --chown=milvus:milvus --chmod=774 ./configs/ /milvus/configs/
 
 COPY --chown=milvus:milvus --chmod=774 ./lib/ /milvus/lib/
 
-RUN uv --no-cache pip install --python python3.12 --system --break-system-packages \
+RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
+    uv --no-cache pip install --python python3.12 --system --break-system-packages \
         /milvus/lib/pyudf/milvus_pyudf_runtime-*.whl && \
     rm -rf /milvus/lib/pyudf
 
