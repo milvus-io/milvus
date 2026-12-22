@@ -336,6 +336,29 @@ class SparseFloatVectorChunkWriter : public ChunkWriterBase {
     std::vector<uint64_t> offsets_;
 };
 
+// Inspect the column group once, before any Arrow data is loaded.
+class ChunkWriteMemoryEstimate {
+ public:
+    ChunkWriteMemoryEstimate(
+        const std::unordered_map<FieldId, FieldMeta>& fields, bool use_mmap);
+
+    bool
+    HasArray() const noexcept {
+        return has_array_;
+    }
+
+    // Write buffers and row tables retained until the mmap write completes.
+    size_t
+    MmapBytes(size_t rows) const noexcept {
+        return fixed_bytes_ + rows * bytes_per_row_;
+    }
+
+ private:
+    size_t fixed_bytes_{0};
+    size_t bytes_per_row_{0};
+    bool has_array_{false};
+};
+
 // A reusable buffer that holds the raw chunk memory and its mmap guard.
 // This can be used to create multiple Chunk instances that share the same
 // underlying memory.

@@ -32,6 +32,7 @@
 #include "cachinglayer/Translator.h"
 #include "cachinglayer/Utils.h"
 #include "common/ChunkTarget.h"
+#include "common/ChunkWriter.h"
 #include "common/FieldMeta.h"
 #include "common/Schema.h"
 #include "common/GroupChunk.h"
@@ -267,8 +268,7 @@ class ManifestGroupTranslator
     GroupCTMeta meta_;
     bool use_mmap_;
     bool mmap_populate_;
-    bool has_array_field_{false};
-    MmapWriteScratch write_scratch_;
+    const ChunkWriteMemoryEstimate write_memory_;
     std::string mmap_dir_path_;
     MmapChunkWritebackMode writeback_mode_;
     milvus::proto::common::LoadPriority load_priority_{

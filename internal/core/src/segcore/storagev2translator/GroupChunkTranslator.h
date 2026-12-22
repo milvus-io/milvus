@@ -23,6 +23,7 @@
 #include "cachinglayer/Translator.h"
 #include "cachinglayer/Utils.h"
 #include "common/ChunkTarget.h"
+#include "common/ChunkWriter.h"
 #include "milvus-storage/common/metadata.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "mmap/Types.h"
@@ -136,8 +137,7 @@ class GroupChunkTranslator
     GroupCTMeta meta_;
     bool use_mmap_;
     bool mmap_populate_;
-    bool has_array_field_{false};
-    MmapWriteScratch write_scratch_;
+    const ChunkWriteMemoryEstimate write_memory_;
     MmapChunkWritebackMode writeback_mode_;
     milvus::proto::common::LoadPriority load_priority_{
         milvus::proto::common::LoadPriority::HIGH};

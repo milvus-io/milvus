@@ -25,11 +25,8 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
-
-#include "common/FieldMeta.h"
 
 #include "folly/coro/Task.h"
 #include "common/Channel.h"
@@ -117,20 +114,6 @@ FieldDataLoadBatchSplitTargetBytes();
 
 int64_t
 FieldDataReadWindowBytes();
-
-// Cells finalize serially within each batch or window.
-struct MmapWriteScratch {
-    size_t fixed = 0;
-    size_t per_row = 0;
-
-    size_t
-    Bytes(size_t rows) const {
-        return fixed + per_row * rows;
-    }
-};
-
-MmapWriteScratch
-GetMmapWriteScratch(const std::unordered_map<FieldId, FieldMeta>& fields);
 
 // Includes ARRAY preparation and optionally the per-batch write buffers.
 int64_t

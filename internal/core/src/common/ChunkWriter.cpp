@@ -20,6 +20,7 @@
 #include <ranges>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -635,6 +636,27 @@ SparseFloatVectorChunkWriter::WriteToTarget(
     target->WriteView(offsets.data(), offsets.size() * sizeof(uint64_t));
     for (auto range : ranges) {
         target->WriteView(range.data(), range.size());
+    }
+}
+
+ChunkWriteMemoryEstimate::ChunkWriteMemoryEstimate(
+    const std::unordered_map<FieldId, FieldMeta>& fields, bool use_mmap)
+    : fixed_bytes_(use_mmap ? storage::FileWriter::kMaxChunkBufferBytes : 0) {
+    for (const auto& [id, field] : fields) {
+        const auto type = field.get_data_type();
+        if (type == DataType::ARRAY) {
+            has_array_ = true;
+            if (!use_mmap)
+                break;
+        } else if (use_mmap && type == DataType::VECTOR_ARRAY) {
+            // Offset and length per row, plus logical lengths for nullable elements.
+            fixed_bytes_ += sizeof(uint32_t);
+            bytes_per_row_ +=
+                (field.is_element_nullable() ? 3 : 2) * sizeof(uint32_t);
+        } else if (use_mmap && type == DataType::VECTOR_SPARSE_U32_F32) {
+            fixed_bytes_ += sizeof(uint64_t);
+            bytes_per_row_ += sizeof(uint64_t);
+        }
     }
 }
 
