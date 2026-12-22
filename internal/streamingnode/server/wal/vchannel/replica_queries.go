@@ -58,8 +58,11 @@ type queryChannel struct {
 	// A non-nil request is waiting for an admissible DataVersion.
 	refs map[qviews.QueryViewKey]*snview.AcquireResource
 
-	// SplitSource cross-PChannel shadow growing state (guarded by q.mu).
+	// SplitSource cross-PChannel shadow growing state (guarded by splitMu;
+	// leaf lock never held across follower Close() or manager locks).
+	splitMu           sync.Mutex
 	splitSource       *viewpb.SplitSource
+	latestSwitchTick  uint64
 	splitFollower     *splitSourceFollower
 	sealedBySplitView map[int64]qviews.DataVersion
 }
@@ -147,7 +150,7 @@ func (q *ReplicaQueries) Acquire(req snview.AcquireResource) {
 		}
 		q.active.Insert(vc, ch)
 	}
-	q.updateSplitSourceLocked(ch, &req)
+	q.updateSplitSource(ch, &req)
 	q.admitLocked(ch, &req)
 }
 
@@ -212,8 +215,10 @@ func (q *ReplicaQueries) Release(req snview.ReleaseResource) {
 		var closeFollower *splitSourceFollower
 		q.mu.Lock()
 		if current, _ := q.active.Get(req.Key.ShardID.VChannel); current == ch && len(ch.refs) == 0 {
+			ch.splitMu.Lock()
 			closeFollower = ch.splitFollower
 			ch.splitFollower = nil
+			ch.splitMu.Unlock()
 			q.active.Remove(req.Key.ShardID.VChannel)
 		}
 		q.mu.Unlock()
@@ -253,8 +258,12 @@ func (q *ReplicaQueries) Close() {
 	})
 	q.mu.Unlock()
 	for _, ch := range active {
-		if ch.splitFollower != nil {
-			ch.splitFollower.Close()
+		ch.splitMu.Lock()
+		closeFollower := ch.splitFollower
+		ch.splitFollower = nil
+		ch.splitMu.Unlock()
+		if closeFollower != nil {
+			closeFollower.Close()
 		}
 		ch.resources.Close()
 	}
@@ -468,6 +477,9 @@ func (q *ReplicaQueries) installReplicaViewLocked(ctx context.Context, meta *vie
 		return q.captureReadSchema(ctx, m, cb) == nil
 	}
 	install(view)
+	if scope == captureGrowing {
+		q.startSplitSourceFollower(meta)
+	}
 	return nil
 }
 

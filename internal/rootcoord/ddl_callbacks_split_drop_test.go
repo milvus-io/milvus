@@ -31,11 +31,11 @@ import (
 
 type dropSplitRecorder struct {
 	SplitCoordinator
-	beginCalls int
-	beginErr   error
-	collection int64
-	ticks      map[string]uint64
-	err        error
+	beginCalls    int
+	completeCalls int
+	beginErr      error
+	collection    int64
+	err           error
 }
 
 func (r *dropSplitRecorder) BeginDroppedShardSplit(_ context.Context, collection int64) error {
@@ -44,14 +44,15 @@ func (r *dropSplitRecorder) BeginDroppedShardSplit(_ context.Context, collection
 	return r.beginErr
 }
 
-func (r *dropSplitRecorder) CompleteDroppedShardSplit(_ context.Context, collection int64, ticks map[string]uint64) error {
-	r.collection, r.ticks = collection, ticks
+func (r *dropSplitRecorder) CompleteDroppedShardSplit(_ context.Context, collection int64) error {
+	r.completeCalls++
+	r.collection = collection
 	return r.err
 }
 
 func TestDropSplitUsesEachLocalWALResult(t *testing.T) {
 	core := newTestCore(withValidMixCoord(), withValidProxyManager(), withTsoAllocator(withOkTso(t)))
-	pending := merr.WrapErrServiceUnavailableMsg("seed receipt has not been persisted")
+	pending := merr.WrapErrServiceUnavailableMsg("split task cleanup failed")
 	split := &dropSplitRecorder{err: pending}
 	core.SetSplitCoordinator(split)
 	callback := &DDLCallback{Core: core}
@@ -73,16 +74,17 @@ func TestDropSplitUsesEachLocalWALResult(t *testing.T) {
 	require.ErrorIs(t, err, beforeSave)
 	require.Zero(t, split.beginCalls)
 
-	// Once journalled, both preemption and final receipt failures surface
+	// Once journalled, both preemption and final cleanup failures surface
 	// from the replayable callback and are retried before Drop completes.
 	split.beginErr = beforeSave
 	require.ErrorIs(t, callback.dropCollectionV1AckCallback(t.Context(), result), beforeSave)
-	require.Nil(t, split.ticks)
+	require.Zero(t, split.completeCalls)
 	split.beginErr = nil
 	require.ErrorIs(t, callback.dropCollectionV1AckCallback(t.Context(), result), pending)
 	require.EqualValues(t, 19, split.collection)
-	require.Equal(t, map[string]uint64{channels[0]: 51, channels[1]: 49, channels[2]: 92}, split.ticks)
+	require.Equal(t, 1, split.completeCalls)
 	split.err = nil
 	require.NoError(t, callback.dropCollectionV1AckCallback(t.Context(), result))
 	require.Equal(t, 3, split.beginCalls)
+	require.Equal(t, 2, split.completeCalls)
 }

@@ -10,7 +10,7 @@ import (
 	featureusage "github.com/milvus-io/milvus/internal/featureusage"
 	metacache "github.com/milvus-io/milvus/internal/metacache"
 	model "github.com/milvus-io/milvus/internal/metastore/model"
-	etcdpb "github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	datapb "github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	internalpb "github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	messagespb "github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	message "github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -410,9 +410,9 @@ func (_c *IMetaTable_AlterRole_Call) RunAndReturn(run func(context.Context, stri
 	return _c
 }
 
-// ApplySplitRouting provides a mock function with given fields: ctx, collectionID, source, image, ts
-func (_m *IMetaTable) ApplySplitRouting(ctx context.Context, collectionID int64, source string, image *etcdpb.ShardRoutingImage, ts uint64) (*metacache.CollectionInfo, error) {
-	ret := _m.Called(ctx, collectionID, source, image, ts)
+// ApplySplitRouting provides a mock function with given fields: ctx, collectionID, state, source, targets, ts
+func (_m *IMetaTable) ApplySplitRouting(ctx context.Context, collectionID int64, state datapb.ShardSplitTaskState, source string, targets []string, ts uint64) (*metacache.CollectionInfo, error) {
+	ret := _m.Called(ctx, collectionID, state, source, targets, ts)
 
 	if len(ret) == 0 {
 		panic("no return value specified for ApplySplitRouting")
@@ -420,19 +420,19 @@ func (_m *IMetaTable) ApplySplitRouting(ctx context.Context, collectionID int64,
 
 	var r0 *metacache.CollectionInfo
 	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context, int64, string, *etcdpb.ShardRoutingImage, uint64) (*metacache.CollectionInfo, error)); ok {
-		return rf(ctx, collectionID, source, image, ts)
+	if rf, ok := ret.Get(0).(func(context.Context, int64, datapb.ShardSplitTaskState, string, []string, uint64) (*metacache.CollectionInfo, error)); ok {
+		return rf(ctx, collectionID, state, source, targets, ts)
 	}
-	if rf, ok := ret.Get(0).(func(context.Context, int64, string, *etcdpb.ShardRoutingImage, uint64) *metacache.CollectionInfo); ok {
-		r0 = rf(ctx, collectionID, source, image, ts)
+	if rf, ok := ret.Get(0).(func(context.Context, int64, datapb.ShardSplitTaskState, string, []string, uint64) *metacache.CollectionInfo); ok {
+		r0 = rf(ctx, collectionID, state, source, targets, ts)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(*metacache.CollectionInfo)
 		}
 	}
 
-	if rf, ok := ret.Get(1).(func(context.Context, int64, string, *etcdpb.ShardRoutingImage, uint64) error); ok {
-		r1 = rf(ctx, collectionID, source, image, ts)
+	if rf, ok := ret.Get(1).(func(context.Context, int64, datapb.ShardSplitTaskState, string, []string, uint64) error); ok {
+		r1 = rf(ctx, collectionID, state, source, targets, ts)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -448,16 +448,17 @@ type IMetaTable_ApplySplitRouting_Call struct {
 // ApplySplitRouting is a helper method to define mock.On call
 //   - ctx context.Context
 //   - collectionID int64
+//   - state datapb.ShardSplitTaskState
 //   - source string
-//   - image *etcdpb.ShardRoutingImage
+//   - targets []string
 //   - ts uint64
-func (_e *IMetaTable_Expecter) ApplySplitRouting(ctx interface{}, collectionID interface{}, source interface{}, image interface{}, ts interface{}) *IMetaTable_ApplySplitRouting_Call {
-	return &IMetaTable_ApplySplitRouting_Call{Call: _e.mock.On("ApplySplitRouting", ctx, collectionID, source, image, ts)}
+func (_e *IMetaTable_Expecter) ApplySplitRouting(ctx interface{}, collectionID interface{}, state interface{}, source interface{}, targets interface{}, ts interface{}) *IMetaTable_ApplySplitRouting_Call {
+	return &IMetaTable_ApplySplitRouting_Call{Call: _e.mock.On("ApplySplitRouting", ctx, collectionID, state, source, targets, ts)}
 }
 
-func (_c *IMetaTable_ApplySplitRouting_Call) Run(run func(ctx context.Context, collectionID int64, source string, image *etcdpb.ShardRoutingImage, ts uint64)) *IMetaTable_ApplySplitRouting_Call {
+func (_c *IMetaTable_ApplySplitRouting_Call) Run(run func(ctx context.Context, collectionID int64, state datapb.ShardSplitTaskState, source string, targets []string, ts uint64)) *IMetaTable_ApplySplitRouting_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(int64), args[2].(string), args[3].(*etcdpb.ShardRoutingImage), args[4].(uint64))
+		run(args[0].(context.Context), args[1].(int64), args[2].(datapb.ShardSplitTaskState), args[3].(string), args[4].([]string), args[5].(uint64))
 	})
 	return _c
 }
@@ -467,7 +468,7 @@ func (_c *IMetaTable_ApplySplitRouting_Call) Return(_a0 *metacache.CollectionInf
 	return _c
 }
 
-func (_c *IMetaTable_ApplySplitRouting_Call) RunAndReturn(run func(context.Context, int64, string, *etcdpb.ShardRoutingImage, uint64) (*metacache.CollectionInfo, error)) *IMetaTable_ApplySplitRouting_Call {
+func (_c *IMetaTable_ApplySplitRouting_Call) RunAndReturn(run func(context.Context, int64, datapb.ShardSplitTaskState, string, []string, uint64) (*metacache.CollectionInfo, error)) *IMetaTable_ApplySplitRouting_Call {
 	_c.Call.Return(run)
 	return _c
 }

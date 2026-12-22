@@ -117,12 +117,11 @@ func (r *delayedSplitReadResolver) RefreshVChannels(context.Context, int64) ([]s
 }
 
 func TestReadWaitsForDelayedSplitReadTopologyPublication(t *testing.T) {
-	origBase, origMax, origWait := splitReadTopologyBaseDelay, splitReadTopologyMaxDelay, splitReadTopologyMaxWait
+	origBase, origMax := splitReadTopologyBaseDelay, splitReadTopologyMaxDelay
 	splitReadTopologyBaseDelay = time.Millisecond
 	splitReadTopologyMaxDelay = 2 * time.Millisecond
-	splitReadTopologyMaxWait = 2 * time.Second
 	t.Cleanup(func() {
-		splitReadTopologyBaseDelay, splitReadTopologyMaxDelay, splitReadTopologyMaxWait = origBase, origMax, origWait
+		splitReadTopologyBaseDelay, splitReadTopologyMaxDelay = origBase, origMax
 	})
 
 	var sourcePlans atomic.Int32

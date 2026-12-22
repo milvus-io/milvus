@@ -58,7 +58,7 @@ var _ IMetaTable = &mockMetaTable{}
 
 // TODO: remove mockMetaTable, use mockery instead
 type mockMetaTable struct {
-	ApplySplitRoutingFunc func(ctx context.Context, collectionID int64, source string, image *pb.ShardRoutingImage, ts uint64) (*metacache.CollectionInfo, error)
+	ApplySplitRoutingFunc func(ctx context.Context, collectionID int64, state datapb.ShardSplitTaskState, source string, targets []string, ts uint64) (*metacache.CollectionInfo, error)
 	IMetaTable
 	ListDatabasesFunc                func(ctx context.Context, ts Timestamp) ([]*model.Database, error)
 	ListCollectionsFunc              func(ctx context.Context, ts Timestamp) ([]*model.Collection, error)
@@ -945,6 +945,6 @@ func withStorage(s storage.ChunkManager) Opt {
 	}
 }
 
-func (m mockMetaTable) ApplySplitRouting(ctx context.Context, collectionID int64, source string, image *pb.ShardRoutingImage, ts uint64) (*metacache.CollectionInfo, error) {
-	return m.ApplySplitRoutingFunc(ctx, collectionID, source, image, ts)
+func (m mockMetaTable) ApplySplitRouting(ctx context.Context, collectionID int64, state datapb.ShardSplitTaskState, source string, targets []string, ts uint64) (*metacache.CollectionInfo, error) {
+	return m.ApplySplitRoutingFunc(ctx, collectionID, state, source, targets, ts)
 }

@@ -14,7 +14,6 @@ import (
 var (
 	splitReadTopologyBaseDelay = 20 * time.Millisecond
 	splitReadTopologyMaxDelay  = 200 * time.Millisecond
-	splitReadTopologyMaxWait   = 30 * time.Second
 )
 
 // Every collection attempt uses one immutable channel list and one reducer.
@@ -72,25 +71,19 @@ func refreshReadTopology(ctx context.Context) error {
 
 // waitReadTopologyChange waits for RootCoord to publish the replacement read
 // channels after a split source raises RetireReadFence. Polling RefreshVChannels
-// with backoff keeps reads from exhausting shard maxRetries during the window
-// between source SwitchShardSplit append and broadcast ack publication.
+// with backoff until topology changes, refresh fails, or ctx expires keeps reads
+// from re-entering the permanently fenced source and exhausting shard maxRetries.
 func waitReadTopologyChange(ctx context.Context) error {
 	topology, _ := ctx.Value(readTopologyKey{}).(*readTopology)
 	if topology == nil {
 		return nil
 	}
-	deadline := time.Now().Add(splitReadTopologyMaxWait)
 	delay := splitReadTopologyBaseDelay
 	for {
 		if err := refreshReadTopology(ctx); err != nil {
 			return err
 		}
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return nil
-		}
-		sleep := min(delay, remaining)
-		timer := time.NewTimer(sleep)
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
