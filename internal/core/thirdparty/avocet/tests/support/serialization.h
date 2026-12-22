@@ -14,8 +14,8 @@ Result<void>
 EmitComponents(const BuildResult<Key>& built,
                const inverted::ComponentWriter& writer,
                milvus::OpContext* context) {
-    return avocet::detail::Capture([&] {
-        inverted::detail::BuildSerializer<Key> serializer(
+    return avocet::internal::Capture([&] {
+        inverted::internal::BuildSerializer<Key> serializer(
             dynamic_cast<const InvertedIndexBuildResult<Key>&>(built), context);
         serializer.Write(writer);
     });
@@ -24,8 +24,8 @@ EmitComponents(const BuildResult<Key>& built,
 template <ScalarKey Key>
 Result<Properties>
 DescribeBuild(const BuildResult<Key>& built) {
-    return avocet::detail::Capture([&] {
-        inverted::detail::BuildSerializer<Key> serializer(
+    return avocet::internal::Capture([&] {
+        inverted::internal::BuildSerializer<Key> serializer(
             dynamic_cast<const InvertedIndexBuildResult<Key>&>(built), nullptr);
         return serializer.Metadata(false);
     });

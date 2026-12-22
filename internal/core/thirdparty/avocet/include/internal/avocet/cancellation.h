@@ -7,7 +7,7 @@
 #include "common/OpContext.h"
 #include <folly/CPortability.h>
 
-namespace avocet::detail {
+namespace avocet::internal {
 
 // Keep exception construction out of callers' hot cancellation checks.
 [[noreturn]] FOLLY_NOINLINE inline void
@@ -16,7 +16,7 @@ ThrowCancelled() {
                                "Avocet operation cancelled");
 }
 
-}  // namespace avocet::detail
+}  // namespace avocet::internal
 
 namespace avocet {
 
@@ -24,7 +24,7 @@ namespace avocet {
 inline void
 CheckCancelled(const milvus::OpContext* context) {
     if (context && context->cancellation_token.isCancellationRequested()) {
-        detail::ThrowCancelled();
+        internal::ThrowCancelled();
     }
 }
 

@@ -9,7 +9,7 @@
 #include <string_view>
 #include <system_error>
 
-namespace avocet::detail {
+namespace avocet::internal {
 
 /** @brief Parse a complete decimal integer within the range of Integer. */
 template <std::integral Integer>
@@ -39,4 +39,4 @@ ParseBool(std::string_view text) noexcept {
     return std::nullopt;
 }
 
-}  // namespace avocet::detail
+}  // namespace avocet::internal

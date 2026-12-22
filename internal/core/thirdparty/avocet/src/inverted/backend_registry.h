@@ -11,7 +11,7 @@
 #include "avocet/inverted/backend.h"
 #include "common/EasyAssert.h"
 
-namespace avocet::inverted::detail {
+namespace avocet::inverted::internal {
 
 [[noreturn]] inline void
 InvalidBackend(const char* message) {
@@ -53,4 +53,4 @@ Registry() {
     return *registry;
 }
 
-}  // namespace avocet::inverted::detail
+}  // namespace avocet::inverted::internal

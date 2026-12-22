@@ -12,7 +12,7 @@ namespace avocet {
 
 Result<std::shared_ptr<const FileKey>>
 FileKey::FromBytes(std::string_view bytes) noexcept {
-    return detail::Capture([&] {
+    return internal::Capture([&] {
         if (bytes.size() != 16 && bytes.size() != 24 && bytes.size() != 32)
             throw milvus::SegcoreError(milvus::ConfigInvalid,
                                        "Invalid Avocet file key length");

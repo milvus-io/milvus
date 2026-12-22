@@ -64,7 +64,7 @@ Classify(milvus::ErrorCode code) noexcept {
 }  // namespace
 
 folly::Unexpected<Status>
-detail::CurrentFailure() noexcept {
+internal::CurrentFailure() noexcept {
     try {
         throw;
     } catch (const milvus::SegcoreError& e) {

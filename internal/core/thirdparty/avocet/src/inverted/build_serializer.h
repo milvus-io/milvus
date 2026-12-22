@@ -5,7 +5,7 @@
 
 #include "avocet/inverted/backend.h"
 
-namespace avocet::inverted::detail {
+namespace avocet::inverted::internal {
 
 // One attempt owns the build's write guard until the file and metadata are
 // complete. Unwinding releases it so a fresh stream can be used for a retry.
@@ -29,4 +29,4 @@ class BuildSerializer {
     milvus::OpContext* context_;
 };
 
-}  // namespace avocet::inverted::detail
+}  // namespace avocet::inverted::internal

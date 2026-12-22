@@ -32,7 +32,7 @@ template <ScalarKey Key>
 Result<void>
 Searcher<Key>::Search(const Query<Key>& query,
                       BitmapCollector collector) noexcept {
-    return avocet::detail::Capture([&] {
+    return avocet::internal::Capture([&] {
         avocet::CheckCancelled(context_);
         CheckOutput(collector, rows_);
         DoSearch(query, collector);
@@ -43,7 +43,7 @@ template <ScalarKey Key>
 Result<uint64_t>
 Searcher<Key>::Search(const Query<Key>& query,
                       std::same_as<CountCollector> auto) noexcept {
-    return avocet::detail::Capture([&] {
+    return avocet::internal::Capture([&] {
         avocet::CheckCancelled(context_);
         return DoCount(query);
     });
@@ -62,7 +62,7 @@ CheckRequest(const milvus::OpContext* context,
              const folly::CancellationToken& token) {
     avocet::CheckCancelled(context);
     if (token.isCancellationRequested())
-        detail::ThrowCancelled();
+        internal::ThrowCancelled();
 }
 }  // namespace
 
@@ -77,7 +77,7 @@ Searcher<Key>::SearchAsync(Query<Key> query, BitmapCollector collector) & {
         CheckRequest(context_, token);
         co_return folly::unit;
     } catch (...) {
-        co_return avocet::detail::CurrentFailure();
+        co_return avocet::internal::CurrentFailure();
     }
 }
 
@@ -92,7 +92,7 @@ Searcher<Key>::SearchAsync(Query<Key> query,
         CheckRequest(context_, token);
         co_return count;
     } catch (...) {
-        co_return avocet::detail::CurrentFailure();
+        co_return avocet::internal::CurrentFailure();
     }
 }
 

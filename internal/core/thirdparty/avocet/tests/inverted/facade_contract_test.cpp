@@ -11,6 +11,7 @@
 
 #include <folly/coro/BlockingWait.h>
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <array>
 #include <exception>
 #include <arrow/api.h>
@@ -221,7 +222,8 @@ TEST(AvocetBuildResult, SerializationGuardsReleaseOnFailure) {
     Built<int64_t> built(state);
     milvus::MemoryOutputStream output;
     {
-        inverted::detail::BuildSerializer<int64_t> in_progress(built, nullptr);
+        inverted::internal::BuildSerializer<int64_t> in_progress(built,
+                                                                 nullptr);
         EXPECT_FALSE(built.WriteTo(output, nullptr));
         EXPECT_FALSE(std::move(built).IntoIndex(nullptr));
         EXPECT_TRUE(built.IsUsable());
@@ -538,7 +540,8 @@ CheckAppendFailures(const Properties& options, State& state) {
 TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     auto state = std::make_shared<State>();
     auto backend = std::make_shared<Backend<int64_t>>(state);
-    inverted::detail::RegisterInvertedBackend<int64_t>("contract-test", backend)
+    inverted::internal::RegisterInvertedBackend<int64_t>("contract-test",
+                                                         backend)
         .value();
     // The last owner of a duplicate can reenter registration on destruction.
     const std::string long_name(80, 'x');
@@ -546,17 +549,17 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     auto rejected = std::shared_ptr<Backend<int64_t>>(
         new Backend<int64_t>(state), [&](Backend<int64_t>* ptr) {
             delete ptr;
-            reentered = inverted::detail::RegisterInvertedBackend<int64_t>(
+            reentered = inverted::internal::RegisterInvertedBackend<int64_t>(
                             long_name, backend)
                             .hasValue();
         });
-    EXPECT_FALSE(inverted::detail::RegisterInvertedBackend<int64_t>(
+    EXPECT_FALSE(inverted::internal::RegisterInvertedBackend<int64_t>(
         "contract-test", std::move(rejected)));
     EXPECT_TRUE(reentered);
     EXPECT_FALSE(
-        inverted::detail::RegisterInvertedBackend<int64_t>("", backend));
+        inverted::internal::RegisterInvertedBackend<int64_t>("", backend));
     EXPECT_FALSE(
-        inverted::detail::RegisterInvertedBackend<int64_t>("null", nullptr));
+        inverted::internal::RegisterInvertedBackend<int64_t>("null", nullptr));
 
     const avocet::Properties options{{"index_type", "INVERTED"},
                                      {"inverted_backend", "contract-test"},
@@ -576,7 +579,7 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     EXPECT_EQ(state->build, options);
     EXPECT_FALSE((InvertedIndexBuilder<int64_t>::Create({.row_count = 0})));
     EXPECT_FALSE(
-        inverted::detail::RegisterInvertedBackend<int64_t>("late", backend));
+        inverted::internal::RegisterInvertedBackend<int64_t>("late", backend));
     EXPECT_FALSE((InvertedIndexBuilder<int64_t>::Create(
         {.row_count = 0, .options = {{"inverted_backend", "unknown"}}})));
 
@@ -985,7 +988,15 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
             },
             nullptr)
             .value();
-        EXPECT_EQ(output.Tell(), validity ? 17u : 0u);
+        if (validity) {
+            std::array<uint8_t, 17> expected{
+                'A', 'V', 'V', 'A', 'L', 'I', 'D', 1};
+            expected[8] = 2;      // Row count, little endian.
+            expected[16] = 0x03;  // Both rows are valid.
+            EXPECT_TRUE(std::ranges::equal(expected, output.GetData()));
+        } else {
+            EXPECT_EQ(output.Tell(), 0u);
+        }
         expect_code(std::move(*built).IntoIndex(&cancelled),
                     milvus::FollyCancel);
         ASSERT_TRUE(storage.IsUsable());
@@ -1083,7 +1094,7 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     EXPECT_EQ(state->indexes, 0);
 
     auto text_state = std::make_shared<State>();
-    inverted::detail::RegisterInvertedBackend<Utf8>(
+    inverted::internal::RegisterInvertedBackend<Utf8>(
         "contract-test", std::make_shared<Backend<Utf8>>(text_state))
         .value();
     CheckDeviceBuffers(options, *text_state);
@@ -1199,7 +1210,7 @@ template <ScalarKey Key, typename ArrowBuilder, typename Value>
 void
 CheckScalarInput(Value value) {
     auto state = std::make_shared<State>();
-    inverted::detail::RegisterInvertedBackend<Key>(
+    inverted::internal::RegisterInvertedBackend<Key>(
         "default", std::make_shared<Backend<Key>>(state))
         .value();
     auto builder = InvertedIndexBuilder<Key>::Create({.row_count = 1}).value();

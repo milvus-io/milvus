@@ -5,7 +5,7 @@
 
 #include "capture.h"
 
-namespace avocet::inverted::detail {
+namespace avocet::inverted::internal {
 
 template <ScalarKey Key>
 void
@@ -27,7 +27,7 @@ Result<void>
 RegisterInvertedBackend(
     std::string id,
     std::shared_ptr<const InvertedBackend<Key>> backend) noexcept {
-    return avocet::detail::Capture(
+    return avocet::internal::Capture(
         [&] { Registry<Key>().Register(std::move(id), std::move(backend)); });
 }
 
@@ -47,4 +47,4 @@ AVOCET_INSTANTIATE_REGISTRATION(Utf8);
 
 #undef AVOCET_INSTANTIATE_REGISTRATION
 
-}  // namespace avocet::inverted::detail
+}  // namespace avocet::inverted::internal

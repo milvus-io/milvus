@@ -5,7 +5,7 @@
 
 #include "avocet/cancellation.h"
 
-namespace avocet::inverted::detail {
+namespace avocet::inverted::internal {
 namespace {
 [[noreturn]] void
 MissingStorage(milvus::OpContext* context) {
@@ -51,4 +51,4 @@ ReadInfoAsync(Components source, milvus::OpContext* context) {
     co_return ReadInfo(source, context);
 }
 
-}  // namespace avocet::inverted::detail
+}  // namespace avocet::inverted::internal

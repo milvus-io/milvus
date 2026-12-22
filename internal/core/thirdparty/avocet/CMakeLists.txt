@@ -18,8 +18,7 @@ add_library(avocet STATIC
     src/status.cpp
     src/searcher.cpp
     src/validity.cpp
-    src/inverted/inverted_index.cpp
-    src/inverted/row_validity.cpp)
+    src/inverted/inverted_index.cpp)
 add_library(avocet::avocet ALIAS avocet)
 
 target_link_libraries(avocet PRIVATE OpenSSL::Crypto)

@@ -13,10 +13,10 @@
 #include "avocet/inverted_index.h"
 
 namespace avocet::inverted {
-namespace detail {
+namespace internal {
 template <ScalarKey Key>
 class BuildSerializer;
-}  // namespace detail
+}  // namespace internal
 
 /** @brief The ranges available to an inverted backend. */
 struct Components {
@@ -96,14 +96,14 @@ class InvertedBackend {
               milvus::OpContext* context) const = 0;
 };
 
-namespace detail {
+namespace internal {
 // In-tree backends register before the first build, estimate or open for Key.
 template <ScalarKey Key>
 [[nodiscard]] Result<void>
 RegisterInvertedBackend(
     std::string id,
     std::shared_ptr<const InvertedBackend<Key>> backend) noexcept;
-}  // namespace detail
+}  // namespace internal
 
 }  // namespace avocet::inverted
 
@@ -148,12 +148,12 @@ class InvertedIndexBuildResult : public BuildResult<Key> {
 
  private:
     friend class InvertedIndexBuilder<Key>;
-    friend class inverted::detail::BuildSerializer<Key>;
+    friend class inverted::internal::BuildSerializer<Key>;
 
     void
     CheckUsable() const;
 
-    std::unique_ptr<inverted::detail::RowValidity> validity_;
+    std::unique_ptr<internal::RowValidity> validity_;
     bool usable_ = true;
     mutable std::atomic_flag writing_{};
 };

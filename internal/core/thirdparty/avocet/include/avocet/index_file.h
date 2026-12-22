@@ -21,10 +21,6 @@ class OutputStream;
 
 namespace avocet {
 
-namespace detail {
-class FileCipher;
-}
-
 /** @brief A file key resolved by the caller's key service.
  * Supply a fresh random key per artifact. The caller owns and clears the
  * original bytes and persists the wrapped key separately from the index.
@@ -40,7 +36,6 @@ class FileKey final {
     operator=(const FileKey&) = delete;
 
  private:
-    friend class detail::FileCipher;
     explicit FileKey(std::string_view bytes) noexcept;
     std::array<uint8_t, 32> bytes_{};
     std::size_t size_;

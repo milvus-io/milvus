@@ -8,7 +8,7 @@
 
 #include "avocet/result.h"
 
-namespace avocet::detail {
+namespace avocet::internal {
 
 // Called only from a catch handler, including after a suspended operation.
 [[nodiscard]] folly::Unexpected<Status>
@@ -29,4 +29,4 @@ Capture(F&& run) noexcept -> Result<std::invoke_result_t<F>> {
     }
 }
 
-}  // namespace avocet::detail
+}  // namespace avocet::internal

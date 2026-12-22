@@ -12,9 +12,9 @@
 
 namespace avocet {
 
-namespace inverted::detail {
+namespace internal {
 class RowValidity;
-}  // namespace inverted::detail
+}  // namespace internal
 
 template <ScalarKey Key>
 class InvertedIndex;
@@ -91,8 +91,13 @@ class InvertedIndex : public Index<Key>,
                      const SearchConfig& config) const = 0;
 
  private:
-    friend class inverted::detail::RowValidity;
-    std::unique_ptr<inverted::detail::RowValidity> validity_;
+    friend class InvertedIndexBuildResult<Key>;
+
+    static std::shared_ptr<InvertedIndex>
+    AttachValidity(std::shared_ptr<InvertedIndex> index,
+                   std::unique_ptr<internal::RowValidity> validity);
+
+    std::unique_ptr<internal::RowValidity> validity_;
 };
 
 /** @brief Sequential row ingestion with shared validation and recovery rules. */
@@ -142,7 +147,7 @@ class InvertedIndexBuilder : public IndexBuilder<Key> {
     DoFinish(milvus::OpContext* context) && = 0;
 
  private:
-    std::unique_ptr<inverted::detail::RowValidity> validity_;
+    std::unique_ptr<internal::RowValidity> validity_;
     uint64_t remaining_rows_;
     bool with_positions_;
     bool usable_ = true;

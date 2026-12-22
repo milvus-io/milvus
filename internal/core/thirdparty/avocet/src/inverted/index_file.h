@@ -13,7 +13,7 @@ namespace milvus {
 struct OpContext;
 }
 
-namespace avocet::inverted::detail {
+namespace avocet::inverted::internal {
 
 LoadingResourceUsage
 FileOverhead(std::string_view format);
@@ -36,4 +36,4 @@ ReadInfo(const Components& source, milvus::OpContext* context);
 folly::coro::Task<InvertedIndexInfo>
 ReadInfoAsync(Components source, milvus::OpContext* context);
 
-}  // namespace avocet::inverted::detail
+}  // namespace avocet::inverted::internal
