@@ -1627,7 +1627,8 @@ TEST(SealedLazyIndexSlot, MRLRefinementRetainsViewAcrossDeferredLoading) {
             };
         };
         IndexInventory inventory;
-        const auto registration = MakeSealedIndexRegistration(info);
+        const auto registration =
+            MakeSealedIndexRegistration(info).registration;
         if (lazy) {
             PrepareLazySealedIndexSlot(info, view);
             inventory.Register(std::make_shared<IndexInventory::Entry>(
