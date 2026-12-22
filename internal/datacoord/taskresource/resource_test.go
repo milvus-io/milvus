@@ -883,8 +883,8 @@ func TestImportNodeMemoryShare(t *testing.T) {
 	paramtable.Get().Save(key, "120")
 	assert.InDelta(t, 0.1, ImportNodeMemoryShare(), 1e-9)
 
-	// Snapshot admission applies the same V2 multiplier to the allocator share.
-	assert.InDelta(t, 0.3, ImportTaskNodeMemoryShare(), 1e-9)
+	// Snapshot admission applies the shared import factor to the allocator share.
+	assert.InDelta(t, 0.2, ImportTaskNodeMemoryShare(), 1e-9)
 }
 
 func TestCompactionReaderMemoryStreamingBatches(t *testing.T) {

@@ -552,6 +552,8 @@ func TestSnapshotPreparationBoundedAndCanceled(t *testing.T) {
 		return nil, ctx.Err()
 	}).Build()
 	defer read.UnPatch()
+	size := mockey.Mock((*sourceCM).Size).Return(int64(1<<20), nil).Build()
+	defer size.UnPatch()
 	options := append(SnapshotImportTestOptions(), &commonpb.KeyValuePair{Key: importutilv2.SnapshotSourceURI, Value: "s3://source/root/snapshots/1/metadata/2.json"},
 		&commonpb.KeyValuePair{Key: importutilv2.SnapshotLayout, Value: "referenced"})
 	m := NewMetaForTest(nil)
