@@ -7112,11 +7112,199 @@ func TestDroppedSegmentGCDefaultBatchSizeAndSlowdownWiring(t *testing.T) {
 	gc := NewGarbageCollector(nil, nil, GcOption{Cli: cm})
 	defer gc.Close()
 	require.NotNil(t, gc.Option.removalLimit)
+	require.NotNil(t, gc.Option.prefixListLimit)
+	assert.NotSame(t, gc.Option.prefixListLimit, gc.Option.removalLimit, "LIST and DELETE must use distinct semaphores")
 	assert.Equal(t, 4, gc.Option.removalLimit.Cap())
+	assert.Equal(t, 4, gc.Option.prefixListLimit.Cap())
 
 	listener := gc.systemMetricsListener
 	listener.Callback(hardware.SystemMetrics{UsedMemoryBytes: 90, TotalMemoryBytes: 100}, listener)
 	assert.Equal(t, 1, gc.Option.removalLimit.Cap())
+	assert.Equal(t, 1, gc.Option.prefixListLimit.Cap())
 	listener.Callback(hardware.SystemMetrics{UsedMemoryBytes: 10, TotalMemoryBytes: 100}, listener)
 	assert.Equal(t, 4, gc.Option.removalLimit.Cap())
+	assert.Equal(t, 4, gc.Option.prefixListLimit.Cap())
+}
+
+func TestGCRemoteNonBulkExactFilesRateLimitAndSlowdown(t *testing.T) {
+	cfg := &Params.DataCoordCfg
+	oldConc := cfg.GCRemoveConcurrent.SwapTempValue("4")
+	defer cfg.GCRemoveConcurrent.SwapTempValue(oldConc)
+	oldRateLimit := cfg.GCBatchDeleteMaxDeleteKeysPerSec.SwapTempValue("50")
+	defer cfg.GCBatchDeleteMaxDeleteKeysPerSec.SwapTempValue(oldRateLimit)
+	oldThreshold := cfg.GCSlowDownCPUUsageThreshold.SwapTempValue("0.6")
+	defer cfg.GCSlowDownCPUUsageThreshold.SwapTempValue(oldThreshold)
+
+	for _, backend := range []storage.ObjectStorage{&storage.AzureObjectStorage{}, &storage.GcpNativeObjectStorage{}} {
+		t.Run(fmt.Sprintf("%T", backend), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			var inFlight atomic.Int32
+			var maxInFlight atomic.Int32
+			var removed atomic.Int32
+			cm := &gcRemoteChunkManager{
+				batchRemoveChunkManager: &batchRemoveChunkManager{},
+				backend:                 backend,
+				removeOne: func(_ context.Context, _ string) error {
+					cur := inFlight.Inc()
+					for {
+						prev := maxInFlight.Load()
+						if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+							break
+						}
+					}
+					removed.Inc()
+					inFlight.Dec()
+					return nil
+				},
+			}
+			gc := NewGarbageCollector(nil, nil, GcOption{Cli: cm})
+			defer gc.Close()
+			require.NotNil(t, gc.Option.individualRemoveLimit)
+			require.NotSame(t, gc.Option.prefixListLimit, gc.Option.individualRemoveLimit)
+
+			keys := make([]string, 65)
+			for i := range keys {
+				keys[i] = fmt.Sprintf("exact-%d", i)
+			}
+			start := time.Now()
+			results := gc.removeObjectFilesWithResult(ctx, keys)
+			elapsed := time.Since(start)
+			require.Len(t, results, len(keys))
+			for _, res := range results {
+				assert.NoError(t, res.Err)
+			}
+			assert.EqualValues(t, len(keys), removed.Load())
+			assert.Empty(t, cm.calls, "non-bulk backend must use individual Remove path")
+			assert.GreaterOrEqual(t, elapsed, 200*time.Millisecond, "non-bulk exactFiles must enforce maxDeleteKeysPerSec")
+
+			// Verify slowdown resizes concurrency to 1 and still completes cleanly without double-acquire.
+			cfg.GCBatchDeleteMaxDeleteKeysPerSec.SwapTempValue("0")
+			listener := gc.systemMetricsListener
+			listener.Callback(hardware.SystemMetrics{UsedMemoryBytes: 90, TotalMemoryBytes: 100}, listener)
+			assert.Equal(t, 1, gc.Option.individualRemoveLimit.Cap())
+			assert.Equal(t, 1, gc.Option.prefixListLimit.Cap())
+			maxInFlight.Store(0)
+			cm.removeOne = func(_ context.Context, _ string) error {
+				cur := inFlight.Inc()
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(5 * time.Millisecond)
+				inFlight.Dec()
+				return nil
+			}
+			slowResults := gc.removeObjectFilesWithResult(ctx, []string{"s1", "s2", "s3", "s4"})
+			require.Len(t, slowResults, 4)
+			for _, res := range slowResults {
+				assert.NoError(t, res.Err)
+			}
+			assert.EqualValues(t, 1, maxInFlight.Load())
+			cfg.GCBatchDeleteMaxDeleteKeysPerSec.SwapTempValue("50")
+		})
+	}
+}
+
+func TestDroppedSegmentGCGlobalPauseDuringPass1BlocksBatchDeletion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	m, dm, err := newMemoryMetaWithSnapshot(t)
+	require.NoError(t, err)
+	root := t.TempDir()
+	cli := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+	basePath := path.Join(root, "insert_log", "100", "10", "9501")
+	dataFile := path.Join(basePath, "data.parquet")
+	require.NoError(t, cli.Write(ctx, dataFile, []byte("data")))
+	require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:               9501,
+		CollectionID:     100,
+		PartitionID:      10,
+		InsertChannel:    "dml_0_100v0",
+		State:            commonpb.SegmentState_Dropped,
+		DroppedAt:        1,
+		StorageVersion:   storage.StorageV3,
+		ManifestPath:     packed.MarshalManifestPath(basePath, 1),
+		ManifestHasIndex: true,
+	})))
+
+	gc := NewGarbageCollector(m, meta.NewMockHandler(), GcTestDomainOption(dm, GcOption{
+		Cli:                  cli,
+		DropTolerance:        0,
+		Enabled:              true,
+		StreamingNodeCatalog: MockCheckpointCatalog(t, 1000),
+	}))
+	controlDone := make(chan struct{})
+	go func() {
+		defer close(controlDone)
+		gc.startControlLoop(ctx)
+	}()
+	defer func() {
+		gc.Close()
+		<-controlDone
+	}()
+
+	signal := make(chan gcCmd, 1)
+	pauseDone := make(chan error, 1)
+	var pauseOnce sync.Once
+	readPatch := mockey.Mock((*meta.Meta).ReadManifestIndexesWithIO).To(
+		func(_ *meta.Meta, _ context.Context, _ *packed.ManifestIOContext, _ string, _ *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error) {
+			var pauseErr error
+			pauseOnce.Do(func() {
+				go func() {
+					// Global pause (collectionID <= 0) writes only to gc.pauseUntil.
+					pauseDone <- gc.Pause(ctx, 0, "global-pass1-pause", time.Hour)
+				}()
+				select {
+				case cmd := <-gc.controlChannels["meta"]:
+					signal <- cmd
+				case <-ctx.Done():
+					pauseErr = ctx.Err()
+				}
+			})
+			return nil, pauseErr
+		}).Build()
+	defer readPatch.UnPatch()
+
+	var exactDeletes atomic.Int32
+	var exactOrigin func(*GarbageCollector, context.Context, []string) []storage.RemoveResult
+	exactPatch := mockey.Mock((*GarbageCollector).removeObjectFilesWithResult).Origin(&exactOrigin).To(
+		func(gc *GarbageCollector, ctx context.Context, files []string) []storage.RemoveResult {
+			exactDeletes.Inc()
+			return exactOrigin(gc, ctx, files)
+		}).Build()
+	defer exactPatch.UnPatch()
+
+	var prefixDeletes atomic.Int32
+	var prefixOrigin func(*GarbageCollector, context.Context, []string) []storage.RemoveResult
+	prefixPatch := mockey.Mock((*GarbageCollector).removePrefixesWithResult).Origin(&prefixOrigin).To(
+		func(gc *GarbageCollector, ctx context.Context, prefixes []string) []storage.RemoveResult {
+			prefixDeletes.Inc()
+			return prefixOrigin(gc, ctx, prefixes)
+		}).Build()
+	defer prefixPatch.UnPatch()
+
+	gc.RecycleDroppedSegments(ctx, signal)
+
+	select {
+	case err := <-pauseDone:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("GC did not acknowledge global pause")
+	}
+	assert.Zero(t, exactDeletes.Load(), "zero exact file deletions may start after global pause is acknowledged")
+	assert.Zero(t, prefixDeletes.Load(), "zero prefix deletions may start after global pause is acknowledged")
+	assert.FileExists(t, dataFile)
+	assert.NotNil(t, m.GetSegment(ctx, 9501))
+
+	// After resuming the global pause, the next cycle recycles the dropped segment.
+	require.NoError(t, gc.Resume(ctx, 0, "global-pass1-pause"))
+	gc.RecycleDroppedSegments(ctx, nil)
+	assert.EqualValues(t, 1, prefixDeletes.Load())
+	assert.NoFileExists(t, dataFile)
+	assert.Nil(t, m.GetSegment(ctx, 9501))
 }

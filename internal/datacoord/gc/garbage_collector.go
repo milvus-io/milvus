@@ -76,9 +76,16 @@ type GcOption struct {
 	// Only remote stores without native bulk deletion need this admission
 	// limit. A resized pool can still dispatch work to previously idle workers.
 	individualRemoveLimit *syncutil.Semaphore
-	// Shared slowdown-aware concurrency limit applied to prefix listing,
-	// individual-delete fallback, and Pass 1 concurrent manifest preparation.
+	// Slowdown-aware DELETE concurrency limit for RemoteChunkManager
+	// individual-delete fallback (distinct from prefixListLimit to avoid
+	// LIST->DELETE deadlocks inside MultiRemoveWithPrefix).
 	removalLimit *syncutil.Semaphore
+	// Slowdown-aware LIST/preparation concurrency limit for MultiRemoveWithPrefix
+	// listing workers and Pass 1 concurrent manifest preparation.
+	prefixListLimit *syncutil.Semaphore
+	// Rate limiter fallback for remote chunk managers that do not expose
+	// WaitDeleteRateLimit directly (e.g., test doubles).
+	deleteRateLimiter *storage.GCDeleteRateLimiter
 
 	// importJobAlive reports whether an ImportJob still exists for jobID. It is
 	// wired by the server from ImportMeta so the orphan scan never deletes an
@@ -266,6 +273,9 @@ func newIndividualRemoveLimit(cli storage.ChunkManager, size int) *syncutil.Sema
 
 func (opt *GcOption) resizeRemovalPool(size int) {
 	size = max(1, size)
+	if opt.prefixListLimit != nil {
+		opt.prefixListLimit.SetCapacity(size)
+	}
 	if opt.removalLimit != nil {
 		opt.removalLimit.SetCapacity(size)
 	}
@@ -318,6 +328,8 @@ func NewGarbageCollector(mt *meta.Meta, handler meta.Handler, opt GcOption) *Gar
 	} else {
 		opt.removalLimit = syncutil.NewSemaphore(concurrency)
 	}
+	opt.prefixListLimit = syncutil.NewSemaphore(concurrency)
+	opt.deleteRateLimiter = storage.NewGCDeleteRateLimiter()
 	opt.RemoveObjectPool = conc.NewPool[struct{}](concurrency, conc.WithExpiryDuration(time.Minute))
 	ctx, cancel := context.WithCancel(context.Background()) // #nosec G118 -- close() invokes the retained cancel function.
 	metaSignal := make(chan gcCmd)
@@ -652,10 +664,13 @@ func (gc *GarbageCollector) runRecycleTaskWithPauser(ctx context.Context, name s
 // isPaused reports whether GC of collectionID is paused, globally or for that
 // collection.
 func (gc *GarbageCollector) IsPaused(collectionID int64) bool {
-	return time.Now().Before(gc.pauseUntil.PauseUntil()) || gc.collectionGCPaused(collectionID)
+	return (gc.pauseUntil != nil && time.Now().Before(gc.pauseUntil.PauseUntil())) || gc.collectionGCPaused(collectionID)
 }
 
 func (gc *GarbageCollector) collectionGCPaused(collectionID int64) bool {
+	if gc.PausedCollection == nil {
+		return false
+	}
 	collPauseUntil, has := gc.PausedCollection.Get(collectionID)
 	return has && time.Now().Before(collPauseUntil.PauseUntil())
 }
@@ -1061,7 +1076,7 @@ func (gc *GarbageCollector) recycleDataViews(ctx context.Context, signal <-chan 
 		gc.ackSignal(signal)
 
 		collectionID := collection.ID
-		if gc.collectionGCPaused(collectionID) {
+		if gc.IsPaused(collectionID) {
 			logger.Info(ctx, "skip DataView GC since collection is paused", mlog.FieldCollectionID(collectionID))
 			continue
 		}
@@ -1282,7 +1297,7 @@ func (gc *GarbageCollector) recycleDroppedSegmentsInBatches(
 		gc.ackSignal(signal)
 		active := make([]*droppedSegmentGCBatchCandidate, 0, len(batch))
 		for _, candidate := range batch {
-			if !gc.collectionGCPaused(candidate.segment.GetCollectionID()) {
+			if !gc.IsPaused(candidate.segment.GetCollectionID()) {
 				active = append(active, candidate)
 			}
 		}
@@ -1350,8 +1365,8 @@ func (gc *GarbageCollector) recycleDroppedSegmentsInBatches(
 			continue
 		}
 
-		if gc.collectionGCPaused(segment.GetCollectionID()) {
-			mlog.RatedInfo(ctx, rate.Limit(1), "skip GC segment since collection is paused",
+		if gc.IsPaused(segment.GetCollectionID()) {
+			mlog.RatedInfo(ctx, rate.Limit(1), "skip GC segment since GC is paused",
 				mlog.FieldSegmentID(segment.GetID()), mlog.FieldCollectionID(segment.GetCollectionID()))
 			continue
 		}
@@ -1393,7 +1408,7 @@ func (gc *GarbageCollector) prepareDroppedSegmentGCWindow(
 	if len(window) == 0 || ctx.Err() != nil {
 		return results
 	}
-	limit := gc.Option.removalLimit
+	limit := gc.Option.prefixListLimit
 	workerCount := max(1, Params.DataCoordCfg.GCRemoveConcurrent.GetAsInt())
 	workerCount = min(workerCount, len(window))
 	if workerCount == 1 && limit == nil {
@@ -1401,7 +1416,7 @@ func (gc *GarbageCollector) prepareDroppedSegmentGCWindow(
 			if ctx.Err() != nil {
 				break
 			}
-			if gc.collectionGCPaused(seg.GetCollectionID()) {
+			if gc.IsPaused(seg.GetCollectionID()) {
 				continue
 			}
 			cand, err := gc.prepareDroppedSegmentGCBatchCandidate(ctx, io, seg.GetID(), seg)
@@ -1433,7 +1448,7 @@ func (gc *GarbageCollector) prepareDroppedSegmentGCWindow(
 						return
 					}
 					seg := window[idx]
-					if gc.collectionGCPaused(seg.GetCollectionID()) {
+					if gc.IsPaused(seg.GetCollectionID()) {
 						return
 					}
 					cand, err := gc.prepareDroppedSegmentGCBatchCandidate(ctx, io, seg.GetID(), seg)
@@ -1623,6 +1638,9 @@ func (gc *GarbageCollector) recycleDroppedSegmentBatch(ctx context.Context, batc
 			continue
 		}
 		collectionID := current.GetCollectionID()
+		if gc.IsPaused(collectionID) {
+			continue
+		}
 		allowed, checked := guards[collectionID]
 		if !checked {
 			release, ok := gc.guardIndexGC(collectionID)
@@ -1890,6 +1908,18 @@ func batchRemoveError(filePaths []string, outcomes map[string]removeOutcome, bat
 	return nil
 }
 
+func (gc *GarbageCollector) waitRemoteDeleteRateLimit(ctx context.Context, n int) error {
+	if limiter, ok := gc.Option.Cli.(interface {
+		WaitDeleteRateLimit(context.Context, int) error
+	}); ok {
+		return limiter.WaitDeleteRateLimit(ctx, n)
+	}
+	if _, ok := gc.Option.Cli.(interface{ UnderlyingObjectStorage() storage.ObjectStorage }); ok {
+		return gc.Option.deleteRateLimiter.Wait(ctx, n)
+	}
+	return nil
+}
+
 // removeObjectFilesWithResult removes files and reports one result per path.
 // Use the shared removal pool for individual remote requests so a slowdown
 // also applies to batches that are already in progress.
@@ -1916,6 +1946,9 @@ func (gc *GarbageCollector) removeObjectFilesWithResult(ctx context.Context, fil
 				}
 				defer limit.Release()
 				if err := ctx.Err(); err != nil {
+					return struct{}{}, err
+				}
+				if err := gc.waitRemoteDeleteRateLimit(ctx, 1); err != nil {
 					return struct{}{}, err
 				}
 			}
@@ -1945,7 +1978,9 @@ func (gc *GarbageCollector) removePrefixesWithResult(ctx context.Context, prefix
 	if len(prefixes) == 0 {
 		return nil
 	}
-	prefixResults := gc.Option.Cli.MultiRemoveWithPrefix(storage.WithRemoveConcurrencyLimit(ctx, gc.Option.removalLimit), prefixes)
+	prefixCtx := storage.WithPrefixListConcurrencyLimit(ctx, gc.Option.prefixListLimit)
+	prefixCtx = storage.WithRemoveConcurrencyLimit(prefixCtx, gc.Option.removalLimit)
+	prefixResults := gc.Option.Cli.MultiRemoveWithPrefix(prefixCtx, prefixes)
 	results := make([]storage.RemoveResult, len(prefixResults))
 	for i, result := range prefixResults {
 		err := result.Err
@@ -2251,7 +2286,7 @@ func (gc *GarbageCollector) RecycleChannelCPMeta(ctx context.Context, signal <-c
 	mlog.Info(ctx, "start to GC channel cp", mlog.Int("vchannelCPCnt", len(channelCPs)))
 	for vChannel := range channelCPs {
 		collectionID := funcutil.GetCollectionIDFromVChannel(vChannel)
-		if gc.collectionGCPaused(collectionID) {
+		if gc.IsPaused(collectionID) {
 			continue
 		}
 
@@ -2281,7 +2316,7 @@ func (gc *GarbageCollector) RecycleChannelCPMeta(ctx context.Context, signal <-c
 		if ctx.Err() != nil {
 			return
 		}
-		if gc.collectionGCPaused(collectionID) {
+		if gc.IsPaused(collectionID) {
 			continue
 		}
 		if !gc.collectionRecyclable(ctx, collectionID) {
@@ -2483,6 +2518,9 @@ func (gc *GarbageCollector) RemoveObjectFiles(ctx context.Context, filePaths map
 	for filePath := range filePaths {
 		filePath := filePath
 		future := gc.Option.RemoveObjectPool.Submit(func() (struct{}, error) {
+			if err := gc.waitRemoteDeleteRateLimit(ctx, 1); err != nil {
+				return struct{}{}, err
+			}
 			err := gc.Option.Cli.Remove(ctx, filePath)
 			// ignore the error Key Not Found
 			if err != nil {
@@ -2522,7 +2560,7 @@ func (gc *GarbageCollector) recycleUnusedIndexes(ctx context.Context, signal <-c
 		end := min(offset+batchSize, len(deletedIndexes))
 		candidates := make([]*model.Index, 0, end-offset)
 		for _, index := range deletedIndexes[offset:end] {
-			if !gc.collectionGCPaused(index.CollectionID) {
+			if !gc.IsPaused(index.CollectionID) {
 				candidates = append(candidates, index)
 			}
 		}
@@ -2631,7 +2669,7 @@ func (gc *GarbageCollector) recycleUnusedSegIndexesForSegment(ctx context.Contex
 		if ctx.Err() != nil {
 			return nil
 		}
-		if candidate == nil || gc.collectionGCPaused(candidate.CollectionID) {
+		if candidate == nil || gc.IsPaused(candidate.CollectionID) {
 			continue
 		}
 		gc.ackSignal(signal)

@@ -71,16 +71,24 @@ type BulkObjectStorage interface {
 
 const maxBulkRemoveKeys = 1000
 
-var fallbackDeleteRateLimiter dynamicDeleteRateLimiter
+var fallbackDeleteRateLimiter GCDeleteRateLimiter
 
-type dynamicDeleteRateLimiter struct {
+// GCDeleteRateLimiter enforces dataCoord.gc.batchDelete.maxDeleteKeysPerSec
+// across remote GC delete operations, resizing dynamically on config refresh
+// and chunking WaitN calls so n > burst never errors.
+type GCDeleteRateLimiter struct {
 	mu      sync.Mutex
 	limiter *rate.Limiter
 	limit   float64
 	burst   int
 }
 
-func (l *dynamicDeleteRateLimiter) getLimiter(limit float64) (*rate.Limiter, int) {
+// NewGCDeleteRateLimiter creates an independent GCDeleteRateLimiter instance.
+func NewGCDeleteRateLimiter() *GCDeleteRateLimiter {
+	return &GCDeleteRateLimiter{}
+}
+
+func (l *GCDeleteRateLimiter) getLimiter(limit float64) (*rate.Limiter, int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	burst := max(1, int(math.Ceil(limit)))
@@ -92,7 +100,8 @@ func (l *dynamicDeleteRateLimiter) getLimiter(limit float64) (*rate.Limiter, int
 	return l.limiter, l.burst
 }
 
-func (l *dynamicDeleteRateLimiter) wait(ctx context.Context, n int) error {
+// Wait blocks until n delete-key tokens are available or ctx is canceled.
+func (l *GCDeleteRateLimiter) Wait(ctx context.Context, n int) error {
 	if l == nil {
 		l = &fallbackDeleteRateLimiter
 	}
@@ -124,7 +133,7 @@ type RemoteChunkManager struct {
 	rootPath   string
 
 	readRetryAttempts uint
-	deleteLimiter     *dynamicDeleteRateLimiter
+	deleteLimiter     *GCDeleteRateLimiter
 }
 
 var _ ChunkManager = (*RemoteChunkManager)(nil)
@@ -148,7 +157,7 @@ func NewRemoteChunkManager(ctx context.Context, c *objectstorage.Config) (*Remot
 		bucketName:        c.BucketName,
 		rootPath:          strings.TrimLeft(c.RootPath, "/"),
 		readRetryAttempts: c.ReadRetryAttempts,
-		deleteLimiter:     &dynamicDeleteRateLimiter{},
+		deleteLimiter:     NewGCDeleteRateLimiter(),
 	}
 	mlog.Info(ctx, "remote chunk manager init success.", mlog.String("remote", c.CloudProvider), mlog.String("bucketname", c.BucketName), mlog.String("root", mcm.RootPath()))
 	return mcm, nil
@@ -161,7 +170,7 @@ func NewRemoteChunkManagerForTesting(c *minio.Client, bucket string, rootPath st
 		bucketName:        bucket,
 		rootPath:          rootPath,
 		readRetryAttempts: 10,
-		deleteLimiter:     &dynamicDeleteRateLimiter{},
+		deleteLimiter:     NewGCDeleteRateLimiter(),
 	}
 	return mcm
 }
@@ -376,6 +385,13 @@ func (mcm *RemoteChunkManager) MultiRemove(ctx context.Context, keys []string) e
 	return el
 }
 
+// WaitDeleteRateLimit waits for n delete-key tokens from this chunk manager's
+// GC delete rate limiter so non-bulk remote callers share the same budget as
+// MultiRemoveWithResult and MultiRemoveWithPrefix.
+func (mcm *RemoteChunkManager) WaitDeleteRateLimit(ctx context.Context, n int) error {
+	return mcm.deleteLimiter.Wait(ctx, n)
+}
+
 // MultiRemoveWithResult deletes objects and returns exactly one result per
 // input key. Object stores with a native bulk API use it when enabled by
 // configuration, and automatically fall back to bounded individual deletes
@@ -396,7 +412,7 @@ func (mcm *RemoteChunkManager) MultiRemoveWithResult(ctx context.Context, keys [
 	for start := 0; start < len(keys); start += maxBulkRemoveKeys {
 		end := min(start+maxBulkRemoveKeys, len(keys))
 		chunk := keys[start:end]
-		if err := mcm.deleteLimiter.wait(ctx, len(chunk)); err != nil {
+		if err := mcm.deleteLimiter.Wait(ctx, len(chunk)); err != nil {
 			for i := start; i < len(keys); i++ {
 				results = append(results, RemoveResult{Path: keys[i], Err: err})
 			}
@@ -488,7 +504,7 @@ func (mcm *RemoteChunkManager) multiRemoveIndividually(ctx context.Context, keys
 				results[i] = RemoveResult{Path: key, Err: err}
 				return nil
 			}
-			if err := mcm.deleteLimiter.wait(ctx, 1); err != nil {
+			if err := mcm.deleteLimiter.Wait(ctx, 1); err != nil {
 				results[i] = RemoveResult{Path: key, Err: err}
 				return nil
 			}
@@ -532,7 +548,7 @@ func (mcm *RemoteChunkManager) MultiRemoveWithPrefix(ctx context.Context, prefix
 	if batchSize <= 0 {
 		batchSize = 1000
 	}
-	limit := removeConcurrencyLimitFromContext(ctx)
+	listLimit := prefixListConcurrencyLimitFromContext(ctx)
 	listConcurrency := paramtable.Get().DataCoordCfg.GCRemoveConcurrent.GetAsInt()
 	if listConcurrency <= 0 {
 		listConcurrency = 1
@@ -550,14 +566,14 @@ func (mcm *RemoteChunkManager) MultiRemoveWithPrefix(ctx context.Context, prefix
 		go func() {
 			defer workers.Done()
 			for index := range jobs {
-				if limit != nil {
-					if err := limit.Acquire(ctx); err != nil {
+				if listLimit != nil {
+					if err := listLimit.Acquire(ctx); err != nil {
 						continue
 					}
 				}
 				func() {
-					if limit != nil {
-						defer limit.Release()
+					if listLimit != nil {
+						defer listLimit.Release()
 					}
 					processed[index] = true
 					prefix := prefixes[index]

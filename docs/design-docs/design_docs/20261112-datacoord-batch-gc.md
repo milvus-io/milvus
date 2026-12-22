@@ -61,12 +61,13 @@ is acknowledged; a resumed sweep can retry candidates skipped while paused.
 S3/MinIO uses the SDK's Multi-Delete API when
 `dataCoord.gc.batchDelete.enableBulkRemove` is true (default), with at most
 1000 unique objects per request, and automatically falls back to bounded
-individual deletes (with a rate-limited warning) on HTTP 501/405 or unusable
-zero-outcome responses while failing closed without fallback on throttling
+individual deletes (with a rate-limited warning) on request-level HTTP 501/405
+or non-truncated unusable zero-outcome HTTP 200 responses while failing closed
+without fallback on per-key errors, HTTP 500, truncated responses, throttling
 (503/429), permission (403), network, or cancellation errors. Other backends
 (or when `enableBulkRemove` is false) use bounded individual deletes.
 `dataCoord.gc.batchDelete.maxDeleteKeysPerSec` (default `2000`, `0` unlimited)
-paces batch and fallback delete key throughput. Each requested path has an
+paces batch, fallback, and non-bulk remote delete key throughput. Each requested path has an
 outcome: NotFound is success; missing, unknown or failed results retain its
 later metadata. Prefix deletion lists each prefix separately with bounded
 slowdown-aware concurrency and coalesces discovered object keys into bounded
@@ -77,8 +78,9 @@ Cancellation stops subsequent metadata stages; partial object deletion is retrie
 1–1000) and `dataCoord.gc.indexFileBatchDelete.batchSize` defaults to `1000`
 (accepting 1–1000). They bound admission by candidates and estimated object
 paths; one oversized segment or index is processed alone. SDK requests remain
-bounded. The slowdown-aware `removeConcurrent` budget limits Pass 1 manifest
-preparation, prefix listing, and individual-delete fallback. Metric names and
+bounded. Distinct slowdown-aware `removeConcurrent` semaphores limit LIST/Pass 1
+manifest preparation separately from DELETE workers so prefix listing cannot
+deadlock against individual-delete flushes. Metric names and
 label sets are unchanged.
 
 ## Verification boundaries

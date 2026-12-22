@@ -70,8 +70,8 @@ type RemovePrefixResult struct {
 type removeConcurrencyLimitKey struct{}
 
 // WithRemoveConcurrencyLimit attaches a dynamically resizable concurrency
-// semaphore to ctx so RemoteChunkManager prefix listing and individual-delete
-// fallback honor GC slowdown/recovery in real time.
+// semaphore to ctx so RemoteChunkManager individual-delete workers honor GC
+// slowdown/recovery in real time.
 func WithRemoveConcurrencyLimit(ctx context.Context, limit *syncutil.Semaphore) context.Context {
 	if limit == nil {
 		return ctx
@@ -84,6 +84,27 @@ func removeConcurrencyLimitFromContext(ctx context.Context) *syncutil.Semaphore 
 		return nil
 	}
 	limit, _ := ctx.Value(removeConcurrencyLimitKey{}).(*syncutil.Semaphore)
+	return limit
+}
+
+type prefixListConcurrencyLimitKey struct{}
+
+// WithPrefixListConcurrencyLimit attaches a dynamically resizable concurrency
+// semaphore to ctx for MultiRemoveWithPrefix prefix-listing workers. Keeping
+// prefix listing on a distinct semaphore from individual deletes prevents
+// LIST->DELETE deadlocks when the object channel fills under slowdown.
+func WithPrefixListConcurrencyLimit(ctx context.Context, limit *syncutil.Semaphore) context.Context {
+	if limit == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, prefixListConcurrencyLimitKey{}, limit)
+}
+
+func prefixListConcurrencyLimitFromContext(ctx context.Context) *syncutil.Semaphore {
+	if ctx == nil {
+		return nil
+	}
+	limit, _ := ctx.Value(prefixListConcurrencyLimitKey{}).(*syncutil.Semaphore)
 	return limit
 }
 
