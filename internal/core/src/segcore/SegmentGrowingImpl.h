@@ -99,7 +99,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
            std::shared_ptr<InsertRecordProto> insert_record_proto) override;
 
     bool
-    Contain(const PkType& pk) const override {
+    Contain(const PkType& pk,
+            milvus::OpContext* op_ctx = nullptr) const override {
         return insert_record_.contain(pk);
     }
 
@@ -502,7 +503,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
 
     FieldIndexCapability
     ResolveIndexCapability(milvus::OpContext*,
-                           FieldId field_id) const override {
+                           FieldId field_id,
+                           CapabilityResolveOption = {}) const override {
         return growing_indexes_.Capability(field_id);
     }
 
@@ -929,6 +931,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
      * @param enable_async_load Use coroutine windows instead of HIGH-pool reads
      * @param load_priority Resolved operation priority for async reads and admission
      * @param load_executor Bound executor for async reads
+     * @param op_ctx Optional operation context for cooperative cancellation
      * @note Borrows the segment and arguments until the task completes.
      * @return Map of field IDs to their corresponding field data vectors
      */
@@ -941,7 +944,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
         int64_t row_limit,
         bool enable_async_load,
         proto::common::LoadPriority load_priority,
-        folly::Executor::KeepAlive<> load_executor);
+        folly::Executor::KeepAlive<> load_executor,
+        milvus::OpContext* op_ctx = nullptr);
 
     void
     InitializeStructElementOffsets();

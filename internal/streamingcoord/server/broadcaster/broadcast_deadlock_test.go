@@ -14,7 +14,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	catalog "github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
-	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -26,7 +25,7 @@ import (
 )
 
 func TestAckWaitsForCallbackWithoutHoldingTaskOrManagerLock(t *testing.T) {
-	registry.ResetRegistration()
+	register := prepareTestAckOnce(t)
 	paramtable.Init()
 
 	meta := catalog.NewCataLog(nil)
@@ -36,7 +35,7 @@ func TestAckWaitsForCallbackWithoutHoldingTaskOrManagerLock(t *testing.T) {
 
 	metrics := newBroadcasterMetrics()
 	ackScheduler := newAckCallbackScheduler(mlog.With())
-	task := newBroadcastTaskFromProto(createTruncateBroadcastTask(100, []string{"v1", "v2"}), metrics, ackScheduler)
+	task := newBroadcastTaskFromProto(createCommitImportBroadcastTask(100, []string{"v1", "v2"}), metrics, ackScheduler)
 	task.SetLogger(mlog.With())
 
 	managerCtx, managerCancel := context.WithCancel(context.Background())
@@ -50,7 +49,7 @@ func TestAckWaitsForCallbackWithoutHoldingTaskOrManagerLock(t *testing.T) {
 	}
 	bm.SetLogger(mlog.With())
 
-	ackMsg := newTruncateCollectionAckMessage(100, "v1")
+	ackMsg := newCommitImportAckMessage(100, "v1")
 	ackDone := make(chan error, 2)
 	go func() { ackDone <- bm.Ack(context.Background(), ackMsg) }()
 	go func() { ackDone <- bm.Ack(context.Background(), ackMsg) }()
@@ -79,7 +78,7 @@ func TestAckWaitsForCallbackWithoutHoldingTaskOrManagerLock(t *testing.T) {
 
 	var callbackCalls atomic.Int32
 	callbackVChannels := make(chan string, 2)
-	registry.RegisterTruncateCollectionV2AckOnceCallback(func(ctx context.Context, result message.AckResultTruncateCollectionMessageV2) error {
+	register(func(ctx context.Context, result message.AckResultCommitImportMessageV2) error {
 		callbackCalls.Add(1)
 		callbackVChannels <- result.Message.VChannel()
 		return nil
@@ -106,14 +105,14 @@ func TestGetOrCreateDoesNotHoldManagerLockWhileInspectingTask(t *testing.T) {
 	paramtable.Init()
 	metrics := newBroadcasterMetrics()
 	ackScheduler := newAckCallbackScheduler(mlog.With())
-	task := newBroadcastTaskFromProto(createTruncateBroadcastTask(101, []string{"v1"}), metrics, ackScheduler)
+	task := newBroadcastTaskFromProto(createCommitImportBroadcastTask(101, []string{"v1"}), metrics, ackScheduler)
 	task.SetLogger(mlog.With())
 	bm := &broadcastTaskManager{
 		mu:    &sync.Mutex{},
 		tasks: map[uint64]*broadcastTask{101: task},
 	}
 	bm.SetLogger(mlog.With())
-	ackMsg := newTruncateCollectionAckMessage(101, "v1")
+	ackMsg := newCommitImportAckMessage(101, "v1")
 
 	var original func(*broadcastTask) streamingpb.BroadcastTaskState
 	var stateCalls int
@@ -142,7 +141,7 @@ func TestPendingSchemaScanSkipsLockedUnrelatedTask(t *testing.T) {
 	metrics := newBroadcasterMetrics()
 	ackScheduler := newAckCallbackScheduler(mlog.With())
 
-	dropTask := newBroadcastTaskFromProto(createTruncateBroadcastTask(102, []string{"v1"}), metrics, ackScheduler)
+	dropTask := newBroadcastTaskFromProto(createCommitImportBroadcastTask(102, []string{"v1"}), metrics, ackScheduler)
 	createMsg := message.NewCreateCollectionMessageBuilderV1().
 		WithHeader(&message.CreateCollectionMessageHeader{CollectionId: 10}).
 		WithBody(&msgpb.CreateCollectionRequest{
@@ -180,7 +179,7 @@ func TestPendingSchemaScanSkipsLockedUnrelatedTask(t *testing.T) {
 }
 
 func TestFastAckResolvesCallbackOutsideTaskLock(t *testing.T) {
-	registry.ResetRegistration()
+	register := prepareTestAckOnce(t)
 	paramtable.Init()
 
 	meta := catalog.NewCataLog(nil)
@@ -190,9 +189,9 @@ func TestFastAckResolvesCallbackOutsideTaskLock(t *testing.T) {
 
 	metrics := newBroadcasterMetrics()
 	ackScheduler := newAckCallbackScheduler(mlog.With())
-	commitMsg := message.NewTruncateCollectionMessageBuilderV2().
-		WithHeader(&message.TruncateCollectionMessageHeader{CollectionId: 10}).
-		WithBody(&message.TruncateCollectionMessageBody{}).
+	commitMsg := message.NewCommitImportMessageBuilderV2().
+		WithHeader(&message.CommitImportMessageHeader{CollectionId: 10}).
+		WithBody(&message.CommitImportMessageBody{}).
 		WithBroadcast([]string{"v1"}, message.OptBuildBroadcastAckMode(message.BroadcastAckModeNone)).
 		MustBuildBroadcast().
 		WithBroadcastID(104)
@@ -219,7 +218,7 @@ func TestFastAckResolvesCallbackOutsideTaskLock(t *testing.T) {
 	}
 
 	var callbackCalls atomic.Int32
-	registry.RegisterTruncateCollectionV2AckOnceCallback(func(ctx context.Context, result message.AckResultTruncateCollectionMessageV2) error {
+	register(func(ctx context.Context, result message.AckResultCommitImportMessageV2) error {
 		callbackCalls.Add(1)
 		return nil
 	})
@@ -233,16 +232,16 @@ func TestFastAckResolvesCallbackOutsideTaskLock(t *testing.T) {
 }
 
 func TestFastAckWithAckSyncUpDoesNotWaitForCallback(t *testing.T) {
-	registry.ResetRegistration()
+	prepareTestAckOnce(t)
 	paramtable.Init()
 
 	for _, mode := range []message.BroadcastAckMode{message.BroadcastAckModeSyncUp, message.BroadcastAckModeBarrier} {
 		t.Run(mode.String(), func(t *testing.T) {
 			metrics := newBroadcasterMetrics()
 			ackScheduler := newAckCallbackScheduler(mlog.With())
-			dropMsg := message.NewTruncateCollectionMessageBuilderV2().
-				WithHeader(&message.TruncateCollectionMessageHeader{}).
-				WithBody(&message.TruncateCollectionMessageBody{}).
+			dropMsg := message.NewCommitImportMessageBuilderV2().
+				WithHeader(&message.CommitImportMessageHeader{}).
+				WithBody(&message.CommitImportMessageBody{}).
 				WithBroadcast([]string{"v1"}, message.OptBuildBroadcastAckMode(mode)).
 				MustBuildBroadcast().
 				WithBroadcastID(105)
@@ -261,7 +260,7 @@ func TestFastAckWithAckSyncUpDoesNotWaitForCallback(t *testing.T) {
 }
 
 func TestAckOnceCallbackFailureRemainsRetryable(t *testing.T) {
-	registry.ResetRegistration()
+	register := prepareTestAckOnce(t)
 	paramtable.Init()
 
 	meta := catalog.NewCataLog(nil)
@@ -270,7 +269,7 @@ func TestAckOnceCallbackFailureRemainsRetryable(t *testing.T) {
 	resource.InitForTest(resource.OptStreamingCatalog(meta))
 
 	var callbackCalls atomic.Int32
-	registry.RegisterTruncateCollectionV2AckOnceCallback(func(ctx context.Context, result message.AckResultTruncateCollectionMessageV2) error {
+	register(func(ctx context.Context, result message.AckResultCommitImportMessageV2) error {
 		if callbackCalls.Add(1) == 1 {
 			return errors.New("injected callback failure")
 		}
@@ -279,9 +278,9 @@ func TestAckOnceCallbackFailureRemainsRetryable(t *testing.T) {
 
 	metrics := newBroadcasterMetrics()
 	ackScheduler := newAckCallbackScheduler(mlog.With())
-	task := newBroadcastTaskFromProto(createTruncateBroadcastTask(106, []string{"v1"}), metrics, ackScheduler)
+	task := newBroadcastTaskFromProto(createCommitImportBroadcastTask(106, []string{"v1"}), metrics, ackScheduler)
 	task.SetLogger(mlog.With())
-	ackMsg := newTruncateCollectionAckMessage(106, "v1")
+	ackMsg := newCommitImportAckMessage(106, "v1")
 
 	err := task.Ack(context.Background(), ackMsg)
 	require.EqualError(t, err, "injected callback failure")
@@ -290,14 +289,14 @@ func TestAckOnceCallbackFailureRemainsRetryable(t *testing.T) {
 }
 
 func TestCloseCancelsAckWaitingForCallbackRegistration(t *testing.T) {
-	registry.ResetRegistration()
+	prepareTestAckOnce(t)
 	paramtable.Init()
 
 	logger := mlog.With()
 	metrics := newBroadcasterMetrics()
 	ackScheduler := newAckCallbackScheduler(logger)
 	broadcastScheduler := newBroadcasterScheduler(nil, logger)
-	task := newBroadcastTaskFromProto(createTruncateBroadcastTask(107, []string{"v1", "v2"}), metrics, ackScheduler)
+	task := newBroadcastTaskFromProto(createCommitImportBroadcastTask(107, []string{"v1", "v2"}), metrics, ackScheduler)
 	task.SetLogger(logger)
 
 	managerCtx, managerCancel := context.WithCancel(context.Background())
@@ -316,7 +315,7 @@ func TestCloseCancelsAckWaitingForCallbackRegistration(t *testing.T) {
 
 	ackDone := make(chan error, 1)
 	go func() {
-		ackDone <- bm.Ack(context.WithoutCancel(context.Background()), newTruncateCollectionAckMessage(107, "v1"))
+		ackDone <- bm.Ack(context.WithoutCancel(context.Background()), newCommitImportAckMessage(107, "v1"))
 	}()
 	requireNoResult(t, ackDone, 50*time.Millisecond, "ack should be waiting before Close")
 
@@ -338,10 +337,10 @@ func TestCloseCancelsAckWaitingForCallbackRegistration(t *testing.T) {
 	}
 }
 
-func newTruncateCollectionAckMessage(broadcastID uint64, vchannel string) message.ImmutableMessage {
-	return message.NewTruncateCollectionMessageBuilderV2().
-		WithHeader(&message.TruncateCollectionMessageHeader{}).
-		WithBody(&message.TruncateCollectionMessageBody{}).
+func newCommitImportAckMessage(broadcastID uint64, vchannel string) message.ImmutableMessage {
+	return message.NewCommitImportMessageBuilderV2().
+		WithHeader(&message.CommitImportMessageHeader{}).
+		WithBody(&message.CommitImportMessageBody{}).
 		WithBroadcast([]string{vchannel}).
 		MustBuildBroadcast().
 		WithBroadcastID(broadcastID).
@@ -360,14 +359,14 @@ func requireNoResult[T any](t *testing.T, ch <-chan T, wait time.Duration, messa
 	}
 }
 
-func createTruncateBroadcastTask(id uint64, vchannels []string) *streamingpb.BroadcastTask {
-	msg := message.NewTruncateCollectionMessageBuilderV2().WithHeader(&message.TruncateCollectionMessageHeader{}).WithBody(&message.TruncateCollectionMessageBody{}).WithBroadcast(vchannels).MustBuildBroadcast().WithBroadcastID(id)
+func createCommitImportBroadcastTask(id uint64, vchannels []string) *streamingpb.BroadcastTask {
+	msg := message.NewCommitImportMessageBuilderV2().WithHeader(&message.CommitImportMessageHeader{}).WithBody(&message.CommitImportMessageBody{}).WithBroadcast(vchannels).MustBuildBroadcast().WithBroadcastID(id)
 	return &streamingpb.BroadcastTask{Message: msg.IntoMessageProto(), State: streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING, AckedVchannelBitmap: make([]byte, len(vchannels))}
 }
 
 func TestRemoveBroadcastTaskDoesNotAcquireTaskLock(t *testing.T) {
 	paramtable.Init()
-	task := newBroadcastTaskFromProto(createTruncateBroadcastTask(108, []string{"v1"}), newBroadcasterMetrics(), nil)
+	task := newBroadcastTaskFromProto(createCommitImportBroadcastTask(108, []string{"v1"}), newBroadcasterMetrics(), nil)
 	bm := &broadcastTaskManager{
 		mu:               &sync.Mutex{},
 		tasks:            map[uint64]*broadcastTask{108: task},

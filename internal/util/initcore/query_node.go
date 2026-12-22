@@ -224,7 +224,14 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 		return err
 	}
 
-	err = InitDiskFileWriterConfig(paramtable.Get())
+	pt := paramtable.Get()
+	ratioKey := pt.QueryNodeCfg.LocalFileIOThreadPoolSizeRatio.Key
+	if pt.GetWithDefault("common.diskWriteNumThreads", "") != "" && pt.GetWithDefault(ratioKey, "") == "" {
+		mlog.Warn(ctx, "common.diskWriteNumThreads is ignored, set the local file I/O ratio to preserve the previous limit or use 0 to disable the pool",
+			mlog.String("replacementKey", ratioKey),
+			mlog.Int("requestedWorkers", pt.QueryNodeCfg.LocalFileIOWorkers()))
+	}
+	err = InitDiskFileWriterConfig(ctx, pt)
 	if err != nil {
 		return err
 	}
@@ -235,6 +242,7 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 		return err
 	}
 
+	InitTraceConfig(paramtable.Get())
 	err = InitStorageV2FileSystem(paramtable.Get())
 	if err != nil {
 		return err
@@ -265,7 +273,6 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 		return err
 	}
 
-	InitTraceConfig(paramtable.Get())
 	C.InitExecExpressionFunctionFactory()
 
 	// init paramtable change callback for core related config

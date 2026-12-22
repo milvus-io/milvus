@@ -231,6 +231,11 @@ func TestValidateUsername(t *testing.T) {
 	// illegal character which not alphabet, _, ., ., or number
 	res = ValidateUsername("a1^7*),")
 	assert.Error(t, res)
+	// leading or trailing whitespace
+	for _, padded := range []string{" bob179", "bob179 ", " bob179 ", "\tbob179", "bob179\n"} {
+		res = ValidateUsername(padded)
+		assert.Error(t, res, "expected error for %q", padded)
+	}
 	// normal username that only contains alphabet, _, ., -, and number
 	res = ValidateUsername("a.17_good-")
 	assert.Nil(t, res)

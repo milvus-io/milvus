@@ -204,7 +204,7 @@ func TestSQSchedulerPartialExpiryAndFirstCause(t *testing.T) {
 	started := make(chan int, 16)
 	wide := blockingRead(h.Payload.ctx, "search", 16, started, release)
 	sibling := blockingRead(h.Payload.ctx, "search", 2, make(chan int, 2), closedGate())
-	stages, err := s.submitBatch(h.Payload, []*stageRequest{wide, sibling})
+	err = h.Payload.submit([]*stageRequest{wide, sibling})
 	require.NoError(t, err)
 	require.Zero(t, receive(t, started))
 
@@ -212,10 +212,8 @@ func TestSQSchedulerPartialExpiryAndFirstCause(t *testing.T) {
 	queued := blockingRead(t.Context(), "query", 1, make(chan int, 1), closedGate())
 	require.ErrorIs(t, s.enqueue(queued), merr.ErrServiceTooManyRequests)
 	unblock()
-	for _, stage := range stages {
-		receive(t, stage.done)
-		require.NoError(t, stage.err)
-	}
+	receive(t, h.Payload.run.done)
+	require.NoError(t, h.Payload.run.err)
 	require.Len(t, started, 15)
 	cause := viewerror.NewViewInvalidated("replaced pinned view")
 	r2 := newStageRequest(t.Context(), "query", 3)
@@ -263,23 +261,21 @@ func TestSQSchedulerQueueOutcome(t *testing.T) {
 			defer h.Close()
 			// The first stage finishes at admission. The two queued siblings
 			// must both receive the handle's expiry notification and cause.
-			stages, err := s.submitBatch(h, []*stageRequest{
+			err = h.submit([]*stageRequest{
 				newStageRequest(h.ctx, "search", 0),
 				newStageRequest(h.ctx, "search", 1),
 				newStageRequest(h.ctx, "search", 2),
 			})
 			require.NoError(t, err)
-			receive(t, stages[0].done)
+
 			want := tc.cause
 			if want == nil {
 				want = merr.ErrServiceTooManyRequests
 			} else {
 				h.Fail(want)
 			}
-			for _, stage := range stages[1:] {
-				receive(t, stage.done)
-				require.ErrorIs(t, stage.err, want)
-			}
+			receive(t, h.run.done)
+			require.ErrorIs(t, h.run.err, want)
 			require.Equal(t, before+3, count())
 		})
 	}
@@ -292,10 +288,8 @@ func TestSQSchedulerBudgetAndGpuSlots(t *testing.T) {
 	temporaryConfig(t, &cfg.MaxQueueWaitRatio, "0.5")
 	temporaryConfig(t, &cfg.MaxQueueWait, "0s")
 	now := time.Now()
-	ctx, cancel := context.WithDeadline(t.Context(), now.Add(time.Second))
-	defer cancel()
-	require.Equal(t, now.Add(500*time.Millisecond), queueDeadline(ctx, now))
-	require.True(t, queueDeadline(context.Background(), now).IsZero())
+	require.Equal(t, now.Add(500*time.Millisecond), queueDeadline(now.Add(time.Second), now))
+	require.True(t, queueDeadline(time.Time{}, now).IsZero())
 	temporaryConfig(t, &cfg.MaxGpuReadConcurrency, "1")
 	setExecutionSlots(t, "2")
 	var pool executionSlots
@@ -319,36 +313,25 @@ func TestSQSchedulerHandleDispatch(t *testing.T) {
 	defer b.Close()
 	defer a.Close()
 	// A is the first handle to submit work, although B began first.
-	first := blockingRead(a.ctx, "search", 1, make(chan int, 1), closedGate())
-	second := blockingRead(a.ctx, "search", 1, make(chan int, 1), closedGate())
-	_, err := s.submitBatch(a, []*stageRequest{first, second})
-	require.NoError(t, err)
-	receive(t, second.done)
-	require.Equal(t, first.rank, second.rank)
-
-	started := make(chan int, 2)
-	release := make(chan struct{})
+	started, release := make(chan int, 1), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
-	wide := blockingRead(b.ctx, "query", 2, started, release)
-	_, err = s.submitBatch(b, []*stageRequest{wide})
-	require.NoError(t, err)
-	require.Equal(t, 0, receive(t, started)) // B uses a slot between A's stages.
-	require.Less(t, first.rank, wide.rank)
+	first := blockingRead(a.ctx, "search", 1, started, release)
 	fetchStarted := make(chan int, 2)
 	fetch := blockingRead(a.ctx, "fetch_fields", 2, fetchStarted, closedGate())
-	fetch.continuation = true
-	_, err = s.submitBatch(a, []*stageRequest{fetch})
-	require.NoError(t, err)
-	require.Equal(t, first.rank, fetch.rank)
-	release <- struct{}{} // B0 finishes. Both A's fetch and B1 are ready.
-	require.Equal(t, 1, receive(t, started))
-	// B1 holds the only slot: both fetches must already have finished.
+	first.then(func() *stageRequest { return fetch })
+	require.NoError(t, a.submit([]*stageRequest{first}))
+	receive(t, started)
+	wide := blockingRead(b.ctx, "query", 2, make(chan int, 2), closedGate())
+	require.NoError(t, b.submit([]*stageRequest{wide}))
+	require.Less(t, a.rank, b.rank)
+	unblock()
+	receive(t, b.run.done)
 	require.Len(t, fetchStarted, 2)
 	require.Equal(t, 0, <-fetchStarted)
 	require.Equal(t, 1, <-fetchStarted)
-	unblock()
-	receive(t, wide.done)
+	receive(t, a.run.done)
+	require.Same(t, a, fetch.owner)
 }
 
 func closedGate() <-chan struct{} {
@@ -361,7 +344,7 @@ func closedGate() <-chan struct{} {
 type newestFirstQueue struct{ *handlePendingQueue }
 
 func (q *newestFirstQueue) push(r *stageRequest) {
-	r.rank = ^r.sequence
+	r.owner.rank = ^r.owner.rank
 	q.handlePendingQueue.push(r)
 }
 
@@ -444,7 +427,8 @@ func TestStageObservationAndHandleClose(t *testing.T) {
 	gate := make(chan struct{})
 	blocker := launchRead(s, blockingRead(t.Context(), "query", 1, entered, gate))
 	receive(t, entered)
-	f, err := submitWork(newStageRequest(h.ctx, "fetch_fields", 3), s, h, true, false, func(context.Context, int) error { return nil }, emptyValue, nil)
+	r := blockingRead(h.ctx, "fetch_fields", 3, make(chan int, 3), closedGate())
+	f, err := submitExecution(h, []*stageRequest{r}, func() int { return 0 })
 	require.NoError(t, err)
 	awaitDepth(t, s, 3)
 	h.Close()
@@ -458,7 +442,8 @@ func TestStageObservationAndHandleClose(t *testing.T) {
 	next, err := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
 	require.NoError(t, err)
 	defer next.Payload.Close()
-	finished, err := submitWork(newStageRequest(next.Payload.ctx, "query_reduce", 2), s, next.Payload, true, false, func(context.Context, int) error { return nil }, func() int { return 17 }, nil)
+	r = blockingRead(next.Payload.ctx, "query_reduce", 2, make(chan int, 2), closedGate())
+	finished, err := submitExecution(next.Payload, []*stageRequest{r}, func() int { return 17 })
 	require.NoError(t, err)
 	out2, err := finished.Await()
 	require.NoError(t, err)
@@ -481,11 +466,11 @@ func (s *SQScheduler) enqueue(r *stageRequest) error {
 	h := begin.Payload
 	defer h.Close()
 	r.ctx = h.ctx
-	if _, err := s.submitBatch(h, []*stageRequest{r}); err != nil {
+	if err := h.submit([]*stageRequest{r}); err != nil {
 		return err
 	}
-	<-r.done
-	return r.err
+	<-h.run.done
+	return h.run.err
 }
 
 func TestClosedSQHandleRejectsUnacceptedStages(t *testing.T) {
@@ -502,14 +487,11 @@ func TestClosedSQHandleRejectsUnacceptedStages(t *testing.T) {
 	_, err = h.SubmitQuerySegments(SQInput[QuerySegmentsInput]{})
 	require.ErrorContains(t, err, "invalid query stage input")
 	firstCause := err
-	_, err = h.SubmitSearchSegments(SQInput[SearchSegmentsInput]{})
+	_, err = h.SubmitSearches([]SearchSegmentsInput{{}}, false)
 	require.ErrorContains(t, err, "invalid query stage input")
 	h.Close()
 	_, err = h.SubmitQuerySegments(SQInput[QuerySegmentsInput]{})
 	require.Same(t, firstCause, err)
-	released := 0
-	h.own(func() { released++ })
-	require.Equal(t, 1, released)
 }
 
 func TestSQSchedulerFullGPUStillDispatchesCPU(t *testing.T) {
@@ -545,7 +527,10 @@ func TestSQShutdownWaitsForHandleOwner(t *testing.T) {
 	h := begin.Payload
 	defer h.Close()
 	released := make(chan struct{})
-	h.own(func() { close(released) })
+	r := blockingRead(h.ctx, "query", 1, make(chan int, 1), closedGate())
+	r.release = func() { close(released) }
+	require.NoError(t, h.submit([]*stageRequest{r}))
+	receive(t, h.run.done)
 	stopped := make(chan struct{})
 	go func() { s.Close(); close(stopped) }()
 	receive(t, h.Context().Done())

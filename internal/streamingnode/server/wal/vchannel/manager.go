@@ -5,6 +5,7 @@ import (
 	"maps"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/milvus-io/milvus/internal/storage"
@@ -40,7 +41,8 @@ type PChannelManagerConfig struct {
 	QueryRuntimeModuleBuilders []queryresource.QueryRuntimeModuleBuilder
 	QueryViewLoadInfoProvider  queryresource.LoadInfoProvider
 
-	PChannel string
+	PChannel                string
+	InitialObservedTimeTick uint64
 
 	VChannelMetas map[string]*streamingpb.VChannelMeta
 	Segments      map[int64]*streamingpb.SegmentAssignmentMeta
@@ -59,6 +61,7 @@ type PChannelManagerConfig struct {
 
 // PChannelRecoveryManager owns all vchannel recovery modules on one pchannel.
 type PChannelRecoveryManager struct {
+	observedTimeTick        atomic.Uint64
 	queryDispatcher         *queryresource.Dispatcher
 	queryTransformLogStream *walsummary.Stream
 
@@ -70,10 +73,11 @@ type PChannelRecoveryManager struct {
 	dirtyModules       map[string]*VChannelRecoveryModule
 	cleanupModules     map[string]*VChannelRecoveryModule
 
-	closeCh   chan struct{}
-	closeOnce sync.Once
-	wg        sync.WaitGroup
-	config    PChannelManagerConfig
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+	closeOnce   sync.Once
+	wg          sync.WaitGroup
+	config      PChannelManagerConfig
 }
 
 func NewPChannelRecoveryManager(config PChannelManagerConfig) (*PChannelRecoveryManager, error) {
@@ -87,8 +91,9 @@ func NewPChannelRecoveryManager(config PChannelManagerConfig) (*PChannelRecovery
 		segmentsByVChannel: segmentsByVChannel,
 		dirtyModules:       make(map[string]*VChannelRecoveryModule),
 		config:             config,
-		closeCh:            make(chan struct{}),
 	}
+	manager.closeCtx, manager.closeCancel = context.WithCancel(context.Background()) // #nosec G118 -- Close cancels the manager lifetime, including on initialization failure.
+	manager.observedTimeTick.Store(config.InitialObservedTimeTick)
 	if config.QueryRetention == nil {
 		manager.queryDispatcher = queryresource.NewConfiguredDispatcher()
 		manager.queryTransformLogStream = walsummary.NewStream(config.SummaryManager)
@@ -145,6 +150,28 @@ func (m *PChannelRecoveryManager) releaseInitialState() {
 	m.segmentsByVChannel = nil
 }
 
+// SummaryStream isolates replay errors per capture while sharing the writer's
+// reader and cancellation signal across all shards.
+func (m *PChannelRecoveryManager) SummaryStream() wal.TransformLogStream {
+	if m.config.SummaryManager == nil {
+		return nil
+	}
+	return walsummary.NewStreamWithContext(m.closeCtx, m.config.SummaryManager)
+}
+
+func (m *PChannelRecoveryManager) ObservedTimeTick() uint64 {
+	return m.observedTimeTick.Load()
+}
+
+// ObserveProgress publishes a complete prefix after ordered recovery dispatch.
+func (m *PChannelRecoveryManager) ObserveProgress(tt uint64) {
+	for prev := m.observedTimeTick.Load(); tt > prev; prev = m.observedTimeTick.Load() {
+		if m.observedTimeTick.CompareAndSwap(prev, tt) {
+			return
+		}
+	}
+}
+
 func (m *PChannelRecoveryManager) ObserveMessage(
 	ctx context.Context,
 	retained message.RetainedImmutableMessage,
@@ -152,6 +179,14 @@ func (m *PChannelRecoveryManager) ObserveMessage(
 	if m == nil {
 		return nil
 	}
+	if err := m.dispatchMessage(ctx, retained); err != nil {
+		return err
+	}
+	m.ObserveProgress(retained.Message().TimeTick())
+	return nil
+}
+
+func (m *PChannelRecoveryManager) dispatchMessage(ctx context.Context, retained message.RetainedImmutableMessage) error {
 	msg := retained.Message()
 	if funcutil.IsControlChannel(msg.VChannel()) && !msg.IsPChannelLevel() {
 		return nil
@@ -276,7 +311,7 @@ func (m *PChannelRecoveryManager) Start() {
 		defer ticker.Stop()
 		for {
 			select {
-			case <-m.closeCh:
+			case <-m.closeCtx.Done():
 				return
 			case now := <-ticker.C:
 				maxAge := paramtable.Get().DataNodeCfg.SyncPeriod.GetAsDuration(time.Second)
@@ -291,12 +326,14 @@ func (m *PChannelRecoveryManager) Start() {
 
 func (m *PChannelRecoveryManager) Close() {
 	m.closeOnce.Do(func() {
+		m.closeCancel()
 		if m.queryDispatcher != nil {
 			m.modules.Range(func(_ string, module *VChannelRecoveryModule) bool { module.CloseQueryResources(); return true })
-			_ = m.queryTransformLogStream.Close()
 			m.queryDispatcher.Close()
 		}
-		close(m.closeCh)
+		if m.queryTransformLogStream != nil {
+			_ = m.queryTransformLogStream.Close()
+		}
 	})
 	m.wg.Wait()
 }
@@ -516,7 +553,7 @@ func (m *PChannelRecoveryManager) AcquireStream(ctx context.Context, pchannel st
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-m.closeCh:
+	case <-m.closeCtx.Done():
 		return nil, wal.ErrTransformLogVChannelUnavailable
 	default:
 	}
@@ -524,7 +561,7 @@ func (m *PChannelRecoveryManager) AcquireStream(ctx context.Context, pchannel st
 	go func() {
 		select {
 		case <-ctx.Done():
-		case <-m.closeCh:
+		case <-m.closeCtx.Done():
 		case <-stream.Done():
 		}
 		_ = stream.Close()

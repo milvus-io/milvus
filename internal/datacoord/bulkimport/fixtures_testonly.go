@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	milvusstorage "github.com/milvus-io/milvus/internal/storage"
@@ -40,24 +41,60 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+// NewMetaForTest builds an initialized Meta without listing catalog records,
+// keeping the same per-key locks and secondary indexes as NewImportMeta.
+func NewMetaForTest(catalog metastore.GenericCatalog, jobs ...ImportJob) *Meta {
+	m := &Meta{
+		Jobs:     make(map[int64]ImportJob, len(jobs)),
+		tasks:    newImportTasks(),
+		Catalog:  catalog,
+		jobIndex: make(map[jobIndexKey]typeutil.UniqueSet),
+		jobMu:    lock.NewKeyLock[int64](),
+		taskMu:   lock.NewKeyLock[int64](),
+	}
+	for _, job := range jobs {
+		m.SetJobForTest(job)
+	}
+	return m
+}
+
+// SetJobForTest inserts or replaces a job directly in memory and updates the
+// secondary index without writing to Catalog. It removes any prior bucket entry
+// by jobID so tests that mutate a Job pointer in place before calling
+// SetJobForTest still move the job to its new (version, state) bucket.
+func (m *Meta) SetJobForTest(job ImportJob) {
+	m.Mu.Lock()
+	defer m.Mu.Unlock()
+	jobID := job.GetJobID()
+	for key, bucket := range m.jobIndex {
+		bucket.Remove(jobID)
+		if bucket.Len() == 0 {
+			delete(m.jobIndex, key)
+		}
+	}
+	m.Jobs[jobID] = job
+	m.indexJob(nil, job)
+}
 
 // newCapturingImportMeta builds an importMeta whose catalog records every proto
 // handed to SaveImportJob, so tests can assert what was actually persisted.
 func NewCapturingImportMeta(t *testing.T, saved *[]*datapb.ImportJob) ImportMeta {
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).RunAndReturn(
-		func(_ context.Context, job *datapb.ImportJob) error {
-			*saved = append(*saved, job)
-			return nil
-		}).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).RunAndReturn(mocks.OnSaved(func(_ context.Context, job *datapb.ImportJob) error {
+		*saved = append(*saved, job)
+		return nil
+	})).Maybe()
 	alloc := allocator.NewMockAllocator(t)
 	importMeta, err := NewImportMeta(context.Background(), catalog, alloc, nil)
 	require.NoError(t, err)

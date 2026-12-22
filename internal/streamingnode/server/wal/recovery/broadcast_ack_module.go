@@ -58,15 +58,16 @@ func newBroadcastAckModule(runtime moduleapi.Runtime) *broadcastAckModule {
 func (m *broadcastAckModule) Accept(
 	owner message.OwnedImmutableMessage,
 ) {
-	if owner.Message().BroadcastHeader() == nil {
+	msg := owner.Message()
+	if msg.BroadcastHeader() == nil {
 		owner.Release()
 		return
 	}
 	task := &broadcastAckTask{
 		module:       m,
 		owner:        owner,
-		vchannel:     owner.Message().VChannel(),
-		pchannelWide: owner.Message().IsPChannelLevel(),
+		vchannel:     msg.VChannel(),
+		pchannelWide: msg.IsPChannelLevel(),
 	}
 	m.ackTaskMu.Lock()
 	m.ackTasks = append(m.ackTasks, task)

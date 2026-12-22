@@ -28,6 +28,7 @@ import (
 
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
 	globaltask "github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -160,7 +161,7 @@ func TestLoadMetaPreservesTasksOnRecoveryError(t *testing.T) {
 	for _, failure := range []error{merr.WrapErrDataIntegrityMsg("conflicting lineage"), merr.WrapErrServiceUnavailableMsg("retry"), context.DeadlineExceeded} {
 		t.Run(failure.Error(), func(t *testing.T) {
 			mt := ctask.NewMockCompactionMeta(t)
-			catalog := mocks.NewDataCoordCatalog(t)
+			catalog := mocks.NewGenericCatalog(t)
 			taskMeta := ctask.NewCompactionTaskMetaOverCatalog(catalog)
 			plan := &datapb.CompactionTask{
 				PlanID: 10, Type: datapb.CompactionType_MixCompaction,
@@ -179,7 +180,7 @@ func TestLoadMetaPreservesTasksOnRecoveryError(t *testing.T) {
 
 func TestLoadMetaDiscardsObsoletePlan(t *testing.T) {
 	mt := ctask.NewMockCompactionMeta(t)
-	catalog := mocks.NewDataCoordCatalog(t)
+	catalog := mocks.NewGenericCatalog(t)
 	taskMeta := ctask.NewCompactionTaskMetaOverCatalog(catalog)
 	plan := &datapb.CompactionTask{
 		PlanID: 10, Type: datapb.CompactionType_MixCompaction,
@@ -189,7 +190,7 @@ func TestLoadMetaDiscardsObsoletePlan(t *testing.T) {
 	mt.EXPECT().GetCompactionChangeGroup(mock.Anything).Return(nil, nil).Once()
 	mt.EXPECT().ValidateSegmentStateBeforeCompleteCompactionMutation(mock.Anything).Return(merr.WrapErrSegmentNotFound(1)).Once()
 	dropped := make(chan struct{})
-	catalog.EXPECT().DropCompactionTask(mock.Anything, mock.Anything).Run(func(context.Context, *datapb.CompactionTask) { close(dropped) }).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.CompactionTaskType)).Run(mocks.RunSaved(func(context.Context, *datapb.CompactionTask) { close(dropped) })).Return(nil).Once()
 	inspector := &Inspector{meta: mt, compactionTaskMeta: taskMeta, stopCh: make(chan struct{})}
 	defer inspector.Stop()
 	require.NoError(t, inspector.LoadMeta())

@@ -173,11 +173,11 @@ replay protocol.
 - `ScalarBuildInput<T>` borrows stable typed batches; values are aligned with logical rows and
   include null rows. An empty validity view means all rows are valid and must not be subscripted.
   The backing storage passed for strings and arrays must stay alive until Build finishes.
-- `VectorBuildInput<T>` borrows the complete dense tensor or sparse rows and states the logical row
+- `VectorBuildInput<T>` transfers an owned dense tensor or borrows dense or sparse rows. It states the logical row
   count, physical row count, parent validity, optional embedding offsets, and additional scalar
   categories. A valid empty list and a null row must be distinguishable. `T` is the registry/engine
   dispatch tag; the elements of a sparse span are owning `SparseRow`s.
-- `PreparedVectorBuildFiles<T>` borrows the complete raw files and optional sidecars. The caller
+- `PreparedVectorBuildFiles<T>` references prepared raw files, optional sidecars, and an optional resident dataset. The caller
   keeps the input files stable until Build returns or throws; the Artifact owns its output staging
   independently. `scalar_info_path` distinguishes three states: not delivered, delivered without a
   file, and an actual file path.

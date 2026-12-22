@@ -20,6 +20,7 @@
 #include <array>
 #include <cstring>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <set>
@@ -31,6 +32,7 @@
 #include "common/Chunk.h"
 #include "common/ChunkWriter.h"
 #include "common/GroupChunk.h"
+#include "mmap/ColumnGetter.h"
 #include "mmap/ChunkedColumn.h"
 #include "mmap/ChunkedColumnFilter.h"
 #include "mmap/ChunkedColumnGroup.h"
@@ -694,15 +696,23 @@ TYPED_TEST(ColumnInterfaceTest, BuildValidRowIdsBuildsFullMapping) {
 }
 
 TYPED_TEST(ColumnInterfaceTest, GetterPinPolicyPreservesScalarLifetime) {
-    using Policy = ColumnInterface::GetterPinPolicy;
-    for (const auto policy : {Policy::Cache, Policy::Transient}) {
+    using Policy = GetterPinPolicy;
+    for (const auto policy : {Policy::Cache, Policy::Transient, Policy::Auto}) {
         auto fx = TypeParam::Create({{2, 2}, {}, false, DataType::INT32});
         const int64_t row = 3;
         {
-            auto getter =
-                fx.column->template OpenGetter<int32_t>(nullptr, policy);
+            EXPECT_THROW(ColumnGetter<double>(nullptr, *fx.column, policy),
+                         SegcoreError);
+            ColumnGetter<int32_t> getter(nullptr, *fx.column, policy);
             EXPECT_TRUE(fx.fetched->empty());
+            if (policy == Policy::Transient) {
+                EXPECT_THROW(getter.Get(row), SegcoreError);
+            } else {
+                EXPECT_EQ(getter.Get(row), 3);
+            }
             EXPECT_EQ(getter.GetOwn(row), 3);
+            EXPECT_THROW(getter.GetOwn(-1), SegcoreError);
+            EXPECT_THROW(getter.GetOwn(4), SegcoreError);
             if (fx.group) {
                 fx.group->ManualEvictCache();
             } else {
@@ -2277,6 +2287,43 @@ TYPED_TEST(ColumnInterfaceTest,
     EXPECT_TRUE(fx.pin_requests->empty());
 }
 
+TEST(ColumnInterfaceTest, TakeRejectsMismatchedChunkRowsOnPin) {
+    for (const int64_t rows : {1, 3}) {
+        SCOPED_TRACE(rows);
+        auto bytes = BuildChunkBuffer(rows, nullptr, false, 0);
+        std::vector<std::unique_ptr<Chunk>> chunks;
+        chunks.push_back(
+            MakeFixedChunk(rows, false, bytes.data(), bytes.size()));
+        auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
+            std::make_unique<TestChunkTranslator>(std::vector<int64_t>{2},
+                                                  "take_row_mismatch",
+                                                  std::move(chunks)),
+            nullptr);
+        ChunkedColumn column(
+            std::move(slot),
+            MakeTestFieldMeta({{2}, {}, false, DataType::INT32}));
+
+        // Row zero exists in both layouts. Reject the entire inconsistent cell.
+        const int64_t row = 0;
+        const auto offsets = OffsetView::From(&row, 1);
+        auto lazy = column.Take(nullptr, {offsets, TargetType::Int32});
+        ASSERT_NE(lazy, nullptr);
+        try {
+            lazy->Get<int32_t>(0);
+            FAIL() << "expected a chunk row count mismatch";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::DataFormatBroken);
+        }
+        EXPECT_THROW(
+            column.Take(
+                nullptr,
+                {offsets, TargetType::Int32, nullptr, TakePinPolicy::Batch}),
+            SegcoreError);
+        column.ManualEvictCache();
+        EXPECT_FALSE(column.CellsLoaded(&row, 1));
+    }
+}
+
 TYPED_TEST(ColumnInterfaceTest, BatchTakePrunesOnlyNonNullablePreloadedSkips) {
     for (const bool nullable : {false, true}) {
         ColumnSpec spec{{2, 2}, {{false, true}, {true, true}}, nullable};
@@ -2471,6 +2518,17 @@ TEST(ColumnPlannerTest, BatchStrategiesValidateOffsetsAndAllowEmptyRequests) {
                                 OffsetLookupStrategy::Bucket}) {
         const RawColumnPlanner planner(
             boundaries, OffsetLookupOptions{strategy, bucket_order, &buckets});
+        const int64_t first = 1;
+        EXPECT_THROW(OffsetView::Range(-1, 1), SegcoreError);
+        EXPECT_THROW(OffsetView::Range(0, -1), SegcoreError);
+        EXPECT_THROW(OffsetView::Range(std::numeric_limits<int64_t>::max(), 2),
+                     SegcoreError);
+        EXPECT_THROW(planner.LocateBatch(OffsetView::Range(4, 2)),
+                     SegcoreError);
+        const auto [cells, local] =
+            planner.LocateBatch(OffsetView::Range(first, 4));
+        EXPECT_EQ(cells, (std::vector<int64_t>{1, 3, 3, 3}));
+        EXPECT_EQ(local, (std::vector<int64_t>{1, 0, 1, 2}));
         for (const int64_t invalid : {-1, 5}) {
             const int64_t offsets64[]{0, invalid};
             const int32_t offsets32[]{0, static_cast<int32_t>(invalid)};
@@ -2481,7 +2539,8 @@ TEST(ColumnPlannerTest, BatchStrategiesValidateOffsetsAndAllowEmptyRequests) {
         }
         for (const auto offsets :
              {OffsetView::From(static_cast<const int32_t*>(nullptr), 0),
-              OffsetView::From(static_cast<const int64_t*>(nullptr), 0)}) {
+              OffsetView::From(static_cast<const int64_t*>(nullptr), 0),
+              OffsetView::Range(0, 0)}) {
             const auto result = planner.LocateBatch(offsets);
             EXPECT_TRUE(result.first.empty());
             EXPECT_TRUE(result.second.empty());
@@ -2853,6 +2912,9 @@ TEST(ColumnInterfaceTest, ReadArrayLengthsPreservesRowValidityAndOrder) {
         nullptr, ColumnInterface::RowRange{1, 3}, append);
     EXPECT_EQ(lengths, (std::vector<int64_t>{-1, 0, -1}));
     lengths.clear();
+    fx.column->ReadArrayLengths(nullptr, OffsetView::Range(1, 3), append);
+    EXPECT_EQ(lengths, (std::vector<int64_t>{-1, 0, -1}));
+    lengths.clear();
     const int32_t offsets[]{3, 0, 2, 3};
     fx.column->ReadArrayLengths(nullptr, OffsetView::From(offsets, 4), append);
     EXPECT_EQ(lengths, (std::vector<int64_t>{-1, 0, 0, -1}));
@@ -3073,6 +3135,19 @@ TEST(ColumnInterfaceTest, VarcharTakeBuildsOnlyRequestedOrderedViews) {
     auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
         std::move(translator), nullptr);
     auto pin_requests = std::make_shared<std::vector<std::vector<int64_t>>>();
+    struct SingleRowStringColumn : ScanCountingStringColumn {
+        using ScanCountingStringColumn::ScanCountingStringColumn;
+        ChunkReadMode
+        GetChunkReadMode(TargetType) const override {
+            return ChunkReadMode::SingleRow;
+        }
+    };
+    const SingleRowStringColumn invalid(slot, field_meta, pin_requests);
+    EXPECT_THROW(ColumnGetter<std::string_view>(
+                     nullptr, invalid, GetterPinPolicy::Transient),
+                 SegcoreError);
+    EXPECT_TRUE(pin_requests->empty());
+
     auto column = std::make_shared<ScanCountingStringColumn>(
         std::move(slot), field_meta, pin_requests);
 

@@ -16,34 +16,12 @@
 
 package datacoord
 
+// The key prefixes that the index metadata mode check reads outside the
+// generic catalog.
 const (
-	MetaPrefix                          = "datacoord-meta"
-	SegmentPrefix                       = MetaPrefix + "/s"
-	SegmentBinlogPathPrefix             = MetaPrefix + "/binlog"
-	SegmentDeltalogPathPrefix           = MetaPrefix + "/deltalog"
-	SegmentStatslogPathPrefix           = MetaPrefix + "/statslog"
-	SegmentBM25logPathPrefix            = MetaPrefix + "/bm25log"
-	ChannelRemovePrefix                 = MetaPrefix + "/channel-removal"
-	ChannelCheckpointPrefix             = MetaPrefix + "/channel-cp"
-	ImportJobPrefix                     = MetaPrefix + "/import-job"
-	ImportTaskPrefix                    = MetaPrefix + "/import-task"
-	ReshardTaskPrefix                   = MetaPrefix + "/reshard-task"
-	ImportTaskV3Prefix                  = MetaPrefix + "/import-task-v3"
-	PreImportTaskPrefix                 = MetaPrefix + "/preimport-task"
-	PreImportTaskV3Prefix               = MetaPrefix + "/preimport-v3-task"
-	CopySegmentJobPrefix                = MetaPrefix + "/copy-segment-job"
-	CopySegmentTaskPrefix               = MetaPrefix + "/copy-segment-task"
-	CompactionTaskPrefix                = MetaPrefix + "/compaction-task"
-	CompactionTargetPrefix              = MetaPrefix + "/compaction-target"
-	PartitionStatsInfoPrefix            = MetaPrefix + "/partition-stats"
-	PartitionStatsCurrentVersionPrefix  = MetaPrefix + "/current-partition-stats-version"
-	StatsTaskPrefix                     = MetaPrefix + "/stats-task"
-	ExternalCollectionRefreshJobPrefix  = MetaPrefix + "/external-collection-refresh-job"
-	ExternalCollectionRefreshTaskPrefix = MetaPrefix + "/external-collection-refresh-task"
-	SnapshotPrefix                      = MetaPrefix + "/snapshot"
-	ExportSnapshotJobPrefix             = MetaPrefix + "/export-snapshot-job"
-	DataViewPrefix                      = "coord/dv"
-
-	NonRemoveFlagTomestone = "non-removed"
-	RemoveFlagTomestone    = "removed"
+	MetaPrefix           = "datacoord-meta"
+	SegmentPrefix        = MetaPrefix + "/s"
+	ImportJobPrefix      = MetaPrefix + "/import-job"
+	CopySegmentJobPrefix = MetaPrefix + "/copy-segment-job"
+	SnapshotPrefix       = MetaPrefix + "/snapshot"
 )

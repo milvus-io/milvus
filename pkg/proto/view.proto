@@ -185,6 +185,8 @@ message QueryViewOfPartition {
     // Minimum physical base version required before this view reports Ready.
     // Parallel to segment_ids; zero preserves legacy metadata resolution.
     repeated int64 segment_manifest_versions = 4 [packed = true];
+    // Physical rows parallel to segment_ids. Ignore absent or misaligned counts.
+    repeated int64 segment_row_counts = 5 [packed = true];
 }
 
 // SyncRequest carries an atomic state-machine input or closes the stream.
@@ -354,6 +356,8 @@ message GetQueryPlanRequest {
     // Retry planning on the newest eligible View rather than sampling a handoff
     // source. Exact schema, load configuration and MVCC constraints still apply.
     bool bypass_handoff = 10;
+    // Keep the primary handoff route and omit any mirror plan.
+    bool primary_only = 11;
 }
 
 message GetMVCCTimestampRequest {
@@ -364,12 +368,39 @@ message GetMVCCTimestampResponse {
     QueryPlanMVCC mvcc = 1;
 }
 
-message GetQueryPlanResponse {
+// PlannedQuery is one self-contained Phase 1 planning output for a single QueryView.
+// Primary and mirror targets share this exact structure.
+message PlannedQuery {
     QueryPlan plan = 1;
     GrowingInlineResponse growing_inline_response = 2;
     ExecutionSummary execution_summary = 3;
     // Consumed by QueryViewClient; not part of the reusable worker plan.
     QueryPlanClientOptimizeInfo client_optimize_info = 4;
+}
+
+// MirrorExecution attaches a secondary target plan and its execution policy.
+// SN owns handoffPolicy configuration and delivers warmup_timeout_ms here so
+// Proxy stays a stateless executor.
+message MirrorExecution {
+    enum Mode {
+        // Race primary and target; first success returns. If primary wins,
+        // target continues warming up in the background for warmup_timeout_ms;
+        // if target wins, primary is canceled immediately.
+        RACE_FIRST_WIN = 0;
+    }
+    Mode mode = 1;
+    PlannedQuery target = 2;
+    // Time allowed for target to finish warming up in the background after
+    // primary wins (milliseconds). Non-positive cancels target immediately.
+    int64 warmup_timeout_ms = 3;
+}
+
+message GetQueryPlanResponse {
+    PlannedQuery primary = 1;
+    // Optional secondary execution during handoff warmup.
+    // Callers that do not support mirroring (e.g. streaming, statistics)
+    // execute primary only.
+    MirrorExecution mirror = 2;
 }
 
 // Diagnostic facts for the successful execution attempt, never execution controls.
@@ -440,6 +471,8 @@ service ViewQueryService {
     // QueryOnViewStream executes the same query over a bidirectional stream.
     rpc QueryOnViewStream(stream QueryOnViewStreamRequest) returns (stream QueryOnViewStreamResponse) {}
     rpc StatisticsOnView(StatisticsOnViewRequest) returns (StatisticsOnViewResponse) {}
+    // Read projected fields from the physical rows returned by SearchOnView.
+    rpc ReadHitsOnView(ReadHitsOnViewRequest) returns (ReadHitsOnViewResponse) {}
 }
 
 // Runtime physical row statistics: no expression, TTL or historical snapshot.
@@ -469,6 +502,8 @@ message SearchOnViewRequest {
     repeated SegmentSelection sub_selections = 6;
     SearchExecutionOptions execution_options = 7;
     int64 stream_chunk_bytes = 8;
+    // Positional overrides parallel to legacy_req.sub_reqs for hybrid ANN.
+    repeated SearchExecutionOptions sub_execution_options = 9;
 }
 
 message SearchOnViewResponse {
@@ -533,19 +568,52 @@ message VChannelReplicas {
 message QueryPlanClientOptimizeInfo {
     // Restore only explicitly marked payloads, preserving intentional clearing.
     QueryPayloadReuse reused_payloads = 1;
-    // Present only for eligible filter-first ANN searches.
+    // Inputs for regular ANN tuning, including growing-only searches.
     SearchOptimizationInfo search_optimization = 2;
+    // Parallel to sub_reqs. Skipped searches retain an empty slot.
+    repeated SearchOptimizationInfo sub_search_optimizations = 3;
+}
+
+message FieldIndexTypes {
+    repeated string index_types = 1;
 }
 
 message SearchOptimizationInfo {
     uint32 sealed_segment_count = 1;
     int64 vector_dim = 2;
     string index_type = 3;
+    // One row count per selected sealed segment, omitted if incomplete.
+    repeated int64 sealed_segment_row_counts = 4 [packed = true];
+    map<int64, FieldIndexTypes> field_index_types = 5;
 }
 
 message SearchExecutionOptions {
     bool filter_only = 1;
     bool enable_expr_cache = 2;
+    // Opt in to worker-local row locations for a subsequent field read.
+    // A worker confirms support by returning hit_locations with its hits.
+    bool return_hit_locations = 3;
+}
+
+message SegmentHitOffsets {
+    int64 segment_id = 1;
+    repeated int64 offsets = 2;
+}
+
+message ReadHitsOnViewRequest {
+    ShardID shard_id = 1;
+    QueryViewVersion version = 2;
+    QueryPlanMVCC mvcc = 3;
+    int64 collection_id = 4;
+    int32 schema_version = 5;
+    repeated int64 output_field_ids = 6;
+    repeated string dynamic_fields = 7;
+    // Output rows follow group order, then offset order, preserving duplicates.
+    repeated SegmentHitOffsets segments = 8;
+}
+
+message ReadHitsOnViewResponse {
+    internal.RetrieveResults legacy_results = 1;
 }
 
 // Context of one client RPC attempt, attached as an independent gRPC status

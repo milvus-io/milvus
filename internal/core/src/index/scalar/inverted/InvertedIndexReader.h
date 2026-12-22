@@ -52,13 +52,18 @@ IsSupportedType(DataType type) {
 
 }  // namespace inverted_params
 
+struct InvertedNullValidity {
+    bool all_valid{true};
+    TargetBitmap valid_bitmap;
+};
+
 template <typename T>
 /** @brief Owns the Tantivy engine, validity and optional backing directory. */
 struct InvertedIndexStorage {
     InvertedIndexStorage(
         std::shared_ptr<storage::LocalDirectory> directory,
         std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine,
-        std::shared_ptr<const std::vector<size_t>> null_offsets,
+        InvertedNullValidity validity,
         DataType value_type,
         bool nested,
         bool mmap,
@@ -82,11 +87,13 @@ struct InvertedIndexStorage {
     //
     // `all_valid_` leaves valid_bitmap_ empty rather than allocating rows/8
     // bytes of all-ones for a non-nullable field or a field with no nulls. A
-    // nested index is also all-valid in its own (element) domain: a null row
-    // emits no element, so every indexed element is valid, and the persisted
-    // offsets are row offsets that only segment-level validity can apply.
+    // legacy (element_nullable=false) nested index ignores persisted row-domain
+    // null offsets and stays all-valid in element coordinates; an
+    // element_nullable=true nested index materializes element-domain validity
+    // into `valid_bitmap_` when null elements are present.
     bool all_valid_{false};
     TargetBitmap valid_bitmap_;
+    ValidityKind validity_kind_;
     std::shared_ptr<const TargetBitmap> json_exists;
     DataType value_type_{DataType::NONE};
     bool nested_{false};
@@ -114,7 +121,7 @@ class InvertedIndex final
  public:
     InvertedIndex(std::shared_ptr<storage::LocalDirectory> directory,
                   std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine,
-                  std::shared_ptr<const std::vector<size_t>> null_offsets,
+                  InvertedNullValidity validity,
                   DataType value_type,
                   bool nested,
                   bool mmap,
@@ -155,7 +162,7 @@ class InvertedIndexReader final
     InvertedIndexReader(
         std::shared_ptr<storage::LocalDirectory> directory,
         std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine,
-        std::shared_ptr<const std::vector<size_t>> null_offsets,
+        InvertedNullValidity validity,
         DataType value_type,
         bool nested,
         bool mmap,
@@ -198,6 +205,14 @@ class InvertedIndexReader final
 
     TargetBitmap
     IsNotNull() const override;
+
+    std::optional<BitmapValidity>
+    SharedValidity() const override {
+        const auto& pin = GetStorage();
+        return BitmapValidity::Share(
+            pin->validity_kind_,
+            std::shared_ptr<const TargetBitmap>(pin, &pin->valid_bitmap_));
+    }
 
  private:
     friend class InvertedIndex<T>;

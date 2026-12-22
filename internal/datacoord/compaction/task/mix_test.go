@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -33,13 +34,13 @@ type MixCompactionTaskSuite struct {
 	suite.Suite
 
 	mockMeta           *MockCompactionMeta
-	mockCatalog        *mocks.DataCoordCatalog
+	mockCatalog        *mocks.GenericCatalog
 	compactionTaskMeta *CompactionTaskMeta
 }
 
 func (s *MixCompactionTaskSuite) SetupTest() {
 	s.mockMeta = newTestCompactionMeta(s.T())
-	s.mockCatalog = mocks.NewDataCoordCatalog(s.T())
+	s.mockCatalog = mocks.NewGenericCatalog(s.T())
 	s.compactionTaskMeta = NewCompactionTaskMetaOverCatalog(s.mockCatalog)
 }
 
@@ -53,10 +54,12 @@ func (s *MixCompactionTaskSuite) TestProcessRefreshPlan_NormalMix() {
 			InsertChannel: channel,
 			State:         commonpb.SegmentState_Flushed,
 			Binlogs:       binLogs,
+			Stats:         &datapb.Statistics{InsertBinlogSize: 32 << 20},
 		}}
 	}).Times(2)
 	task := NewMixCompactionTask(&datapb.CompactionTask{
 		PlanID:         1,
+		MaxSize:        1 << 30,
 		TriggerID:      19530,
 		CollectionID:   1,
 		PartitionID:    10,
@@ -73,11 +76,68 @@ func (s *MixCompactionTaskSuite) TestProcessRefreshPlan_NormalMix() {
 	plan, err := task.BuildCompactionRequest()
 	s.Require().NoError(err)
 
+	s.EqualValues(1<<30, plan.GetMaxSize())
+	s.EqualValues(64<<20, plan.GetReadBasisBytes())
 	s.Equal(2, len(plan.GetSegmentBinlogs()))
 	segIDs := lo.Map(plan.GetSegmentBinlogs(), func(b *datapb.CompactionSegmentBinlogs, _ int) int64 {
 		return b.GetSegmentID()
 	})
 	s.ElementsMatch([]int64{200, 201}, segIDs)
+}
+
+func (s *MixCompactionTaskSuite) TestBuildCompactionRequestPKPolicy() {
+	cfg := paramtable.Get()
+	key := &cfg.DataCoordCfg.SegmentPKReadyPolicy
+	previous := key.SwapTempValue("auto")
+	s.T().Cleanup(func() { key.SwapTempValue(previous) })
+	// Distinct factors make the admission decision observable for one input.
+	factor := &cfg.DataCoordCfg.TaskResourceMergeSortMemoryFactor
+	oldFactor := factor.SwapTempValue("3")
+	s.T().Cleanup(func() { factor.SwapTempValue(oldFactor) })
+	for _, tc := range []struct {
+		policy           string
+		namespace, merge bool
+	}{
+		{"auto", false, false},
+		{"either", false, false},
+		{"pk_indexed", false, false},
+		{"sorted", false, true},
+		{"none", false, true},
+		{"pk_indexed", true, true},
+	} {
+		s.Run(tc.policy+"/namespace="+strconv.FormatBool(tc.namespace), func() {
+			key.SwapTempValue(tc.policy)
+			mt := NewMockCompactionMeta(s.T())
+			mt.EXPECT().GetHealthySegment(mock.Anything, int64(200)).Return(meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: 200, State: commonpb.SegmentState_Flushed, IsSorted: true, StorageVersion: 2,
+				Binlogs: []*datapb.FieldBinlog{meta.GetFieldBinlogIDs(101, 1)},
+				Stats:   &datapb.Statistics{InsertBinlogSize: 128 * mib},
+			})).Twice()
+			alloc := allocator.NewMockAllocator(s.T())
+			alloc.EXPECT().AllocN(mock.Anything).Return(int64(100), int64(200), nil).Once()
+			task := NewMixCompactionTask(&datapb.CompactionTask{
+				PlanID: 1, Type: datapb.CompactionType_MixCompaction, InputSegments: []int64{200},
+				Schema: &schemapb.CollectionSchema{EnableNamespace: tc.namespace, Fields: []*schemapb.FieldSchema{
+					{FieldID: 101, IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+				}},
+			}, alloc, mt, nil, index.NewTestVersionManager())
+			resource := task.GetTaskResource()
+			wantMemory := 2 * 128 * mib
+			if tc.merge {
+				wantMemory = 3 * 128 * mib
+			}
+			s.Equal(wantMemory, resource.Memory)
+			// A config change after admission must not increase the priced reader count.
+			key.SwapTempValue("sorted")
+			plan, err := task.BuildCompactionRequest()
+			s.Require().NoError(err)
+			params, err := compaction.ParseParamsFromJSON(plan.GetJsonParams())
+			s.Require().NoError(err)
+			s.Equal(128*mib, plan.GetReadBasisBytes())
+			s.True(plan.GetSegmentBinlogs()[0].GetIsSorted())
+			s.Equal(tc.merge, compaction.CanMergeSort(plan, params))
+		})
+	}
 }
 
 func (s *MixCompactionTaskSuite) TestBuildCompactionRequest_DeferredBloomFilter() {
@@ -357,7 +417,7 @@ func (s *MixCompactionTaskSuite) TestQueryTaskOnWorker() {
 		NodeID:    111,
 	}, nil, s.mockMeta, s.compactionTaskMeta, index.NewTestVersionManager())
 
-	s.mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil)
+	s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 	cluster.EXPECT().QueryCompaction(mock.Anything, mock.Anything).Return(
 		&datapb.CompactionPlanResult{PlanID: 1, State: datapb.CompactionTaskState_timeout}, nil).Once()
 

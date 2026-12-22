@@ -108,6 +108,7 @@ func allocate(p *planningContext, shardID qviews.ShardID, baseRows map[int64]int
 // shares immutable segment metadata; no native DataView protobuf is needed.
 func (r *allocationResult) materialize(p *planningContext, shardID qviews.ShardID) *qviews.QueryViewAtCoordBuilder {
 	assignments := make(map[int64]map[int64][]int64)
+	rows := make(map[int64]int64, len(r.entries))
 	manifests := make(map[int64]int64, len(r.entries))
 	for _, segment := range r.entries {
 		node := r.assignments[segment.SegmentID]
@@ -116,6 +117,9 @@ func (r *allocationResult) materialize(p *planningContext, shardID qviews.ShardI
 		}
 		assignments[node][segment.PartitionID] = append(assignments[node][segment.PartitionID], segment.SegmentID)
 		manifests[segment.SegmentID] = segment.ManifestVersion
+		if !segment.MissingRowCount {
+			rows[segment.SegmentID] = segment.RowNum
+		}
 	}
 	stats := make(map[int64]int64, len(r.shard.Partitions))
 	for _, partition := range r.shard.Partitions {
@@ -128,6 +132,7 @@ func (r *allocationResult) materialize(p *planningContext, shardID qviews.ShardI
 		RequiredStreamingVersion:    r.shard.RequiredStreamingVersion,
 		SchemaVersion:               p.SchemaVersion(r.collectionID),
 		TransformStartAfterTimetick: r.shard.TransformStartAfterTimetick(),
+		SegmentRowCounts:            rows,
 		SegmentManifestVersions:     manifests, PartitionStatsVersions: stats,
 	}).SetAssignments(assignments).SetLoadInfoVersion(p.ConfigVersion(r.collectionID)).
 		SetPreparationPriority(p.preparationPriority(shardID))

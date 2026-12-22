@@ -166,6 +166,9 @@ class RawColumnBase : public ChunkStorage {
     Take(milvus::OpContext* op_ctx, TakeOptions options) const override;
 
  protected:
+    ChunkReadMode
+    GetChunkReadMode(TargetType target) const override;
+
     using TakeCellPin = std::function<PinWrapper<Chunk*>(int64_t)>;
     using TakeCellRead = std::function<Chunk*(int64_t)>;
     using TakeCellAccess = std::variant<TakeCellPin, TakeCellRead>;

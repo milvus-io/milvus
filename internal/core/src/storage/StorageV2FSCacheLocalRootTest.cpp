@@ -97,6 +97,30 @@ TEST(StorageV2FSCacheLocalRootTest, LoonFSRootPathRule) {
     EXPECT_EQ(LoonFSRootPath("", "files"), "files");
 }
 
+TEST(StorageV2FSCacheLocalRootTest, ScanDefaultsArePrivateAndRespectOverrides) {
+    CStorageConfig config{};
+    config.storage_type = "local";
+    auto input = MakeStorageProperties(config);
+    auto scan = MakeScanProperties(input);
+    EXPECT_FALSE(
+        std::get<bool>(scan->at(PROPERTY_READER_PARQUET_PREBUFFER_LAZY)));
+    EXPECT_EQ(std::get<std::string>(
+                  scan->at(PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY)),
+              "bytes");
+    EXPECT_FALSE(input->contains(PROPERTY_READER_PARQUET_PREBUFFER_LAZY));
+    EXPECT_FALSE(input->contains(PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY));
+
+    (*input)[PROPERTY_READER_PARQUET_PREBUFFER_LAZY] = true;
+    (*input)[PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY] =
+        std::string("parallelism");
+    scan = MakeScanProperties(input);
+    EXPECT_TRUE(
+        std::get<bool>(scan->at(PROPERTY_READER_PARQUET_PREBUFFER_LAZY)));
+    EXPECT_EQ(std::get<std::string>(
+                  scan->at(PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY)),
+              "parallelism");
+}
+
 TEST(StorageV2FSCacheLocalRootTest, InternalPropertiesUseSlashForLocal) {
     CStorageConfig c_config{};
     c_config.root_path = "/var/lib/milvus/data";
@@ -200,7 +224,7 @@ TEST(StorageProperties, RemoteBoundaryPreservesOptionsAndOwnsStrings) {
             previous_reader_limits.hole_size_limit_bytes,
             previous_reader_limits.range_size_limit_bytes);
     });
-    singleton.SetS3CrtQueueSizes(250);
+    singleton.SetS3CrtQueueSizes(180);
     singleton.SetArrowReaderConfig(1024, 4096);
     config.address = "objects.example:9000";
     config.log_level = "warn";
@@ -287,7 +311,7 @@ TEST(StorageProperties, RemoteBoundaryPreservesOptionsAndOwnsStrings) {
         EXPECT_TRUE(*use_crt);
         EXPECT_EQ(
             std::get<uint32_t>(defaults->at(PROPERTY_FS_S3_CRT_QUEUE_SIZES)),
-            250);
+            180);
         EXPECT_EQ(std::get<int64_t>(defaults->at(
                       PROPERTY_READER_PARQUET_PREBUFFER_HOLE_SIZE_LIMIT)),
                   1024);

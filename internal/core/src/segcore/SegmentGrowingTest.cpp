@@ -63,6 +63,7 @@
 #include "query/Plan.h"
 #include "query/PlanNode.h"
 #include "query/SearchOnGrowing.h"
+#include "mmap/ColumnGetter.h"
 #include "segcore/ConcurrentVector.h"
 #include "segcore/InsertRecord.h"
 #include "segcore/SegcoreConfig.h"
@@ -153,7 +154,18 @@ TEST(Growing, ColumnReadsOnlyPublishedRowsAcrossBlocks) {
     auto cursor =
         column->Scan(nullptr, ScanOptions::ForData(1, TargetType::Int64));
     ASSERT_TRUE(cursor);
+    ColumnGetter<int64_t> cached(nullptr, *column);
+    ColumnGetter<int64_t> transient(
+        nullptr, *column, GetterPinPolicy::Transient);
     record.ack_responder_->AddSegment(5, 6);
+    // A getter keeps the published prefix it observed when opened, even if
+    // its first access is after another block has become visible.
+    EXPECT_THROW(cached.Get(5), SegcoreError);
+    EXPECT_THROW(transient.GetOwn(5), SegcoreError);
+    EXPECT_THROW(transient.Get(0), SegcoreError);
+    EXPECT_EQ(cached.Get(0), 10);
+    EXPECT_EQ(transient.GetOwn(3), 13);
+    EXPECT_FALSE(transient.GetOwn(1).has_value());
     ScanBatch batch;
     ASSERT_TRUE(cursor->Next(4, ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(batch.row_id_start, 1);
@@ -195,7 +207,7 @@ TEST(Growing, ColumnReadsOnlyPublishedRowsAcrossBlocks) {
     EXPECT_TRUE(owned.data_skipped[1]);
     EXPECT_FALSE(owned.validity[3]);
 
-    auto getter = column->OpenGetter<int64_t>(nullptr);
+    ColumnGetter<int64_t> getter(nullptr, *column);
     EXPECT_EQ(getter.Get(5), 15);
     EXPECT_FALSE(getter.Get(1).has_value());
 }
@@ -207,6 +219,8 @@ TEST(Growing, TextColumnOnlyExposesValidity) {
     InsertRecordGrowing record(schema, 2);
     const auto column = record.get_column(field);
     ASSERT_TRUE(column);
+    const ColumnInterface& logical = *column;
+    EXPECT_THROW(logical.GetChunkReadMode(TargetType::None), SegcoreError);
 
     // Validity reads must not dereference TEXT slots: body access belongs to LOB.
     DataArray data;
@@ -802,6 +816,139 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestRejectsMissingDataFile) {
     EXPECT_EQ(segment->get_row_count(), 0);
 
     std::filesystem::remove_all(base_path);
+}
+
+TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestPreCancelled) {
+    auto schema = std::make_shared<Schema>();
+    AddStorageV3SystemFields(schema);
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+
+    auto base_path = (std::filesystem::path(TestLocalPath) /
+                      (GetParam() ? "growing_recovery_precancelled_async"
+                                  : "growing_recovery_precancelled_sync"))
+                         .string();
+    std::filesystem::remove_all(base_path);
+    auto cleanup =
+        folly::makeGuard([&] { std::filesystem::remove_all(base_path); });
+    milvus::test::V3SegmentTestData test_data(
+        schema, 1, 2, 1, TestLocalPath, base_path);
+
+    milvus::proto::segcore::SegmentLoadInfo load_info;
+    load_info.set_collectionid(1);
+    load_info.set_partitionid(2);
+    load_info.set_segmentid(5);
+    load_info.set_storageversion(STORAGE_V3);
+    load_info.set_num_of_rows(test_data.TotalRows());
+    load_info.set_manifest_path(test_data.ManifestPathJson());
+    load_info.set_insert_channel("by-dev-rootcoord-dml_0_1v0");
+
+    auto segment =
+        CreateGrowingSegment(schema, empty_index_meta, load_info.segmentid());
+    segment->SetLoadInfo(load_info);
+
+    folly::CancellationSource cancel_source;
+    cancel_source.requestCancellation();
+    milvus::OpContext op_ctx(cancel_source.getToken());
+    milvus::tracer::TraceContext trace_ctx;
+    try {
+        segment->Load(trace_ctx, &op_ctx);
+        FAIL() << "expected ErrorCode::FollyCancel";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
+    }
+    EXPECT_EQ(segment->get_row_count(), 0);
+}
+
+TEST_P(GrowingManifestLoadTest,
+       LoadStorageV3ManifestCancelledWhileWaitingForAdmission) {
+    auto schema = std::make_shared<Schema>();
+    AddStorageV3SystemFields(schema);
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    constexpr int64_t dim = 4;
+    auto vec = schema->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, dim, knowhere::metric::L2);
+    schema->set_primary_field_id(pk);
+
+    auto base_path = (std::filesystem::path(TestLocalPath) /
+                      (GetParam() ? "growing_recovery_admission_cancel_async"
+                                  : "growing_recovery_admission_cancel_sync"))
+                         .string();
+    std::filesystem::remove_all(base_path);
+    auto cleanup =
+        folly::makeGuard([&] { std::filesystem::remove_all(base_path); });
+    milvus::test::V3SegmentTestData test_data(schema,
+                                              2,
+                                              3,
+                                              1,
+                                              TestLocalPath,
+                                              base_path,
+                                              "",
+                                              /*file_per_batch=*/true);
+
+    milvus::proto::segcore::SegmentLoadInfo load_info;
+    load_info.set_collectionid(1);
+    load_info.set_partitionid(2);
+    load_info.set_segmentid(6);
+    load_info.set_storageversion(STORAGE_V3);
+    load_info.set_priority(proto::common::LoadPriority::LOW);
+    load_info.set_num_of_rows(test_data.TotalRows());
+    load_info.set_manifest_path(test_data.ManifestPathJson());
+    load_info.set_insert_channel("by-dev-rootcoord-dml_0_1v0");
+
+    auto segment =
+        CreateGrowingSegment(schema, empty_index_meta, load_info.segmentid());
+    segment->SetLoadInfo(load_info);
+
+    // Occupy the only admission slot so LoadColumnGroup blocks inside
+    // ReadCellsAsync (async mode) or admission.AcquireAsync (sync mode).
+    auto& admission = storage::LoadAdmissionController::GetInstance();
+    admission.SetCapacitySlots(1);
+    auto lease = folly::coro::blockingWait(
+        admission.AcquireAsync({0, 1}, storage::LoadSchedulingPriority::High));
+
+    folly::CancellationSource cancel_source;
+    milvus::OpContext op_ctx(cancel_source.getToken());
+    milvus::tracer::TraceContext trace_ctx;
+    auto load = std::async(std::launch::async,
+                           [&] { segment->Load(trace_ctx, &op_ctx); });
+    // Declared after load so stack unwinding on any early ASSERT_* failure
+    // cancels and releases the admission slot before ~std::future waits.
+    auto cleanup_load = folly::makeGuard([&] {
+        cancel_source.requestCancellation();
+        lease.Release();
+    });
+
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    double pending = 0;
+    do {
+        admission.UpdateMetrics();
+        pending = milvus::monitor::internal_load_admission_pending_requests_low
+                      .Value() +
+                  milvus::monitor::internal_load_admission_pending_requests_high
+                      .Value();
+        if (pending > 0) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (std::chrono::steady_clock::now() < deadline);
+    ASSERT_GT(pending, 0);
+    EXPECT_EQ(load.wait_for(std::chrono::milliseconds(0)),
+              std::future_status::timeout);
+
+    // Cancel without releasing the admission lease: both async and sync modes
+    // must unblock promptly and surface ErrorCode::FollyCancel.
+    cancel_source.requestCancellation();
+    ASSERT_EQ(load.wait_for(std::chrono::seconds(10)),
+              std::future_status::ready);
+    try {
+        load.get();
+        FAIL() << "expected ErrorCode::FollyCancel";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
+    }
+    EXPECT_EQ(segment->get_row_count(), 0);
 }
 
 TEST(Growing, InsertSkipsMissingFunctionOutputField) {

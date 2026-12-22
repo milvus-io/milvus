@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datanode/index"
 	pkcompaction "github.com/milvus-io/milvus/internal/datanode/pkindex/compaction"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/analyzer"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
@@ -212,7 +213,7 @@ func (node *DataNode) Init() error {
 		node.importScheduler = importv2.NewScheduler(node.importTaskMgr)
 		node.importV3Metrics = importv3.NewMetrics(serverID)
 		node.importV3Scheduler = importv3.NewScheduler(node.ctx, nodeTaskCapacity, node.importV3Metrics)
-		importv3.CleanImportV3Prefixes()
+		storage.CleanOutputSpill()
 
 		if err := node.initPKIndexCompaction(); err != nil {
 			log.Error(node.ctx, "init primary key index compaction failed", mlog.Err(err))

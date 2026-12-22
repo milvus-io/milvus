@@ -45,6 +45,7 @@
 #include "index/vector/VectorMemBuilder.h"
 #include "knowhere/build_scheduler.h"
 #include "knowhere/comp/index_param.h"
+#include "knowhere/feder/IVFFlat.h"
 #include "knowhere/version.h"
 #include "storage/artifact/LoadOptions.h"
 
@@ -159,7 +160,7 @@ Adapt(const Profile& profile, int64_t rows = kRows) {
 template <typename T>
 IIndexReaderBasePtr
 BuildAndLoad(const AdaptedIndexType& adapted,
-             const VectorBuildInput<T>& input,
+             VectorBuildInput<T>&& input,
              TestArtifactData& persisted,
              bool mmap = false) {
     auto builder = BuilderRegistry<VectorBuildInput<T>>::Instance().Create(
@@ -167,7 +168,7 @@ BuildAndLoad(const AdaptedIndexType& adapted,
     if (!builder) {
         return nullptr;
     }
-    auto artifact = std::move(*builder).Build(input);
+    auto artifact = std::move(*builder).Build(std::move(input));
     TestArtifactSink sink(persisted, storage::Generation::V1V2);
     artifact->Serialize(sink);
     sink.Finish();
@@ -524,6 +525,61 @@ INSTANTIATE_TEST_SUITE_P(LegacyVectorFamilies,
                              return std::string(info.param.name);
                          });
 
+TEST(VectorFamilyEdgeTest, BuildClearsOnlyOwnedTensorViews) {
+    const auto adapted = Adapt(Profiles().front());
+    const auto values = FloatData();
+    for (const bool owned : {false, true}) {
+        auto builder =
+            BuilderRegistry<VectorBuildInput<float>>::Instance().Create(
+                adapted.family, adapted.params);
+        ASSERT_NE(builder, nullptr);
+        VectorBuildInput<float> input{
+            .physical_values = values,
+            .logical_rows = kRows,
+            .physical_rows = kRows,
+            .dim = kDim,
+        };
+        if (owned) {
+            const auto bytes = input.physical_values.size_bytes();
+            input.owned_tensor = knowhere::DataSet::AllocateTensor(bytes);
+            std::memcpy(input.owned_tensor.get(), values.data(), bytes);
+            input.physical_values = {
+                reinterpret_cast<const float*>(input.owned_tensor.get()),
+                values.size()};
+        }
+
+        auto artifact = std::move(*builder).Build(std::move(input));
+        ASSERT_NE(artifact, nullptr);
+        EXPECT_EQ(input.owned_tensor, nullptr);
+        if (owned) {
+            EXPECT_EQ(input.physical_values.data(), nullptr);
+            EXPECT_TRUE(input.physical_values.empty());
+        } else {
+            EXPECT_EQ(input.physical_values.data(), values.data());
+            EXPECT_EQ(input.physical_values.size(), values.size());
+        }
+    }
+}
+
+TEST(VectorFamilyEdgeTest, RejectsMismatchedTensorBeforeTransfer) {
+    const auto adapted = Adapt(Profiles().front());
+    auto builder = BuilderRegistry<VectorBuildInput<float>>::Instance().Create(
+        adapted.family, adapted.params);
+    ASSERT_NE(builder, nullptr);
+    const auto values = FloatData();
+    VectorBuildInput<float> input{
+        .physical_values = values,
+        .logical_rows = kRows,
+        .physical_rows = kRows,
+        .dim = kDim,
+        .owned_tensor =
+            knowhere::DataSet::AllocateTensor(values.size() * sizeof(float)),
+    };
+    EXPECT_THROW(std::move(*builder).Build(std::move(input)), SegcoreError);
+    EXPECT_NE(input.owned_tensor, nullptr);
+    EXPECT_EQ(input.physical_values.data(), values.data());
+}
+
 TEST(VectorFamilyEdgeTest, EmptyEmbeddingListsReturnDefaultReservation) {
     auto adapted = AdaptIndexType({
         .index_type = knowhere::IndexEnum::INDEX_FAISS_IDMAP,
@@ -729,6 +785,68 @@ TEST(VectorFamilyEdgeTest, InterimIVFPQChunksBuildAddAndFilteredSearch) {
         EXPECT_GE(row, kRows / 2);
         EXPECT_LT(row, kRows);
     }
+}
+
+TEST(VectorFamilyEdgeTest, InterimNullableIVFFlatTrainsOnMergedPrefix) {
+    auto values = FloatData();
+    constexpr int64_t logical_rows = 2 * kRows;
+    std::array<bool, logical_rows> valid{};
+    for (int64_t i = 1; i < logical_rows; i += 2) {
+        valid[i] = true;
+    }
+    using Chunk = std::span<const float>;
+    const Chunk data(values);
+    const std::vector<float> first(values.begin(), values.begin() + 100 * kDim);
+    const std::array<Chunk, 6> chunks{Chunk{},
+                                      first,
+                                      Chunk{},
+                                      data.subspan(100 * kDim, 100 * kDim),
+                                      data.subspan(200 * kDim, 100 * kDim),
+                                      data.subspan(300 * kDim)};
+    Profile profile{"InterimNullableIVFFlat",
+                    knowhere::IndexEnum::INDEX_FAISS_IVFFLAT,
+                    "L2",
+                    DataType::VECTOR_FLOAT,
+                    kDim,
+                    {{knowhere::indexparam::NLIST, 16}},
+                    {}};
+    VectorMemBuilder<float> builder(
+        DataType::NONE,
+        profile.type,
+        profile.metric,
+        knowhere::Version::GetCurrentVersion().VersionNumber(),
+        kDim,
+        Adapt(profile, logical_rows).params);
+    auto artifact = std::move(builder).Build(InterimVectorBuildInput<float>{
+        .physical_chunks = chunks,
+        .logical_rows = logical_rows,
+        .physical_rows = kRows,
+        .dim = kDim,
+        .parent_validity = ValidityView::FromExpanded(valid.data()),
+        .build_threshold = 256,
+    });
+    auto engine = std::move(*artifact).IntoEngine();
+    auto& index = engine.native_index;
+    auto result = index.GetIndexMeta(knowhere::Json::object());
+    ASSERT_TRUE(result.has_value()) << result.what();
+    auto meta = knowhere::Json::parse(result.value()->GetJsonInfo())
+                    .get<knowhere::feder::ivfflat::IVFFlatMeta>();
+    // MatchNlist caps training at one centroid per 39 rows. Training on
+    // 100, 300 or all 512 physical rows produces 2, 7 or 13 lists.
+    EXPECT_EQ(meta.GetNlist(), 7);
+    EXPECT_EQ(meta.GetNtotal(), kRows);
+
+    // The last training row and first appended row straddle the merge.
+    const knowhere::Json search{
+        {knowhere::meta::METRIC_TYPE, profile.metric},
+        {knowhere::meta::TOPK, 1},
+        {knowhere::indexparam::NPROBE, meta.GetNlist()}};
+    auto hits = index.Search(
+        GenDataset(2, kDim, values.data() + 299 * kDim), search, BitsetView{});
+    ASSERT_TRUE(hits.has_value()) << hits.what();
+    ASSERT_NE(hits.value()->GetIds(), nullptr);
+    EXPECT_EQ(hits.value()->GetIds()[0], 599);
+    EXPECT_EQ(hits.value()->GetIds()[1], 601);
 }
 
 TEST(VectorFamilyEdgeTest, IVFFlatCCIteratorYieldsOffsetsAndDistances) {

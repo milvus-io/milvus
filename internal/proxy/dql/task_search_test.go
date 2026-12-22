@@ -1304,7 +1304,7 @@ func TestSearchTask_PreExecute(t *testing.T) {
 		st.ctx = ctxTimeout
 		assert.NoError(t, st.PreExecute(ctx))
 		assert.True(t, st.isIterator)
-		assert.True(t, st.GetMvccTimestamp() > 0)
+		assert.Equal(t, uint64(1000), st.GetMvccTimestamp())
 		assert.Equal(t, uint64(1000), st.GetGuaranteeTimestamp())
 	})
 
@@ -1657,6 +1657,12 @@ func TestSearchTask_WithFunctions(t *testing.T) {
 			{
 				FieldID: 104, Name: "ts", DataType: schemapb.DataType_Int64,
 			},
+			{
+				FieldID: 105, Name: "vector3", DataType: schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{
+					{Key: "dim", Value: "4"},
+				},
+			},
 		},
 		Functions: []*schemapb.FunctionSchema{
 			{
@@ -1880,6 +1886,66 @@ func TestSearchTask_WithFunctions(t *testing.T) {
 		err = task.PreExecute(ctx)
 		assert.Error(t, err)
 	}
+
+	t.Run("hybrid revalidates only function outputs", func(t *testing.T) {
+		task := getHybridSearchTask(t, collectionName, [][]string{{"sentence1"}})
+		task.request.SubReqs = append(task.request.SubReqs, &milvuspb.SubSearchRequest{
+			PlaceholderGroup: mustMarshalPlaceholderGroup(t, commonpb.PlaceholderType_FloatVector, [][]byte{make([]byte, 4*4)}),
+			SearchParams: []*commonpb.KeyValuePair{
+				{Key: AnnsFieldKey, Value: "vector3"},
+				{Key: TopKKey, Value: "10"},
+			},
+			Nq: 1,
+		})
+		var validated []int64
+		mockValidate := mockey.Mock((*SearchTask).validateFunctionOutputDimensions).
+			To(func(_ *SearchTask, _ []byte, fieldID int64) error {
+				validated = append(validated, fieldID)
+				return nil
+			}).
+			Build()
+		defer mockValidate.UnPatch()
+
+		require.NoError(t, task.PreExecute(ctx))
+		assert.Equal(t, []int64{102}, validated)
+	})
+
+	invalidFunctionOutput := mustMarshalPlaceholderGroup(
+		t,
+		commonpb.PlaceholderType_FloatVector,
+		[][]byte{make([]byte, 3*4)},
+	)
+	mockProcessSearch := mockey.Mock((*embedding.FunctionExecutor).ProcessSearch).
+		To(func(_ *embedding.FunctionExecutor, _ context.Context, req *internalpb.SearchRequest) error {
+			if req.GetIsAdvanced() {
+				req.SubReqs[0].PlaceholderGroup = invalidFunctionOutput
+			} else {
+				req.PlaceholderGroup = invalidFunctionOutput
+			}
+			return nil
+		}).
+		Build()
+	defer mockProcessSearch.UnPatch()
+
+	t.Run("invalid function output dimension", func(t *testing.T) {
+		task := getSearchTask(t, collectionName, []string{"sentence"}, false)
+
+		err := task.PreExecute(ctx)
+
+		assert.ErrorIs(t, err, merr.ErrFunctionFailed)
+		assert.False(t, merr.IsRetryableErr(err))
+		assert.Contains(t, err.Error(), "vector dimension mismatch")
+	})
+
+	t.Run("invalid hybrid function output dimension", func(t *testing.T) {
+		task := getHybridSearchTask(t, collectionName, [][]string{{"sentence1"}, {"sentence2"}})
+
+		err := task.PreExecute(ctx)
+
+		assert.ErrorIs(t, err, merr.ErrFunctionFailed)
+		assert.False(t, merr.IsRetryableErr(err))
+		assert.Contains(t, err.Error(), "vector dimension mismatch")
+	})
 }
 
 func getMixCoord() *mocks.MixCoord {
@@ -4676,152 +4742,57 @@ func TestGetPartitionIDs(t *testing.T) {
 }
 
 func TestSearchTask_CanSkipAllocTimestamp(t *testing.T) {
-	dbName := "test_query"
-	collName := "test_skip_alloc_timestamp"
-	collID := UniqueID(111)
-	mockMetaCache := newTestCache()
-
-	t.Run("default consistency level", func(t *testing.T) {
-		mockTest(t, (*metacache.MetaCache).GetCollectionID, collID, nil)
-
-		// Sequential consistency-level responses: Eventually, Bounded, Strong.
-		levels := []commonpb.ConsistencyLevel{
-			commonpb.ConsistencyLevel_Eventually,
-			commonpb.ConsistencyLevel_Bounded,
-			commonpb.ConsistencyLevel_Strong,
+	testDQLTimestampWithTTL(t, func(cache Cache, level commonpb.ConsistencyLevel, useDefault bool, guarantee uint64) bool {
+		task := &SearchTask{
+			baseTask: baseTask{MetaCache: cache},
+			request: &milvuspb.SearchRequest{
+				DbName:                "db",
+				CollectionName:        "collection",
+				ConsistencyLevel:      level,
+				UseDefaultConsistency: useDefault,
+				GuaranteeTimestamp:    guarantee,
+			},
 		}
-		idx := 0
-		patch := mockTestTo(t, (*metacache.MetaCache).GetCollectionInfo, func(_ *metacache.MetaCache, _ context.Context, _, _ string, _ int64) (*collectionInfo, error) {
-			level := levels[idx]
-			idx++
-			return &collectionInfo{CollID: collID, ConsistencyLevel: level}, nil
+		return task.CanSkipAllocTimestamp()
+	})
+
+	task := &SearchTask{}
+	require.True(t, task.CanSkipAllocTimestamp(), "nil request")
+
+	for _, level := range []commonpb.ConsistencyLevel{
+		commonpb.ConsistencyLevel_Strong,
+		commonpb.ConsistencyLevel_Bounded,
+		commonpb.ConsistencyLevel_Session,
+		commonpb.ConsistencyLevel_Eventually,
+		commonpb.ConsistencyLevel_Customized,
+	} {
+		t.Run(level.String(), func(t *testing.T) {
+			req := &milvuspb.SearchRequest{ConsistencyLevel: level}
+			task := &SearchTask{request: req}
+			require.True(t, task.CanSkipAllocTimestamp())
+
+			req.GuaranteeTimestamp = 123
+			require.True(t, task.CanSkipAllocTimestamp())
+
+			req.SearchParams = []*commonpb.KeyValuePair{{Key: IteratorField, Value: "true"}}
+			require.True(t, task.CanSkipAllocTimestamp(), "iterator continuation")
+			req.GuaranteeTimestamp = 0
+			require.False(t, task.CanSkipAllocTimestamp(), "first iterator page")
 		})
-		defer patch.UnPatch()
+	}
 
-		st := &SearchTask{
-			baseTask: baseTask{MetaCache: mockMetaCache},
-			request: &milvuspb.SearchRequest{
-				Base:                  nil,
-				DbName:                dbName,
-				CollectionName:        collName,
-				UseDefaultConsistency: true,
-			},
-		}
-		skip := st.CanSkipAllocTimestamp()
-		assert.True(t, skip)
-
-		skip = st.CanSkipAllocTimestamp()
-		assert.True(t, skip)
-
-		skip = st.CanSkipAllocTimestamp()
-		assert.False(t, skip)
-	})
-
-	t.Run("request consistency level", func(t *testing.T) {
-		mockTest(t, (*metacache.MetaCache).GetCollectionInfo,
-			&collectionInfo{
-				CollID:           collID,
-				ConsistencyLevel: commonpb.ConsistencyLevel_Eventually,
-			}, nil)
-
-		st := &SearchTask{
-			baseTask: baseTask{MetaCache: mockMetaCache},
-			request: &milvuspb.SearchRequest{
-				Base:                  nil,
-				DbName:                dbName,
-				CollectionName:        collName,
-				UseDefaultConsistency: false,
-				ConsistencyLevel:      commonpb.ConsistencyLevel_Eventually,
-			},
-		}
-
-		skip := st.CanSkipAllocTimestamp()
-		assert.True(t, skip)
-
-		st.request.ConsistencyLevel = commonpb.ConsistencyLevel_Bounded
-		skip = st.CanSkipAllocTimestamp()
-		assert.True(t, skip)
-
-		st.request.ConsistencyLevel = commonpb.ConsistencyLevel_Strong
-		skip = st.CanSkipAllocTimestamp()
-		assert.False(t, skip)
-	})
-
-	t.Run("legacy_guarantee_ts", func(t *testing.T) {
-		st := &SearchTask{
-			baseTask: baseTask{MetaCache: mockMetaCache},
-			request: &milvuspb.SearchRequest{
-				Base:                  nil,
-				DbName:                dbName,
-				CollectionName:        collName,
-				UseDefaultConsistency: false,
-				ConsistencyLevel:      commonpb.ConsistencyLevel_Strong,
-			},
-		}
-
-		skip := st.CanSkipAllocTimestamp()
-		assert.False(t, skip)
-
-		st.request.GuaranteeTimestamp = 1 // eventually
-		skip = st.CanSkipAllocTimestamp()
-		assert.True(t, skip)
-
-		st.request.GuaranteeTimestamp = 2 // bounded
-		skip = st.CanSkipAllocTimestamp()
-		assert.True(t, skip)
-	})
-
-	t.Run("failed", func(t *testing.T) {
-		// GetCollectionInfo errors on the first call, then succeeds;
-		// GetCollectionID errors from the second call.
-		infoCalls := 0
-		idCalls := 0
-		mockTestTo(t, (*metacache.MetaCache).GetCollectionID, func(_ *metacache.MetaCache, _ context.Context, _, _ string) (int64, error) {
-			idCalls++
-			if idCalls >= 2 {
-				return 0, errors.New("mock error")
-			}
-			return collID, nil
-		})
-		mockTestTo(t, (*metacache.MetaCache).GetCollectionInfo, func(_ *metacache.MetaCache, _ context.Context, _, _ string, _ int64) (*collectionInfo, error) {
-			infoCalls++
-			if infoCalls == 1 {
-				return nil, errors.New("mock error")
-			}
-			return &collectionInfo{CollID: collID, ConsistencyLevel: commonpb.ConsistencyLevel_Eventually}, nil
-		})
-
-		st := &SearchTask{
-			baseTask: baseTask{MetaCache: mockMetaCache},
-			request: &milvuspb.SearchRequest{
-				Base:                  nil,
-				DbName:                dbName,
-				CollectionName:        collName,
-				UseDefaultConsistency: true,
-				ConsistencyLevel:      commonpb.ConsistencyLevel_Eventually,
-			},
-		}
-
-		skip := st.CanSkipAllocTimestamp()
-		assert.False(t, skip)
-
-		skip = st.CanSkipAllocTimestamp()
-		assert.False(t, skip)
-
-		st2 := &SearchTask{
-			baseTask: baseTask{MetaCache: mockMetaCache},
-			request: &milvuspb.SearchRequest{
-				Base:                  nil,
-				DbName:                dbName,
-				CollectionName:        collName,
-				UseDefaultConsistency: false,
-				ConsistencyLevel:      commonpb.ConsistencyLevel_Eventually,
-			},
-		}
-
-		skip = st2.CanSkipAllocTimestamp()
-		assert.True(t, skip)
-	})
+	// A missing cache cannot establish that the collection needs a TTL cutoff.
+	req := &milvuspb.SearchRequest{UseDefaultConsistency: true}
+	task.request = req
+	require.True(t, task.CanSkipAllocTimestamp())
+	for _, value := range []string{"false", "invalid", "1", "TRUE"} {
+		req.SearchParams = []*commonpb.KeyValuePair{{Key: IteratorField, Value: value}}
+		require.True(t, task.CanSkipAllocTimestamp(), value)
+	}
+	req.SearchParams = []*commonpb.KeyValuePair{{Key: IteratorField, Value: "True"}}
+	require.False(t, task.CanSkipAllocTimestamp())
+	req.SubReqs = []*milvuspb.SubSearchRequest{{}}
+	require.True(t, task.CanSkipAllocTimestamp(), "hybrid search")
 }
 
 type MaterializedViewTestSuite struct {
@@ -7282,16 +7253,19 @@ func TestSearchTask_ArrayOfVectorSimpleSearch(t *testing.T) {
 	}
 	schemaInfo := mustNewSchemaInfo(schema)
 
-	makePlaceholderGroup := func(phType commonpb.PlaceholderType) []byte {
+	makePlaceholderGroupWithSize := func(phType commonpb.PlaceholderType, valueSize int) []byte {
 		phg := &commonpb.PlaceholderGroup{
 			Placeholders: []*commonpb.PlaceholderValue{{
 				Tag:    "$0",
 				Type:   phType,
-				Values: [][]byte{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}}, // 4 floats
+				Values: [][]byte{make([]byte, valueSize)},
 			}},
 		}
 		bs, _ := proto.Marshal(phg)
 		return bs
+	}
+	makePlaceholderGroup := func(phType commonpb.PlaceholderType) []byte {
+		return makePlaceholderGroupWithSize(phType, 16) // 4 floats
 	}
 
 	// paramsJSON is inlined into the ParamsKey field; iterator flags are
@@ -7361,6 +7335,19 @@ func TestSearchTask_ArrayOfVectorSimpleSearch(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
+	t.Run("element-level dimension mismatch should fail", func(t *testing.T) {
+		task := makeTask("emb_vec", commonpb.PlaceholderType_FloatVector, plainParams, false, false)
+		task.request.SearchInput = &milvuspb.SearchRequest_PlaceholderGroup{
+			PlaceholderGroup: makePlaceholderGroupWithSize(commonpb.PlaceholderType_FloatVector, 32),
+		}
+
+		err := task.initSearchRequest(ctx)
+
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "vector dimension mismatch")
+		assert.Contains(t, err.Error(), "emb_vec")
+	})
+
 	t.Run("element-level legacy iterator should fail", func(t *testing.T) {
 		task := makeTask("emb_vec", commonpb.PlaceholderType_FloatVector, plainParams, true, false)
 		err := task.initSearchRequest(ctx)
@@ -7392,11 +7379,37 @@ func TestSearchTask_ArrayOfVectorSimpleSearch(t *testing.T) {
 		assert.Contains(t, err.Error(), "search iterator is not supported for multi-search-multi")
 	})
 
+	t.Run("emblist dimension mismatch should fail", func(t *testing.T) {
+		task := makeTask("emb_vec", commonpb.PlaceholderType_EmbListFloatVector, plainParams, false, false)
+		task.request.SearchInput = &milvuspb.SearchRequest_PlaceholderGroup{
+			PlaceholderGroup: makePlaceholderGroupWithSize(commonpb.PlaceholderType_EmbListFloatVector, 20),
+		}
+
+		err := task.initSearchRequest(ctx)
+
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "vector dimension mismatch")
+		assert.Contains(t, err.Error(), "emb_vec")
+	})
+
 	t.Run("regular vector range search should succeed", func(t *testing.T) {
 		// Regression: new checks must not impact plain FloatVector fields.
 		task := makeTask("regular_vec", commonpb.PlaceholderType_FloatVector, rangeParams, false, false)
 		err := task.initSearchRequest(ctx)
 		assert.NoError(t, err)
+	})
+
+	t.Run("regular vector dimension mismatch should fail", func(t *testing.T) {
+		task := makeTask("regular_vec", commonpb.PlaceholderType_FloatVector, plainParams, false, false)
+		task.request.SearchInput = &milvuspb.SearchRequest_PlaceholderGroup{
+			PlaceholderGroup: makePlaceholderGroupWithSize(commonpb.PlaceholderType_FloatVector, 12),
+		}
+
+		err := task.initSearchRequest(ctx)
+
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "vector dimension mismatch")
+		assert.Contains(t, err.Error(), "regular_vec")
 	})
 
 	t.Run("regular vector with element_filter should fail", func(t *testing.T) {
@@ -7416,7 +7429,8 @@ func TestSearchTask_ArrayOfVectorSimpleSearch(t *testing.T) {
 
 		err := task.initSearchRequest(ctx)
 
-		assert.NoError(t, err)
+		require.NoError(t, err)
+		assert.Equal(t, internalpb.SearchType_DEFAULT, task.GetSearchType())
 	})
 
 	t.Run("embedding-list struct vector with element_filter should fail", func(t *testing.T) {
@@ -7428,6 +7442,26 @@ func TestSearchTask_ArrayOfVectorSimpleSearch(t *testing.T) {
 		assert.Error(t, err)
 		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 		assert.Contains(t, err.Error(), "element_filter is only supported")
+	})
+}
+
+func TestSearchTaskMissingSearchField(t *testing.T) {
+	task := &SearchTask{
+		schema: mustNewSchemaInfo(&schemapb.CollectionSchema{Name: "test_collection"}),
+	}
+
+	t.Run("placeholder conversion", func(t *testing.T) {
+		_, _, err := task.convertPlaceholderIfNeeded(nil, 101)
+
+		assert.ErrorIs(t, err, merr.ErrServiceInternal)
+		assert.Contains(t, err.Error(), "search field 101 not found")
+	})
+
+	t.Run("function output validation", func(t *testing.T) {
+		err := task.validateFunctionOutputDimensions(nil, 101)
+
+		assert.ErrorIs(t, err, merr.ErrServiceInternal)
+		assert.Contains(t, err.Error(), "search field 101 not found")
 	})
 }
 
@@ -7458,16 +7492,19 @@ func TestSearchTask_ArrayOfVectorHybridSearch(t *testing.T) {
 	}
 	schemaInfo := mustNewSchemaInfo(schema)
 
-	makePlaceholderGroup := func(phType commonpb.PlaceholderType) []byte {
+	makePlaceholderGroupWithSize := func(phType commonpb.PlaceholderType, valueSize int) []byte {
 		phg := &commonpb.PlaceholderGroup{
 			Placeholders: []*commonpb.PlaceholderValue{{
 				Tag:    "$0",
 				Type:   phType,
-				Values: [][]byte{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+				Values: [][]byte{make([]byte, valueSize)},
 			}},
 		}
 		bs, _ := proto.Marshal(phg)
 		return bs
+	}
+	makePlaceholderGroup := func(phType commonpb.PlaceholderType) []byte {
+		return makePlaceholderGroupWithSize(phType, 16)
 	}
 
 	type hybridSubSpec struct {
@@ -7568,6 +7605,20 @@ func TestSearchTask_ArrayOfVectorHybridSearch(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
+	t.Run("hybrid sub-request dimension mismatch should fail", func(t *testing.T) {
+		qt := buildHybridTaskWithSubSpecs("",
+			hybridSubSpec{annsField: "regular_vec", metricType: metric.L2, phType: commonpb.PlaceholderType_FloatVector},
+			hybridSubSpec{annsField: "emb_vec", metricType: metric.MaxSimCosine, phType: commonpb.PlaceholderType_EmbListFloatVector},
+		)
+		qt.request.SubReqs[1].PlaceholderGroup = makePlaceholderGroupWithSize(commonpb.PlaceholderType_EmbListFloatVector, 20)
+
+		err := qt.initAdvancedSearchRequest(ctx)
+
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "vector dimension mismatch")
+		assert.Contains(t, err.Error(), "emb_vec")
+	})
+
 	t.Run("hybrid with ArrayOfVector range search should fail", func(t *testing.T) {
 		qt := buildHybridTask("emb_vec", "0.2", false, "")
 		err := qt.initAdvancedSearchRequest(ctx)
@@ -7652,7 +7703,8 @@ func TestSearchTask_ArrayOfVectorHybridSearch(t *testing.T) {
 
 		err := qt.initAdvancedSearchRequest(ctx)
 
-		assert.NoError(t, err)
+		require.NoError(t, err)
+		assert.Equal(t, internalpb.SearchType_DEFAULT, qt.GetSubReqs()[0].GetSearchType())
 	})
 
 	t.Run("hybrid with element-level ArrayOfVector range search should succeed", func(t *testing.T) {
@@ -8155,9 +8207,11 @@ func TestSearchTask_SearchRequeryPolicy(t *testing.T) {
 		err = task.initSearchRequest(ctx)
 		require.NoError(t, err)
 		require.False(t, task.needRequery)
+		assert.Equal(t, internalpb.SearchType_DEFAULT, task.GetSearchType())
 
 		plan := &planpb.PlanNode{}
 		require.NoError(t, proto.Unmarshal(task.GetSerializedExprPlan(), plan))
+		assert.Equal(t, groupFieldIDs, plan.GetVectorAnns().GetQueryInfo().GetGroupByFieldIds())
 		assert.Contains(t, plan.GetOutputFieldIds(), titleFieldID)
 		assert.Contains(t, plan.GetOutputFieldIds(), int64(100))
 	})

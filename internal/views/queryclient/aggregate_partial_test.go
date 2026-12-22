@@ -39,12 +39,15 @@ func TestAggregatePartialAcrossEmptyShard(t *testing.T) {
 		{"avg", "avg", [][]int64{{30, 2}, {90, 4}}, 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			operators, err := agg.NewAggregate(tc.op, 100, tc.op+"(pk)", schemapb.DataType_Int64)
+			operator, err := agg.NewAggregate(tc.op, 100, tc.op+"(pk)", schemapb.DataType_Int64)
 			require.NoError(t, err)
+			operators := []agg.LogicalAggregate{operator}
 			outputMap, err := agg.NewAggregationFieldMap([]string{tc.op + "(pk)"}, nil, operators)
 			require.NoError(t, err)
-			request := &queryclient.LegacyQueryRequest{Schema: schema, Req: &internalpb.RetrieveRequest{Aggregates: agg.AggregatesToPB(operators)}}
-			pipeline, err := dql.NewQueryPipeline(schema, -1, 0, reduce.IReduceNoOrder, nil, nil, request.Req.Aggregates, outputMap, nil, nil)
+			compiled, err := agg.CompileAggregationPlan(operators)
+			require.NoError(t, err)
+			request := &queryclient.LegacyQueryRequest{Schema: schema, Req: &internalpb.RetrieveRequest{Aggregates: compiled.Physical}}
+			pipeline, err := dql.NewQueryPipeline(schema, -1, 0, reduce.IReduceNoOrder, nil, nil, request.Req.Aggregates, outputMap, nil, nil, nil)
 			require.NoError(t, err)
 			plans := []queryclient.ShardPlan{
 				{ShardID: qviews.ShardID{VChannel: "empty_1v0", ReplicaID: 1}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100}, ExecutionSummary: &viewpb.ExecutionSummary{GlobalOptimizer: &viewpb.GlobalOptimizerExecutionSummary{Flags: 1 << viewpb.GlobalOptimizerExecutionSummary_PrunedByScalarFiltering}}},

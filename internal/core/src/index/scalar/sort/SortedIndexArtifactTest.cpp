@@ -23,7 +23,9 @@
 #include <utility>
 #include <vector>
 
+#include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
+#include "index/Meta.h"
 #include "index/scalar/sort/SortedIndexArtifact.h"
 #include "index/scalar/sort/SortedIndexFormat.h"
 #include "index/test_utils/ArtifactTestUtils.h"
@@ -727,6 +729,93 @@ TEST_F(SortedStringPlanTest, OversizedPostingIsUnsupported) {
     constexpr size_t kTooMany = (size_t{1} << 30) - 1;
     ExpectSegcoreError(ErrorCode::Unsupported,
                        [&] { static_cast<void>(Plan({1}, {kTooMany})); });
+}
+
+TEST(SortedIndexArtifactTest, NestedElementNullableNumericAndStringAllNull) {
+    auto check_case = []<typename T>(const char* backend_name,
+                                     T v0,
+                                     T empty,
+                                     T v2,
+                                     bool all_null,
+                                     bool enable_mmap) {
+        SCOPED_TRACE(::testing::Message()
+                     << backend_name << " all_null=" << all_null
+                     << " mmap=" << enable_mmap);
+        const auto& backend = ScalarReaderBackends().Get<T>(backend_name);
+        auto build_params = backend.BuildParams();
+        build_params["nullable"] = true;
+        build_params[ELEMENT_NULLABLE] = true;
+
+        using Val = ScalarTestValue<T>;
+        ScalarTestData<T> data =
+            all_null ? ScalarTestData<T>({Val(empty), Val(empty), Val(empty)})
+                     : ScalarTestData<T>({Val(v0), Val(empty), Val(v2)});
+        data.domain = Domain::Element;
+        data.validity_present = true;
+        if (all_null) {
+            data.validity.reset();
+        } else {
+            data.validity.reset(1);
+        }
+
+        const ScalarTestInput<T> input(data);
+        auto builder = BuilderRegistry<ScalarBuildInput<T>>::Instance().Create(
+            families::kSort, build_params);
+        ASSERT_NE(builder, nullptr);
+        const auto persisted =
+            SerializeV3(*std::move(*builder).Build(input.View()));
+        EXPECT_EQ(persisted.metadata.at("is_nested"), true);
+
+        auto stream = std::make_shared<storage::RemoteInputStream>(
+            std::make_shared<arrow::io::BufferReader>(
+                MakePackedArtifactBuffer(persisted)));
+        auto source = storage::IndexEntryReader::Open(stream, stream->Size());
+        storage::LoadOptions options;
+        options.enable_mmap = enable_mmap;
+        options.mmap_dir_path = "/tmp";
+        options.params = backend.LoadParams({.row_count = 3});
+        options.params[ELEMENT_NULLABLE] = true;
+
+        auto reader = LoaderRegistry::Instance()
+                          .Lookup(families::kSort)
+                          .Load({OpenedIndexSource{PackedIndexSource{
+                                     std::shared_ptr<storage::IndexEntryReader>(
+                                         std::move(source))}},
+                                 options,
+                                 TestIndexCacheConfig()})
+                          ->CreateReader(nullptr);
+        ASSERT_NE(reader, nullptr);
+        const auto* nulls = dynamic_cast<const INullReader*>(reader.get());
+        const auto* pred =
+            dynamic_cast<const IScalarPredicateReader<T>*>(reader.get());
+        ASSERT_NE(nulls, nullptr);
+        ASSERT_NE(pred, nullptr);
+
+        const auto is_null = nulls->IsNull();
+        const auto eq = pred->In(1, &v0);
+        const auto neq = pred->NotIn(1, &v0);
+        ASSERT_EQ(is_null.size(), 3);
+        for (size_t i = 0; i < 3; ++i) {
+            EXPECT_EQ(is_null[i], all_null || i == 1) << i;
+            EXPECT_EQ(eq[i], !all_null && i == 0) << i;
+            EXPECT_EQ(neq[i], !all_null && i == 2) << i;
+        }
+        if constexpr (std::is_same_v<T, int64_t>) {
+            const auto gt = pred->Range(15, CompareOp::GreaterThan);
+            for (size_t i = 0; i < 3; ++i) {
+                EXPECT_EQ(gt[i], !all_null && i == 2) << i;
+            }
+        }
+    };
+
+    for (const bool all_null : {false, true}) {
+        for (const bool mmap : {false, true}) {
+            check_case.template operator()<int64_t>(
+                "SortedInt64Nested", 10, 0, 20, all_null, mmap);
+            check_case.template operator()<std::string_view>(
+                "SortedVarcharNested", "aa", "", "bb", all_null, mmap);
+        }
+    }
 }
 
 }  // namespace

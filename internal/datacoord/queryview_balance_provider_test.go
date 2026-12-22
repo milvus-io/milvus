@@ -10,19 +10,19 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/metastore"
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestQueryViewBalanceProviderUsesPublishedStats(t *testing.T) {
 	mockey.PatchConvey("balance snapshots preserve published membership and stats", t, func() {
-		mockey.Mock((*catalogkv.Catalog).ListAllDataViews).Return(nil, nil).Build()
-		mockey.Mock((*catalogkv.Catalog).SaveDataView).Return(nil).Build()
-		mockey.Mock((*catalogkv.Catalog).DropDataView).Return(nil).Build()
-		mockey.Mock((*catalogkv.Catalog).DropDataViews).Return(nil).Build()
+		mockey.Mock(metastore.ListDataViews).Return(nil, nil).Build()
+		mockey.Mock((*catalogkv.Catalog).Update).Return(nil).Build()
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		manager, err := dataview.RecoverManager(ctx, &catalogkv.Catalog{}, func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
@@ -66,10 +66,8 @@ func TestQueryViewBalanceProviderUsesPublishedStats(t *testing.T) {
 
 func TestRefreshDataViewPublishesBeforeReturning(t *testing.T) {
 	mockey.PatchConvey("refresh fences committed segment mutations, not a queued recompute", t, func() {
-		mockey.Mock((*catalogkv.Catalog).ListAllDataViews).Return(nil, nil).Build()
-		mockey.Mock((*catalogkv.Catalog).SaveDataView).Return(nil).Build()
-		mockey.Mock((*catalogkv.Catalog).DropDataView).Return(nil).Build()
-		mockey.Mock((*catalogkv.Catalog).DropDataViews).Return(nil).Build()
+		mockey.Mock(metastore.ListDataViews).Return(nil, nil).Build()
+		mockey.Mock((*catalogkv.Catalog).Update).Return(nil).Build()
 		manager, err := dataview.RecoverManager(t.Context(), &catalogkv.Catalog{}, func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
 		require.NoError(t, err)
 		_, err = manager.OnCreateCollection(t.Context(), dataview.CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"v1"}})
@@ -140,10 +138,51 @@ func TestRefreshDataViewChecksCollectionMetaWithoutSnapshot(t *testing.T) {
 				require.Nil(t, version)
 				require.ErrorIs(t, err, tc.want)
 				require.Equal(t, 1, lookups)
-				views, err := catalog.ListAllDataViews(t.Context())
+				views, err := metastore.ListDataViews(t.Context(), catalog)
 				require.NoError(t, err)
 				require.Empty(t, views, "late refresh must not recreate a deleted collection")
 			})
 		})
 	}
+}
+
+func TestBroadcastDataViewsProtectExactVersionThroughGC(t *testing.T) {
+	mockey.PatchConvey("a pin and a recovered reference protect the same historical version", t, func() {
+		ctx := t.Context()
+		catalog := &catalogkv.Catalog{MetaKv: meta.NewMetaMemoryKV()}
+		manager, err := dataview.RecoverManager(ctx, catalog, func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
+		require.NoError(t, err)
+		_, err = manager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"p_1v0"}})
+		require.NoError(t, err)
+		segments := []dataview.LoadableSegment{{SegmentID: 10, PartitionID: 2, VChannel: "p_1v0", RowNum: 100}}
+		mockey.Mock((*meta.Meta).LoadableProjection).To(func(_ *meta.Meta, _ context.Context, _ int64, _ *viewpb.DataViewOfCollection) ([]dataview.LoadableSegment, error) {
+			return segments, nil
+		}).Build()
+		s := &Server{dataViewManager: manager, meta: &meta.Meta{}}
+		s.UpdateStateCode(commonpb.StateCode_Healthy)
+		source := s.BroadcastDataViews()
+		coll := &meta.CollectionInfo{State: etcdpb.CollectionState_CollectionCreating}
+		mockey.Mock((*meta.Meta).GetCollection).Return(coll).Build()
+		_, err = source.Refresh(ctx, 1)
+		require.ErrorIs(t, err, merr.ErrServiceNotReady)
+		coll.State = etcdpb.CollectionState_CollectionCreated
+		pin, err := source.Refresh(ctx, 1)
+		require.NoError(t, err)
+		version := pin.Version()
+		segments = nil
+		_, err = s.RefreshDataView(ctx, 1)
+		require.NoError(t, err)
+		require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
+		recovered, err := source.Get(ctx, 1, version)
+		require.NoError(t, err)
+		require.NotNil(t, recovered)
+		pin.Deref()
+		require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
+		require.Equal(t, []int64{10}, recovered.DataView().Shards[0].Partitions[0].SegmentIds)
+		recovered.Deref()
+		require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
+		missing, err := source.Get(ctx, 1, version)
+		require.NoError(t, err)
+		require.Nil(t, missing)
+	})
 }

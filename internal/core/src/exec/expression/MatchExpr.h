@@ -43,10 +43,12 @@ class PhyMatchFilterExpr : public Expr {
           segment_(segment),
           active_count_(active_count),
           batch_size_(batch_size) {
-        // Every quantifier counts only definite TRUE elements. This is an
-        // element-level consumption property even when MATCH is below NOT;
-        // MarkNullRejecting still stops at NOT inside the element predicate.
-        inputs_[0]->MarkNullRejecting();
+        // MaskUndeterminedGrowingRows needs UNKNOWN from uncommitted text
+        // predicates, including those nested under AND or OR.
+        if (segment_->type() != SegmentType::Growing ||
+            !HasTextPredicate(expr_)) {
+            inputs_[0]->MarkNullRejecting();
+        }
     }
 
     void
@@ -94,6 +96,9 @@ class PhyMatchFilterExpr : public Expr {
     }
 
  private:
+    static bool
+    HasTextPredicate(const expr::TypedExprPtr& predicate);
+
     void
     ApplyStructRowValidity(ColumnVector* col_vec,
                            FieldId field_id,

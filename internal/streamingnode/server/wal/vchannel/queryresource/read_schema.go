@@ -51,6 +51,11 @@ type readSchemas struct {
 func (r *readSchemas) Prepare(_ context.Context, view walview.VChannelWALView) error {
 	r.capture = view.CaptureQueryView
 	r.captureWithContext = view.CaptureQueryViewWithContext
+	if view.CaptureReadSchema != nil {
+		r.captureWithContext = view.CaptureReadSchema
+	} else if view.CaptureQueryMetadata != nil {
+		r.captureWithContext = view.CaptureQueryMetadata
+	}
 	return nil
 }
 
@@ -116,12 +121,14 @@ func (b *readSchemaBinding) Release() {
 }
 
 type readSchema struct {
-	mu          sync.Mutex
-	collection  *segcore.CCollection
-	functionKey string
-	refs        int // pool base reference plus native execution handles
-	owners      int // View guards, protected by pool.mu
-	key         collectionSchemaKey
+	mu              sync.Mutex
+	collection      *segcore.CCollection
+	functionKey     string
+	refs            int // pool base reference plus native execution handles
+	owners          int // View guards, protected by pool.mu
+	key             collectionSchemaKey
+	fieldIndexOnce  sync.Once
+	fieldIndexTypes map[int64]*viewpb.FieldIndexTypes
 }
 
 func (p *readSchemaPool) acquire(ctx context.Context, view walview.VChannelWALView, version uint64) (*readSchema, error) {

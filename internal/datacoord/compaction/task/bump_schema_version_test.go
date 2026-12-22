@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -62,7 +63,7 @@ type BumpSchemaVersionCompactionTaskSuite struct {
 func (s *BumpSchemaVersionCompactionTaskSuite) SetupTest() {
 	ctx := context.Background()
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(""))
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	broker := broker.NewMockBroker(s.T())
 	dm := &compactionTaskTestMetas{}
 	mt, err := meta.NewMeta(ctx, catalog, cm, metacache.NewMetaStore(catalog), broker, loadCompactionTaskTestMetas(catalog, cm, dm))
@@ -915,8 +916,8 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestCleanError() {
 	// Make the compactionTaskMeta catalog fail on SaveCompactionTask so that doClean returns an error.
 	// compactionTaskMeta.catalog is the catalog used by SaveCompactionTask,
 	// separate from meta.catalog which is used by segment operations.
-	mockCatalog := mocks.NewDataCoordCatalog(s.T())
-	mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(errors.New("catalog write error"))
+	mockCatalog := mocks.NewGenericCatalog(s.T())
+	mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(errors.New("catalog write error"))
 	s.dm.compactionTaskMeta.catalog = mockCatalog
 
 	task := s.generateBasicTask()

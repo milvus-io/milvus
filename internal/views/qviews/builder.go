@@ -21,7 +21,8 @@ func NewQueryViewAtCoordBuilderFromView(view *viewpb.QueryViewOfShard) *QueryVie
 		transformStartAfterTimetick: m.GetTransformStartAfterTimetick(),
 		loadInfoVersion:             m.GetLoadInfoVersion(), schemaVersion: m.GetSchemaVersion(),
 		assignments: make(map[int64]map[int64][]int64), segmentManifestVersions: make(map[int64]int64),
-		streamingNode: proto.Clone(view.GetStreamingNode()).(*viewpb.QueryViewOfStreamingNode),
+		segmentRowCounts: make(map[int64]int64),
+		streamingNode:    proto.Clone(view.GetStreamingNode()).(*viewpb.QueryViewOfStreamingNode),
 	}
 	if m.Control != nil {
 		b.control = proto.Clone(m.Control).(*viewpb.QueryViewControl)
@@ -31,6 +32,9 @@ func NewQueryViewAtCoordBuilderFromView(view *viewpb.QueryViewOfShard) *QueryVie
 		for _, p := range node.GetPartitions() {
 			partitions[p.GetPartitionId()] = slices.Clone(p.GetSegmentIds())
 			for i, id := range p.GetSegmentIds() {
+				if len(p.SegmentRowCounts) == len(p.SegmentIds) {
+					b.segmentRowCounts[id] = p.SegmentRowCounts[i]
+				}
 				if i < len(p.GetSegmentManifestVersions()) {
 					b.segmentManifestVersions[id] = p.GetSegmentManifestVersions()[i]
 				}
@@ -61,6 +65,7 @@ type QueryViewAtCoordBuilder struct {
 	loadInfoVersion             uint64
 	schemaVersion               int32
 	assignments                 map[int64]map[int64][]int64
+	segmentRowCounts            map[int64]int64
 	segmentManifestVersions     map[int64]int64
 	streamingNode               *viewpb.QueryViewOfStreamingNode
 	partitionStatsVersions      map[int64]int64
@@ -113,6 +118,7 @@ type QueryViewBuilderMetadata struct {
 	SchemaVersion               int32
 	RequiredStreamingVersion    int64
 	TransformStartAfterTimetick uint64
+	SegmentRowCounts            map[int64]int64
 	SegmentManifestVersions     map[int64]int64
 	PartitionStatsVersions      map[int64]int64
 }
@@ -126,6 +132,7 @@ func NewQueryViewAtCoordBuilderFromMetadata(id ShardID, metadata QueryViewBuilde
 		minimumHandoffDataVersion:   metadata.MinimumHandoffDataVersion,
 		requiredStreamingVersion:    metadata.RequiredStreamingVersion,
 		transformStartAfterTimetick: metadata.TransformStartAfterTimetick,
+		segmentRowCounts:            metadata.SegmentRowCounts,
 		segmentManifestVersions:     metadata.SegmentManifestVersions,
 		partitionStatsVersions:      metadata.PartitionStatsVersions,
 	}
@@ -164,6 +171,11 @@ func (b *QueryViewAtCoordBuilder) SetPreparationPriority(priority int32) *QueryV
 		}
 		b.control.PreparationPriority = priority
 	}
+	return b
+}
+
+func (b *QueryViewAtCoordBuilder) SetSegmentRowCounts(rows map[int64]int64) *QueryViewAtCoordBuilder {
+	b.segmentRowCounts = rows
 	return b
 }
 
@@ -218,6 +230,17 @@ func (b *QueryViewAtCoordBuilder) Build() *viewpb.QueryViewOfShard {
 			if len(b.segmentManifestVersions) != 0 {
 				for _, segmentID := range partition.SegmentIds {
 					partition.SegmentManifestVersions = append(partition.SegmentManifestVersions, b.segmentManifestVersions[segmentID])
+				}
+			}
+			if len(b.segmentRowCounts) > 0 {
+				partition.SegmentRowCounts = make([]int64, len(partition.SegmentIds))
+				for i, id := range partition.SegmentIds {
+					rows, ok := b.segmentRowCounts[id]
+					if !ok {
+						partition.SegmentRowCounts = nil
+						break
+					}
+					partition.SegmentRowCounts[i] = rows
 				}
 			}
 			partitions = append(partitions, partition)

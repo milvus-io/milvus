@@ -10,15 +10,21 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	mock_segcore "github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
+	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/util/reduce"
+	"github.com/milvus-io/milvus/internal/views/execution/executiontest"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type scopeProviderFunc func(ReadScope) (*OpenedReadScope, error)
@@ -38,6 +44,47 @@ func emptyReadScope(scope ReadScope, release func()) *OpenedReadScope {
 	return &OpenedReadScope{Release: func() {}, Pin: func(context.Context, *viewpb.SegmentSelection) (*sqscheduler.PinnedSegments, error) {
 		return sqscheduler.NewPinnedSegments(nil, 0, 0, scope.ShardID.VChannel, nil, release), nil
 	}}
+}
+
+func TestFrameworkNonEmptySearchTuningFlags(t *testing.T) {
+	fixture := executiontest.NewSegments(t, 1, 24, executiontest.Options{SkipSearchReq: true})
+	t.Cleanup(fixture.Cleanup)
+	server := newTestFramework(t, scopeProviderFunc(func(scope ReadScope) (*OpenedReadScope, error) {
+		return &OpenedReadScope{Release: func() {}, Pin: func(context.Context, *viewpb.SegmentSelection) (*sqscheduler.PinnedSegments, error) {
+			return sqscheduler.NewPinnedSegments(fixture.Collection, querypb.DataScope_Historical, typeutil.MaxTimestamp,
+				scope.ShardID.VChannel, []sqscheduler.PinnedSegment{{Segment: fixture.Segments[0]}}, nil), nil
+		}}, nil
+	}))
+	search, err := mock_segcore.GenQueryRequest(fixture.Collection.GetCCollection(), fixture.SegmentIDs, 1, 3, executiontest.CollectionID)
+	require.NoError(t, err)
+	req := streamTestRequest()
+	req.LegacyReq = search.Req
+	req.LegacyReq.Topk = 5
+	req.LegacyReq.IsTopkReduce = true
+	req.LegacyReq.IsRecallEvaluation = true
+	check := func(t *testing.T, result *internalpb.SearchResults) {
+		t.Helper()
+		data, err := segments.DecodeSearchResults(t.Context(), []*internalpb.SearchResults{result})
+		require.NoError(t, err)
+		require.Len(t, data, 1)
+		require.NotEmpty(t, data[0].GetScores())
+		require.EqualValues(t, 5, result.GetTopK())
+		require.True(t, result.GetIsTopkReduce())
+		require.True(t, result.GetIsRecallEvaluation())
+	}
+	t.Run("batch", func(t *testing.T) {
+		response, err := server.SearchOnView(t.Context(), req)
+		require.NoError(t, err)
+		check(t, response.GetLegacyResults())
+	})
+	t.Run("stream", func(t *testing.T) {
+		client, cleanup := startSearchStreamTestServer(t, server)
+		defer cleanup()
+		stream, err := reduce.NewSearchGRPCReduceStream(t.Context(), client, req)
+		require.NoError(t, err)
+		defer stream.Close()
+		check(t, recvSearchStreamChunk(t, stream))
+	})
 }
 
 func TestFrameworkDelegatesAndReleasesEmptyReads(t *testing.T) {
@@ -178,6 +225,26 @@ func TestFrameworkRPCAdmission(t *testing.T) {
 	_, err = server.SearchOnView(t.Context(), streamTestRequest())
 	require.NoError(t, err)
 	require.Zero(t, server.activeRPCs.Load())
+}
+
+func TestFrameworkFullTriggersCleanup(t *testing.T) {
+	cfg := &paramtable.Get().QueryNodeCfg.MaxUnsolvedQueueSize
+	old := cfg.SwapTempValue("1")
+	defer cfg.SwapTempValue(old)
+	server := newTestFramework(t, nil)
+	require.NotNil(t, server.onFull)
+	cleanup := server.onFull
+	runs := 0
+	server.onFull = func() { runs++; cleanup() }
+	require.NoError(t, server.enterRPC())
+	require.Zero(t, runs)
+	require.ErrorIs(t, server.enterRPC(), merr.ErrServiceTooManyRequests)
+	require.Equal(t, 1, runs)
+	require.EqualValues(t, 1, server.activeRPCs.Load())
+	server.onFull = func() { server.activeRPCs.Add(-1) }
+	require.NoError(t, server.enterRPC())
+	require.EqualValues(t, 1, server.activeRPCs.Load())
+	server.activeRPCs.Add(-1)
 }
 
 func TestFrameworkQueryCanceledBeforeScan(t *testing.T) {
