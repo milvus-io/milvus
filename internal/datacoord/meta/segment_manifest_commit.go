@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/pingcap/failpoint"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -32,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/pklookupfixture"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -567,6 +569,13 @@ func (m *Meta) commitSegmentManifestLocked(ctx context.Context, commit SegmentMa
 			return err
 		}
 
+		failpoint.Inject("rejectPKLookupCommit", func(value failpoint.Value) {
+			for _, staged := range stagedIndexes {
+				if staged.PublishSummary && staged.Summary != nil && pklookupfixture.RejectPublication(value, commit.SegmentID, staged.Summary.BuildID, staged.Summary.IndexVersion) {
+					failpoint.Return(merr.WrapErrServiceInternalMsg("injected PK lookup catalog commit failure"))
+				}
+			}
+		})
 		if err := m.Catalog.UpdateAtomic(ctx, actions...); err != nil {
 			return merr.Wrap(err, "publish segment manifest")
 		}

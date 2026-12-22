@@ -37,6 +37,8 @@ const (
 // Target selects an exact index, including its sign. SegmentID may be zero
 // when the first flush has not assigned a segment yet. Each run has a new Dir.
 type Target struct {
+	Fault                                     string
+	Workers                                   map[int64]int
 	Dir                                       string
 	CollectionID, FieldID, IndexID, SegmentID int64
 	WorkerID                                  int64
@@ -96,9 +98,23 @@ func (t Target) activeUntil(deadline time.Time) bool {
 func Bind(value any, req *workerpb.CreateJobRequest, indexID, workerID int64, config map[string]string) {
 	path, ok := value.(string)
 	var t Target
-	if !ok || !read(path, &t) || !t.activeUntil(t.BindDeadline) || t.IndexID != indexID || indexID == 0 ||
+	if !ok || !read(path, &t) || t.IndexID != indexID || indexID == 0 ||
 		t.CollectionID != req.GetCollectionID() || t.FieldID != req.GetFieldID() ||
-		(t.SegmentID != 0 && t.SegmentID != req.GetSegmentID()) || t.WorkerID != workerID {
+		(t.SegmentID != 0 && t.SegmentID != req.GetSegmentID()) || t.pid(workerID) <= 0 {
+		return
+	}
+	// Record successful routing to another attempt even after the gate is released.
+	if t.Fault != "" {
+		var first Dispatch
+		if read(filepath.Join(t.Dir, "claim", "dispatch.json"), &first) && first.ClusterID == req.GetClusterID() &&
+			first.BuildID == req.GetBuildID() && first.SegmentID == req.GetSegmentID() && first.IndexVersion < req.GetIndexVersion() {
+			if err := write(filepath.Join(t.Dir, "redispatch.json"), dispatch(req, workerID)); err != nil {
+				panic(err)
+			}
+			return
+		}
+	}
+	if !t.activeUntil(t.BindDeadline) {
 		return
 	}
 	// The claim outlives both processes. A retry must not inherit a pause.
@@ -142,7 +158,7 @@ func (g *Gate) Accept(value any, req *workerpb.CreateJobRequest, workerID int64)
 	path, ok := value.(string)
 	var t Target
 	var d Dispatch
-	if !ok || !read(path, &t) || t.PID != os.Getpid() || !t.activeUntil(t.BindDeadline) ||
+	if !ok || !read(path, &t) || t.pid(workerID) != os.Getpid() || !t.activeUntil(t.BindDeadline) ||
 		!read(filepath.Join(t.Dir, "claim", "dispatch.json"), &d) || d != dispatch(req, workerID) {
 		return
 	}
@@ -158,7 +174,7 @@ func (g *Gate) Accept(value any, req *workerpb.CreateJobRequest, workerID int64)
 func (g *Gate) Hold(cluster string, buildID int64) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.attempt.BuildID != buildID || g.attempt.ClusterID != cluster || !g.target.activeUntil(g.deadline) {
+	if g.attempt.BuildID != buildID || g.attempt.ClusterID != cluster || !g.target.activeUntil(g.deadline) || g.target.unmasked() {
 		return false
 	}
 	// The hold budget starts at the first completed result, never on a retry.
@@ -194,4 +210,10 @@ func (t Target) Held() (Receipt, bool) {
 	var r Receipt
 	ok := read(filepath.Join(t.Dir, "held.json"), &r)
 	return r, ok
+}
+
+func (t Target) Redispatch() (Dispatch, bool) {
+	var d Dispatch
+	ok := read(filepath.Join(t.Dir, "redispatch.json"), &d)
+	return d, ok
 }

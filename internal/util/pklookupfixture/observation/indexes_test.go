@@ -67,4 +67,12 @@ func TestPKIndexMetadata(t *testing.T) {
 	require.Error(t, CheckIndexes(seg, entries, pk, want))
 	seg.IndexSummaries[3] = &datapb.SegmentIndexSummary{FieldId: pk, IndexId: 99}
 	require.Error(t, CheckIndexes(seg, entries, pk, want))
+	for _, id := range []int64{-101, -888} {
+		seg.IndexSummaries[3] = &datapb.SegmentIndexSummary{FieldId: 101, IndexId: id}
+		require.ErrorContains(t, CheckIndexes(seg, entries, pk, want), "belongs to field")
+		seg.IndexSummaries = seg.IndexSummaries[:3]
+		extra := storagev2.ManifestIndexInfo{FieldID: 101, IndexID: id}
+		require.ErrorContains(t, CheckIndexes(seg, append(entries, extra), pk, want), "belongs to field")
+		seg.IndexSummaries = append(seg.IndexSummaries, nil)
+	}
 }

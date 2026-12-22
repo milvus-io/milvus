@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pingcap/failpoint"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -31,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datanode/util"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/indexcgowrapper"
+	"github.com/milvus-io/milvus/internal/util/pklookupfixture"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -454,6 +456,9 @@ func (it *indexBuildTask) PostExecute(ctx context.Context) error {
 			log.Warn(ctx, "indexBuildTask Execute CIndexDelete failed", mlog.Err(err))
 		}
 	}
+	failpoint.Inject("beforePKLookupUpload", func() {
+		pklookupfixture.Worker.BeforeUpload(ctx, it.req)
+	})
 	indexStats, err := it.index.UpLoad()
 	if err != nil {
 		log.Warn(ctx, "failed to upload index", mlog.Err(err))

@@ -19,6 +19,7 @@ package pklookup
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -36,9 +37,9 @@ import (
 	"github.com/milvus-io/milvus/tests/integration"
 )
 
-func (s *dispatchSuite) TestReadBaseline() { s.runReads(true) }
+func (s *basicSuite) TestReadBaseline() { s.runReads(true) }
 
-func (s *dispatchSuite) TestReadTransition() { s.runReads(false) }
+func (s *basicSuite) TestReadTransition() { s.runReads(false) }
 
 func (s *dispatchSuite) runReads(baseline bool) {
 	for _, pk := range []schemapb.DataType{schemapb.DataType_Int64, schemapb.DataType_VarChar} {
@@ -54,6 +55,7 @@ func (s *dispatchSuite) runReads(baseline bool) {
 }
 
 type readCase struct {
+	replay    bool
 	lexical   bool
 	growingID int64
 	pk        schemapb.DataType
@@ -90,6 +92,13 @@ func vector(key int64) []float32 {
 }
 
 func (r *readCase) orderedIDs() []int64 {
+	if r.rows > 3 {
+		ids := integration.GenerateInt64Array(r.rows, 0)
+		if r.pk == schemapb.DataType_VarChar {
+			slices.SortFunc(ids, func(a, b int64) int { return strings.Compare(strconv.FormatInt(a, 10), strconv.FormatInt(b, 10)) })
+		}
+		return ids
+	}
 	if r.lexical {
 		return []int64{100, 2, 20}
 	}
@@ -103,7 +112,11 @@ func (r *readCase) orderedIDs() []int64 {
 }
 
 func (r *readCase) fields() []*schemapb.FieldData {
-	ids := []int64{30, 10, 20}[:r.rows]
+	ids := []int64{30, 10, 20}[:min(3, r.rows)]
+	if r.rows > 3 {
+		ids = integration.GenerateInt64Array(r.rows, 0)
+		slices.Reverse(ids)
+	}
 	if r.lexical {
 		ids = []int64{20, 2, 100}
 	}
@@ -146,23 +159,32 @@ func (s *dispatchSuite) setupRead(ctx context.Context, name string) {
 	s.load(ctx, name)
 }
 
-const fullReadLimit = 10
+const fullReadLimit = 4096
 
 // Query through Proxy. The scalar predicate forces a bitmap retrieve and
 // leaves PK selection to FindFirstN. Check every row even during convergence.
 func (s *dispatchSuite) queryRows(ctx context.Context, name string, r *readCase, limit int) string {
 	trace := strings.ReplaceAll(uuid.NewString(), "-", "")
+	res, err := s.fetchRows(ctx, name, r, limit, trace)
+	s.Require().NoError(merr.CheckRPCCall(res, err))
+	s.assertRows(res, r, limit, trace)
+	return trace
+}
+
+func (s *dispatchSuite) fetchRows(ctx context.Context, name string, r *readCase, limit int, trace string) (*milvuspb.QueryResults, error) {
 	ctx = metadata.AppendToOutgoingContext(ctx, "traceparent", "00-"+trace+"-0123456789abcdef-01", "client_request_id", trace)
 	expr := "revision == 1"
 	if r.stage != originalRows {
 		expr = "revision >= 1"
 	}
-	res, err := s.Cluster.MilvusClient.Query(ctx, &milvuspb.QueryRequest{
+	return s.Cluster.MilvusClient.Query(ctx, &milvuspb.QueryRequest{
 		CollectionName: name, ConsistencyLevel: commonpb.ConsistencyLevel_Strong,
 		Expr: expr, OutputFields: []string{"pk", "token", "revision", "color", integration.FloatVecField},
 		QueryParams: []*commonpb.KeyValuePair{{Key: "limit", Value: strconv.Itoa(limit)}},
 	})
-	s.Require().NoError(merr.CheckRPCCall(res, err))
+}
+
+func (s *dispatchSuite) assertRows(res *milvuspb.QueryResults, r *readCase, limit int, trace string) {
 	fields := make(map[string]*schemapb.FieldData)
 	for _, f := range res.GetFieldsData() {
 		fields[f.GetFieldName()] = f
@@ -183,7 +205,7 @@ func (s *dispatchSuite) queryRows(ctx context.Context, name string, r *readCase,
 		}
 		tokens = append(tokens, id*101)
 		revs = append(revs, 1)
-		if id == 30 || (r.lexical && id == 20) {
+		if (r.rows > 3 && id == int64(r.rows-1)) || (r.rows <= 3 && (id == 30 || (r.lexical && id == 20))) {
 			colors = append(colors, "green")
 		} else {
 			colors = append(colors, "red")
@@ -199,7 +221,6 @@ func (s *dispatchSuite) queryRows(ctx context.Context, name string, r *readCase,
 	s.Require().Equal(revs, fields["revision"].GetScalars().GetLongData().GetData(), trace)
 	s.Require().Equal(colors, fields["color"].GetScalars().GetStringData().GetData(), trace)
 	s.Require().Equal(vectors, fields[integration.FloatVecField].GetVectors().GetFloatVector().GetData(), trace)
-	return trace
 }
 
 func (s *dispatchSuite) verifyGrowing(ctx context.Context, name string, r *readCase) {

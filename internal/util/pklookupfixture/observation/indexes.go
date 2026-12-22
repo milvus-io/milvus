@@ -33,7 +33,7 @@ func CheckIndexes(seg *datapb.SegmentInfo, entries []storagev2.ManifestIndexInfo
 	// Keep multiplicity so that an extra copy of an expected ID also fails.
 	var manifest, summaries []int64
 	for _, entry := range entries {
-		if entry.FieldID != pk && slices.Contains(expected, entry.IndexID) {
+		if entry.FieldID != pk && (entry.IndexID < 0 || slices.Contains(expected, entry.IndexID)) {
 			return merr.WrapErrServiceInternalMsg("segment %d manifest PK index %d belongs to field %d", seg.GetID(), entry.IndexID, entry.FieldID)
 		}
 		if entry.FieldID == pk {
@@ -41,7 +41,7 @@ func CheckIndexes(seg *datapb.SegmentInfo, entries []storagev2.ManifestIndexInfo
 		}
 	}
 	for _, summary := range seg.GetIndexSummaries() {
-		if summary.GetFieldId() != pk && slices.Contains(expected, summary.GetIndexId()) {
+		if summary.GetFieldId() != pk && (summary.GetIndexId() < 0 || slices.Contains(expected, summary.GetIndexId())) {
 			return merr.WrapErrServiceInternalMsg("segment %d summary PK index %d belongs to field %d", seg.GetID(), summary.GetIndexId(), summary.GetFieldId())
 		}
 		if summary.GetFieldId() == pk {

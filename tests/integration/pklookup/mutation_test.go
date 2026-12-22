@@ -19,9 +19,13 @@ package pklookup
 import (
 	"context"
 	"fmt"
+	"os/exec"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -42,7 +46,15 @@ const (
 	deleted
 )
 
-func (s *dispatchSuite) TestUpdateDeleteDuringBuild() {
+func (s *restartSuite) TestVersionReplay() {
+	for _, pk := range []schemapb.DataType{schemapb.DataType_Int64, schemapb.DataType_VarChar} {
+		s.Run(pk.String(), func() {
+			s.runCase(dispatchCase{rows: 3, read: &readCase{pk: pk, rows: 3, replay: true}, mutation: true})
+		})
+	}
+}
+
+func (s *basicSuite) TestUpdateDeleteDuringBuild() {
 	for _, pk := range []schemapb.DataType{schemapb.DataType_Int64, schemapb.DataType_VarChar} {
 		for _, mode := range []string{"baseline", "held"} {
 			s.Run(pk.String()+"_"+mode, func() {
@@ -139,24 +151,46 @@ func (s *dispatchSuite) mutate(ctx context.Context, name string, r *readCase) ma
 	fields[2].GetScalars().GetLongData().Data[0] = 1011
 	fields[3].GetScalars().GetLongData().Data[0] = 2
 	fields[4].GetScalars().GetStringData().Data[0] = "blue"
-	up, err := c.Upsert(ctx, &milvuspb.UpsertRequest{CollectionName: name, FieldsData: fields, NumRows: 1, HashKeys: integration.GenerateHashKeys(1)})
-	s.Require().NoError(merr.CheckRPCCall(up, err))
-	s.Require().EqualValues(1, up.GetUpsertCnt())
-	r.stage = updated
-	s.queryRows(ctx, name, r, fullReadLimit)
-	s.checkFilters(ctx, name, r)
-	del, err := c.Delete(ctx, &milvuspb.DeleteRequest{CollectionName: name, Expr: r.predicate(20)})
-	s.Require().NoError(merr.CheckRPCCall(del, err))
-	s.Require().EqualValues(1, del.GetDeleteCnt())
-	s.Require().Positive(up.GetTimestamp())
-	s.Require().Greater(del.GetTimestamp(), up.GetTimestamp())
-	r.stage = deleted
-	s.queryRows(ctx, name, r, fullReadLimit)
-	s.checkFilters(ctx, name, r)
+	var times map[any]uint64
+	if r.replay {
+		removed, err := c.Delete(ctx, &milvuspb.DeleteRequest{CollectionName: name, Expr: fmt.Sprintf("pk in [%#v, %#v]", r.key(10), r.key(20))})
+		s.Require().NoError(merr.CheckRPCCall(removed, err))
+		s.Require().EqualValues(2, removed.GetDeleteCnt())
+		s.Require().Positive(removed.GetTimestamp())
+		empty, err := c.Query(ctx, &milvuspb.QueryRequest{CollectionName: name, ConsistencyLevel: commonpb.ConsistencyLevel_Strong, Expr: r.predicate(10), OutputFields: []string{"token"}})
+		s.Require().NoError(merr.CheckRPCCall(empty, err))
+		for _, f := range empty.GetFieldsData() {
+			s.Require().Empty(f.GetScalars().GetLongData().GetData())
+		}
+		inserted, err := c.Insert(ctx, &milvuspb.InsertRequest{CollectionName: name, FieldsData: fields, NumRows: 1, HashKeys: integration.GenerateHashKeys(1)})
+		s.Require().NoError(merr.CheckRPCCall(inserted, err))
+		s.Require().Greater(inserted.GetTimestamp(), removed.GetTimestamp())
+		s.Require().EqualValues(1, inserted.GetInsertCnt())
+		r.stage = deleted
+		s.queryRows(ctx, name, r, fullReadLimit)
+		s.checkFilters(ctx, name, r)
+		times = map[any]uint64{r.key(10): removed.GetTimestamp(), r.key(20): removed.GetTimestamp()}
+	} else {
+		up, err := c.Upsert(ctx, &milvuspb.UpsertRequest{CollectionName: name, FieldsData: fields, NumRows: 1, HashKeys: integration.GenerateHashKeys(1)})
+		s.Require().NoError(merr.CheckRPCCall(up, err))
+		s.Require().EqualValues(1, up.GetUpsertCnt())
+		r.stage = updated
+		s.queryRows(ctx, name, r, fullReadLimit)
+		s.checkFilters(ctx, name, r)
+		del, err := c.Delete(ctx, &milvuspb.DeleteRequest{CollectionName: name, Expr: r.predicate(20)})
+		s.Require().NoError(merr.CheckRPCCall(del, err))
+		s.Require().EqualValues(1, del.GetDeleteCnt())
+		s.Require().Positive(up.GetTimestamp())
+		s.Require().Greater(del.GetTimestamp(), up.GetTimestamp())
+		r.stage = deleted
+		s.queryRows(ctx, name, r, fullReadLimit)
+		s.checkFilters(ctx, name, r)
+		times = map[any]uint64{r.key(10): up.GetTimestamp(), r.key(20): del.GetTimestamp()}
+	}
 	flushed, err := c.Flush(ctx, &milvuspb.FlushRequest{CollectionNames: []string{name}})
 	s.Require().NoError(merr.CheckRPCCall(flushed, err))
 	s.WaitForFlush(ctx, flushed.GetFlushCollSegIDs()[name].GetData(), flushed.GetCollFlushTs()[name], "", name)
-	return map[any]uint64{r.key(10): up.GetTimestamp(), r.key(20): del.GetTimestamp()}
+	return times
 }
 
 func (s *dispatchSuite) waitLookup(ctx context.Context, name string, pk, exclude int64) *datapb.SegmentInfo {
@@ -211,7 +245,30 @@ func (s *dispatchSuite) exerciseMutation(ctx, heldCtx context.Context, name stri
 		s.Require().Equal(before.GetManifestPath(), old.GetManifestPath())
 	}
 	var persisted mutationSnapshot
-	for _, phase := range []string{"I", "Reload"} {
+	phases := []string{"I", "Reload"}
+	if r.replay {
+		phases = append(phases, "restart_QN", "restart_SN")
+	}
+	for _, phase := range phases {
+		if phase == "restart_QN" {
+			node := s.Cluster.GetAllQueryNodes()[0]
+			var exit *exec.ExitError
+			s.Require().ErrorAs(node.Kill(), &exit)
+			s.Require().False(exit.Success())
+			nextNode := s.Cluster.AddQueryNode()
+			s.Require().NotEqual(node.GetNodeID(), nextNode.GetNodeID())
+		}
+		if phase == "restart_SN" {
+			node := s.Cluster.GetAllStreamingNodes()[0]
+			nextNode := s.Cluster.AddStreamingNode()
+			var exit *exec.ExitError
+			s.Require().ErrorAs(node.Kill(), &exit)
+			s.Require().False(exit.Success())
+			s.Require().NotEqual(node.GetNodeID(), nextNode.GetNodeID())
+		}
+		if phase == "restart_QN" || phase == "restart_SN" {
+			s.awaitRestart(ctx, name, r, old.GetID(), next.GetID())
+		}
 		if phase == "Reload" {
 			status, err := s.Cluster.MilvusClient.ReleaseCollection(ctx, &milvuspb.ReleaseCollectionRequest{CollectionName: name})
 			s.Require().NoError(merr.CheckRPCCall(status, err))
@@ -227,10 +284,46 @@ func (s *dispatchSuite) exerciseMutation(ctx, heldCtx context.Context, name stri
 		} else {
 			s.Require().Equal(initial, snapshot.original)
 		}
-		if phase == "Reload" {
+		if phase != "I" {
 			s.Require().Equal(persisted, snapshot)
 		} else {
 			persisted = snapshot
 		}
 	}
+}
+
+// A ready process can still be waiting for assignment. In particular, the
+// previous QN can remain in the coordinator view until its session expires.
+// Never retry a successful query with incorrect rows.
+func (s *dispatchSuite) awaitRestart(ctx context.Context, name string, r *readCase, first, second int64) {
+	node := s.Cluster.GetAllQueryNodes()[0].GetNodeID()
+	wait, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	var last error
+	for wait.Err() == nil {
+		res, err := s.Cluster.MilvusClient.GetQuerySegmentInfo(wait, &milvuspb.GetQuerySegmentInfoRequest{CollectionName: name})
+		last = merr.CheckRPCCall(res, err)
+		if last == nil {
+			assigned := map[int64]bool{}
+			for _, info := range res.GetInfos() {
+				if slices.Contains(info.GetNodeIds(), node) {
+					assigned[info.GetSegmentID()] = true
+				}
+			}
+			if assigned[first] && assigned[second] {
+				trace := strings.ReplaceAll(uuid.NewString(), "-", "")
+				rows, err := s.fetchRows(wait, name, r, fullReadLimit, trace)
+				last = merr.CheckRPCCall(rows, err)
+				if last == nil {
+					s.assertRows(rows, r, fullReadLimit, trace)
+					return
+				}
+			}
+		}
+		select {
+		case <-wait.Done():
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	s.FailNowf("restart did not converge", "node=%d segments=%d,%d last error=%v", node, first, second, last)
 }

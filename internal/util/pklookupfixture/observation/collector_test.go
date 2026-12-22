@@ -300,3 +300,16 @@ func TestReaderProgressPerSegment(t *testing.T) {
 	_, _, err = partial.AwaitProbe(t.Context(), "rollback", want, true)
 	require.ErrorContains(t, err, "reader regressed")
 }
+
+func TestPinnedReadCannotResetFreshReader(t *testing.T) {
+	before := Read{Segment: 7, Node: 3, Manifest: 1, Returned: 3, Path: "pk2offset"}
+	after := Read{Segment: 7, Node: 3, Manifest: 2, Returned: 3, Path: "system_reader"}
+	c := Collector{calls: map[string][]Read{"fresh": {after}, "old": {before}, "late": {before}}}
+	_, ok, err := c.AwaitProbe(t.Context(), "fresh", []Read{after}, false)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Error(t, c.AwaitPinned(t.Context(), "old", after))
+	require.NoError(t, c.AwaitPinned(t.Context(), "old", before))
+	_, _, err = c.AwaitProbe(t.Context(), "late", []Read{before}, false)
+	require.ErrorContains(t, err, "regressed")
+}

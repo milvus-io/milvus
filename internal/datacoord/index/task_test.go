@@ -1722,6 +1722,11 @@ func (s *indexTaskSuite) TestCreateTaskOnWorkerVectorArrayUsesValidElementCount(
 }
 
 func TestPKLookupEmptyWorkerResultAcrossRestart(t *testing.T) {
+	t.Run("empty_on_fourth_attempt", func(t *testing.T) { checkEmptyPKLookup(t, false) })
+	t.Run("ordinary_retry_on_fourth_attempt", func(t *testing.T) { checkEmptyPKLookup(t, true) })
+}
+
+func checkEmptyPKLookup(t *testing.T, transient bool) {
 	mt, dm, err := NewMemoryMetaWithIndex(t)
 	require.NoError(t, err)
 	coll := &meta.CollectionInfo{ID: 1, Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
@@ -1736,13 +1741,17 @@ func TestPKLookupEmptyWorkerResultAcrossRestart(t *testing.T) {
 	cluster := session.NewMockCluster(t)
 	empty := &workerpb.IndexJobResults{Results: []*workerpb.IndexTaskInfo{{BuildID: 4, State: commonpb.IndexState_Finished}}}
 	cluster.EXPECT().QueryIndex(int64(5), mock.Anything).Return(empty, nil).Times(3)
-	cluster.EXPECT().DropIndex(int64(5), int64(4)).Return(nil).Times(4)
-	poll := func() *indexBuildTask {
+	cluster.EXPECT().DropIndex(int64(5), int64(4)).Return(nil).Times(3)
+	dispatch := func() *indexBuildTask {
 		record, ok := dm.IndexMeta.GetIndexJob(4)
 		require.True(t, ok)
 		build := NewIndexBuildTask(record, 1, mt, dm.IndexMeta, nil, nil, nil)
 		require.NoError(t, build.UpdateTaskVersion(5))
 		require.NoError(t, build.UpdateStateWithMeta(indexpb.JobState_JobStateInProgress, ""))
+		return build
+	}
+	poll := func() *indexBuildTask {
+		build := dispatch()
 		build.QueryTaskOnWorker(cluster)
 		require.False(t, dm.IndexMeta.GetPKLookupIndexReady(1, 3, 100))
 		return build
@@ -1752,13 +1761,31 @@ func TestPKLookupEmptyWorkerResultAcrossRestart(t *testing.T) {
 	}
 	mt, dm = BootMetaForRestart(t, mt.Catalog, 1)
 	mt.AddCollection(coll)
-	// A transient failure still follows the ordinary retry path.
-	cluster.EXPECT().QueryIndex(int64(5), mock.Anything).Return(&workerpb.IndexJobResults{Results: []*workerpb.IndexTaskInfo{
-		{BuildID: 4, State: commonpb.IndexState_Retry},
-	}}, nil).Once()
-	require.Equal(t, commonpb.IndexState_Unissued, poll().IndexState)
-	cluster.EXPECT().QueryIndex(int64(5), mock.Anything).Return(empty, nil).Once()
-	require.Equal(t, commonpb.IndexState_Failed, poll().IndexState)
+	if transient {
+		cluster.EXPECT().DropIndex(int64(5), int64(4)).Return(nil).Once()
+		cluster.EXPECT().QueryIndex(int64(5), mock.Anything).Return(&workerpb.IndexJobResults{Results: []*workerpb.IndexTaskInfo{
+			{BuildID: 4, State: commonpb.IndexState_Retry},
+		}}, nil).Once()
+		require.Equal(t, commonpb.IndexState_Unissued, poll().IndexState)
+	}
+	build := dispatch()
+	if !transient {
+		require.EqualValues(t, 4, build.IndexVersion)
+	}
+	// An uncommitted failure must remain retryable on the same attempt.
+	cluster.EXPECT().QueryIndex(int64(5), mock.Anything).Return(empty, nil).Times(2)
+	original := dm.IndexMeta.Catalog
+	rejecting := catalogmocks.NewGenericCatalog(t)
+	rejecting.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(merr.ErrServiceUnavailable).Once()
+	dm.IndexMeta.Catalog = rejecting
+	build.QueryTaskOnWorker(cluster)
+	dm.IndexMeta.Catalog = original
+	require.Equal(t, commonpb.IndexState_InProgress, build.IndexState)
+	_, failed := dm.IndexMeta.GetPKLookupIndexFailure(1, 3, 100)
+	require.False(t, failed)
+	require.False(t, dm.IndexMeta.GetPKLookupIndexReady(1, 3, 100))
+	build.QueryTaskOnWorker(cluster)
+	require.Equal(t, commonpb.IndexState_Failed, build.IndexState)
 	mt, dm = BootMetaForRestart(t, mt.Catalog, 1)
 	mt.AddCollection(coll)
 	reason, failed := dm.IndexMeta.GetPKLookupIndexFailure(1, 3, 100)

@@ -5821,32 +5821,31 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
     // PK-ordered offsets directly, equivalent to the sorted path (design
     // 20261119). Unlimited/NoLimit (-1/0) both map to "all" inside the index
     // implementation (limit <= 0).
+    // Record only completed calls. A registered index can still fall
+    // back to pk2offset when a compatible reader is unavailable.
+    const auto record_path = [&](const char* path, int64_t returned) {
+        if (!tracer::IsTraceEnabled()) {
+            return;
+        }
+        auto span = tracer::GetRootSpan();
+        if (!span || !span->IsRecording()) {
+            return;
+        }
+        span->SetAttribute("segment_id", get_segment_id());
+        span->SetAttribute("pk_lookup.path", path);
+        span->SetAttribute("pk_lookup.returned", returned);
+        // Avoid reporting a newer publication's version for this read.
+        auto state = CapturePublishedState();
+        if (state && state->runtime == runtime && state->load_info) {
+            const auto& info = *state->load_info;
+            span->SetAttribute("readable_version", info.GetReadableVersion());
+            if (auto revision =
+                    ::ParseLoonManifestPath(info.GetManifestPath())) {
+                span->SetAttribute("manifest_version", revision->version);
+            }
+        }
+    };
     if (!is_sorted_by_pk_) {
-        // Record only completed calls. A registered index can still fall
-        // back to pk2offset when a compatible reader is unavailable.
-        const auto record_path = [&](const char* path, int64_t returned) {
-            if (!tracer::IsTraceEnabled()) {
-                return;
-            }
-            auto span = tracer::GetRootSpan();
-            if (!span || !span->IsRecording()) {
-                return;
-            }
-            span->SetAttribute("segment_id", get_segment_id());
-            span->SetAttribute("pk_lookup.path", path);
-            span->SetAttribute("pk_lookup.returned", returned);
-            // Avoid reporting a newer publication's version for this read.
-            auto state = CapturePublishedState();
-            if (state && state->runtime == runtime && state->load_info) {
-                const auto& info = *state->load_info;
-                span->SetAttribute("readable_version",
-                                   info.GetReadableVersion());
-                if (auto revision =
-                        ::ParseLoonManifestPath(info.GetManifestPath())) {
-                    span->SetAttribute("manifest_version", revision->version);
-                }
-            }
-        };
         if (HasPkIndex(runtime)) {
             auto pk_reader = CreatePkIndexReader(nullptr, runtime);
             if (pk_reader != nullptr) {
@@ -5931,6 +5930,7 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
                         ++emitted;
                     } else {
                         // A passing group exists beyond the filled limit.
+                        record_path("sorted", offsets.size());
                         return std::pair{std::move(offsets), true};
                     }
                 }
@@ -5944,9 +5944,11 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
                 offsets.push_back(group_latest);
                 ++emitted;
             } else {
+                record_path("sorted", offsets.size());
                 return std::pair{std::move(offsets), true};
             }
         }
+        record_path("sorted", offsets.size());
         return std::pair{std::move(offsets), false};
     };
 

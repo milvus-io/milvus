@@ -1,10 +1,10 @@
 # PK lookup dispatch integration tests
 
 `TestPKLookupBasic` checks the publication boundary for an unsorted Storage V3
-segment. It uses a subprocess MiniCluster with one DataNode, one shard and a
+segment. It uses a subprocess MiniCluster with one shard and a
 fresh collection for each case. The dispatch cases use unique INT64 keys. The
-read cases also cover VARCHAR. The suite has 17 leaf cases, including two
-VARCHAR ordering cases.
+read cases also cover VARCHAR. The package has 54 leaf cases. Worker crash cases start a second
+DataNode so the cluster can dispatch a replacement build.
 
 | Case | Rows | Result held at the DataNode | Expected while held |
 | --- | ---: | --- | --- |
@@ -133,9 +133,49 @@ These invariants assume the suite's single shard, V3 storage and disabled
 automatic compaction. A compaction that replaces a segment would invalidate the
 same-segment comparison.
 
+## Additional publication checks
+
+- `TestLookupBoundary` checks both key types around the 1,024-row threshold.
+  `TestEmptyFlush` checks that an empty collection creates no lookup artifact.
+  `TestUserIndexRead` holds each index in turn, then drops the user index and
+  verifies the system reader again.
+- `TestPinnedRead` pauses a query after it pins a fallback view. It releases the
+  query only after another query has used the published reader. Each query
+  must return its own expected rows on its own trace.
+- `TestWorkerRecovery` stops the matched DataNode before upload, after upload
+  or after DataCoord has received the completed result. It also injects a retry,
+  an empty result and a rejected manifest commit. Redispatch must advance the
+  version on the same build. A retrieved result should survive worker loss.
+  `TestTerminalFailure` distinguishes sort replacement under `either` from
+  fallback on the original unsorted segment under `pk_indexed`.
+- `TestVersionReplay` deletes two keys and reinserts one, then verifies
+  visibility across QueryNode and StreamingNode restarts.
+  `TestWriteModeSwitch` restarts MixCoord with a changed manifest write mode.
+- `TestReplaceFieldDuringBuild` drops and re-adds a scalar field under the
+  same name with a new ID. `TestFunctionMaterialization` orders BM25
+  materialization before and after lookup publication.
+- `TestStatsCoexistence` delays text or JSON statistics while the peer job
+  publishes. It checks the stored build IDs, manifest references and objects.
+  `TestMixPublication` exercises explicit compaction with ordinary, staged
+  and sorted input cases. The replacement must reference the original inputs.
+- The Mix prerequisites cases delay a scalar index in ordinary and staged
+  mode. With a vector index ready and forceAllIndexReady disabled, the staged
+  output must take over before the scalar index publishes. Two cases hold
+  required text or JSON stats. The text case suppresses inline construction
+  only on the target collection so the stats inspector builds it separately.
+- `TestForceMergeWhileHeld` holds a lookup on one collection while another
+  collection creates two indexed segments and merges them with a target size.
+  It checks the original held task again before permitting publication.
+
 ## Running
 
-`testdata/required_cases.v1.txt` lists the 17 required leaf tests by full Go
+Each suite gets its own MiniCluster and timeout. The binary is built once.
+The original 17 cases remain under `TestPKLookupBasic`. Use `TestPKLookupRead`
+for reader and field transitions, `TestPKLookupRecovery` for worker faults,
+`TestPKLookupPipeline` for compaction, stats and BM25, and
+`TestPKLookupRestart` for restart and replay cases.
+
+`testdata/required_cases.v1.txt` lists the 54 required leaf tests by full Go
 name. Compare the sorted leaf RUN and PASS events against this list to detect
 missing, skipped, duplicate or unexpected cases. The list is independent of
 test discovery. Update it when the intended suite changes.

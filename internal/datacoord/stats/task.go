@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/pingcap/failpoint"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -35,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/pklookupfixture"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -328,6 +330,11 @@ func (st *StatsTask) QueryTaskOnWorker(cluster session.Cluster) {
 		// Handle different task states
 		switch state {
 		case indexpb.JobState_JobStateFinished:
+			failpoint.Inject("holdPKLookupStats", func(value failpoint.Value) {
+				if pklookupfixture.HoldStats(value, st.StatsTask, result) {
+					failpoint.Return()
+				}
+			})
 			err := st.SetJobInfo(ctx, result)
 			if errors.Is(err, errStatsResultStale) {
 				st.discardRejectedStatsResult(ctx, cluster, result, "stale stats result discarded")

@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/tests/integration"
 	"github.com/milvus-io/milvus/tests/integration/cluster"
+	"github.com/milvus-io/milvus/tests/integration/cluster/process"
 	fixture "github.com/milvus-io/milvus/tests/integration/failpoint"
 )
 
@@ -47,23 +48,47 @@ func TestMain(m *testing.M) { os.Exit(fixture.Run(m)) }
 
 type dispatchSuite struct {
 	integration.MiniClusterSuite
+	coord  *process.MixcoordProcess
 	root   string
 	config map[string]string
 	reads  observation.Collector
 }
 
-func TestPKLookupBasic(t *testing.T) { suite.Run(t, new(dispatchSuite)) }
+// Each MiniCluster owns a separate case timeout and trace receiver. Keep the
+// original basic cases together and restart or kill nodes in isolated suites.
+type (
+	basicSuite    struct{ dispatchSuite }
+	readSuite     struct{ dispatchSuite }
+	recoverySuite struct{ dispatchSuite }
+	pipelineSuite struct{ dispatchSuite }
+	restartSuite  struct{ dispatchSuite }
+)
+
+func TestPKLookupBasic(t *testing.T) { suite.Run(t, new(basicSuite)) }
+
+func TestPKLookupRead(t *testing.T) { suite.Run(t, new(readSuite)) }
+
+func TestPKLookupRecovery(t *testing.T) { suite.Run(t, new(recoverySuite)) }
+
+func TestPKLookupPipeline(t *testing.T) { suite.Run(t, new(pipelineSuite)) }
+
+func TestPKLookupRestart(t *testing.T) { suite.Run(t, new(restartSuite)) }
 
 func (s *dispatchSuite) SetupSuite() {
 	s.root = s.T().TempDir()
 	path := filepath.Join(s.root, "active.json")
 	s.WithClusterOptions(cluster.WithProcessEnv(func(role string, _ int64) map[string]string {
-		env := map[string]string{"GO_FAILPOINTS": "", "GO_FAILPOINTS_HTTP": ""}
+		env := map[string]string{"GO_FAILPOINTS": "", "GO_FAILPOINTS_HTTP": "", "OTEL_BSP_SCHEDULE_DELAY": "200"}
 		switch role {
+		case "querynode":
+			env["GO_FAILPOINTS"] = fmt.Sprintf("%s=return(%q)", pklookupfixture.PinPoint, filepath.Join(filepath.Dir(path), "pin.json"))
 		case "mixcoord":
-			env["GO_FAILPOINTS"] = fmt.Sprintf("%s=return(%q)", pklookupfixture.BindPoint, path)
+			env["DATACOORD_INDEX_WRITESEGMENTINDEXTOMANIFEST"] = s.config[writeModeKey]
+			env["GO_FAILPOINTS"] = fmt.Sprintf("%s=return(%q);%s=return(%q);%s=return(%q)", pklookupfixture.BindPoint, path, pklookupfixture.ResultPoint, path, pklookupfixture.CommitPoint, path)
+			env["GO_FAILPOINTS"] += fmt.Sprintf(";%s=return(%q)", pklookupfixture.StatsPoint, path)
 		case "datanode":
-			env["GO_FAILPOINTS"] = fmt.Sprintf("%s=return(%q);%s=return(true)", pklookupfixture.AcceptPoint, path, pklookupfixture.HoldPoint)
+			env["GO_FAILPOINTS"] = fmt.Sprintf("%s=return(%q);%s=return(true);%s=return(true)", pklookupfixture.AcceptPoint, path, pklookupfixture.HoldPoint, pklookupfixture.BeforeUploadPoint)
+			env["GO_FAILPOINTS"] += fmt.Sprintf(";%s=return(%q)", pklookupfixture.DeferTextPoint, path)
 		}
 		return env
 	}))
@@ -81,6 +106,8 @@ func (s *dispatchSuite) SetupSuite() {
 	for k, v := range s.config {
 		s.WithMilvusConfig(k, v)
 	}
+	s.WithMilvusConfig("common.enabledJSONShredding", "true")
+	s.WithMilvusConfig("dataCoord.compaction.bumpSchemaVersion.triggerInterval", "1")
 	s.WithMilvusConfig("quotaAndLimits.flushRate.enabled", "false")
 	// Isolate index publication from random routing to an older growing
 	// view during linear handoff, including after the second flush.
@@ -92,17 +119,21 @@ func (s *dispatchSuite) SetupSuite() {
 	s.WithMilvusConfig("trace.sampleFraction", "1")
 	s.WithOptions(integration.WithDropAllCollectionsWhenTestTearDown())
 	s.MiniClusterSuite.SetupSuite()
+	s.coord = s.Cluster.DefaultMixCoord()
 }
 
 // Two physical STL_SORTs have the same field and type. Only their index IDs
 // distinguish them. The three-row case also exercises the small-segment bypass.
-func (s *dispatchSuite) TestTinyLookup()     { s.runCase(dispatchCase{rows: 3}) }
-func (s *dispatchSuite) TestHoldSystemOnly() { s.runCase(dispatchCase{rows: 4096, withUser: true}) }
-func (s *dispatchSuite) TestHoldUserOnly() {
+func (s *basicSuite) TestTinyLookup()     { s.runCase(dispatchCase{rows: 3}) }
+func (s *basicSuite) TestHoldSystemOnly() { s.runCase(dispatchCase{rows: 4096, withUser: true}) }
+func (s *basicSuite) TestHoldUserOnly() {
 	s.runCase(dispatchCase{rows: 4096, withUser: true, holdUser: true})
 }
 
 type dispatchCase struct {
+	switchMode         bool
+	pin, evolve        bool
+	fault              string
 	rows               int
 	withUser, holdUser bool
 	read               *readCase
@@ -145,12 +176,16 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 	var userID int64
 	if withUser {
 		const indexName = "user_sort"
+		fieldName := integration.Int64Field
+		if tc.read != nil {
+			fieldName = "pk"
+		}
 		status, err = c.CreateIndex(ctx, &milvuspb.CreateIndexRequest{
-			CollectionName: name, FieldName: integration.Int64Field, IndexName: indexName,
+			CollectionName: name, FieldName: fieldName, IndexName: indexName,
 			ExtraParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: common.PKIndexTypeSTLSort}},
 		})
 		s.Require().NoError(merr.CheckRPCCall(status, err))
-		indexes, err := c.DescribeIndex(ctx, &milvuspb.DescribeIndexRequest{CollectionName: name, FieldName: integration.Int64Field, IndexName: indexName})
+		indexes, err := c.DescribeIndex(ctx, &milvuspb.DescribeIndexRequest{CollectionName: name, FieldName: fieldName, IndexName: indexName})
 		s.Require().NoError(merr.CheckRPCCall(indexes, err))
 		s.Require().Len(indexes.GetIndexDescriptions(), 1)
 		userID = indexes.GetIndexDescriptions()[0].GetIndexID()
@@ -162,14 +197,27 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 	}
 	workers := s.Cluster.GetAllDataNodes()
 	s.Require().Len(workers, 1)
+	if tc.crash() {
+		spare := s.Cluster.AddDataNode()
+		defer func() {
+			if len(s.Cluster.GetAllDataNodes()) == 2 {
+				s.NoError(spare.Stop())
+			}
+		}()
+		workers = s.Cluster.GetAllDataNodes()
+		s.Require().Len(workers, 2)
+	}
 	dir, err := os.MkdirTemp(s.root, "dispatch-")
 	s.Require().NoError(err)
 	target := pklookupfixture.Target{
 		Dir: dir, CollectionID: desc.GetCollectionID(), FieldID: pk, IndexID: selected,
-		WorkerID: workers[0].GetNodeID(), PID: workers[0].PID(),
+		Workers: map[int64]int{}, Fault: tc.fault,
 		BindDeadline: time.Now().Add(2 * time.Minute), HoldFor: 3 * time.Minute,
 	}
 	path := filepath.Join(s.root, "active.json")
+	for _, w := range workers {
+		target.Workers[w.GetNodeID()] = w.PID()
+	}
 	if tc.baseline {
 		_, err := os.Lstat(path)
 		s.Require().ErrorIs(err, os.ErrNotExist)
@@ -218,13 +266,7 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 	if reader == nil {
 		reader = &readCase{pk: schemapb.DataType_Int64, rows: rows}
 	}
-	ids := integration.GenerateInt64Array(rows, 0)
-	switch rows {
-	case 1:
-		ids = []int64{30}
-	case 3:
-		ids = reader.orderedIDs()
-	}
+	ids := reader.orderedIDs()
 	if tc.baseline {
 		original := s.waitLookup(ctx, name, pk, 0)
 		s.verifyRead(ctx, name, tc.read, original, "Baseline", "system_reader")
@@ -244,10 +286,12 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 	}, time.Until(target.BindDeadline), 100*time.Millisecond, "no first masked result for %+v", target)
 	heldCtx, stopHold := context.WithDeadline(ctx, hit.HoldDeadline)
 	defer stopHold()
-	s.Require().Eventually(func() bool {
-		second, ok := target.Held()
-		return ok && second.Dispatch == hit.Dispatch && second.HoldDeadline.Equal(hit.HoldDeadline)
-	}, remaining(heldCtx, 30*time.Second), 100*time.Millisecond, "no repeated masked poll for %+v", hit)
+	if tc.fault != pklookupfixture.BeforeUpload {
+		s.Require().Eventually(func() bool {
+			second, ok := target.Held()
+			return ok && second.Dispatch == hit.Dispatch && second.HoldDeadline.Equal(hit.HoldDeadline)
+		}, remaining(heldCtx, 30*time.Second), 100*time.Millisecond, "no repeated masked poll for %+v", hit)
+	}
 	defer func() {
 		if s.T().Failed() {
 			s.T().Logf("build=%d segment=%d hold deadline=%s remaining=%s", hit.BuildID, hit.SegmentID, hit.HoldDeadline, time.Until(hit.HoldDeadline))
@@ -258,8 +302,8 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 	s.Require().Equal(target.CollectionID, hit.CollectionID)
 	s.Require().Equal(pk, hit.FieldID)
 	s.Require().Equal(selected, hit.IndexID)
-	s.Require().Equal(target.WorkerID, hit.WorkerID)
-	s.Require().Equal(target.PID, hit.PID)
+	s.Require().Contains(target.Workers, hit.WorkerID)
+	s.Require().Equal(target.Workers[hit.WorkerID], hit.PID)
 	s.Require().Positive(hit.BuildID)
 	s.Require().Positive(hit.IndexVersion)
 	s.Require().Positive(hit.SegmentID)
@@ -293,7 +337,11 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 		s.Require().Equal(pk, summary(before, other).GetFieldId())
 	}
 	if tc.read != nil {
-		s.verifyRead(heldCtx, name, tc.read, before, "F", "pk2offset")
+		path := "pk2offset"
+		if holdUser {
+			path = "system_reader"
+		}
+		s.verifyRead(heldCtx, name, tc.read, before, "F", path)
 		current := s.segment(name, hit.SegmentID)
 		s.Require().NotNil(current)
 		s.Require().Nil(summary(current, selected))
@@ -303,6 +351,24 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 		return
 	}
 	initial := s.verifyL1(heldCtx, reader, pk, before, ids, &hit, userID)
+	if tc.switchMode {
+		s.switchMode(heldCtx, name, reader, pk, before, initial, target, hit)
+		return
+	}
+	var finishPinned func()
+	if tc.pin {
+		finishPinned = s.startPinned(heldCtx, name, reader, before)
+	}
+	if tc.evolve {
+		s.replaceField(heldCtx, name, reader)
+	}
+	if tc.fault != "" {
+		s.exerciseFault(heldCtx, name, pk, reader, before, initial, target, hit)
+		if tc.fault == pklookupfixture.Failed {
+			s.verifyTerminalFailure(heldCtx, name, pk, reader, before, hit)
+			return
+		}
+	}
 	s.Require().NoError(heldCtx.Err(), "expired before manual release")
 	s.Require().NoError(target.Release())
 	s.Require().Eventually(func() bool {
@@ -317,14 +383,42 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 	s.T().Logf("published build %d, peer build %d, segment %d, manifest %s -> %s", got.GetBuildId(), peerBuild, hit.SegmentID, before.GetManifestPath(), after.GetManifestPath())
 	s.Require().Equal(pk, got.GetFieldId())
 	s.Require().Equal(hit.BuildID, got.GetBuildId())
-	s.Require().Equal(hit.IndexVersion, got.GetIndexVersion())
+	if tc.redispatch() {
+		s.Require().Greater(got.GetIndexVersion(), hit.IndexVersion)
+		retry, ok := target.Redispatch()
+		s.Require().True(ok)
+		s.Require().Equal(hit.BuildID, retry.BuildID)
+		s.Require().Equal(hit.SegmentID, retry.SegmentID)
+		s.Require().Equal(got.GetIndexVersion(), retry.IndexVersion)
+		if tc.crash() {
+			s.Require().NotEqual(hit.WorkerID, retry.WorkerID)
+		}
+		s.T().Logf("redispatch %+v", retry)
+	} else {
+		s.Require().Equal(hit.IndexVersion, got.GetIndexVersion())
+		_, retried := target.Redispatch()
+		s.Require().False(retried)
+	}
 	s.Require().Equal(common.PKIndexTypeSTLSort, got.GetIndexType())
 	s.Require().Greater(manifestVersion(after), manifestVersion(before))
 	published := s.verifyL1(ctx, reader, pk, after, ids, nil, userID)
 	s.verifyPublication(initial, published, selected)
 	if tc.read != nil {
 		s.verifyRead(ctx, name, tc.read, after, "I", "system_reader")
-		s.verifyStaticReload(ctx, name, reader, pk, after, ids, published)
+		if finishPinned != nil {
+			finishPinned()
+		}
+		if tc.evolve {
+			s.checkReplacement(ctx, name, reader)
+		}
+		if withUser {
+			s.dropUserAndVerify(ctx, name, reader, pk, after, ids, published)
+		} else {
+			s.verifyStaticReload(ctx, name, reader, pk, after, ids, published)
+			if tc.evolve {
+				s.checkReplacement(ctx, name, reader)
+			}
+		}
 	}
 	if withUser {
 		s.Require().Equal(peerBuild, summary(after, other).GetBuildId())

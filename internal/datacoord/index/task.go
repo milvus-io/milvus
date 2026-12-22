@@ -1087,6 +1087,9 @@ func (it *indexBuildTask) QueryTaskForPublication(cluster session.Cluster) func(
 	// indexInfos length is always one.
 	for _, info := range results.GetResults() {
 		if info.GetBuildID() == it.BuildID {
+			failpoint.Inject("inspectPKLookupResult", func(value failpoint.Value) {
+				info = pklookupfixture.InspectResult(value, info, segIndex.IndexVersion, it.NodeID, it.SegmentID, it.IndexID)
+			})
 			switch info.GetState() {
 			case commonpb.IndexState_Finished, commonpb.IndexState_Failed:
 				log.Info(ctx, "query task index info successfully",
