@@ -224,13 +224,13 @@ class ManifestGroupTranslator
 
     // Awaits admission and HIGH/LOW tasks while retaining synchronous reads.
     folly::coro::Task<CellResults>
-    get_cells_legacy(milvus::OpContext* ctx,
-                     const std::vector<milvus::cachinglayer::cid_t>& cids,
-                     std::vector<milvus::segcore::CellSpec> cell_specs) const;
+    GetCellsLegacy(milvus::OpContext* ctx,
+                   const std::vector<milvus::cachinglayer::cid_t>& cids,
+                   std::vector<milvus::segcore::CellSpec> cell_specs) const;
 
     // Loads cells through the Storage V3 coroutine pipeline.
     folly::coro::Task<CellResults>
-    get_cells_via_async_pipeline(
+    GetCellsViaAsyncPipeline(
         milvus::OpContext* ctx,
         std::vector<milvus::segcore::CellSpec> cell_specs) const;
 
@@ -246,13 +246,13 @@ class ManifestGroupTranslator
      * @return GroupChunk containing the loaded field data
      */
     folly::coro::Task<std::unique_ptr<milvus::GroupChunk>>
-    load_group_chunk(const std::vector<std::shared_ptr<arrow::Table>>& tables,
-                     milvus::cachinglayer::cid_t cid,
-                     milvus::proto::common::LoadPriority priority,
-                     ChunkWriteContext context) const;
+    LoadGroupChunk(const std::vector<std::shared_ptr<arrow::Table>>& tables,
+                   milvus::cachinglayer::cid_t cid,
+                   milvus::proto::common::LoadPriority priority,
+                   ChunkWriteContext context) const;
 
     CellSpec
-    cell_spec(int64_t cid) const;
+    BuildCellSpec(int64_t cid) const;
 
     int64_t segment_id_;
     GroupChunkType group_chunk_type_;

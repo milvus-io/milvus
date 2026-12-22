@@ -74,9 +74,9 @@ DefaultValueChunkTranslator::DefaultValueChunkTranslator(
                 /* in_load_list, set to false to reduce memory usage */ false),
             /* support_eviction */ false,
             field_data_info.shard) {
-    // Split rows into ~64KB cells according to value_size().
-    // Fallback to single-cell if value_size() is not well-defined.
-    auto vsize = this->value_size();
+    // Split rows into ~64KB cells according to ValueSize().
+    // Fallback to single-cell if ValueSize() is not well-defined.
+    auto vsize = this->ValueSize();
     int64_t rows_per_cell = total_rows_;
     if (vsize > 0) {
         rows_per_cell = std::max<int64_t>(
@@ -118,7 +118,7 @@ DefaultValueChunkTranslator::DefaultValueChunkTranslator(
 
     // Pre-build primary buffer for all primary cells
     if (primary_cell_rows_ > 0 && !struct_offsets_) {
-        primary_buffer_ = build_buffer_for_rows(0, primary_cell_rows_, "");
+        primary_buffer_ = BuildBufferForRows(0, primary_cell_rows_, "");
     }
 
     // For variable-length types, check if tail cell has different row count
@@ -127,7 +127,7 @@ DefaultValueChunkTranslator::DefaultValueChunkTranslator(
         auto tail_rows = meta_.num_rows_until_chunk_[last_cid + 1] -
                          meta_.num_rows_until_chunk_[last_cid];
         if (tail_rows != primary_cell_rows_) {
-            tail_buffer_ = build_buffer_for_rows(
+            tail_buffer_ = BuildBufferForRows(
                 meta_.num_rows_until_chunk_[last_cid], tail_rows, "_tail");
             tail_cell_rows_ = tail_rows;
         }
@@ -150,7 +150,7 @@ DefaultValueChunkTranslator::cell_id_of(milvus::cachinglayer::uid_t uid) const {
 }
 
 int64_t
-DefaultValueChunkTranslator::value_size() const {
+DefaultValueChunkTranslator::ValueSize() const {
     int64_t value_size = 0;
     switch (field_meta_.get_data_type()) {
         case milvus::DataType::BOOL:
@@ -228,7 +228,7 @@ milvus::cachinglayer::LoadingResourceUsage
 DefaultValueChunkTranslator::estimated_loading_usage(
     const std::vector<milvus::cachinglayer::cid_t>& cids) const {
     // TODO: cells share a buffer, but retain the per-cell resident allowance.
-    const auto value_size = this->value_size();
+    const auto value_size = this->ValueSize();
     int64_t cell_bytes = 0;
     for (const auto cid : cids) {
         const auto rows_begin = meta_.num_rows_until_chunk_[cid];
@@ -262,7 +262,7 @@ DefaultValueChunkTranslator::key() const {
 }
 
 bool
-DefaultValueChunkTranslator::struct_row_is_valid(int64_t row) const {
+DefaultValueChunkTranslator::StructRowIsValid(int64_t row) const {
     // Sealed struct offsets are built from the struct's offsets provider
     // (BuildFromColumn) or as all-zero offsets for a struct the segment
     // predates (BuildAllZeros); both record the parent row validity, so the
@@ -276,7 +276,7 @@ DefaultValueChunkTranslator::struct_row_is_valid(int64_t row) const {
 }
 
 milvus::ChunkBuffer
-DefaultValueChunkTranslator::build_buffer_for_rows(
+DefaultValueChunkTranslator::BuildBufferForRows(
     int64_t row_begin,
     int64_t num_rows,
     const std::string& suffix,
@@ -294,7 +294,7 @@ DefaultValueChunkTranslator::build_buffer_for_rows(
         struct_offsets_->CopyRowElementStarts(
             row_begin, num_rows, starts.data());
         for (int64_t i = 0; i < num_rows; ++i) {
-            const bool valid = struct_row_is_valid(row_begin + i);
+            const bool valid = StructRowIsValid(row_begin + i);
             auto elements = starts[i + 1] - starts[i];
             AssertInfo(valid || elements == 0,
                        "null struct row {} has {} elements",
@@ -385,20 +385,20 @@ DefaultValueChunkTranslator::build_buffer_for_rows(
     }
 
     if (!use_mmap_ || mmap_dir_path_.empty()) {
-        return milvus::create_chunk_buffer(
+        return milvus::CreateChunkBuffer(
             field_meta_, array_vec, mmap_populate_);
     } else {
         auto filepath =
             std::filesystem::path(mmap_dir_path_) /
             fmt::format("seg_{}_f_{}_def{}", segment_id_, field_id_, suffix);
         std::filesystem::create_directories(filepath.parent_path());
-        return milvus::create_chunk_buffer(field_meta_,
-                                           array_vec,
-                                           mmap_populate_,
-                                           filepath.string(),
-                                           priority,
-                                           writeback_mode_,
-                                           context);
+        return milvus::CreateChunkBuffer(field_meta_,
+                                         array_vec,
+                                         mmap_populate_,
+                                         filepath.string(),
+                                         priority,
+                                         writeback_mode_,
+                                         context);
     }
 }
 
@@ -437,30 +437,29 @@ DefaultValueChunkTranslator::get_cells_async(
 
             std::unique_ptr<milvus::Chunk> chunk;
             if (struct_offsets_) {
-                auto buffer =
-                    build_buffer_for_rows(rows_begin,
-                                          num_rows,
-                                          fmt::format("_cell_{}", cid),
-                                          priority,
-                                          context);
-                chunk = milvus::make_chunk_from_buffer(field_meta_, buffer, 0);
+                auto buffer = BuildBufferForRows(rows_begin,
+                                                 num_rows,
+                                                 fmt::format("_cell_{}", cid),
+                                                 priority,
+                                                 context);
+                chunk = milvus::MakeChunkFromBuffer(field_meta_, buffer, 0);
             } else if (can_share_buffer_) {
                 // Fixed-width types: share the pre-built buffer, override row count
                 AssertInfo(primary_buffer_.has_value(),
                            "primary buffer is not initialized");
-                chunk = milvus::make_chunk_from_buffer(
+                chunk = milvus::MakeChunkFromBuffer(
                     field_meta_, primary_buffer_.value(), num_rows);
             } else {
                 // Variable-length types: use matching buffer (primary or tail)
                 // because buffer layout (null bitmap, offsets) must match row count.
                 // row_nums_override=0: use the buffer's own row_nums.
                 if (tail_buffer_.has_value() && num_rows == tail_cell_rows_) {
-                    chunk = milvus::make_chunk_from_buffer(
+                    chunk = milvus::MakeChunkFromBuffer(
                         field_meta_, tail_buffer_.value(), 0);
                 } else {
                     AssertInfo(primary_buffer_.has_value(),
                                "primary buffer is not initialized");
-                    chunk = milvus::make_chunk_from_buffer(
+                    chunk = milvus::MakeChunkFromBuffer(
                         field_meta_, primary_buffer_.value(), 0);
                 }
             }

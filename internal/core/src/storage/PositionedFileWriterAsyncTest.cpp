@@ -147,8 +147,8 @@ TEST_F(PositionedFileWriterAsyncTest, ChunkMapsOriginalFileAfterRename) {
             {}));
         std::filesystem::rename(Path(), Path("original"));
         std::ofstream(Path()) << "replacement";
-        target->write_view("abc", 3);
-        auto* data = blockingWait(target->releaseAsync());
+        target->WriteView("abc", 3);
+        auto* data = blockingWait(target->ReleaseAsync());
         ASSERT_EQ(std::filesystem::file_size(Path("original")), 4097);
         EXPECT_EQ(std::string(data, 3), "abc");
         EXPECT_EQ(data[4096], 0);
@@ -220,9 +220,9 @@ TEST_F(PositionedFileWriterAsyncTest, CancelledChunkReleaseRemovesPartialFile) {
                 io::Priority::HIGH,
                 MmapChunkWritebackMode::Disabled,
                 ChunkWriteContext{cancel.getToken(), std::nullopt});
-            target.write_zeros(4096);
+            target.WriteZeros(4096);
             cancel.requestCancellation();
-            ExpectCode([&] { target.release(); }, ErrorCode::FollyCancel);
+            ExpectCode([&] { target.Release(); }, ErrorCode::FollyCancel);
         }
         EXPECT_FALSE(std::filesystem::exists(Path()));
     }
@@ -234,13 +234,13 @@ TEST_F(PositionedFileWriterAsyncTest, AsyncReleaseHonorsCallerCancellation) {
         AsyncFileIO::SetBackend(backend);
         {
             MmapChunkTarget target(Path(), false, 4096, io::Priority::HIGH);
-            target.write_zeros(4096);
+            target.WriteZeros(4096);
             folly::CancellationSource cancel;
             cancel.requestCancellation();
             ExpectCode(
                 [&] {
                     blockingWait(folly::coro::co_withCancellation(
-                        cancel.getToken(), target.releaseAsync()));
+                        cancel.getToken(), target.ReleaseAsync()));
                 },
                 ErrorCode::FollyCancel);
         }

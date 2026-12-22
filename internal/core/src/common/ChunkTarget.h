@@ -34,36 +34,36 @@ class ChunkTarget {
     virtual ~ChunkTarget() = default;
 
     // Memory targets copy immediately. File targets borrow the bytes until
-    // release completes, so keep their owners alive for that long.
+    // Release() completes, so keep their owners alive for that long.
     virtual void
-    write_view(const void* data, size_t size) = 0;
+    WriteView(const void* data, size_t size) = 0;
 
     virtual void
-    keep_alive(std::shared_ptr<const void>) {
+    KeepAlive(std::shared_ptr<const void>) {
     }
 
     virtual void
-    write_zeros(size_t size);
+    WriteZeros(size_t size);
 
     virtual void
-    write_booleans(const uint8_t* bits, size_t offset, size_t count);
+    WriteBooleans(const uint8_t* bits, size_t offset, size_t count);
 
     /**
      * @brief finish writing and return the data pointer to the caller
      * @note owning targets retain fallback cleanup until TransferOwnership()
      *       is called after the caller has installed its own owner
-     * @note do not write after release()
+     * @note do not write after Release()
      * @return the data pointer
      */
     virtual char*
-    release() = 0;
+    Release() = 0;
 
     /**
      * @brief get the current position of the target
      * @return the current position
      */
     virtual size_t
-    tell() = 0;
+    Tell() = 0;
 };
 
 enum class MmapChunkWritebackMode {
@@ -111,26 +111,26 @@ class MmapChunkTarget : public ChunkTarget {
     ~MmapChunkTarget() override;
 
     void
-    write_view(const void* data, size_t size) override;
+    WriteView(const void* data, size_t size) override;
     void
-    keep_alive(std::shared_ptr<const void> owner) override;
+    KeepAlive(std::shared_ptr<const void> owner) override;
     void
-    write_zeros(size_t size) override;
+    WriteZeros(size_t size) override;
     void
-    write_booleans(const uint8_t* bits, size_t offset, size_t count) override;
+    WriteBooleans(const uint8_t* bits, size_t offset, size_t count) override;
 
     char*
-    release() override;
+    Release() override;
 
     [[nodiscard]] folly::coro::Task<char*>
-    releaseAsync();
+    ReleaseAsync();
 
     // Disarm fallback cleanup after ChunkMmapGuard owns the mapping and path.
     void
     TransferOwnership() noexcept;
 
     size_t
-    tell() override;
+    Tell() override;
 
  private:
     friend class ArrayChunkWriter;
@@ -147,9 +147,9 @@ class MmapChunkTarget : public ChunkTarget {
           populate_(populate) {
     }
 
-    // Borrows the prepared ARRAY writer, retained by keep_alive().
+    // Borrows the prepared ARRAY writer, retained by KeepAlive().
     void
-    write_array_payload(const ArrayChunkWriter& writer, size_t size);
+    WriteArrayPayload(const ArrayChunkWriter& writer, size_t size);
 
     void
     CheckWrite(size_t size) const;
@@ -187,17 +187,17 @@ class MemChunkTarget : public ChunkTarget {
     operator=(const MemChunkTarget&) = delete;
 
     void
-    write_view(const void* data, size_t size) override;
+    WriteView(const void* data, size_t size) override;
 
     char*
-    release() override;
+    Release() override;
 
     // Disarm fallback cleanup only after ChunkMmapGuard owns the mapping.
     void
     TransferOwnership() noexcept;
 
     size_t
-    tell() override;
+    Tell() override;
 
  private:
     char* data_{nullptr};

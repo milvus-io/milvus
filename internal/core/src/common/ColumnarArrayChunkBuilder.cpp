@@ -106,7 +106,7 @@ class BorrowedArrayChunkTarget final : public ChunkTarget {
     }
 
     void
-    write_view(const void* data, size_t size) override {
+    WriteView(const void* data, size_t size) override {
         AssertInfo(size <= capacity_ - position_,
                    "borrowed array chunk target capacity exceeded");
         if (size != 0) {
@@ -116,12 +116,12 @@ class BorrowedArrayChunkTarget final : public ChunkTarget {
     }
 
     char*
-    release() override {
+    Release() override {
         return data_;
     }
 
     size_t
-    tell() override {
+    Tell() override {
         return position_;
     }
 
@@ -991,24 +991,23 @@ WriteColumnarArrayChild(const ColumnarArrayBuildNode& node,
     }
     if (type.array_element().nullable()) {
         if (!node.leaf_validity_bitmap.empty()) {
-            target->write_view(node.leaf_validity_bitmap.data(),
-                               node.leaf_validity_bitmap.size());
+            target->WriteView(node.leaf_validity_bitmap.data(),
+                              node.leaf_validity_bitmap.size());
         }
         const auto padding = LeafPrefixSize(node.offsets.back(), true) -
                              node.leaf_validity_bitmap.size();
-        target->write_zeros(padding);
+        target->WriteZeros(padding);
     }
     if (IsStringDataType(node.leaf_type)) {
-        target->write_view(node.string_offsets.data(),
-                           node.string_offsets.size() * sizeof(uint32_t));
+        target->WriteView(node.string_offsets.data(),
+                          node.string_offsets.size() * sizeof(uint32_t));
         if (!node.string_data.empty()) {
-            target->write_view(node.string_data.data(),
-                               node.string_data.size());
+            target->WriteView(node.string_data.data(), node.string_data.size());
         }
         return;
     }
     if (!node.fixed_data.empty()) {
-        target->write_view(node.fixed_data.data(), node.fixed_data.size());
+        target->WriteView(node.fixed_data.data(), node.fixed_data.size());
     }
 }
 
@@ -1021,13 +1020,13 @@ WriteColumnarArrayNode(const ColumnarArrayBuildNode& node,
     //   [offsets: row_count + 1][recursively serialized child]
     const auto row_count = node.offsets.size() - 1;
     if (type.nullable() && !node.validity_bitmap.empty()) {
-        target->write_view(node.validity_bitmap.data(),
-                           node.validity_bitmap.size());
+        target->WriteView(node.validity_bitmap.data(),
+                          node.validity_bitmap.size());
     }
     WriteAlignmentPadding(
         static_cast<int64_t>(row_count), type.nullable(), target);
-    target->write_view(node.offsets.data(),
-                       node.offsets.size() * sizeof(ArrayOffset));
+    target->WriteView(node.offsets.data(),
+                      node.offsets.size() * sizeof(ArrayOffset));
     WriteColumnarArrayChild(node, type, target);
 }
 
@@ -1047,7 +1046,7 @@ WriteAlignmentPadding(int64_t row_count,
         ColumnarArrayChunk::NodeDataOffset(row_count, nullable);
     const auto alignment_bytes = root_data_offset - null_bitmap_bytes;
     if (alignment_bytes != 0) {
-        target->write_zeros(alignment_bytes);
+        target->WriteZeros(alignment_bytes);
     }
 }
 
@@ -1067,7 +1066,7 @@ MaterializeColumnarArrayChunk(
     auto target =
         std::make_shared<BorrowedArrayChunkTarget>(data, serialized_size);
     WriteColumnarArrayNode(root, *type, target);
-    target->write_zeros(MMAP_ARRAY_PADDING);
+    target->WriteZeros(MMAP_ARRAY_PADDING);
 
     return std::make_shared<const ColumnarArrayChunk>(
         row_count, data, serialized_size, std::move(type), nullptr);
@@ -1090,9 +1089,9 @@ CreateArrayValueStorage(std::unique_ptr<ColumnarArrayBuildNode> root,
     auto target = std::make_shared<BorrowedArrayChunkTarget>(
         storage->buffer.data(), storage->buffer.size());
     WriteColumnarArrayChild(*root, *storage->type, target);
-    target->write_zeros(MMAP_ARRAY_PADDING);
+    target->WriteZeros(MMAP_ARRAY_PADDING);
 
-    auto* data = target->release();
+    auto* data = target->Release();
     storage->child = array_detail::CreateColumnarArrayChildChunk(
         storage->type, storage->length, data, child_size, nullptr);
     return storage;
@@ -1151,7 +1150,7 @@ ColumnarArrayChunkWriter::ColumnarArrayChunkWriter(
 ColumnarArrayChunkWriter::~ColumnarArrayChunkWriter() = default;
 
 std::pair<size_t, size_t>
-ColumnarArrayChunkWriter::calculate_size(const arrow::ArrayVector& array_vec) {
+ColumnarArrayChunkWriter::CalculateSize(const arrow::ArrayVector& array_vec) {
     row_nums_ = 0;
     for (const auto& data : array_vec) {
         row_nums_ += data->length();
@@ -1191,11 +1190,11 @@ ColumnarArrayChunkWriter::calculate_size(const arrow::ArrayVector& array_vec) {
 }
 
 void
-ColumnarArrayChunkWriter::write_to_target(
+ColumnarArrayChunkWriter::WriteToTarget(
     const arrow::ArrayVector& array_vec,
     const std::shared_ptr<ChunkTarget>& target) {
     WriteColumnarArrayNode(*impl_->root, type_, target);
-    target->write_zeros(MMAP_ARRAY_PADDING);
+    target->WriteZeros(MMAP_ARRAY_PADDING);
 }
 
 std::shared_ptr<const ArrayValueStorage>
@@ -1236,7 +1235,7 @@ ArrowListToScalarFieldProto(const arrow::ListArray& rows,
     auto target = std::make_shared<BorrowedArrayChunkTarget>(buffer.data(),
                                                              buffer.size());
     WriteColumnarArrayNode(*root, type, target);
-    target->write_zeros(MMAP_ARRAY_PADDING);
+    target->WriteZeros(MMAP_ARRAY_PADDING);
     auto array_type = std::make_shared<const proto::schema::TypeSchema>(type);
     ColumnarArrayChunk chunk(rows.length(), buffer.data(), size, array_type);
     std::vector<ScalarFieldProto> result;

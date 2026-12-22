@@ -137,15 +137,15 @@ TEST_F(ChunkWritePlanFileTest,
                     cap,
                     io::Priority::LOW,
                     MmapChunkWritebackMode::FdatasyncOnFinish);
-                target.write_view("header", 6);
-                target.keep_alive(source);
-                target.write_view(source->data(), source->size());
+                target.WriteView("header", 6);
+                target.KeepAlive(source);
+                target.WriteView(source->data(), source->size());
                 source.reset();
                 ASSERT_FALSE(weak.expired());
-                EXPECT_EQ(target.tell(), expected.size());
-                const auto* mapped = target.release();
+                EXPECT_EQ(target.Tell(), expected.size());
+                const auto* mapped = target.Release();
                 EXPECT_TRUE(weak.expired());
-                EXPECT_EQ(target.tell(), cap);
+                EXPECT_EQ(target.Tell(), cap);
                 EXPECT_EQ(std::string(mapped, expected.size()), expected);
                 EXPECT_EQ(std::string(mapped + expected.size(),
                                       cap - expected.size()),
@@ -168,8 +168,8 @@ TEST_F(ChunkWritePlanFileTest, BackendSwitchBetweenDispatchAndOpen) {
         EXPECT_EQ(bool(GetLocalFileWriteExecutor(context.backend)), !native);
         auto check = [&](MmapChunkTarget& target) {
             EXPECT_EQ(ChunkWritePlanTestAccessor::UsingIoUring(target), native);
-            target.write_view("ok", 2);
-            EXPECT_EQ(std::string(target.release(), 2), "ok");
+            target.WriteView("ok", 2);
+            EXPECT_EQ(std::string(target.Release(), 2), "ok");
         };
         const auto mode = MmapChunkWritebackMode::Disabled;
         MmapChunkTarget sync((dir_ / "sync").string(),
@@ -204,8 +204,8 @@ TEST_F(ChunkWritePlanFileTest, PoolTargetCanFinishInsideItsOnlyWorker) {
                                    false,
                                    data.size(),
                                    io::Priority::LOW);
-            target.write_view(data.data(), data.size());
-            EXPECT_EQ(std::memcmp(target.release(), data.data(), data.size()),
+            target.WriteView(data.data(), data.size());
+            EXPECT_EQ(std::memcmp(target.Release(), data.data(), data.size()),
                       0);
         },
         proto::common::LOW));

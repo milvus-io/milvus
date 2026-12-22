@@ -450,7 +450,7 @@ TEST_P(DefaultValueChunkTranslatorTest, TestVariousFixedWidthTypes) {
             segment_id_, field_meta, field_data_info, use_mmap, true);
 
         EXPECT_GT(translator->num_cells(), 0);
-        EXPECT_GT(translator->value_size(), 0);
+        EXPECT_GT(translator->ValueSize(), 0);
     }
 
     // Test INT32
@@ -467,7 +467,7 @@ TEST_P(DefaultValueChunkTranslatorTest, TestVariousFixedWidthTypes) {
         auto translator = MakeDefaultValueChunkTranslatorForTest(
             segment_id_, field_meta, field_data_info, use_mmap, true);
 
-        EXPECT_EQ(translator->value_size(), sizeof(int32_t));
+        EXPECT_EQ(translator->ValueSize(), sizeof(int32_t));
     }
 
     // Test FLOAT
@@ -484,7 +484,7 @@ TEST_P(DefaultValueChunkTranslatorTest, TestVariousFixedWidthTypes) {
         auto translator = MakeDefaultValueChunkTranslatorForTest(
             segment_id_, field_meta, field_data_info, use_mmap, true);
 
-        EXPECT_EQ(translator->value_size(), sizeof(float));
+        EXPECT_EQ(translator->ValueSize(), sizeof(float));
     }
 
     // Test DOUBLE
@@ -501,7 +501,7 @@ TEST_P(DefaultValueChunkTranslatorTest, TestVariousFixedWidthTypes) {
         auto translator = MakeDefaultValueChunkTranslatorForTest(
             segment_id_, field_meta, field_data_info, use_mmap, true);
 
-        EXPECT_EQ(translator->value_size(), sizeof(double));
+        EXPECT_EQ(translator->ValueSize(), sizeof(double));
     }
 }
 
@@ -525,7 +525,7 @@ TEST_P(DefaultValueChunkTranslatorTest, TestStringWithDefaultValue) {
         segment_id_, field_meta, field_data_info, use_mmap, true);
 
     EXPECT_GT(translator->num_cells(), 0);
-    EXPECT_GT(translator->value_size(), 0);
+    EXPECT_GT(translator->ValueSize(), 0);
 
     std::vector<cachinglayer::cid_t> cids = {0};
     auto cells = translator->get_cells(nullptr, cids);
@@ -745,7 +745,7 @@ TEST_P(DefaultValueChunkTranslatorTest, TestJsonType) {
         segment_id_, field_meta, field_data_info, use_mmap, true);
 
     EXPECT_GT(translator->num_cells(), 0);
-    EXPECT_EQ(translator->value_size(), sizeof(Json));
+    EXPECT_EQ(translator->ValueSize(), sizeof(Json));
 }
 
 // Test ARRAY type
@@ -767,7 +767,7 @@ TEST_P(DefaultValueChunkTranslatorTest, TestArrayType) {
         segment_id_, field_meta, field_data_info, use_mmap, true);
 
     EXPECT_GT(translator->num_cells(), 0);
-    EXPECT_EQ(translator->value_size(), sizeof(Array));
+    EXPECT_EQ(translator->ValueSize(), sizeof(Array));
 }
 
 // Test TIMESTAMPTZ type
@@ -789,7 +789,7 @@ TEST_P(DefaultValueChunkTranslatorTest, TestTimestamptzType) {
         segment_id_, field_meta, field_data_info, use_mmap, true);
 
     EXPECT_GT(translator->num_cells(), 0);
-    EXPECT_EQ(translator->value_size(), sizeof(int64_t));
+    EXPECT_EQ(translator->ValueSize(), sizeof(int64_t));
 
     std::vector<cachinglayer::cid_t> cids = {0};
     auto cells = translator->get_cells(nullptr, cids);
@@ -1324,7 +1324,7 @@ TEST_P(DefaultValueChunkTranslatorTest, TestNullableVectorFloat) {
     bool use_mmap = GetParam();
 
     int64_t dim = 4;
-    // For nullable vectors, value_size() returns 0, so the translator falls
+    // For nullable vectors, ValueSize() returns 0, so the translator falls
     // back to a single cell.  Verify single-cell all-null correctness here.
     int64_t row_count = 100;
 
@@ -1388,7 +1388,7 @@ TEST_P(DefaultValueChunkTranslatorTest, TestNullableVectorArray) {
     auto translator = MakeDefaultValueChunkTranslatorForTest(
         segment_id_, field_meta, field_data_info, GetParam(), true);
 
-    EXPECT_EQ(translator->value_size(), 0);
+    EXPECT_EQ(translator->ValueSize(), 0);
 
     size_t num_cells = translator->num_cells();
     ASSERT_GE(num_cells, 1);
@@ -1450,7 +1450,7 @@ TEST_P(DefaultValueChunkTranslatorTest, TestElementNullableVectorArray) {
 TEST_P(DefaultValueChunkTranslatorTest, TestNullableSparseVector) {
     bool use_mmap = GetParam();
 
-    // Sparse vectors: value_size()==0 → single cell, all rows null.
+    // Sparse vectors: ValueSize()==0 → single cell, all rows null.
     int64_t row_count = 50;
 
     // Sparse vector FieldMeta: dim can be any value (unused for sparse).

@@ -2144,7 +2144,7 @@ TEST(JsonContainsByStatsTest, GroupByScalarReadersSurviveBuildUploadLoad) {
     std::shared_ptr<arrow::Array> array;
     ASSERT_TRUE(builder.Finish(&array).ok());
     std::vector<std::unique_ptr<Chunk>> chunks;
-    chunks.push_back(create_chunk((*schema)[field], {array}, false));
+    chunks.push_back(CreateChunk((*schema)[field], {array}, false));
     auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
         std::make_unique<TestChunkTranslator>(
             std::vector<int64_t>{static_cast<int64_t>(documents.size())},
@@ -2650,7 +2650,7 @@ TEST_P(JsonStatsExistsOrderTest, ResolvedParentSkipsRemainingColumns) {
         std::shared_ptr<arrow::Array> values;
         ASSERT_TRUE(builder.Finish(&values).ok());
         std::vector<std::unique_ptr<Chunk>> chunks;
-        chunks.push_back(create_chunk((*schema)[fid], {values}, false));
+        chunks.push_back(CreateChunk((*schema)[fid], {values}, false));
         auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
             std::make_unique<TestChunkTranslator>(
                 std::vector<int64_t>{n},
@@ -2694,7 +2694,7 @@ TEST_P(JsonStatsExistsOrderTest, ResolvedParentSkipsRemainingColumns) {
             std::vector<std::unique_ptr<Chunk>> array_chunks;
             int64_t offset = 0;
             for (auto count : cell_rows) {
-                array_chunks.push_back(create_chunk(
+                array_chunks.push_back(CreateChunk(
                     meta, {bson_values->Slice(offset, count)}, false));
                 offset += count;
             }
@@ -3302,7 +3302,7 @@ MakeJsonStatsReadFixture(const std::vector<std::string>& raw,
     // The base class only needs row metadata; Take/Scan delegate to the loaded
     // column retained by the real snapshot.
     std::vector<std::unique_ptr<Chunk>> chunks;
-    chunks.push_back(create_chunk((*schema)[fid], {values}, false));
+    chunks.push_back(CreateChunk((*schema)[fid], {values}, false));
     auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
         std::make_unique<TestChunkTranslator>(
             std::vector<int64_t>{static_cast<int64_t>(raw.size())},

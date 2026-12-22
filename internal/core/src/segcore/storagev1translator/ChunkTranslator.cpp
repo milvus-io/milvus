@@ -218,10 +218,10 @@ ChunkTranslator::get_cells_async(
                 ctx, segment_id_, field_id_, "ChunkTranslator::get_cells()");
             const auto cid = cids[i];
             auto reader = codec->GetReader();
-            auto arrays = read_single_column_batches(reader->reader);
+            auto arrays = ReadSingleColumnBatches(reader->reader);
             std::unique_ptr<milvus::Chunk> chunk;
             if (!use_mmap_) {
-                chunk = create_chunk(field_meta_, arrays);
+                chunk = CreateChunk(field_meta_, arrays);
             } else {
                 const auto filepath =
                     std::filesystem::path(mmap_dir_path_) /
@@ -234,13 +234,13 @@ ChunkTranslator::get_cells_async(
                          field_id_,
                          cid,
                          filepath.string());
-                chunk = create_chunk(field_meta_,
-                                     arrays,
-                                     mmap_populate_,
-                                     filepath.string(),
-                                     priority,
-                                     writeback_mode_,
-                                     {ctx->cancellation_token, order});
+                chunk = CreateChunk(field_meta_,
+                                    arrays,
+                                    mmap_populate_,
+                                    filepath.string(),
+                                    priority,
+                                    writeback_mode_,
+                                    {ctx->cancellation_token, order});
             }
             cells.emplace_back(cid, std::move(chunk));
         } catch (...) {

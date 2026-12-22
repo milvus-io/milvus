@@ -161,13 +161,13 @@ ManifestGroupTranslator::get_cells()
   -> blockingWait(get_cells_async())
        |
        +-- enable_async_load_ == false
-       |     -> co_await get_cells_legacy()
+       |     -> co_await GetCellsLegacy()
        |     -> co_await LoadCellBatchesAsync()
        |          -> await admission and HIGH/LOW task completion
        |          -> tasks perform synchronous reads and finalization
        |
        +-- enable_async_load_ == true
-             -> co_await get_cells_via_async_pipeline()
+             -> co_await GetCellsViaAsyncPipeline()
              -> co_await LoadCellsAsync()
 ```
 
@@ -901,7 +901,7 @@ Deployment validation and rollback:
   async-read switch is enabled; the outer load interfaces still wait for
   preparation to finish before installing translators.
 - The async mode is captured per translator, avoiding a mid-load mode switch.
-- Memory and mmap finalization use the same `load_group_chunk()` implementation
+- Memory and mmap finalization use the same `LoadGroupChunk()` implementation
   as the legacy path.
 - JSON key stats use the same translator and async pipeline instead of a
   separate scheduler.

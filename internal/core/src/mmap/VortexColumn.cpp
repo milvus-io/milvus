@@ -181,7 +181,7 @@ MakeNativeListArrayChunk(const FieldMeta& field_meta,
                       array == nullptr ? "<null>" : array->type()->ToString());
         }
     }
-    std::shared_ptr<Chunk> chunk = create_chunk(field_meta, arrays);
+    std::shared_ptr<Chunk> chunk = CreateChunk(field_meta, arrays);
     auto array_chunk = std::dynamic_pointer_cast<ColumnarArrayChunk>(chunk);
     AssertInfo(array_chunk != nullptr,
                "vortex native-list ARRAY field {} must build a "
@@ -2911,7 +2911,7 @@ VortexColumn::MaterializeChunk(
             }
         }
     }
-    return create_chunk(field_meta_, arrays);
+    return CreateChunk(field_meta_, arrays);
 }
 
 PinWrapper<std::shared_ptr<arrow::RecordBatchReader>>
