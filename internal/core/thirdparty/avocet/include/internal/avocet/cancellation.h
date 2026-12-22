@@ -16,16 +16,12 @@ ThrowCancelled() {
                                "Avocet operation cancelled");
 }
 
-}  // namespace avocet::internal
-
-namespace avocet {
-
 /** @brief Preserve common's typed cancellation; nullptr means context-free work. */
 inline void
 CheckCancelled(const milvus::OpContext* context) {
     if (context && context->cancellation_token.isCancellationRequested()) {
-        internal::ThrowCancelled();
+        ThrowCancelled();
     }
 }
 
-}  // namespace avocet
+}  // namespace avocet::internal

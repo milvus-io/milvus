@@ -16,12 +16,15 @@ namespace internal {
 class RowValidity;
 }  // namespace internal
 
+namespace inverted {
+template <ScalarKey Key>
+class BuildResult;
+}  // namespace inverted
+
 template <ScalarKey Key>
 class InvertedIndex;
 template <ScalarKey Key>
 class InvertedIndexBuilder;
-template <ScalarKey Key>
-class InvertedIndexBuildResult;
 
 /** @brief Request state that pins its inverted index through destruction.
  * Backends implement DoSearch for bitmaps and may add DoCount for counts.
@@ -91,7 +94,7 @@ class InvertedIndex : public Index<Key>,
                      const SearchConfig& config) const = 0;
 
  private:
-    friend class InvertedIndexBuildResult<Key>;
+    friend class inverted::BuildResult<Key>;
 
     static std::shared_ptr<InvertedIndex>
     AttachValidity(std::shared_ptr<InvertedIndex> index,
@@ -143,7 +146,7 @@ class InvertedIndexBuilder : public IndexBuilder<Key> {
     // A throw from either hook invalidates the builder.
     virtual void
     DoAddRows(const arrow::Array& rows, milvus::OpContext* context) = 0;
-    virtual std::unique_ptr<InvertedIndexBuildResult<Key>>
+    virtual std::unique_ptr<inverted::BuildResult<Key>>
     DoFinish(milvus::OpContext* context) && = 0;
 
  private:

@@ -15,8 +15,8 @@ EmitComponents(const BuildResult<Key>& built,
                const inverted::ComponentWriter& writer,
                milvus::OpContext* context) {
     return avocet::internal::Capture([&] {
-        inverted::internal::BuildSerializer<Key> serializer(
-            dynamic_cast<const InvertedIndexBuildResult<Key>&>(built), context);
+        inverted::BuildSerializer<Key> serializer(
+            dynamic_cast<const inverted::BuildResult<Key>&>(built), context);
         serializer.Write(writer);
     });
 }
@@ -25,8 +25,8 @@ template <ScalarKey Key>
 Result<Properties>
 DescribeBuild(const BuildResult<Key>& built) {
     return avocet::internal::Capture([&] {
-        inverted::internal::BuildSerializer<Key> serializer(
-            dynamic_cast<const InvertedIndexBuildResult<Key>&>(built), nullptr);
+        inverted::BuildSerializer<Key> serializer(
+            dynamic_cast<const inverted::BuildResult<Key>&>(built), nullptr);
         return serializer.Metadata(false);
     });
 }

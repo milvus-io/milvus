@@ -13,10 +13,8 @@
 #include "avocet/inverted_index.h"
 
 namespace avocet::inverted {
-namespace internal {
 template <ScalarKey Key>
 class BuildSerializer;
-}  // namespace internal
 
 /** @brief The ranges available to an inverted backend. */
 struct Components {
@@ -39,7 +37,7 @@ struct ComponentFormat {
     operator==(const ComponentFormat&) const = default;
 };
 
-struct InvertedIndexInfo {
+struct IndexInfo {
     uint64_t row_count;
     ComponentFormat dictionary_format;
     ComponentFormat posting_format;
@@ -54,7 +52,7 @@ struct InvertedIndexInfo {
  * family accounts for the validity bitmap separately.
  */
 struct ComponentStats {
-    InvertedIndexInfo info;
+    IndexInfo info;
     uint64_t directory_bytes;
     uint64_t dictionary_bytes;
     uint64_t posting_bytes;
@@ -68,15 +66,15 @@ struct ComponentStats {
  * Hooks can throw. Use SegcoreError to retain a specific native error code.
  */
 template <ScalarKey Key>
-class InvertedBackend {
+class Backend {
  public:
-    virtual ~InvertedBackend() = default;
+    virtual ~Backend() = default;
 
     [[nodiscard]] virtual std::unique_ptr<InvertedIndexBuilder<Key>>
     CreateBuilder(const BuildConfig& config) const = 0;
 
     [[nodiscard]] virtual bool
-    Supports(const InvertedIndexInfo& info) const noexcept = 0;
+    Supports(const IndexInfo& info) const noexcept = 0;
 
     /** @brief Estimate one load without I/O or reservations. Report full
      * demand before group policies. Exclude separately admitted cache cells.
@@ -96,26 +94,19 @@ class InvertedBackend {
               milvus::OpContext* context) const = 0;
 };
 
-namespace internal {
 // In-tree backends register before the first build, estimate or open for Key.
 template <ScalarKey Key>
 [[nodiscard]] Result<void>
-RegisterInvertedBackend(
-    std::string id,
-    std::shared_ptr<const InvertedBackend<Key>> backend) noexcept;
-}  // namespace internal
-
-}  // namespace avocet::inverted
-
-namespace avocet {
+RegisterBackend(std::string id,
+                std::shared_ptr<const Backend<Key>> backend) noexcept;
 
 /** @brief Completed inverted build with optional row validity.
  * Backends supply component bytes, statistics and the in-memory index.
  */
 template <ScalarKey Key>
-class InvertedIndexBuildResult : public BuildResult<Key> {
+class BuildResult : public avocet::BuildResult<Key> {
  public:
-    ~InvertedIndexBuildResult() override;
+    ~BuildResult() override;
     [[nodiscard]] bool
     IsUsable() const noexcept final {
         return usable_;
@@ -130,25 +121,24 @@ class InvertedIndexBuildResult : public BuildResult<Key> {
     IntoIndex(milvus::OpContext* context) && noexcept final;
 
  protected:
-    InvertedIndexBuildResult();
-    InvertedIndexBuildResult(InvertedIndexBuildResult&&) noexcept;
+    BuildResult();
+    BuildResult(BuildResult&&) noexcept;
 
     // Payload hooks exclude the row bitmap, which the family handles.
     virtual size_t
     PayloadBytes() const noexcept = 0;
     // Override to supply the metadata returned by WriteTo.
-    virtual inverted::ComponentStats
+    virtual ComponentStats
     Describe() const;
     virtual void
-    WritePayload(const inverted::ComponentWriter&,
-                 milvus::OpContext*) const = 0;
+    WritePayload(const ComponentWriter&, milvus::OpContext*) const = 0;
     // Transfer ownership to a fresh index. Dispatch consumes the result.
     virtual std::shared_ptr<InvertedIndex<Key>>
     OpenBuilt(milvus::OpContext*) && = 0;
 
  private:
     friend class InvertedIndexBuilder<Key>;
-    friend class inverted::internal::BuildSerializer<Key>;
+    friend class BuildSerializer<Key>;
 
     void
     CheckUsable() const;
@@ -158,4 +148,4 @@ class InvertedIndexBuildResult : public BuildResult<Key> {
     mutable std::atomic_flag writing_{};
 };
 
-}  // namespace avocet
+}  // namespace avocet::inverted

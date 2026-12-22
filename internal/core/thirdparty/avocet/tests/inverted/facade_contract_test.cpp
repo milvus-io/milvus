@@ -26,7 +26,6 @@
 namespace {
 
 using namespace avocet;
-using namespace avocet::inverted;
 
 static_assert(ScalarKey<int64_t> && ScalarKey<Utf8>);
 static_assert(!ScalarKey<std::vector<int64_t>>);
@@ -34,10 +33,13 @@ using Family = InvertedIndex<int64_t>;
 static_assert(IndexContract<Family, int64_t> && LoadableIndex<Family>);
 static_assert(std::same_as<Family::Searcher, InvertedSearcher<int64_t>>);
 static_assert(std::same_as<Family::Source, IndexFile>);
+static_assert(std::same_as<Family::BuildResult, avocet::BuildResult<int64_t>>);
+static_assert(
+    std::derived_from<inverted::BuildResult<int64_t>, Family::BuildResult>);
 static_assert(!std::copy_constructible<FileKey>);
 static_assert(std::is_abstract_v<avocet::Index<int64_t>>);
 static_assert(std::is_abstract_v<IndexBuilder<int64_t>>);
-static_assert(std::is_abstract_v<BuildResult<int64_t>>);
+static_assert(std::is_abstract_v<avocet::BuildResult<int64_t>>);
 static_assert(std::is_abstract_v<Searcher<int64_t>>);
 
 struct WrongSearcher : Family {
@@ -163,7 +165,7 @@ class Index final : public InvertedIndex<Key> {
 };
 
 template <ScalarKey Key>
-class Built final : public InvertedIndexBuildResult<Key> {
+class Built final : public inverted::BuildResult<Key> {
  public:
     explicit Built(State& state) : state_(state) {
     }
@@ -173,7 +175,7 @@ class Built final : public InvertedIndexBuildResult<Key> {
         return 123;
     }
 
-    ComponentStats
+    inverted::ComponentStats
     Describe() const override {
         return {{state_.documents, {"test.dict", 1}, {"test.post", 1}, {}},
                 64,
@@ -182,7 +184,8 @@ class Built final : public InvertedIndexBuildResult<Key> {
     }
 
     void
-    WritePayload(const ComponentWriter&, milvus::OpContext*) const override {
+    WritePayload(const inverted::ComponentWriter&,
+                 milvus::OpContext*) const override {
         state_.calls.push_back("write");
         if (state_.fail_write)
             throw milvus::SegcoreError(milvus::FollyCancel,
@@ -222,15 +225,15 @@ TEST(AvocetBuildResult, SerializationGuardsReleaseOnFailure) {
     Built<int64_t> built(state);
     milvus::MemoryOutputStream output;
     {
-        inverted::internal::BuildSerializer<int64_t> in_progress(built,
-                                                                 nullptr);
+        inverted::BuildSerializer<int64_t> in_progress(built, nullptr);
         EXPECT_FALSE(built.WriteTo(output, nullptr));
         EXPECT_FALSE(std::move(built).IntoIndex(nullptr));
         EXPECT_TRUE(built.IsUsable());
         EXPECT_TRUE(state.calls.empty());
     }
     state.fail_write = true;
-    const ComponentWriter sink = [](ComponentKind, const ComponentProducer&) {};
+    const inverted::ComponentWriter sink =
+        [](inverted::ComponentKind, const inverted::ComponentProducer&) {};
     auto failed = avocet::test::EmitComponents(built, sink, nullptr);
     ASSERT_FALSE(failed);
     EXPECT_EQ(failed.error().NativeCode(), milvus::FollyCancel);
@@ -266,7 +269,7 @@ class Builder final : public InvertedIndexBuilder<Key> {
         }
     }
 
-    std::unique_ptr<InvertedIndexBuildResult<Key>>
+    std::unique_ptr<inverted::BuildResult<Key>>
         DoFinish(milvus::OpContext*) && override {
         state_.calls.push_back("finish");
         if (state_.fail_finish)
@@ -281,9 +284,10 @@ class Builder final : public InvertedIndexBuilder<Key> {
 };
 
 template <ScalarKey Key>
-class Backend final : public inverted::InvertedBackend<Key> {
+class RecordingBackend final : public inverted::Backend<Key> {
  public:
-    explicit Backend(std::shared_ptr<State> state) : state_(std::move(state)) {
+    explicit RecordingBackend(std::shared_ptr<State> state)
+        : state_(std::move(state)) {
     }
 
     std::unique_ptr<InvertedIndexBuilder<Key>>
@@ -300,12 +304,12 @@ class Backend final : public inverted::InvertedBackend<Key> {
     }
 
     bool
-    Supports(const InvertedIndexInfo&) const noexcept override {
+    Supports(const inverted::IndexInfo&) const noexcept override {
         return state_->supports;
     }
 
     LoadingResourceUsage
-    EstimateResources(const ComponentStats& facts,
+    EstimateResources(const inverted::ComponentStats& facts,
                       const LoadConfig& config) const override {
         EXPECT_EQ(config.options, state_->build);
         EXPECT_EQ(facts.dictionary_bytes, 128);
@@ -314,12 +318,14 @@ class Backend final : public inverted::InvertedBackend<Key> {
     }
 
     std::shared_ptr<InvertedIndex<Key>>
-    Open(Components, const LoadConfig&, milvus::OpContext*) const override {
+    Open(inverted::Components,
+         const LoadConfig&,
+         milvus::OpContext*) const override {
         throw std::logic_error("unexpected Open call");
     }
 
     folly::coro::Task<std::shared_ptr<InvertedIndex<Key>>>
-    OpenAsync(Components source,
+    OpenAsync(inverted::Components source,
               LoadConfig config,
               milvus::OpContext* context) const override {
         co_return Open(std::move(source), config, context);
@@ -539,27 +545,23 @@ CheckAppendFailures(const Properties& options, State& state) {
 // A single registry lifecycle keeps this test independent of test execution order.
 TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     auto state = std::make_shared<State>();
-    auto backend = std::make_shared<Backend<int64_t>>(state);
-    inverted::internal::RegisterInvertedBackend<int64_t>("contract-test",
-                                                         backend)
-        .value();
+    auto backend = std::make_shared<RecordingBackend<int64_t>>(state);
+    inverted::RegisterBackend<int64_t>("contract-test", backend).value();
     // The last owner of a duplicate can reenter registration on destruction.
     const std::string long_name(80, 'x');
     bool reentered = false;
-    auto rejected = std::shared_ptr<Backend<int64_t>>(
-        new Backend<int64_t>(state), [&](Backend<int64_t>* ptr) {
+    auto rejected = std::shared_ptr<RecordingBackend<int64_t>>(
+        new RecordingBackend<int64_t>(state),
+        [&](RecordingBackend<int64_t>* ptr) {
             delete ptr;
-            reentered = inverted::internal::RegisterInvertedBackend<int64_t>(
-                            long_name, backend)
+            reentered = inverted::RegisterBackend<int64_t>(long_name, backend)
                             .hasValue();
         });
-    EXPECT_FALSE(inverted::internal::RegisterInvertedBackend<int64_t>(
-        "contract-test", std::move(rejected)));
+    EXPECT_FALSE(inverted::RegisterBackend<int64_t>("contract-test",
+                                                    std::move(rejected)));
     EXPECT_TRUE(reentered);
-    EXPECT_FALSE(
-        inverted::internal::RegisterInvertedBackend<int64_t>("", backend));
-    EXPECT_FALSE(
-        inverted::internal::RegisterInvertedBackend<int64_t>("null", nullptr));
+    EXPECT_FALSE(inverted::RegisterBackend<int64_t>("", backend));
+    EXPECT_FALSE(inverted::RegisterBackend<int64_t>("null", nullptr));
 
     const avocet::Properties options{{"index_type", "INVERTED"},
                                      {"inverted_backend", "contract-test"},
@@ -578,8 +580,7 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
                        .value();
     EXPECT_EQ(state->build, options);
     EXPECT_FALSE((InvertedIndexBuilder<int64_t>::Create({.row_count = 0})));
-    EXPECT_FALSE(
-        inverted::internal::RegisterInvertedBackend<int64_t>("late", backend));
+    EXPECT_FALSE(inverted::RegisterBackend<int64_t>("late", backend));
     EXPECT_FALSE((InvertedIndexBuilder<int64_t>::Create(
         {.row_count = 0, .options = {{"inverted_backend", "unknown"}}})));
 
@@ -591,15 +592,15 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     EXPECT_FALSE(builder->AddRows(*rows, nullptr));
     EXPECT_FALSE(std::move(*builder).Finish(nullptr));
 
-    static_assert(
-        std::same_as<decltype(result), std::unique_ptr<BuildResult<int64_t>>>);
+    static_assert(std::same_as<decltype(result),
+                               std::unique_ptr<avocet::BuildResult<int64_t>>>);
     static_assert(
         std::same_as<decltype(std::move(*result).IntoIndex(nullptr)),
                      Result<std::shared_ptr<avocet::Index<int64_t>>>>);
     const BuildResultBase& serializable = *result;
     EXPECT_EQ(serializable.MemoryUsage(), 123);
-    const ComponentWriter writer = [](ComponentKind, const ComponentProducer&) {
-    };
+    const inverted::ComponentWriter writer =
+        [](inverted::ComponentKind, const inverted::ComponentProducer&) {};
     for (int attempt = 0; attempt < 2; ++attempt)
         avocet::test::EmitComponents(*result, writer, nullptr).value();
 
@@ -972,8 +973,9 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
         if (validity) {
             auto failed = avocet::test::EmitComponents(
                 *built,
-                [](ComponentKind kind, const ComponentProducer&) {
-                    EXPECT_EQ(kind, ComponentKind::Validity);
+                [](inverted::ComponentKind kind,
+                   const inverted::ComponentProducer&) {
+                    EXPECT_EQ(kind, inverted::ComponentKind::Validity);
                     throw milvus::SegcoreError(milvus::FollyCancel, "write");
                 },
                 nullptr);
@@ -982,8 +984,9 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
         milvus::MemoryOutputStream output;
         avocet::test::EmitComponents(
             *built,
-            [&](ComponentKind kind, const ComponentProducer& produce) {
-                EXPECT_EQ(kind, ComponentKind::Validity);
+            [&](inverted::ComponentKind kind,
+                const inverted::ComponentProducer& produce) {
+                EXPECT_EQ(kind, inverted::ComponentKind::Validity);
                 produce(output);
             },
             nullptr)
@@ -1094,8 +1097,8 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     EXPECT_EQ(state->indexes, 0);
 
     auto text_state = std::make_shared<State>();
-    inverted::internal::RegisterInvertedBackend<Utf8>(
-        "contract-test", std::make_shared<Backend<Utf8>>(text_state))
+    inverted::RegisterBackend<Utf8>(
+        "contract-test", std::make_shared<RecordingBackend<Utf8>>(text_state))
         .value();
     CheckDeviceBuffers(options, *text_state);
     const auto strings =
@@ -1210,8 +1213,8 @@ template <ScalarKey Key, typename ArrowBuilder, typename Value>
 void
 CheckScalarInput(Value value) {
     auto state = std::make_shared<State>();
-    inverted::internal::RegisterInvertedBackend<Key>(
-        "default", std::make_shared<Backend<Key>>(state))
+    inverted::RegisterBackend<Key>(
+        "default", std::make_shared<RecordingBackend<Key>>(state))
         .value();
     auto builder = InvertedIndexBuilder<Key>::Create({.row_count = 1}).value();
     auto rows = Array<ArrowBuilder, Value>({value});

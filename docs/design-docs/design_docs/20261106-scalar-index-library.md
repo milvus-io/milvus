@@ -21,7 +21,7 @@ for the key type. Avocet has no registry of index families.
 Shared interface        Inverted family                   Backend supplies
 ──────────────────      ─────────────────────────────     ───────────────────
 IndexBuilder<Key> ◄──── InvertedIndexBuilder<Key> ◄────── row encoder
-BuildResult<Key>  ◄──── InvertedIndexBuildResult<Key> ◄── encoded components
+BuildResult<Key>  ◄──── inverted::BuildResult<Key> ◄───── encoded components
 Index<Key>        ◄──── InvertedIndex<Key> ◄───────────── immutable readers
 Searcher<Key>     ◄──── InvertedSearcher<Key> ◄────────── request executor
 ```
@@ -29,6 +29,12 @@ Searcher<Key>     ◄──── InvertedSearcher<Key> ◄───────
 Arrows point to base classes. Each row represents one object. For example,
 the request executor is an `InvertedSearcher<Key>` and can be used through
 `Searcher<Key>`. The index has no separate forwarding object.
+
+Application types live in `avocet`. Shared implementation helpers live in
+`avocet::internal`, and each index family keeps its implementation in its own
+namespace. Applications receive an `avocet::BuildResult<Key>` from `Finish`.
+The inverted family implements that interface in `avocet::inverted::BuildResult<Key>`
+and uses `avocet::internal::RowValidity` to track valid rows.
 
 The library handles [backend registration](#internal-inverted-backends).
 A caller selects an available implementation by ID. Within the inverted
@@ -158,10 +164,10 @@ Its encoder supplies a stream for each component. The decoder resolves
 offsets and supplies bounded plaintext ranges. Other index families can use
 the same single-file API with their own layouts.
 
-In-tree implementations provide an [`inverted::InvertedBackend<Key>`](../../../internal/core/thirdparty/avocet/include/internal/avocet/inverted/backend.h).
+In-tree implementations provide an [`inverted::Backend<Key>`](../../../internal/core/thirdparty/avocet/include/internal/avocet/inverted/backend.h).
 The application archive contains backend lookup. Only in-tree backends and
 tests link the [registration implementation](../../../internal/core/thirdparty/avocet/src/inverted/backend_registration.cpp).
-They call `inverted::internal::RegisterInvertedBackend<Key>` during initialization.
+They call `inverted::RegisterBackend<Key>` during initialization.
 The first lookup for a key type freezes its registry, even on a miss.
 Empty or duplicate IDs, null implementations and late registrations fail.
 The registry retains registered backends for the lifetime of the process.
@@ -175,14 +181,14 @@ bitmap from builder to result to index and verifies the row count.
 | Family class | Backend hooks |
 | --- | --- |
 | `InvertedIndexBuilder` | `DoAddRows` appends validated rows. `DoFinish` produces the completed result. |
-| [`InvertedIndexBuildResult`](../../../internal/core/thirdparty/avocet/include/internal/avocet/inverted/backend.h) | `PayloadBytes` reports memory use. `WritePayload` emits the components and `Describe` supplies their metadata. `OpenBuilt` transfers the payload to an index. |
+| [`inverted::BuildResult`](../../../internal/core/thirdparty/avocet/include/internal/avocet/inverted/backend.h) | `PayloadBytes` reports memory use. `WritePayload` emits the components and `Describe` supplies their metadata. `OpenBuilt` transfers the payload to an index. |
 | `InvertedIndex` | `Count`, `TermCount` and `Caps` describe the artifact. `DoCreateSearcher` binds request state. |
 | `InvertedSearcher` | `DoSearch` runs a query. `DoCount` returns the number of matching rows. Override `DoSearchAsync` and `DoCountAsync` for reads that suspend. |
 
 The default count hook returns `Unsupported`. The asynchronous hooks call
 their synchronous counterparts unless the backend overrides them.
-Backends use `InvertedIndexInfo` to check formats and `ComponentStats`
-to describe the serialized sizes. These declarations live with the
+Backends use `inverted::IndexInfo` to check formats and
+`inverted::ComponentStats` to describe the serialized sizes. These declarations live with the
 [backend interface](../../../internal/core/thirdparty/avocet/include/internal/avocet/inverted/backend.h).
 
 Implement `Describe` on the result to persist the index. To support admission

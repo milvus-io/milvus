@@ -13,7 +13,7 @@ namespace milvus {
 struct OpContext;
 }
 
-namespace avocet::inverted::internal {
+namespace avocet::inverted {
 
 LoadingResourceUsage
 FileOverhead(std::string_view format);
@@ -30,10 +30,10 @@ folly::coro::Task<Components>
 ReadFileAsync(IndexFile file, milvus::OpContext* context);
 
 // Check the bounded directory prefix and component extents before dispatch.
-InvertedIndexInfo
+IndexInfo
 ReadInfo(const Components& source, milvus::OpContext* context);
 
-folly::coro::Task<InvertedIndexInfo>
+folly::coro::Task<IndexInfo>
 ReadInfoAsync(Components source, milvus::OpContext* context);
 
-}  // namespace avocet::inverted::internal
+}  // namespace avocet::inverted

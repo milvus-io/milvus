@@ -23,26 +23,22 @@
 
 namespace avocet {
 
-using namespace inverted;
-using inverted::internal::InvalidBackend;
-using inverted::internal::Registry;
-
 namespace {
 
 void
-WriteValidity(const ComponentWriter& writer,
+WriteValidity(const inverted::ComponentWriter& writer,
               ValidityView validity,
               milvus::OpContext* context) {
     // The inverted validity component starts with a version tag and LE row count.
     std::array<uint8_t, 16> header{'A', 'V', 'V', 'A', 'L', 'I', 'D', 1};
     for (size_t i = 0; i < sizeof(uint64_t); ++i)
         header[8 + i] = static_cast<uint8_t>(validity.RowCount() >> (8 * i));
-    WriteComponent(
+    inverted::WriteComponent(
         writer,
-        ComponentKind::Validity,
+        inverted::ComponentKind::Validity,
         [&](milvus::OutputStream& out) {
-            WriteBytes(out, header, context);
-            WriteBytes(out, validity.DenseBitmap(), context);
+            inverted::WriteBytes(out, header, context);
+            inverted::WriteBytes(out, validity.DenseBitmap(), context);
         },
         context);
 }
@@ -69,8 +65,8 @@ SelectedBackend(const Properties& options) {
 // Format compatibility is checked on the selected composition, never by fallback.
 template <ScalarKey Key>
 void
-CheckFormats(const inverted::InvertedBackend<Key>& backend,
-             const InvertedIndexInfo& info) {
+CheckFormats(const inverted::Backend<Key>& backend,
+             const inverted::IndexInfo& info) {
     if (!backend.Supports(info))
         throw milvus::SegcoreError(
             milvus::ConfigInvalid,
@@ -126,7 +122,7 @@ ValidateNullCount(const arrow::Array& array, milvus::OpContext* context) {
         return;
     int64_t nulls = 0;
     for (int64_t i = 0; i < array.length();) {
-        avocet::CheckCancelled(context);
+        internal::CheckCancelled(context);
         const auto n = std::min<int64_t>(array.length() - i, 1 << 20);
         nulls += n - arrow::internal::CountSetBits(
                          array.null_bitmap_data(), array.offset() + i, n);
@@ -149,7 +145,7 @@ ValidateOffsets(const Array& values, milvus::OpContext* context) {
     const auto last = values.value_offset(values.length());
     for (int64_t i = 1; i < values.length(); ++i) {
         if ((i & 4095) == 0)
-            avocet::CheckCancelled(context);
+            internal::CheckCancelled(context);
         const auto offset = values.value_offset(i);
         if (offset < previous || offset > last)
             throw milvus::SegcoreError(
@@ -170,7 +166,7 @@ ValidUtf8(std::string_view text, milvus::OpContext* context) {
         if (!arrow::util::ValidateUTF8(text.substr(0, end)))
             return false;
         text.remove_prefix(end);
-        avocet::CheckCancelled(context);
+        internal::CheckCancelled(context);
     }
     return arrow::util::ValidateUTF8(text);
 }
@@ -181,7 +177,7 @@ ValidateStrings(const Strings& values, milvus::OpContext* context) {
     ValidateOffsets(values, context);
     arrow::util::InitializeUTF8();
     for (int64_t i = 0; i < values.length(); ++i) {
-        avocet::CheckCancelled(context);
+        internal::CheckCancelled(context);
         if (values.IsValid(i) && !ValidUtf8(values.GetView(i), context))
             throw milvus::SegcoreError(
                 milvus::InvalidParameter,
@@ -268,21 +264,21 @@ ValidateListRows(const List& rows, bool positions, milvus::OpContext* context) {
     const auto& position_values = *tokens.field(1);
     ValidateFlat(terms, context);
     ValidateFlat(position_values, context);
-    avocet::CheckCancelled(context);
+    internal::CheckCancelled(context);
     if (!tokens.data()->MayHaveNulls() && !terms.data()->MayHaveNulls() &&
         !position_values.data()->MayHaveNulls())
         return;
 
     for (int64_t row = 0; row < rows.length(); ++row) {
         if ((row & 4095) == 0)
-            avocet::CheckCancelled(context);
+            internal::CheckCancelled(context);
         if (rows.IsNull(row))
             continue;
         const int64_t begin = rows.value_offset(row) - first;
         const int64_t end = rows.value_offset(row + 1) - first;
         for (auto i = begin; i < end; ++i) {
             if ((i & 4095) == 0)
-                avocet::CheckCancelled(context);
+                internal::CheckCancelled(context);
             if (tokens.IsNull(i) || terms.IsNull(i) ||
                 position_values.IsNull(i))
                 throw milvus::SegcoreError(
@@ -340,7 +336,7 @@ Number(const Properties& metadata, const char* name) {
 IndexFamily
 Family(const Properties& metadata) {
     if (Required(metadata, "avocet.family") != "inverted")
-        InvalidBackend("Unsupported Avocet index family");
+        inverted::InvalidBackend("Unsupported Avocet index family");
     return IndexFamily::Inverted;
 }
 
@@ -367,9 +363,9 @@ KeyName() {
 }
 
 bool
-ValidStats(const ComponentStats& stats) {
+ValidStats(const inverted::ComponentStats& stats) {
     const auto& info = stats.info;
-    const auto valid = [](const ComponentFormat& format) {
+    const auto valid = [](const inverted::ComponentFormat& format) {
         return !format.id.empty() && format.version != 0;
     };
     return info.row_count <= (uint64_t{1} << 32) && stats.directory_bytes &&
@@ -382,26 +378,27 @@ ValidStats(const ComponentStats& stats) {
                                  : stats.position_bytes == 0);
 }
 
-ComponentStats
+inverted::ComponentStats
 ReadStats(const Properties& m) {
     Family(m);
     if (Required(m, "avocet.version") != "1")
-        InvalidBackend("Unsupported Avocet metadata version");
-    ComponentStats stats{{Number(m, "avocet.rows"),
-                          {Required(m, "avocet.dictionary"),
-                           Number<uint32_t>(m, "avocet.dictionary_version")},
-                          {Required(m, "avocet.posting"),
-                           Number<uint32_t>(m, "avocet.posting_version")},
-                          std::nullopt,
-                          Number<uint32_t>(m, "avocet.envelope_version")},
-                         Number(m, "avocet.directory_bytes"),
-                         Number(m, "avocet.dictionary_bytes"),
-                         Number(m, "avocet.posting_bytes"),
-                         Number(m, "avocet.position_bytes")};
+        inverted::InvalidBackend("Unsupported Avocet metadata version");
+    inverted::ComponentStats stats{
+        {Number(m, "avocet.rows"),
+         {Required(m, "avocet.dictionary"),
+          Number<uint32_t>(m, "avocet.dictionary_version")},
+         {Required(m, "avocet.posting"),
+          Number<uint32_t>(m, "avocet.posting_version")},
+         std::nullopt,
+         Number<uint32_t>(m, "avocet.envelope_version")},
+        Number(m, "avocet.directory_bytes"),
+        Number(m, "avocet.dictionary_bytes"),
+        Number(m, "avocet.posting_bytes"),
+        Number(m, "avocet.position_bytes")};
     if (m.contains("avocet.position") || m.contains("avocet.position_version"))
-        stats.info.position_format =
-            ComponentFormat{Required(m, "avocet.position"),
-                            Number<uint32_t>(m, "avocet.position_version")};
+        stats.info.position_format = inverted::ComponentFormat{
+            Required(m, "avocet.position"),
+            Number<uint32_t>(m, "avocet.position_version")};
     if (!ValidStats(stats))
         InvalidMetadata();
     return stats;
@@ -430,42 +427,43 @@ GetIndexFamily(const Properties& metadata) noexcept {
     return avocet::internal::Capture([&] { return Family(metadata); });
 }
 
-template <ScalarKey Key>
-InvertedIndexBuildResult<Key>::InvertedIndexBuildResult() = default;
+namespace inverted {
 
 template <ScalarKey Key>
-InvertedIndexBuildResult<Key>::InvertedIndexBuildResult(
-    InvertedIndexBuildResult&& other) noexcept
+BuildResult<Key>::BuildResult() = default;
+
+template <ScalarKey Key>
+BuildResult<Key>::BuildResult(BuildResult&& other) noexcept
     : validity_(std::move(other.validity_)),
       usable_(std::exchange(other.usable_, false)) {
 }
 
 template <ScalarKey Key>
-InvertedIndexBuildResult<Key>::~InvertedIndexBuildResult() = default;
+BuildResult<Key>::~BuildResult() = default;
 
 template <ScalarKey Key>
 void
-InvertedIndexBuildResult<Key>::CheckUsable() const {
+BuildResult<Key>::CheckUsable() const {
     if (!usable_)
         InvalidState("Avocet build result has already been consumed");
 }
 
 template <ScalarKey Key>
 size_t
-InvertedIndexBuildResult<Key>::MemoryUsage() const noexcept {
+BuildResult<Key>::MemoryUsage() const noexcept {
     return usable_ ? PayloadBytes() + (validity_ ? validity_->MemoryUsage() : 0)
                    : 0;
 }
 
 template <ScalarKey Key>
 ComponentStats
-InvertedIndexBuildResult<Key>::Describe() const {
+BuildResult<Key>::Describe() const {
     InvalidBackend("Avocet backend does not provide load metadata");
 }
 
 template <ScalarKey Key>
 Properties
-inverted::internal::BuildSerializer<Key>::Metadata(bool encrypted) const {
+BuildSerializer<Key>::Metadata(bool encrypted) const {
     const auto stats = built_.Describe();
     const auto& info = stats.info;
     if (!ValidStats(stats) ||
@@ -498,24 +496,23 @@ inverted::internal::BuildSerializer<Key>::Metadata(bool encrypted) const {
 }
 
 template <ScalarKey Key>
-inverted::internal::BuildSerializer<Key>::BuildSerializer(
-    const InvertedIndexBuildResult<Key>& built, milvus::OpContext* context)
+BuildSerializer<Key>::BuildSerializer(const BuildResult<Key>& built,
+                                      milvus::OpContext* context)
     : built_(built), context_(context) {
     built_.CheckUsable();
-    CheckCancelled(context);
+    internal::CheckCancelled(context);
     if (built_.writing_.test_and_set())
         InvalidState("Avocet serialization is already in progress");
 }
 
 template <ScalarKey Key>
-inverted::internal::BuildSerializer<Key>::~BuildSerializer() {
+BuildSerializer<Key>::~BuildSerializer() {
     built_.writing_.clear();
 }
 
 template <ScalarKey Key>
 void
-inverted::internal::BuildSerializer<Key>::Write(
-    const ComponentWriter& writer) const {
+BuildSerializer<Key>::Write(const ComponentWriter& writer) const {
     if (built_.validity_)
         WriteValidity(writer, built_.validity_->View(), context_);
     built_.WritePayload(writer, context_);
@@ -523,13 +520,13 @@ inverted::internal::BuildSerializer<Key>::Write(
 
 template <ScalarKey Key>
 Result<WrittenIndex>
-InvertedIndexBuildResult<Key>::WriteTo(milvus::OutputStream& output,
-                                       milvus::OpContext* context,
-                                       const FileKey* key) const noexcept {
+BuildResult<Key>::WriteTo(milvus::OutputStream& output,
+                          milvus::OpContext* context,
+                          const FileKey* key) const noexcept {
     try {
-        inverted::internal::BuildSerializer<Key> serializer(*this, context);
-        const auto bytes = inverted::internal::WriteFile(
-            output, context, key, [&](const ComponentWriter& writer) {
+        BuildSerializer<Key> serializer(*this, context);
+        const auto bytes =
+            WriteFile(output, context, key, [&](const ComponentWriter& writer) {
                 serializer.Write(writer);
             });
         // Numeric encoders only know their final sizes after serialization.
@@ -542,11 +539,10 @@ InvertedIndexBuildResult<Key>::WriteTo(milvus::OutputStream& output,
 
 template <ScalarKey Key>
 Result<std::shared_ptr<Index<Key>>>
-InvertedIndexBuildResult<Key>::IntoIndex(
-    milvus::OpContext* context) && noexcept {
+BuildResult<Key>::IntoIndex(milvus::OpContext* context) && noexcept {
     return avocet::internal::Capture([&]() -> std::shared_ptr<Index<Key>> {
         CheckUsable();
-        CheckCancelled(context);
+        internal::CheckCancelled(context);
         if (writing_.test())
             InvalidState("Cannot consume an Avocet build during serialization");
         usable_ = false;
@@ -558,10 +554,12 @@ InvertedIndexBuildResult<Key>::IntoIndex(
 
 template <ScalarKey Key>
 LoadingResourceUsage
-inverted::InvertedBackend<Key>::EstimateResources(const ComponentStats&,
-                                                  const LoadConfig&) const {
+Backend<Key>::EstimateResources(const ComponentStats&,
+                                const LoadConfig&) const {
     InvalidBackend("Avocet backend does not estimate load resources");
 }
+
+}  // namespace inverted
 
 template <ScalarKey Key>
 Result<LoadingResourceUsage>
@@ -577,12 +575,13 @@ InvertedIndex<Key>::EstimateResources(const Properties& metadata,
             avocet::internal::ParseBool(Required(metadata, "avocet.validity"));
         if (!validity)
             InvalidMetadata();
-        auto backend = Registry<Key>().Find(SelectedBackend(config.options));
+        auto backend =
+            inverted::Registry<Key>().Find(SelectedBackend(config.options));
         CheckFormats(*backend, stats.info);
         auto usage = backend->EstimateResources(stats, config);
         CheckUsage(usage);
         const auto extra =
-            inverted::internal::FileOverhead(Required(metadata, "avocet.file"));
+            inverted::FileOverhead(Required(metadata, "avocet.file"));
         if (usage.resident.memory_bytes >
             INT64_MAX - usage.private_overhead.memory_bytes -
                 usage.shared_overhead.memory_bytes -
@@ -644,7 +643,7 @@ InvertedIndex<Key>::CreateSearcher(milvus::OpContext* context,
                                    const SearchConfig& config) const noexcept {
     return avocet::internal::Capture(
         [&]() -> std::unique_ptr<avocet::Searcher<Key>> {
-            CheckCancelled(context);
+            internal::CheckCancelled(context);
             auto searcher = DoCreateSearcher(context, config);
             if (!searcher)
                 InvalidState("Avocet backend returned a null searcher");
@@ -665,7 +664,8 @@ InvertedIndexBuilder<Key>::Create(const BuildConfig& config) noexcept {
                     milvus::InvalidParameter,
                     "Avocet positions require Utf8 keys");
         }
-        auto backend = Registry<Key>().Find(SelectedBackend(config.options));
+        auto backend =
+            inverted::Registry<Key>().Find(SelectedBackend(config.options));
         auto builder = backend->CreateBuilder(config);
         if (!builder)
             InvalidState("Avocet backend returned a null builder");
@@ -696,7 +696,7 @@ InvertedIndexBuilder<Key>::AddRows(const arrow::Array& rows,
     return avocet::internal::Capture([&] {
         if (!usable_)
             InvalidState("Avocet index builder has already been consumed");
-        avocet::CheckCancelled(context);
+        internal::CheckCancelled(context);
         if (rows.length() < 0)
             throw milvus::SegcoreError(milvus::InvalidParameter,
                                        "Negative Avocet Arrow batch length");
@@ -706,7 +706,7 @@ InvertedIndexBuilder<Key>::AddRows(const arrow::Array& rows,
                 "Avocet batch exceeds the declared document count");
         CheckCpuBuffers(*rows.data());
         ValidateRows<Key>(rows, with_positions_, context);
-        avocet::CheckCancelled(context);
+        internal::CheckCancelled(context);
 
         // A backend may have appended only a prefix when it throws.
         try {
@@ -729,7 +729,7 @@ InvertedIndexBuilder<Key>::Finish(milvus::OpContext* context) && noexcept {
                                          -> std::unique_ptr<BuildResult<Key>> {
         if (!usable_)
             InvalidState("Avocet index builder has already been consumed");
-        avocet::CheckCancelled(context);
+        internal::CheckCancelled(context);
         if (remaining_rows_ != 0)
             throw milvus::SegcoreError(
                 milvus::InvalidParameter,
@@ -750,10 +750,11 @@ InvertedIndex<Key>::Open(Source input,
                          const LoadConfig& config,
                          milvus::OpContext* context) noexcept {
     return avocet::internal::Capture([&] {
-        CheckCancelled(context);
-        auto backend = Registry<Key>().Find(SelectedBackend(config.options));
-        auto source = inverted::internal::ReadFile(std::move(input), context);
-        const auto info = inverted::internal::ReadInfo(source, context);
+        internal::CheckCancelled(context);
+        auto backend =
+            inverted::Registry<Key>().Find(SelectedBackend(config.options));
+        auto source = inverted::ReadFile(std::move(input), context);
+        const auto info = inverted::ReadInfo(source, context);
         CheckFormats(*backend, info);
 
         return AttachValidity(backend->Open(std::move(source), config, context),
@@ -770,12 +771,12 @@ InvertedIndex<Key>::OpenAsync(Source input,
         const auto token = co_await folly::coro::co_current_cancellation_token;
         if (token.isCancellationRequested())
             avocet::internal::ThrowCancelled();
-        CheckCancelled(context);
-        auto backend = Registry<Key>().Find(SelectedBackend(config.options));
-        auto source = co_await inverted::internal::ReadFileAsync(
-            std::move(input), context);
-        const auto info =
-            co_await inverted::internal::ReadInfoAsync(source, context);
+        internal::CheckCancelled(context);
+        auto backend =
+            inverted::Registry<Key>().Find(SelectedBackend(config.options));
+        auto source =
+            co_await inverted::ReadFileAsync(std::move(input), context);
+        const auto info = co_await inverted::ReadInfoAsync(source, context);
         CheckFormats(*backend, info);
 
         auto index = co_await backend->OpenAsync(
@@ -789,11 +790,11 @@ InvertedIndex<Key>::OpenAsync(Source input,
 #define AVOCET_INSTANTIATE_INDEX(Key)                       \
     template class InvertedIndex<Key>;                      \
     template class InvertedIndexBuilder<Key>;               \
-    template class inverted::InvertedBackend<Key>;          \
-    template class InvertedIndexBuildResult<Key>;           \
+    template class inverted::Backend<Key>;                  \
+    template class inverted::BuildResult<Key>;              \
     static_assert(IndexContract<InvertedIndex<Key>, Key> && \
                   LoadableIndex<InvertedIndex<Key>>);       \
-    template class inverted::internal::BuildSerializer<Key>
+    template class inverted::BuildSerializer<Key>
 
 AVOCET_INSTANTIATE_INDEX(bool);
 AVOCET_INSTANTIATE_INDEX(int8_t);

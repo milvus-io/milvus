@@ -33,7 +33,7 @@ Result<void>
 Searcher<Key>::Search(const Query<Key>& query,
                       BitmapCollector collector) noexcept {
     return avocet::internal::Capture([&] {
-        avocet::CheckCancelled(context_);
+        internal::CheckCancelled(context_);
         CheckOutput(collector, rows_);
         DoSearch(query, collector);
     });
@@ -44,7 +44,7 @@ Result<uint64_t>
 Searcher<Key>::Search(const Query<Key>& query,
                       std::same_as<CountCollector> auto) noexcept {
     return avocet::internal::Capture([&] {
-        avocet::CheckCancelled(context_);
+        internal::CheckCancelled(context_);
         return DoCount(query);
     });
 }
@@ -60,7 +60,7 @@ namespace {
 void
 CheckRequest(const milvus::OpContext* context,
              const folly::CancellationToken& token) {
-    avocet::CheckCancelled(context);
+    internal::CheckCancelled(context);
     if (token.isCancellationRequested())
         internal::ThrowCancelled();
 }

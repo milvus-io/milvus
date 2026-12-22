@@ -5,11 +5,11 @@
 
 #include "avocet/cancellation.h"
 
-namespace avocet::inverted::internal {
+namespace avocet::inverted {
 namespace {
 [[noreturn]] void
 MissingStorage(milvus::OpContext* context) {
-    CheckCancelled(context);
+    internal::CheckCancelled(context);
     throw milvus::SegcoreError(milvus::NotImplemented,
                                "Avocet file storage is not implemented");
 }
@@ -39,16 +39,16 @@ ReadFileAsync(IndexFile file, milvus::OpContext* context) {
     co_return ReadFile(std::move(file), context);
 }
 
-InvertedIndexInfo
+IndexInfo
 ReadInfo(const Components&, milvus::OpContext* context) {
-    avocet::CheckCancelled(context);
+    internal::CheckCancelled(context);
     throw milvus::SegcoreError(milvus::NotImplemented,
                                "Avocet directory reader is not implemented");
 }
 
-folly::coro::Task<InvertedIndexInfo>
+folly::coro::Task<IndexInfo>
 ReadInfoAsync(Components source, milvus::OpContext* context) {
     co_return ReadInfo(source, context);
 }
 
-}  // namespace avocet::inverted::internal
+}  // namespace avocet::inverted

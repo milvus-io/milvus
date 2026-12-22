@@ -11,7 +11,7 @@
 #include "avocet/inverted/backend.h"
 #include "common/EasyAssert.h"
 
-namespace avocet::inverted::internal {
+namespace avocet::inverted {
 
 [[noreturn]] inline void
 InvalidBackend(const char* message) {
@@ -24,10 +24,9 @@ class BackendRegistry {
     BackendRegistry() = default;
 
     void
-    Register(std::string id,
-             std::shared_ptr<const InvertedBackend<Key>> backend);
+    Register(std::string id, std::shared_ptr<const Backend<Key>> backend);
 
-    std::shared_ptr<const InvertedBackend<Key>>
+    std::shared_ptr<const Backend<Key>>
     Find(const std::string& id) {
         std::lock_guard guard(mutex_);
         frozen_ = true;
@@ -40,7 +39,7 @@ class BackendRegistry {
  private:
     std::mutex mutex_;
     bool frozen_{false};
-    std::unordered_map<std::string, std::shared_ptr<const InvertedBackend<Key>>>
+    std::unordered_map<std::string, std::shared_ptr<const Backend<Key>>>
         backends_;
 };
 
@@ -53,4 +52,4 @@ Registry() {
     return *registry;
 }
 
-}  // namespace avocet::inverted::internal
+}  // namespace avocet::inverted

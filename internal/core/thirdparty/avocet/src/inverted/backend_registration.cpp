@@ -5,12 +5,12 @@
 
 #include "capture.h"
 
-namespace avocet::inverted::internal {
+namespace avocet::inverted {
 
 template <ScalarKey Key>
 void
-BackendRegistry<Key>::Register(
-    std::string id, std::shared_ptr<const InvertedBackend<Key>> backend) {
+BackendRegistry<Key>::Register(std::string id,
+                               std::shared_ptr<const Backend<Key>> backend) {
     if (id.empty() || !backend)
         InvalidBackend("Avocet backend registration is incomplete");
     std::lock_guard guard(mutex_);
@@ -24,16 +24,15 @@ BackendRegistry<Key>::Register(
 
 template <ScalarKey Key>
 Result<void>
-RegisterInvertedBackend(
-    std::string id,
-    std::shared_ptr<const InvertedBackend<Key>> backend) noexcept {
+RegisterBackend(std::string id,
+                std::shared_ptr<const Backend<Key>> backend) noexcept {
     return avocet::internal::Capture(
         [&] { Registry<Key>().Register(std::move(id), std::move(backend)); });
 }
 
-#define AVOCET_INSTANTIATE_REGISTRATION(Key)            \
-    template Result<void> RegisterInvertedBackend<Key>( \
-        std::string, std::shared_ptr<const InvertedBackend<Key>>) noexcept
+#define AVOCET_INSTANTIATE_REGISTRATION(Key)    \
+    template Result<void> RegisterBackend<Key>( \
+        std::string, std::shared_ptr<const Backend<Key>>) noexcept
 
 AVOCET_INSTANTIATE_REGISTRATION(bool);
 AVOCET_INSTANTIATE_REGISTRATION(int8_t);
@@ -47,4 +46,4 @@ AVOCET_INSTANTIATE_REGISTRATION(Utf8);
 
 #undef AVOCET_INSTANTIATE_REGISTRATION
 
-}  // namespace avocet::inverted::internal
+}  // namespace avocet::inverted

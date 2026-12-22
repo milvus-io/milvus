@@ -18,7 +18,7 @@ WriteComponent(const ComponentWriter& writer,
                ComponentKind kind,
                const ComponentProducer& produce,
                milvus::OpContext* context) {
-    CheckCancelled(context);
+    internal::CheckCancelled(context);
     if (!writer)
         throw milvus::SegcoreError(milvus::UnexpectedError,
                                    "Avocet component writer is missing");
@@ -47,7 +47,7 @@ WriteComponent(const ComponentWriter& writer,
         throw milvus::SegcoreError(
             milvus::UnexpectedError,
             "Avocet component producer must run exactly once");
-    CheckCancelled(context);
+    internal::CheckCancelled(context);
 }
 
 inline void
@@ -55,7 +55,7 @@ WriteBytes(milvus::OutputStream& output,
            std::span<const uint8_t> bytes,
            milvus::OpContext* context) {
     while (!bytes.empty()) {
-        CheckCancelled(context);
+        internal::CheckCancelled(context);
         const auto requested = std::min(bytes.size(), size_t{64 * 1024});
         const auto written = output.Write(bytes.data(), requested);
         if (written > requested) {
@@ -70,7 +70,7 @@ WriteBytes(milvus::OutputStream& output,
 
         bytes = bytes.subspan(written);
     }
-    CheckCancelled(context);
+    internal::CheckCancelled(context);
 }
 
 }  // namespace avocet::inverted
