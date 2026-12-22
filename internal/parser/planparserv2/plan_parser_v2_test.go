@@ -4981,13 +4981,10 @@ func TestExpr_ElementLevelNullExprCombinations(t *testing.T) {
 	})
 
 	t.Run("document-level composition", func(t *testing.T) {
-		// The rewriter may reorder AND operands.
+		// The rewriter keeps the written order of AND operands.
 		expr := `Int64Field > 1 && MATCH_ANY(struct_array, $[en] IS NULL)`
 		and := requireBinaryExpr(t, expr, parseSearchPredicates(t, helper, expr), planpb.BinaryExpr_LogicalAnd)
-		match, other := and.GetLeft(), and.GetRight()
-		if match.GetMatchExpr() == nil {
-			match, other = other, match
-		}
+		other, match := and.GetLeft(), and.GetRight()
 		require.NotNil(t, other.GetUnaryRangeExpr(), expr)
 		require.NotNil(t, match.GetMatchExpr(), expr)
 		requireNullExpr(t, expr, match.GetMatchExpr().GetPredicate(), planpb.NullExpr_IsNull)
@@ -5027,13 +5024,13 @@ func TestExpr_ElementLevelNullExprCombinations(t *testing.T) {
 	// An element of an element_nullable sub-field can be null, so the
 	// rewriter must not fold predicates on it to constants.
 	t.Run("element_nullable predicates are not folded", func(t *testing.T) {
+		// The operands keep their written order; the single-value IN becomes ==.
 		expr := `element_filter(struct_array, $[en] in [1, 2] && $[en] in [3])`
 		and := requireBinaryExpr(t, expr, elementExpr(t, expr), planpb.BinaryExpr_LogicalAnd)
-		comparison, term := operandsByType(and, func(node *planpb.Expr) bool { return node.GetUnaryRangeExpr() != nil })
-		require.NotNil(t, comparison.GetUnaryRangeExpr(), expr)
-		assertEnOperandColumn(t, expr, comparison.GetUnaryRangeExpr().GetColumnInfo())
-		require.NotNil(t, term.GetTermExpr(), expr)
-		assertEnOperandColumn(t, expr, term.GetTermExpr().GetColumnInfo())
+		require.NotNil(t, and.GetLeft().GetTermExpr(), expr)
+		assertEnOperandColumn(t, expr, and.GetLeft().GetTermExpr().GetColumnInfo())
+		require.NotNil(t, and.GetRight().GetUnaryRangeExpr(), expr)
+		assertEnOperandColumn(t, expr, and.GetRight().GetUnaryRangeExpr().GetColumnInfo())
 
 		expr = `element_filter(struct_array, not ($[en] in [1, 2] && $[en] in [3]))`
 		not := elementExpr(t, expr).GetUnaryExpr()

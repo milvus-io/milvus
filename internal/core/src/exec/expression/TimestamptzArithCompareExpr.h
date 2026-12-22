@@ -71,17 +71,22 @@ class PhyTimestamptzArithCompareExpr : public SegmentExpr {
     }
 
  private:
+    // `candidates` is SelectiveBitmapInput() of this batch's bitmap_input: empty
+    // unless the bitmap excludes a position.
     template <typename T>
     VectorPtr
-    ExecCompareVisitorImpl(OffsetVector* input);
+    ExecCompareVisitorImpl(OffsetVector* input,
+                           const TargetBitmapView& candidates);
 
     template <typename T>
     VectorPtr
-    ExecCompareVisitorImplForAll(OffsetVector* input);
+    ExecCompareVisitorImplForAll(OffsetVector* input,
+                                 const TargetBitmapView& candidates);
 
     template <typename T>
     VectorPtr
-    ExecCompareVisitorImplForIndex(OffsetVector* input);
+    ExecCompareVisitorImplForIndex(OffsetVector* input,
+                                   const TargetBitmapView& candidates);
 
  private:
     std::shared_ptr<const milvus::expr::TimestamptzArithCompareExpr> expr_;

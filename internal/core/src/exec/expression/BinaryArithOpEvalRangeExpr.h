@@ -444,12 +444,15 @@ struct ArithOpIndexFunc {
                                T>
         HighPrecisonType;
     using Index = index::ScalarIndex<T>;
+    // In random mode, positions cleared in `candidates` stay false and are
+    // never looked up.
     TargetBitmap
     operator()(Index* index,
                size_t size,
                HighPrecisonType val,
                HighPrecisonType right_operand,
-               const int32_t* offsets = nullptr) {
+               const int32_t* offsets = nullptr,
+               const TargetBitmapView* candidates = nullptr) {
         // Validate divisor for division/modulo operations
         if constexpr (arith_op == proto::plan::ArithOpType::Div ||
                       arith_op == proto::plan::ArithOpType::Mod) {
@@ -460,10 +463,13 @@ struct ArithOpIndexFunc {
             }
         }
 
-        TargetBitmap res(size);
+        TargetBitmap res(size, false);
         for (size_t i = 0; i < size; ++i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
+                if (candidates != nullptr && !(*candidates)[i]) {
+                    continue;
+                }
                 offset = (offsets) ? offsets[i] : i;
             }
             auto raw = index->Reverse_Lookup(offset);
@@ -789,21 +795,28 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
     PrefetchRawData();
 
  private:
+    // `candidates` is SelectiveBitmapInput() of this batch's bitmap_input: empty
+    // unless the bitmap excludes a position.
     template <typename T>
     VectorPtr
-    ExecRangeVisitorImpl(OffsetVector* input = nullptr);
+    ExecRangeVisitorImpl(OffsetVector* input,
+                         const TargetBitmapView& candidates);
 
     template <typename T>
     VectorPtr
-    ExecRangeVisitorImplForIndex(OffsetVector* input = nullptr);
+    ExecRangeVisitorImplForIndex(OffsetVector* input,
+                                 const TargetBitmapView& candidates);
 
+    // Numeric raw data ignores bitmap_input: the readers locate every row of
+    // the batch anyway, and evaluating a row costs less than skipping it.
     template <typename T>
     VectorPtr
     ExecRangeVisitorImplForData(OffsetVector* input = nullptr);
 
     template <typename ValueType>
     VectorPtr
-    ExecRangeVisitorImplForJson(OffsetVector* input = nullptr);
+    ExecRangeVisitorImplForJson(OffsetVector* input,
+                                const TargetBitmapView& candidates);
 
     template <typename ValueType>
     VectorPtr

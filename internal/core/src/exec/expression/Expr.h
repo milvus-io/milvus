@@ -243,6 +243,18 @@ ApplyValidMask(ValidityView validity,
     }
 }
 
+// Returns bitmap_input if it excludes at least one position, and an empty view
+// otherwise. An empty bitmap_input (no preceding predicate) and an all-ones one
+// (preceding predicates kept every position) both mean "evaluate every
+// position", so a caller only has to test empty() to take its unmasked path.
+inline TargetBitmapView
+SelectiveBitmapInput(const TargetBitmapView& bitmap_input) {
+    if (bitmap_input.empty() || bitmap_input.all()) {
+        return {};
+    }
+    return bitmap_input;
+}
+
 class Expr : public std::enable_shared_from_this<Expr> {
  public:
     Expr(DataType type,

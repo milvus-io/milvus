@@ -16,12 +16,16 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 #include "common/Types.h"
+#include "common/Utils.h"
 #include "exec/expression/ExprBatchTestUtils.h"
 #include "expr/ITypeExpr.h"
 #include "index/ScalarIndex.h"
@@ -79,6 +83,111 @@ MakeTstzPlusOneMonthCompare(FieldId tstz_fid,
 
 constexpr int64_t kFarFutureUs = 4102444800LL * 1000000;  // 2100-01-01
 constexpr int64_t kFarPastUs = -2208988800LL * 1000000;   // 1900-01-01
+
+// Rows of milvus::test::masked_layout: row r holds 2000-01-01 plus r days. A
+// poison row holds INT64_MAX instead, which the interval addition moves out of
+// the representable range.
+constexpr int64_t kMaskedBaseUs = 946684800LL * 1000000;  // 2000-01-01
+constexpr int64_t kDayUs = 86400LL * 1000000;
+
+std::pair<SchemaPtr, FieldId>
+MakeMaskedTstzSchema() {
+    auto schema = std::make_shared<Schema>();
+    schema->AddDebugField(
+        "fakevec", DataType::VECTOR_FLOAT, 16, knowhere::metric::L2);
+    auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
+    auto ts_fid = schema->AddDebugField("ts", DataType::TIMESTAMPTZ, true);
+    schema->set_primary_field_id(pk_fid);
+    return {schema, ts_fid};
+}
+
+// Rows [begin, end) of the layout.
+GeneratedData
+MakeMaskedTstzRows(const SchemaPtr& schema,
+                   FieldId ts_fid,
+                   int32_t begin,
+                   int32_t end,
+                   bool poisoned) {
+    using namespace milvus::test::masked_layout;
+    auto data = DataGen(schema, end - begin, 42 + begin);
+    for (auto& field : *data.raw_->mutable_fields_data()) {
+        if (field.field_id() != ts_fid.get()) {
+            continue;
+        }
+        auto* values =
+            field.mutable_scalars()->mutable_timestamptz_data()->mutable_data();
+        values->Clear();
+        auto* valid = MutableFieldDataRowValidData(&field);
+        valid->Clear();
+        for (int32_t row = begin; row < end; ++row) {
+            values->Add(poisoned && kPoisonRows.count(row) != 0
+                            ? std::numeric_limits<int64_t>::max()
+                            : kMaskedBaseUs + row * kDayUs);
+            valid->Add(!IsNullRow(row));
+        }
+    }
+    return data;
+}
+
+// Growing data spans chunks of 3 rows; sealed data spans chunks [0, 6) and
+// [6, 18). Both put chunk boundaries inside batches. Clean and poisoned sealed
+// segments are alive together, so they use distinct segment ids.
+std::unique_ptr<SegmentInternalInterface>
+MakeMaskedTstzSegment(const SchemaPtr& schema,
+                      FieldId ts_fid,
+                      bool growing,
+                      bool poisoned) {
+    using milvus::test::masked_layout::kRows;
+    if (!growing) {
+        return CreateTwoChunkSealed(
+            schema,
+            MakeMaskedTstzRows(schema, ts_fid, 0, 6, poisoned),
+            MakeMaskedTstzRows(schema, ts_fid, 6, kRows, poisoned),
+            poisoned ? kSegmentID + 1 : kSegmentID);
+    }
+    SegcoreConfig config = SegcoreConfig::default_config();
+    config.set_chunk_rows(3);
+    auto segment = CreateGrowingSegment(schema, empty_index_meta, 1, config);
+    auto rows = MakeMaskedTstzRows(schema, ts_fid, 0, kRows, poisoned);
+    segment->PreInsert(kRows);
+    segment->Insert(
+        0, kRows, rows.row_ids_.data(), rows.timestamps_.data(), rows.raw_);
+    return segment;
+}
+
+// A sealed segment whose timestamps live only in a sort index. `lookups`,
+// when given, counts the index value lookups.
+std::unique_ptr<SegmentSealed>
+MakeMaskedTstzIndexSegment(const SchemaPtr& schema,
+                           FieldId ts_fid,
+                           bool poisoned,
+                           std::atomic<int64_t>* lookups) {
+    using milvus::test::masked_layout::kRows;
+    auto rows = MakeMaskedTstzRows(schema, ts_fid, 0, kRows, poisoned);
+    auto segment =
+        CreateSealedWithFieldDataLoaded(schema, rows, false, {ts_fid.get()});
+    auto values = rows.get_col<int64_t>(ts_fid);
+    auto valid = rows.get_col_valid(ts_fid);
+    auto scalar_index =
+        std::make_unique<milvus::test::CountingSortIndex>(lookups);
+    scalar_index->Build(kRows, values.data(), valid.data());
+    LoadIndexInfo load_index_info;
+    load_index_info.field_id = ts_fid.get();
+    load_index_info.field_type = DataType::TIMESTAMPTZ;
+    load_index_info.index_params = GenIndexParams(scalar_index.get());
+    load_index_info.cache_index =
+        milvus::CreateTestCacheIndex("timestamptz", std::move(scalar_index));
+    segment->LoadIndex(load_index_info);
+    EXPECT_FALSE(segment->HasFieldData(ts_fid));
+    return segment;
+}
+
+// ts + 1 month < 2000-02-09 holds for rows before 8.
+std::shared_ptr<milvus::expr::ITypeExpr>
+MakeMaskedTstzCompare(FieldId ts_fid) {
+    return MakeTstzPlusOneMonthCompare(
+        ts_fid, kMaskedBaseUs + 39 * kDayUs, false);
+}
 
 }  // namespace
 
@@ -303,4 +412,33 @@ TEST_F(TimestamptzArithCompareCorrectnessTest,
 
 TEST_F(TimestamptzArithCompareCorrectnessTest, SealedOffsetInputNullSemantics) {
     AssertOffsetInputNullSemantics(sealed_.get());
+}
+
+// Rows excluded by bitmap_input are not evaluated: evaluating a poison row
+// throws, and an excluded non-NULL row keeps its initial FALSE result.
+TEST(TimestamptzArithCompareBitmapInputTest, RawDataSkipsExcludedRows) {
+    using namespace milvus::test::masked_layout;
+    auto [schema, ts_fid] = MakeMaskedTstzSchema();
+    auto expr = MakeMaskedTstzCompare(ts_fid);
+    milvus::test::ExprBatchSizeGuard batch_size_guard(kBatch);
+    for (const bool growing : {false, true}) {
+        SCOPED_TRACE(growing ? "growing" : "sealed");
+        auto clean = MakeMaskedTstzSegment(schema, ts_fid, growing, false);
+        auto poisoned = MakeMaskedTstzSegment(schema, ts_fid, growing, true);
+        milvus::test::ExpectSequentialBitmapInput(
+            expr, clean.get(), poisoned.get(), IsNullRow, true);
+        milvus::test::ExpectOffsetBitmapInput(
+            expr, clean.get(), poisoned.get(), kRows, nullptr, IsNullRow, true);
+    }
+}
+
+TEST(TimestamptzArithCompareBitmapInputTest, IndexOffsetsSkipExcludedLookups) {
+    using namespace milvus::test::masked_layout;
+    auto [schema, ts_fid] = MakeMaskedTstzSchema();
+    auto expr = MakeMaskedTstzCompare(ts_fid);
+    std::atomic<int64_t> lookups{0};
+    auto clean = MakeMaskedTstzIndexSegment(schema, ts_fid, false, nullptr);
+    auto poisoned = MakeMaskedTstzIndexSegment(schema, ts_fid, true, &lookups);
+    milvus::test::ExpectOffsetBitmapInput(
+        expr, clean.get(), poisoned.get(), kRows, &lookups, IsNullRow, true);
 }
