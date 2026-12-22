@@ -219,3 +219,92 @@ func TestPreloadWarmsEveryIndexPartition(t *testing.T) {
 	assert.Equal(t, int64(probes), c.Metrics().Misses-before,
 		"after Preload a hit must miss only on its data block")
 }
+
+func TestPointProbeSortedAndUnsorted(t *testing.T) {
+	dir := t.TempDir()
+	const n = 60000
+	w, err := NewWriter(dir, fixtureID)
+	require.NoError(t, err)
+	for i := int64(0); i < n; i++ {
+		require.NoError(t, w.Add(codec.EncodeInt64PK(i*2), codec.EncodePKEntry(codec.PKEntry{SegmentID: i + 1})))
+	}
+	info, err := w.Close()
+	require.NoError(t, err)
+	path := filepath.Join(dir, FileName(info.ID))
+
+	c := pebble.NewCache(32 << 20)
+	defer c.Unref()
+	r, err := OpenReader(path, c)
+	require.NoError(t, err)
+	require.Greater(t, r.r.Properties.IndexPartitions, uint64(1), "fixture must have a two-level index")
+	require.NoError(t, r.Preload())
+
+	probe, err := r.NewPointProbe()
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), r.openIters.Load())
+
+	// Sorted probing across hits, misses, and duplicates.
+	sortedKeys := []int64{-2, 0, 0, 1, 100, 101, 50000, 50000, 50001, (n - 1) * 2, n * 2}
+	for _, k := range sortedKeys {
+		v, ok, err := probe.GetSorted(codec.EncodeInt64PK(k))
+		require.NoError(t, err)
+		if k >= 0 && k < n*2 && k%2 == 0 {
+			require.True(t, ok, "key %d should hit", k)
+			e, derr := codec.DecodePKEntry(v)
+			require.NoError(t, derr)
+			assert.Equal(t, k/2+1, e.SegmentID)
+		} else {
+			assert.False(t, ok, "key %d should miss", k)
+		}
+	}
+
+	// Unsorted probing on the same probe resets sorted state cleanly.
+	for _, k := range []int64{(n - 1) * 2, 10, (n - 2) * 2, 3, 0} {
+		v, ok, err := probe.Get(codec.EncodeInt64PK(k))
+		require.NoError(t, err)
+		if k%2 == 0 {
+			require.True(t, ok)
+			e, derr := codec.DecodePKEntry(v)
+			require.NoError(t, derr)
+			assert.Equal(t, k/2+1, e.SegmentID)
+		} else {
+			assert.False(t, ok)
+		}
+	}
+
+	require.NoError(t, probe.Close())
+	require.NoError(t, probe.Close(), "second Close must be a no-op")
+	assert.Equal(t, int32(0), r.openIters.Load())
+
+	_, _, err = probe.GetSorted(codec.EncodeInt64PK(0))
+	require.Error(t, err, "use after Close must return an error")
+
+	require.NoError(t, r.Close())
+}
+
+func TestPointProbeClosesOnCorruptedDataBlock(t *testing.T) {
+	dir := t.TempDir()
+	const n = 10000
+	_, path := writeFixture(t, dir, n)
+
+	b, err := os.ReadFile(path)
+	require.NoError(t, err)
+	b[len(b)/10] ^= 0xff
+	corrupted := filepath.Join(dir, "corrupted-probe.sst")
+	require.NoError(t, os.WriteFile(corrupted, b, 0o600)) //nolint:gosec // test temp dir
+
+	r, err := OpenReader(corrupted, nil)
+	require.NoError(t, err)
+
+	probe, err := r.NewPointProbe()
+	require.NoError(t, err)
+	var probeErr error
+	for i := 0; i < n && probeErr == nil; i++ {
+		_, _, probeErr = probe.GetSorted(codec.EncodeInt64PK(int64(i)))
+	}
+	require.Error(t, probeErr)
+	assert.True(t, errors.Is(probeErr, pkindex.ErrCorrupted), "got %v", probeErr)
+	_ = probe.Close()
+	assert.Equal(t, int32(0), r.openIters.Load(), "openIters must return to 0 after error")
+	require.NoError(t, r.Close(), "Reader.Close must succeed once PointProbe is closed")
+}

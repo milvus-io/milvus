@@ -198,8 +198,9 @@ type Engine struct {
 	// tables alone does not block writes. InstallCommitted takes both, which is
 	// what makes swapping the set and retiring generations one step to a reader
 	// holding them both.
-	commitMu  sync.RWMutex
-	committed []installedTable
+	commitMu      sync.RWMutex
+	committed     []installedTable
+	committedRuns [][]installedTable
 }
 
 // Open opens (or creates) the engine under cfg.Dir. Every generation left on
@@ -361,6 +362,7 @@ func (e *Engine) Close() error {
 	e.commitMu.Lock()
 	old := e.committed
 	e.committed = nil
+	e.committedRuns = nil
 	e.commitMu.Unlock()
 	for _, cr := range old {
 		cr.reader.Close()
