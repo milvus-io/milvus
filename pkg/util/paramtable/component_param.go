@@ -71,12 +71,10 @@ const (
 	DefaultThreadPoolMaxThreadsSize            = 16
 	DefaultStorageIopsInitialRate              = uint32(2000)
 	DefaultStorageIopsMaxRate                  = uint32(5000)
-	DefaultSearchFanoutPoolSizeRatio           = 2
-	defaultLoadExecutorThreadsRatio            = 2
 	DefaultKnowhereFetchThreadPoolMaxSize      = 100
 
 	// Match LocalFileIOPool's per-pool safeguard against excessive OS threads.
-	maxLoadWorkers = 1024
+	maxPoolWorkers = 1024
 
 	DefaultSessionTTL        = 15 // s
 	DefaultSessionRetryTimes = 30
@@ -923,7 +921,7 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 		Key:          "common.threadCoreCoefficient.middlePriority",
 		Version:      "2.0.0",
 		DefaultValue: strconv.Itoa(DefaultMiddlePriorityThreadCoreCoefficient),
-		Doc:          "CPU multiplier for the native middle-priority pool, capped by maxThreadsSize. Also supplies the fallback ratio for queryNode.load.poolSizeRatio.",
+		Doc:          "CPU multiplier for the native middle-priority pool, capped by maxThreadsSize.",
 		Export:       true,
 	}
 	p.MiddlePriorityThreadCoreCoefficient.Init(base.mgr)
@@ -4783,7 +4781,6 @@ type queryNodeConfig struct {
 	KnowhereFetchThreadPoolMaxSize     ParamItem `refreshable:"true"`
 	KnowhereFetchThreadPoolSize        ParamItem `refreshable:"true"`
 	KnowhereThreadPoolSize             ParamItem `refreshable:"true"`
-	SearchFanoutPoolSizeRatio          ParamItem `refreshable:"true"`
 	ChunkRows                          ParamItem `refreshable:"false"`
 	FmindexCostRatio                   ParamItem `refreshable:"false"`
 	EnableInterminSegmentIndex         ParamItem `refreshable:"false"`
@@ -4872,7 +4869,6 @@ type queryNodeConfig struct {
 	MaxQueueWaitRatio      ParamItem `refreshable:"true"`
 	MaxQueueWait           ParamItem `refreshable:"true"`
 	QueueWaitSustainWindow ParamItem `refreshable:"true"`
-	MaxReadConcurrency     ParamItem `refreshable:"true"`
 	MaxGpuReadConcurrency  ParamItem `refreshable:"false"`
 	MaxGroupNQ             ParamItem `refreshable:"true"`
 	NQMergeRatio           ParamItem `refreshable:"true"`
@@ -4914,8 +4910,12 @@ type queryNodeConfig struct {
 	SchedulePolicyEnableCrossUserGrouping ParamItem `refreshable:"true"`
 	SchedulePolicyMaxPendingTaskPerUser   ParamItem `refreshable:"true"`
 
-	// CGOPoolSize ratio to MaxReadConcurrency
-	CGOPoolSizeRatio ParamItem `refreshable:"true"`
+	// These items resolve CPU factors to worker counts before callers read them.
+	SearchPoolSize         ParamItem `refreshable:"true"`
+	SearchFanoutPoolSize   ParamItem `refreshable:"true"`
+	SearchPrefetchPoolSize ParamItem `refreshable:"true"`
+	LoadPoolSize           ParamItem `refreshable:"true"`
+	AsyncLoadExecutorSize  ParamItem `refreshable:"true"`
 
 	// ChainPoolSizeFactor bounds native chain execution independently of SQPool.
 	ChainPoolSizeFactor ParamItem `refreshable:"true"`
@@ -4933,9 +4933,9 @@ type queryNodeConfig struct {
 	// as CPUNum * factor.
 	DeletePoolSizeFactor ParamItem `refreshable:"true"`
 
-	DiskWriteMode                  ParamItem `refreshable:"true"`
-	DiskWriteBufferSizeKb          ParamItem `refreshable:"true"`
-	LocalFileIOThreadPoolSizeRatio ParamItem `refreshable:"true"`
+	DiskWriteMode                   ParamItem `refreshable:"true"`
+	DiskWriteBufferSizeKb           ParamItem `refreshable:"true"`
+	LocalFileIOThreadPoolSizeFactor ParamItem `refreshable:"true"`
 
 	DiskWriteRateLimiterRefillPeriodUs      ParamItem `refreshable:"true"`
 	DiskWriteRateLimiterAvgKBps             ParamItem `refreshable:"true"`
@@ -4944,11 +4944,8 @@ type queryNodeConfig struct {
 	DiskWriteRateLimiterMiddlePriorityRatio ParamItem `refreshable:"true"`
 	DiskWriteRateLimiterLowPriorityRatio    ParamItem `refreshable:"true"`
 
-	LoadPoolSizeRatio ParamItem `refreshable:"true"`
-
 	// Load settings are internal and independent of the persisted storage format.
 	LoadAsyncReadEnabled             ParamItem `refreshable:"true"`
-	LoadExecutorThreadsRatio         ParamItem `refreshable:"true"`
 	LoadTransientBudgetBytes         ParamItem `refreshable:"true"`
 	LoadAdmissionSlots               ParamItem `refreshable:"true"`
 	LoadFieldDataCellTargetSizeBytes ParamItem `refreshable:"true"`
@@ -5068,52 +5065,45 @@ func (p *queryNodeConfig) ResolveDiskWriterSettings() DiskWriterSettings {
 	}
 }
 
-// LocalFileIOWorkers resolves the ratio before converting it to a native int.
+// LocalFileIOWorkers resolves the factor before converting it to a native int.
 func (p *queryNodeConfig) LocalFileIOWorkers() int {
 	cores := hardware.GetCPUNum()
-	ratio, err := strconv.ParseFloat(p.LocalFileIOThreadPoolSizeRatio.GetValue(), 64)
-	workers := float64(cores) * ratio
-	if err != nil || ratio < 0 || math.IsNaN(workers) || workers > math.MaxInt32 {
+	factor, err := strconv.ParseFloat(p.LocalFileIOThreadPoolSizeFactor.GetValue(), 64)
+	workers := float64(cores) * factor
+	if err != nil || factor < 0 || math.IsNaN(workers) || workers > math.MaxInt32 {
 		return cores
 	}
-	// A decimal ratio such as 0.14 on 50 cores can land one ULP above 7.
+	// A decimal factor such as 0.14 on 50 cores can land one ULP above 7.
 	if workers > 1 {
 		workers = math.Nextafter(workers, 0)
 	}
 	return int(math.Ceil(workers))
 }
 
-func loadWorkers(cpu int, item, inherited *ParamItem, defaultRatio int) int {
-	raw := item.GetValue()
-	ratio, err := strconv.ParseFloat(raw, 64)
-	// Decimal ratios such as 0.14 on 50 CPUs can round one ULP above an integer.
-	workers := math.Nextafter(float64(cpu)*ratio, 0)
-	if err == nil && ratio > 0 && workers <= maxLoadWorkers {
-		return max(1, int(math.Ceil(workers)))
+// workerPoolSize exposes a CPU multiplier in configuration and caches the
+// resolved worker count through ParamItem.GetAsInt, including on the SQ hot path.
+func workerPoolSize(key string, defaultFactor int, description string) ParamItem {
+	return ParamItem{
+		Key:          key,
+		Version:      "3.1.0",
+		DefaultValue: strconv.Itoa(defaultFactor),
+		Export:       true,
+		Doc:          description + " Workers per CPU, rounded up. Invalid or non-positive factors and sizes above 1024 use the default factor, capped at 1024 workers per pool.",
+		Formatter: func(raw string) string {
+			cpu := max(1, hardware.GetCPUNum())
+			factor, err := strconv.ParseFloat(raw, 64)
+			// Products such as 50 * 0.14 can land one ULP above an integer.
+			workers := math.Nextafter(float64(cpu)*factor, 0)
+			if err == nil && factor > 0 && workers <= maxPoolWorkers {
+				return strconv.Itoa(max(1, int(math.Ceil(workers))))
+			}
+			size := min(cpu*defaultFactor, maxPoolWorkers)
+			mlog.Warn(context.TODO(), "invalid pool size factor, using default",
+				mlog.String("key", key), mlog.String("configured", raw),
+				mlog.Int("cpus", cpu), mlog.Int("maxWorkers", maxPoolWorkers), mlog.Int("workers", size))
+			return strconv.Itoa(size)
+		},
 	}
-
-	size := min(cpu*defaultRatio, maxLoadWorkers)
-	if inherited != nil {
-		size = loadWorkers(cpu, inherited, nil, defaultRatio)
-		if err == nil && ratio == 0 {
-			return size
-		}
-	}
-	mlog.Warn(context.TODO(), "invalid load worker ratio, using fallback",
-		mlog.String("key", item.Key), mlog.String("configured", raw),
-		mlog.Int("cpus", cpu), mlog.Int("maxWorkers", maxLoadWorkers), mlog.Int("workers", size))
-	return size
-}
-
-// LoadPoolSize is shared by the Go LoadPool and the native load CPU executor.
-func (p *ComponentParam) LoadPoolSize() int {
-	return loadWorkers(max(1, hardware.GetCPUNum()), &p.QueryNodeCfg.LoadPoolSizeRatio,
-		&p.CommonCfg.MiddlePriorityThreadCoreCoefficient, DefaultMiddlePriorityThreadCoreCoefficient)
-}
-
-// AsyncLoadExecutorSize resolves the storage executor independently of the CGO load pool.
-func (p *queryNodeConfig) AsyncLoadExecutorSize() int {
-	return loadWorkers(max(1, hardware.GetCPUNum()), &p.LoadExecutorThreadsRatio, nil, defaultLoadExecutorThreadsRatio)
 }
 
 // ResolveLoadAdmissionLimits returns QueryNode's effective byte and slot limits.
@@ -5587,24 +5577,6 @@ If set to 0, time based eviction is disabled.`,
 		Export: true,
 	}
 	p.KnowhereThreadPoolSize.Init(base.mgr)
-
-	p.SearchFanoutPoolSizeRatio = ParamItem{
-		Key:          "queryNode.segcore.searchFanoutPoolSizeRatio",
-		Version:      "3.0.0",
-		DefaultValue: strconv.Itoa(DefaultSearchFanoutPoolSizeRatio),
-		Formatter: func(value string) string {
-			ratio, err := strconv.ParseFloat(value, 64)
-			// C++ multiplies the core count and ratio as floats before rounding to int.
-			threads := math.Round(float64(float32(hardware.GetCPUNum()) * float32(ratio)))
-			if err != nil || math.IsNaN(threads) || math.IsInf(threads, 0) || float32(ratio) <= 0 || threads > math.MaxInt32 {
-				return strconv.Itoa(DefaultSearchFanoutPoolSizeRatio)
-			}
-			return value
-		},
-		Doc:    "Thread-to-core ratio for the search fanout pool; independent of the search executor and not limited by common.threadCoreCoefficient.maxThreadsSize. Invalid, non-positive, non-finite or overflowing values use the default ratio of 2.",
-		Export: true,
-	}
-	p.SearchFanoutPoolSizeRatio.Init(base.mgr)
 
 	p.KnowhereFetchThreadPoolMaxSize = ParamItem{
 		Key:          "queryNode.segcore.knowhereFetchThreadPoolMaxSize",
@@ -6115,26 +6087,6 @@ However, this optimization may come at the cost of a slight decrease in query la
 	}
 	p.ChunkCacheWarmingUp.Init(base.mgr)
 
-	p.MaxReadConcurrency = ParamItem{
-		Key:          "queryNode.scheduler.maxReadConcurrentRatio",
-		Version:      "2.0.0",
-		DefaultValue: "1.0",
-		Formatter: func(v string) string {
-			ratio := getAsFloat(v)
-			cpuNum := int64(hardware.GetCPUNum())
-			concurrency := int64(float64(cpuNum) * ratio)
-			if concurrency < 1 {
-				return "1" // MaxReadConcurrency must >= 1
-			} else if concurrency > cpuNum*100 {
-				return strconv.FormatInt(cpuNum*100, 10) // MaxReadConcurrency must <= 100*cpuNum
-			}
-			return strconv.FormatInt(concurrency, 10)
-		},
-		Doc:    "Deprecated as a separate QueryView concurrency limit. This ratio still sets the legacy read concurrency used to size the search execution pools.",
-		Export: true,
-	}
-	p.MaxReadConcurrency.Init(base.mgr)
-
 	p.MaxGpuReadConcurrency = ParamItem{
 		Key:          "queryNode.scheduler.maxGpuReadConcurrency",
 		Version:      "2.0.0",
@@ -6505,13 +6457,21 @@ user-task-polling:
 		Export:       true,
 	}
 	p.SchedulePolicyMaxPendingTaskPerUser.Init(base.mgr)
-	p.CGOPoolSizeRatio = ParamItem{
-		Key:          "queryNode.segcore.cgoPoolSizeRatio",
-		Version:      "2.3.0",
-		DefaultValue: "2.0",
-		Doc:          "cgo pool size ratio to max read concurrency",
-	}
-	p.CGOPoolSizeRatio.Init(base.mgr)
+	p.SearchPoolSize = workerPoolSize("queryNode.search.poolSizeFactor", 2,
+		"Go SQPool, C++ search executor, QueryView execution slots and concurrent CGO calls.")
+	p.SearchPoolSize.Init(base.mgr)
+	p.SearchFanoutPoolSize = workerPoolSize("queryNode.segcore.search.fanoutPoolSizeFactor", 2,
+		"C++ workers for parallel search and query subtasks.")
+	p.SearchFanoutPoolSize.Init(base.mgr)
+	p.SearchPrefetchPoolSize = workerPoolSize("queryNode.segcore.search.prefetchPoolSizeFactor", 2,
+		"C++ workers for query driver prefetch.")
+	p.SearchPrefetchPoolSize.Init(base.mgr)
+	p.LoadPoolSize = workerPoolSize("queryNode.load.poolSizeFactor", 5,
+		"Go LoadPool and C++ load executor.")
+	p.LoadPoolSize.Init(base.mgr)
+	p.AsyncLoadExecutorSize = workerPoolSize("queryNode.segcore.load.executorPoolSizeFactor", 2,
+		"C++ workers for async storage loading.")
+	p.AsyncLoadExecutorSize.Init(base.mgr)
 
 	p.ChainPoolSizeFactor = ParamItem{
 		Key:          "queryNode.segcore.chainPoolSizeFactor",
@@ -6548,15 +6508,6 @@ user-task-polling:
 		Export:       true,
 	}
 	p.DeletePoolSizeFactor.Init(base.mgr)
-
-	p.LoadPoolSizeRatio = ParamItem{
-		Key:          "queryNode.load.poolSizeRatio",
-		Version:      "3.1.0",
-		DefaultValue: "0",
-		Export:       true,
-		Doc:          "Workers per CPU for the Go LoadPool and C++ LoadCPUExecutor, rounded up. Zero, invalid ratios or requests above 1024 workers per pool use common.threadCoreCoefficient.middlePriority. An invalid or oversized fallback uses 5 workers per CPU, capped at 1024.",
-	}
-	p.LoadPoolSizeRatio.Init(base.mgr)
 
 	p.LoadTransientBudgetBytes = ParamItem{
 		Key:          "queryNode.segcore.load.admission.transientBudgetBytes",
@@ -6630,14 +6581,21 @@ user-task-polling:
 	p.LoadFieldDataCellTargetSizeBytes.Init(base.mgr)
 
 	const localIO = "queryNode.segcore.load.localFileIO."
-	p.LocalFileIOThreadPoolSizeRatio = ParamItem{
-		Key:          localIO + "threadPoolSizeRatio",
-		Version:      "3.1.0",
-		DefaultValue: "1",
-		Doc:          "Dedicated file workers per CPU, rounded up to at most 1024. Zero uses ASYNC_LOAD.",
-		Export:       false,
+	p.LocalFileIOThreadPoolSizeFactor = ParamItem{
+		Key:     localIO + "threadPoolSizeFactor",
+		Version: "3.1.0",
+		// An explicit factor of 1 must override a legacy value of 0.
+		FallbackKeys: []string{localIO + "threadPoolSizeRatio"},
+		Formatter: func(value string) string {
+			if value == "" {
+				return "1"
+			}
+			return value
+		},
+		Doc:    "Dedicated file workers per CPU, rounded up to at most 1024. Zero uses ASYNC_LOAD.",
+		Export: false,
 	}
-	p.LocalFileIOThreadPoolSizeRatio.Init(base.mgr)
+	p.LocalFileIOThreadPoolSizeFactor.Init(base.mgr)
 
 	// Preserve the existing disk writer keys as fallbacks during migration.
 	initWriter := func(item *ParamItem, key, legacy, value, doc string) {
@@ -6673,15 +6631,6 @@ user-task-polling:
 		Export:       false,
 	}
 	p.LoadAsyncReadEnabled.Init(base.mgr)
-
-	p.LoadExecutorThreadsRatio = ParamItem{
-		Key:          "queryNode.segcore.load.executorThreadsRatio",
-		Version:      "3.1.0",
-		DefaultValue: strconv.Itoa(defaultLoadExecutorThreadsRatio),
-		Export:       false,
-		Doc:          "Async storage load workers per CPU, rounded up. Non-positive or invalid ratios and requests above 1024 workers use the default of 2 workers per CPU, capped at 1024.",
-	}
-	p.LoadExecutorThreadsRatio.Init(base.mgr)
 
 	p.LoadSequenceQueueEnabled = ParamItem{
 		Key:          "queryNode.segcore.load.useSequenceQueue",

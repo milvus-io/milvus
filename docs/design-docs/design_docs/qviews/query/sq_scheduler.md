@@ -83,8 +83,13 @@ Only the last return from a stage publishes its successor. Any tasks left after 
 | --- | --- | --- |
 | In-flight RPCs per worker | `queryNode.scheduler.unsolvedQueueSize = 1024` | All five Phase 2 entry points share the counter. At the limit, admission immediately returns `TooManyRequests`. A nonpositive value disables this limit. A Hybrid Search counts once. Lowering the limit lets admitted RPCs finish. |
 | Pending work | One logical task per segment in an initial scan | An admitted RPC can enqueue a batch of any width atomically. The queue has no separate length limit. Unary Hybrid Search prepares all executable subqueries before submitting them with one enqueue timestamp. |
-| Execution slots | `queryNode.segcore.cgoPoolSizeRatio = 2.0` | SQScheduler follows the existing search execution pool capacity used by the Go SQPool and native executor. Increasing capacity wakes the dispatcher. Decreasing it allows in-flight work to finish. |
+| Execution slots | `queryNode.search.poolSizeFactor = 2` | The scheduler, Go SQPool and C++ search executor each use the CPU count times this factor, rounded up. Invalid factors and sizes over 1,024 use the default, capped at 1,024. Increasing capacity wakes the dispatcher. Decreasing it allows in-flight work to finish. |
 | GPU slots | `queryNode.scheduler.maxGpuReadConcurrency = 6` | Vector scans and index-based refinement on GPU-indexed collections occupy one execution slot and one GPU slot. Count-only scans, reduction, reranking and field reads use the shared execution slots. The effective GPU limit is at least one. |
+
+The C++ search fanout and driver prefetch pools have their own factors,
+`queryNode.segcore.search.fanoutPoolSizeFactor` and
+`queryNode.segcore.search.prefetchPoolSizeFactor`. Both default to 2 workers
+per CPU. Resizing either pool leaves execution slots unchanged.
 
 Each QN and SN scheduler applies its own slot limit. In standalone mode the two roles share the process's native query pool. A pure Go reduction occupies only an SQ slot on its own worker.
 

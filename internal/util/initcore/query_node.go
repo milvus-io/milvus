@@ -34,6 +34,7 @@ import "C"
 import (
 	"context"
 	"path"
+	"strconv"
 	"sync"
 	"unsafe"
 
@@ -55,6 +56,34 @@ func InitQueryNode(ctx context.Context) error {
 		err = doInitQueryNodeOnce(ctx)
 	})
 	return err
+}
+
+// Report customized settings that no longer size this pool. Older shipped
+// configurations also contain the default values for several of these keys.
+func warnLegacyPoolSettings(ctx context.Context, pt *paramtable.ComponentParam) {
+	cfg := &pt.QueryNodeCfg
+	for _, old := range []struct {
+		key          string
+		defaultValue float64
+		replacement  *paramtable.ParamItem
+	}{
+		{"queryNode.scheduler.maxReadConcurrentRatio", 1, &cfg.SearchPoolSize},
+		{"queryNode.segcore.cgoPoolSizeRatio", 2, &cfg.SearchPoolSize},
+		{"queryNode.segcore.searchFanoutPoolSizeRatio", 2, &cfg.SearchFanoutPoolSize},
+		{pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key, paramtable.DefaultMiddlePriorityThreadCoreCoefficient, &cfg.LoadPoolSize},
+		{"queryNode.segcore.load.executorThreads", 0, &cfg.AsyncLoadExecutorSize},
+	} {
+		raw := pt.GetWithDefault(old.key, "")
+		if raw == "" || old.replacement.IsSetByUser() {
+			continue
+		}
+		if value, err := strconv.ParseFloat(raw, 64); err == nil && value == old.defaultValue {
+			continue
+		}
+		mlog.Warn(ctx, "legacy setting no longer sizes this pool, configure workers per CPU using the replacement key",
+			mlog.String("legacyKey", old.key), mlog.String("replacementKey", old.replacement.Key),
+			mlog.Int("requestedWorkers", old.replacement.GetAsInt()))
+	}
 }
 
 // doInitQueryNodeOnce initializes query node once.
@@ -130,7 +159,8 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 
 	cCPUNum := C.int(hardware.GetCPUNum())
 	C.InitCpuNum(cCPUNum)
-	UpdateSearchFanoutThreadCoreCoefficient(paramtable.Get().QueryNodeCfg.SearchFanoutPoolSizeRatio.GetAsFloat())
+	warnLegacyPoolSettings(ctx, paramtable.Get())
+	registerSearchFanoutPoolSize(paramtable.Get(), updateSearchFanoutThreads)
 
 	knowhereBuildPoolSize := uint32(float32(paramtable.Get().QueryNodeCfg.InterimIndexBuildParallelRate.GetAsFloat()) * float32(hardware.GetCPUNum()))
 	if knowhereBuildPoolSize < uint32(1) {
@@ -225,10 +255,12 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	}
 
 	pt := paramtable.Get()
-	ratioKey := pt.QueryNodeCfg.LocalFileIOThreadPoolSizeRatio.Key
-	if pt.GetWithDefault("common.diskWriteNumThreads", "") != "" && pt.GetWithDefault(ratioKey, "") == "" {
-		mlog.Warn(ctx, "common.diskWriteNumThreads is ignored, set the local file I/O ratio to preserve the previous limit or use 0 to disable the pool",
-			mlog.String("replacementKey", ratioKey),
+	factorKey := pt.QueryNodeCfg.LocalFileIOThreadPoolSizeFactor.Key
+	if pt.GetWithDefault("common.diskWriteNumThreads", "") != "" &&
+		pt.GetWithDefault(factorKey, "") == "" &&
+		pt.GetWithDefault("queryNode.segcore.load.localFileIO.threadPoolSizeRatio", "") == "" {
+		mlog.Warn(ctx, "common.diskWriteNumThreads is ignored, set the local file I/O factor to preserve the previous limit or use 0 to disable the pool",
+			mlog.String("replacementKey", factorKey),
 			mlog.Int("requestedWorkers", pt.QueryNodeCfg.LocalFileIOWorkers()))
 	}
 	err = InitDiskFileWriterConfig(ctx, pt)

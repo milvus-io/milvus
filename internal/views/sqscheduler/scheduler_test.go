@@ -27,8 +27,7 @@ func temporaryConfig(t *testing.T, item *paramtable.ParamItem, value string) {
 func setExecutionSlots(t *testing.T, slots string) {
 	t.Helper()
 	cfg := &paramtable.Get().QueryNodeCfg
-	temporaryConfig(t, &cfg.CGOPoolSizeRatio, "1")
-	temporaryConfig(t, &cfg.MaxReadConcurrency, slots)
+	temporaryConfig(t, &cfg.SearchPoolSize, slots)
 }
 
 func launchRead(s *SQScheduler, r *stageRequest) <-chan error {
@@ -70,32 +69,18 @@ func blockingRead(ctx context.Context, op string, n int, entered chan<- int, rel
 }
 
 func TestSQSchedulerExecutionCapacity(t *testing.T) {
-	cfg := &paramtable.Get().QueryNodeCfg
-	temporaryConfig(t, &cfg.MaxReadConcurrency, "3")
-	for _, tc := range []struct {
-		ratio string
-		slots int
-	}{{"2", 6}, {"1.25", 4}, {"0", 1}} {
-		t.Run(tc.ratio, func(t *testing.T) {
-			temporaryConfig(t, &cfg.CGOPoolSizeRatio, tc.ratio)
-			pool := executionSlots{active: tc.slots - 1}
-			require.True(t, pool.available(false))
-			pool.acquire(false)
-			require.False(t, pool.available(false))
-		})
-	}
+	setExecutionSlots(t, "3")
+	pool := executionSlots{active: 2}
+	require.True(t, pool.available(false))
+	pool.acquire(false)
+	require.False(t, pool.available(false))
 }
 
 func TestSQSchedulerResizeWhileRunning(t *testing.T) {
 	pt := paramtable.Get()
-	key := pt.QueryNodeCfg.CGOPoolSizeRatio.Key
-	readKey := pt.QueryNodeCfg.MaxReadConcurrency.Key
-	require.NoError(t, pt.Save(readKey, "0.0001"))
-	require.NoError(t, pt.Save(key, "1"))
-	t.Cleanup(func() {
-		require.NoError(t, pt.Reset(key))
-		require.NoError(t, pt.Reset(readKey))
-	})
+	key := pt.QueryNodeCfg.SearchPoolSize.Key
+	require.NoError(t, pt.Save(key, "0.0001"))
+	t.Cleanup(func() { require.NoError(t, pt.Reset(key)) })
 	s := NewSQScheduler(0, metrics.QueryNodeSQScheduler)
 	defer s.Close()
 	// Two roles in a standalone process can be created before either has a node ID.
@@ -107,8 +92,8 @@ func TestSQSchedulerResizeWhileRunning(t *testing.T) {
 	work := launchRead(s, blockingRead(t.Context(), "query", 4, started, release))
 	require.Equal(t, 0, receive(t, started))
 	awaitDepth(t, s, 3)
-	ratio := strconv.FormatFloat(2.5/float64(hardware.GetCPUNum()), 'g', -1, 64)
-	require.NoError(t, pt.Save(readKey, ratio))
+	factor := strconv.FormatFloat(1.5/float64(hardware.GetCPUNum()), 'g', -1, 64)
+	require.NoError(t, pt.Save(key, factor))
 	require.Equal(t, 1, receive(t, started)) // No completion or new submission to wake dispatch.
 
 	require.NoError(t, pt.Save(key, "0.0001"))

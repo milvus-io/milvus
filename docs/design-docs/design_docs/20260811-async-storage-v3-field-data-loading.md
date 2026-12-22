@@ -444,7 +444,7 @@ state.
 Reader preparation and cell loading share the default process-wide
 `folly::CPUThreadPoolExecutor` through `ResolveLoadExecutor`.
 
-- A worker limit of `ceil(CPU_NUM × queryNode.segcore.load.executorThreadsRatio)`
+- A worker limit of `ceil(CPU_NUM × queryNode.segcore.load.executorPoolSizeFactor)`
   with a default of 2 workers per CPU and a maximum of 1,024 workers.
 - Weighted URGENT, HIGH and LOW queues by default, or two Folly priorities
   when `queryNode.segcore.load.useSequenceQueue` is disabled.
@@ -659,7 +659,7 @@ hop after the remote future completes.
 ### Mmap-backed fields
 
 Mmap finalization creates local files and performs blocking write syscalls.
-`queryNode.segcore.load.localFileIO.threadPoolSizeRatio` defaults to one worker per effective CPU core.
+`queryNode.segcore.load.localFileIO.threadPoolSizeFactor` defaults to one worker per effective CPU core.
 When the effective value is positive, the translator asks
 `LocalFileIOPool` for a keep-alive token only after the remote read succeeds and
 then schedules the complete finalization task there.
@@ -679,9 +679,9 @@ file pool limits concurrency only for tasks submitted to it; synchronous callers
 outside the pool have no additional global write-concurrency limit. The existing
 disk write rate limiter and load priority remain in effect.
 
-If `queryNode.segcore.load.localFileIO.threadPoolSizeRatio` is explicitly `0`, no dedicated local-file
+If `queryNode.segcore.load.localFileIO.threadPoolSizeFactor` is explicitly `0`, no dedicated local-file
 executor exists and mmap finalization falls back to the async load executor.
-Positive ratios are multiplied by the effective CPU count and rounded up. The native pool allows more workers than CPU cores and caps the result at 1024 to limit accidental thread creation. Invalid or overflowing values use the default ratio of 1.
+Positive factors are multiplied by the effective CPU count and rounded up. The native pool allows more workers than CPU cores and caps the result at 1024 to limit accidental thread creation. Invalid or overflowing values use the default ratio of 1.
 
 ## Cancellation and Failure Propagation
 
@@ -768,25 +768,25 @@ remote record batches are not considered consumed until the final
 | Parameter | Default | Refresh behavior | Purpose |
 |---|---:|---|---|
 | `queryNode.segcore.load.asyncReadEnabled` | `true` | restart QueryNode; existing readers retain their mode | selects asynchronous storage reads for supported loaders |
-| `queryNode.segcore.load.executorThreadsRatio` | `2` | watched dynamically | Workers per CPU, rounded up, independent of admission slots. Invalid ratios and requests above 1,024 workers restore the default. |
+| `queryNode.segcore.load.executorPoolSizeFactor` | `2` | watched dynamically | Workers per CPU, rounded up, independent of admission slots. Invalid factors and requests above 1,024 workers restore the default. |
 | `queryNode.segcore.load.fieldData.cellTargetSizeBytes` | `4194304` (4 MiB) | watched dynamically; applies to newly built cells | target average field-data cell size, independent of async reads and cache eviction |
 | `queryNode.segcore.load.fieldData.readWindowSizeBytes` | `16777216` (16 MiB) | watched dynamically; non-positive values fall back to 16 MiB | target loaded bytes per contiguous read window |
 | `queryNode.segcore.load.admission.transientBudgetBytes` | unset: `2 GiB` with async enabled, otherwise `0` | refreshable; explicit values override the switch | QueryNode admitted transient bytes across load paths |
 | `queryNode.segcore.load.admission.slots` | unset: `20 × CPUNUM` with async enabled, otherwise `0` | refreshable; explicit values override the switch | QueryNode admitted, unfinished load windows, batches, index stream slices, and async metadata preparation operations |
-| `queryNode.segcore.load.localFileIO.threadPoolSizeRatio` | `1` | watched dynamically | dedicated local I/O workers per CPU core. Explicit `0` uses the async load executor |
+| `queryNode.segcore.load.localFileIO.threadPoolSizeFactor` | `1` | watched dynamically | dedicated local I/O workers per CPU core. Explicit `0` uses the async load executor |
 
-All keys in this table and the entire `queryNode.segcore.load.localFileIO`
-group are internal. They are omitted from the shipped YAML and can be set
-explicitly in custom configuration.
+The shipped YAML includes `queryNode.segcore.load.executorPoolSizeFactor`.
+The remaining keys in this table, including the `localFileIO` group, are
+internal and can be set explicitly in custom configuration.
 
 Use the suffixes below under `queryNode.segcore.load.localFileIO` in custom
 YAML or dynamic configuration. For example, set
-`queryNode.segcore.load.localFileIO.threadPoolSizeRatio` to `0.5` for three
+`queryNode.segcore.load.localFileIO.threadPoolSizeFactor` to `0.5` for three
 workers on six effective cores.
 
 | Legacy key | New suffix | Default |
 |---|---|---|
-| `common.diskWriteNumThreads` (ignored) | `threadPoolSizeRatio` | `1` worker per effective core |
+| `common.diskWriteNumThreads` (ignored) | `threadPoolSizeFactor` | `1` worker per effective core |
 | `common.diskWriteMode` | `writeMode` | `buffered` |
 | `common.diskWriteBufferSizeKb` | `writeBufferSizeKb` | `64` KiB |
 | `common.diskWriteRateLimiter.refillPeriodUs` | `rateLimiter.refillPeriodUs` | `100000` µs |
@@ -797,7 +797,9 @@ workers on six effective cores.
 | `common.diskWriteRateLimiter.lowPriorityRatio` | `rateLimiter.lowPriorityRatio` | `-1` (disabled) |
 
 To preserve an old worker count, divide it by the effective CPU count and
-set the ratio explicitly. Use zero to keep the dedicated pool disabled.
+set the factor explicitly. Use zero to keep the dedicated pool disabled.
+The previous `threadPoolSizeRatio` suffix still works when `threadPoolSizeFactor`
+is absent. The new key wins even if its value is `1`.
 The other eight legacy keys still apply when the new value is missing or
 equals its default. Remove the old keys when migrating.
 
@@ -815,7 +817,7 @@ admission settings, QueryNode applies a 2 GiB transient-byte budget and
 loads while still bounding metadata operations that reserve slots without bytes.
 The fixed worker-count setting `queryNode.segcore.load.executorThreads` has
 been removed. To keep 16 workers on a 32-CPU QueryNode, set
-`queryNode.segcore.load.executorThreadsRatio` to `0.5`.
+`queryNode.segcore.load.executorPoolSizeFactor` to `0.5`.
 
 The native load-mode flag remains false until QueryNode initialization installs
 the admission limits and publishes the configured mode. This bootstrap value is
@@ -826,7 +828,7 @@ index loading is covered by the separate index design documents.
 Admission limits must be non-negative integers. Malformed strings, values outside
 int64, and negative values fall back to their declared defaults (2 GiB and
 20 × CPUNUM). An explicit zero still disables that limit. If the async executor
-ratio is non-positive, malformed or would request more than 1,024 workers,
+factor is non-positive, malformed or would request more than 1,024 workers,
 QueryNode logs the rejected value and uses 2 workers per CPU, capped at 1,024.
 
 Disk writer configuration validates the mode and rate-limiter parameters before
@@ -869,7 +871,7 @@ Deployment validation and rollback:
 1. Configure a positive `queryNode.segcore.load.admission.transientBudgetBytes` appropriate for the
    QueryNode memory envelope, and a positive `queryNode.segcore.load.admission.slots` to
    independently cap unfinished load work.
-2. The default `queryNode.segcore.load.localFileIO.threadPoolSizeRatio` isolates mmap finalization on a
+2. The default `queryNode.segcore.load.localFileIO.threadPoolSizeFactor` isolates mmap finalization on a
    local-file pool sized to the CPU count. Tune it for the local disk workload.
    Synchronous FileWriter operations outside this pool run on the calling thread.
 3. Async reads are enabled by default. For a synchronous comparison cohort,

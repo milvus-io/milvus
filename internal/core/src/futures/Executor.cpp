@@ -11,7 +11,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <memory>
 #include <mutex>
@@ -67,8 +66,8 @@ getSearchFanoutCPUExecutor() {
             executor->join();
             delete executor;
         };
-        const auto threads = static_cast<size_t>(
-            std::max(1, static_cast<int>(std::round(milvus::CPU_NUM * 2.0f))));
+        const auto threads =
+            static_cast<size_t>(std::max(1, milvus::CPU_NUM)) * 2;
         std::unique_ptr<folly::CPUThreadPoolExecutor,
                         decltype(drain_and_delete)>
             executor(new folly::CPUThreadPoolExecutor(
@@ -104,20 +103,17 @@ getSearchFanoutCPUExecutor() {
 }
 
 void
-setSearchFanoutThreadCoreCoefficient(float coefficient) {
-    if (coefficient <= 0) {
-        LOG_ERROR("Failed to resize search fanout pool, coefficient:{}",
-                  coefficient);
+setSearchFanoutThreadNum(int threads) {
+    if (threads <= 0) {
+        LOG_ERROR("Invalid search fanout thread count: {}", threads);
         return;
     }
     // Serialize resizes without locking pool acquisition.
     static std::mutex resize_mutex;
     std::lock_guard lock(resize_mutex);
-    const auto threads = std::max(
-        1, static_cast<int>(std::round(milvus::CPU_NUM * coefficient)));
     getSearchFanoutCPUExecutor()->setNumThreads(threads);
     monitor::internal_storage_pool_capacity_search_fanout.Set(threads);
-    LOG_INFO("set search fanout thread pool core coefficient: {}", coefficient);
+    LOG_INFO("set search fanout thread count: {}", threads);
 }
 
 folly::CPUThreadPoolExecutor*

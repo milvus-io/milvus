@@ -74,8 +74,19 @@ func UpdateMiddlePriorityThreadCoreCoefficient(coefficient float64) {
 	C.SetMiddlePriorityThreadCoreCoefficient(C.float(coefficient))
 }
 
-func UpdateSearchFanoutThreadCoreCoefficient(coefficient float64) {
-	C.executor_set_search_fanout_thread_core_coefficient(C.float(coefficient))
+func registerSearchFanoutPoolSize(pt *paramtable.ComponentParam, resize func(int)) {
+	item := &pt.QueryNodeCfg.SearchFanoutPoolSize
+	registerConfigWatcherWithCatchUp(func(apply func()) {
+		pt.Watch(item.Key, config.NewHandler("querynode.searchfanout.poolsize", func(evt *config.Event) {
+			if evt.HasUpdated {
+				apply()
+			}
+		}))
+	}, func() { resize(item.GetAsInt()) })
+}
+
+func updateSearchFanoutThreads(threads int) {
+	C.executor_set_search_fanout_thread_num(C.int(threads))
 }
 
 func UpdateLowPriorityThreadCoreCoefficient(coefficient float64) {
@@ -361,7 +372,7 @@ func registerQueryNodeAsyncLoadThreadPoolConfig(ctx context.Context, pt *paramta
 	syncConfig := func() error {
 		mu.Lock()
 		defer mu.Unlock()
-		threads := cfg.AsyncLoadExecutorSize()
+		threads := cfg.AsyncLoadExecutorSize.GetAsInt()
 		if err := apply(threads); err != nil {
 			return err
 		}
@@ -375,7 +386,7 @@ func registerQueryNodeAsyncLoadThreadPoolConfig(ctx context.Context, pt *paramta
 			}
 		}
 	})
-	pt.Watch(cfg.LoadExecutorThreadsRatio.Key, handler)
+	pt.Watch(cfg.AsyncLoadExecutorSize.Key, handler)
 	return syncConfig()
 }
 

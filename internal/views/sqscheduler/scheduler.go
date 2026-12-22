@@ -65,8 +65,7 @@ func newSQScheduler(serverID int64, queue pendingQueue, observers *metrics.SQSch
 		s.mu.Unlock()
 	})
 	pt := paramtable.Get()
-	pt.Watch(pt.QueryNodeCfg.MaxReadConcurrency.Key, s.resizeWatcher)
-	pt.Watch(pt.QueryNodeCfg.CGOPoolSizeRatio.Key, s.resizeWatcher)
+	pt.Watch(pt.QueryNodeCfg.SearchPoolSize.Key, s.resizeWatcher)
 	pt.Watch(pt.QueryNodeCfg.MaxGpuReadConcurrency.Key, s.resizeWatcher)
 	s.wg.Add(2)
 	go s.cancelLoop()
@@ -236,8 +235,7 @@ func (t *physicalTask) claim(e *stageTask) {
 func (s *SQScheduler) Close() {
 	// Unregister outside the scheduler lock: a config callback can be acquiring it.
 	pt := paramtable.Get()
-	pt.Unwatch(pt.QueryNodeCfg.MaxReadConcurrency.Key, s.resizeWatcher)
-	pt.Unwatch(pt.QueryNodeCfg.CGOPoolSizeRatio.Key, s.resizeWatcher)
+	pt.Unwatch(pt.QueryNodeCfg.SearchPoolSize.Key, s.resizeWatcher)
 	pt.Unwatch(pt.QueryNodeCfg.MaxGpuReadConcurrency.Key, s.resizeWatcher)
 	s.mu.Lock()
 	if !s.closed {

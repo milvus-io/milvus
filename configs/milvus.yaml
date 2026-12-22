@@ -722,7 +722,6 @@ queryNode:
     knowhereFetchThreadPoolMaxSize: 100 # Maximum number of threads in the Knowhere object storage fetch pool. Invalid or non-positive values use the default of 100.
     knowhereFetchThreadPoolNumRatio: 16 # Fetch threads per CPU core, limited by knowhereFetchThreadPoolMaxSize. Invalid or non-positive ratios use 1. The pool has at least one thread.
     knowhereThreadPoolNumRatio: 4 # The number of threads in knowhere's thread pool. If disk is enabled, the pool size will multiply with knowhereThreadPoolNumRatio([1, 32]).
-    searchFanoutPoolSizeRatio: 2 # Thread-to-core ratio for the search fanout pool; independent of the search executor and not limited by common.threadCoreCoefficient.maxThreadsSize. Invalid, non-positive, non-finite or overflowing values use the default ratio of 2.
     chunkRows: 128 # Row count by which Segcore divides a segment into chunks.
     interimIndex:
       # Whether to create a temporary index for growing segments and sealed segments not yet indexed, improving search performance.
@@ -799,6 +798,11 @@ queryNode:
       lazyColumnGroupEnabled: false # When enabled, Storage V3 manifest fields with warmup=disable and no load-time side effects defer projected ChunkReader, translator, and cache creation until first access.
       lazyBloomFilterEnabled: false # Defer ordinary sealed segment Bloom filter loading in QueryView until the first primary-key check.
     knowhereScoreConsistency: false # Enable knowhere strong consistency score computation logic
+    search:
+      fanoutPoolSizeFactor: 2 # C++ workers for parallel search and query subtasks. Workers per CPU, rounded up. Invalid or non-positive factors and sizes above 1024 use the default factor, capped at 1024 workers per pool.
+      prefetchPoolSizeFactor: 2 # C++ workers for query driver prefetch. Workers per CPU, rounded up. Invalid or non-positive factors and sizes above 1024 use the default factor, capped at 1024 workers per pool.
+    load:
+      executorPoolSizeFactor: 2 # C++ workers for async storage loading. Workers per CPU, rounded up. Invalid or non-positive factors and sizes above 1024 use the default factor, capped at 1024 workers per pool.
     chainPoolSizeFactor: 1 # size factor (CPUNum * factor) of the native function-chain pool; isolated from ordinary query field retrieval; values below 1 use 1
     mutatePoolSizeFactor: 2 # size factor (CPUNum * factor) of the online-write cgo pool for segment insert/delete; isolated from the load/management pool so segment loading cannot starve online writes
     dynamicPoolSizeFactor: 1 # size factor (CPUNum * factor) of the dynamic cgo pool for segment create/release/statistics/index-info
@@ -832,7 +836,6 @@ queryNode:
     maxQueueWaitRatio: 0.15
     maxQueueWait: 1s # The longest a read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a task without a deadline may wait. It supports duration strings such as 500ms and 1s. A bare number is interpreted as milliseconds.
     queueWaitSustainWindow: 100ms # Window for the minimum time to first dispatch per resource class. Zero checks only the current queue head. Bare numbers are milliseconds.
-    maxReadConcurrentRatio: 1 # Deprecated as a separate QueryView concurrency limit. This ratio still sets the legacy read concurrency used to size the search execution pools.
     cpuRatio: 10 # ratio used to estimate read task cpu usage.
     maxTimestampLag: 86400
     scheduleReadPolicy:
@@ -858,12 +861,13 @@ queryNode:
   migrateDataTimeout: 10s # Duration string (e.g. 10s, 3m). After this duration, a stopping query node stops waiting for data migration if no other active query node is available.
   search:
     enableResultZeroCopy: false # When true, delegator passes reduced SearchResultData directly instead of re-marshaling to SlicedBlob. Toggle at runtime for instant fallback.
+    poolSizeFactor: 2 # Go SQPool, C++ search executor, QueryView execution slots and concurrent CGO calls. Workers per CPU, rounded up. Invalid or non-positive factors and sizes above 1024 use the default factor, capped at 1024 workers per pool.
   levelZeroForwardPolicy: FilterByBF # delegator level zero deletion forward policy, possible option["FilterByBF", "RemoteLoad"]
   streamingDeltaForwardPolicy: FilterByBF # delegator streaming deletion forward policy, possible option["FilterByBF", "Direct"]
   forwardBatchSize: 4194304 # the batch size delegator uses for forwarding stream delete in loading procedure
   delegatorPostLoadConcurrencyFactor: 1 # delegator post-load concurrency factor after worker LoadSegments returns. Concurrency is hardware.GetCPUNum * factor
   load:
-    poolSizeRatio: 0 # Workers per CPU for the Go LoadPool and C++ LoadCPUExecutor, rounded up. Zero, invalid ratios or requests above 1024 workers per pool use common.threadCoreCoefficient.middlePriority. An invalid or oversized fallback uses 5 workers per CPU, capped at 1024.
+    poolSizeFactor: 5 # Go LoadPool and C++ load executor. Workers per CPU, rounded up. Invalid or non-positive factors and sizes above 1024 use the default factor, capped at 1024 workers per pool.
   exprCache:
     enabled: true # enable expression result cache
     mode: disk # cache mode: 'disk' or 'memory' (sealed segments only)
@@ -1411,7 +1415,7 @@ common:
   indexSliceSize: 16 # Index slice size in MB
   threadCoreCoefficient:
     highPriority: 10 # This parameter specify how many times the number of threads is the number of cores in high priority pool
-    middlePriority: 5 # CPU multiplier for the native middle-priority pool, capped by maxThreadsSize. Also supplies the fallback ratio for queryNode.load.poolSizeRatio.
+    middlePriority: 5 # CPU multiplier for the native middle-priority pool, capped by maxThreadsSize.
     lowPriority: 1 # This parameter specify how many times the number of threads is the number of cores in low priority pool
     maxThreadsSize: 16 # Maximum thread count for the high, middle and low priority pools; only effective when greater than 0. Does not limit the search fanout pool.
   buildIndexThreadPoolRatio: 0.75

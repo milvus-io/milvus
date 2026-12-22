@@ -26,6 +26,45 @@ func TestMain(m *testing.M) {
 	}
 }
 
+func TestCallerFollowsSearchPoolSize(t *testing.T) {
+	pt := paramtable.Get()
+	item := &pt.QueryNodeCfg.SearchPoolSize
+	t.Cleanup(func() { require.NoError(t, pt.Reset(item.Key)) })
+	require.NoError(t, pt.Save(item.Key, "0.0001"))
+	c := getCGOCaller()
+	entered := make(chan struct{}, 2)
+	unblock := make(chan struct{})
+	var done sync.WaitGroup
+	defer done.Wait()
+	defer close(unblock)
+	for i := 0; i < 2; i++ {
+		done.Add(1)
+		go func() {
+			defer done.Done()
+			c.call("test", func() {
+				entered <- struct{}{}
+				<-unblock
+			})
+		}()
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first CGO call did not start")
+	}
+	select {
+	case <-entered:
+		t.Fatal("second CGO call bypassed the limit")
+	case <-time.After(20 * time.Millisecond):
+	}
+	require.NoError(t, pt.Remove(item.Key))
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("increasing capacity did not wake the second call")
+	}
+}
+
 func TestFutureWithConcurrentReleaseAndCancel(t *testing.T) {
 	wg := sync.WaitGroup{}
 	for i := 0; i < 20; i++ {

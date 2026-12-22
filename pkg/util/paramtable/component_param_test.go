@@ -73,60 +73,53 @@ func TestKnowhereFetchThreadPoolSize(t *testing.T) {
 	}
 }
 
-func TestSearchFanoutPoolSizeRatio(t *testing.T) {
-	params := &ComponentParam{}
-	base := NewBaseTable(SkipRemote(true))
-	t.Cleanup(base.mgr.Close)
-	params.Init(base)
-	cfg := &params.CommonCfg
-	fanout := &params.QueryNodeCfg.SearchFanoutPoolSizeRatio
-	assert.Equal(t, "queryNode.segcore.searchFanoutPoolSizeRatio", fanout.Key)
-	assert.Equal(t, float64(2), fanout.GetAsFloat())
-	require.NoError(t, params.Save(cfg.MiddlePriorityThreadCoreCoefficient.Key, "8"))
-	require.NoError(t, params.Save(cfg.ThreadPoolMaxThreadsSize.Key, "1"))
-	require.NoError(t, params.Save(params.QueryNodeCfg.CGOPoolSizeRatio.Key, "3"))
-	assert.Equal(t, float64(2), fanout.GetAsFloat())
-	require.NoError(t, params.Save(fanout.Key, "3.5"))
-	assert.Equal(t, 3.5, fanout.GetAsFloat())
-	assert.Equal(t, "8", cfg.MiddlePriorityThreadCoreCoefficient.GetValue())
-	assert.Equal(t, "1", cfg.ThreadPoolMaxThreadsSize.GetValue())
-	assert.Equal(t, "3", params.QueryNodeCfg.CGOPoolSizeRatio.GetValue())
-}
-
-func TestSearchFanoutPoolSizeRatioValidation(t *testing.T) {
-	patch := mockey.Mock(hardware.GetCPUNum).Return(2).Build()
+func TestQueryNodePoolSizeFactors(t *testing.T) {
+	patch := mockey.Mock(hardware.GetCPUNum).Return(50).Build()
 	defer patch.UnPatch()
-	params := &ComponentParam{}
-	base := NewBaseTable(SkipRemote(true))
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
 	t.Cleanup(base.mgr.Close)
-	key := "queryNode.segcore.searchFanoutPoolSizeRatio"
-	require.NoError(t, base.Save(key, "NaN"))
-	params.Init(base)
-	fanout := &params.QueryNodeCfg.SearchFanoutPoolSizeRatio
-	assert.Equal(t, float64(DefaultSearchFanoutPoolSizeRatio), fanout.GetAsFloat())
-
-	for _, tc := range []struct {
-		value string
-		want  float64
-	}{
-		{"0.1", 0.1},
-		{"3.5", 3.5},
-		{"1e-20", 1e-20},
-		{"1073741760", 1073741760}, // Largest safe float32 ratio with two cores.
-		{"1073741823.5", 2},        // Rounds up to an overflowing float32 worker count.
-		{"2147483647", 2},
-		{"1e100", 2},
-		{"NaN", 2},
-		{"+Inf", 2},
-		{"-Inf", 2},
-		{"0", 2},
-		{"-1", 2},
-		{"1e-50", 2}, // Underflows to zero at the C.float boundary.
-		{"invalid", 2},
+	pt := &ComponentParam{}
+	pt.Init(base)
+	cfg := &pt.QueryNodeCfg
+	for _, key := range []string{
+		"queryNode.scheduler.maxReadConcurrentRatio", "queryNode.segcore.cgoPoolSizeRatio",
+		"queryNode.segcore.searchFanoutPoolSizeRatio", "queryNode.segcore.load.executorThreads",
+		"queryNode.segcore.storageV2.asyncLoadThreadPoolSize",
+		pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key, pt.CommonCfg.ThreadPoolMaxThreadsSize.Key,
 	} {
-		t.Run(tc.value, func(t *testing.T) {
-			require.NoError(t, params.Save(key, tc.value))
-			assert.Equal(t, tc.want, fanout.GetAsFloat())
+		require.NoError(t, pt.Save(key, "3"))
+	}
+
+	pools := []struct {
+		item    *ParamItem
+		key     string
+		workers int
+	}{
+		{&cfg.SearchPoolSize, "queryNode.search.poolSizeFactor", 100},
+		{&cfg.SearchFanoutPoolSize, "queryNode.segcore.search.fanoutPoolSizeFactor", 100},
+		{&cfg.SearchPrefetchPoolSize, "queryNode.segcore.search.prefetchPoolSizeFactor", 100},
+		{&cfg.LoadPoolSize, "queryNode.load.poolSizeFactor", 250},
+		{&cfg.AsyncLoadExecutorSize, "queryNode.segcore.load.executorPoolSizeFactor", 100},
+	}
+	for _, tc := range pools {
+		t.Run(tc.key, func(t *testing.T) {
+			require.Equal(t, tc.key, tc.item.Key)
+			require.Equal(t, tc.workers, tc.item.GetAsInt())
+			for _, v := range []string{"0", "-1", "0.5x", "NaN", "+Inf", "1e309", "1e100", "20.481"} {
+				require.NoError(t, pt.Save(tc.key, v))
+				require.Equal(t, tc.workers, tc.item.GetAsInt(), v)
+			}
+			for v, want := range map[string]int{"0.001": 1, "0.14": 7, "0.51": 26, "1.5": 75, "20.48": 1024} {
+				require.NoError(t, pt.Save(tc.key, v))
+				require.Equal(t, want, tc.item.GetAsInt(), v)
+			}
+			for _, other := range pools {
+				if other.item != tc.item {
+					require.Equal(t, other.workers, other.item.GetAsInt(), other.key)
+				}
+			}
+			require.NoError(t, pt.Remove(tc.key))
+			require.Equal(t, tc.workers, tc.item.GetAsInt())
 		})
 	}
 }
@@ -851,14 +844,15 @@ func TestLocalFileIOWorkers(t *testing.T) {
 	params := &ComponentParam{}
 	params.Init(base)
 	cfg := &params.QueryNodeCfg
-	require.False(t, cfg.LocalFileIOThreadPoolSizeRatio.Export)
+	require.False(t, cfg.LocalFileIOThreadPoolSizeFactor.Export)
+	require.Equal(t, "queryNode.segcore.load.localFileIO.threadPoolSizeFactor", cfg.LocalFileIOThreadPoolSizeFactor.Key)
 	require.NoError(t, params.Save("common.diskWriteNumThreads", "0"))
 	require.Equal(t, 50, cfg.LocalFileIOWorkers())
 	for ratio, want := range map[string]int{
 		"0": 0, "0.14": 7, "0.1401": 8, "2": 100, "0.001": 1,
 		"-1": 50, "invalid": 50, "NaN": 50, "Inf": 50, "1e30": 50,
 	} {
-		require.NoError(t, params.Save(cfg.LocalFileIOThreadPoolSizeRatio.Key, ratio))
+		require.NoError(t, params.Save(cfg.LocalFileIOThreadPoolSizeFactor.Key, ratio))
 		assert.Equal(t, want, cfg.LocalFileIOWorkers(), ratio)
 	}
 }
@@ -891,6 +885,12 @@ func TestLocalFileIOCustomYAML(t *testing.T) {
 		RefillPeriodUs: 50000, AvgKBps: 4096, MaxBurstKBps: 8192,
 		HighPriorityRatio: 4, MiddlePriorityRatio: 2, LowPriorityRatio: 1,
 	}, params.QueryNodeCfg.ResolveDiskWriterSettings())
+	// The new key overrides the old zero even at the default factor.
+	cfg := &params.QueryNodeCfg
+	require.NoError(t, params.Save(cfg.LocalFileIOThreadPoolSizeFactor.Key, "1"))
+	require.Equal(t, hardware.GetCPUNum(), cfg.LocalFileIOWorkers())
+	require.NoError(t, params.Remove(cfg.LocalFileIOThreadPoolSizeFactor.Key))
+	require.Zero(t, cfg.LocalFileIOWorkers())
 }
 
 func TestQueryNodeDiskWriteFallback(t *testing.T) {
@@ -926,7 +926,7 @@ func TestQueryNodeLoadConfigKeys(t *testing.T) {
 		value      string
 	}{
 		{&cfg.LoadAsyncReadEnabled, "queryNode.segcore.load.asyncReadEnabled", "queryNode.segcore.storageV2.enableAsyncLoad", "false"},
-		{&cfg.LoadExecutorThreadsRatio, "queryNode.segcore.load.executorThreadsRatio", "queryNode.segcore.load.executorThreads", "3"},
+
 		{&cfg.LoadTransientBudgetBytes, "queryNode.segcore.load.admission.transientBudgetBytes", "common.loadTransientBudgetBytes", "1234"},
 		{&cfg.LoadAdmissionSlots, "queryNode.segcore.load.admission.slots", "common.loadAdmissionSlots", "9"},
 		{&cfg.LoadFieldDataCellTargetSizeBytes, "queryNode.segcore.load.fieldData.cellTargetSizeBytes", "queryNode.segcore.storageV2.cellTargetSizeBytes", "8388608"},
@@ -955,59 +955,30 @@ func TestLoadWorkerLimits(t *testing.T) {
 	pt := &ComponentParam{}
 	pt.Init(base)
 	cfg := &pt.QueryNodeCfg
-	pool, async := cfg.LoadPoolSizeRatio.Key, cfg.LoadExecutorThreadsRatio.Key
+	pool, async := cfg.LoadPoolSize.Key, cfg.AsyncLoadExecutorSize.Key
 	sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn", Format: "json"})
 
-	require.Equal(t, 320, pt.LoadPoolSize())
+	require.Equal(t, 320, cfg.LoadPoolSize.GetAsInt())
 	require.NotContains(t, sink.String(), pool)
 	require.NoError(t, pt.Save(pool, "16"))
 	require.NoError(t, pt.Save(async, "16"))
-	require.Equal(t, 1024, pt.LoadPoolSize())
-	require.Equal(t, 1024, cfg.AsyncLoadExecutorSize())
+	require.Equal(t, 1024, cfg.LoadPoolSize.GetAsInt())
+	require.Equal(t, 1024, cfg.AsyncLoadExecutorSize.GetAsInt())
 
 	require.NoError(t, pt.Save(pool, "64"))
 	require.NoError(t, pt.Save(async, "16.001"))
-	require.Equal(t, 320, pt.LoadPoolSize())
-	require.Equal(t, 128, cfg.AsyncLoadExecutorSize())
+	require.Equal(t, 320, cfg.LoadPoolSize.GetAsInt())
+	require.Equal(t, 128, cfg.AsyncLoadExecutorSize.GetAsInt())
 	require.Contains(t, sink.String(), pool)
 	require.Contains(t, sink.String(), async)
 	require.Contains(t, sink.String(), `"configured":"16.001"`)
 	require.Contains(t, sink.String(), `"workers":128`)
 
-	require.NoError(t, pt.Save(pool, "0.5x"))
-	require.NoError(t, pt.Save(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key, "0.5"))
-	require.Equal(t, 32, pt.LoadPoolSize())
-	require.Contains(t, sink.String(), `"configured":"0.5x"`)
-	require.Contains(t, sink.String(), `"workers":32`)
-	require.NoError(t, pt.Save(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key, "64"))
-	require.Equal(t, 320, pt.LoadPoolSize())
-
 	cores = 1024
-	require.Equal(t, 1024, pt.LoadPoolSize())
-	require.Equal(t, 1024, cfg.AsyncLoadExecutorSize())
-}
-
-func TestAsyncLoadExecutorSize(t *testing.T) {
-	patch := mockey.Mock(hardware.GetCPUNum).Return(50).Build()
-	defer patch.UnPatch()
-	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
-	t.Cleanup(base.mgr.Close)
-	pt := &ComponentParam{}
-	pt.Init(base)
-	cfg := &pt.QueryNodeCfg
-	key := cfg.LoadExecutorThreadsRatio.Key
-	require.Equal(t, 100, cfg.AsyncLoadExecutorSize())
-	require.NoError(t, pt.Save("queryNode.segcore.storageV2.asyncLoadThreadPoolSize", "3"))
-	require.NoError(t, pt.Save("queryNode.segcore.load.executorThreads", "3"))
-	require.Equal(t, 100, cfg.AsyncLoadExecutorSize())
-	require.NoError(t, pt.Save(key, "0.51"))
-	require.Equal(t, 26, cfg.AsyncLoadExecutorSize())
-	require.NoError(t, pt.Save(cfg.LoadPoolSizeRatio.Key, "1"))
-	require.Equal(t, 26, cfg.AsyncLoadExecutorSize())
-	for _, value := range []string{"0", "-1", "bad", "NaN", "+Inf", "50000000"} {
-		require.NoError(t, pt.Save(key, value))
-		require.Equal(t, 100, cfg.AsyncLoadExecutorSize(), value)
-	}
+	require.NoError(t, pt.Save(pool, "5"))
+	require.NoError(t, pt.Save(async, "2"))
+	require.Equal(t, 1024, cfg.LoadPoolSize.GetAsInt())
+	require.Equal(t, 1024, cfg.AsyncLoadExecutorSize.GetAsInt())
 }
 
 func TestComponentParam_LazyColumnGroupEnabled(t *testing.T) {
@@ -2967,33 +2938,5 @@ func TestProxyMetaCacheParams(t *testing.T) {
 	for _, bad := range []string{"-1", "-100", "invalid"} {
 		require.NoError(t, base.Save(cfg.MetaCacheMaxCollections.Key, bad))
 		assert.Equal(t, int64(100000), cfg.MetaCacheMaxCollections.GetAsInt64(), "maxCollections=%s", bad)
-	}
-}
-
-func TestQueryNodeLoadPoolSize(t *testing.T) {
-	patch := mockey.Mock(hardware.GetCPUNum).Return(50).Build()
-	defer patch.UnPatch()
-	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
-	t.Cleanup(base.mgr.Close)
-	pt := &ComponentParam{}
-	pt.Init(base)
-	key := pt.QueryNodeCfg.LoadPoolSizeRatio.Key
-	require.Equal(t, "queryNode.load.poolSizeRatio", key)
-	require.Equal(t, 250, pt.LoadPoolSize())
-	legacy := pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key
-	require.NoError(t, pt.Save(legacy, "0.5"))
-	require.Equal(t, 25, pt.LoadPoolSize())
-	for _, value := range []string{"0", "-2", "bad", "NaN", "+Inf", "2147483647", "999999999999999999999"} {
-		require.NoError(t, pt.Save(legacy, value))
-		require.Equal(t, 250, pt.LoadPoolSize(), value)
-	}
-	require.NoError(t, pt.Save(legacy, "7"))
-	for _, value := range []string{"0", "-2", "bad", "NaN", "+Inf", "1e309", "50000000"} {
-		require.NoError(t, pt.Save(key, value))
-		require.Equal(t, 350, pt.LoadPoolSize(), value)
-	}
-	for value, want := range map[string]int{"0.001": 1, "0.14": 7, "0.25": 13, "1.5": 75} {
-		require.NoError(t, pt.Save(key, value))
-		require.Equal(t, want, pt.LoadPoolSize(), value)
 	}
 }

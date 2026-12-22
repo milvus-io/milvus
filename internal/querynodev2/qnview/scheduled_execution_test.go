@@ -103,11 +103,8 @@ func (s gatedSearchSegment) Search(ctx context.Context, req *segments.SearchRequ
 // Arrow export and the NQ split. Only the provider's pin identity is substituted.
 func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 	cfg := &paramtable.Get().QueryNodeCfg
-	ratio := &paramtable.Get().QueryNodeCfg.CGOPoolSizeRatio
-	oldRatio := ratio.SwapTempValue("1")
-	defer ratio.SwapTempValue(oldRatio)
-	old := cfg.MaxReadConcurrency.SwapTempValue("1")
-	defer cfg.MaxReadConcurrency.SwapTempValue(old)
+	old := cfg.SearchPoolSize.SwapTempValue("1")
+	defer cfg.SearchPoolSize.SwapTempValue(old)
 	initcore.InitExecExpressionFunctionFactory()
 	require.NoError(t, initcore.InitLocalChunkManager(t.TempDir()))
 	require.NoError(t, initcore.InitMmapManager(paramtable.Get(), 1))
@@ -264,8 +261,8 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 			require.Eventually(t, func() bool { return pins.Load() == 0 }, 5*time.Second, time.Millisecond)
 		})
 		t.Run("a ready sibling reduces while the first scan waits", func(t *testing.T) {
-			previous := cfg.MaxReadConcurrency.SwapTempValue("2")
-			defer cfg.MaxReadConcurrency.SwapTempValue(previous)
+			previous := cfg.SearchPoolSize.SwapTempValue("2")
+			defer cfg.SearchPoolSize.SwapTempValue(previous)
 			started, gate := make(chan int64, 1), make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(gate) })
 			reduce := metrics.QueryNodeSQScheduler.StageQueueWait.WithLabelValues("705", "search_reduce")
@@ -673,8 +670,8 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		go func() { _, err := search(t.Context(), 1, false); done <- err }()
 		awaitDepth(t, 2)
 		require.EqualValues(t, 1, plans.Load())
-		previous := cfg.MaxReadConcurrency.SwapTempValue("2")
-		defer cfg.MaxReadConcurrency.SwapTempValue(previous)
+		previous := cfg.SearchPoolSize.SwapTempValue("2")
+		defer cfg.SearchPoolSize.SwapTempValue(previous)
 		unblock()
 		require.Same(t, receive(t, entered), receive(t, entered))
 		resumeScans()
