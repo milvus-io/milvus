@@ -2,7 +2,9 @@
 
 `TestPKLookupBasic` checks the publication boundary for an unsorted Storage V3
 segment. It uses a subprocess MiniCluster with one DataNode, one shard and a
-fresh collection for each case. The dispatch cases use unique INT64 keys. The read cases also cover VARCHAR.
+fresh collection for each case. The dispatch cases use unique INT64 keys. The
+read cases also cover VARCHAR. The suite has 17 leaf cases, including two
+VARCHAR ordering cases.
 
 | Case | Rows | Result held at the DataNode | Expected while held |
 | --- | ---: | --- | --- |
@@ -21,74 +23,87 @@ returns InProgress without the files or final cost. The worker retains its real
 result. Two masked polls are required before checking the persisted segment.
 Releasing the gate must advance the manifest and publish the same build and
 index version on the original unsorted segment. Any peer build must survive.
-The test releases the gate on exit and the worker stops masking after two
-minutes even if the test controller exits.
+The worker allows two minutes to bind and observe the first finished result. A
+separate three-minute hold starts on that first poll. Subsequent polls never
+extend it. The test uses the same hold deadline for work before release and
+prints the build, segment and remaining time on failure. The worker stops
+masking on expiry even if the test controller exits.
 
 ## Read path and row integrity
 
 `TestReadBaseline` and `TestReadTransition` each use one and three rows for
 INT64 and VARCHAR. The baseline never arms the gate and verifies a published
 reader before and after reload. The transition case additionally requires a
-fallback read before releasing the gate.
-The three-row insert order is 30, 10, 20. A Strong query checks ordered keys,
-tokens, revisions, colors and all vector components against the input before
-flush, while the system build is held, after publication and after a fresh
-Release/Load. On the original three rows, each sealed phase also runs a
-Strong query with `limit=2`. It requires keys 10 and 20 with matching fields
-and checks that Segcore returned exactly two offsets before Proxy reduction.
+fallback read before releasing the gate. The standard three-row insert order is
+30, 10, 20. The additional VARCHAR case inserts "20", "2", "100" and expects
+"100", "2", "20" in string order. A Strong query checks ordered keys, tokens,
+revisions, colors and all vector components against the input before flush,
+while the system build is held, after publication and after a fresh
+Release/Load. On the original three rows, each sealed phase also runs a Strong
+query with `limit=2`. It requires the first two ordered keys with matching
+fields and checks that Segcore returned exactly two offsets before Proxy
+reduction.
 
 This MiniCluster uses `queryView.handoffPolicy.type=immediate` so linear
-handoff cannot randomly route successive probes to different views after
-either flush. If a growing view still serves the first fallback or baseline
-probe during propagation, a retry requires a confirmed StreamingNode-only
-trace. Each retry validates the rows with the original limit and a new trace ID.
+handoff cannot randomly route successive probes to different views after either
+flush. Before flush, the native Growing implementation must report
+`growing_pk2offset` on the StreamingNode with the entire row count. Each sealed
+probe must subsequently use the same original segment ID. If a growing view
+still serves the first fallback or baseline probe during propagation, a retry
+requires a confirmed StreamingNode-only trace for the same segment and row
+count. Each retry validates the rows with the original limit and a new trace
+ID.
 
 The suite starts a loopback OTLP/HTTP receiver. Each query has its own trace
 ID. Segcore annotates the sampled `Find Limit Pk` span after the operator
-completes. For the same unsorted segment, the test requires `pk2offset` in
-the held phase and `system_reader` after publication and reload. It checks
-the QueryNode ID, manifest revision and native row count for each segment.
-The receiver checks pending spans once more at the export deadline. An older
-fallback view may remain visible briefly during propagation. Each retry
-must return the correct rows and validate all segments on its own trace.
-Reload cannot supply the first reader observation.
-After cluster shutdown, the receiver drains in-flight requests and rechecks
-each accepted trace. A late second span for any probed segment fails the
-suite, as does any extra span for a streaming-only retry.
+completes. For the same unsorted segment, the test requires `pk2offset` in the
+held phase and `system_reader` after publication and reload. It checks the
+QueryNode ID, manifest revision and native row count for each segment. The
+receiver checks pending spans once more at the export deadline. An older
+fallback view may remain visible briefly during propagation. Each retry must
+return the correct rows and validate all segments on its own trace. Reload
+cannot supply the first reader observation. After cluster shutdown, the
+receiver drains in-flight requests and rechecks each accepted trace. A late
+second span for any probed segment fails the suite. Unexpected segments
+returning rows fail the sealed probe, including spans delivered late. An
+additional zero-row segment is allowed for sealed probes. A growing-only trace
+permits exactly one call.
 
 The test requires a native build from this checkout, including the span
 attributes. The test fixture reuses that build. It needs neither an external
-trace backend nor a custom container image. Only sampled requests carry
-the extra trace attributes. The gate itself is confined to the rewritten
-Go fixture.
+trace backend nor a custom container image. Only sampled requests carry the
+extra trace attributes. The gate itself is confined to the rewritten Go
+fixture.
 
 ## Persisted state
 
-Each dispatch and read case resolves the persisted V3 manifest and checks
-the column group row ranges, data object digests, PK stats object digest,
-bounds and Bloom membership for every inserted key. The expected physical
-rows are independent of the visible query result. Releasing the gate must
-preserve these objects. For each expected STL_SORT index, compare the signed
-index ID, field, build, version, type, row count and serialized size with
-the segment summary and the actual file sizes. When a user index is present
-these checks apply to both indexes, including the unblocked peer.
+Each dispatch and read case resolves the persisted V3 manifest and checks the
+column group row ranges, data object digests, PK stats object digest, bounds
+and Bloom membership for every inserted key. The expected physical rows are
+independent of the visible query result. Releasing the gate must preserve these
+objects. For each expected STL_SORT index, compare the signed index ID, field,
+build, version, type, row count and serialized size with the segment summary
+and the actual file sizes. When a user index is present these checks apply to
+both indexes. The previously published peer must retain its build ID, version,
+file paths and SHA-256 digests across publication.
 
 ## Upsert and delete during publication
 
 `TestUpdateDeleteDuringBuild` runs INT64 and VARCHAR with a separate collection
 for each baseline and held case. The baseline leaves the gate unarmed and waits
-for a published reader before DML. In the held case, the original segment
-must serve a fallback read both before DML and after the second flush.
-Before that second probe, the replacement row's lookup must publish independently
-and both segment IDs must appear sealed in one coordinator response. One
-Strong query must then show the original L1 using `pk2offset` for key 30 and
-the replacement L1 using `system_reader` for key 10. After publication and
-again after reload, both readers must use `system_reader` on the same trace,
-each returning one row.
+for a published reader before DML. In the held case, the original segment must
+serve a fallback read both before DML and after the second flush. Before that
+second probe, the replacement row's lookup must publish independently and both
+segment IDs must appear sealed in one coordinator response. One Strong query
+must then show the original L1 using `pk2offset` for key 30 and the replacement
+L1 using `system_reader` for key 10. After publication and again after reload,
+both readers must use `system_reader` on the same trace, each returning one
+row.
 
 1. Establish the old token, revision and color filters on key 10. Upsert 10
    with a new vector, token, revision and color. Delete 20 and preserve 30.
    Check Strong queries, counts and filtered searches after each operation.
+   Query the expected vector and require zero L2 distance on each matching hit.
 2. Read the persisted segment records and the original build task from etcd.
    A held build must be InProgress with no published system entry. Once
    published, the task key must disappear and the segment summary must match
@@ -96,29 +111,34 @@ each returning one row.
 3. Expect three physical rows on the original L1 and one on the replacement
    row's L1. Validate the manifest objects, column groups, PK statistics
    (type, bounds and Bloom membership) and the unchanged original data and
-   stats references. A Bloom miss for a stored key fails the test. False
+   stats references. Snapshot the replacement L1 before releasing the original
+   build and compare both segments' data, stats and existing index file digests
+   after publication and reload. A Bloom miss for a stored key fails the test. False
    positives are allowed.
 4. Decode persisted L0 deltas before release and compare both keys and timestamps with
    the mutation responses. Only two rows should remain visible. Check both
    unsorted L1 readers and repeat the user and storage checks after reload.
 
 These invariants assume the suite's single shard, V3 storage and disabled
-automatic compaction. A compaction that replaces a segment would invalidate
-the same-segment comparison.
+automatic compaction. A compaction that replaces a segment would invalidate the
+same-segment comparison.
 
 ## Running
 
-From the repository root, with the native build, etcd, MinIO and Pulsar available,
-run the package alone or run both failpoint suites with a shared fixture.
+From the repository root, with the native build, etcd, MinIO and Pulsar
+available, run the package alone or run both failpoint suites with a shared
+fixture.
 
 ```bash
 bash scripts/run_intergration_test.sh --package ./pklookup
 make integration-test-failpoint
 ```
 
-Only the private fixture build rewrites the PingCAP markers. The base integration
-target excludes the package. For the gate and fixture unit tests alone, run
+Only the private fixture build rewrites the PingCAP markers. The base
+integration target excludes the package. The collector is a separate Go package
+so unit-only shards do not prepare a MiniCluster binary. Run the gate,
+collector and fixture tests directly with
 
 ```bash
-go test -race -tags dynamic,test -gcflags="all=-N -l" -count=5 ./internal/util/pklookupfixture ./tests/integration/failpoint
+go test -race -tags dynamic,test -gcflags="all=-N -l" -count=5 ./internal/util/pklookupfixture/... ./tests/integration/failpoint
 ```

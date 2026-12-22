@@ -119,8 +119,8 @@ func attr(values []*common.KeyValue, key string) *common.AnyValue {
 	return nil
 }
 
-// Each probe uses a fresh trace ID. Other sealed segments can legitimately
-// contribute to the same query. A streaming-only retry permits no other calls.
+// Each probe uses a fresh trace ID. A two-segment probe can arrive in
+// separate batches. A streaming-only retry permits no other calls.
 func (c *Collector) matchesLocked(trace string, segment int64) []Read {
 	var matches []Read
 	for _, v := range c.calls[trace] {
@@ -186,7 +186,6 @@ func (c *Collector) await(ctx context.Context, trace string, segment int64) (Rea
 			}
 			c.mu.Unlock()
 		case 1:
-
 			c.mu.Unlock()
 			return matches[0], nil
 		default:
