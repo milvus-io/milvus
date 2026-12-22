@@ -22,6 +22,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	collector "go.opentelemetry.io/proto/otlp/collector/trace/v1"
@@ -127,4 +129,85 @@ func TestHandoffRequiresBothSegments(t *testing.T) {
 	require.True(t, allSealed([]*milvuspb.QuerySegmentInfo{next, old}, ids))
 	next.IsSorted = true
 	require.False(t, allSealed([]*milvuspb.QuerySegmentInfo{old, next}, ids))
+}
+
+func TestReadCollectorDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var c readCollector
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		want := observation{Node: 4, Segment: 7, Manifest: 2, Returned: 1, Path: "system_reader"}
+		go func() {
+			// Deliver after the last 100ms tick but before the deadline.
+			time.Sleep(14990 * time.Millisecond)
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.calls = map[string][]observation{"late": {want}}
+		}()
+		time.Sleep(time.Millisecond) // Keep the final tick just past the deadline.
+		got, err := c.await(ctx, "late", 7)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	})
+}
+
+func TestReadCollectorTracksBothSegments(t *testing.T) {
+	for _, duplicate := range []int64{7, 8} {
+		c := readCollector{calls: map[string][]observation{"q": {{Segment: 8}, {Segment: 7}}}}
+		for _, segment := range []int64{7, 8} {
+			_, err := c.await(t.Context(), "q", segment)
+			require.NoError(t, err)
+		}
+		require.Empty(t, c.ambiguousReads())
+		c.calls["q"] = append(c.calls["q"], observation{Segment: duplicate})
+		require.Len(t, c.ambiguousReads()["q"], 2)
+	}
+}
+
+func TestReadCollectorRequiresBothReadersOnOneTrace(t *testing.T) {
+	old := observation{Node: 4, Segment: 7, Manifest: 3, Returned: 1, Path: "system_reader"}
+	next := observation{Node: 4, Segment: 8, Manifest: 2, Returned: 1, Path: "system_reader"}
+	want := []observation{old, next}
+	badOld, badNext := old, next
+	badOld.Path, badNext.Path = "pk2offset", "pk2offset"
+	pending := badOld
+	pending.Manifest--
+	c := readCollector{calls: map[string][]observation{
+		"first":     {old, badNext},
+		"second":    {badOld, next},
+		"mixed":     {pending, badNext},
+		"held":      {next, pending},
+		"published": {next, old},
+		"partial":   {old},
+	}}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel() // Only use observations already available for this trace.
+	for _, trace := range []string{"first", "second", "mixed"} {
+		_, _, err := c.awaitProbe(ctx, trace, want, true)
+		require.ErrorContains(t, err, trace)
+	}
+	_, _, err := c.awaitProbe(ctx, "partial", want, true)
+	require.ErrorIs(t, err, context.Canceled)
+
+	_, ready, err := c.awaitProbe(ctx, "held", []observation{pending, next}, true)
+	require.NoError(t, err)
+	require.True(t, ready)
+	_, ready, err = c.awaitProbe(ctx, "held", want, true)
+	require.NoError(t, err)
+	require.False(t, ready)
+	_, _, err = c.awaitProbe(ctx, "held", want, false)
+	require.Error(t, err) // Reload requires both published readers immediately.
+	got, ready, err := c.awaitProbe(ctx, "published", want, false)
+	require.NoError(t, err)
+	require.True(t, ready)
+	require.Equal(t, want, got)
+	for _, wrong := range []observation{
+		{Node: 5, Segment: 8, Manifest: 2, Returned: 1, Path: "system_reader"},
+		{Node: 4, Segment: 8, Manifest: 1, Returned: 1, Path: "system_reader"},
+		{Node: 4, Segment: 8, Manifest: 2, Returned: 2, Path: "system_reader"},
+	} {
+		c.calls["wrong"] = []observation{old, wrong}
+		_, _, err := c.awaitProbe(ctx, "wrong", want, true)
+		require.Error(t, err)
+	}
 }

@@ -180,7 +180,7 @@ func (s *dispatchSuite) exerciseMutation(ctx context.Context, name string, pk in
 	next := s.waitLookup(ctx, name, pk, id)
 	s.Require().Contains(live, next.GetID())
 	if target != nil {
-		s.verifyRead(ctx, name, r, before, "F", "pk2offset", next.GetID())
+		s.verifyRead(ctx, name, r, before, "F", "pk2offset", next)
 		s.checkFilters(ctx, name, r)
 		s.Require().Equal(initial, s.verifyL1(ctx, r, pk, s.segment(name, id), []int64{10, 20, 30}, hit))
 		s.Require().True(time.Now().Before(target.Deadline))
@@ -204,8 +204,7 @@ func (s *dispatchSuite) exerciseMutation(ctx context.Context, name string, pk in
 			s.Require().NoError(merr.CheckRPCCall(status, err))
 			s.load(ctx, name)
 		}
-		s.verifyRead(ctx, name, r, old, phase, "system_reader")
-		s.verifyRead(ctx, name, r, next, phase, "system_reader")
+		s.verifyRead(ctx, name, r, old, phase, "system_reader", next)
 		s.checkFilters(ctx, name, r)
 		snapshot := s.verifyMutationStorage(ctx, name, r, pk, old, next, times)
 		s.Require().Equal(deltas, snapshot.deletes)

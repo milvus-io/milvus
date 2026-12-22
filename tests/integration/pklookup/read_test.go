@@ -18,7 +18,6 @@ package pklookup
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -31,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/tests/integration"
 )
@@ -186,60 +186,64 @@ func (s *dispatchSuite) queryRows(ctx context.Context, name string, r *readCase,
 	return trace
 }
 
-func (s *dispatchSuite) verifyRead(ctx context.Context, name string, r *readCase, seg *datapb.SegmentInfo, phase, path string, peers ...int64) {
-	id := seg.GetID()
-	var manifest struct {
-		Version int64 `json:"ver"`
+func (s *dispatchSuite) verifyRead(ctx context.Context, name string, r *readCase, seg *datapb.SegmentInfo, phase, path string, peers ...*datapb.SegmentInfo) {
+	nodes := s.Cluster.GetAllQueryNodes()
+	s.Require().Len(nodes, 1)
+	var ids []int64
+	var want []observation
+	for i, current := range append([]*datapb.SegmentInfo{seg}, peers...) {
+		manifest, err := storagev2.ParseManifestPath(current.GetManifestPath())
+		s.Require().NoError(err)
+		s.Require().Positive(manifest.ManifestVersion, current.GetManifestPath())
+		reader := path
+		if i > 0 {
+			// The replacement lookup publishes independently of the held build.
+			reader = "system_reader"
+		}
+		rows := int64(r.rows)
+		if r.stage == deleted {
+			// Only key 30 survives on the original L1. The new L1 owns key 10.
+			rows = 1
+		}
+		ids = append(ids, current.GetID())
+		want = append(want, observation{
+			Node: nodes[0].GetNodeID(), Segment: current.GetID(),
+			Manifest: manifest.ManifestVersion, Path: reader, Returned: rows,
+		})
 	}
-	s.Require().NoError(json.Unmarshal([]byte(seg.GetManifestPath()), &manifest))
-	s.Require().Positive(manifest.Version)
-	expected := append([]int64{id}, peers...)
 	s.Require().Eventually(func() bool {
 		info, err := s.Cluster.MilvusClient.GetQuerySegmentInfo(ctx, &milvuspb.GetQuerySegmentInfoRequest{CollectionName: name})
-		return merr.CheckRPCCall(info, err) == nil && allSealed(info.GetInfos(), expected)
-	}, 45*time.Second, 300*time.Millisecond, "unsorted segments %v unavailable for %s", expected, phase)
-	s.verifyProbe(ctx, name, r, seg, phase, path, manifest.Version, fullReadLimit)
+		return merr.CheckRPCCall(info, err) == nil && allSealed(info.GetInfos(), ids)
+	}, 45*time.Second, 300*time.Millisecond, "unsorted segments %v unavailable for %s", ids, phase)
+	s.verifyProbe(ctx, name, r, phase, want, fullReadLimit)
 	if r.rows == 3 && r.stage == originalRows {
-		// The first two physical keys are 30 and 10. Both readers must
-		// truncate in PK order and return 10 and 20 with their own fields.
-		s.verifyProbe(ctx, name, r, seg, phase, path, manifest.Version, 2)
+		// Check native truncation before Proxy reduction as well as keys 10 and 20.
+		want[0].Returned = 2
+		s.verifyProbe(ctx, name, r, phase, want, 2)
 	}
 }
 
-func (s *dispatchSuite) verifyProbe(ctx context.Context, name string, r *readCase, seg *datapb.SegmentInfo, phase, path string, version int64, limit int) {
-	id := seg.GetID()
+func (s *dispatchSuite) verifyProbe(ctx context.Context, name string, r *readCase, phase string, want []observation, limit int) {
 	streams := s.Cluster.GetAllStreamingNodes()
 	s.Require().Len(streams, 1)
 	deadline := time.Now().Add(time.Minute)
 	for {
 		trace := s.queryRows(ctx, name, r, limit)
 		wait, cancel := context.WithTimeout(ctx, 15*time.Second)
-		obs, err := s.reads.await(wait, trace, id)
+		got, ready, err := s.reads.awaitProbe(wait, trace, want, phase != "Reload")
 		cancel()
-		// The old growing view may still serve a request after the coordinator
-		// reports a sealed segment. Allow the full export window for any QN span.
-		// Retry only a confirmed SN-only call, never missing or ambiguous traces.
-		if err != nil && (phase == "F" || phase == "Baseline") && time.Now().Before(deadline) &&
+		// A single growing segment can still serve the initial query during
+		// propagation. Never retry a missing segment on a two-segment probe.
+		if err != nil && len(want) == 1 && (phase == "F" || phase == "Baseline") && time.Now().Before(deadline) &&
 			s.reads.fromStreamingOnly(trace, streams[0].GetNodeID()) {
 			s.T().Logf("handoff trace=%s SN=%d rows verified, waiting for sealed read", trace, streams[0].GetNodeID())
 			continue
 		}
 		s.Require().NoError(err)
-		s.T().Logf("%s trace=%s limit=%d DataCoord dataVersion=%d manifest=%d FindFirstN=%+v", phase, trace, limit, seg.GetDataVersion(), version, obs)
-		nodes := s.Cluster.GetAllQueryNodes()
-		s.Require().Len(nodes, 1)
-		s.Require().Equal(nodes[0].GetNodeID(), obs.Node)
-		s.Require().Positive(obs.Manifest)
-		if limit < r.rows {
-			// Proxy also truncates results, so check the native result before reduction.
-			s.Require().EqualValues(limit, obs.Returned, trace)
-		}
-		if obs.Path == path && obs.Manifest == version {
+		s.T().Logf("%s trace=%s limit=%d FindFirstN=%+v", phase, trace, limit, got)
+		if ready {
 			return
 		}
-		// Only the old F view is admissible while the published manifest
-		// propagates. Never let a reload supply the first proof of I.
-		s.Require().True((phase == "I" || phase == "Baseline") && obs.Path == "pk2offset" && obs.Manifest < version && time.Now().Before(deadline),
-			"wanted %s at manifest %d, observed %+v", path, version, obs)
+		s.Require().True(time.Now().Before(deadline), "waiting for %+v, observed %+v", want, got)
 	}
 }

@@ -42,10 +42,15 @@ type observation struct {
 	Path                                        string
 }
 
+type probeKey struct {
+	trace   string
+	segment int64 // Zero requires a streaming-only retry to remain the sole call.
+}
+
 type readCollector struct {
 	mu             sync.Mutex
 	calls          map[string][]observation
-	checked        map[string]int64 // trace -> probed segment, or zero for a streaming-only retry
+	checked        map[probeKey]struct{}
 	batches, spans int
 	lastError      error
 }
@@ -132,18 +137,18 @@ func (c *readCollector) matchesLocked(trace string, segment int64) []observation
 
 func (c *readCollector) rememberLocked(trace string, segment int64) {
 	if c.checked == nil {
-		c.checked = make(map[string]int64)
+		c.checked = make(map[probeKey]struct{})
 	}
-	c.checked[trace] = segment
+	c.checked[probeKey{trace: trace, segment: segment}] = struct{}{}
 }
 
 func (c *readCollector) ambiguousReads() map[string][]observation {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	bad := make(map[string][]observation)
-	for trace, segment := range c.checked {
-		if matches := c.matchesLocked(trace, segment); len(matches) != 1 {
-			bad[trace] = matches
+	for key := range c.checked {
+		if matches := c.matchesLocked(key.trace, key.segment); len(matches) != 1 {
+			bad[key.trace] = append(bad[key.trace], matches...)
 		}
 	}
 	return bad
@@ -155,24 +160,52 @@ func (c *readCollector) await(ctx context.Context, trace string, segment int64) 
 	for {
 		c.mu.Lock()
 		matches := c.matchesLocked(trace, segment)
-		if len(matches) == 1 {
+		switch len(matches) {
+		case 0:
+			if err := ctx.Err(); err != nil {
+				defer c.mu.Unlock()
+				return observation{}, fmt.Errorf("missing Find Limit Pk for trace %s segment %d: %w (batches=%d native spans=%d decode error=%v observed=%v)", trace, segment, err, c.batches, c.spans, c.lastError, c.calls[trace])
+			}
+			c.mu.Unlock()
+		case 1:
 			c.rememberLocked(trace, segment)
-		}
-		c.mu.Unlock()
-		if len(matches) == 1 {
+			c.mu.Unlock()
 			return matches[0], nil
-		}
-		if len(matches) > 1 {
+		default:
+			c.mu.Unlock()
 			return observation{}, fmt.Errorf("ambiguous reads for %s: %v", trace, matches)
 		}
 		select {
 		case <-ctx.Done():
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			return observation{}, fmt.Errorf("missing Find Limit Pk for trace %s segment %d: %w (batches=%d native spans=%d decode error=%v observed=%v)", trace, segment, ctx.Err(), c.batches, c.spans, c.lastError, c.calls[trace])
+			// Inspect the last partial polling interval under the same lock.
 		case <-ticker.C:
 		}
 	}
+}
+
+// All segments must match on one request. An older fallback may require a
+// fresh query, but it must never hide an invalid result on another segment.
+func (c *readCollector) awaitProbe(ctx context.Context, trace string, want []observation, allowOlder bool) ([]observation, bool, error) {
+	got := make([]observation, 0, len(want))
+	ready := true
+	for _, expected := range want {
+		obs, err := c.await(ctx, trace, expected.Segment)
+		if err != nil {
+			return nil, false, err
+		}
+		got = append(got, obs)
+		if obs.Node == expected.Node && obs.Returned == expected.Returned {
+			if obs.Path == expected.Path && obs.Manifest == expected.Manifest {
+				continue
+			}
+			if allowOlder && expected.Path == "system_reader" && obs.Path == "pk2offset" && obs.Manifest > 0 && obs.Manifest < expected.Manifest {
+				ready = false
+				continue
+			}
+		}
+		return nil, false, fmt.Errorf("trace %s: expected %+v, observed %+v", trace, expected, obs)
+	}
+	return got, ready, nil
 }
 
 func (c *readCollector) fromStreamingOnly(trace string, node int64) bool {

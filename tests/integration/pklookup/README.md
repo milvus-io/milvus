@@ -47,13 +47,14 @@ The suite starts a loopback OTLP/HTTP receiver. Each query has its own trace
 ID. Segcore annotates the sampled `Find Limit Pk` span after the operator
 completes. For the same unsorted segment, the test requires `pk2offset` in
 the held phase and `system_reader` after publication and reload. It checks
-the QueryNode ID and manifest revision on every probe. An older fallback
-view may remain visible briefly during propagation. Every retry must still
-return the correct rows. Reload cannot supply the first reader observation.
+the QueryNode ID, manifest revision and native row count for each segment.
+The receiver checks pending spans once more at the export deadline. An older
+fallback view may remain visible briefly during propagation. Each retry
+must return the correct rows and validate all segments on its own trace.
+Reload cannot supply the first reader observation.
 After cluster shutdown, the receiver drains in-flight requests and rechecks
-each accepted trace. A late second span for the probed segment fails the
-suite, as does any extra span for a streaming-only retry. Other sealed
-segments in the same query may each report their own span.
+each accepted trace. A late second span for any probed segment fails the
+suite, as does any extra span for a streaming-only retry.
 
 The test requires a native build from this checkout, including the span
 attributes. The test fixture reuses that build. It needs neither an external
@@ -79,8 +80,11 @@ for each baseline and held case. The baseline leaves the gate unarmed and waits
 for a published reader before DML. In the held case, the original segment
 must serve a fallback read both before DML and after the second flush.
 Before that second probe, the replacement row's lookup must publish independently
-and both segment IDs must appear sealed in one coordinator response. The test
-still requires an actual QueryNode trace for the original segment.
+and both segment IDs must appear sealed in one coordinator response. One
+Strong query must then show the original L1 using `pk2offset` for key 30 and
+the replacement L1 using `system_reader` for key 10. After publication and
+again after reload, both readers must use `system_reader` on the same trace,
+each returning one row.
 
 1. Establish the old token, revision and color filters on key 10. Upsert 10
    with a new vector, token, revision and color. Delete 20 and preserve 30.
