@@ -324,6 +324,8 @@ func TestGetIndexedSegmentsMultiPhysicalIndexAndSameBuildIDPrecedence(t *testing
 		numIndexes int
 	}{
 		{name: "linear_path_4_indexes", numIndexes: 4},
+		{name: "boundary_linear_16_indexes", numIndexes: summaryLinearScanThreshold},
+		{name: "boundary_map_17_indexes", numIndexes: summaryLinearScanThreshold + 1},
 		{name: "map_path_above_threshold", numIndexes: summaryLinearScanThreshold + 4},
 	}
 

@@ -717,6 +717,17 @@ func (t *compactionTrigger) Stop() {
 	t.closeWorkDone()
 }
 
+func (t *compactionTrigger) isCollectionStillCreated(collID UniqueID, requireMetaStoreEntry bool) bool {
+	if t.meta == nil || t.meta.MetaStore == nil {
+		return true
+	}
+	latest := t.meta.GetCollection(collID)
+	if latest == nil {
+		return !requireMetaStoreEntry
+	}
+	return latest.IsCreated()
+}
+
 func (t *compactionTrigger) getCollection(ctx context.Context, collectionID UniqueID) (*meta.CollectionInfo, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
@@ -914,7 +925,7 @@ func (t *compactionTrigger) handleSignal(signal *CompactionSignal) error {
 				// Check local MetaStore snapshot before calling handler.GetCollection so
 				// collections deleted or no longer Created between batches skip immediately
 				// without triggering GetCollection's retry backoff loop.
-				if rawColl := t.meta.GetCollection(collID); rawColl == nil || !rawColl.IsCreated() {
+				if !t.isCollectionStillCreated(collID, true) {
 					markProcessed(collID)
 					continue
 				}
@@ -930,6 +941,13 @@ func (t *compactionTrigger) handleSignal(signal *CompactionSignal) error {
 						t.restoreDirtyCollections(targetColls[idx:idx+1], dirtySet)
 					}
 					log.Warn(ctx, "get collection info failed, skip handling compaction", mlog.FieldCollectionID(collID), mlog.Err(err))
+					markProcessed(collID)
+					continue
+				}
+				// Re-check after GetCollection to close the TOCTOU window where the
+				// collection transitioned to Dropping or was removed between pre-check
+				// and GetCollection/preparation.
+				if coll == nil || !coll.IsCreated() || !t.isCollectionStillCreated(collID, true) {
 					markProcessed(collID)
 					continue
 				}
@@ -957,7 +975,7 @@ func (t *compactionTrigger) handleSignal(signal *CompactionSignal) error {
 						t.commitFallbackProgress(&plan, processed)
 						return nil
 					}
-					groupEnqueued, stoppedByFull, err := t.planAndEnqueueGroup(ctx, signal, coll, group, inspectorFull)
+					groupEnqueued, stoppedByFull, err := t.planAndEnqueueGroup(ctx, signal, coll, group, inspectorFull, true)
 					if groupEnqueued {
 						enqueued = true
 					}
@@ -1023,6 +1041,12 @@ func (t *compactionTrigger) handleSignal(signal *CompactionSignal) error {
 			}
 			continue
 		}
+		if coll == nil || !coll.IsCreated() || !t.isCollectionStillCreated(group.CollectionID, false) {
+			if signal.CollectionID != 0 {
+				return nil
+			}
+			continue
+		}
 
 		if !signal.IsForce && !policy.IsCollectionAutoCompactionEnabled(coll) {
 			groupLog.RatedInfo(ctx, rate.Limit(20), "collection auto compaction disabled")
@@ -1034,7 +1058,7 @@ func (t *compactionTrigger) handleSignal(signal *CompactionSignal) error {
 			continue
 		}
 
-		groupEnqueued, stoppedByFull, err := t.planAndEnqueueGroup(ctx, signal, coll, group, inspectorFull)
+		groupEnqueued, stoppedByFull, err := t.planAndEnqueueGroup(ctx, signal, coll, group, inspectorFull, false)
 		if groupEnqueued {
 			enqueued = true
 		}
@@ -1057,7 +1081,11 @@ func (t *compactionTrigger) planAndEnqueueGroup(
 	coll *meta.CollectionInfo,
 	group meta.ChanPartSegments,
 	inspectorFull func() bool,
+	requireMetaStoreEntry bool,
 ) (bool, bool, error) {
+	if coll == nil || !coll.IsCreated() || !t.isCollectionStillCreated(coll.ID, requireMetaStoreEntry) {
+		return false, false, nil
+	}
 	log := mlog.WithLazy(
 		mlog.Int64("group.partitionID", group.PartitionID),
 		mlog.String("group.channel", group.ChannelName),
@@ -1071,6 +1099,9 @@ func (t *compactionTrigger) planAndEnqueueGroup(
 	}
 	if len(group.Segments) == 0 {
 		log.Debug(ctx, "the number of candidate segments is 0, skip to generate compaction plan")
+		return false, false, nil
+	}
+	if !t.isCollectionStillCreated(coll.ID, requireMetaStoreEntry) {
 		return false, false, nil
 	}
 
@@ -1093,6 +1124,9 @@ func (t *compactionTrigger) planAndEnqueueGroup(
 		}
 		if inspectorFull() {
 			return enqueued, true, nil
+		}
+		if !t.isCollectionStillCreated(coll.ID, requireMetaStoreEntry) {
+			return enqueued, false, nil
 		}
 		inputSegmentIDs := lo.Map(bucket.segments, func(s *meta.SegmentInfo, _ int) int64 { return s.GetID() })
 

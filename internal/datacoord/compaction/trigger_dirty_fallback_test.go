@@ -584,40 +584,270 @@ func TestCompactionTriggerCrossBatchDeletedCollectionsSkipGetCollection(t *testi
 	tr.dirtyMu.Unlock()
 	assert.True(t, coll2StillDirty, "real preparation error on live Created collection must keep dirty mark")
 
-	// End-to-end work() loop check: deleted collections in fallbackIDs must not block
-	// a subsequent manual compaction signal, and concurrent RemoveCollection stays race-free.
-	mu.Lock()
-	failPrepColl2 = false
-	mu.Unlock()
-	for collID := int64(100); collID < 120; collID++ {
-		store.PutCollection(&meta.CollectionInfo{
+	// End-to-end work() loop check:
+	// - Batch 1 covers live collections [1..20].
+	// - Batch 2 covers 19 deleted collections [100..118] plus live collection [200].
+	// - Assert EVERY deleted ID in Batch 2 has zero handler.GetCollection calls.
+	// - Use a barrier inside Batch 2 so a manual compaction signal for live collection 1
+	//   is confirmed queued on manualSignals WHILE the global scan is actively executing,
+	//   and verify the manual task is enqueued with the exact triggerID.
+	pt.Save(pt.DataCoordCfg.CompactionFullFallbackInterval.Key, "120") // 2 batches of 20 for 40 collections
+	liveStore := metacache.NewMetaStore(nil)
+	liveSegs := meta.NewSegmentsInfo(liveStore)
+	liveMeta := &meta.Meta{MetaStore: liveStore, Segments: liveSegs}
+	addCompactableSegments := func(segsInfo *meta.SegmentsInfo, collID, segBase int64) {
+		for i := int64(0); i < 12; i++ {
+			segsInfo.SetSegment(segBase+i, meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID:            segBase + i,
+				CollectionID:  collID,
+				PartitionID:   collID * 10,
+				InsertChannel: "ch-" + strconv.FormatInt(collID, 10),
+				State:         commonpb.SegmentState_Flushed,
+				Level:         datapb.SegmentLevel_L1,
+				IsSorted:      true,
+				NumOfRows:     100,
+				MaxRowNum:     100000,
+				Binlogs: []*datapb.FieldBinlog{
+					{Binlogs: []*datapb.Binlog{{EntriesNum: 100, LogPath: "p", LogSize: 1024, MemorySize: 1024}}},
+				},
+			}))
+		}
+	}
+	for collID := int64(1); collID <= 20; collID++ {
+		liveStore.PutCollection(&meta.CollectionInfo{
 			ID:     collID,
 			State:  etcdpb.CollectionState_CollectionCreated,
 			Schema: &schemapb.CollectionSchema{Name: "c"},
 		})
 	}
-	trLive := NewCompactionTrigger(mt, nil, &recordingInspector{}, alloc, handler, index.NewTestVersionManager())
+	for collID := int64(100); collID <= 118; collID++ {
+		liveStore.PutCollection(&meta.CollectionInfo{
+			ID:     collID,
+			State:  etcdpb.CollectionState_CollectionCreated,
+			Schema: &schemapb.CollectionSchema{Name: "c"},
+		})
+	}
+	liveStore.PutCollection(&meta.CollectionInfo{
+		ID:     200,
+		State:  etcdpb.CollectionState_CollectionCreated,
+		Schema: &schemapb.CollectionSchema{Name: "c"},
+	})
+	addCompactableSegments(liveSegs, 1, 10000)
+
+	var liveMu sync.Mutex
+	liveCalls := make([]int64, 0)
+	inBatch2Live := make(chan struct{})
+	releaseBatch2Live := make(chan struct{})
+	var blockOn200Once sync.Once
+	liveHandler := newFuncHandler(t, func(_ context.Context, collID UniqueID) (*meta.CollectionInfo, error) {
+		liveMu.Lock()
+		liveCalls = append(liveCalls, collID)
+		liveMu.Unlock()
+		if collID == 200 {
+			blockOn200Once.Do(func() {
+				close(inBatch2Live)
+				<-releaseBatch2Live
+			})
+		}
+		coll := liveMeta.GetCollection(collID)
+		if coll == nil {
+			return nil, merr.WrapErrCollectionNotFound(collID)
+		}
+		return coll, nil
+	})
+	liveInsp := &recordingInspector{}
+	trLive := NewCompactionTrigger(liveMeta, nil, liveInsp, alloc, liveHandler, index.NewTestVersionManager())
 	trLive.fallbackMinBatch = 20
 	trLive.Start()
 	defer trLive.Stop()
 
-	// Seed fallbackIDs with a first global tick, then remove all 100..119 concurrently with work().
+	// Seed fallbackIDs [1..20, 100..118, 200] with Batch 1 ([1..20]).
 	_, err := trLive.TriggerCompaction(context.Background(), NewCompactionSignal().WithWaitResult(true))
 	require.NoError(t, err)
-	for collID := int64(100); collID < 120; collID++ {
-		store.RemoveCollection(collID)
+
+	// Delete ALL 19 collections in Batch 2 ([100..118]) before Batch 2 executes.
+	for collID := int64(100); collID <= 118; collID++ {
+		liveStore.RemoveCollection(collID)
 	}
-	resetCalls()
-	_, err = trLive.TriggerCompaction(context.Background(), NewCompactionSignal().WithWaitResult(true))
-	require.NoError(t, err)
-	for _, calledID := range snapshotCalls() {
-		assert.NotContains(t, []int64{100, 101, 102, 119}, calledID, "deleted cross-batch ID must not call GetCollection")
+	liveMu.Lock()
+	liveCalls = liveCalls[:0]
+	liveMu.Unlock()
+
+	// Launch Batch 2 global scan; it will skip all 19 deleted IDs and block on live coll 200.
+	globalDone := make(chan error, 1)
+	go func() {
+		_, gErr := trLive.TriggerCompaction(context.Background(), NewCompactionSignal().WithWaitResult(true))
+		globalDone <- gErr
+	}()
+
+	select {
+	case <-inBatch2Live:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for batch 2 global scan to reach live collection 200")
 	}
 
+	// Enqueue manual compaction on collection 1 WHILE Batch 2 global scan is actively running.
+	type manualRes struct {
+		triggerID UniqueID
+		err       error
+	}
+	manualDone := make(chan manualRes, 1)
 	manualCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, err = trLive.TriggerCompaction(manualCtx, NewCompactionSignal().WithCollectionID(6).WithIsForce(true).WithWaitResult(true))
-	require.NoError(t, err, "manual compaction signal must proceed without being stalled by deleted collections")
+	go func() {
+		sigID, mErr := trLive.TriggerCompaction(manualCtx, NewCompactionSignal().WithCollectionID(1).WithIsForce(true).WithWaitResult(true))
+		manualDone <- manualRes{triggerID: sigID, err: mErr}
+	}()
+
+	// Confirm manual signal is queued in manualSignals before releasing the global scan.
+	require.Eventually(t, func() bool {
+		return len(trLive.manualSignals) == 1
+	}, 2*time.Second, time.Millisecond, "manual signal must queue while global scan is actively executing")
+	close(releaseBatch2Live)
+
+	require.NoError(t, <-globalDone)
+	mRes := <-manualDone
+	require.NoError(t, mRes.err, "manual compaction signal must succeed promptly after global scan")
+	require.Greater(t, mRes.triggerID, int64(0))
+
+	liveMu.Lock()
+	batch2Calls := append([]int64(nil), liveCalls...)
+	liveMu.Unlock()
+	for collID := int64(100); collID <= 118; collID++ {
+		assert.NotContains(t, batch2Calls, collID, "deleted batch-2 collection %d must not invoke GetCollection", collID)
+	}
+	assert.Contains(t, batch2Calls, int64(200))
+
+	liveInsp.mu.Lock()
+	foundManual := false
+	for _, task := range liveInsp.tasks {
+		if task.GetTriggerID() == mRes.triggerID && task.GetCollectionID() == 1 {
+			foundManual = true
+			break
+		}
+	}
+	liveInsp.mu.Unlock()
+	assert.True(t, foundManual, "manual compaction task with triggerID %d must be enqueued for collection 1", mRes.triggerID)
+}
+
+func TestCompactionTriggerDroppingTOCTOUBetweenPrecheckAndGetCollection(t *testing.T) {
+	pt := paramtable.Get()
+	pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "false")
+	pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
+	pt.Save(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key, "true")
+	pt.Save(pt.DataCoordCfg.MixCompactionTriggerInterval.Key, "60")
+	pt.Save(pt.DataCoordCfg.CompactionFullFallbackInterval.Key, "60")
+	defer func() {
+		pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
+		pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
+		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key)
+		pt.Reset(pt.DataCoordCfg.MixCompactionTriggerInterval.Key)
+		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackInterval.Key)
+	}()
+
+	addCompactableSegments := func(segs *meta.SegmentsInfo, collID, segBase int64) {
+		for i := int64(0); i < 12; i++ {
+			segs.SetSegment(segBase+i, meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID:            segBase + i,
+				CollectionID:  collID,
+				PartitionID:   collID * 10,
+				InsertChannel: "ch-" + strconv.FormatInt(collID, 10),
+				State:         commonpb.SegmentState_Flushed,
+				Level:         datapb.SegmentLevel_L1,
+				IsSorted:      true,
+				NumOfRows:     100,
+				MaxRowNum:     100000,
+				Binlogs: []*datapb.FieldBinlog{
+					{Binlogs: []*datapb.Binlog{{EntriesNum: 100, LogPath: "p", LogSize: 1024, MemorySize: 1024}}},
+				},
+			}))
+		}
+	}
+
+	for _, returnStaleCreated := range []bool{false, true} {
+		name := "GetCollection_observes_Dropping"
+		if returnStaleCreated {
+			name = "Dropping_published_after_stale_Created_returned"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := metacache.NewMetaStore(nil)
+			segs := meta.NewSegmentsInfo(store)
+			mt := &meta.Meta{MetaStore: store, Segments: segs}
+			for _, collID := range []int64{1, 2} {
+				store.PutCollection(&meta.CollectionInfo{
+					ID:     collID,
+					State:  etcdpb.CollectionState_CollectionCreated,
+					Schema: &schemapb.CollectionSchema{Name: "c"},
+				})
+				addCompactableSegments(segs, collID, collID*100)
+			}
+
+			enteredGetColl1 := make(chan struct{})
+			releaseGetColl1 := make(chan struct{})
+			var once sync.Once
+			handler := newFuncHandler(t, func(_ context.Context, collID UniqueID) (*meta.CollectionInfo, error) {
+				if collID == 1 {
+					staleCreated := mt.GetCollection(collID)
+					once.Do(func() {
+						close(enteredGetColl1)
+						<-releaseGetColl1
+					})
+					if returnStaleCreated {
+						return staleCreated, nil
+					}
+				}
+				return mt.GetCollection(collID), nil
+			})
+			insp := &recordingInspector{}
+			_, alloc := newIncrementingRootCoordAllocator(t)
+			tr := NewCompactionTrigger(mt, nil, insp, alloc, handler, index.NewTestVersionManager())
+			tr.fallbackMinBatch = 2
+
+			// Run global tick in background; after pre-check passes for coll 1, publish Dropping concurrently.
+			done := make(chan error, 1)
+			go func() {
+				done <- tr.handleSignal(NewCompactionSignal())
+			}()
+
+			select {
+			case <-enteredGetColl1:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for coll 1 to pass pre-check and enter GetCollection")
+			}
+
+			store.PutCollection(&meta.CollectionInfo{
+				ID:     1,
+				State:  etcdpb.CollectionState_CollectionDropping,
+				Schema: &schemapb.CollectionSchema{Name: "c"},
+			})
+			close(releaseGetColl1)
+
+			require.NoError(t, <-done)
+			// Sweep must complete cleanly (cursor advanced past both coll 1 and coll 2).
+			assert.Equal(t, 0, tr.fallbackCursor)
+			assert.Nil(t, tr.fallbackIDs)
+
+			// Coll 1 must not be left dirty and must NOT have any compaction task enqueued.
+			tr.dirtyMu.Lock()
+			_, has1 := tr.dirtyColls[1]
+			tr.dirtyMu.Unlock()
+			assert.False(t, has1, "Dropping collection must not remain dirty")
+
+			insp.mu.Lock()
+			coll1Tasks, coll2Tasks := 0, 0
+			for _, task := range insp.tasks {
+				switch task.GetCollectionID() {
+				case 1:
+					coll1Tasks++
+				case 2:
+					coll2Tasks++
+				}
+			}
+			insp.mu.Unlock()
+			assert.Zero(t, coll1Tasks, "Dropping collection must never have compaction tasks planned or enqueued")
+			assert.Greater(t, coll2Tasks, 0, "subsequent live Created collection must continue planning and enqueueing")
+		})
+	}
 }
 
 func TestCompactionTriggerIndexReadinessRelaxationWakesWithoutFallback(t *testing.T) {
