@@ -80,6 +80,11 @@ func (queue *IndexTaskQueue) utFull() bool {
 	return int64(queue.unissuedTasks.Len()) >= queue.maxTaskNum
 }
 
+func isStrictMemoryAdmissionTask(t Task) bool {
+	st, ok := t.(interface{ StrictMemoryAdmission() bool })
+	return ok && st.StrictMemoryAdmission()
+}
+
 func (queue *IndexTaskQueue) addUnissuedTask(t Task) error {
 	queue.utLock.Lock()
 	defer queue.utLock.Unlock()
@@ -90,15 +95,28 @@ func (queue *IndexTaskQueue) addUnissuedTask(t Task) error {
 	slots := max(t.GetSlot(), 0)
 	res := t.GetResource()
 	memory := queue.sched.capacity().Memory
+	strict := isStrictMemoryAdmissionTask(t)
 	full := queue.queuedMemory >= memory || res.Memory > memory-queue.queuedMemory
 	// Bound waiting work separately from execution. An empty queue accepts one
-	// oversized task so it can eventually run alone.
-	if queue.utFull() || (!queue.utEmpty() && full) {
+	// oversized task so it can eventually run alone, except strict-memory tasks
+	// which fail immediately when remaining DataNode memory is insufficient.
+	if queue.utFull() || (!strict && !queue.utEmpty() && full) {
 		return merr.Wrap(merr.ErrServiceResourceInsufficient, "index task queue is full")
 	}
 	// Register the immutable price before making queued work visible. Its
 	// execution owns this booking until cleanup finishes.
 	queue.sched.resourceMu.Lock()
+	if strict {
+		var booked int64
+		for _, exec := range queue.sched.executions {
+			booked += exec.resource.Memory
+		}
+		avail := memory - booked
+		if res.Memory > avail {
+			queue.sched.resourceMu.Unlock()
+			return merr.WrapErrServiceMemoryLimitExceeded(float32(res.Memory), float32(max(avail, 0)), "insufficient DataNode memory for Analyze task")
+		}
+	}
 	queue.sched.executions[t] = &taskExecution{task: t, resource: res, slots: slots}
 	queue.sched.resourceMu.Unlock()
 	if index, ok := t.(*indexBuildTask); ok {
@@ -149,13 +167,40 @@ func (queue *IndexTaskQueue) PopUnissuedTask(allowVector bool) Task {
 	queue.sched.resourceMu.Lock()
 	defer queue.sched.resourceMu.Unlock()
 	available := queue.sched.availableExecutionMemoryLocked()
+	var (
+		strictAvailable int64
+		strictResolved  bool
+	)
+	resolveStrictAvailable := func() int64 {
+		if !strictResolved {
+			if available != math.MaxInt64 {
+				strictAvailable = available
+			} else {
+				strictAvailable = queue.sched.strictAvailableExecutionMemoryLocked()
+			}
+			strictResolved = true
+		}
+		return strictAvailable
+	}
 	for item := queue.unissuedTasks.Front(); item != nil; item = item.Next() {
 		t := item.Value.(Task)
 		if queue.sched.ctx.Err() == nil && t.Ctx().Err() == nil {
 			if t.IsVectorIndex() && !allowVector {
 				continue
 			}
-			if !queue.sched.acquireResourcesLocked(t, available) {
+			if isStrictMemoryAdmissionTask(t) {
+				strictAvail := resolveStrictAvailable()
+				exec := queue.sched.executions[t]
+				if exec.resource.Memory > strictAvail {
+					exec.memoryExceededErr = merr.WrapErrServiceMemoryLimitExceeded(
+						float32(exec.resource.Memory),
+						float32(max(strictAvail, 0)),
+						"insufficient DataNode execution memory for Analyze task",
+					)
+				} else if !queue.sched.acquireResourcesLocked(t, strictAvail) {
+					continue
+				}
+			} else if !queue.sched.acquireResourcesLocked(t, available) {
 				if t.IsVectorIndex() {
 					// Later vectors cannot bypass the first blocked vector.
 					allowVector = false
@@ -303,6 +348,16 @@ func (sched *TaskScheduler) availableExecutionMemoryLocked() int64 {
 	return sched.capacity().Memory - used
 }
 
+func (sched *TaskScheduler) strictAvailableExecutionMemoryLocked() int64 {
+	var used int64
+	for _, exec := range sched.executions {
+		if exec.admitted {
+			used += exec.resource.Memory
+		}
+	}
+	return sched.capacity().Memory - used
+}
+
 func (sched *TaskScheduler) acquireResourcesLocked(t Task, available int64) bool {
 	sched.removeCanceledTasks()
 	if t.Ctx().Err() != nil {
@@ -346,6 +401,8 @@ func (sched *TaskScheduler) releaseResources(task Task) {
 func getStateFromError(err error) indexpb.JobState {
 	if errors.Is(err, errCancel) {
 		return indexpb.JobState_JobStateRetry
+	} else if errors.Is(err, merr.ErrServiceMemoryLimitExceeded) {
+		return indexpb.JobState_JobStateFailed
 	} else if errors.Is(err, merr.ErrIoKeyNotFound) || errors.Is(err, merr.ErrSegcoreUnsupported) ||
 		errors.Is(err, merr.ErrDataIntegrity) || merr.IsSegcoreDataFormatBroken(err) {
 		// NoSuchKey, unsupported, malformed persisted data, or meta that disagrees
@@ -387,16 +444,17 @@ func indexAttemptOutcome(err error, state indexpb.JobState) string {
 }
 
 type taskExecution struct {
-	resource    taskcommon.Resource // immutable accepted booking
-	slots       int64
-	admitted    bool // protected by resourceMu
-	active      bool // protected by resourceMu
-	task        Task
-	indexTask   *indexBuildTask
-	buildEndMs  int64
-	buildTimeMs int64
-	stopCancel  func() bool
-	onFinish    func()
+	resource          taskcommon.Resource // immutable accepted booking
+	slots             int64
+	admitted          bool // protected by resourceMu
+	active            bool // protected by resourceMu
+	memoryExceededErr error
+	task              Task
+	indexTask         *indexBuildTask
+	buildEndMs        int64
+	buildTimeMs       int64
+	stopCancel        func() bool
+	onFinish          func()
 }
 
 func (sched *TaskScheduler) beginTask(t Task) *taskExecution {
@@ -526,6 +584,10 @@ func (sched *TaskScheduler) indexBuildLoop() {
 				break
 			}
 			exec := sched.beginTask(t)
+			if exec.memoryExceededErr != nil {
+				sched.finishTask(exec, exec.memoryExceededErr)
+				continue
+			}
 			if t.Ctx().Err() != nil {
 				sched.finishTask(exec, errCancel)
 				continue
