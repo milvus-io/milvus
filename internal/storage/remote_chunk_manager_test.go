@@ -385,20 +385,6 @@ func TestRemoteChunkManagerBulkRemoveConfigAndFallbackHTTP(t *testing.T) {
 				_, _ = io.WriteString(w, `<Error><Code>MethodNotAllowed</Code><Message>method not allowed</Message></Error>`)
 			},
 		},
-		{
-			name: "HTTP 200 OK without Deleted entries falls back to individual DELETE",
-			bulkResp: func(w http.ResponseWriter) {
-				w.Header().Set("Content-Type", "application/xml")
-				w.WriteHeader(http.StatusOK)
-				_, _ = io.WriteString(w, `<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"></DeleteResult>`)
-			},
-		},
-		{
-			name: "HTTP 200 OK with empty body falls back to individual DELETE",
-			bulkResp: func(w http.ResponseWriter) {
-				w.WriteHeader(http.StatusOK)
-			},
-		},
 	}
 
 	for _, tc := range fallbackCases {
@@ -429,6 +415,102 @@ func TestRemoteChunkManagerBulkRemoveConfigAndFallbackHTTP(t *testing.T) {
 			}
 			assert.EqualValues(t, 1, bulkCalls.Load())
 			assert.ElementsMatch(t, []string{"a", "b"}, individualDeletes)
+		})
+	}
+
+	ambiguousHTTP200Cases := []struct {
+		name     string
+		bulkResp func(w http.ResponseWriter)
+	}{
+		{
+			name: "HTTP 200 OK empty DeleteResult",
+			bulkResp: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"></DeleteResult>`)
+			},
+		},
+		{
+			name: "HTTP 200 OK empty body",
+			bulkResp: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusOK)
+			},
+		},
+	}
+
+	for _, tc := range ambiguousHTTP200Cases {
+		t.Run(tc.name+" fails closed when enableBulkRemove is true and succeeds when false", func(t *testing.T) {
+			var bulkCalls atomic.Int32
+			var mu sync.Mutex
+			var individualDeletes []string
+			mcm := newTestMinioRemoteChunkManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+					bulkCalls.Add(1)
+					tc.bulkResp(w)
+				case r.Method == http.MethodDelete:
+					mu.Lock()
+					individualDeletes = append(individualDeletes, strings.TrimPrefix(r.URL.Path, "/bucket/"))
+					mu.Unlock()
+					// Exercise isDeleteSucceededWithOK (HTTP 200 on single DELETE).
+					w.WriteHeader(http.StatusOK)
+				default:
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+
+			require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+			results := mcm.MultiRemoveWithResult(context.Background(), []string{"a", "b"})
+			require.Len(t, results, 2)
+			for _, r := range results {
+				assert.Error(t, r.Err)
+				assert.NotErrorIs(t, r.Err, errBulkRemoveUnsupported)
+			}
+			assert.EqualValues(t, 1, bulkCalls.Load())
+			assert.Empty(t, individualDeletes, "ambiguous HTTP 200 must fail closed without auto-fallback")
+
+			// Operators on non-standard S3 endpoints can disable bulk remove dynamically.
+			require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "false"))
+			defer func() {
+				require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+			}()
+			results = mcm.MultiRemoveWithResult(context.Background(), []string{"a", "b"})
+			require.Len(t, results, 2)
+			for _, r := range results {
+				assert.NoError(t, r.Err)
+			}
+			assert.EqualValues(t, 1, bulkCalls.Load())
+			assert.ElementsMatch(t, []string{"a", "b"}, individualDeletes)
+		})
+	}
+
+	for _, code := range []string{"InvalidArgument", "NoSuchVersion"} {
+		t.Run("HTTP 200 OK DeleteResult with all keys "+code+" fails closed without fallback", func(t *testing.T) {
+			require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+			var individualCalls atomic.Int32
+			mcm := newTestMinioRemoteChunkManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusOK)
+					_, _ = fmt.Fprintf(w,
+						`<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Error><Key>a</Key><Code>%s</Code><Message>rejected</Message></Error><Error><Key>b</Key><Code>%s</Code><Message>rejected</Message></Error></DeleteResult>`,
+						code, code)
+				case r.Method == http.MethodDelete:
+					individualCalls.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+
+			results := mcm.MultiRemoveWithResult(context.Background(), []string{"a", "b"})
+			require.Len(t, results, 2)
+			for _, r := range results {
+				assert.Error(t, r.Err)
+				assert.NotErrorIs(t, r.Err, errBulkRemoveUnsupported)
+			}
+			assert.Zero(t, individualCalls.Load(), "minio-go filtered per-key errors must fail closed without fallback")
 		})
 	}
 
@@ -490,32 +572,66 @@ func TestRemoteChunkManagerBulkRemoveConfigAndFallbackHTTP(t *testing.T) {
 		assert.Zero(t, individualCalls.Load())
 	})
 
-	t.Run("mixed 200 OK DeleteResult preserves per-key errors and fails missing key closed without fallback", func(t *testing.T) {
-		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
-		var individualCalls atomic.Int32
-		mcm := newTestMinioRemoteChunkManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch {
-			case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
-				w.Header().Set("Content-Type", "application/xml")
-				w.WriteHeader(http.StatusOK)
-				_, _ = io.WriteString(w, `<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Deleted><Key>a</Key></Deleted><Error><Key>b</Key><Code>MethodNotAllowed</Code><Message>method not allowed</Message></Error><Error><Key>c</Key><Code>AccessDenied</Code><Message>access denied</Message></Error></DeleteResult>`)
-			case r.Method == http.MethodDelete:
-				individualCalls.Add(1)
-				w.WriteHeader(http.StatusNoContent)
-			default:
-				w.WriteHeader(http.StatusBadRequest)
-			}
-		}))
+	for _, perKeyCode := range []string{"MethodNotAllowed", "NotImplemented"} {
+		t.Run("mixed 200 OK DeleteResult with per-key "+perKeyCode+" preserves per-key errors and fails missing key closed without fallback", func(t *testing.T) {
+			require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+			var individualCalls atomic.Int32
+			mcm := newTestMinioRemoteChunkManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusOK)
+					_, _ = fmt.Fprintf(w,
+						`<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Deleted><Key>a</Key></Deleted><Error><Key>b</Key><Code>%s</Code><Message>per-key error</Message></Error><Error><Key>c</Key><Code>AccessDenied</Code><Message>access denied</Message></Error></DeleteResult>`,
+						perKeyCode)
+				case r.Method == http.MethodDelete:
+					individualCalls.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
 
-		results := mcm.MultiRemoveWithResult(context.Background(), []string{"a", "b", "c", "d"})
-		require.Len(t, results, 4)
-		assert.NoError(t, results[0].Err)
-		assert.ErrorIs(t, results[1].Err, merr.ErrIoFailed)
-		assert.NotErrorIs(t, results[1].Err, errBulkRemoveUnsupported)
-		assert.ErrorIs(t, results[2].Err, merr.ErrIoPermissionDenied)
-		assert.ErrorIs(t, results[3].Err, merr.ErrIoFailed)
-		assert.Zero(t, individualCalls.Load(), "mixed 200 DeleteResult must never trigger individual DELETE fallback")
-	})
+			results := mcm.MultiRemoveWithResult(context.Background(), []string{"a", "b", "c", "d"})
+			require.Len(t, results, 4)
+			assert.NoError(t, results[0].Err)
+			assert.ErrorIs(t, results[1].Err, merr.ErrIoFailed)
+			assert.NotErrorIs(t, results[1].Err, errBulkRemoveUnsupported)
+			assert.ErrorIs(t, results[2].Err, merr.ErrIoPermissionDenied)
+			assert.ErrorIs(t, results[3].Err, merr.ErrIoFailed)
+			assert.Zero(t, individualCalls.Load(), "mixed 200 DeleteResult must never trigger individual DELETE fallback")
+		})
+	}
+
+	for _, statusCode := range []int{http.StatusNotFound, http.StatusInternalServerError} {
+		t.Run(fmt.Sprintf("request-level HTTP %d with NoSuchKey fails closed and is never treated as success", statusCode), func(t *testing.T) {
+			require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+			var individualCalls atomic.Int32
+			mcm := newTestMinioRemoteChunkManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(statusCode)
+					_, _ = io.WriteString(w, `<Error><Code>NoSuchKey</Code><Message>request-level not found</Message></Error>`)
+				case r.Method == http.MethodDelete:
+					individualCalls.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+
+			results := mcm.MultiRemoveWithResult(context.Background(), []string{"a", "b"})
+			require.Len(t, results, 2)
+			for _, r := range results {
+				assert.Error(t, r.Err, "request-level NoSuchKey must never be treated as deleted")
+				assert.ErrorIs(t, r.Err, merr.ErrIoFailed)
+				assert.NotErrorIs(t, r.Err, merr.ErrIoKeyNotFound)
+				assert.NotErrorIs(t, r.Err, errBulkRemoveUnsupported)
+			}
+			assert.Zero(t, individualCalls.Load())
+		})
+	}
 
 	for _, code := range []string{"NotImplemented", "MethodNotAllowed"} {
 		t.Run("HTTP 500 with "+code+" fails closed without fallback", func(t *testing.T) {
@@ -605,6 +721,71 @@ func TestRemoteChunkManagerBulkRemoveConfigAndFallbackHTTP(t *testing.T) {
 			assert.NotErrorIs(t, r.Err, errBulkRemoveUnsupported)
 		}
 		assert.Zero(t, individualCalls.Load(), "truncated XML must fail closed without individual DELETE fallback")
+	})
+
+	t.Run("truncated mid-UTF-8 HTTP 200 with Content-Length mismatch fails closed without fallback", func(t *testing.T) {
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+		var individualCalls atomic.Int32
+		mcm := newTestMinioRemoteChunkManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					t.Error("expected http.Hijacker")
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				conn, bufrw, err := hj.Hijack()
+				if err != nil {
+					return
+				}
+				_, _ = bufrw.WriteString("HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: 200\r\nConnection: close\r\n\r\n")
+				_, _ = bufrw.Write([]byte("<DeleteResult><Deleted><Key>\xe4"))
+				_ = bufrw.Flush()
+				_ = conn.Close()
+			case r.Method == http.MethodDelete:
+				individualCalls.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		}))
+
+		results := mcm.MultiRemoveWithResult(context.Background(), []string{"a", "b"})
+		require.Len(t, results, 2)
+		for _, r := range results {
+			assert.Error(t, r.Err)
+			assert.NotErrorIs(t, r.Err, errBulkRemoveUnsupported)
+		}
+		assert.Zero(t, individualCalls.Load(), "truncated mid-UTF-8 body must fail closed without fallback")
+	})
+
+	t.Run("truncated mid-UTF-8 HTTP 200 with exact Content-Length fails closed without fallback", func(t *testing.T) {
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+		var individualCalls atomic.Int32
+		payload := []byte("<DeleteResult><Deleted><Key>\xe4")
+		mcm := newTestMinioRemoteChunkManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+				w.Header().Set("Content-Type", "application/xml")
+				w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(payload)
+			case r.Method == http.MethodDelete:
+				individualCalls.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		}))
+
+		results := mcm.MultiRemoveWithResult(context.Background(), []string{"a", "b"})
+		require.Len(t, results, 2)
+		for _, r := range results {
+			assert.Error(t, r.Err)
+			assert.NotErrorIs(t, r.Err, errBulkRemoveUnsupported)
+		}
+		assert.Zero(t, individualCalls.Load(), "mid-UTF-8 XML syntax error must fail closed without fallback")
 	})
 }
 

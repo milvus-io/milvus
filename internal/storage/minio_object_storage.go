@@ -18,10 +18,8 @@ package storage
 
 import (
 	"context"
-	"encoding/xml"
 	"io"
 	"net/http"
-	"strings"
 
 	"github.com/cockroachdb/errors"
 	"github.com/minio/minio-go/v7"
@@ -149,11 +147,10 @@ func isDeleteSucceededWithOK(err error) bool {
 	return minio.ToErrorResponse(err).StatusCode == http.StatusOK
 }
 
-// errBulkRemoveUnsupported signals that the S3 Multi-Delete endpoint is not
-// supported (request-level HTTP 501/405) or returned a non-standard/unusable
-// HTTP 200 response with zero per-object outcomes, so RemoteChunkManager may
-// safely fall back to bounded individual deletes.
-var errBulkRemoveUnsupported = errors.New("bulk remove unsupported or unusable response")
+// errBulkRemoveUnsupported signals that the S3 Multi-Delete endpoint explicitly
+// rejected the request with HTTP 501 Not Implemented or 405 Method Not Allowed,
+// so RemoteChunkManager may safely fall back to bounded individual deletes.
+var errBulkRemoveUnsupported = errors.New("bulk remove unsupported")
 
 // isBulkDeleteUnsupportedStatus reports whether a request-level S3 Multi-Delete
 // error explicitly returned HTTP 501 Not Implemented or 405 Method Not Allowed.
@@ -166,27 +163,6 @@ func isBulkDeleteUnsupportedStatus(err error) bool {
 	errResp := minio.ToErrorResponse(err)
 	return errResp.StatusCode == http.StatusNotImplemented ||
 		errResp.StatusCode == http.StatusMethodNotAllowed
-}
-
-// isBulkResponseNonTruncatedDecodeError reports whether a request-level decode
-// failure indicates an empty (io.EOF) or complete non-XML HTTP 200 body rather
-// than a truncated stream (io.ErrUnexpectedEOF or premature-EOF XML syntax error).
-func isBulkResponseNonTruncatedDecodeError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, io.ErrUnexpectedEOF) {
-		return false
-	}
-	if errors.Is(err, io.EOF) {
-		return true
-	}
-	var syntaxErr *xml.SyntaxError
-	if errors.As(err, &syntaxErr) {
-		return !strings.Contains(strings.ToLower(syntaxErr.Msg), "unexpected eof")
-	}
-	var unmarshalErr xml.UnmarshalError
-	return errors.As(err, &unmarshalErr)
 }
 
 // RemoveObjects removes objects with the S3 Multi-Delete API and returns one
@@ -226,33 +202,20 @@ func (minioObjectStorage *MinioObjectStorage) RemoveObjects(ctx context.Context,
 	}()
 
 	resolved := make([]bool, len(objectNames))
-	resolvedCount := 0
 	var batchErr error
 	unsupportedBulk := false
 	nonFallbackBatchErr := false
-	xmlDecodeOnlyErr := false
-	hasHTTPStatusErr := false
 	resultCh := minioObjectStorage.RemoveObjectsWithResult(ctx, bucketName, objects, minio.RemoveObjectsOptions{})
 	for result := range resultCh {
 		if result.ObjectName == "" {
 			if result.Err != nil {
-				errResp := minio.ToErrorResponse(result.Err)
 				switch {
 				case isBulkDeleteUnsupportedStatus(result.Err):
 					unsupportedBulk = true
-					hasHTTPStatusErr = true
 					batchErr = merr.Combine(batchErr, objectstorage.ToMilvusIoError(bucketName, result.Err))
-				case errResp.StatusCode != 0 || errResp.Code != "":
-					nonFallbackBatchErr = true
-					hasHTTPStatusErr = true
-					batchErr = merr.Combine(batchErr, objectstorage.ToMilvusIoError(bucketName, result.Err))
-				case isBulkResponseNonTruncatedDecodeError(result.Err):
-					xmlDecodeOnlyErr = true
-					// Avoid polluting an already-captured HTTP error (e.g., 503/403/500)
+				case errors.Is(result.Err, io.EOF) && batchErr != nil:
+					// Avoid polluting an already-captured request error (e.g., 503/403/500/501/405)
 					// with the trailing EOF minio-go emits when decoding an empty/consumed body.
-					if !hasHTTPStatusErr {
-						batchErr = merr.Combine(batchErr, objectstorage.ToMilvusIoError(bucketName, result.Err))
-					}
 				default:
 					nonFallbackBatchErr = true
 					batchErr = merr.Combine(batchErr, objectstorage.ToMilvusIoError(bucketName, result.Err))
@@ -271,22 +234,18 @@ func (minioObjectStorage *MinioObjectStorage) RemoveObjects(ctx context.Context,
 		}
 		mappedErr := objectstorage.ToMilvusIoError(result.ObjectName, result.Err)
 		for _, index := range indexes {
-			if !resolved[index] {
-				resolved[index] = true
-				resolvedCount++
-			}
+			resolved[index] = true
 			if mappedErr != nil {
 				results[index].Err = merr.Combine(results[index].Err, mappedErr)
 			}
 		}
 	}
 
-	canFallback := ctx.Err() == nil && !nonFallbackBatchErr && (unsupportedBulk || (resolvedCount == 0 && (batchErr == nil || xmlDecodeOnlyErr)))
-	if canFallback {
+	if ctx.Err() == nil && unsupportedBulk && !nonFallbackBatchErr {
 		for i := range results {
 			if !resolved[i] || results[i].Err != nil {
 				results[i].Err = merr.WrapErrIoFailedErr(errBulkRemoveUnsupported,
-					"bulk remove unsupported or returned unusable response for %s", results[i].Path)
+					"bulk remove unsupported for %s", results[i].Path)
 			}
 		}
 		return results
@@ -295,7 +254,14 @@ func (minioObjectStorage *MinioObjectStorage) RemoveObjects(ctx context.Context,
 	for i := range results {
 		switch {
 		case batchErr != nil:
-			results[i].Err = merr.Wrapf(batchErr, "bulk remove result is unknown for %s", results[i].Path)
+			// Never propagate a request-level ErrIoKeyNotFound (e.g., HTTP 404/500
+			// with <Code>NoSuchKey</Code>) as a per-key ErrIoKeyNotFound, which
+			// callers treat as an already-deleted object.
+			if errors.Is(batchErr, merr.ErrIoKeyNotFound) {
+				results[i].Err = merr.WrapErrIoFailedMsg("bulk remove request failed for %s: %v", results[i].Path, batchErr)
+			} else {
+				results[i].Err = merr.Wrapf(batchErr, "bulk remove result is unknown for %s", results[i].Path)
+			}
 		case resolved[i]:
 		case ctx.Err() != nil:
 			results[i].Err = objectstorage.ToMilvusIoError(results[i].Path, ctx.Err())

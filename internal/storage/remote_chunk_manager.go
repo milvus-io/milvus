@@ -395,9 +395,9 @@ func (mcm *RemoteChunkManager) WaitDeleteRateLimit(ctx context.Context, n int) e
 // MultiRemoveWithResult deletes objects and returns exactly one result per
 // input key. Object stores with a native bulk API use it when enabled by
 // configuration, and automatically fall back to bounded individual deletes
-// when the endpoint reports HTTP 501/405 or an unusable zero-outcome response.
-// Transient throttling, permission, network, and cancellation errors fail
-// closed without triggering individual-delete storms.
+// only when the endpoint explicitly reports request-level HTTP 501/405.
+// Ambiguous HTTP 200 responses, throttling, permission, network, and
+// cancellation errors fail closed without triggering individual-delete storms.
 func (mcm *RemoteChunkManager) MultiRemoveWithResult(ctx context.Context, keys []string) []RemoveResult {
 	if len(keys) == 0 {
 		return make([]RemoveResult, 0)
@@ -434,7 +434,7 @@ func (mcm *RemoteChunkManager) MultiRemoveWithResult(ctx context.Context, keys [
 		}
 
 		if len(fallbackKeys) > 0 {
-			mlog.RatedWarn(ctx, 10, "bulk object remove unsupported or unusable response, falling back to individual deletes",
+			mlog.RatedWarn(ctx, 10, "bulk object remove unsupported (HTTP 501/405), falling back to individual deletes",
 				mlog.String("bucket", mcm.bucketName), mlog.Int("keyCount", len(fallbackKeys)))
 			fallbackResults := mcm.multiRemoveIndividually(ctx, fallbackKeys)
 			for idx, origPos := range fallbackIndices {
@@ -450,6 +450,7 @@ func (mcm *RemoteChunkManager) MultiRemoveWithResult(ctx context.Context, keys [
 			}
 			metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.TotalLabel).Add(float64(bulkHandled))
 			var success, canceled, failed int
+			var firstFailErr error
 			for i := range chunkResults {
 				if _, fellBack := fallbackSet[i]; fellBack {
 					continue
@@ -464,7 +465,14 @@ func (mcm *RemoteChunkManager) MultiRemoveWithResult(ctx context.Context, keys [
 					canceled++
 				default:
 					failed++
+					if firstFailErr == nil {
+						firstFailErr = chunkResults[i].Err
+					}
 				}
+			}
+			if failed == bulkHandled && canceled == 0 {
+				mlog.RatedWarn(ctx, 10, "bulk object remove failed for entire batch; for non-standard S3 endpoints set dataCoord.gc.batchDelete.enableBulkRemove=false",
+					mlog.String("bucket", mcm.bucketName), mlog.Int("keyCount", bulkHandled), mlog.Err(firstFailErr))
 			}
 			metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.SuccessLabel).Add(float64(success))
 			metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.CancelLabel).Add(float64(canceled))

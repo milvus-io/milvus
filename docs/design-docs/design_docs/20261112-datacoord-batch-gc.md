@@ -61,11 +61,15 @@ is acknowledged; a resumed sweep can retry candidates skipped while paused.
 S3/MinIO uses the SDK's Multi-Delete API when
 `dataCoord.gc.batchDelete.enableBulkRemove` is true (default), with at most
 1000 unique objects per request, and automatically falls back to bounded
-individual deletes (with a rate-limited warning) on request-level HTTP 501/405
-or non-truncated unusable zero-outcome HTTP 200 responses while failing closed
-without fallback on per-key errors, HTTP 500, truncated responses, throttling
-(503/429), permission (403), network, or cancellation errors. Other backends
-(or when `enableBulkRemove` is false) use bounded individual deletes.
+individual deletes (with a rate-limited warning) strictly on request-level HTTP
+`501 Not Implemented` or `405 Method Not Allowed`. Ambiguous HTTP `200`
+empty/unparseable/truncated responses, per-key errors, HTTP `500`, request-level
+`NoSuchKey`, throttling (`503`/`429`), permission (`403`), network, and
+cancellation errors fail closed without fallback; operators on non-standard S3
+endpoints that return non-conforming HTTP `200` bulk responses can dynamically
+disable bulk deletion via `dataCoord.gc.batchDelete.enableBulkRemove=false`
+without restarting DataCoord. Other backends (or when `enableBulkRemove` is
+false) use bounded individual deletes.
 `dataCoord.gc.batchDelete.maxDeleteKeysPerSec` (default `2000`, `0` unlimited)
 paces batch, fallback, and non-bulk remote delete key throughput. Each requested path has an
 outcome: NotFound is success; missing, unknown or failed results retain its
