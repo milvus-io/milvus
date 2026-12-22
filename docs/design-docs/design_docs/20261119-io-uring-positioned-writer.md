@@ -1,8 +1,7 @@
-# Asynchronous positioned writes for QueryNode loads
+# Asynchronous file writes for QueryNode loads
 
-QueryNode loads index slices and materializes file-backed chunks at known
-offsets. A writer can submit independent ranges concurrently while the loader
-retains their source buffers. The two backends share range validation, direct
+QueryNode uses one `FileWriter` for sequential streams and known-size files.
+The two backends share range validation, direct
 I/O alignment, [write rate admission](20261117-async-local-write-admission.md)
 and error handling.
 
@@ -31,15 +30,26 @@ may lose the submitting priority.
 
 ## File lifecycle
 
+The caller chooses the layout when opening the file.
+
+- With no declared size, serialize `WriteAsync` calls on the file. The writer
+  buffers partial blocks and submits each block at the number of bytes already
+  written. Only a completed block advances the offset. A failed append prevents
+  further writes and a successful finish. Synchronous callers use `Write` and
+  `Finish` with the same pinned backend.
+- With a declared size, including zero, use `WriteAtAsync` for disjoint ranges
+  or `WriteChunkAsync` for a complete chunk. These writers allocate no sequential
+  buffer. The caller keeps each source alive through completion.
+
 1. Prepare the directory on the selected worker. Open the file through the
    selected backend. Cancellation before submission leaves an existing file
    untouched. A successful open transfers cleanup responsibility to the target.
-2. Write disjoint ranges. Each task owns any direct-I/O alignment buffer and
+2. Write sequential blocks or disjoint ranges. Each task owns any direct-I/O alignment buffer and
    borrows its descriptor and input until completion. Individual submissions
    are capped at 64 MiB. Short writes advance the offset and buffer. EINTR
    retries the remaining bytes without another rate charge.
 3. Join all started writes. Index files can contain holes, so truncate them
-   to the declared length. A chunk plan writes every byte and needs truncation
+   to the declared length. A sequential stream or chunk plan needs truncation
    only if direct I/O padded its tail. When buffered writeback is enabled,
    the pool calls `fdatasync` on its worker. The native path awaits
    `IORING_OP_FSYNC` with `IORING_FSYNC_DATASYNC` before mapping or closing.
@@ -53,8 +63,8 @@ may lose the submitting priority.
    including an error, consumes the descriptor. If submission failed before
    acceptance the destructor still owns the descriptor.
 
-The loaders await file preparation, writes and finish. Native positioned
-writes and mmap chunk finalization bypass the local pool. Directory operations,
+Native sequential and positioned writes and mmap chunk finalization bypass
+the local pool. Directory operations,
 mapping and necessary truncation remain synchronous.
 Other users of the pool include local reads and third-party index operations.
 
@@ -73,7 +83,7 @@ stay alive through finalization. The plan exposes contiguous byte ranges
 directly and assembles mixed ranges, booleans, zeros and legacy ARRAY rows
 on demand.
 
-`PositionedFileWriter` checks the plan against the declared file size before
+`FileWriter` checks the plan against the declared file size before
 writing blocks of up to 1 MiB. A pool worker writes the blocks inline. For
 multi-block plans, io_uring uses two workers. Each claims its next block
 when its previous write completes. A worker borrows contiguous bytes when

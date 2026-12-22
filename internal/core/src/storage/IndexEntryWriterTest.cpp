@@ -2319,7 +2319,7 @@ TEST_F(IndexEntryEncryptedV3Test, PositionedConsumerReleasesBeforeFutureGet) {
         auto reader = IndexEntryReader::Open(
             CreateInputStream(path), GetFileSize(path), 100);
         const auto local = GetRootPath() + "/positioned_consumer.bin";
-        PositionedFileWriter writer(local, size, io::Priority::LOW);
+        FileWriter writer(local, size, io::Priority::LOW);
         std::atomic<size_t> writes{0};
         std::atomic<bool> caller_wrote{false};
         budget.SetCapacityBytes(1);
@@ -2481,10 +2481,10 @@ TEST_F(IndexEntryWriterV3Test,
     auto reader =
         IndexEntryReader::Open(CreateInputStream(path), GetFileSize(path));
     const auto local = GetRootPath() + "/positioned_concat.bin";
-    PositionedFileWriter writer(local,
-                                first.size() + second.size(),
-                                io::Priority::LOW,
-                                FileWriter::WriteMode::BUFFERED);
+    FileWriter writer(local,
+                      first.size() + second.size(),
+                      io::Priority::LOW,
+                      FileWriter::WriteMode::BUFFERED);
     reader->ReadEntryStreamAt(
         "first", [&](size_t offset, const uint8_t* data, size_t len) {
             writer.WriteAt(offset, data, len);

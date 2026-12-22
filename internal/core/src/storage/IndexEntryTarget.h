@@ -102,7 +102,7 @@ struct IndexFileTarget {
     Cleanup() noexcept;
 
  private:
-    std::unique_ptr<PositionedFileWriter> writer_;
+    std::unique_ptr<FileWriter> writer_;
     bool finished_{false};
     bool committed_{false};
 };

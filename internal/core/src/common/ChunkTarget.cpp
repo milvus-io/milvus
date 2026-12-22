@@ -52,12 +52,12 @@ MmapChunkTarget::CreateAsync(std::string file_path,
         target->token_, co_await folly::coro::co_current_cancellation_token);
     target->file_writer_ = co_await folly::coro::co_withCancellation(
         token,
-        storage::PositionedFileWriter::OpenAsync(target->file_path_,
-                                                 cap,
-                                                 io_prio,
-                                                 std::nullopt,
-                                                 context.order,
-                                                 context.backend));
+        storage::FileWriter::OpenAsync(target->file_path_,
+                                       cap,
+                                       io_prio,
+                                       std::nullopt,
+                                       context.order,
+                                       context.backend));
     if (writeback_mode == MmapChunkWritebackMode::FdatasyncOnFinish) {
         target->file_writer_->SetFdatasyncOnFinish();
     }

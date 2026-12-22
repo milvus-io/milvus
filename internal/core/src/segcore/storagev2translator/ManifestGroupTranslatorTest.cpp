@@ -487,7 +487,7 @@ TEST_P(ManifestGroupTranslatorTest, TestScalarColumnGroup) {
     // ARRAY doubles the transient bytes. Adjacent cells that fit one
     // legacy read batch reuse the same pair of staging buffers.
     const int64_t scratch =
-        use_mmap ? storage::PositionedFileWriter::kMaxChunkBufferBytes : 0;
+        use_mmap ? storage::FileWriter::kMaxChunkBufferBytes : 0;
     const auto transient = 2 * expected_batch_bytes;
     const bool separate_batches =
         estimate_cids.size() > 1 &&
@@ -1518,8 +1518,7 @@ TEST_P(ManifestGroupTranslatorTest, AsyncOverheadBoundsWholeWindows) {
             const auto& config = *meta->loading_overhead_config;
             ASSERT_TRUE(config.memory.has_value());
             const int64_t staging =
-                GetParam() ? storage::PositionedFileWriter::kMaxChunkBufferBytes
-                           : 0;
+                GetParam() ? storage::FileWriter::kMaxChunkBufferBytes : 0;
             EXPECT_EQ(config.memory->max_runtime_unit,
                       std::min(memory_bound,
                                std::numeric_limits<int64_t>::max() - staging) +

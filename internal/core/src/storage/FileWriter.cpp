@@ -14,7 +14,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <cassert>
 #include <cstdlib>
 #include <errno.h>
 #include <fcntl.h>
@@ -115,35 +114,6 @@ PWriteAll(int fd, const void* data, size_t nbyte, size_t file_offset) {
     }
 
     return true;
-}
-
-void
-PositionedWriteWithRateLimit(int fd,
-                             const std::string& filename,
-                             io::WriteRateLimiter& rate_limiter,
-                             io::Priority priority,
-                             size_t alignment_bytes,
-                             const void* data,
-                             size_t nbyte,
-                             size_t file_offset,
-                             const folly::CancellationToken& token = {},
-                             io::WriteRateLimiter::WaitState* waits = nullptr) {
-    size_t bytes_to_write = nbyte;
-    io::WriteRateLimiter::WaitState local;
-    auto& wait_state = waits ? *waits : local;
-    while (bytes_to_write != 0) {
-        const auto allowed_bytes = rate_limiter.AcquireWithWait(
-            bytes_to_write, wait_state, alignment_bytes, priority, token);
-        if (!PWriteAll(fd, data, allowed_bytes, file_offset)) {
-            ThrowInfo(ErrorCode::FileWriteFailed,
-                      "Failed to write to file: {}, error: {}",
-                      filename,
-                      strerror(errno));
-        }
-        file_offset += allowed_bytes;
-        bytes_to_write -= allowed_bytes;
-        data = static_cast<const char*>(data) + allowed_bytes;
-    }
 }
 
 size_t
@@ -275,279 +245,42 @@ io::WriteRateLimiter::AcquireAsync(
 }
 
 FileWriter::FileWriter(std::string filename, io::Priority priority)
-    : filename_(std::move(filename)),
-      priority_(priority),
-      rate_limiter_(io::WriteRateLimiter::GetInstance()) {
-    // Capture both settings before allocating or opening the file.
-    size_t buf_size;
-    {
-        std::lock_guard lock(config_mutex_);
-        use_direct_io_ =
-            priority_ != io::Priority::HIGH && mode_ == WriteMode::DIRECT;
-        // Admission charges the same buffer size for every writer priority.
-        buf_size = buffer_size_;
-    }
-    AssertInfo(
-        buf_size != 0 && (buf_size % ALIGNMENT_BYTES) == 0,
-        "Buffer size must be greater than 0 and aligned to the alignment "
-        "size, buf_size: {}, alignment size: {}",
-        buf_size,
-        ALIGNMENT_BYTES);
-    capacity_ = buf_size;
-    aligned_buf_ = aligned_alloc(ALIGNMENT_BYTES, capacity_);
-    if (aligned_buf_ == nullptr) {
-        ThrowInfo(ErrorCode::MemAllocateFailed,
-                  "Failed to allocate aligned buffer of size {}",
-                  capacity_);
-    }
-
-    auto open_flags = O_CREAT | O_RDWR | O_TRUNC;
-    if (use_direct_io_) {
-#ifndef __APPLE__
-        open_flags |= O_DIRECT;
-#endif
-    }
-
-    fd_ = open(filename_.c_str(), open_flags, S_IRUSR | S_IWUSR);
-    if (fd_ == -1) {
-        Cleanup();
-        ThrowInfo(ErrorCode::FileCreateFailed,
-                  "Failed to open file: {}, error: {}",
-                  filename_,
-                  strerror(errno));
-    }
-
-#ifdef __APPLE__
-    if (use_direct_io_) {
-        auto ret = fcntl(fd_, F_NOCACHE, 1);
-        if (ret == -1) {
-            Cleanup();
-            ThrowInfo(ErrorCode::FileCreateFailed,
-                      "Failed to set F_NOCACHE on file: {}, error: {}",
-                      filename_,
-                      strerror(errno));
-        }
-    }
-#endif
+    : FileWriter(std::move(filename), std::nullopt, priority) {
 }
 
-FileWriter::~FileWriter() {
-    Cleanup();
-}
-
-void
-FileWriter::Cleanup() noexcept {
-    if (fd_ != -1) {
-        close(fd_);
-        fd_ = -1;
-    }
-    if (aligned_buf_ != nullptr) {
-        free(aligned_buf_);
-        aligned_buf_ = nullptr;
-    }
-}
-
-bool
-FileWriter::PositionedWrite(const void* data,
-                            size_t nbyte,
-                            size_t file_offset) {
-    return PWriteAll(fd_, data, nbyte, file_offset);
-}
-
-void
-FileWriter::PositionedWriteWithCheck(const void* data,
-                                     size_t nbyte,
-                                     size_t file_offset) {
-    size_t alignment_bytes = use_direct_io_ ? ALIGNMENT_BYTES : 1;
-    try {
-        PositionedWriteWithRateLimit(fd_,
-                                     filename_,
-                                     rate_limiter_,
-                                     priority_,
-                                     alignment_bytes,
-                                     data,
-                                     nbyte,
-                                     file_offset);
-    } catch (...) {
-        write_failed_ = true;
-        Cleanup();
-        throw;
-    }
-}
-
-void
-FileWriter::WriteInternal(const void* data, size_t nbyte) {
-    const char* src = static_cast<const char*>(data);
-    size_t left_size = nbyte;
-
-    // we should fill and handle the cached aligned buffer first
-    if (offset_ != 0) {
-        size_t cpy_size = capacity_ - offset_;
-        milvus::fastmem::FastMemcpy(
-            static_cast<char*>(aligned_buf_) + offset_, src, cpy_size);
-        PositionedWriteWithCheck(aligned_buf_, capacity_, file_size_);
-        file_size_ += capacity_;
-        left_size -= cpy_size;
-        src += cpy_size;
-        offset_ = 0;
-    }
-
-    // if the left data is aligned, we can just write it to the file and only save
-    // the tail to the aligned buffer it will save the time of memcpy
-    if (reinterpret_cast<uintptr_t>(src) % ALIGNMENT_BYTES == 0) {
-        size_t aligned_left_size = left_size & ~ALIGNMENT_MASK;
-        left_size -= aligned_left_size;
-        while (aligned_left_size != 0) {
-            size_t bytes_written = std::min(aligned_left_size, capacity_);
-            PositionedWriteWithCheck(src, bytes_written, file_size_);
-            file_size_ += bytes_written;
-            aligned_left_size -= bytes_written;
-            src += bytes_written;
-        }
-    }
-
-    // finally, handle the left unaligned data by the aligned buffer
-    while (left_size >= capacity_) {
-        size_t copy_size = capacity_ - offset_;
-        milvus::fastmem::FastMemcpy(
-            static_cast<char*>(aligned_buf_) + offset_, src, copy_size);
-        PositionedWriteWithCheck(aligned_buf_, capacity_, file_size_);
-        file_size_ += capacity_;
-        offset_ = 0;
-        left_size -= copy_size;
-        src += copy_size;
-    }
-
-    // save the tail to the aligned buffer
-    if (left_size > 0) {
-        milvus::fastmem::FastMemcpy(
-            static_cast<char*>(aligned_buf_) + offset_, src, left_size);
-        offset_ += left_size;
-        src += left_size;
-    }
-
-    assert(src == static_cast<const char*>(data) + nbyte);
-}
-
-void
-FileWriter::Write(const void* data, size_t nbyte) {
-    // a failed write (or a finished writer) has closed the file and freed
-    // aligned_buf_ but keeps capacity_/offset_, so the fast path below would
-    // copy into freed memory
-    AssertInfo(fd_ != -1, "File is not open: {}", filename_);
-
-    // if the data can fit in the aligned buffer, we can just copy it to the
-    // aligned buffer
-    if (nbyte <= capacity_ - offset_) {
-        const char* src = static_cast<const char*>(data);
-        milvus::fastmem::FastMemcpy(
-            static_cast<char*>(aligned_buf_) + offset_, src, nbyte);
-        offset_ += nbyte;
-        return;
-    }
-
-    WriteInternal(data, nbyte);
-}
-
-void
-FileWriter::FlushWithDirectIO() {
-    size_t nearest_aligned_offset =
-        (offset_ + ALIGNMENT_MASK) & ~ALIGNMENT_MASK;
-    memset(static_cast<char*>(aligned_buf_) + offset_,
-           0,
-           nearest_aligned_offset - offset_);
-    PositionedWriteWithCheck(aligned_buf_, nearest_aligned_offset, file_size_);
-    file_size_ += offset_;
-    // truncate the file to the actual size since the file written by the aligned
-    // buffer may be larger than the actual size
-    if (ftruncate(fd_, file_size_) != 0) {
-        write_failed_ = true;
-        Cleanup();
-        ThrowInfo(ErrorCode::FileWriteFailed,
-                  "Failed to truncate file: {}, error: {}",
-                  filename_,
-                  strerror(errno));
-    }
-    offset_ = 0;
-}
-
-void
-FileWriter::FlushWithBufferedIO() {
-    PositionedWriteWithCheck(aligned_buf_, offset_, file_size_);
-    file_size_ += offset_;
-    offset_ = 0;
-}
-
-size_t
-FileWriter::Finish() {
-    // after a failed write the data is lost, so neither flushing the buffered
-    // tail nor returning file_size_ as the finished size is valid. A writer
-    // whose close failed is still allowed through: its data was written and
-    // Finish() stays idempotent for it.
-    AssertInfo(!write_failed_,
-               "Cannot finish file {}: an earlier write to it failed",
-               filename_);
-
-    if (offset_ != 0) {
-        if (use_direct_io_) {
-            FlushWithDirectIO();
-        } else {
-            FlushWithBufferedIO();
-        }
-    }
-
-    // Detach before closing: even a failed close must not be retried by cleanup.
-    const auto fd = std::exchange(fd_, -1);
-    if (fd != -1 && close(fd) != 0) {
-        const auto saved_errno = errno;
-        Cleanup();
-        ThrowInfo(ErrorCode::FileWriteFailed,
-                  "Failed to close file: {}, error: {}",
-                  filename_,
-                  strerror(saved_errno));
-    }
-
-    // clean up the file writer
-    Cleanup();
-
-    // return the file size
-    return file_size_;
-}
-
-PositionedFileWriter::PositionedFileWriter(
-    std::string filename,
-    size_t file_size,
-    io::Priority priority,
-    std::optional<FileWriter::WriteMode> mode,
-    std::optional<LoadOrder> order,
-    AsyncFileIO::Backend backend)
-    : PositionedFileWriter(DeferredOpen{},
-                           std::move(filename),
-                           file_size,
-                           priority,
-                           mode,
-                           order,
-                           backend) {
+FileWriter::FileWriter(std::string filename,
+                       std::optional<size_t> file_size,
+                       io::Priority priority,
+                       std::optional<WriteMode> mode,
+                       std::optional<LoadOrder> order,
+                       AsyncFileIO::Backend backend)
+    : FileWriter(DeferredOpen{},
+                 std::move(filename),
+                 file_size,
+                 priority,
+                 mode,
+                 order,
+                 backend) {
     auto& io = AsyncFileIO::GetInstance(async_backend_);
     SetDescriptor(folly::coro::blockingWait(
         io.Open(filename_.c_str(), OpenFlags(), ResolveOrder(nullptr))));
 }
 
-folly::coro::Task<std::unique_ptr<PositionedFileWriter>>
-PositionedFileWriter::OpenAsync(std::string filename,
-                                size_t file_size,
-                                io::Priority priority,
-                                std::optional<FileWriter::WriteMode> mode,
-                                std::optional<LoadOrder> order,
-                                AsyncFileIO::Backend backend) {
-    auto writer = std::unique_ptr<PositionedFileWriter>(
-        new PositionedFileWriter(DeferredOpen{},
-                                 std::move(filename),
-                                 file_size,
-                                 priority,
-                                 mode,
-                                 order,
-                                 backend));
+folly::coro::Task<std::unique_ptr<FileWriter>>
+FileWriter::OpenAsync(std::string filename,
+                      std::optional<size_t> file_size,
+                      io::Priority priority,
+                      std::optional<WriteMode> mode,
+                      std::optional<LoadOrder> order,
+                      AsyncFileIO::Backend backend) {
+    auto writer =
+        std::unique_ptr<FileWriter>(new FileWriter(DeferredOpen{},
+                                                   std::move(filename),
+                                                   file_size,
+                                                   priority,
+                                                   mode,
+                                                   order,
+                                                   backend));
     auto& io = AsyncFileIO::GetInstance(writer->async_backend_);
     const auto load_order =
         writer->ResolveOrder(co_await folly::coro::co_current_executor);
@@ -564,20 +297,15 @@ PositionedFileWriter::OpenAsync(std::string filename,
     co_return writer;
 }
 
-PositionedFileWriter::PositionedFileWriter(
-    DeferredOpen,
-    std::string filename,
-    size_t file_size,
-    io::Priority priority,
-    std::optional<FileWriter::WriteMode> mode,
-    std::optional<LoadOrder> order,
-    AsyncFileIO::Backend backend)
+FileWriter::FileWriter(DeferredOpen,
+                       std::string filename,
+                       std::optional<size_t> file_size,
+                       io::Priority priority,
+                       std::optional<WriteMode> mode,
+                       std::optional<LoadOrder> order,
+                       AsyncFileIO::Backend backend)
     : filename_(std::move(filename)),
-      file_size_(file_size),
-      use_direct_io_(mode ? *mode == FileWriter::WriteMode::DIRECT
-                          : priority != io::Priority::HIGH &&
-                                FileWriter::GetMode() ==
-                                    FileWriter::WriteMode::DIRECT),
+      file_size_(file_size.value_or(0)),
       async_backend_(backend),
       order_(order),
       priority_(priority),
@@ -586,10 +314,20 @@ PositionedFileWriter::PositionedFileWriter(
         file_size_ <= static_cast<size_t>(std::numeric_limits<off_t>::max()),
         "Positioned file size exceeds off_t range: {}",
         file_size_);
+    {
+        std::lock_guard lock(config_mutex_);
+        use_direct_io_ =
+            mode ? *mode == WriteMode::DIRECT
+                 : priority != io::Priority::HIGH && mode_ == WriteMode::DIRECT;
+        if (!file_size)
+            capacity_ = buffer_size_;
+    }
+    if (capacity_ != 0)
+        buffer_ = AllocateAlignedBuffer(capacity_);
 }
 
 LoadOrder
-PositionedFileWriter::ResolveOrder(const folly::Executor* executor) const {
+FileWriter::ResolveOrder(const folly::Executor* executor) const {
     if (order_)
         return *order_;
     return GetLoadOrder(executor,
@@ -599,7 +337,7 @@ PositionedFileWriter::ResolveOrder(const folly::Executor* executor) const {
 }
 
 int
-PositionedFileWriter::OpenFlags() const {
+FileWriter::OpenFlags() const {
     auto open_flags = O_CREAT | O_RDWR | O_TRUNC;
     if (use_direct_io_) {
 #ifndef __APPLE__
@@ -611,7 +349,7 @@ PositionedFileWriter::OpenFlags() const {
 }
 
 void
-PositionedFileWriter::SetDescriptor(int result) {
+FileWriter::SetDescriptor(int result) {
     if (result < 0) {
         ThrowInfo(ErrorCode::FileCreateFailed,
                   "Failed to open file: {}, error: {}",
@@ -633,30 +371,114 @@ PositionedFileWriter::SetDescriptor(int result) {
 #endif
 }
 
-PositionedFileWriter::~PositionedFileWriter() {
+FileWriter::~FileWriter() {
     Cleanup();
 }
 
 void
-PositionedFileWriter::Cleanup() noexcept {
+FileWriter::Cleanup() noexcept {
+    buffer_.reset();
     if (fd_ != -1) {
         close(fd_);
         fd_ = -1;
     }
 }
 
+bool
+FileWriter::TryBuffer(const void* data, size_t size) {
+    AssertInfo(
+        capacity_ != 0, "Cannot append to a positioned file: {}", filename_);
+    AssertInfo(fd_ != -1 && !finished_, "File is not open: {}", filename_);
+    if (size == 0)
+        return true;
+    AssertInfo(
+        data != nullptr, "Cannot write null data to file: {}", filename_);
+    if (size > capacity_ - buffered_)
+        return false;
+    milvus::fastmem::FastMemcpy(
+        static_cast<char*>(buffer_.get()) + buffered_, data, size);
+    buffered_ += size;
+    return true;
+}
+
+void
+FileWriter::Write(const void* data, size_t size) {
+    if (!TryBuffer(data, size))
+        folly::coro::blockingWait(WriteAsync(data, size));
+}
+
+folly::coro::Task<void>
+FileWriter::WriteAsync(const void* data, size_t size) {
+    if ((co_await folly::coro::co_current_cancellation_token)
+            .isCancellationRequested())
+        ThrowInfo(ErrorCode::FollyCancel, "Append cancelled: {}", filename_);
+    if (TryBuffer(data, size))
+        co_return;
+
+    auto* src = static_cast<const char*>(data);
+    while (size != 0) {
+        // Borrow aligned blocks directly. Keep partial blocks across calls.
+        if (!buffered_ && size >= ALIGNMENT_BYTES &&
+            (reinterpret_cast<uintptr_t>(src) & ALIGNMENT_MASK) == 0) {
+            const auto bytes = std::min(capacity_, size & ~ALIGNMENT_MASK);
+            co_await AppendBlockAsync(src, bytes);
+            src += bytes;
+            size -= bytes;
+            continue;
+        }
+        const auto bytes = std::min(size, capacity_ - buffered_);
+        if (bytes) {
+            milvus::fastmem::FastMemcpy(
+                static_cast<char*>(buffer_.get()) + buffered_, src, bytes);
+            buffered_ += bytes;
+            src += bytes;
+            size -= bytes;
+        }
+        if (buffered_ == capacity_)
+            co_await AppendBlockAsync(buffer_.get(), buffered_);
+    }
+}
+
+folly::coro::Task<void>
+FileWriter::AppendBlockAsync(const void* data, size_t size) {
+    const auto bytes = use_direct_io_ ? RoundUpToAlignment(size) : size;
+    if (bytes > size)
+        memset(static_cast<char*>(buffer_.get()) + size, 0, bytes - size);
+    try {
+        AssertInfo(
+            bytes <= static_cast<size_t>(std::numeric_limits<off_t>::max()) -
+                         file_size_,
+            "Append exceeds off_t range: {}",
+            filename_);
+        const auto token = co_await folly::coro::co_current_cancellation_token;
+        if (UsingIoUring() || write_hook_for_test_) {
+            co_await WriteAllAsync(file_size_, data, bytes, token, nullptr);
+        } else {
+            WriteInline(file_size_, data, bytes, token);
+        }
+    } catch (...) {
+        // A partially written append cannot be retried at its original offset.
+        Cleanup();
+        throw;
+    }
+    file_size_ += size;
+    buffered_ = 0;
+}
+
 // Owns a direct-I/O bounce buffer only when the caller's bytes need padding
 // or alignment. The owning value lives through the synchronous/async write.
-struct PositionedFileWriter::PreparedWrite {
+struct FileWriter::PreparedWrite {
     const void* data;
     size_t size;
     AlignedBuffer buffer{nullptr, std::free};
 };
 
-PositionedFileWriter::PreparedWrite
-PositionedFileWriter::PrepareWrite(size_t file_offset,
-                                   const void* data,
-                                   size_t size) const {
+FileWriter::PreparedWrite
+FileWriter::PrepareWrite(size_t file_offset,
+                         const void* data,
+                         size_t size) const {
+    AssertInfo(
+        capacity_ == 0, "Cannot position a sequential write: {}", filename_);
     AssertInfo(!finished_, "Cannot write after Finish() has been called");
     AssertInfo(fd_ != -1, "File is not open: {}", filename_);
     if (size == 0) {
@@ -703,53 +525,79 @@ PositionedFileWriter::PrepareWrite(size_t file_offset,
 }
 
 void
-PositionedFileWriter::WriteAt(size_t file_offset,
-                              const void* data,
-                              size_t size,
-                              const folly::CancellationToken& token,
-                              io::WriteRateLimiter::WaitState* waits) {
-    // A synchronous pool caller may already own the only local worker.
+FileWriter::WriteAt(size_t file_offset,
+                    const void* data,
+                    size_t size,
+                    const folly::CancellationToken& token,
+                    io::WriteRateLimiter::WaitState* waits) {
     if (UsingIoUring()) {
         folly::coro::blockingWait(
             WriteAtAsync(file_offset, data, size, token, waits));
         return;
     }
     const auto write = PrepareWrite(file_offset, data, size);
-    PositionedWriteWithRateLimit(
-        fd_,
-        filename_,
-        rate_limiter_,
-        priority_,
-        use_direct_io_ ? FileWriter::ALIGNMENT_BYTES : 1,
-        write.data,
-        write.size,
-        file_offset,
-        token,
-        waits);
+    WriteInline(file_offset, write.data, write.size, token, waits);
+}
+
+// A blocking caller may already own the only local file worker.
+void
+FileWriter::WriteInline(size_t offset,
+                        const void* data,
+                        size_t size,
+                        const folly::CancellationToken& token,
+                        io::WriteRateLimiter::WaitState* waits) {
+    io::WriteRateLimiter::WaitState local;
+    auto& state = waits ? *waits : local;
+    while (size) {
+        const auto bytes =
+            rate_limiter_.AcquireWithWait(size,
+                                          state,
+                                          use_direct_io_ ? ALIGNMENT_BYTES : 1,
+                                          priority_,
+                                          token);
+        if (!PWriteAll(fd_, data, bytes, offset)) {
+            ThrowInfo(ErrorCode::FileWriteFailed,
+                      "Failed to write to file: {}, error: {}",
+                      filename_,
+                      strerror(errno));
+        }
+        offset += bytes;
+        size -= bytes;
+        data = static_cast<const char*>(data) + bytes;
+    }
 }
 
 folly::coro::Task<void>
-PositionedFileWriter::WriteAtAsync(size_t file_offset,
-                                   const void* data,
-                                   size_t size,
-                                   folly::CancellationToken token,
-                                   io::WriteRateLimiter::WaitState* waits) {
+FileWriter::WriteAtAsync(size_t file_offset,
+                         const void* data,
+                         size_t size,
+                         folly::CancellationToken token,
+                         io::WriteRateLimiter::WaitState* waits) {
     token = folly::cancellation_token_merge(
         token, co_await folly::coro::co_current_cancellation_token);
+    if (token.isCancellationRequested())
+        ThrowInfo(
+            ErrorCode::FollyCancel, "Write to file '{}' cancelled", filename_);
+    const auto write = PrepareWrite(file_offset, data, size);
+    co_await WriteAllAsync(
+        file_offset, write.data, write.size, std::move(token), waits);
+}
+
+folly::coro::Task<void>
+FileWriter::WriteAllAsync(size_t file_offset,
+                          const void* data,
+                          size_t size,
+                          folly::CancellationToken token,
+                          io::WriteRateLimiter::WaitState* waits) {
     const auto report_cancelled = [this] {
-        ThrowInfo(ErrorCode::FollyCancel,
-                  "Positioned write to file '{}' cancelled",
-                  filename_);
+        ThrowInfo(
+            ErrorCode::FollyCancel, "Write to file '{}' cancelled", filename_);
     };
     try {
-        if (token.isCancellationRequested()) {
-            report_cancelled();
-        }
-        const auto write = PrepareWrite(file_offset, data, size);
         const size_t alignment =
             use_direct_io_ ? FileWriter::ALIGNMENT_BYTES : 1;
-        auto* current = static_cast<const char*>(write.data);
-        auto remaining = write.size;
+        auto* current = static_cast<const char*>(data);
+        auto remaining = size;
         io::WriteRateLimiter::WaitState local;
         auto& wait_state = waits ? *waits : local;
         size_t allowed = 0;
@@ -807,7 +655,8 @@ PositionedFileWriter::WriteAtAsync(size_t file_offset,
 }
 
 folly::coro::Task<void>
-PositionedFileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
+FileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
+    AssertInfo(capacity_ == 0, "Cannot write a chunk to a sequential file");
     AssertInfo(plan.Size() == file_size_,
                "Chunk plan size {} does not match file size {}",
                plan.Size(),
@@ -894,20 +743,22 @@ PositionedFileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
 }
 
 bool
-PositionedFileWriter::UsingIoUring() const {
+FileWriter::UsingIoUring() const {
     return AsyncFileIO::GetInstance(async_backend_).UsingIoUring();
 }
 
 void
-PositionedFileWriter::SetFdatasyncOnFinish() {
+FileWriter::SetFdatasyncOnFinish() {
     fdatasync_on_finish_ = true;
 }
 
 folly::coro::Task<void>
-PositionedFileWriter::BeginFinish(bool fully_written) {
+FileWriter::BeginFinish(bool fully_written) {
     AssertInfo(!finished_, "Finish() has already been called");
-    finished_ = true;
-
+    AssertInfo(fd_ != -1, "Cannot finish a failed write: {}", filename_);
+    if (buffered_)
+        co_await AppendBlockAsync(buffer_.get(), buffered_);
+    buffer_.reset();
     // Index entries may leave holes. Complete chunk plans need truncation
     // only when a direct write padded the tail beyond the logical size.
     if ((!fully_written ||
@@ -921,6 +772,7 @@ PositionedFileWriter::BeginFinish(bool fully_written) {
                   strerror(error));
     }
     if (!fdatasync_on_finish_ || use_direct_io_) {
+        finished_ = true;
         co_return;
     }
     auto& io = AsyncFileIO::GetInstance(async_backend_);
@@ -948,16 +800,17 @@ PositionedFileWriter::BeginFinish(bool fully_written) {
                   filename_,
                   strerror(error));
     }
+    finished_ = true;
 }
 
 size_t
-PositionedFileWriter::Finish() {
+FileWriter::Finish() {
     folly::coro::blockingWait(FinishAsync());
     return file_size_;
 }
 
 folly::coro::Task<void>
-PositionedFileWriter::CloseAsync() {
+FileWriter::CloseAsync() {
     const int result =
         co_await AsyncFileIO::GetInstance(async_backend_)
             .Close(fd_,
@@ -971,13 +824,17 @@ PositionedFileWriter::CloseAsync() {
 }
 
 folly::coro::Task<void>
-PositionedFileWriter::FinishAsync() {
-    co_await BeginFinish(false);
+FileWriter::FinishAsync() {
+    // Sequential Finish stays idempotent after close, even if close failed.
+    if (capacity_ && finished_ && fd_ == -1)
+        co_return;
+    co_await BeginFinish(capacity_ != 0);
     co_await CloseAsync();
 }
 
 folly::coro::Task<char*>
-PositionedFileWriter::FinishAndMapAsync(bool populate) {
+FileWriter::FinishAndMapAsync(bool populate) {
+    AssertInfo(capacity_ == 0, "Cannot map a sequential file as a chunk");
     co_await BeginFinish(true);
     int flags = MAP_SHARED;
 #ifdef MAP_POPULATE

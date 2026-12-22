@@ -68,8 +68,7 @@ PositiveBytes(int64_t bytes, int64_t fallback) {
 
 MmapWriteScratch
 GetMmapWriteScratch(const std::unordered_map<FieldId, FieldMeta>& fields) {
-    MmapWriteScratch scratch{
-        storage::PositionedFileWriter::kMaxChunkBufferBytes};
+    MmapWriteScratch scratch{storage::FileWriter::kMaxChunkBufferBytes};
     for (const auto& [id, field] : fields) {
         if (field.get_data_type() == DataType::VECTOR_ARRAY) {
             const size_t words = field.is_element_nullable() ? 3 : 2;

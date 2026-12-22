@@ -132,8 +132,8 @@ executor.
 | `InputStream::ReadAtAsync` on a native remote file | Storage backend asynchronous I/O fills the destination; completion resumes the coroutine |
 | `InputStream::ReadAtAsync` on a generic Arrow file | Arrow `ReadAsync`; copy the returned buffer into the destination |
 | Memory stream read | Immediate memory copy; no I/O |
-| Create directories and positioned file writers | `LocalFileIOPool` |
-| Write file slices with disk permits and bandwidth limiting; close writers after all writes drain | `LocalFileIOPool` |
+| Create directories and open files | `LocalFileIOPool` or the load executor with native open |
+| Write file slices and close files after all writes drain | `LocalFileIOPool` or the shared io_uring executor |
 | Deserialize, open engines/read-only mappings, restore query state | Shared `AsyncLoadExecutor` |
 | Convert Bitmap postings to frozen representation | Shared `AsyncLoadExecutor` |
 | Write Bitmap's derived frozen file and release file-backed staging resources | `LocalFileIOPool` |
@@ -205,10 +205,10 @@ Engine restoration waits until all selected inputs are complete and verified.
 ## Example: Sort with mmap enabled
 
 `ScalarIndexSort` plans memory for validity metadata and file destinations for
-sorted values and row-offset lookup data. Local file workers create
-`PositionedFileWriter` instances. Each file slice reads into a temporary buffer,
-then awaits a positioned write on `LocalFileIOPool`. The write uses the shared
-disk-write permit and bandwidth limiter. Memory destinations still receive reads
+sorted values and row-offset lookup data. Each file slice reads into a
+temporary buffer, then awaits a positioned write through
+[`FileWriter`](20261119-io-uring-positioned-writer.md). Both backends use
+the shared bandwidth limiter. Memory destinations still receive reads
 directly; file downloads do not use writable mmap.
 
 Marisa's local CSR file pads the first entry to a 4 KiB boundary. Slice writes
@@ -216,7 +216,7 @@ include zero padding only within their reserved entry region. All files follow
 the writer's existing configured mode and priority rules.
 Aligned layouts retain the configured direct-I/O behavior.
 
-After all reads, CRC checks, and writes finish, local file workers close the
+After all reads, CRC checks, and writes finish, the loader closes the
 writers. The async worker opens the read-only mappings and restores the Sort
 index's lookup state. A successful load retains those files. A failed or
 canceled load removes its temporary targets after outstanding work has drained.

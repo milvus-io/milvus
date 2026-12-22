@@ -591,24 +591,32 @@ DecodeFrozenPostings(const uint8_t* data,
     const auto* cursor = data;
     const auto* end = data + size;
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
+    const auto backend = storage::AsyncFileIO::GetBackend();
+    const bool use_pool =
+        use_async && !storage::AsyncFileIO::GetInstance(backend).UsingIoUring();
+    auto run_write = [&](folly::coro::Task<void> work) {
+        if (use_pool)
+            return storage::RunLocalFileIOAsync(std::move(work), priority);
+        return work;
+    };
     std::optional<TemporaryFileGuard> file;
     std::unique_ptr<storage::FileWriter> writer;
     FrozenPostings<T> result;
     std::exception_ptr failure;
     try {
-        auto local_io = [&] {
+        auto open_file = [&]() -> folly::coro::Task<void> {
             file.emplace(
                 CreateTemporaryFile(opts.mmap_dir_path, "bitmap_frozen"));
             file->Close();
-            writer = std::make_unique<storage::FileWriter>(
+            writer = co_await storage::FileWriter::OpenAsync(
                 file->Path(),
-                storage::io::GetPriorityFromLoadPriority(priority));
+                std::nullopt,
+                storage::io::GetPriorityFromLoadPriority(priority),
+                std::nullopt,
+                std::nullopt,
+                backend);
         };
-        if (use_async) {
-            co_await storage::RunLocalFileIOAsync(local_io, priority);
-        } else {
-            local_io();
-        }
+        co_await run_write(open_file());
         std::map<T, std::pair<size_t, size_t>> locations;
         std::vector<uint8_t> frozen_buffer;
         size_t file_offset = 0;
@@ -651,17 +659,10 @@ DecodeFrozenPostings(const uint8_t* data,
                 if (frozen_buffer.size() >= kBitmapFrozenBatchBytes ||
                     i + 1 == index_length) {
                     storage::ThrowIfCancelled(token, "Bitmap::WriteFrozen");
-                    auto write_batch = [&] {
-                        storage::ThrowIfCancelled(token, "Bitmap::WriteFrozen");
-                        writer->Write(frozen_buffer.data(),
-                                      frozen_buffer.size());
-                    };
-                    if (use_async) {
-                        co_await storage::RunLocalFileIOAsync(write_batch,
-                                                              priority);
-                    } else {
-                        write_batch();
-                    }
+                    co_await run_write(folly::coro::co_withCancellation(
+                        token,
+                        writer->WriteAsync(frozen_buffer.data(),
+                                           frozen_buffer.size())));
                     frozen_buffer.clear();
                 }
                 locations.emplace(std::move(key),
@@ -679,17 +680,13 @@ DecodeFrozenPostings(const uint8_t* data,
                       "bitmap data has {} trailing bytes",
                       end - cursor);
         }
-        auto finish_file = [&] {
-            writer->Finish();
+        auto finish_file = [&]() -> folly::coro::Task<void> {
+            co_await writer->FinishAsync();
             writer.reset();
             storage::ThrowIfCancelled(token, "Bitmap::MapFrozen");
             result.owner = FinishFrozenFile(std::move(*file), file_offset);
         };
-        if (use_async) {
-            co_await storage::RunLocalFileIOAsync(finish_file, priority);
-        } else {
-            finish_file();
-        }
+        co_await run_write(finish_file());
         for (const auto& [key, location] : locations) {
             result.postings.emplace(
                 key,
@@ -705,7 +702,7 @@ DecodeFrozenPostings(const uint8_t* data,
         writer.reset();
         file.reset();
     };
-    if (use_async) {
+    if (use_pool) {
         co_await storage::RunLocalFileIOAsync(cleanup, priority);
     } else {
         cleanup();

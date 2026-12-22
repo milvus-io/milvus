@@ -50,7 +50,7 @@ namespace milvus::storage {
 class FileWriterTestAccessor {
  public:
     static void
-    SetSyncResultHook(PositionedFileWriter& writer, std::function<int()> hook) {
+    SetSyncResultHook(FileWriter& writer, std::function<int()> hook) {
         writer.sync_file_data_hook_for_test_ = std::move(hook);
     }
 
@@ -192,15 +192,14 @@ TEST_F(FileWriterTest, FinishReportsCloseFailure) {
 }
 
 TEST_F(FileWriterTest, FinishRetriesOnlyInterruptedSyncs) {
+    const auto backend = AsyncFileIO::GetBackend();
+    auto restore = folly::makeGuard([&] { AsyncFileIO::SetBackend(backend); });
+    AsyncFileIO::SetBackend(AsyncFileIO::Backend::Pool);
+    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
     for (int final_error : {0, EIO}) {
-        PositionedFileWriter writer((test_dir_ / "sync_retry").string(),
-                                    1,
-                                    io::Priority::HIGH,
-                                    FileWriter::WriteMode::BUFFERED,
-                                    std::nullopt,
-                                    AsyncFileIO::Backend::Pool);
+        FileWriter writer((test_dir_ / "sync_retry").string());
         writer.SetFdatasyncOnFinish();
-        writer.WriteAt(0, "x", 1);
+        writer.Write("x", 1);
         int attempts = 0;
         FileWriterTestAccessor::SetSyncResultHook(writer, [&] {
             errno = ++attempts <= 2 ? EINTR : final_error;
@@ -608,7 +607,7 @@ TEST_F(FileWriterTest, PositionedWriterBufferedWritesOutOfOrder) {
     std::generate(data.begin(), data.end(), std::rand);
 
     {
-        PositionedFileWriter writer(filename, data.size());
+        FileWriter writer(filename, data.size());
         writer.WriteAt(kBufferSize * 2, data.data() + kBufferSize * 2, 17);
         writer.WriteAt(0, data.data(), kBufferSize);
         writer.WriteAt(kBufferSize, data.data() + kBufferSize, kBufferSize);
@@ -635,7 +634,7 @@ TEST_F(FileWriterTest, PositionedWriterDirectIOHandlesUnalignedInputAndTail) {
     const size_t data_size = kBufferSize * 2 + 17;
 
     {
-        PositionedFileWriter writer(filename, data_size);
+        FileWriter writer(filename, data_size);
         writer.WriteAt(kBufferSize, data + kBufferSize, kBufferSize);
         writer.WriteAt(0, data, kBufferSize);
         writer.WriteAt(kBufferSize * 2, data + kBufferSize * 2, 17);
@@ -656,7 +655,7 @@ TEST_F(FileWriterTest, PositionedWriterDirectIORejectsUnalignedOffset) {
         (test_dir_ / "positioned_direct_unaligned_offset.txt").string();
     std::vector<char> data(kBufferSize);
 
-    PositionedFileWriter writer(filename, data.size());
+    FileWriter writer(filename, data.size());
     EXPECT_THROW(writer.WriteAt(1, data.data(), data.size()),
                  std::runtime_error);
 }
@@ -668,7 +667,7 @@ TEST_F(FileWriterTest, PositionedWriterDirectIORejectsMiddleUnalignedWrite) {
         (test_dir_ / "positioned_direct_middle_tail.txt").string();
     std::vector<char> data(kBufferSize * 2 + 17);
 
-    PositionedFileWriter writer(filename, data.size());
+    FileWriter writer(filename, data.size());
     EXPECT_THROW(writer.WriteAt(kBufferSize, data.data(), 17),
                  std::runtime_error);
 }
@@ -682,7 +681,7 @@ TEST_F(FileWriterTest, PositionedWriterKeepsFileOpenAfterWriteAtError) {
     std::generate(data.begin(), data.end(), std::rand);
 
     {
-        PositionedFileWriter writer(filename, data.size());
+        FileWriter writer(filename, data.size());
         EXPECT_THROW(writer.WriteAt(kBufferSize, data.data(), 17),
                      std::runtime_error);
         writer.WriteAt(0, data.data(), kBufferSize);
@@ -706,7 +705,7 @@ TEST_F(FileWriterTest, PositionedWriterDirectIOSupportsConcurrentWrites) {
     std::generate(data.begin(), data.end(), std::rand);
 
     {
-        PositionedFileWriter writer(filename, data.size());
+        FileWriter writer(filename, data.size());
         std::vector<std::thread> threads;
         for (size_t i = 0; i < 8; ++i) {
             threads.emplace_back([&, i]() {

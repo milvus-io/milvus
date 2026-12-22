@@ -545,11 +545,10 @@ TEST_P(GroupChunkTranslatorTest, TestWithMmap) {
     // This schema contains ARRAY fields, whose memory scratch is doubled.
     const cachinglayer::ResourceUsage expected_overhead{
         2 * expected_batch_bytes +
-            (use_mmap
-                 ? static_cast<int64_t>(estimate_cids.size()) *
-                       static_cast<int64_t>(
-                           storage::PositionedFileWriter::kMaxChunkBufferBytes)
-                 : 0),
+            (use_mmap ? static_cast<int64_t>(estimate_cids.size()) *
+                            static_cast<int64_t>(
+                                storage::FileWriter::kMaxChunkBufferBytes)
+                      : 0),
         use_mmap ? expected_batch_bytes : 0};
     EXPECT_EQ(batch.private_overhead + batch.shared_overhead,
               expected_overhead);

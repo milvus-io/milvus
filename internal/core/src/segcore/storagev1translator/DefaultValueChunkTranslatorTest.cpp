@@ -253,10 +253,9 @@ TEST_P(DefaultValueChunkTranslatorTest, StructOffsetsBackfillNullElements) {
         EXPECT_EQ(
             usage.private_overhead,
             (cachinglayer::ResourceUsage{
-                GetParam()
-                    ? static_cast<int64_t>(
-                          storage::PositionedFileWriter::kMaxChunkBufferBytes)
-                    : 0,
+                GetParam() ? static_cast<int64_t>(
+                                 storage::FileWriter::kMaxChunkBufferBytes)
+                           : 0,
                 0}));
         EXPECT_EQ(usage.shared_overhead, cachinglayer::ResourceUsage{});
         auto cells = folly::coro::blockingWait(
