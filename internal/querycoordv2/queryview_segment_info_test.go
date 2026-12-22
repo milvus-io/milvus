@@ -18,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -31,7 +32,11 @@ func (m *segmentInfoMixCoord) GetQueryViewSegmentLoadInfos(ctx context.Context, 
 func TestQueryViewSegmentInfo(t *testing.T) {
 	paramtable.Init()
 	ctx := context.Background()
-	cfg := &loadmgr.LoadConfig{CollectionID: 1, Replicas: []*loadmgr.ReplicaAssignment{{ReplicaID: 10}, {ReplicaID: 20}, {ReplicaID: 30}}}
+	cfg := &loadmgr.LoadConfig{
+		CollectionID:   1,
+		RequiredFields: []*viewpb.LoadFieldConfig{{FieldId: 100, IndexIds: []int64{7, 9}}},
+		Replicas:       []*loadmgr.ReplicaAssignment{{ReplicaID: 10}, {ReplicaID: 20}, {ReplicaID: 30}},
+	}
 	version := uint64(1)
 	stats := map[qviews.ShardID]*coordview.ShardStats{}
 	var onRead func()
@@ -56,7 +61,24 @@ func TestQueryViewSegmentInfo(t *testing.T) {
 			reads++
 			result := make([]*querypb.QueryViewSegmentLoadInfoResult, 0, len(ids))
 			for _, id := range ids {
-				result = append(result, &querypb.QueryViewSegmentLoadInfoResult{SegmentID: id, Status: merr.Status(segmentErr), LoadInfo: &querypb.SegmentLoadInfo{SegmentID: id, CollectionID: cid, NumOfRows: 100, IsSorted: true, StorageVersion: 3, IndexInfos: []*querypb.FieldIndexInfo{{IndexID: 7, IndexName: "FLAT"}}}})
+				result = append(result, &querypb.QueryViewSegmentLoadInfoResult{
+					SegmentID: id,
+					Status:    merr.Status(segmentErr),
+					LoadInfo: &querypb.SegmentLoadInfo{
+						SegmentID:      id,
+						CollectionID:   cid,
+						NumOfRows:      100,
+						IsSorted:       true,
+						StorageVersion: 3,
+						// Out-of-order selected indexes (9, 7) plus an unselected/hidden index (5):
+						// only {7, 9} must remain, sorted ascending so IndexID 7 ("FLAT") is first.
+						IndexInfos: []*querypb.FieldIndexInfo{
+							{IndexID: 5, IndexName: "HIDDEN"},
+							{IndexID: 9, IndexName: "BITMAP"},
+							{IndexID: 7, IndexName: "FLAT"},
+						},
+					},
+				})
 			}
 			if onRead != nil {
 				onRead()
@@ -96,6 +118,10 @@ func TestQueryViewSegmentInfo(t *testing.T) {
 	require.Equal(t, int64(100), infos[0].GetNumRows())
 	require.Zero(t, infos[0].GetMemSize())
 	require.Equal(t, "FLAT", infos[0].GetIndexName())
+	require.EqualValues(t, 7, infos[0].GetIndexID())
+	require.Len(t, infos[0].GetIndexInfos(), 2)
+	require.EqualValues(t, 7, infos[0].GetIndexInfos()[0].GetIndexID())
+	require.EqualValues(t, 9, infos[0].GetIndexInfos()[1].GetIndexID())
 	require.Equal(t, int64(3), infos[0].GetStorageVersion())
 	require.Equal(t, int64(104), infos[1].GetSegmentID())
 	infos, err = get(1, 104)

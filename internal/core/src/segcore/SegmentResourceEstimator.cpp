@@ -836,8 +836,16 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         GetBoolFromRepeatedKVs(input.schema().properties(), "mmap.enabled");
     std::unordered_set<int64_t> skip_fields;
     std::unordered_set<int64_t> bm25_outputs;
+    std::unordered_map<int64_t, size_t> field_index_counts;
     if (!options.prefer_field_data) {
         skip_fields.reserve(input.indexes_size());
+        field_index_counts.reserve(input.indexes_size());
+        for (const auto& info : input.indexes()) {
+            const auto field_id = info.field().fieldid();
+            if (fields.find(field_id) != fields.end()) {
+                ++field_index_counts[field_id];
+            }
+        }
         std::unordered_set<std::string_view> bm25_output_names;
         for (const auto& function : input.schema().functions()) {
             if (function.type() == proto::schema::BM25) {
@@ -876,11 +884,15 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                 std::max(resource.max_disk_cost, resource.final_disk_cost));
         }
         const auto field_id = info.field().fieldid();
+        const auto* field = fields.at(field_id);
+        // Primary keys always retain their raw column, and a field with two or
+        // more indexes retains its raw column (matching SegmentLoadInfo and
+        // NormalizePublishedState).
         if (resource.has_raw_data && !options.prefer_field_data &&
+            !field->is_primary_key() && field_index_counts[field_id] == 1 &&
             (IsVector(info.field()) || !input.has_manifest())) {
             skip_fields.insert(field_id);
-        } else if (!options.prefer_field_data &&
-                   fields.at(field_id)->is_function_output() &&
+        } else if (!options.prefer_field_data && field->is_function_output() &&
                    IsVector(info.field()) && bm25_outputs.contains(field_id)) {
             skip_fields.insert(field_id);
         }

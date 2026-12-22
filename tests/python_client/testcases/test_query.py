@@ -432,6 +432,7 @@ class TestQueryCount(TestcaseBase):
             collection_w.flush()
 
         collection_w.create_index(ct.default_float_vec_field_name, ct.default_index)
+        collection_w.wait_for_compaction_eligible_segments(minimum_segment_count=segment_num)
         collection_w.compact()
         collection_w.wait_for_compaction_completed()
         # recreate index wait for compactTo indexed
