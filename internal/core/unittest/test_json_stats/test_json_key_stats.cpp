@@ -29,6 +29,7 @@
 #include <barrier>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -73,6 +74,9 @@
 #include "storage/FileManager.h"
 #include "storage/InsertData.h"
 #include "storage/EntryStreamUtils.h"
+#include "storage/IndexEntryReader.h"
+#include "storage/RemoteInputStream.h"
+#include "storage/VoeStream.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/PayloadReader.h"
 #include "storage/ThreadPools.h"
@@ -317,7 +321,9 @@ struct MaterializeTestIndex {
 };
 
 MaterializeTestIndex
-CreateMaterializeTestIndex(bool nullable, int64_t write_batch_size) {
+CreateMaterializeTestIndex(bool nullable,
+                           int64_t write_batch_size,
+                           bool fallback_fs = false) {
     static std::atomic<int64_t> next_id{900000};
     const auto id = next_id.fetch_add(1);
 
@@ -332,7 +338,8 @@ CreateMaterializeTestIndex(bool nullable, int64_t write_batch_size) {
     (*storage_config)[PROPERTY_FS_ROOT_PATH] = std::string(TestLocalPath);
     auto chunk_manager = storage::CreateChunkManager(storage_config);
     auto fs = storage::InitArrowFileSystem(storage_config);
-    storage::FileManagerContext ctx(field_meta, index_meta, chunk_manager, fs);
+    storage::FileManagerContext ctx(
+        field_meta, index_meta, chunk_manager, fallback_fs ? nullptr : fs);
     auto stats =
         std::make_unique<JsonKeyStats>(ctx, false, 1024, 0.3, write_batch_size);
 
@@ -342,6 +349,120 @@ CreateMaterializeTestIndex(bool nullable, int64_t write_batch_size) {
         ctx,
         std::move(stats),
     };
+}
+
+TEST(JsonStatsMaterializeTest, VoeWaitsForPhysicalJsonColumn) {
+    auto missing = CreateMaterializeTestIndex(true, 1001);
+    Config config;
+    config[INSERT_FILES_KEY] = std::vector<std::string>{};
+    config[INDEX_NUM_ROWS_KEY] = 2;
+    EXPECT_TRUE(missing.stats->Build(config, TestLocalPath).empty());
+
+    auto physical = CreateMaterializeTestIndex(true, 1001, true);
+    auto data =
+        CreateNullableMaterializeJsonFieldData({"{}", "{}"}, {false, false});
+    const auto files =
+        physical.stats->BuildWithFieldData({data}, true, TestLocalPath);
+    ASSERT_EQ(files.size(), 1);
+    EXPECT_TRUE(physical.fs->DeleteFile(files.front()).ok());
+    EXPECT_THROW(storage::VoeFileWriter::Write(nullptr, "", nullptr, {}),
+                 SegcoreError);
+}
+
+TEST(JsonStatsMaterializeTest, VoeTracksTypedArraysAndOriginalValidity) {
+    auto& budget = JsonStatsBuildMemoryBudget::VoeBuffers();
+    const auto capacity = budget.CapacityBytes();
+    auto restore_budget =
+        folly::makeGuard([&]() { budget.SetCapacityBytes(capacity); });
+    auto original = milvus::futures::getJsonStatsBuildExecutor()->numThreads();
+    auto restore = folly::makeGuard([&]() {
+        executor_set_json_stats_build_thread_num(static_cast<int>(original));
+    });
+    const auto array = JsonKey("/a", JSONType::ARRAY).ToColumnName();
+    for (int threads : {1, 3}) {
+        executor_set_json_stats_build_thread_num(threads);
+        const int64_t rows = threads == 1 ? 21 : 32775;
+        const std::string values[] = {
+            R"({"d":[1],"d":[],"o":{"b":[]},"o":{"b":[1]}})",
+            R"({"a":null,"d":[],"o":{"b":[]}})",
+            R"({"a":5,"d":[],"o":{"b":[]}})",
+            R"({"a":[]})",
+            R"({"a":[null]})",
+            R"({"a":[[1],null]})",
+            "{}"};
+        std::vector<std::string> json;
+        std::vector<bool> valid;
+        for (int64_t i = 0; i < rows; ++i) {
+            // Duplicates in the last window must suppress earlier entries too.
+            json.push_back(i % 7 == 0 && i < rows - 7
+                               ? R"({"d":[],"o":{"b":[]}})"
+                               : values[i % 7]);
+            valid.push_back(i % 7 != 6);
+        }
+        auto data = CreateNullableMaterializeJsonFieldData(json, valid);
+        auto test = CreateMaterializeTestIndex(true, 1001);
+        // Two bitmap bytes and nine boundaries fit in the first file.
+        budget.SetCapacityBytes(threads == 1 ? 74 : capacity);
+        const auto paths =
+            test.stats->BuildWithFieldData({data}, true, TestLocalPath);
+        ASSERT_EQ(budget.InflightBytes(), 0);
+        ASSERT_EQ(paths.size(), threads == 1 ? 3 : 1);
+        storage::VoeDirectory readers;
+        for (const auto& path : paths) {
+            const std::filesystem::path file_path(path);
+            EXPECT_EQ(file_path.parent_path(),
+                      std::filesystem::path(TestLocalPath) / "_voe");
+            EXPECT_FALSE(file_path.has_extension());
+            auto file = test.fs->OpenInputFile(path);
+            ASSERT_TRUE(file.ok());
+            auto input = std::make_shared<storage::RemoteInputStream>(
+                std::move(file).ValueOrDie());
+            readers.AddFile(
+                storage::IndexEntryReader::Open(input, input->Size()));
+        }
+        const auto root =
+            storage::VoeStream::Open(readers, "validity/101", rows);
+        const auto hits = storage::VoeStream::Open(
+            readers, storage::VoeStream::JsonKey(101, array, false), rows);
+        const auto offsets = storage::VoeStream::Open(
+            readers, storage::VoeStream::JsonKey(101, array, true), rows + 1);
+        ASSERT_TRUE(root && hits && offsets);
+        for (const auto* path : {"/d", "/o/b"}) {
+            const auto key = JsonKey(path, JSONType::ARRAY).ToColumnName();
+            EXPECT_FALSE(storage::VoeStream::Open(
+                readers,
+                storage::VoeStream::JsonKey(101, key, true),
+                rows + 1));
+        }
+        std::vector<uint8_t> top, bitmap, bytes;
+        for (const auto& [stream, data] : {std::pair{&*root, &top},
+                                           std::pair{&*hits, &bitmap},
+                                           std::pair{&*offsets, &bytes}}) {
+            ASSERT_EQ(stream->Cells().size(), paths.size());
+            for (const auto& cell : stream->Cells()) {
+                std::vector<uint8_t> part;
+                cell.Read(part);
+                data->insert(data->end(), part.begin(), part.end());
+            }
+        }
+        ASSERT_EQ(bytes.size(), (rows + 1) * sizeof(int64_t));
+        ASSERT_EQ(top.size(), (rows + 7) / 8);
+        ASSERT_EQ(bitmap.size(), top.size());
+        int64_t total = 0;
+        for (int64_t i = 0; i < rows; ++i) {
+            ASSERT_EQ((top[i / 8] >> (i % 8)) & 1, valid[i]);
+            ASSERT_EQ((bitmap[i / 8] >> (i % 8)) & 1, i % 7 >= 3 && i % 7 < 6);
+            total += i % 7 == 4 ? 1 : i % 7 == 5 ? 2 : 0;
+            int64_t boundary;
+            std::memcpy(&boundary,
+                        bytes.data() + (i + 1) * sizeof(int64_t),
+                        sizeof(int64_t));
+            ASSERT_EQ(boundary, total);
+        }
+        for (const auto& path : paths) {
+            ASSERT_TRUE(test.fs->DeleteFile(path).ok());
+        }
+    }
 }
 
 struct MaterializedTable {

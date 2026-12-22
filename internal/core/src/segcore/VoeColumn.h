@@ -68,6 +68,13 @@ class VoeColumn {
                      const Rows& rows,
                      std::optional<Domain> domain = {}) const;
 
+    // nullopt allows retry after an open failure. A null column means the
+    // snapshot has no materialized array at this path.
+    std::optional<std::unique_ptr<VoeColumn>>
+    BindJsonArray(OpContext* ctx,
+                  int64_t field,
+                  const std::string& pointer) const;
+
     std::shared_ptr<StructElementOffsetsSealed>
     ReadStructOffsets(OpContext* ctx, int64_t rows) const;
 

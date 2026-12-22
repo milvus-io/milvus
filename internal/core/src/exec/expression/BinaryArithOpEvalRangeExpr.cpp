@@ -234,8 +234,23 @@ PhyBinaryArithOpEvalRangeExpr::ArrayLengthVoe() {
     if (expr_->arith_op_type_ != proto::plan::ArithOpType::ArrayLength) {
         return nullptr;
     }
-    return expr_->column_.data_type_ == DataType::JSON ? nullptr
-                                                       : GetVoeColumn();
+    const auto* voe = GetVoeColumn();
+    const auto& column = expr_->column_;
+    if (!voe || column.data_type_ != DataType::JSON) {
+        return voe;
+    }
+    // Numeric keys may index arrays. Missing paths stay local to this
+    // expression so arbitrary queries cannot grow the shared directory.
+    if (!json_array_voe_) {
+        if (PathContainsInteger(column.nested_path_)) {
+            return nullptr;
+        }
+        json_array_voe_ =
+            voe->BindJsonArray(op_ctx_,
+                               field_id_.get(),
+                               milvus::Json::pointer(column.nested_path_));
+    }
+    return json_array_voe_ ? json_array_voe_->get() : nullptr;
 }
 
 template <typename ValueType>
@@ -245,8 +260,9 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
     using GetType = std::conditional_t<std::is_same_v<ValueType, std::string>,
                                        std::string_view,
                                        ValueType>;
-    auto real_batch_size =
-        has_offset_input_ ? input->size() : GetNextBatchSize();
+    const int64_t real_batch_size = has_offset_input_
+                                        ? static_cast<int64_t>(input->size())
+                                        : GetNextBatchSize();
     if (real_batch_size == 0) {
         return nullptr;
     }
@@ -271,6 +287,29 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
     auto arith_type = expr_->arith_op_type_;
     auto value = value_arg_.GetValue<ValueType>();
     auto right_operand = right_operand_arg_.GetValue<ValueType>();
+
+    if (const auto* voe = ArrayLengthVoe()) {
+        using Rows = ColumnInterface::ArrayLengthRows;
+        const Rows rows =
+            has_offset_input_
+                ? Rows{OffsetView::From(input->data(), real_batch_size)}
+                : Rows{ColumnInterface::RowRange{current_data_global_pos_,
+                                                 real_batch_size}};
+        if (auto lengths = voe->ReadArrayLengths(op_ctx_, rows)) {
+            for (int64_t i = 0; i < real_batch_size; ++i) {
+                const auto length = (*lengths)[i];
+                if (length < 0) {
+                    valid_res[i] = false;
+                } else {
+                    res[i] = CompareArrayLength(op_type, value, length);
+                }
+            }
+            if (!has_offset_input_) {
+                MoveCursorForData();
+            }
+            return res_vec;
+        }
+    }
 
     // Validate divisor for division/modulo operations
     if ((arith_type == proto::plan::ArithOpType::Div ||

@@ -66,9 +66,13 @@ RequireBuildSession(CIndex index) {
 
 void
 WriteArtifactStats(const milvus::storage::ArtifactStats& stats,
-                   ProtoLayoutInterface result) {
+                   ProtoLayoutInterface result,
+                   const std::vector<std::string>& voe_files = {}) {
     AssertInfo(result != nullptr, "index stats output was null");
     auto proto = milvus::indexbuilder::AdaptArtifactStats(stats);
+    for (const auto& path : voe_files) {
+        proto.add_voe_files(path);
+    }
     auto* layout = reinterpret_cast<milvus::ProtoLayout*>(result);
     AssertInfo(layout->SerializeAndHoldProto(proto),
                "failed to serialize index artifact stats");
@@ -407,8 +411,17 @@ BuildJsonKeyIndex(ProtoLayoutInterface result,
             build_index_info->json_stats_shredding_ratio_threshold(),
             build_index_info->json_stats_write_batch_size(),
             tantivy_index_version);
-        index->Build(config);
-        WriteArtifactStats(index->Upload(config), result);
+        std::string voe_base;
+        if (!build_index_info->manifest().empty() &&
+            build_index_info->external_source().empty()) {
+            const auto path =
+                ParseLoonManifestPath(build_index_info->manifest());
+            AssertInfo(path && !path->base_path.empty(),
+                       "Invalid JSON stats manifest");
+            voe_base = path->base_path;
+        }
+        auto voe_files = index->Build(config, voe_base);
+        WriteArtifactStats(index->Upload(config), result, voe_files);
         return milvus::SuccessCStatus();
     } catch (SegcoreError& e) {
         auto status = CStatus();

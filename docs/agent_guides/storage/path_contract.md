@@ -107,6 +107,16 @@ Internal V3 schema materialization adds a separate group with the new data.
 A new Struct uses its parent ID. A new child of an existing Struct uses its
 own ID for inner streams and reads the shared outer List through the parent.
 
+JSON shredding writes a new group for each ordinary V3 field, with its
+nullable root bitmap and independent typed columns. Path keys append
+`/json` and the shredding column name (JSON Pointer and type) to the field
+key. Array offsets count immediate elements, including nulls. The stats
+transaction revokes that field's previous membership before registering its
+new files. It leaves prior snapshots and other members' files unchanged.
+If a JSON object repeats a member, omit its path and descendants from the
+VOE directory because shredding can merge values from different members.
+SHARED paths, numeric path components and EXISTS use the existing readers.
+
 ## Manifest index artifacts
 
 When `dataCoord.index.writeSegmentIndexToManifest` is enabled, new StorageV3

@@ -747,7 +747,8 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
                       /*plan_options=*/{},
                       /*structure_only=*/expr->arith_op_type_ ==
                               proto::plan::ArithOpType::ArrayLength &&
-                          (expr->column_.data_type_ == DataType::ARRAY ||
+                          (expr->column_.data_type_ == DataType::JSON ||
+                           expr->column_.data_type_ == DataType::ARRAY ||
                            expr->column_.data_type_ == DataType::VECTOR_ARRAY)),
           expr_(expr) {
         // DetermineExecPath();
@@ -861,6 +862,7 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
  public:
     void
     SetSnapshot(const segcore::SegmentReadSnapshot* snapshot) override {
+        json_array_voe_.reset();
         use_column_array_lengths_.reset();
         array_length_column_.reset();
         SegmentExpr::SetSnapshot(snapshot);
@@ -889,6 +891,7 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
     SingleElement right_operand_arg_;
     SingleElement value_arg_;
     bool arg_inited_{false};
+    std::optional<std::unique_ptr<segcore::VoeColumn>> json_array_voe_;
     mutable std::optional<bool> use_column_array_lengths_;
     mutable std::shared_ptr<ColumnInterface> array_length_column_;
 };

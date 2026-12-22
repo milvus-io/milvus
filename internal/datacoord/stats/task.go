@@ -20,6 +20,8 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
@@ -869,23 +871,75 @@ func (st *StatsTask) commitJSONKeyStats(ctx context.Context, result *workerpb.St
 	if err != nil {
 		return err
 	}
-	// No ExpectedManifest CAS: the per-segment commit lock serializes framework
-	// writers, so the transaction is generated from whatever pointer is current
-	// under that lock, and CommitSegmentManifest itself fails publication as stale
-	// if the pointer moves during manifest I/O (an out-of-lock writer). Pinning the
-	// pointer read a moment ago would only spuriously discard a result a concurrent
-	// sibling sub-job (e.g. the text-index commit) merely committed past.
-	return classifyStatsManifestCommitError(st.Meta.CommitSegmentManifest(ctx, meta.SegmentManifestCommit{
-		SegmentID:     st.GetSegmentID(),
-		StorageConfig: meta.CreateStorageConfig(),
+	cfg := meta.CreateStorageConfig()
+	voeGroups := packed.VoeGroupsFromProto(result.GetJsonVoeGroups())
+	var inspected string
+	if len(voeGroups) != 0 {
+		fields := make(map[string]bool, len(voeGroups))
+		for i := range voeGroups {
+			group := &voeGroups[i]
+			if len(group.Fields) != 1 || jsonStats[group.Fields[0]] == nil {
+				return merr.WrapErrServiceInternalMsg("JSON VOE replacement has no matching stats")
+			}
+			fields[strconv.FormatInt(group.Fields[0], 10)] = true
+			group.Replace = true
+		}
+		if len(fields) != len(voeGroups) || len(fields) != len(jsonStats) || result.GetBaseManifest() == "" {
+			return merr.WrapErrServiceInternalMsg("incomplete JSON VOE replacement")
+		}
+		// Allow unrelated commits, but never restore a stale bitmap after
+		// a concurrent physical replacement of the underlying JSON column.
+		inspected = segment.GetManifestPath()
+		if !packed.SameManifestPath(inspected, result.GetBaseManifest()) {
+			project := func(path string) (map[string][]packed.ColumnGroupEntry, error) {
+				groups, err := packed.ReadManifestColumnGroups(path, cfg)
+				if err != nil {
+					return nil, err
+				}
+				source := make(map[string][]packed.ColumnGroupEntry, len(fields))
+				for _, group := range groups {
+					// A sibling may be backfilled without changing this field's files.
+					columns := group.Columns
+					group.Columns = nil
+					for _, column := range columns {
+						if fields[column] {
+							source[column] = append(source[column], group)
+						}
+					}
+				}
+				return source, nil
+			}
+			before, err := project(result.GetBaseManifest())
+			if err != nil {
+				return err
+			}
+			after, err := project(inspected)
+			if err != nil {
+				return err
+			}
+			if !reflect.DeepEqual(before, after) {
+				return classifyStatsManifestCommitError(meta.StaleSegmentManifestError(st.GetSegmentID(), result.GetBaseManifest(), inspected))
+			}
+		}
+	}
+	err = st.Meta.CommitSegmentManifest(ctx, meta.SegmentManifestCommit{
+		SegmentID:         st.GetSegmentID(),
+		StorageConfig:     cfg,
+		InspectedManifest: inspected,
 		Mutation: meta.ManifestMutation{
 			Type: meta.ManifestMutationCommitUpdates,
 			Updates: &packed.ManifestUpdates{
-				Stats: entries,
+				Stats: entries, VoeGroups: voeGroups,
 			},
 		},
 		CatalogMutation: meta.SegmentCatalogMutation{JSONKeyStats: jsonStats},
-	}))
+	})
+	if inspected != "" {
+		// The pointer may have moved after inspection. Keep the worker result
+		// until the next poll can compare the source columns again.
+		return err
+	}
+	return classifyStatsManifestCommitError(err)
 }
 
 // canCommitStatsManifestDelta reports whether the DataCoord-run manifest

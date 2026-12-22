@@ -460,12 +460,12 @@ func TestStandaloneJSONKeyJobNegotiatesManifestCommit(t *testing.T) {
 
 		buildMock := mockey.Mock(indexcgowrapper.CreateJSONKeyStats).To(
 			func(_ context.Context, _ *indexcgopb.BuildIndexInfo) (*indexcgowrapper.JSONKeyStatsResult, error) {
-				return &indexcgowrapper.JSONKeyStatsResult{MemSize: 10, Files: map[string]int64{"json-stats": 10}}, nil
+				return &indexcgowrapper.JSONKeyStatsResult{MemSize: 10, Files: map[string]int64{"json-stats": 10}, VoeFiles: []string{basePath + "/_voe/json.voe"}}, nil
 			}).Build()
 		defer buildMock.UnPatch()
 		commitErr := errors.New("injected manifest commit failure")
 		if failCommit {
-			patch := mockey.Mock(packed.AddStatsToManifest).Return("", commitErr).Build()
+			patch := mockey.Mock(packed.CommitManifestUpdates).Return("", commitErr).Build()
 			defer patch.UnPatch()
 		}
 
@@ -481,6 +481,17 @@ func TestStandaloneJSONKeyJobNegotiatesManifestCommit(t *testing.T) {
 		info := mgr.GetStatsTaskInfo(clusterID, taskID)
 		require.Equal(t, baseManifest, info.BaseManifest)
 		require.NotEmpty(t, info.JSONKeyStatsLogs[fieldID].GetFiles())
+		groups, err := packed.GetManifestVoeGroups(info.Manifest, cfg)
+		require.NoError(t, err)
+		if !enableDelta || sub == indexpb.StatsSubJob_Sort {
+			require.Empty(t, info.JSONVoeGroups)
+			require.Len(t, groups, 1)
+			require.Equal(t, []string{basePath + "/_voe/json.voe"}, groups[0].Files)
+		} else {
+			require.Empty(t, groups)
+			require.Len(t, info.JSONVoeGroups, 1)
+			require.Equal(t, []string{basePath + "/_voe/json.voe"}, info.JSONVoeGroups[0].GetFiles())
+		}
 		_, stats, err := packed.NewStatsResolver(info.Manifest, cfg).WithJSONKeyStats(info.JSONKeyStatsLogs).TextAndJSONIndexStats()
 		require.NoError(t, err)
 		if !enableDelta || sub == indexpb.StatsSubJob_Sort {
