@@ -30,7 +30,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-var gPrunePrinted = false
+var gPrunePrinted bool = false
 
 type PruneInfo struct {
 	filterRatio   float64
@@ -46,10 +46,14 @@ type PruneInfo struct {
 // single query, based on how many segments are "near-tied" with the nearest one.
 //
 // sortedDist must be the per-segment centroid distances sorted nearest-first
-// (ascending for L2, descending for IP/COSINE). The result is
-// round(scale*tieCount) clipped to [max(1, baseFixed/4), 3*baseFixed] so the
-// average stays near the fixed budget (baseFixed = sqrt(count)*filterRatio)
-// while hard queries probe more.
+// (ascending for L2, descending for IP/COSINE). tieCount is the number of
+// leading segments whose distance is within tau of the nearest segment's
+// distance (metric-aware). The result is round(scale*tieCount) clipped to
+// [max(1, baseFixed/4), 3*baseFixed] so the average stays near the fixed budget
+// (baseFixed = sqrt(count)*filterRatio) while hard queries probe more.
+//
+// The extra work is a single O(count) pass over distances already computed for
+// routing (no sqrt, no extra sort), so the decision overhead is negligible.
 func flexibleTargetSegNum(sortedDist []float32, metricType string, scale, tau float64, baseFixed int) int {
 	if baseFixed < 1 {
 		baseFixed = 1
@@ -249,16 +253,13 @@ func PruneSegments(ctx context.Context,
 				pruneType,
 			).Set(bias)
 
-		// Stale partition stats can name segments that are no longer in the
-		// sealed list; only a prune that removed a segment is a use, reported
-		// to the caller, which carries it to the Proxy as a feature bit.
-		pruned = realFilteredSegments > 0
 		filterRatio := float32(realFilteredSegments) / float32(totalSegNum)
 		metrics.QueryNodeSegmentPruneRatio.
 			WithLabelValues(paramtable.GetStringNodeID(),
 				fmt.Sprint(collectionID),
 				pruneType,
 			).Set(float64(filterRatio))
+		pruned = realFilteredSegments > 0
 		mlog.Debug(ctx, "Pruned segment for search/query",
 			mlog.Int("filtered_segment_num[stats]", len(filteredSegments)),
 			mlog.Int("filtered_segment_num[excluded]", realFilteredSegments),
@@ -385,65 +386,92 @@ func FilterSegmentsByVector(partitionStats *storage.PartitionStatsSnapshot,
 			})
 		}
 
-		// 2. determine fixed number of segments to search
-		segmentCount := len(segmentsToSearch)
-		targetSegNum := int(math.Sqrt(float64(segmentCount)) * filterRatio)
-		if targetSegNum <= 0 {
-			targetSegNum = 1
+		// 2. segmentsToSearch has one entry per (segment, centroid). An origin segment and the tail that
+		// extends it carry the same centroids, so their entries have identical distances. Group the
+		// entries by distance: segmentsByCentroid[i] lists every segment carrying the i-th nearest centroid.
+		//
+		// targetCentroids is how many of the nearest centroids to select, computed from the number of
+		// distinct centroids. Selecting a centroid selects all its segments (the origin and its tail).
+		// A centroid whose segments are all selected already (a segment's second centroid) is skipped
+		// and does not count.
+		segmentsByCentroid := groupByDistance(segmentsToSearch)
+		centroidCount := len(segmentsByCentroid)
+		targetCentroids := int(math.Sqrt(float64(centroidCount)) * filterRatio)
+		if targetCentroids <= 0 {
+			targetCentroids = 1
 		}
-		if targetSegNum > segmentCount {
-			mlog.Debug(context.TODO(), "Warn! targetSegNum is larger or equal than segmentCount, no prune effect at all",
-				mlog.Int("targetSegNum", targetSegNum),
-				mlog.Int("segmentCount", segmentCount),
-				mlog.Float64("filterRatio", filterRatio))
-			targetSegNum = segmentCount
+		if targetCentroids > centroidCount {
+			targetCentroids = centroidCount
 		}
-		// 2b. flexible pruning: adapt targetSegNum per query from the near-tied
-		// segment count. segmentsToSearch is already sorted nearest-first above.
-		if info.flexible && segmentCount > 0 {
-			dists := make([]float32, segmentCount)
-			for i := range segmentsToSearch {
-				dists[i] = segmentsToSearch[i].distance
+		// 2b. flexible pruning: adapt targetCentroids per query from the near-tied
+		// centroid count. segmentsByCentroid is already sorted nearest-first above.
+		if info.flexible && centroidCount > 0 {
+			dists := make([]float32, centroidCount)
+			for i := range segmentsByCentroid {
+				dists[i] = segmentsByCentroid[i][0].distance
 			}
-			targetSegNum = flexibleTargetSegNum(dists, searchReq.GetMetricType(), info.flexScale, info.flexTau, targetSegNum)
-			if targetSegNum > segmentCount {
-				targetSegNum = segmentCount
+			targetCentroids = flexibleTargetSegNum(dists, searchReq.GetMetricType(), info.flexScale, info.flexTau, targetCentroids)
+			if targetCentroids > centroidCount {
+				targetCentroids = centroidCount
 			}
 		}
 		if !gPrunePrinted {
-			mlog.Warn(context.TODO(), "Pruning segments", mlog.Int("targetSegNum", targetSegNum), mlog.Int("segmentCount", segmentCount))
+			mlog.Warn(context.TODO(), "Pruning segments", mlog.Int("targetSegNum", targetCentroids), mlog.Int("segmentCount", centroidCount))
 			gPrunePrinted = true
 		}
-		optimizedRowCount := 0
+		// added counts the centroids counted toward targetCentroids. Each query vector selects its own nearest
+		// targetCentroids centroids: a centroid whose segments were selected for a prior query vector
+		// (soFarNeededSegments) counts too, since this vector needs them as well. selected holds the segments
+		// already counted for this vector, so a segment's second centroid does not count.
 		added := 0
 		soFarNeededSegments := maps.Clone(neededSegments)
-		// forcing the same number of segments to search for e
-		for i := 0; i < segmentCount && added < targetSegNum; i++ {
-			seg := segmentsToSearch[i]
-
-			// deduplicate by segmentID
-			if _, ok := neededSegments[seg.segmentID]; ok {
-				_, ok = soFarNeededSegments[seg.segmentID]
-				if ok {
-					added++
+		selected := make(map[UniqueID]struct{})
+		for _, centroidSegments := range segmentsByCentroid {
+			counts := false
+			for _, seg := range centroidSegments {
+				if _, ok := selected[seg.segmentID]; ok {
+					continue
 				}
-				continue
+				selected[seg.segmentID] = struct{}{}
+				counts = true
+				if _, ok := soFarNeededSegments[seg.segmentID]; !ok {
+					neededSegments[seg.segmentID] = struct{}{}
+				}
 			}
-
-			neededSegments[seg.segmentID] = struct{}{}
-			optimizedRowCount += seg.rows
-			added++
+			if counts {
+				added++
+				if added >= targetCentroids {
+					break
+				}
+			}
 		}
 
 		mlog.Debug(context.TODO(), "Needed Segments", mlog.Int("count", len(neededSegments)), mlog.Any("segments", maps.Keys(neededSegments)))
 	}
 
-	// 3. set unnecessary segments as removed
+	// 3. set not needed segments as removed
 	for segId := range partitionStats.SegmentStats {
 		if _, ok := neededSegments[segId]; !ok {
 			filteredSegments[segId] = struct{}{}
 		}
 	}
+}
+
+// groupByDistance splits the (segment, centroid) entries, sorted nearest-first, into runs of identical
+// distance. Identical centroids (an origin's and its tail's copy) always give identical distances, so
+// each run is one distinct centroid with all the segments carrying it, or an exact tie between
+// centroids that are selected together.
+func groupByDistance(sorted []segmentDisStruct) [][]segmentDisStruct {
+	groups := make([][]segmentDisStruct, 0, len(sorted))
+	for i := 0; i < len(sorted); {
+		j := i + 1
+		for j < len(sorted) && sorted[j].distance == sorted[i].distance {
+			j++
+		}
+		groups = append(groups, sorted[i:j])
+		i = j
+	}
+	return groups
 }
 
 func FilterSegmentsOnScalarField(partitionStats *storage.PartitionStatsSnapshot,

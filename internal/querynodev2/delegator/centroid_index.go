@@ -5,6 +5,7 @@ package delegator
 
 import (
 	"context"
+	"encoding/binary"
 	"math"
 	"sort"
 	"sync"
@@ -67,17 +68,29 @@ type centroidEntry struct {
 // Uses habedi/hann HNSW with SIMD AVX distance computation for high
 // performance at dim=1024. Achieves ~99% recall with M=48, EfSearch=400.
 type CentroidIndex struct {
-	index      *hannhnsw.Index
-	entries    map[int]centroidEntry // hann ID -> segment info
+	index *hannhnsw.Index
+	// hann ID -> the segments carrying that centroid. A centroid is stored once even when several
+	// segments carry it (an origin and the tail that extends it have identical centroids).
+	entries    map[int][]centroidEntry
 	numEntries int
 	metricType string
 	efSearch   int        // base efSearch configured at build time
 	mu         sync.Mutex // guards SetEf/Search/restore when ef must be raised
 }
 
+// centroidKey is the exact bit pattern of a centroid, used to store identical centroids once.
+func centroidKey(vec []float32) string {
+	b := make([]byte, 4*len(vec))
+	for i, v := range vec {
+		binary.LittleEndian.PutUint32(b[4*i:], math.Float32bits(v))
+	}
+	return string(b)
+}
+
 // BuildCentroidIndex constructs an HNSW index from the centroids in the given
-// partition stats snapshot. Each centroid vector is inserted with a unique key;
-// the returned CentroidIndex maps keys back to segment IDs.
+// partition stats snapshot. Each distinct centroid vector is inserted once with
+// a unique key; the returned CentroidIndex maps keys back to every segment ID
+// carrying that centroid.
 //
 // metricType should be the metric type used for clustering (L2, IP, or COSINE).
 // Returns nil if fewer than centroidHNSWThreshold centroids are found (brute
@@ -145,9 +158,10 @@ func BuildCentroidIndex(
 		return nil
 	}
 
-	// Collect vectors for BulkAdd (uses multi-threaded insertion).
+	// Collect vectors for BulkAdd (uses multi-threaded insertion), one per distinct centroid.
 	bulkData := make(map[int][]float32, totalCentroids)
-	entries := make(map[int]centroidEntry, totalCentroids)
+	entries := make(map[int][]centroidEntry, totalCentroids)
+	idOf := make(map[string]int, totalCentroids)
 
 	id := 0
 	for _, partStats := range partitionStats {
@@ -164,12 +178,18 @@ func BuildCentroidIndex(
 					if !ok || len(vec) == 0 {
 						continue
 					}
-					bulkData[id] = vec
-					entries[id] = centroidEntry{
+					key := centroidKey(vec)
+					cid, seen := idOf[key]
+					if !seen {
+						cid = id
+						idOf[key] = cid
+						bulkData[cid] = vec
+						id++
+					}
+					entries[cid] = append(entries[cid], centroidEntry{
 						segmentID: segID,
 						numRows:   segStats.NumRows,
-					}
-					id++
+					})
 				}
 			}
 		}
@@ -201,31 +221,32 @@ func BuildCentroidIndex(
 	}
 }
 
-// SearchNearest returns the top-k nearest centroids to the query vector,
-// mapped back to unique segment IDs with their distances. The returned
-// segments are ordered by distance (ascending, closest first).
-func (ci *CentroidIndex) SearchNearest(queryVec []float32, k int) []segmentDisStruct {
+// centroidHit is one distinct centroid found by the index and the segments carrying it.
+type centroidHit struct {
+	distance float32
+	segments []centroidEntry
+}
+
+// searchCentroids returns the top-k nearest distinct centroids to the query vector,
+// nearest first, each with the segments carrying it.
+func (ci *CentroidIndex) searchCentroids(queryVec []float32, k int) []centroidHit {
 	if ci == nil || ci.index == nil {
 		return nil
 	}
-
-	// Search more than k to account for segments with multiple centroids
-	// (deduplication may reduce the effective result count).
-	efK := k * 2
-	if efK > ci.numEntries {
-		efK = ci.numEntries
+	if k > ci.numEntries {
+		k = ci.numEntries
 	}
 
-	// If efK exceeds the base efSearch, we need to temporarily raise it.
+	// If k exceeds the base efSearch, we need to temporarily raise it.
 	// SetEf mutates shared index state, so we serialize with a mutex and
 	// restore afterwards to avoid affecting concurrent searches.
-	needsEfBoost := efK > ci.efSearch
+	needsEfBoost := k > ci.efSearch
 	if needsEfBoost {
 		ci.mu.Lock()
-		_ = ci.index.SetEf(efK)
+		_ = ci.index.SetEf(k)
 	}
 
-	neighbors, err := ci.index.Search(queryVec, efK)
+	neighbors, err := ci.index.Search(queryVec, k)
 
 	if needsEfBoost {
 		_ = ci.index.SetEf(ci.efSearch)
@@ -236,26 +257,42 @@ func (ci *CentroidIndex) SearchNearest(queryVec []float32, k int) []segmentDisSt
 		return nil
 	}
 
-	// Map centroid results back to unique segments.
-	seen := make(map[UniqueID]struct{}, k)
-	segments := make([]segmentDisStruct, 0, k)
-
+	hits := make([]centroidHit, 0, len(neighbors))
 	for _, n := range neighbors {
-		entry, ok := ci.entries[n.ID]
+		segs, ok := ci.entries[n.ID]
 		if !ok {
 			continue
 		}
-		if _, exists := seen[entry.segmentID]; exists {
-			continue
-		}
-		seen[entry.segmentID] = struct{}{}
-		segments = append(segments, segmentDisStruct{
-			segmentID: entry.segmentID,
-			distance:  float32(n.Distance),
-			rows:      entry.numRows,
-		})
+		hits = append(hits, centroidHit{distance: float32(n.Distance), segments: segs})
 	}
+	sort.SliceStable(hits, func(i, j int) bool {
+		return hits[i].distance < hits[j].distance
+	})
+	return hits
+}
 
+// SearchNearest returns the top-k nearest centroids to the query vector,
+// mapped back to unique segment IDs with their distances. The returned
+// segments are ordered by distance (ascending, closest first).
+func (ci *CentroidIndex) SearchNearest(queryVec []float32, k int) []segmentDisStruct {
+	// Search more than k to account for segments with multiple centroids
+	// (deduplication may reduce the effective result count).
+	hits := ci.searchCentroids(queryVec, k*2)
+	seen := make(map[UniqueID]struct{}, k)
+	segments := make([]segmentDisStruct, 0, k)
+	for _, hit := range hits {
+		for _, entry := range hit.segments {
+			if _, exists := seen[entry.segmentID]; exists {
+				continue
+			}
+			seen[entry.segmentID] = struct{}{}
+			segments = append(segments, segmentDisStruct{
+				segmentID: entry.segmentID,
+				distance:  hit.distance,
+				rows:      entry.numRows,
+			})
+		}
+	}
 	return segments
 }
 
@@ -275,80 +312,83 @@ func FilterSegmentsByVectorHNSW(
 		return
 	}
 
-	// Count total centroids (same as segments when k_per_segment merging
-	// yields 1 centroid per segment).
-	totalCentroids := centroidIndex.numEntries
-	baseFixed := int(math.Sqrt(float64(totalCentroids)) * info.filterRatio)
-	if baseFixed <= 0 {
-		baseFixed = 1
+	// Count distinct centroids: a tail's centroids are copies of its origin's and are stored once.
+	centroidCount := centroidIndex.numEntries
+	baseTargetCentroids := int(math.Sqrt(float64(centroidCount)) * info.filterRatio)
+	if baseTargetCentroids <= 0 {
+		baseTargetCentroids = 1
 	}
-	if baseFixed > totalCentroids {
-		baseFixed = totalCentroids
+	if baseTargetCentroids > centroidCount {
+		baseTargetCentroids = centroidCount
 	}
-	// In fixed mode targetSegNum is constant; in flexible mode it is computed
+	// In fixed mode targetCentroids is constant; in flexible mode it is computed
 	// per query from the near-tied centroid count (see flexibleTargetSegNum).
 	// candidateK bounds how many nearest centroids we retrieve: in flexible mode
-	// the per-query target can be as high as 3*baseFixed (the clip upper bound),
+	// the per-query target can be as high as 3*baseTargetCentroids (the clip upper bound),
 	// so we must fetch at least that many candidates to be able to honor it.
-	candidateBase := baseFixed
+	candidateCentroids := baseTargetCentroids
 	if info.flexible {
-		candidateBase = baseFixed * 3
-		if candidateBase > totalCentroids {
-			candidateBase = totalCentroids
+		candidateCentroids = baseTargetCentroids * 3
+		if candidateCentroids > centroidCount {
+			candidateCentroids = centroidCount
 		}
 	}
 
 	neededSegments := make(map[UniqueID]struct{})
 
 	for _, floatVec := range queryVectors {
-		// Search for targetSegNum nearest centroids via HNSW.
+		// Search the nearest centroids via HNSW.
 		// Request more to handle deduplication and ties.
-		searchK := candidateBase * 2
-		if searchK > totalCentroids {
-			searchK = totalCentroids
+		searchK := candidateCentroids * 2
+		if searchK > centroidCount {
+			searchK = centroidCount
 		}
 
-		results := centroidIndex.SearchNearest(floatVec, searchK)
+		// Each hit is one distinct centroid and brings every segment carrying it (an origin and
+		// its tails). newCentroidSegments keeps, in nearest-first order, the segments of each hit that brings
+		// a segment no nearer hit brought; only those hits count toward targetCentroids. Fetch 2x to cover hits that
+		// bring nothing new (a second centroid of an already selected segment).
+		hits := centroidIndex.searchCentroids(floatVec, searchK*2)
+		newCentroidSegments := make([][]centroidEntry, 0, len(hits))
+		newCentroidDists := make([]float32, 0, len(hits))
+		seen := make(map[UniqueID]struct{})
+		for _, hit := range hits {
+			addsNew := false
+			for _, seg := range hit.segments {
+				if _, ok := seen[seg.segmentID]; !ok {
+					seen[seg.segmentID] = struct{}{}
+					addsNew = true
+				}
+			}
+			if addsNew {
+				newCentroidSegments = append(newCentroidSegments, hit.segments)
+				newCentroidDists = append(newCentroidDists, hit.distance)
+			}
+		}
 
-		// HNSW returns results ordered by distance (ascending). Lower distance
-		// always means "closer" in the metric space.
-		sort.SliceStable(results, func(i, j int) bool {
-			return results[i].distance < results[j].distance
-		})
-
-		// Determine how many unique nearest segments to keep for this query.
-		targetSegNum := baseFixed
-		if info.flexible && len(results) > 0 {
-			// results are sorted ascending (nearest-first). SearchNearest maps
+		// Determine how many of these centroids to select for this query.
+		targetCentroids := baseTargetCentroids
+		if info.flexible && len(newCentroidSegments) > 0 {
+			// newCentroidDists are sorted ascending (nearest-first). searchCentroids maps
 			// hann's Euclidean distance for L2/IP and Cosine for COSINE, so the
 			// ordering is nearest-first regardless of metric; feed the helper
 			// distance.L2 semantics (smaller = nearer) accordingly.
 			tieMetric := metricType
 			if tieMetric != distance.COSINE {
-				// SearchNearest returns ascending Euclidean distances even for IP,
+				// searchCentroids returns ascending Euclidean distances even for IP,
 				// so treat as L2-like (smaller = nearer) for the tie count.
 				tieMetric = distance.L2
 			}
-			dists := make([]float32, len(results))
-			for i := range results {
-				dists[i] = results[i].distance
-			}
-			targetSegNum = flexibleTargetSegNum(dists, tieMetric, info.flexScale, info.flexTau, baseFixed)
-			if targetSegNum > totalCentroids {
-				targetSegNum = totalCentroids
+			targetCentroids = flexibleTargetSegNum(newCentroidDists, tieMetric, info.flexScale, info.flexTau, baseTargetCentroids)
+			if targetCentroids > centroidCount {
+				targetCentroids = centroidCount
 			}
 		}
 
-		// Take top targetSegNum unique segments.
-		added := 0
-		for _, seg := range results {
-			if _, ok := neededSegments[seg.segmentID]; ok {
-				continue
-			}
-			neededSegments[seg.segmentID] = struct{}{}
-			added++
-			if added >= targetSegNum {
-				break
+		// Take the segments of the first targetCentroids of these centroids.
+		for i := 0; i < len(newCentroidSegments) && i < targetCentroids; i++ {
+			for _, seg := range newCentroidSegments[i] {
+				neededSegments[seg.segmentID] = struct{}{}
 			}
 		}
 	}
@@ -368,7 +408,7 @@ func FilterSegmentsByVectorHNSW(
 	mlog.Debug(context.TODO(), "FilterSegmentsByVectorHNSW completed",
 		mlog.Int("neededSegments", len(neededSegments)),
 		mlog.Int("filteredSegments", len(filteredSegments)),
-		mlog.Int("baseFixed", baseFixed),
+		mlog.Int("baseFixed", baseTargetCentroids),
 		mlog.Bool("flexible", info.flexible),
 	)
 }

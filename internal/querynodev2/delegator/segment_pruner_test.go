@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/proto"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/testutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/distance"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -660,10 +662,11 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsByVectorField() {
 	}
 
 	PruneSegments(context.TODO(), sps.partitionStats, req, nil, sps.schema, sps.sealedSegments, PruneInfo{filterRatio: 1})
-	// With 4 centroids and filterRatio=1, targetSegNum = sqrt(4)*1 = 2 per query vector.
-	// Vector 1 needs segments {1, 3}, vector 2 needs segments {3, 1} (or {3,2} depending on tie).
-	// Union across both vectors: segments {1, 2, 3} are needed, only segment 4 is filtered.
-	sps.Equal(2, len(sps.sealedSegments[0].Segments)) // node1: seg1 and seg2
+	// With 4 centroids and filterRatio=1, targetCentroids = sqrt(4)*1 = 2 per query vector.
+	// Vector 1 needs segments {1, 3} (nearest first), vector 2 needs segments {3, 1}.
+	// Union across both vectors: segments {1, 3} are needed, segments 2 and 4 are filtered.
+	sps.Equal(1, len(sps.sealedSegments[0].Segments)) // node1: seg1 (seg2 filtered)
+	sps.Equal(int64(1), sps.sealedSegments[0].Segments[0].SegmentID)
 	sps.Equal(1, len(sps.sealedSegments[1].Segments)) // node2: seg3 (seg4 filtered)
 	sps.Equal(int64(3), sps.sealedSegments[1].Segments[0].SegmentID)
 }
@@ -704,7 +707,8 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsByHalfVectorField() {
 			}
 
 			PruneSegments(context.TODO(), sps.partitionStats, req, nil, sps.schema, sps.sealedSegments, PruneInfo{filterRatio: 1})
-			sps.Equal(2, len(sps.sealedSegments[0].Segments)) // node1: seg1 and seg2
+			sps.Equal(1, len(sps.sealedSegments[0].Segments)) // node1: seg1 (seg2 filtered)
+			sps.Equal(int64(1), sps.sealedSegments[0].Segments[0].SegmentID)
 			sps.Equal(1, len(sps.sealedSegments[1].Segments)) // node2: seg3 (seg4 filtered)
 			sps.Equal(int64(3), sps.sealedSegments[1].Segments[0].SegmentID)
 		})
@@ -1901,4 +1905,98 @@ func (sps *SegmentPrunerSuite) TestGetFlexPruneParams() {
 		flexible, _, _ := getFlexPruneParams(prunePlanWithSearchParams(`{"flexible_prune": false}`))
 		sps.False(flexible)
 	}
+}
+
+// tailLayout builds partition stats with `origins` origin segments (IDs 1..origins), origin o holding the
+// centroids (10o, 0) and (10o+1, 0), and, when withTails, one tail per origin (ID 1000+o) carrying exactly
+// the same two centroids, as a tail compaction writes them. A sink is never in partition stats.
+func tailLayout(origins int, withTails bool) *storage.PartitionStatsSnapshot {
+	ps := &storage.PartitionStatsSnapshot{SegmentStats: make(map[UniqueID]storage.SegmentStats)}
+	add := func(id UniqueID, o int, origin bool) {
+		fs := storage.FieldStats{FieldID: 100, Type: schemapb.DataType_FloatVector, Centroids: []storage.VectorFieldValue{
+			&storage.FloatVectorFieldValue{Value: []float32{float32(10 * o), 0}},
+			&storage.FloatVectorFieldValue{Value: []float32{float32(10*o + 1), 0}},
+		}}
+		ps.SegmentStats[id] = storage.SegmentStats{FieldStats: []storage.FieldStats{fs}, NumRows: 100, IsOrigin: origin}
+	}
+	for o := 0; o < origins; o++ {
+		add(UniqueID(o+1), o, true)
+		if withTails {
+			add(UniqueID(1000+o), o, false)
+		}
+	}
+	return ps
+}
+
+func neededByVector(ps *storage.PartitionStatsSnapshot, ratio float64) map[UniqueID]struct{} {
+	filtered := make(map[UniqueID]struct{})
+	keyField := &schemapb.FieldSchema{FieldID: 100, DataType: schemapb.DataType_FloatVector}
+	FilterSegmentsByVector(ps, &internalpb.SearchRequest{MetricType: distance.L2}, [][]float32{{0, 0}}, 2, keyField,
+		filtered, PruneInfo{filterRatio: ratio})
+	needed := make(map[UniqueID]struct{})
+	for id := range ps.SegmentStats {
+		if _, ok := filtered[id]; !ok {
+			needed[id] = struct{}{}
+		}
+	}
+	return needed
+}
+
+func ids(list ...UniqueID) map[UniqueID]struct{} {
+	out := make(map[UniqueID]struct{}, len(list))
+	for _, id := range list {
+		out[id] = struct{}{}
+	}
+	return out
+}
+
+// 16 distinct centroids at ratio 1: floor(sqrt(16)) = 4 origins.
+func TestFilterSegmentsByVector_TargetFromDistinctCentroids(t *testing.T) {
+	assert.Equal(t, ids(1, 2, 3, 4), neededByVector(tailLayout(8, false), 1))
+}
+
+// The tails copy the origins' centroids: still 16 distinct centroids, so still 4 origins, each with its tail.
+func TestFilterSegmentsByVector_KeptOriginBringsItsTail(t *testing.T) {
+	assert.Equal(t, ids(1, 2, 3, 4, 1000, 1001, 1002, 1003), neededByVector(tailLayout(8, true), 1))
+}
+
+// A centroid nearer than every origin centroid, carried by no other segment, counts like any other:
+// 17 distinct centroids -> 4 selected centroids: that segment's, then origins 1..3.
+func TestFilterSegmentsByVector_UniqueCentroidCounts(t *testing.T) {
+	ps := tailLayout(8, false)
+	fs := storage.FieldStats{FieldID: 100, Type: schemapb.DataType_FloatVector, Centroids: []storage.VectorFieldValue{
+		&storage.FloatVectorFieldValue{Value: []float32{-0.5, 0}},
+	}}
+	ps.SegmentStats[500] = storage.SegmentStats{FieldStats: []storage.FieldStats{fs}, NumRows: 100}
+	assert.Equal(t, ids(500, 1, 2, 3), neededByVector(ps, 1))
+}
+
+// Two query vectors. Segments selected for the first vector count toward the second one's target but are
+// not added again, a segment's second centroid does not count, and the walk stops exactly at the target.
+func TestFilterSegmentsByVector_PriorVectorSegmentsCountTowardTarget(t *testing.T) {
+	ps := tailLayout(8, false) // 16 distinct centroids -> targetCentroids 4 per vector at ratio 1
+	keyField := &schemapb.FieldSchema{FieldID: 100, DataType: schemapb.DataType_FloatVector}
+	filtered := make(map[UniqueID]struct{})
+	// Vector 1 at (0, 0) selects segments 1..4. Vector 2 at (15.3, 0) sees, nearest first, centroids of
+	// segments 2, 3, (2), (3), 1, 4: segments 2, 3, 1 and 4 count (all selected already by vector 1), the
+	// repeats do not, and segment 4 reaches the target, so segment 5 (next) is not added.
+	FilterSegmentsByVector(ps, &internalpb.SearchRequest{MetricType: distance.L2}, [][]float32{{0, 0}, {15.3, 0}}, 2,
+		keyField, filtered, PruneInfo{filterRatio: 1})
+	needed := make(map[UniqueID]struct{})
+	for id := range ps.SegmentStats {
+		if _, ok := filtered[id]; !ok {
+			needed[id] = struct{}{}
+		}
+	}
+	assert.Equal(t, ids(1, 2, 3, 4), needed)
+}
+
+func TestGroupByDistance(t *testing.T) {
+	groups := groupByDistance([]segmentDisStruct{
+		{segmentID: 1, distance: 1}, {segmentID: 2, distance: 1}, {segmentID: 3, distance: 2}, {segmentID: 4, distance: 3},
+	})
+	assert.Len(t, groups, 3)
+	assert.Len(t, groups[0], 2)
+	assert.Len(t, groups[1], 1)
+	assert.Empty(t, groupByDistance(nil))
 }

@@ -519,3 +519,53 @@ func TestFilterSegmentsByVectorHNSW_Flexible(t *testing.T) {
 	bigScaleSel := selectedCount(PruneInfo{filterRatio: filterRatio, flexible: true, flexScale: 100.0, flexTau: 1.5}, query)
 	assert.LessOrEqual(t, bigScaleSel, hi, "large-scale selection must still respect the upper clip")
 }
+
+// The HNSW path stores each distinct centroid once and maps it to the origin and its tail.
+func TestCentroidIndex_TailsShareCentroidRows(t *testing.T) {
+	rng := rand.New(rand.NewSource(7))
+	const origins, perSeg, dim = 300, 2, 16
+	ps := &storage.PartitionStatsSnapshot{SegmentStats: make(map[UniqueID]storage.SegmentStats)}
+	for o := 0; o < origins; o++ {
+		values := make([]storage.VectorFieldValue, perSeg)
+		for c := range values {
+			v := make([]float32, dim)
+			for d := range v {
+				v[d] = rng.Float32()
+			}
+			values[c] = &storage.FloatVectorFieldValue{Value: v}
+		}
+		for _, id := range []UniqueID{UniqueID(o + 1), UniqueID(10000 + o)} {
+			fs := storage.FieldStats{FieldID: 100, Type: schemapb.DataType_FloatVector, Centroids: values}
+			ps.SegmentStats[id] = storage.SegmentStats{FieldStats: []storage.FieldStats{fs}, NumRows: 10}
+		}
+	}
+	stats := map[UniqueID]*storage.PartitionStatsSnapshot{1: ps}
+	idx := BuildCentroidIndex(stats, 100, distance.L2)
+	if !assert.NotNil(t, idx) {
+		return
+	}
+	assert.Equal(t, origins*perSeg, idx.numEntries, "tail copies are stored once")
+	for _, segs := range idx.entries {
+		assert.Len(t, segs, 2, "each centroid maps to its origin and its tail")
+	}
+
+	// sqrt(600) * 1 = 24 selected centroids; every kept origin brings its tail.
+	for q := 0; q < 20; q++ {
+		query := make([]float32, dim)
+		for d := range query {
+			query[d] = rng.Float32()
+		}
+		filtered := make(map[UniqueID]struct{})
+		FilterSegmentsByVectorHNSW(idx, stats, [][]float32{query}, distance.L2, filtered, PruneInfo{filterRatio: 1})
+		originsKept := 0
+		for o := 0; o < origins; o++ {
+			_, originFiltered := filtered[UniqueID(o+1)]
+			_, tailFiltered := filtered[UniqueID(10000+o)]
+			assert.Equal(t, originFiltered, tailFiltered, "an origin and its tail are kept together")
+			if !originFiltered {
+				originsKept++
+			}
+		}
+		assert.Equal(t, 24, originsKept)
+	}
+}
