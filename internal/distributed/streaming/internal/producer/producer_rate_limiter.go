@@ -18,6 +18,7 @@ package producer
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -58,17 +59,105 @@ type produceRateLimiter struct {
 	channel string
 }
 
-// RequestReservation requests a reservation for the message.
-func (arl *produceRateLimiter) RequestReservation(ctx context.Context, msgs ...message.MutableMessage) (*rate.Reservation, error) {
+// produceReservation accounts for one batch, which may span several bursts.
+type produceReservation struct {
+	mu           sync.Locker
+	reservations []*rate.Reservation
+	canceled     bool
+}
+
+func (r *produceReservation) OK() bool {
+	for _, part := range r.reservations {
+		if !part.OK() {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *produceReservation) DelayFrom(t time.Time) time.Duration {
+	var delay time.Duration
+	for _, part := range r.reservations {
+		delay = max(delay, part.DelayFrom(t))
+	}
+	return delay
+}
+
+func (r *produceReservation) Cancel() {
+	if r.mu != nil {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+	}
+	if r.canceled {
+		return
+	}
+	r.canceled = true
+	r.cancelAt(time.Now())
+}
+
+// The caller holds the limiter lock. Cancel the newest chunk first so
+// x/time/rate can move lastEvent back before refunding earlier chunks.
+func (r *produceReservation) cancelAt(now time.Time) {
+	for i := len(r.reservations) - 1; i >= 0; i-- {
+		r.reservations[i].CancelAt(now)
+	}
+}
+
+func estimateMessageBytes(msgs []message.MutableMessage) int {
 	msgSize := 0
 	for _, msg := range msgs {
 		msgSize += msg.EstimateSize()
 	}
-	r := arl.limiter.ReserveN(time.Now(), msgSize)
-	if !r.OK() {
-		return nil, merr.WrapErrServiceRateLimit(0, "reach the limit of request, please slowdown and retry later")
+	return msgSize
+}
+
+// RequestReservation reserves the entire batch against one rate and burst.
+func (arl *produceRateLimiter) RequestReservation(ctx context.Context, msgs ...message.MutableMessage) (*produceReservation, error) {
+	arl.cond.L.Lock()
+	defer arl.cond.L.Unlock()
+
+	msgSize := estimateMessageBytes(msgs)
+	state := arl.state.State
+	if state == streamingpb.WALRateLimitState_WAL_RATE_LIMIT_STATE_REJECT {
+		return nil, merr.WrapErrServiceRateLimit(0, fmt.Sprintf(
+			"wal rate limit rejected on pchannel %s (state=%s, msgSize=%d)", arl.channel, state.String(), msgSize))
 	}
-	return r, nil
+
+	now := time.Now()
+	limit := arl.limiter.Limit()
+	if limit == rate.Inf {
+		r := arl.limiter.ReserveN(now, msgSize)
+		return &produceReservation{mu: arl.cond.L, reservations: []*rate.Reservation{r}}, nil
+	}
+
+	burst := arl.limiter.Burst()
+	limitError := func(reason string, rate float64) error {
+		return merr.WrapErrServiceRateLimit(rate, fmt.Sprintf(
+			"wal rate limit %s on pchannel %s (state=%s, rate=%g, burst=%d, msgSize=%d)",
+			reason, arl.channel, state.String(), float64(limit), burst, msgSize))
+	}
+	if limit <= 0 {
+		return nil, limitError("rejected", 0)
+	}
+	if burst < 0 || (burst == 0 && msgSize > 0) {
+		return nil, limitError("burst exhausted", float64(limit))
+	}
+
+	// Even a zero-byte request must wait behind existing reservations.
+	r := &produceReservation{mu: arl.cond.L}
+	for remaining := msgSize; ; {
+		chunk := min(remaining, burst)
+		part := arl.limiter.ReserveN(now, chunk)
+		if !part.OK() {
+			r.cancelAt(now)
+			return nil, limitError("exceeded", float64(limit))
+		}
+		r.reservations = append(r.reservations, part)
+		remaining -= chunk
+		if remaining == 0 {
+			return r, nil
+		}
+	}
 }
 
 // UpdateRateLimitState updates the rate limit state.

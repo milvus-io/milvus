@@ -82,6 +82,16 @@ var (
 		Help: "Total of produce message",
 	}, WALChannelLabelName, WALAccessModelLabelName, StatusLabelName)
 
+	StreamingServiceClientProduceTxnExpiredRetryTotal = newStreamingServiceClientCounterVec(prometheus.CounterOpts{
+		Name: "produce_txn_expired_retry_total",
+		Help: "Number of retries scheduled after transaction expiration",
+	}, WALChannelLabelName)
+
+	StreamingServiceClientProduceTxnExpiredRetryBytes = newStreamingServiceClientCounterVec(prometheus.CounterOpts{
+		Name: "produce_txn_expired_retry_bytes",
+		Help: "Estimated message bytes scheduled for retry after transaction expiration",
+	}, WALChannelLabelName)
+
 	StreamingServiceClientSuccessProduceBytes = newStreamingServiceClientHistogramVec(prometheus.HistogramOpts{
 		Name:    "produce_success_bytes",
 		Help:    "Bytes of produced message",
@@ -748,6 +758,8 @@ func RegisterStreamingServiceClient(registry *prometheus.Registry) {
 		registry.MustRegister(StreamingServiceClientProducerTotal)
 		registry.MustRegister(StreamingServiceClientProduceTotal)
 		registry.MustRegister(StreamingServiceClientProduceBytes)
+		registry.MustRegister(StreamingServiceClientProduceTxnExpiredRetryTotal)
+		registry.MustRegister(StreamingServiceClientProduceTxnExpiredRetryBytes)
 		registry.MustRegister(StreamingServiceClientSuccessProduceBytes)
 		registry.MustRegister(StreamingServiceClientSuccessProduceDurationSeconds)
 		registry.MustRegister(StreamingServiceClientProduceRateLimitDelaySeconds)
