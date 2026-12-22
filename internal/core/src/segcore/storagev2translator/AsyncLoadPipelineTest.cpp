@@ -38,7 +38,6 @@
 
 #include "arrow/api.h"
 #include "common/EasyAssert.h"
-#include "common/ChunkWritePlan.h"
 #include "storage/LoadScheduling.h"
 #include "folly/CancellationToken.h"
 #include "folly/ExceptionWrapper.h"
@@ -862,7 +861,7 @@ TEST_F(AsyncLoadPipelineTest, MmapScratchIncludesAllVectorArrayTables) {
                                  true));
     }
     EXPECT_EQ(GetMmapWriteScratch(fields).Bytes(250000),
-              ChunkWritePlan::kMaxBufferBytes +
+              storage::PositionedFileWriter::kMaxChunkBufferBytes +
                   4 * (3 * 250000 + 1) * sizeof(uint32_t));
 }
 

@@ -275,8 +275,6 @@ func (node *QueryNode) RegisterSegcoreConfigWatcher() {
 	})
 	pt.WatchKeyPrefix("queryNode.segcore.load.localFileIO.", writerHandler)
 	pt.Watch("common.diskWriteMode", writerHandler)
-	pt.Watch("common.diskWriteBackend", writerHandler)
-	pt.Watch("common.diskWriteLowPriorityIdle", writerHandler)
 	pt.Watch("common.diskWriteBufferSizeKb", writerHandler)
 	pt.WatchKeyPrefix("common.diskWriteRateLimiter.", writerHandler)
 	// Watch does not replay changes made during storage initialization.

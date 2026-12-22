@@ -20,7 +20,7 @@
 #include "cachinglayer/Utils.h"
 #include "segcore/Utils.h"
 #include "common/ChunkWriter.h"
-#include "common/ChunkWritePlan.h"
+#include "storage/FileWriter.h"
 #include "common/EasyAssert.h"
 #include "common/Types.h"
 #include "common/SystemProperty.h"
@@ -154,7 +154,8 @@ ChunkTranslator::estimated_loading_usage(
     if (use_mmap_) {
         // Cells are written sequentially, so one pair of staging blocks suffices.
         const int64_t write_buffers =
-            cids.empty() ? 0 : ChunkWritePlan::kMaxBufferBytes;
+            cids.empty() ? 0
+                         : storage::PositionedFileWriter::kMaxChunkBufferBytes;
         return {{0, memory_size},
                 {memory_size * 2 + write_buffers, memory_size},
                 {}};

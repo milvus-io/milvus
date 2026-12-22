@@ -12,17 +12,13 @@
 #include "common/ChunkWritePlan.h"
 
 #include <algorithm>
-#include <atomic>
-#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <utility>
 
 #include "common/ChunkWriter.h"
 #include "common/EasyAssert.h"
-#include "folly/coro/Collect.h"
-#include "folly/coro/WithCancellation.h"
-#include "storage/FileWriter.h"
 
 namespace milvus {
 
@@ -30,24 +26,6 @@ void
 ChunkWritePlan::CheckAppend(size_t size) const {
     AssertInfo(size <= std::numeric_limits<size_t>::max() - size_,
                "Chunk write plan size overflows");
-}
-
-void
-ChunkWritePlan::AppendCopy(const void* data, size_t size) {
-    if (size == 0)
-        return;
-    CheckAppend(size);
-    AssertInfo(data != nullptr, "Cannot copy null chunk data");
-    const auto offset = copied_.size();
-    const auto* bytes = static_cast<const uint8_t*>(data);
-    copied_.insert(copied_.end(), bytes, bytes + size);
-    if (!pieces_.empty() &&
-        std::holds_alternative<size_t>(pieces_.back().source)) {
-        pieces_.back().size += size;
-    } else {
-        pieces_.push_back({size_, size, offset});
-    }
-    size_ += size;
 }
 
 void
@@ -112,35 +90,33 @@ ChunkWritePlan::KeepAlive(std::shared_ptr<const void> owner) {
 }
 
 const ChunkWritePlan::Piece*
-ChunkWritePlan::FindPiece(size_t offset) const {
-    auto piece = std::upper_bound(
-        pieces_.begin(),
-        pieces_.end(),
-        offset,
-        [](size_t value, const Piece& p) { return value < p.offset; });
-    return &*std::prev(piece);
+ChunkWritePlan::FindPiece(size_t offset, size_t size) const {
+    AssertInfo(offset <= size_ && size <= size_ - offset,
+               "Chunk range exceeds plan size");
+    if (!size)
+        return nullptr;
+    return &*std::prev(
+        std::ranges::upper_bound(pieces_, offset, {}, &Piece::offset));
 }
 
 const uint8_t*
-ChunkWritePlan::Data(const Piece& piece) const noexcept {
-    if (const auto* view = std::get_if<const uint8_t*>(&piece.source))
-        return *view;
-    if (const auto* offset = std::get_if<size_t>(&piece.source))
-        return copied_.data() + *offset;
-    return nullptr;
+ChunkWritePlan::ContiguousData(size_t offset, size_t size) const {
+    const auto* piece = FindPiece(offset, size);
+    if (!piece || size > piece->size - (offset - piece->offset))
+        return nullptr;
+    const auto* view = std::get_if<const uint8_t*>(&piece->source);
+    return view ? *view + (offset - piece->offset) : nullptr;
 }
 
 void
-ChunkWritePlan::CopyPieces(const Piece* piece,
-                           size_t offset,
-                           void* data,
-                           size_t size) const {
-    auto* out = static_cast<uint8_t*>(data);
-    while (size != 0) {
+ChunkWritePlan::CopyTo(size_t offset, std::span<uint8_t> output) const {
+    const auto* piece = FindPiece(offset, output.size());
+    while (!output.empty()) {
         const auto within = offset - piece->offset;
-        const auto count = std::min(size, piece->size - within);
-        if (const auto* bytes = Data(*piece)) {
-            std::memcpy(out, bytes + within, count);
+        const auto count = std::min(output.size(), piece->size - within);
+        auto* out = output.data();
+        if (const auto* view = std::get_if<const uint8_t*>(&piece->source)) {
+            std::memcpy(out, *view + within, count);
         } else if (const auto* bits = std::get_if<Booleans>(&piece->source)) {
             for (size_t i = 0; i < count; ++i) {
                 const auto bit = bits->offset + within + i;
@@ -155,106 +131,9 @@ ChunkWritePlan::CopyPieces(const Piece* piece,
         } else {
             std::memset(out, 0, count);
         }
-        out += count;
+        output = output.subspan(count);
         offset += count;
-        size -= count;
         ++piece;
-    }
-}
-
-folly::coro::Task<void>
-ChunkWritePlan::WriteAsync(storage::PositionedFileWriter& writer) const {
-    const auto token = co_await folly::coro::co_current_cancellation_token;
-    if (size_ == 0)
-        co_return;
-    const bool uring = writer.UsingIoUring();
-    using Buffer = std::unique_ptr<void, decltype(&std::free)>;
-    const auto capacity = std::min(kBlockBytes, size_);
-    const auto aligned_capacity =
-        (capacity + storage::FileWriter::ALIGNMENT_MASK) &
-        ~storage::FileWriter::ALIGNMENT_MASK;
-    auto block_data =
-        [&](size_t offset, size_t bytes, Buffer& scratch) -> const void* {
-        const auto* piece = FindPiece(offset);
-        const auto within = offset - piece->offset;
-        if (const auto* data = Data(*piece);
-            data && bytes <= piece->size - within &&
-            writer.CanWriteWithoutCopy(offset, data + within, bytes)) {
-            return data + within;
-        }
-
-        if (!scratch) {
-            scratch.reset(std::aligned_alloc(
-                storage::FileWriter::ALIGNMENT_BYTES, aligned_capacity));
-            if (!scratch) {
-                ThrowInfo(ErrorCode::MemAllocateFailed,
-                          "Failed to allocate chunk write buffer of size {}",
-                          aligned_capacity);
-            }
-        }
-        CopyPieces(piece, offset, scratch.get(), bytes);
-        return scratch.get();
-    };
-    if (!uring || size_ <= kBlockBytes) {
-        Buffer scratch(nullptr, std::free);
-        storage::io::WriteRateLimiter::WaitState waits;
-        for (size_t offset = 0; offset < size_;) {
-            if (token.isCancellationRequested()) {
-                ThrowInfo(ErrorCode::FollyCancel, "Chunk plan write cancelled");
-            }
-            const auto bytes = std::min(kBlockBytes, size_ - offset);
-            const auto* data = block_data(offset, bytes, scratch);
-            if (uring) {
-                co_await writer.WriteAtAsync(
-                    offset, data, bytes, token, &waits);
-            } else {
-                // The finalizer may occupy the only local file worker.
-                writer.WriteAt(offset, data, bytes, token, &waits);
-            }
-            offset += bytes;
-        }
-    } else {
-        // A worker reuses its own buffer only after its previous write drains.
-        // The offset only assigns disjoint ranges; the plan is immutable.
-        std::atomic<size_t> next{0};
-        folly::CancellationSource failure;
-        const auto write_token =
-            folly::cancellation_token_merge(token, failure.getToken());
-        auto worker = [&]() -> folly::coro::Task<void> {
-            Buffer scratch(nullptr, std::free);
-            storage::io::WriteRateLimiter::WaitState waits;
-            try {
-                while (!write_token.isCancellationRequested()) {
-                    const auto offset =
-                        next.fetch_add(kBlockBytes, std::memory_order_relaxed);
-                    if (offset >= size_) {
-                        co_return;
-                    }
-                    const auto bytes = std::min(kBlockBytes, size_ - offset);
-                    const auto* data = block_data(offset, bytes, scratch);
-                    co_await writer.WriteAtAsync(
-                        offset, data, bytes, write_token, &waits);
-                }
-            } catch (...) {
-                failure.requestCancellation();
-                throw;
-            }
-        };
-        // Drain both workers before releasing borrowed data. Prefer the I/O
-        // error over cancellation of the other worker.
-        auto [left, right] = co_await folly::coro::co_withCancellation(
-            folly::CancellationToken{},
-            folly::coro::collectAllTry(worker(), worker()));
-        if (left.hasException()) {
-            const auto* error = left.exception().get_exception<SegcoreError>();
-            if (!error || error->get_error_code() != ErrorCode::FollyCancel)
-                left.throwIfFailed();
-        }
-        right.throwIfFailed();
-        left.throwIfFailed();
-    }
-    if (token.isCancellationRequested()) {
-        ThrowInfo(ErrorCode::FollyCancel, "Chunk plan write cancelled");
     }
 }
 

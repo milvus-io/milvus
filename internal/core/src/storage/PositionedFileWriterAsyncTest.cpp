@@ -48,6 +48,7 @@
 #include <linux/ioprio.h>
 #include <poll.h>
 #include <sys/eventfd.h>
+#include <sys/syscall.h>
 #endif
 #include "gtest/gtest.h"
 
@@ -146,7 +147,7 @@ TEST_F(PositionedFileWriterAsyncTest, ChunkMapsOriginalFileAfterRename) {
             {}));
         std::filesystem::rename(Path(), Path("original"));
         std::ofstream(Path()) << "replacement";
-        target->write("abc", 3);
+        target->write_view("abc", 3);
         auto* data = blockingWait(target->releaseAsync());
         ASSERT_EQ(std::filesystem::file_size(Path("original")), 4097);
         EXPECT_EQ(std::string(data, 3), "abc");
@@ -274,12 +275,21 @@ TEST_F(PositionedFileWriterAsyncTest, BlockWritesRetainWaitBudget) {
     }
 }
 
+TEST_F(PositionedFileWriterAsyncTest, RejectsIncompleteChunkBeforeWriting) {
+    ChunkWritePlan plan;
+    plan.AppendView("a", 1);
+    PositionedFileWriter writer(
+        Path(), 4096, io::Priority::LOW, Mode::BUFFERED);
+    EXPECT_ANY_THROW(blockingWait(writer.WriteChunkAsync(plan)));
+    EXPECT_EQ(std::filesystem::file_size(Path()), 0);
+}
+
 TEST_F(PositionedFileWriterAsyncTest, ChunkPlanBorrowsEligibleBlocks) {
     if (!AsyncFileIO::GetInstance(AsyncFileIO::Backend::IoUring)
              .UsingIoUring()) {
         GTEST_SKIP() << "io_uring unavailable";
     }
-    constexpr size_t block = ChunkWritePlan::kBlockBytes;
+    constexpr size_t block = PositionedFileWriter::kChunkBlockBytes;
     std::unique_ptr<char, decltype(&std::free)> source(
         static_cast<char*>(
             std::aligned_alloc(FileWriter::ALIGNMENT_BYTES, 3 * block)),
@@ -290,7 +300,7 @@ TEST_F(PositionedFileWriterAsyncTest, ChunkPlanBorrowsEligibleBlocks) {
     plan.AppendView(source.get(), block);
     plan.AppendZeros(block);
     plan.AppendView(source.get() + 1, 2 * block);
-    plan.AppendCopy("h", 1);
+    plan.AppendView("h", 1);
     plan.AppendView(source.get(), block - 1);
     for (auto mode : {Mode::BUFFERED, Mode::DIRECT}) {
         PositionedFileWriter writer(
@@ -324,7 +334,7 @@ TEST_F(PositionedFileWriterAsyncTest, ChunkPlanBorrowsEligibleBlocks) {
                 }
                 co_return size;
             });
-        blockingWait(plan.WriteAsync(writer));
+        blockingWait(writer.WriteChunkAsync(plan));
         EXPECT_EQ(calls, 5);
     }
 }
@@ -334,10 +344,10 @@ TEST_F(PositionedFileWriterAsyncTest, ChunkPlanRefillsOnlyTheCompletedBuffer) {
              .UsingIoUring()) {
         GTEST_SKIP() << "io_uring unavailable";
     }
-    constexpr size_t block = ChunkWritePlan::kBlockBytes;
+    constexpr size_t block = PositionedFileWriter::kChunkBlockBytes;
     ChunkWritePlan plan;
     plan.AppendZeros(2 * block);
-    plan.AppendCopy("x", 1);
+    plan.AppendView("x", 1);
     plan.AppendZeros(7);
     for (size_t slow : {size_t{0}, block}) {
         PositionedFileWriter writer(
@@ -368,9 +378,9 @@ TEST_F(PositionedFileWriterAsyncTest, ChunkPlanRefillsOnlyTheCompletedBuffer) {
                 co_return size;
             });
         folly::ManualExecutor executor;
-        auto task =
-            folly::coro::co_withExecutor(&executor, plan.WriteAsync(writer))
-                .start();
+        auto task = folly::coro::co_withExecutor(&executor,
+                                                 writer.WriteChunkAsync(plan))
+                        .start();
         executor.drain();
         EXPECT_EQ(calls, 2);
         first_done.post();
@@ -392,7 +402,7 @@ TEST_F(PositionedFileWriterAsyncTest, ChunkPlanDrainsBothRequestsOnFailure) {
     }
     LocalFileIOPool::GetInstance().Configure(0);
     milvus::ChunkWritePlan plan;
-    const std::string bytes(3 * milvus::ChunkWritePlan::kBlockBytes, 'p');
+    const std::string bytes(3 * PositionedFileWriter::kChunkBlockBytes, 'p');
     plan.AppendView(bytes.data(), bytes.size());
     PositionedFileWriter writer(
         Path(), bytes.size(), io::Priority::LOW, Mode::BUFFERED);
@@ -405,7 +415,7 @@ TEST_F(PositionedFileWriterAsyncTest, ChunkPlanDrainsBothRequestsOnFailure) {
         [&](int, const void* data, size_t size, size_t offset)
             -> folly::coro::Task<int> {
             ++calls;
-            EXPECT_EQ(size, milvus::ChunkWritePlan::kBlockBytes);
+            EXPECT_EQ(size, PositionedFileWriter::kChunkBlockBytes);
             if (offset == 0) {
                 co_await fail;
                 co_return -EIO;
@@ -418,8 +428,9 @@ TEST_F(PositionedFileWriterAsyncTest, ChunkPlanDrainsBothRequestsOnFailure) {
                 2;  // A cancelled peer must not retry the short write.
         });
     folly::ManualExecutor executor;
-    auto task = folly::coro::co_withExecutor(&executor, plan.WriteAsync(writer))
-                    .start();
+    auto task =
+        folly::coro::co_withExecutor(&executor, writer.WriteChunkAsync(plan))
+            .start();
     executor.drain();
     EXPECT_EQ(calls, 2);
     EXPECT_FALSE(task.isReady());
@@ -443,7 +454,7 @@ TEST_F(PositionedFileWriterAsyncTest,
     LocalFileIOPool::GetInstance().Configure(0);
     for (const bool cancel : {false, true}) {
         milvus::ChunkWritePlan plan;
-        plan.AppendZeros(3 * milvus::ChunkWritePlan::kBlockBytes);
+        plan.AppendZeros(3 * PositionedFileWriter::kChunkBlockBytes);
         PositionedFileWriter writer(
             Path(), plan.Size(), io::Priority::LOW, Mode::BUFFERED);
         folly::coro::Baton release;
@@ -461,11 +472,12 @@ TEST_F(PositionedFileWriterAsyncTest,
             });
         folly::CancellationSource cancellation;
         folly::ManualExecutor executor;
-        auto task = folly::coro::co_withExecutor(
-                        &executor,
-                        folly::coro::co_withCancellation(
-                            cancellation.getToken(), plan.WriteAsync(writer)))
-                        .start();
+        auto task =
+            folly::coro::co_withExecutor(
+                &executor,
+                folly::coro::co_withCancellation(cancellation.getToken(),
+                                                 writer.WriteChunkAsync(plan)))
+                .start();
         executor.drain();
         EXPECT_EQ(calls, 2);
         EXPECT_EQ(active, 2);
@@ -498,7 +510,7 @@ TEST_F(PositionedFileWriterAsyncTest,
     }
     LocalFileIOPool::GetInstance().Configure(0);
     milvus::ChunkWritePlan plan;
-    plan.AppendZeros(2 * milvus::ChunkWritePlan::kBlockBytes);
+    plan.AppendZeros(2 * PositionedFileWriter::kChunkBlockBytes);
     PositionedFileWriter writer(
         Path(), plan.Size(), io::Priority::LOW, Mode::BUFFERED);
     folly::coro::Baton release;
@@ -515,8 +527,8 @@ TEST_F(PositionedFileWriterAsyncTest,
     folly::ManualExecutor executor;
     auto task = folly::coro::co_withExecutor(
                     &executor,
-                    folly::coro::co_withCancellation(cancellation.getToken(),
-                                                     plan.WriteAsync(writer)))
+                    folly::coro::co_withCancellation(
+                        cancellation.getToken(), writer.WriteChunkAsync(plan)))
                     .start();
     executor.drain();
     ASSERT_EQ(submitted, 2);
@@ -611,21 +623,49 @@ HoldNativeSubmit(io_uring* ring) {
 }
 }  // namespace
 
-TEST_F(PositionedFileWriterAsyncTest, FailedSyncClosesFileBeforeMapping) {
+TEST_F(PositionedFileWriterAsyncTest, PoolSyncRestoresThreadIoPriority) {
+    AsyncFileIO::SetBackend(AsyncFileIO::Backend::Pool);
+    const auto original = syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0);
+    ASSERT_GE(original, 0);
+    const auto restore = folly::makeGuard([&] {
+        EXPECT_EQ(syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, original), 0);
+    });
+    const int priorities[] = {0,
+                              IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 4),
+                              IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0)};
+    for (const int previous : priorities) {
+        ASSERT_EQ(syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, previous), 0);
+        for (auto priority :
+             {io::Priority::HIGH, io::Priority::MIDDLE, io::Priority::LOW}) {
+            PositionedFileWriter writer(Path(), 1, priority, Mode::BUFFERED);
+            writer.SetFdatasyncOnFinish();
+            writer.WriteAt(0, "x", 1);
+            EXPECT_EQ(writer.Finish(), 1);
+            EXPECT_EQ(syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0), previous);
+        }
+    }
+}
+
+TEST_F(PositionedFileWriterAsyncTest, OnlyBufferedWritesSyncBeforeMapping) {
+    const auto previous = syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0);
     for (const auto backend :
          {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
         AsyncFileIO::SetBackend(backend);
-        PositionedFileWriter writer(
-            Path(), 4096, io::Priority::LOW, Mode::BUFFERED);
-        writer.SetFdatasyncOnFinish();
-        // An eventfd is valid but cannot be synced or mapped.
-        auto& fd = PositionedFileWriterTestAccessor::Descriptor(writer);
-        ASSERT_EQ(close(fd), 0);
-        fd = eventfd(0, EFD_CLOEXEC);
-        ASSERT_GE(fd, 0);
-        ExpectCode([&] { blockingWait(writer.FinishAndMapAsync(false)); },
-                   ErrorCode::FileWriteFailed);
-        EXPECT_EQ(fd, -1);
+        for (auto mode : {Mode::BUFFERED, Mode::DIRECT}) {
+            PositionedFileWriter writer(Path(), 4096, io::Priority::LOW, mode);
+            writer.SetFdatasyncOnFinish();
+            // An eventfd cannot be synced or mapped. Direct I/O reaches mmap.
+            auto& fd = PositionedFileWriterTestAccessor::Descriptor(writer);
+            ASSERT_EQ(close(fd), 0);
+            fd = eventfd(0, EFD_CLOEXEC);
+            ASSERT_GE(fd, 0);
+            ExpectCode([&] { blockingWait(writer.FinishAndMapAsync(false)); },
+                       mode == Mode::BUFFERED ? ErrorCode::FileWriteFailed
+                                              : ErrorCode::MmapError);
+            if (mode == Mode::BUFFERED)
+                EXPECT_EQ(fd, -1);
+            EXPECT_EQ(syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0), previous);
+        }
     }
 }
 

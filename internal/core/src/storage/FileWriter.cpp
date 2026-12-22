@@ -30,9 +30,11 @@
 #include <sys/syscall.h>
 #endif
 
+#include "common/ChunkWritePlan.h"
 #include "common/FastMem.h"
 #include "folly/ScopeGuard.h"
 #include "folly/coro/BlockingWait.h"
+#include "folly/coro/Collect.h"
 #include "folly/coro/Error.h"
 #include "folly/coro/Sleep.h"
 #include "folly/coro/WithCancellation.h"
@@ -46,9 +48,9 @@ namespace {
 // Temporarily lowers only LOW final writeback; errors must not skip file I/O.
 class ScopedWritebackPriority {
  public:
-    ScopedWritebackPriority(io::Priority priority, bool enabled) {
+    explicit ScopedWritebackPriority(io::Priority priority) {
 #ifdef __linux__
-        if (!enabled || priority != io::Priority::LOW) {
+        if (priority != io::Priority::LOW) {
             return;
         }
         previous_ = syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0);
@@ -147,6 +149,20 @@ PositionedWriteWithRateLimit(int fd,
 size_t
 RoundUpToAlignment(size_t size) {
     return (size + FileWriter::ALIGNMENT_MASK) & ~FileWriter::ALIGNMENT_MASK;
+}
+
+using AlignedBuffer = std::unique_ptr<void, decltype(&std::free)>;
+
+AlignedBuffer
+AllocateAlignedBuffer(size_t size) {
+    AlignedBuffer buffer(std::aligned_alloc(FileWriter::ALIGNMENT_BYTES, size),
+                         std::free);
+    if (!buffer) {
+        ThrowInfo(ErrorCode::MemAllocateFailed,
+                  "Failed to allocate aligned write buffer of size {}",
+                  size);
+    }
+    return buffer;
 }
 
 int
@@ -320,11 +336,6 @@ FileWriter::~FileWriter() {
 }
 
 void
-FileWriter::SetFdatasyncOnFinish() {
-    fdatasync_on_finish_ = true;
-}
-
-void
 FileWriter::Cleanup() noexcept {
     if (fd_ != -1) {
         close(fd_);
@@ -361,24 +372,6 @@ FileWriter::PositionedWriteWithCheck(const void* data,
         write_failed_ = true;
         Cleanup();
         throw;
-    }
-}
-
-void
-FileWriter::SyncFileData() {
-    int ret;
-    do {
-        ret = sync_file_data_hook_for_test_ ? sync_file_data_hook_for_test_()
-                                            : SyncData(fd_);
-    } while (ret == -1 && errno == EINTR);
-    if (ret != 0) {
-        auto saved_errno = errno;
-        write_failed_ = true;
-        Cleanup();
-        ThrowInfo(ErrorCode::FileWriteFailed,
-                  "Failed to sync file data: {}, error: {}",
-                  filename_,
-                  strerror(saved_errno));
     }
 }
 
@@ -480,9 +473,6 @@ FileWriter::FlushWithDirectIO() {
 
 void
 FileWriter::FlushWithBufferedIO() {
-    if (offset_ == 0) {
-        return;
-    }
     PositionedWriteWithCheck(aligned_buf_, offset_, file_size_);
     file_size_ += offset_;
     offset_ = 0;
@@ -498,21 +488,11 @@ FileWriter::Finish() {
                "Cannot finish file {}: an earlier write to it failed",
                filename_);
 
-    const bool needs_finish_io =
-        offset_ != 0 ||
-        (fdatasync_on_finish_ && !use_direct_io_ && file_size_ != 0);
-    if (needs_finish_io) {
-        const ScopedWritebackPriority writeback_priority(
-            priority_, fdatasync_on_finish_ && !use_direct_io_);
-        if (offset_ != 0) {
-            if (use_direct_io_) {
-                FlushWithDirectIO();
-            } else {
-                FlushWithBufferedIO();
-            }
-        }
-        if (fdatasync_on_finish_ && !use_direct_io_) {
-            SyncFileData();
+    if (offset_ != 0) {
+        if (use_direct_io_) {
+            FlushWithDirectIO();
+        } else {
+            FlushWithBufferedIO();
         }
     }
 
@@ -670,7 +650,7 @@ PositionedFileWriter::Cleanup() noexcept {
 struct PositionedFileWriter::PreparedWrite {
     const void* data;
     size_t size;
-    std::unique_ptr<void, decltype(&free)> buffer{nullptr, free};
+    AlignedBuffer buffer{nullptr, std::free};
 };
 
 PositionedFileWriter::PreparedWrite
@@ -714,13 +694,7 @@ PositionedFileWriter::PrepareWrite(size_t file_offset,
         write_size <= static_cast<size_t>(std::numeric_limits<off_t>::max()) -
                           file_offset,
         "Aligned positioned write exceeds off_t range");
-    std::unique_ptr<void, decltype(&free)> buffer(
-        aligned_alloc(FileWriter::ALIGNMENT_BYTES, write_size), free);
-    if (!buffer) {
-        ThrowInfo(ErrorCode::MemAllocateFailed,
-                  "Failed to allocate aligned write buffer of size {}",
-                  write_size);
-    }
+    auto buffer = AllocateAlignedBuffer(write_size);
     memcpy(buffer.get(), data, size);
     if (write_size > size) {
         memset(static_cast<char*>(buffer.get()) + size, 0, write_size - size);
@@ -832,6 +806,93 @@ PositionedFileWriter::WriteAtAsync(size_t file_offset,
     }
 }
 
+folly::coro::Task<void>
+PositionedFileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
+    AssertInfo(plan.Size() == file_size_,
+               "Chunk plan size {} does not match file size {}",
+               plan.Size(),
+               file_size_);
+    if (file_size_ == 0)
+        co_return;
+
+    const auto token = co_await folly::coro::co_current_cancellation_token;
+    const bool uring = UsingIoUring();
+    const auto capacity =
+        RoundUpToAlignment(std::min(kChunkBlockBytes, file_size_));
+    auto block_data = [&](size_t offset,
+                          size_t bytes,
+                          AlignedBuffer& scratch) -> const void* {
+        const auto* data = plan.ContiguousData(offset, bytes);
+        if (data && CanWriteWithoutCopy(offset, data, bytes))
+            return data;
+        if (!scratch)
+            scratch = AllocateAlignedBuffer(capacity);
+        plan.CopyTo(offset, {static_cast<uint8_t*>(scratch.get()), bytes});
+        return scratch.get();
+    };
+    if (!uring || file_size_ <= kChunkBlockBytes) {
+        AlignedBuffer scratch(nullptr, std::free);
+        io::WriteRateLimiter::WaitState waits;
+        for (size_t offset = 0; offset < file_size_;) {
+            if (token.isCancellationRequested()) {
+                ThrowInfo(ErrorCode::FollyCancel, "Chunk plan write cancelled");
+            }
+            const auto bytes = std::min(kChunkBlockBytes, file_size_ - offset);
+            const auto* data = block_data(offset, bytes, scratch);
+            if (uring) {
+                co_await WriteAtAsync(offset, data, bytes, token, &waits);
+            } else {
+                // The finalizer may occupy the only local file worker.
+                WriteAt(offset, data, bytes, token, &waits);
+            }
+            offset += bytes;
+        }
+    } else {
+        // A worker reuses its own buffer only after its previous write drains.
+        // The offset only assigns disjoint ranges; the plan is immutable.
+        std::atomic<size_t> next{0};
+        folly::CancellationSource failure;
+        const auto write_token =
+            folly::cancellation_token_merge(token, failure.getToken());
+        auto worker = [&]() -> folly::coro::Task<void> {
+            AlignedBuffer scratch(nullptr, std::free);
+            io::WriteRateLimiter::WaitState waits;
+            try {
+                while (!write_token.isCancellationRequested()) {
+                    const auto offset = next.fetch_add(
+                        kChunkBlockBytes, std::memory_order_relaxed);
+                    if (offset >= file_size_) {
+                        co_return;
+                    }
+                    const auto bytes =
+                        std::min(kChunkBlockBytes, file_size_ - offset);
+                    const auto* data = block_data(offset, bytes, scratch);
+                    co_await WriteAtAsync(
+                        offset, data, bytes, write_token, &waits);
+                }
+            } catch (...) {
+                failure.requestCancellation();
+                throw;
+            }
+        };
+        // Drain both workers before releasing borrowed data. Prefer the I/O
+        // error over cancellation of the other worker.
+        auto [left, right] = co_await folly::coro::co_withCancellation(
+            folly::CancellationToken{},
+            folly::coro::collectAllTry(worker(), worker()));
+        if (left.hasException()) {
+            const auto* error = left.exception().get_exception<SegcoreError>();
+            if (!error || error->get_error_code() != ErrorCode::FollyCancel)
+                left.throwIfFailed();
+        }
+        right.throwIfFailed();
+        left.throwIfFailed();
+    }
+    if (token.isCancellationRequested()) {
+        ThrowInfo(ErrorCode::FollyCancel, "Chunk plan write cancelled");
+    }
+}
+
 bool
 PositionedFileWriter::UsingIoUring() const {
     return AsyncFileIO::GetInstance(async_backend_).UsingIoUring();
@@ -865,12 +926,19 @@ PositionedFileWriter::BeginFinish(bool fully_written) {
     auto& io = AsyncFileIO::GetInstance(async_backend_);
     int error = 0;
     if (io.UsingIoUring()) {
-        error = -(co_await io.SyncData(
-            fd_, ResolveOrder(co_await folly::coro::co_current_executor)));
+        const auto order = ResolveOrder(co_await folly::coro::co_current_executor);
+        do {
+            error = -(co_await io.SyncData(fd_, order));
+        } while (error == EINTR);
     } else {
         // The priority guard is thread-local. Never suspend inside it.
-        const ScopedWritebackPriority writeback_priority(priority_, true);
-        if (SyncData(fd_) != 0)
+        const ScopedWritebackPriority writeback_priority(priority_);
+        int ret;
+        do {
+            ret = sync_file_data_hook_for_test_ ? sync_file_data_hook_for_test_()
+                                                : SyncData(fd_);
+        } while (ret == -1 && errno == EINTR);
+        if (ret != 0)
             error = errno;
     }
     if (error != 0) {

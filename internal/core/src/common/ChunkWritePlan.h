@@ -14,14 +14,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <variant>
 #include <vector>
-
-#include "folly/coro/Task.h"
-
-namespace milvus::storage {
-class PositionedFileWriter;
-}
 
 namespace milvus {
 
@@ -29,18 +24,9 @@ class ArrayChunkWriter;
 class ChunkBitmap;
 class MmapChunkTarget;
 
-/** @brief Owns temporary serialization bytes and retains borrowed sources until
- * positioned writes complete. Build once, then execute without modifying it.
- */
+// Describes the serialized chunk. Retain borrowed sources until all reads finish.
 class ChunkWritePlan {
  public:
-    static constexpr size_t kBlockBytes = 1024 * 1024;
-    static constexpr size_t kMaxBufferBytes = 2 * kBlockBytes;
-
-    // Copies ephemeral bytes; consecutive copies share one metadata range.
-    void
-    AppendCopy(const void* data, size_t size);
-    // The source must remain valid through WriteAsync; retain its owner below.
     void
     AppendView(const void* data, size_t size);
     void
@@ -55,11 +41,13 @@ class ChunkWritePlan {
     Size() const noexcept {
         return size_;
     }
-    // Borrows this plan and writer until completion. At most two 1 MiB buffers
-    // exist. Both workers drain before errors propagate. Pool writes run inline
-    // so a caller already running on LocalFileIOPool cannot deadlock itself.
-    [[nodiscard]] folly::coro::Task<void>
-    WriteAsync(storage::PositionedFileWriter& writer) const;
+
+    // Returns null if the range needs assembly from multiple or encoded pieces.
+    const uint8_t*
+    ContiguousData(size_t offset, size_t size) const;
+
+    void
+    CopyTo(size_t offset, std::span<uint8_t> output) const;
 
  private:
     friend class MmapChunkTarget;
@@ -67,8 +55,6 @@ class ChunkWritePlan {
 
     void
     AppendBitmap(const ChunkBitmap& bitmap, size_t bytes);
-
-    friend class ChunkWritePlanTestAccessor;
 
     // Borrows an ARRAY payload as one range, using the writer's row offsets.
     void
@@ -78,9 +64,8 @@ class ChunkWritePlan {
         const uint8_t* bits;
         size_t offset;
     };
-    // size_t refers into copied_; monostate represents zero-fill.
+    // monostate represents zero-fill.
     using Source = std::variant<const uint8_t*,
-                                size_t,
                                 std::monostate,
                                 Booleans,
                                 const ChunkBitmap*,
@@ -90,25 +75,15 @@ class ChunkWritePlan {
         size_t size;
         Source source;
     };
-    // Contiguous sources can be used both directly and in mixed blocks.
-    const uint8_t*
-    Data(const Piece& piece) const noexcept;
 
     const Piece*
-    FindPiece(size_t offset) const;
-
-    void
-    CopyPieces(const Piece* piece,
-               size_t offset,
-               void* data,
-               size_t size) const;
+    FindPiece(size_t offset, size_t size) const;
 
     void
     CheckAppend(size_t size) const;
 
     size_t size_{0};
     std::vector<Piece> pieces_;
-    std::vector<uint8_t> copied_;
     std::vector<std::shared_ptr<const void>> owners_;
 };
 

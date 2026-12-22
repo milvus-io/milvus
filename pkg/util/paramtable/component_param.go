@@ -6491,22 +6491,24 @@ user-task-polling:
 	}
 	p.LoadFieldDataCellTargetSizeBytes.Init(base.mgr)
 
-	// Preserve the existing disk writer keys as fallbacks during migration.
 	initWriter := func(item *ParamItem, key, legacy, value, doc string) {
 		*item = ParamItem{
 			Key:          localFileIOPrefix + key,
-			FallbackKeys: []string{"common.diskWrite" + legacy},
-			Version:      "2.6.0",
+			Version:      "3.1.0",
 			DefaultValue: value,
 			Doc:          doc,
 			Export:       false,
 		}
+		if legacy != "" {
+			item.Version = "2.6.0"
+			item.FallbackKeys = []string{"common.diskWrite" + legacy}
+		}
 		item.Init(base.mgr)
 	}
 	initWriter(&p.DiskWriteMode, "writeMode", "Mode", "buffered", "Local file write mode (buffered or direct).")
-	initWriter(&p.DiskWriteBackend, "writeBackend", "Backend", "pool",
+	initWriter(&p.DiskWriteBackend, "writeBackend", "", "pool",
 		"Positioned writes use pool or io_uring. Changes apply to newly opened files. Unavailable kernels use pool.")
-	initWriter(&p.DiskWriteLowPriorityIdle, "writeLowPriorityIdle", "LowPriorityIdle", "true",
+	initWriter(&p.DiskWriteLowPriorityIdle, "writeLowPriorityIdle", "", "true",
 		"Use IDLE for LOW io_uring writes. Disable to leave request priority at zero.")
 	initWriter(&p.DiskWriteBufferSizeKb, "writeBufferSizeKb", "BufferSizeKb", "64",
 		"Per-writer buffer in KiB for buffered and direct writes at all priorities. Clamped to [4, 65536] and rounded up to a multiple of 4 KiB.")
