@@ -213,7 +213,8 @@ PhyVectorSearchNode::GetOutput() {
         // SegCoreSearch stores the request trace in SearchInfo before constructing
         // the execution plan. Its OpContext carries cancellation but need not have
         // trace_context populated on this path.
-        if (op_context != nullptr && search_info_.trace_ctx_.traceID != nullptr) {
+        if (op_context != nullptr &&
+            search_info_.trace_ctx_.traceID != nullptr) {
             checkpoint = rrtest::ComputeCheckpoint::Match(
                 tracer::GetTraceIDAsHexStr(&search_info_.trace_ctx_),
                 num_queries,
@@ -226,11 +227,12 @@ PhyVectorSearchNode::GetOutput() {
             // Deliberately narrow test contract. Never silently change unsupported
             // query semantics when a checkpoint is armed.
             auto field = segment_->get_field_meta(search_info_.field_id_);
-            AssertInfo(field.get_data_type() == DataType::VECTOR_FLOAT &&
-                           !ph.element_level_ && src_offsets == nullptr &&
-                           !search_info_.has_group_by() &&
-                           !search_info_.iterative_filter_execution,
-                       "T14 compute checkpoint requires plain FLOAT_VECTOR search");
+            AssertInfo(
+                field.get_data_type() == DataType::VECTOR_FLOAT &&
+                    !ph.element_level_ && src_offsets == nullptr &&
+                    !search_info_.has_group_by() &&
+                    !search_info_.iterative_filter_execution,
+                "T14 compute checkpoint requires plain FLOAT_VECTOR search");
             // The first query is real work from the original batch, not a probe.
             segment_->vector_search(search_info_,
                                     src_data,
