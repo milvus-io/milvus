@@ -389,7 +389,10 @@ class ReaderSnapshot : public SegmentReadSnapshot {
     }
 
     segcore::FieldIndexCapability
-    ResolveIndexCapability(OpContext*, FieldId field_id) const override {
+    ResolveIndexCapability(
+        OpContext*,
+        FieldId field_id,
+        segcore::CapabilityResolveOption = {}) const override {
         return segcore::FieldIndexCapability(field_id);
     }
 
