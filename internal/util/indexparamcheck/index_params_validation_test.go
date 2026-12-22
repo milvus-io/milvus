@@ -298,6 +298,14 @@ func TestElementNullableArrayOfVectorMetrics(t *testing.T) {
 	assert.ErrorContains(t, ValidateFieldIndexParams(scalar, map[string]string{common.IndexTypeKey: IndexINVERTED}),
 		"indexing element-nullable ARRAY field scores is not supported yet")
 
+	structScalar := &schemapb.FieldSchema{
+		Name: "items[scores]", DataType: schemapb.DataType_Array,
+		ElementType: schemapb.DataType_Int64, ElementNullable: true,
+	}
+	for _, indexType := range []string{IndexINVERTED, IndexBitmap, IndexSTLSORT, AutoIndex} {
+		assert.NoError(t, ValidateFieldIndexParams(structScalar, map[string]string{common.IndexTypeKey: indexType}), indexType)
+	}
+
 	field := &schemapb.FieldSchema{
 		Name: "vectors", DataType: schemapb.DataType_ArrayOfVector,
 		ElementType: schemapb.DataType_FloatVector, ElementNullable: true,

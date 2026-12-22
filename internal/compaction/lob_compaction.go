@@ -19,6 +19,7 @@ package compaction
 import (
 	"context"
 	"fmt"
+	"maps"
 	"path"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -192,6 +193,11 @@ func DecideLOBStrategyFromManifest(lobFiles []packed.LobFileInfo, fieldID int64,
 	}
 }
 
+func cloneLobFileInfo(file packed.LobFileInfo) packed.LobFileInfo {
+	file.Properties = maps.Clone(file.Properties)
+	return file
+}
+
 // MergeLOBFiles merges LOB file information from multiple manifests (source segments)
 // used in REUSE_ALL mode where TEXT column bytes are directly copied.
 //
@@ -215,7 +221,7 @@ func MergeLOBFiles(allLobFiles [][]packed.LobFileInfo, fieldID int64) []packed.L
 				existing.ValidRows += file.ValidRows
 			} else {
 				// first occurrence of this file
-				fileCopy := file
+				fileCopy := cloneLobFileInfo(file)
 				fileRefMap[file.Path] = &fileCopy
 			}
 		}
@@ -451,7 +457,7 @@ func (ctx *LOBCompactionContext) GetMergedLobFiles(fieldID int64) []packed.LobFi
 	for _, files := range ctx.AllLobFiles {
 		for _, file := range files {
 			if file.FieldID == fieldID {
-				result = append(result, file)
+				result = append(result, cloneLobFileInfo(file))
 			}
 		}
 	}
@@ -481,7 +487,9 @@ func (ctx *LOBCompactionContext) GetAllMergedLobFilesWithUpdatedStats() []packed
 		stats := ctx.SegmentRowStats[segmentID]
 		if stats == nil {
 			// no stats available, use original values
-			result = append(result, lobFiles...)
+			for _, file := range lobFiles {
+				result = append(result, cloneLobFileInfo(file))
+			}
 			continue
 		}
 
@@ -496,7 +504,7 @@ func (ctx *LOBCompactionContext) GetAllMergedLobFilesWithUpdatedStats() []packed
 		}
 
 		for _, file := range lobFiles {
-			updatedFile := file
+			updatedFile := cloneLobFileInfo(file)
 			updatedFile.ValidRows = int64(float64(file.ValidRows) * survivalRatio)
 			if updatedFile.ValidRows < 0 {
 				updatedFile.ValidRows = 0
@@ -511,7 +519,9 @@ func (ctx *LOBCompactionContext) GetAllMergedLobFilesWithUpdatedStats() []packed
 func (ctx *LOBCompactionContext) GetAllMergedLobFiles() []packed.LobFileInfo {
 	var result []packed.LobFileInfo
 	for _, files := range ctx.AllLobFiles {
-		result = append(result, files...)
+		for _, file := range files {
+			result = append(result, cloneLobFileInfo(file))
+		}
 	}
 	return result
 }
@@ -667,7 +677,7 @@ func (ctx *LOBCompactionContext) GetReuseAllLobFilesWithUpdatedStats() []packed.
 			// no stats available, use original values but filter by field
 			for _, file := range lobFiles {
 				if reuseAllFieldIDs[file.FieldID] {
-					result = append(result, file)
+					result = append(result, cloneLobFileInfo(file))
 				}
 			}
 			continue
@@ -684,7 +694,7 @@ func (ctx *LOBCompactionContext) GetReuseAllLobFilesWithUpdatedStats() []packed.
 				continue
 			}
 
-			updatedFile := file
+			updatedFile := cloneLobFileInfo(file)
 			updatedFile.ValidRows = int64(float64(file.ValidRows) * survivalRatio)
 			if updatedFile.ValidRows < 0 {
 				updatedFile.ValidRows = 0

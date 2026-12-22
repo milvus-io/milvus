@@ -116,6 +116,19 @@ When Phase 2 RPC admission is full, the Framework asks the scheduler to clean up
 - If the RPC has a deadline, multiply its remaining time by `min(maxQueueWaitRatio, 1)`.
 - If `maxQueueWait > 0`, also cap the wait at that duration.
 
+While two Views race, each mirror fanout, including filter and ANN calls,
+stores the foreground deadline as a local context value. Local workers read
+it directly. For unary SearchOnView and QueryOnView on QN and SN, the gRPC
+picker converts it to remaining time on each successful connection pick.
+This deducts request preparation, connection waits and retry backoff. The
+relative `milvus-query-queue-timeout-ns` avoids cross-node clock skew and
+is zero when expired. Transit time after the pick is unaccounted for. `BeginSQ`
+records the earlier of that deadline and the RPC deadline before View waits.
+The scheduler applies the ratio at first submission. The hint affects only
+queue admission. It leaves cancellation, execution and NQ batching deadlines
+unchanged. After the source wins, subsequent background fanouts omit the hint
+and Proxy bounds warmup using the timeout supplied by SN.
+
 Before publishing the initial scans, the scheduler refuses a submission with `TooManyRequests` if sustained wait exceeds half of its budget. Each resource class tracks handles waiting for their first claim in submission order. A handle that can start on either class uses the CPU queue. The estimate is the minimum of the current head's wait and the shortest wait to first claim observed over `queryNode.scheduler.queueWaitSustainWindow` (default 100 ms). A monotonic deque maintains this minimum in amortized constant time. An empty queue contributes zero at the start of a burst. With no recent observations or a zero window, only the current head counts.
 
 Each handle contributes one dispatch sample, including a first claim in a merged scan. Extra segments of running handles and later stage waits do not enter this estimate. Disabling the queue budget also disables early refusal. RPC capacity and cancellation still apply.

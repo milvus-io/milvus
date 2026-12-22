@@ -92,6 +92,58 @@ func TestSegmentChangeInspector_StagedNotReady(t *testing.T) {
 	require.Equal(t, model.SegmentChangeStateStaged, got.State, "unsorted member stays staged while sort is enabled")
 }
 
+func TestSegmentChangeInspector_PKLookupFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, enableSort string
+		wantReplacement        bool
+	}{
+		{"sort fallback", "either", "true", true},
+		{"sort disabled", "either", "false", false},
+		{"strict", "pk_indexed", "true", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentPKReadyPolicy, tc.mode)
+			setSegmentChangeTestParam(t, &Params.DataCoordCfg.EnableSortCompaction, tc.enableSort)
+			setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
+			mt, task, result := seedMixProducer(t)
+			result.Segments[0].IsSorted = false
+			_, err := mt.CompleteCompactionMutation(t.Context(), task, result)
+			require.NoError(t, err)
+			row := &model.SegmentIndex{
+				CollectionID: 10, SegmentID: 1001, IndexID: -1, BuildID: 42,
+				IndexType: "STL_SORT", IndexState: commonpb.IndexState_Failed, FailReason: "missing artifact",
+			}
+			mt.IndexCatalog = newReadinessIndexMeta(10, nil, map[int64][]*model.SegmentIndex{1001: {row}})
+			inspector := newSegmentChangeInspector(t.Context(), mt, meta.NewMockAllocator(t))
+			seg := mt.GetSegment(t.Context(), 1001)
+			pk := meta.NewPKLookupPolicy(mt.GetCollection(10))
+			require.Equal(t, tc.wantReplacement, meta.EnableSortCompaction() && pk.AllowsSort(seg, mt.IndexCatalog))
+			inspector.checkGroup(t.Context(), task.PlanID)
+			current := mt.GetSegmentChangeGroup(t.Context(), 10, task.PlanID)
+			require.ElementsMatch(t, task.InputSegments, segmentChangeViewIDs(t, mt))
+			if tc.wantReplacement {
+				require.Equal(t, model.SegmentChangeStateStaged, current.State)
+				require.True(t, mt.GroupSortCandidates(10)[1001])
+				task.Type = datapb.CompactionType_SortCompaction
+				task.PlanID = 5001
+				task.InputSegments = []int64{1001}
+				result.PlanID = task.PlanID
+				result.Segments[0].SegmentID = 1101
+				result.Segments[0].IsSorted = true
+				require.True(t, mt.ReserveGroupSort(task))
+				_, err = mt.CompleteCompactionMutation(t.Context(), task, result)
+				require.NoError(t, err)
+				inspector.checkGroup(t.Context(), current.GroupID)
+				require.Equal(t, []int64{1101}, segmentChangeViewIDs(t, mt))
+			} else {
+				require.Equal(t, commonpb.SegmentState_Dropped, mt.GetSegment(t.Context(), 1001).GetState())
+				require.Equal(t, model.SegmentChangeStateFailed, current.State)
+				require.Contains(t, current.FailReason, row.FailReason)
+			}
+		})
+	}
+}
+
 func TestSegmentChangeInspector_StagedTimeoutAborts(t *testing.T) {
 	Params.Save(Params.DataCoordCfg.SegmentChangeStagingTimeout.Key, "1")
 	defer Params.Reset(Params.DataCoordCfg.SegmentChangeStagingTimeout.Key)

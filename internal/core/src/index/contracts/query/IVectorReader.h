@@ -69,6 +69,16 @@ class IVectorReader {
     virtual bool
     RefineEnabled() const = 0;
 
+    virtual bool
+    SupportsFilterStrategy(knowhere::FilterStrategy strategy) const {
+        return strategy == knowhere::FilterStrategy::Pre;
+    }
+
+    virtual bool
+    IsDiskIndex() const {
+        return false;
+    }
+
     // Whether the original vectors can be recovered from the index at all.
     // GetVector and GetSparseVector return owning results. The combined
     // dense/sparse surface still exposes unsupported combinations in some

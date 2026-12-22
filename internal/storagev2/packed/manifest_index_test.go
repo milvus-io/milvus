@@ -200,3 +200,25 @@ func TestCommitManifestUpdates_DropIndex(t *testing.T) {
 		require.EqualValues(t, 11, indexes[0].IndexID)
 	})
 }
+
+// The storage FFI must preserve the signed system ID across publication.
+func TestPKLookupManifestRoundTrip(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	base := path.Join(cfg.GetRootPath(), "pk_lookup/seg1")
+	entry := indexEntry(t, base, path.Join(base, "_index/500/1"), -101, 500)
+	entry.ColumnName = "id"
+	entry.IndexName = "__milvus_pk_lookup"
+	entry.IndexType = "STL_SORT"
+	entry.Properties = nil
+	committed, err := CommitManifestUpdates(MarshalManifestPath(base, ManifestEarliest), cfg, &ManifestUpdates{
+		Indexes: []ManifestIndexInfo{entry},
+	})
+	require.NoError(t, err)
+	entries, err := GetManifestIndexInfos(committed, cfg)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.EqualValues(t, -101, entries[0].IndexID)
+	require.EqualValues(t, 101, entries[0].FieldID)
+	require.Equal(t, "STL_SORT", entries[0].IndexType)
+	require.Equal(t, entry.IndexFileKeys, entries[0].IndexFileKeys)
+}

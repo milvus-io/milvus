@@ -114,6 +114,7 @@ type catchupScanner struct {
 	startupBarrier *scannerStartupBarrier // only the initial catchup waits for startup
 	switchableScannerImpl
 	deliverPolicy                  options.DeliverPolicy
+	verifyStartPosition            bool
 	exclusiveStartTimeTick         uint64 // scanner should filter out the message that less than or equal to this time tick.
 	oldVersionLastConfirmedTracker *oldVersionLastConfirmedTracker
 	chunkAssembler                 message.ChunkAssembler
@@ -133,7 +134,7 @@ func (s *catchupScanner) Do(ctx context.Context) (switchableScanner, error) {
 		s.oldVersionLastConfirmedTracker = nil
 		switchedScanner, err := s.consumeWithScanner(ctx, scanner)
 		if err != nil {
-			if errors.IsAny(err, message.ErrCorruptedChunk, message.ErrCorruptedFrame) {
+			if errors.IsAny(err, message.ErrCorruptedChunk, message.ErrCorruptedFrame, walimpls.ErrReplayStartTruncated) {
 				return nil, err
 			}
 			s.logger.Warn(ctx, "scanner consuming was interrpurted with error, start a backoff", mlog.Err(err))
@@ -145,6 +146,16 @@ func (s *catchupScanner) Do(ctx context.Context) (switchableScanner, error) {
 
 func (s *catchupScanner) consumeWithScanner(ctx context.Context, scanner walimpls.ScannerImpls) (switchableScanner, error) {
 	defer scanner.Close()
+	var expectedStartID message.MessageID
+	if s.verifyStartPosition {
+		if raw := s.deliverPolicy.GetStartFrom(); raw != nil {
+			id, err := message.UnmarshalMessageID(raw)
+			if err != nil {
+				return nil, err
+			}
+			expectedStartID = id
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -152,6 +163,12 @@ func (s *catchupScanner) consumeWithScanner(ctx context.Context, scanner walimpl
 		case msg, ok := <-scanner.Chan():
 			if !ok {
 				return nil, scanner.Error()
+			}
+			if expectedStartID != nil {
+				if err := walimpls.VerifyStartPosition(ctx, s.innerWAL, expectedStartID, msg.MessageID()); err != nil {
+					return nil, err
+				}
+				expectedStartID = nil
 			}
 
 			// The underlying durable WAL exposes physical records. Reassemble all
@@ -297,6 +314,7 @@ func (s *catchupScanner) createReaderWithBackoff(ctx context.Context, deliverPol
 			Name:                s.scannerName,
 			DeliverPolicy:       deliverPolicy,
 			ReadAheadBufferSize: bufSize,
+			VerifyStartPosition: s.verifyStartPosition,
 		})
 		if err == nil {
 			return innerScanner, nil

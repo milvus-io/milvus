@@ -141,6 +141,7 @@ func (w *walAdaptorImpl) ReadReplica() wal.WAL { return w.readSide }
 func (w *walAdaptorImpl) Demote() wal.WAL {
 	reader := w.readSide
 	w.closeWriter()
+	reader.replicaBuffer.SetCacheEnabled(true)
 	reader.startFollowing()
 	return reader
 }

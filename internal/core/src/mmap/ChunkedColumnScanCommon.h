@@ -15,7 +15,10 @@
 // limitations under the License.
 #pragma once
 
+#include <folly/ScopeGuard.h>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -155,16 +158,33 @@ enum class OffsetElementType {
     Int32,
     Int64,
     UInt32,
+    Range,
 };
 
-// A non-owning view over positional row offsets. The array must outlive the
-// returned TakeResult because Raw results resolve Cells lazily. Supporting both
-// widths lets expression evaluation use its existing int32 offsets without a
-// widening copy while retrieve/requery can pass segment int64 offsets.
+// Explicit offset arrays are borrowed for the duration of a lazy Take.
+// Dense ranges are self-contained, including when a result outlives its caller.
 struct OffsetView {
     const void* data = nullptr;
     int64_t size = 0;
     OffsetElementType element_type = OffsetElementType::Int32;
+    int64_t first = 0;
+
+    static OffsetView
+    Range(int64_t first, int64_t count) {
+        AssertInfo(
+            first >= 0 && count >= 0 &&
+                (count == 0 ||
+                 first <= std::numeric_limits<int64_t>::max() - (count - 1)),
+            "invalid dense offset range [{}, +{})",
+            first,
+            count);
+        return {nullptr, count, OffsetElementType::Range, first};
+    }
+
+    bool
+    HasData() const {
+        return element_type == OffsetElementType::Range || data != nullptr;
+    }
 
     static OffsetView
     From(const int32_t* offsets, int64_t count) {
@@ -187,9 +207,8 @@ struct OffsetView {
                    "take offset index {} out of range {}",
                    index,
                    size);
-        AssertInfo(data != nullptr,
-                   "take offsets are null with non-empty size {}",
-                   size);
+        AssertInfo(
+            HasData(), "take offsets are null with non-empty size {}", size);
         return AtUnchecked(index);
     }
 
@@ -199,7 +218,9 @@ struct OffsetView {
                    ? static_cast<const int32_t*>(data)[index]
                : element_type == OffsetElementType::Int64
                    ? static_cast<const int64_t*>(data)[index]
-                   : static_cast<const uint32_t*>(data)[index];
+               : element_type == OffsetElementType::UInt32
+                   ? static_cast<const uint32_t*>(data)[index]
+                   : first + index;
     }
 };
 
@@ -281,7 +302,7 @@ struct TakeItemState {
 };
 
 // Ordered positional access over one finite offset set. For CurrentCell or when
-// a candidate_mask is supplied, the input offsets must outlive the result; for
+// a candidate_mask is supplied, explicit offset arrays must outlive the result; for
 // TakePinPolicy::Batch without a candidate_mask, Take() resolves all offsets
 // and pins all cells upfront, so the returned TakeResult no longer borrows
 // offsets or OpContext after Take() returns. Callers do not manage backend
@@ -334,6 +355,21 @@ class TakeResult {
         TakeItem<T>
         operator[](int64_t index) const {
             return result_->template GetUnchecked<T>(index);
+        }
+
+        // A copied scalar does not need to retain a CurrentCell pin. Batch
+        // pins and owned buffers remain tied to their normal owners.
+        TakeItem<T>
+        GetTransient(int64_t index) const
+            requires std::is_arithmetic_v<T>
+        {
+            AssertInfo(index >= 0 && index < size_,
+                       "take result index {} out of range {}",
+                       index,
+                       size_);
+            auto release =
+                folly::makeGuard([this] { result_->ResetBorrowedPin(); });
+            return (*this)[index];
         }
 
      private:
@@ -406,6 +442,10 @@ class TakeResult {
     }
 
  protected:
+    virtual void
+    ResetBorrowedPin() const noexcept {
+    }
+
     template <typename T>
     TakeItem<T>
     GetUnchecked(int64_t index) const {
@@ -415,7 +455,8 @@ class TakeResult {
             if (state.is_valid && !state.data_skipped) {
                 if constexpr (std::is_pointer_v<
                                   std::remove_reference_t<decltype(value)>>) {
-                    item.value.emplace(*static_cast<const T*>(value));
+                    // Raw fixed-width values may follow an unaligned validity bitmap.
+                    std::memcpy(&item.value.emplace(), value, sizeof(T));
                 } else {
                     item.value.emplace(std::forward<decltype(value)>(value));
                 }

@@ -100,7 +100,54 @@ EstimateValidityBitmapBytes(int64_t num_rows) {
     return ((num_rows - 1) / kBitsPerWord + 1) * kWordBytes;
 }
 
+struct TextFieldDomain {
+    DataType value_type;
+    bool elements;
+};
+
+TextFieldDomain
+ResolveTextFieldDomain(const proto::schema::FieldSchema& schema) {
+    const bool elements =
+        schema.data_type() == proto::schema::DataType::Array &&
+        schema.element_type() == proto::schema::DataType::VarChar &&
+        IsStructSubField(schema.name());
+    const auto value_type = elements
+                                ? DataType::VARCHAR
+                                : static_cast<DataType>(schema.data_type());
+    AssertInfo(IsStringDataType(value_type),
+               "text index requires a string field type");
+    return TextFieldDomain{value_type, elements};
+}
+
+void
+FillTextCapabilityConfig(milvus::Config& config,
+                         DataType value_type,
+                         bool elements) {
+    config["field_type"] = static_cast<int32_t>(value_type);
+    config["value_type"] = static_cast<int32_t>(value_type);
+    config["nested"] = elements;
+    config["is_nested"] = elements;
+}
+
 }  // namespace
+
+std::optional<StaticIndexCapability>
+TextMatchIndexLoader::DeriveStaticCapability(
+    const proto::schema::FieldSchema& schema) {
+    const auto domain = ResolveTextFieldDomain(schema);
+    const auto loader_entry = milvus::index::LoaderRegistry::Instance().Lookup(
+        milvus::index::families::kText);
+    if (!static_cast<bool>(loader_entry)) {
+        return std::nullopt;
+    }
+    milvus::Config config;
+    FillTextCapabilityConfig(config, domain.value_type, domain.elements);
+    return StaticIndexCapability{
+        .family = std::string(milvus::index::families::kText),
+        .value_type = domain.value_type,
+        .caps = loader_entry.derive_caps(config),
+    };
+}
 
 TextMatchIndexLoader::TextMatchIndexLoader(
     TextMatchIndexLoadInfo load_info,
@@ -126,28 +173,18 @@ TextMatchIndexLoader::TextMatchIndexLoader(
             milvus::segcore::MetricAttributionFromShard(load_info_.shard)) {
     milvus::index::IndexFamily family = milvus::index::families::kText;
     const auto& schema = file_manager_context_.fieldDataMeta.field_schema;
-    const bool elements =
-        schema.data_type() == proto::schema::DataType::Array &&
-        schema.element_type() == proto::schema::DataType::VarChar &&
-        IsStructSubField(schema.name());
-    const auto value_type = elements
-                                ? DataType::VARCHAR
-                                : static_cast<DataType>(schema.data_type());
-    AssertInfo(IsStringDataType(value_type),
-               "text index requires a string field type");
+    const auto domain = ResolveTextFieldDomain(schema);
+    const auto value_type = domain.value_type;
     // The segment row count cannot validate the cardinality of an element index.
     // Its reader obtains the document count from the persisted Tantivy index.
-    if (elements) {
+    if (domain.elements) {
         estimated_document_count_ =
             EstimateElementDocumentCount(schema, load_info_.num_rows);
         config_.erase(INDEX_NUM_ROWS_KEY);
     } else {
         config_[INDEX_NUM_ROWS_KEY] = load_info_.num_rows;
     }
-    config_["field_type"] = static_cast<int32_t>(value_type);
-    config_["value_type"] = static_cast<int32_t>(value_type);
-    config_["nested"] = elements;
-    config_["is_nested"] = elements;
+    FillTextCapabilityConfig(config_, value_type, domain.elements);
     config_["analyzer_name"] = "milvus_tokenizer";
     config_["analyzer_params"] = load_info_.analyzer_params;
     config_[milvus::index::ENABLE_MMAP] = load_info_.enable_mmap;

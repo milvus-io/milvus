@@ -17,7 +17,6 @@
 package initcore
 
 import (
-	"math"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -53,7 +52,7 @@ func TestResolveLoonReaderThreadPoolSize(t *testing.T) {
 	pt := newIsolatedParams()
 	key := pt.CommonCfg.StorageReaderThreadPoolSize.Key
 
-	cpuThreads := min(int64(max(1, hardware.GetCPUNum())), maxStorageReaderThreadPoolSize)
+	cpuThreads := min(int64(4*max(1, hardware.GetCPUNum())), maxStorageReaderThreadPoolSize)
 	for _, tc := range []struct {
 		name, role, value string
 		want              int64
@@ -91,95 +90,6 @@ func TestResolveLoonReaderThreadPoolSize(t *testing.T) {
 	}
 }
 
-func TestResolveIndexBuildReadWindowBytes(t *testing.T) {
-	paramtable.Init()
-	pt := newIsolatedParams()
-	key := pt.CommonCfg.IndexBuildReadWindowBytes.Key
-	rangeKey := pt.CommonCfg.ArrowReaderRangeSizeLimitBytes.Key
-	// the arrow IO pool size is resolved from the same table as the window
-	ioKey := pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key
-	ioMaxKey := pt.CommonCfg.ArrowIOThreadPoolMaxCapacity.Key
-
-	ioThreads, err := resolveArrowIOThreadPoolCapacity(pt)
-	require.NoError(t, err)
-	autoDefaultRange := min(int64(ioThreads)*2*arrowDefaultRangeSizeLimitBytes, int64(maxIndexBuildReadWindowBytes))
-	autoConfiguredRange := min(int64(ioThreads)*2*(8<<20), int64(maxIndexBuildReadWindowBytes))
-
-	for _, tc := range []struct {
-		name, role, value, rangeSize string
-		want                         int64
-		wantErr                      bool
-	}{
-		{name: "default is auto on datanode", role: typeutil.DataNodeRole, value: "", want: autoDefaultRange},
-		{name: "default is off on standalone", role: typeutil.StandaloneRole, value: "", want: 0},
-		{name: "auto on querynode", role: typeutil.QueryNodeRole, value: "-1", want: 0},
-		{name: "auto follows the configured range size", role: typeutil.DataNodeRole, value: "-1", rangeSize: "8388608", want: autoConfiguredRange},
-		{name: "auto is capped at 4GB", role: typeutil.DataNodeRole, value: "-1", rangeSize: "9223372036854775807", want: maxIndexBuildReadWindowBytes},
-		{name: "explicit loon default", role: typeutil.DataNodeRole, value: "0", want: 0},
-		{name: "explicit size", role: typeutil.DataNodeRole, value: "536870912", want: 536870912},
-		{name: "explicit size ignores role", role: typeutil.StandaloneRole, value: "536870912", want: 536870912},
-		{name: "explicit max", role: typeutil.DataNodeRole, value: "4294967296", want: maxIndexBuildReadWindowBytes},
-		{name: "other negative", role: typeutil.DataNodeRole, value: "-2", wantErr: true},
-		{name: "above max", role: typeutil.DataNodeRole, value: "8589934592", wantErr: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			withRole(t, tc.role)
-			if tc.value == "" {
-				require.NoError(t, pt.Reset(key))
-			} else {
-				require.NoError(t, pt.Save(key, tc.value))
-			}
-			if tc.rangeSize == "" {
-				require.NoError(t, pt.Reset(rangeKey))
-			} else {
-				require.NoError(t, pt.Save(rangeKey, tc.rangeSize))
-			}
-			got, err := ResolveIndexBuildReadWindowBytes(pt)
-			if tc.wantErr {
-				assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-				return
-			}
-			require.NoError(t, err)
-			assert.Equal(t, tc.want, got)
-		})
-	}
-
-	t.Run("auto surfaces an invalid IO pool config", func(t *testing.T) {
-		withRole(t, typeutil.DataNodeRole)
-		require.NoError(t, pt.Reset(key))
-		require.NoError(t, pt.Reset(rangeKey))
-		require.NoError(t, pt.Save(ioKey, "-3"))
-		defer pt.Reset(ioKey)
-		_, err := ResolveIndexBuildReadWindowBytes(pt)
-		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-	})
-
-	t.Run("auto follows a capped IO pool of the passed table", func(t *testing.T) {
-		withRole(t, typeutil.DataNodeRole)
-		require.NoError(t, pt.Reset(key))
-		require.NoError(t, pt.Reset(rangeKey))
-		// coefficient 3 yields at least 3 threads on any CPU count, so the
-		// cap of 3 decides the result regardless of the host.
-		require.NoError(t, pt.Save(ioKey, "3"))
-		require.NoError(t, pt.Save(ioMaxKey, "3"))
-		defer pt.Reset(ioKey)
-		defer pt.Reset(ioMaxKey)
-		got, err := ResolveIndexBuildReadWindowBytes(pt)
-		require.NoError(t, err)
-		assert.Equal(t, int64(3)*2*arrowDefaultRangeSizeLimitBytes, got)
-	})
-}
-
-func TestAutoIndexBuildReadWindowBytes(t *testing.T) {
-	const mb = int64(1 << 20)
-	assert.Equal(t, 768*mb, autoIndexBuildReadWindowBytes(12, 32*mb))
-	assert.Equal(t, 2*32*mb, autoIndexBuildReadWindowBytes(1, 32*mb))
-	// a non-positive thread count still sizes for one thread
-	assert.Equal(t, 2*32*mb, autoIndexBuildReadWindowBytes(0, 32*mb))
-	assert.Equal(t, int64(maxIndexBuildReadWindowBytes), autoIndexBuildReadWindowBytes(64, 64*mb))
-	assert.Equal(t, int64(maxIndexBuildReadWindowBytes), autoIndexBuildReadWindowBytes(math.MaxInt32, math.MaxInt64))
-}
-
 func TestLogLoonReaderConfig(t *testing.T) {
 	paramtable.Init()
 	pt := newIsolatedParams()
@@ -188,75 +98,8 @@ func TestLogLoonReaderConfig(t *testing.T) {
 	assert.NotPanics(t, func() { LogLoonReaderConfig(pt, "test") })
 
 	// an unresolvable setting is reported instead of logged as in effect
-	require.NoError(t, pt.Save(pt.CommonCfg.IndexBuildReadWindowBytes.Key, "-2"))
+	require.NoError(t, pt.Save(pt.CommonCfg.StorageReaderThreadPoolSize.Key, "-2"))
 	assert.NotPanics(t, func() { LogLoonReaderConfig(pt, "test") })
-}
-
-func TestInitLoonReaderConfigAutoWindowOnDataNode(t *testing.T) {
-	paramtable.Init()
-	// The watchers registered below stay registered after the test; on an
-	// isolated table they cannot fire on later tests' writes to the global one.
-	pt := newIsolatedParams()
-	// Runs after every defer below: the cleanup must not have created the
-	// process-wide reader pool either.
-	t.Cleanup(func() { assert.LessOrEqual(t, EffectiveLoonReaderThreadPoolSize(), int32(1)) })
-	defer pt.Reset(pt.CommonCfg.IndexBuildReadWindowBytes.Key)
-	defer pt.Reset(pt.CommonCfg.ArrowReaderRangeSizeLimitBytes.Key)
-	defer pt.Reset(pt.CommonCfg.StorageReaderThreadPoolSize.Key)
-
-	// Applying the automatic window on a DataNode must succeed. The pool is
-	// pinned to 0 here: an automatic pool would be created, cannot be
-	// destroyed, and would leak into every later test in this binary.
-	// The role is restored by a defer registered after the resets, so it
-	// runs before them: each reset fires the watcher registered below, and
-	// resetting the pool to its automatic default while still a DataNode
-	// would create the pool.
-	previousRole := paramtable.GetRole()
-	paramtable.SetRole(typeutil.DataNodeRole)
-	defer paramtable.SetRole(previousRole)
-	require.NoError(t, pt.Save(pt.CommonCfg.StorageReaderThreadPoolSize.Key, "0"))
-	require.NoError(t, pt.Reset(pt.CommonCfg.IndexBuildReadWindowBytes.Key))
-	require.NoError(t, InitLoonReaderConfig(pt))
-	assert.LessOrEqual(t, EffectiveLoonReaderThreadPoolSize(), int32(1))
-
-	// The watcher re-resolves the automatic window when the arrow read range
-	// size changes, since the window is sized from it.
-	RegisterLoonReaderConfigWatchers(pt, "test")
-	assert.NotPanics(t, func() {
-		require.NoError(t, pt.Save(pt.CommonCfg.ArrowReaderRangeSizeLimitBytes.Key, "16777216"))
-	})
-	window, err := ResolveIndexBuildReadWindowBytes(pt)
-	require.NoError(t, err)
-	ioThreads, err := resolveArrowIOThreadPoolCapacity(pt)
-	require.NoError(t, err)
-	assert.Equal(t, min(int64(ioThreads)*2*(16<<20), int64(maxIndexBuildReadWindowBytes)), window)
-	assert.LessOrEqual(t, EffectiveLoonReaderThreadPoolSize(), int32(1))
-}
-
-// TestLoonReaderRangeSizeWatcherSkipsExplicitWindow pins that a change of
-// the arrow read range size only reconfigures the loon reader while the
-// window is automatic: an explicit window does not depend on it.
-func TestLoonReaderRangeSizeWatcherSkipsExplicitWindow(t *testing.T) {
-	paramtable.Init()
-	pt := newIsolatedParams()
-	var calls int
-	mockInit := mockey.Mock(InitLoonReaderConfig).To(func(*paramtable.ComponentParam) error {
-		calls++
-		return nil
-	}).Build()
-	defer mockInit.UnPatch()
-
-	require.NoError(t, pt.Save(pt.CommonCfg.IndexBuildReadWindowBytes.Key, "536870912"))
-	RegisterLoonReaderConfigWatchers(pt, "test")
-
-	calls = 0
-	require.NoError(t, pt.Save(pt.CommonCfg.ArrowReaderRangeSizeLimitBytes.Key, "16777216"))
-	assert.Equal(t, 0, calls, "an explicit window must not be reconfigured on a range size change")
-
-	require.NoError(t, pt.Save(pt.CommonCfg.IndexBuildReadWindowBytes.Key, "-1"))
-	calls = 0
-	require.NoError(t, pt.Save(pt.CommonCfg.ArrowReaderRangeSizeLimitBytes.Key, "8388608"))
-	assert.Equal(t, 1, calls, "an automatic window is re-resolved on a range size change")
 }
 
 // TestLoonReaderWatcherReportsSurvivingPool covers the warning for a disable
@@ -275,4 +118,56 @@ func TestLoonReaderWatcherReportsSurvivingPool(t *testing.T) {
 		require.NoError(t, pt.Save(pt.CommonCfg.StorageReaderThreadPoolSize.Key, "0"))
 	})
 	assert.Equal(t, 1, mockInit.Times())
+}
+
+func TestDedicatedDataNodeThreadPools(t *testing.T) {
+	paramtable.Init()
+	cores := hardware.GetCPUNum()
+	for _, tc := range []struct {
+		name, role                              string
+		reader, io, commonReader, commonIO, cap string
+		wantReader                              int64
+		wantIO                                  int
+		badReader, badIO                        bool
+	}{
+		{name: "dedicated defaults", role: typeutil.DataNodeRole, wantReader: min(int64(4*cores), maxStorageReaderThreadPoolSize), wantIO: 4 * cores},
+		{name: "independent coefficients", role: typeutil.DataNodeRole, reader: "2", io: "3", wantReader: min(int64(2*cores), maxStorageReaderThreadPoolSize), wantIO: 3 * cores},
+		{name: "caps", role: typeutil.DataNodeRole, reader: "1e100", cap: "1", wantReader: 1024, wantIO: 1},
+		{name: "query node", role: typeutil.QueryNodeRole, reader: "-2", io: "NaN", wantIO: cores},
+		{name: "standalone", role: typeutil.StandaloneRole, wantIO: cores},
+		{name: "explicit settings", role: typeutil.DataNodeRole, reader: "NaN", io: "-1", commonReader: "13", commonIO: "2", wantReader: 13, wantIO: 2 * cores},
+		{name: "explicit zero", role: typeutil.DataNodeRole, commonReader: "0", commonIO: "0", wantIO: defaultArrowIOThreadPoolCapacity},
+		{name: "invalid coefficients", role: typeutil.DataNodeRole, reader: "-1", io: "-1", badReader: true, badIO: true},
+		{name: "nonfinite coefficients", role: typeutil.DataNodeRole, reader: "NaN", io: "Inf", badReader: true, badIO: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withRole(t, tc.role)
+			pt := newIsolatedParams()
+			for key, value := range map[string]string{
+				pt.CommonCfg.DataNodeReaderThreadPoolCoefficient.Key: tc.reader,
+				pt.CommonCfg.DataNodeIOThreadPoolCoefficient.Key:     tc.io,
+				pt.CommonCfg.StorageReaderThreadPoolSize.Key:         tc.commonReader,
+				pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key:        tc.commonIO,
+				pt.CommonCfg.ArrowIOThreadPoolMaxCapacity.Key:        tc.cap,
+			} {
+				if value != "" {
+					require.NoError(t, pt.Save(key, value))
+				}
+			}
+			r, err := ResolveLoonReaderThreadPoolSize(pt)
+			if tc.badReader {
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantReader, r)
+			}
+			io, err := resolveArrowIOThreadPoolCapacity(pt)
+			if tc.badIO {
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantIO, io)
+			}
+		})
+	}
 }

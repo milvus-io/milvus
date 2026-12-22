@@ -18,6 +18,8 @@
 #include <string>
 #include <vector>
 
+#include <folly/CancellationToken.h>
+
 #include "common/FieldData.h"
 #include "common/QueryResult.h"
 #include "common/type_c.h"
@@ -181,7 +183,8 @@ LoadFieldDatasFromRemote(
     const std::vector<std::string>& remote_files,
     FieldDataChannelPtr channel,
     milvus::proto::common::LoadPriority priority,
-    std::optional<proto::schema::TypeSchema> array_type = std::nullopt);
+    std::optional<proto::schema::TypeSchema> array_type = std::nullopt,
+    folly::CancellationToken cancel_token = {});
 /**
  * Returns an index pointing to the first element in the range [first, last) such that `value < element` is true
  * (i.e. that is strictly greater than value), or last if no such element is found.
@@ -219,7 +222,12 @@ CanLazyCreateSealedIndexSlot(const LoadIndexInfo& load_index_info);
 void
 PrepareLazySealedIndexSlot(LoadIndexInfo& load_index_info);
 
-IndexRegistration
+struct SealedIndexRegistration {
+    IndexRegistration registration;
+    std::optional<StaticIndexCapability> static_capability;
+};
+
+SealedIndexRegistration
 MakeSealedIndexRegistration(const LoadIndexInfo& info);
 
 IndexCapabilityEntry

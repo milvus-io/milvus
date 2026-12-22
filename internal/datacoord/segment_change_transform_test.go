@@ -41,7 +41,7 @@ func TestSegmentChangeImportSiblingTransformFences(t *testing.T) {
 			m, err := meta.NewMemoryMeta(t)
 			require.NoError(t, err)
 			m.AddCollection(&meta.CollectionInfo{ID: 10, Schema: readinessVectorSchema(), VChannelNames: []string{"ch-1"}})
-			imports := &bulkimport.Meta{Jobs: map[int64]bulkimport.ImportJob{}}
+			imports := bulkimport.NewMetaForTest(nil)
 			manager := dataview.NewManager(m.Catalog, nil,
 				dataview.WithPendingTransformProjector(func(ctx context.Context, view *viewpb.DataViewOfCollection) (map[string]uint64, error) {
 					return pendingTransformBounds(ctx, m, imports, view)
@@ -58,7 +58,7 @@ func TestSegmentChangeImportSiblingTransformFences(t *testing.T) {
 				})))
 			}
 			job := &bulkimport.Job{ImportJob: &datapb.ImportJob{JobID: 8000, CollectionID: 10, Vchannels: []string{"ch-1"}, State: internalpb.ImportJobState_Committing}}
-			imports.Jobs[8000] = job
+			imports.SetJobForTest(job)
 			s := &Server{meta: m, allocator: meta.NewMockAllocator(t)}
 			groups, handled, err := s.stageImportGroups(t.Context(), job, "ch-1", []int64{1001, 1002}, 0, source)
 			require.NoError(t, err)

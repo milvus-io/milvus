@@ -153,7 +153,7 @@ func TestHybridCombination(t *testing.T) {
 }
 
 func TestQueryAggregationAndFieldOps(t *testing.T) {
-	for _, op := range []string{"count", "sum", "min", "max", "avg"} {
+	for _, op := range []string{"count", "sum", "min", "max", "avg", "percentile"} {
 		f, ok := QueryAggregationFeature(op)
 		require.True(t, ok, op)
 		assert.Equal(t, "query_aggregation="+op, f.Name())

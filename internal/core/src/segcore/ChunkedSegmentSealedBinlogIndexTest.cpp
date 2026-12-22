@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "NamedType/named_type_impl.hpp"
+#include "common/Chunk.h"
 #include "common/Consts.h"
 #include "common/FieldData.h"
 #include "common/FieldDataInterface.h"
@@ -40,12 +41,15 @@
 #include "filemanager/InputStream.h"
 #include "gtest/gtest.h"
 #include "segcore/test_utils/ConsumerIndexTestUtils.h"
+#include "knowhere/bitsetview.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/config.h"
 #include "knowhere/dataset.h"
+#include "knowhere/index/index_static.h"
 #include "knowhere/operands.h"
 #include "knowhere/sparse_utils.h"
 #include "knowhere/version.h"
+#include "mmap/ChunkedColumn.h"
 #include "pb/common.pb.h"
 #include "pb/plan.pb.h"
 #include "pb/schema.pb.h"
@@ -58,6 +62,7 @@
 #include "segcore/SegmentSealed.h"
 #include "segcore/TimestampIndex.h"
 #include "segcore/Types.h"
+#include "segcore/indexing/InterimSealedIndexTranslator.h"
 #include "segcore/segcore_init_c.h"
 #include "storage/FileManager.h"
 #include "storage/RemoteChunkManagerSingleton.h"
@@ -725,6 +730,222 @@ GenerateTestParams() {
 INSTANTIATE_TEST_SUITE_P(MetricTypeParameters,
                          BinlogIndexTest,
                          ::testing::ValuesIn(GenerateTestParams()));
+
+TEST(SealedInterimIndexTest, EstimateBuildMemory) {
+    constexpr int64_t dim = 768;
+    constexpr int64_t row_bytes = dim * sizeof(float);
+    auto estimate = [&](const auto& type,
+                        DataType dtype,
+                        int64_t threshold,
+                        const std::string& metric = "L2",
+                        std::vector<int64_t> counts =
+                            std::vector<int64_t>(5, 1280)) {
+        auto schema = std::make_shared<Schema>();
+        auto field = schema->AddDebugField("vec", dtype, dim, metric);
+        // No payloads: admission must use chunk metadata only.
+        auto source = std::make_unique<TestChunkTranslator>(
+            std::move(counts),
+            "interim-estimate",
+            std::vector<std::unique_ptr<Chunk>>{});
+        auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
+            std::move(source));
+        auto column =
+            std::make_shared<ChunkedColumn>(std::move(slot), (*schema)[field]);
+        InterimSealedIndexTranslator translator(
+            column,
+            1,
+            field.get(),
+            type,
+            metric,
+            knowhere::Version::GetCurrentVersion().VersionNumber(),
+            {{knowhere::indexparam::SUB_DIM, 4},
+             {knowhere::indexparam::REFINE_TYPE,
+              knowhere::RefineType::DATA_VIEW}},
+            dim,
+            false,
+            dtype,
+            threshold);
+        return translator.estimated_loading_usage({0});
+    };
+
+    // The fourth whole chunk crosses the threshold. The fifth is appended.
+    const auto& ivf = knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC;
+    auto single = estimate(ivf, DataType::VECTOR_FLOAT, 1280);
+    auto merged = estimate(ivf, DataType::VECTOR_FLOAT, 4992);
+    EXPECT_EQ(merged.resident.memory_bytes, single.resident.memory_bytes);
+    EXPECT_EQ(single.private_overhead.memory_bytes, 6400 * row_bytes / 2);
+    EXPECT_EQ(merged.private_overhead.memory_bytes, 5120 * row_bytes);
+    constexpr auto fp32 = DataType::VECTOR_FLOAT;
+    EXPECT_EQ(estimate(ivf, fp32, 4992, "COSINE").private_overhead.memory_bytes,
+              5120 * 2 * row_bytes);
+    for (auto type : {DataType::VECTOR_FLOAT16, DataType::VECTOR_BFLOAT16}) {
+        EXPECT_EQ(estimate(ivf, type, 4992).private_overhead.memory_bytes,
+                  5120 * (row_bytes / 2 + row_bytes));
+        EXPECT_EQ(
+            estimate(ivf, type, 4992, "COSINE").private_overhead.memory_bytes,
+            5120 * (row_bytes / 2 + 2 * row_bytes));
+    }
+
+    const auto& dvr = knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR;
+    // Budget the merged prefix and two fp32 training buffers.
+    EXPECT_GE(estimate(dvr, fp32, 4992).private_overhead.memory_bytes,
+              5120 * 3 * row_bytes);
+    auto scann = estimate(dvr, fp32, 4992, "COSINE");
+    // Two 4-bit codes per byte, plus the row id and norm.
+    EXPECT_EQ(scann.resident.memory_bytes,
+              6400 * (dim / 8 + sizeof(int64_t) + sizeof(float)));
+    EXPECT_GE(scann.private_overhead.memory_bytes, 5120 * 3 * row_bytes);
+
+    // With sixteen equal chunks the segment allowance covers both the merged
+    // two-chunk build and each subsequent append.
+    auto balanced =
+        estimate(dvr, fp32, 2048, "COSINE", std::vector<int64_t>(16, 1024));
+    EXPECT_EQ(balanced.private_overhead.memory_bytes, 16384 * row_bytes / 2);
+
+    // Use the largest trailing chunk for Add, after the merge is released.
+    const std::vector<int64_t> counts{8192, 57344};
+    auto dvr_tail = estimate(dvr, fp32, 8192, "COSINE", counts);
+    EXPECT_EQ(dvr_tail.private_overhead.memory_bytes, 57344 * 2 * row_bytes);
+    auto ivf_tail = estimate(ivf, fp32, 8192, "COSINE", counts);
+    EXPECT_EQ(ivf_tail.private_overhead.memory_bytes, 57344 * row_bytes);
+    auto after_merge = estimate(dvr, fp32, 2048, "L2", {1024, 1024, 8192});
+    EXPECT_EQ(after_merge.private_overhead.memory_bytes, 8192 * 2 * row_bytes);
+}
+
+TEST(SealedInterimIndexTest, EstimateNullableBuildMemory) {
+    constexpr int64_t dim = 2;
+    constexpr int64_t row_bytes = dim * sizeof(float);
+    // Eight logical rows meet the threshold. With one null, Build must
+    // also take the next three vectors. Only the validity bits are read.
+    char first = 0x7f;
+    char tail = 0x07;
+    std::vector<std::unique_ptr<Chunk>> chunks;
+    chunks.push_back(std::make_unique<FixedWidthChunk>(
+        8, dim, &first, sizeof(first), sizeof(float), true, nullptr));
+    chunks.push_back(std::make_unique<FixedWidthChunk>(
+        3, dim, &tail, sizeof(tail), sizeof(float), true, nullptr));
+    auto source = std::make_unique<TestChunkTranslator>(
+        std::vector<int64_t>{8, 3}, "interim-nullable", std::move(chunks));
+    auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
+        std::move(source));
+    auto schema = std::make_shared<Schema>();
+    constexpr auto dtype = DataType::VECTOR_FLOAT;
+    auto field = schema->AddDebugField("vec", dtype, dim, "L2", true);
+    auto column =
+        std::make_shared<ChunkedColumn>(std::move(slot), (*schema)[field]);
+    InterimSealedIndexTranslator translator(
+        column,
+        1,
+        field.get(),
+        knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC,
+        "L2",
+        knowhere::Version::GetCurrentVersion().VersionNumber(),
+        knowhere::Json::object(),
+        dim,
+        false,
+        dtype,
+        8);
+    EXPECT_ANY_THROW(translator.estimated_loading_usage({0}));
+    column->BuildValidRowIds(nullptr);
+    const auto usage = translator.estimated_loading_usage({0});
+    constexpr int64_t bitmap = 2;
+    constexpr int64_t maps = (11 + 10) * sizeof(int32_t);
+    EXPECT_EQ(usage.resident.memory_bytes, 10 * row_bytes + bitmap + maps);
+    EXPECT_EQ(usage.private_overhead.memory_bytes, bitmap + 10 * row_bytes);
+}
+
+TEST(SealedInterimIndexTest, ScannDataViewAcrossMergedPrefix) {
+    constexpr int64_t dim = 16;
+    constexpr int64_t first = 8;
+    constexpr int64_t prefix = 640;
+    constexpr int64_t rows = prefix + 32;
+    const auto type = knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR;
+    const auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
+    const knowhere::Json build{
+        {knowhere::meta::DIM, dim},
+        {knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+        {knowhere::meta::NUM_BUILD_THREAD, 1},
+        {knowhere::indexparam::NLIST, 1},
+        {knowhere::indexparam::SUB_DIM, 2},
+        {knowhere::indexparam::REFINE_TYPE, knowhere::RefineType::DATA_VIEW}};
+    std::string error;
+    const auto status = knowhere::IndexStaticFaced<float>::ConfigCheck(
+        type, version, build, error);
+    if (status == knowhere::Status::invalid_instruction_set) {
+        GTEST_SKIP() << "SCANN_DVR requires PQ fast scan";
+    }
+    ASSERT_EQ(status, knowhere::Status::success) << error;
+
+    // ScaNN needs at least 16 training rows. The first chunk alone cannot
+    // train, and the third chunk must be appended after Build.
+    auto values = GenRandomFloatVecData(rows, dim);
+    std::vector<std::vector<float>> buffers;
+    auto cells = [&] {
+        const std::vector<int64_t> counts{first, prefix - first, rows - prefix};
+        std::vector<std::unique_ptr<Chunk>> chunks;
+        auto* data = values.get();
+        for (auto count : counts) {
+            auto& buffer = buffers.emplace_back(data, data + count * dim);
+            chunks.push_back(std::make_unique<FixedWidthChunk>(
+                count,
+                dim,
+                reinterpret_cast<char*>(buffer.data()),
+                buffer.size() * sizeof(float),
+                sizeof(float),
+                false,
+                nullptr));
+            data += count * dim;
+        }
+        auto source = std::make_unique<TestChunkTranslator>(
+            counts, "interim-scann-view", std::move(chunks));
+        auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
+            std::move(source));
+        auto schema = std::make_shared<Schema>();
+        auto field = schema->AddDebugField(
+            "vec", DataType::VECTOR_FLOAT, dim, knowhere::metric::L2);
+        auto column =
+            std::make_shared<ChunkedColumn>(std::move(slot), (*schema)[field]);
+        InterimSealedIndexTranslator translator(column,
+                                                1,
+                                                field.get(),
+                                                type,
+                                                knowhere::metric::L2,
+                                                version,
+                                                build,
+                                                dim,
+                                                false,
+                                                DataType::VECTOR_FLOAT,
+                                                prefix);
+        return translator.get_cells(nullptr, {0});
+    }();
+    ASSERT_EQ(cells.size(), 1);
+    ASSERT_NE(cells.front().second, nullptr);
+    auto& index = cells.front().second->native_index;
+    ASSERT_EQ(index.Count(), rows);
+
+    // The translator and merged buffer are gone. Refine every candidate
+    // through ViewDataOp on both sides of the two original chunk boundaries.
+    const knowhere::Json search{
+        {knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+        {knowhere::meta::TOPK, 1},
+        {knowhere::indexparam::NPROBE, 1},
+        {knowhere::indexparam::REFINE_RATIO, static_cast<float>(rows)},
+        {knowhere::indexparam::REFINE_WITH_QUANT, false}};
+    for (auto boundary : {first, prefix}) {
+        auto queries =
+            knowhere::GenDataSet(2, dim, values.get() + (boundary - 1) * dim);
+        auto hits = index.Search(queries, search, knowhere::BitsetView{});
+        ASSERT_TRUE(hits.has_value()) << hits.what();
+        ASSERT_EQ(hits.value()->GetRows(), 2);
+        ASSERT_EQ(hits.value()->GetDim(), 1);
+        ASSERT_NE(hits.value()->GetIds(), nullptr);
+        ASSERT_NE(hits.value()->GetDistance(), nullptr);
+        for (int64_t i = 0; i < 2; ++i) {
+            EXPECT_EQ(hits.value()->GetIds()[i], boundary - 1 + i);
+            EXPECT_FLOAT_EQ(hits.value()->GetDistance()[i], 0.0F);
+        }
+    }
+}
 
 class SealedInterimIndexVersionTest : public BinlogIndexTest {};
 

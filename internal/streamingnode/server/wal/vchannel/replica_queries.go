@@ -303,6 +303,9 @@ func (q *ReplicaQueries) captureReadSchema(ctx context.Context, meta *viewpb.Que
 }
 
 func (q *ReplicaQueries) captureView(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, install func(walview.VChannelWALView)) error {
+	if handled, err := q.tryCaptureFromWriter(ctx, meta, scope, install); handled {
+		return err
+	}
 	// Each caller protects its own WAL suffix before joining a catalog read.
 	// No other request's cancellation or frontier can release this pin.
 	cursor, floor, err := q.buffer.Pin(false)
@@ -340,22 +343,70 @@ func (q *ReplicaQueries) captureView(ctx context.Context, meta *viewpb.QueryView
 		}
 	}
 	q.events.Lock()
-	defer q.events.Unlock()
 	if err := q.waitForWALLocked(ctx, max(floor, base.frontier)); err != nil {
+		q.events.Unlock()
 		return err
 	}
-	tail, err := cursor.Window(q.through)
+	target := q.through
+	q.events.Unlock()
+	// Run potentially slow L2 disk or L3 durable WAL reads outside q.events so
+	// concurrent Observe delivery for other VChannels on this PChannel never stalls.
+	tail, err := cursor.Window(ctx, target, meta.Vchannel)
 	if err != nil {
 		return err
 	}
+	q.events.Lock()
+	tail, err = q.catchUpDeltaLocked(ctx, cursor, target, meta.Vchannel, tail)
+	if err != nil {
+		return err
+	}
+	defer q.events.Unlock()
 	view, err := buildReplicaView(ctx, meta, vc, segments, tail, q.through)
 	if err != nil {
 		return err
 	}
-	view.PChannel = q.channel
 	if scope == captureGrowing {
 		view.TransformLogStream = base.summary.NewStream(ctx, tail, q.through)
 	}
+	return q.installReplicaViewLocked(ctx, meta, scope, view, install)
+}
+
+// catchUpDeltaLocked appends (target, q.through] to tail without holding
+// q.events across L2 disk or L3 durable WAL reads. The caller must hold
+// q.events on entry; on success it remains locked, and on error it is unlocked.
+func (q *ReplicaQueries) catchUpDeltaLocked(
+	ctx context.Context,
+	cursor *replica.RecoveryCursor,
+	target uint64,
+	vchannel string,
+	tail []message.ImmutableMessage,
+) ([]message.ImmutableMessage, error) {
+	for q.through > target {
+		delta, ok, err := cursor.TryWindowRangeL1(target, q.through, vchannel)
+		if err != nil {
+			q.events.Unlock()
+			return nil, err
+		}
+		if ok {
+			return append(tail, delta...), nil
+		}
+		// Delta spilled past L1; catch up unlocked so q.events is never held
+		// across L2 disk I/O or L3 durable WAL replay.
+		next := q.through
+		q.events.Unlock()
+		delta, err = cursor.WindowAfter(ctx, target, next, vchannel)
+		if err != nil {
+			return nil, err
+		}
+		tail = append(tail, delta...)
+		target = next
+		q.events.Lock()
+	}
+	return tail, nil
+}
+
+func (q *ReplicaQueries) installReplicaViewLocked(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, view walview.VChannelWALView, install func(walview.VChannelWALView)) error {
+	view.PChannel = q.channel
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -391,6 +442,9 @@ func (q *ReplicaQueries) captureView(ctx context.Context, meta *viewpb.QueryView
 func (q *ReplicaQueries) syncAssignments(ctx context.Context, vc string, covered *atomic.Int64, required int64, enqueue func(walview.VChannelResourceEvent) bool) error {
 	if required <= covered.Load() {
 		return nil
+	}
+	if handled, err := q.trySyncAssignmentsFromWriter(ctx, vc, covered, required, enqueue); handled {
+		return err
 	}
 	assignments, err := resource.Resource().StreamingNodeCatalog().ListSegmentAssignment(ctx, q.channel)
 	if err != nil {

@@ -41,6 +41,7 @@
 #include "pb/index_cgo_msg.pb.h"
 #include "pb/index_coord.pb.h"
 #include "pb/segcore.pb.h"
+#include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentLoadInfo.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/Types.h"
@@ -716,7 +717,11 @@ TEST_F(SegmentLoadInfoTest,
     auto diff = current_info.ComputeDiff(new_info, LoadFieldsFor(new_schema));
     EXPECT_TRUE(diff.indexes_to_load.empty());
     EXPECT_TRUE(diff.indexes_to_replace.empty());
-    EXPECT_EQ(diff.indexes_to_drop, std::set<FieldId>({FieldId(101)}));
+    // Vector field 101 is gone from the new schema, so its index is retired via
+    // indexes_to_drop. Scalar field 102 stays in the schema and keeps its index.
+    ASSERT_EQ(diff.indexes_to_drop.size(), 1u);
+    EXPECT_EQ(diff.indexes_to_drop.at(FieldId(101)),
+              std::unordered_set<int64_t>({1001}));
 
     SegmentLoadInfo next_info(new_info);
     next_info.ReplaceSchemaForReopen(new_schema);
@@ -1492,6 +1497,38 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffDefaultFieldsWithIndex) {
     // Field 101 should be in indexes_to_load
     EXPECT_TRUE(diff.indexes_to_load.find(FieldId(101)) !=
                 diff.indexes_to_load.end());
+
+    // Dropping the raw-data-carrying scalar index on a default-evolution field (108: INT64)
+    // that has no binlog must synthesize default values on reopen.
+    proto::segcore::SegmentLoadInfo sort_proto;
+    sort_proto.set_segmentid(101);
+    sort_proto.set_num_of_rows(1000);
+    auto* pk_bl = sort_proto.add_binlog_paths();
+    pk_bl->set_fieldid(100);
+    pk_bl->add_binlogs()->set_log_path("/path/to/pk");
+    auto* sort_idx = sort_proto.add_index_infos();
+    sort_idx->set_fieldid(108);
+    sort_idx->set_indexid(5001);
+    sort_idx->add_index_file_paths("/path/to/sort");
+    auto* sort_p = sort_idx->add_index_params();
+    sort_p->set_key("index_type");
+    sort_p->set_value(milvus::index::ASCENDING_SORT);
+
+    SegmentLoadInfo with_sort(sort_proto, schema_);
+    proto::segcore::SegmentLoadInfo without_sort_proto;
+    without_sort_proto.set_segmentid(101);
+    without_sort_proto.set_num_of_rows(1000);
+    auto* pk_bl2 = without_sort_proto.add_binlog_paths();
+    pk_bl2->set_fieldid(100);
+    pk_bl2->add_binlogs()->set_log_path("/path/to/pk");
+    SegmentLoadInfo without_sort(without_sort_proto, schema_);
+
+    auto drop_sort_diff =
+        with_sort.ComputeDiff(without_sort, LoadFieldsFor(schema_));
+    EXPECT_NE(std::find(drop_sort_diff.fields_to_fill_default.begin(),
+                        drop_sort_diff.fields_to_fill_default.end(),
+                        FieldId(108)),
+              drop_sort_diff.fields_to_fill_default.end());
 }
 
 TEST_F(SegmentLoadInfoTest, ComputeDiffDefaultFieldsNotInBinlogsToLoad) {
@@ -2583,7 +2620,7 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffIndexReplace) {
 
     // Not in indexes_to_load
     EXPECT_TRUE(diff.indexes_to_load.empty());
-    // Replacement retires the old index without a separate field drop.
+    // Vector replacement is handled by indexes_to_replace, not indexes_to_drop
     EXPECT_TRUE(diff.indexes_to_drop.empty());
 }
 
@@ -2659,7 +2696,7 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffIndexReplaceMixed) {
     EXPECT_TRUE(diff.indexes_to_load.count(FieldId(102)) == 0);
     EXPECT_TRUE(diff.indexes_to_replace.count(FieldId(102)) == 0);
 
-    // Replacement retires the old index without a separate field drop.
+    // Vector replacement for field 101 is handled by indexes_to_replace
     EXPECT_TRUE(diff.indexes_to_drop.empty());
 }
 
@@ -2694,6 +2731,8 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffIndexReplaceDropConflict) {
     SegmentLoadInfo new_info(new_proto, schema_);
     auto diff = current_info.ComputeDiff(new_info, LoadFieldsFor(schema_));
 
+    // Vector index replacement goes strictly to indexes_to_replace, not
+    // indexes_to_drop.
     EXPECT_TRUE(diff.indexes_to_replace.count(FieldId(101)) > 0);
     EXPECT_TRUE(diff.indexes_to_drop.empty());
 
@@ -2701,7 +2740,7 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffIndexReplaceDropConflict) {
     EXPECT_EQ(diff.indexes_to_replace[FieldId(101)][0].index_id, 2001);
 }
 
-TEST_F(SegmentLoadInfoTest, ComputeDiffDropsJsonIndexByNestedPath) {
+TEST_F(SegmentLoadInfoTest, ComputeDiffDropsOneJsonIndexByIndexId) {
     auto add_json_index = [](proto::segcore::SegmentLoadInfo& proto,
                              int64_t index_id,
                              const std::string& nested_path) {
@@ -2744,10 +2783,12 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffDropsJsonIndexByNestedPath) {
     EXPECT_EQ(current_info.GetIndexInfoCount(), 0);
     auto diff = current_info.ComputeDiff(new_info, LoadFieldsFor(schema_));
 
-    ASSERT_EQ(diff.json_indexes_to_drop.count(FieldId(102)), 1);
-    EXPECT_EQ(diff.json_indexes_to_drop.at(FieldId(102)).count("a"), 1);
-    EXPECT_EQ(diff.json_indexes_to_drop.at(FieldId(102)).count("b"), 0);
-    EXPECT_EQ(diff.indexes_to_drop.count(FieldId(102)), 0);
+    // Dropped by indexID: path "a"'s index (5001) is no longer listed, while
+    // "b"'s (5002) stays -- so the field is NOT dropped at field level, which is
+    // what keeps its sibling alive (identity is the indexID now, not the path).
+    ASSERT_EQ(diff.indexes_to_drop.count(FieldId(102)), 1u);
+    EXPECT_EQ(diff.indexes_to_drop.at(FieldId(102)).count(5001), 1u);
+    EXPECT_EQ(diff.indexes_to_drop.at(FieldId(102)).count(5002), 0u);
 }
 
 TEST_F(SegmentLoadInfoTest, ComputeDiffBinlogReplace) {
@@ -3043,8 +3084,10 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffReplaceIndexWithRawDataNoFieldDrop) {
     std::cout << "Replace index with raw data diff: " << diff.ToString()
               << "\n";
 
-    // Index should be in indexes_to_replace
-    EXPECT_TRUE(diff.indexes_to_replace.count(FieldId(108)) > 0);
+    // Scalar index replacement uses indexes_to_load + indexes_to_drop by indexID
+    EXPECT_TRUE(diff.indexes_to_load.count(FieldId(108)) > 0);
+    EXPECT_TRUE(diff.indexes_to_drop.count(FieldId(108)) > 0);
+    EXPECT_TRUE(diff.indexes_to_replace.empty());
     // field_data_to_drop should NOT include field 108
     // (raw-data index no longer triggers drop)
     EXPECT_TRUE(diff.field_data_to_drop.count(FieldId(108)) == 0);
@@ -3172,8 +3215,10 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffReloadFieldRawToNoRaw) {
     auto diff = current_info.ComputeDiff(new_info, LoadFieldsFor(schema_));
     std::cout << "Raw->NoRaw reload diff: " << diff.ToString() << "\n";
 
-    // Index should be replaced
-    EXPECT_TRUE(diff.indexes_to_replace.count(FieldId(108)) > 0);
+    // Scalar index replacement uses indexes_to_load + indexes_to_drop by indexID
+    EXPECT_TRUE(diff.indexes_to_load.count(FieldId(108)) > 0);
+    EXPECT_TRUE(diff.indexes_to_drop.count(FieldId(108)) > 0);
+    EXPECT_TRUE(diff.indexes_to_replace.empty());
 
     // binlogs_to_replace should include field 108 (need to reload raw data)
     bool found_108_in_replace = false;
@@ -3545,6 +3590,15 @@ MakeSchemaWithFieldIds(std::initializer_list<int64_t> field_ids) {
 }
 
 }  // namespace
+
+TEST(SealedFieldLayoutTest, RejectNullManifestGroupBeforeCaching) {
+    SegmentLoadInfo info(MakeManifestProto("/manifest/v1"),
+                         MakeSchemaWithFieldIds({100}));
+    auto groups = MakeColumnGroups({{{100}, {"/pk"}}});
+    groups->push_back(nullptr);
+    EXPECT_THROW(info.SetColumnGroupsForTesting(groups), SegcoreError);
+    EXPECT_EQ(info.GetCachedColumnGroups(), nullptr);
+}
 
 TEST(SealedFieldLayoutTest, ManifestBindingIsIndependentOfLogicalAndOldViews) {
     auto schema = MakeSchemaWithFieldIds({101, 103});
@@ -4032,8 +4086,10 @@ TEST_F(SegmentLoadInfoTest, MilvusTableMissingStructColumnsDoNotFillDefaults) {
         auto schema_copy = std::make_shared<Schema>(*schema);
         Schema assigned;
         assigned = *schema;
-        EXPECT_EQ(schema_copy->GetStructFieldId("clips"), FieldId(101));
-        EXPECT_EQ(assigned.GetStructFieldId("clips"), FieldId(101));
+        ASSERT_TRUE(schema_copy->GetStructFieldId("clips").has_value());
+        EXPECT_EQ(schema_copy->GetStructFieldId("clips").value(), FieldId(101));
+        ASSERT_TRUE(assigned.GetStructFieldId("clips").has_value());
+        EXPECT_EQ(assigned.GetStructFieldId("clips").value(), FieldId(101));
         // A later physical column does not change the strict external policy.
         auto newer =
             MakeExternalColumnGroups({{{"104"}, {"/external/newer.parquet"}}});
@@ -4475,6 +4531,67 @@ ColumnGroupFieldPresent(const std::vector<ColumnGroupLoadAction>& groups,
     return false;
 }
 
+TEST(SealedFieldLayoutTest, RegroupingCanChangeBackendWithoutChangingFiles) {
+    for (bool both_vortex : {false, true}) {
+        auto schema = MakeSchemaWithFieldIds({100});
+        for (int64_t id : {105, 106}) {
+            schema->AddField(FieldMeta(FieldName("field_" + std::to_string(id)),
+                                       FieldId(id),
+                                       DataType::INT64,
+                                       false,
+                                       std::nullopt,
+                                       "",
+                                       id == 105 || both_vortex
+                                           ? LOCAL_FORMAT_VORTEX
+                                           : LOCAL_FORMAT_RAW));
+        }
+        const auto fields = LoadFieldsFor(schema);
+        auto mixed = MakeColumnGroups({{{105, 106}, {"/shared"}}});
+        auto split =
+            MakeColumnGroups({{{106}, {"/shared"}}, {{105}, {"/shared"}}});
+        mixed->front()->format = "vortex";
+        for (const auto& group : *split) {
+            group->format = "vortex";
+        }
+        SegmentLoadInfo before(MakeManifestProto("/manifest/old"), fields);
+        SegmentLoadInfo after(MakeManifestProto("/manifest/new"), fields);
+        before.SetColumnGroupsForTesting(mixed);
+        after.SetColumnGroupsForTesting(split);
+        auto reversed = MakeColumnGroups({{{106, 105}, {"/shared"}}});
+        reversed->front()->format = "vortex";
+        SegmentLoadInfo reordered(MakeManifestProto("/manifest/reordered"),
+                                  fields);
+        reordered.SetColumnGroupsForTesting(reversed);
+        const auto unchanged = before.ComputeDiff(reordered, fields);
+        EXPECT_TRUE(unchanged.column_groups_to_load.empty());
+        EXPECT_TRUE(unchanged.column_groups_to_lazyload.empty());
+        // Only Vortex revalidates a newly declared file size. A missing
+        // size on the next revision must not invalidate a known backing.
+        reversed->front()->files.front().Set(
+            milvus_storage::api::kPropertyFileSize, uint64_t{4096});
+        const auto declared = before.ComputeDiff(reordered, fields);
+        EXPECT_EQ(
+            ColumnGroupFieldPresent(declared.column_groups_to_replace, 105) ||
+                ColumnGroupFieldPresent(declared.column_groups_to_lazyreplace,
+                                        105),
+            both_vortex);
+        const auto absent = reordered.ComputeDiff(before, fields);
+        EXPECT_TRUE(absent.column_groups_to_replace.empty());
+        EXPECT_TRUE(absent.column_groups_to_lazyreplace.empty());
+        for (const auto& diff : {before.ComputeDiff(after, fields),
+                                 after.ComputeDiff(before, fields)}) {
+            EXPECT_TRUE(
+                ColumnGroupFieldPresent(diff.column_groups_to_load, 105) ||
+                ColumnGroupFieldPresent(diff.column_groups_to_lazyload, 105));
+            EXPECT_EQ(
+                ColumnGroupFieldPresent(diff.column_groups_to_load, 106) ||
+                    ColumnGroupFieldPresent(diff.column_groups_to_lazyload,
+                                            106),
+                both_vortex);
+        }
+    }
+}
+
 // Attach a scalar index (index_type) to a field so BuildCache populates
 // field_index_has_raw_data_ (ASCENDING_SORT/STL_SORT => has raw data,
 // INVERTED => no raw data).
@@ -4493,6 +4610,44 @@ AddScalarIndex(proto::segcore::SegmentLoadInfo& proto,
 }
 
 }  // namespace
+
+TEST(SealedFieldLayoutTest, VortexIndexCoverageChangesGroupWarmup) {
+    auto& config = SegcoreConfig::default_config();
+    const auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard(
+        [&] { config.set_prefer_field_data_when_index_has_raw_data(prefer); });
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+    auto schema = MakeSchemaWithFieldIds({100});
+    for (int64_t id : {105, 106}) {
+        schema->AddField(FieldMeta(FieldName("f" + std::to_string(id)),
+                                   FieldId(id),
+                                   DataType::INT64,
+                                   false,
+                                   std::nullopt,
+                                   "",
+                                   LOCAL_FORMAT_VORTEX));
+    }
+    auto groups = MakeColumnGroups({{{105, 106}, {"/shared"}}});
+    groups->front()->format = "vortex";
+    auto target = MakeManifestProto("/manifest");
+    AddScalarIndex(target, 105, 6001, milvus::index::ASCENDING_SORT);
+    for (bool eager_sibling : {false, true}) {
+        const auto fields = std::make_shared<const SealedFieldLayout>(
+            schema,
+            eager_sibling ? LoadScope({105, 106}, {105, 106})
+                          : LoadScope({105, 106}, {105}));
+        SegmentLoadInfo before(MakeManifestProto("/manifest"), fields);
+        SegmentLoadInfo after(target, fields);
+        before.SetColumnGroupsForTesting(groups);
+        after.SetColumnGroupsForTesting(groups);
+        ASSERT_TRUE(after.FieldIndexHasRawData(FieldId(105)));
+        const auto diff = before.ComputeDiff(after, fields);
+        EXPECT_TRUE(diff.column_groups_to_load.empty());
+        EXPECT_EQ(ColumnGroupFieldPresent(diff.column_groups_to_lazyload, 105),
+                  !eager_sibling);
+        EXPECT_TRUE(diff.field_data_to_drop.empty());
+    }
+}
 
 TEST_F(SegmentLoadInfoTest, SparseColumnRequiresRawDataUntilBM25IndexExists) {
     const auto ordinary =
@@ -4858,16 +5013,338 @@ TEST_F(SegmentLoadInfoTest, PreparedInfoDoesNotRetainFieldLayout) {
     EXPECT_TRUE(diff.indexes_to_load.empty());
     EXPECT_TRUE(diff.indexes_to_drop.empty());
 }
+// Counterexample (one field, several indexes v1): two indexes on one scalar field both
+// land in indexes_to_load[field], rather than one load plus one replace.
+//
+// This is the precondition for the AssertInfo trip in
+// ChunkedSegmentSealedImpl::LoadScalarIndex: LoadBatchIndexes commits one
+// LoadIndex(..., is_replace=false) per element of the field's vector, and
+// StagedStateCommitter::Commit is exclusive, so the second one is guaranteed to
+// observe the first.
+// has_index == true。
+TEST_F(SegmentLoadInfoTest, GetLoadDiffWithTwoScalarIndexesOnSameField) {
+    proto::segcore::SegmentLoadInfo test_proto;
+    test_proto.set_segmentid(100);
+    test_proto.set_num_of_rows(1000);
 
-TEST(SealedFieldLayoutTest, EmptyPreloadsKeepSelectedFieldsOnDemand) {
-    auto schema = std::make_shared<Schema>();
-    auto id = schema->AddDebugField("value", DataType::INT64);
-    SealedFieldLayout lazy(schema, LoadScope({id.get()}, {}));
-    EXPECT_TRUE(lazy.IsFieldInLoadScope(id));
-    EXPECT_FALSE(lazy.ShouldLoadField(id));
-    EXPECT_EQ(lazy.WarmupPolicy(id, false, false).second, "disable");
-    SealedFieldLayout legacy(schema, LoadScope::FromLegacySchema(*schema));
-    EXPECT_TRUE(legacy.ShouldLoadField(id));
+    constexpr int64_t kFieldId = 103;  // varchar scalar field
+    for (int64_t index_id : {1001LL, 1002LL}) {
+        auto* index_info = test_proto.add_index_infos();
+        index_info->set_fieldid(kFieldId);
+        index_info->set_indexid(index_id);
+        index_info->add_index_file_paths("/path/to/index" +
+                                         std::to_string(index_id));
+        auto* index_param = index_info->add_index_params();
+        index_param->set_key("index_type");
+        index_param->set_value(milvus::index::INVERTED_INDEX_TYPE);
+    }
+
+    SegmentLoadInfo info(test_proto, schema_);
+    auto diff = info.GetLoadDiff(LoadFieldsFor(schema_));
+
+    ASSERT_TRUE(diff.HasChanges());
+    // the key assertion: both indexes are in indexes_to_load (a two-element vector)
+    ASSERT_TRUE(diff.indexes_to_load.count(FieldId(kFieldId)) > 0);
+    EXPECT_EQ(diff.indexes_to_load[FieldId(kFieldId)].size(), 2);
+    // no replace branch today: the field had no index before
+    EXPECT_TRUE(diff.indexes_to_replace.empty());
+    EXPECT_TRUE(diff.indexes_to_drop.empty());
+}
+
+// One field, several indexes v1 / T7: scalar drop is strictly per (field, indexID).
+TEST_F(SegmentLoadInfoTest, ComputeDiffDropOneOfTwoScalarIndexesOnSameField) {
+    constexpr int64_t kFieldId = 108;  // int64 scalar field (extra_field1)
+    constexpr int64_t kFirstIndexId = 1001;
+    constexpr int64_t kSecondIndexId = 1002;
+
+    auto make_proto = [&](const std::vector<int64_t>& index_ids) {
+        proto::segcore::SegmentLoadInfo p;
+        p.set_segmentid(100);
+        p.set_num_of_rows(1000);
+        for (int64_t index_id : index_ids) {
+            auto* index_info = p.add_index_infos();
+            index_info->set_fieldid(kFieldId);
+            index_info->set_indexid(index_id);
+            index_info->add_index_file_paths("/path/to/index" +
+                                             std::to_string(index_id));
+            auto* index_param = index_info->add_index_params();
+            index_param->set_key("index_type");
+            index_param->set_value(milvus::index::INVERTED_INDEX_TYPE);
+        }
+        return p;
+    };
+
+    // current state (two indexes) versus a config that keeps only the second
+    SegmentLoadInfo current_info(make_proto({kFirstIndexId, kSecondIndexId}),
+                                 schema_);
+    SegmentLoadInfo new_info(make_proto({kSecondIndexId}), schema_);
+    auto diff = current_info.ComputeDiff(new_info, LoadFieldsFor(schema_));
+
+    // only the dropped indexID goes away
+    ASSERT_EQ(diff.indexes_to_drop.count(FieldId(kFieldId)), 1u);
+    ASSERT_EQ(diff.indexes_to_drop.at(FieldId(kFieldId)).size(), 1u);
+    EXPECT_EQ(*diff.indexes_to_drop.at(FieldId(kFieldId)).begin(),
+              kFirstIndexId);
+    // the survivor is neither reloaded nor replaced -- it stays on the segment, still usable
+    EXPECT_TRUE(diff.indexes_to_load.empty());
+    EXPECT_TRUE(diff.indexes_to_replace.empty());
+
+    // both gone: both scalar indexIDs are listed in indexes_to_drop
+    SegmentLoadInfo empty_info(make_proto({}), schema_);
+    auto drop_all =
+        current_info.ComputeDiff(empty_info, LoadFieldsFor(schema_));
+    ASSERT_EQ(drop_all.indexes_to_drop.count(FieldId(kFieldId)), 1u);
+    EXPECT_EQ(drop_all.indexes_to_drop.at(FieldId(kFieldId)).size(), 2u);
+    EXPECT_EQ(
+        drop_all.indexes_to_drop.at(FieldId(kFieldId)).count(kFirstIndexId),
+        1u);
+    EXPECT_EQ(
+        drop_all.indexes_to_drop.at(FieldId(kFieldId)).count(kSecondIndexId),
+        1u);
+}
+
+TEST_F(SegmentLoadInfoTest,
+       ComputeDiffReloadsColumnWhenSecondIndexJoinsInPlace) {
+    // The in-place path (the gap the adversarial review pointed out): a loaded segment
+    // whose field carries a single STL_SORT index had its column skipped as "the index has
+    // raw data"; a second index (INVERTED) is then built on the same field and the index
+    // checker issues Reopen. The runtime guard (IndexHasRawDataFromState: more than one
+    // index on a field => false) then makes readers fall back to the column, so the diff
+    // must put the field back into the reload set -- same predicate as the guard: a field
+    // with more than one scalar index does not count as "the index provides raw data".
+    auto scalar_schema = std::make_shared<Schema>();
+    scalar_schema->AddField(
+        FieldName("pk"), FieldId(100), DataType::INT64, false, std::nullopt);
+    scalar_schema->AddField(FieldName("scalar"),
+                            FieldId(103),
+                            DataType::INT64,
+                            false,
+                            std::nullopt);
+    scalar_schema->set_primary_field_id(FieldId(100));
+
+    // binlog mode (no manifest path): reload goes through binlogs_to_replace
+    proto::segcore::SegmentLoadInfo current_proto;
+    current_proto.set_segmentid(1);
+    current_proto.set_collectionid(200);
+    current_proto.set_partitionid(100);
+    current_proto.set_num_of_rows(10);
+    auto* field_binlog = current_proto.add_binlog_paths();
+    field_binlog->set_fieldid(103);
+    field_binlog->add_binlogs();
+    AddScalarIndex(current_proto,
+                   103,
+                   7001,
+                   milvus::index::ASCENDING_SORT);  // carries raw data
+
+    auto new_proto = current_proto;
+    AddScalarIndex(new_proto,
+                   103,
+                   7002,
+                   milvus::index::INVERTED_INDEX_TYPE);  // the second index
+
+    SegmentLoadInfo current_info(current_proto, scalar_schema);
+    SegmentLoadInfo new_info(new_proto, scalar_schema);
+
+    // precondition: with a single index the field counts as "the index provides raw data" (so the column was skipped)
+    EXPECT_TRUE(current_info.HasFieldInSchema(FieldId(103)));
+    EXPECT_TRUE(current_info.FieldIndexHasRawData(FieldId(103)));
+    EXPECT_FALSE(new_info.FieldIndexHasRawData(FieldId(103)));
+    auto diff =
+        current_info.ComputeDiff(new_info, LoadFieldsFor(scalar_schema));
+
+    bool field_binlog_reloaded = false;
+    for (const auto& [fields, reload_binlog] : diff.binlogs_to_replace) {
+        if (reload_binlog.fieldid() == 103) {
+            field_binlog_reloaded = true;
+        }
+    }
+    EXPECT_TRUE(field_binlog_reloaded)
+        << "once a second index joins the field, Reopen must load the column "
+           "back, "
+           "otherwise the reader's fallback hits AssertInfo(column != nullptr)";
+
+    // Even if the second index also has raw data, >=2 scalar indexes on a field
+    // never count as FieldIndexHasRawData under D5-A and must reload the column.
+    auto two_raw_proto = current_proto;
+    AddScalarIndex(two_raw_proto, 103, 7003, milvus::index::ASCENDING_SORT);
+    SegmentLoadInfo two_raw_info(two_raw_proto, scalar_schema);
+    EXPECT_FALSE(two_raw_info.FieldIndexHasRawData(FieldId(103)));
+    auto two_raw_diff =
+        current_info.ComputeDiff(two_raw_info, LoadFieldsFor(scalar_schema));
+    EXPECT_EQ(two_raw_diff.binlogs_to_replace.size(), 1u);
+
+    // When binlog files also change simultaneously with raw_data_lost, binlogs_to_replace deduplicates.
+    two_raw_proto.mutable_binlog_paths(0)->mutable_binlogs(0)->set_log_path(
+        "/path/to/new_binlog");
+    SegmentLoadInfo changed_and_lost(two_raw_proto, scalar_schema);
+    auto dedup_binlog_diff = current_info.ComputeDiff(
+        changed_and_lost, LoadFieldsFor(scalar_schema));
+    EXPECT_EQ(dedup_binlog_diff.binlogs_to_replace.size(), 1u);
+}
+
+TEST_F(SegmentLoadInfoTest,
+       ComputeDiffKeepsSingleFieldBinlogWhenMultiIndexShrinksToSingleRaw) {
+    auto scalar_schema = std::make_shared<Schema>();
+    scalar_schema->AddField(
+        FieldName("pk"), FieldId(100), DataType::INT64, false, std::nullopt);
+    scalar_schema->AddField(FieldName("scalar"),
+                            FieldId(103),
+                            DataType::INT64,
+                            false,
+                            std::nullopt);
+    scalar_schema->set_primary_field_id(FieldId(100));
+
+    proto::segcore::SegmentLoadInfo two_idx_proto;
+    two_idx_proto.set_segmentid(1);
+    two_idx_proto.set_collectionid(200);
+    two_idx_proto.set_partitionid(100);
+    two_idx_proto.set_num_of_rows(10);
+    auto* field_binlog = two_idx_proto.add_binlog_paths();
+    field_binlog->set_fieldid(103);
+    auto* log = field_binlog->add_binlogs();
+    log->set_log_path("/path/to/binlog_103");
+    log->set_entries_num(10);
+    AddScalarIndex(two_idx_proto, 103, 7001, milvus::index::ASCENDING_SORT);
+    AddScalarIndex(
+        two_idx_proto, 103, 7002, milvus::index::INVERTED_INDEX_TYPE);
+
+    proto::segcore::SegmentLoadInfo single_raw_proto;
+    single_raw_proto.set_segmentid(1);
+    single_raw_proto.set_collectionid(200);
+    single_raw_proto.set_partitionid(100);
+    single_raw_proto.set_num_of_rows(10);
+    auto* new_binlog = single_raw_proto.add_binlog_paths();
+    new_binlog->set_fieldid(103);
+    auto* new_log = new_binlog->add_binlogs();
+    new_log->set_log_path("/path/to/binlog_103");
+    new_log->set_entries_num(10);
+    AddScalarIndex(single_raw_proto, 103, 7001, milvus::index::ASCENDING_SORT);
+
+    SegmentLoadInfo current_info(two_idx_proto, scalar_schema);
+    SegmentLoadInfo new_info(single_raw_proto, scalar_schema);
+    EXPECT_FALSE(current_info.FieldIndexHasRawData(FieldId(103)));
+    EXPECT_TRUE(new_info.FieldIndexHasRawData(FieldId(103)));
+
+    auto diff =
+        current_info.ComputeDiff(new_info, LoadFieldsFor(scalar_schema));
+    ASSERT_EQ(diff.indexes_to_drop.count(FieldId(103)), 1u);
+    EXPECT_EQ(diff.indexes_to_drop.at(FieldId(103)).count(7002), 1u);
+    EXPECT_TRUE(diff.indexes_to_load.empty());
+    EXPECT_TRUE(diff.binlogs_to_load.empty());
+    EXPECT_TRUE(diff.binlogs_to_replace.empty());
+    EXPECT_EQ(diff.field_data_to_drop.count(FieldId(103)), 0u);
+
+    // A single lazy scalar slot (lazy_index_slot_enabled && warmup="disable")
+    // still supplies raw data on demand, while keeping existing V1 binlogs
+    // intact when shrinking from two indexes; a second index clears the flag.
+    auto prev_lazy =
+        SegcoreConfig::default_config().get_lazy_index_slot_enabled();
+    SegcoreConfig::default_config().set_lazy_index_slot_enabled(true);
+    auto lazy_raw_proto = single_raw_proto;
+    auto* warmup_param =
+        lazy_raw_proto.mutable_index_infos(0)->add_index_params();
+    warmup_param->set_key("warmup");
+    warmup_param->set_value("disable");
+    SegmentLoadInfo lazy_info(lazy_raw_proto, scalar_schema);
+    EXPECT_TRUE(lazy_info.FieldIndexHasRawData(FieldId(103)));
+    auto lazy_diff =
+        current_info.ComputeDiff(lazy_info, LoadFieldsFor(scalar_schema));
+    EXPECT_EQ(lazy_diff.field_data_to_drop.count(FieldId(103)), 0u);
+
+    auto lazy_two_proto = lazy_raw_proto;
+    AddScalarIndex(
+        lazy_two_proto, 103, 7002, milvus::index::INVERTED_INDEX_TYPE);
+    SegmentLoadInfo lazy_two_info(lazy_two_proto, scalar_schema);
+    SegcoreConfig::default_config().set_lazy_index_slot_enabled(prev_lazy);
+    EXPECT_FALSE(lazy_two_info.FieldIndexHasRawData(FieldId(103)));
+}
+
+TEST_F(SegmentLoadInfoTest,
+       ComputeDiffColumnGroupsRawDataLostRespectsLoadScopeAndDeduplicates) {
+    auto cg_schema = MakeSchemaWithFieldIds({100, 108});
+    auto eager_fields = std::make_shared<SealedFieldLayout>(
+        cg_schema, LoadScope({100, 108}, {100, 108}));
+    auto lazy_fields = std::make_shared<SealedFieldLayout>(
+        cg_schema, LoadScope({100, 108}, {100}));
+
+    auto cur_proto = MakeManifestProto(R"({"base_path":"seg","ver":1})");
+    AddScalarIndex(cur_proto, 108, 8001, milvus::index::ASCENDING_SORT);
+    auto new_proto = MakeManifestProto(R"({"base_path":"seg","ver":2})");
+    AddScalarIndex(new_proto, 108, 8002, milvus::index::INVERTED_INDEX_TYPE);
+
+    auto same_groups = MakeColumnGroups(
+        {{{100}, {"pk.parquet"}}, {{108}, {"scalar_v1.parquet"}}});
+
+    SegmentLoadInfo cur_eager(cur_proto, eager_fields);
+    cur_eager.SetColumnGroupsForTesting(same_groups);
+    SegmentLoadInfo next_eager(new_proto, eager_fields);
+    next_eager.SetColumnGroupsForTesting(same_groups);
+    auto eager_diff = cur_eager.ComputeDiff(next_eager, eager_fields);
+    ASSERT_EQ(eager_diff.column_groups_to_replace.size(), 1u);
+    EXPECT_EQ(eager_diff.column_groups_to_replace[0].group_id, 1);
+    EXPECT_EQ(eager_diff.column_groups_to_replace[0].field_ids,
+              std::vector<FieldId>{FieldId(108)});
+    EXPECT_TRUE(eager_diff.column_groups_to_lazyreplace.empty());
+
+    SegmentLoadInfo cur_lazy(cur_proto, lazy_fields);
+    cur_lazy.SetColumnGroupsForTesting(same_groups);
+    SegmentLoadInfo next_lazy(new_proto, lazy_fields);
+    next_lazy.SetColumnGroupsForTesting(same_groups);
+    auto lazy_diff = cur_lazy.ComputeDiff(next_lazy, lazy_fields);
+    EXPECT_TRUE(lazy_diff.column_groups_to_replace.empty());
+    ASSERT_EQ(lazy_diff.column_groups_to_lazyreplace.size(), 1u);
+    EXPECT_EQ(lazy_diff.column_groups_to_lazyreplace[0].group_id, 1);
+    EXPECT_EQ(lazy_diff.column_groups_to_lazyreplace[0].field_ids,
+              std::vector<FieldId>{FieldId(108)});
+
+    // Deduplicate when files_changed and raw_data_lost both fire on group 1.
+    auto changed_groups = MakeColumnGroups(
+        {{{100}, {"pk.parquet"}}, {{108}, {"scalar_v2.parquet"}}});
+    SegmentLoadInfo next_changed(new_proto, eager_fields);
+    next_changed.SetColumnGroupsForTesting(changed_groups);
+    auto dedup_cg_diff = cur_eager.ComputeDiff(next_changed, eager_fields);
+    ASSERT_EQ(dedup_cg_diff.column_groups_to_replace.size(), 1u);
+    EXPECT_EQ(dedup_cg_diff.column_groups_to_replace[0].field_ids,
+              std::vector<FieldId>{FieldId(108)});
+}
+
+// {A} -> {B,C}: several indexes arriving together must all be loaded, never
+// treated as replacements (each replacement commit erases the field's scalar
+// entries, so two of them in sequence would leave only the last one).
+TEST_F(SegmentLoadInfoTest, ComputeDiffOneIndexReplacedBySeveralLoadsAll) {
+    proto::segcore::SegmentLoadInfo current_proto;
+    current_proto.set_segmentid(100);
+    current_proto.set_num_of_rows(1000);
+    auto* cur = current_proto.add_index_infos();
+    cur->set_fieldid(108);
+    cur->set_indexid(5001);
+    cur->add_index_file_paths("/path/to/a");
+    auto* cur_param = cur->add_index_params();
+    cur_param->set_key("index_type");
+    cur_param->set_value(milvus::index::INVERTED_INDEX_TYPE);
+
+    proto::segcore::SegmentLoadInfo new_proto;
+    new_proto.set_segmentid(100);
+    new_proto.set_num_of_rows(1000);
+    for (const auto index_id : {5002, 5003}) {
+        auto* info = new_proto.add_index_infos();
+        info->set_fieldid(108);
+        info->set_indexid(index_id);
+        info->add_index_file_paths("/path/to/b");
+        auto* param = info->add_index_params();
+        param->set_key("index_type");
+        param->set_value(milvus::index::INVERTED_INDEX_TYPE);
+    }
+
+    SegmentLoadInfo current_info(current_proto, schema_);
+    (void)current_info.GetLoadDiff(LoadFieldsFor(schema_));
+    SegmentLoadInfo new_info(new_proto, schema_);
+    auto diff = current_info.ComputeDiff(new_info, LoadFieldsFor(schema_));
+
+    EXPECT_TRUE(diff.indexes_to_replace.count(FieldId(108)) == 0)
+        << "several incoming indexes must not use the replace path";
+    ASSERT_TRUE(diff.indexes_to_load.count(FieldId(108)) > 0);
+    EXPECT_EQ(diff.indexes_to_load.at(FieldId(108)).size(), 2);
 }
 
 TEST(SealedFieldLayoutTest, ExternalStructBindingUsesIdentityAndOrigin) {
@@ -5093,6 +5570,7 @@ TEST_F(SegmentLoadInfoTest, InterimPlanKeepsCompactedManifestIndexIdentity) {
     current.CompactRuntimeInfoForManifest();
     target.CompactRuntimeInfoForManifest();
     ASSERT_FALSE(target.HasIndexInfo(FieldId(101)));
+    ASSERT_TRUE(target.HasPersistedIndex(FieldId(101)));
     auto diff = current.ComputeDiff(target, fields);
     ASSERT_FALSE(diff.column_groups_to_replace.empty());
     ASSERT_TRUE(diff.indexes_to_load.empty());
@@ -5300,6 +5778,24 @@ TEST_F(SegmentLoadInfoTest, TextBuildNeedsNoDefaultsForExternalColumns) {
             .ComputeDiff(target, fields, ExistingSnapshot(fields, {text_field}))
             .text_indexes_to_create.count(text_field),
         1);
+
+    current.SetTextIndexCreated(text_field);
+    const auto snapshot = ExistingSnapshot(fields, {text_field});
+    SegmentLoadInfo same(MakeManifestProto("/manifest/v1"), fields);
+    same.SetColumnGroupsForTesting(groups);
+    same.SetTextIndexCreated(text_field);
+    EXPECT_TRUE(current.ComputeDiff(same, fields, snapshot)
+                    .text_indexes_to_create.empty());
+    EXPECT_TRUE(same.HasTextIndexCreated(text_field));
+    auto redirected = std::make_shared<Schema>(*schema);
+    redirected->set_external_source("s3://other-bucket/table");
+    const auto changed = LoadFieldsFor(redirected);
+    SegmentLoadInfo rebound(MakeManifestProto("/manifest/v1"), changed);
+    rebound.SetColumnGroupsForTesting(groups);
+    rebound.SetTextIndexCreated(text_field);
+    EXPECT_TRUE(current.ComputeDiff(rebound, changed, snapshot)
+                    .text_indexes_to_create.contains(text_field));
+    EXPECT_FALSE(rebound.HasTextIndexCreated(text_field));
 }
 
 TEST_F(SegmentLoadInfoTest, InterimPlanPreservesGroupBuildConcurrency) {
@@ -5332,6 +5828,7 @@ TEST_F(SegmentLoadInfoTest, InterimPlanPreservesGroupBuildConcurrency) {
 }
 
 TEST_F(SegmentLoadInfoTest, ExternalInterimGroupsFollowVectorIndexWarmup) {
+    const auto vector_index = proto_.index_infos(0);
     proto_.clear_index_infos();
     const auto groups =
         MakeExternalColumnGroups({{{"101", "111"}, {"vectors.parquet"}}});
@@ -5347,6 +5844,7 @@ TEST_F(SegmentLoadInfoTest, ExternalInterimGroupsFollowVectorIndexWarmup) {
             auto* field = schema_proto.add_fields();
             field->set_fieldid(id);
             field->set_name(std::to_string(id));
+            field->set_external_field(field->name());
             field->set_data_type(proto::schema::DataType::FloatVector);
             auto* dim = field->add_type_params();
             dim->set_key("dim");
@@ -5355,6 +5853,9 @@ TEST_F(SegmentLoadInfoTest, ExternalInterimGroupsFollowVectorIndexWarmup) {
         auto* warmup = schema_proto.add_properties();
         warmup->set_key("warmup.vectorIndex");
         warmup->set_value(policy);
+        auto* field_warmup = schema_proto.add_properties();
+        field_warmup->set_key("warmup.vectorField");
+        field_warmup->set_value("disable");
         auto schema = Schema::ParseFrom(schema_proto);
         schema->set_external_source("s3://bucket/table");
         const auto fields = WithInterimIndexDefinitions(
@@ -5367,6 +5868,24 @@ TEST_F(SegmentLoadInfoTest, ExternalInterimGroupsFollowVectorIndexWarmup) {
             EXPECT_EQ(plan.interim_indexes_to_build,
                       (std::vector<std::vector<FieldId>>{
                           {FieldId(101), FieldId(111)}}));
+            auto target = proto_;
+            *target.add_index_infos() = vector_index;
+            for (const auto* format : {"parquet", "vortex"}) {
+                auto physical = MakeExternalColumnGroups(
+                    {{{"101", "111"}, {"vectors.data"}}});
+                physical->front()->format = format;
+                SegmentLoadInfo current(proto_, fields);
+                SegmentLoadInfo indexed(target, fields);
+                current.SetColumnGroupsForTesting(physical);
+                indexed.SetColumnGroupsForTesting(physical);
+                const auto diff = current.ComputeDiff(
+                    indexed,
+                    fields,
+                    ExistingSnapshot(fields, {FieldId(101), FieldId(111)}));
+                EXPECT_EQ(diff.load_external_manifest,
+                          std::string_view(format) == "vortex");
+                EXPECT_TRUE(diff.interim_indexes_to_build.empty());
+            }
         } else {
             ASSERT_EQ(plan.interim_indexes_to_build.size(), 2);
             for (const auto& group : plan.interim_indexes_to_build) {
@@ -5383,6 +5902,18 @@ TEST_F(SegmentLoadInfoTest, ExternalInterimGroupsFollowVectorIndexWarmup) {
         for (const auto& group : split_plan.interim_indexes_to_build) {
             EXPECT_EQ(group.size(), 1);
         }
+        // Raw fallback may follow either vector policy on reopen.
+        for (const auto* key : {"warmup.vectorIndex", "warmup.vectorField"}) {
+            auto changed = schema_proto;
+            auto* option = changed.mutable_properties(0);
+            if (std::string_view(key) == "warmup.vectorField") {
+                option = changed.mutable_properties(1);
+            }
+            option->set_value("async");
+            SealedFieldLayout next(Schema::ParseFrom(changed),
+                                   LoadScope({101, 111}, {101, 111}));
+            EXPECT_FALSE(fields->SameVortexLoadPolicy(FieldId(101), next));
+        }
     }
 }
 
@@ -5393,11 +5924,15 @@ TEST_F(SegmentLoadInfoTest, PlansInventoryOnlySchemaRemovals) {
     LoadDiffInputState existing;
     existing.fields = fields;
     existing.stored_fields = {FieldId(101), FieldId(999)};
+    existing.interim_index_fields = {FieldId(101), FieldId(999)};
     const IndexKey retained{FieldId(101), IndexIdentity::SegmentLocal(1)};
     const IndexKey removed{FieldId(999), IndexIdentity::SegmentLocal(2)};
     existing.text_indexes = {retained, removed};
     const auto diff = current.ComputeDiffFromState(current, fields, existing);
     EXPECT_EQ(diff.schema_fields_to_drop, (std::vector<FieldId>{FieldId(999)}));
+    EXPECT_EQ(diff.interim_indexes_to_retire,
+              (std::unordered_set<FieldId>{FieldId(999)}));
+    EXPECT_TRUE(diff.interim_indexes_to_build.empty());
     EXPECT_EQ(diff.schema_text_indexes_to_drop,
               (std::vector<IndexKey>{removed}));
     EXPECT_TRUE(diff.HasChanges());
@@ -5406,6 +5941,8 @@ TEST_F(SegmentLoadInfoTest, PlansInventoryOnlySchemaRemovals) {
         current.ComputeDiffFromState(current, fields, existing);
     EXPECT_TRUE(retired.field_data_to_drop.contains(FieldId(999)));
     EXPECT_TRUE(retired.schema_fields_to_drop.empty());
+    EXPECT_EQ(retired.interim_indexes_to_retire,
+              diff.interim_indexes_to_retire);
     existing.stored_fields.clear();
     existing.text_indexes.clear();
     EXPECT_EQ(diff.schema_text_indexes_to_drop,

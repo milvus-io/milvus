@@ -2324,8 +2324,8 @@ func (node *Proxy) Insert(ctx context.Context, request *milvuspb.InsertRequest) 
 		SetCollectionName(request.GetCollectionName())
 
 	it := NewInsertTask(ctx, node, request, node.rowIDAllocator, GetIdempotencyKeyFromContext(ctx))
-	usageReporter := extension.RequestUsageReporter()
-	if usageReporter != nil {
+	reporting := node.requestUsage()
+	if reporting.collectWrite {
 		it.EnableWriteUsage()
 	}
 
@@ -2385,7 +2385,7 @@ func (node *Proxy) Insert(ctx context.Context, request *milvuspb.InsertRequest) 
 		hookutil.SuccessCntKey:      successCnt,
 		hookutil.FailCntKey:         len(it.Result().ErrIndex),
 	}
-	reportMutationUsage(ctx, it.Result().GetStatus(), usageReporter, hookutil.OpTypeInsert, dbName, report, mutationUsage{writeBytes: it.WriteBytes()})
+	reporting.reportMutation(ctx, it.Result().GetStatus(), hookutil.OpTypeInsert, dbName, report, mutationUsage{writeBytes: it.WriteBytes()})
 	metrics.ProxyInsertVectors.
 		WithLabelValues(nodeID, dbName, collectionName).
 		Add(float64(successCnt))
@@ -2431,12 +2431,12 @@ func (node *Proxy) Delete(ctx context.Context, request *milvuspb.DeleteRequest) 
 
 	dr := NewDeleteRunner(node, request, node.GetMetaCache(), node.rowIDAllocator, node.tsoAllocator, node.sched.DmQueue, limiter)
 	dr.SetViewQueryClient(node.viewQueryClient)
-	usageReporter := extension.RequestUsageReporter()
-	if usageReporter != nil {
+	reporting := node.requestUsage()
+	if reporting.collectWrite {
 		dr.EnableWriteUsage()
-		if node.viewQueryClient != nil {
-			dr.EnableQueryReadUsage()
-		}
+	}
+	if reporting.collectRead {
+		dr.EnableQueryReadUsage()
 	}
 
 	mlog.Debug(context.TODO(), "init delete runner in Proxy")
@@ -2469,13 +2469,14 @@ func (node *Proxy) Delete(ctx context.Context, request *milvuspb.DeleteRequest) 
 	collectionName := request.CollectionName
 	report := map[string]any{hookutil.SuccessCntKey: successCnt}
 	var usage mutationUsage
-	if usageReporter != nil {
+	if reporting.collectWrite {
 		usage.writeBytes = dr.WriteBytes()
 		usage.queryBytes, usage.hasQuery = dr.QueryReadBytes()
-	} else {
+	}
+	if reporting.reporter == nil {
 		report[hookutil.RelatedCntKey] = dr.AllQueryCnt()
 	}
-	reportMutationUsage(ctx, dr.Result().GetStatus(), usageReporter, hookutil.OpTypeDelete, dbName, report, usage)
+	reporting.reportMutation(ctx, dr.Result().GetStatus(), hookutil.OpTypeDelete, dbName, report, usage)
 
 	if Params.QueryNodeCfg.StorageUsageTrackingEnabled.GetAsBool() {
 		metrics.ProxyScannedRemoteMB.WithLabelValues(nodeID, metrics.DeleteLabel, dbName, collectionName).Add(float64(dr.ScannedRemoteBytes()) / 1024 / 1024)
@@ -2528,12 +2529,12 @@ func (node *Proxy) Upsert(ctx context.Context, request *milvuspb.UpsertRequest) 
 	)
 
 	it := NewUpsertTask(ctx, node, request, node.rowIDAllocator)
-	usageReporter := extension.RequestUsageReporter()
-	if usageReporter != nil {
+	reporting := node.requestUsage()
+	if reporting.collectWrite {
 		it.EnableWriteUsage()
-		if node.viewQueryClient != nil {
-			it.EnableQueryReadUsage()
-		}
+	}
+	if reporting.collectRead {
+		it.EnableQueryReadUsage()
 	}
 
 	mlog.Debug(context.TODO(), "Enqueue upsert request in Proxy",
@@ -2599,11 +2600,11 @@ func (node *Proxy) Upsert(ctx context.Context, request *milvuspb.UpsertRequest) 
 		hookutil.FailCntKey:         len(it.Result().ErrIndex),
 	}
 	var usage mutationUsage
-	if usageReporter != nil {
+	if reporting.collectWrite {
 		usage.writeBytes = it.WriteBytes()
 		usage.queryBytes, usage.hasQuery = it.QueryReadBytes()
 	}
-	reportMutationUsage(ctx, it.Result().GetStatus(), usageReporter, hookutil.OpTypeUpsert, dbName, report, usage)
+	reporting.reportMutation(ctx, it.Result().GetStatus(), hookutil.OpTypeUpsert, dbName, report, usage)
 	SetStorageCost(it.Result().GetStatus(), it.StorageCost())
 	if Params.QueryNodeCfg.StorageUsageTrackingEnabled.GetAsBool() {
 		metrics.ProxyScannedRemoteMB.WithLabelValues(nodeID, metrics.UpsertLabel, dbName, collectionName).Add(float64(it.StorageCost().ScannedRemoteBytes) / 1024 / 1024)
@@ -2645,9 +2646,9 @@ func (node *Proxy) Search(ctx context.Context, request *milvuspb.SearchRequest) 
 	ctx, timing := startDQL(ctx, "Search")
 	defer func() { timing.End(retResp.GetStatus(), retErr) }()
 
-	reporter := extension.RequestUsageReporter()
+	reporting := node.requestUsage()
 	var usage *querymeter.SearchUsage
-	if reporter != nil && node.viewQueryClient != nil {
+	if reporting.collectRead {
 		ctx, usage = querymeter.WithSearchUsage(ctx)
 	}
 
@@ -2662,12 +2663,12 @@ func (node *Proxy) Search(ctx context.Context, request *milvuspb.SearchRequest) 
 	isRecallEvaluation := false
 	countFeatures := true
 	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), request.GetSearchParams(), func(ctx context.Context) (bool, error) {
-		rsp, resultSizeInsufficient, isTopkReduce, isRecallEvaluation, err = node.search(ctx, request, optimizedSearch, false, countFeatures)
+		rsp, resultSizeInsufficient, isTopkReduce, isRecallEvaluation, err = node.search(ctx, request, reporting, optimizedSearch, false, countFeatures)
 		countFeatures = false
 		if merr.Ok(rsp.GetStatus()) && optimizedSearch && resultSizeInsufficient && isTopkReduce && paramtable.Get().AutoIndexConfig.EnableResultLimitCheck.GetAsBool() {
 			// without optimize search
 			optimizedSearch = false
-			rsp, resultSizeInsufficient, isTopkReduce, isRecallEvaluation, err = node.search(ctx, request, optimizedSearch, false, false)
+			rsp, resultSizeInsufficient, isTopkReduce, isRecallEvaluation, err = node.search(ctx, request, reporting, optimizedSearch, false, false)
 			metrics.ProxyRetrySearchCount.WithLabelValues(
 				strconv.FormatInt(paramtable.GetNodeID(), 10),
 				metrics.SearchLabel,
@@ -2690,7 +2691,7 @@ func (node *Proxy) Search(ctx context.Context, request *milvuspb.SearchRequest) 
 		// search for ground truth and compute recall
 		if isRecallEvaluation && merr.Ok(rsp.GetStatus()) {
 			var rspGT *milvuspb.SearchResults
-			rspGT, _, _, _, err = node.search(ctx, request, false, true, false)
+			rspGT, _, _, _, err = node.search(ctx, request, reporting, false, true, false)
 			metrics.ProxyRecallSearchCount.WithLabelValues(
 				strconv.FormatInt(paramtable.GetNodeID(), 10),
 				metrics.SearchLabel,
@@ -2707,7 +2708,7 @@ func (node *Proxy) Search(ctx context.Context, request *milvuspb.SearchRequest) 
 	if err2 != nil {
 		rsp.Status = merr.Status(err2)
 	}
-	finishSearchRequest(ctx, entry, rsp, reporter, usage, hookutil.OpTypeSearch, request.GetDbName())
+	finishSearchRequest(ctx, entry, rsp, reporting.reporter, usage, hookutil.OpTypeSearch, request.GetDbName())
 	return rsp, nil
 }
 
@@ -2715,7 +2716,7 @@ func (node *Proxy) Search(ctx context.Context, request *milvuspb.SearchRequest) 
 // Proxy can run the same request through this function again -- the
 // un-optimized retry, the recall-evaluation ground truth, a retry.Handle
 // re-entry -- and those runs must not move the feature counters again.
-func (node *Proxy) search(ctx context.Context, request *milvuspb.SearchRequest, optimizedSearch bool, isRecallEvaluation bool, countFeatures bool) (*milvuspb.SearchResults, bool, bool, bool, error) {
+func (node *Proxy) search(ctx context.Context, request *milvuspb.SearchRequest, reporting requestUsage, optimizedSearch, isRecallEvaluation, countFeatures bool) (*milvuspb.SearchResults, bool, bool, bool, error) {
 	ctx, finishAttempt := extension.BeginDQLAttempt(ctx)
 	defer finishAttempt()
 	metrics.GetStats(ctx).
@@ -2889,7 +2890,7 @@ func (node *Proxy) search(ctx context.Context, request *milvuspb.SearchRequest, 
 	if qt.Result() != nil {
 		SetStorageCost(qt.Result().GetStatus(), qt.StorageCost())
 	}
-	if qt.Result() != nil && usage == nil && extension.RequestUsageReporter() == nil {
+	if qt.Result() != nil && reporting.reporter == nil {
 		username := GetCurUserFromContextOrDefault(ctx)
 		sentSize := proto.Size(qt.Result())
 		v := hookutil.GetExtension().Report(map[string]any{
@@ -2926,9 +2927,9 @@ func (node *Proxy) HybridSearch(ctx context.Context, request *milvuspb.HybridSea
 	ctx, timing := startDQL(ctx, "HybridSearch")
 	defer func() { timing.End(retResp.GetStatus(), retErr) }()
 
-	reporter := extension.RequestUsageReporter()
+	reporting := node.requestUsage()
 	var usage *querymeter.SearchUsage
-	if reporter != nil && node.viewQueryClient != nil {
+	if reporting.collectRead {
 		ctx, usage = querymeter.WithSearchUsage(ctx)
 	}
 
@@ -2941,12 +2942,12 @@ func (node *Proxy) HybridSearch(ctx context.Context, request *milvuspb.HybridSea
 	isTopkReduce := false
 	countFeatures := true
 	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), nil, func(ctx context.Context) (bool, error) {
-		rsp, resultSizeInsufficient, isTopkReduce, err = node.hybridSearch(ctx, request, optimizedSearch, countFeatures)
+		rsp, resultSizeInsufficient, isTopkReduce, err = node.hybridSearch(ctx, request, reporting, optimizedSearch, countFeatures)
 		countFeatures = false
 		if merr.Ok(rsp.GetStatus()) && optimizedSearch && resultSizeInsufficient && isTopkReduce && paramtable.Get().AutoIndexConfig.EnableResultLimitCheck.GetAsBool() {
 			// without optimize search
 			optimizedSearch = false
-			rsp, resultSizeInsufficient, isTopkReduce, err = node.hybridSearch(ctx, request, optimizedSearch, false)
+			rsp, resultSizeInsufficient, isTopkReduce, err = node.hybridSearch(ctx, request, reporting, optimizedSearch, false)
 			metrics.ProxyRetrySearchCount.WithLabelValues(
 				strconv.FormatInt(paramtable.GetNodeID(), 10),
 				metrics.HybridSearchLabel,
@@ -2969,7 +2970,7 @@ func (node *Proxy) HybridSearch(ctx context.Context, request *milvuspb.HybridSea
 	if err2 != nil {
 		rsp.Status = merr.Status(err2)
 	}
-	finishSearchRequest(ctx, entry, rsp, reporter, usage, hookutil.OpTypeHybridSearch, request.GetDbName())
+	finishSearchRequest(ctx, entry, rsp, reporting.reporter, usage, hookutil.OpTypeHybridSearch, request.GetDbName())
 	return rsp, nil
 }
 
@@ -2990,7 +2991,7 @@ func (l *hybridSearchRequestExprLogger) String() string {
 
 // countFeatures carries the same meaning as in search: only the first task
 // built for a user request moves the feature counters.
-func (node *Proxy) hybridSearch(ctx context.Context, request *milvuspb.HybridSearchRequest, optimizedSearch bool, countFeatures bool) (*milvuspb.SearchResults, bool, bool, error) {
+func (node *Proxy) hybridSearch(ctx context.Context, request *milvuspb.HybridSearchRequest, reporting requestUsage, optimizedSearch, countFeatures bool) (*milvuspb.SearchResults, bool, bool, error) {
 	ctx, finishAttempt := extension.BeginDQLAttempt(ctx)
 	defer finishAttempt()
 	metrics.GetStats(ctx).
@@ -3123,7 +3124,7 @@ func (node *Proxy) hybridSearch(ctx context.Context, request *milvuspb.HybridSea
 	if qt.Result() != nil {
 		SetStorageCost(qt.Result().GetStatus(), qt.StorageCost())
 	}
-	if qt.Result() != nil && usage == nil && extension.RequestUsageReporter() == nil {
+	if qt.Result() != nil && reporting.reporter == nil {
 		sentSize := proto.Size(qt.Result())
 		username := GetCurUserFromContextOrDefault(ctx)
 		v := hookutil.GetExtension().Report(map[string]any{
@@ -3692,13 +3693,12 @@ func (node *Proxy) Query(ctx context.Context, request *milvuspb.QueryRequest) (r
 
 	rateCol.Add(internalpb.RateType_DQLQuery.String(), 1, subLabel)
 
-	reporter := extension.RequestUsageReporter()
-	collectUsage := reporter != nil && node.viewQueryClient != nil
+	reporting := node.requestUsage()
 	var result *milvuspb.QueryResults
 	var usageBytes querymeter.ReadBytes
 	err := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), request.GetQueryParams(), func(ctx context.Context) (bool, error) {
 		var err error
-		result, usageBytes, err = node.executeQuery(ctx, request, collectUsage)
+		result, usageBytes, err = node.executeQuery(ctx, request, reporting)
 		return false, merr.CheckRPCCall(result, err)
 	})
 	if err != nil {
@@ -3711,16 +3711,16 @@ func (node *Proxy) Query(ctx context.Context, request *milvuspb.QueryRequest) (r
 	if status := finishRequest(ctx, entry, result.GetStatus()); !merr.Ok(status) {
 		return &milvuspb.QueryResults{Status: status}, nil
 	}
-	if collectUsage {
+	if reporting.collectRead {
 		if err := ctx.Err(); err != nil {
 			return &milvuspb.QueryResults{Status: merr.Status(err)}, nil
 		}
-		reportReadUsage(ctx, result.GetStatus(), reporter, hookutil.OpTypeQuery, request.GetDbName(), usageBytes)
+		reportReadUsage(ctx, result.GetStatus(), reporting.reporter, hookutil.OpTypeQuery, request.GetDbName(), usageBytes)
 	}
 	return result, nil
 }
 
-func (node *Proxy) executeQuery(ctx context.Context, request *milvuspb.QueryRequest, collectUsage bool) (*milvuspb.QueryResults, querymeter.ReadBytes, error) {
+func (node *Proxy) executeQuery(ctx context.Context, request *milvuspb.QueryRequest, reporting requestUsage) (*milvuspb.QueryResults, querymeter.ReadBytes, error) {
 	ctx, finishAttempt := extension.BeginDQLAttempt(ctx)
 	defer finishAttempt()
 	qt := NewQueryTask(ctx, node, request, nil, &internalpb.RetrieveRequest{
@@ -3731,7 +3731,7 @@ func (node *Proxy) executeQuery(ctx context.Context, request *milvuspb.QueryRequ
 		ReqID:                 paramtable.GetNodeID(),
 		ConsistencyLevel:      request.ConsistencyLevel,
 		QueryLabel:            metrics.QueryLabel,
-		CollectQueryReadUsage: collectUsage,
+		CollectQueryReadUsage: reporting.collectRead,
 	}, node.GetMetaCache(), paramtable.Get().ProxyCfg.MustUsePartitionKey.GetAsBool())
 
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
@@ -3769,7 +3769,7 @@ func (node *Proxy) executeQuery(ctx context.Context, request *milvuspb.QueryRequ
 	mlog.Debug(ctx, rpcDone(method))
 
 	SetStorageCost(res.Status, storageCost)
-	if collectUsage || extension.RequestUsageReporter() != nil {
+	if reporting.reporter != nil {
 		return res, qt.UsageBytes(), nil
 	}
 
@@ -3790,7 +3790,7 @@ func (node *Proxy) executeQuery(ctx context.Context, request *milvuspb.QueryRequ
 		r, _ := protojson.Marshal(res)
 		mlog.Debug(ctx, "Count result", mlog.String("result", string(r)))
 	}
-	return res, querymeter.ReadBytes{}, nil
+	return res, qt.UsageBytes(), nil
 }
 
 // CreateAlias create alias for collection, then you can search the collection with alias.
@@ -4033,13 +4033,6 @@ func (node *Proxy) AlterAlias(ctx context.Context, request *milvuspb.AlterAliasR
 
 	metrics.ProxyReqLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), method).Observe(float64(tr.ElapseSpan().Milliseconds()))
 	return aat.Result(), nil
-}
-
-// CalcDistance calculates the distances between vectors.
-func (node *Proxy) CalcDistance(ctx context.Context, request *milvuspb.CalcDistanceRequest) (*milvuspb.CalcDistanceResults, error) {
-	return &milvuspb.CalcDistanceResults{
-		Status: merr.Status(merr.WrapErrServiceUnavailable("CalcDistance deprecated")),
-	}, nil
 }
 
 // Flush notify data nodes to persist the data of collection.
@@ -5068,6 +5061,9 @@ func (node *Proxy) UpdateCredential(ctx context.Context, req *milvuspb.UpdateCre
 	mlog.Info(context.TODO(), "UpdateCredential",
 		mlog.String("role", typeutil.ProxyRole))
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
+		return merr.Status(err), nil
+	}
+	if err := ValidateUsername(req.Username); err != nil {
 		return merr.Status(err), nil
 	}
 	if err := ValidateUserDescription(req.GetDescription()); err != nil {

@@ -800,3 +800,10 @@ func TestObservedBroadcastBarrierScopes(t *testing.T) {
 		})
 	}
 }
+
+func TestReplicaObservationIncludesIdleConfirmations(t *testing.T) {
+	storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(1), TimeTick: 10})
+	t.Cleanup(storage.metrics.Close)
+	require.NoError(t, storage.observeMessage(t.Context(), newAckTestTimeTickMessage(t, 20, 2)))
+	require.EqualValues(t, 20, storage.vchannelManager.ObservedTimeTick())
+}

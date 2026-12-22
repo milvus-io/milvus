@@ -444,6 +444,20 @@ func (s *statsInspectorSuite) TestProcessStatsSegmentsSubmitsBothSubJobs() {
 	s.Empty(s.inspector.popStatsSegments(true))
 }
 
+func (s *statsInspectorSuite) TestPKIndexedFlushSubmitsTextAndJSONStats() {
+	collection := s.mt.GetCollection(1)
+	collection.Schema.Fields[0].IsPrimaryKey = true
+	collection.Schema.Fields = append(collection.Schema.Fields, &schemapb.FieldSchema{
+		FieldID: 102, Name: "json", DataType: schemapb.DataType_JSON,
+	})
+
+	// Segment 10 is an unsorted L1 segment. One notification must suffice.
+	s.processSegments(10)
+
+	s.NotNil(s.stm.GetStatsTaskBySegmentID(10, indexpb.StatsSubJob_TextIndexJob))
+	s.NotNil(s.stm.GetStatsTaskBySegmentID(10, indexpb.StatsSubJob_JsonKeyIndexJob))
+}
+
 // jsonShreddingTriggerCount is deprecated, but 0 used to disable JSON key index
 // submission outright and must keep doing so instead of silently turning
 // shredding back on after an upgrade.

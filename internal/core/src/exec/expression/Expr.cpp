@@ -16,6 +16,7 @@
 
 #include "Expr.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -267,6 +268,12 @@ CompileExpressions(const std::vector<expr::TypedExprPtr>& sources,
 
     if (OPTIMIZE_EXPR_ENABLED.load()) {
         OptimizeCompiledExprs(context, exprs);
+    }
+
+    // Apply polarity to the final tree before execution so EXISTS knows
+    // whether legacy stats need an exact recheck.
+    for (const auto& expr : exprs) {
+        expr->SetFilterNegated(false);
     }
 
     if (ExprResCacheManager::IsEnabled()) {
@@ -1068,6 +1075,12 @@ EvalExprSetOverAllBatches(ExprSet& expr_set,
     std::vector<VectorPtr> results;
     TargetBitmap bitset;
     TargetBitmap valid_bitset;
+    // Appending past capacity reallocates to the exact new size and copies
+    // the whole prefix; both bitmaps end at total_rows bits.
+    const auto final_rows =
+        static_cast<size_t>(std::max<int64_t>(total_rows, 0));
+    bitset.reserve(final_rows);
+    valid_bitset.reserve(final_rows);
     while (static_cast<int64_t>(bitset.size()) < total_rows) {
         expr_set.Eval(0, 1, true, eval_ctx, results);
 
