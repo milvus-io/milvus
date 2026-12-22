@@ -268,13 +268,16 @@ class TestExecuteDQLValidation:
     def test_input_failures_are_positional(self, endpoint, token, default_targets):
         """Preserve valid neighbors around a bad Search.
         1. Compare each malformed input with native Search and batch it between valid items.
-        2. Check the same failure cause at index 1 and ID 21 on both sides.
+        2. Check the same failure cause at index 1, with ID 21 on the left and ID 22 on the right.
         """
         _, other = default_targets
         valid = search_request(other, data=[[1.0, 0.0]], limit=1)
         no_input = {k: v for k, v in valid.items() if k != "data"}
-        with_empty_ids = post_search(endpoint, token, "search", {**valid, "ids": []}).json()
-        assert with_empty_ids["code"] == 0, with_empty_ids
+        right = search_request(other, data=[[0.0, 1.0]], limit=1, ids=[])
+        neighbors = [post_search(endpoint, token, "search", query).json() for query in (valid, right)]
+        for response, expected in zip(neighbors, (21, 22), strict=True):
+            assert response["code"] == 0, response
+            assert [int(hit["id"]) for hit in response["data"]] == [expected]
         for invalid, code, keywords in (
             (no_input, 1802, ("ids", "data")),
             ({**no_input, "ids": []}, 1802, ("ids",)),
@@ -286,11 +289,12 @@ class TestExecuteDQLValidation:
         ):
             native = post_search(endpoint, token, "search", invalid).json()
             assert_error(native, code, *keywords)
-            results = run_batch(endpoint, token, [valid, invalid, {**valid, "ids": []}])
-            assert_error(results[1], code, *keywords)
-            assert results[0]["code"] == results[2]["code"] == 0, results
-            assert results[0]["search"]["data"] == results[2]["search"]["data"] == with_empty_ids["data"]
-            assert int(results[0]["search"]["data"][0]["id"]) == 21
+            left_result, failure, right_result = run_batch(endpoint, token, [valid, invalid, right])
+            assert_error(failure, code, *keywords)
+            for item, expected in zip((left_result, right_result), neighbors, strict=True):
+                assert item["code"] == 0, item
+                assert item["search"]["topks"] == [1]
+                assert item["search"]["data"] == expected["data"]
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize(
@@ -394,7 +398,7 @@ class TestExecuteDQLValidation:
             for operation, payload in [
                 ("entities/execute_dql", body),
                 ("entities/search", search_request(other)),
-                ("entities/query", {"collectionName": other, "filter": "id == 21"}),
+                ("entities/query", {"collectionName": other, "filter": "id == 21", "consistencyLevel": "Strong"}),
                 ("collections/describe", {"collectionName": other}),
             ]:
                 url = f"{endpoint}/v2/vectordb/{operation}"
@@ -408,8 +412,16 @@ class TestExecuteDQLValidation:
                         assert item["code"] == item["search"]["code"] == 0, item
                         assert item["search"]["topks"] == [2, 2]
                         hits = item["search"]["data"]
-                        assert [int(hit["id"]) for hit in hits] == [21, 22, 22, 21]
-                        assert [hit["distance"] for hit in hits] == pytest.approx([1, 0, 1, 0])
+                    elif operation == "entities/search":
+                        hits = result["data"]
+                    elif operation == "entities/query":
+                        assert [int(row["id"]) for row in result["data"]] == [21]
+                        continue
+                    else:
+                        assert result["data"]["collectionName"] == other
+                        continue
+                    assert [int(hit["id"]) for hit in hits] == [21, 22, 22, 21]
+                    assert [hit["distance"] for hit in hits] == pytest.approx([1, 0, 1, 0])
 
     @pytest.mark.tags(CaseLabel.L2)
     def test_mixed_aggregation(self, endpoint, token, default_targets):
@@ -508,8 +520,9 @@ class TestExecuteDQLRBAC:
         response = post_search(
             endpoint, "unknown:bad", "execute_dql", {"requests": [{"search": search_request(shared)}]}
         )
-        assert response.json()["code"] != 0, response.text
-        assert "data" not in response.json(), response.text
+        result = response.json()
+        assert_error(result, 1800, "authenticated")
+        assert "data" not in result, result
 
     def test_cached_targets_still_require_search_privilege(self, endpoint, token, search_targets, request):
         db, shared, _, _ = search_targets

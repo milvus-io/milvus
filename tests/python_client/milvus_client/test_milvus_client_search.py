@@ -524,22 +524,15 @@ class TestSearchInvalidShared(TestMilvusClientV2Base):
         client = self._client(alias=self.shared_alias)
         log.info("test_search_param_invalid_metric_type: searching with invalid metric_type")
         search_params = {"metric_type": invalid_metric, "params": {"nprobe": 10}}
-        if isinstance(invalid_metric, dict):
-            self.search(client, self.collection_name,
-                        data=vectors[:default_nq], anns_field=default_search_field,
-                        search_params=search_params, limit=default_limit,
-                        filter=v2_invalid_search_exp,
-                        check_task=CheckTasks.err_res,
-                        check_items={"err_code": 1,
-                                     "err_msg": "Dict key must be str"})
-        else:
-            self.search(client, self.collection_name,
-                        data=vectors[:default_nq], anns_field=default_search_field,
-                        search_params=search_params, limit=default_limit,
-                        filter=v2_invalid_search_exp,
-                        check_task=CheckTasks.err_res,
-                        check_items={"err_code": 65535,
-                                     "err_msg": "metric type not match"})
+        error, _ = self.search(
+            client, self.collection_name,
+            data=vectors[:default_nq], anns_field=default_search_field,
+            search_params=search_params, limit=default_limit,
+            filter=v2_invalid_search_exp,
+            check_task=CheckTasks.err_res,
+            check_items={"err_code": 1100, "err_msg": "metric type not match"},
+        )
+        assert error.code == 1100, error.message
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_search_param_metric_type_not_match(self):

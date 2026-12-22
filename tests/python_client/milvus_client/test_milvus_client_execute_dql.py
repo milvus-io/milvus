@@ -197,6 +197,7 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
         queries = [
             search(
                 name,
+                data=[[0.23 if i else 0.2, 0.0]],
                 filter="tag == {parity}",
                 filter_params={"parity": i},
                 output_fields=[field],
@@ -210,9 +211,10 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
         assert ids(a) == [[1000]]
         assert ids(b) == [[1003, 1005]]
         assert a.result[0][0]["distance"] == 0.0
-        assert b.result[0][0]["distance"] == pytest.approx(7.84)
+        # Squared distances 7.6729 and 22.7529 must both round to two decimal places.
+        assert [hit["distance"] for hit in b.result[0]] == pytest.approx([7.67, 22.75])
         assert dict(a.result[0][0]["entity"]) == {"tag": 0}
-        assert dict(b.result[0][0]["entity"]) == {"title": "title3"}
+        assert [dict(hit["entity"]) for hit in b.result[0]] == [{"title": "title3"}, {"title": "title5"}]
 
     @pytest.mark.tags(CaseLabel.L1)
     async def test_filter_and_output_isolation(self, api, targets):
@@ -392,7 +394,7 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         2. Expect unchanged ordered groups of two and three hits for each variant.
         """
         queries = [search(docs), search(docs, limit=3, offset=1)]
-        for options in ({}, {"union": True}, {"offset": 9}, {"limit": 30}):
+        for options in ({}, {"union": True}, {"offset": 9}, {"limit": 1}, {"limit": 30}):
             a, b = await execute(api, queries, **options)
             assert ids(a) == [[1000, 1001]]
             assert ids(b) == [[1001, 1002, 1003]]
@@ -473,12 +475,14 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         client = connect(AsyncMilvusClient)
         params = {"metric_type": "L2", "params": {}}
         query = search(docs, search_params=params)
+        tasks = []
         try:
             # Finish lazy connection setup before cancelling a request on the shared client.
             assert ids((await client.execute_dql([query]))[0]) == [[1000, 1001]]
-            cancelled = asyncio.create_task(client.execute_dql([query] * 64, max_concurrency=1))
-            survivor = asyncio.create_task(client.execute_dql([query]))
-            native = asyncio.create_task(client.search(docs, anns_field="v", data=[[0.2, 0.0]], limit=2))
+            tasks.append(asyncio.create_task(client.execute_dql([query] * 64, max_concurrency=1)))
+            tasks.append(asyncio.create_task(client.execute_dql([query])))
+            tasks.append(asyncio.create_task(client.search(docs, anns_field="v", data=[[0.2, 0.0]], limit=2)))
+            cancelled, survivor, native = tasks
             await asyncio.sleep(0)
             cancelled.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -488,6 +492,10 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
             assert ids((await client.execute_dql([query]))[0]) == [[1000, 1001]]
             assert params == {"metric_type": "L2", "params": {}}
         finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             await client.close()
 
     @pytest.mark.tags(CaseLabel.L1)
@@ -501,7 +509,7 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         before = client.search(docs, **q)
         req = search(docs, **q)
         good, bad = client.execute_dql([req, search(docs, data=[[1.0]])])
-        assert_failed(bad, 2032, "dimension")
+        assert_failed(bad, 1100, "vector dimension mismatch")
         assert good.unwrap()[0] == before[0] == client.search(req)[0] == client.search(docs, **q)[0]
         assert client.query(docs, filter="id == 1000", output_fields=["tag"])[0]["tag"] == 0
         hits = client.search(docs, ids=[1001, 1000], anns_field="v", limit=1)
@@ -519,10 +527,9 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         client = clients[0]
         iterator = client.search_iterator(docs, data=[[0.2, 0.0]], anns_field="v", batch_size=2, limit=4)
         try:
-            page = list(iterator.next())
+            assert [hit["id"] for hit in iterator.next()] == [1000, 1001]
             assert ids(client.execute_dql([search(docs)])[0]) == [[1000, 1001]]
-            page.extend(iterator.next())
-            assert [hit["id"] for hit in page] == [1000, 1001, 1002, 1003]
+            assert [hit["id"] for hit in iterator.next()] == [1002, 1003]
             assert not iterator.next()
         finally:
             iterator.close()
@@ -581,11 +588,14 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
             )
             cursor = client.query_iterator(docs, filter="id < 1004", batch_size=2, output_fields=["id"])
             try:
-                page = cursor.next()
+                first = cursor.next()
+                assert len(first) == 2
                 assert ids(client.execute_dql([search(docs)])[0]) == [[1000, 1001]]
                 assert [hit.id for hit in future.result()[0]] == [1000, 1001]
                 assert callbacks == [[1000, 1001]]
-                assert sorted(row["id"] for row in page + cursor.next()) == [1000, 1001, 1002, 1003]
+                second = cursor.next()
+                assert len(second) == 2
+                assert sorted(row["id"] for row in first + second) == [1000, 1001, 1002, 1003]
                 assert not cursor.next()
             finally:
                 cursor.close()
@@ -828,15 +838,16 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
             index.add_index(field, index_type="HNSW", metric_type=metric, params={"M": 8, "efConstruction": 64})
         index.add_index("ip", index_type="IVF_FLAT", metric_type="IP", params={"nlist": 16})
         index.add_index("bits", index_type="BIN_FLAT", metric_type="HAMMING")
+        # Give each IP field a different maximum so swapping results cannot pass.
         rows = [
             dict(
                 id=f"k{i}",
                 cos=[1.0, float(i)] + [0.0] * 6,
                 ip=[float(i), 1.0, 0.0, 0.0],
                 bits=i.to_bytes(2, "little"),
-                fp16=np.array([i // 64, i % 64] + [1] * 6, dtype=np.float16),
-                bf16=np.array([i // 64, i % 64] + [1] * 6, dtype=ml_dtypes.bfloat16),
-                tiny=np.array([i // 64, i % 64] + [1] * 6, dtype=np.int8),
+                fp16=np.array([63 - i // 64, i % 64] + [0] * 6, dtype=np.float16),
+                bf16=np.array([i // 64, 63 - i % 64] + [0] * 6, dtype=ml_dtypes.bfloat16),
+                tiny=np.array([(i // 64 + 32) % 64, i % 64] + [0] * 6, dtype=np.int8),
             )
             for i in range(4096)
         ]
@@ -845,9 +856,9 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
             ("cos", rows[0]["cos"]),
             ("ip", [1.0, 0.0, 0.0, 0.0]),
             ("bits", rows[5]["bits"]),
-            ("tiny", rows[-1]["tiny"]),
-            ("fp16", rows[-1]["fp16"]),
-            ("bf16", rows[-1]["bf16"]),
+            ("tiny", np.array([1, 1] + [0] * 6, dtype=np.int8)),
+            ("fp16", np.array([2, 1] + [0] * 6, dtype=np.float16)),
+            ("bf16", np.array([1, 3] + [0] * 6, dtype=ml_dtypes.bfloat16)),
         ]
         queries = [
             dict(anns_field=f, data=[v], limit=1, search_params={"params": {"nprobe": 16}} if f == "ip" else {})
@@ -863,13 +874,13 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
         )
         results = client.execute_dql(reqs)
         assert len(results) == len(reqs)
-        for result, query in zip(results, queries):
+        expected_ids = ["k0", "k4095", "k5", "k2047", "k63", "k4032"]
+        for result, query, expected in zip(results[: len(queries)], queries, expected_ids, strict=True):
             native = client.search(name, **query)
-            assert ids(result) == [[native[0][0]["id"]]]
+            assert native[0][0]["id"] == expected, query["anns_field"]
+            assert ids(result) == [[expected]], query["anns_field"]
             assert result.result[0][0]["distance"] == pytest.approx(native[0][0]["distance"])
-        assert ids(results[1]) == [["k4095"]]
-        assert ids(results[2]) == [["k5"]]
-        assert_failed(results[-3], 2032, "dimension")
+        assert_failed(results[-3], 1100, "vector dimension mismatch")
         assert_failed(results[-2], 1100, "metric", "COSINE", "HAMMING")
         assert ids(results[-1]) == [[1000, 1001]]
 
