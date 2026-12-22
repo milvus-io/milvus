@@ -252,9 +252,34 @@ ImportManifestFieldMetadata(const void* manifest) {
     if (manifest == nullptr) {
         return {};
     }
-    return {ImportLoadColumnGroups(manifest),
-            ReadExternalStructBindings(
-                *static_cast<const LoonManifest*>(manifest))};
+    const auto& source = *static_cast<const LoonManifest*>(manifest);
+    milvus::segcore::ManifestFieldMetadata metadata{
+        ImportLoadColumnGroups(manifest), ReadExternalStructBindings(source)};
+    if (source.num_voe_groups == 0) {
+        return metadata;
+    }
+    if (!source.voe_groups) {
+        ThrowInfo(milvus::DataFormatBroken, "Missing VOE group array");
+    }
+    auto groups =
+        std::make_shared<milvus::segcore::ManifestFieldMetadata::VoeGroups>();
+    groups->reserve(source.num_voe_groups);
+    for (size_t i = 0; i < source.num_voe_groups; ++i) {
+        const auto& group = source.voe_groups[i];
+        if (group.group_id != static_cast<int64_t>(i)) {
+            ThrowInfo(milvus::DataFormatBroken, "Invalid VOE group ID");
+        }
+        auto& out = groups->emplace_back();
+        if (group.num_fields != 0 || group.num_files != 0) {
+            const auto status = milvus_storage::voe_group_import(group, &out);
+            if (!status.ok()) {
+                throw milvus_storage::ToSegcoreError(status);
+            }
+        }
+        out.group_id = group.group_id;
+    }
+    metadata.voe = std::move(groups);
+    return metadata;
 }
 
 static milvus::segcore::ManifestFieldMetadata
