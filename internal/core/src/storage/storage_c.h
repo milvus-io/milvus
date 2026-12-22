@@ -25,6 +25,23 @@ extern "C" {
 #include "common/common_type_c.h"
 #include "common/type_c.h"
 
+// Exactly one buffer is borrowed per stream, for the duration of WriteVoeFile.
+typedef struct CVoeStream {
+    int64_t field_id;
+    size_t depth;
+    int64_t begin;
+    int64_t positions;
+    const uint8_t* bitmap;
+    const int64_t* offsets;
+} CVoeStream;
+
+CStatus
+WriteVoeFile(CStorageConfig config,
+             const char* path,
+             const CPluginContext* plugin,
+             size_t num_streams,
+             const CVoeStream* streams);
+
 CStatus
 GetLocalUsedSize(const char* c_path, int64_t* size);
 
