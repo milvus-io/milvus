@@ -101,6 +101,26 @@ class SkipProbeSnapshot final : public SegmentReadSnapshot {
     explicit SkipProbeSnapshot(const SegmentInternalInterface& segment)
         : segment_(segment) {
     }
+    const FieldMeta&
+    GetFieldMeta(FieldId field_id) const override {
+        return (*schema_)[field_id];
+    }
+
+    bool
+    HasFieldData(FieldId field_id) const override {
+        return segment_.HasFieldData(field_id);
+    }
+
+    segcore::FieldIndexCapability
+    ResolveIndexCapability(OpContext* op_ctx, FieldId field_id) const override {
+        return segment_.ResolveIndexCapability(op_ctx, field_id);
+    }
+
+    index::IIndexReaderBasePtr
+    CreateIndexReader(OpContext* op_ctx,
+                      const segcore::IndexKey& key) const override {
+        return segment_.CreateIndexReader(op_ctx, key);
+    }
     int64_t
     get_row_count() const override {
         return segment_.get_row_count();
@@ -122,6 +142,7 @@ class SkipProbeSnapshot final : public SegmentReadSnapshot {
         }
     };
     const SegmentInternalInterface& segment_;
+    SchemaPtr schema_{segment_.get_schema_snapshot()};
     FieldSkipMetricsView metrics_{
         FieldSkipMetricsView::FromProvider(std::make_shared<Statistics>())};
 };

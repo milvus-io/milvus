@@ -1,6 +1,8 @@
 package agg
 
 import (
+	"slices"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -211,10 +213,8 @@ func growSlice[T any](s []T, n, capacity int) []T {
 	if n <= len(s) {
 		return s
 	}
-	if n > cap(s) && capacity > n {
-		out := make([]T, n, capacity)
-		copy(out, s)
-		return out
-	}
-	return append(s, make([]T, n-len(s))...)
+	// Grow reserves additional slots. Only the observed groups become live.
+	s = slices.Grow(s, max(n, capacity)-len(s))
+	clear(s[len(s):n])
+	return s[:n]
 }

@@ -990,6 +990,8 @@ func (m *dataViewManager) collectionDataViewLocked(state *collectionState) *api.
 				if stats, ok := entry.stats[segmentID]; ok {
 					segment.RowNum = stats.RowNum
 					segment.LogicalSize = stats.LogicalSize
+				} else {
+					segment.MissingRowCount = true
 				}
 				segments = append(segments, segment)
 			}

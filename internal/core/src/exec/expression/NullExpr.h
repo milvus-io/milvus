@@ -84,6 +84,12 @@ class PhyNullExpr : public SegmentExpr {
         return true;
     }
 
+    bool
+    IsNullOnlyOffsetLookup() const override {
+        return null_reader_ != nullptr && (!selected_index_entry_.has_value() ||
+                                           !selected_index_entry_->caps.nested);
+    }
+
     std::optional<milvus::expr::ColumnInfo>
     GetColumnInfo() const override {
         return expr_->column_;

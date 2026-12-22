@@ -99,12 +99,15 @@ func NewQueryPipeline(
 
 	var p *queryutil.Pipeline
 	var err error
-	if hasAggregation && outputMap != nil {
+	// Direct reduction validates its own bindings in ReduceAndFinalize.
+	// Check other paths before selection changes the physical column layout.
+	deferred := hasAggregation && agg.RequiresSelection(aggregates)
+	if hasAggregation && outputMap != nil && (deferred || hasOrderBy || limit != typeutil.Unlimited || offset != 0) {
 		if err := outputMap.ValidateLayout(len(groupByFieldIDs), aggregates); err != nil {
 			return nil, err
 		}
 	}
-	if hasAggregation && agg.RequiresSelection(aggregates) {
+	if deferred {
 		p, err = buildDeferredPipeline(schema, limit, offset, orderByFields, groupByFieldIDs, aggregates, outputMap, rescan)
 	} else if hasAggregation && hasOrderBy {
 		p, err = buildGroupByOrderByPipeline(schema, limit, offset, orderByFields, groupByFieldIDs, aggregates, outputMap)
@@ -353,6 +356,7 @@ func newDeferredReduceOperator(
 				topK = offset + limit
 			}
 			indices, err = queryutil.SelectTopKRowIndices(
+				ctx,
 				&internalpb.RetrieveResults{FieldsData: reduced.GetFieldDatas()},
 				orderByFields,
 				orderPositions,

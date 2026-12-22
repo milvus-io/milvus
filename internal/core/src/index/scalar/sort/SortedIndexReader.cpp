@@ -1037,6 +1037,7 @@ SortedIndexStorage<T>::SortedIndexStorage(OpenArgs args)
                "sorted reader validity owner is null");
     AssertInfo(state.valid_bitset->size() == state.total_num_rows,
                "sorted reader validity size mismatch");
+    validity_kind = BitmapValidity::Classify(*state.valid_bitset);
 }
 
 template <typename T>

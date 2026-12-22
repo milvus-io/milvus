@@ -350,6 +350,11 @@ VectorIndexReader::Search(const DatasetPtr& dataset,
                           const VectorSearchParams& params,
                           const BitsetView& bitset,
                           SearchResult& result) const {
+    if (!bitset.is_bitmap() &&
+        (IsGrowingGeneration() || params.search_params_.contains("radius"))) {
+        ThrowInfo(ErrorCode::InvalidParameter,
+                  "deferred filter requires ordinary sealed Search");
+    }
     const auto& engine_pin = GetEngine();
     const auto& engine = *engine_pin;
     if (!IsGrowingGeneration()) {
@@ -410,6 +415,24 @@ VectorIndexReader::RefineEnabled() const {
     const auto& engine_pin = GetEngine();
     const auto& engine = *engine_pin;
     return !IsEmptyEngine(engine) && engine.native_index.IsIndexRefineEnabled();
+}
+
+bool
+VectorIndexReader::SupportsFilterStrategy(
+    knowhere::FilterStrategy strategy) const {
+    if (IsGrowingGeneration()) {
+        return strategy == knowhere::FilterStrategy::Pre;
+    }
+    const auto& engine_pin = GetEngine();
+    const auto& engine = *engine_pin;
+    return !IsEmptyEngine(engine) &&
+           engine.native_index.SupportsFilterStrategy(strategy);
+}
+
+bool
+VectorIndexReader::IsDiskIndex() const {
+    return index_->backend_ == VectorIndex::Backend::Disk ||
+           KnowhereIndexType() == knowhere::IndexEnum::INDEX_AISAQ;
 }
 
 bool

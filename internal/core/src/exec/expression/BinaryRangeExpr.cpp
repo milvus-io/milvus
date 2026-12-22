@@ -186,7 +186,11 @@ PhyBinaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                     break;
                 }
                 case proto::plan::GenericValue::ValCase::kFloatVal: {
-                    result = ExecRangeVisitorImplForArray<double>(context);
+                    if (expr_->column_.element_type_ == DataType::FLOAT) {
+                        result = ExecRangeVisitorImplForArray<float>(context);
+                    } else {
+                        result = ExecRangeVisitorImplForArray<double>(context);
+                    }
                     break;
                 }
                 case proto::plan::GenericValue::ValCase::kStringVal: {
@@ -266,17 +270,16 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJsonPreciseNumeric(
                 continue;
             }
 
-            auto number = data[offset].at_numeric(pointer);
-            if (number.error()) {
+            auto number = ExtractJsonNumberWithUint64DoubleFallback(
+                data[offset], pointer);
+            if (!number.has_value()) {
                 res[i] = valid_res[i] = false;
                 continue;
             }
             auto lower_comparison =
-                CompareJsonNumberToBoundWithUint64DoubleFallback(number.value(),
-                                                                 lower_bound);
+                CompareExtractedJsonNumberToBound(*number, lower_bound);
             auto upper_comparison =
-                CompareJsonNumberToBoundWithUint64DoubleFallback(number.value(),
-                                                                 upper_bound);
+                CompareExtractedJsonNumberToBound(*number, upper_bound);
             if (!lower_comparison.has_value() ||
                 !upper_comparison.has_value()) {
                 res[i] = false;

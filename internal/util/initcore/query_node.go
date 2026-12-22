@@ -242,6 +242,7 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 		return err
 	}
 
+	InitTraceConfig(paramtable.Get())
 	err = InitStorageV2FileSystem(paramtable.Get())
 	if err != nil {
 		return err
@@ -272,7 +273,6 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 		return err
 	}
 
-	InitTraceConfig(paramtable.Get())
 	C.InitExecExpressionFunctionFactory()
 
 	// init paramtable change callback for core related config

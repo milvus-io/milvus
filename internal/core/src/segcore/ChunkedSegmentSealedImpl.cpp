@@ -193,8 +193,7 @@ struct ColumnSizeEstimateState {
     storagev2translator::ColumnSizeEstimateResult estimate_;
 };
 
-// Describes one independently loaded manifest projection. Only regular tasks
-// preopen a chunk reader when async loading is enabled.
+// Describes one independently loaded manifest projection.
 struct ManifestLoadTask {
     // Dispatch drains all workers before the plan can leave scope.
     const ColumnGroupLoadAction& action;
@@ -203,6 +202,12 @@ struct ManifestLoadTask {
     std::shared_ptr<ColumnSizeEstimateState> size_estimate_state;
     storagev2translator::ChunkReaderPtr preopened_chunk_reader;
     std::unordered_map<FieldId, FieldMeta> field_metas;
+
+    bool
+    NeedsReaderOpen() const {
+        return !use_vortex && !action.policy.lazy_materialization &&
+               !preopened_chunk_reader;
+    }
 };
 
 static inline bool
@@ -442,10 +447,8 @@ CheckStructProviderNotDropped(const SealedFieldLayout& schema,
     }
 }
 
-// Prepares manifest projections and shared size-estimate state per column group.
-// With async loading enabled, opens regular projections before worker dispatch.
-// Lazy projections defer reader opening and size estimation to materialization;
-// regular synchronous opens remain on their MIDDLE-pool workers.
+// Preopen async readers and split synchronous groups before dispatch.
+// LoadColumnGroup computes the shared size estimate on first use.
 void
 ChunkedSegmentSealedImpl::LoadColumnGroups(
     const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
@@ -506,44 +509,106 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
     if (tasks.empty()) {
         return;
     }
-    if (enable_async_load) {
-        std::vector<storagev2translator::ChunkReaderOpenSpec> open_specs;
-        open_specs.reserve(tasks.size());
-        for (const auto& task : tasks) {
-            if (task.use_vortex || task.action.policy.lazy_materialization) {
-                continue;
-            }
-            open_specs.push_back({
-                task.action.group_id,
-                GetStorageColumnNames(schema_snapshot, task.action.field_ids),
+
+    auto open_async = [&](const std::vector<ManifestLoadTask*>& batch) {
+        if (batch.empty()) {
+            return;
+        }
+        std::vector<storagev2translator::ChunkReaderOpenSpec> specs;
+        specs.reserve(batch.size());
+        for (const auto* task : batch) {
+            const auto& action = task->action;
+            CheckCancellation(
+                op_ctx, id_, action.group_id, "LoadColumnGroups()");
+            specs.push_back({
+                action.group_id,
+                GetStorageColumnNames(schema_snapshot, action.field_ids),
             });
         }
-        if (!open_specs.empty()) {
-            const auto expected_reader_count = open_specs.size();
-            auto chunk_readers = folly::coro::blockingWait(
-                storagev2translator::OpenChunkReadersAsync(
-                    op_ctx,
-                    id_,
-                    reader,
-                    std::move(open_specs),
-                    {.load_priority = segment_load_info.GetPriority()}));
-            AssertInfo(chunk_readers.size() == expected_reader_count,
-                       "async chunk reader count mismatch for segment {}: "
-                       "expected {}, got {}",
-                       id_,
-                       expected_reader_count,
-                       chunk_readers.size());
-            size_t reader_index = 0;
-            for (auto& task : tasks) {
-                if (task.use_vortex ||
-                    task.action.policy.lazy_materialization) {
-                    continue;
-                }
-                task.preopened_chunk_reader =
-                    std::move(chunk_readers[reader_index++]);
+        auto readers = folly::coro::blockingWait(
+            storagev2translator::OpenChunkReadersAsync(
+                op_ctx,
+                id_,
+                reader,
+                std::move(specs),
+                {.load_priority = segment_load_info.GetPriority()}));
+        AssertInfo(readers.size() == batch.size(),
+                   "async chunk reader count mismatch for segment {}: "
+                   "expected {}, got {}",
+                   id_,
+                   batch.size(),
+                   readers.size());
+        for (size_t i = 0; i < readers.size(); ++i) {
+            batch[i]->preopened_chunk_reader = std::move(readers[i]);
+        }
+    };
+
+    // Only one projection per group should occupy a worker or admission
+    // slot while shared metadata is cold. Tasks stay fixed until opens drain.
+    auto preopen_readers = [&] {
+        std::unordered_set<int64_t> seen;
+        std::vector<ManifestLoadTask*> batch;
+        bool has_split_group = false;
+        for (auto& task : tasks) {
+            if (!task.NeedsReaderOpen()) {
+                continue;
+            }
+            if (seen.insert(task.action.group_id).second) {
+                batch.push_back(&task);
+            } else {
+                has_split_group = true;
             }
         }
-    }
+        // Independent sync loads can open and warm up in the same worker.
+        if (batch.empty() || (!enable_async_load && !has_split_group)) {
+            return;
+        }
+        if (enable_async_load) {
+            open_async(batch);
+            batch.clear();
+            for (auto& task : tasks) {
+                if (task.NeedsReaderOpen()) {
+                    batch.push_back(&task);
+                }
+            }
+            open_async(batch);
+            return;
+        }
+
+        auto pool = ThreadPools::GetMiddleLoadExecutor(
+            op_ctx, segment_load_info.GetPriority());
+        std::vector<folly::SemiFuture<folly::Unit>> futures;
+        futures.reserve(batch.size());
+        auto guard = folly::makeGuard([&] { storage::DrainFutures(futures); });
+        for (auto* task : batch) {
+            const auto group = task->action.group_id;
+            CheckCancellation(op_ctx, id_, group, "LoadColumnGroups()");
+            auto columns =
+                GetStorageColumnNames(schema_snapshot, task->action.field_ids);
+            const auto submitted = milvus::monitor::QueryStageClock::now();
+            auto open = [this,
+                         submitted,
+                         op_ctx,
+                         reader,
+                         task,
+                         group,
+                         columns = std::move(columns)] {
+                milvus::monitor::QueryStageTaskTimer task_timer(
+                    milvus::monitor::QueryStage::LoadColumnGroupQueue,
+                    milvus::monitor::QueryStage::LoadColumnGroupRun,
+                    submitted);
+                CheckCancellation(op_ctx, id_, group, "LoadColumnGroups()");
+                task->preopened_chunk_reader =
+                    OpenChunkReaderSync(*reader, group, columns, id_);
+            };
+            futures.emplace_back(
+                folly::via(pool.get(), std::move(open)).semi());
+        }
+        milvus::monitor::QueryStageTimer wait_timer(
+            milvus::monitor::QueryStage::LoadColumnGroupsWait);
+        storage::WaitAllFutures(futures);
+    };
+    preopen_readers();
 
     auto pool = ThreadPools::GetMiddleLoadExecutor(
         op_ctx, segment_load_info.GetPriority());
@@ -1891,6 +1956,26 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
                        state_->runtime != nullptr,
                    "sealed read snapshot must hold a published state with a "
                    "non-null field layout and runtime");
+    }
+
+    const FieldMeta&
+    GetFieldMeta(FieldId field_id) const override {
+        return (*state_->fields)[field_id];
+    }
+
+    bool
+    HasFieldData(FieldId field_id) const override {
+        return HasFieldDataFromState(*state_, field_id);
+    }
+
+    FieldIndexCapability
+    ResolveIndexCapability(OpContext* op_ctx, FieldId field_id) const override {
+        return state_->runtime->indexes.ResolveCapability(op_ctx, field_id);
+    }
+
+    index::IIndexReaderBasePtr
+    CreateIndexReader(OpContext* op_ctx, const IndexKey& key) const override {
+        return state_->runtime->indexes.CreateIndexReader(op_ctx, key);
     }
 
     int64_t
@@ -4571,7 +4656,13 @@ ChunkedSegmentSealedImpl::vector_search(SearchInfo& search_info,
     } else if (get_bit(snapshot->index_ready_bitset, field_id)) {
         if (search_info.global_refine_enable_ &&
             IsIndexRefineEnabledLocked(op_context, field_id, runtime)) {
-            search_info.topk_ = GetEffectiveSearchTopk(search_info);
+            search_info.topk_ =
+                bitset.is_bitmap()
+                    ? GetEffectiveSearchTopk(search_info)
+                    : std::max<int64_t>(search_info.topk_,
+                                        static_cast<int64_t>(std::ceil(
+                                            search_info.search_topk_ratio_ *
+                                            search_info.topk_)));
         }
         auto index_reader = CreateIndexReader(op_context, runtime, field_id);
         AssertInfo(index_reader,
@@ -8251,7 +8342,7 @@ ChunkedSegmentSealedImpl::HasJsonIndex(FieldId field_id) const {
 
 bool
 ChunkedSegmentSealedImpl::HasFieldDataFromState(
-    const PublishedSegmentState& snapshot, FieldId field_id) const {
+    const PublishedSegmentState& snapshot, FieldId field_id) {
     if (SystemProperty::Instance().IsSystem(field_id)) {
         return snapshot.system_field_ready;
     }
@@ -8364,6 +8455,36 @@ ChunkedSegmentSealedImpl::IsIndexRefineEnabled(milvus::OpContext* op_ctx,
     std::shared_lock vector_state_lck(mutex_);
     return IsIndexRefineEnabledLocked(
         op_ctx, field_id, CaptureRuntimeResourceState());
+}
+
+bool
+ChunkedSegmentSealedImpl::SupportsFilterStrategy(
+    milvus::OpContext* op_ctx,
+    FieldId field_id,
+    knowhere::FilterStrategy strategy,
+    bool* out_is_disk_index) const {
+    if (strategy == knowhere::FilterStrategy::Pre) {
+        return true;
+    }
+    auto snapshot = CapturePublishedState();
+    if (!snapshot->system_field_ready ||
+        get_bit(snapshot->binlog_index_bitset, field_id) ||
+        !get_bit(snapshot->index_ready_bitset, field_id)) {
+        return false;
+    }
+    auto index_reader = CreateIndexReader(op_ctx, snapshot->runtime, field_id);
+    if (index_reader == nullptr) {
+        return false;
+    }
+    const auto* reader =
+        dynamic_cast<const index::IVectorReader*>(index_reader.get());
+    if (reader == nullptr || !reader->SupportsFilterStrategy(strategy)) {
+        return false;
+    }
+    if (out_is_disk_index != nullptr) {
+        *out_is_disk_index = reader->IsDiskIndex();
+    }
+    return true;
 }
 
 DataType

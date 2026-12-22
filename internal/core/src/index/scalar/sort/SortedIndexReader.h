@@ -337,6 +337,7 @@ struct SortedIndexStorage {
     CellByteSize() const;
 
     sorted_reader_detail::SortedReaderState state;
+    ValidityKind validity_kind;
     sorted_reader_detail::SortedStorageView<T> values;
     std::shared_ptr<const TargetBitmap> json_exists;
 };
@@ -451,6 +452,13 @@ class SortedIndexReader final
 
     TargetBitmap
     IsNotNull() const override;
+
+    std::optional<BitmapValidity>
+    SharedValidity() const override {
+        const auto& storage = GetStorage();
+        return BitmapValidity::Share(storage->validity_kind,
+                                     storage->state.valid_bitset);
+    }
 
  private:
     friend class SortedIndex<T>;

@@ -35,6 +35,9 @@ ConvertPredicateToFilteredBitset(TargetBitmapView data,
                                  TargetBitmapView valid,
                                  size_t size);
 
+void
+ConvertPredicateToFilteredBitset(ColumnVector& column);
+
 class PhyFilterBitsNode : public Operator {
  public:
     PhyFilterBitsNode(
@@ -64,7 +67,9 @@ class PhyFilterBitsNode : public Operator {
     void
     Close() override {
         Operator::Close();
-        exprs_->Clear();
+        if (exprs_ != nullptr) {
+            exprs_->Clear();
+        }
     }
 
     BlockingReason
@@ -86,19 +91,32 @@ class PhyFilterBitsNode : public Operator {
 
     bool
     HasParallelPrefetch() const override {
-        return exprs_->HasParallelPrefetch();
+        return exprs_ != nullptr && exprs_->HasParallelPrefetch();
     }
+
     void
     DrainPrefetch() override {
-        exprs_->DrainPrefetch();
+        if (exprs_ != nullptr) {
+            exprs_->DrainPrefetch();
+        }
     }
 
     void
     WaitPrefetch() override {
-        exprs_->WaitPrefetch();
+        if (query_context_->offset_predicate == nullptr && exprs_ != nullptr) {
+            exprs_->WaitPrefetch();
+        }
     }
 
  private:
+    void
+    EnsureSequentialExprSetInitialized();
+    void
+    EnsureDeferredFilterAdmitted();
+
+    std::shared_ptr<const plan::FilterBitsNode> filter_node_;
+    expr::TypedExprPtr filter_expr_;
+    bool deferred_admission_checked_ = false;
     std::unique_ptr<ExprSet> exprs_;
     QueryContext* query_context_;
     int64_t num_processed_rows_;

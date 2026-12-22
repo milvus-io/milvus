@@ -364,6 +364,12 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     IsIndexRefineEnabled(milvus::OpContext* op_ctx,
                          FieldId field_id) const override;
 
+    bool
+    SupportsFilterStrategy(milvus::OpContext* op_ctx,
+                           FieldId field_id,
+                           knowhere::FilterStrategy strategy,
+                           bool* out_is_disk_index = nullptr) const override;
+
     DataType
     GetFieldDataType(FieldId fieldId) const override;
 
@@ -2098,9 +2104,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     HasIndexFromState(const PublishedSegmentState& state,
                       FieldId field_id) const;
 
-    bool
-    HasFieldDataFromState(const PublishedSegmentState& state,
-                          FieldId field_id) const;
+    static bool
+    HasFieldDataFromState(const PublishedSegmentState& state, FieldId field_id);
 
     void
     RecordDefaultFieldsFilledLocked(const std::vector<FieldId>& field_ids);

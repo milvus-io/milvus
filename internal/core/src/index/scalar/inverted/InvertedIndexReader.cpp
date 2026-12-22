@@ -117,6 +117,8 @@ InvertedIndexStorage<T>::InvertedIndexStorage(
         "{}",
         valid_bitmap_.size(),
         count_);
+    validity_kind_ = all_valid_ ? ValidityKind::AllValid
+                                : BitmapValidity::Classify(valid_bitmap_);
 }
 
 template <typename T>

@@ -323,10 +323,6 @@ field	milvus.proto.milvus.BatchUpdateManifestRequest.collection_name
 field	milvus.proto.milvus.BatchUpdateManifestRequest.db_name
 field	milvus.proto.milvus.BatchUpdateManifestRequest.field_names
 field	milvus.proto.milvus.BatchUpdateManifestRequest.items
-field	milvus.proto.milvus.CalcDistanceRequest.base
-field	milvus.proto.milvus.CalcDistanceRequest.op_left
-field	milvus.proto.milvus.CalcDistanceRequest.op_right
-field	milvus.proto.milvus.CalcDistanceRequest.params
 field	milvus.proto.milvus.CancelRequestsRequest.base
 field	milvus.proto.milvus.CancelRequestsRequest.reason
 field	milvus.proto.milvus.CancelRequestsRequest.request_ids
@@ -957,12 +953,6 @@ field	milvus.proto.milvus.UserEntity.name
 field	milvus.proto.milvus.UserInfo.password
 field	milvus.proto.milvus.UserInfo.roles
 field	milvus.proto.milvus.UserInfo.user
-field	milvus.proto.milvus.VectorIDs.collection_name
-field	milvus.proto.milvus.VectorIDs.field_name
-field	milvus.proto.milvus.VectorIDs.id_array
-field	milvus.proto.milvus.VectorIDs.partition_names
-field	milvus.proto.milvus.VectorsArray.data_array
-field	milvus.proto.milvus.VectorsArray.id_array
 field	milvus.proto.milvus.WriteCondition.field
 field	milvus.proto.milvus.WriteCondition.on_missing
 field	milvus.proto.milvus.WriteCondition.op

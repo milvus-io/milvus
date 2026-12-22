@@ -504,7 +504,9 @@ class Expr : public std::enable_shared_from_this<Expr> {
     // whose operands keep that property (AND/OR) override this to accept the
     // mark and propagate it to their inputs; everywhere else (in particular
     // NOT, where FALSE and UNKNOWN produce different results) the default
-    // no-op stops the propagation.
+    // no-op stops the propagation. A marked expression need only preserve
+    // the set of TRUE rows. Its output may encode UNKNOWN as valid FALSE,
+    // so callers must not use validity to distinguish UNKNOWN from FALSE.
     virtual void
     MarkNullRejecting() {
     }
@@ -732,6 +734,125 @@ class SegmentExpr : public Expr {
     virtual bool
     IsSource() const override {
         return true;
+    }
+
+    bool
+    CanEvaluateByOffsets() const {
+        if (segment_ == nullptr || segment_->type() != SegmentType::Sealed ||
+            IsElementLevelExpression()) {
+            return false;
+        }
+        const auto path = GetExecPath();
+        if (has_data_rows_at_init_) {
+            return true;
+        }
+        if (path != ExprExecPath::ScalarIndex || num_index_chunk_ != 1 ||
+            selected_element_level_result_) {
+            return false;
+        }
+        if (IsNullOnlyOffsetLookup()) {
+            return true;
+        }
+        return selected_index_entry_.has_value() &&
+               selected_index_entry_->caps.cheap_value_lookup &&
+               !selected_index_entry_->caps.nested &&
+               !selected_index_entry_->caps.json_paths;
+    }
+
+    bool
+    IsHeavyScanForInFilter() const {
+        if (!CanEvaluateByOffsets() || is_pk_field_) {
+            return false;
+        }
+        const auto path = GetExecPath();
+        return path == ExprExecPath::RawData ||
+               (path == ExprExecPath::ScalarIndex &&
+                IsLinearScanScalarIndexPath()) ||
+               (path == ExprExecPath::JsonStats && IsLinearScanJsonStatsPath());
+    }
+
+    virtual bool
+    IsLinearScanScalarIndexPath() const {
+        return false;
+    }
+
+    virtual bool
+    IsLinearScanJsonStatsPath() const {
+        return false;
+    }
+
+    // Returns [row_begin, row_end) of up to 2 representative chunks when this
+    // leaf reads a multi-chunk raw-data column whose sampled cells are not yet
+    // resident in memory/cache, avoiding synchronous cold loading of dozens of
+    // chunks just to estimate the filter ratio.
+    std::vector<std::pair<int64_t, int64_t>>
+    GetColdSamplingChunkWindows(const int64_t* probe_offsets,
+                                int64_t probe_count) const {
+        if (!has_data_rows_at_init_ || segment_ == nullptr ||
+            !segment_->is_chunked()) {
+            return {};
+        }
+        const auto path = GetExecPath();
+        const bool uses_index_value_lookup =
+            path == ExprExecPath::ScalarIndex && num_index_chunk_ == 1 &&
+            !selected_element_level_result_ &&
+            (IsNullOnlyOffsetLookup() ||
+             (selected_index_entry_.has_value() &&
+              selected_index_entry_->caps.cheap_value_lookup &&
+              !selected_index_entry_->caps.nested &&
+              !selected_index_entry_->caps.json_paths));
+        if (uses_index_value_lookup || path == ExprExecPath::PkIndex ||
+            path == ExprExecPath::TextIndex ||
+            (path == ExprExecPath::JsonStats && !IsLinearScanJsonStatsPath())) {
+            return {};
+        }
+        auto [col, _] = CaptureDataScanResources();
+        if (col == nullptr || col->CellsLoaded(probe_offsets, probe_count)) {
+            return {};
+        }
+        const auto* chunk_col = dynamic_cast<const ChunkStorage*>(col.get());
+        if (chunk_col == nullptr) {
+            return {};
+        }
+        const int64_t num_chunks = chunk_col->num_chunks();
+        if (num_chunks <= 1) {
+            return {};
+        }
+        std::vector<std::pair<int64_t, int64_t>> warm_windows;
+        for (int64_t c = 0; c < num_chunks && warm_windows.size() < 2; ++c) {
+            const int64_t sz = chunk_col->chunk_row_nums(c);
+            if (sz <= 0) {
+                continue;
+            }
+            const int64_t start = chunk_col->GetNumRowsUntilChunk(c);
+            if (start < active_count_ && col->CellsLoaded(&start, 1)) {
+                warm_windows.emplace_back(start,
+                                          std::min(start + sz, active_count_));
+            }
+        }
+        if (!warm_windows.empty()) {
+            return warm_windows;
+        }
+        std::vector<std::pair<int64_t, int64_t>> cold_windows;
+        const int64_t first_sz = chunk_col->chunk_row_nums(0);
+        if (first_sz > 0) {
+            cold_windows.emplace_back(0, std::min(first_sz, active_count_));
+        }
+        const int64_t last_c = num_chunks - 1;
+        if (last_c > 0) {
+            const int64_t last_start = chunk_col->GetNumRowsUntilChunk(last_c);
+            const int64_t last_sz = chunk_col->chunk_row_nums(last_c);
+            if (last_sz > 0 && last_start < active_count_) {
+                cold_windows.emplace_back(
+                    last_start, std::min(last_start + last_sz, active_count_));
+            }
+        }
+        return cold_windows;
+    }
+
+    virtual bool
+    IsNullOnlyOffsetLookup() const {
+        return false;
     }
 
     // The recorder bound to this expression, or null. A wrapper that serves
@@ -2475,7 +2596,7 @@ class SegmentExpr : public Expr {
     template <typename T, typename FUNC, typename... ValTypes>
     VectorPtr
     ProcessIndexChunks(FUNC func, const ValTypes&... values) {
-        return ProcessIndexChunksImpl<T>(func, false, values...);
+        return ProcessIndexChunksImpl<T>(func, false, nullptr, values...);
     }
 
     // ProcessIndexChunks with func_returns_row_level flag
@@ -2484,7 +2605,7 @@ class SegmentExpr : public Expr {
     template <typename T, typename FUNC, typename... ValTypes>
     VectorPtr
     ProcessIndexChunksWithRowLevel(FUNC func, const ValTypes&... values) {
-        return ProcessIndexChunksImpl<T>(func, true, values...);
+        return ProcessIndexChunksImpl<T>(func, true, nullptr, values...);
     }
 
     TargetBitmap
@@ -2536,10 +2657,23 @@ class SegmentExpr : public Expr {
         return valid_result;
     }
 
+    // Partial batches, element coordinates and cache flights retain their
+    // existing ownership and slicing protocol.
+    std::optional<BitmapValidity>
+    FullIndexValidity() const {
+        if (!execute_all_at_once_ || selected_element_level_result_ ||
+            !null_reader_ || !selected_reader_ ||
+            selected_reader_->Count() != active_count_) {
+            return std::nullopt;
+        }
+        return null_reader_->SharedValidity();
+    }
+
     template <typename T, typename FUNC, typename... ValTypes>
     VectorPtr
     ProcessIndexChunksImpl(FUNC func,
                            bool func_returns_row_level,
+                           const index_value_t<T>* point,
                            const ValTypes&... values) {
         AssertInfo(num_index_chunk_ == 1,
                    "scalar index should have exactly 1 chunk, got {}",
@@ -2564,6 +2698,25 @@ class SegmentExpr : public Expr {
                 [this]() { return CacheSignature(); },
                 active_count_,
                 [&]() -> ExprCacheHelper::ComputeResult {
+                    if (auto validity = FullIndexValidity()) {
+                        if (point) {
+                            if (auto posting =
+                                    predicate->SharedPosting(*point)) {
+                                AssertInfo(posting->size() == active_count_,
+                                           "unexpected posting size");
+                                return {TargetBitmap{},
+                                        TargetBitmap{},
+                                        std::move(validity),
+                                        std::move(posting)};
+                            }
+                        }
+                        auto data = func(predicate, values...);
+                        AssertInfo(data.size() == active_count_,
+                                   "unexpected index result size");
+                        return {std::move(data),
+                                TargetBitmap{},
+                                std::move(validity)};
+                    }
                     TargetBitmap res = func(predicate, values...);
 
                     TargetBitmap valid_res;
@@ -2580,6 +2733,10 @@ class SegmentExpr : public Expr {
                 /*enable_cache_write=*/true,
                 feature_recorder_,
                 flight_eligible ? &flight_options : nullptr);
+            if (cached.column) {
+                current_index_chunk_pos_ += active_count_;
+                return std::move(cached.column);
+            }
             cached_index_chunk_res_ = cached.result;
             cached_index_chunk_valid_res_ = cached.valid;
             cached_index_chunk_id_ = 0;

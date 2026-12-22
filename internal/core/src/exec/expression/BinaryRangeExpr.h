@@ -41,6 +41,7 @@
 #include "exec/expression/Element.h"
 #include "exec/expression/EvalCtx.h"
 #include "exec/expression/Expr.h"
+#include "exec/expression/JsonNumberComparison.h"
 #include "expr/ITypeExpr.h"
 #include "segcore/json_stats/bson_inverted.h"
 #include "pb/plan.pb.h"
@@ -112,40 +113,38 @@ struct BinaryRangeElementFunc {
 // precision; uint64 and double values fall back to double comparison,
 // consistent with the Tantivy index and JSON-stats paths.
 // 'cmp' must reference 'value' (int64_t or double depending on the JSON value).
-#define BinaryRangeJSONCompare(cmp)                                    \
-    do {                                                               \
-        if (valid_data && !valid_data[offset]) {                       \
-            res[i] = valid_res[i] = false;                             \
-            break;                                                     \
-        }                                                              \
-        if (has_bitmap_input && !bitmap_input[i + start_cursor]) {     \
-            break;                                                     \
-        }                                                              \
-        if constexpr (std::is_same_v<GetType, int64_t>) {              \
-            auto x = src[offset].at_numeric(pointer);                  \
-            if (x.error()) {                                           \
-                res[i] = valid_res[i] = false;                         \
-                break;                                                 \
-            }                                                          \
-            auto n = x.value();                                        \
-            if (n.is_int64()) {                                        \
-                auto value = n.get_int64();                            \
-                res[i] = (cmp);                                        \
-            } else {                                                   \
-                auto value = n.is_uint64()                             \
-                                 ? static_cast<double>(n.get_uint64()) \
-                                 : n.get_double();                     \
-                res[i] = (cmp);                                        \
-            }                                                          \
-        } else {                                                       \
-            auto x = src[offset].template at<GetType>(pointer);        \
-            if (x.error()) {                                           \
-                res[i] = valid_res[i] = false;                         \
-                break;                                                 \
-            }                                                          \
-            auto value = x.value();                                    \
-            res[i] = (cmp);                                            \
-        }                                                              \
+#define BinaryRangeJSONCompare(cmp)                                         \
+    do {                                                                    \
+        if (valid_data && !valid_data[offset]) {                            \
+            res[i] = valid_res[i] = false;                                  \
+            break;                                                          \
+        }                                                                   \
+        if (has_bitmap_input && !bitmap_input[i + start_cursor]) {          \
+            break;                                                          \
+        }                                                                   \
+        if constexpr (std::is_same_v<GetType, int64_t>) {                   \
+            auto x = ExtractJsonNumberWithUint64DoubleFallback(src[offset], \
+                                                               pointer);    \
+            if (!x.has_value()) {                                           \
+                res[i] = valid_res[i] = false;                              \
+                break;                                                      \
+            }                                                               \
+            if (x->is_int64) {                                              \
+                auto value = x->int64_val;                                  \
+                res[i] = (cmp);                                             \
+            } else {                                                        \
+                auto value = x->double_val;                                 \
+                res[i] = (cmp);                                             \
+            }                                                               \
+        } else {                                                            \
+            auto x = src[offset].template at<GetType>(pointer);             \
+            if (x.error()) {                                                \
+                res[i] = valid_res[i] = false;                              \
+                break;                                                      \
+            }                                                               \
+            auto value = x.value();                                         \
+            res[i] = (cmp);                                                 \
+        }                                                                   \
     } while (false)
 
 template <typename ValueType,
