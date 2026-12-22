@@ -27,7 +27,7 @@ and backend implementations link `avocet::extensions`.
 | Look up a public type or method | [C++ API reference](docs/api.md) |
 | Use Avocet directly | [Build, save, reopen and query four integers](docs/example.md) |
 | Write and load an encrypted file | [Key ownership](docs/api.md#filekey) and [Milvus adapter](docs/milvus.md#2-write-one-index-file) |
-| Save separate `.dict` and `.pst` files | [Write and query from two processes](docs/example.md#one-file-per-component) |
+| Save separate `.dict` and `.pst` files | [Map logical component names to files](docs/example.md#one-file-per-component) |
 | Adapt Avocet to Milvus | [From a sealed text build to a request reader](docs/milvus.md) |
 | Build an index or recover from a failed batch | [Build API](docs/api.md#indexbuilder) and [recovery table](docs/api.md#failure-recovery) |
 | Plan a query and manage request state | [Search API](docs/api.md#index) and [async lifetimes](docs/api.md#searchasync) |

@@ -139,30 +139,15 @@ after `Build`. This consumes the result and skips serialization. In both
 paths, `CreateSearcher` returns a pointer to the common search interface.
 The inverted searcher keeps the index alive for the request.
 
-For a standalone run, save the C++ blocks above as
-`examples/round_trip.cpp` and append the following entry point.
-[Runtime setup](../examples/support/runtime.h) runs once per process.
-Milvus already provides its own process initialization.
-
-```cpp
-#include "support/runtime.h"
-
-int main() {
-    example::InitializeRuntime();
-    return RoundTrip() ? 0 : 1;
-}
-```
-
 ## One file per component
 
 This optional adapter links `avocet::extensions` and includes
 [`avocet/inverted/multi_file.h`](../extensions/include/avocet/inverted/multi_file.h).
 The single-file example above needs only `avocet::avocet`.
 
-[The multi-file example](../examples/multi_file.cpp) saves the index
-to a new directory, exits, then opens it from another process. It keeps
-the same first four rows and adds 1,020 distinct values above 100. The
-query still matches only rows 0, 2 and 3.
+For example, an adapter can save the same index in a directory and
+publish a catalog so another process can reopen it. The adapter chooses
+the filenames for each logical component.
 
 ```text
 demo/
@@ -192,34 +177,3 @@ file encryption use the single-file path above.
 
 For a positioned text index the same convention could use `index.pos`
 for `positions` and `index.validity` for saved row validity.
-
-### Run the examples
-
-From a parent CMake project that already includes Avocet, set
-`AVOCET_DIR` to the Avocet source directory. The disk example uses
-nlohmann/json for its catalog.
-
-```cmake
-add_executable(round_trip "${AVOCET_DIR}/examples/round_trip.cpp")
-target_link_libraries(round_trip PRIVATE avocet::avocet)
-
-find_package(nlohmann_json CONFIG REQUIRED)
-add_executable(multi_file "${AVOCET_DIR}/examples/multi_file.cpp")
-target_link_libraries(multi_file PRIVATE avocet::extensions nlohmann_json::nlohmann_json)
-```
-
-```sh
-cmake --build build --target round_trip multi_file
-./build/round_trip
-./build/multi_file write demo
-./build/multi_file query demo
-```
-
-The first program exits successfully if the bitmap is `1101`. The last
-command prints the matching row IDs, one per line.
-
-```text
-0
-2
-3
-```
