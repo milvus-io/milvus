@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <future>
 #include <memory>
@@ -31,6 +32,7 @@
 #include "milvus-storage/common/constants.h"
 #include "segcore/memory_planner.h"
 #include "storage/KeyRetriever.h"
+#include "storage/LoadPriority.h"
 
 namespace milvus::segcore {
 namespace {
@@ -47,6 +49,7 @@ struct ReadCounts {
     std::atomic<bool> fail_reads{false};
     std::atomic<bool> fail_opens{false};
     std::function<void()> on_data_read;
+    std::function<void(const std::string&)> on_open;
 };
 
 class CountedInput : public arrow::io::RandomAccessFile {
@@ -159,6 +162,9 @@ class CountedFileSystem : public arrow::fs::SubTreeFileSystem {
             return arrow::Status::IOError("missing file: ", path);
         }
         ++counts->opens;
+        if (counts->on_open) {
+            counts->on_open(path);
+        }
         return std::make_shared<CountedInput>(data_, counts);
     }
     arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>>
@@ -441,6 +447,48 @@ TEST_F(MemoryPlannerFooterReuseTest,
     // file-1 and file-2 must never be opened.
     EXPECT_EQ(multi_fs->counts->opens.load(), 2);
     EXPECT_EQ(multi_fs->counts->handles.load(), 0);
+}
+
+class GrowingFooterTest : public ::testing::Test {
+ protected:
+    const std::vector<std::string> keys = {"a", "b", "c", "d", "e"};
+    const std::shared_ptr<CountedFileSystem> fs =
+        std::make_shared<CountedFileSystem>(MakePackedFile().ValueOrDie(),
+                                            keys);
+    static constexpr auto priority = proto::common::LoadPriority::HIGH;
+};
+
+TEST_F(GrowingFooterTest, OverlapsOpensAndReusesFootersInBinlogOrder) {
+    std::promise<void> second_open;
+    auto ready = second_open.get_future();
+    std::atomic<int> started{0};
+    fs->counts->on_open = [&](const std::string&) {
+        const int index = ++started;
+        if (index == 1) {
+            EXPECT_EQ(ready.wait_for(std::chrono::seconds(5)),
+                      std::future_status::ready);
+        } else if (index == 2) {
+            second_open.set_value();
+        }
+    };
+    auto files =
+        PrepareGrowingParquetFiles(keys, fs, priority, nullptr, 1, 100);
+    ASSERT_EQ(files.size(), keys.size());
+    EXPECT_EQ(fs->counts->opens, keys.size());
+    EXPECT_EQ(fs->counts->handles, 0);
+    const auto reads = fs->counts->footer_reads.load();
+    EXPECT_GT(reads, 0);
+
+    std::vector<std::string> opened;
+    fs->counts->on_open = [&](const std::string& path) {
+        opened.push_back(path);
+    };
+    for (const auto& file : files) {
+        ASSERT_TRUE(file->MakeReader().ok());
+    }
+    EXPECT_EQ(opened, keys);
+    EXPECT_EQ(fs->counts->footer_reads, reads);
+    EXPECT_EQ(fs->counts->handles, 0);
 }
 
 }  // namespace
