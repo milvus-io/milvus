@@ -564,35 +564,39 @@ func TestQueryViewSyncStreamIdentityMetadata(t *testing.T) {
 	_, ok := DecodeQueryViewSyncStreamFromIncomingContext(context.Background())
 	require.False(t, ok)
 
-	ctx := EncodeQueryViewSyncStreamToOutgoingContext(context.Background(), "", 1)
+	ctx := EncodeQueryViewSyncStreamToOutgoingContext(context.Background(), 0, 1)
 	_, ok = metadata.FromOutgoingContext(ctx)
 	require.False(t, ok)
 
-	ctx = EncodeQueryViewSyncStreamToOutgoingContext(context.Background(), "client-1", 0)
+	ctx = EncodeQueryViewSyncStreamToOutgoingContext(context.Background(), 10, 0)
 	_, ok = metadata.FromOutgoingContext(ctx)
 	require.False(t, ok)
 
-	outCtx := EncodeQueryViewSyncStreamToOutgoingContext(context.Background(), "client-1", 7)
+	outCtx := EncodeQueryViewSyncStreamToOutgoingContext(context.Background(), 10, 7)
 	md, ok := metadata.FromOutgoingContext(outCtx)
 	require.True(t, ok)
 	inCtx := metadata.NewIncomingContext(context.Background(), md)
 	id, ok := DecodeQueryViewSyncStreamFromIncomingContext(inCtx)
 	require.True(t, ok)
-	require.Equal(t, QueryViewSyncStreamIdentity{ClientID: "client-1", Seq: 7}, id)
+	require.Equal(t, QueryViewSyncStreamIdentity{CoordEpoch: 10, Seq: 7}, id)
 
-	badMD := metadata.Pairs(queryViewSyncClientIDMetadataKey, "client-1", queryViewSyncStreamSeqMetadataKey, "invalid")
-	_, ok = DecodeQueryViewSyncStreamFromIncomingContext(metadata.NewIncomingContext(context.Background(), badMD))
+	badEpochMD := metadata.Pairs(queryViewSyncCoordEpochMetadataKey, "invalid", queryViewSyncStreamSeqMetadataKey, "7")
+	_, ok = DecodeQueryViewSyncStreamFromIncomingContext(metadata.NewIncomingContext(context.Background(), badEpochMD))
+	require.False(t, ok)
+
+	badSeqMD := metadata.Pairs(queryViewSyncCoordEpochMetadataKey, "10", queryViewSyncStreamSeqMetadataKey, "invalid")
+	_, ok = DecodeQueryViewSyncStreamFromIncomingContext(metadata.NewIncomingContext(context.Background(), badSeqMD))
 	require.False(t, ok)
 }
 
 func TestViewSyncServer_StreamGenerationFencing(t *testing.T) {
-	withStreamID := func(clientID string, seq uint64) context.Context {
-		out := EncodeQueryViewSyncStreamToOutgoingContext(context.Background(), clientID, seq)
+	withStreamID := func(coordEpoch, seq uint64) context.Context {
+		out := EncodeQueryViewSyncStreamToOutgoingContext(context.Background(), coordEpoch, seq)
 		md, _ := metadata.FromOutgoingContext(out)
 		return metadata.NewIncomingContext(context.Background(), md)
 	}
 
-	t.Run("superseded_stream_apply_rejected_and_closed", func(t *testing.T) {
+	t.Run("superseded_stream_apply_rejected_and_cross_epoch_fenced", func(t *testing.T) {
 		h := newMockHandler()
 		var appliedVersions []int64
 		var mu sync.Mutex
@@ -605,14 +609,14 @@ func TestViewSyncServer_StreamGenerationFencing(t *testing.T) {
 		}
 		server := NewViewSyncServer(h)
 
-		ctxA, cancelA := context.WithCancel(withStreamID("coord-1", 1))
+		ctxA, cancelA := context.WithCancel(withStreamID(10, 1))
 		defer cancelA()
-		streamA := newMockServerStream(ctxA)
 		genA, supA, err := server.registerStream(ctxA)
 		require.NoError(t, err)
 		defer server.unregisterStream(supA)
 
-		ctxB, cancelB := context.WithCancel(withStreamID("coord-1", 2))
+		// New coordinator B (higher epoch=20, seq=1) takes over.
+		ctxB, cancelB := context.WithCancel(withStreamID(20, 1))
 		defer cancelB()
 		streamB := newMockServerStream(ctxB)
 		errChB := make(chan error, 1)
@@ -643,11 +647,20 @@ func TestViewSyncServer_StreamGenerationFencing(t *testing.T) {
 		require.Equal(t, []int64{2}, appliedVersions)
 		mu.Unlock()
 
-		// Delayed reordered stream A (seq=1 <= seq=2) attempting to open AFTER stream B is rejected immediately.
-		errStaleOpen := server.SyncQueryView(streamA)
-		require.Equal(t, codes.Aborted, grpcstatus.Code(errStaleOpen))
+		// Delayed reordered stream from old Coord A (lower epoch=10 EVEN with higher seq=99)
+		// MUST be rejected without closing active stream B!
+		errOldCoord := server.SyncQueryView(newMockServerStream(withStreamID(10, 99)))
+		require.Equal(t, codes.Aborted, grpcstatus.Code(errOldCoord))
 
-		// Stream B stays active and can still apply views after rejecting stale stream A.
+		// Same epoch with equal seq=1 MUST also be rejected without closing stream B.
+		errSameSeq := server.SyncQueryView(newMockServerStream(withStreamID(20, 1)))
+		require.Equal(t, codes.Aborted, grpcstatus.Code(errSameSeq))
+
+		// Legacy untagged stream MUST be rejected once maxCoordEpoch > 0 without closing stream B.
+		errUntagged := server.SyncQueryView(newMockServerStream(context.Background()))
+		require.Equal(t, codes.Aborted, grpcstatus.Code(errUntagged))
+
+		// Stream B stays active and can still apply views after all stale rejections.
 		v3 := newTestQNView(1, 3, viewpb.QueryViewState_QueryViewStateDown)
 		streamB.injectViewsRequest(v3.IntoProto())
 		require.Eventually(t, func() bool {
@@ -656,6 +669,19 @@ func TestViewSyncServer_StreamGenerationFencing(t *testing.T) {
 
 		cancelB()
 		<-errChB
+	})
+
+	t.Run("legacy_untagged_streams_allowed_when_no_epoch_registered", func(t *testing.T) {
+		server := NewViewSyncServer(newMockHandler())
+		gen1, sup1, err := server.registerStream(context.Background())
+		require.NoError(t, err)
+		defer server.unregisterStream(sup1)
+
+		gen2, sup2, err := server.registerStream(context.Background())
+		require.NoError(t, err)
+		defer server.unregisterStream(sup2)
+		require.Greater(t, gen2, gen1)
+		<-sup1
 	})
 
 	t.Run("close_active_stream_blocks_delayed_open", func(t *testing.T) {

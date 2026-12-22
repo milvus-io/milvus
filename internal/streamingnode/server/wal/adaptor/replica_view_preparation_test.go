@@ -786,13 +786,13 @@ func TestPChannelViewSyncServerFencesStaleStreamOnWALReplicaWriter(t *testing.T)
 	syncServer := snview.NewPChannelViewSyncServer(&writerSyncTestWALProvider{
 		wal: &writerSyncTestWAL{unavailable: walDone, handler: f.control},
 	})
-	newStreamCtx := func(seq uint64) context.Context {
+	newStreamCtx := func(coordEpoch, seq uint64) context.Context {
 		out := handler.EncodeQueryViewPChannelToOutgoingContext(context.Background(), types.PChannelInfo{
 			Name:       "p",
 			Term:       8,
 			AccessMode: types.AccessModeRW,
 		})
-		out = handler.EncodeQueryViewSyncStreamToOutgoingContext(out, "coord-writer-1", seq)
+		out = handler.EncodeQueryViewSyncStreamToOutgoingContext(out, coordEpoch, seq)
 		md, _ := metadata.FromOutgoingContext(out)
 		return metadata.NewIncomingContext(context.Background(), md)
 	}
@@ -815,7 +815,7 @@ func TestPChannelViewSyncServerFencesStaleStreamOnWALReplicaWriter(t *testing.T)
 	// Stream A receives V1 Up and pauses right before ApplyViews.
 	pausedA := make(chan struct{})
 	releaseA := make(chan struct{})
-	streamA := newWriterSyncTestStream(newStreamCtx(1), releaseA, func() { close(pausedA) })
+	streamA := newWriterSyncTestStream(newStreamCtx(10, 1), releaseA, func() { close(pausedA) })
 	errChA := make(chan error, 1)
 	go func() { errChA <- syncServer.SyncQueryView(streamA) }()
 	<-streamA.recvStarted
@@ -828,7 +828,7 @@ func TestPChannelViewSyncServerFencesStaleStreamOnWALReplicaWriter(t *testing.T)
 	<-pausedA
 
 	// Stream B connects on the same term, drives V1 Up -> Down -> Dropped (removing V1 from KV).
-	streamB := newWriterSyncTestStream(newStreamCtx(2), nil, nil)
+	streamB := newWriterSyncTestStream(newStreamCtx(10, 2), nil, nil)
 	errChB := make(chan error, 1)
 	go func() { errChB <- syncServer.SyncQueryView(streamB) }()
 	<-streamB.recvStarted
@@ -865,6 +865,99 @@ func TestPChannelViewSyncServerFencesStaleStreamOnWALReplicaWriter(t *testing.T)
 	_, err := f.control.readSide.readViews.AcquireUpView(f.ctx, f.key.ShardID, f.key.QueryViewVersion)
 	require.Error(t, err)
 
+	close(streamB.recvCh)
+	<-errChB
+}
+
+func TestPChannelViewSyncServerFencesOldCoordFailoverOnSameWALTerm(t *testing.T) {
+	f := newReplicaPreparationTest(t)
+	f.local.OnReady()
+	f.subscribe(2)(viewpb.QueryViewState_QueryViewStateReady)
+	f.subscribe(3)(viewpb.QueryViewState_QueryViewStateReady)
+	f.expectReport(qviews.QueryViewStateReady)
+
+	walDone := make(chan struct{})
+	defer close(walDone)
+	syncServer := snview.NewPChannelViewSyncServer(&writerSyncTestWALProvider{
+		wal: &writerSyncTestWAL{unavailable: walDone, handler: f.control},
+	})
+	newStreamCtx := func(coordEpoch, seq uint64) context.Context {
+		out := handler.EncodeQueryViewPChannelToOutgoingContext(context.Background(), types.PChannelInfo{
+			Name:       "p",
+			Term:       8,
+			AccessMode: types.AccessModeRW,
+		})
+		out = handler.EncodeQueryViewSyncStreamToOutgoingContext(out, coordEpoch, seq)
+		md, _ := metadata.FromOutgoingContext(out)
+		return metadata.NewIncomingContext(context.Background(), md)
+	}
+	waitState := func(stream *writerSyncTestStream, want viewpb.QueryViewState) {
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case resp := <-stream.sendCh:
+				for _, v := range resp.GetViews().GetQueryViews() {
+					if v.GetMeta().GetState() == want {
+						return
+					}
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for state %v", want)
+			}
+		}
+	}
+
+	// New Coord B (higher coordEpoch=20, seq=1) connects on the SAME WAL term=8
+	// and completes V1 Up -> Down -> Dropped (removing V1 from etcd KV).
+	streamB := newWriterSyncTestStream(newStreamCtx(20, 1), nil, nil)
+	errChB := make(chan error, 1)
+	go func() { errChB <- syncServer.SyncQueryView(streamB) }()
+	<-streamB.recvStarted
+
+	v1Up := proto.CloneOf(f.template)
+	v1Up.Meta.State = viewpb.QueryViewState_QueryViewStateUp
+	streamB.recvCh <- &viewpb.SyncRequest{Request: &viewpb.SyncRequest_Views{Views: &viewpb.SyncQueryViewsRequest{
+		QueryViews: []*viewpb.QueryViewOfShard{proto.CloneOf(v1Up)},
+	}}}
+	waitState(streamB, viewpb.QueryViewState_QueryViewStateUp)
+	f.checkDurableViews(f.v1, f.key)
+
+	v1Down := proto.CloneOf(f.template)
+	v1Down.Meta.State = viewpb.QueryViewState_QueryViewStateDown
+	v1Down.Meta.Control = &viewpb.QueryViewControl{PreemptServingLease: true}
+	streamB.recvCh <- &viewpb.SyncRequest{Request: &viewpb.SyncRequest_Views{Views: &viewpb.SyncQueryViewsRequest{
+		QueryViews: []*viewpb.QueryViewOfShard{v1Down},
+	}}}
+	f.subscribe(2)(viewpb.QueryViewState_QueryViewStateDown)
+	f.subscribe(3)(viewpb.QueryViewState_QueryViewStateDown)
+	waitState(streamB, viewpb.QueryViewState_QueryViewStateDown)
+	f.checkDurableViews(f.v1)
+
+	v1Dropped := proto.CloneOf(f.template)
+	v1Dropped.Meta.State = viewpb.QueryViewState_QueryViewStateDropped
+	streamB.recvCh <- &viewpb.SyncRequest{Request: &viewpb.SyncRequest_Views{Views: &viewpb.SyncQueryViewsRequest{
+		QueryViews: []*viewpb.QueryViewOfShard{v1Dropped},
+	}}}
+	waitState(streamB, viewpb.QueryViewState_QueryViewStateDropped)
+
+	// Delayed initial stream open from old Coord A (lower coordEpoch=10, seq=1) arrives
+	// AFTER Coord B retired V1 -> MUST be rejected with Aborted without closing Coord B's
+	// stream and without writing V1 back to etcd KV!
+	streamA := newWriterSyncTestStream(newStreamCtx(10, 1), nil, nil)
+	streamA.recvCh <- &viewpb.SyncRequest{Request: &viewpb.SyncRequest_Views{Views: &viewpb.SyncQueryViewsRequest{
+		QueryViews: []*viewpb.QueryViewOfShard{proto.CloneOf(v1Up)},
+	}}}
+	require.Equal(t, codes.Aborted, grpcstatus.Code(syncServer.SyncQueryView(streamA)))
+	f.checkDurableViews(f.v1)
+	_, err := f.control.readSide.readViews.AcquireUpView(f.ctx, f.key.ShardID, f.key.QueryViewVersion)
+	require.Error(t, err)
+
+	// Verify Coord B's stream was NOT closed (no SyncCloseResponse sent and still open).
+	select {
+	case resp := <-streamB.sendCh:
+		require.Nil(t, resp.GetClose(), "old Coord A rejection must NOT close Coord B's active stream")
+	default:
+	}
 	close(streamB.recvCh)
 	<-errChB
 }

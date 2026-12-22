@@ -20,9 +20,17 @@ type pchannelWALProvider interface {
 var _ viewpb.ViewSyncServiceServer = (*PChannelViewSyncServer)(nil)
 
 type pchannelSyncServerEntry struct {
-	term    int64
-	handler handler.QueryViewHandler
-	server  *handler.ViewSyncServer
+	term     int64
+	handler  handler.QueryViewHandler
+	server   *handler.ViewSyncServer
+	replaced chan struct{}
+}
+
+type pchannelSyncSlot struct {
+	mu       sync.Mutex
+	entry    *pchannelSyncServerEntry
+	refs     int  // protected by PChannelViewSyncServer.mu
+	hasEntry bool // protected by PChannelViewSyncServer.mu
 }
 
 type PChannelViewSyncServer struct {
@@ -30,8 +38,8 @@ type PChannelViewSyncServer struct {
 
 	walManager pchannelWALProvider
 
-	mu      sync.Mutex
-	servers map[string]*pchannelSyncServerEntry
+	mu    sync.Mutex
+	slots map[string]*pchannelSyncSlot
 }
 
 func NewPChannelViewSyncServer(walManager pchannelWALProvider) *PChannelViewSyncServer {
@@ -57,31 +65,161 @@ func (s *PChannelViewSyncServer) SyncQueryView(stream viewpb.ViewSyncService_Syn
 		return viewerror.NewUnknownError("local WAL for pchannel %s does not implement query view sync", pchannel.Name)
 	}
 	queryViewHandler := provider.QueryViewHandler()
-	return s.syncServerForPChannel(pchannel, queryViewHandler).SyncQueryViewUntil(stream, rawWAL.Unavailable())
+	srv, err := s.resolveSyncServer(pchannel, rawWAL, queryViewHandler)
+	if err != nil {
+		return err
+	}
+	return srv.SyncQueryViewUntil(stream, rawWAL.Unavailable())
 }
 
-func (s *PChannelViewSyncServer) syncServerForPChannel(pchannel types.PChannelInfo, queryViewHandler handler.QueryViewHandler) *handler.ViewSyncServer {
+func (s *PChannelViewSyncServer) acquireSlot(name string) *pchannelSyncSlot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.servers == nil {
-		s.servers = make(map[string]*pchannelSyncServerEntry)
+	if s.slots == nil {
+		s.slots = make(map[string]*pchannelSyncSlot)
 	}
-	if entry := s.servers[pchannel.Name]; entry != nil && entry.term == pchannel.Term && sameQueryViewHandler(entry.handler, queryViewHandler) {
-		return entry.server
+	slot := s.slots[name]
+	if slot == nil {
+		slot = &pchannelSyncSlot{}
+		s.slots[name] = slot
 	}
-	if prev := s.servers[pchannel.Name]; prev != nil {
-		prev.server.CloseActiveStream()
+	slot.refs++
+	return slot
+}
+
+func (s *PChannelViewSyncServer) releaseSlot(name string, slot *pchannelSyncSlot) {
+	s.mu.Lock()
+	slot.refs--
+	if slot.refs == 0 && !slot.hasEntry && s.slots[name] == slot {
+		delete(s.slots, name)
 	}
+	s.mu.Unlock()
+}
+
+func isWALUnavailable(w wal.WAL) bool {
+	if w == nil {
+		return true
+	}
+	ch := w.Unavailable()
+	if ch == nil {
+		return false
+	}
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *PChannelViewSyncServer) resolveSyncServer(
+	pchannel types.PChannelInfo,
+	rawWAL wal.WAL,
+	queryViewHandler handler.QueryViewHandler,
+) (*handler.ViewSyncServer, error) {
+	slot := s.acquireSlot(pchannel.Name)
+	defer s.releaseSlot(pchannel.Name, slot)
+
+	slot.mu.Lock()
+	if slot.entry != nil {
+		if slot.entry.term > pchannel.Term {
+			activeTerm := slot.entry.term
+			slot.mu.Unlock()
+			return nil, viewerror.NewNotPrimaryError(
+				"stale query view control stream term %d < %d for pchannel %s",
+				pchannel.Term, activeTerm, pchannel.Name,
+			)
+		}
+		if slot.entry.term == pchannel.Term && sameQueryViewHandler(slot.entry.handler, queryViewHandler) {
+			if isWALUnavailable(rawWAL) {
+				slot.mu.Unlock()
+				return nil, viewerror.NewNotPrimaryError("local WAL for pchannel %s term %d is unavailable", pchannel.Name, pchannel.Term)
+			}
+			srv := slot.entry.server
+			slot.mu.Unlock()
+			return srv, nil
+		}
+	}
+
+	// Re-verify live WAL ownership inside the per-pchannel slot lock before
+	// installing or replacing the slot entry so a paused stale lookup can never
+	// close or overwrite a newer term/handler's ViewSyncServer.
+	if isWALUnavailable(rawWAL) {
+		slot.mu.Unlock()
+		return nil, viewerror.NewNotPrimaryError("local WAL for pchannel %s term %d is unavailable", pchannel.Name, pchannel.Term)
+	}
+	curWAL, err := s.walManager.GetAvailableWAL(pchannel)
+	if err != nil {
+		slot.mu.Unlock()
+		return nil, err
+	}
+	if isWALUnavailable(curWAL) {
+		slot.mu.Unlock()
+		return nil, viewerror.NewNotPrimaryError("local WAL for pchannel %s term %d is unavailable", pchannel.Name, pchannel.Term)
+	}
+	curProvider, ok := wal.Unwrap(curWAL).(QueryViewHandlerProvider)
+	if !ok {
+		slot.mu.Unlock()
+		return nil, viewerror.NewUnknownError("local WAL for pchannel %s does not implement query view sync", pchannel.Name)
+	}
+	if !sameQueryViewHandler(curProvider.QueryViewHandler(), queryViewHandler) {
+		slot.mu.Unlock()
+		return nil, viewerror.NewNotPrimaryError("stale query view handler for pchannel %s term %d", pchannel.Name, pchannel.Term)
+	}
+
+	prev := slot.entry
 	srv := handler.NewViewSyncServer(&pchannelScopedQueryViewHandler{
 		pchannel: pchannel.Name,
 		handler:  queryViewHandler,
 	})
-	s.servers[pchannel.Name] = &pchannelSyncServerEntry{
-		term:    pchannel.Term,
-		handler: queryViewHandler,
-		server:  srv,
+	entry := &pchannelSyncServerEntry{
+		term:     pchannel.Term,
+		handler:  queryViewHandler,
+		server:   srv,
+		replaced: make(chan struct{}),
 	}
-	return srv
+	slot.entry = entry
+	s.mu.Lock()
+	slot.hasEntry = true
+	if unavailable := curWAL.Unavailable(); unavailable != nil {
+		// Hold a slot reference for the watcher so s.slots[pchannel.Name] is
+		// cleaned up only after this entry is removed or replaced.
+		slot.refs++
+		s.mu.Unlock()
+		go func() {
+			defer s.releaseSlot(pchannel.Name, slot)
+			select {
+			case <-unavailable:
+				s.removeEntryIfSame(slot, entry)
+			case <-entry.replaced:
+			}
+		}()
+	} else {
+		s.mu.Unlock()
+	}
+	slot.mu.Unlock()
+
+	// Retire the superseded entry OUTSIDE both s.mu and slot.mu.
+	if prev != nil {
+		close(prev.replaced)
+		prev.server.CloseActiveStream()
+	}
+	return srv, nil
+}
+
+func (s *PChannelViewSyncServer) removeEntryIfSame(slot *pchannelSyncSlot, entry *pchannelSyncServerEntry) {
+	slot.mu.Lock()
+	removed := slot.entry == entry
+	if removed {
+		slot.entry = nil
+		s.mu.Lock()
+		slot.hasEntry = false
+		s.mu.Unlock()
+	}
+	slot.mu.Unlock()
+	if removed {
+		entry.server.CloseActiveStream()
+	}
 }
 
 func sameQueryViewHandler(a, b handler.QueryViewHandler) bool {

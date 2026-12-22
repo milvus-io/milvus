@@ -538,14 +538,16 @@ func newTestSyncViewWithState(
 }
 
 func TestResumable_MonotonicStreamIdentityMetadata(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	const coordEpoch uint64 = 42
 	client := newMockViewSyncClient()
+	node := qviews.NewQueryNode(1)
+	client.addNode(node)
+
 	var (
 		mu         sync.Mutex
 		identities []worknodehandler.QueryViewSyncStreamIdentity
 	)
-	streamReady := make(chan *mockStream, 4)
+	streamReady := make(chan *mockStream, 8)
 	client.openStreamFn = func(streamCtx context.Context, _ qviews.WorkNode) (viewpb.ViewSyncService_SyncQueryViewClient, error) {
 		md, ok := metadata.FromOutgoingContext(streamCtx)
 		require.True(t, ok)
@@ -559,18 +561,38 @@ func TestResumable_MonotonicStreamIdentityMetadata(t *testing.T) {
 		return s, nil
 	}
 
-	rs := newResumableSyncer(ctx, qviews.NewQueryNode(1), client, nil)
+	rs := NewReliableSyncerWithEpoch(client, nil, nil, coordEpoch).(*reliableSyncer)
 	defer rs.Close()
 
+	require.NoError(t, rs.SyncViews(t.Context(), SyncGroup{
+		ViewsByNode: map[qviews.WorkNodeKey][]SyncView{
+			node.Key(): {{View: newTestQNView(1, 1)}},
+		},
+	}))
 	s1 := waitStream(t, streamReady)
+	// Break stream -> reconnect gets strictly higher seq under same coordEpoch.
 	close(s1.recvCh)
+	_ = waitStream(t, streamReady)
+
+	// Simulate QN flapping (removed & drained, then rediscovered on same Coord):
+	// new resumableSyncer MUST continue strictly increasing seq (never resetting to 1).
+	client.removeNode(node)
+	rs.drainRemovedNodes()
+	client.addNode(node)
+	require.NoError(t, rs.SyncViews(t.Context(), SyncGroup{
+		ViewsByNode: map[qviews.WorkNodeKey][]SyncView{
+			node.Key(): {{View: newTestQNView(1, 2)}},
+		},
+	}))
 	_ = waitStream(t, streamReady)
 
 	mu.Lock()
 	defer mu.Unlock()
-	require.GreaterOrEqual(t, len(identities), 2)
-	require.NotEmpty(t, identities[0].ClientID)
-	require.Equal(t, identities[0].ClientID, identities[1].ClientID)
-	require.Equal(t, uint64(1), identities[0].Seq)
-	require.Equal(t, uint64(2), identities[1].Seq)
+	require.GreaterOrEqual(t, len(identities), 3)
+	for i, id := range identities {
+		require.Equal(t, coordEpoch, id.CoordEpoch)
+		if i > 0 {
+			require.Greater(t, id.Seq, identities[i-1].Seq)
+		}
+	}
 }

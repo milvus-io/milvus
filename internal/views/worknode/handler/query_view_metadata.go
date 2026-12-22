@@ -15,46 +15,52 @@ const (
 	queryViewPChannelNameMetadataKey       = "milvus-query-view-pchannel"
 	queryViewPChannelTermMetadataKey       = "milvus-query-view-pchannel-term"
 	queryViewPChannelAccessModeMetadataKey = "milvus-query-view-pchannel-access-mode"
-	queryViewSyncClientIDMetadataKey       = "milvus-query-view-sync-client-id"
+	queryViewSyncCoordEpochMetadataKey     = "milvus-query-view-sync-coord-epoch"
 	queryViewSyncStreamSeqMetadataKey      = "milvus-query-view-sync-stream-seq"
 )
 
-// QueryViewSyncStreamIdentity identifies a client syncer instance and its
+// QueryViewSyncStreamIdentity identifies a coordinator ownership epoch (etcd
+// session activation revision, strictly monotonic across failovers) and its
 // monotonically increasing stream attempt sequence for stale-stream fencing.
 type QueryViewSyncStreamIdentity struct {
-	ClientID string
-	Seq      uint64
+	CoordEpoch uint64
+	Seq        uint64
 }
 
-// EncodeQueryViewSyncStreamToOutgoingContext attaches optional client stream
-// identity metadata used to fence delayed/reordered sync stream opens.
-func EncodeQueryViewSyncStreamToOutgoingContext(ctx context.Context, clientID string, seq uint64) context.Context {
-	if clientID == "" || seq == 0 {
+// EncodeQueryViewSyncStreamToOutgoingContext attaches optional coordinator
+// stream identity metadata used to fence delayed/reordered sync stream opens
+// across reconnects and MixCoord failovers on the same WAL term.
+func EncodeQueryViewSyncStreamToOutgoingContext(ctx context.Context, coordEpoch, seq uint64) context.Context {
+	if coordEpoch == 0 || seq == 0 {
 		return ctx
 	}
 	return metadata.AppendToOutgoingContext(ctx,
-		queryViewSyncClientIDMetadataKey, clientID,
+		queryViewSyncCoordEpochMetadataKey, strconv.FormatUint(coordEpoch, 10),
 		queryViewSyncStreamSeqMetadataKey, strconv.FormatUint(seq, 10),
 	)
 }
 
-// DecodeQueryViewSyncStreamFromIncomingContext extracts optional client stream
-// identity metadata from an incoming gRPC stream context.
+// DecodeQueryViewSyncStreamFromIncomingContext extracts optional coordinator
+// stream identity metadata from an incoming gRPC stream context.
 func DecodeQueryViewSyncStreamFromIncomingContext(ctx context.Context) (QueryViewSyncStreamIdentity, bool) {
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
 		return QueryViewSyncStreamIdentity{}, false
 	}
-	clientID := firstQueryViewMetadataValue(md, queryViewSyncClientIDMetadataKey)
+	epochStr := firstQueryViewMetadataValue(md, queryViewSyncCoordEpochMetadataKey)
 	seqStr := firstQueryViewMetadataValue(md, queryViewSyncStreamSeqMetadataKey)
-	if clientID == "" || seqStr == "" {
+	if epochStr == "" || seqStr == "" {
+		return QueryViewSyncStreamIdentity{}, false
+	}
+	coordEpoch, err := strconv.ParseUint(epochStr, 10, 64)
+	if err != nil || coordEpoch == 0 {
 		return QueryViewSyncStreamIdentity{}, false
 	}
 	seq, err := strconv.ParseUint(seqStr, 10, 64)
 	if err != nil || seq == 0 {
 		return QueryViewSyncStreamIdentity{}, false
 	}
-	return QueryViewSyncStreamIdentity{ClientID: clientID, Seq: seq}, true
+	return QueryViewSyncStreamIdentity{CoordEpoch: coordEpoch, Seq: seq}, true
 }
 
 func EncodeQueryViewPChannelToOutgoingContext(ctx context.Context, pchannel types.PChannelInfo) context.Context {

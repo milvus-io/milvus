@@ -1458,3 +1458,21 @@ func TestRevokeLeasesBeforeExit(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, -1, ttl.TTL)
 }
+
+func TestSession_TryGetRegisteredRevision(t *testing.T) {
+	var nilSession *Session
+	rev, ok := nilSession.TryGetRegisteredRevision()
+	require.False(t, ok)
+	require.Zero(t, rev)
+
+	s := &Session{}
+	s.registeredRevision.Store(-1)
+	rev, ok = s.TryGetRegisteredRevision()
+	require.False(t, ok)
+	require.Zero(t, rev)
+
+	s.registeredRevision.Store(42)
+	rev, ok = s.TryGetRegisteredRevision()
+	require.True(t, ok)
+	require.EqualValues(t, 42, rev)
+}

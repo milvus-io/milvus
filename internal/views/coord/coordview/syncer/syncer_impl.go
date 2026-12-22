@@ -3,6 +3,7 @@ package syncer
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
 
@@ -20,6 +21,8 @@ var (
 type reliableSyncer struct {
 	client          ViewSyncClient
 	feedbackHandler ViewFeedbackHandler
+	coordEpoch      uint64
+	streamSeq       atomic.Uint64
 
 	mu               sync.Mutex
 	resumableSyncers map[qviews.WorkNodeKey]*resumableSyncer
@@ -34,10 +37,17 @@ type reliableSyncer struct {
 
 // NewReliableSyncer creates a new ReliableSyncer.
 func NewReliableSyncer(client ViewSyncClient, feedbackHandler ViewFeedbackHandler, pchannels []string) ReliableSyncer {
+	return NewReliableSyncerWithEpoch(client, feedbackHandler, pchannels, 0)
+}
+
+// NewReliableSyncerWithEpoch creates a ReliableSyncer tagged with a strictly
+// monotonic coordinator ownership epoch (etcd session activation revision).
+func NewReliableSyncerWithEpoch(client ViewSyncClient, feedbackHandler ViewFeedbackHandler, pchannels []string, coordEpoch uint64) ReliableSyncer {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &reliableSyncer{
 		client:           client,
 		feedbackHandler:  feedbackHandler,
+		coordEpoch:       coordEpoch,
 		resumableSyncers: make(map[qviews.WorkNodeKey]*resumableSyncer),
 		ctx:              ctx,
 		cancel:           cancel,
@@ -48,7 +58,7 @@ func NewReliableSyncer(client ViewSyncClient, feedbackHandler ViewFeedbackHandle
 	for _, pchannel := range pchannels {
 		node := qviews.StreamingNode{PChannel: pchannel}
 		if s.resumableSyncers[node.Key()] == nil {
-			s.resumableSyncers[node.Key()] = newResumableSyncer(s.ctx, node, s.client, s.feedbackHandler)
+			s.resumableSyncers[node.Key()] = newResumableSyncerWithEpoch(s.ctx, node, s.client, s.feedbackHandler, s.coordEpoch, &s.streamSeq)
 		}
 	}
 	s.drainWG.Add(1)
@@ -142,7 +152,7 @@ func (s *reliableSyncer) syncViewsToNode(ctx context.Context, nodeKey qviews.Wor
 
 	mlog.Info(ctx, "ReliableSyncer: node discovered on demand, creating ResumableSyncer",
 		mlog.String("node", nodeKey))
-	rs := newResumableSyncer(s.ctx, node, s.client, s.feedbackHandler)
+	rs := newResumableSyncerWithEpoch(s.ctx, node, s.client, s.feedbackHandler, s.coordEpoch, &s.streamSeq)
 	s.resumableSyncers[nodeKey] = rs
 	rs.Sync(views)
 	return false, nil

@@ -397,6 +397,19 @@ func (s *Session) GetRegisteredRevision() int64 {
 	return revision
 }
 
+// TryGetRegisteredRevision returns the etcd revision at which this session
+// became registered or active, or (0, false) if it has not yet registered.
+func (s *Session) TryGetRegisteredRevision() (int64, bool) {
+	if s == nil {
+		return 0, false
+	}
+	revision := s.registeredRevision.Load()
+	if revision <= 0 {
+		return 0, false
+	}
+	return revision, true
+}
+
 // isCoordinator checks if the session needs to check the version.
 func (s *Session) isCoordinator() bool {
 	return s.ServerName == typeutil.MixCoordRole ||

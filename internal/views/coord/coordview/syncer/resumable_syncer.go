@@ -2,7 +2,6 @@ package syncer
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,8 +17,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
-var syncerClientSeq atomic.Uint64
-
 // resumableSyncer manages a single gRPC bidirectional stream to a work node.
 // It owns a pendingSyncQueryViews instance that tracks all views dispatched
 // to this node. It runs a single loop that creates a stream, re-pushes all
@@ -32,8 +29,8 @@ type resumableSyncer struct {
 	node            qviews.WorkNode
 	client          ViewSyncClient
 	pending         *pendingSyncQueryViews
-	clientID        string
-	streamSeq       uint64
+	coordEpoch      uint64
+	streamSeq       *atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -46,13 +43,28 @@ func newResumableSyncer(
 	client ViewSyncClient,
 	feedbackHandler ViewFeedbackHandler,
 ) *resumableSyncer {
+	return newResumableSyncerWithEpoch(ctx, node, client, feedbackHandler, 0, nil)
+}
+
+func newResumableSyncerWithEpoch(
+	ctx context.Context,
+	node qviews.WorkNode,
+	client ViewSyncClient,
+	feedbackHandler ViewFeedbackHandler,
+	coordEpoch uint64,
+	streamSeq *atomic.Uint64,
+) *resumableSyncer {
 	ctx, cancel := context.WithCancel(ctx)
+	if streamSeq == nil {
+		streamSeq = &atomic.Uint64{}
+	}
 	rs := &resumableSyncer{
 		feedbackHandler: feedbackHandler,
 		node:            node,
 		client:          client,
 		pending:         newPendingSyncQueryViews(),
-		clientID:        fmt.Sprintf("%d-%d", time.Now().UnixNano(), syncerClientSeq.Add(1)),
+		coordEpoch:      coordEpoch,
+		streamSeq:       streamSeq,
 		ctx:             ctx,
 		cancel:          cancel,
 	}
@@ -99,8 +111,8 @@ func (rs *resumableSyncer) loop() {
 
 	for rs.ctx.Err() == nil {
 		attemptCtx, attemptCancel := context.WithCancel(rs.ctx)
-		rs.streamSeq++
-		streamCtx := worknodehandler.EncodeQueryViewSyncStreamToOutgoingContext(attemptCtx, rs.clientID, rs.streamSeq)
+		seq := rs.streamSeq.Add(1)
+		streamCtx := worknodehandler.EncodeQueryViewSyncStreamToOutgoingContext(attemptCtx, rs.coordEpoch, seq)
 		stream, err := rs.client.OpenSyncStream(streamCtx, rs.node)
 		if err != nil {
 			attemptCancel()

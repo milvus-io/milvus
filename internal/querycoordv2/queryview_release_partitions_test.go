@@ -529,6 +529,8 @@ func TestWaitReleasedPartitionsStoppedEdgeCases(t *testing.T) {
 			// SN Down ACK (making hasActive=false) AND full ReleaseCollection (StopPlanning)!
 			enteredCheck := make(chan struct{})
 			releaseCheck := make(chan struct{})
+			var observedHasActive atomic.Bool
+			observedHasActive.Store(true)
 			var origHasActive func(*coordview.ShardViewRegistry, int64, uint64, []int64, func(uint64) bool) bool
 			p := mockey.Mock((*coordview.ShardViewRegistry).HasActiveViewForPartitionsBeforeVersion).Origin(&origHasActive).To(
 				func(r *coordview.ShardViewRegistry, c int64, bv uint64, pids []int64, vm func(uint64) bool) bool {
@@ -538,7 +540,9 @@ func TestWaitReleasedPartitionsStoppedEdgeCases(t *testing.T) {
 						close(enteredCheck)
 					}
 					<-releaseCheck
-					return origHasActive(r, c, bv, pids, vm)
+					res := origHasActive(r, c, bv, pids, vm)
+					observedHasActive.Store(res)
+					return res
 				},
 			).Build()
 			t.Cleanup(func() { p.UnPatch() })
@@ -558,6 +562,7 @@ func TestWaitReleasedPartitionsStoppedEdgeCases(t *testing.T) {
 
 			// MUST return ErrCollectionNotLoaded even though hasActive became false!
 			require.ErrorIs(t, <-done, merr.ErrCollectionNotLoaded)
+			require.False(t, observedHasActive.Load(), "HasActiveViewForPartitionsBeforeVersion must have observed false")
 		})
 
 		t.Run("release_immediately_followed_by_reload_returns_not_loaded", func(t *testing.T) {
@@ -588,6 +593,75 @@ func TestWaitReleasedPartitionsStoppedEdgeCases(t *testing.T) {
 			// older subscription was permanently invalidated by StopPlanning!
 			err = s.waitReleasedPartitionsStopped(t.Context(), collID, []int64{p2}, sub)
 			require.ErrorIs(t, err, merr.ErrCollectionNotLoaded)
+		})
+
+		t.Run("real_release_partitions_full_release_and_unready_reload_after_broadcast", func(t *testing.T) {
+			store, err := loadmgr.RecoverLoadConfigStore(t.Context(), loadmgrtest.Dependencies(t))
+			require.NoError(t, err)
+			require.NoError(t, store.Put(t.Context(), &loadmgr.LoadConfig{
+				DbID: 1, CollectionID: collID, PartitionIDs: []int64{p1, p2},
+				Replicas: []*loadmgr.ReplicaAssignment{{ReplicaID: 1}},
+			}))
+			registry, err := coordview.RecoverShardViewRegistry(t.Context(), &fakeQueryViewCatalog{}, newReleasePartitionsTestSyncer())
+			require.NoError(t, err)
+			t.Cleanup(registry.Close)
+			readyChanges := newCollectionReadiness(store, registry)
+			t.Cleanup(readyChanges.Close)
+
+			s := &Server{
+				qviewsRuntime: &qviewsRuntime{
+					loadConfigStore:   store,
+					shardViewRegistry: registry,
+					readyChanges:      readyChanges,
+				},
+				meta: newViewMeta(&metacache.CollectionInfo{
+					ID:            collID,
+					VChannelNames: []string{vchannel},
+					Partitions:    []int64{p1, p2},
+					Schema:        &schemapb.CollectionSchema{Name: "test_coll"},
+				}),
+			}
+			s.UpdateStateCode(commonpb.StateCode_Healthy)
+
+			// Simulate Broadcast publishing V2 (releasing collection broadcast lock), then
+			// BEFORE Stage 1 (loadstatus.WaitWithSubscription) begins, full ReleaseCollection
+			// and an immediate LoadCollection reload run (leaving the reloaded view unready forever!).
+			patches := []*mockey.Mocker{
+				mockStartBroadcastWithCollectionIDLock(releasePartitionsBroadcaster{}),
+				mockey.Mock(releasePartitionsBroadcaster.Close).Return().Build(),
+				mockey.Mock(job.GenerateAlterLoadConfigMessage).Return(
+					message.NewAlterLoadConfigMessageBuilderV2().WithHeader(&message.AlterLoadConfigMessageHeader{CollectionId: collID}).WithBody(&message.AlterLoadConfigMessageBody{}).WithControlChannelBroadcast().MustBuildBroadcast(),
+					nil,
+				).Build(),
+				mockey.Mock(releasePartitionsBroadcaster.Broadcast).To(func(releasePartitionsBroadcaster, context.Context, message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
+					if putErr := store.Put(t.Context(), &loadmgr.LoadConfig{
+						DbID: 1, CollectionID: collID, PartitionIDs: []int64{p1},
+						Replicas: []*loadmgr.ReplicaAssignment{{ReplicaID: 1}},
+					}); putErr != nil {
+						return nil, putErr
+					}
+					// Full release + immediate reload (unready forever: zero views in registry!)
+					// occurring between Broadcast lock release and Stage 1 Wait!
+					store.StopPlanning(collID)
+					return nil, store.Put(t.Context(), &loadmgr.LoadConfig{
+						DbID: 1, CollectionID: collID, PartitionIDs: []int64{p1, p2},
+						Replicas: []*loadmgr.ReplicaAssignment{{ReplicaID: 1}},
+					})
+				}).Build(),
+			}
+			for _, p := range patches {
+				t.Cleanup(func() { p.UnPatch() })
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			released, callErr := s.broadcastAlterLoadConfigCollectionV2ForReleasePartitions(ctx, &querypb.ReleasePartitionsRequest{
+				CollectionID: collID,
+				PartitionIDs: []int64{p2},
+			})
+			require.False(t, released)
+			require.ErrorIs(t, callErr, merr.ErrCollectionNotLoaded,
+				"Stage 1 must reuse lock-acquired subscription and fail promptly with ErrCollectionNotLoaded rather than timing out on unready reload")
 		})
 	})
 }

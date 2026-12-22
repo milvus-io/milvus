@@ -14,8 +14,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
-const maxTrackedSyncClients = 16
-
 // ViewSyncServer implements the server side of the ViewSyncService.SyncQueryView
 // bidirectional streaming RPC. It receives query views from the coordinator,
 // delegates them to a QueryViewHandler, and sends back sync reports.
@@ -26,11 +24,12 @@ type ViewSyncServer struct {
 	// applyMu serializes stream registration and ApplyViews execution so a
 	// superseded stream can never replay a stale command or overwrite the
 	// active stream's OnReport callbacks after a newer stream takes over.
-	applyMu          sync.Mutex
-	closed           bool
-	activeStreamGen  uint64
-	activeClose      chan struct{}
-	lastStreamClient map[string]uint64
+	applyMu         sync.Mutex
+	closed          bool
+	activeStreamGen uint64
+	activeClose     chan struct{}
+	maxCoordEpoch   uint64
+	maxStreamSeq    uint64
 }
 
 // NewViewSyncServer creates a new ViewSyncServer with the given handler.
@@ -62,17 +61,24 @@ func (s *ViewSyncServer) registerStream(ctx context.Context) (uint64, chan struc
 	}
 
 	if hasID {
-		if prevSeq, ok := s.lastStreamClient[id.ClientID]; ok && id.Seq <= prevSeq {
-			return 0, nil, grpcstatus.Errorf(codes.Aborted, "stale query view sync stream: client=%s seq=%d <= %d", id.ClientID, id.Seq, prevSeq)
+		if id.CoordEpoch < s.maxCoordEpoch || (id.CoordEpoch == s.maxCoordEpoch && id.Seq <= s.maxStreamSeq) {
+			return 0, nil, grpcstatus.Errorf(
+				codes.Aborted,
+				"stale query view sync stream: epoch=%d seq=%d <= active epoch=%d seq=%d",
+				id.CoordEpoch, id.Seq, s.maxCoordEpoch, s.maxStreamSeq,
+			)
 		}
-		if s.lastStreamClient == nil {
-			s.lastStreamClient = make(map[string]uint64)
-		} else if len(s.lastStreamClient) >= maxTrackedSyncClients {
-			if _, exists := s.lastStreamClient[id.ClientID]; !exists {
-				clear(s.lastStreamClient)
-			}
-		}
-		s.lastStreamClient[id.ClientID] = id.Seq
+		s.maxCoordEpoch = id.CoordEpoch
+		s.maxStreamSeq = id.Seq
+	} else if s.maxCoordEpoch > 0 {
+		// Once an epoch-tagged coordinator owns this server on the current WAL
+		// term, reject legacy un-tagged streams so an older coordinator cannot
+		// preempt it.
+		return 0, nil, grpcstatus.Errorf(
+			codes.Aborted,
+			"stale untagged query view sync stream rejected by epoch=%d",
+			s.maxCoordEpoch,
+		)
 	}
 
 	s.activeStreamGen++

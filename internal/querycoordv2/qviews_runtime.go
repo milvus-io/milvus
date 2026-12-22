@@ -85,6 +85,7 @@ type qviewsRuntimeDependencies struct {
 	queryViewCatalog       queryview.QueryViewCatalog
 
 	pchannels            []string
+	coordEpoch           uint64
 	viewSyncClient       syncer.ViewSyncClient
 	queryNodeClient      nodeview.QueryNodeStatePublisher
 	resourceGroupManager nodeview.ResourceGroupStatePublisher
@@ -176,7 +177,7 @@ func newQViewsRuntime(ctx context.Context, deps qviewsRuntimeDependencies) (*qvi
 		return nil, err
 	}
 	feedback := viewfeedback.New(loadConfigStore, deps.dataViewProvider)
-	reliableSyncer := syncer.NewReliableSyncer(deps.viewSyncClient, feedback, deps.pchannels)
+	reliableSyncer := syncer.NewReliableSyncerWithEpoch(deps.viewSyncClient, feedback, deps.pchannels, deps.coordEpoch)
 	shardViewRegistry, err := coordview.RecoverShardViewRegistryWithDataViews(ctx, deps.queryViewCatalog, reliableSyncer, deps.dataViewProvider, loadConfigStore)
 	if err != nil {
 		nodePublisher.Close()

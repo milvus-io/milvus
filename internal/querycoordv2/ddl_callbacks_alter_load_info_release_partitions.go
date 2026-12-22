@@ -56,9 +56,11 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForReleasePartitions(ctx co
 		// Wait until the current configuration is serving on every expected
 		// shard/replica, then ensure older views covering the released partitions
 		// confirm Down/Dropped on StreamingNode so a subsequent DropPartition can
-		// proceed immediately.
-		if err := loadstatus.Wait(ctx, s.qviewsRuntime.loadConfigStore,
-			s.qviewsRuntime.shardViewRegistry, s.qviewsRuntime.readyChanges,
+		// proceed immediately. Reuse handoffSub across BOTH stages so a concurrent
+		// full release + immediate unready reload fails promptly with
+		// ErrCollectionNotLoaded rather than hanging until context timeout.
+		if err := loadstatus.WaitWithSubscription(ctx, s.qviewsRuntime.loadConfigStore,
+			s.qviewsRuntime.shardViewRegistry, s.qviewsRuntime.readyChanges, handoffSub,
 			req.GetCollectionID(), coll.VChannelNames, 0, qviews.DataVersion{}); err != nil {
 			return err
 		}

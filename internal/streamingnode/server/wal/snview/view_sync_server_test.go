@@ -293,13 +293,13 @@ func TestPChannelViewSyncServerFencesStaleStreamReplayAndCallbackOverwrite(t *te
 		vchannel = "p0_100v0"
 		collID   = int64(100)
 	)
-	newStreamCtx := func(clientID string, seq uint64) context.Context {
+	newStreamCtx := func(coordEpoch, seq uint64) context.Context {
 		out := worknodehandler.EncodeQueryViewPChannelToOutgoingContext(context.Background(), types.PChannelInfo{
 			Name:       pchannel,
 			Term:       1,
 			AccessMode: types.AccessModeRW,
 		})
-		out = worknodehandler.EncodeQueryViewSyncStreamToOutgoingContext(out, clientID, seq)
+		out = worknodehandler.EncodeQueryViewSyncStreamToOutgoingContext(out, coordEpoch, seq)
 		md, _ := metadata.FromOutgoingContext(out)
 		return metadata.NewIncomingContext(context.Background(), md)
 	}
@@ -357,7 +357,7 @@ func TestPChannelViewSyncServerFencesStaleStreamReplayAndCallbackOverwrite(t *te
 		streamAPaused := make(chan struct{})
 		releaseStreamA := make(chan struct{})
 		var pauseOnce sync.Once
-		streamABase := newTestSyncQueryViewServerStream(newStreamCtx("coord-1", 1))
+		streamABase := newTestSyncQueryViewServerStream(newStreamCtx(10, 1))
 		streamA := &blockingRecvSyncStream{
 			testSyncQueryViewServerStream: streamABase,
 			blockAfterRecv:                releaseStreamA,
@@ -383,7 +383,7 @@ func TestPChannelViewSyncServerFencesStaleStreamReplayAndCallbackOverwrite(t *te
 
 		// Stream B connects on the same writer term (superseding Stream A) and drives:
 		// V1 Preparing -> Ready -> Up, V2 Preparing -> Ready -> Up, V1 Down -> Dropped.
-		streamB := newTestSyncQueryViewServerStream(newStreamCtx("coord-1", 2))
+		streamB := newTestSyncQueryViewServerStream(newStreamCtx(10, 2))
 		errChB := make(chan error, 1)
 		go func() {
 			errChB <- server.SyncQueryView(streamB)
@@ -504,7 +504,7 @@ func TestPChannelViewSyncServerFencesStaleStreamReplayAndCallbackOverwrite(t *te
 		}
 
 		// Bring V1 to Up via Stream 0 and hold an active query lease (queryRefs > 0).
-		stream0 := newTestSyncQueryViewServerStream(newStreamCtx("coord-1", 1))
+		stream0 := newTestSyncQueryViewServerStream(newStreamCtx(10, 1))
 		errCh0 := make(chan error, 1)
 		go func() { errCh0 <- server.SyncQueryView(stream0) }()
 		<-stream0.recvStarted
@@ -532,7 +532,7 @@ func TestPChannelViewSyncServerFencesStaleStreamReplayAndCallbackOverwrite(t *te
 		streamAPaused := make(chan struct{})
 		releaseStreamA := make(chan struct{})
 		var pauseOnce sync.Once
-		streamABase := newTestSyncQueryViewServerStream(newStreamCtx("coord-1", 2))
+		streamABase := newTestSyncQueryViewServerStream(newStreamCtx(10, 2))
 		streamA := &blockingRecvSyncStream{
 			testSyncQueryViewServerStream: streamABase,
 			blockAfterRecv:                releaseStreamA,
@@ -547,7 +547,7 @@ func TestPChannelViewSyncServerFencesStaleStreamReplayAndCallbackOverwrite(t *te
 		<-streamAPaused
 
 		// Stream B connects and sends preempted Down (PreemptServingLease=true) while queryRefs > 0.
-		streamB := newTestSyncQueryViewServerStream(newStreamCtx("coord-1", 3))
+		streamB := newTestSyncQueryViewServerStream(newStreamCtx(10, 3))
 		errChB := make(chan error, 1)
 		go func() { errChB <- server.SyncQueryView(streamB) }()
 		<-streamB.recvStarted
@@ -586,5 +586,268 @@ func TestPChannelViewSyncServerFencesStaleStreamReplayAndCallbackOverwrite(t *te
 
 		close(streamB.recvCh)
 		require.NoError(t, <-errChB)
+	})
+}
+
+type dynamicViewSyncWALManager struct {
+	mu      sync.Mutex
+	onGet   func(channel types.PChannelInfo) (wal.WAL, error)
+	current wal.WAL
+	term    int64
+}
+
+func (m *dynamicViewSyncWALManager) GetAvailableWAL(channel types.PChannelInfo) (wal.WAL, error) {
+	m.mu.Lock()
+	onGet := m.onGet
+	cur := m.current
+	term := m.term
+	m.mu.Unlock()
+	if onGet != nil {
+		return onGet(channel)
+	}
+	if term > 0 && channel.Term != term {
+		return nil, streamingstatus.NewUnmatchedChannelTerm(channel.Name, channel.Term, term)
+	}
+	return cur, nil
+}
+
+type recordingQueryViewHandler struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (h *recordingQueryViewHandler) ApplyViews([]worknodehandler.ApplyView) {
+	h.mu.Lock()
+	h.calls++
+	h.mu.Unlock()
+}
+
+func (h *recordingQueryViewHandler) getCalls() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.calls
+}
+
+func (*recordingQueryViewHandler) TakeViewFeedback() qviews.ViewFeedbackWindow {
+	return qviews.ViewFeedbackWindow{}
+}
+
+func (*recordingQueryViewHandler) ViewFeedbackReady() <-chan struct{} { return nil }
+
+func TestPChannelViewSyncServerRejectsStaleWALLookupOnTermAndHandlerRotation(t *testing.T) {
+	newCtx := func(term int64, epoch, seq uint64) context.Context {
+		out := worknodehandler.EncodeQueryViewPChannelToOutgoingContext(context.Background(), types.PChannelInfo{
+			Name:       "p0",
+			Term:       term,
+			AccessMode: types.AccessModeRW,
+		})
+		out = worknodehandler.EncodeQueryViewSyncStreamToOutgoingContext(out, epoch, seq)
+		md, _ := metadata.FromOutgoingContext(out)
+		return metadata.NewIncomingContext(context.Background(), md)
+	}
+	sampleReq := &viewpb.SyncRequest{
+		Request: &viewpb.SyncRequest_Views{
+			Views: &viewpb.SyncQueryViewsRequest{
+				QueryViews: []*viewpb.QueryViewOfShard{{
+					Meta: &viewpb.QueryViewMeta{
+						CollectionId: 100,
+						ReplicaId:    1,
+						Vchannel:     "p0_100v0",
+						Version:      &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 1}, QueryVersion: 1},
+						State:        viewpb.QueryViewState_QueryViewStatePreparing,
+					},
+					StreamingNode: &viewpb.QueryViewOfStreamingNode{},
+				}},
+			},
+		},
+	}
+
+	for _, tc := range []struct {
+		name     string
+		newTerm  int64
+		closeOld bool
+	}{
+		{name: "term_rotation", newTerm: 2, closeOld: true},
+		{name: "same_term_handler_rotation", newTerm: 1, closeOld: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wal1Done := make(chan struct{})
+			t.Cleanup(func() {
+				select {
+				case <-wal1Done:
+				default:
+					close(wal1Done)
+				}
+			})
+			wal2Done := make(chan struct{})
+			t.Cleanup(func() { close(wal2Done) })
+
+			h1 := &recordingQueryViewHandler{}
+			h2 := &recordingQueryViewHandler{}
+			wal1 := &handlerBackedViewSyncWAL{unavailable: wal1Done, handler: h1}
+			wal2 := &handlerBackedViewSyncWAL{unavailable: wal2Done, handler: h2}
+
+			mgr := &dynamicViewSyncWALManager{current: wal1, term: 1}
+			server := NewPChannelViewSyncServer(mgr)
+
+			// Pause A right after its initial GetAvailableWAL returned (term=1, h1).
+			pausedA := make(chan struct{})
+			releaseA := make(chan struct{})
+			var pauseOnce sync.Once
+			mgr.onGet = func(ch types.PChannelInfo) (wal.WAL, error) {
+				mgr.mu.Lock()
+				cur, term := mgr.current, mgr.term
+				mgr.mu.Unlock()
+				if cur == wal1 {
+					pauseOnce.Do(func() {
+						close(pausedA)
+						<-releaseA
+					})
+					return wal1, nil
+				}
+				if term > 0 && ch.Term != term {
+					return nil, streamingstatus.NewUnmatchedChannelTerm(ch.Name, ch.Term, term)
+				}
+				return cur, nil
+			}
+
+			streamA := newTestSyncQueryViewServerStream(newCtx(1, 10, 1))
+			errChA := make(chan error, 1)
+			go func() { errChA <- server.SyncQueryView(streamA) }()
+			<-pausedA
+
+			// Rotate WAL to (tc.newTerm, h2) and let Stream B register (epoch=20, seq=1) & sync.
+			mgr.mu.Lock()
+			mgr.current = wal2
+			mgr.term = tc.newTerm
+			mgr.mu.Unlock()
+			if tc.closeOld {
+				close(wal1Done)
+			}
+
+			streamB := newTestSyncQueryViewServerStream(newCtx(tc.newTerm, 20, 1))
+			errChB := make(chan error, 1)
+			go func() { errChB <- server.SyncQueryView(streamB) }()
+			<-streamB.recvStarted
+			streamB.recvCh <- sampleReq
+			require.Eventually(t, func() bool { return h2.getCalls() == 1 }, 2*time.Second, 5*time.Millisecond)
+
+			// Release stale Stream A -> MUST be rejected without closing B or wiping B's watermark!
+			close(releaseA)
+			errA := <-errChA
+			require.Error(t, errA)
+			require.Equal(t, 0, h1.getCalls())
+
+			// B MUST still be alive and syncing.
+			streamB.recvCh <- sampleReq
+			require.Eventually(t, func() bool { return h2.getCalls() == 2 }, 2*time.Second, 5*time.Millisecond)
+
+			// B's (epoch=20, seq=1) watermark MUST still be intact: older epoch=10 stream on newTerm is rejected.
+			errOlderEpoch := server.SyncQueryView(newTestSyncQueryViewServerStream(newCtx(tc.newTerm, 10, 99)))
+			require.Equal(t, codes.Aborted, grpcstatus.Code(errOlderEpoch))
+
+			close(streamB.recvCh)
+			require.NoError(t, <-errChB)
+		})
+	}
+}
+
+func TestPChannelViewSyncServerCleansUpEntryWhenWALUnavailable(t *testing.T) {
+	newCtx := func(term int64, epoch, seq uint64) context.Context {
+		out := worknodehandler.EncodeQueryViewPChannelToOutgoingContext(context.Background(), types.PChannelInfo{
+			Name:       "p0",
+			Term:       term,
+			AccessMode: types.AccessModeRW,
+		})
+		out = worknodehandler.EncodeQueryViewSyncStreamToOutgoingContext(out, epoch, seq)
+		md, _ := metadata.FromOutgoingContext(out)
+		return metadata.NewIncomingContext(context.Background(), md)
+	}
+
+	t.Run("wal_unavailable_removes_entry_and_closes_stream", func(t *testing.T) {
+		walDone := make(chan struct{})
+		h := &recordingQueryViewHandler{}
+		server := NewPChannelViewSyncServer(&fakeViewSyncWALManager{
+			wal: &handlerBackedViewSyncWAL{unavailable: walDone, handler: h},
+		})
+		stream := newTestSyncQueryViewServerStream(newCtx(1, 10, 1))
+		errCh := make(chan error, 1)
+		go func() { errCh <- server.SyncQueryView(stream) }()
+		<-stream.recvStarted
+
+		server.mu.Lock()
+		_, exists := server.slots["p0"]
+		server.mu.Unlock()
+		require.True(t, exists)
+
+		close(walDone)
+		select {
+		case resp := <-stream.sendCh:
+			require.NotNil(t, resp.GetClose())
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected close response when WAL becomes unavailable")
+		}
+		close(stream.recvCh)
+		require.NoError(t, <-errCh)
+
+		require.Eventually(t, func() bool {
+			server.mu.Lock()
+			defer server.mu.Unlock()
+			_, ok := server.slots["p0"]
+			return !ok
+		}, 2*time.Second, 5*time.Millisecond)
+	})
+
+	t.Run("delayed_cleanup_of_old_entry_does_not_remove_replacement", func(t *testing.T) {
+		wal1Done := make(chan struct{})
+		t.Cleanup(func() { close(wal1Done) })
+		wal2Done := make(chan struct{})
+		t.Cleanup(func() { close(wal2Done) })
+
+		h1 := &recordingQueryViewHandler{}
+		h2 := &recordingQueryViewHandler{}
+		wal1 := &handlerBackedViewSyncWAL{unavailable: wal1Done, handler: h1}
+		wal2 := &handlerBackedViewSyncWAL{unavailable: wal2Done, handler: h2}
+		mgr := &dynamicViewSyncWALManager{current: wal1, term: 1}
+		server := NewPChannelViewSyncServer(mgr)
+
+		// Install E1 on term 1.
+		s1 := newTestSyncQueryViewServerStream(newCtx(1, 10, 1))
+		errCh1 := make(chan error, 1)
+		go func() { errCh1 <- server.SyncQueryView(s1) }()
+		<-s1.recvStarted
+
+		slot := server.acquireSlot("p0")
+		slot.mu.Lock()
+		oldEntry := slot.entry
+		slot.mu.Unlock()
+		require.NotNil(t, oldEntry)
+		server.releaseSlot("p0", slot)
+
+		// Rotate to E2 on term 2.
+		mgr.mu.Lock()
+		mgr.current = wal2
+		mgr.term = 2
+		mgr.mu.Unlock()
+		s2 := newTestSyncQueryViewServerStream(newCtx(2, 20, 1))
+		errCh2 := make(chan error, 1)
+		go func() { errCh2 <- server.SyncQueryView(s2) }()
+		<-s2.recvStarted
+		close(s1.recvCh)
+		require.NoError(t, <-errCh1)
+
+		// Simulate delayed cleanup of E1 firing AFTER E2 replaced it.
+		server.removeEntryIfSame(slot, oldEntry)
+
+		slot.mu.Lock()
+		curEntry := slot.entry
+		slot.mu.Unlock()
+		require.NotNil(t, curEntry)
+		require.NotSame(t, oldEntry, curEntry, "delayed cleanup of E1 must NOT delete replacement E2")
+		require.EqualValues(t, 2, curEntry.term)
+
+		// E2's active stream must remain usable.
+		close(s2.recvCh)
+		require.NoError(t, <-errCh2)
 	})
 }
