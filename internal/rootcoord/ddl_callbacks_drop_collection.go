@@ -78,7 +78,6 @@ func (c *DDLCallback) dropCollectionV1AckCallback(ctx context.Context, result me
 			return err
 		}
 	}
-	dropTicks := make(map[string]uint64, len(result.Results))
 	for vchannel, result := range result.Results {
 		collectionID := msg.Header().CollectionId
 		if funcutil.IsControlChannel(vchannel) {
@@ -160,10 +159,9 @@ func (c *DDLCallback) dropCollectionV1AckCallback(ctx context.Context, result me
 		if err := merr.CheckRPCCall(resp, err); err != nil {
 			return merr.Wrap(err, "failed to drop virtual channel")
 		}
-		dropTicks[vchannel] = result.TimeTick
 	}
 	if c.splitCoordinator != nil {
-		if err := c.splitCoordinator.CompleteDroppedShardSplit(ctx, header.CollectionId, dropTicks); err != nil {
+		if err := c.splitCoordinator.CompleteDroppedShardSplit(ctx, header.CollectionId); err != nil {
 			return err
 		}
 	}

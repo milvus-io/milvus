@@ -308,7 +308,12 @@ func (f *splitSourceFollower) shouldForwardLocked(msg message.ImmutableMessage) 
 	}
 }
 
-func (q *ReplicaQueries) updateSplitSourceLocked(ch *queryChannel, req *snview.AcquireResource) {
+func (q *ReplicaQueries) updateSplitSource(ch *queryChannel, req *snview.AcquireResource) {
+	var toClose *splitSourceFollower
+	var toUpdate *splitSourceFollower
+	var switchTick uint64
+
+	ch.splitMu.Lock()
 	dv := req.Key.QueryViewVersion.DataVersion
 	if len(req.SealedSegmentIDs) > 0 {
 		if ch.sealedBySplitView == nil {
@@ -323,41 +328,90 @@ func (q *ReplicaQueries) updateSplitSourceLocked(ch *queryChannel, req *snview.A
 	ss := req.Meta.GetSplitSource()
 	if ss == nil || ss.GetParentVchannel() == "" {
 		ch.splitSource = nil
-		if ch.splitFollower != nil {
-			old := ch.splitFollower
+		if ch.splitFollower != nil && ch.latestSwitchTick == 0 {
+			toClose = ch.splitFollower
 			ch.splitFollower = nil
-			go old.Close()
 		}
+	} else {
+		if ch.splitSource != nil && ch.splitSource.GetParentVchannel() != ss.GetParentVchannel() {
+			ch.latestSwitchTick = 0
+		}
+		ch.splitSource = proto.CloneOf(ss)
+		if ss.GetSwitchTimetick() > ch.latestSwitchTick {
+			ch.latestSwitchTick = ss.GetSwitchTimetick()
+		}
+		if ch.splitFollower != nil && ch.latestSwitchTick > 0 {
+			toUpdate = ch.splitFollower
+			switchTick = ch.latestSwitchTick
+		}
+	}
+	ch.splitMu.Unlock()
+
+	if toClose != nil {
+		go toClose.Close()
+	}
+	if toUpdate != nil {
+		toUpdate.SetSwitchTimeTick(switchTick)
+	}
+}
+
+// startSplitSourceFollower launches (or restarts after a failed runtime
+// Initialize attempt) the cross-PChannel source WAL follower right after
+// install(view) installs the QueryRuntime in queryRuntimePreparing state, so
+// startup events emitted before Initialize finishes are buffered in
+// QueryRuntime.pending rather than dropped while m.runtime is nil.
+func (q *ReplicaQueries) startSplitSourceFollower(meta *viewpb.QueryViewMeta) {
+	ch, _ := q.active.Get(meta.GetVchannel())
+	if ch == nil {
 		return
 	}
-	ch.splitSource = proto.CloneOf(ss)
-	if ch.splitFollower == nil {
+	var observe func(context.Context, walview.VChannelResourceEvent)
+	if ch.resources != nil {
+		var ok bool
+		observe, ok = ch.resources.CurrentObserver()
+		if !ok {
+			ch.splitMu.Lock()
+			old := ch.splitFollower
+			ch.splitFollower = nil
+			ch.splitMu.Unlock()
+			if old != nil {
+				old.Close()
+			}
+			return
+		}
+	}
+	ss := meta.GetSplitSource()
+	ch.splitMu.Lock()
+	old := ch.splitFollower
+	ch.splitFollower = nil
+	if ss != nil && ss.GetParentVchannel() != "" {
+		switchTick := max(ss.GetSwitchTimetick(), ch.latestSwitchTick)
 		ch.splitFollower = newSplitSourceFollower(
 			q.ctx,
 			ss.GetParentVchannel(),
-			req.Meta.GetVchannel(),
+			meta.GetVchannel(),
 			ss.GetGrowingStartAfterTimetick(),
-			ss.GetSwitchTimetick(),
-			func(ctx context.Context, ev walview.VChannelResourceEvent) {
-				ch.resources.ObserveEvent(ctx, ev)
-			},
+			switchTick,
+			observe,
 			q.splitSourceScanner,
 		)
-	} else if ss.GetSwitchTimetick() > 0 {
-		ch.splitFollower.SetSwitchTimeTick(ss.GetSwitchTimetick())
+	}
+	ch.splitMu.Unlock()
+	if old != nil {
+		old.Close()
 	}
 }
 
 func (q *ReplicaQueries) waitSplitSourceSwitch(ctx context.Context, vc string) error {
-	q.mu.Lock()
 	ch, _ := q.active.Get(vc)
 	var follower *splitSourceFollower
 	var switchTick uint64
 	if ch != nil {
+		ch.splitMu.Lock()
 		follower = ch.splitFollower
-		switchTick = ch.splitSource.GetSwitchTimetick()
+		switchTick = max(ch.splitSource.GetSwitchTimetick(), ch.latestSwitchTick)
+		ch.splitMu.Unlock()
 	}
-	q.mu.Unlock()
 	if follower != nil && switchTick > 0 {
 		return follower.WaitSwitch(ctx)
 	}
@@ -370,17 +424,17 @@ func (q *ReplicaQueries) syncSplitSourceSeals(
 	after, required int64,
 	enqueue func(walview.VChannelResourceEvent) bool,
 ) error {
-	q.mu.Lock()
 	ch, _ := q.active.Get(vc)
 	var parentVC string
 	var sealedByView map[int64]qviews.DataVersion
 	if ch != nil {
+		ch.splitMu.Lock()
 		parentVC = ch.splitSource.GetParentVchannel()
 		if len(ch.sealedBySplitView) > 0 {
 			sealedByView = maps.Clone(ch.sealedBySplitView)
 		}
+		ch.splitMu.Unlock()
 	}
-	q.mu.Unlock()
 
 	if parentVC == "" && len(sealedByView) == 0 {
 		return nil
@@ -455,13 +509,15 @@ func (q *ReplicaQueries) captureSplitParent(
 	if err != nil {
 		return nil, err
 	}
-	q.mu.Lock()
 	ch, _ := q.active.Get(meta.GetVchannel())
 	var sealedByView map[int64]qviews.DataVersion
-	if ch != nil && len(ch.sealedBySplitView) > 0 {
-		sealedByView = maps.Clone(ch.sealedBySplitView)
+	if ch != nil {
+		ch.splitMu.Lock()
+		if len(ch.sealedBySplitView) > 0 {
+			sealedByView = maps.Clone(ch.sealedBySplitView)
+		}
+		ch.splitMu.Unlock()
 	}
-	q.mu.Unlock()
 
 	version := qviews.FromProtoDataVersion(meta.GetVersion().GetDataVersion())
 	hasUnsealedParent := false

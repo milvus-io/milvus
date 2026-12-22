@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -38,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
+	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 )
 
 type fakeSplitCloser struct {
@@ -188,13 +190,14 @@ func TestReplicaQueriesSplitSourceCaptureAndSeals(t *testing.T) {
 		Version:      &viewpb.QueryViewVersion{DataVersion: dv2.IntoProto(), QueryVersion: 1},
 		SplitSource:  &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 10, SwitchTimetick: 50},
 	}
-	q.mu.Lock()
-	q.updateSplitSourceLocked(ch, &snview.AcquireResource{
+	q.updateSplitSource(ch, &snview.AcquireResource{
 		Key:              qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv2, QueryVersion: 1}},
 		Meta:             meta,
 		SealedSegmentIDs: []int64{502},
 	})
-	q.mu.Unlock()
+	require.Nil(t, ch.splitFollower, "follower must not start before runtime installation")
+	q.startSplitSourceFollower(meta)
+	require.NotNil(t, ch.splitFollower)
 
 	require.NoError(t, q.waitSplitSourceSwitch(ctx, t1))
 
@@ -351,7 +354,8 @@ func TestSplitSourceFollowerEdgePathsAndClear(t *testing.T) {
 	sh.Close()
 	require.Equal(t, 1, calls)
 
-	// 5. updateSplitSourceLocked transitions prewarm -> cutover -> nil cleanly.
+	// 5. updateSplitSource defers follower creation until startSplitSourceFollower,
+	// propagates cutover SwitchTimetick, and closes prewarm follower when cleared.
 	q := NewReplicaQueries(ctx, "p1", replica.NewBuffer(0), 0)
 	defer q.Close()
 	q.splitSourceScanner = func(context.Context, string, string, uint64, func(message.ImmutableMessage) bool) (splitSourceCloser, error) {
@@ -359,19 +363,26 @@ func TestSplitSourceFollowerEdgePathsAndClear(t *testing.T) {
 	}
 	ch := &queryChannel{refs: make(map[qviews.QueryViewKey]*snview.AcquireResource)}
 	q.active.Insert("p1_3v1", ch)
-	q.mu.Lock()
-	q.updateSplitSourceLocked(ch, &snview.AcquireResource{
-		Meta: &viewpb.QueryViewMeta{Vchannel: "p1_3v1", SplitSource: &viewpb.SplitSource{ParentVchannel: "p0_3v0", GrowingStartAfterTimetick: 10}},
-	})
+	prewarmMeta := &viewpb.QueryViewMeta{Vchannel: "p1_3v1", SplitSource: &viewpb.SplitSource{ParentVchannel: "p0_3v0", GrowingStartAfterTimetick: 10}}
+	q.updateSplitSource(ch, &snview.AcquireResource{Meta: prewarmMeta})
+	require.Nil(t, ch.splitFollower)
+	q.startSplitSourceFollower(prewarmMeta)
 	require.NotNil(t, ch.splitFollower)
-	q.updateSplitSourceLocked(ch, &snview.AcquireResource{
-		Meta: &viewpb.QueryViewMeta{Vchannel: "p1_3v1", SplitSource: &viewpb.SplitSource{ParentVchannel: "p0_3v0", GrowingStartAfterTimetick: 10, SwitchTimetick: 50}},
-	})
-	q.updateSplitSourceLocked(ch, &snview.AcquireResource{
+	// Clearing before any SwitchTimetick closes the prewarm follower.
+	q.updateSplitSource(ch, &snview.AcquireResource{
 		Meta: &viewpb.QueryViewMeta{Vchannel: "p1_3v1"},
 	})
 	require.Nil(t, ch.splitFollower)
-	q.mu.Unlock()
+	// Propagating SwitchTimetick onto an active follower sets its cutover tick.
+	q.updateSplitSource(ch, &snview.AcquireResource{Meta: prewarmMeta})
+	q.startSplitSourceFollower(prewarmMeta)
+	require.NotNil(t, ch.splitFollower)
+	q.updateSplitSource(ch, &snview.AcquireResource{
+		Meta: &viewpb.QueryViewMeta{Vchannel: "p1_3v1", SplitSource: &viewpb.SplitSource{ParentVchannel: "p0_3v0", GrowingStartAfterTimetick: 10, SwitchTimetick: 50}},
+	})
+	ch.splitFollower.mu.Lock()
+	require.EqualValues(t, 50, ch.splitFollower.switchTick)
+	ch.splitFollower.mu.Unlock()
 
 	// 6. chainedTransformLogStream nil edge cases and Done/Error delegation.
 	tgt := &fakeTLStream{done: make(chan struct{})}
@@ -391,4 +402,199 @@ func TestSplitSourceFollowerEdgePathsAndClear(t *testing.T) {
 	}, captureGrowing, func(walview.VChannelWALView) {})
 	require.NoError(t, err)
 	require.False(t, handled)
+}
+
+type splitTestRuntimeBuilder struct {
+	build func() queryresource.QueryRuntimeModule
+}
+
+func (b splitTestRuntimeBuilder) NewRuntime() (queryresource.QueryRuntimeModule, error) {
+	return b.build(), nil
+}
+
+type splitTestRuntimeModule struct {
+	prepare func(context.Context, walview.VChannelWALView) error
+	apply   func(walview.VChannelResourceEvent)
+}
+
+func (m *splitTestRuntimeModule) Prepare(ctx context.Context, v walview.VChannelWALView) error {
+	return m.prepare(ctx, v)
+}
+
+func (m *splitTestRuntimeModule) ApplyLiveEvent(_ context.Context, ev walview.VChannelResourceEvent) error {
+	if m.apply != nil {
+		m.apply(ev)
+	}
+	return nil
+}
+
+func (m *splitTestRuntimeModule) Advance(qviews.DataVersion) {}
+func (m *splitTestRuntimeModule) Close()                     {}
+
+func TestSplitSourceFollowerStartupBufferingAndRetryRescan(t *testing.T) {
+	ctx := t.Context()
+	srcVC := "p0_77v0"
+	t1 := "p1_77v1"
+	id := rmq.NewRmqID(1)
+
+	mkCreate := func(segID int64, ts uint64) message.ImmutableMessage {
+		return message.NewCreateSegmentMessageBuilderV2().
+			WithVChannel(srcVC).
+			WithHeader(&message.CreateSegmentMessageHeader{CollectionId: 77, PartitionId: 2, SegmentId: segID}).
+			WithBody(&message.CreateSegmentMessageBody{}).
+			WithSplitTarget(&message.SplitTarget{Ordinal: 0, Vchannel: t1}).
+			MustBuildMutable().WithLastConfirmed(id).WithTimeTick(ts).IntoImmutableMessage(id)
+	}
+	mkInsert := func(segID int64, ts uint64) message.ImmutableMessage {
+		return message.NewInsertMessageBuilderV1().
+			WithVChannel(srcVC).
+			WithHeader(&message.InsertMessageHeader{
+				CollectionId: 77,
+				Partitions: []*messagespb.PartitionSegmentAssignment{{
+					PartitionId:       2,
+					SegmentAssignment: &messagespb.SegmentAssignment{SegmentId: segID},
+				}},
+			}).
+			WithBody(&message.InsertRequest{}).
+			WithSplitTarget(&message.SplitTarget{Ordinal: 0, Vchannel: t1}).
+			MustBuildMutable().WithLastConfirmed(id).WithTimeTick(ts).IntoImmutableMessage(id)
+	}
+
+	q := NewReplicaQueries(ctx, "p1", replica.NewBuffer(0), 0)
+	defer q.Close()
+	q.SetWriter(false) // standby replica retries local preparation failures
+
+	var scanAttempts atomic.Int32
+	closer1 := &fakeSplitCloser{}
+	closer2 := &fakeSplitCloser{}
+	handle1Ch := make(chan func(message.ImmutableMessage) bool, 1)
+	handle2Ch := make(chan func(message.ImmutableMessage) bool, 1)
+
+	q.splitSourceScanner = func(_ context.Context, parentPC, parentVC string, startAfter uint64, handle func(message.ImmutableMessage) bool) (splitSourceCloser, error) {
+		require.Equal(t, "p0", parentPC)
+		require.Equal(t, srcVC, parentVC)
+		require.EqualValues(t, 10, startAfter)
+		if scanAttempts.Add(1) == 1 {
+			handle1Ch <- handle
+			return closer1, nil
+		}
+		handle2Ch <- handle
+		return closer2, nil
+	}
+
+	sched := nodescheduler.New(2)
+	defer sched.Close()
+
+	var prepAttempts atomic.Int32
+	prep1Entered := make(chan struct{})
+	prep1Release := make(chan struct{})
+	prep2Entered := make(chan struct{})
+	prep2Release := make(chan struct{})
+
+	var appliedMu sync.Mutex
+	var appliedFrom2 []uint64
+
+	var ch *queryChannel
+	mgr := queryresource.NewManager(queryresource.Config{
+		RetryFailedPreparation: q.RetryFailedPreparation,
+		Scheduler:              sched,
+		Dispatcher:             q.dispatch,
+		CaptureView: func(cctx context.Context, m *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) error {
+			q.events.Lock()
+			defer q.events.Unlock()
+			return q.installReplicaViewLocked(cctx, m, captureGrowing, walview.VChannelWALView{
+				CollectionID: m.GetCollectionId(),
+				VChannel:     m.GetVchannel(),
+			}, install)
+		},
+		Builders: []queryresource.QueryRuntimeModuleBuilder{
+			splitTestRuntimeBuilder{build: func() queryresource.QueryRuntimeModule {
+				attempt := prepAttempts.Add(1)
+				return &splitTestRuntimeModule{
+					prepare: func(pctx context.Context, _ walview.VChannelWALView) error {
+						if attempt == 1 {
+							close(prep1Entered)
+							select {
+							case <-prep1Release:
+							case <-pctx.Done():
+								return pctx.Err()
+							}
+							return nodescheduler.ErrDelay
+						}
+						close(prep2Entered)
+						select {
+						case <-prep2Release:
+							return nil
+						case <-pctx.Done():
+							return pctx.Err()
+						}
+					},
+					apply: func(ev walview.VChannelResourceEvent) {
+						if attempt == 2 && ev.Message != nil {
+							appliedMu.Lock()
+							appliedFrom2 = append(appliedFrom2, ev.Message.TimeTick())
+							appliedMu.Unlock()
+						}
+					},
+				}
+			}},
+		},
+	})
+	ch = &queryChannel{
+		resources: mgr,
+		refs:      make(map[qviews.QueryViewKey]*snview.AcquireResource),
+	}
+	q.active.Insert(t1, ch)
+
+	dv1 := qviews.DataVersion{StreamingVersion: 1}
+	meta := &viewpb.QueryViewMeta{
+		CollectionId: 77,
+		Vchannel:     t1,
+		Version:      &viewpb.QueryViewVersion{DataVersion: dv1.IntoProto(), QueryVersion: 1},
+		SplitSource:  &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 10},
+	}
+	ready := make(chan struct{})
+	req := snview.AcquireResource{
+		Key:     qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv1, QueryVersion: 1}},
+		Meta:    meta,
+		OnReady: func() { close(ready) },
+	}
+
+	// updateSplitSource alone must NOT launch a follower before runtime installation.
+	q.updateSplitSource(ch, &req)
+	require.Zero(t, scanAttempts.Load())
+
+	// Acquire triggers build attempt #1 -> installReplicaViewLocked -> follower #1.
+	require.True(t, mgr.TryAcquireLocked(req, nil))
+	<-prep1Entered
+	h1 := <-handle1Ch
+	require.True(t, h1(mkCreate(101, 20)))
+	close(prep1Release) // fail attempt #1 so QueryRuntime #1 closes and retries
+
+	// Attempt #2 closes follower #1 and opens follower #2 rescanning from startAfter=10.
+	<-prep2Entered
+	h2 := <-handle2Ch
+	require.True(t, closer1.closed.Load(), "failed runtime attempt must close stale follower before retry")
+
+	// Even if a late/stale callback from attempt #1 had fired, CurrentObserver bound
+	// follower #1 to closed runtime #1; meanwhile follower #2 emits startup messages
+	// BEFORE Prepare #2 finishes, and QueryRuntime #2 buffers them without dropping.
+	require.False(t, h1(mkInsert(101, 99)))
+	require.True(t, h2(mkCreate(101, 20)))
+	require.True(t, h2(mkInsert(101, 25)))
+	close(prep2Release)
+
+	select {
+	case <-ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for QueryRuntime readiness after retry")
+	}
+	require.Eventually(t, func() bool {
+		appliedMu.Lock()
+		defer appliedMu.Unlock()
+		return len(appliedFrom2) == 2
+	}, 2*time.Second, time.Millisecond)
+	appliedMu.Lock()
+	require.Equal(t, []uint64{20, 25}, appliedFrom2)
+	appliedMu.Unlock()
 }

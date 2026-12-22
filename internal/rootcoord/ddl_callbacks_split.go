@@ -2,9 +2,6 @@ package rootcoord
 
 import (
 	"context"
-	"slices"
-
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
@@ -22,12 +19,17 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+const (
+	shardSplitRoutingPrepare = datapb.ShardSplitTaskState_ShardSplitPreparing
+	shardSplitRoutingSwitch  = datapb.ShardSplitTaskState_ShardSplitDraining
+	shardSplitRoutingRetire  = datapb.ShardSplitTaskState_ShardSplitRetiringSource
+)
+
 type SplitCoordinator interface {
 	ObserveShardSplitAck(context.Context, message.BasicMessage, uint64) error
 	CheckShardSplitOperation(context.Context, int64, string) error
-	CheckSplitActivation(context.Context, int64, int64) error
 	BeginDroppedShardSplit(context.Context, int64) error
-	CompleteDroppedShardSplit(context.Context, int64, map[string]uint64) error
+	CompleteDroppedShardSplit(context.Context, int64) error
 }
 
 func (c *Core) SetSplitCoordinator(coord SplitCoordinator) { c.splitCoordinator = coord }
@@ -61,10 +63,18 @@ func (b *splitAdmissionBroadcast) Broadcast(ctx context.Context, msg message.Bro
 	return b.BroadcastAPI.Broadcast(ctx, msg)
 }
 
-// ApplySplitRouting commits only the routing projection of a collection. DDL
-// broadcast locks serialize overlapping splits; other collection fields may
-// have changed since DataCoord constructed the image.
-func (mt *MetaTable) ApplySplitRouting(ctx context.Context, collectionID int64, source string, image *etcdpb.ShardRoutingImage, ts uint64) (*metacache.CollectionInfo, error) {
+// ApplySplitRouting deterministically transitions only the routing projection of
+// a collection from (op, source, targets). DDL broadcast locks serialize
+// overlapping splits; concurrent schema/property fields on the collection are
+// preserved without carrying a full routing post-image in WAL message bodies.
+func (mt *MetaTable) ApplySplitRouting(
+	ctx context.Context,
+	collectionID int64,
+	op datapb.ShardSplitTaskState,
+	source string,
+	targets []string,
+	ts uint64,
+) (*metacache.CollectionInfo, error) {
 	var oldView, newView *metacache.CollectionInfo
 	defer func() {
 		if newView.IsCreated() {
@@ -79,7 +89,51 @@ func (mt *MetaTable) ApplySplitRouting(ctx context.Context, collectionID int64, 
 	}
 	previous, _ := mt.collViews.Get(collectionID)
 	next := coll.Clone()
-	if image == nil {
+
+	switch op {
+	case shardSplitRoutingPrepare:
+		if len(targets) != 2 {
+			return nil, merr.WrapErrDataIntegrityMsg("PrepareShardSplit requires 2 target channels, got %d", len(targets))
+		}
+		nextChannels, nextPChannels, nextInfos, nextModulus, changed, err := routing.ApplyPrepare(
+			coll.VirtualChannelNames,
+			coll.PhysicalChannelNames,
+			coll.MarshalShardInfos(),
+			coll.ShardModulus,
+			source,
+			[2]string{targets[0], targets[1]},
+		)
+		if err != nil {
+			return nil, err
+		}
+		if !changed {
+			return previous, nil
+		}
+		next.VirtualChannelNames = nextChannels
+		next.PhysicalChannelNames = nextPChannels
+		next.ShardModulus = nextModulus
+		next.ShardInfos = model.UnmarshalShardInfos(nextChannels, nextPChannels, nextInfos)
+		next.ShardsNum = int32(len(routing.PublishedReadVChannels(nextChannels, nextInfos)))
+	case shardSplitRoutingSwitch:
+		if len(targets) != 2 {
+			return nil, merr.WrapErrDataIntegrityMsg("SwitchShardSplit requires 2 target channels, got %d", len(targets))
+		}
+		nextInfos, changed, err := routing.ApplySwitch(
+			coll.VirtualChannelNames,
+			coll.MarshalShardInfos(),
+			coll.ShardModulus,
+			source,
+			[2]string{targets[0], targets[1]},
+		)
+		if err != nil {
+			return nil, err
+		}
+		if !changed {
+			return previous, nil
+		}
+		next.ShardInfos = model.UnmarshalShardInfos(coll.VirtualChannelNames, coll.PhysicalChannelNames, nextInfos)
+		next.ShardsNum = int32(len(routing.PublishedReadVChannels(coll.VirtualChannelNames, nextInfos)))
+	case shardSplitRoutingRetire:
 		shard := next.ShardInfos[source]
 		if shard == nil {
 			return nil, merr.WrapErrDataIntegrityMsg("retiring unknown shard %s", source)
@@ -91,38 +145,17 @@ func (mt *MetaTable) ApplySplitRouting(ctx context.Context, collectionID int64, 
 			return nil, merr.WrapErrDataIntegrityMsg("retiring shard %s in state %s", source, shard.State)
 		}
 		shard.State = etcdpb.ShardState_ShardRetired
-	} else {
-		if len(image.VirtualChannelNames) != len(image.PhysicalChannelNames) {
-			return nil, merr.WrapErrDataIntegrityMsg("split routing channel counts differ")
-		}
-		if _, err := routing.Compile(image.VirtualChannelNames, image.ShardInfos, image.ShardModulus); err != nil {
-			return nil, err
-		}
-		// The allocator and read generation never regress.
-		if image.NextVchannelIndex < coll.NextVChannelIndex || image.PublishedShardTopology.GetReadShardEpoch() < coll.PublishedShardTopology.GetReadShardEpoch() {
-			return previous, nil
-		}
-		next.ShardInfos = model.UnmarshalShardInfos(image.VirtualChannelNames, image.PhysicalChannelNames, image.ShardInfos)
-		before, after := coll.ShardInfos[source], next.ShardInfos[source]
-		if before != nil && after != nil && (before.State == etcdpb.ShardState_ShardRetired && after.State != before.State || before.State == etcdpb.ShardState_ShardNormal && after.State == etcdpb.ShardState_ShardSplitSourcePreparing && coll.NextVChannelIndex == image.NextVchannelIndex) {
-			return previous, nil
-		}
-		next.VirtualChannelNames = slices.Clone(image.VirtualChannelNames)
-		next.PhysicalChannelNames = slices.Clone(image.PhysicalChannelNames)
-		next.ShardModulus = image.ShardModulus
-		next.NextVChannelIndex = image.NextVchannelIndex
-		next.PublishedShardTopology = proto.CloneOf(image.PublishedShardTopology)
-		if next.PublishedShardTopology != nil {
-			next.ShardsNum = int32(len(next.PublishedShardTopology.ReadVchannels))
-		}
+	default:
+		return nil, merr.WrapErrDataIntegrityMsg("unknown split routing operation %d", op)
 	}
+
 	next.UpdateTimestamp = max(ts, coll.UpdateTimestamp)
 	ctx = contextutil.WithTenantID(ctx, Params.CommonCfg.ClusterName.GetValue())
 	if err := mt.catalog.AlterCollection(ctx, coll, next, metastore.MODIFY, next.UpdateTimestamp, false); err != nil {
 		return nil, err
 	}
 	stats := channel.StaticPChannelStatsManager.MustGet()
-	if image == nil {
+	if op == shardSplitRoutingRetire {
 		stats.RemoveVChannel(source)
 	} else {
 		beforeChannels := typeutil.NewSet(coll.VirtualChannelNames...)
@@ -144,8 +177,24 @@ func (mt *MetaTable) ApplySplitRouting(ctx context.Context, collectionID int64, 
 	return newView, nil
 }
 
-func (c *DDLCallback) applySplitAck(ctx context.Context, msg message.BasicMessage, id int64, source string, image *etcdpb.ShardRoutingImage, ts, ackTick uint64) error {
-	coll, err := c.meta.ApplySplitRouting(ctx, id, source, image, ts)
+// applySplitAck commits the collection routing transition and invalidates proxy
+// caches BEFORE forwarding the ACK to DataCoord. On SwitchShardSplit, once
+// ObserveShardSplitAck advances the split task into Draining, DataCoord may
+// immediately release S's QueryViews and retire S once residual segments drain.
+// Publishing (T1, T2) in RootCoord first ensures readers observing S's read
+// fence immediately discover (T1, T2), while any read routed to T1/T2 before
+// ObserveShardSplitAck promotes their standby QueryViews waits on
+// replicaRoute.nextReplica without burning shard retry budgets.
+func (c *DDLCallback) applySplitAck(
+	ctx context.Context,
+	msg message.BasicMessage,
+	id int64,
+	op datapb.ShardSplitTaskState,
+	source string,
+	targets []string,
+	ts, ackTick uint64,
+) error {
+	coll, err := c.meta.ApplySplitRouting(ctx, id, op, source, targets, ts)
 	if err != nil || coll == nil {
 		return err
 	}
@@ -161,12 +210,11 @@ func (c *DDLCallback) applySplitAck(ctx context.Context, msg message.BasicMessag
 
 func (c *DDLCallback) prepareShardSplitV2AckCallback(ctx context.Context, r message.BroadcastResultPrepareShardSplitMessageV2) error {
 	h := r.Message.Header()
-	tick := r.Results[h.SourceVchannel].TimeTick
-	image := r.Message.MustBody().GetRoutingPostImage()
-	if image == nil {
-		return merr.WrapErrDataIntegrityMsg("missing PrepareShardSplit routing image")
+	if len(h.TargetVchannels) != 2 || r.Results[h.SourceVchannel] == nil {
+		return merr.WrapErrDataIntegrityMsg("incomplete PrepareShardSplit ACK for collection %d", h.CollectionId)
 	}
-	return c.applySplitAck(ctx, r.Message, h.CollectionId, h.SourceVchannel, image, r.GetMaxTimeTick(), tick)
+	tick := r.Results[h.SourceVchannel].TimeTick
+	return c.applySplitAck(ctx, r.Message, h.CollectionId, shardSplitRoutingPrepare, h.SourceVchannel, h.TargetVchannels, r.GetMaxTimeTick(), tick)
 }
 
 func (c *DDLCallback) switchShardSplitV2AckCallback(ctx context.Context, r message.BroadcastResultSwitchShardSplitMessageV2) error {
@@ -181,30 +229,17 @@ func (c *DDLCallback) switchShardSplitV2AckCallback(ctx context.Context, r messa
 		switchTick = h.GetSwitchTimeTick()
 	}
 	tick := r.GetMaxTimeTick()
-	for _, channel := range h.TargetVchannels {
-		ack := r.Results[channel]
-		if channel == h.SourceVchannel || ack == nil {
-			return merr.WrapErrDataIntegrityMsg("missing SwitchShardSplit target ACK for %s", channel)
+	for _, ch := range h.TargetVchannels {
+		ack := r.Results[ch]
+		if ch == h.SourceVchannel || ack == nil {
+			return merr.WrapErrDataIntegrityMsg("missing SwitchShardSplit target ACK for %s", ch)
 		}
 		tick = min(tick, ack.TimeTick)
 	}
 	if switchTick == 0 || tick <= switchTick {
 		return merr.WrapErrDataIntegrityMsg("SwitchShardSplit target tick %d does not follow source switch tick %d", tick, switchTick)
 	}
-	image := proto.CloneOf(r.Message.MustBody().GetRoutingPostImage())
-	if image == nil {
-		return merr.WrapErrDataIntegrityMsg("missing SwitchShardSplit routing image")
-	}
-	for i, name := range image.VirtualChannelNames {
-		if name == h.SourceVchannel && i < len(image.ShardInfos) {
-			image.ShardInfos[i].SwitchTimeTick = switchTick
-			break
-		}
-	}
-	if err := c.splitCoordinator.CheckSplitActivation(ctx, h.CollectionId, h.SplitTaskId); err != nil {
-		return err
-	}
-	return c.applySplitAck(ctx, r.Message, h.CollectionId, h.SourceVchannel, image, r.GetMaxTimeTick(), tick)
+	return c.applySplitAck(ctx, r.Message, h.CollectionId, shardSplitRoutingSwitch, h.SourceVchannel, h.TargetVchannels, r.GetMaxTimeTick(), tick)
 }
 
 // DataCoord calls this only after the local source WAL persists its terminal
@@ -214,7 +249,7 @@ func (c *Core) PublishRetiredSplitShard(ctx context.Context, t *datapb.ShardSpli
 	if err != nil {
 		return err
 	}
-	coll, err := c.meta.ApplySplitRouting(ctx, t.CollectionId, t.SourceVchannel, nil, ts)
+	coll, err := c.meta.ApplySplitRouting(ctx, t.CollectionId, shardSplitRoutingRetire, t.SourceVchannel, nil, ts)
 	if err != nil || coll == nil {
 		return err
 	}
