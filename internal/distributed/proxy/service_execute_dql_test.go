@@ -466,6 +466,10 @@ func TestExecuteDQLGRPCSearchEntry(t *testing.T) {
 		require.ErrorIs(t, merr.Error(response.GetResults()[i].GetStatus()), merr.ErrParameterInvalid, "item %d", i)
 		require.Nil(t, response.GetResults()[i].GetResult())
 	}
+	// Both an empty int array and an unset ID field must take the primary-key path.
+	for _, i := range []int{7, 12} {
+		require.Contains(t, response.GetResults()[i].GetStatus().GetReason(), "at least one ID", "item %d", i)
+	}
 	require.Len(t, charges, 3)
 	require.Equal(t, charge{11, map[int64][]int64{101: {1001}}, 2}, <-charges)
 	require.Equal(t, charge{12, map[int64][]int64{102: {1002}}, 3}, <-charges)

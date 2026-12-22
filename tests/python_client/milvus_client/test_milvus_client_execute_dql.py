@@ -118,6 +118,7 @@ def targets(request, clients):
         wait_for_sealed(client, name, 0 if request.param == "growing" else 256)
         if request.param != "sealed":
             sentinel = start if request.param == "growing" else start + 300
+            assert client.query(name, filter=f"id == {sentinel}", output_fields=["id"]) == [{"id": sentinel}]
             assert not client.query(name, filter=f"id == {sentinel}", ignore_growing=True)
     return name, db, request.param
 
@@ -126,6 +127,7 @@ def targets(request, clients):
 def docs(request, clients):
     name = cf.gen_unique_str("execute_dql_sealed")
     create_target(request, clients[0], name, 1000)
+    wait_for_sealed(clients[0], name, 256)
     return name
 
 
@@ -155,7 +157,10 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
 
     @pytest.mark.tags(CaseLabel.L0)
     async def test_ordered_mixed_searches(self, api, targets):
-        """A01/B01/S01: route each item independently and preserve duplicate and empty results."""
+        """A01/B01/S01. Preserve input order across databases.
+        1. Mix two query vectors, a DB override, an empty filter result and a repeated request.
+        2. Check each ID group, L2 scores, source and the extra growing row in mixed mode.
+        """
         name, db, state = targets
         first = search(name, data=[[0.2, 0.0], [7.3, 0.0]], output_fields=["source"])
         batch = [first, search(name, db_name=db, limit=1), search(name, filter="id < 0"), first]
@@ -173,9 +178,21 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
         if state == "mixed":
             assert ids(results[4]) == [[1300]]
 
-    @pytest.mark.tags(CaseLabel.L0)
+    @pytest.mark.parametrize(
+        "targets",
+        [
+            pytest.param("growing", marks=pytest.mark.tags(CaseLabel.L2)),
+            pytest.param("sealed", marks=pytest.mark.tags(CaseLabel.L0)),
+            pytest.param("mixed", marks=pytest.mark.tags(CaseLabel.L2)),
+        ],
+        indirect=True,
+        scope="module",
+    )
     async def test_independent_parameters(self, api, targets):
-        """F01: template values, offset, rounding and projections belong to one item."""
+        """F01. Keep search parameters local to each item.
+        1. Use opposite parity filters with distinct offsets, limits, rounding and projections.
+        2. Expect ID 1000 with tag only and IDs 1003 and 1005 with title only.
+        """
         name, _, _ = targets
         queries = [
             search(
@@ -199,7 +216,10 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
 
     @pytest.mark.tags(CaseLabel.L1)
     async def test_filter_and_output_isolation(self, api, targets):
-        """F02/F03/N09: compare independent predicates and projections around a bad expression."""
+        """F02/F03/N09. Isolate predicates and output fields.
+        1. Put an invalid expression between JSON and array predicates.
+        2. Check error 1100 in the middle and exact IDs, nulls and vectors on the valid items.
+        """
         name, _, _ = targets
         reqs = [
             search(name, filter='meta["row"] == 2', output_fields=["labels", "v", "title", "source"]),
@@ -213,15 +233,29 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
         assert ids(b) == [[1002, 1003]]
 
 
-@pytest.mark.asyncio
+# The ordered batch already exercises both clients at L0.
+sync_smoke_async_nightly = pytest.mark.parametrize(
+    "api",
+    [
+        pytest.param("sync", marks=pytest.mark.tags(CaseLabel.L0)),
+        pytest.param("async", marks=pytest.mark.tags(CaseLabel.L2)),
+    ],
+    indirect=True,
+)
+
+
 class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
-    """When to add tests here: use docs for SDK validation and immutable result checks."""
+    """Read-only API checks sharing a collection after sealed segment handoff."""
 
     skip_global_role_cleanup = True
 
-    @pytest.mark.tags(CaseLabel.L0)
+    @sync_smoke_async_nightly
+    @pytest.mark.asyncio
     async def test_mixed_results(self, api, docs):
-        """A02: distinguish unsuccessful items from successful empty results."""
+        """A02. Distinguish an error from an empty result.
+        1. Search a valid target, a missing target and a filter matching nothing.
+        2. Expect ordered IDs, error 100 and a successful empty group respectively.
+        """
         valid = search(docs)
         missing = search(docs + "_missing")
         a, b, c = await execute(api, [valid, missing, search(docs, filter="id < 0")])
@@ -230,8 +264,12 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         assert ids(c) == [[]]
 
     @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.asyncio
     async def test_all_failed_and_recovery(self, api, docs):
-        """S07/S08: preserve positions, partial precision and subsequent client usability."""
+        """S07/S08. Preserve the client after item failures.
+        1. Mix precisions around a missing target, then fail all items and retry.
+        2. Check the rounded distances, both error positions and the recovered IDs.
+        """
         valid = search(docs)
         missing = search(docs + "_missing")
         rounded = search(docs, limit=1, round_decimal=1, output_fields=["tag"])
@@ -248,9 +286,13 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
             assert_failed(item, 100, docs + "_missing")
         assert ids((await execute(api, [valid]))[0]) == [[1000, 1001]]
 
-    @pytest.mark.tags(CaseLabel.L0)
+    @sync_smoke_async_nightly
+    @pytest.mark.asyncio
     async def test_zero_budget(self, api, docs):
-        """T01: an explicit zero budget expires every item, unlike an omitted timeout."""
+        """T01. Enforce a zero execution budget.
+        1. Send the same two requests with zero and positive timeouts.
+        2. Expect two deadline errors followed by both complete ID groups.
+        """
         requests = [search(docs), search(docs, limit=1)]
         expired = await execute(api, requests, timeout=0, max_concurrency=1)
         assert len(expired) == 2
@@ -259,8 +301,12 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         assert [ids(item) for item in await execute(api, requests, timeout=30)] == [[[1000, 1001]], [[1000]]]
 
     @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.asyncio
     async def test_unsupported_request_types(self, api, docs):
-        """S02/N04/N07/N11: reject invalid descriptors before delivering a partial list."""
+        """S02/N04/N07/N11. Reject invalid descriptors before dispatch.
+        1. Exercise constructor arguments, unsupported request types and conflicting batch options.
+        2. Check the exception type and cause, then reuse the original valid request twice.
+        """
         valid = search(docs)
         # SearchRequest validates individual fields at construction, before batch preparation.
         with pytest.raises(TypeError, match="abstract"):
@@ -292,8 +338,12 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         assert [ids(item) for item in await execute(api, [valid, valid])] == [[[1000, 1001]]] * 2
 
     @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.asyncio
     async def test_pk_order_and_invalid_ids(self, api, docs):
-        """B05/N13/N14: reverse primary keys must survive the internal vector lookup."""
+        """B05/N13/N14. Preserve input order during primary-key lookup.
+        1. Mix reversed, duplicate and missing keys with a vector search.
+        2. Check one match per reversed ID, two specific errors and an unaffected final search.
+        """
 
         def pk(*values):
             return pymilvus.SearchRequest(docs, ids=list(values), anns_field="v", limit=1)
@@ -307,8 +357,12 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         assert ids(tail) == [[1000, 1001]]
 
     @pytest.mark.tags(CaseLabel.L2)
+    @pytest.mark.asyncio
     async def test_batch_boundaries(self, api, docs):
-        """S06/N08: validate unsigned concurrency and nonnegative finite timeout boundaries."""
+        """S06/N08. Validate concurrency and execution budgets.
+        1. Submit invalid numbers, both uint32 extremes and a sub-millisecond timeout.
+        2. Check rejection reasons and require either the exact hit or a deadline for the tiny budget.
+        """
         q = [search(docs, limit=1)]
         for bad, reason in ((-1, "4294967295"), (True, "bool"), (1.5, "float"), ("1", "str"), (2**32, "4294967295")):
             with pytest.raises(ParamError, match=f"max_concurrency.*{reason}"):
@@ -331,8 +385,12 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
             assert_failed(item, 10001, "deadline")
 
     @pytest.mark.tags(CaseLabel.L2)
+    @pytest.mark.asyncio
     async def test_no_global_pagination(self, api, docs):
-        """N15: top-level extensions leave independent K, offset and overlapping IDs unchanged."""
+        """N15. Keep pagination local to each search.
+        1. Vary top-level union, offset and limit around two overlapping searches.
+        2. Expect unchanged ordered groups of two and three hits for each variant.
+        """
         queries = [search(docs), search(docs, limit=3, offset=1)]
         for options in ({}, {"union": True}, {"offset": 9}, {"limit": 30}):
             a, b = await execute(api, queries, **options)
@@ -340,8 +398,12 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
             assert ids(b) == [[1001, 1002, 1003]]
 
     @pytest.mark.tags(CaseLabel.L2)
+    @pytest.mark.asyncio
     async def test_reordered_long_batches(self, api, docs):
-        """A06: mix duplicate hits and a short result across worker-sized boundaries."""
+        """A06. Preserve every position across worker boundaries.
+        1. Permute filters in batches of up to 128 items and force an empty middle result.
+        2. Compare every group with the requested key, including duplicate keys and the empty slot.
+        """
         for length, concurrency in [(1, 1), (2, 1), (17, 4), (128, 2**32 - 1)]:
             keys = [(i * 13) % 17 for i in range(length)]
             keys[length // 2] = -1
@@ -350,37 +412,185 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
             assert [ids(item) for item in out] == [[[]] if k == -1 else [[1000 + k]] for k in keys]
 
     @pytest.mark.tags(CaseLabel.L2)
-    async def test_group_range_and_aggregation(self, api, docs):
-        """F05/F06: a bucketed item must not change how sibling hits are decoded."""
+    @pytest.mark.asyncio
+    async def test_group_range_and_aggregation(self, api, docs, clients):
+        """F05/F06. Isolate grouping, range search and nested aggregation.
+        1. Mix two aggregation queries with grouped, ranged, empty and ordinary searches.
+        2. Check ordered IDs and L2 scores, then compare each bucket tree with a single-query Search.
+        """
         agg = pymilvus.SearchAggregation(
             fields=["tag"],
             size=2,
             sub_aggregation=pymilvus.SearchAggregation(fields=["id"], size=1, top_hits=pymilvus.TopHits(size=1)),
         )
+        vectors = [[0.2, 0.0], [7.3, 0.0]]
         queries = [
             search(docs, group_by_field="tag", group_size=2, strict_group_size=True, output_fields=["tag"]),
-            search(docs, data=[[0.0, 0.0], [3.0, 0.0]], search_aggregation=agg),
-            search(docs, search_params={"metric_type": "L2", "params": {"radius": 4, "range_filter": 0.5}}),
+            search(docs, data=vectors, search_aggregation=agg),
+            search(docs, limit=4, search_params={"metric_type": "L2", "params": {"radius": 4, "range_filter": 0.5}}),
             search(docs, filter="id < 0", search_aggregation=agg),
             search(docs),
         ]
         grouped, aggregated, ranged, empty, plain = await execute(api, queries)
-        assert sorted(hit["entity"]["tag"] for hit in grouped.unwrap()[0]) == [0, 0, 1, 1]
+        assert ids(grouped) == [[1000, 1002, 1001, 1003]]
+        assert [hit["entity"]["tag"] for hit in grouped.result[0]] == [0, 0, 1, 1]
+        assert [hit["distance"] for hit in grouped.result[0]] == pytest.approx([0.04, 3.24, 0.64, 7.84])
+
         buckets = aggregated.unwrap().agg_buckets
-        assert len(buckets) == 2
-        for group in buckets:
-            assert sorted(bucket.key[0]["value"] for bucket in group) == [0, 1]
-            for bucket in group:
-                assert bucket.count > 0
-                assert len(bucket.sub_groups) == 1
-                child = bucket.sub_groups[0]
-                assert len(child.hits) == 1
-                assert child.hits[0].pk == child.key[0]["value"]
+        assert len(buckets) == len(vectors)
+        for vector, group, expected_ids in zip(vectors, buckets, ([1000, 1001], [1007, 1008]), strict=True):
+            native = clients[0].search(docs, data=[vector], anns_field="v", limit=2, search_aggregation=agg)
+            (reference,) = native.agg_buckets
+            assert len(group) == len(reference) == 2
+            for bucket, baseline, pk in zip(group, reference, expected_ids, strict=True):
+                assert bucket.key == baseline.key
+                assert bucket.key[0]["value"] == pk % 2
+                assert bucket.count == baseline.count > 0
+                (child,) = bucket.sub_groups
+                (expected_child,) = baseline.sub_groups
+                assert child.key == expected_child.key
+                assert child.count == expected_child.count == 1
+                (hit,) = child.hits
+                (expected_hit,) = expected_child.hits
+                assert hit.pk == expected_hit.pk == child.key[0]["value"] == pk
+                assert hit.score == pytest.approx(expected_hit.score)
         assert ids(ranged) == [[1001, 1002]]
-        assert not any(empty.unwrap().agg_buckets)
+        assert [hit["distance"] for hit in ranged.result[0]] == pytest.approx([0.64, 3.24])
+        # PyMilvus exposes NQ on the hits even when there are no serialized buckets.
+        assert ids(empty) == [[]]
+        assert empty.result.agg_buckets == []
         with pytest.raises(ParamError, match="search_aggregation.*group_by_field"):
             await execute(api, [search(docs), search(docs, search_aggregation=agg, group_by_field="tag")])
         assert ids(plain) == [[1000, 1001]]
+
+    @pytest.mark.tags(CaseLabel.L2)
+    @pytest.mark.asyncio
+    async def test_concurrent_reuse_and_cancellation(self, docs):
+        """S09. Isolate cancellation on an established async client.
+        1. Cancel a long batch while a second batch and an ordinary search share its client.
+        2. Require both siblings and a retry to return the expected IDs with unchanged input parameters.
+        """
+        client = connect(AsyncMilvusClient)
+        params = {"metric_type": "L2", "params": {}}
+        query = search(docs, search_params=params)
+        try:
+            # Finish lazy connection setup before cancelling a request on the shared client.
+            assert ids((await client.execute_dql([query]))[0]) == [[1000, 1001]]
+            cancelled = asyncio.create_task(client.execute_dql([query] * 64, max_concurrency=1))
+            survivor = asyncio.create_task(client.execute_dql([query]))
+            native = asyncio.create_task(client.search(docs, anns_field="v", data=[[0.2, 0.0]], limit=2))
+            await asyncio.sleep(0)
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+            assert ids((await survivor)[0]) == [[1000, 1001]]
+            assert [hit["id"] for hit in (await native)[0]] == [1000, 1001]
+            assert ids((await client.execute_dql([query]))[0]) == [[1000, 1001]]
+            assert params == {"metric_type": "L2", "params": {}}
+        finally:
+            await client.close()
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_ordinary_search_and_query(self, clients, docs):
+        """R01. Preserve ordinary DQL after partial failure.
+        1. Mix a valid search with a dimension error and repeat the search through both entry points.
+        2. Check the baseline, scalar query, reverse ID order and hybrid matches.
+        """
+        client = clients[0]
+        q = dict(data=[[0.2, 0.0]], limit=2, anns_field="v", output_fields=["tag"])
+        before = client.search(docs, **q)
+        req = search(docs, **q)
+        good, bad = client.execute_dql([req, search(docs, data=[[1.0]])])
+        assert_failed(bad, 2032, "dimension")
+        assert good.unwrap()[0] == before[0] == client.search(req)[0] == client.search(docs, **q)[0]
+        assert client.query(docs, filter="id == 1000", output_fields=["tag"])[0]["tag"] == 0
+        hits = client.search(docs, ids=[1001, 1000], anns_field="v", limit=1)
+        assert [group[0]["id"] for group in hits] == [1001, 1000]
+        ann = AnnSearchRequest(data=q["data"], anns_field="v", param={"metric_type": "L2"}, limit=2)
+        fused = client.hybrid_search(docs, [ann, ann], pymilvus.RRFRanker(), limit=2)
+        assert [hit["id"] for hit in fused[0]] == [1000, 1001]
+
+    @pytest.mark.tags(CaseLabel.L2)
+    def test_interleaved_iterator(self, clients, docs):
+        """R07. Preserve search iterator position.
+        1. Run ExecuteDQL between two pages of a four-hit search.
+        2. Require the ordered sequence 1000 through 1003 and an empty final page.
+        """
+        client = clients[0]
+        iterator = client.search_iterator(docs, data=[[0.2, 0.0]], anns_field="v", batch_size=2, limit=4)
+        try:
+            page = list(iterator.next())
+            assert ids(client.execute_dql([search(docs)])[0]) == [[1000, 1001]]
+            page.extend(iterator.next())
+            assert [hit["id"] for hit in page] == [1000, 1001, 1002, 1003]
+            assert not iterator.next()
+        finally:
+            iterator.close()
+
+    @pytest.mark.tags(CaseLabel.L2)
+    def test_ranker_and_chain(self, clients, docs):
+        """F08. Apply reranking independently.
+        1. Compare a function chain, a ranker and a plain sibling with separate Search calls.
+        2. Check per-item IDs and scores and reject a request combining both rerankers.
+        """
+        from pymilvus.function_chain import col, fn
+
+        client = clients[0]
+        chain = (
+            pymilvus.FunctionChain(pymilvus.FunctionChainStage.L2_RERANK)
+            .map("$score", fn.num_combine(col("$id"), col("$id"), mode="avg"))
+            .sort(col("$score"), desc=True, tie_break_col=col("$id"))
+        )
+        ranker = pymilvus.Function(
+            name="recency",
+            function_type=pymilvus.FunctionType.RERANK,
+            input_field_names=["tag"],
+            params={"reranker": "decay", "function": "gauss", "origin": 0, "scale": 1},
+        )
+        options = [dict(function_chains=chain), dict(ranker=ranker), {}]
+        queries = [dict(data=[[0.2, 0.0]], limit=4, anns_field="v", **params) for params in options]
+        results = client.execute_dql([search(docs, **q) for q in queries])
+        assert len(results) == len(queries)
+        for item, query in zip(results, queries):
+            native = client.search(docs, **query)
+            assert ids(item) == [[hit["id"] for hit in native[0]]]
+            assert [h["distance"] for h in item.result[0]] == pytest.approx([h["distance"] for h in native[0]])
+        assert ids(results[0]) != ids(results[2])
+        with pytest.raises(ParamError, match="function_chains.*ranker"):
+            client.execute_dql([search(docs), search(docs, ranker=ranker, function_chains=chain)])
+
+    @pytest.mark.tags(CaseLabel.L2)
+    def test_orm_future_and_query_iterator(self, clients, docs):
+        """R07. Preserve an ORM future and query cursor across a batch.
+        1. Start an async ORM search and fetch one query page before ExecuteDQL.
+        2. Check the callback fires once, the future returns both hits and the cursor loses no rows.
+        """
+        client = clients[0]
+        uri, token = self._connection_params()
+        alias = cf.gen_unique_str("execute_dql_orm")
+        pymilvus.connections.connect(alias=alias, uri=uri, token=token or "")
+        try:
+            collection = pymilvus.Collection(docs, using=alias)
+            callbacks = []
+
+            def record(hits):
+                callbacks.append([hit.id for hit in hits[0]])
+
+            future = collection.search(
+                [[0.2, 0.0]], "v", {"metric_type": "L2"}, 2, _async=True, _callback=record, timeout=10
+            )
+            cursor = client.query_iterator(docs, filter="id < 1004", batch_size=2, output_fields=["id"])
+            try:
+                page = cursor.next()
+                assert ids(client.execute_dql([search(docs)])[0]) == [[1000, 1001]]
+                assert [hit.id for hit in future.result()[0]] == [1000, 1001]
+                assert callbacks == [[1000, 1001]]
+                assert sorted(row["id"] for row in page + cursor.next()) == [1000, 1001, 1002, 1003]
+                assert not cursor.next()
+            finally:
+                cursor.close()
+        finally:
+            pymilvus.connections.remove_connection(alias)
 
 
 class TestExecuteDQLIndependent(TestMilvusClientV2Base):
@@ -391,7 +601,10 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.asyncio
     async def test_session_visibility(self, api, clients, request):
-        """S01/S05: pin a Session and verify explicit overrides do not change the default DB."""
+        """S01/S05. Isolate database overrides on a DQL session.
+        1. Alternate explicit and default databases, inject a missing target, then close the session.
+        2. Check per-database IDs, rejection after close and the unchanged default on the parent client.
+        """
         main, other, db = clients
         name = cf.gen_unique_str("execute_dql_session")
         for client, start in [(main, 1000), (other, 2000)]:
@@ -416,7 +629,10 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
     @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.asyncio
     async def test_bytes_schema_and_preparation(self, api, clients, request):
-        """S03/S04: distinguish FP16 and BF16 on same-named targets, then recover from a bad item."""
+        """S03/S04. Resolve byte vectors against the correct database.
+        1. Mix FP16 and BF16 targets with the same name, then send untyped and conflicting inputs.
+        2. Check the nearest keys, distinguish item and preparation errors and retry a valid request.
+        """
         main, other, db = clients
         name = cf.gen_unique_str("execute_dql_bytes")
         create_target(request, main, name, 1000, vector_type=DataType.FLOAT16_VECTOR)
@@ -452,32 +668,11 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
         assert ids((await execute(api, [first]))[0]) == [[1007]]
 
     @pytest.mark.tags(CaseLabel.L2)
-    @pytest.mark.asyncio
-    async def test_concurrent_reuse_and_cancellation(self, docs):
-        """S09: cancelling a task does not cancel a sibling or mutate caller-owned arguments."""
-        client = connect(AsyncMilvusClient)
-        params = {"metric_type": "L2", "params": {}}
-        query = search(docs, search_params=params)
-        try:
-            # Finish lazy connection setup before cancelling a request on the shared client.
-            assert ids((await client.execute_dql([query]))[0]) == [[1000, 1001]]
-            cancelled = asyncio.create_task(client.execute_dql([query] * 64, max_concurrency=1))
-            survivor = asyncio.create_task(client.execute_dql([query]))
-            native = asyncio.create_task(client.search(docs, anns_field="v", data=[[0.2, 0.0]], limit=2))
-            await asyncio.sleep(0)
-            cancelled.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await cancelled
-            assert ids((await survivor)[0]) == [[1000, 1001]]
-            assert [hit["id"] for hit in (await native)[0]] == [1000, 1001]
-            assert ids((await client.execute_dql([query]))[0]) == [[1000, 1001]]
-            assert params == {"metric_type": "L2", "params": {}}
-        finally:
-            await client.close()
-
-    @pytest.mark.tags(CaseLabel.L2)
     def test_writes_and_consistency(self, clients, request):
-        """F09: upserts and deletes must stay visible on the right side of a cross-DB batch."""
+        """F09. Verify write visibility in same-named collections in two databases.
+        1. Upsert, delete and insert, then read with Session before mixing consistency levels.
+        2. Check exact IDs, updated vectors, weak-read convergence and growing visibility across flush.
+        """
         main, other, db = clients
         name = cf.gen_unique_str("execute_dql_writes")
         for client, start in [(main, 1000), (other, 2000)]:
@@ -485,19 +680,47 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
             client.upsert(name, [dict(id=start, v=[720.0, 0.0], tag=0, meta={}, labels=[])])
             client.delete(name, ids=[start + 1])
             client.insert(name, [dict(id=start + 300, v=[300.0, 0.0], tag=0, meta={}, labels=[])])
+
+        targets = [("default", 1000), (db, 2000)]
+        session_reads = [search(name, db_name=target, consistency_level="Session") for target, _ in targets]
+        levels = ("Session", "Strong", "Bounded", "Eventually")
+        cases = [(level, target, start) for level in levels for target, start in targets]
+        changes = [
+            search(
+                name,
+                db_name=target,
+                consistency_level=level,
+                limit=3,
+                filter=f"id in [{start}, {start + 1}, {start + 300}]",
+                output_fields=["v"],
+            )
+            for level, target, start in cases
+        ]
         for sealed in (False, True):
             if sealed:
                 for client in (main, other):
                     client.flush(name)
                     client.load_collection(name)
-            for consistency in ("Strong", "Session", "Bounded", "Eventually"):
-                searches = [search(name, db_name=target, consistency_level=consistency) for target in ("default", db)]
-                a, b = main.execute_dql(searches)
-                for query, start in ((a, 1000), (b, 2000)):
-                    hits = ids(query)[0]
-                    assert len(hits) == 2 and all(start <= pk < start + 256 for pk in hits)
-                    if consistency == "Strong":
-                        assert hits == [start + 2, start + 3]
+            assert [ids(item) for item in main.execute_dql(session_reads)] == [[[1002, 1003]], [[2002, 2003]]]
+            # Weak reads can lag. Session and Strong must be correct on every attempt.
+            deadline = time.monotonic() + 60
+            while True:
+                pending = {}
+                for item, (level, target, start) in zip(main.execute_dql(changes), cases, strict=True):
+                    actual = ids(item)
+                    if level in ("Bounded", "Eventually") and actual != [[start + 300, start]]:
+                        (visible_ids,) = actual
+                        assert set(visible_ids) <= {start, start + 1, start + 300}, (level, target, actual)
+                        assert len(set(visible_ids)) == len(visible_ids)
+                        pending[level, target] = actual
+                        continue
+                    assert actual == [[start + 300, start]], (level, target, sealed)
+                    assert [hit["entity"]["v"] for hit in item.result[0]] == [[300.0, 0.0], [720.0, 0.0]]
+                if not pending:
+                    break
+                if time.monotonic() >= deadline:
+                    pytest.fail(f"Stale ExecuteDQL results after flush={sealed}: {pending}")
+                time.sleep(0.5)
             probes = [
                 search(name, db_name=target, filter="id in [1300,2300]", ignore_growing=ignore)
                 for target in ("default", db)
@@ -513,40 +736,12 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
                     pytest.fail(f"Unexpected sentinel visibility after flush={sealed}: {visible}")
                 time.sleep(0.5)
 
-    @pytest.mark.tags(CaseLabel.L1)
-    def test_ordinary_search_and_query(self, clients, docs):
-        """R01: standalone DQL still observes the same data after mixed success and failure."""
-        client = clients[0]
-        q = dict(data=[[0.2, 0.0]], limit=2, anns_field="v", output_fields=["tag"])
-        before = client.search(docs, **q)
-        req = search(docs, **q)
-        good, bad = client.execute_dql([req, search(docs, data=[[1.0]])])
-        assert_failed(bad, 2032, "dimension")
-        assert good.unwrap()[0] == before[0] == client.search(req)[0] == client.search(docs, **q)[0]
-        assert client.query(docs, filter="id == 1000", output_fields=["tag"])[0]["tag"] == 0
-        hits = client.search(docs, ids=[1001, 1000], anns_field="v", limit=1)
-        assert [group[0]["id"] for group in hits] == [1001, 1000]
-        ann = AnnSearchRequest(data=q["data"], anns_field="v", param={"metric_type": "L2"}, limit=2)
-        fused = client.hybrid_search(docs, [ann, ann], pymilvus.RRFRanker(), limit=2)
-        assert [hit["id"] for hit in fused[0]] == [1000, 1001]
-
-    @pytest.mark.tags(CaseLabel.L2)
-    def test_interleaved_iterator(self, clients, docs):
-        """R07: ExecuteDQL leaves the standalone iterator's snapshot and position intact."""
-        client = clients[0]
-        iterator = client.search_iterator(docs, data=[[0.2, 0.0]], anns_field="v", batch_size=2, limit=4)
-        try:
-            page = list(iterator.next())
-            assert ids(client.execute_dql([search(docs)])[0]) == [[1000, 1001]]
-            page.extend(iterator.next())
-            assert [hit["id"] for hit in page] == [1000, 1001, 1002, 1003]
-            assert not iterator.next()
-        finally:
-            iterator.close()
-
     @pytest.mark.tags(CaseLabel.L2)
     def test_sparse_bm25_and_highlighting(self, clients, docs, request):
-        """F07/F08: highlight only the requested item and reject raw BM25 output per item."""
+        """F07/F08. Isolate highlighting and generated vector restrictions.
+        1. Mix plain and highlighted BM25 with a raw output request, sparse IP and dense L2.
+        2. Check fragments only on the highlighted item, error 1100 for raw output and exact sparse scores.
+        """
         client = clients[0]
         name = cf.gen_unique_str("execute_dql_text")
         schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
@@ -614,7 +809,10 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
 
     @pytest.mark.tags(CaseLabel.L2)
     def test_index_and_vector_types(self, clients, docs, request):
-        """F04/F10: mix vector encodings, dimensions and metrics around a bad dimension."""
+        """F04/F10. Preserve typed results across fields and indexes.
+        1. Mix six encodings and two invalid requests before a valid dense search.
+        2. Compare each top hit and score with ordinary Search and distinguish metric and dimension errors.
+        """
         client = clients[0]
         name = cf.gen_unique_str("execute_dql_vectors")
         schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
@@ -676,38 +874,12 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
         assert ids(results[-1]) == [[1000, 1001]]
 
     @pytest.mark.tags(CaseLabel.L2)
-    def test_ranker_and_chain(self, clients, docs):
-        """F08: compare each reranked item with standalone Search and an untreated sibling."""
-        from pymilvus.function_chain import col, fn
-
-        client = clients[0]
-        chain = (
-            pymilvus.FunctionChain(pymilvus.FunctionChainStage.L2_RERANK)
-            .map("$score", fn.num_combine(col("$id"), col("$id"), mode="avg"))
-            .sort(col("$score"), desc=True, tie_break_col=col("$id"))
-        )
-        ranker = pymilvus.Function(
-            name="recency",
-            function_type=pymilvus.FunctionType.RERANK,
-            input_field_names=["tag"],
-            params={"reranker": "decay", "function": "gauss", "origin": 0, "scale": 1},
-        )
-        options = [dict(function_chains=chain), dict(ranker=ranker), {}]
-        queries = [dict(data=[[0.2, 0.0]], limit=4, anns_field="v", **params) for params in options]
-        results = client.execute_dql([search(docs, **q) for q in queries])
-        assert len(results) == len(queries)
-        for item, query in zip(results, queries):
-            native = client.search(docs, **query)
-            assert ids(item) == [[hit["id"] for hit in native[0]]]
-            assert [h["distance"] for h in item.result[0]] == pytest.approx([h["distance"] for h in native[0]])
-        assert ids(results[0]) != ids(results[2])
-        with pytest.raises(ParamError, match="function_chains.*ranker"):
-            client.execute_dql([search(docs), search(docs, ranker=ranker, function_chains=chain)])
-
-    @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.parametrize("embedding_list", [True, False])
     def test_struct_vector_and_dense(self, clients, docs, request, embedding_list):
-        """F10: an EmbeddingList or an element-level query occupies one batch position."""
+        """F10. Preserve the structure of an embedding-list or element result.
+        1. Batch a struct search with a dense search and compare the first with ordinary Search.
+        2. Expect document 1, element offset 1 when applicable and both dense IDs.
+        """
         from pymilvus.client.embedding_list import EmbeddingList
 
         client = clients[0]
@@ -743,7 +915,10 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_partition_key_and_explicit_partitions(self, clients, request):
-        """F02: explicit partition lists and partition-key predicates are local to each request."""
+        """F02. Isolate explicit partitions and partition-key filters.
+        1. Mix two partition names and two tenant predicates in a single batch.
+        2. Expect one hit per request in the order 1, 2, 101, 102.
+        """
         client = clients[0]
         queries = []
         for keyed in (False, True):
@@ -770,33 +945,3 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
                     queries.append(search(name, partition_names=[partition]))
             client.load_collection(name)
         assert [ids(item) for item in client.execute_dql(queries)] == [[[1]], [[2]], [[101]], [[102]]]
-
-    @pytest.mark.tags(CaseLabel.L2)
-    def test_orm_future_and_query_iterator(self, clients, docs):
-        """R07: an independent ORM search and query cursor survive a concurrent batch on the public client."""
-        client = clients[0]
-        uri, token = self._connection_params()
-        alias = cf.gen_unique_str("execute_dql_orm")
-        pymilvus.connections.connect(alias=alias, uri=uri, token=token or "")
-        try:
-            collection = pymilvus.Collection(docs, using=alias)
-            callbacks = []
-
-            def record(hits):
-                callbacks.append([hit.id for hit in hits[0]])
-
-            future = collection.search(
-                [[0.2, 0.0]], "v", {"metric_type": "L2"}, 2, _async=True, _callback=record, timeout=10
-            )
-            cursor = client.query_iterator(docs, filter="id < 1004", batch_size=2, output_fields=["id"])
-            try:
-                page = cursor.next()
-                assert ids(client.execute_dql([search(docs)])[0]) == [[1000, 1001]]
-                assert [hit.id for hit in future.result()[0]] == [1000, 1001]
-                assert callbacks == [[1000, 1001]]
-                assert sorted(row["id"] for row in page + cursor.next()) == [1000, 1001, 1002, 1003]
-                assert not cursor.next()
-            finally:
-                cursor.close()
-        finally:
-            pymilvus.connections.remove_connection(alias)

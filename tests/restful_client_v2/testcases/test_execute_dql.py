@@ -1,3 +1,6 @@
+import gzip
+import json
+
 import pytest
 import requests
 from api.milvus import AliasClient, CollectionClient, DatabaseClient, RoleClient, UserClient, VectorClient
@@ -50,59 +53,85 @@ def run_batch(endpoint, token, searches, options=None, **headers):
     return batch["data"]
 
 
-@pytest.fixture(scope="class")
-def search_targets(endpoint, token, request):
-    db = gen_unique_str("execute_dql_db")
-    shared = gen_unique_str("execute_dql_shared")
-    other = gen_unique_str("execute_dql_other")
-    alias = gen_unique_str("execute_dql_alias")
-    database = DatabaseClient(endpoint, token)
+def register_collection_cleanup(request, client, name, db_name="default"):
+    # Quick creation may leave a collection behind when indexing or loading fails.
+    def drop_if_created():
+        result = client.collection_has(db_name=db_name, collection_name=name)
+        assert result["code"] == 0, result
+        if result["data"]["has"]:
+            result = client.collection_drop({"collectionName": name}, db_name=db_name)
+            assert result["code"] == 0, result
+
+    request.addfinalizer(drop_if_created)
+
+
+def create_search_target(request, endpoint, token, db_name, collection, pk):
     collections = CollectionClient(endpoint, token)
     vectors = VectorClient(endpoint, token)
+    register_collection_cleanup(request, collections, collection, db_name)
+    rsp = collections.collection_create(
+        {
+            "collectionName": collection,
+            "schema": {
+                "autoId": False,
+                "fields": [
+                    {"fieldName": "id", "dataType": "Int64", "isPrimary": True},
+                    {"fieldName": "marker", "dataType": "Int64"},
+                    {"fieldName": "vector", "dataType": "FloatVector", "elementTypeParams": {"dim": "2"}},
+                ],
+            },
+            "indexParams": [{"fieldName": "vector", "indexName": "flat", "indexType": "FLAT", "metricType": "IP"}],
+        },
+        db_name=db_name,
+    )
+    assert rsp["code"] == 0, rsp
+    rsp = vectors.vector_insert(
+        {
+            "collectionName": collection,
+            "data": [
+                {"id": pk, "marker": BASE_ID, "vector": [1.0, 0.0]},
+                {"id": pk + 1, "marker": BASE_ID + 1, "vector": [0.0, 1.0]},
+            ],
+        },
+        db_name=db_name,
+    )
+    assert rsp["code"] == 0, rsp
+    collections.wait_load_completed(collection, db_name=db_name, timeout=90)
+
+
+@pytest.fixture(scope="class")
+def default_targets(endpoint, token, request):
+    shared = gen_unique_str("execute_dql_shared")
+    other = gen_unique_str("execute_dql_other")
+    create_search_target(request, endpoint, token, "default", shared, BASE_ID)
+    create_search_target(request, endpoint, token, "default", other, 21)
+    return shared, other
+
+
+@pytest.fixture(scope="class")
+def search_targets(endpoint, token, request, default_targets):
+    shared, other = default_targets
+    db = gen_unique_str("execute_dql_db")
+    alias = gen_unique_str("execute_dql_alias")
+    database = DatabaseClient(endpoint, token)
     aliases = AliasClient(endpoint, token)
     rsp = database.database_create({"dbName": db})
     assert rsp["code"] == 0, rsp
-    request.addfinalizer(lambda: database.database_drop({"dbName": db}))
 
-    for db_name, collection, pk in [("default", shared, BASE_ID), ("default", other, 21), (db, shared, 41)]:
-        rsp = collections.collection_create(
-            {
-                "collectionName": collection,
-                "schema": {
-                    "autoId": False,
-                    "fields": [
-                        {"fieldName": "id", "dataType": "Int64", "isPrimary": True},
-                        {"fieldName": "marker", "dataType": "Int64"},
-                        {"fieldName": "vector", "dataType": "FloatVector", "elementTypeParams": {"dim": "2"}},
-                    ],
-                },
-                "indexParams": [{"fieldName": "vector", "indexName": "flat", "indexType": "FLAT", "metricType": "IP"}],
-            },
-            db_name=db_name,
-        )
-        assert rsp["code"] == 0, rsp
-        request.addfinalizer(
-            lambda name=collection, target_db=db_name: collections.collection_drop(
-                {"collectionName": name}, db_name=target_db
-            )
-        )
-        rsp = vectors.vector_insert(
-            {
-                "collectionName": collection,
-                "data": [
-                    {"id": pk, "marker": BASE_ID, "vector": [1.0, 0.0]},
-                    {"id": pk + 1, "marker": BASE_ID + 1, "vector": [0.0, 1.0]},
-                ],
-            },
-            db_name=db_name,
-        )
-        assert rsp["code"] == 0, rsp
-        collections.wait_load_completed(collection, db_name=db_name, timeout=90)
+    def drop_database():
+        result = database.database_drop({"dbName": db})
+        assert result["code"] == 0, result
 
+    def drop_alias(target_db):
+        result = aliases.drop_alias({"dbName": target_db, "aliasName": alias})
+        assert result["code"] == 0, result
+
+    request.addfinalizer(drop_database)
+    create_search_target(request, endpoint, token, db, shared, 41)
     for db_name in ("default", db):
         rsp = aliases.create_alias({"dbName": db_name, "collectionName": shared, "aliasName": alias})
         assert rsp["code"] == 0, rsp
-        request.addfinalizer(lambda target_db=db_name: aliases.drop_alias({"dbName": target_db, "aliasName": alias}))
+        request.addfinalizer(lambda target_db=db_name: drop_alias(target_db))
     return db, shared, other, alias
 
 
@@ -133,6 +162,7 @@ class TestExecuteDQL:
         assert results[0]["search"]["data"][0]["id"] == expected_id
         assert results[0]["search"]["data"][0]["marker"] == expected_id
         assert results[1]["search"]["topks"] == [2, 2]
+        assert [hit["distance"] for hit in results[1]["search"]["data"]] == pytest.approx([1, 0, 1, 0])
         assert results[3]["search"]["data"] == []
         for missing, malformed in (results[4:], run_batch(endpoint, token, searches[4:])):
             assert_error(missing, 1802, "collectionName")
@@ -198,12 +228,16 @@ class TestExecuteDQLValidation:
             {"collectionName": "unwrapped", "limit": 1},
         ],
     )
-    def test_invalid_operation_rejects_entire_batch(self, endpoint, token, search_targets, invalid):
-        self._assert_invalid_operation(endpoint, token, search_targets, invalid)
+    def test_invalid_operation_rejects_entire_batch(self, endpoint, token, default_targets, invalid):
+        """Reject unsupported REST envelopes.
+        1. Insert an invalid operation between two valid searches.
+        2. Require error 1100 identifying requests[1] and no data payload.
+        """
+        self._assert_invalid_operation(endpoint, token, default_targets, invalid)
 
     @staticmethod
-    def _assert_invalid_operation(endpoint, token, search_targets, invalid):
-        _, shared, other, _ = search_targets
+    def _assert_invalid_operation(endpoint, token, default_targets, invalid):
+        shared, other = default_targets
         body = {"requests": [{"search": search_request(shared)}, invalid, {"search": search_request(other)}]}
         response = post_search(endpoint, token, "execute_dql", body)
         assert response.status_code == 200, response.text
@@ -212,23 +246,31 @@ class TestExecuteDQLValidation:
         assert "data" not in batch, batch
 
     @pytest.mark.tags(CaseLabel.L2)
-    def test_unsupported_operations_and_item_options(self, endpoint, token, search_targets):
-        _, shared, _, _ = search_targets
+    def test_unsupported_operations_and_item_options(self, endpoint, token, default_targets):
+        """Separate envelope validation from nested search options.
+        1. Try unsupported operations and put timeoutMs and dependsOn at each level.
+        2. Check envelope rejection and compare currently ignored nested options with the baseline.
+        """
+        shared, _ = default_targets
         query = search_request(shared)
         valid = {"search": query}
         for op in ("union", "rerank", "lookup", "subQuery", "executeDql", "insert", "delete"):
-            self._assert_invalid_operation(endpoint, token, search_targets, {op: {}})
+            self._assert_invalid_operation(endpoint, token, default_targets, {op: {}})
         baseline = run_batch(endpoint, token, [query])[0]["search"]
         for key, value in (("timeoutMs", 0), ("dependsOn", 1)):
-            self._assert_invalid_operation(endpoint, token, search_targets, {**valid, key: value})
+            self._assert_invalid_operation(endpoint, token, default_targets, {**valid, key: value})
             # Inside search these options are currently ignored (see #57032).
             result = run_batch(endpoint, token, [{**query, key: value}])[0]["search"]
             assert result["topks"] == baseline["topks"] == [2, 2]
             assert result["data"] == baseline["data"]
 
     @pytest.mark.tags(CaseLabel.L1)
-    def test_input_failures_are_positional(self, endpoint, token, search_targets):
-        _, _, other, _ = search_targets
+    def test_input_failures_are_positional(self, endpoint, token, default_targets):
+        """Preserve valid neighbors around a bad Search.
+        1. Compare each malformed input with native Search and batch it between valid items.
+        2. Check the same failure cause at index 1 and ID 21 on both sides.
+        """
+        _, other = default_targets
         valid = search_request(other, data=[[1.0, 0.0]], limit=1)
         no_input = {k: v for k, v in valid.items() if k != "data"}
         with_empty_ids = post_search(endpoint, token, "search", {**valid, "ids": []}).json()
@@ -260,8 +302,12 @@ class TestExecuteDQLValidation:
             ({"filter": "id < 0", "limit": 2}, 0),
         ],
     )
-    def test_ordinary_defaults_and_empty_hits(self, endpoint, token, search_targets, options, expected):
-        _, shared, _, _ = search_targets
+    def test_ordinary_defaults_and_empty_hits(self, endpoint, token, default_targets, options, expected):
+        """Match ordinary limit validation and empty filters.
+        1. Vary the limit and predicate on a two-vector request through both endpoints.
+        2. Verify the expected error or the matching data and per-query counts.
+        """
+        shared, _ = default_targets
         query = search_request(shared)
         query.pop("limit")
         query.update(options)
@@ -280,8 +326,12 @@ class TestExecuteDQLValidation:
         assert item["search"].get("topks") == native.get("topks")
 
     @pytest.mark.tags(CaseLabel.L1)
-    def test_explain_search_limit(self, endpoint, token, search_targets):
-        _, shared, _, _ = search_targets
+    def test_explain_search_limit(self, endpoint, token, default_targets):
+        """Preserve the planned top-k.
+        1. Explain a search with limit 1 and execute it as a batch.
+        2. Expect the planned limit and one hit per query.
+        """
+        shared, _ = default_targets
         query = search_request(shared, limit=1)
         response = post_search(endpoint, token, "explain_dql", {"search": query}).json()
         assert response["code"] == 0, response
@@ -289,8 +339,12 @@ class TestExecuteDQLValidation:
         assert run_batch(endpoint, token, [query])[0]["search"]["topks"] == [1, 1]
 
     @pytest.mark.tags(CaseLabel.L2)
-    def test_batch_options_do_not_merge_hits(self, endpoint, token, search_targets):
-        _, _, other, _ = search_targets
+    def test_batch_options_do_not_merge_hits(self, endpoint, token, default_targets):
+        """Keep overlapping search results independent.
+        1. Set each unsupported batch option around searches with distinct offsets.
+        2. Expect the same ordered ID groups and projections as the baseline.
+        """
+        _, other = default_targets
         queries = [search_request(other, data=[[1.0, 0.0]], limit=k, offset=offset) for k, offset in [(2, 0), (1, 1)]]
         baseline = run_batch(endpoint, token, queries)
         expected = [item["search"]["data"] for item in baseline]
@@ -306,8 +360,22 @@ class TestExecuteDQLValidation:
             assert [item["search"]["data"] for item in items] == expected, key
 
     @pytest.mark.tags(CaseLabel.L2)
-    def test_invalid_concurrency_and_connection_reuse(self, endpoint, token, search_targets):
-        _, _, other, _ = search_targets
+    def test_invalid_concurrency_and_connection_reuse(self, endpoint, token, default_targets):
+        """R04. Recover from malformed requests on the same HTTP session.
+        1. Check concurrency boundaries, then alternate malformed and valid POSTs under each encoding.
+        2. Verify wire encoding and decoded responses, including ordered ExecuteDQL IDs and IP scores.
+        """
+
+        def post_encoded(session, url, encoding, **kwargs):
+            accept = "gzip, identity;q=0" if encoding == "gzip" else "identity"
+            headers = {"Accept-Encoding": accept, "Content-Type": "application/json"}
+            with session.post(url, headers=headers, stream=True, timeout=30, **kwargs) as response:
+                assert response.status_code == 200, response.status_code
+                assert response.headers.get("Content-Encoding") == encoding, response.headers
+                body = response.raw.read(decode_content=False)
+                return json.loads(gzip.decompress(body) if encoding else body)
+
+        _, other = default_targets
         body = {"requests": [{"search": search_request(other)}]}
         for value in (0, 2**32 - 1):
             items = run_batch(endpoint, token, [search_request(other)], {"maxConcurrency": value})
@@ -330,24 +398,26 @@ class TestExecuteDQLValidation:
                 ("collections/describe", {"collectionName": other}),
             ]:
                 url = f"{endpoint}/v2/vectordb/{operation}"
-                for encoding in ("gzip", "identity"):
-                    session.headers["Accept-Encoding"] = encoding
-                    error = session.post(url, data=b"{", headers={"Content-Type": "application/json"}, timeout=30)
-                    assert_error(error.json(), 1801, "json")
-                    response = session.post(url, json=payload, timeout=30)
-                    assert response.status_code == 200, response.text
-                    result = response.json()
+                for encoding in ("gzip", None):
+                    error = post_encoded(session, url, encoding, data=b"{")
+                    assert_error(error, 1801, "json")
+                    result = post_encoded(session, url, encoding, json=payload)
                     assert result["code"] == 0, result
                     if operation == "entities/execute_dql":
                         (item,) = result["data"]
                         assert item["code"] == item["search"]["code"] == 0, item
                         assert item["search"]["topks"] == [2, 2]
-                        assert [int(hit["id"]) for hit in item["search"]["data"]] == [21, 22, 22, 21]
+                        hits = item["search"]["data"]
+                        assert [int(hit["id"]) for hit in hits] == [21, 22, 22, 21]
+                        assert [hit["distance"] for hit in hits] == pytest.approx([1, 0, 1, 0])
 
     @pytest.mark.tags(CaseLabel.L2)
-    def test_mixed_aggregation(self, endpoint, token, search_targets):
-        """F06: keep each query's top hit and isolate invalid aggregation options."""
-        _, _, other, _ = search_targets
+    def test_mixed_aggregation(self, endpoint, token, default_targets):
+        """F06. Isolate aggregation conflicts.
+        1. Mix two invalid aggregations with valid aggregated and ordinary searches.
+        2. Check each error cause and top IDs 21 and 22 in both successful results.
+        """
+        _, other = default_targets
         valid = search_request(other, limit=1)
         agg = {**valid, "searchAggregation": {"fields": ["marker"], "size": 1, "topHits": {"size": 1}}}
         by_id = {k: v for k, v in agg.items() if k != "data"}
@@ -363,9 +433,13 @@ class TestExecuteDQLValidation:
 
     @pytest.mark.tags(CaseLabel.L2)
     def test_write_and_projection_round_trip(self, endpoint, token, request):
-        """R02/R04: ordinary writes and reads preserve nulls, vectors and dynamic values."""
+        """R02/R04. Preserve nulls, vectors and dynamic values after an invalid insert.
+        1. Insert two rows, vary projection in a batch and read them via Search, Get and Query.
+        2. Compare full results with both written rows and require only the requested title in the second item.
+        """
         name = gen_unique_str("dql_projection")
         collections = CollectionClient(endpoint, token)
+        register_collection_cleanup(request, collections, name)
         created = collections.collection_create(
             {
                 "collectionName": name,
@@ -387,7 +461,6 @@ class TestExecuteDQLValidation:
             }
         )
         assert created["code"] == 0, created
-        request.addfinalizer(lambda: collections.collection_drop({"collectionName": name}))
         collections.wait_load_completed(name, timeout=90)
         rows = [
             {"id": 7, "vector": [1.0, 0.0], "title": None, "source": "docs"},
@@ -408,8 +481,11 @@ class TestExecuteDQLValidation:
         assert native["code"] == 0, native
         hits = result[0]["search"]["data"]
         assert hits == native["data"]
-        assert [h["title"] for h in hits] == [None, "faq"]
-        assert [h["source"] for h in hits] == ["docs", "faq"]
+        assert result[0]["search"]["topks"] == [1, 1]
+        assert [int(hit["id"]) for hit in hits] == [row["id"] for row in rows]
+        assert [hit["distance"] for hit in hits] == pytest.approx([1, 1])
+        for hit, row in zip(hits, rows, strict=True):
+            assert {key: hit[key] for key in fields} == {key: row[key] for key in fields}
         projected = result[1]["search"]
         assert projected["topks"] == [1, 1]
         assert [int(h["id"]) for h in projected["data"]] == [7, 8]
@@ -420,7 +496,9 @@ class TestExecuteDQLValidation:
             data = post_search(endpoint, token, op, body).json()
             assert data["code"] == 0, data
             values = sorted(data["data"], key=lambda row: int(row["id"]))
-            assert [[row[f] for f in fields] for row in values] == [[row[f] for f in fields] for row in hits]
+            for value, row in zip(values, rows, strict=True):
+                assert int(value["id"]) == row["id"]
+                assert {key: value[key] for key in fields} == {key: row[key] for key in fields}
 
 
 @pytest.mark.tags(CaseLabel.RBAC)

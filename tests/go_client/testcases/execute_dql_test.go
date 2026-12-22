@@ -384,6 +384,23 @@ func TestExecuteDQLOrderedResults(t *testing.T) {
 	})
 }
 
+// Each query in the input-isolation fixture has one exact IP match.
+func requireExecuteDQLTopOne(t *testing.T, item *milvuspb.DQLResult, ids ...int64) {
+	t.Helper()
+	require.NotNil(t, item.GetStatus())
+	require.NoError(t, merr.Error(item.GetStatus()))
+	search := item.GetSearch()
+	require.NotNil(t, search)
+	require.NotNil(t, search.GetStatus())
+	require.NoError(t, merr.Error(search.GetStatus()))
+	data := search.GetResults()
+	require.NotNil(t, data)
+	require.EqualValues(t, len(ids), data.GetNumQueries())
+	require.Equal(t, slices.Repeat([]int64{1}, len(ids)), data.GetTopks())
+	require.Equal(t, ids, data.GetIds().GetIntId().GetData())
+	require.Equal(t, slices.Repeat([]float32{1}, len(ids)), data.GetScores())
+}
+
 // Exercise inputs that the public SDK normalizes or rejects before dispatch.
 func TestExecuteDQLSearchInputIsolation(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
@@ -445,11 +462,11 @@ func TestExecuteDQLSearchInputIsolation(t *testing.T) {
 		{"empty IDs", pk(), []string{"at least one", "id"}},
 		{"duplicate IDs", pk(10, 10), []string{"duplicate", "id"}},
 		{"missing ID", pk(10, 99), []string{"missing", "99"}},
-		{"NQ mismatch", badNQ, []string{"nq", "2", "1"}},
-		{"negative NQ", negative, []string{"nq", "-1"}},
+		{"NQ mismatch", badNQ, []string{"nq 2", "does not match", "1 query rows"}},
+		{"negative NQ", negative, []string{"nq", "nonnegative", "-1"}},
 		{"malformed placeholder", malformed, []string{"placeholder"}},
-		{"empty placeholder", empty, []string{"nq", "0"}},
-		{"NQ above limit", oversized, []string{"nq", "16385"}},
+		{"empty placeholder", empty, []string{"nq", "range", "got 0"}},
+		{"NQ above limit", oversized, []string{"nq", "range", "got 16385"}},
 		{"nested hybrid search", nested, []string{"ordinary search"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -458,13 +475,8 @@ func TestExecuteDQLSearchInputIsolation(t *testing.T) {
 			})
 			require.NoError(t, merr.CheckRPCCall(resp, err))
 			require.Len(t, resp.Results, 3)
-			for i, want := range map[int][]int64{0: {10}, 2: {11, 10}} {
-				item := resp.Results[i]
-				require.NoError(t, merr.Error(item.GetStatus()))
-				data := item.GetSearch().GetResults()
-				require.EqualValues(t, len(want), data.GetNumQueries())
-				require.Equal(t, want, data.GetIds().GetIntId().GetData())
-			}
+			requireExecuteDQLTopOne(t, resp.Results[0], 10)
+			requireExecuteDQLTopOne(t, resp.Results[2], 11, 10)
 			failed := resp.Results[1]
 			require.ErrorIs(t, merr.Error(failed.GetStatus()), merr.ErrParameterInvalid)
 			reason := strings.ToLower(failed.GetStatus().GetReason())
@@ -485,8 +497,8 @@ func TestExecuteDQLSearchInputIsolation(t *testing.T) {
 			})
 			require.NoError(t, merr.CheckRPCCall(resp, err))
 			require.Len(t, resp.Results, 3)
-			require.NoError(t, merr.Error(resp.Results[0].GetStatus()))
-			require.NoError(t, merr.Error(resp.Results[2].GetStatus()))
+			requireExecuteDQLTopOne(t, resp.Results[0], 10)
+			requireExecuteDQLTopOne(t, resp.Results[2], 10)
 			require.ErrorContains(t, merr.Error(resp.Results[1].GetStatus()), "namespace is not supported")
 			require.Nil(t, resp.Results[1].GetResult())
 		}
@@ -496,9 +508,8 @@ func TestExecuteDQLSearchInputIsolation(t *testing.T) {
 		full, err := service.ExecuteDQL(ctx, req)
 		require.NoError(t, merr.CheckRPCCall(full, err))
 		require.Len(t, full.Results, 2)
-		for _, item := range full.Results {
-			require.NoError(t, merr.Error(item.GetStatus()))
-		}
+		requireExecuteDQLTopOne(t, full.Results[0], 10)
+		requireExecuteDQLTopOne(t, full.Results[1], 11, 10)
 		require.Greater(t, proto.Size(full), 64)
 		short, err := service.ExecuteDQL(ctx, req, grpc.MaxCallRecvMsgSize(64))
 		require.Equal(t, codes.ResourceExhausted, status.Code(err))
@@ -506,8 +517,7 @@ func TestExecuteDQLSearchInputIsolation(t *testing.T) {
 		again, err := service.ExecuteDQL(ctx, req)
 		require.NoError(t, merr.CheckRPCCall(again, err))
 		require.Len(t, again.Results, 2)
-		for _, item := range again.Results {
-			require.NoError(t, merr.Error(item.GetStatus()))
-		}
+		requireExecuteDQLTopOne(t, again.Results[0], 10)
+		requireExecuteDQLTopOne(t, again.Results[1], 11, 10)
 	})
 }
