@@ -603,7 +603,7 @@ func TestQueryViewMetadataOnlyExcludesSystemPKLookupIndexAndSorts(t *testing.T) 
 		userInfos := results[0].GetLoadInfo().GetIndexInfos()
 		require.Len(t, userInfos, 2)
 		require.Equal(t, []int64{300, 500}, []int64{userInfos[0].GetIndexID(), userInfos[1].GetIndexID()})
-		require.Equal(t, []string{"scalar_inv", "vec_hnsw"}, []string{userInfos[0].GetIndexName(), userInfos[1].GetIndexName()})
+		require.Equal(t, []string{"INVERTED", "HNSW"}, []string{userInfos[0].GetIndexName(), userInfos[1].GetIndexName()})
 
 		require.NoError(t, merr.Error(results[1].GetStatus()))
 		require.Empty(t, results[1].GetLoadInfo().GetIndexInfos())

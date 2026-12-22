@@ -219,10 +219,7 @@ func (s *Server) packQueryViewFieldIndexInfos(segment *datapb.SegmentInfo, segme
 		infos = append(infos, segmentutil.PackQueryViewFieldIndexInfo(collectionIndex, artifact))
 	}
 	slices.SortFunc(infos, func(a, b *querypb.FieldIndexInfo) int {
-		if c := cmp.Compare(a.GetIndexID(), b.GetIndexID()); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.GetFieldID(), b.GetFieldID())
+		return cmp.Or(cmp.Compare(a.GetIndexID(), b.GetIndexID()), cmp.Compare(a.GetFieldID(), b.GetFieldID()))
 	})
 	return infos, nil
 }
