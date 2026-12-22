@@ -2,6 +2,7 @@ package adaptor
 
 import (
 	"context"
+	"io"
 	"path"
 	"slices"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/storage"
+	clientmanager "github.com/milvus-io/milvus/internal/streamingnode/client/manager"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
@@ -622,6 +624,22 @@ func TestReplicaWriterRetriesRecoveredCommit(t *testing.T) {
 			defer cancel()
 			opener, backend, _ := coldReplicaTestOpener(t)
 			opener.interceptorBuilders = []interceptors.InterceptorBuilder{timetick.NewInterceptorBuilder()}
+			if tc.promote {
+				// Force the assembled transaction and confirmation out of L1. Cover
+				// promotion from both spill files and the physical WAL.
+				cfg := paramtable.Get()
+				cache := &cfg.StreamingCfg.WALReplicaReadAheadBufferMemoryCapacity
+				prev := cache.SwapTempValue("0")
+				t.Cleanup(func() { cache.SwapTempValue(prev) })
+				local := &cfg.LocalStorageCfg.Path
+				oldPath := local.SwapTempValue(t.TempDir())
+				t.Cleanup(func() { local.SwapTempValue(oldPath) })
+				if tc.advance {
+					disk := &cfg.StreamingCfg.WALReplicaReadAheadBufferDiskCapacity
+					old := disk.SwapTempValue("0")
+					t.Cleanup(func() { disk.SwapTempValue(old) })
+				}
+			}
 			channel := types.PChannelInfo{Name: t.Name() + uuid.NewString(), AccessMode: types.AccessModeRW, WALReplicaID: 1, Term: 1}
 			raw, err := backend.Open(ctx, &walimpls.OpenOption{Channel: channel})
 			require.NoError(t, err)
@@ -806,4 +824,56 @@ func TestReplicaRetentionWaitsForRemoteSeals(t *testing.T) {
 	require.Len(t, deletes, 1)
 	require.Equal(t, moduleapi.SnapshotOpDelete, deletes[0].Op())
 	require.EqualValues(t, 100, deletes[0].Key().SegmentID)
+}
+
+func TestReplicaFollowTruncatesWithPhysicalID(t *testing.T) {
+	resource.InitForTest(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	w := adaptImplsToROWAL(newFirstTimeTickWALImpls(nil), func() {})
+	defer w.Close()
+	defer w.availableCancel()
+	b := replica.NewBuffer(10, replica.WithRangeReader(w), replica.WithL1MaxBytes(0))
+	w.replicaBuffer = b
+	w.readQueries = vchannel.NewReplicaQueries(ctx, "p", b, 10)
+	w.follower = newFollower("p", nil, nil)
+	b.Observe([]message.ImmutableMessage{newScannerTestMessage(t, 20, "v1", message.MessageTypeInsert, true)}, 20)
+	id := walimplstest.NewTestMessageID(12)
+	applied := make(chan error, 1)
+	defer mockey.Mock((*clientmanager.WALReplicaClient).Follow).To(func(_ *clientmanager.WALReplicaClient, ctx context.Context, _ types.PChannelInfo, apply func(context.Context, *streamingpb.WALReplicaState, bool) error, reports func(context.Context) (*streamingpb.WatchWALReplicaStateRequest, error)) {
+		state := &streamingpb.WALReplicaState{Checkpoint: &streamingpb.WALCheckpoint{TimeTick: 15}}
+		if err := apply(ctx, state, false); err == nil {
+			applied <- io.ErrUnexpectedEOF
+			return
+		}
+		state.Checkpoint.MessageId = id.IntoProto()
+		if err := apply(ctx, state, false); err != nil {
+			applied <- err
+			return
+		}
+		_, err := reports(ctx)
+		applied <- err
+	}).Build().UnPatch()
+	w.startFollowing()
+	w.startFollowing()
+	select {
+	case err := <-applied:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	w.stopFollowing()
+	c, floor, err := b.Pin(false)
+	require.NoError(t, err)
+	defer c.Close()
+	require.EqualValues(t, 15, floor)
+	replay := mockey.Mock((*roWALAdaptorImpl).ReadRange).To(func(_ *roWALAdaptorImpl, _ context.Context, anchor message.MessageID, after, through uint64, vc string) ([]message.ImmutableMessage, error) {
+		require.True(t, anchor.EQ(id))
+		require.EqualValues(t, 15, after)
+		require.EqualValues(t, 20, through)
+		return nil, context.DeadlineExceeded
+	}).Build()
+	defer replay.UnPatch()
+	_, err = c.Window(ctx, 20, "")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }

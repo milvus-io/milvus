@@ -492,6 +492,31 @@ func reconstructStructFieldDataForQuery(results *milvuspb.QueryResults, schema *
 	results.OutputFields = outputFields
 }
 
+// timestampAliases maps repeated projections to the first field that will
+// convert their payload. Only indices survive into the conversion loop.
+func timestampAliases(results []*schemapb.FieldData) map[int]int {
+	var aliases map[int]int
+	first := make(map[*schemapb.TimestamptzArray]int)
+	for i, field := range results {
+		if field.GetType() != schemapb.DataType_Timestamptz {
+			continue
+		}
+		source := field.GetScalars().GetTimestamptzData()
+		if source == nil {
+			continue
+		}
+		if index, ok := first[source]; ok {
+			if aliases == nil {
+				aliases = make(map[int]int)
+			}
+			aliases[i] = index
+		} else {
+			first[source] = i
+		}
+	}
+	return aliases
+}
+
 func extractFieldsFromResults(results []*schemapb.FieldData, timezone string, fieldList []string) error {
 	targetLocation, err := time.LoadLocation(timezone)
 	if err != nil {
@@ -499,8 +524,14 @@ func extractFieldsFromResults(results []*schemapb.FieldData, timezone string, fi
 		return merr.WrapErrParameterInvalidMsg("got invalid timezone: %s", timezone)
 	}
 
-	for _, fieldData := range results {
+	aliases := timestampAliases(results)
+	for i, fieldData := range results {
 		if fieldData.GetType() != schemapb.DataType_Timestamptz {
+			continue
+		}
+		if first, ok := aliases[i]; ok {
+			fieldData.GetScalars().Data = results[first].GetScalars().Data
+			fieldData.Type = schemapb.DataType_Array
 			continue
 		}
 
@@ -514,7 +545,7 @@ func extractFieldsFromResults(results []*schemapb.FieldData, timezone string, fi
 		}
 
 		utcTimestamps := scalarField.GetTimestamptzData().GetData()
-		extractedResults := make([]*schemapb.ScalarField, 0, len(fieldList))
+		extractedResults := make([]*schemapb.ScalarField, 0, len(utcTimestamps))
 
 		for _, ts := range utcTimestamps {
 			t := time.UnixMicro(ts).UTC()
@@ -534,7 +565,7 @@ func extractFieldsFromResults(results []*schemapb.FieldData, timezone string, fi
 			})
 		}
 
-		fieldData.GetScalars().Data = &schemapb.ScalarField_ArrayData{
+		scalarField.Data = &schemapb.ScalarField_ArrayData{
 			ArrayData: &schemapb.ArrayArray{
 				Data:        extractedResults,
 				ElementType: schemapb.DataType_Int64,
@@ -552,8 +583,13 @@ func timestamptzUTC2IsoStr(results []*schemapb.FieldData, colTimezone string) er
 		return merr.WrapErrParameterInvalidMsg("got invalid default timezone: %s", colTimezone)
 	}
 
-	for _, fieldData := range results {
+	aliases := timestampAliases(results)
+	for i, fieldData := range results {
 		if fieldData.GetType() != schemapb.DataType_Timestamptz {
+			continue
+		}
+		if first, ok := aliases[i]; ok {
+			fieldData.GetScalars().Data = results[first].GetScalars().Data
 			continue
 		}
 
@@ -585,7 +621,7 @@ func timestamptzUTC2IsoStr(results []*schemapb.FieldData, colTimezone string) er
 		}
 
 		// Replace the TimestamptzData with the new StringData in place.
-		fieldData.GetScalars().Data = &schemapb.ScalarField_StringData{
+		scalarField.Data = &schemapb.ScalarField_StringData{
 			StringData: &schemapb.StringArray{
 				Data: isoStrings,
 			},

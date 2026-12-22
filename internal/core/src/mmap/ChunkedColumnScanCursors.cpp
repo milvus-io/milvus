@@ -599,7 +599,7 @@ RawColumnBase::ReadArrayLengths(OpContext* ctx,
     AssertInfo(
         count >= 0 && (range ? range->start >= 0 && range->start <= total &&
                                    count <= total - range->start
-                             : count == 0 || offsets->data != nullptr),
+                             : count == 0 || offsets->HasData()),
         "invalid ARRAY length input");
 
     // The scratch bounds callback overhead without shortening the source pin:

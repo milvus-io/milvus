@@ -49,7 +49,9 @@ ScanRawField(milvus::OpContext* op_ctx,
                                segment.get_segment_id(),
                                field_id.get(),
                                "strict group membership");
-    if (!segment.HasFieldData(field_id)) {
+    const bool has_data = snapshot ? snapshot->HasFieldData(field_id)
+                                   : segment.HasFieldData(field_id);
+    if (!has_data) {
         return false;
     }
     if (row_count == 0) {

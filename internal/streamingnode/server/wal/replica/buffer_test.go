@@ -23,7 +23,7 @@ func TestBufferTruncateAtPublishedCheckpoint(t *testing.T) {
 	query, floor, err := b.Pin(false)
 	require.NoError(t, err)
 	require.EqualValues(t, 10, floor)
-	window, err := query.Window(15)
+	window, err := query.Window(t.Context(), 15, "")
 	require.NoError(t, err)
 	require.Len(t, window, 2)
 
@@ -48,7 +48,7 @@ func TestBufferTruncateAtPublishedCheckpoint(t *testing.T) {
 	require.NoError(t, err)
 	defer next.Close()
 	require.EqualValues(t, 20, floor)
-	window, err = next.Window(21)
+	window, err = next.Window(t.Context(), 21, "")
 	require.NoError(t, err)
 	require.Len(t, window, 1)
 	require.EqualValues(t, 21, window[0].TimeTick())

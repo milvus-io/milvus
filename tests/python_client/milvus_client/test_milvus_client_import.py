@@ -1,6 +1,7 @@
 import csv
 import json
 import os
+import re
 import time
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -664,14 +665,20 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         progress = self._import_and_wait(
             collection_name, [files], {"sep": "|"} if damage == "csv_short_row" else {}, expected_state="Failed"
         )
-        expected_reason = {
-            "numpy_row_count": "not aligned",
-            "numpy_truncated": "eof",
-            "parquet_footer": "parquet",
-            "jsonl_tail": "eof",
-            "csv_short_row": "number of fields",
-        }
-        assert expected_reason[damage] in progress.get("reason", "").lower(), progress
+        reason = progress.get("reason", "").lower()
+        if damage == "numpy_row_count":
+            assert re.search(
+                r'numpy field "(?:id|vector)" has (?:31 rows, expected 32|32 rows, expected 31)',
+                reason,
+            ), progress
+        else:
+            expected_reason = {
+                "numpy_truncated": "eof",
+                "parquet_footer": "parquet",
+                "jsonl_tail": "eof",
+                "csv_short_row": "number of fields",
+            }
+            assert expected_reason[damage] in reason, progress
         self.refresh_load(client, collection_name)
         self._assert_import_rows(client, collection_name, existing)
         self.release_collection(client, collection_name)

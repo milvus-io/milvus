@@ -14,10 +14,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "BinaryRangeExpr.h"
 #include "ConsumerExprTestBase.h"
 #include "ExprBatchTestUtils.h"
 #include "ExprIndexIntegrationTestUtils.h"
 #include "TermExpr.h"
+#include "UnaryExpr.h"
 #include "index/contracts/query/IJsonIndexReader.h"
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
@@ -1398,4 +1400,161 @@ TEST(JsonIndexNaNTest, TermExprWithNaNUsesIndexForMixedAndRawDataForAllNaN) {
         EXPECT_TRUE(not_d_all_nan_res[r]) << "row " << r;
     }
     EXPECT_FALSE(not_d_all_nan_res[4]);  // SQL NULL
+}
+
+TEST(JsonIndexPrecisionTest,
+     SealedDoublePathIndexBypassedForPreciseInt64Bounds) {
+    const std::vector<std::string> json_strs = {
+        R"({"a": 9007199254740991})",  // 0: 2^53 - 1
+        R"({"a": 9007199254740992})",  // 1: 2^53
+        R"({"a": 9007199254740993})",  // 2: 2^53 + 1
+        R"({"a": 1})",                 // 3: int64 1
+        R"({"a": 1.5})",               // 4: double 1.5
+        R"({"a": 1e20})",              // 5: double 1e20
+        R"({"a": "str"})",             // 6: string
+        R"({"a": null})",              // 7: null
+        R"({})",                       // 8: missing
+    };
+    const int64_t N = static_cast<int64_t>(json_strs.size());
+
+    auto schema = std::make_shared<Schema>();
+    schema->AddDebugField(
+        "fakevec", DataType::VECTOR_FLOAT, 16, knowhere::metric::L2);
+    auto i64_fid = schema->AddDebugField("age64", DataType::INT64);
+    auto json_fid = schema->AddDebugField("json", DataType::JSON);
+    schema->set_primary_field_id(i64_fid);
+
+    auto seg = CreateSealedSegment(schema);
+    auto json_field =
+        std::make_shared<FieldData<milvus::Json>>(DataType::JSON, false);
+    std::vector<milvus::Json> jsons;
+    jsons.reserve(json_strs.size());
+    for (const auto& json_str : json_strs) {
+        jsons.emplace_back(simdjson::padded_string(json_str));
+    }
+    json_field->add_json_data(jsons);
+
+    InstallJsonConsumerIndex(
+        *seg, json_fid, {json_field}, "/a", JsonCastType::FromString("DOUBLE"));
+    auto cm = milvus::storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    auto load_info = PrepareSingleFieldInsertBinlog(
+        1, 1, 1, json_fid.get(), {json_field}, cm);
+    seg->LoadFieldData(load_info);
+
+    auto col = expr::ColumnInfo(json_fid, DataType::JSON, {"a"});
+    auto make_double = [](double v) {
+        proto::plan::GenericValue val;
+        val.set_float_val(v);
+        return val;
+    };
+    auto eval_expr = [&](const expr::TypedExprPtr& expr) {
+        auto plan =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+        return ExecuteQueryExpr(plan, seg.get(), N, MAX_TIMESTAMP);
+    };
+
+    constexpr double kTwoPow53 = 9007199254740992.0;
+
+    auto unary_eq = std::make_shared<expr::UnaryRangeFilterExpr>(
+        col,
+        proto::plan::OpType::Equal,
+        make_double(kTwoPow53),
+        std::vector<proto::plan::GenericValue>{});
+    {
+        exec::PhyUnaryRangeFilterExpr phy(
+            {}, unary_eq, "unary-probe", nullptr, seg.get(), N, N, 0);
+        phy.EnsureExecPathDetermined();
+        EXPECT_EQ(phy.GetExecPath(), exec::ExprExecPath::RawData);
+    }
+    auto unary_eq_res = eval_expr(unary_eq);
+    EXPECT_FALSE(unary_eq_res[0]);
+    EXPECT_TRUE(unary_eq_res[1]);
+    EXPECT_FALSE(unary_eq_res[2]);  // 2^53 + 1 must not match via lossy index
+
+    auto unary_gt = std::make_shared<expr::UnaryRangeFilterExpr>(
+        col,
+        proto::plan::OpType::GreaterThan,
+        make_double(kTwoPow53),
+        std::vector<proto::plan::GenericValue>{});
+    auto unary_gt_res = eval_expr(unary_gt);
+    EXPECT_FALSE(unary_gt_res[0]);
+    EXPECT_FALSE(unary_gt_res[1]);
+    EXPECT_TRUE(unary_gt_res[2]);
+    EXPECT_TRUE(unary_gt_res[5]);
+    EXPECT_FALSE(unary_gt_res[6]);
+    EXPECT_FALSE(unary_gt_res[7]);
+    EXPECT_FALSE(unary_gt_res[8]);
+
+    auto unary_ne = std::make_shared<expr::UnaryRangeFilterExpr>(
+        col,
+        proto::plan::OpType::NotEqual,
+        make_double(kTwoPow53),
+        std::vector<proto::plan::GenericValue>{});
+    auto unary_ne_res = eval_expr(unary_ne);
+    EXPECT_TRUE(unary_ne_res[0]);
+    EXPECT_FALSE(unary_ne_res[1]);
+    EXPECT_TRUE(unary_ne_res[2]);
+    EXPECT_FALSE(unary_ne_res[6]);
+    EXPECT_FALSE(unary_ne_res[7]);
+    EXPECT_FALSE(unary_ne_res[8]);
+
+    auto bin_eq = std::make_shared<expr::BinaryRangeFilterExpr>(
+        col, make_double(kTwoPow53), make_double(kTwoPow53), true, true);
+    {
+        exec::PhyBinaryRangeFilterExpr phy(
+            {}, bin_eq, "binary-probe", nullptr, seg.get(), N, N, 0);
+        phy.EnsureExecPathDetermined();
+        EXPECT_EQ(phy.GetExecPath(), exec::ExprExecPath::RawData);
+    }
+    auto bin_eq_res = eval_expr(bin_eq);
+    EXPECT_FALSE(bin_eq_res[0]);
+    EXPECT_TRUE(bin_eq_res[1]);
+    EXPECT_FALSE(bin_eq_res[2]);
+
+    auto term_precise = std::make_shared<expr::TermFilterExpr>(
+        col,
+        std::vector<proto::plan::GenericValue>{make_double(1.5),
+                                               make_double(kTwoPow53)},
+        false);
+    {
+        exec::PhyTermFilterExpr phy({},
+                                    term_precise,
+                                    "term-probe",
+                                    nullptr,
+                                    seg.get(),
+                                    N,
+                                    MAX_TIMESTAMP,
+                                    N,
+                                    0);
+        phy.EnsureExecPathDetermined();
+        EXPECT_EQ(phy.GetExecPath(), exec::ExprExecPath::RawData);
+    }
+    auto term_precise_res = eval_expr(term_precise);
+    EXPECT_FALSE(term_precise_res[0]);
+    EXPECT_TRUE(term_precise_res[1]);
+    EXPECT_FALSE(term_precise_res[2]);
+    EXPECT_TRUE(term_precise_res[4]);
+    EXPECT_FALSE(term_precise_res[6]);
+    EXPECT_FALSE(term_precise_res[7]);
+    EXPECT_FALSE(term_precise_res[8]);
+
+    auto not_term_precise = std::make_shared<expr::LogicalUnaryExpr>(
+        expr::LogicalUnaryExpr::OpType::LogicalNot, term_precise);
+    auto not_term_precise_res = eval_expr(not_term_precise);
+    EXPECT_TRUE(not_term_precise_res[0]);
+    EXPECT_FALSE(not_term_precise_res[1]);
+    EXPECT_TRUE(not_term_precise_res[2]);
+    EXPECT_TRUE(not_term_precise_res[5]);
+    EXPECT_FALSE(not_term_precise_res[6]);
+    EXPECT_FALSE(not_term_precise_res[7]);
+    EXPECT_FALSE(not_term_precise_res[8]);
+
+    auto term_bigint = std::make_shared<expr::TermFilterExpr>(
+        col,
+        std::vector<proto::plan::GenericValue>{make_double(1e20),
+                                               make_double(2.5)},
+        false);
+    auto term_bigint_res = eval_expr(term_bigint);
+    EXPECT_TRUE(term_bigint_res[5]);
 }

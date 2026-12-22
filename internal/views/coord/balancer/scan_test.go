@@ -30,6 +30,36 @@ func scanTestCache(sizes ...int) *balancercache.Cache {
 	return c
 }
 
+func TestScaleOutMixesCollectionIDsAcrossDiscoveryBatches(t *testing.T) {
+	// One equal-priority shard per collection, registered in creation order.
+	const collections = 2 * discoveryShardLimit
+	c := scanTestCache(slices.Repeat([]int{1}, collections)...)
+	t.Cleanup(c.Close)
+	c.PublishNode(1, &NodeInfo{NodeID: 1, Alive: true, ResourceGroup: "rg1"})
+	b := NewDefaultBalancer(c, nil, nil, nil)
+	c.PublishNode(2, &NodeInfo{NodeID: 2, Alive: true, ResourceGroup: "rg1"})
+	for b.dispatch(topologyChanges) >= 0 {
+	}
+
+	var expected []qviews.ShardID
+	for id := range c.GetResourceGroup("rg1").RangeCollections {
+		expected = append(expected, cacheShard(id, id*10))
+	}
+	require.Len(t, expected, collections)
+	for batch := range slices.Chunk(expected, discoveryShardLimit) {
+		got := b.ready.take(discoveryShardLimit)
+		require.Equal(t, batch, got)
+		// Both older and newer collections should get a turn in each batch.
+		older := 0
+		for _, shard := range got {
+			if id, _ := c.CollectionForReplica(shard.ReplicaID); id <= collections/2 {
+				older++
+			}
+		}
+		require.InDelta(t, discoveryShardLimit/2, older, discoveryShardLimit/4)
+	}
+}
+
 func TestDiscoveryLargeCollectionAndLocalScope(t *testing.T) {
 	c := scanTestCache(10000, 1)
 	t.Cleanup(c.Close)

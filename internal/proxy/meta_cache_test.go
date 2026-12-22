@@ -5208,3 +5208,27 @@ func TestMetaCache_Close(t *testing.T) {
 	cache.Close()
 	cache.Close()
 }
+
+func TestInitMetaCache_FailureUnwatchesConfigHandlers(t *testing.T) {
+	cfg := &paramtable.Get().ProxyCfg
+	mgr := paramtable.GetBaseTable().Manager()
+	baseEnabled := len(mgr.Dispatcher.Get(cfg.MetaCacheEvictionEnabled.Key))
+	baseMax := len(mgr.Dispatcher.Get(cfg.MetaCacheMaxCollections.Key))
+
+	client := &MockMixCoordClientInterface{
+		listPolicy: func(ctx context.Context, in *internalpb.ListPolicyRequest) (*internalpb.ListPolicyResponse, error) {
+			return nil, errors.New("mock listPolicy failure")
+		},
+	}
+
+	for i := 0; i < 5; i++ {
+		cache, err := initMetaCache(context.Background(), client)
+		assert.Error(t, err)
+		assert.Nil(t, cache)
+	}
+
+	assert.Len(t, mgr.Dispatcher.Get(cfg.MetaCacheEvictionEnabled.Key), baseEnabled,
+		"failed initMetaCache must close MetaCache and unregister evictionEnabled watcher")
+	assert.Len(t, mgr.Dispatcher.Get(cfg.MetaCacheMaxCollections.Key), baseMax,
+		"failed initMetaCache must close MetaCache and unregister maxCollections watcher")
+}
