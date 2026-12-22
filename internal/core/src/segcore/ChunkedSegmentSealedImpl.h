@@ -86,6 +86,7 @@
 #include "segcore/SegmentInterface.h"
 #include "segcore/SegmentLoadInfo.h"
 #include "segcore/Types.h"
+#include "segcore/VoeColumn.h"
 #include "segcore/storagev2translator/GroupCTMeta.h"
 #include "storage/MmapChunkManager.h"
 #ifdef MILVUS_UNIT_TEST
@@ -158,6 +159,7 @@ struct RuntimeResourceState {
     void
     ReleaseColumnMemory(FieldId id);
 
+    VoeColumn::Bindings voe_columns;
     std::unordered_map<std::string, std::shared_ptr<StructElementOffsetsSealed>>
         struct_to_element_offsets;
     std::unordered_map<FieldId, std::shared_ptr<StructElementOffsetsSealed>>

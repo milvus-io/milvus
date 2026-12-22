@@ -95,6 +95,8 @@ NextSegmentInstanceUid() {
     return counter.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
+class VoeColumn;
+
 // Request-scoped read snapshot for sealed segments. Captured exactly once per
 // search/retrieve request while the request read lease is held; it reads the
 // immutable published state without locks or per-chunk re-capture. Growing
@@ -146,6 +148,12 @@ class SegmentReadSnapshot {
     // state. Consumers that require element-to-row conversion must check it.
     virtual std::shared_ptr<const IStructElementOffsets>
     GetStructElementOffsets(FieldId field_id) const = 0;
+
+    // Borrow the structure data paired with this snapshot's raw column.
+    virtual const VoeColumn*
+    GetVoeColumn(FieldId) const {
+        return nullptr;
+    }
 };
 
 using SegmentReadSnapshotPtr = std::shared_ptr<const SegmentReadSnapshot>;

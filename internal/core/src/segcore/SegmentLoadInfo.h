@@ -34,6 +34,7 @@
 #include "index/LoadResource.h"
 #include "index/Meta.h"
 #include "milvus-storage/column_groups.h"
+#include "milvus-storage/manifest.h"
 #include "pb/common.pb.h"
 #include "pb/index_cgo_msg.pb.h"
 #include "pb/segcore.pb.h"
@@ -84,8 +85,8 @@ struct PreparedTextIndexLoad {
     Prepare(std::shared_ptr<proto::indexcgo::LoadTextIndexInfo> info);
 };
 
-// Both projections come from the same immutable manifest revision. A populated
-// groups pointer with null struct_bindings denotes a legacy manifest.
+// All projections share one immutable manifest revision. A populated groups
+// pointer with null struct_bindings denotes a legacy manifest.
 struct ManifestFieldMetadata {
     ManifestFieldMetadata() = default;
     ManifestFieldMetadata(
@@ -94,6 +95,8 @@ struct ManifestFieldMetadata {
 
     std::shared_ptr<milvus_storage::api::ColumnGroups> groups;
     std::shared_ptr<const ExternalStructBindings> struct_bindings;
+    using VoeGroups = std::vector<milvus_storage::api::VoeGroup>;
+    std::shared_ptr<const VoeGroups> voe = nullptr;
 };
 
 // Planning inputs copied from one published generation. They do not retain
