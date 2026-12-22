@@ -144,15 +144,12 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	warnLegacyAsyncLoadThreads(ctx, pt)
 	pt.WatchPoolSize(&pt.QueryNodeCfg.SearchFanoutPoolSize, "querynode.searchfanout.poolsize", updateSearchFanoutThreads)
 
-	knowhereBuildPoolSize := uint32(float32(paramtable.Get().QueryNodeCfg.InterimIndexBuildParallelRate.GetAsFloat()) * float32(hardware.GetCPUNum()))
-	if knowhereBuildPoolSize < uint32(1) {
-		knowhereBuildPoolSize = uint32(1)
-	}
+	knowhereBuildPoolSize := pt.QueryNodeCfg.KnowhereBuildPoolWorkers()
 	mlog.Info(ctx, "set up knowhere build pool size", mlog.Uint32("pool_size", knowhereBuildPoolSize))
 	cKnowhereBuildPoolSize := C.uint32_t(knowhereBuildPoolSize)
 	C.SegcoreSetKnowhereBuildThreadPoolNum(cKnowhereBuildPoolSize)
 
-	cGrowingBuildPoolRatio := C.float(paramtable.Get().QueryNodeCfg.InterimIndexBuildParallelRate.GetAsFloat())
+	cGrowingBuildPoolRatio := C.float(pt.QueryNodeCfg.InterimIndexBuildParallelRate.GetAsFloat())
 	C.SegcoreSetGrowingIndexBuildPoolRatio(cGrowingBuildPoolRatio)
 
 	cExprBatchSize := C.int64_t(paramtable.Get().QueryNodeCfg.ExprEvalBatchSize.GetAsInt64())

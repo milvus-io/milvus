@@ -37,7 +37,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
-	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -100,14 +99,10 @@ func initSQPool() {
 // ChainPool bounds heavy native function-chain execution across requests.
 // Submit only at the native operator boundary, never both around a chain and
 // inside its operators: nested submissions to the same pool can deadlock.
-func chainPoolSize() int {
-	return max(1, hardware.GetCPUNum()*max(1, paramtable.Get().QueryNodeCfg.ChainPoolSizeFactor.GetAsInt()))
-}
-
 func initChainPool() {
 	chainOnce.Do(func() {
 		pt := paramtable.Get()
-		size := chainPoolSize()
+		size := pt.QueryNodeCfg.ChainPoolWorkers()
 		pool := conc.NewPool[any](size,
 			conc.WithPreAlloc(false),
 			conc.WithDisablePurge(false),
@@ -131,22 +126,14 @@ func GetChainPool() *conc.Pool[any] {
 
 func ResizeChainPool(evt *config.Event) {
 	if evt.HasUpdated {
-		resizePool(GetChainPool(), chainPoolSize(), "ChainPool")
+		resizePool(GetChainPool(), paramtable.Get().QueryNodeCfg.ChainPoolWorkers(), "ChainPool")
 	}
-}
-
-func dynamicPoolSize() int {
-	size := hardware.GetCPUNum() * paramtable.Get().QueryNodeCfg.DynamicPoolSizeFactor.GetAsInt()
-	if size < 1 {
-		size = hardware.GetCPUNum()
-	}
-	return size
 }
 
 func initDynamicPool() {
 	dynOnce.Do(func() {
 		pt := paramtable.Get()
-		size := dynamicPoolSize()
+		size := pt.QueryNodeCfg.DynamicPoolWorkers()
 		pool := conc.NewPool[any](
 			size,
 			conc.WithPreAlloc(false),
@@ -187,18 +174,10 @@ func initLoadPool() {
 	})
 }
 
-func mutatePoolSize() int {
-	size := hardware.GetCPUNum() * paramtable.Get().QueryNodeCfg.MutatePoolSizeFactor.GetAsInt()
-	if size < 1 {
-		size = hardware.GetCPUNum()
-	}
-	return size
-}
-
 func initMutatePool() {
 	mutatePoolOnce.Do(func() {
 		pt := paramtable.Get()
-		size := mutatePoolSize()
+		size := pt.QueryNodeCfg.MutatePoolWorkers()
 		pool := conc.NewPool[any](
 			size,
 			conc.WithPreAlloc(false),
@@ -241,13 +220,13 @@ func GetMutatePool() *conc.Pool[any] {
 
 func ResizeMutatePool(evt *config.Event) {
 	if evt.HasUpdated {
-		resizePool(GetMutatePool(), mutatePoolSize(), "MutatePool")
+		resizePool(GetMutatePool(), paramtable.Get().QueryNodeCfg.MutatePoolWorkers(), "MutatePool")
 	}
 }
 
 func ResizeDynamicPool(evt *config.Event) {
 	if evt.HasUpdated {
-		resizePool(GetDynamicPool(), dynamicPoolSize(), "DynamicPool")
+		resizePool(GetDynamicPool(), paramtable.Get().QueryNodeCfg.DynamicPoolWorkers(), "DynamicPool")
 	}
 }
 

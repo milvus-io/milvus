@@ -71,7 +71,6 @@ const (
 	DefaultThreadPoolMaxThreadsSize            = 16
 	DefaultStorageIopsInitialRate              = uint32(2000)
 	DefaultStorageIopsMaxRate                  = uint32(5000)
-	DefaultKnowhereFetchThreadPoolMaxSize      = 100
 
 	DefaultSessionTTL        = 15 // s
 	DefaultSessionRetryTimes = 30
@@ -5062,21 +5061,6 @@ func (p *queryNodeConfig) ResolveDiskWriterSettings() DiskWriterSettings {
 	}
 }
 
-// LocalFileIOWorkers resolves the factor before converting it to a native int.
-func (p *queryNodeConfig) LocalFileIOWorkers() int {
-	cores := hardware.GetCPUNum()
-	factor, err := strconv.ParseFloat(p.LocalFileIOThreadPoolSizeFactor.GetValue(), 64)
-	workers := float64(cores) * factor
-	if err != nil || factor < 0 || math.IsNaN(workers) || workers > math.MaxInt32 {
-		return cores
-	}
-	// A decimal factor such as 0.14 on 50 cores can land one ULP above 7.
-	if workers > 1 {
-		workers = math.Nextafter(workers, 0)
-	}
-	return int(math.Ceil(workers))
-}
-
 // ResolveLoadAdmissionLimits returns QueryNode's effective byte and slot limits.
 // The declared defaults apply only to async loading. Use the lookup's missing
 // status, not its numeric value, so explicit values (including 0) always win.
@@ -5530,59 +5514,6 @@ If set to 0, time based eviction is disabled.`,
 	}
 	p.EnableDisk.Init(base.mgr)
 
-	p.KnowhereThreadPoolSize = ParamItem{
-		Key:          "queryNode.segcore.knowhereThreadPoolNumRatio",
-		Version:      "2.0.0",
-		DefaultValue: "4",
-		Formatter: func(v string) string {
-			factor := getAsFloat(v)
-			if factor <= 0 || !p.EnableDisk.GetAsBool() {
-				factor = 1
-			} else if factor > 32 {
-				factor = 32
-			}
-			knowhereThreadPoolSize := uint32(float64(hardware.GetCPUNum()) * factor)
-			return strconv.FormatUint(uint64(knowhereThreadPoolSize), 10)
-		},
-		Doc:    "The number of threads in knowhere's thread pool. If disk is enabled, the pool size will multiply with knowhereThreadPoolNumRatio([1, 32]).",
-		Export: true,
-	}
-	p.KnowhereThreadPoolSize.Init(base.mgr)
-
-	p.KnowhereFetchThreadPoolMaxSize = ParamItem{
-		Key:          "queryNode.segcore.knowhereFetchThreadPoolMaxSize",
-		Version:      "3.1.0",
-		DefaultValue: strconv.Itoa(DefaultKnowhereFetchThreadPoolMaxSize),
-		Formatter: func(v string) string {
-			if limit, err := strconv.ParseUint(v, 10, 32); err != nil || limit == 0 {
-				return strconv.Itoa(DefaultKnowhereFetchThreadPoolMaxSize)
-			}
-			return v
-		},
-		Doc:    "Maximum number of threads in the Knowhere object storage fetch pool. Invalid or non-positive values use the default of 100.",
-		Export: true,
-	}
-	p.KnowhereFetchThreadPoolMaxSize.Init(base.mgr)
-
-	p.KnowhereFetchThreadPoolSize = ParamItem{
-		Key:          "queryNode.segcore.knowhereFetchThreadPoolNumRatio",
-		Version:      "2.6.0",
-		DefaultValue: "16",
-		Formatter: func(v string) string {
-			factor := getAsFloat(v)
-			if factor <= 0 || math.IsNaN(factor) || math.IsInf(factor, 0) {
-				factor = 1
-			}
-			// Apply the limit before converting large products to an integer.
-			limit := p.KnowhereFetchThreadPoolMaxSize.GetAsUint32()
-			threads := min(float64(hardware.GetCPUNum())*factor, float64(limit))
-			return strconv.FormatUint(uint64(max(1, threads)), 10)
-		},
-		Doc:    "Fetch threads per CPU core, limited by knowhereFetchThreadPoolMaxSize. Invalid or non-positive ratios use 1. The pool has at least one thread.",
-		Export: true,
-	}
-	p.KnowhereFetchThreadPoolSize.Init(base.mgr)
-
 	p.ChunkRows = ParamItem{
 		Key:          "queryNode.segcore.chunkRows",
 		Version:      "2.0.0",
@@ -5708,15 +5639,6 @@ This defaults to true, indicating that Milvus creates temporary index for growin
 		Export:       true,
 	}
 	p.InterimIndexMemExpandRate.Init(base.mgr)
-
-	p.InterimIndexBuildParallelRate = ParamItem{
-		Key:          "queryNode.segcore.interimIndex.buildParallelRate",
-		Version:      "2.0.0",
-		DefaultValue: "0.5",
-		Doc:          "the ratio of building interim index parallel matched with cpu num",
-		Export:       true,
-	}
-	p.InterimIndexBuildParallelRate.Init(base.mgr)
 
 	p.InterimIndexGrowingBuildThreadRate = ParamItem{
 		Key:          "queryNode.segcore.interimIndex.growingBuildThreadRate",
@@ -6428,43 +6350,8 @@ user-task-polling:
 		Export:       true,
 	}
 	p.SchedulePolicyMaxPendingTaskPerUser.Init(base.mgr)
-	p.initWorkerPools(base)
 
-	p.ChainPoolSizeFactor = ParamItem{
-		Key:          "queryNode.segcore.chainPoolSizeFactor",
-		Version:      "3.1.0",
-		DefaultValue: "1",
-		Doc:          "size factor (CPUNum * factor) of the native function-chain pool; isolated from ordinary query field retrieval; values below 1 use 1",
-		Export:       true,
-	}
-	p.ChainPoolSizeFactor.Init(base.mgr)
-
-	p.MutatePoolSizeFactor = ParamItem{
-		Key:          "queryNode.segcore.mutatePoolSizeFactor",
-		Version:      "3.0.0",
-		DefaultValue: "2",
-		Doc:          "size factor (CPUNum * factor) of the online-write cgo pool for segment insert/delete; isolated from the load/management pool so segment loading cannot starve online writes",
-		Export:       true,
-	}
-	p.MutatePoolSizeFactor.Init(base.mgr)
-
-	p.DynamicPoolSizeFactor = ParamItem{
-		Key:          "queryNode.segcore.dynamicPoolSizeFactor",
-		Version:      "3.0.0",
-		DefaultValue: "1",
-		Doc:          "size factor (CPUNum * factor) of the dynamic cgo pool for segment create/release/statistics/index-info",
-		Export:       true,
-	}
-	p.DynamicPoolSizeFactor.Init(base.mgr)
-
-	p.DeletePoolSizeFactor = ParamItem{
-		Key:          "queryNode.segcore.deletePoolSizeFactor",
-		Version:      "3.0.0",
-		DefaultValue: "1",
-		Doc:          "size factor (CPUNum * factor) of the DeleteBatch dispatch pool",
-		Export:       true,
-	}
-	p.DeletePoolSizeFactor.Init(base.mgr)
+	p.initPoolParams(base)
 
 	p.LoadTransientBudgetBytes = ParamItem{
 		Key:          "queryNode.segcore.load.admission.transientBudgetBytes",
@@ -6537,20 +6424,10 @@ user-task-polling:
 	}
 	p.LoadFieldDataCellTargetSizeBytes.Init(base.mgr)
 
-	const localIO = "queryNode.segcore.load.localFileIO."
-	p.LocalFileIOThreadPoolSizeFactor = ParamItem{
-		Key:          localIO + "threadPoolSizeFactor",
-		Version:      "3.1.0",
-		DefaultValue: "1",
-		Doc:          "Dedicated file workers per CPU, rounded up to at most 1024. Zero uses ASYNC_LOAD.",
-		Export:       false,
-	}
-	p.LocalFileIOThreadPoolSizeFactor.Init(base.mgr)
-
 	// Preserve the existing disk writer keys as fallbacks during migration.
 	initWriter := func(item *ParamItem, key, legacy, value, doc string) {
 		*item = ParamItem{
-			Key:          localIO + key,
+			Key:          localFileIOPrefix + key,
 			FallbackKeys: []string{"common.diskWrite" + legacy},
 			Version:      "2.6.0",
 			DefaultValue: value,
@@ -6866,15 +6743,6 @@ user-task-polling:
 	}
 	p.SkipGrowingSegmentBF.Init(base.mgr)
 
-	p.WorkerPoolingSize = ParamItem{
-		Key:          "queryNode.workerPooling.size",
-		Version:      "2.4.7",
-		Doc:          "the size for worker querynode client pool",
-		DefaultValue: "10",
-		Export:       true,
-	}
-	p.WorkerPoolingSize.Init(base.mgr)
-
 	p.PartialResultRequiredDataRatio = ParamItem{
 		Key:          "proxy.partialResultRequiredDataRatio",
 		Version:      "2.6.0",
@@ -6956,18 +6824,6 @@ user-task-polling:
 		Export:       false,
 	}
 	p.ExternalCollectionRawDataFactor.Init(base.mgr)
-
-	p.QueryViewTransformLogDrainConcurrency = ParamItem{
-		Key:          "queryNode.queryView.transformLogDrainConcurrencyRatio",
-		Version:      "3.1.0",
-		DefaultValue: "0.25",
-		Doc:          "QueryNode-wide TransformLog backlog drain worker count is max(1, floor(CPU count * ratio)). Updates existing worker pools dynamically.",
-		Export:       true,
-		Formatter: func(v string) string {
-			return strconv.Itoa(max(1, int(float64(hardware.GetCPUNum())*getAsFloat(v))))
-		},
-	}
-	p.QueryViewTransformLogDrainConcurrency.Init(base.mgr)
 }
 
 // /////////////////////////////////////////////////////////////////////////////
