@@ -342,8 +342,8 @@ func TestSummaryGCRetiresDroppedIndexReadinessBeforeFileRemoval(t *testing.T) {
 	require.NoError(t, im.UseSegmentSummaries(mt.MetaStore))
 	require.Equal(t, []int64{3}, im.GetIndexedSegments(1, []int64{3}, []int64{100, 101}))
 	discover := mockey.Mock((*GarbageCollector).getManifestIndexFiles).To(
-		func(_ *GarbageCollector, _ context.Context, _ *packed.ManifestIOContext, _ *meta.SegmentInfo) (map[string]struct{}, bool, error) {
-			return map[string]struct{}{indexFile: {}}, false, nil
+		func(_ *GarbageCollector, _ context.Context, _ *packed.ManifestIOContext, _ *meta.SegmentInfo) (map[string]struct{}, []int64, bool, error) {
+			return map[string]struct{}{indexFile: {}}, []int64{20, 21}, false, nil
 		}).Build()
 	defer discover.UnPatch()
 	remove := mockey.Mock((*GarbageCollector).removeObjectFilesWithResult).To(

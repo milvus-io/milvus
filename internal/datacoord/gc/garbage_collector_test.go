@@ -109,10 +109,13 @@ func TestGarbageCollectorManifestReadContextPerSweep(t *testing.T) {
 				}))
 				// A read failure cannot authorize deletion of a manifest still present.
 				defer mockey.Mock((*GarbageCollector).manifestExists).Return(true).Build().UnPatch()
+				var seenMu sync.Mutex
 				var seen []*packed.ManifestIOContext
 				var cancel context.CancelFunc
 				defer mockey.Mock(packed.GetManifestIndexInfosAsync).To(func(_ context.Context, io *packed.ManifestIOContext, _ string, _ *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error) {
+					seenMu.Lock()
 					seen = append(seen, io)
+					seenMu.Unlock()
 					if cancelRead {
 						cancel()
 						return nil, context.Canceled
@@ -130,11 +133,16 @@ func TestGarbageCollectorManifestReadContextPerSweep(t *testing.T) {
 						gc.RecycleUnusedSegIndexes(ctx, nil)
 					}
 					cancel()
-					wantReads := 2
-					if cancelRead {
-						wantReads = 1
+					if cancelRead && dropped {
+						// Pass 1 prepares dropped segments concurrently, so both segments
+						// in the 2-segment window may enter before the first cancels ctx.
+						require.GreaterOrEqual(t, len(seen), 1)
+						require.LessOrEqual(t, len(seen), 2)
+					} else if cancelRead {
+						require.Len(t, seen, 1)
+					} else {
+						require.Len(t, seen, 2)
 					}
-					require.Len(t, seen, wantReads)
 					for _, io := range seen {
 						require.Same(t, seen[0], io, "reuse the context across this sweep")
 					}
@@ -6654,4 +6662,461 @@ func TestGarbageCollector_PendingSnapshotTrailingSlashPreservesNeighbor(t *testi
 	assert.NoFileExists(t, metadataPath)
 	assert.FileExists(t, neighborManifestPath, "neighboring snapshot directory with shared prefix must survive pending cleanup")
 	assert.FileExists(t, neighborMetadataPath)
+}
+
+func TestDroppedSegmentGCSingleManifestReadAndConcurrentPrep(t *testing.T) {
+	t.Run("reads manifest once per segment in RecycleDroppedSegment and RecycleDroppedSegments with zero Pass 2 reads", func(t *testing.T) {
+		ctx := t.Context()
+		m, dm, err := newMemoryMetaWithSnapshot(t)
+		require.NoError(t, err)
+		require.NoError(t, dm.IndexMeta.UseSegmentSummaries(m.MetaStore))
+		root := t.TempDir()
+		cli := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+
+		addIndexedV3Segment := func(segID, buildID int64) string {
+			basePath := path.Join(root, "insert_log", "100", "10", strconv.FormatInt(segID, 10))
+			require.NoError(t, cli.Write(ctx, path.Join(basePath, "data.parquet"), []byte("data")))
+			require.NoError(t, cli.Write(ctx, path.Join(basePath, "_index", strconv.FormatInt(buildID, 10), "1", "idx.bin"), []byte("idx")))
+			manifestPath := packed.MarshalManifestPath(basePath, 1)
+			require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID:               segID,
+				CollectionID:     100,
+				PartitionID:      10,
+				InsertChannel:    "dml_0_100v0",
+				State:            commonpb.SegmentState_Dropped,
+				DroppedAt:        1,
+				StorageVersion:   storage.StorageV3,
+				ManifestPath:     manifestPath,
+				ManifestHasIndex: true,
+				IndexSummaries: []*datapb.SegmentIndexSummary{
+					{IndexId: 10, BuildId: buildID, FieldId: 101, HasArtifact: true},
+				},
+			})))
+			return manifestPath
+		}
+
+		m1 := addIndexedV3Segment(9001, 8001)
+		m2 := addIndexedV3Segment(9002, 8002)
+
+		var mu sync.Mutex
+		readCounts := make(map[string]int)
+		readPatch := mockey.Mock((*meta.Meta).ReadManifestIndexesWithIO).To(
+			func(_ *meta.Meta, _ context.Context, _ *packed.ManifestIOContext, manifestPath string, _ *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error) {
+				mu.Lock()
+				readCounts[manifestPath]++
+				mu.Unlock()
+				buildID := int64(8001)
+				basePath, _, _ := packed.UnmarshalManifestPath(manifestPath)
+				if manifestPath == m2 {
+					buildID = 8002
+				}
+				return []packed.ManifestIndexInfo{{
+					IndexID:               10,
+					BuildID:               buildID,
+					FieldID:               101,
+					IndexName:             "idx",
+					IndexType:             "STL_SORT",
+					IndexVersion:          1,
+					Path:                  path.Join(basePath, "_index", strconv.FormatInt(buildID, 10), "1"),
+					IndexFileKeys:         []string{"idx.bin"},
+					IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+				}}, nil
+			}).Build()
+		defer readPatch.UnPatch()
+
+		gc := NewGarbageCollector(m, meta.NewMockHandler(), GcTestDomainOption(dm, GcOption{
+			Cli:           cli,
+			DropTolerance: 0,
+		}))
+		defer gc.Close()
+
+		// Single-segment entry point: exactly 1 manifest read.
+		gc.RecycleDroppedSegment(ctx, NewGCManifestReadIO(t), 9001)
+		assert.Nil(t, m.GetSegment(ctx, 9001))
+		assert.Equal(t, 1, readCounts[m1], "RecycleDroppedSegment must read manifest at most once (zero Pass 2 reads)")
+
+		// Batch entry point: exactly 1 manifest read.
+		drops := map[int64]*meta.SegmentInfo{9002: m.GetSegment(ctx, 9002).ShadowClone()}
+		io := packed.NewManifestIOContext(2)
+		defer io.Close()
+		stats := gc.recycleDroppedSegmentsInBatches(ctx, nil, io, drops, map[int64]*meta.SegmentInfo{},
+			typeutil.NewUniqueSet(), map[string]uint64{"dml_0": 1000}, typeutil.NewSet[int64](), nil)
+		assert.Equal(t, 1, stats.recycled)
+		assert.Nil(t, m.GetSegment(ctx, 9002))
+		assert.Equal(t, 1, readCounts[m2], "recycleDroppedSegmentsInBatches must read manifest at most once (zero Pass 2 reads)")
+	})
+
+	t.Run("Pass 1 prepares indexed V3 segments concurrently and obeys slowdown semaphore", func(t *testing.T) {
+		oldConc := Params.DataCoordCfg.GCRemoveConcurrent.SwapTempValue("4")
+		defer Params.DataCoordCfg.GCRemoveConcurrent.SwapTempValue(oldConc)
+
+		ctx := t.Context()
+		m, dm, err := newMemoryMetaWithSnapshot(t)
+		require.NoError(t, err)
+		root := t.TempDir()
+		cli := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+
+		drops := make(map[int64]*meta.SegmentInfo, 4)
+		for i := int64(0); i < 4; i++ {
+			segID := 9100 + i
+			basePath := path.Join(root, "insert_log", "100", "10", strconv.FormatInt(segID, 10))
+			require.NoError(t, cli.Write(ctx, path.Join(basePath, "data.parquet"), []byte("data")))
+			seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID:               segID,
+				CollectionID:     100,
+				PartitionID:      10,
+				InsertChannel:    "dml_0_100v0",
+				State:            commonpb.SegmentState_Dropped,
+				DroppedAt:        1,
+				StorageVersion:   storage.StorageV3,
+				ManifestPath:     packed.MarshalManifestPath(basePath, 1),
+				ManifestHasIndex: true,
+			})
+			require.NoError(t, m.AddSegment(ctx, seg))
+			drops[segID] = seg.ShadowClone()
+		}
+
+		var inFlight atomic.Int32
+		var maxInFlight atomic.Int32
+		started := make(chan struct{}, 8)
+		release := make(chan struct{})
+		readPatch := mockey.Mock((*meta.Meta).ReadManifestIndexesWithIO).To(
+			func(_ *meta.Meta, _ context.Context, _ *packed.ManifestIOContext, _ string, _ *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error) {
+				cur := inFlight.Inc()
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				started <- struct{}{}
+				<-release
+				inFlight.Dec()
+				return nil, nil
+			}).Build()
+		defer readPatch.UnPatch()
+
+		gc := NewGarbageCollector(m, meta.NewMockHandler(), GcTestDomainOption(dm, GcOption{
+			Cli:           cli,
+			DropTolerance: 0,
+		}))
+		defer gc.Close()
+
+		done := make(chan droppedSegmentGCStats, 1)
+		go func() {
+			io := packed.NewManifestIOContext(4)
+			defer io.Close()
+			done <- gc.recycleDroppedSegmentsInBatches(ctx, nil, io, drops, map[int64]*meta.SegmentInfo{},
+				typeutil.NewUniqueSet(), map[string]uint64{"dml_0": 1000}, typeutil.NewSet[int64](), nil)
+		}()
+
+		for range 2 {
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("expected concurrent Pass 1 manifest reads")
+			}
+		}
+		close(release)
+		stats := <-done
+		assert.Equal(t, 4, stats.recycled)
+		assert.GreaterOrEqual(t, maxInFlight.Load(), int32(2), "Pass 1 must read manifests concurrently")
+	})
+
+	t.Run("Pass 2 blocks candidate pinned by snapshot after Pass 1 without re-reading manifest", func(t *testing.T) {
+		ctx := t.Context()
+		m, dm, err := newMemoryMetaWithSnapshot(t)
+		require.NoError(t, err)
+		require.NoError(t, dm.IndexMeta.UseSegmentSummaries(m.MetaStore))
+		root := t.TempDir()
+		cli := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+		basePath := path.Join(root, "insert_log", "100", "10", "9201")
+		dataFile := path.Join(basePath, "data.parquet")
+		require.NoError(t, cli.Write(ctx, dataFile, []byte("data")))
+		manifestPath := packed.MarshalManifestPath(basePath, 1)
+		require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID:               9201,
+			CollectionID:     100,
+			PartitionID:      10,
+			State:            commonpb.SegmentState_Dropped,
+			StorageVersion:   storage.StorageV3,
+			ManifestPath:     manifestPath,
+			ManifestHasIndex: true,
+		})))
+
+		var reads atomic.Int32
+		readPatch := mockey.Mock((*meta.Meta).ReadManifestIndexesWithIO).To(
+			func(_ *meta.Meta, _ context.Context, _ *packed.ManifestIOContext, _ string, _ *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error) {
+				reads.Inc()
+				return []packed.ManifestIndexInfo{{
+					IndexID:               10,
+					BuildID:               8201,
+					FieldID:               101,
+					IndexName:             "idx",
+					IndexType:             "STL_SORT",
+					IndexVersion:          1,
+					Path:                  path.Join(basePath, "_index", "8201", "1"),
+					IndexFileKeys:         []string{"idx.bin"},
+					IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+				}}, nil
+			}).Build()
+		defer readPatch.UnPatch()
+
+		gc := NewGarbageCollector(m, meta.NewMockHandler(), GcTestDomainOption(dm, GcOption{Cli: cli}))
+		defer gc.Close()
+
+		cand, err := gc.prepareDroppedSegmentGCBatchCandidate(ctx, NewGCManifestReadIO(t), 9201, nil)
+		require.NoError(t, err)
+		require.NotNil(t, cand)
+		require.EqualValues(t, 1, reads.Load())
+		require.Equal(t, []int64{8201}, cand.indexes.manifestBuildIDs)
+
+		// Snapshot pins buildID 8201 between Pass 1 and Pass 2.
+		dm.SnapshotMeta.RegisterSnapshotProtection(&datapb.SnapshotInfo{Id: 77, CollectionId: 100}, nil, []int64{8201})
+
+		recycled, failed := gc.recycleDroppedSegmentBatch(ctx, []*droppedSegmentGCBatchCandidate{cand})
+		assert.Zero(t, recycled)
+		assert.Zero(t, failed)
+		assert.EqualValues(t, 1, reads.Load(), "Pass 2 must not re-read S3 manifest")
+		assert.NotNil(t, m.GetSegment(ctx, 9201))
+		assert.FileExists(t, dataFile)
+	})
+
+	t.Run("guardIndexGC is released before Meta.DropSegments runs", func(t *testing.T) {
+		ctx := t.Context()
+		m, dm, err := newMemoryMetaWithSnapshot(t)
+		require.NoError(t, err)
+		require.NoError(t, dm.IndexMeta.UseSegmentSummaries(m.MetaStore))
+		root := t.TempDir()
+		cli := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+		basePath := path.Join(root, "insert_log", "100", "10", "9301")
+		require.NoError(t, cli.Write(ctx, path.Join(basePath, "data.parquet"), []byte("data")))
+		require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID:             9301,
+			CollectionID:   100,
+			PartitionID:    10,
+			State:          commonpb.SegmentState_Dropped,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   packed.MarshalManifestPath(basePath, 1),
+		})))
+
+		var dropOrigin func(*meta.Meta, context.Context, []*meta.SegmentInfo) (int, error)
+		var guardReleasedBeforeDrop bool
+		dropPatch := mockey.Mock((*meta.Meta).DropSegments).Origin(&dropOrigin).To(
+			func(mt *meta.Meta, ctx context.Context, segs []*meta.SegmentInfo) (int, error) {
+				collGC, _ := dm.SnapshotMeta.SetSnapshotPending(100)
+				guardReleasedBeforeDrop = collGC == nil
+				dm.SnapshotMeta.ClearSnapshotPending(100)
+				return dropOrigin(mt, ctx, segs)
+			}).Build()
+		defer dropPatch.UnPatch()
+
+		gc := NewGarbageCollector(m, meta.NewMockHandler(), GcTestDomainOption(dm, GcOption{Cli: cli}))
+		defer gc.Close()
+
+		gc.RecycleDroppedSegment(ctx, NewGCManifestReadIO(t), 9301)
+		assert.True(t, guardReleasedBeforeDrop, "guardIndexGC must be released after file deletion and before Meta.DropSegments")
+		assert.Nil(t, m.GetSegment(ctx, 9301))
+	})
+}
+
+func TestDroppedSegmentGCV3V2IndexSkipAndExternalOrder(t *testing.T) {
+	t.Run("V3 v2 segment-rooted index files skip exactFiles pre-deletion and are removed by basePath prefix", func(t *testing.T) {
+		ctx := t.Context()
+		m, dm, err := newMemoryMetaWithSnapshot(t)
+		require.NoError(t, err)
+		root := t.TempDir()
+		cli := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+		basePath := path.Join(root, "insert_log", "100", "10", "9401")
+		v2IdxFile := path.Join(basePath, "_index", "8401", "1", "scalar.idx")
+		dataFile := path.Join(basePath, "data.parquet")
+		require.NoError(t, cli.Write(ctx, v2IdxFile, []byte("v2-index")))
+		require.NoError(t, cli.Write(ctx, dataFile, []byte("data")))
+		require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID:               9401,
+			CollectionID:     100,
+			PartitionID:      10,
+			State:            commonpb.SegmentState_Dropped,
+			StorageVersion:   storage.StorageV3,
+			ManifestPath:     packed.MarshalManifestPath(basePath, 1),
+			ManifestHasIndex: true,
+		})))
+
+		readPatch := mockey.Mock((*meta.Meta).ReadManifestIndexesWithIO).Return([]packed.ManifestIndexInfo{{
+			IndexID:               10,
+			BuildID:               8401,
+			FieldID:               101,
+			IndexName:             "idx",
+			IndexType:             "STL_SORT",
+			IndexVersion:          1,
+			Path:                  path.Join(basePath, "_index", "8401", "1"),
+			IndexFileKeys:         []string{"scalar.idx"},
+			IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+		}}, nil).Build()
+		defer readPatch.UnPatch()
+
+		var exactCalls atomic.Int32
+		var exactOrigin func(*GarbageCollector, context.Context, []string) []storage.RemoveResult
+		exactPatch := mockey.Mock((*GarbageCollector).removeObjectFilesWithResult).Origin(&exactOrigin).To(
+			func(gc *GarbageCollector, ctx context.Context, files []string) []storage.RemoveResult {
+				exactCalls.Inc()
+				return exactOrigin(gc, ctx, files)
+			}).Build()
+		defer exactPatch.UnPatch()
+
+		gc := NewGarbageCollector(m, meta.NewMockHandler(), GcTestDomainOption(dm, GcOption{Cli: cli}))
+		defer gc.Close()
+
+		cand, err := gc.prepareDroppedSegmentGCBatchCandidate(ctx, NewGCManifestReadIO(t), 9401, nil)
+		require.NoError(t, err)
+		require.NotNil(t, cand)
+		assert.Empty(t, cand.exactFiles, "v2 _index/ paths strictly under v3Prefix must not enter exactFiles")
+		assert.Equal(t, basePath+"/", cand.prefix)
+		assert.Equal(t, []int64{8401}, cand.indexes.manifestBuildIDs)
+
+		recycled, failed := gc.recycleDroppedSegmentBatch(ctx, []*droppedSegmentGCBatchCandidate{cand})
+		assert.Equal(t, 1, recycled)
+		assert.Zero(t, failed)
+		assert.Zero(t, exactCalls.Load(), "v2-only V3 segment must not trigger redundant exact-file pre-deletion")
+		assert.NoFileExists(t, v2IdxFile)
+		assert.NoFileExists(t, dataFile)
+		assert.Nil(t, m.GetSegment(ctx, 9401))
+	})
+
+	t.Run("V3 v0 and v1 external index files remain in exactFiles and delete before basePath prefix", func(t *testing.T) {
+		ctx := t.Context()
+		m, dm, err := newMemoryMetaWithSnapshot(t)
+		require.NoError(t, err)
+		root := t.TempDir()
+		cli := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+		basePath := path.Join(root, "insert_log", "100", "10", "9402")
+		v0File := path.Join(root, "index_files", "8402", "1", "10", "9402", "vec.idx")
+		v1File := path.Join(root, "index_v1", "100", "10", "9402", "8403", "1", "scalar.idx")
+		v2File := path.Join(basePath, "_index", "8404", "1", "pk.idx")
+		require.NoError(t, cli.Write(ctx, v0File, []byte("v0")))
+		require.NoError(t, cli.Write(ctx, v1File, []byte("v1")))
+		require.NoError(t, cli.Write(ctx, v2File, []byte("v2")))
+		require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID:               9402,
+			CollectionID:     100,
+			PartitionID:      10,
+			State:            commonpb.SegmentState_Dropped,
+			StorageVersion:   storage.StorageV3,
+			ManifestPath:     packed.MarshalManifestPath(basePath, 1),
+			ManifestHasIndex: true,
+		})))
+
+		readPatch := mockey.Mock((*meta.Meta).ReadManifestIndexesWithIO).Return([]packed.ManifestIndexInfo{
+			{
+				IndexID: 10, BuildID: 8402, FieldID: 101, IndexName: "vec", IndexType: "HNSW", IndexVersion: 1,
+				Path:                  path.Join(root, "index_files", "8402", "1", "10", "9402"),
+				IndexFileKeys:         []string{"vec.idx"},
+				IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED,
+			},
+			{
+				IndexID: 11, BuildID: 8403, FieldID: 102, IndexName: "sc", IndexType: "STL_SORT", IndexVersion: 1,
+				Path:                  path.Join(root, "index_v1", "100", "10", "9402", "8403", "1"),
+				IndexFileKeys:         []string{"scalar.idx"},
+				IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED,
+			},
+			{
+				IndexID: 12, BuildID: 8404, FieldID: 103, IndexName: "pk", IndexType: "STL_SORT", IndexVersion: 1,
+				Path:                  path.Join(basePath, "_index", "8404", "1"),
+				IndexFileKeys:         []string{"pk.idx"},
+				IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+			},
+		}, nil).Build()
+		defer readPatch.UnPatch()
+
+		var stages []string
+		var exactOrigin func(*GarbageCollector, context.Context, []string) []storage.RemoveResult
+		exactPatch := mockey.Mock((*GarbageCollector).removeObjectFilesWithResult).Origin(&exactOrigin).To(
+			func(gc *GarbageCollector, ctx context.Context, files []string) []storage.RemoveResult {
+				stages = append(stages, "exact")
+				assert.ElementsMatch(t, []string{v0File, v1File}, files)
+				return exactOrigin(gc, ctx, files)
+			}).Build()
+		defer exactPatch.UnPatch()
+
+		var prefixOrigin func(*GarbageCollector, context.Context, []string) []storage.RemoveResult
+		prefixPatch := mockey.Mock((*GarbageCollector).removePrefixesWithResult).Origin(&prefixOrigin).To(
+			func(gc *GarbageCollector, ctx context.Context, prefixes []string) []storage.RemoveResult {
+				stages = append(stages, "prefix")
+				assert.Equal(t, []string{basePath + "/"}, prefixes)
+				return prefixOrigin(gc, ctx, prefixes)
+			}).Build()
+		defer prefixPatch.UnPatch()
+
+		gc := NewGarbageCollector(m, meta.NewMockHandler(), GcTestDomainOption(dm, GcOption{Cli: cli}))
+		defer gc.Close()
+
+		gc.RecycleDroppedSegment(ctx, NewGCManifestReadIO(t), 9402)
+		assert.Equal(t, []string{"exact", "prefix"}, stages)
+		assert.NoFileExists(t, v0File)
+		assert.NoFileExists(t, v1File)
+		assert.NoFileExists(t, v2File)
+		assert.Nil(t, m.GetSegment(ctx, 9402))
+	})
+
+	t.Run("snapshot-blocked v2 BuildID prevents basePath deletion", func(t *testing.T) {
+		ctx := t.Context()
+		m, dm, err := newMemoryMetaWithSnapshot(t)
+		require.NoError(t, err)
+		root := t.TempDir()
+		cli := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+		basePath := path.Join(root, "insert_log", "100", "10", "9403")
+		v2File := path.Join(basePath, "_index", "8405", "1", "scalar.idx")
+		require.NoError(t, cli.Write(ctx, v2File, []byte("protected-v2")))
+		require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID:               9403,
+			CollectionID:     100,
+			PartitionID:      10,
+			State:            commonpb.SegmentState_Dropped,
+			StorageVersion:   storage.StorageV3,
+			ManifestPath:     packed.MarshalManifestPath(basePath, 1),
+			ManifestHasIndex: true,
+		})))
+		dm.SnapshotMeta.RegisterSnapshotProtection(&datapb.SnapshotInfo{Id: 88, CollectionId: 100}, nil, []int64{8405})
+
+		readPatch := mockey.Mock((*meta.Meta).ReadManifestIndexesWithIO).Return([]packed.ManifestIndexInfo{{
+			IndexID:               10,
+			BuildID:               8405,
+			FieldID:               101,
+			IndexName:             "idx",
+			IndexType:             "STL_SORT",
+			IndexVersion:          1,
+			Path:                  path.Join(basePath, "_index", "8405", "1"),
+			IndexFileKeys:         []string{"scalar.idx"},
+			IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+		}}, nil).Build()
+		defer readPatch.UnPatch()
+
+		gc := NewGarbageCollector(m, meta.NewMockHandler(), GcTestDomainOption(dm, GcOption{Cli: cli}))
+		defer gc.Close()
+
+		gc.RecycleDroppedSegment(ctx, NewGCManifestReadIO(t), 9403)
+		assert.FileExists(t, v2File, "snapshot-protected v2 index file must survive")
+		assert.NotNil(t, m.GetSegment(ctx, 9403))
+	})
+}
+
+func TestDroppedSegmentGCDefaultBatchSizeAndSlowdownWiring(t *testing.T) {
+	assert.Equal(t, "256", Params.DataCoordCfg.GCDroppedSegmentBatchSize.DefaultValue)
+	assert.Equal(t, "true", Params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.DefaultValue)
+	assert.Equal(t, "2000", Params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.DefaultValue)
+
+	oldConc := Params.DataCoordCfg.GCRemoveConcurrent.SwapTempValue("4")
+	defer Params.DataCoordCfg.GCRemoveConcurrent.SwapTempValue(oldConc)
+
+	cm := &gcRemoteChunkManager{batchRemoveChunkManager: &batchRemoveChunkManager{}, backend: &storage.MinioObjectStorage{}}
+	gc := NewGarbageCollector(nil, nil, GcOption{Cli: cm})
+	defer gc.Close()
+	require.NotNil(t, gc.Option.removalLimit)
+	assert.Equal(t, 4, gc.Option.removalLimit.Cap())
+
+	listener := gc.systemMetricsListener
+	listener.Callback(hardware.SystemMetrics{UsedMemoryBytes: 90, TotalMemoryBytes: 100}, listener)
+	assert.Equal(t, 1, gc.Option.removalLimit.Cap())
+	listener.Callback(hardware.SystemMetrics{UsedMemoryBytes: 10, TotalMemoryBytes: 100}, listener)
+	assert.Equal(t, 4, gc.Option.removalLimit.Cap())
 }

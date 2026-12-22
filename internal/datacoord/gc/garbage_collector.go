@@ -76,6 +76,9 @@ type GcOption struct {
 	// Only remote stores without native bulk deletion need this admission
 	// limit. A resized pool can still dispatch work to previously idle workers.
 	individualRemoveLimit *syncutil.Semaphore
+	// Shared slowdown-aware concurrency limit applied to prefix listing,
+	// individual-delete fallback, and Pass 1 concurrent manifest preparation.
+	removalLimit *syncutil.Semaphore
 
 	// importJobAlive reports whether an ImportJob still exists for jobID. It is
 	// wired by the server from ImportMeta so the orphan scan never deletes an
@@ -262,11 +265,16 @@ func newIndividualRemoveLimit(cli storage.ChunkManager, size int) *syncutil.Sema
 }
 
 func (opt *GcOption) resizeRemovalPool(size int) {
-	if opt.individualRemoveLimit != nil {
-		size = max(1, size)
+	size = max(1, size)
+	if opt.removalLimit != nil {
+		opt.removalLimit.SetCapacity(size)
+	}
+	if opt.individualRemoveLimit != nil && opt.individualRemoveLimit != opt.removalLimit {
 		opt.individualRemoveLimit.SetCapacity(size)
 	}
-	_ = opt.RemoveObjectPool.Resize(size)
+	if opt.RemoveObjectPool != nil {
+		_ = opt.RemoveObjectPool.Resize(size)
+	}
 }
 
 // The existing slowdown threshold is applied to the memory usage ratio.
@@ -302,10 +310,13 @@ func NewGarbageCollector(mt *meta.Meta, handler meta.Handler, opt GcOption) *Gar
 		mlog.Duration("scanInterval", opt.ScanInterval),
 		mlog.Duration("missingTolerance", opt.MissingTolerance),
 		mlog.Duration("dropTolerance", opt.DropTolerance))
-	concurrency := Params.DataCoordCfg.GCRemoveConcurrent.GetAsInt()
+	concurrency := max(1, Params.DataCoordCfg.GCRemoveConcurrent.GetAsInt())
 	opt.individualRemoveLimit = newIndividualRemoveLimit(opt.Cli, concurrency)
 	if opt.individualRemoveLimit != nil {
+		opt.removalLimit = opt.individualRemoveLimit
 		concurrency = opt.individualRemoveLimit.Cap()
+	} else {
+		opt.removalLimit = syncutil.NewSemaphore(concurrency)
 	}
 	opt.RemoveObjectPool = conc.NewPool[struct{}](concurrency, conc.WithExpiryDuration(time.Minute))
 	ctx, cancel := context.WithCancel(context.Background()) // #nosec G118 -- close() invokes the retained cancel function.
@@ -1186,7 +1197,8 @@ func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <
 		loadedSegments.Insert(segmentID)
 	}
 
-	io := packed.NewManifestIOContext(1)
+	manifestConcurrency := max(1, Params.DataCoordCfg.GCRemoveConcurrent.GetAsInt())
+	io := packed.NewManifestIOContext(manifestConcurrency)
 	defer io.Close()
 	log.Info(ctx, "start to GC segments", mlog.Int("drop_num", len(drops)))
 	candidateStart := time.Now()
@@ -1261,7 +1273,7 @@ func (gc *GarbageCollector) recycleDroppedSegmentsInBatches(
 ) droppedSegmentGCStats {
 	batchSize := Params.DataCoordCfg.GCDroppedSegmentBatchSize.GetAsInt()
 	if batchSize <= 0 {
-		batchSize = 1000
+		batchSize = 256
 	}
 	var stats droppedSegmentGCStats
 	batchWeight := 0
@@ -1285,6 +1297,45 @@ func (gc *GarbageCollector) recycleDroppedSegmentsInBatches(
 		return ctx.Err() == nil
 	}
 
+	prepareAndEnqueueWindow := func(window []*meta.SegmentInfo) bool {
+		if len(window) == 0 {
+			return ctx.Err() == nil
+		}
+		gc.ackSignal(signal)
+		prepared := gc.prepareDroppedSegmentGCWindow(ctx, io, window)
+		for i, res := range prepared {
+			if ctx.Err() != nil {
+				return false
+			}
+			if res.err != nil {
+				stats.failed++
+				mlog.RatedWarn(ctx, rate.Limit(1), "GC segment failed to plan file deletion",
+					mlog.FieldSegmentID(window[i].GetID()), mlog.Err(res.err))
+				continue
+			}
+			candidate := res.candidate
+			if candidate == nil {
+				continue
+			}
+
+			weight := len(candidate.exactFiles)
+			if candidate.prefix != "" {
+				weight++
+			}
+			weight = max(1, weight)
+			if len(batch) > 0 && batchWeight+weight > batchSize && !flush() {
+				return false
+			}
+			batch = append(batch, candidate)
+			batchWeight += weight
+			if (len(batch) >= batchSize || batchWeight >= batchSize) && !flush() {
+				return false
+			}
+		}
+		return ctx.Err() == nil
+	}
+
+	window := make([]*meta.SegmentInfo, 0, batchSize)
 	for _, segment := range drops {
 		stats.processed++
 		if ctx.Err() != nil {
@@ -1309,33 +1360,101 @@ func (gc *GarbageCollector) recycleDroppedSegmentsInBatches(
 		if !ok || !gc.isDroppedSegmentGCCandidate(ctx, segment, compactTo, indexedSet, checkpoint, loadedSegments) {
 			continue
 		}
-		candidate, err := gc.prepareDroppedSegmentGCBatchCandidate(ctx, io, segment.GetID(), segment)
-		if err != nil {
-			stats.failed++
-			mlog.RatedWarn(ctx, rate.Limit(1), "GC segment failed to plan file deletion",
-				mlog.FieldSegmentID(segment.GetID()), mlog.Err(err))
-			continue
-		}
-		if candidate == nil {
-			continue
-		}
 
-		weight := len(candidate.exactFiles)
-		if candidate.prefix != "" {
-			weight++
+		window = append(window, segment)
+		if len(window) >= batchSize {
+			if !prepareAndEnqueueWindow(window) {
+				return stats
+			}
+			window = window[:0]
 		}
-		weight = max(1, weight)
-		if len(batch) > 0 && batchWeight+weight > batchSize && !flush() {
-			return stats
-		}
-		batch = append(batch, candidate)
-		batchWeight += weight
-		if (len(batch) >= batchSize || batchWeight >= batchSize) && !flush() {
-			return stats
-		}
+	}
+	if len(window) > 0 && !prepareAndEnqueueWindow(window) {
+		return stats
 	}
 	flush()
 	return stats
+}
+
+type preparedDroppedSegmentResult struct {
+	candidate *droppedSegmentGCBatchCandidate
+	err       error
+}
+
+// prepareDroppedSegmentGCWindow prepares a bounded window of dropped segments
+// concurrently so indexed StorageV3 segments read their S3 manifests in parallel
+// while honoring cancellation, collection pauses, and the slowdown semaphore.
+func (gc *GarbageCollector) prepareDroppedSegmentGCWindow(
+	ctx context.Context,
+	io *packed.ManifestIOContext,
+	window []*meta.SegmentInfo,
+) []preparedDroppedSegmentResult {
+	results := make([]preparedDroppedSegmentResult, len(window))
+	if len(window) == 0 || ctx.Err() != nil {
+		return results
+	}
+	limit := gc.Option.removalLimit
+	workerCount := max(1, Params.DataCoordCfg.GCRemoveConcurrent.GetAsInt())
+	workerCount = min(workerCount, len(window))
+	if workerCount == 1 && limit == nil {
+		for i, seg := range window {
+			if ctx.Err() != nil {
+				break
+			}
+			if gc.collectionGCPaused(seg.GetCollectionID()) {
+				continue
+			}
+			cand, err := gc.prepareDroppedSegmentGCBatchCandidate(ctx, io, seg.GetID(), seg)
+			results[i] = preparedDroppedSegmentResult{candidate: cand, err: err}
+		}
+		return results
+	}
+
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	wg.Add(workerCount)
+	for range workerCount {
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				if limit != nil {
+					if err := limit.Acquire(ctx); err != nil {
+						return
+					}
+				}
+				func() {
+					if limit != nil {
+						defer limit.Release()
+					}
+					if ctx.Err() != nil {
+						return
+					}
+					seg := window[idx]
+					if gc.collectionGCPaused(seg.GetCollectionID()) {
+						return
+					}
+					cand, err := gc.prepareDroppedSegmentGCBatchCandidate(ctx, io, seg.GetID(), seg)
+					results[idx] = preparedDroppedSegmentResult{candidate: cand, err: err}
+				}()
+			}
+		}()
+	}
+
+	go func() {
+		defer close(jobs)
+		for idx := range window {
+			select {
+			case jobs <- idx:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	return results
 }
 
 // RecycleDroppedSegment recycles one dropped segment through the batch pipeline.
@@ -1478,19 +1597,20 @@ func (gc *GarbageCollector) recycleDroppedSegmentBatch(ctx context.Context, batc
 		return recycled, failed
 	}
 	defer unlock()
-	// Hold one snapshot guard per collection through its final metadata update.
+	// Hold one snapshot guard per collection through summary retirement and
+	// object deletion, then release before catalog metadata drops so
+	// CreateSnapshot does not wait on etcd/TiKV segment deletion.
 	guards := make(map[int64]bool)
 	var releases []func()
-	var io *packed.ManifestIOContext
-	if gc.Option.SnapshotMeta != nil && gc.Option.IndexMeta.UsesSegmentSummaries() {
-		io = packed.NewManifestIOContext(1)
-		defer io.Close()
+	var releaseGuardsOnce sync.Once
+	releaseGuards := func() {
+		releaseGuardsOnce.Do(func() {
+			for _, release := range releases {
+				release()
+			}
+		})
 	}
-	defer func() {
-		for _, release := range releases {
-			release()
-		}
-	}()
+	defer releaseGuards()
 	// Persisted task markers keep a retained compaction ancestor from
 	// appearing ready after partial file cleanup or a failed catalog deletion,
 	// including across restart. The marked records and their file keys stay
@@ -1515,17 +1635,8 @@ func (gc *GarbageCollector) recycleDroppedSegmentBatch(ctx context.Context, batc
 		if !allowed {
 			continue
 		}
-		if snapshot := gc.Option.SnapshotMeta; snapshot != nil {
-			if snapshot.IsSegmentGCBlocked(collectionID, current.GetID()) {
-				continue
-			}
-			// A snapshot can pin a build after the candidate was prepared.
-			// Re-read the deletion plan under the guard before deleting files.
-			if gc.Option.IndexMeta.UsesSegmentSummaries() {
-				if _, reason := gc.planDroppedSegmentIndexFiles(ctx, io, current.GetID()); reason != GcNotBlocked {
-					continue
-				}
-			}
+		if !gc.canProceedDroppedSegmentBatchCandidateLocked(current, candidate) {
+			continue
 		}
 		if err := gc.markSegmentIndexesDeleted(ctx, candidate.indexes.summaries); err != nil {
 			failed++
@@ -1571,7 +1682,7 @@ func (gc *GarbageCollector) recycleDroppedSegmentBatch(ctx context.Context, batc
 		}
 	}
 
-	// A V3 segment directory goes after the segment's index files: the
+	// A V3 segment directory goes after the segment's external index files: the
 	// manifest naming them lives inside it, so a partial failure above leaves
 	// the manifest for the next cycle to re-derive the survivors from.
 	var prefixOutcomes map[string]removeOutcome
@@ -1579,6 +1690,9 @@ func (gc *GarbageCollector) recycleDroppedSegmentBatch(ctx context.Context, batc
 	if len(prefixes) > 0 {
 		prefixOutcomes, prefixErr = collectBatchRemoveOutcomes(prefixes, gc.removePrefixesWithResult(ctx, prefixes))
 	}
+	// All summary retirements and object-storage deletions for this batch have
+	// completed; release snapshot index-GC guards before catalog drops.
+	releaseGuards()
 	removed := make([]*droppedSegmentGCBatchCandidate, 0, len(filesRemoved))
 	segmentIndexes := make([]*model.SegmentIndex, 0)
 	for _, candidate := range filesRemoved {
@@ -1630,6 +1744,66 @@ func (gc *GarbageCollector) recycleDroppedSegmentBatch(ctx context.Context, batc
 		recycled += dropped
 	}
 	return recycled, failed
+}
+
+// canProceedDroppedSegmentBatchCandidateLocked re-verifies snapshot protection
+// and in-memory index task parity under lockGCManifests + guardIndexGC without
+// re-reading the immutable S3 manifest (current.SegmentInfo == candidate.segment.SegmentInfo
+// proves ManifestPath, ManifestHasIndex, and IndexSummaries are unchanged).
+func (gc *GarbageCollector) canProceedDroppedSegmentBatchCandidateLocked(
+	current *meta.SegmentInfo,
+	candidate *droppedSegmentGCBatchCandidate,
+) bool {
+	collectionID := current.GetCollectionID()
+	snapshot := gc.Option.SnapshotMeta
+	if snapshot != nil {
+		if snapshot.IsSegmentGCBlocked(collectionID, current.GetID()) {
+			return false
+		}
+		for _, buildID := range candidate.indexes.manifestBuildIDs {
+			if snapshot.IsBuildIDGCBlocked(collectionID, buildID) {
+				return false
+			}
+		}
+		for _, summary := range candidate.indexes.summaries {
+			if snapshot.IsBuildIDGCBlocked(summary.CollectionID, summary.BuildID) {
+				return false
+			}
+		}
+		for _, summary := range current.GetIndexSummaries() {
+			if snapshot.IsBuildIDGCBlocked(collectionID, summary.GetBuildId()) {
+				return false
+			}
+		}
+	}
+
+	liveSummaries := gc.getAllSegmentIndexSummariesForDroppedSegment(current.GetID())
+	if len(liveSummaries) > 0 {
+		plannedBuilds := make(map[int64]struct{}, len(candidate.indexes.summaries))
+		for _, summary := range candidate.indexes.summaries {
+			plannedBuilds[summary.BuildID] = struct{}{}
+		}
+		for _, live := range liveSummaries {
+			if snapshot != nil && snapshot.IsBuildIDGCBlocked(live.CollectionID, live.BuildID) {
+				return false
+			}
+			if _, ok := plannedBuilds[live.BuildID]; !ok {
+				return false
+			}
+		}
+	}
+	if gc.Option.IndexMeta != nil {
+		for _, record := range candidate.indexes.records {
+			if liveRecord, ok := gc.Option.IndexMeta.GetIndexJob(record.BuildID); ok {
+				if liveRecord.IndexVersion != record.IndexVersion ||
+					liveRecord.IndexStorePathVersion != record.IndexStorePathVersion ||
+					!slices.Equal(liveRecord.IndexFileKeys, record.IndexFileKeys) {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 // metastoreTxnBatchSize is the number of records one metastore transaction may
@@ -1725,7 +1899,7 @@ func (gc *GarbageCollector) removeObjectFilesWithResult(ctx context.Context, fil
 	}
 	limit := gc.Option.individualRemoveLimit
 	if batchRemover, ok := gc.Option.Cli.(storage.BatchRemoveChunkManager); ok && limit == nil {
-		return batchRemover.MultiRemoveWithResult(ctx, filePaths)
+		return batchRemover.MultiRemoveWithResult(storage.WithRemoveConcurrencyLimit(ctx, gc.Option.removalLimit), filePaths)
 	}
 
 	futures := make([]*conc.Future[struct{}], 0, len(filePaths))
@@ -1771,7 +1945,7 @@ func (gc *GarbageCollector) removePrefixesWithResult(ctx context.Context, prefix
 	if len(prefixes) == 0 {
 		return nil
 	}
-	prefixResults := gc.Option.Cli.MultiRemoveWithPrefix(ctx, prefixes)
+	prefixResults := gc.Option.Cli.MultiRemoveWithPrefix(storage.WithRemoveConcurrencyLimit(ctx, gc.Option.removalLimit), prefixes)
 	results := make([]storage.RemoveResult, len(prefixResults))
 	for i, result := range prefixResults {
 		err := result.Err
@@ -1801,9 +1975,10 @@ const (
 // Keep the exact task revisions used to select files so a changed task is not
 // retired by the later batch. A manifest-only summary has no task row.
 type droppedSegmentIndexFiles struct {
-	summaries []*model.SegmentIndexSummary
-	records   []*model.SegmentIndex
-	files     map[string]struct{}
+	summaries        []*model.SegmentIndexSummary
+	records          []*model.SegmentIndex
+	manifestBuildIDs []int64
+	files            map[string]struct{}
 }
 
 func (gc *GarbageCollector) GetDroppedSegmentIndexFiles(ctx context.Context, io *packed.ManifestIOContext, segmentID int64) ([]*model.SegmentIndexSummary, map[string]struct{}, GcBlockReason) {
@@ -1835,7 +2010,7 @@ func (gc *GarbageCollector) planDroppedSegmentIndexFiles(ctx context.Context, io
 	// published artifacts. The manifest still supplies the retry list after
 	// dropped-segment GC retires the summaries.
 	segment := gc.Meta.GetSegment(ctx, segmentID)
-	manifestIndexFiles, blocked, err := gc.getManifestIndexFiles(ctx, io, segment)
+	manifestIndexFiles, manifestBuildIDs, blocked, err := gc.getManifestIndexFiles(ctx, io, segment)
 	if err != nil {
 		if errors.Is(err, errManifestIndexEntryInvalid) {
 			// Deterministic: re-reading the same manifest cannot clear it,
@@ -1864,6 +2039,7 @@ func (gc *GarbageCollector) planDroppedSegmentIndexFiles(ctx context.Context, io
 	if blocked {
 		return plan, gcBlockedBySnapshot
 	}
+	plan.manifestBuildIDs = manifestBuildIDs
 	for file := range manifestIndexFiles {
 		indexFiles[file] = struct{}{}
 	}
@@ -1900,35 +2076,51 @@ func (gc *GarbageCollector) manifestExists(ctx context.Context, segment *meta.Se
 // revision can.
 var errManifestIndexEntryInvalid = errors.New("manifest carries an invalid index entry")
 
-// getManifestIndexFiles returns the object-storage paths of every completed
-// index artifact a StorageV3 segment's manifest still references. Any read or
-// validation failure is returned so callers can fail closed; a validation
-// rejection wraps errManifestIndexEntryInvalid so callers can tell "retry the
-// read" apart from "the manifest needs repair".
-func (gc *GarbageCollector) getManifestIndexFiles(ctx context.Context, io *packed.ManifestIOContext, segment *meta.SegmentInfo) (map[string]struct{}, bool, error) {
+// getManifestIndexFiles returns the external object-storage paths and all
+// referenced BuildIDs of every completed index artifact a StorageV3 segment's
+// manifest still references. Segment-rooted (v2) paths strictly under the
+// segment's validated V3 prefix are still validated and snapshot-checked (and
+// their BuildIDs recorded) but are omitted from exactFiles so
+// MultiRemoveWithPrefix removes the entire segment directory in one pass.
+// Any read or validation failure is returned so callers can fail closed; a
+// validation rejection wraps errManifestIndexEntryInvalid so callers can tell
+// "retry the read" apart from "the manifest needs repair".
+func (gc *GarbageCollector) getManifestIndexFiles(ctx context.Context, io *packed.ManifestIOContext, segment *meta.SegmentInfo) (map[string]struct{}, []int64, bool, error) {
 	if segment == nil || segment.GetStorageVersion() != storage.StorageV3 || segment.GetManifestPath() == "" || !segment.GetManifestHasIndex() {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 	manifestIndexes, err := gc.Meta.ReadManifestIndexesWithIO(ctx, io, segment.GetManifestPath(), meta.CreateStorageConfig())
 	if err != nil {
-		return nil, false, merr.Wrap(err, "failed to read manifest index metadata")
+		return nil, nil, false, merr.Wrap(err, "failed to read manifest index metadata")
 	}
+	var v3Prefix string
+	if basePath, _, parseErr := packed.UnmarshalManifestPath(segment.GetManifestPath()); parseErr == nil {
+		if prefix, prefixErr := gc.v3SegmentGCPrefix(basePath, segment); prefixErr == nil {
+			v3Prefix = prefix
+		}
+	}
+	buildIDs := make([]int64, 0, len(manifestIndexes))
 	files := make(map[string]struct{})
 	for _, manifestIndex := range manifestIndexes {
+		buildIDs = append(buildIDs, manifestIndex.BuildID)
 		if snapshotMeta := gc.Option.SnapshotMeta; snapshotMeta != nil &&
 			snapshotMeta.IsBuildIDGCBlocked(segment.GetCollectionID(), manifestIndex.BuildID) {
-			return nil, true, nil
+			return nil, nil, true, nil
 		}
 		info, ok := meta.ManifestIndexFilePathInfoForSegment(gc.Option.Cli.RootPath(), segment.SegmentInfo, manifestIndex)
 		if !ok {
-			return nil, false, errors.Wrapf(errManifestIndexEntryInvalid,
+			return nil, nil, false, errors.Wrapf(errManifestIndexEntryInvalid,
 				"segment %d index %d build %d", segment.GetID(), manifestIndex.IndexID, manifestIndex.BuildID)
 		}
+		skipInPrefix := v3Prefix != "" && metautil.IsSegmentRooted(manifestIndex.IndexStorePathVersion)
 		for _, file := range info.GetIndexFilePaths() {
+			if skipInPrefix && strings.HasPrefix(file, v3Prefix) {
+				continue
+			}
 			files[file] = struct{}{}
 		}
 	}
-	return files, false, nil
+	return files, buildIDs, false, nil
 }
 
 // markSegmentIndexesDeleted persists every task's deletion marker before any
@@ -2013,7 +2205,21 @@ func (gc *GarbageCollector) buildDroppedSegmentFilePlan(cloned *meta.SegmentInfo
 		if err != nil {
 			return droppedSegmentFilePlan{}, err
 		}
-		return droppedSegmentFilePlan{prefix: prefix, exactFiles: indexFiles}, nil
+		// Skip segment-rooted (_index/) paths strictly under the validated V3
+		// segment prefix so MultiRemoveWithPrefix removes data, manifest, and
+		// _index/ in a single pass; external v0/v1 index paths remain in
+		// exactFiles and are deleted before the prefix.
+		var exactFiles map[string]struct{}
+		for file := range indexFiles {
+			if strings.HasPrefix(file, prefix) {
+				continue
+			}
+			if exactFiles == nil {
+				exactFiles = make(map[string]struct{}, len(indexFiles))
+			}
+			exactFiles[file] = struct{}{}
+		}
+		return droppedSegmentFilePlan{prefix: prefix, exactFiles: exactFiles}, nil
 	}
 
 	binlog.DecompressBinLogs(cloned.SegmentInfo)
@@ -2358,7 +2564,8 @@ func (gc *GarbageCollector) RecycleUnusedSegIndexes(ctx context.Context, signal 
 		log.Info(ctx, "recycleUnusedSegIndexes done", mlog.Duration("timeCost", time.Since(start)))
 	}()
 
-	io := packed.NewManifestIOContext(1)
+	manifestConcurrency := max(1, Params.DataCoordCfg.GCRemoveConcurrent.GetAsInt())
+	io := packed.NewManifestIOContext(manifestConcurrency)
 	defer io.Close()
 	if gc.Option.IndexMeta.UsesSegmentSummaries() {
 		gc.recycleSummaryIndexes(ctx, io, signal)

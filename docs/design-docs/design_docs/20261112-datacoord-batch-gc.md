@@ -14,27 +14,40 @@ add a logical state transition or WAL/CDC message.
 
 ## Deletion and retry
 
-The dropped-segment pipeline marks index tasks deleted, retires dropped-segment readiness summaries, removes exact file
-keys, removes V3 segment directories, deletes segment-index metadata, then
-removes the segment metadata. Only candidates that complete a stage enter the
-next. Exact files go before V3 directories so an index deletion failure retains
-the manifest that identifies the files to retry. Existing path ownership and
-local-root validation are unchanged.
+The dropped-segment pipeline prepares bounded windows concurrently (reading each
+indexed StorageV3 manifest at most once), marks index tasks deleted, retires
+dropped-segment readiness summaries, removes external exact file keys, removes
+V3 segment directories (which include segment-rooted `v2` `_index/` artifacts),
+releases snapshot index-GC guards, deletes segment-index metadata, then removes
+the segment metadata. Only candidates that complete a stage enter the next.
+External (`v0`/`v1`) exact index files go before V3 directories so an index
+deletion failure retains the manifest that identifies the files to retry;
+segment-rooted (`v2`) paths strictly under the validated V3 segment prefix are
+still validated and snapshot-checked (recording their BuildIDs for Pass 2
+in-memory rechecks) without redundant exact-key pre-deletion. Existing path
+ownership and local-root validation are unchanged.
 
 Catalog segment deletion has two phases. First remove the slash-terminated
-insert, delta, stats and BM25 binlog prefixes; after every prefix batch succeeds,
-remove segment main records by exact key. Batches obey the backend transaction
-operation limit. No old CAS persistence layer is used. This is deliberately not
-one atomic transaction: an interrupted prefix phase retains every main record;
-an interrupted record phase can leave a subset of main records. All files and
+insert, delta, stats and BM25 binlog prefixes for segments that may hold legacy
+binlog KV rows (clean StorageV3 segments with `ManifestPath != ""` and empty
+in-memory binlog slices skip Phase 1 subtree scans because V3 catalog writes
+never persist binlog KVs); after every prefix batch succeeds, remove segment
+main records by exact key. Batches obey the backend transaction operation limit.
+No old CAS persistence layer is used. This is deliberately not one atomic
+transaction: an interrupted prefix phase retains every main record; an
+interrupted record phase can leave a subset of main records. All files and
 binlog prefixes are already gone for records removed in that final phase.
 Retries are idempotent. In-memory removals publish only after the catalog call
 succeeds; a restart rediscovers remaining durable markers.
 
-GC rechecks immutable segment identity under the manifest locks before file
-removal and under segment writer locks before catalog removal. Index metadata
-batches acquire BuildID locks in order and skip records whose identity, version,
-state or file keys changed. Publication retains the master lock order:
+GC rechecks immutable segment identity, snapshot pins (including recorded
+manifest BuildIDs), and in-memory index task parity under the manifest locks
+and snapshot guards before file removal — with zero second S3 manifest reads —
+and rechecks segment identity under segment writer locks before catalog removal.
+Snapshot index-GC guards are released immediately after summary retirement and
+object/prefix deletions complete, before catalog metadata cleanup. Index
+metadata batches acquire BuildID locks in order and skip records whose identity,
+version, state or file keys changed. Publication retains the master lock order:
 manifest locks, BuildID locks, segment writer locks, then MetaStore shards.
 Pause acknowledgements occur outside deletion batches; queued candidates are
 filtered again before deletion starts. Segment-index GC rechecks both global
@@ -45,20 +58,28 @@ is acknowledged; a resumed sweep can retry candidates skipped while paused.
 
 ## Object storage
 
-S3/MinIO uses the SDK's Multi-Delete API, with at most 1000 unique objects per
-request. Other backends use bounded individual deletes. Each requested path
-has an outcome: NotFound is success; missing, unknown or failed results retain
-its later metadata. Prefix deletion lists each prefix separately with bounded
-concurrency and coalesces discovered object keys into bounded delete batches.
-It does not assume a server-side multi-prefix delete operation. Cancellation
-stops subsequent metadata stages; partial object deletion is retried.
+S3/MinIO uses the SDK's Multi-Delete API when
+`dataCoord.gc.batchDelete.enableBulkRemove` is true (default), with at most
+1000 unique objects per request, and automatically falls back to bounded
+individual deletes (with a rate-limited warning) on HTTP 501/405 or unusable
+zero-outcome responses while failing closed without fallback on throttling
+(503/429), permission (403), network, or cancellation errors. Other backends
+(or when `enableBulkRemove` is false) use bounded individual deletes.
+`dataCoord.gc.batchDelete.maxDeleteKeysPerSec` (default `2000`, `0` unlimited)
+paces batch and fallback delete key throughput. Each requested path has an
+outcome: NotFound is success; missing, unknown or failed results retain its
+later metadata. Prefix deletion lists each prefix separately with bounded
+slowdown-aware concurrency and coalesces discovered object keys into bounded
+delete batches. It does not assume a server-side multi-prefix delete operation.
+Cancellation stops subsequent metadata stages; partial object deletion is retried.
 
-`dataCoord.gc.droppedSegment.batchDelete.batchSize` and
-`dataCoord.gc.indexFileBatchDelete.batchSize` default to 1000 and accept 1–1000.
-They bound admission by candidates and estimated object paths; one oversized
-segment or index is processed alone. SDK requests remain bounded. The existing
-`removeConcurrent` budget limits listing and individual-delete fallback.
-Metric names and label sets are unchanged.
+`dataCoord.gc.droppedSegment.batchDelete.batchSize` defaults to `256` (accepting
+1–1000) and `dataCoord.gc.indexFileBatchDelete.batchSize` defaults to `1000`
+(accepting 1–1000). They bound admission by candidates and estimated object
+paths; one oversized segment or index is processed alone. SDK requests remain
+bounded. The slowdown-aware `removeConcurrent` budget limits Pass 1 manifest
+preparation, prefix listing, and individual-delete fallback. Metric names and
+label sets are unchanged.
 
 ## Verification boundaries
 
