@@ -295,8 +295,9 @@ func (w *walAdaptorImpl) Close() {
 
 	// begin to close the wal.
 	w.lifetime.SetState(typeutil.LifetimeStateStopped)
-	w.forceCancelAfterGracefulTimeout()
+	cancelAvailable := w.forceCancelAfterGracefulTimeout()
 	w.lifetime.Wait()
+	cancelAvailable()
 
 	// close the flusher.
 	w.Logger().Info("wal begin to close flusher...")
