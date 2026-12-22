@@ -115,9 +115,7 @@ func (v *visitor) visitOrExpr(expr *planpb.BinaryExpr) *planpb.Expr {
 		if len(combined) == 1 {
 			return combined[0]
 		}
-		optimized := v.mergeOrParts(combined)
-		preserveOrOperandOrder(combined, optimized)
-		return foldBinary(planpb.BinaryExpr_LogicalOr, optimized)
+		return foldBinary(planpb.BinaryExpr_LogicalOr, v.mergeOrParts(combined))
 	}
 
 	// Replay the existing bottom-up merges on the original tree when the
@@ -148,28 +146,6 @@ func (v *visitor) mergeOrParts(parts []*planpb.Expr) []*planpb.Expr {
 	parts = v.combineOrInWithIn(parts)
 	parts = v.combineOrInWithNotEqual(parts)
 	return v.combineOrInWithEqual(parts)
-}
-
-// Restore the relative order of operands that the legacy OR rules kept.
-func preserveOrOperandOrder(source, rewritten []*planpb.Expr) {
-	counts := make(map[*planpb.Expr]int, len(rewritten))
-	for _, part := range rewritten {
-		counts[part]++
-	}
-	survivors := make([]*planpb.Expr, 0, len(rewritten))
-	for _, part := range source {
-		if counts[part] > 0 {
-			survivors = append(survivors, part)
-			counts[part]--
-		}
-	}
-	next := 0
-	for i, part := range rewritten {
-		if counts[part] == 0 {
-			rewritten[i] = survivors[next]
-			next++
-		}
-	}
 }
 
 func (v *visitor) mergeAnd(left, right *planpb.Expr) *planpb.Expr {

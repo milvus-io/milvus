@@ -186,22 +186,24 @@ PhyTimestamptzArithCompareExpr::Eval(EvalCtx& context, VectorPtr& result) {
     WaitPrefetch();
     auto input = context.get_offset_input();
     SetHasOffsetInput((input != nullptr));
-    result = ExecCompareVisitorImpl<int64_t>(input);
+    result = ExecCompareVisitorImpl<int64_t>(
+        input, SelectiveBitmapInput(context.get_bitmap_input()));
 }
 
 template <typename T>
 VectorPtr
-PhyTimestamptzArithCompareExpr::ExecCompareVisitorImpl(OffsetVector* input) {
+PhyTimestamptzArithCompareExpr::ExecCompareVisitorImpl(
+    OffsetVector* input, const TargetBitmapView& candidates) {
     if (exec_path_ == ExprExecPath::ScalarIndex) {
-        return ExecCompareVisitorImplForIndex<T>(input);
+        return ExecCompareVisitorImplForIndex<T>(input, candidates);
     }
-    return ExecCompareVisitorImplForAll<T>(input);
+    return ExecCompareVisitorImplForAll<T>(input, candidates);
 }
 
 template <typename T>
 VectorPtr
 PhyTimestamptzArithCompareExpr::ExecCompareVisitorImplForIndex(
-    OffsetVector* input) {
+    OffsetVector* input, const TargetBitmapView& candidates) {
     using Index = index::ScalarIndex<T>;
     if (!arg_inited_) {
         interval_ = expr_->interval_;
@@ -220,10 +222,19 @@ PhyTimestamptzArithCompareExpr::ExecCompareVisitorImplForIndex(
     }
     const int64_t eval_size =
         input != nullptr ? real_batch_size : active_count_;
+    // ProcessIndexChunks evaluates every segment row once for all batches, so
+    // only an offset batch shares the mask's coordinates.
+    const TargetBitmapView* offset_candidates =
+        input != nullptr && !candidates.empty() ? &candidates : nullptr;
+    AssertInfo(offset_candidates == nullptr ||
+                   candidates.size() == static_cast<size_t>(real_batch_size),
+               "bitmap input size {} does not match offset batch size {}",
+               candidates.size(),
+               real_batch_size);
 
     auto exec_index =
-        [ arith_op,
-          compare_op ]<FilterType filter_type = FilterType::sequential>(
+        [ arith_op, compare_op,
+          offset_candidates ]<FilterType filter_type = FilterType::sequential>(
             Index * index_ptr,
             int64_t size,
             T compare_value,
@@ -233,6 +244,9 @@ PhyTimestamptzArithCompareExpr::ExecCompareVisitorImplForIndex(
         for (int64_t i = 0; i < size; ++i) {
             size_t offset = i;
             if constexpr (filter_type == FilterType::random) {
+                if (offset_candidates != nullptr && !(*offset_candidates)[i]) {
+                    continue;
+                }
                 offset = offsets == nullptr ? i : offsets[i];
             }
             auto raw = index_ptr->Reverse_Lookup(offset);
@@ -263,7 +277,7 @@ PhyTimestamptzArithCompareExpr::ExecCompareVisitorImplForIndex(
 template <typename T>
 VectorPtr
 PhyTimestamptzArithCompareExpr::ExecCompareVisitorImplForAll(
-    OffsetVector* input) {
+    OffsetVector* input, const TargetBitmapView& candidates) {
     if (!arg_inited_) {
         interval_ = expr_->interval_;
         compare_value_.SetValue<T>(expr_->compare_value_);
@@ -287,9 +301,19 @@ PhyTimestamptzArithCompareExpr::ExecCompareVisitorImplForAll(
 
     TargetBitmapView res(res_vec->GetRawData(), real_batch_size);
     TargetBitmapView valid_res(res_vec->GetValidRawData(), real_batch_size);
+    // The raw-data readers call the callback for every position of the batch,
+    // in batch order, so processed_cursor indexes `candidates` both for
+    // sequential chunks and for offset input.
+    const bool has_candidates = !candidates.empty();
+    int64_t processed_cursor = 0;
     auto exec_sub_batch =
-        [ arith_op,
-          compare_op ]<FilterType filter_type = FilterType::sequential>(
+        [
+            arith_op,
+            compare_op,
+            has_candidates,
+            &candidates,
+            &processed_cursor
+        ]<FilterType filter_type = FilterType::sequential>(
             const T* data,
             ValidityView valid_data,
             const int32_t* offsets,
@@ -299,6 +323,7 @@ PhyTimestamptzArithCompareExpr::ExecCompareVisitorImplForAll(
             T compare_value,
             proto::plan::Interval interval) {
         if (data == nullptr) {
+            processed_cursor += size;
             return;
         }
         const int64_t compare_us = compare_value;
@@ -309,9 +334,13 @@ PhyTimestamptzArithCompareExpr::ExecCompareVisitorImplForAll(
                 res[i] = valid_res[i] = false;
                 continue;
             }
+            if (has_candidates && !candidates[processed_cursor + i]) {
+                continue;
+            }
             res[i] = EvaluateTimestamp(
                 data[i], arith_op, interval, compare_op, compare_us);
         }
+        processed_cursor += size;
     };
     int64_t processed_size;
     if (has_offset_input_) {

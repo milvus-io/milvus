@@ -3,34 +3,36 @@ package rewriter
 import (
 	"cmp"
 	"math"
+	"slices"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 )
 
 func (v *visitor) combineOrEqualsToIn(parts []*planpb.Expr) []*planpb.Expr {
+	return applyOperandMerges(parts, planOrEqualsToIn(parts))
+}
+
+// planOrEqualsToIn returns the OR equality-to-IN merges of parts without
+// applying them, so that a caller can apply them to a sublist.
+func planOrEqualsToIn(parts []*planpb.Expr) []operandMerge {
 	type group struct {
 		col         *planpb.ColumnInfo
 		values      []*planpb.GenericValue
 		origIndices []int
 	}
-	others := make([]*planpb.Expr, 0, len(parts))
 	groups := make(map[string]*group)
-	indexToExpr := parts
 	for idx, e := range parts {
 		u := e.GetUnaryRangeExpr()
 		if u == nil || u.GetOp() != planpb.OpType_Equal || u.GetValue() == nil {
-			others = append(others, e)
 			continue
 		}
 		col := u.GetColumnInfo()
 		if col == nil {
-			others = append(others, e)
 			continue
 		}
 		key, ok := valueGroupKey(col, u.GetValue())
 		if !ok {
-			others = append(others, e)
 			continue
 		}
 		g, ok := groups[key]
@@ -41,19 +43,14 @@ func (v *visitor) combineOrEqualsToIn(parts []*planpb.Expr) []*planpb.Expr {
 		g.values = append(g.values, u.GetValue())
 		g.origIndices = append(g.origIndices, idx)
 	}
-	out := make([]*planpb.Expr, 0, len(parts))
-	out = append(out, others...)
+	var merges []operandMerge
 	for _, g := range groups {
 		if len(g.values) >= 2 {
 			g.values = sortGenericValues(g.values)
-			out = append(out, newTermExpr(g.col, g.values))
-		} else {
-			for _, i := range g.origIndices {
-				out = append(out, indexToExpr[i])
-			}
+			merges = append(merges, operandMerge{members: g.origIndices, expr: newTermExpr(g.col, g.values)})
 		}
 	}
-	return out
+	return merges
 }
 
 func (v *visitor) combineAndNotEqualsToNotIn(parts []*planpb.Expr) []*planpb.Expr {
@@ -62,23 +59,18 @@ func (v *visitor) combineAndNotEqualsToNotIn(parts []*planpb.Expr) []*planpb.Exp
 		values      []*planpb.GenericValue
 		origIndices []int
 	}
-	others := make([]*planpb.Expr, 0, len(parts))
 	groups := make(map[string]*group)
-	indexToExpr := parts
 	for idx, e := range parts {
 		u := e.GetUnaryRangeExpr()
 		if u == nil || u.GetOp() != planpb.OpType_NotEqual || u.GetValue() == nil {
-			others = append(others, e)
 			continue
 		}
 		col := u.GetColumnInfo()
 		if col == nil {
-			others = append(others, e)
 			continue
 		}
 		key, ok := valueGroupKey(col, u.GetValue())
 		if !ok {
-			others = append(others, e)
 			continue
 		}
 		g, ok := groups[key]
@@ -89,37 +81,30 @@ func (v *visitor) combineAndNotEqualsToNotIn(parts []*planpb.Expr) []*planpb.Exp
 		g.values = append(g.values, u.GetValue())
 		g.origIndices = append(g.origIndices, idx)
 	}
-	out := make([]*planpb.Expr, 0, len(parts))
-	out = append(out, others...)
+	var merges []operandMerge
 	for _, g := range groups {
-		if len(g.values) >= 2 {
-			// This rewrite requires both an executable TermExpr and strict
-			// != == NOT(==) semantics for every predicate under three-valued logic.
-			canRewrite := canBuildTermExpr(g.values...)
-			if canRewrite {
-				for _, value := range g.values {
-					if !canRewriteNotEqual(g.col, value) {
-						canRewrite = false
-						break
-					}
-				}
-			}
-			if !canRewrite {
-				for _, i := range g.origIndices {
-					out = append(out, indexToExpr[i])
-				}
-				continue
-			}
-			g.values = sortGenericValues(g.values)
-			in := newTermExpr(g.col, g.values)
-			out = append(out, notExpr(in))
-		} else {
-			for _, i := range g.origIndices {
-				out = append(out, indexToExpr[i])
+		if len(g.values) < 2 {
+			continue
+		}
+		// This rewrite requires both an executable TermExpr and strict
+		// != == NOT(==) semantics for every predicate under three-valued logic.
+		if !canBuildTermExpr(g.values...) {
+			continue
+		}
+		canRewrite := true
+		for _, value := range g.values {
+			if !canRewriteNotEqual(g.col, value) {
+				canRewrite = false
+				break
 			}
 		}
+		if !canRewrite {
+			continue
+		}
+		g.values = sortGenericValues(g.values)
+		merges = append(merges, operandMerge{members: g.origIndices, expr: notExpr(newTermExpr(g.col, g.values))})
 	}
-	return out
+	return applyOperandMerges(parts, merges)
 }
 
 func notExpr(child *planpb.Expr) *planpb.Expr {
@@ -143,12 +128,10 @@ func (v *visitor) combineAndInWithEqual(parts []*planpb.Expr) []*planpb.Expr {
 		col      *planpb.ColumnInfo
 	}
 	groups := map[string]*agg{}
-	others := []int{}
 	for idx, e := range parts {
 		if te := e.GetTermExpr(); te != nil {
 			k, ok := termGroupKey(te)
 			if !ok {
-				others = append(others, idx)
 				continue
 			}
 			g := groups[k]
@@ -163,7 +146,6 @@ func (v *visitor) combineAndInWithEqual(parts []*planpb.Expr) []*planpb.Expr {
 		if ue := e.GetUnaryRangeExpr(); ue != nil && ue.GetOp() == planpb.OpType_Equal && ue.GetValue() != nil && ue.GetColumnInfo() != nil {
 			k, ok := valueGroupKey(ue.GetColumnInfo(), ue.GetValue())
 			if !ok {
-				others = append(others, idx)
 				continue
 			}
 			g := groups[k]
@@ -175,14 +157,8 @@ func (v *visitor) combineAndInWithEqual(parts []*planpb.Expr) []*planpb.Expr {
 			groups[k] = g
 			continue
 		}
-		others = append(others, idx)
 	}
-	used := make([]bool, len(parts))
-	out := make([]*planpb.Expr, 0, len(parts))
-	for _, idx := range others {
-		out = append(out, parts[idx])
-		used[idx] = true
-	}
+	var merges []operandMerge
 	for _, g := range groups {
 		if g.term == nil || len(g.eqIdxs) == 0 {
 			continue
@@ -193,6 +169,7 @@ func (v *visitor) combineAndInWithEqual(parts []*planpb.Expr) []*planpb.Expr {
 		if len(g.termIdxs) != 1 {
 			continue
 		}
+		members := append(slices.Clone(g.termIdxs), g.eqIdxs...)
 		// Build set of eq values and check presence in term set.
 		termVals := g.term.GetValues()
 		eqUnique := []*planpb.GenericValue{}
@@ -213,14 +190,8 @@ func (v *visitor) combineAndInWithEqual(parts []*planpb.Expr) []*planpb.Expr {
 			if !canFoldPredicateToBoolConstant(g.col) {
 				continue
 			}
-			for _, ti := range g.termIdxs {
-				used[ti] = true
-			}
-			for _, ei := range g.eqIdxs {
-				used[ei] = true
-			}
 			// emit constant false
-			out = append(out, newAlwaysFalseExpr())
+			merges = append(merges, operandMerge{members: members, expr: newAlwaysFalseExpr()})
 			continue
 		}
 		// Single equal value
@@ -235,26 +206,15 @@ func (v *visitor) combineAndInWithEqual(parts []*planpb.Expr) []*planpb.Expr {
 		if !inSet && !canFoldPredicateToBoolConstant(g.col) {
 			continue
 		}
-		for _, ti := range g.termIdxs {
-			used[ti] = true
-		}
-		for _, ei := range g.eqIdxs {
-			used[ei] = true
-		}
 		if inSet {
 			// reduce to equality
-			out = append(out, newUnaryRangeExpr(g.col, planpb.OpType_Equal, ev))
+			merges = append(merges, operandMerge{members: members, expr: newUnaryRangeExpr(g.col, planpb.OpType_Equal, ev)})
 		} else {
 			// contradiction -> false
-			out = append(out, newAlwaysFalseExpr())
+			merges = append(merges, operandMerge{members: members, expr: newAlwaysFalseExpr()})
 		}
 	}
-	for i := range parts {
-		if !used[i] {
-			out = append(out, parts[i])
-		}
-	}
-	return out
+	return applyOperandMerges(parts, merges)
 }
 
 // OR: (a IN S) OR (a = v) with v in S -> keep a IN S (drop equal)
@@ -268,12 +228,10 @@ func (v *visitor) combineOrInWithEqual(parts []*planpb.Expr) []*planpb.Expr {
 		eqVals  []*planpb.GenericValue
 	}
 	groups := map[string]*agg{}
-	others := []int{}
 	for idx, e := range parts {
 		if te := e.GetTermExpr(); te != nil {
 			k, ok := termGroupKey(te)
 			if !ok {
-				others = append(others, idx)
 				continue
 			}
 			g := groups[k]
@@ -288,7 +246,6 @@ func (v *visitor) combineOrInWithEqual(parts []*planpb.Expr) []*planpb.Expr {
 		if ue := e.GetUnaryRangeExpr(); ue != nil && ue.GetOp() == planpb.OpType_Equal && ue.GetValue() != nil && ue.GetColumnInfo() != nil {
 			k, ok := valueGroupKey(ue.GetColumnInfo(), ue.GetValue())
 			if !ok {
-				others = append(others, idx)
 				continue
 			}
 			g := groups[k]
@@ -300,34 +257,20 @@ func (v *visitor) combineOrInWithEqual(parts []*planpb.Expr) []*planpb.Expr {
 			g.eqVals = append(g.eqVals, ue.GetValue())
 			continue
 		}
-		others = append(others, idx)
 	}
-	used := make([]bool, len(parts))
-	out := make([]*planpb.Expr, 0, len(parts))
-	for _, idx := range others {
-		out = append(out, parts[idx])
-		used[idx] = true
-	}
+	var merges []operandMerge
 	for _, g := range groups {
 		if g.term == nil || len(g.eqIdxs) == 0 {
 			continue
 		}
 		// union all equal values into term set; copy to avoid aliasing proto's backing array
 		union := append([]*planpb.GenericValue(nil), g.term.GetValues()...)
-		for i, ev := range g.eqVals {
-			union = append(union, ev)
-			used[g.eqIdxs[i]] = true
-		}
+		union = append(union, g.eqVals...)
 		union = sortGenericValues(union)
-		used[g.termIdx] = true
-		out = append(out, newTermExpr(g.col, union))
+		members := append([]int{g.termIdx}, g.eqIdxs...)
+		merges = append(merges, operandMerge{members: members, expr: newTermExpr(g.col, union)})
 	}
-	for i := range parts {
-		if !used[i] {
-			out = append(out, parts[i])
-		}
-	}
-	return out
+	return applyOperandMerges(parts, merges)
 }
 
 func resolveInRangeComparisonType(col *planpb.ColumnInfo, value *planpb.GenericValue) (schemapb.DataType, bool) {
@@ -372,7 +315,6 @@ func (v *visitor) combineAndInWithRange(parts []*planpb.Expr) []*planpb.Expr {
 		rangeIdxs      []int
 	}
 	groups := map[string]*group{}
-	others := []int{}
 	isRange := func(op planpb.OpType) bool {
 		return op == planpb.OpType_GreaterThan || op == planpb.OpType_GreaterEqual || op == planpb.OpType_LessThan || op == planpb.OpType_LessEqual
 	}
@@ -380,7 +322,6 @@ func (v *visitor) combineAndInWithRange(parts []*planpb.Expr) []*planpb.Expr {
 		if te := e.GetTermExpr(); te != nil {
 			k, ok := termGroupKey(te)
 			if !ok {
-				others = append(others, idx)
 				continue
 			}
 			comparisonType, comparable := resolveInRangeComparisonType(te.GetColumnInfo(), te.GetValues()[0])
@@ -409,7 +350,6 @@ func (v *visitor) combineAndInWithRange(parts []*planpb.Expr) []*planpb.Expr {
 		if ue := e.GetUnaryRangeExpr(); ue != nil && isRange(ue.GetOp()) && ue.GetValue() != nil && ue.GetColumnInfo() != nil {
 			k, ok := valueGroupKey(ue.GetColumnInfo(), ue.GetValue())
 			if !ok {
-				others = append(others, idx)
 				continue
 			}
 			comparisonType, comparable := resolveInRangeComparisonType(ue.GetColumnInfo(), ue.GetValue())
@@ -438,14 +378,8 @@ func (v *visitor) combineAndInWithRange(parts []*planpb.Expr) []*planpb.Expr {
 			g.rangeIdxs = append(g.rangeIdxs, idx)
 			continue
 		}
-		others = append(others, idx)
 	}
-	used := make([]bool, len(parts))
-	out := make([]*planpb.Expr, 0, len(parts))
-	for _, idx := range others {
-		out = append(out, parts[idx])
-		used[idx] = true
-	}
+	var merges []operandMerge
 	for _, g := range groups {
 		if !g.comparable || g.term == nil || (g.lower == nil && g.upper == nil) {
 			continue
@@ -455,23 +389,15 @@ func (v *visitor) combineAndInWithRange(parts []*planpb.Expr) []*planpb.Expr {
 		if len(filtered) == 0 && !canFoldPredicateToBoolConstant(g.col) {
 			continue
 		}
-		used[g.termIdx] = true
-		for _, ri := range g.rangeIdxs {
-			used[ri] = true
-		}
+		members := append([]int{g.termIdx}, g.rangeIdxs...)
 		if len(filtered) == 0 {
 			// Empty IN list after filtering → AlwaysFalse
-			out = append(out, newAlwaysFalseExpr())
+			merges = append(merges, operandMerge{members: members, expr: newAlwaysFalseExpr()})
 		} else {
-			out = append(out, newTermExpr(g.col, filtered))
+			merges = append(merges, operandMerge{members: members, expr: newTermExpr(g.col, filtered)})
 		}
 	}
-	for i := range parts {
-		if !used[i] {
-			out = append(out, parts[i])
-		}
-	}
-	return out
+	return applyOperandMerges(parts, merges)
 }
 
 // OR: (a IN S1) OR (a IN S2) -> a IN union(S1, S2)
@@ -482,12 +408,10 @@ func (v *visitor) combineOrInWithIn(parts []*planpb.Expr) []*planpb.Expr {
 		values [][]*planpb.GenericValue
 	}
 	groups := map[string]*agg{}
-	others := []int{}
 	for idx, e := range parts {
 		if te := e.GetTermExpr(); te != nil {
 			k, ok := termGroupKey(te)
 			if !ok {
-				others = append(others, idx)
 				continue
 			}
 			g := groups[k]
@@ -497,16 +421,9 @@ func (v *visitor) combineOrInWithIn(parts []*planpb.Expr) []*planpb.Expr {
 			}
 			g.idxs = append(g.idxs, idx)
 			g.values = append(g.values, te.GetValues())
-			continue
 		}
-		others = append(others, idx)
 	}
-	used := make([]bool, len(parts))
-	out := make([]*planpb.Expr, 0, len(parts))
-	for _, idx := range others {
-		out = append(out, parts[idx])
-		used[idx] = true
-	}
+	var merges []operandMerge
 	for _, g := range groups {
 		if len(g.idxs) <= 1 {
 			continue
@@ -516,17 +433,9 @@ func (v *visitor) combineOrInWithIn(parts []*planpb.Expr) []*planpb.Expr {
 			union = append(union, vs...)
 		}
 		union = sortGenericValues(union)
-		for _, i := range g.idxs {
-			used[i] = true
-		}
-		out = append(out, newTermExpr(g.col, union))
+		merges = append(merges, operandMerge{members: g.idxs, expr: newTermExpr(g.col, union)})
 	}
-	for i := range parts {
-		if !used[i] {
-			out = append(out, parts[i])
-		}
-	}
-	return out
+	return applyOperandMerges(parts, merges)
 }
 
 // AND: (a IN S1) AND (a IN S2) ... -> a IN intersection(S1, S2, ...)
@@ -537,12 +446,10 @@ func (v *visitor) combineAndInWithIn(parts []*planpb.Expr) []*planpb.Expr {
 		values [][]*planpb.GenericValue
 	}
 	groups := map[string]*agg{}
-	others := []int{}
 	for idx, e := range parts {
 		if te := e.GetTermExpr(); te != nil {
 			k, ok := termGroupKey(te)
 			if !ok {
-				others = append(others, idx)
 				continue
 			}
 			g := groups[k]
@@ -552,16 +459,9 @@ func (v *visitor) combineAndInWithIn(parts []*planpb.Expr) []*planpb.Expr {
 			}
 			g.idxs = append(g.idxs, idx)
 			g.values = append(g.values, te.GetValues())
-			continue
 		}
-		others = append(others, idx)
 	}
-	used := make([]bool, len(parts))
-	out := make([]*planpb.Expr, 0, len(parts))
-	for _, idx := range others {
-		out = append(out, parts[idx])
-		used[idx] = true
-	}
+	var merges []operandMerge
 	for _, g := range groups {
 		if len(g.idxs) <= 1 {
 			continue
@@ -573,21 +473,13 @@ func (v *visitor) combineAndInWithIn(parts []*planpb.Expr) []*planpb.Expr {
 		if len(inter) == 0 && !canFoldPredicateToBoolConstant(g.col) {
 			continue
 		}
-		for _, i := range g.idxs {
-			used[i] = true
-		}
 		if len(inter) == 0 {
-			out = append(out, newAlwaysFalseExpr())
+			merges = append(merges, operandMerge{members: g.idxs, expr: newAlwaysFalseExpr()})
 		} else {
-			out = append(out, newTermExpr(g.col, inter))
+			merges = append(merges, operandMerge{members: g.idxs, expr: newTermExpr(g.col, inter)})
 		}
 	}
-	for i := range parts {
-		if !used[i] {
-			out = append(out, parts[i])
-		}
-	}
-	return out
+	return applyOperandMerges(parts, merges)
 }
 
 // intersectSortedTermValuesForColumn intersects normalized TermExpr value lists without
