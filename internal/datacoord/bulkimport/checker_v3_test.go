@@ -168,7 +168,7 @@ func TestCreateReshardTasksKeepsExistingAndAddsMissingSources(t *testing.T) {
 		}).Times(2)
 	importMeta.EXPECT().AddTask(mock.Anything, mock.Anything).Run(func(_ context.Context, added ImportTask) {
 		p := added.(*reshardTask).task.Load()
-		require.Zero(t, p.GetDecodedBytes(), "physical bytes are only a packing hint")
+		require.EqualValues(t, 4096, p.GetInputBytes(), "fall back to physical file size")
 		require.Positive(t, p.GetSegmentTargetBytes())
 		require.Equal(t, []int64{2}, p.GetFileIds())
 	}).Return(nil).Once()
@@ -197,7 +197,7 @@ func TestGroupSourcesSizesFromPreImportV3Stats(t *testing.T) {
 	sized := newPreImportTaskV3(&datapb.PreImportTaskV3{
 		JobId: 1, TaskId: 10, CollectionId: 2, State: datapb.ImportTaskStateV2_Completed,
 		FileStats: []*datapb.ImportV3FileStats{
-			{FileId: 1, FileSize: 7, TotalMemorySize: 200, DecodedBytes: 200},
+			{FileId: 1, FileSize: 7, TotalMemorySize: 200},
 			{FileId: 2, FileSize: 50, TotalMemorySize: 0}, // physical fallback
 			{FileId: 3, FileSize: 0, TotalMemorySize: 0},  // empty
 		},
@@ -216,7 +216,6 @@ func TestGroupSourcesSizesFromPreImportV3Stats(t *testing.T) {
 	// All three fit the default target, so one bin, sorted by the stats' sizes.
 	require.Len(t, groups, 1)
 	require.Len(t, groups[0], 3)
-	require.Equal(t, []int64{200, 0, 0}, []int64{groups[0][0].decoded, groups[0][1].decoded, groups[0][2].decoded})
 	require.Equal(t, []int64{200, 50, 0}, []int64{groups[0][0].size, groups[0][1].size, groups[0][2].size})
 	require.Equal(t, []int64{1, 2, 3}, []int64{
 		groups[0][0].file.GetId(), groups[0][1].file.GetId(), groups[0][2].file.GetId(),

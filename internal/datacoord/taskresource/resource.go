@@ -131,18 +131,18 @@ func scaledMemory(basis int64, factor float64) int64 {
 	return max(minimum, scaled(max(basis, minimum), factor))
 }
 
-// Index charges the decoded field without capping it at the segment target.
-func Index(fieldSize int64, isVectorIndex bool) taskcommon.Resource {
+// Index prices the estimated build working set without capping it at the segment target.
+func Index(basis int64, isVectorIndex bool) taskcommon.Resource {
 	cfg := &paramtable.Get().DataCoordCfg
 	if isVectorIndex {
 		return taskcommon.Resource{
 			CPU:    max(cfg.TaskResourceVectorIndexCPU.GetAsInt64(), 1),
-			Memory: scaledMemory(fieldSize, cfg.TaskResourceVectorIndexMemoryFactor.GetAsFloat()),
+			Memory: scaledMemory(basis, cfg.TaskResourceVectorIndexMemoryFactor.GetAsFloat()),
 		}
 	}
 	return taskcommon.Resource{
 		CPU:    ScalarIndexCPU(),
-		Memory: scaledMemory(fieldSize, cfg.TaskResourceScalarIndexMemoryFactor.GetAsFloat()),
+		Memory: scaledMemory(basis, cfg.TaskResourceScalarIndexMemoryFactor.GetAsFloat()),
 	}
 }
 
@@ -177,21 +177,6 @@ func withInlineDictionary(r taskcommon.Resource, schema *schemapb.CollectionSche
 		r.Memory = minimum
 	}
 	return r
-}
-
-// FMIndex prices an FM-index build on its modeled peak. The build's peak is
-// not a multiple of its field: it holds the text, its suffix array and the
-// sampled-SA structures at the same time, which index.estimateFMIndexBuildPeakBytes
-// models allocation by allocation, and that peak is several times the field.
-// The scalar slot of the same build is already derived from this peak, so the
-// memory estimate uses it too rather than the generic index factor, which would
-// under-price it. The peak is computed by the caller because the model lives
-// in package index, which depends on this one.
-func FMIndex(peakBytes int64) taskcommon.Resource {
-	return taskcommon.Resource{
-		CPU:    ScalarIndexCPU(),
-		Memory: scaledMemory(peakBytes, paramtable.Get().DataCoordCfg.TaskResourceScalarIndexMemoryFactor.GetAsFloat()),
-	}
 }
 
 // Stats prices materialized BM25 fields.
@@ -484,12 +469,9 @@ func CopySegment() taskcommon.Resource {
 	}
 }
 
-// ExternalRefresh prices a refresh-external-collection task at a fixed
-// dataCoord.taskResource.externalRefreshMemory. The worker
-// (datanode/external) explores the external source and reads its file
-// metadata and the collection's current segments; how much of that it holds
-// depends on the source, which DataCoord does not see, so the price is a
-// configured budget rather than a formula.
+// ExternalRefresh uses a configured memory basis because DataCoord cannot
+// estimate the size of the external metadata and segments held by the worker.
+// Admission applies the shared import factor to this basis.
 func ExternalRefresh() taskcommon.Resource {
 	return taskcommon.Resource{
 		CPU:    ExternalRefreshCPU(),

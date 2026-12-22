@@ -136,7 +136,7 @@ func TestImportCheckerPendingUpdateFailure(t *testing.T) {
 	defer add.UnPatch()
 	update := mockey.Mock((*pendingMeta).UpdateJob).Return(merr.ErrServiceNotReady).Build()
 	defer update.UnPatch()
-	checker.CheckPendingJob(job)
+	checker.CheckPendingJob(context.Background(), job)
 	require.Equal(t, 1, add.Times())
 	require.Equal(t, 1, update.Times())
 	require.Equal(t, internalpb.ImportJobState_Pending, job.GetState())
@@ -564,8 +564,8 @@ func TestSnapshotPreparationBoundedAndCanceled(t *testing.T) {
 			}}},
 		}}
 		m.SetJobForTest(job)
-		checker.CheckPendingJob(job)
-		checker.CheckPendingJob(job) // Repeated ticks cannot duplicate an attempt.
+		checker.CheckPendingJob(context.Background(), job)
+		checker.CheckPendingJob(context.Background(), job) // Repeated ticks cannot duplicate an attempt.
 	}
 	for i := 0; i < 4; i++ {
 		select {
@@ -582,7 +582,7 @@ func TestSnapshotPreparationBoundedAndCanceled(t *testing.T) {
 	// ordinary imports. Stop at the task-creation dependency, before catalog I/O.
 	create := mockey.Mock(NewPreImportTasks).Return(nil, merr.ErrIoFailed).Build()
 	defer create.UnPatch()
-	checker.CheckPendingJob(&Job{ImportJob: &datapb.ImportJob{
+	checker.CheckPendingJob(context.Background(), &Job{ImportJob: &datapb.ImportJob{
 		JobID: 6,
 		Files: []*internalpb.ImportFile{{Paths: []string{"ordinary.parquet"}}},
 	}})

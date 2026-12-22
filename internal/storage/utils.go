@@ -1834,6 +1834,9 @@ func NewTestChunkManagerFactory(params *paramtable.ComponentParam, rootPath stri
 func GetFilesSize(ctx context.Context, paths []string, cm ChunkManager) (int64, error) {
 	totalSize := int64(0)
 	for _, filePath := range paths {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		size, err := cm.Size(ctx, filePath)
 		if err != nil {
 			return 0, err
