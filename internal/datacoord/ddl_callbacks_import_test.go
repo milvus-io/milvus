@@ -206,8 +206,8 @@ func TestBroadcastSnapshotImportMultipleTargetPartitions(t *testing.T) {
 			ID: 100, DatabaseName: "default", Schema: bulkimport.SnapshotImportTestSchema(), VChannelNames: []string{"target_v1", "left", "right"}, ShardModulus: 2,
 			ShardInfos: []*etcdpb.CollectionShardInfo{
 				{State: etcdpb.ShardState_ShardSplitSourcePreparing},
-				{State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "target_v1", Residues: []uint32{0}},
-				{State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "target_v1", Residues: []uint32{1}},
+				{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}},
+				{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{1}},
 			},
 		})
 	partitionIDs := []int64{20, 10}

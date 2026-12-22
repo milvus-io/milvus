@@ -44,7 +44,6 @@ import (
 	streamtypes "github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
 func splitConfig(t *testing.T, item *paramtable.ParamItem, value string) {
@@ -193,7 +192,7 @@ func TestShardSplitAdmissionFailuresAndReplay(t *testing.T) {
 	peers.version, peers.topologyErr = 77, nil
 	c := s.meta.GetCollection(task.CollectionId)
 	exhausted := *c
-	exhausted.NextVChannelIndex = ^uint32(0)
+	exhausted.VChannelNames = []string{"p0_31v4294967294", "p1_31v1"}
 	s.meta.AddCollection(&exhausted)
 	require.ErrorContains(t, start(), "index exhausted")
 	s.meta.AddCollection(c)
@@ -210,11 +209,10 @@ func TestShardSplitAdmissionFailuresAndReplay(t *testing.T) {
 	targets = task.TargetVchannels
 	accepted, err := s.SplitShard(ctx, c.ID, source)
 	require.NoError(t, err)
-	require.EqualValues(t, 77, accepted.ReplicateTopologyVersion)
 	require.NoError(t, s.meta.RecoverShardSplits(ctx))
 	require.True(t, proto.Equal(accepted, activeSplitTask(t, s, c.ID)))
 	require.ErrorContains(t, start(), "already splitting")
-	require.NoError(t, s.CompleteDroppedShardSplit(ctx, c.ID, nil))
+	require.NoError(t, s.CompleteDroppedShardSplit(ctx, c.ID))
 	require.Nil(t, activeSplitTask(t, s, c.ID))
 }
 
@@ -300,25 +298,24 @@ func TestShardSplitAutomaticScheduling(t *testing.T) {
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitPlanning, activeSplitTask(t, s, dropping.ID).GetState())
 }
 
-func TestShardSplitPrewarmingChecksPeersAndImportsBeforeActivating(t *testing.T) {
+func TestShardSplitPrewarmingChecksPeersAndImportsBeforeSwitching(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		version        uint64
 		readiness      bool
 		transportError bool
 		wantErr        bool
-		wantActivating bool
+		wantSwitching  bool
 	}{
-		{name: "topology mismatch waits", version: 8, readiness: true, wantErr: true},
+		{name: "missing topology version waits", version: 0, readiness: true, wantErr: true},
 		{name: "peer not caught up waits", version: 7, readiness: false},
 		{name: "peer readiness unavailable", version: 7, transportError: true, wantErr: true},
-		{name: "peer ready and topology stable", version: 7, readiness: true, wantActivating: true},
+		{name: "peer ready and topology live", version: 8, readiness: true, wantSwitching: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, task, _, _ := splitFixture(t)
 			ctx := t.Context()
 			task.State = datapb.ShardSplitTaskState_ShardSplitPrewarming
-			task.ReplicateTopologyVersion = 7
 			require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, task))
 			fail := errors.New("peer RPC unavailable")
 			peers := &schedulerPeers{version: tc.version, ready: tc.readiness}
@@ -337,7 +334,7 @@ func TestShardSplitPrewarmingChecksPeersAndImportsBeforeActivating(t *testing.T)
 				require.NoError(t, err)
 			}
 			want := datapb.ShardSplitTaskState_ShardSplitPrewarming
-			if tc.wantActivating {
+			if tc.wantSwitching {
 				want = datapb.ShardSplitTaskState_ShardSplitSwitching
 			}
 			require.NoError(t, s.meta.RecoverShardSplits(ctx))
@@ -355,7 +352,7 @@ func TestShardSplitPrewarmingLoopsBackOnMixedAndSerializesImports(t *testing.T) 
 	current := func() *datapb.ShardSplitTaskInfo { return activeSplitTask(t, s, task.CollectionId) }
 	step := func() error { return s.stepShardSplit(ctx, current(), true, false) }
 
-	// A pre-Prepare import publishing a mixed segment sends Prewarming back to PreSplitCompacting.
+	// A pre-Prepare import publishing a mixed segment sends Prewarming back to Compacting.
 	mixed := &datapb.SegmentInfo{ID: 41, CollectionID: task.CollectionId, PartitionID: 12, InsertChannel: task.SourceVchannel, State: commonpb.SegmentState_Growing, Level: datapb.SegmentLevel_L1}
 	s.meta.Segments.SetSegment(mixed.ID, meta.NewSegmentInfo(mixed))
 	require.NoError(t, step())
@@ -367,21 +364,19 @@ func TestShardSplitPrewarmingLoopsBackOnMixedAndSerializesImports(t *testing.T) 
 	// Loaded collection must publish prewarm view and wait for standby QueryViews to become Up.
 	views.loaded = true
 	require.NoError(t, step())
-	require.NotNil(t, current().TargetDataviewVersion)
-	require.NoError(t, step())
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitPrewarming, current().State)
 	views.ready = true
 
-	// Active import prevents entering Activating.
+	// Active import prevents entering Switching.
 	addImport := func(ch string) {
-		require.NoError(t, s.importMeta.AddJob(ctx, &bulkimport.Job{ImportJob: &datapb.ImportJob{JobID: 51, CollectionID: task.CollectionId, Vchannels: []string{ch}, State: internalpb.ImportJobState_Uncommitted}, Tr: timerecord.NewTimeRecorder("split import")}))
+		require.NoError(t, s.importMeta.AddJob(ctx, bulkimport.NewJob(&datapb.ImportJob{JobID: 51, CollectionID: task.CollectionId, Vchannels: []string{ch}, State: internalpb.ImportJobState_Uncommitted})))
 	}
 	addImport(task.SourceVchannel)
 	require.NoError(t, step())
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitPrewarming, current().State)
 	require.NoError(t, s.importMeta.RemoveJob(ctx, 51))
 
-	// Import admitted right before collection lock blocks Activating.
+	// Import admitted right before collection lock blocks Switching.
 	importOnLock := true
 	lock := mockey.Mock((*ddl.Callbacks).StartBroadcastWithCollectionID).To(func(*ddl.Callbacks, context.Context, int64) (broadcaster.BroadcastAPI, error) {
 		if importOnLock {
@@ -427,7 +422,6 @@ func TestShardSplitActivationAndDrainRetries(t *testing.T) {
 	require.NoError(t, step(true))
 	require.Equal(t, 1, activateCalls)
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitDraining, current().State)
-	require.NoError(t, s.CheckSplitActivation(ctx, task.CollectionId, task.TaskId))
 
 	// ReleaseSplitShard failure retries in Draining before advancing to RetiringSource.
 	unavailable := errors.New("source query view still draining")

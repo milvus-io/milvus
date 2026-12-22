@@ -100,16 +100,19 @@ func TestRestoreCollectionUsesOneBroadcast(t *testing.T) {
 		require.Nil(t, published)
 
 		snapshot.Collection.VirtualChannelNames = []string{"z", "a"}
-		snapshot.Collection.ShardRouting = &datapb.SnapshotShardRouting{ShardModulus: 4, ChannelResidues: map[string]*datapb.Uint32List{
-			"z": {Values: []uint32{1, 3}}, "a": {Values: []uint32{0, 2}},
+		snapshot.Collection.ShardRouting = &datapb.SnapshotShardRouting{ShardModulus: 4, Shards: []*datapb.ShardResidues{
+			{Vchannel: "z", Residues: []uint32{1, 3}},
+			{Vchannel: "a", Residues: []uint32{0, 2}},
 		}}
 		_, err = restore()
 		require.NoError(t, err)
 		require.Equal(t, 2, calls)
 		require.EqualValues(t, 4, published.GetShardModulus())
-		require.Equal(t, []uint32{0, 2}, published.GetChannelResidues()["target_0_100v0"].GetValues())
-		require.Equal(t, []uint32{1, 3}, published.GetChannelResidues()["target_1_100v1"].GetValues())
-		snapshot.Collection.ShardRouting.ChannelResidues["z"].Values = []uint32{0, 3}
+		require.Equal(t, []*datapb.ShardResidues{
+			{Vchannel: "target_0_100v0", Residues: []uint32{0, 2}},
+			{Vchannel: "target_1_100v1", Residues: []uint32{1, 3}},
+		}, published.GetShards())
+		snapshot.Collection.ShardRouting.Shards[0].Residues = []uint32{0, 3}
 		_, err = restore()
 		require.Error(t, err)
 		require.Equal(t, 2, calls, "an invalid split mapping cannot reach the WAL")

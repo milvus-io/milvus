@@ -130,8 +130,8 @@ func (s *Server) Flush(ctx context.Context, req *datapb.FlushRequest) (*datapb.F
 
 // flushChannels returns the collection VChannels that currently accept or hold
 // unflushed DML data. Inactive preparing targets carry no DMLs, fenced split
-// sources have already sealed and adopted all data to their targets, and
-// retired sources are tombstones.
+// sources may still drain residual tail segments through T_switch during
+// Draining, and retired sources are tombstones.
 func flushChannels(coll *meta.CollectionInfo) []string {
 	if len(coll.ShardInfos) == 0 {
 		return coll.VChannelNames
@@ -139,7 +139,9 @@ func flushChannels(coll *meta.CollectionInfo) []string {
 	channels := make([]string, 0, len(coll.VChannelNames))
 	for i, ch := range coll.VChannelNames {
 		state := coll.ShardInfos[i].GetState()
-		if state == etcdpb.ShardState_ShardNormal || state == etcdpb.ShardState_ShardSplitSourcePreparing {
+		if state == etcdpb.ShardState_ShardNormal ||
+			state == etcdpb.ShardState_ShardSplitSourcePreparing ||
+			state == etcdpb.ShardState_ShardFenced {
 			channels = append(channels, ch)
 		}
 	}

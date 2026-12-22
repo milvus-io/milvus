@@ -26,24 +26,9 @@ import (
 // DataCoordMetadataPageBytes leaves room for etcd keys and transaction framing.
 const DataCoordMetadataPageBytes = 512 << 10
 
-// ShardSplitSeedGC records which local WALs can still need a seed object.
-// DropTicks contains only acknowledgements from this cluster's Drop broadcast.
-type ShardSplitSeedGC struct {
-	CollectionID int64             `json:"collection_id"`
-	TaskID       int64             `json:"task_id"`
-	Source       string            `json:"source"`
-	Targets      []string          `json:"targets"`
-	Switch       uint64            `json:"switch,omitempty"`
-	Dropped      bool              `json:"dropped,omitempty"`
-	DropTicks    map[string]uint64 `json:"drop_ticks,omitempty"`
-}
-
 // ShardSplitCatalog is the optional DataCoord catalog capability that persists
-// shard split tasks and seed GC records alongside the GenericCatalog store.
+// shard split tasks alongside the GenericCatalog store.
 type ShardSplitCatalog interface {
-	ListShardSplitSeedGC(context.Context, int64) ([]*ShardSplitSeedGC, error)
-	RecordDroppedShardSplitSeeds(context.Context, int64, *datapb.ShardSplitTaskInfo, map[string]uint64) error
-	FinishShardSplitSeedGC(context.Context, *ShardSplitSeedGC) error
 	DropShardSplitTask(context.Context, *datapb.ShardSplitTaskInfo) error
 	ActiveShardSplit(context.Context, int64) (*datapb.ShardSplitTaskInfo, error)
 	ListShardSplitTasks(context.Context) ([]*datapb.ShardSplitTaskInfo, error)

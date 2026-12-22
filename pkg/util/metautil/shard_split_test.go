@@ -40,7 +40,7 @@ func TestSplitL0MustCommitAgainstItsSwitchCut(t *testing.T) {
 	}
 	makeJob := func(tsk *datapb.ShardSplitTaskInfo, tick uint64) *datapb.CompactionTask {
 		return &datapb.CompactionTask{
-			SplitRouting:        HashSplitRoutingFromTask(tsk),
+			SplitRouting:        HashSplitRoutingTag(tsk),
 			SplitSwitchTimeTick: tsk.GetSwitchTimeTick(),
 			Pos:                 &msgpb.MsgPosition{Timestamp: tick},
 		}
@@ -60,4 +60,31 @@ func TestSplitL0MustCommitAgainstItsSwitchCut(t *testing.T) {
 	}
 	require.False(t, CanCommitSplitL0(draining, makeJob(draining, 0)))
 	require.False(t, CanCommitSplitL0(draining, makeJob(draining, 56)))
+}
+
+func TestBuildHashSplitRoutingAndIndexShardResidues(t *testing.T) {
+	owners := map[string][]uint32{"t0": {0}, "t1": {2}}
+	built := BuildHashSplitRouting(7, "src", []string{"t0", "t1"}, 4, owners)
+	owners["t0"][0] = 9
+	require.Equal(t, []*datapb.ShardResidues{
+		{Vchannel: "t0", Residues: []uint32{0}},
+		{Vchannel: "t1", Residues: []uint32{2}},
+	}, built.GetTargets())
+
+	byChannel, ok := IndexShardResidues(built.GetTargets())
+	require.True(t, ok)
+	require.Equal(t, map[string][]uint32{"t0": {0}, "t1": {2}}, byChannel)
+
+	_, ok = IndexShardResidues([]*datapb.ShardResidues{{Vchannel: ""}})
+	require.False(t, ok)
+	_, ok = IndexShardResidues([]*datapb.ShardResidues{{Vchannel: "dup"}, {Vchannel: "dup"}})
+	require.False(t, ok)
+
+	require.Nil(t, HashSplitRoutingTag(nil))
+	tagged := HashSplitRoutingTag(&datapb.ShardSplitTaskInfo{
+		TaskId:          11,
+		SourceVchannel:  "src",
+		TargetVchannels: []string{"t0", "t1"},
+	})
+	require.Equal(t, []*datapb.ShardResidues{{Vchannel: "t0"}, {Vchannel: "t1"}}, tagged.GetTargets())
 }

@@ -21,10 +21,12 @@ import (
 	"slices"
 	"sort"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -93,6 +95,19 @@ func (m *Meta) ListShardSplitTasks(ctx context.Context) ([]*datapb.ShardSplitTas
 	return sc.ListShardSplitTasks(ctx)
 }
 
+func (m *Meta) reconcileActiveShardSplitLocked(ctx context.Context, sc metastore.ShardSplitCatalog, collection int64) (*datapb.ShardSplitTaskInfo, error) {
+	persisted, err := sc.ActiveShardSplit(ctx, collection)
+	if err != nil {
+		return nil, err
+	}
+	if persisted == nil || persisted.GetState() == datapb.ShardSplitTaskState_ShardSplitDone {
+		m.activeShardSplits.Delete(collection)
+		return persisted, nil
+	}
+	m.activeShardSplits.Store(collection, proto.CloneOf(persisted))
+	return persisted, nil
+}
+
 func (m *Meta) SaveShardSplitTask(ctx context.Context, old, next *datapb.ShardSplitTaskInfo) error {
 	sc, err := m.requireSplitCatalog()
 	if err != nil {
@@ -100,6 +115,11 @@ func (m *Meta) SaveShardSplitTask(ctx context.Context, old, next *datapb.ShardSp
 	}
 	defer m.LockShardSplit(next.GetCollectionId())()
 	if err := sc.SaveShardSplitTask(ctx, old, next, nil); err != nil {
+		if persisted, loadErr := m.reconcileActiveShardSplitLocked(ctx, sc, next.GetCollectionId()); loadErr == nil {
+			if (next.GetState() == datapb.ShardSplitTaskState_ShardSplitDone && persisted == nil) || proto.Equal(persisted, next) {
+				return nil
+			}
+		}
 		return err
 	}
 	if next.GetState() == datapb.ShardSplitTaskState_ShardSplitDone {
@@ -241,7 +261,7 @@ func (m *Meta) sourceSplitSegments(t *datapb.ShardSplitTaskInfo) (map[int64]*Seg
 // GrowingStartAfterTimetick: W_S, SwitchTimetick: 0}.
 func (m *Meta) PublishShardSplitPrewarm(ctx context.Context, t *datapb.ShardSplitTaskInfo) (qviews.DataVersion, error) {
 	defer m.LockShardSplit(t.GetCollectionId())()
-	base, next, commit, abort, err := m.DataViewManager.BeginSplitViewUpdate(t.GetCollectionId())
+	base, next, commit, abort, quarantine, err := m.DataViewManager.BeginSplitViewUpdate(ctx, t.GetCollectionId())
 	if err != nil {
 		return qviews.DataVersion{}, err
 	}
@@ -261,6 +281,10 @@ func (m *Meta) PublishShardSplitPrewarm(ctx context.Context, t *datapb.ShardSpli
 	}
 	next.DataVersion = version
 	if err = sc.SaveShardSplitTask(ctx, t, t, next); err != nil {
+		persisted, loadErr := m.reconcileActiveShardSplitLocked(ctx, sc, t.GetCollectionId())
+		if !errors.Is(err, predicates.ErrNotMet) || loadErr != nil || proto.Equal(persisted, t) {
+			quarantine()
+		}
 		return qviews.DataVersion{}, err
 	}
 	return qviews.FromProtoDataVersion(version), commit()
@@ -271,7 +295,7 @@ func (m *Meta) PublishShardSplitPrewarm(ctx context.Context, t *datapb.ShardSpli
 // SplitSource.SwitchTimetick = switchTick).
 func (m *Meta) SwitchShardSplitView(ctx context.Context, t *datapb.ShardSplitTaskInfo, switchTick, activateTick uint64) error {
 	defer m.LockShardSplit(t.GetCollectionId())()
-	_, next, commit, abort, err := m.DataViewManager.BeginSplitViewUpdate(t.GetCollectionId())
+	_, next, commit, abort, quarantine, err := m.DataViewManager.BeginSplitViewUpdate(ctx, t.GetCollectionId())
 	if err != nil {
 		return err
 	}
@@ -287,13 +311,44 @@ func (m *Meta) SwitchShardSplitView(ctx context.Context, t *datapb.ShardSplitTas
 	draining := proto.CloneOf(t)
 	draining.State = datapb.ShardSplitTaskState_ShardSplitDraining
 	draining.SwitchTimeTick = switchTick
-	draining.TargetSwitchTimeTick = activateTick
-	draining.TargetDataviewVersion = next.GetDataVersion()
 	if err := sc.SaveShardSplitTask(ctx, t, draining, next); err != nil {
+		persisted, loadErr := m.reconcileActiveShardSplitLocked(ctx, sc, t.GetCollectionId())
+		if errors.Is(err, predicates.ErrNotMet) && loadErr == nil {
+			if persisted == nil || (persisted.GetTaskId() == t.GetTaskId() && persisted.GetState() >= datapb.ShardSplitTaskState_ShardSplitDraining) {
+				quarantine()
+				ref, syncErr := m.DataViewManager.Latest(ctx, t.GetCollectionId())
+				if ref != nil {
+					ref.Deref()
+				}
+				return syncErr
+			}
+			return err
+		}
+		quarantine()
 		return err
 	}
 	m.activeShardSplits.Store(draining.GetCollectionId(), draining)
 	return commit()
+}
+
+// ShardSplitViewSwitched reports whether the collection's latest DataView has
+// already switched out source S and published all targets of t.
+func (m *Meta) ShardSplitViewSwitched(ctx context.Context, t *datapb.ShardSplitTaskInfo) (bool, error) {
+	ref, err := m.DataViewManager.Latest(ctx, t.GetCollectionId())
+	if err != nil || ref == nil {
+		return false, err
+	}
+	defer ref.Deref()
+	foundTargets := 0
+	for _, sh := range ref.DataView().GetShards() {
+		if sh.GetVchannel() == t.GetSourceVchannel() {
+			return false, nil
+		}
+		if slices.Contains(t.GetTargetVchannels(), sh.GetVchannel()) {
+			foundTargets++
+		}
+	}
+	return foundTargets == len(t.GetTargetVchannels()), nil
 }
 
 // ShardSplitSwitchReady verifies independent persisted proofs that source S's
@@ -377,7 +432,7 @@ func (m *Meta) FinishShardSplitDrain(ctx context.Context, t *datapb.ShardSplitTa
 		}
 	}
 
-	_, next, commit, abort, err := m.DataViewManager.BeginSplitViewUpdate(t.GetCollectionId())
+	_, next, commit, abort, quarantine, err := m.DataViewManager.BeginSplitViewUpdate(ctx, t.GetCollectionId())
 	if err != nil {
 		return err
 	}
@@ -413,17 +468,29 @@ func (m *Meta) FinishShardSplitDrain(ctx context.Context, t *datapb.ShardSplitTa
 	}
 	retiring := proto.CloneOf(t)
 	retiring.State = datapb.ShardSplitTaskState_ShardSplitRetiringSource
-	retiring.TargetDataviewVersion = next.GetDataVersion()
 	if err := sc.SaveShardSplitTask(ctx, t, retiring, next); err != nil {
+		persisted, loadErr := m.reconcileActiveShardSplitLocked(ctx, sc, t.GetCollectionId())
+		if errors.Is(err, predicates.ErrNotMet) && loadErr == nil {
+			if persisted == nil || (persisted.GetTaskId() == t.GetTaskId() && persisted.GetState() >= datapb.ShardSplitTaskState_ShardSplitRetiringSource) {
+				quarantine()
+				ref, syncErr := m.DataViewManager.Latest(ctx, t.GetCollectionId())
+				if ref != nil {
+					ref.Deref()
+				}
+				return syncErr
+			}
+			return err
+		}
+		quarantine()
 		return err
 	}
 	m.activeShardSplits.Store(retiring.GetCollectionId(), retiring)
 	return commit()
 }
 
-// CompleteDroppedShardSplit preserves the local WAL evidence for seed GC
-// before Drop removes the active task and its target names.
-func (m *Meta) CompleteDroppedShardSplit(ctx context.Context, collection int64, dropTicks map[string]uint64) error {
+// CompleteDroppedShardSplit removes the active split task after DropCollection
+// has finished acknowledging on the WAL.
+func (m *Meta) CompleteDroppedShardSplit(ctx context.Context, collection int64) error {
 	sc, ok := m.SplitCatalog()
 	if !ok {
 		m.activeShardSplits.Delete(collection)
@@ -432,9 +499,6 @@ func (m *Meta) CompleteDroppedShardSplit(ctx context.Context, collection int64, 
 	defer m.LockShardSplit(collection)()
 	t, err := sc.ActiveShardSplit(ctx, collection)
 	if err != nil {
-		return err
-	}
-	if err := sc.RecordDroppedShardSplitSeeds(ctx, collection, t, dropTicks); err != nil {
 		return err
 	}
 	if t != nil {

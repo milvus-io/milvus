@@ -144,7 +144,7 @@ func TestHashSplitTextLOBRoundTrip(t *testing.T) {
 						require.True(t, ok, "unexpected or repeated pk %d", pk)
 						hash, err := typeutil.Hash32Int64(pk)
 						require.NoError(t, err)
-						require.Equal(t, plan.GetSplitRouting().GetTargetVchannels()[hash%2], out.GetSplitTargetVchannel())
+						require.Equal(t, plan.GetSplitRouting().GetTargets()[hash%2].GetVchannel(), out.GetSplitTargetVchannel())
 						if body == nil {
 							require.True(t, values.IsNull(i))
 						} else {
@@ -204,7 +204,7 @@ func TestHashSplitEmptyTargetAndDeletedInput(t *testing.T) {
 			require.Len(t, result.GetSegments(), 1)
 			out := result.GetSegments()[0]
 			require.Equal(t, "source", out.GetChannel())
-			require.Equal(t, task.plan.SplitRouting.TargetVchannels[typeutil.HashString2Uint32("key")%2], out.GetSplitTargetVchannel())
+			require.Equal(t, task.plan.SplitRouting.Targets[typeutil.HashString2Uint32("key")%2].GetVchannel(), out.GetSplitTargetVchannel())
 			require.True(t, out.GetIsSorted())
 			require.EqualValues(t, 1, out.GetNumOfRows())
 		})

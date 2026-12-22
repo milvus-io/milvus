@@ -21,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
@@ -29,8 +30,8 @@ func TestDataViewSplitSourceRetentionAndDrainingFlush(t *testing.T) {
 	catalog := &fakeDataViewCatalog{}
 	m := NewManager(catalog, nil).(*dataViewManager)
 
-	// Uncreated collection returns error from PrepareShardSplit.
-	_, _, _, _, err := m.BeginSplitViewUpdate(999)
+	// Uncreated collection returns error from BeginSplitViewUpdate.
+	_, _, _, _, _, err := m.BeginSplitViewUpdate(ctx, 999)
 	require.Error(t, err)
 
 	_, err = m.OnCreateCollection(ctx, CreateCollectionDataViewEvent{
@@ -41,7 +42,7 @@ func TestDataViewSplitSourceRetentionAndDrainingFlush(t *testing.T) {
 	require.NoError(t, err)
 
 	// Publish prewarm target shards (SwitchTimeTick == 0) alongside S.
-	_, next, commit, abort, err := m.BeginSplitViewUpdate(1)
+	_, next, commit, abort, _, err := m.BeginSplitViewUpdate(ctx, 1)
 	require.NoError(t, err)
 	next.Shards = append(next.Shards,
 		&viewpb.DataViewOfShard{
@@ -67,7 +68,7 @@ func TestDataViewSplitSourceRetentionAndDrainingFlush(t *testing.T) {
 	require.Equal(t, map[string]uint64{"p0_1v0": 18}, m.DataViewRetention("p0"))
 
 	// Cut over: remove S and set SplitSource.SwitchTimetick = 50 on T1/T2.
-	_, next, commit, abort, err = m.BeginSplitViewUpdate(1)
+	_, next, commit, abort, _, err = m.BeginSplitViewUpdate(ctx, 1)
 	require.NoError(t, err)
 	next.Shards = []*viewpb.DataViewOfShard{
 		{
@@ -123,7 +124,7 @@ func TestDataViewSplitSourceRetentionAndDrainingFlush(t *testing.T) {
 	}
 
 	// Clear SplitSource (FinishShardSplitDrain) -> GC releases S retention on p0.
-	_, next, commit, abort, err = m.BeginSplitViewUpdate(1)
+	_, next, commit, abort, _, err = m.BeginSplitViewUpdate(ctx, 1)
 	require.NoError(t, err)
 	for _, sh := range next.GetShards() {
 		sh.SplitSource = nil
@@ -139,4 +140,45 @@ func TestDataViewSplitSourceRetentionAndDrainingFlush(t *testing.T) {
 	require.NoError(t, m.GarbageCollect(ctx, 1, 1))
 	require.Empty(t, m.DataViewRetention("p0"))
 	require.Equal(t, map[string]uint64{"p1_1v1": 50}, m.DataViewRetention("p1"))
+}
+
+func TestDataViewQuarantineSyncsCommittedViewBeforeConcurrentFlush(t *testing.T) {
+	ctx := t.Context()
+	catalog := &fakeDataViewCatalog{}
+	m := NewManager(catalog, nil).(*dataViewManager)
+	_, err := m.OnCreateCollection(ctx, CreateCollectionDataViewEvent{
+		CollectionID:    7,
+		VChannels:       []string{"s"},
+		TransformStarts: map[string]uint64{"s": 10},
+	})
+	require.NoError(t, err)
+
+	// Simulate an ambiguous split view write that committed in catalog but lost its response.
+	_, next, _, _, quarantine, err := m.BeginSplitViewUpdate(ctx, 7)
+	require.NoError(t, err)
+	next.Shards = []*viewpb.DataViewOfShard{
+		{Vchannel: "a", GrowingTransformStartAfterTimetick: 40, CompactedTransformStartAfterTimetick: 10, SplitSource: &viewpb.SplitSource{ParentVchannel: "s", GrowingStartAfterTimetick: 10, SwitchTimetick: 35}},
+		{Vchannel: "b", GrowingTransformStartAfterTimetick: 40, CompactedTransformStartAfterTimetick: 10, SplitSource: &viewpb.SplitSource{ParentVchannel: "s", GrowingStartAfterTimetick: 10, SwitchTimetick: 35}},
+	}
+	require.NoError(t, catalog.Update(ctx, metastore.SaveDataView(next)))
+	quarantine()
+
+	// Concurrent PrepareFlush must reload the post-switch view from catalog before mutating,
+	// remapping draining source segment 88 onto target "a" instead of resurrecting "s".
+	flushed, commitFlush, abortFlush, err := m.PrepareFlush(ctx, FlushDataViewEvent{
+		CollectionID:           7,
+		GrowingTransformStarts: map[string]uint64{"s": 35},
+		Segments:               []LoadableSegment{{SegmentID: 88, PartitionID: 1, VChannel: "s", SplitTargetVchannel: "a", ManifestVersion: 1, TransformStartAfterTimetick: 20}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, catalog.Update(ctx, metastore.SaveDataView(flushed)))
+	commitFlush()
+	abortFlush()
+	require.Len(t, flushed.GetShards(), 2)
+	for _, sh := range flushed.GetShards() {
+		require.NotEqual(t, "s", sh.GetVchannel())
+		if sh.GetVchannel() == "a" {
+			require.Equal(t, []int64{88}, sh.GetPartitions()[0].GetSegmentIds())
+		}
+	}
 }

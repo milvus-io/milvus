@@ -2852,7 +2852,10 @@ func (m *Meta) completeMixCompactionMutation(
 		label := compactFromSegInfos[0].GetSplitTargetVchannel()
 		if t.GetType() == datapb.CompactionType_HashSplitCompaction {
 			label = compactToSegment.GetSplitTargetVchannel()
-			if compactToSegment.GetChannel() != t.GetChannel() || label == "" || !slices.Contains(t.GetSplitRouting().GetTargetVchannels(), label) || compactToSegment.GetNumOfRows() == 0 {
+			validTarget := slices.ContainsFunc(t.GetSplitRouting().GetTargets(), func(entry *datapb.ShardResidues) bool {
+				return entry.GetVchannel() == label
+			})
+			if compactToSegment.GetChannel() != t.GetChannel() || label == "" || !validTarget || compactToSegment.GetNumOfRows() == 0 {
 				return nil, merr.WrapErrIllegalCompactionPlanMsg("hash split output %d has invalid channel, target or size", compactToSegment.GetSegmentID())
 			}
 		}

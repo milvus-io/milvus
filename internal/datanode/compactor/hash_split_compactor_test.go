@@ -46,9 +46,12 @@ import (
 
 func hashSplitTaskInfo() *datapb.HashSplitRouting {
 	return &datapb.HashSplitRouting{
-		TaskId: 1, SourceVchannel: "source", TargetVchannels: []string{"left", "right"},
-		NewShardModulus: 2, TargetResidues: map[string]*datapb.Uint32List{
-			"left": {Values: []uint32{0}}, "right": {Values: []uint32{1}},
+		TaskId:          1,
+		SourceVchannel:  "source",
+		NewShardModulus: 2,
+		Targets: []*datapb.ShardResidues{
+			{Vchannel: "left", Residues: []uint32{0}},
+			{Vchannel: "right", Residues: []uint32{1}},
 		},
 	}
 }
@@ -73,11 +76,11 @@ func TestHashSplitRejectsIneligiblePlans(t *testing.T) {
 		"pure input":           func(p *datapb.CompactionPlan) { p.SegmentBinlogs[1].SplitTargetVchannel = "right" },
 		"l0 input":             func(p *datapb.CompactionPlan) { p.SegmentBinlogs[1].Level = datapb.SegmentLevel_L0 },
 		"no inputs":            func(p *datapb.CompactionPlan) { p.SegmentBinlogs = nil },
-		"no targets":           func(p *datapb.CompactionPlan) { p.SplitRouting.TargetVchannels = nil },
-		"duplicate target":     func(p *datapb.CompactionPlan) { p.SplitRouting.TargetVchannels[1] = "left" },
+		"no targets":           func(p *datapb.CompactionPlan) { p.SplitRouting.Targets = nil },
+		"duplicate target":     func(p *datapb.CompactionPlan) { p.SplitRouting.Targets[1].Vchannel = "left" },
 		"two targets one ID":   func(p *datapb.CompactionPlan) { p.PreAllocatedSegmentIDs.End-- },
-		"overlap":              func(p *datapb.CompactionPlan) { p.SplitRouting.TargetResidues["right"].Values[0] = 0 },
-		"unknown target":       func(p *datapb.CompactionPlan) { p.SplitRouting.TargetVchannels[1] = "unexpected" },
+		"overlap":              func(p *datapb.CompactionPlan) { p.SplitRouting.Targets[1].Residues[0] = 0 },
+		"empty residues":       func(p *datapb.CompactionPlan) { p.SplitRouting.Targets[1].Residues = nil },
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := proto.Clone(valid).(*datapb.CompactionPlan)
@@ -148,7 +151,7 @@ func TestHashSplitMultiInputSourceDeletesAndOutputSize(t *testing.T) {
 		require.False(t, ids[out.GetSegmentID()])
 		ids[out.GetSegmentID()] = true
 		require.Equal(t, "source", out.GetChannel())
-		require.Contains(t, plan.SplitRouting.TargetVchannels, out.GetSplitTargetVchannel())
+		require.Contains(t, []string{plan.SplitRouting.Targets[0].GetVchannel(), plan.SplitRouting.Targets[1].GetVchannel()}, out.GetSplitTargetVchannel())
 		require.False(t, out.GetIsSorted())
 		require.Positive(t, out.GetNumOfRows())
 		require.LessOrEqual(t, out.GetNumOfRows(), plan.GetMaxSegmentRows())
@@ -174,7 +177,7 @@ func TestHashSplitMultiInputSourceDeletesAndOutputSize(t *testing.T) {
 				hash, err := typeutil.Hash32Int64(pk)
 				require.NoError(t, err)
 				target := hash % 2
-				require.Equal(t, plan.SplitRouting.TargetVchannels[target], out.GetSplitTargetVchannel())
+				require.Equal(t, plan.SplitRouting.Targets[target].GetVchannel(), out.GetSplitTargetVchannel())
 				require.Contains(t, want, pk)
 				require.Equal(t, want[pk], uint64(timestamps.Value(row)))
 				delete(want, pk)

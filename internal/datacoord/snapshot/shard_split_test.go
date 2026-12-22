@@ -32,25 +32,35 @@ import (
 func TestSnapshotRestoresSplitResiduesWithPhysicalSegmentMapping(t *testing.T) {
 	source := []string{"right", "sibling", "left"}
 	targets := []string{"target2", "target0", "target1"}
-	src := &datapb.SnapshotShardRouting{ShardModulus: 4, ChannelResidues: map[string]*datapb.Uint32List{"right": {Values: []uint32{2}}, "left": {Values: []uint32{0}}, "sibling": {Values: []uint32{1, 3}}}}
+	src := &datapb.SnapshotShardRouting{
+		ShardModulus: 4,
+		Shards: []*datapb.ShardResidues{
+			{Vchannel: "right", Residues: []uint32{2}},
+			{Vchannel: "left", Residues: []uint32{0}},
+			{Vchannel: "sibling", Residues: []uint32{1, 3}},
+		},
+	}
 	m, err := snapshotChannelMapping(source, targets)
 	require.NoError(t, err)
 	require.Equal(t, map[string]string{"left": "target0", "right": "target1", "sibling": "target2"}, m)
 	got, err := remapSnapshotRouting(src, m, targets)
 	require.NoError(t, err)
 	require.Equal(t, src.ShardModulus, got.ShardModulus)
-	for source, target := range m {
-		require.True(t, proto.Equal(src.ChannelResidues[source], got.ChannelResidues[target]))
-	}
-	got.ChannelResidues["target0"].Values[0] = 3
-	require.EqualValues(t, 0, src.ChannelResidues["left"].Values[0])
+	require.Equal(t, []*datapb.ShardResidues{
+		{Vchannel: "target2", Residues: []uint32{1, 3}},
+		{Vchannel: "target0", Residues: []uint32{0}},
+		{Vchannel: "target1", Residues: []uint32{2}},
+	}, got.GetShards())
+	got.Shards[1].Residues[0] = 3
+	require.EqualValues(t, 0, src.Shards[1].Residues[0])
 	_, err = snapshotChannelMapping(source, targets[:2])
 	require.Error(t, err)
 	for _, invalid := range []func(*datapb.SnapshotShardRouting){
 		func(x *datapb.SnapshotShardRouting) { x.ShardModulus = 0 },
-		func(x *datapb.SnapshotShardRouting) { delete(x.ChannelResidues, "left") },
-		func(x *datapb.SnapshotShardRouting) { x.ChannelResidues["left"].Values = nil },
-		func(x *datapb.SnapshotShardRouting) { x.ChannelResidues["left"].Values = []uint32{2} },
+		func(x *datapb.SnapshotShardRouting) { x.Shards = x.Shards[:2] },
+		func(x *datapb.SnapshotShardRouting) { x.Shards[1].Residues = nil },
+		func(x *datapb.SnapshotShardRouting) { x.Shards[1].Residues = []uint32{2} },
+		func(x *datapb.SnapshotShardRouting) { x.Shards[1].Vchannel = "right" },
 	} {
 		bad := proto.CloneOf(src)
 		invalid(bad)
@@ -80,10 +90,10 @@ func TestBuildChannelMappingEnforcesShardModulusAndResidueIsomorphism(t *testing
 			VirtualChannelNames: []string{"a_100v2", "b_100v3", "c_100v1"},
 			ShardRouting: &datapb.SnapshotShardRouting{
 				ShardModulus: 4,
-				ChannelResidues: map[string]*datapb.Uint32List{
-					"a_100v2": {Values: []uint32{0}},
-					"b_100v3": {Values: []uint32{2}},
-					"c_100v1": {Values: []uint32{1, 3}},
+				Shards: []*datapb.ShardResidues{
+					{Vchannel: "a_100v2", Residues: []uint32{0}},
+					{Vchannel: "b_100v3", Residues: []uint32{2}},
+					{Vchannel: "c_100v1", Residues: []uint32{1, 3}},
 				},
 			},
 		},
@@ -150,8 +160,8 @@ func TestBuildChannelMappingEnforcesShardModulusAndResidueIsomorphism(t *testing
 		ShardInfos: []*etcdpb.CollectionShardInfo{
 			{State: etcdpb.ShardState_ShardSplitSourcePreparing},
 			{State: etcdpb.ShardState_ShardNormal, Residues: []uint32{1, 3}},
-			{State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s_200v0", Residues: []uint32{0}},
-			{State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVchannel: "s_200v0", Residues: []uint32{2}},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{2}},
 		},
 	}
 	_, err = makeManager(midSplitTarget).buildChannelMapping(ctx, splitSnapshot, 200)
@@ -171,7 +181,7 @@ func TestBuildChannelMappingEnforcesShardModulusAndResidueIsomorphism(t *testing
 	require.ErrorContains(t, err, "channel count mismatch")
 
 	incompleteSnap := proto.CloneOf(splitSnapshot.Collection)
-	delete(incompleteSnap.ShardRouting.ChannelResidues, "a_100v2")
+	incompleteSnap.ShardRouting.Shards = incompleteSnap.ShardRouting.Shards[1:]
 	_, err = makeManager(isomorphicTarget).buildChannelMapping(ctx, &snapshotstorage.SnapshotData{
 		Collection: incompleteSnap,
 		Segments:   splitSnapshot.Segments,
@@ -179,7 +189,7 @@ func TestBuildChannelMappingEnforcesShardModulusAndResidueIsomorphism(t *testing
 	require.ErrorContains(t, err, "incomplete shard residue metadata")
 
 	badSrcSnap := proto.CloneOf(splitSnapshot.Collection)
-	badSrcSnap.ShardRouting.ChannelResidues["a_100v2"].Values = []uint32{99}
+	badSrcSnap.ShardRouting.Shards[0].Residues = []uint32{99}
 	_, err = makeManager(isomorphicTarget).buildChannelMapping(ctx, &snapshotstorage.SnapshotData{
 		Collection: badSrcSnap,
 		Segments:   splitSnapshot.Segments,

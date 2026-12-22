@@ -19,16 +19,20 @@ package datacoord
 import (
 	"context"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/coordinator/snmanager"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	pkindexmanifest "github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
 	"github.com/milvus-io/milvus/internal/metacache"
+	dckv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -104,7 +108,7 @@ func (s *Server) startShardSplitLoop(ctx context.Context) {
 				return
 			case <-timer.C:
 			}
-			if !Params.DataCoordCfg.ShardSplitEnable.GetAsBool() || !Params.DataCoordCfg.EnableCompaction.GetAsBool() {
+			if !Params.DataCoordCfg.ShardSplitEnable.GetAsBool() || !Params.DataCoordCfg.EnableCompaction.GetAsBool() || !s.splitRuntimeHooksReady() {
 				continue
 			}
 			role, _, err := ddl.GetReplicationRole(ctx)
@@ -115,8 +119,16 @@ func (s *Server) startShardSplitLoop(ctx context.Context) {
 			if role != replicateutil.RolePrimary {
 				continue
 			}
+			if err := s.checkSplitClusterCapabilities(ctx); err != nil {
+				mlog.Warn(ctx, "shard split deferred until cluster sessions advertise split capability", mlog.Err(err))
+				continue
+			}
 			for _, c := range s.meta.GetAllCollections() {
 				if !splitCollectionEligible(c) {
+					continue
+				}
+				hasPKManifest, err := s.collectionHasPKIndexManifest(ctx, c.ID)
+				if err != nil || hasPKManifest {
 					continue
 				}
 				task, err := s.meta.ActiveShardSplit(ctx, c.ID)
@@ -137,8 +149,59 @@ func splitTerminal(st datapb.ShardSplitTaskState) bool {
 	return st == datapb.ShardSplitTaskState_ShardSplitDone
 }
 
+func (s *Server) splitRuntimeHooksReady() bool {
+	return s.splitQueryViews != nil && s.splitRetirePublisher != nil
+}
+
+func (s *Server) checkSplitClusterCapabilities(ctx context.Context) error {
+	if s.session == nil {
+		return nil
+	}
+	for _, role := range []string{typeutil.ProxyRole, typeutil.StreamingNodeRole, typeutil.DataNodeRole, typeutil.QueryNodeRole} {
+		sessions, _, err := s.session.GetSessions(ctx, role)
+		if err != nil {
+			return err
+		}
+		for _, sess := range sessions {
+			if sess != nil && !sess.Stopping && !sess.ShardSplitCapable {
+				return merr.WrapErrServiceNotReadyMsg("node %s (%d) does not advertise shard split capability", role, sess.ServerID)
+			}
+		}
+	}
+	return nil
+}
+
+func collectionUsesPKIndex(c *metacache.CollectionInfo) bool {
+	if !Params.StreamingCfg.PKIndexEnabled.GetAsBool() || c == nil || c.Schema == nil {
+		return false
+	}
+	pkField, err := typeutil.GetPrimaryFieldSchema(c.Schema)
+	if err != nil || pkField.GetAutoID() {
+		return false
+	}
+	dt := pkField.GetDataType()
+	return dt == schemapb.DataType_Int64 || dt == schemapb.DataType_VarChar
+}
+
+func (s *Server) collectionHasPKIndexManifest(ctx context.Context, collectionID int64) (bool, error) {
+	kvStore := s.kv
+	if kvStore == nil && s.meta != nil {
+		if cat, ok := s.meta.Catalog.(*dckv.Catalog); ok {
+			kvStore = cat.MetaKv
+		}
+	}
+	if kvStore == nil {
+		return false, nil
+	}
+	return kvStore.HasPrefix(ctx, pkindexmanifest.PointerPrefix+strconv.FormatInt(collectionID, 10)+"/")
+}
+
 func splitCollectionEligible(c *metacache.CollectionInfo) bool {
-	return c.State == etcdpb.CollectionState_CollectionCreated && len(c.Partitions) <= Params.DataCoordCfg.ShardSplitMaxPartitions.GetAsInt() && len(c.DroppingPartitions) == 0 && !typeutil.IsExternalCollection(c.Schema)
+	return c.State == etcdpb.CollectionState_CollectionCreated &&
+		len(c.Partitions) <= Params.DataCoordCfg.ShardSplitMaxPartitions.GetAsInt() &&
+		len(c.DroppingPartitions) == 0 &&
+		!typeutil.IsExternalCollection(c.Schema) &&
+		!collectionUsesPKIndex(c)
 }
 
 func (s *Server) hotShard(ctx context.Context, c *metacache.CollectionInfo) string {
@@ -172,6 +235,9 @@ func (s *Server) hotShard(ctx context.Context, c *metacache.CollectionInfo) stri
 }
 
 func (s *Server) SplitShard(ctx context.Context, collection int64, source string) (*datapb.ShardSplitTaskInfo, error) {
+	if !s.splitRuntimeHooksReady() {
+		return nil, merr.WrapErrServiceNotReadyMsg("shard split query/retire hooks are not initialized")
+	}
 	bc, err := s.ddl.StartBroadcastWithCollectionID(ctx, collection)
 	if err != nil {
 		return nil, err
@@ -184,12 +250,22 @@ func (s *Server) SplitShard(ctx context.Context, collection int64, source string
 	if role != replicateutil.RolePrimary {
 		return nil, merr.WrapErrServiceNotReadyMsg("only the primary may start a shard split")
 	}
+	if err := s.checkSplitClusterCapabilities(ctx); err != nil {
+		return nil, err
+	}
 	c, err := s.meta.GetCollectionOrNotFound(collection)
 	if err != nil {
 		return nil, err
 	}
 	if !splitCollectionEligible(c) || !Params.DataCoordCfg.EnableCompaction.GetAsBool() {
 		return nil, merr.WrapErrParameterInvalidMsg("collection %d is ineligible for online shard split", collection)
+	}
+	hasPKManifest, err := s.collectionHasPKIndexManifest(ctx, collection)
+	if err != nil {
+		return nil, err
+	}
+	if hasPKManifest {
+		return nil, merr.WrapErrParameterInvalidMsg("collection %d has PKIndex manifests and is ineligible for online shard split", collection)
 	}
 	// A compacted legacy base with no replay cursor cannot certify its
 	// transform prefix at cutover. Wait for normal repair.
@@ -205,8 +281,7 @@ func (s *Server) SplitShard(ctx context.Context, collection int64, source string
 	if current != nil {
 		return nil, merr.WrapErrServiceNotReadyMsg("collection %d is already splitting", collection)
 	}
-	version, err := s.splitTopology(ctx, repl)
-	if err != nil {
+	if _, err = s.splitTopology(ctx, repl); err != nil {
 		return nil, err
 	}
 	base := splitBaseImage(c)
@@ -226,7 +301,6 @@ func (s *Server) SplitShard(ctx context.Context, collection int64, source string
 	if err != nil {
 		return nil, err
 	}
-	t.ReplicateTopologyVersion = version
 	if err = s.meta.SaveShardSplitTask(ctx, nil, t); err != nil {
 		return nil, err
 	}
@@ -261,12 +335,12 @@ func (s *Server) BeginDroppedShardSplit(ctx context.Context, collection int64) e
 	return s.meta.BeginDroppedShardSplit(ctx, collection)
 }
 
-func (s *Server) CompleteDroppedShardSplit(ctx context.Context, collection int64, dropTicks map[string]uint64) error {
-	return s.meta.CompleteDroppedShardSplit(ctx, collection, dropTicks)
+func (s *Server) CompleteDroppedShardSplit(ctx context.Context, collection int64) error {
+	return s.meta.CompleteDroppedShardSplit(ctx, collection)
 }
 
 // stepShardSplit drives the forward-only 8-state shard split lifecycle:
-// Planning -> Preparing -> PreSplitCompacting -> Prewarming -> Activating ->
+// Planning -> Preparing -> Compacting -> Prewarming -> Switching ->
 // Draining -> RetiringSource -> Done.
 func (s *Server) stepShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInfo, primary, repl bool) error {
 	switch t.GetState() {
@@ -292,7 +366,7 @@ func (s *Server) stepShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInf
 				return s.saveSplitState(ctx, t, datapb.ShardSplitTaskState_ShardSplitCompacting)
 			}
 		}
-		if s.splitQueryViews.SplitCollectionLoaded(t.GetCollectionId()) {
+		if s.splitQueryViews != nil && s.splitQueryViews.SplitCollectionLoaded(t.GetCollectionId()) {
 			ready, err := s.refreshSplitPrewarm(ctx, t)
 			if err != nil || !ready {
 				return err
@@ -302,12 +376,8 @@ func (s *Server) stepShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInf
 			return nil
 		}
 		if repl {
-			version, err := s.splitTopology(ctx, repl)
-			if err != nil {
+			if _, err := s.splitTopology(ctx, repl); err != nil {
 				return err
-			}
-			if version != t.GetReplicateTopologyVersion() {
-				return merr.WrapErrServiceNotReadyMsg("split %d waiting on replication topology match (%d != %d)", t.GetTaskId(), version, t.GetReplicateTopologyVersion())
 			}
 			ready, err := s.splitSecondaries.CheckShardSplitSecondaries(ctx, t)
 			if !ready || err != nil {
@@ -317,7 +387,7 @@ func (s *Server) stepShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInf
 		if s.hasSplitImports(ctx, t) {
 			return nil
 		}
-		// Serialize admission of the last import with entering Activating.
+		// Serialize admission of the last import with entering Switching.
 		guard, err := s.ddl.StartBroadcastWithCollectionID(ctx, t.GetCollectionId())
 		if err != nil {
 			return err
@@ -332,6 +402,9 @@ func (s *Server) stepShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInf
 			return s.broadcastShardSplit(ctx, t)
 		}
 	case datapb.ShardSplitTaskState_ShardSplitDraining:
+		if s.splitQueryViews == nil {
+			return merr.WrapErrServiceNotReadyMsg("shard split query views are not initialized")
+		}
 		if err := s.splitQueryViews.ReleaseSplitShard(ctx, t.GetCollectionId(), t.GetSourceVchannel()); err != nil {
 			return err
 		}
@@ -341,13 +414,34 @@ func (s *Server) stepShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInf
 		}
 		return s.meta.FinishShardSplitDrain(ctx, t)
 	case datapb.ShardSplitTaskState_ShardSplitRetiringSource:
+		if s.splitRetirePublisher == nil {
+			return merr.WrapErrServiceNotReadyMsg("shard split retire publisher is not initialized")
+		}
 		return s.retireSplitSource(ctx, t)
 	}
 	return nil
 }
 
-func (s *Server) splitTargetsReady(t *datapb.ShardSplitTaskInfo, prewarm bool) bool {
-	return !s.splitQueryViews.SplitCollectionLoaded(t.GetCollectionId()) || t.GetTargetDataviewVersion() != nil && s.splitQueryViews.SplitViewsReady(t.GetCollectionId(), slices.Clone(t.GetTargetVchannels()), qviews.FromProtoDataVersion(t.GetTargetDataviewVersion()), prewarm)
+func (s *Server) splitTargetsReady(ctx context.Context, t *datapb.ShardSplitTaskInfo) (bool, error) {
+	if s.splitQueryViews == nil || !s.splitQueryViews.SplitCollectionLoaded(t.GetCollectionId()) {
+		return true, nil
+	}
+	ref, err := s.meta.DataViewManager.Latest(ctx, t.GetCollectionId())
+	if err != nil || ref == nil {
+		return false, err
+	}
+	defer ref.Deref()
+	view := ref.DataView()
+	found := 0
+	for _, sh := range view.GetShards() {
+		if slices.Contains(t.GetTargetVchannels(), sh.GetVchannel()) {
+			found++
+		}
+	}
+	if found != len(t.GetTargetVchannels()) {
+		return false, nil
+	}
+	return s.splitQueryViews.SplitViewsReady(t.GetCollectionId(), slices.Clone(t.GetTargetVchannels()), qviews.FromProtoDataVersion(ref.Version()), true), nil
 }
 
 func (s *Server) refreshSplitPrewarm(ctx context.Context, t *datapb.ShardSplitTaskInfo) (bool, error) {
@@ -355,39 +449,5 @@ func (s *Server) refreshSplitPrewarm(ctx context.Context, t *datapb.ShardSplitTa
 	if err != nil {
 		return false, err
 	}
-	if t.GetTargetDataviewVersion() == nil || !version.EQ(qviews.FromProtoDataVersion(t.GetTargetDataviewVersion())) {
-		n := proto.Clone(t).(*datapb.ShardSplitTaskInfo)
-		n.TargetDataviewVersion = version.IntoProto()
-		return false, s.meta.SaveShardSplitTask(ctx, t, n)
-	}
-	return s.splitTargetsReady(t, true), nil
-}
-
-func (s *Server) CheckSplitActivation(ctx context.Context, collectionID, taskID int64) error {
-	t, err := s.meta.ActiveShardSplit(ctx, collectionID)
-	if err != nil {
-		return err
-	}
-	if t == nil {
-		history, err := s.meta.ListShardSplitTasks(ctx)
-		if err != nil {
-			return err
-		}
-		for _, past := range history {
-			if past.GetTaskId() == taskID && past.GetCollectionId() == collectionID && past.GetState() == datapb.ShardSplitTaskState_ShardSplitDone {
-				return nil
-			}
-		}
-	}
-	if t.GetTaskId() == taskID && !t.GetCollectionDropping() {
-		switch t.GetState() {
-		case datapb.ShardSplitTaskState_ShardSplitDraining, datapb.ShardSplitTaskState_ShardSplitRetiringSource:
-			return nil
-		case datapb.ShardSplitTaskState_ShardSplitPrewarming, datapb.ShardSplitTaskState_ShardSplitSwitching:
-			if s.splitTargetsReady(t, true) {
-				return nil
-			}
-		}
-	}
-	return merr.WrapErrServiceNotReadyMsg("local shard split %d has not completed target prewarm", taskID)
+	return s.splitQueryViews.SplitViewsReady(t.GetCollectionId(), slices.Clone(t.GetTargetVchannels()), version, true), nil
 }

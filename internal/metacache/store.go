@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -72,13 +73,11 @@ type CollectionInfo struct {
 	// DroppingPartitions, as RootCoord's internal ShowPartitions lists them.
 	// RootCoord frees a name once its partition starts dropping, so a live
 	// partition may share it with a Dropping one; the live one wins.
-	PartitionIDsByName     map[string]int64
-	VChannelNames          []string
-	PChannelNames          []string
-	ShardInfos             []*etcdpb.CollectionShardInfo
-	ShardModulus           uint32
-	NextVChannelIndex      uint32
-	PublishedShardTopology *etcdpb.PublishedShardTopology
+	PartitionIDsByName map[string]int64
+	VChannelNames      []string
+	PChannelNames      []string
+	ShardInfos         []*etcdpb.CollectionShardInfo
+	ShardModulus       uint32
 	// LastTruncateTimeTicks holds the most recent completed local cut per shard.
 	LastTruncateTimeTicks map[string]uint64
 	// Properties holds the collection properties in RootCoord's order,
@@ -103,10 +102,7 @@ type DatabaseInfo struct {
 }
 
 func (c *CollectionInfo) PublishedReadVChannels() []string {
-	if c.PublishedShardTopology != nil {
-		return c.PublishedShardTopology.GetReadVchannels()
-	}
-	return c.VChannelNames
+	return routing.PublishedReadVChannels(c.VChannelNames, c.ShardInfos)
 }
 
 // DDLChannels includes quiet preparation targets until their source is retired.

@@ -111,5 +111,4 @@ func TestShardSplitPrepareBroadcastAfterLostAckReplaysOnce(t *testing.T) {
 	saved, err := s.meta.Catalog.(*dckv.Catalog).ActiveShardSplit(ctx, task.CollectionId)
 	require.NoError(t, err)
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitCompacting, saved.State)
-	require.EqualValues(t, 71, saved.PrepareTimeTick)
 }

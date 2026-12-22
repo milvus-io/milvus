@@ -18,6 +18,7 @@ package datacoord
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -46,8 +47,7 @@ func (s *Server) broadcastShardSplit(ctx context.Context, t *datapb.ShardSplitTa
 		return err
 	}
 	currentImage := splitBaseImage(c)
-	image, err := splitRoutingImage(currentImage, t, t.GetState())
-	if err != nil {
+	if _, err := splitRoutingImage(currentImage, t, t.GetState()); err != nil {
 		return err
 	}
 	channels := append([]string{src}, targets...)
@@ -55,13 +55,13 @@ func (s *Server) broadcastShardSplit(ctx context.Context, t *datapb.ShardSplitTa
 	switch t.GetState() {
 	case datapb.ShardSplitTaskState_ShardSplitPreparing:
 		msg = message.NewPrepareShardSplitMessageBuilderV2().WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: coll, SplitTaskId: id, SourceVchannel: src, TargetVchannels: targets}).
-			WithBody(&message.PrepareShardSplitMessageBody{Schema: c.Schema, PartitionIds: c.Partitions, RoutingPostImage: image, BaseRoutingImage: currentImage, ReplicateTopologyVersion: t.GetReplicateTopologyVersion()}).
+			WithBody(&message.PrepareShardSplitMessageBody{Schema: c.Schema, PartitionIds: c.Partitions}).
 			WithBroadcast(channels, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast()
 	case datapb.ShardSplitTaskState_ShardSplitSwitching:
 		// Broadcaster delivers Stage 1 to source S first to produce T_switch,
 		// then propagates SwitchTimeTick and _btt to targets and control.
 		msg = message.NewSwitchShardSplitMessageBuilderV2().WithHeader(&message.SwitchShardSplitMessageHeader{CollectionId: coll, SplitTaskId: id, SourceVchannel: src, TargetVchannels: targets}).
-			WithBody(&message.SwitchShardSplitMessageBody{RoutingPostImage: image}).
+			WithBody(&message.SwitchShardSplitMessageBody{}).
 			WithBroadcast(channels, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast()
 	default:
 		return merr.WrapErrDataIntegrityMsg("unexpected broadcast state %s", t.GetState())
@@ -144,24 +144,17 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 					return nil
 				}
 			}
-			b, err := msg.Body(ctx)
-			if err != nil {
-				return err
+			targets := h.GetTargetVchannels()
+			if len(targets) != 2 || funcutil.ToPhysicalChannel(targets[0]) == funcutil.ToPhysicalChannel(targets[1]) {
+				return merr.WrapErrDataIntegrityMsg("prepare split %d has invalid target channels", h.GetSplitTaskId())
 			}
-			n, err := newSplitTask(h.GetSplitTaskId(), h.GetCollectionId(), h.GetSourceVchannel(), h.GetTargetVchannels(), b.GetBaseRoutingImage())
-			if err != nil {
-				return err
+			n := &datapb.ShardSplitTaskInfo{
+				TaskId:          h.GetSplitTaskId(),
+				CollectionId:    h.GetCollectionId(),
+				SourceVchannel:  h.GetSourceVchannel(),
+				TargetVchannels: slices.Clone(targets),
+				State:           datapb.ShardSplitTaskState_ShardSplitCompacting,
 			}
-			want, err := splitRoutingImage(b.GetBaseRoutingImage(), n, datapb.ShardSplitTaskState_ShardSplitPreparing)
-			if err != nil {
-				return err
-			}
-			if !proto.Equal(want, b.GetRoutingPostImage()) {
-				return merr.WrapErrDataIntegrityMsg("prepare split routing image mismatch for task %d", n.TaskId)
-			}
-			n.State = datapb.ShardSplitTaskState_ShardSplitCompacting
-			n.PrepareTimeTick = tick
-			n.ReplicateTopologyVersion = b.GetReplicateTopologyVersion()
 			return s.meta.SaveShardSplitTask(ctx, nil, n)
 		}
 		if t.GetTaskId() != h.GetSplitTaskId() || t.GetState() != datapb.ShardSplitTaskState_ShardSplitPreparing || t.GetCollectionDropping() {
@@ -169,7 +162,6 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 		}
 		n := proto.Clone(t).(*datapb.ShardSplitTaskInfo)
 		n.State = datapb.ShardSplitTaskState_ShardSplitCompacting
-		n.PrepareTimeTick = tick
 		return s.meta.SaveShardSplitTask(ctx, t, n)
 	case splitControl[*message.SwitchShardSplitMessageHeader, *message.SwitchShardSplitMessageBody]:
 		h := msg.Header()
@@ -177,8 +169,14 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 		if err != nil || t == nil || t.GetTaskId() != h.GetSplitTaskId() || t.GetCollectionDropping() {
 			return err
 		}
-		if t.GetState() >= datapb.ShardSplitTaskState_ShardSplitDraining {
+		if t.GetState() > datapb.ShardSplitTaskState_ShardSplitDraining {
 			return nil
+		}
+		if t.GetState() == datapb.ShardSplitTaskState_ShardSplitDraining {
+			switched, err := s.meta.ShardSplitViewSwitched(ctx, t)
+			if err != nil || switched {
+				return err
+			}
 		}
 		// Resolve the cluster-local T_switch. Prefer source S's persisted
 		// VChannelMeta.Split.SwitchTimeTick (authoritative on both primary and

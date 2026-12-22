@@ -909,11 +909,25 @@ func (s *DataNodeServicesSuite) TestCreateTask() {
 		params.StorageConfig = &indexpb.StorageConfig{StorageType: "local", RootPath: s.T().TempDir()}
 		encoded, err := json.Marshal(params)
 		s.Require().NoError(err)
-		plan := &datapb.CompactionPlan{PlanID: 9051, Type: datapb.CompactionType_HashSplitCompaction, Channel: "source",
-			Schema: schema, JsonParams: string(encoded), BeginLogID: 300, PreAllocatedLogIDs: &datapb.IDRange{Begin: 300, End: 400},
-			PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 400, End: 410}, MaxSize: 1 << 20,
-			SplitRouting: &datapb.HashSplitRouting{TaskId: 1, SourceVchannel: "source", TargetVchannels: []string{"left", "right"},
-				NewShardModulus: 2, TargetResidues: map[string]*datapb.Uint32List{"left": {Values: []uint32{0}}, "right": {Values: []uint32{1}}}},
+		plan := &datapb.CompactionPlan{
+			PlanID:                 9051,
+			Type:                   datapb.CompactionType_HashSplitCompaction,
+			Channel:                "source",
+			Schema:                 schema,
+			JsonParams:             string(encoded),
+			BeginLogID:             300,
+			PreAllocatedLogIDs:     &datapb.IDRange{Begin: 300, End: 400},
+			PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 400, End: 410},
+			MaxSize:                1 << 20,
+			SplitRouting: &datapb.HashSplitRouting{
+				TaskId:          1,
+				SourceVchannel:  "source",
+				NewShardModulus: 2,
+				Targets: []*datapb.ShardResidues{
+					{Vchannel: "left", Residues: []uint32{0}},
+					{Vchannel: "right", Residues: []uint32{1}},
+				},
+			},
 		}
 		status, err := s.node.CompactionV2(s.ctx, plan)
 		s.Require().NoError(err)

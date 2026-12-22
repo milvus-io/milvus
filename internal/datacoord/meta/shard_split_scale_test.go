@@ -84,7 +84,7 @@ func TestShardSplitLargeDrainRestart(t *testing.T) {
 	draining, err := m.ActiveShardSplit(ctx, 19)
 	require.NoError(t, err)
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitDraining, draining.State)
-	targetView, err := m.DataViewManager.Get(ctx, 19, draining.TargetDataviewVersion)
+	targetView, err := m.DataViewManager.Latest(ctx, 19)
 	require.NoError(t, err)
 	published := map[int64]string{}
 	for _, shard := range targetView.DataView().GetShards() {

@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"strconv"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
@@ -40,27 +41,45 @@ const (
 	viewPageBytes   = metastore.DataCoordMetadataPageBytes
 )
 
-func (kc *Catalog) prepareDataView(ctx context.Context, v *viewpb.DataViewOfCollection) (string, string, error) {
+func (kc *Catalog) prepareDataView(ctx context.Context, v *viewpb.DataViewOfCollection) (string, string, string, error) {
 	if v == nil || v.GetDataVersion() == nil {
-		return "", "", merr.WrapErrServiceInternalMsg("datacoord catalog: nil DataView or DataVersion")
+		return "", "", "", merr.WrapErrServiceInternalMsg("datacoord catalog: nil DataView or DataVersion")
 	}
 	key, err := recordKey(metastore.DataViewType, metastore.DataViewType.Coordinate(v))
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	value, err := proto.MarshalOptions{Deterministic: true}.Marshal(v)
 	if err != nil || len(value) <= viewPageBytes {
-		return key, string(value), err
+		return key, string(value), "", err
 	}
 	digest := sha256.Sum256(value)
 	prefix := key + "/chunk/" + hex.EncodeToString(digest[:]) + "/"
 	for start := 0; start < len(value); start += viewPageBytes {
 		if err := kc.MetaKv.Save(ctx, prefix+strconv.Itoa(start/viewPageBytes), string(value[start:min(len(value), start+viewPageBytes)])); err != nil {
-			return "", "", err
+			if start > 0 {
+				kc.cleanupOrphanViewChunks(ctx, "", "", prefix)
+			}
+			return "", "", "", err
 		}
 	}
 	root := binary.BigEndian.AppendUint64([]byte(viewPageMagic), uint64(len(value)))
-	return key, string(append(root, digest[:]...)), nil
+	return key, string(append(root, digest[:]...)), prefix, nil
+}
+
+func (kc *Catalog) cleanupOrphanViewChunks(ctx context.Context, viewKey, viewValue, chunkPrefix string) {
+	if chunkPrefix == "" {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if viewKey != "" {
+		got, loadErr := kc.MetaKv.Load(cleanupCtx, viewKey)
+		if !errors.Is(loadErr, merr.ErrIoKeyNotFound) && (loadErr != nil || got == viewValue) {
+			return
+		}
+	}
+	_ = kc.MetaKv.RemoveWithPrefix(cleanupCtx, chunkPrefix)
 }
 
 func (kc *Catalog) readViewPages(ctx context.Context, key string, root []byte) ([]byte, error) {

@@ -48,9 +48,12 @@ func TestShardSplitCASAndPagedRecovery(t *testing.T) {
 	draining := proto.Clone(activating).(*datapb.ShardSplitTaskInfo)
 	draining.State = datapb.ShardSplitTaskState_ShardSplitDraining
 	draining.SwitchTimeTick = 15
-	draining.TargetDataviewVersion = version
 	view := &viewpb.DataViewOfCollection{CollectionId: 73, DataVersion: version, Shards: []*viewpb.DataViewOfShard{{Vchannel: strings.Repeat("x", 700000)}}}
 	require.Error(t, c.SaveShardSplitTask(ctx, task, draining, view))
+	// CAS failure must clean up orphan chunk pages staged by prepareDataView.
+	chunkKeys, _, err := c.MetaKv.LoadWithPrefix(ctx, metastore.DataViewType.Root+"/73/")
+	require.NoError(t, err)
+	require.Empty(t, chunkKeys)
 	views, err := metastore.ListValues[*viewpb.DataViewOfCollection](ctx, c, metastore.DataViewType, []string{"73"})
 	require.NoError(t, err)
 	require.Empty(t, views)
