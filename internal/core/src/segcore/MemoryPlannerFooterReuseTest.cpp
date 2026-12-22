@@ -14,10 +14,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include <atomic>
+#include <chrono>
+#include <functional>
 #include <future>
 #include <memory>
+#include <unordered_set>
 #include <vector>
 
+#include <folly/CancellationToken.h>
 #include <gtest/gtest.h>
 #include <arrow/api.h>
 #include <arrow/filesystem/localfs.h>
@@ -27,6 +31,7 @@
 #include "milvus-storage/common/constants.h"
 #include "segcore/memory_planner.h"
 #include "storage/KeyRetriever.h"
+#include "storage/LoadPriority.h"
 
 namespace milvus::segcore {
 namespace {
@@ -42,6 +47,7 @@ struct ReadCounts {
     std::atomic<int> data_reads{0};
     std::atomic<bool> fail_reads{false};
     std::atomic<bool> fail_opens{false};
+    std::function<void(const std::string&)> on_open;
 };
 
 class CountedInput : public arrow::io::RandomAccessFile {
@@ -133,19 +139,27 @@ class CountedInput : public arrow::io::RandomAccessFile {
 class CountedFileSystem : public arrow::fs::SubTreeFileSystem {
  public:
     CountedFileSystem(std::shared_ptr<arrow::Buffer> data, std::string key)
+        : CountedFileSystem(std::move(data),
+                            std::vector<std::string>{std::move(key)}) {
+    }
+    CountedFileSystem(std::shared_ptr<arrow::Buffer> data,
+                      std::vector<std::string> keys)
         : arrow::fs::SubTreeFileSystem(
               "", std::make_shared<arrow::fs::LocalFileSystem>()),
           counts(std::make_shared<ReadCounts>()),
           data_(std::move(data)),
-          key_(std::move(key)) {
+          keys_(keys.begin(), keys.end()) {
     }
     using arrow::fs::SubTreeFileSystem::OpenInputFile;
     arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>>
     OpenInputFile(const std::string& path) override {
-        if (counts->fail_opens || path != key_) {
+        if (counts->fail_opens || keys_.find(path) == keys_.end()) {
             return arrow::Status::IOError("missing file: ", path);
         }
         ++counts->opens;
+        if (counts->on_open) {
+            counts->on_open(path);
+        }
         return std::make_shared<CountedInput>(data_, counts);
     }
     arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>>
@@ -156,7 +170,7 @@ class CountedFileSystem : public arrow::fs::SubTreeFileSystem {
 
  private:
     std::shared_ptr<arrow::Buffer> data_;
-    std::string key_;
+    std::unordered_set<std::string> keys_;
 };
 
 const std::string kKey = "footer-reuse.parquet";
@@ -305,6 +319,48 @@ TEST_F(MemoryPlannerFooterReuseTest, FactoryFailuresKeepContextReusable) {
     ExpectTables(recovered.ValueOrDie(), 2);
     EXPECT_EQ(fs_->counts->footer_reads, footer_reads_);
     EXPECT_EQ(fs_->counts->handles, 0);
+}
+
+class GrowingFooterTest : public ::testing::Test {
+ protected:
+    const std::vector<std::string> keys = {"a", "b", "c", "d", "e"};
+    const std::shared_ptr<CountedFileSystem> fs =
+        std::make_shared<CountedFileSystem>(MakePackedFile().ValueOrDie(),
+                                            keys);
+    static constexpr auto priority = proto::common::LoadPriority::HIGH;
+};
+
+TEST_F(GrowingFooterTest, OverlapsOpensAndReusesFootersInBinlogOrder) {
+    std::promise<void> second_open;
+    auto ready = second_open.get_future();
+    std::atomic<int> started{0};
+    fs->counts->on_open = [&](const std::string&) {
+        const int index = ++started;
+        if (index == 1) {
+            EXPECT_EQ(ready.wait_for(std::chrono::seconds(5)),
+                      std::future_status::ready);
+        } else if (index == 2) {
+            second_open.set_value();
+        }
+    };
+    auto files =
+        PrepareGrowingParquetFiles(keys, fs, priority, nullptr, 1, 100);
+    ASSERT_EQ(files.size(), keys.size());
+    EXPECT_EQ(fs->counts->opens, keys.size());
+    EXPECT_EQ(fs->counts->handles, 0);
+    const auto reads = fs->counts->footer_reads.load();
+    EXPECT_GT(reads, 0);
+
+    std::vector<std::string> opened;
+    fs->counts->on_open = [&](const std::string& path) {
+        opened.push_back(path);
+    };
+    for (const auto& file : files) {
+        ASSERT_TRUE(file->MakeReader().ok());
+    }
+    EXPECT_EQ(opened, keys);
+    EXPECT_EQ(fs->counts->footer_reads, reads);
+    EXPECT_EQ(fs->counts->handles, 0);
 }
 
 }  // namespace
