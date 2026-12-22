@@ -657,6 +657,9 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST(ChunkWriterPlanTest, EstimatesRetainedTablesOncePerChunk) {
     using namespace milvus;
+    EXPECT_EQ(ChunkWriteMemoryEstimate::MmapBufferBytes(0), 0);
+    EXPECT_EQ(ChunkWriteMemoryEstimate::MmapBufferBytes(12),
+              FileWriter::kMaxChunkBufferBytes);
     std::unordered_map<FieldId, FieldMeta> fields;
     for (bool nullable : {false, true}) {
         const FieldId id(1302 + nullable);

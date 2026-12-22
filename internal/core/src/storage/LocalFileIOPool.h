@@ -45,12 +45,11 @@ RunLocalFileIOAsync(std::function<void()> operation,
 [[nodiscard]] folly::Executor::KeepAlive<>
 GetLocalFileWriteExecutor(AsyncFileIO::Backend backend);
 
-// Directory, publication and cleanup work accompanying positioned writes.
+// Reuse the backend selected before staging, including on failure cleanup.
 folly::coro::Task<void>
-RunLocalFileWriteAsync(
-    std::function<void()> operation,
-    proto::common::LoadPriority priority,
-    AsyncFileIO::Backend backend = AsyncFileIO::GetBackend());
+RunLocalFileWriteAsync(std::function<void()> operation,
+                       proto::common::LoadPriority priority,
+                       AsyncFileIO::Backend backend);
 
 // Owns the dedicated executor used for blocking local-file finalization.
 // A CPUThreadPoolExecutor is used intentionally because these tasks perform

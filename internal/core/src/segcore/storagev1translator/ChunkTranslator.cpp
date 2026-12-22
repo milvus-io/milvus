@@ -20,7 +20,6 @@
 #include "cachinglayer/Utils.h"
 #include "segcore/Utils.h"
 #include "common/ChunkWriter.h"
-#include "storage/FileWriter.h"
 #include "common/EasyAssert.h"
 #include "common/Types.h"
 #include "common/SystemProperty.h"
@@ -152,9 +151,8 @@ ChunkTranslator::estimated_loading_usage(
         memory_size += file_infos_[cid].memory_size;
     }
     if (use_mmap_) {
-        // Cells are written sequentially, so one pair of staging blocks suffices.
-        const int64_t write_buffers =
-            cids.empty() ? 0 : storage::FileWriter::kMaxChunkBufferBytes;
+        const auto write_buffers =
+            ChunkWriteMemoryEstimate::MmapBufferBytes(cids.size());
         return {{0, memory_size},
                 {memory_size * 2 + write_buffers, memory_size},
                 {}};
@@ -188,6 +186,7 @@ ChunkTranslator::get_cells_async(
     const auto priority = ResolveLoadPriority(ctx);
     const auto order = storage::GetLoadOrder(
         co_await folly::coro::co_current_executor, ctx, priority);
+    const ChunkWriteContext write_context{ctx->cancellation_token, order};
     CheckCancellation(
         ctx, segment_id_, field_id_, "ChunkTranslator::get_cells()");
     std::vector<
@@ -239,7 +238,7 @@ ChunkTranslator::get_cells_async(
                                     filepath.string(),
                                     priority,
                                     writeback_mode_,
-                                    {ctx->cancellation_token, order});
+                                    write_context);
             }
             cells.emplace_back(cid, std::move(chunk));
         } catch (...) {

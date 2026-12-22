@@ -50,7 +50,7 @@ Loading proceeds in five stages:
 2. Let the scalar index choose the entries it needs and their destinations:
    allocated memory or local files. `PlanLoad` returns an `IndexLoadPlan` that
    owns those destinations and the index-specific initialization context.
-3. Call `reader->ReadEntriesAsync(plan.entries, priority)` to prepare destinations and read slices
+3. Call `reader->ReadEntriesAsync(plan.entries, priority, backend, token)` to prepare destinations and read slices
    under shared admission. The reader places bytes at their destination offsets
    and verifies checksums. It returns `void`; successful completion means the
    original plan targets are filled and file writers are closed.

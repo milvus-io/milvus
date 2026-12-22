@@ -4985,8 +4985,7 @@ SegmentGrowingImpl::LoadColumnGroup(
         [&schema, &rows_per_chunk, &chunk_results](
             std::span<std::shared_ptr<arrow::RecordBatch>> batches,
             const CellSpec&,
-            size_t request_index,
-            const folly::CancellationToken& = {}) {
+            size_t request_index) {
             const auto& record_batch = batches.front();
             const auto rows_to_load = rows_per_chunk[request_index];
             AssertInfo(

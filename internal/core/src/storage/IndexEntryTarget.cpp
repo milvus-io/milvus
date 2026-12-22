@@ -49,10 +49,10 @@ IndexFileTarget::Prepare(io::Priority priority) {
 
 folly::coro::Task<void>
 IndexFileTarget::PrepareAsync(proto::common::LoadPriority priority,
+                              AsyncFileIO::Backend backend,
                               folly::CancellationToken token) {
     if (Prepared())
         co_return;
-    const auto backend = AsyncFileIO::GetBackend();
     auto open = [&]() -> folly::coro::Task<void> {
         ThrowIfCancelled(token, "IndexFileTarget::Prepare");
         auto parent = std::filesystem::path(path).parent_path();
@@ -69,12 +69,12 @@ IndexFileTarget::PrepareAsync(proto::common::LoadPriority priority,
 
         writer_ = co_await folly::coro::co_withCancellation(
             token,
-            FileWriter::OpenAsync(path,
-                                  file_size,
-                                  io::GetPriorityFromLoadPriority(priority),
-                                  write_mode,
-                                  std::nullopt,
-                                  backend));
+            FileWriter::OpenPositionedAsync(
+                path,
+                file_size,
+                {.priority = io::GetPriorityFromLoadPriority(priority),
+                 .backend = backend,
+                 .mode = write_mode}));
     };
     if (AsyncFileIO::GetInstance(backend).UsingIoUring()) {
         co_await open();

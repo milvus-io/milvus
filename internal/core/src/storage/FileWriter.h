@@ -283,26 +283,32 @@ class FileWriter {
     static constexpr size_t kChunkBlockBytes = 1024 * 1024;
     static constexpr size_t kMaxChunkBufferBytes = 2 * kChunkBlockBytes;
 
+    // An explicit mode overrides the priority policy. Otherwise HIGH is
+    // buffered and other priorities use the configured mode.
+    struct OpenOptions {
+        io::Priority priority;
+        AsyncFileIO::Backend backend;
+        std::optional<WriteMode> mode{};
+        std::optional<LoadOrder> order{};
+    };
+
     explicit FileWriter(std::string filename,
                         io::Priority priority = io::Priority::MIDDLE);
 
-    // A specified mode is pinned for this file. Otherwise retain the existing
-    // priority/global policy (HIGH is buffered; other priorities use GetMode()).
-    explicit FileWriter(
-        std::string filename,
-        std::optional<size_t> file_size,
-        io::Priority priority = io::Priority::MIDDLE,
-        std::optional<WriteMode> mode = std::nullopt,
-        std::optional<LoadOrder> order = std::nullopt,
-        AsyncFileIO::Backend backend = AsyncFileIO::GetBackend());
+    explicit FileWriter(std::string filename,
+                        size_t file_size,
+                        io::Priority priority = io::Priority::MIDDLE,
+                        std::optional<WriteMode> mode = std::nullopt);
 
+    // Appends advance the file offset only after each block completes.
     static folly::coro::Task<std::unique_ptr<FileWriter>>
-    OpenAsync(std::string filename,
-              std::optional<size_t> file_size,
-              io::Priority priority,
-              std::optional<WriteMode> mode = std::nullopt,
-              std::optional<LoadOrder> order = std::nullopt,
-              AsyncFileIO::Backend backend = AsyncFileIO::GetBackend());
+    OpenSequentialAsync(std::string filename, OpenOptions options);
+
+    // The declared size bounds every positioned write, including for empty files.
+    static folly::coro::Task<std::unique_ptr<FileWriter>>
+    OpenPositionedAsync(std::string filename,
+                        size_t file_size,
+                        OpenOptions options);
 
     ~FileWriter();
 
@@ -324,8 +330,7 @@ class FileWriter {
     WriteAtAsync(size_t file_offset,
                  const void* data,
                  size_t size,
-                 folly::CancellationToken token = {},
-                 io::WriteRateLimiter::WaitState* waits = nullptr);
+                 folly::CancellationToken token = {});
 
     // Borrows the complete plan until all writes drain, including on failure.
     [[nodiscard]] folly::coro::Task<void>
@@ -372,23 +377,24 @@ class FileWriter {
                 const void* data,
                 size_t size,
                 const folly::CancellationToken& token,
-                io::WriteRateLimiter::WaitState* waits = nullptr);
+                io::WriteRateLimiter::WaitState& waits);
 
     folly::coro::Task<void>
     WriteAllAsync(size_t offset,
                   const void* data,
                   size_t size,
                   folly::CancellationToken token,
-                  io::WriteRateLimiter::WaitState* waits);
+                  io::WriteRateLimiter::WaitState& waits);
 
-    struct DeferredOpen {};
-    FileWriter(DeferredOpen,
-               std::string filename,
+    FileWriter(std::string filename,
                std::optional<size_t> file_size,
-               io::Priority priority,
-               std::optional<WriteMode> mode,
-               std::optional<LoadOrder> order,
-               AsyncFileIO::Backend backend);
+               OpenOptions options);
+    void
+    Open();
+    static folly::coro::Task<std::unique_ptr<FileWriter>>
+    OpenAsync(std::string filename,
+              std::optional<size_t> file_size,
+              OpenOptions options);
 
     LoadOrder
     ResolveOrder(const folly::Executor* executor) const;

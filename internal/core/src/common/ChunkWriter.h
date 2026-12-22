@@ -342,6 +342,10 @@ class ChunkWriteMemoryEstimate {
     ChunkWriteMemoryEstimate(
         const std::unordered_map<FieldId, FieldMeta>& fields, bool use_mmap);
 
+    // Sequentially serialized cells share one set of staging buffers.
+    static int64_t
+    MmapBufferBytes(size_t cell_count = 1) noexcept;
+
     bool
     HasArray() const noexcept {
         return has_array_;

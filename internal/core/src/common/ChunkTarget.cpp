@@ -39,6 +39,24 @@ ChunkTarget::WriteBooleans(const uint8_t* bits, size_t offset, size_t count) {
     }
 }
 
+MmapChunkTarget::MmapChunkTarget(std::string file_path,
+                                 bool populate,
+                                 size_t cap,
+                                 storage::io::Priority io_prio,
+                                 MmapChunkWritebackMode writeback_mode,
+                                 const ChunkWriteContext& context)
+    : MmapChunkTarget(std::move(file_path), populate, cap, context.token) {
+    file_writer_ = folly::coro::blockingWait(
+        storage::FileWriter::OpenPositionedAsync(file_path_,
+                                                 cap_,
+                                                 {.priority = io_prio,
+                                                  .backend = context.backend,
+                                                  .order = context.order}));
+    if (writeback_mode == MmapChunkWritebackMode::FdatasyncOnFinish) {
+        file_writer_->SetFdatasyncOnFinish();
+    }
+}
+
 folly::coro::Task<std::shared_ptr<MmapChunkTarget>>
 MmapChunkTarget::CreateAsync(std::string file_path,
                              bool populate,
@@ -52,12 +70,11 @@ MmapChunkTarget::CreateAsync(std::string file_path,
         target->token_, co_await folly::coro::co_current_cancellation_token);
     target->file_writer_ = co_await folly::coro::co_withCancellation(
         token,
-        storage::FileWriter::OpenAsync(target->file_path_,
-                                       cap,
-                                       io_prio,
-                                       std::nullopt,
-                                       context.order,
-                                       context.backend));
+        storage::FileWriter::OpenPositionedAsync(target->file_path_,
+                                                 cap,
+                                                 {.priority = io_prio,
+                                                  .backend = context.backend,
+                                                  .order = context.order}));
     if (writeback_mode == MmapChunkWritebackMode::FdatasyncOnFinish) {
         target->file_writer_->SetFdatasyncOnFinish();
     }

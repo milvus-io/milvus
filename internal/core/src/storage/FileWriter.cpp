@@ -245,42 +245,47 @@ io::WriteRateLimiter::AcquireAsync(
 }
 
 FileWriter::FileWriter(std::string filename, io::Priority priority)
-    : FileWriter(std::move(filename), std::nullopt, priority) {
+    : FileWriter(std::move(filename),
+                 std::nullopt,
+                 OpenOptions{priority, AsyncFileIO::GetBackend()}) {
+    Open();
 }
 
 FileWriter::FileWriter(std::string filename,
-                       std::optional<size_t> file_size,
+                       size_t file_size,
                        io::Priority priority,
-                       std::optional<WriteMode> mode,
-                       std::optional<LoadOrder> order,
-                       AsyncFileIO::Backend backend)
-    : FileWriter(DeferredOpen{},
-                 std::move(filename),
+                       std::optional<WriteMode> mode)
+    : FileWriter(std::move(filename),
                  file_size,
-                 priority,
-                 mode,
-                 order,
-                 backend) {
+                 OpenOptions{priority, AsyncFileIO::GetBackend(), mode}) {
+    Open();
+}
+
+void
+FileWriter::Open() {
     auto& io = AsyncFileIO::GetInstance(async_backend_);
     SetDescriptor(folly::coro::blockingWait(
         io.Open(filename_.c_str(), OpenFlags(), ResolveOrder(nullptr))));
 }
 
 folly::coro::Task<std::unique_ptr<FileWriter>>
+FileWriter::OpenSequentialAsync(std::string filename, OpenOptions options) {
+    return OpenAsync(std::move(filename), std::nullopt, options);
+}
+
+folly::coro::Task<std::unique_ptr<FileWriter>>
+FileWriter::OpenPositionedAsync(std::string filename,
+                                size_t file_size,
+                                OpenOptions options) {
+    return OpenAsync(std::move(filename), file_size, options);
+}
+
+folly::coro::Task<std::unique_ptr<FileWriter>>
 FileWriter::OpenAsync(std::string filename,
                       std::optional<size_t> file_size,
-                      io::Priority priority,
-                      std::optional<WriteMode> mode,
-                      std::optional<LoadOrder> order,
-                      AsyncFileIO::Backend backend) {
-    auto writer =
-        std::unique_ptr<FileWriter>(new FileWriter(DeferredOpen{},
-                                                   std::move(filename),
-                                                   file_size,
-                                                   priority,
-                                                   mode,
-                                                   order,
-                                                   backend));
+                      OpenOptions options) {
+    auto writer = std::unique_ptr<FileWriter>(
+        new FileWriter(std::move(filename), file_size, options));
     auto& io = AsyncFileIO::GetInstance(writer->async_backend_);
     const auto load_order =
         writer->ResolveOrder(co_await folly::coro::co_current_executor);
@@ -297,18 +302,14 @@ FileWriter::OpenAsync(std::string filename,
     co_return writer;
 }
 
-FileWriter::FileWriter(DeferredOpen,
-                       std::string filename,
+FileWriter::FileWriter(std::string filename,
                        std::optional<size_t> file_size,
-                       io::Priority priority,
-                       std::optional<WriteMode> mode,
-                       std::optional<LoadOrder> order,
-                       AsyncFileIO::Backend backend)
+                       OpenOptions options)
     : filename_(std::move(filename)),
       file_size_(file_size.value_or(0)),
-      async_backend_(backend),
-      order_(order),
-      priority_(priority),
+      async_backend_(options.backend),
+      order_(options.order),
+      priority_(options.priority),
       rate_limiter_(io::WriteRateLimiter::GetInstance()) {
     AssertInfo(
         file_size_ <= static_cast<size_t>(std::numeric_limits<off_t>::max()),
@@ -316,9 +317,9 @@ FileWriter::FileWriter(DeferredOpen,
         file_size_);
     {
         std::lock_guard lock(config_mutex_);
-        use_direct_io_ =
-            mode ? *mode == WriteMode::DIRECT
-                 : priority != io::Priority::HIGH && mode_ == WriteMode::DIRECT;
+        use_direct_io_ = options.mode ? *options.mode == WriteMode::DIRECT
+                                      : priority_ != io::Priority::HIGH &&
+                                            mode_ == WriteMode::DIRECT;
         if (!file_size)
             capacity_ = buffer_size_;
     }
@@ -451,10 +452,11 @@ FileWriter::AppendBlockAsync(const void* data, size_t size) {
             "Append exceeds off_t range: {}",
             filename_);
         const auto token = co_await folly::coro::co_current_cancellation_token;
+        io::WriteRateLimiter::WaitState waits;
         if (UsingIoUring() || write_hook_for_test_) {
-            co_await WriteAllAsync(file_size_, data, bytes, token, nullptr);
+            co_await WriteAllAsync(file_size_, data, bytes, token, waits);
         } else {
-            WriteInline(file_size_, data, bytes, token);
+            WriteInline(file_size_, data, bytes, token, waits);
         }
     } catch (...) {
         // A partially written append cannot be retried at its original offset.
@@ -530,13 +532,11 @@ FileWriter::WriteInline(size_t offset,
                         const void* data,
                         size_t size,
                         const folly::CancellationToken& token,
-                        io::WriteRateLimiter::WaitState* waits) {
-    io::WriteRateLimiter::WaitState local;
-    auto& state = waits ? *waits : local;
+                        io::WriteRateLimiter::WaitState& waits) {
     while (size) {
         const auto bytes =
             rate_limiter_.AcquireWithWait(size,
-                                          state,
+                                          waits,
                                           use_direct_io_ ? ALIGNMENT_BYTES : 1,
                                           priority_,
                                           token);
@@ -556,14 +556,14 @@ folly::coro::Task<void>
 FileWriter::WriteAtAsync(size_t file_offset,
                          const void* data,
                          size_t size,
-                         folly::CancellationToken token,
-                         io::WriteRateLimiter::WaitState* waits) {
+                         folly::CancellationToken token) {
     token = folly::cancellation_token_merge(
         token, co_await folly::coro::co_current_cancellation_token);
     if (token.isCancellationRequested())
         ThrowInfo(
             ErrorCode::FollyCancel, "Write to file '{}' cancelled", filename_);
     const auto write = PrepareWrite(file_offset, data, size);
+    io::WriteRateLimiter::WaitState waits;
     co_await WriteAllAsync(
         file_offset, write.data, write.size, std::move(token), waits);
 }
@@ -573,7 +573,7 @@ FileWriter::WriteAllAsync(size_t file_offset,
                           const void* data,
                           size_t size,
                           folly::CancellationToken token,
-                          io::WriteRateLimiter::WaitState* waits) {
+                          io::WriteRateLimiter::WaitState& waits) {
     const auto report_cancelled = [this] {
         ThrowInfo(
             ErrorCode::FollyCancel, "Write to file '{}' cancelled", filename_);
@@ -583,14 +583,12 @@ FileWriter::WriteAllAsync(size_t file_offset,
             use_direct_io_ ? FileWriter::ALIGNMENT_BYTES : 1;
         auto* current = static_cast<const char*>(data);
         auto remaining = size;
-        io::WriteRateLimiter::WaitState local;
-        auto& wait_state = waits ? *waits : local;
         size_t allowed = 0;
         while (remaining != 0) {
             // Short writes and EINTR consume only the bytes actually written.
             if (allowed == 0) {
                 allowed = co_await rate_limiter_.AcquireAsync(
-                    remaining, wait_state, alignment, priority_, token);
+                    remaining, waits, alignment, priority_, token);
             }
             if (token.isCancellationRequested()) {
                 report_cancelled();
@@ -653,16 +651,17 @@ FileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
     const bool uring = UsingIoUring();
     const auto capacity =
         RoundUpToAlignment(std::min(kChunkBlockBytes, file_size_));
-    auto block_data = [&](size_t offset,
-                          size_t bytes,
-                          AlignedBuffer& scratch) -> const void* {
-        const auto* data = plan.ContiguousData(offset, bytes);
-        if (data && CanWriteWithoutCopy(offset, data, bytes))
-            return data;
-        if (!scratch)
-            scratch = AllocateAlignedBuffer(capacity);
-        plan.CopyTo(offset, {static_cast<uint8_t*>(scratch.get()), bytes});
-        return scratch.get();
+    auto prepare_block = [&](size_t offset,
+                             size_t bytes,
+                             AlignedBuffer& scratch) {
+        const void* data = plan.ContiguousData(offset, bytes);
+        if (!data || !CanWriteWithoutCopy(offset, data, bytes)) {
+            if (!scratch)
+                scratch = AllocateAlignedBuffer(capacity);
+            plan.CopyTo(offset, {static_cast<uint8_t*>(scratch.get()), bytes});
+            data = scratch.get();
+        }
+        return PrepareWrite(offset, data, bytes);
     };
     if (!uring || file_size_ <= kChunkBlockBytes) {
         AlignedBuffer scratch(nullptr, std::free);
@@ -672,13 +671,13 @@ FileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
                 ThrowInfo(ErrorCode::FollyCancel, "Chunk plan write cancelled");
             }
             const auto bytes = std::min(kChunkBlockBytes, file_size_ - offset);
-            const auto* data = block_data(offset, bytes, scratch);
+            const auto write = prepare_block(offset, bytes, scratch);
             if (uring) {
-                co_await WriteAtAsync(offset, data, bytes, token, &waits);
+                co_await WriteAllAsync(
+                    offset, write.data, write.size, token, waits);
             } else {
                 // The finalizer may occupy the only local file worker.
-                const auto write = PrepareWrite(offset, data, bytes);
-                WriteInline(offset, write.data, write.size, token, &waits);
+                WriteInline(offset, write.data, write.size, token, waits);
             }
             offset += bytes;
         }
@@ -701,9 +700,9 @@ FileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
                     }
                     const auto bytes =
                         std::min(kChunkBlockBytes, file_size_ - offset);
-                    const auto* data = block_data(offset, bytes, scratch);
-                    co_await WriteAtAsync(
-                        offset, data, bytes, write_token, &waits);
+                    const auto write = prepare_block(offset, bytes, scratch);
+                    co_await WriteAllAsync(
+                        offset, write.data, write.size, write_token, waits);
                 }
             } catch (...) {
                 failure.requestCancellation();

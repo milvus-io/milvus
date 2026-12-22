@@ -18,7 +18,6 @@
 #include <arrow/record_batch.h>
 #include <arrow/table.h>
 #include <algorithm>
-#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -156,25 +155,15 @@ class CellBatchSizer {
     int64_t end_{-1};
 };
 
-// Return loaded and transient bytes. Each mmap batch owns one scratch area.
-// Only file-backed requests need the physical order and row-group boundaries.
+// Return loaded and transient bytes in physical order. Each batch or async
+// window charges the largest cell's temporary write buffers once.
 template <typename GetCell>
 std::pair<int64_t, int64_t>
-EstimateCellLoadBytes(const std::vector<int64_t>& ids,
-                      const std::vector<int64_t>& sizes,
-                      bool has_array,
-                      bool use_mmap,
-                      std::optional<size_t> async_window,
-                      GetCell get_cell) {
-    int64_t data = 0;
-    int64_t overhead = 0;
-    if (!use_mmap || ids.empty()) {
-        for (const auto id : ids) {
-            assert(id >= 0 && static_cast<size_t>(id) < sizes.size());
-            data += sizes[id];
-            overhead += CellLoadingOverhead(sizes[id], has_array);
-        }
-        return {data, overhead};
+EstimateMmapLoadBytes(const std::vector<int64_t>& ids,
+                      GetCell get_cell,
+                      std::optional<size_t> async_window = std::nullopt) {
+    if (ids.empty()) {
+        return {};
     }
 
     // Both translators assign cell IDs in physical order.
@@ -186,8 +175,9 @@ EstimateCellLoadBytes(const std::vector<int64_t>& ids,
     auto sizer = async_window
                      ? CellBatchSizer(*async_window, true)
                      : CellBatchSizer(FieldDataLoadBatchSplitTargetBytes());
+    int64_t data = 0;
+    int64_t overhead = 0;
     for (const auto id : sorted.empty() ? ids : sorted) {
-        assert(id >= 0 && static_cast<size_t>(id) < sizes.size());
         const auto cell = get_cell(id);
         data += cell.memory_size;
         overhead += sizer.Add(cell).bytes;

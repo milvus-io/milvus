@@ -736,7 +736,8 @@ class V1RemoteSource::Impl {
 
     folly::coro::Task<void>
     WritePhysicalAsync(const std::vector<LegacyIndexFile>& files,
-                       const std::string& path) {
+                       const std::string& path,
+                       AsyncFileIO::Backend backend) {
         const auto bytes = PayloadBytes(files);
         // Logical entries must remain byte-for-byte concatenated for knowhere.
         // Use buffered positioned writes when an internal boundary is unaligned.
@@ -756,6 +757,7 @@ class V1RemoteSource::Impl {
                                            context.fs,
                                            target,
                                            load_priority,
+                                           backend,
                                            cancellation_token);
         file->Commit();
     }
@@ -768,6 +770,7 @@ class V1RemoteSource::Impl {
             cancellation_token,
             co_await folly::coro::co_current_cancellation_token);
         ThrowIfCancelled(token, "V1/V2 artifact materialization");
+        const auto backend = AsyncFileIO::GetBackend();
         std::vector<StagedLocalFile> staged;
         staged.reserve(paths.size());
         std::exception_ptr failure;
@@ -791,7 +794,8 @@ class V1RemoteSource::Impl {
                         staged.emplace_back(path);
                     }
                 },
-                load_priority);
+                load_priority,
+                backend);
             for (size_t i = 0; i < paths.size(); ++i) {
                 std::vector<LegacyIndexFile> files;
                 for (const auto& name : entries[i]) {
@@ -802,7 +806,8 @@ class V1RemoteSource::Impl {
                                  std::make_move_iterator(sources.begin()),
                                  std::make_move_iterator(sources.end()));
                 }
-                co_await WritePhysicalAsync(files, staged[i].Staging());
+                co_await WritePhysicalAsync(
+                    files, staged[i].Staging(), backend);
             }
             ThrowIfCancelled(token, "V1/V2 artifact publication");
             co_await RunLocalFileWriteAsync(
@@ -810,14 +815,15 @@ class V1RemoteSource::Impl {
                     ThrowIfCancelled(token, "V1/V2 artifact publication");
                     CommitAll(staged);
                 },
-                load_priority);
+                load_priority,
+                backend);
         } catch (...) {
             failure = std::current_exception();
         }
         if (failure) {
             if (!staged.empty()) {
-                co_await RunLocalFileWriteAsync([&] { staged.clear(); },
-                                                load_priority);
+                co_await RunLocalFileWriteAsync(
+                    [&] { staged.clear(); }, load_priority, backend);
             }
             std::rethrow_exception(failure);
         }

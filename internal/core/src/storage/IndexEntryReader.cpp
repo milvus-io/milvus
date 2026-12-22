@@ -900,12 +900,13 @@ IndexEntryReader::ReadEntrySlicesAsync(
         co_await folly::coro::co_current_cancellation_token);
 
     // The scope joins before the reader, callbacks or staged files can go away.
-    auto read_slice = [&](EntryStreamDownloadState& state,
-                          size_t seq,
-                          const EncryptedSliceSource* slice,
-                          size_t offset,
-                          size_t len,
-                          cachinglayer::LoadAdmissionLease lease) -> folly::coro::Task<void> {
+    auto read_slice =
+        [&](EntryStreamDownloadState& state,
+            size_t seq,
+            const EncryptedSliceSource* slice,
+            size_t offset,
+            size_t len,
+            cachinglayer::LoadAdmissionLease lease) -> folly::coro::Task<void> {
         try {
             ThrowIfCancelled(token, "IndexEntryReader::ReadSlice");
             const auto source =
@@ -1089,7 +1090,10 @@ IndexEntryReader::ReadEntryStreamToFileAsync(const std::string& name,
     const auto& meta = directory_.At(name);
     auto writer = co_await folly::coro::co_withCancellation(
         token,
-        FileWriter::OpenAsync(local_path, meta.plaintext_size, write_priority));
+        FileWriter::OpenPositionedAsync(
+            local_path,
+            meta.plaintext_size,
+            {write_priority, AsyncFileIO::GetBackend()}));
     EntryStreamDownloadState state{meta, std::move(writer), {}};
     try {
         co_await ReadEntrySlicesAsync({&state, 1});
@@ -1118,11 +1122,14 @@ IndexEntryReader::ReadEntriesStreamToFilesAsync(
     ThrowIfCancelled(token, "IndexEntryReader::ReadEntriesStreamToFiles");
     std::vector<EntryStreamDownloadState> states;
     states.reserve(name_path_pairs.size());
+    const FileWriter::OpenOptions options{write_priority,
+                                          AsyncFileIO::GetBackend()};
     for (const auto& [name, path] : name_path_pairs) {
         const auto& meta = directory_.At(name);
         auto writer = co_await folly::coro::co_withCancellation(
             token,
-            FileWriter::OpenAsync(path, meta.plaintext_size, write_priority));
+            FileWriter::OpenPositionedAsync(
+                path, meta.plaintext_size, options));
         states.push_back({meta, std::move(writer), {}});
     }
     co_await ReadEntrySlicesAsync(states);

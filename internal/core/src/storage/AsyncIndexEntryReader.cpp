@@ -117,7 +117,8 @@ AsyncIndexEntryReader::Open(std::shared_ptr<milvus::InputStream> input,
     entries_to_read.push_back(
         {MILVUS_V3_META_ENTRY_NAME,
          MemoryEntryTarget{data, data->data(), data->size()}});
-    co_await reader->ReadEntriesAsync(entries_to_read, priority, token);
+    co_await reader->ReadEntriesAsync(
+        entries_to_read, priority, AsyncFileIO::GetBackend(), token);
     if (!data->empty()) {
         try {
             reader->metadata_ =
@@ -402,13 +403,12 @@ NextRoundRobinSlice(const std::vector<std::shared_ptr<EntryState>>& states,
 // The packed directory is authoritative. Never widen a read across a gap,
 // an encrypted slice, or an entry that was pruned by the caller.
 folly::coro::Task<bool>
-TryReadContiguous(
-    InputStream& input,
-    const IndexEntryDirectory& directory,
-    const std::vector<EntryLoadPlan>& entries,
-    LoadOrder order,
-    folly::CancellationToken token,
-    bool async) {
+TryReadContiguous(InputStream& input,
+                  const IndexEntryDirectory& directory,
+                  const std::vector<EntryLoadPlan>& entries,
+                  LoadOrder order,
+                  folly::CancellationToken token,
+                  bool async) {
     struct Piece {
         uint64_t offset;
         const EntryMeta* source;
@@ -562,6 +562,7 @@ folly::coro::Task<void>
 AsyncIndexEntryReader::ReadEntriesAsyncImpl(
     const std::vector<EntryLoadPlan>& entries,
     proto::common::LoadPriority priority,
+    AsyncFileIO::Backend backend,
     const std::vector<std::shared_ptr<IndexFileTarget>>& cleanup_targets,
     folly::CancellationToken cancellation_token) {
     auto caller_cancellation_token =
@@ -578,7 +579,8 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
     AssertInfo(static_cast<bool>(work_executor),
                "Shared LoadExecutor is unavailable");
     for (const auto& target : cleanup_targets) {
-        co_await target->PrepareAsync(priority, operation_cancellation_token);
+        co_await target->PrepareAsync(
+            priority, backend, operation_cancellation_token);
         ThrowIfCancelled(operation_cancellation_token,
                          "AsyncIndexEntryReader::PrepareTarget");
     }
@@ -599,12 +601,11 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
         operation_cancellation_token, failure_state->Token());
     auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
     // This closure stays alive until every slice has joined below.
-    auto read_slice = [this, priority](
-                          std::shared_ptr<EntryState> state,
-                          size_t slice_index,
-                          cachinglayer::LoadAdmissionLease lease,
-                          folly::CancellationToken cancellation_token,
-                          std::shared_ptr<EntryStreamFailure> failure_state)
+    auto read_slice = [this](std::shared_ptr<EntryState> state,
+                             size_t slice_index,
+                             cachinglayer::LoadAdmissionLease lease,
+                             folly::CancellationToken cancellation_token,
+                             std::shared_ptr<EntryStreamFailure> failure_state)
         -> folly::coro::Task<void> {
         bool decremented = false;
         try {
@@ -742,19 +743,23 @@ folly::coro::Task<void>
 AsyncIndexEntryReader::ReadEntriesAsync(
     const std::vector<EntryLoadPlan>& entries,
     proto::common::LoadPriority priority,
+    AsyncFileIO::Backend backend,
     folly::CancellationToken cancellation_token) {
     const auto cleanup_targets = CollectIndexFileTargets(entries);
     std::exception_ptr failure;
     try {
         co_await ReadEntriesAsyncImpl(
-            entries, priority, cleanup_targets, cancellation_token);
+            entries, priority, backend, cleanup_targets, cancellation_token);
         co_return;
     } catch (...) {
         failure = std::current_exception();
     }
-    if (!cleanup_targets.empty()) {
+    // Never retry a failed backend initialization just to clean up unopened files.
+    if (std::ranges::any_of(cleanup_targets, &IndexFileTarget::Prepared)) {
         co_await RunLocalFileWriteAsync(
-            [&] { CleanupUncommittedFileTargets(cleanup_targets); }, priority);
+            [&] { CleanupUncommittedFileTargets(cleanup_targets); },
+            priority,
+            backend);
     }
     std::rethrow_exception(failure);
 }
