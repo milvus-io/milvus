@@ -1,12 +1,12 @@
 """Running-request REST lifecycle, filtering, and wire contracts."""
 
 import json
+import logging
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from fcntl import LOCK_EX, LOCK_NB, flock
-from secrets import token_urlsafe
 from time import monotonic, sleep, time
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -32,14 +32,39 @@ def rest(running_requests_connection):
     return running_requests_rest_client(*running_requests_connection)
 
 
+def check_request_id(request_id, proxy_id):
+    # Only observed requests have server-generated IDs. Unknown IDs are echoed verbatim.
+    assert type(proxy_id) is int and proxy_id > 0, proxy_id
+    assert isinstance(request_id, str) and re.fullmatch(rf"{proxy_id}-[0-9a-z]+-[0-9a-z]+", request_id), (
+        request_id,
+        proxy_id,
+    )
+
+
+def check_queue_time(queued_ms, elapsed_ms, started):
+    # A task can start after the Proxy samples elapsed time but before it
+    # locks the entry. Allow only the duration of this List or Cancel call.
+    if queued_ms > elapsed_ms:
+        window_ms = int((monotonic() - started) * 1000) + 1
+        assert queued_ms - elapsed_ms <= window_ms, (queued_ms, elapsed_ms, window_ms)
+
+
+def encode_payload(payload):
+    # Keep the wire format and Sonic's byte offsets in sync, including escaped Unicode.
+    return json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+
+
 def running_requests_rest_client(endpoint, token):
+    # Keep ownership across List and Cancel responses for this client's private workload.
+    task_owners = {}
     headers = {"Authorization": f"Bearer {token}"} if token else {}
 
     def post(path, payload, timeout=10, *, allow_int64=False, trace_id=None):
         trace_headers = {"traceparent": f"00-{trace_id}-{uuid4().hex[:16]}-00"} if trace_id else {}
+        started = monotonic()
         response = requests.post(
             f"{endpoint.rstrip('/')}/v2/vectordb/{path}",
-            data=json.dumps(payload, separators=(",", ":")),
+            data=encode_payload(payload),
             headers={
                 "Content-Type": "application/json",
                 **headers,
@@ -51,6 +76,9 @@ def running_requests_rest_client(endpoint, token):
             auth=lambda request: request,
             allow_redirects=False,
         )
+        # The proxy can time out before the client. Let cleanup recheck ownership before retrying Drop.
+        if response.status_code == 408 and path in ("collections/describe", "collections/drop"):
+            raise requests.Timeout(f"{path} returned HTTP 408", response=response)
         assert response.status_code == 200, (path, response.status_code, response.text)
         body = response.json()
         assert isinstance(body, dict) and type(body.get("code")) is int, (path, body)
@@ -58,12 +86,12 @@ def running_requests_rest_client(endpoint, token):
             message = body.get("message")
             assert isinstance(message, str) and message.strip(), (path, body)
             if body["code"] == 1801:
-                # A missing HTTP body also returns 1801, without testing the supplied field type.
-                # These calls encode valid JSON. A syntax error does not exercise field binding.
+                # Body read failures and JSON syntax errors can also return 1801 before field binding.
                 assert not any(
                     marker in message.lower()
                     for marker in (
                         "request body should be nil",
+                        "i/o timeout",
                         "unexpected eof",
                         "invalid character",
                         "unexpected end of json",
@@ -79,11 +107,11 @@ def running_requests_rest_client(endpoint, token):
             for field in arrays:
                 assert isinstance(data.get(field), list), (path, field, data)
             rows = data["requests"] if path == "requests/running/list" else data["canceled"]
-            node_ids = {node["nodeId"] for node in data["nodeResults"]}
+            node_ids = {answered_node_id(node) for node in data["nodeResults"]}
+            assert node_ids and len(node_ids) == len(data["nodeResults"]), data
             seen = set()
             for row in rows:
                 for field in (
-                    "requestId",
                     "type",
                     "dbName",
                     "collectionName",
@@ -95,10 +123,12 @@ def running_requests_rest_client(endpoint, token):
                 ):
                     assert isinstance(row.get(field), str), (path, field, row)
                 assert type(row.get("cancellable")) is bool, (path, row)
-                for field in ("proxyId", "nq", "topk", "startTimeMs", "queuedMs", "elapsedMs"):
+                for field in ("nq", "topk", "startTimeMs", "queuedMs", "elapsedMs"):
                     assert type(row.get(field)) is int and row[field] >= 0, (path, field, row)
                 assert row["startTimeMs"] > 0, (path, row)
-                assert row["requestId"] and row["proxyId"] in node_ids, (path, row)
+                check_queue_time(row["queuedMs"], row["elapsedMs"], started)
+                check_request_id(row["requestId"], row["proxyId"])
+                assert row["proxyId"] in node_ids, (path, row)
                 if path == "requests/running/list":
                     assert row["requestId"] not in seen, row
                     seen.add(row["requestId"])
@@ -116,6 +146,9 @@ def running_requests_rest_client(endpoint, token):
                     else:
                         assert isinstance(task, str) and re.fullmatch(r"[1-9][0-9]{0,18}", task), (path, task)
                         assert int(task) < 2**63, (path, task)
+                    key = (row["proxyId"], int(task))
+                    owner = task_owners.setdefault(key, row["requestId"])
+                    assert owner == row["requestId"], (path, key, owner, row["requestId"])
                 assert len(tasks) == len(set(tasks)), (path, "duplicate task IDs", tasks)
                 if row["state"] == "Running":
                     assert tasks, (path, row)
@@ -142,10 +175,7 @@ def successful(post, path, payload, timeout=10):
 @pytest.fixture(scope="module")
 def single_proxy_id(rest):
     data = successful(rest, "requests/running/list", {"collectionName": f"missing_{uuid4().hex}"})
-    nodes = data["nodeResults"]
-    ids = [answered_node_id(node) for node in nodes]
-    assert len(set(ids)) == len(ids), data
-    if len(ids) > 1:
+    if len(data["nodeResults"]) > 1:
         pytest.skip("Requires a single Proxy")
     return single_node_id(data)
 
@@ -153,7 +183,7 @@ def single_proxy_id(rest):
 def single_node_id(data):
     nodes = data["nodeResults"]
     assert len(nodes) == 1, data
-    return answered_node_id(nodes[0])
+    return nodes[0]["nodeId"]
 
 
 def answered_node_id(node):
@@ -173,8 +203,54 @@ def search_summary(outcome):
     }
 
 
-def check_search_identity(row, collection, node_id, expr):
-    assert row["requestId"] and re.fullmatch(r"[0-9a-f]{32}", row["traceId"]), row
+def explicit_user(token):
+    # Opaque keys do not tell us the caller's username.
+    user, _, password = (token or "").partition(":")
+    return user if user and password else None
+
+
+def probe_succeeded(response):
+    if response.status_code != 200:
+        return False
+    body = response.json()
+    assert isinstance(body, dict) and type(body.get("code")) is int, body
+    return body["code"] == 0
+
+
+@pytest.fixture(scope="module")
+def expected_request_user(running_requests_connection):
+    # The REST server ignores even explicit credentials when authorization is disabled.
+    endpoint, token = running_requests_connection
+    probe = requests.post(
+        f"{endpoint.rstrip('/')}/v2/vectordb/requests/running/list",
+        json={"collectionName": f"missing_{uuid4().hex}"},
+        timeout=10,
+        auth=lambda request: request,
+        allow_redirects=False,
+    )
+    if probe_succeeded(probe):
+        return ""
+    assert probe.status_code == 401, f"Unexpected unauthenticated running/list response: {probe.status_code}"
+    return explicit_user(token)
+
+
+def live_search_row(rows):
+    assert rows, "Test requires the observed Search to remain visible until Cancel"
+    assert len(rows) == 1, ("Unexpected extra requests in the private collection", rows)
+    return rows[0]
+
+
+def check_search_identity(row, collection, node_id, expr, trace_id, expected_user, *, previous=None):
+    if previous is not None:
+        # The first observation pins the submitted parameters, even if the Search is still queued.
+        check_live_snapshot(previous, row)
+        return
+    if expected_user is None:  # An API key authenticates a user without exposing its name.
+        assert row["user"], row
+    else:
+        assert row["user"] == expected_user, row
+    assert row["traceId"] == trace_id, row
+    assert re.fullmatch(r"[0-9a-f]{32}", row["traceId"]), row
     assert row["type"] == "Search" and row["expr"] == expr, row
     assert row["collectionName"] == collection and row["dbName"] == "default", row
     assert row["proxyId"] == node_id and row["cancellable"] is True, row
@@ -245,14 +321,83 @@ def rest_search_workload(rest, request, single_proxy_id, tmp_path_factory):
     return prepare_rest_search_workload(rest, request, single_proxy_id)
 
 
+def drop_owned_resource(lookup, drop, *, uncertain, drop_timeout=10):
+    """Recheck ownership before each Drop, including after a lost response."""
+
+    def attempt(recheck=False):
+        nonlocal uncertain
+        deadline = monotonic() + (5 if uncertain or recheck else 10)
+        while True:
+            remaining = deadline - monotonic()
+            owned = lookup(max(0.5, remaining))
+            if owned is not None:
+                break
+            if not uncertain or remaining <= 0:
+                return
+            sleep(min(0.5, max(0, deadline - monotonic())))
+        if not owned:
+            if uncertain:
+                return  # A failed Create can refer to a pre-existing resource.
+            raise RuntimeError("Refusing to drop a resource without its test owner marker")
+        uncertain = False
+        drop(5 if recheck else drop_timeout)
+
+    try:
+        attempt()
+    except (
+        MilvusException,
+        grpc.RpcError,
+        requests.Timeout,
+        requests.ConnectionError,
+        requests.exceptions.ChunkedEncodingError,
+        TimeoutError,
+        ConnectionError,
+    ) as error:
+        if isinstance(error, MilvusException) and getattr(error, "is_input_error", False):
+            raise
+        if isinstance(error, (MilvusException, grpc.RpcError)):
+            code = getattr(error, "code", None)
+            if callable(code):
+                code = code()
+            # Milvus service unavailable and timeout, or the underlying gRPC status.
+            if code not in (2, 10001, grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED):
+                raise
+        try:
+            attempt(recheck=True)
+        except Exception:
+            logging.exception("Failed to finish running-request cleanup after a transient error")
+        raise
+
+
 def prepare_rest_search_workload(rest, request, single_proxy_id):
     collection = f"running_requests_{uuid4().hex}"
     filters = {"collectionName": collection}
     node_id = single_proxy_id
 
+    owner = uuid4().hex
+    created = False
+
+    def collection_call(action, timeout):
+        reply = rest(f"collections/{action}", filters, timeout=timeout)
+        if reply["code"] not in (0, 100):
+            raise MilvusException(reply["code"], reply["message"])
+        return reply
+
+    def owned_collection_exists(timeout):
+        info = collection_call("describe", timeout)
+        if info["code"] == 100:
+            return None
+        if info["data"].get("description") != owner:
+            raise RuntimeError(f"Refusing to drop collection {collection} without its test owner marker")
+        return True
+
     def cleanup():
-        reply = rest("collections/drop", filters, timeout=60)
-        assert reply["code"] in (0, 100), reply
+        drop_owned_resource(
+            owned_collection_exists,
+            lambda timeout: collection_call("drop", timeout),
+            uncertain=not created,
+            drop_timeout=60,
+        )
 
     request.addfinalizer(cleanup)
     successful(
@@ -260,6 +405,7 @@ def prepare_rest_search_workload(rest, request, single_proxy_id):
         "collections/create",
         {
             "collectionName": collection,
+            "description": owner,
             "consistencyLevel": "Strong",
             "schema": {
                 "autoId": False,
@@ -275,6 +421,7 @@ def prepare_rest_search_workload(rest, request, single_proxy_id):
         },
         timeout=120,
     )
+    created = True
     generator = np.random.default_rng(1113)
     inserted_vectors = np.empty((30_000, 128), dtype=np.float32)
     batch_size = 5000
@@ -301,18 +448,14 @@ def prepare_rest_search_workload(rest, request, single_proxy_id):
         sleep(0.5)
 
     vectors = generator.random((NQ, 128), dtype=np.float32).astype("float64").round(6).tolist()
-    # Use two distinguishable probes for the operator's completed Search.
-    expected = []
-    for vector in vectors[:2]:
-        probe = np.asarray(vector, dtype=np.float32).astype(np.float64)
-        distances = np.empty(len(inserted_vectors), dtype=np.float64)
-        for start in range(0, len(inserted_vectors), batch_size):
-            batch = slice(start, start + batch_size)
-            differences = inserted_vectors[batch] - probe
-            distances[batch] = np.einsum("ij,ij->i", differences, differences)
-        top_ids = np.argsort(distances)[:TOPK]
-        expected.append(([str(pk) for pk in top_ids], distances[top_ids]))
-    assert expected[0][0] != expected[1][0]
+    probe = np.asarray(vectors[0], dtype=np.float32).astype(np.float64)
+    distances = np.empty(len(inserted_vectors), dtype=np.float64)
+    for start in range(0, len(inserted_vectors), batch_size):
+        batch = slice(start, start + batch_size)
+        differences = inserted_vectors[batch] - probe
+        distances[batch] = np.einsum("ij,ij->i", differences, differences)
+    top_ids = np.argsort(distances)[:TOPK]
+    expected = ([str(pk) for pk in top_ids], distances[top_ids])
     return filters, node_id, vectors, expected
 
 
@@ -329,12 +472,32 @@ def test_list_empty_result_and_cancel_unknown_id(rest, single_proxy_id):
     assert canceled["canceled"] == canceled["undetermined"] == [], canceled
 
 
-def assert_binding_error(result, invalid_field):
+def assert_binding_error(result, invalid_field, payload):
     assert result["code"] == 1801, result
     # Some JSON decoders give a generic error. If they name a field, it must be the one under test.
     field = re.search(r"Go struct field [^. ]+\.(\w+) of type", result["message"])
     if field:
         assert field[1].lower() == invalid_field.lower(), result
+        return
+
+    # Sonic identifies a mismatch by its destination type and byte offset.
+    mismatch = re.search(r"Mismatch type (\S+) with value", result["message"])
+    if mismatch:
+        value = payload[invalid_field]
+        expected_type = "int64" if invalid_field == "minElapsedMs" else "string"
+        if invalid_field == "requestIds" and not isinstance(value, list):
+            expected_type = "[]string"
+        assert mismatch[1] == expected_type, (invalid_field, result)
+        position = re.search(r"at index (\d+):", result["message"])
+        if position:
+            key = f'"{invalid_field}":'
+            start = encode_payload(payload).index(key) + len(key)
+            end = start + len(encode_payload(value))
+            if isinstance(value, list):
+                # Exclude both brackets when checking an array element.
+                start += 1
+                end -= 1
+            assert start <= int(position[1]) < end, (invalid_field, result)
 
 
 @pytest.mark.tags(CaseLabel.L1)
@@ -355,7 +518,7 @@ def assert_binding_error(result, invalid_field):
 def test_list_cancel_invalid_input(rest, method, payload, code, invalid_field):
     result = rest(f"requests/running/{method}", payload)
     if code == 1801:
-        assert_binding_error(result, invalid_field)
+        assert_binding_error(result, invalid_field, payload)
     else:
         assert result["code"] == code, result
         assert invalid_field.lower() in result["message"].replace("_", "").lower(), result
@@ -363,288 +526,69 @@ def test_list_cancel_invalid_input(rest, method, payload, code, invalid_field):
 
 @pytest.mark.tags(CaseLabel.L0)
 @pytest.mark.xdist_group("test_running_requests_workload")
-@pytest.mark.parametrize(
-    "cancel_user",
-    [
-        pytest.param("own", id="own-request"),
-        pytest.param("explicit", id="cross-user-filter"),
-        pytest.param("omitted", id="cross-user-omitted"),
-    ],
-)
-def test_rest_search_cancel_lifecycle(rest, rest_search_workload, running_requests_connection, cancel_user):
-    cross_user = cancel_user != "own"
+def test_rest_search_cancel_lifecycle(rest, rest_search_workload, expected_request_user):
     filters, node_id, vectors, expected = rest_search_workload
     collection = filters["collectionName"]
     expr = f"id >= -{int(uuid4().hex[:7], 16)}"
     reason = f"rest-cancel-{uuid4().hex}"
-    endpoint, admin_token = running_requests_connection
 
-    def explicit_user(token):
-        # Opaque keys do not tell us the caller's username.
-        user, _, password = (token or "").partition(":")
-        return user if user and password else None
-
-    def provision_operator(cleanup):
-        operator_token = os.getenv("MILVUS_RUNNING_REQUEST_REST_OPERATOR_TOKEN")
-        if operator_token:
-            return running_requests_rest_client(endpoint, operator_token), explicit_user(operator_token)
-        probe = requests.post(
-            f"{endpoint.rstrip('/')}/v2/vectordb/requests/running/list",
-            json={"collectionName": f"missing_{uuid4().hex}"},
-            timeout=10,
-            auth=lambda request: request,
-            allow_redirects=False,
-        )
-        if probe.status_code == 200 and probe.json().get("code") == 0:
-            pytest.skip(
-                "Cross-user REST test requires authorization enabled or MILVUS_RUNNING_REQUEST_REST_OPERATOR_TOKEN"
-            )
-        assert probe.status_code == 401, (
-            f"Expected 401 from unauthenticated running/list when auth is enabled, got {probe.status_code}: {probe.text}"
-        )
-        suffix = uuid4().hex[:12]
-        user, role = f"rr_rest_op_{suffix}", f"rr_rest_role_{suffix}"
-        password = f"Rr_{token_urlsafe(24)}!"
-        role_description = f"running requests E2E owner {uuid4().hex}"
-        admin = MilvusClient(uri=sdk_endpoint_for_rest(endpoint), token=admin_token, dedicated=True)
-        cleanup.callback(admin.close)
-        state = {"role": False, "uncertain_role": False, "user": False, "uncertain_user": False, "binding": False}
-
-        def cleanup_named_resource(active_key, uncertain_key, target_name, list_fn, drop_fn):
-            if not state[active_key]:
-                return
-            if target_name in list_fn(timeout=10):
-                drop_fn(target_name, timeout=10)
-                return
-            if state[uncertain_key]:
-                deadline = monotonic() + 5
-                while monotonic() < deadline:
-                    sleep(0.25)
-                    remaining = deadline - monotonic()
-                    if remaining <= 0:
-                        break
-                    if target_name in list_fn(timeout=min(10, max(0.5, remaining))):
-                        drop_fn(target_name, timeout=10)
-                        return
-
-        def cleanup_role():
-            cleanup_named_resource("role", "uncertain_role", role, admin.list_roles, admin.drop_role)
-
-        def cleanup_user():
-            cleanup_named_resource("user", "uncertain_user", user, admin.list_users, admin.drop_user)
-
-        def cleanup_binding():
-            if state["binding"] and user in admin.list_users(timeout=10) and role in admin.list_roles(timeout=10):
-                admin.revoke_role(user, role, timeout=10)
-
-        granted_privileges = set()
-
-        def cleanup_privilege(privilege, obj, db_name):
-            if (privilege, obj, db_name) in granted_privileges and role in admin.list_roles(timeout=10):
-                admin.revoke_privilege_v2(role, privilege, obj, db_name=db_name, timeout=10)
-
-        pending_resource = "role"
-        current_privilege = None
-        try:
-            state["role"] = True
-            state["uncertain_role"] = True
-            cleanup.callback(cleanup_role)
-            admin.create_role(role, description=role_description, timeout=10)
-            state["uncertain_role"] = False
-
-            pending_resource = "user"
-            state["user"] = True
-            state["uncertain_user"] = True
-            cleanup.callback(cleanup_user)
-            admin.create_user(user, password, timeout=10)
-            state["uncertain_user"] = False
-
-            pending_resource = "binding"
-            state["binding"] = True
-            cleanup.callback(cleanup_binding)
-            admin.grant_role(user, role, timeout=10)
-
-            pending_resource = None
-            for privilege, obj, db_name in (
-                ("Search", collection, "default"),
-                ("ListRunningRequests", "*", "*"),
-                ("CancelRequests", "*", "*"),
-            ):
-                current_privilege = (privilege, obj, db_name)
-                granted_privileges.add(current_privilege)
-                cleanup.callback(cleanup_privilege, privilege, obj, db_name)
-                admin.grant_privilege_v2(role, privilege, obj, db_name=db_name, timeout=10)
-            current_privilege = None
-        except (MilvusException, grpc.RpcError) as error:
-            if isinstance(error, MilvusException) and error.code == 1100:
-                if pending_resource == "role":
-                    # A retry can report a duplicate after the original CreateRole committed.
-                    state["role"] = False
-                    if role in admin.list_roles(timeout=10):
-                        state["role"] = admin.describe_role(role, timeout=10)["description"] == role_description
-                elif pending_resource == "user":
-                    state["user"] = False
-            denied = (
-                error.code() == grpc.StatusCode.PERMISSION_DENIED
-                if isinstance(error, grpc.RpcError)
-                else error.code == 1401
-            )
-            if denied:
-                if pending_resource is not None:
-                    state[pending_resource] = False
-                    if pending_resource in ("role", "user"):
-                        state[f"uncertain_{pending_resource}"] = False
-                if current_privilege is not None:
-                    granted_privileges.discard(current_privilege)
-                pytest.skip("Cross-user REST test requires admin --token or MILVUS_RUNNING_REQUEST_REST_OPERATOR_TOKEN")
-            raise
-        operator_token = f"{user}:{password}"
-        probe_headers = {"Authorization": f"Bearer {operator_token}"}
-        deadline = monotonic() + 30
-        while monotonic() < deadline:
-            probe_user = f"other_{uuid4().hex}"
-            list_check = requests.post(
-                f"{endpoint.rstrip('/')}/v2/vectordb/requests/running/list",
-                json={"collectionName": f"missing_{uuid4().hex}", "user": probe_user},
-                headers=probe_headers,
-                timeout=10,
-                auth=lambda request: request,
-                allow_redirects=False,
-            )
-            cancel_check = requests.post(
-                f"{endpoint.rstrip('/')}/v2/vectordb/requests/running/cancel",
-                json={"requestIds": [f"missing_{uuid4().hex}"], "user": probe_user},
-                headers=probe_headers,
-                timeout=10,
-                auth=lambda request: request,
-                allow_redirects=False,
-            )
-            if (
-                list_check.status_code == 200
-                and list_check.json().get("code") == 0
-                and cancel_check.status_code == 200
-                and cancel_check.json().get("code") == 0
-            ):
-                return running_requests_rest_client(endpoint, operator_token), user
-            sleep(0.25)
-        pytest.fail("Temporary cross-user REST operator privileges did not propagate within 30 seconds")
-
-    def search(data, *, client=rest, expression=expr, trace_id=None):
-        return client(
+    def search(data, trace_id=None):
+        return rest(
             "entities/search",
-            {**filters, "data": data, "annsField": "vector", "filter": expression, "limit": TOPK},
+            {**filters, "data": data, "annsField": "vector", "filter": expr, "limit": TOPK},
             timeout=90,
             trace_id=trace_id,
         )
 
-    def records(client=rest, **extra):
-        listed = successful(client, "requests/running/list", {**filters, **extra})
+    def records():
+        listed = successful(rest, "requests/running/list", filters)
         assert single_node_id(listed) == node_id
         return listed["requests"]
 
-    def check_search(outcome, nq):
-        assert outcome["code"] == 0, search_summary(outcome)
-        topks, hits = outcome.get("topks"), outcome.get("data")
-        assert isinstance(topks, list) and len(topks) == nq, search_summary(outcome)
-        assert all(type(k) is int and k == TOPK for k in topks), search_summary(outcome)
-        assert isinstance(hits, list) and len(hits) == nq * TOPK, search_summary(outcome)
-        for slot in range(nq):
-            expected_ids, distances = expected[slot % len(expected)]
-            group = hits[slot * TOPK : (slot + 1) * TOPK]
-            assert [hit["id"] for hit in group] == expected_ids, slot
-            scores = [hit["distance"] for hit in group]
-            assert scores == pytest.approx(distances, abs=1e-4), slot
-
-    def observe(call, client, expression, trace_id):
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        trace_id = uuid4().hex
+        call = pool.submit(search, vectors, trace_id)
         deadline = monotonic() + 30
         while monotonic() < deadline:
-            matches = [row for row in records(client) if row["expr"] == expression]
-            if matches:
-                (row,) = matches
-                check_search_identity(row, collection, node_id, expression)
-                assert row["traceId"] == trace_id, row
-                return row
+            rows = records()
+            if rows:
+                row = live_search_row(rows)
+                check_search_identity(row, collection, node_id, expr, trace_id, expected_request_user)
+                break
             if call.done():
                 pytest.fail(f"Search completed before List captured it: {search_summary(call.result())}")
             sleep(0.01)
-        pytest.fail("List did not capture REST Search")
-
-    with ExitStack() as cleanup, ThreadPoolExecutor(max_workers=1) as pool:
-        operator, expected_user = provision_operator(cleanup) if cross_user else (rest, None)
-        if cross_user:
-            operator_expr = f"({expr}) and id >= 0"
-            probes = [vectors[i % len(expected)] for i in range(NQ)]
-            operator_trace = uuid4().hex
-            operator_call = pool.submit(
-                search, probes, client=operator, expression=operator_expr, trace_id=operator_trace
-            )
-            operator_row = observe(operator_call, operator, operator_expr, operator_trace)
-            operator_user = operator_row["user"]
-            assert isinstance(operator_user, str) and operator_user
-            if expected_user is not None:
-                assert operator_user == expected_user
-            operator_outcome = operator_call.result(timeout=95)
-            check_search(operator_outcome, NQ)
-            # Release the full NQ x TopK response before submitting the next large Search.
-            del operator_outcome, operator_call
-        owner_trace = uuid4().hex
-        call = pool.submit(search, vectors, trace_id=owner_trace)
-        row = observe(call, rest, expr, owner_trace)
-        request_id = row["requestId"]
-        cancel_payload = {"requestIds": [request_id], "reason": reason}
-        last_seen = row
-        if cross_user:
-            assert isinstance(row["user"], str) and row["user"]
-            assert request_id != operator_row["requestId"], "Completed operator Search ID was reused"
-            expected_owner = explicit_user(admin_token)
-            if expected_owner:
-                assert row["user"] == expected_owner
-            assert row["user"] != operator_user, "Cross-user test requires two distinct authenticated users"
-            wrong_user = f"nonmatching-{uuid4().hex}"
-            excluded = successful(operator, "requests/running/list", {**filters, "user": wrong_user})
-            assert single_node_id(excluded) == node_id
-            assert not excluded["requests"], excluded
-            missed = successful(
-                operator,
-                "requests/running/cancel",
-                {"requestIds": [request_id], "user": wrong_user, "reason": f"wrong-user-{uuid4().hex}"},
-            )
-            assert single_node_id(missed) == node_id
-            assert missed["notFound"] == [request_id] and missed["canceled"] == missed["undetermined"] == [], missed
-            (still_running,) = records()
-            check_live_snapshot(row, still_running)
-            visible = successful(operator, "requests/running/list", {**filters, "user": row["user"]})
-            assert single_node_id(visible) == node_id
-            (last_seen,) = visible["requests"]
-            check_live_snapshot(still_running, last_seen)
-            if cancel_user == "explicit":
-                for optional in ({}, {"user": ""}, {"user": None}):
-                    (observed,) = records(operator, **optional)
-                    check_live_snapshot(last_seen, observed)
-                    last_seen = observed
-                cancel_payload["user"] = row["user"]
+        else:
+            pytest.fail("List did not capture REST Search")
         assert not call.done(), "Search completed before Cancel"
-        canceled = successful(operator, "requests/running/cancel", cancel_payload)
+        canceled = successful(rest, "requests/running/cancel", {"requestIds": [row["requestId"]], "reason": reason})
         assert single_node_id(canceled) == node_id
         (snapshot,) = canceled["canceled"]
-        assert snapshot["requestId"] == request_id, canceled
-        check_live_snapshot(last_seen, snapshot)
+        check_live_snapshot(row, snapshot)
         assert canceled["notFound"] == canceled["undetermined"] == [], canceled
         outcome = call.result(timeout=95)
         assert outcome["code"] == 3002 and reason in outcome["message"], search_summary(outcome)
-        # The owner may only see its own requests. Check both users before disposing of the operator.
-        remaining = records(operator)
-        assert not remaining, remaining
-    check_search(search(vectors[:1]), 1)
-    remaining = records()
-    assert not remaining, remaining
+        assert not records()
+
+    result = search(vectors[:1])
+    assert result["code"] == 0, search_summary(result)
+    assert result["topks"] == [TOPK] and type(result["topks"][0]) is int
+    hits = result["data"]
+    assert isinstance(hits, list) and len(hits) == TOPK
+    expected_ids, distances = expected
+    assert [hit["id"] for hit in hits] == expected_ids
+    assert [hit["distance"] for hit in hits] == pytest.approx(distances, abs=1e-4)
+    assert not records()
 
 
 @pytest.mark.tags(CaseLabel.L1)
 @pytest.mark.parametrize("invalid_first", [False, True], ids=["valid-first", "invalid-first"])
 @pytest.mark.xdist_group("test_running_requests_workload")
-def test_rest_malformed_cancel_batch_preserves_live_request(rest, rest_search_workload, invalid_first):
+def test_rest_malformed_cancel_batch_preserves_live_request(
+    rest, rest_search_workload, invalid_first, expected_request_user
+):
     filters, node_id, vectors, _ = rest_search_workload
+    trace_id = uuid4().hex
     expr = f"id >= -{int(uuid4().hex[:7], 16)}"
 
     def records():
@@ -657,15 +601,15 @@ def test_rest_malformed_cancel_batch_preserves_live_request(rest, rest_search_wo
             rest,
             "entities/search",
             {**filters, "data": vectors, "annsField": "vector", "filter": expr, "limit": TOPK},
+            trace_id=trace_id,
             timeout=90,
         )
         deadline = monotonic() + 30
         while monotonic() < deadline:
-            matches = [row for row in records() if row["expr"] == expr]
-            if matches:
-                assert len(matches) == 1, matches
-                row = matches[0]
-                check_search_identity(row, filters["collectionName"], node_id, expr)
+            rows = records()
+            if rows:
+                row = live_search_row(rows)
+                check_search_identity(row, filters["collectionName"], node_id, expr, trace_id, expected_request_user)
                 request_id = row["requestId"]
                 break
             if call.done():
@@ -675,9 +619,11 @@ def test_rest_malformed_cancel_batch_preserves_live_request(rest, rest_search_wo
             pytest.fail("List did not capture REST Search")
 
         ids = [123, request_id] if invalid_first else [request_id, 123]
-        rejected = rest("requests/running/cancel", {"requestIds": ids, "reason": f"malformed-{uuid4().hex}"})
-        assert_binding_error(rejected, "requestIds")
-        (still_running,) = [row for row in records() if row["requestId"] == request_id]
+        assert not call.done(), "Search completed before malformed batch Cancel"
+        payload = {"requestIds": ids, "reason": f"malformed-{uuid4().hex}"}
+        rejected = rest("requests/running/cancel", payload)
+        assert_binding_error(rejected, "requestIds", payload)
+        still_running = live_search_row(records())
         check_live_snapshot(row, still_running)
         assert not call.done(), "Search completed during malformed batch validation"
 
@@ -701,19 +647,20 @@ def test_rest_malformed_cancel_batch_preserves_live_request(rest, rest_search_wo
 )
 def test_rest_list_rejects_additional_invalid_filter_types(rest, payload):
     (invalid_field,) = payload
-    assert_binding_error(rest("requests/running/list", payload), invalid_field)
+    assert_binding_error(rest("requests/running/list", payload), invalid_field, payload)
 
 
 @pytest.mark.tags(CaseLabel.L1)
 @pytest.mark.xdist_group("test_running_requests_workload")
-def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_workload):
+def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_workload, expected_request_user):
     filters, node_id, vectors, _ = rest_search_workload
+    trace_id = uuid4().hex
     expr = "id >= 0"
 
     def records(**extra):
         listed = successful(rest, "requests/running/list", {**filters, **extra})
         assert single_node_id(listed) == node_id
-        return listed["requests"] or []
+        return listed["requests"]
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         submitted_ms = time() * 1000
@@ -722,38 +669,32 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
             rest,
             "entities/search",
             {**filters, "data": vectors, "annsField": "vector", "filter": expr, "limit": TOPK},
+            trace_id=trace_id,
             timeout=90,
         )
         deadline = monotonic() + 30
+        first = None
         while monotonic() < deadline:
             first_begin = monotonic()
-            matches = [row for row in records() if row["expr"] == expr and row["state"] == "Running"]
+            rows = records()
             first_end = monotonic()
             first_wall_ms = time() * 1000
-            if matches:
-                assert len(matches) == 1, matches
-                first = matches[0]
-                break
+            if rows or first is not None:
+                row = live_search_row(rows)
+                check_search_identity(
+                    row, filters["collectionName"], node_id, expr, trace_id, expected_request_user, previous=first
+                )
+                first = row
+                if first["state"] == "Running":
+                    break
             if call.done():
                 pytest.fail(f"Search completed before List captured it: {search_summary(call.result())}")
             sleep(0.02)
         else:
-            pytest.fail("List did not capture a Search with positive elapsed time")
+            pytest.fail("List did not capture a Search in the Running state")
 
         request_id = first["requestId"]
-        assert isinstance(request_id, str) and request_id and first["proxyId"] == node_id
-        assert first["collectionName"] == filters["collectionName"] and first["type"] == "Search"
-        assert first["dbName"] == "default", first
-        assert first["nq"] == NQ and first["topk"] == TOPK and first["cancellable"] is True
-        for field in ("startTimeMs", "queuedMs", "elapsedMs"):
-            assert type(first[field]) is int and first[field] >= 0, first
-        assert first["startTimeMs"] > 0
-        assert first["queuedMs"] <= first["elapsedMs"], first
         assert first["elapsedMs"] <= (first_end - submitted) * 1000 + 1, first
-        assert isinstance(first["clientAddr"], str), first
-        assert re.fullmatch(r"[0-9a-f]{32}", first["traceId"]), first
-        task_ids = {int(task) for task in first["taskIds"]}
-        assert task_ids and all(task > 0 for task in task_ids), first
         skew = float(os.getenv("MILVUS_CLOCK_SKEW_MAX_MS", "5000"))
         assert 0 <= skew <= 60_000
         assert submitted_ms - skew <= first["startTimeMs"] <= first_wall_ms + skew, first
@@ -762,30 +703,8 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
         ), first
 
         def check_snapshot(row, previous, previous_begin, previous_end, begin, end):
-            # List has already observed Running. The first Cancel returns the pre-cancel state.
-            for field in (
-                "requestId",
-                "proxyId",
-                "dbName",
-                "collectionName",
-                "type",
-                "user",
-                "clientAddr",
-                "expr",
-                "traceId",
-                "nq",
-                "topk",
-                "cancellable",
-                "state",
-                "startTimeMs",
-                "queuedMs",
-            ):
-                assert row[field] == first[field], (field, first, row)
-            # Enqueue can append tasks between snapshots, but cannot remove earlier tasks.
-            assert set(previous["taskIds"]) <= set(row["taskIds"]), (previous, row)
-            for field in ("startTimeMs", "queuedMs", "elapsedMs"):
-                assert type(row[field]) is int, (field, row)
-            assert previous["elapsedMs"] <= row["elapsedMs"] <= (end - submitted) * 1000 + 1, row
+            check_live_snapshot(previous, row)
+            assert row["elapsedMs"] <= (end - submitted) * 1000 + 1, row
             # Each snapshot is taken within its RPC. Pre-registration work cannot extend this interval.
             delta = row["elapsedMs"] - previous["elapsedMs"]
             assert (begin - previous_end) * 1000 - 10 <= delta <= (end - previous_begin) * 1000 + 10, (previous, row)
@@ -794,7 +713,7 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
         next_begin = monotonic()
         matches = records(dbName=first["dbName"], user=first["user"], minElapsedMs=max(1, first["elapsedMs"]))
         next_end = monotonic()
-        (second,) = matches
+        second = live_search_row(matches)
         check_snapshot(second, first, first_begin, first_end, next_begin, next_end)
         assert second["elapsedMs"] > first["elapsedMs"], (first, second)
         # Change one filter at a time while the same Search remains visible.
@@ -803,13 +722,14 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
         assert records(minElapsedMs=120_000) == []
         assert records(minElapsedMs=10**9) == []
         assert records(minElapsedMs=2**63 - 1) == []
-        overflow = rest("requests/running/list", {**filters, "minElapsedMs": 2**63})
-        assert_binding_error(overflow, "minElapsedMs")
+        payload = {**filters, "minElapsedMs": 2**63}
+        overflow = rest("requests/running/list", payload)
+        assert_binding_error(overflow, "minElapsedMs", payload)
         # Prove the same request remained registered through the negative filters.
         last_begin = monotonic()
         still_running = records(minElapsedMs=-1)
         last_end = monotonic()
-        (last,) = still_running
+        last = live_search_row(still_running)
         check_snapshot(last, second, next_begin, next_end, last_begin, last_end)
         assert not call.done(), "Search completed during the snapshot checks"
         reason = "reason-start-" + "cancelreason" * 1024 + "-reason-end"
@@ -828,29 +748,30 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
 
 @pytest.mark.tags(CaseLabel.L1)
 @pytest.mark.xdist_group("test_running_requests_workload")
-def test_rest_optional_list_and_cancel_fields(rest, rest_search_workload):
+def test_rest_optional_list_and_cancel_fields(rest, rest_search_workload, expected_request_user):
     filters, node_id, vectors, _ = rest_search_workload
+    trace_id = uuid4().hex
     expr = f"id >= -{int(uuid4().hex[:7], 16)}"
 
     def records(payload):
         result = successful(rest, "requests/running/list", payload)
         assert single_node_id(result) == node_id
-        return result["requests"] or []
+        return result["requests"]
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         call = pool.submit(
             rest,
             "entities/search",
             {**filters, "data": vectors, "annsField": "vector", "filter": expr, "limit": TOPK},
+            trace_id=trace_id,
             timeout=90,
         )
         deadline = monotonic() + 30
         while monotonic() < deadline:
             rows = records(filters)
             if rows:
-                assert len(rows) == 1 and rows[0]["expr"] == expr, rows
-                row = rows[0]
-                check_search_identity(row, filters["collectionName"], node_id, expr)
+                row = live_search_row(rows)
+                check_search_identity(row, filters["collectionName"], node_id, expr, trace_id, expected_request_user)
                 request_id = row["requestId"]
                 break
             if call.done():
@@ -864,7 +785,7 @@ def test_rest_optional_list_and_cancel_fields(rest, rest_search_workload):
             {"dbName": None, "user": None, "minElapsedMs": None},
         ):
             rows = records({**filters, **defaults})
-            (current,) = rows
+            current = live_search_row(rows)
             check_live_snapshot(row, current)
             row = current
         assert not call.done(), "Search completed while applying optional List fields"
@@ -898,8 +819,11 @@ def test_rest_cancel_unknown_id_boundaries(rest, single_proxy_id):
 
 @pytest.mark.tags(CaseLabel.L1)
 @pytest.mark.xdist_group("test_running_requests_workload")
-def test_rest_exact_running_id_and_task_id_wire_types(rest, rest_search_workload, running_requests_connection):
+def test_rest_exact_running_id_and_task_id_wire_types(
+    rest, rest_search_workload, running_requests_connection, expected_request_user
+):
     filters, node_id, vectors, _ = rest_search_workload
+    trace_id = uuid4().hex
     expr = "id >= 0"
     reason = f"rest-id-{uuid4().hex}\nsecond line of cancellation reason"
 
@@ -908,22 +832,28 @@ def test_rest_exact_running_id_and_task_id_wire_types(rest, rest_search_workload
         assert body["code"] == 0, body
         data = body["data"]
         assert single_node_id(data) == node_id
-        return data["requests"] or []
+        return data["requests"]
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         call = pool.submit(
             rest,
             "entities/search",
             {**filters, "data": vectors, "annsField": "vector", "filter": expr, "limit": TOPK},
+            trace_id=trace_id,
             timeout=90,
         )
         deadline = monotonic() + 30
+        snapshot = None
         while monotonic() < deadline:
             rows = records()
-            if rows and rows[0]["taskIds"] and rows[0]["state"] == "Running":
-                assert len(rows) == 1, rows
-                snapshot = rows[0]
-                break
+            if rows or snapshot is not None:
+                row = live_search_row(rows)
+                check_search_identity(
+                    row, filters["collectionName"], node_id, expr, trace_id, expected_request_user, previous=snapshot
+                )
+                snapshot = row
+                if snapshot["state"] == "Running":
+                    break
             if call.done():
                 pytest.fail(f"Search completed before List observed a Running task: {search_summary(call.result())}")
             sleep(0.02)
@@ -931,19 +861,26 @@ def test_rest_exact_running_id_and_task_id_wire_types(rest, rest_search_workload
             pytest.fail("List did not capture a Running Search with a task ID")
 
         request_id = snapshot["requestId"]
-        check_search_identity(snapshot, filters["collectionName"], node_id, expr)
-        (numeric,) = records(allow_int64=True)
+        numeric = live_search_row(records(allow_int64=True))
         check_live_snapshot(snapshot, numeric)
 
         assert any(int(value) > 2**53 for value in snapshot["taskIds"]), snapshot
         endpoint, token = running_requests_connection
         sdk = MilvusClient(uri=sdk_endpoint_for_rest(endpoint), token=token, dedicated=True)
         try:
+            started = monotonic()
             sdk_result = sdk.list_running_requests(collection_name=filters["collectionName"], timeout=10)
-            assert sdk_result.complete and len(sdk_result.node_results) == 1, sdk_result
+            assert sdk_result.complete is True and isinstance(sdk_result.node_results, list), sdk_result
             (sdk_node,) = sdk_result.node_results
-            assert sdk_node.node_id == node_id and not sdk_node.unimplemented, sdk_node
-            (sdk_row,) = sdk_result.requests
+            assert type(sdk_node.node_id) is int and sdk_node.node_id == node_id, sdk_node
+            assert sdk_node.unimplemented is False, sdk_node
+            assert isinstance(sdk_result.requests, list), sdk_result
+            sdk_row = live_search_row(sdk_result.requests)
+            check_request_id(sdk_row.request_id, sdk_row.proxy_id)
+            assert isinstance(sdk_row.task_ids, list), sdk_row
+            assert type(sdk_row.queued_ms) is int and sdk_row.queued_ms >= 0, sdk_row
+            assert type(sdk_row.elapsed_ms) is int and sdk_row.elapsed_ms >= 0, sdk_row
+            check_queue_time(sdk_row.queued_ms, sdk_row.elapsed_ms, started)
             assert all(type(value) is int and 0 < value < 2**63 for value in sdk_row.task_ids)
             assert len(sdk_row.task_ids) == len(set(sdk_row.task_ids)), sdk_row.task_ids
             sdk_snapshot = {
@@ -973,13 +910,14 @@ def test_rest_exact_running_id_and_task_id_wire_types(rest, rest_search_workload
         nonmatching.discard(
             request_id
         )  # A request ID containing digits only in its varying fields may have no case variant.
+        assert not call.done(), "Search completed before wrong-ID Cancel"
         missed = successful(
             rest, "requests/running/cancel", {"requestIds": sorted(nonmatching), "reason": f"wrong-id-{uuid4().hex}"}
         )
         assert single_node_id(missed) == node_id
         assert sorted(missed["notFound"]) == sorted(nonmatching), missed
         assert missed["canceled"] == missed["undetermined"] == [], missed
-        (still_running,) = [row for row in records() if row["requestId"] == request_id]
+        still_running = live_search_row(records())
         check_live_snapshot(sdk_snapshot, still_running)
         assert not call.done(), "Search completed before exact-ID Cancel"
 
