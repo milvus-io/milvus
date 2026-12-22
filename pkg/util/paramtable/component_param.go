@@ -9497,6 +9497,12 @@ none disables the PK readiness gate and keeps existing sort scheduling.`,
 		Doc:          "Pause new index builds at this many pending index tasks. Non-positive values disable the limit. Recovery and retries are never capped. Lowering the limit does not cancel existing tasks.",
 		DefaultValue: "4096",
 		Export:       true,
+		Formatter: func(value string) string {
+			if _, err := strconv.Atoi(value); err != nil {
+				return p.IndexTaskPendingLimit.DefaultValue
+			}
+			return value
+		},
 	}
 	p.IndexTaskPendingLimit.Init(base.mgr)
 

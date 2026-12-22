@@ -18,6 +18,7 @@ package index
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -108,7 +109,6 @@ type IndexInspector struct {
 	// A full queue leaves the unvisited suffix in place for the next refill.
 	ready            segmentQueue
 	pendingIndexSegs typeutil.UniqueSet
-	submitMu         sync.Mutex
 
 	meta                      *meta.Meta
 	indexMeta                 *IndexMeta
@@ -263,6 +263,7 @@ func (i *IndexInspector) createIndexForSegmentLoop(ctx context.Context) {
 	i.reloadFromMeta()
 	reconcileDue := !i.canSubmitIndexTask()
 	if !reconcileDue {
+		i.takeReconcile(true)
 		i.requeuePendingIndexSegments(i.getUnIndexTaskSegments(ctx)...)
 	}
 	mlog.Info(ctx, "start create index for segment loop...",
@@ -276,16 +277,26 @@ func (i *IndexInspector) createIndexForSegmentLoop(ctx context.Context) {
 	// default) to use freed capacity. Poll only while admission is blocked.
 	refill := time.NewTicker(time.Second)
 	defer refill.Stop()
-	var withPending bool
+	var withPending, paused bool
 	// A flood of stale IDs can drain an entire FIFO prefix very quickly.
 	// Permit one overflow scan per inspection interval, starting immediately.
 	allowOverflowScan := true
 	for {
 		collectionCh, readyCh := i.notifyIndexChan, i.notifiedIndexSegsCh
 		var retry <-chan time.Time
-		if !i.canSubmitIndexTask() {
-			// Leave notifications buffered. Collection hints are best effort;
-			// coalesce missed reconciliations until capacity returns.
+		canSubmit := i.canSubmitIndexTask()
+		if paused && canSubmit && cap(collectionCh) > 0 && len(collectionCh) == cap(collectionCh) {
+			// This loop is the only receiver. A nonblocking send dropped
+			// during the pause leaves the channel full until we resume.
+			// Coalesce the buffered prefix before taking the snapshot so
+			// newer notifications can still request work during the scan.
+			for range cap(collectionCh) {
+				<-collectionCh
+			}
+			reconcileDue = true
+		}
+		paused = !canSubmit
+		if paused {
 			collectionCh, readyCh = nil, nil
 			retry = refill.C
 		} else if (reconcileDue || allowOverflowScan) && i.takeReconcile(reconcileDue) {
@@ -401,50 +412,93 @@ func (i *IndexInspector) missingIndexTasks(collectionID UniqueID, segments []*me
 	return missing
 }
 
+// Peek at a bounded FIFO prefix. Producers can only append, so the loop
+// can batch metadata reads without removing the unvisited suffix.
+func (i *IndexInspector) peekIndexSegments(limit int) []UniqueID {
+	i.pendingIndexMu.Lock()
+	defer i.pendingIndexMu.Unlock()
+	ids := make([]UniqueID, min(limit, len(i.ready.next)))
+	id := i.ready.head
+	for n := range ids {
+		ids[n] = id
+		id = i.ready.next[id]
+	}
+	return ids
+}
+
 func (i *IndexInspector) processIndexSegments(ctx context.Context, withPending bool) {
 	if withPending {
 		i.promotePending()
 	}
-	// Yield to collection notifications, retries and cancellation even if
-	// the scheduler drains builds faster than we can submit them.
+	if ctx.Err() != nil {
+		return
+	}
+	if !i.canSubmitIndexTask() {
+		i.wakeInspector()
+		return
+	}
+
 	const batchSize = 1024
-	for range batchSize {
+	ids := i.peekIndexSegments(batchSize)
+	if len(ids) == 0 {
+		return
+	}
+
+	segments := i.meta.Segments.GetSegmentsByIDs(ids)
+	byCollection := make(map[UniqueID][]*meta.SegmentInfo)
+	for _, id := range ids {
+		if seg := segments[id]; seg != nil && meta.IsFlush(seg) && seg.GetLevel() != datapb.SegmentLevel_L0 {
+			byCollection[seg.CollectionID] = append(byCollection[seg.CollectionID], seg)
+		}
+	}
+	missing := typeutil.NewUniqueSet()
+	for collectionID, batch := range byCollection {
+		maps.Copy(missing, i.missingIndexTasks(collectionID, batch))
+		// Reuse the slice for the post-check of attempted segments only.
+		byCollection[collectionID] = batch[:0]
+	}
+
+	for _, id := range ids {
 		if ctx.Err() != nil {
 			return
 		}
 		if !i.canSubmitIndexTask() {
-			i.wakeInspector() // preserve the wake-up until the next refill
-			return
+			i.wakeInspector()
+			break
 		}
 		i.pendingIndexMu.Lock()
-		if len(i.ready.next) == 0 {
-			i.pendingIndexMu.Unlock()
-			return
-		}
-		segID := i.ready.pop()
+		i.ready.pop()
 		i.pendingIndexMu.Unlock()
 
-		segment := i.meta.GetSegment(ctx, segID)
-		if segment != nil && meta.IsFlush(segment) && segment.GetLevel() != datapb.SegmentLevel_L0 {
-			i.processIndexSegment(ctx, segment)
+		// Earlier catalog writes may have taken time. Submit from current
+		// metadata and skip segments dropped since the batch snapshot.
+		segment := i.meta.GetSegment(ctx, id)
+		if segment == nil || !meta.IsFlush(segment) || segment.GetLevel() == datapb.SegmentLevel_L0 {
+			continue
+		}
+		if !missing.Contain(id) {
+			// A hint for a newly eligible segment may have coalesced
+			// with this ID while it was still in the FIFO.
+			if old := segments[id]; old == nil || old.SegmentInfo != segment.SegmentInfo {
+				i.notifyIndexSegments(id)
+			}
+			continue
+		}
+		if err := i.createIndexesForSegment(ctx, segment); err != nil {
+			mlog.Warn(ctx, "create index for segment fail, wait for retry",
+				mlog.FieldSegmentID(id), mlog.Err(err))
+			i.requeuePendingIndexSegments(id)
+			continue
+		}
+		byCollection[segment.CollectionID] = append(byCollection[segment.CollectionID], segment)
+	}
+	for collectionID, batch := range byCollection {
+		if len(batch) > 0 {
+			i.requeuePendingIndexSegments(i.missingIndexTasks(collectionID, batch).Collect()...)
 		}
 	}
-	i.wakeInspector()
-}
-
-func (i *IndexInspector) processIndexSegment(ctx context.Context, segment *meta.SegmentInfo) {
-	segments := []*meta.SegmentInfo{segment}
-	if i.missingIndexTasks(segment.CollectionID, segments).Len() == 0 {
-		return
-	}
-	if err := i.createIndexesForSegment(ctx, segment); err != nil {
-		mlog.Warn(ctx, "create index for segment fail, wait for retry",
-			mlog.FieldSegmentID(segment.ID), mlog.Err(err))
-		i.requeuePendingIndexSegments(segment.ID)
-		return
-	}
-	if i.missingIndexTasks(segment.CollectionID, segments).Len() != 0 {
-		i.requeuePendingIndexSegments(segment.ID)
+	if len(ids) == batchSize {
+		i.wakeInspector()
 	}
 }
 
@@ -531,22 +585,11 @@ func (i *IndexInspector) CanCreateIndexForSegment(ctx context.Context, segment *
 // A false result without an error means admission was deferred. Check each
 // build, not each segment: a segment may need multiple physical indexes.
 func (i *IndexInspector) createIndexForSegment(ctx context.Context, collection *meta.CollectionInfo, segment *meta.SegmentInfo, indexID UniqueID) (bool, error) {
-	// Serialize only new submissions, from the last capacity check through
-	// synchronous Enqueue. Failures release the slot by unlocking; recovery
-	// and scheduler retries never acquire this lock.
-	i.submitMu.Lock()
-	defer i.submitMu.Unlock()
+	// createIndexForSegmentLoop is the sole submitter. It checks the segment's
+	// existing builds and summaries, then enqueues synchronously before the
+	// next submission. Concurrent producers only queue notifications.
 	if !i.canSubmitIndexTask() {
 		return false, nil
-	}
-	// A concurrent submitter may have built this index since classification.
-	var exists bool
-	i.indexMeta.readSegmentIndexRecords(segment.ID, func(records segmentIndexRecords) {
-		current, summary := records.lookup(indexID)
-		exists = summary != nil || (current != nil && !current.IsDeleted)
-	})
-	if exists {
-		return true, nil
 	}
 	mlog.Info(ctx, "create index for segment", mlog.FieldSegmentID(segment.ID), mlog.FieldIndexID(indexID))
 	buildID, err := i.allocator.AllocID(context.Background())

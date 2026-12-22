@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // The real scheduler registers builds synchronously. Each test controls
@@ -358,28 +359,43 @@ func TestIndexPendingLimitFailureDoesNotBlockTail(t *testing.T) {
 
 func TestIndexPendingLimitConcurrent(t *testing.T) {
 	i, allocated := newPendingInspector(t, "3")
-	ctx := context.Background()
-	var wg sync.WaitGroup
-	start := make(chan struct{})
-	for n := range 64 {
-		wg.Go(func() {
-			<-start
-			seg := i.meta.GetSegment(ctx, int64(n%8+1))
-			if err := i.createIndexesForSegment(ctx, seg); err != nil {
-				t.Error(err)
-			}
-		})
+	i.wg.Add(1)
+	go i.createIndexForSegmentLoop(i.ctx)
+	defer i.Stop()
+
+	// Only the loop submits. Race producers against the consumer, including
+	// repeat notifications after the original IDs have left the FIFO.
+	notify := func() {
+		var wg sync.WaitGroup
+		for n := range 64 {
+			wg.Go(func() { i.notifyIndexSegments(int64(n%8 + 1)) })
+		}
+		wg.Wait()
 	}
-	close(start)
-	wg.Wait()
+	notify()
+	require.Eventually(t, func() bool {
+		return i.scheduler.GetPendingTaskCount(taskcommon.Index) == 3
+	}, 5*time.Second, 10*time.Millisecond)
+	notify()
 	require.EqualValues(t, 3, allocated.Load())
-	require.Equal(t, 3, i.scheduler.GetPendingTaskCount(taskcommon.Index))
-	// Even concurrent attempts for the same segment must not create
-	// duplicate build IDs while slots are still available.
 	Params.DataCoordCfg.IndexTaskPendingLimit.SwapTempValue("100")
-	i.notifyIndexSegments(1, 2, 3, 4, 5, 6, 7, 8)
-	i.processIndexSegments(ctx, true)
-	require.EqualValues(t, 8, allocated.Load())
+	require.Eventually(t, func() bool {
+		return i.scheduler.GetPendingTaskCount(taskcommon.Index) == 8
+	}, 5*time.Second, 10*time.Millisecond)
+
+	notify()
+	// A new ID behind every duplicate is a barrier for the single consumer.
+	i.meta.Segments.SetSegment(9, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID: 9, CollectionID: 1, State: commonpb.SegmentState_Flushed, IsSorted: true,
+	}})
+	i.notifyIndexSegments(9)
+	require.Eventually(t, func() bool {
+		return !i.indexMeta.IsUnIndexedSegment(1, 9)
+	}, 5*time.Second, 10*time.Millisecond)
+	require.EqualValues(t, 9, allocated.Load())
+	for id := int64(1); id <= 8; id++ {
+		require.False(t, i.indexMeta.IsUnIndexedSegment(1+(id-1)/4, id))
+	}
 }
 
 func TestIndexPendingLimitRecoveryAndRefill(t *testing.T) {
@@ -437,4 +453,213 @@ func TestIndexPendingLimitCollectionNotification(t *testing.T) {
 		return i.scheduler.GetPendingTaskCount(taskcommon.Index) == 8
 	}, 5*time.Second, 10*time.Millisecond)
 	require.EqualValues(t, 8, allocated.Load())
+}
+
+func TestIndexPendingLimitCollectionOverflow(t *testing.T) {
+	i, allocated := newPendingInspector(t, "1")
+	interval := &Params.DataCoordCfg.TaskCheckInterval
+	defer interval.SwapTempValue(interval.SwapTempValue("3600"))
+	i.notifyIndexChan = make(chan int64, 2)
+
+	// With one ready segment and one index, all inner admission checks
+	// precede the only Enqueue. The first false result is therefore the
+	// outer loop's pause decision, even if we raise the limit immediately.
+	paused := make(chan struct{})
+	signalPause := sync.OnceFunc(func() { close(paused) })
+	var original func(*IndexInspector) bool
+	patch := mockey.Mock((*IndexInspector).canSubmitIndexTask).Origin(&original).To(
+		func(inspector *IndexInspector) bool {
+			canSubmit := original(inspector)
+			if inspector == i && !canSubmit {
+				signalPause()
+			}
+			return canSubmit
+		}).Build()
+	defer patch.UnPatch()
+
+	i.notifyIndexSegments(1)
+	i.wg.Add(1)
+	go i.createIndexForSegmentLoop(i.ctx)
+	defer i.Stop()
+
+	select {
+	case <-paused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("inspector did not pause after the first build")
+	}
+	require.Equal(t, 1, i.scheduler.GetPendingTaskCount(taskcommon.Index))
+	meta.NotifyCollectionIndexBuild(i.notifyIndexChan, 1)
+	meta.NotifyCollectionIndexBuild(i.notifyIndexChan, 1)
+	require.Len(t, i.notifyIndexChan, 2)
+	meta.NotifyCollectionIndexBuild(i.notifyIndexChan, 2)
+	require.Len(t, i.notifyIndexChan, 2)
+	require.EqualValues(t, 1, allocated.Load())
+	Params.DataCoordCfg.IndexTaskPendingLimit.SwapTempValue("8")
+	require.Eventually(t, func() bool {
+		return i.scheduler.GetPendingTaskCount(taskcommon.Index) == 8
+	}, 5*time.Second, 10*time.Millisecond, "recover the dropped collection without waiting for a tick")
+	require.EqualValues(t, 8, allocated.Load())
+}
+
+func TestIndexStartupClaimsOverflowBeforeSnapshot(t *testing.T) {
+	i, allocated := newPendingInspector(t, "1")
+	interval := &Params.DataCoordCfg.TaskCheckInterval
+	defer interval.SwapTempValue(interval.SwapTempValue("3600"))
+	for id := int64(1); id <= 8; id++ {
+		i.meta.Segments.DropSegment(id)
+	}
+	ids := make([]int64, maxIndexSegmentHints+1)
+	for n := range ids {
+		ids[n] = -int64(n + 1)
+	}
+	i.notifyIndexSegments(ids...)
+	require.True(t, i.ready.overflow)
+
+	var scans atomic.Int32
+	snapshot, resume := make(chan struct{}), make(chan struct{})
+	var original func(*IndexInspector, context.Context, ...meta.SegmentFilter) []UniqueID
+	patch := mockey.Mock((*IndexInspector).getUnIndexTaskSegments).Origin(&original).To(
+		func(inspector *IndexInspector, ctx context.Context, filters ...meta.SegmentFilter) []UniqueID {
+			result := original(inspector, ctx, filters...)
+			if inspector == i && scans.Add(1) == 1 {
+				close(snapshot)
+				select {
+				case <-resume:
+				case <-ctx.Done():
+				}
+			}
+			return result
+		}).Build()
+	defer patch.UnPatch()
+	i.wg.Add(1)
+	go i.createIndexForSegmentLoop(i.ctx)
+	defer i.Stop()
+	select {
+	case <-snapshot:
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup scan did not run")
+	}
+	require.False(t, i.ready.overflow)
+	require.Zero(t, i.ready.beforeOverflow)
+
+	// The startup snapshot cannot see this segment. Its hint overflows
+	// the same prefix and must trigger a new scan once the prefix drains.
+	i.meta.Segments.SetSegment(9, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID: 9, CollectionID: 1, State: commonpb.SegmentState_Flushed, IsSorted: true,
+	}})
+	i.notifyIndexSegments(9)
+	require.True(t, i.ready.overflow)
+	close(resume)
+	require.Eventually(t, func() bool {
+		return i.scheduler.GetPendingTaskCount(taskcommon.Index) == 1
+	}, 5*time.Second, 10*time.Millisecond)
+	require.EqualValues(t, 2, scans.Load())
+	require.EqualValues(t, 1, allocated.Load())
+	require.False(t, i.indexMeta.IsUnIndexedSegment(1, 9))
+}
+
+func TestIndexPendingBatchChecksAndFIFO(t *testing.T) {
+	for _, limit := range []string{"0", "3"} {
+		t.Run("limit="+limit, func(t *testing.T) {
+			i, allocated := newPendingInspector(t, limit)
+			i.indexMeta.summarySource = i.meta.MetaStore
+			require.True(t, i.indexMeta.UsesSegmentSummaries())
+			checks := make(map[int64][][]int64)
+			var original func(*IndexMeta, int64, []int64) typeutil.UniqueSet
+			patch := mockey.Mock((*IndexMeta).GetUnIndexedSegmentIDsForIndexTask).Origin(&original).To(
+				func(m *IndexMeta, collectionID int64, ids []int64) typeutil.UniqueSet {
+					checks[collectionID] = append(checks[collectionID], ids)
+					return original(m, collectionID, ids)
+				}).Build()
+			defer patch.UnPatch()
+
+			order := []int64{1, 5, 2, 6, 3, 7, 4, 8}
+			i.notifyIndexSegments(order...)
+			i.processIndexSegments(i.ctx, false)
+			if limit == "0" {
+				require.Equal(t, [][]int64{{1, 2, 3, 4}, {1, 2, 3, 4}}, checks[1])
+				require.Equal(t, [][]int64{{5, 6, 7, 8}, {5, 6, 7, 8}}, checks[2])
+			} else {
+				require.EqualValues(t, 3, allocated.Load())
+				require.Equal(t, [][]int64{{1, 2, 3, 4}, {1, 2}}, checks[1])
+				require.Equal(t, [][]int64{{5, 6, 7, 8}, {5}}, checks[2])
+				require.Len(t, i.ready.next, 5)
+				require.EqualValues(t, 6, i.ready.head)
+				Params.DataCoordCfg.IndexTaskPendingLimit.SwapTempValue("8")
+				i.processIndexSegments(i.ctx, false)
+			}
+			require.EqualValues(t, len(order), allocated.Load())
+			for n, id := range order {
+				build, ok := i.indexMeta.GetIndexJob(int64(n + 1))
+				require.True(t, ok)
+				require.Equal(t, id, build.SegmentID)
+			}
+			require.Empty(t, i.popIndexSegments(true))
+		})
+	}
+}
+
+func TestIndexPendingBatchBound(t *testing.T) {
+	i, allocated := newPendingInspector(t, "0")
+	ids := make([]int64, 1025)
+	for n := range ids {
+		ids[n] = int64(n + 100)
+	}
+	ids[1024] = 1
+	i.notifyIndexSegments(ids...)
+	i.processIndexSegments(i.ctx, false)
+	require.Zero(t, allocated.Load())
+	require.Len(t, i.ready.next, 1)
+	i.processIndexSegments(i.ctx, false)
+	require.EqualValues(t, 1, allocated.Load())
+}
+
+func TestIndexSubmissionReadsSummariesOnce(t *testing.T) {
+	i, allocated := newPendingInspector(t, "0")
+	i.indexMeta.summarySource = i.meta.MetaStore
+	i.indexMeta.Indexes[1][11] = &model.Index{CollectionID: 1, IndexID: 11, FieldID: 102}
+	var original func(*IndexMeta, int64, func(segmentIndexRecords))
+	reads := 0
+	patch := mockey.Mock((*IndexMeta).readSegmentIndexRecords).Origin(&original).To(
+		func(m *IndexMeta, id int64, read func(segmentIndexRecords)) {
+			reads++
+			original(m, id, read)
+		}).Build()
+	defer patch.UnPatch()
+	segment := i.meta.GetSegment(i.ctx, 1)
+	require.NoError(t, i.createIndexesForSegment(i.ctx, segment))
+	require.Equal(t, 1, reads)
+	require.EqualValues(t, 2, allocated.Load())
+	require.NoError(t, i.createIndexesForSegment(i.ctx, segment))
+	require.Equal(t, 2, reads)
+	require.EqualValues(t, 2, allocated.Load())
+}
+
+func TestIndexPendingBatchRefreshesSegments(t *testing.T) {
+	i, _ := newPendingInspector(t, "0")
+	alloc := allocator.NewMockAllocator(t)
+	alloc.EXPECT().AllocID(mock.Anything).RunAndReturn(func(context.Context) (int64, error) {
+		// While the first submission is in flight, segment 2 disappears
+		// and a second hint for newly flushed segment 9 is coalesced.
+		i.meta.Segments.DropSegment(2)
+		i.meta.Segments.SetSegment(9, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID: 9, CollectionID: 1, State: commonpb.SegmentState_Flushed, IsSorted: true,
+		}})
+		i.notifyIndexSegments(9)
+		return 1, nil
+	}).Once()
+	alloc.EXPECT().AllocID(mock.Anything).Return(2, nil).Once()
+	alloc.EXPECT().AllocID(mock.Anything).Return(3, nil).Once()
+	i.allocator = alloc
+
+	i.notifyIndexSegments(1, 2, 9, 5)
+	i.processIndexSegments(i.ctx, false)
+	require.Equal(t, []int64{9}, i.peekIndexSegments(4))
+	i.processIndexSegments(i.ctx, false)
+	for n, id := range []int64{1, 5, 9} {
+		build, ok := i.indexMeta.GetIndexJob(int64(n + 1))
+		require.True(t, ok)
+		require.Equal(t, id, build.SegmentID)
+	}
+	require.Empty(t, i.popIndexSegments(true))
 }

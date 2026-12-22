@@ -339,6 +339,24 @@ func TestComponentParam_DataCoordBumpSchemaVersionCompactionParams(t *testing.T)
 	assert.EqualValues(t, 1, params.DataCoordCfg.BumpSchemaVersionCompactionSlotUsage.GetAsInt64())
 }
 
+func TestComponentParam_IndexTaskPendingLimit(t *testing.T) {
+	Init()
+	params := Get()
+	limit := &params.DataCoordCfg.IndexTaskPendingLimit
+	t.Cleanup(func() { params.Reset(limit.Key) })
+
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{"17", 17}, {"4096x", 4096}, {"0", 0}, {"", 4096},
+		{"-1", -1}, {"9223372036854775808", 4096}, {"-42", -42},
+	} {
+		require.NoError(t, params.Save(limit.Key, tc.raw))
+		require.Equal(t, tc.want, limit.GetAsInt(), "raw=%q", tc.raw)
+	}
+}
+
 func TestComponentParam_MaxInProgressIndexTasks(t *testing.T) {
 	Init()
 	params := Get()
