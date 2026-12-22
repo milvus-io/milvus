@@ -57,7 +57,7 @@ func encodeFP32Vec(vals ...float32) []byte {
 	return out
 }
 
-func buildTestSearchRequest(t *testing.T, metric, searchParams string, topk int64, vecs ...[]byte) *internalpb.SearchRequest {
+func buildTestSearchRequest(t testing.TB, metric, searchParams string, topk int64, vecs ...[]byte) *internalpb.SearchRequest {
 	t.Helper()
 	planBytes, err := proto.Marshal(&planpb.PlanNode{
 		Node: &planpb.PlanNode_VectorAnns{
@@ -401,6 +401,63 @@ func TestRouteEnforcesMaxHintEntriesBudgetAgainstLargeNqTimesHeadTopK(t *testing
 	require.NotNil(t, hints2)
 	require.Len(t, hints2[101].GetQueryIndices(), 64)
 	require.Equal(t, []int32{1, 2, 3, 4}, hints2[101].GetClusterIds()[:4])
+}
+
+// BenchmarkRouteSegmentIntersections replays fixed head results to isolate routing
+// from ANN search. Each segment matches either four or all 64 probes per query.
+func BenchmarkRouteSegmentIntersections(b *testing.B) {
+	const size = 64
+	gids, cids := make([]int64, size), make([]int32, size)
+	offsets, dists := make([]int64, size*size), make([]float32, size*size)
+	vecs := make([][]byte, size)
+	for i := range size {
+		gids[i], cids[i] = 10, int32(i+1)
+		vecs[i] = encodeFP32Vec(1, 0)
+		for j := range size {
+			offsets[i*size+j], dists[i*size+j] = int64((i+j)%size), float32(j)
+		}
+	}
+	topo, err := clusterutil.NewVectorTopology(gids, cids, nil)
+	require.NoError(b, err)
+	snap := buildVectorTestSnapshot("L2", size, []*clusteringpb.GroupState{{GroupId: 10, TotalCentroids: size}})
+	head := &fakeMaskedHead{fn: func(_, _ int64, _ []byte, _ int) ([]int64, []float32, error) {
+		return offsets, dists, nil
+	}}
+	req := buildTestSearchRequest(b, "L2", `{"head_topk":64}`, 100, vecs...)
+
+	for _, tc := range []struct {
+		name string
+		hits int
+	}{{"partial", 4}, {"full", size}} {
+		b.Run(tc.name, func(b *testing.B) {
+			visible := make([]Segment, size)
+			counts := make(map[int64]map[int32]int64, size)
+			totals := make(map[int32]int64, size)
+			for i := range size {
+				id := int64(i + 1)
+				visible[i] = Segment{ID: id, Partition: 2, Group: 10, Rows: int64(tc.hits * 10)}
+				counts[id] = make(map[int32]int64, tc.hits)
+				for j := range tc.hits {
+					cid := cids[(i+j)%size]
+					counts[id][cid] = 10
+					totals[cid] += 10
+				}
+			}
+			bindings := []*Binding{{
+				Snapshot: snap, Topology: topo, Head: head,
+				ViewMCCC: map[int64]map[int32]int64{10: totals}, NonZeroClusters: size, SegmentMCCC: counts,
+			}}
+			ctx := context.Background()
+			hints := Route(ctx, bindings, req, visible)
+			for _, seg := range visible {
+				require.Len(b, hints[seg.ID].GetClusterIds(), size*tc.hits)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				Route(ctx, bindings, req, visible)
+			}
+		})
+	}
 }
 
 func TestRoute30kSegmentsTimes64NqCountsOnlyClusterListIDsAgainstMaxHintEntries(t *testing.T) {
