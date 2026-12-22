@@ -977,7 +977,6 @@ func TestStructArrayTextMatchSchemaEvolution(t *testing.T) {
 // concurrent inserts interleaved with NOT MATCH_ANY queries must NEVER misclassify
 // uncommitted growing tail rows as false (must be 3-valued NULL).
 func TestStructArrayTextMatchGrowingCommitWindow(t *testing.T) {
-	t.Skip("blocked on 3.0 by https://github.com/milvus-io/milvus/issues/56652")
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout*2)
 	mc := hp.CreateDefaultMilvusClient(ctx, t)
 
@@ -3153,7 +3152,6 @@ func TestStructArrayTextMatchProbe_P2_1_NulByteQueryTruncation(t *testing.T) {
 // Probe 3: Single Physical Segment Crossing 8,192 / 32,768 Parent Rows
 // =============================================================================
 func TestStructArrayTextMatchProbe_SingleSegment32kCrossBatch(t *testing.T) {
-	t.Skip("blocked on 3.0 by https://github.com/milvus-io/milvus/issues/56651")
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout*8)
 	mc := hp.CreateDefaultMilvusClient(ctx, t)
 
