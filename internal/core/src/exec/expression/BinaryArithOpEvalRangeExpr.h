@@ -482,12 +482,15 @@ struct ArithOpIndexFunc {
                                int64_t,
                                T>
         HighPrecisonType;
+    // In random mode, positions cleared in `candidates` stay false and are
+    // never looked up.
     TargetBitmap
     operator()(const index::IScalarValueReader<T>* index,
                size_t size,
                HighPrecisonType val,
                HighPrecisonType right_operand,
-               const int32_t* offsets = nullptr) {
+               const int32_t* offsets = nullptr,
+               const TargetBitmapView* candidates = nullptr) {
         // Validate divisor for division/modulo operations
         if constexpr (arith_op == proto::plan::ArithOpType::Div ||
                       arith_op == proto::plan::ArithOpType::Mod) {
@@ -711,19 +714,43 @@ struct ArithOpIndexFunc {
         // scratch even when the caller evaluates the entire segment.
         constexpr size_t kBatchRows = 128 * 1024;
         std::vector<int64_t> rows(std::min(size, kBatchRows));
-        for (size_t begin = 0; begin < size; begin += rows.size()) {
-            const size_t count = std::min(rows.size(), size - begin);
-            for (size_t i = 0; i < count; ++i) {
-                rows[i] = filter_type == FilterType::random && offsets
-                              ? offsets[begin + i]
-                              : static_cast<int64_t>(begin + i);
-            }
-            index->Gather(
-                rows.data(), count, [&](int64_t i, const T* value, bool valid) {
-                    if (valid) {
-                        evaluate(begin + i, *value);
+        const bool masked =
+            filter_type == FilterType::random && candidates != nullptr;
+        // Result position of each gathered row. Used only when masked,
+        // where the gathered rows are the candidate positions.
+        std::vector<size_t> positions(masked ? rows.size() : 0);
+        for (size_t begin = 0; begin < size;) {
+            size_t count = 0;
+            size_t end = begin;
+            if (masked) {
+                for (; end < size && count < rows.size(); ++end) {
+                    if (!(*candidates)[end]) {
+                        continue;
                     }
-                });
+                    rows[count] =
+                        offsets ? offsets[end] : static_cast<int64_t>(end);
+                    positions[count++] = end;
+                }
+            } else {
+                count = std::min(rows.size(), size - begin);
+                for (size_t i = 0; i < count; ++i) {
+                    rows[i] = filter_type == FilterType::random && offsets
+                                  ? offsets[begin + i]
+                                  : static_cast<int64_t>(begin + i);
+                }
+                end = begin + count;
+            }
+            if (count > 0) {
+                index->Gather(
+                    rows.data(),
+                    count,
+                    [&](int64_t i, const T* value, bool valid) {
+                        if (valid) {
+                            evaluate(masked ? positions[i] : begin + i, *value);
+                        }
+                    });
+            }
+            begin = end;
         }
         return res;
     }
@@ -833,21 +860,27 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
     }
 
  private:
+    // `candidates` is SelectiveBitmapInput() of this batch's bitmap_input: empty
+    // unless the bitmap excludes a position.
     template <typename T>
     VectorPtr
-    ExecRangeVisitorImpl(OffsetVector* input = nullptr);
+    ExecRangeVisitorImpl(OffsetVector* input,
+                         const TargetBitmapView& candidates);
 
     template <typename T>
     VectorPtr
-    ExecRangeVisitorImplForIndex(OffsetVector* input = nullptr);
+    ExecRangeVisitorImplForIndex(OffsetVector* input,
+                                 const TargetBitmapView& candidates);
 
     template <typename T>
     VectorPtr
-    ExecRangeVisitorImplForData(OffsetVector* input = nullptr);
+    ExecRangeVisitorImplForData(OffsetVector* input,
+                                const TargetBitmapView& candidates);
 
     template <typename ValueType>
     VectorPtr
-    ExecRangeVisitorImplForJson(OffsetVector* input = nullptr);
+    ExecRangeVisitorImplForJson(OffsetVector* input,
+                                const TargetBitmapView& candidates);
 
     template <typename ValueType>
     VectorPtr

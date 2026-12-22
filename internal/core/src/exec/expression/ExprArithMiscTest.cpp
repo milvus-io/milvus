@@ -27,6 +27,7 @@
 #include <memory>
 #include <optional>
 #include <ostream>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -65,6 +66,7 @@
 #include "segcore/SegmentGrowingImpl.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/Types.h"
+#include "test_utils/CountingScalarReader.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/GenExprProto.h"
 #include "test_utils/storage_test_utils.h"
@@ -1158,4 +1160,479 @@ TEST(Expr, TestArithDivModByMinusOne) {
                 bad_node.get(), seg, N, MAX_TIMESTAMP, &min_offsets);
         });
     }
+}
+
+namespace {
+
+struct MaskedArithFields {
+    SchemaPtr schema;
+    FieldId x;
+    FieldId json;
+};
+
+MaskedArithFields
+MakeMaskedArithSchema() {
+    auto schema = std::make_shared<Schema>();
+    schema->AddDebugField(
+        "fakevec", DataType::VECTOR_FLOAT, 16, knowhere::metric::L2);
+    auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
+    auto x_fid = schema->AddDebugField("x", DataType::INT64, true);
+    auto json_fid = schema->AddDebugField("json", DataType::JSON, true);
+    schema->set_primary_field_id(pk_fid);
+    return {schema, x_fid, json_fid};
+}
+
+// Rows [begin, end) of milvus::test::masked_layout: row r holds x = r and
+// {"a": r, "b": r, "arr": [r % 4 zeros]}. A poison row holds x = INT64_MIN,
+// whose division by -1 throws, and a JSON object whose "a" is INT64_MIN and
+// whose "b" and "arr" have types that evaluate to NULL.
+GeneratedData
+MakeMaskedArithRows(const MaskedArithFields& fields,
+                    int32_t begin,
+                    int32_t end,
+                    bool poisoned) {
+    using namespace milvus::test::masked_layout;
+    auto data = DataGen(fields.schema, end - begin, 42 + begin);
+    for (auto& field : *data.raw_->mutable_fields_data()) {
+        const FieldId fid(field.field_id());
+        if (fid != fields.x && fid != fields.json) {
+            continue;
+        }
+        auto* scalars = field.mutable_scalars();
+        if (fid == fields.x) {
+            scalars->mutable_long_data()->clear_data();
+        } else {
+            scalars->mutable_json_data()->clear_data();
+        }
+        field.clear_valid_data();
+        for (int32_t row = begin; row < end; ++row) {
+            const bool poison = poisoned && kPoisonRows.count(row) != 0;
+            if (fid == fields.x) {
+                scalars->mutable_long_data()->add_data(
+                    poison ? std::numeric_limits<int64_t>::min() : row);
+            } else if (poison) {
+                scalars->mutable_json_data()->add_data(
+                    R"({"a":-9223372036854775808,"b":"x","arr":5})");
+            } else {
+                std::string arr = "[";
+                for (int i = 0; i < row % 4; ++i) {
+                    arr += i == 0 ? "0" : ",0";
+                }
+                arr += "]";
+                scalars->mutable_json_data()->add_data(
+                    R"({"a":)" + std::to_string(row) + R"(,"b":)" +
+                    std::to_string(row) + R"(,"arr":)" + arr + "}");
+            }
+            field.add_valid_data(!IsNullRow(row));
+        }
+    }
+    return data;
+}
+
+// Growing data spans chunks of 3 rows; sealed data spans chunks [0, 6) and
+// [6, 18). Both put chunk boundaries inside batches. Clean and poisoned sealed
+// segments are alive together, so they use distinct segment ids.
+std::unique_ptr<SegmentInternalInterface>
+MakeMaskedArithSegment(const MaskedArithFields& fields,
+                       bool growing,
+                       bool poisoned) {
+    using milvus::test::masked_layout::kRows;
+    if (!growing) {
+        return CreateTwoChunkSealed(
+            fields.schema,
+            MakeMaskedArithRows(fields, 0, 6, poisoned),
+            MakeMaskedArithRows(fields, 6, kRows, poisoned),
+            poisoned ? kSegmentID + 1 : kSegmentID);
+    }
+    SegcoreConfig config = SegcoreConfig::default_config();
+    config.set_chunk_rows(3);
+    auto segment =
+        CreateGrowingSegment(fields.schema, empty_index_meta, 1, config);
+    auto rows = MakeMaskedArithRows(fields, 0, kRows, poisoned);
+    segment->PreInsert(kRows);
+    segment->Insert(0,
+                    kRows,
+                    rows.row_ids_.data(),
+                    rows.timestamps_.data(),
+                    rows.SharedRaw());
+    return segment;
+}
+
+// A sealed segment whose x values live only in a sort index.
+std::unique_ptr<SegmentSealed>
+MakeMaskedArithIndexSegment(const MaskedArithFields& fields,
+                            bool poisoned,
+                            std::atomic<int64_t>* lookups) {
+    using milvus::test::masked_layout::kRows;
+    auto rows = MakeMaskedArithRows(fields, 0, kRows, poisoned);
+    auto segment = CreateSealedWithFieldDataLoaded(
+        fields.schema, rows, false, {fields.x.get()});
+    auto values = rows.get_col<int64_t>(fields.x);
+    auto valid = rows.get_col_valid(fields.x);
+    auto scalar_index = BuildTestScalarIndex<int64_t>(
+        index::families::kSort, kRows, values.data(), valid.data());
+    LoadIndexInfo load_index_info{};
+    load_index_info.field_id = fields.x.get();
+    load_index_info.field_type = DataType::INT64;
+    load_index_info.index_params =
+        GenIndexParams(scalar_index.get(), index::families::kSort);
+    SetTestIndexMetadata(
+        load_index_info, *scalar_index, index::families::kSort);
+    load_index_info.index =
+        CreateTestIndex("masked-arith", std::move(scalar_index));
+    if (lookups != nullptr) {
+        load_index_info.index = std::make_shared<CountingScalarIndex<int64_t>>(
+            std::move(load_index_info.index), *lookups);
+    }
+    segment->LoadIndex(load_index_info);
+    EXPECT_FALSE(segment->HasFieldData(fields.x));
+    return segment;
+}
+
+proto::plan::GenericValue
+MaskedInt64Value(int64_t value) {
+    proto::plan::GenericValue generic;
+    generic.set_int64_val(value);
+    return generic;
+}
+
+proto::plan::GenericValue
+MaskedFloatValue(double value) {
+    proto::plan::GenericValue generic;
+    generic.set_float_val(value);
+    return generic;
+}
+
+expr::TypedExprPtr
+MakeMaskedArith(const expr::ColumnInfo& column,
+                proto::plan::OpType op,
+                proto::plan::ArithOpType arith,
+                const proto::plan::GenericValue& value,
+                const proto::plan::GenericValue& right_operand) {
+    return std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+        column, op, arith, value, right_operand);
+}
+
+// x / -1 < -7 holds for rows after 7; INT64_MIN / -1 throws.
+expr::TypedExprPtr
+MakeMaskedDiv(const expr::ColumnInfo& column) {
+    return MakeMaskedArith(column,
+                           proto::plan::OpType::LessThan,
+                           proto::plan::ArithOpType::Div,
+                           MaskedInt64Value(-7),
+                           MaskedInt64Value(-1));
+}
+
+}  // namespace
+
+// Rows excluded by bitmap_input are not evaluated: a poison row either throws
+// or evaluates to NULL, and an excluded non-NULL row keeps its initial FALSE
+// result. Covers the int64 and double JSON instantiations and all three JSON
+// row loops (arithmetic, bitwise, array length).
+TEST(BinaryArithBitmapInputTest, JsonRawSkipsExcludedRows) {
+    using namespace milvus::test::masked_layout;
+    using OpType = proto::plan::OpType;
+    using Arith = proto::plan::ArithOpType;
+    const auto fields = MakeMaskedArithSchema();
+    const auto json_path = [&](const std::string& key) {
+        return expr::ColumnInfo(
+            fields.json, DataType::JSON, std::vector<std::string>{key}, true);
+    };
+    struct Case {
+        std::string name;
+        expr::TypedExprPtr expr;
+        bool poison_throws;
+    };
+    const std::vector<Case> cases{
+        {"div", MakeMaskedDiv(json_path("a")), true},
+        // Odd rows.
+        {"bit_and",
+         MakeMaskedArith(json_path("b"),
+                         OpType::Equal,
+                         Arith::BitAnd,
+                         MaskedInt64Value(1),
+                         MaskedInt64Value(1)),
+         false},
+        // Rows r with r % 4 == 3.
+        {"array_length",
+         MakeMaskedArith(json_path("arr"),
+                         OpType::Equal,
+                         Arith::ArrayLength,
+                         MaskedInt64Value(3),
+                         MaskedInt64Value(0)),
+         false},
+        // Rows from 10.
+        {"double_add",
+         MakeMaskedArith(json_path("b"),
+                         OpType::GreaterThan,
+                         Arith::Add,
+                         MaskedFloatValue(10.0),
+                         MaskedFloatValue(0.5)),
+         false},
+    };
+    milvus::test::ExprBatchSizeGuard batch_size_guard(kBatch);
+    for (const bool growing : {false, true}) {
+        auto clean = MakeMaskedArithSegment(fields, growing, false);
+        auto poisoned = MakeMaskedArithSegment(fields, growing, true);
+        for (const auto& c : cases) {
+            SCOPED_TRACE(c.name + (growing ? " growing" : " sealed"));
+            milvus::test::ExpectSequentialBitmapInput(c.expr,
+                                                      clean.get(),
+                                                      poisoned.get(),
+                                                      IsNullRow,
+                                                      c.poison_throws);
+            milvus::test::ExpectOffsetBitmapInput(c.expr,
+                                                  clean.get(),
+                                                  poisoned.get(),
+                                                  kRows,
+                                                  nullptr,
+                                                  IsNullRow,
+                                                  c.poison_throws);
+        }
+    }
+}
+
+// Numeric raw offsets use bitmap_input only when at most half of the
+// positions are candidates. A denser mask takes the unmasked path, which also
+// evaluates the excluded positions.
+TEST(BinaryArithBitmapInputTest, NumericRawOffsetsGateMaskByDensity) {
+    using namespace milvus::test::masked_layout;
+    const auto fields = MakeMaskedArithSchema();
+    auto expr = MakeMaskedDiv(expr::ColumnInfo(
+        fields.x, DataType::INT64, std::vector<std::string>{}, true));
+    std::vector<int32_t> clean_rows;
+    for (auto row : kOffsets) {
+        if (kPoisonRows.count(row) == 0) {
+            clean_rows.push_back(row);
+        }
+    }
+    auto threshold_rows = kOffsets;
+    threshold_rows.push_back(9);
+    struct Case {
+        std::string name;
+        std::vector<int32_t> rows;
+        std::string mask;
+        bool excluded_skipped;
+    };
+    const std::vector<Case> cases{
+        // 5 of 13 candidates; excludes poison rows 6, 15 and 17.
+        {"sparse", kOffsets, "1000101100010", true},
+        // 7 of 14 candidates, exactly at the threshold; also excludes poison
+        // row 9.
+        {"threshold", threshold_rows, "10001011001110", true},
+        {"none", kOffsets, std::string(kOffsets.size(), '0'), true},
+        // 8 of 10 candidates over rows without poison.
+        {"dense", clean_rows, "1101110111", false},
+        {"all", clean_rows, std::string(clean_rows.size(), '1'), false},
+    };
+    for (const bool growing : {false, true}) {
+        auto clean = MakeMaskedArithSegment(fields, growing, false);
+        auto poisoned = MakeMaskedArithSegment(fields, growing, true);
+        exec::OffsetVector all_offsets(kOffsets.begin(), kOffsets.end());
+        EXPECT_THROW(milvus::test::EvalExprWithBitmapInput(
+                         expr, poisoned.get(), kRows, {}, &all_offsets),
+                     SegcoreError);
+        for (const auto& c : cases) {
+            SCOPED_TRACE(c.name + (growing ? " growing" : " sealed"));
+            exec::OffsetVector offsets(c.rows.begin(), c.rows.end());
+            const auto mask = milvus::test::BitmapFromString(c.mask);
+            milvus::test::ExpectSelectedMatchUnmasked(
+                milvus::test::EvalExprWithBitmapInput(
+                    expr, poisoned.get(), kRows, mask, &offsets),
+                milvus::test::EvalExprWithBitmapInput(
+                    expr, clean.get(), kRows, {}, &offsets),
+                mask,
+                c.rows,
+                IsNullRow,
+                c.excluded_skipped);
+        }
+    }
+}
+
+TEST(BinaryArithBitmapInputTest, NumericIndexOffsetsSkipExcludedLookups) {
+    using namespace milvus::test::masked_layout;
+    const auto fields = MakeMaskedArithSchema();
+    auto expr = MakeMaskedDiv(expr::ColumnInfo(
+        fields.x, DataType::INT64, std::vector<std::string>{}, true));
+    std::atomic<int64_t> lookups{0};
+    auto clean = MakeMaskedArithIndexSegment(fields, false, nullptr);
+    auto poisoned = MakeMaskedArithIndexSegment(fields, true, &lookups);
+    milvus::test::ExpectOffsetBitmapInput(
+        expr, clean.get(), poisoned.get(), kRows, &lookups, IsNullRow, true);
+}
+
+namespace {
+
+constexpr int kMaskedArrayLen = 3;
+constexpr int kMaskedDocs =
+    milvus::test::masked_layout::kRows / kMaskedArrayLen;
+
+struct MaskedElementFields {
+    SchemaPtr schema;
+    FieldId array;
+};
+
+MaskedElementFields
+MakeMaskedElementSchema() {
+    auto schema = std::make_shared<Schema>();
+    schema->AddDebugVectorArrayField("structA[array_float_vec]",
+                                     DataType::VECTOR_FLOAT,
+                                     4,
+                                     knowhere::metric::L2);
+    auto array_fid = schema->AddDebugArrayField(
+        "structA[price_array]", DataType::INT64, false);
+    auto pk_fid = schema->AddDebugField("id", DataType::INT64);
+    schema->set_primary_field_id(pk_fid);
+    return {schema, array_fid};
+}
+
+// Element e of milvus::test::masked_layout holds e; a poison element holds
+// INT64_MIN, whose division by -1 throws. Only the nested index tests use the
+// poisoned values.
+std::vector<int64_t>
+MaskedElementValues(bool poisoned) {
+    using namespace milvus::test::masked_layout;
+    std::vector<int64_t> elements(kRows);
+    for (int32_t e = 0; e < kRows; ++e) {
+        elements[e] = poisoned && kPoisonRows.count(e) != 0
+                          ? std::numeric_limits<int64_t>::min()
+                          : e;
+    }
+    return elements;
+}
+
+// kMaskedDocs docs of kMaskedArrayLen clean elements each.
+GeneratedData
+MakeMaskedElementRows(const MaskedElementFields& fields) {
+    const auto elements = MaskedElementValues(false);
+    auto rows = DataGen(fields.schema, kMaskedDocs, 42, 0, 1, kMaskedArrayLen);
+    for (auto& field : *rows.raw_->mutable_fields_data()) {
+        if (field.field_id() != fields.array.get()) {
+            continue;
+        }
+        auto* arrays = field.mutable_scalars()->mutable_array_data();
+        for (int doc = 0; doc < kMaskedDocs; ++doc) {
+            auto* values = arrays->mutable_data(doc)->mutable_long_data();
+            values->clear_data();
+            for (int k = 0; k < kMaskedArrayLen; ++k) {
+                values->add_data(elements[doc * kMaskedArrayLen + k]);
+            }
+        }
+    }
+    return rows;
+}
+
+std::unique_ptr<SegmentGrowing>
+MakeMaskedElementGrowing(const MaskedElementFields& fields) {
+    auto rows = MakeMaskedElementRows(fields);
+    auto segment = CreateGrowingSegment(fields.schema, empty_index_meta);
+    segment->PreInsert(kMaskedDocs);
+    segment->Insert(0,
+                    kMaskedDocs,
+                    rows.row_ids_.data(),
+                    rows.timestamps_.data(),
+                    rows.SharedRaw());
+    return segment;
+}
+
+expr::TypedExprPtr
+MakeMaskedElementDiv(const MaskedElementFields& fields) {
+    expr::ColumnInfo column(fields.array, DataType::ARRAY, DataType::INT64);
+    column.element_level_ = true;
+    return MakeMaskedDiv(column);
+}
+
+}  // namespace
+
+// Element-level raw offsets do not use bitmap_input: the elements are read in
+// runs either way, and evaluating a run is cheap. A mask must leave the
+// results at candidate positions unchanged. Elements have no NULLs.
+TEST(BinaryArithBitmapInputTest, ElementLevelRawOffsetsIgnoreMask) {
+    using namespace milvus::test::masked_layout;
+    const auto fields = MakeMaskedElementSchema();
+    const auto expr = MakeMaskedElementDiv(fields);
+    const auto never_null = [](int32_t) { return false; };
+    auto growing = MakeMaskedElementGrowing(fields);
+    auto sealed = CreateSealedWithFieldDataLoaded(
+        fields.schema, MakeMaskedElementRows(fields));
+    // Ascending element ids form one run per doc; the mask selects part of a
+    // run, a whole run, and none of a run.
+    const auto ascending = AllRows();
+    const std::vector<std::pair<std::vector<int32_t>, std::string>> cases{
+        {kOffsets, kOffsetMask},
+        {ascending,
+         "101"
+         "110"
+         "011"
+         "000"
+         "111"
+         "010"}};
+    for (const SegmentInternalInterface* segment :
+         {static_cast<const SegmentInternalInterface*>(growing.get()),
+          static_cast<const SegmentInternalInterface*>(sealed.get())}) {
+        SCOPED_TRACE(segment->type() == SegmentType::Growing ? "growing"
+                                                             : "sealed");
+        for (const auto& [elements, mask_bits] : cases) {
+            exec::OffsetVector offsets(elements.begin(), elements.end());
+            const auto mask = milvus::test::BitmapFromString(mask_bits);
+            milvus::test::ExpectSelectedMatchUnmasked(
+                milvus::test::EvalExprWithBitmapInput(
+                    expr, segment, kMaskedDocs, mask, &offsets),
+                milvus::test::EvalExprWithBitmapInput(
+                    expr, segment, kMaskedDocs, {}, &offsets),
+                mask,
+                elements,
+                never_null,
+                false);
+        }
+    }
+}
+
+TEST(BinaryArithBitmapInputTest, ElementLevelIndexOffsetsSkipExcludedLookups) {
+    using milvus::test::masked_layout::kRows;
+    const auto fields = MakeMaskedElementSchema();
+    // The expression reads the nested index, so only the poisoned index holds
+    // the poison elements; both segments load the same clean rows.
+    const auto rows = MakeMaskedElementRows(fields);
+    auto make_segment = [&](bool poisoned, std::atomic<int64_t>* lookups) {
+        const auto elements = MaskedElementValues(poisoned);
+        auto segment = CreateSealedWithFieldDataLoaded(fields.schema, rows);
+        auto nested_index =
+            BuildTestScalarIndex<int64_t>(index::families::kSort,
+                                          kRows,
+                                          elements.data(),
+                                          nullptr,
+                                          {{"nested", true},
+                                           {"field_type", DataType::ARRAY},
+                                           {"element_type", DataType::INT64}});
+        LoadIndexInfo load_index_info{};
+        load_index_info.field_id = fields.array.get();
+        load_index_info.field_type = DataType::ARRAY;
+        load_index_info.element_type = DataType::INT64;
+        load_index_info.index_params["index_type"] = index::ASCENDING_SORT;
+        SetTestIndexMetadata(
+            load_index_info, *nested_index, index::families::kSort);
+        load_index_info.index =
+            CreateTestIndex("masked-nested", std::move(nested_index));
+        if (lookups != nullptr) {
+            load_index_info.index =
+                std::make_shared<CountingScalarIndex<int64_t>>(
+                    std::move(load_index_info.index), *lookups);
+        }
+        segment->LoadIndex(load_index_info);
+        return segment;
+    };
+
+    const auto expr = MakeMaskedElementDiv(fields);
+    std::atomic<int64_t> lookups{0};
+    auto clean = make_segment(false, nullptr);
+    auto poisoned = make_segment(true, &lookups);
+    milvus::test::ExpectOffsetBitmapInput(
+        expr,
+        clean.get(),
+        poisoned.get(),
+        kMaskedDocs,
+        &lookups,
+        [](int32_t) { return false; },
+        true);
 }
