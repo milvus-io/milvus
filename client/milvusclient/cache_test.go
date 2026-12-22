@@ -165,6 +165,8 @@ func TestCollectionCacheWriteTs(t *testing.T) {
 		// hammer CopyWriteTs against a concurrent monotonic updater
 		var wg sync.WaitGroup
 		stop := make(chan struct{})
+		firstUpdate := make(chan struct{})
+		signalFirstUpdate := sync.OnceFunc(func() { close(firstUpdate) })
 		for i := 0; i < 4; i++ {
 			wg.Add(1)
 			go func(n uint64) {
@@ -175,10 +177,13 @@ func TestCollectionCacheWriteTs(t *testing.T) {
 						return
 					default:
 						cache.UpdateWriteTs(keyA, n)
+						signalFirstUpdate()
 					}
 				}
 			}(uint64(1000 + i))
 		}
+		// The copy loop can finish before any updater runs when GOMAXPROCS is 1.
+		<-firstUpdate
 		for i := 0; i < 1000; i++ {
 			cache.CopyWriteTs(keyA, aliasKey)
 		}
