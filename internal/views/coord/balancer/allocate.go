@@ -71,8 +71,8 @@ func allocate(p *planningContext, shardID qviews.ShardID, baseRows map[int64]int
 	}
 	for _, segment := range entries {
 		if node, exists := original[segment.SegmentID]; exists && eligible[node] {
-			if !optional && ctx.capacity != nil && !ctx.reusable[segment.SegmentID][node] {
-				if blocked, _, _ := ctx.capacity.state(segment.SegmentID, node); blocked {
+			if !optional && ctx.capacity != nil {
+				if blocked, selfFailed, _, _ := ctx.capacity.state(segment.SegmentID, node); blocked && selfFailed {
 					continue
 				}
 			}
@@ -107,8 +107,8 @@ func allocate(p *planningContext, shardID qviews.ShardID, baseRows map[int64]int
 			bestRisk := 0.0
 			for _, node := range ctx.nodes {
 				gain, _ := ctx.evaluate([]*SegmentDataView{segment}, node)
-				blocked, risk, failure := ctx.capacity.state(segment.SegmentID, node)
-				if ctx.reusable[segment.SegmentID][node] {
+				blocked, selfFailed, risk, failure := ctx.capacity.state(segment.SegmentID, node)
+				if !selfFailed && ctx.reusable[segment.SegmentID][node] {
 					blocked, risk = false, 0
 				}
 				better := !selected || (bestBlocked && !blocked)

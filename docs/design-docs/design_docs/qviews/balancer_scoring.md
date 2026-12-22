@@ -396,8 +396,12 @@ w = ceil(relevantWatermark / 5) * 5
 pressureCost(w) = w / max(5, 100 - w)
 ```
 
-Existing legal placements and compatible ready copies remain retained. For
-missing required placements, prefer unblocked candidates, then lower pressure,
+An active failure for the exact load on a node takes precedence over that
+node's reuse evidence, including when the manifest version is zero or the
+schema changes. A saturated serving node retains its placement if only other
+nodes reported failures. Failure history expires independently on each node.
+
+For missing required placements, prefer unblocked candidates, then lower pressure,
 then the existing logical-load marginal gain. A rejected node becomes unblocked
 when its own rejected dimension drops at least five percentage points from the
 sample observed with the failure, or a one-minute probe interval expires. A

@@ -70,6 +70,50 @@ func TestCapacityFailurePlacement(t *testing.T) {
 	testCapacityFailurePlacement(t, viewpb.SegmentPerparingFailure_ResourceReservationFailed)
 }
 
+func TestCapacityFailureOverridesServingReuse(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		manifest int64
+		schema   int32
+		reason   viewpb.SegmentPerparingFailure_Reason
+	}{
+		{"StorageV2", 0, 0, viewpb.SegmentPerparingFailure_MemoryLimitExceeded},
+		{"StorageV3 schema advance", 7, 1, viewpb.SegmentPerparingFailure_UnsupportedCapability},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := replicaCache(1, 2)
+			id := cacheShard(1, 10)
+			data := cacheData(1, id.VChannel, 100)
+			data.SchemaVersion = tc.schema
+			data.Shards[0].SegmentsBySize[0].ManifestVersion = tc.manifest
+			c.PublishDataView(1, data)
+			stats := upStats(data.DataVersion, placement(1000, 1, 1, coordview.SegmentStateUp))
+			key := coordview.FailureKey(1, 1000, tc.manifest, tc.schema, stats.UpLoadInfoVersion, data.DataVersion)
+			stats.FailedResources = map[int64]map[coordview.FailedResourceKey]coordview.ResourceFailure{
+				1: {key: {Reason: tc.reason, Version: *ver(1, 0, 2)}},
+			}
+			c.PublishShard(id, stats)
+			p := newPlanningContext(c)
+			p.targets[id.ReplicaID] = []int64{1, 2}
+			entries := p.DataViewForShard(id).SegmentsBySize
+			ctx := newAllocationContext(p, id, nil, entries, 0)
+			require.True(t, ctx.reusable[1000][1], "the old Up matches the coarse resource key")
+
+			t.Run("mandatory", func(t *testing.T) {
+				result := allocate(p, id, nil, false)
+				require.NotNil(t, result)
+				require.EqualValues(t, 2, result.assignments[1000])
+			})
+			t.Run("optional return", func(t *testing.T) {
+				ctx.capacity = newCapacityPlacement(p, id, ctx.segments, stats.FailedResources)
+				ctx.assign(entries, 2)
+				_, allowed := ctx.capacityCost(entries, 1)
+				require.False(t, allowed)
+			})
+		})
+	}
+}
+
 func TestCapacityFailuresMoveTogetherAndRetainReadySibling(t *testing.T) {
 	registry := emptyRegistry(t, func(_ context.Context, group syncer.SyncGroup) error {
 		for node, views := range group.ViewsByNode {

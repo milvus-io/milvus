@@ -73,6 +73,26 @@ func TestCapacityWatermarksOptionalRecoveryAndHysteresis(t *testing.T) {
 	require.Contains(t, plan.Prepares, id)
 }
 
+func TestCapacityWatermarksRetainServingNodeAfterDataAdvance(t *testing.T) {
+	c := replicaCache(1, 3)
+	id := cacheShard(1, 10)
+	data := cacheData(1, id.VChannel, 100)
+	data.DataVersion.StreamingVersion = 2
+	c.PublishDataView(1, data)
+	stats := upStats(qviews.DataVersion{StreamingVersion: 1}, placement(1000, 1, 1, coordview.SegmentStateUp))
+	key := coordview.FailureKey(1, 1000, 0, 0, stats.UpLoadInfoVersion, data.DataVersion)
+	stats.FailedResources = map[int64]map[coordview.FailedResourceKey]coordview.ResourceFailure{
+		2: {key: {Reason: viewpb.SegmentPerparingFailure_MemoryLimitExceeded, Version: *ver(2, 0, 1)}},
+	}
+	c.PublishShard(id, stats)
+	store := resourcewatermark.New()
+	store.Start(1)(&viewpb.NodeResourceWatermarks{Memory: 100})
+	store.Start(3)(&viewpb.NodeResourceWatermarks{Memory: 0})
+	plan := NewDefaultBalancePolicy(WithResourceWatermarks(store)).Plan(c, []qviews.ShardID{id})
+	require.Contains(t, plan.Prepares, id)
+	require.EqualValues(t, 1, assignmentsFromBuilder(plan.Prepares[id])[1000])
+}
+
 func TestCapacityWatermarksAllSaturatedStillRetry(t *testing.T) {
 	c := replicaCache(1, 2)
 	id := cacheShard(1, 10)
@@ -97,8 +117,14 @@ func TestCapacityWatermarksHealthyPathDoesNotReadOrAllocate(t *testing.T) {
 	id := cacheShard(1, 10)
 	p := newPlanningContext(c)
 	p.resourceWatermarks = resourcewatermark.New()
+	entries := p.DataViewForShard(id).SegmentsBySize
+	ctx := newAllocationContext(p, id, nil, entries, 0)
 	require.Zero(t, testing.AllocsPerRun(100, func() {
-		require.Nil(t, newCapacityPlacement(p, id, nil, nil))
+		ctx.capacity = newCapacityPlacement(p, id, ctx.segments, nil)
+		require.Nil(t, ctx.capacity)
+		cost, allowed := ctx.capacityCost(entries, 1)
+		require.True(t, allowed)
+		require.Zero(t, cost)
 	}))
 	require.Nil(t, p.resourceSamples)
 	require.Equal(t, pressureCost(71), pressureCost(74))

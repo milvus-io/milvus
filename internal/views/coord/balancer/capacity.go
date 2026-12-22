@@ -110,16 +110,26 @@ func pressureCost(level float64) float64 {
 	return level / max(capacityRecoveryMargin, 100-level)
 }
 
-func (c *capacityPlacement) state(segment, node int64) (blocked bool, cost float64, version qviews.QueryViewVersion) {
-	failure, failed := c.failures[node][c.keys[segment]]
+// selfFailed distinguishes a rejection of this exact load on this node from
+// pressure considered only because another node rejected the segment.
+func (c *capacityPlacement) state(segment, node int64) (blocked, selfFailed bool, cost float64, version qviews.QueryViewVersion) {
+	key, tracked := c.keys[segment]
+	if !tracked {
+		return false, false, 0, version
+	}
+	failure, failed := c.failures[node][key]
+	// A fresh failure on another node can keep the key tracked past this TTL.
+	if failed && !failure.ObservedAt.IsZero() && c.planning.priorityNow.Sub(failure.ObservedAt) > coordview.CapacityFailureHistoryTTL {
+		failed = false
+	}
 	if failed && failure.Reason == viewpb.SegmentPerparingFailure_UnsupportedCapability {
 		// Watermark recovery cannot restore a missing capability. The existing
 		// all-blocked fallback still permits a new placement when no alternative exists.
-		return true, 0, failure.Version
+		return true, true, 0, failure.Version
 	}
 	reason := c.reasons[segment]
 	if reason == 0 {
-		return false, 0, version
+		return false, false, 0, version
 	}
 	sample := c.planning.resourceSample(node)
 	known := !sample.ReceivedAt.IsZero()
@@ -129,9 +139,8 @@ func (c *capacityPlacement) state(segment, node int64) (blocked bool, cost float
 	}
 	cost = pressureCost(level)
 	if !failed {
-		return known && level >= 100, cost, version
+		return known && level >= 100, false, cost, version
 	}
-	version = failure.Version
 	// Fresh feedback can release a rejection before the bounded probe interval.
 	// The dimension is local to this failure, not another node's failure reason.
 	dimension := uint8(3)
@@ -143,7 +152,7 @@ func (c *capacityPlacement) state(segment, node int64) (blocked bool, cost float
 	}
 	recovered := known && !failure.Watermarks.ReceivedAt.IsZero() && pressure(sample, dimension)+capacityRecoveryMargin <= pressure(failure.Watermarks, dimension)
 	probeDue := !failure.ObservedAt.IsZero() && c.planning.priorityNow.Sub(failure.ObservedAt) >= capacityProbeInterval
-	return (known && level >= 100) || (!recovered && !probeDue), cost, version
+	return (known && level >= 100) || (!recovered && !probeDue), true, cost, failure.Version
 }
 
 func (ctx *allocationContext) capacityCost(segments []*SegmentDataView, destination int64) (float64, bool) {
@@ -152,10 +161,13 @@ func (ctx *allocationContext) capacityCost(segments []*SegmentDataView, destinat
 	}
 	var cost float64
 	for _, segment := range segments {
-		if ctx.assignments[segment.SegmentID] == destination || ctx.reusable[segment.SegmentID][destination] {
+		if ctx.assignments[segment.SegmentID] == destination {
 			continue
 		}
-		blocked, risk, _ := ctx.capacity.state(segment.SegmentID, destination)
+		blocked, selfFailed, risk, _ := ctx.capacity.state(segment.SegmentID, destination)
+		if !selfFailed && ctx.reusable[segment.SegmentID][destination] {
+			continue
+		}
 		if blocked {
 			return 0, false
 		}

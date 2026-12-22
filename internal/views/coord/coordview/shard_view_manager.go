@@ -540,8 +540,9 @@ func (m *ShardViewManager) addPreparing(ctx context.Context, builder *qviews.Que
 		}
 		return err
 	}
-	if source != nil {
-		// Recover the latest placement without waiting for its failed nodes.
+	if source != nil && m.views[*source].State() != qviews.QueryViewStateUnrecoverable {
+		// Evacuate ineligible nodes immediately. A reported preparation failure
+		// keeps its deadline even if the retry rotates to a different node.
 		m.prepareBackoff.notBefore = time.Time{}
 	}
 	qv := m.nextQueryVersion(newDV)

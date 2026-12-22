@@ -5,6 +5,7 @@ import (
 	"net"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -27,6 +28,29 @@ type watermarkDiscoveryClient struct{ *mockViewSyncClient }
 
 func (*watermarkDiscoveryClient) QueryNodes(context.Context) ([]qviews.QueryNode, error) {
 	panic("patch with mockey")
+}
+
+func TestResourceWatermarksRegisterBeforeInitialDiscovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := &watermarkDiscoveryClient{newMockViewSyncClient()}
+		var register func(*mockViewSyncClient, func())
+		defer mockey.Mock((*mockViewSyncClient).RegisterNodeChangedNotifier).Origin(&register).
+			To(func(c *mockViewSyncClient, notify func()) {
+				// Let any prematurely started watcher finish its initial discovery.
+				synctest.Wait()
+				register(c, notify)
+			}).Build().UnPatch()
+		var registered []bool
+		defer mockey.Mock((*watermarkDiscoveryClient).QueryNodes).
+			To(func(c *watermarkDiscoveryClient, _ context.Context) ([]qviews.QueryNode, error) {
+				registered = append(registered, len(c.notifiers) > 0)
+				return nil, nil
+			}).Build().UnPatch()
+		rs := NewReliableSyncer(client, nil, nil, WithResourceWatermarks(resourcewatermark.New()))
+		defer rs.Close()
+		synctest.Wait()
+		require.Equal(t, []bool{true}, registered)
+	})
 }
 
 func TestResourceWatermarksIdleQNAndReconnect(t *testing.T) {

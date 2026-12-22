@@ -56,9 +56,10 @@ func NewReliableSyncer(client ViewSyncClient, feedbackHandler ViewFeedbackHandle
 			s.resumableSyncers[node.Key()] = newResumableSyncer(s.ctx, node, s.client, s.feedbackHandler, s.resourceWatermarks)
 		}
 	}
+	// Queue removals that race with the watcher's initial QueryNodes snapshot.
+	client.RegisterNodeChangedNotifier(s.notifyNodeChanged)
 	s.drainWG.Add(1)
 	go s.watchNodeChanged()
-	client.RegisterNodeChangedNotifier(s.notifyNodeChanged)
 	return s
 }
 

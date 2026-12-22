@@ -431,8 +431,9 @@ While a preparation exists, dirty events carry the manager's publication
 `notBefore`. Pending-event merging uses the latest event's deadline, not the
 maximum deadline. Explicit Release clears it. A QueryNode-loss callback affecting
 preparation, replacement of a Preparing target with a different QN set, and
-published-schema placement recovery also clear the deadline to
-avoid delaying availability recovery, without erasing failure history.
+published-schema evacuation of a Preparing, Ready or Up view also clear the
+deadline without erasing failure history. Published-schema retries after a
+reported Unrecoverable preparation keep the deadline even when switching QNs.
 
 DirtyViewFlushScheduler keeps a future-dated shard lane pending and schedules
 one cancellable wake task for it. The wake task returns
