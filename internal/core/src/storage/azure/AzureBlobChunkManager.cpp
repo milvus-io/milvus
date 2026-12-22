@@ -288,4 +288,3 @@ AzureBlobChunkManager::ListObjects(const std::string& bucket_name,
 }
 
 }  // namespace azure
-
