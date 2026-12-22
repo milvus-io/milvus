@@ -49,7 +49,7 @@
 #include "common/OpContext.h"
 #include "common/QueryInfo.h"
 #include "common/QueryResult.h"
-#include "common/Tracer.h"
+#include "common/StorageTrace.h"
 #include "common/Types.h"
 #include "common/Utils.h"
 #include "common/common_type_c.h"
@@ -70,7 +70,6 @@
 #include "monitor/scope_metric.h"
 #include "monitor/QueryMetrics.h"
 #include "nlohmann/json.hpp"
-#include "opentelemetry/trace/span.h"
 #include "pb/schema.pb.h"
 #include "pb/segcore.pb.h"
 #include "prometheus/histogram.h"
@@ -645,18 +644,18 @@ SegmentLoad(CTraceContext c_trace,
     try {
         auto segment =
             static_cast<milvus::segcore::SegmentInterface*>(c_segment);
-        auto trace_ctx = milvus::tracer::TraceContext{
-            c_trace.traceID, c_trace.spanID, c_trace.traceFlags};
+        milvus::tracer::StorageTrace trace(
+            "SegCoreLoad", milvus::tracer::CopyTraceContext(c_trace));
 
         if (source) {
             // Create OpContext with cancellation token from source
             auto cancellation_source =
                 static_cast<folly::CancellationSource*>(source);
             milvus::OpContext op_ctx(cancellation_source->getToken());
-            segment->Load(trace_ctx, &op_ctx);
+            segment->Load(trace.Context(), &op_ctx);
         } else {
             // No cancellation source
-            segment->Load(trace_ctx, nullptr);
+            segment->Load(trace.Context(), nullptr);
         }
 
         return milvus::SuccessCStatus();
@@ -672,13 +671,12 @@ AsyncSegmentLoad(CTraceContext c_trace, CSegmentInterface c_segment) {
     auto future = milvus::futures::Future<bool>::async(
         milvus::futures::getLoadCPUExecutor(),
         milvus::futures::ExecutePriority::NORMAL,
-        [c_trace, segment, sequence_id](
-            folly::CancellationToken cancel_token) -> bool* {
-            auto trace_ctx = milvus::tracer::TraceContext{
-                c_trace.traceID, c_trace.spanID, c_trace.traceFlags};
-
+        [parent = milvus::tracer::CopyTraceContext(c_trace),
+         segment,
+         sequence_id](folly::CancellationToken cancel_token) -> bool* {
+            milvus::tracer::StorageTrace trace("SegCoreLoad", parent);
             milvus::OpContext op_ctx(cancel_token, sequence_id);
-            segment->Load(trace_ctx, &op_ctx);
+            segment->Load(trace.Context(), &op_ctx);
 
             return nullptr;
         },
@@ -852,7 +850,7 @@ AsyncSearch(CTraceContext c_trace,
     auto future = milvus::futures::Future<milvus::SearchResult>::async(
         milvus::futures::getSearchCPUExecutor(),
         milvus::futures::ExecutePriority::HIGH,
-        [c_trace,
+        [parent = milvus::tracer::CopyTraceContext(c_trace),
          segment,
          plan,
          phg_ptr,
@@ -862,11 +860,7 @@ AsyncSearch(CTraceContext c_trace,
          entity_ttl_physical_time_us,
          filter_only,
          enable_expr_cache](folly::CancellationToken cancel_token) {
-            milvus::tracer::TraceContext trace_ctx{
-                c_trace.traceID, c_trace.spanID, c_trace.traceFlags};
-
-            auto span = milvus::tracer::StartSpan("SegCoreSearch", &trace_ctx);
-            milvus::tracer::SetRootSpan(span);
+            milvus::tracer::StorageTrace trace("SegCoreSearch", parent);
             AssertInfo(phg_ptr != nullptr && !phg_ptr->empty(),
                        "search requires non-empty placeholder group");
             const int64_t num_queries = milvus::query::GetNumOfQueries(phg_ptr);
@@ -907,6 +901,10 @@ AsyncSearch(CTraceContext c_trace,
             } else {
                 milvus::monitor::QueryStageTimer search_timer(
                     milvus::monitor::QueryStage::SearchExecute);
+                // Knowhere treats non-null IDs as present, even the zero IDs
+                // used by StorageTrace to mask an inherited parent.
+                const auto* trace_ctx =
+                    parent.HasValue() ? &trace.Context() : nullptr;
                 search_result = internal_segment->SearchWithSnapshot(
                     snapshot,
                     plan,
@@ -918,8 +916,8 @@ AsyncSearch(CTraceContext c_trace,
                     entity_ttl_physical_time_us,
                     filter_only,
                     enable_expr_cache,
-                    span,
-                    &trace_ctx);
+                    trace.Span(),
+                    trace_ctx);
             }
             search_result->read_lease_ = std::move(read_lease);
             if (!filter_only &&
@@ -929,8 +927,6 @@ AsyncSearch(CTraceContext c_trace,
                     dis *= -1;
                 }
             }
-            span->End();
-            milvus::tracer::CloseRootSpan();
 
             return search_result.release();
         });
@@ -979,7 +975,7 @@ AsyncRetrieve(CTraceContext c_trace,
     auto future = milvus::futures::Future<CRetrieveResult>::async(
         milvus::futures::getSearchCPUExecutor(),
         milvus::futures::ExecutePriority::HIGH,
-        [c_trace,
+        [parent = milvus::tracer::CopyTraceContext(c_trace),
          segment,
          plan,
          timestamp,
@@ -988,9 +984,7 @@ AsyncRetrieve(CTraceContext c_trace,
          consistency_level,
          collection_ttl,
          entity_ttl_physical_time_us](folly::CancellationToken cancel_token) {
-            auto trace_ctx = milvus::tracer::TraceContext{
-                c_trace.traceID, c_trace.spanID, c_trace.traceFlags};
-            milvus::tracer::AutoSpan span("SegCoreRetrieve", &trace_ctx, true);
+            milvus::tracer::StorageTrace trace("SegCoreRetrieve", parent);
 
             milvus::OpContext op_ctx(cancel_token);
             op_ctx.runtime_load_priority =
@@ -1007,7 +1001,7 @@ AsyncRetrieve(CTraceContext c_trace,
 
             auto retrieve_result = internal_segment->RetrieveWithSnapshot(
                 snapshot,
-                &trace_ctx,
+                &trace.Context(),
                 plan,
                 timestamp,
                 limit_size,
@@ -1559,7 +1553,7 @@ AsyncRetrieveAsArrow(CTraceContext c_trace,
     auto future = milvus::futures::Future<CRetrieveArrowResult>::async(
         milvus::futures::getSearchCPUExecutor(),
         milvus::futures::ExecutePriority::HIGH,
-        [c_trace,
+        [parent = milvus::tracer::CopyTraceContext(c_trace),
          segment,
          plan,
          timestamp,
@@ -1567,10 +1561,8 @@ AsyncRetrieveAsArrow(CTraceContext c_trace,
          consistency_level,
          collection_ttl,
          entity_ttl_physical_time_us](folly::CancellationToken cancel_token) {
-            auto trace_ctx = milvus::tracer::TraceContext{
-                c_trace.traceID, c_trace.spanID, c_trace.traceFlags};
-            milvus::tracer::AutoSpan span(
-                "SegCoreRetrieveAsArrow", &trace_ctx, true);
+            milvus::tracer::StorageTrace trace("SegCoreRetrieveAsArrow",
+                                               parent);
 
             milvus::OpContext op_ctx(cancel_token);
             op_ctx.runtime_load_priority =
@@ -1589,7 +1581,7 @@ AsyncRetrieveAsArrow(CTraceContext c_trace,
             // ignores this flag and returns only offsets and scalar stats.
             auto results = internal_segment->RetrieveWithSnapshot(
                 snapshot,
-                &trace_ctx,
+                &trace.Context(),
                 plan,
                 timestamp,
                 limit_size,
@@ -1751,12 +1743,14 @@ AsyncRetrieveByOffsetsImpl(CTraceContext c_trace,
     auto future = milvus::futures::Future<Result>::async(
         milvus::futures::getSearchCPUExecutor(),
         milvus::futures::ExecutePriority::HIGH,
-        [c_trace, segment, plan, offsets, len, identity_take_allowed](
-            folly::CancellationToken cancel_token) {
-            auto trace_ctx = milvus::tracer::TraceContext{
-                c_trace.traceID, c_trace.spanID, c_trace.traceFlags};
-            milvus::tracer::AutoSpan span(
-                "SegCoreRetrieveByOffsets", &trace_ctx, true);
+        [parent = milvus::tracer::CopyTraceContext(c_trace),
+         segment,
+         plan,
+         offsets,
+         len,
+         identity_take_allowed](folly::CancellationToken cancel_token) {
+            milvus::tracer::StorageTrace trace("SegCoreRetrieveByOffsets",
+                                               parent);
 
             milvus::OpContext op_ctx(cancel_token);
             op_ctx.runtime_load_priority =
@@ -1775,14 +1769,14 @@ AsyncRetrieveByOffsetsImpl(CTraceContext c_trace,
                 identities_only
                     ? internal_segment->RetrieveIdentitiesByOffsetsWithSnapshot(
                           snapshot,
-                          &trace_ctx,
+                          &trace.Context(),
                           plan,
                           offsets,
                           len,
                           identity_take_allowed,
                           cancel_token)
                     : internal_segment->RetrieveWithSnapshot(snapshot,
-                                                             &trace_ctx,
+                                                             &trace.Context(),
                                                              plan,
                                                              offsets,
                                                              len,
