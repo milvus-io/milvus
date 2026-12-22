@@ -18,6 +18,8 @@ package compactor
 
 import (
 	"context"
+	"os"
+	"path"
 	"testing"
 	"time"
 
@@ -34,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/mocks/flushcommon/mock_util"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -479,6 +482,61 @@ func (s *MultiSegmentWriterSuite) TestWriteRotatesOnMaxRows() {
 		writer.SetSegmentMaxRows(0)
 		s.Equal([]int64{1000}, write(writer, 1000))
 	})
+}
+
+func (s *MultiSegmentWriterSuite) TestVoeFollowsOutputSegments() {
+	schema := s.genSimpleSchema()
+	schema.Fields[3].Nullable = true
+	s.params.StorageVersion = storage.StorageV3
+	cfg := s.params.StorageConfig
+	cfg.RootPath = s.T().TempDir()
+	newWriter := func() *MultiSegmentWriter {
+		w, err := NewMultiSegmentWriter(context.Background(), s.mockBinlogIO,
+			NewCompactionAllocator(s.mockAlloc, s.mockAlloc), 1<<20, schema, s.params,
+			1000, s.partitionID, s.collectionID, s.channel, s.batchSize,
+			storage.WithStorageConfig(cfg), storage.WithWriterFormat("parquet"))
+		s.Require().NoError(err)
+		w.SetSegmentMaxRows(3)
+		return w
+	}
+	var values []*storage.Value
+	for i := range 5 {
+		v := s.genTestValue(int64(i))
+		if i%2 == 1 {
+			v.Value.(map[int64]interface{})[101] = nil
+		}
+		values = append(values, v)
+	}
+	record, err := storage.ValueSerializer(values, schema)
+	s.Require().NoError(err)
+	defer record.Release()
+	w := newWriter()
+	s.Require().NoError(w.Write(record))
+	s.Require().NoError(w.Close())
+	segments := w.GetCompactionSegments()
+	s.Require().Len(segments, 2)
+	for i, expected := range []byte{0b101, 0b10} {
+		segment := segments[i]
+		s.Equal([]int64{3, 2}[i], segment.GetNumOfRows())
+		groups, err := packed.GetManifestVoeGroups(segment.GetManifest(), cfg)
+		s.Require().NoError(err)
+		s.Require().Len(groups, 1)
+		s.Equal([]int64{101}, groups[0].Fields)
+		s.Require().Len(groups[0].Files, 1)
+		b, err := os.ReadFile(groups[0].Files[0])
+		s.Require().NoError(err)
+		s.Require().Greater(len(b), 8)
+		s.Equal(expected, b[8])
+	}
+
+	w = newWriter()
+	w.SetSegmentMaxRows(0)
+	s.Require().NoError(w.Write(record))
+	base := storage.SegmentManifestBasePath(cfg.RootPath, s.collectionID, s.partitionID, w.currentSegmentID)
+	s.Require().NoError(os.MkdirAll(base, 0o700))
+	s.Require().NoError(os.WriteFile(path.Join(base, "_voe"), nil, 0o600))
+	s.Error(w.Close())
+	s.Empty(w.GetCompactionSegments())
 }
 
 func (s *MultiSegmentWriterSuite) TestSegmentRotation() {

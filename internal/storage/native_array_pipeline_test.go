@@ -151,7 +151,7 @@ func w6bPipelineInsertMsg(t *testing.T) *msgstream.InsertMsg {
 	}
 	nestedInts := &schemapb.ScalarField{Data: &schemapb.ScalarField_ArrayData{ArrayData: &schemapb.ArrayArray{
 		ElementType: schemapb.DataType_Int32,
-		Data:        []*schemapb.ScalarField{intRow(1, 2), intRow()},
+		Data:        []*schemapb.ScalarField{intRow(1, 2), intRow(), intRow(3)},
 	}}}
 	nullableVectors := vectorRow(1, 2, 3, 4)
 	nullableVectors.ValidData = []bool{true, false, true}
@@ -178,7 +178,7 @@ func w6bPipelineInsertMsg(t *testing.T) *msgstream.InsertMsg {
 				{Data: &schemapb.ScalarField_ArrayData{ArrayData: &schemapb.ArrayArray{ElementType: schemapb.DataType_Int32}}},
 			}, validRows),
 			w6bVectorArrayFieldData(w6bVectorFieldID, []*schemapb.VectorField{nullableVectors, nullVector, vectorRow()}, validRows),
-			w6bVectorArrayFieldData(w6bOldVectorID, []*schemapb.VectorField{vectorRow(5, 6, 7, 8), nullVector, vectorRow()}, validRows),
+			w6bVectorArrayFieldData(w6bOldVectorID, []*schemapb.VectorField{vectorRow(5, 6, 7, 8, 9, 10), nullVector, vectorRow()}, validRows),
 		},
 	}}
 	return msg

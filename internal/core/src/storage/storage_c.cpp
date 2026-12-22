@@ -27,6 +27,8 @@
 #include "common/init_c.h"
 #include "monitor/scope_metric.h"
 #include "storage/FileWriter.h"
+#include "storage/StatusToErrorCode.h"
+#include "storage/VoeStream.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/LocalChunkManager.h"
 #include "storage/LocalChunkManagerSingleton.h"
@@ -41,6 +43,42 @@
 #include "storage/loon_ffi/property_singleton.h"
 #include "storage/loon_ffi/util.h"
 #include "milvus-storage/thread_pool.h"
+
+CStatus
+WriteVoeFile(CStorageConfig config,
+             const char* path,
+             const CPluginContext* plugin,
+             size_t num_streams,
+             const CVoeStream* streams) {
+    using namespace milvus;
+    using namespace milvus::storage;
+    try {
+        AssertInfo(path && *path && streams && num_streams,
+                   "Missing VOE file inputs");
+        AssertInfo(!plugin || plugin->key, "Missing VOE writer keyset");
+        auto fs = GetArrowFileSystem(MakeStorageProperties(config));
+        if (!fs.ok()) {
+            ThrowInfo(ArrowStatusToErrorCode(fs),
+                      "Open VOE filesystem: {}",
+                      fs.status().ToString());
+        }
+        std::vector<VoeFileWriter::Input> inputs;
+        inputs.reserve(num_streams);
+        for (size_t i = 0; i < num_streams; ++i) {
+            const auto& stream = streams[i];
+            inputs.push_back(
+                {VoeStream::Key(
+                     stream.field_id, stream.depth, stream.offsets != nullptr),
+                 stream.positions,
+                 stream.bitmap,
+                 stream.offsets,
+                 stream.begin});
+        }
+        VoeFileWriter::Write(*fs, path, plugin, inputs);
+        return SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
 
 CStatus
 GetLocalUsedSize(const char* c_dir, int64_t* size) {

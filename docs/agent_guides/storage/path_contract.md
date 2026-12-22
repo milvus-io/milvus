@@ -97,6 +97,12 @@ revoke or replace affected fields in the same transaction as the data change.
 Spark backfill revokes coverage for replaced fields even when the row count
 stays the same.
 
+Sort, Mix, MergeSort, clustering and full schema rewrites build fresh
+streams in final row order for each complete Storage V3 output segment.
+Data, statistics and VOE groups share one manifest transaction. Growing
+segments append rows before VOE exists. Retries use fresh file names and
+can leave unreferenced files under a live segment prefix until cleanup.
+
 ## Manifest index artifacts
 
 When `dataCoord.index.writeSegmentIndexToManifest` is enabled, new StorageV3

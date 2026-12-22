@@ -13,16 +13,77 @@ package packed
 /*
 #cgo pkg-config: milvus_core milvus-storage
 #include <stdlib.h>
+#include "storage/storage_c.h"
 #include "milvus-storage/ffi_c.h"
 */
 import "C"
 
 import (
+	"runtime"
 	"unsafe"
 
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+// A stream owns either packed validity bits or absolute int64 boundaries.
+// Depth counts anonymous Array items since the last named field.
+type VoeStream struct {
+	FieldID  int64
+	Depth    int
+	Begin    int64
+	BitCount int
+	Bitmap   []byte
+	Offsets  []int64
+}
+
+func (s *VoeStream) Bytes() int {
+	return len(s.Bitmap) + 8*len(s.Offsets)
+}
+
+// WriteVoeFile borrows stream ranges until the synchronous native call returns.
+func WriteVoeFile(config *indexpb.StorageConfig, plugin *indexcgopb.StoragePluginContext, file string, streams []*VoeStream) error {
+	if len(streams) == 0 {
+		return merr.WrapErrServiceInternalMsg("empty VOE file input")
+	}
+	input := make([]C.CVoeStream, len(streams))
+	var pins runtime.Pinner
+	defer pins.Unpin()
+	for i, stream := range streams {
+		if stream == nil || stream.Depth < 0 || stream.Begin < 0 {
+			return merr.WrapErrServiceInternalMsg("invalid VOE stream %d", i)
+		}
+		dst := &input[i]
+		dst.field_id = C.int64_t(stream.FieldID)
+		dst.depth = C.size_t(stream.Depth)
+		dst.begin = C.int64_t(stream.Begin)
+		switch {
+		case len(stream.Offsets) > 0 && len(stream.Bitmap) == 0 && stream.BitCount == 0:
+			pins.Pin(&stream.Offsets[0])
+			dst.offsets = (*C.int64_t)(unsafe.Pointer(&stream.Offsets[0]))
+			dst.positions = C.int64_t(len(stream.Offsets))
+		case len(stream.Offsets) == 0 && stream.BitCount > 0 && len(stream.Bitmap) == (stream.BitCount-1)/8+1:
+			pins.Pin(&stream.Bitmap[0])
+			dst.bitmap = (*C.uint8_t)(unsafe.Pointer(&stream.Bitmap[0]))
+			dst.positions = C.int64_t(stream.BitCount)
+		default:
+			return merr.WrapErrServiceInternalMsg("invalid VOE payload for field %d depth %d", stream.FieldID, stream.Depth)
+		}
+	}
+	cfg := GetCStorageConfig(config)
+	defer DeleteCStorageConfig(cfg)
+	name := C.CString(file)
+	defer C.free(unsafe.Pointer(name))
+	var context *C.CPluginContext
+	if plugin != nil {
+		key := C.CString(plugin.GetEncryptionKey())
+		defer C.free(unsafe.Pointer(key))
+		context = &C.CPluginContext{ez_id: C.int64_t(plugin.GetEncryptionZoneId()), collection_id: C.int64_t(plugin.GetCollectionId()), key: key}
+	}
+	status := C.WriteVoeFile(cfg, name, context, C.size_t(len(input)), &input[0])
+	return ConsumeCStatusIntoError(&status)
+}
 
 // VoeGroup lists the fields still covered by its files in this manifest.
 // Retracting its last field leaves the assigned ordinal with empty lists.

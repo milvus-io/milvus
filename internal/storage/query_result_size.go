@@ -145,7 +145,7 @@ func addResultScalar(total *uint64, kind schemapb.DataType, data *schemapb.Scala
 		}
 		return addResultValues(total, len(rows), valid, 0, func(i int) (uint64, bool) {
 			var size datapb.FieldLogicalSize
-			ok := element.addProtoElements(&size, rows[i])
+			ok := element.addProtoElements(&size, rows[i], nil)
 			return size.PayloadBytes, ok
 		})
 	}

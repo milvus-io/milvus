@@ -357,6 +357,16 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.Sorte
 		log.Warn(ctx, "sort failed", mlog.Err(err))
 		return nil, err
 	}
+	if numValidRows != int(numRows)-entityFilter.GetDeletedCount()-entityFilter.GetExpiredCount() {
+		log.Warn(ctx, "unexpected row count after sort compaction",
+			mlog.Int64("target segmentID", targetSegmentID),
+			mlog.Int64("old rows", numRows),
+			mlog.Int("valid rows", numValidRows),
+			mlog.Int("deleted rows", entityFilter.GetDeletedCount()),
+			mlog.Int("expired rows", entityFilter.GetExpiredCount()))
+		return nil, merr.WrapErrServiceInternal("unexpected row count")
+	}
+
 	if sortTimings == nil {
 		sortTimings = &storage.SortTimings{}
 	}
@@ -413,16 +423,6 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.Sorte
 	compressCost := time.Since(phaseStart)
 
 	debug.FreeOSMemory()
-
-	if numValidRows != int(numRows)-entityFilter.GetDeletedCount()-entityFilter.GetExpiredCount() {
-		log.Warn(ctx, "unexpected row count after sort compaction",
-			mlog.Int64("target segmentID", targetSegmentID),
-			mlog.Int64("old rows", numRows),
-			mlog.Int("valid rows", numValidRows),
-			mlog.Int("deleted rows", entityFilter.GetDeletedCount()),
-			mlog.Int("expired rows", entityFilter.GetExpiredCount()))
-		return nil, merr.WrapErrServiceInternal("unexpected row count")
-	}
 
 	log.Info(ctx, "sort segment end",
 		mlog.Int64("target segmentID", targetSegmentID),
@@ -501,19 +501,13 @@ func (t *sortCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 	defer span.End()
 	if err := t.preCompact(); err != nil {
 		mlog.Warn(t.ctx, "failed to preCompact", mlog.Err(err))
-		return &datapb.CompactionPlanResult{
-			PlanID: t.GetPlanID(),
-			State:  datapb.CompactionTaskState_failed,
-		}, nil
+		return failedCompactionResult(t, err), nil
 	}
 
 	// init LOB compaction context for TEXT columns (if any)
 	if err := t.initLOBCompactionContext(ctx); err != nil {
 		mlog.Warn(ctx, "failed to init LOB compaction context", mlog.Err(err))
-		return &datapb.CompactionPlanResult{
-			PlanID: t.GetPlanID(),
-			State:  datapb.CompactionTaskState_failed,
-		}, nil
+		return failedCompactionResult(t, err), nil
 	}
 
 	compactStart := time.Now()
@@ -534,10 +528,7 @@ func (t *sortCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 	if err != nil {
 		log.Warn(t.ctx, "failed to sort segment",
 			mlog.Err(err))
-		return &datapb.CompactionPlanResult{
-			PlanID: t.GetPlanID(),
-			State:  datapb.CompactionTaskState_failed,
-		}, nil
+		return failedCompactionResult(t, err), nil
 	}
 	sortSegmentCost := time.Since(stepStart)
 	targetSegmentID := res.GetSegments()[0].GetSegmentID()
@@ -553,17 +544,14 @@ func (t *sortCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 	// apply LOB compaction: merge LOB file references to output manifest (REUSE_ALL)
 	if err := t.applyLOBCompaction(ctx, res.GetSegments()); err != nil {
 		log.Warn(t.ctx, "failed to apply LOB compaction", mlog.Err(err))
-		return &datapb.CompactionPlanResult{
-			PlanID: t.GetPlanID(),
-			State:  datapb.CompactionTaskState_failed,
-		}, nil
+		return failedCompactionResult(t, err), nil
 	}
 
 	stepStart = time.Now()
 	indexes := newCompactionTextIndexes(t.cm, t.plan, t.compactionParams, t.collectionID, t.partitionID)
 	if err := indexes.finish(ctx, res.GetSegments()[0], columns); err != nil {
 		log.Warn(ctx, "failed to build text indexes", mlog.FieldSegmentID(targetSegmentID), mlog.Err(err))
-		return &datapb.CompactionPlanResult{PlanID: t.GetPlanID(), State: datapb.CompactionTaskState_failed}, nil
+		return failedCompactionResult(t, err), nil
 	}
 	createTextIndexCost := time.Since(stepStart)
 

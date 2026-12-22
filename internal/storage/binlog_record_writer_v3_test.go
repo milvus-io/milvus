@@ -11,8 +11,14 @@
 package storage
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/json"
+	"math"
+	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -23,6 +29,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
@@ -52,6 +59,443 @@ func TestPackedBinlogRecordWriter_CloseWithoutWrite(t *testing.T) {
 	fields, stats, _, _, _ := w.GetLogs()
 	assert.Empty(t, fields)
 	assert.Nil(t, stats)
+}
+
+func TestSortVoeValidityPublication(t *testing.T) {
+	const pk, val, always, never = int64(100), int64(101), int64(102), int64(103)
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: common.RowIDField, Name: "row_id", DataType: schemapb.DataType_Int64},
+		{FieldID: common.TimeStampField, Name: "ts", DataType: schemapb.DataType_Int64},
+		{FieldID: pk, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: val, Name: "value", DataType: schemapb.DataType_VarChar, Nullable: true},
+		{FieldID: always, Name: "always", DataType: schemapb.DataType_Int64, Nullable: true},
+		{FieldID: never, Name: "never", DataType: schemapb.DataType_Int64, Nullable: true},
+	}}
+	var values []*Value
+	for i, id := range []int64{30, 10, 20, 40} {
+		data := map[FieldID]any{common.RowIDField: id, common.TimeStampField: int64(1), pk: id, val: nil, always: id, never: nil}
+		if i%2 == 1 {
+			data[val] = strconv.FormatInt(id, 10)
+		}
+		values = append(values, &Value{Value: data})
+	}
+	rec, err := ValueSerializer(values, schema)
+	require.NoError(t, err)
+	defer rec.Release()
+	for _, mode := range []string{"sorted", "text_rewrite", "zero_rows", "voe_write_fails", "mid_write", "text_mid_write", "abort"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+			base := SegmentManifestBasePath(cfg.RootPath, 1, 2, 3)
+			outputSchema := schema
+			opts := []RwOption{WithVersion(StorageV3), WithStorageConfig(cfg), WithWriterFormat("parquet")}
+			if mode == "text_rewrite" || mode == "text_mid_write" {
+				outputSchema = proto.Clone(schema).(*schemapb.CollectionSchema)
+				outputSchema.Fields[3].DataType = schemapb.DataType_Text
+				opts = append(opts, WithTextColumnConfigs([]packed.TextColumnConfig{{
+					FieldID: val, LobBasePath: path.Join(SegmentPartitionBasePath(cfg.RootPath, 1, 2), "lobs", "101"),
+					InlineThreshold: 1, MaxLobFileBytes: 1 << 20, FlushThresholdBytes: 1,
+				}}))
+			}
+			w, err := NewBinlogRecordWriter(context.Background(), 1, 2, 3, outputSchema,
+				allocator.NewLocalAllocator(1, 10000), 1024, 4, opts...)
+			require.NoError(t, err)
+			if strings.HasSuffix(mode, "mid_write") {
+				require.NoError(t, os.MkdirAll(base, 0o700))
+				require.NoError(t, os.WriteFile(path.Join(base, "_voe"), nil, 0o600))
+				switch writer := w.(type) {
+				case *PackedManifestRecordWriter:
+					writer.voe.target = 1
+					require.Error(t, writer.Write(rec))
+					require.Nil(t, writer.writer)
+				case *PackedTextManifestRecordWriter:
+					writer.voe.target = 1
+					require.Error(t, writer.Write(rec))
+					require.Nil(t, writer.writer)
+				default:
+					t.Fatalf("unexpected writer %T", writer)
+				}
+				require.NoError(t, w.Close())
+				_, _, _, manifest, _ := w.GetLogs()
+				require.Empty(t, manifest)
+				return
+			}
+			// One output batch per surviving row exercises sub-byte appends.
+			_, _, err = Sort(1, outputSchema, []RecordReader{&oneShotRecordReader{rec: rec}}, w, func(r Record, _, i int) bool {
+				return mode != "zero_rows" && r.Column(pk).(*array.Int64).Value(i) != 20
+			}, []int64{pk}, nil)
+			require.NoError(t, err)
+			if mode == "voe_write_fails" {
+				require.NoError(t, os.MkdirAll(base, 0o700))
+				require.NoError(t, os.WriteFile(path.Join(base, "_voe"), nil, 0o600))
+				require.Error(t, w.Close())
+			} else if mode == "abort" {
+				AbortBinlogWriter(w)
+			} else {
+				require.NoError(t, w.Close())
+			}
+			_, _, _, manifest, _ := w.GetLogs()
+			if mode != "sorted" && mode != "text_rewrite" {
+				require.Empty(t, manifest)
+				matches, globErr := filepath.Glob(path.Join(base, "_metadata", "*.avro"))
+				require.NoError(t, globErr)
+				require.Empty(t, matches)
+				if mode != "voe_write_fails" {
+					require.NoDirExists(t, path.Join(base, "_voe"))
+				}
+				return
+			}
+			groups, err := packed.GetManifestVoeGroups(manifest, cfg)
+			require.NoError(t, err)
+			require.Len(t, groups, 1)
+			require.Zero(t, groups[0].GroupID)
+			require.Equal(t, []int64{val, always, never}, groups[0].Fields)
+			require.Len(t, groups[0].Files, 1)
+			file, err := os.ReadFile(groups[0].Files[0])
+			require.NoError(t, err)
+			require.GreaterOrEqual(t, len(file), 11)
+			require.Equal(t, "MVSIDXV3", string(file[:8]))
+			require.Equal(t, []byte{0x05, 0x07, 0x00}, file[8:11])
+		})
+	}
+}
+
+func TestSortVoeSplitsValidityAcrossFiles(t *testing.T) {
+	const cellBytes = 1 << 20
+	const rows = cellBytes*8 + 1
+	bits := make([]byte, cellBytes+1)
+	bits[0], bits[cellBytes] = 0x80, 1
+	buf := memory.NewBufferBytes(bits)
+	defer buf.Release()
+	data := array.NewData(arrow.FixedWidthTypes.Boolean, rows, []*memory.Buffer{buf, buf}, nil, rows-2, 0)
+	defer data.Release()
+	a := array.NewBooleanData(data)
+	defer a.Release()
+	w, err := newSegmentVoeWriter(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 101, DataType: schemapb.DataType_Bool, Nullable: true},
+	}})
+	require.NoError(t, err)
+	w.base, w.target = t.TempDir(), cellBytes
+	w.config = &indexpb.StorageConfig{StorageType: "local", RootPath: w.base}
+	require.NoError(t, w.Append(&compositeRecord{index: map[FieldID]int16{101: 0}, recs: []arrow.Array{a}}))
+	require.Len(t, w.files, 1)
+	require.Equal(t, 1, w.used)
+	groups, err := w.Flush(rows)
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+	require.Equal(t, []int64{101}, groups[0].Fields)
+	require.Len(t, groups[0].Files, 2)
+	for i, file := range groups[0].Files {
+		require.Equal(t, path.Join(w.base, "_voe"), path.Dir(file))
+		require.Empty(t, path.Ext(file))
+		raw, err := os.ReadFile(file)
+		require.NoError(t, err)
+		start, end := i*cellBytes, min((i+1)*cellBytes, len(bits))
+		require.Equal(t, bits[start:end], raw[8:8+end-start])
+		var meta struct {
+			Version int `json:"voe_version"`
+			Voe     map[string]map[string][2]int64
+		}
+		require.NoError(t, json.NewDecoder(bytes.NewReader(raw[8+end-start:])).Decode(&meta))
+		require.Equal(t, 1, meta.Version)
+		require.Equal(t, map[string]map[string][2]int64{"validity/101": {"p0": {int64(start * 8), int64(min(rows, end*8))}}}, meta.Voe)
+	}
+}
+
+func TestSortVoeSlicedStructArrayValidityAndOffsets(t *testing.T) {
+	const parent, child = int64(200), int64(201)
+	field := &schemapb.FieldSchema{FieldID: child, DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ElementNullable: true}
+	w, err := newSegmentVoeWriter(&schemapb.CollectionSchema{StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+		FieldID: parent, Nullable: true, Fields: []*schemapb.FieldSchema{field},
+	}}})
+	require.NoError(t, err)
+	builder := array.NewListBuilder(memory.DefaultAllocator, arrow.PrimitiveTypes.Int64)
+	defer builder.Release()
+	values := builder.ValueBuilder().(*array.Int64Builder)
+	builder.Append(true)
+	values.Append(1) // Outside the slice.
+	builder.Append(false)
+	values.Append(2)     // Physical span of a NULL parent.
+	builder.Append(true) // Empty, valid array.
+	builder.Append(true)
+	values.Append(3)
+	values.AppendNull()
+	arrays := builder.NewArray()
+	defer arrays.Release()
+	sliced := array.NewSlice(arrays, 1, 4)
+	defer sliced.Release()
+	rec := &compositeRecord{index: map[FieldID]int16{child: 0}, recs: []arrow.Array{sliced}}
+	var offsets []int64
+	for range 2 {
+		require.NoError(t, w.Append(rec))
+		offsets, err = appendVoeOffsets(offsets, field, rec.Column(child), nil, 0, rec.Column(child).Len())
+		require.NoError(t, err)
+	}
+	require.Equal(t, []int64{0, 0, 0, 2, 2, 2, 4}, offsets)
+	missingChild := mergeSortTestRec(t, map[FieldID][]int64{parent: {1}}, nil)
+	defer missingChild.Release()
+	require.Error(t, w.Append(missingChild))
+	require.Equal(t, 6, w.rows)
+	require.Equal(t, []FieldID{parent}, w.fields)
+	require.Equal(t, []*packed.VoeStream{
+		{FieldID: parent, BitCount: 6, Bitmap: []byte{0x36}},
+		{FieldID: parent, Offsets: offsets},
+		{FieldID: child, BitCount: 4, Bitmap: []byte{0x05}},
+	}, w.streams)
+}
+
+func TestSortVoeArrayPublication(t *testing.T) {
+	const pk, tags, legacy = int64(100), int64(101), int64(102)
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: common.RowIDField, Name: "RowID", DataType: schemapb.DataType_Int64},
+		{FieldID: common.TimeStampField, Name: "Timestamp", DataType: schemapb.DataType_Int64},
+		{FieldID: pk, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: tags, Name: "tags", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int32, Nullable: true, ElementNullable: true},
+		{FieldID: legacy, Name: "legacy", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int32},
+	}}
+	items := func(data []int32, valid ...bool) *schemapb.ScalarField {
+		return &schemapb.ScalarField{Data: &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{Data: data}}, ValidData: valid}
+	}
+	var values []*Value
+	for i, id := range []int64{50, 30, 10, 20, 40} {
+		data := map[FieldID]any{common.RowIDField: id, common.TimeStampField: int64(1), pk: id,
+			tags:   []any{items([]int32{20}, true), nil, items([]int32{10, 0}, true, false), items([]int32{88}, true), items(nil)}[i],
+			legacy: items(make([]int32, i))}
+		values = append(values, &Value{Value: data})
+	}
+	rec, err := ValueSerializer(values, schema)
+	require.NoError(t, err)
+	defer rec.Release()
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+	w, err := NewBinlogRecordWriter(context.Background(), 1, 2, 3, schema, allocator.NewLocalAllocator(1, 10000), 1024, 5,
+		WithVersion(StorageV3), WithStorageConfig(cfg), WithWriterFormat("parquet"))
+	require.NoError(t, err)
+	_, _, err = Sort(1, schema, []RecordReader{&oneShotRecordReader{rec: rec}}, w, func(r Record, _, i int) bool {
+		return r.Column(pk).(*array.Int64).Value(i) != 20
+	}, []int64{pk}, nil)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	_, _, _, manifest, _ := w.GetLogs()
+	groups, err := packed.GetManifestVoeGroups(manifest, cfg)
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+	require.Equal(t, []FieldID{tags, legacy}, groups[0].Fields)
+	require.Len(t, groups[0].Files, 1)
+	raw, err := os.ReadFile(groups[0].Files[0])
+	require.NoError(t, err)
+	var expected bytes.Buffer
+	expected.WriteByte(0x0d)
+	require.NoError(t, binary.Write(&expected, binary.LittleEndian, []int64{0, 2, 2, 2, 3}))
+	expected.WriteByte(5)
+	require.NoError(t, binary.Write(&expected, binary.LittleEndian, []int64{0, 2, 3, 7, 7}))
+	require.Greater(t, len(raw), 8+expected.Len())
+	require.Equal(t, expected.Bytes(), raw[8:8+expected.Len()])
+}
+
+func TestSortVoeNestedStreams(t *testing.T) {
+	leaf := &schemapb.TypeSchema{Nullable: true, Kind: &schemapb.TypeSchema_LeafType{LeafType: schemapb.DataType_Int32}}
+	inner := &schemapb.TypeSchema{Nullable: true, Kind: &schemapb.TypeSchema_ArrayElement{ArrayElement: leaf}}
+	labels := &schemapb.FieldSchema{FieldID: 102, DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Array,
+		Nullable: true, ElementNullable: true, TypeSchema: &schemapb.TypeSchema{Nullable: true, Kind: &schemapb.TypeSchema_ArrayElement{ArrayElement: inner}}}
+	city := &schemapb.FieldSchema{FieldID: 101, DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar, Nullable: true, ElementNullable: true}
+	schema := &schemapb.CollectionSchema{StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+		FieldID: 100, Nullable: true, Fields: []*schemapb.FieldSchema{city, labels},
+	}}}
+	column := func(f *schemapb.FieldSchema, data string) arrow.Array {
+		dt, err := ArrowTypeForField(f)
+		require.NoError(t, err)
+		a, _, err := array.FromJSON(memory.DefaultAllocator, dt, strings.NewReader(data))
+		require.NoError(t, err)
+		t.Cleanup(a.Release)
+		return a
+	}
+	cities := column(city, `[[null,"上海"],[],null]`)
+	tags := column(labels, `[[[7,null],null],[],null]`)
+	// Check the real V3 payload and directory independently of the writer's in-memory metadata.
+	check := func(w *VoeWriter, target int, expected []byte, ranges map[string]map[string][2]int64) {
+		t.Helper()
+		base := t.TempDir()
+		require.LessOrEqual(t, w.used, target)
+		w.base = base
+		w.config = &indexpb.StorageConfig{StorageType: "local", RootPath: base}
+		groups, err := w.Flush(int64(w.rows))
+		require.NoError(t, err)
+		require.Len(t, groups, 1)
+		group := groups[0]
+		require.Equal(t, w.fields, group.Fields)
+		require.Len(t, group.Files, 1)
+		raw, err := os.ReadFile(group.Files[0])
+		require.NoError(t, err)
+		require.Greater(t, len(raw), 8+len(expected))
+		require.Equal(t, expected, raw[8:8+len(expected)])
+		var meta struct {
+			Voe map[string]map[string][2]int64
+		}
+		require.NoError(t, json.NewDecoder(bytes.NewReader(raw[8+len(expected):])).Decode(&meta))
+		require.Equal(t, ranges, meta.Voe)
+	}
+	boundaries := func(data []byte, entries ...uint64) []byte {
+		for _, entry := range entries {
+			data = binary.LittleEndian.AppendUint64(data, entry)
+		}
+		return data
+	}
+	w, err := newSegmentVoeWriter(schema)
+	require.NoError(t, err)
+	rec := &compositeRecord{index: map[FieldID]int16{101: 0, 102: 1}, recs: []arrow.Array{cities, tags}}
+	require.NoError(t, w.Append(rec))
+	require.Equal(t, []FieldID{100}, w.fields)
+	data := append(boundaries([]byte{3}, 0, 2, 2, 2), 2, 1)
+	data = append(boundaries(data, 0, 2, 2), 1)
+	check(w, len(data), data, map[string]map[string][2]int64{
+		"validity/100": {"p0": {0, 3}}, "offsets/100": {"p1": {0, 4}},
+		"validity/101": {"p2": {0, 2}}, "validity/102": {"p3": {0, 2}},
+		"offsets/102": {"p4": {0, 3}}, "validity/102[]": {"p5": {0, 2}},
+	})
+
+	// The identical List<List<T>> column has one more anonymous level outside a Struct.
+	w, err = newSegmentVoeWriter(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{labels}})
+	require.NoError(t, err)
+	require.NoError(t, w.Append(rec))
+	data = append(boundaries([]byte{3}, 0, 2, 2, 2), 1)
+	data = append(boundaries(data, 0, 2, 2), 1)
+	check(w, len(data), data, map[string]map[string][2]int64{
+		"validity/102": {"p0": {0, 3}}, "offsets/102": {"p1": {0, 4}}, "validity/102[]": {"p2": {0, 2}},
+		"offsets/102[]": {"p3": {0, 3}}, "validity/102[][]": {"p4": {0, 2}},
+	})
+
+	w, err = newSegmentVoeWriter(schema)
+	require.NoError(t, err)
+	empty := &compositeRecord{index: rec.index, recs: []arrow.Array{array.NewSlice(cities, 1, 3), array.NewSlice(tags, 1, 3)}}
+	defer empty.Release()
+	require.NoError(t, w.Append(empty))
+	check(w, voeFileTarget, boundaries([]byte{1}, 0, 0, 0, 0), map[string]map[string][2]int64{
+		"validity/100": {"p0": {0, 2}}, "offsets/100": {"p1": {0, 3}}, "offsets/102": {"p2": {0, 1}},
+	})
+
+	w, err = newSegmentVoeWriter(schema)
+	require.NoError(t, err)
+	rec.recs[1] = column(labels, `[[[7]],[],null]`)
+	require.ErrorIs(t, w.Append(rec), merr.ErrDataIntegrity)
+}
+
+func TestSortVoeOffsetsSplitAndCellBoundary(t *testing.T) {
+	w, err := newSegmentVoeWriter(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 104, DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, Nullable: true},
+	}})
+	require.NoError(t, err)
+	w.base, w.target = t.TempDir(), 25
+	w.config = &indexpb.StorageConfig{StorageType: "local", RootPath: w.base}
+	encoded, err := proto.Marshal(&schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1, 2, 3}}}})
+	require.NoError(t, err)
+	col := logicalBinaryForTest(encoded, nil, encoded)
+	defer col.Release()
+	rec := &compositeRecord{index: map[FieldID]int16{104: 0}, recs: []arrow.Array{col}}
+	require.NoError(t, w.Append(rec))
+	requireLogicalSize(t, w.binaryArraySizes[104], 48, 0)
+	require.Len(t, w.files, 1)
+	groups, err := w.Flush(3)
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+	require.Equal(t, []int64{104}, groups[0].Fields)
+	require.Len(t, groups[0].Files, 2)
+	for i, file := range groups[0].Files {
+		raw, err := os.ReadFile(file)
+		require.NoError(t, err)
+		end := []int{8 + 25, 8 + 9}[i]
+		require.Equal(t, byte(1), raw[8])
+		require.Equal(t, []uint64{3, 6}[i], binary.LittleEndian.Uint64(raw[end-8:]))
+		var meta struct {
+			Voe map[string]map[string][2]int64
+		}
+		require.NoError(t, json.NewDecoder(bytes.NewReader(raw[end:])).Decode(&meta))
+		require.Equal(t, [][2]int64{{0, 3}, {3, 4}}[i], meta.Voe["offsets/104"]["p1"])
+		require.Equal(t, [][2]int64{{0, 2}, {2, 3}}[i], meta.Voe["validity/104"]["p0"])
+	}
+}
+
+func TestSortVoePressureFlush(t *testing.T) {
+	w, err := newSegmentVoeWriter(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 104, DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, Nullable: true},
+	}})
+	require.NoError(t, err)
+	w.base = t.TempDir()
+	w.config = &indexpb.StorageConfig{StorageType: "local", RootPath: w.base}
+	writer := packedBinlogRecordWriterBase{voe: w, multiPartUploadSize: 17}
+	before := writer.GetBufferUncompressed()
+	require.Equal(t, uint64(17+8), before)
+	checkCapacity := func() {
+		t.Helper()
+		size := uint64(17)
+		for _, stream := range w.streams {
+			size += uint64(cap(stream.Bitmap) + cap(stream.Offsets)*8)
+		}
+		require.Equal(t, size, writer.GetBufferUncompressed())
+	}
+	require.NoError(t, writer.FlushChunk())
+	require.Empty(t, w.files)
+	encoded, err := proto.Marshal(&schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1, 2}}}})
+	require.NoError(t, err)
+	col := logicalBinaryForTest(encoded, nil, encoded)
+	defer col.Release()
+	rec := &compositeRecord{index: map[FieldID]int16{104: 0}, recs: []arrow.Array{col}}
+	for i := 1; i <= 2; i++ {
+		require.NoError(t, w.Append(rec))
+		checkCapacity()
+		require.NoError(t, writer.FlushChunk())
+		require.NoError(t, writer.FlushChunk())
+		require.Len(t, w.files, i)
+		require.Equal(t, before, writer.GetBufferUncompressed())
+		require.Equal(t, []int64{int64(4 * i)}, w.streams[1].Offsets)
+		require.EqualValues(t, 3*i+1, w.streams[1].Begin)
+	}
+	require.NoError(t, w.Append(rec))
+	w.base = t.TempDir()
+	require.NoError(t, os.WriteFile(path.Join(w.base, "_voe"), nil, 0o600))
+	require.Error(t, writer.FlushChunk())
+	checkCapacity()
+	require.Error(t, w.Append(rec))
+	groups, err := w.Flush(9)
+	require.Error(t, err)
+	require.Empty(t, groups)
+}
+
+func TestSortVoeBinaryOffsets(t *testing.T) {
+	field := &schemapb.FieldSchema{FieldID: 101, DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int16, Nullable: true}
+	encode := func(data []int32, valid ...bool) []byte {
+		b, err := proto.Marshal(&schemapb.ScalarField{
+			Data: &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{Data: data}}, ValidData: valid,
+		})
+		require.NoError(t, err)
+		return b
+	}
+	col := logicalBinaryForTest(encode([]int32{1, 300, -3}), nil, []byte{})
+	defer col.Release()
+	empty := array.NewSlice(col, 0, 0)
+	defer empty.Release()
+	offsets, err := appendVoeOffsets(nil, field, empty, nil, 0, empty.Len())
+	require.NoError(t, err)
+	require.Equal(t, []int64{0}, offsets)
+	offsets, err = appendVoeOffsets(offsets, field, col, nil, 0, col.Len())
+	require.NoError(t, err)
+	require.Equal(t, []int64{0, 3, 3, 3}, offsets)
+
+	field.ElementNullable = true
+	compact := logicalBinaryForTest(encode([]int32{7}, true, false), encode([]int32{7, 0}, true, false))
+	defer compact.Release()
+	offsets, err = appendVoeOffsets(offsets, field, compact, nil, 0, compact.Len())
+	require.NoError(t, err)
+	require.Equal(t, []int64{0, 3, 3, 3, 5, 7}, offsets)
+
+	for _, bad := range [][]byte{{0xff}, encode([]int32{7}, true, true)} {
+		corrupt := logicalBinaryForTest(encode([]int32{8}), bad)
+		got, err := appendVoeOffsets(offsets, field, corrupt, nil, 0, corrupt.Len())
+		corrupt.Release()
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		require.Nil(t, got)
+	}
+	got, err := appendVoeOffsets([]int64{math.MaxInt64 - 1}, field, col, nil, 0, col.Len())
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.Nil(t, got)
 }
 
 // TestPackedManifestRecordWriter_CloseWithoutWrite verifies the no-data
