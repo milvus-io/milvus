@@ -242,6 +242,21 @@ TEST_F(TestGrowingStorageV2, LoadMultipleFilesInBinlogOrder) {
         EXPECT_EQ(strings->scalars().string_data().data(row), str_values[row]);
     }
 
+    // Old binlogs still contain the string field after it is dropped.
+    auto reduced = std::make_shared<Schema>();
+    reduced->AddDebugField("ts", DataType::INT64, true);
+    auto reduced_pk = reduced->AddDebugField("pk", DataType::INT64, false);
+    reduced->set_primary_field_id(reduced_pk);
+    auto reloaded = CreateGrowingSegment(reduced, empty_index_meta);
+    reloaded->LoadFieldData(info);
+    ASSERT_EQ(reloaded->get_row_count(), 3);
+    auto reloaded_keys =
+        reloaded->bulk_subscript(nullptr, reduced_pk, offsets, 3);
+    for (int row = 0; row < 3; ++row) {
+        EXPECT_EQ(reloaded_keys->scalars().long_data().data(row),
+                  pk_values[row]);
+    }
+
     // A truncated binlog must not leave any rows visible.
     auto output =
         fs_->OpenOutputStream(info.field_infos.at(0).insert_files.front());
