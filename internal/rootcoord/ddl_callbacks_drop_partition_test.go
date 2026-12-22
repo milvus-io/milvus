@@ -141,8 +141,14 @@ func TestBroadcastDropPartitionChecksLoadedPartitionUnderLock(t *testing.T) {
 		t.Helper()
 		metaMock := mockrootcoord.NewIMetaTable(t)
 		metaMock.EXPECT().
+			GetCollectionByName(mock.Anything, reqDB, collName, typeutil.MaxTimestamp, true).
+			Return(makeCollMeta(), nil).Once()
+		metaMock.EXPECT().
 			GetCollectionByName(mock.Anything, reqDB, collName, typeutil.MaxTimestamp, false).
-			Return(makeCollMeta(), nil).Times(2)
+			Return(makeCollMeta(), nil).Once()
+		metaMock.EXPECT().
+			GetDatabaseByID(mock.Anything, dbID, typeutil.MaxTimestamp).
+			Return(&model.Database{ID: dbID, Name: dbName}, nil)
 
 		mixCoord := mocks.NewMixCoord(t)
 		bapi := mock_broadcaster.NewMockBroadcastAPI(t)
@@ -267,20 +273,56 @@ func TestBroadcastDropPartitionChecksLoadedPartitionUnderLock(t *testing.T) {
 		bapi.AssertNumberOfCalls(t, "Broadcast", 1)
 	})
 
-	t.Run("fails_closed_on_show_load_partitions_rpc_error", func(t *testing.T) {
+	assertNonRetriableClientErr := func(t *testing.T, err error) {
+		t.Helper()
+		require.Error(t, err)
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		require.NotErrorIs(t, err, merr.ErrServiceInternal)
+		require.NotErrorIs(t, err, merr.ErrServiceNotReady)
+		require.Equal(t, merr.SystemError, merr.GetErrorType(err))
+		require.False(t, merr.IsRetryableErr(err), "returned error must not be retriable: %v", err)
+		status := merr.Status(err)
+		require.False(t, status.GetRetriable(), "wire status must not be retriable: %v", err)
+		roundTrip := merr.Error(status)
+		require.False(t, merr.IsRetryableErr(roundTrip), "round-tripped error must not be retriable: %v", err)
+		require.NotErrorIs(t, roundTrip, merr.ErrServiceNotReady)
+	}
+
+	t.Run("fails_closed_non_retriable_on_show_load_partitions_rpc_error", func(t *testing.T) {
 		core, mixCoord, bapi, recordedKeys := setupCore(t, dbName, false)
 		rpcErr := merr.WrapErrServiceUnavailable("querycoord unavailable")
 		mixCoord.EXPECT().
 			ShowLoadPartitions(mock.Anything, matchShowPartitionsReq(collID, p1ID)).
 			Return(nil, rpcErr).Once()
 
-		err := core.broadcastDropPartition(context.Background(), dropReq(dbName, "p1"))
-		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		attempts, err := runWithGrpcReCallLoop(3, func() error {
+			return core.broadcastDropPartition(context.Background(), dropReq(dbName, "p1"))
+		})
+		require.Equal(t, 1, attempts, "gRPC ReCall must not retry ShowLoadPartitions failure after target resolution")
+		assertNonRetriableClientErr(t, err)
+		require.ErrorContains(t, err, "querycoord unavailable")
 		require.Equal(t, expectedKeys, *recordedKeys)
 		bapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
 	})
 
-	t.Run("fails_closed_on_show_load_partitions_status_error", func(t *testing.T) {
+	t.Run("fails_closed_non_retriable_on_show_load_partitions_go_not_ready_error", func(t *testing.T) {
+		core, mixCoord, bapi, recordedKeys := setupCore(t, dbName, false)
+		notReadyErr := merr.WrapErrServiceNotReady("querycoord", 7, "starting")
+		mixCoord.EXPECT().
+			ShowLoadPartitions(mock.Anything, matchShowPartitionsReq(collID, p1ID)).
+			Return(nil, notReadyErr).Once()
+
+		attempts, err := runWithGrpcReCallLoop(3, func() error {
+			return core.broadcastDropPartition(context.Background(), dropReq(dbName, "p1"))
+		})
+		require.Equal(t, 1, attempts, "gRPC ReCall must not retry ErrServiceNotReady after target resolution")
+		assertNonRetriableClientErr(t, err)
+		require.ErrorContains(t, err, "starting")
+		require.Equal(t, expectedKeys, *recordedKeys)
+		bapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
+	})
+
+	t.Run("fails_closed_non_retriable_on_show_load_partitions_status_error", func(t *testing.T) {
 		core, mixCoord, bapi, recordedKeys := setupCore(t, dbName, false)
 		mixCoord.EXPECT().
 			ShowLoadPartitions(mock.Anything, matchShowPartitionsReq(collID, p1ID)).
@@ -288,20 +330,40 @@ func TestBroadcastDropPartitionChecksLoadedPartitionUnderLock(t *testing.T) {
 				Status: merr.Status(merr.WrapErrServiceNotReady("querycoord", 0, "starting")),
 			}, nil).Once()
 
-		err := core.broadcastDropPartition(context.Background(), dropReq(dbName, "p1"))
-		require.ErrorIs(t, err, merr.ErrServiceNotReady)
+		attempts, err := runWithGrpcReCallLoop(3, func() error {
+			return core.broadcastDropPartition(context.Background(), dropReq(dbName, "p1"))
+		})
+		require.Equal(t, 1, attempts, "gRPC ReCall must not retry ShowLoadPartitions status error after target resolution")
+		assertNonRetriableClientErr(t, err)
+		require.ErrorContains(t, err, "starting")
+		require.Equal(t, expectedKeys, *recordedKeys)
+		bapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
+	})
+
+	t.Run("preserves_context_canceled_on_show_load_partitions", func(t *testing.T) {
+		core, mixCoord, bapi, recordedKeys := setupCore(t, dbName, false)
+		mixCoord.EXPECT().
+			ShowLoadPartitions(mock.Anything, matchShowPartitionsReq(collID, p1ID)).
+			Return(nil, context.Canceled).Once()
+
+		attempts, err := runWithGrpcReCallLoop(3, func() error {
+			return core.broadcastDropPartition(context.Background(), dropReq(dbName, "p1"))
+		})
+		require.Equal(t, 1, attempts)
+		require.ErrorIs(t, err, context.Canceled)
+		require.False(t, merr.IsRetryableErr(err))
+		require.False(t, merr.IsRetryableErr(merr.Error(merr.Status(err))))
 		require.Equal(t, expectedKeys, *recordedKeys)
 		bapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
 	})
 
 	t.Run("fails_closed_when_mixcoord_nil", func(t *testing.T) {
-		core, _, bapi, recordedKeys := setupCore(t, dbName, false)
-		core.mixCoord = nil
+		metaMock := mockrootcoord.NewIMetaTable(t)
+		core := &Core{meta: metaMock, mixCoord: nil}
 
 		err := core.broadcastDropPartition(context.Background(), dropReq(dbName, "p1"))
 		require.ErrorIs(t, err, merr.ErrServiceNotReady)
-		require.Equal(t, expectedKeys, *recordedKeys)
-		bapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
+		metaMock.AssertNotCalled(t, "GetCollectionByName", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 	})
 }
 
@@ -331,6 +393,10 @@ func TestBroadcastDropPartitionRenameAndAlterAliasBarriers(t *testing.T) {
 	assertNonRetriable := func(t *testing.T, err error) {
 		t.Helper()
 		require.Error(t, err)
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		require.NotErrorIs(t, err, merr.ErrServiceInternal)
+		require.Equal(t, merr.SystemError, merr.GetErrorType(err))
+		require.False(t, merr.IsRetryableErr(err), "error must not be retriable: %v", err)
 		status := merr.Status(err)
 		require.False(t, status.GetRetriable(), "error status must not be retriable: %v", err)
 		require.False(t, merr.IsRetryableErr(merr.Error(status)), "round-tripped merr error must not be retriable: %v", err)
@@ -344,12 +410,15 @@ func TestBroadcastDropPartitionRenameAndAlterAliasBarriers(t *testing.T) {
 
 		metaMock := mockrootcoord.NewIMetaTable(t)
 		metaMock.EXPECT().
-			GetCollectionByName(mock.Anything, "", aliasName, typeutil.MaxTimestamp, false).
+			GetCollectionByName(mock.Anything, "", aliasName, typeutil.MaxTimestamp, mock.Anything).
 			RunAndReturn(func(context.Context, string, string, uint64, bool) (*model.Collection, error) {
 				mu.Lock()
 				defer mu.Unlock()
 				return current.ShallowClone(), nil
 			})
+		metaMock.EXPECT().
+			GetDatabaseByID(mock.Anything, int64(1), typeutil.MaxTimestamp).
+			Return(&model.Database{ID: 1, Name: util.DefaultDBName}, nil)
 
 		// Both A.p1 and B.p1 are unloaded; if ReCall replayed the RPC, DropPartition would drop B.p1.
 		mixCoord := mocks.NewMixCoord(t)
@@ -407,7 +476,6 @@ func TestBroadcastDropPartitionRenameAndAlterAliasBarriers(t *testing.T) {
 				PartitionName:  "p1",
 			})
 		})
-		require.ErrorIs(t, err, merr.ErrServiceInternal)
 		assertNonRetriable(t, err)
 		require.Equal(t, 1, attempts, "gRPC ReCall must stop on attempt 1 so B.p1 is not dropped")
 		require.Equal(t, int32(1), lockCalls.Load())
@@ -430,12 +498,15 @@ func TestBroadcastDropPartitionRenameAndAlterAliasBarriers(t *testing.T) {
 
 		metaMock := mockrootcoord.NewIMetaTable(t)
 		metaMock.EXPECT().
-			GetCollectionByName(mock.Anything, util.DefaultDBName, "coll_a", typeutil.MaxTimestamp, false).
+			GetCollectionByName(mock.Anything, util.DefaultDBName, "coll_a", typeutil.MaxTimestamp, mock.Anything).
 			RunAndReturn(func(context.Context, string, string, uint64, bool) (*model.Collection, error) {
 				mu.Lock()
 				defer mu.Unlock()
 				return current.ShallowClone(), nil
 			})
+		metaMock.EXPECT().
+			GetDatabaseByID(mock.Anything, int64(1), typeutil.MaxTimestamp).
+			Return(&model.Database{ID: 1, Name: util.DefaultDBName}, nil)
 
 		mixCoord := mocks.NewMixCoord(t)
 		staleBapi := mock_broadcaster.NewMockBroadcastAPI(t)
@@ -492,7 +563,6 @@ func TestBroadcastDropPartitionRenameAndAlterAliasBarriers(t *testing.T) {
 				PartitionName:  "p1",
 			})
 		})
-		require.ErrorIs(t, err, merr.ErrServiceInternal)
 		assertNonRetriable(t, err)
 		require.Equal(t, 1, attempts, "gRPC ReCall must stop on attempt 1 so recreated coll_a.p1 is not dropped")
 		require.Equal(t, int32(1), lockCalls.Load())
@@ -513,12 +583,15 @@ func TestBroadcastDropPartitionRenameAndAlterAliasBarriers(t *testing.T) {
 
 		metaMock := mockrootcoord.NewIMetaTable(t)
 		metaMock.EXPECT().
-			GetCollectionByName(mock.Anything, util.DefaultDBName, aliasName, typeutil.MaxTimestamp, false).
+			GetCollectionByName(mock.Anything, util.DefaultDBName, aliasName, typeutil.MaxTimestamp, mock.Anything).
 			RunAndReturn(func(context.Context, string, string, uint64, bool) (*model.Collection, error) {
 				mu.Lock()
 				defer mu.Unlock()
 				return current.ShallowClone(), nil
 			})
+		metaMock.EXPECT().
+			GetDatabaseByID(mock.Anything, int64(1), typeutil.MaxTimestamp).
+			Return(&model.Database{ID: 1, Name: util.DefaultDBName}, nil)
 
 		mixCoord := mocks.NewMixCoord(t)
 		mixCoord.EXPECT().
@@ -600,12 +673,15 @@ func TestBroadcastDropPartitionRenameAndAlterAliasBarriers(t *testing.T) {
 
 		metaMock := mockrootcoord.NewIMetaTable(t)
 		metaMock.EXPECT().
-			GetCollectionByName(mock.Anything, util.DefaultDBName, aliasName, typeutil.MaxTimestamp, false).
+			GetCollectionByName(mock.Anything, util.DefaultDBName, aliasName, typeutil.MaxTimestamp, mock.Anything).
 			RunAndReturn(func(context.Context, string, string, uint64, bool) (*model.Collection, error) {
 				mu.Lock()
 				defer mu.Unlock()
 				return current.ShallowClone(), nil
 			})
+		metaMock.EXPECT().
+			GetDatabaseByID(mock.Anything, int64(1), typeutil.MaxTimestamp).
+			Return(&model.Database{ID: 1, Name: util.DefaultDBName}, nil)
 
 		mixCoord := mocks.NewMixCoord(t)
 		staleAPIs := make([]*mock_broadcaster.MockBroadcastAPI, 0, maxBroadcastLockRetries)
@@ -638,7 +714,6 @@ func TestBroadcastDropPartitionRenameAndAlterAliasBarriers(t *testing.T) {
 				PartitionName:  "p1",
 			})
 		})
-		require.ErrorIs(t, err, merr.ErrServiceInternal)
 		assertNonRetriable(t, err)
 		require.Equal(t, 1, attempts, "gRPC ReCall must stop on attempt 1 after relock exhaustion")
 		require.Equal(t, expectedKeySeq, lockedKeys)
@@ -646,6 +721,70 @@ func TestBroadcastDropPartitionRenameAndAlterAliasBarriers(t *testing.T) {
 			b.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
 		}
 		mixCoord.AssertNotCalled(t, "ShowLoadPartitions", mock.Anything, mock.Anything)
+	})
+
+	t.Run("show_load_partitions_not_ready_stops_grpc_recall_when_alias_moves_to_collection_b", func(t *testing.T) {
+		var mu sync.Mutex
+		collA := makeColl(util.DefaultDBName, "coll_a", 1, p1ID)
+		collB := makeColl(util.DefaultDBName, "coll_b", 2, p1OtherID)
+		current := collA
+
+		metaMock := mockrootcoord.NewIMetaTable(t)
+		metaMock.EXPECT().
+			GetCollectionByName(mock.Anything, util.DefaultDBName, aliasName, typeutil.MaxTimestamp, mock.Anything).
+			RunAndReturn(func(context.Context, string, string, uint64, bool) (*model.Collection, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return current.ShallowClone(), nil
+			})
+		metaMock.EXPECT().
+			GetDatabaseByID(mock.Anything, int64(1), typeutil.MaxTimestamp).
+			Return(&model.Database{ID: 1, Name: util.DefaultDBName}, nil)
+
+		mixCoord := mocks.NewMixCoord(t)
+		mixCoord.EXPECT().
+			ShowLoadPartitions(mock.Anything, mock.MatchedBy(func(req *querypb.ShowPartitionsRequest) bool {
+				return req != nil && req.GetCollectionID() == 1 && len(req.GetPartitionIDs()) == 1 && req.GetPartitionIDs()[0] == p1ID
+			})).
+			Return(&querypb.ShowPartitionsResponse{
+				Status: merr.Status(merr.WrapErrServiceNotReady("querycoord", 0, "unhealthy")),
+			}, nil).Once()
+
+		bapiA := mock_broadcaster.NewMockBroadcastAPI(t)
+		// Move alias from A to B as soon as attempt 1 releases A's lock.
+		bapiA.EXPECT().Close().Run(func() {
+			mu.Lock()
+			current = collB
+			mu.Unlock()
+		}).Once()
+		bapiB := mock_broadcaster.NewMockBroadcastAPI(t)
+
+		var lockCalls atomic.Int32
+		patch := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
+			func(_ context.Context, _ ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+				if lockCalls.Add(1) == 1 {
+					return bapiA, nil
+				}
+				return bapiB, nil
+			}).Build()
+		t.Cleanup(func() { patch.UnPatch() })
+
+		core := &Core{meta: metaMock, mixCoord: mixCoord}
+		attempts, err := runWithGrpcReCallLoop(3, func() error {
+			return core.broadcastDropPartition(context.Background(), &milvuspb.DropPartitionRequest{
+				DbName:         util.DefaultDBName,
+				CollectionName: aliasName,
+				PartitionName:  "p1",
+			})
+		})
+		assertNonRetriable(t, err)
+		require.NotErrorIs(t, err, merr.ErrServiceNotReady)
+		require.ErrorContains(t, err, "unhealthy")
+		require.Equal(t, 1, attempts, "gRPC ReCall must stop on attempt 1 so B.p1 is never dropped")
+		require.Equal(t, int32(1), lockCalls.Load())
+		bapiA.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
+		bapiB.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
+		require.Equal(t, pb.PartitionState_PartitionCreated, collB.Partitions[0].State)
 	})
 }
 
@@ -711,7 +850,7 @@ func TestBroadcastDropPartitionSerializedOrderAWithLoadAckBarrier(t *testing.T) 
 
 			metaMock := mockrootcoord.NewIMetaTable(t)
 			metaMock.EXPECT().
-				GetCollectionByName(mock.Anything, dbName, collName, typeutil.MaxTimestamp, false).
+				GetCollectionByName(mock.Anything, dbName, collName, typeutil.MaxTimestamp, mock.Anything).
 				Return(&model.Collection{
 					DBID:                dbID,
 					DBName:              dbName,
@@ -725,6 +864,9 @@ func TestBroadcastDropPartitionSerializedOrderAWithLoadAckBarrier(t *testing.T) 
 						{PartitionID: p2ID, PartitionName: "p2", CollectionID: collID, State: pb.PartitionState_PartitionCreated},
 					},
 				}, nil)
+			metaMock.EXPECT().
+				GetDatabaseByID(mock.Anything, dbID, typeutil.MaxTimestamp).
+				Return(&model.Database{ID: dbID, Name: dbName}, nil)
 
 			// Wire MixCoord.ShowLoadPartitions directly to the real CollectionManager.GetPartitionLoadPercentage
 			// matching QueryCoord Server.ShowLoadPartitions semantics.
@@ -846,4 +988,177 @@ func TestBroadcastDropPartitionSerializedOrderAWithLoadAckBarrier(t *testing.T) 
 			require.Equal(t, int32(0), dropBroadcasts.Load())
 		})
 	}
+}
+
+func TestBroadcastDropPartitionAuthoritativeDBNameWithStaleCollDBName(t *testing.T) {
+	paramtable.Init()
+
+	const (
+		staleDBName       = "stale_db"
+		realDBName        = "real_db"
+		collName          = "test_coll"
+		dbID        int64 = 2
+		collID      int64 = 100
+		p1ID        int64 = 20
+	)
+
+	coll := &model.Collection{
+		DBID:                dbID,
+		DBName:              staleDBName,
+		CollectionID:        collID,
+		Name:                collName,
+		ShardsNum:           1,
+		VirtualChannelNames: []string{"by-dev-rootcoord-dml_0_100v0"},
+		Partitions: []*model.Partition{
+			{PartitionID: p1ID, PartitionName: "p1", CollectionID: collID, State: pb.PartitionState_PartitionCreated},
+		},
+	}
+
+	metaMock := mockrootcoord.NewIMetaTable(t)
+	metaMock.EXPECT().
+		GetCollectionByName(mock.Anything, realDBName, collName, typeutil.MaxTimestamp, true).
+		Return(coll.ShallowClone(), nil).Once()
+	metaMock.EXPECT().
+		GetCollectionByName(mock.Anything, realDBName, collName, typeutil.MaxTimestamp, false).
+		Return(coll.ShallowClone(), nil).Once()
+	metaMock.EXPECT().
+		GetDatabaseByID(mock.Anything, dbID, typeutil.MaxTimestamp).
+		Return(&model.Database{ID: dbID, Name: realDBName}, nil)
+
+	mixCoord := mocks.NewMixCoord(t)
+	mixCoord.EXPECT().
+		ShowLoadPartitions(mock.Anything, mock.MatchedBy(func(req *querypb.ShowPartitionsRequest) bool {
+			return req != nil && req.GetCollectionID() == collID && len(req.GetPartitionIDs()) == 1 && req.GetPartitionIDs()[0] == p1ID
+		})).
+		Return(&querypb.ShowPartitionsResponse{
+			Status: merr.Status(merr.WrapErrPartitionNotLoaded(p1ID)),
+		}, nil).Once()
+
+	var broadcastedMsg message.BroadcastMutableMessage
+	bapi := mock_broadcaster.NewMockBroadcastAPI(t)
+	bapi.EXPECT().Close().Return().Once()
+	bapi.EXPECT().Broadcast(mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
+			broadcastedMsg = msg
+			return &types.BroadcastAppendResult{}, nil
+		}).Once()
+
+	var lockedKeys [][]message.ResourceKey
+	patch := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
+		func(_ context.Context, rks ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+			lockedKeys = append(lockedKeys, append([]message.ResourceKey(nil), rks...))
+			return bapi, nil
+		}).Build()
+	t.Cleanup(func() { patch.UnPatch() })
+
+	core := &Core{meta: metaMock, mixCoord: mixCoord}
+	err := core.broadcastDropPartition(context.Background(), &milvuspb.DropPartitionRequest{
+		DbName:         realDBName,
+		CollectionName: collName,
+		PartitionName:  "p1",
+	})
+	require.NoError(t, err)
+	require.Equal(t, [][]message.ResourceKey{
+		expectedCollectionResourceKeys(realDBName, collName),
+	}, lockedKeys, "lock keys must use authoritative DB name resolved via DBID, not stale coll.DBName")
+
+	require.NotNil(t, broadcastedMsg)
+	dropMsg := message.MustAsBroadcastDropPartitionMessageV1(broadcastedMsg)
+	require.Equal(t, realDBName, dropMsg.MustBody().GetDbName(), "DropPartitionRequest body must use authoritative DB name")
+	require.Equal(t, collName, dropMsg.MustBody().GetCollectionName())
+}
+
+func TestStartBroadcastWithAliasOrCollectionLockAvailabilityPolicy(t *testing.T) {
+	paramtable.Init()
+
+	const (
+		dbName         = "default"
+		collName       = "test_coll"
+		dbID     int64 = 1
+		collID   int64 = 100
+	)
+
+	makeColl := func() *model.Collection {
+		return &model.Collection{
+			DBID:         dbID,
+			DBName:       dbName,
+			CollectionID: collID,
+			Name:         collName,
+		}
+	}
+
+	t.Run("initial_lookup_allows_unavailable_locked_lookup_enforces_false", func(t *testing.T) {
+		metaMock := mockrootcoord.NewIMetaTable(t)
+		metaMock.EXPECT().
+			GetCollectionByName(mock.Anything, dbName, collName, typeutil.MaxTimestamp, true).
+			Return(makeColl(), nil).Once()
+		metaMock.EXPECT().
+			GetDatabaseByID(mock.Anything, dbID, typeutil.MaxTimestamp).
+			Return(&model.Database{ID: dbID, Name: dbName}, nil).Once()
+		metaMock.EXPECT().
+			GetCollectionByName(mock.Anything, dbName, collName, typeutil.MaxTimestamp, false).
+			Return(nil, merr.WrapErrCollectionNotFoundWithDB(dbName, collName)).Once()
+
+		bapi := mock_broadcaster.NewMockBroadcastAPI(t)
+		bapi.EXPECT().Close().Return().Once()
+		patch := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
+			func(_ context.Context, _ ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+				return bapi, nil
+			}).Build()
+		t.Cleanup(func() { patch.UnPatch() })
+
+		core := &Core{meta: metaMock}
+		gotAPI, gotColl, err := core.startBroadcastWithAliasOrCollectionLock(context.Background(), dbName, collName, false)
+		require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+		require.Nil(t, gotAPI)
+		require.Nil(t, gotColl)
+	})
+
+	t.Run("locked_lookup_honors_allow_unavailable_true_and_returns_verified_collection", func(t *testing.T) {
+		metaMock := mockrootcoord.NewIMetaTable(t)
+		metaMock.EXPECT().
+			GetCollectionByName(mock.Anything, dbName, collName, typeutil.MaxTimestamp, true).
+			Return(makeColl(), nil).Times(2)
+		metaMock.EXPECT().
+			GetDatabaseByID(mock.Anything, dbID, typeutil.MaxTimestamp).
+			Return(&model.Database{ID: dbID, Name: dbName}, nil).Times(2)
+
+		bapi := mock_broadcaster.NewMockBroadcastAPI(t)
+		patch := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
+			func(_ context.Context, _ ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+				return bapi, nil
+			}).Build()
+		t.Cleanup(func() { patch.UnPatch() })
+
+		core := &Core{meta: metaMock}
+		gotAPI, gotColl, err := core.startBroadcastWithAliasOrCollectionLock(context.Background(), dbName, collName, true)
+		require.NoError(t, err)
+		require.Same(t, bapi, gotAPI)
+		require.NotNil(t, gotColl)
+		require.Equal(t, collID, gotColl.CollectionID)
+	})
+
+	t.Run("resolve_db_name_fallbacks_and_db_not_found_error", func(t *testing.T) {
+		metaMock := mockrootcoord.NewIMetaTable(t)
+		metaMock.EXPECT().
+			GetDatabaseByID(mock.Anything, int64(99), typeutil.MaxTimestamp).
+			Return(nil, merr.WrapErrDatabaseNotFound(99)).Once()
+
+		core := &Core{meta: metaMock}
+		_, err := core.resolveBroadcastDBName(context.Background(), &model.Collection{DBID: 99, DBName: "stale"}, "req_db")
+		require.ErrorIs(t, err, merr.ErrDatabaseNotFound)
+
+		// Legacy NonDBID falls back to coll.DBName, then reqDBName, then DefaultDBName.
+		got, err := core.resolveBroadcastDBName(context.Background(), &model.Collection{DBID: util.NonDBID, DBName: "legacy_db"}, "req_db")
+		require.NoError(t, err)
+		require.Equal(t, "legacy_db", got)
+
+		got, err = core.resolveBroadcastDBName(context.Background(), &model.Collection{DBID: util.NonDBID}, "req_db")
+		require.NoError(t, err)
+		require.Equal(t, "req_db", got)
+
+		got, err = core.resolveBroadcastDBName(context.Background(), &model.Collection{DBID: util.NonDBID}, "")
+		require.NoError(t, err)
+		require.Equal(t, util.DefaultDBName, got)
+	})
 }

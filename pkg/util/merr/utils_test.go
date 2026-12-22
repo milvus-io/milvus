@@ -129,6 +129,45 @@ func TestStatusInputErrorForcesNonRetriable(t *testing.T) {
 	assert.True(t, plain.GetRetriable())
 }
 
+func TestWrapErrAsNonRetriable(t *testing.T) {
+	assert.Nil(t, WrapErrAsNonRetriable(nil))
+
+	base := WrapErrServiceUnavailableMsg("target changed concurrently")
+	assert.True(t, IsRetryableErr(base))
+
+	nr := WrapErrAsNonRetriable(base)
+	assert.False(t, IsRetryableErr(nr))
+	assert.Equal(t, Code(ErrServiceUnavailable), Code(nr))
+	assert.Equal(t, SystemError, GetErrorType(nr))
+	assert.ErrorIs(t, nr, ErrServiceUnavailable)
+	assert.Contains(t, nr.Error(), "target changed concurrently")
+
+	// Outer context wrapping preserves non-retriability.
+	wrapped := Wrap(nr, "outer context")
+	assert.False(t, IsRetryableErr(wrapped))
+	assert.Equal(t, Code(ErrServiceUnavailable), Code(wrapped))
+	assert.Equal(t, SystemError, GetErrorType(wrapped))
+
+	// Two-hop wire round-trip keeps Code, SystemError, and Retriable=false.
+	st1 := Status(wrapped)
+	assert.Equal(t, Code(ErrServiceUnavailable), st1.GetCode())
+	assert.False(t, st1.GetRetriable())
+	assert.Empty(t, st1.GetExtraInfo()[InputErrorFlagKey])
+
+	rt := Error(st1)
+	assert.False(t, IsRetryableErr(rt))
+	assert.Equal(t, SystemError, GetErrorType(rt))
+	assert.Equal(t, Code(ErrServiceUnavailable), Code(rt))
+
+	st2 := Status(rt)
+	assert.False(t, st2.GetRetriable())
+	assert.Equal(t, Code(ErrServiceUnavailable), st2.GetCode())
+
+	// Deliberate outer relabel with a retriable sentinel overrides the inner marker.
+	relabeled := WrapErrServiceUnavailableErr(nr, "relabelled")
+	assert.True(t, IsRetryableErr(relabeled))
+}
+
 func TestIsMilvusError_WrappedChain(t *testing.T) {
 	// Direct milvus error
 	assert.True(t, IsMilvusError(ErrCollectionNotFound))

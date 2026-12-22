@@ -759,3 +759,34 @@ func TestShowLoadPartitionsSemanticsForDropPartitionCheck(t *testing.T) {
 	_, err = checkP1()
 	require.ErrorIs(t, err, merr.ErrPartitionNotLoaded)
 }
+
+func TestCheckRequestedPartitionsExist(t *testing.T) {
+	t.Run("empty_request", func(t *testing.T) {
+		require.NoError(t, checkRequestedPartitionsExist(nil, []int64{10, 20}))
+		require.NoError(t, checkRequestedPartitionsExist([]int64{}, nil))
+	})
+
+	t.Run("single_partition_found", func(t *testing.T) {
+		require.NoError(t, checkRequestedPartitionsExist([]int64{20}, []int64{10, 20, 30}))
+	})
+
+	t.Run("single_partition_missing", func(t *testing.T) {
+		err := checkRequestedPartitionsExist([]int64{99}, []int64{10, 20, 30})
+		require.ErrorIs(t, err, merr.ErrPartitionNotFound)
+		require.ErrorContains(t, err, "99")
+	})
+
+	t.Run("multi_partition_all_found_early_exit", func(t *testing.T) {
+		active := make([]int64, 1000)
+		for i := range active {
+			active[i] = int64(i + 1)
+		}
+		require.NoError(t, checkRequestedPartitionsExist([]int64{1, 2, 2}, active))
+	})
+
+	t.Run("multi_partition_missing_reports_first_missing_in_request_order", func(t *testing.T) {
+		err := checkRequestedPartitionsExist([]int64{10, 88, 99}, []int64{10, 20, 30})
+		require.ErrorIs(t, err, merr.ErrPartitionNotFound)
+		require.ErrorContains(t, err, "88")
+	})
+}

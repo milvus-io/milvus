@@ -39,16 +39,11 @@ import (
 
 // broadcastAlterCollectionForAddStructField broadcasts the put collection message for add struct field.
 func (c *Core) broadcastAlterCollectionForAddStructField(ctx context.Context, req *milvuspb.AddCollectionStructFieldRequest) error {
-	broadcaster, err := c.startBroadcastWithAliasOrCollectionLock(ctx, req.GetDbName(), req.GetCollectionName())
+	broadcaster, coll, err := c.startBroadcastWithAliasOrCollectionLock(ctx, req.GetDbName(), req.GetCollectionName(), false)
 	if err != nil {
 		return err
 	}
 	defer broadcaster.Close()
-
-	coll, err := c.meta.GetCollectionByName(ctx, req.GetDbName(), req.GetCollectionName(), typeutil.MaxTimestamp, false)
-	if err != nil {
-		return err
-	}
 
 	schema := coll.ToCollectionSchemaPB()
 	isExternal := typeutil.IsExternalCollection(schema)

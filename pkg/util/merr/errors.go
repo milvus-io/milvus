@@ -433,6 +433,10 @@ func (e milvusError) GetErrorType() ErrorType {
 	return e.errType
 }
 
+func (e milvusError) isRetryable() bool {
+	return e.retriable
+}
+
 // wrapInner builds a relabeling milvusError from a sentinel: it copies the
 // sentinel's code/errType/retriable, attaches a contextual message, and keeps
 // the inner error reachable via Unwrap. This is the unified replacement for

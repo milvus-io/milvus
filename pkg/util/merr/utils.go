@@ -56,10 +56,14 @@ func Code(err error) int32 {
 	return errUnexpected.code()
 }
 
+type retriabilityClassifier interface {
+	isRetryable() bool
+}
+
 func IsRetryableErr(err error) bool {
-	var milvusErr milvusError
-	if errors.As(err, &milvusErr) {
-		return milvusErr.retriable
+	var rc retriabilityClassifier
+	if errors.As(err, &rc) {
+		return rc.isRetryable()
 	}
 
 	return false
@@ -349,6 +353,25 @@ func WrapErrAsSysError(err error) error {
 		return nil
 	}
 	return errorTypeMarker{error: err, etype: SystemError}
+}
+
+// nonRetriableMarker overrides IsRetryableErr (and therefore Status.Retriable)
+// to false without changing the error's code, message, or SystemError
+// classification. It mirrors errorTypeMarker so the outermost classifier wins.
+type nonRetriableMarker struct {
+	error
+}
+
+func (m nonRetriableMarker) Unwrap() error     { return m.error }
+func (m nonRetriableMarker) isRetryable() bool { return false }
+
+// WrapErrAsNonRetriable marks err as non-retriable while keeping its code,
+// message, and error-type classification intact.
+func WrapErrAsNonRetriable(err error) error {
+	if err == nil {
+		return nil
+	}
+	return nonRetriableMarker{error: err}
 }
 
 func WrapErrAsInputErrorWhen(err error, targets ...milvusError) error {
