@@ -919,6 +919,17 @@ func (s *dropPartitionTestSyncer) SyncViews(_ context.Context, group syncer.Sync
 
 func (s *dropPartitionTestSyncer) Close() error { return nil }
 
+func (s *dropPartitionTestSyncer) hasPushedState(node qviews.WorkNode, version qviews.QueryViewVersion, state qviews.QueryViewState) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, sv := range s.views[node.Key()] {
+		if sv.View.Version() == version && sv.View.State() == state {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *dropPartitionTestSyncer) report(collID int64, node qviews.WorkNode, version qviews.QueryViewVersion, state qviews.QueryViewState) {
 	s.mu.Lock()
 	items := append([]syncer.SyncView(nil), s.views[node.Key()]...)
@@ -1149,14 +1160,20 @@ func TestBroadcastDropPartitionPendingReleaseHandoff(t *testing.T) {
 
 	core := &Core{meta: metaMock}
 
-	// Step 1: Desired LoadConfig already excludes p1, but V1 is still Up -> DropPartition("p1") MUST be rejected (non-retriable).
+	// Step 1: Desired LoadConfig already excludes p1, but V1 is still Up -> DropPartition("p1") MUST be rejected
+	// with ErrCollectionDDLConflict (code 113, SystemError, non-retriable).
 	err = core.broadcastDropPartition(context.Background(), &milvuspb.DropPartitionRequest{
 		DbName:         dbName,
 		CollectionName: collName,
 		PartitionName:  "p1",
 	})
-	require.ErrorIs(t, err, merr.ErrParameterInvalid)
-	require.False(t, merr.IsRetryableErr(merr.Error(merr.Status(err))))
+	require.ErrorIs(t, err, merr.ErrCollectionDDLConflict)
+	require.Equal(t, int32(113), merr.Code(err))
+	require.Equal(t, merr.SystemError, merr.GetErrorType(err))
+	status := merr.Status(err)
+	require.NotEqual(t, "true", status.GetExtraInfo()[merr.InputErrorFlagKey])
+	require.False(t, status.GetRetriable())
+	require.False(t, merr.IsRetryableErr(merr.Error(status)))
 	require.Zero(t, broadcasts)
 
 	// Step 2: Dropping an unrelated partition p3 (in neither V1 nor V2) is still allowed immediately.
@@ -1199,4 +1216,303 @@ func TestBroadcastDropPartitionPendingReleaseHandoff(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, 2, broadcasts)
+}
+
+type blockingTestDataViewRef struct{}
+
+func (blockingTestDataViewRef) DataView() *viewpb.DataViewOfCollection { return nil }
+func (blockingTestDataViewRef) Version() *viewpb.DataVersion           { return nil }
+func (blockingTestDataViewRef) Stats(int64) (qviews.SegmentStats, bool) {
+	return qviews.SegmentStats{}, false
+}
+func (blockingTestDataViewRef) Deref() {}
+
+type blockingTestDataViewRefProvider struct {
+	onGet func(ctx context.Context, collectionID int64, version *viewpb.DataVersion) (qviews.DataViewRef, error)
+}
+
+func (p *blockingTestDataViewRefProvider) Get(ctx context.Context, collectionID int64, version *viewpb.DataVersion) (qviews.DataViewRef, error) {
+	if p.onGet != nil {
+		return p.onGet(ctx, collectionID, version)
+	}
+	return blockingTestDataViewRef{}, nil
+}
+
+func TestBroadcastDropPartitionStalePrepareRejectedAfterPartialRelease(t *testing.T) {
+	paramtable.Init()
+
+	const (
+		dbID          int64 = 1
+		collID        int64 = 100
+		defaultPartID int64 = 1000
+		p1ID          int64 = 1001
+		p2ID          int64 = 1002
+		dbName              = "default"
+		collName            = "test_coll"
+		vchannel            = "by-dev-rootcoord-dml_0_100v0"
+	)
+
+	store, err := loadmgr.RecoverLoadConfigStore(t.Context(), loadmgrtest.Dependencies(t))
+	require.NoError(t, err)
+	require.NoError(t, store.Put(t.Context(), &loadmgr.LoadConfig{
+		DbID:         dbID,
+		CollectionID: collID,
+		PartitionIDs: []int64{p1ID, p2ID},
+		Replicas:     []*loadmgr.ReplicaAssignment{{ReplicaID: 1}},
+	}))
+	v1 := store.GetConfigVersion(collID)
+
+	preparePaused, resumePrepare := make(chan struct{}), make(chan struct{})
+	resumeOnce := sync.OnceFunc(func() { close(resumePrepare) })
+	t.Cleanup(resumeOnce)
+	dvProvider := &blockingTestDataViewRefProvider{
+		onGet: func(_ context.Context, _ int64, _ *viewpb.DataVersion) (qviews.DataViewRef, error) {
+			close(preparePaused)
+			<-resumePrepare
+			return blockingTestDataViewRef{}, nil
+		},
+	}
+
+	testSyncer := newDropPartitionTestSyncer()
+	registry, err := coordview.RecoverShardViewRegistryWithDataViews(t.Context(), &dropPartitionTestQVCatalog{}, testSyncer, dvProvider, store)
+	require.NoError(t, err)
+	t.Cleanup(registry.Close)
+
+	previous := qvresource.Resource()
+	qvresource.Init(&qvresource.Resources{LoadConfigs: store, ShardViews: registry})
+	t.Cleanup(func() { qvresource.Init(previous) })
+
+	// Step 1: Initial V1 Prepare ({p1, p2}) passes Ensure and pauses before registration.
+	shardID := qviews.ShardID{ReplicaID: 1, VChannel: vchannel}
+	mgr := registry.Ensure(shardID)
+	v1Builder := qviews.NewQueryViewAtCoordBuilder(1, &viewpb.DataViewOfCollection{
+		CollectionId: collID,
+		DataVersion:  &viewpb.DataVersion{StreamingVersion: 1},
+		Shards: []*viewpb.DataViewOfShard{{
+			Vchannel: vchannel,
+			Partitions: []*viewpb.DataViewOfPartition{
+				{PartitionId: p1ID, SegmentIds: []int64{5001}},
+				{PartitionId: p2ID, SegmentIds: []int64{5002}},
+			},
+		}},
+	}, vchannel).
+		SetAssignments(map[int64]map[int64][]int64{11: {p1ID: {5001}, p2ID: {5002}}}).
+		SetLoadInfoVersion(v1)
+	prepareDone := make(chan error, 1)
+	go func() { prepareDone <- mgr.AddPreparing(t.Context(), v1Builder) }()
+	select {
+	case <-preparePaused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for V1 Prepare to pause before registration")
+	}
+
+	// Step 2: Partial ReleasePartitions publishes V2 ({p2} only), then DropPartition("p1") runs.
+	require.NoError(t, store.Put(t.Context(), &loadmgr.LoadConfig{
+		DbID:         dbID,
+		CollectionID: collID,
+		PartitionIDs: []int64{p2ID},
+		Replicas:     []*loadmgr.ReplicaAssignment{{ReplicaID: 1}},
+	}))
+	v2 := store.GetConfigVersion(collID)
+	require.Greater(t, v2, v1)
+
+	coll := &model.Collection{
+		DBID:                dbID,
+		DBName:              dbName,
+		CollectionID:        collID,
+		Name:                collName,
+		ShardsNum:           1,
+		VirtualChannelNames: []string{vchannel},
+		Partitions: []*model.Partition{
+			{PartitionID: defaultPartID, PartitionName: "_default", CollectionID: collID, State: pb.PartitionState_PartitionCreated},
+			{PartitionID: p1ID, PartitionName: "p1", CollectionID: collID, State: pb.PartitionState_PartitionCreated},
+			{PartitionID: p2ID, PartitionName: "p2", CollectionID: collID, State: pb.PartitionState_PartitionCreated},
+		},
+	}
+	metaMock := rootcoordmocks.NewIMetaTable(t)
+	metaMock.EXPECT().GetDatabaseByID(mock.Anything, dbID, mock.Anything).Return(&model.Database{ID: dbID, Name: dbName}, nil)
+	metaMock.EXPECT().GetCollectionByName(mock.Anything, dbName, collName, mock.Anything, mock.Anything).Return(coll, nil)
+
+	bapi := mock_broadcaster.NewMockBroadcastAPI(t)
+	bapi.EXPECT().Close().Return().Once()
+	bapi.EXPECT().Broadcast(mock.Anything, mock.Anything).Return(&types.BroadcastAppendResult{}, nil).Once()
+	mb := mock_broadcaster.NewMockBroadcaster(t)
+	mb.EXPECT().WithResourceKeys(
+		mock.Anything,
+		message.NewSharedDBNameResourceKey(dbName),
+		message.NewExclusiveCollectionNameResourceKey(dbName, collName),
+	).Return(bapi, nil).Once()
+	mb.EXPECT().Close().Return().Maybe()
+	registerRootCoordTestBroadcaster(t, mb)
+
+	core := &Core{meta: metaMock}
+	require.NoError(t, core.broadcastDropPartition(context.Background(), &milvuspb.DropPartitionRequest{
+		DbName:         dbName,
+		CollectionName: collName,
+		PartitionName:  "p1",
+	}))
+
+	// Step 3: Resume paused V1 Prepare -> MUST be rejected as stale and never register V1.
+	resumeOnce()
+	select {
+	case err = <-prepareDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for V1 Prepare to finish")
+	}
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.False(t, registry.HasActiveViewForPartition(collID, p1ID, func(version uint64) bool {
+		return store.VersionContainsPartition(collID, version, p1ID)
+	}))
+}
+
+func TestBroadcastDropPartitionPreemptedDroppingViewStillBlocksUntilSNConfirms(t *testing.T) {
+	paramtable.Init()
+
+	const (
+		dbID          int64 = 1
+		collID        int64 = 100
+		defaultPartID int64 = 1000
+		p1ID          int64 = 1001
+		p2ID          int64 = 1002
+		dbName              = "default"
+		collName            = "test_coll"
+		vchannel            = "by-dev-rootcoord-dml_0_100v0"
+	)
+
+	store, err := loadmgr.RecoverLoadConfigStore(t.Context(), loadmgrtest.Dependencies(t))
+	require.NoError(t, err)
+	require.NoError(t, store.Put(t.Context(), &loadmgr.LoadConfig{
+		DbID:         dbID,
+		CollectionID: collID,
+		PartitionIDs: []int64{p1ID, p2ID},
+		Replicas:     []*loadmgr.ReplicaAssignment{{ReplicaID: 1}},
+	}))
+	v1 := store.GetConfigVersion(collID)
+
+	qn := qviews.QueryNode{ID: 11}
+	sn := qviews.StreamingNode{PChannel: "by-dev-rootcoord-dml_0"}
+	testSyncer := newDropPartitionTestSyncer()
+	registry, err := coordview.RecoverShardViewRegistryWithDataViews(t.Context(), &dropPartitionTestQVCatalog{}, testSyncer, &blockingTestDataViewRefProvider{}, store)
+	require.NoError(t, err)
+	t.Cleanup(registry.Close)
+
+	previous := qvresource.Resource()
+	qvresource.Init(&qvresource.Resources{LoadConfigs: store, ShardViews: registry})
+	t.Cleanup(func() { qvresource.Init(previous) })
+
+	// Drive V1 to Ready on Coord (SN may have persisted Up while its Up report is delayed).
+	shardID := qviews.ShardID{ReplicaID: 1, VChannel: vchannel}
+	mgr := registry.Ensure(shardID)
+	v1Builder := qviews.NewQueryViewAtCoordBuilder(1, &viewpb.DataViewOfCollection{
+		CollectionId: collID,
+		DataVersion:  &viewpb.DataVersion{StreamingVersion: 1},
+		Shards: []*viewpb.DataViewOfShard{{
+			Vchannel: vchannel,
+			Partitions: []*viewpb.DataViewOfPartition{
+				{PartitionId: p1ID, SegmentIds: []int64{5001}},
+				{PartitionId: p2ID, SegmentIds: []int64{5002}},
+			},
+		}},
+	}, vchannel).
+		SetAssignments(map[int64]map[int64][]int64{qn.ID: {p1ID: {5001}, p2ID: {5002}}}).
+		SetLoadInfoVersion(v1)
+	require.NoError(t, mgr.AddPreparing(t.Context(), v1Builder))
+	v1Ver := qviews.QueryViewVersion{DataVersion: qviews.DataVersion{StreamingVersion: 1}, QueryVersion: 1}
+	require.Eventually(t, func() bool {
+		testSyncer.report(collID, qn, v1Ver, qviews.QueryViewStateReady)
+		testSyncer.report(collID, sn, v1Ver, qviews.QueryViewStateReady)
+		return testSyncer.hasPushedState(sn, v1Ver, qviews.QueryViewStateUp)
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// Partial ReleasePartitions publishes V2 ([p2] only), and V2 preempts V1:
+	// V1 moves Ready -> Unrecoverable -> Dropping while Dropped ACK from SN is undelivered
+	// and V2 is still Preparing (not Up yet).
+	require.NoError(t, store.Put(t.Context(), &loadmgr.LoadConfig{
+		DbID:         dbID,
+		CollectionID: collID,
+		PartitionIDs: []int64{p2ID},
+		Replicas:     []*loadmgr.ReplicaAssignment{{ReplicaID: 1}},
+	}))
+	v2 := store.GetConfigVersion(collID)
+	v2Builder := qviews.NewQueryViewAtCoordBuilder(1, &viewpb.DataViewOfCollection{
+		CollectionId: collID,
+		DataVersion:  &viewpb.DataVersion{StreamingVersion: 2},
+		Shards: []*viewpb.DataViewOfShard{{
+			Vchannel:   vchannel,
+			Partitions: []*viewpb.DataViewOfPartition{{PartitionId: p2ID, SegmentIds: []int64{5002}}},
+		}},
+	}, vchannel).
+		SetAssignments(map[int64]map[int64][]int64{qn.ID: {p2ID: {5002}}}).
+		SetLoadInfoVersion(v2)
+	require.NoError(t, mgr.AddPreparing(t.Context(), v2Builder))
+	require.Eventually(t, func() bool {
+		return testSyncer.hasPushedState(sn, v1Ver, qviews.QueryViewStateDropped)
+	}, 5*time.Second, 10*time.Millisecond)
+
+	coll := &model.Collection{
+		DBID:                dbID,
+		DBName:              dbName,
+		CollectionID:        collID,
+		Name:                collName,
+		ShardsNum:           1,
+		VirtualChannelNames: []string{vchannel},
+		Partitions: []*model.Partition{
+			{PartitionID: defaultPartID, PartitionName: "_default", CollectionID: collID, State: pb.PartitionState_PartitionCreated},
+			{PartitionID: p1ID, PartitionName: "p1", CollectionID: collID, State: pb.PartitionState_PartitionCreated},
+			{PartitionID: p2ID, PartitionName: "p2", CollectionID: collID, State: pb.PartitionState_PartitionCreated},
+		},
+	}
+	metaMock := rootcoordmocks.NewIMetaTable(t)
+	metaMock.EXPECT().GetDatabaseByID(mock.Anything, dbID, mock.Anything).Return(&model.Database{ID: dbID, Name: dbName}, nil)
+	metaMock.EXPECT().GetCollectionByName(mock.Anything, dbName, collName, mock.Anything, mock.Anything).Return(coll, nil)
+
+	var broadcasts int
+	bapi := mock_broadcaster.NewMockBroadcastAPI(t)
+	bapi.EXPECT().Close().Return()
+	bapi.EXPECT().Broadcast(mock.Anything, mock.Anything).RunAndReturn(
+		func(context.Context, message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
+			broadcasts++
+			return &types.BroadcastAppendResult{}, nil
+		},
+	)
+	mb := mock_broadcaster.NewMockBroadcaster(t)
+	mb.EXPECT().WithResourceKeys(
+		mock.Anything,
+		message.NewSharedDBNameResourceKey(dbName),
+		message.NewExclusiveCollectionNameResourceKey(dbName, collName),
+	).Return(bapi, nil)
+	mb.EXPECT().Close().Return().Maybe()
+	registerRootCoordTestBroadcaster(t, mb)
+
+	core := &Core{meta: metaMock}
+
+	// V1 is Dropping without SN Dropped confirmation and V2 is not Up yet -> MUST reject with 113 SystemError non-retriable.
+	err = core.broadcastDropPartition(context.Background(), &milvuspb.DropPartitionRequest{
+		DbName:         dbName,
+		CollectionName: collName,
+		PartitionName:  "p1",
+	})
+	require.ErrorIs(t, err, merr.ErrCollectionDDLConflict)
+	require.Equal(t, int32(113), merr.Code(err))
+	require.Equal(t, merr.SystemError, merr.GetErrorType(err))
+	status := merr.Status(err)
+	require.NotEqual(t, "true", status.GetExtraInfo()[merr.InputErrorFlagKey])
+	require.False(t, status.GetRetriable())
+	require.False(t, merr.IsRetryableErr(merr.Error(status)))
+	require.Zero(t, broadcasts)
+
+	// Once SN confirms Dropped for V1, DropPartition("p1") succeeds immediately even before V2 reaches Up.
+	require.Eventually(t, func() bool {
+		testSyncer.report(collID, sn, v1Ver, qviews.QueryViewStateDropped)
+		return !registry.HasActiveViewForPartition(collID, p1ID, func(version uint64) bool {
+			return store.VersionContainsPartition(collID, version, p1ID)
+		})
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, core.broadcastDropPartition(context.Background(), &milvuspb.DropPartitionRequest{
+		DbName:         dbName,
+		CollectionName: collName,
+		PartitionName:  "p1",
+	}))
+	require.Equal(t, 1, broadcasts)
 }

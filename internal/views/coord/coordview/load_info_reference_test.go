@@ -11,12 +11,19 @@ import (
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-type stubLoadInfoRefs struct{}
+type stubLoadInfoRefs struct {
+	currentVersion atomic.Uint64
+}
 
 func (*stubLoadInfoRefs) AcquireLoadInfo(context.Context, int64, uint64) (func(), error) {
 	panic("patch with mockey")
+}
+
+func (s *stubLoadInfoRefs) GetConfigVersion(int64) uint64 {
+	return s.currentVersion.Load()
 }
 
 func TestLoadInfoReferenceUntilDurableRemoval(t *testing.T) {
@@ -30,7 +37,9 @@ func TestLoadInfoReferenceUntilDurableRemoval(t *testing.T) {
 	defer patch.UnPatch()
 	catalog, transport := newMockCatalog(), newMockSyncer()
 	registry := newTestRegistry(t, catalog, transport)
-	registry.loadInfoRefs = &stubLoadInfoRefs{}
+	loadInfoRefs := &stubLoadInfoRefs{}
+	loadInfoRefs.currentVersion.Store(55)
+	registry.loadInfoRefs = loadInfoRefs
 	manager := registry.Ensure(testShardID)
 	builder := testBuilder(1, 1, 1).SetLoadInfoVersion(55)
 	require.NoError(t, manager.AddPreparing(t.Context(), builder))
@@ -71,7 +80,9 @@ func TestLoadInfoReferenceRollbackAfterReleaseDuringAcquire(t *testing.T) {
 		return sync.OnceFunc(func() { refs.Add(-1) }), nil
 	}).Build()
 	defer patch.UnPatch()
-	manager := newShardViewManager(t.Context(), testShardID, &capturedDirtyViewEventSubmitter{}, nil, nil, &stubLoadInfoRefs{})
+	loadInfoRefs := &stubLoadInfoRefs{}
+	loadInfoRefs.currentVersion.Store(55)
+	manager := newShardViewManager(t.Context(), testShardID, &capturedDirtyViewEventSubmitter{}, nil, nil, loadInfoRefs)
 	done := make(chan error, 1)
 	go func() { done <- manager.AddPreparing(t.Context(), testBuilder(1, 1, 1).SetLoadInfoVersion(55)) }()
 	awaitReferenceOperation(t, started)
@@ -100,4 +111,42 @@ func TestLoadInfoReferenceRecoveredBeforeNodeSync(t *testing.T) {
 	require.EqualValues(t, 1, refs.Load(), "Unrecoverable is still a live metadata owner")
 	manager.abortRecovery()
 	require.Zero(t, refs.Load())
+}
+
+func TestLoadInfoStaleVersionRejectedAfterAcquire(t *testing.T) {
+	started, unblock := make(chan struct{}), make(chan struct{})
+	var refs atomic.Int32
+	patch := mockey.Mock((*stubLoadInfoRefs).AcquireLoadInfo).To(func(_ context.Context, _ int64, version uint64) (func(), error) {
+		require.EqualValues(t, 55, version)
+		refs.Add(1)
+		close(started)
+		<-unblock
+		return sync.OnceFunc(func() { refs.Add(-1) }), nil
+	}).Build()
+	defer patch.UnPatch()
+
+	loadInfoRefs := &stubLoadInfoRefs{}
+	loadInfoRefs.currentVersion.Store(55)
+	catalog, transport := newMockCatalog(), newMockSyncer()
+	reg := newTestRegistry(t, catalog, transport)
+	reg.loadInfoRefs = loadInfoRefs
+	manager := reg.Ensure(testShardID)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- manager.AddPreparing(t.Context(), testBuilder(1, 1, 1).SetLoadInfoVersion(55))
+	}()
+	awaitReferenceOperation(t, started)
+
+	// Simulate partial ReleasePartitions publishing V2 (56) while V1's Prepare
+	// is paused after AcquireLoadInfo and before registering in manager.views.
+	loadInfoRefs.currentVersion.Store(56)
+	require.False(t, reg.HasActiveViewForPartition(testCollectionID, 1, func(v uint64) bool { return v == 55 }))
+
+	close(unblock)
+	err := awaitReferenceOperation(t, done)
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.Zero(t, refs.Load(), "rejected stale Prepare must release acquired LoadInfoRef")
+	require.Empty(t, manager.views, "stale V1 must never register after LoadConfig moved to V2")
+	require.Nil(t, reg.Get(testShardID), "empty manager must be removed after failed initial Prepare")
 }

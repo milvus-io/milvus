@@ -344,10 +344,11 @@ func (r *ShardViewRegistry) HasCollectionShards(collectionID int64) bool {
 }
 
 // HasActiveViewForPartition reports whether any resident shard of collectionID
-// still has a Preparing, Ready, Up, or Unrecoverable QueryView covering
-// partitionID. Down and Dropping views are excluded: they no longer admit new
-// query plans on StreamingNode and retain their own DataView/LoadInfo pins
-// until durable removal completes.
+// still has a QueryView that can serve or admit new query plans for
+// partitionID. Preparing, Ready, Up, and Unrecoverable views always count as
+// active; Down and Dropping views are excluded only once StreamingNode has
+// confirmed Down/Dropped or a same-schema Up view with a strictly higher
+// LoadInfoVersion already fences them on StreamingNode.
 func (r *ShardViewRegistry) HasActiveViewForPartition(collectionID, partitionID int64, versionContainsPartition func(version uint64) bool) bool {
 	r.mu.RLock()
 	managers := make([]*ShardViewManager, 0, len(r.collectionShards[collectionID]))

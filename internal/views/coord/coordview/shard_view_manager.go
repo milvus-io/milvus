@@ -21,9 +21,13 @@ import (
 type DataViewRefProvider = qviews.DataViewRefProvider
 
 // LoadInfoRefProvider protects immutable requirements until final durable View
-// removal. Acquisition may perform synchronization and runs outside manager locks.
+// removal and exposes the authoritative live requirements version. Acquisition
+// may perform synchronization and runs outside manager locks; GetConfigVersion
+// is an O(1) read of the store's leaf RWMutex (never acquiring collectionLocks,
+// referenceLocks, or calling back into coordview) so it is safe under m.mu.
 type LoadInfoRefProvider interface {
 	AcquireLoadInfo(context.Context, int64, uint64) (func(), error)
+	GetConfigVersion(int64) uint64
 }
 
 // ShardViewManager manages multiple QueryViews for a single shard (vchannel)
@@ -1125,20 +1129,56 @@ func (m *ShardViewManager) releaseEmptyAfterFailedPrepareLocked() {
 }
 
 // activeViewPartitionCheck returns the distinct non-zero LoadInfoVersions of
-// non-retiring views (Preparing, Ready, Up, Unrecoverable) on this shard and
-// reports whether any legacy version-0 active view directly references
-// partitionID. Callers resolve version partition membership after m.mu is
-// released to avoid lock nesting with LoadConfigStore.
+// views on this shard that can still serve or admit new query plans on
+// StreamingNode, and reports whether any legacy version-0 such view directly
+// references partitionID. Callers resolve version partition membership after
+// m.mu is released to avoid lock nesting with LoadConfigStore.
+//
+// A view cannot admit new query plans on StreamingNode only when:
+//   - it has reached Dropped (SN already confirmed Dropped), or
+//   - it is Down or Dropping AND either:
+//     (a) StreamingNode already confirmed Down or Dropped (sm.snState), or
+//     (b) a same-schema Up view exists on this shard with a strictly higher
+//     LoadInfoVersion (SN persists Up before reporting it to Coord and
+//     fences all older LoadInfoVersions of that schema in
+//     tryAcquireUpViewForSchema).
 func (m *ShardViewManager) activeViewPartitionCheck(partitionID int64) (versions []uint64, legacyMatch bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	var maxUpLoadInfoBySchema map[int32]uint64
 	for _, sm := range m.views {
+		if sm.State() != qviews.QueryViewStateUp {
+			continue
+		}
+		meta := sm.View().GetMeta()
+		schemaVer := meta.GetSchemaVersion()
+		loadInfoVer := meta.GetLoadInfoVersion()
+		if maxUpLoadInfoBySchema == nil {
+			maxUpLoadInfoBySchema = make(map[int32]uint64)
+		}
+		if loadInfoVer > maxUpLoadInfoBySchema[schemaVer] {
+			maxUpLoadInfoBySchema[schemaVer] = loadInfoVer
+		}
+	}
+
+	for _, sm := range m.views {
+		meta := sm.View().GetMeta()
 		switch sm.State() {
+		case qviews.QueryViewStateDropped:
+			continue
+		case qviews.QueryViewStateDown, qviews.QueryViewStateDropping:
+			if sm.snState == qviews.QueryViewStateDown || sm.snState == qviews.QueryViewStateDropped {
+				continue
+			}
+			if maxUp, ok := maxUpLoadInfoBySchema[meta.GetSchemaVersion()]; ok && maxUp > meta.GetLoadInfoVersion() {
+				continue
+			}
 		case qviews.QueryViewStatePreparing, qviews.QueryViewStateReady, qviews.QueryViewStateUp, qviews.QueryViewStateUnrecoverable:
 		default:
 			continue
 		}
-		if version := sm.View().GetMeta().GetLoadInfoVersion(); version != 0 {
+		if version := meta.GetLoadInfoVersion(); version != 0 {
 			if !slices.Contains(versions, version) {
 				versions = append(versions, version)
 			}

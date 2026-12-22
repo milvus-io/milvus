@@ -338,3 +338,48 @@ func TestControlledDownClearsFreshLeaseWithoutActiveCalls(t *testing.T) {
 	require.Equal(t, qviews.QueryViewStateDown, entry.sm.State())
 	require.Nil(t, entry.downTimer)
 }
+
+func TestSNStillLeasesV1UntilDroppedOrSameSchemaV2Up(t *testing.T) {
+	cat, mgr, reports := newMockCatalog(), newMockResourceManager(), &reportCollector{}
+	h := recoverSNQueryViewHandler(t.Context(), testPChannel, cat, mgr, nil)
+
+	// V1 (schema 0, LoadInfoVersion=1) becomes persisted Up on SN (even if its Up
+	// report to Coord is delayed so Coord still treats V1 as Ready and preempts it).
+	v1Prep := newPreparingSNView(1).IntoProto()
+	v1Prep.Meta.LoadInfoVersion = 1
+	v1PrepView := qviews.NewQueryViewAtWorkNodeFromProto(v1Prep)
+	h.ApplyViews([]handler.ApplyView{{View: v1PrepView, OnReport: reports.onReport}})
+	res1, ok := mgr.getAcquired(v1PrepView.QueryViewKey())
+	require.True(t, ok)
+	res1.OnReady()
+
+	v1Up := newSNViewWithState(1, viewpb.QueryViewState_QueryViewStateUp).IntoProto()
+	v1Up.Meta.LoadInfoVersion = 1
+	h.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(v1Up), OnReport: reports.onReport}})
+	shardID := v1PrepView.ShardID()
+
+	// V2 (schema 0, LoadInfoVersion=2) starts Preparing while V1's Dropped sync is
+	// still undelivered -> SN STILL grants new leases to V1!
+	v2Prep := newPreparingSNView(2).IntoProto()
+	v2Prep.Meta.LoadInfoVersion = 2
+	v2PrepView := qviews.NewQueryViewAtWorkNodeFromProto(v2Prep)
+	h.ApplyViews([]handler.ApplyView{{View: v2PrepView, OnReport: reports.onReport}})
+
+	lease, err := h.AcquireLatestUpView(t.Context(), shardID)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, lease.Meta.GetLoadInfoVersion(), "SN still leases V1 while V2 is Preparing and Dropped is undelivered")
+	lease.Release()
+
+	// Once same-schema V2 reaches Up, SN fences V1 immediately (even without V1 Dropped).
+	res2, ok := mgr.getAcquired(v2PrepView.QueryViewKey())
+	require.True(t, ok)
+	res2.OnReady()
+	v2Up := newSNViewWithState(2, viewpb.QueryViewState_QueryViewStateUp).IntoProto()
+	v2Up.Meta.LoadInfoVersion = 2
+	h.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(v2Up), OnReport: reports.onReport}})
+
+	lease, err = h.AcquireLatestUpView(t.Context(), shardID)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, lease.Meta.GetLoadInfoVersion(), "same-schema V2 Up fences V1")
+	lease.Release()
+}

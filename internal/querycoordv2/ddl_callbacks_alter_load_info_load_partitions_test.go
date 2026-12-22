@@ -691,6 +691,41 @@ func TestBroadcastLoadPartitionsValidationPathsAndVerifiedCollectionReuse(t *tes
 		require.EqualValues(t, 2, getCollCalls.Load())
 	})
 
+	t.Run("multi_partition_duplicates_and_empty_request", func(t *testing.T) {
+		server, _, _ := newLoadConfigQViewsServer(t)
+		putTestCollection(server, testDescribeCollection(collectionID, vchannels), defaultPartID, p1ID, p2ID)
+
+		// Duplicates where all requested IDs exist -> succeeds.
+		bapiOK := registerBroadcaster(t, true)
+		err := server.broadcastAlterLoadConfigCollectionV2ForLoadPartitions(context.Background(), &querypb.LoadPartitionsRequest{
+			CollectionID:  collectionID,
+			PartitionIDs:  []int64{p1ID, p1ID, p2ID, p2ID},
+			ReplicaNumber: 1,
+		})
+		require.NoError(t, err)
+		bapiOK.AssertNumberOfCalls(t, "Broadcast", 1)
+
+		// Duplicate missing IDs -> reports first missing deterministically.
+		bapiMiss := registerBroadcaster(t, false)
+		err = server.broadcastAlterLoadConfigCollectionV2ForLoadPartitions(context.Background(), &querypb.LoadPartitionsRequest{
+			CollectionID: collectionID,
+			PartitionIDs: []int64{p1ID, missing1ID, missing1ID, missing2ID},
+		})
+		require.ErrorIs(t, err, merr.ErrPartitionNotFound)
+		require.ErrorContains(t, err, fmt.Sprintf("%d", missing1ID))
+		bapiMiss.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
+
+		// Empty partition IDs slice -> does not panic or spuriously report missing partition.
+		bapiEmpty := registerBroadcaster(t, true)
+		err = server.broadcastAlterLoadConfigCollectionV2ForLoadPartitions(context.Background(), &querypb.LoadPartitionsRequest{
+			CollectionID:  collectionID,
+			PartitionIDs:  []int64{},
+			ReplicaNumber: 1,
+		})
+		require.NoError(t, err)
+		bapiEmpty.AssertNumberOfCalls(t, "Broadcast", 1)
+	})
+
 	t.Run("load_collection_reuses_verified_collection_without_extra_lookup", func(t *testing.T) {
 		server, _, _ := newLoadConfigQViewsServer(t)
 		putTestCollection(server, testDescribeCollection(collectionID, vchannels), defaultPartID, p1ID)
