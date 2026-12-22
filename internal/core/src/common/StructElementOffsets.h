@@ -202,9 +202,15 @@ class StructElementOffsetsSealed : public IStructElementOffsets {
     // offsets-build path.
     static std::shared_ptr<StructElementOffsetsSealed>
     BuildAllZeros(int64_t row_count, bool rows_valid = true) {
+        return BuildFromStarts(std::vector<int32_t>(row_count + 1, 0),
+                               TargetBitmap(row_count, rows_valid));
+    }
+
+    static std::shared_ptr<StructElementOffsetsSealed>
+    BuildFromStarts(std::vector<int32_t> starts, TargetBitmap validity) {
+        const auto row_count = static_cast<int64_t>(validity.size());
         auto result = std::make_shared<StructElementOffsetsSealed>(
-            std::vector<int32_t>(row_count + 1, 0),
-            TargetBitmap(row_count, rows_valid));
+            std::move(starts), std::move(validity));
         result->resource_size_ = EstimateBytes(row_count);
         cachinglayer::Manager::GetInstance().ChargeLoadedResource(
             cachinglayer::ResourceUsage{result->resource_size_, 0});
