@@ -73,7 +73,9 @@ func createPreImportV3Tasks(jc *importV3JobContext) error {
 			scanFiles = append(scanFiles, files...)
 		}
 	}
-	fileSizes := preImportFileSizes(jc.ctx, jc.meta, jc.job, scanFiles)
+	sizingCtx, cancel := context.WithTimeout(jc.ctx, Params.DataCoordCfg.ImportCheckIntervalHigh.GetAsDuration(time.Second))
+	fileSizes := preImportFileSizes(sizingCtx, jc.meta, jc.job, scanFiles)
+	cancel()
 	target := GetSegmentMaxSize(jc.job, jc.indexMeta)
 	tasks := make([]ImportTask, 0, len(fileGroups))
 	for i, files := range fileGroups {
@@ -244,28 +246,16 @@ func preImportV3FileRows(ctx context.Context, job ImportJob, tasks []ImportTask,
 	}), true
 }
 
-// Packing may use encoded bytes. Admission uses the decoded working-set size.
-type sourceSizes struct {
-	packing int64
-	decoded int64
-}
-
-func preImportV3Sizes(tasks []ImportTask) map[int64]sourceSizes {
-	out := make(map[int64]sourceSizes)
+// Preimport records the best available input size for grouping and admission.
+func preImportV3Sizes(tasks []ImportTask) map[int64]int64 {
+	out := make(map[int64]int64)
 	for _, t := range tasks {
 		for _, stat := range t.(*preImportV3Task).GetV3FileStats() {
 			size := stat.GetTotalMemorySize()
 			if size <= 0 {
 				size = stat.GetFileSize()
 			}
-			sizes, seen := out[stat.GetFileId()]
-			sizes.packing += size
-			if stat.GetDecodedBytes() <= 0 || (seen && sizes.decoded == 0) {
-				sizes.decoded = 0
-			} else {
-				sizes.decoded += stat.GetDecodedBytes()
-			}
-			out[stat.GetFileId()] = sizes
+			out[stat.GetFileId()] += max(size, 0)
 		}
 	}
 	return out

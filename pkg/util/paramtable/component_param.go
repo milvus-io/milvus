@@ -9422,7 +9422,7 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 		Key:          "dataCoord.taskResource.copySegmentMemory",
 		Version:      "3.0.7",
 		DefaultValue: "1g",
-		Doc:          "Memory budget per snapshot export or restore copy task.",
+		Doc:          "Memory basis per snapshot export or restore copy task, before applying importMemoryFactor.",
 		Export:       false,
 	}
 	p.TaskResourceCopySegmentMemory.Init(base.mgr)
@@ -9431,7 +9431,7 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 		Key:          "dataCoord.taskResource.externalRefreshMemory",
 		Version:      "3.0.1",
 		DefaultValue: "1g",
-		Doc:          "memory of a refresh external collection task; it does not scale with an input DataCoord can size, so it is a fixed budget",
+		Doc:          "Memory basis per external collection refresh task, before applying importMemoryFactor.",
 		Export:       false,
 	}
 	p.TaskResourceExternalRefreshMemory.Init(base.mgr)

@@ -70,7 +70,7 @@ func TestImportUsesPersistedSegmentTarget(t *testing.T) {
 			v2 := &Task{ImportMeta: im}
 			v2.Task.Store(&datapb.ImportTaskV2{JobID: 1, SegmentTargetBytes: target, FileStats: []*datapb.ImportFileStats{{TotalMemorySize: source}}})
 			v3 := NewImportTaskV3(&datapb.ImportTaskV3{JobId: 1, SegmentTargetBytes: target, Fragments: []*importv3pb.FragmentRef{{LogicalBytes: source}}}, im, nil, nil)
-			reshard := newReshardTask(&datapb.ReshardTask{JobId: 1, SegmentTargetBytes: target, DecodedBytes: source}, im, nil, nil)
+			reshard := newReshardTask(&datapb.ReshardTask{JobId: 1, SegmentTargetBytes: target, InputBytes: source}, im, nil, nil)
 			basis := taskresource.ClampMemory(taskresource.BoundedSegmentBasis(source, target))
 			assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 2 * basis}, v2.GetTaskResource())
 			assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 2 * basis}, v3.GetTaskResource())
@@ -272,7 +272,7 @@ func TestPreImportV3TaskResource(t *testing.T) {
 			task := newPreImportTaskV3(&datapb.PreImportTaskV3{JobId: 1, TaskId: 2, FileStats: stats, SegmentTargetBytes: target}, im)
 			assert.Equal(t, tc.want, task.GetTaskResource())
 			for _, file := range stats {
-				file.DecodedBytes = 100 << 20
+				file.TotalMemorySize = 100 << 20
 			}
 			assert.Equal(t, tc.want, task.GetTaskResource(), "retry")
 			for _, file := range stats {

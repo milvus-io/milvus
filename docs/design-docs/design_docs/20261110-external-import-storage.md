@@ -53,7 +53,7 @@ It uses the existing S3-compatible client factory and static credentials.
 > Note: `storage.endpoint` is validated for host/port syntax only. Milvus does
 > not filter private, loopback, or cloud metadata addresses or perform DNS/SSRF
 > checks on caller-supplied endpoints. Operators in shared or untrusted
-> environments should restrict worker egress at the network/infrastructure layer.
+> environments should restrict DataCoord and worker egress at the network/infrastructure layer.
 
 Example REST request body for the existing import endpoint:
 
@@ -95,6 +95,11 @@ validate object keys via `ValidateSourceStorageFilePaths` at Proxy admission
 and in DataCoord (`ValidateImportFilePaths`) before WAL broadcast. Because only
 validated messages enter the Import WAL, the ACK callback records the job
 directly without mutating or re-validating durable source options.
+
+DataCoord may query source object sizes before it publishes scan-based
+preimport tasks. It uses the same request-scoped source configuration, limits
+sizing to the check interval and falls back to the segment target when sizing
+is unavailable.
 
 The job's options travel unchanged in preimport/import requests and V3 reshard
 plans. Each DataNode worker task entry point (`importv2.PreImportTask`,
