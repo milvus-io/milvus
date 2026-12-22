@@ -56,7 +56,20 @@ func encryptedCompaction(plan *datapb.CompactionPlan) bool {
 	return encrypted || len(plan.GetPluginContext()) > 0
 }
 
-// compactionReadBasis returns the I/O basis supplied by DataCoord. Admission
+func compactionBudget(plan *datapb.CompactionPlan, memoryBytes int64) taskcost.Budget {
+	if memoryBytes > 0 {
+		// The target bounds streaming I/O even when the admission estimate
+		// includes the complete input (scalar clustering) or delete maps.
+		basis := compactionTargetSegmentSize(plan)
+		if supplied := plan.GetReadBasisBytes(); supplied > 0 {
+			basis = min(basis, supplied)
+		}
+		return taskcost.NewTaskBudget(memoryBytes, basis)
+	}
+	return taskcost.NewBudget(compactionReadBasis(plan))
+}
+
+// compactionReadBasis returns the fallback I/O basis for unpriced requests. Admission
 // can include other resident data, such as a scalar clustering histogram.
 // Older plans use the input size capped at the output target, or the target
 // alone if the input size is unknown.
@@ -135,7 +148,7 @@ func (t *compactionTextIndexes) build(ctx context.Context, segment *datapb.Compa
 		Rows:           segment.GetNumOfRows(),
 		ScalarVersion:  t.plan.GetCurrentScalarIndexVersion(),
 		MemoryBytes:    t.params.TaskMemoryBytes,
-		ReadBasisBytes: compactionReadBasis(t.plan),
+		ReadBasisBytes: compactionBudget(t.plan, t.params.TaskMemoryBytes).BasisBytes(),
 	}
 	return build.BuildText(ctx, t.cm, fields, columns)
 }

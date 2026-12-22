@@ -110,9 +110,8 @@ func executeImportPlan(
 	// without it the writer dereferences a nil callback on the first stats write.
 	writerOptions = append(writerOptions, storage.WithPluginContext(pluginContext), storage.WithUploader(flushio.NewBinlogIO(cm).Upload))
 	fragments := plan.GetFragments()
-	basis := taskcost.ImportReadBasis(req.GetReadBasisBytes(), memoryBudget)
 	// Intermediate and final passes run serially, with one output at a time.
-	budget := taskcost.NewBudget(basis)
+	budget := taskcost.NewTaskBudget(memoryBudget, req.GetReadBasisBytes())
 	writeBytes := budget.WriteBufferBytes(1)
 	writerOptions = append(writerOptions, storage.WithBufferSize(writeBytes))
 	// Only one fan-in group is open at a time, including on intermediate passes.

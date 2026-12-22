@@ -30,7 +30,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
-	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -243,9 +242,9 @@ func (t *mixCompactionTask) mergeSplit(
 	}
 
 	lineage := newTextSizeLineage(writerSchema, t.lobContext, t.plan.GetSegmentBinlogs())
-	readBasis := compactionReadBasis(t.plan)
-	budget := taskcost.NewBudget(readBasis)
+	budget := compactionBudget(t.plan, t.compactionParams.TaskMemoryBytes)
 	mWriter.setWriteBudget(budget.WriteBufferBytes(1))
+	mWriter.syncClose = true
 	readBufferSize := budget.ReadBatchBytes(1)
 	for i, seg := range t.plan.GetSegmentBinlogs() {
 		input, err := t.prepareMixSegment(ctx, seg, pkField, readBufferSize)
@@ -363,6 +362,9 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 
 	records := storage.NewRecordIterator(input.reader)
 	defer records.Release()
+	var output storage.RecordOutput
+	defer output.Wait()
+	write := func(r storage.Record) error { return mWriter.write(r, onWritten) }
 	for {
 		var r storage.Record
 		r, err = records.Next()
@@ -454,7 +456,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 					if out != rec {
 						defer out.Release()
 					}
-					return mWriter.write(out, onWritten)
+					return output.Write(out, write)
 				}()
 				if err != nil {
 					rb.Release()
@@ -465,7 +467,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 			rb.Release()
 		} else {
 			out := overwriteRecordTimestamps(r, seg.GetCommitTimestamp())
-			err := mWriter.write(out, onWritten)
+			err := output.Write(out, write)
 			if out != r {
 				out.Release()
 			}
@@ -477,6 +479,9 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 		cleanupMaterializedRecord(r)
 	}
 
+	if err = output.Wait(); err != nil {
+		return 0, 0, err
+	}
 	if lineage != nil {
 		lineage.sources[source].read = totalRowsRead
 	}

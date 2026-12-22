@@ -522,28 +522,40 @@ func appendSelectedPrimitive[T any, B interface {
 // budget. Count variable payloads at the selected offsets, including defaults.
 // A single oversized row must still make progress in an empty builder.
 func (b *RecordBuilder) SelectedRowsWithin(rec Record, rows []int, limit uint64) (int, error) {
-	if err := b.prepareAppendDefaults(); err != nil {
-		return 0, err
-	}
 	if b.columns == nil {
 		b.columns = make([]arrow.Array, len(b.fields))
 	}
 	defer clear(b.columns)
-	var fixed uint64
+	if err := b.resolveSelectedColumns(rec, b.columns); err != nil {
+		return 0, err
+	}
+	return b.selectedRowsWithin(b.columns, rows, limit)
+}
+
+func (b *RecordBuilder) resolveSelectedColumns(rec Record, columns []arrow.Array) error {
 	for i, field := range b.fields {
 		col, ok := TryRecordColumn(rec, field.GetFieldID())
 		if !ok {
-			return 0, merr.WrapErrDataIntegrityMsg("missing source column for field %d", field.GetFieldID())
+			return merr.WrapErrDataIntegrityMsg("missing source column for field %d", field.GetFieldID())
 		}
+		columns[i] = col
+	}
+	return nil
+}
+
+func (b *RecordBuilder) selectedRowsWithin(columns []arrow.Array, rows []int, limit uint64) (int, error) {
+	if err := b.prepareAppendDefaults(); err != nil {
+		return 0, err
+	}
+	var fixed uint64
+	for _, col := range columns {
 		if dt, ok := col.DataType().(arrow.FixedWidthDataType); ok {
 			fixed += uint64(dt.Bytes())
-		} else {
-			b.columns[i] = col
 		}
 	}
 	for i, row := range rows {
 		size := fixed
-		for j, col := range b.columns {
+		for j, col := range columns {
 			switch a := col.(type) {
 			case *array.String:
 				size += 4
@@ -580,14 +592,22 @@ func (b *RecordBuilder) SelectedRowsWithin(rec Record, rows []int, limit uint64)
 // AppendSelected appends selected rows in column order. The caller provides
 // valid source row positions and a common physical representation for TEXT.
 func (b *RecordBuilder) AppendSelected(rec Record, rows []int) error {
+	if b.columns == nil {
+		b.columns = make([]arrow.Array, len(b.fields))
+	}
+	defer clear(b.columns)
+	if err := b.resolveSelectedColumns(rec, b.columns); err != nil {
+		return err
+	}
+	return b.appendSelectedColumns(b.columns, rows)
+}
+
+func (b *RecordBuilder) appendSelectedColumns(columns []arrow.Array, rows []int) error {
 	if err := b.prepareAppendDefaults(); err != nil {
 		return err
 	}
 	for i, field := range b.fields {
-		col, ok := TryRecordColumn(rec, field.GetFieldID())
-		if !ok {
-			return merr.WrapErrDataIntegrityMsg("missing source column for field %d", field.GetFieldID())
-		}
+		col := columns[i]
 		builder, mismatchNonEmpty := b.syncTextBuilder(i, col)
 		if col.NullN() == 0 && arrow.TypeEqual(col.DataType(), builder.Type()) {
 			switch dst := builder.(type) {

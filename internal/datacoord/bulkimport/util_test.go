@@ -166,12 +166,37 @@ func TestImportUtil_NewPreImportTasks(t *testing.T) {
 		id := rand.Int63()
 		return id, id + n, nil
 	})
-	tasks, err := NewPreImportTasks(fileGroups, job, alloc, nil, 128<<20)
+	fileSizes := map[int64]int64{0: 8 << 20, 1: 16 << 20}
+	tasks, err := NewPreImportTasks(fileGroups, job, alloc, nil, 128<<20, fileSizes)
 	assert.NoError(t, err)
 	assert.Equal(t, 2, len(tasks))
 	for _, task := range tasks {
 		require.EqualValues(t, 128<<20, task.(*PreImportTask).Task.Load().GetSegmentTargetBytes())
+		for _, stat := range task.GetFileStats() {
+			require.Equal(t, fileSizes[stat.GetImportFile().GetId()], stat.GetFileSize())
+		}
 	}
+}
+
+func TestPreImportFileSizes(t *testing.T) {
+	paramtable.Init()
+	cm := mocks2.NewChunkManager(t)
+	cm.EXPECT().Size(mock.Anything, "a.json").Return(int64(8<<20), nil).Once()
+	cm.EXPECT().Size(mock.Anything, "b.csv").Return(int64(2<<20), nil).Once()
+	cm.EXPECT().Size(mock.Anything, "c.parquet").Return(int64(4<<20), nil).Once()
+	cm.EXPECT().Size(mock.Anything, "d.npy").Return(int64(1<<20), nil).Once()
+	cm.EXPECT().Size(mock.Anything, "e.npy").Return(int64(3<<20), nil).Once()
+	cm.EXPECT().Size(mock.Anything, "missing.json").Return(0, errors.New("missing")).Once()
+	job := &Job{ImportJob: &datapb.ImportJob{JobID: 1}}
+	files := []*internalpb.ImportFile{
+		{Id: 1, Paths: []string{"a.json"}},
+		{Id: 2, Paths: []string{"b.csv"}},
+		{Id: 3, Paths: []string{"c.parquet"}},
+		{Id: 4, Paths: []string{"d.npy", "e.npy"}},
+		{Id: 5, Paths: []string{"missing.json"}},
+	}
+	sizes := preImportFileSizes(context.Background(), &meta.Meta{ChunkManager: cm}, job, files)
+	require.Equal(t, map[int64]int64{1: 8 << 20, 2: 2 << 20, 3: 4 << 20, 4: 4 << 20}, sizes)
 }
 
 func TestImportUtil_NewImportTasks(t *testing.T) {

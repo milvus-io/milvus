@@ -493,15 +493,15 @@ func TestMergeSortClearsOutputColumnsOnReaderError(t *testing.T) {
 					require.Nil(t, column, "finished reader must not keep borrowed output columns")
 				}
 			}
-			var appendColumns func(*RecordBuilder, []arrow.Array, int, int) error
-			mock := mockey.Mock((*RecordBuilder).appendColumns).To(func(b *RecordBuilder, columns []arrow.Array, start, end int) error {
+			var appendColumns func(*RecordBuilder, []arrow.Array, []int) error
+			mock := mockey.Mock((*RecordBuilder).appendSelectedColumns).To(func(b *RecordBuilder, columns []arrow.Array, rows []int) error {
 				if finishedColumns == nil {
 					finishedColumns = columns
 				} else {
 					// Reader 0 is already at EOF while reader 1 still has rows.
 					assertCleared()
 				}
-				return appendColumns(b, columns, start, end)
+				return appendColumns(b, columns, rows)
 			}).Origin(&appendColumns).Build()
 			defer mock.UnPatch()
 
