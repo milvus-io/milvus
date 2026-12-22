@@ -33,11 +33,14 @@ ENV UV_PYTHON_BIN_DIR=/usr/local/bin
 ENV UV_TOOL_DIR=/opt/uv/tools
 ENV UV_TOOL_BIN_DIR=/usr/local/bin
 ENV PYTHON=python3.12
+# cuda-tile is the cuTile kernel generator that the cuVS GPU backend (the
+# default knowhere index engine with WITH_GPU=ON) requires at configure time.
 RUN uv python install 3.12.13 && \
     ln -s /usr/local/bin/python3.12 /usr/local/bin/python3 && \
     uv pip install --python python3.12 --system --break-system-packages \
-        setuptools==80.9.0 wheel==0.45.1 && \
-    uv tool install --python python3.12 conan==2.25.1
+        setuptools==80.9.0 wheel==0.45.1 \
+        'cuda-tile[tileiras]' && \
+    uv tool install --python python3.12 conan==2.33.0
 
 
 
