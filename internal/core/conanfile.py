@@ -131,7 +131,7 @@ class MilvusConan(ConanFile):
         # In Conan 1.x, the consumer's requires implicitly override transitive versions.
         # In Conan 2.x, force=True must be explicit.
         self.requires("boost/1.83.0#4e8a94ac1b88312af95eded83cd81ca8", force=True)
-        self.requires("openssl/3.3.2#9f9f130d58e7c13e76bb8a559f0a6a8b", force=True)
+        self.requires("openssl/3.5.10#da9860195189fb3a5812dc3243ec7869", force=True)
         self.requires(
             "protobuf/5.27.0@milvus/dev#42f031a96d21c230a6e05bcac4bdd633", force=True
         )
