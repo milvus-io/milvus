@@ -982,6 +982,7 @@ message ManifestStatEntry {
 message SegmentManifestDelta {
   repeated ManifestColumnGroup column_groups = 1;
   repeated ManifestStatEntry stats = 2;
+  repeated ManifestVoeGroup voe_groups = 3;
 }
 
 message CompactionSegment {
@@ -2610,4 +2611,10 @@ message SnapshotExportCopyResponse {
   repeated int64 resolved_build_ids = 8;
   // BuildIDs excluded from exported segment artifacts (e.g. retired JSON flat indexes).
   repeated int64 retired_build_ids = 9;
+}
+
+// Transient task result. The manifest transaction assigns group IDs.
+message ManifestVoeGroup {
+  repeated int64 fields = 1;
+  repeated string files = 2;
 }

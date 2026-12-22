@@ -68,13 +68,51 @@ type voeLevel struct {
 }
 
 func newSegmentVoeWriter(schema *schemapb.CollectionSchema) (*VoeWriter, error) {
+	return newVoeWriter(schema, nil)
+}
+
+// NewBackfillVoeWriter restricts output to materialized columns. An existing
+// Struct already owns the outer List, even when its segment predates VOE.
+func NewBackfillVoeWriter(schema *schemapb.CollectionSchema, outputs []*schemapb.FieldSchema, base string, cfg *indexpb.StorageConfig, plugin *indexcgopb.StoragePluginContext) (*VoeWriter, error) {
+	selected := make(map[FieldID]bool, len(outputs))
+	for _, field := range outputs {
+		selected[field.GetFieldID()] = true
+	}
+	w, err := newVoeWriter(schema, selected)
+	if w != nil {
+		w.base, w.config, w.plugin = base, cfg, plugin
+	}
+	return w, err
+}
+
+func newVoeWriter(schema *schemapb.CollectionSchema, selected map[FieldID]bool) (*VoeWriter, error) {
 	w := &VoeWriter{target: voeFileTarget}
 	for _, field := range schema.GetFields() {
+		if selected != nil && !selected[field.GetFieldID()] {
+			continue
+		}
 		if err := w.addColumn(field, nil, nil); err != nil {
 			return nil, err
 		}
 	}
 	for _, parent := range schema.GetStructArrayFields() {
+		if selected != nil {
+			var children []*schemapb.FieldSchema
+			for _, child := range parent.GetFields() {
+				if selected[child.GetFieldID()] {
+					children = append(children, child)
+				}
+			}
+			if len(children) != len(parent.GetFields()) {
+				// Only a full set of siblings can own the outer List.
+				for _, child := range children {
+					if err := w.addColumn(child, parent, nil); err != nil {
+						return nil, err
+					}
+				}
+				continue
+			}
+		}
 		source := pickStructSibling(parent, func(int64) bool { return true })
 		if source == nil {
 			return nil, merr.WrapErrServiceInternalMsg("struct array %d has no physical column", parent.GetFieldID())
@@ -155,7 +193,7 @@ func (w *VoeWriter) addColumn(field *schemapb.FieldSchema, parent *schemapb.Stru
 	if len(col.levels) == 0 || !ownsOuter && len(col.levels) == 1 {
 		return nil
 	}
-	if ownsOuter {
+	if ownsOuter || source == nil {
 		id := field.GetFieldID()
 		if parent != nil && ownsOuter {
 			id = parent.GetFieldID()
@@ -410,6 +448,7 @@ func (w *VoeWriter) Flush(rows int64) ([]packed.VoeGroup, error) {
 	if len(w.files) == 0 {
 		return nil, nil
 	}
+	// Backfilled children with zero positions may have no entry.
 	written := make(map[FieldID]bool, len(w.fields))
 	for _, stream := range w.streams {
 		if stream.Begin > 0 {

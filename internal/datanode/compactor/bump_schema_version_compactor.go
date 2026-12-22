@@ -43,6 +43,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -1049,6 +1050,7 @@ func (l *bumpSchemaVersionWriterLease) Cleanup() {
 }
 
 type bumpSchemaVersionWriterResult struct {
+	pluginContext  *indexcgopb.StoragePluginContext
 	writer         bumpSchemaVersionBatchWriter
 	columnGroups   []storagecommon.ColumnGroup
 	storageVersion int64
@@ -1128,6 +1130,7 @@ func (t *bumpSchemaVersionCompactionTask) newV3WriterResult(schema *schemapb.Col
 	)
 
 	return &bumpSchemaVersionWriterResult{
+		pluginContext:  pluginContext,
 		writer:         writer,
 		columnGroups:   columnGroups,
 		storageVersion: segment.GetStorageVersion(),
@@ -1263,6 +1266,11 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 	}
 	writerLease := &bumpSchemaVersionWriterLease{writer: writerResult.writer}
 	defer writerLease.Cleanup()
+	voe, err := storage.NewBackfillVoeWriter(t.plan.GetSchema(), outputFields,
+		writerResult.basePath, t.compactionParams.StorageConfig, writerResult.pluginContext)
+	if err != nil {
+		return nil, err
+	}
 
 	log.Info(ctx, "schema bump writer setup",
 		mlog.Int64("effectiveStorageVersion", writerResult.storageVersion),
@@ -1341,6 +1349,11 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 			outputSchema, wrapped, fieldValidElementsByField, fieldValidElementsUnknown)
 
 		writeStart := time.Now()
+		if err := voe.Append(wrapped); err != nil {
+			cleanupMaterializedRecord(wrapped)
+			span.End()
+			return nil, err
+		}
 		if err := writerResult.writer.Write(wrapped); err != nil {
 			cleanupMaterializedRecord(wrapped)
 			span.End()
@@ -1395,6 +1408,11 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 		return nil, err
 	}
 
+	voeGroups, err := voe.Flush(totalRows)
+	if err != nil {
+		return nil, err
+	}
+
 	// The request selects the response contract. Old coordinators omit the
 	// capability and require a complete manifest; only an opted-in coordinator
 	// can rebase a delta onto the current manifest under its segment lock.
@@ -1420,13 +1438,14 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 		}
 		manifestDelta = &datapb.SegmentManifestDelta{
 			ColumnGroups: packed.ColumnGroupEntriesToProto(columnGroupEntries),
+			VoeGroups:    packed.VoeGroupsToProto(voeGroups),
 			Stats:        packed.StatEntriesToProto(writerResult.v3Stats),
 		}
 	} else {
 		manifestPath, err = packed.CommitManifestUpdates(
 			writerResult.baseManifest,
 			t.compactionParams.StorageConfig,
-			&packed.ManifestUpdates{NewFiles: writerOutput, Stats: writerResult.v3Stats},
+			&packed.ManifestUpdates{NewFiles: writerOutput, Stats: writerResult.v3Stats, VoeGroups: voeGroups},
 		)
 		if err != nil {
 			return nil, merr.Wrap(err, "failed to commit schema bump V3 manifest")

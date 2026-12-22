@@ -96,3 +96,19 @@ func StatEntriesFromProto(entries []*datapb.ManifestStatEntry) []StatEntry {
 	}
 	return out
 }
+
+func VoeGroupsToProto(groups []VoeGroup) []*datapb.ManifestVoeGroup {
+	var result []*datapb.ManifestVoeGroup
+	for _, group := range groups {
+		result = append(result, &datapb.ManifestVoeGroup{Fields: group.Fields, Files: group.Files})
+	}
+	return result
+}
+
+func VoeGroupsFromProto(groups []*datapb.ManifestVoeGroup) []VoeGroup {
+	var result []VoeGroup
+	for _, group := range groups {
+		result = append(result, VoeGroup{Fields: group.GetFields(), Files: group.GetFiles()})
+	}
+	return result
+}

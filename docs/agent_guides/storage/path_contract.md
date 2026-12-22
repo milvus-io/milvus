@@ -103,6 +103,10 @@ Data, statistics and VOE groups share one manifest transaction. Growing
 segments append rows before VOE exists. Retries use fresh file names and
 can leave unreferenced files under a live segment prefix until cleanup.
 
+Internal V3 schema materialization adds a separate group with the new data.
+A new Struct uses its parent ID. A new child of an existing Struct uses its
+own ID for inner streams and reads the shared outer List through the parent.
+
 ## Manifest index artifacts
 
 When `dataCoord.index.writeSegmentIndexToManifest` is enabled, new StorageV3
