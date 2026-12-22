@@ -73,35 +73,25 @@ var (
 func initSQPool() {
 	sqOnce.Do(func() {
 		pt := paramtable.Get()
-		size := &pt.QueryNodeCfg.SearchPoolSize
-		pool := conc.NewPool[any](
-			size.GetAsInt(),
-			conc.WithPreAlloc(false), // pre alloc must be false to resize pool dynamically, use warmup to alloc worker here
-			conc.WithDisablePurge(true),
-		)
 		warmup := func() {
 			runtime.LockOSThread()
 			C.SetThreadName(cgoTagSQ)
 		}
-		conc.WarmupPool(pool, warmup)
-		var mu sync.Mutex
-		resize := func() {
-			mu.Lock()
-			defer mu.Unlock()
+		var pool *conc.Pool[any]
+		pt.WatchPoolSize(&pt.QueryNodeCfg.SearchPoolSize, "qn.sqpool", func(n int) {
+			if pool == nil {
+				pool = conc.NewPool[any](n, conc.WithPreAlloc(false), conc.WithDisablePurge(true))
+				conc.WarmupPool(pool, warmup)
+				return
+			}
 			previous := pool.Cap()
-			if n := size.GetAsInt(); n != previous {
+			if n != previous {
 				resizePool(pool, n, "SQPool")
 				if pool.Cap() > previous {
 					conc.WarmupPool(pool, warmup)
 				}
 			}
-		}
-		pt.Watch(size.Key, config.NewHandler("qn.sqpool", func(evt *config.Event) {
-			if evt.HasUpdated {
-				resize()
-			}
-		}))
-		resize()
+		})
 		sqp.Store(pool)
 		mlog.Info(context.TODO(), "init SQPool done", mlog.Int("size", pool.Cap()))
 	})
@@ -187,22 +177,11 @@ func initLoadPool() {
 			}), // lock os thread for cgo thread disposal
 		)
 
-		var mu sync.Mutex
-		resize := func() {
-			mu.Lock()
-			defer mu.Unlock()
-			if size := pt.QueryNodeCfg.LoadPoolSize.GetAsInt(); size != pool.Cap() {
-				resizePool(pool, size, "LoadPool")
-			}
-		}
-		handler := config.NewHandler("qn.loadpool", func(evt *config.Event) {
-			if evt.HasUpdated {
-				resize()
+		pt.WatchPoolSize(&pt.QueryNodeCfg.LoadPoolSize, "qn.loadpool", func(n int) {
+			if n != pool.Cap() {
+				resizePool(pool, n, "LoadPool")
 			}
 		})
-		pt.Watch(pt.QueryNodeCfg.LoadPoolSize.Key, handler)
-		// Catch updates between initial sizing and watcher registration.
-		resize()
 		loadPool.Store(pool)
 		mlog.Info(context.TODO(), "init loadPool done", mlog.Int("size", pool.Cap()))
 	})

@@ -69,8 +69,7 @@ func blockingRead(ctx context.Context, op string, n int, entered chan<- int, rel
 }
 
 func TestSQSchedulerExecutionCapacity(t *testing.T) {
-	setExecutionSlots(t, "3")
-	pool := executionSlots{active: 2}
+	pool := executionSlots{limit: 3, active: 2}
 	require.True(t, pool.available(false))
 	pool.acquire(false)
 	require.False(t, pool.available(false))
@@ -276,8 +275,7 @@ func TestSQSchedulerBudgetAndGpuSlots(t *testing.T) {
 	require.Equal(t, now.Add(500*time.Millisecond), queueDeadline(now.Add(time.Second), now))
 	require.True(t, queueDeadline(time.Time{}, now).IsZero())
 	temporaryConfig(t, &cfg.MaxGpuReadConcurrency, "1")
-	setExecutionSlots(t, "2")
-	var pool executionSlots
+	pool := executionSlots{limit: 2}
 	pool.acquire(true)
 	require.False(t, pool.available(true))
 	require.True(t, pool.available(false))

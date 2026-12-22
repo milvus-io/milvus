@@ -37,6 +37,10 @@ func TestResizePools(t *testing.T) {
 		defer pt.Reset(item.Key)
 		pool := GetSQPool()
 		assert.Equal(t, item.GetAsInt(), pool.Cap())
+		const ratio = "queryNode.segcore.cgoPoolSizeRatio"
+		defer pt.Reset(ratio)
+		assert.NoError(t, pt.Save(ratio, "1"))
+		assert.Equal(t, hardware.GetCPUNum(), pool.Cap())
 		assert.NoError(t, pt.Save(item.Key, "0.5"))
 		assert.Equal(t, (hardware.GetCPUNum()+1)/2, pool.Cap())
 		assert.NoError(t, pt.Save(item.Key, "0"))
@@ -71,11 +75,13 @@ func TestResizePools(t *testing.T) {
 		initial := pool.Cap()
 		assert.Equal(t, item.GetAsInt(), initial)
 		assert.NoError(t, pt.Save(middle, "2"))
-		assert.Equal(t, initial, pool.Cap())
+		assert.Equal(t, min(1024, 2*hardware.GetCPUNum()), pool.Cap())
 		assert.NoError(t, pt.Save(item.Key, "0.5"))
 		assert.Equal(t, (hardware.GetCPUNum()+1)/2, pool.Cap())
 		assert.NoError(t, pt.Save(item.Key, "4096"))
 		assert.Equal(t, initial, pool.Cap())
+		assert.NoError(t, pt.Remove(item.Key))
+		assert.Equal(t, min(1024, 2*hardware.GetCPUNum()), pool.Cap())
 	})
 
 	t.Run("MutatePool", func(t *testing.T) {

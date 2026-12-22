@@ -74,17 +74,6 @@ func UpdateMiddlePriorityThreadCoreCoefficient(coefficient float64) {
 	C.SetMiddlePriorityThreadCoreCoefficient(C.float(coefficient))
 }
 
-func registerSearchFanoutPoolSize(pt *paramtable.ComponentParam, resize func(int)) {
-	item := &pt.QueryNodeCfg.SearchFanoutPoolSize
-	registerConfigWatcherWithCatchUp(func(apply func()) {
-		pt.Watch(item.Key, config.NewHandler("querynode.searchfanout.poolsize", func(evt *config.Event) {
-			if evt.HasUpdated {
-				apply()
-			}
-		}))
-	}, func() { resize(item.GetAsInt()) })
-}
-
 func updateSearchFanoutThreads(threads int) {
 	C.executor_set_search_fanout_thread_num(C.int(threads))
 }

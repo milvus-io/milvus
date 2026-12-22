@@ -8,40 +8,20 @@ package cgo
 */
 import "C"
 
-import (
-	"sync"
-
-	"github.com/milvus-io/milvus/pkg/v3/config"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-)
+import "github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 
 func initExecutor() {
-	cfg := &paramtable.Get().QueryNodeCfg
-	watchExecutorSize(&cfg.SearchPoolSize, func(size int) {
+	pt := paramtable.Get()
+	cfg := &pt.QueryNodeCfg
+	// TODO: Report the effective native size so Go can account for failed resizes.
+	pt.WatchPoolSize(&cfg.SearchPoolSize, "cgo.search", func(size int) {
 		C.executor_set_search_thread_num(C.int(size))
 		caller.resize(size)
 	})
-	watchExecutorSize(&cfg.SearchPrefetchPoolSize, func(size int) {
+	pt.WatchPoolSize(&cfg.SearchPrefetchPoolSize, "cgo.prefetch", func(size int) {
 		C.SegcoreSetPrefetchThreadPoolNum(C.uint32_t(size))
 	})
-	watchExecutorSize(&cfg.LoadPoolSize, func(size int) {
+	pt.WatchPoolSize(&cfg.LoadPoolSize, "cgo.load", func(size int) {
 		C.executor_set_load_thread_num(C.int(size))
 	})
-}
-
-// Subscribe before the first read and serialize resizes so an older value cannot win.
-func watchExecutorSize(item *paramtable.ParamItem, resize func(int)) {
-	var mu sync.Mutex
-	apply := func() {
-		mu.Lock()
-		defer mu.Unlock()
-		// TODO: Report the effective native size so Go can account for failed resizes.
-		resize(item.GetAsInt())
-	}
-	paramtable.Get().Watch(item.Key, config.NewHandler("cgo."+item.Key, func(evt *config.Event) {
-		if evt.HasUpdated {
-			apply()
-		}
-	}))
-	apply()
 }

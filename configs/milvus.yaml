@@ -799,10 +799,10 @@ queryNode:
       lazyBloomFilterEnabled: false # Defer ordinary sealed segment Bloom filter loading in QueryView until the first primary-key check.
     knowhereScoreConsistency: false # Enable knowhere strong consistency score computation logic
     search:
-      fanoutPoolSizeFactor: 2 # C++ workers for parallel search and query subtasks. Workers per CPU, rounded up. Invalid or non-positive factors and sizes above 1024 use the default factor, capped at 1024 workers per pool.
-      prefetchPoolSizeFactor: 2 # C++ workers for query driver prefetch. Workers per CPU, rounded up. Invalid or non-positive factors and sizes above 1024 use the default factor, capped at 1024 workers per pool.
+      fanoutPoolSizeFactor: auto # C++ workers for parallel search and query subtasks. Auto uses searchFanoutPoolSizeRatio (default 2 workers per CPU). Numeric factors set workers per CPU, rounded up. Invalid or non-positive factors and sizes above 1024 use the default factor, capped at 1024 workers per pool.
+      prefetchPoolSizeFactor: auto # C++ workers for query driver prefetch. Auto uses the legacy read and CGO ratios (default 2 workers per CPU). Numeric factors set workers per CPU, rounded up. Invalid or non-positive factors and sizes above 1024 use the default factor, capped at 1024 workers per pool.
     load:
-      executorPoolSizeFactor: 2 # C++ workers for async storage loading. Workers per CPU, rounded up. Invalid or non-positive factors and sizes above 1024 use the default factor, capped at 1024 workers per pool.
+      executorPoolSizeFactor: 2 # C++ workers for async storage loading. Numeric factors set workers per CPU, rounded up. Invalid or non-positive factors and sizes above 1024 use the default factor, capped at 1024 workers per pool.
     chainPoolSizeFactor: 1 # size factor (CPUNum * factor) of the native function-chain pool; isolated from ordinary query field retrieval; values below 1 use 1
     mutatePoolSizeFactor: 2 # size factor (CPUNum * factor) of the online-write cgo pool for segment insert/delete; isolated from the load/management pool so segment loading cannot starve online writes
     dynamicPoolSizeFactor: 1 # size factor (CPUNum * factor) of the dynamic cgo pool for segment create/release/statistics/index-info
@@ -861,13 +861,13 @@ queryNode:
   migrateDataTimeout: 10s # Duration string (e.g. 10s, 3m). After this duration, a stopping query node stops waiting for data migration if no other active query node is available.
   search:
     enableResultZeroCopy: false # When true, delegator passes reduced SearchResultData directly instead of re-marshaling to SlicedBlob. Toggle at runtime for instant fallback.
-    poolSizeFactor: 2 # Go SQPool, C++ search executor, QueryView execution slots and concurrent CGO calls. Workers per CPU, rounded up. Invalid or non-positive factors and sizes above 1024 use the default factor, capped at 1024 workers per pool.
+    poolSizeFactor: auto # Go SQPool, C++ search executor, QueryView execution slots and concurrent CGO calls. Auto uses the legacy read and CGO ratios (default 2 workers per CPU). Numeric factors set workers per CPU, rounded up. Invalid or non-positive factors and sizes above 1024 use the default factor, capped at 1024 workers per pool.
   levelZeroForwardPolicy: FilterByBF # delegator level zero deletion forward policy, possible option["FilterByBF", "RemoteLoad"]
   streamingDeltaForwardPolicy: FilterByBF # delegator streaming deletion forward policy, possible option["FilterByBF", "Direct"]
   forwardBatchSize: 4194304 # the batch size delegator uses for forwarding stream delete in loading procedure
   delegatorPostLoadConcurrencyFactor: 1 # delegator post-load concurrency factor after worker LoadSegments returns. Concurrency is hardware.GetCPUNum * factor
   load:
-    poolSizeFactor: 5 # Go LoadPool and C++ load executor. Workers per CPU, rounded up. Invalid or non-positive factors and sizes above 1024 use the default factor, capped at 1024 workers per pool.
+    poolSizeFactor: auto # Go LoadPool and C++ load executor. Auto uses common.threadCoreCoefficient.middlePriority (default 5 workers per CPU). Numeric factors set workers per CPU, rounded up. Invalid or non-positive factors and sizes above 1024 use the default factor, capped at 1024 workers per pool.
   exprCache:
     enabled: true # enable expression result cache
     mode: disk # cache mode: 'disk' or 'memory' (sealed segments only)

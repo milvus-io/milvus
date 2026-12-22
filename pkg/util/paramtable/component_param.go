@@ -73,9 +73,6 @@ const (
 	DefaultStorageIopsMaxRate                  = uint32(5000)
 	DefaultKnowhereFetchThreadPoolMaxSize      = 100
 
-	// Match LocalFileIOPool's per-pool safeguard against excessive OS threads.
-	maxPoolWorkers = 1024
-
 	DefaultSessionTTL        = 15 // s
 	DefaultSessionRetryTimes = 30
 
@@ -918,7 +915,7 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 	p.HighPriorityThreadCoreCoefficient.Init(base.mgr)
 
 	p.MiddlePriorityThreadCoreCoefficient = ParamItem{
-		Key:          "common.threadCoreCoefficient.middlePriority",
+		Key:          middlePriorityKey,
 		Version:      "2.0.0",
 		DefaultValue: strconv.Itoa(DefaultMiddlePriorityThreadCoreCoefficient),
 		Doc:          "CPU multiplier for the native middle-priority pool, capped by maxThreadsSize.",
@@ -5080,32 +5077,6 @@ func (p *queryNodeConfig) LocalFileIOWorkers() int {
 	return int(math.Ceil(workers))
 }
 
-// workerPoolSize exposes a CPU multiplier in configuration and caches the
-// resolved worker count through ParamItem.GetAsInt, including on the SQ hot path.
-func workerPoolSize(key string, defaultFactor int, description string) ParamItem {
-	return ParamItem{
-		Key:          key,
-		Version:      "3.1.0",
-		DefaultValue: strconv.Itoa(defaultFactor),
-		Export:       true,
-		Doc:          description + " Workers per CPU, rounded up. Invalid or non-positive factors and sizes above 1024 use the default factor, capped at 1024 workers per pool.",
-		Formatter: func(raw string) string {
-			cpu := max(1, hardware.GetCPUNum())
-			factor, err := strconv.ParseFloat(raw, 64)
-			// Products such as 50 * 0.14 can land one ULP above an integer.
-			workers := math.Nextafter(float64(cpu)*factor, 0)
-			if err == nil && factor > 0 && workers <= maxPoolWorkers {
-				return strconv.Itoa(max(1, int(math.Ceil(workers))))
-			}
-			size := min(cpu*defaultFactor, maxPoolWorkers)
-			mlog.Warn(context.TODO(), "invalid pool size factor, using default",
-				mlog.String("key", key), mlog.String("configured", raw),
-				mlog.Int("cpus", cpu), mlog.Int("maxWorkers", maxPoolWorkers), mlog.Int("workers", size))
-			return strconv.Itoa(size)
-		},
-	}
-}
-
 // ResolveLoadAdmissionLimits returns QueryNode's effective byte and slot limits.
 // The declared defaults apply only to async loading. Use the lookup's missing
 // status, not its numeric value, so explicit values (including 0) always win.
@@ -6457,21 +6428,7 @@ user-task-polling:
 		Export:       true,
 	}
 	p.SchedulePolicyMaxPendingTaskPerUser.Init(base.mgr)
-	p.SearchPoolSize = workerPoolSize("queryNode.search.poolSizeFactor", 2,
-		"Go SQPool, C++ search executor, QueryView execution slots and concurrent CGO calls.")
-	p.SearchPoolSize.Init(base.mgr)
-	p.SearchFanoutPoolSize = workerPoolSize("queryNode.segcore.search.fanoutPoolSizeFactor", 2,
-		"C++ workers for parallel search and query subtasks.")
-	p.SearchFanoutPoolSize.Init(base.mgr)
-	p.SearchPrefetchPoolSize = workerPoolSize("queryNode.segcore.search.prefetchPoolSizeFactor", 2,
-		"C++ workers for query driver prefetch.")
-	p.SearchPrefetchPoolSize.Init(base.mgr)
-	p.LoadPoolSize = workerPoolSize("queryNode.load.poolSizeFactor", 5,
-		"Go LoadPool and C++ load executor.")
-	p.LoadPoolSize.Init(base.mgr)
-	p.AsyncLoadExecutorSize = workerPoolSize("queryNode.segcore.load.executorPoolSizeFactor", 2,
-		"C++ workers for async storage loading.")
-	p.AsyncLoadExecutorSize.Init(base.mgr)
+	p.initWorkerPools(base)
 
 	p.ChainPoolSizeFactor = ParamItem{
 		Key:          "queryNode.segcore.chainPoolSizeFactor",
@@ -6582,18 +6539,11 @@ user-task-polling:
 
 	const localIO = "queryNode.segcore.load.localFileIO."
 	p.LocalFileIOThreadPoolSizeFactor = ParamItem{
-		Key:     localIO + "threadPoolSizeFactor",
-		Version: "3.1.0",
-		// An explicit factor of 1 must override a legacy value of 0.
-		FallbackKeys: []string{localIO + "threadPoolSizeRatio"},
-		Formatter: func(value string) string {
-			if value == "" {
-				return "1"
-			}
-			return value
-		},
-		Doc:    "Dedicated file workers per CPU, rounded up to at most 1024. Zero uses ASYNC_LOAD.",
-		Export: false,
+		Key:          localIO + "threadPoolSizeFactor",
+		Version:      "3.1.0",
+		DefaultValue: "1",
+		Doc:          "Dedicated file workers per CPU, rounded up to at most 1024. Zero uses ASYNC_LOAD.",
+		Export:       false,
 	}
 	p.LocalFileIOThreadPoolSizeFactor.Init(base.mgr)
 

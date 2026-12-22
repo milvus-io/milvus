@@ -266,7 +266,7 @@ func TestWatchKnowhereFetchThreadPoolSize(t *testing.T) {
 	assert.EqualValues(t, 32, size)
 }
 
-func TestLegacyPoolSettingsWarning(t *testing.T) {
+func TestLegacyAsyncLoadThreadsWarning(t *testing.T) {
 	pt := &paramtable.ComponentParam{}
 	base := paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil))
 	t.Cleanup(base.Manager().Close)
@@ -279,7 +279,7 @@ func TestLegacyPoolSettingsWarning(t *testing.T) {
 	require.NoError(t, pt.Save(async, "16"))
 	require.NoError(t, pt.Save(pt.QueryNodeCfg.SearchFanoutPoolSize.Key, "3"))
 	sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn"})
-	warnLegacyPoolSettings(t.Context(), pt)
+	warnLegacyAsyncLoadThreads(t.Context(), pt)
 	require.NotContains(t, sink.String(), read)
 	require.NotContains(t, sink.String(), fanout)
 	require.Contains(t, sink.String(), async)
@@ -294,7 +294,7 @@ func TestSearchFanoutPoolSizeUpdates(t *testing.T) {
 	item := &pt.QueryNodeCfg.SearchFanoutPoolSize
 	require.NoError(t, pt.Save(item.Key, "0.5"))
 	var workers int
-	registerSearchFanoutPoolSize(pt, func(n int) { workers = n })
+	defer pt.WatchPoolSize(item, "fanout", func(n int) { workers = n })()
 	require.Equal(t, (hardware.GetCPUNum()+1)/2, workers)
 	require.NoError(t, pt.Save(pt.CommonCfg.ThreadPoolMaxThreadsSize.Key, "1"))
 	require.Equal(t, (hardware.GetCPUNum()+1)/2, workers)

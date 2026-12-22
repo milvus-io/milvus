@@ -798,8 +798,8 @@ workers on six effective cores.
 
 To preserve an old worker count, divide it by the effective CPU count and
 set the factor explicitly. Use zero to keep the dedicated pool disabled.
-The previous `threadPoolSizeRatio` suffix still works when `threadPoolSizeFactor`
-is absent. The new key wins even if its value is `1`.
+Rename `threadPoolSizeRatio` to `threadPoolSizeFactor` and keep the same number.
+The old ratio key is ignored.
 The other eight legacy keys still apply when the new value is missing or
 equals its default. Remove the old keys when migrating.
 

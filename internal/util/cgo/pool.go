@@ -6,15 +6,14 @@ import (
 	"time"
 
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 var caller *cgoCaller
 
 func initCaller(nodeID string) {
+	// initExecutor sets the first limit before initCGO returns.
 	caller = &cgoCaller{
 		available: sync.NewCond(&sync.Mutex{}),
-		limit:     paramtable.Get().QueryNodeCfg.SearchPoolSize.GetAsInt(),
 		nodeID:    nodeID,
 	}
 }

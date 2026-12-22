@@ -5,12 +5,11 @@ import "github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 // executionSlots counts physical tasks running on this worker. The scheduler
 // reserves a slot under the same lock that removes the corresponding queue entries.
 type executionSlots struct {
-	active, gpuActive int
+	limit, active, gpuActive int
 }
 
 func (p *executionSlots) available(gpu bool) bool {
-	size := paramtable.Get().QueryNodeCfg.SearchPoolSize.GetAsInt()
-	return p.active < size && (!gpu || p.gpuAvailable())
+	return p.active < p.limit && (!gpu || p.gpuAvailable())
 }
 
 func (p *executionSlots) gpuAvailable() bool {
