@@ -38,7 +38,7 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 		return merr.WrapErrParameterInvalidMsg("default partition cannot be deleted")
 	}
 
-	broadcaster, collMeta, err := c.startBroadcastWithAliasOrCollectionLockVerified(ctx, in.GetDbName(), in.GetCollectionName())
+	broadcaster, collMeta, dbName, err := c.startBroadcastWithAliasOrCollectionLock(ctx, in.GetDbName(), in.GetCollectionName())
 	if err != nil {
 		return err
 	}
@@ -55,9 +55,12 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 		return errIgnoredDropPartition
 	}
 
-	// double check if the partition is loaded under the collection broadcast lock
+	// double check if the partition is loaded under the collection broadcast lock.
+	// Once target collection identity has been resolved, never return a retriable
+	// error here: grpcclient.ReCall would automatically resend DropPartition after
+	// lock release and could re-resolve an alias to a different collection.
 	if c.mixCoord == nil {
-		return merr.WrapErrServiceNotReadyMsg("mixCoord is not initialized")
+		return merr.WrapErrAsSysError(merr.WrapErrParameterInvalidMsg("failed to check partition load status: mixCoord is not initialized"))
 	}
 	resp, err := c.mixCoord.ShowLoadPartitions(ctx, &querypb.ShowPartitionsRequest{
 		CollectionID: collMeta.CollectionID,
@@ -65,6 +68,11 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 	})
 	if err = merr.CheckRPCCall(resp, err); err != nil {
 		if !errors.Is(err, merr.ErrPartitionNotLoaded) && !errors.Is(err, merr.ErrCollectionNotLoaded) {
+			if merr.IsRetryableErr(err) {
+				// Preserve the cause message text without %w/wrapInner wrapping the
+				// retryable sentinel so merr.IsRetryableErr and merr.Status stay non-retriable.
+				return merr.WrapErrAsSysError(merr.WrapErrParameterInvalidMsg("failed to check partition load status: %s", err.Error()))
+			}
 			return err
 		}
 	} else {
@@ -86,7 +94,7 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 			Base: &commonpb.MsgBase{
 				MsgType: commonpb.MsgType_DropPartition,
 			},
-			DbName:         resolveCollectionDBName(collMeta, in.GetDbName()),
+			DbName:         dbName,
 			CollectionName: collMeta.Name,
 			PartitionName:  in.GetPartitionName(),
 			DbID:           collMeta.DBID,

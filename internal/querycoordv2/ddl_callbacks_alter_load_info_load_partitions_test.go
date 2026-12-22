@@ -233,10 +233,27 @@ func TestBroadcastLoadPartitionsValidatesActivePartitions(t *testing.T) {
 		bapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
 	})
 
-	t.Run("succeeds_when_all_requested_partitions_are_active", func(t *testing.T) {
+	t.Run("succeeds_when_single_requested_partition_is_active", func(t *testing.T) {
 		server, broker, bapi, recorder, broadcastedPartitions := setupServer(t, true)
 		broker.EXPECT().GetPartitions(mock.Anything, collectionID).
 			Return([]int64{defaultPartID, p1ID, p2ID}, nil).Once()
+
+		err := server.broadcastAlterLoadConfigCollectionV2ForLoadPartitions(context.Background(), &querypb.LoadPartitionsRequest{
+			CollectionID:   collectionID,
+			PartitionIDs:   []int64{p1ID},
+			ReplicaNumber:  1,
+			ResourceGroups: []string{meta.DefaultResourceGroupName},
+		})
+		require.NoError(t, err)
+		require.Equal(t, [][]message.ResourceKey{expectedCollectionResourceKeys(dbName, collName)}, recorder.snapshot())
+		bapi.AssertNumberOfCalls(t, "Broadcast", 1)
+		assert.ElementsMatch(t, []int64{p1ID}, *broadcastedPartitions)
+	})
+
+	t.Run("succeeds_when_all_requested_partitions_are_active", func(t *testing.T) {
+		server, broker, bapi, recorder, broadcastedPartitions := setupServer(t, true)
+		broker.EXPECT().GetPartitions(mock.Anything, collectionID).
+			Return([]int64{defaultPartID, p1ID, p2ID, 40}, nil).Once()
 
 		err := server.broadcastAlterLoadConfigCollectionV2ForLoadPartitions(context.Background(), &querypb.LoadPartitionsRequest{
 			CollectionID:   collectionID,
@@ -749,4 +766,80 @@ func TestSerializedLoadPartitionsAfterDropConcurrencyOrderB(t *testing.T) {
 	assert.Equal(t, int32(200), merr.Code(loadErr))
 	require.Equal(t, [][]message.ResourceKey{expectedCollectionResourceKeys(dbName, collName)}, recorder.snapshot())
 	loadBAPI.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
+}
+
+func TestStartBroadcastWithCollectionIDLockEdgeCases(t *testing.T) {
+	paramtable.Init()
+
+	const collectionID int64 = 700
+	makeDesc := func() *milvuspb.DescribeCollectionResponse {
+		return &milvuspb.DescribeCollectionResponse{
+			DbId:           1,
+			DbName:         util.DefaultDBName,
+			CollectionID:   collectionID,
+			CollectionName: "coll_edge",
+		}
+	}
+
+	t.Run("canceled_context_returns_immediately", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		server, _ := newTestLoadServer(t)
+		bapi, coll, err := server.startBroadcastWithCollectionIDLock(ctx, collectionID)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, bapi)
+		assert.Nil(t, coll)
+	})
+
+	t.Run("describe_collection_error_before_lock", func(t *testing.T) {
+		server, broker := newTestLoadServer(t)
+		broker.EXPECT().DescribeCollection(mock.Anything, collectionID).
+			Return(nil, merr.WrapErrCollectionNotFound(collectionID)).Once()
+
+		bapi, coll, err := server.startBroadcastWithCollectionIDLock(context.Background(), collectionID)
+		require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+		assert.Nil(t, bapi)
+		assert.Nil(t, coll)
+	})
+
+	t.Run("start_broadcast_lock_error", func(t *testing.T) {
+		server, broker := newTestLoadServer(t)
+		broker.EXPECT().DescribeCollection(mock.Anything, collectionID).
+			Return(makeDesc(), nil).Once()
+
+		lockErr := errors.New("broadcaster lock failed")
+		patch := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
+			func(_ context.Context, _ ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+				return nil, lockErr
+			},
+		).Build()
+		t.Cleanup(func() { patch.UnPatch() })
+
+		bapi, coll, err := server.startBroadcastWithCollectionIDLock(context.Background(), collectionID)
+		require.ErrorIs(t, err, lockErr)
+		assert.Nil(t, bapi)
+		assert.Nil(t, coll)
+	})
+
+	t.Run("describe_collection_error_after_lock_closes_bapi", func(t *testing.T) {
+		server, broker := newTestLoadServer(t)
+		broker.EXPECT().DescribeCollection(mock.Anything, collectionID).
+			Return(makeDesc(), nil).Once()
+		broker.EXPECT().DescribeCollection(mock.Anything, collectionID).
+			Return(nil, merr.WrapErrCollectionNotFound(collectionID)).Once()
+
+		bapi := mock_broadcaster.NewMockBroadcastAPI(t)
+		bapi.EXPECT().Close().Return().Once()
+		patch := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
+			func(_ context.Context, _ ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+				return bapi, nil
+			},
+		).Build()
+		t.Cleanup(func() { patch.UnPatch() })
+
+		gotBAPI, coll, err := server.startBroadcastWithCollectionIDLock(context.Background(), collectionID)
+		require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+		assert.Nil(t, gotBAPI)
+		assert.Nil(t, coll)
+	})
 }

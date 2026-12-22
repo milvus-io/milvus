@@ -18,6 +18,7 @@ package querycoordv2
 
 import (
 	"context"
+	"slices"
 
 	"go.uber.org/zap"
 
@@ -41,10 +42,25 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadPartitions(ctx conte
 	if err != nil {
 		return err
 	}
-	activePartitions := typeutil.NewUniqueSet(partitionIDs...)
-	for _, partitionID := range req.GetPartitionIDs() {
-		if !activePartitions.Contain(partitionID) {
-			return merr.WrapErrPartitionNotFound(partitionID)
+	reqPartitionIDs := req.GetPartitionIDs()
+	if len(reqPartitionIDs) == 1 {
+		if !slices.Contains(partitionIDs, reqPartitionIDs[0]) {
+			return merr.WrapErrPartitionNotFound(reqPartitionIDs[0])
+		}
+	} else if len(reqPartitionIDs) > 1 {
+		missing := typeutil.NewUniqueSet(reqPartitionIDs...)
+		for _, partitionID := range partitionIDs {
+			missing.Remove(partitionID)
+			if missing.Len() == 0 {
+				break
+			}
+		}
+		if missing.Len() > 0 {
+			for _, partitionID := range reqPartitionIDs {
+				if missing.Contain(partitionID) {
+					return merr.WrapErrPartitionNotFound(partitionID)
+				}
+			}
 		}
 	}
 
