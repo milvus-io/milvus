@@ -258,54 +258,57 @@ func executeDQLTestSearchResult(search *milvuspb.SearchResults) *milvuspb.DQLRes
 func TestExecuteDQLResultByteLimit(t *testing.T) {
 	ready := executeDQLTestSearchResult(&milvuspb.SearchResults{Status: merr.Success(), CollectionName: strings.Repeat("x", 128)})
 	failed := &milvuspb.DQLResult{Status: merr.Status(merr.ErrPrivilegeNotPermitted)}
-	for _, tc := range []struct {
-		name       string
-		results    []*milvuspb.DQLResult
-		limitDelta int
-		singleItem bool
-	}{
-		{name: "one byte spare", results: []*milvuspb.DQLResult{ready, failed}, limitDelta: 1},
-		{name: "single exact", results: []*milvuspb.DQLResult{ready}},
-		{name: "single with one byte spare", results: []*milvuspb.DQLResult{ready}, limitDelta: 1},
-		{name: "exact", results: []*milvuspb.DQLResult{ready, failed}},
-		{name: "one byte over", results: []*milvuspb.DQLResult{ready, failed}, limitDelta: -1},
-		{name: "one oversized item", results: []*milvuspb.DQLResult{ready}, limitDelta: -1, singleItem: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			expected := &milvuspb.ExecuteDQLResponse{Status: merr.Success(), Results: tc.results}
-			encoded, err := proto.Marshal(expected)
-			require.NoError(t, err)
-			limit := len(encoded) + tc.limitDelta
-			setExecuteDQLResultLimit(t, limit)
-			p := NewExecuteDQLTestProxy(t, 1, 1)
-			items := make([]ExecuteDQLPrepare, len(tc.results))
-			for i := range items {
-				items[i] = executeDQLTestPrepare(strconv.Itoa(i))
-			}
-			results, err := p.RunExecuteDQL(t.Context(), ExecuteDQLOptions{MaxConcurrency: 1}, items,
-				func(_ context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
-					i, _ := strconv.Atoi(req.GetCollectionName())
-					if search := tc.results[i].GetSearch(); search != nil {
-						return search, nil
-					}
-					return &milvuspb.SearchResults{Status: tc.results[i].GetStatus(), Results: &schemapb.SearchResultData{TopK: 1}}, nil
-				})
-			if tc.limitDelta >= 0 {
+	params := paramtable.Get()
+	for _, key := range []string{params.QuotaConfig.MaxOutputSize.Key, params.ProxyGrpcServerCfg.ServerMaxSendSize.Key} {
+		for _, tc := range []struct {
+			name       string
+			results    []*milvuspb.DQLResult
+			limitDelta int
+			singleItem bool
+		}{
+			{name: "one byte spare", results: []*milvuspb.DQLResult{ready, failed}, limitDelta: 1},
+			{name: "single exact", results: []*milvuspb.DQLResult{ready}},
+			{name: "single with one byte spare", results: []*milvuspb.DQLResult{ready}, limitDelta: 1},
+			{name: "exact", results: []*milvuspb.DQLResult{ready, failed}},
+			{name: "one byte over", results: []*milvuspb.DQLResult{ready, failed}, limitDelta: -1},
+			{name: "one oversized item", results: []*milvuspb.DQLResult{ready}, limitDelta: -1, singleItem: true},
+		} {
+			t.Run(key+"/"+tc.name, func(t *testing.T) {
+				expected := &milvuspb.ExecuteDQLResponse{Status: merr.Success(), Results: tc.results}
+				encoded, err := proto.Marshal(expected)
 				require.NoError(t, err)
-				require.True(t, proto.Equal(expected, &milvuspb.ExecuteDQLResponse{Status: merr.Success(), Results: results}))
-				return
-			}
-			require.ErrorIs(t, err, merr.ErrParameterTooLarge)
-			require.False(t, merr.Status(err).GetRetriable())
-			require.ErrorContains(t, err, "at least "+strconv.Itoa(len(encoded))+" bytes")
-			require.ErrorContains(t, err, "quotaAndLimits.limits.maxOutputSize ("+strconv.Itoa(limit)+" bytes)")
-			require.Empty(t, results)
-			if tc.singleItem {
-				require.ErrorContains(t, err, "Reduce nq, topK, or outputFields")
-			} else {
-				require.NotContains(t, err.Error(), "One Search result")
-			}
-		})
+				limit := len(encoded) + tc.limitDelta
+				setExecuteDQLParam(t, key, strconv.Itoa(limit))
+				p := NewExecuteDQLTestProxy(t, 1, 1)
+				items := make([]ExecuteDQLPrepare, len(tc.results))
+				for i := range items {
+					items[i] = executeDQLTestPrepare(strconv.Itoa(i))
+				}
+				results, err := p.RunExecuteDQL(t.Context(), ExecuteDQLOptions{MaxConcurrency: 1}, items,
+					func(_ context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+						i, _ := strconv.Atoi(req.GetCollectionName())
+						if search := tc.results[i].GetSearch(); search != nil {
+							return search, nil
+						}
+						return &milvuspb.SearchResults{Status: tc.results[i].GetStatus(), Results: &schemapb.SearchResultData{TopK: 1}}, nil
+					})
+				if tc.limitDelta >= 0 {
+					require.NoError(t, err)
+					require.True(t, proto.Equal(expected, &milvuspb.ExecuteDQLResponse{Status: merr.Success(), Results: results}))
+					return
+				}
+				require.ErrorIs(t, err, merr.ErrParameterTooLarge)
+				require.False(t, merr.Status(err).GetRetriable())
+				require.ErrorContains(t, err, "at least "+strconv.Itoa(len(encoded))+" bytes")
+				require.ErrorContains(t, err, key+" ("+strconv.Itoa(limit)+" bytes)")
+				require.Empty(t, results)
+				if tc.singleItem {
+					require.ErrorContains(t, err, "Reduce nq, topK, or outputFields")
+				} else {
+					require.NotContains(t, err.Error(), "One Search result")
+				}
+			})
+		}
 	}
 }
 

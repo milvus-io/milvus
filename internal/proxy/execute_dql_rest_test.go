@@ -176,6 +176,30 @@ func recordExecuteDQL(t *testing.T, handler http.Handler, payload io.Reader, req
 	return response.Code, body
 }
 
+func TestExecuteDQLRESTInvalidOperationSkipsValidNeighbors(t *testing.T) {
+	var prepared, executed atomic.Int32
+	p := newExecuteDQLHTTPProxy(t, func(context.Context, string) { prepared.Add(1) },
+		func(context.Context, *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+			executed.Add(1)
+			return successfulSearchResult(), nil
+		})
+	handler := newExecuteDQLRESTHandler(p)
+	for _, op := range []string{`{"query":{}}`, `{"insert":{}}`, `{"delete":{}}`, `{"search":{},"timeoutMs":0}`} {
+		payload := `{"requests":[` + readySearch + "," + op + "," + readySearch + `]}`
+		statusCode, body := recordExecuteDQL(t, handler, strings.NewReader(payload), "")
+		require.Equal(t, http.StatusOK, statusCode)
+		require.Equal(t, merr.Code(merr.ErrParameterInvalid), body.Code, op)
+		require.Empty(t, body.Data, op)
+		require.Zero(t, prepared.Load(), op)
+		require.Zero(t, executed.Load(), op)
+	}
+	// A valid request must reach both callbacks on the same handler.
+	_, body := recordExecuteDQL(t, handler, strings.NewReader(`{"requests":[`+readySearch+`]}`), "")
+	require.Zero(t, body.Code)
+	require.EqualValues(t, 1, prepared.Load())
+	require.EqualValues(t, 1, executed.Load())
+}
+
 func TestExecuteDQLRESTRejectsBatchLimits(t *testing.T) {
 	params := paramtable.Get()
 	batchKey, previous := params.ProxyCfg.MaxTaskNum.Key, params.ProxyCfg.MaxTaskNum.GetValue()

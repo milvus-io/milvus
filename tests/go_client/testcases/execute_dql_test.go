@@ -493,12 +493,12 @@ func TestExecuteDQLSearchInputIsolation(t *testing.T) {
 			require.NoError(t, err)
 			require.ErrorContains(t, merr.Error(native.GetStatus()), "namespace is not supported")
 			resp, err := service.ExecuteDQL(ctx, &milvuspb.ExecuteDQLRequest{
-				Requests: executeDQLSearchRequests(valid, search, valid),
+				Requests: executeDQLSearchRequests(valid, search, reverse),
 			})
 			require.NoError(t, merr.CheckRPCCall(resp, err))
 			require.Len(t, resp.Results, 3)
 			requireExecuteDQLTopOne(t, resp.Results[0], 10)
-			requireExecuteDQLTopOne(t, resp.Results[2], 10)
+			requireExecuteDQLTopOne(t, resp.Results[2], 11, 10)
 			require.ErrorContains(t, merr.Error(resp.Results[1].GetStatus()), "namespace is not supported")
 			require.Nil(t, resp.Results[1].GetResult())
 		}

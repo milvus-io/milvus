@@ -53,6 +53,17 @@ def run_batch(endpoint, token, searches, options=None, **headers):
     return batch["data"]
 
 
+def assert_two_vector_hits(item, first_id):
+    """Both orthogonal queries must rank the two rows in opposite order."""
+    result = item["search"]
+    assert result["topks"] == [2, 2]
+    hits = result["data"]
+    order = [0, 1, 1, 0]
+    assert [int(hit["id"]) for hit in hits] == [first_id + i for i in order]
+    assert [int(hit["marker"]) for hit in hits] == [BASE_ID + i for i in order]
+    assert [hit["distance"] for hit in hits] == pytest.approx([1, 0, 1, 0])
+
+
 def register_collection_cleanup(request, client, name, db_name="default"):
     # Quick creation may leave a collection behind when indexing or loading fails.
     def drop_if_created():
@@ -153,15 +164,20 @@ class TestExecuteDQL:
         for query, result in zip(searches[:4], results[:4]):
             item = result["search"]
             ordinary = post_search(endpoint, token, "search", query, **headers).json()
-            assert result["code"] == item["code"] == ordinary["code"] == 0, (item, ordinary)
+            assert ordinary["code"] == 0, ordinary
             assert item["data"] == ordinary["data"], (item, ordinary)
             assert item.get("topks") == ordinary.get("topks"), (item, ordinary)
             assert item.keys() == ordinary.keys(), (item, ordinary)
-        assert results[0]["search"]["topks"] == [1, 1]
-        expected_id = BASE_ID if allow_int64 == "true" else str(BASE_ID)
-        assert results[0]["search"]["data"][0]["id"] == expected_id
-        assert results[0]["search"]["data"][0]["marker"] == expected_id
-        assert results[1]["search"]["topks"] == [2, 2]
+        as_json = int if allow_int64 == "true" else str
+        for item, (first_id, offsets, topks) in zip(
+            results[:3],
+            [(BASE_ID, [0, 0], [1, 1]), (21, [0, 1, 1, 0], [2, 2]), (BASE_ID, [1], [1])],
+            strict=True,
+        ):
+            hits = item["search"]["data"]
+            assert item["search"]["topks"] == topks
+            assert [hit["id"] for hit in hits] == [as_json(first_id + i) for i in offsets]
+            assert [hit["marker"] for hit in hits] == [as_json(BASE_ID + i) for i in offsets]
         assert [hit["distance"] for hit in results[1]["search"]["data"]] == pytest.approx([1, 0, 1, 0])
         assert results[3]["search"]["data"] == []
         for missing, malformed in (results[4:], run_batch(endpoint, token, searches[4:])):
@@ -186,19 +202,18 @@ class TestExecuteDQL:
             [search_request(alias), search_request(shared, dbName="default"), search_request(alias, dbName="")],
             **headers,
         )
-        assert [result["code"] for result in results] == [0, 0, 0], results
-        assert [int(result["search"]["data"][0]["id"]) for result in results] == [41, BASE_ID, 41]
-        results = run_batch(endpoint, token, [search_request(alias, dbName=db)], **{"DB-Name": f"{db}_missing"})
-        assert results[0]["code"] == 0, results
-        assert int(results[0]["search"]["data"][0]["id"]) == 41
-        results = run_batch(endpoint, token, [search_request(alias)])
-        assert results[0]["code"] == 0, results
-        assert int(results[0]["search"]["data"][0]["id"]) == BASE_ID
+        for item, first_id in zip(results, [41, BASE_ID, 41], strict=True):
+            assert_two_vector_hits(item, first_id)
+        explicit = run_batch(endpoint, token, [search_request(alias, dbName=db)], **{"DB-Name": f"{db}_missing"})
+        assert_two_vector_hits(explicit[0], 41)
+        default = run_batch(endpoint, token, [search_request(alias)])
+        assert_two_vector_hits(default[0], BASE_ID)
 
     def test_structure_and_expired_budget(self, endpoint, token, search_targets):
-        _, shared, _, _ = search_targets
+        _, shared, other, _ = search_targets
         valid_search = {"search": search_request(shared)}
         for payload, code, reason in (
+            ({}, 1101, "at least one"),
             ({"requests": []}, 1101, "at least one"),
             ({"requests": [valid_search, {}]}, 1100, "requests[1]"),
             ({"requests": [valid_search], "timeoutMs": -1}, 1100, "timeout"),
@@ -206,12 +221,14 @@ class TestExecuteDQL:
             batch = post_search(endpoint, token, "execute_dql", payload).json()
             assert_error(batch, code, reason)
             assert "data" not in batch, batch
-        results = run_batch(
-            endpoint, token, [search_request(shared), search_request(shared)], {"timeoutMs": 0, "maxConcurrency": 1}
-        )
-        for item in results:
-            assert_error(item, TIMEOUT_CODE, "deadline")
-        assert run_batch(endpoint, token, [search_request(shared)], {"timeoutMs": 10000})[0]["code"] == 0
+        searches = [search_request(shared), search_request(other)]
+        for options in ({}, {"timeoutMs": 0}, {"timeoutMs": 10000}):
+            items = run_batch(endpoint, token, searches, {"maxConcurrency": 1, **options})
+            for item, first_id in zip(items, (BASE_ID, 21), strict=True):
+                if options.get("timeoutMs") == 0:
+                    assert_error(item, TIMEOUT_CODE, "deadline")
+                else:
+                    assert_two_vector_hits(item, first_id)
 
 
 class TestExecuteDQLValidation:
@@ -254,8 +271,28 @@ class TestExecuteDQLValidation:
         shared, _ = default_targets
         query = search_request(shared)
         valid = {"search": query}
+
+        def sample():
+            result = post_search(
+                endpoint,
+                token,
+                "query",
+                {
+                    "collectionName": shared,
+                    "filter": "",
+                    "limit": 3,  # Two fixture rows plus one to detect an unexpected insert.
+                    "outputFields": ["id", "marker"],
+                    "consistencyLevel": "Strong",
+                },
+            ).json()
+            assert result["code"] == 0, result
+            return sorted((int(row["id"]), int(row["marker"])) for row in result["data"])
+
+        before = sample()
+        assert before == [(BASE_ID, BASE_ID), (BASE_ID + 1, BASE_ID + 1)]
         for op in ("union", "rerank", "lookup", "subQuery", "executeDql", "insert", "delete"):
             self._assert_invalid_operation(endpoint, token, default_targets, {op: {}})
+        assert sample() == before
         baseline = run_batch(endpoint, token, [query])[0]["search"]
         for key, value in (("timeoutMs", 0), ("dependsOn", 1)):
             self._assert_invalid_operation(endpoint, token, default_targets, {**valid, key: value})
@@ -319,15 +356,21 @@ class TestExecuteDQLValidation:
         item = run_batch(endpoint, token, [query])[0]
         assert item["code"] == native["code"] == expected, (native, item)
         if expected:
-            assert "search" not in item and "data" not in native
+            assert "data" not in native
             for error in (item, native):
                 message = error["message"].casefold()
                 assert "limit" in message or "topk" in message, error
                 assert ("required" if expected == 1101 else "0") in message, error
             return
         assert item["search"]["data"] == native["data"]
-        assert len(native["data"]) == (0 if "filter" in options else 2)
-        assert item["search"].get("topks") == native.get("topks")
+        if "filter" in options:
+            assert native["data"] == []
+            # A completely empty result may omit topks.
+            assert item["search"].get("topks") == native.get("topks")
+        else:
+            assert item["search"]["topks"] == native["topks"] == [1, 1]
+            assert [int(hit["id"]) for hit in native["data"]] == [BASE_ID, BASE_ID + 1]
+            assert [hit["distance"] for hit in native["data"]] == pytest.approx([1, 1])
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_explain_search_limit(self, endpoint, token, default_targets):
@@ -537,7 +580,7 @@ class TestExecuteDQLRBAC:
         assert "data" not in result, result
 
     def test_cached_targets_still_require_search_privilege(self, endpoint, token, search_targets, request):
-        db, shared, _, _ = search_targets
+        db, shared, other, _ = search_targets
         user, role, password = gen_unique_str("searcher"), gen_unique_str("search_role"), "searcher123"
         users, roles = UserClient(endpoint, token), RoleClient(endpoint, token)
         rsp = users.user_create({"userName": user, "password": password})
@@ -561,9 +604,19 @@ class TestExecuteDQLRBAC:
         assert rsp["code"] == 0, rsp
         request.addfinalizer(lambda: users.user_revoke(binding))
 
-        searches = [search_request(shared, dbName=db), search_request(shared, dbName="default")]
-        warm = run_batch(endpoint, token, searches)
-        assert [item["code"] for item in warm] == [0, 0]
-        results = run_batch(endpoint, f"{user}:{password}", searches, {"maxConcurrency": 2})
-        assert [item["code"] for item in results] == [PRIVILEGE_NOT_PERMITTED, 0], results
-        assert int(results[1]["search"]["data"][0]["id"]) == BASE_ID
+        allowed = search_request(shared, dbName="default")
+        limited = search_request(shared, dbName="default", limit=1)
+        for denied, first_id in ((search_request(other), 21), (search_request(shared, dbName=db), 41)):
+            # The same credentials must still be denied after a privileged caller warms the target.
+            for position in (1, 0, 2):
+                if position == 0:
+                    warm = run_batch(endpoint, token, [denied])
+                    assert_two_vector_hits(warm[0], first_id)
+                searches = [allowed, limited]
+                searches.insert(position, denied)
+                results = run_batch(endpoint, f"{user}:{password}", searches, {"maxConcurrency": 2})
+                rejected = results.pop(position)
+                assert rejected["code"] == PRIVILEGE_NOT_PERMITTED, rejected
+                assert_two_vector_hits(results[0], BASE_ID)
+                assert results[1]["search"]["topks"] == [1, 1]
+                assert [int(hit["id"]) for hit in results[1]["search"]["data"]] == [BASE_ID, BASE_ID + 1]
