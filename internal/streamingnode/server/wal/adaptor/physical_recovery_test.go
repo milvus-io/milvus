@@ -109,18 +109,22 @@ func TestRecoveryBuilderWriterOwnership(t *testing.T) {
 
 func TestRecoveryScannerStopsAtSwitchWithAuto(t *testing.T) {
 	resource.InitForTest(t)
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
 	l := newRecoveryTestWAL(t)
 	first := appendRecoveryTestMessage(t, l, message.MessageTypeTimeTick, 10)
+	// Rollback is sufficient evidence even when Begin preceded the replay floor.
+	appendTxn := func(l walimpls.WALImpls, kind message.MessageType, id message.TxnID, tick uint64) {
+		msg := recoveryTestMessage(t, kind, tick).WithTxnContext(message.TxnContext{TxnID: id, Keepalive: message.TxnKeepaliveInfinite})
+		persistRecoveryTestMessage(t, l, msg)
+	}
+	appendTxn(l, message.MessageTypeRollbackTxn, 1, 11)
+	appendTxn(l, message.MessageTypeBeginTxn, 2, 12)
+	appendTxn(l, message.MessageTypeRollbackTxn, 3, 13)
+	appendTxn(l, message.MessageTypeRollbackTxn, 4, 14)
 	target := wp.NewWpID(&wplog.LogMessageId{SegmentId: 1, EntryId: 0})
 	marker := message.NewAlterWALMessageBuilderV2().WithHeader(&message.AlterWALMessageHeader{TargetWalName: commonpb.WALName_WoodPecker}).WithBody(&message.AlterWALMessageBody{}).WithAllVChannel().MustBuildMutable().WithTimeTick(20).WithLastConfirmed(first.MessageID())
 	message.SetWALSwitchStart(marker, target)
-	for {
-		if _, err := l.Append(context.Background(), marker); err == nil {
-			break
-		} else {
-			require.EqualError(t, err, "random error")
-		}
-	}
+	persistRecoveryTestMessage(t, l, marker)
 	probe := appendRecoveryTestMessage(t, l, message.MessageTypeRecoveryBarrier, 100)
 	auto := autowalimpls.New(l, func(ctx context.Context, _ message.WALName, mode types.AccessMode) (walimpls.WALImpls, error) {
 		require.Equal(t, types.AccessModeRO, mode, "reader traversal must not acquire the next writer")
@@ -129,7 +133,9 @@ func TestRecoveryScannerStopsAtSwitchWithAuto(t *testing.T) {
 	})
 	ro := adaptImplsToROWAL(auto, func() {})
 	defer ro.Close()
+	expired := utility.NewExpiredTxns()
 	stream := newRecoveryStreamBuilder(ro, nil, make(chan struct{})).Build(recovery.BuildRecoveryStreamParam{
+		ExpiredTxns:     expired,
 		StartCheckpoint: first.MessageID(), RecoveryBarrier: probe, StopAtWALSwitch: true,
 	})
 	defer stream.Close()
@@ -141,6 +147,30 @@ func TestRecoveryScannerStopsAtSwitchWithAuto(t *testing.T) {
 	case <-time.After(30 * time.Millisecond):
 	}
 	require.Nil(t, stream.TxnBuffer(), "old probe must not capture final recovery snapshot")
+	_ = stream.Close()
+	require.True(t, expired.Contains(1), "rollback from first leg")
+	require.True(t, expired.Contains(2), "AlterWAL aborted the open transaction")
+	require.True(t, expired.Contains(3))
+	require.True(t, expired.Contains(4))
+
+	next := newRecoveryTestWAL(t)
+	anchor := appendRecoveryTestMessage(t, next, message.MessageTypeTimeTick, 21)
+	appendTxn(next, message.MessageTypeBeginTxn, 3, 22)
+	appendTxn(next, message.MessageTypeCommitTxn, 4, 23)
+	barrier := appendRecoveryTestMessage(t, next, message.MessageTypeRecoveryBarrier, 30)
+	reader := adaptImplsToROWAL(next, func() {})
+	defer reader.Close()
+	final := newRecoveryStreamBuilder(reader, nil, make(chan struct{})).Build(recovery.BuildRecoveryStreamParam{
+		StartCheckpoint: anchor.MessageID(), StartAfterCheckpoint: true, RecoveryBarrier: barrier, ExpiredTxns: expired,
+	})
+	defer final.Close()
+	require.Equal(t, barrier.MessageID(), receiveRecoveryTestMessage(t, final).MessageID())
+	snapshot := final.TxnBuffer()
+	require.Contains(t, snapshot.GetUncommittedMessageBuilder(), message.TxnID(3))
+	require.True(t, snapshot.ExpiredTxns().Contains(1))
+	require.True(t, snapshot.ExpiredTxns().Contains(2))
+	require.False(t, snapshot.ExpiredTxns().Contains(3), "new Begin supersedes a rollback")
+	require.False(t, snapshot.ExpiredTxns().Contains(4), "durable Commit supersedes a rollback")
 }
 
 type recoveryPhysicalOpener struct{ walimpls.OpenerImpls }

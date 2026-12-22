@@ -179,7 +179,7 @@ body appends can be concurrent even though replicated appends are serialized.
 ### Successful Commit result retention
 
 Native Commit retries consult a bounded tombstone cache before allocating another
-TimeTick or looking up the active session. A hit returns the original MessageID,
+TimeTick or looking up the active session. A hit returns the cached MessageID,
 TimeTick, LCMID and transaction context without appending or advancing MVCC. Commits
 of the same TxnID are serialized through result publication. Only successful appends
 publish results; session cleanup and scoped abort do not remove committed results.
@@ -194,6 +194,15 @@ already covers their data effects. The replica scanner retains these results bef
 buffer truncation and hands the new writer a copy at its startup barrier. The
 original Commit TimeTick governs expiry across promotion and restart. CDC keeps
 its source-checkpoint deduplication.
+
+The live cache retains the MessageID returned by the successful backend append.
+If a backend attempt persisted a Commit but lost its acknowledgment, retries can
+leave multiple physical records for the same logical Commit. Recovery retains the
+MessageID of the Commit used by the scanner to assemble the transaction; it need
+not equal the live cache's MessageID. The TxnID, TimeTick and LCMID remain the same.
+LCMID defines the safe replay start and TimeTick defines visibility, so physical
+MessageID equality across recovery is not required. Later copies of that Commit
+do not assemble another transaction after its builder has been removed.
 
 ### Definite pre-commit outcome retention
 
@@ -225,34 +234,64 @@ LCMID pin is introduced. Repeated lookups do not renew retention. A replicated B
 with a reused source TxnID clears the old failed-attempt record before registering
 the new session.
 
-Definite failure records are local to the current WAL instance. They are not persisted
-or reconstructed across handoff; nor can they cover uncommitted transactions already
-discarded by recovery before TxnManager construction. Once the evidence is evicted or
-absent after recovery, the server still returns NotFound. This bounded improvement
-does not authorize the producer to reinterpret NotFound or a transport failure as
-expiration.
+Startup replay reconstructs definite failures for unfinished transactions dropped by
+keepalive expiry or a scoped exclusive operation. A durable Rollback also proves
+failure when its Begin precedes the replay floor. The recovery scanner records the
+drop TimeTick and applies the same count and lifetime bounds through the startup
+TimeTick. When AlterWAL switches physical backends, its exclusive operation
+aborts unfinished transactions. The next recovery scanner inherits the bounded
+failure history, including rollbacks and aborts from earlier backends.
+On a WAL replica, the long-lived scanner tracks the same bounded history before
+the assembled buffer releases its checkpointed prefix. At each writer startup
+barrier, the recovery cursor captures an independent copy alongside unfinished
+transactions and successful Commit results. The scanner continues collecting for
+later promotions. An ordinary physical startup scanner releases its failure
+history after taking its barrier snapshot; public subscriptions do not collect it.
+A later Begin with a reused CDC TxnID or a durable Commit clears the
+old failure. TxnManager imports retained records in FIFO order with their original
+timestamps, skipping active sessions. Commit returns `TRANSACTION_NOT_FOUND`
+when the evidence precedes the replay floor or has been evicted and no successful
+result is retained. TimeTick handles missing sessions according to request type.
 
-For transactional messages, transport failures only retry the same message; the producer never infers a
-transaction outcome from a connection error. The server returns TransactionExpired
-only for a definite pre-commit expiration or rejection, allowing the existing
-whole-transaction retry, including CAS retry restrictions. A missing session
-returns the independent TRANSACTION_NOT_FOUND code, distinct from expiration and
-generic UNRECOVERABLE errors. The producer classifies it as terminal. Proxy maps
-this explicit server classification to the non-retriable
-system error `ErrServiceWriteOutcomeUnknown` (public code 13), telling the caller
-that the write result is unknown, the write may have succeeded, and retrying may
-result in duplicate data. The error includes the VChannel of the corresponding
+- For a body or Rollback, it returns `TRANSACTION_EXPIRED` when the session is
+  missing and there is no committed tombstone for the same TxnID and VChannel.
+  Older Proxies recognize this code during a rolling upgrade. If a matching
+  tombstone survives session cleanup, TimeTick preserves `TRANSACTION_NOT_FOUND`.
+  A live session applies its own state checks.
+- For Commit, a retained successful result or definite expiration record answers
+  the retry. When the outcome history is missing, `TRANSACTION_NOT_FOUND` ends
+  the current producer's retry loop.
+
+For transactional messages, the producer retries the same message on transport
+failure, preserving any assigned TxnID. Only a server response of
+`TRANSACTION_EXPIRED` permits a fresh transaction. The producer replays
+ordinary messages on the affected VChannel with a new TxnID. If the batch
+contains a partial-update CAS message, it returns `PartialUpdateRetryable` so Proxy can
+re-read and rebuild the write.
+
+Proxy maps both Commit-stage `TRANSACTION_NOT_FOUND` and an ambiguous local
+CAS autocommit append to the non-retriable system error
+`ErrServiceWriteOutcomeUnknown` (public code 13). The write may have succeeded,
+and retrying may result in duplicate data. The error includes the VChannel of the
 failed append response, using the original message order preserved by AppendMessages.
+For conditional Upsert with a WriteCondition, this unknown-outcome error after a
+write attempt is wrapped as `ErrCollectionConditionalUpsertExecution` (public code 112), with the
+message `conditional upsert may have partially committed; automatic replay is unsafe`.
+The response remains non-retriable and preserves the inner unknown-outcome message
+and its VChannel. Thus clients may receive code 112 rather than code 13 on this path.
 An unknown outcome takes precedence over another shard's rejection, including a
 CAS conflict; it cannot authorize whole-request replay. Plain UNRECOVERABLE,
-transactional transport errors and explicit expiration are not reclassified based on text or
-connection history. This applies to missing body/rollback
-sessions as well; Begin admission is unchanged. An admitted or committed session
-returns InvalidTransactionState even after its lease elapses. Missing history does
-not authorize replay with a new TxnID. Older producers do not recognize the new
-code and can retry the same Commit until cancellation or timeout; this code does
-not trigger a new TxnID. Older servers still conflate missing sessions with
-expiration. Both sides need the corrected semantics for the new behavior.
+transactional transport errors and explicit expiration are not reclassified based
+on text or connection history.
+
+`TxnSession` rejects another Commit on an admitted or committed session with
+`InvalidTransactionState` even after its lease elapses. For a native Commit retry
+on such a transaction, the TimeTick interceptor returns the retained result when
+available. If the tombstone is unavailable, it returns `TRANSACTION_NOT_FOUND`
+both before and after `CleanupTxnUntil`. Older producers that predate this code
+can retry the same Commit with its original TxnID until cancellation or timeout.
+Older servers still conflate missing sessions with expiration. Both sides need
+the corrected semantics for the new behavior.
 
 ## LastConfirmedMessageID
 

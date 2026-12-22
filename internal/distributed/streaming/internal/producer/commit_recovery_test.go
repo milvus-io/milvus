@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler"
 	handlerproducer "github.com/milvus-io/milvus/internal/streamingnode/client/handler/producer"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
@@ -28,34 +29,41 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
 // Inject response loss ABOVE successful server Commit handling. Exercise the
 // real producer retry loop and TimeTick interceptor, not backend Append retries.
 func TestLostCommitResponseDoesNotReplayTransaction(t *testing.T) {
-	for _, mode := range []string{"before cleanup", "after cleanup", "result evicted", "result evicted with legacy producer"} {
+	for _, tc := range []struct {
+		name    string
+		cleanup bool
+		evicted bool
+		legacy  bool
+	}{
+		{name: "before cleanup"},
+		{name: "after cleanup", cleanup: true},
+		{name: "result evicted", cleanup: true, evicted: true},
+		{name: "result evicted with legacy producer", cleanup: true, evicted: true, legacy: true},
+		{name: "result evicted before cleanup", evicted: true},
+		{name: "result evicted before cleanup with legacy producer", evicted: true, legacy: true},
+	} {
 		for _, cas := range []bool{false, true} {
-			name := mode
+			name := tc.name
 			if cas {
 				name += "/CAS"
 			}
 			t.Run(name, func(t *testing.T) {
 				resource.InitForTest(t)
+				t.Cleanup(resource.Resource().TimeTickInspector().Close)
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				legacy := mode == "result evicted with legacy producer"
-				if legacy {
-					// Reproduce the old classification while exercising the same real
-					// retry loop: an unrecognized code is not terminal for that client.
-					classification := mockey.Mock((*status.StreamingError).IsUnrecoverable).To(func(e *status.StreamingError) bool {
-						return e.Code == streamingpb.StreamingCode_STREAMING_CODE_UNRECOVERABLE ||
-							e.IsInvalidArgument() || e.IsReplicateViolation() || e.IsTxnUnavilable() || e.IsSchemaVersionMismatch()
-					}).Build()
-					defer classification.UnPatch()
+				if tc.legacy {
+					useLegacyProducerClassification(t)
 				}
 				params := paramtable.Get()
-				if mode == "result evicted" || legacy {
+				if tc.evicted {
 					require.NoError(t, params.Save(params.StreamingCfg.TxnTombstoneMaxCount.Key, "0"))
 					defer params.Reset(params.StreamingCfg.TxnTombstoneMaxCount.Key)
 				}
@@ -63,6 +71,7 @@ func TestLostCommitResponseDoesNotReplayTransaction(t *testing.T) {
 				floor := walimplstest.NewTestMessageID(0)
 				barrier := timetick.NewTimeTickMsg(1, floor, 0, true).IntoImmutableMessage(floor)
 				server := timetick.NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{
+					WAL:         syncutil.NewFuture[wal.WAL](),
 					ChannelInfo: types.PChannelInfo{Name: t.Name()}, LastTimeTickMessage: barrier, LastConfirmedMessageID: floor,
 					TxnManager: manager, MVCCManager: mvcc.NewMVCCManager(1),
 				})
@@ -90,7 +99,7 @@ func TestLostCommitResponseDoesNotReplayTransaction(t *testing.T) {
 					if err != nil {
 						if status.AsStreamingError(err).IsTxnNotFound() {
 							missingAttempts++
-							if legacy && missingAttempts == 3 {
+							if tc.legacy && missingAttempts == 3 {
 								cancel()
 								return nil, ctx.Err()
 							}
@@ -102,7 +111,7 @@ func TestLostCommitResponseDoesNotReplayTransaction(t *testing.T) {
 						attempts++
 						if attempts == 1 {
 							original = result
-							if mode != "before cleanup" {
+							if tc.cleanup {
 								manager.CleanupTxnUntil(extra.TimeTick + 1)
 							}
 							return nil, status.NewUnknownError("injected: successful Commit response lost")
@@ -129,10 +138,10 @@ func TestLostCommitResponseDoesNotReplayTransaction(t *testing.T) {
 				require.NoError(t, err)
 				responses := producer.BatchCommitProduce(ctx, guard)
 				result, err := responses.Responses[0].AppendResult, responses.Responses[0].Error
-				if legacy {
+				if tc.legacy {
 					require.ErrorIs(t, err, context.Canceled)
 					require.Equal(t, 3, missingAttempts, "legacy producer keeps retrying the same missing Commit")
-				} else if mode == "result evicted" {
+				} else if tc.evicted {
 					require.Equal(t, 1, missingAttempts, "new producer stops on the explicit error")
 					require.ErrorContains(t, err, "not found")
 					require.True(t, status.AsStreamingError(err).IsTxnNotFound())
@@ -150,16 +159,31 @@ func TestLostCommitResponseDoesNotReplayTransaction(t *testing.T) {
 	}
 }
 
+// Older producers retry an unrecognized streaming code on the same TxnID.
+func useLegacyProducerClassification(t *testing.T) {
+	t.Helper()
+	classification := mockey.Mock((*status.StreamingError).IsUnrecoverable).To(func(e *status.StreamingError) bool {
+		return e.Code == streamingpb.StreamingCode_STREAMING_CODE_UNRECOVERABLE ||
+			e.IsInvalidArgument() || e.IsReplicateViolation() || e.IsTxnUnavilable() || e.IsSchemaVersionMismatch()
+	}).Build()
+	t.Cleanup(func() { classification.UnPatch() })
+}
+
 type partialUpdateCASRejectProducer struct{ handlerproducer.Producer }
 
 // Business decisions must be identical with and without a preceding transport
 // failure. The real server distinguishes a live, expired session from no record.
 func TestTransactionRetryUsesServerOutcome(t *testing.T) {
 	for _, phase := range []message.MessageType{message.MessageTypeInsert, message.MessageTypeCommitTxn} {
-		for _, outcome := range []string{"expired", "cleaned", "aborted", "not found", "rejected commit"} {
-			if outcome == "rejected commit" && phase != message.MessageTypeCommitTxn {
-				continue
-			}
+		outcomes := []string{"expired", "cleaned", "aborted", "not found"}
+		if phase == message.MessageTypeInsert {
+			outcomes = append(outcomes, "not found with legacy producer")
+		} else {
+			outcomes = append(outcomes, "rejected commit")
+		}
+		for _, outcome := range outcomes {
+			legacy := outcome == "not found with legacy producer"
+			missing := legacy || outcome == "not found"
 			for _, disconnect := range []bool{false, true} {
 				for _, cas := range []bool{false, true} {
 					name := phase.String() + "/" + outcome
@@ -171,11 +195,13 @@ func TestTransactionRetryUsesServerOutcome(t *testing.T) {
 					}
 					t.Run(name, func(t *testing.T) {
 						resource.InitForTest(t)
+						t.Cleanup(resource.Resource().TimeTickInspector().Close)
 						manager := txn.NewTxnManager(types.PChannelInfo{Name: t.Name()}, nil)
 						defer manager.FailTxnAtVChannel("", 1)
 						floor := walimplstest.NewTestMessageID(0)
 						barrier := timetick.NewTimeTickMsg(1, floor, 0, true).IntoImmutableMessage(floor)
 						server := timetick.NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{
+							WAL:         syncutil.NewFuture[wal.WAL](),
 							ChannelInfo: types.PChannelInfo{Name: t.Name()}, LastTimeTickMessage: barrier, LastConfirmedMessageID: floor,
 							TxnManager: manager, MVCCManager: mvcc.NewMVCCManager(1),
 						})
@@ -187,7 +213,11 @@ func TestTransactionRetryUsesServerOutcome(t *testing.T) {
 						begins, commits := 0, 0
 						invalidated := false
 						rejected := false
-						if outcome == "not found" {
+						var missingBodyCodes []streamingpb.StreamingCode
+						if legacy {
+							useLegacyProducerClassification(t)
+						}
+						if missing {
 							cfg := paramtable.Get().StreamingCfg.TxnTombstoneMaxCount.Key
 							require.NoError(t, paramtable.Get().Save(cfg, "0"))
 							defer paramtable.Get().Reset(cfg)
@@ -196,7 +226,9 @@ func TestTransactionRetryUsesServerOutcome(t *testing.T) {
 						patch := mockey.Mock((*partialUpdateCASRejectProducer).Append).To(func(_ *partialUpdateCASRejectProducer, ctx context.Context, msg message.MutableMessage) (*types.AppendResult, error) {
 							mu.Lock()
 							defer mu.Unlock()
-							if msg.MessageType() == phase {
+							// The CAS transaction has both Insert and Upsert bodies.
+							isBody := msg.MessageType() == message.MessageTypeInsert || msg.MessageType() == message.MessageTypeUpsert
+							if msg.MessageType() == phase || (phase == message.MessageTypeInsert && isBody) {
 								id := msg.TxnContext().TxnID
 								attempts = append(attempts, id)
 								if firstTxn == 0 {
@@ -241,6 +273,9 @@ func TestTransactionRetryUsesServerOutcome(t *testing.T) {
 								return nil, io.ErrUnexpectedEOF
 							}
 							if err != nil {
+								if missing && isBody {
+									missingBodyCodes = append(missingBodyCodes, status.AsStreamingError(err).Code)
+								}
 								return nil, err
 							}
 							return &types.AppendResult{MessageID: id, TimeTick: extra.TimeTick, LastConfirmedMessageID: extra.LastConfirmedMessageID, TxnCtx: extra.TxnCtx}, nil
@@ -265,7 +300,13 @@ func TestTransactionRetryUsesServerOutcome(t *testing.T) {
 						guard, err := p.BeginProduce(ctx, msgs...)
 						require.NoError(t, err)
 						response := producer.BatchCommitProduce(ctx, guard).Responses[0]
-						if outcome == "not found" {
+						if missing && phase == message.MessageTypeInsert {
+							require.Len(t, missingBodyCodes, len(msgs), "each original body must receive one terminal append response")
+							for _, code := range missingBodyCodes {
+								require.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_TRANSACTION_EXPIRED, code)
+							}
+						}
+						if phase == message.MessageTypeCommitTxn && missing {
 							require.ErrorContains(t, response.Error, "not found")
 							require.True(t, status.AsStreamingError(response.Error).IsTxnNotFound())
 							require.False(t, status.AsStreamingError(response.Error).IsTxnExpired())

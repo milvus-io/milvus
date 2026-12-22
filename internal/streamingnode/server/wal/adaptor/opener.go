@@ -376,6 +376,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 		onPromote = snapshot.PKIndex.WaitUntilAll
 	}
 	param.TxnManager = txn.NewTxnManager(param.ChannelInfo, snapshot.TxnBuffer.GetUncommittedMessageBuilder())
+	param.TxnManager.RecoverExpiredTxns(snapshot.TxnBuffer.ExpiredTxns(), param.LastTimeTickMessage.TimeTick())
 	param.ShardManager = shards.RecoverShardManager(&shards.ShardManagerRecoverParam{
 		ChannelInfo:            param.ChannelInfo,
 		WAL:                    param.WAL,

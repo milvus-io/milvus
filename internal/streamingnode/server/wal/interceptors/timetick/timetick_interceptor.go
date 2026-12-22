@@ -9,6 +9,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/ack"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
@@ -48,6 +49,13 @@ func (impl *timeTickAppendInterceptor) DoAppend(ctx context.Context, msg message
 	if result := impl.tombstones.Get(id, msg.VChannel()); result != nil {
 		*utility.GetExtraAppendResult(ctx) = result.Result
 		return result.MessageID, nil
+	}
+	// Cleanup can lag tombstone eviction. An admitted commit without a
+	// retained result has the same unknown outcome on either side of cleanup.
+	if session, err := impl.txnManager.GetSessionOfTxn(id); err == nil {
+		if state := session.State(); state == message.TxnStateCommitted || state == message.TxnStateOnCommit {
+			return nil, status.NewTransactionNotFound(id)
+		}
 	}
 	msgID, err = impl.doAppend(ctx, msg, append)
 	if err == nil {
@@ -214,7 +222,7 @@ func (impl *timeTickAppendInterceptor) handleRollback(ctx context.Context, msg m
 	if err != nil {
 		return nil, err
 	}
-	session, err = impl.txnManager.GetSessionOfTxn(rollbackTxnMsg.TxnContext().TxnID)
+	session, err = impl.getPreCommitSession(rollbackTxnMsg.TxnContext().TxnID, msg.VChannel())
 	if err != nil {
 		return nil, err
 	}
@@ -228,8 +236,7 @@ func (impl *timeTickAppendInterceptor) handleRollback(ctx context.Context, msg m
 
 // handleTxnMessage handle the transaction body message.
 func (impl *timeTickAppendInterceptor) handleTxnMessage(ctx context.Context, msg message.MutableMessage) (session *txn.TxnSession, err error) {
-	txnContext := msg.TxnContext()
-	session, err = impl.txnManager.GetSessionOfTxn(txnContext.TxnID)
+	session, err = impl.getPreCommitSession(msg.TxnContext().TxnID, msg.VChannel())
 	if err != nil {
 		return nil, err
 	}
@@ -238,6 +245,16 @@ func (impl *timeTickAppendInterceptor) handleTxnMessage(ctx context.Context, msg
 		return nil, err
 	}
 	return session, nil
+}
+
+// getPreCommitSession preserves the expiration response older producers expect
+// for a missing body or rollback, unless a retained result shows it committed.
+func (impl *timeTickAppendInterceptor) getPreCommitSession(id message.TxnID, vchannel string) (*txn.TxnSession, error) {
+	session, err := impl.txnManager.GetSessionOfTxn(id)
+	if err != nil && status.AsStreamingError(err).IsTxnNotFound() && impl.tombstones.Get(id, vchannel) == nil {
+		return nil, status.NewTransactionExpired("txn %d not found before commit", id)
+	}
+	return session, err
 }
 
 // appendMsg is a helper function to append message.
