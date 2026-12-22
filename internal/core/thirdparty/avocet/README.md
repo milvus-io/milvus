@@ -17,8 +17,8 @@ immediately. To query a saved index, call `InvertedIndex<Key>::Open`.
 Both paths give you an index that creates a searcher for each request.
 
 See [which headers to include](docs/api.md#which-headers-do-i-need) for
-family-independent code. Backend authors use
-[`avocet/inverted/backend.h`](include/avocet/inverted/backend.h) with the same target.
+family-independent code. Applications can [select an available backend](docs/api.md#backend-selection).
+Registration belongs to the library.
 
 ## Choose a starting point
 
@@ -30,7 +30,7 @@ family-independent code. Backend authors use
 | Adapt Avocet to Milvus | [From a sealed text build to a request reader](docs/milvus.md) |
 | Build an index or recover from a failed batch | [Build API](docs/api.md#indexbuilder) and [recovery table](docs/api.md#failure-recovery) |
 | Plan a query and manage request state | [Search API](docs/api.md#index) and [async lifetimes](docs/api.md#searchasync) |
-| Implement an inverted backend | [Backend interfaces and registration](../../../../docs/design-docs/design_docs/20261106-scalar-index-library.md#inverted-backend-extensions) |
+| Understand the internal implementation | [Backend interfaces and registration](../../../../docs/design-docs/design_docs/20261106-scalar-index-library.md#internal-inverted-backends) |
 | Understand the design | [Lifecycle and ownership](../../../../docs/design-docs/design_docs/20261106-scalar-index-library.md) |
 
 ## Build and test

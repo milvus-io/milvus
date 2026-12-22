@@ -203,6 +203,19 @@ class Built final : public InvertedIndexBuildResult<Key> {
     State& state_;
 };
 
+TEST(AvocetValidity, RequiresStorageForEveryRow) {
+    const std::array<uint8_t, 1> bitmap{0x80};
+    auto view = ValidityView::Create(bitmap, 8).value();
+    EXPECT_TRUE(view.IsValid(7).value());
+    EXPECT_FALSE(view.IsValid(8));
+    EXPECT_TRUE(ValidityView::Create(bitmap, 0).value().DenseBitmap().empty());
+    for (auto rows : {uint64_t{9}, UINT64_MAX}) {
+        auto short_view = ValidityView::Create(bitmap, rows);
+        ASSERT_FALSE(short_view);
+        EXPECT_EQ(short_view.error().Code(), ErrorCode::InvalidParameter);
+    }
+}
+
 TEST(AvocetBuildResult, SerializationGuardsReleaseOnFailure) {
     State state;
     Built<int64_t> built(state);
@@ -352,6 +365,63 @@ PositionedRows(bool null_position = false, uint32_t last_position = 2) {
     return Take(arrow::ListArray::FromArrays(*offsets, *tokens));
 }
 
+TEST(AvocetArrowInput, CancellableValidationKeepsUtf8Boundaries) {
+    folly::CancellationSource source;
+    milvus::OpContext context;
+    context.cancellation_token = source.getToken();
+
+    // A four-byte code point straddles the first validation boundary.
+    const std::string prefix((1 << 20) - 1, 'a');
+    const auto valid = prefix + "\xf0\x9f\x8c\x8d";
+    const auto make_rows =
+        [](const std::string& text,
+           bool positioned) -> std::shared_ptr<arrow::Array> {
+        auto terms = Array<arrow::LargeStringBuilder, std::string>({text});
+        if (!positioned)
+            return terms;
+        auto tokens = Take(arrow::StructArray::Make(
+            {terms, Array<arrow::UInt32Builder, uint32_t>({0})},
+            std::vector<std::string>{"term", "position"}));
+        return Take(arrow::ListArray::FromArrays(
+            *Array<arrow::Int32Builder, int32_t>({0, 1}), *tokens));
+    };
+    for (bool positioned : {false, true}) {
+        State state;
+        Builder<Utf8> builder({.row_count = 1, .with_positions = positioned},
+                              state);
+        for (const auto& text : {prefix + "\xf0\x9f", valid + "\xff"}) {
+            auto bad = builder.AddRows(*make_rows(text, positioned), &context);
+            ASSERT_FALSE(bad);
+            EXPECT_EQ(bad.error().Code(), ErrorCode::InvalidParameter);
+        }
+        EXPECT_TRUE(state.calls.empty());
+        auto rows = make_rows(valid, positioned);
+        ASSERT_TRUE(builder.AddRows(*rows, &context));
+        EXPECT_EQ(state.last_rows, rows->data());
+    }
+}
+
+TEST(AvocetArrowInput, CancellableValidationChecksOffsetsAndNullCounts) {
+    folly::CancellationSource source;
+    milvus::OpContext context;
+    context.cancellation_token = source.getToken();
+    State state;
+    Builder<Bytes> builder({.row_count = 3}, state);
+    auto input = Array<arrow::BinaryBuilder, std::string>({"a", "b", "c"});
+    auto offsets = input->data()->Copy();
+    offsets->buffers[1] = arrow::Buffer::FromVector<int32_t>({0, 2, 1, 3});
+    auto bitmap = input->data()->Copy();
+    bitmap->buffers[0] = arrow::Buffer::FromVector<uint8_t>({0x07});
+    bitmap->null_count = 1;
+    for (const auto& data : {offsets, bitmap}) {
+        auto bad = builder.AddRows(*arrow::MakeArray(data), &context);
+        ASSERT_FALSE(bad);
+        EXPECT_EQ(bad.error().Code(), ErrorCode::InvalidParameter);
+    }
+    EXPECT_TRUE(state.calls.empty());
+    EXPECT_TRUE(builder.AddRows(*input, &context));
+}
+
 // Simulate Arrow memory that cannot be dereferenced on the CPU.
 class DeviceBuffer final : public arrow::Buffer {
  public:
@@ -468,7 +538,7 @@ CheckAppendFailures(const Properties& options, State& state) {
 TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     auto state = std::make_shared<State>();
     auto backend = std::make_shared<Backend<int64_t>>(state);
-    inverted::RegisterInvertedBackend<int64_t>("contract-test", backend)
+    inverted::detail::RegisterInvertedBackend<int64_t>("contract-test", backend)
         .value();
     // The last owner of a duplicate can reenter registration on destruction.
     const std::string long_name(80, 'x');
@@ -476,25 +546,37 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     auto rejected = std::shared_ptr<Backend<int64_t>>(
         new Backend<int64_t>(state), [&](Backend<int64_t>* ptr) {
             delete ptr;
-            reentered =
-                inverted::RegisterInvertedBackend<int64_t>(long_name, backend)
-                    .hasValue();
+            reentered = inverted::detail::RegisterInvertedBackend<int64_t>(
+                            long_name, backend)
+                            .hasValue();
         });
-    EXPECT_FALSE(inverted::RegisterInvertedBackend<int64_t>(
+    EXPECT_FALSE(inverted::detail::RegisterInvertedBackend<int64_t>(
         "contract-test", std::move(rejected)));
     EXPECT_TRUE(reentered);
-    EXPECT_FALSE(inverted::RegisterInvertedBackend<int64_t>("", backend));
-    EXPECT_FALSE(inverted::RegisterInvertedBackend<int64_t>("null", nullptr));
+    EXPECT_FALSE(
+        inverted::detail::RegisterInvertedBackend<int64_t>("", backend));
+    EXPECT_FALSE(
+        inverted::detail::RegisterInvertedBackend<int64_t>("null", nullptr));
 
     const avocet::Properties options{{"index_type", "INVERTED"},
                                      {"inverted_backend", "contract-test"},
                                      {"private_key", "value"}};
+    for (bool validity : {false, true}) {
+        auto too_many =
+            Family::Builder::Create({.row_count = (uint64_t{1} << 32) + 1,
+                                     .store_validity = validity,
+                                     .options = options});
+        ASSERT_FALSE(too_many);
+        EXPECT_EQ(too_many.error().Code(), ErrorCode::InvalidParameter);
+    }
+    EXPECT_TRUE(state->calls.empty());
     auto builder = InvertedIndexBuilder<int64_t>::Create(
                        {.row_count = 2, .options = options})
                        .value();
     EXPECT_EQ(state->build, options);
     EXPECT_FALSE((InvertedIndexBuilder<int64_t>::Create({.row_count = 0})));
-    EXPECT_FALSE(inverted::RegisterInvertedBackend<int64_t>("late", backend));
+    EXPECT_FALSE(
+        inverted::detail::RegisterInvertedBackend<int64_t>("late", backend));
     EXPECT_FALSE((InvertedIndexBuilder<int64_t>::Create(
         {.row_count = 0, .options = {{"inverted_backend", "unknown"}}})));
 
@@ -584,6 +666,20 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
         auto searcher = shared.CreateSearcher(nullptr, search).value();
         static_assert(std::same_as<decltype(searcher),
                                    std::unique_ptr<Searcher<int64_t>>>);
+        const auto calls = state->calls;
+        for (const auto output : {BitmapView{bits, 1},
+                                  BitmapView{bits, 2, 63},
+                                  BitmapView{bits, 2, SIZE_MAX}}) {
+            const BitmapCollector out{output};
+            auto sync = searcher->Search(In<int64_t>{keys}, out);
+            auto async = folly::coro::blockingWait(
+                searcher->SearchAsync(In<int64_t>{keys}, out));
+            ASSERT_FALSE(sync);
+            ASSERT_FALSE(async);
+            EXPECT_EQ(sync.error().Code(), ErrorCode::InvalidParameter);
+            EXPECT_EQ(async.error().Code(), ErrorCode::InvalidParameter);
+        }
+        EXPECT_EQ(state->calls, calls);
         // Existing extensions can implement just the bitmap hook.
         auto count = searcher->Search(In<int64_t>{keys}, CountCollector{});
         ASSERT_FALSE(count);
@@ -628,12 +724,12 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
         target = std::move(moved);
         EXPECT_EQ(state->destroyed_searchers, destroyed + 1);
         EXPECT_EQ(state->indexes, 1);
-        target->Search(In<int64_t>{keys}, avocet::BitmapCollector{{bits, 2}})
+        target->Search(In<int64_t>{keys}, avocet::BitmapCollector{{bits, 0}})
             .value();
         auto& alias = target;
         target = std::move(alias);
         EXPECT_EQ(state->destroyed_searchers, destroyed + 1);
-        target->Search(In<int64_t>{keys}, avocet::BitmapCollector{{bits, 2}})
+        target->Search(In<int64_t>{keys}, avocet::BitmapCollector{{bits, 0}})
             .value();
     }
     EXPECT_EQ(state->destroyed_searchers, destroyed + 2);
@@ -815,12 +911,12 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
         auto valid_searcher = valid_index->CreateSearcher(nullptr).value();
         valid_searcher = std::move(moved);
         valid_searcher
-            ->Search(In<int64_t>{keys}, avocet::BitmapCollector{{bits, 2}})
+            ->Search(In<int64_t>{keys}, avocet::BitmapCollector{{bits, 7}})
             .value();
         const auto n = state->calls.size();
         auto request = std::move(valid_searcher);
         auto pending = request->SearchAsync(In<int64_t>{keys},
-                                            avocet::BitmapCollector{{bits, 2}});
+                                            avocet::BitmapCollector{{bits, 7}});
         EXPECT_EQ(state->calls.size(), n);
         valid_searcher =
             std::move(request);  // The pending task borrows the pointee.
@@ -840,10 +936,10 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
                         In<int64_t>{keys}, CountCollector{})),
                     milvus::FollyCancel);
         expect_code(folly::coro::blockingWait(valid_searcher->SearchAsync(
-                        In<int64_t>{keys}, avocet::BitmapCollector{{bits, 2}})),
+                        In<int64_t>{keys}, avocet::BitmapCollector{{bits, 7}})),
                     milvus::FollyCancel);
         expect_code(valid_searcher->Search(In<int64_t>{keys},
-                                           avocet::BitmapCollector{{bits, 2}}),
+                                           avocet::BitmapCollector{{bits, 7}}),
                     milvus::FollyCancel);
         EXPECT_EQ(state->calls, before);
     }
@@ -987,7 +1083,7 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     EXPECT_EQ(state->indexes, 0);
 
     auto text_state = std::make_shared<State>();
-    inverted::RegisterInvertedBackend<Utf8>(
+    inverted::detail::RegisterInvertedBackend<Utf8>(
         "contract-test", std::make_shared<Backend<Utf8>>(text_state))
         .value();
     CheckDeviceBuffers(options, *text_state);
@@ -1103,7 +1199,7 @@ template <ScalarKey Key, typename ArrowBuilder, typename Value>
 void
 CheckScalarInput(Value value) {
     auto state = std::make_shared<State>();
-    inverted::RegisterInvertedBackend<Key>(
+    inverted::detail::RegisterInvertedBackend<Key>(
         "default", std::make_shared<Backend<Key>>(state))
         .value();
     auto builder = InvertedIndexBuilder<Key>::Create({.row_count = 1}).value();

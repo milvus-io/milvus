@@ -53,7 +53,9 @@ RowValidity::Append(const arrow::Array& rows, uint64_t remaining_rows) {
 
 ValidityView
 RowValidity::View() const noexcept {
-    return {std::span(bytes_).subspan(kHeader), rows_};
+    // The constructor allocates EncodedSize(rows_) bytes for every view.
+    return ValidityView::Create(std::span(bytes_).subspan(kHeader), rows_)
+        .value();
 }
 
 void

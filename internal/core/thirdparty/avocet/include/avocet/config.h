@@ -28,6 +28,7 @@ using Properties = std::unordered_map<std::string, std::string>;
  * budgets belong in options. The builder forwards them unchanged.
  */
 struct BuildConfig {
+    // The inverted family accepts 0 through 2^32 rows (uint32_t row IDs).
     uint64_t row_count;
     // Require token positions even for an empty index.
     bool with_positions = false;

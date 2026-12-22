@@ -8,6 +8,9 @@
 
 #include <arrow/api.h>
 #include <arrow/util/bitmap_ops.h>
+#include <arrow/util/utf8.h>
+#include <folly/Indestructible.h>
+#include <algorithm>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -103,27 +106,112 @@ CheckCpuBuffers(const arrow::ArrayData& data, unsigned depth = 0) {
 
 // Arrow's basic validation checks bitmap bounds, but not the stored null count.
 void
-ValidateNullCount(const arrow::Array& array) {
+ValidateNullCount(const arrow::Array& array, milvus::OpContext* context) {
     const auto count = array.data()->null_count.load();
-    if (count != arrow::kUnknownNullCount && array.null_bitmap() &&
-        array.length() != 0 &&
-        count != array.length() -
-                     arrow::internal::CountSetBits(array.null_bitmap_data(),
-                                                   array.offset(),
-                                                   array.length()))
+    if (count == arrow::kUnknownNullCount || !array.null_bitmap())
+        return;
+    int64_t nulls = 0;
+    for (int64_t i = 0; i < array.length();) {
+        avocet::CheckCancelled(context);
+        const auto n = std::min<int64_t>(array.length() - i, 1 << 20);
+        nulls += n - arrow::internal::CountSetBits(
+                         array.null_bitmap_data(), array.offset() + i, n);
+        i += n;
+    }
+    if (nulls != count)
         throw milvus::SegcoreError(
             milvus::InvalidParameter,
             "Invalid Avocet Arrow input: null count disagrees with bitmap");
 }
 
+// Validate() bounds the two endpoints. Check the intervening offsets before
+// slicing a list or reading any variable-length value.
+template <typename Array>
+void
+ValidateOffsets(const Array& values, milvus::OpContext* context) {
+    if (values.length() == 0)
+        return;
+    auto previous = values.value_offset(0);
+    const auto last = values.value_offset(values.length());
+    for (int64_t i = 1; i < values.length(); ++i) {
+        if ((i & 4095) == 0)
+            avocet::CheckCancelled(context);
+        const auto offset = values.value_offset(i);
+        if (offset < previous || offset > last)
+            throw milvus::SegcoreError(
+                milvus::InvalidParameter,
+                "Invalid Avocet Arrow input: offsets must be nondecreasing");
+        previous = offset;
+    }
+}
+
+// One LargeString can span gigabytes. Split only at UTF-8 code point
+// boundaries and leave malformed sequences for Arrow to reject.
+bool
+ValidUtf8(std::string_view text, milvus::OpContext* context) {
+    constexpr size_t chunk = 1 << 20;
+    while (text.size() > chunk) {
+        size_t end = chunk;
+        while (end > chunk - 3 && (text[end] & 0xc0) == 0x80) --end;
+        if (!arrow::util::ValidateUTF8(text.substr(0, end)))
+            return false;
+        text.remove_prefix(end);
+        avocet::CheckCancelled(context);
+    }
+    return arrow::util::ValidateUTF8(text);
+}
+
+template <typename Strings>
+void
+ValidateStrings(const Strings& values, milvus::OpContext* context) {
+    ValidateOffsets(values, context);
+    arrow::util::InitializeUTF8();
+    for (int64_t i = 0; i < values.length(); ++i) {
+        avocet::CheckCancelled(context);
+        if (values.IsValid(i) && !ValidUtf8(values.GetView(i), context))
+            throw milvus::SegcoreError(
+                milvus::InvalidParameter,
+                "Invalid Avocet Arrow input: invalid UTF-8");
+    }
+}
+
+void
+ValidateFlat(const arrow::Array& values, milvus::OpContext* context) {
+    if (!context || !context->cancellation_token.canBeCancelled() ||
+        values.length() == 0)
+        return CheckArrowInput(values.ValidateFull());
+
+    // Keep Arrow's structural checks on the complete array. Only the linear
+    // scans need cancellation points.
+    CheckArrowInput(values.Validate());
+    ValidateNullCount(values, context);
+    switch (values.type_id()) {
+        case arrow::Type::STRING:
+            return ValidateStrings(
+                static_cast<const arrow::StringArray&>(values), context);
+        case arrow::Type::LARGE_STRING:
+            return ValidateStrings(
+                static_cast<const arrow::LargeStringArray&>(values), context);
+        case arrow::Type::BINARY:
+            return ValidateOffsets(
+                static_cast<const arrow::BinaryArray&>(values), context);
+        case arrow::Type::LARGE_BINARY:
+            return ValidateOffsets(
+                static_cast<const arrow::LargeBinaryArray&>(values), context);
+        default:
+            // The remaining supported types are fixed-width numbers and bool.
+            return;
+    }
+}
+
 template <ScalarKey Key>
 void
-ValidateKeys(const arrow::Array& values) {
+ValidateKeys(const arrow::Array& values, milvus::OpContext* context) {
     if (!AcceptsKeyType<Key>(values.type_id()))
         throw milvus::SegcoreError(
             milvus::InvalidParameter,
             "Avocet Arrow key type differs from builder key type");
-    CheckArrowInput(values.ValidateFull());
+    ValidateFlat(values, context);
 }
 
 // A List slice retains the complete child. Check buffer bounds and list offsets
@@ -132,33 +220,16 @@ template <ScalarKey Key, typename List>
 void
 ValidateListRows(const List& rows, bool positions, milvus::OpContext* context) {
     CheckArrowInput(rows.Validate());
-    ValidateNullCount(rows);
-
-    int64_t first = 0;
-    int64_t last = 0;
-    if (rows.length() != 0) {
-        // Validate() has already checked both endpoints against values().length().
-        first = rows.value_offset(0);
-        last = rows.value_offset(rows.length());
-        auto previous = first;
-        for (int64_t row = 1; row < rows.length(); ++row) {
-            if ((row & 4095) == 0)
-                avocet::CheckCancelled(context);
-            const auto offset = rows.value_offset(row);
-            if (offset < previous || offset > last)
-                throw milvus::SegcoreError(milvus::InvalidParameter,
-                                           "Invalid Avocet Arrow input: list "
-                                           "offsets must be nondecreasing");
-            previous = offset;
-        }
-    }
-
+    ValidateNullCount(rows, context);
+    ValidateOffsets(rows, context);
+    const int64_t first = rows.length() ? rows.value_offset(0) : 0;
+    const int64_t last = rows.length() ? rows.value_offset(rows.length()) : 0;
     const auto& child = rows.values();
     const auto values = first == 0 && last == child->length()
                             ? child
                             : child->Slice(first, last - first);
     if (!positions) {
-        ValidateKeys<Key>(*values);
+        ValidateKeys<Key>(*values, context);
         return;
     }
 
@@ -176,16 +247,16 @@ ValidateListRows(const List& rows, bool positions, milvus::OpContext* context) {
             milvus::InvalidParameter,
             "Avocet tokens require term: utf8 and position: uint32");
 
-    ValidateNullCount(tokens);
+    ValidateNullCount(tokens, context);
     // StructArray::ValidateFull() recurses into unsliced fields. field() returns
     // the field for the selected range, including the struct's own offset.
     const auto& terms = *tokens.field(0);
     const auto& position_values = *tokens.field(1);
-    CheckArrowInput(terms.ValidateFull());
-    CheckArrowInput(position_values.ValidateFull());
+    ValidateFlat(terms, context);
+    ValidateFlat(position_values, context);
     avocet::CheckCancelled(context);
-    if (tokens.null_count() == 0 && terms.null_count() == 0 &&
-        position_values.null_count() == 0)
+    if (!tokens.data()->MayHaveNulls() && !terms.data()->MayHaveNulls() &&
+        !position_values.data()->MayHaveNulls())
         return;
 
     for (int64_t row = 0; row < rows.length(); ++row) {
@@ -225,7 +296,7 @@ ValidateRows(const arrow::Array& rows,
             milvus::InvalidParameter,
             "Avocet positions require a list of term/position structs");
     else
-        ValidateKeys<Key>(rows);
+        ValidateKeys<Key>(rows, context);
 }
 
 template <ScalarKey Key>
@@ -268,8 +339,10 @@ class BackendRegistry {
 template <ScalarKey Key>
 BackendRegistry<Key>&
 Registry() {
-    static BackendRegistry<Key> registry;
-    return registry;
+    // Host deleters can call back into this registry. Keep registered
+    // backends alive for the process lifetime, including static teardown.
+    static folly::Indestructible<BackendRegistry<Key>> registry;
+    return *registry;
 }
 
 [[noreturn]] void
@@ -615,6 +688,9 @@ template <ScalarKey Key>
 Result<std::unique_ptr<InvertedIndexBuilder<Key>>>
 InvertedIndexBuilder<Key>::Create(const BuildConfig& config) noexcept {
     return avocet::detail::Capture([&] {
+        if (config.row_count > (uint64_t{1} << 32))
+            throw milvus::SegcoreError(milvus::InvalidParameter,
+                                       "Avocet supports at most 2^32 rows");
         if constexpr (!std::same_as<Key, Utf8>) {
             if (config.with_positions)
                 throw milvus::SegcoreError(
@@ -745,7 +821,7 @@ InvertedIndex<Key>::OpenAsync(Source input,
     }
 }
 
-namespace inverted {
+namespace inverted::detail {
 
 template <ScalarKey Key>
 Result<void>
@@ -756,18 +832,18 @@ RegisterInvertedBackend(
         [&] { Registry<Key>().Register(std::move(id), std::move(backend)); });
 }
 
-}  // namespace inverted
+}  // namespace inverted::detail
 
-#define AVOCET_INSTANTIATE_INDEX(Key)                             \
-    template class InvertedIndex<Key>;                            \
-    template class InvertedIndexBuilder<Key>;                     \
-    template class inverted::InvertedBackend<Key>;                \
-    template class InvertedIndexBuildResult<Key>;                 \
-    static_assert(IndexContract<InvertedIndex<Key>, Key> &&       \
-                  LoadableIndex<InvertedIndex<Key>>);             \
-    template class inverted::detail::BuildSerializer<Key>;        \
-    template Result<void> inverted::RegisterInvertedBackend<Key>( \
-        std::string,                                              \
+#define AVOCET_INSTANTIATE_INDEX(Key)                                     \
+    template class InvertedIndex<Key>;                                    \
+    template class InvertedIndexBuilder<Key>;                             \
+    template class inverted::InvertedBackend<Key>;                        \
+    template class InvertedIndexBuildResult<Key>;                         \
+    static_assert(IndexContract<InvertedIndex<Key>, Key> &&               \
+                  LoadableIndex<InvertedIndex<Key>>);                     \
+    template class inverted::detail::BuildSerializer<Key>;                \
+    template Result<void> inverted::detail::RegisterInvertedBackend<Key>( \
+        std::string,                                                      \
         std::shared_ptr<const inverted::InvertedBackend<Key>>) noexcept
 
 AVOCET_INSTANTIATE_INDEX(bool);

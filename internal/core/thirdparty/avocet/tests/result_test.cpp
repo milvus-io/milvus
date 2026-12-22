@@ -8,11 +8,18 @@
 #include <stdexcept>
 #include <utility>
 
-#include "avocet/index.h"
+#include "avocet/inverted_index.h"
 #include "common/EasyAssert.h"
 #include "folly/coro/BlockingWait.h"
 #include "folly/coro/CurrentExecutor.h"
 #include "folly/coro/WithCancellation.h"
+
+#if __has_include("avocet/inverted/backend.h")
+#error "Backend registration is internal to Avocet"
+#endif
+#if __has_include("avocet/inverted/component.h")
+#error "Inverted components are private"
+#endif
 
 namespace {
 using namespace avocet;
@@ -26,7 +33,7 @@ TEST(AvocetResult, TransfersOwnedBuffer) {
 }
 
 struct FailingSearch final : Searcher<int64_t> {
-    FailingSearch() : Searcher(nullptr) {
+    FailingSearch() : Searcher(nullptr, 0) {
     }
 
     folly::coro::Task<void>

@@ -7,6 +7,26 @@
 #include "avocet/cancellation.h"
 
 namespace avocet {
+namespace {
+
+void
+CheckOutput(const BitmapCollector& collector, int64_t rows) {
+    const auto& output = collector.output;
+    if (rows < 0)
+        throw milvus::SegcoreError(
+            milvus::UnexpectedError,
+            "Avocet index returned a negative row count");
+    if (!std::cmp_equal(output.bit_count, rows) ||
+        output.bit_count > SIZE_MAX - output.bit_offset)
+        throw milvus::SegcoreError(milvus::InvalidParameter,
+                                   "Invalid Avocet output bitmap extent");
+    const auto end = output.bit_offset + output.bit_count;
+    if (end / 64 + (end % 64 != 0) > output.words.size())
+        throw milvus::SegcoreError(milvus::InvalidParameter,
+                                   "Avocet output bitmap is too short");
+}
+
+}  // namespace
 
 template <ScalarKey Key>
 Result<void>
@@ -14,6 +34,7 @@ Searcher<Key>::Search(const Query<Key>& query,
                       BitmapCollector collector) noexcept {
     return avocet::detail::Capture([&] {
         avocet::CheckCancelled(context_);
+        CheckOutput(collector, rows_);
         DoSearch(query, collector);
     });
 }
@@ -51,6 +72,7 @@ Searcher<Key>::SearchAsync(Query<Key> query, BitmapCollector collector) & {
     try {
         const auto token = co_await folly::coro::co_current_cancellation_token;
         CheckRequest(context_, token);
+        CheckOutput(collector, rows_);
         co_await DoSearchAsync(query, collector);
         CheckRequest(context_, token);
         co_return folly::unit;

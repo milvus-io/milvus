@@ -33,11 +33,6 @@ smaller part of the API or request an additional operation.
 | Supply build, load or search options | [`avocet/config.h`](../include/avocet/config.h) |
 | Supply a file, byte range or key | [`avocet/index_file.h`](../include/avocet/index_file.h) |
 | Check a result or status | [`avocet/result.h`](../include/avocet/result.h) |
-| [Register a backend](../../../../../docs/design-docs/design_docs/20261106-scalar-index-library.md#inverted-backend-extensions) | [`avocet/inverted/backend.h`](../include/avocet/inverted/backend.h) |
-
-Backend implementations link `avocet::avocet`. The encoder calls the backend
-to emit typed components into one file. The decoder returns a bounded
-[`FileRange`](../include/avocet/inverted/component.h) for each component.
 
 ## Common types
 
@@ -104,7 +99,7 @@ of both maps.
 
 | Field | Contract |
 | --- | --- |
-| `row_count` | Set the exact total across batches, including nulls and empty lists. |
+| `row_count` | Set the exact total across batches, including nulls and empty lists. Inverted indexes accept up to 2^32 rows. Larger counts return `InvalidParameter` before backend selection. |
 | `with_positions` | Defaults to `false`. Require positioned `Utf8` tokens, even for an empty index. |
 | `build_executor` | Optional shared executor for construction. |
 | `store_validity` | Defaults to `false`. Preserve top-level Arrow validity independently of indexed keys. |
@@ -161,7 +156,10 @@ from zero to `UINT32_MAX`. The host analyzes documents and queries.
 
 Slices retain their original offsets. All buffers, including nested
 fields, must be CPU-accessible. Validation checks the remaining row count
-before scanning the batch and can scan UTF-8 bytes in the selected range.
+before scanning the batch. With a cancellable context, validation checks
+for cancellation between blocks of offsets, validity bits and UTF-8 bytes.
+Even a single large string is scanned in chunks of at most 1 MiB.
+Cancellation during validation leaves the builder available for retry.
 
 **Failure.** Invalid batch shape, key type or excess rows return
 `InvalidParameter` before append. Correct and retry the batch. An error
@@ -288,6 +286,9 @@ Keep the index alive while using the view or its bitmap. A stored map
 covers even empty and all-valid columns. The host applies null semantics
 when negating or combining predicates.
 
+Index implementations call `ValidityView::Create(bitmap, rows)`. It returns
+`InvalidParameter` if the borrowed bytes cannot cover all rows.
+
 | Member | Result |
 | --- | --- |
 | `uint64_t RowCount() const noexcept` | Number of top-level rows. |
@@ -362,6 +363,8 @@ All spans and string views borrow their inputs through query completion.
 `BitmapCollector::output` is a `BitmapView{words, bit_count, bit_offset}`.
 Provide one bit per row, starting at `bit_offset` (default zero) in aligned
 `uint64_t` words. Bit zero is the low bit. Outside bits are preserved.
+Both search methods reject a mismatched count, an overflowing extent or
+too few output words with `InvalidParameter` before backend dispatch.
 
 | `BitmapMode` | New value of each output bit |
 | --- | --- |
@@ -393,8 +396,8 @@ A failed or cancelled call returns an error with no count.
 
 ### Backend selection
 
-A backend ID names a compatible combination of dictionary, postings and
-optional positions. Avocet resolves the layout inside the file.
+A backend ID selects an implementation already available in the library.
+Registration and component formats are internal to the inverted family.
 
 `BuildConfig::options` and `LoadConfig::options` accept `"inverted_backend"`.
 Omitting the key selects `"default"`. Selection is exact. An unavailable

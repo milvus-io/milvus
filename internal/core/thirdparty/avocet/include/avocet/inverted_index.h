@@ -32,7 +32,8 @@ class InvertedSearcher : public Searcher<Key> {
  protected:
     InvertedSearcher(const InvertedIndex<Key>& index,
                      milvus::OpContext* context)
-        : Searcher<Key>(context), index_(index.shared_from_this()) {
+        : Searcher<Key>(context, index.Count()),
+          index_(index.shared_from_this()) {
     }
 
  private:
@@ -131,8 +132,8 @@ class InvertedIndexBuilder : public IndexBuilder<Key> {
     Finish(milvus::OpContext* context) && noexcept final;
 
  protected:
-    // Forward the requested row count and position mode. Create attaches
-    // optional row validity after the backend validates the encoding.
+    // Forward the requested row count and position mode. Create verifies
+    // the row domain before dispatch and attaches optional validity.
     InvertedIndexBuilder(uint64_t row_count, bool with_positions);
     // A throw from either hook invalidates the builder.
     virtual void

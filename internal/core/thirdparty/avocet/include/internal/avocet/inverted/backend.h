@@ -96,12 +96,14 @@ class InvertedBackend {
               milvus::OpContext* context) const = 0;
 };
 
-/** @brief Register before the first build, estimate or open for this Key. */
+namespace detail {
+// In-tree backends register before the first build, estimate or open for Key.
 template <ScalarKey Key>
 [[nodiscard]] Result<void>
 RegisterInvertedBackend(
     std::string id,
     std::shared_ptr<const InvertedBackend<Key>> backend) noexcept;
+}  // namespace detail
 
 }  // namespace avocet::inverted
 

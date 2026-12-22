@@ -33,9 +33,9 @@ namespace avocet {
  */
 class ValidityView {
  public:
-    ValidityView(std::span<const uint8_t> bitmap, uint64_t rows) noexcept
-        : bitmap_(bitmap), rows_(rows) {
-    }
+    /** @brief Borrow a bitmap covering at least one bit per row. */
+    [[nodiscard]] static Result<ValidityView>
+    Create(std::span<const uint8_t> bitmap, uint64_t rows) noexcept;
 
     [[nodiscard]] uint64_t
     RowCount() const noexcept {
@@ -52,6 +52,10 @@ class ValidityView {
     }
 
  private:
+    ValidityView(std::span<const uint8_t> bitmap, uint64_t rows) noexcept
+        : bitmap_(bitmap), rows_(rows) {
+    }
+
     std::span<const uint8_t> bitmap_;
     uint64_t rows_;
 };
@@ -89,7 +93,8 @@ class Searcher {
     SearchAsync(Query<Key> query, std::same_as<CountCollector> auto) &;
 
  protected:
-    explicit Searcher(const milvus::OpContext* context) : context_(context) {
+    Searcher(const milvus::OpContext* context, int64_t rows)
+        : context_(context), rows_(rows) {
     }
 
     virtual void
@@ -113,6 +118,7 @@ class Searcher {
 
  private:
     const milvus::OpContext* context_;
+    const int64_t rows_;
 };
 
 /** @brief Query families available on a particular open index.
