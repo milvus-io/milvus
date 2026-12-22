@@ -5,6 +5,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
@@ -17,9 +19,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/autowalimpls"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -257,7 +261,11 @@ func (w *roWALAdaptorImpl) startFollowing() {
 		// after truncation recovers both inserted rows and deletes.
 		resource.Resource().ReplicaClient().Follow(ctx, w.Channel(), func(ctx context.Context, state *streamingpb.WALReplicaState, snapshot bool) error {
 			if cp := state.Checkpoint; cp != nil {
-				w.replicaBuffer.Truncate(cp.TimeTick)
+				id, err := message.UnmarshalMessageID(cp.MessageId)
+				if err != nil {
+					return err
+				}
+				w.replicaBuffer.TruncateWithID(cp.TimeTick, id)
 			}
 			return w.follower.apply(ctx, state, snapshot)
 		}, func(ctx context.Context) (*streamingpb.WatchWALReplicaStateRequest, error) {
@@ -273,5 +281,52 @@ func (w *roWALAdaptorImpl) stopFollowing() {
 		w.stopFollow()
 		<-w.followDone
 		w.stopFollow = nil
+	}
+}
+
+// ReadRange uses the same ordered, transaction-assembling scanner as the
+// replica. Preserve AlterWAL records for recovery instead of projecting them
+// to the public subscription's TimeTick representation.
+func (w *roWALAdaptorImpl) ReadRange(ctx context.Context, startID message.MessageID, after, through uint64, vchannel string) ([]message.ImmutableMessage, error) {
+	if through <= after {
+		return nil, nil
+	}
+	if !w.lifetime.Add(typeutil.LifetimeStateWorking) {
+		return nil, status.NewOnShutdownError("wal is on shutdown")
+	}
+	defer w.lifetime.Done()
+	name, err := w.scannerRegistry.AllocateScannerName()
+	if err != nil {
+		return nil, err
+	}
+	scanner := newScannerAdaptor(name, w.roWALImpls, wal.ReadOption{
+		DeliverPolicy: options.DeliverPolicyStartFrom(startID), IgnorePauseConsumption: true,
+	}, w.scanMetrics.NewScannerMetrics(), nil, scannerConfig{deliverWALControl: true, verifyStartPosition: true})
+	defer scanner.Close()
+	var result []message.ImmutableMessage
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-w.availableCtx.Done():
+			return nil, w.availableCtx.Err()
+		case msg, ok := <-scanner.Chan():
+			if !ok {
+				if err := scanner.Error(); err != nil {
+					if errors.Is(err, walimpls.ErrReplayStartTruncated) {
+						return nil, merr.WrapErrServiceUnavailableErr(err, "replica replay start position was truncated")
+					}
+					return nil, err
+				}
+				return nil, merr.WrapErrServiceUnavailable("replica replay ended before requested frontier")
+			}
+			tick := msg.TimeTick()
+			if tick > after && tick <= through && (vchannel == "" || msg.VChannel() == "" || msg.VChannel() == vchannel) {
+				result = append(result, msg)
+			}
+			if tick > through || (tick == through && message.IsTimeTickConfirmBarrier(msg) && msg.IsPersisted()) {
+				return result, nil
+			}
+		}
 	}
 }
