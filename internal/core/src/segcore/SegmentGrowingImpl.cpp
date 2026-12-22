@@ -2607,6 +2607,7 @@ SegmentGrowingImpl::load_column_group_data_internal(
     auto pool = ThreadPools::GetMiddleLoadExecutor(op_ctx, infos.load_priority);
 
     std::unordered_set<FieldId> loaded_function_outputs;
+    const auto& fields = schema->get_fields();
     for (auto& [id, info] : infos.field_infos) {
         auto column_group_id = FieldId(id);
         CheckCancellation(
@@ -2711,8 +2712,8 @@ SegmentGrowingImpl::load_column_group_data_internal(
                                        ->Get(milvus_storage::ARROW_FIELD_ID_KEY)
                                        ->data());
 
-                    // Skip if field has been dropped from schema
-                    if (!schema->has_field(FieldId(field_id))) {
+                    const auto it = fields.find(FieldId(field_id));
+                    if (it == fields.end()) {
                         LOG_INFO(
                             "growing segment skips dropped field {} in column "
                             "group",
@@ -2720,28 +2721,23 @@ SegmentGrowingImpl::load_column_group_data_internal(
                         continue;
                     }
 
-                    for (auto& field : schema->get_fields()) {
-                        if (field.second.get_id().get() != field_id) {
-                            continue;
-                        }
-                        auto data_type = field.second.get_data_type();
-                        auto field_data = storage::CreateFieldData(
-                            data_type,
-                            field.second.get_element_type(),
-                            field.second.is_nullable(),
-                            IsVectorDataType(data_type) &&
-                                    !IsSparseFloatVectorDataType(data_type)
-                                ? field.second.get_dim()
-                                : 1,
-                            batch_num_rows,
-                            field.second.is_native_list_array() &&
-                                    data_type == DataType::ARRAY
-                                ? std::make_optional(
-                                      field.second.get_array_type_schema())
-                                : std::nullopt);
-                        field_data->FillFieldData(table_info.table->column(i));
-                        field_data_map[FieldId(field_id)].push_back(field_data);
-                    }
+                    const auto& field = it->second;
+                    auto data_type = field.get_data_type();
+                    auto field_data = storage::CreateFieldData(
+                        data_type,
+                        field.get_element_type(),
+                        field.is_nullable(),
+                        IsVectorDataType(data_type) &&
+                                !IsSparseFloatVectorDataType(data_type)
+                            ? field.get_dim()
+                            : 1,
+                        batch_num_rows,
+                        field.is_native_list_array() &&
+                                data_type == DataType::ARRAY
+                            ? std::make_optional(field.get_array_type_schema())
+                            : std::nullopt);
+                    field_data->FillFieldData(table_info.table->column(i));
+                    field_data_map[it->first].push_back(std::move(field_data));
                 }
             }
         }
