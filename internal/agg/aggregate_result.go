@@ -61,11 +61,7 @@ func (m *AggregationFieldMap) FinalizeBatch(ctx context.Context, result *FinalAg
 // The same grouping and merge loop is used at intermediate and final stages.
 func (reducer *GroupAggReducer) ReduceForFinal(ctx context.Context, results []*PartialAggregationResult) (*FinalAggregationResult, error) {
 	buffer := reducer.NewBuffer()
-	layout, err := reducer.layout()
-	if err != nil {
-		return nil, err
-	}
-	if err := buffer.merge(ctx, results, layout.core); err != nil {
+	if err := buffer.Merge(ctx, results); err != nil {
 		return nil, err
 	}
 	states := make(map[int]retainedColumn)
@@ -217,35 +213,7 @@ func (reducer *GroupAggReducer) ReduceAndFinalize(ctx context.Context, results [
 	if m.batchFinalizer != nil {
 		return nil, merr.WrapErrServiceInternalMsg("deferred outputs require selection")
 	}
-	if _, err := reducer.layout(); err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, merr.Wrap(err, "aggregate reduce canceled")
-	}
-	// Empty shards do not turn a single grouped contribution into a merge.
-	var single *PartialAggregationResult
-	for _, result := range results {
-		if result == nil {
-			return nil, merr.WrapErrServiceInternalMsg("nil aggregate partial")
-		}
-		if result.IsEmpty() {
-			continue
-		}
-		if single != nil {
-			single = nil
-			break
-		}
-		single = result
-	}
-	if single != nil {
-		return m.Finalize(single.fieldDatas)
-	}
-	buffer := reducer.NewBuffer()
-	if err := buffer.merge(ctx, results, m.core); err != nil {
-		return nil, err
-	}
-	result, err := buffer.result(nil)
+	result, err := reducer.Merge(ctx, results)
 	if err != nil {
 		return nil, err
 	}

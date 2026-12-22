@@ -3071,6 +3071,25 @@ func GetAllFieldSchemas(schema *schemapb.CollectionSchema) []*schemapb.FieldSche
 	return all
 }
 
+// FindFieldSchemaByID returns the first non-nil match in GetAllFieldSchemas
+// order (top-level fields, then struct sub-fields) without allocating a slice.
+// It returns nil if the field is absent.
+func FindFieldSchemaByID(schema *schemapb.CollectionSchema, fieldID int64) *schemapb.FieldSchema {
+	for _, field := range schema.GetFields() {
+		if field != nil && field.GetFieldID() == fieldID {
+			return field
+		}
+	}
+	for _, structField := range schema.GetStructArrayFields() {
+		for _, field := range structField.GetFields() {
+			if field != nil && field.GetFieldID() == fieldID {
+				return field
+			}
+		}
+	}
+	return nil
+}
+
 // IsExternalCollection reports whether any field or Struct parent declares an
 // external_field mapping.
 func IsExternalCollection(schema *schemapb.CollectionSchema) bool {

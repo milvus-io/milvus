@@ -3155,7 +3155,7 @@ VortexColumn::Take(milvus::OpContext* op_ctx, TakeOptions options) const {
                "take offset count must be non-negative, got {}",
                offsets.size);
     if (offsets.size > 0) {
-        AssertInfo(offsets.data != nullptr,
+        AssertInfo(offsets.HasData(),
                    "take offsets are null with count {}",
                    offsets.size);
     }
@@ -3988,7 +3988,7 @@ VortexColumn::ReadArrayLengths(OpContext* ctx,
         }
     } else {
         const auto offsets = std::get<OffsetView>(rows);
-        AssertInfo(offsets.size >= 0 && (!offsets.size || offsets.data),
+        AssertInfo(offsets.size >= 0 && (!offsets.size || offsets.HasData()),
                    "invalid ARRAY length offsets");
         if (!offsets.size)
             return;
