@@ -64,17 +64,15 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 	if err = merr.CheckRPCCall(resp, err); err == nil {
 		return merr.WrapErrParameterInvalidMsg("partition cannot be dropped, partition is loaded, please release it first")
 	} else if !errors.Is(err, merr.ErrPartitionNotLoaded) && !errors.Is(err, merr.ErrCollectionNotLoaded) {
-		if !merr.IsRetryableErr(err) && merr.IsCanceledOrTimeout(err) {
-			return err
+		if merr.IsRetryableErr(err) {
+			// Never return a retryable error after target resolution: grpcclient.ReCall
+			// would replay DropPartition by name/alias and could delete a partition from
+			// a different collection if the alias was retargeted after releasing the lock.
+			// Preserve the cause text without wrapping the retryable sentinel so neither
+			// in-process errors.Is nor wire Status.Retriable classifies it as retryable.
+			return merr.WrapErrCollectionDDLConflictMsg("failed to check partition load status after resolving target collection; refusing automatic retry: %s", err.Error())
 		}
-		// Never return a retryable error after target resolution: grpcclient.ReCall
-		// would replay DropPartition by name/alias and could delete a partition from
-		// a different collection if the alias was retargeted after releasing the lock.
-		// Preserve the cause text without wrapping the retryable sentinel so neither
-		// in-process errors.Is nor wire Status.Retriable classifies it as retryable.
-		return merr.WrapErrAsNonRetriable(
-			merr.WrapErrServiceUnavailableMsg("failed to check partition load state before dropping partition: %s", err.Error()),
-		)
+		return err
 	}
 
 	dbName, err := c.resolveBroadcastDBName(ctx, collMeta, in.GetDbName())

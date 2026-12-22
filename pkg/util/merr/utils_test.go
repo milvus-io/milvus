@@ -22,6 +22,8 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 )
@@ -129,43 +131,31 @@ func TestStatusInputErrorForcesNonRetriable(t *testing.T) {
 	assert.True(t, plain.GetRetriable())
 }
 
-func TestWrapErrAsNonRetriable(t *testing.T) {
-	assert.Nil(t, WrapErrAsNonRetriable(nil))
+func TestErrCollectionDDLConflictWireContract(t *testing.T) {
+	err := WrapErrCollectionDDLConflictMsg("target changed concurrently: %s", "alias_x")
+	require.ErrorIs(t, err, ErrCollectionDDLConflict)
+	require.Equal(t, int32(113), Code(err))
+	require.Equal(t, SystemError, GetErrorType(err))
+	require.False(t, IsRetryableErr(err))
+	require.Contains(t, err.Error(), "target changed concurrently: alias_x")
 
-	base := WrapErrServiceUnavailableMsg("target changed concurrently")
-	assert.True(t, IsRetryableErr(base))
+	st := Status(err)
+	require.Equal(t, int32(113), st.GetCode())
+	require.False(t, st.GetRetriable())
+	require.Empty(t, st.GetExtraInfo()[InputErrorFlagKey])
 
-	nr := WrapErrAsNonRetriable(base)
-	assert.False(t, IsRetryableErr(nr))
-	assert.Equal(t, Code(ErrServiceUnavailable), Code(nr))
-	assert.Equal(t, SystemError, GetErrorType(nr))
-	assert.ErrorIs(t, nr, ErrServiceUnavailable)
-	assert.Contains(t, nr.Error(), "target changed concurrently")
+	raw, marshalErr := proto.Marshal(st)
+	require.NoError(t, marshalErr)
+	var decoded commonpb.Status
+	require.NoError(t, proto.Unmarshal(raw, &decoded))
 
-	// Outer context wrapping preserves non-retriability.
-	wrapped := Wrap(nr, "outer context")
-	assert.False(t, IsRetryableErr(wrapped))
-	assert.Equal(t, Code(ErrServiceUnavailable), Code(wrapped))
-	assert.Equal(t, SystemError, GetErrorType(wrapped))
-
-	// Two-hop wire round-trip keeps Code, SystemError, and Retriable=false.
-	st1 := Status(wrapped)
-	assert.Equal(t, Code(ErrServiceUnavailable), st1.GetCode())
-	assert.False(t, st1.GetRetriable())
-	assert.Empty(t, st1.GetExtraInfo()[InputErrorFlagKey])
-
-	rt := Error(st1)
-	assert.False(t, IsRetryableErr(rt))
-	assert.Equal(t, SystemError, GetErrorType(rt))
-	assert.Equal(t, Code(ErrServiceUnavailable), Code(rt))
-
-	st2 := Status(rt)
-	assert.False(t, st2.GetRetriable())
-	assert.Equal(t, Code(ErrServiceUnavailable), st2.GetCode())
-
-	// Deliberate outer relabel with a retriable sentinel overrides the inner marker.
-	relabeled := WrapErrServiceUnavailableErr(nr, "relabelled")
-	assert.True(t, IsRetryableErr(relabeled))
+	rt := Error(&decoded)
+	require.ErrorIs(t, rt, ErrCollectionDDLConflict)
+	require.Equal(t, int32(113), Code(rt))
+	require.Equal(t, SystemError, GetErrorType(rt))
+	require.False(t, IsRetryableErr(rt))
+	require.False(t, Status(rt).GetRetriable())
+	require.Contains(t, rt.Error(), "target changed concurrently: alias_x")
 }
 
 func TestIsMilvusError_WrappedChain(t *testing.T) {

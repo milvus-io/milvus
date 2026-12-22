@@ -27,7 +27,9 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	metastoremocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -276,16 +278,29 @@ func TestBroadcastDropPartitionChecksLoadedPartitionUnderLock(t *testing.T) {
 	assertNonRetriableClientErr := func(t *testing.T, err error) {
 		t.Helper()
 		require.Error(t, err)
-		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		require.ErrorIs(t, err, merr.ErrCollectionDDLConflict)
+		require.Equal(t, int32(113), merr.Code(err))
 		require.NotErrorIs(t, err, merr.ErrServiceInternal)
 		require.NotErrorIs(t, err, merr.ErrServiceNotReady)
+		require.NotErrorIs(t, err, merr.ErrServiceUnavailable)
 		require.Equal(t, merr.SystemError, merr.GetErrorType(err))
 		require.False(t, merr.IsRetryableErr(err), "returned error must not be retriable: %v", err)
+
 		status := merr.Status(err)
+		require.Equal(t, int32(113), status.GetCode())
 		require.False(t, status.GetRetriable(), "wire status must not be retriable: %v", err)
-		roundTrip := merr.Error(status)
+
+		raw, marshalErr := proto.Marshal(status)
+		require.NoError(t, marshalErr)
+		var wireStatus commonpb.Status
+		require.NoError(t, proto.Unmarshal(raw, &wireStatus))
+
+		roundTrip := merr.Error(&wireStatus)
+		require.ErrorIs(t, roundTrip, merr.ErrCollectionDDLConflict)
+		require.Equal(t, int32(113), merr.Code(roundTrip))
 		require.False(t, merr.IsRetryableErr(roundTrip), "round-tripped error must not be retriable: %v", err)
 		require.NotErrorIs(t, roundTrip, merr.ErrServiceNotReady)
+		require.NotErrorIs(t, roundTrip, merr.ErrServiceUnavailable)
 	}
 
 	t.Run("fails_closed_non_retriable_on_show_load_partitions_rpc_error", func(t *testing.T) {
@@ -340,21 +355,41 @@ func TestBroadcastDropPartitionChecksLoadedPartitionUnderLock(t *testing.T) {
 		bapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
 	})
 
-	t.Run("preserves_context_canceled_on_show_load_partitions", func(t *testing.T) {
-		core, mixCoord, bapi, recordedKeys := setupCore(t, dbName, false)
-		mixCoord.EXPECT().
-			ShowLoadPartitions(mock.Anything, matchShowPartitionsReq(collID, p1ID)).
-			Return(nil, context.Canceled).Once()
+	t.Run("preserves_non_retriable_show_load_partitions_errors_unchanged", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			retErr error
+			target error
+		}{
+			{
+				name:   "context_canceled",
+				retErr: context.Canceled,
+				target: context.Canceled,
+			},
+			{
+				name:   "service_quota_exceeded",
+				retErr: merr.WrapErrServiceQuotaExceeded("quota exceeded"),
+				target: merr.ErrServiceQuotaExceeded,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				core, mixCoord, bapi, recordedKeys := setupCore(t, dbName, false)
+				mixCoord.EXPECT().
+					ShowLoadPartitions(mock.Anything, matchShowPartitionsReq(collID, p1ID)).
+					Return(nil, tc.retErr).Once()
 
-		attempts, err := runWithGrpcReCallLoop(3, func() error {
-			return core.broadcastDropPartition(context.Background(), dropReq(dbName, "p1"))
-		})
-		require.Equal(t, 1, attempts)
-		require.ErrorIs(t, err, context.Canceled)
-		require.False(t, merr.IsRetryableErr(err))
-		require.False(t, merr.IsRetryableErr(merr.Error(merr.Status(err))))
-		require.Equal(t, expectedKeys, *recordedKeys)
-		bapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
+				attempts, err := runWithGrpcReCallLoop(3, func() error {
+					return core.broadcastDropPartition(context.Background(), dropReq(dbName, "p1"))
+				})
+				require.Equal(t, 1, attempts)
+				require.ErrorIs(t, err, tc.target)
+				require.NotErrorIs(t, err, merr.ErrCollectionDDLConflict)
+				require.False(t, merr.IsRetryableErr(err))
+				require.False(t, merr.IsRetryableErr(merr.Error(merr.Status(err))))
+				require.Equal(t, expectedKeys, *recordedKeys)
+				bapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
+			})
+		}
 	})
 
 	t.Run("fails_closed_when_mixcoord_nil", func(t *testing.T) {
@@ -393,13 +428,22 @@ func TestBroadcastDropPartitionRenameAndAlterAliasBarriers(t *testing.T) {
 	assertNonRetriable := func(t *testing.T, err error) {
 		t.Helper()
 		require.Error(t, err)
-		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		require.ErrorIs(t, err, merr.ErrCollectionDDLConflict)
+		require.Equal(t, int32(113), merr.Code(err))
 		require.NotErrorIs(t, err, merr.ErrServiceInternal)
 		require.Equal(t, merr.SystemError, merr.GetErrorType(err))
 		require.False(t, merr.IsRetryableErr(err), "error must not be retriable: %v", err)
 		status := merr.Status(err)
+		require.Equal(t, int32(113), status.GetCode())
 		require.False(t, status.GetRetriable(), "error status must not be retriable: %v", err)
-		require.False(t, merr.IsRetryableErr(merr.Error(status)), "round-tripped merr error must not be retriable: %v", err)
+
+		raw, marshalErr := proto.Marshal(status)
+		require.NoError(t, marshalErr)
+		var wireStatus commonpb.Status
+		require.NoError(t, proto.Unmarshal(raw, &wireStatus))
+		roundTrip := merr.Error(&wireStatus)
+		require.ErrorIs(t, roundTrip, merr.ErrCollectionDDLConflict)
+		require.False(t, merr.IsRetryableErr(roundTrip), "round-tripped merr error must not be retriable: %v", err)
 	}
 
 	t.Run("alter_alias_retarget_to_different_collection_id_refuses_and_stops_grpc_recall", func(t *testing.T) {

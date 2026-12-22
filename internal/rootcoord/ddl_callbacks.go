@@ -248,9 +248,7 @@ func (c *Core) startBroadcastWithAliasOrCollectionLock(
 		if attempt == 0 {
 			expectedCollID = collBefore.CollectionID
 		} else if collBefore.CollectionID != expectedCollID {
-			return nil, nil, merr.WrapErrAsNonRetriable(
-				merr.WrapErrServiceUnavailableMsg("collection or alias target changed while acquiring broadcast lock"),
-			)
+			return nil, nil, merr.WrapErrCollectionDDLConflictMsg("collection or alias target changed while acquiring broadcast lock")
 		}
 
 		lockedDB, err := c.resolveBroadcastDBName(ctx, collBefore, dbName)
@@ -271,9 +269,7 @@ func (c *Core) startBroadcastWithAliasOrCollectionLock(
 		}
 		if collAfter.CollectionID != expectedCollID {
 			bapi.Close()
-			return nil, nil, merr.WrapErrAsNonRetriable(
-				merr.WrapErrServiceUnavailableMsg("collection or alias target changed while acquiring broadcast lock"),
-			)
+			return nil, nil, merr.WrapErrCollectionDDLConflictMsg("collection or alias target changed while acquiring broadcast lock")
 		}
 		verifiedDB, err := c.resolveBroadcastDBName(ctx, collAfter, dbName)
 		if err != nil {
@@ -287,7 +283,5 @@ func (c *Core) startBroadcastWithAliasOrCollectionLock(
 		// Same CollectionID was renamed or moved database while waiting for the lock; release stale lock and retry.
 		bapi.Close()
 	}
-	return nil, nil, merr.WrapErrAsNonRetriable(
-		merr.WrapErrServiceUnavailableMsg("collection name changed concurrently while acquiring broadcast lock"),
-	)
+	return nil, nil, merr.WrapErrCollectionDDLConflictMsg("collection name changed concurrently while acquiring broadcast lock")
 }

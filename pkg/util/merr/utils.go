@@ -56,14 +56,10 @@ func Code(err error) int32 {
 	return errUnexpected.code()
 }
 
-type retriabilityClassifier interface {
-	isRetryable() bool
-}
-
 func IsRetryableErr(err error) bool {
-	var rc retriabilityClassifier
-	if errors.As(err, &rc) {
-		return rc.isRetryable()
+	var milvusErr milvusError
+	if errors.As(err, &milvusErr) {
+		return milvusErr.retriable
 	}
 
 	return false
@@ -353,25 +349,6 @@ func WrapErrAsSysError(err error) error {
 		return nil
 	}
 	return errorTypeMarker{error: err, etype: SystemError}
-}
-
-// nonRetriableMarker overrides IsRetryableErr (and therefore Status.Retriable)
-// to false without changing the error's code, message, or SystemError
-// classification. It mirrors errorTypeMarker so the outermost classifier wins.
-type nonRetriableMarker struct {
-	error
-}
-
-func (m nonRetriableMarker) Unwrap() error     { return m.error }
-func (m nonRetriableMarker) isRetryable() bool { return false }
-
-// WrapErrAsNonRetriable marks err as non-retriable while keeping its code,
-// message, and error-type classification intact.
-func WrapErrAsNonRetriable(err error) error {
-	if err == nil {
-		return nil
-	}
-	return nonRetriableMarker{error: err}
 }
 
 func WrapErrAsInputErrorWhen(err error, targets ...milvusError) error {
@@ -721,6 +698,10 @@ func WrapErrCollectionPartialUpdateConflictErr(err error, format string, args ..
 		return wrapMsg(ErrCollectionPartialUpdateConflict, format, args...)
 	}
 	return wrapInner(ErrCollectionPartialUpdateConflict, formatMsg(format, args...), err)
+}
+
+func WrapErrCollectionDDLConflictMsg(format string, args ...any) error {
+	return wrapMsg(ErrCollectionDDLConflict, format, args...)
 }
 
 func WrapErrAliasNotFound(db any, alias any, msg ...string) error {
