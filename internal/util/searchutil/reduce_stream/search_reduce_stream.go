@@ -25,6 +25,7 @@ import (
 
 	commonpb "github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -308,6 +309,9 @@ func SplitSearchResult(result *internalpb.SearchResults, chunkBytes int) ([]*int
 	first.ScannedTotalBytes = result.GetScannedTotalBytes()
 	first.FeatureBits = result.GetFeatureBits()
 	first.FilterValidCounts = append([]int64(nil), result.GetFilterValidCounts()...)
+	if result.GetSearchReadUsage() != nil {
+		first.SearchReadUsage = proto.Clone(result.GetSearchReadUsage()).(*internalpb.QueryReadUsage)
+	}
 	first.ResultData.AllSearchCount = data.GetAllSearchCount()
 	return chunks, nil
 }
@@ -324,23 +328,27 @@ type OrderedReduceStream struct {
 	childStreams *reduce.ChildStreams[*internalpb.SearchResults] // Receives and closes child streams.
 	childBuffers []orderedChildBuffer                            // Holds each child's current Chunk and Unit cursor.
 
-	nq                 int64                     // Number of query vectors in the request.
-	topK               int64                     // Requested candidate window, or group count for Search Group By.
-	chunkBytes         int                       // Reducible-payload byte threshold for output Chunks.
-	metricType         string                    // Search metric carried by child and output Chunks.
-	currentQuery       int64                     // Query vector currently being reduced.
-	emittedPerQuery    []int64                   // Number of Units emitted for each query vector.
-	seenPKs            map[any]struct{}          // Per-vchannel Search: deduplicate PKs, including element indexes when present.
-	groupByFieldIDs    []int64                   // Search Group By: field IDs identifying a group.
-	groupSize          int64                     // Search Group By: maximum accepted members per group.
-	groupOffset        int64                     // Search Group By: number of leading groups skipped.
-	groups             map[uint64][]*searchGroup // Search Group By: accepted and skipped groups for the current vector.
-	groupCount         int64                     // Search Group By: number of groups encountered for the current vector.
-	preserveCandidates bool                      // Forward all vchannel candidates in order for Hybrid Group By fusion.
-	isTopKReduce       bool                      // OR of the IsTopkReduce flags received from children.
-	isRecallEval       bool                      // OR of the IsRecallEvaluation flags received from children.
-	metadata           *internalpb.SearchResults // Metadata accumulated from child Chunks.
-	metadataEmitted    bool                      // Metadata has already been attached to an output Chunk.
+	nq                 int64                      // Number of query vectors in the request.
+	topK               int64                      // Requested candidate window, or group count for Search Group By.
+	chunkBytes         int                        // Reducible-payload byte threshold for output Chunks.
+	metricType         string                     // Search metric carried by child and output Chunks.
+	currentQuery       int64                      // Query vector currently being reduced.
+	emittedPerQuery    []int64                    // Number of Units emitted for each query vector.
+	seenPKs            map[any]struct{}           // Per-vchannel Search: deduplicate PKs, including element indexes when present.
+	groupByFieldIDs    []int64                    // Search Group By: field IDs identifying a group.
+	groupSize          int64                      // Search Group By: maximum accepted members per group.
+	groupOffset        int64                      // Search Group By: number of leading groups skipped.
+	groups             map[uint64][]*searchGroup  // Search Group By: accepted and skipped groups for the current vector.
+	groupCount         int64                      // Search Group By: number of groups encountered for the current vector.
+	preserveCandidates bool                       // Forward all vchannel candidates in order for Hybrid Group By fusion.
+	isTopKReduce       bool                       // OR of the IsTopkReduce flags received from children.
+	isRecallEval       bool                       // OR of the IsRecallEvaluation flags received from children.
+	collectReadUsage   bool                       // Whether each child's first Chunk must report SearchReadUsage.
+	childMetadataSeen  []bool                     // Tracks first-Chunk metadata ingestion per child stream.
+	unseenChildren     int                        // Number of child streams that have not yet delivered Chunk 0.
+	readUsage          *internalpb.QueryReadUsage // Summed SearchReadUsage across child first Chunks.
+	metadata           *internalpb.SearchResults  // Metadata accumulated from child Chunks.
+	metadataEmitted    bool                       // Metadata has already been attached to an output Chunk.
 
 	closed   bool  // Child streams have been closed and buffers released.
 	finished bool  // Reduction reached EOF; subsequent Recv calls return EOF.
@@ -371,15 +379,21 @@ func NewReduceStream(request *internalpb.SearchRequest, childStreams []ReduceStr
 	}
 
 	stream := &OrderedReduceStream{
-		childStreams:    reduce.NewChildStreams[*internalpb.SearchResults](childStreams),
-		childBuffers:    make([]orderedChildBuffer, len(childStreams)),
-		nq:              request.GetNq(),
-		topK:            request.GetTopk(),
-		chunkBytes:      chunkBytes,
-		metricType:      request.GetMetricType(),
-		emittedPerQuery: make([]int64, request.GetNq()),
-		groupByFieldIDs: append([]int64(nil), request.GetGroupByFieldIds()...),
-		groupSize:       1,
+		childStreams:      reduce.NewChildStreams[*internalpb.SearchResults](childStreams),
+		childBuffers:      make([]orderedChildBuffer, len(childStreams)),
+		nq:                request.GetNq(),
+		topK:              request.GetTopk(),
+		chunkBytes:        chunkBytes,
+		metricType:        request.GetMetricType(),
+		emittedPerQuery:   make([]int64, request.GetNq()),
+		groupByFieldIDs:   append([]int64(nil), request.GetGroupByFieldIds()...),
+		groupSize:         1,
+		collectReadUsage:  request.GetCollectSearchReadUsage(),
+		childMetadataSeen: make([]bool, len(childStreams)),
+		unseenChildren:    len(childStreams),
+	}
+	if stream.collectReadUsage {
+		stream.readUsage = &internalpb.QueryReadUsage{}
 	}
 	if len(stream.groupByFieldIDs) == 0 && request.GetGroupByFieldId() > 0 {
 		stream.groupByFieldIDs = []int64{request.GetGroupByFieldId()}
@@ -448,7 +462,7 @@ func (s *OrderedReduceStream) Recv() (*internalpb.SearchResults, error) {
 
 	if outputBuffer.isEmpty() {
 		s.finished = true
-		if s.metadata != nil && !s.metadataEmitted {
+		if (s.metadata != nil || s.collectReadUsage) && !s.metadataEmitted {
 			chunk, err := s.createOutputChunk(outputBuffer)
 			if err != nil {
 				return nil, s.fail(err)
@@ -524,12 +538,23 @@ func (s *OrderedReduceStream) getReadyBuffers() ([]*orderedChildBuffer, error) {
 				data.GroupByFieldValue = nil
 				s.childBuffers[childIndex].groupKey = reduce.MakeCompositeKeyExtractor(iters)
 			}
+			if err := s.acceptReadUsage(childIndex, chunk.GetSearchReadUsage()); err != nil {
+				return err
+			}
 			s.acceptMetadata(chunk, data)
 			return nil
 		},
 	)
 	if err != nil {
 		return nil, err
+	}
+
+	if s.collectReadUsage && s.unseenChildren > 0 {
+		for i := range s.childMetadataSeen {
+			if s.childStreams.IsDrained(i) && !s.childMetadataSeen[i] {
+				return nil, querymeter.WrapErrMissingReadUsage()
+			}
+		}
 	}
 
 	readyBuffers := make([]*orderedChildBuffer, 0, len(s.childBuffers))
@@ -539,6 +564,18 @@ func (s *OrderedReduceStream) getReadyBuffers() ([]*orderedChildBuffer, error) {
 		}
 	}
 	return readyBuffers, nil
+}
+
+func (s *OrderedReduceStream) acceptReadUsage(childIndex int, usage *internalpb.QueryReadUsage) error {
+	if s.childMetadataSeen[childIndex] {
+		return nil
+	}
+	s.childMetadataSeen[childIndex] = true
+	s.unseenChildren--
+	if !s.collectReadUsage {
+		return nil
+	}
+	return querymeter.AddReadUsage(s.readUsage, usage)
 }
 
 func (s *OrderedReduceStream) acceptMetadata(chunk *internalpb.SearchResults, data *schemapb.SearchResultData) {
@@ -789,33 +826,39 @@ func (s *OrderedReduceStream) createOutputChunk(outputBuffer *orderedOutputBuffe
 }
 
 func (s *OrderedReduceStream) attachMetadata(chunk *internalpb.SearchResults) {
-	if s.metadata == nil || s.metadataEmitted {
+	if s.metadataEmitted || (s.metadata == nil && !s.collectReadUsage) {
 		return
 	}
 
-	if s.metadata.GetBase() != nil {
-		chunk.Base = proto.Clone(s.metadata.GetBase()).(*commonpb.MsgBase)
-	}
-	chunk.ReqID = s.metadata.GetReqID()
-	chunk.SealedSegmentIDsSearched = append([]int64(nil), s.metadata.GetSealedSegmentIDsSearched()...)
-	chunk.ChannelIDsSearched = append([]string(nil), s.metadata.GetChannelIDsSearched()...)
-	chunk.GlobalSealedSegmentIDs = append([]int64(nil), s.metadata.GetGlobalSealedSegmentIDs()...)
-	if s.metadata.GetCostAggregation() != nil {
-		chunk.CostAggregation = proto.Clone(s.metadata.GetCostAggregation()).(*internalpb.CostAggregation)
-	}
-	if len(s.metadata.GetChannelsMvcc()) > 0 {
-		chunk.ChannelsMvcc = make(map[string]uint64, len(s.metadata.GetChannelsMvcc()))
-		for channel, timestamp := range s.metadata.GetChannelsMvcc() {
-			chunk.ChannelsMvcc[channel] = timestamp
+	if s.metadata != nil {
+		if s.metadata.GetBase() != nil {
+			chunk.Base = proto.Clone(s.metadata.GetBase()).(*commonpb.MsgBase)
 		}
+		chunk.ReqID = s.metadata.GetReqID()
+		chunk.SealedSegmentIDsSearched = append([]int64(nil), s.metadata.GetSealedSegmentIDsSearched()...)
+		chunk.ChannelIDsSearched = append([]string(nil), s.metadata.GetChannelIDsSearched()...)
+		chunk.GlobalSealedSegmentIDs = append([]int64(nil), s.metadata.GetGlobalSealedSegmentIDs()...)
+		if s.metadata.GetCostAggregation() != nil {
+			chunk.CostAggregation = proto.Clone(s.metadata.GetCostAggregation()).(*internalpb.CostAggregation)
+		}
+		if len(s.metadata.GetChannelsMvcc()) > 0 {
+			chunk.ChannelsMvcc = make(map[string]uint64, len(s.metadata.GetChannelsMvcc()))
+			for channel, timestamp := range s.metadata.GetChannelsMvcc() {
+				chunk.ChannelsMvcc[channel] = timestamp
+			}
+		}
+		chunk.ScannedRemoteBytes = s.metadata.GetScannedRemoteBytes()
+		chunk.ScannedTotalBytes = s.metadata.GetScannedTotalBytes()
+		chunk.FeatureBits = s.metadata.GetFeatureBits()
+		chunk.FilterValidCounts = append([]int64(nil), s.metadata.GetFilterValidCounts()...)
+		chunk.ResultData.AllSearchCount = s.metadata.GetResultData().GetAllSearchCount()
 	}
-	chunk.ScannedRemoteBytes = s.metadata.GetScannedRemoteBytes()
-	chunk.ScannedTotalBytes = s.metadata.GetScannedTotalBytes()
-	chunk.FeatureBits = s.metadata.GetFeatureBits()
-	chunk.FilterValidCounts = append([]int64(nil), s.metadata.GetFilterValidCounts()...)
-	chunk.ResultData.AllSearchCount = s.metadata.GetResultData().GetAllSearchCount()
+	if s.collectReadUsage {
+		chunk.SearchReadUsage = s.readUsage
+	}
 	s.metadataEmitted = true
 	s.metadata = nil
+	s.readUsage = nil
 }
 
 func buildSearchChunk(
@@ -943,6 +986,7 @@ func (s *OrderedReduceStream) closeChildren() error {
 		s.childBuffers[i] = orderedChildBuffer{}
 	}
 	s.metadata = nil
+	s.readUsage = nil
 	s.seenPKs = nil
 	s.groups = nil
 	return s.closeErr

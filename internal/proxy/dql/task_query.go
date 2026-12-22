@@ -1162,7 +1162,7 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 	legacy := t.viewQueryClient.Legacy()
 	// Refresh applies to new requests, not retries. Retained-plan requery stays on Batch.
 	// Percentile also needs Batch in the first round to retain its per-shard summaries and plans.
-	enableReduceStream := !t.GetCollectQueryReadUsage() && t.queryViewPlans == nil && !agg.RequiresSelection(t.Aggregates) &&
+	enableReduceStream := t.queryViewPlans == nil && !agg.RequiresSelection(t.Aggregates) &&
 		paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
 	reduceStreamChunkBytes := paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt()
 	request := &queryclient.LegacyQueryRequest{
@@ -1476,6 +1476,11 @@ func (t *QueryTask) consumeQueryResultStream(stream queryreducestream.ReduceStre
 	// ORDER BY can separate duplicate PKs. Drain finalized vchannel candidates
 	// so cross-vchannel integrity checks also cover rows beyond the client page.
 	drainOrderBy := len(t.GetOrderByFields()) > 0 && len(t.GetGroupByFieldIds()) == 0
+	var readUsage *internalpb.QueryReadUsage
+	if t.GetCollectQueryReadUsage() {
+		readUsage = &internalpb.QueryReadUsage{}
+	}
+	seenFirstChunk := false
 	var collected int64
 	for drainOrderBy || limit <= 0 || collected < limit {
 		chunk, err := stream.Recv()
@@ -1490,6 +1495,14 @@ func (t *QueryTask) consumeQueryResultStream(stream queryreducestream.ReduceStre
 		}
 		if !merr.Ok(chunk.GetStatus()) {
 			return nil, merr.Error(chunk.GetStatus())
+		}
+		if !seenFirstChunk {
+			seenFirstChunk = true
+			if readUsage != nil {
+				if err := querymeter.AddReadUsage(readUsage, chunk.GetCostAggregation().GetQueryReadUsage()); err != nil {
+					return nil, err
+				}
+			}
 		}
 
 		computed, err := queryutil.PrepareComputedResults([]*internalpb.RetrieveResults{chunk})
@@ -1587,10 +1600,23 @@ func (t *QueryTask) consumeQueryResultStream(stream queryreducestream.ReduceStre
 		if cost := chunk.GetCostAggregation(); cost != nil {
 			totalRelatedDataSize := output.GetCostAggregation().GetTotalRelatedDataSize() + cost.GetTotalRelatedDataSize()
 			if output.GetCostAggregation() == nil || output.GetCostAggregation().GetResponseTime() < cost.GetResponseTime() {
-				output.CostAggregation = proto.Clone(cost).(*internalpb.CostAggregation)
+				output.CostAggregation = &internalpb.CostAggregation{
+					ResponseTime: cost.GetResponseTime(),
+					ServiceTime:  cost.GetServiceTime(),
+					TotalNQ:      cost.GetTotalNQ(),
+				}
 			}
 			output.CostAggregation.TotalRelatedDataSize = totalRelatedDataSize
 		}
+	}
+	if readUsage != nil {
+		if !seenFirstChunk {
+			return nil, querymeter.WrapErrMissingReadUsage()
+		}
+		if output.CostAggregation == nil {
+			output.CostAggregation = &internalpb.CostAggregation{}
+		}
+		output.CostAggregation.QueryReadUsage = readUsage
 	}
 	return output, nil
 }

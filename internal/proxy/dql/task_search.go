@@ -132,6 +132,7 @@ type SearchTask struct {
 	reducedSubResults      []*milvuspb.SearchResults
 	reducedSubScoreInfos   []searchScoreInfo
 	reducedFeatureBits     uint64
+	reducedReadUsage       *internalpb.QueryReadUsage
 
 	partitionIDsSet *typeutil.ConcurrentSet[UniqueID]
 
@@ -1634,7 +1635,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 
 	legacy := t.viewQueryClient.Legacy()
 	// Refresh applies to new requests, not retries or Hybrid sub-searches.
-	enableReduceStream := !t.GetCollectSearchReadUsage() && paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
+	enableReduceStream := paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
 	reduceStreamChunkBytes := paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt()
 	searchRequest := t.SearchRequest
 	if enableReduceStream && len(t.orderByFields) > 0 &&
@@ -1686,6 +1687,10 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 		var relatedDataSize int64
 		var featureBits uint64
 		var isTopkReduce, isRecallEvaluation bool
+		var readUsage *internalpb.QueryReadUsage
+		if t.GetCollectSearchReadUsage() {
+			readUsage = &internalpb.QueryReadUsage{}
+		}
 		storageCost := segcore.StorageCost{}
 		metricType := t.GetMetricType()
 		collectMetadata := func(r *internalpb.SearchResults) {
@@ -1706,10 +1711,10 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 		var reducedSubScoreInfos []searchScoreInfo
 		var recvErr, closeErr error
 		if result.SubStreams != nil {
-			reducedSubResults, reducedSubScoreInfos, recvErr = t.consumeHybridResultStreams(result.SubStreams, collectMetadata)
+			reducedSubResults, reducedSubScoreInfos, recvErr = t.consumeHybridResultStreamsWithUsage(result.SubStreams, collectMetadata, readUsage)
 		} else {
 			scoreInfo := newSearchScoreInfo(metricType, chain.QueryNodeChainsWriteScore(t.request.GetFunctionChains()))
-			reducedResult, reducedScoreInfo, recvErr = t.consumeSearchResultStream(result.Stream, searchRequest, scoreInfo, collectMetadata)
+			reducedResult, reducedScoreInfo, recvErr = t.consumeSearchResultStreamWithUsage(result.Stream, searchRequest, scoreInfo, collectMetadata, readUsage)
 			closeErr = result.Stream.Close()
 		}
 		retryable := recvErr != nil && (viewerror.AsViewError(recvErr).IsRetryable() || status.Code(recvErr) == codes.Unavailable)
@@ -1719,6 +1724,41 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			// Rolling-upgrade compatibility: an older QueryNode/StreamingNode running
+			// pre-fix SplitSearchResult drops SearchReadUsage on multi-chunk responses.
+			// Discard all streaming state and fall back once to unary batch reduction
+			// (which still fails closed if workers lack metering support).
+			if enableReduceStream && t.GetCollectSearchReadUsage() && querymeter.IsMissingReadUsage(recvErr) {
+				mlog.Warn(ctx, "streaming search response omitted read usage; falling back to unary batch search", mlog.Err(recvErr))
+				t.reducedResult = nil
+				t.reducedScoreInfo = searchScoreInfo{}
+				t.reducedSubResults = nil
+				t.reducedSubScoreInfos = nil
+				t.reducedFeatureBits = 0
+				t.reducedReadUsage = nil
+				t.queryViewPlans = nil
+				t.resultBuf = typeutil.NewConcurrentSet[*internalpb.SearchResults]()
+
+				batchResult, batchErr := legacy.Search(ctx, &queryclient.LegacySearchRequest{
+					Req:            t.SearchRequest,
+					BarrierMVCC:    t.MvccTimestamp,
+					AllowStreaming: false,
+				})
+				if batchErr != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					return QueryViewLoadError(ctx, t.node, t.GetCollectionID(), t.GetPartitionIDs(), batchErr)
+				}
+				if batchResult == nil {
+					return merr.WrapErrServiceInternalMsg("QueryView Search returned a nil result")
+				}
+				for _, searchResult := range batchResult.Results {
+					t.resultBuf.Insert(searchResult)
+				}
+				t.queryViewPlans = append([]queryclient.ShardPlan{}, batchResult.Plans...)
+				return nil
 			}
 			if retryable {
 				// Emitted output, exhausted shard retries, or shared Hybrid plans require a whole-attempt retry.
@@ -1744,6 +1784,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 		t.reducedScoreInfo = reducedScoreInfo
 		t.reducedSubResults, t.reducedSubScoreInfos = reducedSubResults, reducedSubScoreInfos
 		t.reducedFeatureBits = featureBits
+		t.reducedReadUsage = readUsage
 		t.queryChannelsTs = queryChannelsTs
 		t.relatedDataSize = relatedDataSize
 		t.isTopkReduce = isTopkReduce
@@ -1913,6 +1954,16 @@ func (t *SearchTask) consumeSearchResultStream(
 	scoreInfo searchScoreInfo,
 	collectMetadata func(*internalpb.SearchResults),
 ) (*milvuspb.SearchResults, searchScoreInfo, error) {
+	return t.consumeSearchResultStreamWithUsage(stream, request, scoreInfo, collectMetadata, nil)
+}
+
+func (t *SearchTask) consumeSearchResultStreamWithUsage(
+	stream searchreducestream.ReduceStream,
+	request *internalpb.SearchRequest,
+	scoreInfo searchScoreInfo,
+	collectMetadata func(*internalpb.SearchResults),
+	readUsage *internalpb.QueryReadUsage,
+) (*milvuspb.SearchResults, searchScoreInfo, error) {
 	preserveCandidates := t.GetIsAdvanced() && (t.GetGroupByFieldId() > 0 || len(t.GetGroupByFieldIds()) > 0 || request.GetGroupByFieldId() > 0 || len(request.GetGroupByFieldIds()) > 0)
 	offset := request.GetOffset()
 	limit := request.GetTopk() - offset
@@ -1943,6 +1994,7 @@ func (t *SearchTask) consumeSearchResultStream(
 	}
 	seenPerQuery := make([]int64, request.GetNq())
 	var resultSize int64
+	seenFirstChunk := false
 	for {
 		chunk, recvErr := stream.Recv()
 		if errors.Is(recvErr, io.EOF) {
@@ -1951,10 +2003,28 @@ func (t *SearchTask) consumeSearchResultStream(
 		if recvErr != nil {
 			return nil, scoreInfo, recvErr
 		}
-		if chunk == nil || chunk.GetResultData() == nil {
+		if chunk == nil {
+			return nil, scoreInfo, merr.WrapErrServiceInternalMsg("final ReduceStream returned a nil CHUNK")
+		}
+		if !merr.Ok(chunk.GetStatus()) {
+			return nil, scoreInfo, merr.Error(chunk.GetStatus())
+		}
+		if chunk.GetResultData() == nil {
 			return nil, scoreInfo, merr.WrapErrServiceInternalMsg("final ReduceStream returned a CHUNK without result data")
 		}
 
+		if !seenFirstChunk {
+			seenFirstChunk = true
+			if t.GetCollectSearchReadUsage() {
+				target := readUsage
+				if target == nil {
+					target = &internalpb.QueryReadUsage{}
+				}
+				if err := querymeter.AddReadUsage(target, chunk.GetSearchReadUsage()); err != nil {
+					return nil, scoreInfo, err
+				}
+			}
+		}
 		collectMetadata(chunk)
 		if chunk.GetMetricType() != "" {
 			scoreInfo = newSearchScoreInfo(chunk.GetMetricType(), scoreInfo.Rewritten)
@@ -1982,6 +2052,9 @@ func (t *SearchTask) consumeSearchResultStream(
 			break
 		}
 	}
+	if !seenFirstChunk && t.GetCollectSearchReadUsage() {
+		return nil, scoreInfo, querymeter.WrapErrMissingReadUsage()
+	}
 	if preserveCandidates {
 		data.TopK = request.GetTopk()
 	} else if len(data.GetTopks()) > 0 {
@@ -2004,6 +2077,14 @@ func (t *SearchTask) consumeSearchResultStream(
 func (t *SearchTask) consumeHybridResultStreams(
 	streams []searchreducestream.ReduceStream,
 	collectMetadata func(*internalpb.SearchResults),
+) ([]*milvuspb.SearchResults, []searchScoreInfo, error) {
+	return t.consumeHybridResultStreamsWithUsage(streams, collectMetadata, nil)
+}
+
+func (t *SearchTask) consumeHybridResultStreamsWithUsage(
+	streams []searchreducestream.ReduceStream,
+	collectMetadata func(*internalpb.SearchResults),
+	readUsage *internalpb.QueryReadUsage,
 ) (results []*milvuspb.SearchResults, scoreInfos []searchScoreInfo, err error) {
 	var closeOnce, failOnce sync.Once
 	var closeErr, receiveErr error
@@ -2044,12 +2125,21 @@ func (t *SearchTask) consumeHybridResultStreams(
 	for index, stream := range streams {
 		group.Go(func() error {
 			var recvErr error
+			var subUsage *internalpb.QueryReadUsage
+			if readUsage != nil {
+				subUsage = &internalpb.QueryReadUsage{}
+			}
 			scoreInfo := newSearchScoreInfo(requests[index].GetMetricType(), scoreRewrittenAt(rewritten, index))
-			results[index], scoreInfos[index], recvErr = t.consumeSearchResultStream(stream, requests[index], scoreInfo, func(chunk *internalpb.SearchResults) {
+			results[index], scoreInfos[index], recvErr = t.consumeSearchResultStreamWithUsage(stream, requests[index], scoreInfo, func(chunk *internalpb.SearchResults) {
 				metadataMu.Lock()
 				defer metadataMu.Unlock()
 				collectMetadata(chunk)
-			})
+			}, subUsage)
+			if recvErr == nil && subUsage != nil {
+				metadataMu.Lock()
+				recvErr = querymeter.AddReadUsage(readUsage, subUsage)
+				metadataMu.Unlock()
+			}
 			if recvErr != nil {
 				failOnce.Do(func() {
 					receiveErr = recvErr
@@ -2196,10 +2286,12 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 		toReduceResults   []*internalpb.SearchResults
 		reducedResult     = t.reducedResult
 		reducedSubResults = t.reducedSubResults
+		reducedReadUsage  = t.reducedReadUsage
 		err               error
 	)
 	t.reducedResult = nil
 	t.reducedSubResults = nil
+	t.reducedReadUsage = nil
 	if reducedResult == nil && reducedSubResults == nil {
 		t.queryChannelsTs = make(map[string]uint64)
 		t.relatedDataSize = 0
@@ -2226,6 +2318,15 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 			collectMetadata(r)
 		}
 		metricType = getMetricType(toReduceResults)
+	} else if t.GetCollectSearchReadUsage() {
+		if reducedReadUsage == nil {
+			return querymeter.WrapErrMissingReadUsage()
+		}
+		if meter := querymeter.SearchUsageFromContext(t.TraceCtx()); meter != nil {
+			if err := meter.AddRead(reducedReadUsage); err != nil {
+				return err
+			}
+		}
 	}
 
 	t.isTopkReduce = isTopkReduce
