@@ -236,6 +236,10 @@ func (c *Core) broadcastAlterCollectionV2ForAlterCollectionField(ctx context.Con
 		return err
 	}
 
+	if err := c.validateCollectionLoadedForAlterFieldProperties(ctx, coll.CollectionID, req.GetCollectionName(), req.GetProperties(), req.GetDeleteKeys()); err != nil {
+		return err
+	}
+
 	schema, err := buildAlterCollectionFieldSchema(coll, req)
 	if err != nil {
 		return err
