@@ -43,7 +43,7 @@ func TestReadCollector(t *testing.T) {
 		return &common.KeyValue{Key: key, Value: &common.AnyValue{Value: &common.AnyValue_IntValue{IntValue: val}}}
 	}
 	sample := &trace.Span{TraceId: bytes.Repeat([]byte{0x42}, 16), Name: "Find Limit Pk", Attributes: []*common.KeyValue{
-		num("segment_id", 7), num("manifest_version", 3), num("readable_version", 90), str("pk_lookup.path", "system_reader"),
+		num("segment_id", 7), num("manifest_version", 3), num("readable_version", 90), num("pk_lookup.returned", 2), str("pk_lookup.path", "system_reader"),
 	}}
 	packet := &collector.ExportTraceServiceRequest{ResourceSpans: []*trace.ResourceSpans{{
 		Resource:   &resource.Resource{Attributes: []*common.KeyValue{str("service.name", "segcore"), num("NodeID", 4)}},
@@ -79,8 +79,15 @@ func TestReadCollector(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	got, err := c.await(ctx, id, 7)
 	require.NoError(t, err)
-	require.Equal(t, observation{Node: 4, Segment: 7, Manifest: 3, Readable: 90, Path: "system_reader"}, got)
+	require.Equal(t, observation{Node: 4, Segment: 7, Manifest: 3, Readable: 90, Returned: 2, Path: "system_reader"}, got)
+	// One request can read two sealed segments. A conflicting span for
+	// the already accepted segment in a later batch must still fail it.
+	sample.Attributes = []*common.KeyValue{num("segment_id", 8), str("pk_lookup.path", "system_reader")}
 	send()
+	require.Empty(t, c.ambiguousReads())
+	sample.Attributes = []*common.KeyValue{num("segment_id", 7), num("manifest_version", 2), str("pk_lookup.path", "pk2offset")}
+	send()
+	require.Len(t, c.ambiguousReads()[id], 2)
 	_, err = c.await(ctx, id, 7)
 	require.ErrorContains(t, err, "ambiguous")
 }
@@ -105,6 +112,9 @@ func TestHandoffRequiresStreamingEvidence(t *testing.T) {
 	for _, id := range []string{"absent", "qn", "both", "duplicate"} {
 		require.False(t, c.fromStreamingOnly(id, 5))
 	}
+	require.Empty(t, c.ambiguousReads())
+	c.calls["sn"] = append(c.calls["sn"], observation{Node: 4, Segment: 7})
+	require.Len(t, c.ambiguousReads()["sn"], 2)
 }
 
 func TestHandoffRequiresBothSegments(t *testing.T) {

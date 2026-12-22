@@ -81,6 +81,9 @@ func (s *dispatchSuite) SetupSuite() {
 		s.WithMilvusConfig(k, v)
 	}
 	s.WithMilvusConfig("quotaAndLimits.flushRate.enabled", "false")
+	// Isolate index publication from random routing to an older growing
+	// view during linear handoff, including after the second flush.
+	s.WithMilvusConfig("queryView.handoffPolicy.type", "immediate")
 	s.WithMilvusConfig("trace.exporter", "otlp")
 	s.WithMilvusConfig("trace.otlp.endpoint", s.reads.serve(s.T()))
 	s.WithMilvusConfig("trace.otlp.method", "http")
@@ -195,7 +198,7 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 	s.Require().NoError(merr.CheckRPCCall(inserted, err))
 	s.Require().EqualValues(rows, inserted.GetInsertCnt())
 	if tc.read != nil {
-		s.queryRows(ctx, name, tc.read)
+		s.queryRows(ctx, name, tc.read, fullReadLimit)
 		if tc.mutation {
 			s.checkFilters(ctx, name, tc.read)
 		}

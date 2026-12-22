@@ -131,7 +131,7 @@ func (s *dispatchSuite) mutate(ctx context.Context, name string, r *readCase) ma
 	s.Require().NoError(merr.CheckRPCCall(up, err))
 	s.Require().EqualValues(1, up.GetUpsertCnt())
 	r.stage = updated
-	s.queryRows(ctx, name, r)
+	s.queryRows(ctx, name, r, fullReadLimit)
 	s.checkFilters(ctx, name, r)
 	del, err := c.Delete(ctx, &milvuspb.DeleteRequest{CollectionName: name, Expr: r.predicate(20)})
 	s.Require().NoError(merr.CheckRPCCall(del, err))
@@ -139,7 +139,7 @@ func (s *dispatchSuite) mutate(ctx context.Context, name string, r *readCase) ma
 	s.Require().Positive(up.GetTimestamp())
 	s.Require().Greater(del.GetTimestamp(), up.GetTimestamp())
 	r.stage = deleted
-	s.queryRows(ctx, name, r)
+	s.queryRows(ctx, name, r, fullReadLimit)
 	s.checkFilters(ctx, name, r)
 	flushed, err := c.Flush(ctx, &milvuspb.FlushRequest{CollectionNames: []string{name}})
 	s.Require().NoError(merr.CheckRPCCall(flushed, err))

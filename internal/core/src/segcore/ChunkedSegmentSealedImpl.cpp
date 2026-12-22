@@ -5824,7 +5824,7 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
     if (!is_sorted_by_pk_) {
         // Record only completed calls. A registered index can still fall
         // back to pk2offset when a compatible reader is unavailable.
-        const auto record_path = [&](const char* path) {
+        const auto record_path = [&](const char* path, int64_t returned) {
             if (!tracer::IsTraceEnabled()) {
                 return;
             }
@@ -5834,6 +5834,7 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
             }
             span->SetAttribute("segment_id", get_segment_id());
             span->SetAttribute("pk_lookup.path", path);
+            span->SetAttribute("pk_lookup.returned", returned);
             // Avoid reporting a newer publication's version for this read.
             auto state = CapturePublishedState();
             if (state && state->runtime == runtime && state->load_info) {
@@ -5856,7 +5857,7 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
                             pk_reader.get());
                         if (reader != nullptr) {
                             auto result = reader->FindFirstN(limit, bitset);
-                            record_path("system_reader");
+                            record_path("system_reader", result.first.size());
                             return {std::move(result.first), result.second};
                         }
                         break;
@@ -5867,7 +5868,7 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
                             pk_reader.get());
                         if (reader != nullptr) {
                             auto result = reader->FindFirstN(limit, bitset);
-                            record_path("system_reader");
+                            record_path("system_reader", result.first.size());
                             return {std::move(result.first), result.second};
                         }
                         break;
@@ -5882,7 +5883,7 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
         AssertInfo(pk_cell != nullptr && pk_cell->has_pk2offset(),
                    "primary key index is not ready");
         auto result = pk_cell->pk2offset().find_first_n(limit, bitset);
-        record_path("pk2offset");
+        record_path("pk2offset", result.first.size());
         return result;
     }
     if (limit == Unlimited || limit == NoLimit) {

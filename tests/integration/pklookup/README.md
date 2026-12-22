@@ -33,10 +33,15 @@ fallback read before releasing the gate.
 The three-row insert order is 30, 10, 20. A Strong query checks ordered keys,
 tokens, revisions, colors and all vector components against the input before
 flush, while the system build is held, after publication and after a fresh
-Release/Load. The coordinator can report sealed metadata while the prior
-growing view still serves an individual request. During handoff, only a
-confirmed StreamingNode-only trace permits retrying the fallback check.
-Each retry validates all rows with the original parameters and a new trace ID.
+Release/Load. On the original three rows, each sealed phase also runs a
+Strong query with `limit=2`. It requires keys 10 and 20 with matching fields
+and checks that Segcore returned exactly two offsets before Proxy reduction.
+
+This MiniCluster uses `queryView.handoffPolicy.type=immediate` so linear
+handoff cannot randomly route successive probes to different views after
+either flush. If a growing view still serves the first fallback or baseline
+probe during propagation, a retry requires a confirmed StreamingNode-only
+trace. Each retry validates the rows with the original limit and a new trace ID.
 
 The suite starts a loopback OTLP/HTTP receiver. Each query has its own trace
 ID. Segcore annotates the sampled `Find Limit Pk` span after the operator
@@ -45,6 +50,10 @@ the held phase and `system_reader` after publication and reload. It checks
 the QueryNode ID and manifest revision on every probe. An older fallback
 view may remain visible briefly during propagation. Every retry must still
 return the correct rows. Reload cannot supply the first reader observation.
+After cluster shutdown, the receiver drains in-flight requests and rechecks
+each accepted trace. A late second span for the probed segment fails the
+suite, as does any extra span for a streaming-only retry. Other sealed
+segments in the same query may each report their own span.
 
 The test requires a native build from this checkout, including the span
 attributes. The test fixture reuses that build. It needs neither an external

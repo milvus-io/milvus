@@ -124,9 +124,11 @@ func (s *dispatchSuite) setupRead(ctx context.Context, name string) {
 	s.load(ctx, name)
 }
 
+const fullReadLimit = 10
+
 // Query through Proxy. The scalar predicate forces a bitmap retrieve and
 // leaves PK selection to FindFirstN. Check every row even during convergence.
-func (s *dispatchSuite) queryRows(ctx context.Context, name string, r *readCase) string {
+func (s *dispatchSuite) queryRows(ctx context.Context, name string, r *readCase, limit int) string {
 	trace := strings.ReplaceAll(uuid.NewString(), "-", "")
 	ctx = metadata.AppendToOutgoingContext(ctx, "traceparent", "00-"+trace+"-0123456789abcdef-01", "client_request_id", trace)
 	expr := "revision == 1"
@@ -136,7 +138,7 @@ func (s *dispatchSuite) queryRows(ctx context.Context, name string, r *readCase)
 	res, err := s.Cluster.MilvusClient.Query(ctx, &milvuspb.QueryRequest{
 		CollectionName: name, ConsistencyLevel: commonpb.ConsistencyLevel_Strong,
 		Expr: expr, OutputFields: []string{"pk", "token", "revision", "color", integration.FloatVecField},
-		QueryParams: []*commonpb.KeyValuePair{{Key: "limit", Value: "10"}},
+		QueryParams: []*commonpb.KeyValuePair{{Key: "limit", Value: strconv.Itoa(limit)}},
 	})
 	s.Require().NoError(merr.CheckRPCCall(res, err))
 	fields := make(map[string]*schemapb.FieldData)
@@ -150,6 +152,7 @@ func (s *dispatchSuite) queryRows(ctx context.Context, name string, r *readCase)
 	if r.rows == 1 {
 		ids = []int64{30}
 	}
+	ids = ids[:min(limit, len(ids))]
 	var tokens, revs []int64
 	var keys, colors []string
 	var vectors []float32
@@ -195,11 +198,21 @@ func (s *dispatchSuite) verifyRead(ctx context.Context, name string, r *readCase
 		info, err := s.Cluster.MilvusClient.GetQuerySegmentInfo(ctx, &milvuspb.GetQuerySegmentInfoRequest{CollectionName: name})
 		return merr.CheckRPCCall(info, err) == nil && allSealed(info.GetInfos(), expected)
 	}, 45*time.Second, 300*time.Millisecond, "unsorted segments %v unavailable for %s", expected, phase)
+	s.verifyProbe(ctx, name, r, seg, phase, path, manifest.Version, fullReadLimit)
+	if r.rows == 3 && r.stage == originalRows {
+		// The first two physical keys are 30 and 10. Both readers must
+		// truncate in PK order and return 10 and 20 with their own fields.
+		s.verifyProbe(ctx, name, r, seg, phase, path, manifest.Version, 2)
+	}
+}
+
+func (s *dispatchSuite) verifyProbe(ctx context.Context, name string, r *readCase, seg *datapb.SegmentInfo, phase, path string, version int64, limit int) {
+	id := seg.GetID()
 	streams := s.Cluster.GetAllStreamingNodes()
 	s.Require().Len(streams, 1)
 	deadline := time.Now().Add(time.Minute)
 	for {
-		trace := s.queryRows(ctx, name, r)
+		trace := s.queryRows(ctx, name, r, limit)
 		wait, cancel := context.WithTimeout(ctx, 15*time.Second)
 		obs, err := s.reads.await(wait, trace, id)
 		cancel()
@@ -212,17 +225,21 @@ func (s *dispatchSuite) verifyRead(ctx context.Context, name string, r *readCase
 			continue
 		}
 		s.Require().NoError(err)
-		s.T().Logf("%s trace=%s DataCoord dataVersion=%d manifest=%d FindFirstN=%+v", phase, trace, seg.GetDataVersion(), manifest.Version, obs)
+		s.T().Logf("%s trace=%s limit=%d DataCoord dataVersion=%d manifest=%d FindFirstN=%+v", phase, trace, limit, seg.GetDataVersion(), version, obs)
 		nodes := s.Cluster.GetAllQueryNodes()
 		s.Require().Len(nodes, 1)
 		s.Require().Equal(nodes[0].GetNodeID(), obs.Node)
 		s.Require().Positive(obs.Manifest)
-		if obs.Path == path && obs.Manifest == manifest.Version {
+		if limit < r.rows {
+			// Proxy also truncates results, so check the native result before reduction.
+			s.Require().EqualValues(limit, obs.Returned, trace)
+		}
+		if obs.Path == path && obs.Manifest == version {
 			return
 		}
 		// Only the old F view is admissible while the published manifest
 		// propagates. Never let a reload supply the first proof of I.
-		s.Require().True((phase == "I" || phase == "Baseline") && obs.Path == "pk2offset" && obs.Manifest < manifest.Version && time.Now().Before(deadline),
-			"wanted %s at manifest %d, observed %+v", path, manifest.Version, obs)
+		s.Require().True((phase == "I" || phase == "Baseline") && obs.Path == "pk2offset" && obs.Manifest < version && time.Now().Before(deadline),
+			"wanted %s at manifest %d, observed %+v", path, version, obs)
 	}
 }
