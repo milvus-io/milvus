@@ -838,7 +838,7 @@ func TestPinnedReplicaTailRetainsSegmentTombstone(t *testing.T) {
 	for _, snap := range manager.ConsumeCleanupSnapshots(cleanup) {
 		require.NotEqual(t, moduleapi.ModuleNameSegment, snap.ModuleName())
 	}
-	tail, err := cursor.Window(150)
+	tail, err := cursor.Window(t.Context(), 150, "")
 	require.NoError(t, err)
 	require.Len(t, tail, 1)
 	query := &viewpb.QueryViewMeta{CollectionId: 1, Vchannel: "v1", SchemaVersion: 1, Version: &viewpb.QueryViewVersion{DataVersion: version}}
@@ -867,7 +867,7 @@ func TestPinnedReplicaTailRetainsSegmentTombstone(t *testing.T) {
 	next, _, err := buffer.Pin(false)
 	require.NoError(t, err)
 	defer next.Close()
-	tail, err = next.Window(150)
+	tail, err = next.Window(t.Context(), 150, "")
 	require.NoError(t, err)
 	require.Empty(t, tail)
 	check(tail)
@@ -1009,4 +1009,84 @@ func TestReplicaSealRetentionDuringCaptureAndRuntimeReuse(t *testing.T) {
 			require.EqualValues(t, 100, deletes[0].Key().SegmentID)
 		})
 	}
+}
+
+type blockingRangeReader struct {
+	entered chan uint64
+	release chan struct{}
+}
+
+func (r *blockingRangeReader) ReadRange(ctx context.Context, _ message.MessageID, _, through uint64, _ string) ([]message.ImmutableMessage, error) {
+	r.entered <- through
+	select {
+	case <-r.release:
+		return nil, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestReplicaCaptureColdReadDoesNotBlockObserve(t *testing.T) {
+	catalog := sncatalog.NewCataLog(nil)
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
+	defer mockey.Mock(mockey.GetMethod(catalog, "ListVChannel")).Return([]*streamingpb.VChannelMeta{restoreSchemaTestMeta()}, nil).Build().UnPatch()
+	defer mockey.Mock(mockey.GetMethod(catalog, "ListSegmentAssignment")).Return([]*streamingpb.SegmentAssignmentMeta{{Vchannel: "v1", SegmentId: 1, CollectionId: 1, PartitionId: 10, CheckpointTimeTick: 30, State: streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING}}, nil).Build().UnPatch()
+	defer mockey.Mock(walsummary.ReadSnapshot).Return(&walsummary.Snapshot{}, nil).Build().UnPatch()
+
+	reader := &blockingRangeReader{entered: make(chan uint64, 4), release: make(chan struct{})}
+	b := replica.NewBuffer(30,
+		replica.WithCheckpointID(walimplstest.NewTestMessageID(30)),
+		replica.WithRangeReader(reader),
+		replica.WithL1MaxBytes(0),
+	)
+	defer b.Close()
+	tickMsg := func(tt uint64) message.ImmutableMessage {
+		return message.NewMutableMessageBeforeAppend(nil, map[string]string{}).WithTimeTick(tt).IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tt)))
+	}
+	// Advance through=40 with L1MaxBytes=0 so (30, 40] is evicted and triggers L3 ReadRange.
+	b.Observe([]message.ImmutableMessage{tickMsg(40)}, 40)
+	q := NewReplicaQueries(t.Context(), "p", b, 40)
+	defer q.Close()
+
+	meta := &viewpb.QueryViewMeta{Vchannel: "v1", CollectionId: 1, SchemaVersion: 1, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 1}}}
+	var captured walview.VChannelWALView
+	done := make(chan error, 1)
+	go func() {
+		done <- q.capture(t.Context(), meta, func(v walview.VChannelWALView) { captured = v })
+	}()
+
+	require.EqualValues(t, 40, <-reader.entered)
+	// While capture is blocked in the initial cold ReadRange, Observe must proceed immediately.
+	b.Observe([]message.ImmutableMessage{tickMsg(50)}, 50)
+	observed50 := make(chan struct{})
+	go func() {
+		q.Observe(nil, 50)
+		close(observed50)
+	}()
+	select {
+	case <-observed50:
+	case <-time.After(time.Second):
+		close(reader.release)
+		t.Fatal("Observe blocked while capture was running initial cold ReadRange")
+	}
+
+	// Release the initial cold read; because L1MaxBytes=0 spilled (40, 50] too,
+	// the delta catch-up must ALSO run unlocked without blocking Observe.
+	reader.release <- struct{}{}
+	require.EqualValues(t, 50, <-reader.entered)
+	b.Observe([]message.ImmutableMessage{tickMsg(60)}, 60)
+	observed60 := make(chan struct{})
+	go func() {
+		q.Observe(nil, 60)
+		close(observed60)
+	}()
+	select {
+	case <-observed60:
+	case <-time.After(time.Second):
+		close(reader.release)
+		t.Fatal("Observe blocked while capture was running spilled delta ReadRange")
+	}
+	close(reader.release)
+	require.NoError(t, <-done)
+	require.EqualValues(t, 60, captured.BaseGrowingTimeTick)
 }

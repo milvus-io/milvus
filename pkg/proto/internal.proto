@@ -189,6 +189,7 @@ message SubSearchResults {
   int64 req_index = 7;
   // pre-decoded SearchResultData, avoids re-marshal/unmarshal between delegator and proxy
   schema.SearchResultData result_data = 8;
+  SearchHitLocations hit_locations = 9;
 }
 
 message SearchResults {
@@ -226,6 +227,15 @@ message SearchResults {
   // for them (PlanOption.collect_feature_bits).
   uint64 feature_bits = 24;
   QueryReadUsage search_read_usage = 25;
+  SearchHitLocations hit_locations = 26;
+}
+
+// Worker-local locations in the same flattened NQ and hit order as result_data
+// or sliced_blob. Proxy assigns source_indices before merging worker results.
+message SearchHitLocations {
+  repeated int64 segment_ids = 1;
+  repeated int64 segment_offsets = 2; // Row offsets, including for element hits.
+  repeated uint32 source_indices = 3;
 }
 
 message CostAggregation {

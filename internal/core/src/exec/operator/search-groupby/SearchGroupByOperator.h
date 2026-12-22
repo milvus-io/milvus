@@ -43,7 +43,7 @@
 #include "index/contracts/query/IJsonIndexReader.h"
 #include "index/contracts/query/IScalarValueReader.h"
 #include "knowhere/comp/index_param.h"
-#include "mmap/ColumnInterface.h"
+#include "mmap/ColumnGetter.h"
 #include "segcore/SegmentGrowingImpl.h"
 #include "segcore/SegmentInterface.h"
 #include "segcore/SegmentSealed.h"
@@ -134,7 +134,7 @@ class GrowingDataGetter : public DataGetter<OutputType> {
         column_ = segment.GetColumn(fieldId);
         AssertInfo(
             column_, "growing group-by field {} has no data", fieldId.get());
-        getter_.emplace(column_->OpenGetter<ReadType>(op_ctx));
+        getter_.emplace(op_ctx, *column_);
         this->json_path_ = json_path;
         this->specific_json_type_ = json_type.has_value();
         this->strict_cast_ = strict_cast;
@@ -161,7 +161,7 @@ class GrowingDataGetter : public DataGetter<OutputType> {
                            std::string_view,
                            InnerRawType>;
     std::shared_ptr<ColumnInterface> column_;
-    mutable std::optional<ColumnInterface::Getter<ReadType>> getter_;
+    mutable std::optional<ColumnGetter<ReadType>> getter_;
 };
 
 template <typename OutputType, typename InnerRawType = OutputType>
@@ -181,7 +181,7 @@ class SealedDataGetter : public DataGetter<OutputType> {
                            std::string_view,
                            InnerRawType>;
     std::shared_ptr<ColumnInterface> column_owner_;
-    mutable std::optional<ColumnInterface::Getter<ReadType>> getter_;
+    mutable std::optional<ColumnGetter<ReadType>> getter_;
 
     // Keep the request reader alive longer than its resolved JSON view.
     // The typed value interface borrows from the reader or that view.
@@ -214,8 +214,7 @@ class SealedDataGetter : public DataGetter<OutputType> {
             AssertInfo(column,
                        "group-by field {} has no loaded column",
                        field_id_.get());
-            getter_.emplace(column->OpenGetter<ReadType>(
-                op_ctx_, ColumnInterface::GetterPinPolicy::Auto));
+            getter_.emplace(op_ctx_, *column, GetterPinPolicy::Auto);
         } else {
             if (!InitValueReader(json_path, json_type, strict_cast)) {
                 ThrowInfo(
@@ -330,15 +329,18 @@ class SealedDataGetter : public DataGetter<OutputType> {
             .reader = RequiredReader::ValueLookup,
             .value_type = value_type,
         };
+        segcore::CapabilityResolveOption option{};
         if constexpr (is_json) {
             requirement.value_type = json_type.value();
             requirement.is_json_field = true;
             requirement.json_path = json_path.value();
+            option.json_path = requirement.json_path;
         }
 
         const auto capabilities =
-            snapshot_ ? snapshot_->ResolveIndexCapability(op_ctx_, field_id_)
-                      : segment_.ResolveIndexCapability(op_ctx_, field_id_);
+            snapshot_
+                ? snapshot_->ResolveIndexCapability(op_ctx_, field_id_, option)
+                : segment_.ResolveIndexCapability(op_ctx_, field_id_, option);
         const auto decision = DetermineExecPath(requirement, capabilities);
         if (!decision.key.has_value()) {
             return false;

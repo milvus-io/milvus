@@ -103,11 +103,11 @@ JsonKeyStats::ShreddingReader::ShreddingReader(
     : column_(std::move(column)), reader_([&]() -> Readers {
           switch (type) {
               case JSONType::STRING:
-                  return column_->OpenGetter<std::string_view>(ctx);
+                  return ColumnGetter<std::string_view>(ctx, *column_);
               case JSONType::BOOL:
-                  return column_->OpenGetter<bool>(ctx);
+                  return ColumnGetter<bool>(ctx, *column_);
               case JSONType::INT64:
-                  return column_->OpenGetter<int64_t>(ctx);
+                  return ColumnGetter<int64_t>(ctx, *column_);
               default:
                   ThrowInfo(ErrorCode::UnexpectedError,
                             "unsupported JSON stats scalar reader type");

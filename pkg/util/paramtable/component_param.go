@@ -10436,6 +10436,10 @@ type streamingConfig struct {
 	SummaryCacheBytesPerPChannel    ParamItem `refreshable:"false"`
 
 	// recovery configuration.
+	WALReplicaReadAheadBufferMemoryCapacity  ParamItem `refreshable:"false"`
+	WALReplicaReadAheadBufferDiskCapacity    ParamItem `refreshable:"false"`
+	WALReplicaReadAheadBufferDiskSegmentSize ParamItem `refreshable:"false"`
+
 	WALRecoveryPersistInterval           ParamItem `refreshable:"true"`
 	WALRecoveryMaxDirtyMessage           ParamItem `refreshable:"true"`
 	WALRecoveryGracefulCloseTimeout      ParamItem `refreshable:"true"`
@@ -11015,6 +11019,27 @@ If the binary size of l0 segment is greater than this size, it will be flushed.`
 		Export:       true,
 	}
 	p.SummaryCacheBytesPerPChannel.Init(base.mgr)
+
+	p.WALReplicaReadAheadBufferMemoryCapacity = ParamItem{
+		Key:     "streaming.walReplica.readAheadBuffer.memoryCapacity",
+		Version: "3.1.0", DefaultValue: "64MB", Export: true,
+		Doc: "Memory budget per read-only WAL replica for assembled messages.",
+	}
+	p.WALReplicaReadAheadBufferMemoryCapacity.Init(base.mgr)
+
+	p.WALReplicaReadAheadBufferDiskCapacity = ParamItem{
+		Key:     "streaming.walReplica.readAheadBuffer.diskCapacity",
+		Version: "3.1.0", DefaultValue: "16GB", Export: true,
+		Doc: "Local spill budget shared by all read-only WAL replicas on this node. Zero disables disk spill.",
+	}
+	p.WALReplicaReadAheadBufferDiskCapacity.Init(base.mgr)
+
+	p.WALReplicaReadAheadBufferDiskSegmentSize = ParamItem{
+		Key:     "streaming.walReplica.readAheadBuffer.diskSegmentSize",
+		Version: "3.1.0", DefaultValue: "64MB", Export: true,
+		Doc: "Target size of each local WAL replica spill file.",
+	}
+	p.WALReplicaReadAheadBufferDiskSegmentSize.Init(base.mgr)
 
 	p.WALRecoveryPersistInterval = ParamItem{
 		Key:     "streaming.walRecovery.persistInterval",
