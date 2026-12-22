@@ -741,7 +741,14 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
                       DataType::NONE,
                       active_count,
                       batch_size,
-                      consistency_level),
+                      consistency_level,
+                      /*allow_any_json_cast_type=*/false,
+                      /*is_json_contains=*/false,
+                      /*plan_options=*/{},
+                      /*structure_only=*/expr->arith_op_type_ ==
+                              proto::plan::ArithOpType::ArrayLength &&
+                          (expr->column_.data_type_ == DataType::ARRAY ||
+                           expr->column_.data_type_ == DataType::VECTOR_ARRAY)),
           expr_(expr) {
         // DetermineExecPath();
     }
@@ -839,14 +846,37 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
     VectorPtr
     ExecArrayLength(OffsetVector* input = nullptr);
 
+    std::optional<std::vector<int64_t>>
+    ReadVoeLengths(const segcore::VoeColumn& voe,
+                   const ColumnInterface::ArrayLengthRows& rows,
+                   int64_t count,
+                   int nested_index) const;
+
     bool
     UsesColumnArrayLengths() const;
 
+    const segcore::VoeColumn*
+    ArrayLengthVoe();
+
  public:
+    void
+    SetSnapshot(const segcore::SegmentReadSnapshot* snapshot) override {
+        use_column_array_lengths_.reset();
+        array_length_column_.reset();
+        SegmentExpr::SetSnapshot(snapshot);
+    }
+
+    void
+    PrefetchRawData() override {
+        if (!ArrayLengthVoe()) {
+            SegmentExpr::PrefetchRawData();
+        }
+    }
+
     bool
     CanExecuteAllAtOnce() const override {
-        // ReadArrayLengths can split the segment range into bounded batches.
-        return (segment_->type() == SegmentType::Sealed &&
+        // VOE materializes lengths for the requested window, even on Raw.
+        return (segment_->type() == SegmentType::Sealed && !GetVoeColumn() &&
                 UsesColumnArrayLengths() &&
                 expr_->column_.element_type_ != DataType::ARRAY &&
                 !(*segment_->get_schema_snapshot())[field_id_]

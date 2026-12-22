@@ -546,12 +546,8 @@ StructElementOffsetsSealed::BuildFromColumn(const ColumnInterface& column,
         row_count,
         total_elements);
 
-    auto result = std::make_shared<StructElementOffsetsSealed>(
-        std::move(row_to_element_start), std::move(row_validity));
-    result->resource_size_ = EstimateBytes(row_count);
-    cachinglayer::Manager::GetInstance().ChargeLoadedResource(
-        cachinglayer::ResourceUsage{result->resource_size_, 0});
-    return result;
+    return BuildFromStarts(std::move(row_to_element_start),
+                           std::move(row_validity));
 }
 
 std::pair<int32_t, int32_t>

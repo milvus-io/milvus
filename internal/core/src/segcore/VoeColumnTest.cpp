@@ -24,7 +24,9 @@
 #include <vector>
 
 #include "cachinglayer/Metrics.h"
+#include "common/StructElementOffsets.h"
 #include "mmap/ChunkedColumnGroup.h"
+#include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentLoadInfo.h"
 #include "segcore/default_fs.h"
 #include "storage/IndexEntryDirectStreamWriter.h"
@@ -68,7 +70,7 @@ class VoeColumnTest : public testing::Test {
         Bind({a.get(), b.get()});
     }
 
-    void
+    SegmentLoadInfo
     Bind(std::vector<int64_t> members, const std::string& child = {}) {
         auto groups = std::make_shared<ManifestFieldMetadata::VoeGroups>();
         groups->push_back({0, std::move(members), {path}});
@@ -81,6 +83,7 @@ class VoeColumnTest : public testing::Test {
         metadata.voe = std::move(groups);
         info.SetCachedManifestMetadata(std::move(metadata));
         VoeColumn::Bind(nullptr, info, *layout, fields, columns);
+        return info;
     }
 
     void
@@ -206,7 +209,22 @@ TEST_F(VoeColumnTest, ProjectedArrayAndAnonymousItemKeys) {
     const auto& labels = columns.at(FieldId(202));
     EXPECT_TRUE(labels->SameRoot(*city));
     EXPECT_FALSE(tags->SameRoot(*city));
+    EXPECT_EQ(tags->ReadArrayLengths(nullptr, Range{0, 4}),
+              (std::vector<int64_t>{2, 0, 0, 1}));
+    EXPECT_EQ(city->ReadArrayLengths(nullptr, Range{0, 4}),
+              (std::vector<int64_t>{2, -1, 0, 1}));
+    const int32_t take[] = {3, 1, 0, 1, 2};
+    EXPECT_EQ(labels->ReadArrayLengths(nullptr, OffsetView::From(take, 5)),
+              (std::vector<int64_t>{1, -1, 2, -1, 0}));
+    const auto mapping = labels->ReadStructOffsets(nullptr, 4);
+    ASSERT_TRUE(mapping);
+    EXPECT_EQ(mapping->GetTotalElementCount(), 3);
+    EXPECT_FALSE(mapping->IsRowValid(1));
+    EXPECT_TRUE(mapping->IsRowValid(2));
+    EXPECT_EQ(mapping->ElementIDRangeOfRow(3), std::make_pair(2, 3));
     const VoeColumn::Domain elements{1, 3};
+    EXPECT_EQ(labels->ReadArrayLengths(nullptr, Range{0, 3}, elements),
+              (std::vector<int64_t>{2, -1, 0}));
     const auto cities = city->ReadValidity(nullptr, Range{0, 3}, elements);
     const auto items = tags->ReadValidity(nullptr, Range{0, 3}, elements);
     const auto leaves =
@@ -218,6 +236,86 @@ TEST_F(VoeColumnTest, ProjectedArrayAndAnonymousItemKeys) {
     EXPECT_FALSE((*items)[1]);
     EXPECT_TRUE((*leaves)[0]);
     EXPECT_FALSE((*leaves)[1]);
+}
+
+TEST_F(VoeColumnTest, ReopenPlansStructOffsetsOnlyForChangedParent) {
+    BindArrays();
+    ChunkedSegmentSealedImpl segment(
+        layout, nullptr, SegcoreConfig::default_config(), proto.segmentid());
+    PublishedSegmentState prior;
+    prior.fields = layout;
+    prior.load_info = std::make_shared<SegmentLoadInfo>(Bind({101, 200}));
+    LoadDiffInputState existing;
+    existing.fields = layout;
+    existing.stored_fields.insert(FieldId(201));
+    existing.struct_element_counts["items"] = {4, 3};
+    proto.set_manifest_path(R"({"base_path":"s","ver":4})");
+    auto rebuilds = [&](const SegmentLoadInfo& target) {
+        LoadDiff diff;
+        diff.manifest_updated = true;
+        const auto plan = segment.TestPrepareLoadActions(
+            target, diff, layout, existing, &prior);
+        return plan.struct_offsets_to_build.contains("items");
+    };
+    EXPECT_FALSE(rebuilds(Bind({200}, "new-child")));
+    EXPECT_TRUE(rebuilds(Bind({101})));
+    path = (dir.get() / "replacement").string();
+    EXPECT_TRUE(rebuilds(Bind({101, 200})));
+}
+
+TEST_F(VoeColumnTest, ArrayRightBoundaryFailureDiscardsBatch) {
+    BindArrays();
+    WriteArrays();
+    auto& column = columns.at(FieldId(201));
+    EXPECT_EQ(column->ReadArrayLengths(nullptr, Range{0, 1}),
+              (std::vector<int64_t>{2}));
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+    file.seekp(storage::MILVUS_V3_MAGIC_SIZE + 2 * sizeof(int64_t));
+    file.put(0);
+    file.close();
+    ASSERT_TRUE(file);
+    EXPECT_FALSE(column->ReadArrayLengths(nullptr, Range{0, 2}));
+    EXPECT_FALSE(column->ReadStructOffsets(nullptr, 4));
+    EXPECT_TRUE(column->ReadArrayLengths(nullptr, Range{0, 1}));
+}
+
+TEST_F(VoeColumnTest, BadArrayBoundsDoNotEscape) {
+    BindArrays();
+    WriteArrays(1);
+    EXPECT_FALSE(
+        columns.at(FieldId(202))->ReadArrayLengths(nullptr, Range{0, 4}));
+    EXPECT_FALSE(columns.at(FieldId(201))->ReadStructOffsets(nullptr, 4));
+}
+
+TEST_F(VoeColumnTest, StructMappingContinuesAcrossWindows) {
+    constexpr int64_t rows = (1 << 17) + 2;
+    BindArrays(rows);
+    std::vector<uint8_t> bits((rows + 7) / 8, 0xff);
+    std::vector<int64_t> offsets(rows + 1);
+    bits.back() = 2;
+    offsets[rows - 2] = offsets[rows - 1] = 3;
+    offsets[rows] = 5;
+    const storage::VoeFileWriter::Input streams[] = {
+        {"validity/200", rows, bits.data(), nullptr},
+        {"offsets/200", rows + 1, nullptr, offsets.data()}};
+    storage::VoeFileWriter::Write(
+        GetDefaultArrowFileSystem(), path, nullptr, streams);
+    const auto mapping =
+        columns.at(FieldId(201))->ReadStructOffsets(nullptr, rows);
+    ASSERT_TRUE(mapping);
+    EXPECT_EQ(mapping->GetTotalElementCount(), 5);
+    EXPECT_FALSE(mapping->IsRowValid(rows - 2));
+    EXPECT_EQ(mapping->ElementIDRangeOfRow(rows - 1), std::make_pair(3, 5));
+}
+
+TEST_F(VoeColumnTest, StructMappingChecksNarrowing) {
+    BindArrays();
+    const int64_t end = int64_t{1} << 33;
+    WriteArrays(end);
+    const auto& column = columns.at(FieldId(201));
+    EXPECT_EQ(column->ReadArrayLengths(nullptr, Range{3, 1}),
+              (std::vector<int64_t>{end - 2}));
+    EXPECT_FALSE(column->ReadStructOffsets(nullptr, 4));
 }
 
 TEST_F(VoeColumnTest, LazySharedDirectoryAndSnapshotMembership) {
