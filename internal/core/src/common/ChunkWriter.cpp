@@ -95,7 +95,7 @@ ChunkBitmap::Write(ChunkTarget& target, uint8_t padding) {
     } else {
         std::vector<uint8_t> bitmap(bytes);
         Copy(0, bitmap);
-        target.write(bitmap.data(), bytes);
+        target.write_view(bitmap.data(), bytes);
     }
 }
 

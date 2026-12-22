@@ -17,8 +17,10 @@
 #include "common/ChunkWritePlan.h"
 #include "common/ChunkTarget.h"
 #include "storage/AsyncFileIO.h"
+#include "storage/FileWriter.h"
 #include "storage/LocalFileIOPool.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <limits>
 #include <string>
@@ -34,54 +36,40 @@ class ChunkWritePlanTestAccessor {
     UsingIoUring(const MmapChunkTarget& target) {
         return target.file_writer_->UsingIoUring();
     }
-
-    static void
-    CopyTo(const ChunkWritePlan& plan, size_t offset, void* data, size_t size) {
-        ASSERT_LT(offset, plan.Size());
-        ASSERT_LE(size, plan.Size() - offset);
-        plan.CopyPieces(plan.FindPiece(offset), offset, data, size);
-    }
 };
 
 namespace {
 using namespace storage;
 
-TEST(ChunkWritePlan, CopiesTemporaryBytesAndSlicesBorrowedDataAndBooleans) {
+TEST(ChunkWritePlan, SlicesBorrowedDataAndBooleans) {
     ChunkWritePlan plan;
-    {
-        std::string temporary = "header";
-        plan.AppendCopy(temporary.data(), temporary.size());
-        plan.AppendCopy("!", 1);
-    }
-    auto payload =
-        std::make_shared<std::string>(ChunkWritePlan::kBlockBytes + 19, 'x');
+    auto payload = std::make_shared<std::string>("abcdef");
     std::weak_ptr<std::string> weak = payload;
     plan.KeepAlive(payload);
-    plan.AppendView(payload->data(), 17);
-    plan.AppendView(payload->data() + 17, payload->size() - 17);
+    const auto* data = reinterpret_cast<const uint8_t*>(payload->data());
+    plan.AppendView(data, 3);
+    plan.AppendView(data + 3, 3);
+    EXPECT_EQ(plan.ContiguousData(1, 2), data + 1);
+    EXPECT_EQ(plan.ContiguousData(1, 3), nullptr);
     payload.reset();
     ASSERT_FALSE(weak.expired());
-    plan.AppendZeros(17);
+    plan.AppendZeros(2);
     const uint8_t bits[] = {0b10110110, 0b01101001};
     plan.AppendBooleans(bits, 3, 9);
-    std::string expected = "header!" +
-                           std::string(ChunkWritePlan::kBlockBytes + 19, 'x') +
-                           std::string(17, '\0');
-    for (size_t bit = 3; bit < 12; ++bit)
-        expected.push_back((bits[bit / 8] >> (bit % 8)) & 1);
+    const std::vector<uint8_t> expected = {
+        'a', 'b', 'c', 'd', 'e', 'f', 0, 0, 0, 1, 1, 0, 1, 1, 0, 0, 1};
     ASSERT_EQ(plan.Size(), expected.size());
-    for (const size_t offset :
-         {size_t{0}, size_t{5}, ChunkWritePlan::kBlockBytes - 3}) {
-        std::string actual(expected.size() - offset, '?');
-        ChunkWritePlanTestAccessor::CopyTo(
-            plan, offset, actual.data(), actual.size());
-        EXPECT_EQ(actual, expected.substr(offset));
+    for (size_t offset = 0; offset <= plan.Size(); ++offset) {
+        std::vector<uint8_t> actual(expected.size() - offset);
+        plan.CopyTo(offset, actual);
+        EXPECT_TRUE(std::equal(
+            actual.begin(), actual.end(), expected.begin() + offset));
     }
     plan = {};
     EXPECT_TRUE(weak.expired());
 }
 
-TEST(ChunkWritePlan, ValidatesBoundsAndDoesNotExpandZerosOrBooleansUpfront) {
+TEST(ChunkWritePlan, ValidatesBoundsAndReadsBooleanTail) {
     ChunkWritePlan plan;
     plan.AppendZeros(std::numeric_limits<size_t>::max());
     EXPECT_ANY_THROW(plan.AppendZeros(1));
@@ -90,12 +78,13 @@ TEST(ChunkWritePlan, ValidatesBoundsAndDoesNotExpandZerosOrBooleansUpfront) {
     EXPECT_ANY_THROW(
         plan.AppendBooleans(&bits, std::numeric_limits<size_t>::max(), 2));
     EXPECT_ANY_THROW(plan.AppendView(nullptr, 1));
-    EXPECT_ANY_THROW(plan.AppendCopy(nullptr, 1));
-    std::vector<uint8_t> packed(ChunkWritePlan::kBlockBytes / 8 + 1, 0xa5);
-    plan.AppendBooleans(packed.data(), 1, ChunkWritePlan::kBlockBytes);
+    EXPECT_EQ(plan.ContiguousData(0, 0), nullptr);
+    EXPECT_ANY_THROW(plan.ContiguousData(0, 1));
+    const uint8_t packed[] = {0xa5, 0x5a};
+    plan.AppendBooleans(packed, 1, 15);
     uint8_t tail[13];
-    ChunkWritePlanTestAccessor::CopyTo(
-        plan, plan.Size() - sizeof(tail), tail, sizeof(tail));
+    EXPECT_ANY_THROW(plan.CopyTo(plan.Size() - 1, tail));
+    plan.CopyTo(plan.Size() - sizeof(tail), tail);
     for (size_t i = 0; i < sizeof(tail); ++i) {
         const auto bit = 1 + plan.Size() - sizeof(tail) + i;
         EXPECT_EQ(tail[i], (packed[bit / 8] >> (bit % 8)) & 1);
@@ -136,8 +125,8 @@ TEST_F(ChunkWritePlanFileTest,
             FileWriter::Configure(mode, FileWriter::GetBufferSize());
             const auto path = (dir_ / "data").string();
             auto source = std::make_shared<std::string>(
-                2 * ChunkWritePlan::kBlockBytes + 37, 'a');
-            (*source)[ChunkWritePlan::kBlockBytes] = 'b';
+                2 * PositionedFileWriter::kChunkBlockBytes + 37, 'a');
+            (*source)[PositionedFileWriter::kChunkBlockBytes] = 'b';
             const std::string expected = "header" + *source;
             const auto cap = (expected.size() + 4095) & ~size_t{4095};
             std::weak_ptr<std::string> weak = source;
@@ -148,7 +137,7 @@ TEST_F(ChunkWritePlanFileTest,
                     cap,
                     io::Priority::LOW,
                     MmapChunkWritebackMode::FdatasyncOnFinish);
-                target.write("header", 6);
+                target.write_view("header", 6);
                 target.keep_alive(source);
                 target.write_view(source->data(), source->size());
                 source.reset();
@@ -179,7 +168,7 @@ TEST_F(ChunkWritePlanFileTest, BackendSwitchBetweenDispatchAndOpen) {
         EXPECT_EQ(bool(GetLocalFileWriteExecutor(context.backend)), !native);
         auto check = [&](MmapChunkTarget& target) {
             EXPECT_EQ(ChunkWritePlanTestAccessor::UsingIoUring(target), native);
-            target.write("ok", 2);
+            target.write_view("ok", 2);
             EXPECT_EQ(std::string(target.release(), 2), "ok");
         };
         const auto mode = MmapChunkWritebackMode::Disabled;
@@ -208,13 +197,14 @@ TEST_F(ChunkWritePlanFileTest, PoolTargetCanFinishInsideItsOnlyWorker) {
     LocalFileIOPool::GetInstance().Configure(1);
     folly::coro::blockingWait(RunLocalFileIOAsync(
         [&] {
-            std::string data(2 * ChunkWritePlan::kBlockBytes + 1, 'x');
+            std::string data(2 * PositionedFileWriter::kChunkBlockBytes + 1,
+                             'x');
             data.back() = 'y';
             MmapChunkTarget target((dir_ / "nested").string(),
                                    false,
                                    data.size(),
                                    io::Priority::LOW);
-            target.write(data.data(), data.size());
+            target.write_view(data.data(), data.size());
             EXPECT_EQ(std::memcmp(target.release(), data.data(), data.size()),
                       0);
         },

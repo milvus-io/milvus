@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -36,6 +37,10 @@
 #include "log/Log.h"
 #include "pb/common.pb.h"
 #include "storage/AsyncFileIO.h"
+
+namespace milvus {
+class ChunkWritePlan;
+}
 
 namespace milvus::storage {
 
@@ -284,11 +289,6 @@ class FileWriter {
 
     ~FileWriter();
 
-    // Syncs buffered data on Finish; Linux LOW final writeback temporarily uses
-    // IDLE I/O priority. HIGH and MIDDLE leave the thread's priority unchanged.
-    void
-    SetFdatasyncOnFinish();
-
     // Synchronously appends bytes on the calling thread.
     void
     Write(const void* data, size_t size);
@@ -312,9 +312,6 @@ class FileWriter {
 
     void
     WriteInternal(const void* data, size_t nbyte);
-
-    void
-    SyncFileData();
 
     void
     FlushWithDirectIO();
@@ -342,12 +339,8 @@ class FileWriter {
     void* aligned_buf_{nullptr};
     size_t capacity_{0};
     size_t offset_{0};
-    bool fdatasync_on_finish_{false};
-    // set when a write, truncate or sync failed: the file's contents are no
-    // longer what the caller wrote, so Finish() must not report success
+    // A failed write or truncate must not be reported as a successful Finish.
     bool write_failed_{false};
-    // Used by FileWriterTestAccessor to block the sync point deterministically.
-    std::function<int()> sync_file_data_hook_for_test_;
 
     static size_t
     NormalizeBufferSize(size_t buffer_size);
@@ -364,6 +357,9 @@ class FileWriter {
 
 class PositionedFileWriter {
  public:
+    static constexpr size_t kChunkBlockBytes = 1024 * 1024;
+    static constexpr size_t kMaxChunkBufferBytes = 2 * kChunkBlockBytes;
+
     // A specified mode is pinned for this file. Otherwise retain the existing
     // priority/global policy (HIGH is buffered; other priorities use GetMode()).
     explicit PositionedFileWriter(
@@ -406,15 +402,9 @@ class PositionedFileWriter {
                  folly::CancellationToken token = {},
                  io::WriteRateLimiter::WaitState* waits = nullptr);
 
-    // Check alignment only. WriteAt still validates file bounds and state.
-    bool
-    CanWriteWithoutCopy(size_t offset,
-                        const void* data,
-                        size_t size) const noexcept {
-        return !use_direct_io_ ||
-               ((offset | reinterpret_cast<uintptr_t>(data) | size) &
-                FileWriter::ALIGNMENT_MASK) == 0;
-    }
+    // Borrows the complete plan until all writes drain, including on failure.
+    [[nodiscard]] folly::coro::Task<void>
+    WriteChunkAsync(const ChunkWritePlan& plan);
 
     // Resolve the pinned backend before a synchronous caller decides whether
     // to await writes or execute pwrite inline (avoids waiting on its own pool).
@@ -438,6 +428,7 @@ class PositionedFileWriter {
 
  private:
     friend class PositionedFileWriterTestAccessor;
+    friend class FileWriterTestAccessor;
 
     struct DeferredOpen {};
     PositionedFileWriter(DeferredOpen,
@@ -459,6 +450,15 @@ class PositionedFileWriter {
     folly::coro::Task<void>
     CloseAsync();
 
+    bool
+    CanWriteWithoutCopy(size_t offset,
+                        const void* data,
+                        size_t size) const noexcept {
+        return !use_direct_io_ ||
+               ((offset | reinterpret_cast<uintptr_t>(data) | size) &
+                FileWriter::ALIGNMENT_MASK) == 0;
+    }
+
     // Validate the range and keep any aligned tail buffer alive through I/O.
     struct PreparedWrite;
     PreparedWrite
@@ -467,6 +467,7 @@ class PositionedFileWriter {
     // Per-writer completion injection for short-write/cancellation tests.
     std::function<folly::coro::Task<int>(int, const void*, size_t, size_t)>
         write_hook_for_test_;
+    std::function<int()> sync_file_data_hook_for_test_;
 
     void
     Cleanup() noexcept;

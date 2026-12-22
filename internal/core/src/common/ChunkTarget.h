@@ -33,20 +33,10 @@ class ChunkTarget {
 
     virtual ~ChunkTarget() = default;
 
-    /**
-     * @brief write data to the target at the current position
-     * @param data the data to write
-     * @param size the size of the data to write
-     */
+    // Memory targets copy immediately. File targets borrow the bytes until
+    // release completes, so keep their owners alive for that long.
     virtual void
-    write(const void* data, size_t size) = 0;
-
-    // Stable sources may be borrowed by a planning target. Their owners must
-    // stay alive until release has completed all writes.
-    virtual void
-    write_view(const void* data, size_t size) {
-        write(data, size);
-    }
+    write_view(const void* data, size_t size) = 0;
 
     virtual void
     keep_alive(std::shared_ptr<const void>) {
@@ -62,7 +52,7 @@ class ChunkTarget {
      * @brief finish writing and return the data pointer to the caller
      * @note owning targets retain fallback cleanup until TransferOwnership()
      *       is called after the caller has installed its own owner
-     * @note no write() should be called after release()
+     * @note do not write after release()
      * @return the data pointer
      */
     virtual char*
@@ -119,9 +109,6 @@ class MmapChunkTarget : public ChunkTarget {
                 ChunkWriteContext context);
 
     ~MmapChunkTarget() override;
-
-    void
-    write(const void* data, size_t size) override;
 
     void
     write_view(const void* data, size_t size) override;
@@ -200,7 +187,7 @@ class MemChunkTarget : public ChunkTarget {
     operator=(const MemChunkTarget&) = delete;
 
     void
-    write(const void* data, size_t size) override;
+    write_view(const void* data, size_t size) override;
 
     char*
     release() override;

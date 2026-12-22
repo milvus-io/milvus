@@ -26,7 +26,7 @@ ChunkTarget::write_zeros(size_t size) {
     static constexpr char zeros[ALIGNED_SIZE] = {};
     while (size != 0) {
         const auto bytes = std::min(size, sizeof(zeros));
-        write(zeros, bytes);
+        write_view(zeros, bytes);
         size -= bytes;
     }
 }
@@ -35,7 +35,7 @@ void
 ChunkTarget::write_booleans(const uint8_t* bits, size_t offset, size_t count) {
     for (size_t i = 0; i < count; ++i) {
         const bool value = (bits[(offset + i) / 8] >> ((offset + i) % 8)) & 1;
-        write(&value, sizeof(value));
+        write_view(&value, sizeof(value));
     }
 }
 
@@ -85,7 +85,7 @@ MemChunkTarget::TransferOwnership() noexcept {
 }
 
 void
-MemChunkTarget::write(const void* data, size_t size) {
+MemChunkTarget::write_view(const void* data, size_t size) {
     AssertInfo(size + size_ <= cap_, "can not exceed target capacity");
     milvus::fastmem::FastMemcpy(data_ + size_, data, size);
     size_ += size;
@@ -106,12 +106,6 @@ MmapChunkTarget::CheckWrite(size_t size) const {
     AssertInfo(plan_.has_value(), "Cannot write a released chunk target");
     AssertInfo(plan_->Size() <= cap_ && size <= cap_ - plan_->Size(),
                "Chunk write exceeds target capacity");
-}
-
-void
-MmapChunkTarget::write(const void* data, size_t size) {
-    CheckWrite(size);
-    plan_->AppendCopy(data, size);
 }
 
 void
@@ -158,8 +152,8 @@ MmapChunkTarget::releaseAsync() {
     plan_->AppendZeros(cap_ - plan_->Size());
     const auto token = folly::cancellation_token_merge(
         token_, co_await folly::coro::co_current_cancellation_token);
-    co_await folly::coro::co_withCancellation(token,
-                                              plan_->WriteAsync(*file_writer_));
+    co_await folly::coro::co_withCancellation(
+        token, file_writer_->WriteChunkAsync(*plan_));
     // Release serialization scratch before populating the resulting mmap.
     plan_.reset();
 

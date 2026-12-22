@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "common/ChunkWritePlan.h"
+#include "storage/FileWriter.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -486,7 +486,8 @@ TEST_P(ManifestGroupTranslatorTest, TestScalarColumnGroup) {
                   : cachinglayer::ResourceUsage{expected_batch_bytes, 0}));
     // ARRAY doubles the transient bytes. Adjacent cells that fit one
     // legacy read batch reuse the same pair of staging buffers.
-    const int64_t scratch = use_mmap ? ChunkWritePlan::kMaxBufferBytes : 0;
+    const int64_t scratch =
+        use_mmap ? storage::PositionedFileWriter::kMaxChunkBufferBytes : 0;
     const auto transient = 2 * expected_batch_bytes;
     const bool separate_batches =
         estimate_cids.size() > 1 &&
@@ -1517,7 +1518,8 @@ TEST_P(ManifestGroupTranslatorTest, AsyncOverheadBoundsWholeWindows) {
             const auto& config = *meta->loading_overhead_config;
             ASSERT_TRUE(config.memory.has_value());
             const int64_t staging =
-                GetParam() ? ChunkWritePlan::kMaxBufferBytes : 0;
+                GetParam() ? storage::PositionedFileWriter::kMaxChunkBufferBytes
+                           : 0;
             EXPECT_EQ(config.memory->max_runtime_unit,
                       std::min(memory_bound,
                                std::numeric_limits<int64_t>::max() - staging) +

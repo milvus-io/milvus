@@ -28,7 +28,7 @@
 #include "arrow/api.h"
 #include "common/Channel.h"
 #include "common/Common.h"
-#include "common/ChunkWritePlan.h"
+#include "storage/FileWriter.h"
 #include "common/EasyAssert.h"
 #include "common/Utils.h"
 #include "common/protobuf_utils.h"
@@ -68,7 +68,8 @@ PositiveBytes(int64_t bytes, int64_t fallback) {
 
 MmapWriteScratch
 GetMmapWriteScratch(const std::unordered_map<FieldId, FieldMeta>& fields) {
-    MmapWriteScratch scratch{ChunkWritePlan::kMaxBufferBytes};
+    MmapWriteScratch scratch{
+        storage::PositionedFileWriter::kMaxChunkBufferBytes};
     for (const auto& [id, field] : fields) {
         if (field.get_data_type() == DataType::VECTOR_ARRAY) {
             const size_t words = field.is_element_nullable() ? 3 : 2;

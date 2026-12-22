@@ -39,6 +39,7 @@
 #include "common/ChunkWriter.h"
 #include "folly/ScopeGuard.h"
 #include "storage/AsyncFileIO.h"
+#include "storage/FileWriter.h"
 #include "common/FieldMeta.h"
 #include "common/Types.h"
 #include "gtest/gtest.h"
@@ -49,6 +50,7 @@ using milvus::MemChunkTarget;
 using milvus::MMAP_ARRAY_PADDING;
 using milvus::VectorArrayChunk;
 using milvus::VectorArrayChunkWriter;
+using milvus::storage::PositionedFileWriter;
 
 namespace {
 
@@ -654,7 +656,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST(ChunkWriterPlanTest, SlicedValiditySpansTwoWriteBlocks) {
     using namespace milvus;
-    const size_t block = ChunkWritePlan::kBlockBytes;
+    const size_t block = PositionedFileWriter::kChunkBlockBytes;
     const auto bits = arrow::Buffer::FromString(std::string(block + 4, '\x96'));
     const auto length = block * 8 + 9;
     arrow::BooleanArray values(length, bits, bits);
@@ -691,10 +693,10 @@ TEST(ChunkWriterPlanTest, MatchesImmediateSerializationAcrossWriterTypes) {
     arrow::BinaryBuilder binary_builder;
     ASSERT_TRUE(binary_builder.Append("prefix").ok());
     ASSERT_TRUE(binary_builder.AppendNull().ok());
-    ASSERT_TRUE(
-        binary_builder
-            .Append(std::string(2 * ChunkWritePlan::kBlockBytes + 13, 'x'))
-            .ok());
+    ASSERT_TRUE(binary_builder
+                    .Append(std::string(
+                        2 * PositionedFileWriter::kChunkBlockBytes + 13, 'x'))
+                    .ok());
     ASSERT_TRUE(binary_builder.Append("tail").ok());
     std::shared_ptr<arrow::Array> binary;
     ASSERT_TRUE(binary_builder.Finish(&binary).ok());
@@ -770,10 +772,11 @@ TEST(ChunkWriterPlanTest, MatchesImmediateSerializationAcrossWriterTypes) {
         if (element_type == DataType::VARCHAR) {
             // With five rows, the second payload's offsets straddle a block.
             row.mutable_string_data()->add_data(
-                std::string(ChunkWritePlan::kBlockBytes - 51, 'x'));
+                std::string(PositionedFileWriter::kChunkBlockBytes - 51, 'x'));
         } else {
             row.mutable_int_data()->mutable_data()->Resize(
-                ChunkWritePlan::kBlockBytes / sizeof(int32_t) + 3, 123);
+                PositionedFileWriter::kChunkBlockBytes / sizeof(int32_t) + 3,
+                123);
         }
         ASSERT_TRUE(array_builder.Append(row.SerializeAsString()).ok());
         ASSERT_TRUE(array_builder.AppendNull().ok());

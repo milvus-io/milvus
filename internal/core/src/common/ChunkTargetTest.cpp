@@ -57,7 +57,7 @@ TEST(MemChunkTarget, GuardKeepsTransferredBufferAlive) {
     std::shared_ptr<ChunkMmapGuard> guard;
     {
         MemChunkTarget target(page_size, false);
-        target.write(value, sizeof(value));
+        target.write_view(value, sizeof(value));
         data = target.release();
         guard = std::make_shared<ChunkMmapGuard>(data, page_size, "");
         target.TransferOwnership();

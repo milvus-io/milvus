@@ -106,7 +106,7 @@ class BorrowedArrayChunkTarget final : public ChunkTarget {
     }
 
     void
-    write(const void* data, size_t size) override {
+    write_view(const void* data, size_t size) override {
         AssertInfo(size <= capacity_ - position_,
                    "borrowed array chunk target capacity exceeded");
         if (size != 0) {

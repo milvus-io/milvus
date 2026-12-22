@@ -751,23 +751,13 @@ class V1RemoteSource::Impl {
         }
         auto file = std::make_shared<IndexFileTarget>(path, bytes, true, mode);
         const EntryTarget target = FileEntryTarget{file, 0, bytes};
-        std::exception_ptr failure;
-        try {
-            co_await ReadLegacyIndexFilesAsync(files,
-                                               context.chunkManagerPtr,
-                                               context.fs,
-                                               target,
-                                               load_priority,
-                                               cancellation_token);
-            file->Commit();
-        } catch (...) {
-            failure = std::current_exception();
-        }
-        co_await RunLocalFileWriteAsync([&] { file->Cleanup(); },
-                                        load_priority);
-        if (failure) {
-            std::rethrow_exception(failure);
-        }
+        co_await ReadLegacyIndexFilesAsync(files,
+                                           context.chunkManagerPtr,
+                                           context.fs,
+                                           target,
+                                           load_priority,
+                                           cancellation_token);
+        file->Commit();
     }
 
     // Stage all destinations before publishing any of them.
@@ -824,8 +814,11 @@ class V1RemoteSource::Impl {
         } catch (...) {
             failure = std::current_exception();
         }
-        co_await RunLocalFileWriteAsync([&] { staged.clear(); }, load_priority);
         if (failure) {
+            if (!staged.empty()) {
+                co_await RunLocalFileWriteAsync([&] { staged.clear(); },
+                                                load_priority);
+            }
             std::rethrow_exception(failure);
         }
     }

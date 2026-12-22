@@ -10,18 +10,17 @@ and error handling.
 
 The first four keys are internal QueryNode settings under
 `queryNode.segcore.load.localFileIO`. They are omitted from the shipped YAML
-templates. The previous `common.diskWriteBackend` and
-`common.diskWriteLowPriorityIdle` keys follow the same fallback rules as
-`common.diskWriteMode`. A legacy value takes effect when the corresponding
-new key is absent or has its default value. Remove the legacy key when
-migrating to avoid overriding an explicit default.
+templates. Set the backend and LOW write priority only under this prefix.
+Write mode, buffer size and rate limits still accept the legacy
+`common.diskWrite*` settings when the new key is absent or has its default
+value. Remove the corresponding legacy setting when migrating.
 
 | Setting | Effect |
 | --- | --- |
 | `writeBackend` | Defaults to `pool`. Select `io_uring` on Linux to submit open, write, optional data sync and close through liburing. Loads that dispatch mmap finalization capture the backend before dispatch and use it to open the file. Other writers pin the backend at creation. |
 | `writeLowPriorityIdle` | Defaults to true. Only a LOW write with effective LOW scheduling priority sets `IOPRIO_CLASS_IDLE`. All other SQEs keep priority zero. Disabling the option also leaves LOW at zero. Changes apply to the next SQE on open files. |
 | `writeMode` | Selects buffered or direct writes. An explicit per-file mode takes precedence. Otherwise HIGH uses buffered I/O. |
-| `threadPoolSizeRatio` | Sets dedicated local workers per effective CPU, default 1, capped at 1024 workers. Zero selects the shared async executor. The ring has its own request limit. |
+| `threadPoolSizeFactor` | Sets dedicated local workers per effective CPU, default 1, capped at 1024 workers. Zero selects the shared async executor. The ring has its own request limit. |
 | `queryNode.mmap.writeback` | Requests a final data sync for buffered mmap chunks. The pool temporarily sets IDLE for LOW writeback. Native sync requests use the file's scheduling order and leave SQE priority at zero. |
 
 QueryNode applies all settings together after registering watchers and on
@@ -69,15 +68,18 @@ single occupied worker never waits for a task queued behind itself.
 Single fields and column groups share the same layout and serializers. Each
 column has its logical length and starts on a 4 KiB boundary. Memory targets
 consume bytes immediately. An mmap target records a `ChunkWritePlan` that
-copies temporary metadata and borrows stable Arrow and prepared writer data.
-Source arrays stay alive through finalization. The plan expands booleans,
-fills zeros and copies legacy ARRAY rows only when assembling a block.
+borrows Arrow buffers and retains the prepared column writers. Source arrays
+stay alive through finalization. The plan exposes contiguous byte ranges
+directly and assembles mixed ranges, booleans, zeros and legacy ARRAY rows
+on demand.
 
-Each io_uring worker claims the next range of up to 1 MiB when its previous
-write completes. Two workers can progress independently. A contiguous block
-can use its source directly if the writer accepts the alignment. Other blocks
-use one reusable, lazily allocated buffer per worker. A failing worker cancels
-its peer and both drain before the plan releases any borrowed data.
+`PositionedFileWriter` checks the plan against the declared file size before
+writing blocks of up to 1 MiB. A pool worker writes the blocks inline. For
+multi-block plans, io_uring uses two workers. Each claims its next block
+when its previous write completes. A worker borrows contiguous bytes when
+alignment permits and allocates a reusable buffer on the first block that
+needs assembly. If a worker fails, it cancels its peer. Both drain before
+the plan releases any borrowed data.
 
 Cells in a read window or synchronous batch finalize sequentially. Admission
 therefore charges staging once per window or batch. The estimate reserves

@@ -31,11 +31,6 @@
 #include <unistd.h>
 #include <vector>
 
-#ifdef __linux__
-#include <linux/ioprio.h>
-#include <sys/syscall.h>
-#endif
-
 #include "common/ChunkTarget.h"
 #include "common/EasyAssert.h"
 #include "folly/ScopeGuard.h"
@@ -54,27 +49,14 @@ namespace milvus::storage {
 
 class FileWriterTestAccessor {
  public:
+    static void
+    SetSyncResultHook(PositionedFileWriter& writer, std::function<int()> hook) {
+        writer.sync_file_data_hook_for_test_ = std::move(hook);
+    }
+
     static size_t
     BufferSize(const FileWriter& writer) {
         return writer.capacity_;
-    }
-
-    static bool
-    ShouldFdatasyncOnFinish(const FileWriter& writer) {
-        return writer.fdatasync_on_finish_ && !writer.use_direct_io_;
-    }
-
-    static void
-    SetSyncFileDataHook(FileWriter& writer, std::function<void()> hook) {
-        writer.sync_file_data_hook_for_test_ = [hook = std::move(hook)] {
-            hook();
-            return 0;
-        };
-    }
-
-    static void
-    SetSyncResultHook(FileWriter& writer, std::function<int()> hook) {
-        writer.sync_file_data_hook_for_test_ = std::move(hook);
     }
 
     static void
@@ -210,11 +192,15 @@ TEST_F(FileWriterTest, FinishReportsCloseFailure) {
 }
 
 TEST_F(FileWriterTest, FinishRetriesOnlyInterruptedSyncs) {
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
     for (int final_error : {0, EIO}) {
-        FileWriter writer((test_dir_ / "sync_retry").string());
+        PositionedFileWriter writer((test_dir_ / "sync_retry").string(),
+                                    1,
+                                    io::Priority::HIGH,
+                                    FileWriter::WriteMode::BUFFERED,
+                                    std::nullopt,
+                                    AsyncFileIO::Backend::Pool);
         writer.SetFdatasyncOnFinish();
-        writer.Write("x", 1);
+        writer.WriteAt(0, "x", 1);
         int attempts = 0;
         FileWriterTestAccessor::SetSyncResultHook(writer, [&] {
             errno = ++attempts <= 2 ? EINTR : final_error;
@@ -227,190 +213,6 @@ TEST_F(FileWriterTest, FinishRetriesOnlyInterruptedSyncs) {
         }
         EXPECT_EQ(attempts, 3);
     }
-}
-
-TEST_F(FileWriterTest, FinishWithFdatasyncWriteback) {
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
-
-    std::string filename = (test_dir_ / "fdatasync_writeback.txt").string();
-    FileWriter writer(filename);
-    writer.SetFdatasyncOnFinish();
-    EXPECT_TRUE(FileWriterTestAccessor::ShouldFdatasyncOnFinish(writer));
-
-    std::string test_data(kBufferSize + 17, 'x');
-    writer.Write(test_data.data(), test_data.size());
-    writer.Finish();
-
-    EXPECT_EQ(ReadFile(filename), test_data);
-}
-
-#ifdef __linux__
-TEST_F(FileWriterTest, FinishAppliesAndRestoresThreadIoPriority) {
-    const auto original = syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0);
-    ASSERT_GE(original, 0);
-    const auto restore = folly::makeGuard([&] {
-        EXPECT_EQ(syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, original), 0);
-    });
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, kBufferSize);
-    const io::Priority priorities[] = {
-        io::Priority::HIGH,
-        io::Priority::MIDDLE,
-        io::Priority::LOW,
-    };
-    // Exercise restoration of both inherited and explicitly set priorities.
-    const int previous_priorities[] = {0,
-                                       IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 4),
-                                       IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0)};
-    for (const int previous : previous_priorities) {
-        ASSERT_EQ(syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, previous), 0);
-        for (const auto priority : priorities) {
-            for (const bool fail_sync : {false, true}) {
-                SCOPED_TRACE(testing::Message()
-                             << "previous=" << previous
-                             << " priority=" << static_cast<int>(priority)
-                             << " fail_sync=" << fail_sync);
-                const auto filename =
-                    (test_dir_ / "sync_priority.txt").string();
-                FileWriter writer(filename, priority);
-                writer.SetFdatasyncOnFinish();
-                const std::string data(kBufferSize + 17, 'p');
-                writer.Write(data.data(), data.size());
-                EXPECT_EQ(syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0),
-                          previous);
-                bool synced = false;
-                FileWriterTestAccessor::SetSyncFileDataHook(writer, [&] {
-                    synced = true;
-                    EXPECT_EQ(syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0),
-                              priority == io::Priority::LOW
-                                  ? IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0)
-                                  : previous);
-                    if (fail_sync) {
-                        throw std::runtime_error("injected sync failure");
-                    }
-                });
-                if (fail_sync) {
-                    EXPECT_THROW(writer.Finish(), std::runtime_error);
-                } else {
-                    EXPECT_EQ(writer.Finish(), data.size());
-                }
-                EXPECT_TRUE(synced);
-                EXPECT_EQ(syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0),
-                          previous);
-                EXPECT_EQ(ReadFile(filename), data);
-            }
-        }
-    }
-}
-
-TEST_F(FileWriterTest, FinishRestoresThreadIoPriorityOnIoError) {
-    const auto original = syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0);
-    ASSERT_GE(original, 0);
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, kBufferSize);
-    for (const bool has_tail : {false, true}) {
-        SCOPED_TRACE(has_tail ? "flush error" : "fdatasync error");
-        const auto filename = (test_dir_ / "sync_priority_error.txt").string();
-        FileWriter writer(filename, io::Priority::LOW);
-        writer.SetFdatasyncOnFinish();
-        const std::string data(2 * kBufferSize + (has_tail ? 17 : 0), 'p');
-        writer.Write(data.data(), data.size());
-        FileWriterTestAccessor::InvalidateFd(writer);
-        try {
-            writer.Finish();
-            FAIL() << "Expected file I/O failure";
-        } catch (const SegcoreError& error) {
-            EXPECT_EQ(error.get_error_code(), ErrorCode::FileWriteFailed);
-        }
-        EXPECT_EQ(syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0), original);
-    }
-}
-#endif
-
-TEST_F(FileWriterTest, FinishSkipsFdatasyncWritebackWithDirectIO) {
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT, kBufferSize);
-
-    std::string filename =
-        (test_dir_ / "direct_io_skips_fdatasync.txt").string();
-    FileWriter writer(filename);
-    writer.SetFdatasyncOnFinish();
-    EXPECT_FALSE(FileWriterTestAccessor::ShouldFdatasyncOnFinish(writer));
-
-    std::string test_data(kBufferSize + 17, 'x');
-    writer.Write(test_data.data(), test_data.size());
-    writer.Finish();
-
-    EXPECT_EQ(ReadFile(filename), test_data);
-}
-
-TEST_F(FileWriterTest, SynchronousFinishDoesNotBlockOtherWriters) {
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
-    LocalFileIOPool::GetInstance().Configure(1);
-
-    for (bool has_tail_flush : {false, true}) {
-        SCOPED_TRACE(has_tail_flush ? "with tail flush" : "without tail flush");
-
-        auto first_filename =
-            (test_dir_ /
-             (has_tail_flush ? "sync_with_tail" : "sync_without_tail"))
-                .string();
-        FileWriter first_writer(first_filename);
-        first_writer.SetFdatasyncOnFinish();
-        std::string first_data(
-            has_tail_flush ? kBufferSize + 1 : kBufferSize * 2, 'x');
-        first_writer.Write(first_data.data(), first_data.size());
-
-        std::promise<void> sync_started;
-        auto sync_started_future = sync_started.get_future();
-        std::promise<void> release_sync;
-        auto release_sync_future = release_sync.get_future().share();
-        FileWriterTestAccessor::SetSyncFileDataHook(
-            first_writer, [&sync_started, release_sync_future]() {
-                sync_started.set_value();
-                release_sync_future.wait();
-            });
-
-        auto first_finish = std::async(std::launch::async, [&first_writer]() {
-            return first_writer.Finish();
-        });
-        sync_started_future.wait();
-
-        auto second_filename =
-            (test_dir_ /
-             (has_tail_flush ? "second_with_tail" : "second_without_tail"))
-                .string();
-        FileWriter second_writer(second_filename);
-        std::string second_data(kBufferSize, 'y');
-        second_writer.Write(second_data.data(), second_data.size());
-        auto second_finish = std::async(std::launch::async, [&second_writer]() {
-            return second_writer.Finish();
-        });
-
-        EXPECT_EQ(second_finish.wait_for(std::chrono::seconds(1)),
-                  std::future_status::ready);
-
-        release_sync.set_value();
-        EXPECT_EQ(first_finish.get(), first_data.size());
-        EXPECT_EQ(second_finish.get(), second_data.size());
-    }
-
-    LocalFileIOPool::GetInstance().Configure(0);
-}
-
-TEST_F(FileWriterTest, FinishPropagatesSyncFailureWithLocalPool) {
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, old_buffer_size_);
-    LocalFileIOPool::GetInstance().Configure(1);
-
-    std::string filename =
-        (test_dir_ / "write_limit_sync_failure.txt").string();
-    FileWriter writer(filename);
-    writer.SetFdatasyncOnFinish();
-    std::string test_data(kBufferSize * 2, 'x');
-    writer.Write(test_data.data(), test_data.size());
-    FileWriterTestAccessor::SetSyncFileDataHook(
-        writer, []() { throw std::runtime_error("injected sync failure"); });
-
-    EXPECT_THROW(writer.Finish(), std::runtime_error);
-
-    LocalFileIOPool::GetInstance().Configure(0);
 }
 
 TEST_F(FileWriterTest, WritePropagatesFailureWithWriteLimit) {
@@ -473,7 +275,7 @@ TEST_F(FileWriterTest, MmapChunkTargetWithWriteback) {
                            MmapChunkWritebackMode::FdatasyncOnFinish);
 
     std::string test_data = "mmap writeback";
-    target.write(test_data.data(), test_data.size());
+    target.write_view(test_data.data(), test_data.size());
     auto* data = target.release();
     ASSERT_NE(data, nullptr);
     EXPECT_EQ(std::string(data, test_data.size()), test_data);

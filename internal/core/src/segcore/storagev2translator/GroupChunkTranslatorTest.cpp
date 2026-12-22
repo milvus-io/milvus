@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "common/ChunkWritePlan.h"
+#include "storage/FileWriter.h"
 #include <arrow/api.h>
 #include <arrow/record_batch.h>
 #include <parquet/properties.h>
@@ -547,7 +547,8 @@ TEST_P(GroupChunkTranslatorTest, TestWithMmap) {
         2 * expected_batch_bytes +
             (use_mmap
                  ? static_cast<int64_t>(estimate_cids.size()) *
-                       static_cast<int64_t>(ChunkWritePlan::kMaxBufferBytes)
+                       static_cast<int64_t>(
+                           storage::PositionedFileWriter::kMaxChunkBufferBytes)
                  : 0),
         use_mmap ? expected_batch_bytes : 0};
     EXPECT_EQ(batch.private_overhead + batch.shared_overhead,
