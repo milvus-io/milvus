@@ -243,8 +243,8 @@ class TestMilvusClientStructArrayTextMatch(TestMilvusClientV2Base):
         assert "highlight" in res[0][0] and "headline" in res[0][0]["highlight"], res[0][0]
         assert any("<b>harbor</b>" in frag for frag in res[0][0]["highlight"]["headline"]["fragments"]), res[0][0]
 
-        # Probe direct highlight on struct sub-field reviews[body] via explicit highlight_query.
-        # Tracked by issue #56633: currently returns code=5 ServiceInternal on non-empty results instead of code=1100 InvalidParameter.
+        # Direct highlight on struct sub-field reviews[body] via explicit highlight_query must be
+        # rejected upfront with code=1100 InvalidParameter (issue #56633, fixed by #56769).
         hl_sub = LexicalHighlighter(
             pre_tags=["<b>"],
             post_tags=["</b>"],
@@ -262,9 +262,8 @@ class TestMilvusClientStructArrayTextMatch(TestMilvusClientV2Base):
                 highlighter=hl_sub,
                 consistency_level="Strong",
             )
-        # Once #56633 is fixed, tighten this to require code=1100 InvalidParameter exclusively.
         err_str = str(exc_info.value).lower()
-        assert "code=1100" in err_str or "code=5" in err_str, f"unexpected highlight error: {exc_info.value}"
+        assert "code=1100" in err_str, f"expected code=1100 InvalidParameter, got: {exc_info.value}"
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_struct_array_text_match_invalid_options_rejected(self):
