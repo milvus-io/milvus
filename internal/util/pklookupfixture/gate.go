@@ -41,7 +41,8 @@ type Target struct {
 	CollectionID, FieldID, IndexID, SegmentID int64
 	WorkerID                                  int64
 	PID                                       int
-	Deadline                                  time.Time
+	BindDeadline                              time.Time
+	HoldFor                                   time.Duration
 }
 
 type Dispatch struct {
@@ -51,9 +52,10 @@ type Dispatch struct {
 
 type Receipt struct {
 	Dispatch
-	IndexID int64
-	PID     int
-	At      time.Time
+	IndexID      int64
+	PID          int
+	At           time.Time
+	HoldDeadline time.Time
 }
 
 func dispatch(req *workerpb.CreateJobRequest, workerID int64) Dispatch {
@@ -81,8 +83,8 @@ func read(path string, v any) bool {
 
 func (t Target) Arm(path string) error { return write(path, t) }
 func (t Target) Release() error        { return os.WriteFile(filepath.Join(t.Dir, "release"), nil, 0o600) }
-func (t Target) active() bool {
-	if t.Dir == "" || time.Now().After(t.Deadline) {
+func (t Target) activeUntil(deadline time.Time) bool {
+	if t.Dir == "" || !time.Now().Before(deadline) {
 		return false
 	}
 	_, err := os.Stat(filepath.Join(t.Dir, "release"))
@@ -94,7 +96,7 @@ func (t Target) active() bool {
 func Bind(value any, req *workerpb.CreateJobRequest, indexID, workerID int64, config map[string]string) {
 	path, ok := value.(string)
 	var t Target
-	if !ok || !read(path, &t) || !t.active() || t.IndexID != indexID || indexID == 0 ||
+	if !ok || !read(path, &t) || !t.activeUntil(t.BindDeadline) || t.IndexID != indexID || indexID == 0 ||
 		t.CollectionID != req.GetCollectionID() || t.FieldID != req.GetFieldID() ||
 		(t.SegmentID != 0 && t.SegmentID != req.GetSegmentID()) || t.WorkerID != workerID {
 		return
@@ -120,10 +122,11 @@ func (t Target) Config() map[string]string {
 
 // One gate per worker process. A replacement process starts unarmed.
 type Gate struct {
-	mu      sync.Mutex
-	target  Target
-	attempt Dispatch
-	polls   int
+	mu       sync.Mutex
+	target   Target
+	attempt  Dispatch
+	polls    int
+	deadline time.Time
 }
 
 var Worker Gate
@@ -139,7 +142,7 @@ func (g *Gate) Accept(value any, req *workerpb.CreateJobRequest, workerID int64)
 	path, ok := value.(string)
 	var t Target
 	var d Dispatch
-	if !ok || !read(path, &t) || t.PID != os.Getpid() || !t.active() ||
+	if !ok || !read(path, &t) || t.PID != os.Getpid() || !t.activeUntil(t.BindDeadline) ||
 		!read(filepath.Join(t.Dir, "claim", "dispatch.json"), &d) || d != dispatch(req, workerID) {
 		return
 	}
@@ -147,6 +150,7 @@ func (g *Gate) Accept(value any, req *workerpb.CreateJobRequest, workerID int64)
 		return
 	}
 	g.target, g.attempt, g.polls = t, d, 0
+	g.deadline = t.BindDeadline
 }
 
 // Hold is checked on each successful result poll. Never block an RPC or
@@ -154,8 +158,15 @@ func (g *Gate) Accept(value any, req *workerpb.CreateJobRequest, workerID int64)
 func (g *Gate) Hold(cluster string, buildID int64) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.attempt.BuildID != buildID || g.attempt.ClusterID != cluster || !g.target.active() {
+	if g.attempt.BuildID != buildID || g.attempt.ClusterID != cluster || !g.target.activeUntil(g.deadline) {
 		return false
+	}
+	// The hold budget starts at the first completed result, never on a retry.
+	if g.polls == 0 {
+		if g.target.HoldFor <= 0 {
+			return false
+		}
+		g.deadline = time.Now().Add(g.target.HoldFor)
 	}
 	g.polls++
 	// Require a second poll to distinguish a sustained pause from a one-shot delay.
@@ -164,12 +175,19 @@ func (g *Gate) Hold(cluster string, buildID int64) bool {
 		if g.polls == 2 {
 			name = "held.json"
 		}
-		receipt := Receipt{Dispatch: g.attempt, IndexID: g.target.IndexID, PID: os.Getpid(), At: time.Now()}
+		receipt := Receipt{Dispatch: g.attempt, IndexID: g.target.IndexID, PID: os.Getpid(), At: time.Now(), HoldDeadline: g.deadline}
 		if err := write(filepath.Join(g.target.Dir, name), receipt); err != nil {
 			panic(err)
 		}
 	}
 	return true
+}
+
+// Hit exposes the worker's hold deadline once the first finished poll is masked.
+func (t Target) Hit() (Receipt, bool) {
+	var r Receipt
+	ok := read(filepath.Join(t.Dir, "hit.json"), &r)
+	return r, ok
 }
 
 func (t Target) Held() (Receipt, bool) {

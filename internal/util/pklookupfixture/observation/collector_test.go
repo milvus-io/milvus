@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package pklookup
+package observation
 
 import (
 	"bytes"
@@ -37,7 +37,7 @@ import (
 )
 
 func TestReadCollector(t *testing.T) {
-	var c readCollector
+	var c Collector
 	str := func(key, val string) *common.KeyValue {
 		return &common.KeyValue{Key: key, Value: &common.AnyValue{Value: &common.AnyValue_StringValue{StringValue: val}}}
 	}
@@ -80,8 +80,9 @@ func TestReadCollector(t *testing.T) {
 	_, err = c.await(ctx, id, 8)
 	require.ErrorIs(t, err, context.Canceled)
 	got, err := c.await(ctx, id, 7)
+	require.NoError(t, c.confirm(id, []int64{7}))
 	require.NoError(t, err)
-	require.Equal(t, observation{Node: 4, Segment: 7, Manifest: 3, Readable: 90, Returned: 2, Path: "system_reader"}, got)
+	require.Equal(t, Read{Node: 4, Segment: 7, Manifest: 3, Readable: 90, Returned: 2, Path: "system_reader"}, got)
 	// One request can read two sealed segments. A conflicting span for
 	// the already accepted segment in a later batch must still fail it.
 	sample.Attributes = []*common.KeyValue{num("segment_id", 8), str("pk_lookup.path", "system_reader")}
@@ -89,13 +90,13 @@ func TestReadCollector(t *testing.T) {
 	require.Empty(t, c.ambiguousReads())
 	sample.Attributes = []*common.KeyValue{num("segment_id", 7), num("manifest_version", 2), str("pk_lookup.path", "pk2offset")}
 	send()
-	require.Len(t, c.ambiguousReads()[id], 2)
+	require.Len(t, c.ambiguousReads()[id], 3)
 	_, err = c.await(ctx, id, 7)
 	require.ErrorContains(t, err, "ambiguous")
 }
 
 func TestReadCollectorRejectsInvalidBatch(t *testing.T) {
-	var c readCollector
+	var c Collector
 	w := httptest.NewRecorder()
 	c.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/", bytes.NewReader([]byte{0xff})))
 	require.Equal(t, http.StatusBadRequest, w.Code)
@@ -103,19 +104,20 @@ func TestReadCollectorRejectsInvalidBatch(t *testing.T) {
 }
 
 func TestHandoffRequiresStreamingEvidence(t *testing.T) {
-	c := readCollector{calls: map[string][]observation{
-		"sn":        {{Node: 5}},
+	sn := Read{Node: 5, Segment: 7, Returned: 3, Path: "growing_pk2offset"}
+	c := Collector{calls: map[string][]Read{
+		"sn":        {sn},
 		"qn":        {{Node: 4, Segment: 8, Manifest: 2, Path: "pk2offset"}},
-		"both":      {{Node: 5}, {Node: 4, Segment: 8, Manifest: 2, Path: "pk2offset"}},
-		"duplicate": {{Node: 5}, {Node: 5}},
+		"both":      {sn, {Node: 4, Segment: 8, Manifest: 2, Path: "pk2offset"}},
+		"duplicate": {sn, sn},
 	}}
-	require.True(t, c.fromStreamingOnly("sn", 5))
-	require.False(t, c.fromStreamingOnly("sn", 4))
+	require.True(t, c.FromStreamingOnly("sn", 5, 7, 3))
+	require.False(t, c.FromStreamingOnly("sn", 4, 7, 3))
 	for _, id := range []string{"absent", "qn", "both", "duplicate"} {
-		require.False(t, c.fromStreamingOnly(id, 5))
+		require.False(t, c.FromStreamingOnly(id, 5, 7, 3))
 	}
 	require.Empty(t, c.ambiguousReads())
-	c.calls["sn"] = append(c.calls["sn"], observation{Node: 4, Segment: 7})
+	c.calls["sn"] = append(c.calls["sn"], Read{Node: 4, Segment: 7})
 	require.Len(t, c.ambiguousReads()["sn"], 2)
 }
 
@@ -123,26 +125,26 @@ func TestHandoffRequiresBothSegments(t *testing.T) {
 	old := &milvuspb.QuerySegmentInfo{SegmentID: 7, State: commonpb.SegmentState_Sealed}
 	next := &milvuspb.QuerySegmentInfo{SegmentID: 8, State: commonpb.SegmentState_Growing}
 	ids := []int64{7, 8}
-	require.False(t, allSealed([]*milvuspb.QuerySegmentInfo{old, old}, ids))
-	require.False(t, allSealed([]*milvuspb.QuerySegmentInfo{old, next}, ids))
+	require.False(t, AllSealed([]*milvuspb.QuerySegmentInfo{old, old}, ids))
+	require.False(t, AllSealed([]*milvuspb.QuerySegmentInfo{old, next}, ids))
 	next.State = commonpb.SegmentState_Flushed
-	require.True(t, allSealed([]*milvuspb.QuerySegmentInfo{next, old}, ids))
+	require.True(t, AllSealed([]*milvuspb.QuerySegmentInfo{next, old}, ids))
 	next.IsSorted = true
-	require.False(t, allSealed([]*milvuspb.QuerySegmentInfo{old, next}, ids))
+	require.False(t, AllSealed([]*milvuspb.QuerySegmentInfo{old, next}, ids))
 }
 
 func TestReadCollectorDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var c readCollector
+		var c Collector
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 		defer cancel()
-		want := observation{Node: 4, Segment: 7, Manifest: 2, Returned: 1, Path: "system_reader"}
+		want := Read{Node: 4, Segment: 7, Manifest: 2, Returned: 1, Path: "system_reader"}
 		go func() {
 			// Deliver after the last 100ms tick but before the deadline.
 			time.Sleep(14990 * time.Millisecond)
 			c.mu.Lock()
 			defer c.mu.Unlock()
-			c.calls = map[string][]observation{"late": {want}}
+			c.calls = map[string][]Read{"late": {want}}
 		}()
 		time.Sleep(time.Millisecond) // Keep the final tick just past the deadline.
 		got, err := c.await(ctx, "late", 7)
@@ -153,26 +155,27 @@ func TestReadCollectorDeadline(t *testing.T) {
 
 func TestReadCollectorTracksBothSegments(t *testing.T) {
 	for _, duplicate := range []int64{7, 8} {
-		c := readCollector{calls: map[string][]observation{"q": {{Segment: 8}, {Segment: 7}}}}
+		c := Collector{calls: map[string][]Read{"q": {{Segment: 8}, {Segment: 7}}}}
 		for _, segment := range []int64{7, 8} {
 			_, err := c.await(t.Context(), "q", segment)
 			require.NoError(t, err)
 		}
+		require.NoError(t, c.confirm("q", []int64{7, 8}))
 		require.Empty(t, c.ambiguousReads())
-		c.calls["q"] = append(c.calls["q"], observation{Segment: duplicate})
-		require.Len(t, c.ambiguousReads()["q"], 2)
+		c.calls["q"] = append(c.calls["q"], Read{Segment: duplicate})
+		require.Len(t, c.ambiguousReads()["q"], 3)
 	}
 }
 
 func TestReadCollectorRequiresBothReadersOnOneTrace(t *testing.T) {
-	old := observation{Node: 4, Segment: 7, Manifest: 3, Returned: 1, Path: "system_reader"}
-	next := observation{Node: 4, Segment: 8, Manifest: 2, Returned: 1, Path: "system_reader"}
-	want := []observation{old, next}
+	old := Read{Node: 4, Segment: 7, Manifest: 3, Returned: 1, Path: "system_reader"}
+	next := Read{Node: 4, Segment: 8, Manifest: 2, Returned: 1, Path: "system_reader"}
+	want := []Read{old, next}
 	badOld, badNext := old, next
 	badOld.Path, badNext.Path = "pk2offset", "pk2offset"
 	pending := badOld
 	pending.Manifest--
-	c := readCollector{calls: map[string][]observation{
+	c := Collector{calls: map[string][]Read{
 		"first":     {old, badNext},
 		"second":    {badOld, next},
 		"mixed":     {pending, badNext},
@@ -183,31 +186,64 @@ func TestReadCollectorRequiresBothReadersOnOneTrace(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel() // Only use observations already available for this trace.
 	for _, trace := range []string{"first", "second", "mixed"} {
-		_, _, err := c.awaitProbe(ctx, trace, want, true)
+		_, _, err := c.AwaitProbe(ctx, trace, want, true)
 		require.ErrorContains(t, err, trace)
 	}
-	_, _, err := c.awaitProbe(ctx, "partial", want, true)
+	_, _, err := c.AwaitProbe(ctx, "partial", want, true)
 	require.ErrorIs(t, err, context.Canceled)
 
-	_, ready, err := c.awaitProbe(ctx, "held", []observation{pending, next}, true)
+	_, ready, err := c.AwaitProbe(ctx, "held", []Read{pending, next}, true)
 	require.NoError(t, err)
 	require.True(t, ready)
-	_, ready, err = c.awaitProbe(ctx, "held", want, true)
+	_, ready, err = c.AwaitProbe(ctx, "held", want, true)
 	require.NoError(t, err)
 	require.False(t, ready)
-	_, _, err = c.awaitProbe(ctx, "held", want, false)
+	_, _, err = c.AwaitProbe(ctx, "held", want, false)
 	require.Error(t, err) // Reload requires both published readers immediately.
-	got, ready, err := c.awaitProbe(ctx, "published", want, false)
+	got, ready, err := c.AwaitProbe(ctx, "published", want, false)
 	require.NoError(t, err)
 	require.True(t, ready)
 	require.Equal(t, want, got)
-	for _, wrong := range []observation{
+	for _, wrong := range []Read{
 		{Node: 5, Segment: 8, Manifest: 2, Returned: 1, Path: "system_reader"},
 		{Node: 4, Segment: 8, Manifest: 1, Returned: 1, Path: "system_reader"},
 		{Node: 4, Segment: 8, Manifest: 2, Returned: 2, Path: "system_reader"},
 	} {
-		c.calls["wrong"] = []observation{old, wrong}
-		_, _, err := c.awaitProbe(ctx, "wrong", want, true)
+		c.calls["wrong"] = []Read{old, wrong}
+		_, _, err := c.AwaitProbe(ctx, "wrong", want, true)
+		require.Error(t, err)
+	}
+}
+
+func TestUnexpectedSegment(t *testing.T) {
+	want := []Read{{Node: 4, Segment: 7, Returned: 1, Manifest: 1, Path: "pk2offset"}, {Node: 4, Segment: 8, Returned: 1, Manifest: 2, Path: "system_reader"}}
+	for _, extra := range []Read{{Node: 4, Segment: 999, Manifest: 1, Returned: 1, Path: "pk2offset"}, {Node: 5, Segment: 999, Returned: 1, Path: "growing_pk2offset"}} {
+		c := Collector{calls: map[string][]Read{"early": append([]Read{extra}, want...), "late": want}}
+		_, _, err := c.AwaitProbe(t.Context(), "early", want, false)
+		require.ErrorContains(t, err, "unexpected reads")
+		_, ready, err := c.AwaitProbe(t.Context(), "late", want, false)
+		require.NoError(t, err)
+		require.True(t, ready)
+		empty := extra
+		empty.Returned = 0
+		c.calls["late"] = append(c.calls["late"], empty)
+		require.Empty(t, c.ambiguousReads())
+		c.calls["late"] = append(c.calls["late"], extra)
+		require.Contains(t, c.ambiguousReads(), "late")
+	}
+}
+
+func TestGrowingIdentity(t *testing.T) {
+	sn := Read{Node: 5, Segment: 7, Returned: 3, Path: "growing_pk2offset"}
+	c := Collector{calls: map[string][]Read{"g": {sn}}}
+	got, err := c.AwaitGrowing(t.Context(), "g", 5, 3)
+	require.NoError(t, err)
+	require.Equal(t, sn, got)
+	require.False(t, c.FromStreamingOnly("g", 5, 8, 3))
+	require.False(t, c.FromStreamingOnly("g", 5, 7, 2))
+	for _, wrong := range []Read{{Node: 5}, {Node: 5, Segment: 7, Returned: 3, Path: "pk2offset"}, {Node: 4, Segment: 7, Returned: 3, Path: "growing_pk2offset"}} {
+		c.calls["wrong"] = []Read{wrong}
+		_, err = c.AwaitGrowing(t.Context(), "wrong", 5, 3)
 		require.Error(t, err)
 	}
 }

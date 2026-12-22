@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/util/pklookupfixture"
+	"github.com/milvus-io/milvus/internal/util/pklookupfixture/observation"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -48,7 +49,7 @@ type dispatchSuite struct {
 	integration.MiniClusterSuite
 	root   string
 	config map[string]string
-	reads  readCollector
+	reads  observation.Collector
 }
 
 func TestPKLookupBasic(t *testing.T) { suite.Run(t, new(dispatchSuite)) }
@@ -85,7 +86,7 @@ func (s *dispatchSuite) SetupSuite() {
 	// view during linear handoff, including after the second flush.
 	s.WithMilvusConfig("queryView.handoffPolicy.type", "immediate")
 	s.WithMilvusConfig("trace.exporter", "otlp")
-	s.WithMilvusConfig("trace.otlp.endpoint", s.reads.serve(s.T()))
+	s.WithMilvusConfig("trace.otlp.endpoint", s.reads.Serve(s.T()))
 	s.WithMilvusConfig("trace.otlp.method", "http")
 	s.WithMilvusConfig("trace.otlp.secure", "false")
 	s.WithMilvusConfig("trace.sampleFraction", "1")
@@ -108,9 +109,16 @@ type dispatchCase struct {
 	mutation, baseline bool
 }
 
+func remaining(ctx context.Context, maxWait time.Duration) time.Duration {
+	if deadline, ok := ctx.Deadline(); ok {
+		return min(maxWait, time.Until(deadline))
+	}
+	return maxWait
+}
+
 func (s *dispatchSuite) runCase(tc dispatchCase) {
 	rows, withUser, holdUser := tc.rows, tc.withUser, tc.holdUser
-	ctx, cancel := context.WithTimeout(s.T().Context(), 4*time.Minute)
+	ctx, cancel := context.WithTimeout(s.T().Context(), 6*time.Minute)
 	defer cancel()
 	c := s.Cluster.MilvusClient
 	name := "lookup_" + funcutil.GenRandomStr()
@@ -159,7 +167,7 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 	target := pklookupfixture.Target{
 		Dir: dir, CollectionID: desc.GetCollectionID(), FieldID: pk, IndexID: selected,
 		WorkerID: workers[0].GetNodeID(), PID: workers[0].PID(),
-		Deadline: time.Now().Add(2 * time.Minute),
+		BindDeadline: time.Now().Add(2 * time.Minute), HoldFor: 3 * time.Minute,
 	}
 	path := filepath.Join(s.root, "active.json")
 	if tc.baseline {
@@ -198,7 +206,7 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 	s.Require().NoError(merr.CheckRPCCall(inserted, err))
 	s.Require().EqualValues(rows, inserted.GetInsertCnt())
 	if tc.read != nil {
-		s.queryRows(ctx, name, tc.read, fullReadLimit)
+		s.verifyGrowing(ctx, name, tc.read)
 		if tc.mutation {
 			s.checkFilters(ctx, name, tc.read)
 		}
@@ -215,13 +223,13 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 	case 1:
 		ids = []int64{30}
 	case 3:
-		ids = []int64{10, 20, 30}
+		ids = reader.orderedIDs()
 	}
 	if tc.baseline {
 		original := s.waitLookup(ctx, name, pk, 0)
 		s.verifyRead(ctx, name, tc.read, original, "Baseline", "system_reader")
 		if tc.mutation {
-			s.exerciseMutation(ctx, name, pk, tc.read, original, nil, nil)
+			s.exerciseMutation(ctx, ctx, name, pk, tc.read, original, nil, nil)
 		} else {
 			data := s.verifyL1(ctx, reader, pk, original, ids, nil)
 			s.verifyStaticReload(ctx, name, reader, pk, original, ids, data)
@@ -230,12 +238,21 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 	}
 	var hit pklookupfixture.Receipt
 	s.Require().Eventually(func() bool {
-		receipt, ok := target.Held()
-		if ok {
-			hit = receipt
-		}
+		var ok bool
+		hit, ok = target.Hit()
 		return ok
-	}, 90*time.Second, 100*time.Millisecond, "no repeated masked poll for target %+v", target)
+	}, time.Until(target.BindDeadline), 100*time.Millisecond, "no first masked result for %+v", target)
+	heldCtx, stopHold := context.WithDeadline(ctx, hit.HoldDeadline)
+	defer stopHold()
+	s.Require().Eventually(func() bool {
+		second, ok := target.Held()
+		return ok && second.Dispatch == hit.Dispatch && second.HoldDeadline.Equal(hit.HoldDeadline)
+	}, remaining(heldCtx, 30*time.Second), 100*time.Millisecond, "no repeated masked poll for %+v", hit)
+	defer func() {
+		if s.T().Failed() {
+			s.T().Logf("build=%d segment=%d hold deadline=%s remaining=%s", hit.BuildID, hit.SegmentID, hit.HoldDeadline, time.Until(hit.HoldDeadline))
+		}
+	}()
 	s.T().Logf("masked index dispatch: %+v, config: %v", hit, target.Config())
 	s.Require().Equal(s.config, target.Config())
 	s.Require().Equal(target.CollectionID, hit.CollectionID)
@@ -261,7 +278,7 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 		}
 		peerBuild = peer.GetBuildId()
 		return true
-	}, 20*time.Second, 200*time.Millisecond, "peer index did not finish independently")
+	}, remaining(heldCtx, 20*time.Second), 200*time.Millisecond, "peer index did not finish independently")
 	before := s.segment(name, hit.SegmentID)
 	s.Require().NotNil(before)
 	s.Require().Equal(storagecommon.StorageV3, before.GetStorageVersion())
@@ -276,17 +293,17 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 		s.Require().Equal(pk, summary(before, other).GetFieldId())
 	}
 	if tc.read != nil {
-		s.verifyRead(ctx, name, tc.read, before, "F", "pk2offset")
+		s.verifyRead(heldCtx, name, tc.read, before, "F", "pk2offset")
 		current := s.segment(name, hit.SegmentID)
 		s.Require().NotNil(current)
 		s.Require().Nil(summary(current, selected))
 	}
 	if tc.mutation {
-		s.exerciseMutation(ctx, name, pk, tc.read, before, &target, &hit)
+		s.exerciseMutation(ctx, heldCtx, name, pk, tc.read, before, &target, &hit)
 		return
 	}
-	initial := s.verifyL1(ctx, reader, pk, before, ids, &hit, userID)
-	s.Require().True(time.Now().Before(target.Deadline), "expired before manual release")
+	initial := s.verifyL1(heldCtx, reader, pk, before, ids, &hit, userID)
+	s.Require().NoError(heldCtx.Err(), "expired before manual release")
 	s.Require().NoError(target.Release())
 	s.Require().Eventually(func() bool {
 		return summary(s.segment(name, hit.SegmentID), selected).GetHasArtifact()
@@ -303,10 +320,11 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 	s.Require().Equal(hit.IndexVersion, got.GetIndexVersion())
 	s.Require().Equal(common.PKIndexTypeSTLSort, got.GetIndexType())
 	s.Require().Greater(manifestVersion(after), manifestVersion(before))
-	s.Require().Equal(initial, s.verifyL1(ctx, reader, pk, after, ids, nil, userID))
+	published := s.verifyL1(ctx, reader, pk, after, ids, nil, userID)
+	s.verifyPublication(initial, published, selected)
 	if tc.read != nil {
 		s.verifyRead(ctx, name, tc.read, after, "I", "system_reader")
-		s.verifyStaticReload(ctx, name, reader, pk, after, ids, initial)
+		s.verifyStaticReload(ctx, name, reader, pk, after, ids, published)
 	}
 	if withUser {
 		s.Require().Equal(peerBuild, summary(after, other).GetBuildId())

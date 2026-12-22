@@ -14,15 +14,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package pklookup
+package observation
 
 import (
 	"context"
 	"encoding/hex"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -33,29 +33,25 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // Collect only completed Find Limit Pk calls. A trace ID belongs to one
 // request and cannot be reused by later probes, even across Release/Load.
-type observation struct {
+type Read struct {
 	Node, Segment, Manifest, Readable, Returned int64
 	Path                                        string
 }
 
-type probeKey struct {
-	trace   string
-	segment int64 // Zero requires a streaming-only retry to remain the sole call.
-}
-
-type readCollector struct {
+type Collector struct {
 	mu             sync.Mutex
-	calls          map[string][]observation
-	checked        map[probeKey]struct{}
+	calls          map[string][]Read
+	checked        map[string][]int64
 	batches, spans int
 	lastError      error
 }
 
-func (c *readCollector) serve(t *testing.T) string {
+func (c *Collector) Serve(t *testing.T) string {
 	srv := httptest.NewServer(c)
 	// Suite cleanup runs after MiniCluster teardown. Drain pending HTTP
 	// handlers before checking for spans delivered in a later OTLP batch.
@@ -69,7 +65,7 @@ func (c *readCollector) serve(t *testing.T) string {
 }
 
 // Native OTLP/HTTP posts to the endpoint root and Go adds /v1/traces.
-func (c *readCollector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (c *Collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var data collector.ExportTraceServiceRequest
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<20))
 	if err == nil {
@@ -98,9 +94,9 @@ func (c *readCollector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				a := span.GetAttributes()
 				key := hex.EncodeToString(span.GetTraceId())
 				if c.calls == nil {
-					c.calls = make(map[string][]observation)
+					c.calls = make(map[string][]Read)
 				}
-				c.calls[key] = append(c.calls[key], observation{
+				c.calls[key] = append(c.calls[key], Read{
 					Node: node, Segment: attr(a, "segment_id").GetIntValue(),
 					Manifest: attr(a, "manifest_version").GetIntValue(),
 					Readable: attr(a, "readable_version").GetIntValue(),
@@ -125,8 +121,8 @@ func attr(values []*common.KeyValue, key string) *common.AnyValue {
 
 // Each probe uses a fresh trace ID. Other sealed segments can legitimately
 // contribute to the same query. A streaming-only retry permits no other calls.
-func (c *readCollector) matchesLocked(trace string, segment int64) []observation {
-	var matches []observation
+func (c *Collector) matchesLocked(trace string, segment int64) []Read {
+	var matches []Read
 	for _, v := range c.calls[trace] {
 		if segment == 0 || v.Segment == segment {
 			matches = append(matches, v)
@@ -135,26 +131,48 @@ func (c *readCollector) matchesLocked(trace string, segment int64) []observation
 	return matches
 }
 
-func (c *readCollector) rememberLocked(trace string, segment int64) {
-	if c.checked == nil {
-		c.checked = make(map[probeKey]struct{})
+// Only zero-row probes may come from outside the expected sealed view.
+// A growing-only request (segment wildcard 0) must have exactly one call.
+func (c *Collector) validLocked(trace string, segments []int64) bool {
+	for _, id := range segments {
+		if len(c.matchesLocked(trace, id)) != 1 {
+			return false
+		}
 	}
-	c.checked[probeKey{trace: trace, segment: segment}] = struct{}{}
+	for _, call := range c.calls[trace] {
+		if call.Returned > 0 && !slices.Contains(segments, 0) && !slices.Contains(segments, call.Segment) {
+			return false
+		}
+	}
+	return len(segments) > 0
 }
 
-func (c *readCollector) ambiguousReads() map[string][]observation {
+func (c *Collector) confirm(trace string, segments []int64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	bad := make(map[string][]observation)
-	for key := range c.checked {
-		if matches := c.matchesLocked(key.trace, key.segment); len(matches) != 1 {
-			bad[key.trace] = append(bad[key.trace], matches...)
+	if !c.validLocked(trace, segments) {
+		return merr.WrapErrServiceInternalMsg("unexpected reads for trace %s segments %v: %+v", trace, segments, c.calls[trace])
+	}
+	if c.checked == nil {
+		c.checked = make(map[string][]int64)
+	}
+	c.checked[trace] = segments
+	return nil
+}
+
+func (c *Collector) ambiguousReads() map[string][]Read {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	bad := make(map[string][]Read)
+	for trace, segments := range c.checked {
+		if !c.validLocked(trace, segments) {
+			bad[trace] = c.calls[trace]
 		}
 	}
 	return bad
 }
 
-func (c *readCollector) await(ctx context.Context, trace string, segment int64) (observation, error) {
+func (c *Collector) await(ctx context.Context, trace string, segment int64) (Read, error) {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -164,16 +182,16 @@ func (c *readCollector) await(ctx context.Context, trace string, segment int64) 
 		case 0:
 			if err := ctx.Err(); err != nil {
 				defer c.mu.Unlock()
-				return observation{}, fmt.Errorf("missing Find Limit Pk for trace %s segment %d: %w (batches=%d native spans=%d decode error=%v observed=%v)", trace, segment, err, c.batches, c.spans, c.lastError, c.calls[trace])
+				return Read{}, merr.Wrapf(err, "missing Find Limit Pk for trace %s segment %d (batches=%d native spans=%d decode error=%v observed=%v)", trace, segment, c.batches, c.spans, c.lastError, c.calls[trace])
 			}
 			c.mu.Unlock()
 		case 1:
-			c.rememberLocked(trace, segment)
+
 			c.mu.Unlock()
 			return matches[0], nil
 		default:
 			c.mu.Unlock()
-			return observation{}, fmt.Errorf("ambiguous reads for %s: %v", trace, matches)
+			return Read{}, merr.WrapErrServiceInternalMsg("ambiguous reads for %s: %v", trace, matches)
 		}
 		select {
 		case <-ctx.Done():
@@ -185,14 +203,16 @@ func (c *readCollector) await(ctx context.Context, trace string, segment int64) 
 
 // All segments must match on one request. An older fallback may require a
 // fresh query, but it must never hide an invalid result on another segment.
-func (c *readCollector) awaitProbe(ctx context.Context, trace string, want []observation, allowOlder bool) ([]observation, bool, error) {
-	got := make([]observation, 0, len(want))
+func (c *Collector) AwaitProbe(ctx context.Context, trace string, want []Read, allowOlder bool) ([]Read, bool, error) {
+	got := make([]Read, 0, len(want))
+	ids := make([]int64, 0, len(want))
 	ready := true
 	for _, expected := range want {
 		obs, err := c.await(ctx, trace, expected.Segment)
 		if err != nil {
 			return nil, false, err
 		}
+		ids = append(ids, expected.Segment)
 		got = append(got, obs)
 		if obs.Node == expected.Node && obs.Returned == expected.Returned {
 			if obs.Path == expected.Path && obs.Manifest == expected.Manifest {
@@ -203,24 +223,41 @@ func (c *readCollector) awaitProbe(ctx context.Context, trace string, want []obs
 				continue
 			}
 		}
-		return nil, false, fmt.Errorf("trace %s: expected %+v, observed %+v", trace, expected, obs)
+		return nil, false, merr.WrapErrServiceInternalMsg("trace %s: expected %+v, observed %+v", trace, expected, obs)
+	}
+	if err := c.confirm(trace, ids); err != nil {
+		return nil, false, err
 	}
 	return got, ready, nil
 }
 
-func (c *readCollector) fromStreamingOnly(trace string, node int64) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	calls := c.calls[trace]
-	if node <= 0 || len(calls) != 1 || calls[0] != (observation{Node: node}) {
-		return false
+// AwaitGrowing identifies the original segment before Flush assigns a sealed view.
+func (c *Collector) AwaitGrowing(ctx context.Context, trace string, node, rows int64) (Read, error) {
+	call, err := c.await(ctx, trace, 0)
+	if err != nil {
+		return Read{}, err
 	}
-	c.rememberLocked(trace, 0)
-	return true
+	if !growing(call, node, call.Segment, rows) {
+		return Read{}, merr.WrapErrServiceInternalMsg("expected growing read on SN %d rows %d for trace %s, got %+v", node, rows, trace, call)
+	}
+	return call, c.confirm(trace, []int64{0})
+}
+
+func growing(call Read, node, segment, rows int64) bool {
+	return node > 0 && segment > 0 && rows > 0 && call == (Read{Node: node, Segment: segment, Returned: rows, Path: "growing_pk2offset"})
+}
+
+// FromStreamingOnly allows a retry only for the same segment and native row count.
+func (c *Collector) FromStreamingOnly(trace string, node, segment, rows int64) bool {
+	c.mu.Lock()
+	calls := c.calls[trace]
+	ok := len(calls) == 1 && growing(calls[0], node, segment, rows)
+	c.mu.Unlock()
+	return ok && c.confirm(trace, []int64{0}) == nil
 }
 
 // This is only a readiness check. The trace must still prove the actual reader.
-func allSealed(infos []*milvuspb.QuerySegmentInfo, expected []int64) bool {
+func AllSealed(infos []*milvuspb.QuerySegmentInfo, expected []int64) bool {
 	for _, id := range expected {
 		ready := false
 		for _, q := range infos {

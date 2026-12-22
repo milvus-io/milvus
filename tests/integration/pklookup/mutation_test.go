@@ -22,11 +22,14 @@ import (
 	"strconv"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/pklookupfixture"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/tests/integration"
 )
@@ -82,6 +85,14 @@ func (s *dispatchSuite) checkFilters(ctx context.Context, name string, r *readCa
 	search := func(id int64, color string, want int64) {
 		expr := r.predicate(id) + fmt.Sprintf(" and color == %q", color)
 		req := integration.ConstructSearchRequestWithConsistencyLevel("", name, expr, integration.FloatVecField, schemapb.DataType_FloatVector, []string{"token", "revision", "color"}, "L2", map[string]any{}, 1, 8, 5, -1, false, commonpb.ConsistencyLevel_Strong)
+		// Query the exact expected vector, including the upserted version.
+		vectorID := id
+		if color == "blue" {
+			vectorID = 110
+		}
+		payload, err := proto.Marshal(funcutil.Float32VectorsToPlaceholderGroup([][]float32{vector(vectorID)}))
+		s.Require().NoError(err)
+		req.SearchInput = &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: payload}
 		res, err := c.Search(ctx, req)
 		s.Require().NoError(merr.CheckRPCCall(res, err), expr)
 		out := res.GetResults()
@@ -93,6 +104,7 @@ func (s *dispatchSuite) checkFilters(ctx context.Context, name string, r *readCa
 		if want == 0 {
 			return
 		}
+		s.Require().InDelta(0, out.GetScores()[0], 1e-5, expr)
 		if r.pk == schemapb.DataType_Int64 {
 			s.Require().Equal([]int64{id}, ints)
 		} else {
@@ -164,26 +176,27 @@ func (s *dispatchSuite) waitLookup(ctx context.Context, name string, pk, exclude
 			}
 		}
 		return false
-	}, time.Minute, 200*time.Millisecond, "missing published L1 lookup in %s excluding %d", name, exclude)
+	}, remaining(ctx, time.Minute), 200*time.Millisecond, "missing published L1 lookup in %s excluding %d", name, exclude)
 	return match
 }
 
-func (s *dispatchSuite) exerciseMutation(ctx context.Context, name string, pk int64, r *readCase, before *datapb.SegmentInfo, target *pklookupfixture.Target, hit *pklookupfixture.Receipt) {
+func (s *dispatchSuite) exerciseMutation(ctx, heldCtx context.Context, name string, pk int64, r *readCase, before *datapb.SegmentInfo, target *pklookupfixture.Target, hit *pklookupfixture.Receipt) {
 	id := before.GetID()
-	initial := s.verifyL1(ctx, r, pk, before, []int64{10, 20, 30}, hit)
-	times := s.mutate(ctx, name, r)
-	live, deltas := s.checkDeltas(ctx, name, r, before.GetCollectionID(), times)
+	initial := s.verifyL1(heldCtx, r, pk, before, []int64{10, 20, 30}, hit)
+	times := s.mutate(heldCtx, name, r)
+	live, deltas := s.checkDeltas(heldCtx, name, r, before.GetCollectionID(), times)
 	s.Require().Equal(before.GetManifestPath(), live[id].GetManifestPath())
 	// The old segment alone can still be reported while the second flush is
 	// changing the shard view. Wait for both IDs in one coordinator response.
 	// The new lookup must publish independently of the held build.
-	next := s.waitLookup(ctx, name, pk, id)
+	next := s.waitLookup(heldCtx, name, pk, id)
 	s.Require().Contains(live, next.GetID())
+	replacementBefore := s.verifyL1(heldCtx, r, pk, next, []int64{10}, nil)
 	if target != nil {
-		s.verifyRead(ctx, name, r, before, "F", "pk2offset", next)
-		s.checkFilters(ctx, name, r)
-		s.Require().Equal(initial, s.verifyL1(ctx, r, pk, s.segment(name, id), []int64{10, 20, 30}, hit))
-		s.Require().True(time.Now().Before(target.Deadline))
+		s.verifyRead(heldCtx, name, r, before, "F", "pk2offset", next)
+		s.checkFilters(heldCtx, name, r)
+		s.Require().Equal(initial, s.verifyL1(heldCtx, r, pk, s.segment(name, id), []int64{10, 20, 30}, hit))
+		s.Require().NoError(heldCtx.Err(), "expired before manual release")
 		s.Require().NoError(target.Release())
 		s.Require().Eventually(func() bool { return summary(s.segment(name, id), -pk).GetHasArtifact() }, time.Minute, 200*time.Millisecond)
 	}
@@ -208,7 +221,12 @@ func (s *dispatchSuite) exerciseMutation(ctx context.Context, name string, pk in
 		s.checkFilters(ctx, name, r)
 		snapshot := s.verifyMutationStorage(ctx, name, r, pk, old, next, times)
 		s.Require().Equal(deltas, snapshot.deletes)
-		s.Require().Equal(initial, snapshot.original, "publishing lookup changed data or stats")
+		s.Require().Equal(replacementBefore, snapshot.replacement, "publishing original lookup changed replacement objects")
+		if hit != nil {
+			s.verifyPublication(initial, snapshot.original, hit.IndexID)
+		} else {
+			s.Require().Equal(initial, snapshot.original)
+		}
 		if phase == "Reload" {
 			s.Require().Equal(persisted, snapshot)
 		} else {

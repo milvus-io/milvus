@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/pklookupfixture/observation"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -47,12 +48,17 @@ func (s *dispatchSuite) runReads(baseline bool) {
 			})
 		}
 	}
+	s.Run("VarChar_lexical", func() {
+		s.runCase(dispatchCase{rows: 3, baseline: baseline, read: &readCase{pk: schemapb.DataType_VarChar, rows: 3, lexical: true}})
+	})
 }
 
 type readCase struct {
-	pk    schemapb.DataType
-	rows  int
-	stage mutationStage
+	lexical   bool
+	growingID int64
+	pk        schemapb.DataType
+	rows      int
+	stage     mutationStage
 }
 
 func varchar(name string) *schemapb.FieldSchema {
@@ -83,8 +89,24 @@ func vector(key int64) []float32 {
 	return []float32{v, -v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6}
 }
 
+func (r *readCase) orderedIDs() []int64 {
+	if r.lexical {
+		return []int64{100, 2, 20}
+	}
+	if r.rows == 1 {
+		return []int64{30}
+	}
+	if r.stage == deleted {
+		return []int64{10, 30}
+	}
+	return []int64{10, 20, 30}
+}
+
 func (r *readCase) fields() []*schemapb.FieldData {
 	ids := []int64{30, 10, 20}[:r.rows]
+	if r.lexical {
+		ids = []int64{20, 2, 100}
+	}
 	keys := integration.NewInt64FieldData("pk", r.rows)
 	copy(keys.GetScalars().GetLongData().Data, ids)
 	if r.pk == schemapb.DataType_VarChar {
@@ -145,13 +167,7 @@ func (s *dispatchSuite) queryRows(ctx context.Context, name string, r *readCase,
 	for _, f := range res.GetFieldsData() {
 		fields[f.GetFieldName()] = f
 	}
-	ids := []int64{10, 20, 30}
-	if r.stage == deleted {
-		ids = []int64{10, 30}
-	}
-	if r.rows == 1 {
-		ids = []int64{30}
-	}
+	ids := r.orderedIDs()
 	ids = ids[:min(limit, len(ids))]
 	var tokens, revs []int64
 	var keys, colors []string
@@ -167,7 +183,7 @@ func (s *dispatchSuite) queryRows(ctx context.Context, name string, r *readCase,
 		}
 		tokens = append(tokens, id*101)
 		revs = append(revs, 1)
-		if id == 30 {
+		if id == 30 || (r.lexical && id == 20) {
 			colors = append(colors, "green")
 		} else {
 			colors = append(colors, "red")
@@ -186,11 +202,28 @@ func (s *dispatchSuite) queryRows(ctx context.Context, name string, r *readCase,
 	return trace
 }
 
+func (s *dispatchSuite) verifyGrowing(ctx context.Context, name string, r *readCase) {
+	streams := s.Cluster.GetAllStreamingNodes()
+	s.Require().Len(streams, 1)
+	trace := s.queryRows(ctx, name, r, fullReadLimit)
+	wait, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	got, err := s.reads.AwaitGrowing(wait, trace, streams[0].GetNodeID(), int64(r.rows))
+	s.Require().NoError(err)
+	r.growingID = got.Segment
+	if meta := s.segment(name, got.Segment); meta != nil {
+		s.T().Logf("G original segment=%d DataCoord dataVersion=%d", got.Segment, meta.GetDataVersion())
+	}
+	s.T().Logf("G trace=%s limit=%d FindFirstN=[%+v]", trace, fullReadLimit, got)
+}
+
 func (s *dispatchSuite) verifyRead(ctx context.Context, name string, r *readCase, seg *datapb.SegmentInfo, phase, path string, peers ...*datapb.SegmentInfo) {
+	s.Require().Equal(r.growingID, seg.GetID(), "original growing segment replaced before %s", phase)
+	s.T().Logf("%s original segment=%d DataCoord dataVersion=%d manifest=%d", phase, seg.GetID(), seg.GetDataVersion(), manifestVersion(seg))
 	nodes := s.Cluster.GetAllQueryNodes()
 	s.Require().Len(nodes, 1)
 	var ids []int64
-	var want []observation
+	var want []observation.Read
 	for i, current := range append([]*datapb.SegmentInfo{seg}, peers...) {
 		manifest, err := storagev2.ParseManifestPath(current.GetManifestPath())
 		s.Require().NoError(err)
@@ -206,41 +239,43 @@ func (s *dispatchSuite) verifyRead(ctx context.Context, name string, r *readCase
 			rows = 1
 		}
 		ids = append(ids, current.GetID())
-		want = append(want, observation{
+		want = append(want, observation.Read{
 			Node: nodes[0].GetNodeID(), Segment: current.GetID(),
 			Manifest: manifest.ManifestVersion, Path: reader, Returned: rows,
 		})
 	}
 	s.Require().Eventually(func() bool {
 		info, err := s.Cluster.MilvusClient.GetQuerySegmentInfo(ctx, &milvuspb.GetQuerySegmentInfoRequest{CollectionName: name})
-		return merr.CheckRPCCall(info, err) == nil && allSealed(info.GetInfos(), ids)
-	}, 45*time.Second, 300*time.Millisecond, "unsorted segments %v unavailable for %s", ids, phase)
+		return merr.CheckRPCCall(info, err) == nil && observation.AllSealed(info.GetInfos(), ids)
+	}, remaining(ctx, 45*time.Second), 300*time.Millisecond, "unsorted segments %v unavailable for %s", ids, phase)
 	s.verifyProbe(ctx, name, r, phase, want, fullReadLimit)
 	if r.rows == 3 && r.stage == originalRows {
-		// Check native truncation before Proxy reduction as well as keys 10 and 20.
+		// Check native truncation before Proxy reduction as well as the first two ordered keys.
 		want[0].Returned = 2
 		s.verifyProbe(ctx, name, r, phase, want, 2)
 	}
 }
 
-func (s *dispatchSuite) verifyProbe(ctx context.Context, name string, r *readCase, phase string, want []observation, limit int) {
+func (s *dispatchSuite) verifyProbe(ctx context.Context, name string, r *readCase, phase string, want []observation.Read, limit int) {
 	streams := s.Cluster.GetAllStreamingNodes()
 	s.Require().Len(streams, 1)
-	deadline := time.Now().Add(time.Minute)
+	ctx, cancelProbe := context.WithTimeout(ctx, time.Minute)
+	defer cancelProbe()
+	deadline, _ := ctx.Deadline()
 	for {
 		trace := s.queryRows(ctx, name, r, limit)
 		wait, cancel := context.WithTimeout(ctx, 15*time.Second)
-		got, ready, err := s.reads.awaitProbe(wait, trace, want, phase != "Reload")
+		got, ready, err := s.reads.AwaitProbe(wait, trace, want, phase != "Reload")
 		cancel()
 		// A single growing segment can still serve the initial query during
 		// propagation. Never retry a missing segment on a two-segment probe.
 		if err != nil && len(want) == 1 && (phase == "F" || phase == "Baseline") && time.Now().Before(deadline) &&
-			s.reads.fromStreamingOnly(trace, streams[0].GetNodeID()) {
+			s.reads.FromStreamingOnly(trace, streams[0].GetNodeID(), want[0].Segment, want[0].Returned) {
 			s.T().Logf("handoff trace=%s SN=%d rows verified, waiting for sealed read", trace, streams[0].GetNodeID())
 			continue
 		}
-		s.Require().NoError(err)
-		s.T().Logf("%s trace=%s limit=%d FindFirstN=%+v", phase, trace, limit, got)
+		s.Require().NoError(err, "phase=%s limit=%d trace=%s expected=%+v", phase, limit, trace, want)
+		s.T().Logf("%s trace=%s limit=%d FindFirstN=%+v ready=%t", phase, trace, limit, got, ready)
 		if ready {
 			return
 		}

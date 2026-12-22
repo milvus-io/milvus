@@ -32,7 +32,7 @@ import (
 
 func setup(t *testing.T) (Target, string, *workerpb.CreateJobRequest) {
 	t.Helper()
-	target := Target{Dir: t.TempDir(), CollectionID: 1, FieldID: 100, SegmentID: 5, IndexID: -100, WorkerID: 8, PID: os.Getpid(), Deadline: time.Now().Add(time.Minute)}
+	target := Target{Dir: t.TempDir(), CollectionID: 1, FieldID: 100, SegmentID: 5, IndexID: -100, WorkerID: 8, PID: os.Getpid(), BindDeadline: time.Now().Add(time.Minute), HoldFor: time.Minute}
 	req := &workerpb.CreateJobRequest{ClusterID: "test", CollectionID: 1, FieldID: 100, SegmentID: 5, BuildID: 42, IndexVersion: 3}
 	path := filepath.Join(target.Dir, "active.json")
 	require.NoError(t, target.Arm(path))
@@ -186,4 +186,34 @@ func TestUnconfirmedDispatchDoesNotFollowRetry(t *testing.T) {
 	require.False(t, g.Hold(req.ClusterID, req.BuildID))
 	_, ok := target.Held()
 	require.False(t, ok)
+}
+
+func TestHoldBudgetStartsOnceAtFirstPoll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		target, path, req := setup(t)
+		var g Gate
+		Bind(path, req, target.IndexID, target.WorkerID, nil)
+		g.Accept(path, req, target.WorkerID)
+		time.Sleep(55 * time.Second)
+		start := time.Now()
+		require.True(t, g.Hold(req.ClusterID, req.BuildID))
+		time.Sleep(50 * time.Second)
+		require.True(t, g.Hold(req.ClusterID, req.BuildID))
+		receipt, ok := target.Held()
+		require.True(t, ok)
+		require.True(t, start.Add(target.HoldFor).Equal(receipt.HoldDeadline))
+		time.Sleep(10 * time.Second)
+		require.False(t, g.Hold(req.ClusterID, req.BuildID))
+	})
+}
+
+func TestExpiredBindingCannotStartHold(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		target, path, req := setup(t)
+		var g Gate
+		Bind(path, req, target.IndexID, target.WorkerID, nil)
+		g.Accept(path, req, target.WorkerID)
+		time.Sleep(time.Minute)
+		require.False(t, g.Hold(req.ClusterID, req.BuildID))
+	})
 }

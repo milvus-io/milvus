@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"maps"
 	"path"
 	"strconv"
 
@@ -40,9 +41,15 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
+type indexSnapshot struct {
+	buildID, version int64
+	files            map[string][32]byte
+}
+
 // The old physical rows and their Bloom filter survive logical deletes.
 // Compare immutable data separately from the changing manifest revision.
 type physicalData struct {
+	indexes     map[int64]indexSnapshot
 	groups      []packed.ColumnGroupEntry
 	statsPath   string
 	statsDigest [32]byte
@@ -52,6 +59,16 @@ type physicalData struct {
 type mutationSnapshot struct {
 	original, replacement physicalData
 	deletes               map[int64][]string
+}
+
+// Only the released index may be added. In particular, an existing peer
+// must retain its version, file names and bytes even for equal-size indexes.
+func (s *dispatchSuite) verifyPublication(before, after physicalData, published int64) {
+	s.Require().NotContains(before.indexes, published)
+	s.Require().Contains(after.indexes, published)
+	after.indexes = maps.Clone(after.indexes)
+	delete(after.indexes, published)
+	s.Require().Equal(before, after, "publishing index %d changed existing objects", published)
 }
 
 func manifestVersion(seg *datapb.SegmentInfo) int64 {
@@ -140,6 +157,7 @@ func (s *dispatchSuite) verifyL1(ctx context.Context, r *readCase, pk int64, seg
 	s.T().Logf("L1 segment=%d rows=%d manifest=%s groups=%d stats=%s min=%v max=%v bloom=%s", seg.GetID(), seg.GetNumOfRows(), manifest, len(groups), paths[0], stat.MinPk.GetValue(), stat.MaxPk.GetValue(), stat.BF.Type())
 	entries, err := packed.GetManifestIndexInfos(manifest, cfg)
 	s.Require().NoError(err)
+	indexes := make(map[int64]indexSnapshot)
 	for _, indexID := range append([]int64{-pk}, userIDs...) {
 		if indexID == 0 {
 			continue
@@ -148,12 +166,15 @@ func (s *dispatchSuite) verifyL1(ctx context.Context, r *readCase, pk int64, seg
 		if hit != nil && hit.IndexID == indexID {
 			pending = hit
 		}
-		s.verifyLookup(ctx, seg, pk, indexID, entries, pending)
+		snap := s.verifyLookup(ctx, seg, pk, indexID, entries, pending)
+		if pending == nil {
+			indexes[indexID] = snap
+		}
 	}
-	return physicalData{groups: groups, statsPath: paths[0], statsDigest: sha256.Sum256(blob), dataDigests: dataDigests}
+	return physicalData{indexes: indexes, groups: groups, statsPath: paths[0], statsDigest: sha256.Sum256(blob), dataDigests: dataDigests}
 }
 
-func (s *dispatchSuite) verifyLookup(ctx context.Context, seg *datapb.SegmentInfo, pk, indexID int64, entries []packed.ManifestIndexInfo, hit *pklookupfixture.Receipt) {
+func (s *dispatchSuite) verifyLookup(ctx context.Context, seg *datapb.SegmentInfo, pk, indexID int64, entries []packed.ManifestIndexInfo, hit *pklookupfixture.Receipt) indexSnapshot {
 	root := s.Cluster.RootPath()
 	var matches []packed.ManifestIndexInfo
 	for _, entry := range entries {
@@ -188,7 +209,7 @@ func (s *dispatchSuite) verifyLookup(ctx context.Context, seg *datapb.SegmentInf
 		s.Require().Equal(seg.GetNumOfRows(), task.GetNumRows())
 		s.Require().Empty(task.GetIndexFileKeys())
 		s.T().Logf("held task=%s state=%s version=%d", key, task.GetState(), task.GetIndexVersion())
-		return
+		return indexSnapshot{}
 	}
 	s.Require().Empty(result.Kvs, key)
 	s.Require().True(idx.GetHasArtifact())
@@ -207,15 +228,20 @@ func (s *dispatchSuite) verifyLookup(ctx context.Context, seg *datapb.SegmentInf
 	files, ok := packed.ManifestIndexFilePathInfoForSegment(root, seg.GetManifestPath(), seg.GetCollectionID(), seg.GetPartitionID(), seg.GetID(), entry)
 	s.Require().True(ok)
 	s.Require().NotEmpty(files.GetIndexFilePaths())
-	seen := map[string]bool{}
+	seen := map[string][32]byte{}
 	var size int64
 	for _, key := range files.GetIndexFilePaths() {
-		s.Require().False(seen[key], key)
-		seen[key] = true
-		size += s.objectSize(ctx, key)
+		s.Require().NotContains(seen, key)
+		fileSize := s.objectSize(ctx, key)
+		data, err := s.Cluster.ChunkManager.Read(ctx, key)
+		s.Require().NoError(err, key)
+		s.Require().EqualValues(fileSize, len(data), key)
+		seen[key] = sha256.Sum256(data)
+		size += fileSize
 	}
 	s.Equal(entry.SerializedSize, size, "serialized size mismatch for index %d", indexID)
 	s.T().Logf("published segment=%d index=%d build=%d version=%d files=%d bytes=%d serialized=%d", seg.GetID(), entry.IndexID, build, entry.IndexVersion, len(seen), size, entry.SerializedSize)
+	return indexSnapshot{buildID: build, version: entry.IndexVersion, files: seen}
 }
 
 func (s *dispatchSuite) verifyMutationStorage(ctx context.Context, name string, r *readCase, pk int64, old, next *datapb.SegmentInfo, want map[any]uint64) mutationSnapshot {
