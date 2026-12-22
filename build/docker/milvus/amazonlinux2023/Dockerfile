@@ -20,8 +20,9 @@ ARG MILVUS_RUNTIME_USER=milvus:milvus
 
 # A cached AL2023 base is locked to its original repository release.
 # Match whichever curl/libcurl flavor is installed, including minimal packages.
-RUN yum --releasever=latest install -y wget libgomp libaio libatomic tzdata && \
+RUN yum --releasever=latest install -y wget libgomp libaio libatomic tzdata openssl shadow-utils && \
     yum --releasever=latest upgrade -y openssl openssl-libs 'curl*' 'libcurl*' tar zlib glibc && \
+    yum --releasever=latest upgrade -y --security && \
     rm -rf /var/cache/yum/*
 
 # Add Tini

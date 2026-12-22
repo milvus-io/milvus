@@ -23,6 +23,7 @@ RUN dnf install -y dnf-plugins-core && \
     dnf config-manager --set-enabled crb && \
     dnf install -y wget libgomp libaio libatomic tzdata && \
     dnf upgrade -y openssl openssl-libs 'curl*' 'libcurl*' tar zlib glibc && \
+    dnf upgrade -y --security && \
     rm -rf /var/cache/dnf/*
 
 # Add Tini
