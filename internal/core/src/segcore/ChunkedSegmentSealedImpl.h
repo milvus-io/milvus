@@ -2936,9 +2936,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     TestPrepareLoadActions(const SegmentLoadInfo& info,
                            LoadDiff& diff,
                            const TestFieldLayout& fields,
-                           const LoadDiffInputState& existing = {}) const {
+                           const LoadDiffInputState& existing = {},
+                           const PublishedSegmentState* prior = nullptr) const {
         auto prepared = diff;
-        PrepareLoadActions(info, prepared, fields, existing, nullptr, nullptr);
+        PrepareLoadActions(info, prepared, fields, existing, prior, nullptr);
         return prepared;
     }
 

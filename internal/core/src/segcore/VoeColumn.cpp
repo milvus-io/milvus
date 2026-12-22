@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "cachinglayer/Manager.h"
+#include "common/StructElementOffsets.h"
 #include "common/ValidityView.h"
 #include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/filesystem/fs.h"
@@ -668,6 +669,142 @@ VoeColumn::ReadValidity(OpContext* ctx,
         return std::nullopt;
     }
     return result;
+}
+
+std::optional<std::vector<int64_t>>
+VoeColumn::ReadArrayLengths(OpContext* ctx,
+                            const Rows& rows,
+                            std::optional<Domain> domain) const {
+    static_assert(std::endian::native == std::endian::little);
+    using Range = ColumnInterface::RowRange;
+    const auto [level, size] = domain.value_or(Domain{0, group_->rows});
+    if (level >= levels_.size() || !levels_[level].offsets ||
+        size == INT64_MAX) {
+        return std::nullopt;
+    }
+    const auto* range = std::get_if<Range>(&rows);
+    const auto count = range ? range->count : std::get<OffsetView>(rows).size;
+    AssertInfo(
+        count >= 0 && (!range || (range->start >= 0 && range->start <= size &&
+                                  count <= size - range->start)),
+        "Invalid VOE Array range");
+    if (count == 0) {
+        return std::vector<int64_t>{};
+    }
+    auto& offsets = *levels_[level].offsets;
+    if (!Prepare(ctx, offsets, size + 1)) {
+        return std::nullopt;
+    }
+    std::optional<TargetBitmap> validity;
+    if (levels_[level].validity) {
+        validity = ReadValidity(ctx, rows, domain);
+        if (!validity) {
+            return std::nullopt;
+        }
+    }
+
+    // Adjacent rows share one boundary. For Take, let Read bucket the
+    // requested pairs by Cell, retaining duplicates and original order.
+    Rows positions;
+    std::vector<int64_t> indices;
+    if (range) {
+        positions = Range{range->start, count + 1};
+    } else {
+        const auto& take = std::get<OffsetView>(rows);
+        AssertInfo(count <= INT64_MAX / 2, "Too many VOE Array positions");
+        indices.reserve(2 * count);
+        for (int64_t i = 0; i < count; ++i) {
+            const auto row = take[i];
+            AssertInfo(row >= 0 && row < size, "Invalid VOE Array row {}", row);
+            indices.push_back(row);
+            indices.push_back(row + 1);
+        }
+        positions = OffsetView::From(indices.data(), 2 * count);
+    }
+    std::vector<int64_t> result(range ? count + 1 : 2 * count);
+    auto copy = [&](const uint8_t* data, int64_t from, int64_t to, int64_t n) {
+        std::memcpy(result.data() + to,
+                    data + from * sizeof(int64_t),
+                    n * sizeof(int64_t));
+    };
+    if (!Read(ctx, offsets, positions, size + 1, copy)) {
+        return std::nullopt;
+    }
+    for (int64_t i = 0; i < count; ++i) {
+        const auto j = range ? i : 2 * i;
+        const auto row = range ? range->start + i : indices[j];
+        const auto left = result[j], right = result[j + 1];
+        const bool valid = !validity || (*validity)[i];
+        if (left < 0 || right < left || (row == 0 && left != 0) ||
+            (!valid && left != right)) {
+            const auto id = offsets.stream->CellIndex(row);
+            const auto& cell = offsets.stream->Cells()[id];
+            const SegcoreError error(
+                DataFormatBroken,
+                fmt::format("Invalid VOE Array bounds [{}, {}) at row {}",
+                            left,
+                            right,
+                            row));
+            offsets.group.Fallback(
+                ctx,
+                error,
+                version_,
+                offsets.name,
+                "bounds",
+                offsets.group.descriptor.files[cell.file_index],
+                cell.entry,
+                &offsets.failures[id]);
+            return std::nullopt;
+        }
+        result[i] = valid ? right - left : -1;
+    }
+    result.resize(count);
+    return result;
+}
+
+std::shared_ptr<StructElementOffsetsSealed>
+VoeColumn::ReadStructOffsets(OpContext* ctx, int64_t rows) const {
+    if (rows != group_->rows || rows < 0 || rows == INT64_MAX ||
+        levels_.empty() || !levels_.front().offsets) {
+        return nullptr;
+    }
+    std::vector<int32_t> starts(rows + 1);
+    TargetBitmap valid(rows, true);
+    // Only the final mapping needs to span the segment.
+    constexpr int64_t batch_rows = (1 << 20) / sizeof(int64_t);
+    for (int64_t begin = 0; begin < rows;) {
+        const auto count = std::min(batch_rows, rows - begin);
+        const auto lengths =
+            ReadArrayLengths(ctx, ColumnInterface::RowRange{begin, count});
+        if (!lengths) {
+            return nullptr;
+        }
+        for (int64_t i = begin; i < begin + count; ++i) {
+            if ((i & 4095) == 0) {
+                CheckCancellation(ctx, group_->segment, "VOE struct offsets");
+            }
+            const auto n = (*lengths)[i - begin];
+            valid[i] = n >= 0;
+            if (n > std::numeric_limits<int32_t>::max() - starts[i]) {
+                const SegcoreError error(
+                    DataFormatBroken,
+                    fmt::format("VOE struct offsets exceed int32 at row {}",
+                                i));
+                group_->Fallback(ctx,
+                                 error,
+                                 version_,
+                                 levels_.front().offsets->name,
+                                 "bounds",
+                                 "-");
+                return nullptr;
+            }
+            starts[i + 1] =
+                starts[i] + static_cast<int32_t>(std::max<int64_t>(n, 0));
+        }
+        begin += count;
+    }
+    return StructElementOffsetsSealed::BuildFromStarts(std::move(starts),
+                                                       std::move(valid));
 }
 
 }  // namespace milvus::segcore

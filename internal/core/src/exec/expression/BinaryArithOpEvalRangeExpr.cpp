@@ -204,6 +204,40 @@ PhyBinaryArithOpEvalRangeExpr::Eval(EvalCtx& context, VectorPtr& result) {
     }
 }
 
+template <typename T>
+static bool
+CompareArrayLength(proto::plan::OpType op_type, T value, int64_t length) {
+    switch (op_type) {
+        case proto::plan::OpType::Equal:
+            return length == value;
+        case proto::plan::OpType::NotEqual:
+            return length != value;
+        case proto::plan::OpType::GreaterThan:
+            return length > value;
+        case proto::plan::OpType::GreaterEqual:
+            return length >= value;
+        case proto::plan::OpType::LessThan:
+            return length < value;
+        case proto::plan::OpType::LessEqual:
+            return length <= value;
+        default:
+            ThrowInfo(UnexpectedError,
+                      "unsupported operator type for ARRAY length "
+                      "expression: {}",
+                      op_type);
+    }
+    return false;
+}
+
+const segcore::VoeColumn*
+PhyBinaryArithOpEvalRangeExpr::ArrayLengthVoe() {
+    if (expr_->arith_op_type_ != proto::plan::ArithOpType::ArrayLength) {
+        return nullptr;
+    }
+    return expr_->column_.data_type_ == DataType::JSON ? nullptr
+                                                       : GetVoeColumn();
+}
+
 template <typename ValueType>
 VectorPtr
 PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
@@ -1367,47 +1401,68 @@ PhyBinaryArithOpEvalRangeExpr::ExecArrayLength(OffsetVector* input) {
     auto value = value_arg_.GetValue<ValueType>();
 
     auto compare_length = [op_type, value](int64_t length) {
-        switch (op_type) {
-            case proto::plan::OpType::Equal:
-                return length == value;
-            case proto::plan::OpType::NotEqual:
-                return length != value;
-            case proto::plan::OpType::GreaterThan:
-                return length > value;
-            case proto::plan::OpType::GreaterEqual:
-                return length >= value;
-            case proto::plan::OpType::LessThan:
-                return length < value;
-            case proto::plan::OpType::LessEqual:
-                return length <= value;
-            default:
-                ThrowInfo(UnexpectedError,
-                          "unsupported operator type for ARRAY length "
-                          "expression: {}",
-                          op_type);
-        }
-        return false;
+        return CompareArrayLength(op_type, value, length);
     };
 
+    using Rows = ColumnInterface::ArrayLengthRows;
+    const Rows rows =
+        has_offset_input_
+            ? Rows{OffsetView::From(input->data(), real_batch_size)}
+            : Rows{ColumnInterface::RowRange{current_data_global_pos_,
+                                             real_batch_size}};
+    int64_t i = 0;
+    auto consume = [&](std::span<const int64_t> lengths) {
+        for (const auto len : lengths) {
+            if (len < 0)
+                valid_res[i] = false;
+            else
+                res[i] = compare_length(len);
+            ++i;
+        }
+    };
+    if (const auto* voe = ArrayLengthVoe()) {
+        if constexpr (ElementLevel) {
+            // MATCH batches parent rows. Bound scratch space by element count.
+            if (const auto mapping = GetStructElementOffsets(field_id_)) {
+                const segcore::VoeColumn::Domain elements{
+                    1, mapping->GetTotalElementCount()};
+                const auto start =
+                    has_offset_input_
+                        ? 0
+                        : mapping->ElementIDRangeOfRow(current_data_global_pos_)
+                              .first;
+                while (i < real_batch_size) {
+                    const auto n =
+                        std::min<int64_t>(batch_size_, real_batch_size - i);
+                    const Rows window =
+                        has_offset_input_
+                            ? Rows{OffsetView::From(input->data() + i, n)}
+                            : Rows{ColumnInterface::RowRange{start + i, n}};
+                    const auto lengths =
+                        voe->ReadArrayLengths(op_ctx_, window, elements);
+                    if (!lengths) {
+                        // Replay the entire batch from the original cursor.
+                        res.reset();
+                        valid_res.set();
+                        break;
+                    }
+                    consume(*lengths);
+                }
+            }
+        } else if (auto lengths = ReadVoeLengths(
+                       *voe, rows, real_batch_size, nested_index)) {
+            consume(*lengths);
+        }
+        if (i == real_batch_size) {
+            if (!has_offset_input_) {
+                MoveCursorForData();
+            }
+            return res_vec;
+        }
+    }
     if constexpr (!ElementLevel) {
         if (UsesColumnArrayLengths()) {
-            using Rows = ColumnInterface::ArrayLengthRows;
-            const Rows rows =
-                has_offset_input_
-                    ? Rows{OffsetView::From(input->data(), real_batch_size)}
-                    : Rows{ColumnInterface::RowRange{current_data_global_pos_,
-                                                     real_batch_size}};
-            int64_t i = 0;
-            array_length_column_->ReadArrayLengths(
-                op_ctx_, rows, [&](auto lengths) {
-                    for (const auto len : lengths) {
-                        if (len < 0)
-                            valid_res[i] = false;
-                        else
-                            res[i] = compare_length(len);
-                        ++i;
-                    }
-                });
+            array_length_column_->ReadArrayLengths(op_ctx_, rows, consume);
             AssertInfo(i == real_batch_size, "incomplete ARRAY length result");
             if (!has_offset_input_)
                 MoveCursorForData();
@@ -1479,6 +1534,52 @@ PhyBinaryArithOpEvalRangeExpr::ExecArrayLength(OffsetVector* input) {
                processed_size,
                real_batch_size);
     return res_vec;
+}
+
+std::optional<std::vector<int64_t>>
+PhyBinaryArithOpEvalRangeExpr::ReadVoeLengths(
+    const segcore::VoeColumn& voe,
+    const ColumnInterface::ArrayLengthRows& rows,
+    int64_t count,
+    int nested_index) const {
+    if (nested_index == kWholeArrayOperand) {
+        return voe.ReadArrayLengths(op_ctx_, rows);
+    }
+    const auto mapping = GetStructElementOffsets(field_id_);
+    if (!mapping) {
+        return std::nullopt;
+    }
+    const segcore::VoeColumn::Domain elements{1,
+                                              mapping->GetTotalElementCount()};
+    const auto* range = std::get_if<ColumnInterface::RowRange>(&rows);
+
+    // A subscript selects one inner Array per parent. Misses stay NULL.
+    std::vector<int64_t> result(count, -1);
+    std::vector<int32_t> ids;
+    std::vector<int64_t> positions;
+    for (int64_t i = 0; i < count; ++i) {
+        const auto row =
+            range ? range->start + i : std::get<OffsetView>(rows)[i];
+        AssertInfo(row >= 0 && row < mapping->GetRowCount(),
+                   "Invalid VOE Struct row {}",
+                   row);
+        const auto [left, right] = mapping->ElementIDRangeOfRow(row);
+        if (nested_index >= 0 && nested_index < right - left) {
+            ids.push_back(left + nested_index);
+            positions.push_back(i);
+        }
+    }
+    if (!ids.empty()) {
+        auto inner = voe.ReadArrayLengths(
+            op_ctx_, OffsetView::From(ids.data(), ids.size()), elements);
+        if (!inner) {
+            return std::nullopt;
+        }
+        for (size_t i = 0; i < ids.size(); ++i) {
+            result[positions[i]] = (*inner)[i];
+        }
+    }
+    return result;
 }
 
 bool

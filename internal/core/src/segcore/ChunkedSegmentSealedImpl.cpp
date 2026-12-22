@@ -1824,6 +1824,22 @@ ChunkedSegmentSealedImpl::GetStructElementOffsetsFromState(
     return it->second;
 }
 
+static std::shared_ptr<StructElementOffsetsSealed>
+ReadStructMapping(const ChunkedSegmentSealedImpl::RuntimeResourceState& runtime,
+                  const FieldMeta& field,
+                  OpContext* ctx) {
+    const auto id = field.get_id();
+    const auto it = runtime.voe_columns.find(id);
+    if (it != runtime.voe_columns.end()) {
+        if (auto mapping =
+                it->second->ReadStructOffsets(ctx, runtime.row_count)) {
+            return mapping;
+        }
+    }
+    return StructElementOffsetsSealed::BuildFromColumn(
+        *runtime.fields.at(id), field, runtime.row_count, ctx);
+}
+
 void
 ChunkedSegmentSealedImpl::PrepareStructElementOffsets(
     const SealedFieldLayout& schema,
@@ -1841,11 +1857,7 @@ ChunkedSegmentSealedImpl::PrepareStructElementOffsets(
                        "no column available to build struct element offsets "
                        "for struct {}",
                        struct_name);
-            offsets = StructElementOffsetsSealed::BuildFromColumn(
-                *runtime.fields.at(*source),
-                schema[*source],
-                runtime.row_count,
-                op_ctx);
+            offsets = ReadStructMapping(runtime, schema[*source], op_ctx);
             for (auto& [field_id, alias] : runtime.struct_element_offsets_map) {
                 if (schema.has_field(field_id) &&
                     GetStructNameForArrayField(schema[field_id]) ==
@@ -9330,11 +9342,8 @@ ChunkedSegmentSealedImpl::BuildStructElementOffsets(
                                               segment_load_info.GetSegmentID());
             }
             if (source) {
-                offsets = StructElementOffsetsSealed::BuildFromColumn(
-                    *runtime.fields.at(*source),
-                    (*schema_snapshot)[*source],
-                    runtime.row_count,
-                    op_ctx);
+                offsets = ReadStructMapping(
+                    runtime, (*schema_snapshot)[*source], op_ctx);
             } else {
                 auto existing = runtime.struct_to_element_offsets.find(name);
                 bool filling_default = false;
@@ -9801,6 +9810,33 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
     if (!rebuild_all && !existing.struct_element_counts.empty() &&
         existing.fields && existing.fields != schema_snapshot) {
         stale = StaleStructOffsets(existing.fields, schema_snapshot);
+    }
+    // A VOE-only revision can replace or withdraw the shared parent
+    // offsets without scheduling any column loads. Budget that rebuild here.
+    if (diff.manifest_updated && !rebuild_all && prior && prior->load_info &&
+        !existing.struct_element_counts.empty()) {
+        const auto files_by_field = [](const SegmentLoadInfo& info) {
+            std::unordered_map<int64_t, const std::vector<std::string>*> files;
+            if (const auto& groups = info.GetCachedManifestMetadata().voe) {
+                for (const auto& group : *groups) {
+                    for (auto id : group.fields) {
+                        files.emplace(id, &group.files);
+                    }
+                }
+            }
+            return files;
+        };
+        auto before = files_by_field(*prior->load_info);
+        auto after = files_by_field(segment_load_info);
+        for (const auto& [name, _] : existing.struct_element_counts) {
+            if (const auto id = schema_snapshot->GetStructFieldId(name)) {
+                const auto* old = before[id->get()];
+                const auto* next = after[id->get()];
+                if (old != next && (!old || !next || *old != *next)) {
+                    stale.insert(name);
+                }
+            }
+        }
     }
     const std::unordered_set<FieldId> defaults(
         diff.fields_to_fill_default.begin(), diff.fields_to_fill_default.end());
