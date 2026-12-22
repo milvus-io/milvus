@@ -596,3 +596,77 @@ func TestResumable_MonotonicStreamIdentityMetadata(t *testing.T) {
 		}
 	}
 }
+
+func TestReliableSyncer_RemovedSyncerCannotAllocateHigherSeqOrStealReplacement(t *testing.T) {
+	const coordEpoch uint64 = 42
+	client := newMockViewSyncClient()
+	node := qviews.NewQueryNode(1)
+	client.addNode(node)
+
+	var (
+		mu         sync.Mutex
+		identities []worknodehandler.QueryViewSyncStreamIdentity
+	)
+	streamReady := make(chan *mockStream, 8)
+	client.openStreamFn = func(streamCtx context.Context, _ qviews.WorkNode) (viewpb.ViewSyncService_SyncQueryViewClient, error) {
+		md, ok := metadata.FromOutgoingContext(streamCtx)
+		require.True(t, ok)
+		id, ok := worknodehandler.DecodeQueryViewSyncStreamFromIncomingContext(metadata.NewIncomingContext(context.Background(), md))
+		require.True(t, ok)
+		mu.Lock()
+		identities = append(identities, id)
+		mu.Unlock()
+		s := newMockStream(streamCtx)
+		streamReady <- s
+		return s, nil
+	}
+
+	rs := NewReliableSyncerWithEpoch(client, nil, nil, coordEpoch).(*reliableSyncer)
+	defer rs.Close()
+
+	// Syncer A connects with seq=1.
+	require.NoError(t, rs.SyncViews(t.Context(), SyncGroup{
+		ViewsByNode: map[qviews.WorkNodeKey][]SyncView{
+			node.Key(): {{View: newTestQNView(1, 1)}},
+		},
+	}))
+	sA := waitStream(t, streamReady)
+	rs.mu.Lock()
+	syncerA := rs.resumableSyncers[node.Key()]
+	rs.mu.Unlock()
+	require.NotNil(t, syncerA)
+
+	// Simulate the exact removal window: remove syncer A from rs.resumableSyncers
+	// (canceling it under rs.mu), immediately allow QN to reappear and replacement
+	// syncer B to connect (allocating seq=2), and THEN invoke syncer A's allocator
+	// as if syncer A woke up from reconnect backoff!
+	client.removeNode(node)
+	rs.drainRemovedNodes()
+	require.ErrorIs(t, syncerA.ctx.Err(), context.Canceled, "syncer A must be canceled under lock upon removal")
+
+	client.addNode(node)
+	require.NoError(t, rs.SyncViews(t.Context(), SyncGroup{
+		ViewsByNode: map[qviews.WorkNodeKey][]SyncView{
+			node.Key(): {{View: newTestQNView(1, 2)}},
+		},
+	}))
+	sB := waitStream(t, streamReady)
+	require.NotSame(t, sA, sB)
+
+	// Even if syncer A somehow attempted to allocate a sequence after B was created,
+	// its owner-verified allocStreamSeq MUST reject it (returning 0, false) without
+	// bumping rs.streamSeq or stealing B's stream!
+	seqBefore := rs.streamSeq.Load()
+	seqA, okA := syncerA.nextStreamSeq()
+	require.False(t, okA)
+	require.Zero(t, seqA)
+	require.Equal(t, seqBefore, rs.streamSeq.Load())
+
+	// Verify B's stream received strictly higher seq than A's initial stream and stays open.
+	mu.Lock()
+	require.Len(t, identities, 2)
+	require.Equal(t, uint64(1), identities[0].Seq)
+	require.Equal(t, uint64(2), identities[1].Seq)
+	mu.Unlock()
+	require.Nil(t, sB.Context().Err())
+}

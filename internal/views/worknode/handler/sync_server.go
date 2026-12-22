@@ -14,12 +14,19 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
+// CoordOwnerResolver resolves the currently active coordinator's etcd
+// activation revision (liveEpoch) and whether it advertises QueryView sync
+// stream epoch metadata capability (supportsEpoch). It is consulted ONLY for
+// untagged (legacy) streams so upgraded streams incur zero etcd lookups.
+type CoordOwnerResolver func(ctx context.Context) (liveEpoch uint64, supportsEpoch bool, err error)
+
 // ViewSyncServer implements the server side of the ViewSyncService.SyncQueryView
 // bidirectional streaming RPC. It receives query views from the coordinator,
 // delegates them to a QueryViewHandler, and sends back sync reports.
 type ViewSyncServer struct {
 	viewpb.UnimplementedViewSyncServiceServer
-	handler QueryViewHandler
+	handler            QueryViewHandler
+	coordOwnerResolver CoordOwnerResolver
 
 	// applyMu serializes stream registration and ApplyViews execution so a
 	// superseded stream can never replay a stale command or overwrite the
@@ -34,7 +41,17 @@ type ViewSyncServer struct {
 
 // NewViewSyncServer creates a new ViewSyncServer with the given handler.
 func NewViewSyncServer(handler QueryViewHandler) *ViewSyncServer {
-	return &ViewSyncServer{handler: handler}
+	return NewViewSyncServerWithCoordResolver(handler, nil)
+}
+
+// NewViewSyncServerWithCoordResolver creates a ViewSyncServer that verifies
+// untagged (legacy) stream takeovers against the currently active coordinator
+// in etcd without performing etcd I/O on upgraded streams or under applyMu.
+func NewViewSyncServerWithCoordResolver(handler QueryViewHandler, resolver CoordOwnerResolver) *ViewSyncServer {
+	return &ViewSyncServer{
+		handler:            handler,
+		coordOwnerResolver: resolver,
+	}
 }
 
 // CloseActiveStream fences and signals closure to any currently active or
@@ -53,6 +70,17 @@ func (s *ViewSyncServer) CloseActiveStream() {
 func (s *ViewSyncServer) registerStream(ctx context.Context) (uint64, chan struct{}, error) {
 	id, hasID := DecodeQueryViewSyncStreamFromIncomingContext(ctx)
 
+	var (
+		liveEpoch     uint64
+		supportsEpoch bool
+		resolveErr    error
+	)
+	if !hasID && s.coordOwnerResolver != nil {
+		// Resolve active MixCoord ownership OUTSIDE applyMu so etcd I/O never
+		// blocks ApplyViews or upgraded stream registration.
+		liveEpoch, supportsEpoch, resolveErr = s.coordOwnerResolver(ctx)
+	}
+
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
@@ -70,10 +98,36 @@ func (s *ViewSyncServer) registerStream(ctx context.Context) (uint64, chan struc
 		}
 		s.maxCoordEpoch = id.CoordEpoch
 		s.maxStreamSeq = id.Seq
+	} else if s.coordOwnerResolver != nil {
+		if resolveErr != nil {
+			return 0, nil, grpcstatus.Errorf(
+				codes.Unavailable,
+				"cannot verify active coordinator for untagged query view sync stream: %v",
+				resolveErr,
+			)
+		}
+		if supportsEpoch {
+			return 0, nil, grpcstatus.Errorf(
+				codes.Aborted,
+				"untagged query view sync stream rejected: active coordinator epoch=%d supports epoch metadata",
+				liveEpoch,
+			)
+		}
+		if liveEpoch == 0 {
+			return 0, nil, grpcstatus.Errorf(codes.Aborted, "untagged query view sync stream rejected: no active coordinator")
+		}
+		if liveEpoch < s.maxCoordEpoch || (liveEpoch == s.maxCoordEpoch && s.maxStreamSeq > 0) {
+			return 0, nil, grpcstatus.Errorf(
+				codes.Aborted,
+				"stale untagged query view sync stream: live epoch=%d <= active epoch=%d seq=%d",
+				liveEpoch, s.maxCoordEpoch, s.maxStreamSeq,
+			)
+		}
+		s.maxCoordEpoch = liveEpoch
+		s.maxStreamSeq = 0
 	} else if s.maxCoordEpoch > 0 {
-		// Once an epoch-tagged coordinator owns this server on the current WAL
-		// term, reject legacy un-tagged streams so an older coordinator cannot
-		// preempt it.
+		// Without a resolver to verify legacy coordinator takeover, fail closed
+		// once an epoch-tagged coordinator owns this server.
 		return 0, nil, grpcstatus.Errorf(
 			codes.Aborted,
 			"stale untagged query view sync stream rejected by epoch=%d",

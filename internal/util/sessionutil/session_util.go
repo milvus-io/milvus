@@ -397,6 +397,14 @@ func (s *Session) GetRegisteredRevision() int64 {
 	return revision
 }
 
+// SetServerLabel sets a custom server label on this session before registration.
+func (s *Session) SetServerLabel(key, value string) {
+	if s.ServerLabels == nil {
+		s.ServerLabels = make(map[string]string)
+	}
+	s.ServerLabels[key] = value
+}
+
 // TryGetRegisteredRevision returns the etcd revision at which this session
 // became registered or active, or (0, false) if it has not yet registered.
 func (s *Session) TryGetRegisteredRevision() (int64, bool) {
@@ -408,6 +416,45 @@ func (s *Session) TryGetRegisteredRevision() (int64, bool) {
 		return 0, false
 	}
 	return revision, true
+}
+
+// LookupActiveCoordEpoch queries etcd for the currently elected MixCoord
+// session key and returns its activation ModRevision (strictly monotonic epoch)
+// and whether it advertises QueryView sync epoch metadata capability.
+func LookupActiveCoordEpoch(ctx context.Context, etcdCli *clientv3.Client, metaRoot string) (uint64, bool, error) {
+	if etcdCli == nil {
+		return 0, false, merr.WrapErrServiceInternalMsg("etcd client is nil")
+	}
+	queryCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		queryCtx, cancel = context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+	}
+	key := path.Join(metaRoot, DefaultServiceRoot, typeutil.MixCoordRole)
+	resp, err := etcdCli.Get(queryCtx, key)
+	if err != nil {
+		return 0, false, err
+	}
+	if len(resp.Kvs) == 0 {
+		return 0, false, nil
+	}
+	kv := resp.Kvs[0]
+	var raw SessionRaw
+	if err := json.Unmarshal(kv.Value, &raw); err != nil {
+		return 0, false, err
+	}
+	supportsEpoch := raw.ServerLabels[LabelQueryViewSyncEpoch] == "1"
+	return uint64(kv.ModRevision), supportsEpoch, nil
+}
+
+// LookupActiveCoordEpoch queries the currently elected MixCoord session using
+// this session's etcd client and metaRoot.
+func (s *Session) LookupActiveCoordEpoch(ctx context.Context) (uint64, bool, error) {
+	if s == nil {
+		return 0, false, merr.WrapErrServiceInternalMsg("session is nil")
+	}
+	return LookupActiveCoordEpoch(ctx, s.etcdCli, s.metaRoot)
 }
 
 // isCoordinator checks if the session needs to check the version.

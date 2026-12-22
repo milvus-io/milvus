@@ -30,7 +30,8 @@ type resumableSyncer struct {
 	client          ViewSyncClient
 	pending         *pendingSyncQueryViews
 	coordEpoch      uint64
-	streamSeq       *atomic.Uint64
+	allocStreamSeq  func() (uint64, bool)
+	localStreamSeq  atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -52,25 +53,29 @@ func newResumableSyncerWithEpoch(
 	client ViewSyncClient,
 	feedbackHandler ViewFeedbackHandler,
 	coordEpoch uint64,
-	streamSeq *atomic.Uint64,
+	allocStreamSeq func() (uint64, bool),
 ) *resumableSyncer {
 	ctx, cancel := context.WithCancel(ctx)
-	if streamSeq == nil {
-		streamSeq = &atomic.Uint64{}
-	}
 	rs := &resumableSyncer{
 		feedbackHandler: feedbackHandler,
 		node:            node,
 		client:          client,
 		pending:         newPendingSyncQueryViews(),
 		coordEpoch:      coordEpoch,
-		streamSeq:       streamSeq,
+		allocStreamSeq:  allocStreamSeq,
 		ctx:             ctx,
 		cancel:          cancel,
 	}
 	rs.wg.Add(1)
 	go rs.loop()
 	return rs
+}
+
+func (rs *resumableSyncer) nextStreamSeq() (uint64, bool) {
+	if rs.allocStreamSeq != nil {
+		return rs.allocStreamSeq()
+	}
+	return rs.localStreamSeq.Add(1), true
 }
 
 // Sync adds views to the pending queue and notifies the send loop.
@@ -110,8 +115,11 @@ func (rs *resumableSyncer) loop() {
 	bo.Reset()
 
 	for rs.ctx.Err() == nil {
+		seq, ok := rs.nextStreamSeq()
+		if !ok {
+			return
+		}
 		attemptCtx, attemptCancel := context.WithCancel(rs.ctx)
-		seq := rs.streamSeq.Add(1)
 		streamCtx := worknodehandler.EncodeQueryViewSyncStreamToOutgoingContext(attemptCtx, rs.coordEpoch, seq)
 		stream, err := rs.client.OpenSyncStream(streamCtx, rs.node)
 		if err != nil {

@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -690,4 +691,116 @@ func TestViewSyncServer_StreamGenerationFencing(t *testing.T) {
 		err := server.SyncQueryView(newMockServerStream(context.Background()))
 		require.Equal(t, codes.Aborted, grpcstatus.Code(err))
 	})
+}
+
+func TestViewSyncServer_LegacyCoordTakeoverWithResolver(t *testing.T) {
+	withStreamID := func(coordEpoch, seq uint64) context.Context {
+		out := EncodeQueryViewSyncStreamToOutgoingContext(context.Background(), coordEpoch, seq)
+		md, _ := metadata.FromOutgoingContext(out)
+		return metadata.NewIncomingContext(context.Background(), md)
+	}
+
+	var (
+		mu            sync.Mutex
+		liveEpoch     uint64 = 10
+		supportsEpoch        = true
+		resolveErr    error
+		resolveCalls  int
+	)
+	resolver := func(context.Context) (uint64, bool, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		resolveCalls++
+		return liveEpoch, supportsEpoch, resolveErr
+	}
+	setOwner := func(epoch uint64, cap bool, err error) {
+		mu.Lock()
+		liveEpoch, supportsEpoch, resolveErr = epoch, cap, err
+		mu.Unlock()
+	}
+
+	h := newMockHandler()
+	server := NewViewSyncServerWithCoordResolver(h, resolver)
+
+	// 1. Upgraded Coord A (epoch=10, seq=1) connects and syncs with ZERO etcd resolver calls.
+	ctxA, cancelA := context.WithCancel(withStreamID(10, 1))
+	streamA := newMockServerStream(ctxA)
+	errChA := make(chan error, 1)
+	go func() { errChA <- server.SyncQueryView(streamA) }()
+	streamA.injectViewsRequest(newTestQNView(1, 1, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+	require.Eventually(t, func() bool { return h.getApplyCalls() == 1 }, time.Second, 5*time.Millisecond)
+	mu.Lock()
+	require.Zero(t, resolveCalls, "upgraded streams must never invoke etcd resolver")
+	mu.Unlock()
+	cancelA()
+	<-errChA
+
+	// 2. While active Coord A still advertises capability (epoch=10, supportsEpoch=true),
+	// an untagged stream MUST be rejected.
+	err := server.SyncQueryView(newMockServerStream(context.Background()))
+	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
+
+	// 3. When no active coordinator exists in etcd (epoch=0, supportsEpoch=false),
+	// an untagged stream MUST be rejected.
+	setOwner(0, false, nil)
+	err = server.SyncQueryView(newMockServerStream(context.Background()))
+	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
+
+	// 4. When resolver fails (etcd error), untagged stream fails closed with Unavailable.
+	setOwner(0, false, errors.New("etcd unavailable"))
+	err = server.SyncQueryView(newMockServerStream(context.Background()))
+	require.Equal(t, codes.Unavailable, grpcstatus.Code(err))
+
+	// 5. Legacy Coord B legitimately wins election (liveEpoch=20, supportsEpoch=false)
+	// and connects untagged -> MUST succeed and sync!
+	setOwner(20, false, nil)
+	ctxB1, cancelB1 := context.WithCancel(context.Background())
+	streamB1 := newMockServerStream(ctxB1)
+	errChB1 := make(chan error, 1)
+	go func() { errChB1 <- server.SyncQueryView(streamB1) }()
+	streamB1.injectViewsRequest(newTestQNView(1, 2, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+	require.Eventually(t, func() bool { return h.getApplyCalls() == 2 }, time.Second, 5*time.Millisecond)
+
+	// 6. Stale upgraded Coord A (epoch=10, seq=99) arriving late MUST be rejected
+	// without closing legacy Coord B's active stream!
+	err = server.SyncQueryView(newMockServerStream(withStreamID(10, 99)))
+	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
+	streamB1.injectViewsRequest(newTestQNView(1, 3, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+	require.Eventually(t, func() bool { return h.getApplyCalls() == 3 }, time.Second, 5*time.Millisecond)
+	cancelB1()
+	<-errChB1
+
+	// 7. Legacy Coord B disconnects and reconnects untagged on same epoch=20 -> MUST succeed!
+	ctxB2, cancelB2 := context.WithCancel(context.Background())
+	streamB2 := newMockServerStream(ctxB2)
+	errChB2 := make(chan error, 1)
+	go func() { errChB2 <- server.SyncQueryView(streamB2) }()
+	streamB2.injectViewsRequest(newTestQNView(1, 4, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+	require.Eventually(t, func() bool { return h.getApplyCalls() == 4 }, time.Second, 5*time.Millisecond)
+	cancelB2()
+	<-errChB2
+
+	// 8. Upgraded Coord C wins election (liveEpoch=30, supportsEpoch=true):
+	// dead legacy Coord B trying to reconnect untagged BEFORE C opens its first stream
+	// MUST be rejected immediately!
+	setOwner(30, true, nil)
+	err = server.SyncQueryView(newMockServerStream(context.Background()))
+	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
+
+	// 9. Upgraded Coord C (epoch=30, seq=1) connects and syncs normally.
+	ctxC, cancelC := context.WithCancel(withStreamID(30, 1))
+	streamC := newMockServerStream(ctxC)
+	errChC := make(chan error, 1)
+	go func() { errChC <- server.SyncQueryView(streamC) }()
+	streamC.injectViewsRequest(newTestQNView(1, 5, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+	require.Eventually(t, func() bool { return h.getApplyCalls() == 5 }, time.Second, 5*time.Millisecond)
+
+	// 10. A stale resolver lookup returning liveEpoch < maxCoordEpoch (e.g. 20 < 30)
+	// MUST be rejected without closing active stream C.
+	setOwner(20, false, nil)
+	err = server.SyncQueryView(newMockServerStream(context.Background()))
+	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
+
+	cancelC()
+	<-errChC
 }

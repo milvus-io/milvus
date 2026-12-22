@@ -4,13 +4,16 @@ import (
 	"context"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 
@@ -31,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -192,4 +196,92 @@ func TestReadyViewReadsDuringQueryNodeStop(t *testing.T) {
 			require.NoError(t, err)
 		})
 	})
+}
+
+func TestQueryNodeViewSyncLegacyCoordTakeover(t *testing.T) {
+	var (
+		mu            sync.Mutex
+		liveEpoch     uint64 = 10
+		supportsEpoch        = true
+	)
+	resolver := func(context.Context) (uint64, bool, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return liveEpoch, supportsEpoch, nil
+	}
+
+	server := grpc.NewServer()
+	h := qnview.NewQNQueryViewHandler(noopQNSegmentManager{})
+	registerQueryViewSyncHandler(server, h, resolver)
+	conn := dialViewServer(t, server)
+	client := viewpb.NewViewSyncServiceClient(conn)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	// 1. Upgraded Coord A (epoch=10, seq=1) connects and cleanly closes.
+	streamA, err := client.SyncQueryView(handler.EncodeQueryViewSyncStreamToOutgoingContext(ctx, 10, 1))
+	require.NoError(t, err)
+	require.NoError(t, streamA.Send(&viewpb.SyncRequest{Request: &viewpb.SyncRequest_Close{Close: &viewpb.SyncCloseRequest{}}}))
+	respA, err := streamA.Recv()
+	require.NoError(t, err)
+	require.NotNil(t, respA.GetClose())
+	require.NoError(t, streamA.CloseSend())
+	_, err = streamA.Recv()
+	require.ErrorIs(t, err, io.EOF)
+
+	// 2. Legacy Coord B takes over (liveEpoch=20, supportsEpoch=false) untagged -> connects and syncs!
+	mu.Lock()
+	liveEpoch, supportsEpoch = 20, false
+	mu.Unlock()
+	streamB, err := client.SyncQueryView(ctx)
+	require.NoError(t, err)
+	require.NoError(t, streamB.Send(&viewpb.SyncRequest{Request: &viewpb.SyncRequest_Close{Close: &viewpb.SyncCloseRequest{}}}))
+	respB, err := streamB.Recv()
+	require.NoError(t, err)
+	require.NotNil(t, respB.GetClose())
+	require.NoError(t, streamB.CloseSend())
+	_, err = streamB.Recv()
+	require.ErrorIs(t, err, io.EOF)
+
+	// 3. Stale upgraded Coord A (epoch=10, seq=99) is rejected with Aborted.
+	staleA, err := client.SyncQueryView(handler.EncodeQueryViewSyncStreamToOutgoingContext(ctx, 10, 99))
+	require.NoError(t, err)
+	_, err = staleA.Recv()
+	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
+
+	// 4. Upgraded Coord C wins election (liveEpoch=30, supportsEpoch=true) -> dead legacy B rejected!
+	mu.Lock()
+	liveEpoch, supportsEpoch = 30, true
+	mu.Unlock()
+	staleB, err := client.SyncQueryView(ctx)
+	require.NoError(t, err)
+	_, err = staleB.Recv()
+	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
+
+	// 5. Verify Server.registerQueryViewServers wires etcdCli into LookupActiveCoordEpoch end-to-end.
+	etcdCli, err := etcd.GetEtcdClient(
+		paramtable.Get().EtcdCfg.UseEmbedEtcd.GetAsBool(),
+		paramtable.Get().EtcdCfg.EtcdUseSSL.GetAsBool(),
+		paramtable.Get().EtcdCfg.Endpoints.GetAsStrings(),
+		paramtable.Get().EtcdCfg.EtcdTLSCert.GetValue(),
+		paramtable.Get().EtcdCfg.EtcdTLSKey.GetValue(),
+		paramtable.Get().EtcdCfg.EtcdTLSCACert.GetValue(),
+		paramtable.Get().EtcdCfg.EtcdTLSMinVersion.GetValue(),
+	)
+	require.NoError(t, err)
+	defer etcdCli.Close()
+	qnSrv := &Server{
+		ctx:        ctx,
+		grpcServer: grpc.NewServer(),
+		etcdCli:    etcdCli,
+	}
+	qnSrv.registerQueryViewServers()
+	wiredConn := dialViewServer(t, qnSrv.grpcServer)
+	wiredClient := viewpb.NewViewSyncServiceClient(wiredConn)
+	// No active MixCoord in ephemeral test etcd -> untagged stream rejected via wired LookupActiveCoordEpoch.
+	untagged, err := wiredClient.SyncQueryView(ctx)
+	require.NoError(t, err)
+	_, err = untagged.Recv()
+	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
 }

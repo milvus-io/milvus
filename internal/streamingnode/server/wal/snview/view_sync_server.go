@@ -36,15 +36,21 @@ type pchannelSyncSlot struct {
 type PChannelViewSyncServer struct {
 	viewpb.UnimplementedViewSyncServiceServer
 
-	walManager pchannelWALProvider
+	walManager         pchannelWALProvider
+	coordOwnerResolver handler.CoordOwnerResolver
 
 	mu    sync.Mutex
 	slots map[string]*pchannelSyncSlot
 }
 
 func NewPChannelViewSyncServer(walManager pchannelWALProvider) *PChannelViewSyncServer {
+	return NewPChannelViewSyncServerWithCoordResolver(walManager, nil)
+}
+
+func NewPChannelViewSyncServerWithCoordResolver(walManager pchannelWALProvider, resolver handler.CoordOwnerResolver) *PChannelViewSyncServer {
 	return &PChannelViewSyncServer{
-		walManager: walManager,
+		walManager:         walManager,
+		coordOwnerResolver: resolver,
 	}
 }
 
@@ -168,10 +174,10 @@ func (s *PChannelViewSyncServer) resolveSyncServer(
 	}
 
 	prev := slot.entry
-	srv := handler.NewViewSyncServer(&pchannelScopedQueryViewHandler{
+	srv := handler.NewViewSyncServerWithCoordResolver(&pchannelScopedQueryViewHandler{
 		pchannel: pchannel.Name,
 		handler:  queryViewHandler,
-	})
+	}, s.coordOwnerResolver)
 	entry := &pchannelSyncServerEntry{
 		term:     pchannel.Term,
 		handler:  queryViewHandler,

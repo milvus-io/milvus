@@ -1476,3 +1476,60 @@ func TestSession_TryGetRegisteredRevision(t *testing.T) {
 	require.True(t, ok)
 	require.EqualValues(t, 42, rev)
 }
+
+func TestSession_LookupActiveCoordEpochAndCapabilityLabel(t *testing.T) {
+	ctx := context.Background()
+	_, _, err := LookupActiveCoordEpoch(ctx, nil, "root")
+	require.Error(t, err)
+	var nilSession *Session
+	_, _, err = nilSession.LookupActiveCoordEpoch(ctx)
+	require.Error(t, err)
+
+	etcdCli, err := etcd.GetEtcdClient(
+		paramtable.Get().EtcdCfg.UseEmbedEtcd.GetAsBool(),
+		paramtable.Get().EtcdCfg.EtcdUseSSL.GetAsBool(),
+		paramtable.Get().EtcdCfg.Endpoints.GetAsStrings(),
+		paramtable.Get().EtcdCfg.EtcdTLSCert.GetValue(),
+		paramtable.Get().EtcdCfg.EtcdTLSKey.GetValue(),
+		paramtable.Get().EtcdCfg.EtcdTLSCACert.GetValue(),
+		paramtable.Get().EtcdCfg.EtcdTLSMinVersion.GetValue(),
+	)
+	require.NoError(t, err)
+	defer etcdCli.Close()
+
+	metaRoot := fmt.Sprintf("test-coord-epoch-%d", time.Now().UnixNano())
+	defer etcdCli.Delete(ctx, metaRoot, clientv3.WithPrefix())
+
+	// No active MixCoord yet.
+	epoch, supportsEpoch, err := LookupActiveCoordEpoch(ctx, etcdCli, metaRoot)
+	require.NoError(t, err)
+	require.Zero(t, epoch)
+	require.False(t, supportsEpoch)
+
+	// Upgraded MixCoord A sets LabelQueryViewSyncEpoch before Register + ProcessActiveStandBy.
+	upgraded := NewSessionWithEtcd(ctx, metaRoot, etcdCli, WithResueNodeID(false))
+	require.NoError(t, upgraded.Init(typeutil.MixCoordRole, "127.0.0.1:19530", true))
+	upgraded.SetServerLabel(LabelQueryViewSyncEpoch, "1")
+	upgraded.SetEnableActiveStandBy(true)
+	require.NoError(t, upgraded.Register())
+	require.NoError(t, upgraded.ProcessActiveStandBy(nil))
+
+	epochA, supportsA, err := upgraded.LookupActiveCoordEpoch(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, upgraded.GetRegisteredRevision(), epochA)
+	require.True(t, supportsA, "ProcessActiveStandBy must preserve ServerLabels capability marker")
+
+	// Upgraded MixCoord A exits; legacy MixCoord B (without capability label) takes over.
+	upgraded.Stop()
+	legacy := NewSessionWithEtcd(ctx, metaRoot, etcdCli, WithResueNodeID(false))
+	require.NoError(t, legacy.Init(typeutil.MixCoordRole, "127.0.0.1:19531", true))
+	legacy.SetEnableActiveStandBy(true)
+	require.NoError(t, legacy.Register())
+	require.NoError(t, legacy.ProcessActiveStandBy(nil))
+	defer legacy.Stop()
+
+	epochB, supportsB, err := LookupActiveCoordEpoch(ctx, etcdCli, metaRoot)
+	require.NoError(t, err)
+	require.Greater(t, epochB, epochA)
+	require.False(t, supportsB)
+}

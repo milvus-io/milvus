@@ -55,16 +55,36 @@ func NewReliableSyncerWithEpoch(client ViewSyncClient, feedbackHandler ViewFeedb
 	}
 	// Seed all known PChannels, including those temporarily without an owner.
 	// SyncViews adds targets introduced after this snapshot.
+	s.mu.Lock()
 	for _, pchannel := range pchannels {
 		node := qviews.StreamingNode{PChannel: pchannel}
 		if s.resumableSyncers[node.Key()] == nil {
-			s.resumableSyncers[node.Key()] = newResumableSyncerWithEpoch(s.ctx, node, s.client, s.feedbackHandler, s.coordEpoch, &s.streamSeq)
+			s.createResumableSyncerLocked(node.Key(), node)
 		}
 	}
+	s.mu.Unlock()
 	s.drainWG.Add(1)
 	go s.watchNodeChanged()
 	client.RegisterNodeChangedNotifier(s.notifyNodeChanged)
 	return s
+}
+
+// createResumableSyncerLocked inserts a new resumableSyncer bound to an
+// owner-verified streamSeq allocator so a removed syncer can never allocate
+// a higher sequence number than its replacement. Caller must hold s.mu.
+func (s *reliableSyncer) createResumableSyncerLocked(nodeKey qviews.WorkNodeKey, node qviews.WorkNode) *resumableSyncer {
+	var rs *resumableSyncer
+	allocSeq := func() (uint64, bool) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closed || s.resumableSyncers[nodeKey] != rs {
+			return 0, false
+		}
+		return s.streamSeq.Add(1), true
+	}
+	rs = newResumableSyncerWithEpoch(s.ctx, node, s.client, s.feedbackHandler, s.coordEpoch, allocSeq)
+	s.resumableSyncers[nodeKey] = rs
+	return rs
 }
 
 // notifyNodeChanged coalesces membership-change notifications without blocking
@@ -152,8 +172,7 @@ func (s *reliableSyncer) syncViewsToNode(ctx context.Context, nodeKey qviews.Wor
 
 	mlog.Info(ctx, "ReliableSyncer: node discovered on demand, creating ResumableSyncer",
 		mlog.String("node", nodeKey))
-	rs := newResumableSyncerWithEpoch(s.ctx, node, s.client, s.feedbackHandler, s.coordEpoch, &s.streamSeq)
-	s.resumableSyncers[nodeKey] = rs
+	rs := s.createResumableSyncerLocked(nodeKey, node)
 	rs.Sync(views)
 	return false, nil
 }
@@ -170,10 +189,13 @@ func (s *reliableSyncer) Close() error {
 	s.cancel()
 	s.drainWG.Wait()
 
-	// Close all remaining ResumableSyncers (graceful shutdown, no drain).
+	// Cancel and detach all remaining ResumableSyncers under s.mu before waiting.
 	s.mu.Lock()
 	syncers := s.resumableSyncers
 	s.resumableSyncers = nil
+	for _, rs := range syncers {
+		rs.cancel()
+	}
 	s.mu.Unlock()
 
 	for _, rs := range syncers {
@@ -215,6 +237,9 @@ func (s *reliableSyncer) drainRemovedNodes() {
 	kept := removed[:0]
 	for _, r := range removed {
 		if s.resumableSyncers[r.key] == r.syncer {
+			// Cancel non-blockingly under s.mu before detaching so the removed
+			// syncer cannot allocate a higher sequence after a replacement is created.
+			r.syncer.cancel()
 			delete(s.resumableSyncers, r.key)
 			kept = append(kept, r)
 		}

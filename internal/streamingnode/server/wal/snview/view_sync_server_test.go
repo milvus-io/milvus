@@ -851,3 +851,82 @@ func TestPChannelViewSyncServerCleansUpEntryWhenWALUnavailable(t *testing.T) {
 		require.NoError(t, <-errCh2)
 	})
 }
+
+func TestPChannelViewSyncServerLegacyCoordTakeover(t *testing.T) {
+	walDone := make(chan struct{})
+	t.Cleanup(func() { close(walDone) })
+
+	h := &recordingQueryViewHandler{}
+	var (
+		mu            sync.Mutex
+		liveEpoch     uint64 = 10
+		supportsEpoch        = true
+	)
+	resolver := func(context.Context) (uint64, bool, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return liveEpoch, supportsEpoch, nil
+	}
+	server := NewPChannelViewSyncServerWithCoordResolver(&fakeViewSyncWALManager{
+		wal: &handlerBackedViewSyncWAL{unavailable: walDone, handler: h},
+	}, resolver)
+
+	newCtx := func(epoch, seq uint64) context.Context {
+		out := worknodehandler.EncodeQueryViewPChannelToOutgoingContext(context.Background(), types.PChannelInfo{
+			Name:       "p0",
+			Term:       1,
+			AccessMode: types.AccessModeRW,
+		})
+		out = worknodehandler.EncodeQueryViewSyncStreamToOutgoingContext(out, epoch, seq)
+		md, _ := metadata.FromOutgoingContext(out)
+		return metadata.NewIncomingContext(context.Background(), md)
+	}
+	req := &viewpb.SyncRequest{
+		Request: &viewpb.SyncRequest_Views{
+			Views: &viewpb.SyncQueryViewsRequest{
+				QueryViews: []*viewpb.QueryViewOfShard{{
+					Meta: &viewpb.QueryViewMeta{
+						CollectionId: 100,
+						ReplicaId:    1,
+						Vchannel:     "p0_100v0",
+						Version:      &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 1}, QueryVersion: 1},
+						State:        viewpb.QueryViewState_QueryViewStatePreparing,
+					},
+					StreamingNode: &viewpb.QueryViewOfStreamingNode{},
+				}},
+			},
+		},
+	}
+
+	// Upgraded Coord A (epoch=10, seq=1) connects, syncs, and exits.
+	sA := newTestSyncQueryViewServerStream(newCtx(10, 1))
+	errChA := make(chan error, 1)
+	go func() { errChA <- server.SyncQueryView(sA) }()
+	<-sA.recvStarted
+	sA.recvCh <- req
+	require.Eventually(t, func() bool { return h.getCalls() == 1 }, 2*time.Second, 5*time.Millisecond)
+	close(sA.recvCh)
+	require.NoError(t, <-errChA)
+
+	// Legacy Coord B takes over (liveEpoch=20, supportsEpoch=false) untagged -> succeeds & syncs.
+	mu.Lock()
+	liveEpoch, supportsEpoch = 20, false
+	mu.Unlock()
+	sB := newTestSyncQueryViewServerStream(newCtx(0, 0))
+	errChB := make(chan error, 1)
+	go func() { errChB <- server.SyncQueryView(sB) }()
+	<-sB.recvStarted
+	sB.recvCh <- req
+	require.Eventually(t, func() bool { return h.getCalls() == 2 }, 2*time.Second, 5*time.Millisecond)
+
+	// Stale upgraded Coord A (epoch=10, seq=99) is rejected without disrupting B.
+	require.Equal(t, codes.Aborted, grpcstatus.Code(server.SyncQueryView(newTestSyncQueryViewServerStream(newCtx(10, 99)))))
+	close(sB.recvCh)
+	require.NoError(t, <-errChB)
+
+	// Upgraded Coord C wins election (liveEpoch=30, supportsEpoch=true) -> dead legacy B rejected.
+	mu.Lock()
+	liveEpoch, supportsEpoch = 30, true
+	mu.Unlock()
+	require.Equal(t, codes.Aborted, grpcstatus.Code(server.SyncQueryView(newTestSyncQueryViewServerStream(newCtx(0, 0)))))
+}
