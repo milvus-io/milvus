@@ -44,6 +44,9 @@
 namespace milvus::indexbuilder {
 namespace {
 
+constexpr std::string_view kExpectedClusterGroupIdParamKey =
+    "__milvus_cluster_group_id";
+
 OptFieldT
 AdaptOptionalFields(const google::protobuf::RepeatedPtrField<
                     proto::indexcgo::OptionalFieldInfo>& fields) {
@@ -364,6 +367,22 @@ AdaptBuildIndexInfo(const proto::indexcgo::BuildIndexInfo& info,
     }
 
     auto params = AdaptParams(info);
+    int64_t expected_cluster_group_id = 0;
+    if (params.contains(kExpectedClusterGroupIdParamKey)) {
+        const auto& raw_group = params.at(kExpectedClusterGroupIdParamKey);
+        if (!info.vector_cluster_log_files().empty()) {
+            expected_cluster_group_id =
+                index::ParseInt64Param(raw_group,
+                                       kExpectedClusterGroupIdParamKey,
+                                       "cluster stats expected group id");
+            if (expected_cluster_group_id <= 0) {
+                ThrowInfo(DataFormatBroken,
+                          "expected positive cluster group id, got {}",
+                          expected_cluster_group_id);
+            }
+        }
+        params.erase(std::string(kExpectedClusterGroupIdParamKey));
+    }
     const auto index_type = NormalizeIndexType(params, purpose);
     const auto json_path = CanonicalJsonPath(params, field_type);
     const auto is_nested =
@@ -429,6 +448,9 @@ AdaptBuildIndexInfo(const proto::indexcgo::BuildIndexInfo& info,
         .staging_parent = staging_parent,
         .output = std::move(output),
         .json_path = json_path,
+        .vector_cluster_log_files = {info.vector_cluster_log_files().begin(),
+                                     info.vector_cluster_log_files().end()},
+        .expected_cluster_group_id = expected_cluster_group_id,
     };
 
     auto storage_config = MakeStorageProperties(info.storage_config());

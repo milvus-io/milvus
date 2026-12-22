@@ -27,6 +27,13 @@ Analyze(CAnalyze* res_analyze,
         const CPluginContext* plugin_context);
 
 CStatus
+AnalyzeWithCancellation(CAnalyze* res_analyze,
+                        const uint8_t* serialized_analyze_info,
+                        uint64_t len,
+                        const CPluginContext* plugin_context,
+                        void* cancellation_source);
+
+CStatus
 DeleteAnalyze(CAnalyze analyze);
 
 CStatus
@@ -35,6 +42,16 @@ GetAnalyzeResultMeta(CAnalyze analyze,
                      int64_t* centroid_file_size,
                      void* id_mapping_paths,
                      int64_t* id_mapping_sizes);
+
+// Borrowed pointers remain valid until DeleteAnalyze.
+// When num_centroids == 0 (no valid non-null/non-zero vectors in sample),
+// centroids_fp32 and group_offsets are set to nullptr.
+CStatus
+GetAnalyzeClusterInitResult(CAnalyze analyze,
+                            int64_t* num_centroids,
+                            int64_t* dim,
+                            const float** centroids_fp32,
+                            const int32_t** group_offsets);
 
 #ifdef __cplusplus
 };
