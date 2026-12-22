@@ -81,13 +81,9 @@ func newTaskRecorder(header, createdTime string) *timerecord.TimeRecorder {
 // preImportFileSizes obtains physical sizes once, before tasks are published.
 // An unavailable size is left unset so admission uses the segment target.
 func preImportFileSizes(ctx context.Context, mt *meta.Meta, job ImportJob, files []*internalpb.ImportFile) map[int64]int64 {
-	if mt == nil || len(files) == 0 {
+	if mt == nil || len(files) == 0 || ctx.Err() != nil {
 		return nil
 	}
-	// The V2 checker processes jobs in one loop. Bound best-effort sizing to
-	// its existing check interval so a slow object store cannot hold the loop.
-	ctx, cancel := context.WithTimeout(ctx, Params.DataCoordCfg.ImportCheckIntervalHigh.GetAsDuration(time.Second))
-	defer cancel()
 	cm, err := importutilv2.NewSourceChunkManager(ctx, job.GetOptions(), mt.ChunkManager)
 	if err != nil {
 		mlog.Warn(ctx, "preimport source sizing unavailable", mlog.FieldJobID(job.GetJobID()), mlog.Err(err))
@@ -101,7 +97,7 @@ func preImportFileSizes(ctx context.Context, mt *meta.Meta, job ImportJob, files
 		if ctx.Err() != nil {
 			break
 		}
-		size, err := storage.GetFilesSize(ctx, file.GetPaths(), cm)
+		size, err := importutilv2.GetImportFileSize(ctx, cm, file, job.GetOptions())
 		if err != nil {
 			mlog.Warn(ctx, "preimport file sizing unavailable", mlog.FieldJobID(job.GetJobID()), mlog.Int64("fileID", file.GetId()), mlog.Err(err))
 			continue

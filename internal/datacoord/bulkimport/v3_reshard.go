@@ -80,10 +80,10 @@ func createTask(jc *importV3JobContext, taskID int64, sources []reshardSource) e
 		return err
 	}
 	target := GetSegmentMaxSize(job, jc.indexMeta)
-	decoded := sumKnownBytes(sources, func(source reshardSource) int64 { return source.decoded })
+	inputBytes := sumKnownBytes(sources, func(source reshardSource) int64 { return source.size })
 	task := newReshardTask(&datapb.ReshardTask{
 		SegmentTargetBytes: target,
-		DecodedBytes:       decoded,
+		InputBytes:         inputBytes,
 		JobId:              job.GetJobID(),
 		TaskId:             taskID,
 		CollectionId:       job.GetCollectionID(),
@@ -135,9 +135,8 @@ func coveredSourceIDs(jc *importV3JobContext) (map[int64]struct{}, error) {
 }
 
 type reshardSource struct {
-	decoded int64
-	file    *internalpb.ImportFile
-	size    int64
+	file *internalpb.ImportFile
+	size int64
 }
 
 // groupSources implements stable one-dimensional BFD. ImportFile is the atom:
@@ -147,15 +146,13 @@ type reshardSource struct {
 // packing detail.
 //
 // Each destination gets two fragments, subject to MaxSizeInMBPerImportTask.
-// PreImport sizes (including metadata estimates and physical bytes) are packing
-// hints. Only fully measured decoded sizes also inform admission.
+// PreImport sizes inform both grouping and memory admission.
 func groupSources(jc *importV3JobContext, files []*internalpb.ImportFile) ([][]reshardSource, error) {
 	ctx, job := jc.ctx, jc.job
 	sizesByFile := preImportV3Sizes(jc.importMeta.GetTaskByJob(ctx, job.GetJobID(), WithType(PreImportTaskV3Type)))
 	sources := make([]reshardSource, 0, len(files))
 	for _, file := range files {
-		sizes := sizesByFile[file.GetId()]
-		sources = append(sources, reshardSource{file: file, size: sizes.packing, decoded: sizes.decoded})
+		sources = append(sources, reshardSource{file: file, size: sizesByFile[file.GetId()]})
 	}
 	sort.SliceStable(sources, func(i, j int) bool {
 		return sources[i].size > sources[j].size
