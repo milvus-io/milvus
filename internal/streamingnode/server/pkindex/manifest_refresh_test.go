@@ -853,7 +853,7 @@ func TestInstallIfNewerRecoveryKeepsDownloadsAndCleansUnsyncedFile(t *testing.T)
 		assert.Equal(t, []string{"910.sst", "911.sst"}, listSSTFiles(t, idx.sstStore.dir))
 	})
 
-	t.Run("resolveLocal removes target file left behind when DownloadFile fails after rename", func(t *testing.T) {
+	t.Run("resolveAllLocal removes target file left behind when DownloadFile fails after rename", func(t *testing.T) {
 		env := newTestEnv(t, syncScheduler{})
 		ch := env.channel(0)
 		idx := env.add(ch, "v0")
@@ -867,7 +867,7 @@ func TestInstallIfNewerRecoveryKeepsDownloadsAndCleansUnsyncedFile(t *testing.T)
 		flaky := &failNthDownloadStore{Store: env.store, failKey: key1, failOnce: true, writeBeforeFail: true}
 		idx.sstStore.remote = flaky
 
-		_, _, err := idx.sstStore.resolveLocal(ctx, basePath, sst1, nil, nil)
+		_, _, err := idx.sstStore.resolveAllLocal(ctx, basePath, []sst.Info{sst1}, nil, nil, 0)
 		require.Error(t, err)
 		assert.Empty(t, listSSTFiles(t, idx.sstStore.dir), "unsynced file left by failed DownloadFile must be removed")
 	})
@@ -1234,10 +1234,10 @@ func TestInstallCommittedErrorHonorsKeepDownloadsOnError(t *testing.T) {
 		key2 := pkroot.SSTKey(basePath, 981)
 
 		// Seed a previously retained download (979.sst) from an earlier superseded version.
-		stalePath, _, err := idx.sstStore.resolveLocal(ctx, basePath, stale, nil, nil)
+		staleTables, _, err := idx.sstStore.resolveAllLocal(ctx, basePath, []sst.Info{stale}, nil, nil, 0)
 		require.NoError(t, err)
 		idx.sstStore.mu.Lock()
-		idx.sstStore.retainedDownloads = map[sst.ID]string{stale.ID: stalePath}
+		idx.sstStore.retainedDownloads = map[sst.ID]string{stale.ID: staleTables[0].Path}
 		idx.sstStore.mu.Unlock()
 
 		counter := &failNthDownloadStore{Store: env.store}

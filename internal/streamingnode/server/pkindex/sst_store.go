@@ -48,6 +48,7 @@ type sstStore struct {
 	dir         string
 	sstBasePath string
 	remote      pkroot.Store
+	downloads   *downloadPool
 	logger      *mlog.Logger
 
 	mu                sync.Mutex
@@ -57,11 +58,12 @@ type sstStore struct {
 	resetEpoch        uint64
 }
 
-func newSSTStore(dir, sstBasePath string, remote pkroot.Store, logger *mlog.Logger) *sstStore {
+func newSSTStore(dir, sstBasePath string, remote pkroot.Store, downloads *downloadPool, logger *mlog.Logger) *sstStore {
 	return &sstStore{
 		dir:         dir,
 		sstBasePath: sstBasePath,
 		remote:      remote,
+		downloads:   downloads,
 		logger:      logger,
 	}
 }
@@ -192,44 +194,21 @@ func (s *sstStore) installIfNewer(ctx context.Context, eng *engine.Engine, m Man
 		return s.retireCovered(ctx, eng, m, local, guard, gens)
 	}
 
-	tables := make([]engine.CommittedTable, 0, len(m.SSTs))
-	var downloaded map[sst.ID]string
-	for _, ref := range m.SSTs {
-		dlCtx := ctx
-		var dlCancel context.CancelFunc
-		if guard.downloadTimeout > 0 {
-			dlCtx, dlCancel = context.WithTimeout(ctx, guard.downloadTimeout)
+	tables, downloaded, err := s.resolveAllLocal(ctx, m.SSTBasePath, m.SSTs, local, known, guard.downloadTimeout)
+	if err != nil {
+		s.mu.Lock()
+		orphans := s.settleInstallErrorLocked(m, downloaded, guard, err)
+		resetDuringCommit := guard.checkEpoch && s.resetEpoch != guard.epoch
+		supersededByReset := !resetDuringCommit && guard.resetTT != nil && m.CheckpointTimeTick < guard.resetTT.Load()
+		s.mu.Unlock()
+		s.removeObsolete(ctx, orphans)
+		if resetDuringCommit {
+			return errResetDuringCommit
 		}
-		path, didDownload, err := s.resolveLocal(dlCtx, m.SSTBasePath, ref, local, known)
-		dlTimedOut := dlCancel != nil && ctx.Err() == nil && errors.Is(dlCtx.Err(), context.DeadlineExceeded)
-		if dlCancel != nil {
-			dlCancel()
+		if supersededByReset {
+			return nil
 		}
-		if err != nil {
-			if dlTimedOut && !errors.Is(err, context.DeadlineExceeded) {
-				err = errors.Mark(err, context.DeadlineExceeded)
-			}
-			s.mu.Lock()
-			orphans := s.settleInstallErrorLocked(m, downloaded, guard, err)
-			resetDuringCommit := guard.checkEpoch && s.resetEpoch != guard.epoch
-			supersededByReset := !resetDuringCommit && guard.resetTT != nil && m.CheckpointTimeTick < guard.resetTT.Load()
-			s.mu.Unlock()
-			s.removeObsolete(ctx, orphans)
-			if resetDuringCommit {
-				return errResetDuringCommit
-			}
-			if supersededByReset {
-				return nil
-			}
-			return err
-		}
-		if didDownload {
-			if downloaded == nil {
-				downloaded = make(map[sst.ID]string)
-			}
-			downloaded[ref.ID] = path
-		}
-		tables = append(tables, engine.CommittedTable{Info: ref, Path: path})
+		return err
 	}
 
 	s.mu.Lock()
@@ -382,12 +361,102 @@ func (s *sstStore) retireCoveredLocked(ctx context.Context, eng *engine.Engine, 
 	return nil
 }
 
-// resolveLocal returns the local file of table ref and whether this call
-// downloaded it from remote storage. A file in the sst dir is reused when its
-// size matches the manifest, else it is replaced by a download. The paths of
-// local and known were installed by this process under the same table ID, so
-// they are reused without a size check.
-func (s *sstStore) resolveLocal(ctx context.Context, basePath string, ref sst.Info, local, known map[sst.ID]string) (string, bool, error) {
+type sstDownloadItem struct {
+	id   sst.ID
+	path string
+}
+
+// resolveAllLocal resolves every SST of refs to a local file path, preserving
+// the order of refs. Already-local tables (from local, known, or a matching
+// file in s.dir) are reused without network IO. Missing or size-mismatched
+// tables are downloaded concurrently through the node-level downloadPool.
+// When downloadTimeout > 0, each individual SST download is bounded by it.
+// On error, all newly completed downloads from this call are still returned
+// after in-flight downloads drain so the caller can retain or remove them via
+// settleInstallErrorLocked.
+func (s *sstStore) resolveAllLocal(ctx context.Context, basePath string, refs []sst.Info, local, known map[sst.ID]string, downloadTimeout time.Duration) ([]engine.CommittedTable, map[sst.ID]string, error) {
+	tables := make([]engine.CommittedTable, len(refs))
+	var toDownload []sstDownloadItem
+	var seenDownload map[sst.ID]struct{}
+
+	for i, ref := range refs {
+		path, needDownload, err := s.checkLocal(ctx, ref, local, known)
+		if err != nil {
+			return nil, nil, err
+		}
+		tables[i] = engine.CommittedTable{Info: ref, Path: path}
+		if !needDownload {
+			continue
+		}
+		if seenDownload == nil {
+			seenDownload = make(map[sst.ID]struct{})
+		}
+		if _, dup := seenDownload[ref.ID]; dup {
+			continue
+		}
+		seenDownload[ref.ID] = struct{}{}
+		toDownload = append(toDownload, sstDownloadItem{id: ref.ID, path: path})
+	}
+
+	if len(toDownload) == 0 {
+		return tables, nil, nil
+	}
+
+	if err := os.MkdirAll(s.dir, 0o755); err != nil {
+		return nil, nil, pkroot.MarkIO(err, "create sst dir %s", s.dir)
+	}
+
+	didDownload := make([]bool, len(toDownload))
+	err := s.downloads.run(ctx, len(toDownload), func(dlCtx context.Context, k int) error {
+		item := toDownload[k]
+		itemCtx := dlCtx
+		var dlCancel context.CancelFunc
+		if downloadTimeout > 0 {
+			itemCtx, dlCancel = context.WithTimeout(dlCtx, downloadTimeout)
+		}
+		dlErr := s.remote.DownloadFile(itemCtx, pkroot.SSTKey(basePath, int64(item.id)), item.path)
+		dlTimedOut := dlCancel != nil && dlCtx.Err() == nil && errors.Is(itemCtx.Err(), context.DeadlineExceeded)
+		if dlCancel != nil {
+			dlCancel()
+		}
+		if dlErr != nil {
+			// DownloadFile renames the temp file into place before calling syncDir.
+			// If syncDir fails, remove the unsynced file so it is never left untracked.
+			if rmErr := os.Remove(item.path); rmErr != nil && !os.IsNotExist(rmErr) {
+				s.logger.Warn(dlCtx, "failed to remove unsynced primary key index sst after download error",
+					mlog.String("path", item.path), mlog.Err(rmErr))
+			}
+			if dlTimedOut && !errors.Is(dlErr, context.DeadlineExceeded) {
+				dlErr = errors.Mark(dlErr, context.DeadlineExceeded)
+			}
+			return dlErr
+		}
+		didDownload[k] = true
+		s.logger.Info(dlCtx, "downloaded a committed primary key index table", mlog.Int64("sstID", int64(item.id)))
+		return nil
+	})
+
+	var downloaded map[sst.ID]string
+	for k, ok := range didDownload {
+		if !ok {
+			continue
+		}
+		if downloaded == nil {
+			downloaded = make(map[sst.ID]string)
+		}
+		downloaded[toDownload[k].id] = toDownload[k].path
+	}
+	if err != nil {
+		return nil, downloaded, err
+	}
+	return tables, downloaded, nil
+}
+
+// checkLocal checks whether ref already exists locally in local, known, or
+// s.dir with the expected size. If not, it returns the target local path and
+// needDownload=true. A local file with the wrong size is removed so the caller
+// can replace it.
+func (s *sstStore) checkLocal(ctx context.Context, ref sst.Info, local, known map[sst.ID]string) (string, bool, error) {
 	id := ref.ID
 	if p, ok := local[id]; ok {
 		return p, false, nil
@@ -409,19 +478,6 @@ func (s *sstStore) resolveLocal(ctx context.Context, basePath string, ref sst.In
 	case !os.IsNotExist(err):
 		return "", false, pkroot.MarkIO(err, "stat local sst %s", path)
 	}
-	if err := os.MkdirAll(s.dir, 0o755); err != nil {
-		return "", false, pkroot.MarkIO(err, "create sst dir %s", s.dir)
-	}
-	if err := s.remote.DownloadFile(ctx, pkroot.SSTKey(basePath, int64(id)), path); err != nil {
-		// DownloadFile renames the temp file into place before calling syncDir.
-		// If syncDir fails, remove the unsynced file so it is never left untracked.
-		if rmErr := os.Remove(path); rmErr != nil && !os.IsNotExist(rmErr) {
-			s.logger.Warn(ctx, "failed to remove unsynced primary key index sst after download error",
-				mlog.String("path", path), mlog.Err(rmErr))
-		}
-		return "", false, err
-	}
-	s.logger.Info(ctx, "downloaded a committed primary key index table", mlog.Int64("sstID", int64(id)))
 	return path, true, nil
 }
 
