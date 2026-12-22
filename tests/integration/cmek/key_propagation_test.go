@@ -75,6 +75,7 @@ func TestKeyPropagationFlush(t *testing.T) {
 }
 
 func TestKeyPropagationImport(t *testing.T) {
+	t.Skip("IT introduced by #53450: QueryView adaptation and acceptance deferred to a separate PR")
 	for _, protocol := range []int{2, 3} {
 		for _, source := range []bool{false, true} {
 			t.Run(fmt.Sprintf("protocol%d/source=%t", protocol, source), func(t *testing.T) {

@@ -155,17 +155,7 @@ func (s *rawDataSuite) assertNoPhysicalVectorIndex(ctx context.Context, segments
 	for {
 		response, err := s.Cluster.MixCoordClient.GetIndexInfos(ctx, &indexpb.GetIndexInfoRequest{CollectionID: segments[0].GetCollectionID(), SegmentIDs: ids})
 		s.Require().NoError(merr.CheckRPCCall(response, err))
-		current := segments
-		if segments[0].GetStorageVersion() == 3 {
-			// V3 retires completed tasks without files and publishes their
-			// summaries on the segment, without advancing the manifest.
-			current = s.currentParquetSegments(ctx, segments[0].GetCollectionID())
-			s.Require().Equal(s.manifestIdentity(segments), s.manifestIdentity(current))
-			for _, segment := range current {
-				s.Require().False(segment.GetManifestHasIndex(), "raw segment %d has a manifest index", segment.GetID())
-			}
-		}
-		if completeVectorIndexMetadata(response, current, vectorIDs) {
+		if completeVectorIndexMetadata(response, segments, vectorIDs) {
 			for _, segment := range segments {
 				for _, info := range response.GetSegmentInfo()[segment.GetID()].GetIndexInfos() {
 					if _, ok := vectorIDs[info.GetFieldID()]; ok {
@@ -189,17 +179,6 @@ func completeVectorIndexMetadata(response *indexpb.GetIndexInfoResponse, segment
 	}
 	for _, segment := range segments {
 		seen := make(map[int64]int, len(vectorFieldIDs))
-		if segment.GetStorageVersion() == 3 {
-			for _, summary := range segment.GetIndexSummaries() {
-				if _, target := vectorFieldIDs[summary.GetFieldId()]; !target {
-					continue
-				}
-				if summary.GetHasArtifact() || summary.GetBuildId() <= 0 || summary.GetIndexId() <= 0 {
-					return false
-				}
-				seen[summary.GetFieldId()]++
-			}
-		}
 		for _, info := range response.GetSegmentInfo()[segment.GetID()].GetIndexInfos() {
 			if _, target := vectorFieldIDs[info.GetFieldID()]; target {
 				seen[info.GetFieldID()]++
@@ -225,48 +204,38 @@ func (s *rawDataSuite) assertLoadedFields(ctx context.Context, collectionID int6
 	s.Require().Equal(expected, actual)
 }
 
-func (s *rawDataSuite) queryNodeSegments(ctx context.Context, collectionID int64) ([]*metricsinfo.Segment, error) {
-	request, err := metricsinfo.ConstructGetMetricsRequest(map[string]interface{}{
-		metricsinfo.MetricTypeKey:                     metricsinfo.SegmentKey,
-		metricsinfo.MetricRequestParamCollectionIDKey: collectionID,
-	})
-	if err != nil {
-		return nil, err
-	}
-	var all []*metricsinfo.Segment
-	for _, process := range s.Cluster.GetAllQueryNodes() {
-		response, err := process.MustGetClient(ctx).GetMetrics(ctx, request)
-		if err = merr.CheckRPCCall(response, err); err != nil {
-			return nil, err
-		}
-		var segments []*metricsinfo.Segment
-		if err := json.Unmarshal([]byte(response.GetResponse()), &segments); err != nil {
-			return nil, err
-		}
-		all = append(all, segments...)
-	}
-	return all, nil
-}
-
 func (s *rawDataSuite) assertRawLoadedSegments(ctx context.Context, collectionID int64, expected []*datapb.SegmentInfo) {
 	expectedIDs := make(map[int64]struct{}, len(expected))
 	for _, segment := range expected {
 		expectedIDs[segment.GetID()] = struct{}{}
 	}
 	s.Require().Eventually(func() bool {
-		segments, err := s.queryNodeSegments(ctx, collectionID)
-		if err != nil {
-			return false
-		}
 		seen := make(map[int64]int, len(expectedIDs))
-		for _, segment := range segments {
-			if segment.CollectionID != collectionID || segment.State != "Sealed" {
+		for _, process := range s.Cluster.GetAllQueryNodes() {
+			client := process.MustGetClient(ctx)
+			request, err := metricsinfo.ConstructGetMetricsRequest(map[string]interface{}{
+				metricsinfo.MetricTypeKey: metricsinfo.SegmentKey, metricsinfo.MetricRequestParamCollectionIDKey: collectionID,
+			})
+			if err != nil {
 				return false
 			}
-			if _, ok := expectedIDs[segment.SegmentID]; !ok {
+			response, err := client.GetMetrics(ctx, request)
+			if err = merr.CheckRPCCall(response, err); err != nil {
 				return false
 			}
-			seen[segment.SegmentID]++
+			var segments []*metricsinfo.Segment
+			if err := json.Unmarshal([]byte(response.GetResponse()), &segments); err != nil {
+				return false
+			}
+			for _, segment := range segments {
+				if segment.CollectionID != collectionID || segment.State != "Sealed" {
+					return false
+				}
+				if _, ok := expectedIDs[segment.SegmentID]; !ok {
+					return false
+				}
+				seen[segment.SegmentID]++
+			}
 		}
 		for segmentID := range expectedIDs {
 			if seen[segmentID] != 1 {

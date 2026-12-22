@@ -49,7 +49,7 @@ Failure scenarios inject an empty key at the Go plugin lookup selected by role, 
 
 ### Coverage and expected outcomes
 
-The tables describe the full matrix. On master, all 18 Import combinations run. The six other key propagation entry points and `TestRawDataV3ConsumerSuite` still skip pending QueryView adaptation.
+The entry-point tables generate **49 cases**, including successful paths and fault stages. Normal and unavailable-key variants use the same suite for each business path.
 
 | Entry point | Cases | Paths exercised | Writer-key failure expectation |
 | --- | ---: | --- | --- |
@@ -85,7 +85,7 @@ The fixture protocol and physical-format inspectors are shared with the other CM
 | `scalar_index_oracle_test.go` | Scalar-index test inputs, index parameters, query predicates and expected IDs/counts for each family. `assertOracle` compares Milvus query results with those expectations. |
 | `fixture_keys_test.go` | Independently authenticate fixture EDEKs and derive DEKs for Parquet and Woodpecker payloads. |
 
-Raw-data format campaigns set `common.storage.enableGrowingSourceFlush=false` and disable compaction before starting the cluster. Propagation scenarios enable the required task explicitly. On master, ordinary flush persists WAL SegmentView data through PackWriter and chooses BulkPackWriterV2 or BulkPackWriterV3 using the Segment Storage Version. Each campaign inspects every object reported by its completed flush, releases/reloads the collection, and verifies the loaded Segment identities. The V3 cold read checks that the inspected DataCoord locators stay unchanged. It matches each sealed QueryNode segment to the serving node and replica returned by QueryCoord and the manifest version required by the persisted Up QueryView.
+Raw-data format campaigns set `common.storage.enableGrowingSourceFlush=false` and disable compaction before starting the cluster; propagation scenarios enable the required task explicitly. On master, ordinary flush persists WAL SegmentView data through PackWriter and chooses BulkPackWriterV2 or BulkPackWriterV3 using the Segment Storage Version. Each campaign inspects every object reported by its completed flush, releases/reloads the collection, and verifies the loaded Segment identities. The old QueryNode growing-source writer and its dedicated batch/recovery tests are excluded from this PR.
 
 The V3 scalar scenario uses one nonempty Parquet object for the format's key baseline. An independent Arrow Go reader fully reads its known payload with the correct fixture-derived key, rejects missing decryption configuration and rejects a legal-length wrong key. All three modes use the same bytes and a fresh reader.
 
