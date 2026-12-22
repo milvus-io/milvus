@@ -21,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/proxypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/ce"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
@@ -82,6 +83,10 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 	// check if the collection exists
 	coll, err := c.meta.GetCollectionByName(ctx, req.GetDbName(), req.GetCollectionName(), typeutil.MaxTimestamp, false)
 	if err != nil {
+		return err
+	}
+
+	if err := c.validateCollectionLoadedForAlterProperties(ctx, coll.CollectionID, req.GetCollectionName(), req.GetProperties(), req.GetDeleteKeys()); err != nil {
 		return err
 	}
 
@@ -219,6 +224,124 @@ func validateReservedCollectionProperties(properties []*commonpb.KeyValuePair, d
 		return merr.WrapErrParameterInvalidMsg("cannot delete reserved collection property %s", common.MaxFieldIDKey)
 	}
 	return nil
+}
+
+func (c *Core) isCollectionLoadedForAlter(ctx context.Context, collectionID int64) (bool, error) {
+	if resources := qvresource.Resource(); resources != nil && resources.LoadConfigs != nil {
+		return resources.LoadConfigs.Contains(collectionID), nil
+	}
+	if c.mixCoord == nil {
+		return false, nil
+	}
+	resp, err := c.mixCoord.ShowLoadCollections(ctx, &querypb.ShowCollectionsRequest{
+		CollectionIDs: []int64{collectionID},
+	})
+	if err = merr.CheckRPCCall(resp, err); err != nil {
+		if errors.Is(err, merr.ErrCollectionNotLoaded) {
+			return false, nil
+		}
+		return false, err
+	}
+	return funcutil.SliceContain(resp.GetCollectionIDs(), collectionID), nil
+}
+
+func (c *Core) validateCollectionLoadedForAlterProperties(
+	ctx context.Context,
+	collectionID int64,
+	collectionName string,
+	properties []*commonpb.KeyValuePair,
+	deleteKeys []string,
+) error {
+	var hasMmap, hasWarmup bool
+	for _, prop := range properties {
+		switch {
+		case prop.GetKey() == common.MmapEnabledKey:
+			hasMmap = true
+		case common.IsWarmupKey(prop.GetKey()):
+			hasWarmup = true
+		}
+	}
+	var restrictedDeleteKey string
+	for _, key := range deleteKeys {
+		if key == common.MmapEnabledKey || common.IsWarmupKey(key) {
+			restrictedDeleteKey = key
+			break
+		}
+	}
+	if !hasMmap && !hasWarmup && restrictedDeleteKey == "" {
+		return nil
+	}
+
+	loaded, err := c.isCollectionLoadedForAlter(ctx, collectionID)
+	if err != nil {
+		return err
+	}
+	if !loaded {
+		return nil
+	}
+
+	mlog.Warn(ctx, "reject alter collection properties on loaded collection",
+		mlog.FieldCollectionID(collectionID),
+		mlog.FieldCollectionName(collectionName),
+	)
+	if hasMmap {
+		return merr.WrapErrCollectionLoaded(collectionName, "can not alter mmap properties if collection loaded")
+	}
+	if hasWarmup {
+		return merr.WrapErrCollectionLoaded(collectionName, "can not alter warmup properties if collection loaded")
+	}
+	if restrictedDeleteKey == common.MmapEnabledKey {
+		return merr.WrapErrCollectionLoaded(collectionName, "can not delete mmap properties if collection loaded")
+	}
+	return merr.WrapErrCollectionLoaded(collectionName, "can not delete %s properties if collection loaded", restrictedDeleteKey)
+}
+
+func (c *Core) validateCollectionLoadedForAlterFieldProperties(
+	ctx context.Context,
+	collectionID int64,
+	collectionName string,
+	properties []*commonpb.KeyValuePair,
+	deleteKeys []string,
+) error {
+	var hasMmap, hasWarmup bool
+	for _, prop := range properties {
+		switch {
+		case prop.GetKey() == common.MmapEnabledKey:
+			hasMmap = true
+		case common.IsWarmupKey(prop.GetKey()):
+			hasWarmup = true
+		}
+	}
+	var hasDeleteRestricted bool
+	for _, key := range deleteKeys {
+		if key == common.MmapEnabledKey || common.IsWarmupKey(key) {
+			hasDeleteRestricted = true
+			break
+		}
+	}
+	if !hasMmap && !hasWarmup && !hasDeleteRestricted {
+		return nil
+	}
+
+	loaded, err := c.isCollectionLoadedForAlter(ctx, collectionID)
+	if err != nil {
+		return err
+	}
+	if !loaded {
+		return nil
+	}
+
+	mlog.Warn(ctx, "reject alter collection field properties on loaded collection",
+		mlog.FieldCollectionID(collectionID),
+		mlog.FieldCollectionName(collectionName),
+	)
+	if hasMmap {
+		return merr.WrapErrCollectionLoaded(collectionName, "can not alter collection field properties if collection loaded")
+	}
+	if hasWarmup {
+		return merr.WrapErrCollectionLoaded(collectionName, "can not alter warmup if collection loaded")
+	}
+	return merr.WrapErrCollectionLoaded(collectionName, "can not drop collection field properties if collection loaded")
 }
 
 // broadcastAlterCollectionForAlterDynamicField broadcasts the put collection message for alter dynamic field.
