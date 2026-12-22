@@ -1,0 +1,59 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package observation
+
+import (
+	"slices"
+
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+)
+
+// CheckIndexes checks the segment-wide marker against the entire V3 manifest.
+// Only the PK field is constrained to an exact set of published index IDs.
+func CheckIndexes(seg *datapb.SegmentInfo, entries []storagev2.ManifestIndexInfo, pk int64, expected []int64) error {
+	if seg.GetManifestHasIndex() != (len(entries) > 0) {
+		return merr.WrapErrServiceInternalMsg("segment %d manifest %s: manifest_has_index=%t, entries=%d", seg.GetID(), seg.GetManifestPath(), seg.GetManifestHasIndex(), len(entries))
+	}
+	// Keep multiplicity so that an extra copy of an expected ID also fails.
+	var manifest, summaries []int64
+	for _, entry := range entries {
+		if entry.FieldID != pk && slices.Contains(expected, entry.IndexID) {
+			return merr.WrapErrServiceInternalMsg("segment %d manifest PK index %d belongs to field %d", seg.GetID(), entry.IndexID, entry.FieldID)
+		}
+		if entry.FieldID == pk {
+			manifest = append(manifest, entry.IndexID)
+		}
+	}
+	for _, summary := range seg.GetIndexSummaries() {
+		if summary.GetFieldId() != pk && slices.Contains(expected, summary.GetIndexId()) {
+			return merr.WrapErrServiceInternalMsg("segment %d summary PK index %d belongs to field %d", seg.GetID(), summary.GetIndexId(), summary.GetFieldId())
+		}
+		if summary.GetFieldId() == pk {
+			summaries = append(summaries, summary.GetIndexId())
+		}
+	}
+	want := slices.Clone(expected)
+	slices.Sort(want)
+	slices.Sort(manifest)
+	slices.Sort(summaries)
+	if !slices.Equal(manifest, want) || !slices.Equal(summaries, want) {
+		return merr.WrapErrServiceInternalMsg("segment %d field %d: expected index IDs %v, manifest %v, summaries %v", seg.GetID(), pk, want, manifest, summaries)
+	}
+	return nil
+}

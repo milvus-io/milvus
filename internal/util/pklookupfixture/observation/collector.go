@@ -44,9 +44,12 @@ type Read struct {
 }
 
 type Collector struct {
-	mu             sync.Mutex
-	calls          map[string][]Read
-	checked        map[string][]int64
+	mu      sync.Mutex
+	calls   map[string][]Read
+	checked map[string][]int64
+	// Segment IDs are unique for the life of this single-node MiniCluster.
+	// Remember each reader even while its peer is still converging.
+	sealed         map[int64]Read
 	batches, spans int
 	lastError      error
 }
@@ -100,7 +103,7 @@ func (c *Collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					Node: node, Segment: attr(a, "segment_id").GetIntValue(),
 					Manifest: attr(a, "manifest_version").GetIntValue(),
 					Readable: attr(a, "readable_version").GetIntValue(),
-					Returned: attr(a, "pk_lookup.returned").GetIntValue(),
+					Returned: returnedRows(a),
 					Path:     attr(a, "pk_lookup.path").GetStringValue(),
 				})
 			}
@@ -108,6 +111,22 @@ func (c *Collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/x-protobuf")
 	w.WriteHeader(http.StatusOK) // Empty ExportTraceServiceResponse.
+}
+
+// A missing or malformed count must never look like an explicit zero.
+func returnedRows(attrs []*common.KeyValue) int64 {
+	var count int64 = -1
+	for _, kv := range attrs {
+		if kv.GetKey() != "pk_lookup.returned" {
+			continue
+		}
+		value, ok := kv.GetValue().GetValue().(*common.AnyValue_IntValue)
+		if !ok || value.IntValue < 0 || count >= 0 {
+			return -1
+		}
+		count = value.IntValue
+	}
+	return count
 }
 
 func attr(values []*common.KeyValue, key string) *common.AnyValue {
@@ -140,18 +159,37 @@ func (c *Collector) validLocked(trace string, segments []int64) bool {
 		}
 	}
 	for _, call := range c.calls[trace] {
-		if call.Returned > 0 && !slices.Contains(segments, 0) && !slices.Contains(segments, call.Segment) {
+		if call.Returned < 0 {
+			return false
+		}
+		if slices.Contains(segments, 0) || slices.Contains(segments, call.Segment) {
+			continue
+		}
+		if call.Returned != 0 || call.Segment <= 0 || call.Node <= 0 || call.Path == "" {
 			return false
 		}
 	}
 	return len(segments) > 0
 }
 
-func (c *Collector) confirm(trace string, segments []int64) error {
+func (c *Collector) confirm(trace string, segments []int64, sealed ...Read) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.validLocked(trace, segments) {
 		return merr.WrapErrServiceInternalMsg("unexpected reads for trace %s segments %v: %+v", trace, segments, c.calls[trace])
+	}
+	// A fresh query under immediate handoff may wait for the first
+	// publication, but must not regress after observing a system reader.
+	for _, obs := range sealed {
+		if prev, ok := c.sealed[obs.Segment]; ok && (obs.Manifest < prev.Manifest || (prev.Path == "system_reader" && obs.Path != "system_reader")) {
+			return merr.WrapErrServiceInternalMsg("reader regressed on trace %s: previous %+v, observed %+v", trace, prev, obs)
+		}
+	}
+	if len(sealed) > 0 && c.sealed == nil {
+		c.sealed = make(map[int64]Read)
+	}
+	for _, obs := range sealed {
+		c.sealed[obs.Segment] = obs
 	}
 	if c.checked == nil {
 		c.checked = make(map[string][]int64)
@@ -224,7 +262,7 @@ func (c *Collector) AwaitProbe(ctx context.Context, trace string, want []Read, a
 		}
 		return nil, false, merr.WrapErrServiceInternalMsg("trace %s: expected %+v, observed %+v", trace, expected, obs)
 	}
-	if err := c.confirm(trace, ids); err != nil {
+	if err := c.confirm(trace, ids, got...); err != nil {
 		return nil, false, err
 	}
 	return got, ready, nil
@@ -250,7 +288,8 @@ func growing(call Read, node, segment, rows int64) bool {
 func (c *Collector) FromStreamingOnly(trace string, node, segment, rows int64) bool {
 	c.mu.Lock()
 	calls := c.calls[trace]
-	ok := len(calls) == 1 && growing(calls[0], node, segment, rows)
+	_, alreadySealed := c.sealed[segment]
+	ok := !alreadySealed && len(calls) == 1 && growing(calls[0], node, segment, rows)
 	c.mu.Unlock()
 	return ok && c.confirm(trace, []int64{0}) == nil
 }

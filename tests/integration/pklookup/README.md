@@ -59,14 +59,18 @@ ID. Segcore annotates the sampled `Find Limit Pk` span after the operator
 completes. For the same unsorted segment, the test requires `pk2offset` in the
 held phase and `system_reader` after publication and reload. It checks the
 QueryNode ID, manifest revision and native row count for each segment. The
-receiver checks pending spans once more at the export deadline. An older
-fallback view may remain visible briefly during propagation. Each retry must
-return the correct rows and validate all segments on its own trace. Reload
+receiver checks pending spans once more at the export deadline. During the
+first publication of each segment, the test permits an older fallback view.
+Once a segment serves a system reader, a later query cannot revert to a
+fallback, even while a peer is converging or the query limit changes. A
+sealed segment cannot revert to Growing. Each retry must return the correct
+rows and validate all segments on its own trace. Reload
 cannot supply the first reader observation. After cluster shutdown, the
 receiver drains in-flight requests and rechecks each accepted trace. A late
 second span for any probed segment fails the suite. Unexpected segments
 returning rows fail the sealed probe, including spans delivered late. An
-additional zero-row segment is allowed for sealed probes. A growing-only trace
+additional segment must explicitly report an integer count of zero. Missing,
+negative, repeated or mistyped counts fail verification. A growing-only trace
 permits exactly one call.
 
 The test requires a native build from this checkout, including the span
@@ -76,6 +80,12 @@ extra trace attributes. The gate itself is confined to the rewritten Go
 fixture.
 
 ## Persisted state
+
+For each L1 snapshot, the persisted `manifest_has_index` marker must agree with
+the presence of any entries in the manifest, including indexes on other
+fields. The manifest and segment summaries must each contain exactly the
+expected PK index IDs, without duplicates. A held task is excluded until
+publication.
 
 Each dispatch and read case resolves the persisted V3 manifest and checks the
 column group row ranges, data object digests, PK stats object digest, bounds
@@ -124,6 +134,11 @@ automatic compaction. A compaction that replaces a segment would invalidate the
 same-segment comparison.
 
 ## Running
+
+`testdata/required_cases.v1.txt` lists the 17 required leaf tests by full Go
+name. Compare the sorted leaf RUN and PASS events against this list to detect
+missing, skipped, duplicate or unexpected cases. The list is independent of
+test discovery. Update it when the intended suite changes.
 
 From the repository root, with the native build, etcd, MinIO and Pulsar
 available, run the package alone or run both failpoint suites with a shared

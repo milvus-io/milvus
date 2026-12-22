@@ -83,9 +83,28 @@ func TestReadCollector(t *testing.T) {
 	require.NoError(t, c.confirm(id, []int64{7}))
 	require.NoError(t, err)
 	require.Equal(t, Read{Node: 4, Segment: 7, Manifest: 3, Readable: 90, Returned: 2, Path: "system_reader"}, got)
-	// One request can read two sealed segments. A conflicting span for
-	// the already accepted segment in a later batch must still fail it.
-	sample.Attributes = []*common.KeyValue{num("segment_id", 8), str("pk_lookup.path", "system_reader")}
+	// An explicit zero is harmless. An absent, mistyped or ambiguous
+	// count must fail even if the extra span arrives after confirmation.
+	for _, tc := range []struct {
+		name  string
+		attrs []*common.KeyValue
+	}{
+		{"missing", nil},
+		{"wrong type", []*common.KeyValue{str("pk_lookup.returned", "0")}},
+		{"negative", []*common.KeyValue{num("pk_lookup.returned", -1)}},
+		{"duplicate", []*common.KeyValue{num("pk_lookup.returned", 0), num("pk_lookup.returned", 1)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sample.Attributes = append([]*common.KeyValue{num("segment_id", 8), str("pk_lookup.path", "system_reader")}, tc.attrs...)
+			send()
+			require.Contains(t, c.ambiguousReads(), id)
+			_, _, err := c.AwaitProbe(ctx, id, []Read{got}, false)
+			require.ErrorContains(t, err, "unexpected reads")
+			c.calls[id] = c.calls[id][:1]
+		})
+	}
+	// A second span for the accepted segment must also fail the probe.
+	sample.Attributes = []*common.KeyValue{num("segment_id", 8), str("pk_lookup.path", "system_reader"), num("pk_lookup.returned", 0)}
 	send()
 	require.Empty(t, c.ambiguousReads())
 	sample.Attributes = []*common.KeyValue{num("segment_id", 7), num("manifest_version", 2), str("pk_lookup.path", "pk2offset")}
@@ -246,4 +265,38 @@ func TestGrowingIdentity(t *testing.T) {
 		_, err = c.AwaitGrowing(t.Context(), "wrong", 5, 3)
 		require.Error(t, err)
 	}
+}
+
+func TestReaderProgressPerSegment(t *testing.T) {
+	original := Read{Node: 4, Segment: 7, Returned: 1, Manifest: 2, Path: "system_reader"}
+	replacement := Read{Node: 4, Segment: 8, Returned: 1, Manifest: 2, Path: "system_reader"}
+	old, stalePeer := original, replacement
+	old.Manifest, old.Path = 1, "pk2offset"
+	stalePeer.Manifest, stalePeer.Path = 1, "pk2offset"
+	want := []Read{original, replacement}
+	c := Collector{calls: map[string][]Read{
+		"F": {old, replacement}, "wait": {old, replacement}, "rollback": {original, stalePeer},
+		"I": want, "limit": {old}, "sn": {{Node: 5, Segment: 7, Returned: 1, Path: "growing_pk2offset"}},
+	}}
+	_, ready, err := c.AwaitProbe(t.Context(), "F", []Read{old, replacement}, true)
+	require.NoError(t, err)
+	require.True(t, ready)
+	_, ready, err = c.AwaitProbe(t.Context(), "wait", want, true)
+	require.NoError(t, err)
+	require.False(t, ready)
+	_, _, err = c.AwaitProbe(t.Context(), "rollback", want, true)
+	require.ErrorContains(t, err, "reader regressed")
+	_, ready, err = c.AwaitProbe(t.Context(), "I", want, true)
+	require.NoError(t, err)
+	require.True(t, ready)
+	_, _, err = c.AwaitProbe(t.Context(), "limit", want[:1], true)
+	require.ErrorContains(t, err, "reader regressed")
+	require.False(t, c.FromStreamingOnly("sn", 5, 7, 1))
+	// An unfinished probe must pin the peer that already used its reader.
+	partial := Collector{calls: c.calls}
+	_, ready, err = partial.AwaitProbe(t.Context(), "wait", want, true)
+	require.NoError(t, err)
+	require.False(t, ready)
+	_, _, err = partial.AwaitProbe(t.Context(), "rollback", want, true)
+	require.ErrorContains(t, err, "reader regressed")
 }

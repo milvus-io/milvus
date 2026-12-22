@@ -1,0 +1,70 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package observation
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
+)
+
+func TestPKIndexMetadata(t *testing.T) {
+	const pk = 100
+	system := storagev2.ManifestIndexInfo{FieldID: pk, IndexID: -pk}
+	user := storagev2.ManifestIndexInfo{FieldID: pk, IndexID: 42}
+	vector := storagev2.ManifestIndexInfo{FieldID: 101, IndexID: 43}
+	systemSummary := &datapb.SegmentIndexSummary{FieldId: pk, IndexId: -pk}
+	userSummary := &datapb.SegmentIndexSummary{FieldId: pk, IndexId: 42}
+	vectorSummary := &datapb.SegmentIndexSummary{FieldId: 101, IndexId: 43}
+	seg := &datapb.SegmentInfo{ID: 7}
+	require.NoError(t, CheckIndexes(seg, nil, pk, nil))
+	require.ErrorContains(t, CheckIndexes(seg, []storagev2.ManifestIndexInfo{vector}, pk, nil), "manifest_has_index")
+	seg.ManifestHasIndex = true
+	require.ErrorContains(t, CheckIndexes(seg, nil, pk, nil), "manifest_has_index")
+	seg.IndexSummaries = []*datapb.SegmentIndexSummary{vectorSummary}
+	require.NoError(t, CheckIndexes(seg, []storagev2.ManifestIndexInfo{vector}, pk, nil))
+	seg.IndexSummaries = []*datapb.SegmentIndexSummary{userSummary}
+	require.NoError(t, CheckIndexes(seg, []storagev2.ManifestIndexInfo{user}, pk, []int64{42}))
+	seg.IndexSummaries = []*datapb.SegmentIndexSummary{systemSummary}
+	require.NoError(t, CheckIndexes(seg, []storagev2.ManifestIndexInfo{system}, pk, []int64{-pk}))
+	seg.ManifestHasIndex = false
+	require.ErrorContains(t, CheckIndexes(seg, []storagev2.ManifestIndexInfo{system}, pk, []int64{-pk}), "manifest_has_index")
+	seg.ManifestHasIndex = true
+	entries := []storagev2.ManifestIndexInfo{user, vector, system}
+	want := []int64{-pk, 42}
+	require.ErrorContains(t, CheckIndexes(seg, entries, pk, want), "summaries")
+	seg.IndexSummaries = []*datapb.SegmentIndexSummary{systemSummary, userSummary, vectorSummary}
+	require.NoError(t, CheckIndexes(seg, entries, pk, want))
+	require.Error(t, CheckIndexes(seg, entries, pk, []int64{-pk}))
+	require.Error(t, CheckIndexes(seg, entries[:2], pk, want))
+	misplaced := system
+	misplaced.FieldID = 101
+	require.ErrorContains(t, CheckIndexes(seg, []storagev2.ManifestIndexInfo{misplaced, user}, pk, want), "belongs to field")
+	systemSummary.FieldId = 101
+	require.ErrorContains(t, CheckIndexes(seg, entries, pk, want), "belongs to field")
+	systemSummary.FieldId = pk
+	require.Error(t, CheckIndexes(seg, append(entries, user), pk, want))
+	ghost := storagev2.ManifestIndexInfo{FieldID: pk, IndexID: 99}
+	require.Error(t, CheckIndexes(seg, append(entries, ghost), pk, want))
+	seg.IndexSummaries = append(seg.IndexSummaries, systemSummary)
+	require.Error(t, CheckIndexes(seg, entries, pk, want))
+	seg.IndexSummaries[3] = &datapb.SegmentIndexSummary{FieldId: pk, IndexId: 99}
+	require.Error(t, CheckIndexes(seg, entries, pk, want))
+}

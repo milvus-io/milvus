@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/bloomfilter"
 	"github.com/milvus-io/milvus/internal/util/pklookupfixture"
+	"github.com/milvus-io/milvus/internal/util/pklookupfixture/observation"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -157,19 +158,19 @@ func (s *dispatchSuite) verifyL1(ctx context.Context, r *readCase, pk int64, seg
 	s.T().Logf("L1 segment=%d rows=%d manifest=%s groups=%d stats=%s min=%v max=%v bloom=%s", seg.GetID(), seg.GetNumOfRows(), manifest, len(groups), paths[0], stat.MinPk.GetValue(), stat.MaxPk.GetValue(), stat.BF.Type())
 	entries, err := packed.GetManifestIndexInfos(manifest, cfg)
 	s.Require().NoError(err)
-	indexes := make(map[int64]indexSnapshot)
-	for _, indexID := range append([]int64{-pk}, userIDs...) {
-		if indexID == 0 {
-			continue
+	var expected []int64
+	for _, id := range append([]int64{-pk}, userIDs...) {
+		if id != 0 && (hit == nil || hit.IndexID != id) {
+			expected = append(expected, id)
 		}
-		var pending *pklookupfixture.Receipt
-		if hit != nil && hit.IndexID == indexID {
-			pending = hit
-		}
-		snap := s.verifyLookup(ctx, seg, pk, indexID, entries, pending)
-		if pending == nil {
-			indexes[indexID] = snap
-		}
+	}
+	s.Require().NoError(observation.CheckIndexes(seg, entries, pk, expected))
+	if hit != nil {
+		s.verifyLookup(ctx, seg, pk, hit.IndexID, entries, hit)
+	}
+	indexes := make(map[int64]indexSnapshot, len(expected))
+	for _, id := range expected {
+		indexes[id] = s.verifyLookup(ctx, seg, pk, id, entries, nil)
 	}
 	return physicalData{indexes: indexes, groups: groups, statsPath: paths[0], statsDigest: sha256.Sum256(blob), dataDigests: dataDigests}
 }
