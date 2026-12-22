@@ -612,6 +612,7 @@ func TestSnapshotImportTaskFailureDoesNotPublishPartialOutput(t *testing.T) {
 		segment := mt.GetSegment(ctx, id)
 		require.Zero(t, segment.GetCommitTimestamp())
 	}
+	assertRecovery("after rejected commit")
 	require.True(t, proto.Equal(existing.SegmentInfo, mt.GetSegment(ctx, existingID).SegmentInfo))
 }
 

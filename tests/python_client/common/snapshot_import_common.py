@@ -35,6 +35,7 @@ from minio.credentials import StaticProvider
 from minio.error import MinioAdminException, S3Error
 from minio.minioadmin import MinioAdmin
 from pymilvus import DataType, Function, FunctionType
+from pymilvus.exceptions import MilvusException
 from shapely import wkt
 from utils.util_log import test_log as log
 
@@ -131,6 +132,27 @@ def wait_for_snapshot_export(url, job_id, db_name, api_key, timeout=300):
             return progress
         time.sleep(1)
     pytest.fail(f"Snapshot export {job_id} did not finish within {timeout}s: {progress}")
+
+
+def drop_snapshot_with_retry(client, snapshot, source, db_name):
+    """Drop snapshot from source in db_name using the raw PyMilvus client.
+
+    Export may complete before DataCoord releases the source pin. Retry only
+    error 2601 for up to 60 seconds and propagate all other errors immediately.
+    """
+    deadline = time.monotonic() + 60
+    timeout = 30
+    while True:
+        try:
+            client.drop_snapshot(snapshot, source, db_name=db_name, timeout=timeout)
+            return
+        except MilvusException as err:
+            if err.code != 2601 or time.monotonic() + 1 >= deadline:
+                raise
+            time.sleep(1)
+            timeout = min(30, deadline - time.monotonic())
+            if timeout <= 0:
+                raise
 
 
 def _private_export_prefix(prefix):
@@ -848,7 +870,7 @@ class BatchContext:
         for source, snapshot in reversed(self.snapshots):
             if self.client.has_collection(source):
                 if snapshot in self.client.list_snapshots(source, db_name=self.db):
-                    self.client.drop_snapshot(snapshot, source, db_name=self.db)
+                    drop_snapshot_with_retry(self.client, snapshot, source, self.db)
         for name in reversed(self.collections):
             if self.client.has_collection(name):
                 self.client.drop_collection(name)

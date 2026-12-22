@@ -44,6 +44,7 @@ from common.snapshot_import_common import (
     build_legacy_storage_fixture,
     bundle_fingerprints,
     copy_legacy_descriptors,
+    drop_snapshot_with_retry,
     export_snapshot,
     external_snapshot_bucket,
     foreign_export_uri,
@@ -2853,7 +2854,28 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         assert self._definitions(client, target) == before
 
     def _assert_lifecycle_search(self, client, target, expected):
-        """FLAT/L2 checks also work when the sentinel is the only visible row."""
+        """Check source visibility separately from the nearest neighbors of visible rows."""
+        # Recreate the same source vector even when expected contains only target rows.
+        probe = self._snapshot_lifecycle_rows([42], "src")[0]
+        source_hits = self.search(
+            client,
+            target,
+            data=[probe["vec"]],
+            anns_field="vec",
+            filter="id >= 0 and id < 128",
+            limit=1,
+            search_params={"metric_type": "L2"},
+            consistency_level="Strong",
+            timeout=30,
+        )[0]
+        assert len(source_hits) == 1
+        if probe["id"] in expected:
+            assert len(source_hits[0]) == 1
+            assert source_hits[0][0]["id"] == probe["id"]
+            assert source_hits[0][0]["distance"] == pytest.approx(0, abs=1e-6)
+        else:
+            assert len(source_hits[0]) == 0, f"Unexpected snapshot rows visible in Search: {source_hits[0]}"
+
         keys = sorted(expected)
         queries = [expected[pk]["vec"] for pk in keys[:: max(1, len(keys) // 3)][:3]]
         limit = min(5, len(expected))
@@ -2930,7 +2952,7 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
                         self.has_collection(client, name)[0]
                         and snap in self.list_snapshots(client, name, db_name=db_name)[0]
                     ):
-                        self.drop_snapshot(client, snap, name, db_name=db_name)
+                        drop_snapshot_with_retry(client, snap, name, db_name)
                 if self.has_collection(client, targets["unindexed"])[0]:
                     self.drop_collection(client, targets["unindexed"])
             else:
@@ -3542,7 +3564,7 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
                     remove_snapshot_export(store, bucket, prefix)
                 if self.has_collection(client, source)[0]:
                     if snapshot_s2 in self.list_snapshots(client, source, db_name=db_name)[0]:
-                        self.drop_snapshot(client, snapshot_s2, source, db_name=db_name)
+                        drop_snapshot_with_retry(client, snapshot_s2, source, db_name)
                 if self.has_collection(client, target_s2)[0]:
                     self.drop_collection(client, target_s2)
                     assert not self.has_collection(client, target_s2)[0]
@@ -3581,16 +3603,7 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
                 else:
                     if self.has_collection(client, source)[0]:
                         if snapshot in self.list_snapshots(client, source, db_name=db_name)[0]:
-                            # Export completion can precede asynchronous source-pin release.
-                            deadline = time.monotonic() + 60
-                            while True:
-                                try:
-                                    client.drop_snapshot(snapshot, source, db_name=db_name, timeout=30)
-                                    break
-                                except MilvusException as err:
-                                    if err.code != 2601 or time.monotonic() >= deadline:
-                                        raise
-                                    time.sleep(1)
+                            drop_snapshot_with_retry(client, snapshot, source, db_name)
                     for name in (target, source):
                         if self.has_collection(client, name)[0]:
                             self.drop_collection(client, name)
