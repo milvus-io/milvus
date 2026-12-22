@@ -363,5 +363,55 @@ TEST_F(GrowingFooterTest, OverlapsOpensAndReusesFootersInBinlogOrder) {
     EXPECT_EQ(fs->counts->handles, 0);
 }
 
+TEST_F(GrowingFooterTest, OpenFailureDrainsOnlyTheCurrentBatch) {
+    auto paths = keys;
+    paths.front() = "missing.parquet";
+    try {
+        PrepareGrowingParquetFiles(paths, fs, priority, nullptr, 1, 100);
+        FAIL() << "expected open failure";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::StorageError);
+        EXPECT_NE(std::string(e.what()).find(paths.front()), std::string::npos);
+    }
+    EXPECT_EQ(fs->counts->opens, 3);
+    EXPECT_EQ(fs->counts->handles, 0);
+    EXPECT_EQ(fs->counts->data_reads, 0);
+}
+
+TEST_F(GrowingFooterTest, CancellationStopsBeforeNextBatch) {
+    folly::CancellationSource cancel;
+    OpContext ctx(cancel.getToken());
+    ctx.runtime_load_priority = proto::common::LoadPriority::LOW;
+    fs->counts->on_open = [&](const std::string&) {
+        auto key = storage::CurrentLoadSchedulingKey();
+        EXPECT_EQ(key.sequence, ctx.sequence_id);
+        EXPECT_EQ(key.priority, storage::LoadSchedulingPriority::Low);
+        cancel.requestCancellation();
+    };
+    try {
+        PrepareGrowingParquetFiles(keys, fs, priority, &ctx, 1, 100);
+        FAIL() << "expected cancellation";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
+    }
+    EXPECT_GE(fs->counts->opens, 1);
+    EXPECT_LE(fs->counts->opens, 4);
+    EXPECT_EQ(fs->counts->handles, 0);
+    EXPECT_EQ(fs->counts->data_reads, 0);
+}
+
+TEST_F(GrowingFooterTest, CancellationDuringSingleOpen) {
+    folly::CancellationSource cancel;
+    OpContext ctx(cancel.getToken());
+    fs->counts->on_open = [&](const std::string&) {
+        cancel.requestCancellation();
+    };
+    EXPECT_THROW(
+        PrepareGrowingParquetFiles({keys.front()}, fs, priority, &ctx, 1, 100),
+        SegcoreError);
+    EXPECT_EQ(fs->counts->opens, 1);
+    EXPECT_EQ(fs->counts->handles, 0);
+}
+
 }  // namespace
 }  // namespace milvus::segcore
