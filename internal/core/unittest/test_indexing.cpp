@@ -1079,6 +1079,10 @@ TEST(Indexing, HnswEmbListBuildAllNullNullableFromBinlog) {
     EXPECT_EQ(vec_index->Count(), 0);
     EXPECT_TRUE(vec_index->HasRawData());
     EXPECT_FALSE(vec_index->IsIndexRefineEnabled());
+    EXPECT_TRUE(
+        vec_index->SupportsFilterStrategy(knowhere::FilterStrategy::Pre));
+    EXPECT_FALSE(
+        vec_index->SupportsFilterStrategy(knowhere::FilterStrategy::In));
 
     auto create_index_result = index->Upload();
     ASSERT_GT(create_index_result->GetSerializedSize(), 0);
@@ -1101,6 +1105,10 @@ TEST(Indexing, HnswEmbListBuildAllNullNullableFromBinlog) {
     EXPECT_EQ(loaded_vec_index->Count(), 0);
     EXPECT_TRUE(loaded_vec_index->HasRawData());
     EXPECT_FALSE(loaded_vec_index->IsIndexRefineEnabled());
+    EXPECT_TRUE(loaded_vec_index->SupportsFilterStrategy(
+        knowhere::FilterStrategy::Pre));
+    EXPECT_FALSE(
+        loaded_vec_index->SupportsFilterStrategy(knowhere::FilterStrategy::In));
 
     std::vector<float> iterator_queries(2 * dim, 0.1F);
     auto iterator_dataset =
@@ -2408,6 +2416,10 @@ TEST(Indexing, DiskAnnEmbListBuildAllNullNullableFromBinlog) {
     EXPECT_EQ(vec_index->Count(), 0);
     EXPECT_TRUE(vec_index->HasRawData());
     EXPECT_FALSE(vec_index->IsIndexRefineEnabled());
+    EXPECT_TRUE(
+        vec_index->SupportsFilterStrategy(knowhere::FilterStrategy::Pre));
+    EXPECT_FALSE(
+        vec_index->SupportsFilterStrategy(knowhere::FilterStrategy::In));
 
     auto create_index_result = index->Upload();
     ASSERT_GT(create_index_result->GetSerializedSize(), 0);
@@ -2435,6 +2447,10 @@ TEST(Indexing, DiskAnnEmbListBuildAllNullNullableFromBinlog) {
     EXPECT_EQ(loaded_vec_index->Count(), 0);
     EXPECT_TRUE(loaded_vec_index->HasRawData());
     EXPECT_FALSE(loaded_vec_index->IsIndexRefineEnabled());
+    EXPECT_TRUE(loaded_vec_index->SupportsFilterStrategy(
+        knowhere::FilterStrategy::Pre));
+    EXPECT_FALSE(
+        loaded_vec_index->SupportsFilterStrategy(knowhere::FilterStrategy::In));
 
     std::vector<float> iterator_queries(2 * dim, 0.1F);
     auto iterator_dataset =

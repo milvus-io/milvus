@@ -144,6 +144,14 @@ class VectorMemIndex : public VectorIndex {
         build_options_.growing = true;
     }
 
+    bool
+    SupportsFilterStrategy(knowhere::FilterStrategy strategy) const override;
+
+    bool
+    IsDiskIndex() const override {
+        return GetIndexType() == knowhere::IndexEnum::INDEX_AISAQ;
+    }
+
  protected:
     const knowhere::Index<knowhere::IndexNode>&
     GetNativeIndex() const override {
