@@ -861,11 +861,12 @@ func TestPChannelViewSyncServerLegacyCoordTakeover(t *testing.T) {
 		mu            sync.Mutex
 		liveEpoch     uint64 = 10
 		supportsEpoch        = true
+		hasOwner             = true
 	)
-	resolver := func(context.Context) (uint64, bool, error) {
+	resolver := func(context.Context) (uint64, bool, bool, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		return liveEpoch, supportsEpoch, nil
+		return liveEpoch, supportsEpoch, hasOwner, nil
 	}
 	server := NewPChannelViewSyncServerWithCoordResolver(&fakeViewSyncWALManager{
 		wal: &handlerBackedViewSyncWAL{unavailable: walDone, handler: h},
@@ -908,9 +909,9 @@ func TestPChannelViewSyncServerLegacyCoordTakeover(t *testing.T) {
 	close(sA.recvCh)
 	require.NoError(t, <-errChA)
 
-	// Legacy Coord B takes over (liveEpoch=20, supportsEpoch=false) untagged -> succeeds & syncs.
+	// Legacy Coord B takes over (liveEpoch=20, supportsEpoch=false, hasOwner=true) untagged -> succeeds & syncs.
 	mu.Lock()
-	liveEpoch, supportsEpoch = 20, false
+	liveEpoch, supportsEpoch, hasOwner = 20, false, true
 	mu.Unlock()
 	sB := newTestSyncQueryViewServerStream(newCtx(0, 0))
 	errChB := make(chan error, 1)
@@ -924,9 +925,9 @@ func TestPChannelViewSyncServerLegacyCoordTakeover(t *testing.T) {
 	close(sB.recvCh)
 	require.NoError(t, <-errChB)
 
-	// Upgraded Coord C wins election (liveEpoch=30, supportsEpoch=true) -> dead legacy B rejected.
+	// Upgraded Coord C wins election (liveEpoch=30, supportsEpoch=true, hasOwner=true) -> dead legacy B rejected.
 	mu.Lock()
-	liveEpoch, supportsEpoch = 30, true
+	liveEpoch, supportsEpoch, hasOwner = 30, true, true
 	mu.Unlock()
 	require.Equal(t, codes.Aborted, grpcstatus.Code(server.SyncQueryView(newTestSyncQueryViewServerStream(newCtx(0, 0)))))
 }
@@ -940,13 +941,14 @@ func TestPChannelViewSyncServerLegacyNonPreemptionAndWatchAdvancement(t *testing
 		mu            sync.Mutex
 		liveEpoch     uint64 = 20
 		supportsEpoch        = false
+		hasOwner             = true
 		pauseNext            = false
 		pausedCh             = make(chan struct{})
 		releaseCh            = make(chan struct{})
 	)
-	resolver := func(context.Context) (uint64, bool, error) {
+	resolver := func(context.Context) (uint64, bool, bool, error) {
 		mu.Lock()
-		e, sup, pause := liveEpoch, supportsEpoch, pauseNext
+		e, sup, owner, pause := liveEpoch, supportsEpoch, hasOwner, pauseNext
 		if pause {
 			pauseNext = false
 		}
@@ -955,7 +957,7 @@ func TestPChannelViewSyncServerLegacyNonPreemptionAndWatchAdvancement(t *testing
 			close(pausedCh)
 			<-releaseCh
 		}
-		return e, sup, nil
+		return e, sup, owner, nil
 	}
 	server := NewPChannelViewSyncServerWithCoordResolver(&fakeViewSyncWALManager{
 		wal: &handlerBackedViewSyncWAL{unavailable: walDone, handler: h},
@@ -988,8 +990,8 @@ func TestPChannelViewSyncServerLegacyNonPreemptionAndWatchAdvancement(t *testing
 		},
 	}
 
-	// 1. Dual legacy non-preemption: D connects at (20, false); delayed legacy B reading (20, false)
-	// MUST be rejected without closing D!
+	// 1. Dual legacy non-preemption: D connects at (20, false, true); delayed legacy B reading
+	// (20, false, true) MUST be rejected without closing D!
 	sD := newTestSyncQueryViewServerStream(newCtx(0, 0))
 	errChD := make(chan error, 1)
 	go func() { errChD <- server.SyncQueryView(sD) }()
@@ -1001,8 +1003,8 @@ func TestPChannelViewSyncServerLegacyNonPreemptionAndWatchAdvancement(t *testing
 	sD.recvCh <- req
 	require.Eventually(t, func() bool { return h.getCalls() == 2 }, 2*time.Second, 5*time.Millisecond)
 
-	// 2. Paused legacy open B2 reads (20, false) and pauses; watch notifies upgraded C (30, true)
-	// BEFORE C opens -> revokes active sD AND rejects paused B2!
+	// 2. Paused legacy open B2 reads (20, false, true) and pauses; watch notifies upgraded C
+	// (30, true, true) BEFORE C opens -> revokes active sD AND rejects paused B2!
 	mu.Lock()
 	pauseNext = true
 	mu.Unlock()
@@ -1011,9 +1013,9 @@ func TestPChannelViewSyncServerLegacyNonPreemptionAndWatchAdvancement(t *testing
 	<-pausedCh
 
 	mu.Lock()
-	liveEpoch, supportsEpoch = 30, true
+	liveEpoch, supportsEpoch, hasOwner = 30, true, true
 	mu.Unlock()
-	server.AdvanceObservedCoord(30, true)
+	server.AdvanceObservedCoord(30, true, true)
 
 	// Active sD is revoked and rejects further ApplyViews with Aborted.
 	sD.recvCh <- req
@@ -1032,16 +1034,40 @@ func TestPChannelViewSyncServerLegacyNonPreemptionAndWatchAdvancement(t *testing
 	sC.recvCh <- req
 	require.Eventually(t, func() bool { return h.getCalls() == 3 }, 2*time.Second, 5*time.Millisecond)
 	require.Equal(t, codes.Aborted, grpcstatus.Code(server.SyncQueryView(newTestSyncQueryViewServerStream(newCtx(0, 0)))))
+
+	// Zero-epoch AdvanceObservedCoord MUST be a no-op while sC is active:
+	// observed state does not change and sC remains active and can still apply views.
+	server.AdvanceObservedCoord(0, false, false)
+	server.AdvanceObservedCoord(0, true, true)
+	server.mu.Lock()
+	require.EqualValues(t, 30, server.observedEpoch)
+	require.True(t, server.observedSupportsEpoch)
+	require.True(t, server.observedHasOwner)
+	server.mu.Unlock()
+	sC.recvCh <- req
+	require.Eventually(t, func() bool { return h.getCalls() == 4 }, 2*time.Second, 5*time.Millisecond)
+
 	close(sC.recvCh)
 	require.NoError(t, <-errChC)
 
-	// Zero-epoch AdvanceObservedCoord is a no-op.
-	server.AdvanceObservedCoord(0, false)
-
-	// A WAL without an unavailable channel also inherits observedEpoch on slot creation.
+	// 4. New-slot floor inheritance (including WAL with nil unavailable channel):
+	// verify using TAGGED streams (which bypass coordOwnerResolver!) that a newly created
+	// slot inherits observedEpoch=30 (rejects tagged (20, 1), accepts tagged (30, 1)).
+	noUnavailH := &recordingQueryViewHandler{}
 	noUnavailServer := NewPChannelViewSyncServerWithCoordResolver(&fakeViewSyncWALManager{
-		wal: &handlerBackedViewSyncWAL{unavailable: nil, handler: &recordingQueryViewHandler{}},
+		wal: &handlerBackedViewSyncWAL{unavailable: nil, handler: noUnavailH},
 	}, resolver)
-	noUnavailServer.AdvanceObservedCoord(30, true)
-	require.Equal(t, codes.Aborted, grpcstatus.Code(noUnavailServer.SyncQueryView(newTestSyncQueryViewServerStream(newCtx(0, 0)))))
+	noUnavailServer.AdvanceObservedCoord(25, false, false)
+	noUnavailServer.AdvanceObservedCoord(30, true, true)
+	require.Equal(t, codes.Aborted, grpcstatus.Code(noUnavailServer.SyncQueryView(newTestSyncQueryViewServerStream(newCtx(20, 1)))))
+	require.Zero(t, noUnavailH.getCalls())
+
+	sNew := newTestSyncQueryViewServerStream(newCtx(30, 1))
+	errChNew := make(chan error, 1)
+	go func() { errChNew <- noUnavailServer.SyncQueryView(sNew) }()
+	<-sNew.recvStarted
+	sNew.recvCh <- req
+	require.Eventually(t, func() bool { return noUnavailH.getCalls() == 1 }, 2*time.Second, 5*time.Millisecond)
+	close(sNew.recvCh)
+	require.NoError(t, <-errChNew)
 }

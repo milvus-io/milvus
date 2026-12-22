@@ -203,11 +203,12 @@ func TestQueryNodeViewSyncLegacyCoordTakeover(t *testing.T) {
 		mu            sync.Mutex
 		liveEpoch     uint64 = 10
 		supportsEpoch        = true
+		hasOwner             = true
 	)
-	resolver := func(context.Context) (uint64, bool, error) {
+	resolver := func(context.Context) (uint64, bool, bool, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		return liveEpoch, supportsEpoch, nil
+		return liveEpoch, supportsEpoch, hasOwner, nil
 	}
 
 	server := grpc.NewServer()
@@ -230,9 +231,9 @@ func TestQueryNodeViewSyncLegacyCoordTakeover(t *testing.T) {
 	_, err = streamA.Recv()
 	require.ErrorIs(t, err, io.EOF)
 
-	// 2. Legacy Coord B takes over (liveEpoch=20, supportsEpoch=false) untagged -> connects and syncs!
+	// 2. Legacy Coord B takes over (liveEpoch=20, supportsEpoch=false, hasOwner=true) untagged -> connects and syncs!
 	mu.Lock()
-	liveEpoch, supportsEpoch = 20, false
+	liveEpoch, supportsEpoch, hasOwner = 20, false, true
 	mu.Unlock()
 	streamB, err := client.SyncQueryView(ctx)
 	require.NoError(t, err)
@@ -250,9 +251,9 @@ func TestQueryNodeViewSyncLegacyCoordTakeover(t *testing.T) {
 	_, err = staleA.Recv()
 	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
 
-	// 4. Upgraded Coord C wins election (liveEpoch=30, supportsEpoch=true) -> dead legacy B rejected!
+	// 4. Upgraded Coord C wins election (liveEpoch=30, supportsEpoch=true, hasOwner=true) -> dead legacy B rejected!
 	mu.Lock()
-	liveEpoch, supportsEpoch = 30, true
+	liveEpoch, supportsEpoch, hasOwner = 30, true, true
 	mu.Unlock()
 	staleB, err := client.SyncQueryView(ctx)
 	require.NoError(t, err)
@@ -291,13 +292,14 @@ func TestQueryNodeViewSyncLegacyNonPreemptionAndWatchAdvancement(t *testing.T) {
 		mu            sync.Mutex
 		liveEpoch     uint64 = 40
 		supportsEpoch        = false
+		hasOwner             = true
 		pauseNext            = false
 		pausedCh             = make(chan struct{})
 		releaseCh            = make(chan struct{})
 	)
-	resolver := func(context.Context) (uint64, bool, error) {
+	resolver := func(context.Context) (uint64, bool, bool, error) {
 		mu.Lock()
-		e, sup, pause := liveEpoch, supportsEpoch, pauseNext
+		e, sup, owner, pause := liveEpoch, supportsEpoch, hasOwner, pauseNext
 		if pause {
 			pauseNext = false
 		}
@@ -306,7 +308,7 @@ func TestQueryNodeViewSyncLegacyNonPreemptionAndWatchAdvancement(t *testing.T) {
 			close(pausedCh)
 			<-releaseCh
 		}
-		return e, sup, nil
+		return e, sup, owner, nil
 	}
 
 	server := grpc.NewServer()
@@ -318,23 +320,53 @@ func TestQueryNodeViewSyncLegacyNonPreemptionAndWatchAdvancement(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	// 1. Dual legacy non-preemption: D connects at (40, false); delayed B reading (40, false)
-	// MUST be rejected without closing D!
+	droppedProbe := func(qver int64) *viewpb.SyncRequest {
+		return &viewpb.SyncRequest{
+			Request: &viewpb.SyncRequest_Views{
+				Views: &viewpb.SyncQueryViewsRequest{
+					QueryViews: []*viewpb.QueryViewOfShard{{
+						Meta: &viewpb.QueryViewMeta{
+							CollectionId: 100,
+							ReplicaId:    1,
+							Vchannel:     "v0",
+							Version: &viewpb.QueryViewVersion{
+								DataVersion:  &viewpb.DataVersion{StreamingVersion: 1},
+								QueryVersion: qver,
+							},
+							State: viewpb.QueryViewState_QueryViewStateDropped,
+						},
+						QueryNode: []*viewpb.QueryViewOfQueryNode{{NodeId: 1}},
+					}},
+				},
+			},
+		}
+	}
+
+	// 1. Dual legacy non-preemption: D connects at (40, false, true); deterministically wait for
+	// the server to register streamD and round-trip a Dropped report BEFORE launching dupB.
 	streamD, err := client.SyncQueryView(ctx)
 	require.NoError(t, err)
-	// Wait until D is registered by sending an empty batch.
-	require.NoError(t, streamD.Send(&viewpb.SyncRequest{Request: &viewpb.SyncRequest_Views{Views: &viewpb.SyncQueryViewsRequest{}}}))
-	require.Eventually(t, func() bool {
-		dupB, dupErr := client.SyncQueryView(ctx)
-		if dupErr != nil {
-			return false
-		}
-		_, recvErr := dupB.Recv()
-		return grpcstatus.Code(recvErr) == codes.Aborted
-	}, 2*time.Second, 10*time.Millisecond)
+	require.NoError(t, streamD.Send(droppedProbe(1)))
+	respD1, err := streamD.Recv()
+	require.NoError(t, err)
+	require.Len(t, respD1.GetViews().GetQueryViews(), 1)
+	require.Equal(t, viewpb.QueryViewState_QueryViewStateDropped, respD1.GetViews().GetQueryViews()[0].GetMeta().GetState())
 
-	// 2. Paused legacy B2 reads (40, false) and pauses; watch notifies upgraded C (50, true)
-	// BEFORE C opens -> revokes active streamD AND rejects paused B2!
+	// Delayed legacy B reading D's (40, false, true) MUST be rejected immediately without closing D.
+	dupB, err := client.SyncQueryView(ctx)
+	require.NoError(t, err)
+	_, err = dupB.Recv()
+	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
+
+	// Confirm streamD is still active and processes subsequent views cleanly.
+	require.NoError(t, streamD.Send(droppedProbe(2)))
+	respD2, err := streamD.Recv()
+	require.NoError(t, err)
+	require.Len(t, respD2.GetViews().GetQueryViews(), 1)
+	require.Equal(t, viewpb.QueryViewState_QueryViewStateDropped, respD2.GetViews().GetQueryViews()[0].GetMeta().GetState())
+
+	// 2. Paused legacy B2 reads (40, false, true) and pauses; watch notifies upgraded C
+	// (50, true, true) BEFORE C opens -> revokes active streamD AND rejects paused B2!
 	mu.Lock()
 	pauseNext = true
 	mu.Unlock()
@@ -351,15 +383,15 @@ func TestQueryNodeViewSyncLegacyNonPreemptionAndWatchAdvancement(t *testing.T) {
 	<-pausedCh
 
 	mu.Lock()
-	liveEpoch, supportsEpoch = 50, true
+	liveEpoch, supportsEpoch, hasOwner = 50, true, true
 	mu.Unlock()
-	syncSrv.AdvanceObservedCoord(50, true)
+	syncSrv.AdvanceObservedCoord(50, true, true)
 
 	// Active streamD receives SyncCloseResponse and cannot apply views anymore.
 	respD, err := streamD.Recv()
 	require.NoError(t, err)
 	require.NotNil(t, respD.GetClose())
-	require.NoError(t, streamD.Send(&viewpb.SyncRequest{Request: &viewpb.SyncRequest_Views{Views: &viewpb.SyncQueryViewsRequest{}}}))
+	require.NoError(t, streamD.Send(droppedProbe(3)))
 	_, err = streamD.Recv()
 	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
 

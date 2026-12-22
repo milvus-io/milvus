@@ -129,7 +129,7 @@ func (s *Server) registerGRPCService(grpcServer *grpc.Server) {
 	streamingpb.RegisterStreamingNodeHandlerServiceServer(grpcServer, s.handlerService)
 	streamingpb.RegisterStreamingNodeManagerServiceServer(grpcServer, s.managerService)
 	streamingpb.RegisterStreamingNodeWALReplicaServiceServer(grpcServer, service.NewWALReplicaService(s.walManager, s.replicaControl))
-	var coordResolver func(context.Context) (uint64, bool, error)
+	var coordResolver func(context.Context) (uint64, bool, bool, error)
 	if s.session != nil {
 		coordResolver = s.session.LookupActiveCoordEpoch
 	}

@@ -15,10 +15,13 @@ import (
 )
 
 // CoordOwnerResolver resolves the currently active coordinator's etcd
-// activation revision (liveEpoch) and whether it advertises QueryView sync
-// stream epoch metadata capability (supportsEpoch). It is consulted ONLY for
-// untagged (legacy) streams so upgraded streams incur zero etcd lookups.
-type CoordOwnerResolver func(ctx context.Context) (liveEpoch uint64, supportsEpoch bool, err error)
+// activation revision (liveEpoch), whether it advertises QueryView sync stream
+// epoch metadata capability (supportsEpoch), and whether an active coordinator
+// key is currently present (hasOwner). When hasOwner is false, liveEpoch carries
+// the empty snapshot revision (if > 0) so the server can still advance its floor
+// and revoke superseded streams. It is consulted ONLY for untagged (legacy)
+// streams so upgraded streams incur zero etcd lookups.
+type CoordOwnerResolver func(ctx context.Context) (liveEpoch uint64, supportsEpoch bool, hasOwner bool, err error)
 
 // ViewSyncServer implements the server side of the ViewSyncService.SyncQueryView
 // bidirectional streaming RPC. It receives query views from the coordinator,
@@ -57,24 +60,27 @@ func NewViewSyncServerWithCoordResolver(handler QueryViewHandler, resolver Coord
 
 // AdvanceObservedCoord monotonically advances the observed active coordinator
 // epoch floor and revokes any active stream belonging to a superseded epoch.
-// Never performs I/O.
-func (s *ViewSyncServer) AdvanceObservedCoord(liveEpoch uint64, supportsEpoch bool) {
+// When hasOwner is false, liveEpoch represents an empty snapshot or lease
+// deletion revision and requiresEpoch is forced to true so no untagged legacy
+// stream can claim that revision as an active legacy owner. Never performs I/O.
+func (s *ViewSyncServer) AdvanceObservedCoord(liveEpoch uint64, supportsEpoch bool, hasOwner bool) {
 	if liveEpoch == 0 {
 		return
 	}
 	s.applyMu.Lock()
-	s.advanceObservedCoordLocked(liveEpoch, supportsEpoch)
+	s.advanceObservedCoordLocked(liveEpoch, supportsEpoch, hasOwner)
 	s.applyMu.Unlock()
 }
 
-func (s *ViewSyncServer) advanceObservedCoordLocked(liveEpoch uint64, supportsEpoch bool) {
+func (s *ViewSyncServer) advanceObservedCoordLocked(liveEpoch uint64, supportsEpoch bool, hasOwner bool) {
 	if liveEpoch == 0 {
 		return
 	}
-	if liveEpoch > s.maxCoordEpoch || (liveEpoch == s.maxCoordEpoch && supportsEpoch && !s.ownerRequiresEpoch) {
+	requiresEpoch := !hasOwner || supportsEpoch
+	if liveEpoch > s.maxCoordEpoch || (liveEpoch == s.maxCoordEpoch && requiresEpoch && !s.ownerRequiresEpoch) {
 		s.maxCoordEpoch = liveEpoch
 		s.maxStreamSeq = 0
-		s.ownerRequiresEpoch = supportsEpoch
+		s.ownerRequiresEpoch = requiresEpoch
 		s.activeStreamGen++
 		if s.activeClose != nil {
 			close(s.activeClose)
@@ -102,12 +108,13 @@ func (s *ViewSyncServer) registerStream(ctx context.Context) (uint64, chan struc
 	var (
 		liveEpoch     uint64
 		supportsEpoch bool
+		hasOwner      bool
 		resolveErr    error
 	)
 	if !hasID && s.coordOwnerResolver != nil {
 		// Resolve active MixCoord ownership OUTSIDE applyMu so etcd I/O never
 		// blocks ApplyViews or upgraded stream registration.
-		liveEpoch, supportsEpoch, resolveErr = s.coordOwnerResolver(ctx)
+		liveEpoch, supportsEpoch, hasOwner, resolveErr = s.coordOwnerResolver(ctx)
 	}
 
 	s.applyMu.Lock()
@@ -137,10 +144,13 @@ func (s *ViewSyncServer) registerStream(ctx context.Context) (uint64, chan struc
 			)
 		}
 		// Advance the floor immediately whenever etcd reports a newer election
-		// (including an upgraded coordinator that has not connected yet), revoking
-		// any lingering legacy stream from a superseded epoch.
+		// or an empty snapshot revision (hasOwner=false), revoking any lingering
+		// stream from a superseded epoch.
 		if liveEpoch > 0 {
-			s.advanceObservedCoordLocked(liveEpoch, supportsEpoch)
+			s.advanceObservedCoordLocked(liveEpoch, supportsEpoch, hasOwner)
+		}
+		if !hasOwner || liveEpoch == 0 {
+			return 0, nil, grpcstatus.Errorf(codes.Aborted, "untagged query view sync stream rejected: no active coordinator")
 		}
 		if supportsEpoch || s.ownerRequiresEpoch {
 			return 0, nil, grpcstatus.Errorf(
@@ -148,9 +158,6 @@ func (s *ViewSyncServer) registerStream(ctx context.Context) (uint64, chan struc
 				"untagged query view sync stream rejected: active coordinator epoch=%d requires epoch metadata",
 				s.maxCoordEpoch,
 			)
-		}
-		if liveEpoch == 0 {
-			return 0, nil, grpcstatus.Errorf(codes.Aborted, "untagged query view sync stream rejected: no active coordinator")
 		}
 		if liveEpoch < s.maxCoordEpoch {
 			return 0, nil, grpcstatus.Errorf(

@@ -41,7 +41,7 @@ func (s *Server) registerQueryViewServers() {
 	if s.etcdCli != nil {
 		etcdCli := s.etcdCli
 		metaRoot := paramtable.Get().EtcdCfg.MetaRootPath.GetValue()
-		coordResolver = func(ctx context.Context) (uint64, bool, error) {
+		coordResolver = func(ctx context.Context) (uint64, bool, bool, error) {
 			return sessionutil.LookupActiveCoordEpoch(ctx, etcdCli, metaRoot)
 		}
 	}

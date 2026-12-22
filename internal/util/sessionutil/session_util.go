@@ -419,11 +419,15 @@ func (s *Session) TryGetRegisteredRevision() (int64, bool) {
 }
 
 // LookupActiveCoordEpoch queries etcd for the currently elected MixCoord
-// session key and returns its activation ModRevision (strictly monotonic epoch)
-// and whether it advertises QueryView sync epoch metadata capability.
-func LookupActiveCoordEpoch(ctx context.Context, etcdCli *clientv3.Client, metaRoot string) (uint64, bool, error) {
+// session key and returns:
+//   - liveEpoch: the active key's ModRevision when present, or the etcd
+//     snapshot Header.Revision when absent (0 if unavailable)
+//   - supportsEpoch: whether the active MixCoord advertises QueryView sync
+//     epoch metadata capability
+//   - hasOwner: whether an active MixCoord key is currently present
+func LookupActiveCoordEpoch(ctx context.Context, etcdCli *clientv3.Client, metaRoot string) (uint64, bool, bool, error) {
 	if etcdCli == nil {
-		return 0, false, merr.WrapErrServiceInternalMsg("etcd client is nil")
+		return 0, false, false, merr.WrapErrServiceInternalMsg("etcd client is nil")
 	}
 	queryCtx := ctx
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -434,38 +438,40 @@ func LookupActiveCoordEpoch(ctx context.Context, etcdCli *clientv3.Client, metaR
 	key := path.Join(metaRoot, DefaultServiceRoot, typeutil.MixCoordRole)
 	resp, err := etcdCli.Get(queryCtx, key)
 	if err != nil {
-		return 0, false, err
+		return 0, false, false, err
 	}
 	if len(resp.Kvs) == 0 {
-		return 0, false, nil
+		if rev := resp.Header.GetRevision(); rev > 0 {
+			return uint64(rev), false, false, nil
+		}
+		return 0, false, false, nil
 	}
 	kv := resp.Kvs[0]
 	var raw SessionRaw
 	if err := json.Unmarshal(kv.Value, &raw); err != nil {
-		return 0, false, err
+		return 0, false, false, err
 	}
 	supportsEpoch := raw.ServerLabels[LabelQueryViewSyncEpoch] == "1"
-	return uint64(kv.ModRevision), supportsEpoch, nil
+	return uint64(kv.ModRevision), supportsEpoch, true, nil
 }
 
 // LookupActiveCoordEpoch queries the currently elected MixCoord session using
 // this session's etcd client and metaRoot.
-func (s *Session) LookupActiveCoordEpoch(ctx context.Context) (uint64, bool, error) {
+func (s *Session) LookupActiveCoordEpoch(ctx context.Context) (uint64, bool, bool, error) {
 	if s == nil {
-		return 0, false, merr.WrapErrServiceInternalMsg("session is nil")
+		return 0, false, false, merr.WrapErrServiceInternalMsg("session is nil")
 	}
 	return LookupActiveCoordEpoch(ctx, s.etcdCli, s.metaRoot)
 }
 
 // WatchActiveCoordEpoch watches the active MixCoord session key in etcd and
-// invokes onChange whenever a MixCoord election is observed (initial Get and
-// subsequent PUT events), exiting cleanly when ctx is canceled.
-func WatchActiveCoordEpoch(ctx context.Context, etcdCli *clientv3.Client, metaRoot string, onChange func(liveEpoch uint64, supportsEpoch bool)) {
+// invokes onChange on every snapshot Get (both occupied and empty) and every
+// subsequent PUT or DELETE watch event, exiting cleanly when ctx is canceled.
+func WatchActiveCoordEpoch(ctx context.Context, etcdCli *clientv3.Client, metaRoot string, onChange func(liveEpoch uint64, supportsEpoch bool, hasOwner bool)) {
 	if etcdCli == nil || onChange == nil {
 		return
 	}
 	key := path.Join(metaRoot, DefaultServiceRoot, typeutil.MixCoordRole)
-	hadActive := false
 	for ctx.Err() == nil {
 		getCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		resp, err := etcdCli.Get(getCtx, key)
@@ -479,16 +485,15 @@ func WatchActiveCoordEpoch(ctx context.Context, etcdCli *clientv3.Client, metaRo
 			continue
 		}
 		if len(resp.Kvs) > 0 {
-			hadActive = true
 			var raw SessionRaw
 			if err := json.Unmarshal(resp.Kvs[0].Value, &raw); err == nil {
-				onChange(uint64(resp.Kvs[0].ModRevision), raw.ServerLabels[LabelQueryViewSyncEpoch] == "1")
+				onChange(uint64(resp.Kvs[0].ModRevision), raw.ServerLabels[LabelQueryViewSyncEpoch] == "1", true)
 			}
-		} else if hadActive {
-			hadActive = false
-			if rev := resp.Header.GetRevision(); rev > 0 {
-				onChange(uint64(rev), false)
-			}
+		} else if rev := resp.Header.GetRevision(); rev > 0 {
+			// Always publish the empty snapshot revision (without hadActive gating)
+			// so a delayed initial Get or post-compaction reconnect still advances
+			// the epoch floor and revokes any lingering streams from earlier epochs.
+			onChange(uint64(rev), false, false)
 		}
 		watchCh := etcdCli.Watch(ctx, key, clientv3.WithRev(resp.Header.GetRevision()+1))
 		for wresp := range watchCh {
@@ -498,19 +503,17 @@ func WatchActiveCoordEpoch(ctx context.Context, etcdCli *clientv3.Client, metaRo
 			for _, ev := range wresp.Events {
 				switch ev.Type {
 				case mvccpb.PUT:
-					hadActive = true
 					var raw SessionRaw
 					if err := json.Unmarshal(ev.Kv.Value, &raw); err == nil {
-						onChange(uint64(ev.Kv.ModRevision), raw.ServerLabels[LabelQueryViewSyncEpoch] == "1")
+						onChange(uint64(ev.Kv.ModRevision), raw.ServerLabels[LabelQueryViewSyncEpoch] == "1", true)
 					}
 				case mvccpb.DELETE:
-					hadActive = false
 					// Active MixCoord lost its lease or exited; advance the
-					// observed floor to the delete revision so any lingering
-					// legacy stream from the expired election is revoked
-					// immediately without waiting for the next election.
+					// observed floor to the delete revision with hasOwner=false
+					// so any lingering stream from the expired election is
+					// revoked immediately without waiting for the next election.
 					if ev.Kv != nil && ev.Kv.ModRevision > 0 {
-						onChange(uint64(ev.Kv.ModRevision), false)
+						onChange(uint64(ev.Kv.ModRevision), false, false)
 					}
 				}
 			}
@@ -528,7 +531,7 @@ func WatchActiveCoordEpoch(ctx context.Context, etcdCli *clientv3.Client, metaRo
 
 // WatchActiveCoordEpoch watches the active MixCoord session key using this
 // session's etcd client and metaRoot.
-func (s *Session) WatchActiveCoordEpoch(ctx context.Context, onChange func(liveEpoch uint64, supportsEpoch bool)) {
+func (s *Session) WatchActiveCoordEpoch(ctx context.Context, onChange func(liveEpoch uint64, supportsEpoch bool, hasOwner bool)) {
 	if s == nil {
 		return
 	}

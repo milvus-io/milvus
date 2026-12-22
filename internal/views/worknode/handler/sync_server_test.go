@@ -169,12 +169,14 @@ func newMockHandler() *mockHandler {
 
 func (h *mockHandler) ApplyViews(views []ApplyView) {
 	h.mu.Lock()
-	h.applyCalls++
 	fn := h.applyFn
 	h.mu.Unlock()
 	if fn != nil {
 		fn(views)
 	}
+	h.mu.Lock()
+	h.applyCalls++
+	h.mu.Unlock()
 }
 
 func (h *mockHandler) getApplyCalls() int {
@@ -704,18 +706,19 @@ func TestViewSyncServer_LegacyCoordTakeoverWithResolver(t *testing.T) {
 		mu            sync.Mutex
 		liveEpoch     uint64 = 10
 		supportsEpoch        = true
+		hasOwner             = true
 		resolveErr    error
 		resolveCalls  int
 	)
-	resolver := func(context.Context) (uint64, bool, error) {
+	resolver := func(context.Context) (uint64, bool, bool, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		resolveCalls++
-		return liveEpoch, supportsEpoch, resolveErr
+		return liveEpoch, supportsEpoch, hasOwner, resolveErr
 	}
-	setOwner := func(epoch uint64, cap bool, err error) {
+	setOwner := func(epoch uint64, cap bool, owner bool, err error) {
 		mu.Lock()
-		liveEpoch, supportsEpoch, resolveErr = epoch, cap, err
+		liveEpoch, supportsEpoch, hasOwner, resolveErr = epoch, cap, owner, err
 		mu.Unlock()
 	}
 
@@ -735,25 +738,25 @@ func TestViewSyncServer_LegacyCoordTakeoverWithResolver(t *testing.T) {
 	cancelA()
 	<-errChA
 
-	// 2. While active Coord A still advertises capability (epoch=10, supportsEpoch=true),
+	// 2. While active Coord A still advertises capability (epoch=10, supportsEpoch=true, hasOwner=true),
 	// an untagged stream MUST be rejected.
 	err := server.SyncQueryView(newMockServerStream(context.Background()))
 	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
 
-	// 3. When no active coordinator exists in etcd (epoch=0, supportsEpoch=false),
+	// 3. When no active coordinator exists in etcd (epoch=0, supportsEpoch=false, hasOwner=false),
 	// an untagged stream MUST be rejected.
-	setOwner(0, false, nil)
+	setOwner(0, false, false, nil)
 	err = server.SyncQueryView(newMockServerStream(context.Background()))
 	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
 
 	// 4. When resolver fails (etcd error), untagged stream fails closed with Unavailable.
-	setOwner(0, false, errors.New("etcd unavailable"))
+	setOwner(0, false, false, errors.New("etcd unavailable"))
 	err = server.SyncQueryView(newMockServerStream(context.Background()))
 	require.Equal(t, codes.Unavailable, grpcstatus.Code(err))
 
-	// 5. Legacy Coord B legitimately wins election (liveEpoch=20, supportsEpoch=false)
+	// 5. Legacy Coord B legitimately wins election (liveEpoch=20, supportsEpoch=false, hasOwner=true)
 	// and connects untagged -> MUST succeed and sync!
-	setOwner(20, false, nil)
+	setOwner(20, false, true, nil)
 	ctxB1, cancelB1 := context.WithCancel(context.Background())
 	streamB1 := newMockServerStream(ctxB1)
 	errChB1 := make(chan error, 1)
@@ -780,10 +783,10 @@ func TestViewSyncServer_LegacyCoordTakeoverWithResolver(t *testing.T) {
 	cancelB2()
 	<-errChB2
 
-	// 8. Upgraded Coord C wins election (liveEpoch=30, supportsEpoch=true):
+	// 8. Upgraded Coord C wins election (liveEpoch=30, supportsEpoch=true, hasOwner=true):
 	// dead legacy Coord B trying to reconnect untagged BEFORE C opens its first stream
 	// MUST be rejected immediately!
-	setOwner(30, true, nil)
+	setOwner(30, true, true, nil)
 	err = server.SyncQueryView(newMockServerStream(context.Background()))
 	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
 
@@ -797,7 +800,7 @@ func TestViewSyncServer_LegacyCoordTakeoverWithResolver(t *testing.T) {
 
 	// 10. A stale resolver lookup returning liveEpoch < maxCoordEpoch (e.g. 20 < 30)
 	// MUST be rejected without closing active stream C.
-	setOwner(20, false, nil)
+	setOwner(20, false, true, nil)
 	err = server.SyncQueryView(newMockServerStream(context.Background()))
 	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
 
@@ -823,11 +826,11 @@ func TestViewSyncServer_DualLegacyNonPreemptionAndFloorAdvancement(t *testing.T)
 			}
 			mu.Unlock()
 		}
-		server := NewViewSyncServerWithCoordResolver(h, func(context.Context) (uint64, bool, error) {
-			return 40, false, nil
+		server := NewViewSyncServerWithCoordResolver(h, func(context.Context) (uint64, bool, bool, error) {
+			return 40, false, true, nil
 		})
 
-		// Legitimate legacy D connects at (40, false).
+		// Legitimate legacy D connects at (40, false, true).
 		ctxD, cancelD := context.WithCancel(context.Background())
 		streamD := newMockServerStream(ctxD)
 		errChD := make(chan error, 1)
@@ -835,7 +838,7 @@ func TestViewSyncServer_DualLegacyNonPreemptionAndFloorAdvancement(t *testing.T)
 		streamD.injectViewsRequest(newTestQNView(1, 1, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
 		require.Eventually(t, func() bool { return h.getApplyCalls() == 1 }, time.Second, 5*time.Millisecond)
 
-		// Delayed legacy B arrives reading D's (40, false) -> MUST be rejected without closing D!
+		// Delayed legacy B arrives reading D's (40, false, true) -> MUST be rejected without closing D!
 		errB := server.SyncQueryView(newMockServerStream(context.Background()))
 		require.Equal(t, codes.Aborted, grpcstatus.Code(errB))
 
@@ -846,7 +849,7 @@ func TestViewSyncServer_DualLegacyNonPreemptionAndFloorAdvancement(t *testing.T)
 		require.Equal(t, []int64{1, 2}, applied)
 		mu.Unlock()
 
-		// Once D disconnects cleanly, D's own reconnect at (40, false) succeeds.
+		// Once D disconnects cleanly, D's own reconnect at (40, false, true) succeeds.
 		cancelD()
 		<-errChD
 		ctxD2, cancelD2 := context.WithCancel(context.Background())
@@ -865,13 +868,14 @@ func TestViewSyncServer_DualLegacyNonPreemptionAndFloorAdvancement(t *testing.T)
 			mu            sync.Mutex
 			liveEpoch     uint64 = 20
 			supportsEpoch        = false
+			hasOwner             = true
 			pauseNext            = false
 			pausedCh             = make(chan struct{})
 			releaseCh            = make(chan struct{})
 		)
-		server := NewViewSyncServerWithCoordResolver(h, func(context.Context) (uint64, bool, error) {
+		server := NewViewSyncServerWithCoordResolver(h, func(context.Context) (uint64, bool, bool, error) {
 			mu.Lock()
-			e, sup, pause := liveEpoch, supportsEpoch, pauseNext
+			e, sup, owner, pause := liveEpoch, supportsEpoch, hasOwner, pauseNext
 			if pause {
 				pauseNext = false
 			}
@@ -880,10 +884,10 @@ func TestViewSyncServer_DualLegacyNonPreemptionAndFloorAdvancement(t *testing.T)
 				close(pausedCh)
 				<-releaseCh
 			}
-			return e, sup, nil
+			return e, sup, owner, nil
 		})
 
-		// Active legacy stream B1 opens at (20, false).
+		// Active legacy stream B1 opens at (20, false, true).
 		ctxB1, cancelB1 := context.WithCancel(context.Background())
 		defer cancelB1()
 		streamB1 := newMockServerStream(ctxB1)
@@ -892,7 +896,7 @@ func TestViewSyncServer_DualLegacyNonPreemptionAndFloorAdvancement(t *testing.T)
 		streamB1.injectViewsRequest(newTestQNView(1, 1, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
 		require.Eventually(t, func() bool { return h.getApplyCalls() == 1 }, time.Second, 5*time.Millisecond)
 
-		// Second legacy B2 calls resolver, gets (20, false), and pauses BEFORE applyMu!
+		// Second legacy B2 calls resolver, gets (20, false, true), and pauses BEFORE applyMu!
 		mu.Lock()
 		pauseNext = true
 		mu.Unlock()
@@ -900,20 +904,19 @@ func TestViewSyncServer_DualLegacyNonPreemptionAndFloorAdvancement(t *testing.T)
 		go func() { errChB2 <- server.SyncQueryView(newMockServerStream(context.Background())) }()
 		<-pausedCh
 
-		// Upgraded Coord C (30, true) wins election in etcd (BEFORE C connects):
-		// AdvanceObservedCoord (or a rejected untagged probe) advances floor to (30, true)
-		// and revokes B1 immediately!
+		// Upgraded Coord C (30, true, true) wins election in etcd (BEFORE C connects):
+		// AdvanceObservedCoord advances floor to (30, true, true) and revokes B1 immediately!
 		mu.Lock()
-		liveEpoch, supportsEpoch = 30, true
+		liveEpoch, supportsEpoch, hasOwner = 30, true, true
 		mu.Unlock()
-		server.AdvanceObservedCoord(30, true)
+		server.AdvanceObservedCoord(30, true, true)
 
 		// Active stream B1 cannot apply views anymore (rejected with Aborted).
 		streamB1.injectViewsRequest(newTestQNView(1, 2, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
 		require.Equal(t, codes.Aborted, grpcstatus.Code(<-errChB1))
 		require.Equal(t, 1, h.getApplyCalls())
 
-		// Paused B2 resumes with stale (20, false) -> MUST be rejected with Aborted!
+		// Paused B2 resumes with stale (20, false, true) -> MUST be rejected with Aborted!
 		close(releaseCh)
 		require.Equal(t, codes.Aborted, grpcstatus.Code(<-errChB2))
 
@@ -925,16 +928,157 @@ func TestViewSyncServer_DualLegacyNonPreemptionAndFloorAdvancement(t *testing.T)
 		streamC.injectViewsRequest(newTestQNView(1, 3, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
 		require.Eventually(t, func() bool { return h.getApplyCalls() == 2 }, time.Second, 5*time.Millisecond)
 		require.Equal(t, codes.Aborted, grpcstatus.Code(server.SyncQueryView(newMockServerStream(context.Background()))))
+
+		// Zero-epoch AdvanceObservedCoord MUST be a strict no-op while C is active:
+		// activeStreamGen, activeClose, maxStreamSeq, and maxCoordEpoch stay unchanged
+		// and stream C continues applying views.
+		server.applyMu.Lock()
+		genBefore := server.activeStreamGen
+		closeBefore := server.activeClose
+		seqBefore := server.maxStreamSeq
+		epochBefore := server.maxCoordEpoch
+		server.applyMu.Unlock()
+
+		server.AdvanceObservedCoord(0, false, false)
+		server.AdvanceObservedCoord(0, true, true)
+
+		server.applyMu.Lock()
+		require.Equal(t, genBefore, server.activeStreamGen)
+		require.Equal(t, closeBefore, server.activeClose)
+		require.Equal(t, seqBefore, server.maxStreamSeq)
+		require.Equal(t, epochBefore, server.maxCoordEpoch)
+		server.applyMu.Unlock()
+
+		streamC.injectViewsRequest(newTestQNView(1, 4, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+		require.Eventually(t, func() bool { return h.getApplyCalls() == 3 }, time.Second, 5*time.Millisecond)
+
 		cancelC()
 		<-errChC
 
-		// Zero-epoch AdvanceObservedCoord is a no-op, and advancing to a higher
-		// legacy epoch (50, false) rejects a stale untagged liveEpoch (40 < 50).
-		server.AdvanceObservedCoord(0, false)
-		server.AdvanceObservedCoord(50, false)
+		// Advancing to a higher legacy epoch (50, false, true) rejects a stale untagged liveEpoch (40 < 50).
+		server.AdvanceObservedCoord(50, false, true)
 		mu.Lock()
-		liveEpoch, supportsEpoch = 40, false
+		liveEpoch, supportsEpoch, hasOwner = 40, false, true
 		mu.Unlock()
 		require.Equal(t, codes.Aborted, grpcstatus.Code(server.SyncQueryView(newMockServerStream(context.Background()))))
+	})
+
+	t.Run("empty_snapshot_and_probes_revoke_active_legacy_and_block_stale_streams", func(t *testing.T) {
+		h := newMockHandler()
+		var (
+			mu            sync.Mutex
+			liveEpoch     uint64 = 20
+			supportsEpoch        = false
+			hasOwner             = true
+			pauseNext            = false
+			pausedCh             = make(chan struct{})
+			releaseCh            = make(chan struct{})
+		)
+		server := NewViewSyncServerWithCoordResolver(h, func(context.Context) (uint64, bool, bool, error) {
+			mu.Lock()
+			e, sup, owner, pause := liveEpoch, supportsEpoch, hasOwner, pauseNext
+			if pause {
+				pauseNext = false
+			}
+			mu.Unlock()
+			if pause {
+				close(pausedCh)
+				<-releaseCh
+			}
+			return e, sup, owner, nil
+		})
+
+		// 1. Active legacy B1 (20, false, true) + paused B2 reading (20, false, true).
+		ctxB1, cancelB1 := context.WithCancel(context.Background())
+		defer cancelB1()
+		streamB1 := newMockServerStream(ctxB1)
+		errChB1 := make(chan error, 1)
+		go func() { errChB1 <- server.SyncQueryView(streamB1) }()
+		streamB1.injectViewsRequest(newTestQNView(1, 1, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+		require.Eventually(t, func() bool { return h.getApplyCalls() == 1 }, time.Second, 5*time.Millisecond)
+
+		mu.Lock()
+		pauseNext = true
+		mu.Unlock()
+		errChB2 := make(chan error, 1)
+		go func() { errChB2 <- server.SyncQueryView(newMockServerStream(context.Background())) }()
+		<-pausedCh
+
+		// Delayed initial empty Get / post-compaction empty snapshot at rev=25 (hasOwner=false)
+		// revokes active B1, rejects paused B2, rejects stale tagged (20, 2), and refuses to
+		// treat rev=25 as a legacy owner!
+		server.AdvanceObservedCoord(25, false, false)
+
+		streamB1.injectViewsRequest(newTestQNView(1, 2, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+		require.Equal(t, codes.Aborted, grpcstatus.Code(<-errChB1))
+		require.Equal(t, 1, h.getApplyCalls())
+
+		close(releaseCh)
+		require.Equal(t, codes.Aborted, grpcstatus.Code(<-errChB2))
+		require.Equal(t, codes.Aborted, grpcstatus.Code(server.SyncQueryView(newMockServerStream(withStreamID(20, 2)))))
+
+		// Untagged stream at rev=25 with hasOwner=false (and even a stale resolver returning
+		// (25, false, true)) MUST be rejected because rev=25 has ownerRequiresEpoch=true!
+		mu.Lock()
+		liveEpoch, supportsEpoch, hasOwner = 25, false, false
+		mu.Unlock()
+		require.Equal(t, codes.Aborted, grpcstatus.Code(server.SyncQueryView(newMockServerStream(context.Background()))))
+		mu.Lock()
+		liveEpoch, supportsEpoch, hasOwner = 25, false, true
+		mu.Unlock()
+		require.Equal(t, codes.Aborted, grpcstatus.Code(server.SyncQueryView(newMockServerStream(context.Background()))))
+
+		// 2. Subsequent higher-epoch legacy D (30, false, true) connects cleanly.
+		mu.Lock()
+		liveEpoch, supportsEpoch, hasOwner = 30, false, true
+		mu.Unlock()
+		ctxD, cancelD := context.WithCancel(context.Background())
+		defer cancelD()
+		streamD := newMockServerStream(ctxD)
+		errChD := make(chan error, 1)
+		go func() { errChD <- server.SyncQueryView(streamD) }()
+		streamD.injectViewsRequest(newTestQNView(1, 3, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+		require.Eventually(t, func() bool { return h.getApplyCalls() == 2 }, time.Second, 5*time.Millisecond)
+
+		// Empty probe (LookupActiveCoordEpoch -> rev=35, hasOwner=false) while D is STILL ACTIVE
+		// MUST advance floor to 35 and revoke active D immediately!
+		mu.Lock()
+		liveEpoch, supportsEpoch, hasOwner = 35, false, false
+		mu.Unlock()
+		require.Equal(t, codes.Aborted, grpcstatus.Code(server.SyncQueryView(newMockServerStream(context.Background()))))
+		streamD.injectViewsRequest(newTestQNView(1, 4, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+		require.Equal(t, codes.Aborted, grpcstatus.Code(<-errChD))
+		require.Equal(t, 2, h.getApplyCalls())
+
+		// 3. Subsequent legacy E (40, false, true) connects cleanly, then an upgraded probe
+		// (rev=45, supportsEpoch=true, hasOwner=true) while E is STILL ACTIVE MUST revoke E!
+		mu.Lock()
+		liveEpoch, supportsEpoch, hasOwner = 40, false, true
+		mu.Unlock()
+		ctxE, cancelE := context.WithCancel(context.Background())
+		defer cancelE()
+		streamE := newMockServerStream(ctxE)
+		errChE := make(chan error, 1)
+		go func() { errChE <- server.SyncQueryView(streamE) }()
+		streamE.injectViewsRequest(newTestQNView(1, 5, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+		require.Eventually(t, func() bool { return h.getApplyCalls() == 3 }, time.Second, 5*time.Millisecond)
+
+		mu.Lock()
+		liveEpoch, supportsEpoch, hasOwner = 45, true, true
+		mu.Unlock()
+		require.Equal(t, codes.Aborted, grpcstatus.Code(server.SyncQueryView(newMockServerStream(context.Background()))))
+		streamE.injectViewsRequest(newTestQNView(1, 6, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+		require.Equal(t, codes.Aborted, grpcstatus.Code(<-errChE))
+		require.Equal(t, 3, h.getApplyCalls())
+
+		// 4. Upgraded successor C (45, 1) connects cleanly after the probe.
+		ctxC, cancelC := context.WithCancel(withStreamID(45, 1))
+		streamC := newMockServerStream(ctxC)
+		errChC := make(chan error, 1)
+		go func() { errChC <- server.SyncQueryView(streamC) }()
+		streamC.injectViewsRequest(newTestQNView(1, 7, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+		require.Eventually(t, func() bool { return h.getApplyCalls() == 4 }, time.Second, 5*time.Millisecond)
+		cancelC()
+		<-errChC
 	})
 }
