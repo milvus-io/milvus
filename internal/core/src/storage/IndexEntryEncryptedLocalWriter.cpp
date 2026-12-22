@@ -50,7 +50,8 @@ IndexEntryEncryptedLocalWriter::IndexEntryEncryptedLocalWriter(
     int64_t ez_id,
     int64_t collection_id,
     const std::string& temp_dir,
-    size_t slice_size)
+    size_t slice_size,
+    const char* keyset)
     : remote_path_(remote_path),
       fs_(std::move(fs)),
       cipher_plugin_(std::move(cipher_plugin)),
@@ -64,7 +65,9 @@ IndexEntryEncryptedLocalWriter::IndexEntryEncryptedLocalWriter(
                slice_size_);
 
     auto [encryptor, edek] =
-        cipher_plugin_->GetEncryptor(ez_id_, collection_id_);
+        keyset ? cipher_plugin_->GetEncryptorForKeyset(
+                     ez_id_, collection_id_, keyset)
+               : cipher_plugin_->GetEncryptor(ez_id_, collection_id_);
     AssertInfo(encryptor != nullptr, "cipher plugin returned a null encryptor");
     encryptor_ = std::move(encryptor);
     edek_ = std::move(edek);

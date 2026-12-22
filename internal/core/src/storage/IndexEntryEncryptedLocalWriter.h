@@ -33,6 +33,8 @@ namespace milvus::storage {
 
 class IndexEntryEncryptedLocalWriter : public IndexEntryWriter {
  public:
+    static constexpr size_t kDefaultSliceSize = 16 * 1024 * 1024;
+
     IndexEntryEncryptedLocalWriter(
         const std::string& remote_path,
         milvus_storage::ArrowFileSystemPtr fs,
@@ -40,7 +42,8 @@ class IndexEntryEncryptedLocalWriter : public IndexEntryWriter {
         int64_t ez_id,
         int64_t collection_id,
         const std::string& temp_dir = "",
-        size_t slice_size = 16 * 1024 * 1024);
+        size_t slice_size = kDefaultSliceSize,
+        const char* keyset = nullptr);
     ~IndexEntryEncryptedLocalWriter();
 
     void
