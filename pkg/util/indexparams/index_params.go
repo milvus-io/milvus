@@ -311,14 +311,6 @@ func UpdateDiskIndexBuildParams(params *paramtable.ComponentParam, indexParams [
 // SetDiskIndexBuildParams set index build params with ratio params on indexNode
 // IndexNode cal build param with ratio params and cpu count, memory count...
 func SetDiskIndexBuildParams(indexParams map[string]string, fieldDataSize int64) error {
-	pqCodeBudgetGBRatioStr, ok := indexParams[PQCodeBudgetRatioKey]
-	if !ok {
-		return merr.WrapErrParameterInvalidMsg("index param pqCodeBudgetGBRatio not exist")
-	}
-	pqCodeBudgetGBRatio, err := strconv.ParseFloat(pqCodeBudgetGBRatioStr, 64)
-	if err != nil {
-		return err
-	}
 	buildNumThreadsRatioStr, ok := indexParams[NumBuildThreadRatioKey]
 	if !ok {
 		return merr.WrapErrParameterInvalidMsg("index param buildNumThreadsRatio not exist")
@@ -328,16 +320,16 @@ func SetDiskIndexBuildParams(indexParams map[string]string, fieldDataSize int64)
 		return err
 	}
 
-	searchCacheBudgetGBRatioStr, ok := indexParams[SearchCacheBudgetRatioKey]
-	// set generate cache size when cache ratio param not set
-	if ok {
-		SearchCacheBudgetGBRatio, err := strconv.ParseFloat(searchCacheBudgetGBRatioStr, 64)
-		if err != nil {
-			return err
+	if pqCodeBudgetGBRatioStr, ok := indexParams[PQCodeBudgetRatioKey]; ok {
+		if pqCodeBudgetGBRatio, err := strconv.ParseFloat(pqCodeBudgetGBRatioStr, 64); err == nil {
+			indexParams[PQCodeBudgetKey] = fmt.Sprintf("%f", float32(fieldDataSize)*float32(pqCodeBudgetGBRatio)/(1<<30))
 		}
-		indexParams[SearchCacheBudgetKey] = fmt.Sprintf("%f", float32(fieldDataSize)*float32(SearchCacheBudgetGBRatio)/(1<<30))
 	}
-	indexParams[PQCodeBudgetKey] = fmt.Sprintf("%f", float32(fieldDataSize)*float32(pqCodeBudgetGBRatio)/(1<<30))
+	if searchCacheBudgetGBRatioStr, ok := indexParams[SearchCacheBudgetRatioKey]; ok {
+		if searchCacheBudgetGBRatio, err := strconv.ParseFloat(searchCacheBudgetGBRatioStr, 64); err == nil {
+			indexParams[SearchCacheBudgetKey] = fmt.Sprintf("%f", float32(fieldDataSize)*float32(searchCacheBudgetGBRatio)/(1<<30))
+		}
+	}
 	indexParams[NumBuildThreadKey] = strconv.Itoa(int(float32(hardware.GetCPUNum()) * float32(buildNumThreadsRatio)))
 	indexParams[BuildDramBudgetKey] = fmt.Sprintf("%f", float32(hardware.GetFreeMemoryCount())/(1<<30))
 	return nil

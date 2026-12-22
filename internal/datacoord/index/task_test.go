@@ -1665,7 +1665,7 @@ func (s *indexTaskSuite) TestPrepareJobRequestDiskANNSearchCachePrecedence() {
 		s.Run(tc.name, func() {
 			s.Require().NoError(Params.Save(Params.AutoIndexConfig.Enable.Key, strconv.FormatBool(tc.auto)))
 
-			catalog := catalogmocks.NewDataCoordCatalog(s.T())
+			catalog := catalogmocks.NewGenericCatalog(s.T())
 			im := createIndexMetaWithSegment(catalog, s.collID, s.partID, s.segID, s.indexID, s.fieldID, s.taskID)
 			mt := &meta.Meta{IndexCatalog: im}
 			segIndex, ok := im.SegmentBuildInfo.Get(s.taskID)

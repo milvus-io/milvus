@@ -295,10 +295,20 @@ func TestDiskIndexParams(t *testing.T) {
 		_, ok := indexParams[SearchCacheBudgetKey]
 		assert.True(t, ok)
 
+		delete(indexParams, SearchCacheBudgetKey)
+		delete(indexParams, PQCodeBudgetKey)
 		indexParams[SearchCacheBudgetRatioKey] = "aabb"
+		indexParams[PQCodeBudgetRatioKey] = "abc"
 		err = SetDiskIndexBuildParams(indexParams, 100)
-		assert.Error(t, err)
+		assert.NoError(t, err)
+		assert.Equal(t, "aabb", indexParams[SearchCacheBudgetRatioKey])
+		assert.Equal(t, "abc", indexParams[PQCodeBudgetRatioKey])
+		_, ok = indexParams[SearchCacheBudgetKey]
+		assert.False(t, ok)
+		_, ok = indexParams[PQCodeBudgetKey]
+		assert.False(t, ok)
 
+		indexParams[PQCodeBudgetRatioKey] = "0.125"
 		delete(indexParams, SearchCacheBudgetRatioKey)
 		delete(indexParams, SearchCacheBudgetKey)
 		err = SetDiskIndexBuildParams(indexParams, 100)
