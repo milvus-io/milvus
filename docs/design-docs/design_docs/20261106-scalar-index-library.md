@@ -140,9 +140,11 @@ associates four names with `InvertedIndex<Key>`.
 
 The [C++20 contracts](../../../internal/core/thirdparty/avocet/include/avocet/index.h)
 are checked for each supported key. `IndexContract` checks public inheritance,
-the four names and the builder factory. `LoadableIndex` checks the estimate
-and open signatures for the family's source. These checks need no runtime
-registry. A new family can use the same checks independently.
+the four names and the builder factory. `LoadableIndex` requires
+`EstimateResources`, `Open` and `OpenAsync`. Both open methods accept the
+family's source and return the same concrete family type. Check both concepts
+when instantiating each supported key. The [application tests](../../../internal/core/thirdparty/avocet/tests/result_test.cpp)
+call both methods to catch missing definitions at link time.
 
 The shared methods `Finish`, `IntoIndex` and
 `CreateSearcher` return owning pointers to the common interfaces. This lets

@@ -283,7 +283,9 @@ concept IndexContract =
             -> std::same_as<Result<std::unique_ptr<typename I::Builder>>>;
     };
 
-/** @brief Estimate without I/O and open from a family-specific source. */
+/** @brief Estimate without I/O and support both synchronous and asynchronous
+ * open from a family-specific source. Both return the same index type.
+ */
 template <class I>
 concept LoadableIndex = requires(typename I::Source source,
                                  const Properties& metadata,
@@ -295,6 +297,9 @@ concept LoadableIndex = requires(typename I::Source source,
     {
         I::Open(std::move(source), config, context)
     } noexcept -> std::same_as<Result<std::shared_ptr<I>>>;
+    {
+        I::OpenAsync(std::move(source), config, context)
+    } -> std::same_as<folly::coro::Task<Result<std::shared_ptr<I>>>>;
 };
 
 }  // namespace avocet

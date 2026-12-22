@@ -10,6 +10,7 @@
 
 #include "avocet/inverted_index.h"
 #include "common/EasyAssert.h"
+#include "common/OpContext.h"
 #include "folly/coro/BlockingWait.h"
 #include "folly/coro/CurrentExecutor.h"
 #include "folly/coro/WithCancellation.h"
@@ -23,6 +24,36 @@
 
 namespace {
 using namespace avocet;
+
+// Exercise the application archive as well as the signatures. Cancellation
+// reaches both entry points before any backend or input stream is needed.
+template <LoadableIndex I>
+void
+CheckCancelledOpen(milvus::OpContext& context) {
+    auto sync = I::Open(IndexFile{nullptr}, {}, &context);
+    ASSERT_FALSE(sync);
+    EXPECT_EQ(sync.error().Code(), ErrorCode::Cancelled);
+    auto async = folly::coro::blockingWait(
+        I::OpenAsync(IndexFile{nullptr}, {}, &context));
+    ASSERT_FALSE(async);
+    EXPECT_EQ(async.error().Code(), ErrorCode::Cancelled);
+}
+
+TEST(AvocetIndex, BothOpenModesLinkForEveryScalarKey) {
+    folly::CancellationSource cancel;
+    milvus::OpContext context;
+    context.cancellation_token = cancel.getToken();
+    cancel.requestCancellation();
+    CheckCancelledOpen<InvertedIndex<bool>>(context);
+    CheckCancelledOpen<InvertedIndex<int8_t>>(context);
+    CheckCancelledOpen<InvertedIndex<int16_t>>(context);
+    CheckCancelledOpen<InvertedIndex<int32_t>>(context);
+    CheckCancelledOpen<InvertedIndex<int64_t>>(context);
+    CheckCancelledOpen<InvertedIndex<float>>(context);
+    CheckCancelledOpen<InvertedIndex<double>>(context);
+    CheckCancelledOpen<InvertedIndex<Bytes>>(context);
+    CheckCancelledOpen<InvertedIndex<Utf8>>(context);
+}
 
 TEST(AvocetResult, TransfersOwnedBuffer) {
     auto buffer = std::make_unique<int[]>(32);

@@ -437,8 +437,10 @@ The associated types `Builder`, `BuildResult`, `Searcher` and `Source` name
 [InvertedIndexBuilder](#invertedindexbuilder),
 [BuildResult](#buildresult),
 [InvertedSearcher](#invertedsearcher) and [IndexFile](#indexfile).
-Family implementations can check their declarations with
+Each supported key is checked against
 [`IndexContract` and `LoadableIndex`](../include/avocet/index.h).
+A loadable family must provide `EstimateResources`, `Open` and `OpenAsync`.
+Both open methods return the same family type on success.
 
 | Member | Purpose |
 | --- | --- |

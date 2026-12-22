@@ -51,6 +51,21 @@ struct MissingFactory : Family {
 struct WrongOpen : Family {
     static Result<std::shared_ptr<avocet::Index<int64_t>>>
     Open(Source, const LoadConfig&, milvus::OpContext*) noexcept;
+    static folly::coro::Task<Result<std::shared_ptr<WrongOpen>>>
+    OpenAsync(Source, LoadConfig, milvus::OpContext*);
+};
+struct SyncOnly {
+    using Source = IndexFile;
+    static Result<LoadingResourceUsage>
+    EstimateResources(const Properties&, const LoadConfig&) noexcept;
+    static Result<std::shared_ptr<SyncOnly>>
+    Open(Source, const LoadConfig&, milvus::OpContext*) noexcept;
+};
+struct WrongAsync : SyncOnly {
+    static Result<std::shared_ptr<WrongAsync>>
+    Open(Source, const LoadConfig&, milvus::OpContext*) noexcept;
+    static folly::coro::Task<Result<std::shared_ptr<SyncOnly>>>
+    OpenAsync(Source, LoadConfig, milvus::OpContext*);
 };
 struct MissingSource : avocet::Index<int64_t> {
     using Builder = Family::Builder;
@@ -62,16 +77,14 @@ static_assert(!IndexContract<MissingFactory, int64_t>);
 static_assert(!IndexContract<MissingSource, int64_t>);
 static_assert(!LoadableIndex<MissingSource>);
 static_assert(!LoadableIndex<WrongOpen>);
+static_assert(!LoadableIndex<SyncOnly>);
+static_assert(!LoadableIndex<WrongAsync>);
 
 template <class S>
 concept AsyncOnTemporary = requires(S&& s, BitmapCollector out) {
     std::move(s).SearchAsync(In<int64_t>{}, out);
 };
 static_assert(!AsyncOnTemporary<Searcher<int64_t>>);
-
-static_assert(std::same_as<decltype(Family::OpenAsync(
-                               std::declval<IndexFile>(), {}, nullptr)),
-                           folly::coro::Task<Result<std::shared_ptr<Family>>>>);
 
 struct State {
     LoadingResourceUsage estimate{{256, 128}, {64, 8}, {32, 4}};
