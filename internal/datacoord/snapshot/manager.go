@@ -17,9 +17,9 @@
 package snapshot
 
 import (
+	"cmp"
 	"context"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,33 +61,18 @@ import (
 // Type Definitions
 // ============================================================================
 
-// StartBroadcasterFunc creates a broadcaster for restore operations.
-// Used by RestoreSnapshot to delegate broadcaster creation to the caller (Server).
+// StartBroadcasterFunc is used by the legacy RestoreIndexes helper.
 type StartBroadcasterFunc func(ctx context.Context, collectionID int64, snapshotName string) (broadcaster.BroadcastAPI, error)
 
-// StartRestoreLockFunc acquires the full restore lock set before any snapshot data
-// is read or any target resources are created. The returned broadcaster is used
-// only to hold the locks — Close() releases them without broadcasting.
-//
-// The lock set is:
-//   - Shared lock on target database
-//   - Exclusive lock on target collection name during admission validation
-//   - Exclusive lock on (sourceCollectionID, snapshotName) — serializes against
-//     DropSnapshot of the same source snapshot
-//
-// This closes the TOCTOU window where a concurrent DropSnapshot could delete the
-// source snapshot between Phase 1 (ReadSnapshotData) and Phase 4 (broadcast restore).
+// StartRestoreLockFunc returns the single broadcast holding both names and the source snapshot.
 type StartRestoreLockFunc func(ctx context.Context, sourceCollectionID int64, snapshotName, targetDbName, targetCollectionName string) (broadcaster.BroadcastAPI, error)
 
-type StartExternalRestoreLockFunc func(ctx context.Context, targetDbName, targetCollectionName string) (broadcaster.BroadcastAPI, error)
-
-// RollbackFunc performs rollback on restore failure.
-// Used by RestoreSnapshot to delegate collection cleanup to the caller (Server).
-type RollbackFunc func(ctx context.Context, dbName, collectionName string) error
-
-// ValidateResourcesFunc validates that all required resources exist.
-// Used by RestoreSnapshot to validate snapshot, collection, partitions, and indexes.
-type ValidateResourcesFunc func(ctx context.Context, collectionID int64, snapshotData *snapshotstorage.SnapshotData) error
+type (
+	StartExternalRestoreLockFunc func(ctx context.Context, targetDbName, targetCollectionName string) (broadcaster.BroadcastAPI, error)
+	// Retain these callback types for existing Go callers. Restore now uses a single broadcast.
+	RollbackFunc          func(ctx context.Context, dbName, collectionName string) error
+	ValidateResourcesFunc func(ctx context.Context, collectionID int64, snapshotData *snapshotstorage.SnapshotData) error
+)
 
 const snapshotPinCleanupTimeout = 5 * time.Second
 
@@ -197,24 +182,8 @@ type SnapshotManager interface {
 
 	// Restore operations
 
-	// RestoreSnapshot orchestrates the complete snapshot restoration process.
-	// It reads snapshot data, creates collection/partitions/indexes, acquires a broadcast lock,
-	// validates resources under the lock, and broadcasts the restore message.
-	//
-	// Parameters:
-	//   - ctx: Context for cancellation and timeout
-	//   - collectionID: Source collection ID for per-collection snapshot name lookup
-	//   - snapshotName: Name of the snapshot to restore (unique within collection)
-	//   - targetCollectionName: Name for the restored collection
-	//   - targetDbName: Database name for the restored collection
-	//   - startRestoreLock: Function to acquire the Phase 0 restore lock set
-	//   - startBroadcaster: Function to start a broadcaster for DDL operations
-	//   - rollback: Function to rollback on failure (drops collection)
-	//   - validateResources: Function to validate that all resources exist
-	//
-	// Returns:
-	//   - jobID: ID of the restore job (can be used for progress tracking)
-	//   - error: If any step fails
+	// RestoreSnapshot acquires source and target locks once and submits one
+	// restore recipe. Legacy multi-DDL callbacks after the lock are ignored.
 	RestoreSnapshot(
 		ctx context.Context,
 		sourceCollectionID int64,
@@ -372,8 +341,9 @@ type SnapshotManager interface {
 
 // Manager implements the SnapshotManager interface.
 type Manager struct {
-	CollectionRestorer RestoreCollectionManager
-	IndexMeta          *index.IndexMeta
+	CollectionRestorer   RestoreCollectionManager
+	IsReplicatingCluster func(context.Context) (bool, error)
+	IndexMeta            *index.IndexMeta
 	// Core dependencies
 	meta            *meta.Meta                  // Segment metadata management
 	snapshotMeta    *SnapshotMeta               // Snapshot metadata management
@@ -403,15 +373,7 @@ type Manager struct {
 	legacyPendingMu  sync.Mutex
 	legacyPendingIDs map[string]int64
 
-	// Serialize all restores by target name without holding RootCoord's DDL lock.
-	restoreTargetLockOnce sync.Once
-	restoreTargetLock     *lock.KeyLock[restoreTarget]
-	ExportManager         *SnapshotExportManager
-}
-
-type restoreTarget struct {
-	dbName         string
-	collectionName string
+	ExportManager *SnapshotExportManager
 }
 
 type snapshotExportTarget struct {
@@ -771,151 +733,7 @@ func (sm *Manager) validateCMEKCompatibility(data *snapshotstorage.SnapshotData,
 	return nil
 }
 
-// RestoreSnapshot orchestrates the complete snapshot restoration process.
-//
-// Flow:
-//
-//	Phase 0: Acquire the full restore lock set and claim a restore reference
-//	         on the source snapshot. The lock + refcount together guarantee
-//	         that a concurrent DropSnapshot cannot delete the snapshot mid-flight.
-//	Phase 1: Read snapshot data.
-//	Phase 2: Restore collection and partitions.
-//	Phase 3: Restore indexes.
-//	Phase 4: Allocate job ID and broadcast the restore message.
-//
-// On any failure path, the claimed restore reference is released via defer and
-// the partially-created target collection is rolled back.
-func (sm *Manager) RestoreSnapshot(
-	ctx context.Context,
-	sourceCollectionID int64,
-	snapshotName string,
-	targetCollectionName string,
-	targetDbName string,
-	startRestoreLock StartRestoreLockFunc,
-	startBroadcaster StartBroadcasterFunc,
-	rollback RollbackFunc,
-	validateResources ValidateResourcesFunc,
-) (jobID int64, err error) {
-	// Keep admission, target creation, job submission, and synchronous cleanup
-	// serialized across internal and external restores to the same target.
-	unlockTarget := sm.lockRestoreTarget(targetDbName, targetCollectionName)
-	defer unlockTarget()
-
-	// ========================================================================
-	// Phase 0: Acquire serialization lock + claim restore reference
-	//
-	// This MUST happen before reading any snapshot data or creating any target
-	// resources. Without this, a concurrent DropSnapshot could delete the
-	// source snapshot between Phase 1 and Phase 4, leaving an orphan target
-	// collection and an ack callback that retries forever against a missing
-	// snapshot.
-	// ========================================================================
-	phase0Lock, err := startRestoreLock(ctx, sourceCollectionID, snapshotName, targetDbName, targetCollectionName)
-	if err != nil {
-		return 0, merr.Wrap(err, "failed to acquire restore lock")
-	}
-	if err := sm.validateRestoreTargetAbsent(ctx, targetDbName, targetCollectionName); err != nil {
-		phase0Lock.Close()
-		return 0, err
-	}
-
-	// Pin the source snapshot while holding the phase-0 lock. The pin is the
-	// persistent guard that any subsequent DropSnapshot (RPC / drop-collection
-	// cascade / GC) observes and rejects against — pin checks already live in
-	// snapshotMeta.DropSnapshot, so no separate ref-count mechanism is needed.
-	//
-	// TTL acts as an orphan-pin safety net: if the job fails to persist, datacoord
-	// crashes between Pin and broadcast, or UnpinSnapshot fails at terminal state,
-	// the pin self-expires so DropSnapshot is not blocked indefinitely. The default
-	// is 24h (dataCoord.snapshot.restorePinTTLSeconds), well above the worst-case
-	// restore wall time since restore is a segment-level S3 object copy (no data
-	// rewrite) — even multi-TB restores complete in minutes.
-	//
-	// PinSnapshot also does its own GetSnapshot under pinMu, which closes the
-	// TOCTOU against any DropSnapshot that committed between the proxy-level
-	// check and now — replacing the previous re-validation step.
-	pinTTLSeconds := Params.DataCoordCfg.SnapshotRestorePinTTLSeconds.GetAsInt64()
-	pinID, activePins, err := sm.snapshotMeta.PinSnapshot(ctx, sourceCollectionID, snapshotName, pinTTLSeconds)
-	if err != nil {
-		phase0Lock.Close()
-		return 0, merr.Wrap(err, "failed to pin source snapshot under restore lock")
-	}
-	copysegment.SetSnapshotActivePinsGauge(sourceCollectionID, snapshotName, activePins)
-	phase0Lock.Close()
-	mlog.Info(context.TODO(), "source snapshot pinned under phase 0 lock", mlog.Int64("pinID", pinID))
-
-	// If any subsequent phase fails, release the pin we just claimed. On the
-	// success path, ownership of the pin is transferred to the copy segment
-	// job (job.PinId), which releases it upon terminal state transition. We
-	// flip this flag to false before the successful return.
-	pinOwned := true
-	defer func() {
-		if pinOwned {
-			collID, snapName, remaining, unpinErr := sm.snapshotMeta.UnpinSnapshot(ctx, pinID)
-			if unpinErr != nil {
-				mlog.Warn(context.TODO(), "failed to release pin on failure path",
-					mlog.Int64("pinID", pinID), mlog.Err(unpinErr))
-				return
-			}
-			if snapName != "" {
-				copysegment.SetSnapshotActivePinsGauge(collID, snapName, remaining)
-			}
-			mlog.Info(context.TODO(), "released pin on failure path", mlog.Int64("pinID", pinID))
-		}
-	}()
-
-	// Phase 1: Read snapshot data (now protected by the refcount guard)
-	snapshotData, err := sm.snapshotMeta.ReadSnapshotDataByPin(ctx, sourceCollectionID, snapshotName, true, pinID)
-	if err != nil {
-		return 0, merr.Wrap(err, "failed to read snapshot data")
-	}
-	mlog.Info(context.TODO(), "snapshot data loaded",
-		mlog.Int("segmentCount", len(snapshotData.Segments)),
-		mlog.Int("indexCount", len(snapshotData.Indexes)))
-
-	// Phase 1.5: Validate CMEK compatibility
-	if err := sm.validateCMEKCompatibility(snapshotData, targetDbName); err != nil {
-		mlog.Warn(ctx, "CMEK compatibility validation failed", mlog.Err(err))
-		return 0, err
-	}
-
-	jobID, err = sm.finishRestoreSnapshot(
-		ctx,
-		mlog.With(
-			mlog.String("snapshotName", snapshotName),
-			mlog.Int64("sourceCollectionID", sourceCollectionID),
-			mlog.String("targetCollection", targetCollectionName),
-			mlog.String("targetDb", targetDbName),
-		),
-		snapshotData,
-		snapshotName,
-		sourceCollectionID,
-		targetCollectionName,
-		targetDbName,
-		pinID,
-		false,
-		"",
-		"",
-		nil,
-		startBroadcaster,
-		rollback,
-		validateResources,
-	)
-	if err != nil {
-		if jobID != 0 {
-			// Broadcast may have been persisted even though waiting for its ACK
-			// failed. Keep the source pin for the callback/job in that case.
-			pinOwned = false
-		}
-		return 0, err
-	}
-	// Success path: transfer ownership of the pin to the copy segment job
-	// (job.PinId). The job's state machine will Unpin upon terminal transition
-	// via UpdateJobStateAndReleaseRef.
-	pinOwned = false
-	return jobID, nil
-}
-
+// RestoreExternalSnapshot holds the target lock from admission through WAL handoff.
 func (sm *Manager) RestoreExternalSnapshot(
 	ctx context.Context,
 	snapshotS3Location string,
@@ -923,10 +741,10 @@ func (sm *Manager) RestoreExternalSnapshot(
 	targetDbName string,
 	externalSpec string,
 	startExternalRestoreLock StartExternalRestoreLockFunc,
-	startBroadcaster StartBroadcasterFunc,
-	rollback RollbackFunc,
-	validateResources ValidateResourcesFunc,
-) (jobID int64, err error) {
+	_ StartBroadcasterFunc,
+	_ RollbackFunc,
+	_ ValidateResourcesFunc,
+) (int64, error) {
 	logger := mlog.With(
 		mlog.String("snapshotS3Location", snapshotstorage.RedactSnapshotObjectPath(snapshotS3Location)),
 		mlog.String("targetCollection", targetCollectionName),
@@ -937,9 +755,22 @@ func (sm *Manager) RestoreExternalSnapshot(
 	if snapshotS3Location == "" {
 		return 0, merr.WrapErrParameterInvalidMsg("snapshot_s3_location is required")
 	}
-	unlockTarget := sm.lockRestoreTarget(targetDbName, targetCollectionName)
-	defer unlockTarget()
-
+	b, err := startExternalRestoreLock(ctx, targetDbName, targetCollectionName)
+	if err != nil {
+		return 0, err
+	}
+	defer b.Close()
+	// Never open foreign storage or put credentials on a replicated WAL.
+	replicating, err := sm.IsReplicatingCluster(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if replicating {
+		return 0, merr.WrapErrAsInputError(merr.WrapErrOperationNotSupportedMsg("external snapshot restore is not supported on a replicating cluster"))
+	}
+	if err := sm.CollectionRestorer.CheckRestoreTargetAbsent(ctx, targetDbName, targetCollectionName); err != nil {
+		return 0, err
+	}
 	resolved, err := snapshotstorage.ResolveForeignStorage(
 		ctx,
 		snapshotstorage.InstanceConfigFromParamtable(Params),
@@ -948,19 +779,6 @@ func (sm *Manager) RestoreExternalSnapshot(
 		externalSpec,
 	)
 	if err != nil {
-		return 0, err
-	}
-
-	phase0Lock, err := startExternalRestoreLock(ctx, targetDbName, targetCollectionName)
-	if err != nil {
-		return 0, merr.Wrap(err, "failed to acquire external restore lock")
-	}
-	defer func() {
-		if phase0Lock != nil {
-			phase0Lock.Close()
-		}
-	}()
-	if err := sm.validateRestoreTargetAbsent(ctx, targetDbName, targetCollectionName); err != nil {
 		return 0, err
 	}
 
@@ -991,209 +809,7 @@ func (sm *Manager) RestoreExternalSnapshot(
 		return 0, err
 	}
 
-	// RootCoord CreateCollection acquires the same broadcaster resource key, so
-	// release the phase-0 lock before entering the common restore flow. The
-	// per-target DataCoord lock above continues to serialize all restores.
-	phase0Lock.Close()
-	phase0Lock = nil
-
-	return sm.finishRestoreSnapshot(
-		ctx,
-		logger,
-		snapshotData,
-		snapshotName,
-		sourceCollectionID,
-		targetCollectionName,
-		targetDbName,
-		0,
-		true,
-		snapshotS3Location,
-		externalSpec,
-		resolved.ForeignStorageConfig,
-		startBroadcaster,
-		rollback,
-		validateResources,
-	)
-}
-
-func (sm *Manager) finishRestoreSnapshot(
-	ctx context.Context,
-	logger *mlog.Logger,
-	snapshotData *snapshotstorage.SnapshotData,
-	snapshotName string,
-	sourceCollectionID int64,
-	targetCollectionName string,
-	targetDbName string,
-	pinID int64,
-	external bool,
-	snapshotS3Location string,
-	externalSpec string,
-	foreignConfig *indexpb.StorageConfig,
-	startBroadcaster StartBroadcasterFunc,
-	rollback RollbackFunc,
-	validateResources ValidateResourcesFunc,
-) (jobID int64, err error) {
-	// The restore copies the rows without the writes of the WAL, so the
-	// primary key index of the snapshot would miss their keys.
-	for _, idx := range snapshotData.Indexes {
-		if common.GetIndexType(idx.GetIndexParams()) == common.KVIndexType {
-			return 0, index.ErrPKIndexRejects("snapshot restore", sourceCollectionID)
-		}
-	}
-	if sm.CollectionRestorer != nil {
-		return sm.broadcastRestoreCollection(ctx, snapshotData, snapshotName, sourceCollectionID, targetCollectionName, targetDbName, pinID, external, snapshotS3Location, externalSpec)
-	}
-	snapshotFingerprint := ""
-	if external {
-		snapshotFingerprint, err = snapshotstorage.SnapshotFingerprint(snapshotData)
-		if err != nil {
-			return 0, merr.Wrap(err, "failed to fingerprint external snapshot")
-		}
-	}
-	collectionID, err := sm.RestoreCollection(ctx, snapshotData, targetCollectionName, targetDbName)
-	if err != nil {
-		return 0, merr.Wrap(err, "failed to restore collection")
-	}
-	logger.Info(ctx, "collection and partitions restored", mlog.Int64("collectionID", collectionID))
-
-	if err := sm.RestoreIndexes(ctx, snapshotData, collectionID, startBroadcaster, snapshotName); err != nil {
-		logger.Error(ctx, "failed to restore indexes, rolling back", mlog.Err(err))
-		if rollbackErr := rollback(ctx, targetDbName, targetCollectionName); rollbackErr != nil {
-			logger.Error(ctx, "rollback failed", mlog.Err(rollbackErr))
-		}
-		return 0, merr.Wrap(err, "failed to restore indexes")
-	}
-	logger.Info(ctx, "indexes restored", mlog.Int("indexCount", len(snapshotData.Indexes)))
-
-	jobID, err = sm.Allocator.AllocID(ctx)
-	if err != nil {
-		logger.Error(ctx, "failed to allocate job ID, rolling back", mlog.Err(err))
-		if rollbackErr := rollback(ctx, targetDbName, targetCollectionName); rollbackErr != nil {
-			logger.Error(ctx, "rollback failed", mlog.Err(rollbackErr))
-		}
-		return 0, merr.Wrap(err, "failed to allocate job ID")
-	}
-	logger.Info(ctx, "pre-allocated job ID for restore", mlog.Int64("jobID", jobID))
-
-	restoreBroadcaster, err := startBroadcaster(ctx, collectionID, snapshotName)
-	if err != nil {
-		logger.Error(ctx, "failed to start broadcaster for restore message, rolling back", mlog.Err(err))
-		if rollbackErr := rollback(ctx, targetDbName, targetCollectionName); rollbackErr != nil {
-			logger.Error(ctx, "rollback failed", mlog.Err(rollbackErr))
-		}
-		return 0, merr.Wrap(err, "failed to start broadcaster for restore message")
-	}
-	defer func() {
-		if restoreBroadcaster != nil {
-			restoreBroadcaster.Close()
-		}
-	}()
-
-	// A CreateIndex can take the collection lock between the restore of the
-	// collection and this point, while the collection is still empty. The
-	// restore message holds the lock from here until its callback created the
-	// copy job, which the precheck of a CreateIndex sees.
-	if index.HasLivePKIndex(sm.IndexMeta, collectionID) {
-		logger.Warn(ctx, "a primary key index was created on the restored collection, rolling back", mlog.Int64("collectionID", collectionID))
-		restoreBroadcaster.Close()
-		restoreBroadcaster = nil
-		if rollbackErr := rollback(ctx, targetDbName, targetCollectionName); rollbackErr != nil {
-			logger.Error(ctx, "rollback failed", mlog.Err(rollbackErr))
-		}
-		return 0, index.ErrPKIndexRejects("snapshot restore", collectionID)
-	}
-
-	if valErr := validateResources(ctx, collectionID, snapshotData); valErr != nil {
-		logger.Error(ctx, "resource validation failed, rolling back", mlog.Err(valErr))
-		restoreBroadcaster.Close()
-		restoreBroadcaster = nil
-		if rollbackErr := rollback(ctx, targetDbName, targetCollectionName); rollbackErr != nil {
-			logger.Error(ctx, "rollback failed", mlog.Err(rollbackErr))
-		}
-		return 0, merr.Wrap(valErr, "resource validation failed")
-	}
-
-	header := &message.RestoreSnapshotMessageHeader{
-		SnapshotName:        snapshotName,
-		CollectionId:        collectionID,
-		JobId:               jobID,
-		SourceCollectionId:  sourceCollectionID,
-		PinId:               pinID,
-		SnapshotFingerprint: snapshotFingerprint,
-	}
-	if external {
-		// DataNode receives only the copy-segment task from WAL. Carry the
-		// external source URI and external_spec in the header so the copy phase
-		// can rebuild the foreign source storage config independently.
-		header.External = true
-		header.SnapshotS3Location = snapshotS3Location
-		header.ExternalSpec = externalSpec
-	}
-	msg := message.NewRestoreSnapshotMessageBuilderV2().
-		WithHeader(header).
-		WithBody(&message.RestoreSnapshotMessageBody{}).
-		WithUnreplicable().
-		WithControlChannelBroadcast().
-		MustBuildBroadcast()
-
-	if _, bcErr := restoreBroadcaster.Broadcast(ctx, msg); bcErr != nil {
-		restoreBroadcaster.Close()
-		restoreBroadcaster = nil
-		if broadcaster.IsBroadcastTaskNotCreated(bcErr) {
-			logger.Error(ctx, "failed to broadcast restore message", mlog.Err(bcErr))
-			if rollbackErr := rollback(ctx, targetDbName, targetCollectionName); rollbackErr != nil {
-				logger.Error(ctx, "rollback failed", mlog.Err(rollbackErr))
-			}
-			return 0, merr.Wrap(bcErr, "failed to broadcast restore message")
-		}
-		// The broadcaster owns the registered task and continues it asynchronously.
-		// Return the job ID instead of reporting a false failure.
-		logger.Warn(ctx, "restore broadcast task registered but ACK wait did not complete",
-			mlog.FieldJobID(jobID),
-			mlog.Err(bcErr))
-		return jobID, nil
-	}
-
-	logger.Info(ctx, "restore snapshot completed",
-		mlog.Int64("collectionID", collectionID),
-		mlog.Int64("jobID", jobID),
-		mlog.Bool("external", external))
-	return jobID, nil
-}
-
-func (sm *Manager) lockRestoreTarget(dbName, collectionName string) func() {
-	sm.restoreTargetLockOnce.Do(func() {
-		if sm.restoreTargetLock == nil {
-			sm.restoreTargetLock = lock.NewKeyLock[restoreTarget]()
-		}
-	})
-	// Match the database normalization used by DDL resource keys.
-	if dbName == "" {
-		dbName = util.DefaultDBName
-	}
-	target := restoreTarget{dbName: dbName, collectionName: collectionName}
-	sm.restoreTargetLock.Lock(target)
-	return func() {
-		sm.restoreTargetLock.Unlock(target)
-	}
-}
-
-func (sm *Manager) validateRestoreTargetAbsent(
-	ctx context.Context,
-	targetDbName string,
-	targetCollectionName string,
-) error {
-	if _, err := metacache.GetDatabaseOrNotFound(sm.meta.MetaStore, targetDbName); err != nil {
-		return merr.Wrap(err, "failed to validate restore target collection")
-	}
-	if sm.meta.GetCollectionByName(targetDbName, targetCollectionName) != nil {
-		return merr.WrapErrParameterInvalidMsg(
-			"target collection %s already exists in database %s",
-			targetCollectionName,
-			targetDbName,
-		)
-	}
-	return nil
+	return sm.broadcastRestoreCollection(ctx, b, snapshotData, snapshotName, sourceCollectionID, targetCollectionName, targetDbName, true, snapshotS3Location, externalSpec)
 }
 
 func (sm *Manager) ExportSnapshot(
@@ -1472,16 +1088,29 @@ func (sm *Manager) restoreData(
 	expectedSnapshotFingerprint string,
 	publication ...*restorePublication,
 ) (int64, error) {
+	var snapshotID int64
+	if len(publication) != 0 {
+		snapshotID = publication[0].snapshotID
+	}
 	mlog.Info(ctx, "restore data started",
 		mlog.String("snapshot", snapshotName),
+		mlog.Int64("snapshotID", snapshotID),
 		mlog.String("snapshotS3Location", snapshotstorage.RedactSnapshotObjectPath(snapshotS3Location)),
 		mlog.Int64("sourceCollectionID", sourceCollectionID),
 		mlog.Int64("collectionID", collectionID),
 		mlog.Int64("jobID", jobID),
 		mlog.Bool("external", external),
 		mlog.Bool("externalSpecSet", externalSpec != ""))
-	handleExternalError := func(operation string, err error) (int64, error) {
-		return sm.handleExternalRestoreSourceError(
+	handleSourceError := func(operation string, err error) (int64, error) {
+		if errors.Is(err, merr.ErrSnapshotNotFound) {
+			mlog.Error(ctx, "restore source snapshot identity not found",
+				mlog.Int64("sourceCollectionID", sourceCollectionID), mlog.String("snapshotName", snapshotName),
+				mlog.Int64("snapshotID", snapshotID), mlog.FieldJobID(jobID), mlog.Err(err))
+		}
+		if !external && len(publication) == 0 {
+			return 0, merr.Wrap(err, operation)
+		}
+		return sm.handleRestoreSourceError(
 			ctx,
 			sourceCollectionID,
 			snapshotName,
@@ -1490,8 +1119,7 @@ func (sm *Manager) restoreData(
 			collectionID,
 			jobID,
 			operation,
-			err,
-			publication...,
+			err, external, pinID, publication...,
 		)
 	}
 
@@ -1499,7 +1127,12 @@ func (sm *Manager) restoreData(
 	// Check if job already exists (WAL replay scenario)
 	existingJob := sm.copySegmentMeta.GetJob(ctx, jobID)
 	if existingJob != nil {
-		mlog.Info(context.TODO(), "job already exists, skip creation (idempotent)")
+		if existingJob.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed && existingJob.GetPinId() > 0 {
+			if err := sm.UnpinSnapshotData(ctx, existingJob.GetPinId()); err != nil {
+				return 0, err
+			}
+		}
+		mlog.Info(ctx, "job already exists, skip creation (idempotent)")
 		return jobID, nil
 	}
 
@@ -1514,7 +1147,7 @@ func (sm *Manager) restoreData(
 			externalSpec,
 		)
 		if resolveErr != nil {
-			return handleExternalError("failed to resolve external snapshot storage", resolveErr)
+			return handleSourceError("failed to resolve external snapshot storage", resolveErr)
 		}
 		snapshotData, err = sm.snapshotMeta.ReadAndValidateExternalSnapshotDataWithChunkManager(
 			ctx,
@@ -1523,6 +1156,8 @@ func (sm *Manager) restoreData(
 			snapshotS3Location,
 			true,
 		)
+	} else if snapshotID > 0 {
+		snapshotData, err = sm.snapshotMeta.ReadSnapshotDataByID(ctx, sourceCollectionID, snapshotName, true, snapshotID)
 	} else if pinID > 0 {
 		snapshotData, err = sm.snapshotMeta.ReadSnapshotDataByPin(ctx, sourceCollectionID, snapshotName, true, pinID)
 	} else {
@@ -1530,23 +1165,27 @@ func (sm *Manager) restoreData(
 	}
 	if err != nil {
 		if external {
-			return handleExternalError("failed to read external snapshot data", err)
+			return handleSourceError("failed to read external snapshot data", err)
 		}
 		mlog.Error(ctx, "failed to read snapshot data", mlog.Err(err))
-		return 0, merr.Wrap(err, "failed to read snapshot data")
+		return handleSourceError("failed to read snapshot data", err)
+	}
+	if snapshotID != 0 && snapshotData.SnapshotInfo.GetId() != snapshotID {
+		return handleSourceError("restore snapshot identity mismatch", merr.WrapErrDataIntegrityMsg(
+			"source snapshot has ID %d, expected %d", snapshotData.SnapshotInfo.GetId(), snapshotID))
 	}
 	actualSnapshotFingerprint := ""
 	if external {
 		if expectedSnapshotFingerprint != "" {
 			matched, verifyErr := snapshotstorage.VerifySnapshotFingerprint(snapshotData, expectedSnapshotFingerprint)
 			if verifyErr != nil {
-				return handleExternalError("failed to fingerprint external snapshot", verifyErr)
+				return handleSourceError("failed to fingerprint external snapshot", verifyErr)
 			}
 			if !matched {
 				fingerprintErr := merr.WrapErrDataIntegrityMsg(
 					"external snapshot changed after preflight validation",
 				)
-				return handleExternalError("snapshot fingerprint mismatch", fingerprintErr)
+				return handleSourceError("snapshot fingerprint mismatch", fingerprintErr)
 			}
 			if snapshotstorage.IsLegacySnapshotFingerprint(expectedSnapshotFingerprint) {
 				snapshotData = snapshotstorage.StripSegmentStats(snapshotData)
@@ -1560,7 +1199,7 @@ func (sm *Manager) restoreData(
 		if actualSnapshotFingerprint == "" {
 			actualSnapshotFingerprint, err = snapshotstorage.SnapshotFingerprint(snapshotData)
 			if err != nil {
-				return handleExternalError("failed to fingerprint external snapshot", err)
+				return handleSourceError("failed to fingerprint external snapshot", err)
 			}
 		}
 	}
@@ -1568,22 +1207,20 @@ func (sm *Manager) restoreData(
 	// ========== Phase 2: Build partition mapping ==========
 	partitionMapping, err := sm.buildPartitionMapping(ctx, snapshotData, collectionID)
 	if err != nil {
-		if external {
-			return handleExternalError("partition mapping failed", err)
+		if !external {
+			mlog.Error(ctx, "failed to build partition mapping", mlog.Err(err))
 		}
-		mlog.Error(ctx, "failed to build partition mapping", mlog.Err(err))
-		return 0, merr.Wrap(err, "partition mapping failed")
+		return handleSourceError("partition mapping failed", err)
 	}
-	mlog.Info(context.TODO(), "partition mapping built", mlog.Any("partitionMapping", partitionMapping))
+	mlog.Info(ctx, "partition mapping built", mlog.Any("partitionMapping", partitionMapping))
 
 	// ========== Phase 3: Build channel mapping ==========
 	channelMapping, err := sm.buildChannelMapping(ctx, snapshotData, collectionID)
 	if err != nil {
-		if external {
-			return handleExternalError("channel mapping failed", err)
+		if !external {
+			mlog.Error(ctx, "failed to build channel mapping", mlog.Err(err))
 		}
-		mlog.Error(ctx, "failed to build channel mapping", mlog.Err(err))
-		return 0, merr.Wrap(err, "channel mapping failed")
+		return handleSourceError("channel mapping failed", err)
 	}
 
 	// ========== Phase 4: Create copy segment job ==========
@@ -1602,21 +1239,20 @@ func (sm *Manager) restoreData(
 		actualSnapshotFingerprint,
 		publication...,
 	); err != nil {
-		if external {
-			return handleExternalError("restore job creation failed", err)
+		if !external {
+			mlog.Error(ctx, "failed to create restore job", mlog.Err(err))
 		}
-		mlog.Error(ctx, "failed to create restore job", mlog.Err(err))
-		return 0, merr.Wrap(err, "restore job creation failed")
+		return handleSourceError("restore job creation failed", err)
 	}
 
-	mlog.Info(context.TODO(), "restore data completed successfully",
+	mlog.Info(ctx, "restore data completed successfully",
 		mlog.Int64("jobID", jobID),
 		mlog.Int64("collectionID", collectionID))
 
 	return jobID, nil
 }
 
-func (sm *Manager) handleExternalRestoreSourceError(
+func (sm *Manager) handleRestoreSourceError(
 	ctx context.Context,
 	sourceCollectionID int64,
 	snapshotName string,
@@ -1626,27 +1262,40 @@ func (sm *Manager) handleExternalRestoreSourceError(
 	jobID int64,
 	operation string,
 	err error,
+	external bool,
+	pinID int64,
 	publication ...*restorePublication,
 ) (int64, error) {
 	wrappedErr := merr.Wrap(err, operation)
 	if !copysegment.IsPermanentSnapshotError(err) {
-		return 0, snapshotstorage.RedactExternalError(wrappedErr, externalSpec)
+		if external {
+			return 0, snapshotstorage.RedactExternalError(wrappedErr, externalSpec)
+		}
+		return 0, wrappedErr
 	}
 	sanitizedReason := snapshotstorage.RedactExternalErrorText(wrappedErr.Error(), externalSpec)
 
-	createsCollection := len(publication) > 0 && publication[0] != nil && publication[0].createsCollection
+	var createsCollection bool
+	var snapshotID int64
+	if len(publication) > 0 && publication[0] != nil {
+		createsCollection = publication[0].createsCollection
+		snapshotID = publication[0].snapshotID
+	}
 	now := uint64(time.Now().UnixNano())
 	failedJob := &copysegment.Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
 			JobId:              jobID,
 			CollectionId:       collectionID,
-			State:              datapb.CopySegmentJobState_CopySegmentJobPending,
+			State:              datapb.CopySegmentJobState_CopySegmentJobFailed,
+			Reason:             sanitizedReason,
 			StartTs:            now,
 			CompleteTs:         now,
 			SnapshotName:       snapshotName,
+			SnapshotId:         snapshotID,
 			SourceCollectionId: sourceCollectionID,
-			External:           true,
+			External:           external,
 			SnapshotS3Location: snapshotS3Location,
+			PinId:              pinID,
 			CreatesCollection:  createsCollection,
 		},
 		Tr: timerecord.NewTimeRecorder("copy segment job"),
@@ -1654,10 +1303,17 @@ func (sm *Manager) handleExternalRestoreSourceError(
 	copysegment.UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed)(failedJob)
 	copysegment.UpdateCopyJobReason(sanitizedReason)(failedJob)
 	if addErr := sm.copySegmentMeta.AddJob(ctx, failedJob); addErr != nil {
-		return 0, merr.Wrap(addErr, "failed to persist failed external restore job")
+		return 0, merr.Wrap(addErr, "failed to persist failed restore job")
+	}
+	if pinID > 0 {
+		// A replay resumes this idempotent release if persistence succeeded but
+		// the pin update failed. Never expose a transient empty Pending job.
+		if err := sm.UnpinSnapshotData(ctx, pinID); err != nil {
+			return 0, err
+		}
 	}
 
-	mlog.Warn(ctx, "external snapshot restore failed permanently; restore job marked failed",
+	mlog.Warn(ctx, "snapshot restore failed permanently; restore job marked failed",
 		mlog.FieldJobID(jobID),
 		mlog.Int64("collectionID", collectionID),
 		mlog.String("snapshotS3Location", snapshotstorage.RedactSnapshotObjectPath(snapshotS3Location)),
@@ -1736,6 +1392,26 @@ func (sm *Manager) buildPartitionMapping(
 	return partitionMapping, nil
 }
 
+// Sort an entire legacy list lexically if any name lacks a shard index.
+// A pairwise fallback would make the comparison non-transitive.
+func sortRestoreChannels(channels []string) {
+	indices := make(map[string]int, len(channels))
+	for _, ch := range channels {
+		_, _, shard, err := funcutil.ParseVChannel(ch)
+		if err != nil {
+			slices.Sort(channels)
+			return
+		}
+		indices[ch] = shard
+	}
+	slices.SortFunc(channels, func(a, b string) int {
+		if order := cmp.Compare(indices[a], indices[b]); order != 0 {
+			return order
+		}
+		return cmp.Compare(a, b)
+	})
+}
+
 // buildChannelMapping generates a mapping from snapshot channels to target collection channels.
 // It ensures that the channel count matches and returns a sorted mapping.
 func (sm *Manager) buildChannelMapping(
@@ -1764,13 +1440,13 @@ func (sm *Manager) buildChannelMapping(
 	}
 
 	// Build mapping (sorted)
-	sort.Strings(snapshotChannels)
+	sortRestoreChannels(snapshotChannels)
 
 	targetChannelNames := make([]string, len(targetChannels))
 	for i, ch := range targetChannels {
 		targetChannelNames[i] = ch.GetName()
 	}
-	sort.Strings(targetChannelNames)
+	sortRestoreChannels(targetChannelNames)
 
 	mapping := make(map[string]string)
 	for i, targetChannel := range targetChannelNames {
@@ -1799,9 +1475,11 @@ func (sm *Manager) createRestoreJob(
 ) error {
 	var starts map[string]uint64
 	createsCollection := false
+	var snapshotID int64
 	if len(publication) > 0 {
 		starts = publication[0].starts
 		createsCollection = publication[0].createsCollection
+		snapshotID = publication[0].snapshotID
 	}
 	// Validate which segments exist in local meta for same-cluster restore.
 	// External restore reads source metadata from object storage; source
@@ -1850,7 +1528,7 @@ func (sm *Manager) createRestoreJob(
 				err := merr.WrapErrDataIntegrityMsg(
 					"partition mapping not found for segment: sourceSegmentID=%d, sourcePartitionID=%d",
 					sourceSegmentID, sourcePartitionID)
-				mlog.Error(context.TODO(), "partition mapping missing", mlog.Err(err))
+				mlog.Error(ctx, "partition mapping missing", mlog.Err(err))
 				return err
 			}
 		}
@@ -1866,7 +1544,7 @@ func (sm *Manager) createRestoreJob(
 		if !ok {
 			err := merr.WrapErrDataIntegrityMsg(
 				"channel mapping missing for channel: %s", segDesc.GetChannelName())
-			mlog.Error(context.TODO(), "channel mapping not found", mlog.Err(err))
+			mlog.Error(ctx, "channel mapping not found", mlog.Err(err))
 			return err
 		}
 
@@ -1887,7 +1565,7 @@ func (sm *Manager) createRestoreJob(
 	// Pre-register all target segments in meta to ensure they exist when copy tasks run
 	for _, targetSegment := range targetSegments {
 		if err := sm.meta.AddSegment(ctx, targetSegment); err != nil {
-			mlog.Error(context.TODO(), "failed to pre-register target segment", mlog.Err(err))
+			mlog.Error(ctx, "failed to pre-register target segment", mlog.Err(err))
 			return err
 		}
 	}
@@ -1895,13 +1573,13 @@ func (sm *Manager) createRestoreJob(
 	// Pre-register channel's checkpoint
 	collection, err := sm.handler.GetCollection(ctx, targetCollection)
 	if err != nil {
-		mlog.Error(context.TODO(), "failed to get collection", mlog.Err(err))
+		mlog.Error(ctx, "failed to get collection", mlog.Err(err))
 		return err
 	}
 	for _, channel := range channelMapping {
 		startPosition := meta.ToMsgPosition(channel, collection.StartPositions)
 		if err := sm.meta.UpdateChannelCheckpoint(ctx, channel, startPosition); err != nil {
-			mlog.Error(context.TODO(), "failed to pre-register channel checkpoint", mlog.Err(err))
+			mlog.Error(ctx, "failed to pre-register channel checkpoint", mlog.Err(err))
 			return err
 		}
 	}
@@ -1925,6 +1603,7 @@ func (sm *Manager) createRestoreJob(
 			SnapshotName:                 snapshotData.SnapshotInfo.GetName(),
 			SourceCollectionId:           snapshotData.SnapshotInfo.GetCollectionId(),
 			PinId:                        pinID,
+			SnapshotId:                   snapshotID,
 			External:                     external,
 			SnapshotS3Location:           snapshotS3Location,
 			ExternalSpec:                 externalSpec,
@@ -1937,23 +1616,16 @@ func (sm *Manager) createRestoreJob(
 		SnapshotCache: newRestoreSnapshotCache(external, snapshotData),
 	}
 
-	// NOTE: The restore reference has already been claimed in Phase 0 of
-	// RestoreSnapshot (service layer) before any snapshot data was read. The
-	// reference is now transferred to this job and will be released by
-	// UpdateJobStateAndReleaseRef when the job reaches a terminal state.
-	//
-	// Save job to metadata. If AddJob fails, the ack callback will retry
-	// (see ack_callback_scheduler) or eventually fail terminally; the
-	// ref-count release on terminal failure is the responsibility of WU-3
-	// (terminal error classification) in the broadcaster layer.
+	// The callback retains the local pin across AddJob retries. Once durable,
+	// the job releases it when transitioning to a terminal state.
 	if err := sm.copySegmentMeta.AddJob(ctx, copyJob); err != nil {
-		mlog.Error(context.TODO(), "failed to save copy segment job",
+		mlog.Error(ctx, "failed to save copy segment job",
 			mlog.Int64("sourceCollectionID", snapshotData.SnapshotInfo.GetCollectionId()),
 			mlog.String("snapshot", snapshotData.SnapshotInfo.GetName()), mlog.Err(err))
 		return err
 	}
 
-	mlog.Info(context.TODO(), "copy segment job created successfully",
+	mlog.Info(ctx, "copy segment job created successfully",
 		mlog.Int64("jobID", jobID),
 		mlog.Int("totalSegments", len(idMappings)))
 

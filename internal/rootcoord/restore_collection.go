@@ -20,6 +20,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -100,11 +101,21 @@ func (c *Core) CompleteRestoreCollection(ctx context.Context, collectionID int64
 	return c.meta.CompleteRestoreCollection(ctx, collectionID)
 }
 
+func (c *Core) FailRestoreCollection(ctx context.Context, collectionID int64) error {
+	return c.meta.FailRestoreCollection(ctx, collectionID)
+}
+
 // Restore admission includes unavailable names, which remain reserved on retry.
 func (c *Core) CheckRestoreTargetAbsent(ctx context.Context, db, name string) error {
-	_, err := c.meta.GetCollectionByName(ctx, db, name, typeutil.MaxTimestamp, true)
-	if err == nil {
-		return merr.WrapErrParameterInvalidMsg("target collection %s already exists in database %s", name, db)
+	coll, err := c.meta.GetCollectionByName(ctx, db, name, typeutil.MaxTimestamp, true)
+	if errors.Is(err, merr.ErrCollectionNotFound) {
+		return nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if coll.State == etcdpb.CollectionState_CollectionDropping || coll.State == etcdpb.CollectionState_CollectionDropped {
+		return nil
+	}
+	return merr.WrapErrParameterInvalidMsg("target collection %s already exists in database %s", name, db)
 }

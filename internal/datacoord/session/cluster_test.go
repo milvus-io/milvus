@@ -1975,3 +1975,90 @@ func TestCluster_SnapshotExportCopy(t *testing.T) {
 		})
 	}
 }
+
+func TestCopyAttemptTransport(t *testing.T) {
+	mockey.PatchConvey("generic task RPCs carry the copy attempt, including a payload-free query", t, func() {
+		cli := &cluster{}
+		verify := func(node int64, properties taskcommon.Properties) {
+			require.EqualValues(t, 42, node)
+			id, err := properties.GetTaskID()
+			require.NoError(t, err)
+			require.EqualValues(t, 101, id)
+			require.EqualValues(t, 7, properties.GetTaskVersion())
+		}
+		mockey.Mock((*cluster).queryTask).To(func(_ *cluster, node int64, p taskcommon.Properties) (*workerpb.QueryTaskResponse, error) {
+			verify(node, p)
+			p.AppendTaskState(taskcommon.InProgress)
+			return &workerpb.QueryTaskResponse{Status: merr.Success(), Properties: p}, nil
+		}).Build()
+		drop := mockey.Mock((*cluster).dropTask).To(func(_ *cluster, node int64, p taskcommon.Properties) error {
+			verify(node, p)
+			return merr.ErrServiceUnavailable
+		}).Build()
+		response, err := cli.QueryCopySegment(42, &datapb.QueryCopySegmentRequest{TaskID: 101, TaskVersion: 7})
+		require.NoError(t, err)
+		require.EqualValues(t, 7, response.GetTaskVersion())
+		require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskInProgress, response.GetState())
+		require.ErrorIs(t, cli.DropCopySegmentAttempt(42, &datapb.DropCopySegmentRequest{TaskID: 101, TaskVersion: 7}), merr.ErrServiceUnavailable)
+		require.Equal(t, 1, drop.Times())
+	})
+}
+
+func TestCopyAttemptQueryPayload(t *testing.T) {
+	mockey.PatchConvey("typed results preserve the worker version and never invent a failure on a malformed reply", t, func() {
+		cli := &cluster{}
+		req := &datapb.QueryCopySegmentRequest{TaskID: 101, TaskVersion: 7}
+		props := taskcommon.NewProperties(nil)
+		props.AppendTaskVersion(6)
+		response := &workerpb.QueryTaskResponse{Status: merr.Success(), Properties: props}
+		query := mockey.Mock((*cluster).queryTask).Return(response, nil).Build()
+		_, err := cli.QueryCopySegment(42, req)
+		require.Error(t, err)
+		props.AppendTaskState(taskcommon.Init)
+		result, err := cli.QueryCopySegment(42, req)
+		require.NoError(t, err)
+		require.EqualValues(t, 6, result.GetTaskVersion())
+		props.AppendTaskState(taskcommon.InProgress)
+		response.Payload = []byte{0xff}
+		_, err = cli.QueryCopySegment(42, req)
+		require.Error(t, err)
+		payload := &datapb.QueryCopySegmentResponse{TaskVersion: 5, State: datapb.CopySegmentTaskState_CopySegmentTaskInProgress}
+		response.Payload, err = proto.Marshal(payload)
+		require.NoError(t, err)
+		_, err = cli.QueryCopySegment(42, req)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		props.AppendTaskVersion(5)
+		result, err = cli.QueryCopySegment(42, req)
+		require.NoError(t, err)
+		require.True(t, proto.Equal(payload, result))
+		payload.TaskVersion = 0
+		response.Payload, err = proto.Marshal(payload)
+		require.NoError(t, err)
+		result, err = cli.QueryCopySegment(42, req)
+		require.NoError(t, err)
+		require.EqualValues(t, 5, result.GetTaskVersion())
+		payload.TaskVersion = 5
+		props.AppendTaskState(taskcommon.Failed)
+		payload.State = datapb.CopySegmentTaskState_CopySegmentTaskFailed
+		payload.FailureStatus = merr.Status(merr.ErrDataIntegrity)
+		response.Payload, err = proto.Marshal(payload)
+		require.NoError(t, err)
+		result, err = cli.QueryCopySegment(42, req)
+		require.NoError(t, err)
+		require.EqualValues(t, 5, result.GetTaskVersion())
+		require.ErrorIs(t, merr.Error(result.GetFailureStatus()), merr.ErrDataIntegrity)
+		response.Payload = nil
+		props.AppendReason("legacy copy failure")
+		result, err = cli.QueryCopySegment(42, req)
+		require.NoError(t, err)
+		require.Nil(t, result.GetFailureStatus())
+		require.Equal(t, "legacy copy failure", result.GetReason())
+		require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskFailed, result.GetState())
+		props.AppendTaskState(taskcommon.Finished)
+		_, err = cli.QueryCopySegment(42, req)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		query.Return(nil, merr.ErrNodeNotFound)
+		_, err = cli.QueryCopySegment(42, req)
+		require.ErrorIs(t, err, merr.ErrNodeNotFound)
+	})
+}

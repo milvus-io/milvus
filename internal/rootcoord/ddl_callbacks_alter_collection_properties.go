@@ -421,6 +421,9 @@ func (c *Core) getAlterLoadConfigOfAlterCollection(oldProps []*commonpb.KeyValue
 }
 
 func (c *DDLCallback) alterCollectionV2AckCallback(ctx context.Context, result message.BroadcastResultAlterCollectionMessageV2) error {
+	if skip, err := c.checkRestoreDDL(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType()); skip || err != nil {
+		return err
+	}
 	header := result.Message.Header()
 	body := result.Message.MustBody()
 	if messageutil.IsSchemaChange(header) {

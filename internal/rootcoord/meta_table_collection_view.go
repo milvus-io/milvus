@@ -56,10 +56,9 @@ func (mt *MetaTable) collectionDBNameLocked(coll *model.Collection) string {
 // to DataCoord and QueryCoord. The caller must hold ddLock.
 func (mt *MetaTable) buildCollectionViewLocked(coll *model.Collection) *metacache.CollectionInfo {
 	dbName := mt.collectionDBNameLocked(coll)
-	// Only Created and Dropping are visible: a legacy Creating collection is
-	// a tombstone pending removal, like a Dropping one.
-	state := pb.CollectionState_CollectionCreated
-	if !coll.Available() {
+	// Keep both restore states distinct from tombstones for GC and DDL replay.
+	state := coll.State
+	if !coll.ReservesName() {
 		state = pb.CollectionState_CollectionDropping
 	}
 	var partitions, dropping []int64

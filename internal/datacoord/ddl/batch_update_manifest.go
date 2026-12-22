@@ -25,6 +25,9 @@ import (
 )
 
 func (c *Callbacks) batchUpdateManifestV2AckCallback(ctx context.Context, result message.BroadcastResultBatchUpdateManifestMessageV2) error {
+	if skip, err := c.checkRestoreDDL(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType()); skip || err != nil {
+		return err
+	}
 	body := result.Message.MustBody()
 	var (
 		operators  []meta.UpdateOperator

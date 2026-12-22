@@ -86,10 +86,10 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 }
 
 func (c *DDLCallback) dropPartitionV1AckCallback(ctx context.Context, result message.BroadcastResultDropPartitionMessageV1) error {
-	header := result.Message.Header()
-	if err := c.checkCollectionNotRestoring(ctx, header.CollectionId); err != nil {
+	if skip, err := c.checkRestoreDDL(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType()); skip || err != nil {
 		return err
 	}
+	header := result.Message.Header()
 	body := result.Message.MustBody()
 
 	// Retire each business shard after earlier CommitImport callbacks publish.

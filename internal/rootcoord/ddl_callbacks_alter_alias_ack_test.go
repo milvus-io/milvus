@@ -42,6 +42,7 @@ import (
 //   - < 0  : CreateAlias sentinel (provably no old target) -> NO CollectionID==0
 //     entry, so a normal create never triggers the O(N) holder scan.
 func TestDDLCallbacksAlterAliasV2AckCallback_OldTargetRouting(t *testing.T) {
+	patchCreatedCollectionForDDL(t)
 	ctx := context.Background()
 	const newID = int64(20)
 	invalidate := func(t *testing.T, oldCollectionID int64) []*proxypb.InvalidateCollMetaCacheRequest {

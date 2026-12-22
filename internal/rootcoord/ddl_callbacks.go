@@ -22,12 +22,12 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/util/proxyutil"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/ce"
@@ -35,20 +35,16 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// checkCollectionNotRestoring runs before any destructive side effects. A
-// missing collection can still need idempotent cleanup on replay.
-func (c *DDLCallback) checkCollectionNotRestoring(ctx context.Context, collectionID int64) error {
+// Missing collections can still need idempotent cleanup on replay.
+func (c *DDLCallback) checkRestoreDDL(ctx context.Context, collectionID int64, msgType message.MessageType) (bool, error) {
 	coll, err := c.meta.GetCollectionByID(ctx, "", collectionID, typeutil.MaxTimestamp, true)
 	if errors.Is(err, merr.ErrCollectionNotFound) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
-	if coll.State == etcdpb.CollectionState_CollectionRestoring {
-		return merr.WrapErrServiceNotReadyMsg("collection %d is restoring", collectionID)
-	}
-	return nil
+	return metacache.CheckRestoreDDL(ctx, collectionID, coll.State, msgType)
 }
 
 // RegisterDDLCallbacks registers the ddl callbacks.

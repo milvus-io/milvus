@@ -130,7 +130,7 @@ func TestSnapshotImportAckCollectionUnavailable(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			get := mockey.Mock((*missingHandler).GetCollection).Return((*meta.CollectionInfo)(nil), tc.err).Build()
 			defer get.UnPatch()
-			callback := newDDLCallbacks(server)
+			callback := newDDLCallbacks(seedCollections(server))
 			err := callback.ImportV1AckCallback(context.Background(), message.BroadcastResultImportMessageV1{
 				Message: message.MustAsBroadcastImportMessageV1(wal), Results: map[string]*message.AppendResult{
 					"target_v1": {TimeTick: 100}, funcutil.GetControlChannel("target"): {TimeTick: 100},
@@ -204,7 +204,7 @@ func TestSnapshotImportAckFailure(t *testing.T) {
 				Message: message.MustAsBroadcastImportMessageV1(wal),
 				Results: map[string]*message.AppendResult{"target_v1": {TimeTick: 100}},
 			}
-			callback := newDDLCallbacks(server)
+			callback := newDDLCallbacks(seedCollections(server))
 			if mode == "missing_uri" {
 				saveErr = merr.ErrServiceUnavailable
 				require.ErrorIs(t, callback.ImportV1AckCallback(context.Background(), result), saveErr,

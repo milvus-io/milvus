@@ -60,7 +60,7 @@ func TestDDLCallbacks_RefreshExternalCollectionV2AckCallback_Success(t *testing.
 	server := &Server{
 		externalCollectionRefreshManager: &externalrefresh.Manager{},
 	}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	// Create test broadcast result using message builder
 	broadcastMsg := message.NewRefreshExternalCollectionMessageBuilderV2().
@@ -112,7 +112,7 @@ func TestDDLCallbacks_RefreshExternalCollectionV2AckCallback_SubmitFailed(t *tes
 	server := &Server{
 		externalCollectionRefreshManager: &externalrefresh.Manager{},
 	}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	// Create test broadcast result
 	broadcastMsg := message.NewRefreshExternalCollectionMessageBuilderV2().
@@ -166,7 +166,7 @@ func TestDDLCallbacks_RefreshExternalCollectionV2AckCallback_EmptySource(t *test
 	server := &Server{
 		externalCollectionRefreshManager: &externalrefresh.Manager{},
 	}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	// Create test broadcast result with empty source and spec
 	broadcastMsg := message.NewRefreshExternalCollectionMessageBuilderV2().
@@ -217,7 +217,7 @@ func TestDDLCallbacks_RefreshExternalCollectionV2AckCallback_NonRetriableError(t
 	server := &Server{
 		externalCollectionRefreshManager: &externalrefresh.Manager{},
 	}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	broadcastMsg := message.NewRefreshExternalCollectionMessageBuilderV2().
 		WithHeader(&message.RefreshExternalCollectionMessageHeader{

@@ -55,6 +55,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -102,7 +103,7 @@ func TestSnapshotCallbackCompatibility(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(sm.Close)
 			manager := snapshot.NewSnapshotManager(h.s.meta, sm, nil, snapshotTestAllocator(t), h, nil, nil, nil)
-			callbacks := &ddl.Callbacks{Deps: ddl.Deps{SnapshotManager: manager}}
+			callbacks := &ddl.Callbacks{Deps: ddl.Deps{Meta: meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 1}), SnapshotManager: manager}}
 			legacy := mockey.Mock((*ServerHandler).GenSnapshot).Return(&snapshotstorage.SnapshotData{
 				SnapshotInfo: &datapb.SnapshotInfo{CollectionId: 1},
 				Collection:   &datapb.CollectionDescription{Schema: readinessVectorSchema()},
@@ -210,6 +211,37 @@ func TestSnapshotAnchorL0PublicationInterleavings(t *testing.T) {
 	exact, err = h.s.DataViewProvider().Get(t.Context(), 1, version)
 	require.NoError(t, err)
 	require.Nil(t, exact)
+}
+
+func TestSnapshotRestoreExcludesImplicitPKLookup(t *testing.T) {
+	lookup := model.UnmarshalIndexModel(&indexpb.FieldIndex{IndexInfo: indexparams.PKLookupIndex(1, 100)})
+	user := &model.Index{CollectionID: 1, FieldID: 100, IndexID: 11, IndexName: "by_pk", IndexParams: lookup.IndexParams}
+	definitions := snapshotIndexDefinitions([]*model.Index{lookup, user})
+	require.Len(t, definitions, 1)
+	require.Equal(t, user.IndexName, definitions[user.IndexID].GetIndexName())
+
+	// Both indexes can be present on the same PK field in a pinned manifest.
+	seg := &datapb.SegmentInfo{
+		ID: 7, CollectionID: 1, ManifestPath: "pinned", ManifestHasIndex: true,
+		IndexSummaries: []*datapb.SegmentIndexSummary{
+			{IndexId: lookup.IndexID, FieldId: 100, BuildId: 42, IndexType: common.PKIndexTypeSTLSort, HasArtifact: true},
+			{IndexId: user.IndexID, FieldId: 100, BuildId: 43, IndexType: common.PKIndexTypeSTLSort, HasArtifact: true},
+		},
+	}
+	files, builds, err := collectSnapshotIndexSummaries(seg, definitions, nil, "")
+	require.NoError(t, err)
+	require.Empty(t, files)
+	require.Equal(t, []int64{43}, builds)
+
+	// A catalog-only lookup must also stay out of the explicit file list.
+	seg.IndexSummaries = nil
+	tasks := map[int64]*model.SegmentIndex{
+		lookup.IndexID: {IndexID: lookup.IndexID, BuildID: 44, IndexState: commonpb.IndexState_Finished},
+	}
+	files, builds, err = collectSnapshotIndexSummaries(seg, definitions, tasks, "")
+	require.NoError(t, err)
+	require.Empty(t, files)
+	require.Empty(t, builds)
 }
 
 func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
@@ -947,7 +979,7 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 	require.NoError(t, bc.AttachDataViews(ctx, h.s.BroadcastDataViews()))
 	require.Equal(t, []int64{1}, manager.SnapshotGCProtection().PinnedManifestVersions[1])
 	require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
-	callbacks := &ddl.Callbacks{Deps: ddl.Deps{SnapshotManager: snapshot.NewSnapshotManager(m, sm, nil, nil, h, nil, nil, nil)}}
+	callbacks := &ddl.Callbacks{Deps: ddl.Deps{Meta: m, SnapshotManager: snapshot.NewSnapshotManager(m, sm, nil, nil, h, nil, nil, nil)}}
 	callbacks.RegisterSnapshotCallbacks()
 	// Fail the TOMBSTONE save after the real AckAll has committed. The original
 	// checkpoint stays pinned until shutdown and must be reattached before GC.

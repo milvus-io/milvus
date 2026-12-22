@@ -2096,25 +2096,45 @@ func (sm *SnapshotMeta) PinSnapshot(ctx context.Context, collectionID int64, nam
 		return 0, 0, err
 	}
 
-	lock := sm.getPinLock(snapshot.GetId())
+	return sm.pinSnapshot(ctx, collectionID, snapshot.GetId(), name, ttlSeconds, 0)
+}
+
+// PinSnapshotWithID binds a durable restore job to one exact local generation.
+// A retry after catalog persistence reuses the same pin without extending its TTL.
+func (sm *SnapshotMeta) PinSnapshotWithID(ctx context.Context, collectionID, snapshotID int64, name string, ttlSeconds, pinID int64) (int64, int, error) {
+	if pinID <= 0 {
+		return 0, 0, merr.WrapErrDataIntegrityMsg("invalid restore pin ID %d", pinID)
+	}
+	return sm.pinSnapshot(ctx, collectionID, snapshotID, name, ttlSeconds, pinID)
+}
+
+func (sm *SnapshotMeta) pinSnapshot(ctx context.Context, collectionID, snapshotID int64, name string, ttlSeconds, pinID int64) (int64, int, error) {
+	lock := sm.getPinLock(snapshotID)
 	lock.Lock()
 	defer lock.Unlock()
 
 	// Re-read the current pointer under the per-snapshot lock — another
 	// writer may have just swapped it.
 	sm.pinMu.RLock()
-	current, ok := sm.SnapshotID2Info.Get(snapshot.GetId())
+	current, ok := sm.SnapshotID2Info.Get(snapshotID)
 	sm.pinMu.RUnlock()
-	if !ok {
+	if !ok || current.GetCollectionId() != collectionID || current.GetName() != name {
 		return 0, 0, merr.WrapErrSnapshotNotFound(name, "snapshot removed before pin")
 	}
 	if current.GetState() == datapb.SnapshotState_SnapshotStateDeleting {
 		return 0, 0, merr.WrapErrSnapshotNotFound(name, "snapshot is being deleted")
 	}
 
-	pinID, err := sm.generatePinID(current)
-	if err != nil {
-		return 0, 0, err
+	if pinID == 0 {
+		var err error
+		pinID, err = sm.generatePinID(current)
+		if err != nil {
+			return 0, 0, err
+		}
+	} else if slices.Contains(current.GetPinIds(), pinID) {
+		return pinID, countActivePins(current), nil
+	} else if owner, ok := sm.pinID2SnapshotID.Get(pinID); ok && owner != snapshotID {
+		return 0, 0, merr.WrapErrDataIntegrityMsg("restore pin %d already belongs to snapshot %d", pinID, owner)
 	}
 
 	updated := cloneSnapshotInfo(current)

@@ -313,6 +313,15 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 		}
 
 		c.executingGuard.Lock()
+		// A dropped restore may have been dequeued just before cancellation.
+		if t.GetTaskProto().GetType() == datapb.CompactionType_RestoreLevel0DeleteCompaction && c.LookupRestoreJob != nil {
+			job := c.LookupRestoreJob(context.TODO(), t.GetTaskProto().GetTriggerID())
+			if job == nil || job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed {
+				c.executingGuard.Unlock()
+				metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprint(meta.NullNodeID), t.GetTaskProto().GetType().String(), metrics.Pending).Dec()
+				continue
+			}
+		}
 		c.executingTasks[t.GetTaskProto().GetPlanID()] = t
 		c.scheduler.Enqueue(t)
 		mlog.Info(context.TODO(), "compaction task enqueued",
@@ -463,6 +472,43 @@ func (c *Inspector) Stop() {
 		close(c.stopCh)
 	})
 	c.stopWg.Wait()
+}
+
+// AbortRestoreCompactions also drains work already handed to the global
+// scheduler. DropVirtualChannel may already have removed the local queue entry.
+func (c *Inspector) AbortRestoreCompactions(ctx context.Context, jobID int64) error {
+	c.queueTasks.RemoveAll(func(t ctask.CompactionTask) bool {
+		plan := t.GetTaskProto()
+		if plan.GetType() != datapb.CompactionType_RestoreLevel0DeleteCompaction || plan.GetTriggerID() != jobID {
+			return false
+		}
+		metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprint(meta.NullNodeID), plan.GetType().String(), metrics.Pending).Dec()
+		return true
+	})
+	for _, plan := range c.compactionTaskMeta.GetCompactionTasksByTriggerID(jobID) {
+		if plan.GetType() != datapb.CompactionType_RestoreLevel0DeleteCompaction || ctask.IsCompactionTaskCleaned(plan) {
+			continue
+		}
+		id := plan.GetPlanID()
+		c.executingGuard.Lock()
+		if task := c.executingTasks[id]; task != nil {
+			delete(c.executingTasks, id)
+			metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprint(task.GetTaskProto().GetNodeID()), plan.GetType().String(), metrics.Executing).Dec()
+		}
+		c.executingGuard.Unlock()
+		c.scheduler.AbortAndRemoveTask(id)
+		c.cleaningGuard.Lock()
+		delete(c.cleaningTasks, id)
+		c.cleaningGuard.Unlock()
+		plan.State = datapb.CompactionTaskState_cleaned
+		plan.TerminalState = datapb.CompactionTaskState_failed
+		plan.FailReason = "restore target dropped"
+		if err := c.compactionTaskMeta.SaveCompactionTask(ctx, plan); err != nil {
+			return err
+		}
+		c.meta.SetSegmentsCompacting(ctx, plan.GetInputSegments(), false)
+	}
+	return nil
 }
 
 func (c *Inspector) RemoveTasksByChannel(channel string) {

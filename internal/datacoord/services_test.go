@@ -51,6 +51,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/mock_storage"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_balancer"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
+	"github.com/milvus-io/milvus/internal/rootcoord"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -3876,32 +3877,19 @@ func TestServer_RestoreSnapshot(t *testing.T) {
 	t.Run("snapshot_not_found", func(t *testing.T) {
 		ctx := context.Background()
 
-		// After the Phase 0 lock refactor, the snapshot existence check is
-		// performed under the restore lock by PinSnapshot (which calls
-		// getSnapshotByName internally). We mock PinSnapshot to return
-		// ErrSnapshotNotFound.
-		mockPin := mockey.Mock((*snapshot.SnapshotMeta).PinSnapshot).Return(
-			int64(0), 0, merr.WrapErrSnapshotNotFound("non_existent_snapshot")).Build()
-		defer mockPin.UnPatch()
-
-		mockBroadCaster := &embeddedBroadcastAPI{}
-		mockClose := mockey.Mock((*embeddedBroadcastAPI).Close).Return().Build()
-		defer mockClose.UnPatch()
-
-		mockBroadcast := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
-			func(ctx context.Context, keys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
-				return mockBroadCaster, nil
-			}).Build()
-		defer mockBroadcast.UnPatch()
-
-		server := &Server{
-			snapshotManager: snapshot.NewSnapshotManager(snapshot.NewRestoreAbsentTargetMeta(), nil, nil, nil, nil, snapshot.NewRestoreBrokerTarget(), nil, nil),
-		}
+		m := meta.NewMetaWithCollections(&meta.CollectionInfo{
+			ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "source"},
+		})
+		server := &Server{meta: m, snapshotManager: &snapshot.Manager{CollectionRestorer: &rootcoord.Core{}}}
+		defer mockey.Mock((*rootcoord.Core).CheckRestoreTargetAbsent).Return(nil).Build().UnPatch()
+		defer mockey.Mock((*snapshot.SnapshotMeta).GetSnapshot).Return(nil, merr.WrapErrSnapshotNotFound("non_existent_snapshot")).Build().UnPatch()
+		defer mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(&meta.CaptureBroadcastAPI{}, nil).Build().UnPatch()
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 		server.ddl = newDDLCallbacks(server)
 
 		resp, err := server.RestoreSnapshot(ctx, &datapb.RestoreSnapshotRequest{
 			Name:                 "non_existent_snapshot",
+			SourceCollectionId:   100,
 			TargetDbName:         "default",
 			TargetCollectionName: "new_collection",
 		})
@@ -7010,6 +6998,7 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 
 func TestServer_BatchUpdateManifest_Callback(t *testing.T) {
 	ms := metacache.NewMetaStore(nil)
+	ms.PutCollection(&meta.CollectionInfo{ID: 100})
 	t.Run("success", func(t *testing.T) {
 		ctx := context.Background()
 
@@ -7028,7 +7017,7 @@ func TestServer_BatchUpdateManifest_Callback(t *testing.T) {
 		recomputeManager := &recordingDataViewManager{}
 		server := &Server{
 			ctx:  ctx,
-			meta: &meta.Meta{Segments: meta.NewSegmentsInfo(ms), DataViewManager: recomputeManager},
+			meta: &meta.Meta{MetaStore: ms, Segments: meta.NewSegmentsInfo(ms), DataViewManager: recomputeManager},
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 		RegisterDDLCallbacks(server)
@@ -7068,7 +7057,7 @@ func TestServer_BatchUpdateManifest_Callback(t *testing.T) {
 
 		server := &Server{
 			ctx:  ctx,
-			meta: &meta.Meta{Segments: meta.NewSegmentsInfo(ms)},
+			meta: &meta.Meta{MetaStore: ms, Segments: meta.NewSegmentsInfo(ms)},
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 		RegisterDDLCallbacks(server)
@@ -7106,7 +7095,7 @@ func TestServer_BatchUpdateManifest_Callback(t *testing.T) {
 
 		server := &Server{
 			ctx:  ctx,
-			meta: &meta.Meta{Segments: meta.NewSegmentsInfo(ms)},
+			meta: &meta.Meta{MetaStore: ms, Segments: meta.NewSegmentsInfo(ms)},
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 		RegisterDDLCallbacks(server)
@@ -7149,7 +7138,7 @@ func TestServer_BatchUpdateManifest_Callback(t *testing.T) {
 
 		server := &Server{
 			ctx:  ctx,
-			meta: &meta.Meta{Segments: meta.NewSegmentsInfo(ms)},
+			meta: &meta.Meta{MetaStore: ms, Segments: meta.NewSegmentsInfo(ms)},
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 		RegisterDDLCallbacks(server)
@@ -7203,7 +7192,7 @@ func TestServer_BatchUpdateManifest_Callback(t *testing.T) {
 
 		server := &Server{
 			ctx:  ctx,
-			meta: &meta.Meta{Segments: meta.NewSegmentsInfo(ms)},
+			meta: &meta.Meta{MetaStore: ms, Segments: meta.NewSegmentsInfo(ms)},
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 		RegisterDDLCallbacks(server)

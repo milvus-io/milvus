@@ -2908,3 +2908,74 @@ func TestSnapshotExportTimeoutStore(t *testing.T) {
 	require.Zero(t, size)
 	require.ErrorIs(t, err, context.Canceled)
 }
+
+func (s *DataNodeServicesSuite) TestCopySegmentAttemptRPC() {
+	manager := s.node.importTaskMgr
+	request := &datapb.CopySegmentRequest{JobID: 801, TaskID: 802, TaskVersion: 5}
+	task := importv2.NewCopySegmentTask(s.ctx, nil, request, manager, nil, nil, nil, nil, "", "", taskcommon.Resource{})
+	s.Require().NoError(manager.AddCopySegment(task, 5))
+	manager.Update(802, importv2.UpdateCopyFailure(merr.ErrDataIntegrity), importv2.UpdateState(datapb.ImportTaskStateV2_Failed))
+	properties := taskcommon.NewProperties(map[string]string{taskcommon.ClusterIDKey: "cluster-0", taskcommon.TypeKey: taskcommon.CopySegment, taskcommon.TaskIDKey: "802"})
+	properties.AppendTaskVersion(4)
+	stale, err := s.node.QueryTask(s.ctx, &workerpb.QueryTaskRequest{Properties: properties})
+	s.Require().NoError(err)
+	s.ErrorIs(merr.Error(stale.GetStatus()), merr.ErrImportSysFailed)
+	status, err := s.node.DropTask(s.ctx, &workerpb.DropTaskRequest{Properties: properties})
+	s.NoError(merr.CheckRPCCall(status, err))
+	s.Require().NotNil(manager.Get(802))
+	for _, version := range []int64{0, 5} {
+		properties.AppendTaskVersion(version)
+		out, err := s.node.QueryTask(s.ctx, &workerpb.QueryTaskRequest{Properties: properties})
+		s.Require().NoError(merr.CheckRPCCall(out, err))
+		s.EqualValues(5, taskcommon.NewProperties(out.GetProperties()).GetTaskVersion())
+		resp := &datapb.QueryCopySegmentResponse{}
+		s.Require().NoError(proto.Unmarshal(out.GetPayload(), resp))
+		s.EqualValues(5, resp.GetTaskVersion())
+		s.ErrorIs(merr.Error(resp.GetFailureStatus()), merr.ErrDataIntegrity)
+		s.Equal(datapb.CopySegmentTaskState_CopySegmentTaskFailed, resp.GetState())
+	}
+	status, err = s.node.DropTask(s.ctx, &workerpb.DropTaskRequest{Properties: properties})
+	s.NoError(merr.CheckRPCCall(status, err))
+	s.Nil(manager.Get(802))
+}
+
+func (s *DataNodeServicesSuite) TestCopySegmentAttemptInvalidRPC() {
+	manager := s.node.importTaskMgr
+	task := importv2.NewCopySegmentTask(s.ctx, nil, &datapb.CopySegmentRequest{TaskID: 803, TaskVersion: 2}, manager, nil, nil, nil, nil, "", "", taskcommon.Resource{})
+	s.Require().NoError(manager.AddCopySegment(task, 2))
+	properties := taskcommon.NewProperties(nil)
+	properties.AppendTaskVersion(2)
+	properties.AppendTaskID(803)
+	properties.AppendType(taskcommon.ExternalCopySegment)
+	assertRejected := func(queryOnly bool) {
+		out, err := s.node.QueryTask(s.ctx, &workerpb.QueryTaskRequest{Properties: properties})
+		s.Error(merr.CheckRPCCall(out, err))
+		if !queryOnly {
+			status, err := s.node.DropTask(s.ctx, &workerpb.DropTaskRequest{Properties: properties})
+			s.Error(merr.CheckRPCCall(status, err))
+		}
+		s.Require().NotNil(manager.Get(803))
+	}
+	assertRejected(true) // QueryTask requires a cluster ID.
+	properties.AppendClusterID("cluster-0")
+	s.node.UpdateStateCode(commonpb.StateCode_Abnormal)
+	assertRejected(false)
+	unhealthy, err := s.node.DropCopySegment(s.ctx, &datapb.DropCopySegmentRequest{TaskID: 803, TaskVersion: 2})
+	s.Error(merr.CheckRPCCall(unhealthy, err))
+	s.node.UpdateStateCode(commonpb.StateCode_Healthy)
+	delete(properties, taskcommon.TypeKey)
+	assertRejected(false)
+	properties.AppendType(taskcommon.ExternalCopySegment)
+	delete(properties, taskcommon.TaskIDKey)
+	assertRejected(false)
+	properties.AppendTaskID(803)
+	mockey.PatchConvey("synchronous cleanup failures must be returned to DataCoord", s.T(), func() {
+		mockey.Mock((*importv2.CopySegmentTask).CleanupCopiedFiles).Return(merr.ErrServiceUnavailable).Build()
+		status, err := s.node.DropTask(s.ctx, &workerpb.DropTaskRequest{Properties: properties})
+		s.ErrorIs(merr.CheckRPCCall(status, err), merr.ErrServiceUnavailable)
+		s.Require().NotNil(manager.Get(803))
+	})
+	status, err := s.node.DropTask(s.ctx, &workerpb.DropTaskRequest{Properties: properties})
+	s.NoError(merr.CheckRPCCall(status, err))
+	s.Nil(manager.Get(803))
+}

@@ -298,6 +298,11 @@ func (h *ServerHandler) appendSnapshotL0(ctx context.Context, data *snapshotstor
 func snapshotIndexDefinitions(indexes []*model.Index) map[int64]*indexpb.IndexInfo {
 	definitions := make(map[int64]*indexpb.IndexInfo, len(indexes))
 	for _, idx := range indexes {
+		// Query views include the implicit PK lookup (-fieldID). It has no
+		// user definition in the snapshot and is built locally on restore.
+		if idx.IndexID < 0 {
+			continue
+		}
 		definitions[idx.IndexID] = snapshotIndexInfo(idx)
 	}
 	return definitions
