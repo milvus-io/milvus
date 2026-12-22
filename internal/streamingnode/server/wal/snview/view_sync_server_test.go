@@ -1034,4 +1034,14 @@ func TestPChannelViewSyncServerLegacyNonPreemptionAndWatchAdvancement(t *testing
 	require.Equal(t, codes.Aborted, grpcstatus.Code(server.SyncQueryView(newTestSyncQueryViewServerStream(newCtx(0, 0)))))
 	close(sC.recvCh)
 	require.NoError(t, <-errChC)
+
+	// Zero-epoch AdvanceObservedCoord is a no-op.
+	server.AdvanceObservedCoord(0, false)
+
+	// A WAL without an unavailable channel also inherits observedEpoch on slot creation.
+	noUnavailServer := NewPChannelViewSyncServerWithCoordResolver(&fakeViewSyncWALManager{
+		wal: &handlerBackedViewSyncWAL{unavailable: nil, handler: &recordingQueryViewHandler{}},
+	}, resolver)
+	noUnavailServer.AdvanceObservedCoord(30, true)
+	require.Equal(t, codes.Aborted, grpcstatus.Code(noUnavailServer.SyncQueryView(newTestSyncQueryViewServerStream(newCtx(0, 0)))))
 }

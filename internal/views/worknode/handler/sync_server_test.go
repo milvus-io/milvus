@@ -927,5 +927,14 @@ func TestViewSyncServer_DualLegacyNonPreemptionAndFloorAdvancement(t *testing.T)
 		require.Equal(t, codes.Aborted, grpcstatus.Code(server.SyncQueryView(newMockServerStream(context.Background()))))
 		cancelC()
 		<-errChC
+
+		// Zero-epoch AdvanceObservedCoord is a no-op, and advancing to a higher
+		// legacy epoch (50, false) rejects a stale untagged liveEpoch (40 < 50).
+		server.AdvanceObservedCoord(0, false)
+		server.AdvanceObservedCoord(50, false)
+		mu.Lock()
+		liveEpoch, supportsEpoch = 40, false
+		mu.Unlock()
+		require.Equal(t, codes.Aborted, grpcstatus.Code(server.SyncQueryView(newMockServerStream(context.Background()))))
 	})
 }

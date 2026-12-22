@@ -1618,6 +1618,31 @@ func TestSession_WatchActiveCoordEpoch(t *testing.T) {
 	evC := waitEvent(true, evDelB.epoch)
 	require.EqualValues(t, sC.GetRegisteredRevision(), evC.epoch)
 
+	// 4. Starting a Session.WatchActiveCoordEpoch watcher while C is already active
+	// immediately observes C via initial Get.
+	initEvents := make(chan observed, 2)
+	initCtx, cancelInit := context.WithCancel(ctx)
+	initDone := make(chan struct{})
+	go func() {
+		defer close(initDone)
+		sC.WatchActiveCoordEpoch(initCtx, func(epoch uint64, supports bool) {
+			initEvents <- observed{epoch: epoch, supports: supports}
+		})
+	}()
+	select {
+	case ev := <-initEvents:
+		require.EqualValues(t, sC.GetRegisteredRevision(), ev.epoch)
+		require.True(t, ev.supports)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for initial Get watch event")
+	}
+	cancelInit()
+	select {
+	case <-initDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Session.WatchActiveCoordEpoch did not exit on ctx cancel")
+	}
+
 	// Cancel watcher and verify clean exit with no goroutine leak.
 	cancelWatch()
 	select {
