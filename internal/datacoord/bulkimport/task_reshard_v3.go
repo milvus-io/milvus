@@ -112,7 +112,7 @@ func (t *reshardTask) GetTaskState() taskcommon.State {
 func (t *reshardTask) GetTaskNodeID() int64 { return t.GetNodeID() }
 func (t *reshardTask) GetTaskSlot() int64 {
 	p := t.task.Load()
-	return taskresource.MemorySlots(taskresource.Reshard(p.GetDecodedBytes(), p.GetSegmentTargetBytes()).Memory)
+	return taskresource.MemorySlots(taskresource.Reshard(p.GetInputBytes(), p.GetSegmentTargetBytes()).Memory)
 }
 
 func (t *reshardTask) GetTaskVersion() int64 { return t.task.Load().GetRunId() }
@@ -123,7 +123,7 @@ func (t *reshardTask) GetTaskResource() taskcommon.Resource {
 		return taskresource.Default()
 	}
 	p := t.task.Load()
-	return taskresource.Reshard(p.GetDecodedBytes(), p.GetSegmentTargetBytes())
+	return taskresource.Reshard(p.GetInputBytes(), p.GetSegmentTargetBytes())
 }
 
 func (t *reshardTask) SetTaskTime(tt taskcommon.TimeType, tm time.Time) { t.times.SetTaskTime(tt, tm) }
@@ -205,7 +205,7 @@ func (t *reshardTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, 
 		return
 	}
 	req := &datapb.ReshardTaskRequest{
-		ReadBasisBytes: taskresource.BoundedSegmentBasis(p.GetDecodedBytes(), p.GetSegmentTargetBytes()),
+		ReadBasisBytes: taskresource.BoundedSegmentBasis(p.GetInputBytes(), p.GetSegmentTargetBytes()),
 		JobId:          p.GetJobId(), TaskId: p.GetTaskId(), RunId: p.GetRunId(),
 		Slot: t.GetTaskSlot(), StorageConfig: meta.CreateStorageConfig(),
 		Plan: plan,

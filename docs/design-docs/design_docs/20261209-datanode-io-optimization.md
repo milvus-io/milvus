@@ -15,7 +15,7 @@ depends on which data survives the next batch. DataNode sizes I/O within the adm
 ## From a plan to a batch
 
 For a segment-bounded scan, the I/O basis `t` is the smaller of the
-estimated decoded input and the task's target segment size. If an input
+estimated input and the task's target segment size. If an input
 size is missing, the scan uses its target because a partial sum can
 underestimate the work. When the plan lacks a target, the configured
 segment size supplies the bound. The [task estimates](#task-estimates)
@@ -146,7 +146,9 @@ index (including FM), statistics, compaction (including clustering and
 Analyze), and import (including Reshard, copy and external refresh).
 All default to 2. The basis and the factor serve different
 purposes. For example, FM already estimates a build peak, whereas the
-streaming estimate starts with the size of one working set.
+streaming estimate starts with the size of one working set. CopySegment and ExternalRefresh use
+configured memory bases (1 GiB by default), scaled by the import factor.
+With the default factor, each reserves 2 GiB.
 
 ### Compaction and clustering
 
@@ -205,16 +207,19 @@ the sample count or the tensor allocation.
 ### Import and Reshard
 
 PreImport V2 and V3 scans use the sum of source file sizes, bounded by the
-target segment size, as their read basis. The coordinator records the physical
-sizes when creating tasks and uses the target if any size is unavailable.
+target segment size, as their read basis. The coordinator records source object
+sizes when creating tasks, expanding backup and L0 prefixes to their concrete
+objects. It uses the target if any size is unavailable.
 The import memory factor applies after the working-set minimum. Metadata-only
 V3 tasks use the same minimum, including a larger configured Parquet footer
 when necessary.
 
 Import V2 shares reads across files and writes across assigned segments.
 Snapshot delete maps and bitmaps are charged once after scaling the row
-estimate. Reshard reads one stream and routes rows by channel and partition.
-Each pair counts as one destination.
+estimate. Reshard uses the preimport input size (falling back to physical
+file size) for grouping and memory admission. A missing input size uses the
+segment target. Reshard reads one stream and routes rows by channel and
+partition. Each pair counts as one destination.
 
 Both paths [gather selected rows](../../../internal/datanode/importv2/hash.go)
 into Arrow records while the decoded source batch is still live. Import V2

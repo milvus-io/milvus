@@ -75,8 +75,7 @@ func TestPreImportV3TaskProducesImportV3FileStats(t *testing.T) {
 	require.Len(t, stats, 1)
 	require.Equal(t, int64(7), stats[0].GetFileId())
 	require.Equal(t, int64(3), stats[0].GetTotalRows())
-	require.Positive(t, stats[0].GetDecodedBytes())
-	require.Equal(t, stats[0].GetTotalMemorySize(), stats[0].GetDecodedBytes())
+	require.Positive(t, stats[0].GetTotalMemorySize())
 	require.Equal(t, int64(len(content)), stats[0].GetFileSize())
 }
 
@@ -121,7 +120,7 @@ func TestPreImportV3TaskSizeOnlyBackup(t *testing.T) {
 	require.Equal(t, int64(0), stats[0].GetTotalMemorySize())
 }
 
-func TestPreImportMetadataDecodedBytes(t *testing.T) {
+func TestPreImportMetadataSizes(t *testing.T) {
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 		{
@@ -137,7 +136,8 @@ func TestPreImportMetadataDecodedBytes(t *testing.T) {
 			stat, err := task.countFile(context.Background(), nil, &internalpb.ImportFile{Paths: []string{file}}, 1<<20)
 			require.NoError(t, err)
 			require.EqualValues(t, 200, stat.GetTotalMemorySize())
-			require.EqualValues(t, (768*4+8)*1000, stat.GetDecodedBytes())
+			require.EqualValues(t, 100, stat.GetFileSize())
+			require.EqualValues(t, 1000, stat.GetTotalRows())
 		})
 	}
 }

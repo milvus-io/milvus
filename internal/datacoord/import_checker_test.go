@@ -198,11 +198,11 @@ func (s *ImportCheckerSuite) TestCheckJob() {
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.GenericCatalog)
 	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(nil)
 
-	s.checker.CheckPendingJob(job)
+	s.checker.CheckPendingJob(context.Background(), job)
 	preimportTasks := s.importMeta.GetTaskByJob(context.TODO(), job.GetJobID(), bulkimport.WithType(bulkimport.PreImportTaskType))
 	s.Equal(2, len(preimportTasks))
 	s.Equal(internalpb.ImportJobState_PreImporting, s.importMeta.GetJob(context.TODO(), job.GetJobID()).GetState())
-	s.checker.CheckPendingJob(job) // no lack
+	s.checker.CheckPendingJob(context.Background(), job) // no lack
 	preimportTasks = s.importMeta.GetTaskByJob(context.TODO(), job.GetJobID(), bulkimport.WithType(bulkimport.PreImportTaskType))
 	s.Equal(2, len(preimportTasks))
 	s.Equal(internalpb.ImportJobState_PreImporting, s.importMeta.GetJob(context.TODO(), job.GetJobID()).GetState())
@@ -354,14 +354,14 @@ func (s *ImportCheckerSuite) TestCheckJob_Failed() {
 	catalog := s.importMeta.(*bulkimport.Meta).Catalog.(*mocks.GenericCatalog)
 	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(mockErr)
 
-	s.checker.CheckPendingJob(job)
+	s.checker.CheckPendingJob(context.Background(), job)
 	preimportTasks := s.importMeta.GetTaskByJob(context.TODO(), job.GetJobID(), bulkimport.WithType(bulkimport.PreImportTaskType))
 	s.Equal(0, len(preimportTasks))
 	s.Equal(internalpb.ImportJobState_Pending, s.importMeta.GetJob(context.TODO(), job.GetJobID()).GetState())
 
 	alloc.ExpectedCalls = nil
 	alloc.EXPECT().AllocN(mock.Anything).Return(0, 0, mockErr)
-	s.checker.CheckPendingJob(job)
+	s.checker.CheckPendingJob(context.Background(), job)
 	preimportTasks = s.importMeta.GetTaskByJob(context.TODO(), job.GetJobID(), bulkimport.WithType(bulkimport.PreImportTaskType))
 	s.Equal(0, len(preimportTasks))
 	s.Equal(internalpb.ImportJobState_Pending, s.importMeta.GetJob(context.TODO(), job.GetJobID()).GetState())
@@ -371,7 +371,7 @@ func (s *ImportCheckerSuite) TestCheckJob_Failed() {
 	catalog.ExpectedCalls = nil
 	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(nil)
-	s.checker.CheckPendingJob(job)
+	s.checker.CheckPendingJob(context.Background(), job)
 	preimportTasks = s.importMeta.GetTaskByJob(context.TODO(), job.GetJobID(), bulkimport.WithType(bulkimport.PreImportTaskType))
 	s.Equal(2, len(preimportTasks))
 	s.Equal(internalpb.ImportJobState_PreImporting, s.importMeta.GetJob(context.TODO(), job.GetJobID()).GetState())
@@ -1326,7 +1326,7 @@ func (s *ImportCheckerSuite) TestCheckPreImporting_EmptyImport_AutoCommitFalse()
 		return id, id + n, nil
 	})
 	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(nil)
-	s.checker.CheckPendingJob(s.importMeta.GetJob(context.TODO(), s.jobID))
+	s.checker.CheckPendingJob(context.Background(), s.importMeta.GetJob(context.TODO(), s.jobID))
 	s.Equal(internalpb.ImportJobState_PreImporting, s.importMeta.GetJob(context.TODO(), s.jobID).GetState())
 
 	// Mark all pre-import tasks completed with totalRows == 0 (empty import).
@@ -1369,7 +1369,7 @@ func (s *ImportCheckerSuite) TestCheckPreImporting_EmptyImport_AutoCommitTrue() 
 		return id, id + n, nil
 	})
 	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(nil)
-	s.checker.CheckPendingJob(s.importMeta.GetJob(context.TODO(), s.jobID))
+	s.checker.CheckPendingJob(context.Background(), s.importMeta.GetJob(context.TODO(), s.jobID))
 	s.Equal(internalpb.ImportJobState_PreImporting, s.importMeta.GetJob(context.TODO(), s.jobID).GetState())
 
 	// Mark all pre-import tasks completed with totalRows == 0 (empty import).
@@ -1416,7 +1416,7 @@ func (s *ImportCheckerSuite) enableGateMocks() {
 // PreImport tasks completed, TotalRows present in each ImportFileStats.
 func (s *ImportCheckerSuite) driveToPreImportDone(jobID int64, rowsByFile map[int64]int64) {
 	ctx := context.TODO()
-	s.checker.CheckPendingJob(s.importMeta.GetJob(ctx, jobID))
+	s.checker.CheckPendingJob(context.Background(), s.importMeta.GetJob(ctx, jobID))
 	s.Equal(internalpb.ImportJobState_PreImporting, s.importMeta.GetJob(ctx, jobID).GetState())
 
 	tasks := s.importMeta.GetTaskByJob(ctx, jobID, bulkimport.WithType(bulkimport.PreImportTaskType))
