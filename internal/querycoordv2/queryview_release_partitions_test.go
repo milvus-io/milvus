@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/querycoord"
 	"github.com/milvus-io/milvus/internal/querycoordv2/job"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview/syncer"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
@@ -664,4 +665,199 @@ func TestWaitReleasedPartitionsStoppedEdgeCases(t *testing.T) {
 				"Stage 1 must reuse lock-acquired subscription and fail promptly with ErrCollectionNotLoaded rather than timing out on unready reload")
 		})
 	})
+}
+
+type mutexCollectionBroadcaster struct {
+	mu          *sync.Mutex
+	onBroadcast func(context.Context, message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error)
+	closeCalls  *atomic.Int32
+	closed      atomic.Bool
+}
+
+func (b *mutexCollectionBroadcaster) Broadcast(ctx context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
+	return b.onBroadcast(ctx, msg)
+}
+
+func (b *mutexCollectionBroadcaster) Close() {
+	b.closeCalls.Add(1)
+	if b.closed.CompareAndSwap(false, true) {
+		b.mu.Unlock()
+	}
+}
+
+func TestReleasePartitionsNonBroadcastReleasesLockBeforeStage2ForReleaseCollection(t *testing.T) {
+	for _, scenario := range []string{"repeat", "unchanged message"} {
+		t.Run(scenario, func(t *testing.T) {
+			const (
+				collID   int64 = 300
+				vchannel       = "by-dev-rootcoord-dml_0_300v0"
+				p1       int64 = 3001
+				p2       int64 = 3002
+			)
+			store, err := loadmgr.RecoverLoadConfigStore(t.Context(), loadmgrtest.Dependencies(t))
+			require.NoError(t, err)
+			require.NoError(t, store.Put(t.Context(), &loadmgr.LoadConfig{
+				DbID:         1,
+				CollectionID: collID,
+				PartitionIDs: []int64{p1, p2},
+				Replicas:     []*loadmgr.ReplicaAssignment{{ReplicaID: 1}},
+			}))
+			v1 := store.GetConfigVersion(collID)
+			cfgV2 := &loadmgr.LoadConfig{
+				DbID:         1,
+				CollectionID: collID,
+				PartitionIDs: []int64{p1},
+				Replicas:     []*loadmgr.ReplicaAssignment{{ReplicaID: 1}},
+			}
+			require.NoError(t, store.Put(t.Context(), cfgV2))
+			v2 := store.GetConfigVersion(collID)
+
+			// V1 (covering p2) is Down with delayed SN ACK; V2 (excluding p2) is ALREADY Up!
+			// So Stage 1 finishes immediately and Stage 2 blocks waiting for V1 SN Down ACK.
+			v1View := qviews.NewQueryViewAtCoordBuilder(1, &viewpb.DataViewOfCollection{
+				CollectionId: collID,
+				DataVersion:  &viewpb.DataVersion{StreamingVersion: 1},
+				Shards: []*viewpb.DataViewOfShard{{
+					Vchannel: vchannel,
+					Partitions: []*viewpb.DataViewOfPartition{
+						{PartitionId: p1, SegmentIds: []int64{1}},
+						{PartitionId: p2, SegmentIds: []int64{2}},
+					},
+				}},
+			}, vchannel).
+				SetQueryVersion(1).
+				SetAssignments(map[int64]map[int64][]int64{10: {p1: {1}, p2: {2}}}).
+				SetLoadInfoVersion(v1).
+				Build()
+			v1View.Meta.State = viewpb.QueryViewState_QueryViewStateDown
+
+			v2View := qviews.NewQueryViewAtCoordBuilder(1, &viewpb.DataViewOfCollection{
+				CollectionId: collID,
+				DataVersion:  &viewpb.DataVersion{StreamingVersion: 2},
+				Shards: []*viewpb.DataViewOfShard{{
+					Vchannel:   vchannel,
+					Partitions: []*viewpb.DataViewOfPartition{{PartitionId: p1, SegmentIds: []int64{1}}},
+				}},
+			}, vchannel).
+				SetQueryVersion(1).
+				SetAssignments(map[int64]map[int64][]int64{10: {p1: {1}}}).
+				SetLoadInfoVersion(v2).
+				Build()
+			v2View.Meta.State = viewpb.QueryViewState_QueryViewStateUp
+
+			testSyncer := newReleasePartitionsTestSyncer()
+			registry, err := coordview.RecoverShardViewRegistry(t.Context(), &fakeQueryViewCatalog{views: []*viewpb.QueryViewOfShard{v1View, v2View}}, testSyncer)
+			require.NoError(t, err)
+			t.Cleanup(registry.Close)
+			readyChanges := newCollectionReadiness(store, registry)
+			t.Cleanup(readyChanges.Close)
+
+			collInfo := &metacache.CollectionInfo{
+				ID:            collID,
+				DatabaseID:    1,
+				VChannelNames: []string{vchannel},
+				Partitions:    []int64{p1, p2},
+				Schema:        &schemapb.CollectionSchema{Name: "test_coll"},
+			}
+			s := &Server{
+				qviewsRuntime: &qviewsRuntime{
+					loadConfigStore:   store,
+					shardViewRegistry: registry,
+					readyChanges:      readyChanges,
+				},
+				meta: newViewMeta(collInfo),
+			}
+			s.UpdateStateCode(commonpb.StateCode_Healthy)
+
+			// Real mutex-backed broadcaster enforcing mutual exclusion on the collection lock
+			// between ReleasePartitions and concurrent ReleaseCollection!
+			var collLock sync.Mutex
+			var rpCloseCalls atomic.Int32
+			var rcCloseCalls atomic.Int32
+			var lockSeq atomic.Int32
+
+			patches := []*mockey.Mocker{
+				mockey.Mock((*Server).startBroadcastWithCollectionIDLock).To(func(_ *Server, _ context.Context, id int64) (broadcaster.BroadcastAPI, *metacache.CollectionInfo, error) {
+					require.Equal(t, collID, id)
+					collLock.Lock()
+					seq := lockSeq.Add(1)
+					if seq == 1 {
+						return &mutexCollectionBroadcaster{
+							mu:         &collLock,
+							closeCalls: &rpCloseCalls,
+							onBroadcast: func(context.Context, message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
+								t.Fatalf("non-broadcast %s path must not call Broadcast", scenario)
+								return nil, nil
+							},
+						}, collInfo, nil
+					}
+					return &mutexCollectionBroadcaster{
+						mu:         &collLock,
+						closeCalls: &rcCloseCalls,
+						onBroadcast: func(context.Context, message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
+							// Simulate DropLoadConfig ack callback stopping planning.
+							store.StopPlanning(collID)
+							return nil, nil
+						},
+					}, collInfo, nil
+				}).Build(),
+			}
+			if scenario == "unchanged message" {
+				old := cfgV2.Clone()
+				old.PartitionIDs = []int64{p1, p2}
+				patches = append(patches,
+					mockey.Mock((*Server).getCurrentLoadConfig).Return(qviewsCurrentLoadConfig(old)).Build(),
+					mockey.Mock(job.GenerateAlterLoadConfigMessage).Return(nil, nil).Build(),
+				)
+			}
+			for _, p := range patches {
+				t.Cleanup(func() { p.UnPatch() })
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			rpDone := make(chan error, 1)
+			go func() {
+				_, rpErr := s.broadcastAlterLoadConfigCollectionV2ForReleasePartitions(ctx, &querypb.ReleasePartitionsRequest{
+					CollectionID: collID,
+					PartitionIDs: []int64{p2},
+				})
+				rpDone <- rpErr
+			}()
+
+			// Wait until ReleasePartitions enters Stage 2 and releases the collection broadcast lock!
+			require.Eventually(t, func() bool {
+				return rpCloseCalls.Load() == 1
+			}, 2*time.Second, 5*time.Millisecond, "non-broadcast ReleasePartitions must release collection lock before Stage 2")
+			assertReadinessBlocked(t, rpDone)
+
+			// Concurrent ReleaseCollection acquires the SAME collection mutex without blocking,
+			// broadcasts DropLoadConfig (StopPlanning), and wakes waiting ReleasePartitions!
+			rcDone := make(chan error, 1)
+			go func() {
+				_, rcErr := s.broadcastDropLoadConfigCollectionV2ForReleaseCollection(ctx, &querypb.ReleaseCollectionRequest{
+					CollectionID: collID,
+				}, false)
+				rcDone <- rcErr
+			}()
+
+			select {
+			case rcErr := <-rcDone:
+				require.NoError(t, rcErr)
+			case <-time.After(3 * time.Second):
+				t.Fatal("concurrent ReleaseCollection deadlocked behind ReleasePartitions Stage 2")
+			}
+
+			select {
+			case rpErr := <-rpDone:
+				require.ErrorIs(t, rpErr, merr.ErrCollectionNotLoaded)
+			case <-time.After(3 * time.Second):
+				t.Fatal("ReleasePartitions did not wake after ReleaseCollection StopPlanning")
+			}
+
+			require.EqualValues(t, 1, rpCloseCalls.Load(), "ReleasePartitions broadcaster.Close must be called exactly once")
+			require.EqualValues(t, 1, rcCloseCalls.Load(), "ReleaseCollection broadcaster.Close must be called exactly once")
+		})
+	}
 }

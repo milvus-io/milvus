@@ -1,6 +1,7 @@
 package snview
 
 import (
+	"context"
 	"reflect"
 	"sync"
 
@@ -212,10 +213,23 @@ func (s *PChannelViewSyncServer) resolveSyncServer(
 	}
 
 	prev := slot.entry
+	var resolver handler.CoordOwnerResolver
+	if s.coordOwnerResolver != nil {
+		resolver = func(ctx context.Context) (uint64, bool, bool, error) {
+			liveEpoch, supportsEpoch, hasOwner, err := s.coordOwnerResolver(ctx)
+			if err == nil && liveEpoch > 0 {
+				// Propagate any slot probe observation (election, upgrade, or empty
+				// snapshot) to the shared PChannelViewSyncServer watermark and all
+				// resident slots so cross-slot fencing never waits for the watch loop.
+				s.AdvanceObservedCoord(liveEpoch, supportsEpoch, hasOwner)
+			}
+			return liveEpoch, supportsEpoch, hasOwner, err
+		}
+	}
 	srv := handler.NewViewSyncServerWithCoordResolver(&pchannelScopedQueryViewHandler{
 		pchannel: pchannel.Name,
 		handler:  queryViewHandler,
-	}, s.coordOwnerResolver)
+	}, resolver)
 	s.mu.Lock()
 	obsEpoch, obsSupports, obsHasOwner := s.observedEpoch, s.observedSupportsEpoch, s.observedHasOwner
 	slot.hasEntry = true

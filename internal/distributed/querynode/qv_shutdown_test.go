@@ -342,31 +342,33 @@ func TestQueryNodeViewSyncLegacyNonPreemptionAndWatchAdvancement(t *testing.T) {
 		}
 	}
 
-	// 1. Dual legacy non-preemption: D connects at (40, false, true); deterministically wait for
-	// the server to register streamD and round-trip a Dropped report BEFORE launching dupB.
+	// 1. Dual legacy compatibility: B connects first at (40, false, true); legitimate D connecting
+	// second is neither locked out nor preempted, and both round-trip Dropped reports cleanly.
+	streamB, err := client.SyncQueryView(ctx)
+	require.NoError(t, err)
+	require.NoError(t, streamB.Send(droppedProbe(1)))
+	respB1, err := streamB.Recv()
+	require.NoError(t, err)
+	require.Len(t, respB1.GetViews().GetQueryViews(), 1)
+	require.Equal(t, viewpb.QueryViewState_QueryViewStateDropped, respB1.GetViews().GetQueryViews()[0].GetMeta().GetState())
+
 	streamD, err := client.SyncQueryView(ctx)
 	require.NoError(t, err)
-	require.NoError(t, streamD.Send(droppedProbe(1)))
+	require.NoError(t, streamD.Send(droppedProbe(2)))
 	respD1, err := streamD.Recv()
 	require.NoError(t, err)
 	require.Len(t, respD1.GetViews().GetQueryViews(), 1)
 	require.Equal(t, viewpb.QueryViewState_QueryViewStateDropped, respD1.GetViews().GetQueryViews()[0].GetMeta().GetState())
 
-	// Delayed legacy B reading D's (40, false, true) MUST be rejected immediately without closing D.
-	dupB, err := client.SyncQueryView(ctx)
+	// Confirm streamB is also still active (not preempted by streamD).
+	require.NoError(t, streamB.Send(droppedProbe(3)))
+	respB2, err := streamB.Recv()
 	require.NoError(t, err)
-	_, err = dupB.Recv()
-	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
-
-	// Confirm streamD is still active and processes subsequent views cleanly.
-	require.NoError(t, streamD.Send(droppedProbe(2)))
-	respD2, err := streamD.Recv()
-	require.NoError(t, err)
-	require.Len(t, respD2.GetViews().GetQueryViews(), 1)
-	require.Equal(t, viewpb.QueryViewState_QueryViewStateDropped, respD2.GetViews().GetQueryViews()[0].GetMeta().GetState())
+	require.Len(t, respB2.GetViews().GetQueryViews(), 1)
+	require.Equal(t, viewpb.QueryViewState_QueryViewStateDropped, respB2.GetViews().GetQueryViews()[0].GetMeta().GetState())
 
 	// 2. Paused legacy B2 reads (40, false, true) and pauses; watch notifies upgraded C
-	// (50, true, true) BEFORE C opens -> revokes active streamD AND rejects paused B2!
+	// (50, true, true) BEFORE C opens -> revokes BOTH active streamD & streamB AND rejects paused B2!
 	mu.Lock()
 	pauseNext = true
 	mu.Unlock()
@@ -387,12 +389,19 @@ func TestQueryNodeViewSyncLegacyNonPreemptionAndWatchAdvancement(t *testing.T) {
 	mu.Unlock()
 	syncSrv.AdvanceObservedCoord(50, true, true)
 
-	// Active streamD receives SyncCloseResponse and cannot apply views anymore.
+	// Both active streamD and streamB receive SyncCloseResponse and cannot apply views anymore.
 	respD, err := streamD.Recv()
 	require.NoError(t, err)
 	require.NotNil(t, respD.GetClose())
-	require.NoError(t, streamD.Send(droppedProbe(3)))
+	require.NoError(t, streamD.Send(droppedProbe(4)))
 	_, err = streamD.Recv()
+	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
+
+	respBClose, err := streamB.Recv()
+	require.NoError(t, err)
+	require.NotNil(t, respBClose.GetClose())
+	require.NoError(t, streamB.Send(droppedProbe(5)))
+	_, err = streamB.Recv()
 	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
 
 	// Paused B2 is rejected upon resume.

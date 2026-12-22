@@ -990,8 +990,8 @@ func TestPChannelViewSyncServerLegacyNonPreemptionAndWatchAdvancement(t *testing
 		},
 	}
 
-	// 1. Dual legacy non-preemption: D connects at (20, false, true); delayed legacy B reading
-	// (20, false, true) MUST be rejected without closing D!
+	// 1. Dual legacy compatibility: D connects at (20, false, true); delayed legacy B reading
+	// (20, false, true) neither closes D nor is locked out; D stays active and applies cleanly!
 	sD := newTestSyncQueryViewServerStream(newCtx(0, 0))
 	errChD := make(chan error, 1)
 	go func() { errChD <- server.SyncQueryView(sD) }()
@@ -999,12 +999,18 @@ func TestPChannelViewSyncServerLegacyNonPreemptionAndWatchAdvancement(t *testing
 	sD.recvCh <- req
 	require.Eventually(t, func() bool { return h.getCalls() == 1 }, 2*time.Second, 5*time.Millisecond)
 
-	require.Equal(t, codes.Aborted, grpcstatus.Code(server.SyncQueryView(newTestSyncQueryViewServerStream(newCtx(0, 0)))))
-	sD.recvCh <- req
+	sB := newTestSyncQueryViewServerStream(newCtx(0, 0))
+	errChB := make(chan error, 1)
+	go func() { errChB <- server.SyncQueryView(sB) }()
+	<-sB.recvStarted
+	sB.recvCh <- req
 	require.Eventually(t, func() bool { return h.getCalls() == 2 }, 2*time.Second, 5*time.Millisecond)
 
+	sD.recvCh <- req
+	require.Eventually(t, func() bool { return h.getCalls() == 3 }, 2*time.Second, 5*time.Millisecond)
+
 	// 2. Paused legacy open B2 reads (20, false, true) and pauses; watch notifies upgraded C
-	// (30, true, true) BEFORE C opens -> revokes active sD AND rejects paused B2!
+	// (30, true, true) BEFORE C opens -> revokes BOTH active sD & sB AND rejects paused B2!
 	mu.Lock()
 	pauseNext = true
 	mu.Unlock()
@@ -1017,10 +1023,12 @@ func TestPChannelViewSyncServerLegacyNonPreemptionAndWatchAdvancement(t *testing
 	mu.Unlock()
 	server.AdvanceObservedCoord(30, true, true)
 
-	// Active sD is revoked and rejects further ApplyViews with Aborted.
+	// Both active sD and sB are revoked and reject further ApplyViews with Aborted.
 	sD.recvCh <- req
 	require.Equal(t, codes.Aborted, grpcstatus.Code(<-errChD))
-	require.Equal(t, 2, h.getCalls())
+	sB.recvCh <- req
+	require.Equal(t, codes.Aborted, grpcstatus.Code(<-errChB))
+	require.Equal(t, 3, h.getCalls())
 
 	// Paused B2 is rejected upon resume.
 	close(releaseCh)
@@ -1032,7 +1040,7 @@ func TestPChannelViewSyncServerLegacyNonPreemptionAndWatchAdvancement(t *testing
 	go func() { errChC <- server.SyncQueryView(sC) }()
 	<-sC.recvStarted
 	sC.recvCh <- req
-	require.Eventually(t, func() bool { return h.getCalls() == 3 }, 2*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return h.getCalls() == 4 }, 2*time.Second, 5*time.Millisecond)
 	require.Equal(t, codes.Aborted, grpcstatus.Code(server.SyncQueryView(newTestSyncQueryViewServerStream(newCtx(0, 0)))))
 
 	// Zero-epoch AdvanceObservedCoord MUST be a no-op while sC is active:
@@ -1045,14 +1053,14 @@ func TestPChannelViewSyncServerLegacyNonPreemptionAndWatchAdvancement(t *testing
 	require.True(t, server.observedHasOwner)
 	server.mu.Unlock()
 	sC.recvCh <- req
-	require.Eventually(t, func() bool { return h.getCalls() == 4 }, 2*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return h.getCalls() == 5 }, 2*time.Second, 5*time.Millisecond)
 
 	close(sC.recvCh)
 	require.NoError(t, <-errChC)
 
 	// 4. New-slot floor inheritance (including WAL with nil unavailable channel):
 	// verify using TAGGED streams (which bypass coordOwnerResolver!) that a newly created
-	// slot inherits observedEpoch=30 (rejects tagged (20, 1), accepts tagged (30, 1)).
+	// slot inherits exact observedEpoch=30 (rejects (20, 1) AND (29, 1), accepts (30, 1)).
 	noUnavailH := &recordingQueryViewHandler{}
 	noUnavailServer := NewPChannelViewSyncServerWithCoordResolver(&fakeViewSyncWALManager{
 		wal: &handlerBackedViewSyncWAL{unavailable: nil, handler: noUnavailH},
@@ -1060,6 +1068,7 @@ func TestPChannelViewSyncServerLegacyNonPreemptionAndWatchAdvancement(t *testing
 	noUnavailServer.AdvanceObservedCoord(25, false, false)
 	noUnavailServer.AdvanceObservedCoord(30, true, true)
 	require.Equal(t, codes.Aborted, grpcstatus.Code(noUnavailServer.SyncQueryView(newTestSyncQueryViewServerStream(newCtx(20, 1)))))
+	require.Equal(t, codes.Aborted, grpcstatus.Code(noUnavailServer.SyncQueryView(newTestSyncQueryViewServerStream(newCtx(29, 1)))))
 	require.Zero(t, noUnavailH.getCalls())
 
 	sNew := newTestSyncQueryViewServerStream(newCtx(30, 1))
@@ -1070,4 +1079,194 @@ func TestPChannelViewSyncServerLegacyNonPreemptionAndWatchAdvancement(t *testing
 	require.Eventually(t, func() bool { return noUnavailH.getCalls() == 1 }, 2*time.Second, 5*time.Millisecond)
 	close(sNew.recvCh)
 	require.NoError(t, <-errChNew)
+}
+
+type multiPChannelWALManager struct {
+	mu   sync.Mutex
+	wals map[string]wal.WAL
+}
+
+func (m *multiPChannelWALManager) GetAvailableWAL(channel types.PChannelInfo) (wal.WAL, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.wals[channel.Name], nil
+}
+
+type blockingQueryViewHandler struct {
+	recordingQueryViewHandler
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (h *blockingQueryViewHandler) ApplyViews(views []worknodehandler.ApplyView) {
+	h.once.Do(func() {
+		close(h.entered)
+		<-h.release
+	})
+	h.recordingQueryViewHandler.ApplyViews(views)
+}
+
+func TestPChannelViewSyncServerCrossSlotProbeAndNonBlockingRevocation(t *testing.T) {
+	newCtx := func(pchannel string, epoch, seq uint64) context.Context {
+		out := worknodehandler.EncodeQueryViewPChannelToOutgoingContext(context.Background(), types.PChannelInfo{
+			Name:       pchannel,
+			Term:       1,
+			AccessMode: types.AccessModeRW,
+		})
+		out = worknodehandler.EncodeQueryViewSyncStreamToOutgoingContext(out, epoch, seq)
+		md, _ := metadata.FromOutgoingContext(out)
+		return metadata.NewIncomingContext(context.Background(), md)
+	}
+	newReq := func(pchannel string) *viewpb.SyncRequest {
+		return &viewpb.SyncRequest{
+			Request: &viewpb.SyncRequest_Views{
+				Views: &viewpb.SyncQueryViewsRequest{
+					QueryViews: []*viewpb.QueryViewOfShard{{
+						Meta: &viewpb.QueryViewMeta{
+							CollectionId: 100,
+							ReplicaId:    1,
+							Vchannel:     pchannel + "_100v0",
+							Version:      &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 1}, QueryVersion: 1},
+							State:        viewpb.QueryViewState_QueryViewStatePreparing,
+						},
+						StreamingNode: &viewpb.QueryViewOfStreamingNode{},
+					}},
+				},
+			},
+		}
+	}
+
+	t.Run("cross_slot_probe_propagates_to_other_slots_and_new_slots", func(t *testing.T) {
+		done0, done1, done2 := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		t.Cleanup(func() { close(done0); close(done1); close(done2) })
+
+		h0, h1, h2 := &recordingQueryViewHandler{}, &recordingQueryViewHandler{}, &recordingQueryViewHandler{}
+		mgr := &multiPChannelWALManager{
+			wals: map[string]wal.WAL{
+				"p0": &handlerBackedViewSyncWAL{unavailable: done0, handler: h0},
+				"p1": &handlerBackedViewSyncWAL{unavailable: done1, handler: h1},
+				"p2": &handlerBackedViewSyncWAL{unavailable: done2, handler: h2},
+			},
+		}
+		var (
+			mu            sync.Mutex
+			liveEpoch     uint64 = 20
+			supportsEpoch        = false
+			hasOwner             = true
+		)
+		resolver := func(context.Context) (uint64, bool, bool, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return liveEpoch, supportsEpoch, hasOwner, nil
+		}
+		server := NewPChannelViewSyncServerWithCoordResolver(mgr, resolver)
+
+		// Watch is paused; both p0 and p1 have active legacy streams at epoch 20.
+		s0 := newTestSyncQueryViewServerStream(newCtx("p0", 0, 0))
+		errCh0 := make(chan error, 1)
+		go func() { errCh0 <- server.SyncQueryView(s0) }()
+		<-s0.recvStarted
+		s0.recvCh <- newReq("p0")
+		require.Eventually(t, func() bool { return h0.getCalls() == 1 }, 2*time.Second, 5*time.Millisecond)
+
+		s1 := newTestSyncQueryViewServerStream(newCtx("p1", 0, 0))
+		errCh1 := make(chan error, 1)
+		go func() { errCh1 <- server.SyncQueryView(s1) }()
+		<-s1.recvStarted
+		s1.recvCh <- newReq("p1")
+		require.Eventually(t, func() bool { return h1.getCalls() == 1 }, 2*time.Second, 5*time.Millisecond)
+
+		// A probe on p0 observes empty snapshot (35, false, false) while Watch is paused.
+		mu.Lock()
+		liveEpoch, supportsEpoch, hasOwner = 35, false, false
+		mu.Unlock()
+		require.Equal(t, codes.Aborted, grpcstatus.Code(server.SyncQueryView(newTestSyncQueryViewServerStream(newCtx("p0", 0, 0)))))
+
+		// Both p0 AND p1 active streams at 20 MUST be revoked immediately and fenced out of ApplyViews!
+		s0.recvCh <- newReq("p0")
+		require.Equal(t, codes.Aborted, grpcstatus.Code(<-errCh0))
+		require.Equal(t, 1, h0.getCalls())
+
+		s1.recvCh <- newReq("p1")
+		require.Equal(t, codes.Aborted, grpcstatus.Code(<-errCh1))
+		require.Equal(t, 1, h1.getCalls())
+
+		// Brand-new slot p2 MUST inherit the propagated floor 35:
+		// rejects tagged (20, 1) AND (34, 1), accepts tagged (36, 1)!
+		require.Equal(t, codes.Aborted, grpcstatus.Code(server.SyncQueryView(newTestSyncQueryViewServerStream(newCtx("p2", 20, 1)))))
+		require.Equal(t, codes.Aborted, grpcstatus.Code(server.SyncQueryView(newTestSyncQueryViewServerStream(newCtx("p2", 34, 1)))))
+		require.Zero(t, h2.getCalls())
+
+		s2 := newTestSyncQueryViewServerStream(newCtx("p2", 36, 1))
+		errCh2 := make(chan error, 1)
+		go func() { errCh2 <- server.SyncQueryView(s2) }()
+		<-s2.recvStarted
+		s2.recvCh <- newReq("p2")
+		require.Eventually(t, func() bool { return h2.getCalls() == 1 }, 2*time.Second, 5*time.Millisecond)
+		close(s2.recvCh)
+		require.NoError(t, <-errCh2)
+	})
+
+	t.Run("slow_apply_on_p0_does_not_block_revoking_p1", func(t *testing.T) {
+		done0, done1 := make(chan struct{}), make(chan struct{})
+		t.Cleanup(func() { close(done0); close(done1) })
+
+		h0 := &blockingQueryViewHandler{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		h1 := &recordingQueryViewHandler{}
+		mgr := &multiPChannelWALManager{
+			wals: map[string]wal.WAL{
+				"p0": &handlerBackedViewSyncWAL{unavailable: done0, handler: h0},
+				"p1": &handlerBackedViewSyncWAL{unavailable: done1, handler: h1},
+			},
+		}
+		server := NewPChannelViewSyncServerWithCoordResolver(mgr, func(context.Context) (uint64, bool, bool, error) {
+			return 20, false, true, nil
+		})
+
+		// Start active streams on p0 and p1 at epoch 20.
+		s0 := newTestSyncQueryViewServerStream(newCtx("p0", 0, 0))
+		errCh0 := make(chan error, 1)
+		go func() { errCh0 <- server.SyncQueryView(s0) }()
+		<-s0.recvStarted
+
+		s1 := newTestSyncQueryViewServerStream(newCtx("p1", 0, 0))
+		errCh1 := make(chan error, 1)
+		go func() { errCh1 <- server.SyncQueryView(s1) }()
+		<-s1.recvStarted
+		s1.recvCh <- newReq("p1")
+		require.Eventually(t, func() bool { return h1.getCalls() == 1 }, 2*time.Second, 5*time.Millisecond)
+
+		// Block p0 inside ApplyViews (holding p0.applyMu).
+		s0.recvCh <- newReq("p0")
+		<-h0.entered
+
+		// AdvanceObservedCoord(35, false, false) MUST return promptly WITHOUT blocking on p0.applyMu!
+		advDone := make(chan struct{})
+		go func() {
+			server.AdvanceObservedCoord(35, false, false)
+			close(advDone)
+		}()
+		select {
+		case <-advDone:
+		case <-time.After(time.Second):
+			close(h0.release)
+			t.Fatal("AdvanceObservedCoord blocked behind slow ApplyViews on p0")
+		}
+
+		// p1 MUST already be revoked while p0 is still blocked inside ApplyViews!
+		s1.recvCh <- newReq("p1")
+		require.Equal(t, codes.Aborted, grpcstatus.Code(<-errCh1))
+		require.Equal(t, 1, h1.getCalls())
+
+		// Now unblock p0 and confirm p0's subsequent ApplyViews is also rejected with Aborted.
+		close(h0.release)
+		require.Eventually(t, func() bool { return h0.getCalls() == 1 }, 2*time.Second, 5*time.Millisecond)
+		s0.recvCh <- newReq("p0")
+		require.Equal(t, codes.Aborted, grpcstatus.Code(<-errCh0))
+		require.Equal(t, 1, h0.getCalls())
+	})
 }

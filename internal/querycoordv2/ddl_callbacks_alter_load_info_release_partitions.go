@@ -36,7 +36,14 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForReleasePartitions(ctx co
 	if err != nil {
 		return false, err
 	}
-	defer broadcaster.Close()
+	var broadcasterClosed bool
+	closeBroadcaster := func() {
+		if !broadcasterClosed && broadcaster != nil {
+			broadcasterClosed = true
+			broadcaster.Close()
+		}
+	}
+	defer closeBroadcaster()
 
 	currentLoadConfig := s.getCurrentLoadConfig(ctx, req.GetCollectionID())
 	if currentLoadConfig.Collection == nil {
@@ -52,7 +59,7 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForReleasePartitions(ctx co
 		handoffSub = s.qviewsRuntime.readyChanges.Subscribe(req.GetCollectionID())
 		defer handoffSub.Close()
 	}
-	waitHandoff := func() error {
+	waitHandoff := func(releaseLockBeforeStage2 bool) error {
 		// Wait until the current configuration is serving on every expected
 		// shard/replica, then ensure older views covering the released partitions
 		// confirm Down/Dropped on StreamingNode so a subsequent DropPartition can
@@ -63,6 +70,13 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForReleasePartitions(ctx co
 			s.qviewsRuntime.shardViewRegistry, s.qviewsRuntime.readyChanges, handoffSub,
 			req.GetCollectionID(), coll.VChannelNames, 0, qviews.DataVersion{}); err != nil {
 			return err
+		}
+		// On non-broadcast paths (repeat / unchanged message), release the
+		// exclusive collection broadcast lock BEFORE Stage 2 so a delayed SN
+		// Down confirmation cannot block concurrent ReleaseCollection from
+		// acquiring the lock and waking handoffSub.
+		if releaseLockBeforeStage2 {
+			closeBroadcaster()
 		}
 		return s.waitReleasedPartitionsStopped(ctx, req.GetCollectionID(), req.GetPartitionIDs(), handoffSub)
 	}
@@ -76,7 +90,7 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForReleasePartitions(ctx co
 
 	// Desired state may already exclude these partitions while handoff is pending.
 	if len(partitionIDsSet) == previousLength {
-		return false, waitHandoff()
+		return false, waitHandoff(true)
 	}
 
 	var msg message.BroadcastMutableMessage
@@ -112,13 +126,13 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForReleasePartitions(ctx co
 			return false, err
 		}
 		if msg == nil {
-			return false, waitHandoff()
+			return false, waitHandoff(true)
 		}
 		collectionReleased = false
 	}
 	_, err = broadcaster.Broadcast(ctx, msg)
 	if err == nil && !collectionReleased {
-		err = waitHandoff()
+		err = waitHandoff(false)
 	}
 	// Full release already waits for final cleanup in the DropLoadConfig callback.
 	return collectionReleased, err

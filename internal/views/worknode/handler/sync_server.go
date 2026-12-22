@@ -34,10 +34,19 @@ type ViewSyncServer struct {
 	// applyMu serializes stream registration and ApplyViews execution so a
 	// superseded stream can never replay a stale command or overwrite the
 	// active stream's OnReport callbacks after a newer stream takes over.
-	applyMu            sync.Mutex
+	applyMu sync.Mutex
+
+	// stateMu is a leaf mutex protecting stream fencing state.
+	// Strict lock hierarchy: applyMu -> stateMu (NEVER acquire applyMu while
+	// holding stateMu, and NEVER perform I/O or invoke handler callbacks while
+	// holding stateMu). AdvanceObservedCoord, CloseActiveStream, and
+	// unregisterStream acquire only stateMu so cross-slot revocation never
+	// blocks behind a slow handler.ApplyViews call.
+	stateMu            sync.Mutex
 	closed             bool
 	activeStreamGen    uint64
 	activeClose        chan struct{}
+	legacyCloses       map[chan struct{}]struct{}
 	maxCoordEpoch      uint64
 	maxStreamSeq       uint64
 	ownerRequiresEpoch bool
@@ -58,48 +67,53 @@ func NewViewSyncServerWithCoordResolver(handler QueryViewHandler, resolver Coord
 	}
 }
 
+// closeActiveStreamsLocked closes and clears the active upgraded stream and all
+// active anonymous legacy streams. Must be called with stateMu held.
+func (s *ViewSyncServer) closeActiveStreamsLocked() {
+	if s.activeClose != nil {
+		close(s.activeClose)
+		s.activeClose = nil
+	}
+	for ch := range s.legacyCloses {
+		close(ch)
+		delete(s.legacyCloses, ch)
+	}
+}
+
 // AdvanceObservedCoord monotonically advances the observed active coordinator
 // epoch floor and revokes any active stream belonging to a superseded epoch.
 // When hasOwner is false, liveEpoch represents an empty snapshot or lease
 // deletion revision and requiresEpoch is forced to true so no untagged legacy
-// stream can claim that revision as an active legacy owner. Never performs I/O.
+// stream can claim that revision as an active legacy owner. Acquires only leaf
+// stateMu (never blocks on slow ApplyViews) and never performs I/O.
 func (s *ViewSyncServer) AdvanceObservedCoord(liveEpoch uint64, supportsEpoch bool, hasOwner bool) {
 	if liveEpoch == 0 {
 		return
 	}
-	s.applyMu.Lock()
+	s.stateMu.Lock()
 	s.advanceObservedCoordLocked(liveEpoch, supportsEpoch, hasOwner)
-	s.applyMu.Unlock()
+	s.stateMu.Unlock()
 }
 
 func (s *ViewSyncServer) advanceObservedCoordLocked(liveEpoch uint64, supportsEpoch bool, hasOwner bool) {
-	if liveEpoch == 0 {
-		return
-	}
 	requiresEpoch := !hasOwner || supportsEpoch
 	if liveEpoch > s.maxCoordEpoch || (liveEpoch == s.maxCoordEpoch && requiresEpoch && !s.ownerRequiresEpoch) {
 		s.maxCoordEpoch = liveEpoch
 		s.maxStreamSeq = 0
 		s.ownerRequiresEpoch = requiresEpoch
 		s.activeStreamGen++
-		if s.activeClose != nil {
-			close(s.activeClose)
-			s.activeClose = nil
-		}
+		s.closeActiveStreamsLocked()
 	}
 }
 
 // CloseActiveStream fences and signals closure to any currently active or
 // delayed stream on this server (e.g. when a pchannel rotates WAL term).
 func (s *ViewSyncServer) CloseActiveStream() {
-	s.applyMu.Lock()
+	s.stateMu.Lock()
 	s.closed = true
 	s.activeStreamGen++
-	if s.activeClose != nil {
-		close(s.activeClose)
-		s.activeClose = nil
-	}
-	s.applyMu.Unlock()
+	s.closeActiveStreamsLocked()
+	s.stateMu.Unlock()
 }
 
 func (s *ViewSyncServer) registerStream(ctx context.Context) (uint64, chan struct{}, error) {
@@ -112,13 +126,16 @@ func (s *ViewSyncServer) registerStream(ctx context.Context) (uint64, chan struc
 		resolveErr    error
 	)
 	if !hasID && s.coordOwnerResolver != nil {
-		// Resolve active MixCoord ownership OUTSIDE applyMu so etcd I/O never
-		// blocks ApplyViews or upgraded stream registration.
+		// Resolve active MixCoord ownership OUTSIDE applyMu and stateMu so etcd
+		// I/O never blocks ApplyViews or upgraded stream registration.
 		liveEpoch, supportsEpoch, hasOwner, resolveErr = s.coordOwnerResolver(ctx)
 	}
 
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
+
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
 
 	if s.closed {
 		return 0, nil, grpcstatus.Errorf(codes.Aborted, "query view sync server closed")
@@ -135,7 +152,15 @@ func (s *ViewSyncServer) registerStream(ctx context.Context) (uint64, chan struc
 		s.maxCoordEpoch = id.CoordEpoch
 		s.maxStreamSeq = id.Seq
 		s.ownerRequiresEpoch = true
-	} else if s.coordOwnerResolver != nil {
+		s.activeStreamGen++
+		gen := s.activeStreamGen
+		s.closeActiveStreamsLocked()
+		superseded := make(chan struct{})
+		s.activeClose = superseded
+		return gen, superseded, nil
+	}
+
+	if s.coordOwnerResolver != nil {
 		if resolveErr != nil {
 			return 0, nil, grpcstatus.Errorf(
 				codes.Unavailable,
@@ -166,16 +191,21 @@ func (s *ViewSyncServer) registerStream(ctx context.Context) (uint64, chan struc
 				liveEpoch, s.maxCoordEpoch,
 			)
 		}
-		// Same legacy election epoch: never allow a duplicate untagged stream
-		// (e.g. stale legacy B reading D's election) to preempt D's active stream.
-		if s.activeClose != nil {
-			return 0, nil, grpcstatus.Errorf(
-				codes.Aborted,
-				"duplicate untagged query view sync stream rejected while epoch=%d stream is active",
-				liveEpoch,
-			)
+		// Compatibility boundary: anonymous legacy builds carry no caller identity
+		// on the wire, so same-epoch legacy streams keep baseline non-exclusive
+		// behavior (neither preempting nor locking out a concurrent legacy peer)
+		// until an election advance, lease deletion, or upgraded Coord takeover
+		// revokes all streams in legacyCloses.
+		gen := s.activeStreamGen
+		superseded := make(chan struct{})
+		if s.legacyCloses == nil {
+			s.legacyCloses = make(map[chan struct{}]struct{})
 		}
-	} else if s.ownerRequiresEpoch || s.maxCoordEpoch > 0 {
+		s.legacyCloses[superseded] = struct{}{}
+		return gen, superseded, nil
+	}
+
+	if s.ownerRequiresEpoch || s.maxCoordEpoch > 0 {
 		// Without a resolver to verify legacy coordinator takeover, fail closed
 		// once an epoch-tagged coordinator owns this server.
 		return 0, nil, grpcstatus.Errorf(
@@ -187,20 +217,19 @@ func (s *ViewSyncServer) registerStream(ctx context.Context) (uint64, chan struc
 
 	s.activeStreamGen++
 	gen := s.activeStreamGen
-	if s.activeClose != nil {
-		close(s.activeClose)
-	}
+	s.closeActiveStreamsLocked()
 	superseded := make(chan struct{})
 	s.activeClose = superseded
 	return gen, superseded, nil
 }
 
 func (s *ViewSyncServer) unregisterStream(superseded chan struct{}) {
-	s.applyMu.Lock()
+	s.stateMu.Lock()
 	if s.activeClose == superseded {
 		s.activeClose = nil
 	}
-	s.applyMu.Unlock()
+	delete(s.legacyCloses, superseded)
+	s.stateMu.Unlock()
 }
 
 // SyncQueryView implements viewpb.ViewSyncServiceServer.
@@ -414,7 +443,10 @@ func (s *ViewSyncServer) handleViewsRequest(
 	}
 
 	s.applyMu.Lock()
-	if s.activeStreamGen != gen {
+	s.stateMu.Lock()
+	valid := !s.closed && s.activeStreamGen == gen
+	s.stateMu.Unlock()
+	if !valid {
 		s.applyMu.Unlock()
 		return false
 	}

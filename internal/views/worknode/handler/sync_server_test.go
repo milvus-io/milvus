@@ -815,7 +815,7 @@ func TestViewSyncServer_DualLegacyNonPreemptionAndFloorAdvancement(t *testing.T)
 		return metadata.NewIncomingContext(context.Background(), md)
 	}
 
-	t.Run("dual_legacy_duplicate_cannot_preempt_active_stream", func(t *testing.T) {
+	t.Run("dual_legacy_neither_preempts_nor_locks_out_and_both_revoked_on_advance", func(t *testing.T) {
 		h := newMockHandler()
 		var applied []int64
 		var mu sync.Mutex
@@ -826,40 +826,84 @@ func TestViewSyncServer_DualLegacyNonPreemptionAndFloorAdvancement(t *testing.T)
 			}
 			mu.Unlock()
 		}
+		var (
+			ownerMu       sync.Mutex
+			liveEpoch     uint64 = 40
+			supportsEpoch        = false
+			hasOwner             = true
+		)
 		server := NewViewSyncServerWithCoordResolver(h, func(context.Context) (uint64, bool, bool, error) {
-			return 40, false, true, nil
+			ownerMu.Lock()
+			defer ownerMu.Unlock()
+			return liveEpoch, supportsEpoch, hasOwner, nil
 		})
 
-		// Legitimate legacy D connects at (40, false, true).
+		// Ordering (a): stale legacy B arrives first reading D's (40, false, true);
+		// legitimate legacy D arriving second MUST NOT be locked out and MUST apply cleanly!
+		ctxB, cancelB := context.WithCancel(context.Background())
+		defer cancelB()
+		streamB := newMockServerStream(ctxB)
+		errChB := make(chan error, 1)
+		go func() { errChB <- server.SyncQueryView(streamB) }()
+		streamB.injectViewsRequest(newTestQNView(1, 1, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+		require.Eventually(t, func() bool { return h.getApplyCalls() == 1 }, time.Second, 5*time.Millisecond)
+
 		ctxD, cancelD := context.WithCancel(context.Background())
 		streamD := newMockServerStream(ctxD)
 		errChD := make(chan error, 1)
 		go func() { errChD <- server.SyncQueryView(streamD) }()
-		streamD.injectViewsRequest(newTestQNView(1, 1, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
-		require.Eventually(t, func() bool { return h.getApplyCalls() == 1 }, time.Second, 5*time.Millisecond)
-
-		// Delayed legacy B arrives reading D's (40, false, true) -> MUST be rejected without closing D!
-		errB := server.SyncQueryView(newMockServerStream(context.Background()))
-		require.Equal(t, codes.Aborted, grpcstatus.Code(errB))
-
-		// D stays active and can still apply views cleanly.
 		streamD.injectViewsRequest(newTestQNView(1, 2, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
 		require.Eventually(t, func() bool { return h.getApplyCalls() == 2 }, time.Second, 5*time.Millisecond)
-		mu.Lock()
-		require.Equal(t, []int64{1, 2}, applied)
-		mu.Unlock()
 
-		// Once D disconnects cleanly, D's own reconnect at (40, false, true) succeeds.
+		// D disconnects and reconnects cleanly while B is still open!
 		cancelD()
 		<-errChD
 		ctxD2, cancelD2 := context.WithCancel(context.Background())
+		defer cancelD2()
 		streamD2 := newMockServerStream(ctxD2)
 		errChD2 := make(chan error, 1)
 		go func() { errChD2 <- server.SyncQueryView(streamD2) }()
 		streamD2.injectViewsRequest(newTestQNView(1, 3, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
 		require.Eventually(t, func() bool { return h.getApplyCalls() == 3 }, time.Second, 5*time.Millisecond)
-		cancelD2()
-		<-errChD2
+
+		// Ordering (b): B2 connects while D2 is already active -> D2 is NOT closed and continues applying!
+		ctxB2, cancelB2 := context.WithCancel(context.Background())
+		defer cancelB2()
+		streamB2 := newMockServerStream(ctxB2)
+		errChB2 := make(chan error, 1)
+		go func() { errChB2 <- server.SyncQueryView(streamB2) }()
+		streamB2.injectViewsRequest(newTestQNView(1, 4, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+		require.Eventually(t, func() bool { return h.getApplyCalls() == 4 }, time.Second, 5*time.Millisecond)
+
+		streamD2.injectViewsRequest(newTestQNView(1, 5, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+		require.Eventually(t, func() bool { return h.getApplyCalls() == 5 }, time.Second, 5*time.Millisecond)
+		mu.Lock()
+		require.Equal(t, []int64{1, 2, 3, 4, 5}, applied)
+		mu.Unlock()
+
+		// Ordering (c): Empty snapshot (45, false, false) revokes ALL legacy streams (B, D2, B2) at once!
+		ownerMu.Lock()
+		liveEpoch, supportsEpoch, hasOwner = 45, false, false
+		ownerMu.Unlock()
+		server.AdvanceObservedCoord(45, false, false)
+
+		streamB.injectViewsRequest(newTestQNView(1, 6, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+		require.Equal(t, codes.Aborted, grpcstatus.Code(<-errChB))
+		streamD2.injectViewsRequest(newTestQNView(1, 7, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+		require.Equal(t, codes.Aborted, grpcstatus.Code(<-errChD2))
+		streamB2.injectViewsRequest(newTestQNView(1, 8, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+		require.Equal(t, codes.Aborted, grpcstatus.Code(<-errChB2))
+		require.Equal(t, 5, h.getApplyCalls())
+
+		// Upgraded C (50, 1) connects as the sole fenced stream and applies cleanly.
+		ctxC, cancelC := context.WithCancel(withStreamID(50, 1))
+		streamC := newMockServerStream(ctxC)
+		errChC := make(chan error, 1)
+		go func() { errChC <- server.SyncQueryView(streamC) }()
+		streamC.injectViewsRequest(newTestQNView(1, 9, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
+		require.Eventually(t, func() bool { return h.getApplyCalls() == 6 }, time.Second, 5*time.Millisecond)
+		cancelC()
+		<-errChC
 	})
 
 	t.Run("paused_legacy_open_and_active_stream_revoked_before_upgraded_C_connects", func(t *testing.T) {
@@ -932,22 +976,22 @@ func TestViewSyncServer_DualLegacyNonPreemptionAndFloorAdvancement(t *testing.T)
 		// Zero-epoch AdvanceObservedCoord MUST be a strict no-op while C is active:
 		// activeStreamGen, activeClose, maxStreamSeq, and maxCoordEpoch stay unchanged
 		// and stream C continues applying views.
-		server.applyMu.Lock()
+		server.stateMu.Lock()
 		genBefore := server.activeStreamGen
 		closeBefore := server.activeClose
 		seqBefore := server.maxStreamSeq
 		epochBefore := server.maxCoordEpoch
-		server.applyMu.Unlock()
+		server.stateMu.Unlock()
 
 		server.AdvanceObservedCoord(0, false, false)
 		server.AdvanceObservedCoord(0, true, true)
 
-		server.applyMu.Lock()
+		server.stateMu.Lock()
 		require.Equal(t, genBefore, server.activeStreamGen)
 		require.Equal(t, closeBefore, server.activeClose)
 		require.Equal(t, seqBefore, server.maxStreamSeq)
 		require.Equal(t, epochBefore, server.maxCoordEpoch)
-		server.applyMu.Unlock()
+		server.stateMu.Unlock()
 
 		streamC.injectViewsRequest(newTestQNView(1, 4, viewpb.QueryViewState_QueryViewStatePreparing).IntoProto())
 		require.Eventually(t, func() bool { return h.getApplyCalls() == 3 }, time.Second, 5*time.Millisecond)
