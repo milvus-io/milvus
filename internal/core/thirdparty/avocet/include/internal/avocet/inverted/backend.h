@@ -4,9 +4,7 @@
 #pragma once
 
 #include <atomic>
-#include <cstdint>
 #include <memory>
-#include <optional>
 #include <string>
 
 #include "avocet/inverted/component.h"
@@ -15,40 +13,6 @@
 namespace avocet::inverted {
 template <ScalarKey Key>
 class BuildSerializer;
-
-/** @brief The ranges available to an inverted backend. */
-struct Components {
-    internal::FileRange index_directory;
-    internal::FileRange dictionary;
-    internal::FileRange postings;
-
-    // Required exactly when the directory declares positions, even if empty.
-    std::optional<internal::FileRange> positions;
-    // The inverted family handles validity before backend dispatch.
-    std::optional<internal::FileRange> validity = std::nullopt;
-};
-
-struct IndexInfo {
-    uint64_t row_count;
-    internal::ComponentFormat dictionary_format;
-    internal::ComponentFormat posting_format;
-    // Absence means no positions, including for empty indexes.
-    std::optional<internal::ComponentFormat> position_format;
-    // Zero indicates a built-in directory. Envelopes have positive versions.
-    uint32_t envelope_version = 0;
-};
-
-/** @brief Facts about the serialized components, in plaintext bytes.
- * An absent position format requires zero position bytes. The inverted
- * family accounts for the validity bitmap separately.
- */
-struct ComponentStats {
-    IndexInfo info;
-    uint64_t directory_bytes;
-    uint64_t dictionary_bytes;
-    uint64_t posting_bytes;
-    uint64_t position_bytes = 0;
-};
 
 /** @brief An inverted-index component composition and its execution workflow.
  * Owns component compatibility, KV validation and build/open/query orchestration.

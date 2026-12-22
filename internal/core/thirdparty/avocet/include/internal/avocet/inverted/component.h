@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 #include "avocet/component.h"
 
@@ -19,5 +20,54 @@ enum class ComponentKind : uint8_t {
 };
 
 using ComponentWriter = internal::ComponentWriter<ComponentKind>;
+
+/** @brief The ranges available to an inverted backend. */
+struct Components {
+    internal::FileRange index_directory;
+    internal::FileRange dictionary;
+    internal::FileRange postings;
+
+    // Required exactly when the directory declares positions, even if empty.
+    std::optional<internal::FileRange> positions;
+    // The inverted family handles validity before backend dispatch.
+    std::optional<internal::FileRange> validity = std::nullopt;
+};
+
+struct IndexInfo {
+    uint64_t row_count;
+    internal::ComponentFormat dictionary_format;
+    internal::ComponentFormat posting_format;
+    // Absence means no positions, including for empty indexes.
+    std::optional<internal::ComponentFormat> position_format;
+    // Zero indicates a built-in directory. Envelopes have positive versions.
+    uint32_t envelope_version = 0;
+
+    bool
+    Valid() const noexcept {
+        return row_count <= (uint64_t{1} << 32) && dictionary_format.Valid() &&
+               posting_format.Valid() &&
+               (!position_format || position_format->Valid());
+    }
+};
+
+/** @brief Facts about the serialized components, in plaintext bytes.
+ * An absent position format requires zero position bytes. The inverted
+ * family accounts for the validity bitmap separately.
+ */
+struct ComponentStats {
+    IndexInfo info;
+    uint64_t directory_bytes;
+    uint64_t dictionary_bytes;
+    uint64_t posting_bytes;
+    uint64_t position_bytes = 0;
+
+    bool
+    Valid() const noexcept {
+        return info.Valid() && directory_bytes &&
+               directory_bytes <= INT64_MAX && dictionary_bytes <= INT64_MAX &&
+               posting_bytes <= INT64_MAX && position_bytes <= INT64_MAX &&
+               (info.position_format || position_bytes == 0);
+    }
+};
 
 }  // namespace avocet::inverted

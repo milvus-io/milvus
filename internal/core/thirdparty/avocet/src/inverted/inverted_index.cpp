@@ -362,19 +362,6 @@ KeyName() {
     return "int64";
 }
 
-bool
-ValidStats(const inverted::ComponentStats& stats) {
-    const auto& info = stats.info;
-    return info.row_count <= (uint64_t{1} << 32) && stats.directory_bytes &&
-           stats.directory_bytes <= INT64_MAX &&
-           stats.dictionary_bytes <= INT64_MAX &&
-           stats.posting_bytes <= INT64_MAX &&
-           stats.position_bytes <= INT64_MAX &&
-           info.dictionary_format.Valid() && info.posting_format.Valid() &&
-           (info.position_format ? info.position_format->Valid()
-                                 : stats.position_bytes == 0);
-}
-
 inverted::ComponentStats
 ReadStats(const Properties& m) {
     Family(m);
@@ -396,7 +383,7 @@ ReadStats(const Properties& m) {
         stats.info.position_format = internal::ComponentFormat{
             Required(m, "avocet.position"),
             Number<uint32_t>(m, "avocet.position_version")};
-    if (!ValidStats(stats))
+    if (!stats.Valid())
         InvalidMetadata();
     return stats;
 }
@@ -463,7 +450,7 @@ Properties
 BuildSerializer<Key>::Metadata(bool encrypted) const {
     const auto stats = built_.Describe();
     const auto& info = stats.info;
-    if (!ValidStats(stats) ||
+    if (!stats.Valid() ||
         (built_.validity_ &&
          built_.validity_->View().RowCount() != info.row_count))
         InvalidState("Invalid Avocet build metadata");

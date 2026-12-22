@@ -159,10 +159,16 @@ to build, open and query an inverted index. The `inverted_backend` option
 selects an implementation provided by the library. Applications cannot add
 implementations through the public API.
 
-The inverted family owns its [component layout](../../../internal/core/thirdparty/avocet/include/internal/avocet/inverted/component.h).
-Its encoder supplies a stream for each component. The decoder resolves
-offsets and supplies bounded plaintext ranges. Other index families can use
-the same single-file API with their own layouts.
+Each index family defines its component kinds and how they fit together.
+The [shared types](../../../internal/core/thirdparty/avocet/include/internal/avocet/component.h)
+describe byte ranges, format IDs and versions. The
+[writer](../../../internal/core/thirdparty/avocet/include/internal/avocet/component_writer.h)
+uses the family's enum so a writer accepts only that family's component kinds.
+
+The [inverted layout](../../../internal/core/thirdparty/avocet/include/internal/avocet/inverted/component.h)
+requires a directory, dictionary and postings. Positions and row validity
+are optional. The encoder supplies a stream for each component. The decoder
+resolves offsets and supplies bounded plaintext ranges.
 
 In-tree implementations provide an [`inverted::Backend<Key>`](../../../internal/core/thirdparty/avocet/include/internal/avocet/inverted/backend.h).
 The application archive contains backend lookup. Only in-tree backends and
@@ -187,9 +193,10 @@ bitmap from builder to result to index and verifies the row count.
 
 The default count hook returns `Unsupported`. The asynchronous hooks call
 their synchronous counterparts unless the backend overrides them.
-Backends use `inverted::IndexInfo` to check formats and
-`inverted::ComponentStats` to describe the serialized sizes. These declarations live with the
-[backend interface](../../../internal/core/thirdparty/avocet/include/internal/avocet/inverted/backend.h).
+Backends check the combination of format IDs and versions in
+`inverted::IndexInfo` and report serialized sizes in `inverted::ComponentStats`.
+A position format records support for positions even when the component
+contains zero bytes.
 
 Implement `Describe` on the result to persist the index. To support admission
 from the returned metadata, implement `EstimateResources` on the backend. The

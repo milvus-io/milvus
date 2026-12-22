@@ -5,7 +5,7 @@
 
 #include "avocet/index_file.h"
 #include "avocet/config.h"
-#include "avocet/inverted/backend.h"
+#include "avocet/inverted/component.h"
 #include "folly/Function.h"
 #include "folly/coro/Task.h"
 
