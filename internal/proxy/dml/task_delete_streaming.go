@@ -15,6 +15,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+type deleteWaveItem struct {
+	msg     message.MutableMessage
+	offsets []int
+	rows    int64
+}
+
 // Execute is a function to delete task by streaming service
 // we only overwrite the Execute function
 func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
@@ -28,9 +34,12 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 	dt.tr = timerecord.NewTimeRecorder(fmt.Sprintf("proxy execute delete %d", dt.ID()))
 
 	rows := &splitWriteRows{}
-	var routeRetry splitRouteRetry
+	routeRetry := newSplitRouteRetry(dt.routeUpdateTS)
+	var maxTS uint64
+	var committedRows int64
+	committedAny := false
 	for {
-		result, numRows, err := packDeleteMessages(
+		result, _, err := packDeleteMessages(
 			ctx, dt.primaryKeys,
 			dt.vChannels, dt.idAllocator,
 			dt.ts, dt.collectionID,
@@ -48,8 +57,8 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 			ez = hookutil.GetEzByCollProperties(dt.schema.CollectionSchema.GetProperties(), dt.collectionID).AsMessageConfig()
 		}
 
-		var msgs []message.MutableMessage
-		for _, deleteMsg := range result {
+		items := make([]deleteWaveItem, 0, len(result))
+		for idx, deleteMsg := range result {
 			target := dt.writeRoute.Target(deleteMsg.GetShardName())
 			header := &message.DeleteMessageHeader{
 				CollectionId: dt.collectionID,
@@ -73,7 +82,15 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 			if err != nil {
 				return err
 			}
-			msgs = append(msgs, msg)
+			var offsets []int
+			if idx < len(rows.messages) {
+				offsets = rows.messages[idx]
+			}
+			items = append(items, deleteWaveItem{
+				msg:     msg,
+				offsets: offsets,
+				rows:    deleteMsg.NumRows,
+			})
 		}
 
 		mlog.Debug(ctx, "send delete request to virtual channels",
@@ -83,30 +100,85 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 			mlog.Int64("taskID", dt.ID()),
 			mlog.Duration("prepare duration", dt.tr.RecordSpan()))
 
-		resp := streaming.WAL().AppendMessages(ctx, msgs...)
-		refused, err := splitRejections(msgs, resp)
-		if err != nil {
-			mlog.Warn(ctx, "append messages to wal failed", mlog.Err(err))
-			return err
+		waves := splitDeleteItemsIntoWaves(items)
+		needSplitRetry := false
+		for waveIdx, wave := range waves {
+			waveMsgs := make([]message.MutableMessage, len(wave))
+			for j, item := range wave {
+				waveMsgs[j] = item.msg
+			}
+			resp := streaming.WAL().AppendMessages(ctx, waveMsgs...)
+			refused, appendErr := splitRejections(waveMsgs, resp)
+			if appendErr != nil {
+				mlog.Warn(ctx, "append messages to wal failed", mlog.Int("wave", waveIdx), mlog.Err(appendErr))
+				if (waveIdx > 0 || committedAny) && merr.IsRetryableErr(appendErr) {
+					// Earlier waves are already persisted; project retryable errors to
+					// non-retriable ErrServiceWriteOutcomeUnknown so SDK interceptors do
+					// not silently replay the entire Delete request.
+					return merr.Wrapf(merr.ErrServiceWriteOutcomeUnknown, "delete wave=%d failed after earlier waves committed", waveIdx)
+				}
+				return appendErr
+			}
+			if len(refused) == 0 {
+				maxTS = max(maxTS, resp.MaxTimeTick())
+				for _, item := range wave {
+					committedRows += item.rows
+				}
+				committedAny = true
+				continue
+			}
+			var retrySlices [][]int
+			for j, item := range wave {
+				if refused[item.msg.VChannel()] {
+					retrySlices = append(retrySlices, item.offsets)
+				} else {
+					committedRows += item.rows
+					committedAny = true
+					if resp.Responses[j].AppendResult != nil {
+						maxTS = max(maxTS, resp.Responses[j].AppendResult.TimeTick)
+					}
+				}
+			}
+			for _, laterWave := range waves[waveIdx+1:] {
+				for _, item := range laterWave {
+					retrySlices = append(retrySlices, item.offsets)
+				}
+			}
+			rows.retryOffsets(retrySlices...)
+			needSplitRetry = true
+			break
 		}
-		dt.sessionTS = max(dt.sessionTS, resp.MaxTimeTick())
-		if len(refused) == 0 {
-			dt.count += numRows
+		if !needSplitRetry {
+			dt.sessionTS = max(dt.sessionTS, maxTS)
+			dt.count += committedRows
 			return nil
 		}
-		for ch, offsets := range rows.sent {
-			if !refused[ch] {
-				dt.count += int64(len(offsets))
-			}
-		}
-		rows.retry(refused)
 		info, err := routeRetry.refresh(ctx, dt.GetMetaCache(), dt.collectionID)
 		if err != nil {
 			return err
 		}
 		dt.writeRoute = info.WriteRoute
+		dt.routeUpdateTS = info.UpdateTimestamp
 		dt.vChannels = dt.writeRoute.ChannelNames(info.VChannels)
 	}
+}
+
+func splitDeleteItemsIntoWaves(items []deleteWaveItem) [][]deleteWaveItem {
+	if len(items) == 0 {
+		return nil
+	}
+	vchannelWave := make(map[string]int, len(items))
+	var waves [][]deleteWaveItem
+	for _, item := range items {
+		vc := item.msg.VChannel()
+		waveIdx := vchannelWave[vc]
+		vchannelWave[vc] = waveIdx + 1
+		if waveIdx == len(waves) {
+			waves = append(waves, nil)
+		}
+		waves[waveIdx] = append(waves[waveIdx], item)
+	}
+	return waves
 }
 
 // splitMessagesIntoWaves partitions msgs into sequential waves where each wave

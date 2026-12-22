@@ -240,7 +240,7 @@ func (node *Proxy) Register() error {
 
 // initSession initialize the session of Proxy.
 func (node *Proxy) initSession() error {
-	node.session = sessionutil.NewSession(node.ctx)
+	node.session = sessionutil.NewSession(node.ctx, sessionutil.WithShardSplitCapable())
 	if node.session == nil {
 		return merr.WrapErrServiceNotReadyMsg("new session failed, maybe etcd cannot be connected")
 	}

@@ -24,13 +24,22 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 )
 
 func TestDescribePreparingSplitPhysicalAndLogicalOwners(t *testing.T) {
-	c := &model.Collection{VirtualChannelNames: []string{"s", "u", "a", "b"}, PhysicalChannelNames: []string{"ps", "pu", "pa", "pb"}, ShardModulus: 4, NextVChannelIndex: 4, PublishedShardTopology: &etcdpb.PublishedShardTopology{ReadShardEpoch: 1, ReadVchannels: []string{"s", "u"}}, ShardInfos: map[string]*model.ShardInfo{
-		"s": {State: etcdpb.ShardState_ShardSplitSourcePreparing, LastTruncateTimeTick: 10}, "u": {Residues: []uint32{1, 3}}, "a": {State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVChannel: "s", Residues: []uint32{2}}, "b": {State: etcdpb.ShardState_ShardSplitTargetPreparing, PhysicalWriteVChannel: "s", Residues: []uint32{0}},
-	}}
+	c := &model.Collection{
+		VirtualChannelNames:  []string{"s", "u", "a", "b"},
+		PhysicalChannelNames: []string{"ps", "pu", "pa", "pb"},
+		ShardModulus:         4,
+		ShardInfos: map[string]*model.ShardInfo{
+			"s": {State: etcdpb.ShardState_ShardSplitSourcePreparing, LastTruncateTimeTick: 10},
+			"u": {Residues: []uint32{1, 3}},
+			"a": {State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{2}},
+			"b": {State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}},
+		},
+	}
 	result := &milvuspb.DescribeCollectionResponse{Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{Name: "key", IsPrimaryKey: true}}}}
 	publicSplitPlacement(c, result)
 	require.Equal(t, []string{"s", "u"}, result.VirtualChannelNames)
@@ -42,7 +51,7 @@ func TestDescribePreparingSplitPhysicalAndLogicalOwners(t *testing.T) {
 	require.Equal(t, []uint64{1, 3}, result.ShardInfos[1].GetHashRouting().Buckets)
 	image := splitImage(c)
 	require.Equal(t, c.VirtualChannelNames, image.VirtualChannelNames)
-	require.Equal(t, "s", image.ShardInfos[2].GetPhysicalWriteVchannel())
-	require.Equal(t, c.PublishedShardTopology.GetReadVchannels(), image.GetPublishedShardTopology().GetReadVchannels())
+	require.Equal(t, []string{"s", "u"}, routing.PublishedReadVChannels(image.GetVirtualChannelNames(), image.GetShardInfos()))
+	require.Zero(t, routing.PublishedReadShardEpoch(image.GetShardInfos()))
 	require.Nil(t, splitImage(&model.Collection{}))
 }

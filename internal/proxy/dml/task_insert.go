@@ -29,8 +29,7 @@ import (
 )
 
 type InsertTask struct {
-	generatedPK *schemapb.FieldSchema
-	writeRoute  *routing.WriteRoute
+	writeRoute *routing.WriteRoute
 	baseTask
 	// req *milvuspb.InsertRequest
 	Condition
@@ -45,6 +44,7 @@ type InsertTask struct {
 	schema          *schemapb.CollectionSchema
 	partitionKeys   *schemapb.FieldData
 	schemaTimestamp uint64
+	routeUpdateTS   uint64
 	collectionID    int64
 	schemaVersion   int32
 
@@ -235,6 +235,7 @@ func (it *InsertTask) PreExecute(ctx context.Context) error {
 		return err
 	}
 	it.writeRoute = colInfo.WriteRoute
+	it.routeUpdateTS = colInfo.UpdateTimestamp
 	it.vChannels = colInfo.VChannels
 	it.schema = schema.CollectionSchema
 	it.schemaVersion = schema.Version
