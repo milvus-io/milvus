@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"testing"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -56,6 +57,10 @@ type rawDataCampaign struct {
 
 // prepareRawDataCollection creates a collection that can accept more batches.
 func (s *rawDataSuite) prepareRawDataCollection(ctx context.Context, c rawDataCampaign) *milvuspb.DescribeCollectionResponse {
+	return s.prepareRawDataCollectionFor(ctx, s.T(), c)
+}
+
+func (s *rawDataSuite) prepareRawDataCollectionFor(ctx context.Context, owner *testing.T, c rawDataCampaign) *milvuspb.DescribeCollectionResponse {
 	collection := "cmek_raw_" + c.name + "_" + funcutil.GenRandomStr()
 	shardsNum := c.shardsNum
 	if shardsNum == 0 {
@@ -69,7 +74,7 @@ func (s *rawDataSuite) prepareRawDataCollection(ctx context.Context, c rawDataCa
 	})
 	s.Require().NoError(merr.CheckRPCCall(status, err))
 	dbName := s.dbName
-	s.T().Cleanup(func() { s.cleanupRawCollectionInDB(dbName, collection) })
+	owner.Cleanup(func() { s.cleanupRawCollectionInDB(dbName, collection) })
 	description, err := s.Cluster.MilvusClient.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{DbName: s.dbName, CollectionName: collection})
 	s.Require().NoError(merr.CheckRPCCall(description, err))
 	expectedEZ := ""

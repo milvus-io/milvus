@@ -16,7 +16,7 @@ go test -race -tags dynamic,test -gcflags="all=-N -l" -count=1 -v \
   ./tests/integration/cmek -run '^TestKeyPropagation' -timeout 90m
 ```
 
-Use an entry point from the tables below to narrow `-run`, for example `'^TestKeyPropagationImport$'`. The build tags and compiler flags also apply to focused runs. `make integration-test-cmek` builds the fixtures and runs the entire CMEK package through the integration-test runner.
+Use an entry point from the tables below to narrow `-run`, for example `'^TestWoodpeckerAtRest$'`. The build tags and compiler flags also apply to focused runs. `make integration-test-cmek` builds the fixtures and runs the entire CMEK package through the integration-test runner.
 
 ## IT entry points
 
@@ -26,7 +26,7 @@ Use an entry point from the tables below to narrow `-run`, for example `'^TestKe
 | `raw_data_v2_test.go` | `TestRawDataV2Suite` | Scalar, vector and StructArray raw data in Storage V2: inspect every binlog-referenced Parquet object, then release/reload and check actual values. |
 | `raw_data_v3_test.go` | `TestRawDataV3Suite` | Non-TEXT scalar, vector and StructArray raw data in Storage V3: inspect every manifest-referenced Parquet object, verify loaded manifest identities, then check actual values after release/reload. The scalar case also verifies correct, missing and wrong keys on one real object. |
 | `raw_data_v3_consumer_test.go` | `TestRawDataV3ConsumerSuite` | Uses encrypted V3 manifests as real HNSW build inputs, physical index files, loaded build identity, and query/search results. |
-| `scalar_index_v2_test.go` | `TestScalarIndexV2Campaign` | STL_SORT (including Timestamptz), Trie, BITMAP (including ARRAY), HYBRID, INVERTED, NGRAM, RTREE and TextMatch artifacts under scalar engine version 2 and legacy IndexData format V2. |
+| `scalar_index_v2_test.go` | `TestScalarIndexV2Campaign` | STL_SORT, Trie, BITMAP, HYBRID, INVERTED, NGRAM, RTREE and TextMatch artifacts under scalar engine version 2 and legacy IndexData format V2. |
 | `scalar_index_v3_test.go` | `TestScalarIndexV3Campaign` | The same scalar families under scalar engine version 3 and packed index artifact format V3, including object checks and query results after reload. |
 | `scalar_index_fmindex_v3_test.go` | `TestScalarIndexFMINDEXCampaign` | FMINDEX under scalar engine version 5 and packed artifact format V3. Its cost-ratio setting makes the small fixture's LIKE query use FMINDEX. |
 | `vector_index_test.go` | `TestVectorIndexV2Suite` | HNSW index artifacts produced from Storage V2 raw data, using vector engine version 8 and IndexData format V2. Verify all index objects, actual loaded index identities and the deterministic search result. |
@@ -35,13 +35,15 @@ Segment Storage Version, index engine version and index artifact format are sepa
 
 ## Woodpecker at rest
 
-The test reads persisted entries from every segment of the single-shard collection’s physical log through the Woodpecker disk codec. It requires a manual flush record for the collection after the DML. It splits the plaintext header trailer from each framed body, checks the envelope and key identity, and decodes the body independently. Insert and Upsert use V2 rows. Upsert carries its own delete effects. The encrypted and plaintext databases share a cluster. Fault injection selects the encryptor by collection across roles.
+The test reads persisted entries from every segment of the single-shard collection's physical log through the Woodpecker disk codec. It checks the envelope and key identity, decodes each body independently, and verifies the deleted keys and both effects of Upsert. A manual flush record for the collection bounds the scan. The encrypted and plaintext databases share a cluster. Fault injection selects the encryptor by collection across roles.
 
 ## Key propagation
 
 Key propagation tests cover two behaviors: each business path receives the key/context needed for its actual reads and writes, and an encrypted target cannot write when its writer key is unavailable.
 
 Each case uses an isolated target database/EZ. Import shares one read-only source backup and cluster per protocol and source encryption mode. Each target has its own collection, job and fault lifetime. Background-task scenarios replace the DataNode after preparing their inputs, so encrypted requests must register their keys in a fresh process. Fixture observations check both Go key receipt and C++ context registration there. Task IDs and segment/build metadata identify the resulting objects; object inspection and release/load query or search results verify those same outputs.
+
+Where `TestKeyPropagationImport` is enabled, `-run '^TestKeyPropagationImport$/^protocol3$/^source=true$/^target=true$/^fault=reshard$/^TestBackup$'` selects a single case. Testify applies `-testify.m` to `TestBackup`. Each group starts its cluster and creates its backup only when the first selected method runs.
 
 Import V2 and encrypted-target V3 replace the DataNode between stages. For encrypted targets, the fixture blocks the next stage's key lookup until the new DataNode is ready. V3 with a plaintext target uses one cold DataNode per job because only reshard reads the source and no stage needs a target key.
 
@@ -79,13 +81,14 @@ The fixture protocol and physical-format inspectors are shared with the other CM
 | File | Responsibility |
 | --- | --- |
 | `raw_data_suite_test.go` | Shared V2/V3 MiniCluster setup, flushed-segment metadata, loaded fields and absence of physical vector indexes. |
-| `raw_data_values_test.go` | Write compact nullable columns and a defaulted score. Check validity bits, empty strings and arrays, explicit zero, defaults, and ordinary values after V2/V3 reload. |
 | `raw_data_campaign_test.go` | Shared scalar/vector/StructArray schemas, deterministic data, collection preparation, server-assigned field IDs, flush and exact query/search assertions. Its vector-data helper is also used by the vector-index suite. |
 | `scalar_index_fixture_test.go` | Shared scalar-index cluster lifecycle and `runCell` flow: create, insert, flush, build/locate/inspect index objects, release/reload and query. It also currently owns package-wide `TestMain`, temporary cipher configuration and fixture plugin-path resolution used by all CMEK suites. |
 | `scalar_index_oracle_test.go` | Scalar-index test inputs, index parameters, query predicates and expected IDs/counts for each family. `assertOracle` compares Milvus query results with those expectations. |
 | `fixture_keys_test.go` | Independently authenticate fixture EDEKs and derive DEKs for Parquet and Woodpecker payloads. |
 
-Raw-data format campaigns set `common.storage.enableGrowingSourceFlush=false` and disable compaction before starting the cluster; propagation scenarios enable the required task explicitly. On master, ordinary flush persists WAL SegmentView data through PackWriter and chooses BulkPackWriterV2 or BulkPackWriterV3 using the Segment Storage Version. Each campaign inspects every object reported by its completed flush, releases/reloads the collection, and verifies the loaded Segment identities. The old QueryNode growing-source writer and its dedicated batch/recovery tests are excluded from this PR.
+Raw-data format campaigns disable compaction before starting the cluster; propagation scenarios enable the required task explicitly. On master, ordinary flush persists WAL SegmentView data through PackWriter and chooses BulkPackWriterV2 or BulkPackWriterV3 using the Segment Storage Version. Each campaign inspects every object reported by its completed flush, releases/reloads the collection, and verifies the loaded Segment identities. The old QueryNode growing-source writer and its dedicated batch/recovery tests are excluded from this PR.
+
+The raw-data campaigns set `common.storage.enableGrowingSourceFlush=false`. `raw_data_values_test.go` checks NULL, empty strings and arrays, explicit zero, defaults and ordinary values after reload in both storage versions. Both scalar-index campaigns also check ARRAY membership with BITMAP and Timestamptz ranges with STL_SORT.
 
 The V3 scalar scenario uses one nonempty Parquet object for the format's key baseline. An independent Arrow Go reader fully reads its known payload with the correct fixture-derived key, rejects missing decryption configuration and rejects a legal-length wrong key. All three modes use the same bytes and a fresh reader.
 

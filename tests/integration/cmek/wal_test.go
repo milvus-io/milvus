@@ -77,7 +77,7 @@ func (s *walAtRestSuite) TestDML() {
 	defer func() { s.dbName, s.ezID = db, ez }()
 	s.Run("encrypted", s.checkWAL)
 	s.Run("plaintext", func() {
-		s.dbName, s.ezID = s.propagationDatabase(s.Cluster.GetContext(), false)
+		s.dbName, s.ezID = s.propagationDatabase(s.Cluster.GetContext(), s.T(), false)
 		s.checkWAL()
 	})
 }

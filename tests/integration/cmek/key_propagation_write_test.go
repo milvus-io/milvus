@@ -23,6 +23,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"testing"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -195,8 +196,13 @@ type propagationImportSuite struct {
 	sourceEncrypted bool
 }
 
-func (s *propagationImportSuite) SetupSuite() {
-	s.fixture.dir = s.T().TempDir()
+func (s *propagationImportSuite) setupImport(group *testing.T) {
+	s.fixture.dir = group.TempDir()
+	group.Cleanup(func() {
+		if s.Cluster != nil {
+			s.TearDownSuite()
+		}
+	})
 	s.WithMilvusConfig("MILVUS_CMEK_FIXTURE_CONTROL", s.fixture.dir)
 	s.WithMilvusConfig("dataCoord.import.enableImportV3", strconv.FormatBool(s.protocol == 3))
 	s.WithMilvusConfig("dataCoord.compaction.bumpSchemaVersion.enabled", "true")
@@ -212,7 +218,7 @@ func (s *propagationImportSuite) SetupSuite() {
 	s.setupRawData(2) // backup input is a real packed-binlog collection
 }
 
-func (s *rawDataSuite) propagationDatabase(ctx context.Context, encrypted bool) (string, int64) {
+func (s *rawDataSuite) propagationDatabase(ctx context.Context, owner *testing.T, encrypted bool) (string, int64) {
 	name := "propagation_" + funcutil.GenRandomStr()
 	var properties []*commonpb.KeyValuePair
 	if encrypted {
@@ -223,7 +229,7 @@ func (s *rawDataSuite) propagationDatabase(ctx context.Context, encrypted bool) 
 	}
 	status, err := s.Cluster.MilvusClient.CreateDatabase(ctx, &milvuspb.CreateDatabaseRequest{DbName: name, Properties: properties})
 	s.Require().NoError(merr.CheckRPCCall(status, err))
-	s.T().Cleanup(func() {
+	owner.Cleanup(func() {
 		status, err := s.Cluster.MilvusClient.DropDatabase(context.Background(), &milvuspb.DropDatabaseRequest{DbName: name})
 		s.NoError(merr.CheckRPCCall(status, err))
 	})
@@ -289,14 +295,29 @@ type importBackup struct {
 	expected           map[int64]consumerRow
 }
 
-func (s *propagationImportSuite) runBackups() {
+func prepareImportBackup(group, first *testing.T, protocol int, sourceEncrypted bool) importTarget {
+	// Report setup failures on the running leaf, but keep the source database,
+	// collection and cluster alive until all selected siblings finish.
+	s := &propagationImportSuite{protocol: protocol, sourceEncrypted: sourceEncrypted}
+	s.SetT(first)
+	defer s.SetT(group)
+	s.setupImport(group)
+	backup := s.makeBackup(group)
+	return func(t *testing.T, encrypted bool, stage string) {
+		s.SetT(t)
+		t.Cleanup(func() { s.SetT(group) })
+		s.importBackup(backup, encrypted, stage)
+	}
+}
+
+func (s *propagationImportSuite) makeBackup(group *testing.T) importBackup {
 	ctx, cancel := context.WithTimeout(s.Cluster.GetContext(), 9*time.Minute)
 	defer cancel()
 	originalDB, originalEZ := s.dbName, s.ezID
 	defer func() { s.dbName, s.ezID = originalDB, originalEZ }()
-	s.dbName, s.ezID = s.propagationDatabase(ctx, s.sourceEncrypted)
+	s.dbName, s.ezID = s.propagationDatabase(ctx, group, s.sourceEncrypted)
 	sourceDB, sourceEZ := s.dbName, s.ezID
-	source := s.prepareRawDataCollection(ctx, consumerCampaign("source"))
+	source := s.prepareRawDataCollectionFor(ctx, group, consumerCampaign("source"))
 	fields, expected := consumerBatch(0, 128, 1)
 	s.insertRawDataBatch(ctx, source, fields, len(expected))
 	sourceSegments := s.flushConsumerCollection(ctx, source)
@@ -314,21 +335,7 @@ func (s *propagationImportSuite) runBackups() {
 		files = append(files, &internalpb.ImportFile{Paths: []string{path.Join(s.Cluster.RootPath(), "insert_log",
 			strconv.FormatInt(source.GetCollectionID(), 10), strconv.FormatInt(segment.GetPartitionID(), 10), strconv.FormatInt(segment.GetID(), 10))}})
 	}
-	backup := importBackup{collectionID: source.GetCollectionID(), ezID: sourceEZ, files: files, options: options, expected: expected}
-	for _, target := range []bool{false, true} {
-		stages := []string{"none"}
-		if target {
-			stages = append(stages, "preimport", "import")
-			if s.protocol == 3 {
-				stages = append(stages, "reshard")
-			}
-		}
-		for _, stage := range stages {
-			s.Run(fmt.Sprintf("target=%t/fault=%s/TestBackup", target, stage), func() {
-				s.importBackup(backup, target, stage)
-			})
-		}
-	}
+	return importBackup{collectionID: source.GetCollectionID(), ezID: sourceEZ, files: files, options: options, expected: expected}
 }
 
 func (s *propagationImportSuite) importBackup(backup importBackup, targetEncrypted bool, faultStage string) {
@@ -337,7 +344,7 @@ func (s *propagationImportSuite) importBackup(backup importBackup, targetEncrypt
 	defer s.fixture.restore(s.T())
 	originalDB, originalEZ := s.dbName, s.ezID
 	defer func() { s.dbName, s.ezID = originalDB, originalEZ }()
-	s.dbName, s.ezID = s.propagationDatabase(ctx, targetEncrypted)
+	s.dbName, s.ezID = s.propagationDatabase(ctx, s.T(), targetEncrypted)
 	target := s.prepareRawDataCollection(ctx, consumerCampaign("target"))
 	collectionID := target.GetCollectionID()
 	nodeID := s.coldDataNode(s.fixture)

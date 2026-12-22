@@ -76,14 +76,54 @@ func TestKeyPropagationFlush(t *testing.T) {
 
 func TestKeyPropagationImport(t *testing.T) {
 	t.Skip("IT introduced by #53450: QueryView adaptation and acceptance deferred to a separate PR")
+	runImportMatrix(t, prepareImportBackup)
+}
+
+type importTarget func(t *testing.T, encrypted bool, stage string)
+
+func runImportMatrix(t *testing.T, prepare func(group, first *testing.T, protocol int, source bool) importTarget) {
 	for _, protocol := range []int{2, 3} {
 		for _, source := range []bool{false, true} {
-			t.Run(fmt.Sprintf("protocol%d/source=%t", protocol, source), func(t *testing.T) {
-				s := &propagationImportSuite{protocol: protocol, sourceEncrypted: source}
-				s.SetT(t)
-				s.SetupSuite()
-				t.Cleanup(s.TearDownSuite)
-				s.runBackups()
+			t.Run(fmt.Sprintf("protocol%d/source=%t", protocol, source), func(group *testing.T) {
+				// Only the first selected TestBackup starts the shared source.
+				// Targets run serially and own their own fault and cleanup state.
+				var run importTarget
+				runImportTargets(group, protocol, func(t *testing.T, encrypted bool, stage string) {
+					if run == nil {
+						run = prepare(group, t, protocol, source)
+					}
+					run(t, encrypted, stage)
+				})
+			})
+		}
+	}
+}
+
+// Keep TestBackup as a real suite method so both -testify.m and the final
+// component of -run select the case before any MiniCluster work.
+type importCaseSuite struct {
+	suite.Suite
+	run       importTarget
+	encrypted bool
+	stage     string
+}
+
+func (s *importCaseSuite) TestBackup() {
+	s.run(s.T(), s.encrypted, s.stage)
+}
+
+func runImportTargets(t *testing.T, protocol int, run importTarget) {
+	for _, target := range []bool{false, true} {
+		stages := []string{"none"}
+		if target {
+			stages = append(stages, "preimport", "import")
+			if protocol == 3 {
+				stages = append(stages, "reshard")
+			}
+		}
+		for _, stage := range stages {
+			t.Run(fmt.Sprintf("target=%t/fault=%s", target, stage), func(t *testing.T) {
+				suite.Run(t, &importCaseSuite{run: run, encrypted: target, stage: stage})
 			})
 		}
 	}
