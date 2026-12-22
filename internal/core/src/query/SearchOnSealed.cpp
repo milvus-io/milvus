@@ -1,3 +1,4 @@
+#include <cmath>
 // Copyright (C) 2019-2020 Zilliz. All rights reserved.
 //
 // Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance
@@ -35,7 +36,9 @@
 #include "knowhere/comp/index_param.h"
 #include "knowhere/dataset.h"
 #include "mmap/ChunkStorage.h"
+#include "monitor/ClusterQueryMetrics.h"
 #include "query/CachedSearchIterator.h"
+#include "query/ClusterQueryBatch.h"
 #include "query/SearchBruteForce.h"
 #include "query/SearchOnSealed.h"
 #include "query/SubSearchResult.h"
@@ -87,7 +90,6 @@ SearchOnSealedIndex(const FieldMeta& field,
 
     auto topK = search_info.topk_;
 
-    auto field_id = search_info.field_id_;
     // Element-nullable VECTOR_ARRAY supports element-level search only; the
     // reader's IdMap returns logical element ids. Embedding-list search is
     // rejected.
@@ -108,6 +110,75 @@ SearchOnSealedIndex(const FieldMeta& field,
                reader.Metric(),
                search_info.metric_type_);
 
+    // Cluster hint fast-path on sealed non-FLAT vector indexes:
+    //   1. Gather only queries that target at least one cluster on this segment (dropping empty-hint
+    //      queries before Knowhere; if all are empty, Scatter empty results with zero index work).
+    //   2. Forward BatchSearchHints directly on the query DataSet; whether to consume or ignore
+    //      intra-segment cluster hints is decided by the index implementation itself.
+    //   3. After search, `batch->Scatter` restores original [0, orig_nq) positions for reducers.
+    int64_t effective_topk = topK;
+    std::optional<ClusterQueryBatch> batch;
+    std::optional<knowhere::BatchSearchHints> scaled_queries;
+    if (const auto& hints = search_info.cluster_search_hints;
+        CanApplyClusterHintsOnSealedIndex(hints,
+                                          search_info,
+                                          field.get_data_type(),
+                                          query_offsets,
+                                          num_queries,
+                                          reader)) {
+        batch.emplace(query_data,
+                      num_queries,
+                      GetDataTypeSize(field.get_data_type(), dim),
+                      hints);
+        const auto ordinary =
+            std::count_if(hints->queries.begin(),
+                          hints->queries.end(),
+                          [](const auto& query) { return !query.has_value(); });
+        milvus::monitor::ObserveClusterLeaf(
+            batch->NQ() - ordinary, num_queries - batch->NQ(), ordinary);
+        num_queries = batch->NQ();
+        if (num_queries == 0) {
+            search_result.total_nq_ = 0;
+            search_result.unity_topK_ = 0;
+            batch->Scatter(search_result, search_info.metric_type_);
+            return;
+        }
+        bool any_unbounded_topk = false;
+        bool mutated_per_query_topk = false;
+        int64_t max_query_topk = 0;
+        for (size_t i = 0; i < hints->queries.size(); ++i) {
+            const auto& q = hints->queries[i];
+            if (!q.has_value() || q->topk == 0) {
+                any_unbounded_topk = true;
+                continue;
+            }
+            int64_t q_topk = static_cast<int64_t>(q->topk);
+            if (search_info.global_refine_enable_ &&
+                search_info.search_topk_ratio_ > 0) {
+                q_topk = static_cast<int64_t>(
+                    std::ceil(search_info.search_topk_ratio_ * q_topk));
+            }
+            if (topK > 0) {
+                q_topk = std::clamp<int64_t>(q_topk, 1, topK);
+            }
+            max_query_topk = std::max(max_query_topk, q_topk);
+            if (static_cast<uint64_t>(q_topk) != q->topk) {
+                if (!mutated_per_query_topk) {
+                    scaled_queries = hints->queries;
+                    mutated_per_query_topk = true;
+                }
+                (*scaled_queries)[i]->topk = static_cast<uint32_t>(q_topk);
+            }
+        }
+        if (!any_unbounded_topk && max_query_topk > 0 &&
+            max_query_topk < topK) {
+            effective_topk = max_query_topk;
+        }
+        query_data = batch->Vectors();
+    } else if (hints) {
+        milvus::monitor::ObserveClusterLeaf(0, 0, num_queries);
+    }
+
     knowhere::DataSetPtr dataset;
     if (query_offsets == nullptr) {
         dataset = knowhere::GenDataSet(num_queries, dim, query_data);
@@ -123,6 +194,11 @@ SearchOnSealedIndex(const FieldMeta& field,
     }
 
     dataset->SetIsSparse(is_sparse);
+    if (batch) {
+        dataset->SetSearchHints(scaled_queries.has_value()
+                                    ? *scaled_queries
+                                    : batch->Hints()->queries);
+    }
 
     // Nullable row mapping lives inside the reader's knowhere IdMap (#50524),
     // so the plan's logical bitset and the result offsets both stay in
@@ -152,16 +228,19 @@ SearchOnSealedIndex(const FieldMeta& field,
                                                       search_bitset,
                                                       reader);
     if (!use_iterator) {
-        reader.Search(dataset,
-                      milvus::exec::ProjectVectorSearchParams(search_info),
-                      search_bitset,
-                      search_result);
+        auto search_params =
+            milvus::exec::ProjectVectorSearchParams(search_info);
+        search_params.topk_ = effective_topk;
+        reader.Search(dataset, search_params, search_bitset, search_result);
     }
     FinalizeVectorSearchOffsets(
         search_result,
         use_iterator ? nullptr : search_info.struct_element_offsets_.get());
     search_result.total_nq_ = num_queries;
-    search_result.unity_topK_ = topK;
+    search_result.unity_topK_ = use_iterator ? topK : effective_topk;
+    if (batch) {
+        batch->Scatter(search_result, search_info.metric_type_);
+    }
     register_vector_search_provider();
 }
 
@@ -181,6 +260,47 @@ SearchOnSealedColumn(const FieldMeta& field,
     if (!bitview.is_bitmap()) {
         ThrowInfo(ErrorCode::InvalidParameter,
                   "raw vector search cannot execute a deferred filter");
+    }
+    if (field.get_data_type() == DataType::VECTOR_ARRAY &&
+        field.is_element_nullable() &&
+        search_info.struct_element_offsets_ == nullptr) {
+        ThrowInfo(NotImplemented,
+                  "embedding list search on element-nullable VECTOR_ARRAY "
+                  "fields is not supported");
+    }
+
+    auto data_type = field.get_data_type();
+    auto element_type = field.get_element_type();
+    // TODO(SPARSE): see todo in PlanImpl.h::PlaceHolder.
+    auto dim =
+        data_type == DataType::VECTOR_SPARSE_U32_F32 ? 0 : field.get_dim();
+
+    // Cluster hint pruning on unindexed sealed L2 segments:
+    // Drop PRUNED_EMPTY queries before brute-force chunk scanning (a sealed L2 segment's
+    // ClusterGroupId is immutable at Shuffle time, so skipping queries whose Head Top-K
+    // never hits this segment's group is exact even before vector index build finishes).
+    std::optional<ClusterQueryBatch> batch;
+    if (const auto& hints = search_info.cluster_search_hints;
+        CanApplyClusterHintsOnSealedColumn(hints,
+                                           search_info,
+                                           data_type,
+                                           query_offsets != nullptr,
+                                           row_count,
+                                           num_queries)) {
+        batch.emplace(
+            query_data, num_queries, GetDataTypeSize(data_type, dim), hints);
+        milvus::monitor::ObserveClusterLeaf(
+            0, num_queries - batch->NQ(), batch->NQ());
+        num_queries = batch->NQ();
+        if (num_queries == 0) {
+            result.total_nq_ = 0;
+            result.unity_topK_ = search_info.topk_;
+            batch->Scatter(result, search_info.metric_type_);
+            return;
+        }
+        query_data = batch->Vectors();
+    } else if (hints) {
+        milvus::monitor::ObserveClusterLeaf(0, 0, num_queries);
     }
     auto register_vector_search_provider = [&] {
         if (!result.allow_filtered_vector_search_ ||
@@ -215,21 +335,6 @@ SearchOnSealedColumn(const FieldMeta& field,
                     filtered_result);
             });
     };
-
-    auto field_id = search_info.field_id_;
-    if (field.get_data_type() == DataType::VECTOR_ARRAY &&
-        field.is_element_nullable() &&
-        search_info.struct_element_offsets_ == nullptr) {
-        ThrowInfo(NotImplemented,
-                  "embedding list search on element-nullable VECTOR_ARRAY "
-                  "fields is not supported");
-    }
-
-    auto data_type = field.get_data_type();
-    auto element_type = field.get_element_type();
-    // TODO(SPARSE): see todo in PlanImpl.h::PlaceHolder.
-    auto dim =
-        data_type == DataType::VECTOR_SPARSE_U32_F32 ? 0 : field.get_dim();
 
     query::dataset::SearchDataset query_dataset{search_info.metric_type_,
                                                 num_queries,
@@ -269,6 +374,9 @@ SearchOnSealedColumn(const FieldMeta& field,
         if (offset_mapping.GetValidCount() == 0) {
             // All vectors are null, return empty result
             FillEmptySearchResult(result, num_queries, search_info.topk_);
+            if (batch) {
+                batch->Scatter(result, search_info.metric_type_);
+            }
             return;
         }
     }
@@ -414,6 +522,9 @@ SearchOnSealedColumn(const FieldMeta& field,
     }
     result.unity_topK_ = query_dataset.topk;
     result.total_nq_ = query_dataset.num_queries;
+    if (batch) {
+        batch->Scatter(result, search_info.metric_type_);
+    }
     register_vector_search_provider();
 }
 

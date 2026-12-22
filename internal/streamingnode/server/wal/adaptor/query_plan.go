@@ -363,7 +363,15 @@ func (w *walAdaptorImpl) buildPlannedQueryForLease(ctx context.Context, req *vie
 			planned.ExecutionSummary = &viewpb.ExecutionSummary{GlobalOptimizer: summary}
 		}
 	}
-	if search := plan.GetLegacySearchRequest(); search != nil && !*skipSearch {
+	if !*skipSearch && readRuntime.RouteClusterSearch(ctx, plan, lease.View) {
+		if planned.ExecutionSummary == nil {
+			planned.ExecutionSummary = &viewpb.ExecutionSummary{}
+		}
+		if planned.ExecutionSummary.GlobalOptimizer == nil {
+			planned.ExecutionSummary.GlobalOptimizer = &viewpb.GlobalOptimizerExecutionSummary{}
+		}
+		planned.ExecutionSummary.GlobalOptimizer.Flags |= 1 << viewpb.GlobalOptimizerExecutionSummary_PrunedByVectorFiltering
+	} else if search := plan.GetLegacySearchRequest(); search != nil && !*skipSearch {
 		planned.ClientOptimizeInfo, err = searchOptimizationInfo(plan, lease.View, readRuntime)
 		if err != nil {
 			return nil, err

@@ -11,14 +11,17 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
+	"github.com/milvus-io/milvus/internal/util/clusterquery"
 	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // Read bindings are process-local and isolate index metadata by load version.
@@ -212,12 +215,16 @@ func (v *viewResources) readRuntime() (*ReadRuntime, bool) {
 	}
 	var schema *readSchema
 	var idf idfOracle
+	var clusterView *clusterquery.PinnedClusterView
 	for _, resource := range v.modules {
 		if binding, ok := resource.(*readSchemaBinding); ok {
 			schema = binding.schema
 		}
 		if oracle, ok := resource.(idfOracle); ok {
 			idf = oracle
+		}
+		if cb, ok := resource.(*clusterViewBinding); ok {
+			clusterView = cb.pinnedView()
 		}
 	}
 	if schema == nil {
@@ -228,6 +235,7 @@ func (v *viewResources) readRuntime() (*ReadRuntime, bool) {
 		schema:       schema,
 		resources:    v,
 		idf:          idf,
+		clusterView:  clusterView,
 	}, true
 }
 
@@ -236,9 +244,10 @@ func (v *viewResources) readRuntime() (*ReadRuntime, bool) {
 type ReadRuntime struct {
 	partitionStats map[int64]*storage.PartitionStatsSnapshot
 	*QueryRuntime
-	schema    *readSchema
-	resources *viewResources
-	idf       idfOracle
+	schema      *readSchema
+	resources   *viewResources
+	idf         idfOracle
+	clusterView *clusterquery.PinnedClusterView
 }
 
 func (r *ReadRuntime) AcquireGrowingSegmentHandles(ctx context.Context, version qviews.DataVersion, partitions []int64) ([]snview.GrowingSegmentHandle, error) {
@@ -317,6 +326,7 @@ func (r *ReadRuntime) GlobalOptimizer() optimizer.GlobalOptimizer {
 		readSchema:        r.schema,
 		indexInfos:        r.schema.indexInfos,
 		partitionStats:    r.partitionStats,
+		clusterView:       r.clusterView,
 		idf:               r.idf,
 		functionRunnerKey: r.schema.functionKey,
 	}
@@ -374,6 +384,66 @@ func (s *readSchema) fieldIndexType(fieldID int64) string {
 		resolved = idxType
 	}
 	return resolved
+}
+
+func (r *ReadRuntime) supportsVectorClusterRouting(fieldID int64) bool {
+	if r == nil || r.schema == nil {
+		return false
+	}
+	foundSupported := false
+	if len(r.schema.indexInfos) > 0 {
+		for _, index := range r.schema.indexInfos {
+			if index == nil || index.GetFieldID() != fieldID {
+				continue
+			}
+			idxType := strings.TrimSpace(common.GetIndexType(index.GetIndexParams()))
+			if idxType == "" {
+				idxType = strings.TrimSpace(common.GetIndexType(index.GetTypeParams()))
+			}
+			if !clusterquery.IsClusterSupportedVectorIndexType(idxType) {
+				return false
+			}
+			foundSupported = true
+		}
+		return foundSupported
+	}
+	if r.schema.collection == nil || r.schema.collection.IndexMeta() == nil {
+		return false
+	}
+	for _, index := range r.schema.collection.IndexMeta().GetIndexMetas() {
+		if index == nil || index.GetFieldID() != fieldID {
+			continue
+		}
+		idxType := strings.TrimSpace(common.GetIndexType(index.GetIndexParams()))
+		if idxType == "" {
+			idxType = strings.TrimSpace(common.GetIndexType(index.GetTypeParams()))
+		}
+		if !clusterquery.IsClusterSupportedVectorIndexType(idxType) {
+			return false
+		}
+		foundSupported = true
+	}
+	return foundSupported
+}
+
+// RouteClusterSearch executes lock-free in-memory Phase-1 Vector Cluster Index routing on the Up ReadRuntime.
+// Returns true if any QueryWorkNode SegmentSelection was pruned because all segments on that node were PRUNED_EMPTY.
+func (r *ReadRuntime) RouteClusterSearch(ctx context.Context, plan *viewpb.QueryPlan, view *viewpb.QueryViewOfShard) bool {
+	if r == nil || r.clusterView == nil || plan == nil || plan.GetLegacySearchRequest() == nil {
+		return false
+	}
+	if !r.supportsVectorClusterRouting(plan.GetLegacySearchRequest().GetFieldId()) {
+		return false
+	}
+	routed, fallback, pruned := clusterquery.RoutePinnedView(ctx, plan, view, r.clusterView)
+	nodeID := paramtable.GetStringNodeID()
+	if routed > 0 {
+		metrics.StreamingNodeClusterHeadScopes.WithLabelValues(nodeID, "routed").Add(float64(routed))
+	}
+	if fallback > 0 {
+		metrics.StreamingNodeClusterHeadScopes.WithLabelValues(nodeID, "fallback").Add(float64(fallback))
+	}
+	return pruned
 }
 
 func (r *ReadRuntime) Schema() *schemapb.CollectionSchema { return r.schema.collection.Schema() }

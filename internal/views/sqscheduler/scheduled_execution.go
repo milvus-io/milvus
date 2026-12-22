@@ -5,6 +5,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -83,5 +84,11 @@ func canBatch(members []*stageTask, next *stageRequest, totalNQ, minNQ, topK int
 			return false
 		}
 	}
-	return true
+	head := members[0]
+	segID := head.request.search.reads.Segments[head.index].Segment.ID()
+	existingReqs := make([]*querypb.SearchRequest, len(members))
+	for i, m := range members {
+		existingReqs[i] = m.request.search.req
+	}
+	return execution.CompatibleSegmentClusterHints(segID, existingReqs, next.search.req)
 }
