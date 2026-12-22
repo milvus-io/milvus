@@ -349,6 +349,7 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
 
             assert self.insert(client, source, deepcopy(rows[128:]))[0]["insert_count"] == 16
             assert self.delete(client, source, ids=sorted(deleted_pks))[0]["delete_count"] == len(deleted_pks)
+            self.flush(client, source)
             s2_uri, s2_meta, s2_segments, s2_objects, s2_deleted = self._capture_snapshot_input(
                 client, source, snapshots[1], store, bucket, db_name
             )
@@ -748,6 +749,7 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
             for partition in ("A", "B"):
                 self._assert_rows(client, source, {r["id"]: r for r in rows[partition]}, partition_names=[partition])
             assert self.delete(client, source, ids=[10], partition_name="A")[0]["delete_count"] == 1
+            self.flush(client, source)
             self.create_snapshot(client, snapshot, source, db_name=db_name, compaction_protection_seconds=3600)
             metadata_uri = self.describe_snapshot(client, snapshot, source, db_name=db_name)[0].s3_location
             metadata, data, deletes, objects = read_snapshot_partition_inventory(
@@ -3470,7 +3472,8 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
             assert self.delete(client, source, ids=sorted(deleted_pks))[0]["delete_count"] == len(deleted_pks)
             if reinserted:
                 assert self.insert(client, source, deepcopy(reinserted))[0]["insert_count"] == len(reinserted)
-            # CreateSnapshot persists earlier L1 and L0 writes at its WAL boundary.
+            # On 3.0, CreateSnapshot does not wait for pending deletes or reinserts.
+            self.flush(client, source)
             uri, _, segments, objects, deleted = self._capture_snapshot_input(
                 client, source, snapshot, store, bucket, db_name, pk_type=pk_type
             )
@@ -3954,6 +3957,7 @@ def _capture_source_with_l0(batch, rows, deleted):
         assert batch.client.insert(source, deepcopy(rows))["insert_count"] == len(rows)
         batch.client.flush(source)
         assert batch.client.delete(source, ids=sorted(deleted))["delete_count"] == len(deleted)
+        batch.client.flush(source)
         uri = batch.snapshot(source)
         _, snapshot = batch.snapshots[-1]
         _, segments, _, captured = read_snapshot_inventory(batch.store, batch.bucket, uri, allow_empty=True)
