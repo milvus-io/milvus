@@ -85,6 +85,18 @@ with one `[]` per anonymous Array item since the last named field. Struct
 children share their parent's outer offsets. Empty domains omit validity and
 keep one zero Array boundary.
 
+Manifest V8 stores an independent VOE group array. Each new group gets
+the next zero-based ordinal and lists its field IDs and files. Names are
+relative to `_voe/` on disk. Opening a manifest resolves them against that
+manifest's own base, including after a segment copy. An empty group retains
+its ordinal and has no files. After retractions the transaction enforces at
+most one active group per field. Resolve streams only for current members.
+
+Data operations leave VOE membership unchanged. Writers must explicitly
+revoke or replace affected fields in the same transaction as the data change.
+Spark backfill revokes coverage for replaced fields even when the row count
+stays the same.
+
 ## Manifest index artifacts
 
 When `dataCoord.index.writeSegmentIndexToManifest` is enabled, new StorageV3
@@ -406,13 +418,18 @@ owns bundle layouts, credentials and relocation.
   inputs and equivalent decoded Avro records make late/repeated writes safe
   under complete-object writes. V6 OCF sync markers may differ across retries;
   worker cleanup never deletes these target objects.
-- Source keys are complete keys. Preserve native relative data/LOB layout when
+- Source keys are complete keys. Preserve native relative data/VOE/LOB layout when
   copying pinned native manifests unchanged. Reject mappings that change it.
   V6 Avro OCF records explicit target paths; top-level metadata relocates native
   entry points. Relocating self-contained bundles rebases their root; referenced
   snapshots retain original paths.
 - Ordinary V3 physical inventory comes from the pinned manifest plus nonempty
-  PB delta/stats/BM25 supplements, never a segment-directory walk. Export
+  PB delta/stats/BM25 supplements, never a segment-directory walk. Copy each
+  referenced `_voe/` file as a manifest object. A source VOE object may be
+  absent after a copy by an older worker. Skip that object only on a confirmed
+  missing source. Leave the manifest unchanged. The reader warns once and
+  falls back to binlogs until the next rewrite. VOE files are excluded from
+  insert binlog counts and sizes. Export
   selects vector/scalar index artifacts from Avro IndexFiles alone (including an
   empty inventory); non-external Restore retains manifest index fallback when
   Avro IndexFiles is empty and ManifestHasIndex is not false. Missing

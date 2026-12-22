@@ -113,6 +113,7 @@ func planSnapshotExportFiles(
 		if ref.Type != SnapshotFileTypeStorageV3ManifestRoot {
 			items = append(items, FileCopy{
 				SourcePath: ref.NormalizedPath,
+				IsVoe:      ref.IsVoe,
 				IsMetadata: ref.Type == SnapshotFileTypeStorageV2Manifest || ref.Type == SnapshotFileTypeStorageV3ManifestFile,
 			})
 		}
@@ -166,9 +167,6 @@ func copySnapshotExportSegment(
 	if len(snapshot.Segments) != 1 || snapshot.Segments[0] == nil {
 		return merr.WrapErrServiceInternalMsg("export copy requires one segment")
 	}
-	if progress != nil {
-		progress(0, 0, int64(len(items)))
-	}
 	// The planner includes the generated Avro destination in conflict checks.
 	// Copy physical files first, then write that Avro from the decoded segment
 	// with retired JSON flat index entries excluded.
@@ -179,9 +177,26 @@ func copySnapshotExportSegment(
 	files := slices.DeleteFunc(items, func(file FileCopy) bool {
 		return file.DestinationPath == manifest.DestinationPath
 	})
+	// Only required files and the final Avro are guaranteed. Grow the
+	// estimate if confirmed copies exceed that lower bound.
+	var pending int64
+	if progress != nil {
+		for _, file := range files {
+			if !file.IsVoe {
+				pending++
+			}
+		}
+		progress(0, 0, pending+1)
+	}
 	completed := func(size int64) {
-		if progress != nil {
+		if progress == nil {
+			return
+		}
+		if pending > 0 {
+			pending--
 			progress(1, size, 0)
+		} else {
+			progress(1, size, 1)
 		}
 	}
 	if err := CopyObjectFiles(ctx, files, sourceBucket, targetIO.bucket, targetIO.store, permits, completed); err != nil {
@@ -199,7 +214,9 @@ func copySnapshotExportSegment(
 		if err := targetIO.Write(writeCtx, file.DestinationPath, data); err != nil {
 			return merr.Wrap(err, "failed to write exported snapshot manifest")
 		}
-		completed(0) // Count Avro as a file, excluding it from data/index bytes.
+		if progress != nil {
+			progress(1, 0, 0) // Avro counts as a file but not as data/index bytes.
+		}
 		return nil
 	}); err != nil {
 		return err

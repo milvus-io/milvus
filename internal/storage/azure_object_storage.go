@@ -18,6 +18,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -366,6 +367,9 @@ func waitAzureCopyComplete(
 				return 0, ctxErr
 			}
 			mappedErr := objectstorage.ToMilvusIoError(dstObjectName, err)
+			if errors.Is(mappedErr, merr.ErrIoKeyNotFound) {
+				return 0, &objectstore.CopyDestinationError{Err: mappedErr}
+			}
 			if merr.IsNonRetryableErr(mappedErr) {
 				return 0, mappedErr
 			}

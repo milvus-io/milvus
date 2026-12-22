@@ -179,7 +179,8 @@ func addExportManifestFiles(c *format.SnapshotFileRefCollector, segment *datapb.
 	base = format.NormalizeSnapshotObjectPath(base)
 	destinationBase := format.ExportedSnapshotPath(sourceRoot, base, targetRoot)
 	c.Add(SnapshotFileRef{Path: base, Type: SnapshotFileTypeStorageV3ManifestRoot, SegmentID: segment.GetSegmentId()})
-	add := func(file string, kind SnapshotFileType) error {
+	add := func(ref SnapshotFileRef) error {
+		file := ref.Path
 		if err := format.ValidateSnapshotPathReference(file); err != nil {
 			return err
 		}
@@ -191,13 +192,13 @@ func addExportManifestFiles(c *format.SnapshotFileRefCollector, segment *datapb.
 		if err != nil || path.Join(destinationBase, filepath.ToSlash(relative)) != destination {
 			return merr.WrapErrDataIntegrityMsg("manifest reference cannot retain its relative layout: %q", file)
 		}
-		c.Add(SnapshotFileRef{Path: file, Type: kind, SegmentID: segment.GetSegmentId()})
+		c.Add(ref)
 		return nil
 	}
 	for _, ref := range inventory.Files {
 		switch ref.Type {
 		case SnapshotFileTypeStorageV3ManifestFile, SnapshotFileTypeStorageV3ManifestObject, SnapshotFileTypeStorageV3LOBFile, SnapshotFileTypeIndexFile:
-			if err := add(ref.Path, ref.Type); err != nil {
+			if err := add(ref); err != nil {
 				return err
 			}
 		default:

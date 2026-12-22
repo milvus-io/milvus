@@ -731,6 +731,7 @@ func TestCommitManifestUpdates_AllSections(t *testing.T) {
 
 	got, err := CommitManifestUpdates(MarshalManifestPath(basePath, ManifestEarliest), cfg, &ManifestUpdates{
 		NewFiles:  out,
+		VoeGroups: []VoeGroup{{Fields: []int64{100}, Files: []string{"original"}}},
 		DeltaLogs: []DeltaLogEntry{{Path: deltaPath, NumEntries: 4}},
 		Stats: []StatEntry{{
 			Key:      "bloom_filter.100",
@@ -752,6 +753,16 @@ func TestCommitManifestUpdates_AllSections(t *testing.T) {
 	manifestFile, err := ManifestFilePath(got)
 	require.NoError(t, err)
 	require.Equal(t, manifestFile, inventory.ManifestFile)
+
+	// A writer appending to a covered segment must explicitly retire the old stream.
+	appended, err := CommitManifestUpdates(got, cfg, &ManifestUpdates{
+		NewFiles:  out,
+		VoeGroups: []VoeGroup{{Fields: []int64{100}, Replace: true}},
+	})
+	require.NoError(t, err)
+	groups, err := GetManifestVoeGroups(appended, cfg)
+	require.NoError(t, err)
+	require.Equal(t, []VoeGroup{{}}, groups)
 }
 
 // TestCommitManifestUpdates_AddNewColumnGroups exercises the
@@ -907,6 +918,40 @@ func TestFFIPackedWriter_DoubleCloseRejected(t *testing.T) {
 	require.Contains(t, err.Error(), "already closed")
 }
 
+func TestCommitManifestUpdates_ReplaceVoe(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	base := path.Join(cfg.RootPath, "commit_replace_voe/seg1")
+	sortFile, jsonFile := base+"/_voe/sort.voe", base+"/_voe/json.voe"
+	original, err := CommitManifestUpdates(MarshalManifestPath(base, ManifestEarliest), cfg, &ManifestUpdates{
+		VoeGroups: []VoeGroup{{Fields: []int64{101, 102}, Files: []string{sortFile}}},
+	})
+	require.NoError(t, err)
+	update := &ManifestUpdates{
+		Stats:     []StatEntry{{Key: "json_stats.101", Files: []string{base + "/_stats/json_stats.101/stats"}}},
+		VoeGroups: []VoeGroup{{Fields: []int64{101}, Files: []string{jsonFile}, Replace: true}},
+	}
+	next, err := CommitManifestUpdates(original, cfg, update)
+	require.NoError(t, err)
+	groups, err := GetManifestVoeGroups(next, cfg)
+	require.NoError(t, err)
+	require.Equal(t, []VoeGroup{
+		{Fields: []int64{102}, Files: []string{sortFile}},
+		{GroupID: 1, Fields: []int64{101}, Files: []string{jsonFile}},
+	}, groups)
+	old, err := GetManifestVoeGroups(original, cfg)
+	require.NoError(t, err)
+	require.Equal(t, []VoeGroup{{Fields: []int64{101, 102}, Files: []string{sortFile}}}, old)
+	update.VoeGroups[0].Files = nil
+	empty, err := CommitManifestUpdates(next, cfg, update)
+	require.NoError(t, err)
+	after, err := GetManifestVoeGroups(empty, cfg)
+	require.NoError(t, err)
+	require.Len(t, after, 2)
+	require.Equal(t, groups[0], after[0])
+	require.Empty(t, after[1].Fields)
+	require.Empty(t, after[1].Files)
+}
+
 // TestCommitManifestUpdates_DropColumns exercises the loon_transaction_drop_column
 // branch of applyManifestUpdates: a column dropped from a manifest is removed
 // from the resulting field set, and a replace (drop + re-add of the same
@@ -949,7 +994,11 @@ func TestCommitManifestUpdates_DropColumns(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, seedEntries, 2)
 
-	base, err := CommitManifestUpdates(MarshalManifestPath(basePath, ManifestEarliest), cfg, &ManifestUpdates{NewFiles: out})
+	voeFile := path.Join(basePath, "_voe", "shared.voe")
+	base, err := CommitManifestUpdates(MarshalManifestPath(basePath, ManifestEarliest), cfg, &ManifestUpdates{
+		NewFiles:  out,
+		VoeGroups: []VoeGroup{{Fields: []int64{100, 101}, Files: []string{voeFile}}},
+	})
 	require.NoError(t, err)
 	fields, err := GetManifestFieldIDs(base, cfg)
 	require.NoError(t, err)
@@ -960,6 +1009,7 @@ func TestCommitManifestUpdates_DropColumns(t *testing.T) {
 	// backfill "replace" shape) -> both fields survive, version advances once.
 	replaced, err := CommitManifestUpdates(MarshalManifestPath(basePath, 1), cfg, &ManifestUpdates{
 		DropColumns: []string{"100"},
+		VoeGroups:   []VoeGroup{{Fields: []int64{100}, Replace: true}},
 		ColumnGroups: []ColumnGroupEntry{{
 			Columns: []string{"100"},
 			Format:  "parquet",
@@ -978,6 +1028,12 @@ func TestCommitManifestUpdates_DropColumns(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, fields, int64(100))
 	require.Contains(t, fields, int64(101))
+	oldGroups, err := GetManifestVoeGroups(base, cfg)
+	require.NoError(t, err)
+	require.Equal(t, []VoeGroup{{Fields: []int64{100, 101}, Files: []string{voeFile}}}, oldGroups)
+	groups, err := GetManifestVoeGroups(replaced, cfg)
+	require.NoError(t, err)
+	require.Equal(t, []VoeGroup{{Fields: []int64{101}, Files: []string{voeFile}}}, groups)
 
 	// Drop: removing a column from the latest revision retracts it from the
 	// field set.

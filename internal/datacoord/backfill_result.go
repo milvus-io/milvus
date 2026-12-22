@@ -295,6 +295,12 @@ func opsToManifestUpdates(entry *BackfillSegment, basePath string) (*packed.Mani
 		case "add":
 		case "replace":
 			updates.DropColumns = append(updates.DropColumns, op.Columns...)
+			// Spark supplies no replacement VOE. Even an equal-length rewrite can change validity.
+			for _, column := range op.Columns {
+				if id, err := strconv.ParseInt(column, 10, 64); err == nil {
+					updates.VoeGroups = append(updates.VoeGroups, packed.VoeGroup{Fields: []int64{id}, Replace: true})
+				}
+			}
 		default:
 			return nil, merr.WrapErrParameterInvalidMsg("unsupported backfill manifest op %q", op.Type)
 		}

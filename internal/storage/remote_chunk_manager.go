@@ -462,6 +462,9 @@ func (mcm *RemoteChunkManager) Copy(ctx context.Context, srcFilePath string, dst
 
 func (mcm *RemoteChunkManager) copyCrossBucket(ctx context.Context, srcBucket, srcFilePath, dstBucket, dstFilePath string) (int64, error) {
 	size, err := mcm.copyObject(ctx, srcBucket, srcFilePath, dstBucket, dstFilePath, true)
+	if errors.Is(err, merr.ErrIoKeyNotFound) {
+		return 0, err // Only the copy plan knows whether this object is required.
+	}
 	if err != nil {
 		mlog.Warn(ctx, "failed to copy object across buckets",
 			mlog.String("srcBucket", srcBucket),

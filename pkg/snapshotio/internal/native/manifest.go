@@ -110,7 +110,7 @@ func DecodeManifest(data []byte, basePath string) (*ManifestFiles, error) {
 		paths     []string
 		directory string
 	}{
-		{files.ColumnFiles, "_data"}, {files.DeltaFiles, "_delta"}, {files.StatsFiles, "_stats"},
+		{files.ColumnFiles, "_data"}, {files.VoeFiles, "_voe"}, {files.DeltaFiles, "_delta"}, {files.StatsFiles, "_stats"},
 	} {
 		for i, value := range group.paths {
 			group.paths[i] = resolve(value, group.directory)
@@ -175,6 +175,16 @@ func inventory(manifestPath string, manifest *C.LoonManifest) (*ManifestFiles, e
 			cgInfo.Files = append(cgInfo.Files, filePath)
 		}
 		files.ColumnGroups = append(files.ColumnGroups, cgInfo)
+	}
+	if manifest.num_voe_groups > 0 && manifest.voe_groups == nil {
+		return nil, merr.WrapErrDataIntegrityMsg("manifest has missing VOE groups")
+	}
+	for _, group := range unsafe.Slice(manifest.voe_groups, manifest.num_voe_groups) {
+		paths, err := manifestFilePaths(group.files, int(group.num_files))
+		if err != nil {
+			return nil, err
+		}
+		files.VoeFiles = append(files.VoeFiles, paths...)
 	}
 	numDeltaLogs := int(manifest.delta_logs.num_delta_logs)
 	files.DeltaFiles, err = manifestFilePaths(manifest.delta_logs.delta_log_paths, numDeltaLogs)
