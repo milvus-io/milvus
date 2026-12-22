@@ -104,6 +104,20 @@ class SegmentReadSnapshot {
  public:
     virtual ~SegmentReadSnapshot() = default;
 
+    // Choose the data source and open it against this same generation.
+    // The returned metadata is borrowed for the lifetime of this snapshot.
+    virtual const FieldMeta&
+    GetFieldMeta(FieldId field_id) const = 0;
+
+    virtual bool
+    HasFieldData(FieldId field_id) const = 0;
+
+    virtual FieldIndexCapability
+    ResolveIndexCapability(OpContext* op_ctx, FieldId field_id) const = 0;
+
+    virtual index::IIndexReaderBasePtr
+    CreateIndexReader(OpContext* op_ctx, const IndexKey& key) const = 0;
+
     virtual exec::ExprCacheGenerationPtr
     GetExprCacheGeneration() const {
         return nullptr;
@@ -363,6 +377,14 @@ class SegmentInterface {
     virtual bool
     IsIndexRefineEnabled(FieldId field_id) const {
         return IsIndexRefineEnabled(nullptr, field_id);
+    }
+
+    virtual bool
+    SupportsFilterStrategy(milvus::OpContext* op_ctx,
+                           FieldId field_id,
+                           knowhere::FilterStrategy strategy,
+                           bool* out_is_disk_index = nullptr) const {
+        return strategy == knowhere::FilterStrategy::Pre;
     }
 
     virtual void

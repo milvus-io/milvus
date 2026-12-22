@@ -217,3 +217,16 @@ func TestRawInputProjectionOnlyForSearch(t *testing.T) {
 	_, err = NewFieldAccessor(schemapb.DataType_Array)
 	require.Error(t, err)
 }
+
+func TestGrowSliceReservesLaterHint(t *testing.T) {
+	state := []int64{42}
+	state = growSlice(state, 2, 100)
+	require.Equal(t, []int64{42, 0}, state)
+	require.GreaterOrEqual(t, cap(state), 100)
+
+	first := &state[0]
+	state = growSlice(state, 100, 100)
+	require.Same(t, first, &state[0])
+	require.Equal(t, int64(42), state[0])
+	require.Zero(t, state[99])
+}

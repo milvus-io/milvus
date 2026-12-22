@@ -374,8 +374,27 @@ class ReaderSegment : public ChunkedSegmentSealedImpl {
 
 class ReaderSnapshot : public SegmentReadSnapshot {
  public:
-    explicit ReaderSnapshot(std::shared_ptr<ChunkStorage> column)
-        : column_(std::move(column)) {
+    ReaderSnapshot(SchemaPtr schema, std::shared_ptr<ChunkStorage> column)
+        : schema_(std::move(schema)), column_(std::move(column)) {
+    }
+    const FieldMeta&
+    GetFieldMeta(FieldId field_id) const override {
+        return (*schema_)[field_id];
+    }
+
+    bool
+    HasFieldData(FieldId) const override {
+        return true;
+    }
+
+    segcore::FieldIndexCapability
+    ResolveIndexCapability(OpContext*, FieldId field_id) const override {
+        return segcore::FieldIndexCapability(field_id);
+    }
+
+    index::IIndexReaderBasePtr
+    CreateIndexReader(OpContext*, const segcore::IndexKey&) const override {
+        return {};
     }
     int64_t
     get_row_count() const override {
@@ -394,6 +413,7 @@ class ReaderSnapshot : public SegmentReadSnapshot {
     mutable int64_t column_reads = 0;
 
  private:
+    SchemaPtr schema_;
     std::shared_ptr<ChunkStorage> column_;
 };
 
@@ -618,7 +638,7 @@ TYPED_TEST(SegmentChunkReaderScalarTest,
         auto column = this->MakeColumn((*schema)[field], {5, 0, 3, 9}, stats);
         ASSERT_NE(column, nullptr);
         ReaderSegment segment(schema, column);
-        ReaderSnapshot snapshot(column);
+        ReaderSnapshot snapshot(schema, column);
         segment.forbid_live_column_read = true;
         auto logical = std::make_shared<expr::ColumnExpr>(
             expr::ColumnInfo(field, TypeParam::TypeKind));
@@ -727,7 +747,7 @@ TEST_P(SegmentChunkReaderStringTest, SmallWindowsDoNotRebuildWholeChunkViews) {
 }
 
 TEST_P(SegmentChunkReaderStringTest, StringAccessorsUseBoundSnapshot) {
-    ReaderSnapshot snapshot(column_);
+    ReaderSnapshot snapshot(schema_, column_);
     auto expression = MakeExpression(2);
     expression->SetSnapshot(&snapshot);
     segment_->forbid_live_column_read = true;
@@ -748,7 +768,7 @@ TEST_P(SegmentChunkReaderStringTest, StringAccessorsUseBoundSnapshot) {
 TEST_P(SegmentChunkReaderStringTest, IsNullUsesBoundSnapshot) {
     constexpr int64_t size = 18;
     const bool nullable = GetParam();
-    ReaderSnapshot snapshot(column_);
+    ReaderSnapshot snapshot(schema_, column_);
     auto logical = std::make_shared<expr::NullExpr>(
         expr::ColumnInfo(field_, DataType::VARCHAR, {}, nullable),
         proto::plan::NullExpr_NullOp_IsNull);

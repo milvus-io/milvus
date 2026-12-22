@@ -309,6 +309,14 @@ func (node *QueryNode) Init() error {
 				return
 			}
 		}
+		if paramtable.Get().AutoIndexConfig.AutoFilterStrategyEnable.GetAsBool() && optimizers.ActiveInFilterHook() == nil {
+			if err == nil {
+				err = merr.WrapErrServiceInternalMsg("autoFilterStrategy.enable requires an InFilterQueryHook plugin")
+			}
+			mlog.Error(node.ctx, "QueryNode autoFilterStrategy init failed", mlog.Err(err))
+			initError = err
+			return
+		}
 
 		node.factory.Init(paramtable.Get())
 		// init analyzer options
@@ -580,6 +588,9 @@ func (node *QueryNode) initHook() error {
 // distribution compiled in must not be a second-class one.
 func (node *QueryNode) useQueryHook(hoo optimizers.QueryHook) error {
 	if err := optimizers.InitQueryHook(hoo); err != nil {
+		if !paramtable.Get().AutoIndexConfig.Enable.GetAsBool() && optimizers.ActiveInFilterHook() != nil {
+			optimizers.WatchQueryHook(node.ctx, hoo, "queryHook")
+		}
 		return err
 	}
 

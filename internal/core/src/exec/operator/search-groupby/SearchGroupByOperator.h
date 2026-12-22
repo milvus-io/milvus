@@ -203,7 +203,9 @@ class SealedDataGetter : public DataGetter<OutputType> {
           segment_(segment),
           snapshot_(snapshot),
           field_id_(field_id) {
-        if (segment_.HasFieldData(field_id_)) {
+        const bool has_data = snapshot_ ? snapshot_->HasFieldData(field_id_)
+                                        : segment_.HasFieldData(field_id_);
+        if (has_data) {
             if (!snapshot_) {
                 column_owner_ = segment_.GetColumn(field_id_);
             }
@@ -317,7 +319,9 @@ class SealedDataGetter : public DataGetter<OutputType> {
             }
         }
 
-        auto value_type = segment_.GetFieldDataType(field_id_);
+        auto value_type =
+            snapshot_ ? snapshot_->GetFieldMeta(field_id_).get_data_type()
+                      : segment_.GetFieldDataType(field_id_);
         if (value_type == DataType::TIMESTAMPTZ) {
             value_type = DataType::INT64;
         }
@@ -333,7 +337,8 @@ class SealedDataGetter : public DataGetter<OutputType> {
         }
 
         const auto capabilities =
-            segment_.ResolveIndexCapability(op_ctx_, field_id_);
+            snapshot_ ? snapshot_->ResolveIndexCapability(op_ctx_, field_id_)
+                      : segment_.ResolveIndexCapability(op_ctx_, field_id_);
         const auto decision = DetermineExecPath(requirement, capabilities);
         if (!decision.key.has_value()) {
             return false;
@@ -343,7 +348,9 @@ class SealedDataGetter : public DataGetter<OutputType> {
             entry != nullptr,
             "selected group-by index for field {} is absent from metadata",
             field_id_.get());
-        index_reader_ = segment_.CreateIndexReader(op_ctx_, *decision.key);
+        index_reader_ =
+            snapshot_ ? snapshot_->CreateIndexReader(op_ctx_, *decision.key)
+                      : segment_.CreateIndexReader(op_ctx_, *decision.key);
         if (!index_reader_) {
             return false;
         }

@@ -583,12 +583,17 @@ message QueryPlanClientOptimizeInfo {
     repeated SearchOptimizationInfo sub_search_optimizations = 3;
 }
 
+message FieldIndexTypes {
+    repeated string index_types = 1;
+}
+
 message SearchOptimizationInfo {
     uint32 sealed_segment_count = 1;
     int64 vector_dim = 2;
     string index_type = 3;
     // One row count per selected sealed segment, omitted if incomplete.
     repeated int64 sealed_segment_row_counts = 4 [packed = true];
+    map<int64, FieldIndexTypes> field_index_types = 5;
 }
 
 message SearchExecutionOptions {
