@@ -229,13 +229,13 @@ func (m *Manager) GetConfig(key string) (string, string, error) {
 	v, ok := m.overlays.Get(realKey)
 	if ok {
 		if v == TombValue {
-			return "", "", fmt.Errorf("%s: %w", key, ErrKeyNotFound)
+			return "", "", errors.WithMessage(ErrKeyNotFound, key)
 		}
 		return RuntimeSource, v, nil
 	}
 	sourceName, ok := m.keySourceMap.Get(realKey)
 	if !ok {
-		return "", "", fmt.Errorf("%s: %w", key, ErrKeyNotFound)
+		return "", "", errors.WithMessage(ErrKeyNotFound, key)
 	}
 	v, err := m.getConfigValueBySource(realKey, sourceName)
 	return sourceName, v, err
