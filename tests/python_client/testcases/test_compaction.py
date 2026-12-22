@@ -408,6 +408,7 @@ class TestCompactionParams(TestcaseBase):
             assert collection_w.num_entities == tmp_nb * (i + 1)
 
         collection_w.create_index(ct.default_float_vec_field_name, ct.default_index)
+        collection_w.wait_for_compaction_eligible_segments(minimum_segment_count=ct.compact_segment_num_threshold)
         collection_w.compact()
         sleep(10)  # modified by nico, debug compaction time from 60s to 10s
 
