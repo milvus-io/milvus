@@ -54,8 +54,7 @@ RunLocalFileWriteAsync(
 
 // Owns the dedicated executor used for blocking local-file finalization.
 // A CPUThreadPoolExecutor is used intentionally because these tasks perform
-// blocking syscalls instead of EventBase-driven asynchronous I/O. FileWriter
-// remains synchronous; callers outside this pool use their own execution threads.
+// blocking syscalls. Native io_uring writes bypass this executor.
 class LocalFileIOPool {
  public:
     // Returns the process-wide local-file executor.

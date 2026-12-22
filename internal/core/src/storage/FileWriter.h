@@ -21,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -254,23 +255,8 @@ class WriteRateLimiter {
 
 }  // namespace io
 
-/**
- * FileWriter is a class that sequentially writes data to new files, designed
- * specifically for saving temporary data downloaded from remote storage. It
- * supports both buffered and direct I/O. All methods execute synchronously on
- * the calling thread. FileWriter is not thread-safe, so you should take care of
- * the thread safety when using the same FileWriter object in multiple threads.
- * For now, only QueryNode uses FileWriter to write data to files. If you want
- * to use it in DataNode, you need to add it to the configuration.
- *
- * The basic usage is:
- *
- * auto file_writer = FileWriter("path/to/file", io::Priority::MIDDLE);
- * file_writer.Write(data, size);
- * ...
- * file_writer.Write(data, size);
- * file_writer.Finish();
- */
+// Omit the size for sequential writes, or declare a size (including zero)
+// for concurrent writes to disjoint ranges. Drain all writes before finishing.
 class FileWriter {
  public:
     enum class WriteMode : uint8_t { BUFFERED = 0, DIRECT = 1 };
@@ -284,19 +270,6 @@ class FileWriter {
     static constexpr int MAX_EMPTY_LOOPS = 20;
     static constexpr int64_t MAX_WAIT_US = 5000000;  // 5s
 
-    explicit FileWriter(std::string filename,
-                        io::Priority priority = io::Priority::MIDDLE);
-
-    ~FileWriter();
-
-    // Synchronously appends bytes on the calling thread.
-    void
-    Write(const void* data, size_t size);
-
-    // Flushes pending bytes, closes the file, and returns its logical size.
-    size_t
-    Finish();
-
     // Publish the mode and per-writer buffer size in bytes for new writers.
     static void
     Configure(WriteMode mode, size_t buffer_size);
@@ -307,82 +280,42 @@ class FileWriter {
     static size_t
     GetBufferSize();
 
- private:
-    friend class FileWriterTestAccessor;
-
-    void
-    WriteInternal(const void* data, size_t nbyte);
-
-    void
-    FlushWithDirectIO();
-
-    void
-    FlushWithBufferedIO();
-
-    bool
-    PositionedWrite(const void* data, size_t nbyte, size_t file_offset);
-
-    void
-    PositionedWriteWithCheck(const void* data,
-                             size_t nbyte,
-                             size_t file_offset);
-
-    void
-    Cleanup() noexcept;
-
-    int fd_{-1};
-    std::string filename_{""};
-    size_t file_size_{0};
-
-    // for direct io
-    bool use_direct_io_{false};
-    void* aligned_buf_{nullptr};
-    size_t capacity_{0};
-    size_t offset_{0};
-    // A failed write or truncate must not be reported as a successful Finish.
-    bool write_failed_{false};
-
-    static size_t
-    NormalizeBufferSize(size_t buffer_size);
-
-    static std::mutex config_mutex_;
-    static WriteMode
-        mode_;  // The write mode, which can be 'buffered' (default) or 'direct'.
-    static size_t buffer_size_;
-
-    // for rate limiter
-    io::Priority priority_;
-    io::WriteRateLimiter& rate_limiter_;
-};
-
-class PositionedFileWriter {
- public:
     static constexpr size_t kChunkBlockBytes = 1024 * 1024;
     static constexpr size_t kMaxChunkBufferBytes = 2 * kChunkBlockBytes;
 
+    explicit FileWriter(std::string filename,
+                        io::Priority priority = io::Priority::MIDDLE);
+
     // A specified mode is pinned for this file. Otherwise retain the existing
     // priority/global policy (HIGH is buffered; other priorities use GetMode()).
-    explicit PositionedFileWriter(
+    explicit FileWriter(
         std::string filename,
-        size_t file_size,
+        std::optional<size_t> file_size,
         io::Priority priority = io::Priority::MIDDLE,
-        std::optional<FileWriter::WriteMode> mode = std::nullopt,
+        std::optional<WriteMode> mode = std::nullopt,
         std::optional<LoadOrder> order = std::nullopt,
         AsyncFileIO::Backend backend = AsyncFileIO::GetBackend());
 
-    static folly::coro::Task<std::unique_ptr<PositionedFileWriter>>
+    static folly::coro::Task<std::unique_ptr<FileWriter>>
     OpenAsync(std::string filename,
-              size_t file_size,
+              std::optional<size_t> file_size,
               io::Priority priority,
-              std::optional<FileWriter::WriteMode> mode = std::nullopt,
+              std::optional<WriteMode> mode = std::nullopt,
               std::optional<LoadOrder> order = std::nullopt,
               AsyncFileIO::Backend backend = AsyncFileIO::GetBackend());
 
-    ~PositionedFileWriter();
+    ~FileWriter();
 
-    PositionedFileWriter(const PositionedFileWriter&) = delete;
-    PositionedFileWriter&
-    operator=(const PositionedFileWriter&) = delete;
+    FileWriter(const FileWriter&) = delete;
+    FileWriter&
+    operator=(const FileWriter&) = delete;
+
+    // Serialize appends on each file. The caller owns data until completion.
+    void
+    Write(const void* data, size_t size);
+
+    [[nodiscard]] folly::coro::Task<void>
+    WriteAsync(const void* data, size_t size);
 
     // A worker writing successive blocks may retain its own wait state.
     void
@@ -427,17 +360,44 @@ class PositionedFileWriter {
     FinishAndMapAsync(bool populate);
 
  private:
-    friend class PositionedFileWriterTestAccessor;
     friend class FileWriterTestAccessor;
+    friend class AsyncFileWriterTestAccessor;
+
+    static size_t
+    NormalizeBufferSize(size_t buffer_size);
+
+    static std::mutex config_mutex_;
+    static WriteMode mode_;
+    static size_t buffer_size_;
+
+    bool
+    TryBuffer(const void* data, size_t size);
+
+    folly::coro::Task<void>
+    AppendBlockAsync(const void* data, size_t size);
+
+    void
+    WriteInline(size_t offset,
+                const void* data,
+                size_t size,
+                const folly::CancellationToken& token,
+                io::WriteRateLimiter::WaitState* waits = nullptr);
+
+    folly::coro::Task<void>
+    WriteAllAsync(size_t offset,
+                  const void* data,
+                  size_t size,
+                  folly::CancellationToken token,
+                  io::WriteRateLimiter::WaitState* waits);
 
     struct DeferredOpen {};
-    PositionedFileWriter(DeferredOpen,
-                         std::string filename,
-                         size_t file_size,
-                         io::Priority priority,
-                         std::optional<FileWriter::WriteMode> mode,
-                         std::optional<LoadOrder> order,
-                         AsyncFileIO::Backend backend);
+    FileWriter(DeferredOpen,
+               std::string filename,
+               std::optional<size_t> file_size,
+               io::Priority priority,
+               std::optional<WriteMode> mode,
+               std::optional<LoadOrder> order,
+               AsyncFileIO::Backend backend);
 
     LoadOrder
     ResolveOrder(const folly::Executor* executor) const;
@@ -474,8 +434,13 @@ class PositionedFileWriter {
 
     int fd_{-1};
     std::string filename_{""};
-    size_t file_size_{0};
-    const bool use_direct_io_;
+    // Declared length for positioned writes, committed bytes for appends.
+    size_t file_size_;
+    // Only sequential writers have a nonzero capacity.
+    size_t capacity_{0};
+    size_t buffered_{0};
+    std::unique_ptr<void, decltype(&std::free)> buffer_{nullptr, std::free};
+    bool use_direct_io_;
     bool finished_{false};
     bool fdatasync_on_finish_{false};
     const AsyncFileIO::Backend async_backend_;

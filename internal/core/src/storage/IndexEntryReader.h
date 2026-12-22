@@ -227,7 +227,7 @@ class IndexEntryReader {
 
     struct EntryStreamDownloadState {
         std::string name;
-        std::unique_ptr<PositionedFileWriter> writer;
+        std::unique_ptr<FileWriter> writer;
         std::function<void(size_t, const uint8_t*, size_t)> write;
         uint32_t expected_crc;
         std::vector<RangeCrc> range_crcs;

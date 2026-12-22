@@ -905,13 +905,13 @@ IndexEntryReader::PrepareEntryStreamDownload(const std::string& name,
         state.expected_crc = meta.expected_crc;
         state.range_crcs.resize(
             std::get<EncryptedEntrySource>(meta.source).slices.size());
-        state.writer = std::make_unique<PositionedFileWriter>(
+        state.writer = std::make_unique<FileWriter>(
             local_path, meta.plaintext_size, write_priority);
     } else {
         state.expected_crc = meta.expected_crc;
         state.range_crcs.resize(
             PlainStreamSliceCount(meta.plaintext_size, slice_size));
-        state.writer = std::make_unique<PositionedFileWriter>(
+        state.writer = std::make_unique<FileWriter>(
             local_path, meta.plaintext_size, write_priority);
     }
     state.write = [writer = state.writer.get()](
@@ -1260,7 +1260,7 @@ IndexEntryReader::ReadEntryStreamToFileAsync(const std::string& name,
     if (!directory_.HasEntry(name)) {
         ThrowInfo(ErrorCode::DataFormatBroken, "Entry not found: {}", name);
     }
-    PositionedFileWriter writer(local_path, GetEntrySize(name), write_priority);
+    FileWriter writer(local_path, GetEntrySize(name), write_priority);
     try {
         co_await ReadEntryStreamAtAsync(
             name, [&](size_t offset, const uint8_t* data, size_t len) {

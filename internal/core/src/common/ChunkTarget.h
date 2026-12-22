@@ -88,13 +88,12 @@ class MmapChunkTarget : public ChunkTarget {
                                  MmapChunkWritebackMode::Disabled,
                              const ChunkWriteContext& context = {})
         : MmapChunkTarget(std::move(file_path), populate, cap, context.token) {
-        file_writer_ =
-            std::make_unique<storage::PositionedFileWriter>(file_path_,
-                                                            cap_,
-                                                            io_prio,
-                                                            std::nullopt,
-                                                            context.order,
-                                                            context.backend);
+        file_writer_ = std::make_unique<storage::FileWriter>(file_path_,
+                                                             cap_,
+                                                             io_prio,
+                                                             std::nullopt,
+                                                             context.order,
+                                                             context.backend);
         if (writeback_mode == MmapChunkWritebackMode::FdatasyncOnFinish) {
             file_writer_->SetFdatasyncOnFinish();
         }
@@ -154,7 +153,7 @@ class MmapChunkTarget : public ChunkTarget {
     void
     CheckWrite(size_t size) const;
 
-    std::unique_ptr<storage::PositionedFileWriter> file_writer_{nullptr};
+    std::unique_ptr<storage::FileWriter> file_writer_{nullptr};
     folly::CancellationToken token_;
     std::optional<ChunkWritePlan> plan_{std::in_place};
     std::string file_path_{};

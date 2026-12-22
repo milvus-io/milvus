@@ -861,7 +861,7 @@ TEST_F(AsyncLoadPipelineTest, MmapScratchIncludesAllVectorArrayTables) {
                                  true));
     }
     EXPECT_EQ(GetMmapWriteScratch(fields).Bytes(250000),
-              storage::PositionedFileWriter::kMaxChunkBufferBytes +
+              storage::FileWriter::kMaxChunkBufferBytes +
                   4 * (3 * 250000 + 1) * sizeof(uint32_t));
 }
 

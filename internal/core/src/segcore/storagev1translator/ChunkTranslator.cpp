@@ -154,8 +154,7 @@ ChunkTranslator::estimated_loading_usage(
     if (use_mmap_) {
         // Cells are written sequentially, so one pair of staging blocks suffices.
         const int64_t write_buffers =
-            cids.empty() ? 0
-                         : storage::PositionedFileWriter::kMaxChunkBufferBytes;
+            cids.empty() ? 0 : storage::FileWriter::kMaxChunkBufferBytes;
         return {{0, memory_size},
                 {memory_size * 2 + write_buffers, memory_size},
                 {}};
