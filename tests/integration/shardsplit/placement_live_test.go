@@ -175,12 +175,13 @@ capture:
 		}
 	}
 	t.Logf("source placements %v, first target %v, second target %v", before, confirmed[task.TargetVchannels[0]], confirmed[task.TargetVchannels[1]])
+	modulus, residuesByShard := c.collectionRouting(t)
 	for _, target := range task.TargetVchannels {
 		pk := -1
 		for i := 0; i < n; i++ {
 			h, err := typeutil.Hash32Int64(int64(i))
 			require.NoError(t, err)
-			if slices.Contains(task.TargetResidues[target].Values, h%task.NewShardModulus) {
+			if slices.Contains(residuesByShard[target], h%modulus) {
 				pk = i
 				break
 			}

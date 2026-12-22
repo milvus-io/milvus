@@ -605,11 +605,8 @@ func (b *broadcastTask) isControlChannelAcked() bool {
 
 func (b *broadcastTask) controlChannelAckedLocked() bool {
 	for idx, vc := range b.header().VChannels {
-<<<<<<< HEAD
-=======
 		// Check TimeTick != 0 rather than != nil because proto.Clone replaces
 		// nil repeated-message entries with zero-valued AckedCheckpoint structs.
->>>>>>> 3b34d38fae (feat(replication): forward-only shard split peer readiness, CDC remapping, and live tests)
 		if funcutil.IsControlChannel(vc) && b.task.AckedCheckpoints[idx].GetTimeTick() != 0 {
 			return true
 		}

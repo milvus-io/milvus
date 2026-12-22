@@ -109,11 +109,11 @@ func CanCommitSplitL0(active *datapb.ShardSplitTaskInfo, job *datapb.CompactionT
 	return tick == active.GetSwitchTimeTick() && tick == job.GetSplitSwitchTimeTick()
 }
 
-// ShardSplitTopologyVersion fingerprints the replication cluster topology and
-// local configuration revision for shard split admission and standby checks.
+// ShardSplitTopologyVersion fingerprints the live replication cluster topology
+// and ordered PChannel mapping for shard split admission and standby checks.
 // Connection credentials are excluded while channel order is preserved because
 // CDC matches channels by position across sites.
-func ShardSplitTopologyVersion(cfg *commonpb.ReplicateConfiguration, localRevision uint64) (uint64, error) {
+func ShardSplitTopologyVersion(cfg *commonpb.ReplicateConfiguration) (uint64, error) {
 	if len(cfg.GetClusters()) < 2 && len(cfg.GetCrossClusterTopology()) == 0 {
 		return 0, nil
 	}
@@ -132,6 +132,6 @@ func ShardSplitTopologyVersion(cfg *commonpb.ReplicateConfiguration, localRevisi
 	if err != nil {
 		return 0, err
 	}
-	digest := sha256.Sum256(binary.BigEndian.AppendUint64(raw, localRevision))
+	digest := sha256.Sum256(raw)
 	return binary.BigEndian.Uint64(digest[:8]), nil
 }

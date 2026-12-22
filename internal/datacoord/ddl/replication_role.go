@@ -34,7 +34,7 @@ import (
 // non-replicating configuration is an unambiguous "not replicating" → (RolePrimary,
 // false, nil), so a standalone cluster proceeds to allocate and broadcast.
 func GetReplicationRole(ctx context.Context) (replicateutil.Role, bool, error) {
-	cfg, _, err := GetReplicationTopology(ctx)
+	cfg, err := GetReplicationTopology(ctx)
 	if err != nil {
 		return replicateutil.RolePrimary, false, err
 	}
@@ -49,16 +49,16 @@ func GetReplicationRole(ctx context.Context) (replicateutil.Role, bool, error) {
 }
 
 // GetReplicationTopology reads the same live assignment used for DDL admission.
-func GetReplicationTopology(ctx context.Context) (*commonpb.ReplicateConfiguration, uint64, error) {
+func GetReplicationTopology(ctx context.Context) (*commonpb.ReplicateConfiguration, error) {
 	balancer, err := balance.GetWithContext(ctx)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	assignment, err := balancer.GetLatestChannelAssignment()
 	if err != nil || assignment == nil {
-		return nil, 0, err
+		return nil, err
 	}
-	return assignment.ReplicateConfiguration, assignment.ReplicateConfigurationRevision, nil
+	return assignment.ReplicateConfiguration, nil
 }
 
 func isReplicatingCluster(cfg *commonpb.ReplicateConfiguration) bool {

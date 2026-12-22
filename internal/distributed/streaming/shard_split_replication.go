@@ -17,7 +17,6 @@
 package streaming
 
 import (
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
@@ -48,36 +47,6 @@ func (m splitChannelMapper) header(source *string, targets []string) error {
 	return m.channels(targets)
 }
 
-// Replication translates every local address, including aliases in the route
-// image. Ordinals, residues and index suffixes are cluster independent.
-func (m splitChannelMapper) image(im *etcdpb.ShardRoutingImage) error {
-	if im == nil {
-		return merr.WrapErrDataIntegrityMsg("replicated split is missing a routing image")
-	}
-	if len(im.GetVirtualChannelNames()) != len(im.GetPhysicalChannelNames()) {
-		return merr.WrapErrDataIntegrityMsg("replicated split has misaligned channel arrays")
-	}
-	if err := m.channels(im.VirtualChannelNames); err != nil {
-		return err
-	}
-	if err := m.channels(im.PhysicalChannelNames); err != nil {
-		return err
-	}
-	if err := m.channels(im.GetPublishedShardTopology().GetReadVchannels()); err != nil {
-		return err
-	}
-	for _, info := range im.GetShardInfos() {
-		if info.GetPhysicalWriteVchannel() != "" {
-			physical, err := m(info.GetPhysicalWriteVchannel())
-			if err != nil {
-				return err
-			}
-			info.PhysicalWriteVchannel = physical
-		}
-	}
-	return nil
-}
-
 func (s replicateService) overwriteSplitMessage(source *replicateutil.MilvusCluster, msg message.ReplicateMutableMessage) error {
 	m := splitChannelMapper(func(name string) (string, error) { return s.getTargetVChannel(source, name) })
 	switch msg.MessageType() {
@@ -95,26 +64,16 @@ func (s replicateService) overwriteSplitMessage(source *replicateutil.MilvusClus
 		}
 	case message.MessageTypePrepareShardSplit:
 		split := message.MustAsMutablePrepareShardSplitMessageV2(msg)
-		h, b := split.Header(), split.MustBody()
+		h := split.Header()
 		if err := m.header(&h.SourceVchannel, h.TargetVchannels); err != nil {
-			return err
-		}
-		if err := m.image(b.GetRoutingPostImage()); err != nil {
-			return err
-		}
-		if err := m.image(b.GetBaseRoutingImage()); err != nil {
 			return err
 		}
 		h.SealedSegmentIds = nil
 		split.OverwriteHeader(h)
-		split.OverwriteBody(b)
 	case message.MessageTypeSwitchShardSplit:
 		split := message.MustAsMutableSwitchShardSplitMessageV2(msg)
-		h, b := split.Header(), split.MustBody()
+		h := split.Header()
 		if err := m.header(&h.SourceVchannel, h.TargetVchannels); err != nil {
-			return err
-		}
-		if err := m.image(b.GetRoutingPostImage()); err != nil {
 			return err
 		}
 		// The receiving WAL produces its own local switch timestamp on source S
@@ -123,7 +82,6 @@ func (s replicateService) overwriteSplitMessage(source *replicateutil.MilvusClus
 		h.SwitchTimeTick = 0
 		h.SealedSegmentIds = nil
 		split.OverwriteHeader(h)
-		split.OverwriteBody(b)
 	}
 	return nil
 }

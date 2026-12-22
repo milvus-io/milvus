@@ -129,15 +129,10 @@ func TestLiveSplitRecoversAtEveryStage(t *testing.T) {
 		"fieldOps":      []object{{"fieldName": "tags", "op": "ARRAY_APPEND"}},
 	}, "")
 	require.NoError(t, err)
-	keyedInsert := func() []byte {
-		t.Helper()
-		raw, err := c.do(t.Context(), "entities/insert", object{
-			"data": []object{row(rows+1, 0, false)},
-		}, c.collection+"_crash_insert")
-		require.NoError(t, err)
-		return raw
-	}
-	firstInsert := keyedInsert()
+	_, err = c.do(t.Context(), "entities/insert", object{
+		"data": []object{row(rows+1, 0, false)},
+	}, "")
+	require.NoError(t, err)
 	c.write(t, 16, rows, false)
 	_, err = c.do(t.Context(), "entities/delete", object{"filter": "id == 1"}, "")
 	require.NoError(t, err)
@@ -148,9 +143,22 @@ func TestLiveSplitRecoversAtEveryStage(t *testing.T) {
 		datapb.ShardSplitTaskState_ShardSplitDraining, datapb.ShardSplitTaskState_ShardSplitRetiringSource,
 	}
 	var taskID int64
+	var postSwitchInsert []byte
+	keyedPostSwitch := func() []byte {
+		t.Helper()
+		raw, err := c.do(t.Context(), "entities/insert", object{
+			"data": []object{row(rows+2, 0, false)},
+		}, c.collection+"_post_switch_crash_insert")
+		require.NoError(t, err)
+		return raw
+	}
 	for _, state := range states {
 		task := waitSplitForCrash(t, c, state, taskID)
 		taskID = task.TaskId
+		if state == datapb.ShardSplitTaskState_ShardSplitRetiringSource {
+			waitHealthy()
+			postSwitchInsert = keyedPostSwitch()
+		}
 		crash()
 		tasks, err := c.tasks(t.Context())
 		require.NoError(t, err)
@@ -163,7 +171,7 @@ func TestLiveSplitRecoversAtEveryStage(t *testing.T) {
 	waitHealthy()
 	completed := c.await(t, 1, nil)
 	require.Equal(t, taskID, completed[0].TaskId)
-	require.JSONEq(t, string(firstInsert), string(keyedInsert()))
+	require.JSONEq(t, string(postSwitchInsert), string(keyedPostSwitch()))
 	tagged, err := c.query(t.Context(), "id == 7", "tags")
 	require.NoError(t, err)
 	require.Len(t, tagged, 1)
@@ -171,7 +179,7 @@ func TestLiveSplitRecoversAtEveryStage(t *testing.T) {
 	count, err := c.query(t.Context(), "id >= 0", "count(*)")
 	require.NoError(t, err)
 	require.Len(t, count, 1)
-	require.Equal(t, strconv.Itoa(rows), fmt.Sprint(count[0]["count(*)"]))
+	require.Equal(t, strconv.Itoa(rows+1), fmt.Sprint(count[0]["count(*)"]))
 	deleted, err := c.query(t.Context(), "id == 1", "id")
 	require.NoError(t, err)
 	require.Empty(t, deleted)

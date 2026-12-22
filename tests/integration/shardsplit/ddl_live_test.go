@@ -80,7 +80,7 @@ func waitForPreparedSplit(t *testing.T, c *cluster) *datapb.ShardSplitTaskInfo {
 			return false
 		}
 		for _, task := range tasks {
-			if task.GetPrepareTimeTick() != 0 && (task.State == datapb.ShardSplitTaskState_ShardSplitCompacting || task.State == datapb.ShardSplitTaskState_ShardSplitPrewarming) {
+			if task.State == datapb.ShardSplitTaskState_ShardSplitCompacting || task.State == datapb.ShardSplitTaskState_ShardSplitPrewarming {
 				prepared = task
 				return true
 			}
@@ -111,7 +111,7 @@ func TestLiveSplitDDLImportAndDrop(t *testing.T) {
 		require.NoError(t, err)
 		for _, task := range tasks {
 			if task.TaskId == prepared.TaskId {
-				t.Logf("%s task=%d stage=%s prepare=%d switch=%d", label, task.TaskId, task.State, task.GetPrepareTimeTick(), task.GetSwitchTimeTick())
+				t.Logf("%s task=%d stage=%s switch=%d", label, task.TaskId, task.State, task.GetSwitchTimeTick())
 				require.Zero(t, task.GetSwitchTimeTick())
 				require.GreaterOrEqual(t, int(task.State), int(datapb.ShardSplitTaskState_ShardSplitCompacting))
 				require.Less(t, int(task.State), int(datapb.ShardSplitTaskState_ShardSplitSwitching))
@@ -236,7 +236,8 @@ func TestLivePreparingImportCommitsOnBothSplitTargets(t *testing.T) {
 	require.NoError(t, err)
 	c.flush(t)
 	split := waitForPreparedSplit(t, c)
-	require.EqualValues(t, 2, split.GetNewShardModulus())
+	modulus, _ := c.collectionRouting(t)
+	require.EqualValues(t, 2, modulus)
 	response, err := c.do(ctx, "jobs/import/create", object{"files": [][]string{{key}}, "options": object{"auto_commit": "false"}}, "")
 	require.NoError(t, err)
 	var job struct {
@@ -291,8 +292,9 @@ func TestLivePreparingImportCommitsOnBothSplitTargets(t *testing.T) {
 	require.NoError(t, err)
 	_, err = c.do(ctx, "collections/load", object{}, "")
 	require.NoError(t, err)
+	_, residuesByShard := c.collectionRouting(t)
 	for _, target := range done.TargetVchannels {
-		residues := done.TargetResidues[target].GetValues()
+		residues := residuesByShard[target]
 		require.Len(t, residues, 1)
 		residue := residues[0]
 		pk, ok := keys[residue]

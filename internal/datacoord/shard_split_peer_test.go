@@ -47,24 +47,30 @@ import (
 )
 
 func TestShardSplitTopologyBindsPeerOrderAndChannelMapping(t *testing.T) {
-	cfg := &commonpb.ReplicateConfiguration{Clusters: []*commonpb.MilvusCluster{{ClusterId: "p", Pchannels: []string{"p1", "p2"}}, {ClusterId: "s", Pchannels: []string{"s1", "s2"}}}, CrossClusterTopology: []*commonpb.CrossClusterTopology{{SourceClusterId: "p", TargetClusterId: "s"}}}
-	version, err := shardSplitTopologyVersion(cfg, 0)
+	cfg := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			{ClusterId: "p", Pchannels: []string{"p1", "p2"}},
+			{ClusterId: "s", Pchannels: []string{"s1", "s2"}},
+		},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{{SourceClusterId: "p", TargetClusterId: "s"}},
+	}
+	version, err := shardSplitTopologyVersion(cfg)
 	require.NoError(t, err)
 	require.NotZero(t, version)
-	reinstated, err := shardSplitTopologyVersion(cfg, 2)
-	require.NoError(t, err)
-	require.NotEqual(t, version, reinstated)
+
 	changed := proto.CloneOf(cfg)
 	changed.Clusters[0].ConnectionParam = &commonpb.ConnectionParam{Uri: "changed"}
 	changed.Clusters[0], changed.Clusters[1] = changed.Clusters[1], changed.Clusters[0]
-	got, err := shardSplitTopologyVersion(changed, 0)
+	got, err := shardSplitTopologyVersion(changed)
 	require.NoError(t, err)
 	require.Equal(t, version, got)
+
 	changed.Clusters[0].Pchannels = []string{"s2", "s1"}
-	got, err = shardSplitTopologyVersion(changed, 0)
+	got, err = shardSplitTopologyVersion(changed)
 	require.NoError(t, err)
 	require.NotEqual(t, version, got)
-	got, err = shardSplitTopologyVersion(nil, 0)
+
+	got, err = shardSplitTopologyVersion(nil)
 	require.NoError(t, err)
 	require.Zero(t, got)
 }
@@ -76,7 +82,7 @@ type splitPeerEndpoint struct {
 	query func(gjson.Result) shardSplitPeerProof
 }
 
-func (p *splitPeerEndpoint) GetMetrics(ctx context.Context, req *milvuspb.GetMetricsRequest) (*milvuspb.GetMetricsResponse, error) {
+func (p *splitPeerEndpoint) GetMetrics(_ context.Context, req *milvuspb.GetMetricsRequest) (*milvuspb.GetMetricsResponse, error) {
 	q := gjson.Parse(req.GetRequest())
 	body, err := json.Marshal(p.query(q))
 	if err != nil {
@@ -103,62 +109,163 @@ func TestSplitPreconditionRequiresEachStandbyAndTheExactTask(t *testing.T) {
 			}
 			return want
 		}})
-		go srv.Serve(lis)
+		go func() { _ = srv.Serve(lis) }()
 		t.Cleanup(srv.Stop)
 		cfg.Clusters = append(cfg.Clusters, &commonpb.MilvusCluster{ClusterId: id, Pchannels: []string{id}, ConnectionParam: &commonpb.ConnectionParam{Uri: lis.Addr().String()}})
 		cfg.CrossClusterTopology = append(cfg.CrossClusterTopology, &commonpb.CrossClusterTopology{SourceClusterId: primary, TargetClusterId: id})
 	}
 	var current *commonpb.ReplicateConfiguration
-	get := mockey.Mock(ddl.GetReplicationTopology).To(func(context.Context) (*commonpb.ReplicateConfiguration, uint64, error) { return current, 7, nil }).Build()
+	get := mockey.Mock(ddl.GetReplicationTopology).To(func(context.Context) (*commonpb.ReplicateConfiguration, error) { return current, nil }).Build()
 	defer get.UnPatch()
 	s := &Server{}
 	task := &datapb.ShardSplitTaskInfo{TaskId: 9, CollectionId: 31, SourceVchannel: "p0_31v0"}
 	ready, err := s.CheckShardSplitSecondaries(t.Context(), task)
 	require.NoError(t, err)
 	require.True(t, ready)
+
 	current = cfg
-	ready, err = s.CheckShardSplitSecondaries(t.Context(), task)
-	require.Error(t, err)
-	require.False(t, ready)
-	task.ReplicateTopologyVersion, err = s.ShardSplitTopology(t.Context())
-	require.NoError(t, err)
 	ready, err = s.CheckShardSplitSecondaries(t.Context(), task)
 	require.NoError(t, err)
 	require.True(t, ready)
+
 	failure.Store(true)
 	ready, err = s.CheckShardSplitSecondaries(t.Context(), task)
 	require.Error(t, err)
 	require.False(t, ready)
+
 	task.SourceVchannel = "unmapped_31v0"
 	ready, err = s.CheckShardSplitSecondaries(t.Context(), task)
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 	require.False(t, ready)
+
 	task.SourceVchannel = "missing"
 	ready, err = s.CheckShardSplitSecondaries(t.Context(), task)
 	require.Error(t, err)
 	require.False(t, ready)
 }
 
+func TestSplitPreconditionContinuesAcrossMidSplitSwitchOverAndSecondaryDetach(t *testing.T) {
+	ctx := t.Context()
+	local := Params.CommonCfg.ClusterPrefix.GetValue()
+
+	// Start two standby endpoints: peerA (former primary after SwitchOver) and peerB (later detached).
+	var peerATopo atomic.Uint64
+	var peerAReady atomic.Bool
+	startPeer := func(id string, readyFn func(gjson.Result) bool) string {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		srv := grpc.NewServer()
+		milvuspb.RegisterMilvusServiceServer(srv, &splitPeerEndpoint{query: func(q gjson.Result) shardSplitPeerProof {
+			if !readyFn(q) {
+				return shardSplitPeerProof{Cluster: id}
+			}
+			return shardSplitPeerProof{
+				Cluster:      id,
+				Topology:     q.Get("topology").Uint(),
+				Collection:   31,
+				Task:         9,
+				Source:       id + "_31v0",
+				PrewarmReady: true,
+				Ready:        true,
+			}
+		}})
+		go func() { _ = srv.Serve(lis) }()
+		t.Cleanup(srv.Stop)
+		return lis.Addr().String()
+	}
+
+	peerAUri := startPeer("peerA", func(q gjson.Result) bool {
+		return peerAReady.Load() && q.Get("topology").Uint() == peerATopo.Load() && q.Get("source_vchannel").String() == "peerA_31v0"
+	})
+	peerBUri := startPeer("peerB", func(gjson.Result) bool { return false })
+
+	// 1. Before SwitchOver: local is secondary of peerA -> local cannot authorize cutover.
+	var current *commonpb.ReplicateConfiguration
+	get := mockey.Mock(ddl.GetReplicationTopology).To(func(context.Context) (*commonpb.ReplicateConfiguration, error) {
+		return current, nil
+	}).Build()
+	defer get.UnPatch()
+
+	current = &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			{ClusterId: "peerA", Pchannels: []string{"peerA"}, ConnectionParam: &commonpb.ConnectionParam{Uri: peerAUri}},
+			{ClusterId: local, Pchannels: []string{"p0"}},
+		},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{{SourceClusterId: "peerA", TargetClusterId: local}},
+	}
+	s := &Server{}
+	task := &datapb.ShardSplitTaskInfo{TaskId: 9, CollectionId: 31, SourceVchannel: "p0_31v0", State: datapb.ShardSplitTaskState_ShardSplitPrewarming}
+	ready, err := s.CheckShardSplitSecondaries(ctx, task)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.False(t, ready)
+
+	// 2. Mid-split SwitchOver promotes local to primary with secondaries {peerA, peerB}.
+	current = &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			{ClusterId: local, Pchannels: []string{"p0"}},
+			{ClusterId: "peerA", Pchannels: []string{"peerA"}, ConnectionParam: &commonpb.ConnectionParam{Uri: peerAUri}},
+			{ClusterId: "peerB", Pchannels: []string{"peerB"}, ConnectionParam: &commonpb.ConnectionParam{Uri: peerBUri}},
+		},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{
+			{SourceClusterId: local, TargetClusterId: "peerA"},
+			{SourceClusterId: local, TargetClusterId: "peerB"},
+		},
+	}
+	vWithB, err := shardSplitTopologyVersion(current)
+	require.NoError(t, err)
+	peerATopo.Store(vWithB)
+	peerAReady.Store(true)
+	// Blocked while peerB has not confirmed split 9.
+	ready, err = s.CheckShardSplitSecondaries(ctx, task)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.False(t, ready)
+
+	// 3. AlterReplicateConfig detaches peerB mid-split (leaving local -> peerA).
+	current = &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			{ClusterId: local, Pchannels: []string{"p0"}},
+			{ClusterId: "peerA", Pchannels: []string{"peerA"}, ConnectionParam: &commonpb.ConnectionParam{Uri: peerAUri}},
+		},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{
+			{SourceClusterId: local, TargetClusterId: "peerA"},
+		},
+	}
+	// While peerA still observes the pre-detach topology version, cutover waits until peerA converges.
+	ready, err = s.CheckShardSplitSecondaries(ctx, task)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.False(t, ready)
+
+	vDetached, err := shardSplitTopologyVersion(current)
+	require.NoError(t, err)
+	peerATopo.Store(vDetached)
+	ready, err = s.CheckShardSplitSecondaries(ctx, task)
+	require.NoError(t, err)
+	require.True(t, ready)
+}
+
 func TestLocalStandbyProofUsesActiveTaskAndWarmState(t *testing.T) {
 	s, task, views, _ := splitFixture(t)
 	local := Params.CommonCfg.ClusterPrefix.GetValue()
-	cfg := &commonpb.ReplicateConfiguration{Clusters: []*commonpb.MilvusCluster{{ClusterId: "other", Pchannels: []string{"q0", "q1"}}, {ClusterId: local, Pchannels: []string{"p0", "p1"}}}, CrossClusterTopology: []*commonpb.CrossClusterTopology{{SourceClusterId: "other", TargetClusterId: local}}}
-	var revision uint64 = 21
+	cfg := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			{ClusterId: "other", Pchannels: []string{"q0", "q1"}},
+			{ClusterId: local, Pchannels: []string{"p0", "p1"}},
+		},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{{SourceClusterId: "other", TargetClusterId: local}},
+	}
 	var topologyErr error
-	get := mockey.Mock(ddl.GetReplicationTopology).To(func(context.Context) (*commonpb.ReplicateConfiguration, uint64, error) {
-		return cfg, revision, topologyErr
+	get := mockey.Mock(ddl.GetReplicationTopology).To(func(context.Context) (*commonpb.ReplicateConfiguration, error) {
+		return cfg, topologyErr
 	}).Build()
 	defer get.UnPatch()
+
 	v, err := s.ShardSplitTopology(t.Context())
 	require.NoError(t, err)
 	task.State = datapb.ShardSplitTaskState_ShardSplitPrewarming
-	task.ReplicateTopologyVersion = v
-	task.LocalReplicationRevision = revision
-	mapping, err := shardSplitTopologyVersion(cfg, 0)
-	require.NoError(t, err)
 	require.NoError(t, s.meta.SaveShardSplitTask(t.Context(), nil, task))
-	request := func(id int64) shardSplitPeerProof {
-		query := map[string]any{"collection_id": task.CollectionId, "task_id": id, "source_vchannel": task.SourceVchannel, "topology": v, "channel_mapping": mapping}
+
+	request := func(id int64, reqTopology uint64) shardSplitPeerProof {
+		query := map[string]any{"collection_id": task.CollectionId, "task_id": id, "source_vchannel": task.SourceVchannel, "topology": reqTopology}
 		raw, err := json.Marshal(query)
 		require.NoError(t, err)
 		out, err := s.shardSplitPeerReadiness(t.Context(), nil, gjson.ParseBytes(raw))
@@ -167,33 +274,28 @@ func TestLocalStandbyProofUsesActiveTaskAndWarmState(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(out), &got))
 		return got
 	}
-	require.False(t, request(task.TaskId+1).Ready)
-	require.True(t, request(task.TaskId).Ready)
+	require.False(t, request(task.TaskId+1, v).Ready)
+	require.True(t, request(task.TaskId, v).Ready)
 	ready, err := s.CheckShardSplitSecondaries(t.Context(), task)
 	require.ErrorIs(t, err, merr.ErrServiceNotReady)
 	require.False(t, ready, "a secondary cannot authorize the primary fence")
 
-	// The topology version names the original task. The separate channel map
-	// must still identify this site's ordered PChannel mapping.
-	originalMapping := mapping
+	// Divergent live PChannel order produces a different topology version and rejects readiness.
 	swapped := proto.CloneOf(cfg)
 	swapped.Clusters[0].Pchannels = []string{"q1", "q0"}
-	mapping, err = shardSplitTopologyVersion(swapped, 0)
+	swappedVersion, err := shardSplitTopologyVersion(swapped)
 	require.NoError(t, err)
-	require.False(t, request(task.TaskId).Ready)
-	mapping = originalMapping
-	revision++
-	require.False(t, request(task.TaskId).Ready)
-	revision--
+	require.False(t, request(task.TaskId, swappedVersion).Ready)
+
 	views.loaded = true
-	require.False(t, request(task.TaskId).Ready)
+	require.False(t, request(task.TaskId, v).Ready)
 	views.loaded = false
+
 	edge := cfg.CrossClusterTopology[0]
 	edge.SourceClusterId, edge.TargetClusterId = edge.TargetClusterId, edge.SourceClusterId
-	revision++
-	mapping, err = shardSplitTopologyVersion(cfg, 0)
+	promotedVersion, err := shardSplitTopologyVersion(cfg)
 	require.NoError(t, err)
-	require.False(t, request(task.TaskId).Ready, "a promoted site cannot issue a standby proof")
+	require.False(t, request(task.TaskId, promotedVersion).Ready, "a promoted site cannot issue a standby proof")
 
 	topologyErr = merr.ErrServiceNotReady
 	_, err = s.ShardSplitTopology(t.Context())
@@ -226,18 +328,24 @@ func TestSplitPeerProbeRequiresAnAuthenticatedSuccessfulMetricsRPC(t *testing.T)
 		return handler(ctx, req)
 	}))
 	milvuspb.RegisterMilvusServiceServer(wire, &milvuspb.UnimplementedMilvusServiceServer{})
-	go wire.Serve(lis)
+	go func() { _ = wire.Serve(lis) }()
 	t.Cleanup(wire.Stop)
 
 	local := Params.CommonCfg.ClusterPrefix.GetValue()
 	conn := &commonpb.ConnectionParam{Uri: lis.Addr().String()}
-	cfg := &commonpb.ReplicateConfiguration{Clusters: []*commonpb.MilvusCluster{{ClusterId: local, Pchannels: []string{"p"}}, {ClusterId: "peer", Pchannels: []string{"peer"}, ConnectionParam: conn}}, CrossClusterTopology: []*commonpb.CrossClusterTopology{{SourceClusterId: local, TargetClusterId: "peer"}}}
-	config := mockey.Mock(ddl.GetReplicationTopology).Return(cfg, uint64(13), nil).Build()
+	cfg := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			{ClusterId: local, Pchannels: []string{"p"}},
+			{ClusterId: "peer", Pchannels: []string{"peer"}, ConnectionParam: conn},
+		},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{{SourceClusterId: local, TargetClusterId: "peer"}},
+	}
+	config := mockey.Mock(ddl.GetReplicationTopology).Return(cfg, nil).Build()
 	defer config.UnPatch()
 	s := &Server{}
 	v, err := s.ShardSplitTopology(t.Context())
 	require.NoError(t, err)
-	task := &datapb.ShardSplitTaskInfo{TaskId: 9, CollectionId: 31, SourceVchannel: "p_31v0", ReplicateTopologyVersion: v}
+	task := &datapb.ShardSplitTaskInfo{TaskId: 9, CollectionId: 31, SourceVchannel: "p_31v0"}
 	raw, err := json.Marshal(shardSplitPeerProof{Cluster: "peer", Topology: v, Collection: 31, Task: 9, Source: "peer_31v0", PrewarmReady: true, Ready: true})
 	require.NoError(t, err)
 	response.Store(&milvuspb.GetMetricsResponse{Status: merr.Success(), Response: string(raw)})
@@ -302,17 +410,15 @@ func TestCheckShardSplitPeersReachable(t *testing.T) {
 			{SourceClusterId: "primary", TargetClusterId: local},
 		},
 	}
-	topoPatch := mockey.Mock(ddl.GetReplicationTopology).Return(cfg, uint64(5), nil).Build()
+	topoPatch := mockey.Mock(ddl.GetReplicationTopology).Return(cfg, nil).Build()
 	defer topoPatch.UnPatch()
 
 	s, _, _, _ := splitFixture(t)
-	v, err := shardSplitTopologyVersion(cfg, 5)
-	require.NoError(t, err)
-	mapping, err := shardSplitTopologyVersion(cfg, 0)
+	v, err := shardSplitTopologyVersion(cfg)
 	require.NoError(t, err)
 
-	// Admission probe (task_id == 0) succeeds on a secondary with matching channel mapping.
-	rawReq, err := json.Marshal(map[string]any{"topology": v, "channel_mapping": mapping})
+	// Admission probe (task_id == 0) succeeds on a secondary with matching topology.
+	rawReq, err := json.Marshal(map[string]any{"topology": v})
 	require.NoError(t, err)
 	out, err := s.shardSplitPeerReadiness(ctx, nil, gjson.ParseBytes(rawReq))
 	require.NoError(t, err)
@@ -322,8 +428,8 @@ func TestCheckShardSplitPeersReachable(t *testing.T) {
 	require.Equal(t, local, proof.Cluster)
 	require.Equal(t, v, proof.Topology)
 
-	// Mismatched channel mapping reports Ready=false.
-	badReq, err := json.Marshal(map[string]any{"topology": v, "channel_mapping": mapping + 1})
+	// Mismatched live topology reports Ready=false.
+	badReq, err := json.Marshal(map[string]any{"topology": v + 1})
 	require.NoError(t, err)
 	out, err = s.shardSplitPeerReadiness(ctx, nil, gjson.ParseBytes(badReq))
 	require.NoError(t, err)

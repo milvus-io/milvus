@@ -201,7 +201,7 @@ func TestShardSplitRoutingLifecycle(t *testing.T) {
 }
 
 func TestShardSplitReplicaPrepareAndActivate(t *testing.T) {
-	topology := mockey.Mock(ddl.GetReplicationTopology).Return(nil, uint64(8), nil).Build()
+	topology := mockey.Mock(ddl.GetReplicationTopology).Return(nil, nil).Build()
 	defer topology.UnPatch()
 	s, task, views, _ := splitFixture(t)
 	ctx := t.Context()
