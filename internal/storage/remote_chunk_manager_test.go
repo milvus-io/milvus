@@ -22,9 +22,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path"
 	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -34,6 +38,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -44,6 +49,7 @@ import (
 	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 // TODO: NewRemoteChunkManager is deprecated. Rewrite this unittest.
@@ -293,6 +299,316 @@ func TestRemoteChunkManagerMultiRemoveWithPrefix(t *testing.T) {
 		assert.ErrorIs(t, results[0].Err, merr.ErrIoFailed)
 		assert.Empty(t, client.removeBatches)
 	})
+}
+
+func newTestMinioRemoteChunkManager(t *testing.T, handler http.Handler) *RemoteChunkManager {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	client, err := minio.New(strings.TrimPrefix(server.URL, "http://"), &minio.Options{
+		Creds:        credentials.NewStaticV4("access", "secret", ""),
+		Region:       "us-east-1",
+		BucketLookup: minio.BucketLookupPath,
+	})
+	require.NoError(t, err)
+	return &RemoteChunkManager{
+		client:     &MinioObjectStorage{Client: client},
+		bucketName: "bucket",
+		rootPath:   "files",
+	}
+}
+
+func TestRemoteChunkManagerBulkRemoveConfigAndFallbackHTTP(t *testing.T) {
+	params := paramtable.Get()
+	oldEnableBulk := params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.GetValue()
+	oldRateLimit := params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.GetValue()
+	oldConcurrency := params.DataCoordCfg.GCRemoveConcurrent.GetValue()
+	require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, "0"))
+	require.NoError(t, params.Save(params.DataCoordCfg.GCRemoveConcurrent.Key, "4"))
+	t.Cleanup(func() {
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, oldEnableBulk))
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, oldRateLimit))
+		require.NoError(t, params.Save(params.DataCoordCfg.GCRemoveConcurrent.Key, oldConcurrency))
+	})
+
+	t.Run("config switch false bypasses bulk delete and uses individual DELETE", func(t *testing.T) {
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "false"))
+		defer func() {
+			require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+		}()
+
+		var bulkCalls atomic.Int32
+		var mu sync.Mutex
+		var individualDeletes []string
+		mcm := newTestMinioRemoteChunkManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+				bulkCalls.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+			case r.Method == http.MethodDelete:
+				mu.Lock()
+				individualDeletes = append(individualDeletes, strings.TrimPrefix(r.URL.Path, "/bucket/"))
+				mu.Unlock()
+				// Exercise isDeleteSucceededWithOK (HTTP 200 on single DELETE).
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		}))
+
+		results := mcm.MultiRemoveWithResult(context.Background(), []string{"k1", "k2", "k3"})
+		require.Len(t, results, 3)
+		for _, r := range results {
+			assert.NoError(t, r.Err)
+		}
+		assert.Zero(t, bulkCalls.Load())
+		assert.ElementsMatch(t, []string{"k1", "k2", "k3"}, individualDeletes)
+	})
+
+	fallbackCases := []struct {
+		name     string
+		bulkResp func(w http.ResponseWriter)
+	}{
+		{
+			name: "HTTP 501 Not Implemented falls back to individual DELETE",
+			bulkResp: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusNotImplemented)
+				_, _ = io.WriteString(w, `<Error><Code>NotImplemented</Code><Message>not implemented</Message></Error>`)
+			},
+		},
+		{
+			name: "HTTP 405 Method Not Allowed falls back to individual DELETE",
+			bulkResp: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				_, _ = io.WriteString(w, `<Error><Code>MethodNotAllowed</Code><Message>method not allowed</Message></Error>`)
+			},
+		},
+		{
+			name: "HTTP 200 OK without Deleted entries falls back to individual DELETE",
+			bulkResp: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"></DeleteResult>`)
+			},
+		},
+		{
+			name: "HTTP 200 OK with empty body falls back to individual DELETE",
+			bulkResp: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusOK)
+			},
+		},
+	}
+
+	for _, tc := range fallbackCases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+			var bulkCalls atomic.Int32
+			var mu sync.Mutex
+			var individualDeletes []string
+			mcm := newTestMinioRemoteChunkManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+					bulkCalls.Add(1)
+					tc.bulkResp(w)
+				case r.Method == http.MethodDelete:
+					mu.Lock()
+					individualDeletes = append(individualDeletes, strings.TrimPrefix(r.URL.Path, "/bucket/"))
+					mu.Unlock()
+					w.WriteHeader(http.StatusOK)
+				default:
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+
+			results := mcm.MultiRemoveWithResult(context.Background(), []string{"a", "b"})
+			require.Len(t, results, 2)
+			for _, r := range results {
+				assert.NoError(t, r.Err)
+			}
+			assert.EqualValues(t, 1, bulkCalls.Load())
+			assert.ElementsMatch(t, []string{"a", "b"}, individualDeletes)
+		})
+	}
+
+	noFallbackCases := []struct {
+		name       string
+		statusCode int
+		code       string
+		wantErr    error
+	}{
+		{name: "HTTP 503 SlowDown fails closed without fallback", statusCode: http.StatusServiceUnavailable, code: "SlowDown", wantErr: merr.ErrIoTooManyRequests},
+		{name: "HTTP 429 TooManyRequests fails closed without fallback", statusCode: http.StatusTooManyRequests, code: "TooManyRequests", wantErr: merr.ErrIoTooManyRequests},
+		{name: "HTTP 403 AccessDenied fails closed without fallback", statusCode: http.StatusForbidden, code: "AccessDenied", wantErr: merr.ErrIoPermissionDenied},
+	}
+
+	for _, tc := range noFallbackCases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+			var individualCalls atomic.Int32
+			mcm := newTestMinioRemoteChunkManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(tc.statusCode)
+					_, _ = fmt.Fprintf(w, `<Error><Code>%s</Code><Message>error</Message></Error>`, tc.code)
+				case r.Method == http.MethodDelete:
+					individualCalls.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+
+			results := mcm.MultiRemoveWithResult(context.Background(), []string{"a", "b"})
+			require.Len(t, results, 2)
+			for _, r := range results {
+				assert.ErrorIs(t, r.Err, tc.wantErr)
+			}
+			assert.Zero(t, individualCalls.Load(), "transient/throttling/permission errors must not trigger individual DELETE storms")
+		})
+	}
+
+	t.Run("context canceled fails closed without fallback", func(t *testing.T) {
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+		var individualCalls atomic.Int32
+		mcm := newTestMinioRemoteChunkManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodDelete {
+				individualCalls.Add(1)
+			}
+			w.WriteHeader(http.StatusNotImplemented)
+		}))
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		results := mcm.MultiRemoveWithResult(ctx, []string{"a", "b"})
+		require.Len(t, results, 2)
+		for _, r := range results {
+			assert.ErrorIs(t, r.Err, context.Canceled)
+		}
+		assert.Zero(t, individualCalls.Load())
+	})
+}
+
+func TestRemoteChunkManagerDeleteRateLimitAndSlowdown(t *testing.T) {
+	params := paramtable.Get()
+	oldEnableBulk := params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.GetValue()
+	oldRateLimit := params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.GetValue()
+	oldConcurrency := params.DataCoordCfg.GCRemoveConcurrent.GetValue()
+	t.Cleanup(func() {
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, oldEnableBulk))
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, oldRateLimit))
+		require.NoError(t, params.Save(params.DataCoordCfg.GCRemoveConcurrent.Key, oldConcurrency))
+	})
+
+	t.Run("rate limit handles batch larger than burst without error", func(t *testing.T) {
+		// Limit=50 keys/s -> burst=50. Deleting 65 keys in one bulk batch requires
+		// chunked WaitN (50 + 15) and ~300ms elapsed, without WaitN exceeding burst.
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, "50"))
+		client := &prefixBatchObjectStorageTarget{}
+		mcm := &RemoteChunkManager{client: client, bucketName: "bucket"}
+
+		keys := make([]string, 65)
+		for i := range keys {
+			keys[i] = fmt.Sprintf("k-%d", i)
+		}
+		start := time.Now()
+		results := mcm.MultiRemoveWithResult(context.Background(), keys)
+		elapsed := time.Since(start)
+		require.Len(t, results, 65)
+		for _, r := range results {
+			assert.NoError(t, r.Err)
+		}
+		assert.GreaterOrEqual(t, elapsed, 200*time.Millisecond)
+	})
+
+	t.Run("rate limit cancellation fails closed before issuing deletes", func(t *testing.T) {
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, "1"))
+		client := &prefixBatchObjectStorageTarget{}
+		mcm := &RemoteChunkManager{client: client, bucketName: "bucket"}
+		// Consume the initial 1-token burst.
+		_ = mcm.MultiRemoveWithResult(context.Background(), []string{"warm"})
+		require.Len(t, client.removeBatches, 1)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		results := mcm.MultiRemoveWithResult(ctx, []string{"k1", "k2", "k3"})
+		require.Len(t, results, 3)
+		for _, r := range results {
+			assert.Error(t, r.Err)
+		}
+		assert.Len(t, client.removeBatches, 1, "canceled rate-limit wait must not send bulk delete")
+	})
+
+	t.Run("MultiRemoveWithPrefix honors slowdown semaphore resize", func(t *testing.T) {
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, "0"))
+		require.NoError(t, params.Save(params.DataCoordCfg.GCRemoveConcurrent.Key, "4"))
+
+		started := make(chan string, 8)
+		release := make(chan struct{})
+		var active atomic.Int32
+		var maxActive atomic.Int32
+		client := &slowdownPrefixObjectStorageTarget{
+			walk: func(_ context.Context, _ string, prefix string, _ bool, walkFunc ChunkObjectWalkFunc) error {
+				cur := active.Add(1)
+				for {
+					prev := maxActive.Load()
+					if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				started <- prefix
+				<-release
+				active.Add(-1)
+				walkFunc(&ChunkObjectInfo{FilePath: prefix + "obj"})
+				return nil
+			},
+		}
+		mcm := &RemoteChunkManager{client: client, bucketName: "bucket"}
+		sem := syncutil.NewSemaphore(1)
+		ctx := WithRemoveConcurrencyLimit(context.Background(), sem)
+
+		done := make(chan []RemovePrefixResult, 1)
+		go func() {
+			done <- mcm.MultiRemoveWithPrefix(ctx, []string{"p1/", "p2/", "p3/", "p4/"})
+		}()
+
+		// While slowed down to 1, only one prefix listing may run.
+		require.NotEmpty(t, <-started)
+		select {
+		case p := <-started:
+			t.Fatalf("expected slowdown semaphore to cap prefix listings at 1, but %s also started", p)
+		case <-time.After(30 * time.Millisecond):
+		}
+		assert.EqualValues(t, 1, maxActive.Load())
+
+		// Recover concurrency to 4: remaining 3 prefixes should start concurrently.
+		sem.SetCapacity(4)
+		for range 3 {
+			require.NotEmpty(t, <-started)
+		}
+		assert.GreaterOrEqual(t, maxActive.Load(), int32(2))
+		close(release)
+
+		results := <-done
+		require.Len(t, results, 4)
+		for _, r := range results {
+			assert.NoError(t, r.Err)
+			assert.Equal(t, 1, r.Removed)
+		}
+	})
+}
+
+type slowdownPrefixObjectStorageTarget struct {
+	prefixBatchObjectStorageTarget
+	walk func(ctx context.Context, bucketName, prefix string, recursive bool, walkFunc ChunkObjectWalkFunc) error
+}
+
+func (s *slowdownPrefixObjectStorageTarget) WalkWithObjects(ctx context.Context, bucketName, prefix string, recursive bool, walkFunc ChunkObjectWalkFunc) error {
+	return s.walk(ctx, bucketName, prefix, recursive, walkFunc)
 }
 
 func TestServerObjectStoreCopy(t *testing.T) {

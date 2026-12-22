@@ -7179,6 +7179,8 @@ type dataCoordConfig struct {
 	GCRemoveConcurrent                     ParamItem `refreshable:"false"`
 	GCDroppedSegmentBatchSize              ParamItem `refreshable:"true"`
 	GCIndexFileBatchSize                   ParamItem `refreshable:"true"`
+	GCBatchDeleteEnableBulkRemove          ParamItem `refreshable:"true"`
+	GCBatchDeleteMaxDeleteKeysPerSec       ParamItem `refreshable:"true"`
 	GCScanIntervalInHour                   ParamItem `refreshable:"false"`
 	GCSlowDownCPUUsageThreshold            ParamItem `refreshable:"false"`
 	SnapshotPendingTimeout                 ParamItem `refreshable:"true"`
@@ -8444,11 +8446,11 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 	p.GCDroppedSegmentBatchSize = ParamItem{
 		Key:          "dataCoord.gc.droppedSegment.batchDelete.batchSize",
 		Version:      "2.6.7",
-		DefaultValue: "1000",
+		DefaultValue: "256",
 		Formatter: func(value string) string {
 			num, err := strconv.Atoi(value)
 			if err != nil || num <= 0 || num > 1000 {
-				return "1000"
+				return "256"
 			}
 			return value
 		},
@@ -8472,6 +8474,31 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		Export: true,
 	}
 	p.GCIndexFileBatchSize.Init(base.mgr)
+
+	p.GCBatchDeleteEnableBulkRemove = ParamItem{
+		Key:          "dataCoord.gc.batchDelete.enableBulkRemove",
+		Version:      "2.6.7",
+		DefaultValue: "true",
+		Doc:          "whether batch GC uses native S3 Multi-Delete requests; when false, uses bounded individual deletes",
+		Export:       true,
+	}
+	p.GCBatchDeleteEnableBulkRemove.Init(base.mgr)
+
+	p.GCBatchDeleteMaxDeleteKeysPerSec = ParamItem{
+		Key:          "dataCoord.gc.batchDelete.maxDeleteKeysPerSec",
+		Version:      "2.6.7",
+		DefaultValue: "2000",
+		Formatter: func(value string) string {
+			num, err := strconv.ParseFloat(value, 64)
+			if err != nil || num < 0 {
+				return "2000"
+			}
+			return value
+		},
+		Doc:    "maximum object keys deleted per second across DataCoord batch GC deletes (0 means unlimited)",
+		Export: true,
+	}
+	p.GCBatchDeleteMaxDeleteKeysPerSec.Init(base.mgr)
 
 	p.SnapshotPendingTimeout = ParamItem{
 		Key:          "dataCoord.snapshot.pendingTimeout",

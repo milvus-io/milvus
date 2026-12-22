@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"math"
 	"strings"
 	"sync"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/minio/minio-go/v7"
 	"golang.org/x/exp/mmap"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/time/rate"
 
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -67,6 +69,52 @@ type BulkObjectStorage interface {
 	RemoveObjects(ctx context.Context, bucketName string, objectNames []string) []RemoveResult
 }
 
+const maxBulkRemoveKeys = 1000
+
+var fallbackDeleteRateLimiter dynamicDeleteRateLimiter
+
+type dynamicDeleteRateLimiter struct {
+	mu      sync.Mutex
+	limiter *rate.Limiter
+	limit   float64
+	burst   int
+}
+
+func (l *dynamicDeleteRateLimiter) getLimiter(limit float64) (*rate.Limiter, int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	burst := max(1, int(math.Ceil(limit)))
+	if l.limiter == nil || l.limit != limit || l.burst != burst {
+		l.limiter = rate.NewLimiter(rate.Limit(limit), burst)
+		l.limit = limit
+		l.burst = burst
+	}
+	return l.limiter, l.burst
+}
+
+func (l *dynamicDeleteRateLimiter) wait(ctx context.Context, n int) error {
+	if l == nil {
+		l = &fallbackDeleteRateLimiter
+	}
+	if n <= 0 {
+		return nil
+	}
+	remaining := n
+	for remaining > 0 {
+		limit := paramtable.Get().DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.GetAsFloat()
+		if limit <= 0 {
+			return ctx.Err()
+		}
+		limiter, burst := l.getLimiter(limit)
+		step := min(remaining, burst)
+		if err := limiter.WaitN(ctx, step); err != nil {
+			return err
+		}
+		remaining -= step
+	}
+	return nil
+}
+
 // RemoteChunkManager is responsible for read and write data stored in mminio.
 type RemoteChunkManager struct {
 	client ObjectStorage
@@ -76,6 +124,7 @@ type RemoteChunkManager struct {
 	rootPath   string
 
 	readRetryAttempts uint
+	deleteLimiter     *dynamicDeleteRateLimiter
 }
 
 var _ ChunkManager = (*RemoteChunkManager)(nil)
@@ -99,6 +148,7 @@ func NewRemoteChunkManager(ctx context.Context, c *objectstorage.Config) (*Remot
 		bucketName:        c.BucketName,
 		rootPath:          strings.TrimLeft(c.RootPath, "/"),
 		readRetryAttempts: c.ReadRetryAttempts,
+		deleteLimiter:     &dynamicDeleteRateLimiter{},
 	}
 	mlog.Info(ctx, "remote chunk manager init success.", mlog.String("remote", c.CloudProvider), mlog.String("bucketname", c.BucketName), mlog.String("root", mcm.RootPath()))
 	return mcm, nil
@@ -111,6 +161,7 @@ func NewRemoteChunkManagerForTesting(c *minio.Client, bucket string, rootPath st
 		bucketName:        bucket,
 		rootPath:          rootPath,
 		readRetryAttempts: 10,
+		deleteLimiter:     &dynamicDeleteRateLimiter{},
 	}
 	return mcm
 }
@@ -326,37 +377,97 @@ func (mcm *RemoteChunkManager) MultiRemove(ctx context.Context, keys []string) e
 }
 
 // MultiRemoveWithResult deletes objects and returns exactly one result per
-// input key. Object stores with a native bulk API use it; other stores retain
-// the existing individual-delete behavior.
+// input key. Object stores with a native bulk API use it when enabled by
+// configuration, and automatically fall back to bounded individual deletes
+// when the endpoint reports HTTP 501/405 or an unusable zero-outcome response.
+// Transient throttling, permission, network, and cancellation errors fail
+// closed without triggering individual-delete storms.
 func (mcm *RemoteChunkManager) MultiRemoveWithResult(ctx context.Context, keys []string) []RemoveResult {
-	if bulkClient, ok := mcm.client.(BulkObjectStorage); ok {
-		start := timerecord.NewTimeRecorder("removeObjects")
-		results := bulkClient.RemoveObjects(ctx, mcm.bucketName, keys)
-
-		metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.TotalLabel).Add(float64(len(keys)))
-		var success, canceled, failed int
-		for i := range results {
-			if errors.Is(results[i].Err, merr.ErrIoKeyNotFound) {
-				results[i].Err = nil
-			}
-			switch {
-			case results[i].Err == nil:
-				success++
-			case errors.Is(results[i].Err, context.Canceled):
-				canceled++
-			default:
-				failed++
-			}
-		}
-		metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.SuccessLabel).Add(float64(success))
-		metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.CancelLabel).Add(float64(canceled))
-		metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.FailLabel).Add(float64(failed))
-		metrics.PersistentDataRequestLatency.WithLabelValues(metrics.DataRemoveLabel).
-			Observe(float64(start.ElapseSpan().Milliseconds()))
-		return results
+	if len(keys) == 0 {
+		return make([]RemoveResult, 0)
+	}
+	enableBulk := paramtable.Get().DataCoordCfg.GCBatchDeleteEnableBulkRemove.GetAsBool()
+	bulkClient, isBulk := mcm.client.(BulkObjectStorage)
+	if !isBulk || !enableBulk {
+		return mcm.multiRemoveIndividually(ctx, keys)
 	}
 
+	results := make([]RemoveResult, 0, len(keys))
+	for start := 0; start < len(keys); start += maxBulkRemoveKeys {
+		end := min(start+maxBulkRemoveKeys, len(keys))
+		chunk := keys[start:end]
+		if err := mcm.deleteLimiter.wait(ctx, len(chunk)); err != nil {
+			for i := start; i < len(keys); i++ {
+				results = append(results, RemoveResult{Path: keys[i], Err: err})
+			}
+			return results
+		}
+
+		tr := timerecord.NewTimeRecorder("removeObjects")
+		chunkResults := bulkClient.RemoveObjects(ctx, mcm.bucketName, chunk)
+
+		var fallbackIndices []int
+		var fallbackKeys []string
+		if ctx.Err() == nil {
+			for i, res := range chunkResults {
+				if errors.Is(res.Err, errBulkRemoveUnsupported) {
+					fallbackIndices = append(fallbackIndices, i)
+					fallbackKeys = append(fallbackKeys, res.Path)
+				}
+			}
+		}
+
+		if len(fallbackKeys) > 0 {
+			mlog.RatedWarn(ctx, 10, "bulk object remove unsupported or unusable response, falling back to individual deletes",
+				mlog.String("bucket", mcm.bucketName), mlog.Int("keyCount", len(fallbackKeys)))
+			fallbackResults := mcm.multiRemoveIndividually(ctx, fallbackKeys)
+			for idx, origPos := range fallbackIndices {
+				chunkResults[origPos] = fallbackResults[idx]
+			}
+		}
+
+		bulkHandled := len(chunkResults) - len(fallbackKeys)
+		if bulkHandled > 0 {
+			fallbackSet := make(map[int]struct{}, len(fallbackIndices))
+			for _, origPos := range fallbackIndices {
+				fallbackSet[origPos] = struct{}{}
+			}
+			metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.TotalLabel).Add(float64(bulkHandled))
+			var success, canceled, failed int
+			for i := range chunkResults {
+				if _, fellBack := fallbackSet[i]; fellBack {
+					continue
+				}
+				if errors.Is(chunkResults[i].Err, merr.ErrIoKeyNotFound) {
+					chunkResults[i].Err = nil
+				}
+				switch {
+				case chunkResults[i].Err == nil:
+					success++
+				case errors.Is(chunkResults[i].Err, context.Canceled):
+					canceled++
+				default:
+					failed++
+				}
+			}
+			metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.SuccessLabel).Add(float64(success))
+			metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.CancelLabel).Add(float64(canceled))
+			metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataRemoveLabel, metrics.FailLabel).Add(float64(failed))
+			metrics.PersistentDataRequestLatency.WithLabelValues(metrics.DataRemoveLabel).
+				Observe(float64(tr.ElapseSpan().Milliseconds()))
+		}
+
+		results = append(results, chunkResults...)
+	}
+	return results
+}
+
+func (mcm *RemoteChunkManager) multiRemoveIndividually(ctx context.Context, keys []string) []RemoveResult {
 	results := make([]RemoveResult, len(keys))
+	if len(keys) == 0 {
+		return results
+	}
+	limit := removeConcurrencyLimitFromContext(ctx)
 	var group errgroup.Group
 	concurrency := paramtable.Get().DataCoordCfg.GCRemoveConcurrent.GetAsInt()
 	if concurrency <= 0 {
@@ -366,6 +477,21 @@ func (mcm *RemoteChunkManager) MultiRemoveWithResult(ctx context.Context, keys [
 	for i, key := range keys {
 		i, key := i, key
 		group.Go(func() error {
+			if limit != nil {
+				if err := limit.Acquire(ctx); err != nil {
+					results[i] = RemoveResult{Path: key, Err: ctx.Err()}
+					return nil
+				}
+				defer limit.Release()
+			}
+			if err := ctx.Err(); err != nil {
+				results[i] = RemoveResult{Path: key, Err: err}
+				return nil
+			}
+			if err := mcm.deleteLimiter.wait(ctx, 1); err != nil {
+				results[i] = RemoveResult{Path: key, Err: err}
+				return nil
+			}
 			err := mcm.Remove(ctx, key)
 			if errors.Is(err, merr.ErrIoKeyNotFound) {
 				err = nil
@@ -406,6 +532,7 @@ func (mcm *RemoteChunkManager) MultiRemoveWithPrefix(ctx context.Context, prefix
 	if batchSize <= 0 {
 		batchSize = 1000
 	}
+	limit := removeConcurrencyLimitFromContext(ctx)
 	listConcurrency := paramtable.Get().DataCoordCfg.GCRemoveConcurrent.GetAsInt()
 	if listConcurrency <= 0 {
 		listConcurrency = 1
@@ -423,40 +550,50 @@ func (mcm *RemoteChunkManager) MultiRemoveWithPrefix(ctx context.Context, prefix
 		go func() {
 			defer workers.Done()
 			for index := range jobs {
-				processed[index] = true
-				prefix := prefixes[index]
-				if prefix == "" {
-					listErrors[index] = merr.WrapErrIoFailedMsg("refuse to remove an empty object prefix")
-					continue
-				}
-
-				start := timerecord.NewTimeRecorder("walkWithPrefixForBatchRemove")
-				metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataWalkLabel, metrics.TotalLabel).Inc()
-				stopped := false
-				err := mcm.client.WalkWithObjects(ctx, mcm.bucketName, prefix, true, func(object *ChunkObjectInfo) bool {
-					select {
-					case objects <- prefixObject{prefixIndex: index, path: object.FilePath}:
-						return true
-					case <-ctx.Done():
-						stopped = true
-						return false
+				if limit != nil {
+					if err := limit.Acquire(ctx); err != nil {
+						continue
 					}
-				})
-				if err == nil && stopped {
-					err = ctx.Err()
 				}
-				if err != nil {
-					metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataWalkLabel, metrics.FailLabel).Inc()
-					listErrors[index] = merr.Wrapf(
-						objectstorage.ToMilvusIoError(prefix, err),
-						"failed to list object prefix %s",
-						prefix,
-					)
-					continue
-				}
-				metrics.PersistentDataRequestLatency.WithLabelValues(metrics.DataWalkLabel).
-					Observe(float64(start.ElapseSpan().Milliseconds()))
-				metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataWalkLabel, metrics.SuccessLabel).Inc()
+				func() {
+					if limit != nil {
+						defer limit.Release()
+					}
+					processed[index] = true
+					prefix := prefixes[index]
+					if prefix == "" {
+						listErrors[index] = merr.WrapErrIoFailedMsg("refuse to remove an empty object prefix")
+						return
+					}
+
+					start := timerecord.NewTimeRecorder("walkWithPrefixForBatchRemove")
+					metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataWalkLabel, metrics.TotalLabel).Inc()
+					stopped := false
+					err := mcm.client.WalkWithObjects(ctx, mcm.bucketName, prefix, true, func(object *ChunkObjectInfo) bool {
+						select {
+						case objects <- prefixObject{prefixIndex: index, path: object.FilePath}:
+							return true
+						case <-ctx.Done():
+							stopped = true
+							return false
+						}
+					})
+					if err == nil && stopped {
+						err = ctx.Err()
+					}
+					if err != nil {
+						metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataWalkLabel, metrics.FailLabel).Inc()
+						listErrors[index] = merr.Wrapf(
+							objectstorage.ToMilvusIoError(prefix, err),
+							"failed to list object prefix %s",
+							prefix,
+						)
+						return
+					}
+					metrics.PersistentDataRequestLatency.WithLabelValues(metrics.DataWalkLabel).
+						Observe(float64(start.ElapseSpan().Milliseconds()))
+					metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataWalkLabel, metrics.SuccessLabel).Inc()
+				}()
 			}
 		}()
 	}

@@ -18,9 +18,11 @@ package storage
 
 import (
 	"context"
+	"encoding/xml"
 	"io"
 	"net/http"
 
+	"github.com/cockroachdb/errors"
 	"github.com/minio/minio-go/v7"
 
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -146,6 +148,35 @@ func isDeleteSucceededWithOK(err error) bool {
 	return minio.ToErrorResponse(err).StatusCode == http.StatusOK
 }
 
+// errBulkRemoveUnsupported signals that the S3 Multi-Delete endpoint is not
+// supported (HTTP 501/405) or returned a non-standard/unusable response with
+// no per-object outcomes, so RemoteChunkManager may safely fall back to
+// bounded individual deletes.
+var errBulkRemoveUnsupported = errors.New("bulk remove unsupported or unusable response")
+
+func isBulkDeleteUnsupportedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	errResp := minio.ToErrorResponse(err)
+	return errResp.StatusCode == http.StatusNotImplemented ||
+		errResp.StatusCode == http.StatusMethodNotAllowed ||
+		errResp.Code == "NotImplemented" ||
+		errResp.Code == "MethodNotAllowed"
+}
+
+func isBulkResponseXMLDecodeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var syntaxErr *xml.SyntaxError
+	var unmarshalErr xml.UnmarshalError
+	return errors.As(err, &syntaxErr) || errors.As(err, &unmarshalErr)
+}
+
 // RemoveObjects removes objects with the S3 Multi-Delete API and returns one
 // result per input object. The MinIO SDK splits the input into requests of at
 // most 1,000 objects. A response without an object name has an unknown scope,
@@ -183,12 +214,37 @@ func (minioObjectStorage *MinioObjectStorage) RemoveObjects(ctx context.Context,
 	}()
 
 	resolved := make([]bool, len(objectNames))
+	resolvedCount := 0
 	var batchErr error
+	unsupportedBulk := false
+	nonFallbackBatchErr := false
+	xmlDecodeOnlyErr := false
+	hasHTTPStatusErr := false
 	resultCh := minioObjectStorage.RemoveObjectsWithResult(ctx, bucketName, objects, minio.RemoveObjectsOptions{})
 	for result := range resultCh {
 		if result.ObjectName == "" {
 			if result.Err != nil {
-				batchErr = merr.Combine(batchErr, objectstorage.ToMilvusIoError(bucketName, result.Err))
+				errResp := minio.ToErrorResponse(result.Err)
+				switch {
+				case isBulkDeleteUnsupportedError(result.Err):
+					unsupportedBulk = true
+					hasHTTPStatusErr = true
+					batchErr = merr.Combine(batchErr, objectstorage.ToMilvusIoError(bucketName, result.Err))
+				case errResp.StatusCode != 0 || errResp.Code != "":
+					nonFallbackBatchErr = true
+					hasHTTPStatusErr = true
+					batchErr = merr.Combine(batchErr, objectstorage.ToMilvusIoError(bucketName, result.Err))
+				case isBulkResponseXMLDecodeError(result.Err):
+					xmlDecodeOnlyErr = true
+					// Avoid polluting an already-captured HTTP error (e.g., 503/403)
+					// with the trailing EOF minio-go emits when decoding an empty/consumed body.
+					if !hasHTTPStatusErr {
+						batchErr = merr.Combine(batchErr, objectstorage.ToMilvusIoError(bucketName, result.Err))
+					}
+				default:
+					nonFallbackBatchErr = true
+					batchErr = merr.Combine(batchErr, objectstorage.ToMilvusIoError(bucketName, result.Err))
+				}
 			}
 			continue
 		}
@@ -196,17 +252,35 @@ func (minioObjectStorage *MinioObjectStorage) RemoveObjects(ctx context.Context,
 		indexes, ok := positions[result.ObjectName]
 		if !ok {
 			if result.Err != nil {
+				nonFallbackBatchErr = true
 				batchErr = merr.Combine(batchErr, objectstorage.ToMilvusIoError(result.ObjectName, result.Err))
 			}
 			continue
 		}
+		if isBulkDeleteUnsupportedError(result.Err) {
+			unsupportedBulk = true
+		}
 		mappedErr := objectstorage.ToMilvusIoError(result.ObjectName, result.Err)
 		for _, index := range indexes {
-			resolved[index] = true
+			if !resolved[index] {
+				resolved[index] = true
+				resolvedCount++
+			}
 			if mappedErr != nil {
 				results[index].Err = merr.Combine(results[index].Err, mappedErr)
 			}
 		}
+	}
+
+	canFallback := ctx.Err() == nil && !nonFallbackBatchErr && (unsupportedBulk || (resolvedCount == 0 && (batchErr == nil || xmlDecodeOnlyErr)))
+	if canFallback {
+		for i := range results {
+			if !resolved[i] || results[i].Err != nil {
+				results[i].Err = merr.WrapErrIoFailedErr(errBulkRemoveUnsupported,
+					"bulk remove unsupported or returned unusable response for %s", results[i].Path)
+			}
+		}
+		return results
 	}
 
 	for i := range results {

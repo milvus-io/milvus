@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"golang.org/x/exp/mmap"
+
+	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 type StatsLogType int64
@@ -63,6 +65,26 @@ type RemovePrefixResult struct {
 	Listed  int
 	Removed int
 	Err     error
+}
+
+type removeConcurrencyLimitKey struct{}
+
+// WithRemoveConcurrencyLimit attaches a dynamically resizable concurrency
+// semaphore to ctx so RemoteChunkManager prefix listing and individual-delete
+// fallback honor GC slowdown/recovery in real time.
+func WithRemoveConcurrencyLimit(ctx context.Context, limit *syncutil.Semaphore) context.Context {
+	if limit == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, removeConcurrencyLimitKey{}, limit)
+}
+
+func removeConcurrencyLimitFromContext(ctx context.Context) *syncutil.Semaphore {
+	if ctx == nil {
+		return nil
+	}
+	limit, _ := ctx.Value(removeConcurrencyLimitKey{}).(*syncutil.Semaphore)
+	return limit
 }
 
 // BatchRemoveChunkManager is an optional capability for chunk managers that
