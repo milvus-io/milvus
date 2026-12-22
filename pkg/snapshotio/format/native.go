@@ -39,6 +39,7 @@ type NativeColumnGroupInfo struct {
 type NativeManifestFiles struct {
 	ManifestFile   string
 	ColumnFiles    []string
+	VoeFiles       []string
 	DeltaFiles     []string
 	StatsFiles     []string
 	LobFiles       []LobFileInfo

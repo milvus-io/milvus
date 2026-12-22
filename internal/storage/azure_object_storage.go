@@ -31,6 +31,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/service"
+	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
@@ -377,6 +378,9 @@ func waitAzureCopyComplete(
 				return 0, ctxErr
 			}
 			mappedErr := objectstorage.ToMilvusIoError(dstObjectName, err)
+			if errors.Is(mappedErr, merr.ErrIoKeyNotFound) {
+				return 0, &objectstore.CopyDestinationError{Err: mappedErr}
+			}
 			if merr.IsNonRetryableErr(mappedErr) {
 				return 0, mappedErr
 			}

@@ -70,6 +70,9 @@ func EnumerateSegmentFiles(ctx context.Context, segment *datapb.SegmentDescripti
 			collector.Add(SnapshotFileRef{Path: file, Type: SnapshotFileTypeStorageV3ManifestObject, SegmentID: segment.GetSegmentId()})
 		}
 	}
+	for _, file := range files.VoeFiles {
+		collector.Add(SnapshotFileRef{Path: file, Type: SnapshotFileTypeStorageV3ManifestObject, SegmentID: segment.GetSegmentId(), IsVoe: true})
+	}
 	collector.Add(SnapshotFileRef{Path: files.ManifestFile, Type: SnapshotFileTypeStorageV3ManifestFile, SegmentID: segment.GetSegmentId()})
 	for _, lob := range files.LobFiles {
 		collector.Add(SnapshotFileRef{Path: lob.Path, Type: SnapshotFileTypeStorageV3LOBFile, SegmentID: segment.GetSegmentId()})

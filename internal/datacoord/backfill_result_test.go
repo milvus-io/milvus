@@ -365,6 +365,7 @@ func TestOpsToManifestUpdates(t *testing.T) {
 		require.Len(t, u.ColumnGroups[0].Files, 1)
 		assert.Equal(t, "_data/100_a.parquet", u.ColumnGroups[0].Files[0].Path)
 		assert.Len(t, u.DropColumns, 0)
+		assert.Empty(t, u.VoeGroups)
 	})
 
 	t.Run("replace drops the target columns and re-adds", func(t *testing.T) {
@@ -375,6 +376,10 @@ func TestOpsToManifestUpdates(t *testing.T) {
 		u, err := opsToManifestUpdates(entry, "")
 		assert.NoError(t, err)
 		assert.Equal(t, []string{"100"}, u.DropColumns)
+		require.Len(t, u.VoeGroups, 1)
+		assert.True(t, u.VoeGroups[0].Replace)
+		assert.Equal(t, []int64{100}, u.VoeGroups[0].Fields)
+		assert.Empty(t, u.VoeGroups[0].Files)
 		require.Len(t, u.ColumnGroups, 1)
 		assert.Equal(t, []string{"100"}, u.ColumnGroups[0].Columns)
 	})
