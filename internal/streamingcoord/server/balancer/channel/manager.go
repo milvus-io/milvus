@@ -45,13 +45,12 @@ type (
 	}
 
 	WatchChannelAssignmentsCallbackParam struct {
-		StreamingVersion               *streamingpb.StreamingVersion
-		Version                        typeutil.VersionInt64Pair
-		CChannelAssignment             *streamingpb.CChannelAssignment
-		PChannelView                   *PChannelView // channel metas only, Stats is nil
-		Relations                      []types.PChannelInfoAssigned
-		ReplicateConfiguration         *commonpb.ReplicateConfiguration
-		ReplicateConfigurationRevision uint64
+		StreamingVersion       *streamingpb.StreamingVersion
+		Version                typeutil.VersionInt64Pair
+		CChannelAssignment     *streamingpb.CChannelAssignment
+		PChannelView           *PChannelView // channel metas only, Stats is nil
+		Relations              []types.PChannelInfoAssigned
+		ReplicateConfiguration *commonpb.ReplicateConfiguration
 	}
 	WatchChannelAssignmentsCallback func(param WatchChannelAssignmentsCallbackParam) error
 )
@@ -83,11 +82,10 @@ func RecoverChannelManager(ctx context.Context, incomingChannel ...string) (*Cha
 			Global: globalVersion, // global version should be keep increasing globally, use revision of session to promise it.
 			Local:  0,
 		},
-		metrics:                 metrics,
-		cchannelMeta:            cchannelMeta,
-		streamingVersion:        streamingVersion,
-		replicateConfig:         replicateConfig,
-		replicateConfigRevision: configMeta.GetLocalRevision(),
+		metrics:          metrics,
+		cchannelMeta:     cchannelMeta,
+		streamingVersion: streamingVersion,
+		replicateConfig:  replicateConfig,
 	}
 	replicateRole := replicateutil.RolePrimary
 	if replicateConfig != nil {
@@ -174,7 +172,6 @@ type ChannelManager struct {
 	// 1 if streaming service has been run once.
 	streamingEnableNotifiers []*syncutil.AsyncTaskNotifier[struct{}]
 	replicateConfig          *replicateutil.ConfigHelper
-	replicateConfigRevision  uint64
 	replicateRole            atomic.Int32 // lock-free snapshot published after replicateConfig is persisted
 }
 
@@ -483,7 +480,6 @@ func (cm *ChannelManager) UpdateReplicateConfiguration(ctx context.Context, resu
 	configMeta := &streamingpb.ReplicateConfigurationMeta{
 		ReplicateConfiguration: config.GetReplicateConfiguration(),
 		ForcePromoted:          msg.Header().GetForcePromote(),
-		LocalRevision:          cm.replicateConfigRevision + 1,
 	}
 	if configMeta.ForcePromoted {
 		cm.Logger().Info(ctx, "Applying force promote to replicate configuration", replicateutil.ConfigLogField(config.GetReplicateConfiguration()))
@@ -496,7 +492,6 @@ func (cm *ChannelManager) UpdateReplicateConfiguration(ctx context.Context, resu
 	cm.Logger().Info(ctx, "Saved replicate configuration", replicateutil.ConfigLogField(config.GetReplicateConfiguration()))
 
 	cm.replicateConfig = config
-	cm.replicateConfigRevision = configMeta.GetLocalRevision()
 	// Recompute availableInReplication for all channels after config update
 	for _, ch := range cm.channels {
 		ch.availableInReplication = isChannelAvailableInReplication(ch.Name(), cm.replicateConfig)
@@ -581,8 +576,10 @@ func (cm *ChannelManager) applyAssignments(cb WatchChannelAssignmentsCallback) (
 	version := cm.version
 	cchannelAssignment := proto.Clone(cm.cchannelMeta).(*streamingpb.CChannelMeta)
 	pchannelViews := newPChannelMetaView(cm.channels)
-	replicateConfig := cm.replicateConfig.GetReplicateConfiguration()
-	replicateRevision := cm.replicateConfigRevision
+	var replicateConfig *commonpb.ReplicateConfiguration
+	if cm.replicateConfig != nil {
+		replicateConfig = cm.replicateConfig.GetReplicateConfiguration()
+	}
 	cm.cond.L.Unlock()
 
 	return version, cb(WatchChannelAssignmentsCallbackParam{
@@ -591,10 +588,9 @@ func (cm *ChannelManager) applyAssignments(cb WatchChannelAssignmentsCallback) (
 		CChannelAssignment: &streamingpb.CChannelAssignment{
 			Meta: cchannelAssignment,
 		},
-		PChannelView:                   pchannelViews,
-		Relations:                      assignments,
-		ReplicateConfiguration:         replicateConfig,
-		ReplicateConfigurationRevision: replicateRevision,
+		PChannelView:           pchannelViews,
+		Relations:              assignments,
+		ReplicateConfiguration: replicateConfig,
 	})
 }
 

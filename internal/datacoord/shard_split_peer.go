@@ -39,8 +39,8 @@ import (
 
 // Peer versions exclude connection credentials and keep channel order, since
 // CDC matches channels by position across sites.
-func shardSplitTopologyVersion(cfg *commonpb.ReplicateConfiguration, localRevision uint64) (uint64, error) {
-	return metautil.ShardSplitTopologyVersion(cfg, localRevision)
+func shardSplitTopologyVersion(cfg *commonpb.ReplicateConfiguration) (uint64, error) {
+	return metautil.ShardSplitTopologyVersion(cfg)
 }
 
 type shardSplitPeerProof struct {
@@ -55,16 +55,16 @@ type shardSplitPeerProof struct {
 }
 
 func (s *Server) ShardSplitTopology(ctx context.Context) (uint64, error) {
-	cfg, revision, err := ddl.GetReplicationTopology(ctx)
+	cfg, err := ddl.GetReplicationTopology(ctx)
 	if err != nil {
 		return 0, err
 	}
-	return shardSplitTopologyVersion(cfg, revision)
+	return shardSplitTopologyVersion(cfg)
 }
 
 func (s *Server) shardSplitPeerReadiness(ctx context.Context, _ *milvuspb.GetMetricsRequest, q gjson.Result) (string, error) {
 	local := Params.CommonCfg.ClusterPrefix.GetValue()
-	config, revision, err := ddl.GetReplicationTopology(ctx)
+	config, err := ddl.GetReplicationTopology(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -75,15 +75,21 @@ func (s *Server) shardSplitPeerReadiness(ctx context.Context, _ *milvuspb.GetMet
 	if err != nil {
 		return "", err
 	}
-	mapping, err := shardSplitTopologyVersion(config, 0)
+	version, err := shardSplitTopologyVersion(config)
 	if err != nil {
 		return "", err
 	}
-	proof := shardSplitPeerProof{Cluster: local, Topology: q.Get("topology").Uint(), Collection: q.Get("collection_id").Int(), Task: q.Get("task_id").Int(), Source: q.Get("source_vchannel").String()}
+	proof := shardSplitPeerProof{
+		Cluster:    local,
+		Topology:   q.Get("topology").Uint(),
+		Collection: q.Get("collection_id").Int(),
+		Task:       q.Get("task_id").Int(),
+		Source:     q.Get("source_vchannel").String(),
+	}
 	if proof.Task == 0 {
 		// Admission-time reachability probe before PrepareShardSplit creates the task
-		// on secondaries: verify secondary role and matching channel mapping.
-		if helper.GetCurrentCluster().Role() == replicateutil.RoleSecondary && mapping == q.Get("channel_mapping").Uint() {
+		// on secondaries: verify secondary role and matching live topology/channel mapping.
+		if helper.GetCurrentCluster().Role() == replicateutil.RoleSecondary && version == proof.Topology {
 			proof.Ready = true
 		}
 		raw, err := json.Marshal(proof)
@@ -93,8 +99,7 @@ func (s *Server) shardSplitPeerReadiness(ctx context.Context, _ *milvuspb.GetMet
 	if err != nil {
 		return "", err
 	}
-	if helper.GetCurrentCluster().Role() == replicateutil.RoleSecondary && mapping == q.Get("channel_mapping").Uint() &&
-		task.GetLocalReplicationRevision() == revision && task.GetReplicateTopologyVersion() == proof.Topology &&
+	if helper.GetCurrentCluster().Role() == replicateutil.RoleSecondary && version == proof.Topology &&
 		task.GetTaskId() == proof.Task && task.GetSourceVchannel() == proof.Source && task.GetState() == datapb.ShardSplitTaskState_ShardSplitPrewarming {
 		proof.Mixed, proof.PrewarmReady, err = s.LocalShardSplitPrecondition(ctx, task)
 		if err != nil {
@@ -106,24 +111,23 @@ func (s *Server) shardSplitPeerReadiness(ctx context.Context, _ *milvuspb.GetMet
 	return string(raw), err
 }
 
+// CheckShardSplitSecondaries verifies every currently configured standby cluster
+// agrees on the live replication topology/channel mapping and has finished
+// prewarming the active split task. Evaluating live topology rather than a
+// pinned admission snapshot allows mid-split SwitchOver (promoted primary drives
+// cutover once demoted peer prewarms) and AlterReplicateConfig secondary
+// detachment to complete without stalling.
 func (s *Server) CheckShardSplitSecondaries(ctx context.Context, task *datapb.ShardSplitTaskInfo) (bool, error) {
-	cfg, revision, err := ddl.GetReplicationTopology(ctx)
+	cfg, err := ddl.GetReplicationTopology(ctx)
 	if err != nil {
 		return false, err
 	}
-	version, err := shardSplitTopologyVersion(cfg, revision)
+	version, err := shardSplitTopologyVersion(cfg)
 	if err != nil {
 		return false, err
-	}
-	if version != task.GetReplicateTopologyVersion() {
-		return false, merr.WrapErrServiceNotReadyMsg("replication topology changed for split %d", task.GetTaskId())
 	}
 	if version == 0 {
 		return true, nil
-	}
-	mapping, err := shardSplitTopologyVersion(cfg, 0)
-	if err != nil {
-		return false, err
 	}
 	local := Params.CommonCfg.ClusterPrefix.GetValue()
 	helper, err := replicateutil.NewConfigHelper(local, cfg)
@@ -149,13 +153,28 @@ func (s *Server) CheckShardSplitSecondaries(ctx context.Context, task *datapb.Sh
 			if err != nil {
 				return err
 			}
-			want := shardSplitPeerProof{Cluster: member.GetClusterId(), Topology: version, Collection: task.GetCollectionId(), Task: task.GetTaskId(), Source: funcutil.GetVirtualChannel(target, collection, index), PrewarmReady: true, Ready: true}
+			want := shardSplitPeerProof{
+				Cluster:      member.GetClusterId(),
+				Topology:     version,
+				Collection:   task.GetCollectionId(),
+				Task:         task.GetTaskId(),
+				Source:       funcutil.GetVirtualChannel(target, collection, index),
+				PrewarmReady: true,
+				Ready:        true,
+			}
 			client, err := cluster.NewPeerClient(ctx, member)
 			if err != nil {
 				return err
 			}
 			defer client.Close(ctx)
-			req, err := metricsinfo.ConstructGetMetricsRequest(map[string]any{metricsinfo.MetricTypeKey: metricsinfo.ShardSplitPrecondition, metricsinfo.MetricRequestProcessInRoleKey: typeutil.DataCoordRole, "collection_id": want.Collection, "task_id": want.Task, "topology": version, "channel_mapping": mapping, "source_vchannel": want.Source})
+			req, err := metricsinfo.ConstructGetMetricsRequest(map[string]any{
+				metricsinfo.MetricTypeKey:                 metricsinfo.ShardSplitPrecondition,
+				metricsinfo.MetricRequestProcessInRoleKey: typeutil.DataCoordRole,
+				"collection_id":                           want.Collection,
+				"task_id":                                 want.Task,
+				"topology":                                version,
+				"source_vchannel":                         want.Source,
+			})
 			if err != nil {
 				return err
 			}
@@ -178,15 +197,14 @@ func (s *Server) CheckShardSplitSecondaries(ctx context.Context, task *datapb.Sh
 }
 
 // CheckShardSplitPeersReachable verifies every configured standby peer is
-// reachable in RoleSecondary with a matching channel mapping before admitting
-// a new split task on the primary, avoiding repeated Prepare -> timeout -> Abort
-// churn while a secondary is down or partitioned.
+// reachable in RoleSecondary with a matching live topology before admitting a
+// new split task on the primary.
 func (s *Server) CheckShardSplitPeersReachable(ctx context.Context, expectedVersion uint64) error {
-	cfg, revision, err := ddl.GetReplicationTopology(ctx)
+	cfg, err := ddl.GetReplicationTopology(ctx)
 	if err != nil {
 		return err
 	}
-	version, err := shardSplitTopologyVersion(cfg, revision)
+	version, err := shardSplitTopologyVersion(cfg)
 	if err != nil {
 		return err
 	}
@@ -195,10 +213,6 @@ func (s *Server) CheckShardSplitPeersReachable(ctx context.Context, expectedVers
 	}
 	if version == 0 {
 		return nil
-	}
-	mapping, err := shardSplitTopologyVersion(cfg, 0)
-	if err != nil {
-		return err
 	}
 	local := Params.CommonCfg.ClusterPrefix.GetValue()
 	helper, err := replicateutil.NewConfigHelper(local, cfg)
@@ -225,8 +239,7 @@ func (s *Server) CheckShardSplitPeersReachable(ctx context.Context, expectedVers
 			req, err := metricsinfo.ConstructGetMetricsRequest(map[string]any{
 				metricsinfo.MetricTypeKey:                 metricsinfo.ShardSplitPrecondition,
 				metricsinfo.MetricRequestProcessInRoleKey: typeutil.DataCoordRole,
-				"topology":        version,
-				"channel_mapping": mapping,
+				"topology": version,
 			})
 			if err != nil {
 				return err

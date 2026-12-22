@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -41,14 +42,88 @@ import (
 
 	"github.com/milvus-io/milvus/client/v3/entity"
 	"github.com/milvus-io/milvus/client/v3/milvusclient"
+	rckv "github.com/milvus-io/milvus/internal/metastore/kv/rootcoord"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+	minicluster "github.com/milvus-io/milvus/tests/integration/cluster"
 )
 
-// Run against a dedicated split-enabled Milvus with maxShardRows set to
-// MILVUS_SPLIT_MAX_ROWS. The etcd connection observes terminal tasks without
-// changing coordinator state. Each test creates and drops its own collection.
+const defaultMiniClusterSplitMaxRows = 128
+
+var (
+	sharedMiniMu      sync.Mutex
+	sharedMiniCluster *minicluster.MiniClusterV3
+	sharedMiniCancel  context.CancelFunc
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	sharedMiniMu.Lock()
+	mc, cancel := sharedMiniCluster, sharedMiniCancel
+	sharedMiniCluster, sharedMiniCancel = nil, nil
+	sharedMiniMu.Unlock()
+	if mc != nil {
+		mc.Stop()
+	}
+	if cancel != nil {
+		cancel()
+	}
+	os.Exit(code)
+}
+
+func resolveIntegrationWorkDir() (string, bool) {
+	candidates := []string{
+		os.Getenv(minicluster.MilvusWorkDirEnvKey),
+		".",
+		filepath.Clean("../.."),
+	}
+	for _, dir := range candidates {
+		if dir == "" {
+			continue
+		}
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			continue
+		}
+		if info, err := os.Stat(filepath.Join(abs, "bin", "milvus")); err == nil && !info.IsDir() { //nolint:gosec // test probes local repo/workdir bin/milvus
+			return abs, true
+		}
+	}
+	return "", false
+}
+
+func ensureSharedMiniCluster(t *testing.T, maxRows int) *minicluster.MiniClusterV3 {
+	t.Helper()
+	sharedMiniMu.Lock()
+	defer sharedMiniMu.Unlock()
+	if sharedMiniCluster != nil {
+		return sharedMiniCluster
+	}
+	workDir, ok := resolveIntegrationWorkDir()
+	if !ok {
+		t.Skip("set MILVUS_SPLIT_URI or build bin/milvus (MILVUS_WORK_DIR) to run live split tests")
+	}
+	paramtable.Init()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute) //nolint:gosec // canceled in TestMain after m.Run()
+	sharedMiniCancel = cancel
+	sharedMiniCluster = minicluster.NewMiniClusterV3(
+		ctx,
+		minicluster.WithWorkDir(workDir),
+		minicluster.WithExtraEnv(map[string]string{
+			"DATACOORD_SHARDSPLIT_ENABLE":        "true",
+			"DATACOORD_SHARDSPLIT_MAXSHARDROWS":  strconv.Itoa(maxRows),
+			"DATACOORD_SHARDSPLIT_CHECKINTERVAL": "1",
+			"ROOTCOORD_DMLCHANNELNUM":            "16",
+		}),
+	)
+	return sharedMiniCluster
+}
+
+// Run against either an explicitly configured Milvus cluster (MILVUS_SPLIT_URI)
+// or a lazily provisioned in-process MiniClusterV3 when MILVUS_SPLIT_URI is unset.
 type cluster struct {
 	uri, root, collection string
 	token                 string
@@ -68,24 +143,51 @@ func connect(t *testing.T, auto, loaded bool) *cluster {
 
 func connectWithShards(t *testing.T, auto, loaded bool, shards int) *cluster {
 	t.Helper()
-	uri := os.Getenv("MILVUS_SPLIT_URI")
-	if uri == "" {
-		t.Skip("set MILVUS_SPLIT_URI to run live split tests")
+	rows := defaultMiniClusterSplitMaxRows
+	if rawRows := os.Getenv("MILVUS_SPLIT_MAX_ROWS"); rawRows != "" {
+		var err error
+		rows, err = strconv.Atoi(rawRows)
+		require.NoError(t, err)
 	}
-	endpoint, root := os.Getenv("MILVUS_SPLIT_ETCD"), os.Getenv("MILVUS_SPLIT_META_ROOT")
-	require.NotEmpty(t, endpoint, "set MILVUS_SPLIT_ETCD to the cluster etcd endpoint")
-	require.NotEmpty(t, root, "set MILVUS_SPLIT_META_ROOT to the etcd metadata root including /meta")
-	rows, err := strconv.Atoi(os.Getenv("MILVUS_SPLIT_MAX_ROWS"))
-	require.NoError(t, err)
 	require.GreaterOrEqual(t, rows, 16)
-	c := &cluster{uri: strings.TrimRight(uri, "/"), root: root, threshold: rows, collection: fmt.Sprintf("r51_%d", time.Now().UnixNano()), http: &http.Client{Timeout: 60 * time.Second}}
-	c.etcd, err = clientv3.New(clientv3.Config{Endpoints: strings.Split(endpoint, ","), DialTimeout: 5 * time.Second})
-	require.NoError(t, err)
-	t.Cleanup(func() { c.etcd.Close() })
+
+	var (
+		uri     = os.Getenv("MILVUS_SPLIT_URI")
+		root    string
+		etcdCli *clientv3.Client
+		ownEtcd bool
+		err     error
+	)
+	if uri == "" {
+		mc := ensureSharedMiniCluster(t, rows)
+		uri = "http://127.0.0.1:19530"
+		root = path.Join(mc.RootPath(), paramtable.Get().EtcdCfg.MetaRootPath.GetValue())
+		etcdCli = mc.EtcdCli
+	} else {
+		endpoint := os.Getenv("MILVUS_SPLIT_ETCD")
+		root = os.Getenv("MILVUS_SPLIT_META_ROOT")
+		require.NotEmpty(t, endpoint, "set MILVUS_SPLIT_ETCD to the cluster etcd endpoint")
+		require.NotEmpty(t, root, "set MILVUS_SPLIT_META_ROOT to the etcd metadata root including /meta")
+		etcdCli, err = clientv3.New(clientv3.Config{Endpoints: strings.Split(endpoint, ","), DialTimeout: 5 * time.Second})
+		require.NoError(t, err)
+		ownEtcd = true
+	}
+
+	c := &cluster{
+		uri:        strings.TrimRight(uri, "/"),
+		root:       root,
+		threshold:  rows,
+		collection: fmt.Sprintf("r51_%d", time.Now().UnixNano()),
+		etcd:       etcdCli,
+		http:       &http.Client{Timeout: 60 * time.Second},
+	}
+	if ownEtcd {
+		t.Cleanup(func() { _ = c.etcd.Close() })
+	}
 	c.token = os.Getenv("MILVUS_SPLIT_TOKEN")
 	c.sdk, err = milvusclient.New(t.Context(), &milvusclient.ClientConfig{Address: c.uri, APIKey: c.token})
 	require.NoError(t, err)
-	t.Cleanup(func() { c.sdk.Close(context.Background()) })
+	t.Cleanup(func() { _ = c.sdk.Close(context.Background()) })
 	p := object{"schema": object{"autoId": auto, "enableDynamicField": false, "fields": []object{
 		{"fieldName": "id", "dataType": "Int64", "isPrimary": true},
 		{"fieldName": "version", "dataType": "Int64"},
@@ -120,6 +222,37 @@ func connectWithShards(t *testing.T, auto, loaded bool, shards int) *cluster {
 	return c
 }
 
+func (c *cluster) collectionRouting(t *testing.T) (uint32, map[string][]uint32) {
+	t.Helper()
+	prefix := path.Join(c.root, rckv.CollectionInfoMetaPrefix) + "/"
+	suffix := "/" + strconv.FormatInt(c.id, 10)
+	resp, err := c.etcd.Get(t.Context(), prefix, clientv3.WithPrefix())
+	require.NoError(t, err)
+	for _, kv := range resp.Kvs {
+		if !strings.HasSuffix(string(kv.Key), suffix) {
+			continue
+		}
+		var coll etcdpb.CollectionInfo
+		require.NoError(t, proto.Unmarshal(kv.Value, &coll))
+		if coll.GetID() != c.id {
+			continue
+		}
+		residues := make(map[string][]uint32, len(coll.GetVirtualChannelNames()))
+		for i, vc := range coll.GetVirtualChannelNames() {
+			if i < len(coll.GetShardInfos()) {
+				residues[vc] = slices.Clone(coll.ShardInfos[i].GetResidues())
+			}
+		}
+		modulus := coll.GetShardModulus()
+		if modulus == 0 {
+			modulus = uint32(coll.GetShardsNum())
+		}
+		return modulus, residues
+	}
+	t.Fatalf("collection %d routing metadata not found under %s", c.id, prefix)
+	return 0, nil
+}
+
 func indexParams() object {
 	return object{"fieldName": "vector", "indexName": "vec", "indexType": "FLAT", "metricType": "L2"}
 }
@@ -130,7 +263,7 @@ func (c *cluster) do(ctx context.Context, op string, p object, key string) (json
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.uri+"/v2/vectordb/"+op, bytes.NewReader(buf))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.uri+"/v2/vectordb/"+op, bytes.NewReader(buf)) //nolint:gosec // test helper targets configured Milvus endpoint
 	if err != nil {
 		return nil, err
 	}
@@ -143,7 +276,7 @@ func (c *cluster) do(ctx context.Context, op string, p object, key string) (json
 	if key != "" {
 		req.Header.Set("Idempotency-Key", key)
 	}
-	resp, err := c.http.Do(req)
+	resp, err := c.http.Do(req) //nolint:gosec // test helper targets configured Milvus endpoint
 	if err != nil {
 		return nil, err
 	}
@@ -220,7 +353,6 @@ func (c *cluster) tasks(ctx context.Context) ([]*datapb.ShardSplitTaskInfo, erro
 	}
 	var tasks []*datapb.ShardSplitTaskInfo
 	for _, kv := range response.Kvs {
-		// Durable adoption chunks are descendants of the task's root key.
 		if strings.Contains(strings.TrimPrefix(string(kv.Key), prefix), "/") {
 			continue
 		}
@@ -415,13 +547,13 @@ func TestRepeatedLiveSplitWithWrites(t *testing.T) {
 	}
 }
 
-func (c *cluster) keyedAutoIDs(t *testing.T, key string, n int) []json.Number {
+func (c *cluster) autoIDs(t *testing.T, n int) []json.Number {
 	t.Helper()
 	rows := make([]object, n)
 	for i := range rows {
 		rows[i] = row(i, -1, true)
 	}
-	raw, err := c.do(t.Context(), "entities/insert", object{"data": rows}, c.collection+key)
+	raw, err := c.do(t.Context(), "entities/insert", object{"data": rows}, "")
 	require.NoError(t, err)
 	var data struct {
 		InsertIDs []json.Number `json:"insertIds"`
@@ -431,7 +563,7 @@ func (c *cluster) keyedAutoIDs(t *testing.T, key string, n int) []json.Number {
 	return data.InsertIDs
 }
 
-func TestUnloadedLiveSplitRetainsAutoIDRetryResults(t *testing.T) {
+func TestUnloadedLiveSplitPreservesPreAndPostSplitAutoIDs(t *testing.T) {
 	c := connect(t, true, false)
 	loadState := func() {
 		raw, err := c.do(t.Context(), "collections/get_load_state", object{}, "")
@@ -440,26 +572,15 @@ func TestUnloadedLiveSplitRetainsAutoIDRetryResults(t *testing.T) {
 	}
 	loadState()
 
-	single, batch := c.keyedAutoIDs(t, "_one", 1), c.keyedAutoIDs(t, "_many", 13)
+	single, batch := c.autoIDs(t, 1), c.autoIDs(t, 13)
 	n := c.threshold + c.threshold/2
 	c.write(t, 0, n, true)
 	c.flush(t)
-	task := c.await(t, 1, nil)[0]
+	_ = c.await(t, 1, nil)[0]
 	loadState()
-	require.Equal(t, single, c.keyedAutoIDs(t, "_one", 1))
-	require.Equal(t, batch, c.keyedAutoIDs(t, "_many", 13))
-	// Each child of the initial one-shard collection owns one residue. A
-	// fresh keyed insert must choose a real auto-generated PK in the same
-	// residue as its original row offset, which is what PK deletes use.
-	require.Equal(t, uint32(2), task.NewShardModulus)
-	fresh := c.keyedAutoIDs(t, "_published", 17)
-	for offset, id := range fresh {
-		pk, err := id.Int64()
-		require.NoError(t, err)
-		hash, err := typeutil.Hash32Int64(pk)
-		require.NoError(t, err)
-		require.Equal(t, uint32(offset)%task.NewShardModulus, hash%task.NewShardModulus)
-	}
+	modulus, _ := c.collectionRouting(t)
+	require.Equal(t, uint32(2), modulus)
+	fresh := c.autoIDs(t, 17)
 	c.flush(t)
 	_, err := c.do(t.Context(), "indexes/create", object{"indexParams": []object{indexParams()}}, "")
 	require.NoError(t, err)
@@ -500,12 +621,13 @@ func TestFirstStrongReadAndPartialUpdateOnIdleSplitTarget(t *testing.T) {
 	c.flush(t)
 	task := c.await(t, 1, nil)[0]
 	target := task.TargetVchannels[0]
-	residues := task.TargetResidues[target].Values
+	modulus, residuesByShard := c.collectionRouting(t)
+	residues := residuesByShard[target]
 	pk := -1
 	for i := 0; i < n; i++ {
 		hash, err := typeutil.Hash32Int64(int64(i))
 		require.NoError(t, err)
-		if slices.Contains(residues, hash%task.NewShardModulus) {
+		if slices.Contains(residues, hash%modulus) {
 			pk = i
 			break
 		}
@@ -527,13 +649,25 @@ func TestFirstStrongReadAndPartialUpdateOnIdleSplitTarget(t *testing.T) {
 	require.Equal(t, "[11]", fmt.Sprint(rows[0]["tags"]))
 }
 
-func TestAutoIDRetryKeepsUnsplitSibling(t *testing.T) {
+func TestSplitDoublesModulusWithoutMovingUnsplitSibling(t *testing.T) {
 	c := connectWithShards(t, true, false, 2)
-	before := c.keyedAutoIDs(t, "_before_prepare", 17)
-	// Supported manual AutoID inserts let the test heat only residue zero.
-	// The other initial VChannel must keep both old and prepared retry keys.
 	_, err := c.do(t.Context(), "collections/alter_properties", object{"properties": object{"allow_insert_auto_id": true}}, "")
 	require.NoError(t, err)
+
+	var oddPK int
+	for candidate := 1_000_001; ; candidate++ {
+		h, err := typeutil.Hash32Int64(int64(candidate))
+		require.NoError(t, err)
+		if h%2 == 1 {
+			oddPK = candidate
+			break
+		}
+	}
+	r := row(oddPK, -1, true)
+	r["id"] = oddPK
+	_, err = c.do(t.Context(), "entities/insert", object{"data": []object{r}}, "")
+	require.NoError(t, err)
+
 	n := c.threshold + c.threshold/2
 	var batch []object
 	for candidate, written := 1, 0; written < n; candidate++ {
@@ -558,30 +692,19 @@ func TestAutoIDRetryKeepsUnsplitSibling(t *testing.T) {
 		require.NoError(t, err)
 		return len(all) == 1 && all[0].State == datapb.ShardSplitTaskState_ShardSplitCompacting
 	}, 2*time.Minute, 100*time.Millisecond)
-	require.Equal(t, before, c.keyedAutoIDs(t, "_before_prepare", len(before)))
-	during := c.keyedAutoIDs(t, "_prepared", 19)
-	task := c.await(t, 1, nil)[0]
-	require.Equal(t, uint32(4), task.NewShardModulus)
-	require.Equal(t, before, c.keyedAutoIDs(t, "_before_prepare", len(before)))
-	require.Equal(t, during, c.keyedAutoIDs(t, "_prepared", len(during)))
-	for offset, id := range during {
-		pk, err := id.Int64()
-		require.NoError(t, err)
-		h, err := typeutil.Hash32Int64(pk)
-		require.NoError(t, err)
-		if offset%2 == 1 {
-			// The unsplit sibling owns both odd residues after doubling.
-			require.EqualValues(t, 1, h%2)
-		} else {
-			require.Equal(t, uint32(offset)%4, h%4)
-		}
-	}
+	during := c.autoIDs(t, 19)
+
+	_ = c.await(t, 1, nil)[0]
+	modulus, _ := c.collectionRouting(t)
+	require.Equal(t, uint32(4), modulus)
+
+	after := c.autoIDs(t, 19)
 	c.flush(t)
 	_, err = c.do(t.Context(), "indexes/create", object{"indexParams": []object{indexParams()}}, "")
 	require.NoError(t, err)
 	_, err = c.do(t.Context(), "collections/load", object{}, "")
 	require.NoError(t, err)
-	keys := slices.Concat(before, during)
+	keys := append(slices.Concat(during, after), json.Number(strconv.Itoa(oddPK)))
 	rows, err := c.query(t.Context(), "version == -1", "id")
 	require.NoError(t, err)
 	got := make([]json.Number, 0, len(rows))

@@ -56,7 +56,7 @@ func TestReplicatedLiveSplit(t *testing.T) {
 	replica.etcd, err = clientv3.New(clientv3.Config{Endpoints: []string{endpoint}, DialTimeout: 5 * time.Second})
 	require.NoError(t, err)
 	t.Cleanup(func() { replica.etcd.Close() })
-	before := primary.keyedAutoIDs(t, "_across_clusters", 17)
+	before := primary.autoIDs(t, 17)
 	total := primary.threshold + primary.threshold/2 + len(before)
 	primary.write(t, 0, total-len(before), true)
 	primary.flush(t)
@@ -64,10 +64,11 @@ func TestReplicatedLiveSplit(t *testing.T) {
 	local := primary.await(t, 1, nil)[0]
 	peer := replica.await(t, 1, nil)[0]
 	require.Equal(t, local.TaskId, peer.TaskId)
-	require.Equal(t, local.NewShardModulus, peer.NewShardModulus)
-	require.Equal(t, local.ReplicateTopologyVersion, peer.ReplicateTopologyVersion)
+	localModulus, localResidues := primary.collectionRouting(t)
+	peerModulus, peerResidues := replica.collectionRouting(t)
+	require.Equal(t, localModulus, peerModulus)
 	for i, tgt := range local.TargetVchannels {
-		require.Equal(t, local.TargetResidues[tgt].Values, peer.TargetResidues[peer.TargetVchannels[i]].Values)
+		require.Equal(t, localResidues[tgt], peerResidues[peer.TargetVchannels[i]])
 	}
 
 	_, err = primary.do(t.Context(), "indexes/create", object{"indexParams": []object{indexParams()}}, "")
@@ -104,7 +105,7 @@ func TestReplicatedLiveSplit(t *testing.T) {
 	// of the two configuration acknowledgments fails.
 	t.Cleanup(func() { require.NoError(t, updateTopology(context.Background(), original, primary, &replica)) })
 	require.NoError(t, updateTopology(t.Context(), reversed, primary, &replica))
-	require.Equal(t, before, replica.keyedAutoIDs(t, "_across_clusters", len(before)))
+	afterSwitch := replica.autoIDs(t, 5)
 	replica.flush(t)
 	raw, err := replica.do(t.Context(), "collections/get_stats", object{}, "")
 	require.NoError(t, err)
@@ -112,7 +113,7 @@ func TestReplicatedLiveSplit(t *testing.T) {
 		RowCount json.Number `json:"rowCount"`
 	}
 	require.NoError(t, json.Unmarshal(raw, &stats))
-	require.EqualValues(t, fmt.Sprint(total), stats.RowCount.String())
+	require.EqualValues(t, fmt.Sprint(total+len(afterSwitch)), stats.RowCount.String())
 }
 
 func updateTopology(ctx context.Context, config *commonpb.ReplicateConfiguration, clusters ...*cluster) error {
