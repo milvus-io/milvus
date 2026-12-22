@@ -15,7 +15,47 @@ const (
 	queryViewPChannelNameMetadataKey       = "milvus-query-view-pchannel"
 	queryViewPChannelTermMetadataKey       = "milvus-query-view-pchannel-term"
 	queryViewPChannelAccessModeMetadataKey = "milvus-query-view-pchannel-access-mode"
+	queryViewSyncClientIDMetadataKey       = "milvus-query-view-sync-client-id"
+	queryViewSyncStreamSeqMetadataKey      = "milvus-query-view-sync-stream-seq"
 )
+
+// QueryViewSyncStreamIdentity identifies a client syncer instance and its
+// monotonically increasing stream attempt sequence for stale-stream fencing.
+type QueryViewSyncStreamIdentity struct {
+	ClientID string
+	Seq      uint64
+}
+
+// EncodeQueryViewSyncStreamToOutgoingContext attaches optional client stream
+// identity metadata used to fence delayed/reordered sync stream opens.
+func EncodeQueryViewSyncStreamToOutgoingContext(ctx context.Context, clientID string, seq uint64) context.Context {
+	if clientID == "" || seq == 0 {
+		return ctx
+	}
+	return metadata.AppendToOutgoingContext(ctx,
+		queryViewSyncClientIDMetadataKey, clientID,
+		queryViewSyncStreamSeqMetadataKey, strconv.FormatUint(seq, 10),
+	)
+}
+
+// DecodeQueryViewSyncStreamFromIncomingContext extracts optional client stream
+// identity metadata from an incoming gRPC stream context.
+func DecodeQueryViewSyncStreamFromIncomingContext(ctx context.Context) (QueryViewSyncStreamIdentity, bool) {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return QueryViewSyncStreamIdentity{}, false
+	}
+	clientID := firstQueryViewMetadataValue(md, queryViewSyncClientIDMetadataKey)
+	seqStr := firstQueryViewMetadataValue(md, queryViewSyncStreamSeqMetadataKey)
+	if clientID == "" || seqStr == "" {
+		return QueryViewSyncStreamIdentity{}, false
+	}
+	seq, err := strconv.ParseUint(seqStr, 10, 64)
+	if err != nil || seq == 0 {
+		return QueryViewSyncStreamIdentity{}, false
+	}
+	return QueryViewSyncStreamIdentity{ClientID: clientID, Seq: seq}, true
+}
 
 func EncodeQueryViewPChannelToOutgoingContext(ctx context.Context, pchannel types.PChannelInfo) context.Context {
 	fields := []string{queryViewPChannelNameMetadataKey, pchannel.Name, queryViewPChannelAccessModeMetadataKey, pchannel.AccessMode.String()}

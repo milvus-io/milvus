@@ -10,8 +10,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	worknodehandler "github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
@@ -533,4 +535,42 @@ func newTestSyncViewWithState(
 		OnSyncResponse:  onResp,
 		OnQueryNodeLost: onQueryNodeLost,
 	}
+}
+
+func TestResumable_MonotonicStreamIdentityMetadata(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := newMockViewSyncClient()
+	var (
+		mu         sync.Mutex
+		identities []worknodehandler.QueryViewSyncStreamIdentity
+	)
+	streamReady := make(chan *mockStream, 4)
+	client.openStreamFn = func(streamCtx context.Context, _ qviews.WorkNode) (viewpb.ViewSyncService_SyncQueryViewClient, error) {
+		md, ok := metadata.FromOutgoingContext(streamCtx)
+		require.True(t, ok)
+		id, ok := worknodehandler.DecodeQueryViewSyncStreamFromIncomingContext(metadata.NewIncomingContext(context.Background(), md))
+		require.True(t, ok)
+		mu.Lock()
+		identities = append(identities, id)
+		mu.Unlock()
+		s := newMockStream(streamCtx)
+		streamReady <- s
+		return s, nil
+	}
+
+	rs := newResumableSyncer(ctx, qviews.NewQueryNode(1), client, nil)
+	defer rs.Close()
+
+	s1 := waitStream(t, streamReady)
+	close(s1.recvCh)
+	_ = waitStream(t, streamReady)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.GreaterOrEqual(t, len(identities), 2)
+	require.NotEmpty(t, identities[0].ClientID)
+	require.Equal(t, identities[0].ClientID, identities[1].ClientID)
+	require.Equal(t, uint64(1), identities[0].Seq)
+	require.Equal(t, uint64(2), identities[1].Seq)
 }

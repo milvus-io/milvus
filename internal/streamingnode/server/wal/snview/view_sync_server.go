@@ -1,6 +1,9 @@
 package snview
 
 import (
+	"reflect"
+	"sync"
+
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -16,10 +19,19 @@ type pchannelWALProvider interface {
 
 var _ viewpb.ViewSyncServiceServer = (*PChannelViewSyncServer)(nil)
 
+type pchannelSyncServerEntry struct {
+	term    int64
+	handler handler.QueryViewHandler
+	server  *handler.ViewSyncServer
+}
+
 type PChannelViewSyncServer struct {
 	viewpb.UnimplementedViewSyncServiceServer
 
 	walManager pchannelWALProvider
+
+	mu      sync.Mutex
+	servers map[string]*pchannelSyncServerEntry
 }
 
 func NewPChannelViewSyncServer(walManager pchannelWALProvider) *PChannelViewSyncServer {
@@ -45,10 +57,42 @@ func (s *PChannelViewSyncServer) SyncQueryView(stream viewpb.ViewSyncService_Syn
 		return viewerror.NewUnknownError("local WAL for pchannel %s does not implement query view sync", pchannel.Name)
 	}
 	queryViewHandler := provider.QueryViewHandler()
-	return handler.NewViewSyncServer(&pchannelScopedQueryViewHandler{
+	return s.syncServerForPChannel(pchannel, queryViewHandler).SyncQueryViewUntil(stream, rawWAL.Unavailable())
+}
+
+func (s *PChannelViewSyncServer) syncServerForPChannel(pchannel types.PChannelInfo, queryViewHandler handler.QueryViewHandler) *handler.ViewSyncServer {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.servers == nil {
+		s.servers = make(map[string]*pchannelSyncServerEntry)
+	}
+	if entry := s.servers[pchannel.Name]; entry != nil && entry.term == pchannel.Term && sameQueryViewHandler(entry.handler, queryViewHandler) {
+		return entry.server
+	}
+	if prev := s.servers[pchannel.Name]; prev != nil {
+		prev.server.CloseActiveStream()
+	}
+	srv := handler.NewViewSyncServer(&pchannelScopedQueryViewHandler{
 		pchannel: pchannel.Name,
 		handler:  queryViewHandler,
-	}).SyncQueryViewUntil(stream, rawWAL.Unavailable())
+	})
+	s.servers[pchannel.Name] = &pchannelSyncServerEntry{
+		term:    pchannel.Term,
+		handler: queryViewHandler,
+		server:  srv,
+	}
+	return srv
+}
+
+func sameQueryViewHandler(a, b handler.QueryViewHandler) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb || !ta.Comparable() {
+		return false
+	}
+	return a == b
 }
 
 type pchannelScopedQueryViewHandler struct {

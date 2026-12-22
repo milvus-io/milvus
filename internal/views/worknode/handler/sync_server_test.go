@@ -10,7 +10,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	grpcstatus "google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -557,3 +559,109 @@ func TestViewSyncServer_EmptyApplyResult(t *testing.T) {
 func (*mockHandler) TakeViewFeedback() qviews.ViewFeedbackWindow { return qviews.ViewFeedbackWindow{} }
 
 func (*mockHandler) ViewFeedbackReady() <-chan struct{} { return nil }
+
+func TestQueryViewSyncStreamIdentityMetadata(t *testing.T) {
+	_, ok := DecodeQueryViewSyncStreamFromIncomingContext(context.Background())
+	require.False(t, ok)
+
+	ctx := EncodeQueryViewSyncStreamToOutgoingContext(context.Background(), "", 1)
+	_, ok = metadata.FromOutgoingContext(ctx)
+	require.False(t, ok)
+
+	ctx = EncodeQueryViewSyncStreamToOutgoingContext(context.Background(), "client-1", 0)
+	_, ok = metadata.FromOutgoingContext(ctx)
+	require.False(t, ok)
+
+	outCtx := EncodeQueryViewSyncStreamToOutgoingContext(context.Background(), "client-1", 7)
+	md, ok := metadata.FromOutgoingContext(outCtx)
+	require.True(t, ok)
+	inCtx := metadata.NewIncomingContext(context.Background(), md)
+	id, ok := DecodeQueryViewSyncStreamFromIncomingContext(inCtx)
+	require.True(t, ok)
+	require.Equal(t, QueryViewSyncStreamIdentity{ClientID: "client-1", Seq: 7}, id)
+
+	badMD := metadata.Pairs(queryViewSyncClientIDMetadataKey, "client-1", queryViewSyncStreamSeqMetadataKey, "invalid")
+	_, ok = DecodeQueryViewSyncStreamFromIncomingContext(metadata.NewIncomingContext(context.Background(), badMD))
+	require.False(t, ok)
+}
+
+func TestViewSyncServer_StreamGenerationFencing(t *testing.T) {
+	withStreamID := func(clientID string, seq uint64) context.Context {
+		out := EncodeQueryViewSyncStreamToOutgoingContext(context.Background(), clientID, seq)
+		md, _ := metadata.FromOutgoingContext(out)
+		return metadata.NewIncomingContext(context.Background(), md)
+	}
+
+	t.Run("superseded_stream_apply_rejected_and_closed", func(t *testing.T) {
+		h := newMockHandler()
+		var appliedVersions []int64
+		var mu sync.Mutex
+		h.applyFn = func(views []ApplyView) {
+			mu.Lock()
+			for _, v := range views {
+				appliedVersions = append(appliedVersions, v.View.Version().QueryVersion)
+			}
+			mu.Unlock()
+		}
+		server := NewViewSyncServer(h)
+
+		ctxA, cancelA := context.WithCancel(withStreamID("coord-1", 1))
+		defer cancelA()
+		streamA := newMockServerStream(ctxA)
+		genA, supA, err := server.registerStream(ctxA)
+		require.NoError(t, err)
+		defer server.unregisterStream(supA)
+
+		ctxB, cancelB := context.WithCancel(withStreamID("coord-1", 2))
+		defer cancelB()
+		streamB := newMockServerStream(ctxB)
+		errChB := make(chan error, 1)
+		go func() {
+			errChB <- server.SyncQueryView(streamB)
+		}()
+
+		// Wait for stream B to supersede stream A.
+		select {
+		case <-supA:
+		case <-time.After(time.Second):
+			t.Fatal("expected stream B to supersede stream A")
+		}
+
+		// Stale stream A calling handleViewsRequest MUST be rejected without invoking handler.
+		v1 := newTestQNView(1, 1, viewpb.QueryViewState_QueryViewStateUp)
+		require.False(t, server.handleViewsRequest(genA, newPendingReports(), &viewpb.SyncQueryViewsRequest{
+			QueryViews: []*viewpb.QueryViewOfShard{v1.IntoProto()},
+		}))
+
+		// Active stream B's views apply normally.
+		v2 := newTestQNView(1, 2, viewpb.QueryViewState_QueryViewStateUp)
+		streamB.injectViewsRequest(v2.IntoProto())
+		require.Eventually(t, func() bool {
+			return h.getApplyCalls() == 1
+		}, time.Second, 5*time.Millisecond)
+		mu.Lock()
+		require.Equal(t, []int64{2}, appliedVersions)
+		mu.Unlock()
+
+		// Delayed reordered stream A (seq=1 <= seq=2) attempting to open AFTER stream B is rejected immediately.
+		errStaleOpen := server.SyncQueryView(streamA)
+		require.Equal(t, codes.Aborted, grpcstatus.Code(errStaleOpen))
+
+		// Stream B stays active and can still apply views after rejecting stale stream A.
+		v3 := newTestQNView(1, 3, viewpb.QueryViewState_QueryViewStateDown)
+		streamB.injectViewsRequest(v3.IntoProto())
+		require.Eventually(t, func() bool {
+			return h.getApplyCalls() == 2
+		}, time.Second, 5*time.Millisecond)
+
+		cancelB()
+		<-errChB
+	})
+
+	t.Run("close_active_stream_blocks_delayed_open", func(t *testing.T) {
+		server := NewViewSyncServer(newMockHandler())
+		server.CloseActiveStream()
+		err := server.SyncQueryView(newMockServerStream(context.Background()))
+		require.Equal(t, codes.Aborted, grpcstatus.Code(err))
+	})
+}

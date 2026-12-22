@@ -372,8 +372,8 @@ func TestWaitReleasedPartitionsStoppedEdgeCases(t *testing.T) {
 
 	t.Run("nil_runtime_or_empty_partitions", func(t *testing.T) {
 		s := &Server{}
-		require.NoError(t, s.waitReleasedPartitionsStopped(t.Context(), collID, []int64{p2}))
-		require.NoError(t, s.waitReleasedPartitionsStopped(t.Context(), collID, nil))
+		require.NoError(t, s.waitReleasedPartitionsStopped(t.Context(), collID, []int64{p2}, nil))
+		require.NoError(t, s.waitReleasedPartitionsStopped(t.Context(), collID, nil, nil))
 	})
 
 	t.Run("collection_not_loaded_returns_err", func(t *testing.T) {
@@ -385,7 +385,7 @@ func TestWaitReleasedPartitionsStoppedEdgeCases(t *testing.T) {
 		readyChanges := newCollectionReadiness(store, registry)
 		t.Cleanup(readyChanges.Close)
 		s := &Server{qviewsRuntime: &qviewsRuntime{loadConfigStore: store, shardViewRegistry: registry, readyChanges: readyChanges}}
-		err = s.waitReleasedPartitionsStopped(t.Context(), collID, []int64{p2})
+		err = s.waitReleasedPartitionsStopped(t.Context(), collID, []int64{p2}, nil)
 		require.ErrorIs(t, err, merr.ErrCollectionNotLoaded)
 	})
 
@@ -404,7 +404,7 @@ func TestWaitReleasedPartitionsStoppedEdgeCases(t *testing.T) {
 		readyChanges := newCollectionReadiness(store, registry)
 		t.Cleanup(readyChanges.Close)
 		s := &Server{qviewsRuntime: &qviewsRuntime{loadConfigStore: store, shardViewRegistry: registry, readyChanges: readyChanges}}
-		require.NoError(t, s.waitReleasedPartitionsStopped(t.Context(), collID, []int64{p2}))
+		require.NoError(t, s.waitReleasedPartitionsStopped(t.Context(), collID, []int64{p2}, nil))
 	})
 
 	t.Run("concurrent_release_or_shutdown_unblocks_wait", func(t *testing.T) {
@@ -451,7 +451,7 @@ func TestWaitReleasedPartitionsStoppedEdgeCases(t *testing.T) {
 
 				done := make(chan error, 1)
 				go func() {
-					done <- s.waitReleasedPartitionsStopped(t.Context(), collID, []int64{p2})
+					done <- s.waitReleasedPartitionsStopped(t.Context(), collID, []int64{p2}, nil)
 				}()
 				assertReadinessBlocked(t, done)
 
@@ -464,5 +464,130 @@ func TestWaitReleasedPartitionsStoppedEdgeCases(t *testing.T) {
 				require.ErrorIs(t, <-done, merr.ErrCollectionNotLoaded)
 			})
 		}
+	})
+
+	t.Run("full_release_races_return_collection_not_loaded", func(t *testing.T) {
+		t.Run("release_between_stage1_and_stage2", func(t *testing.T) {
+			store, err := loadmgr.RecoverLoadConfigStore(t.Context(), loadmgrtest.Dependencies(t))
+			require.NoError(t, err)
+			require.NoError(t, store.Put(t.Context(), &loadmgr.LoadConfig{
+				DbID: 1, CollectionID: collID, PartitionIDs: []int64{p1, p2},
+				Replicas: []*loadmgr.ReplicaAssignment{{ReplicaID: 1}},
+			}))
+			registry, err := coordview.RecoverShardViewRegistry(t.Context(), &fakeQueryViewCatalog{}, newReleasePartitionsTestSyncer())
+			require.NoError(t, err)
+			t.Cleanup(registry.Close)
+			readyChanges := newCollectionReadiness(store, registry)
+			t.Cleanup(readyChanges.Close)
+			s := &Server{qviewsRuntime: &qviewsRuntime{loadConfigStore: store, shardViewRegistry: registry, readyChanges: readyChanges}}
+
+			// Subscription captured before stage 1 sees StopPlanning even if views are already empty.
+			sub := readyChanges.Subscribe(collID)
+			defer sub.Close()
+			store.StopPlanning(collID)
+			err = s.waitReleasedPartitionsStopped(t.Context(), collID, []int64{p2}, sub)
+			require.ErrorIs(t, err, merr.ErrCollectionNotLoaded)
+		})
+
+		t.Run("release_coalesced_with_final_sn_down_ack", func(t *testing.T) {
+			store, err := loadmgr.RecoverLoadConfigStore(t.Context(), loadmgrtest.Dependencies(t))
+			require.NoError(t, err)
+			require.NoError(t, store.Put(t.Context(), &loadmgr.LoadConfig{
+				DbID: 1, CollectionID: collID, PartitionIDs: []int64{p1, p2},
+				Replicas: []*loadmgr.ReplicaAssignment{{ReplicaID: 1}},
+			}))
+			v1 := store.GetConfigVersion(collID)
+			require.NoError(t, store.Put(t.Context(), &loadmgr.LoadConfig{
+				DbID: 1, CollectionID: collID, PartitionIDs: []int64{p1},
+				Replicas: []*loadmgr.ReplicaAssignment{{ReplicaID: 1}},
+			}))
+			v1View := qviews.NewQueryViewAtCoordBuilder(1, &viewpb.DataViewOfCollection{
+				CollectionId: collID,
+				DataVersion:  &viewpb.DataVersion{StreamingVersion: 1},
+				Shards: []*viewpb.DataViewOfShard{{
+					Vchannel:   vchannel,
+					Partitions: []*viewpb.DataViewOfPartition{{PartitionId: p1, SegmentIds: []int64{1}}, {PartitionId: p2, SegmentIds: []int64{2}}},
+				}},
+			}, vchannel).
+				SetQueryVersion(1).
+				SetAssignments(map[int64]map[int64][]int64{10: {p1: {1}, p2: {2}}}).
+				SetLoadInfoVersion(v1).
+				Build()
+			v1View.Meta.State = viewpb.QueryViewState_QueryViewStateDown
+			v1Ver := qviews.QueryViewVersion{DataVersion: qviews.DataVersion{StreamingVersion: 1}, QueryVersion: 1}
+			sn := qviews.StreamingNode{PChannel: "by-dev-rootcoord-dml_0"}
+
+			testSyncer := newReleasePartitionsTestSyncer()
+			registry, err := coordview.RecoverShardViewRegistry(t.Context(), &fakeQueryViewCatalog{views: []*viewpb.QueryViewOfShard{v1View}}, testSyncer)
+			require.NoError(t, err)
+			t.Cleanup(registry.Close)
+			readyChanges := newCollectionReadiness(store, registry)
+			t.Cleanup(readyChanges.Close)
+			s := &Server{qviewsRuntime: &qviewsRuntime{loadConfigStore: store, shardViewRegistry: registry, readyChanges: readyChanges}}
+
+			// Pause inside HasActiveViewForPartitionsBeforeVersion while we deliver BOTH
+			// SN Down ACK (making hasActive=false) AND full ReleaseCollection (StopPlanning)!
+			enteredCheck := make(chan struct{})
+			releaseCheck := make(chan struct{})
+			var origHasActive func(*coordview.ShardViewRegistry, int64, uint64, []int64, func(uint64) bool) bool
+			p := mockey.Mock((*coordview.ShardViewRegistry).HasActiveViewForPartitionsBeforeVersion).Origin(&origHasActive).To(
+				func(r *coordview.ShardViewRegistry, c int64, bv uint64, pids []int64, vm func(uint64) bool) bool {
+					select {
+					case <-enteredCheck:
+					default:
+						close(enteredCheck)
+					}
+					<-releaseCheck
+					return origHasActive(r, c, bv, pids, vm)
+				},
+			).Build()
+			t.Cleanup(func() { p.UnPatch() })
+
+			sub := readyChanges.Subscribe(collID)
+			defer sub.Close()
+			done := make(chan error, 1)
+			go func() {
+				done <- s.waitReleasedPartitionsStopped(t.Context(), collID, []int64{p2}, sub)
+			}()
+			<-enteredCheck
+
+			// Coalesce both events before the check finishes.
+			testSyncer.report(collID, sn, v1Ver, qviews.QueryViewStateDown)
+			store.StopPlanning(collID)
+			close(releaseCheck)
+
+			// MUST return ErrCollectionNotLoaded even though hasActive became false!
+			require.ErrorIs(t, <-done, merr.ErrCollectionNotLoaded)
+		})
+
+		t.Run("release_immediately_followed_by_reload_returns_not_loaded", func(t *testing.T) {
+			store, err := loadmgr.RecoverLoadConfigStore(t.Context(), loadmgrtest.Dependencies(t))
+			require.NoError(t, err)
+			require.NoError(t, store.Put(t.Context(), &loadmgr.LoadConfig{
+				DbID: 1, CollectionID: collID, PartitionIDs: []int64{p1},
+				Replicas: []*loadmgr.ReplicaAssignment{{ReplicaID: 1}},
+			}))
+			registry, err := coordview.RecoverShardViewRegistry(t.Context(), &fakeQueryViewCatalog{}, newReleasePartitionsTestSyncer())
+			require.NoError(t, err)
+			t.Cleanup(registry.Close)
+			readyChanges := newCollectionReadiness(store, registry)
+			t.Cleanup(readyChanges.Close)
+			s := &Server{qviewsRuntime: &qviewsRuntime{loadConfigStore: store, shardViewRegistry: registry, readyChanges: readyChanges}}
+
+			// Capture subscription before full release + immediate reload!
+			sub := readyChanges.Subscribe(collID)
+			defer sub.Close()
+
+			store.StopPlanning(collID)
+			require.NoError(t, store.Put(t.Context(), &loadmgr.LoadConfig{
+				DbID: 1, CollectionID: collID, PartitionIDs: []int64{p1, p2},
+				Replicas: []*loadmgr.ReplicaAssignment{{ReplicaID: 1}},
+			}))
+
+			// Even though GetConfig(collID) is non-nil again and contains p2, the
+			// older subscription was permanently invalidated by StopPlanning!
+			err = s.waitReleasedPartitionsStopped(t.Context(), collID, []int64{p2}, sub)
+			require.ErrorIs(t, err, merr.ErrCollectionNotLoaded)
+		})
 	})
 }

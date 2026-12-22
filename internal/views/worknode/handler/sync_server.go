@@ -3,12 +3,18 @@ package handler
 import (
 	"context"
 	"io"
+	"sync"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
+
+const maxTrackedSyncClients = 16
 
 // ViewSyncServer implements the server side of the ViewSyncService.SyncQueryView
 // bidirectional streaming RPC. It receives query views from the coordinator,
@@ -16,11 +22,75 @@ import (
 type ViewSyncServer struct {
 	viewpb.UnimplementedViewSyncServiceServer
 	handler QueryViewHandler
+
+	// applyMu serializes stream registration and ApplyViews execution so a
+	// superseded stream can never replay a stale command or overwrite the
+	// active stream's OnReport callbacks after a newer stream takes over.
+	applyMu          sync.Mutex
+	closed           bool
+	activeStreamGen  uint64
+	activeClose      chan struct{}
+	lastStreamClient map[string]uint64
 }
 
 // NewViewSyncServer creates a new ViewSyncServer with the given handler.
 func NewViewSyncServer(handler QueryViewHandler) *ViewSyncServer {
 	return &ViewSyncServer{handler: handler}
+}
+
+// CloseActiveStream fences and signals closure to any currently active or
+// delayed stream on this server (e.g. when a pchannel rotates WAL term).
+func (s *ViewSyncServer) CloseActiveStream() {
+	s.applyMu.Lock()
+	s.closed = true
+	s.activeStreamGen++
+	if s.activeClose != nil {
+		close(s.activeClose)
+		s.activeClose = nil
+	}
+	s.applyMu.Unlock()
+}
+
+func (s *ViewSyncServer) registerStream(ctx context.Context) (uint64, chan struct{}, error) {
+	id, hasID := DecodeQueryViewSyncStreamFromIncomingContext(ctx)
+
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	if s.closed {
+		return 0, nil, grpcstatus.Errorf(codes.Aborted, "query view sync server closed")
+	}
+
+	if hasID {
+		if prevSeq, ok := s.lastStreamClient[id.ClientID]; ok && id.Seq <= prevSeq {
+			return 0, nil, grpcstatus.Errorf(codes.Aborted, "stale query view sync stream: client=%s seq=%d <= %d", id.ClientID, id.Seq, prevSeq)
+		}
+		if s.lastStreamClient == nil {
+			s.lastStreamClient = make(map[string]uint64)
+		} else if len(s.lastStreamClient) >= maxTrackedSyncClients {
+			if _, exists := s.lastStreamClient[id.ClientID]; !exists {
+				clear(s.lastStreamClient)
+			}
+		}
+		s.lastStreamClient[id.ClientID] = id.Seq
+	}
+
+	s.activeStreamGen++
+	gen := s.activeStreamGen
+	if s.activeClose != nil {
+		close(s.activeClose)
+	}
+	superseded := make(chan struct{})
+	s.activeClose = superseded
+	return gen, superseded, nil
+}
+
+func (s *ViewSyncServer) unregisterStream(superseded chan struct{}) {
+	s.applyMu.Lock()
+	if s.activeClose == superseded {
+		s.activeClose = nil
+	}
+	s.applyMu.Unlock()
 }
 
 // SyncQueryView implements viewpb.ViewSyncServiceServer.
@@ -35,19 +105,25 @@ func (s *ViewSyncServer) SyncQueryView(stream viewpb.ViewSyncService_SyncQueryVi
 // close response so the server recv loop can exit.
 func (s *ViewSyncServer) SyncQueryViewUntil(stream viewpb.ViewSyncService_SyncQueryViewServer, closeSignal <-chan struct{}) error {
 	ctx := stream.Context()
+	gen, superseded, err := s.registerStream(ctx)
+	if err != nil {
+		return err
+	}
+	defer s.unregisterStream(superseded)
+
 	pending := newPendingReports()
 
 	closeWatcherDone := make(chan struct{})
-	if closeSignal != nil {
-		go func() {
-			select {
-			case <-closeSignal:
-				pending.SetCloseResponse()
-			case <-closeWatcherDone:
-			case <-ctx.Done():
-			}
-		}()
-	}
+	go func() {
+		select {
+		case <-closeSignal:
+			pending.SetCloseResponse()
+		case <-superseded:
+			pending.SetCloseResponse()
+		case <-closeWatcherDone:
+		case <-ctx.Done():
+		}
+	}()
 	defer close(closeWatcherDone)
 
 	// Start send loop goroutine — the only goroutine that calls stream.Send.
@@ -58,7 +134,7 @@ func (s *ViewSyncServer) SyncQueryViewUntil(stream viewpb.ViewSyncService_SyncQu
 	}()
 
 	// Recv loop: receive views from coord, apply them, update pending reports.
-	err := s.recvLoop(stream, pending)
+	err = s.recvLoop(stream, pending, gen)
 
 	// Close pending to unblock the send loop so it can drain and exit.
 	pending.Close()
@@ -179,6 +255,7 @@ func (s *ViewSyncServer) sendPendingReports(
 func (s *ViewSyncServer) recvLoop(
 	stream viewpb.ViewSyncService_SyncQueryViewServer,
 	pending *pendingReports,
+	gen uint64,
 ) error {
 	for {
 		req, err := stream.Recv()
@@ -192,7 +269,9 @@ func (s *ViewSyncServer) recvLoop(
 
 		switch r := req.GetRequest().(type) {
 		case *viewpb.SyncRequest_Views:
-			s.handleViewsRequest(pending, r.Views)
+			if !s.handleViewsRequest(gen, pending, r.Views) {
+				return grpcstatus.Errorf(codes.Aborted, "query view sync stream superseded")
+			}
 		case *viewpb.SyncRequest_Close:
 			// Graceful close: write close response through pending so
 			// the send loop serializes it after any buffered reports.
@@ -203,11 +282,14 @@ func (s *ViewSyncServer) recvLoop(
 }
 
 // handleViewsRequest processes a SyncQueryViewsRequest: converts protos to ApplyViews,
-// calls the handler, and updates pending reports.
+// verifies this stream is still the active generation under applyMu, and calls the
+// handler atomically so a superseded stream cannot replay stale commands or overwrite
+// the active stream's callbacks.
 func (s *ViewSyncServer) handleViewsRequest(
+	gen uint64,
 	pending *pendingReports,
 	viewsReq *viewpb.SyncQueryViewsRequest,
-) {
+) bool {
 	applyViews := make([]ApplyView, 0, len(viewsReq.QueryViews))
 	for _, pb := range viewsReq.QueryViews {
 		view := qviews.NewQueryViewAtWorkNodeFromProto(pb)
@@ -221,5 +303,12 @@ func (s *ViewSyncServer) handleViewsRequest(
 		})
 	}
 
+	s.applyMu.Lock()
+	if s.activeStreamGen != gen {
+		s.applyMu.Unlock()
+		return false
+	}
 	s.handler.ApplyViews(applyViews)
+	s.applyMu.Unlock()
+	return true
 }

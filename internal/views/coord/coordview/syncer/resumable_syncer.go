@@ -2,6 +2,7 @@ package syncer
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -9,12 +10,15 @@ import (
 	"github.com/cenkalti/backoff/v4"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	worknodehandler "github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
+
+var syncerClientSeq atomic.Uint64
 
 // resumableSyncer manages a single gRPC bidirectional stream to a work node.
 // It owns a pendingSyncQueryViews instance that tracks all views dispatched
@@ -28,6 +32,8 @@ type resumableSyncer struct {
 	node            qviews.WorkNode
 	client          ViewSyncClient
 	pending         *pendingSyncQueryViews
+	clientID        string
+	streamSeq       uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -46,6 +52,7 @@ func newResumableSyncer(
 		node:            node,
 		client:          client,
 		pending:         newPendingSyncQueryViews(),
+		clientID:        fmt.Sprintf("%d-%d", time.Now().UnixNano(), syncerClientSeq.Add(1)),
 		ctx:             ctx,
 		cancel:          cancel,
 	}
@@ -92,7 +99,9 @@ func (rs *resumableSyncer) loop() {
 
 	for rs.ctx.Err() == nil {
 		attemptCtx, attemptCancel := context.WithCancel(rs.ctx)
-		stream, err := rs.client.OpenSyncStream(attemptCtx, rs.node)
+		rs.streamSeq++
+		streamCtx := worknodehandler.EncodeQueryViewSyncStreamToOutgoingContext(attemptCtx, rs.clientID, rs.streamSeq)
+		stream, err := rs.client.OpenSyncStream(streamCtx, rs.node)
 		if err != nil {
 			attemptCancel()
 			if rs.ctx.Err() != nil {
