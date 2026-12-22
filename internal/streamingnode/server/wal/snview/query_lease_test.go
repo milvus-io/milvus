@@ -438,6 +438,9 @@ func TestReplicaRetirementNeverReselectsOrResurrectsSupersededLoadInfo(t *testin
 	require.Equal(t, qviews.QueryViewStateUp, shard.views[v1Key.QueryViewVersion].sm.State(), "V1 still drains active query")
 	require.Nil(t, shard.maxUpVersion, "retiring V2 must not re-advertise superseded V1 in replica directory")
 	shard.mu.Unlock()
+	h.replicas.mu.Lock()
+	require.Empty(t, h.replicas.replicas[shardID.VChannel], "replicaDirectory must withdraw retiring replica B")
+	h.replicas.mu.Unlock()
 
 	// Step 4: New query planning (Latest, AtSchema(0), unfiltered Planning) MUST NOT select V1.
 	_, err = h.AcquireLatestUpView(t.Context(), shardID)
@@ -459,16 +462,28 @@ func TestReplicaRetirementNeverReselectsOrResurrectsSupersededLoadInfo(t *testin
 	require.Error(t, err)
 
 	// Step 6: Delayed stale Up push (schema=0, LoadInfoVersion=1) after floor=2 must not
-	// persist to KV or become selectable for new planning.
+	// persist to KV, advertise in replicaDirectory, or become selectable for new planning.
 	applyAndDriveUp(3, 0, 1)
 	persistedAfterStaleUp, err := cat.ListQueryViews(t.Context(), testPChannel)
 	require.NoError(t, err)
 	require.Empty(t, persistedAfterStaleUp, "stale LoadInfoVersion must not write back to KV")
+	h.replicas.mu.Lock()
+	require.Empty(t, h.replicas.replicas[shardID.VChannel], "stale Up must not re-advertise in replicaDirectory")
+	h.replicas.mu.Unlock()
 	_, err = h.AcquireLatestUpView(t.Context(), shardID)
 	require.Error(t, err)
 
-	// Step 7: Existing in-flight query on V1 still drains cleanly and releases V1.
+	// Step 7: Existing in-flight query on V1 can renew/drain cleanly and V1 finishes Down.
+	v1Lease.Renew()
 	v1Lease.Release()
+	// Bypass remaining timed lease via PreemptServingLease Down to verify V1 completes Down cleanly.
+	v1FinalDown := newSNViewWithState(1, viewpb.QueryViewState_QueryViewStateDown).IntoProto()
+	v1FinalDown.Meta.LoadInfoVersion = 1
+	v1FinalDown.Meta.Control = &viewpb.QueryViewControl{PreemptServingLease: true}
+	h.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(v1FinalDown), OnReport: reports.onReport}})
+	shard.mu.Lock()
+	require.Equal(t, qviews.QueryViewStateDown, shard.views[v1Key.QueryViewVersion].sm.State())
+	shard.mu.Unlock()
 	// Also test multi-schema isolation: schema=1 LoadInfoVersion=2 does NOT supersede schema=0 LoadInfoVersion=1.
 	cat2, mgr2, rep2 := newMockCatalog(), newMockResourceManager(), &reportCollector{}
 	h2 := recoverSNQueryViewHandler(t.Context(), testPChannel, cat2, mgr2, nil)
@@ -496,4 +511,76 @@ func TestReplicaRetirementNeverReselectsOrResurrectsSupersededLoadInfo(t *testin
 	require.NoError(t, err)
 	require.EqualValues(t, 1, l0.Meta.GetLoadInfoVersion())
 	l0.Release()
+}
+
+func TestLegacyDualUpRecoveryV2DownRemovesV1FromKV(t *testing.T) {
+	cat, mgr, reports := newMockCatalog(), newMockResourceManager(), &reportCollector{}
+	// Seed KV directly as an older Milvus version would: both V1 (LoadInfoVersion=1)
+	// and V2 (LoadInfoVersion=2) coexist as persisted Up in KV.
+	v1 := newSNViewWithState(1, viewpb.QueryViewState_QueryViewStateUp).IntoProto()
+	v1.Meta.LoadInfoVersion = 1
+	v2 := newSNViewWithState(2, viewpb.QueryViewState_QueryViewStateUp).IntoProto()
+	v2.Meta.LoadInfoVersion = 2
+	require.NoError(t, cat.SaveQueryViews(t.Context(), testPChannel, []*viewpb.QueryViewOfShard{v1, v2}))
+	initial, err := cat.ListQueryViews(t.Context(), testPChannel)
+	require.NoError(t, err)
+	require.Len(t, initial, 2)
+
+	h := recoverSNQueryViewHandler(t.Context(), testPChannel, cat, mgr, initial)
+	h.leaseDuration = time.Hour
+	v1Key := qviews.NewQueryViewAtWorkNodeFromProto(v1).QueryViewKey()
+	v2Key := qviews.NewQueryViewAtWorkNodeFromProto(v2).QueryViewKey()
+	shardID := v1Key.ShardID
+
+	// Finish recovery for both V1 and V2.
+	r1, ok := mgr.getAcquired(v1Key)
+	require.True(t, ok)
+	r1.OnReady()
+	r2, ok := mgr.getAcquired(v2Key)
+	require.True(t, ok)
+	r2.OnReady()
+
+	// Pin V1 with an active in-flight query (explicit version) while V2 has zero queries.
+	v1Lease, err := h.AcquireUpView(t.Context(), shardID, v1Key.QueryViewVersion)
+	require.NoError(t, err)
+
+	// Replica retirement sends Down to both V1 and V2; V2 finishes Down first!
+	v1Down := newSNViewWithState(1, viewpb.QueryViewState_QueryViewStateDown).IntoProto()
+	v1Down.Meta.LoadInfoVersion = 1
+	v2Down := newSNViewWithState(2, viewpb.QueryViewState_QueryViewStateDown).IntoProto()
+	v2Down.Meta.LoadInfoVersion = 2
+	h.ApplyViews([]handler.ApplyView{
+		{View: qviews.NewQueryViewAtWorkNodeFromProto(v1Down), OnReport: reports.onReport},
+		{View: qviews.NewQueryViewAtWorkNodeFromProto(v2Down), OnReport: reports.onReport},
+	})
+
+	// V2's Down commit must have atomically deleted BOTH V2 and legacy V1 from KV.
+	persisted, err := cat.ListQueryViews(t.Context(), testPChannel)
+	require.NoError(t, err)
+	require.Empty(t, persisted, "V2 Down must atomically delete legacy V1 from KV too")
+
+	h.replicas.mu.Lock()
+	require.Empty(t, h.replicas.replicas[shardID.VChannel], "replicaDirectory must not advertise V1")
+	h.replicas.mu.Unlock()
+	_, err = h.AcquireLatestUpView(t.Context(), shardID)
+	require.Error(t, err)
+	_, err = h.AcquireUpViewAtSchema(t.Context(), shardID, 0)
+	require.Error(t, err)
+
+	// A second SN restart right now recovers 0 views — V1 never resurrects!
+	restarted := recoverSNQueryViewHandler(t.Context(), testPChannel, cat, newMockResourceManager(), persisted)
+	_, err = restarted.AcquireLatestUpView(t.Context(), shardID)
+	require.Error(t, err)
+
+	// In-flight V1 query can renew and finish draining, then V1 completes Down cleanly.
+	v1Lease.Renew()
+	v1Lease.Release()
+	v1FinalDown := newSNViewWithState(1, viewpb.QueryViewState_QueryViewStateDown).IntoProto()
+	v1FinalDown.Meta.LoadInfoVersion = 1
+	v1FinalDown.Meta.Control = &viewpb.QueryViewControl{PreemptServingLease: true}
+	h.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(v1FinalDown), OnReport: reports.onReport}})
+	shard := h.shards[shardID]
+	shard.mu.Lock()
+	require.Equal(t, qviews.QueryViewStateDown, shard.views[v1Key.QueryViewVersion].sm.State())
+	shard.mu.Unlock()
 }

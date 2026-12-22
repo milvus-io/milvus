@@ -3,6 +3,7 @@ package streamingnode
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -308,7 +309,9 @@ func (c *catalog) saveQueryViews(ctx context.Context, pChannelName string, views
 			continue
 		}
 		delete(saves, key)
-		removals = append(removals, key)
+		if !slices.Contains(removals, key) {
+			removals = append(removals, key)
+		}
 	}
 	w, err := c.writable(pChannelName)
 	if err != nil {

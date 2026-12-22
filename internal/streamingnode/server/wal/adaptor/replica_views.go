@@ -84,6 +84,10 @@ type shardSchemaKey struct {
 // writerViewControl coordinates physical replicas on behalf of the logical SN.
 // Shard locks only cover the local machine. Waiting for votes and catalog I/O
 // runs independently so existing leases can keep serving while another RO loads.
+//
+// Lock order: h.mu -> publisher.mu -> commitMu.
+// commitMu is a strict leaf lock used only inside WithReports callbacks (never
+// acquiring h.mu or calling into publisher) to eliminate any p.mu <-> h.mu cycle.
 type writerViewControl struct {
 	catalog  metastore.StreamingNodeCataLog
 	ctx      context.Context
@@ -97,8 +101,12 @@ type writerViewControl struct {
 	operations  map[qviews.QueryViewKey]*viewOperation
 	// An entry tracks a published or in-flight Up until its fenced deletion.
 	// A failed RPC can leave the catalog outcome unknown.
-	up            map[qviews.QueryViewKey]bool
-	upMetas       map[qviews.QueryViewKey]*viewpb.QueryViewMeta
+	// Protected by h.mu.
+	up map[qviews.QueryViewKey]bool
+	// persistedUp and maxUpLoadInfo track potentially-persisted Up records and
+	// the monotonic persisted-Up LoadInfoVersion floor per (ShardID, SchemaVersion).
+	// Protected exclusively by h.commitMu.
+	persistedUp   map[shardSchemaKey]map[qviews.QueryViewKey]*viewpb.QueryViewMeta
 	maxUpLoadInfo map[shardSchemaKey]uint64
 	readSide      *roWALAdaptorImpl
 }
@@ -113,14 +121,19 @@ func newWriterViewControl(ctx context.Context, r *roWALAdaptorImpl, p *replica.P
 		readSide:      r,
 		operations:    make(map[qviews.QueryViewKey]*viewOperation),
 		up:            make(map[qviews.QueryViewKey]bool),
-		upMetas:       make(map[qviews.QueryViewKey]*viewpb.QueryViewMeta),
+		persistedUp:   make(map[shardSchemaKey]map[qviews.QueryViewKey]*viewpb.QueryViewMeta),
 		maxUpLoadInfo: make(map[shardSchemaKey]uint64),
 	}
 	for _, v := range durable {
 		k := viewKey(v)
 		h.up[k] = true
-		h.upMetas[k] = proto.CloneOf(v.Meta)
 		ss := shardSchemaKey{shardID: k.ShardID, schema: v.Meta.GetSchemaVersion()}
+		bucket := h.persistedUp[ss]
+		if bucket == nil {
+			bucket = make(map[qviews.QueryViewKey]*viewpb.QueryViewMeta)
+			h.persistedUp[ss] = bucket
+		}
+		bucket[k] = proto.CloneOf(v.Meta)
 		if lv := v.Meta.GetLoadInfoVersion(); lv > h.maxUpLoadInfo[ss] {
 			h.maxUpLoadInfo[ss] = lv
 		}
@@ -334,59 +347,84 @@ func (h *writerViewControl) confirm(ctx context.Context, key qviews.QueryViewKey
 				return context.Canceled
 			}
 			defer done()
-			// Serialize catalog commits so concurrent Up commits for V1 and V2
-			// cannot interleave and leave a superseded V1 record in KV.
+			// Serialize catalog commits under leaf lock commitMu (never acquiring
+			// h.mu while WithReports holds publisher.mu).
 			h.commitMu.Lock()
 			defer h.commitMu.Unlock()
-			var supersededKeys []qviews.QueryViewKey
+
+			ss := shardSchemaKey{shardID: key.ShardID, schema: v.Meta.GetSchemaVersion()}
+			loadInfo := v.Meta.GetLoadInfoVersion()
+			isUp := v.Meta.State == viewpb.QueryViewState_QueryViewStateUp
+
+			if isUp && loadInfo < h.maxUpLoadInfo[ss] {
+				return nil
+			}
+
 			viewsToCommit := []*viewpb.QueryViewOfShard{v}
-			if v.Meta.State == viewpb.QueryViewState_QueryViewStateUp {
-				ss := shardSchemaKey{shardID: key.ShardID, schema: v.Meta.GetSchemaVersion()}
-				loadInfo := v.Meta.GetLoadInfoVersion()
-				h.mu.Lock()
-				if loadInfo < h.maxUpLoadInfo[ss] {
-					h.mu.Unlock()
-					return nil
-				}
-				for oldKey, oldMeta := range h.upMetas {
-					if oldKey == key || oldKey.ShardID != key.ShardID {
+			var deletedKeys []qviews.QueryViewKey
+			if bucket := h.persistedUp[ss]; len(bucket) > 0 {
+				for oldKey, oldMeta := range bucket {
+					if oldKey == key {
 						continue
 					}
-					if oldMeta.GetSchemaVersion() == ss.schema && oldMeta.GetLoadInfoVersion() < loadInfo {
+					// On both Up and Down commits of V2, atomically delete any
+					// potentially-persisted older same-schema LoadInfoVersion
+					// (< V2) in the same topology-guarded etcd transaction.
+					if oldMeta.GetLoadInfoVersion() < loadInfo {
 						downMeta := proto.CloneOf(oldMeta)
 						downMeta.State = viewpb.QueryViewState_QueryViewStateDown
 						viewsToCommit = append(viewsToCommit, &viewpb.QueryViewOfShard{Meta: downMeta})
-						supersededKeys = append(supersededKeys, oldKey)
+						deletedKeys = append(deletedKeys, oldKey)
 					}
 				}
-				h.mu.Unlock()
 			}
+
+			// Record key before attempting an Up write so a lost-response commit
+			// (committed in etcd, client timed out) stays tracked for deletion by
+			// any subsequent higher-version Up or Down transaction.
+			if isUp {
+				bucket := h.persistedUp[ss]
+				if bucket == nil {
+					bucket = make(map[qviews.QueryViewKey]*viewpb.QueryViewMeta)
+					h.persistedUp[ss] = bucket
+				}
+				bucket[key] = proto.CloneOf(v.Meta)
+			}
+
 			attempt, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
 			if err := catalog.CommitReplicaQueryView(attempt, t, viewsToCommit...); err != nil {
 				return err
 			}
+
+			if isUp {
+				if loadInfo > h.maxUpLoadInfo[ss] {
+					h.maxUpLoadInfo[ss] = loadInfo
+				}
+			} else {
+				deletedKeys = append(deletedKeys, key)
+			}
+			if bucket := h.persistedUp[ss]; bucket != nil {
+				for _, k := range deletedKeys {
+					delete(bucket, k)
+				}
+				if len(bucket) == 0 {
+					delete(h.persistedUp, ss)
+				}
+			}
+			return nil
+		})
+		if err == nil {
+			// publisher.mu is released before taking h.mu (preserves h.mu -> p.mu).
 			h.mu.Lock()
 			if ctx.Err() == nil {
 				if v.Meta.State == viewpb.QueryViewState_QueryViewStateUp {
 					h.up[key] = true
-					h.upMetas[key] = proto.CloneOf(v.Meta)
-					ss := shardSchemaKey{shardID: key.ShardID, schema: v.Meta.GetSchemaVersion()}
-					if lv := v.Meta.GetLoadInfoVersion(); lv > h.maxUpLoadInfo[ss] {
-						h.maxUpLoadInfo[ss] = lv
-					}
-					for _, oldKey := range supersededKeys {
-						delete(h.upMetas, oldKey)
-					}
 				} else {
 					delete(h.up, key)
-					delete(h.upMetas, key)
 				}
 			}
 			h.mu.Unlock()
-			return nil
-		})
-		if err == nil {
 			return ctx.Err() == nil
 		}
 		if errors.Is(err, metastore.ErrRecoveryWriterFenced) {

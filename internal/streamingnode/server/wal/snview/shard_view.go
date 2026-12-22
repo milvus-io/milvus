@@ -29,6 +29,7 @@ type snShardView struct {
 	replicas              *replicaDirectory
 	maxUpVersion          *qviews.QueryViewVersion
 	maxUpLoadInfoBySchema map[int32]uint64
+	persistedUpBySchema   map[int32]map[qviews.QueryViewVersion]*viewpb.QueryViewMeta
 	preparingViews        int
 	mu                    sync.Mutex
 	recoveryChanged       chan struct{}
@@ -100,12 +101,29 @@ func recoverSnShardView(
 		catalog:  catalog,
 		resMgr:   resMgr,
 	}
-	for _, sm := range views {
+	for version, sm := range views {
 		s.setCollectionIDLocked(sm.Meta().GetCollectionId())
 		s.recordUpLoadInfoLocked(sm.Meta())
+		s.trackPersistedUpLocked(version, sm.Meta())
 	}
 
 	return s
+}
+
+func (s *snShardView) trackPersistedUpLocked(version qviews.QueryViewVersion, meta *viewpb.QueryViewMeta) {
+	if meta == nil {
+		return
+	}
+	schema := meta.GetSchemaVersion()
+	if s.persistedUpBySchema == nil {
+		s.persistedUpBySchema = make(map[int32]map[qviews.QueryViewVersion]*viewpb.QueryViewMeta)
+	}
+	bucket := s.persistedUpBySchema[schema]
+	if bucket == nil {
+		bucket = make(map[qviews.QueryViewVersion]*viewpb.QueryViewMeta)
+		s.persistedUpBySchema[schema] = bucket
+	}
+	bucket[version] = proto.CloneOf(meta)
 }
 
 // recordUpLoadInfoLocked advances the monotonic persisted-Up LoadInfoVersion
@@ -469,31 +487,44 @@ func (s *snShardView) consumeAndPersist(entry *snViewEntry) bool {
 		entry.sm.ConsumePersist()
 		return true
 	}
+	schema := persist.Meta.GetSchemaVersion()
+	loadInfo := persist.Meta.GetLoadInfoVersion()
+	version := entry.View.QueryViewKey().QueryViewVersion
+	isUp := qviews.QueryViewState(persist.Meta.GetState()) == qviews.QueryViewStateUp
+
+	// Never write a superseded LoadInfoVersion back to KV after a higher
+	// same-schema LoadInfoVersion has already persisted Up.
+	if isUp && loadInfo < s.maxUpLoadInfoBySchema[schema] {
+		entry.sm.ConsumePersist()
+		return true
+	}
+
 	viewsToPersist := []*viewpb.QueryViewOfShard{persist}
-	if qviews.QueryViewState(persist.Meta.GetState()) == qviews.QueryViewStateUp {
-		schema := persist.Meta.GetSchemaVersion()
-		loadInfo := persist.Meta.GetLoadInfoVersion()
-		// Never write a superseded LoadInfoVersion back to KV after a higher
-		// same-schema LoadInfoVersion has already persisted Up.
-		if loadInfo < s.maxUpLoadInfoBySchema[schema] {
-			entry.sm.ConsumePersist()
-			return true
-		}
-		// Atomically remove older same-schema LoadInfoVersion recovery records
-		// in the same transaction so SN restart cannot resurrect a superseded
-		// view if the newer view later finishes Down before the older drains.
-		for _, other := range s.views {
-			if other == entry {
+	var deletedVersions []qviews.QueryViewVersion
+	// On both Up and non-Up (Down/Dropped) commits, atomically remove any
+	// potentially-persisted older same-schema LoadInfoVersion records in the
+	// same transaction. This closes both legacy dual-Up recovery (where V2
+	// completes Down before V1 drains) and ambiguous/failed earlier Up writes.
+	if bucket := s.persistedUpBySchema[schema]; len(bucket) > 0 {
+		for oldVer, oldMeta := range bucket {
+			if oldVer == version {
 				continue
 			}
-			otherMeta := planningMeta(other)
-			if otherMeta.GetSchemaVersion() == schema && otherMeta.GetLoadInfoVersion() < loadInfo {
-				downMeta := proto.CloneOf(otherMeta)
+			if oldMeta.GetLoadInfoVersion() < loadInfo {
+				downMeta := proto.CloneOf(oldMeta)
 				downMeta.State = viewpb.QueryViewState_QueryViewStateDown
 				viewsToPersist = append(viewsToPersist, &viewpb.QueryViewOfShard{Meta: downMeta})
+				deletedVersions = append(deletedVersions, oldVer)
 			}
 		}
 	}
+
+	// Track before attempting an Up write so an ambiguous/fenced failure keeps
+	// this key tracked for deletion by subsequent higher-version commits.
+	if isUp {
+		s.trackPersistedUpLocked(version, persist.Meta)
+	}
+
 	qvobserve.Observe(s.ctx, qvobserve.StreamingNodePersistViewEvent{View: entry.View.QueryViewKey(), State: qviews.QueryViewState(persist.Meta.State)})
 	persistTimer := snCatalogSave.Begin()
 	persistErr := s.catalog.SaveQueryViews(s.ctx, s.pchannel, viewsToPersist)
@@ -503,6 +534,18 @@ func (s *snShardView) consumeAndPersist(entry *snViewEntry) bool {
 			return false
 		}
 		panic(merr.Wrapf(err, "persist query view %s failed", persist.GetMeta().GetVchannel()))
+	}
+
+	if !isUp {
+		deletedVersions = append(deletedVersions, version)
+	}
+	if bucket := s.persistedUpBySchema[schema]; bucket != nil {
+		for _, v := range deletedVersions {
+			delete(bucket, v)
+		}
+		if len(bucket) == 0 {
+			delete(s.persistedUpBySchema, schema)
+		}
 	}
 	// A re-push must pass the same persistence gate before it can report or release.
 	entry.sm.ConsumePersist()

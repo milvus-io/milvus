@@ -165,23 +165,28 @@ func TestLoadInfoStaleVersionBeforeAcquireRemovesEmptyManager(t *testing.T) {
 	reg := newTestRegistry(t, catalog, transport)
 	reg.loadInfoRefs = loadInfoRefs
 
-	// Track observer notifications (same mechanism Balancer cache uses).
-	var observedMu sync.Mutex
-	observedStats := make(map[qviews.ShardID]*ShardStats)
-	reg.RegisterStatsObserver(func(id qviews.ShardID, stats *ShardStats) {
-		observedMu.Lock()
-		defer observedMu.Unlock()
-		if stats == nil {
-			delete(observedStats, id)
-		} else {
-			observedStats[id] = stats
+	// Track publication notifications (the exact mechanism Balancer cache subscribes to).
+	var pubMu sync.Mutex
+	var publications []*ShardStats
+	stop := reg.RegisterPublicationListener(func(id qviews.ShardID, stats *ShardStats) {
+		if id != testShardID {
+			return
 		}
+		pubMu.Lock()
+		publications = append(publications, stats)
+		pubMu.Unlock()
 	})
+	defer stop()
 
-	// EnsureIf publishes an empty manager, then LoadConfig advances to V2 (56)
-	// before AddPreparing runs its first validation check.
+	// EnsureIf publishes an empty manager (non-nil publication), then LoadConfig
+	// advances to V2 (56) before AddPreparing runs its first validation check.
 	manager := reg.EnsureIf(testShardID, func() bool { return true })
 	require.NotNil(t, manager)
+	pubMu.Lock()
+	require.Len(t, publications, 1, "EnsureIf must publish initial ShardStats")
+	require.NotNil(t, publications[0])
+	pubMu.Unlock()
+
 	loadInfoRefs.currentVersion.Store(56)
 
 	err := manager.AddPreparing(t.Context(), testBuilder(1, 1, 1).SetLoadInfoVersion(55))
@@ -189,10 +194,11 @@ func TestLoadInfoStaleVersionBeforeAcquireRemovesEmptyManager(t *testing.T) {
 	require.Zero(t, acquireCalls.Load(), "stale Prepare should fail before AcquireLoadInfo")
 	require.Nil(t, reg.Get(testShardID), "registry must not retain an empty manager after first-check failure")
 	require.False(t, reg.HasCollectionShards(testCollectionID), "collection shard index must not retain an empty manager")
-	observedMu.Lock()
-	_, cached := observedStats[testShardID]
-	observedMu.Unlock()
-	require.False(t, cached, "stats observers / cache must not retain an empty manager")
+	require.Empty(t, reg.Snapshot().StatsMap(), "snapshot must not contain an empty entry")
+	pubMu.Lock()
+	require.Len(t, publications, 2, "failed initial Prepare must publish nil deletion")
+	require.Nil(t, publications[1])
+	pubMu.Unlock()
 
 	// Non-empty manager must remain usable when a subsequent stale Prepare fails its first check.
 	mgr2 := reg.EnsureIf(testShardID, func() bool { return true })
