@@ -16,11 +16,7 @@ from pymilvus import AnnSearchRequest, AsyncMilvusClient, DataType, MilvusClient
 from pymilvus.exceptions import MilvusException, ParamError
 from utils.util_log import test_log as log
 
-# The server and SDK ship separately. Keep collection working with older client pins.
-pytestmark = [
-    pytest.mark.skipif(not hasattr(MilvusClient, "execute_dql"), reason="Requires PyMilvus ExecuteDQL (#3948)"),
-    pytest.mark.xdist_group("ExecuteDQL"),
-]
+pytestmark = pytest.mark.xdist_group("ExecuteDQL")
 
 
 def search(name, **options):
