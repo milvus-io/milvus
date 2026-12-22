@@ -343,6 +343,46 @@ func (r *ShardViewRegistry) HasCollectionShards(collectionID int64) bool {
 	return len(r.collectionShards[collectionID]) != 0
 }
 
+// HasActiveViewForPartition reports whether any resident shard of collectionID
+// still has a Preparing, Ready, Up, or Unrecoverable QueryView covering
+// partitionID. Down and Dropping views are excluded: they no longer admit new
+// query plans on StreamingNode and retain their own DataView/LoadInfo pins
+// until durable removal completes.
+func (r *ShardViewRegistry) HasActiveViewForPartition(collectionID, partitionID int64, versionContainsPartition func(version uint64) bool) bool {
+	r.mu.RLock()
+	managers := make([]*ShardViewManager, 0, len(r.collectionShards[collectionID]))
+	for shardID := range r.collectionShards[collectionID] {
+		if mgr := r.shards[shardID]; mgr != nil {
+			managers = append(managers, mgr)
+		}
+	}
+	r.mu.RUnlock()
+
+	var checked map[uint64]bool
+	for _, mgr := range managers {
+		versions, legacyMatch := mgr.activeViewPartitionCheck(partitionID)
+		if legacyMatch {
+			return true
+		}
+		if versionContainsPartition == nil {
+			continue
+		}
+		for _, version := range versions {
+			if checked == nil {
+				checked = make(map[uint64]bool, len(versions))
+			}
+			if _, seen := checked[version]; seen {
+				continue
+			}
+			if versionContainsPartition(version) {
+				return true
+			}
+			checked[version] = false
+		}
+	}
+	return false
+}
+
 // RequestCollectionRelease captures the withdrawn collection's managers under
 // the lock shared with EnsureIf. Manager transitions run outside that lock.
 func (r *ShardViewRegistry) RequestCollectionRelease(ctx context.Context, collectionID int64) error {

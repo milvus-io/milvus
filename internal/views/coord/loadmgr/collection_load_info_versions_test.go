@@ -387,3 +387,30 @@ func TestLoadInfoIndexPublicationRetry(t *testing.T) {
 	require.NoError(t, manager.RefreshIndexes(t.Context(), 1))
 	require.False(t, store.Contains(1), "index DDL must not load a collection")
 }
+
+func TestLoadConfigVersionContainsPartition(t *testing.T) {
+	store, err := RecoverLoadConfigStore(t.Context(), versionedTestDependencies(t, new(versionedTestHooks)))
+	require.NoError(t, err)
+
+	cfgV1 := &LoadConfig{CollectionID: 1, PartitionIDs: []int64{10, 20}}
+	require.NoError(t, store.Put(t.Context(), cfgV1))
+	v1 := store.GetConfigVersion(1)
+	require.NotZero(t, v1)
+
+	// Partial release removes partition 20 in V2 while V1 stays in history.
+	cfgV2 := &LoadConfig{CollectionID: 1, PartitionIDs: []int64{10}}
+	require.NoError(t, store.Put(t.Context(), cfgV2))
+	v2 := store.GetConfigVersion(1)
+	require.Greater(t, v2, v1)
+
+	require.True(t, store.VersionContainsPartition(1, v1, 10))
+	require.True(t, store.VersionContainsPartition(1, v1, 20))
+	require.False(t, store.VersionContainsPartition(1, v1, 30))
+
+	require.True(t, store.VersionContainsPartition(1, v2, 10))
+	require.False(t, store.VersionContainsPartition(1, v2, 20))
+
+	require.False(t, store.VersionContainsPartition(1, 0, 10))
+	require.False(t, store.VersionContainsPartition(1, 9999, 10))
+	require.False(t, store.VersionContainsPartition(999, v1, 10))
+}

@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -33,13 +34,30 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
+	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
+	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+func mockStartBroadcastWithCollectionIDLock(bapi broadcaster.BroadcastAPI) *mockey.Mocker {
+	return mockey.Mock((*Server).startBroadcastWithCollectionIDLock).To(
+		func(s *Server, _ context.Context, collectionID int64) (broadcaster.BroadcastAPI, *metacache.CollectionInfo, error) {
+			if s == nil || s.meta == nil {
+				return bapi, nil, nil
+			}
+			coll, err := s.meta.GetCollectionInfo(collectionID)
+			if err != nil {
+				return nil, nil, err
+			}
+			return bapi, coll, nil
+		},
+	).Build()
+}
 
 func TestBroadcastLoadPartitionsRejectsMissingOrDroppedPartition(t *testing.T) {
 	const (
@@ -599,4 +617,128 @@ func TestConcurrentDropAndLoadPartitionsOrderBSerialized(t *testing.T) {
 	require.Equal(t, merr.Code(merr.ErrPartitionNotFound), merr.Code(loadErr))
 	require.Zero(t, loadBroadcasts.Load())
 	require.Nil(t, server.qviewsRuntime.loadConfigStore.GetConfig(collectionID))
+}
+
+func TestBroadcastLoadPartitionsValidationPathsAndVerifiedCollectionReuse(t *testing.T) {
+	const (
+		collectionID  int64 = 100
+		defaultPartID int64 = 10
+		p1ID          int64 = 20
+		p2ID          int64 = 30
+		missing1ID    int64 = 40
+		missing2ID    int64 = 50
+		dbName              = "default"
+		collName            = "test_collection"
+	)
+	vchannels := []string{"v0", "v1"}
+
+	registerBroadcaster := func(t *testing.T, expectBroadcast bool) *mock_broadcaster.MockBroadcastAPI {
+		t.Helper()
+		bapi := mock_broadcaster.NewMockBroadcastAPI(t)
+		bapi.EXPECT().Close().Return().Once()
+		if expectBroadcast {
+			bapi.EXPECT().Broadcast(mock.Anything, mock.Anything).Return(&types.BroadcastAppendResult{}, nil).Once()
+		}
+		mb := mock_broadcaster.NewMockBroadcaster(t)
+		mb.EXPECT().WithResourceKeys(
+			mock.Anything,
+			message.NewSharedDBNameResourceKey(dbName),
+			message.NewExclusiveCollectionNameResourceKey(dbName, collName),
+		).Return(bapi, nil).Once()
+		mb.EXPECT().Close().Return().Maybe()
+		broadcast.ResetBroadcaster()
+		broadcast.Register(mb)
+		t.Cleanup(broadcast.ResetBroadcaster)
+		return bapi
+	}
+
+	t.Run("multi_partition_missing_reports_first_missing_deterministically", func(t *testing.T) {
+		server, _, _ := newLoadConfigQViewsServer(t)
+		putTestCollection(server, testDescribeCollection(collectionID, vchannels), defaultPartID, p1ID, p2ID)
+		bapi := registerBroadcaster(t, false)
+
+		err := server.broadcastAlterLoadConfigCollectionV2ForLoadPartitions(context.Background(), &querypb.LoadPartitionsRequest{
+			CollectionID: collectionID,
+			PartitionIDs: []int64{p1ID, missing1ID, p2ID, missing2ID},
+		})
+		require.ErrorIs(t, err, merr.ErrPartitionNotFound)
+		require.ErrorContains(t, err, fmt.Sprintf("%d", missing1ID))
+		bapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
+	})
+
+	t.Run("multi_partition_all_present_exits_early_and_reuses_verified_collection", func(t *testing.T) {
+		server, _, _ := newLoadConfigQViewsServer(t)
+		putTestCollection(server, testDescribeCollection(collectionID, vchannels), defaultPartID, p1ID, p2ID)
+		bapi := registerBroadcaster(t, true)
+
+		var getCollCalls atomic.Int32
+		var orig func(*meta.CollectionManager, int64) (*metacache.CollectionInfo, error)
+		patch := mockey.Mock((*meta.CollectionManager).GetCollectionInfo).To(func(m *meta.CollectionManager, id int64) (*metacache.CollectionInfo, error) {
+			getCollCalls.Add(1)
+			return orig(m, id)
+		}).Origin(&orig).Build()
+		defer patch.UnPatch()
+
+		err := server.broadcastAlterLoadConfigCollectionV2ForLoadPartitions(context.Background(), &querypb.LoadPartitionsRequest{
+			CollectionID:  collectionID,
+			PartitionIDs:  []int64{p1ID, p2ID},
+			ReplicaNumber: 1,
+		})
+		require.NoError(t, err)
+		bapi.AssertNumberOfCalls(t, "Broadcast", 1)
+		// Exactly 2 calls inside startBroadcastWithCollectionIDLock (pre-lock + under-lock recheck),
+		// with zero redundant GetCollectionInfo calls in broadcastAlterLoadConfigCollectionV2ForLoadPartitions.
+		require.EqualValues(t, 2, getCollCalls.Load())
+	})
+
+	t.Run("load_collection_reuses_verified_collection_without_extra_lookup", func(t *testing.T) {
+		server, _, _ := newLoadConfigQViewsServer(t)
+		putTestCollection(server, testDescribeCollection(collectionID, vchannels), defaultPartID, p1ID)
+		bapi := registerBroadcaster(t, true)
+
+		var getCollCalls atomic.Int32
+		var orig func(*meta.CollectionManager, int64) (*metacache.CollectionInfo, error)
+		patch := mockey.Mock((*meta.CollectionManager).GetCollectionInfo).To(func(m *meta.CollectionManager, id int64) (*metacache.CollectionInfo, error) {
+			getCollCalls.Add(1)
+			return orig(m, id)
+		}).Origin(&orig).Build()
+		defer patch.UnPatch()
+
+		err := server.broadcastAlterLoadConfigCollectionV2ForLoadCollection(context.Background(), false, &querypb.LoadCollectionRequest{
+			CollectionID:  collectionID,
+			ReplicaNumber: 1,
+		})
+		require.NoError(t, err)
+		bapi.AssertNumberOfCalls(t, "Broadcast", 1)
+		require.EqualValues(t, 2, getCollCalls.Load())
+	})
+
+	t.Run("release_partitions_reuses_verified_collection_without_extra_lookup", func(t *testing.T) {
+		server, _, _ := newLoadConfigQViewsServer(t)
+		putTestCollection(server, testDescribeCollection(collectionID, vchannels), defaultPartID, p1ID)
+		require.NoError(t, server.qviewsRuntime.loadConfigStore.Put(t.Context(), &loadmgr.LoadConfig{
+			DbID:         1,
+			CollectionID: collectionID,
+			PartitionIDs: []int64{p1ID},
+			Replicas:     []*loadmgr.ReplicaAssignment{{ReplicaID: 1, ResourceGroup: meta.DefaultResourceGroupName}},
+		}))
+		bapi := registerBroadcaster(t, true)
+
+		var getCollCalls atomic.Int32
+		var orig func(*meta.CollectionManager, int64) (*metacache.CollectionInfo, error)
+		patch := mockey.Mock((*meta.CollectionManager).GetCollectionInfo).To(func(m *meta.CollectionManager, id int64) (*metacache.CollectionInfo, error) {
+			getCollCalls.Add(1)
+			return orig(m, id)
+		}).Origin(&orig).Build()
+		defer patch.UnPatch()
+
+		released, err := server.broadcastAlterLoadConfigCollectionV2ForReleasePartitions(context.Background(), &querypb.ReleasePartitionsRequest{
+			CollectionID: collectionID,
+			PartitionIDs: []int64{p1ID},
+		})
+		require.NoError(t, err)
+		require.True(t, released)
+		bapi.AssertNumberOfCalls(t, "Broadcast", 1)
+		require.EqualValues(t, 2, getCollCalls.Load())
+	})
 }

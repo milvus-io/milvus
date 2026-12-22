@@ -37,6 +37,14 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 		return merr.WrapErrParameterInvalidMsg("default partition cannot be deleted")
 	}
 
+	// Validate QueryView coordinator resources before resolving the target
+	// collection or acquiring the broadcast lock so a retriable ErrServiceNotReady
+	// is never returned after name/alias resolution.
+	resources := qvresource.Resource()
+	if resources == nil || resources.LoadConfigs == nil || resources.ShardViews == nil {
+		return merr.WrapErrServiceNotReadyMsg("QueryView resources are not initialized")
+	}
+
 	broadcaster, err := c.startBroadcastWithAliasOrCollectionLock(ctx, in.GetDbName(), in.GetCollectionName())
 	if err != nil {
 		return err
@@ -60,12 +68,17 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 		return errIgnoredDropPartition
 	}
 
-	resources := qvresource.Resource()
-	if resources == nil || resources.LoadConfigs == nil {
-		return merr.WrapErrServiceNotReadyMsg("QueryView load config store is not initialized")
-	}
 	if cfg := resources.LoadConfigs.GetConfig(collMeta.CollectionID); cfg != nil && slices.Contains(cfg.PartitionIDs, partID) {
 		return merr.WrapErrParameterInvalidMsg("partition cannot be dropped, partition is loaded, please release it first")
+	}
+	// A partial ReleasePartitions updates LoadConfigs before older serving views
+	// finish handing off. Reject the drop while any non-retiring QueryView still
+	// serves or can serve this partition so dropped partition rows cannot remain
+	// visible to subsequent queries after DropPartition succeeds.
+	if resources.ShardViews.HasActiveViewForPartition(collMeta.CollectionID, partID, func(version uint64) bool {
+		return resources.LoadConfigs.VersionContainsPartition(collMeta.CollectionID, version, partID)
+	}) {
+		return merr.WrapErrParameterInvalidMsg("partition cannot be dropped, partition release handoff is still in progress, please retry after release completes")
 	}
 
 	channels := make([]string, 0, collMeta.ShardsNum)
@@ -73,7 +86,7 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 		channels = append(channels, collMeta.VirtualChannelNames[i])
 	}
 
-	lockedDB := resolveBroadcastDBName(in.GetDbName(), collMeta)
+	lockedDB := c.resolveBroadcastDBName(ctx, in.GetDbName(), collMeta)
 	msg := message.NewDropPartitionMessageBuilderV1().
 		WithHeader(&message.DropPartitionMessageHeader{
 			CollectionId: collMeta.CollectionID,

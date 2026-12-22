@@ -15,6 +15,7 @@ import (
 	viewsyncer "github.com/milvus-io/milvus/internal/views/coord/coordview/syncer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 )
 
 type immediateLostRecoverySyncer struct {
@@ -758,4 +759,114 @@ func TestRegistry_CollectionIDsFollowResidentManagers(t *testing.T) {
 	require.NoError(t, b.RequestRelease(context.Background()))
 	require.Empty(t, reg.CollectionIDs())
 	require.Equal(t, []int64{100}, ids)
+}
+
+func TestRegistry_HasActiveViewForPartition(t *testing.T) {
+	const (
+		collID = testCollectionID
+		p1     = int64(10)
+		p2     = int64(20)
+		v1     = uint64(101)
+		v2     = uint64(102)
+	)
+	versionHasPartition := func(partID int64) func(uint64) bool {
+		return func(version uint64) bool {
+			switch version {
+			case v1:
+				return partID == p1 || partID == p2
+			case v2:
+				return partID == p1
+			default:
+				return false
+			}
+		}
+	}
+	makeBuilder := func(replicaID int64, vchannel string, sv int64, partID int64, segID int64, loadVer uint64) *qviews.QueryViewAtCoordBuilder {
+		b := qviews.NewQueryViewAtCoordBuilder(replicaID, &viewpb.DataViewOfCollection{
+			CollectionId: collID,
+			DataVersion:  &viewpb.DataVersion{StreamingVersion: sv},
+			Shards: []*viewpb.DataViewOfShard{{
+				Vchannel:   vchannel,
+				Partitions: []*viewpb.DataViewOfPartition{{PartitionId: partID, SegmentIds: []int64{segID}}},
+			}},
+		}, vchannel).
+			SetAssignments(map[int64]map[int64][]int64{testQN1.ID: {partID: {segID}}})
+		if loadVer != 0 {
+			b.SetLoadInfoVersion(loadVer)
+		}
+		return b
+	}
+	driveToUp := func(t *testing.T, reg *ShardViewRegistry, transport *mockSyncer, shard qviews.ShardID, ver qviews.QueryViewVersion) {
+		t.Helper()
+		sn := qviews.StreamingNode{PChannel: funcutil.ToPhysicalChannel(shard.VChannel)}
+		cbQN := transport.findOnSyncResponse(testQN1, ver)
+		require.NotNil(t, cbQN)
+		cbQN(qviews.NewQueryViewAtQueryNode(&viewpb.QueryViewMeta{
+			CollectionId: collID, ReplicaId: shard.ReplicaID, Vchannel: shard.VChannel,
+			Version: ver.IntoProto(), State: viewpb.QueryViewState_QueryViewStateReady,
+		}, &viewpb.QueryViewOfQueryNode{NodeId: testQN1.ID}))
+		cbSN := transport.findOnSyncResponse(sn, ver)
+		require.NotNil(t, cbSN)
+		cbSN(qviews.NewQueryViewAtStreamingNode(&viewpb.QueryViewMeta{
+			CollectionId: collID, ReplicaId: shard.ReplicaID, Vchannel: shard.VChannel,
+			Version: ver.IntoProto(), State: viewpb.QueryViewState_QueryViewStateReady,
+		}, &viewpb.QueryViewOfStreamingNode{}))
+		require.NoError(t, reg.flushScheduler.Flush(t.Context()))
+		cbSN = transport.findOnSyncResponse(sn, ver)
+		require.NotNil(t, cbSN)
+		cbSN(qviews.NewQueryViewAtStreamingNode(&viewpb.QueryViewMeta{
+			CollectionId: collID, ReplicaId: shard.ReplicaID, Vchannel: shard.VChannel,
+			Version: ver.IntoProto(), State: viewpb.QueryViewState_QueryViewStateUp,
+		}, &viewpb.QueryViewOfStreamingNode{}))
+		require.NoError(t, reg.flushScheduler.Flush(t.Context()))
+	}
+
+	t.Run("active_states_block_and_handoff_to_v2_unblocks", func(t *testing.T) {
+		catalog, transport := newMockCatalog(), newMockSyncer()
+		reg := newTestRegistry(t, catalog, transport)
+		shardA := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
+		shardB := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_1_100v1"}
+		mgrA, mgrB := reg.Ensure(shardA), reg.Ensure(shardB)
+
+		// Put V1 (covers p1, p2) in Preparing on shardA -> active view blocks p2.
+		require.NoError(t, mgrA.AddPreparing(t.Context(), makeBuilder(1, shardA.VChannel, 1, p1, 1001, v1)))
+		require.NoError(t, reg.flushScheduler.Flush(t.Context()))
+		require.True(t, reg.HasActiveViewForPartition(collID, p2, versionHasPartition(p2)))
+		require.False(t, reg.HasActiveViewForPartition(collID, 99, versionHasPartition(99)))
+
+		// Advance V1 to Up on shardA, and put V2 (covers p1 only) Up on shardB.
+		driveToUp(t, reg, transport, shardA, testVersion(1, 0, 1))
+		require.NoError(t, mgrB.AddPreparing(t.Context(), makeBuilder(1, shardB.VChannel, 2, p1, 2001, v2)))
+		require.NoError(t, reg.flushScheduler.Flush(t.Context()))
+		driveToUp(t, reg, transport, shardB, testVersion(2, 0, 1))
+
+		// ShardB handed off to V2, but shardA still serves V1 -> p2 still blocked.
+		require.True(t, reg.HasActiveViewForPartition(collID, p2, versionHasPartition(p2)))
+
+		// Hand off shardA to V2 -> V1 transitions to Down while V2 becomes Up -> p2 unblocked immediately.
+		require.NoError(t, mgrA.AddPreparing(t.Context(), makeBuilder(1, shardA.VChannel, 2, p1, 1002, v2)))
+		require.NoError(t, reg.flushScheduler.Flush(t.Context()))
+		driveToUp(t, reg, transport, shardA, testVersion(2, 0, 1))
+
+		require.False(t, reg.HasActiveViewForPartition(collID, p2, versionHasPartition(p2)))
+		require.True(t, reg.HasActiveViewForPartition(collID, p1, versionHasPartition(p1)))
+	})
+
+	t.Run("unrecoverable_blocks_and_legacy_zero_version_matches_partition", func(t *testing.T) {
+		viewUnrec := makeBuilder(1, "by-dev-rootcoord-dml_0_100v0", 1, p1, 1001, v1).SetQueryVersion(1).Build()
+		viewUnrec.Meta.State = viewpb.QueryViewState_QueryViewStateUnrecoverable
+		viewLegacy := makeBuilder(2, "by-dev-rootcoord-dml_0_100v1", 1, p2, 3001, 0).SetQueryVersion(1).Build()
+		viewLegacy.Meta.State = viewpb.QueryViewState_QueryViewStateUp
+
+		catalog := newMockCatalog()
+		catalog.listed = []*viewpb.QueryViewOfShard{viewUnrec}
+		reg := newTestRegistry(t, catalog, newMockSyncer())
+		require.True(t, reg.HasActiveViewForPartition(collID, p2, versionHasPartition(p2)))
+
+		catalogLegacy := newMockCatalog()
+		catalogLegacy.listed = []*viewpb.QueryViewOfShard{viewLegacy}
+		regLegacy := newTestRegistry(t, catalogLegacy, newMockSyncer())
+		require.True(t, regLegacy.HasActiveViewForPartition(collID, p2, nil))
+		require.False(t, regLegacy.HasActiveViewForPartition(collID, p1, nil))
+	})
 }

@@ -31,7 +31,7 @@ func (s *Server) updateCollectionLoadConfig(ctx context.Context, id int64, repli
 			return nil
 		}
 	}
-	broadcaster, err := s.startBroadcastWithCollectionIDLock(ctx, id)
+	broadcaster, _, err := s.startBroadcastWithCollectionIDLock(ctx, id)
 	if err != nil {
 		return err
 	}

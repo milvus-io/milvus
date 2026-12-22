@@ -37,13 +37,18 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
+	"github.com/milvus-io/milvus/internal/views/coord/coordview"
+	"github.com/milvus-io/milvus/internal/views/coord/coordview/syncer"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr/loadmgrtest"
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	pb "github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -96,16 +101,18 @@ func TestBroadcastDropPartitionLoadStateCheck(t *testing.T) {
 		store, err := loadmgr.RecoverLoadConfigStore(t.Context(), loadmgrtest.Dependencies(t))
 		require.NoError(t, err)
 		previous := qvresource.Resource()
-		qvresource.Init(&qvresource.Resources{LoadConfigs: store})
+		qvresource.Init(&qvresource.Resources{LoadConfigs: store, ShardViews: &coordview.ShardViewRegistry{}})
 		t.Cleanup(func() { qvresource.Init(previous) })
 
 		metaMock := rootcoordmocks.NewIMetaTable(t)
+		metaMock.EXPECT().GetDatabaseByID(mock.Anything, dbID, mock.Anything).
+			Return(&model.Database{ID: dbID, Name: dbName}, nil).Maybe()
 		metaMock.EXPECT().GetCollectionByName(mock.Anything, reqDB, collName, mock.Anything, mock.Anything).
-			Return(newTestCollection(), nil)
+			Return(newTestCollection(), nil).Maybe()
 
 		var captured message.BroadcastMutableMessage
 		bapi := mock_broadcaster.NewMockBroadcastAPI(t)
-		bapi.EXPECT().Close().Return()
+		bapi.EXPECT().Close().Return().Maybe()
 		if expectBroadcast {
 			bapi.EXPECT().Broadcast(mock.Anything, mock.Anything).RunAndReturn(
 				func(_ context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
@@ -120,7 +127,7 @@ func TestBroadcastDropPartitionLoadStateCheck(t *testing.T) {
 			mock.Anything,
 			message.NewSharedDBNameResourceKey(dbName),
 			message.NewExclusiveCollectionNameResourceKey(dbName, collName),
-		).Return(bapi, nil)
+		).Return(bapi, nil).Maybe()
 		mb.EXPECT().Close().Return().Maybe()
 		registerRootCoordTestBroadcaster(t, mb)
 
@@ -230,22 +237,54 @@ func TestBroadcastDropPartitionLoadStateCheck(t *testing.T) {
 		bapi.AssertNumberOfCalls(t, "Broadcast", 1)
 	})
 
-	t.Run("fails_closed_when_qvresource_nil", func(t *testing.T) {
-		core, _, bapi, _ := setupCore(t, dbName, false)
+	t.Run("fails_closed_when_qvresource_nil_before_target_resolution", func(t *testing.T) {
+		metaMock := rootcoordmocks.NewIMetaTable(t)
+		mb := mock_broadcaster.NewMockBroadcaster(t)
+		mb.EXPECT().Close().Return().Maybe()
+		registerRootCoordTestBroadcaster(t, mb)
+		previous := qvresource.Resource()
 		qvresource.Init(nil)
+		t.Cleanup(func() { qvresource.Init(previous) })
 
+		core := &Core{meta: metaMock}
 		err := core.broadcastDropPartition(context.Background(), dropReq(dbName, "p1"))
 		require.ErrorIs(t, err, merr.ErrServiceNotReady)
-		bapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
+		metaMock.AssertNotCalled(t, "GetCollectionByName", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		mb.AssertNotCalled(t, "WithResourceKeys", mock.Anything, mock.Anything, mock.Anything)
 	})
 
-	t.Run("fails_closed_when_load_configs_nil", func(t *testing.T) {
-		core, _, bapi, _ := setupCore(t, dbName, false)
-		qvresource.Init(&qvresource.Resources{})
+	t.Run("fails_closed_when_load_configs_nil_before_target_resolution", func(t *testing.T) {
+		metaMock := rootcoordmocks.NewIMetaTable(t)
+		mb := mock_broadcaster.NewMockBroadcaster(t)
+		mb.EXPECT().Close().Return().Maybe()
+		registerRootCoordTestBroadcaster(t, mb)
+		previous := qvresource.Resource()
+		qvresource.Init(&qvresource.Resources{ShardViews: &coordview.ShardViewRegistry{}})
+		t.Cleanup(func() { qvresource.Init(previous) })
 
+		core := &Core{meta: metaMock}
 		err := core.broadcastDropPartition(context.Background(), dropReq(dbName, "p1"))
 		require.ErrorIs(t, err, merr.ErrServiceNotReady)
-		bapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
+		metaMock.AssertNotCalled(t, "GetCollectionByName", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		mb.AssertNotCalled(t, "WithResourceKeys", mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	t.Run("fails_closed_when_shard_views_nil_before_target_resolution", func(t *testing.T) {
+		store, err := loadmgr.RecoverLoadConfigStore(t.Context(), loadmgrtest.Dependencies(t))
+		require.NoError(t, err)
+		metaMock := rootcoordmocks.NewIMetaTable(t)
+		mb := mock_broadcaster.NewMockBroadcaster(t)
+		mb.EXPECT().Close().Return().Maybe()
+		registerRootCoordTestBroadcaster(t, mb)
+		previous := qvresource.Resource()
+		qvresource.Init(&qvresource.Resources{LoadConfigs: store})
+		t.Cleanup(func() { qvresource.Init(previous) })
+
+		core := &Core{meta: metaMock}
+		err = core.broadcastDropPartition(context.Background(), dropReq(dbName, "p1"))
+		require.ErrorIs(t, err, merr.ErrServiceNotReady)
+		metaMock.AssertNotCalled(t, "GetCollectionByName", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		mb.AssertNotCalled(t, "WithResourceKeys", mock.Anything, mock.Anything, mock.Anything)
 	})
 }
 
@@ -282,7 +321,7 @@ func TestBroadcastDropPartitionAliasAndRenameRaces(t *testing.T) {
 		store, err := loadmgr.RecoverLoadConfigStore(t.Context(), loadmgrtest.Dependencies(t))
 		require.NoError(t, err)
 		previous := qvresource.Resource()
-		qvresource.Init(&qvresource.Resources{LoadConfigs: store})
+		qvresource.Init(&qvresource.Resources{LoadConfigs: store, ShardViews: &coordview.ShardViewRegistry{}})
 		t.Cleanup(func() { qvresource.Init(previous) })
 	}
 
@@ -321,6 +360,8 @@ func TestBroadcastDropPartitionAliasAndRenameRaces(t *testing.T) {
 		currentTarget := makeColl(collAID, "coll_a")
 
 		metaMock := rootcoordmocks.NewIMetaTable(t)
+		metaMock.EXPECT().GetDatabaseByID(mock.Anything, dbID, mock.Anything).
+			Return(&model.Database{ID: dbID, Name: dbName}, nil).Maybe()
 		metaMock.EXPECT().GetCollectionByName(mock.Anything, "", aliasName, mock.Anything, mock.Anything).
 			RunAndReturn(func(context.Context, string, string, uint64, bool) (*model.Collection, error) {
 				mu.Lock()
@@ -358,7 +399,9 @@ func TestBroadcastDropPartitionAliasAndRenameRaces(t *testing.T) {
 		require.Equal(t, 1, attempts)
 		require.False(t, status.GetRetriable())
 		require.False(t, merr.IsRetryableErr(merr.Error(status)))
-		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		require.ErrorIs(t, err, merr.ErrCollectionDDLConflict)
+		require.NotErrorIs(t, err, merr.ErrServiceInternal)
+		require.Equal(t, merr.Code(merr.ErrCollectionDDLConflict), status.GetCode())
 		staleBapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
 		staleBapi.AssertNumberOfCalls(t, "Close", 1)
 		mb.AssertNumberOfCalls(t, "WithResourceKeys", 1)
@@ -378,6 +421,8 @@ func TestBroadcastDropPartitionAliasAndRenameRaces(t *testing.T) {
 		currentTarget := makeColl(collAID, "coll_a")
 
 		metaMock := rootcoordmocks.NewIMetaTable(t)
+		metaMock.EXPECT().GetDatabaseByID(mock.Anything, dbID, mock.Anything).
+			Return(&model.Database{ID: dbID, Name: dbName}, nil).Maybe()
 		metaMock.EXPECT().GetCollectionByName(mock.Anything, dbName, "coll_a", mock.Anything, mock.Anything).
 			RunAndReturn(func(context.Context, string, string, uint64, bool) (*model.Collection, error) {
 				mu.Lock()
@@ -415,7 +460,9 @@ func TestBroadcastDropPartitionAliasAndRenameRaces(t *testing.T) {
 		require.Equal(t, 1, attempts)
 		require.False(t, status.GetRetriable())
 		require.False(t, merr.IsRetryableErr(merr.Error(status)))
-		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		require.ErrorIs(t, err, merr.ErrCollectionDDLConflict)
+		require.NotErrorIs(t, err, merr.ErrServiceInternal)
+		require.Equal(t, merr.Code(merr.ErrCollectionDDLConflict), status.GetCode())
 		staleBapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
 		staleBapi.AssertNumberOfCalls(t, "Close", 1)
 		mb.AssertNumberOfCalls(t, "WithResourceKeys", 1)
@@ -431,6 +478,8 @@ func TestBroadcastDropPartitionAliasAndRenameRaces(t *testing.T) {
 		currentTarget := makeColl(collAID, "coll_a")
 
 		metaMock := rootcoordmocks.NewIMetaTable(t)
+		metaMock.EXPECT().GetDatabaseByID(mock.Anything, dbID, mock.Anything).
+			Return(&model.Database{ID: dbID, Name: dbName}, nil).Maybe()
 		metaMock.EXPECT().GetCollectionByName(mock.Anything, dbName, aliasName, mock.Anything, mock.Anything).
 			RunAndReturn(func(context.Context, string, string, uint64, bool) (*model.Collection, error) {
 				mu.Lock()
@@ -496,6 +545,8 @@ func TestBroadcastDropPartitionAliasAndRenameRaces(t *testing.T) {
 		currentTarget := makeColl(collAID, "coll_0")
 
 		metaMock := rootcoordmocks.NewIMetaTable(t)
+		metaMock.EXPECT().GetDatabaseByID(mock.Anything, dbID, mock.Anything).
+			Return(&model.Database{ID: dbID, Name: dbName}, nil).Maybe()
 		metaMock.EXPECT().GetCollectionByName(mock.Anything, dbName, aliasName, mock.Anything, mock.Anything).
 			RunAndReturn(func(context.Context, string, string, uint64, bool) (*model.Collection, error) {
 				mu.Lock()
@@ -536,7 +587,9 @@ func TestBroadcastDropPartitionAliasAndRenameRaces(t *testing.T) {
 		require.Equal(t, 1, attempts)
 		require.False(t, status.GetRetriable())
 		require.False(t, merr.IsRetryableErr(merr.Error(status)))
-		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		require.ErrorIs(t, err, merr.ErrCollectionDDLConflict)
+		require.NotErrorIs(t, err, merr.ErrServiceInternal)
+		require.Equal(t, merr.Code(merr.ErrCollectionDDLConflict), status.GetCode())
 		for _, bapi := range staleAPIs {
 			bapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
 			bapi.AssertNumberOfCalls(t, "Close", 1)
@@ -691,7 +744,7 @@ func TestConcurrentLoadAndDropPartitionOrderASerialized(t *testing.T) {
 			require.NoError(t, err)
 			loadManager := loadmgr.NewCollectionLoadManager(store, nil, nil)
 			previous := qvresource.Resource()
-			qvresource.Init(&qvresource.Resources{LoadConfigs: store, LoadManager: loadManager})
+			qvresource.Init(&qvresource.Resources{LoadConfigs: store, LoadManager: loadManager, ShardViews: &coordview.ShardViewRegistry{}})
 			t.Cleanup(func() { qvresource.Init(previous) })
 
 			ackPaused := make(chan struct{})
@@ -741,6 +794,8 @@ func TestConcurrentLoadAndDropPartitionOrderASerialized(t *testing.T) {
 			})
 
 			metaMock := rootcoordmocks.NewIMetaTable(t)
+			metaMock.EXPECT().GetDatabaseByID(mock.Anything, dbID, mock.Anything).
+				Return(&model.Database{ID: dbID, Name: dbName}, nil).Maybe()
 			metaMock.EXPECT().GetCollectionByName(mock.Anything, dbName, collName, mock.Anything, mock.Anything).
 				Return(&model.Collection{
 					DBID:                dbID,
@@ -830,4 +885,318 @@ func TestConcurrentLoadAndDropPartitionOrderASerialized(t *testing.T) {
 			require.Zero(t, dropBroadcasts.Load())
 		})
 	}
+}
+
+type dropPartitionTestQVCatalog struct {
+	listed []*viewpb.QueryViewOfShard
+}
+
+func (c *dropPartitionTestQVCatalog) ListQueryViews(context.Context) ([]*viewpb.QueryViewOfShard, error) {
+	return c.listed, nil
+}
+
+func (c *dropPartitionTestQVCatalog) SaveQueryViews(context.Context, []*viewpb.QueryViewOfShard) error {
+	return nil
+}
+
+type dropPartitionTestSyncer struct {
+	mu    sync.Mutex
+	views map[qviews.WorkNodeKey][]syncer.SyncView
+}
+
+func newDropPartitionTestSyncer() *dropPartitionTestSyncer {
+	return &dropPartitionTestSyncer{views: make(map[qviews.WorkNodeKey][]syncer.SyncView)}
+}
+
+func (s *dropPartitionTestSyncer) SyncViews(_ context.Context, group syncer.SyncGroup) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for node, views := range group.ViewsByNode {
+		s.views[node] = append(s.views[node], views...)
+	}
+	return nil
+}
+
+func (s *dropPartitionTestSyncer) Close() error { return nil }
+
+func (s *dropPartitionTestSyncer) report(collID int64, node qviews.WorkNode, version qviews.QueryViewVersion, state qviews.QueryViewState) {
+	s.mu.Lock()
+	items := append([]syncer.SyncView(nil), s.views[node.Key()]...)
+	s.mu.Unlock()
+	for _, sv := range items {
+		if sv.View.Version() != version {
+			continue
+		}
+		meta := &viewpb.QueryViewMeta{
+			CollectionId: collID,
+			ReplicaId:    sv.View.ShardID().ReplicaID,
+			Vchannel:     sv.View.ShardID().VChannel,
+			Version:      version.IntoProto(),
+			State:        viewpb.QueryViewState(state),
+		}
+		var resp qviews.QueryViewAtWorkNode
+		switch n := node.(type) {
+		case qviews.StreamingNode:
+			resp = qviews.NewQueryViewAtStreamingNode(meta, &viewpb.QueryViewOfStreamingNode{})
+		case qviews.QueryNode:
+			resp = qviews.NewQueryViewAtQueryNode(meta, &viewpb.QueryViewOfQueryNode{NodeId: n.ID})
+		}
+		sv.OnSyncResponse(resp)
+	}
+}
+
+func TestBroadcastDropPartitionAuthoritativeDBName(t *testing.T) {
+	paramtable.Init()
+
+	const (
+		collID        int64 = 100
+		defaultPartID int64 = 1000
+		p1ID          int64 = 1001
+		collName            = "test_coll"
+	)
+
+	cases := []struct {
+		name            string
+		collDBID        int64
+		staleCollDBName string
+		reqDBName       string
+		lookupDBID      int64
+		authoritativeDB string
+	}{
+		{
+			name:            "stale_model_dbname_overridden_by_dbid_lookup",
+			collDBID:        10,
+			staleCollDBName: "stale_db",
+			reqDBName:       "stale_db",
+			lookupDBID:      10,
+			authoritativeDB: "authoritative_db",
+		},
+		{
+			name:            "legacy_non_dbid_resolves_to_default_db",
+			collDBID:        util.NonDBID,
+			staleCollDBName: "legacy_stale_db",
+			reqDBName:       "",
+			lookupDBID:      util.DefaultDBID,
+			authoritativeDB: util.DefaultDBName,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := loadmgr.RecoverLoadConfigStore(t.Context(), loadmgrtest.Dependencies(t))
+			require.NoError(t, err)
+			previous := qvresource.Resource()
+			qvresource.Init(&qvresource.Resources{LoadConfigs: store, ShardViews: &coordview.ShardViewRegistry{}})
+			t.Cleanup(func() { qvresource.Init(previous) })
+
+			coll := &model.Collection{
+				DBID:                tc.collDBID,
+				DBName:              tc.staleCollDBName,
+				CollectionID:        collID,
+				Name:                collName,
+				ShardsNum:           1,
+				VirtualChannelNames: []string{"by-dev-rootcoord-dml_0_100v0"},
+				Partitions: []*model.Partition{
+					{PartitionID: defaultPartID, PartitionName: "_default", CollectionID: collID, State: pb.PartitionState_PartitionCreated},
+					{PartitionID: p1ID, PartitionName: "p1", CollectionID: collID, State: pb.PartitionState_PartitionCreated},
+				},
+			}
+
+			metaMock := rootcoordmocks.NewIMetaTable(t)
+			metaMock.EXPECT().GetCollectionByName(mock.Anything, tc.reqDBName, collName, mock.Anything, mock.Anything).
+				Return(coll, nil)
+			metaMock.EXPECT().GetDatabaseByID(mock.Anything, tc.lookupDBID, uint64(0)).
+				Return(&model.Database{ID: tc.lookupDBID, Name: tc.authoritativeDB}, nil)
+
+			var captured message.BroadcastMutableMessage
+			bapi := mock_broadcaster.NewMockBroadcastAPI(t)
+			bapi.EXPECT().Broadcast(mock.Anything, mock.Anything).RunAndReturn(
+				func(_ context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
+					captured = msg
+					return &types.BroadcastAppendResult{}, nil
+				},
+			).Once()
+			bapi.EXPECT().Close().Return().Once()
+
+			mb := mock_broadcaster.NewMockBroadcaster(t)
+			mb.EXPECT().WithResourceKeys(
+				mock.Anything,
+				message.NewSharedDBNameResourceKey(tc.authoritativeDB),
+				message.NewExclusiveCollectionNameResourceKey(tc.authoritativeDB, collName),
+			).Return(bapi, nil).Once()
+			mb.EXPECT().Close().Return().Maybe()
+			registerRootCoordTestBroadcaster(t, mb)
+
+			core := &Core{meta: metaMock}
+			err = core.broadcastDropPartition(context.Background(), &milvuspb.DropPartitionRequest{
+				DbName:         tc.reqDBName,
+				CollectionName: collName,
+				PartitionName:  "p1",
+			})
+			require.NoError(t, err)
+			require.NotNil(t, captured)
+			dropMsg := message.MustAsBroadcastDropPartitionMessageV1(captured)
+			require.Equal(t, tc.authoritativeDB, dropMsg.MustBody().GetDbName())
+			require.Equal(t, collName, dropMsg.MustBody().GetCollectionName())
+			mb.AssertExpectations(t)
+		})
+	}
+}
+
+func TestBroadcastDropPartitionPendingReleaseHandoff(t *testing.T) {
+	paramtable.Init()
+
+	const (
+		dbID          int64 = 1
+		collID        int64 = 100
+		defaultPartID int64 = 1000
+		p1ID          int64 = 1001
+		p2ID          int64 = 1002
+		p3ID          int64 = 1003
+		dbName              = "default"
+		collName            = "test_coll"
+		vchannel            = "by-dev-rootcoord-dml_0_100v0"
+	)
+
+	store, err := loadmgr.RecoverLoadConfigStore(t.Context(), loadmgrtest.Dependencies(t))
+	require.NoError(t, err)
+	// V1 loads [p1, p2].
+	require.NoError(t, store.Put(t.Context(), &loadmgr.LoadConfig{
+		DbID:         dbID,
+		CollectionID: collID,
+		PartitionIDs: []int64{p1ID, p2ID},
+		Replicas:     []*loadmgr.ReplicaAssignment{{ReplicaID: 1}},
+	}))
+	v1 := store.GetConfigVersion(collID)
+
+	// Partial ReleasePartitions updates LoadConfigStore to V2 ([p2] only),
+	// while an older serving QueryView at V1 is still Up (handoff pending / timed out).
+	require.NoError(t, store.Put(t.Context(), &loadmgr.LoadConfig{
+		DbID:         dbID,
+		CollectionID: collID,
+		PartitionIDs: []int64{p2ID},
+		Replicas:     []*loadmgr.ReplicaAssignment{{ReplicaID: 1}},
+	}))
+	v2 := store.GetConfigVersion(collID)
+	require.Greater(t, v2, v1)
+
+	qn := qviews.QueryNode{ID: 11}
+	sn := qviews.StreamingNode{PChannel: "by-dev-rootcoord-dml_0"}
+	v1View := qviews.NewQueryViewAtCoordBuilder(1, &viewpb.DataViewOfCollection{
+		CollectionId: collID,
+		DataVersion:  &viewpb.DataVersion{StreamingVersion: 1},
+		Shards: []*viewpb.DataViewOfShard{{
+			Vchannel: vchannel,
+			Partitions: []*viewpb.DataViewOfPartition{
+				{PartitionId: p1ID, SegmentIds: []int64{5001}},
+				{PartitionId: p2ID, SegmentIds: []int64{5002}},
+			},
+		}},
+	}, vchannel).
+		SetQueryVersion(1).
+		SetAssignments(map[int64]map[int64][]int64{qn.ID: {p1ID: {5001}, p2ID: {5002}}}).
+		SetLoadInfoVersion(v1).
+		Build()
+	v1View.Meta.State = viewpb.QueryViewState_QueryViewStateUp
+
+	testSyncer := newDropPartitionTestSyncer()
+	registry, err := coordview.RecoverShardViewRegistry(t.Context(), &dropPartitionTestQVCatalog{listed: []*viewpb.QueryViewOfShard{v1View}}, testSyncer)
+	require.NoError(t, err)
+	t.Cleanup(registry.Close)
+
+	previous := qvresource.Resource()
+	qvresource.Init(&qvresource.Resources{LoadConfigs: store, ShardViews: registry})
+	t.Cleanup(func() { qvresource.Init(previous) })
+
+	coll := &model.Collection{
+		DBID:                dbID,
+		DBName:              dbName,
+		CollectionID:        collID,
+		Name:                collName,
+		ShardsNum:           1,
+		VirtualChannelNames: []string{vchannel},
+		Partitions: []*model.Partition{
+			{PartitionID: defaultPartID, PartitionName: "_default", CollectionID: collID, State: pb.PartitionState_PartitionCreated},
+			{PartitionID: p1ID, PartitionName: "p1", CollectionID: collID, State: pb.PartitionState_PartitionCreated},
+			{PartitionID: p2ID, PartitionName: "p2", CollectionID: collID, State: pb.PartitionState_PartitionCreated},
+			{PartitionID: p3ID, PartitionName: "p3", CollectionID: collID, State: pb.PartitionState_PartitionCreated},
+		},
+	}
+
+	metaMock := rootcoordmocks.NewIMetaTable(t)
+	metaMock.EXPECT().GetDatabaseByID(mock.Anything, dbID, mock.Anything).
+		Return(&model.Database{ID: dbID, Name: dbName}, nil)
+	metaMock.EXPECT().GetCollectionByName(mock.Anything, dbName, collName, mock.Anything, mock.Anything).
+		Return(coll, nil)
+
+	var broadcasts int
+	bapi := mock_broadcaster.NewMockBroadcastAPI(t)
+	bapi.EXPECT().Close().Return()
+	bapi.EXPECT().Broadcast(mock.Anything, mock.Anything).RunAndReturn(
+		func(context.Context, message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
+			broadcasts++
+			return &types.BroadcastAppendResult{}, nil
+		},
+	)
+	mb := mock_broadcaster.NewMockBroadcaster(t)
+	mb.EXPECT().WithResourceKeys(
+		mock.Anything,
+		message.NewSharedDBNameResourceKey(dbName),
+		message.NewExclusiveCollectionNameResourceKey(dbName, collName),
+	).Return(bapi, nil)
+	mb.EXPECT().Close().Return().Maybe()
+	registerRootCoordTestBroadcaster(t, mb)
+
+	core := &Core{meta: metaMock}
+
+	// Step 1: Desired LoadConfig already excludes p1, but V1 is still Up -> DropPartition("p1") MUST be rejected (non-retriable).
+	err = core.broadcastDropPartition(context.Background(), &milvuspb.DropPartitionRequest{
+		DbName:         dbName,
+		CollectionName: collName,
+		PartitionName:  "p1",
+	})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.False(t, merr.IsRetryableErr(merr.Error(merr.Status(err))))
+	require.Zero(t, broadcasts)
+
+	// Step 2: Dropping an unrelated partition p3 (in neither V1 nor V2) is still allowed immediately.
+	err = core.broadcastDropPartition(context.Background(), &milvuspb.DropPartitionRequest{
+		DbName:         dbName,
+		CollectionName: collName,
+		PartitionName:  "p3",
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, broadcasts)
+
+	// Step 3: Complete handoff to V2 ([p2] only) on the shard -> V2 reaches Up, V1 moves to Down.
+	mgr := registry.Get(qviews.ShardID{ReplicaID: 1, VChannel: vchannel})
+	require.NotNil(t, mgr)
+	v2Builder := qviews.NewQueryViewAtCoordBuilder(1, &viewpb.DataViewOfCollection{
+		CollectionId: collID,
+		DataVersion:  &viewpb.DataVersion{StreamingVersion: 2},
+		Shards: []*viewpb.DataViewOfShard{{
+			Vchannel:   vchannel,
+			Partitions: []*viewpb.DataViewOfPartition{{PartitionId: p2ID, SegmentIds: []int64{5002}}},
+		}},
+	}, vchannel).
+		SetAssignments(map[int64]map[int64][]int64{qn.ID: {p2ID: {5002}}}).
+		SetLoadInfoVersion(v2)
+	require.NoError(t, mgr.AddPreparing(t.Context(), v2Builder))
+	v2Ver := qviews.QueryViewVersion{DataVersion: qviews.DataVersion{StreamingVersion: 2}, QueryVersion: 1}
+	require.Eventually(t, func() bool {
+		testSyncer.report(collID, qn, v2Ver, qviews.QueryViewStateReady)
+		testSyncer.report(collID, sn, v2Ver, qviews.QueryViewStateReady)
+		testSyncer.report(collID, sn, v2Ver, qviews.QueryViewStateUp)
+		stat := mgr.Stats()
+		return stat.UpLoadInfoVersion == v2
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// Step 4: Now that V2 is Up and V1 is Down, DropPartition("p1") succeeds immediately.
+	err = core.broadcastDropPartition(context.Background(), &milvuspb.DropPartitionRequest{
+		DbName:         dbName,
+		CollectionName: collName,
+		PartitionName:  "p1",
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, broadcasts)
 }

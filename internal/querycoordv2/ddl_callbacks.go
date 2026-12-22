@@ -19,6 +19,7 @@ package querycoordv2
 import (
 	"context"
 
+	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
@@ -60,18 +61,19 @@ func (c *DDLCallbacks) registerResourceGroupCallbacks() {
 	registry.RegisterDropResourceGroupV2AckCallback(c.dropResourceGroupV2AckCallback)
 }
 
-// startBroadcastWithCollectionIDLock starts a broadcast with collection id lock.
+// startBroadcastWithCollectionIDLock starts a broadcast with collection id lock
+// and returns the verified read-only CollectionInfo read under the lock.
 // Because a concurrent RenameCollection may change the collection's database or
 // name between metadata lookup and lock acquisition, we re-read the collection
 // after acquiring the lock and retry on the updated key if its identity drifted.
-func (c *Server) startBroadcastWithCollectionIDLock(ctx context.Context, collectionID int64) (broadcaster.BroadcastAPI, error) {
+func (c *Server) startBroadcastWithCollectionIDLock(ctx context.Context, collectionID int64) (broadcaster.BroadcastAPI, *metacache.CollectionInfo, error) {
 	for attempt := 0; attempt < maxCollectionLockRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		coll, err := c.meta.GetCollectionInfo(collectionID)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		lockedDB := normalizeBroadcastDBName(coll.DatabaseName)
 		lockedName := coll.Schema.GetName()
@@ -82,7 +84,7 @@ func (c *Server) startBroadcastWithCollectionIDLock(ctx context.Context, collect
 			message.NewExclusiveCollectionNameResourceKey(lockedDB, lockedName),
 		)
 		if err != nil {
-			return nil, merr.Wrap(err, "failed to start broadcast with collection lock")
+			return nil, nil, merr.Wrap(err, "failed to start broadcast with collection lock")
 		}
 
 		// Re-verify collection identity under the acquired lock. Holding
@@ -91,14 +93,14 @@ func (c *Server) startBroadcastWithCollectionIDLock(ctx context.Context, collect
 		recheck, err := c.meta.GetCollectionInfo(collectionID)
 		if err != nil {
 			bapi.Close()
-			return nil, err
+			return nil, nil, err
 		}
 		if normalizeBroadcastDBName(recheck.DatabaseName) == lockedDB &&
 			recheck.Schema.GetName() == lockedName &&
 			recheck.ID == lockedID {
-			return bapi, nil
+			return bapi, recheck, nil
 		}
 		bapi.Close()
 	}
-	return nil, merr.WrapErrServiceUnavailableMsg("collection %d metadata changed concurrently while acquiring broadcast lock, please retry", collectionID)
+	return nil, nil, merr.WrapErrServiceUnavailableMsg("collection %d metadata changed concurrently while acquiring broadcast lock, please retry", collectionID)
 }

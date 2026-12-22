@@ -39,7 +39,7 @@ func TestReleasePartitionsWaitsForHandoff(t *testing.T) {
 			}
 			var closed atomic.Bool
 			patches := []*mockey.Mocker{
-				mockey.Mock((*Server).startBroadcastWithCollectionIDLock).Return(releasePartitionsBroadcaster{}, nil).Build(),
+				mockStartBroadcastWithCollectionIDLock(releasePartitionsBroadcaster{}),
 				mockey.Mock(releasePartitionsBroadcaster.Close).To(func(releasePartitionsBroadcaster) { closed.Store(true) }).Build(),
 				mockey.Mock(job.GenerateAlterLoadConfigMessage).To(func(_ context.Context, req *job.AlterLoadConfigRequest) (message.BroadcastMutableMessage, error) {
 					require.Equal(t, []int64{10}, req.Expected.ExpectedPartitionIDs)
@@ -102,7 +102,7 @@ func TestReleasePartitionsRepeatedFullReleaseCleansResidentShard(t *testing.T) {
 	s.qviewsRuntime.shardViewRegistry.Ensure(qviews.ShardID{ReplicaID: 1, VChannel: "p_100v0"})
 	s.meta = newViewMeta(&metacache.CollectionInfo{ID: 100})
 	patches := []*mockey.Mocker{
-		mockey.Mock((*Server).startBroadcastWithCollectionIDLock).Return(stubBroadcaster{}, nil).Build(),
+		mockStartBroadcastWithCollectionIDLock(stubBroadcaster{}),
 		mockey.Mock((*Server).getCurrentLoadConfig).Return(job.CurrentLoadConfig{}).Build(),
 	}
 	for _, patch := range patches {

@@ -2,6 +2,7 @@ package coordview
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -1121,6 +1122,37 @@ func (m *ShardViewManager) releaseEmptyAfterFailedPrepareLocked() {
 	if empty && onEmpty != nil {
 		onEmpty(m.shardID, m)
 	}
+}
+
+// activeViewPartitionCheck returns the distinct non-zero LoadInfoVersions of
+// non-retiring views (Preparing, Ready, Up, Unrecoverable) on this shard and
+// reports whether any legacy version-0 active view directly references
+// partitionID. Callers resolve version partition membership after m.mu is
+// released to avoid lock nesting with LoadConfigStore.
+func (m *ShardViewManager) activeViewPartitionCheck(partitionID int64) (versions []uint64, legacyMatch bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, sm := range m.views {
+		switch sm.State() {
+		case qviews.QueryViewStatePreparing, qviews.QueryViewStateReady, qviews.QueryViewStateUp, qviews.QueryViewStateUnrecoverable:
+		default:
+			continue
+		}
+		if version := sm.View().GetMeta().GetLoadInfoVersion(); version != 0 {
+			if !slices.Contains(versions, version) {
+				versions = append(versions, version)
+			}
+			continue
+		}
+		for _, node := range sm.View().GetQueryNode() {
+			for _, part := range node.GetPartitions() {
+				if part.GetPartitionId() == partitionID {
+					return versions, true
+				}
+			}
+		}
+	}
+	return versions, false
 }
 
 // abortRecovery prevents late sync callbacks from touching a failed instance.
