@@ -36,6 +36,10 @@ enum CollectionState {
   // Metadata exists for recovery workers, but the collection is not available
   // to clients until its snapshot data has been durably published.
   CollectionRestoring = 4;
+  // Asynchronous snapshot restore failed permanently. The collection name
+  // remains reserved and unavailable to clients until dropped via standard
+  // DropCollection.
+  CollectionRestoreFailed = 5;
 }
 
 enum PartitionState {
