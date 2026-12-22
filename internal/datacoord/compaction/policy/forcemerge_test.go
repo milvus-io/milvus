@@ -442,3 +442,32 @@ func (s *ForceMergeCompactionPolicySuite) TestTriggerOneCollection_AlignsTargetS
 	}
 	s.ElementsMatch([]int64{10, 11}, gotSegmentIDs)
 }
+
+func (s *ForceMergeCompactionPolicySuite) TestSeparateClusterGroupOwnership() {
+	segL1 := GenTestSegmentInfo(s.testLabel, 201, datapb.SegmentLevel_L1, commonpb.SegmentState_Flushed)
+	segG1A := GenTestSegmentInfo(s.testLabel, 202, datapb.SegmentLevel_L2, commonpb.SegmentState_Flushed)
+	segG1A.ClusterGroupId = 10
+	segG1A.ClusterSnapshotVersion = 1
+	segG1B := GenTestSegmentInfo(s.testLabel, 203, datapb.SegmentLevel_L2, commonpb.SegmentState_Flushed)
+	segG1B.ClusterGroupId = 10
+	segG1B.ClusterSnapshotVersion = 3
+	segG2 := GenTestSegmentInfo(s.testLabel, 204, datapb.SegmentLevel_L2, commonpb.SegmentState_Flushed)
+	segG2.ClusterGroupId = 20
+	segG2.ClusterSnapshotVersion = 2
+
+	s.True(IsNormalManualCompactionSegment(segG1A))
+	s.True(IsNormalManualCompactionSegment(segG2))
+
+	grouped := groupByPartitionChannel([]*meta.SegmentInfo{segL1, segG1A, segG1B, segG2})
+	s.Require().Len(grouped, 3, "must bucket strictly by (collection, partition, channel, MixLevel, cluster_group_id) without watermark sub-splitting")
+
+	var buckets [][]int64
+	for _, segs := range grouped {
+		ids := make([]int64, 0, len(segs))
+		for _, seg := range segs {
+			ids = append(ids, seg.GetID())
+		}
+		buckets = append(buckets, ids)
+	}
+	s.ElementsMatch([][]int64{{201}, {202, 203}, {204}}, buckets)
+}

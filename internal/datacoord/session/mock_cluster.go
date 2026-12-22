@@ -1895,6 +1895,135 @@ func (_c *MockCluster_QueryStats_Call) RunAndReturn(run func(int64, *workerpb.Qu
 	return _c
 }
 
+// CreateClusterRefresh provides a mock function with given fields: nodeID, in, collectionID, resource
+func (_m *MockCluster) CreateClusterRefresh(nodeID int64, in *workerpb.ClusterRefreshRequest, collectionID int64, resource taskcommon.Resource) error {
+	ret := _m.Called(nodeID, in, collectionID, resource)
+	if len(ret) == 0 {
+		panic("no return value specified for CreateClusterRefresh")
+	}
+	var r0 error
+	if rf, ok := ret.Get(0).(func(int64, *workerpb.ClusterRefreshRequest, int64, taskcommon.Resource) error); ok {
+		r0 = rf(nodeID, in, collectionID, resource)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+type MockCluster_CreateClusterRefresh_Call struct {
+	*mock.Call
+}
+
+func (_e *MockCluster_Expecter) CreateClusterRefresh(nodeID interface{}, in interface{}, collectionID interface{}, resource interface{}) *MockCluster_CreateClusterRefresh_Call {
+	return &MockCluster_CreateClusterRefresh_Call{Call: _e.mock.On("CreateClusterRefresh", nodeID, in, collectionID, resource)}
+}
+
+func (_c *MockCluster_CreateClusterRefresh_Call) Run(run func(nodeID int64, in *workerpb.ClusterRefreshRequest, collectionID int64, resource taskcommon.Resource)) *MockCluster_CreateClusterRefresh_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(int64), args[1].(*workerpb.ClusterRefreshRequest), args[2].(int64), args[3].(taskcommon.Resource))
+	})
+	return _c
+}
+
+func (_c *MockCluster_CreateClusterRefresh_Call) Return(_a0 error) *MockCluster_CreateClusterRefresh_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockCluster_CreateClusterRefresh_Call) RunAndReturn(run func(int64, *workerpb.ClusterRefreshRequest, int64, taskcommon.Resource) error) *MockCluster_CreateClusterRefresh_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// QueryClusterRefresh provides a mock function with given fields: nodeID, taskID
+func (_m *MockCluster) QueryClusterRefresh(nodeID int64, taskID int64) (*workerpb.ClusterRefreshResult, error) {
+	ret := _m.Called(nodeID, taskID)
+	if len(ret) == 0 {
+		panic("no return value specified for QueryClusterRefresh")
+	}
+	var r0 *workerpb.ClusterRefreshResult
+	var r1 error
+	if rf, ok := ret.Get(0).(func(int64, int64) (*workerpb.ClusterRefreshResult, error)); ok {
+		return rf(nodeID, taskID)
+	}
+	if rf, ok := ret.Get(0).(func(int64, int64) *workerpb.ClusterRefreshResult); ok {
+		r0 = rf(nodeID, taskID)
+	} else if ret.Get(0) != nil {
+		r0 = ret.Get(0).(*workerpb.ClusterRefreshResult)
+	}
+	if rf, ok := ret.Get(1).(func(int64, int64) error); ok {
+		r1 = rf(nodeID, taskID)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+type MockCluster_QueryClusterRefresh_Call struct {
+	*mock.Call
+}
+
+func (_e *MockCluster_Expecter) QueryClusterRefresh(nodeID interface{}, taskID interface{}) *MockCluster_QueryClusterRefresh_Call {
+	return &MockCluster_QueryClusterRefresh_Call{Call: _e.mock.On("QueryClusterRefresh", nodeID, taskID)}
+}
+
+func (_c *MockCluster_QueryClusterRefresh_Call) Run(run func(nodeID int64, taskID int64)) *MockCluster_QueryClusterRefresh_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(int64), args[1].(int64))
+	})
+	return _c
+}
+
+func (_c *MockCluster_QueryClusterRefresh_Call) Return(_a0 *workerpb.ClusterRefreshResult, _a1 error) *MockCluster_QueryClusterRefresh_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockCluster_QueryClusterRefresh_Call) RunAndReturn(run func(int64, int64) (*workerpb.ClusterRefreshResult, error)) *MockCluster_QueryClusterRefresh_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// DropClusterRefresh provides a mock function with given fields: nodeID, taskID
+func (_m *MockCluster) DropClusterRefresh(nodeID int64, taskID int64) error {
+	ret := _m.Called(nodeID, taskID)
+	if len(ret) == 0 {
+		panic("no return value specified for DropClusterRefresh")
+	}
+	var r0 error
+	if rf, ok := ret.Get(0).(func(int64, int64) error); ok {
+		r0 = rf(nodeID, taskID)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+type MockCluster_DropClusterRefresh_Call struct {
+	*mock.Call
+}
+
+func (_e *MockCluster_Expecter) DropClusterRefresh(nodeID interface{}, taskID interface{}) *MockCluster_DropClusterRefresh_Call {
+	return &MockCluster_DropClusterRefresh_Call{Call: _e.mock.On("DropClusterRefresh", nodeID, taskID)}
+}
+
+func (_c *MockCluster_DropClusterRefresh_Call) Run(run func(nodeID int64, taskID int64)) *MockCluster_DropClusterRefresh_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(int64), args[1].(int64))
+	})
+	return _c
+}
+
+func (_c *MockCluster_DropClusterRefresh_Call) Return(_a0 error) *MockCluster_DropClusterRefresh_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockCluster_DropClusterRefresh_Call) RunAndReturn(run func(int64, int64) error) *MockCluster_DropClusterRefresh_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // NewMockCluster creates a new instance of MockCluster. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.
 // The first argument is typically a *testing.T value.
 func NewMockCluster(t interface {

@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/coordinator/snmanager"
+	"github.com/milvus-io/milvus/internal/datacoord/analyze"
 	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
@@ -58,6 +59,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -1407,7 +1409,15 @@ func (s *Server) ManualCompaction(ctx context.Context, req *milvuspb.ManualCompa
 	}
 
 	taskCnt := s.compactionInspector.GetCompactionTasksNumBySignalID(id)
-	if taskCnt == 0 {
+	if taskCnt == 0 && id > 0 {
+		if initTasks := s.manualClusterInitTasksForID(id); len(initTasks) > 0 {
+			resp.CompactionID = id
+			resp.CompactionPlanCount = int32(len(initTasks))
+		} else {
+			resp.CompactionID = -1
+			resp.CompactionPlanCount = 0
+		}
+	} else if taskCnt == 0 {
 		resp.CompactionID = -1
 		resp.CompactionPlanCount = 0
 	} else {
@@ -1438,7 +1448,7 @@ func (s *Server) GetCompactionState(ctx context.Context, req *milvuspb.GetCompac
 		return resp, nil
 	}
 
-	info := s.compactionInspector.GetCompactionInfo(ctx, req.GetCompactionID())
+	info := s.resolveCompactionInfoWithManualInit(ctx, req.GetCompactionID())
 
 	resp.State = info.State
 	resp.ExecutingPlanNo = int64(info.ExecutingCnt)
@@ -1449,6 +1459,90 @@ func (s *Server) GetCompactionState(ctx context.Context, req *milvuspb.GetCompac
 		mlog.Int("completed", info.CompletedCnt), mlog.Int("failed", info.FailedCnt), mlog.Int("timeout", info.TimeoutCnt))
 
 	return resp, nil
+}
+
+func (s *Server) resolveCompactionInfoWithManualInit(ctx context.Context, compactionID int64) *policy.CompactionInfo {
+	info := s.compactionInspector.GetCompactionInfo(ctx, compactionID)
+	// For ClusterStatsInit triggered via ManualTrigger(MajorCompaction=true),
+	// the returned compactionID may be an AnalyzeTask ID rather than a CompactionTask triggerID.
+	if s.analyzeMeta != nil && info.ExecutingCnt == 0 && info.CompletedCnt == 0 && info.FailedCnt == 0 && info.TimeoutCnt == 0 {
+		if initTasks := s.manualClusterInitTasksForID(compactionID); len(initTasks) > 0 {
+			copied := *info
+			mergeInfos := make(map[int64]*milvuspb.CompactionMergeInfo, len(info.MergeInfos)+len(initTasks))
+			for k, v := range info.MergeInfos {
+				mergeInfos[k] = v
+			}
+			copied.MergeInfos = mergeInfos
+			info = &copied
+			for _, at := range initTasks {
+				var planState datapb.CompactionTaskState
+				switch at.GetState() {
+				case indexpb.JobState_JobStateInit:
+					info.ExecutingCnt++
+					planState = datapb.CompactionTaskState_pipelining
+				case indexpb.JobState_JobStateInProgress, indexpb.JobState_JobStateRetry:
+					info.ExecutingCnt++
+					planState = datapb.CompactionTaskState_executing
+				case indexpb.JobState_JobStateFinished:
+					if !at.GetReconciled() {
+						info.ExecutingCnt++
+						planState = datapb.CompactionTaskState_executing
+					} else {
+						info.CompletedCnt++
+						planState = datapb.CompactionTaskState_completed
+					}
+				case indexpb.JobState_JobStateFailed:
+					info.FailedCnt++
+					planState = datapb.CompactionTaskState_failed
+				}
+				scope := analyze.ResolveClusterTaskScope(at)
+				info.MergeInfos[at.GetTaskID()] = &milvuspb.CompactionMergeInfo{
+					Sources:       at.GetSegmentIDs(),
+					Target:        -1,
+					PlanId:        at.GetTaskID(),
+					TriggerId:     compactionID,
+					CollectionId:  at.GetCollectionID(),
+					PartitionId:   at.GetPartitionID(),
+					Channel:       scope.GetChannel(),
+					Type:          commonpb.CompactionType(datapb.CompactionType_ClusteringCompaction),
+					State:         commonpb.CompactionTaskState(planState),
+					FailureReason: at.GetFailReason(),
+				}
+			}
+			if info.ExecutingCnt > 0 {
+				info.State = commonpb.CompactionState_Executing
+			} else if info.CompletedCnt > 0 || info.FailedCnt > 0 {
+				info.State = commonpb.CompactionState_Completed
+			}
+		}
+	}
+	return info
+}
+
+func (s *Server) manualClusterInitTasksForID(id int64) []*indexpb.AnalyzeTask {
+	if s == nil || s.analyzeMeta == nil || id <= 0 {
+		return nil
+	}
+	anchor := s.analyzeMeta.GetTask(id)
+	if anchor == nil {
+		return nil
+	}
+	if !anchor.GetIsManual() || anchor.GetAnalyzeTime() == 0 || !analyze.IsClusterInitAnalyzeTask(anchor) {
+		return []*indexpb.AnalyzeTask{anchor}
+	}
+	var siblings []*indexpb.AnalyzeTask
+	for _, cand := range s.analyzeMeta.GetAllTasks() {
+		if cand == nil || !cand.GetIsManual() || !analyze.IsClusterInitAnalyzeTask(cand) {
+			continue
+		}
+		if cand.GetCollectionID() == anchor.GetCollectionID() && cand.GetAnalyzeTime() == anchor.GetAnalyzeTime() {
+			siblings = append(siblings, cand)
+		}
+	}
+	if len(siblings) == 0 {
+		return []*indexpb.AnalyzeTask{anchor}
+	}
+	return siblings
 }
 
 // GetCompactionStateWithPlans returns the compaction state of given plan
@@ -1475,7 +1569,7 @@ func (s *Server) GetCompactionStateWithPlans(ctx context.Context, req *milvuspb.
 		tasks := lo.Flatten(lo.Values(tasksByTrigger))
 		info = policy.SummaryCompactionState(0, tasks)
 	} else {
-		info = s.compactionInspector.GetCompactionInfo(ctx, req.GetCompactionID())
+		info = s.resolveCompactionInfoWithManualInit(ctx, req.GetCompactionID())
 	}
 	resp.State = info.State
 	planIDs := lo.Keys(info.MergeInfos)
@@ -2234,6 +2328,17 @@ func (s *Server) NotifyDropPartition(ctx context.Context, channel string, collec
 	if err := s.meta.DropPartitionSegmentsInChannel(ctx, channel, partitionIDs); err != nil {
 		return err
 	}
+	if aborter, ok := s.compactionTriggerManager.(interface {
+		AbortClusterPartitionTasks(context.Context, int64, ...int64)
+	}); ok {
+		aborter.AbortClusterPartitionTasks(ctx, collectionID, partitionIDs...)
+	}
+	s.meta.ClearClusterPartitionsState(collectionID, partitionIDs...)
+	if _, err := s.meta.DeltaLedger().DropPartitionsWithCatalog(ctx, s.meta.Catalog, collectionID, partitionIDs...); err != nil {
+		mlog.Warn(ctx, "failed to delete partition cluster delta ledgers",
+			mlog.FieldCollectionID(collectionID), mlog.Int64s("partitionIDs", partitionIDs), mlog.Err(err))
+		return err
+	}
 	// The SegmentMeta mutation is committed (segments Dropped); reconcile the
 	// DataView snapshot asynchronously - the recompute reads the dropped state.
 	s.meta.RecomputeDataView(ctx, collectionID)
@@ -2256,6 +2361,22 @@ func (s *Server) DropSegmentsByTime(ctx context.Context, collectionID int64, flu
 			mlog.Warn(ctx, "TruncateChannelByTime failed", mlog.Err(err))
 			return err
 		}
+	}
+	if aborter, ok := s.compactionTriggerManager.(interface{ AbortClusterCollectionTasks(context.Context, int64) }); ok {
+		aborter.AbortClusterCollectionTasks(ctx, collectionID)
+	}
+	if s.meta.DataViewManager != nil {
+		if err := s.meta.DataViewManager.ClearCollectionClusterStats(ctx, collectionID); err != nil {
+			mlog.Warn(ctx, "ClearCollectionClusterStats failed during DropSegmentsByTime",
+				mlog.Int64("collectionID", collectionID), mlog.Err(err))
+			return err
+		}
+	}
+	s.meta.ClearClusterCollectionState(collectionID)
+	if _, err := s.meta.DeltaLedger().DropCollectionWithCatalog(ctx, s.meta.Catalog, collectionID); err != nil {
+		mlog.Warn(ctx, "failed to delete collection cluster delta ledgers during DropSegmentsByTime",
+			mlog.Int64("collectionID", collectionID), mlog.Err(err))
+		return err
 	}
 	// The SegmentMeta mutation is committed (segments Dropped); reconcile the
 	// DataView snapshot asynchronously - the recompute reads the dropped state.

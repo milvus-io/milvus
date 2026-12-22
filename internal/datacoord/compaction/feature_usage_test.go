@@ -36,10 +36,11 @@ func TestRecordCompactionType(t *testing.T) {
 	}
 	before := snap()
 	recordCompactionType(datapb.CompactionType_ClusteringCompaction)
+	recordCompactionType(datapb.CompactionType_ClusterShuffleCompaction)
 	recordCompactionType(datapb.CompactionType_MixCompaction)
 	recordCompactionType(datapb.CompactionType_UndefinedCompaction)
 	after := snap()
-	assert.EqualValues(t, 1, after["compaction=clustering"]-before["compaction=clustering"])
+	assert.EqualValues(t, 2, after["compaction=clustering"]-before["compaction=clustering"])
 	assert.EqualValues(t, 1, after["compaction=mix"]-before["compaction=mix"])
 	assert.EqualValues(t, 1, after["compaction=_other"]-before["compaction=_other"])
 	for name := range after {

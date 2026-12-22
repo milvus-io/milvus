@@ -18,6 +18,7 @@ package task
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -495,9 +496,25 @@ func (s *globalTaskScheduler) schedule() {
 		resource := task.GetTaskResource()
 		// A task the worker bounds to a share of its memory is charged that
 		// bound on each node, not its estimate (NodeMemoryBounded).
-		memoryShare := nodeMemoryShare(unwrapScheduledTask(task))
-		nodeID, chargedResource := picker.PickBounded(taskSlot, resource, memoryShare)
+		unwrapped := unwrapScheduledTask(task)
+		memoryShare := nodeMemoryShare(unwrapped)
+		strictTask, isStrict := unwrapped.(StrictMemoryTask)
+		strict := isStrict && strictTask.StrictMemoryPlacement()
+		nodeID, chargedResource := picker.PickBoundedStrict(taskSlot, resource, memoryShare, strict)
 		if nodeID == NullNodeID {
+			if strict && picker.hasResourceNodes() {
+				mlog.Warn(s.ctx,
+					"strict-memory task exceeds available worker memory, failing task",
+					WrapTaskLog(task,
+						mlog.Int64("taskSlot", taskSlot),
+						mlog.Stringer("resource", resource),
+						mlog.Float64("nodeMemoryShare", memoryShare),
+						mlog.Any("resourceNodes", picker.remaining()))...)
+				strictTask.FailOnInsufficientMemory(fmt.Sprintf("insufficient worker memory for task %d (requested=%s, share=%.2f)", taskID, resource.String(), memoryShare))
+				s.removeTask(taskID)
+				s.mu.RUnlock(taskID)
+				continue
+			}
 			// Preserve task-ID order when capacity is insufficient. Later small
 			// tasks must not consume memory that this waiting task needs.
 			mlog.RatedInfo(s.ctx, rate.Every(blockedRoundLogInterval),

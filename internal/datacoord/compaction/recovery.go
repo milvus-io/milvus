@@ -24,6 +24,7 @@ import (
 
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -48,6 +49,7 @@ func (c *Inspector) recoverCompactionTask(t *datapb.CompactionTask) (ctask.Compa
 		if err := c.claimCompactionInputs(t); err != nil {
 			return nil, err
 		}
+		c.seedRecoveredClusterTracking(t, nil)
 		return task, nil
 	}
 
@@ -59,14 +61,50 @@ func (c *Inspector) recoverCompactionTask(t *datapb.CompactionTask) (ctask.Compa
 		// Keep terminal decisions so Clean can abort unpublished output.
 	default:
 		restored.State = datapb.CompactionTaskState_meta_saved
-		if restored.GetType() == datapb.CompactionType_ClusteringCompaction {
+		if restored.GetType() == datapb.CompactionType_ClusteringCompaction ||
+			restored.GetType() == datapb.CompactionType_ClusterShuffleCompaction {
 			restored.State = datapb.CompactionTaskState_indexing
 		}
 	}
 	restored.ResultSegments = meta.CompactionGroupResultIDs(group, t)
 	task.SetTask(restored)
 	c.meta.SetSegmentsCompacting(context.TODO(), t.GetInputSegments(), true)
+	c.seedRecoveredClusterTracking(restored, group)
 	return task, nil
+}
+
+func (c *Inspector) seedRecoveredClusterTracking(t *datapb.CompactionTask, group *model.SegmentChangeGroup) {
+	if t == nil {
+		return
+	}
+	isTerminal := t.GetState() == datapb.CompactionTaskState_completed ||
+		t.GetState() == datapb.CompactionTaskState_failed ||
+		t.GetState() == datapb.CompactionTaskState_timeout ||
+		t.GetState() == datapb.CompactionTaskState_cleaned
+	if isTerminal && (group == nil || group.IsTerminal()) {
+		return
+	}
+	if t.GetType() == datapb.CompactionType_ClusterShuffleCompaction && c.compactionTaskMeta != nil {
+		c.compactionTaskMeta.TrackClusterShuffle(resolveShuffleTaskScope(t), t.GetPlanID(), t.GetTargetClusterGroupIds()...)
+	}
+	c.registerClusterInflight(t, group)
+}
+
+func (c *Inspector) seedRecoveredStagedGroupsInflight() {
+	fullMeta, ok := c.meta.(*meta.Meta)
+	if !ok || fullMeta == nil {
+		return
+	}
+	for _, owner := range fullMeta.ActiveClusterShuffleOwners() {
+		if owner.Scope == nil || owner.PlanID <= 0 {
+			continue
+		}
+		if g := fullMeta.GetSegmentChangeGroup(context.Background(), owner.Scope.GetCollectionId(), owner.PlanID); g != nil && !g.IsTerminal() {
+			if g.HasCluster() && g.Cluster.BaseSnapshotVersion > 0 {
+				fullMeta.DeltaLedger().RegisterInflight(owner.Scope, owner.PlanID, g.Cluster.BaseSnapshotVersion)
+			}
+		}
+	}
 }
 
 func (c *Inspector) LoadMeta() error {
@@ -103,7 +141,7 @@ func (c *Inspector) LoadMeta() error {
 				continue
 			}
 			if t.NeedReAssignNodeID() {
-				if err = c.submitTask(t); err != nil {
+				if err = c.submitTaskWithCap(t, true); err != nil {
 					mlog.Info(context.TODO(), "compactionInspector loadMeta submit task failed, defer cleanup",
 						mlog.Int64("planID", task.GetPlanID()),
 						mlog.String("type", task.GetType().String()),
@@ -131,6 +169,7 @@ func (c *Inspector) LoadMeta() error {
 		}
 	}
 
+	c.seedRecoveredStagedGroupsInflight()
 	if len(failedTasks) > 0 {
 		c.stopWg.Add(1)
 		go c.cleanupFailedCompactionTasks(failedTasks)

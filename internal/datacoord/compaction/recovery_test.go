@@ -26,11 +26,16 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
+	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	globaltask "github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -41,6 +46,7 @@ func TestNewCompactionTaskHasNoAdmissionSideEffects(t *testing.T) {
 	for _, kind := range []datapb.CompactionType{
 		datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction,
 		datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_ClusteringCompaction,
+		datapb.CompactionType_ClusterShuffleCompaction,
 		datapb.CompactionType_BumpSchemaVersionCompaction,
 	} {
 		t.Run(kind.String(), func(t *testing.T) {
@@ -57,7 +63,8 @@ func TestNewCompactionTaskHasNoAdmissionSideEffects(t *testing.T) {
 func TestRecoverCompactionTaskFromDurableGroup(t *testing.T) {
 	for _, kind := range []datapb.CompactionType{
 		datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction,
-		datapb.CompactionType_ClusteringCompaction, datapb.CompactionType_BumpSchemaVersionCompaction,
+		datapb.CompactionType_ClusteringCompaction, datapb.CompactionType_ClusterShuffleCompaction,
+		datapb.CompactionType_BumpSchemaVersionCompaction,
 	} {
 		for _, state := range []datapb.CompactionTaskState{
 			datapb.CompactionTaskState_executing, datapb.CompactionTaskState_pipelining,
@@ -85,7 +92,7 @@ func TestRecoverCompactionTaskFromDurableGroup(t *testing.T) {
 				want := state
 				if state == datapb.CompactionTaskState_executing || state == datapb.CompactionTaskState_pipelining {
 					want = datapb.CompactionTaskState_meta_saved
-					if kind == datapb.CompactionType_ClusteringCompaction {
+					if kind == datapb.CompactionType_ClusteringCompaction || kind == datapb.CompactionType_ClusterShuffleCompaction {
 						want = datapb.CompactionTaskState_indexing
 					}
 					require.Equal(t, taskcommon.Finished, task.GetTaskState(), "durable output must not rerun on a worker")
@@ -248,4 +255,107 @@ func TestLoadMetaQueuesUnfinishedTaskWithoutRestamping(t *testing.T) {
 	restored, err := inspector.queueTasks.Dequeue()
 	require.NoError(t, err)
 	require.True(t, proto.Equal(plan, restored.GetTaskProto()))
+}
+
+func TestLoadMetaReseedsDeltaLedgerInflightForShuffleAndRoutineL2Mix(t *testing.T) {
+	ctx := context.Background()
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	dv := dataview.NewManager(mt.Catalog, nil)
+	mt.DataViewManager = dv
+
+	ckField := &schemapb.FieldSchema{FieldID: 101, Name: "ck", DataType: schemapb.DataType_Int64, IsClusteringKey: true}
+	schema := &schemapb.CollectionSchema{
+		Name: "recover_cluster_coll",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			ckField,
+		},
+	}
+	mt.AddCollection(&meta.CollectionInfo{
+		ID:            10,
+		Schema:        schema,
+		Partitions:    []int64{20},
+		VChannelNames: []string{"ch-1"},
+	})
+	scope := &clusteringpb.ClusterScope{CollectionId: 10, PartitionId: 20, Channel: "ch-1", FieldId: 101}
+
+	for _, seg := range []*meta.SegmentInfo{
+		meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 501, CollectionID: 10, PartitionID: 20, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, IsSorted: true, NumOfRows: 100,
+			Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: 100}}}},
+		}),
+		meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 502, CollectionID: 10, PartitionID: 20, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L2, IsSorted: true, NumOfRows: 100,
+			ClusterGroupId: 701, ClusterSnapshotVersion: 3,
+			Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 2, EntriesNum: 100}}}},
+		}),
+		meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 503, CollectionID: 10, PartitionID: 20, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L2, IsSorted: true, NumOfRows: 100,
+			ClusterGroupId: 701, ClusterSnapshotVersion: 5,
+			Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 3, EntriesNum: 100}}}},
+		}),
+	} {
+		require.NoError(t, mt.AddSegment(ctx, seg))
+	}
+
+	taskMeta, err := ctask.NewCompactionTaskMeta(ctx, mt.Catalog)
+	require.NoError(t, err)
+
+	shufflePlan := &datapb.CompactionTask{
+		PlanID:             9001,
+		Type:               datapb.CompactionType_ClusterShuffleCompaction,
+		State:              datapb.CompactionTaskState_pipelining,
+		CollectionID:       10,
+		PartitionID:        20,
+		Channel:            "ch-1",
+		InputSegments:      []int64{501},
+		Schema:             schema,
+		ClusteringKeyField: ckField,
+		PreAllocatedSegmentIDs: &datapb.IDRange{
+			Begin: 6000,
+			End:   6010,
+		},
+		RouteSnapshot: &clusteringpb.ClusterSnapshotRef{
+			Scope:   scope,
+			Version: 4,
+			Path:    "files/cluster_snapshot/10/20/ch-1/101/1/4-att4/snapshot",
+		},
+	}
+	routineL2MixPlan := &datapb.CompactionTask{
+		PlanID:        9002,
+		Type:          datapb.CompactionType_MixCompaction,
+		State:         datapb.CompactionTaskState_pipelining,
+		CollectionID:  10,
+		PartitionID:   20,
+		Channel:       "ch-1",
+		InputSegments: []int64{502, 503},
+		Schema:        schema,
+		PreAllocatedSegmentIDs: &datapb.IDRange{
+			Begin: 6100,
+			End:   6105,
+		},
+	}
+	taskMeta.SaveCompactionTaskMemory(shufflePlan)
+	taskMeta.SaveCompactionTaskMemory(routineL2MixPlan)
+
+	inspector := &Inspector{
+		meta:               mt,
+		compactionTaskMeta: taskMeta,
+		executingTasks:     make(map[int64]ctask.CompactionTask),
+		queueTasks:         NewCompactionQueue(8, DefaultPrioritizer),
+		stopCh:             make(chan struct{}),
+	}
+	defer inspector.Stop()
+
+	require.NoError(t, inspector.LoadMeta())
+	// Only L1 ClusterShuffle (baseVer=4) pins min_inflight_version = 4; routine L2 Mix must not drag it down to 3.
+	require.EqualValues(t, 4, mt.DeltaLedger().MinInflightVersion(scope, 10))
+	mt.DeltaLedger().UnregisterTaskEverywhere(9002)
+	require.EqualValues(t, 4, mt.DeltaLedger().MinInflightVersion(scope, 10))
+	mt.DeltaLedger().UnregisterTaskEverywhere(9001)
+	require.EqualValues(t, 10, mt.DeltaLedger().MinInflightVersion(scope, 10))
 }
