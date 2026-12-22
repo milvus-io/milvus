@@ -62,7 +62,7 @@
 #include "segcore/json_stats/utils.h"
 #include "log/Log.h"
 #include "mmap/ChunkedColumnFilter.h"
-#include "mmap/ColumnInterface.h"
+#include "mmap/ColumnGetter.h"
 #include "pb/common.pb.h"
 #include "pb/schema.pb.h"
 #include "storage/ChunkManager.h"
@@ -180,9 +180,9 @@ class JsonKeyStats {
                         milvus::OpContext* ctx);
 
         std::shared_ptr<ColumnInterface> column_;
-        using Readers = std::variant<ColumnInterface::Getter<bool>,
-                                     ColumnInterface::Getter<int64_t>,
-                                     ColumnInterface::Getter<std::string_view>>;
+        using Readers = std::variant<ColumnGetter<bool>,
+                                     ColumnGetter<int64_t>,
+                                     ColumnGetter<std::string_view>>;
         Readers reader_;
     };
 

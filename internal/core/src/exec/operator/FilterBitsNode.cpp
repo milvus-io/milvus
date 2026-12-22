@@ -379,7 +379,9 @@ PhyFilterBitsNode::GetOutput() {
             MarkFeature(
                 query_context_->get_plan_options().feature_recorder.get(),
                 FeatureBit::ExprCacheHit);
-            exprs_->CancelPrefetch();
+            if (exprs_ != nullptr) {
+                exprs_->CancelPrefetch();
+            }
             if (recording) {
                 span.SetAttribute("cache_hit", true);
                 const auto cached = std::static_pointer_cast<ColumnVector>(

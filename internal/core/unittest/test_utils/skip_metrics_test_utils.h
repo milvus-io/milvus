@@ -288,20 +288,37 @@ class PrefetchWorkerRecordingColumn : public TestMetricsColumn {
         return worker_chunk_ids_;
     }
 
+    int64_t
+    Requests() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return requests_;
+    }
+
+    std::set<int64_t>
+    ChunkIds() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return chunk_ids_;
+    }
+
  private:
     void
     Record(const std::vector<int64_t>& chunk_ids) const {
         auto name = folly::getCurrentThreadName();
-        if (!name.has_value() || name->rfind("MILVUS_PREFETCH", 0) != 0) {
-            return;
-        }
+        const bool on_worker =
+            name.has_value() && name->rfind("MILVUS_PREFETCH", 0) == 0;
         std::lock_guard<std::mutex> lock(mutex_);
-        ++worker_requests_;
-        worker_chunk_ids_.insert(chunk_ids.begin(), chunk_ids.end());
+        ++requests_;
+        chunk_ids_.insert(chunk_ids.begin(), chunk_ids.end());
+        if (on_worker) {
+            ++worker_requests_;
+            worker_chunk_ids_.insert(chunk_ids.begin(), chunk_ids.end());
+        }
     }
 
     std::shared_ptr<ChunkStorage> column_;
     mutable std::mutex mutex_;
+    mutable int64_t requests_{0};
+    mutable std::set<int64_t> chunk_ids_;
     mutable int64_t worker_requests_{0};
     mutable std::set<int64_t> worker_chunk_ids_;
 };

@@ -96,20 +96,21 @@ RawColumnPlanner::Locate(int64_t segment_offset) const {
 
 std::pair<std::vector<int64_t>, std::vector<int64_t>>
 RawColumnPlanner::LocateBatch(OffsetView offsets) const {
-    AssertInfo(
-        offsets.size >= 0 && (offsets.size == 0 || offsets.data != nullptr),
-        "column planner batch offsets are invalid");
-    const auto locate = [this, count = offsets.size](const auto* input) {
-        if (lookup_options_.strategy == OffsetLookupStrategy::PerOffset) {
-            std::pair<std::vector<int64_t>, std::vector<int64_t>> result{
-                std::vector<int64_t>(count), std::vector<int64_t>(count)};
-            for (int64_t i = 0; i < count; ++i) {
-                const auto location = Locate(input[i]);
-                result.first[i] = location.cell_id;
-                result.second[i] = location.cell_offset;
-            }
-            return result;
+    AssertInfo(offsets.size >= 0 && (offsets.size == 0 || offsets.HasData()),
+               "column planner batch offsets are invalid");
+    if (offsets.element_type == OffsetElementType::Range ||
+        lookup_options_.strategy == OffsetLookupStrategy::PerOffset) {
+        std::pair<std::vector<int64_t>, std::vector<int64_t>> result{
+            std::vector<int64_t>(offsets.size),
+            std::vector<int64_t>(offsets.size)};
+        for (int64_t i = 0; i < offsets.size; ++i) {
+            const auto location = Locate(offsets.AtUnchecked(i));
+            result.first[i] = location.cell_id;
+            result.second[i] = location.cell_offset;
         }
+        return result;
+    }
+    const auto locate = [this, count = offsets.size](const auto* input) {
         const auto rows = NumRows();
         for (int64_t i = 0; i < count; ++i) {
             AssertInfo(input[i] >= 0 && input[i] < rows,

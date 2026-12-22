@@ -58,6 +58,7 @@
 #include "knowhere/comp/index_param.h"
 #include "knowhere/operands.h"
 #include "knowhere/version.h"
+#include "storage/PrefetchThreadPool.h"
 #include "pb/common.pb.h"
 #include "pb/schema.pb.h"
 #include "query/Plan.h"
@@ -4354,10 +4355,35 @@ TEST(ElementFilter, DriverPrefetchElementSearchMatchesNoPrefetch) {
         }
     };
 
+    struct CountingPrefetchPool final : public folly::CPUThreadPoolExecutor {
+        CountingPrefetchPool()
+            : folly::CPUThreadPoolExecutor(
+                  1,
+                  folly::CPUThreadPoolExecutor::makeDefaultPriorityQueue(1),
+                  std::make_shared<folly::NamedThreadFactory>(
+                      "MILVUS_PREFETCH_")) {
+        }
+        void
+        add(folly::Func f) override {
+            submissions.fetch_add(1, std::memory_order_relaxed);
+            folly::CPUThreadPoolExecutor::add(std::move(f));
+        }
+        std::atomic<int64_t> submissions{0};
+    };
+    auto pool = std::make_shared<CountingPrefetchPool>();
+    auto previous_pool =
+        std::exchange(milvus::detail::PrefetchThreadPool(), pool);
+    auto restore_pool = folly::makeGuard([&] {
+        pool->join();
+        milvus::detail::PrefetchThreadPool() = previous_pool;
+    });
+
     auto without_prefetch = search(false);
     ASSERT_NE(without_prefetch, nullptr);
     check_hits(*without_prefetch);
+    EXPECT_EQ(pool->submissions.load(std::memory_order_relaxed), 0);
     EXPECT_EQ(prices->WorkerRequests(), 0);
+    const auto requests_without_prefetch = prices->Requests();
 
     auto with_prefetch = search(true);
     ASSERT_NE(with_prefetch, nullptr);
@@ -4366,9 +4392,12 @@ TEST(ElementFilter, DriverPrefetchElementSearchMatchesNoPrefetch) {
     EXPECT_EQ(with_prefetch->element_indices_,
               without_prefetch->element_indices_);
     EXPECT_EQ(with_prefetch->distances_, without_prefetch->distances_);
-    // The element-level expression prefetched the ARRAY column on the
-    // prefetch pool.
-    EXPECT_GE(prices->WorkerRequests(), 1);
+    // PhyElementFilterBitsNode forwards prefetch to the element-level
+    // expression, scheduling it on the prefetch pool and prefetching the ARRAY
+    // column (either on the worker or inline if WaitPrefetch claims a queued
+    // task).
+    EXPECT_GE(pool->submissions.load(std::memory_order_relaxed), 1);
+    EXPECT_GT(prices->Requests(), requests_without_prefetch);
 }
 
 namespace {

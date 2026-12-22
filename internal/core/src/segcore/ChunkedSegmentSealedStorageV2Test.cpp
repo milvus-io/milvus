@@ -96,6 +96,7 @@
 #include "milvus-storage/format/vortex/vortex_writer.h"
 #include "milvus-storage/packed/writer.h"
 #include "milvus-storage/transaction/transaction.h"
+#include "mmap/ColumnGetter.h"
 #include "mmap/ChunkedColumnGroup.h"
 #include "mmap/VortexColumn.h"
 #include "pb/plan.pb.h"
@@ -4023,8 +4024,7 @@ TEST_P(TestChunkSegmentStorageV2,
 TEST_P(TestChunkSegmentStorageV2, ColumnGetterReadsRawFieldWithoutAnIndex) {
     auto column = segment->GetColumn(fields.at("int64"));
     ASSERT_NE(column, nullptr);
-    auto getter = column->OpenGetter<int64_t>(
-        nullptr, ColumnInterface::GetterPinPolicy::Transient);
+    ColumnGetter<int64_t> getter(nullptr, *column, GetterPinPolicy::Transient);
     EXPECT_EQ(getter.GetOwn(7), 7);
 }
 
@@ -5821,10 +5821,11 @@ TEST(SkipIndexPr51441, ConjunctBitmapInputStaysAlignedAcrossPrunedCells) {
 // Driver prefetch (off by default) through the real search path: Search ->
 // ExecPlanNodeVisitor -> Task/Driver, on a manifest segment whose raw vectors
 // are loaded lazily and are cold before the first query. With prefetch on,
-// MvccNode prefetches the timestamp column and VectorSearchNode the raw
-// vectors (no vector index is loaded) on the prefetch pool. The query
-// timestamp hides later inserts and one of two deletes, so MvccNode changes
-// the result, and the result must be the same with and without prefetch.
+// MvccNode skips redundant timestamp prefetch while VectorSearchNode schedules
+// raw vector prefetch (no vector index is loaded) on the prefetch pool. The
+// query timestamp hides later inserts and one of two deletes, so MvccNode
+// changes the result, and the result must be the same with and without
+// prefetch.
 TEST_P(TestLazyManifest, DriverPrefetchSearchMatchesNoPrefetch) {
     LazyColumnGroupGuard lazy_group_guard(true);
     auto warmup_policies =
@@ -5931,28 +5932,58 @@ TEST_P(TestLazyManifest, DriverPrefetchSearchMatchesNoPrefetch) {
         return ids;
     };
 
+    struct CountingPrefetchPool final : public folly::CPUThreadPoolExecutor {
+        CountingPrefetchPool()
+            : folly::CPUThreadPoolExecutor(
+                  1,
+                  folly::CPUThreadPoolExecutor::makeDefaultPriorityQueue(1),
+                  std::make_shared<folly::NamedThreadFactory>(
+                      "MILVUS_PREFETCH_")) {
+        }
+        void
+        add(folly::Func f) override {
+            submissions.fetch_add(1, std::memory_order_relaxed);
+            folly::CPUThreadPoolExecutor::add(std::move(f));
+        }
+        std::atomic<int64_t> submissions{0};
+    };
+    auto pool = std::make_shared<CountingPrefetchPool>();
+    auto previous_pool =
+        std::exchange(milvus::detail::PrefetchThreadPool(), pool);
+    auto restore_pool = folly::makeGuard([&] {
+        pool->join();
+        milvus::detail::PrefetchThreadPool() = previous_pool;
+    });
+
     // Search with prefetch first: the vectors are still cold, so the prefetch
     // has real loading to do. A failing prefetch fails this search only; the
     // search without prefetch below still runs.
     std::unique_ptr<SearchResult> with_prefetch;
     EXPECT_NO_THROW(with_prefetch = search(true));
-    const auto timestamp_requests = timestamps->WorkerRequests();
-    const auto vector_requests = vectors->WorkerRequests();
+    const auto timestamp_requests = timestamps->Requests();
+    const auto vector_requests = vectors->Requests();
+    const auto submissions_with_prefetch =
+        pool->submissions.load(std::memory_order_relaxed);
 
     auto without_prefetch = search(false);
     ASSERT_NE(without_prefetch, nullptr);
     EXPECT_EQ(hits(*without_prefetch), expected);
-    EXPECT_EQ(timestamps->WorkerRequests(), timestamp_requests);
-    EXPECT_EQ(vectors->WorkerRequests(), vector_requests);
+    EXPECT_EQ(timestamps->Requests(), timestamp_requests);
+    EXPECT_EQ(vectors->Requests(), vector_requests);
+    EXPECT_EQ(pool->submissions.load(std::memory_order_relaxed),
+              submissions_with_prefetch);
 
     ASSERT_NE(with_prefetch, nullptr);
     EXPECT_EQ(with_prefetch->seg_offsets_, without_prefetch->seg_offsets_);
     EXPECT_EQ(with_prefetch->distances_, without_prefetch->distances_);
-    // Both operators requested every chunk of their column on the pool.
-    EXPECT_GE(timestamp_requests, 1);
-    EXPECT_EQ(timestamps->WorkerChunkIds(), all_chunks(*timestamps));
+    // MvccNode does not eagerly prefetch timestamps; VectorSearchNode schedules
+    // prefetch on the pool and prefetches every chunk of the lazy vector column
+    // (either on the worker or inline if WaitPrefetch claims a queued task).
+    EXPECT_EQ(timestamp_requests, 0);
+    EXPECT_TRUE(timestamps->ChunkIds().empty());
+    EXPECT_GE(submissions_with_prefetch, 1);
     EXPECT_GE(vector_requests, 1);
-    EXPECT_EQ(vectors->WorkerChunkIds(), all_chunks(*vectors));
+    EXPECT_EQ(vectors->ChunkIds(), all_chunks(*vectors));
 }
 
 namespace {
