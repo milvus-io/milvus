@@ -117,7 +117,8 @@ AppendJsonElementToBson(simdjson::dom::element elem,
 // is mapped by the shared SimdjsonParseErrorToErrorCode, exactly as
 // UnescapeJsonString does; no code is chosen here.
 std::vector<uint8_t>
-BuildBsonArrayBytesFromJsonString(const std::string& json_array) {
+BuildBsonArrayBytesFromJsonString(const std::string& json_array,
+                                  int64_t* length) {
     try {
         simdjson::dom::parser parser;
         simdjson::dom::element root = parser.parse(json_array);
@@ -137,6 +138,9 @@ BuildBsonArrayBytesFromJsonString(const std::string& json_array) {
             AppendJsonElementToBson(
                 elem, &arr, idx_key, static_cast<int>(klen));
             i++;
+        }
+        if (length) {
+            *length = i;
         }
         std::vector<uint8_t> out(bson_get_data(&arr),
                                  bson_get_data(&arr) + arr.len);

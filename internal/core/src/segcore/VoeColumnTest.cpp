@@ -32,6 +32,7 @@
 #include "storage/IndexEntryDirectStreamWriter.h"
 #include "storage/RemoteOutputStream.h"
 #include "storage/VoeStream.h"
+#include "segcore/json_stats/utils.h"
 #include "test_utils/TmpPath.h"
 
 namespace milvus::segcore {
@@ -236,6 +237,49 @@ TEST_F(VoeColumnTest, ProjectedArrayAndAnonymousItemKeys) {
     EXPECT_FALSE((*items)[1]);
     EXPECT_TRUE((*leaves)[0]);
     EXPECT_FALSE((*leaves)[1]);
+}
+
+TEST_F(VoeColumnTest, JsonArrayLengthUsesTypedHitsForScanAndTake) {
+    auto schema = std::make_shared<Schema>();
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    const auto id = schema->AddDebugField("json", DataType::JSON);
+    layout = std::make_shared<SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    auto raw = std::make_shared<ChunkedColumnGroup>(
+        5,
+        1,
+        [](OpContext*)
+            -> std::unique_ptr<cachinglayer::Translator<GroupChunk>> {
+            ADD_FAILURE() << "VOE JSON length opened the binlog";
+            return nullptr;
+        });
+    fields.clear();
+    fields[id] = std::make_shared<ProxyChunkColumn>(raw, id, (*schema)[id]);
+    proto.set_num_of_rows(5);
+    const auto key =
+        index::JsonKey("/a~1b", index::JSONType::ARRAY).ToColumnName();
+    const uint8_t hits[] = {0x1c};
+    const int64_t boundaries[] = {0, 0, 0, 0, 1, 3};
+    const storage::VoeFileWriter::Input streams[] = {
+        {storage::VoeStream::JsonKey(id.get(), key, false), 5, hits, nullptr},
+        {storage::VoeStream::JsonKey(id.get(), key, true),
+         6,
+         nullptr,
+         boundaries}};
+    storage::VoeFileWriter::Write(
+        GetDefaultArrowFileSystem(), path, nullptr, streams);
+    Bind({id.get()});
+    const auto& json = columns.at(id);
+    auto array = json->BindJsonArray(nullptr, id.get(), "/a~1b");
+    ASSERT_TRUE(array && *array);
+    EXPECT_EQ((*array)->ReadArrayLengths(nullptr, Range{0, 5}),
+              (std::vector<int64_t>{-1, -1, 0, 1, 2}));
+    const int32_t take[] = {4, 1, 4, 2};
+    EXPECT_EQ((*array)->ReadArrayLengths(nullptr, OffsetView::From(take, 4)),
+              (std::vector<int64_t>{2, -1, 2, 0}));
+    auto absent = json->BindJsonArray(nullptr, id.get(), "/absent");
+    ASSERT_TRUE(absent.has_value());
+    EXPECT_FALSE(*absent);
 }
 
 TEST_F(VoeColumnTest, ReopenPlansStructOffsetsOnlyForChangedParent) {
@@ -487,6 +531,18 @@ TEST_F(VoeColumnTest, UnsupportedVersionFallsBackWithValidRanges) {
                                     {{"p0", {0, 11}}}}});
     entries.Finish();
     EXPECT_FALSE(columns.at(a)->ReadValidity(nullptr, Range{0, 11}));
+}
+
+TEST_F(VoeColumnTest, InvalidDirectoryFallsBackBeforeJsonPathLookup) {
+    auto output = GetDefaultArrowFileSystem()->OpenOutputStream(path);
+    ASSERT_TRUE(output.ok());
+    storage::IndexEntryDirectStreamWriter entries(
+        std::make_shared<storage::RemoteOutputStream>(
+            std::move(output).ValueOrDie()));
+    entries.WriteEntry("p0", "a", 1);
+    entries.PutMeta("voe", 1);
+    entries.Finish();
+    EXPECT_FALSE(columns.at(a)->BindJsonArray(nullptr, a.get(), "/path"));
 }
 
 TEST_F(VoeColumnTest, MissingStreamDoesNotInvalidateOtherFields) {

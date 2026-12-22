@@ -177,6 +177,11 @@ VoeStream::Key(int64_t field_id, size_t depth, bool offsets) {
     return key;
 }
 
+std::string
+VoeStream::JsonKey(int64_t field_id, const std::string& column, bool offsets) {
+    return Key(field_id, 0, offsets) + "/json" + column;
+}
+
 void
 VoeDirectory::AddFile(std::shared_ptr<IndexEntryReader> file) {
     AssertInfo(file != nullptr, "Missing VOE file reader");

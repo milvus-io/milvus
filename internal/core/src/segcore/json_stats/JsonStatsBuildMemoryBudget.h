@@ -36,6 +36,14 @@ class JsonStatsBuildMemoryBudget {
         return instance;
     }
 
+    // VOE buffers live across materialization. Sharing the range budget
+    // would let a build hold the permits its own workers need to finish.
+    static JsonStatsBuildMemoryBudget&
+    VoeBuffers() {
+        static JsonStatsBuildMemoryBudget instance(256UL << 20);
+        return instance;
+    }
+
     /// Block until enough budget is available. The caller must not hold work
     /// whose completion is needed to release budget.
     void
@@ -125,7 +133,9 @@ class JsonStatsBuildMemoryBudget {
     }
 
  private:
-    JsonStatsBuildMemoryBudget() = default;
+    explicit JsonStatsBuildMemoryBudget(size_t capacity = 0)
+        : capacity_bytes_(capacity) {
+    }
 
     bool
     CanAcquireLocked(size_t bytes) const {

@@ -109,6 +109,9 @@ class VoeStream {
     static std::string
     Key(int64_t field_id, size_t depth, bool offsets);
 
+    static std::string
+    JsonKey(int64_t field_id, const std::string& column, bool offsets);
+
     // Consumes only already-open file metadata. A missing stream returns
     // nullopt. A partially covered stream is a malformed directory.
     static std::optional<VoeStream>

@@ -37,6 +37,7 @@
 #include "segcore/SegmentLoadInfo.h"
 #include "segcore/Utils.h"
 #include "segcore/default_fs.h"
+#include "segcore/json_stats/utils.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/IndexEntryReader.h"
 #include "storage/RemoteInputStream.h"
@@ -386,7 +387,8 @@ VoeColumn::Bind(
         const auto type = meta.get_data_type();
         const bool array =
             type == DataType::ARRAY || type == DataType::VECTOR_ARRAY;
-        if (!array && (!meta.is_nullable() || IsVectorDataType(type))) {
+        if (!array && type != DataType::JSON &&
+            (!meta.is_nullable() || IsVectorDataType(type))) {
             continue;
         }
         auto owner = field;
@@ -452,7 +454,8 @@ VoeColumn::Bind(
             if (first.offsets && parent->rows < INT64_MAX) {
                 column->Prepare(ctx, *first.offsets, parent->rows + 1);
             }
-            if (inner != parent) {
+            if (inner != parent ||
+                (type == DataType::JSON && !first.validity)) {
                 auto lock = inner->LockDirectory(ctx);
                 inner->Open(
                     ctx, revision->version, std::to_string(field.get()));
@@ -760,6 +763,32 @@ VoeColumn::ReadArrayLengths(OpContext* ctx,
     }
     result.resize(count);
     return result;
+}
+
+std::optional<std::unique_ptr<VoeColumn>>
+VoeColumn::BindJsonArray(OpContext* ctx,
+                         int64_t field,
+                         const std::string& pointer) const {
+    const auto column =
+        index::JsonKey(pointer, index::JSONType::ARRAY).ToColumnName();
+    const auto name = storage::VoeStream::JsonKey(field, column, true);
+    {
+        // Only cache materialized keys. Queries may name arbitrarily many
+        // missing or SHARED paths.
+        auto lock = group_->LockDirectory(ctx);
+        if (!group_->Open(ctx, version_, name)) {
+            return std::nullopt;
+        }
+        if (!group_->directory->Contains(name)) {
+            return std::unique_ptr<VoeColumn>{};
+        }
+    }
+    auto array = std::unique_ptr<VoeColumn>(new VoeColumn(group_, version_));
+    array->levels_.push_back(
+        {group_->GetStream(storage::VoeStream::JsonKey(field, column, false),
+                           false),
+         group_->GetStream(name, true)});
+    return array;
 }
 
 std::shared_ptr<StructElementOffsetsSealed>

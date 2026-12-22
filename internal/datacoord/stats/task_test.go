@@ -1225,6 +1225,55 @@ func (s *statsTaskSuite) TestSetSortJobInfoEnqueuesTargetSegment() {
 	meta.AssertBuildIndexEvents(s.T(), s.targetID)
 }
 
+func (s *statsTaskSuite) TestJSONVoeRejectsChangedSource() {
+	base := "files/insert_log/1/2/1179"
+	current := packed.MarshalManifestPath(base, 2)
+	restore := s.installJSONStatsSegment(current)
+	defer restore()
+	result := &workerpb.StatsResult{
+		BaseManifest: packed.MarshalManifestPath(base, 1),
+		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{
+			500: {FieldID: 500, BuildID: s.taskID, Version: 1, Files: []string{"stats"}},
+		},
+		JsonVoeGroups: []*datapb.ManifestVoeGroup{{Fields: []int64{500}, Files: []string{base + "/_voe/a.voe"}}},
+	}
+	sameFiles := false
+	patch := mockey.Mock(packed.ReadManifestColumnGroups).To(func(manifest string, _ *indexpb.StorageConfig) ([]packed.ColumnGroupEntry, error) {
+		columns := []string{"500"}
+		if manifest != current {
+			columns = append(columns, "501")
+		}
+		if sameFiles {
+			manifest = "unchanged"
+		}
+		return []packed.ColumnGroupEntry{{Columns: columns, Files: []packed.ColumnGroupFileEntry{{Path: manifest}}}}, nil
+	}).Build()
+	defer patch.UnPatch()
+	task := s.newJSONStatsTask()
+	// The source is still current at inspection but the pointer moves under
+	// the commit lock. Only the next poll can classify the worker result.
+	original := result.BaseManifest
+	result.BaseManifest = current
+	conflict := mockey.Mock((*meta.Meta).CommitSegmentManifest).Return(
+		meta.StaleSegmentManifestError(s.segID, current, packed.MarshalManifestPath(base, 3))).Build()
+	defer conflict.UnPatch()
+	err := task.commitJSONKeyStats(context.Background(), result)
+	s.ErrorIs(err, meta.ErrSegmentManifestStale)
+	s.NotErrorIs(err, errStatsResultStale)
+
+	result.BaseManifest = original
+	// Removing another field from the same file must still reach the commit.
+	sameFiles = true
+	err = task.commitJSONKeyStats(context.Background(), result)
+	s.ErrorIs(err, meta.ErrSegmentManifestStale)
+	s.NotErrorIs(err, errStatsResultStale)
+	sameFiles = false
+	s.ErrorIs(task.commitJSONKeyStats(context.Background(), result), errStatsResultStale)
+	result.JsonVoeGroups[0].Fields = []int64{501}
+	s.ErrorIs(task.commitJSONKeyStats(context.Background(), result), merr.ErrServiceInternal)
+	s.Equal(current, s.mt.Segments.GetSegment(s.segID).GetManifestPath())
+}
+
 // TestSetJobInfoJSONStatsResultManifestHandling exercises the structured-delta
 // publish path for a standalone JsonKeyIndexJob: DataCoord rebuilds the JSON key
 // StatEntries from the worker's raw result and runs the manifest transaction
@@ -1250,6 +1299,7 @@ func (s *statsTaskSuite) TestSetJobInfoJSONStatsResultManifestHandling() {
 
 	testCases := []struct {
 		name           string
+		rebase         bool
 		preStats       map[int64]*datapb.JsonKeyStats
 		logs           map[int64]*datapb.JsonKeyStats
 		expectCommit   bool
@@ -1258,6 +1308,14 @@ func (s *statsTaskSuite) TestSetJobInfoJSONStatsResultManifestHandling() {
 	}{
 		{
 			name:           "fresh_commit",
+			logs:           freshStats,
+			expectCommit:   true,
+			expectManifest: committedManifest,
+			expectStats:    true,
+		},
+		{
+			name:           "rebase_over_unrelated_column",
+			rebase:         true,
 			logs:           freshStats,
 			expectCommit:   true,
 			expectManifest: committedManifest,
@@ -1290,6 +1348,19 @@ func (s *statsTaskSuite) TestSetJobInfoJSONStatsResultManifestHandling() {
 				s.mt.Segments.GetSegment(s.segID).JsonKeyStats = testCase.preStats
 			}
 
+			baseManifest := currentManifest
+			if testCase.rebase {
+				baseManifest = packed.MarshalManifestPath(basePath, 1)
+				readGroups := mockey.Mock(packed.ReadManifestColumnGroups).To(func(manifest string, _ *indexpb.StorageConfig) ([]packed.ColumnGroupEntry, error) {
+					groups := []packed.ColumnGroupEntry{{Columns: []string{"500"}, Files: []packed.ColumnGroupFileEntry{{Path: "doc"}}}}
+					if manifest == currentManifest {
+						groups = append(groups, packed.ColumnGroupEntry{Columns: []string{"501"}})
+					}
+					return groups, nil
+				}).Build()
+				defer readGroups.UnPatch()
+			}
+
 			commitCalled := false
 			mockCommit := mockey.Mock(packed.CommitManifestUpdatesWithResultAsync).To(
 				func(_ context.Context, _ *packed.ManifestIOContext, baseManifest string, _ *indexpb.StorageConfig, updates *packed.ManifestUpdates) (packed.ManifestUpdateResult, error) {
@@ -1299,6 +1370,7 @@ func (s *statsTaskSuite) TestSetJobInfoJSONStatsResultManifestHandling() {
 					s.Equal(currentManifest, baseManifest)
 					s.Require().Len(updates.Stats, 1)
 					s.Equal("json_stats.500", updates.Stats[0].Key)
+					s.Equal([]packed.VoeGroup{{Fields: []int64{500}, Files: []string{basePath + "/_voe/stats.voe"}, Replace: true}}, updates.VoeGroups)
 					// Manifest stores absolute paths reconstructed from the relative result.
 					s.Equal(absoluteFiles, updates.Stats[0].Files)
 					return meta.MockManifestUpdateResult(committedManifest, updates), nil
@@ -1323,6 +1395,8 @@ func (s *statsTaskSuite) TestSetJobInfoJSONStatsResultManifestHandling() {
 				SegmentID:        s.segID,
 				Channel:          "ch1",
 				JsonKeyStatsLogs: testCase.logs,
+				BaseManifest:     baseManifest,
+				JsonVoeGroups:    []*datapb.ManifestVoeGroup{{Fields: []int64{500}, Files: []string{basePath + "/_voe/stats.voe"}}},
 			})
 			s.NoError(err)
 			s.Equal(testCase.expectCommit, commitCalled)

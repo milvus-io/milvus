@@ -24,6 +24,8 @@
 #include <iosfwd>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <ranges>
 #include <string.h>
 #include <unordered_map>
@@ -34,6 +36,7 @@
 
 #include "NamedType/named_type_impl.hpp"
 #include "NamedType/underlying_functionalities.hpp"
+#include "ankerl/unordered_dense.h"
 #include "arrow/api.h"
 #include "boost/filesystem/operations.hpp"
 #include "cachinglayer/Manager.h"
@@ -96,7 +99,169 @@
 #include "storage/loon_ffi/property_singleton.h"
 #include "storage/StatusToErrorCode.h"
 
+#include <boost/uuid/random_generator.hpp>
+#include <boost/uuid/uuid_io.hpp>
+#include "storage/VoeStream.h"
+
 namespace milvus::index {
+
+// The key survey rules out ambiguous paths before any file is written.
+// Materializers then share one window of disjoint rows, including all tails.
+struct JsonKeyStats::Voe {
+    struct Column {
+        std::vector<uint8_t> hits;
+        std::vector<int64_t> offsets;
+        int64_t total = 0;
+    };
+    std::mutex mutex;
+    std::unordered_set<std::string> duplicates;
+    std::vector<uint8_t> validity;
+    std::map<JsonKey, Column> columns;
+    int64_t begin = 0;
+    int64_t end = 0;
+
+    bool
+    Ambiguous(const std::string& pointer) const {
+        if (duplicates.empty()) {
+            return false;
+        }
+        auto path = pointer;
+        while (!path.empty()) {
+            if (duplicates.contains(path)) {
+                return true;
+            }
+            const auto slash = path.rfind('/');
+            if (slash == std::string::npos) {
+                break;
+            }
+            path.resize(slash);
+        }
+        return false;
+    }
+
+    size_t
+    WindowRows(const JsonKeyStats& stats, bool nullable, size_t limit) {
+        size_t arrays = 0;
+        for (const auto& key : stats.column_keys_) {
+            if (Ambiguous(key.key_)) {
+                continue;
+            }
+            columns.try_emplace(key);
+            arrays += key.type_ == JSONType::ARRAY;
+        }
+        decltype(duplicates)().swap(duplicates);
+        const size_t bitmaps = columns.size() + nullable;
+        if (!bitmaps) {
+            return 0;
+        }
+        // The first window also owns offsets[0] for every array.
+        const auto initial = arrays * sizeof(int64_t);
+        const auto per_eight = bitmaps + 8 * initial;
+        return std::min<size_t>(
+            stats.num_rows_,
+            std::max<size_t>(
+                1, 8 * ((limit - std::min(initial, limit)) / per_eight)));
+    }
+
+    size_t
+    Bytes(size_t rows, bool nullable) const {
+        size_t bytes = (columns.size() + nullable) * ((rows + 7) / 8);
+        for (const auto& [key, _] : columns) {
+            if (key.type_ == JSONType::ARRAY) {
+                bytes += (rows + 1) * sizeof(int64_t);
+            }
+        }
+        return bytes;
+    }
+
+    void
+    Begin(int64_t next, bool nullable) {
+        begin = end;
+        end = next;
+        const auto bytes = (end - begin + 7) / 8;
+        if (nullable) {
+            validity.assign(bytes, 0);
+        }
+        for (auto& [key, column] : columns) {
+            column.hits.assign(bytes, 0);
+            if (key.type_ == JSONType::ARRAY) {
+                column.offsets.assign(end - begin + (begin == 0), 0);
+            }
+        }
+    }
+
+    void
+    MarkValid(int64_t row) {
+        if (!validity.empty()) {
+            const auto local = row - begin;
+            std::atomic_ref<uint8_t>(validity[local / 8])
+                .fetch_or(uint8_t(1u << (local % 8)),
+                          std::memory_order_relaxed);
+        }
+    }
+
+    int64_t*
+    Hit(const JsonKey& key, int64_t row) {
+        auto it = columns.find(key);
+        if (it == columns.end()) {
+            return nullptr;
+        }
+        auto& column = it->second;
+        const auto local = row - begin;
+        // Adjacent worker ranges can share a bitmap byte.
+        std::atomic_ref<uint8_t>(column.hits[local / 8])
+            .fetch_or(uint8_t(1u << (local % 8)), std::memory_order_relaxed);
+        return column.offsets.empty() ? nullptr
+                                      : &column.offsets[local + (begin == 0)];
+    }
+
+    std::string
+    Write(const JsonKeyStats& stats, const std::string& base) {
+        using Writer = storage::VoeFileWriter;
+        std::vector<Writer::Input> inputs;
+        if (!validity.empty()) {
+            inputs.push_back(
+                {storage::VoeStream::Key(stats.field_id_, 0, false),
+                 end - begin,
+                 validity.data(),
+                 nullptr,
+                 begin});
+        }
+        for (auto& [key, column] : columns) {
+            const auto name = key.ToColumnName();
+            inputs.push_back(
+                {storage::VoeStream::JsonKey(stats.field_id_, name, false),
+                 end - begin,
+                 column.hits.data(),
+                 nullptr,
+                 begin});
+            if (!column.offsets.empty()) {
+                for (auto& length : column.offsets) {
+                    AssertInfo(
+                        length >= 0 && length <= INT64_MAX - column.total,
+                        "JSON VOE offset overflow");
+                    column.total += length;
+                    length = column.total;
+                }
+                inputs.push_back(
+                    {storage::VoeStream::JsonKey(stats.field_id_, name, true),
+                     end - begin + (begin == 0),
+                     nullptr,
+                     column.offsets.data(),
+                     begin + (begin != 0)});
+            }
+        }
+        const auto path =
+            (std::filesystem::path(base) / "_voe" /
+             boost::uuids::to_string(boost::uuids::random_generator()()))
+                .string();
+        Writer::Write(stats.file_manager_context_.fs,
+                      path,
+                      stats.file_manager_context_.plugin_context.get(),
+                      inputs);
+        return path;
+    }
+};
 
 JsonKeyStats::ShreddingReader::ShreddingReader(
     std::shared_ptr<ColumnInterface> column, JSONType type, OpContext* ctx)
@@ -601,16 +766,16 @@ JsonKeyStats::JsonKeyStats(const storage::FileManagerContext& ctx,
         // TODO: add params to modify batch size and max file size
         auto conf = milvus_storage::StorageConfig();
         conf.part_size = DEFAULT_PART_UPLOAD_SIZE;
-        auto trueFs = ctx.fs;
+        auto& fs = file_manager_context_.fs;
         // try singleton if possible
-        if (!trueFs) {
-            trueFs = milvus::segcore::GetDefaultArrowFileSystem();
+        if (!fs) {
+            fs = milvus::segcore::GetDefaultArrowFileSystem();
         }
-        if (!trueFs) {
+        if (!fs) {
             ThrowInfo(ErrorCode::UnexpectedError, "Failed to get filesystem");
         }
         parquet_writer_ = std::make_shared<JsonStatsParquetWriter>(
-            trueFs,
+            fs,
             conf,
             DEFAULT_BUFFER_SIZE,
             write_batch_size_,
@@ -680,6 +845,10 @@ JsonKeyStats::TraverseJsonForStats(const char* json,
         if (!path.empty()) {
             AddKeyStatsInfo(path, JSONType::OBJECT, nullptr, infos);
         }
+        std::optional<ankerl::unordered_dense::set<std::string_view>> members;
+        if (voe_ && current.size > 1) {
+            members.emplace(current.size);
+        }
         int j = 1;
         for (int i = 0; i < current.size; i++) {
             if (!(tokens[j].type == JSMN_STRING && tokens[j].size != 0)) {
@@ -692,8 +861,14 @@ JsonKeyStats::TraverseJsonForStats(const char* json,
                           std::string(json + tokens[j].start,
                                       tokens[j].end - tokens[j].start));
             }
-            path.emplace_back(json + tokens[j].start,
-                              tokens[j].end - tokens[j].start);
+            const std::string_view member(json + tokens[j].start,
+                                          tokens[j].end - tokens[j].start);
+            path.emplace_back(member);
+            if (members && !members->insert(member).second) {
+                // Raw lookup takes the first member. Shredding merges them.
+                std::lock_guard lock(voe_->mutex);
+                voe_->duplicates.insert(JsonPointer(path));
+            }
             j++;
             int consumed = 0;
             TraverseJsonForStats(json, tokens + j, consumed, path, infos);
@@ -1177,8 +1352,10 @@ JsonKeyStats::BuildKeyStatsForRow(std::string_view json_str, uint32_t row_id) {
             auto path_vec = ParseJsonPointerPath(key.key_);
             BsonBuilder::AppendToDom(root, path_vec, value, key.type_);
         } else {
+            auto* length = voe_ ? voe_->Hit(key, row_id) : nullptr;
             if (key.type_ == JSONType::ARRAY) {
-                auto bson_bytes = BuildBsonArrayBytesFromJsonString(value);
+                auto bson_bytes =
+                    BuildBsonArrayBytesFromJsonString(value, length);
                 parquet_writer_->AppendValue(
                     key.ToColumnName(),
                     std::string(
@@ -1221,9 +1398,9 @@ JsonKeyStats::BuildKeyStatsForRow(std::string_view json_str, uint32_t row_id) {
 }
 
 void
-JsonKeyStats::BuildKeyStats(const std::vector<JsonStatsRowRange>& row_ranges,
+JsonKeyStats::BuildKeyStats(std::span<const JsonStatsRowRange> row_ranges,
                             bool nullable) {
-    int64_t processed_rows = 0;
+    int64_t processed_rows = voe_ ? voe_->begin : 0;
     for (const auto& range : row_ranges) {
         AssertInfo(range.global_begin == processed_rows,
                    "json stats row range starts at global row {}, expected {}",
@@ -1238,6 +1415,9 @@ JsonKeyStats::BuildKeyStats(const std::vector<JsonStatsRowRange>& row_ranges,
                     !data->is_valid(local_row)) {
                     BuildKeyStatsForNullRow();
                 } else {
+                    if (voe_) {
+                        voe_->MarkValid(global_row);
+                    }
                     auto json_str = static_cast<const milvus::Json*>(
                                         data->RawValue(local_row))
                                         ->data();
@@ -1254,10 +1434,11 @@ JsonKeyStats::BuildKeyStats(const std::vector<JsonStatsRowRange>& row_ranges,
             });
         processed_rows += range.row_count;
     }
-    AssertInfo(processed_rows == num_rows_,
+    const auto expected = voe_ ? voe_->end : num_rows_;
+    AssertInfo(processed_rows == expected,
                "materialized {} json stats rows, expected {}",
                processed_rows,
-               num_rows_);
+               expected);
 }
 
 JsonKeyStats::MaterializedChunk
@@ -1356,6 +1537,9 @@ JsonKeyStats::MaterializeKeyStatsRange(
             append_null_row();
             return;
         }
+        if (voe_) {
+            voe_->MarkValid(global_row);
+        }
 
         auto json_str =
             static_cast<const milvus::Json*>(data->RawValue(local_row))->data();
@@ -1393,8 +1577,10 @@ JsonKeyStats::MaterializeKeyStatsRange(
                            key.ToColumnName());
 
                 arrow::Status status;
+                auto* length = voe_ ? voe_->Hit(key, global_row) : nullptr;
                 if (key.type_ == JSONType::ARRAY) {
-                    auto bson_bytes = BuildBsonArrayBytesFromJsonString(value);
+                    auto bson_bytes =
+                        BuildBsonArrayBytesFromJsonString(value, length);
                     const std::string bson_value(
                         reinterpret_cast<const char*>(bson_bytes.data()),
                         bson_bytes.size());
@@ -1518,7 +1704,7 @@ JsonKeyStats::MaterializeKeyStatsRange(
 
 void
 JsonKeyStats::BuildKeyStatsParallel(
-    const std::vector<JsonStatsRowRange>& row_ranges, bool nullable) {
+    std::span<const JsonStatsRowRange> row_ranges, bool nullable) {
     if (row_ranges.empty()) {
         AssertInfo(num_rows_ == 0,
                    "materialized 0 json stats rows, expected {}",
@@ -1644,7 +1830,7 @@ JsonKeyStats::BuildKeyStatsParallel(
 
     refill();
 
-    int64_t processed_rows = 0;
+    int64_t processed_rows = voe_ ? voe_->begin : 0;
     while (next_consume < tasks.size()) {
         auto& task = tasks[next_consume];
         try {
@@ -1694,10 +1880,11 @@ JsonKeyStats::BuildKeyStatsParallel(
         std::rethrow_exception(first_exception);
     }
 
-    AssertInfo(processed_rows == num_rows_,
+    const auto expected = voe_ ? voe_->end : num_rows_;
+    AssertInfo(processed_rows == expected,
                "materialized {} json stats rows, expected {}",
                processed_rows,
-               num_rows_);
+               expected);
 }
 
 std::string
@@ -1791,15 +1978,18 @@ JsonKeyStats::Serialize(const Config& config) {
     return BinarySet();
 }
 
-void
-JsonKeyStats::Build(const Config& config) {
+std::vector<std::string>
+JsonKeyStats::Build(const Config& config, const std::string& voe_base) {
     if (is_built_)
-        return;
+        return {};
     auto start_time = std::chrono::steady_clock::now();
-    auto field_datas =
-        storage::CacheRawDataAndFillMissing(mem_file_manager_, config);
+    bool filled_missing = false;
+    auto field_datas = storage::CacheRawDataAndFillMissing(
+        mem_file_manager_, config, &filled_missing);
 
-    BuildWithFieldData(field_datas, schema_.nullable());
+    // Synthetic rows must not claim the VOE group before schema backfill.
+    auto files = BuildWithFieldData(
+        field_datas, schema_.nullable(), filled_missing ? "" : voe_base);
     auto end_time = std::chrono::steady_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
                         end_time - start_time)
@@ -1807,19 +1997,25 @@ JsonKeyStats::Build(const Config& config) {
     LOG_INFO(
         "build json stats for segment {} cost {} ms", segment_id_, duration);
     is_built_ = true;
+    return files;
 }
 
-std::string
-JsonKeyStats::AddBucketName(const std::string& remote_prefix) {
-    std::filesystem::path bucket_name = rcm_->GetBucketName();
-    std::filesystem::path remote_prefix_path = remote_prefix;
-    return (bucket_name / remote_prefix_path).string();
-}
-
-void
+std::vector<std::string>
 JsonKeyStats::BuildWithFieldData(const std::vector<FieldDataPtr>& field_datas,
-                                 bool nullable) {
-    const auto row_ranges =
+                                 bool nullable,
+                                 const std::string& voe_base) {
+    auto& budget = JsonStatsBuildMemoryBudget::VoeBuffers();
+    size_t reserved = 0;
+    auto cleanup = folly::makeGuard([&] {
+        voe_.reset();
+        if (reserved) {
+            budget.Release(reserved);
+        }
+    });
+    if (!voe_base.empty()) {
+        voe_ = std::make_unique<Voe>();
+    }
+    auto row_ranges =
         CreateJsonStatsRowRanges(field_datas, kJsonStatsRowsPerRange);
     auto* executor = milvus::futures::getJsonStatsBuildExecutor();
     const auto executor_threads = std::max<size_t>(1, executor->numThreads());
@@ -1871,19 +2067,48 @@ JsonKeyStats::BuildWithFieldData(const std::vector<FieldDataPtr>& field_datas,
     auto writer_context =
         ParquetWriterFactory::CreateContext(key_types_, remote_prefix);
     parquet_writer_->Init(std::move(writer_context));
-    if (use_parallel_pipeline) {
-        // Arrow slices retain the complete backing buffers. Keep every
-        // materialized range within the writer batch limit so
-        // AppendRecordBatch can hand it off without slicing; otherwise
-        // downstream memory accounting would charge a small slice for the
-        // full range and undersize row groups.
-        const auto materialize_rows_per_range =
-            std::min(kJsonStatsRowsPerRange, write_batch_size_);
-        const auto materialize_row_ranges =
-            CreateJsonStatsRowRanges(field_datas, materialize_rows_per_range);
-        BuildKeyStatsParallel(materialize_row_ranges, nullable);
-    } else {
-        BuildKeyStats(row_ranges, nullable);
+    // Keep parallel ranges within the Parquet batch limit. Slices would
+    // retain and charge the full backing buffers.
+    int64_t step = use_parallel_pipeline
+                       ? std::min(kJsonStatsRowsPerRange, write_batch_size_)
+                       : kJsonStatsRowsPerRange;
+    size_t per_file = row_ranges.size();
+    if (voe_) {
+        const auto rows =
+            voe_->WindowRows(*this, nullable, budget.CapacityBytes());
+        if (rows == 0) {
+            voe_.reset();
+        } else {
+            per_file = (rows + step - 1) / step;
+            if (rows < static_cast<size_t>(num_rows_)) {
+                step = rows / per_file;
+            }
+            const auto bytes = voe_->Bytes(rows, nullable);
+            budget.Acquire(bytes);
+            reserved = bytes;
+        }
+    }
+    std::vector<std::string> files;
+    const auto ranges = step == kJsonStatsRowsPerRange
+                            ? std::move(row_ranges)
+                            : CreateJsonStatsRowRanges(field_datas, step);
+    std::span<const JsonStatsRowRange> remaining(ranges);
+    while (!remaining.empty()) {
+        auto batch = remaining.first(voe_ ? std::min(per_file, remaining.size())
+                                          : remaining.size());
+        if (voe_) {
+            const auto& last = batch.back();
+            voe_->Begin(last.global_begin + last.row_count, nullable);
+        }
+        if (use_parallel_pipeline) {
+            BuildKeyStatsParallel(batch, nullable);
+        } else {
+            BuildKeyStats(batch, nullable);
+        }
+        if (voe_) {
+            files.push_back(voe_->Write(*this, voe_base));
+        }
+        remaining = remaining.subspan(batch.size());
     }
     auto close_status = parquet_writer_->Close();
     if (!close_status.ok()) {
@@ -1895,6 +2120,7 @@ JsonKeyStats::BuildWithFieldData(const std::vector<FieldDataPtr>& field_datas,
 
     // write meta file with layout type map and other metadata
     WriteMetaFile();
+    return files;
 }
 
 void
