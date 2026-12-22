@@ -24,10 +24,12 @@ ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
 ENV UV_PYTHON_BIN_DIR=/usr/local/bin
 ENV PYTHON=python3.12
 
+# Match whichever curl/libcurl flavor is installed, including minimal packages.
 RUN dnf install -y dnf-plugins-core && \
     dnf config-manager --set-enabled crb && \
     dnf install -y wget libgomp libaio libatomic tzdata && \
-    dnf upgrade -y openssl openssl-libs curl tar zlib glibc && \
+    dnf upgrade -y openssl openssl-libs 'curl*' 'libcurl*' tar zlib glibc && \
+    dnf upgrade -y --security && \
     rm -rf /var/cache/dnf/*
 
 RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
