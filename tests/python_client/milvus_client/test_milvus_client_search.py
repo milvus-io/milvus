@@ -544,14 +544,16 @@ class TestSearchInvalidShared(TestMilvusClientV2Base):
         client = self._client(alias=self.shared_alias)
         log.info("test_search_param_metric_type_not_match: searching with not matched metric_type")
         search_params = {"metric_type": "L2", "params": {"nprobe": 10}}
-        self.search(client, self.collection_name,
-                    data=vectors[:default_nq], anns_field=default_search_field,
-                    search_params=search_params, limit=default_limit,
-                    filter=v2_invalid_search_exp,
-                    check_task=CheckTasks.err_res,
-                    check_items={"err_code": 65535,
-                                 "err_msg": "metric type not match: invalid parameter"
-                                            "[expected=COSINE][actual=L2]"})
+        error, _ = self.search(
+            client, self.collection_name,
+            data=vectors[:default_nq], anns_field=default_search_field,
+            search_params=search_params, limit=default_limit,
+            filter=v2_invalid_search_exp,
+            check_task=CheckTasks.err_res,
+            check_items={"err_code": 1100,
+                         "err_msg": "metric type not match: invalid parameter[expected=COSINE][actual=L2]"},
+        )
+        assert error.code == 1100, error.message
 
     @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.parametrize("invalid_limit", [p for p in ct.get_invalid_ints

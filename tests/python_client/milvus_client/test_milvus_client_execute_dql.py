@@ -2,6 +2,7 @@
 
 import asyncio
 import inspect
+import math
 import time
 
 import ml_dtypes
@@ -38,6 +39,24 @@ def assert_failed(item, code, *keywords):
     with pytest.raises(MilvusException) as exc:
         item.unwrap()
     assert exc.value is item.error
+
+
+@pytest.mark.tags(CaseLabel.L1)
+def test_invalid_search_descriptors():
+    """S02/N11. Reject invalid descriptors without connecting to the server.
+    1. Construct an abstract request and invalid SearchRequest variants.
+    2. Require the specific constructor error for each invalid field.
+    """
+    docs = "invalid_descriptor"
+    with pytest.raises(TypeError, match="abstract"):
+        pymilvus.DQLRequest(collection_name=docs)
+    with pytest.raises(ParamError, match="ids"):
+        pymilvus.SearchRequest(docs, anns_field="v", ids=[])
+    with pytest.raises(ParamError, match="limit"):
+        search(docs, limit=-1)
+    for timeout in (None, 0, 1):
+        with pytest.raises(TypeError, match="timeout"):
+            search(docs, timeout=timeout)
 
 
 def connect(client_type=MilvusClient, db="default"):
@@ -331,23 +350,6 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         assert [ids(item) for item in await execute(api, requests, timeout=30)] == expected
 
     @pytest.mark.tags(CaseLabel.L1)
-    def test_invalid_search_descriptors(self):
-        """S02/N11. Reject invalid descriptors without connecting to the server.
-        1. Construct an abstract request and invalid SearchRequest variants.
-        2. Require the specific constructor error for each invalid field.
-        """
-        docs = "invalid_descriptor"
-        with pytest.raises(TypeError, match="abstract"):
-            pymilvus.DQLRequest(collection_name=docs)
-        with pytest.raises(ParamError, match="ids"):
-            pymilvus.SearchRequest(docs, anns_field="v", ids=[])
-        with pytest.raises(ParamError, match="limit"):
-            search(docs, limit=-1)
-        for timeout in (None, 0, 1):
-            with pytest.raises(TypeError, match="timeout"):
-                search(docs, timeout=timeout)
-
-    @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.asyncio
     async def test_unsupported_request_types(self, api, docs):
         """S02/N04/N07. Reject invalid batches before dispatch.
@@ -507,21 +509,26 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         client = connect(AsyncMilvusClient)
         params = {"metric_type": "L2", "params": {}}
         query = search(docs, search_params=params)
+        other = search(docs, data=[[7.2, 0.0]], search_params=params)
         tasks = []
         try:
-            # Finish lazy connection setup before cancelling a request on the shared client.
-            assert ids((await client.execute_dql([query]))[0]) == [[1000, 1001]]
-            tasks.append(asyncio.create_task(client.execute_dql([query] * 64, max_concurrency=1)))
-            tasks.append(asyncio.create_task(client.execute_dql([query])))
-            tasks.append(asyncio.create_task(client.search(docs, anns_field="v", data=[[0.2, 0.0]], limit=2)))
+            # Reuse the same descriptors concurrently, with distinct first hits for each call.
+            (warm,) = await client.execute_dql([query])
+            assert ids(warm) == [[1000, 1001]]
+            tasks.append(asyncio.create_task(client.execute_dql([query, other] * 32, max_concurrency=1)))
+            tasks.append(asyncio.create_task(client.execute_dql([other])))
+            tasks.append(asyncio.create_task(client.search(docs, anns_field="v", data=[[13.2, 0.0]], limit=2)))
             cancelled, survivor, native = tasks
             await asyncio.sleep(0)
             cancelled.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await cancelled
-            assert ids((await survivor)[0]) == [[1000, 1001]]
-            assert [hit["id"] for hit in (await native)[0]] == [1000, 1001]
-            assert ids((await client.execute_dql([query]))[0]) == [[1000, 1001]]
+            (item,) = await survivor
+            assert ids(item) == [[1007, 1008]]
+            (hits,) = await native
+            assert [hit["id"] for hit in hits] == [1013, 1014]
+            (retry,) = await client.execute_dql([query])
+            assert ids(retry) == [[1000, 1001]]
             assert params == {"metric_type": "L2", "params": {}}
         finally:
             for task in tasks:
@@ -542,8 +549,16 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         req = search(docs, **q)
         good, bad = client.execute_dql([req, search(docs, data=[[1.0]])])
         assert_failed(bad, 1100, "vector dimension mismatch")
-        assert good.unwrap()[0] == before[0] == client.search(req)[0] == client.search(docs, **q)[0]
-        assert client.query(docs, filter="id == 1000", output_fields=["tag"])[0]["tag"] == 0
+        # The typed and ordinary paths share the decoder. Check known rows before comparing them.
+        (baseline,) = before
+        assert [h["id"] for h in baseline] == [1000, 1001]
+        assert [h["distance"] for h in baseline] == pytest.approx([0.04, 0.64])
+        assert [dict(h["entity"]) for h in baseline] == [{"tag": 0}, {"tag": 1}]
+        for result in (good.unwrap(), client.search(req), client.search(docs, **q)):
+            (group,) = result
+            assert group == baseline
+        rows = client.query(docs, filter="id == 1000", output_fields=["id", "tag"])
+        assert rows == [{"id": 1000, "tag": 0}]
         keys = [1001, 1000]
         hits = client.search(docs, ids=keys, anns_field="v", limit=1)
         assert keys == [1001, 1000]
@@ -553,7 +568,8 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
             AnnSearchRequest(data=[[x, 0.0]], anns_field="v", param={"metric_type": "L2"}, limit=2) for x in (0.2, 1.8)
         ]
         fused = client.hybrid_search(docs, branches, pymilvus.RRFRanker(k=60), limit=1)
-        (winner,) = fused[0]
+        (group,) = fused
+        (winner,) = group
         assert winner["id"] == 1001
         assert winner["distance"] == pytest.approx(2 / (60 + 2))
 
@@ -577,7 +593,7 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
     def test_ranker_and_chain(self, clients, docs):
         """F08. Apply reranking independently.
         1. Compare a function chain, a ranker and a plain sibling with separate Search calls.
-        2. Verify the chain changes the order, decay changes scores and combining both is rejected.
+        2. Check descending ID scores, Gaussian decay of normalized L2 scores and rejection of conflicting options.
         """
         from pymilvus.function_chain import col, fn
 
@@ -596,18 +612,18 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         options = [dict(function_chains=chain), dict(ranker=ranker), {}]
         queries = [dict(data=[[0.2, 0.0]], limit=4, anns_field="v", **params) for params in options]
         results = client.execute_dql([search(docs, **q) for q in queries])
-        for item, query in zip(results, queries, strict=True):
-            native = client.search(docs, **query)
-            assert ids(item) == [[hit["id"] for hit in native[0]]]
-            assert [h["distance"] for h in item.result[0]] == pytest.approx([h["distance"] for h in native[0]])
-        chained, ranked, plain = results
-        assert ids(chained) != ids(plain)
-        # Decay can preserve the order. Compare scores for the same primary keys.
-        plain_scores = {hit["id"]: hit["distance"] for hit in plain.result[0]}
-        ranked_scores = {hit["id"]: hit["distance"] for hit in ranked.result[0]}
-        assert plain_scores == pytest.approx({1000: 0.04, 1001: 0.64, 1002: 3.24, 1003: 7.84})
-        assert ranked_scores.keys() == plain_scores.keys()
-        assert ranked_scores != pytest.approx(plain_scores)
+        keys = [1000, 1001, 1002, 1003]
+        distances = [0.04, 0.64, 3.24, 7.84]
+        # L2 normalization followed by Gaussian decay. tag = i % 2 is either at the
+        # origin (factor 1) or one scale away (default decay 0.5).
+        decayed = [(1 - 2 * math.atan(d) / math.pi) * (0.5 if i % 2 else 1) for i, d in enumerate(distances)]
+        expected = [(keys[::-1], keys[::-1]), (keys, decayed), (keys, distances)]
+        for item, query, (expected_ids, scores) in zip(results, queries, expected, strict=True):
+            (hits,) = item.unwrap()
+            (native,) = client.search(docs, **query)
+            assert [h["id"] for h in hits] == expected_ids
+            assert [h["distance"] for h in hits] == pytest.approx(scores)
+            assert hits == native
         with pytest.raises(ParamError, match="function_chains.*ranker"):
             client.execute_dql([search(docs), search(docs, ranker=ranker, function_chains=chain)])
 
@@ -930,13 +946,16 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
             ("fp16", np.array([2, 1] + [0] * 6, dtype=np.float16)),
             ("bf16", np.array([1, 3] + [0] * 6, dtype=ml_dtypes.bfloat16)),
         ]
+        # Probe every IVF list and use an explicit HNSW search width for the exact fixture checks.
+        params = {field: {"ef": 128} for field in ("cos", "tiny", "fp16", "bf16")}
+        params["ip"] = {"nprobe": 16}
         queries = [
             dict(
                 anns_field=f,
                 data=[v],
                 limit=3 if f in ("cos", "ip") else 1,
                 output_fields=["parity"],
-                search_params={"params": {"nprobe": 16}} if f == "ip" else {},
+                search_params={"params": params[f]} if f in params else {},
             )
             for f, v in fields
         ]
@@ -1021,10 +1040,15 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
         )
         native = client.search(name, **query)
         result, sibling = client.execute_dql([search(name, **query), search(docs)])
-        assert ids(result) == [[1]]
-        assert result.result[0][0] == native[0][0]
+        (group,) = result.unwrap()
+        (hit,) = group
+        assert hit["id"] == 1
+        # MaxSim sums one exact match for each of x and y. Element search only uses x.
+        assert hit["distance"] == pytest.approx(2.0 if embedding_list else 1.0)
         if not embedding_list:
-            assert result.result[0][0]["offset"] == 1
+            assert hit["offset"] == 1
+        (reference,) = native
+        assert group == reference
         assert ids(sibling) == [[1000, 1001]]
 
     @pytest.mark.tags(CaseLabel.L1)

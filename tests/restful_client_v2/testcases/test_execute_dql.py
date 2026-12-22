@@ -8,6 +8,9 @@ from utils.constant import CaseLabel
 from utils.utils import gen_unique_str
 
 BASE_ID = 2**53 + 1
+# Each collection has two rows. Keep projected INT64 values distinct from every PK
+# and from the corresponding row in the other database.
+FIRST_MARKER = {BASE_ID: BASE_ID + 100, 21: BASE_ID + 200, 41: BASE_ID + 300}
 TIMEOUT_CODE = 10001
 PRIVILEGE_NOT_PERMITTED = 1401
 
@@ -53,15 +56,31 @@ def run_batch(endpoint, token, searches, options=None, **headers):
     return batch["data"]
 
 
-def assert_two_vector_hits(item, first_id):
-    """Both orthogonal queries must rank the two rows in opposite order."""
-    result = item["search"]
-    assert result["topks"] == [2, 2]
+def assert_hits(result, first_id, offsets, topks, scores, *, as_json=None):
+    """Check group sizes, row identities, projection source and IP scores in wire order."""
+    assert result["topks"] == topks
     hits = result["data"]
-    order = [0, 1, 1, 0]
-    assert [int(hit["id"]) for hit in hits] == [first_id + i for i in order]
-    assert [int(hit["marker"]) for hit in hits] == [BASE_ID + i for i in order]
-    assert [hit["distance"] for hit in hits] == pytest.approx([1, 0, 1, 0])
+    for field, start in (("id", first_id), ("marker", FIRST_MARKER[first_id])):
+        expected = [start + i for i in offsets]
+        if as_json is not None:
+            values = [hit[field] for hit in hits]
+            assert all(isinstance(v, as_json) for v in values), (field, values)
+            assert values == [as_json(v) for v in expected], field
+        else:
+            assert [int(hit[field]) for hit in hits] == expected, field
+    assert [hit["distance"] for hit in hits] == pytest.approx(scores)
+
+
+def assert_two_vector_hits(item, first_id):
+    # The two orthogonal queries must rank the two rows in opposite order.
+    assert_hits(item["search"], first_id, [0, 1, 1, 0], [2, 2], [1, 0, 1, 0])
+
+
+def assert_empty_search(result, nq):
+    assert result["data"] == []
+    # A completely empty result can omit topks, but cannot claim hits.
+    if "topks" in result:
+        assert result["topks"] == [0] * nq
 
 
 def register_collection_cleanup(request, client, name, db_name="default"):
@@ -100,8 +119,8 @@ def create_search_target(request, endpoint, token, db_name, collection, pk):
         {
             "collectionName": collection,
             "data": [
-                {"id": pk, "marker": BASE_ID, "vector": [1.0, 0.0]},
-                {"id": pk + 1, "marker": BASE_ID + 1, "vector": [0.0, 1.0]},
+                {"id": pk, "marker": FIRST_MARKER[pk], "vector": [1.0, 0.0]},
+                {"id": pk + 1, "marker": FIRST_MARKER[pk] + 1, "vector": [0.0, 1.0]},
             ],
         },
         db_name=db_name,
@@ -169,29 +188,24 @@ class TestExecuteDQL:
             assert item.get("topks") == ordinary.get("topks"), (item, ordinary)
             assert item.keys() == ordinary.keys(), (item, ordinary)
         as_json = int if allow_int64 == "true" else str
-        for item, (first_id, offsets, topks) in zip(
-            results[:3],
-            [(BASE_ID, [0, 0], [1, 1]), (21, [0, 1, 1, 0], [2, 2]), (BASE_ID, [1], [1])],
-            strict=True,
-        ):
-            hits = item["search"]["data"]
-            assert item["search"]["topks"] == topks
-            assert [hit["id"] for hit in hits] == [as_json(first_id + i) for i in offsets]
-            assert [hit["marker"] for hit in hits] == [as_json(BASE_ID + i) for i in offsets]
-        assert [hit["distance"] for hit in results[1]["search"]["data"]] == pytest.approx([1, 0, 1, 0])
-        assert results[3]["search"]["data"] == []
+        assert_hits(results[0]["search"], BASE_ID, [0, 0], [1, 1], [1, 0], as_json=as_json)
+        assert_hits(results[1]["search"], 21, [0, 1, 1, 0], [2, 2], [1, 0, 1, 0], as_json=as_json)
+        assert_hits(results[2]["search"], BASE_ID, [1], [1], [1], as_json=as_json)
+        assert_empty_search(results[3]["search"], 2)
         for missing, malformed in (results[4:], run_batch(endpoint, token, searches[4:])):
             assert_error(missing, 1802, "collectionName")
             assert_error(malformed, 1801, "data")
 
     def test_high_concurrency_preserves_every_result(self, endpoint, token, search_targets):
         _, shared, other, _ = search_targets
-        targets = [(shared, BASE_ID), (other, 21), (shared, BASE_ID + 1)] * 7
-        searches = [search_request(name, filter=f"id == {pk}", data=[[1.0, 0.0]]) for name, pk in targets]
+        targets = [(shared, BASE_ID, 0), (other, 21, 0), (shared, BASE_ID, 1)] * 7
+        searches = [
+            search_request(name, filter=f"id == {first_id + offset}", data=[[1.0, 0.0]])
+            for name, first_id, offset in targets
+        ]
         results = run_batch(endpoint, token, searches, {"maxConcurrency": 2**32 - 1})
-        for (_, pk), item in zip(targets, results):
-            assert item["code"] == 0, item
-            assert [int(hit["id"]) for hit in item["search"]["data"]] == [pk], item
+        for (_, first_id, offset), item in zip(targets, results, strict=True):
+            assert_hits(item["search"], first_id, [offset], [1], [1 - offset])
 
     def test_database_precedence(self, endpoint, token, search_targets):
         db, shared, _, alias = search_targets
@@ -288,17 +302,24 @@ class TestExecuteDQLValidation:
             assert result["code"] == 0, result
             return sorted((int(row["id"]), int(row["marker"])) for row in result["data"])
 
-        before = sample()
-        assert before == [(BASE_ID, BASE_ID), (BASE_ID + 1, BASE_ID + 1)]
-        for op in ("union", "rerank", "lookup", "subQuery", "executeDql", "insert", "delete"):
+        for op in ("union", "rerank", "lookup", "subQuery", "executeDql"):
             self._assert_invalid_operation(endpoint, token, default_targets, {op: {}})
-        assert sample() == before
+        # Use valid write bodies and check each rejection before trying the next one.
+        before = sample()
+        assert before == [(BASE_ID + i, FIRST_MARKER[BASE_ID] + i) for i in range(2)]
+        for operation in (
+            {"insert": {"collectionName": shared, "data": [{"id": 19, "marker": 71, "vector": [0.0, 1.0]}]}},
+            {"delete": {"collectionName": shared, "filter": f"id == {BASE_ID}"}},
+        ):
+            self._assert_invalid_operation(endpoint, token, default_targets, operation)
+            assert sample() == before, operation
         baseline = run_batch(endpoint, token, [query])[0]["search"]
+        assert_hits(baseline, BASE_ID, [0, 1, 1, 0], [2, 2], [1, 0, 1, 0])
         for key, value in (("timeoutMs", 0), ("dependsOn", 1)):
             self._assert_invalid_operation(endpoint, token, default_targets, {**valid, key: value})
             # Inside search these options are currently ignored (see #57032).
             result = run_batch(endpoint, token, [{**query, key: value}])[0]["search"]
-            assert result["topks"] == baseline["topks"] == [2, 2]
+            assert result["topks"] == baseline["topks"]
             assert result["data"] == baseline["data"]
 
     @pytest.mark.tags(CaseLabel.L1)
@@ -346,7 +367,7 @@ class TestExecuteDQLValidation:
     def test_ordinary_defaults_and_empty_hits(self, endpoint, token, default_targets, options, expected):
         """Match ordinary limit validation and empty filters.
         1. Vary the limit and predicate on a two-vector request through both endpoints.
-        2. Verify the expected error or the matching data and per-query counts.
+        2. Check validation errors, empty groups or the explained top-k and corresponding hits.
         """
         shared, _ = default_targets
         query = search_request(shared)
@@ -362,28 +383,16 @@ class TestExecuteDQLValidation:
                 assert "limit" in message or "topk" in message, error
                 assert ("required" if expected == 1101 else "0") in message, error
             return
-        assert item["search"]["data"] == native["data"]
         if "filter" in options:
-            assert native["data"] == []
-            # A completely empty result may omit topks.
-            assert item["search"].get("topks") == native.get("topks")
+            assert_empty_search(native, 2)
+            assert_empty_search(item["search"], 2)
         else:
-            assert item["search"]["topks"] == native["topks"] == [1, 1]
-            assert [int(hit["id"]) for hit in native["data"]] == [BASE_ID, BASE_ID + 1]
-            assert [hit["distance"] for hit in native["data"]] == pytest.approx([1, 1])
-
-    @pytest.mark.tags(CaseLabel.L1)
-    def test_explain_search_limit(self, endpoint, token, default_targets):
-        """Preserve the planned top-k.
-        1. Explain a search with limit 1 and execute it as a batch.
-        2. Expect the planned limit and one hit per query.
-        """
-        shared, _ = default_targets
-        query = search_request(shared, limit=1)
-        response = post_search(endpoint, token, "explain_dql", {"search": query}).json()
-        assert response["code"] == 0, response
-        assert response["data"]["vector_search"]["topk"] == 1
-        assert run_batch(endpoint, token, [query])[0]["search"]["topks"] == [1, 1]
+            response = post_search(endpoint, token, "explain_dql", {"search": query}).json()
+            assert response["code"] == 0, response
+            assert response["data"]["vector_search"]["topk"] == 1
+            assert_hits(native, BASE_ID, [0, 1], [1, 1], [1, 1])
+            assert item["search"]["topks"] == native["topks"]
+            assert item["search"]["data"] == native["data"]
 
     @pytest.mark.tags(CaseLabel.L2)
     def test_batch_options_do_not_merge_hits(self, endpoint, token, default_targets):
@@ -394,9 +403,9 @@ class TestExecuteDQLValidation:
         _, other = default_targets
         queries = [search_request(other, data=[[1.0, 0.0]], limit=k, offset=offset) for k, offset in [(2, 0), (1, 1)]]
         baseline = run_batch(endpoint, token, queries)
-        assert [item["search"]["topks"] for item in baseline] == [[2], [1]]
+        assert_hits(baseline[0]["search"], 21, [0, 1], [2], [1, 0])
+        assert_hits(baseline[1]["search"], 21, [1], [1], [0])
         expected = [item["search"]["data"] for item in baseline]
-        assert [[int(hit["id"]) for hit in hits] for hits in expected] == [[21, 22], [22]]
         # Unsupported top-level options currently have no effect on the independent results (#57032).
         for key, value in (
             ("union", True),
@@ -428,7 +437,7 @@ class TestExecuteDQLValidation:
         body = {"requests": [{"search": search_request(other)}]}
         for value in (0, 2**32 - 1):
             items = run_batch(endpoint, token, [search_request(other)], {"maxConcurrency": value})
-            assert items[0]["search"]["topks"] == [2, 2]
+            assert_two_vector_hits(items[0], 21)
         # Check that malformed POSTs do not break the next call on the same HTTP session.
         with requests.Session() as session:
             if token:
@@ -489,14 +498,13 @@ class TestExecuteDQLValidation:
             (bucket,) = group["buckets"]
             (key,) = bucket["key"]
             assert key["fieldName"] == "marker"
-            assert int(key["value"]) == BASE_ID + i
+            assert int(key["value"]) == FIRST_MARKER[21] + i
             assert int(bucket["count"]) == 1
             (hit,) = bucket["hits"]
             assert int(hit["id"]) == 21 + i
-            assert int(hit["marker"]) == BASE_ID + i
+            assert int(hit["marker"]) == FIRST_MARKER[21] + i
             assert hit["distance"] == pytest.approx(1.0)
-        assert result[3]["search"]["topks"] == [1, 1]
-        assert [int(hit["id"]) for hit in result[3]["search"]["data"]] == [21, 22]
+        assert_hits(result[3]["search"], 21, [0, 1], [1, 1], [1, 1])
 
     @pytest.mark.tags(CaseLabel.L2)
     def test_write_and_projection_round_trip(self, endpoint, token, request):
@@ -583,12 +591,20 @@ class TestExecuteDQLRBAC:
         db, shared, other, _ = search_targets
         user, role, password = gen_unique_str("searcher"), gen_unique_str("search_role"), "searcher123"
         users, roles = UserClient(endpoint, token), RoleClient(endpoint, token)
+
+        def register_cleanup(action, payload):
+            def cleanup():
+                response = action(payload)
+                assert response["code"] == 0, (action.__name__, response)
+
+            request.addfinalizer(cleanup)
+
         rsp = users.user_create({"userName": user, "password": password})
         assert rsp["code"] == 0, rsp
-        request.addfinalizer(lambda: users.user_drop({"userName": user}))
+        register_cleanup(users.user_drop, {"userName": user})
         rsp = roles.role_create({"roleName": role})
         assert rsp["code"] == 0, rsp
-        request.addfinalizer(lambda: roles.role_drop({"roleName": role}))
+        register_cleanup(roles.role_drop, {"roleName": role})
         grant = {
             "roleName": role,
             "objectType": "Collection",
@@ -598,11 +614,11 @@ class TestExecuteDQLRBAC:
         }
         rsp = roles.role_grant(grant)
         assert rsp["code"] == 0, rsp
-        request.addfinalizer(lambda: roles.role_revoke(grant))
+        register_cleanup(roles.role_revoke, grant)
         binding = {"userName": user, "roleName": role}
         rsp = users.user_grant(binding)
         assert rsp["code"] == 0, rsp
-        request.addfinalizer(lambda: users.user_revoke(binding))
+        register_cleanup(users.user_revoke, binding)
 
         allowed = search_request(shared, dbName="default")
         limited = search_request(shared, dbName="default", limit=1)
@@ -618,5 +634,4 @@ class TestExecuteDQLRBAC:
                 rejected = results.pop(position)
                 assert rejected["code"] == PRIVILEGE_NOT_PERMITTED, rejected
                 assert_two_vector_hits(results[0], BASE_ID)
-                assert results[1]["search"]["topks"] == [1, 1]
-                assert [int(hit["id"]) for hit in results[1]["search"]["data"]] == [BASE_ID, BASE_ID + 1]
+                assert_hits(results[1]["search"], BASE_ID, [0, 1], [1, 1], [1, 1])

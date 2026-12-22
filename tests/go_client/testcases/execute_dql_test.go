@@ -401,6 +401,15 @@ func requireExecuteDQLTopOne(t *testing.T, item *milvuspb.DQLResult, ids ...int6
 	require.Equal(t, slices.Repeat([]float32{1}, len(ids)), data.GetScores())
 }
 
+func requireExecuteDQLSuccess(t *testing.T, response *milvuspb.ExecuteDQLResponse, err error, count int) {
+	t.Helper()
+	require.NoError(t, err)
+	// merr.Error alone treats a missing status as success.
+	require.NotNil(t, response.GetStatus())
+	require.NoError(t, merr.Error(response.GetStatus()))
+	require.Len(t, response.GetResults(), count)
+}
+
 // Exercise inputs that the public SDK normalizes or rejects before dispatch.
 func TestExecuteDQLSearchInputIsolation(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
@@ -446,6 +455,22 @@ func TestExecuteDQLSearchInputIsolation(t *testing.T) {
 			require.Empty(t, resp.GetResults())
 		}
 	})
+	checkInvalid := func(t *testing.T, search *milvuspb.SearchRequest, keywords ...string) {
+		t.Helper()
+		resp, err := service.ExecuteDQL(ctx, &milvuspb.ExecuteDQLRequest{
+			Requests: executeDQLSearchRequests(valid, search, reverse),
+		})
+		requireExecuteDQLSuccess(t, resp, err, 3)
+		requireExecuteDQLTopOne(t, resp.Results[0], 10)
+		requireExecuteDQLTopOne(t, resp.Results[2], 11, 10)
+		failed := resp.Results[1]
+		require.ErrorIs(t, merr.Error(failed.GetStatus()), merr.ErrParameterInvalid)
+		reason := strings.ToLower(failed.GetStatus().GetReason())
+		for _, keyword := range keywords {
+			require.Contains(t, reason, keyword)
+		}
+		require.Nil(t, failed.GetResult())
+	}
 	badNQ := proto.CloneOf(valid)
 	badNQ.Nq = 2
 	negative := proto.CloneOf(valid)
@@ -470,20 +495,7 @@ func TestExecuteDQLSearchInputIsolation(t *testing.T) {
 		{"nested hybrid search", nested, []string{"ordinary search"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			resp, err := service.ExecuteDQL(ctx, &milvuspb.ExecuteDQLRequest{
-				Requests: executeDQLSearchRequests(valid, tc.search, reverse),
-			})
-			require.NoError(t, merr.CheckRPCCall(resp, err))
-			require.Len(t, resp.Results, 3)
-			requireExecuteDQLTopOne(t, resp.Results[0], 10)
-			requireExecuteDQLTopOne(t, resp.Results[2], 11, 10)
-			failed := resp.Results[1]
-			require.ErrorIs(t, merr.Error(failed.GetStatus()), merr.ErrParameterInvalid)
-			reason := strings.ToLower(failed.GetStatus().GetReason())
-			for _, keyword := range tc.keywords {
-				require.Contains(t, reason, keyword)
-			}
-			require.Nil(t, failed.GetResult())
+			checkInvalid(t, tc.search, tc.keywords...)
 		})
 	}
 	t.Run("unsupported namespace", func(t *testing.T) {
@@ -491,33 +503,26 @@ func TestExecuteDQLSearchInputIsolation(t *testing.T) {
 			search.Namespace = proto.String("unsupported")
 			native, err := service.Search(ctx, search)
 			require.NoError(t, err)
-			require.ErrorContains(t, merr.Error(native.GetStatus()), "namespace is not supported")
-			resp, err := service.ExecuteDQL(ctx, &milvuspb.ExecuteDQLRequest{
-				Requests: executeDQLSearchRequests(valid, search, reverse),
-			})
-			require.NoError(t, merr.CheckRPCCall(resp, err))
-			require.Len(t, resp.Results, 3)
-			requireExecuteDQLTopOne(t, resp.Results[0], 10)
-			requireExecuteDQLTopOne(t, resp.Results[2], 11, 10)
-			require.ErrorContains(t, merr.Error(resp.Results[1].GetStatus()), "namespace is not supported")
-			require.Nil(t, resp.Results[1].GetResult())
+			require.ErrorIs(t, merr.Error(native.GetStatus()), merr.ErrParameterInvalid)
+			require.Contains(t, native.GetStatus().GetReason(), "namespace is not supported")
+			checkInvalid(t, search, "namespace is not supported")
 		}
 	})
 	t.Run("client receive limit is a transport error", func(t *testing.T) {
 		req := &milvuspb.ExecuteDQLRequest{Requests: executeDQLSearchRequests(valid, reverse)}
-		full, err := service.ExecuteDQL(ctx, req)
-		require.NoError(t, merr.CheckRPCCall(full, err))
-		require.Len(t, full.Results, 2)
-		requireExecuteDQLTopOne(t, full.Results[0], 10)
-		requireExecuteDQLTopOne(t, full.Results[1], 11, 10)
-		require.Greater(t, proto.Size(full), 64)
-		short, err := service.ExecuteDQL(ctx, req, grpc.MaxCallRecvMsgSize(64))
+		checkFull := func() {
+			t.Helper()
+			full, err := service.ExecuteDQL(ctx, req, client.WithRetryDisabled())
+			requireExecuteDQLSuccess(t, full, err, 2)
+			requireExecuteDQLTopOne(t, full.Results[0], 10)
+			requireExecuteDQLTopOne(t, full.Results[1], 11, 10)
+			require.Greater(t, proto.Size(full), 64)
+		}
+		checkFull()
+		short, err := service.ExecuteDQL(ctx, req, grpc.MaxCallRecvMsgSize(64), client.WithRetryDisabled())
 		require.Equal(t, codes.ResourceExhausted, status.Code(err))
+		require.Contains(t, status.Convert(err).Message(), "received message larger than max")
 		require.Nil(t, short)
-		again, err := service.ExecuteDQL(ctx, req)
-		require.NoError(t, merr.CheckRPCCall(again, err))
-		require.Len(t, again.Results, 2)
-		requireExecuteDQLTopOne(t, again.Results[0], 10)
-		requireExecuteDQLTopOne(t, again.Results[1], 11, 10)
+		checkFull()
 	})
 }
