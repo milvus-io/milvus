@@ -20,16 +20,17 @@
 // CMake option. This gate never fabricates a cancellation error.
 #include <algorithm>
 #include <atomic>
-#include <cstdint>
-#include <utility>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <thread>
+#include <utility>
 
 #include "common/EasyAssert.h"
 
@@ -99,7 +100,15 @@ class ComputeCheckpoint {
                 Event("canceled", true);
                 return;
             }
-            if (std::filesystem::exists(prefix_ + ".release")) {
+            std::error_code ec;
+            const bool released =
+                std::filesystem::exists(prefix_ + ".release", ec);
+            if (ec) {
+                ThrowInfo(ErrorCode::FileReadFailed,
+                          "Cannot inspect T14 release marker: {}",
+                          ec.message());
+            }
+            if (released) {
                 Event("released", false);
                 return;
             }
@@ -149,7 +158,15 @@ class ComputeCheckpoint {
         if (!out)
             ThrowInfo(ErrorCode::FileWriteFailed,
                       "Cannot flush T14 native evidence");
-        std::filesystem::rename(temporary, path);
+        std::error_code ec;
+        std::filesystem::rename(temporary, path, ec);
+        if (ec) {
+            std::error_code ignored;
+            std::filesystem::remove(temporary, ignored);
+            ThrowInfo(ErrorCode::FileWriteFailed,
+                      "Cannot publish T14 native evidence: {}",
+                      ec.message());
+        }
     }
     std::string trace_, prefix_;
     int64_t nq_, segment_;

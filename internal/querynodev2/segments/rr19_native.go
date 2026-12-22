@@ -102,7 +102,7 @@ func instrumentNative(ctx context.Context, col, seg, nq int64, state string, fil
 		rrcontrol.Event("t14-start", event)
 		waitErr := rrcontrol.Wait(ctx, "t14.release")
 		var releasedAt, canceledAt any
-		waitCanceled := waitErr != nil && errors.Is(ctx.Err(), context.Canceled)
+		waitCanceled := isCallerCancellation(waitErr)
 		if waitErr == nil {
 			releasedAt = rrcontrol.Stamp()
 		} else if waitCanceled {
@@ -141,13 +141,10 @@ func instrumentNative(ctx context.Context, col, seg, nq int64, state string, fil
 		defer close(joined)
 		select {
 		case <-ctx.Done():
-			if errors.Is(ctx.Err(), context.Canceled) {
-				canceledAt = rrcontrol.Stamp()
-			}
 		case <-stopped:
-			if errors.Is(ctx.Err(), context.Canceled) {
-				canceledAt = rrcontrol.Stamp()
-			}
+		}
+		if isCallerCancellation(context.Cause(ctx)) {
+			canceledAt = rrcontrol.Stamp()
 		}
 	}()
 	return ctx, func(err error) {
@@ -167,6 +164,11 @@ func instrumentNative(ctx context.Context, col, seg, nq int64, state string, fil
 	}, nil
 }
 
+// A scheduler shutdown also sets ctx.Err() to context.Canceled.
+func isCallerCancellation(cause error) bool {
+	return errors.Is(cause, context.Canceled)
+}
+
 func nativeCanceled(ctx context.Context, err error) bool {
-	return errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, merr.ErrSegcoreFollyCancel)
+	return isCallerCancellation(context.Cause(ctx)) && errors.Is(err, merr.ErrSegcoreFollyCancel)
 }
