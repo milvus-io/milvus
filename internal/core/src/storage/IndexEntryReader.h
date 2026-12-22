@@ -89,14 +89,10 @@ class IndexEntryReader {
         const std::vector<std::pair<std::string, std::string>>& paths,
         io::Priority priority = io::Priority::MIDDLE);
 
-    // Sequential operations may reuse parsed directory/metadata with a fresh
-    // cancellation token and priority. Never change these during an active read.
+    // Snapshot scheduling metadata without retaining the caller. The token also
+    // includes coroutine cancellation. Rebind only between sequential reads.
     void
-    SetLoadContext(ThreadPoolPriority priority,
-                   folly::CancellationToken token) {
-        priority_ = priority;
-        cancellation_token_ = std::move(token);
-    }
+    SetLoadContext(const OpContext* context, folly::CancellationToken token);
 
     Entry
     ReadEntry(const std::string& name);
@@ -193,6 +189,15 @@ class IndexEntryReader {
         const std::function<void(const uint8_t* data, size_t len)>&
             slice_consumer);
 
+    folly::coro::Task<void>
+    ReadOrderedEntryStream(
+        size_t num_slices,
+        uint32_t expected_crc,
+        const std::string& crc_error_context,
+        const std::function<void(const uint8_t*, size_t)>& slice_consumer,
+        const std::function<size_t(size_t)>& slice_transient_bytes,
+        const std::function<std::vector<uint8_t>(size_t)>& load_slice) const;
+
     void
     VerifyCrc32c(uint32_t expected,
                  const uint8_t* data,
@@ -268,6 +273,8 @@ class IndexEntryReader {
     int64_t file_size_ = 0;
     int64_t collection_id_ = 0;
     ThreadPoolPriority priority_ = ThreadPoolPriority::HIGH;
+    LoadSchedulingPriority admission_priority_ = LoadSchedulingPriority::High;
+    uint64_t sequence_id_ = 0;
     folly::CancellationToken cancellation_token_;
 
     std::optional<IndexFileEncryption> encryption_;

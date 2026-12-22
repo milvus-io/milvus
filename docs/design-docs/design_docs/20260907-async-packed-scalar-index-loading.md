@@ -92,8 +92,11 @@ internal index. `LoadUnifiedAsync` is a private implementation of `LoadUnified`.
 
 ![Packed scalar index architecture](../assets/graphs/async-packed-scalar-index/packed-architecture.svg)
 
-The synchronous path keeps `IndexEntryReader` and its HIGH/LOW scheduling. The
-async path uses `AsyncIndexEntryReader` for both directory and entry reads. Both
+The synchronous path keeps `IndexEntryReader` and its HIGH/LOW worker pools.
+Queued stream slices use the operation's Urgent, High or Low admission class
+and sequence ID. The reader copies these values and the merged cancellation
+token for each load and clears them before reuse. The async path uses
+`AsyncIndexEntryReader` for both directory and entry reads. Both
 readers reuse pure footer validation and directory parsing in `IndexEntryFormat`,
 which directly constructs `IndexEntryDirectory` during `Open`. Each `EntryMeta`
 describes a source entry, including absolute file offsets, plaintext sizes,

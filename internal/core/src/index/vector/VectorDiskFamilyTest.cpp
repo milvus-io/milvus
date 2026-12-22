@@ -43,6 +43,7 @@
 #include "arrow/filesystem/localfs.h"
 #include "cachinglayer/Metrics.h"
 #include "folly/ScopeGuard.h"
+#include "folly/coro/BlockingWait.h"
 #include "knowhere/index/index_factory.h"
 #include "common/Utils.h"
 #include "common/OpContext.h"
@@ -51,11 +52,13 @@
 #include "index/contracts/Registry.h"
 #include "index/contracts/build/VectorBuildInput.h"
 #include "index/contracts/query/IVectorReader.h"
+#include "index/test_utils/TestArtifactIO.h"
 #include "index/vector/KnowhereEngine.h"
 #include "index/vector/VectorDiskBuildFileManager.h"
 #include "index/vector/VectorDiskArtifact.h"
 #include "index/vector/VectorDiskBuilder.h"
 #include "index/vector/VectorIndexValidDataUtils.h"
+#include "index/vector/VectorMemLoader.h"
 #include "indexbuilder/VectorDiskBuildMaterializer.h"
 #include "knowhere/index/index_factory.h"
 #include "knowhere/comp/index_param.h"
@@ -74,7 +77,7 @@ namespace milvus::index::test {
 namespace {
 
 // Exercise the native Serialize boundary without building a real ANN index.
-class SerializationTestNode final : public knowhere::IndexNode {
+class SerializationTestNode : public knowhere::IndexNode {
  public:
     explicit SerializationTestNode(std::function<knowhere::Status()> serialize)
         : serialize_(std::move(serialize)) {
@@ -117,12 +120,14 @@ class SerializationTestNode final : public knowhere::IndexNode {
     }
     knowhere::Status
     Deserialize(const knowhere::BinarySet&,
-                std::shared_ptr<knowhere::Config>) override {
+                std::shared_ptr<knowhere::Config>,
+                milvus::OpContext*) override {
         throw std::logic_error("unexpected Deserialize");
     }
     knowhere::Status
     DeserializeFromFile(const std::string&,
-                        std::shared_ptr<knowhere::Config>) override {
+                        std::shared_ptr<knowhere::Config>,
+                        milvus::OpContext*) override {
         throw std::logic_error("unexpected DeserializeFromFile");
     }
     std::unique_ptr<knowhere::BaseConfig>
@@ -762,6 +767,99 @@ TEST(VectorDiskFileManagerTest, MetadataCannotConvertLegacyFilesToRaw) {
         manager->AddFileMeta({path, std::filesystem::file_size(path)}));
     EXPECT_EQ(manager->LocalFiles().front().transport,
               VectorDiskFileTransport::LegacySliced);
+}
+
+TEST(VectorLoadTest, KnowhereReceivesOperationForMemoryAndMmap) {
+    constexpr uint64_t sequence = 123456;
+    static std::optional<bool> received_async_load;
+    struct ContextConfig final : knowhere::BaseConfig {
+        CFG_BOOL enable_async_load;
+        ContextConfig() {
+            KNOWHERE_CONFIG_DECLARE_FIELD(enable_async_load)
+                .set_default(false)
+                .for_deserialize()
+                .for_deserialize_from_file();
+        }
+    };
+    class ContextNode final : public SerializationTestNode {
+     public:
+        ContextNode() : SerializationTestNode(nullptr) {
+        }
+        std::unique_ptr<knowhere::BaseConfig>
+        CreateConfig() const override {
+            return std::make_unique<ContextConfig>();
+        }
+        knowhere::Status
+        Deserialize(const knowhere::BinarySet&,
+                    std::shared_ptr<knowhere::Config> config,
+                    OpContext* ctx) override {
+            return CheckContext(*config, ctx);
+        }
+        knowhere::Status
+        DeserializeFromFile(const std::string&,
+                            std::shared_ptr<knowhere::Config> config,
+                            OpContext* ctx) override {
+            return CheckContext(*config, ctx);
+        }
+
+     private:
+        static knowhere::Status
+        CheckContext(const knowhere::Config& config, OpContext* ctx) {
+            received_async_load =
+                static_cast<const ContextConfig&>(config).enable_async_load;
+            EXPECT_NE(ctx, nullptr);
+            if (ctx) {
+                EXPECT_EQ(ctx->runtime_load_priority,
+                          LoadSchedulingPriority::Urgent);
+                EXPECT_EQ(ctx->sequence_id, uint64_t{sequence});
+                EXPECT_TRUE(ctx->cancellation_token.canBeCancelled());
+            }
+            return knowhere::Status::success;
+        }
+    };
+    constexpr auto type = "MILVUS_TEST_VECTOR_LOAD_CONTEXT";
+    static const auto& registration =
+        knowhere::IndexFactory::Instance().Register<knowhere::fp32>(
+            type,
+            [](const int32_t&, const knowhere::Object&)
+                -> knowhere::Index<knowhere::IndexNode> {
+                return knowhere::Index<ContextNode>::Create();
+            },
+            knowhere::feature::FLOAT32 | knowhere::feature::MMAP);
+    static_cast<void>(registration);
+    TestArtifactData data;
+    data.entries["payload"] = {1};
+    for (bool use_async : {false, true}) {
+        SCOPED_TRACE(use_async);
+        for (bool mmap : {false, true}) {
+            SCOPED_TRACE(mmap);
+            storage::LoadOptions options;
+            options.params = {
+                {"field_type", DataType::VECTOR_FLOAT},
+                {INDEX_TYPE, type},
+                {METRIC_TYPE, "L2"},
+                {DIM_KEY, 4},
+                {INDEX_ENGINE_VERSION,
+                 knowhere::Version::GetCurrentVersion().VersionNumber()}};
+            options.enable_mmap = mmap;
+            options.mmap_dir_path = "/tmp";
+            if (mmap) {
+                // The mode pinned by the source wins over stale index parameters.
+                options.params["enable_async_load"] = !use_async;
+            }
+            auto source = std::make_shared<TestArtifactSource>(
+                data, storage::Generation::V1V2);
+            auto loader = folly::coro::blockingWait(VectorMemLoader::Create(
+                LegacyIndexSource{source, use_async}, std::move(options)));
+            folly::CancellationSource cancel;
+            OpContext context(cancel.getToken(), sequence);
+            context.runtime_load_priority = LoadSchedulingPriority::Urgent;
+            received_async_load.reset();
+            auto index = loader->Load(&context, TestIndexCacheConfig());
+            EXPECT_EQ(index->CreateReader(&context)->Count(), 1);
+            EXPECT_EQ(received_async_load, use_async);
+        }
+    }
 }
 
 TEST(VectorDiskFamilyTest, SerializationRequiresMemoryOrFileOutput) {

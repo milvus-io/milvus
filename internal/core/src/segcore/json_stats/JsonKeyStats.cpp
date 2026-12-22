@@ -387,7 +387,7 @@ ReadJsonStatsParquetMetadata(
     token = folly::cancellation_token_merge(
         token, co_await folly::coro::co_current_cancellation_token);
     storage::ThrowIfCancelled(token, "prepare JSON stats footer");
-    storage::LoadAdmissionLease metadata_lease;
+    cachinglayer::LoadAdmissionLease metadata_lease;
     if (use_async) {
         metadata_lease =
             co_await storage::AcquireMetadataLoadSlotAsync(priority, token);
@@ -1775,7 +1775,7 @@ JsonKeyStats::LoadMetaFile(const std::string& remote_path, OpContext* ctx) {
                 ctx->cancellation_token);
         };
         folly::coro::blockingWait(folly::coro::co_withExecutor(
-            storage::ResolveLoadExecutor({}, ctx, priority), read()));
+            storage::ResolveLoadExecutor({}, ctx), read()));
     } else {
         content.resize(rcm_->Size(remote_path));
         rcm_->Read(remote_path, content.data(), content.size());
@@ -2049,7 +2049,7 @@ JsonKeyStats::LoadShreddingMeta(
             co_return std::move(result).value();
         };
         metadata = folly::coro::blockingWait(folly::coro::co_withExecutor(
-            storage::ResolveLoadExecutor({}, ctx, priority), inspect()));
+            storage::ResolveLoadExecutor({}, ctx), inspect()));
     } else {
         auto& pool = ThreadPools::GetExecutor(milvus::ThreadPoolPriority::HIGH);
         metadata.resize(files.size());
@@ -2120,8 +2120,7 @@ JsonKeyStats::LoadShreddingMeta(
         };
         if (*file_manager_context_.use_async_load) {
             folly::coro::blockingWait(folly::coro::co_withExecutor(
-                storage::ResolveLoadExecutor({}, ctx, priority),
-                read_layout()));
+                storage::ResolveLoadExecutor({}, ctx), read_layout()));
         } else {
             folly::coro::blockingWait(read_layout());
         }

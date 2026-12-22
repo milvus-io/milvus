@@ -16,7 +16,7 @@
 #include "folly/coro/WithCancellation.h"
 #include "storage/LoadScheduling.h"
 #include "storage/AsyncLoadExecutor.h"
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "segcore/storagev2translator/AsyncLoadPipeline.h"
 #include "storage/LoadConfig.h"
 #include "common/FastMem.h"
@@ -4724,8 +4724,7 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path,
     };
 
     const bool enable_async_load = storage::LoadAsyncReadEnabled();
-    const auto load_priority =
-        ResolveLoadPriority(op_ctx, load_info_.priority());
+    const auto load_priority = load_info_.priority();
     std::vector<folly::SemiFuture<
         std::unordered_map<FieldId, std::vector<FieldDataPtr>>>>
         load_group_futures;
@@ -5037,8 +5036,12 @@ SegmentGrowingImpl::LoadColumnGroup(
                                                      std::move(consume_cell),
                                                      std::move(options));
     } else {
-        auto& pool = ThreadPools::GetExecutor(milvus::ThreadPoolPriority::HIGH);
-        auto& admission = storage::LoadAdmissionController::GetInstance();
+        const auto admission_priority =
+            cachinglayer::LoadAdmissionController::ResolvePriority(
+                op_ctx, ToLoadSchedulingPriority(load_priority));
+        auto& pool =
+            ThreadPools::GetExecutor(PriorityForLoad(admission_priority));
+        auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
         auto read_batches = PlanCellLoadBatches(std::move(cells), window_bytes);
         std::vector<folly::SemiFuture<folly::Unit>> futures;
         futures.reserve(read_batches.size());
@@ -5051,11 +5054,11 @@ SegmentGrowingImpl::LoadColumnGroup(
         for (size_t i = 0; i < read_batches.size(); ++i) {
             CheckCancellation(
                 op_ctx, id_, "SegmentGrowingImpl::LoadColumnGroup()");
-            storage::LoadAdmissionLease lease;
+            cachinglayer::LoadAdmissionLease lease;
             try {
                 lease = folly::coro::blockingWait(admission.AcquireAsync(
                     {read_batches[i].batch_loading_overhead_bytes, 1},
-                    storage::LoadSchedulingPriority::High,
+                    admission_priority,
                     cancel_token,
                     sequence_id));
             } catch (const folly::OperationCancelled&) {
