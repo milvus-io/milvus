@@ -299,9 +299,9 @@ GroupChunkTranslator::cell_id_of(milvus::cachinglayer::uid_t uid) const {
 }
 
 CellSpec
-GroupChunkTranslator::cell_spec(int64_t cid) const {
+GroupChunkTranslator::BuildCellSpec(int64_t cid) const {
     auto [rg_start, rg_end] = meta_.get_row_group_range(cid);
-    auto [file_idx, local_off] = get_file_and_row_group_offset(rg_start);
+    auto [file_idx, local_off] = GetFileAndRowGroupOffset(rg_start);
     return {
         cid,
         file_idx,
@@ -322,7 +322,7 @@ GroupChunkTranslator::estimated_loading_usage(
                               has_array_field_,
                               use_mmap_,
                               std::nullopt,
-                              [this](auto cid) { return cell_spec(cid); });
+                              [this](auto cid) { return BuildCellSpec(cid); });
     const cachinglayer::ResourceUsage overhead{overhead_bytes,
                                                use_mmap_ ? cell_bytes : 0};
     return {use_mmap_ ? cachinglayer::ResourceUsage{0, cell_bytes}
@@ -339,7 +339,7 @@ GroupChunkTranslator::key() const {
 }
 
 std::pair<size_t, size_t>
-GroupChunkTranslator::get_file_and_row_group_offset(
+GroupChunkTranslator::GetFileAndRowGroupOffset(
     size_t global_row_group_idx) const {
     const auto end = std::upper_bound(file_row_group_prefix_sum_.begin(),
                                       file_row_group_prefix_sum_.end(),
@@ -356,8 +356,8 @@ GroupChunkTranslator::get_file_and_row_group_offset(
 }
 
 milvus::cachinglayer::cid_t
-GroupChunkTranslator::get_global_row_group_idx(size_t file_idx,
-                                               size_t row_group_idx) const {
+GroupChunkTranslator::GetGlobalRowGroupIdx(size_t file_idx,
+                                           size_t row_group_idx) const {
     AssertInfo(file_idx < file_row_group_prefix_sum_.size() - 1,
                fmt::format("[StorageV2] translator {} file_idx {} is out of "
                            "range. Total files: {}",
@@ -421,7 +421,7 @@ GroupChunkTranslator::get_cells_async(
     // Build CellSpec for each requested cid
     std::vector<milvus::segcore::CellSpec> cell_specs;
     cell_specs.reserve(cids.size());
-    for (auto cid : cids) cell_specs.push_back(cell_spec(cid));
+    for (auto cid : cids) cell_specs.push_back(BuildCellSpec(cid));
 
     // Submit cell-batch loading tasks
     // Preserve file_idx while preparing only files touched by this operation.
@@ -459,11 +459,10 @@ GroupChunkTranslator::get_cells_async(
         [this, priority, order, token = operation.cancellation_token](
             const std::vector<std::shared_ptr<arrow::Table>>& tables,
             int64_t cid) {
-            return load_group_chunk(
-                tables,
-                static_cast<milvus::cachinglayer::cid_t>(cid),
-                priority,
-                {token, order});
+            return LoadGroupChunk(tables,
+                                  static_cast<milvus::cachinglayer::cid_t>(cid),
+                                  priority,
+                                  {token, order});
         };
     auto loaded_batches = co_await milvus::segcore::LoadCellBatchesAsync(
         ctx,
@@ -510,7 +509,7 @@ GroupChunkTranslator::get_cells_async(
 }
 
 std::unique_ptr<milvus::GroupChunk>
-GroupChunkTranslator::load_group_chunk(
+GroupChunkTranslator::LoadGroupChunk(
     const std::vector<std::shared_ptr<arrow::Table>>& tables,
     const milvus::cachinglayer::cid_t cid,
     milvus::proto::common::LoadPriority priority,
@@ -571,7 +570,7 @@ GroupChunkTranslator::load_group_chunk(
 
     std::unordered_map<FieldId, std::shared_ptr<Chunk>> chunks;
     if (!use_mmap_) {
-        chunks = create_group_chunk(
+        chunks = CreateGroupChunk(
             field_ids, field_metas, array_vecs, mmap_populate_);
     } else {
         // Use a unique generation suffix to avoid file path collision when a
@@ -618,14 +617,14 @@ GroupChunkTranslator::load_group_chunk(
                       filepath.parent_path().string(),
                       mkdir_ec.message());
         }
-        chunks = create_group_chunk(field_ids,
-                                    field_metas,
-                                    array_vecs,
-                                    mmap_populate_,
-                                    filepath.string(),
-                                    priority,
-                                    writeback_mode_,
-                                    context);
+        chunks = CreateGroupChunk(field_ids,
+                                  field_metas,
+                                  array_vecs,
+                                  mmap_populate_,
+                                  filepath.string(),
+                                  priority,
+                                  writeback_mode_,
+                                  context);
     }
     return std::make_unique<milvus::GroupChunk>(std::move(chunks));
 }

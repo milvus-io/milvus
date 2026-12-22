@@ -184,7 +184,7 @@ TEST_P(VectorArrayChunkWriterParameterizedTest, BasicNoSlice) {
     arrow::ArrayVector vec{list_array};
 
     VectorArrayChunkWriter writer(dim(), data_type(), false);
-    auto [calculated_size, row_count] = writer.calculate_size(vec);
+    auto [calculated_size, row_count] = writer.CalculateSize(vec);
 
     // Expected size:
     // - 12 vectors * byte_width bytes for data
@@ -196,12 +196,12 @@ TEST_P(VectorArrayChunkWriterParameterizedTest, BasicNoSlice) {
     EXPECT_EQ(calculated_size, expected_data_size + expected_overhead);
     EXPECT_EQ(row_count, 5);
 
-    // Verify write_to_target works correctly
+    // Verify WriteToTarget works correctly
     auto target = std::make_shared<MemChunkTarget>(calculated_size);
-    writer.write_to_target(vec, target);
+    writer.WriteToTarget(vec, target);
 
     // Create chunk from target data
-    auto* data = target->release();
+    auto* data = target->Release();
     auto chunk = std::make_unique<VectorArrayChunk>(
         dim(), row_count, data, calculated_size, data_type(), nullptr, false);
     ASSERT_NE(chunk, nullptr);
@@ -236,7 +236,7 @@ TEST_P(VectorArrayChunkWriterParameterizedTest, SlicedListArray) {
     arrow::ArrayVector vec{sliced_array};
 
     VectorArrayChunkWriter writer(dim(), data_type(), false);
-    auto [calculated_size, row_count] = writer.calculate_size(vec);
+    auto [calculated_size, row_count] = writer.CalculateSize(vec);
 
     // Expected size with the fix:
     // - 8 vectors * byte_width bytes for data
@@ -248,12 +248,12 @@ TEST_P(VectorArrayChunkWriterParameterizedTest, SlicedListArray) {
     EXPECT_EQ(calculated_size, expected_data_size + expected_overhead);
     EXPECT_EQ(row_count, 4);
 
-    // Verify write_to_target completes successfully and matches calculated size
+    // Verify WriteToTarget completes successfully and matches calculated size
     auto target = std::make_shared<MemChunkTarget>(calculated_size);
-    writer.write_to_target(vec, target);
+    writer.WriteToTarget(vec, target);
 
     // Create chunk from target data
-    auto* data = target->release();
+    auto* data = target->Release();
     auto chunk = std::make_unique<VectorArrayChunk>(
         dim(), row_count, data, calculated_size, data_type(), nullptr, false);
     ASSERT_NE(chunk, nullptr);
@@ -290,7 +290,7 @@ TEST_P(VectorArrayChunkWriterParameterizedTest, MultipleSlicedArrays) {
     arrow::ArrayVector vec{sliced1, sliced2};
 
     VectorArrayChunkWriter writer(dim(), data_type(), false);
-    auto [calculated_size, row_count] = writer.calculate_size(vec);
+    auto [calculated_size, row_count] = writer.CalculateSize(vec);
 
     int expected_data_size = expected_vectors * byte_width();
     int expected_overhead = sizeof(uint32_t) * (expected_rows * 2 + 1) +
@@ -298,12 +298,12 @@ TEST_P(VectorArrayChunkWriterParameterizedTest, MultipleSlicedArrays) {
     EXPECT_EQ(calculated_size, expected_data_size + expected_overhead);
     EXPECT_EQ(row_count, expected_rows);
 
-    // Verify write_to_target completes successfully
+    // Verify WriteToTarget completes successfully
     auto target = std::make_shared<MemChunkTarget>(calculated_size);
-    writer.write_to_target(vec, target);
+    writer.WriteToTarget(vec, target);
 
     // Create chunk from target data
-    auto* data = target->release();
+    auto* data = target->Release();
     auto chunk = std::make_unique<VectorArrayChunk>(
         dim(), row_count, data, calculated_size, data_type(), nullptr, false);
     ASSERT_NE(chunk, nullptr);
@@ -325,7 +325,7 @@ TEST_P(VectorArrayChunkWriterParameterizedTest, SliceFromBeginning) {
     arrow::ArrayVector vec{sliced};
 
     VectorArrayChunkWriter writer(dim(), data_type(), false);
-    auto [calculated_size, row_count] = writer.calculate_size(vec);
+    auto [calculated_size, row_count] = writer.CalculateSize(vec);
 
     int expected_data_size = 5 * byte_width();
     int expected_overhead =
@@ -349,7 +349,7 @@ TEST_P(VectorArrayChunkWriterParameterizedTest, SliceToEnd) {
     arrow::ArrayVector vec{sliced};
 
     VectorArrayChunkWriter writer(dim(), data_type(), false);
-    auto [calculated_size, row_count] = writer.calculate_size(vec);
+    auto [calculated_size, row_count] = writer.CalculateSize(vec);
 
     int expected_data_size = 6 * byte_width();
     int expected_overhead =
@@ -358,7 +358,7 @@ TEST_P(VectorArrayChunkWriterParameterizedTest, SliceToEnd) {
     EXPECT_EQ(row_count, 2);
 }
 
-// Test that calculate_size and write_to_target produce consistent results
+// Test that CalculateSize and WriteToTarget produce consistent results
 TEST_P(VectorArrayChunkWriterParameterizedTest, SizeConsistencyWithSlice) {
     // Use dim() from parameter, but for consistency test use a fixed dim=8
     // to match the original test's vectors_per_row expectations
@@ -388,16 +388,16 @@ TEST_P(VectorArrayChunkWriterParameterizedTest, SizeConsistencyWithSlice) {
         arrow::ArrayVector vec{sliced};
 
         VectorArrayChunkWriter writer(test_dim, data_type(), false);
-        auto [calculated_size, row_count] = writer.calculate_size(vec);
+        auto [calculated_size, row_count] = writer.CalculateSize(vec);
         EXPECT_EQ(row_count, length);
 
         // Write and verify the chunk was created successfully
-        // This implicitly tests that calculate_size matches the actual write
+        // This implicitly tests that CalculateSize matches the actual write
         auto target = std::make_shared<MemChunkTarget>(calculated_size);
-        writer.write_to_target(vec, target);
+        writer.WriteToTarget(vec, target);
 
         // Create chunk from target data
-        auto* data = target->release();
+        auto* data = target->Release();
         auto chunk = std::make_unique<VectorArrayChunk>(test_dim,
                                                         row_count,
                                                         data,
@@ -420,7 +420,7 @@ TEST(VectorArrayChunkWriterTest, NullableRowsRoundTripThroughChunkViews) {
 
     arrow::ArrayVector vec{list_array};
     VectorArrayChunkWriter writer(dim, DataType::VECTOR_FLOAT, true);
-    auto [calculated_size, row_count] = writer.calculate_size(vec);
+    auto [calculated_size, row_count] = writer.CalculateSize(vec);
 
     const int expected_vectors = 3;
     const int expected_size =
@@ -430,9 +430,9 @@ TEST(VectorArrayChunkWriterTest, NullableRowsRoundTripThroughChunkViews) {
     EXPECT_EQ(row_count, 4);
 
     auto target = std::make_shared<MemChunkTarget>(calculated_size);
-    writer.write_to_target(vec, target);
+    writer.WriteToTarget(vec, target);
 
-    auto* data = target->release();
+    auto* data = target->Release();
     VectorArrayChunk chunk(dim,
                            row_count,
                            data,
@@ -487,12 +487,12 @@ TEST(VectorArrayChunkWriterTest, ElementNullableCompactBinaryList) {
 
     VectorArrayChunkWriter writer(
         dim, DataType::VECTOR_FLOAT, true, true, "profile[embeddings]");
-    auto [size, rows] = writer.calculate_size({array});
+    auto [size, rows] = writer.CalculateSize({array});
     auto target = std::make_shared<MemChunkTarget>(size);
-    writer.write_to_target({array}, target);
+    writer.WriteToTarget({array}, target);
     VectorArrayChunk chunk(dim,
                            rows,
-                           target->release(),
+                           target->Release(),
                            size,
                            DataType::VECTOR_FLOAT,
                            nullptr,
@@ -561,11 +561,11 @@ TEST(VectorArrayChunkWriterTest, ElementNullableBinaryListMmap) {
             std::chrono::steady_clock::now().time_since_epoch().count());
     {
         auto buffer =
-            milvus::create_chunk_buffer(field_meta, {array}, true, file_path);
+            milvus::CreateChunkBuffer(field_meta, {array}, true, file_path);
         ASSERT_NE(buffer.guard, nullptr);
         EXPECT_TRUE(buffer.guard->is_file_backed());
         EXPECT_TRUE(std::filesystem::exists(file_path));
-        auto owned_chunk = milvus::make_chunk_from_buffer(field_meta, buffer);
+        auto owned_chunk = milvus::MakeChunkFromBuffer(field_meta, buffer);
         auto* chunk = dynamic_cast<VectorArrayChunk*>(owned_chunk.get());
         ASSERT_NE(chunk, nullptr);
         ASSERT_EQ(chunk->RowNums(), 5);
@@ -631,10 +631,10 @@ TEST(VectorArrayChunkWriterTest, RejectsWrongElementTypeAndWidth) {
     ASSERT_TRUE(builder.Finish(&array).ok());
     VectorArrayChunkWriter old_writer(
         2, DataType::VECTOR_FLOAT, false, false, "old");
-    EXPECT_ANY_THROW(old_writer.calculate_size({array}));
+    EXPECT_ANY_THROW(old_writer.CalculateSize({array}));
     VectorArrayChunkWriter new_writer(
         2, DataType::VECTOR_FLOAT, false, true, "new");
-    EXPECT_ANY_THROW(new_writer.calculate_size({array}));
+    EXPECT_ANY_THROW(new_writer.CalculateSize({array}));
 }
 
 // Instantiate parameterized tests for all vector types
@@ -667,7 +667,7 @@ TEST(ChunkWriterPlanTest, SlicedValiditySpansTwoWriteBlocks) {
     const auto path = TestLocalPath + "sliced_validity";
     MmapChunkTarget file(path, false, block + 2, storage::io::Priority::HIGH);
     bitmap.Write(file, 0);
-    const auto* bytes = reinterpret_cast<const uint8_t*>(file.release());
+    const auto* bytes = reinterpret_cast<const uint8_t*>(file.Release());
     // 0x96 rotated right by three, then three source bits and ten valid bits.
     EXPECT_EQ(bytes[0], 0xd2);
     EXPECT_EQ(bytes[block - 1], 0xd2);
@@ -705,20 +705,20 @@ TEST(ChunkWriterPlanTest, MatchesImmediateSerializationAcrossWriterTypes) {
         size_t views{0};
 
         void
-        write_view(const void* data, size_t size) override {
+        WriteView(const void* data, size_t size) override {
             ++views;
-            MmapChunkTarget::write_view(data, size);
+            MmapChunkTarget::WriteView(data, size);
         }
     };
     auto check = [&](std::shared_ptr<ChunkWriterBase> writer,
                      arrow::ArrayVector arrays,
                      bool single_array_payload = false) {
-        const auto [size, rows] = writer->calculate_size(arrays);
+        const auto [size, rows] = writer->CalculateSize(arrays);
         const auto cap = (size + 4095) & ~size_t{4095};
         auto memory = std::make_shared<MemChunkTarget>(cap, false);
-        writer->write_to_target(arrays, memory);
-        ASSERT_EQ(memory->tell(), size);
-        const std::string expected(memory->release(), size);
+        writer->WriteToTarget(arrays, memory);
+        ASSERT_EQ(memory->Tell(), size);
+        const std::string expected(memory->Release(), size);
         for (auto backend :
              {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
             AsyncFileIO::SetBackend(backend);
@@ -730,14 +730,14 @@ TEST(ChunkWriterPlanTest, MatchesImmediateSerializationAcrossWriterTypes) {
                     false,
                     cap,
                     io::Priority::LOW);
-                target->keep_alive(writer);
-                for (const auto& array : arrays) target->keep_alive(array);
-                writer->write_to_target(arrays, target);
+                target->KeepAlive(writer);
+                for (const auto& array : arrays) target->KeepAlive(array);
+                writer->WriteToTarget(arrays, target);
                 if (single_array_payload) {
                     EXPECT_EQ(target->views, 1);  // Only the serialized header.
                 }
-                EXPECT_EQ(target->tell(), size);
-                EXPECT_EQ(std::string(target->release(), size), expected);
+                EXPECT_EQ(target->Tell(), size);
+                EXPECT_EQ(std::string(target->Release(), size), expected);
             }
         }
     };
@@ -823,21 +823,21 @@ TEST(ChunkWriterPlanTest, MatchesImmediateSerializationAcrossWriterTypes) {
                   std::nullopt)};
     const std::vector<arrow::ArrayVector> columns{
         {numbers->Slice(1, 3)}, {booleans->Slice(1, 3)}, {binary->Slice(1, 3)}};
-    const auto memory_chunks = create_group_chunk(ids, metas, columns, false);
+    const auto memory_chunks = CreateGroupChunk(ids, metas, columns, false);
     const auto file_chunks =
-        create_group_chunk(ids,
-                           metas,
-                           columns,
-                           false,
-                           std::string(directory) + "/group",
-                           proto::common::LOW,
-                           MmapChunkWritebackMode::FdatasyncOnFinish);
+        CreateGroupChunk(ids,
+                         metas,
+                         columns,
+                         false,
+                         std::string(directory) + "/group",
+                         proto::common::LOW,
+                         MmapChunkWritebackMode::FdatasyncOnFinish);
     // Compare each column against a standalone chunk, so a shared group
     // offset bug cannot hide behind matching memory and file layouts.
     const auto* base = file_chunks.at(ids.front())->RawData();
     size_t offset = 0;
     for (size_t i = 0; i < ids.size(); ++i) {
-        const auto expected = create_chunk_buffer(metas[i], columns[i], false);
+        const auto expected = CreateChunkBuffer(metas[i], columns[i], false);
         const auto& actual = file_chunks.at(ids[i]);
         ASSERT_EQ(actual->RawData(), base + offset);
         for (const auto* chunk :

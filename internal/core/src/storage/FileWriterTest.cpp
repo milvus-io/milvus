@@ -275,8 +275,8 @@ TEST_F(FileWriterTest, MmapChunkTargetWithWriteback) {
                            MmapChunkWritebackMode::FdatasyncOnFinish);
 
     std::string test_data = "mmap writeback";
-    target.write_view(test_data.data(), test_data.size());
-    auto* data = target.release();
+    target.WriteView(test_data.data(), test_data.size());
+    auto* data = target.Release();
     ASSERT_NE(data, nullptr);
     EXPECT_EQ(std::string(data, test_data.size()), test_data);
     target.TransferOwnership();
@@ -296,7 +296,7 @@ TEST_F(FileWriterTest, MmapChunkTargetCleansUpFileWhenReleaseFails) {
                                io::Priority::LOW,
                                MmapChunkWritebackMode::FdatasyncOnFinish);
         ASSERT_TRUE(std::filesystem::exists(filename));
-        EXPECT_ANY_THROW(target.release());
+        EXPECT_ANY_THROW(target.Release());
     }
 
     EXPECT_FALSE(std::filesystem::exists(filename));

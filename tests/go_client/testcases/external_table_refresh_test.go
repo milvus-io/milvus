@@ -2043,7 +2043,7 @@ func runMultiTypeRefreshIndexLoadVerifyWithVectorFields(ctx context.Context, t *
 	// ---------------------------------------------------------------
 	// Step 12f: Array as OUTPUT field — regression for issue #48619
 	// Querying with array_int / array_str in output_fields used to crash
-	// segcore (SIGSEGV in ArrayChunkWriter::calculate_size) because the
+	// segcore (SIGSEGV in ArrayChunkWriter::CalculateSize) because the
 	// external chunk loader passed an arrow::ListArray where Milvus
 	// expected a BinaryArray of serialized ScalarFieldProto bytes.
 	// ---------------------------------------------------------------

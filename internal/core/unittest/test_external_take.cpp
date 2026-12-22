@@ -1086,7 +1086,7 @@ BuildExternalTextColumn(const FieldMeta& field_meta) {
 
     std::vector<std::unique_ptr<Chunk>> chunks;
     chunks.push_back(
-        create_chunk(field_meta, arrow::ArrayVector{std::move(array)}));
+        CreateChunk(field_meta, arrow::ArrayVector{std::move(array)}));
 
     auto translator = std::make_unique<TestChunkTranslator>(
         std::vector<int64_t>{3}, "", std::move(chunks));

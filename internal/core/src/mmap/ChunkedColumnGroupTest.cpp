@@ -72,8 +72,8 @@ create_chunk_int64(const FixedVector<int64_t>& data) {
                          DataType::INT64,
                          false,
                          std::nullopt);
-    arrow::ArrayVector array_vec = read_single_column_batches(rb_reader);
-    return create_chunk(field_meta, array_vec);
+    arrow::ArrayVector array_vec = ReadSingleColumnBatches(rb_reader);
+    return CreateChunk(field_meta, array_vec);
 }
 
 // Helper function to create chunks for string data
@@ -108,8 +108,8 @@ create_chunk_string(const FixedVector<std::string>& data) {
                          DataType::STRING,
                          false,
                          std::nullopt);
-    arrow::ArrayVector array_vec = read_single_column_batches(rb_reader);
-    return create_chunk(field_meta, array_vec);
+    arrow::ArrayVector array_vec = ReadSingleColumnBatches(rb_reader);
+    return CreateChunk(field_meta, array_vec);
 }
 
 // Test fixture for chunk tests

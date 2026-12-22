@@ -66,11 +66,11 @@ class ChunkWriterBase {
     virtual ~ChunkWriterBase() = default;
 
     virtual std::pair<size_t, size_t>
-    calculate_size(const arrow::ArrayVector& data) = 0;
+    CalculateSize(const arrow::ArrayVector& data) = 0;
 
     virtual void
-    write_to_target(const arrow::ArrayVector& array_vec,
-                    const std::shared_ptr<ChunkTarget>& target) = 0;
+    WriteToTarget(const arrow::ArrayVector& array_vec,
+                  const std::shared_ptr<ChunkTarget>& target) = 0;
 
  protected:
     void
@@ -88,7 +88,7 @@ class ChunkWriter final : public ChunkWriterBase {
     }
 
     std::pair<size_t, size_t>
-    calculate_size(const arrow::ArrayVector& array_vec) override {
+    CalculateSize(const arrow::ArrayVector& array_vec) override {
         size_t size = 0;
         size_t row_nums = 0;
         for (const auto& data : array_vec) {
@@ -104,8 +104,8 @@ class ChunkWriter final : public ChunkWriterBase {
     }
 
     void
-    write_to_target(const arrow::ArrayVector& array_vec,
-                    const std::shared_ptr<ChunkTarget>& target) override {
+    WriteToTarget(const arrow::ArrayVector& array_vec,
+                  const std::shared_ptr<ChunkTarget>& target) override {
         // Chunk layout:
         // 1. Null bitmap (if nullable_=true): Indicates which values are null
         // 2. Data values: Contiguous storage of data elements in the order:
@@ -115,7 +115,7 @@ class ChunkWriter final : public ChunkWriterBase {
         for (const auto& data : array_vec) {
             auto array = std::static_pointer_cast<ArrowType>(data);
             auto data_ptr = array->raw_values();
-            target->write_view(data_ptr, array->length() * dim_ * sizeof(T));
+            target->WriteView(data_ptr, array->length() * dim_ * sizeof(T));
         }
     }
 
@@ -132,7 +132,7 @@ class NullableVectorChunkWriter final : public ChunkWriterBase {
     }
 
     std::pair<size_t, size_t>
-    calculate_size(const arrow::ArrayVector& array_vec) override {
+    CalculateSize(const arrow::ArrayVector& array_vec) override {
         size_t size = 0;
         size_t row_nums = 0;
 
@@ -151,8 +151,8 @@ class NullableVectorChunkWriter final : public ChunkWriterBase {
     }
 
     void
-    write_to_target(const arrow::ArrayVector& array_vec,
-                    const std::shared_ptr<ChunkTarget>& target) override {
+    WriteToTarget(const arrow::ArrayVector& array_vec,
+                  const std::shared_ptr<ChunkTarget>& target) override {
         WriteValidity(array_vec, *target);
 
         for (const auto& data : array_vec) {
@@ -161,7 +161,7 @@ class NullableVectorChunkWriter final : public ChunkWriterBase {
             auto data_offset = binary_array->value_offset(0);
             auto data_ptr = binary_array->value_data()->data() + data_offset;
             int64_t valid_count = data->length() - binary_array->null_count();
-            target->write_view(data_ptr, valid_count * dim_ * sizeof(T));
+            target->WriteView(data_ptr, valid_count * dim_ * sizeof(T));
         }
     }
 
@@ -171,7 +171,7 @@ class NullableVectorChunkWriter final : public ChunkWriterBase {
 
 template <>
 inline void
-ChunkWriter<arrow::BooleanArray, bool>::write_to_target(
+ChunkWriter<arrow::BooleanArray, bool>::WriteToTarget(
     const arrow::ArrayVector& array_vec,
     const std::shared_ptr<ChunkTarget>& target) {
     WriteValidity(array_vec, *target);
@@ -179,7 +179,7 @@ ChunkWriter<arrow::BooleanArray, bool>::write_to_target(
     for (const auto& data : array_vec) {
         auto array = std::dynamic_pointer_cast<arrow::BooleanArray>(data);
         if (array->length() != 0) {
-            target->write_booleans(
+            target->WriteBooleans(
                 array->values()->data(), array->offset(), array->length());
         }
     }
@@ -190,16 +190,16 @@ class StringChunkWriter : public ChunkWriterBase {
     using ChunkWriterBase::ChunkWriterBase;
 
     std::pair<size_t, size_t>
-    calculate_size(const arrow::ArrayVector& array_vec) override;
+    CalculateSize(const arrow::ArrayVector& array_vec) override;
 
     void
-    write_to_target(const arrow::ArrayVector& array_vec,
-                    const std::shared_ptr<ChunkTarget>& target) override;
+    WriteToTarget(const arrow::ArrayVector& array_vec,
+                  const std::shared_ptr<ChunkTarget>& target) override;
 
  private:
     // Pre-computed absolute offsets (offsets_[i] = byte offset of row i from
     // chunk start, offsets_[row_nums_] = end offset). Populated in
-    // calculate_size, consumed in write_to_target together with borrowed Arrow
+    // CalculateSize, consumed in WriteToTarget together with borrowed Arrow
     // payload segments while the input array_vec is still alive.
     std::vector<uint32_t> offsets_;
     std::vector<std::pair<const uint8_t*, size_t>> payload_segments_;
@@ -210,11 +210,11 @@ class JSONChunkWriter : public ChunkWriterBase {
     using ChunkWriterBase::ChunkWriterBase;
 
     std::pair<size_t, size_t>
-    calculate_size(const arrow::ArrayVector& array_vec) override;
+    CalculateSize(const arrow::ArrayVector& array_vec) override;
 
     void
-    write_to_target(const arrow::ArrayVector& array_vec,
-                    const std::shared_ptr<ChunkTarget>& target) override;
+    WriteToTarget(const arrow::ArrayVector& array_vec,
+                  const std::shared_ptr<ChunkTarget>& target) override;
 
  private:
     // Same shape as StringChunkWriter::offsets_. No per-row simdjson padding
@@ -229,11 +229,11 @@ class GeometryChunkWriter : public ChunkWriterBase {
     using ChunkWriterBase::ChunkWriterBase;
 
     std::pair<size_t, size_t>
-    calculate_size(const arrow::ArrayVector& array_vec) override;
+    CalculateSize(const arrow::ArrayVector& array_vec) override;
 
     void
-    write_to_target(const arrow::ArrayVector& array_vec,
-                    const std::shared_ptr<ChunkTarget>& target) override;
+    WriteToTarget(const arrow::ArrayVector& array_vec,
+                  const std::shared_ptr<ChunkTarget>& target) override;
 
  private:
     std::vector<uint32_t> offsets_;
@@ -247,11 +247,11 @@ class ArrayChunkWriter : public ChunkWriterBase {
     }
 
     std::pair<size_t, size_t>
-    calculate_size(const arrow::ArrayVector& array_vec) override;
+    CalculateSize(const arrow::ArrayVector& array_vec) override;
 
     void
-    write_to_target(const arrow::ArrayVector& array_vec,
-                    const std::shared_ptr<ChunkTarget>& target) override;
+    WriteToTarget(const arrow::ArrayVector& array_vec,
+                  const std::shared_ptr<ChunkTarget>& target) override;
 
  private:
     friend class ChunkWritePlan;
@@ -261,11 +261,11 @@ class ArrayChunkWriter : public ChunkWriterBase {
     CopyPayload(size_t offset, std::span<uint8_t> output) const;
 
     const milvus::DataType element_type_;
-    // Parsed protobufs cached by calculate_size so write_to_target does not
+    // Parsed protobufs cached by CalculateSize so WriteToTarget does not
     // pay a second ScalarFieldProto parse per row.
     std::vector<Array> cached_arrays_;
     // Interleaved [off0, len0, off1, len1, ..., offN-1, lenN-1, offN] header.
-    // Populated by calculate_size so write_to_target can emit the whole
+    // Populated by CalculateSize so WriteToTarget can emit the whole
     // header in a single target->write call.
     std::vector<uint32_t> header_;
 };
@@ -277,11 +277,11 @@ class ColumnarArrayChunkWriter final : public ChunkWriterBase {
     ~ColumnarArrayChunkWriter() override;
 
     std::pair<size_t, size_t>
-    calculate_size(const arrow::ArrayVector& array_vec) override;
+    CalculateSize(const arrow::ArrayVector& array_vec) override;
 
     void
-    write_to_target(const arrow::ArrayVector& array_vec,
-                    const std::shared_ptr<ChunkTarget>& target) override;
+    WriteToTarget(const arrow::ArrayVector& array_vec,
+                  const std::shared_ptr<ChunkTarget>& target) override;
 
  private:
     struct Impl;
@@ -305,11 +305,11 @@ class VectorArrayChunkWriter : public ChunkWriterBase {
     }
 
     std::pair<size_t, size_t>
-    calculate_size(const arrow::ArrayVector& array_vec) override;
+    CalculateSize(const arrow::ArrayVector& array_vec) override;
 
     void
-    write_to_target(const arrow::ArrayVector& array_vec,
-                    const std::shared_ptr<ChunkTarget>& target) override;
+    WriteToTarget(const arrow::ArrayVector& array_vec,
+                  const std::shared_ptr<ChunkTarget>& target) override;
 
  private:
     const int64_t dim_;
@@ -326,11 +326,11 @@ class SparseFloatVectorChunkWriter : public ChunkWriterBase {
     using ChunkWriterBase::ChunkWriterBase;
 
     std::pair<size_t, size_t>
-    calculate_size(const arrow::ArrayVector& array_vec) override;
+    CalculateSize(const arrow::ArrayVector& array_vec) override;
 
     void
-    write_to_target(const arrow::ArrayVector& array_vec,
-                    const std::shared_ptr<ChunkTarget>& target) override;
+    WriteToTarget(const arrow::ArrayVector& array_vec,
+                  const std::shared_ptr<ChunkTarget>& target) override;
 
  private:
     std::vector<uint64_t> offsets_;
@@ -350,7 +350,7 @@ struct ChunkBuffer {
 // object yet. This is useful when multiple Chunk instances need to share
 // the same underlying memory.
 ChunkBuffer
-create_chunk_buffer(
+CreateChunkBuffer(
     const FieldMeta& field_meta,
     const arrow::ArrayVector& array_vec,
     bool mmap_populate = true,
@@ -364,12 +364,12 @@ create_chunk_buffer(
 // created from the same buffer will share the same underlying memory via
 // the shared ChunkMmapGuard in the buffer.
 std::unique_ptr<Chunk>
-make_chunk_from_buffer(const FieldMeta& field_meta,
-                       const ChunkBuffer& buffer,
-                       size_t row_nums_override = 0);
+MakeChunkFromBuffer(const FieldMeta& field_meta,
+                    const ChunkBuffer& buffer,
+                    size_t row_nums_override = 0);
 
 std::unique_ptr<Chunk>
-create_chunk(
+CreateChunk(
     const FieldMeta& field_meta,
     const arrow::ArrayVector& array_vec,
     bool mmap_populate = true,
@@ -380,7 +380,7 @@ create_chunk(
     const ChunkWriteContext& context = {});
 
 std::unordered_map<FieldId, std::shared_ptr<Chunk>>
-create_group_chunk(
+CreateGroupChunk(
     const std::vector<FieldId>& field_ids,
     const std::vector<FieldMeta>& field_metas,
     const std::vector<arrow::ArrayVector>& array_vec,
@@ -395,16 +395,16 @@ create_group_chunk(
 // on the file executor because Finish and mmap can still block.
 [[nodiscard]] folly::coro::Task<
     std::unordered_map<FieldId, std::shared_ptr<Chunk>>>
-create_group_chunk_async(const std::vector<FieldId>& field_ids,
-                         const std::vector<FieldMeta>& field_metas,
-                         const std::vector<arrow::ArrayVector>& array_vec,
-                         bool mmap_populate,
-                         std::string file_path,
-                         proto::common::LoadPriority load_priority,
-                         MmapChunkWritebackMode writeback_mode,
-                         ChunkWriteContext context);
+CreateGroupChunkAsync(const std::vector<FieldId>& field_ids,
+                      const std::vector<FieldMeta>& field_metas,
+                      const std::vector<arrow::ArrayVector>& array_vec,
+                      bool mmap_populate,
+                      std::string file_path,
+                      proto::common::LoadPriority load_priority,
+                      MmapChunkWritebackMode writeback_mode,
+                      ChunkWriteContext context);
 
 arrow::ArrayVector
-read_single_column_batches(std::shared_ptr<arrow::RecordBatchReader> reader);
+ReadSingleColumnBatches(std::shared_ptr<arrow::RecordBatchReader> reader);
 
 }  // namespace milvus

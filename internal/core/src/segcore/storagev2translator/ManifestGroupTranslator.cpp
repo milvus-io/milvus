@@ -658,7 +658,7 @@ ManifestGroupTranslator::cell_id_of(milvus::cachinglayer::uid_t uid) const {
 }
 
 CellSpec
-ManifestGroupTranslator::cell_spec(int64_t cid) const {
+ManifestGroupTranslator::BuildCellSpec(int64_t cid) const {
     const auto [start, end] = meta_.get_row_group_range(cid);
     return {
         cid,
@@ -681,7 +681,7 @@ ManifestGroupTranslator::estimated_loading_usage(
         use_mmap_,
         enable_async_load_ ? std::optional<size_t>(async_read_window_bytes_)
                            : std::nullopt,
-        [this](auto cid) { return cell_spec(cid); });
+        [this](auto cid) { return BuildCellSpec(cid); });
     const cachinglayer::ResourceUsage overhead{overhead_bytes,
                                                use_mmap_ ? cell_bytes : 0};
     return {use_mmap_ ? cachinglayer::ResourceUsage{0, cell_bytes}
@@ -728,17 +728,16 @@ ManifestGroupTranslator::get_cells_async(
     // Build CellSpec for each requested cid
     std::vector<milvus::segcore::CellSpec> cell_specs;
     cell_specs.reserve(cids.size());
-    for (auto cid : cids) cell_specs.push_back(cell_spec(cid));
+    for (auto cid : cids) cell_specs.push_back(BuildCellSpec(cid));
 
     if (enable_async_load_) {
-        co_return co_await get_cells_via_async_pipeline(ctx,
-                                                        std::move(cell_specs));
+        co_return co_await GetCellsViaAsyncPipeline(ctx, std::move(cell_specs));
     }
-    co_return co_await get_cells_legacy(ctx, cids, std::move(cell_specs));
+    co_return co_await GetCellsLegacy(ctx, cids, std::move(cell_specs));
 }
 
 folly::coro::Task<ManifestGroupTranslator::CellResults>
-ManifestGroupTranslator::get_cells_legacy(
+ManifestGroupTranslator::GetCellsLegacy(
     milvus::OpContext* ctx,
     const std::vector<milvus::cachinglayer::cid_t>& cids,
     std::vector<milvus::segcore::CellSpec> cell_specs) const {
@@ -762,10 +761,10 @@ ManifestGroupTranslator::get_cells_legacy(
             const std::vector<std::shared_ptr<arrow::Table>>& tables,
             const int64_t cid) {
             return folly::coro::blockingWait(
-                load_group_chunk(tables,
-                                 static_cast<milvus::cachinglayer::cid_t>(cid),
-                                 priority,
-                                 {token, order}));
+                LoadGroupChunk(tables,
+                               static_cast<milvus::cachinglayer::cid_t>(cid),
+                               priority,
+                               {token, order}));
         };
     auto loaded_batches = co_await milvus::segcore::LoadCellBatchesAsync(
         ctx,
@@ -813,7 +812,7 @@ ManifestGroupTranslator::get_cells_legacy(
 }
 
 folly::coro::Task<ManifestGroupTranslator::CellResults>
-ManifestGroupTranslator::get_cells_via_async_pipeline(
+ManifestGroupTranslator::GetCellsViaAsyncPipeline(
     milvus::OpContext* ctx,
     std::vector<milvus::segcore::CellSpec> cell_specs) const {
     const auto priority = ResolveLoadPriority(ctx, load_priority_);
@@ -840,11 +839,10 @@ ManifestGroupTranslator::get_cells_via_async_pipeline(
             const std::vector<std::shared_ptr<arrow::Table>>& tables,
             const int64_t cid,
             const folly::CancellationToken& token) {
-            return load_group_chunk(
-                tables,
-                static_cast<milvus::cachinglayer::cid_t>(cid),
-                priority,
-                {token, order, backend});
+            return LoadGroupChunk(tables,
+                                  static_cast<milvus::cachinglayer::cid_t>(cid),
+                                  priority,
+                                  {token, order, backend});
         };
     co_return co_await LoadCellsAsync(ctx,
                                       segment_id_,
@@ -855,7 +853,7 @@ ManifestGroupTranslator::get_cells_via_async_pipeline(
 }
 
 folly::coro::Task<std::unique_ptr<milvus::GroupChunk>>
-ManifestGroupTranslator::load_group_chunk(
+ManifestGroupTranslator::LoadGroupChunk(
     const std::vector<std::shared_ptr<arrow::Table>>& tables,
     const milvus::cachinglayer::cid_t cid,
     milvus::proto::common::LoadPriority priority,
@@ -968,14 +966,14 @@ ManifestGroupTranslator::load_group_chunk(
         }
         std::filesystem::create_directories(filepath.parent_path());
     }
-    auto chunks = co_await create_group_chunk_async(field_ids,
-                                                    field_metas,
-                                                    array_vecs,
-                                                    mmap_populate_,
-                                                    filepath.string(),
-                                                    priority,
-                                                    writeback_mode_,
-                                                    context);
+    auto chunks = co_await CreateGroupChunkAsync(field_ids,
+                                                 field_metas,
+                                                 array_vecs,
+                                                 mmap_populate_,
+                                                 filepath.string(),
+                                                 priority,
+                                                 writeback_mode_,
+                                                 context);
 
     co_return std::make_unique<milvus::GroupChunk>(std::move(chunks));
 }

@@ -1263,12 +1263,12 @@ TEST(ColumnarArrayChunk, WriterAndChunkShareOneContiguousBuffer) {
 
     ColumnarArrayChunkWriter writer(type);
     arrow::ArrayVector arrays{arrow_array};
-    const auto [size, row_count] = writer.calculate_size(arrays);
+    const auto [size, row_count] = writer.CalculateSize(arrays);
     const auto aligned_size = (size + ChunkTarget::ALIGNED_SIZE - 1) &
                               ~(ChunkTarget::ALIGNED_SIZE - 1);
     auto target = std::make_shared<MemChunkTarget>(aligned_size, true);
-    writer.write_to_target(arrays, target);
-    auto* data = target->release();
+    writer.WriteToTarget(arrays, target);
+    auto* data = target->Release();
     auto guard = std::make_shared<ChunkMmapGuard>(data, size, "");
     target->TransferOwnership();
     ColumnarArrayChunk array_chunk(
@@ -1407,13 +1407,13 @@ TEST(ColumnarArrayChunk, NativeScalarLeavesPreserveNullsAndSlicedOffsets) {
             EXPECT_TRUE(part->type()->field(0)->nullable());
         }
         ColumnarArrayChunkWriter writer(field.get_array_type_schema());
-        const auto [size, row_count] = writer.calculate_size(normalized);
+        const auto [size, row_count] = writer.CalculateSize(normalized);
         auto target = std::make_shared<MemChunkTarget>(
             (size + ChunkTarget::ALIGNED_SIZE - 1) &
                 ~(ChunkTarget::ALIGNED_SIZE - 1),
             true);
-        writer.write_to_target(normalized, target);
-        auto* data = target->release();
+        writer.WriteToTarget(normalized, target);
+        auto* data = target->Release();
         auto guard = std::make_shared<ChunkMmapGuard>(data, size, "");
         target->TransferOwnership();
         ColumnarArrayChunk chunk(
@@ -1455,7 +1455,7 @@ TEST(ColumnarArrayChunk, RoutingAndUnsupportedIndexInput) {
     std::shared_ptr<arrow::Array> array;
     ASSERT_TRUE(builder->Finish(&array).ok());
 
-    auto chunk = create_chunk(native, {array});
+    auto chunk = CreateChunk(native, {array});
     auto* columnar = dynamic_cast<ColumnarArrayChunk*>(chunk.get());
     ASSERT_NE(columnar, nullptr);
     EXPECT_FALSE(columnar->View(0).is_valid(0));
@@ -1476,7 +1476,7 @@ TEST(ColumnarArrayChunk, RoutingAndUnsupportedIndexInput) {
     ASSERT_TRUE(binary_builder.Append(row.SerializeAsString()).ok());
     std::shared_ptr<arrow::Array> binary;
     ASSERT_TRUE(binary_builder.Finish(&binary).ok());
-    EXPECT_NE(dynamic_cast<ArrayChunk*>(create_chunk(legacy, {binary}).get()),
+    EXPECT_NE(dynamic_cast<ArrayChunk*>(CreateChunk(legacy, {binary}).get()),
               nullptr);
 }
 
@@ -1499,7 +1499,7 @@ TEST(ColumnarArrayChunk, CanonicalizesLargeListAndRejectsNonemptyNullList) {
     ASSERT_TRUE(large.AppendNull().ok());
     std::shared_ptr<arrow::Array> large_array;
     ASSERT_TRUE(large.Finish(&large_array).ok());
-    auto chunk = create_chunk(field, {large_array});
+    auto chunk = CreateChunk(field, {large_array});
     auto* columnar = dynamic_cast<ColumnarArrayChunk*>(chunk.get());
     ASSERT_NE(columnar, nullptr);
     auto expected = IntArrayRow({-7, 0});
@@ -1521,7 +1521,7 @@ TEST(ColumnarArrayChunk, CanonicalizesLargeListAndRejectsNonemptyNullList) {
         child,
         arrow::Buffer::FromString(std::string(1, '\0')),
         1);
-    EXPECT_ANY_THROW(create_chunk(field, {malformed}));
+    EXPECT_ANY_THROW(CreateChunk(field, {malformed}));
 }
 
 TEST(ColumnarArrayChunk, SealedFactoriesUseRecursiveChunk) {
@@ -1558,7 +1558,7 @@ TEST(ColumnarArrayChunk, SealedFactoriesUseRecursiveChunk) {
     ASSERT_TRUE(builder.Finish(&arrow_array).ok());
     arrow::ArrayVector arrays{arrow_array};
 
-    auto chunk = create_chunk(field_meta, arrays);
+    auto chunk = CreateChunk(field_meta, arrays);
     auto* array_chunk = dynamic_cast<ColumnarArrayChunk*>(chunk.get());
     ASSERT_NE(array_chunk, nullptr);
     AssertProtoEqual(row0, array_chunk->output_data(0));
@@ -1605,8 +1605,7 @@ TEST(ColumnarArrayChunk, SealedFactoriesUseRecursiveChunk) {
     std::vector<FieldId> field_ids{field_id};
     std::vector<FieldMeta> field_metas{field_meta};
     std::vector<arrow::ArrayVector> column_arrays{arrays};
-    auto group_chunks =
-        create_group_chunk(field_ids, field_metas, column_arrays);
+    auto group_chunks = CreateGroupChunk(field_ids, field_metas, column_arrays);
     auto group_chunk = std::dynamic_pointer_cast<ColumnarArrayChunk>(
         group_chunks.at(field_id));
     ASSERT_NE(group_chunk, nullptr);
@@ -1667,7 +1666,7 @@ TEST(ColumnarArrayChunk, SealedStructElementOffsetsUseRecursiveRootOffsets) {
     std::shared_ptr<arrow::Array> arrow_array;
     ASSERT_TRUE(builder.Finish(&arrow_array).ok());
 
-    auto chunk = create_chunk(field_meta, arrow::ArrayVector{arrow_array});
+    auto chunk = CreateChunk(field_meta, arrow::ArrayVector{arrow_array});
     ASSERT_NE(dynamic_cast<ColumnarArrayChunk*>(chunk.get()), nullptr);
 
     std::unordered_map<FieldId, std::shared_ptr<Chunk>> fields;
@@ -1748,7 +1747,7 @@ TEST(ColumnarArrayChunk, StructOffsetsBuildPropagatesContextAndReadFailures) {
     std::unordered_map<FieldId, std::shared_ptr<Chunk>> fields;
     fields.emplace(
         field_id,
-        std::shared_ptr<Chunk>(create_chunk(field_meta, {arrow_array})));
+        std::shared_ptr<Chunk>(CreateChunk(field_meta, {arrow_array})));
     std::vector<std::unique_ptr<GroupChunk>> chunks;
     chunks.push_back(std::make_unique<GroupChunk>(std::move(fields)));
     int opens = 0;
@@ -1801,7 +1800,7 @@ TEST(ColumnarArrayChunk, StructOffsetsBuildPropagatesContextAndReadFailures) {
 TEST(ArrayValue, SealedElementNullableOffsetsUseLogicalLengths) {
     auto build_offsets = [](const FieldMeta& meta,
                             const std::shared_ptr<arrow::Array>& rows) {
-        auto chunk = create_chunk(meta, arrow::ArrayVector{rows});
+        auto chunk = CreateChunk(meta, arrow::ArrayVector{rows});
         std::unordered_map<FieldId, std::shared_ptr<Chunk>> fields;
         fields.emplace(meta.get_id(), std::shared_ptr<Chunk>(std::move(chunk)));
         std::vector<std::unique_ptr<GroupChunk>> chunks;
@@ -2028,7 +2027,7 @@ TEST(ColumnarArrayChunk, RejectsMalformedSchema) {
     ColumnarArrayChunkWriter non_nullable_writer(
         LeafArrayType(proto::schema::DataType::Int32));
     ASSERT_ANY_THROW(
-        non_nullable_writer.calculate_size(arrow::ArrayVector{null_array}));
+        non_nullable_writer.CalculateSize(arrow::ArrayVector{null_array}));
 
     arrow::BinaryBuilder empty_payload_builder;
     ASSERT_TRUE(empty_payload_builder.Append("", 0).ok());
@@ -2036,8 +2035,8 @@ TEST(ColumnarArrayChunk, RejectsMalformedSchema) {
     ASSERT_TRUE(empty_payload_builder.Finish(&empty_payload_array).ok());
     ColumnarArrayChunkWriter nullable_writer(
         LeafArrayType(proto::schema::DataType::Int32, true));
-    ASSERT_ANY_THROW(nullable_writer.calculate_size(
-        arrow::ArrayVector{empty_payload_array}));
+    ASSERT_ANY_THROW(
+        nullable_writer.CalculateSize(arrow::ArrayVector{empty_payload_array}));
 
     auto type_with_non_nullable_child =
         NestedArrayType(LeafArrayType(proto::schema::DataType::Int32), true);
@@ -2070,7 +2069,7 @@ TEST(ColumnarArrayChunk, RejectsNonemptyNullLargeListAndListView) {
         child,
         arrow::Buffer::FromString(std::string(1, '\0')),
         1);
-    EXPECT_ANY_THROW(create_chunk(field, {large_list}));
+    EXPECT_ANY_THROW(CreateChunk(field, {large_list}));
 
     const int32_t view_offsets[] = {0};
     const int32_t view_sizes[] = {1};
@@ -2084,7 +2083,7 @@ TEST(ColumnarArrayChunk, RejectsNonemptyNullLargeListAndListView) {
         child,
         arrow::Buffer::FromString(std::string(1, '\0')),
         1);
-    EXPECT_ANY_THROW(create_chunk(field, {list_view}));
+    EXPECT_ANY_THROW(CreateChunk(field, {list_view}));
 }
 
 TEST(ColumnarArrayChunk, RejectsShortArrowLeafAndListBuffers) {
@@ -2104,7 +2103,7 @@ TEST(ColumnarArrayChunk, RejectsShortArrowLeafAndListBuffers) {
         fixed_child);
     ColumnarArrayChunkWriter fixed_writer(
         LeafArrayType(proto::schema::DataType::Int32));
-    EXPECT_ANY_THROW(fixed_writer.calculate_size({fixed_list}));
+    EXPECT_ANY_THROW(fixed_writer.CalculateSize({fixed_list}));
 
     const int32_t string_offsets[] = {0, 4};
     auto short_string_data = arrow::ArrayData::Make(
@@ -2123,7 +2122,7 @@ TEST(ColumnarArrayChunk, RejectsShortArrowLeafAndListBuffers) {
         string_child);
     ColumnarArrayChunkWriter string_writer(
         LeafArrayType(proto::schema::DataType::VarChar));
-    EXPECT_ANY_THROW(string_writer.calculate_size({string_list}));
+    EXPECT_ANY_THROW(string_writer.CalculateSize({string_list}));
 
     arrow::Int32Builder child_builder;
     ASSERT_TRUE(child_builder.Append(7).ok());
@@ -2137,7 +2136,7 @@ TEST(ColumnarArrayChunk, RejectsShortArrowLeafAndListBuffers) {
         valid_child);
     ColumnarArrayChunkWriter list_writer(
         LeafArrayType(proto::schema::DataType::Int32));
-    EXPECT_ANY_THROW(list_writer.calculate_size({short_list}));
+    EXPECT_ANY_THROW(list_writer.CalculateSize({short_list}));
 }
 
 TEST(ColumnarArrayChunk, ClassifiesMalformedArrowInputAsDataFormatBroken) {
@@ -2145,7 +2144,7 @@ TEST(ColumnarArrayChunk, ClassifiesMalformedArrowInputAsDataFormatBroken) {
                             const proto::schema::TypeSchema& type) {
         ColumnarArrayChunkWriter writer(type);
         try {
-            writer.calculate_size({array});
+            writer.CalculateSize({array});
             FAIL() << "malformed Arrow array was accepted";
         } catch (const SegcoreError& error) {
             EXPECT_EQ(error.get_error_code(), ErrorCode::DataFormatBroken);

@@ -22,20 +22,20 @@
 
 namespace milvus {
 void
-ChunkTarget::write_zeros(size_t size) {
+ChunkTarget::WriteZeros(size_t size) {
     static constexpr char zeros[ALIGNED_SIZE] = {};
     while (size != 0) {
         const auto bytes = std::min(size, sizeof(zeros));
-        write_view(zeros, bytes);
+        WriteView(zeros, bytes);
         size -= bytes;
     }
 }
 
 void
-ChunkTarget::write_booleans(const uint8_t* bits, size_t offset, size_t count) {
+ChunkTarget::WriteBooleans(const uint8_t* bits, size_t offset, size_t count) {
     for (size_t i = 0; i < count; ++i) {
         const bool value = (bits[(offset + i) / 8] >> ((offset + i) % 8)) & 1;
-        write_view(&value, sizeof(value));
+        WriteView(&value, sizeof(value));
     }
 }
 
@@ -85,19 +85,19 @@ MemChunkTarget::TransferOwnership() noexcept {
 }
 
 void
-MemChunkTarget::write_view(const void* data, size_t size) {
+MemChunkTarget::WriteView(const void* data, size_t size) {
     AssertInfo(size + size_ <= cap_, "can not exceed target capacity");
     milvus::fastmem::FastMemcpy(data_ + size_, data, size);
     size_ += size;
 }
 
 char*
-MemChunkTarget::release() {
+MemChunkTarget::Release() {
     return data_;
 }
 
 size_t
-MemChunkTarget::tell() {
+MemChunkTarget::Tell() {
     return size_;
 }
 
@@ -109,45 +109,45 @@ MmapChunkTarget::CheckWrite(size_t size) const {
 }
 
 void
-MmapChunkTarget::write_view(const void* data, size_t size) {
+MmapChunkTarget::WriteView(const void* data, size_t size) {
     CheckWrite(size);
     plan_->AppendView(data, size);
 }
 
 void
-MmapChunkTarget::write_array_payload(const ArrayChunkWriter& writer,
-                                     size_t size) {
+MmapChunkTarget::WriteArrayPayload(const ArrayChunkWriter& writer,
+                                   size_t size) {
     CheckWrite(size);
     plan_->AppendArrayPayload(writer, size);
 }
 
 void
-MmapChunkTarget::keep_alive(std::shared_ptr<const void> owner) {
+MmapChunkTarget::KeepAlive(std::shared_ptr<const void> owner) {
     CheckWrite(0);
     plan_->KeepAlive(std::move(owner));
 }
 
 void
-MmapChunkTarget::write_zeros(size_t size) {
+MmapChunkTarget::WriteZeros(size_t size) {
     CheckWrite(size);
     plan_->AppendZeros(size);
 }
 
 void
-MmapChunkTarget::write_booleans(const uint8_t* bits,
-                                size_t offset,
-                                size_t count) {
+MmapChunkTarget::WriteBooleans(const uint8_t* bits,
+                               size_t offset,
+                               size_t count) {
     CheckWrite(count);
     plan_->AppendBooleans(bits, offset, count);
 }
 
 char*
-MmapChunkTarget::release() {
-    return folly::coro::blockingWait(releaseAsync());
+MmapChunkTarget::Release() {
+    return folly::coro::blockingWait(ReleaseAsync());
 }
 
 folly::coro::Task<char*>
-MmapChunkTarget::releaseAsync() {
+MmapChunkTarget::ReleaseAsync() {
     CheckWrite(0);
     plan_->AppendZeros(cap_ - plan_->Size());
     const auto token = folly::cancellation_token_merge(
@@ -169,7 +169,7 @@ MmapChunkTarget::TransferOwnership() noexcept {
 }
 
 size_t
-MmapChunkTarget::tell() {
+MmapChunkTarget::Tell() {
     return plan_ ? plan_->Size() : cap_;
 }
 }  // namespace milvus

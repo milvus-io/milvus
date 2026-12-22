@@ -1953,7 +1953,7 @@ TEST_F(SegmentResourceEstimatorTest, NullVectorArrayDefaultsMatchChunkStorage) {
                 ASSERT_TRUE(array.ok());
                 VectorArrayChunkWriter writer(
                     128, DataType::VECTOR_FLOAT, true, element_nullable);
-                const auto [bytes, count] = writer.calculate_size({*array});
+                const auto [bytes, count] = writer.CalculateSize({*array});
                 ASSERT_EQ(count, rows);
                 const auto estimate =
                     EstimateFixtureDiff(request, target, diff, layout);

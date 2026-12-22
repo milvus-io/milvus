@@ -88,10 +88,10 @@ class GroupChunkTranslator
         const std::vector<milvus::cachinglayer::cid_t>& cids) override;
 
     std::pair<size_t, size_t>
-    get_file_and_row_group_offset(size_t global_row_group_idx) const;
+    GetFileAndRowGroupOffset(size_t global_row_group_idx) const;
 
     milvus::cachinglayer::cid_t
-    get_global_row_group_idx(size_t file_idx, size_t row_group_idx) const;
+    GetGlobalRowGroupIdx(size_t file_idx, size_t row_group_idx) const;
 
     milvus::cachinglayer::Meta*
     meta() override {
@@ -113,13 +113,13 @@ class GroupChunkTranslator
  private:
     // Load a single cell which may contain multiple row groups
     std::unique_ptr<milvus::GroupChunk>
-    load_group_chunk(const std::vector<std::shared_ptr<arrow::Table>>& tables,
-                     const milvus::cachinglayer::cid_t cid,
-                     milvus::proto::common::LoadPriority priority,
-                     const ChunkWriteContext& context);
+    LoadGroupChunk(const std::vector<std::shared_ptr<arrow::Table>>& tables,
+                   const milvus::cachinglayer::cid_t cid,
+                   milvus::proto::common::LoadPriority priority,
+                   const ChunkWriteContext& context);
 
     CellSpec
-    cell_spec(int64_t cid) const;
+    BuildCellSpec(int64_t cid) const;
 
     int64_t segment_id_;
     GroupChunkType group_chunk_type_{GroupChunkType::DEFAULT};
