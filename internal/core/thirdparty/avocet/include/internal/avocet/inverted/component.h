@@ -4,10 +4,8 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
 
 #include "avocet/component.h"
-#include "avocet/index_file.h"
 
 namespace avocet::inverted {
 
@@ -20,12 +18,6 @@ enum class ComponentKind : uint8_t {
     Validity = 4
 };
 
-/** @brief Backend hook for emitting one component into the index file.
- * The encoder calls the producer synchronously once with a component-relative
- * stream. The backend must not close or retain the stream.
- */
-using ComponentProducer = std::function<void(milvus::OutputStream&)>;
-using ComponentWriter =
-    std::function<void(ComponentKind, const ComponentProducer&)>;
+using ComponentWriter = internal::ComponentWriter<ComponentKind>;
 
 }  // namespace avocet::inverted

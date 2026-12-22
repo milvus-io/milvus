@@ -14,7 +14,7 @@
 #include <utility>
 
 #include "avocet/cancellation.h"
-#include "avocet/inverted/component_writer.h"
+#include "avocet/component_writer.h"
 #include "common/EasyAssert.h"
 
 #include "capture.h"
@@ -33,12 +33,12 @@ WriteValidity(const inverted::ComponentWriter& writer,
     std::array<uint8_t, 16> header{'A', 'V', 'V', 'A', 'L', 'I', 'D', 1};
     for (size_t i = 0; i < sizeof(uint64_t); ++i)
         header[8 + i] = static_cast<uint8_t>(validity.RowCount() >> (8 * i));
-    inverted::WriteComponent(
+    internal::WriteComponent(
         writer,
         inverted::ComponentKind::Validity,
         [&](milvus::OutputStream& out) {
-            inverted::WriteBytes(out, header, context);
-            inverted::WriteBytes(out, validity.DenseBitmap(), context);
+            internal::WriteBytes(out, header, context);
+            internal::WriteBytes(out, validity.DenseBitmap(), context);
         },
         context);
 }

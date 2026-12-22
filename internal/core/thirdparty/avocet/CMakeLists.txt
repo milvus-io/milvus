@@ -45,6 +45,7 @@ if(AVOCET_BUILD_TESTS)
 
     # Only the recording backend needs registration in this framework build.
     add_executable(avocet_facade_contract_test
+        tests/component_writer_test.cpp
         tests/inverted/facade_contract_test.cpp
         src/inverted/backend_registration.cpp)
     target_include_directories(avocet_facade_contract_test PRIVATE

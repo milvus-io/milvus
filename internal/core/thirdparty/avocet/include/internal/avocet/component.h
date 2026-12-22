@@ -4,12 +4,15 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
+#include <type_traits>
 
 namespace milvus {
 class InputStream;
-}
+class OutputStream;
+}  // namespace milvus
 
 namespace avocet::internal {
 
@@ -36,5 +39,15 @@ struct ComponentFormat {
     bool
     operator==(const ComponentFormat&) const = default;
 };
+
+/** @brief Backend hook for emitting one component into the index file.
+ * The encoder calls the producer synchronously once with a component-relative
+ * stream. The backend must not close or retain the stream.
+ */
+using ComponentProducer = std::function<void(milvus::OutputStream&)>;
+
+template <typename Kind>
+    requires std::is_enum_v<Kind>
+using ComponentWriter = std::function<void(Kind, const ComponentProducer&)>;
 
 }  // namespace avocet::internal

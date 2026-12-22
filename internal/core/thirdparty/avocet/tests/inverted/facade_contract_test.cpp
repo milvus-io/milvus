@@ -233,7 +233,7 @@ TEST(AvocetBuildResult, SerializationGuardsReleaseOnFailure) {
     }
     state.fail_write = true;
     const inverted::ComponentWriter sink =
-        [](inverted::ComponentKind, const inverted::ComponentProducer&) {};
+        [](inverted::ComponentKind, const internal::ComponentProducer&) {};
     auto failed = avocet::test::EmitComponents(built, sink, nullptr);
     ASSERT_FALSE(failed);
     EXPECT_EQ(failed.error().NativeCode(), milvus::FollyCancel);
@@ -600,7 +600,7 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     const BuildResultBase& serializable = *result;
     EXPECT_EQ(serializable.MemoryUsage(), 123);
     const inverted::ComponentWriter writer =
-        [](inverted::ComponentKind, const inverted::ComponentProducer&) {};
+        [](inverted::ComponentKind, const internal::ComponentProducer&) {};
     for (int attempt = 0; attempt < 2; ++attempt)
         avocet::test::EmitComponents(*result, writer, nullptr).value();
 
@@ -974,7 +974,7 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
             auto failed = avocet::test::EmitComponents(
                 *built,
                 [](inverted::ComponentKind kind,
-                   const inverted::ComponentProducer&) {
+                   const internal::ComponentProducer&) {
                     EXPECT_EQ(kind, inverted::ComponentKind::Validity);
                     throw milvus::SegcoreError(milvus::FollyCancel, "write");
                 },
@@ -985,7 +985,7 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
         avocet::test::EmitComponents(
             *built,
             [&](inverted::ComponentKind kind,
-                const inverted::ComponentProducer& produce) {
+                const internal::ComponentProducer& produce) {
                 EXPECT_EQ(kind, inverted::ComponentKind::Validity);
                 produce(output);
             },

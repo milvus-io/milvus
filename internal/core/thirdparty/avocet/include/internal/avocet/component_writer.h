@@ -7,38 +7,38 @@
 #include <exception>
 #include <span>
 
-#include "avocet/inverted/component.h"
 #include "avocet/cancellation.h"
+#include "avocet/component.h"
 #include "filemanager/OutputStream.h"
 
-namespace avocet::inverted {
+namespace avocet::internal {
 
-inline void
-WriteComponent(const ComponentWriter& writer,
-               ComponentKind kind,
+template <typename Kind>
+void
+WriteComponent(const ComponentWriter<Kind>& writer,
+               Kind kind,
                const ComponentProducer& produce,
                milvus::OpContext* context) {
-    internal::CheckCancelled(context);
+    CheckCancelled(context);
     if (!writer)
         throw milvus::SegcoreError(milvus::UnexpectedError,
                                    "Avocet component writer is missing");
 
     size_t calls = 0;
     std::exception_ptr failure;
-    writer(kind,
-           [&](milvus::OutputStream& output) {
-               if (++calls != 1)
-                   throw milvus::SegcoreError(
-                       milvus::UnexpectedError,
-                       "Avocet component producer invoked twice");
+    writer(kind, [&](milvus::OutputStream& output) {
+        if (++calls != 1)
+            throw milvus::SegcoreError(
+                milvus::UnexpectedError,
+                "Avocet component producer invoked twice");
 
-               try {
-                   produce(output);
-               } catch (...) {
-                   failure = std::current_exception();
-                   throw;
-               }
-           });
+        try {
+            produce(output);
+        } catch (...) {
+            failure = std::current_exception();
+            throw;
+        }
+    });
 
     // A writer must not turn failed serialization into a completed component.
     if (failure)
@@ -47,7 +47,7 @@ WriteComponent(const ComponentWriter& writer,
         throw milvus::SegcoreError(
             milvus::UnexpectedError,
             "Avocet component producer must run exactly once");
-    internal::CheckCancelled(context);
+    CheckCancelled(context);
 }
 
 inline void
@@ -55,7 +55,7 @@ WriteBytes(milvus::OutputStream& output,
            std::span<const uint8_t> bytes,
            milvus::OpContext* context) {
     while (!bytes.empty()) {
-        internal::CheckCancelled(context);
+        CheckCancelled(context);
         const auto requested = std::min(bytes.size(), size_t{64 * 1024});
         const auto written = output.Write(bytes.data(), requested);
         if (written > requested) {
@@ -70,7 +70,7 @@ WriteBytes(milvus::OutputStream& output,
 
         bytes = bytes.subspan(written);
     }
-    internal::CheckCancelled(context);
+    CheckCancelled(context);
 }
 
-}  // namespace avocet::inverted
+}  // namespace avocet::internal
