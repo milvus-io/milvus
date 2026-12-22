@@ -145,3 +145,184 @@ func BenchmarkGetIndexedSegments(b *testing.B) {
 		}
 	})
 }
+
+func buildMultiIndexBenchMeta(
+	numSegs int,
+	numFields int,
+	indexesPerField int,
+	missingOne bool,
+	addUnrelatedSummary bool,
+) (*IndexMeta, int64, []int64, []int64) {
+	paramtable.Init()
+	const collID int64 = 1
+	fields := make([]*schemapb.FieldSchema, 0, numFields+1)
+	fields = append(fields, &schemapb.FieldSchema{
+		FieldID:      100,
+		Name:         "pk",
+		DataType:     schemapb.DataType_Int64,
+		IsPrimaryKey: true,
+	})
+	fieldIDs := make([]int64, 0, numFields)
+	for f := 0; f < numFields; f++ {
+		fid := int64(101 + f)
+		fieldIDs = append(fieldIDs, fid)
+		dt := schemapb.DataType_VarChar
+		if f == 0 && numFields > 1 {
+			dt = schemapb.DataType_FloatVector
+		}
+		fields = append(fields, &schemapb.FieldSchema{
+			FieldID:  fid,
+			Name:     "f",
+			DataType: dt,
+		})
+	}
+	schema := &schemapb.CollectionSchema{Fields: fields}
+
+	im := &IndexMeta{
+		Indexes:        make(map[UniqueID]map[UniqueID]*model.Index, 1),
+		SegmentIndexes: typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]](),
+	}
+	im.SetCollectionSchemaGetter(func(UniqueID) *schemapb.CollectionSchema {
+		return schema
+	})
+
+	totalIndexes := numFields * indexesPerField
+	im.Indexes[collID] = make(map[UniqueID]*model.Index, totalIndexes)
+	indexIDs := make([]int64, 0, totalIndexes)
+	nextIdxID := int64(1000)
+	for _, fid := range fieldIDs {
+		for k := 0; k < indexesPerField; k++ {
+			idxID := nextIdxID
+			nextIdxID++
+			im.Indexes[collID][idxID] = &model.Index{
+				CollectionID: collID,
+				FieldID:      fid,
+				IndexID:      idxID,
+				IndexName:    "idx",
+			}
+			indexIDs = append(indexIDs, idxID)
+		}
+	}
+
+	store := metacache.NewMetaStore(nil)
+	im.summarySource = store
+	segProtos := make([]*datapb.SegmentInfo, 0, numSegs)
+	segIDs := make([]int64, 0, numSegs)
+	buildID := int64(1)
+	for s := 0; s < numSegs; s++ {
+		sid := int64(s + 1)
+		segIDs = append(segIDs, sid)
+		sumLimit := len(indexIDs)
+		if missingOne && sumLimit > 0 {
+			sumLimit--
+		}
+		summaries := make([]*datapb.SegmentIndexSummary, 0, sumLimit+1)
+		for j := 0; j < sumLimit; j++ {
+			summaries = append(summaries, &datapb.SegmentIndexSummary{
+				IndexId:     indexIDs[j],
+				BuildId:     buildID,
+				HasArtifact: true,
+			})
+			buildID++
+		}
+		if addUnrelatedSummary {
+			summaries = append(summaries, &datapb.SegmentIndexSummary{
+				IndexId:     999999,
+				BuildId:     buildID,
+				HasArtifact: true,
+			})
+			buildID++
+		}
+		segProtos = append(segProtos, &datapb.SegmentInfo{
+			ID:             sid,
+			CollectionID:   collID,
+			State:          commonpb.SegmentState_Flushed,
+			IndexSummaries: summaries,
+		})
+	}
+	store.LoadSegments(segProtos)
+	return im, collID, segIDs, fieldIDs
+}
+
+func BenchmarkGetIndexedSegmentsMultiIndex(b *testing.B) {
+	const numSegs = 64
+
+	cases := []struct {
+		name                string
+		numFields           int
+		indexesPerField     int
+		missingOne          bool
+		addUnrelatedSummary bool
+		wantCount           int
+	}{
+		{
+			name:            "SameField_4Indexes_AllReady",
+			numFields:       1,
+			indexesPerField: 4,
+			wantCount:       numSegs,
+		},
+		{
+			name:            "SameField_10Indexes_AllReady",
+			numFields:       1,
+			indexesPerField: 10,
+			wantCount:       numSegs,
+		},
+		{
+			name:            "SameField_10Indexes_MissingOne",
+			numFields:       1,
+			indexesPerField: 10,
+			missingOne:      true,
+			wantCount:       0,
+		},
+		{
+			name:                "SameField_10Indexes_MissingOneWithExtraSummary",
+			numFields:           1,
+			indexesPerField:     10,
+			missingOne:          true,
+			addUnrelatedSummary: true,
+			wantCount:           0,
+		},
+		{
+			name:            "SameField_16Indexes_AllReady",
+			numFields:       1,
+			indexesPerField: 16,
+			wantCount:       numSegs,
+		},
+		{
+			name:            "WideTable_16Fields_32Indexes_AllReady",
+			numFields:       16,
+			indexesPerField: 2,
+			wantCount:       numSegs,
+		},
+		{
+			name:            "WideTable_32Fields_64Indexes_AllReady",
+			numFields:       32,
+			indexesPerField: 2,
+			wantCount:       numSegs,
+		},
+		{
+			name:                "WideTable_32Fields_64Indexes_MissingOneWithExtraSummary",
+			numFields:           32,
+			indexesPerField:     2,
+			missingOne:          true,
+			addUnrelatedSummary: true,
+			wantCount:           0,
+		},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			im, collID, segIDs, fieldIDs := buildMultiIndexBenchMeta(
+				numSegs, tc.numFields, tc.indexesPerField, tc.missingOne, tc.addUnrelatedSummary,
+			)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				got := im.GetIndexedSegments(collID, segIDs, fieldIDs)
+				if len(got) != tc.wantCount {
+					b.Fatalf("expected %d indexed segments, got %d", tc.wantCount, len(got))
+				}
+			}
+		})
+	}
+}

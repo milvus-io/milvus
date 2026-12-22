@@ -124,6 +124,7 @@ type IndexMeta struct {
 
 	indexFinishMu        sync.RWMutex
 	indexFinishCallbacks []func(collectionID UniqueID)
+	indexDropCallbacks   []func(collectionID UniqueID)
 }
 
 func newIndexTaskStats(s *model.SegmentIndex) *metricsinfo.IndexTaskStats {
@@ -691,6 +692,29 @@ func (m *IndexMeta) notifyIndexFinished(collectionID UniqueID) {
 	}
 }
 
+// RegisterIndexDropCallback registers fn to be invoked with a collectionID
+// outside IndexMeta locks after live index definitions are marked deleted.
+func (m *IndexMeta) RegisterIndexDropCallback(fn func(collectionID UniqueID)) {
+	if m == nil || fn == nil {
+		return
+	}
+	m.indexFinishMu.Lock()
+	m.indexDropCallbacks = append(m.indexDropCallbacks, fn)
+	m.indexFinishMu.Unlock()
+}
+
+func (m *IndexMeta) notifyIndexDropped(collectionID UniqueID) {
+	if m == nil || collectionID <= 0 {
+		return
+	}
+	m.indexFinishMu.RLock()
+	cbs := m.indexDropCallbacks
+	m.indexFinishMu.RUnlock()
+	for _, fn := range cbs {
+		fn(collectionID)
+	}
+}
+
 // HasLegacyRowDomainScalarIndex checks in-place without cloning whether the
 // segment has a live finished physical segment index with LegacyRowDomain set.
 func (m *IndexMeta) HasLegacyRowDomainScalarIndex(collectionID, segmentID UniqueID) (bool, UniqueID, []string) {
@@ -766,7 +790,7 @@ func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs 
 	var matchedMask uint16
 	var matchedFields typeutil.UniqueSet
 	if fieldIDSet != nil {
-		matchedFields = typeutil.NewUniqueSet()
+		matchedFields = make(typeutil.UniqueSet, len(fieldIDSet))
 	}
 
 	m.fieldIndexLock.RLock()
@@ -836,9 +860,10 @@ func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs 
 		return append([]int64(nil), segmentIDs...)
 	}
 
+	var summaryScratch segmentSummaryScratch
 	ret := make([]int64, 0, len(segmentIDs))
 	for _, sid := range segmentIDs {
-		if m.isSegmentIndexed(sid, targetIndexIDs) {
+		if m.isSegmentIndexed(sid, targetIndexIDs, &summaryScratch) {
 			ret = append(ret, sid)
 		}
 	}
@@ -1137,6 +1162,9 @@ func (m *IndexMeta) MarkIndexAsDeleted(ctx context.Context, collID UniqueID, ind
 	}
 	m.fieldIndexLock.Unlock()
 	m.taskCounts.publishStoredSizes()
+	// Notify outside all IndexMeta locks after deleted definitions are published
+	// so listeners (e.g. compaction trigger) re-evaluate readiness immediately.
+	m.notifyIndexDropped(collID)
 
 	mlog.Info(ctx, "IndexCoord metaTable MarkIndexAsDeleted success", mlog.Int64("collectionID", collID), mlog.Int64s("indexIDs", indexIDs))
 	return nil

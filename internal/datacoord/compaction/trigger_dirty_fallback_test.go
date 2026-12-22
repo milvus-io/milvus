@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
@@ -34,9 +35,11 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metacache"
+	metastoremocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -452,5 +455,341 @@ func TestCompactionTriggerFallbackIntervalMaxInt64NoOverflow(t *testing.T) {
 		assert.GreaterOrEqual(t, end, 1)
 		assert.LessOrEqual(t, end, 5)
 		assert.Equal(t, end-start, len(batch))
+	})
+}
+
+func TestCompactionTriggerCrossBatchDeletedCollectionsSkipGetCollection(t *testing.T) {
+	pt := paramtable.Get()
+	pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "false")
+	pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
+	pt.Save(pt.DataCoordCfg.EnableCompaction.Key, "true")
+	pt.Save(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key, "true")
+	pt.Save(pt.DataCoordCfg.MixCompactionTriggerInterval.Key, "60")
+	pt.Save(pt.DataCoordCfg.CompactionFullFallbackInterval.Key, "180") // 3 batches of 2 for 6 collections
+	defer func() {
+		pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
+		pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
+		pt.Reset(pt.DataCoordCfg.EnableCompaction.Key)
+		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key)
+		pt.Reset(pt.DataCoordCfg.MixCompactionTriggerInterval.Key)
+		pt.Reset(pt.DataCoordCfg.CompactionFullFallbackInterval.Key)
+	}()
+
+	store := metacache.NewMetaStore(nil)
+	segs := meta.NewSegmentsInfo(store)
+	mt := &meta.Meta{MetaStore: store, Segments: segs}
+	for collID := int64(1); collID <= 6; collID++ {
+		store.PutCollection(&meta.CollectionInfo{
+			ID:     collID,
+			State:  etcdpb.CollectionState_CollectionCreated,
+			Schema: &schemapb.CollectionSchema{Name: "c"},
+		})
+	}
+	// Populate collection 6 with enough small sorted L1 segments to enqueue a mix compaction task.
+	for segID := int64(600); segID < 612; segID++ {
+		segs.SetSegment(segID, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID:            segID,
+			CollectionID:  6,
+			PartitionID:   60,
+			InsertChannel: "ch-6",
+			State:         commonpb.SegmentState_Flushed,
+			Level:         datapb.SegmentLevel_L1,
+			IsSorted:      true,
+			NumOfRows:     100,
+			MaxRowNum:     100000,
+			Binlogs: []*datapb.FieldBinlog{
+				{Binlogs: []*datapb.Binlog{{EntriesNum: 100, LogPath: "p", LogSize: 1024, MemorySize: 1024}}},
+			},
+		}))
+	}
+
+	var mu sync.Mutex
+	getCollCalls := make([]int64, 0)
+	resetCalls := func() {
+		mu.Lock()
+		getCollCalls = getCollCalls[:0]
+		mu.Unlock()
+	}
+	snapshotCalls := func() []int64 {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]int64(nil), getCollCalls...)
+	}
+
+	var failPrepColl2 bool
+	handler := newFuncHandler(t, func(_ context.Context, collID UniqueID) (*meta.CollectionInfo, error) {
+		mu.Lock()
+		getCollCalls = append(getCollCalls, collID)
+		fail2 := failPrepColl2
+		mu.Unlock()
+		if collID == 2 && fail2 {
+			return nil, errors.New("schema preparation not ready")
+		}
+		coll := mt.GetCollection(collID)
+		if coll == nil {
+			// Simulate ServerHandler.GetCollection retry failure if mistakenly called for a deleted ID.
+			return nil, merr.WrapErrCollectionNotFound(collID)
+		}
+		return coll, nil
+	})
+	insp := &recordingInspector{}
+	_, alloc := newIncrementingRootCoordAllocator(t)
+	tr := NewCompactionTrigger(mt, nil, insp, alloc, handler, index.NewTestVersionManager())
+	tr.fallbackMinBatch = 2
+
+	// Tick 1: processes batch 1 ([1, 2]) and caches fallbackIDs [1..6], cursor advances to 2.
+	resetCalls()
+	require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+	assert.Equal(t, []int64{1, 2}, snapshotCalls())
+	assert.Equal(t, 2, tr.fallbackCursor)
+
+	// Delete collections 3 & 4 and mark collection 5 Dropping between batches.
+	store.RemoveCollection(3)
+	store.RemoveCollection(4)
+	store.PutCollection(&meta.CollectionInfo{
+		ID:     5,
+		State:  etcdpb.CollectionState_CollectionDropping,
+		Schema: &schemapb.CollectionSchema{Name: "c"},
+	})
+
+	// Tick 2: batch 2 ([3, 4]) must skip both deleted IDs without calling handler.GetCollection,
+	// while advancing fallbackCursor to 4.
+	resetCalls()
+	require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+	assert.Empty(t, snapshotCalls(), "deleted collections must not invoke handler.GetCollection")
+	assert.Equal(t, 4, tr.fallbackCursor)
+
+	// Tick 3: batch 3 ([5, 6]) must skip Dropping collection 5 without calling handler.GetCollection,
+	// inspect live collection 6, enqueue compaction, and finish the sweep.
+	resetCalls()
+	require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+	assert.Equal(t, []int64{6}, snapshotCalls(), "dropping collection 5 must be skipped while live collection 6 is scheduled")
+	assert.Equal(t, 0, tr.fallbackCursor)
+	assert.Nil(t, tr.fallbackIDs)
+	insp.mu.Lock()
+	assert.NotEmpty(t, insp.tasks, "live collection 6 must still enqueue compaction")
+	insp.mu.Unlock()
+
+	// Real preparation error on a live Created collection still invokes handler.GetCollection
+	// and restores its dirty mark.
+	mu.Lock()
+	failPrepColl2 = true
+	mu.Unlock()
+	tr.MarkCollectionDirty(2)
+	resetCalls()
+	require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+	assert.Contains(t, snapshotCalls(), int64(2))
+	tr.dirtyMu.Lock()
+	_, coll2StillDirty := tr.dirtyColls[2]
+	tr.dirtyMu.Unlock()
+	assert.True(t, coll2StillDirty, "real preparation error on live Created collection must keep dirty mark")
+
+	// End-to-end work() loop check: deleted collections in fallbackIDs must not block
+	// a subsequent manual compaction signal, and concurrent RemoveCollection stays race-free.
+	mu.Lock()
+	failPrepColl2 = false
+	mu.Unlock()
+	for collID := int64(100); collID < 120; collID++ {
+		store.PutCollection(&meta.CollectionInfo{
+			ID:     collID,
+			State:  etcdpb.CollectionState_CollectionCreated,
+			Schema: &schemapb.CollectionSchema{Name: "c"},
+		})
+	}
+	trLive := NewCompactionTrigger(mt, nil, &recordingInspector{}, alloc, handler, index.NewTestVersionManager())
+	trLive.fallbackMinBatch = 20
+	trLive.Start()
+	defer trLive.Stop()
+
+	// Seed fallbackIDs with a first global tick, then remove all 100..119 concurrently with work().
+	_, err := trLive.TriggerCompaction(context.Background(), NewCompactionSignal().WithWaitResult(true))
+	require.NoError(t, err)
+	for collID := int64(100); collID < 120; collID++ {
+		store.RemoveCollection(collID)
+	}
+	resetCalls()
+	_, err = trLive.TriggerCompaction(context.Background(), NewCompactionSignal().WithWaitResult(true))
+	require.NoError(t, err)
+	for _, calledID := range snapshotCalls() {
+		assert.NotContains(t, []int64{100, 101, 102, 119}, calledID, "deleted cross-batch ID must not call GetCollection")
+	}
+
+	manualCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err = trLive.TriggerCompaction(manualCtx, NewCompactionSignal().WithCollectionID(6).WithIsForce(true).WithWaitResult(true))
+	require.NoError(t, err, "manual compaction signal must proceed without being stalled by deleted collections")
+}
+
+func TestCompactionTriggerIndexReadinessRelaxationWakesWithoutFallback(t *testing.T) {
+	setupScenario := func(t *testing.T) (
+		*compactionTrigger,
+		*index.IndexMeta,
+		*recordingInspector,
+		*metastoremocks.GenericCatalog,
+		UniqueID,
+		UniqueID,
+	) {
+		t.Helper()
+		const (
+			collID      UniqueID = 10
+			vecFieldID  UniqueID = 101
+			scalFieldID UniqueID = 102
+			vecIdxID    UniqueID = 1001
+			scalIdxID   UniqueID = 1002
+		)
+		schema := &schemapb.CollectionSchema{
+			Name: "no_ttl_coll",
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{FieldID: vecFieldID, Name: "vec", DataType: schemapb.DataType_FloatVector},
+				{FieldID: scalFieldID, Name: "tag", DataType: schemapb.DataType_VarChar},
+			},
+		}
+
+		store := metacache.NewMetaStore(nil)
+		segs := meta.NewSegmentsInfo(store)
+		mt := &meta.Meta{MetaStore: store, Segments: segs}
+		store.PutCollection(&meta.CollectionInfo{
+			ID:     collID,
+			State:  etcdpb.CollectionState_CollectionCreated,
+			Schema: schema,
+		})
+
+		cat := metastoremocks.NewGenericCatalog(t)
+		im := &index.IndexMeta{
+			Catalog:        cat,
+			Indexes:        make(map[UniqueID]map[UniqueID]*model.Index),
+			SegmentIndexes: typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]](),
+		}
+		im.SetCollectionSchemaGetter(func(id UniqueID) *schemapb.CollectionSchema {
+			if c := mt.GetCollection(id); c != nil {
+				return c.Schema
+			}
+			return nil
+		})
+		im.Indexes[collID] = map[UniqueID]*model.Index{
+			vecIdxID:  {CollectionID: collID, FieldID: vecFieldID, IndexID: vecIdxID, IndexName: "vec_idx"},
+			scalIdxID: {CollectionID: collID, FieldID: scalFieldID, IndexID: scalIdxID, IndexName: "scal_idx"},
+		}
+
+		// 12 sorted small L1 segments: vector index Finished, scalar index Failed.
+		for segID := int64(1); segID <= 12; segID++ {
+			segs.SetSegment(segID, meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID:            segID,
+				CollectionID:  collID,
+				PartitionID:   100,
+				InsertChannel: "ch-1",
+				State:         commonpb.SegmentState_Flushed,
+				Level:         datapb.SegmentLevel_L1,
+				IsSorted:      true,
+				NumOfRows:     100,
+				MaxRowNum:     100000,
+				Binlogs: []*datapb.FieldBinlog{
+					{Binlogs: []*datapb.Binlog{{EntriesNum: 100, LogPath: "p", LogSize: 1024, MemorySize: 1024}}},
+				},
+			}))
+			tmap := typeutil.NewConcurrentMap[UniqueID, *model.SegmentIndex]()
+			tmap.Insert(vecIdxID, &model.SegmentIndex{
+				SegmentID:     segID,
+				CollectionID:  collID,
+				IndexID:       vecIdxID,
+				BuildID:       segID*10 + 1,
+				IndexState:    commonpb.IndexState_Finished,
+				IndexFileKeys: []string{"vec_file"},
+			})
+			tmap.Insert(scalIdxID, &model.SegmentIndex{
+				SegmentID:    segID,
+				CollectionID: collID,
+				IndexID:      scalIdxID,
+				BuildID:      segID*10 + 2,
+				IndexState:   commonpb.IndexState_Failed,
+				FailReason:   "scalar index failed",
+			})
+			im.SegmentIndexes.Insert(segID, tmap)
+		}
+
+		handler := newFuncHandler(t, func(_ context.Context, id UniqueID) (*meta.CollectionInfo, error) {
+			return mt.GetCollection(id), nil
+		})
+		insp := &recordingInspector{}
+		_, alloc := newIncrementingRootCoordAllocator(t)
+		tr := NewCompactionTrigger(mt, im, insp, alloc, handler, index.NewTestVersionManager())
+		tr.MarkCollectionDirty(collID)
+		return tr, im, insp, cat, collID, scalIdxID
+	}
+
+	t.Run("dropping failed scalar index wakes collection on next tick with fallback disabled", func(t *testing.T) {
+		pt := paramtable.Get()
+		pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
+		pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "true")
+		pt.Save(pt.DataCoordCfg.DVForceAllIndexReady.Key, "true")
+		pt.Save(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key, "false")
+		defer func() {
+			pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
+			pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
+			pt.Reset(pt.DataCoordCfg.DVForceAllIndexReady.Key)
+			pt.Reset(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key)
+		}()
+
+		tr, im, insp, cat, collID, scalIdxID := setupScenario(t)
+
+		// Tick 1: dirty consumed, segments filtered out due to failed scalar index -> 0 tasks.
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		insp.mu.Lock()
+		assert.Empty(t, insp.tasks)
+		insp.mu.Unlock()
+
+		// Tick 2: clean & fallback disabled -> still 0 tasks.
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		insp.mu.Lock()
+		assert.Empty(t, insp.tasks)
+		insp.mu.Unlock()
+
+		// Drop the failed scalar index: MarkIndexAsDeleted notifies trigger outside locks.
+		cat.EXPECT().Update(mock.Anything, mock.Anything).Return(nil).Once()
+		require.NoError(t, im.MarkIndexAsDeleted(context.Background(), collID, []UniqueID{scalIdxID}))
+
+		// Tick 3: next global tick must wake collection immediately and enqueue compaction.
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		insp.mu.Lock()
+		assert.NotEmpty(t, insp.tasks, "dropping failed scalar index must schedule compaction on next tick even with fallback disabled")
+		insp.mu.Unlock()
+	})
+
+	t.Run("hot-updating DVForceAllIndexReady=false wakes collection on next tick with fallback disabled", func(t *testing.T) {
+		pt := paramtable.Get()
+		pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
+		pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "true")
+		pt.Save(pt.DataCoordCfg.DVForceAllIndexReady.Key, "true")
+		pt.Save(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key, "false")
+		defer func() {
+			pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
+			pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
+			pt.Reset(pt.DataCoordCfg.DVForceAllIndexReady.Key)
+			pt.Reset(pt.DataCoordCfg.CompactionFullFallbackEnabled.Key)
+		}()
+
+		tr, _, insp, _, _, _ := setupScenario(t)
+
+		// Tick 1: dirty consumed, segments filtered out due to failed scalar index -> 0 tasks.
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		insp.mu.Lock()
+		assert.Empty(t, insp.tasks)
+		insp.mu.Unlock()
+
+		// Tick 2: clean & fallback disabled -> still 0 tasks.
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		insp.mu.Lock()
+		assert.Empty(t, insp.tasks)
+		insp.mu.Unlock()
+
+		// Hot-update DVForceAllIndexReady=false: config signature change triggers refresh sweep.
+		pt.Save(pt.DataCoordCfg.DVForceAllIndexReady.Key, "false")
+
+		// Tick 3: next global tick must inspect collection and enqueue compaction.
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		insp.mu.Lock()
+		assert.NotEmpty(t, insp.tasks, "hot-updating DVForceAllIndexReady=false must schedule compaction on next tick even with fallback disabled")
+		insp.mu.Unlock()
 	})
 }

@@ -143,6 +143,7 @@ type compactionConfigSignature struct {
 	targetVecIndexVersion          int64
 	forceRebuildScalarSegmentIndex bool
 	targetScalarIndexVersion       int64
+	dvForceAllIndexReady           bool
 }
 
 func currentCompactionConfigSignature() compactionConfigSignature {
@@ -169,6 +170,7 @@ func currentCompactionConfigSignature() compactionConfigSignature {
 		targetVecIndexVersion:          cfg.TargetVecIndexVersion.GetAsInt64(),
 		forceRebuildScalarSegmentIndex: cfg.ForceRebuildScalarSegmentIndex.GetAsBool(),
 		targetScalarIndexVersion:       cfg.TargetScalarIndexVersion.GetAsInt64(),
+		dvForceAllIndexReady:           cfg.DVForceAllIndexReady.GetAsBool(),
 	}
 }
 
@@ -275,21 +277,28 @@ func (t *compactionTrigger) ensureTrackingInitialized() {
 			}
 			if t.meta.MetaStore != nil {
 				for _, coll := range t.meta.GetCollections() {
-					if collectionHasTTL(coll) {
+					if coll.IsCreated() && collectionHasTTL(coll) {
 						t.setCollectionTTL(coll.ID, true)
 					}
 				}
 				t.meta.MetaStore.OnCollectionAdded(func(collID int64) {
-					if coll := t.meta.GetCollection(collID); coll != nil {
+					if coll := t.meta.GetCollection(collID); coll != nil && coll.IsCreated() {
 						t.setCollectionTTL(collID, collectionHasTTL(coll))
+						t.MarkCollectionDirty(collID)
 					}
-					t.MarkCollectionDirty(collID)
 				})
 				t.meta.MetaStore.OnCollectionAltered(func(_, updated *metacache.CollectionInfo) {
 					if updated != nil {
-						t.setCollectionTTL(updated.ID, collectionHasTTL(updated))
-						t.MarkCollectionDirty(updated.ID)
+						if updated.IsCreated() {
+							t.setCollectionTTL(updated.ID, collectionHasTTL(updated))
+							t.MarkCollectionDirty(updated.ID)
+						} else {
+							t.removeCollectionTracking(updated.ID)
+						}
 					}
+				})
+				t.meta.MetaStore.OnCollectionDropping(func(collID int64) {
+					t.removeCollectionTracking(collID)
 				})
 				t.meta.MetaStore.OnCollectionRemoved(func(collID int64) {
 					t.removeCollectionTracking(collID)
@@ -298,6 +307,7 @@ func (t *compactionTrigger) ensureTrackingInitialized() {
 		}
 		if t.indexMeta != nil {
 			t.indexMeta.RegisterIndexFinishCallback(t.MarkCollectionDirty)
+			t.indexMeta.RegisterIndexDropCallback(t.MarkCollectionDirty)
 		}
 	})
 }
@@ -899,6 +909,14 @@ func (t *compactionTrigger) handleSignal(signal *CompactionSignal) error {
 					t.restoreDirtyCollections(targetColls[idx:], dirtySet)
 					t.commitFallbackProgress(&plan, processed)
 					return nil
+				}
+
+				// Check local MetaStore snapshot before calling handler.GetCollection so
+				// collections deleted or no longer Created between batches skip immediately
+				// without triggering GetCollection's retry backoff loop.
+				if rawColl := t.meta.GetCollection(collID); rawColl == nil || !rawColl.IsCreated() {
+					markProcessed(collID)
+					continue
 				}
 
 				coll, err := t.getCollection(ctx, collID)

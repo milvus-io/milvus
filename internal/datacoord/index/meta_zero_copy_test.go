@@ -17,16 +17,19 @@
 package index
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metacache"
+	metastoremocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -260,24 +263,37 @@ func TestGetIndexedSegmentsConcurrentRetirementRace(t *testing.T) {
 	}
 
 	var missed atomic.Int64
+	var reads atomic.Int64
 	var stop atomic.Bool
+	var readyWg sync.WaitGroup
 	var wg sync.WaitGroup
 
 	// Concurrent readers calling GetIndexedSegments continuously while the writer
 	// monotonically publishes summaries and retires tasks under the segment lock.
 	const readers = 4
+	readyWg.Add(readers)
 	for r := 0; r < readers; r++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			// Complete one read before signaling ready so the writer cannot finish
+			// retirement before every reader goroutine has started executing.
+			got := im.GetIndexedSegments(collID, segIDs, []UniqueID{101})
+			reads.Add(1)
+			if len(got) != numSegs {
+				missed.Add(1)
+			}
+			readyWg.Done()
 			for !stop.Load() {
 				got := im.GetIndexedSegments(collID, segIDs, []UniqueID{101})
+				reads.Add(1)
 				if len(got) != numSegs {
 					missed.Add(1)
 				}
 			}
 		}()
 	}
+	readyWg.Wait()
 
 	locks := im.getSegmentIndexMapLocks()
 	for i, sid := range segIDs {
@@ -298,5 +314,145 @@ func TestGetIndexedSegmentsConcurrentRetirementRace(t *testing.T) {
 
 	stop.Store(true)
 	wg.Wait()
+	require.GreaterOrEqual(t, reads.Load(), int64(readers), "concurrent readers must execute GetIndexedSegments during retirement")
 	require.Zero(t, missed.Load(), "GetIndexedSegments must never observe false during concurrent summary retirement")
+}
+
+func TestGetIndexedSegmentsMultiPhysicalIndexAndSameBuildIDPrecedence(t *testing.T) {
+	cases := []struct {
+		name       string
+		numIndexes int
+	}{
+		{name: "linear_path_4_indexes", numIndexes: 4},
+		{name: "map_path_above_threshold", numIndexes: summaryLinearScanThreshold + 4},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const (
+				collID      UniqueID = 1
+				scalarField UniqueID = 101
+			)
+			numIndexes := tc.numIndexes
+			schema := &schemapb.CollectionSchema{
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+					{FieldID: scalarField, Name: "str_col", DataType: schemapb.DataType_VarChar},
+				},
+			}
+
+			im := &IndexMeta{
+				Indexes:        make(map[UniqueID]map[UniqueID]*model.Index),
+				SegmentIndexes: typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]](),
+			}
+			im.SetCollectionSchemaGetter(func(UniqueID) *schemapb.CollectionSchema { return schema })
+
+			im.Indexes[collID] = make(map[UniqueID]*model.Index, numIndexes)
+			indexIDs := make([]UniqueID, 0, numIndexes)
+			for i := 0; i < numIndexes; i++ {
+				idxID := UniqueID(1000 + i)
+				indexIDs = append(indexIDs, idxID)
+				im.Indexes[collID][idxID] = &model.Index{
+					CollectionID: collID,
+					FieldID:      scalarField,
+					IndexID:      idxID,
+					IndexName:    "scalar_idx",
+				}
+			}
+
+			makeFullSummaries := func(baseBuildID int64) []*datapb.SegmentIndexSummary {
+				res := make([]*datapb.SegmentIndexSummary, 0, numIndexes)
+				for i, idxID := range indexIDs {
+					res = append(res, &datapb.SegmentIndexSummary{
+						IndexId:     idxID,
+						BuildId:     baseBuildID + int64(i),
+						HasArtifact: true,
+					})
+				}
+				return res
+			}
+
+			// Seg 1: all summaries finished, no tasks -> ready.
+			// Seg 2: missing last summary (numIndexes-1 summaries) -> not ready (O(1) count fast reject).
+			// Seg 3: missing last summary + 1 unrelated summary (numIndexes summaries total) -> not ready (map path must not leak Seg 1 entries).
+			// Seg 4: all summaries finished, BUT task on last index has SAME BuildID with state Failed -> NOT ready (task takes precedence).
+			// Seg 5: all summaries finished, BUT task on last index has SAME BuildID with IsDeleted=true -> NOT ready (task takes precedence).
+			// Seg 6: all summaries finished, task on last index has SAME BuildID with state Finished -> ready.
+			// Seg 7: all summaries finished, task on last index has OLDER BuildID with state Failed -> ready (newer summary wins).
+			// Seg 8: all summaries finished, task on last index has NEWER BuildID with state InProgress -> NOT ready (newer task wins).
+			seg2Sums := makeFullSummaries(200)[:numIndexes-1]
+			seg3Sums := append(append([]*datapb.SegmentIndexSummary(nil), makeFullSummaries(300)[:numIndexes-1]...), &datapb.SegmentIndexSummary{
+				IndexId: 9999, BuildId: 399, HasArtifact: true,
+			})
+
+			store := metacache.NewMetaStore(nil)
+			store.LoadSegments([]*datapb.SegmentInfo{
+				{ID: 1, CollectionID: collID, State: commonpb.SegmentState_Flushed, IndexSummaries: makeFullSummaries(100)},
+				{ID: 2, CollectionID: collID, State: commonpb.SegmentState_Flushed, IndexSummaries: seg2Sums},
+				{ID: 3, CollectionID: collID, State: commonpb.SegmentState_Flushed, IndexSummaries: seg3Sums},
+				{ID: 4, CollectionID: collID, State: commonpb.SegmentState_Flushed, IndexSummaries: makeFullSummaries(400)},
+				{ID: 5, CollectionID: collID, State: commonpb.SegmentState_Flushed, IndexSummaries: makeFullSummaries(500)},
+				{ID: 6, CollectionID: collID, State: commonpb.SegmentState_Flushed, IndexSummaries: makeFullSummaries(600)},
+				{ID: 7, CollectionID: collID, State: commonpb.SegmentState_Flushed, IndexSummaries: makeFullSummaries(700)},
+				{ID: 8, CollectionID: collID, State: commonpb.SegmentState_Flushed, IndexSummaries: makeFullSummaries(800)},
+			})
+			im.summarySource = store
+
+			lastIdx := indexIDs[numIndexes-1]
+			lastOffset := int64(numIndexes - 1)
+			addTask := func(segID, buildID UniqueID, state commonpb.IndexState, deleted bool) {
+				m := typeutil.NewConcurrentMap[UniqueID, *model.SegmentIndex]()
+				m.Insert(lastIdx, &model.SegmentIndex{
+					SegmentID:    segID,
+					CollectionID: collID,
+					IndexID:      lastIdx,
+					BuildID:      buildID,
+					IndexState:   state,
+					IsDeleted:    deleted,
+				})
+				im.SegmentIndexes.Insert(segID, m)
+			}
+			addTask(4, 400+lastOffset, commonpb.IndexState_Failed, false)
+			addTask(5, 500+lastOffset, commonpb.IndexState_Finished, true)
+			addTask(6, 600+lastOffset, commonpb.IndexState_Finished, false)
+			addTask(7, 700+lastOffset-1, commonpb.IndexState_Failed, false)
+			addTask(8, 800+lastOffset+1, commonpb.IndexState_InProgress, false)
+
+			got := im.GetIndexedSegments(collID, []UniqueID{1, 2, 3, 4, 5, 6, 7, 8}, []UniqueID{scalarField})
+			assert.Equal(t, []int64{1, 6, 7}, got)
+		})
+	}
+}
+
+func TestIndexMeta_RegisterIndexDropCallbackOutsideLocks(t *testing.T) {
+	const (
+		collID UniqueID = 42
+		idxID  UniqueID = 1001
+	)
+	cat := metastoremocks.NewGenericCatalog(t)
+	im := &IndexMeta{
+		Catalog:        cat,
+		Indexes:        make(map[UniqueID]map[UniqueID]*model.Index),
+		SegmentIndexes: typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]](),
+	}
+	im.Indexes[collID] = map[UniqueID]*model.Index{
+		idxID: {CollectionID: collID, FieldID: 102, IndexID: idxID, IndexName: "scalar_idx"},
+	}
+
+	var notified []UniqueID
+	var remainingInCallback int
+	im.RegisterIndexDropCallback(func(id UniqueID) {
+		notified = append(notified, id)
+		// Acquiring fieldIndexLock.RLock inside callback proves notification runs outside fieldIndexLock.
+		remainingInCallback = len(im.GetIndexesForCollection(id, ""))
+	})
+
+	cat.EXPECT().Update(mock.Anything, mock.Anything).Return(nil).Once()
+	require.NoError(t, im.MarkIndexAsDeleted(context.Background(), collID, []UniqueID{idxID}))
+	assert.Equal(t, []UniqueID{collID}, notified)
+	assert.Equal(t, 0, remainingInCallback, "deleted index must already be published before callback fires")
+
+	// Idempotent re-drop of already deleted index must not notify again.
+	require.NoError(t, im.MarkIndexAsDeleted(context.Background(), collID, []UniqueID{idxID}))
+	assert.Len(t, notified, 1)
 }
