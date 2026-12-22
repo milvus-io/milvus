@@ -14,8 +14,8 @@ func TestImportRoutingPinsLogicalBucketsAndWALScope(t *testing.T) {
 	table, err := Compile([]string{"s", "other", "a", "b"}, []*etcdpb.CollectionShardInfo{
 		{State: etcdpb.ShardState_ShardSplitSourcePreparing},
 		{Residues: []uint32{1, 3}},
-		{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}, PhysicalWriteVchannel: "s"},
-		{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{2}, PhysicalWriteVchannel: "s"},
+		{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}},
+		{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{2}},
 	}, 4)
 	require.NoError(t, err)
 	route := table.ImportImage()

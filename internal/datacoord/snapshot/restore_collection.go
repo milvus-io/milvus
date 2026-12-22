@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
 // RestoreCollectionManager is wired directly to RootCoord inside Coordinator.
@@ -162,20 +163,27 @@ func (sm *Manager) ApplyRestoreCollection(ctx context.Context, result message.Br
 }
 
 func remapSnapshotRouting(src *datapb.SnapshotShardRouting, mapping map[string]string, targets []string) (*datapb.SnapshotShardRouting, error) {
-	if src.GetShardModulus() == 0 || len(src.GetChannelResidues()) != len(mapping) {
+	byChannel, ok := metautil.IndexShardResidues(src.GetShards())
+	if !ok || src.GetShardModulus() == 0 || len(byChannel) != len(mapping) {
 		return nil, merr.WrapErrDataIntegrityMsg("snapshot shard routing does not cover the restored channel set")
 	}
-	restored := &datapb.SnapshotShardRouting{ShardModulus: src.GetShardModulus(), ChannelResidues: map[string]*datapb.Uint32List{}}
+	byTarget := make(map[string][]uint32, len(mapping))
 	for from, to := range mapping {
-		residues := src.GetChannelResidues()[from]
-		if len(residues.GetValues()) == 0 {
+		residues := byChannel[from]
+		if len(residues) == 0 {
 			return nil, merr.WrapErrDataIntegrityMsg("snapshot channel %s has no residues", from)
 		}
-		restored.ChannelResidues[to] = proto.CloneOf(residues)
+		byTarget[to] = slices.Clone(residues)
+	}
+	restored := &datapb.SnapshotShardRouting{
+		ShardModulus: src.GetShardModulus(),
+		Shards:       make([]*datapb.ShardResidues, len(targets)),
 	}
 	infos := make([]*etcdpb.CollectionShardInfo, len(targets))
 	for i, target := range targets {
-		infos[i] = &etcdpb.CollectionShardInfo{Residues: restored.ChannelResidues[target].GetValues()}
+		residues := byTarget[target]
+		restored.Shards[i] = &datapb.ShardResidues{Vchannel: target, Residues: residues}
+		infos[i] = &etcdpb.CollectionShardInfo{Residues: residues}
 	}
 	if _, err := routing.Compile(targets, infos, restored.ShardModulus); err != nil {
 		return nil, err

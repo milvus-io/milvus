@@ -93,17 +93,21 @@ func coordinateOf(t *metastore.ModelType, v any) ([]string, error) {
 	return t.Coordinate(v), nil
 }
 
+type stagedViewChunk struct {
+	key, val, prefix string
+}
+
 // applyAction records action into b. Its entry is a value of a registered
 // model type or a Subtree; any other entry is a caller programming error.
 //
 // revisioned tells that the backend reports revisions, which an
 // UnchangedSince condition needs.
-func (kc *Catalog) applyAction(ctx context.Context, b *txn.Builder, action metastore.UpdateAction, revisioned bool, retiredViews *[]string) error {
+func (kc *Catalog) applyAction(ctx context.Context, b *txn.Builder, action metastore.UpdateAction, revisioned bool, retiredViews *[]string, stagedChunks *[]stagedViewChunk) error {
 	if s, ok := action.Entry.(metastore.Subtree); ok {
 		return applySubtree(b, action, s)
 	}
 	if t, ok := metastore.ModelTypeOf(action.Entry); ok {
-		return kc.applyValue(ctx, b, action, t, action.Entry, revisioned, retiredViews)
+		return kc.applyValue(ctx, b, action, t, action.Entry, revisioned, retiredViews, stagedChunks)
 	}
 	return merr.WrapErrServiceInternalMsg("datacoord catalog cannot apply entry %T", action.Entry)
 }
@@ -111,7 +115,7 @@ func (kc *Catalog) applyAction(ctx context.Context, b *txn.Builder, action metas
 // applyValue records one action on v, a value of t, into b. The action
 // decides how to write (save or delete one record); the type supplies the
 // coordinate and, for a save, the encoded value.
-func (kc *Catalog) applyValue(ctx context.Context, b *txn.Builder, action metastore.UpdateAction, t *metastore.ModelType, v any, revisioned bool, retiredViews *[]string) error {
+func (kc *Catalog) applyValue(ctx context.Context, b *txn.Builder, action metastore.UpdateAction, t *metastore.ModelType, v any, revisioned bool, retiredViews *[]string, stagedChunks *[]stagedViewChunk) error {
 	coord, err := coordinateOf(t, v)
 	if err != nil {
 		return err
@@ -123,9 +127,12 @@ func (kc *Catalog) applyValue(ctx context.Context, b *txn.Builder, action metast
 	switch action.Type {
 	case metastore.ActionAdd, metastore.ActionUpdate:
 		if t == metastore.DataViewType {
-			dvKey, dvVal, err := kc.prepareDataView(ctx, v.(*viewpb.DataViewOfCollection))
+			dvKey, dvVal, dvPrefix, err := kc.prepareDataView(ctx, v.(*viewpb.DataViewOfCollection))
 			if err != nil {
 				return err
+			}
+			if dvPrefix != "" {
+				*stagedChunks = append(*stagedChunks, stagedViewChunk{key: dvKey, val: dvVal, prefix: dvPrefix})
 			}
 			b.Save(dvKey, dvVal)
 			break

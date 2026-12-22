@@ -745,11 +745,14 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 	var shardRouting *datapb.SnapshotShardRouting
 	if collInfo.ShardModulus != 0 {
 		numShards = int64(len(collInfo.PublishedReadVChannels()))
-		shardRouting = &datapb.SnapshotShardRouting{ShardModulus: collInfo.ShardModulus, ChannelResidues: map[string]*datapb.Uint32List{}}
+		shardRouting = &datapb.SnapshotShardRouting{ShardModulus: collInfo.ShardModulus}
 		for i, name := range collInfo.VChannelNames {
 			shard := collInfo.ShardInfos[i]
 			if shard.GetState() == etcdpb.ShardState_ShardNormal {
-				shardRouting.ChannelResidues[name] = &datapb.Uint32List{Values: slices.Clone(shard.GetResidues())}
+				shardRouting.Shards = append(shardRouting.Shards, &datapb.ShardResidues{
+					Vchannel: name,
+					Residues: slices.Clone(shard.GetResidues()),
+				})
 			}
 		}
 	}

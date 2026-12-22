@@ -17,8 +17,12 @@
 package dataview
 
 import (
+	"context"
+	"sort"
+	"strconv"
 	"sync"
 
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -29,19 +33,24 @@ func isStandbySplitShard(shard *viewpb.DataViewOfShard) bool {
 	return shard.GetSplitSource() != nil && shard.GetSplitSource().GetSwitchTimetick() == 0
 }
 
-// PrepareShardSplit serializes split DataView transitions (prewarm, cutover,
+// BeginSplitViewUpdate serializes split DataView transitions (prewarm, cutover,
 // drain completion) with Flush, compaction, and reconciliation. The caller
 // persists the new DataView while holding the per-collection lock, then
-// invokes commit() before releasing it.
-func (m *dataViewManager) BeginSplitViewUpdate(collectionID int64) (base, next *viewpb.DataViewOfCollection, commit func() error, abort func(), err error) {
+// invokes commit() before releasing it, or quarantine() if an ambiguous
+// catalog error leaves the persisted outcome uncertain.
+func (m *dataViewManager) BeginSplitViewUpdate(ctx context.Context, collectionID int64) (base, next *viewpb.DataViewOfCollection, commit func() error, abort func(), quarantine func(), err error) {
 	state, unlock := m.lockStateForMutation(collectionID)
 	if state == nil {
-		return nil, nil, nil, nil, merr.WrapErrServiceNotReadyMsg("collection %d DataView was dropped", collectionID)
+		return nil, nil, nil, nil, nil, merr.WrapErrServiceNotReadyMsg("collection %d DataView was dropped", collectionID)
+	}
+	if err := m.syncQuarantinedStateLocked(ctx, state); err != nil {
+		unlock()
+		return nil, nil, nil, nil, nil, err
 	}
 	base = latestView(state)
 	if base == nil {
 		unlock()
-		return nil, nil, nil, nil, merr.WrapErrServiceNotReadyMsg("collection %d has no published DataView", collectionID)
+		return nil, nil, nil, nil, nil, merr.WrapErrServiceNotReadyMsg("collection %d has no published DataView", collectionID)
 	}
 	next = canonicalDataViewClone(base)
 	next.DataVersion = nextDataVersion(base, dataViewAdvanceCompact)
@@ -55,7 +64,57 @@ func (m *dataViewManager) BeginSplitViewUpdate(collectionID int64) (base, next *
 		})
 		return result
 	}
-	return base, next, commit, func() { once.Do(unlock) }, nil
+	abort = func() { once.Do(unlock) }
+	quarantine = func() {
+		once.Do(func() {
+			state.needCatalogSync = true
+			unlock()
+		})
+	}
+	return base, next, commit, abort, quarantine, nil
+}
+
+// syncQuarantinedStateLocked reconciles in-memory DataViews from the catalog
+// after an ambiguous split persistence failure before allowing subsequent
+// mutations or latest-view reads to observe a potentially stale snapshot.
+func (m *dataViewManager) syncQuarantinedStateLocked(ctx context.Context, state *collectionState) error {
+	if !state.needCatalogSync {
+		return nil
+	}
+	if m.catalog == nil {
+		state.needCatalogSync = false
+		return nil
+	}
+	views, err := metastore.ListValues[*viewpb.DataViewOfCollection](ctx, m.catalog, metastore.DataViewType, []string{strconv.FormatInt(state.id, 10)})
+	if err != nil {
+		return err
+	}
+	var stats map[int64]SegmentStats
+	if state.latest != nil {
+		stats = state.latest.stats
+	}
+	sort.Slice(views, func(i, j int) bool {
+		return compareDataVersion(views[i].GetDataVersion(), views[j].GetDataVersion()) < 0
+	})
+	for _, v := range views {
+		key := protoVersionToStruct(v.GetDataVersion())
+		if state.versions[key] != nil {
+			continue
+		}
+		if err := m.persistMemoryLockedWithStats(state, v, stats); err != nil {
+			return err
+		}
+	}
+	if len(views) > 0 {
+		highest := protoVersionToStruct(views[len(views)-1].GetDataVersion())
+		if entry := state.versions[highest]; entry != nil && (state.latest == nil || compareDataVersion(entry.view.GetDataVersion(), state.latest.view.GetDataVersion()) > 0) {
+			state.latest = entry
+			m.publishDataViewLocked(state)
+			state.changed.NotifyAll()
+		}
+	}
+	state.needCatalogSync = false
+	return nil
 }
 
 // remapDrainingSplitFlush routes tail segments flushed on a switched-out source

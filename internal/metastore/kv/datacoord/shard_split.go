@@ -80,11 +80,6 @@ func (kc *Catalog) SaveShardSplitTask(ctx context.Context, previous, next *datap
 		return err
 	}
 	saves := map[string]string{key: string(raw)}
-	if next.GetState() == datapb.ShardSplitTaskState_ShardSplitDone {
-		if err := stageSplitSeedGC(saves, seedGCRecord(next)); err != nil {
-			return err
-		}
-	}
 	var deletes []string
 	var conditions []predicates.Predicate
 	if previous == nil {
@@ -100,9 +95,9 @@ func (kc *Catalog) SaveShardSplitTask(ctx context.Context, previous, next *datap
 			deletes = []string{activeKey}
 		}
 	}
-	var viewKey, viewValue string
+	var viewKey, viewValue, viewChunkPrefix string
 	if view != nil {
-		viewKey, viewValue, err = kc.prepareDataView(ctx, view)
+		viewKey, viewValue, viewChunkPrefix, err = kc.prepareDataView(ctx, view)
 		if err != nil {
 			return err
 		}
@@ -114,11 +109,13 @@ func (kc *Catalog) SaveShardSplitTask(ctx context.Context, previous, next *datap
 		// exact task root and, when paired, the corresponding view prove success.
 		got, readErr := kc.MetaKv.Load(ctx, key)
 		if readErr != nil || got != string(raw) {
+			kc.cleanupOrphanViewChunks(ctx, viewKey, viewValue, viewChunkPrefix)
 			return err
 		}
 		if view != nil {
 			got, readErr = kc.MetaKv.Load(ctx, viewKey)
 			if readErr != nil || got != viewValue {
+				kc.cleanupOrphanViewChunks(ctx, viewKey, viewValue, viewChunkPrefix)
 				return err
 			}
 		}

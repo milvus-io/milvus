@@ -23,17 +23,20 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/internal/coordinator/snmanager"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction"
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	pkindexmanifest "github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
@@ -41,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	dckv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/util/routing"
+	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
@@ -49,7 +53,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	streamtypes "github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
+	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type splitTestViews struct {
@@ -131,6 +136,7 @@ func splitFixture(t *testing.T) (*Server, *datapb.ShardSplitTaskInfo, *splitTest
 	require.NoError(t, err)
 	server := &Server{meta: m, ddl: &ddl.Callbacks{Deps: ddl.Deps{Meta: m}}, dataViewManager: manager, domainMetas: *dm, importMeta: imports, allocator: alloc, compactionInspector: queue}
 	server.SetSplitQueryViews(views)
+	server.SetSplitRetirePublisher(func(context.Context, *datapb.ShardSplitTaskInfo) error { return nil })
 	return server, task, views, queue
 }
 
@@ -153,7 +159,9 @@ func TestShardSplitRoutingLifecycle(t *testing.T) {
 	for _, state := range []datapb.ShardSplitTaskState{datapb.ShardSplitTaskState_ShardSplitPreparing, datapb.ShardSplitTaskState_ShardSplitSwitching} {
 		im, err := splitRoutingImage(base, task, state)
 		require.NoError(t, err)
-		require.EqualValues(t, 11, im.GetNextVchannelIndex())
+		nextIdx, err := nextSplitChannelIndex(im)
+		require.NoError(t, err)
+		require.EqualValues(t, 11, nextIdx)
 		require.True(t, proto.Equal(base, splitBaseImage(c)))
 		rt, err := routing.Compile(im.VirtualChannelNames, im.ShardInfos, im.ShardModulus)
 		require.NoError(t, err)
@@ -172,11 +180,11 @@ func TestShardSplitRoutingLifecycle(t *testing.T) {
 			case datapb.ShardSplitTaskState_ShardSplitPreparing:
 				require.True(t, to.Preparing())
 				require.Equal(t, "q_1v4", to.PhysicalWriteVChannel)
-				require.Equal(t, c.VChannelNames, im.PublishedShardTopology.ReadVchannels)
+				require.Equal(t, c.VChannelNames, routing.PublishedReadVChannels(im.VirtualChannelNames, im.ShardInfos))
 			case datapb.ShardSplitTaskState_ShardSplitSwitching:
 				require.False(t, to.Preparing())
 				require.Contains(t, task.TargetVchannels, to.LogicalVChannel)
-				require.Equal(t, []string{"r_1v9", "s_1v10", "p_1v8"}, im.PublishedShardTopology.ReadVchannels)
+				require.Equal(t, []string{"p_1v8", "r_1v9", "s_1v10"}, routing.PublishedReadVChannels(im.VirtualChannelNames, im.ShardInfos))
 			}
 		}
 	}
@@ -186,32 +194,26 @@ func TestShardSplitRoutingLifecycle(t *testing.T) {
 	require.Error(t, err)
 	_, err = nextSplitChannelIndex(&etcdpb.ShardRoutingImage{VirtualChannelNames: []string{"bad"}})
 	require.Error(t, err)
-	_, err = nextSplitChannelIndex(&etcdpb.ShardRoutingImage{NextVchannelIndex: ^uint32(0)})
+	_, err = nextSplitChannelIndex(&etcdpb.ShardRoutingImage{VirtualChannelNames: []string{"p_1v4294967294"}})
 	require.Error(t, err)
 }
 
 func TestShardSplitReplicaPrepareAndActivate(t *testing.T) {
 	s, task, views, _ := splitFixture(t)
 	ctx := t.Context()
-	c, err := s.meta.GetCollectionOrNotFound(31)
-	require.NoError(t, err)
-	base := splitBaseImage(c)
-	image, err := splitRoutingImage(base, task, datapb.ShardSplitTaskState_ShardSplitPreparing)
-	require.NoError(t, err)
 	src := task.GetSourceVchannel()
 	targets := task.GetTargetVchannels()
 	prepare := message.MustAsBroadcastPrepareShardSplitMessageV2(
 		message.NewPrepareShardSplitMessageBuilderV2().
 			WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 31, SplitTaskId: 9, SourceVchannel: src, TargetVchannels: targets}).
-			WithBody(&message.PrepareShardSplitMessageBody{BaseRoutingImage: base, RoutingPostImage: image, ReplicateTopologyVersion: 444}).
+			WithBody(&message.PrepareShardSplitMessageBody{}).
 			WithBroadcast(append([]string{src}, targets...)).MustBuildBroadcast(),
 	)
 	require.NoError(t, s.ObserveShardSplitAck(ctx, prepare, 15))
 	require.NoError(t, s.ObserveShardSplitAck(ctx, prepare, 16))
 	active, err := s.meta.ActiveShardSplit(ctx, 31)
 	require.NoError(t, err)
-	require.EqualValues(t, 15, active.GetPrepareTimeTick())
-	require.EqualValues(t, 444, active.GetReplicateTopologyVersion())
+	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitCompacting, active.GetState())
 	require.NoError(t, s.stepShardSplit(ctx, active, false, true)) // no mixed rows -> Prewarming
 	active, err = s.meta.ActiveShardSplit(ctx, 31)
 	require.NoError(t, err)
@@ -227,18 +229,15 @@ func TestShardSplitReplicaPrepareAndActivate(t *testing.T) {
 	require.NoError(t, s.CheckShardSplitOperation(ctx, 31, "Import"))
 	require.NoError(t, s.CheckShardSplitOperation(ctx, 31, "CreatePartition"))
 	require.Error(t, s.CheckShardSplitOperation(ctx, 31, "AlterCollection"))
-	require.NoError(t, s.CheckSplitActivation(ctx, 31, 9))
 
 	// SwitchShardSplit transitions directly to Draining with local SwitchTimeTick.
 	wal := s.meta.StreamingNodeCatalog.(*splitTestWAL)
 	wal.base.State = streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED
 	wal.base.Split = &streamingpb.VChannelSplitState{SplitTaskId: 9, SwitchTimeTick: 20}
-	actImage, err := splitRoutingImage(image, task, datapb.ShardSplitTaskState_ShardSplitSwitching)
-	require.NoError(t, err)
 	act := message.MustAsBroadcastSwitchShardSplitMessageV2(
 		message.NewSwitchShardSplitMessageBuilderV2().
 			WithHeader(&message.SwitchShardSplitMessageHeader{CollectionId: 31, SplitTaskId: 9, SourceVchannel: src, TargetVchannels: targets, SwitchTimeTick: 18}).
-			WithBody(&message.SwitchShardSplitMessageBody{RoutingPostImage: actImage}).
+			WithBody(&message.SwitchShardSplitMessageBody{}).
 			WithBroadcast(append([]string{src}, targets...)).MustBuildBroadcast(),
 	)
 	require.Error(t, s.ObserveShardSplitAck(ctx, act, 20)) // tick <= local switchTick 20 rejected
@@ -248,7 +247,6 @@ func TestShardSplitReplicaPrepareAndActivate(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitDraining, active.State)
 	require.EqualValues(t, 20, active.SwitchTimeTick)
-	require.EqualValues(t, 25, active.TargetSwitchTimeTick)
 
 	// Drain completes once checkpoint & L0 materialization cover SwitchTimeTick.
 	wal.base.TransformMaterializedTimeTick = 20
@@ -324,7 +322,7 @@ func TestShardSplitPlannerAndDrainingDeleteCertificate(t *testing.T) {
 	wal.TransformMaterializedTimeTick = 20
 
 	// Active import blocks draining until finished.
-	require.NoError(t, s.importMeta.AddJob(ctx, &bulkimport.Job{ImportJob: &datapb.ImportJob{JobID: 42, CollectionID: 31, Vchannels: []string{src}, State: internalpb.ImportJobState_Uncommitted}, Tr: timerecord.NewTimeRecorder("split")}))
+	require.NoError(t, s.importMeta.AddJob(ctx, bulkimport.NewJob(&datapb.ImportJob{JobID: 42, CollectionID: 31, Vchannels: []string{src}, State: internalpb.ImportJobState_Uncommitted})))
 	done, err = s.drainSplitSource(ctx, task)
 	require.NoError(t, err)
 	require.False(t, done)
@@ -359,7 +357,7 @@ func TestShardSplitPlannerAndDrainingDeleteCertificate(t *testing.T) {
 	active, err := s.meta.ActiveShardSplit(ctx, 31)
 	require.NoError(t, err)
 	require.True(t, active.CollectionDropping)
-	require.NoError(t, s.CompleteDroppedShardSplit(ctx, 31, nil))
+	require.NoError(t, s.CompleteDroppedShardSplit(ctx, 31))
 	active, err = s.meta.ActiveShardSplit(ctx, 31)
 	require.NoError(t, err)
 	require.Nil(t, active)
@@ -450,4 +448,84 @@ type splitMockWAL struct {
 
 func (w *splitMockWAL) RawAppend(ctx context.Context, msg message.MutableMessage, _ ...streaming.AppendOption) (*streamtypes.AppendResult, error) {
 	return w.rawAppend(ctx, msg)
+}
+
+func TestShardSplitGatesHooksSessionsPKIndexAndDrainingFlush(t *testing.T) {
+	ctx := t.Context()
+	s, task, views, _ := splitFixture(t)
+	c := s.meta.GetCollection(task.CollectionId)
+	splitConfig(t, &Params.DataCoordCfg.EnableCompaction, "true")
+
+	// 1. flushChannels must include ShardFenced (Draining) and exclude Preparing targets & Retired sources.
+	collFlush := &meta.CollectionInfo{
+		ID:            77,
+		VChannelNames: []string{"s_prep", "s_fenced", "s_retired", "t_prep", "t_normal"},
+		ShardInfos: []*etcdpb.CollectionShardInfo{
+			{State: etcdpb.ShardState_ShardSplitSourcePreparing},
+			{State: etcdpb.ShardState_ShardFenced},
+			{State: etcdpb.ShardState_ShardRetired},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing},
+			{State: etcdpb.ShardState_ShardNormal},
+		},
+	}
+	require.Equal(t, []string{"s_prep", "s_fenced", "t_normal"}, flushChannels(collFlush))
+
+	// 2. Standalone nil-hook guard prevents SplitShard when L5 hooks are absent.
+	s.SetSplitRetirePublisher(nil)
+	_, err := s.SplitShard(ctx, c.ID, task.SourceVchannel)
+	require.ErrorContains(t, err, "hooks are not initialized")
+	s.SetSplitRetirePublisher(func(context.Context, *datapb.ShardSplitTaskInfo) error { return nil })
+	s.SetSplitQueryViews(nil)
+	_, err = s.SplitShard(ctx, c.ID, task.SourceVchannel)
+	require.ErrorContains(t, err, "hooks are not initialized")
+	s.SetSplitQueryViews(views)
+
+	// Setup primary role, DDL lock, and vchannel allocation for admission gate checks.
+	roleRPC := mockey.Mock(ddl.GetReplicationRole).To(func(context.Context) (replicateutil.Role, bool, error) {
+		return replicateutil.RolePrimary, false, nil
+	}).Build()
+	defer roleRPC.UnPatch()
+	lock := mockey.Mock((*ddl.Callbacks).StartBroadcastWithCollectionID).Return(&noopBroadcastAPI{}, nil).Build()
+	defer lock.UnPatch()
+	nodes := mockey.Mock((*snmanager.StreamingNodeManager).AllocVirtualChannels).Return(task.TargetVchannels, nil).Build()
+	defer nodes.UnPatch()
+
+	// 3. Session capability gate rejects mixed-version cluster sessions.
+	sess := sessionutil.NewMockSession(t)
+	s.session = sess
+	capableMap := map[string]*sessionutil.Session{
+		"1": {SessionRaw: sessionutil.SessionRaw{ServerID: 1, ShardSplitCapable: true}},
+		"2": {SessionRaw: sessionutil.SessionRaw{ServerID: 2, Stopping: true, ShardSplitCapable: false}},
+	}
+	legacyQN := map[string]*sessionutil.Session{
+		"3": {SessionRaw: sessionutil.SessionRaw{ServerID: 3, ShardSplitCapable: false}},
+	}
+	sess.EXPECT().GetSessions(mock.Anything, typeutil.ProxyRole).Return(capableMap, int64(1), nil)
+	sess.EXPECT().GetSessions(mock.Anything, typeutil.StreamingNodeRole).Return(capableMap, int64(1), nil)
+	sess.EXPECT().GetSessions(mock.Anything, typeutil.DataNodeRole).Return(capableMap, int64(1), nil)
+	sess.EXPECT().GetSessions(mock.Anything, typeutil.QueryNodeRole).Return(legacyQN, int64(1), nil).Once()
+	_, err = s.SplitShard(ctx, c.ID, task.SourceVchannel)
+	require.ErrorContains(t, err, "does not advertise shard split capability")
+
+	sess.EXPECT().GetSessions(mock.Anything, typeutil.QueryNodeRole).Return(capableMap, int64(1), nil)
+
+	// 4. PKIndex gate rejects collections when PKIndexEnabled is true on non-AutoID Int64/VarChar PK,
+	// or when pkindex-meta/manifest/<collID>/ keys exist in MetaKv.
+	splitConfig(t, &Params.StreamingCfg.PKIndexEnabled, "true")
+	require.False(t, splitCollectionEligible(c))
+	_, err = s.SplitShard(ctx, c.ID, task.SourceVchannel)
+	require.ErrorContains(t, err, "ineligible")
+	splitConfig(t, &Params.StreamingCfg.PKIndexEnabled, "false")
+
+	cat := s.meta.Catalog.(*dckv.Catalog)
+	manifestKey := pkindexmanifest.PointerKey(c.ID, task.SourceVchannel)
+	require.NoError(t, cat.MetaKv.Save(ctx, manifestKey, "ptr"))
+	_, err = s.SplitShard(ctx, c.ID, task.SourceVchannel)
+	require.ErrorContains(t, err, "PKIndex manifests")
+	require.NoError(t, cat.MetaKv.Remove(ctx, manifestKey))
+
+	s.allocator.(*allocator.MockAllocator).EXPECT().AllocN(int64(1)).Return(task.TaskId, task.TaskId+1, nil).Once()
+	admitted, err := s.SplitShard(ctx, c.ID, task.SourceVchannel)
+	require.NoError(t, err)
+	require.Equal(t, task.TaskId, admitted.GetTaskId())
 }

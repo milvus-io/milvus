@@ -316,10 +316,6 @@ func (c *Callbacks) BroadcastImport(ctx context.Context,
 		}
 		shardRouting = table.ImportImage()
 		vchannels = routing.ImportWALChannels(shardRouting, vchannels)
-	} else if coll.NextVChannelIndex > 0 {
-		// A pre-fence abort can restore the original modulus. A delayed proxy
-		// can still hold the removed target names.
-		vchannels = coll.VChannelNames
 	}
 	// The schema is shared with the collection view; filter a copy.
 	schema := proto.Clone(coll.Schema).(*schemapb.CollectionSchema)

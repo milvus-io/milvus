@@ -54,6 +54,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -1754,12 +1755,13 @@ func snapshotSplitChannelMapping(
 	if src.GetShardModulus() == 0 || coll.ShardModulus != src.GetShardModulus() {
 		return nil, merr.WrapErrDataIntegrityMsg("shard modulus mismatch between snapshot and target collection: snapshot=%d, target=%d", src.GetShardModulus(), coll.ShardModulus)
 	}
-	if len(src.GetChannelResidues()) != len(source) || len(coll.ShardInfos) != len(coll.VChannelNames) {
+	byChannel, ok := metautil.IndexShardResidues(src.GetShards())
+	if !ok || len(byChannel) != len(source) || len(coll.ShardInfos) != len(coll.VChannelNames) {
 		return nil, merr.WrapErrDataIntegrityMsg("incomplete shard residue metadata between snapshot and target collection %d", coll.ID)
 	}
 	srcInfos := make([]*etcdpb.CollectionShardInfo, len(source))
 	for i, ch := range source {
-		srcInfos[i] = &etcdpb.CollectionShardInfo{Residues: src.GetChannelResidues()[ch].GetValues()}
+		srcInfos[i] = &etcdpb.CollectionShardInfo{Residues: byChannel[ch]}
 	}
 	if _, err := routing.Compile(source, srcInfos, src.GetShardModulus()); err != nil {
 		return nil, err
@@ -1779,7 +1781,7 @@ func snapshotSplitChannelMapping(
 	}
 	mapping := make(map[string]string, len(source))
 	for _, from := range source {
-		want := slices.Clone(src.GetChannelResidues()[from].GetValues())
+		want := slices.Clone(byChannel[from])
 		slices.Sort(want)
 		matched := ""
 		for _, to := range target {

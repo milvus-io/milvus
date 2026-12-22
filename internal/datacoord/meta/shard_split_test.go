@@ -94,7 +94,6 @@ func TestShardSplitPrewarmSwitchDrainAndRetention(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitDraining, draining.State)
 	require.EqualValues(t, 60, draining.SwitchTimeTick)
-	require.EqualValues(t, 65, draining.TargetSwitchTimeTick)
 
 	// DataViewRetention must still retain source S while SplitSource is anchored.
 	retention := m.DataViewManager.DataViewRetention("s")
@@ -235,7 +234,7 @@ func TestShardSplitIncomingTargetAndAdmission(t *testing.T) {
 func TestShardSplitIncomingTargetAfterDropAndStateFallback(t *testing.T) {
 	ctx := t.Context()
 	m, task := splitFixture(t)
-	require.NoError(t, m.CompleteDroppedShardSplit(ctx, task.CollectionId, nil))
+	require.NoError(t, m.CompleteDroppedShardSplit(ctx, task.CollectionId))
 	require.Empty(t, m.ActiveShardSplits())
 	require.NoError(t, m.CheckShardSplitOperation(ctx, task.CollectionId, "DropPartition"))
 
@@ -256,5 +255,87 @@ func TestShardSplitIncomingTargetAfterDropAndStateFallback(t *testing.T) {
 		target, err := m.IncomingShardSplitTarget(ctx, task.CollectionId, "s", tc.target)
 		require.ErrorIs(t, err, tc.wantErr, tc.state)
 		require.Empty(t, target)
+	}
+}
+
+type ambiguousSplitCatalog struct {
+	*catalogkv.Catalog
+	failSaveOnce   bool
+	failActiveOnce bool
+}
+
+func (c *ambiguousSplitCatalog) SaveShardSplitTask(ctx context.Context, prev, next *datapb.ShardSplitTaskInfo, view *viewpb.DataViewOfCollection) error {
+	err := c.Catalog.SaveShardSplitTask(ctx, prev, next, view)
+	if err == nil && c.failSaveOnce {
+		c.failSaveOnce = false
+		return context.DeadlineExceeded
+	}
+	return err
+}
+
+func (c *ambiguousSplitCatalog) ActiveShardSplit(ctx context.Context, coll int64) (*datapb.ShardSplitTaskInfo, error) {
+	if c.failActiveOnce {
+		c.failActiveOnce = false
+		return nil, context.DeadlineExceeded
+	}
+	return c.Catalog.ActiveShardSplit(ctx, coll)
+}
+
+func TestAmbiguousSwitchAndDrainReconcileAgainstConcurrentFlush(t *testing.T) {
+	ctx := t.Context()
+	m, task := splitFixture(t)
+	rawCat := m.Catalog.(*catalogkv.Catalog)
+	wrapped := &ambiguousSplitCatalog{Catalog: rawCat}
+	m.Catalog = wrapped
+
+	activating := proto.CloneOf(task)
+	activating.State = datapb.ShardSplitTaskState_ShardSplitSwitching
+	require.NoError(t, m.SaveShardSplitTask(ctx, task, activating))
+
+	// 1. Ambiguous SwitchShardSplitView: commits in etcd, loses RPC + follow-up ActiveShardSplit read.
+	wrapped.failSaveOnce = true
+	wrapped.failActiveOnce = true
+	require.ErrorIs(t, m.SwitchShardSplitView(ctx, activating, 60, 65), context.DeadlineExceeded)
+
+	// 2. Concurrent PrepareFlush runs BEFORE SwitchShardSplitView retries: quarantine must sync
+	// the committed post-switch DataView from catalog and remap tail segment 33 onto "a".
+	tail := &datapb.SegmentInfo{ID: 33, CollectionID: 19, PartitionID: 7, InsertChannel: "s", SplitTargetVchannel: "a", State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, DataVersion: 1, TransformStartAfterTimetick: 55}
+	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(tail)))
+	flushView, commitFlush, abortFlush, err := m.DataViewManager.PrepareFlush(ctx, dataview.FlushDataViewEvent{
+		CollectionID:           19,
+		GrowingTransformStarts: map[string]uint64{"s": 60},
+		Segments:               []dataview.LoadableSegment{{SegmentID: 33, PartitionID: 7, VChannel: "s", SplitTargetVchannel: "a", ManifestVersion: 1, TransformStartAfterTimetick: 55}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.Catalog.Update(ctx, metastore.SaveDataView(flushView)))
+	commitFlush()
+	abortFlush()
+
+	// 3. Retry of SwitchShardSplitView with stale `activating` reconciles activeShardSplits
+	// to Draining without overwriting the newer flushed DataView.
+	require.NoError(t, m.SwitchShardSplitView(ctx, activating, 60, 65))
+	draining, err := m.ActiveShardSplit(ctx, 19)
+	require.NoError(t, err)
+	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitDraining, draining.GetState())
+	switched, err := m.ShardSplitViewSwitched(ctx, draining)
+	require.NoError(t, err)
+	require.True(t, switched)
+
+	// 4. Ambiguous FinishShardSplitDrain followed by retry also converges cleanly.
+	wrapped.failSaveOnce = true
+	wrapped.failActiveOnce = true
+	require.ErrorIs(t, m.FinishShardSplitDrain(ctx, draining), context.DeadlineExceeded)
+	require.NoError(t, m.FinishShardSplitDrain(ctx, draining))
+	retiring, err := m.ActiveShardSplit(ctx, 19)
+	require.NoError(t, err)
+	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitRetiringSource, retiring.GetState())
+	ref, err := m.DataViewManager.Latest(ctx, 19)
+	require.NoError(t, err)
+	defer ref.Deref()
+	for _, sh := range ref.DataView().GetShards() {
+		require.Nil(t, sh.GetSplitSource())
+		if sh.GetVchannel() == "a" {
+			require.Contains(t, sh.GetPartitions()[0].GetSegmentIds(), int64(33))
+		}
 	}
 }

@@ -280,7 +280,7 @@ func TestGetFlushStateZeroTimestamp(t *testing.T) {
 	}
 }
 
-func TestManualFlushSkipsFencedRetiredAndPreparingTargetShards(t *testing.T) {
+func TestManualFlushIncludesFencedSourceAndSkipsRetiredAndPreparingTargets(t *testing.T) {
 	ctx := t.Context()
 	coll := &meta.CollectionInfo{
 		ID:            101,
@@ -299,10 +299,9 @@ func TestManualFlushSkipsFencedRetiredAndPreparingTargetShards(t *testing.T) {
 	m.Ctx = ctx
 	m.MetaStore.PutCollection(coll)
 	m.MetaStore.LoadChannelCheckpoints(map[string]*msgpb.MsgPosition{
+		"s_fenced":   {MsgID: []byte{3}, Timestamp: 10},
 		"s_prep_src": {MsgID: []byte{1}, Timestamp: 50},
 		"u_normal":   {MsgID: []byte{2}, Timestamp: 60},
-		// s_fenced has a stale pre-switch checkpoint and t_preparing/s_retired have no checkpoint.
-		"s_fenced": {MsgID: []byte{3}, Timestamp: 10},
 	})
 
 	bc := &embeddedBroadcastAPI{}
@@ -318,14 +317,32 @@ func TestManualFlushSkipsFencedRetiredAndPreparingTargetShards(t *testing.T) {
 	}).Build()
 	defer patchBroadcast.UnPatch()
 
-	res, err := server.flushCollection(ctx, coll.ID, bc)
+	res, err := server.flushCollection(ctx, &datapb.FlushRequest{CollectionID: coll.ID}, bc)
 	require.NoError(t, err)
-	require.ElementsMatch(t, []string{"s_prep_src", "u_normal"}, broadcasted)
-	require.Len(t, res.GetChannelCps(), 2)
+	require.ElementsMatch(t, []string{"s_fenced", "s_prep_src", "u_normal"}, broadcasted)
+	require.Len(t, res.GetChannelCps(), 3)
+	require.EqualValues(t, 10, res.GetChannelCps()["s_fenced"].GetTimestamp())
 	require.EqualValues(t, 50, res.GetChannelCps()["s_prep_src"].GetTimestamp())
 	require.EqualValues(t, 60, res.GetChannelCps()["u_normal"].GetTimestamp())
 
-	stateResp, err := server.GetFlushState(ctx, &datapb.GetFlushStateRequest{CollectionID: coll.ID, FlushTs: 50})
+	// Streaming Flush returns FlushTs == 0 once AckSyncUp completes on all active/draining channels.
+	stateResp, err := server.GetFlushState(ctx, &datapb.GetFlushStateRequest{CollectionID: coll.ID, FlushTs: res.GetFlushTs()})
+	require.NoError(t, merr.Error(stateResp.GetStatus()))
+	require.NoError(t, err)
+	require.True(t, stateResp.GetFlushed())
+
+	// Legacy non-zero FlushTs waits for s_fenced as well while it is still ShardFenced.
+	stateResp, err = server.GetFlushState(ctx, &datapb.GetFlushStateRequest{CollectionID: coll.ID, FlushTs: 50})
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(stateResp.GetStatus()))
+	require.False(t, stateResp.GetFlushed())
+
+	m.MetaStore.LoadChannelCheckpoints(map[string]*msgpb.MsgPosition{
+		"s_fenced":   {MsgID: []byte{4}, Timestamp: 50},
+		"s_prep_src": {MsgID: []byte{1}, Timestamp: 50},
+		"u_normal":   {MsgID: []byte{2}, Timestamp: 60},
+	})
+	stateResp, err = server.GetFlushState(ctx, &datapb.GetFlushStateRequest{CollectionID: coll.ID, FlushTs: 50})
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(stateResp.GetStatus()))
 	require.True(t, stateResp.GetFlushed())

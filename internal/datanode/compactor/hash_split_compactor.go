@@ -37,11 +37,12 @@ import (
 // deliberately unassigned and a source row in such a residue fails the task.
 func compileHashSplitPlan(plan *datapb.CompactionPlan) (*routing.SplitTargets, error) {
 	task := plan.GetSplitRouting()
-	targets := task.GetTargetVchannels()
+	targets := task.GetTargets()
 	source := task.GetSourceVchannel()
 	if source == "" || source != plan.GetChannel() || len(targets) != 2 ||
-		targets[0] == "" || targets[1] == "" || targets[0] == targets[1] ||
-		targets[0] == source || targets[1] == source || len(task.GetTargetResidues()) != 2 {
+		targets[0].GetVchannel() == "" || targets[1].GetVchannel() == "" ||
+		targets[0].GetVchannel() == targets[1].GetVchannel() ||
+		targets[0].GetVchannel() == source || targets[1].GetVchannel() == source {
 		return nil, merr.WrapErrServiceInternalMsg("invalid source or targets for hash split plan %d", plan.GetPlanID())
 	}
 
@@ -61,7 +62,7 @@ func compileHashSplitPlan(plan *datapb.CompactionPlan) (*routing.SplitTargets, e
 		return nil, merr.WrapErrServiceInternalMsg("hash split plan %d needs at least two segment IDs", plan.GetPlanID())
 	}
 	return routing.CompileSplitTargets(task.GetNewShardModulus(),
-		task.GetTargetResidues()[targets[0]].GetValues(), task.GetTargetResidues()[targets[1]].GetValues())
+		targets[0].GetResidues(), targets[1].GetResidues())
 }
 
 // hashSplit streams all mixed segments of one partition through the ordinary
@@ -136,7 +137,7 @@ func (t *mixCompactionTask) hashSplit(ctx context.Context) ([]*datapb.Compaction
 			return nil, err
 		}
 		for _, output := range writer.GetCompactionSegments() {
-			output.SplitTargetVchannel = t.plan.GetSplitRouting().GetTargetVchannels()[i]
+			output.SplitTargetVchannel = t.plan.GetSplitRouting().GetTargets()[i].GetVchannel()
 			// A subsequence of a sorted input preserves order. Concatenating
 			// sorted segments makes no such guarantee.
 			if len(inputs) == 1 {

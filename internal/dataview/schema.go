@@ -33,6 +33,9 @@ func (m *dataViewManager) AdvanceSchema(ctx context.Context, collectionID int64,
 }
 
 func (m *dataViewManager) advanceSchemaLocked(ctx context.Context, state *collectionState, target int32, project Projector) (*viewpb.DataVersion, <-chan struct{}, error) {
+	if err := m.syncQuarantinedStateLocked(ctx, state); err != nil {
+		return nil, nil, err
+	}
 	base := latestView(state)
 	if base == nil {
 		return nil, nil, merr.WrapErrServiceNotReadyMsg("collection %d DataView is not initialized", state.id)

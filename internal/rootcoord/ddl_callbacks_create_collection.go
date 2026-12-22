@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
 type collectionDataViewCreator interface {
@@ -143,12 +144,14 @@ func (c *DDLCallback) applyCollectionCreation(ctx context.Context, result messag
 	newCollInfo := newCollectionModelWithMessage(header, body, result)
 	newCollInfo.State = state
 	if restored != nil {
+		byChannel, ok := metautil.IndexShardResidues(restored.GetShards())
+		if !ok {
+			return merr.WrapErrDataIntegrityMsg("invalid restored snapshot shard routing for collection %d", header.CollectionId)
+		}
 		for _, name := range newCollInfo.VirtualChannelNames {
-			newCollInfo.ShardInfos[name].Residues = slices.Clone(restored.ChannelResidues[name].GetValues())
+			newCollInfo.ShardInfos[name].Residues = slices.Clone(byChannel[name])
 		}
 		newCollInfo.ShardModulus = restored.ShardModulus
-		newCollInfo.NextVChannelIndex = uint32(len(newCollInfo.VirtualChannelNames))
-		newCollInfo.PublishedShardTopology = &etcdpb.PublishedShardTopology{ReadVchannels: slices.Clone(newCollInfo.VirtualChannelNames)}
 	}
 	if err := c.meta.AddCollection(ctx, newCollInfo); err != nil {
 		return merr.Wrap(err, "failed to add collection to meta table")

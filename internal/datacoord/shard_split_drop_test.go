@@ -65,7 +65,7 @@ func TestShardSplitDropPreemptsActivatingBroadcast(t *testing.T) {
 	require.NoError(t, s.meta.RecoverShardSplits(ctx))
 	after := activeSplitTask(t, s, task.CollectionId)
 	require.True(t, after.CollectionDropping)
-	require.NoError(t, s.CompleteDroppedShardSplit(ctx, task.CollectionId, map[string]uint64{task.SourceVchannel: 100}))
+	require.NoError(t, s.CompleteDroppedShardSplit(ctx, task.CollectionId))
 	cat := s.meta.Catalog.(*dckv.Catalog)
 	active, err := cat.ActiveShardSplit(ctx, task.CollectionId)
 	require.NoError(t, err)

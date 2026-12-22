@@ -444,7 +444,7 @@ func TestReconcileOrphanImportSegments(t *testing.T) {
 		State: commonpb.SegmentState_Flushed,
 	})))
 	// Only the V2 task's sorted segment list references this segment.
-	_, err = addImportSegment(ctx, mt, 106, 1, 11, 2, 3, "v0", datapb.SegmentLevel_L1, 1, 4)
+	_, err = addImportSegment(ctx, mt, 106, 1, 11, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, 1, 4)
 	require.NoError(t, err)
 
 	v3task := NewImportTaskV3(&datapb.ImportTaskV3{JobId: 1, TaskId: 10, CollectionId: 2, SegmentId: 100}, importMeta, mt, nil)

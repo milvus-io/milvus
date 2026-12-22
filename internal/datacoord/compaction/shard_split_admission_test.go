@@ -59,7 +59,7 @@ func TestShardSplitInspectorEnforcesLifecycleCompactionGuardAndL0SwitchCut(t *te
 	alloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(100), nil).Once()
 	inspector := NewCompactionInspector(m, taskMeta, nil, nil, nil, nil, nil, alloc, nil, nil, nil, nil)
 
-	// Ordinary MixCompaction is blocked on source S already during PreSplitCompacting/Prewarming.
+	// Ordinary MixCompaction is blocked on source S already during Compacting/Prewarming.
 	prewarm := &datapb.ShardSplitTaskInfo{
 		TaskId:          19,
 		CollectionId:    31,
@@ -85,7 +85,7 @@ func TestShardSplitInspectorEnforcesLifecycleCompactionGuardAndL0SwitchCut(t *te
 	job := &datapb.CompactionTask{
 		PlanID: 100, TriggerID: 1, CollectionID: draining.CollectionId, PartitionID: 5,
 		Channel: draining.SourceVchannel, Type: datapb.CompactionType_Level0DeleteCompaction, InputSegments: []int64{11},
-		Pos: &msgpb.MsgPosition{ChannelName: draining.SourceVchannel, Timestamp: 70}, SplitRouting: metautil.HashSplitRoutingFromTask(draining),
+		Pos: &msgpb.MsgPosition{ChannelName: draining.SourceVchannel, Timestamp: 70}, SplitRouting: metautil.HashSplitRoutingTag(draining),
 		SplitSwitchTimeTick: 70,
 	}
 	require.NoError(t, inspector.EnqueueCompactionWithContext(ctx, job))
@@ -98,7 +98,7 @@ func TestShardSplitInspectorEnforcesLifecycleCompactionGuardAndL0SwitchCut(t *te
 	require.ErrorIs(t, inspector.EnqueueCompactionWithContext(ctx, late), merr.ErrCompactionPlanConflict)
 	late.Type = datapb.CompactionType_MixCompaction
 	require.ErrorIs(t, inspector.EnqueueCompactionWithContext(ctx, late), merr.ErrCompactionPlanConflict)
-	late.Type, late.SplitRouting = datapb.CompactionType_HashSplitCompaction, metautil.HashSplitRoutingFromTask(draining)
+	late.Type, late.SplitRouting = datapb.CompactionType_HashSplitCompaction, metautil.HashSplitRoutingTag(draining)
 	require.ErrorIs(t, inspector.EnqueueCompactionWithContext(ctx, late), merr.ErrCompactionPlanConflict)
 	require.NoError(t, m.BeginDroppedShardSplit(ctx, draining.CollectionId))
 	require.ErrorIs(t, inspector.EnqueueCompactionWithContext(ctx, late), merr.ErrCompactionPlanConflict)

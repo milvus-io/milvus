@@ -47,8 +47,12 @@ func (kc *Catalog) update(ctx context.Context, atomic bool, actions []metastore.
 	_, revisioned := kc.MetaKv.(revisionLoader)
 	b := txn.New()
 	var retiredViews []string
+	var stagedChunks []stagedViewChunk
 	for _, action := range actions {
-		if err := kc.applyAction(ctx, b, action, revisioned, &retiredViews); err != nil {
+		if err := kc.applyAction(ctx, b, action, revisioned, &retiredViews, &stagedChunks); err != nil {
+			for _, c := range stagedChunks {
+				kc.cleanupOrphanViewChunks(ctx, "", "", c.prefix)
+			}
 			return err
 		}
 	}
@@ -59,6 +63,9 @@ func (kc *Catalog) update(ctx context.Context, atomic bool, actions []metastore.
 		err = txn.Commit(ctx, kc.MetaKv, b)
 	}
 	if err != nil {
+		for _, c := range stagedChunks {
+			kc.cleanupOrphanViewChunks(ctx, c.key, c.val, c.prefix)
+		}
 		return err
 	}
 	for _, key := range retiredViews {

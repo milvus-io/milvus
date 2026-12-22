@@ -29,7 +29,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
 func (s *Server) sourceSegments(ctx context.Context, t *datapb.ShardSplitTaskInfo) []*meta.SegmentInfo {
@@ -68,7 +67,14 @@ func (s *Server) LocalShardSplitPrecondition(ctx context.Context, t *datapb.Shar
 			mixed++
 		}
 	}
-	return mixed, mixed == 0 && s.splitTargetsReady(t, true), nil
+	if mixed > 0 {
+		return mixed, false, nil
+	}
+	ready, err := s.splitTargetsReady(ctx, t)
+	if err != nil {
+		return 0, false, err
+	}
+	return 0, ready, nil
 }
 
 func (s *Server) compactMixedSourceSegments(ctx context.Context, t *datapb.ShardSplitTaskInfo) (bool, error) {
@@ -126,7 +132,11 @@ func (s *Server) compactMixedSourceSegments(ctx context.Context, t *datapb.Shard
 	if err != nil {
 		return false, err
 	}
-	job := &datapb.CompactionTask{PlanID: planID, TriggerID: t.GetTaskId(), State: datapb.CompactionTaskState_pipelining, Type: datapb.CompactionType_HashSplitCompaction, CollectionID: coll.ID, PartitionID: partition, Channel: t.GetSourceVchannel(), Schema: coll.Schema, InputSegments: ids, TotalRows: rows, MaxSize: expected, MaxSegmentRows: maxRows, CollectionTtl: ttl.Nanoseconds(), SplitRouting: metautil.HashSplitRoutingFromTask(t), PreAllocatedSegmentIDs: &datapb.IDRange{Begin: planID + 1, End: end}}
+	splitRouting, err := hashSplitRouting(coll, t)
+	if err != nil {
+		return false, err
+	}
+	job := &datapb.CompactionTask{PlanID: planID, TriggerID: t.GetTaskId(), State: datapb.CompactionTaskState_pipelining, Type: datapb.CompactionType_HashSplitCompaction, CollectionID: coll.ID, PartitionID: partition, Channel: t.GetSourceVchannel(), Schema: coll.Schema, InputSegments: ids, TotalRows: rows, MaxSize: expected, MaxSegmentRows: maxRows, CollectionTtl: ttl.Nanoseconds(), SplitRouting: splitRouting, PreAllocatedSegmentIDs: &datapb.IDRange{Begin: planID + 1, End: end}}
 	return false, s.compactionInspector.EnqueueCompaction(job)
 }
 
@@ -195,6 +205,10 @@ func (s *Server) drainSplitSource(ctx context.Context, t *datapb.ShardSplitTaskI
 	if err != nil {
 		return false, err
 	}
+	splitRouting, err := hashSplitRouting(c, t)
+	if err != nil {
+		return false, err
+	}
 	id, _, err := allocator.AllocNWithContext(ctx, s.allocator, 1)
 	if err != nil {
 		return false, err
@@ -210,7 +224,7 @@ func (s *Server) drainSplitSource(ctx context.Context, t *datapb.ShardSplitTaskI
 		Type:                datapb.CompactionType_Level0DeleteCompaction,
 		Pos:                 &msgpb.MsgPosition{ChannelName: src, Timestamp: tick},
 		InputSegments:       l0,
-		SplitRouting:        metautil.HashSplitRoutingFromTask(t),
+		SplitRouting:        splitRouting,
 		SplitTargetVchannel: target,
 		SplitSwitchTimeTick: tick,
 	})

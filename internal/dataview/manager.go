@@ -106,7 +106,7 @@ func WithRecoveryConcurrency(workers int) Option {
 }
 
 type Manager interface {
-	BeginSplitViewUpdate(collectionID int64) (base, next *viewpb.DataViewOfCollection, commit func() error, abort func(), err error)
+	BeginSplitViewUpdate(ctx context.Context, collectionID int64) (base, next *viewpb.DataViewOfCollection, commit func() error, abort func(), quarantine func(), err error)
 	api.DataViewPublisher
 	OnCreateCollection(ctx context.Context, event CreateCollectionDataViewEvent) (*viewpb.DataVersion, error)
 	OnBootstrapCollection(ctx context.Context, event BootstrapCollectionDataViewEvent) (*viewpb.DataVersion, error)
@@ -231,11 +231,12 @@ type versionRefCounter struct {
 }
 
 type collectionState struct {
-	mu       sync.Mutex
-	changed  *syncutil.VersionedNotifier
-	id       int64
-	latest   *versionEntry
-	versions map[qviews.DataVersion]*versionEntry
+	mu              sync.Mutex
+	changed         *syncutil.VersionedNotifier
+	id              int64
+	latest          *versionEntry
+	versions        map[qviews.DataVersion]*versionEntry
+	needCatalogSync bool
 	// Retain only the latest native projection, not one for every historical version.
 	publishedEntry *versionEntry
 	native         *api.CollectionDataView
@@ -714,6 +715,9 @@ func (m *dataViewManager) recompute(ctx context.Context, collectionID int64, pro
 	defer unlock()
 
 	defer state.changed.NotifyAll()
+	if err := m.syncQuarantinedStateLocked(ctx, state); err != nil {
+		return nil, nil, err
+	}
 	base := latestView(state)
 	if base == nil && m.frontierProjector != nil {
 		// Only Create/Bootstrap may install the complete initial shard skeleton.
@@ -801,6 +805,9 @@ func (m *dataViewManager) Latest(ctx context.Context, collectionID int64) (DataV
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
+	if err := m.syncQuarantinedStateLocked(ctx, state); err != nil {
+		return nil, err
+	}
 	return m.acquireReadyRefLocked(ctx, state, state.latest)
 }
 
@@ -1102,6 +1109,10 @@ func (m *dataViewManager) PrepareFlush(ctx context.Context, event FlushDataViewE
 		var once sync.Once
 		noop := func() { once.Do(func() {}) }
 		return nil, noop, noop, nil
+	}
+	if err := m.syncQuarantinedStateLocked(ctx, state); err != nil {
+		unlock()
+		return nil, nil, nil, err
 	}
 	base := latestView(state)
 	next := canonicalDataViewClone(base)
