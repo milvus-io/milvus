@@ -24,8 +24,11 @@ ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
 ENV UV_PYTHON_BIN_DIR=/usr/local/bin
 ENV PYTHON=python3.12
 
-RUN yum install -y wget libgomp libaio libatomic tzdata openssl shadow-utils && \
-    yum upgrade -y openssl-libs curl tar zlib glibc && \
+# A cached AL2023 base is locked to its original repository release.
+# Match whichever curl/libcurl flavor is installed, including minimal packages.
+RUN yum --releasever=latest install -y wget libgomp libaio libatomic tzdata openssl shadow-utils && \
+    yum --releasever=latest upgrade -y openssl openssl-libs 'curl*' 'libcurl*' tar zlib glibc && \
+    yum --releasever=latest upgrade -y --security && \
     rm -rf /var/cache/yum/*
 
 RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
