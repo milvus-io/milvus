@@ -3092,7 +3092,8 @@ SelectPresentManifestField(
 
 std::vector<FieldDataPtr>
 CacheRawDataAndFillMissing(const MemFileManagerImplPtr& file_manager,
-                           const Config& config) {
+                           const Config& config,
+                           bool* filled_missing) {
     // download field data
     auto field_datas = file_manager->CacheRawDataToMemory(config);
 
@@ -3103,6 +3104,9 @@ CacheRawDataAndFillMissing(const MemFileManagerImplPtr& file_manager,
         lack_binlog_rows -= field_data->get_num_rows();
     }
 
+    if (filled_missing) {
+        *filled_missing = lack_binlog_rows > 0;
+    }
     if (lack_binlog_rows > 0) {
         LOG_INFO("create index lack binlog detected, lack row num: {}",
                  lack_binlog_rows);

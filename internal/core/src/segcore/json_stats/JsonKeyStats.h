@@ -136,16 +136,18 @@ class JsonKeyStats {
     // This class is not wired to storage::Artifact or LoaderRegistry; its
     // independent pipeline remains until the column-layout integration is
     // implemented.
-    void
-    BuildWithFieldData(const std::vector<FieldDataPtr>& datas, bool nullable);
+    std::vector<std::string>
+    BuildWithFieldData(const std::vector<FieldDataPtr>& datas,
+                       bool nullable,
+                       const std::string& voe_base = {});
 
     void
     Load(milvus::tracer::TraceContext ctx,
          const Config& config = {},
          OpContext* op_ctx = nullptr);
 
-    void
-    Build(const Config& config = {});
+    std::vector<std::string>
+    Build(const Config& config = {}, const std::string& voe_base = {});
 
     BinarySet
     Serialize(const Config& config);
@@ -612,11 +614,10 @@ class JsonKeyStats {
 
     // Keep the original serial implementation for differential tests.
     void
-    BuildKeyStats(const std::vector<JsonStatsRowRange>& row_ranges,
-                  bool nullable);
+    BuildKeyStats(std::span<const JsonStatsRowRange> row_ranges, bool nullable);
 
     void
-    BuildKeyStatsParallel(const std::vector<JsonStatsRowRange>& row_ranges,
+    BuildKeyStatsParallel(std::span<const JsonStatsRowRange> row_ranges,
                           bool nullable);
 
     static size_t
@@ -801,6 +802,8 @@ class JsonKeyStats {
     std::map<JsonKey, JsonKeyLayoutType> key_types_;
     std::set<JsonKey> shared_keys_;
     std::set<JsonKey> column_keys_;
+    struct Voe;
+    std::unique_ptr<Voe> voe_;
     std::shared_ptr<JsonStatsParquetWriter> parquet_writer_;
     std::shared_ptr<BsonInvertedIndex> bson_inverted_index_;
     std::string shard_;

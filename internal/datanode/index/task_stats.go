@@ -528,6 +528,7 @@ func (st *statsTask) createJSONKeyStats(ctx context.Context, build *util.FieldIn
 		return err
 	}
 	results := make([]*datapb.JsonKeyStats, len(requests))
+	voeFiles := make([][]string, len(requests))
 	group, buildCtx := errgroup.WithContext(ctx)
 	group.SetLimit(taskcost.DictionaryConcurrency(st.resource.Memory, len(fields)))
 	for i, info := range requests {
@@ -549,6 +550,7 @@ func (st *statsTask) createJSONKeyStats(ctx context.Context, build *util.FieldIn
 			for _, n := range result.Files {
 				size += n
 			}
+			voeFiles[i] = result.VoeFiles
 			results[i] = &datapb.JsonKeyStats{
 				FieldID:                info.GetFieldSchema().GetFieldID(),
 				Version:                info.GetIndexVersion(),
@@ -568,8 +570,14 @@ func (st *statsTask) createJSONKeyStats(ctx context.Context, build *util.FieldIn
 		return err
 	}
 	jsonKeyIndexStats := make(map[int64]*datapb.JsonKeyStats, len(results))
-	for _, stats := range results {
+	var voeGroups []packed.VoeGroup
+	for i, stats := range results {
 		jsonKeyIndexStats[stats.GetFieldID()] = stats
+		if requests[i].GetManifest() != "" && requests[i].GetExternalSource() == "" {
+			voeGroups = append(voeGroups, packed.VoeGroup{
+				Fields: []int64{stats.GetFieldID()}, Files: voeFiles[i], Replace: true,
+			})
+		}
 	}
 
 	// Keep relative paths in segment metadata. The manifest transaction
@@ -583,13 +591,15 @@ func (st *statsTask) createJSONKeyStats(ctx context.Context, build *util.FieldIn
 			}
 			manifestStats[stats.GetFieldID()] = cloned
 		}
-		statEntries := packed.JSONKeyStatEntries(manifestStats)
-		newManifest, err := packed.AddStatsToManifest(
-			build.Manifest, st.req.GetStorageConfig(), statEntries)
+		newManifest, err := packed.CommitManifestUpdates(
+			build.Manifest, st.req.GetStorageConfig(), &packed.ManifestUpdates{
+				Stats: packed.JSONKeyStatEntries(manifestStats), VoeGroups: voeGroups,
+			})
 		if err != nil {
 			return merr.Wrap(err, "failed to add JSON key stats to manifest")
 		}
 		build.Manifest = newManifest
+		voeGroups = nil
 		// Dual-write: keep jsonKeyIndexStats populated so it is stored in segment metadata as a
 		// placeholder. This prevents stats_inspector from re-triggering JsonKeyIndexJob for V3
 		// segments that already have JSON key stats in the manifest.
@@ -605,6 +615,7 @@ func (st *statsTask) createJSONKeyStats(ctx context.Context, build *util.FieldIn
 		st.req.GetTargetSegmentID(),
 		st.req.GetInsertChannel(),
 		jsonKeyIndexStats,
+		packed.VoeGroupsToProto(voeGroups),
 		baseManifest,
 		build.Manifest)
 

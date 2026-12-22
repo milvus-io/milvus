@@ -118,7 +118,7 @@ func (s *statsTaskInfoSuite) Test_Methods() {
 
 	s.Run("storeStatsJsonIndexResult", func() {
 		s.manager.StoreJSONKeyStatsResult(s.cluster, s.taskID, attempt, 1, 2, 3, "ch1",
-			jsonKeyStatsLogs, baseManifest, manifest)
+			jsonKeyStatsLogs, nil, baseManifest, manifest)
 	})
 
 	s.Run("getStatsTaskInfo", func() {
@@ -242,7 +242,7 @@ func TestReplacementTaskIgnoresOldAttempt(t *testing.T) {
 
 		manager.StorePKSortStatsResult(cluster, id, old, 1, 2, 3, "ch", 4, nil, nil, nil, "old-sort")
 		manager.StoreStatsTextIndexResult(cluster, id, old, 1, 2, 3, "ch", nil, "base", "old-text")
-		manager.StoreJSONKeyStatsResult(cluster, id, old, 1, 2, 3, "ch", nil, "base", "old-json")
+		manager.StoreJSONKeyStatsResult(cluster, id, old, 1, 2, 3, "ch", nil, nil, "base", "old-json")
 		manager.StoreStatsTaskState(cluster, id, old, indexpb.JobState_JobStateRetry, "canceled")
 		require.Equal(t, before, manager.GetStatsTaskInfo(cluster, id))
 		manager.RemoveStatsTask(key, old)

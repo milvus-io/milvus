@@ -430,13 +430,19 @@ type StatsTaskInfo struct {
 	TextStatsLogs    map[int64]*datapb.TextIndexStats
 	Bm25Logs         []*datapb.FieldBinlog
 	JSONKeyStatsLogs map[int64]*datapb.JsonKeyStats
+	JSONVoeGroups    []*datapb.ManifestVoeGroup
 	FileResources    []*internalpb.FileResourceInfo
 	BaseManifest     string
 	Manifest         string
 }
 
 func (s *StatsTaskInfo) Clone() *StatsTaskInfo {
+	var groups []*datapb.ManifestVoeGroup
+	for _, group := range s.JSONVoeGroups {
+		groups = append(groups, typeutil.Clone(group))
+	}
 	return &StatsTaskInfo{
+		JSONVoeGroups:    groups,
 		Cancel:           s.Cancel,
 		State:            s.State,
 		FailReason:       s.FailReason,
@@ -471,6 +477,7 @@ func (s *StatsTaskInfo) ToStatsResult(taskID int64) *workerpb.StatsResult {
 		Bm25Logs:         s.Bm25Logs,
 		NumRows:          s.NumRows,
 		JsonKeyStatsLogs: s.JSONKeyStatsLogs,
+		JsonVoeGroups:    s.JSONVoeGroups,
 		BaseManifest:     s.BaseManifest,
 		Manifest:         s.Manifest,
 	}
@@ -625,6 +632,7 @@ func (m *TaskManager) StoreJSONKeyStatsResult(
 	segID typeutil.UniqueID,
 	channel string,
 	jsonKeyIndexLogs map[int64]*datapb.JsonKeyStats,
+	groups []*datapb.ManifestVoeGroup,
 	baseManifest string,
 	manifest string,
 ) {
@@ -633,6 +641,7 @@ func (m *TaskManager) StoreJSONKeyStatsResult(
 	defer m.stateLock.Unlock()
 	if info, ok := m.statsTasks[key]; ok && info == expected {
 		info.JSONKeyStatsLogs = jsonKeyIndexLogs
+		info.JSONVoeGroups = groups
 		info.SegID = segID
 		info.CollID = collID
 		info.PartID = partID
