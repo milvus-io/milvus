@@ -10,12 +10,13 @@ ENV UV_PYTHON_BIN_DIR=/usr/local/bin
 ENV PYTHON=python3.12
 
 # Install ca-certificates first, then switch to HTTPS and install other packages
-# Limit OS updates to the named packages; a full upgrade also replaces CUDA libraries.
+# Include installed packages with Ubuntu security updates. A full upgrade also replaces CUDA libraries.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates && \
     sed -i 's/http:/https:/g' /etc/apt/sources.list && \
     apt-get update && \
     apt-get install -y --no-install-recommends --only-upgrade \
+        '?and(?upgradable,?archive(^jammy-security$))' \
         apt openssl libssl3 curl libcurl4 tar zlib1g libc6 libc-bin && \
     apt-get install -y --no-install-recommends curl libaio-dev libgomp1 && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tzdata && \
