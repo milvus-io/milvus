@@ -2,7 +2,6 @@ package broadcaster
 
 import (
 	"context"
-	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -231,8 +230,8 @@ func (s *ackCallbackScheduler) doForcePromoteFixIncompleteBroadcasts(bt *broadca
 }
 
 // fixIncompleteBroadcastsForForcePromote fixes incomplete broadcasts for force promote.
-// It marks incomplete AlterReplicateConfig messages with ignore=true, then delegates
-// all incomplete tasks to broadcastScheduler for WAL append, ack, callback, and tombstone.
+// Fence older configurations, then delegate missing copies to broadcastScheduler.
+// Only supplemented tasks and superseded configurations must finish here.
 func (s *ackCallbackScheduler) fixIncompleteBroadcastsForForcePromote(ctx context.Context) error {
 	incompleteTasks := s.bm.getIncompleteBroadcastTasks()
 
@@ -248,17 +247,15 @@ func (s *ackCallbackScheduler) fixIncompleteBroadcastsForForcePromote(ctx contex
 
 	s.Logger().Info(ctx, "Fixing incomplete broadcasts for force promote", mlog.Int("incompleteTasks", len(incompleteTasks)))
 
-	// Mark AlterReplicateConfig tasks with ignore=true (to prevent old config overwriting force promote config)
-	// MarkIgnore is a memory-only operation. It only runs on tasks where IsAlterReplicateConfigMessage() == true,
-	// so the parse inside MarkIgnore cannot fail — panic if it does.
+	// Persist Ignore before any supplement can unblock an older config.
 	for _, task := range incompleteTasks {
 		if !task.IsAlterReplicateConfigMessage() {
 			continue
 		}
-		s.Logger().Info(ctx, "Marking AlterReplicateConfig task with ignore=true", mlog.FieldBroadcastID(task.Header().BroadcastID))
-
-		if err := task.MarkIgnore(); err != nil {
-			panic(fmt.Sprintf("unreachable: MarkIgnore failed on AlterReplicateConfig task %d: %v", task.Header().BroadcastID, err))
+		policy := backoff.NewExponentialBackOff()
+		policy.MaxElapsedTime = 0
+		if err := backoff.Retry(func() error { return task.MarkIgnore(ctx) }, backoff.WithContext(policy, ctx)); err != nil {
+			return err
 		}
 	}
 
@@ -268,7 +265,12 @@ func (s *ackCallbackScheduler) fixIncompleteBroadcastsForForcePromote(ctx contex
 	for _, task := range incompleteTasks {
 		pending := newPendingBroadcastTask(task)
 		if pending == nil {
-			continue // no pending messages for this task
+			if task.IsAlterReplicateConfigMessage() {
+				if _, err := task.BlockUntilDone(ctx); err != nil {
+					return err
+				}
+			}
+			continue
 		}
 		for i, msg := range pending.pendingMessages {
 			pending.pendingMessages[i] = message.ClearReplicateHeader(msg)
@@ -276,13 +278,13 @@ func (s *ackCallbackScheduler) fixIncompleteBroadcastsForForcePromote(ctx contex
 		s.Logger().Info(ctx,
 			"Delegating incomplete task to broadcastScheduler",
 			mlog.FieldBroadcastID(task.Header().BroadcastID),
-			mlog.String("messageType", task.msg.MessageType().String()),
+			mlog.String("messageType", task.BroadcastMessage().MessageType().String()),
 			mlog.Int("pendingVChannels", len(pending.pendingMessages)))
 		if _, err := s.bm.broadcastScheduler.AddTask(ctx, pending); err != nil {
 			return merr.Wrapf(err, "failed to supplement task %d via broadcastScheduler", task.Header().BroadcastID)
 		}
 	}
-	s.Logger().Info(ctx, "All incomplete broadcasts fixed and tombstoned")
+	s.Logger().Info(ctx, "Force promote supplements and superseded configurations completed")
 	return nil
 }
 

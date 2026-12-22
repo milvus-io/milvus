@@ -103,6 +103,7 @@ message BroadcastTask {
     BroadcastTaskState state = 2;    // state of the task.
     bytes acked_vchannel_bitmap = 3 [deprecated = true]; // deprecated, use acked_checkpoints instead.
     repeated AckedCheckpoint acked_checkpoints = 4; // given vchannels that have been acked, the size of bitmap is same with message.BroadcastHeader().VChannels.
+    bytes observed_vchannel_bitmap = 5; // One byte per VChannel present in WAL but still awaiting consuming ACK.
 }
 
 // AckedResult is the result of the ack.
@@ -139,7 +140,7 @@ service StreamingCoordBroadcastService {
     // It performs an atomic broadcast to all wal, achieve eventual consistency.
     rpc Broadcast(BroadcastRequest) returns (BroadcastResponse) {}
 
-    // Ack acknowledge broadcast message is consumed.
+    // Ack records broadcast consumption or WAL presence before ForcePromote.
     rpc Ack(BroadcastAckRequest) returns (BroadcastAckResponse) {}
 }
 
@@ -158,6 +159,7 @@ message BroadcastAckRequest {
     uint64 broadcast_id = 1 [deprecated = true]; // broadcast id.
     string vchannel = 2 [deprecated = true];     // the vchannel that acked the message.
     common.ImmutableMessage message = 3;       // the message that to be acked.
+    bool observe_only = 4; // Register WAL presence before ForcePromote without acknowledging consumption.
 }
 
 message BroadcastAckResponse {

@@ -51,14 +51,35 @@ Different lanes can make progress concurrently. A PChannel-level message such
 as FlushAll waits for all earlier tasks on the PChannel, including ordinary
 control copies. Later ordinary tasks in every lane wait for that ACK.
 
-An AlterReplicateConfig with `ForcePromote=true` follows the same PChannel-wide
-rule. It waits for earlier copies to finish their consuming ACKs, including
-copies still waiting for exclusive ownership or retrying an RPC. Later copies
-on every lane wait for the promotion ACK. A standby creates a replicated task
-on its first ACK. Once all promotion copies have ACKed, the coordinator takes
-one snapshot of incomplete broadcasts for repair. This ordering ensures the
-snapshot includes earlier replicated tasks even when a shard is missing.
-Earlier AckAll callbacks may still be pending.
+An AlterReplicateConfig with `ForcePromote=true` and `Ignore=false` is the
+exception. It still needs its own exclusive callback and cannot pass a
+poisoned predecessor. It can pass other unfinished ACKs, including a replayed
+FlushAll or legacy CommitImport. Otherwise a BARRIER waiting for a collection
+DataView could prevent promotion from repairing the collection's missing shards.
+
+1. At dispatch, snapshot immutable messages for every unfinished earlier
+   replicated copy under the queue lock, in WAL order. Include copies whose
+   exclusive callbacks have not fired. Work behind the BARRIER may be waiting
+   for a flush and may never have contacted the coordinator.
+2. Inside persistence admission, call `Ack` with `OptBroadcastAckObserveOnly()`
+   (`BroadcastAckRequest.observe_only=true`) for each copy in order. Retry
+   failures and send the consuming promotion ACK only after all observations
+   succeed. Each observation records WAL presence only. Earlier owners keep
+   their dependencies and BARRIER copies hold their FlushBarrier through
+   consuming ACK retries.
+3. A successful local promotion ACK releases its owner and opens the gate for
+   later copies on that PChannel, including repair appends. The node does not
+   wait for promotion AckAll. Other lane and flush dependencies still apply.
+
+Upgrade all coordinators, including failover targets, before upgrading
+StreamingNodes. An older coordinator ignores field 4 and processes an
+observation as a consuming ACK. Ordinary ACKs omit the field and retain
+their existing behavior.
+
+Once all promotion copies ACK, the coordinator can distinguish missing shards
+from observed copies awaiting consumption. See
+[ForcePromote repair](../../../agent_guides/streaming-system/coordination/broadcaster.md#forcepromote-repair)
+for persistence, callback ordering and recovery.
 
 This order applies to every ACK mode. Rename can change collection resource
 keys while keeping the same VChannel. Even an empty local ManualFlush behind a
@@ -83,7 +104,7 @@ and shutdown context. Coordinator-owned imports and CChannel copies skip it.
 Its presence depends on the historical CommitImport header, independently of
 ACK mode. See [Import commit ownership](#8-import-commit-ownership).
 
-Each attempt enters writer persistence admission before either RPC. Every RPC
+Each attempt enters writer persistence admission before sending any RPC. Every RPC
 error retries while the attempt context is live. Drain closes admission to new
 attempts and waits for admitted work. If the grace period cancels the attempt,
 even a late successful response leaves the fence and owner for replay.

@@ -438,8 +438,8 @@ func (bm *broadcastTaskManager) LegacyAck(ctx context.Context, broadcastID uint6
 	return bm.Ack(ctx, msg)
 }
 
-// Ack acknowledges the message at the specified vchannel.
-func (bm *broadcastTaskManager) Ack(ctx context.Context, msg message.ImmutableMessage) error {
+// Ack records consumption or, before ForcePromote, the presence of a replicated WAL copy.
+func (bm *broadcastTaskManager) Ack(ctx context.Context, msg message.ImmutableMessage, opts ...types.BroadcastAckOption) error {
 	if !bm.lifetime.Add(typeutil.LifetimeStateWorking) {
 		return status.NewOnShutdownError("broadcaster is closing")
 	}
@@ -447,6 +447,10 @@ func (bm *broadcastTaskManager) Ack(ctx context.Context, msg message.ImmutableMe
 	ctx, cancel := contextutil.MergeContext(ctx, bm.ctx)
 	defer cancel()
 
+	observeOnly := types.ApplyBroadcastAckOptions(opts...).ObserveOnly
+	if observeOnly && msg.ReplicateHeader() == nil {
+		return nil
+	}
 	t, ok := bm.getOrCreateBroadcastTask(msg)
 	if !ok {
 		bm.Logger().Debug(ctx,
@@ -454,6 +458,9 @@ func (bm *broadcastTaskManager) Ack(ctx context.Context, msg message.ImmutableMe
 			mlog.FieldBroadcastID(msg.BroadcastHeader().BroadcastID),
 			mlog.String("vchannel", msg.VChannel()))
 		return nil
+	}
+	if observeOnly {
+		return t.observe(ctx, msg.VChannel())
 	}
 	return t.Ack(ctx, msg)
 }
@@ -618,15 +625,17 @@ func (bm *broadcastTaskManager) removeBroadcastTask(broadcastIDs ...uint64) {
 	}
 }
 
-// getIncompleteBroadcastTasks returns all incomplete broadcast tasks that have pending messages.
-// Tasks in PENDING or REPLICATED state with pending messages are considered incomplete.
+// Include fully observed tasks so old configurations are fenced even when
+// there is nothing to append. Never wait on the promotion doing the repair.
 func (bm *broadcastTaskManager) getIncompleteBroadcastTasks() []*broadcastTask {
 	var result []*broadcastTask
 	for _, task := range bm.snapshotBroadcastTasks() {
-		if !task.HasPendingMessagesInIncompleteState() {
-			continue
+		switch task.State() {
+		case streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED:
+			if !task.IsForcePromoteMessage() {
+				result = append(result, task)
+			}
 		}
-		result = append(result, task)
 	}
 	return result
 }

@@ -75,11 +75,16 @@ not PChannel shares. QueryView release uses priority 5, build/ready the immutabl
 (default 0; shared build uses the maximum pending dependency priority),
 and ordinary data work -5 (promoted to 5 under recovery-tail pressure).
 Broadcast ACKs run in independent retry goroutines. Each VChannel and the
-CChannel preserve FIFO order. Every PChannel-wide task, including ForcePromote,
-waits for all earlier consuming ACKs and gates all later ACKs on that PChannel.
-The standby therefore registers earlier replicated tasks before promotion
-takes its repair snapshot. BARRIER holds later in-scope L1/L0 persistence
-until the local consuming ACK succeeds.
+CChannel preserve FIFO order. Ordinary PChannel-wide tasks wait for earlier
+consuming ACKs and gate later ACKs on that PChannel.
+[ForcePromote](broadcast_ack_module.md#3-wal-observation-order) instead registers
+unfinished earlier replicated copies in WAL order using `Ack` with
+`OptBroadcastAckObserveOnly()` (`BroadcastAckRequest.observe_only=true`)
+before its own consuming ACK. It still waits on poisoned predecessors and
+gates later ordinary copies. Upgrade all coordinators, including failover
+targets, before StreamingNodes. Older coordinators ignore field 4 and treat
+observations as consuming ACKs.
+BARRIER holds later in-scope L1/L0 persistence until the local consuming ACK succeeds.
 
 No production DDL registers a business AckOnce callback. CommitImport exposes
 durable business-channel ACK positions through the broadcaster until AckAll

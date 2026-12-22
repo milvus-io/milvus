@@ -13,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -145,8 +146,23 @@ func (s *broadcastServceImpl) forwardImportToDataCoord(ctx context.Context, msg 
 	}, nil
 }
 
-// Ack acknowledges the message at the specified vchannel.
+// Ack handles consuming ACKs and WAL observations before ForcePromote.
 func (s *broadcastServceImpl) Ack(ctx context.Context, req *streamingpb.BroadcastAckRequest) (*streamingpb.BroadcastAckResponse, error) {
+	var opts []types.BroadcastAckOption
+	var id message.MessageID
+	if req.GetObserveOnly() {
+		if req.GetMessage() == nil {
+			return nil, status.NewInvalidArgument("missing broadcast observation message")
+		}
+		var err error
+		id, err = message.UnmarshalMessageID(req.Message.Id)
+		if err != nil {
+			return nil, status.NewInvalidArgument("invalid broadcast observation message id")
+		}
+		opts = append(opts, types.OptBroadcastAckObserveOnly())
+	} else if req.GetMessage() != nil {
+		id = message.MustUnmarshalMessageID(req.Message.Id)
+	}
 	broadcaster, err := broadcast.GetWithContext(ctx)
 	if err != nil {
 		return nil, err
@@ -161,11 +177,8 @@ func (s *broadcastServceImpl) Ack(ctx context.Context, req *streamingpb.Broadcas
 		}
 		return &streamingpb.BroadcastAckResponse{}, nil
 	}
-	if err := broadcaster.Ack(ctx, message.NewImmutableMesasge(
-		message.MustUnmarshalMessageID(req.Message.Id),
-		req.Message.Payload,
-		req.Message.Properties,
-	)); err != nil {
+	msg := message.NewImmutableMesasge(id, req.Message.Payload, req.Message.Properties)
+	if err := broadcaster.Ack(ctx, msg, opts...); err != nil {
 		return nil, err
 	}
 	return &streamingpb.BroadcastAckResponse{}, nil

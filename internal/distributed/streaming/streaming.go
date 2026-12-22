@@ -229,9 +229,10 @@ type Local interface {
 
 // Broadcast is the interface for writing broadcast message into the wal.
 type Broadcast interface {
-	// Ack acknowledges a broadcast message at the specified vchannel.
-	// It must be called after the message is consumed by the unique-consumer.
+	// Ack normally confirms consumption by the unique consumer on this VChannel.
+	// ForcePromote uses OptBroadcastAckObserveOnly to register earlier WAL copies
+	// that still need a consuming ACK.
 	// It uses the caller's context and does not retry internally.
 	// The consumer controls timeouts and retries after errors.
-	Ack(ctx context.Context, msg message.ImmutableMessage) error
+	Ack(ctx context.Context, msg message.ImmutableMessage, opts ...types.BroadcastAckOption) error
 }

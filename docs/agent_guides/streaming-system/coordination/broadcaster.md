@@ -271,14 +271,60 @@ flushed-segment listing. See [Flush API completion](../../../design-docs/design_
 
 ## Consuming ACK order
 
-StreamingNode preserves FIFO order within each VChannel and the CChannel.
-Every PChannel-level copy, including ForcePromote, waits for all earlier
-consuming ACKs and gates all later copies on the PChannel. The first ACK
-registers a replicated task on a standby. After all ForcePromote copies ACK,
-the coordinator can take one snapshot of incomplete broadcasts for repair.
-BARRIER also fences later L1/L0 output in the copy's scope until its local ACK succeeds. Ordinary
-control copies have no data fence. Coordinator resource keys continue to order
-callback execution. See [Broadcast ACK ordering modes](../../../design-docs/design_docs/wal/broadcast_ack_mode.md).
+StreamingNode preserves FIFO order within each business VChannel and the
+CChannel. Ordinary PChannel-level copies wait for earlier consuming ACKs
+and gate later copies on that PChannel. BARRIER fences later L1/L0 output
+in scope until its local ACK succeeds. Ordinary control copies have no
+data fence. Coordinator resource keys continue to order callbacks.
+See [Broadcast ACK ordering modes](../../../design-docs/design_docs/wal/broadcast_ack_mode.md).
+
+### ForcePromote repair
+
+A standby may have only one shard of a collection creation or restore.
+A later BARRIER on that shard cannot pin a DataView until the collection is
+Created. Waiting for this ACK before promotion would prevent the coordinator
+from repairing the missing shard. The BARRIER can also hold back a flush
+needed by another replicated broadcast that has never sent an ACK.
+
+Before acknowledging ForcePromote, each StreamingNode calls `Ack` with
+`OptBroadcastAckObserveOnly()` (`BroadcastAckRequest.observe_only=true`, field 4)
+in WAL order for **every unfinished earlier replicated copy** on its PChannel,
+including copies still waiting for exclusive ownership. The first observation
+or consuming ACK registers the task on the standby. The coordinator stores
+WAL presence in `BroadcastTask.observed_vchannel_bitmap` (field 5), one byte
+per `BroadcastHeader.VChannels` entry. It uses the existing
+`streamingcoord-meta/broadcast-task/<broadcastID>` row. Legacy rows start
+with zero observation bits.
+
+| VChannel state | Durable evidence | Repair action |
+| --- | --- | --- |
+| Missing | No ACK or observation | Append the missing copy |
+| Observed | Observation bit only | Leave the original copy to finish consuming |
+| Acked | ACK bitmap or checkpoint | Skip the copy |
+
+A channel moves from Missing to Observed to Acked, or directly to Acked.
+An observation never downgrades an ACK, runs AckOnce, pins a DataView, writes an
+ACK position, or schedules a callback. The consuming ACK clears the observation
+bit and records the checkpoint, including the pinned DataVersion for a BARRIER
+business copy. Replay and duplicate requests preserve this ordering.
+
+After all promotion ACKs, the coordinator snapshots PENDING and REPLICATED
+tasks excluding promotion itself. It first calls `MarkIgnore` to persist
+`Ignore=true` on unfinished older AlterReplicateConfig tasks so recovery
+retains the decision. It then processes tasks in ascending BroadcastID
+order, strips replication headers from **missing copies only**,
+appends them and waits for each supplemented task to reach durable TOMBSTONE.
+An older configuration with no missing copies also waits for TOMBSTONE before
+promotion can publish its configuration. Other complete WAL deliveries can
+finish consuming asynchronously.
+
+**Rolling upgrades require coordinators first.** Upgrade every coordinator
+that can serve `Ack`, including failover targets, before upgrading StreamingNodes.
+An older coordinator ignores unknown field 4 and treats an observation as a
+consuming ACK. Keep all coordinators on a compatible version while upgraded
+nodes can send observations. Requests that omit `observe_only` default to
+consuming ACKs, so older nodes retain their original ACK ordering.
+See [WAL observation order](../../../design-docs/design_docs/wal/broadcast_ack_module.md#3-wal-observation-order).
 
 ## Coordinator ACK lifecycle
 

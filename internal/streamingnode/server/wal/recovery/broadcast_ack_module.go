@@ -12,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -35,7 +36,7 @@ type broadcastAckModule struct {
 	ackTaskMu  sync.Mutex
 	ackTasks   []*broadcastAckTask
 	wakeup     chan struct{}
-	ack        func(context.Context, message.ImmutableMessage) error
+	ack        func(context.Context, message.ImmutableMessage, ...types.BroadcastAckOption) error
 }
 
 func newBroadcastAckModule(runtime moduleapi.Runtime) *broadcastAckModule {
@@ -46,8 +47,8 @@ func newBroadcastAckModule(runtime moduleapi.Runtime) *broadcastAckModule {
 		cancel:     cancel,
 		retryDelay: broadcastAckRetryInterval,
 		wakeup:     make(chan struct{}, 1),
-		ack: func(ctx context.Context, msg message.ImmutableMessage) error {
-			return streaming.WAL().Broadcast().Ack(ctx, msg)
+		ack: func(ctx context.Context, msg message.ImmutableMessage, opts ...types.BroadcastAckOption) error {
+			return streaming.WAL().Broadcast().Ack(ctx, msg, opts...)
 		},
 	}
 	m.workerWG.Add(1)
@@ -66,15 +67,24 @@ func (m *broadcastAckModule) Accept(
 	task := &broadcastAckTask{
 		module:       m,
 		owner:        owner,
+		msg:          msg,
+		replicated:   msg.ReplicateHeader() != nil,
 		vchannel:     msg.VChannel(),
 		pchannelWide: msg.IsPChannelLevel(),
+	}
+	if msg.MessageType() == message.MessageTypeAlterReplicateConfig {
+		h := message.MustAsImmutableAlterReplicateConfigMessageV2(msg).Header()
+		task.isForcePromote = h.ForcePromote && !h.Ignore
 	}
 	m.ackTaskMu.Lock()
 	m.ackTasks = append(m.ackTasks, task)
 	m.ackTaskMu.Unlock()
 	owner.RegisterExclusiveCallback(func() {
-		task.poisoned = owner.IsPoisoned()
-		if task.poisoned {
+		if owner.IsPoisoned() {
+			m.ackTaskMu.Lock()
+			task.poisoned = true
+			task.msg = nil
+			m.ackTaskMu.Unlock()
 			// Release payload memory, but keep this task as a shard-ordering
 			// blocker. Failed local work must not be acknowledged to the coordinator.
 			owner.Release()
@@ -124,7 +134,11 @@ func (m *broadcastAckModule) dispatchReadyTasks() {
 
 	m.ackTaskMu.Lock()
 	m.compactCompletedTasksLocked()
-	readyTasks := make([]*broadcastAckTask, 0)
+	type dispatch struct {
+		task              *broadcastAckTask
+		pendingReplicated []message.ImmutableMessage
+	}
+	var readyTasks []dispatch
 	for idx, task := range m.ackTasks {
 		if !task.exclusive.Load() || task.poisoned || task.inFlight {
 			continue
@@ -133,15 +147,25 @@ func (m *broadcastAckModule) dispatchReadyTasks() {
 			continue
 		}
 		task.inFlight = true
-		readyTasks = append(readyTasks, task)
+		ready := dispatch{task: task}
+		if task.isForcePromote {
+			// Include copies still waiting for exclusive ownership. They may
+			// depend on a flush fenced by an earlier unacknowledged BARRIER.
+			for _, candidate := range m.ackTasks[:idx] {
+				if !candidate.completed && candidate.replicated && candidate.msg != nil {
+					ready.pendingReplicated = append(ready.pendingReplicated, candidate.msg)
+				}
+			}
+		}
+		readyTasks = append(readyTasks, ready)
 	}
 	m.ackTaskMu.Unlock()
 
-	for _, task := range readyTasks {
+	for _, ready := range readyTasks {
 		if m.beginWorker() {
 			go func() {
 				defer m.workerWG.Done()
-				task.execute(m.ctx)
+				ready.task.execute(m.ctx, ready.pendingReplicated)
 			}()
 		}
 	}
@@ -170,6 +194,7 @@ func (m *broadcastAckModule) beginWorker() bool {
 func (m *broadcastAckModule) finishTask(task *broadcastAckTask) {
 	m.ackTaskMu.Lock()
 	task.completed = true
+	task.msg = nil
 	task.inFlight = false
 	m.ackTaskMu.Unlock()
 	m.wakeDispatcher()
@@ -187,19 +212,22 @@ func (m *broadcastAckModule) compactCompletedTasksLocked() {
 }
 
 type broadcastAckTask struct {
-	module       *broadcastAckModule
-	owner        message.OwnedImmutableMessage
-	vchannel     string
-	pchannelWide bool
-	exclusive    atomic.Bool
-	poisoned     bool // Published by exclusive.Store after the last consumer releases.
-	inFlight     bool
-	completed    bool
+	module         *broadcastAckModule
+	owner          message.OwnedImmutableMessage
+	msg            message.ImmutableMessage // Snapshot under ackTaskMu before the owner can be released.
+	isForcePromote bool
+	replicated     bool
+	vchannel       string
+	pchannelWide   bool
+	exclusive      atomic.Bool
+	poisoned       bool // Protected by ackTaskMu, even before exclusive ownership.
+	inFlight       bool
+	completed      bool
 }
 
 // execute owns no NodeScheduler slot. The same shard stays queued through retry,
 // while CChannel and other shards can finish the prerequisites this ACK needs.
-func (t *broadcastAckTask) execute(ctx context.Context) {
+func (t *broadcastAckTask) execute(ctx context.Context, pendingReplicated []message.ImmutableMessage) {
 	_ = retry.Handle(ctx, func() (bool, error) {
 		runCtx, done, admitted := t.module.beginPersistence(ctx)
 		if !admitted {
@@ -207,8 +235,19 @@ func (t *broadcastAckTask) execute(ctx context.Context) {
 		}
 		defer done()
 
+		// Register every unfinished replicated copy before acknowledging promotion.
+		for _, earlier := range pendingReplicated {
+			err := t.module.ack(runCtx, earlier, types.OptBroadcastAckObserveOnly())
+			if canceled := runCtx.Err(); canceled != nil {
+				return false, canceled
+			}
+			if err != nil {
+				return true, err
+			}
+		}
+
 		// Historical business-channel CommitImport must finish its RPC before ACK.
-		msg := t.owner.Message()
+		msg := t.msg
 		err := ackLegacyCommitImport(runCtx, msg)
 		if err == nil {
 			err = t.module.ack(runCtx, msg)
@@ -237,6 +276,12 @@ func (t *broadcastAckTask) execute(ctx context.Context) {
 func hasEarlierBroadcastAckConflict(earlier []*broadcastAckTask, task *broadcastAckTask) bool {
 	for _, candidate := range earlier {
 		if candidate.completed {
+			continue
+		}
+		if task.isForcePromote {
+			if candidate.poisoned {
+				return true
+			}
 			continue
 		}
 		if candidate.pchannelWide || task.pchannelWide {

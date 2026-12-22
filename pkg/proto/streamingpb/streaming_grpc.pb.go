@@ -119,7 +119,7 @@ type StreamingCoordBroadcastServiceClient interface {
 	// Broadcast receives broadcast messages from other component and make sure that the message is broadcast to all wal.
 	// It performs an atomic broadcast to all wal, achieve eventual consistency.
 	Broadcast(ctx context.Context, in *BroadcastRequest, opts ...grpc.CallOption) (*BroadcastResponse, error)
-	// Ack acknowledge broadcast message is consumed.
+	// Ack records broadcast consumption or WAL presence before ForcePromote.
 	Ack(ctx context.Context, in *BroadcastAckRequest, opts ...grpc.CallOption) (*BroadcastAckResponse, error)
 }
 
@@ -156,7 +156,7 @@ type StreamingCoordBroadcastServiceServer interface {
 	// Broadcast receives broadcast messages from other component and make sure that the message is broadcast to all wal.
 	// It performs an atomic broadcast to all wal, achieve eventual consistency.
 	Broadcast(context.Context, *BroadcastRequest) (*BroadcastResponse, error)
-	// Ack acknowledge broadcast message is consumed.
+	// Ack records broadcast consumption or WAL presence before ForcePromote.
 	Ack(context.Context, *BroadcastAckRequest) (*BroadcastAckResponse, error)
 }
 

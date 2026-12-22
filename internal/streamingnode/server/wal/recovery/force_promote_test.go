@@ -1,0 +1,310 @@
+package recovery
+
+import (
+	"context"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	memkv "github.com/milvus-io/milvus/internal/kv/mem"
+	"github.com/milvus-io/milvus/internal/metacache"
+	catalog "github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
+	coordresource "github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/messageack"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
+	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+)
+
+// Use the real catalog encoding and persistence path over an in-memory store.
+type promotionKV struct{ *memkv.MemoryKV }
+
+func (*promotionKV) GetPath(key string) string { return key }
+func (*promotionKV) CompareVersionAndSwap(context.Context, string, int64, string) (bool, error) {
+	panic("unexpected CAS")
+}
+
+type promotionView struct {
+	qviews.DataViewRef
+	version int64
+}
+
+func (v *promotionView) Version() *viewpb.DataVersion {
+	return &viewpb.DataVersion{CompactVersion: v.version}
+}
+func (*promotionView) Deref() {}
+
+func TestForcePromoteRepairsBarrierDependencies(t *testing.T) {
+	for _, scenario := range []string{"causal_chain", "restore", "cross_incomplete"} {
+		t.Run(scenario, func(t *testing.T) { runPromotionRepair(t, scenario) })
+	}
+}
+
+func runPromotionRepair(t *testing.T, scenario string) {
+	paramtable.Init()
+	registry.ResetRegistration()
+	defer registry.ResetRegistration()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	store := catalog.NewCataLog(&promotionKV{memkv.NewMemoryKV()})
+	coordresource.InitForTest(coordresource.OptStreamingCatalog(store))
+	const control = "p0_vcchan"
+	promote := message.NewAlterReplicateConfigMessageBuilderV2().
+		WithHeader(&message.AlterReplicateConfigMessageHeader{ForcePromote: true}).
+		WithBody(&message.AlterReplicateConfigMessageBody{}).
+		WithClusterLevelBroadcast(message.ClusterChannels{Channels: []string{"p0", "p1"}, ControlChannel: control}, message.OptBuildBroadcastAckSyncUp()).
+		MustBuildBroadcast().OverwriteBroadcastHeader(100, message.NewExclusiveClusterResourceKey())
+	// Recover promotion before delivering its WAL batch to either consumer.
+	require.NoError(t, store.SaveBroadcastTask(ctx, 100, &streamingpb.BroadcastTask{
+		Message: promote.IntoMessageProto(), State: streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING,
+	}))
+	batches := make(chan []message.ImmutableMessage, 10)
+	original := streaming.WAL()
+	streaming.SetupNoopWALForTest()
+	defer streaming.SetWALForTest(original)
+	var tick atomic.Int64
+	tick.Store(1000)
+	defer mockey.Mock(mockey.GetMethod(streaming.WAL(), "AppendMessages")).To(func(_ context.Context, msgs ...message.MutableMessage) types.AppendResponses {
+		res := types.NewAppendResponseN(len(msgs))
+		var batch []message.ImmutableMessage
+		for i, m := range msgs {
+			n := tick.Add(1)
+			id := walimplstest.NewTestMessageID(n)
+			res.Responses[i].AppendResult = &types.AppendResult{MessageID: id, LastConfirmedMessageID: id, TimeTick: uint64(n)}
+			batch = append(batch, m.WithTimeTick(uint64(n)).WithLastConfirmed(id).IntoImmutableMessage(id))
+		}
+		select {
+		case batches <- batch:
+		case <-ctx.Done():
+		}
+		return res
+	}).Build().UnPatch()
+	var collections [3]atomic.Pointer[metacache.CollectionInfo]
+	var attempts [3]atomic.Int32
+	var pins atomic.Int64
+	created := func(id int64) {
+		collections[id].Store(&metacache.CollectionInfo{ID: id, State: etcdpb.CollectionState_CollectionCreated})
+	}
+	registry.RegisterCreateCollectionV1AckCallback(func(_ context.Context, r message.BroadcastResultCreateCollectionMessageV1) error {
+		created(r.Message.Header().CollectionId)
+		return nil
+	})
+	registry.RegisterRestoreSnapshotV2AckCallback(func(_ context.Context, r message.BroadcastResultRestoreSnapshotMessageV2) error {
+		id := r.Message.Header().CollectionId
+		collections[id].Store(&metacache.CollectionInfo{ID: id, State: etcdpb.CollectionState_CollectionRestoring})
+		return nil
+	})
+	registry.RegisterCreateSnapshotV2AckCallback(func(context.Context, message.BroadcastResultCreateSnapshotMessageV2) error { return nil })
+	registry.RegisterCreatePartitionV1AckCallback(func(context.Context, message.BroadcastResultCreatePartitionMessageV1) error { return nil })
+	registry.RegisterAlterReplicateConfigV2AckCallback(func(context.Context, message.BroadcastResultAlterReplicateConfigMessageV2) error { return nil })
+	coord, err := broadcaster.RecoverBroadcaster(ctx)
+	require.NoError(t, err)
+	defer coord.Close()
+	defer mockey.Mock(mockey.GetMethod(streaming.WAL(), "Broadcast")).Return(coord).Build().UnPatch()
+	require.NoError(t, coord.AttachDataViews(ctx, broadcaster.DataViewSource{Refresh: func(_ context.Context, id int64) (qviews.DataViewRef, error) {
+		if !collections[id].Load().IsCreated() {
+			attempts[id].Add(1)
+			return nil, merr.ErrServiceNotReady
+		}
+		return &promotionView{version: pins.Add(1)}, nil
+	}}))
+	modules := map[string]*broadcastAckModule{}
+	trackers := map[string]*messageack.Tracker{}
+	for _, p := range []string{"p0", "p1"} {
+		m := newBroadcastAckModule(moduleapi.Runtime{FlushBarrier: &moduleapi.FlushBarrier{}})
+		defer m.Close()
+		m.retryDelay = time.Millisecond
+		modules[p] = m
+		trackers[p] = messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+	}
+	accept := func(msg message.ImmutableMessage, retain bool) func() {
+		ch := msg.VChannel()
+		p := funcutil.ToPhysicalChannel(ch)
+		m := modules[p]
+		if message.IsAckBarrier(msg) && !funcutil.IsControlChannel(ch) {
+			m.runtime.FlushBarrier.BlockAfter(ch, msg.TimeTick(), msg.TimeTick())
+		}
+		owner := trackers[p].Track(msg)
+		var release func()
+		if retain {
+			release = owner.Clone().Release
+		}
+		m.Accept(owner)
+		return release
+	}
+	replicate := func(msg message.BroadcastMutableMessage, ch string, tt int64, retain bool) func() {
+		for _, part := range msg.SplitIntoMutableMessage() {
+			if part.VChannel() != ch {
+				continue
+			}
+			id := walimplstest.NewTestMessageID(tt)
+			return accept(part.WithReplicateHeader(&message.ReplicateHeader{ClusterID: "primary", MessageID: id, LastConfirmedMessageID: id, TimeTick: uint64(tt)}).
+				WithTimeTick(uint64(tt)).WithLastConfirmed(id).IntoImmutableMessage(id), retain)
+		}
+		t.Fatal("missing replicated channel", ch)
+		return nil
+	}
+	deliver := func(id uint64, channels ...string) {
+		t.Helper()
+		select {
+		case batch := <-batches:
+			var got []string
+			for _, m := range batch {
+				require.Equal(t, id, m.BroadcastHeader().BroadcastID)
+				require.Nil(t, m.ReplicateHeader())
+				got = append(got, m.VChannel())
+				accept(m, false)
+			}
+			require.ElementsMatch(t, channels, got)
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for broadcast %d", id)
+		}
+	}
+	rows := func() map[uint64]*streamingpb.BroadcastTask {
+		tasks, err := store.ListBroadcastTask(ctx)
+		require.NoError(t, err)
+		result := map[uint64]*streamingpb.BroadcastTask{}
+		for _, task := range tasks {
+			m := message.NewBroadcastMutableMessageBeforeAppend(task.Message.Payload, task.Message.Properties)
+			result[m.BroadcastHeader().BroadcastID] = task
+		}
+		return result
+	}
+	c1 := []string{"p0_1v0", "p1_1v1", control}
+	c2 := []string{"p0_2v0", "p1_2v1", control}
+	create := func(id int64, channels []string) message.BroadcastMutableMessage {
+		return message.NewCreateCollectionMessageBuilderV1().WithHeader(&message.CreateCollectionMessageHeader{CollectionId: id}).
+			WithBody(&msgpb.CreateCollectionRequest{}).WithBroadcast(channels).MustBuildBroadcast().
+			OverwriteBroadcastHeader(uint64(id), message.NewSharedClusterResourceKey(), message.NewExclusiveCollectionNameResourceKey("db", channels[0]))
+	}
+	snapshot := func(id int64, channels []string) message.BroadcastMutableMessage {
+		return message.NewCreateSnapshotMessageBuilderV2().WithHeader(&message.CreateSnapshotMessageHeader{CollectionId: id}).
+			WithBody(&message.CreateSnapshotMessageBody{}).WithBroadcast(channels, message.OptBuildBroadcastAckBarrier()).MustBuildBroadcast().
+			OverwriteBroadcastHeader(uint64(id+2), message.NewSharedClusterResourceKey(), message.NewExclusiveCollectionNameResourceKey("db", channels[0]))
+	}
+	first := create(1, c1)
+	if scenario == "restore" {
+		first = message.NewRestoreSnapshotMessageBuilderV2().WithHeader(&message.RestoreSnapshotMessageHeader{CollectionId: 1}).
+			WithBody(&message.RestoreSnapshotMessageBody{}).WithBroadcast(c1, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast().WithBroadcastID(1)
+	}
+	replicate(first, c1[1], 10, false)
+	replicate(snapshot(1, c1), c1[1], 30, false)
+	fence := modules["p1"].runtime.FlushBarrier
+	require.Eventually(t, func() bool { return attempts[1].Load() > 0 }, time.Second, time.Millisecond)
+	require.False(t, fence.Allows(c1[1], 31))
+	// The creating task has a consuming ACK on P1. Its P0 copy is still missing.
+	firstRow := rows()[1]
+	require.NotZero(t, firstRow.AckedCheckpoints[slices.Index(first.BroadcastHeader().VChannels, c1[1])].GetTimeTick())
+	require.Zero(t, firstRow.AckedCheckpoints[slices.Index(first.BroadcastHeader().VChannels, c1[0])].GetTimeTick())
+	var release func()
+	switch scenario {
+	case "causal_chain":
+		// Model the flush consumer retaining both the post-cut Insert and
+		// T3 until T2 permits the Insert to be persisted.
+		insert := message.NewInsertMessageBuilderV1().WithVChannel(c1[1]).
+			WithHeader(&message.InsertMessageHeader{CollectionId: 1}).WithBody(&msgpb.InsertRequest{CollectionID: 1}).
+			MustBuildMutable().WithTimeTick(40).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(40))
+		finishInsert := accept(insert, true)
+		require.False(t, fence.Allows(c1[1], 40))
+		third := message.NewCreatePartitionMessageBuilderV1().WithHeader(&message.CreatePartitionMessageHeader{CollectionId: 1}).
+			WithBody(&msgpb.CreatePartitionRequest{}).WithBroadcast(c1, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast().WithBroadcastID(5)
+		finishThird := replicate(third, c1[1], 50, true)
+		release = func() {
+			finishInsert()
+			finishThird()
+		}
+	case "cross_incomplete":
+		for i, m := range []message.BroadcastMutableMessage{create(2, c2), snapshot(2, c2)} {
+			replicate(m, c2[0], int64(20+i*20), false)
+			replicate(m, control, int64(21+i*20), false)
+		}
+		require.Eventually(t, func() bool { return attempts[2].Load() > 0 }, time.Second, time.Millisecond)
+		require.False(t, modules["p0"].runtime.FlushBarrier.Allows(c2[0], 41))
+	}
+	deliver(100, control, "p1")
+	// Withhold the supplement until the original BARRIER is durably observed.
+	require.Eventually(t, func() bool {
+		row := rows()[3]
+		if row == nil {
+			return false
+		}
+		header := message.NewBroadcastMutableMessageBeforeAppend(row.Message.Payload, row.Message.Properties).BroadcastHeader()
+		i := slices.Index(header.VChannels, c1[1])
+		return row.ObservedVchannelBitmap[i] == 1 && row.AckedCheckpoints[i].GetTimeTick() == 0
+	}, time.Second, time.Millisecond)
+	deliver(1, c1[0], control)
+	if scenario == "cross_incomplete" {
+		deliver(2, c2[1])
+	}
+	deliver(3, c1[0], control)
+	if scenario == "restore" {
+		require.Equal(t, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE, rows()[1].State)
+		require.Equal(t, etcdpb.CollectionState_CollectionRestoring, collections[1].Load().State)
+		before := attempts[1].Load()
+		require.Eventually(t, func() bool { return attempts[1].Load() > before }, time.Second, time.Millisecond)
+		require.False(t, fence.Allows(c1[1], 31))
+		require.Zero(t, pins.Load())
+		created(1) // CompleteRestoreCollection publishes the restored data.
+	}
+	if scenario == "cross_incomplete" {
+		deliver(4, c2[1])
+	}
+	if release != nil {
+		deliver(5, c1[0], control)
+		require.Eventually(t, func() bool { return fence.Allows(c1[1], 50) }, time.Second, time.Millisecond)
+		row := rows()[5]
+		header := message.NewBroadcastMutableMessageBeforeAppend(row.Message.Payload, row.Message.Properties).BroadcastHeader()
+		require.Equal(t, byte(1), row.ObservedVchannelBitmap[slices.Index(header.VChannels, c1[1])])
+		release()
+	}
+	require.Eventually(t, func() bool {
+		for _, row := range rows() {
+			if row.State != streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE {
+				return false
+			}
+		}
+		return true
+	}, 3*time.Second, time.Millisecond)
+	require.Empty(t, batches)
+	final := rows()
+	require.Contains(t, final, uint64(100))
+	snapshots := []uint64{3}
+	if scenario == "cross_incomplete" {
+		snapshots = append(snapshots, 4)
+	}
+	for _, id := range snapshots {
+		row := final[id]
+		require.Equal(t, []byte{0, 0, 0}, row.ObservedVchannelBitmap)
+		header := message.NewBroadcastMutableMessageBeforeAppend(row.Message.Payload, row.Message.Properties).BroadcastHeader()
+		for i, ch := range header.VChannels {
+			cp := row.AckedCheckpoints[i]
+			require.NotZero(t, cp.TimeTick)
+			require.Equal(t, ch != control, cp.AckDataVersion != nil, ch)
+		}
+	}
+	require.EqualValues(t, len(snapshots)*2, pins.Load())
+	for p, m := range modules {
+		require.Eventually(t, func() bool { return trackers[p].CompletedPoint().TimeTick > 1000 }, time.Second, time.Millisecond)
+		require.True(t, m.runtime.FlushBarrier.Allows(c1[0], 2000))
+		require.True(t, m.runtime.FlushBarrier.Allows(c1[1], 2000))
+		require.True(t, m.runtime.FlushBarrier.Allows(c2[0], 2000))
+		require.True(t, m.runtime.FlushBarrier.Allows(c2[1], 2000))
+	}
+}

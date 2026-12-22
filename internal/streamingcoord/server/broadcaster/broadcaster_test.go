@@ -431,7 +431,7 @@ func TestGetIncompleteBroadcastTasks(t *testing.T) {
 	)
 	replicatedTask := newBroadcastTaskFromProto(replicatedProto, metrics, ackScheduler)
 
-	// Task 3: PENDING state but ALL vchannels acked -> should NOT be returned (no pending messages)
+	// Task 3: PENDING with all channels acked is still in the repair snapshot.
 	allAckedProto := createNewWaitAckBroadcastTaskFromMessage(
 		createNewBroadcastMsg([]string{"v1", "v2", "v3"}).WithBroadcastID(3),
 		streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING,
@@ -458,8 +458,7 @@ func TestGetIncompleteBroadcastTasks(t *testing.T) {
 
 	result := bm.getIncompleteBroadcastTasks()
 
-	// Should return exactly 2 tasks: the pending task (ID=1) and the replicated task (ID=2)
-	assert.Len(t, result, 2)
+	assert.Len(t, result, 3)
 
 	// Collect the broadcast IDs from the result
 	resultIDs := make(map[uint64]struct{})
@@ -468,7 +467,7 @@ func TestGetIncompleteBroadcastTasks(t *testing.T) {
 	}
 	assert.Contains(t, resultIDs, uint64(1), "PENDING task with pending messages should be returned")
 	assert.Contains(t, resultIDs, uint64(2), "REPLICATED task with pending messages should be returned")
-	assert.NotContains(t, resultIDs, uint64(3), "PENDING task with all vchannels acked should not be returned")
+	assert.Contains(t, resultIDs, uint64(3))
 	assert.NotContains(t, resultIDs, uint64(4), "TOMBSTONE task should not be returned")
 }
 
@@ -743,6 +742,14 @@ func TestIsForcePromoteMessage(t *testing.T) {
 		assert.True(t, task.IsForcePromoteMessage())
 	})
 
+	t.Run("unsupported_config_version", func(t *testing.T) {
+		msg := createAlterReplicateConfigBroadcastMsg([]string{"v1"}, true).WithBroadcastID(1)
+		row := createNewWaitAckBroadcastTaskFromMessage(msg, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED, []byte{0})
+		row.Message.Properties["_v"] = message.VersionV1.String()
+		task := newBroadcastTaskFromProto(row, metrics, ackScheduler)
+		require.False(t, task.IsForcePromoteMessage())
+	})
+
 	t.Run("force_promote_false", func(t *testing.T) {
 		msg := createAlterReplicateConfigBroadcastMsg([]string{"v1"}, false).WithBroadcastID(2)
 		proto := createNewWaitAckBroadcastTaskFromMessage(msg,
@@ -797,6 +804,8 @@ func TestPendingBroadcastMessages(t *testing.T) {
 
 func TestMarkIgnore(t *testing.T) {
 	paramtable.Init()
+	resource.InitForTest(resource.OptStreamingCatalog(&schemaTestCatalog{}))
+	defer mockey.Mock((*schemaTestCatalog).SaveBroadcastTask).Return(nil).Build().UnPatch()
 
 	t.Run("success", func(t *testing.T) {
 		metrics := newBroadcasterMetrics()
@@ -809,7 +818,7 @@ func TestMarkIgnore(t *testing.T) {
 		task := newBroadcastTaskFromProto(proto, metrics, ackScheduler)
 		task.SetLogger(mlog.With())
 
-		err := task.MarkIgnore()
+		err := task.MarkIgnore(t.Context())
 		assert.NoError(t, err)
 
 		// Verify the message now has ignore=true
@@ -826,7 +835,7 @@ func TestMarkIgnore(t *testing.T) {
 		task := newBroadcastTaskFromProto(proto, metrics, ackScheduler)
 		task.SetLogger(mlog.With())
 
-		err := task.MarkIgnore()
+		err := task.MarkIgnore(t.Context())
 		assert.Error(t, err)
 	})
 }

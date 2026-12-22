@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/client"
 	clientbroadcast "github.com/milvus-io/milvus/internal/streamingcoord/client/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -59,7 +60,8 @@ func TestBroadcastAckSingleAttemptUsesCallerContext(t *testing.T) {
 				b.lifetime.SetState(typeutil.LifetimeStateStopped)
 			}
 			patch := mockey.Mock((*clientbroadcast.GRPCBroadcastServiceImpl).Ack).To(
-				func(_ *clientbroadcast.GRPCBroadcastServiceImpl, callCtx context.Context, _ message.ImmutableMessage) error {
+				func(_ *clientbroadcast.GRPCBroadcastServiceImpl, callCtx context.Context, _ message.ImmutableMessage, opts ...types.BroadcastAckOption) error {
+					require.Empty(t, opts)
 					require.Same(t, ctx, callCtx, "client must not add or shorten the caller's deadline")
 					switch mode {
 					case "success", "caller-deadline":
@@ -92,4 +94,22 @@ func TestBroadcastAckSingleAttemptUsesCallerContext(t *testing.T) {
 			b.lifetime.Wait()
 		})
 	}
+}
+
+func TestBroadcastObserveLifetime(t *testing.T) {
+	service := &clientbroadcast.GRPCBroadcastServiceImpl{}
+	defer mockey.Mock((*ackTestClient).Broadcast).Return(service).Build().UnPatch()
+	observe := mockey.Mock((*clientbroadcast.GRPCBroadcastServiceImpl).Ack).To(
+		func(_ *clientbroadcast.GRPCBroadcastServiceImpl, _ context.Context, _ message.ImmutableMessage, opts ...types.BroadcastAckOption) error {
+			require.True(t, types.ApplyBroadcastAckOptions(opts...).ObserveOnly)
+			return context.Canceled
+		}).Build()
+	defer observe.UnPatch()
+	b := broadcast{&walAccesserImpl{lifetime: typeutil.NewLifetime(), streamingCoordClient: &ackTestClient{}}}
+	require.ErrorIs(t, b.Ack(t.Context(), nil, types.OptBroadcastAckObserveOnly()), context.Canceled)
+	b.lifetime.SetState(typeutil.LifetimeStateStopped)
+	b.lifetime.Wait()
+	require.ErrorIs(t, b.Ack(t.Context(), nil, types.OptBroadcastAckObserveOnly()), ErrWALAccesserClosed)
+	require.Equal(t, 1, observe.Times())
+	require.NoError(t, (&noopBroadcast{}).Ack(t.Context(), nil, types.OptBroadcastAckObserveOnly()))
 }
