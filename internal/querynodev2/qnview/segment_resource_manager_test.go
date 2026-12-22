@@ -310,17 +310,23 @@ func resourceSnapshot(collectionID, segmentID, manifest int64) SegmentLoadInfoSn
 func TestSegmentResourceBaseReuseCoverage(t *testing.T) {
 	for _, tc := range []struct {
 		name                               string
-		cursor, applied                    uint64
+		viewCursor, cursor, applied        uint64
 		pending, poisoned, external, reuse bool
 	}{
-		{name: "equal cursor during catchup", cursor: 50, pending: true, reuse: true},
-		{name: "gap during catchup", cursor: 80, pending: true, applied: 90},
-		{name: "gap after catchup", cursor: 80, applied: 79},
-		{name: "covered through cursor", cursor: 80, applied: 80, reuse: true},
-		{name: "covered beyond cursor", cursor: 80, applied: 90, reuse: true},
-		{name: "external refresh", cursor: 80, applied: 90, external: true},
-		{name: "poisoned at equal cursor", cursor: 50, applied: 90, poisoned: true},
-		{name: "earlier cursor", cursor: 40, applied: 90},
+		{name: "equal cursor during catchup", viewCursor: 50, cursor: 50, pending: true, reuse: true},
+		{name: "gap during catchup", viewCursor: 80, cursor: 80, pending: true, applied: 90},
+		{name: "gap after catchup", viewCursor: 80, cursor: 80, applied: 79},
+		{name: "covered through cursor", viewCursor: 80, cursor: 80, applied: 80, reuse: true},
+		{name: "covered beyond cursor", viewCursor: 80, cursor: 80, applied: 90, reuse: true},
+		{name: "base ahead of frontier during catchup", viewCursor: 40, cursor: 80, pending: true, reuse: true},
+		{name: "base at frontier during catchup", viewCursor: 50, cursor: 80, pending: true, reuse: true},
+		{name: "applied through frontier", viewCursor: 65, cursor: 80, applied: 65, reuse: true},
+		{name: "behind frontier", viewCursor: 65, cursor: 80, applied: 64},
+		{name: "frontier gap during catchup", viewCursor: 65, cursor: 80, pending: true, applied: 90},
+		{name: "missing frontier falls back to cursor", viewCursor: 0, cursor: 80, applied: 79},
+		{name: "external refresh", viewCursor: 80, cursor: 80, applied: 90, external: true},
+		{name: "poisoned at equal cursor", viewCursor: 50, cursor: 50, applied: 90, poisoned: true},
+		{name: "earlier cursor", viewCursor: 40, cursor: 40, applied: 90},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mockey.PatchConvey("a replacement View keeps only a compatible base", t, func() {
@@ -372,7 +378,7 @@ func TestSegmentResourceBaseReuseCoverage(t *testing.T) {
 
 				f.manifest.Store(2)
 				next := f.request(2, 2, 1)
-				next.Meta.TransformStartAfterTimetick = tc.cursor
+				next.Meta.TransformStartAfterTimetick = tc.viewCursor
 				next.View.Partitions[0].SegmentManifestVersions[0] = 2
 				f.manager.Acquire(next)
 				if tc.pending && tc.reuse {

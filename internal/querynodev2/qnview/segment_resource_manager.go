@@ -605,7 +605,7 @@ func (r *segmentResource) validateSnapshot(snapshot SegmentLoadInfoSnapshot) err
 
 // canReuseLocked checks the physical row domain and the transform prefix
 // that will remain covered when the old View releases its retention pin.
-func (base *segmentBase) canReuseLocked(info *querypb.SegmentLoadInfo, external bool) bool {
+func (base *segmentBase) canReuseLocked(info *querypb.SegmentLoadInfo, external bool, viewCursor uint64) bool {
 	start, next := base.segment.TransformStartAfterTimeTick(), info.GetTransformStartAfterTimetick()
 	if base.catchupErr != nil || start > next {
 		return false
@@ -614,9 +614,13 @@ func (base *segmentBase) canReuseLocked(info *querypb.SegmentLoadInfo, external 
 	if !sameManifest && (external || base.snapshot.LoadInfo.GetNumOfRows() != info.GetNumOfRows()) {
 		return false
 	}
-	// The incoming View protects replay after next. Only this registration's
-	// applied progress can bridge an earlier start without loading a new base.
-	return start == next || (base.caughtUp && base.registration != nil && base.registration.AppliedTimeTick() >= next)
+	// The incoming View retains the suffix after its frontier, even when
+	// the fetched snapshot has a later cursor.
+	required := viewCursor
+	if required == 0 {
+		required = next
+	}
+	return base.coversViewCursorLocked(required)
 }
 
 func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collection CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (_ *preparedSegmentRead, err error) {
@@ -687,7 +691,7 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 	var reuse segments.ReadState
 	m.mu.Lock()
 	for _, candidate := range r.bases {
-		if candidate.canReuseLocked(info, external) {
+		if candidate.canReuseLocked(info, external, b.view.req.Meta.GetTransformStartAfterTimetick()) {
 			base = candidate
 			break
 		}

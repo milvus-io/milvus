@@ -286,12 +286,14 @@ that loads its source deletes and prepares real-PK filtering when applicable.
 
 Let `C_base` be the physical base's exclusive replay start and `C_new` the
 cursor in the fetched snapshot. A base with `C_base > C_new` is ineligible.
-For equal cursors, preparation can share a base during catch-up because the
-incoming View retains the suffix after `F <= C_new`. For `C_base < C_new`,
-reuse requires completed catch-up and an active registration with
-`AppliedTimeTick() >= C_new`. Otherwise, once the older View drops, Summary
-GC could remove required Deletes in `(C_base, C_new]` before replay reaches
-them. If no base qualifies, `LoadBase` loads the snapshot at `C_new`.
+For `F <= C_base <= C_new`, preparation can share the base during catch-up
+because the incoming View retains the entire replay suffix after `C_base`.
+For `C_base < F`, reuse requires completed catch-up and an active registration
+with `AppliedTimeTick() >= F`. This ensures that `(C_base, F]` has already
+been applied before the older View drops. The incoming View keeps
+`(F, C_new]` available in both the QN buffer and WALSummary.
+If F is unspecified (zero), use `C_new` as the conservative threshold.
+If no base qualifies, `LoadBase` loads the snapshot at `C_new`.
 
 With `queryNode.segcore.tieredStorage.lazyBloomFilterEnabled` (default
 `false`), ordinary sealed segments register a PK candidate during preparation
