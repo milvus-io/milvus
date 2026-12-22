@@ -787,6 +787,138 @@ func TestRemoteChunkManagerBulkRemoveConfigAndFallbackHTTP(t *testing.T) {
 		}
 		assert.Zero(t, individualCalls.Load(), "mid-UTF-8 XML syntax error must fail closed without fallback")
 	})
+
+	for _, tc := range []struct {
+		name       string
+		statusCode int
+		code       string
+	}{
+		{name: "HTTP 405", statusCode: http.StatusMethodNotAllowed, code: "MethodNotAllowed"},
+		{name: "HTTP 501", statusCode: http.StatusNotImplemented, code: "NotImplemented"},
+	} {
+		t.Run("non-XML-1.0 key single DELETE "+tc.name+" does not trigger bulk fallback for sibling keys", func(t *testing.T) {
+			require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+			oldBatchSize := params.DataCoordCfg.GCIndexFileBatchSize.GetValue()
+			require.NoError(t, params.Save(params.DataCoordCfg.GCIndexFileBatchSize.Key, "100"))
+			defer func() {
+				require.NoError(t, params.Save(params.DataCoordCfg.GCIndexFileBatchSize.Key, oldBatchSize))
+			}()
+
+			badKey := "p/bad\x01"
+			var mu sync.Mutex
+			var singleDeletes []string
+			var bulkBodies []string
+			mcm := newTestMinioRemoteChunkManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2":
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>bucket</Name><Prefix>p/</Prefix><EncodingType>url</EncodingType><KeyCount>3</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated><Contents><Key>p/bad%01</Key><Size>1</Size></Contents><Contents><Key>p/denied</Key><Size>1</Size></Contents><Contents><Key>p/invalid</Key><Size>1</Size></Contents></ListBucketResult>`)
+				case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+					body, _ := io.ReadAll(r.Body)
+					mu.Lock()
+					bulkBodies = append(bulkBodies, string(body))
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, `<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Error><Key>p/denied</Key><Code>AccessDenied</Code><Message>access denied</Message></Error><Error><Key>p/invalid</Key><Code>InvalidArgument</Code><Message>invalid argument</Message></Error></DeleteResult>`)
+				case r.Method == http.MethodDelete:
+					key := strings.TrimPrefix(r.URL.Path, "/bucket/")
+					mu.Lock()
+					singleDeletes = append(singleDeletes, key)
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(tc.statusCode)
+					_, _ = fmt.Fprintf(w, `<Error><Code>%s</Code><Message>rejected</Message></Error>`, tc.code)
+				default:
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+
+			// 1. Direct MultiRemoveWithResult verification.
+			results := mcm.MultiRemoveWithResult(context.Background(), []string{badKey, "p/denied", "p/invalid"})
+			require.Len(t, results, 3)
+			assert.Error(t, results[0].Err)
+			assert.NotErrorIs(t, results[0].Err, errBulkRemoveUnsupported)
+			assert.ErrorIs(t, results[1].Err, merr.ErrIoPermissionDenied)
+			assert.ErrorIs(t, results[2].Err, merr.ErrIoFailed)
+			assert.NotErrorIs(t, results[2].Err, errBulkRemoveUnsupported)
+
+			mu.Lock()
+			assert.Equal(t, []string{badKey}, singleDeletes, "only the non-XML-1.0 key may use single DELETE")
+			require.Len(t, bulkBodies, 1)
+			assert.Contains(t, bulkBodies[0], "p/denied")
+			assert.Contains(t, bulkBodies[0], "p/invalid")
+			assert.NotContains(t, bulkBodies[0], "p/bad")
+			singleDeletes = nil
+			bulkBodies = nil
+			mu.Unlock()
+
+			// 2. End-to-end MultiRemoveWithPrefix verification with URL-encoded LIST key.
+			prefixResults := mcm.MultiRemoveWithPrefix(context.Background(), []string{"p/"})
+			require.Len(t, prefixResults, 1)
+			assert.Equal(t, 3, prefixResults[0].Listed)
+			assert.Equal(t, 0, prefixResults[0].Removed)
+			assert.Error(t, prefixResults[0].Err)
+
+			mu.Lock()
+			assert.Equal(t, []string{badKey}, singleDeletes, "MultiRemoveWithPrefix must issue only 1 single DELETE for the non-XML-1.0 key")
+			require.Len(t, bulkBodies, 1)
+			assert.Contains(t, bulkBodies[0], "p/denied")
+			assert.Contains(t, bulkBodies[0], "p/invalid")
+			assert.NotContains(t, bulkBodies[0], "p/bad")
+			mu.Unlock()
+		})
+	}
+
+	t.Run("non-XML-1.0 key succeeds once while sibling bulk keys fall back on HTTP 501", func(t *testing.T) {
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+		badKey := "p/bad\x01"
+		var bulkCalls atomic.Int32
+		var mu sync.Mutex
+		deleteCounts := make(map[string]int)
+		var bulkBodies []string
+		mcm := newTestMinioRemoteChunkManager(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+				bulkCalls.Add(1)
+				body, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				bulkBodies = append(bulkBodies, string(body))
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusNotImplemented)
+				_, _ = io.WriteString(w, `<Error><Code>NotImplemented</Code><Message>not implemented</Message></Error>`)
+			case r.Method == http.MethodDelete:
+				key := strings.TrimPrefix(r.URL.Path, "/bucket/")
+				mu.Lock()
+				deleteCounts[key]++
+				mu.Unlock()
+				// Exercise isDeleteSucceededWithOK on single DELETE.
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		}))
+
+		results := mcm.MultiRemoveWithResult(context.Background(), []string{badKey, "p/normal1", "p/normal2"})
+		require.Len(t, results, 3)
+		for _, r := range results {
+			assert.NoError(t, r.Err)
+		}
+		assert.EqualValues(t, 1, bulkCalls.Load())
+		mu.Lock()
+		assert.Equal(t, map[string]int{
+			badKey:      1,
+			"p/normal1": 1,
+			"p/normal2": 1,
+		}, deleteCounts, "non-XML-1.0 key must be deleted only once and sibling keys must each fall back once")
+		require.Len(t, bulkBodies, 1)
+		assert.Contains(t, bulkBodies[0], "p/normal1")
+		assert.Contains(t, bulkBodies[0], "p/normal2")
+		assert.NotContains(t, bulkBodies[0], "p/bad")
+		mu.Unlock()
+	})
 }
 
 func TestRemoteChunkManagerDeleteRateLimitAndSlowdown(t *testing.T) {
