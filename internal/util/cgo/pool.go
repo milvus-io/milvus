@@ -2,19 +2,20 @@ package cgo
 
 import (
 	"runtime"
-	"sync"
 	"time"
 
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 var caller *cgoCaller
 
 func initCaller(nodeID string) {
-	// initExecutor sets the first limit before initCGO returns.
+	// Search resizes must not change the shared limit for future creation and cleanup.
+	chSize := max(1, paramtable.Get().QueryNodeCfg.SearchPoolSize.GetAsInt())
 	caller = &cgoCaller{
-		available: sync.NewCond(&sync.Mutex{}),
-		nodeID:    nodeID,
+		ch:     make(chan struct{}, chSize),
+		nodeID: nodeID,
 	}
 }
 
@@ -25,42 +26,22 @@ func getCGOCaller() *cgoCaller {
 
 // cgoCaller is a limiter to restrict the number of concurrent cgo calls.
 type cgoCaller struct {
-	available     *sync.Cond // guards active and limit
-	active, limit int
-	nodeID        string
+	ch     chan struct{}
+	nodeID string
 }
 
-func (c *cgoCaller) resize(limit int) {
-	c.available.L.Lock()
-	if limit > c.limit {
-		c.available.Broadcast()
-	}
-	c.limit = limit
-	c.available.L.Unlock()
-}
-
-// Existing calls finish when the limit shrinks. Cleanup calls must also be able
-// to enter CGO after their request context expires.
+// call calls the work function with a lock to restrict the number of concurrent cgo calls.
+// it collect some metrics too.
 func (c *cgoCaller) call(name string, work func()) {
 	start := time.Now()
-	c.available.L.Lock()
-	for c.active >= c.limit {
-		c.available.Wait()
-	}
-	c.active++
-	c.available.L.Unlock()
+	c.ch <- struct{}{}
 	queueTime := time.Since(start)
 	metrics.CGOQueueDuration.WithLabelValues(c.nodeID).Observe(queueTime.Seconds())
 
 	runtime.LockOSThread()
 	defer func() {
 		runtime.UnlockOSThread()
-		c.available.L.Lock()
-		c.active--
-		if c.active < c.limit {
-			c.available.Signal()
-		}
-		c.available.L.Unlock()
+		<-c.ch
 
 		metrics.RunningCgoCallTotal.WithLabelValues(c.nodeID).Dec()
 		total := time.Since(start) - queueTime

@@ -86,6 +86,10 @@ Only the last return from a stage publishes its successor. Any tasks left after 
 | Execution slots | `queryNode.search.poolSizeFactor = auto` | The scheduler, Go SQPool and C++ search executor share the same size. A numeric factor sets workers per CPU, rounded up. Invalid factors and sizes over 1,024 use the default, capped at 1,024. Increasing capacity wakes the dispatcher. Decreasing it allows in-flight work to finish. |
 | GPU slots | `queryNode.scheduler.maxGpuReadConcurrency = 6` | Vector scans and index-based refinement on GPU-indexed collections occupy one execution slot and one GPU slot. Count-only scans, reduction, reranking and field reads use the shared execution slots. The effective GPU limit is at least one. |
 
+The shared CGO call limit takes the search pool size once when the CGO
+future wrapper initializes. Resizing search workers leaves this limit
+unchanged, including for load submissions and future cleanup.
+
 The C++ search fanout and driver prefetch pools have their own factors,
 `queryNode.segcore.search.fanoutPoolSizeFactor` and
 `queryNode.segcore.search.prefetchPoolSizeFactor`. Both default to 2 workers

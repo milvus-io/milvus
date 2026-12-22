@@ -829,7 +829,10 @@ Admission limits must be non-negative integers. Malformed strings, values outsid
 int64, and negative values fall back to their declared defaults (2 GiB and
 20 × CPUNUM). An explicit zero still disables that limit. If the async executor
 factor is non-positive, malformed or would request more than 1,024 workers,
-QueryNode logs the rejected value and uses 2 workers per CPU, capped at 1,024.
+QueryNode falls back to 2 workers per CPU, capped at 1,024. The warning
+records the configuration key (`key`), CPU count (`cpus`), worker limit
+(`maxWorkers`) and fallback size (`workers`). Check the configuration source
+for the rejected value.
 
 Disk writer configuration validates the mode and rate-limiter parameters before
 changing the mode, buffer size, or local-file pool. Pool configuration precedes

@@ -89,7 +89,7 @@ func (p *queryNodeConfig) initWorkerPools(base *BaseTable) {
 		item.Init(base.mgr)
 	}
 	initPool(&p.SearchPoolSize, "queryNode.search.poolSizeFactor", 2,
-		"Go SQPool, C++ search executor, QueryView execution slots and concurrent CGO calls. Auto uses the legacy read and CGO ratios (default 2 workers per CPU).")
+		"Go SQPool, C++ search executor and QueryView execution slots. The shared CGO call limit uses this size only at initialization. Auto uses the legacy read and CGO ratios (default 2 workers per CPU).")
 	initPool(&p.SearchFanoutPoolSize, "queryNode.segcore.search.fanoutPoolSizeFactor", 2,
 		"C++ workers for parallel search and query subtasks. Auto uses searchFanoutPoolSizeRatio (default 2 workers per CPU).")
 	initPool(&p.SearchPrefetchPoolSize, "queryNode.segcore.search.prefetchPoolSizeFactor", 2,
