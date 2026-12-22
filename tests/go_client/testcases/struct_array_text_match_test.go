@@ -2280,11 +2280,9 @@ func TestStructArrayTextMatchParserBoundaries(t *testing.T) {
 }
 
 // TestStructArrayTextMatchPhraseSlopNonIntKnownBug is a strict regression test for
-// https://github.com/milvus-io/milvus/issues/56631 (BUG-002):
-// VisitPhraseMatch (internal/parser/planparserv2/parser_visitor.go:1204) calls GetInt64Val()
-// without checking that the slop constant is an integer, silently coercing string/float slop to 0.
+// https://github.com/milvus-io/milvus/issues/56631 (fixed by #56769):
+// PHRASE_MATCH must reject non-integer slop constants instead of silently coercing them to 0.
 func TestStructArrayTextMatchPhraseSlopNonIntKnownBug(t *testing.T) {
-	t.Skip("blocked by https://github.com/milvus-io/milvus/issues/56631")
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
 	mc := hp.CreateDefaultMilvusClient(ctx, t)
 
@@ -2305,9 +2303,11 @@ func TestStructArrayTextMatchPhraseSlopNonIntKnownBug(t *testing.T) {
 	for _, expr := range []string{
 		`MATCH_ANY(reviews, PHRASE_MATCH($[body], "alpha beta", "1"))`,
 		`MATCH_ANY(reviews, PHRASE_MATCH($[body], "alpha beta", 1.5))`,
+		`MATCH_ANY(reviews, PHRASE_MATCH($[body], "alpha beta", true))`,
 	} {
 		_, qerr := mc.Query(ctx, client.NewQueryOption(collName).WithFilter(expr).WithOutputFields("pk"))
-		require.Error(t, qerr, "BUG-002: non-integer slop in %s must be rejected instead of silently defaulting to 0", expr)
+		require.Error(t, qerr, "issue #56631: non-integer slop in %s must be rejected instead of silently defaulting to 0", expr)
+		require.ErrorContains(t, qerr, "slop", "issue #56631: error for %s should report invalid slop", expr)
 	}
 }
 
@@ -2814,16 +2814,14 @@ func stmDeepSegmentSummary(t *testing.T, ctx context.Context, mc MC, collName st
 
 // =============================================================================
 // Probe 1: P1-1 & P1-4 — Live Growing 200ms Uncommitted Window
+// Regression test for https://github.com/milvus-io/milvus/issues/56643 (fixed by #56669).
 // =============================================================================
 func TestStructArrayTextMatchProbe_P1_1_P1_4_GrowingUncommittedWindow(t *testing.T) {
-	t.Skip("blocked by https://github.com/milvus-io/milvus/issues/56643")
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout*2)
 	mc := hp.CreateDefaultMilvusClient(ctx, t)
 
 	const maxAttempts = 6
 	capturedUncommitted := false
-	p1_1BugObserved := false
-	p1_4DiffObserved := false
 
 	for attempt := 1; attempt <= maxAttempts && !capturedUncommitted; attempt++ {
 		collName := common.GenRandomString(stmPrefix+"_p11", 6)
@@ -2848,7 +2846,7 @@ func TestStructArrayTextMatchProbe_P1_1_P1_4_GrowingUncommittedWindow(t *testing
 		lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
 		common.CheckErr(t, lt.Await(ctx), true)
 
-		// Batch 1: published_end_ == 0 -> commits immediately and starts the 200ms growing commit timer.
+		// Batch 1: establish the growing segment and commit published_end_ > 0.
 		_, err := mc.Insert(ctx, client.NewColumnBasedInsertOption(collName).
 			WithInt64Column("pk", []int64{1, 2}).
 			WithFloatVectorColumn("embedding", 4, [][]float32{{1, 0, 0, 0}, {2, 0, 0, 0}}).
@@ -2857,41 +2855,71 @@ func TestStructArrayTextMatchProbe_P1_1_P1_4_GrowingUncommittedWindow(t *testing
 				{"body": []*string{stmStrPtr("seed beta")}, "score": []int64{0}, "vec": [][]float32{{2, 0, 0, 0}}},
 			}))
 		common.CheckErr(t, err, true)
+		seedPKs, _ := stmQueryHits(t, ctx, mc, collName, `pk == 1 && MATCH_ANY(reviews, TEXT_MATCH($[body], "seed"))`)
+		require.Equal(t, []int64{1}, seedPKs)
 
-		// Wait >220ms so commit_policy_.ShouldCommit() is guaranteed TRUE, then insert trigger row pk=3
-		// so the server executes CommitAndPublish() right now (resetting last_commit_time_ to NOW).
-		time.Sleep(240 * time.Millisecond)
-		tTrigger := time.Now()
-		_, err = mc.Insert(ctx, client.NewColumnBasedInsertOption(collName).
-			WithInt64Column("pk", []int64{3}).
-			WithFloatVectorColumn("embedding", 4, [][]float32{{2.5, 0, 0, 0}}).
-			WithStructArrayColumn("reviews", ss, []map[string]any{
-				{"body": []*string{stmStrPtr("seed gamma")}, "score": []int64{0}, "vec": [][]float32{{2.5, 0, 0, 0}}},
-			}))
-		common.CheckErr(t, err, true)
-		triggerDur := time.Since(tTrigger).Milliseconds()
+		// Wait >220ms so commit_policy_.ShouldCommit() is guaranteed TRUE.
+		// Then send trigger row pk=3 and stagger Batch 2 shortly after so both enter WAL within
+		// the same commit cycle: QueryNode commits pk=3 (resetting last_commit_time_ to NOW) and
+		// appends Batch 2 milliseconds later inside the fresh 200ms uncommitted window.
+		time.Sleep(250 * time.Millisecond)
+		t0 := time.Now()
+		var insWg sync.WaitGroup
+		var triggerErr, batch2Err error
+		var triggerDur, insert2Dur int64
 
-		// Immediately insert Batch 2 inside the fresh 200ms window (no intervening Query RTT!):
+		insWg.Add(1)
+		go func() {
+			defer insWg.Done()
+			tTrigger := time.Now()
+			_, triggerErr = mc.Insert(ctx, client.NewColumnBasedInsertOption(collName).
+				WithInt64Column("pk", []int64{3}).
+				WithFloatVectorColumn("embedding", 4, [][]float32{{2.5, 0, 0, 0}}).
+				WithStructArrayColumn("reviews", ss, []map[string]any{
+					{"body": []*string{stmStrPtr("seed gamma")}, "score": []int64{0}, "vec": [][]float32{{2.5, 0, 0, 0}}},
+				}))
+			triggerDur = time.Since(tTrigger).Milliseconds()
+		}()
+
+		time.Sleep(15 * time.Millisecond)
+
+		// Batch 2 inside the fresh 200ms window:
 		// pk=10: empty non-NULL array []
 		// pk=11: [{body:"needle", score:1}]
 		// pk=12: [{body:"other", score:0}]
 		// pk=13: parent NULL
-		t0 := time.Now()
-		_, err = mc.Insert(ctx, client.NewColumnBasedInsertOption(collName).
-			WithInt64Column("pk", []int64{10, 11, 12, 13}).
-			WithFloatVectorColumn("embedding", 4, [][]float32{{3, 0, 0, 0}, {4, 0, 0, 0}, {5, 0, 0, 0}, {6, 0, 0, 0}}).
-			WithStructArrayColumn("reviews", ss, []map[string]any{
-				{"body": []*string{}, "score": []int64{}, "vec": [][]float32{}},
-				{"body": []*string{stmStrPtr("needle")}, "score": []int64{1}, "vec": [][]float32{{4, 0, 0, 0}}},
-				{"body": []*string{stmStrPtr("other")}, "score": []int64{0}, "vec": [][]float32{{5, 0, 0, 0}}},
-				nil,
-			}))
-		common.CheckErr(t, err, true)
-		insert2Dur := time.Since(t0).Milliseconds()
-		t.Logf("[attempt %d] triggerInsert=%dms batch2Insert=%dms", attempt, triggerDur, insert2Dur)
+		insWg.Add(1)
+		go func() {
+			defer insWg.Done()
+			tBatch2 := time.Now()
+			_, batch2Err = mc.Insert(ctx, client.NewColumnBasedInsertOption(collName).
+				WithInt64Column("pk", []int64{10, 11, 12, 13}).
+				WithFloatVectorColumn("embedding", 4, [][]float32{{3, 0, 0, 0}, {4, 0, 0, 0}, {5, 0, 0, 0}, {6, 0, 0, 0}}).
+				WithStructArrayColumn("reviews", ss, []map[string]any{
+					{"body": []*string{}, "score": []int64{}, "vec": [][]float32{}},
+					{"body": []*string{stmStrPtr("needle")}, "score": []int64{1}, "vec": [][]float32{{4, 0, 0, 0}}},
+					{"body": []*string{stmStrPtr("other")}, "score": []int64{0}, "vec": [][]float32{{5, 0, 0, 0}}},
+					nil,
+				}))
+			insert2Dur = time.Since(tBatch2).Milliseconds()
+		}()
 
-		// Fire ALL diagnostic queries CONCURRENTLY right after Batch 2 Insert returns so they all hit
-		// the server within ~40ms (well inside the 200ms uncommitted window)!
+		// Poll with ClEventually (avoiding Strong TimeTick wait that exceeds the 200ms commit window)
+		// until Batch 2 is visible on the growing segment, then fire the concurrent diagnostic burst.
+		visibleDeadline := time.Now().Add(2 * time.Second)
+		batch2Visible := false
+		for time.Now().Before(visibleDeadline) {
+			rsVis, visErr := mc.Query(ctx, client.NewQueryOption(collName).
+				WithFilter(`pk in [10, 11, 12, 13]`).WithOutputFields("pk").WithConsistencyLevel(entity.ClEventually))
+			if visErr == nil && rsVis.ResultCount == 4 {
+				batch2Visible = true
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// Fire ALL diagnostic queries CONCURRENTLY with ClEventually so they complete in a few ms
+		// inside the 200ms uncommitted growing text window.
 		type qRes struct {
 			name string
 			expr string
@@ -2901,25 +2929,27 @@ func TestStructArrayTextMatchProbe_P1_1_P1_4_GrowingUncommittedWindow(t *testing
 			err  error
 		}
 		queries := []struct {
-			name string
-			expr string
+			name            string
+			expr            string
+			wantUncommitted []int64
+			wantCommitted   []int64
 		}{
-			{"raw_visible", `pk in [10, 11, 12, 13]`},
-			{"uncommitted_check_pk11", `pk == 11 && MATCH_ANY(reviews, TEXT_MATCH($[body], "needle"))`},
+			{"raw_visible", `pk in [10, 11, 12, 13]`, []int64{10, 11, 12, 13}, []int64{10, 11, 12, 13}},
+			{"uncommitted_check_pk11", `pk == 11 && MATCH_ANY(reviews, TEXT_MATCH($[body], "needle"))`, nil, []int64{11}},
 			// P1-1: EXACT(threshold=0) on [10] vs [10, 11]
-			{"p1_1_exact0_single_10", `pk == 10 && MATCH_EXACT(reviews, TEXT_MATCH($[body], "needle"), threshold=0)`},
-			{"p1_1_exact0_pair_10_11", `pk in [10, 11] && MATCH_EXACT(reviews, TEXT_MATCH($[body], "needle"), threshold=0)`},
+			{"p1_1_exact0_single_10", `pk == 10 && MATCH_EXACT(reviews, TEXT_MATCH($[body], "needle"), threshold=0)`, []int64{10}, []int64{10}},
+			{"p1_1_exact0_pair_10_11", `pk in [10, 11] && MATCH_EXACT(reviews, TEXT_MATCH($[body], "needle"), threshold=0)`, []int64{10}, []int64{10}},
 			// P1-1: ALL on [10] vs [10, 11]
-			{"p1_1_all_single_10", `pk == 10 && MATCH_ALL(reviews, TEXT_MATCH($[body], "needle"))`},
-			{"p1_1_all_pair_10_11", `pk in [10, 11] && MATCH_ALL(reviews, TEXT_MATCH($[body], "needle"))`},
+			{"p1_1_all_single_10", `pk == 10 && MATCH_ALL(reviews, TEXT_MATCH($[body], "needle"))`, []int64{10}, []int64{10}},
+			{"p1_1_all_pair_10_11", `pk in [10, 11] && MATCH_ALL(reviews, TEXT_MATCH($[body], "needle"))`, []int64{10}, []int64{10, 11}},
 			// P1-1: NOT MATCH_ANY on [10] vs [10, 11]
-			{"p1_1_not_any_single_10", `pk == 10 && NOT MATCH_ANY(reviews, TEXT_MATCH($[body], "needle"))`},
-			{"p1_1_not_any_pair_10_11", `pk in [10, 11] && NOT MATCH_ANY(reviews, TEXT_MATCH($[body], "needle"))`},
+			{"p1_1_not_any_single_10", `pk == 10 && NOT MATCH_ANY(reviews, TEXT_MATCH($[body], "needle"))`, []int64{10}, []int64{10}},
+			{"p1_1_not_any_pair_10_11", `pk in [10, 11] && NOT MATCH_ANY(reviews, TEXT_MATCH($[body], "needle"))`, []int64{10}, []int64{10}},
 			// P1-4: Compound OR with swapped operand order on pk=11 (score==1 is TRUE, TEXT_MATCH is uncommitted)
-			{"p1_4_match_any_text_or_score", `pk == 11 && MATCH_ANY(reviews, TEXT_MATCH($[body], "nonexistent") || $[score] == 1)`},
-			{"p1_4_match_any_score_or_text", `pk == 11 && MATCH_ANY(reviews, $[score] == 1 || TEXT_MATCH($[body], "nonexistent"))`},
-			{"p1_4_elem_filter_text_or_score", `pk == 11 && ELEMENT_FILTER(reviews, TEXT_MATCH($[body], "nonexistent") || $[score] == 1)`},
-			{"p1_4_elem_filter_score_or_text", `pk == 11 && ELEMENT_FILTER(reviews, $[score] == 1 || TEXT_MATCH($[body], "nonexistent"))`},
+			{"p1_4_match_any_text_or_score", `pk == 11 && MATCH_ANY(reviews, TEXT_MATCH($[body], "nonexistent") || $[score] == 1)`, []int64{11}, []int64{11}},
+			{"p1_4_match_any_score_or_text", `pk == 11 && MATCH_ANY(reviews, $[score] == 1 || TEXT_MATCH($[body], "nonexistent"))`, []int64{11}, []int64{11}},
+			{"p1_4_elem_filter_text_or_score", `pk == 11 && ELEMENT_FILTER(reviews, TEXT_MATCH($[body], "nonexistent") || $[score] == 1)`, []int64{11}, []int64{11}},
+			{"p1_4_elem_filter_score_or_text", `pk == 11 && ELEMENT_FILTER(reviews, $[score] == 1 || TEXT_MATCH($[body], "nonexistent"))`, []int64{11}, []int64{11}},
 		}
 
 		results := make(map[string]qRes, len(queries)+1)
@@ -2931,7 +2961,7 @@ func TestStructArrayTextMatchProbe_P1_1_P1_4_GrowingUncommittedWindow(t *testing
 			go func() {
 				defer qwg.Done()
 				rs, qerr := mc.Query(ctx, client.NewQueryOption(collName).
-					WithFilter(q.expr).WithOutputFields("pk").WithConsistencyLevel(entity.ClStrong))
+					WithFilter(q.expr).WithOutputFields("pk").WithConsistencyLevel(entity.ClEventually))
 				dt := time.Since(t0).Milliseconds()
 				res := qRes{name: q.name, expr: q.expr, dtMs: dt, err: qerr}
 				if qerr == nil && rs.ResultCount > 0 {
@@ -2953,10 +2983,12 @@ func TestStructArrayTextMatchProbe_P1_1_P1_4_GrowingUncommittedWindow(t *testing
 			}()
 		}
 		qwg.Wait()
-		// One trailing uncommitted check immediately after the parallel burst finishes
+		// One trailing uncommitted check immediately after the parallel burst finishes.
+		// Requiring both the concurrent check AND this trailing check to return [] guarantees that
+		// every query in the burst evaluated inside the uncommitted growing text window.
 		rsAfter, errAfter := mc.Query(ctx, client.NewQueryOption(collName).
 			WithFilter(`pk == 11 && MATCH_ANY(reviews, TEXT_MATCH($[body], "needle"))`).
-			WithOutputFields("pk").WithConsistencyLevel(entity.ClStrong))
+			WithOutputFields("pk").WithConsistencyLevel(entity.ClEventually))
 		afterRes := qRes{name: "uncommitted_check_pk11_after", dtMs: time.Since(t0).Milliseconds(), err: errAfter}
 		if errAfter == nil && rsAfter.ResultCount > 0 {
 			pkCol := rsAfter.GetColumn("pk")
@@ -2967,51 +2999,51 @@ func TestStructArrayTextMatchProbe_P1_1_P1_4_GrowingUncommittedWindow(t *testing
 		}
 		results[afterRes.name] = afterRes
 
+		insWg.Wait()
+		common.CheckErr(t, triggerErr, true)
+		common.CheckErr(t, batch2Err, true)
+		t.Logf("[attempt %d] visible=%v triggerInsert=%dms batch2Insert=%dms", attempt, batch2Visible, triggerDur, insert2Dur)
+
 		for _, q := range queries {
 			res := results[q.name]
 			t.Logf("[attempt %d @+%dms] %-34s => pks=%v hits=%v err=%v", attempt, res.dtMs, q.name, res.pks, res.hits, res.err)
+			require.NoError(t, res.err, "query %s should succeed", q.name)
 		}
 		t.Logf("[attempt %d @+%dms] %-34s => pks=%v err=%v", attempt, afterRes.dtMs, afterRes.name, afterRes.pks, afterRes.err)
+		require.NoError(t, afterRes.err, "trailing uncommitted check should succeed")
 
-		// Check if the concurrent burst captured the uncommitted growing text window:
-		// raw_visible saw all 4 newly inserted PKs while uncommitted_check_pk11 saw [].
-		if len(results["raw_visible"].pks) == 4 && len(results["uncommitted_check_pk11"].pks) == 0 {
+		// Check if the entire concurrent burst stayed inside the uncommitted growing text window:
+		// raw_visible saw all 4 newly inserted PKs while both uncommitted checks saw [].
+		if len(results["raw_visible"].pks) == 4 &&
+			len(results["uncommitted_check_pk11"].pks) == 0 &&
+			len(results["uncommitted_check_pk11_after"].pks) == 0 {
 			capturedUncommitted = true
 			t.Logf("[attempt %d] CAPTURED CLEAN UNCOMMITTED WINDOW (raw=%v uncommitted_check_pk11=%v trailing=%v)!",
 				attempt, results["raw_visible"].pks, results["uncommitted_check_pk11"].pks, results["uncommitted_check_pk11_after"].pks)
 
-			// Check P1-1 discrepancy
-			s10 := results["p1_1_exact0_single_10"].pks
-			p1011 := results["p1_1_exact0_pair_10_11"].pks
-			a10 := results["p1_1_all_single_10"].pks
-			a1011 := results["p1_1_all_pair_10_11"].pks
-			n10 := results["p1_1_not_any_single_10"].pks
-			n1011 := results["p1_1_not_any_pair_10_11"].pks
-			t.Logf("P1-1 MATRIX (uncommitted): EXACT0([10])=%v vs EXACT0([10,11])=%v | ALL([10])=%v vs ALL([10,11])=%v | NOT_ANY([10])=%v vs NOT_ANY([10,11])=%v",
-				s10, p1011, a10, a1011, n10, n1011)
-			if len(s10) != len(p1011) || len(a10) != len(a1011) || len(n10) != len(n1011) {
-				p1_1BugObserved = true
-				t.Logf("CONFIRMED P1-1 LIVE REPRO: pk=10 (empty array) flipped truth value solely based on whether pk=11 was in the candidate set!")
+			// Verify exact uncommitted semantics (no P1-1 batch-peer flip, no P1-4 compound OR masking).
+			for _, q := range queries {
+				require.Equal(t, q.wantUncommitted, results[q.name].pks,
+					"issue #56643: uncommitted query %s (%s) mismatch", q.name, q.expr)
 			}
 
-			// Check P1-4 discrepancy
-			maTS := results["p1_4_match_any_text_or_score"].pks
-			maST := results["p1_4_match_any_score_or_text"].pks
-			efTS := results["p1_4_elem_filter_text_or_score"].pks
-			efST := results["p1_4_elem_filter_score_or_text"].pks
-			t.Logf("P1-4 MATRIX (uncommitted): MATCH_ANY(T||S)=%v vs MATCH_ANY(S||T)=%v | ELEM_FILTER(T||S)=%v vs ELEM_FILTER(S||T)=%v",
-				maTS, maST, efTS, efST)
-			if len(maTS) != len(maST) || len(maTS) != len(efTS) || len(maTS) != len(efST) || len(maTS) == 0 || len(maST) == 0 {
-				p1_4DiffObserved = true
-				t.Logf("CONFIRMED P1-4 LIVE OBSERVATION: compound OR behavior under uncommitted window diverged / masked TRUE -> UNKNOWN!")
-			}
+			// Wait past 200ms commit window and insert an unrelated trigger row (pk=99) so CommitAndPublish()
+			// definitely commits Batch 2, then verify post-commit convergence.
+			time.Sleep(250 * time.Millisecond)
+			_, err = mc.Insert(ctx, client.NewColumnBasedInsertOption(collName).
+				WithInt64Column("pk", []int64{99}).
+				WithFloatVectorColumn("embedding", 4, [][]float32{{9, 0, 0, 0}}).
+				WithStructArrayColumn("reviews", ss, []map[string]any{
+					{"body": []*string{stmStrPtr("commit trigger")}, "score": []int64{0}, "vec": [][]float32{{9, 0, 0, 0}}},
+				}))
+			common.CheckErr(t, err, true)
 
-			// Wait past 200ms commit window and re-check post-commit baseline
-			time.Sleep(350 * time.Millisecond)
 			for _, q := range queries {
 				pks, hits := stmQueryHits(t, ctx, mc, collName, q.expr)
 				sort.Slice(pks, func(i, j int) bool { return pks[i] < pks[j] })
-				t.Logf("[attempt %d POST-COMMIT +350ms] %-34s => pks=%v hits=%v", attempt, q.name, pks, hits)
+				t.Logf("[attempt %d POST-COMMIT] %-34s => pks=%v hits=%v", attempt, q.name, pks, hits)
+				require.Equal(t, q.wantCommitted, pks,
+					"issue #56643: post-commit query %s (%s) mismatch", q.name, q.expr)
 			}
 		} else {
 			t.Logf("[attempt %d] window missed (raw=%v before=%v after=%v), retrying fresh collection...",
@@ -3020,15 +3052,13 @@ func TestStructArrayTextMatchProbe_P1_1_P1_4_GrowingUncommittedWindow(t *testing
 	}
 
 	require.True(t, capturedUncommitted, "must capture at least one clean uncommitted growing text window")
-	t.Logf("SUMMARY Probe 1: capturedUncommitted=%v p1_1BugObserved=%v p1_4DiffObserved=%v",
-		capturedUncommitted, p1_1BugObserved, p1_4DiffObserved)
 }
 
 // =============================================================================
 // Probe 2: P2-1 — Embedded U+0000 (\x00) NUL-Byte Query Truncation
+// Regression test for https://github.com/milvus-io/milvus/issues/56645 (fixed by #56769).
 // =============================================================================
 func TestStructArrayTextMatchProbe_P2_1_NulByteQueryTruncation(t *testing.T) {
-	t.Skip("blocked by https://github.com/milvus-io/milvus/issues/56645")
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
 	mc := hp.CreateDefaultMilvusClient(ctx, t)
 
@@ -3067,32 +3097,35 @@ func TestStructArrayTextMatchProbe_P2_1_NulByteQueryTruncation(t *testing.T) {
 	stmFlushAndWait(t, ctx, mc, collName)
 
 	nulQuery := "alpha\x00gamma"
-	// Check RunAnalyzer output on nulQuery
+	nulTextQuery := "nonexistent\x00gamma"
+	// Verify RunAnalyzer preserves tokens across embedded NUL bytes (no C-string truncation).
 	anRes, anErr := mc.RunAnalyzer(ctx, client.NewRunAnalyzerOption(nulQuery))
-	if anErr != nil {
-		t.Logf("RunAnalyzer(%q) err=%v", nulQuery, anErr)
-	} else {
-		var toks []string
-		for _, r := range anRes {
-			for _, tk := range r.Tokens {
-				toks = append(toks, tk.Text)
-			}
+	require.NoError(t, anErr, "RunAnalyzer(%q) should succeed", nulQuery)
+	var toks []string
+	for _, r := range anRes {
+		for _, tk := range r.Tokens {
+			toks = append(toks, tk.Text)
 		}
-		t.Logf("RunAnalyzer(%q) tokens=%v", nulQuery, toks)
 	}
+	t.Logf("RunAnalyzer(%q) tokens=%v", nulQuery, toks)
+	require.Equal(t, []string{"alpha", "gamma"}, toks, "issue #56645: RunAnalyzer must not truncate at embedded NUL byte")
 
 	cases := []struct {
-		name string
-		expr string
-		tpl  map[string]any
+		name    string
+		expr    string
+		tpl     map[string]any
+		wantPKs []int64
 	}{
-		{"control_ref_phrase_alpha_gamma", `PHRASE_MATCH(ref_body, "alpha gamma", 0)`, nil},
-		{"control_struct_phrase_alpha_gamma", `MATCH_ANY(reviews, PHRASE_MATCH($[body], "alpha gamma", 0))`, nil},
-		{"nul_tpl_ref_phrase", `PHRASE_MATCH(ref_body, {q}, 0)`, map[string]any{"q": nulQuery}},
-		{"nul_tpl_struct_phrase", `MATCH_ANY(reviews, PHRASE_MATCH($[body], {q}, 0))`, map[string]any{"q": nulQuery}},
-		{"nul_tpl_ref_text_match_all", `TEXT_MATCH(ref_body, {q})`, map[string]any{"q": nulQuery}},
-		{"nul_tpl_struct_text_match", `MATCH_ANY(reviews, TEXT_MATCH($[body], {q}))`, map[string]any{"q": nulQuery}},
-		{"nul_literal_struct_phrase", `MATCH_ANY(reviews, PHRASE_MATCH($[body], "alpha\x00gamma", 0))`, nil},
+		{"control_ref_phrase_alpha_gamma", `PHRASE_MATCH(ref_body, "alpha gamma", 0)`, nil, []int64{2}},
+		{"control_struct_phrase_alpha_gamma", `MATCH_ANY(reviews, PHRASE_MATCH($[body], "alpha gamma", 0))`, nil, []int64{2}},
+		{"nul_tpl_ref_phrase", `PHRASE_MATCH(ref_body, {q}, 0)`, map[string]any{"q": nulQuery}, []int64{2}},
+		{"nul_tpl_struct_phrase", `MATCH_ANY(reviews, PHRASE_MATCH($[body], {q}, 0))`, map[string]any{"q": nulQuery}, []int64{2}},
+		{"nul_tpl_ref_text_match_all", `TEXT_MATCH(ref_body, {q})`, map[string]any{"q": nulQuery}, []int64{1, 2}},
+		{"nul_tpl_struct_text_match", `MATCH_ANY(reviews, TEXT_MATCH($[body], {q}))`, map[string]any{"q": nulQuery}, []int64{1, 2}},
+		{"nul_tpl_ref_text_match_suffix", `TEXT_MATCH(ref_body, {q})`, map[string]any{"q": nulTextQuery}, []int64{2}},
+		{"nul_tpl_struct_text_match_suffix", `MATCH_ANY(reviews, TEXT_MATCH($[body], {q}))`, map[string]any{"q": nulTextQuery}, []int64{2}},
+		{"nul_literal_struct_phrase", `MATCH_ANY(reviews, PHRASE_MATCH($[body], "alpha\x00gamma", 0))`, nil, []int64{2}},
+		{"nul_literal_struct_text_match_suffix", `MATCH_ANY(reviews, TEXT_MATCH($[body], "nonexistent\x00gamma"))`, nil, []int64{2}},
 	}
 
 	for _, tc := range cases {
@@ -3101,10 +3134,7 @@ func TestStructArrayTextMatchProbe_P2_1_NulByteQueryTruncation(t *testing.T) {
 			opt = opt.WithTemplateParam(k, v)
 		}
 		rs, qerr := mc.Query(ctx, opt)
-		if qerr != nil {
-			t.Logf("%-36s => REJECTED err=%v", tc.name, qerr)
-			continue
-		}
+		require.NoError(t, qerr, "issue #56645: query %s (%s) should succeed", tc.name, tc.expr)
 		var pks []int64
 		if rs.ResultCount > 0 {
 			pkCol := rs.GetColumn("pk")
@@ -3114,7 +3144,8 @@ func TestStructArrayTextMatchProbe_P2_1_NulByteQueryTruncation(t *testing.T) {
 			}
 			sort.Slice(pks, func(i, j int) bool { return pks[i] < pks[j] })
 		}
-		t.Logf("%-36s => pks=%v", tc.name, pks)
+		t.Logf("%-38s => pks=%v", tc.name, pks)
+		require.Equal(t, tc.wantPKs, pks, "issue #56645: query %s (%s) mismatch", tc.name, tc.expr)
 	}
 }
 
