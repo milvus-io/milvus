@@ -257,6 +257,18 @@ TEST_F(TestGrowingStorageV2, LoadMultipleFilesInBinlogOrder) {
         EXPECT_EQ(strings->scalars().string_data().data(row), str_values[row]);
     }
 
+    folly::CancellationSource cancel;
+    cancel.requestCancellation();
+    OpContext ctx(cancel.getToken());
+    auto cancelled = CreateGrowingSegment(schema, empty_index_meta);
+    try {
+        cancelled->LoadFieldData(info, &ctx);
+        FAIL() << "expected cancellation";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
+    }
+    EXPECT_EQ(cancelled->get_row_count(), 0);
+
     // A truncated binlog must not leave any rows visible.
     auto output =
         fs_->OpenOutputStream(info.field_infos.at(1).insert_files.front());
