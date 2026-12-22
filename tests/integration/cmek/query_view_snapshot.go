@@ -78,16 +78,18 @@ func (s *RawDataSuite) parquetReadSnapshot(ctx context.Context, collectionID int
 			Request: &viewpb.GetQueryPlanRequest_StatisticsRequest{StatisticsRequest: &viewpb.StatisticsRequest{}},
 		})
 		_ = conn.Close()
-		if err != nil || !proto.Equal(response.GetPlan().GetVersion(), view.GetMeta().GetVersion()) {
+		primary := response.GetPrimary()
+		plan := primary.GetPlan()
+		if err != nil || !proto.Equal(plan.GetVersion(), view.GetMeta().GetVersion()) {
 			snapshot.Unserviceable = true
 			continue
 		}
-		s.Require().Positive(response.GetPlan().GetVersion().GetQueryVersion())
-		growing := response.GetGrowingInlineResponse().GetStatisticsResponse()
+		s.Require().Positive(plan.GetVersion().GetQueryVersion())
+		growing := primary.GetGrowingInlineResponse().GetStatisticsResponse()
 		s.Require().NotNil(growing, "statistics must observe the selected SN runtime")
 		snapshot.Growing = snapshot.Growing || growing.GetRowCount() != 0
 		routed := make(map[int64]bool)
-		for _, worker := range response.GetPlan().GetWorkNodes() {
+		for _, worker := range plan.GetWorkNodes() {
 			s.Require().NotNil(worker.GetQueryNode(), "statistics routes sealed reads to QNs")
 			routed[worker.GetQueryNode().GetNodeId()] = true
 		}
