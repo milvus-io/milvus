@@ -14,6 +14,7 @@ from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common import common_type as ct
 from common.common_type import CaseLabel
+from common.compaction_utils import pk_lookup_snapshot
 from pymilvus import BulkInsertState, DataType, DefaultConfig, FieldSchema, Function, FunctionType, MilvusException
 from pymilvus.bulk_writer import BulkFileType, RemoteBulkWriter
 from utils.etcd_config import MilvusEtcdConfigController
@@ -2312,6 +2313,22 @@ def _compaction_integrity_timeout_kwargs(remaining_timeout, deadline=None):
     return {"timeout": remaining}
 
 
+def _active_pk_ready(active, collection_id, policy, timeout):
+    """Use the configured DC policy. Older sorted segments need no management API."""
+    if policy == "none" or not active:
+        return True
+    unsorted = {sid for sid, segment in active.items() if not segment["is_sorted"]}
+    if policy == "sorted":
+        return not unsorted
+    required = set(active) if policy == "pk_indexed" else unsorted
+    if not required:
+        return True
+    snapshot = pk_lookup_snapshot(collection_id, timeout)
+    for sid in required:
+        active[sid]["pk_lookup_ready"] = snapshot.get(sid)
+    return all(snapshot.get(sid) is True for sid in required)
+
+
 def _wait_for_compaction_integrity_checkpoint(
     client,
     collection_name,
@@ -2325,6 +2342,8 @@ def _wait_for_compaction_integrity_checkpoint(
     require_exact_segment_rows=True,
     remaining_timeout=None,
 ):
+    pk_policy = os.getenv("MILVUS_EXPECTED_PK_POLICY", "either")
+    assert pk_policy in {"either", "sorted", "pk_indexed", "none"}, pk_policy
     assert transition_policy in {"stable", "in_place_schema_bump", "replacement_schema_bump", "lineage"}
     if transition_policy in {"in_place_schema_bump", "replacement_schema_bump"}:
         assert required_task_types, f"{transition_policy} requires compaction task types"
@@ -2337,9 +2356,10 @@ def _wait_for_compaction_integrity_checkpoint(
     reported_task_failures = set()
     while time.time() < deadline:
         poll_count += 1
-        all_segments = _snapshot_compaction_integrity_segments(
-            client.list_segments(collection_name, **_compaction_integrity_timeout_kwargs(remaining_timeout, deadline))
+        segments = client.list_segments(
+            collection_name, **_compaction_integrity_timeout_kwargs(remaining_timeout, deadline)
         )
+        all_segments = _snapshot_compaction_integrity_segments(segments)
         active_segments = {
             segment_id: segment
             for segment_id, segment in all_segments.items()
@@ -2410,9 +2430,15 @@ def _wait_for_compaction_integrity_checkpoint(
         task_requirement_satisfied = required_task_types is None or bool(successful_new_tasks)
         tasks_terminal = all(task["state"] in COMPACTION_INTEGRITY_TERMINAL_TASK_STATES for task in tasks.values())
         active_stable = (bool(active_segments) or expected_rows == 0) and all(
-            segment["state"] in COMPACTION_INTEGRITY_STABLE_STATES and segment["is_sorted"]
-            for segment in active_segments.values()
+            segment["state"] in COMPACTION_INTEGRITY_STABLE_STATES for segment in active_segments.values()
         )
+        if active_stable and active_segments:
+            budget = deadline - time.time()
+            if remaining_timeout is not None:
+                budget = min(budget, remaining_timeout())
+            active_stable = budget > 0 and _active_pk_ready(
+                active_segments, segments[0].collection_id, pk_policy, min(5, budget)
+            )
         serving_matches_active = set(serving_segments) == set(active_segments)
         serving_sealed = all(segment["state"] == "Sealed" for segment in serving_segments.values())
         active_rows = sum(segment["num_rows"] for segment in active_segments.values())

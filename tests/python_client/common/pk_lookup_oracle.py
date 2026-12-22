@@ -1,0 +1,107 @@
+"""Deterministic input and independent, PK-keyed checks for lookup tests."""
+
+import json
+import os
+
+import numpy as np
+from common import common_func as cf
+from pymilvus import DataType
+
+
+def pk_value(dtype, i, prefix="k"):
+    return i if dtype == DataType.INT64 else f"{prefix}{i}"
+
+
+def make_row(dtype, i, version=1, prefix="k"):
+    # All coordinates are exactly representable float32 values, including after Parquet round trips.
+    return {
+        "id": pk_value(dtype, i, prefix),
+        "row_token": f"row_{i}_v{version}",
+        "version": version,
+        "color": "red" if version == 1 else "blue",
+        "vector": [float(i), float(version), float(i % 13), float(version * 7)],
+    }
+
+
+def create_pk_collection(suite, client, dtype, *, stats=False, extra=False):
+    name = cf.gen_unique_str("pk_lookup_" + os.getenv("PYTEST_XDIST_WORKER", "main"))
+    schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
+    schema.add_field("id", dtype, is_primary=True, **({"max_length": 512} if dtype == DataType.VARCHAR else {}))
+    schema.add_field("row_token", DataType.VARCHAR, max_length=64)
+    schema.add_field("version", DataType.INT64)
+    schema.add_field("color", DataType.VARCHAR, max_length=16)
+    schema.add_field("vector", DataType.FLOAT_VECTOR, dim=4)
+    if stats:
+        schema.add_field("body", DataType.VARCHAR, max_length=64, enable_analyzer=True, enable_match=True)
+        schema.add_field("attrs", DataType.JSON)
+    if extra:
+        schema.add_field("extra", DataType.INT64, nullable=True)
+    indexes = client.prepare_index_params()
+    indexes.add_index("vector", index_type="FLAT", index_name="vector", metric_type="L2")
+    suite.create_collection(
+        client,
+        name,
+        schema=schema,
+        index_params=indexes,
+        consistency_level="Strong",
+        properties={"collection.autocompaction.enabled": "false"},
+    )
+    return name
+
+
+def reload_collection(client, name):
+    client.release_collection(name)
+    client.load_collection(name)
+
+
+def assert_rows(actual, expected):
+    ids = [r["id"] for r in actual]
+    assert len(ids) == len(set(ids)), f"duplicate PKs in {len(ids)} returned rows"
+    assert set(ids) == expected.keys(), (set(ids) - expected.keys(), expected.keys() - set(ids))
+    for r in actual:
+        want = expected[r["id"]]
+        for field, value in want.items():
+            if field == "vector":
+                assert np.array_equal(r[field], value), (r["id"], r[field], value)
+            else:
+                assert r[field] == value, (r["id"], field, r[field], value)
+
+
+def assert_filtered_search(client, name, expr, expected, probe):
+    hits = client.search(
+        name,
+        data=[probe],
+        filter=expr,
+        limit=len(expected) + 1,
+        anns_field="vector",
+        search_params={"metric_type": "L2"},
+        output_fields=["*"],
+    )[0]
+    assert_rows([dict(hit["entity"], id=hit["id"]) for hit in hits], expected)
+    for hit in hits:
+        delta = np.asarray(expected[hit["id"]]["vector"]) - probe
+        np.testing.assert_allclose(hit["distance"], delta @ delta, rtol=1e-5, atol=1e-5)
+
+
+def assert_visible(client, name, rows, missing=()):
+    """Compare the full logical set and point reads, including negative probes."""
+    expected = {r["id"]: r for r in rows}
+    assert len(rows) == len(expected)
+    assert expected.keys().isdisjoint(missing)
+    assert client.query(name, filter="", output_fields=["count(*)"])[0]["count(*)"] == len(rows)
+    assert_rows(client.query(name, filter="", limit=len(rows) + 1, output_fields=["*"]), expected)
+    probes = list(expected) + sorted(missing)
+    for start in range(0, len(probes), 2048):
+        batch = probes[start : start + 2048]
+        subset = {key: expected[key] for key in batch if key in expected}
+        assert_rows(client.get(name, ids=batch, output_fields=["*"]), subset)
+        assert_rows(client.query(name, filter=f"id in {json.dumps(batch)}", output_fields=["*"]), subset)
+    sample = probes[:3] + sorted(missing)[:3]
+    if sample:
+        assert_filtered_search(
+            client,
+            name,
+            f"id in {json.dumps(sample)}",
+            {k: expected[k] for k in sample if k in expected},
+            rows[0]["vector"] if rows else [0.0] * 4,
+        )

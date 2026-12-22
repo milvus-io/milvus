@@ -2384,6 +2384,7 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         self.load_collection(client, source)
         self._assert_owned_snapshot_rows(client, source, rows)
         source_definitions = self._definitions(client, source)
+        assert set(source_definitions["indexes"]) == {source_index[0]}
         assert_owned_index_definition(source_definitions, *source_index, mmap=False)
 
         # Step 2: Capture real source data/LOB/HNSW evidence, then export exactly one private bundle.
@@ -2482,6 +2483,19 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
             self._assert_owned_snapshot_rows(client, target, rows)
             self._assert_owned_snapshot_search(client, target, rows, target_indexes[scenario], target_evidence[target])
             assert self._definitions(client, target) == final_definitions[target]
+            assert set(final_definitions[target]["indexes"]) == {target_indexes[scenario][0]}
+            probes = [0, 2, 3, len(rows) - 1]
+            result = client.query(
+                target,
+                filter=f"id in {probes + [-1, len(rows)]}",
+                output_fields=["id", "marker", "vec"],
+                consistency_level="Strong",
+            )
+            assert sorted(row["id"] for row in result) == probes
+            for row in result:
+                truth = rows[row["id"]]
+                assert row["marker"] == truth["marker"]
+                np.testing.assert_array_equal(row["vec"], truth["vec"])
         assert self._definitions(client, source) == source_definitions
         assert snapshot_file_fingerprints(store, bucket, source_files) == source_fingerprints
         self.release_collection(client, source)

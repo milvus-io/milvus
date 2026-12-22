@@ -246,7 +246,7 @@ def test_pk_readiness_requires_visible_matching_segment(monkeypatch, uri, manage
     ]
     get = Mock(return_value=response)
     monkeypatch.setattr(compaction_utils.requests, "get", get)
-    assert compaction_utils._pk_ready_segment_ids(1, 3) == {1}
+    assert compaction_utils.pk_lookup_snapshot(1, 3) == {1: True, 5: False, 8: None}
     assert get.call_args.args == (f"{endpoint}/api/v1/_dc/segments",)
     assert get.call_args.kwargs["params"] == {"in": "dc", "collection_id": 1}
     assert get.call_args.kwargs["timeout"] == 3

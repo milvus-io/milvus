@@ -597,6 +597,7 @@ def test_checkpoint_physical_row_policy(monkeypatch, expected_rows, exact_rows):
 
 @pytest.mark.parametrize("not_ready", ["unflushed", "unsorted", "handoff", "storage_version", "running_task"])
 def test_relaxed_row_policy_preserves_lifecycle_checks(monkeypatch, not_ready):
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "sorted")
     client = Mock()
     client.list_segments.return_value = [
         SegmentInfo(
@@ -1546,3 +1547,43 @@ def test_v2_ddl_workload_validates_each_stage_and_restores_bump_config(monkeypat
         assert checkpoint_log.call_args_list[3].kwargs["dropped_fields"] == [existing_field, field_name]
     assert controller.value == original_value
     assert case.drop_collection.call_count == (failure_at not in {"config", "create"})
+
+
+@pytest.mark.parametrize(
+    "policy,ordered,ready,expected",
+    [
+        ("either", True, None, True),
+        ("either", False, None, False),
+        ("either", False, False, False),
+        ("either", False, True, True),
+        ("sorted", False, True, False),
+        ("pk_indexed", True, False, False),
+        ("pk_indexed", True, None, False),
+        ("pk_indexed", True, True, True),
+        ("none", False, None, True),
+    ],
+)
+def test_active_pk_policy(monkeypatch, policy, ordered, ready, expected):
+    snapshot = Mock(return_value={20: ready, 21: True})
+    monkeypatch.setattr(integrity, "pk_lookup_snapshot", snapshot)
+    assert integrity._active_pk_ready({20: {"is_sorted": ordered}}, 1, policy, 3) is expected
+    if policy in {"none", "sorted"} or (policy == "either" and ordered):
+        snapshot.assert_not_called()
+
+
+def test_pk_checkpoint_restarts_on_regression_and_replacement(monkeypatch):
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "either")
+    monkeypatch.setattr(integrity.time, "sleep", lambda _: None)
+    client = Mock()
+    ids = [20, 20, 20, 20, 21, 21, 21]
+    for method, state in [
+        (client.list_segments, SegmentState.Flushed),
+        (client.list_loaded_segments, SegmentState.Sealed),
+    ]:
+        method.side_effect = [[SegmentInfo(sid, 1, "c", 10, False, state, 1, 3)] for sid in ids]
+    client.list_compaction_tasks.return_value = SimpleNamespace(plans=[])
+    snapshot = Mock(side_effect=[{20: True}, {20: True}, {20: False}, {20: True}] + [{21: True}] * 3)
+    monkeypatch.setattr(integrity, "pk_lookup_snapshot", snapshot)
+    checkpoint = integrity._wait_for_compaction_integrity_checkpoint(client, "c", 10, {}, transition_policy="stable")
+    assert snapshot.call_count == len(ids)
+    assert checkpoint["active"][21]["pk_lookup_ready"] is True

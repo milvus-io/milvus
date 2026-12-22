@@ -378,7 +378,7 @@ def _index_coverage(descriptions, names, required_rows, collection_name):
     return ready and progress.keys() == names, progress
 
 
-def _pk_ready_segment_ids(collection_id, timeout):
+def pk_lookup_snapshot(collection_id, timeout):
     """Read DataCoord's PK gate for this collection. User index progress excludes system indexes."""
     from common.common_func import param_info
 
@@ -402,15 +402,18 @@ def _pk_ready_segment_ids(collection_id, timeout):
     )
     response.raise_for_status()
     return {
-        int(s["segment_id"])
+        int(s["segment_id"]): s.get("pk_lookup_ready")
         for s in response.json()
         if int(s["collection_id"]) == collection_id
         and s.get("state") == "Flushed"
         and s.get("level") == "L1"
         and not s.get("is_invisible")
         and not s.get("is_importing")
-        and s.get("pk_lookup_ready") is True
     }
+
+
+def _pk_ready_segment_ids(collection_id, timeout):
+    return {sid for sid, ready in pk_lookup_snapshot(collection_id, timeout).items() if ready is True}
 
 
 def wait_for_stable_flushed_segments(

@@ -15,7 +15,8 @@ import requests
 from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common.common_type import CaseLabel, CheckTasks
-from common.compaction_utils import wait_for_stable_flushed_segments
+from common.compaction_utils import reload_compaction_outputs, wait_for_stable_flushed_segments
+from common.pk_lookup_oracle import assert_visible, create_pk_collection, make_row, pk_value, reload_collection
 from common.text_lob_utils import new_minio_client
 from minio import Minio
 from minio.commonconfig import CopySource
@@ -565,6 +566,53 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         self._import_and_wait(collection_name, [[upload_import_file(path)]])
         self.refresh_load(client, collection_name)
         self._assert_import_rows(client, collection_name, rows)
+
+    @pytest.mark.tags(CaseLabel.L2)
+    @pytest.mark.parametrize("dtype", [DataType.INT64, DataType.VARCHAR])
+    def test_import_pk_lookup_interleaved_parquet(self, dtype, upload_import_file, tmp_path):
+        """Import two disjoint interleaved PK sets and check row identity through mutations and Mix."""
+        client = self._client()
+        name = create_pk_collection(self, client, dtype)
+        schema = pa.schema(
+            [
+                ("id", pa.int64() if dtype == DataType.INT64 else pa.string()),
+                ("row_token", pa.string()),
+                ("version", pa.int64()),
+                ("color", pa.string()),
+                ("vector", pa.list_(pa.float32())),
+            ]
+        )
+        rows = [make_row(dtype, i) for i in range(4096)]
+        # Independent jobs keep both inputs available for the manual merge.
+        for part in range(2):
+            path = tmp_path / f"part_{part}.parquet"
+            self._write_rows(path, rows[part::2][::-1], schema)
+            self._import_and_wait(name, [[upload_import_file(path)]])
+        self.refresh_load(client, name)
+        assert_visible(client, name, rows, [pk_value(dtype, 4096)])
+        changed = [make_row(dtype, i, 2) for i in (0, 4095)]
+        client.upsert(name, changed)
+        rows[0], rows[-1] = changed
+        assert_visible(client, name, rows)
+        deleted = [rows[i]["id"] for i in (1, 4094)]
+        client.delete(name, ids=deleted)
+        assert_visible(client, name, [r for r in rows if r["id"] not in deleted], deleted)
+        rows[1] = make_row(dtype, 1, 3)
+        client.insert(name, [rows[1]])
+        rows.pop(4094)
+        client.flush(name)
+        reload_collection(client, name)
+        assert_visible(client, name, rows, deleted[1:])
+        segments = self.wait_for_compaction_eligible_segments(client, name, 2, index_name="vector", timeout=180)
+        compact_id = self.compact(client, name)[0]
+        self.wait_for_compaction_ready(client, compact_id, timeout=180)
+        plans = client.get_compaction_plans(compact_id).plans
+        assert any(len(set(plan.sources)) >= 2 for plan in plans), plans
+        retired = {sid for plan in plans for sid in plan.sources}
+        before = {s.segment_id for s in segments}
+        assert retired <= before
+        reload_compaction_outputs(client, name, (before - retired) | {plan.target for plan in plans}, retired)
+        assert_visible(client, name, rows, deleted[1:])
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_import_multi_file_auto_id_preserves_rows_and_file_progress(self, minio_host, minio_bucket, tmp_path):
