@@ -56,6 +56,7 @@ type UpsertTask struct {
 	splitRows      *splitWriteRows
 	writeRoute     *routing.WriteRoute
 	readShardEpoch uint64
+	routeUpdateTS  uint64
 	baseTask
 	Condition
 

@@ -18,6 +18,7 @@ package dml
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
@@ -31,8 +32,9 @@ import (
 // Retain original offsets, since a later split may change even an unchanged
 // sibling's channel index. nil pending means the first (full) attempt.
 type splitWriteRows struct {
-	pending map[int]struct{}
-	sent    map[string][]int
+	pending  map[int]struct{}
+	sent     map[string][]int
+	messages [][]int
 }
 
 func (r *splitWriteRows) include(physical string, offset int) bool {
@@ -51,6 +53,18 @@ func (r *splitWriteRows) include(physical string, offset int) bool {
 	return true
 }
 
+func (r *splitWriteRows) resetMessages() {
+	if r != nil {
+		r.messages = nil
+	}
+}
+
+func (r *splitWriteRows) recordMessage(offsets []int) {
+	if r != nil {
+		r.messages = append(r.messages, slices.Clone(offsets))
+	}
+}
+
 func (r *splitWriteRows) retry(refused map[string]bool) {
 	r.pending = map[int]struct{}{}
 	for name, rows := range r.sent {
@@ -61,6 +75,18 @@ func (r *splitWriteRows) retry(refused map[string]bool) {
 		}
 	}
 	r.sent = nil
+	r.messages = nil
+}
+
+func (r *splitWriteRows) retryOffsets(offsets ...[]int) {
+	r.pending = map[int]struct{}{}
+	for _, slice := range offsets {
+		for _, row := range slice {
+			r.pending[row] = struct{}{}
+		}
+	}
+	r.sent = nil
+	r.messages = nil
 }
 
 func isSplitRefusal(err error) bool {
@@ -72,10 +98,22 @@ func resolveWriteSchemaWithSplitRefresh(ctx context.Context, cache Cache, dbName
 	if !isSplitRefusal(err) {
 		return colInfo, schema, err
 	}
-	cache.RemoveCollectionsByID(ctx, collID)
-	refreshed, err := cache.GetCollectionInfo(ctx, dbName, "", collID)
-	if err != nil {
-		return nil, nil, err
+	var refreshed *collectionInfo
+	if colInfo.UpdateTimestamp != 0 {
+		cached, err := cache.GetCollectionInfo(ctx, dbName, "", collID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if cached.UpdateTimestamp > colInfo.UpdateTimestamp {
+			refreshed = cached
+		}
+	}
+	if refreshed == nil {
+		cache.RemoveCollectionsByID(ctx, collID)
+		refreshed, err = cache.GetCollectionInfo(ctx, dbName, "", collID)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	schema, err = refreshed.GetWriteSchema(ctx)
 	return refreshed, schema, err
@@ -133,21 +171,27 @@ var (
 )
 
 type splitRouteRetry struct {
+	knownUpdateTS   uint64
 	attempts        int
 	stalledAttempts int
 	hasLastTS       bool
 	lastUpdateTS    uint64
 }
 
+func newSplitRouteRetry(knownUpdateTS uint64) splitRouteRetry {
+	return splitRouteRetry{knownUpdateTS: knownUpdateTS}
+}
+
 func (r *splitRouteRetry) refresh(ctx context.Context, cache Cache, collectionID int64) (*collectionInfo, error) {
 	if r.attempts >= splitWriteRetryMaxTotalAttempts {
 		return nil, merr.WrapErrServiceNotReadyMsg("collection %d shard split routing retry limit (%d) exceeded", collectionID, r.attempts)
 	}
-	info, err := refreshSplitRoute(ctx, cache, collectionID, r.attempts)
+	info, err := refreshSplitRoute(ctx, cache, collectionID, r.attempts, r.knownUpdateTS)
 	if err != nil {
 		return nil, err
 	}
 	r.attempts++
+	r.knownUpdateTS = info.UpdateTimestamp
 	if r.hasLastTS && info.UpdateTimestamp == r.lastUpdateTS {
 		r.stalledAttempts++
 		if r.stalledAttempts >= splitWriteRetryMaxStalledAttempts {
@@ -161,7 +205,7 @@ func (r *splitRouteRetry) refresh(ctx context.Context, cache Cache, collectionID
 	return info, nil
 }
 
-func refreshSplitRoute(ctx context.Context, cache Cache, collectionID int64, attempt int) (*collectionInfo, error) {
+func refreshSplitRoute(ctx context.Context, cache Cache, collectionID int64, attempt int, knownTS uint64) (*collectionInfo, error) {
 	delay := min(splitWriteRetryMaxDelay, splitWriteRetryBaseDelay<<min(attempt, 4))
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
@@ -169,6 +213,15 @@ func refreshSplitRoute(ctx context.Context, cache Cache, collectionID int64, att
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-timer.C:
+	}
+	if knownTS != 0 {
+		cached, err := cache.GetCollectionInfo(ctx, "", "", collectionID)
+		if err != nil {
+			return nil, err
+		}
+		if cached.UpdateTimestamp > knownTS {
+			return cached, nil
+		}
 	}
 	cache.RemoveCollectionsByID(ctx, collectionID)
 	return cache.GetCollectionInfo(ctx, "", "", collectionID)
