@@ -3324,6 +3324,41 @@ func TestStructArrayTextMatchProbe_SingleSegment32kCrossBatch(t *testing.T) {
 	stmFlushAndWait(t, ctx, mc, collName)
 	totalSegRows, maxSegRows, segDesc := stmDeepSegmentSummary(t, ctx, mc, collName)
 	t.Logf("32k flush segments: totalRows=%d maxSegRows=%d totalElems=%d [%s]", totalSegRows, maxSegRows, cumElem, segDesc)
+	if maxSegRows < totalRows {
+		// Clusters with small sealProportion (e.g. service-boundary CI: maxSize=64MB,
+		// sealProportion=0.05) seal growing segments every ~4096 rows on insert even though
+		// all 32,769 rows fit well within maxSize. Wait for segment indexes to finish so
+		// IndexBasedCompaction includes every flushed segment, then trigger manual compaction
+		// to merge them into a single physical segment crossing 8,192 and 32,768 parent rows.
+		for _, idxField := range []string{"embedding", "reviews[vec]"} {
+			require.Eventually(t, func() bool {
+				descIdx, ierr := mc.DescribeIndex(ctx, client.NewDescribeIndexOption(collName, idxField))
+				return ierr == nil && descIdx.TotalRows > 0 && descIdx.PendingIndexRows == 0 && descIdx.IndexedRows >= descIdx.TotalRows
+			}, 2*time.Minute, time.Second, "index on %s did not finish before compaction", idxField)
+		}
+		require.Eventually(t, func() bool {
+			compID, cerr := mc.Compact(ctx, client.NewCompactOption(collName))
+			if cerr != nil {
+				t.Logf("manual compact retryable error: %v", cerr)
+				return false
+			}
+			if compID > 0 {
+				require.Eventually(t, func() bool {
+					state, serr := mc.GetCompactionState(ctx, client.NewGetCompactionStateOption(compID))
+					return serr == nil && state == entity.CompactionStateCompleted
+				}, 2*time.Minute, time.Second, "compaction %d did not complete", compID)
+			}
+			totalSegRows, maxSegRows, segDesc = stmDeepSegmentSummary(t, ctx, mc, collName)
+			t.Logf("32k compaction attempt (compID=%d): totalRows=%d maxSegRows=%d [%s]", compID, totalSegRows, maxSegRows, segDesc)
+			return maxSegRows >= totalRows
+		}, 3*time.Minute, 2*time.Second, "manual compaction did not merge flushed segments into a single %d-row segment", totalRows)
+		t.Logf("32k compacted segments: totalRows=%d maxSegRows=%d totalElems=%d [%s]", totalSegRows, maxSegRows, cumElem, segDesc)
+		// Reload so QueryNode serves queries from the newly compacted single segment.
+		common.CheckErr(t, mc.ReleaseCollection(ctx, client.NewReleaseCollectionOption(collName)), true)
+		lt2, lerr := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
+		common.CheckErr(t, lerr, true)
+		common.CheckErr(t, lt2.Await(ctx), true)
+	}
 	require.GreaterOrEqual(t, maxSegRows, int64(32769), "must have a single physical segment crossing 8192 and 32768 parent rows: %s", segDesc)
 
 	// Helper to check token presence in whitespace-separated string
