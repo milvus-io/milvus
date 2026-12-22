@@ -1185,13 +1185,16 @@ class SegmentExpr : public Expr {
         return *cached_index_valid_res_;
     }
 
+    // Segment row at which the next sequential batch starts.
+    int64_t
+    GetCurrentPosition() const {
+        return UseIndexCursor() ? current_index_chunk_pos_
+                                : current_data_global_pos_;
+    }
+
     int64_t
     GetNextBatchSize() {
-        EnsureExecPathDetermined();
-        const auto current_position = UseIndexCursor()
-                                          ? current_index_chunk_pos_
-                                          : current_data_global_pos_;
-        const auto remaining = active_count_ - current_position;
+        const auto remaining = active_count_ - GetCurrentPosition();
         return remaining <= 0 ? 0 : std::min(batch_size_, remaining);
     }
 
