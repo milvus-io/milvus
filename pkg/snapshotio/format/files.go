@@ -56,6 +56,7 @@ const (
 
 type SnapshotFileRef struct {
 	Path           string
+	IsVoe          bool
 	NormalizedPath string
 	Type           SnapshotFileType
 	SegmentID      int64
@@ -182,7 +183,7 @@ func (c *SnapshotFileRefCollector) Add(ref SnapshotFileRef) {
 	if ref.NormalizedPath == "" {
 		return
 	}
-	if _, ok := c.byPath[ref.NormalizedPath]; ok {
+	if prev, ok := c.byPath[ref.NormalizedPath]; ok && (!prev.IsVoe || ref.IsVoe) {
 		return
 	}
 	c.byPath[ref.NormalizedPath] = ref

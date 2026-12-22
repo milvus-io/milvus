@@ -48,6 +48,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/snapshotio"
 	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
@@ -3525,12 +3526,14 @@ func TestCopySegmentAndIndexFiles_PinnedDataInventoryMatchesExport(t *testing.T)
 	data, delta := path.Join(base, "_data/1.parquet"), path.Join(base, "_delta/2")
 	text, jsonFile := path.Join(base, "_stats/text_index.100/index"), path.Join(base, "_stats/json_stats.101/keys")
 	stats, bm25 := path.Join(root, "stats_log/100/10/1/100/3"), path.Join(root, "bm25_stats/100/10/1/100/4")
+	voe := path.Join(base, "_voe/shared.voe")
 	orphan := path.Join(base, "_data/unreferenced")
-	for _, file := range []string{data, delta, text, jsonFile, stats, bm25, orphan} {
+	for _, file := range []string{data, delta, text, jsonFile, stats, bm25, voe, orphan} {
 		require.NoError(t, cm.Write(ctx, file, []byte(file)))
 	}
 	manifest, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, 0), cfg, &packed.ManifestUpdates{
 		ColumnGroups: []packed.ColumnGroupEntry{{Columns: []string{"100"}, Format: "parquet", Files: []packed.ColumnGroupFileEntry{{Path: data, EndIndex: 1}}}},
+		VoeGroups:    []packed.VoeGroup{{Fields: []int64{100}, Files: []string{voe}}},
 		DeltaLogs:    []packed.DeltaLogEntry{{Path: delta, NumEntries: 1}},
 		Stats:        []packed.StatEntry{{Key: "text_index.100", Files: []string{text}}, {Key: "json_stats.101", Files: []string{jsonFile}}},
 	})
@@ -3562,10 +3565,14 @@ func TestCopySegmentAndIndexFiles_PinnedDataInventoryMatchesExport(t *testing.T)
 	defer mockey.Mock((*storage.LocalChunkManager).WalkWithPrefix).Return(merr.ErrServiceInternal).Build().UnPatch()
 	defer mockey.Mock(packed.GetManifestLobFiles).Return(nil, merr.ErrServiceInternal).Build().UnPatch()
 	var exportFiles []string
+	var voeErr error
 	exportStore := &copySegmentExportStoreTarget{}
 	recordExport := func(_ context.Context, _, src, _, dst string) error {
 		if src != loaded.ManifestPaths[0] {
 			exportFiles = append(exportFiles, src)
+		}
+		if src == voe {
+			return voeErr
 		}
 		return nil
 	}
@@ -3577,16 +3584,25 @@ func TestCopySegmentAndIndexFiles_PinnedDataInventoryMatchesExport(t *testing.T)
 			dst := req.Destination.Key
 			return 0, recordExport(ctx, srcBucket, src, dstBucket, dst)
 		}).Build().UnPatch()
-	_, err = snapshotstorage.ExecuteSnapshotExport(ctx, &datapb.SnapshotExportCopyRequest{
-		TaskId: 1, SegmentEnd: 1,
-		SnapshotId: 1, CollectionId: 100, SnapshotMetadataPath: metadata, SourceStorageConfig: cfg,
-		TargetUri: path.Join(root, "export"),
-	}, cm, &snapshotstorage.ResolvedForeignStorage{ForeignCM: cm, ForeignStorageConfig: cfg, TargetStore: exportStore}, make(chan struct{}, 1), nil)
-	require.NoError(t, err)
+	export := func() error {
+		_, err := snapshotstorage.ExecuteSnapshotExport(ctx, &datapb.SnapshotExportCopyRequest{
+			TaskId: 1, SegmentEnd: 1,
+			SnapshotId: 1, CollectionId: 100, SnapshotMetadataPath: metadata, SourceStorageConfig: cfg,
+			TargetUri: path.Join(root, "export"),
+		}, cm, &snapshotstorage.ResolvedForeignStorage{ForeignCM: cm, ForeignStorageConfig: cfg, TargetStore: exportStore}, make(chan struct{}, 1), nil)
+		return err
+	}
+	require.NoError(t, export())
 	manifestObject, err := packed.ManifestFilePath(manifest)
 	require.NoError(t, err)
-	expected := []string{manifestObject, data, delta, text, jsonFile, stats, bm25}
+	expected := []string{manifestObject, data, delta, text, jsonFile, stats, bm25, voe}
 	require.ElementsMatch(t, expected, exportFiles)
+	raw, err := cm.Read(ctx, manifestObject)
+	require.NoError(t, err)
+	decoded, err := snapshotio.DecodeManifest(raw, base)
+	require.NoError(t, err)
+	require.Equal(t, []string{voe}, decoded.VoeFiles)
+	require.Equal(t, []string{data}, decoded.ColumnFiles)
 	source := &datapb.CopySegmentSource{
 		CollectionId: 100, PartitionId: 10, SegmentId: 1, StorageVersion: storage.StorageV3,
 		ManifestPath: manifest, NumOfRows: 1, ManifestHasIndex: proto.Bool(false),
@@ -3609,12 +3625,37 @@ func TestCopySegmentAndIndexFiles_PinnedDataInventoryMatchesExport(t *testing.T)
 	require.Empty(t, result.GetDeltalogs()[0].GetBinlogs()[1].GetLogPath())
 	targetInventory, err := packed.ReadManifestFiles(ctx, result.GetManifestPath(), cfg)
 	require.NoError(t, err)
+	require.Equal(t, []string{path.Join(root, "insert_log/200/20/2/_voe/shared.voe")}, targetInventory.VoeFiles)
+	copiedVoe, err := cm.Read(ctx, targetInventory.VoeFiles[0])
+	require.NoError(t, err)
+	require.Equal(t, []byte(voe), copiedVoe)
 	for _, file := range append(append(targetInventory.ColumnFiles, targetInventory.DeltaFiles...), targetInventory.StatsFiles...) {
 		_, err := cm.Read(ctx, file)
 		require.NoError(t, err, file)
 	}
-	// Missing referenced objects remain in the inventory. Copy must fail rather
-	// than silently omitting the object as a directory listing would.
+	// A legacy copy can leave a manifest without the optional VOE object.
+	voeErr = merr.ErrIoKeyNotFound
+	require.NoError(t, export())
+	voeErr = &objectstore.CopyDestinationError{Err: merr.ErrIoKeyNotFound}
+	require.ErrorIs(t, export(), merr.ErrIoKeyNotFound)
+	voeErr = merr.ErrIoPermissionDenied
+	require.ErrorIs(t, export(), merr.ErrIoPermissionDenied)
+	require.NoError(t, cm.Remove(ctx, voe))
+	target.SegmentId = 4
+	result, copied, err := CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, cfg, targetStore, "", "", source, target, nil)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotContains(t, copied, path.Join(root, "insert_log/200/20/4/_voe/shared.voe"))
+	require.Contains(t, copied, path.Join(root, "insert_log/200/20/4/_data", path.Base(data)))
+
+	// A required PB reference wins even when the same key occurs as VOE.
+	withDelta := proto.Clone(source).(*datapb.CopySegmentSource)
+	withDelta.DeltaBinlogs = logs(voe)
+	target.SegmentId = 5
+	_, _, err = CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, cfg, targetStore, "", "", withDelta, target, nil)
+	require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+
+	// Missing primary data must still fail the whole copy.
 	require.NoError(t, cm.Remove(ctx, data))
 	target.SegmentId = 3
 	result, _, err = CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, cfg, targetStore, "", "", source, target, nil)

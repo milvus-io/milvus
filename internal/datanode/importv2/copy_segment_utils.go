@@ -71,10 +71,12 @@ type SegmentFiles struct {
 	JSONStats    []string
 
 	// Parsed StorageV3 manifest inventory (non-nil when enumerated from a native manifest).
-	Manifest *snapshotformat.NativeManifestFiles
+	Manifest    *snapshotformat.NativeManifestFiles
+	optionalVoe map[string]bool
 }
 
 type segmentCopyPlan struct {
+	optionalVoe   map[string]bool
 	mappings      map[string]string
 	manifest      *snapshotformat.NativeManifestFiles
 	copiedSizes   map[string]int64
@@ -190,6 +192,12 @@ func collectSegmentFiles(ctx context.Context, sourceCM storage.ChunkManager,
 		return nil, merr.Wrap(err, "failed to enumerate segment files")
 	}
 	files := &SegmentFiles{Manifest: inventory.Manifest}
+	if inventory.Manifest != nil && len(inventory.Manifest.VoeFiles) > 0 {
+		files.optionalVoe = make(map[string]bool, len(inventory.Manifest.VoeFiles))
+		for _, file := range inventory.Manifest.VoeFiles {
+			files.optionalVoe[snapshotstorage.NormalizeSnapshotObjectPath(file)] = true
+		}
+	}
 	for _, ref := range inventory.Files {
 		nativeReference := ref.Type == snapshotstorage.SnapshotFileTypeStorageV3ManifestObject || ref.Type == snapshotstorage.SnapshotFileTypeStorageV3LOBFile
 		if source.GetIsExternalCollection() && nativeReference && strings.Contains(ref.Path, "://") {
@@ -214,6 +222,10 @@ func collectSegmentFiles(ctx context.Context, sourceCM storage.ChunkManager,
 		}
 		if err := snapshotstorage.ValidateSnapshotObjectPathForBucket(sourceCM, "restore source", ref.Path, sourceStorageConfig.GetBucketName()); err != nil {
 			return nil, err
+		}
+		// Preserve required references before mapping collapses identical sources.
+		if !ref.IsVoe && len(files.optionalVoe) > 0 {
+			delete(files.optionalVoe, snapshotstorage.NormalizeSnapshotObjectPath(ref.Path))
 		}
 		switch ref.Type {
 		case snapshotstorage.SnapshotFileTypeStorageV3LOBFile:
@@ -348,7 +360,7 @@ func prepareSegmentCopy(ctx context.Context, sourceCM storage.ChunkManager, conf
 			return nil, err
 		}
 	}
-	return &segmentCopyPlan{mappings: mappings, manifest: files.Manifest}, nil
+	return &segmentCopyPlan{mappings: mappings, manifest: files.Manifest, optionalVoe: files.optionalVoe}, nil
 }
 
 // segmentCopyFiles validates and deduplicates physical copies within a segment.
@@ -359,7 +371,10 @@ func segmentCopyFiles(plan *segmentCopyPlan) ([]snapshotstorage.FileCopy, error)
 		sources = append(sources, source)
 	}
 	return sharedsnapshot.PlanFileCopies(sources, func(source string) (snapshotstorage.FileCopy, error) {
-		return snapshotstorage.FileCopy{SourcePath: source, DestinationPath: plan.mappings[source]}, nil
+		return snapshotstorage.FileCopy{
+			SourcePath: source, DestinationPath: plan.mappings[source],
+			IsVoe: len(plan.optionalVoe) > 0 && plan.optionalVoe[snapshotstorage.NormalizeSnapshotObjectPath(source)],
+		}, nil
 	})
 }
 
@@ -389,6 +404,9 @@ func copySegmentFilesWithSizes(ctx context.Context, permits chan struct{}, items
 				sizesMu.Unlock()
 			}
 		}); err != nil {
+			if !outcome.Confirmed && file.MissingVoeSource(err) {
+				return outcome, err
+			}
 			fields := make([]mlog.Field, 0, len(logFields)+3)
 			fields = append(fields, logFields...)
 			fields = append(fields, mlog.String("src", snapshotstorage.RedactSnapshotObjectPath(src)), mlog.String("dst", dst), mlog.Err(err))

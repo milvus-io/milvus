@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestLocalChunkManagerWriteReplacesAtomically(t *testing.T) {
@@ -816,7 +817,7 @@ func TestLocalCM(t *testing.T) {
 			dstKey := path.Join(localPath, testCopyRoot, "dst", "file")
 
 			err := testCM.Copy(ctx, srcKey, dstKey)
-			assert.Error(t, err)
+			assert.ErrorIs(t, err, merr.ErrIoKeyNotFound)
 		})
 
 		// Test copy overwrite existing file

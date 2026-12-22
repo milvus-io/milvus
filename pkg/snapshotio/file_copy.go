@@ -36,6 +36,14 @@ type FileCopy struct {
 	DestinationPath string
 	// Export metadata counts as completed files, but is excluded from byte statistics.
 	IsMetadata bool
+	// A legacy copy may have preserved the manifest but omitted this file.
+	IsVoe bool
+}
+
+// MissingVoeSource only applies to unconfirmed copies of optional files.
+func (file FileCopy) MissingVoeSource(err error) bool {
+	var dest *objectstore.CopyDestinationError
+	return file.IsVoe && errors.Is(err, merr.ErrIoKeyNotFound) && !errors.As(err, &dest)
 }
 
 // DeduplicateFileCopies prepares a physical copy plan for one source/target bucket
@@ -46,17 +54,18 @@ type FileCopy struct {
 // The caller owns items: this function compacts its backing array in place.
 // On conflict it returns no usable plan, before any copy can start.
 func DeduplicateFileCopies(items []FileCopy) ([]FileCopy, error) {
-	byDestination := make(map[string]string, len(items))
+	byDestination := make(map[string]int, len(items))
 	unique := items[:0]
 	for _, item := range items {
 		source := format.NormalizeSnapshotObjectPath(item.SourcePath)
 		if previous, exists := byDestination[item.DestinationPath]; exists {
-			if previous != source {
+			if format.NormalizeSnapshotObjectPath(unique[previous].SourcePath) != source {
 				return nil, merr.WrapErrDataIntegrityMsg("copy plan maps different source objects to one destination")
 			}
+			unique[previous].IsVoe = unique[previous].IsVoe && item.IsVoe
 			continue
 		}
-		byDestination[item.DestinationPath] = source
+		byDestination[item.DestinationPath] = len(unique)
 		unique = append(unique, item)
 	}
 	clear(items[len(unique):])
@@ -116,6 +125,9 @@ func ExecuteFileCopies(ctx context.Context, items []FileCopy, permits chan struc
 	err := CopyFiles(ctx, items, permits, func(ctx context.Context, file FileCopy) error {
 		outcome, err := copyFile(ctx, file)
 		if !outcome.Confirmed {
+			if file.MissingVoeSource(err) && ctx.Err() == nil {
+				return nil
+			}
 			if err == nil {
 				return merr.WrapErrServiceInternalMsg("copy succeeded without write confirmation")
 			}

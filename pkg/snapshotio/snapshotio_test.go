@@ -1024,6 +1024,39 @@ func TestSnapshotExportSegment_RequiresOneSegment(t *testing.T) {
 	}
 }
 
+func TestSnapshotExportCountsOnlyCopiedVoe(t *testing.T) {
+	store := newMemoryObjectStore(make(map[string][]byte))
+	store.copy = func(_ context.Context, req objectstore.CopyRequest) (int64, error) {
+		if req.Source.Key == "missing" {
+			return 0, merr.WrapErrIoKeyNotFound(req.Source.Key)
+		}
+		return 4, nil
+	}
+	snapshot := &snapshotData{SnapshotInfo: &datapb.SnapshotInfo{Id: 1, CollectionId: 100}, Segments: []*datapb.SegmentDescription{{SegmentId: 1}}}
+	dir, _ := format.GetSnapshotPaths("target", 100, 1)
+	items := []FileCopy{
+		{SourcePath: "missing", DestinationPath: "target/a", IsVoe: true},
+		{SourcePath: "present", DestinationPath: "target/b", IsVoe: true},
+		{SourcePath: "data", DestinationPath: "target/data"},
+		{SourcePath: "source/1.avro", DestinationPath: format.GetSegmentManifestPath(dir, 1), IsMetadata: true},
+	}
+	var copied, bytes, total int64
+	err := copySnapshotExportSegment(context.Background(), "src", items, snapshot, "source", "target",
+		&objectStoreIO{bucket: "dst", root: "target", store: store, reader: store}, make(chan struct{}, 2),
+		func(n, size, added int64) {
+			copied += n
+			bytes += size
+			total += added
+			if copied > total {
+				t.Errorf("copied %d files of %d", copied, total)
+			}
+		})
+	require.NoError(t, err)
+	require.EqualValues(t, 3, copied)
+	require.Equal(t, copied, total)
+	require.EqualValues(t, 8, bytes)
+}
+
 func TestSnapshotExportShard_CanceledAfterManifestWrites(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
