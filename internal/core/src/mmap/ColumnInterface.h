@@ -15,7 +15,6 @@
 // limitations under the License.
 #pragma once
 
-#include <folly/Function.h>
 #include <functional>
 #include <optional>
 #include <span>
@@ -30,11 +29,6 @@ struct OpContext;
 // Query columns use segment row offsets; physical layout and pins belong to the backend.
 class ColumnInterface {
  public:
-    enum class LocalFormat {
-        Raw,
-        Vortex,
-    };
-
     using TargetType = milvus::TargetType;
     using ValueView = milvus::ValueView;
     using ScanBatch = milvus::ScanBatch;
@@ -56,57 +50,6 @@ class ColumnInterface {
     using TakeResult = milvus::TakeResult;
     using TakeResultPtr = milvus::TakeResultPtr;
 
-    // Request-local random reads of scalar rows as offsets become known.
-    // The Column and OpContext outlive this single-threaded getter. A missing
-    // value means NULL. Only Cache permits borrowing, until getter destruction.
-    template <typename T>
-    class Getter {
-     public:
-        using Value = T;
-        using Owned = std::
-            conditional_t<std::is_same_v<T, std::string_view>, std::string, T>;
-        static_assert((std::is_arithmetic_v<T> && HasTargetType<T>) ||
-                      std::is_same_v<T, std::string_view> ||
-                      std::is_same_v<T, Json>);
-        std::optional<T>
-        Get(int64_t offset) {
-            AssertInfo(access_.index() == 0,
-                       "transient getter requires GetOwn");
-            return std::get<0>(access_)(offset);
-        }
-        std::optional<Owned>
-        GetOwn(int64_t offset) {
-            return access_.index() == 0
-                       ? OwnGetterValue<T>(std::get<0>(access_)(offset))
-                       : std::get<1>(access_)(offset);
-        }
-
-        // Backend construction: a borrowing read (0) or an owning read (1).
-        template <size_t I, typename F>
-        Getter(std::in_place_index_t<I> mode, F&& read)
-            : access_(mode, std::forward<F>(read)) {
-        }
-
-     private:
-        friend class ColumnInterface;
-        Getter() = default;
-        using Access =
-            std::variant<folly::Function<std::optional<T>(int64_t)>,
-                         folly::Function<std::optional<Owned>(int64_t)>>;
-        Access access_;
-    };
-
-    enum class GetterPinPolicy { Cache, Transient };
-    // Reject incompatible column/target pairs at open, even if no row is read.
-    template <typename T>
-    Getter<T>
-    OpenGetter(OpContext* ctx,
-               GetterPinPolicy policy = GetterPinPolicy::Cache) const {
-        Getter<T> getter;
-        InitGetter(ctx, policy, &getter);
-        return getter;
-    }
-
     virtual ~ColumnInterface() = default;
 
     virtual ScanResult
@@ -122,6 +65,29 @@ class ColumnInterface {
         int64_t start;
         int64_t count;
     };
+
+    enum class ChunkReadMode {
+        // Address the published prefix directly, even for virtual keys.
+        Direct,
+        // Copy the fixed-width value, then release its Cell pin.
+        SingleRow,
+        // Reuse a Take within each logical chunk.
+        Block,
+    };
+
+    // Return the column's preferred read mode for this value type.
+    // Reject incompatible targets without loading column data.
+    virtual ChunkReadMode
+    GetChunkReadMode(TargetType target) const = 0;
+
+    // Return the logical chunk range containing row. Lazy columns may read
+    // metadata on first access. Ranges are stable and disjoint, and reads
+    // within a range must preserve earlier borrowed views from the same Take.
+    virtual RowRange
+    GetChunkRowRange(OpContext*, int64_t row) const {
+        return {row, 1};
+    }
+
     using ArrayLengthRows = std::variant<RowRange, OffsetView>;
     // Synchronous, input-ordered batches: -1 denotes a NULL row, not an
     // empty array. NULL elements count towards their containing array's length.
@@ -161,11 +127,6 @@ class ColumnInterface {
         return false;
     }
 
-    virtual LocalFormat
-    GetLocalFormat() const {
-        return LocalFormat::Raw;
-    }
-
     virtual bool
     SupportsScanPushdown(const ScanOptions&) const {
         return false;
@@ -196,36 +157,6 @@ class ColumnInterface {
 
     virtual bool
     CellsLoaded(const int64_t* offsets, int64_t count) const = 0;
-
- protected:
-    template <typename T>
-    static std::optional<typename Getter<T>::Owned>
-    OwnGetterValue(std::optional<T> value) {
-        if constexpr (std::is_same_v<T, Json>) {
-            if (!value) {
-                return std::nullopt;
-            }
-            const std::string_view bytes(*value);
-            return Json(simdjson::padded_string(bytes.data(), bytes.size()));
-        } else {
-            return std::optional<typename Getter<T>::Owned>(std::move(value));
-        }
-    }
-
-    // Dispatch the target once at open, never on a row read.
-    using AnyGetter = std::variant<Getter<bool>*,
-                                   Getter<int8_t>*,
-                                   Getter<int16_t>*,
-                                   Getter<int32_t>*,
-                                   Getter<int64_t>*,
-                                   Getter<float>*,
-                                   Getter<double>*,
-                                   Getter<std::string_view>*,
-                                   Getter<Json>*>;
-    virtual void
-    InitGetter(OpContext* ctx,
-               GetterPinPolicy policy,
-               AnyGetter getter) const = 0;
 };
 
 }  // namespace milvus

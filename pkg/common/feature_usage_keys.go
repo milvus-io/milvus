@@ -62,7 +62,7 @@ var officialFeatureKeys = func() map[string]struct{} {
 
 		// common properties
 		MmapEnabledKey, LocalFormatKey, LoadPriorityKey, PartitionKeyIsolationKey,
-		FieldSkipLoadKey, IndexOffsetCacheEnabledKey,
+		FieldSkipLoadKey, IndexOffsetCacheEnabledKey, IndexVisibleKey,
 		IndexNonEncoding, EnableDynamicSchemaKey,
 		CollectionExternalSource, CollectionExternalSpec,
 		TimezoneKey, AllowInsertAutoIDKey, DisableFuncRuntimeCheck, MaxFieldIDKey,

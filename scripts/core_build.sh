@@ -195,6 +195,7 @@ parameter:
 environment:
 TANTIVY_ANALYZER_REMOTE_TLS: ON/OFF (default: ON). Enable Lindera downloads and gRPC tokenizer TLS.
 MILVUS_FIPS_ENABLED: ON disables all remote gRPC tokenizers and runtime dictionary downloads.
+USE_SERVER_COVERAGE: ON/OFF (default: OFF). Instrument the server for E2E coverage (Linux CPU/GCC only).
 
 usage:
 ./core_build.sh -p \${INSTALL_PREFIX} -t \${BUILD_TYPE} -s \${CUDA_ARCH} -f \${TANTIVY_FEATURES} [-x \${INDEX_ENGINE}] [-G \${WITH_GPU}] [-u] [-l] [-c] [-z] [-m] [-e] [-h] [-b] [-o] [-R \${WITH_CRT}]
@@ -224,12 +225,29 @@ if [[ "${USE_TSAN}" == "ON" ]]; then
 fi
 export USE_TSAN
 
+USE_SERVER_COVERAGE="${USE_SERVER_COVERAGE:-OFF}"
+case "${USE_SERVER_COVERAGE}" in
+  ON|OFF) ;;
+  *) echo "ERROR: USE_SERVER_COVERAGE must be ON or OFF" >&2; exit 1 ;;
+esac
+if [[ "${USE_SERVER_COVERAGE}" == "ON" ]]; then
+  if [[ "${USE_TSAN}" == "ON" || "${WITH_GPU}" =~ ^(ON|on|TRUE|True|true|1)$ ]]; then
+    echo "ERROR: USE_SERVER_COVERAGE cannot be combined with ThreadSanitizer or GPU builds" >&2
+    exit 1
+  fi
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    echo "ERROR: USE_SERVER_COVERAGE currently requires Linux" >&2
+    exit 1
+  fi
+fi
+export USE_SERVER_COVERAGE
+
 # Azure SDK build has been removed as we now use Arrow with Azure support directly
 
 if [[ ! -d ${BUILD_OUTPUT_DIR} ]]; then
   mkdir ${BUILD_OUTPUT_DIR}
 fi
-source ${ROOT_DIR}/scripts/setenv.sh || exit 1
+source "${ROOT_DIR}/scripts/setenv.sh" --build || exit 1
 
 # Use Ninja if available for faster builds, fallback to Unix Makefiles
 if command -v ninja &> /dev/null; then
@@ -305,6 +323,7 @@ ${CMAKE_EXTRA_ARGS} \
 -DCMAKE_CUDA_COMPILER=${CUDA_COMPILER} \
 -DCMAKE_LIBRARY_ARCHITECTURE=${arch} \
 -DBUILD_COVERAGE=${BUILD_COVERAGE} \
+-DBUILD_SERVER_COVERAGE=${USE_SERVER_COVERAGE:-OFF} \
 -DWITH_GPU=${WITH_GPU} \
 -DMILVUS_CUDA_ARCH=${CUDA_ARCH} \
 -DEMBEDDED_MILVUS=${EMBEDDED_MILVUS} \
@@ -320,6 +339,7 @@ ${CMAKE_EXTRA_ARGS} \
 -DTANTIVY_ANALYZER_REMOTE_TLS=${TANTIVY_ANALYZER_REMOTE_TLS} \
 -DENABLE_AZURE_FS=${ENABLE_AZURE_FS} \
 -DWITH_CRT=${WITH_CRT} \
+-DWITH_SSL:STRING=${WITH_SSL:-} \
 -DMILVUS_USE_PCH=${USE_PCH} \
 -DMILVUS_UNITY_BUILD=${USE_UNITY_BUILD} \
 -DMILVUS_USE_SPLIT_DWARF=${USE_SPLIT_DWARF} \

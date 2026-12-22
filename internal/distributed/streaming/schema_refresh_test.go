@@ -191,7 +191,7 @@ func TestSchemaClientRefreshPreservesOtherVersions(t *testing.T) {
 	again, err := fetchTestSchema(t.Context(), c, "p_1v0", true, false)
 	require.NoError(t, err)
 	require.Same(t, write, again, "write cache hits reuse the compiled SchemaInfo without RPCs")
-	require.Same(t, write.FieldMap, again.FieldMap)
+	require.Same(t, write.SchemaHelper, again.SchemaHelper)
 	require.Equal(t, 2, calls)
 }
 

@@ -387,7 +387,8 @@ func collectSearchParamKeyFeatures(params []*commonpb.KeyValuePair, scope search
 }
 
 // collectQueryParamKeyFeatures marks the query_params features: group_by_fields
-// and order_by_fields by presence, ignore_growing by its effective value.
+// and order_by_fields by presence, ignore_growing by its effective value, and
+// calc_distance by key presence.
 func collectQueryParamKeyFeatures(params []*commonpb.KeyValuePair, set *featureusage.FeatureSet) {
 	if set == nil {
 		return
@@ -402,6 +403,8 @@ func collectQueryParamKeyFeatures(params []*commonpb.KeyValuePair, set *featureu
 			if b, err := strconv.ParseBool(kv.GetValue()); err == nil && b {
 				set.Set(featureusage.FeatureIgnoreGrowing)
 			}
+		case CalcDistanceKey:
+			set.Set(featureusage.FeatureCalcDistance)
 		}
 	}
 }
@@ -552,21 +555,13 @@ func collectHybridShape(numSubReqs int, families int, set *featureusage.FeatureS
 }
 
 // collectQueryAggregationFeatures marks the aggregation operators of a query.
-// avg reaches the Proxy as a sum and a count sharing the original "avg(x)"
-// name, so the operator is read back from that name.
-func collectQueryAggregationFeatures(aggs []agg.AggregateBase, set *featureusage.FeatureSet) {
+func collectQueryAggregationFeatures(aggs []agg.LogicalAggregate, set *featureusage.FeatureSet) {
 	if set == nil {
 		return
 	}
 	for _, a := range aggs {
-		if _, ok := a.(*agg.PercentileAggregate); ok {
-			set.Set(featureusage.FeatureQueryAggPercentile)
-			continue
-		}
-		if _, op, _ := agg.MatchAggregationExpression(a.OriginalName()); op != "" {
-			if f, ok := featureusage.QueryAggregationFeature(op); ok {
-				set.Set(f)
-			}
+		if f, ok := featureusage.QueryAggregationFeature(a.Name()); ok {
+			set.Set(f)
 		}
 	}
 }

@@ -182,3 +182,72 @@ def test_compaction_candidates_index_gate_is_opt_in(compaction_index_wait):
     assert len(wait()) == 3
     stub.DescribeIndex.assert_not_called()
     assert clock.now == 1
+
+
+def test_compaction_waits_for_every_pk_lookup_and_restarts_after_regression(compaction_index_wait, monkeypatch):
+    clock, stub, wait = compaction_index_wait
+    snapshot = _compaction_candidate_response()
+    snapshot.infos[1].is_sorted = snapshot.infos[2].is_sorted = False
+    stub.GetPersistentSegmentInfo.side_effect = lambda *args, **kwargs: snapshot
+    ready = Mock(side_effect=[{2, 4}, {2, 3}, {3}, {2, 3}, {2, 3}])
+    monkeypatch.setattr(compaction_utils, "_pk_ready_segment_ids", ready)
+
+    assert [s.segment_id for s in wait(index_name="vector")] == [1, 2, 3]
+    assert clock.now == 4
+    assert [call.args for call in ready.call_args_list] == [(1, t) for t in (5, 4, 3, 2, 1)]
+    assert stub.DescribeIndex.call_count == 3
+
+
+def test_pending_pk_does_not_block_backup(compaction_index_wait, monkeypatch):
+    clock, stub, wait = compaction_index_wait
+    snapshot = _compaction_candidate_response()
+    snapshot.infos[1].is_sorted = False
+    stub.GetPersistentSegmentInfo.side_effect = lambda *args, **kwargs: snapshot
+    ready = Mock(return_value=set())
+    monkeypatch.setattr(compaction_utils, "_pk_ready_segment_ids", ready)
+    with pytest.raises(AssertionError, match=r"pending PK lookup: \[2\]"):
+        wait()
+    assert clock.now == 5
+    ready.reset_mock()
+    sources = compaction_utils.wait_for_stable_flushed_segments(
+        SimpleNamespace(_stub=stub), "candidate_collection", expected_rows=300, timeout=5, poll_interval=1
+    )
+    assert [s.segment_id for s in sources] == [1, 2, 3]
+    ready.assert_not_called()
+    stub.DescribeIndex.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "uri,management_uri,endpoint",
+    [
+        ("proxy:19530", "", "http://proxy:9091"),
+        ("https://[::1]:19530", "", "https://[::1]:9091"),
+        ("http://proxy:19530", "http://localhost:19091/", "http://localhost:19091"),
+    ],
+)
+def test_pk_readiness_requires_visible_matching_segment(monkeypatch, uri, management_uri, endpoint):
+    from common.common_func import param_info
+
+    monkeypatch.setenv("MILVUS_MANAGEMENT_URI", management_uri)
+    monkeypatch.setattr(param_info, "param_uri", uri)
+    monkeypatch.setattr(param_info, "param_secure", False)
+    monkeypatch.setattr(param_info, "param_token", "")
+    segment = {"collection_id": "1", "state": "Flushed", "level": "L1", "pk_lookup_ready": True}
+    response = Mock()
+    response.json.return_value = [
+        dict(segment, segment_id="1"),
+        dict(segment, segment_id="2", is_invisible=True),
+        dict(segment, segment_id="3", is_importing=True),
+        dict(segment, segment_id="4", collection_id="2"),
+        dict(segment, segment_id="5", pk_lookup_ready=False),
+        dict(segment, segment_id="6", state="Dropped"),
+        dict(segment, segment_id="7", level="L0"),
+        {"segment_id": "8", "collection_id": "1", "state": "Flushed", "level": "L1"},
+    ]
+    get = Mock(return_value=response)
+    monkeypatch.setattr(compaction_utils.requests, "get", get)
+    assert compaction_utils._pk_ready_segment_ids(1, 3) == {1}
+    assert get.call_args.args == (f"{endpoint}/api/v1/_dc/segments",)
+    assert get.call_args.kwargs["params"] == {"in": "dc", "collection_id": 1}
+    assert get.call_args.kwargs["timeout"] == 3
+    response.raise_for_status.assert_called_once()

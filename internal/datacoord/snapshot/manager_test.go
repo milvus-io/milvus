@@ -158,7 +158,7 @@ func TestSnapshotManager_CreateSnapshot_DrainsIndexGC(t *testing.T) {
 	t.Cleanup(metadata.LoaderCancel)
 	catalog := &snapshotRegistrationCatalogTarget{}
 	metadata.catalog = catalog
-	save := mockey.Mock((*snapshotRegistrationCatalogTarget).SaveSnapshot).Return(nil).Build()
+	save := mockey.Mock((*snapshotRegistrationCatalogTarget).Update).Return(nil).Build()
 	defer save.UnPatch()
 	alloc := &restoreAllocatorTarget{}
 	var nextID atomic.Int64
@@ -1993,7 +1993,7 @@ func TestCreateRestoreJob_PropagatesPinID(t *testing.T) {
 	assert.Equal(t, int64(100), captured.GetSourceCollectionId())
 }
 
-type snapshotRegistrationCatalogTarget struct{ metastore.DataCoordCatalog }
+type snapshotRegistrationCatalogTarget struct{ metastore.GenericCatalog }
 
 func TestCreateRestoreJob_PreRegistersTargetSegmentsAsImporting(t *testing.T) {
 	for _, registrationFails := range []bool{false, true} {
@@ -2013,7 +2013,7 @@ func TestCreateRestoreJob_PreRegistersTargetSegmentsAsImporting(t *testing.T) {
 			mt.Segments.SetSegment(11, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 11}))
 			expectedErr := merr.WrapErrServiceUnavailable("registration failed")
 			var writes, checkpoints int
-			defer mockey.Mock((*snapshotRegistrationCatalogTarget).AddSegment).To(func(_ context.Context, seg *datapb.SegmentInfo) error {
+			addSegment := func(seg *datapb.SegmentInfo) error {
 				writes++
 				require.Equal(t, int64(2001), seg.GetID())
 				require.Equal(t, int64(200), seg.GetCollectionID())
@@ -2028,10 +2028,15 @@ func TestCreateRestoreJob_PreRegistersTargetSegmentsAsImporting(t *testing.T) {
 					return expectedErr
 				}
 				return nil
-			}).Build().UnPatch()
-			defer mockey.Mock((*snapshotRegistrationCatalogTarget).SaveChannelCheckpoint).To(func(_ context.Context, channel string, _ *msgpb.MsgPosition) error {
+			}
+			defer mockey.Mock((*snapshotRegistrationCatalogTarget).Update).To(func(_ context.Context, actions ...metastore.UpdateAction) error {
+				if segments := catalogmocks.SegmentsOf(actions); len(segments) != 0 {
+					require.Len(t, segments, 1)
+					return addSegment(segments[0])
+				}
+				require.True(t, metastore.Writes(actions, metastore.ChannelCheckpointType))
 				checkpoints++
-				require.Equal(t, "dst-ch", channel)
+				require.Equal(t, "dst-ch", actions[0].Entry.(*msgpb.MsgPosition).GetChannelName())
 				return nil
 			}).Build().UnPatch()
 			defer mockey.Mock((*restoreAllocatorTarget).AllocN).Return(int64(2001), int64(2002), nil).Build().UnPatch()
@@ -2415,6 +2420,68 @@ func TestSnapshotManager_RestoreIndexes_FMINDEXNilVersionManager(t *testing.T) {
 	assert.False(t, broadcasterCalled)
 }
 
+func TestSnapshotManager_RestoreIndexes_ElementNullableNilVersionManager(t *testing.T) {
+	ctx := context.Background()
+	const collectionID = int64(100)
+
+	mockAllocator := allocator.NewMockAllocator(t)
+	mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(1001), nil).Once()
+
+	mockBroker := broker.NewMockBroker(t)
+
+	sm := NewSnapshotManager(
+		meta.NewMetaWithCollections(&meta.CollectionInfo{
+			ID:           collectionID,
+			DatabaseName: "default",
+			Schema: &schemapb.CollectionSchema{
+				StructArrayFields: []*schemapb.StructArrayFieldSchema{
+					{
+						FieldID: 100,
+						Name:    "items",
+						Fields: []*schemapb.FieldSchema{
+							{
+								FieldID:         101,
+								Name:            "items[scores]",
+								DataType:        schemapb.DataType_Array,
+								ElementType:     schemapb.DataType_Int64,
+								ElementNullable: true,
+							},
+						},
+					},
+				},
+			},
+		}),
+		nil,
+		nil,
+		mockAllocator,
+		nil,
+		mockBroker,
+		nil,
+		nil, // indexEngineVersionManager
+	)
+
+	broadcasterCalled := false
+	startBroadcaster := func(context.Context, int64, string) (broadcaster.BroadcastAPI, error) {
+		broadcasterCalled = true
+		return nil, nil
+	}
+
+	err := sm.RestoreIndexes(ctx, &snapshotstorage.SnapshotData{
+		Indexes: []*indexpb.IndexInfo{
+			{
+				IndexName: "scores_idx",
+				FieldID:   101,
+				IndexParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: "INVERTED"},
+				},
+			},
+		},
+	}, collectionID, startBroadcaster, "snapshot")
+
+	assert.ErrorIs(t, err, merr.ErrServiceNotReady)
+	assert.False(t, broadcasterCalled)
+}
+
 func TestSnapshotManager_RestoreIndexes_MultiIndexPerFieldGate(t *testing.T) {
 	ctx := context.Background()
 	const collectionID = int64(100)
@@ -2423,7 +2490,7 @@ func TestSnapshotManager_RestoreIndexes_MultiIndexPerFieldGate(t *testing.T) {
 		mockBroker := broker.NewMockBroker(t)
 		mockAllocator := allocator.NewMockAllocator(t)
 		mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(1001), nil).Maybe()
-		catalog := catalogmocks.NewDataCoordCatalog(t)
+		catalog := catalogmocks.NewGenericCatalog(t)
 		metaStore := metacache.NewMetaStore(catalog)
 		metaStore.PutCollection(&metacache.CollectionInfo{
 			ID:           collectionID,
@@ -2492,6 +2559,40 @@ func TestSnapshotManager_RestoreIndexes_MultiIndexPerFieldGate(t *testing.T) {
 		assert.True(t, broadcasterCalled)
 		assert.NotErrorIs(t, err, merr.ErrParameterInvalid)
 		assert.NotErrorIs(t, err, merr.ErrServiceNotReady)
+	})
+
+	t.Run("later index preparation failure prevents broadcasting earlier indexes", func(t *testing.T) {
+		setMultiScalarIndex(t, "true")
+		mockBroker := broker.NewMockBroker(t)
+		mockAllocator := allocator.NewMockAllocator(t)
+		mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(2001), nil).Once()
+		mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(2002), nil).Once()
+		catalog := catalogmocks.NewGenericCatalog(t)
+		metaStore := metacache.NewMetaStore(catalog)
+		metaStore.PutCollection(&metacache.CollectionInfo{
+			ID:           collectionID,
+			DatabaseName: "default",
+			Schema: &schemapb.CollectionSchema{
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 101, Name: "scalar", DataType: schemapb.DataType_Int64},
+					{FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector},
+				},
+			},
+		})
+		sm := NewSnapshotManager(&meta.Meta{MetaStore: metaStore}, nil, nil, mockAllocator, nil, mockBroker, nil, nil)
+		broadcasterCalled = false
+		err := sm.RestoreIndexes(ctx, &snapshotstorage.SnapshotData{
+			Indexes: []*indexpb.IndexInfo{
+				{IndexName: "scalar_inverted", FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "INVERTED"}}},
+				{IndexName: "vec_hidden", FieldID: 102, IndexParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+					{Key: common.IndexVisibleKey, Value: "false"},
+				}},
+			},
+		}, collectionID, startBroadcaster, "snapshot")
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), common.IndexVisibleKey)
+		assert.False(t, broadcasterCalled, "must not broadcast earlier index when a later index fails preparation")
 	})
 }
 

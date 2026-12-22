@@ -19,6 +19,8 @@ package task
 import (
 	"container/heap"
 	"sync"
+
+	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 )
 
 // PriorityQueue is the policy of scheduler.
@@ -26,26 +28,32 @@ type PriorityQueue interface {
 	Push(task Task)
 	// Pop get the task next ready to run.
 	Pop() Task
+	PopNonIndex() Task
+	Counts() (total, indexes int)
+	LocalCandidates(indexBlocked, workerBlocked bool) []int64
 	Get(taskID int64) Task
 	Remove(taskID int64)
 	TaskCount() int
+	TaskCountByType(kind taskcommon.Type) int
 	TaskCountBy(filter func(Task) bool) int
 	TaskIDs() []int64
 }
 
 var _ PriorityQueue = &priorityQueuePolicy{}
 
-// priorityQueuePolicy implements a priority queue that sorts tasks by taskID (smaller taskID has higher priority)
+// Merge the heads by task ID normally. When index dispatch is capped, the
+// other heap remains directly accessible regardless of the index backlog.
 type priorityQueuePolicy struct {
-	lock  sync.RWMutex
-	tasks map[int64]*taskHeapItem
-	heap  *taskHeap
+	lock           sync.RWMutex
+	tasks          map[int64]*pendingTask
+	other, indexes taskHeap
+	indexCursor    int
 }
 
-type taskHeapItem struct {
-	task     Task
+type pendingTask struct {
+	Task
 	cachedID int64
-	index    int
+	pos      int
 }
 
 type cachedTaskID interface {
@@ -59,119 +67,173 @@ func heapTaskID(t Task) int64 {
 	return t.GetTaskID()
 }
 
-// taskHeap implements a min-heap for Task objects, sorted by taskID
-type taskHeap []*taskHeapItem
+type taskHeap []*pendingTask
 
 func (h taskHeap) Len() int           { return len(h) }
 func (h taskHeap) Less(i, j int) bool { return h[i].cachedID < h[j].cachedID }
 func (h taskHeap) Swap(i, j int) {
 	h[i], h[j] = h[j], h[i]
-	h[i].index = i
-	h[j].index = j
+	h[i].pos, h[j].pos = i, j
 }
 
-func (h *taskHeap) Push(x interface{}) {
-	item := x.(*taskHeapItem)
-	item.index = len(*h)
+func (h *taskHeap) Push(x any) {
+	item := x.(*pendingTask)
+	item.pos = len(*h)
 	*h = append(*h, item)
 }
 
-func (h *taskHeap) Pop() interface{} {
+func (h *taskHeap) Pop() any {
 	old := *h
-	n := len(old)
-	item := old[n-1]
-	old[n-1] = nil  // avoid retaining reference in backing array
-	item.index = -1 // mark removed
-	*h = old[0 : n-1]
+	n := len(old) - 1
+	item := old[n]
+	old[n] = nil  // avoid retaining reference in backing array
+	item.pos = -1 // mark removed
+	*h = old[:n]
 	return item
 }
 
-// NewPriorityQueuePolicy creates a new priority queue policy
 func NewPriorityQueuePolicy() *priorityQueuePolicy {
-	h := &taskHeap{}
-	heap.Init(h)
-	return &priorityQueuePolicy{
-		tasks: make(map[int64]*taskHeapItem),
-		heap:  h,
-		lock:  sync.RWMutex{},
+	return &priorityQueuePolicy{tasks: make(map[int64]*pendingTask)}
+}
+
+func (q *priorityQueuePolicy) queueFor(task Task) *taskHeap {
+	if task.GetTaskType() == taskcommon.Index {
+		return &q.indexes
+	}
+	return &q.other
+}
+
+func (q *priorityQueuePolicy) Push(task Task) {
+	id := heapTaskID(task)
+	q.lock.Lock()
+	defer q.lock.Unlock()
+	if _, exists := q.tasks[id]; !exists {
+		item := &pendingTask{Task: task, cachedID: id}
+		q.tasks[id] = item
+		heap.Push(q.queueFor(task), item)
 	}
 }
 
-func (pqp *priorityQueuePolicy) Push(task Task) {
-	taskID := heapTaskID(task)
-	pqp.lock.Lock()
-	defer pqp.lock.Unlock()
-
-	if _, exists := pqp.tasks[taskID]; !exists {
-		item := &taskHeapItem{task: task, cachedID: taskID}
-		pqp.tasks[taskID] = item
-		heap.Push(pqp.heap, item)
+func (q *priorityQueuePolicy) Pop() Task {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+	if len(q.indexes) > 0 && (len(q.other) == 0 || q.indexes[0].cachedID < q.other[0].cachedID) {
+		return q.pop(&q.indexes)
 	}
+	return q.pop(&q.other)
 }
 
-func (pqp *priorityQueuePolicy) Pop() Task {
-	pqp.lock.Lock()
-	defer pqp.lock.Unlock()
+func (q *priorityQueuePolicy) PopNonIndex() Task {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+	return q.pop(&q.other)
+}
 
-	if pqp.heap.Len() == 0 {
+func (q *priorityQueuePolicy) pop(h *taskHeap) Task {
+	if h.Len() == 0 {
 		return nil
 	}
-
-	item := heap.Pop(pqp.heap).(*taskHeapItem)
-	delete(pqp.tasks, item.cachedID)
-	return item.task
+	item := heap.Pop(h).(*pendingTask)
+	delete(q.tasks, item.cachedID)
+	return item.Task
 }
 
-func (pqp *priorityQueuePolicy) Get(taskID int64) Task {
-	pqp.lock.RLock()
-	defer pqp.lock.RUnlock()
-
-	if item, exists := pqp.tasks[taskID]; exists {
-		return item.task
+func (q *priorityQueuePolicy) Get(id int64) Task {
+	q.lock.RLock()
+	defer q.lock.RUnlock()
+	if item := q.tasks[id]; item != nil {
+		return item.Task
 	}
 	return nil
 }
 
-func (pqp *priorityQueuePolicy) TaskCount() int {
-	pqp.lock.RLock()
-	defer pqp.lock.RUnlock()
-
-	return len(pqp.tasks)
+func (q *priorityQueuePolicy) TaskCount() int {
+	q.lock.RLock()
+	defer q.lock.RUnlock()
+	return len(q.tasks)
 }
 
-func (pqp *priorityQueuePolicy) TaskCountBy(filter func(Task) bool) int {
-	pqp.lock.RLock()
-	defer pqp.lock.RUnlock()
+func (q *priorityQueuePolicy) Counts() (total, indexes int) {
+	q.lock.RLock()
+	defer q.lock.RUnlock()
+	return len(q.tasks), len(q.indexes)
+}
 
+func (q *priorityQueuePolicy) TaskCountBy(filter func(Task) bool) int {
+	q.lock.RLock()
+	defer q.lock.RUnlock()
 	count := 0
-	for _, item := range pqp.tasks {
-		if filter(item.task) {
+	for _, item := range q.tasks {
+		if filter(item.Task) {
 			count++
 		}
 	}
 	return count
 }
 
-func (pqp *priorityQueuePolicy) TaskIDs() []int64 {
-	pqp.lock.RLock()
-	defer pqp.lock.RUnlock()
-
-	taskIDs := make([]int64, 0, len(pqp.tasks))
-	for _, item := range *pqp.heap {
-		taskIDs = append(taskIDs, item.cachedID)
+func (q *priorityQueuePolicy) TaskCountByType(kind taskcommon.Type) int {
+	q.lock.RLock()
+	defer q.lock.RUnlock()
+	if kind == taskcommon.Index {
+		return len(q.indexes)
 	}
-	return taskIDs
+	// A stats admission check must not walk the capped index backlog.
+	count := 0
+	for _, item := range q.other {
+		if item.GetTaskType() == kind {
+			count++
+		}
+	}
+	return count
 }
 
-func (pqp *priorityQueuePolicy) Remove(taskID int64) {
-	pqp.lock.Lock()
-	defer pqp.lock.Unlock()
+func (q *priorityQueuePolicy) TaskIDs() []int64 {
+	q.lock.RLock()
+	defer q.lock.RUnlock()
+	return taskIDs(q.other, q.indexes)
+}
 
-	item, exists := pqp.tasks[taskID]
-	if !exists {
-		return
+func taskIDs(heaps ...taskHeap) []int64 {
+	size := 0
+	for _, h := range heaps {
+		size += len(h)
 	}
+	ids := make([]int64, 0, size)
+	for _, h := range heaps {
+		for _, item := range h {
+			ids = append(ids, item.cachedID)
+		}
+	}
+	return ids
+}
 
-	delete(pqp.tasks, taskID)
-	heap.Remove(pqp.heap, item.index)
+// LocalCandidates keeps coordinator-only index completions moving even
+// while worker dispatch is capped. Rotate through a bounded window instead
+// of walking and repricing the entire backlog on every scheduler tick.
+func (q *priorityQueuePolicy) LocalCandidates(indexBlocked, workerBlocked bool) []int64 {
+	if !indexBlocked {
+		return q.TaskIDs()
+	}
+	q.lock.Lock()
+	defer q.lock.Unlock()
+	const batchSize = 128
+	if q.indexCursor >= len(q.indexes) {
+		q.indexCursor = 0
+	}
+	start := q.indexCursor
+	q.indexCursor = min(start+batchSize, len(q.indexes))
+	window := q.indexes[start:q.indexCursor]
+	if workerBlocked {
+		return taskIDs(q.other, window)
+	}
+	return taskIDs(window)
+}
+
+func (q *priorityQueuePolicy) Remove(id int64) {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+	if item := q.tasks[id]; item != nil {
+		delete(q.tasks, id)
+		heap.Remove(q.queueFor(item.Task), item.pos)
+	}
 }

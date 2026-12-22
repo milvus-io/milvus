@@ -5,6 +5,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -37,7 +38,8 @@ func resolveQueryViewManifestIndexes(info *querypb.SegmentLoadInfo, metadata *qu
 			if definition == nil {
 				continue
 			}
-			if _, duplicate := seen[id]; duplicate || entry.BuildID <= 0 || entry.FieldID != definition.GetFieldID() {
+			if _, duplicate := seen[id]; duplicate || entry.BuildID <= 0 ||
+				(id < 0 && !indexparams.IsPKLookupArtifact(id, entry.FieldID, entry.IndexType)) || entry.FieldID != definition.GetFieldID() {
 				return nil, merr.WrapErrDataIntegrityMsg("invalid manifest index identity for segment %d index %d", info.GetSegmentID(), id)
 			}
 			seen[id] = struct{}{}

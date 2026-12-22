@@ -149,7 +149,7 @@ func PublishedBackfillFixture(t *testing.T) (*meta.Meta, *metastorekv.Catalog, *
 	meta.WithSegmentIndexManifestWrites(t, false)
 	store := meta.NewFakeManifestStore(t)
 	kv := &FailBackfillCatalogKV{MetaMemoryKV: meta.NewMetaMemoryKV()}
-	catalog := metastorekv.NewCatalog(kv, "", "")
+	catalog := metastorekv.NewCatalog(kv, "")
 	m := BootMigrationMeta(t, catalog, meta.RestartCollID)
 	SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 	require.NoError(t, NewMigrationBackfillInspector(context.TODO(), m).backfillIndexes(context.TODO(), meta.RestartSegID, meta.RestartBuildID))

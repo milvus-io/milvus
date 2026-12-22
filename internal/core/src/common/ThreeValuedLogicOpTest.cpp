@@ -683,3 +683,136 @@ TEST(ThreeValuedLogicOpTest, LargeScaleOr) {
             << "Valid mismatch at index " << i;
     }
 }
+
+TEST(ThreeValuedLogicOpTest, UniformValidityMaterializesOnWrite) {
+    for (bool valid : {false, true}) {
+        auto mask = std::make_shared<TargetBitmap>(65, valid);
+        auto kind = BitmapValidity::Classify(*mask);
+        EXPECT_EQ(kind, valid ? ValidityKind::AllValid : ValidityKind::AllNull);
+        auto validity = BitmapValidity::Share(kind, mask);
+        EXPECT_FALSE(validity.bits);
+        ColumnVector column(TargetBitmap(65, true), validity);
+        EXPECT_EQ(column.AllTrue(), valid);
+        EXPECT_FALSE(column.AllFalse());
+        EXPECT_EQ(column.ValidAt(64), valid);
+        column.nullAt(64);
+        EXPECT_FALSE(column.ValidAt(64));
+        column.clearNullAt(64);
+        EXPECT_TRUE(column.ValidAt(64));
+        EXPECT_EQ(column.ValidAt(0), valid);
+    }
+}
+
+TEST(ThreeValuedLogicOpTest, SharedValidityDetachesOnWrite) {
+    auto bits = std::make_shared<TargetBitmap>(65, true);
+    bits->reset(64);
+    auto mask = BitmapValidity::Share(BitmapValidity::Classify(*bits), bits);
+    ColumnVector a(TargetBitmap(65, false), mask);
+    ColumnVector b(TargetBitmap(65, false), mask);
+    EXPECT_FALSE(a.AllFalse());
+    TargetBitmapView writable(a.GetValidRawData(), 65);
+    writable.set();
+    EXPECT_TRUE(a.AllFalse());
+    EXPECT_FALSE(b.ValidAt(64));
+    b.nullAt(0);
+    EXPECT_TRUE((*bits)[0]);
+    EXPECT_FALSE((*bits)[64]);
+}
+
+TEST(ThreeValuedLogicOpTest, FusedLogicAcrossWordBoundaries) {
+    for (int n : {0, 1, 63, 64, 65, 127, 128, 129, 1025}) {
+        std::vector<bool> a(n), b(n), av(n), bv(n);
+        for (int i = 0; i < n; ++i) {
+            a[i] = i & 1;
+            b[i] = i & 2;
+            av[i] = i & 4;
+            bv[i] = i & 8;
+        }
+        auto right = CreateColumnVector(b, bv);
+        for (bool is_and : {false, true}) {
+            auto left = CreateColumnVector(a, av);
+            if (is_and) {
+                ThreeValuedLogicOp::And(left, right);
+            } else {
+                ThreeValuedLogicOp::Or(left, right);
+            }
+            TargetBitmapView result(left->GetRawData(), n);
+            TargetBitmapView original(right->GetRawData(), n);
+            for (int i = 0; i < n; ++i) {
+                const bool t = is_and ? (av[i] && a[i] && bv[i] && b[i])
+                                      : ((av[i] && a[i]) || (bv[i] && b[i]));
+                const bool f = is_and ? ((av[i] && !a[i]) || (bv[i] && !b[i]))
+                                      : (av[i] && !a[i] && bv[i] && !b[i]);
+                EXPECT_EQ(left->ValidAt(i), t || f);
+                EXPECT_EQ(result[i] && left->ValidAt(i), t);
+                EXPECT_EQ(right->ValidAt(i), bv[i]);
+                EXPECT_EQ(bool(original[i]), bool(b[i]));
+            }
+            ThreeValuedLogicOp::Not(left);
+            for (int i = 0; i < n; ++i) {
+                EXPECT_EQ(bool(result[i]),
+                          left->ValidAt(i) &&
+                              !(is_and ? a[i] && b[i] : a[i] || b[i]));
+            }
+        }
+    }
+}
+
+TEST(ThreeValuedLogicOpTest, FilterCombinesOnlyTrueRows) {
+    for (bool is_and : {false, true}) {
+        auto left = CreateColumnVector({true, true, false, true},
+                                       {false, true, true, true});
+        auto right = CreateColumnVector({true, true, true, false},
+                                        {false, false, true, true});
+        if (is_and) {
+            ThreeValuedLogicOp::And(left, right, true);
+        } else {
+            ThreeValuedLogicOp::Or(left, right, true);
+        }
+        EXPECT_EQ(left->GetValidityKind(), ValidityKind::AllValid);
+        TargetBitmapView data(left->GetRawData(), 4);
+        EXPECT_FALSE(data[0]);
+        EXPECT_EQ(bool(data[1]), !is_and);
+        EXPECT_EQ(bool(data[2]), !is_and);
+        EXPECT_EQ(bool(data[3]), !is_and);
+        EXPECT_FALSE(right->ValidAt(0));
+        EXPECT_FALSE(right->ValidAt(1));
+    }
+}
+
+TEST(ThreeValuedLogicOpTest, FilterAccumulatesMixedInputsAfterFirstMerge) {
+    auto left = CreateColumnVector({true, true, true}, {true, false, true});
+    auto rhs = CreateColumnVector({true, true, false}, {true, true, true});
+    ThreeValuedLogicOp::And(left, rhs, true);
+    auto last = CreateColumnVector({false, true, true}, {true, false, true});
+    ThreeValuedLogicOp::Or(left, last, true);
+    EXPECT_EQ(left->GetValidityKind(), ValidityKind::AllValid);
+    TargetBitmapView data(left->GetRawData(), 3);
+    EXPECT_TRUE(data[0]);
+    EXPECT_FALSE(data[1]);
+    EXPECT_TRUE(data[2]);
+}
+
+TEST(ThreeValuedLogicOpTest, RightPostingRemainsSharedUntilFirstWrite) {
+    auto posting = std::make_shared<TargetBitmap>(65, true);
+    posting->reset(63);
+    auto right = std::make_shared<ColumnVector>(
+        posting, BitmapValidity{ValidityKind::AllValid});
+    auto left = std::make_shared<ColumnVector>(
+        TargetBitmap(65, true), BitmapValidity{ValidityKind::AllValid});
+    ThreeValuedLogicOp::And(left, right);
+    const ColumnVector& reader = *right;
+    static_assert(std::is_same_v<decltype(reader.GetRawData()), const void*>);
+    EXPECT_EQ(reader.GetRawData(), posting->data());
+    EXPECT_EQ(reader.RawAsValues<uint64_t>(), posting->data());
+    EXPECT_EQ(right->BitmapWords(), posting->data());
+    EXPECT_FALSE(left->AllTrue());
+    ThreeValuedLogicOp::Not(right);
+    EXPECT_NE(right->BitmapWords(), posting->data());
+    EXPECT_EQ(reader.GetRawData(), right->MutableRawData());
+    EXPECT_FALSE((*posting)[63]);
+    EXPECT_TRUE((*posting)[64]);
+    TargetBitmapView data(right->GetRawData(), 65);
+    EXPECT_TRUE(data[63]);
+    EXPECT_FALSE(data[64]);
+}

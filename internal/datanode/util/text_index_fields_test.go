@@ -20,6 +20,9 @@ import (
 	"context"
 	"testing"
 
+	"github.com/apache/arrow/go/v17/arrow"
+	"github.com/apache/arrow/go/v17/arrow/array"
+	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
@@ -33,6 +36,110 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+func TestSortedTextColumnsOwnershipAndFallback(t *testing.T) {
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+	builder := array.NewStringBuilder(mem)
+	builder.Append("first")
+	builder.AppendNull()
+	values := builder.NewArray()
+	builder.Release()
+	table := array.NewTableFromSlice(arrow.NewSchema([]arrow.Field{
+		{Name: "body", Type: arrow.BinaryTypes.String, Nullable: true},
+	}, nil), [][]arrow.Array{{values}})
+	values.Release()
+	match := []*commonpb.KeyValuePair{{Key: common.EnableMatchKey, Value: "true"}}
+	schema := structTextIndexSchema()
+	schema.Fields = []*schemapb.FieldSchema{
+		{FieldID: 101, DataType: schemapb.DataType_VarChar, TypeParams: match, Nullable: true},
+		{FieldID: 102, DataType: schemapb.DataType_Text, TypeParams: match},
+		{FieldID: 103, DataType: schemapb.DataType_VarChar},
+		{FieldID: 104, DataType: schemapb.DataType_VarChar, TypeParams: match},
+	}
+	columns := make(SortedTextColumns)
+	defer columns.Release()
+	columns.Capture(schema)(table, map[storage.FieldID]int{101: 0, 102: 0, 103: 0, 201: 0})
+	table.Release()
+	require.Len(t, columns, 1)
+	require.Zero(t, columns.ReadBatchBytes(nil, schema.Fields[:1], 1024, 1))
+	data := columns.Take(101)
+	require.NotNil(t, data)
+	defer data.Release()
+	require.Empty(t, columns)
+	require.Equal(t, "first", data.Chunk(0).(*array.String).Value(0))
+	require.True(t, data.Chunk(0).IsNull(1))
+
+	info := &indexcgopb.BuildIndexInfo{FieldSchema: schema.Fields[0], NumRows: 3}
+	data.Retain()
+	_, err := buildAndUploadTextIndex(context.Background(), info, data)
+	require.ErrorContains(t, err, "expected 3")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	data.Retain()
+	_, err = buildAndUploadTextIndex(ctx, info, data)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestResidentTextIndexSlicesLargeChunk(t *testing.T) {
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+	builder := array.NewStringBuilder(mem)
+	builder.Append("first")
+	builder.AppendNulls(textIndexBatchRows - 1)
+	builder.Append("last")
+	values := builder.NewStringArray()
+	builder.Release()
+	data := arrow.NewChunked(arrow.BinaryTypes.String, []arrow.Array{values})
+	payload := values.Data().Buffers()[2]
+	values.Release()
+
+	reader := newResidentTextReader(&schemapb.FieldSchema{Name: "body", Nullable: true}, data)
+	data.Release()
+	defer reader.Release()
+	require.True(t, reader.Next())
+	first := reader.Record().Column(0).(*array.String)
+	require.Equal(t, textIndexBatchRows, first.Len())
+	require.Same(t, payload, first.Data().Buffers()[2])
+	require.Equal(t, "first", first.Value(0))
+	require.True(t, first.IsNull(first.Len()-1))
+	require.True(t, reader.Next())
+	last := reader.Record().Column(0).(*array.String)
+	require.Equal(t, 1, last.Len())
+	require.Same(t, payload, last.Data().Buffers()[2])
+	require.Equal(t, "last", last.Value(0))
+	require.False(t, reader.Next())
+	require.NoError(t, reader.Err())
+}
+
+func TestSortedTextColumnsAccumulateAndDiscardIncompleteFields(t *testing.T) {
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+	columns := make(SortedTextColumns)
+	defer columns.Release()
+	for _, value := range []string{"one", "two"} {
+		builder := array.NewStringBuilder(mem)
+		builder.Append(value)
+		data := builder.NewArray()
+		builder.Release()
+		columns.Append(101, data)
+		columns.Append(102, data)
+		data.Release()
+		if value == "one" {
+			columns.Append(102, nil)
+		}
+	}
+	require.Nil(t, columns.Take(102))
+	data := columns.Take(101)
+	require.NotNil(t, data)
+	defer data.Release()
+	require.Len(t, data.Chunks(), 2)
+	require.Equal(t, "one", data.Chunk(0).(*array.String).Value(0))
+	require.Equal(t, "two", data.Chunk(1).(*array.String).Value(0))
+	columns.Release()
+	columns.Append(102, data.Chunk(0))
+	require.NotEmpty(t, columns[102])
+}
 
 func structTextIndexSchema() *schemapb.CollectionSchema {
 	return &schemapb.CollectionSchema{StructArrayFields: []*schemapb.StructArrayFieldSchema{{
@@ -57,7 +164,7 @@ func TestStructTextIndexSources(t *testing.T) {
 	t.Run("known present field avoids manifest IO", func(t *testing.T) {
 		read := mockey.Mock(packed.GetManifestFieldIDs).Return(nil, merr.ErrIoTooManyRequests).Build()
 		defer read.UnPatch()
-		missing, err := StructTextIndexSources(ctx, schema, TextIndexSource{
+		missing, err := StructTextIndexSources(ctx, schema, IndexSource{
 			StorageVersion: storage.StorageV3, Manifest: "manifest",
 			InsertLogs: []*datapb.FieldBinlog{{ChildFields: []int64{201}}},
 		})
@@ -76,7 +183,7 @@ func TestStructTextIndexSources(t *testing.T) {
 			st.Fields[1],
 			{FieldID: 203, Name: "s[native]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int32, ElementNullable: true},
 		}
-		missing, err := StructTextIndexSources(ctx, richSchema, TextIndexSource{
+		missing, err := StructTextIndexSources(ctx, richSchema, IndexSource{
 			StorageVersion: storage.StorageV3, Manifest: "manifest",
 			InsertLogs: []*datapb.FieldBinlog{{ChildFields: []int64{202}}},
 		})
@@ -98,7 +205,7 @@ func TestStructTextIndexSources(t *testing.T) {
 			return [][]int64{{201, 202}, {201, 202}, {201, 202}}, nil
 		}).Build()
 		defer read.UnPatch()
-		missing, err := StructTextIndexSources(ctx, schema, TextIndexSource{
+		missing, err := StructTextIndexSources(ctx, schema, IndexSource{
 			StorageVersion: storage.StorageV2, PluginContext: plugin,
 			InsertLogs: []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogPath: "first.parquet"}, {LogPath: "second.parquet"}, {LogPath: "third.parquet"}}}},
 		})
@@ -112,7 +219,7 @@ func TestStructTextIndexSources(t *testing.T) {
 			return [][]int64{{202}, {202}}, nil
 		}).Build()
 		defer read.UnPatch()
-		missing, err := StructTextIndexSources(ctx, schema, TextIndexSource{
+		missing, err := StructTextIndexSources(ctx, schema, IndexSource{
 			StorageVersion: storage.StorageV2,
 			InsertLogs:     []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogPath: "first.parquet"}, {LogPath: "second.parquet"}}}},
 		})
@@ -127,7 +234,7 @@ func TestStructTextIndexSources(t *testing.T) {
 			return [][]int64{{202}, {201, 202}}, nil
 		}).Build()
 		defer read.UnPatch()
-		missing, err := StructTextIndexSources(ctx, schema, TextIndexSource{
+		missing, err := StructTextIndexSources(ctx, schema, IndexSource{
 			StorageVersion: storage.StorageV2,
 			InsertLogs:     []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogPath: "first.parquet"}, {LogPath: "second.parquet"}}}},
 		})
@@ -140,7 +247,7 @@ func TestStructTextIndexSources(t *testing.T) {
 			return [][]int64{{201, 202}, {202}}, nil
 		}).Build()
 		defer read.UnPatch()
-		missing, err := StructTextIndexSources(ctx, schema, TextIndexSource{
+		missing, err := StructTextIndexSources(ctx, schema, IndexSource{
 			StorageVersion: storage.StorageV2,
 			InsertLogs:     []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogPath: "first.parquet"}, {LogPath: "second.parquet"}}}},
 		})
@@ -153,7 +260,7 @@ func TestStructTextIndexSources(t *testing.T) {
 			return [][]int64{{202}, {202, 105}}, nil
 		}).Build()
 		defer read.UnPatch()
-		missing, err := StructTextIndexSources(ctx, schema, TextIndexSource{
+		missing, err := StructTextIndexSources(ctx, schema, IndexSource{
 			StorageVersion: storage.StorageV2,
 			InsertLogs:     []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogPath: "first.parquet"}, {LogPath: "second.parquet"}}}},
 		})
@@ -175,7 +282,7 @@ func TestStructTextIndexSources(t *testing.T) {
 			return [][]int64{{202}, {202, 301}}, nil
 		}).Build()
 		defer read.UnPatch()
-		missing, err := StructTextIndexSources(ctx, multiStructSchema, TextIndexSource{
+		missing, err := StructTextIndexSources(ctx, multiStructSchema, IndexSource{
 			StorageVersion: storage.StorageV2,
 			InsertLogs:     []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogPath: "first.parquet"}, {LogPath: "second.parquet"}}}},
 		})
@@ -189,7 +296,7 @@ func TestStructTextIndexSources(t *testing.T) {
 				require.Equal(t, []string{"first.parquet", "second.parquet"}, paths)
 				return inventories, nil
 			}).Build()
-			missing, err := StructTextIndexSources(ctx, schema, TextIndexSource{
+			missing, err := StructTextIndexSources(ctx, schema, IndexSource{
 				StorageVersion: storage.StorageV2,
 				InsertLogs:     []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogPath: "first.parquet"}, {LogPath: "second.parquet"}}}},
 			})
@@ -207,7 +314,7 @@ func TestStructTextIndexSources(t *testing.T) {
 				require.Equal(t, []string{"first.parquet", "second.parquet"}, paths)
 				return inventories, nil
 			}).Build()
-			missing, err := StructTextIndexSources(ctx, schema, TextIndexSource{
+			missing, err := StructTextIndexSources(ctx, schema, IndexSource{
 				StorageVersion: storage.StorageV2,
 				InsertLogs:     []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogPath: "first.parquet"}, {LogPath: "second.parquet"}}}},
 			})
@@ -223,7 +330,7 @@ func TestStructTextIndexSources(t *testing.T) {
 			return [][]int64{{201, 201}, {201}}, nil
 		}).Build()
 		defer read.UnPatch()
-		missing, err := StructTextIndexSources(ctx, schema, TextIndexSource{
+		missing, err := StructTextIndexSources(ctx, schema, IndexSource{
 			StorageVersion: storage.StorageV2,
 			InsertLogs:     []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogPath: "first.parquet"}, {LogPath: "second.parquet"}}}},
 		})
@@ -233,7 +340,7 @@ func TestStructTextIndexSources(t *testing.T) {
 		require.Nil(t, missing)
 	})
 	t.Run("no physical inventory is an error", func(t *testing.T) {
-		missing, err := StructTextIndexSources(ctx, schema, TextIndexSource{StorageVersion: storage.StorageV2})
+		missing, err := StructTextIndexSources(ctx, schema, IndexSource{StorageVersion: storage.StorageV2})
 		require.ErrorIs(t, err, merr.ErrDataIntegrity)
 		require.Nil(t, missing)
 	})
@@ -241,7 +348,7 @@ func TestStructTextIndexSources(t *testing.T) {
 		missing, err := StructTextIndexSources(ctx, &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{
 			FieldID: 201, DataType: schemapb.DataType_VarChar,
 			TypeParams: []*commonpb.KeyValuePair{{Key: common.EnableMatchKey, Value: "true"}},
-		}}}, TextIndexSource{})
+		}}}, IndexSource{})
 		require.NoError(t, err)
 		require.Empty(t, missing)
 	})
@@ -249,7 +356,7 @@ func TestStructTextIndexSources(t *testing.T) {
 		singleFieldSchema := &schemapb.CollectionSchema{StructArrayFields: []*schemapb.StructArrayFieldSchema{{
 			FieldID: 200, Name: "s", Fields: []*schemapb.FieldSchema{schema.GetStructArrayFields()[0].GetFields()[0]},
 		}}}
-		inputs, err := StructTextIndexSources(ctx, singleFieldSchema, TextIndexSource{StorageVersion: storage.StorageV3, Manifest: "manifest"})
+		inputs, err := StructTextIndexSources(ctx, singleFieldSchema, IndexSource{StorageVersion: storage.StorageV3, Manifest: "manifest"})
 		require.NoError(t, err)
 		require.Contains(t, inputs, int64(201))
 		require.NotNil(t, inputs[201])
@@ -257,7 +364,7 @@ func TestStructTextIndexSources(t *testing.T) {
 		require.Empty(t, inputs[201].GetCandidateSiblingSchemas())
 	})
 	t.Run("legacy sibling files retain the source paths", func(t *testing.T) {
-		inputs, err := StructTextIndexSources(ctx, schema, TextIndexSource{
+		inputs, err := StructTextIndexSources(ctx, schema, IndexSource{
 			StorageVersion: storage.StorageV1,
 			InsertLogs:     []*datapb.FieldBinlog{{FieldID: 202, Binlogs: []*datapb.Binlog{{LogPath: "source/sibling.parquet"}}}},
 		})
@@ -266,7 +373,7 @@ func TestStructTextIndexSources(t *testing.T) {
 		require.Equal(t, []string{"source/sibling.parquet"}, inputs[201].GetSiblingInsertFiles())
 	})
 	t.Run("a stored sibling without files cannot become an empty struct", func(t *testing.T) {
-		inputs, err := StructTextIndexSources(ctx, schema, TextIndexSource{
+		inputs, err := StructTextIndexSources(ctx, schema, IndexSource{
 			StorageVersion: storage.StorageV1, InsertLogs: []*datapb.FieldBinlog{{FieldID: 202}},
 		})
 		require.ErrorIs(t, err, merr.ErrDataIntegrity)
@@ -279,7 +386,7 @@ func TestStructTextIndexSources(t *testing.T) {
 			FieldID: 203, Name: "s[vec]", DataType: schemapb.DataType_ArrayOfVector, ElementType: schemapb.DataType_FloatVector,
 			TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
 		}, st.Fields[1]}
-		inputs, err := StructTextIndexSources(ctx, schema, TextIndexSource{
+		inputs, err := StructTextIndexSources(ctx, schema, IndexSource{
 			StorageVersion: storage.StorageV2,
 			InsertLogs:     []*datapb.FieldBinlog{{ChildFields: []int64{202, 203}, Binlogs: []*datapb.Binlog{{LogPath: "physical.parquet"}}}},
 		})

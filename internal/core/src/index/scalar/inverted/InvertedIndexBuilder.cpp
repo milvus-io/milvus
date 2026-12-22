@@ -141,6 +141,8 @@ ParseBuildParams(const Config& params,
         ReadDataTypeParam(params, "field_type")
             .value_or(array_builder ? DataType::ARRAY : default_type);
     result.nested = ParseNested(params);
+    result.element_nullable =
+        GetValueFromConfigOrFallback<bool>(params, ELEMENT_NULLABLE, false);
     result.local_dir = ParseString(params, "local_dir");
 
     const auto array_element_type =
@@ -463,7 +465,8 @@ template <typename T>
 void
 InvertedIndexBuilder<T>::AddBatch(const ScalarBuildBatch<T>& batch) {
     const auto n = batch.values.size();
-    if (params_.nested && batch.validity) {
+    const bool ignore_validity = params_.nested && !params_.element_nullable;
+    if (ignore_validity && batch.validity) {
         for (size_t i = 0; i < n; ++i) {
             AssertInfo(batch.validity[i],
                        "nested inverted input uses flattened element "
@@ -472,7 +475,7 @@ InvertedIndexBuilder<T>::AddBatch(const ScalarBuildBatch<T>& batch) {
         }
     }
     CheckAppend(count_, n);
-    if (params_.nested || !batch.validity) {
+    if (ignore_validity || !batch.validity) {
         AddContiguous(
             *engine_, batch.values.data(), n, count_, params_.single_segment);
         count_ += n;
@@ -511,7 +514,7 @@ InvertedIndexBuilder<T>::AddBatch(const ScalarBuildBatch<T>& batch) {
 template <typename T>
 storage::ArtifactPtr
 InvertedIndexBuilder<T>::Build(const ScalarBuildInput<T>& input) && {
-    if (!params_.nested) {
+    if (!params_.nested || params_.element_nullable) {
         null_offsets_.reserve(
             CountNullOffsets(input, null_offsets_.max_size()));
     }

@@ -49,7 +49,7 @@
 #include "common/OpContext.h"
 #include "common/QueryInfo.h"
 #include "common/QueryResult.h"
-#include "common/Tracer.h"
+#include "common/StorageTrace.h"
 #include "common/Types.h"
 #include "common/Utils.h"
 #include "common/common_type_c.h"
@@ -70,7 +70,6 @@
 #include "monitor/scope_metric.h"
 #include "monitor/QueryMetrics.h"
 #include "nlohmann/json.hpp"
-#include "opentelemetry/trace/span.h"
 #include "pb/schema.pb.h"
 #include "pb/segcore.pb.h"
 #include "prometheus/histogram.h"
@@ -645,18 +644,18 @@ SegmentLoad(CTraceContext c_trace,
     try {
         auto segment =
             static_cast<milvus::segcore::SegmentInterface*>(c_segment);
-        auto trace_ctx = milvus::tracer::TraceContext{
-            c_trace.traceID, c_trace.spanID, c_trace.traceFlags};
+        milvus::tracer::StorageTrace trace(
+            "SegCoreLoad", milvus::tracer::CopyTraceContext(c_trace));
 
         if (source) {
             // Create OpContext with cancellation token from source
             auto cancellation_source =
                 static_cast<folly::CancellationSource*>(source);
             milvus::OpContext op_ctx(cancellation_source->getToken());
-            segment->Load(trace_ctx, &op_ctx);
+            segment->Load(trace.Context(), &op_ctx);
         } else {
             // No cancellation source
-            segment->Load(trace_ctx, nullptr);
+            segment->Load(trace.Context(), nullptr);
         }
 
         return milvus::SuccessCStatus();
@@ -672,13 +671,12 @@ AsyncSegmentLoad(CTraceContext c_trace, CSegmentInterface c_segment) {
     auto future = milvus::futures::Future<bool>::async(
         milvus::futures::getLoadCPUExecutor(),
         milvus::futures::ExecutePriority::NORMAL,
-        [c_trace, segment, sequence_id](
-            folly::CancellationToken cancel_token) -> bool* {
-            auto trace_ctx = milvus::tracer::TraceContext{
-                c_trace.traceID, c_trace.spanID, c_trace.traceFlags};
-
+        [parent = milvus::tracer::CopyTraceContext(c_trace),
+         segment,
+         sequence_id](folly::CancellationToken cancel_token) -> bool* {
+            milvus::tracer::StorageTrace trace("SegCoreLoad", parent);
             milvus::OpContext op_ctx(cancel_token, sequence_id);
-            segment->Load(trace_ctx, &op_ctx);
+            segment->Load(trace.Context(), &op_ctx);
 
             return nullptr;
         },
@@ -757,10 +755,11 @@ GetSearchResultValidCount(CSearchResult search_result) {
 // Verifies the plan's external field references against the loaded manifest,
 // after LazyCheckSchema refreshed the segment schema and manifest view.
 // Optionally ignores fields that the current execution path will not access.
-void
+static void
 CheckExternalFieldsInLoadedManifest(
     const milvus::SchemaPtr& schema,
-    milvus::segcore::SegmentInternalInterface* segment,
+    const milvus::segcore::ChunkedSegmentSealedImpl::PublishedSegmentState&
+        state,
     const std::vector<milvus::FieldId>& fields,
     const std::vector<milvus::FieldId>& skipped_fields = {}) {
     if (!schema || !schema->is_external_collection()) {
@@ -783,7 +782,8 @@ CheckExternalFieldsInLoadedManifest(
         // External output may be served through take(), so "ready" here means
         // the loaded manifest contains the storage column. It intentionally
         // does not require field data or index accessibility.
-        if (!segment->HasFieldInLoadedManifest(field_id)) {
+        if (!milvus::segcore::ChunkedSegmentSealedImpl::
+                HasFieldInLoadedManifestFromState(state, field_id)) {
             throw milvus::SegcoreError(
                 milvus::FieldNotLoaded,
                 fmt::format(
@@ -796,37 +796,38 @@ CheckExternalFieldsInLoadedManifest(
     }
 }
 
-std::shared_ptr<milvus::segcore::SegmentReadLease>
-AcquireSegmentReadLease(milvus::segcore::SegmentInterface* segment,
-                        const folly::CancellationToken& cancel_token) {
-    if (segment->type() == SegmentType::Growing) {
-        return nullptr;
-    }
+struct SegmentReadContext {
+    std::shared_ptr<milvus::segcore::SegmentReadLease> lease;
+    milvus::segcore::SegmentReadSnapshotPtr snapshot;
+};
 
-    auto sealed =
-        dynamic_cast<milvus::segcore::ChunkedSegmentSealedImpl*>(segment);
-    AssertInfo(sealed != nullptr,
-               "sealed segment {} does not support request read leases",
-               segment->get_segment_id());
-    return sealed->AcquireReadLease(cancel_token);
-}
-
-void
-ValidateSegmentSchemaCompatibility(
-    milvus::segcore::SegmentInterface* segment,
+// LazyCheckSchema can publish a new state. After it returns, take the lease
+// and pin one snapshot for all physical checks and execution.
+static SegmentReadContext
+AcquireSegmentRead(
+    milvus::segcore::SegmentInternalInterface* segment,
+    const folly::CancellationToken& cancel_token,
     const milvus::SchemaPtr& plan_schema,
-    const std::vector<milvus::FieldId>& access_fields) {
+    const std::vector<milvus::FieldId>& access_fields,
+    const std::vector<milvus::FieldId>& skipped_manifest_fields = {}) {
     if (segment->type() == SegmentType::Growing) {
-        return;
+        return {nullptr, segment->CaptureReadSnapshot()};
     }
 
-    auto sealed =
+    auto* sealed =
         dynamic_cast<milvus::segcore::ChunkedSegmentSealedImpl*>(segment);
     AssertInfo(sealed != nullptr,
                "sealed segment {} does not support schema validation",
                segment->get_segment_id());
-    sealed->ValidateSchemaCompatibility(plan_schema);
-    sealed->ValidateLogicalFields(access_fields);
+    auto lease = sealed->AcquireReadLease(cancel_token);
+    auto snapshot = sealed->CaptureReadSnapshot();
+    auto state = sealed->ToPublishedState(snapshot);
+    AssertInfo(state != nullptr, "sealed read requires a read snapshot");
+    sealed->ValidateSchemaCompatibilityFromState(*state, plan_schema);
+    sealed->ValidateLogicalFieldsFromState(*state, access_fields);
+    CheckExternalFieldsInLoadedManifest(
+        plan_schema, *state, access_fields, skipped_manifest_fields);
+    return {std::move(lease), std::move(snapshot)};
 }
 
 //////////////////////////////    public C API wrappers    //////////////////////////////
@@ -849,7 +850,7 @@ AsyncSearch(CTraceContext c_trace,
     auto future = milvus::futures::Future<milvus::SearchResult>::async(
         milvus::futures::getSearchCPUExecutor(),
         milvus::futures::ExecutePriority::HIGH,
-        [c_trace,
+        [parent = milvus::tracer::CopyTraceContext(c_trace),
          segment,
          plan,
          phg_ptr,
@@ -859,11 +860,7 @@ AsyncSearch(CTraceContext c_trace,
          entity_ttl_physical_time_us,
          filter_only,
          enable_expr_cache](folly::CancellationToken cancel_token) {
-            milvus::tracer::TraceContext trace_ctx{
-                c_trace.traceID, c_trace.spanID, c_trace.traceFlags};
-
-            auto span = milvus::tracer::StartSpan("SegCoreSearch", &trace_ctx);
-            milvus::tracer::SetRootSpan(span);
+            milvus::tracer::StorageTrace trace("SegCoreSearch", parent);
             AssertInfo(phg_ptr != nullptr && !phg_ptr->empty(),
                        "search requires non-empty placeholder group");
             const int64_t num_queries = milvus::query::GetNumOfQueries(phg_ptr);
@@ -875,9 +872,6 @@ AsyncSearch(CTraceContext c_trace,
             milvus::OpContext op_ctx(cancel_token);
             op_ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
             segment->LazyCheckSchema(plan->schema_, &op_ctx);
-            auto read_lease = AcquireSegmentReadLease(segment, cancel_token);
-            ValidateSegmentSchemaCompatibility(
-                segment, plan->schema_, plan->access_entries_);
             auto internal_segment =
                 static_cast<milvus::segcore::SegmentInternalInterface*>(
                     segment);
@@ -888,33 +882,42 @@ AsyncSearch(CTraceContext c_trace,
                     skipped_manifest_fields.push_back(field_id);
                 }
             }
-            CheckExternalFieldsInLoadedManifest(plan->schema_,
-                                                internal_segment,
-                                                plan->access_entries_,
-                                                skipped_manifest_fields);
+            auto [read_lease, snapshot] =
+                AcquireSegmentRead(internal_segment,
+                                   cancel_token,
+                                   plan->schema_,
+                                   plan->access_entries_,
+                                   skipped_manifest_fields);
             prepare_timer.End();
             std::unique_ptr<milvus::SearchResult> search_result;
-            if (!filter_only &&
-                !internal_segment->FieldAccessible(target_vector_field_id)) {
+            if (!filter_only && !internal_segment->FieldAccessible(
+                                    target_vector_field_id, snapshot)) {
                 search_result = std::make_unique<milvus::SearchResult>();
                 search_result->total_nq_ = num_queries;
                 search_result->unity_topK_ = 0;
                 search_result->total_data_cnt_ = 0;
                 search_result->segment_ = internal_segment;
+                search_result->read_snapshot_ = snapshot;
             } else {
                 milvus::monitor::QueryStageTimer search_timer(
                     milvus::monitor::QueryStage::SearchExecute);
-                search_result = segment->Search(plan,
-                                                phg_ptr,
-                                                timestamp,
-                                                cancel_token,
-                                                consistency_level,
-                                                collection_ttl,
-                                                entity_ttl_physical_time_us,
-                                                filter_only,
-                                                enable_expr_cache,
-                                                span,
-                                                &trace_ctx);
+                // Knowhere treats non-null IDs as present, even the zero IDs
+                // used by StorageTrace to mask an inherited parent.
+                const auto* trace_ctx =
+                    parent.HasValue() ? &trace.Context() : nullptr;
+                search_result = internal_segment->SearchWithSnapshot(
+                    snapshot,
+                    plan,
+                    phg_ptr,
+                    timestamp,
+                    cancel_token,
+                    consistency_level,
+                    collection_ttl,
+                    entity_ttl_physical_time_us,
+                    filter_only,
+                    enable_expr_cache,
+                    trace.Span(),
+                    trace_ctx);
             }
             search_result->read_lease_ = std::move(read_lease);
             if (!filter_only &&
@@ -924,8 +927,6 @@ AsyncSearch(CTraceContext c_trace,
                     dis *= -1;
                 }
             }
-            span->End();
-            milvus::tracer::CloseRootSpan();
 
             return search_result.release();
         });
@@ -974,7 +975,7 @@ AsyncRetrieve(CTraceContext c_trace,
     auto future = milvus::futures::Future<CRetrieveResult>::async(
         milvus::futures::getSearchCPUExecutor(),
         milvus::futures::ExecutePriority::HIGH,
-        [c_trace,
+        [parent = milvus::tracer::CopyTraceContext(c_trace),
          segment,
          plan,
          timestamp,
@@ -983,33 +984,32 @@ AsyncRetrieve(CTraceContext c_trace,
          consistency_level,
          collection_ttl,
          entity_ttl_physical_time_us](folly::CancellationToken cancel_token) {
-            auto trace_ctx = milvus::tracer::TraceContext{
-                c_trace.traceID, c_trace.spanID, c_trace.traceFlags};
-            milvus::tracer::AutoSpan span("SegCoreRetrieve", &trace_ctx, true);
+            milvus::tracer::StorageTrace trace("SegCoreRetrieve", parent);
 
             milvus::OpContext op_ctx(cancel_token);
             op_ctx.runtime_load_priority =
                 milvus::proto::common::LoadPriority::HIGH;
             segment->LazyCheckSchema(plan->schema_, &op_ctx);
-            auto read_lease = AcquireSegmentReadLease(segment, cancel_token);
-            ValidateSegmentSchemaCompatibility(
-                segment, plan->schema_, plan->access_entries_);
             auto internal_segment =
                 static_cast<milvus::segcore::SegmentInternalInterface*>(
                     segment);
-            CheckExternalFieldsInLoadedManifest(
-                plan->schema_, internal_segment, plan->access_entries_);
+            auto [read_lease, snapshot] =
+                AcquireSegmentRead(internal_segment,
+                                   cancel_token,
+                                   plan->schema_,
+                                   plan->access_entries_);
 
-            auto retrieve_result =
-                segment->Retrieve(&trace_ctx,
-                                  plan,
-                                  timestamp,
-                                  limit_size,
-                                  ignore_non_pk,
-                                  cancel_token,
-                                  consistency_level,
-                                  collection_ttl,
-                                  entity_ttl_physical_time_us);
+            auto retrieve_result = internal_segment->RetrieveWithSnapshot(
+                snapshot,
+                &trace.Context(),
+                plan,
+                timestamp,
+                limit_size,
+                ignore_non_pk,
+                cancel_token,
+                consistency_level,
+                collection_ttl,
+                entity_ttl_physical_time_us);
 
             auto c_result = CreateLeakedCRetrieveResultFromProto(
                 std::move(retrieve_result));
@@ -1553,7 +1553,7 @@ AsyncRetrieveAsArrow(CTraceContext c_trace,
     auto future = milvus::futures::Future<CRetrieveArrowResult>::async(
         milvus::futures::getSearchCPUExecutor(),
         milvus::futures::ExecutePriority::HIGH,
-        [c_trace,
+        [parent = milvus::tracer::CopyTraceContext(c_trace),
          segment,
          plan,
          timestamp,
@@ -1561,36 +1561,35 @@ AsyncRetrieveAsArrow(CTraceContext c_trace,
          consistency_level,
          collection_ttl,
          entity_ttl_physical_time_us](folly::CancellationToken cancel_token) {
-            auto trace_ctx = milvus::tracer::TraceContext{
-                c_trace.traceID, c_trace.spanID, c_trace.traceFlags};
-            milvus::tracer::AutoSpan span(
-                "SegCoreRetrieveAsArrow", &trace_ctx, true);
+            milvus::tracer::StorageTrace trace("SegCoreRetrieveAsArrow",
+                                               parent);
 
             milvus::OpContext op_ctx(cancel_token);
             op_ctx.runtime_load_priority =
                 milvus::proto::common::LoadPriority::HIGH;
             segment->LazyCheckSchema(plan->schema_, &op_ctx);
-            auto read_lease = AcquireSegmentReadLease(segment, cancel_token);
-            ValidateSegmentSchemaCompatibility(
-                segment, plan->schema_, plan->access_entries_);
             auto internal_segment =
                 static_cast<milvus::segcore::SegmentInternalInterface*>(
                     segment);
-            CheckExternalFieldsInLoadedManifest(
-                plan->schema_, internal_segment, plan->access_entries_);
+            auto [read_lease, snapshot] =
+                AcquireSegmentRead(internal_segment,
+                                   cancel_token,
+                                   plan->schema_,
+                                   plan->access_entries_);
 
             // Ordinary Arrow retrieval needs user columns. Candidate mode
             // ignores this flag and returns only offsets and scalar stats.
-            auto results =
-                internal_segment->Retrieve(&trace_ctx,
-                                           plan,
-                                           timestamp,
-                                           limit_size,
-                                           /*ignore_non_pk=*/false,
-                                           cancel_token,
-                                           consistency_level,
-                                           collection_ttl,
-                                           entity_ttl_physical_time_us);
+            auto results = internal_segment->RetrieveWithSnapshot(
+                snapshot,
+                &trace.Context(),
+                plan,
+                timestamp,
+                limit_size,
+                /*ignore_non_pk=*/false,
+                cancel_token,
+                consistency_level,
+                collection_ttl,
+                entity_ttl_physical_time_us);
 
             if (plan->mode_ == milvus::query::RetrieveMode::Candidates) {
                 return ExportQueryScanResult(std::move(results), plan, false);
@@ -1744,37 +1743,44 @@ AsyncRetrieveByOffsetsImpl(CTraceContext c_trace,
     auto future = milvus::futures::Future<Result>::async(
         milvus::futures::getSearchCPUExecutor(),
         milvus::futures::ExecutePriority::HIGH,
-        [c_trace, segment, plan, offsets, len, identity_take_allowed](
-            folly::CancellationToken cancel_token) {
-            auto trace_ctx = milvus::tracer::TraceContext{
-                c_trace.traceID, c_trace.spanID, c_trace.traceFlags};
-            milvus::tracer::AutoSpan span(
-                "SegCoreRetrieveByOffsets", &trace_ctx, true);
+        [parent = milvus::tracer::CopyTraceContext(c_trace),
+         segment,
+         plan,
+         offsets,
+         len,
+         identity_take_allowed](folly::CancellationToken cancel_token) {
+            milvus::tracer::StorageTrace trace("SegCoreRetrieveByOffsets",
+                                               parent);
 
             milvus::OpContext op_ctx(cancel_token);
             op_ctx.runtime_load_priority =
                 milvus::proto::common::LoadPriority::HIGH;
             segment->LazyCheckSchema(plan->schema_, &op_ctx);
-            auto read_lease = AcquireSegmentReadLease(segment, cancel_token);
-            ValidateSegmentSchemaCompatibility(
-                segment, plan->schema_, plan->access_entries_);
             auto internal_segment =
                 static_cast<milvus::segcore::SegmentInternalInterface*>(
                     segment);
-            CheckExternalFieldsInLoadedManifest(
-                plan->schema_, internal_segment, plan->access_entries_);
+            auto [read_lease, snapshot] =
+                AcquireSegmentRead(internal_segment,
+                                   cancel_token,
+                                   plan->schema_,
+                                   plan->access_entries_);
 
             auto retrieve_result =
                 identities_only
-                    ? internal_segment->RetrieveIdentitiesByOffsets(
-                          &trace_ctx,
+                    ? internal_segment->RetrieveIdentitiesByOffsetsWithSnapshot(
+                          snapshot,
+                          &trace.Context(),
                           plan,
                           offsets,
                           len,
                           identity_take_allowed,
                           cancel_token)
-                    : segment->Retrieve(
-                          &trace_ctx, plan, offsets, len, cancel_token);
+                    : internal_segment->RetrieveWithSnapshot(snapshot,
+                                                             &trace.Context(),
+                                                             plan,
+                                                             offsets,
+                                                             len,
+                                                             cancel_token);
 
             if constexpr (identities_only) {
                 return ExportQueryScanResult(

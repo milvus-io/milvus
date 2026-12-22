@@ -65,21 +65,17 @@ type WriteGuard interface {
 }
 
 // PKIndexTarget binds one vchannel's primary key index decider to its PK type.
-//
-// TODO(#54365): Remove PKIndexTarget and PKIndexLookup once RecoveryStorage
-// owns and exposes per-vchannel primary key index lookup directly.
 type PKIndexTarget struct {
 	Decider    dedup.Decider
 	PKDataType schemapb.DataType
 }
 
 // PKIndexLookup resolves the active primary key index target for a vchannel.
-// When nil on InterceptorBuildParam, primary key index write-path admission is disabled.
-//
-// TODO(#54365): Remove once RecoveryStorage exposes per-vchannel primary key
-// index lookup directly on InterceptorBuildParam.RecoveryStorage.
+// When nil on InterceptorBuildParam, primary key index write-path admission is
+// disabled. In production the WAL opener adapts RecoverySnapshot.PKIndex (owned
+// by RecoveryStorage) into this interface.
 type PKIndexLookup interface {
-	Lookup(vchannel string) (PKIndexTarget, bool)
+	Lookup(vchannel string) (PKIndexTarget, bool, error)
 }
 
 // MessageRowLock coordinates writes before their visibility timestamp is

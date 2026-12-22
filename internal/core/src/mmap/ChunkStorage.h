@@ -414,10 +414,11 @@ class ChunkStorage : public ColumnInterface, public FieldChunkMetricsProvider {
     }
 
  protected:
-    void
-    InitGetter(OpContext* ctx,
-               GetterPinPolicy policy,
-               AnyGetter getter) const override;
+    ChunkReadMode
+    GetChunkReadMode(TargetType target) const override;
+
+    RowRange
+    GetChunkRowRange(OpContext* ctx, int64_t row) const override;
 
     virtual std::optional<DataType>
     GetDefaultScanDataType() const {
@@ -501,11 +502,6 @@ class ChunkStorage : public ColumnInterface, public FieldChunkMetricsProvider {
         }
         return std::make_pair(std::move(cids), std::move(offsets_in_chunk));
     }
-
- private:
-    template <typename T>
-    Getter<T>
-    MakeGetter(OpContext* ctx, GetterPinPolicy policy) const;
 };
 
 }  // namespace milvus

@@ -17,7 +17,6 @@
 package chain
 
 import (
-	"bytes"
 	"strconv"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -150,7 +149,7 @@ func importPlannedFieldData(
 		}
 
 		if first.DataType == schemapb.DataType_JSON {
-			if err := projectJSONFieldData(builder, fieldData, group.Inputs, offsets, alloc); err != nil {
+			if err := projectJSONFieldData(builder, fieldData, group.Inputs, offsets, alloc, nil); err != nil {
 				return err
 			}
 		} else {
@@ -222,16 +221,21 @@ func projectJSONFieldData(
 	inputs []ResolvedChainInput,
 	offsets []int64,
 	alloc memory.Allocator,
+	onDocument func(any) error,
 ) error {
 	totalRows := offsets[len(offsets)-1]
-	jsonData, err := getScalarJSONData(fieldData, inputs[0].FieldName)
+	fieldName := fieldData.GetFieldName()
+	if len(inputs) > 0 {
+		fieldName = inputs[0].FieldName
+	}
+	jsonData, err := getScalarJSONData(fieldData, fieldName)
 	if err != nil {
 		return err
 	}
 	if int64(len(jsonData)) < totalRows {
 		return merr.WrapErrServiceInternalMsg(
 			"field %s: JSON data length (%d) is less than totalRows (%d)",
-			inputs[0].FieldName, len(jsonData), totalRows)
+			fieldName, len(jsonData), totalRows)
 	}
 
 	validData := typeutil.GetFieldDataValidData(fieldData)
@@ -239,7 +243,7 @@ func projectJSONFieldData(
 	if nullableRoot && int64(len(validData)) < totalRows {
 		return merr.WrapErrServiceInternalMsg(
 			"field %s: validData length (%d) is less than totalRows (%d)",
-			inputs[0].FieldName, len(validData), totalRows)
+			fieldName, len(validData), totalRows)
 	}
 
 	writers := make([]jsonProjectionWriter, len(inputs))
@@ -271,9 +275,14 @@ func projectJSONFieldData(
 			document, err := decodeJSONDocument(jsonData[row])
 			if err != nil {
 				return merr.WrapErrDataIntegrity(
-					err, "function chain source field %q contains invalid JSON at row %d", inputs[0].FieldName, row)
+					err, "function chain source field %q contains invalid JSON at row %d", fieldName, row)
 			}
 
+			if onDocument != nil {
+				if err := onDocument(document); err != nil {
+					return err
+				}
+			}
 			for inputIdx, input := range inputs {
 				writers[inputIdx].append(lookupJSONPath(document, input.NestedPath))
 			}
@@ -309,10 +318,8 @@ func getScalarJSONData(fieldData *schemapb.FieldData, fieldName string) ([][]byt
 }
 
 func decodeJSONDocument(raw []byte) (any, error) {
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
 	var document any
-	if err := decoder.Decode(&document); err != nil {
+	if err := json.UnmarshalUseNumber(raw, &document); err != nil {
 		return nil, err
 	}
 	return document, nil

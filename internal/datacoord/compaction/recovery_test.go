@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	globaltask "github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -166,7 +167,7 @@ func TestLoadMetaPreservesTasksOnRecoveryError(t *testing.T) {
 	for _, failure := range []error{merr.WrapErrDataIntegrityMsg("conflicting lineage"), merr.WrapErrServiceUnavailableMsg("retry"), context.DeadlineExceeded} {
 		t.Run(failure.Error(), func(t *testing.T) {
 			mt := ctask.NewMockCompactionMeta(t)
-			catalog := mocks.NewDataCoordCatalog(t)
+			catalog := mocks.NewGenericCatalog(t)
 			taskMeta := ctask.NewCompactionTaskMetaOverCatalog(catalog)
 			plan := &datapb.CompactionTask{
 				PlanID: 10, Type: datapb.CompactionType_MixCompaction,
@@ -185,7 +186,7 @@ func TestLoadMetaPreservesTasksOnRecoveryError(t *testing.T) {
 
 func TestLoadMetaDiscardsObsoletePlan(t *testing.T) {
 	mt := ctask.NewMockCompactionMeta(t)
-	catalog := mocks.NewDataCoordCatalog(t)
+	catalog := mocks.NewGenericCatalog(t)
 	taskMeta := ctask.NewCompactionTaskMetaOverCatalog(catalog)
 	plan := &datapb.CompactionTask{
 		PlanID: 10, Type: datapb.CompactionType_MixCompaction,
@@ -195,7 +196,7 @@ func TestLoadMetaDiscardsObsoletePlan(t *testing.T) {
 	mt.EXPECT().GetCompactionChangeGroup(mock.Anything).Return(nil, nil).Once()
 	mt.EXPECT().ValidateSegmentStateBeforeCompleteCompactionMutation(mock.Anything).Return(merr.WrapErrSegmentNotFound(1)).Once()
 	dropped := make(chan struct{})
-	catalog.EXPECT().DropCompactionTask(mock.Anything, mock.Anything).Run(func(context.Context, *datapb.CompactionTask) { close(dropped) }).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.CompactionTaskType)).Run(mocks.RunSaved(func(context.Context, *datapb.CompactionTask) { close(dropped) })).Return(nil).Once()
 	inspector := &Inspector{meta: mt, compactionTaskMeta: taskMeta, stopCh: make(chan struct{})}
 	defer inspector.Stop()
 	require.NoError(t, inspector.LoadMeta())
@@ -277,12 +278,12 @@ func TestLoadMeta_DispatchedObsoleteTaskTrackedUntilDropWithoutUnlockingSegments
 			// SetSegmentsCompacting MUST NOT be called when cleaning ownsSegmentLocks=false task,
 			// so active tasks owning those segments are never unlocked prematurely.
 
-			catalog := mocks.NewDataCoordCatalog(t)
+			catalog := mocks.NewGenericCatalog(t)
 			var lastSaved *datapb.CompactionTask
-			catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, ct *datapb.CompactionTask) error {
+			catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).RunAndReturn(mocks.OnSaved(func(_ context.Context, ct *datapb.CompactionTask) error {
 				lastSaved = proto.Clone(ct).(*datapb.CompactionTask)
 				return nil
-			}).Maybe()
+			})).Maybe()
 			taskMeta := ctask.NewCompactionTaskMetaOverCatalog(catalog)
 			plan := &datapb.CompactionTask{
 				PlanID:        701,
@@ -348,8 +349,8 @@ func TestLoadMeta_UndispatchedCanceledTaskDoesNotResurrect(t *testing.T) {
 	mt.EXPECT().GetCompactionChangeGroup(mock.Anything).Return(nil, nil).Maybe()
 	mt.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, false).Return().Twice()
 
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Maybe()
 	taskMeta := ctask.NewCompactionTaskMetaOverCatalog(catalog)
 
 	queuedProto := &datapb.CompactionTask{
@@ -450,7 +451,7 @@ func TestLoadMeta_IndependentCatalogReload_AllDispatchedStates(t *testing.T) {
 			// Process 1: Persist task state with valid PreAllocatedSegmentIDs
 			// (avoiding CompactionTaskMeta.reloadFromKV's legacy nil-range rewrite)
 			// and simulate abrupt crash.
-			cat1 := datacoord.NewCatalog(kv, "", "")
+			cat1 := datacoord.NewCatalog(kv, "")
 			tm1, err := ctask.NewCompactionTaskMeta(ctx, cat1)
 			require.NoError(t, err)
 			require.NoError(t, tm1.SaveCompactionTask(ctx, &datapb.CompactionTask{
@@ -465,7 +466,7 @@ func TestLoadMeta_IndependentCatalogReload_AllDispatchedStates(t *testing.T) {
 			}))
 
 			// Process 2: Independent catalog reload from the same persistent KV.
-			cat2 := datacoord.NewCatalog(kv, "", "")
+			cat2 := datacoord.NewCatalog(kv, "")
 			tm2, err := ctask.NewCompactionTaskMeta(ctx, cat2)
 			require.NoError(t, err)
 			beforeLoad := tm2.GetCompactionTasksByTriggerID(1)
@@ -526,7 +527,7 @@ func TestLoadMeta_IndependentCatalogReload_AllDispatchedStates(t *testing.T) {
 			inspector.cleanFailedTasks()
 
 			// Process 3: Reload catalog again -> persisted as cleaned with cleared NodeID and preserved TerminalState!
-			cat3 := datacoord.NewCatalog(kv, "", "")
+			cat3 := datacoord.NewCatalog(kv, "")
 			tm3, err := ctask.NewCompactionTaskMeta(ctx, cat3)
 			require.NoError(t, err)
 			reloaded := tm3.GetCompactionTasksByTriggerID(1)
@@ -553,7 +554,7 @@ func TestLoadMeta_IndependentCatalogReload_NormalClaimableRestorePendingDrop(t *
 			planID := int64(950 + state)
 			const nodeID int64 = 4
 
-			cat1 := datacoord.NewCatalog(kv, "", "")
+			cat1 := datacoord.NewCatalog(kv, "")
 			tm1, err := ctask.NewCompactionTaskMeta(ctx, cat1)
 			require.NoError(t, err)
 			require.NoError(t, tm1.SaveCompactionTask(ctx, &datapb.CompactionTask{
@@ -568,7 +569,7 @@ func TestLoadMeta_IndependentCatalogReload_NormalClaimableRestorePendingDrop(t *
 				PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 2000, End: 2010},
 			}))
 
-			cat2 := datacoord.NewCatalog(kv, "", "")
+			cat2 := datacoord.NewCatalog(kv, "")
 			tm2, err := ctask.NewCompactionTaskMeta(ctx, cat2)
 			require.NoError(t, err)
 			beforeLoad := tm2.GetCompactionTasksByTriggerID(2)
@@ -640,7 +641,7 @@ func TestLoadMeta_IndependentCatalogReload_NormalClaimableRestorePendingDrop(t *
 			inspector.cleanFailedTasks()
 			require.Equal(t, int32(1), unlockCount.Load(), "segment locks must be released strictly once in Clean()")
 
-			cat3 := datacoord.NewCatalog(kv, "", "")
+			cat3 := datacoord.NewCatalog(kv, "")
 			tm3, err := ctask.NewCompactionTaskMeta(ctx, cat3)
 			require.NoError(t, err)
 			reloaded := tm3.GetCompactionTasksByTriggerID(2)
@@ -661,7 +662,7 @@ func TestLoadMeta_IndependentCatalogReload_NormalClaimableRestorePendingDrop(t *
 			planID := int64(960 + state)
 			const nodeID int64 = 5
 
-			cat1 := datacoord.NewCatalog(kv, "", "")
+			cat1 := datacoord.NewCatalog(kv, "")
 			tm1, err := ctask.NewCompactionTaskMeta(ctx, cat1)
 			require.NoError(t, err)
 			require.NoError(t, tm1.SaveCompactionTask(ctx, &datapb.CompactionTask{
@@ -675,7 +676,7 @@ func TestLoadMeta_IndependentCatalogReload_NormalClaimableRestorePendingDrop(t *
 				PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 3000, End: 3010},
 			}))
 
-			cat2 := datacoord.NewCatalog(kv, "", "")
+			cat2 := datacoord.NewCatalog(kv, "")
 			tm2, err := ctask.NewCompactionTaskMeta(ctx, cat2)
 			require.NoError(t, err)
 			beforeLoad := tm2.GetCompactionTasksByTriggerID(3)
@@ -752,7 +753,7 @@ func TestLoadMeta_IndependentCatalogReload_NormalClaimableRestorePendingDrop(t *
 			inspector.cleanFailedTasks()
 			require.Equal(t, int32(1), unlockCount.Load(), "segments must be unlocked strictly once during Clean()")
 
-			cat3 := datacoord.NewCatalog(kv, "", "")
+			cat3 := datacoord.NewCatalog(kv, "")
 			tm3, err := ctask.NewCompactionTaskMeta(ctx, cat3)
 			require.NoError(t, err)
 			reloaded := tm3.GetCompactionTasksByTriggerID(3)
@@ -773,7 +774,7 @@ func TestLoadMeta_IndependentCatalogReload_NormalClaimableRestorePendingDrop(t *
 			planID := int64(980 + state)
 			const nodeID int64 = 6
 
-			cat1 := datacoord.NewCatalog(kv, "", "")
+			cat1 := datacoord.NewCatalog(kv, "")
 			tm1, err := ctask.NewCompactionTaskMeta(ctx, cat1)
 			require.NoError(t, err)
 			require.NoError(t, tm1.SaveCompactionTask(ctx, &datapb.CompactionTask{
@@ -787,7 +788,7 @@ func TestLoadMeta_IndependentCatalogReload_NormalClaimableRestorePendingDrop(t *
 				PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 4000, End: 4010},
 			}))
 
-			cat2 := datacoord.NewCatalog(kv, "", "")
+			cat2 := datacoord.NewCatalog(kv, "")
 			tm2, err := ctask.NewCompactionTaskMeta(ctx, cat2)
 			require.NoError(t, err)
 			beforeLoad := tm2.GetCompactionTasksByTriggerID(4)
@@ -832,7 +833,7 @@ func TestLoadMeta_IndependentCatalogReload_NormalClaimableRestorePendingDrop(t *
 				return !remover.HasTask(planID)
 			}, 5*time.Second, 5*time.Millisecond)
 
-			cat3 := datacoord.NewCatalog(kv, "", "")
+			cat3 := datacoord.NewCatalog(kv, "")
 			tm3, err := ctask.NewCompactionTaskMeta(ctx, cat3)
 			require.NoError(t, err)
 			reloaded := tm3.GetCompactionTasksByTriggerID(4)
@@ -885,7 +886,7 @@ func TestLoadMeta_IndependentCatalogReload_PublishedNonClusteringPreservesComple
 				kv := meta.NewMetaMemoryKV()
 				const nodeID int64 = 9
 
-				cat1 := datacoord.NewCatalog(kv, "", "")
+				cat1 := datacoord.NewCatalog(kv, "")
 				tm1, err := ctask.NewCompactionTaskMeta(ctx, cat1)
 				require.NoError(t, err)
 				require.NoError(t, tm1.SaveCompactionTask(ctx, &datapb.CompactionTask{
@@ -899,7 +900,7 @@ func TestLoadMeta_IndependentCatalogReload_PublishedNonClusteringPreservesComple
 					PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 5000, End: 5010},
 				}))
 
-				cat2 := datacoord.NewCatalog(kv, "", "")
+				cat2 := datacoord.NewCatalog(kv, "")
 				tm2, err := ctask.NewCompactionTaskMeta(ctx, cat2)
 				require.NoError(t, err)
 				beforeLoad := tm2.GetCompactionTasksByTriggerID(5)
@@ -946,7 +947,7 @@ func TestLoadMeta_IndependentCatalogReload_PublishedNonClusteringPreservesComple
 				inspector.checkCanceledTasks()
 				inspector.cleanFailedTasks()
 
-				cat3 := datacoord.NewCatalog(kv, "", "")
+				cat3 := datacoord.NewCatalog(kv, "")
 				tm3, err := ctask.NewCompactionTaskMeta(ctx, cat3)
 				require.NoError(t, err)
 				reloaded := tm3.GetCompactionTasksByTriggerID(5)

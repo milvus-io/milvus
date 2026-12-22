@@ -1,6 +1,29 @@
 # Query usage metering
 
-AgentBase uses a distribution-installed reporter to record one `bytes` value at Proxy for each successful Query RPC, including a QueryIterator page. The external Query response keeps its existing format.
+Proxy can expose logical byte counters independently of a distribution-installed request usage reporter. Each successful Query RPC, including a QueryIterator page, contributes separately. The external Query response keeps its existing format.
+
+## Enabling byte metrics
+
+Set the following refreshable option on every Proxy that serves the workload.
+
+```yaml
+proxy:
+  enableByteUsageMetrics: true
+```
+
+| Setting | Request usage reporter | Byte counters | Callback |
+| --- | --- | --- | --- |
+| `false` (default) | Absent | Off | Ordinary hook |
+| `true` | Absent | On | Ordinary hook |
+| Either | Installed | On | Dedicated reporter |
+
+Proxy selects the mode once per RPC, including all retries. The ordinary hook keeps its existing arguments, invocation sites and client cost. In particular, a Search fallback can complete multiple tasks and invoke the ordinary hook for each. Proxy adds the final returned bytes once. Installing a reporter still enables metering with either setting and produces a single dedicated report on success. The counters use measured bytes independently of the hook's return value. Setting the option back to `false` disables independent collection for new requests, leaving any installed reporter active.
+
+Read metering requires QueryView, including for mutation lookups. Check worker support and column size coverage before enabling it. Missing worker usage or unknown planned column sizes can fail reads and dependent writes, including on older segments. Metered reads bypass Streaming Reduce and use batch reduction, which can change replica selection, memory use and latency. Measurement also adds column accounting and logical value sizing work. The default keeps these costs and compatibility risks opt-in for deployments without a reporter.
+
+The counters follow successful Proxy calls. Each successful Search child in ExecuteDQL contributes when it finishes, even if the batch later fails or is canceled. Separate client retries that succeed count separately, including idempotent write retries. These process-local counters do not track unique WAL commits or compute prices.
+
+## Query
 
 | Contribution | Measurement |
 | --- | --- |
@@ -12,9 +35,9 @@ AgentBase uses a distribution-installed reporter to record one `bytes` value at 
 
 Filtering, MVCC and the number of groups do not reduce the planned column sizes.
 
-AgentBase read metering applies to QueryView. Query and Search workers count column references on the request's pinned segment handles before submitting segment scans. When requests share a segment scan, each Search still uses its own column sizes and effective NQ.
+Read metering applies to QueryView. Query and Search workers count column references on the request's pinned segment handles before submitting segment scans. When requests share a segment scan, each Search still uses its own column sizes and effective NQ.
 
-For a managed sealed Storage V3 segment, QueryNode sums each column's `column_uncompressed_sizes` entries across the files of the loaded manifest. The entries must cover the segment's row count. QueryNode retains these bytes with the read state, so in-flight requests keep the sizes for their revision after a reload. The storage writer measures the physical column's uncompressed Arrow buffers, including offsets and validity buffers. For external TEXT values, the current manifest counts the encoded references in the main data file. A future manifest change will define how to account for the text bodies. [Storage manifest format](https://github.com/milvus-io/milvus-storage/pull/871)
+For a managed sealed Storage V3 segment, QueryNode sums each column's `column_uncompressed_sizes` entries across the files of the loaded manifest. The entries must cover the segment's row count. QueryNode retains these bytes with the read state, so in-flight requests keep the sizes for their revision after a reload. The storage writer measures the physical column's uncompressed Arrow buffers, including offsets and validity buffers. For TEXT columns with external LOB files, QueryNode adds each unique LOB file's `total_bytes` (cumulative uncompressed Arrow buffer bytes recorded by the LOB writer) directly to the main data file's `column_uncompressed_sizes`. Under `REUSE_ALL` compaction, reused LOB files retain their full `total_bytes` (even when `valid_rows < total_rows`) until a `REWRITE_ALL` compaction rewrites them. All-inline TEXT columns without LOB files use the main data file size alone. Older manifests whose non-empty LOB files lack `total_bytes` (`total_rows > 0` and `total_bytes == 0`) fail closed for metered reads of that column. [Storage manifest format](https://github.com/milvus-io/milvus-storage/pull/871), [LOB total_bytes metadata](https://github.com/milvus-io/milvus-storage/pull/886)
 
 DataCoord uses its existing per-field payload counters in segment metadata to estimate task memory, including external TEXT bodies. QueryView load requests omit those counters.
 
@@ -36,13 +59,13 @@ Each sub-search follows the Search column rules using its own effective NQ. Prox
 
 The internal lookup counts the planned predicate columns for every selected segment, including when no rows match. A primary-key delete that can build its mutation directly has no query read. Internal lookup rows do not go to the client and contribute no returned-value bytes.
 
-A successful Delete reports the lookup `bytes` and the logical `write_bytes` of its delete keys under `msg_type=delete` on `milvus_proxy_report_value`. A direct delete uses the supplied keys. A filter delete uses the keys from the completed lookup sent for deletion. No matches yield zero write bytes. INT64 keys count as eight bytes each, and VARCHAR keys count their UTF-8 bytes.
+A successful metered Delete contributes lookup reads and the logical write bytes of its delete keys under `msg_type=delete`. A direct delete uses the supplied keys. A filter delete uses the keys from the completed lookup sent for deletion. No matches yield zero write bytes. INT64 keys count as eight bytes each, and VARCHAR keys count their UTF-8 bytes.
 
 ## Partial Upsert
 
 The lookup counts the entire primary-key column in each selected segment. Proxy adds the logical bytes of all old fields returned by the internal Query, including any fields the request replaces. Zero matches contribute zero returned bytes. A `WriteCondition` also adds the whole source column used in the version comparison.
 
-Proxy accumulates successful lookup stages across retries. On a successful Upsert, it reports one read `bytes` value under `msg_type=upsert` on `milvus_proxy_report_value`. The same report includes `write_bytes`, the sum of the original request field values and the primary keys committed as deletes. Fields inherited from the lookup and generated values add no write bytes. A partial Upsert counts the original request payload once, and a channel retry adds delete bytes only when it commits.
+Proxy accumulates successful lookup stages across retries. On a successful metered Upsert, it records the lookup bytes under `msg_type=upsert`. Write bytes are the sum of the original request field values and the primary keys committed as deletes. Fields inherited from the lookup and generated values add no write bytes. A partial Upsert counts the original request payload once, and a channel retry adds delete bytes only when it commits.
 
 ## Full AutoID Upsert
 
@@ -50,7 +73,7 @@ The existence lookup counts the entire primary-key column in every selected segm
 
 ## Insert
 
-Proxy measures the logical bytes of the client-supplied field values, including vectors and dynamic fields, before materializing the write. Generated IDs, field defaults, and function results add no write bytes. A successful Insert submits `write_bytes` to the same usage reporter and metric as queries. The legacy reporter still receives its existing request-size and row-count inputs.
+Proxy measures the logical bytes of the client-supplied field values, including vectors and dynamic fields, before materializing the write. Generated IDs, field defaults, and function results add no write bytes. A successful metered Insert adds `write_bytes` to the write counter. The legacy reporter still receives its existing request-size and row-count inputs.
 
 ## Prometheus usage counters
 
@@ -62,4 +85,4 @@ Proxy publishes byte counters for successful metered requests. Both metrics carr
 | `milvus_proxy_read_usage_bytes_total` | `read_type="return"` | Logical values in the final Query, Search, or HybridSearch response, including returned element offsets. |
 | `milvus_proxy_write_usage_bytes_total` | `msg_type="insert"`, `"upsert"`, or `"delete"` | The mutation's `write_bytes`. |
 
-Collectors can aggregate counter increases over each billing interval. The reporter receives the combined read `bytes` and, for mutations, `write_bytes`. Its return value is recorded by `milvus_proxy_report_value`.
+Collectors can aggregate counter increases over each billing interval. When installed, the dedicated reporter receives the combined read `bytes` and, for mutations, `write_bytes`. Its return value is recorded by `milvus_proxy_report_value`.

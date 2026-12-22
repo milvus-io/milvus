@@ -43,6 +43,11 @@ func newPublishedRecoveryBase(id qviews.ShardID, recovery *coordview.PublishedRe
 			}
 			for i, segmentID := range part.GetSegmentIds() {
 				segment := &SegmentDataView{SegmentID: segmentID, LogicalSize: recovery.Sizes[segmentID]}
+				if len(part.SegmentRowCounts) == len(part.SegmentIds) {
+					segment.RowNum = part.SegmentRowCounts[i]
+				} else {
+					segment.MissingRowCount = true
+				}
 				if i < len(part.GetSegmentManifestVersions()) {
 					segment.ManifestVersion = part.GetSegmentManifestVersions()[i]
 				}

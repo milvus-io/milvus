@@ -30,6 +30,7 @@
 #include "common/ChunkWriter.h"
 #include "common/GroupChunk.h"
 #include "exec/operator/search-groupby/SearchGroupByOperator.h"
+#include "mmap/ColumnGetter.h"
 #include "mmap/ChunkedColumn.h"
 #include "mmap/ChunkedColumnGroup.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
@@ -78,13 +79,25 @@ class CountingJsonColumn : public Base {
         return Base::StringViews(ctx, chunk_id, range);
     }
 
-    PinWrapper<Chunk*>
-    GetChunk(milvus::OpContext* ctx, int64_t chunk_id) const override {
-        if (stats_->fail_pin) {
-            ThrowInfo(ErrorCode::FileReadFailed, "injected JSON chunk failure");
+    typename Base::TakeCellAccess
+    MakeTakeCellAccess(OpContext* ctx,
+                       const std::vector<int64_t>* cells) const override {
+        auto access = Base::MakeTakeCellAccess(ctx, cells);
+        if (cells) {
+            stats_->pinned_chunks.insert(
+                stats_->pinned_chunks.end(), cells->begin(), cells->end());
+            return access;
         }
-        stats_->pinned_chunks.push_back(chunk_id);
-        return Base::GetChunk(ctx, chunk_id);
+        using Pin = typename Base::TakeCellPin;
+        return Pin([pin = std::get<Pin>(std::move(access)),
+                    stats = stats_](int64_t cell) {
+            if (stats->fail_pin) {
+                ThrowInfo(ErrorCode::FileReadFailed,
+                          "injected JSON chunk failure");
+            }
+            stats->pinned_chunks.push_back(cell);
+            return pin(cell);
+        });
     }
 
  private:
@@ -446,8 +459,7 @@ TEST_P(GroupByJsonGetterTest, ReturnedStringsOwnTheirData) {
 }
 
 TEST_P(GroupByJsonGetterTest, TransientOwnedJsonSurvivesEviction) {
-    auto getter = column_->OpenGetter<Json>(
-        nullptr, ColumnInterface::GetterPinPolicy::Transient);
+    ColumnGetter<Json> getter(nullptr, *column_, GetterPinPolicy::Transient);
     auto saved = getter.GetOwn(2);
     ASSERT_TRUE(saved);
     column_->ManualEvictCache();

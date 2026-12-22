@@ -1191,6 +1191,14 @@ type contextCompactionEnqueuer interface {
 }
 
 func enqueueCompaction(ctx context.Context, inspector CompactionInspector, task *datapb.CompactionTask) error {
+	// A truncate may have started since the policy selected the inputs.
+	// Single-segment sorts and schema rewrites can be prerequisites of earlier DDL.
+	switch task.GetType() {
+	case datapb.CompactionType_MixCompaction, datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_ClusteringCompaction:
+		if policy.HasPendingTruncate(task.GetCollectionID()) {
+			return merr.WrapErrCompactionPlanConflict("collection has a pending truncate")
+		}
+	}
 	if enqueuer, ok := inspector.(contextCompactionEnqueuer); ok {
 		return enqueuer.EnqueueCompactionWithContext(ctx, task)
 	}

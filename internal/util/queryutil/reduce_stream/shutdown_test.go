@@ -103,7 +103,7 @@ func TestReduceStreamShutdownWaitsForNestedRecv(t *testing.T) {
 							{FieldID: 101, DataType: schemapb.DataType_Int64},
 						}}
 					}
-					nested, err := NewShardReduceStream(request, schema, []ReduceStream{leaf}, 262144)
+					nested, err := NewShardReduceStream(t.Context(), request, schema, []ReduceStream{leaf}, 262144)
 					require.NoError(t, err)
 					children := []ReduceStream{nested}
 					recvErr := errors.New("worker failed")
@@ -113,7 +113,7 @@ func TestReduceStreamShutdownWaitsForNestedRecv(t *testing.T) {
 							waitFor:         leaf.started,
 						})
 					}
-					stream, err := NewReduceStream(request, schema, children, 262144)
+					stream, err := NewReduceStream(t.Context(), request, schema, children, 262144)
 					require.NoError(t, err)
 					received := make(chan error, 1)
 					go func() {

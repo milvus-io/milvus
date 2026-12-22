@@ -27,13 +27,21 @@ import (
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
 
+// HasPendingTruncate also applies to manual compactions, which may bypass
+// the collection's automatic compaction setting.
+func HasPendingTruncate(collectionID int64) bool {
+	return broadcast.HasPendingBroadcast(collectionID, message.MessageTypeTruncateCollection)
+}
+
 func IsCollectionAutoCompactionEnabled(coll *meta.CollectionInfo) bool {
-	if coll == nil {
+	if coll == nil || HasPendingTruncate(coll.ID) {
 		return false
 	}
 	if coll.IsExternal() {
@@ -165,7 +173,7 @@ func PlanMaxSegmentRows(planMaxSize, expectedSize, maxRows int64) int64 {
 func IsNormalManualCompactionCandidate(mt *meta.Meta, segment *meta.SegmentInfo) bool {
 	return IsNormalManualCompactionSegment(segment) &&
 		IsSharedCompactionSelectable(mt, segment) &&
-		IsMixCompactionSelectable(segment)
+		IsMixCompactionSelectable(mt, segment)
 }
 
 func SummaryCompactionState(triggerID int64, tasks []*datapb.CompactionTask) *CompactionInfo {
@@ -266,7 +274,7 @@ type CompactionInfo struct {
 // getCollectionAutoCompactionEnabled returns whether auto compaction for collection is enabled.
 // if not set, returns global auto compaction config.
 func GetCollectionAutoCompactionEnabled(properties []*commonpb.KeyValuePair) (bool, error) {
-	// when collection is on truncating, disable auto compaction.
+	// Older coordinators leave this property until truncate AckAll succeeds.
 	if _, ok := common.GetStringValue(properties, common.CollectionOnTruncatingKey); ok {
 		return false, nil
 	}
@@ -325,7 +333,16 @@ func IsSharedCompactionSelectable(mt *meta.Meta, segment *meta.SegmentInfo) bool
 	return !segment.IsCompacting && !mt.IsSegmentCompactionProtected(segment.GetID())
 }
 
-func IsMixCompactionSelectable(segment *meta.SegmentInfo) bool {
-	return !segment.GetIsInvisible() &&
-		segment.GetIsSorted()
+func IsMixCompactionSelectable(mt *meta.Meta, segment *meta.SegmentInfo) bool {
+	if segment.GetIsInvisible() {
+		return false
+	}
+	if segment.GetIsSorted() {
+		return true
+	}
+	if mt == nil || mt.IndexCatalog == nil {
+		return false
+	}
+	pk := meta.NewPKLookupPolicy(mt.GetCollection(segment.GetCollectionID()))
+	return pk.Builds(segment) && mt.IndexCatalog.GetPKLookupIndexReady(segment.GetCollectionID(), segment.GetID(), pk.FieldID)
 }

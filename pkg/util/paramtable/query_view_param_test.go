@@ -33,6 +33,14 @@ func TestQueryViewConfiguration(t *testing.T) {
 	require.Equal(t, HandoffPolicyLinear, p.GetHandoffPolicy())
 	require.Equal(t, 30*time.Second, p.LinearHandoffDuration.GetAsDurationByParse())
 	require.Equal(t, .1, p.LinearHandoffInitialRatio.GetAsFloat())
+	require.Equal(t, 30*time.Second, p.MirroringLinearMirrorDuration.GetAsDurationByParse())
+	require.Equal(t, 30*time.Second, p.MirroringLinearLinearDuration.GetAsDurationByParse())
+	require.Equal(t, .1, p.MirroringLinearLinearInitialRatio.GetAsFloat())
+	require.Equal(t, 5*time.Second, p.MirroringLinearTimeout.GetAsDurationByParse())
+	initial, mirror, valid := p.GetHandoffRatios(HandoffPolicyMirroringLinear)
+	require.True(t, valid)
+	require.Equal(t, .1, initial)
+	require.Equal(t, .01, mirror)
 	require.Equal(t, time.Minute, p.BalancerReconcileInterval.GetAsDurationByParse())
 	require.Equal(t, "queryView.logicalSize.segmentBaseCost", p.LogicalSizeSegmentBaseCost.Key)
 	require.Equal(t, "queryView.balancer.scoring.targetLogicalSizePerNode", p.BalancerTargetLogicalSizePerNode.Key)
@@ -41,6 +49,11 @@ func TestQueryViewConfiguration(t *testing.T) {
 	require.Equal(t, int64(64*1024), p.LogicalSizeBytesPerUnit.GetAsSize())
 	require.Equal(t, int64(100000), p.BalancerTargetLogicalSizePerNode.GetAsInt64())
 	defaults := map[string]string{
+		"handoffPolicy.mirroringLinear.mirrorDuration":     "30s",
+		"handoffPolicy.mirroringLinear.mirrorRatio":        "0.01",
+		"handoffPolicy.mirroringLinear.linearDuration":     "30s",
+		"handoffPolicy.mirroringLinear.linearInitialRatio": "0.1",
+		"handoffPolicy.mirroringLinear.timeout":            "5s",
 		"handoffPolicy.type":                               "linear",
 		"handoffPolicy.linear.duration":                    "30s",
 		"handoffPolicy.linear.initialRatio":                "0.1",
@@ -85,11 +98,30 @@ func TestQueryViewHandoffPolicy(t *testing.T) {
 	params := &ComponentParam{}
 	params.Init(base)
 	cfg := &params.QueryViewCfg
+	for _, tc := range []struct {
+		key    string
+		policy HandoffPolicy
+		other  HandoffPolicy
+	}{
+		{cfg.LinearHandoffInitialRatio.Key, HandoffPolicyLinear, HandoffPolicyMirroringLinear},
+		{cfg.MirroringLinearLinearInitialRatio.Key, HandoffPolicyMirroringLinear, HandoffPolicyLinear},
+		{cfg.MirroringLinearMirrorRatio.Key, HandoffPolicyMirroringLinear, HandoffPolicyLinear},
+	} {
+		for _, bad := range []string{"0.1x", "1e309", "NaN", "-0.1", "1.1"} {
+			require.NoError(t, params.Save(tc.key, bad))
+			_, _, valid := cfg.GetHandoffRatios(tc.policy)
+			require.False(t, valid, "%s=%s", tc.key, bad)
+			_, _, otherValid := cfg.GetHandoffRatios(tc.other)
+			require.True(t, otherValid, "%s=%s must not affect %s", tc.key, bad, tc.other)
+		}
+		require.NoError(t, params.Reset(tc.key))
+	}
 	for _, test := range []struct {
 		value string
 		want  HandoffPolicy
 	}{
 		{string(HandoffPolicyLinear), HandoffPolicyLinear},
+		{string(HandoffPolicyMirroringLinear), HandoffPolicyMirroringLinear},
 		{string(HandoffPolicyImmediate), HandoffPolicyImmediate},
 		{"unknown", HandoffPolicyImmediate},
 		{"", HandoffPolicyImmediate},

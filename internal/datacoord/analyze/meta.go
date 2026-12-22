@@ -34,14 +34,14 @@ type AnalyzeMeta struct {
 	sync.RWMutex
 
 	Ctx     context.Context
-	Catalog metastore.DataCoordCatalog
+	Catalog metastore.GenericCatalog
 
 	// taskID -> analyzeStats
 	// TODO: when to mark as dropped?
 	Tasks map[int64]*indexpb.AnalyzeTask
 }
 
-func NewAnalyzeMeta(ctx context.Context, catalog metastore.DataCoordCatalog) (*AnalyzeMeta, error) {
+func NewAnalyzeMeta(ctx context.Context, catalog metastore.GenericCatalog) (*AnalyzeMeta, error) {
 	mt := &AnalyzeMeta{
 		Ctx:     ctx,
 		Catalog: catalog,

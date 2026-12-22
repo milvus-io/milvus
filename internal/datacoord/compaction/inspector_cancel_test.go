@@ -96,7 +96,7 @@ func TestRemoveTasksByChannel_LiliuRepro_DispatchedTasksTrackedUntilDrop(t *test
 				Run(func(context.Context, []int64, bool) { close(unlocked) }).Once()
 
 			kv := meta.NewMetaMemoryKV()
-			taskMeta, err := ctask.NewCompactionTaskMeta(context.Background(), datacoord.NewCatalog(kv, "", ""))
+			taskMeta, err := ctask.NewCompactionTaskMeta(context.Background(), datacoord.NewCatalog(kv, ""))
 			require.NoError(t, err)
 
 			var pollCount atomic.Int32
@@ -241,8 +241,8 @@ func TestRemoveTasksByChannel_ThreeBucketsAndInFlightCreate(t *testing.T) {
 	alloc := allocator.NewMockAllocator(t)
 	alloc.EXPECT().AllocN(mock.Anything).Return(int64(9000), int64(9010), nil).Maybe()
 
-	mockCatalog := mocks.NewDataCoordCatalog(t)
-	mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil).Maybe()
+	mockCatalog := mocks.NewGenericCatalog(t)
+	mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Maybe()
 	taskMeta := ctask.NewCompactionTaskMetaOverCatalog(mockCatalog)
 
 	createEntered := make(chan struct{})
@@ -422,8 +422,8 @@ func TestRemoveTasksByChannel_ClusteringAnalyzingPhase(t *testing.T) {
 		mockMeta.EXPECT().UpdateSegmentsInfo(mock.Anything, mock.Anything).Return(nil).Maybe()
 		mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, []int64{701}, false).Return().Once()
 
-		mockCatalog := mocks.NewDataCoordCatalog(t)
-		mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil).Maybe()
+		mockCatalog := mocks.NewGenericCatalog(t)
+		mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Maybe()
 		taskMeta := ctask.NewCompactionTaskMetaOverCatalog(mockCatalog)
 
 		mockCluster := session.NewMockCluster(t)
@@ -477,8 +477,8 @@ func TestRemoveTasksByChannel_ClusteringAnalyzingPhase(t *testing.T) {
 		mockMeta.EXPECT().UpdateSegmentsInfo(mock.Anything, mock.Anything).Return(nil).Maybe()
 		mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, []int64{702}, false).Return().Once()
 
-		mockCatalog := mocks.NewDataCoordCatalog(t)
-		mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil).Maybe()
+		mockCatalog := mocks.NewGenericCatalog(t)
+		mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Maybe()
 		taskMeta := ctask.NewCompactionTaskMetaOverCatalog(mockCatalog)
 
 		mockCluster := session.NewMockCluster(t)
@@ -560,8 +560,8 @@ func TestRemoveTasksByChannel_PreservesAlreadyCompletedAndCommittedStates(t *tes
 		mockMeta := ctask.NewMockCompactionMeta(t)
 		mockMeta.EXPECT().GetCompactionChangeGroup(mock.Anything).Return(nil, nil).Maybe()
 		mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, []int64{801}, false).Return().Once()
-		mockCatalog := mocks.NewDataCoordCatalog(t)
-		mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil).Maybe()
+		mockCatalog := mocks.NewGenericCatalog(t)
+		mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Maybe()
 		taskMeta := ctask.NewCompactionTaskMetaOverCatalog(mockCatalog)
 
 		sched := task.NewGlobalTaskScheduler(context.Background(), session.NewMockCluster(t))
@@ -595,7 +595,7 @@ func TestRemoveTasksByChannel_PreservesAlreadyCompletedAndCommittedStates(t *tes
 	t.Run("meta_saved task without group and committed change group promote to completed", func(t *testing.T) {
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		taskMeta, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		taskMeta, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 
 		mockMeta := ctask.NewMockCompactionMeta(t)
@@ -645,7 +645,7 @@ func TestRemoveTasksByChannel_PreservesAlreadyCompletedAndCommittedStates(t *tes
 		require.Equal(t, datapb.CompactionTaskState_cleaned, tkCommitted.GetTaskProto().GetState())
 
 		// Reload from KV and strictly assert persisted TerminalState=completed and FailReason="".
-		reloadedMeta, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		reloadedMeta, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 		reloaded := reloadedMeta.GetCompactionTasksByTriggerID(80)
 		require.Len(t, reloaded, 2)
@@ -658,7 +658,7 @@ func TestRemoveTasksByChannel_PreservesAlreadyCompletedAndCommittedStates(t *tes
 
 	t.Run("published clustering task preserves partition stats and promotes to completed", func(t *testing.T) {
 		ctx := context.Background()
-		catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 		psMeta, err := partitionstats.NewPartitionStatsMeta(ctx, catalog)
 		require.NoError(t, err)
 		require.NoError(t, psMeta.SavePartitionStatsAndVersion(&datapb.PartitionStatsInfo{
@@ -717,8 +717,8 @@ func TestRemoveTasksByChannel_ScheduleAndAdmitHandoffRace(t *testing.T) {
 		mockMeta.EXPECT().SegmentChangeL0Channels(mock.Anything).Return(typeutil.NewSet[string]()).Maybe()
 		mockMeta.EXPECT().GetCompactionChangeGroup(mock.Anything).Return(nil, nil).Maybe()
 		mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, []int64{901}, false).Return().Once()
-		mockCatalog := mocks.NewDataCoordCatalog(t)
-		mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil).Maybe()
+		mockCatalog := mocks.NewGenericCatalog(t)
+		mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Maybe()
 		taskMeta := ctask.NewCompactionTaskMetaOverCatalog(mockCatalog)
 
 		sched := task.NewGlobalTaskScheduler(context.Background(), session.NewMockCluster(t))
@@ -769,18 +769,18 @@ func TestRemoveTasksByChannel_ScheduleAndAdmitHandoffRace(t *testing.T) {
 		sched := task.NewGlobalTaskScheduler(context.Background(), session.NewMockCluster(t))
 		defer sched.Stop()
 
-		mockCatalog := mocks.NewDataCoordCatalog(t)
+		mockCatalog := mocks.NewGenericCatalog(t)
 		var inspector *Inspector
 		var savedCount atomic.Int32
-		mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).
-			RunAndReturn(func(_ context.Context, ct *datapb.CompactionTask) error {
+		mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).
+			RunAndReturn(mocks.OnSaved(func(_ context.Context, ct *datapb.CompactionTask) error {
 				if savedCount.Add(1) == 1 {
 					// Simulate RemoveTasksByChannel firing right after etcd save,
 					// before submitTaskWithFence pushes the task into queueTasks.
 					inspector.RemoveTasksByChannel("ch-admit-fence")
 				}
 				return nil
-			}).Maybe()
+			})).Maybe()
 		taskMeta := ctask.NewCompactionTaskMetaOverCatalog(mockCatalog)
 		inspector = NewCompactionInspector(mockMeta, taskMeta, nil, nil, nil, nil, nil, alloc, nil, sched, sched, index.NewTestVersionManager())
 		defer inspector.Stop()
@@ -816,8 +816,8 @@ func TestRemoveTasksByChannel_ScheduleAndAdmitHandoffRace(t *testing.T) {
 		alloc := allocator.NewMockAllocator(t)
 		alloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(1000<<18), nil).Maybe()
 
-		mockCatalog := mocks.NewDataCoordCatalog(t)
-		mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil).Maybe()
+		mockCatalog := mocks.NewGenericCatalog(t)
+		mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Maybe()
 		taskMeta := ctask.NewCompactionTaskMetaOverCatalog(mockCatalog)
 
 		sched := task.NewGlobalTaskScheduler(context.Background(), session.NewMockCluster(t))
@@ -895,8 +895,8 @@ func TestInspector_MetricsSingleOwnershipReconciliation(t *testing.T) {
 	mockMeta.EXPECT().SegmentChangeL0Channels(mock.Anything).Return(typeutil.NewSet[string]()).Maybe()
 	mockMeta.EXPECT().GetCompactionChangeGroup(mock.Anything).Return(nil, nil).Maybe()
 	mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, false).Return().Maybe()
-	mockCatalog := mocks.NewDataCoordCatalog(t)
-	mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil).Maybe()
+	mockCatalog := mocks.NewGenericCatalog(t)
+	mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Maybe()
 	taskMeta := ctask.NewCompactionTaskMetaOverCatalog(mockCatalog)
 
 	mockCluster := session.NewMockCluster(t)
@@ -962,7 +962,7 @@ func TestRemoveTasksByChannel_DropTimeoutRetriesWithoutReQueryOrPrematureClean(t
 	t.Run("first Drop timeout stays tracked then succeeds on retry without re-query", func(t *testing.T) {
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		taskMeta, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		taskMeta, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 
 		mockMeta := ctask.NewMockCompactionMeta(t)
@@ -1042,7 +1042,7 @@ func TestRemoveTasksByChannel_DropTimeoutRetriesWithoutReQueryOrPrematureClean(t
 	t.Run("Drop returning ErrNodeNotFound converges immediately", func(t *testing.T) {
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		taskMeta, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		taskMeta, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 
 		mockMeta := ctask.NewMockCompactionMeta(t)
@@ -1093,7 +1093,7 @@ func TestRemoveTasksByChannel_ClusteringSharedSchedulerRealAnalyzeMeta(t *testin
 	t.Run("cancel in AddAnalyzeTask-to-Enqueue gap never enqueues or resurrects", func(t *testing.T) {
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		catalog := datacoord.NewCatalog(kv, "", "")
+		catalog := datacoord.NewCatalog(kv, "")
 		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
 		analyzeMeta, err := analyze.NewAnalyzeMeta(ctx, catalog)
 		require.NoError(t, err)
@@ -1148,7 +1148,7 @@ func TestRemoveTasksByChannel_ClusteringSharedSchedulerRealAnalyzeMeta(t *testin
 		require.Equal(t, datapb.CompactionTaskState_cleaned, parent.GetTaskProto().GetState())
 
 		// Independent reload from the same KV confirms zero resurrectable AnalyzeTask!
-		reloadedAnalyze, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		reloadedAnalyze, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 		require.Nil(t, reloadedAnalyze.GetTask(13701), "real AnalyzeTaskID must be dropped from etcd so AnalyzeInspector never resurrects it")
 	})
@@ -1156,7 +1156,7 @@ func TestRemoveTasksByChannel_ClusteringSharedSchedulerRealAnalyzeMeta(t *testin
 	t.Run("analyze fallback to Init under zero slots is removed by checkCanceledTasks and dropped on Clean", func(t *testing.T) {
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		catalog := datacoord.NewCatalog(kv, "", "")
+		catalog := datacoord.NewCatalog(kv, "")
 		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
 		analyzeMeta, err := analyze.NewAnalyzeMeta(ctx, catalog)
 		require.NoError(t, err)
@@ -1238,7 +1238,7 @@ func TestRemoveTasksByChannel_ClusteringSharedSchedulerRealAnalyzeMeta(t *testin
 		require.Equal(t, datapb.CompactionTaskState_cleaned, parent.GetTaskProto().GetState())
 
 		// Reload AnalyzeMeta from same KV: AnalyzeTask 13702 must be completely gone!
-		reloadedAnalyze, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		reloadedAnalyze, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 		require.Nil(t, reloadedAnalyze.GetTask(13702), "real AnalyzeTaskID must be dropped on Clean")
 	})
@@ -1262,16 +1262,16 @@ func TestSchedule_DeferredL0_CancelAndFullQueueRequeue(t *testing.T) {
 		defer sched.Stop()
 
 		var inspector *Inspector
-		mockCatalog := mocks.NewDataCoordCatalog(t)
+		mockCatalog := mocks.NewGenericCatalog(t)
 		var firstSave atomic.Bool
-		mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).
-			RunAndReturn(func(_ context.Context, ct *datapb.CompactionTask) error {
+		mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).
+			RunAndReturn(mocks.OnSaved(func(_ context.Context, ct *datapb.CompactionTask) error {
 				if firstSave.CompareAndSwap(false, true) {
 					inspector.RemoveTasksByChannel("ch-def-drop")
 					return context.DeadlineExceeded
 				}
 				return nil
-			}).Maybe()
+			})).Maybe()
 		taskMeta := ctask.NewCompactionTaskMetaOverCatalog(mockCatalog)
 		inspector = NewCompactionInspector(mockMeta, taskMeta, nil, nil, nil, nil, nil, nil, nil, sched, sched, index.NewTestVersionManager())
 		defer inspector.Stop()
@@ -1304,7 +1304,7 @@ func TestSchedule_DeferredL0_CancelAndFullQueueRequeue(t *testing.T) {
 		defer sched.Stop()
 
 		var inspector *Inspector
-		mockCatalog := mocks.NewDataCoordCatalog(t)
+		mockCatalog := mocks.NewGenericCatalog(t)
 		filler := ctask.NewMixCompactionTask(&datapb.CompactionTask{
 			PlanID:  14003,
 			Type:    datapb.CompactionType_MixCompaction,
@@ -1313,12 +1313,12 @@ func TestSchedule_DeferredL0_CancelAndFullQueueRequeue(t *testing.T) {
 			NodeID:  meta.NullNodeID,
 		}, nil, mockMeta, nil, index.NewTestVersionManager())
 
-		mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).
-			RunAndReturn(func(_ context.Context, ct *datapb.CompactionTask) error {
+		mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).
+			RunAndReturn(mocks.OnSaved(func(_ context.Context, ct *datapb.CompactionTask) error {
 				// Fill the queue to its capacity=1 while SaveCompactionTask is in flight!
 				require.NoError(t, inspector.queueTasks.Enqueue(filler))
 				return context.DeadlineExceeded
-			}).Once()
+			})).Once()
 		taskMeta := ctask.NewCompactionTaskMetaOverCatalog(mockCatalog)
 		inspector = NewCompactionInspector(mockMeta, taskMeta, nil, nil, nil, nil, nil, nil, nil, sched, sched, index.NewTestVersionManager())
 		inspector.queueTasks = NewCompactionQueue(1, getPrioritizer())
@@ -1355,14 +1355,16 @@ func TestSchedule_DeferredL0_CancelAndFullQueueRequeue(t *testing.T) {
 		defer sched.Stop()
 
 		kv := meta.NewMetaMemoryKV()
-		realCatalog := datacoord.NewCatalog(kv, "", "")
-		mockCatalog := mocks.NewDataCoordCatalog(t)
-		mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(ct *datapb.CompactionTask) bool {
+		realCatalog := datacoord.NewCatalog(kv, "")
+		mockCatalog := mocks.NewGenericCatalog(t)
+		mockCatalog.EXPECT().Update(mock.Anything, matchCompactionSave(func(ct *datapb.CompactionTask) bool {
 			return ct.GetState() == datapb.CompactionTaskState_failed
 		})).Return(context.DeadlineExceeded).Once()
-		mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(ct *datapb.CompactionTask) bool {
+		mockCatalog.EXPECT().Update(mock.Anything, matchCompactionSave(func(ct *datapb.CompactionTask) bool {
 			return ct.GetState() == datapb.CompactionTaskState_cleaned
-		})).RunAndReturn(realCatalog.SaveCompactionTask).Once()
+		})).RunAndReturn(mocks.OnSaved(func(ctx context.Context, ct *datapb.CompactionTask) error {
+			return realCatalog.Update(ctx, metastore.SaveCompactionTask(ct))
+		})).Once()
 
 		taskMeta := ctask.NewCompactionTaskMetaOverCatalog(mockCatalog)
 		inspector := NewCompactionInspector(mockMeta, taskMeta, nil, nil, nil, nil, nil, nil, nil, sched, sched, index.NewTestVersionManager())
@@ -1419,8 +1421,8 @@ func TestRemoveTasksByChannel_ZeroBlockingBehindSlowProcessOnOtherChannel(t *tes
 	mockMeta := ctask.NewMockCompactionMeta(t)
 	mockMeta.EXPECT().GetCompactionChangeGroup(mock.Anything).Return(nil, nil).Maybe()
 	mockMeta.EXPECT().GetProducerChangeGroup(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
-	mockCatalog := mocks.NewDataCoordCatalog(t)
-	mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil).Maybe()
+	mockCatalog := mocks.NewGenericCatalog(t)
+	mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Maybe()
 	taskMeta := ctask.NewCompactionTaskMetaOverCatalog(mockCatalog)
 
 	processEntered := make(chan struct{})
@@ -1502,8 +1504,8 @@ func TestRemoveTasksByChannel_TimeoutRaceCallsDropBeforeUnregister(t *testing.T)
 	mockMeta := ctask.NewMockCompactionMeta(t)
 	mockMeta.EXPECT().GetCompactionChangeGroup(mock.Anything).Return(nil, nil).Maybe()
 	mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, []int64{1601}, false).Return().Once()
-	mockCatalog := mocks.NewDataCoordCatalog(t)
-	mockCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil).Maybe()
+	mockCatalog := mocks.NewGenericCatalog(t)
+	mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Maybe()
 	taskMeta := ctask.NewCompactionTaskMetaOverCatalog(mockCatalog)
 
 	dropped := make(chan struct{})
@@ -1574,7 +1576,7 @@ func TestCheckCompaction_DetachedTimeoutTaskConfirmsDropAndSyncsTerminalState(t 
 
 	ctx := context.Background()
 	kv := meta.NewMetaMemoryKV()
-	taskMeta, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+	taskMeta, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 	require.NoError(t, err)
 
 	mockMeta := ctask.NewMockCompactionMeta(t)
@@ -1662,7 +1664,7 @@ func TestCheckCompaction_FailedPendingTaskBehindZeroSlotHeadNeverStarves(t *test
 
 	ctx := context.Background()
 	kv := meta.NewMetaMemoryKV()
-	taskMeta, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+	taskMeta, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 	require.NoError(t, err)
 
 	mockMeta := ctask.NewMockCompactionMeta(t)
@@ -1749,7 +1751,7 @@ func TestRemoveTasksByChannel_ClusteringRealAnalyzeTaskDoubleNodeNotFoundAndTran
 	t.Run("online cancel with double ErrNodeNotFound terminates real AnalyzeTask and cleans parent", func(t *testing.T) {
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		cat := datacoord.NewCatalog(kv, "", "")
+		cat := datacoord.NewCatalog(kv, "")
 		analyzeMeta, err := analyze.NewAnalyzeMeta(ctx, cat)
 		require.NoError(t, err)
 		taskMeta, err := ctask.NewCompactionTaskMeta(ctx, cat)
@@ -1841,12 +1843,12 @@ func TestRemoveTasksByChannel_ClusteringRealAnalyzeTaskDoubleNodeNotFoundAndTran
 		require.Equal(t, int32(1), unlockCount.Load(), "segment lock must unlock strictly once (0 -> 1)")
 
 		// Reload KV to confirm cleaned parent and dropped/failed AnalyzeTask (zero resurrection).
-		reloadedTM, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		reloadedTM, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 		tasks := reloadedTM.GetCompactionTasksByTriggerID(19)
 		require.Len(t, tasks, 1)
 		require.Equal(t, datapb.CompactionTaskState_cleaned, tasks[0].GetState())
-		reloadedAM, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		reloadedAM, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 		require.Nil(t, reloadedAM.GetTask(analyzeID))
 	})
@@ -1854,7 +1856,7 @@ func TestRemoveTasksByChannel_ClusteringRealAnalyzeTaskDoubleNodeNotFoundAndTran
 	t.Run("restart recovery with double ErrNodeNotFound cleans obsolete analyzing parent with zero unlock", func(t *testing.T) {
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		cat1 := datacoord.NewCatalog(kv, "", "")
+		cat1 := datacoord.NewCatalog(kv, "")
 		am1, err := analyze.NewAnalyzeMeta(ctx, cat1)
 		require.NoError(t, err)
 		tm1, err := ctask.NewCompactionTaskMeta(ctx, cat1)
@@ -1889,7 +1891,7 @@ func TestRemoveTasksByChannel_ClusteringRealAnalyzeTaskDoubleNodeNotFoundAndTran
 		}))
 
 		// Process 2: Independent reload.
-		cat2 := datacoord.NewCatalog(kv, "", "")
+		cat2 := datacoord.NewCatalog(kv, "")
 		am2, err := analyze.NewAnalyzeMeta(ctx, cat2)
 		require.NoError(t, err)
 		tm2, err := ctask.NewCompactionTaskMeta(ctx, cat2)
@@ -1926,12 +1928,12 @@ func TestRemoveTasksByChannel_ClusteringRealAnalyzeTaskDoubleNodeNotFoundAndTran
 			return !remover.HasTask(analyzeID) && !remover.HasTask(planID)
 		}, 5*time.Second, 15*time.Millisecond)
 
-		reloadedTM, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		reloadedTM, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 		tasks := reloadedTM.GetCompactionTasksByTriggerID(20)
 		require.Len(t, tasks, 1)
 		require.Equal(t, datapb.CompactionTaskState_cleaned, tasks[0].GetState())
-		reloadedAM, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		reloadedAM, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 		require.Equal(t, indexpb.JobState_JobStateFailed, reloadedAM.GetTask(analyzeID).GetState())
 		require.Equal(t, int64(0), reloadedAM.GetTask(analyzeID).GetNodeID(),
@@ -1941,7 +1943,7 @@ func TestRemoveTasksByChannel_ClusteringRealAnalyzeTaskDoubleNodeNotFoundAndTran
 	t.Run("transient QueryAnalyze timeout keeps retrying without premature failure", func(t *testing.T) {
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		cat := datacoord.NewCatalog(kv, "", "")
+		cat := datacoord.NewCatalog(kv, "")
 		analyzeMeta, err := analyze.NewAnalyzeMeta(ctx, cat)
 		require.NoError(t, err)
 		taskMeta, err := ctask.NewCompactionTaskMeta(ctx, cat)
@@ -2030,7 +2032,7 @@ func TestRemoveTasksByChannel_ClusteringRealAnalyzeTaskDoubleNodeNotFoundAndTran
 }
 
 type interceptCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	onUpdate func(ops ...metastore.UpdateAction) error
 }
 
@@ -2040,7 +2042,7 @@ func (ic *interceptCatalog) Update(ctx context.Context, ops ...metastore.UpdateA
 			return err
 		}
 	}
-	return ic.DataCoordCatalog.Update(ctx, ops...)
+	return ic.GenericCatalog.Update(ctx, ops...)
 }
 
 func TestRemoveTasksByChannel_AnalyzeRetryDropAndPendingCancel(t *testing.T) {
@@ -2053,7 +2055,7 @@ func TestRemoveTasksByChannel_AnalyzeRetryDropAndPendingCancel(t *testing.T) {
 	t.Run("P1-1a: JobStateRetry DropAnalyze deletes DN entry then times out -> retries idempotent Drop without ErrServiceInternal stall", func(t *testing.T) {
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		cat := datacoord.NewCatalog(kv, "", "")
+		cat := datacoord.NewCatalog(kv, "")
 		analyzeMeta, err := analyze.NewAnalyzeMeta(ctx, cat)
 		require.NoError(t, err)
 		taskMeta, err := ctask.NewCompactionTaskMeta(ctx, cat)
@@ -2149,7 +2151,7 @@ func TestRemoveTasksByChannel_AnalyzeRetryDropAndPendingCancel(t *testing.T) {
 		}, 5*time.Second, 15*time.Millisecond)
 
 		require.Equal(t, int32(1), unlockCount.Load())
-		reloadedAM, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		reloadedAM, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 		require.Equal(t, indexpb.JobState_JobStateFailed, reloadedAM.GetTask(analyzeID).GetState())
 		require.Equal(t, int64(0), reloadedAM.GetTask(analyzeID).GetNodeID())
@@ -2158,11 +2160,11 @@ func TestRemoveTasksByChannel_AnalyzeRetryDropAndPendingCancel(t *testing.T) {
 	t.Run("P1-1b: DropAnalyze succeeds then Failed KV save fails once -> retries KV save without re-querying or re-dropping", func(t *testing.T) {
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		realCat := datacoord.NewCatalog(kv, "", "")
+		realCat := datacoord.NewCatalog(kv, "")
 
 		var failedSaveAttempts atomic.Int32
 		cat := &interceptCatalog{
-			DataCoordCatalog: realCat,
+			GenericCatalog: realCat,
 			onUpdate: func(ops ...metastore.UpdateAction) error {
 				for _, op := range ops {
 					if at, ok := op.Entry.(*indexpb.AnalyzeTask); ok && at.GetState() == indexpb.JobState_JobStateFailed {
@@ -2249,7 +2251,7 @@ func TestRemoveTasksByChannel_AnalyzeRetryDropAndPendingCancel(t *testing.T) {
 
 		require.GreaterOrEqual(t, failedSaveAttempts.Load(), int32(2))
 		require.Equal(t, int32(1), unlockCount.Load())
-		reloadedAM, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		reloadedAM, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 		require.Equal(t, indexpb.JobState_JobStateFailed, reloadedAM.GetTask(analyzeID).GetState())
 		require.Equal(t, int64(0), reloadedAM.GetTask(analyzeID).GetNodeID())
@@ -2258,7 +2260,7 @@ func TestRemoveTasksByChannel_AnalyzeRetryDropAndPendingCancel(t *testing.T) {
 	t.Run("P1-1c: plain InProgress task receiving ErrServiceInternal keeps polling without premature failure", func(t *testing.T) {
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		cat := datacoord.NewCatalog(kv, "", "")
+		cat := datacoord.NewCatalog(kv, "")
 		analyzeMeta, err := analyze.NewAnalyzeMeta(ctx, cat)
 		require.NoError(t, err)
 		taskMeta, err := ctask.NewCompactionTaskMeta(ctx, cat)
@@ -2348,7 +2350,7 @@ func TestRemoveTasksByChannel_AnalyzeRetryDropAndPendingCancel(t *testing.T) {
 		kv := meta.NewMetaMemoryKV()
 
 		// Process 1: Persisted obsolete Clustering task in analyzing + Init AnalyzeTask.
-		cat1 := datacoord.NewCatalog(kv, "", "")
+		cat1 := datacoord.NewCatalog(kv, "")
 		am1, err := analyze.NewAnalyzeMeta(ctx, cat1)
 		require.NoError(t, err)
 		tm1, err := ctask.NewCompactionTaskMeta(ctx, cat1)
@@ -2388,7 +2390,7 @@ func TestRemoveTasksByChannel_AnalyzeRetryDropAndPendingCancel(t *testing.T) {
 		// 1) compactionInspector.LoadMeta() FIRST (records pendingCancel for analyzeID)
 		// 2) AnalyzeInspector enqueues Init AnalyzeTask into sharedSched
 		// 3) sharedSched.Start() WITH AMPLE FREE SLOTS!
-		cat2 := datacoord.NewCatalog(kv, "", "")
+		cat2 := datacoord.NewCatalog(kv, "")
 		am2, err := analyze.NewAnalyzeMeta(ctx, cat2)
 		require.NoError(t, err)
 		tm2, err := ctask.NewCompactionTaskMeta(ctx, cat2)
@@ -2441,13 +2443,13 @@ func TestRemoveTasksByChannel_AnalyzeRetryDropAndPendingCancel(t *testing.T) {
 		inspector.checkCanceledTasks()
 		inspector.cleanFailedTasks()
 
-		reloadedTM, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		reloadedTM, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 		tasks := reloadedTM.GetCompactionTasksByTriggerID(21)
 		require.Len(t, tasks, 1)
 		require.Equal(t, datapb.CompactionTaskState_cleaned, tasks[0].GetState())
 
-		reloadedAM, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		reloadedAM, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 		require.Equal(t, indexpb.JobState_JobStateFailed, reloadedAM.GetTask(analyzeID).GetState())
 		require.Equal(t, int64(0), reloadedAM.GetTask(analyzeID).GetNodeID())
@@ -2466,12 +2468,12 @@ func TestRemoveTasksByChannel_AnalyzeRetryDropAndPendingCancel(t *testing.T) {
 
 			ctx := context.Background()
 			kv := meta.NewMetaMemoryKV()
-			realCat := datacoord.NewCatalog(kv, "", "")
+			realCat := datacoord.NewCatalog(kv, "")
 
 			var failInProgressOnce atomic.Bool
 			failInProgressOnce.Store(tc.failInProgressSave)
 			cat := &interceptCatalog{
-				DataCoordCatalog: realCat,
+				GenericCatalog: realCat,
 				onUpdate: func(ops ...metastore.UpdateAction) error {
 					if failInProgressOnce.Load() {
 						for _, op := range ops {
@@ -2614,7 +2616,7 @@ func TestRemoveTasksByChannel_AnalyzeRetryDropAndPendingCancel(t *testing.T) {
 			}, 5*time.Second, 15*time.Millisecond)
 
 			require.Equal(t, int32(1), unlockCount.Load())
-			reloadedAM, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+			reloadedAM, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, ""))
 			require.NoError(t, err)
 			require.Equal(t, indexpb.JobState_JobStateFailed, reloadedAM.GetTask(analyzeID).GetState())
 			require.Equal(t, int64(0), reloadedAM.GetTask(analyzeID).GetNodeID())
@@ -2624,7 +2626,7 @@ func TestRemoveTasksByChannel_AnalyzeRetryDropAndPendingCancel(t *testing.T) {
 	t.Run("P1-1_r8: uncanceled JobStateRetry DropAnalyze blocks -> concurrent Cancel -> Drop times out -> 0 QueryAnalyze on retry", func(t *testing.T) {
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		cat := datacoord.NewCatalog(kv, "", "")
+		cat := datacoord.NewCatalog(kv, "")
 		analyzeMeta, err := analyze.NewAnalyzeMeta(ctx, cat)
 		require.NoError(t, err)
 		taskMeta, err := ctask.NewCompactionTaskMeta(ctx, cat)
@@ -2724,7 +2726,7 @@ func TestRemoveTasksByChannel_AnalyzeRetryDropAndPendingCancel(t *testing.T) {
 
 		require.Equal(t, int32(2), dropCalls.Load())
 		require.Equal(t, int32(1), unlockCount.Load())
-		reloadedAM, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		reloadedAM, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 		require.Equal(t, indexpb.JobState_JobStateFailed, reloadedAM.GetTask(analyzeID).GetState())
 		require.Equal(t, int64(0), reloadedAM.GetTask(analyzeID).GetNodeID())
@@ -2746,7 +2748,7 @@ func TestRemoveTasksByChannel_AnalyzeRetryDropAndPendingCancel(t *testing.T) {
 
 			ctx := context.Background()
 			kv := meta.NewMetaMemoryKV()
-			realCat1 := datacoord.NewCatalog(kv, "", "")
+			realCat1 := datacoord.NewCatalog(kv, "")
 
 			var failInProgressOnce atomic.Bool
 			failInProgressOnce.Store(tc.failInProgressSave)
@@ -2754,7 +2756,7 @@ func TestRemoveTasksByChannel_AnalyzeRetryDropAndPendingCancel(t *testing.T) {
 			failFailedOnce.Store(tc.failFailedSave)
 
 			cat1 := &interceptCatalog{
-				DataCoordCatalog: realCat1,
+				GenericCatalog: realCat1,
 				onUpdate: func(ops ...metastore.UpdateAction) error {
 					for _, op := range ops {
 						at, ok := op.Entry.(*indexpb.AnalyzeTask)
@@ -2853,7 +2855,7 @@ func TestRemoveTasksByChannel_AnalyzeRetryDropAndPendingCancel(t *testing.T) {
 			at1.CreateTaskOnWorker(nodeID, cluster1, at1.GetTaskResource())
 
 			// Process 2: Independent KV reload — KV MUST hold (JobStateRetry, nodeID), NEVER JobStateInProgress!
-			cat2 := datacoord.NewCatalog(kv, "", "")
+			cat2 := datacoord.NewCatalog(kv, "")
 			am2, err := analyze.NewAnalyzeMeta(ctx, cat2)
 			require.NoError(t, err)
 			tm2, err := ctask.NewCompactionTaskMeta(ctx, cat2)
@@ -2896,13 +2898,13 @@ func TestRemoveTasksByChannel_AnalyzeRetryDropAndPendingCancel(t *testing.T) {
 				return !remover.HasTask(analyzeID) && !remover.HasTask(planID)
 			}, 5*time.Second, 15*time.Millisecond)
 
-			reloadedTM, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+			reloadedTM, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 			require.NoError(t, err)
 			tasks := reloadedTM.GetCompactionTasksByTriggerID(22)
 			require.Len(t, tasks, 1)
 			require.Equal(t, datapb.CompactionTaskState_cleaned, tasks[0].GetState())
 
-			reloadedAM, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+			reloadedAM, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, ""))
 			require.NoError(t, err)
 			require.Equal(t, indexpb.JobState_JobStateFailed, reloadedAM.GetTask(analyzeID).GetState())
 			require.Equal(t, int64(0), reloadedAM.GetTask(analyzeID).GetNodeID())
@@ -2932,7 +2934,7 @@ func TestLoadMeta_IndependentCatalogReload_TerminalAnalyzeTaskWithNodeIDEnqueues
 
 			// Process 1: Persist Clustering parent (failed, NodeID=-1, AnalyzeTaskID=analyzeID) and
 			// terminal AnalyzeTask (Finished or Failed) that still holds positive NodeID (crash before Drop).
-			cat1 := datacoord.NewCatalog(kv, "", "")
+			cat1 := datacoord.NewCatalog(kv, "")
 			am1, err := analyze.NewAnalyzeMeta(ctx, cat1)
 			require.NoError(t, err)
 			tm1, err := ctask.NewCompactionTaskMeta(ctx, cat1)
@@ -2961,7 +2963,7 @@ func TestLoadMeta_IndependentCatalogReload_TerminalAnalyzeTaskWithNodeIDEnqueues
 			}))
 
 			// Process 2: Independent reload of AnalyzeMeta, CompactionTaskMeta, PartitionStatsMeta, and real PartitionStatsCleaner.
-			cat2 := datacoord.NewCatalog(kv, "", "")
+			cat2 := datacoord.NewCatalog(kv, "")
 			am2, err := analyze.NewAnalyzeMeta(ctx, cat2)
 			require.NoError(t, err)
 			tm2, err := ctask.NewCompactionTaskMeta(ctx, cat2)
@@ -3040,7 +3042,7 @@ func TestLoadMeta_IndependentCatalogReload_TerminalAnalyzeTaskWithNodeIDEnqueues
 			}, 5*time.Second, 15*time.Millisecond)
 
 			// Verify BEFORE parent Clean() deletes the AnalyzeTask record: KV has NodeID==0 and exact original terminal state!
-			reloadedBeforeClean, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+			reloadedBeforeClean, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, ""))
 			require.NoError(t, err)
 			atBeforeClean := reloadedBeforeClean.GetTask(analyzeID)
 			require.NotNil(t, atBeforeClean)
@@ -3053,12 +3055,12 @@ func TestLoadMeta_IndependentCatalogReload_TerminalAnalyzeTaskWithNodeIDEnqueues
 			inspector.cleanFailedTasks()
 			require.Equal(t, int32(1), unlockCount.Load())
 
-			reloadedAfterClean, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+			reloadedAfterClean, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, ""))
 			require.NoError(t, err)
 			require.Nil(t, reloadedAfterClean.GetTask(analyzeID),
 				"PartitionStatsCleaner must delete AnalyzeTask record once parent Clean runs after Drop confirmation")
 
-			reloadedTM, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+			reloadedTM, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 			require.NoError(t, err)
 			tasks := reloadedTM.GetCompactionTasksByTriggerID(23)
 			require.Len(t, tasks, 1)
@@ -3080,7 +3082,7 @@ func TestRound9_AnalyzeRetrySaveFailure_QueuedParentGuard_AndZeroSlotUncanceledR
 
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		realCat1 := datacoord.NewCatalog(kv, "", "")
+		realCat1 := datacoord.NewCatalog(kv, "")
 
 		const (
 			planID    int64 = 19401
@@ -3092,7 +3094,7 @@ func TestRound9_AnalyzeRetrySaveFailure_QueuedParentGuard_AndZeroSlotUncanceledR
 		// 1) InProgress save ACTUALLY commits to KV, then returns DeadlineExceeded (reply timeout).
 		// 2) Compensatory JobStateRetry save fails with KV error.
 		cat1 := &interceptCatalog{
-			DataCoordCatalog: realCat1,
+			GenericCatalog: realCat1,
 			onUpdate: func(ops ...metastore.UpdateAction) error {
 				for _, op := range ops {
 					at, ok := op.Entry.(*indexpb.AnalyzeTask)
@@ -3177,7 +3179,7 @@ func TestRound9_AnalyzeRetrySaveFailure_QueuedParentGuard_AndZeroSlotUncanceledR
 
 		// Process 2: Independent KV reload verifies KV still holds (InProgress, nodeID)
 		// and DataNode entry was NOT prematurely deleted.
-		cat2 := datacoord.NewCatalog(kv, "", "")
+		cat2 := datacoord.NewCatalog(kv, "")
 		am2, err := analyze.NewAnalyzeMeta(ctx, cat2)
 		require.NoError(t, err)
 		tm2, err := ctask.NewCompactionTaskMeta(ctx, cat2)
@@ -3219,7 +3221,7 @@ func TestRound9_AnalyzeRetrySaveFailure_QueuedParentGuard_AndZeroSlotUncanceledR
 			return !remover.HasTask(analyzeID) && !remover.HasTask(planID)
 		}, 5*time.Second, 15*time.Millisecond)
 
-		reloadedAM, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		reloadedAM, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 		require.Equal(t, indexpb.JobState_JobStateFailed, reloadedAM.GetTask(analyzeID).GetState())
 		require.Equal(t, int64(0), reloadedAM.GetTask(analyzeID).GetNodeID())
@@ -3237,7 +3239,7 @@ func TestRound9_AnalyzeRetrySaveFailure_QueuedParentGuard_AndZeroSlotUncanceledR
 		)
 		// Process 1: Clustering parent already advanced past analyzing to pipelining + NodeID=-1,
 		// while finished AnalyzeTask still holds NodeID=90 awaiting worker Drop!
-		cat1 := datacoord.NewCatalog(kv, "", "")
+		cat1 := datacoord.NewCatalog(kv, "")
 		am1, err := analyze.NewAnalyzeMeta(ctx, cat1)
 		require.NoError(t, err)
 		tm1, err := ctask.NewCompactionTaskMeta(ctx, cat1)
@@ -3267,7 +3269,7 @@ func TestRound9_AnalyzeRetrySaveFailure_QueuedParentGuard_AndZeroSlotUncanceledR
 		}))
 
 		// Process 2 (First restart): LoadMeta puts parent in queueTasks AND registers AnalyzeTask via EnqueuePendingDrop.
-		cat2 := datacoord.NewCatalog(kv, "", "")
+		cat2 := datacoord.NewCatalog(kv, "")
 		am2, err := analyze.NewAnalyzeMeta(ctx, cat2)
 		require.NoError(t, err)
 		tm2, err := ctask.NewCompactionTaskMeta(ctx, cat2)
@@ -3327,7 +3329,7 @@ func TestRound9_AnalyzeRetrySaveFailure_QueuedParentGuard_AndZeroSlotUncanceledR
 		inspector2.Stop()
 
 		// Process 3 (Second restart): Independent KV reload recovers both parent and Finished+NodeID>0 AnalyzeTask!
-		cat3 := datacoord.NewCatalog(kv, "", "")
+		cat3 := datacoord.NewCatalog(kv, "")
 		am3, err := analyze.NewAnalyzeMeta(ctx, cat3)
 		require.NoError(t, err)
 		tm3, err := ctask.NewCompactionTaskMeta(ctx, cat3)
@@ -3381,7 +3383,7 @@ func TestRound9_AnalyzeRetrySaveFailure_QueuedParentGuard_AndZeroSlotUncanceledR
 		inspector3.cleanFailedTasks()
 		require.Equal(t, int32(1), unlockCount3.Load())
 
-		reloadedAM3, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		reloadedAM3, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 		require.Nil(t, reloadedAM3.GetTask(analyzeID), "AnalyzeTask record deleted only AFTER Drop confirmed on second restart")
 	})
@@ -3389,7 +3391,7 @@ func TestRound9_AnalyzeRetrySaveFailure_QueuedParentGuard_AndZeroSlotUncanceledR
 	t.Run("P2-2_r9: uncanceled AnalyzeTask Retry+DropTimeout retries Drop in runningTasks under 0 slots then returns to pendingTasks", func(t *testing.T) {
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		cat := datacoord.NewCatalog(kv, "", "")
+		cat := datacoord.NewCatalog(kv, "")
 		am, err := analyze.NewAnalyzeMeta(ctx, cat)
 		require.NoError(t, err)
 
@@ -3469,7 +3471,7 @@ func TestRound9_AnalyzeRetrySaveFailure_QueuedParentGuard_AndZeroSlotUncanceledR
 
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		realCat := datacoord.NewCatalog(kv, "", "")
+		realCat := datacoord.NewCatalog(kv, "")
 
 		const (
 			analyzeID int64 = 19970
@@ -3485,7 +3487,7 @@ func TestRound9_AnalyzeRetrySaveFailure_QueuedParentGuard_AndZeroSlotUncanceledR
 		var allowNewNodeRetrySave atomic.Bool
 
 		cat := &interceptCatalog{
-			DataCoordCatalog: realCat,
+			GenericCatalog: realCat,
 			onUpdate: func(ops ...metastore.UpdateAction) error {
 				for _, op := range ops {
 					at, ok := op.Entry.(*indexpb.AnalyzeTask)
@@ -3578,7 +3580,7 @@ func TestRound9_AnalyzeRetrySaveFailure_QueuedParentGuard_AndZeroSlotUncanceledR
 		require.Zero(t, newNodeDropCalls.Load(), "DropAnalyze(newNode) MUST NOT be called when (JobStateRetry, newNode) save failed")
 		require.True(t, at.HasPendingWorkerDrop())
 		// Verify KV genuinely has (InProgress, newNode) while DN entry is untouched!
-		reloadedKV, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		reloadedKV, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 		require.Equal(t, indexpb.JobState_JobStateInProgress, reloadedKV.GetTask(analyzeID).GetState())
 		require.Equal(t, newNode, reloadedKV.GetTask(analyzeID).GetNodeID())
@@ -3600,7 +3602,7 @@ func TestRound9_AnalyzeRetrySaveFailure_QueuedParentGuard_AndZeroSlotUncanceledR
 		require.Equal(t, int32(1), newNodeDropCalls.Load(), "DropAnalyze(newNode) must execute once (JobStateRetry, newNode) persists")
 		require.False(t, at.HasPendingWorkerDrop())
 
-		finalKV, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		finalKV, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 		require.Equal(t, indexpb.JobState_JobStateInit, finalKV.GetTask(analyzeID).GetState())
 		require.Equal(t, int64(0), finalKV.GetTask(analyzeID).GetNodeID())
@@ -3619,7 +3621,7 @@ func TestRound9_AnalyzeRetrySaveFailure_QueuedParentGuard_AndZeroSlotUncanceledR
 
 		// Process 1 (legacy HEAD crash after DropAnalyze before reset):
 		// KV retains AnalyzeTask (InProgress, NodeID=11) + obsolete Clustering parent (analyzing).
-		cat1 := datacoord.NewCatalog(kv, "", "")
+		cat1 := datacoord.NewCatalog(kv, "")
 		am1, err := analyze.NewAnalyzeMeta(ctx, cat1)
 		require.NoError(t, err)
 		tm1, err := ctask.NewCompactionTaskMeta(ctx, cat1)
@@ -3649,11 +3651,11 @@ func TestRound9_AnalyzeRetrySaveFailure_QueuedParentGuard_AndZeroSlotUncanceledR
 
 		// Process 2 (upgraded binary): observe exact KV persistence order:
 		// JobStateRetry MUST be persisted BEFORE DropAnalyze(11), followed by (JobStateFailed, NodeID=0).
-		realCat2 := datacoord.NewCatalog(kv, "", "")
+		realCat2 := datacoord.NewCatalog(kv, "")
 		var sawRetryBeforeDrop atomic.Bool
 		var dropCalled atomic.Bool
 		cat2 := &interceptCatalog{
-			DataCoordCatalog: realCat2,
+			GenericCatalog: realCat2,
 			onUpdate: func(ops ...metastore.UpdateAction) error {
 				for _, op := range ops {
 					if at, ok := op.Entry.(*indexpb.AnalyzeTask); ok && at.GetTaskID() == analyzeID {
@@ -3689,7 +3691,7 @@ func TestRound9_AnalyzeRetrySaveFailure_QueuedParentGuard_AndZeroSlotUncanceledR
 		cluster2.EXPECT().DropAnalyze(nodeID, analyzeID).RunAndReturn(func(int64, int64) error {
 			// Verify directly from underlying KV that (JobStateRetry, nodeID) is
 			// ALREADY durably persisted before DropAnalyze executes!
-			snapAM, snapErr := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+			snapAM, snapErr := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, ""))
 			if snapErr == nil {
 				if snap := snapAM.GetTask(analyzeID); snap != nil {
 					kvRetryStateAtDrop.Store(int32(snap.GetState()))
@@ -3724,12 +3726,12 @@ func TestRound9_AnalyzeRetrySaveFailure_QueuedParentGuard_AndZeroSlotUncanceledR
 		require.Equal(t, nodeID, kvRetryNodeAtDrop.Load(),
 			"underlying KV must retain nodeID alongside JobStateRetry before DropAnalyze")
 
-		reloadedAM, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		reloadedAM, err := analyze.NewAnalyzeMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 		require.Equal(t, indexpb.JobState_JobStateFailed, reloadedAM.GetTask(analyzeID).GetState())
 		require.Equal(t, int64(0), reloadedAM.GetTask(analyzeID).GetNodeID())
 
-		reloadedTM, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		reloadedTM, err := ctask.NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 		tasks := reloadedTM.GetCompactionTasksByTriggerID(31)
 		require.Len(t, tasks, 1)
@@ -3746,7 +3748,7 @@ func TestRound9_AnalyzeRetrySaveFailure_QueuedParentGuard_AndZeroSlotUncanceledR
 			nodeID    int64 = 11
 			segID     int64 = 1982
 		)
-		cat := datacoord.NewCatalog(kv, "", "")
+		cat := datacoord.NewCatalog(kv, "")
 		am, err := analyze.NewAnalyzeMeta(ctx, cat)
 		require.NoError(t, err)
 		tm, err := ctask.NewCompactionTaskMeta(ctx, cat)
@@ -3842,7 +3844,7 @@ func TestRound9_AnalyzeRetrySaveFailure_QueuedParentGuard_AndZeroSlotUncanceledR
 	t.Run("P2-2_r11: public SummaryCompactionState, GetCompactionInfo, and TaskStatsJSON never expose internal markers", func(t *testing.T) {
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		cat := datacoord.NewCatalog(kv, "", "")
+		cat := datacoord.NewCatalog(kv, "")
 		tm, err := ctask.NewCompactionTaskMeta(ctx, cat)
 		require.NoError(t, err)
 
@@ -3906,5 +3908,15 @@ func TestRound9_AnalyzeRetrySaveFailure_QueuedParentGuard_AndZeroSlotUncanceledR
 		require.NotContains(t, statsJSON, "clustering compaction dispatch pending")
 		require.NotContains(t, statsJSON, "clustering compaction worker failure retryable: pending worker drop")
 		require.Contains(t, statsJSON, "real worker failure")
+	})
+}
+
+func matchCompactionSave(pred func(*datapb.CompactionTask) bool) any {
+	return mock.MatchedBy(func(a metastore.UpdateAction) bool {
+		if a.Type == metastore.ActionDelete {
+			return false
+		}
+		ct, ok := a.Entry.(*datapb.CompactionTask)
+		return ok && pred(ct)
 	})
 }

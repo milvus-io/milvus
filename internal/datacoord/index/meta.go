@@ -20,9 +20,7 @@ package index
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -89,7 +87,7 @@ func validateIndexStorePathVersionForFinish(buildID int64, requested, actual ind
 type IndexMeta struct {
 	summarySource metacache.MetaView
 	ctx           context.Context
-	Catalog       metastore.DataCoordCatalog
+	Catalog       metastore.GenericCatalog
 
 	// fieldIndexLock protects collection index definitions and serializes the
 	// resident publication of segment index records observed together by
@@ -194,7 +192,7 @@ func (m *segmentBuildInfo) GetTaskStats() []*metricsinfo.IndexTaskStats {
 }
 
 // NewMeta creates meta from provided `kv.TxnKV`
-func NewIndexMeta(ctx context.Context, catalog metastore.DataCoordCatalog, collectionIDs []int64) (*IndexMeta, error) {
+func NewIndexMeta(ctx context.Context, catalog metastore.GenericCatalog, collectionIDs []int64) (*IndexMeta, error) {
 	mt := &IndexMeta{
 		ctx:                         ctx,
 		Catalog:                     catalog,
@@ -222,7 +220,7 @@ func (m *IndexMeta) reloadFromKV(collectionIDs []int64) error {
 	collectionSegIdxes := make([][]*model.SegmentIndex, len(collectionIDs))
 	g, _ := errgroup.WithContext(m.ctx)
 	g.Go(func() error {
-		fieldIndexes, err := m.Catalog.ListIndexes(m.ctx)
+		fieldIndexes, err := metastore.ListValues[*model.Index](m.ctx, m.Catalog, metastore.IndexType, nil)
 		if err != nil {
 			mlog.Error(context.TODO(), "indexMeta reloadFromKV load field indexes fail", mlog.Err(err))
 			return err
@@ -239,7 +237,7 @@ func (m *IndexMeta) reloadFromKV(collectionIDs []int64) error {
 		for i, collID := range collectionIDs {
 			i, collID := i, collID
 			futures = append(futures, pool.Submit(func() (any, error) {
-				segIdxes, err := m.Catalog.ListSegmentIndexes(m.ctx, collID)
+				segIdxes, err := metastore.ListSegmentIndexes(m.ctx, m.Catalog, collID)
 				if err != nil {
 					return nil, err
 				}
@@ -387,7 +385,9 @@ func (m *IndexMeta) alterSegmentIndexes(segIdxes []*model.SegmentIndex) error {
 }
 
 func (m *IndexMeta) alterSegmentIndexesWithContext(ctx context.Context, segIdxes []*model.SegmentIndex) error {
-	err := m.Catalog.AlterSegmentIndexes(ctx, segIdxes)
+	err := m.Catalog.Update(ctx, lo.Map(segIdxes, func(segIdx *model.SegmentIndex, _ int) metastore.UpdateAction {
+		return metastore.SaveSegmentIndex(segIdx)
+	})...)
 	if err != nil {
 		mlog.Error(ctx, "failed to alter segments index in meta store", mlog.Int("segment indexes num", len(segIdxes)),
 			mlog.Err(err))
@@ -395,7 +395,7 @@ func (m *IndexMeta) alterSegmentIndexesWithContext(ctx context.Context, segIdxes
 	}
 	m.fieldIndexLock.Lock()
 	for _, segIdx := range segIdxes {
-		// A successful AlterSegmentIndexes creates or replaces the catalog
+		// A successful save creates or replaces the catalog
 		// row even when this record was previously manifest-resident.
 		segIdx = model.CloneSegmentIndex(segIdx)
 		segIdx.ManifestPublished = false
@@ -442,6 +442,9 @@ func (m *IndexMeta) updateSegIndexMeta(segIdx *model.SegmentIndex, updateFunc fu
 //
 // Precondition: the caller holds keyLock for taskInfo.BuildID.
 func (m *IndexMeta) buildFinishedSegmentIndex(segIdx *model.SegmentIndex, taskInfo *workerpb.IndexTaskInfo) (*model.SegmentIndex, error) {
+	if segIdx.IndexID < 0 && taskInfo.GetState() == commonpb.IndexState_Finished && len(taskInfo.GetIndexFileKeys()) == 0 {
+		return nil, merr.WrapErrDataIntegrityMsg("PK lookup build %d returned no files", segIdx.BuildID)
+	}
 	actualPathVersion := taskInfo.GetIndexStorePathVersion()
 	// Failed/empty results may be synthesized by the scheduler without a
 	// worker payload. They carry no artifact layout; retain the dispatched
@@ -502,470 +505,6 @@ func (m *IndexMeta) UpdateIndexTasksMetrics() {
 	}
 }
 
-func checkIdenticalJSON(index *model.Index, req *indexpb.CreateIndexRequest) bool {
-	// Compare JSON path.
-	jsonPath1, _ := GetIndexParam(index.IndexParams, common.JSONPathKey)
-	jsonPath2, _ := GetIndexParam(req.GetIndexParams(), common.JSONPathKey)
-	if jsonPath1 != jsonPath2 {
-		return false
-	}
-	// Compare JSON cast type (case-insensitive).
-	castType1, _ := GetIndexParam(index.IndexParams, common.JSONCastTypeKey)
-	castType2, _ := GetIndexParam(req.GetIndexParams(), common.JSONCastTypeKey)
-	if !strings.EqualFold(strings.TrimSpace(castType1), strings.TrimSpace(castType2)) {
-		return false
-	}
-	// Compare JSON cast function (case-insensitive).
-	castFunc1, _ := GetIndexParam(index.IndexParams, common.JSONCastFunctionKey)
-	castFunc2, _ := GetIndexParam(req.GetIndexParams(), common.JSONCastFunctionKey)
-	return strings.EqualFold(strings.TrimSpace(castFunc1), strings.TrimSpace(castFunc2))
-}
-
-func sameKeyValuePairs(a, b []*commonpb.KeyValuePair) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for _, p1 := range a {
-		found := false
-		for _, p2 := range b {
-			if p2.Key == p1.Key && p2.Value == p1.Value {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false
-		}
-	}
-	return true
-}
-
-type scalarBuildKey struct {
-	indexType      string
-	jsonPath       string
-	jsonCastType   string
-	jsonCastFunc   string
-	minGram        string
-	maxGram        string
-	fmSaSampleRate string
-	fmBlockBytes   string
-	bitmapLimit    string
-	hybridLowType  string
-	hybridHighType string
-}
-
-func normalizeScalarBuildKey(params []*commonpb.KeyValuePair, isJSON bool) (scalarBuildKey, bool) {
-	normalizeInt := func(raw string) string {
-		if n, err := strconv.Atoi(raw); err == nil {
-			return strconv.Itoa(n)
-		}
-		return raw
-	}
-	// NGRAM native parsing uses std::from_chars<uint64_t>, which accepts leading
-	// zeros but rejects leading '+' or whitespace.
-	normalizeUnsignedInt := func(raw string) string {
-		if n, err := strconv.ParseUint(raw, 10, 64); err == nil {
-			return strconv.FormatUint(n, 10)
-		}
-		return raw
-	}
-	var (
-		rawType        string
-		jsonPath       string
-		jsonCastType   string
-		jsonCastFunc   string
-		minGram        string
-		maxGram        string
-		fmSaSampleRate string
-		hasFmSample    bool
-		fmBlockBytes   string
-		hasFmBlock     bool
-		bitmapLimit    string
-		hybridLowType  string
-		hybridHighType string
-	)
-	for _, p := range params {
-		switch p.GetKey() {
-		case common.IndexTypeKey:
-			rawType = p.GetValue()
-		case common.JSONPathKey:
-			jsonPath = p.GetValue()
-		case common.JSONCastTypeKey:
-			jsonCastType = p.GetValue()
-		case common.JSONCastFunctionKey:
-			jsonCastFunc = p.GetValue()
-		case indexparamcheck.MinGramKey:
-			minGram = p.GetValue()
-		case indexparamcheck.MaxGramKey:
-			maxGram = p.GetValue()
-		case indexparamcheck.FmSaSampleRateKey:
-			fmSaSampleRate = p.GetValue()
-			hasFmSample = true
-		case indexparamcheck.FmBlockBytesKey:
-			fmBlockBytes = p.GetValue()
-			hasFmBlock = true
-		case common.BitmapCardinalityLimitKey:
-			bitmapLimit = p.GetValue()
-		case common.HybridLowCardinalityIndexTypeKey:
-			hybridLowType = p.GetValue()
-		case common.HybridHighCardinalityIndexTypeKey:
-			hybridHighType = p.GetValue()
-		}
-	}
-	if !indexparamcheck.IsScalarIndexType(rawType) {
-		return scalarBuildKey{}, false
-	}
-	normType := indexparamcheck.NormalizeScalarIndexType(rawType)
-	key := scalarBuildKey{
-		indexType: normType,
-	}
-	if isJSON {
-		key.jsonPath = jsonPath
-		key.jsonCastType = strings.ToUpper(strings.TrimSpace(jsonCastType))
-		// NGRAM, flat JSON, and JSON array projections never apply json_cast_function.
-		if normType != indexparamcheck.IndexNGRAM &&
-			key.jsonCastType != "JSON" &&
-			!indexparamcheck.IsJSONArrayCastType(key.jsonCastType) {
-			key.jsonCastFunc = strings.ToUpper(strings.TrimSpace(jsonCastFunc))
-		}
-	}
-	switch normType {
-	case indexparamcheck.IndexNGRAM:
-		key.minGram = normalizeUnsignedInt(minGram)
-		key.maxGram = normalizeUnsignedInt(maxGram)
-	case indexparamcheck.IndexFMINDEX:
-		if hasFmSample {
-			key.fmSaSampleRate = normalizeInt(fmSaSampleRate)
-		} else {
-			key.fmSaSampleRate = strconv.Itoa(indexparamcheck.FmSaSampleRateDefault)
-		}
-		if hasFmBlock {
-			key.fmBlockBytes = normalizeInt(fmBlockBytes)
-		} else {
-			key.fmBlockBytes = strconv.Itoa(indexparamcheck.FmBlockBytesDefault)
-		}
-	case indexparamcheck.IndexHybrid:
-		key.bitmapLimit = normalizeInt(bitmapLimit)
-		if hybridLowType != "" {
-			key.hybridLowType = indexparamcheck.NormalizeScalarIndexType(hybridLowType)
-		}
-		if hybridHighType != "" {
-			key.hybridHighType = indexparamcheck.NormalizeScalarIndexType(hybridHighType)
-		}
-	}
-	return key, true
-}
-
-// findScalarAutoIndexDrift matches an existing scalar AutoIndex when the server's
-// default AutoIndex type drifted after creation. Kept self-contained so it can be
-// removed cleanly once scalar AutoIndex is deprecated.
-func findScalarAutoIndexDrift(candidates []*model.Index, req *indexpb.CreateIndexRequest) *model.Index {
-	reqType, _ := GetIndexParam(req.GetUserIndexParams(), common.IndexTypeKey)
-	if !req.GetIsAutoIndex() && reqType != common.AutoIndexName {
-		return nil
-	}
-	ignoreDrift := func(k string, v any) bool {
-		if indexparams.IsConfigableIndexParam(k) {
-			return true
-		}
-		switch k {
-		case common.JSONPathKey, common.JSONCastTypeKey, common.JSONCastFunctionKey:
-			return true
-		case common.IndexTypeKey:
-			s, ok := v.(string)
-			return ok && s == common.AutoIndexName
-		default:
-			return false
-		}
-	}
-	reqFiltered := filterIndexParams(req.GetUserIndexParams(), ignoreDrift)
-	matches := func(idx *model.Index) bool {
-		idxType, _ := GetIndexParam(idx.UserIndexParams, common.IndexTypeKey)
-		if !idx.IsAutoIndex && idxType != common.AutoIndexName {
-			return false
-		}
-		return checkIdenticalJSON(idx, req) &&
-			sameKeyValuePairs(filterIndexParams(idx.UserIndexParams, ignoreDrift), reqFiltered)
-	}
-	if reqName := req.GetIndexName(); reqName != "" {
-		idx, ok := lo.Find(candidates, func(idx *model.Index) bool {
-			return idx.IndexName == reqName && matches(idx)
-		})
-		return lo.Ternary(ok, idx, nil)
-	}
-	driftMatches := lo.Filter(candidates, func(idx *model.Index, _ int) bool {
-		return matches(idx)
-	})
-	if len(driftMatches) == 1 {
-		return driftMatches[0]
-	}
-	return nil
-}
-
-func checkParams(ctx context.Context, fieldIndex *model.Index, req *indexpb.CreateIndexRequest) bool {
-	metaTypeParams := DeleteParams(fieldIndex.TypeParams, []string{common.MmapEnabledKey, common.WarmupKey})
-	reqTypeParams := DeleteParams(req.GetTypeParams(), []string{common.MmapEnabledKey, common.WarmupKey})
-	if !sameKeyValuePairs(metaTypeParams, reqTypeParams) {
-		return false
-	}
-
-	idxType, _ := GetIndexParam(fieldIndex.UserIndexParams, common.IndexTypeKey)
-	useAutoIndex := fieldIndex.IsAutoIndex || idxType == common.AutoIndexName
-	ignoreConfigurable := func(k string, _ any) bool {
-		return indexparams.IsConfigableIndexParam(k)
-	}
-	metaUserParams := filterIndexParams(fieldIndex.UserIndexParams, ignoreConfigurable)
-	reqUserParams := filterIndexParams(req.GetUserIndexParams(), ignoreConfigurable)
-	if len(metaUserParams) != len(reqUserParams) {
-		return false
-	}
-	for _, param1 := range metaUserParams {
-		exist := false
-		for _, param2 := range reqUserParams {
-			if param2.Key == param1.Key && param2.Value == param1.Value {
-				exist = true
-				break
-			}
-			if param1.Key == common.MetricTypeKey &&
-				param2.Key == param1.Key &&
-				useAutoIndex &&
-				!req.GetUserAutoindexMetricTypeSpecified() {
-				mlog.Warn(ctx, "user not specify autoindex metric type, autoindex config has changed, use old metric for compatibility",
-					mlog.String("old metric type", param1.Value), mlog.String("new metric type", param2.Value))
-				exist = true
-				break
-			}
-		}
-		if !exist {
-			return false
-		}
-	}
-	return true
-}
-
-// PlanCreateIndex validates index creation policy, resolves unnamed index names,
-// and checks collection-wide name uniqueness and idempotency in a single read-locked pass.
-func (m *IndexMeta) PlanCreateIndex(
-	ctx context.Context,
-	req *indexpb.CreateIndexRequest,
-	defaultBaseName string,
-	isVector bool,
-	isJSON bool,
-) (UniqueID, string, error) {
-	m.fieldIndexLock.RLock()
-	defer m.fieldIndexLock.RUnlock()
-
-	reqName := req.GetIndexName()
-	reqPath, _ := GetIndexParam(req.GetIndexParams(), common.JSONPathKey)
-	targetName := lo.Ternary(reqName != "", reqName, defaultBaseName)
-
-	// Collect active indexes on the target field (scoped by json_path for JSON) and any name collision.
-	var candidates []*model.Index
-	var collidingIndex *model.Index
-	for _, idx := range m.Indexes[req.GetCollectionID()] {
-		if idx.IsDeleted {
-			continue
-		}
-		if idx.FieldID == req.GetFieldID() {
-			idxPath, _ := GetIndexParam(idx.IndexParams, common.JSONPathKey)
-			if isVector || !isJSON || idxPath == reqPath {
-				candidates = append(candidates, idx)
-			}
-		}
-		if idx.IndexName == targetName && (collidingIndex == nil || idx.IndexID < collidingIndex.IndexID) {
-			collidingIndex = idx
-		}
-	}
-	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].IndexID < candidates[j].IndexID
-	})
-
-	reqKey, hasReqKey := normalizeScalarBuildKey(req.GetIndexParams(), isJSON)
-	sameBuildKey := func(idx *model.Index) bool {
-		idxKey, ok := normalizeScalarBuildKey(idx.IndexParams, isJSON)
-		return hasReqKey && ok && idxKey == reqKey
-	}
-
-	// 1. Idempotency check (normalized build key first, then legacy scalar AutoIndex drift fallback).
-	var matchedIdx *model.Index
-	if isVector {
-		matchedIdx, _ = lo.Find(candidates, func(idx *model.Index) bool {
-			return (reqName == "" || idx.IndexName == reqName) && checkParams(ctx, idx, req)
-		})
-	} else if !hasReqKey {
-		// Fallback for scalar/JSON indexes without a recognized index_type.
-		matchedIdx, _ = lo.Find(candidates, func(idx *model.Index) bool {
-			return (reqName == "" || idx.IndexName == reqName) && checkParams(ctx, idx, req) && (!isJSON || checkIdenticalJSON(idx, req))
-		})
-	} else if reqName != "" {
-		if idx, ok := lo.Find(candidates, func(idx *model.Index) bool {
-			return idx.IndexName == reqName && sameBuildKey(idx)
-		}); ok {
-			matchedIdx = idx
-		} else {
-			matchedIdx = findScalarAutoIndexDrift(candidates, req)
-		}
-	} else if idx, ok := lo.Find(candidates, func(idx *model.Index) bool {
-		return idx.IndexName == defaultBaseName && sameBuildKey(idx)
-	}); ok {
-		matchedIdx = idx
-	} else if idx := findScalarAutoIndexDrift(candidates, req); idx != nil {
-		matchedIdx = idx
-	} else if idx, ok := lo.Find(candidates, sameBuildKey); ok {
-		matchedIdx = idx
-	}
-
-	if matchedIdx != nil {
-		if reqVisible, reqHasVisible := common.IsIndexVisible(req.GetIndexParams()...); reqHasVisible {
-			existingVisible, _ := common.IsIndexVisible(matchedIdx.IndexParams...)
-			if reqVisible != existingVisible {
-				return 0, "", merr.WrapErrParameterInvalidMsg(
-					"index %q already exists with %s=%t; use AlterIndex to change %s",
-					matchedIdx.IndexName,
-					common.IndexVisibleKey,
-					existingVisible,
-					common.IndexVisibleKey)
-			}
-		}
-		return matchedIdx.IndexID, matchedIdx.IndexName, ErrIndexOperationIgnored
-	}
-
-	// 2. Permanent InputError validations (single vector index, scalar dedup & per-field cap).
-	if isVector {
-		if len(candidates) > 0 {
-			return 0, "", merr.WrapErrParameterInvalidMsg(
-				"creating multiple indexes on a vector field is not supported")
-		}
-	} else {
-		if dup, ok := lo.Find(candidates, sameBuildKey); ok {
-			return 0, "", merr.WrapErrParameterInvalidMsg(
-				"field %d already has index %q with the same definition",
-				req.GetFieldID(),
-				dup.IndexName)
-		}
-		maxScalarIndexes := paramtable.Get().DataCoordCfg.MultiScalarIndexMaxNumPerField.GetAsInt()
-		if len(candidates) >= maxScalarIndexes {
-			return 0, "", merr.WrapErrParameterInvalidMsg(
-				"field %d already has %d indexes, the limit is %d",
-				req.GetFieldID(),
-				len(candidates),
-				maxScalarIndexes)
-		}
-	}
-
-	// 3. Collection-wide index name uniqueness check.
-	if collidingIndex != nil {
-		if reqName == "" {
-			return 0, "", merr.WrapErrParameterInvalidMsg(
-				"index name %q derived for field %d is already used by an index with a different definition; specify index_name explicitly",
-				targetName,
-				req.GetFieldID())
-		}
-		mlog.Warn(ctx, "index name is already used by another index in this collection",
-			mlog.String("source index", fmt.Sprintf("{index_name: %s, field_id: %d, index_params: %v, user_params: %v, type_params: %v}",
-				collidingIndex.IndexName, collidingIndex.FieldID, collidingIndex.IndexParams, collidingIndex.UserIndexParams, collidingIndex.TypeParams)),
-			mlog.String("current index", fmt.Sprintf("{index_name: %s, field_id: %d, index_params: %v, user_params: %v, type_params: %v}",
-				req.GetIndexName(), req.GetFieldID(), req.GetIndexParams(), req.GetUserIndexParams(), req.GetTypeParams())))
-		return 0, "", merr.WrapErrParameterInvalidMsg("index name is already used by another index in this collection")
-	}
-
-	// 4. Multi-scalar software-upgrade / operator gate.
-	if !isVector && len(candidates) > 0 {
-		if err := checkMultiScalarIndex(); err != nil {
-			return 0, "", err
-		}
-	}
-
-	return 0, targetName, nil
-}
-
-// checkMultiScalarIndex rejects creating a second scalar index on a field while
-// dataCoord.index.multiScalarIndex.enable is not enabled.
-func checkMultiScalarIndex() error {
-	if paramtable.Get().DataCoordCfg.MultiScalarIndexEnable.GetAsBool() {
-		return nil
-	}
-	return merr.WrapErrParameterInvalidMsg("creating multiple indexes on same field is not supported")
-}
-
-// ValidateRestoredIndexes checks restored snapshot indexes against vector
-// single-index, scalar per-field cap, duplicate definition, and multi-scalar rules.
-func ValidateRestoredIndexes(
-	schema *schemapb.CollectionSchema,
-	indexes []*indexpb.IndexInfo,
-) error {
-	if len(indexes) == 0 {
-		return nil
-	}
-	type indexIdentity struct {
-		fieldID  int64
-		jsonPath string
-	}
-	type scalarIdentityBuildKey struct {
-		id       indexIdentity
-		buildKey scalarBuildKey
-	}
-
-	maxScalarIndexes := paramtable.Get().DataCoordCfg.MultiScalarIndexMaxNumPerField.GetAsInt()
-	seenNames := make(map[string]struct{}, len(indexes))
-	indexesPerIdentity := make(map[indexIdentity]int, len(indexes))
-	seenBuildKeys := make(map[scalarIdentityBuildKey]string, len(indexes))
-	var multiScalarFieldIDs []int64
-
-	for _, indexInfo := range indexes {
-		if name := indexInfo.GetIndexName(); name != "" {
-			if _, dup := seenNames[name]; dup {
-				return merr.WrapErrParameterInvalidMsg(
-					"duplicate index name %q", name)
-			}
-			seenNames[name] = struct{}{}
-		}
-		fid := indexInfo.GetFieldID()
-		field := typeutil.GetField(schema, fid)
-		isJSON := field != nil && typeutil.IsJSONType(field.GetDataType())
-		var path string
-		if isJSON {
-			path, _ = funcutil.GetAttrByKeyFromRepeatedKV(common.JSONPathKey, indexInfo.GetIndexParams())
-		}
-		id := indexIdentity{fid, path}
-		count := indexesPerIdentity[id] + 1
-		indexesPerIdentity[id] = count
-
-		if field != nil && typeutil.IsVectorType(field.GetDataType()) {
-			if count > 1 {
-				return merr.WrapErrParameterInvalidMsg(
-					"creating multiple indexes on vector field %d is not supported",
-					fid)
-			}
-			continue
-		}
-		if count > maxScalarIndexes {
-			return merr.WrapErrParameterInvalidMsg(
-				"field %d has %d indexes, the limit is %d",
-				fid, count, maxScalarIndexes)
-		}
-		if buildKey, ok := normalizeScalarBuildKey(indexInfo.GetIndexParams(), isJSON); ok {
-			gk := scalarIdentityBuildKey{id: id, buildKey: buildKey}
-			if prevName, dup := seenBuildKeys[gk]; dup {
-				return merr.WrapErrParameterInvalidMsg(
-					"field %d has duplicate scalar index definition (%q and %q)",
-					fid, prevName, indexInfo.GetIndexName())
-			}
-			seenBuildKeys[gk] = indexInfo.GetIndexName()
-		}
-		if count == 2 {
-			multiScalarFieldIDs = append(multiScalarFieldIDs, fid)
-		}
-	}
-
-	for _, fid := range multiScalarFieldIDs {
-		if err := checkMultiScalarIndex(); err != nil {
-			return merr.Wrapf(err, "failed to validate indexes on field %d", fid)
-		}
-	}
-	return nil
-}
-
 // CreateIndex persists index and installs it. It takes ownership of index:
 // the caller must not use index afterwards, since its TypeParams, IndexParams
 // and UserIndexParams are replaced by shared, read-only lists.
@@ -973,7 +512,7 @@ func (m *IndexMeta) CreateIndex(ctx context.Context, index *model.Index) error {
 	mlog.Info(ctx, "meta update: CreateIndex", mlog.Int64("collectionID", index.CollectionID),
 		mlog.Int64("fieldID", index.FieldID), mlog.Int64("indexID", index.IndexID), mlog.String("indexName", index.IndexName))
 
-	if err := m.Catalog.CreateIndex(ctx, index); err != nil {
+	if err := m.Catalog.Update(ctx, metastore.SaveIndex(index)); err != nil {
 		mlog.Error(ctx, "meta update: CreateIndex save meta fail", mlog.Int64("collectionID", index.CollectionID),
 			mlog.Int64("fieldID", index.FieldID), mlog.Int64("indexID", index.IndexID),
 			mlog.String("indexName", index.IndexName), mlog.Err(err))
@@ -993,7 +532,7 @@ func (m *IndexMeta) CreateIndex(ctx context.Context, index *model.Index) error {
 // ownership of each index and replaces its param lists by shared, read-only
 // lists, so the caller must not use the indexes afterwards.
 func (m *IndexMeta) AlterIndex(ctx context.Context, indexes ...*model.Index) error {
-	err := m.Catalog.AlterIndexes(ctx, indexes)
+	err := m.Catalog.Update(ctx, saveIndexes(indexes)...)
 	if err != nil {
 		return err
 	}
@@ -1029,7 +568,7 @@ func (m *IndexMeta) AddSegmentIndex(ctx context.Context, segIndex *model.Segment
 	if segIndex.IndexState == commonpb.IndexState_IndexStateNone {
 		segIndex.IndexState = commonpb.IndexState_Unissued
 	}
-	if err := m.Catalog.CreateSegmentIndex(ctx, segIndex); err != nil {
+	if err := m.Catalog.Update(ctx, metastore.SaveSegmentIndex(segIndex)); err != nil {
 		mlog.Warn(ctx, "meta update: adding segment index failed",
 			mlog.Int64("segmentID", segIndex.SegmentID), mlog.Int64("indexID", segIndex.IndexID),
 			mlog.Int64("buildID", segIndex.BuildID), mlog.String("indexType", segIndex.IndexType), mlog.Err(err))
@@ -1190,6 +729,75 @@ func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs 
 	return ret
 }
 
+// GetPKLookupIndexFailure shares the newest-build rule with readiness. A
+// superseded failed task must never trigger a replacement of a usable segment.
+func (m *IndexMeta) GetPKLookupIndexFailure(collectionID, segmentID, pkFieldID UniqueID) (string, bool) {
+	if pkFieldID <= 0 {
+		return "", false
+	}
+	var reason string
+	var failed bool
+	m.readSegmentIndexRecords(segmentID, func(records segmentIndexRecords) {
+		task, _ := records.lookup(-pkFieldID)
+		if task != nil && task.CollectionID == collectionID && !task.IsDeleted && task.IndexState == commonpb.IndexState_Failed {
+			reason, failed = task.FailReason, true
+		}
+	})
+	return reason, failed
+}
+
+// GetPKLookupIndexReady inspects the newest record without opening a manifest.
+// A successful no-file completion (valid for ordinary small indexes) cannot
+// serve as the access path for an unsorted segment.
+func (m *IndexMeta) GetPKLookupIndexReady(collectionID, segmentID, pkFieldID UniqueID) bool {
+	if pkFieldID <= 0 {
+		return false
+	}
+	ready := false
+	m.readSegmentIndexRecords(segmentID, func(records segmentIndexRecords) {
+		task, summary := records.lookup(-pkFieldID)
+		if task != nil {
+			ready = task.CollectionID == collectionID && !task.IsDeleted && task.IndexState == commonpb.IndexState_Finished &&
+				task.IndexType == common.PKIndexTypeSTLSort && task.HasArtifact()
+		} else if summary != nil {
+			ready = summary.GetBuildId() > 0 && records.segment.GetCollectionID() == collectionID && summary.GetFieldId() == pkFieldID &&
+				summary.GetIndexType() == common.PKIndexTypeSTLSort && summary.GetHasArtifact() && records.segment.GetManifestHasIndex()
+		}
+	})
+	return ready
+}
+
+// System indexes have no collection DDL row. Derive the physical definition
+// even when the write policy changes, for recovery, loading and file ownership.
+func (m *IndexMeta) pkLookupDefinition(collectionID int64) *model.Index {
+	if m.getCollectionSchema == nil {
+		return nil
+	}
+	return pkLookupDefinition(collectionID, indexparams.PKLookupFieldID(m.getCollectionSchema(collectionID)))
+}
+
+func pkLookupDefinition(collectionID, fieldID int64) *model.Index {
+	if fieldID <= 0 {
+		return nil
+	}
+	return model.UnmarshalIndexModel(&indexpb.FieldIndex{IndexInfo: indexparams.PKLookupIndex(collectionID, fieldID)})
+}
+
+func (m *IndexMeta) definitionLocked(collectionID, indexID int64) *model.Index {
+	if indexID < 0 {
+		// Preserve ownership during schema-cache misses. Only the inspector
+		// can issue a new build, after validating the actual primary field.
+		if m.getCollectionSchema != nil {
+			schema := m.getCollectionSchema(collectionID)
+			if schema == nil || indexparams.PKLookupFieldID(schema) == -indexID {
+				return pkLookupDefinition(collectionID, -indexID)
+			}
+		}
+		return nil
+	}
+	return m.Indexes[collectionID][indexID]
+}
+
 // GetIndexesForCollection returns the live indexes of the collection, all of
 // them when indexName is empty.
 func (m *IndexMeta) GetIndexesForCollection(collID UniqueID, indexName string) []*model.Index {
@@ -1272,7 +880,7 @@ func (m *IndexMeta) indexKindByID(collectionID, indexID UniqueID) indexKind {
 	classify := m.indexClassifier(collectionID)
 	m.fieldIndexLock.RLock()
 	defer m.fieldIndexLock.RUnlock()
-	return classify(m.Indexes[collectionID][indexID])
+	return classify(m.definitionLocked(collectionID, indexID))
 }
 
 func (m *IndexMeta) isJSONFlatIndexByID(collectionID, indexID UniqueID) bool {
@@ -1292,7 +900,7 @@ func (m *IndexMeta) indexMigrationClassifier() func(UniqueID, UniqueID) indexKin
 		}
 		m.fieldIndexLock.RLock()
 		defer m.fieldIndexLock.RUnlock()
-		index := m.Indexes[collectionID][indexID]
+		index := m.definitionLocked(collectionID, indexID)
 		if index == nil || index.IsDeleted {
 			return indexAbsent
 		}
@@ -1399,7 +1007,7 @@ func (m *IndexMeta) MarkIndexAsDeleted(ctx context.Context, collID UniqueID, ind
 	if len(indexes) == 0 {
 		return nil
 	}
-	err := m.Catalog.AlterIndexes(ctx, indexes)
+	err := m.Catalog.Update(ctx, saveIndexes(indexes)...)
 	if err != nil {
 		mlog.Error(ctx, "failed to alter index meta in meta store", mlog.Int("indexes num", len(indexes)), mlog.Err(err))
 		return err
@@ -1489,6 +1097,11 @@ func (m *IndexMeta) GetQueryViewIndexSnapshot(collectionID UniqueID, segmentIDs 
 		if !index.IsDeleted && classify(index) == indexPhysical {
 			indexes = append(indexes, index)
 		}
+	}
+	// Only physical snapshots include the implicit PK definition. It is
+	// deliberately absent from GetIndexesForCollection and public index DDL.
+	if pk := m.pkLookupDefinition(collectionID); pk != nil {
+		indexes = append(indexes, pk)
 	}
 	segmentIndexes := make(map[int64]map[UniqueID]*model.SegmentIndex, len(segmentIDs))
 	for _, segmentID := range segmentIDs {
@@ -1586,13 +1199,8 @@ func (m *IndexMeta) GetSegmentIndexTasksLocked(collectionID, segmentID UniqueID,
 		return ret
 	}
 
-	fieldIndexes, ok := m.Indexes[collectionID]
-	if !ok {
-		return ret
-	}
-
 	for _, segIdx := range tasks.Values() {
-		if index, ok := fieldIndexes[segIdx.IndexID]; ok && !index.IsDeleted && !segIdx.IsDeleted && physical(index) {
+		if index := m.definitionLocked(collectionID, segIdx.IndexID); index != nil && !index.IsDeleted && !segIdx.IsDeleted && physical(index) {
 			ret[segIdx.IndexID] = model.CloneSegmentIndex(segIdx)
 		}
 	}
@@ -1618,11 +1226,8 @@ func (m *IndexMeta) rangeSegmentIndexesBySegment(fn func(segIdx *model.SegmentIn
 func (m *IndexMeta) GetFieldIDByIndexID(collID, indexID UniqueID) UniqueID {
 	m.fieldIndexLock.RLock()
 	defer m.fieldIndexLock.RUnlock()
-
-	if fieldIndexes, ok := m.Indexes[collID]; ok {
-		if index, ok := fieldIndexes[indexID]; ok {
-			return index.FieldID
-		}
+	if index := m.definitionLocked(collID, indexID); index != nil {
+		return index.FieldID
 	}
 	return 0
 }
@@ -1630,11 +1235,8 @@ func (m *IndexMeta) GetFieldIDByIndexID(collID, indexID UniqueID) UniqueID {
 func (m *IndexMeta) GetIndexNameByID(collID, indexID UniqueID) string {
 	m.fieldIndexLock.RLock()
 	defer m.fieldIndexLock.RUnlock()
-
-	if fieldIndexes, ok := m.Indexes[collID]; ok {
-		if index, ok := fieldIndexes[indexID]; ok {
-			return index.IndexName
-		}
+	if index := m.definitionLocked(collID, indexID); index != nil {
+		return index.IndexName
 	}
 	return ""
 }
@@ -1643,32 +1245,20 @@ func (m *IndexMeta) GetIndexNameByID(collID, indexID UniqueID) string {
 func (m *IndexMeta) GetIndexParams(collID, indexID UniqueID) []*commonpb.KeyValuePair {
 	m.fieldIndexLock.RLock()
 	defer m.fieldIndexLock.RUnlock()
-
-	fieldIndexes, ok := m.Indexes[collID]
-	if !ok {
-		return nil
+	if index := m.definitionLocked(collID, indexID); index != nil {
+		return index.IndexParams
 	}
-	index, ok := fieldIndexes[indexID]
-	if !ok {
-		return nil
-	}
-	return index.IndexParams
+	return nil
 }
 
 // GetTypeParams returns the stored TypeParams of the index.
 func (m *IndexMeta) GetTypeParams(collID, indexID UniqueID) []*commonpb.KeyValuePair {
 	m.fieldIndexLock.RLock()
 	defer m.fieldIndexLock.RUnlock()
-
-	fieldIndexes, ok := m.Indexes[collID]
-	if !ok {
-		return nil
+	if index := m.definitionLocked(collID, indexID); index != nil {
+		return index.TypeParams
 	}
-	index, ok := fieldIndexes[indexID]
-	if !ok {
-		return nil
-	}
-	return index.TypeParams
+	return nil
 }
 
 func (m *IndexMeta) GetIndexJob(buildID UniqueID) (*model.SegmentIndex, bool) {
@@ -1689,8 +1279,8 @@ func (m *IndexMeta) IsIndexExist(collID, indexID UniqueID) bool {
 }
 
 func (m *IndexMeta) GetLiveIndexFieldIDLocked(collectionID, indexID int64) (int64, bool) {
-	index, exists := m.Indexes[collectionID][indexID]
-	if !exists || index.IsDeleted {
+	index := m.definitionLocked(collectionID, indexID)
+	if index == nil || index.IsDeleted {
 		return 0, false
 	}
 	return index.FieldID, true
@@ -1876,9 +1466,7 @@ func (m *IndexMeta) RemoveSegmentIndex(ctx context.Context, buildID UniqueID) er
 
 // removeSegmentIndex requires the caller to hold KeyLock for this build.
 func (m *IndexMeta) removeSegmentIndex(ctx context.Context, segIdx *model.SegmentIndex) error {
-	buildID := segIdx.BuildID
-
-	err := m.Catalog.DropSegmentIndex(ctx, segIdx.CollectionID, segIdx.PartitionID, segIdx.SegmentID, buildID)
+	err := m.Catalog.Update(ctx, metastore.DropSegmentIndex(segIdx))
 	if err != nil {
 		return err
 	}
@@ -2106,7 +1694,7 @@ func (m *IndexMeta) GetDeletedIndexes() []*model.Index {
 
 func (m *IndexMeta) RemoveIndex(ctx context.Context, collID, indexID UniqueID) error {
 	mlog.Info(ctx, "IndexCoord meta table remove index", mlog.Int64("collectionID", collID), mlog.Int64("indexID", indexID))
-	err := m.Catalog.DropIndex(ctx, collID, indexID)
+	err := m.Catalog.Update(ctx, metastore.DropIndex(collID, indexID))
 	if err != nil {
 		mlog.Info(ctx, "IndexCoord meta table remove index fail", mlog.Int64("collectionID", collID),
 			mlog.Int64("indexID", indexID), mlog.Err(err))
@@ -2375,6 +1963,11 @@ func (m *IndexMeta) RUnlockFieldIndexes() { m.fieldIndexLock.RUnlock() }
 // columns. The caller must hold the read side of fieldIndexLock.
 func (m *IndexMeta) LiveIndexIDsOnColumnsLocked(collectionID int64, columns map[string]struct{}) map[int64]struct{} {
 	indexIDs := make(map[int64]struct{})
+	if pk := m.pkLookupDefinition(collectionID); pk != nil {
+		if _, ok := columns[strconv.FormatInt(pk.FieldID, 10)]; ok {
+			indexIDs[pk.IndexID] = struct{}{}
+		}
+	}
 	for _, index := range m.Indexes[collectionID] {
 		if index.IsDeleted {
 			continue
@@ -2393,3 +1986,10 @@ func (m *IndexMeta) StageSegmentIndexMutation(mut meta.SegmentIndexMutation) (*m
 }
 
 var _ meta.SegmentIndexCatalog = (*IndexMeta)(nil)
+
+// saveIndexes returns the actions that save indexes.
+func saveIndexes(indexes []*model.Index) []metastore.UpdateAction {
+	return lo.Map(indexes, func(index *model.Index, _ int) metastore.UpdateAction {
+		return metastore.SaveIndex(index)
+	})
+}

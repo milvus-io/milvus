@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	globalTask "github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -158,8 +159,8 @@ func TestCompactionTasks_CreateTaskOnWorker_CanceledEntry(t *testing.T) {
 			mt := NewMockCompactionMeta(t)
 			mt.EXPECT().GetCompactionChangeGroup(mock.Anything).Return(nil, nil).Maybe()
 			mt.EXPECT().GetProducerChangeGroup(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
-			catalog := mocks.NewDataCoordCatalog(t)
-			catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil).Once()
+			catalog := mocks.NewGenericCatalog(t)
+			catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Once()
 			taskMeta := NewCompactionTaskMetaOverCatalog(catalog)
 			cluster := session.NewMockCluster(t)
 
@@ -209,12 +210,12 @@ func TestCompactionTasks_CreateTaskOnWorker_CancelDuringRPC(t *testing.T) {
 			alloc := allocator.NewMockAllocator(t)
 			stubBuildRequestForCancel(t, kind, mt, alloc)
 
-			catalog := mocks.NewDataCoordCatalog(t)
+			catalog := mocks.NewGenericCatalog(t)
 			// Phase 1 persists dispatch intent (pipelining, 9) BEFORE CreateCompaction.
-			catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(ct *datapb.CompactionTask) bool {
+			catalog.EXPECT().Update(mock.Anything, matchCompactionSave(func(ct *datapb.CompactionTask) bool {
 				return ct.GetState() == datapb.CompactionTaskState_pipelining && ct.GetNodeID() == 9
 			})).Return(nil).Once()
-			catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(ct *datapb.CompactionTask) bool {
+			catalog.EXPECT().Update(mock.Anything, matchCompactionSave(func(ct *datapb.CompactionTask) bool {
 				return ct.GetState() == datapb.CompactionTaskState_failed && ct.GetNodeID() == meta.NullNodeID
 			})).Return(nil).Once()
 			taskMeta := NewCompactionTaskMetaOverCatalog(catalog)
@@ -250,13 +251,13 @@ func TestCompactionTasks_CreateTaskOnWorker_CancelDuringRPC(t *testing.T) {
 			alloc := allocator.NewMockAllocator(t)
 			stubBuildRequestForCancel(t, kind, mt, alloc)
 
-			catalog := mocks.NewDataCoordCatalog(t)
+			catalog := mocks.NewGenericCatalog(t)
 			// Phase 1 persists dispatch intent (pipelining, 9) BEFORE CreateCompaction;
 			// after Cancel + ambiguous error, promotes to (executing, 9) for Query + Drop.
-			catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(ct *datapb.CompactionTask) bool {
+			catalog.EXPECT().Update(mock.Anything, matchCompactionSave(func(ct *datapb.CompactionTask) bool {
 				return ct.GetState() == datapb.CompactionTaskState_pipelining && ct.GetNodeID() == 9
 			})).Return(nil).Once()
-			catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(ct *datapb.CompactionTask) bool {
+			catalog.EXPECT().Update(mock.Anything, matchCompactionSave(func(ct *datapb.CompactionTask) bool {
 				return ct.GetState() == datapb.CompactionTaskState_executing && ct.GetNodeID() == 9
 			})).Return(nil).Once()
 			taskMeta := NewCompactionTaskMetaOverCatalog(catalog)
@@ -293,13 +294,13 @@ func TestCompactionTasks_CreateTaskOnWorker_CancelDuringRPC(t *testing.T) {
 			alloc := allocator.NewMockAllocator(t)
 			stubBuildRequestForCancel(t, kind, mt, alloc)
 
-			catalog := mocks.NewDataCoordCatalog(t)
-			catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(ct *datapb.CompactionTask) bool {
+			catalog := mocks.NewGenericCatalog(t)
+			catalog.EXPECT().Update(mock.Anything, matchCompactionSave(func(ct *datapb.CompactionTask) bool {
 				return ct.GetState() == datapb.CompactionTaskState_pipelining && ct.GetNodeID() == 11
 			})).Return(errors.New("etcd transient")).Once()
 			if kind == kindClustering {
 				// Clustering's defer retryOnError also attempts to persist incremented RetryTimes.
-				catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(ct *datapb.CompactionTask) bool {
+				catalog.EXPECT().Update(mock.Anything, matchCompactionSave(func(ct *datapb.CompactionTask) bool {
 					return ct.GetState() == datapb.CompactionTaskState_pipelining && ct.GetRetryTimes() == 1
 				})).Return(errors.New("etcd transient")).Once()
 			}
@@ -335,7 +336,7 @@ func TestCompactionTasks_QueryTaskOnWorker_Canceled(t *testing.T) {
 			mt := NewMockCompactionMeta(t)
 			mt.EXPECT().GetCompactionChangeGroup(mock.Anything).Return(nil, nil).Maybe()
 			mt.EXPECT().GetProducerChangeGroup(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
-			catalog := mocks.NewDataCoordCatalog(t)
+			catalog := mocks.NewGenericCatalog(t)
 			taskMeta := NewCompactionTaskMetaOverCatalog(catalog)
 
 			tk := buildCancelTestTask(t, kind, &datapb.CompactionTask{
@@ -370,8 +371,8 @@ func TestCompactionTasks_QueryTaskOnWorker_Canceled(t *testing.T) {
 				mt.EXPECT().GetProducerChangeGroup(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 				// Note: CompleteCompactionMutation / UpdateSegmentsInfo / SavePartitionStats are NOT expected
 				// so any attempt to commit business results will immediately fail the test!
-				catalog := mocks.NewDataCoordCatalog(t)
-				catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(ct *datapb.CompactionTask) bool {
+				catalog := mocks.NewGenericCatalog(t)
+				catalog.EXPECT().Update(mock.Anything, matchCompactionSave(func(ct *datapb.CompactionTask) bool {
 					return ct.GetState() == datapb.CompactionTaskState_failed
 				})).Return(nil).Once()
 				taskMeta := NewCompactionTaskMetaOverCatalog(catalog)
@@ -415,7 +416,7 @@ func TestCompactionTasks_QueryTaskOnWorker_Canceled(t *testing.T) {
 			mt := NewMockCompactionMeta(t)
 			mt.EXPECT().GetCompactionChangeGroup(mock.Anything).Return(nil, nil).Maybe()
 			mt.EXPECT().GetProducerChangeGroup(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
-			catalog := mocks.NewDataCoordCatalog(t)
+			catalog := mocks.NewGenericCatalog(t)
 			taskMeta := NewCompactionTaskMetaOverCatalog(catalog)
 
 			tk := buildCancelTestTask(t, kind, &datapb.CompactionTask{
@@ -443,8 +444,8 @@ func TestCompactionTasks_QueryTaskOnWorker_Canceled(t *testing.T) {
 			mt := NewMockCompactionMeta(t)
 			mt.EXPECT().GetCompactionChangeGroup(mock.Anything).Return(nil, nil).Maybe()
 			mt.EXPECT().GetProducerChangeGroup(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
-			catalog := mocks.NewDataCoordCatalog(t)
-			catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil).Once()
+			catalog := mocks.NewGenericCatalog(t)
+			catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Once()
 			taskMeta := NewCompactionTaskMetaOverCatalog(catalog)
 
 			tk := buildCancelTestTask(t, kind, &datapb.CompactionTask{
@@ -471,8 +472,8 @@ func TestCompactionTasks_QueryTaskOnWorker_Canceled(t *testing.T) {
 			mt := NewMockCompactionMeta(t)
 			mt.EXPECT().GetCompactionChangeGroup(mock.Anything).Return(nil, nil).Maybe()
 			mt.EXPECT().GetProducerChangeGroup(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
-			catalog := mocks.NewDataCoordCatalog(t)
-			catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil).Once()
+			catalog := mocks.NewGenericCatalog(t)
+			catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Once()
 			taskMeta := NewCompactionTaskMetaOverCatalog(catalog)
 
 			tk := buildCancelTestTask(t, kind, &datapb.CompactionTask{
@@ -500,8 +501,8 @@ func TestCompactionTasks_QueryTaskOnWorker_Canceled(t *testing.T) {
 			mt := NewMockCompactionMeta(t)
 			mt.EXPECT().GetCompactionChangeGroup(mock.Anything).Return(nil, nil).Maybe()
 			mt.EXPECT().GetProducerChangeGroup(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
-			catalog := mocks.NewDataCoordCatalog(t)
-			catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(errors.New("etcd write error")).Once()
+			catalog := mocks.NewGenericCatalog(t)
+			catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(errors.New("etcd write error")).Once()
 			taskMeta := NewCompactionTaskMetaOverCatalog(catalog)
 
 			tk := buildCancelTestTask(t, kind, &datapb.CompactionTask{
@@ -567,8 +568,8 @@ func TestClusteringCompactionTask_CanceledAnalyzingAndCleanMissingStats(t *testi
 	t.Run("analyzing waits for analyzeScheduler then fails", func(t *testing.T) {
 		mt := NewMockCompactionMeta(t)
 		mt.EXPECT().GetProducerChangeGroup(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
-		catalog := mocks.NewDataCoordCatalog(t)
-		catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(ct *datapb.CompactionTask) bool {
+		catalog := mocks.NewGenericCatalog(t)
+		catalog.EXPECT().Update(mock.Anything, matchCompactionSave(func(ct *datapb.CompactionTask) bool {
 			return ct.GetState() == datapb.CompactionTaskState_failed
 		})).Return(nil).Once()
 		taskMeta := NewCompactionTaskMetaOverCatalog(catalog)
@@ -606,7 +607,7 @@ func TestClusteringCompactionTask_CanceledAnalyzingAndCleanMissingStats(t *testi
 
 	t.Run("analyzing fallback via analyzeMeta when analyzeScheduler is nil", func(t *testing.T) {
 		ctx := context.Background()
-		catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 		analyzeMeta, err := analyze.NewAnalyzeMeta(ctx, catalog)
 		require.NoError(t, err)
 		taskMeta, err := NewCompactionTaskMeta(ctx, catalog)
@@ -654,7 +655,7 @@ func TestClusteringCompactionTask_CanceledAnalyzingAndCleanMissingStats(t *testi
 	t.Run("Clean converges cleanly when no partition stats files were written", func(t *testing.T) {
 		ctx := context.Background()
 		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
-		catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 		analyzeMeta, err := analyze.NewAnalyzeMeta(ctx, catalog)
 		require.NoError(t, err)
 		taskMeta, err := NewCompactionTaskMeta(ctx, catalog)
@@ -732,7 +733,7 @@ func TestCompactionTasks_QueryTransientErrorNeverResetsNodeAndTracksCancel(t *te
 
 			ctx := context.Background()
 			kv := meta.NewMetaMemoryKV()
-			taskMeta, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+			taskMeta, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 			require.NoError(t, err)
 
 			tk := buildCancelTestTask(t, kind, &datapb.CompactionTask{
@@ -776,8 +777,8 @@ func TestCompactionTasks_QueryTransientErrorNeverResetsNodeAndTracksCancel(t *te
 			mt := NewMockCompactionMeta(t)
 			mt.EXPECT().GetCompactionChangeGroup(mock.Anything).Return(nil, nil).Maybe()
 			mt.EXPECT().GetProducerChangeGroup(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
-			catalog := mocks.NewDataCoordCatalog(t)
-			catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(ct *datapb.CompactionTask) bool {
+			catalog := mocks.NewGenericCatalog(t)
+			catalog.EXPECT().Update(mock.Anything, matchCompactionSave(func(ct *datapb.CompactionTask) bool {
 				return ct.GetState() == datapb.CompactionTaskState_executing && ct.GetNodeID() == 15
 			})).Return(nil).Once()
 			taskMeta := NewCompactionTaskMetaOverCatalog(catalog)
@@ -808,7 +809,7 @@ func TestClusteringCompactionTask_ResubmitConfirmsPrevNodeDropBeforeCreate(t *te
 	paramtable.Init()
 	ctx := context.Background()
 	kv := meta.NewMetaMemoryKV()
-	taskMeta, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+	taskMeta, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 	require.NoError(t, err)
 
 	mt := NewMockCompactionMeta(t)
@@ -853,7 +854,7 @@ func TestClusteringCompactionTask_ConcurrentProcessAnalyzingVsCancelQuery(t *tes
 	for iter := 0; iter < 10; iter++ {
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		cat := datacoord.NewCatalog(kv, "", "")
+		cat := datacoord.NewCatalog(kv, "")
 		analyzeMeta, err := analyze.NewAnalyzeMeta(ctx, cat)
 		require.NoError(t, err)
 		taskMeta, err := NewCompactionTaskMeta(ctx, cat)
@@ -945,7 +946,7 @@ func TestClusteringCompactionTask_SlowGetCollectionNeverOverwritesConcurrentDoCo
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			kv := meta.NewMetaMemoryKV()
-			taskMeta, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+			taskMeta, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 			require.NoError(t, err)
 
 			mt := NewMockCompactionMeta(t)
@@ -1021,15 +1022,15 @@ func TestCompactionTasks_QueryTimeoutPromotesToFailedWhenCancelRaces(t *testing.
 			mt.EXPECT().GetProducerChangeGroup(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 
 			var tk CompactionTask
-			catalog := mocks.NewDataCoordCatalog(t)
-			catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).
-				RunAndReturn(func(_ context.Context, ct *datapb.CompactionTask) error {
+			catalog := mocks.NewGenericCatalog(t)
+			catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).
+				RunAndReturn(mocks.OnSaved(func(_ context.Context, ct *datapb.CompactionTask) error {
 					if ct.GetState() == datapb.CompactionTaskState_timeout {
 						// Cancel arrives right as timeout is being persisted!
 						tk.(globalTask.Cancelable).Cancel()
 					}
 					return nil
-				}).Times(2)
+				})).Times(2)
 			taskMeta := NewCompactionTaskMetaOverCatalog(catalog)
 
 			tk = buildCancelTestTask(t, kind, &datapb.CompactionTask{
@@ -1062,7 +1063,7 @@ func TestClusteringCompactionTask_ProcessNeverFailsEarlyAndCleanPreservesPublish
 
 	t.Run("executing clustering never fails early on GetCollection error or dropped collection", func(t *testing.T) {
 		ctx := context.Background()
-		catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 		taskMeta, err := NewCompactionTaskMeta(ctx, catalog)
 		require.NoError(t, err)
 
@@ -1100,7 +1101,7 @@ func TestClusteringCompactionTask_ProcessNeverFailsEarlyAndCleanPreservesPublish
 	t.Run("Clean in failed state never deletes already published partition stats", func(t *testing.T) {
 		ctx := context.Background()
 		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
-		catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 		analyzeMeta, err := analyze.NewAnalyzeMeta(ctx, catalog)
 		require.NoError(t, err)
 		taskMeta, err := NewCompactionTaskMeta(ctx, catalog)
@@ -1152,7 +1153,7 @@ func TestClusteringCompactionTask_DropPrevNodeBeforeBuildAndOnBuildExhaustion(t 
 	t.Run("prevNode Drop timeout returns before BuildCompactionRequest without burning retries", func(t *testing.T) {
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		taskMeta, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		taskMeta, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 
 		// Neither GetHealthySegment nor AllocN is mocked: if BuildCompactionRequest
@@ -1188,7 +1189,7 @@ func TestClusteringCompactionTask_DropPrevNodeBeforeBuildAndOnBuildExhaustion(t 
 	t.Run("prevNode Drop confirmed and cleared before terminal Build failure exhausts retries", func(t *testing.T) {
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		taskMeta, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		taskMeta, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 
 		mt := NewMockCompactionMeta(t)
@@ -1230,7 +1231,7 @@ func TestClusteringCompactionTask_ReverseInterleave_ProcessFailVsBlockedDispatch
 	t.Run("doCompact blocked in Build never overwrites concurrent Process failed or calls CreateCompaction", func(t *testing.T) {
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		taskMeta, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		taskMeta, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 
 		seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
@@ -1246,7 +1247,7 @@ func TestClusteringCompactionTask_ReverseInterleave_ProcessFailVsBlockedDispatch
 		mt := NewMockCompactionMeta(t)
 		mt.EXPECT().CompactionStorageRoot().Return("files").Once()
 		mt.EXPECT().GetHealthySegment(mock.Anything, int64(200)).Return(seg).Once()
-		mt.EXPECT().GetSegmentInfos([]int64{200}).Return([]*meta.SegmentInfo{seg}).Once()
+		mt.EXPECT().GetSegmentInfos([]int64{200}).Return([]*meta.SegmentInfo{seg}).Maybe()
 
 		buildEntered := make(chan struct{})
 		buildRelease := make(chan struct{})
@@ -1303,7 +1304,7 @@ func TestClusteringCompactionTask_ReverseInterleave_ProcessFailVsBlockedDispatch
 	t.Run("doAnalyze raced with concurrent Process failed marks AnalyzeTask failed and never enqueues", func(t *testing.T) {
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		realCatalog := datacoord.NewCatalog(kv, "", "")
+		realCatalog := datacoord.NewCatalog(kv, "")
 		taskMeta, err := NewCompactionTaskMeta(ctx, realCatalog)
 		require.NoError(t, err)
 		analyzeMeta, err := analyze.NewAnalyzeMeta(ctx, realCatalog)
@@ -1369,13 +1370,13 @@ func TestCompactionTasks_DropConfirmableRetriesClearNodeIDWithoutDuplicateDropRP
 	for _, kind := range allCancelTaskKinds() {
 		t.Run(string(kind), func(t *testing.T) {
 			mt := NewMockCompactionMeta(t)
-			catalog := mocks.NewDataCoordCatalog(t)
+			catalog := mocks.NewGenericCatalog(t)
 			// Attempt 1: clearing NodeID fails in etcd -> must return error so scheduler retries.
-			catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(ct *datapb.CompactionTask) bool {
+			catalog.EXPECT().Update(mock.Anything, matchCompactionSave(func(ct *datapb.CompactionTask) bool {
 				return ct.GetNodeID() == meta.NullNodeID
 			})).Return(errors.New("etcd write timeout")).Once()
 			// Attempt 2: clearing NodeID succeeds -> returns nil and clears tracking.
-			catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(ct *datapb.CompactionTask) bool {
+			catalog.EXPECT().Update(mock.Anything, matchCompactionSave(func(ct *datapb.CompactionTask) bool {
 				return ct.GetNodeID() == meta.NullNodeID
 			})).Return(nil).Once()
 			taskMeta := NewCompactionTaskMetaOverCatalog(catalog)
@@ -1415,16 +1416,16 @@ func TestCompactionTasks_CancelDuringPreDispatchSaveSkipsCreateAndReverts(t *tes
 			stubBuildRequestForCancel(t, kind, mt, alloc)
 
 			var tk CompactionTask
-			catalog := mocks.NewDataCoordCatalog(t)
+			catalog := mocks.NewGenericCatalog(t)
 			// Inject Cancel() while Phase 1 pre-dispatch Save(pipelining, 9) is in flight!
-			catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(ct *datapb.CompactionTask) bool {
+			catalog.EXPECT().Update(mock.Anything, matchCompactionSave(func(ct *datapb.CompactionTask) bool {
 				return ct.GetState() == datapb.CompactionTaskState_pipelining && ct.GetNodeID() == 9
-			})).RunAndReturn(func(context.Context, *datapb.CompactionTask) error {
+			})).RunAndReturn(mocks.OnSaved(func(context.Context, *datapb.CompactionTask) error {
 				tk.(globalTask.Cancelable).Cancel()
 				return nil
-			}).Once()
+			})).Once()
 			// Revert Save(failed, NullNodeID) must run immediately; CreateCompaction MUST NOT be called!
-			catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(ct *datapb.CompactionTask) bool {
+			catalog.EXPECT().Update(mock.Anything, matchCompactionSave(func(ct *datapb.CompactionTask) bool {
 				return ct.GetState() == datapb.CompactionTaskState_failed && ct.GetNodeID() == meta.NullNodeID
 			})).Return(nil).Once()
 			taskMeta := NewCompactionTaskMetaOverCatalog(catalog)
@@ -1456,19 +1457,19 @@ func TestCompactionTasks_CancelDuringPreDispatchSaveSkipsCreateAndReverts(t *tes
 	t.Run("Clustering/doAnalyze_skipped_on_cancel_during_analyzing_save", func(t *testing.T) {
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		realCatalog := datacoord.NewCatalog(kv, "", "")
+		realCatalog := datacoord.NewCatalog(kv, "")
 		analyzeMeta, err := analyze.NewAnalyzeMeta(ctx, realCatalog)
 		require.NoError(t, err)
 
 		var tk *ClusteringCompactionTask
-		taskCatalog := mocks.NewDataCoordCatalog(t)
-		taskCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(ct *datapb.CompactionTask) bool {
+		taskCatalog := mocks.NewGenericCatalog(t)
+		taskCatalog.EXPECT().Update(mock.Anything, matchCompactionSave(func(ct *datapb.CompactionTask) bool {
 			return ct.GetState() == datapb.CompactionTaskState_analyzing && ct.GetAnalyzeTaskID() == 6610
-		})).RunAndReturn(func(context.Context, *datapb.CompactionTask) error {
+		})).RunAndReturn(mocks.OnSaved(func(context.Context, *datapb.CompactionTask) error {
 			tk.Cancel()
 			return nil
-		}).Once()
-		taskCatalog.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(ct *datapb.CompactionTask) bool {
+		})).Once()
+		taskCatalog.EXPECT().Update(mock.Anything, matchCompactionSave(func(ct *datapb.CompactionTask) bool {
 			return ct.GetState() == datapb.CompactionTaskState_failed && ct.GetNodeID() == meta.NullNodeID
 		})).Return(nil).Once()
 		taskMeta := NewCompactionTaskMetaOverCatalog(taskCatalog)
@@ -1509,7 +1510,7 @@ func TestCompactionTasks_CanceledResultNotFoundCallsDropOnceThroughScheduler(t *
 		t.Run(string(kind), func(t *testing.T) {
 			ctx := context.Background()
 			kv := meta.NewMetaMemoryKV()
-			taskMeta, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+			taskMeta, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 			require.NoError(t, err)
 
 			mt := NewMockCompactionMeta(t)
@@ -1551,7 +1552,7 @@ func TestCompactionTasks_CanceledResultNotFoundCallsDropOnceThroughScheduler(t *
 			require.Equal(t, int64(meta.NullNodeID), tk.GetTaskProto().GetNodeID())
 
 			// Verify persisted KV also cleared NodeID to NullNodeID.
-			reloadedMeta, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+			reloadedMeta, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 			require.NoError(t, err)
 			tasks := reloadedMeta.GetCompactionTasksByTriggerID(7)
 			require.Len(t, tasks, 1)
@@ -1566,17 +1567,17 @@ func TestCompactionTasks_CanceledResultNotFoundCallsDropOnceThroughScheduler(t *
 
 			planID := int64(680 + idx)
 			const nodeID int64 = 8
-			catalog := mocks.NewDataCoordCatalog(t)
+			catalog := mocks.NewGenericCatalog(t)
 			// Tick 1: PromoteCanceledFailed save fails transiently AFTER DropCompaction succeeded.
-			catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(ct *datapb.CompactionTask) bool {
+			catalog.EXPECT().Update(mock.Anything, matchCompactionSave(func(ct *datapb.CompactionTask) bool {
 				return ct.GetState() == datapb.CompactionTaskState_failed
 			})).Return(errors.New("etcd blip")).Once()
 			// Tick 2: PromoteCanceledFailed save succeeds.
-			catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(ct *datapb.CompactionTask) bool {
+			catalog.EXPECT().Update(mock.Anything, matchCompactionSave(func(ct *datapb.CompactionTask) bool {
 				return ct.GetState() == datapb.CompactionTaskState_failed
 			})).Return(nil).Once()
 			// DropTaskOnWorkerWithError clears NodeID to NullNodeID.
-			catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(ct *datapb.CompactionTask) bool {
+			catalog.EXPECT().Update(mock.Anything, matchCompactionSave(func(ct *datapb.CompactionTask) bool {
 				return ct.GetNodeID() == meta.NullNodeID
 			})).Return(nil).Once()
 			taskMeta := NewCompactionTaskMetaOverCatalog(catalog)
@@ -1623,7 +1624,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 			planID := int64(710 + idx)
 
 			// Process 1: Persisted (pipelining, NodeID=9) right before crash (CreateCompaction never sent).
-			cat1 := datacoord.NewCatalog(kv, "", "")
+			cat1 := datacoord.NewCatalog(kv, "")
 			tm1, err := NewCompactionTaskMeta(ctx, cat1)
 			require.NoError(t, err)
 			persisted := &datapb.CompactionTask{
@@ -1643,7 +1644,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 			require.NoError(t, tm1.SaveCompactionTask(ctx, persisted))
 
 			// Process 2: Reload from KV; persisted state must still be pipelining + NodeID=9.
-			cat2 := datacoord.NewCatalog(kv, "", "")
+			cat2 := datacoord.NewCatalog(kv, "")
 			tm2, err := NewCompactionTaskMeta(ctx, cat2)
 			require.NoError(t, err)
 			reloaded := tm2.GetCompactionTasksByTriggerID(11)
@@ -1674,7 +1675,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 		t.Run(string(kind)+"/ambiguous_create_timeout_undelivered_retries_and_succeeds", func(t *testing.T) {
 			ctx := context.Background()
 			kv := meta.NewMetaMemoryKV()
-			tm, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+			tm, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 			require.NoError(t, err)
 
 			mt := NewMockCompactionMeta(t)
@@ -1718,7 +1719,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 		t.Run(string(kind)+"/ambiguous_create_timeout_but_worker_accepted_adopts_without_double_dispatch", func(t *testing.T) {
 			ctx := context.Background()
 			kv := meta.NewMetaMemoryKV()
-			tm, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+			tm, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 			require.NoError(t, err)
 
 			mt := NewMockCompactionMeta(t)
@@ -1760,7 +1761,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 		t.Run(string(kind)+"/confirmed_executing_task_real_worker_failed_still_fails", func(t *testing.T) {
 			ctx := context.Background()
 			kv := meta.NewMetaMemoryKV()
-			tm, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+			tm, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 			require.NoError(t, err)
 
 			mt := NewMockCompactionMeta(t)
@@ -1790,16 +1791,16 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 		t.Run(string(kind)+"/phase2_executing_save_failure_independent_reload_adopts_completed_without_double_dispatch", func(t *testing.T) {
 			ctx := context.Background()
 			kv := meta.NewMetaMemoryKV()
-			realCat1 := datacoord.NewCatalog(kv, "", "")
+			realCat1 := datacoord.NewCatalog(kv, "")
 
 			// Intercept catalog: allow Phase 1 (pipelining + NodeID=9), fail Phase 2 (executing + NodeID=9).
-			wrappedCat := mocks.NewDataCoordCatalog(t)
-			wrappedCat.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(ct *datapb.CompactionTask) bool {
+			wrappedCat := mocks.NewGenericCatalog(t)
+			wrappedCat.EXPECT().Update(mock.Anything, matchCompactionSave(func(ct *datapb.CompactionTask) bool {
 				return ct.GetState() == datapb.CompactionTaskState_pipelining && ct.GetNodeID() == 9
-			})).RunAndReturn(func(ctx context.Context, ct *datapb.CompactionTask) error {
-				return realCat1.SaveCompactionTask(ctx, ct)
-			}).Once()
-			wrappedCat.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(ct *datapb.CompactionTask) bool {
+			})).RunAndReturn(mocks.OnSaved(func(ctx context.Context, ct *datapb.CompactionTask) error {
+				return realCat1.Update(ctx, metastore.SaveCompactionTask(ct))
+			})).Once()
+			wrappedCat.EXPECT().Update(mock.Anything, matchCompactionSave(func(ct *datapb.CompactionTask) bool {
 				return ct.GetState() == datapb.CompactionTaskState_executing && ct.GetNodeID() == 9
 			})).Return(errors.New("etcd blip on phase2 executing save")).Once()
 			tm1 := NewCompactionTaskMetaOverCatalog(wrappedCat)
@@ -1832,7 +1833,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 			require.Equal(t, datapb.CompactionTaskState_executing, tk1.GetTaskProto().GetState())
 
 			// Process 2: Simulate crash + independent KV reload -> KV still holds (pipelining, NodeID=9).
-			tm2, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+			tm2, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 			require.NoError(t, err)
 			reloaded := tm2.GetCompactionTasksByTriggerID(12)
 			require.Len(t, reloaded, 1)
@@ -1870,7 +1871,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 			t.Run("non_retryable_FailStatus_adopted_preserves_reason_0_redispatch", func(t *testing.T) {
 				ctx := context.Background()
 				kv := meta.NewMetaMemoryKV()
-				realCat := datacoord.NewCatalog(kv, "", "")
+				realCat := datacoord.NewCatalog(kv, "")
 				planID := int64(760 + idx)
 
 				// Persist Phase 1 intent (simulating Phase 2 executing save failure + crash).
@@ -1893,7 +1894,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 				require.NoError(t, tm1.SaveCompactionTask(ctx, persisted))
 
 				// Independent reload.
-				tm2, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+				tm2, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 				require.NoError(t, err)
 				reloaded := tm2.GetCompactionTasksByTriggerID(13)
 				require.Len(t, reloaded, 1)
@@ -1939,7 +1940,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 			t.Run("bare_failed_nil_FailStatus_drops_and_redispatches", func(t *testing.T) {
 				ctx := context.Background()
 				kv := meta.NewMetaMemoryKV()
-				realCat := datacoord.NewCatalog(kv, "", "")
+				realCat := datacoord.NewCatalog(kv, "")
 				planID := int64(770 + idx)
 
 				tm1, err := NewCompactionTaskMeta(ctx, realCat)
@@ -1960,7 +1961,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 				_ = buildCancelTestTask(t, kind, persisted, NewMockCompactionMeta(t), tm1, nil, nil, nil)
 				require.NoError(t, tm1.SaveCompactionTask(ctx, persisted))
 
-				tm2, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+				tm2, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 				require.NoError(t, err)
 				reloaded := tm2.GetCompactionTasksByTriggerID(14)
 				require.Len(t, reloaded, 1)
@@ -2012,7 +2013,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 			t.Run("completed_adopted_through_scheduler_commits_and_drops_0_redispatch", func(t *testing.T) {
 				ctx := context.Background()
 				kv := meta.NewMetaMemoryKV()
-				realCat := datacoord.NewCatalog(kv, "", "")
+				realCat := datacoord.NewCatalog(kv, "")
 				planID := int64(780 + idx)
 
 				tm1, err := NewCompactionTaskMeta(ctx, realCat)
@@ -2033,7 +2034,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 				_ = buildCancelTestTask(t, kind, persisted, NewMockCompactionMeta(t), tm1, nil, nil, nil)
 				require.NoError(t, tm1.SaveCompactionTask(ctx, persisted))
 
-				tm2, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+				tm2, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 				require.NoError(t, err)
 				reloaded := tm2.GetCompactionTasksByTriggerID(15)
 				require.Len(t, reloaded, 1)
@@ -2102,7 +2103,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		tm, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		tm, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 
 		mt := NewMockCompactionMeta(t)
@@ -2183,7 +2184,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		tm, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		tm, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 
 		mt := NewMockCompactionMeta(t)
@@ -2262,7 +2263,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		tm, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		tm, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 
 		mt := NewMockCompactionMeta(t)
@@ -2350,23 +2351,21 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		realCat := datacoord.NewCatalog(kv, "", "")
+		realCat := datacoord.NewCatalog(kv, "")
 
 		const planID int64 = 798
 		// Intercept Process 1 catalog: allow first requeue save (pipelining, NodeID=9, RetryTimes=3, marker),
 		// fail the second save (clearing NodeID to NullNodeID) to simulate crash right after Drop!
-		failingCat := mocks.NewDataCoordCatalog(t)
-		failingCat.EXPECT().ListCompactionTask(mock.Anything).RunAndReturn(func(ctx context.Context) ([]*datapb.CompactionTask, error) {
-			return realCat.ListCompactionTask(ctx)
-		}).Maybe()
+		failingCat := mocks.NewGenericCatalog(t)
+		failingCat.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).RunAndReturn(realCat.List).Maybe()
 		var clearSaveFailed atomic.Bool
-		failingCat.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, task *datapb.CompactionTask) error {
+		failingCat.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).RunAndReturn(mocks.OnSaved(func(ctx context.Context, task *datapb.CompactionTask) error {
 			if task.GetState() == datapb.CompactionTaskState_pipelining && task.GetNodeID() == meta.NullNodeID {
 				clearSaveFailed.Store(true)
 				return merr.WrapErrIoFailed("etcd", errors.New("crash before NodeID clear"))
 			}
-			return realCat.SaveCompactionTask(ctx, task)
-		}).Maybe()
+			return realCat.Update(ctx, metastore.SaveCompactionTask(task))
+		})).Maybe()
 
 		tm1, err := NewCompactionTaskMeta(ctx, failingCat)
 		require.NoError(t, err)
@@ -2403,7 +2402,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 		require.True(t, clearSaveFailed.Load(), "clear NodeID save must have been attempted and failed")
 
 		// Process 2: Independent KV reload sees (pipelining, NodeID=9, RetryTimes=3, clusteringRetryRequeueMarker).
-		tm2, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		tm2, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 		reloaded := tm2.GetCompactionTasksByTriggerID(28)
 		require.Len(t, reloaded, 1)
@@ -2484,7 +2483,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 				kv := meta.NewMetaMemoryKV()
 
 				// Write legacy HEAD KV shape: (pipelining, NodeID=9, FailReason="", RetryTimes=initialRetry).
-				tm1, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+				tm1, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 				require.NoError(t, err)
 				require.NoError(t, tm1.SaveCompactionTask(ctx, &datapb.CompactionTask{
 					PlanID:                 tc.planID,
@@ -2503,7 +2502,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 				}))
 
 				// Independent reload under new PR binary.
-				tm2, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+				tm2, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 				require.NoError(t, err)
 				reloaded := tm2.GetCompactionTasksByTriggerID(tc.triggerID)
 				require.Len(t, reloaded, 1)
@@ -2576,7 +2575,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		tm, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		tm, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 
 		mt := NewMockCompactionMeta(t)
@@ -2647,7 +2646,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 	t.Run("Clustering/P2-1_r10_concurrent_Process_never_resets_RetryTimes_incremented_by_QueryTaskOnWorker", func(t *testing.T) {
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		tm, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		tm, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 
 		mt := NewMockCompactionMeta(t)
@@ -2712,7 +2711,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 	t.Run("Clustering/P2-1_r11_processAnalyzing_post_lock_gap_never_wipes_new_round_RetryTimes", func(t *testing.T) {
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		cat := datacoord.NewCatalog(kv, "", "")
+		cat := datacoord.NewCatalog(kv, "")
 		tm, err := NewCompactionTaskMeta(ctx, cat)
 		require.NoError(t, err)
 		am, err := analyze.NewAnalyzeMeta(ctx, cat)
@@ -2814,7 +2813,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 		require.Equal(t, int32(1), tk.GetTaskProto().GetRetryTimes(),
 			"old Process() must never wipe new round RetryTimes=1 after processAnalyzing released stateMu")
 
-		reloadedTM, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		reloadedTM, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 		tasks := reloadedTM.GetCompactionTasksByTriggerID(34)
 		require.Len(t, tasks, 1)
@@ -2835,23 +2834,21 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 			t.Run(tc.name, func(t *testing.T) {
 				ctx := context.Background()
 				kv := meta.NewMetaMemoryKV()
-				realCat := datacoord.NewCatalog(kv, "", "")
+				realCat := datacoord.NewCatalog(kv, "")
 
 				var tk *ClusteringCompactionTask
-				cat := mocks.NewDataCoordCatalog(t)
-				cat.EXPECT().ListCompactionTask(mock.Anything).RunAndReturn(func(ctx context.Context) ([]*datapb.CompactionTask, error) {
-					return realCat.ListCompactionTask(ctx)
-				}).Maybe()
+				cat := mocks.NewGenericCatalog(t)
+				cat.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).RunAndReturn(realCat.List).Maybe()
 				var canceledOnce atomic.Bool
-				cat.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, p *datapb.CompactionTask) error {
-					err := realCat.SaveCompactionTask(ctx, p)
+				cat.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).RunAndReturn(mocks.OnSaved(func(ctx context.Context, p *datapb.CompactionTask) error {
+					err := realCat.Update(ctx, metastore.SaveCompactionTask(p))
 					if err == nil && tc.cancelAt == "during_save" &&
 						p.GetFailReason() == clusteringDispatchIntentMarker &&
 						canceledOnce.CompareAndSwap(false, true) && tk != nil {
 						tk.Cancel()
 					}
 					return err
-				}).Maybe()
+				})).Maybe()
 
 				tm, err := NewCompactionTaskMeta(ctx, cat)
 				require.NoError(t, err)
@@ -2928,7 +2925,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 
 		ctx := context.Background()
 		kv := meta.NewMetaMemoryKV()
-		tm, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		tm, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 
 		const (
@@ -3026,7 +3023,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 		require.Equal(t, int32(1), tk.GetTaskProto().GetRetryTimes(),
 			"delayed QueryTaskOnWorker processMetaSaved must never reset statistic RetryTimes to 0")
 
-		reloadedTM, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+		reloadedTM, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 		require.NoError(t, err)
 		tasks := reloadedTM.GetCompactionTasksByTriggerID(triggerID)
 		require.Len(t, tasks, 1)
@@ -3073,20 +3070,18 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 
 				ctx := context.Background()
 				kv := meta.NewMetaMemoryKV()
-				realCat := datacoord.NewCatalog(kv, "", "")
+				realCat := datacoord.NewCatalog(kv, "")
 
 				var failFirstStatisticSave atomic.Bool
 				failFirstStatisticSave.Store(true)
-				cat := mocks.NewDataCoordCatalog(t)
-				cat.EXPECT().ListCompactionTask(mock.Anything).RunAndReturn(func(ctx context.Context) ([]*datapb.CompactionTask, error) {
-					return realCat.ListCompactionTask(ctx)
-				}).Maybe()
-				cat.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, p *datapb.CompactionTask) error {
+				cat := mocks.NewGenericCatalog(t)
+				cat.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).RunAndReturn(realCat.List).Maybe()
+				cat.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).RunAndReturn(mocks.OnSaved(func(ctx context.Context, p *datapb.CompactionTask) error {
 					if p.GetState() == datapb.CompactionTaskState_statistic && failFirstStatisticSave.CompareAndSwap(true, false) {
 						return merr.WrapErrIoFailed("etcd", errors.New("transient save failure on processMetaSaved"))
 					}
-					return realCat.SaveCompactionTask(ctx, p)
-				}).Maybe()
+					return realCat.Update(ctx, metastore.SaveCompactionTask(p))
+				})).Maybe()
 
 				tm, err := NewCompactionTaskMeta(ctx, cat)
 				require.NoError(t, err)
@@ -3188,7 +3183,7 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 				require.Equal(t, tc.expectedRetryTimes, tk.GetTaskProto().GetRetryTimes(),
 					"delayed Query processMetaSaved error must never alter advanced stage RetryTimes")
 
-				reloadedTM, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, "", ""))
+				reloadedTM, err := NewCompactionTaskMeta(ctx, datacoord.NewCatalog(kv, ""))
 				require.NoError(t, err)
 				tasks := reloadedTM.GetCompactionTasksByTriggerID(tc.triggerID)
 				require.Len(t, tasks, 1)
@@ -3196,5 +3191,15 @@ func TestCompactionTasks_TwoPhaseDispatch_PrevNodeVerificationAndAdoption(t *tes
 				require.Equal(t, tc.expectedRetryTimes, tasks[0].GetRetryTimes())
 			})
 		}
+	})
+}
+
+func matchCompactionSave(pred func(*datapb.CompactionTask) bool) any {
+	return mock.MatchedBy(func(a metastore.UpdateAction) bool {
+		if a.Type == metastore.ActionDelete {
+			return false
+		}
+		ct, ok := a.Entry.(*datapb.CompactionTask)
+		return ok && pred(ct)
 	})
 }
