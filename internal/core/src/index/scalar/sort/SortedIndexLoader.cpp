@@ -26,6 +26,7 @@
 #include "index/SingleCellIndexStorageTranslator.h"
 #include "cachinglayer/Manager.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstring>
@@ -58,6 +59,7 @@
 #include "index/scalar/sort/SortedIndexReader.h"
 #include "index/scalar/sort/BlockedSortedIndex.h"
 #include "index/scalar/sort/SortedBlockTranslator.h"
+#include "log/Log.h"
 #include "nlohmann/json.hpp"
 
 namespace milvus::index {
@@ -512,16 +514,17 @@ DecodePackedValidity(const std::vector<uint8_t>& bytes, size_t count) {
     return result;
 }
 
-// Rebuild validity and reverse offsets; require unique coordinates where the
-// domain demands it.
+// Rebuild validity and the `count` reverse offsets in `offsets`, -1 for rows
+// without a value; require unique coordinates where the domain demands it.
 template <typename T>
-std::pair<TargetBitmap, std::shared_ptr<std::vector<int32_t>>>
+TargetBitmap
 RebuildNumericAux(const IndexStructure<T>* data,
                   size_t size,
                   size_t count,
-                  const RuntimeParams& params) {
+                  const RuntimeParams& params,
+                  int32_t* offsets) {
     TargetBitmap validity(count, false);
-    auto offsets = std::make_shared<std::vector<int32_t>>(count, -1);
+    std::fill_n(offsets, count, -1);
     for (size_t i = 0; i < size; ++i) {
         if (data[i].idx_ < 0 || static_cast<size_t>(data[i].idx_) >= count) {
             ThrowInfo(DataFormatBroken,
@@ -536,14 +539,82 @@ RebuildNumericAux(const IndexStructure<T>* data,
                       row);
         }
         validity.set(row);
-        (*offsets)[row] = static_cast<int32_t>(i);
+        offsets[row] = static_cast<int32_t>(i);
     }
     if (params.nested && !params.element_nullable && !validity.all()) {
         ThrowInfo(DataFormatBroken,
                   "sorted nested data does not cover every element "
                   "coordinate");
     }
-    return {std::move(validity), std::move(offsets)};
+    return validity;
+}
+
+/** @brief What one pass over a persisted reverse-offset map found. */
+struct PersistedOffsetsCheck {
+    // Valid rows whose position lies outside [0, index_length).
+    size_t misplaced_valid{0};
+    // Null rows whose position is not -1.
+    size_t positioned_nulls{0};
+};
+
+// Older numeric builders (ScalarIndexSort on 3.0, and on master before the
+// scalar/sort builder) persisted maps that differ from the current builder in
+// two ways. They left null rows at position 0 instead of -1. And when
+// FieldData under-reported its null count, their offset loop ran past the
+// sorted entries and overwrote rows with positions >= index_length; a valid
+// row hit this way lost its correct position (issue #57291). Both need a null
+// row, so callers skip this pass when every row is valid. One sequential pass
+// reads the map and validity once and writes nothing.
+PersistedOffsetsCheck
+CheckPersistedOffsets(const int32_t* offsets,
+                      const TargetBitmap& validity,
+                      size_t index_length) {
+    using Word = TargetBitmap::data_type;
+    constexpr size_t kWordBits = sizeof(Word) * 8;
+    const auto count = validity.size();
+    const auto* words = validity.data();
+    // A negative position converts to a value above any index_length.
+    const auto limit = static_cast<uint32_t>(index_length);
+    PersistedOffsetsCheck result;
+    for (size_t begin = 0; begin < count; begin += kWordBits) {
+        const auto word = words[begin / kWordBits];
+        const auto rows = std::min(kWordBits, count - begin);
+        size_t misplaced = 0;
+        size_t positioned = 0;
+        for (size_t bit = 0; bit < rows; ++bit) {
+            const size_t valid = (word >> bit) & 1;
+            const auto offset = offsets[begin + bit];
+            const size_t outside = static_cast<uint32_t>(offset) >= limit;
+            const size_t not_sentinel = offset != -1;
+            misplaced += valid & outside;
+            positioned += (valid ^ 1) & not_sentinel;
+        }
+        result.misplaced_valid += misplaced;
+        result.positioned_nulls += positioned;
+    }
+    return result;
+}
+
+// Rebuild a persisted value-lookup map in `offsets`, and validity with it,
+// from the index data after CheckPersistedOffsets found `misplaced` valid
+// rows outside the index entries.
+template <typename T>
+void
+RebuildPersistedOffsets(const IndexStructure<T>* data,
+                        int32_t* offsets,
+                        TargetBitmap& validity,
+                        const NumericMeta& meta,
+                        const RuntimeParams& params,
+                        size_t misplaced) {
+    LOG_WARN(
+        "sorted index reverse offsets place {} of {} rows outside the {} "
+        "index entries, as written by an older builder (issue #57291); "
+        "rebuilding offsets and validity from the index entries",
+        misplaced,
+        meta.count,
+        meta.index_length);
+    validity =
+        RebuildNumericAux(data, meta.index_length, meta.count, params, offsets);
 }
 
 // Load heap or mmap numeric data and rebuild the auxiliary state omitted by
@@ -593,15 +664,18 @@ LoadNumericState(bool use_async,
         args.storage.data_heap_bytes =
             owner->capacity() * sizeof(IndexStructure<T>);
     }
-    auto rebuilt = RebuildNumericAux(
-        args.storage.data, args.storage.size, meta.count, params);
-    args.state.valid_bitset =
-        std::make_shared<const TargetBitmap>(std::move(rebuilt.first));
-    args.state.idx_to_offsets = rebuilt.second->data();
-    args.state.idx_to_offsets_size = rebuilt.second->size();
+    auto offsets = std::make_shared<std::vector<int32_t>>(meta.count);
+    args.state.valid_bitset = std::make_shared<const TargetBitmap>(
+        RebuildNumericAux(args.storage.data,
+                          args.storage.size,
+                          meta.count,
+                          params,
+                          offsets->data()));
+    args.state.idx_to_offsets = offsets->data();
+    args.state.idx_to_offsets_size = offsets->size();
     args.state.idx_to_offsets_heap_bytes =
-        rebuilt.second->capacity() * sizeof(int32_t);
-    args.state.idx_to_offsets_owner = std::move(rebuilt.second);
+        offsets->capacity() * sizeof(int32_t);
+    args.state.idx_to_offsets_owner = std::move(offsets);
 
     args.state.total_num_rows = meta.count;
     args.state.value_type = params.value_type;
@@ -705,10 +779,10 @@ PlanSortedFile(IndexLoadPlan& plan,
     return file;
 }
 
-// Map a completed nonempty target; its owner retains the view and path for
-// the reader.
-std::shared_ptr<SortedMmapOwner>
-MapSortedTarget(const storage::IndexFileTarget& file) {
+// Open a completed nonempty target and map it read-only. The guard unmaps it
+// unless AdoptSortedMapping hands it to an owner.
+storage::MappedRegionGuard
+MapSortedRegion(const storage::IndexFileTarget& file) {
     AssertInfo(file.Prepared() && file.file_size != 0,
                "sorted mmap target is not prepared");
     const auto fd = ::open(file.path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -727,20 +801,145 @@ MapSortedTarget(const storage::IndexFileTarget& file) {
                   file.path,
                   std::strerror(errno));
     }
-    storage::MappedRegionGuard guard(data, file.file_size);
+    return storage::MappedRegionGuard(data, file.file_size);
+}
+
+// Hand a mapping of `file` to an owner that retains the view and path for the
+// reader.
+std::shared_ptr<SortedMmapOwner>
+AdoptSortedMapping(storage::MappedRegionGuard region,
+                   const storage::IndexFileTarget& file) {
     auto owner = std::make_shared<SortedMmapOwner>(
-        data, file.file_size, file.file_size, file.path);
-    guard.Release();
+        region.Data(), file.file_size, file.file_size, file.path);
+    region.Release();
     return owner;
 }
 
+std::shared_ptr<SortedMmapOwner>
+MapSortedTarget(const storage::IndexFileTarget& file) {
+    return AdoptSortedMapping(MapSortedRegion(file), file);
+}
+
+// A persisted numeric map is checked only in the single-cell layout of engine
+// versions 0-6, which older builders wrote; blocked forward cells (engine 7)
+// are written only by the current builder, with -1 for null rows. It is
+// checked only where readers consult it (one value per coordinate) and only
+// when a null row exists; see CheckPersistedOffsets.
+bool
+NeedsOffsetsCheck(const PackedSortedState& state) {
+    return state.part == SortedPart::Whole && state.has_offsets &&
+           state.params.value_lookup && !state.validity->all();
+}
+
+template <typename T>
+const IndexStructure<T>*
+PackedNumericData(const PackedSortedState& state,
+                  const SortedMmapOwner* data_mapping) {
+    return data_mapping != nullptr
+               ? reinterpret_cast<const IndexStructure<T>*>(
+                     data_mapping->Data())
+               : static_cast<const IndexStructure<T>*>(state.data);
+}
+
+// Check a persisted numeric map loaded on the heap and rebuild it in place if
+// a valid row is misplaced. Returns whether null rows hold positions other
+// than -1 in the published map.
+template <typename T>
+bool
+CheckHeapOffsets(PackedSortedState& state,
+                 const SortedMmapOwner* data_mapping) {
+    auto* offsets = state.offsets->data();
+    const auto check = CheckPersistedOffsets(
+        offsets, *state.validity, state.meta.index_length);
+    if (check.misplaced_valid == 0) {
+        return check.positioned_nulls != 0;
+    }
+    RebuildPersistedOffsets<T>(PackedNumericData<T>(state, data_mapping),
+                               offsets,
+                               *state.validity,
+                               state.meta,
+                               state.params,
+                               check.misplaced_valid);
+    return false;
+}
+
+// Rebuild a mapped map in its local file through a shared writable mapping,
+// removed before returning.
+template <typename T>
+void
+RebuildOffsetsFile(PackedSortedState& state,
+                   const SortedMmapOwner* data_mapping,
+                   size_t misplaced) {
+    const auto& file = *state.offsets_file;
+    const auto fd = ::open(file.path.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        ThrowInfo(FileOpenFailed,
+                  "failed to open sorted reverse offsets {}: {}",
+                  file.path,
+                  std::strerror(errno));
+    }
+    storage::FileDescriptorGuard descriptor(fd);
+    auto* mapped = static_cast<char*>(::mmap(
+        nullptr, file.file_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    if (mapped == MAP_FAILED) {
+        ThrowInfo(MmapError,
+                  "failed to map sorted reverse offsets {}: {}",
+                  file.path,
+                  std::strerror(errno));
+    }
+    storage::MappedRegionGuard guard(mapped, file.file_size);
+    RebuildPersistedOffsets<T>(PackedNumericData<T>(state, data_mapping),
+                               reinterpret_cast<int32_t*>(mapped),
+                               *state.validity,
+                               state.meta,
+                               state.params,
+                               misplaced);
+}
+
+// Map a persisted numeric map read-only for publication and, if `check`,
+// check it through that mapping. Only a map with a misplaced valid row is
+// opened for writing: the checked mapping is removed, the map is rebuilt in
+// its file, and the published mapping is created after the rewrite, because
+// whether a private mapping sees later writes to its file is unspecified. The
+// map stays file-backed either way. Sets `nulls_hold_positions` when null
+// rows hold positions other than -1 in the published map.
+template <typename T>
+std::shared_ptr<SortedMmapOwner>
+MapPackedOffsets(PackedSortedState& state,
+                 const SortedMmapOwner* data_mapping,
+                 bool check,
+                 bool& nulls_hold_positions) {
+    const auto& file = *state.offsets_file;
+    auto region = MapSortedRegion(file);
+    if constexpr (!std::is_same_v<T, std::string_view>) {
+        if (check) {
+            const auto result = CheckPersistedOffsets(
+                reinterpret_cast<const int32_t*>(region.Data()),
+                *state.validity,
+                state.meta.index_length);
+            if (result.misplaced_valid != 0) {
+                region = storage::MappedRegionGuard();
+                RebuildOffsetsFile<T>(
+                    state, data_mapping, result.misplaced_valid);
+                region = MapSortedRegion(file);
+            }
+            nulls_hold_positions =
+                result.misplaced_valid == 0 && result.positioned_nulls != 0;
+        }
+    }
+    return AdoptSortedMapping(std::move(region), file);
+}
+
 // Attach persisted auxiliary arrays directly; only missing arrays need a
-// payload scan to rebuild them before publication.
+// payload scan to rebuild them before publication. A persisted numeric map
+// that needs it has already been checked (MapPackedOffsets,
+// CheckHeapOffsets).
 template <typename T, typename Cell>
 std::unique_ptr<Cell>
 FinishPackedSortedState(PackedSortedState& state,
                         std::shared_ptr<SortedMmapOwner> data_mapping,
-                        std::shared_ptr<SortedMmapOwner> offsets_mapping) {
+                        std::shared_ptr<SortedMmapOwner> offsets_mapping,
+                        bool nulls_hold_positions) {
     constexpr bool string = std::is_same_v<T, std::string_view>;
     typename SortedIndexStorage<T>::OpenArgs args;
     if (state.part != SortedPart::Forward) {
@@ -783,6 +982,7 @@ FinishPackedSortedState(PackedSortedState& state,
         }
         args.state.idx_to_offsets_size = state.meta.count;
         args.state.valid_bitset = state.validity;
+        args.state.nulls_hold_positions = nulls_hold_positions;
     } else if (state.part == SortedPart::Keys) {
         // The reverse map has its own cache cells. Never rebuild it from a
         // partial posting stream.
@@ -803,17 +1003,18 @@ FinishPackedSortedState(PackedSortedState& state,
         args.state.idx_to_offsets_owner = owner;
         args.state.valid_bitset = state.validity;
     } else {
-        auto rebuilt = RebuildNumericAux(args.storage.data,
-                                         args.storage.size,
-                                         state.meta.count,
-                                         state.params);
+        auto offsets = std::make_shared<std::vector<int32_t>>(state.meta.count);
         args.state.valid_bitset =
-            std::make_shared<TargetBitmap>(std::move(rebuilt.first));
-        args.state.idx_to_offsets = rebuilt.second->data();
-        args.state.idx_to_offsets_size = rebuilt.second->size();
+            std::make_shared<TargetBitmap>(RebuildNumericAux(args.storage.data,
+                                                             args.storage.size,
+                                                             state.meta.count,
+                                                             state.params,
+                                                             offsets->data()));
+        args.state.idx_to_offsets = offsets->data();
+        args.state.idx_to_offsets_size = offsets->size();
         args.state.idx_to_offsets_heap_bytes =
-            rebuilt.second->capacity() * sizeof(int32_t);
-        args.state.idx_to_offsets_owner = std::move(rebuilt.second);
+            offsets->capacity() * sizeof(int32_t);
+        args.state.idx_to_offsets_owner = std::move(offsets);
     }
     args.state.total_num_rows = state.meta.count;
     args.state.value_type = state.params.value_type;
@@ -1489,14 +1690,22 @@ SortedIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
     const auto state =
         std::any_cast<std::shared_ptr<PackedSortedState>>(plan.load_context);
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
+    constexpr bool string = std::is_same_v<T, std::string_view>;
+    const bool check_offsets = !string && NeedsOffsetsCheck(*state);
+    bool nulls_hold_positions = false;
     std::shared_ptr<SortedMmapOwner> data_mapping;
     std::shared_ptr<SortedMmapOwner> offsets_mapping;
     if (state->data_file || state->offsets_file) {
         auto local_io = [&] {
             if (state->data_file)
                 data_mapping = MapSortedTarget(*state->data_file);
+            // Checking a mapped map reads its local file, so it runs with the
+            // other local file work.
             if (state->offsets_file)
-                offsets_mapping = MapSortedTarget(*state->offsets_file);
+                offsets_mapping = MapPackedOffsets<T>(*state,
+                                                      data_mapping.get(),
+                                                      check_offsets,
+                                                      nulls_hold_positions);
         };
         if (use_async) {
             co_await storage::RunLocalFileIOAsync(local_io, priority);
@@ -1504,15 +1713,19 @@ SortedIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
             local_io();
         }
     }
-    if constexpr (std::is_same_v<T, std::string_view>) {
+    if constexpr (string) {
         if (state->part == SortedPart::Whole && state->meta.count % 8 != 0) {
             auto* bytes = reinterpret_cast<uint8_t*>(state->validity->data());
             bytes[state->meta.count / 8] &=
                 static_cast<uint8_t>((1u << (state->meta.count % 8)) - 1u);
         }
+    } else if (check_offsets && !state->offsets_file) {
+        nulls_hold_positions = CheckHeapOffsets<T>(*state, data_mapping.get());
     }
-    auto storage = FinishPackedSortedState<T, Cell>(
-        *state, std::move(data_mapping), std::move(offsets_mapping));
+    auto storage = FinishPackedSortedState<T, Cell>(*state,
+                                                    std::move(data_mapping),
+                                                    std::move(offsets_mapping),
+                                                    nulls_hold_positions);
     storage->json_exists = FinishPackedJsonExists(std::move(state->projection),
                                                   state->projection_rows);
     co_return storage;

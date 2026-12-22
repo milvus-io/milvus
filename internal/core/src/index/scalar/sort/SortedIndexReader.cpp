@@ -502,9 +502,12 @@ StringScanPays(size_t count, size_t postings, size_t rows, size_t scans = 1) {
                scans * (count / kStringScanDivisor);
 }
 
-// The row -> position map preserves value order, so the rows holding values
-// at positions [lo, hi) are exactly the rows r with lo <= positions[r] < hi.
-// Null rows map to -1 and never match.
+// The row -> position map preserves value order, so the valid rows holding
+// values at positions [lo, hi) are exactly the valid rows r with
+// lo <= positions[r] < hi. The scan does not read validity: a null row
+// matches when its stored position falls in [lo, hi). The current builders
+// store -1, which never matches; maps from older numeric builders do not, and
+// the reader masks their results (SortedReaderState::nulls_hold_positions).
 TargetBitmap
 ScanPositions(const int32_t* positions, size_t count, size_t lo, size_t hi) {
     TargetBitmap result(count, false);
@@ -1255,6 +1258,18 @@ RowPositions(const sorted_reader_detail::SortedReaderState& state) {
                : nullptr;
 }
 
+// A position scan over a map whose null rows hold positions also sets the
+// null rows whose position falls in the scanned range; keep valid rows only.
+// Results that start from validity (NOT IN, !=) or write rows from the sorted
+// entries already hold valid rows only, so this is exact for them too.
+void
+MaskNullPositions(const sorted_reader_detail::SortedReaderState& state,
+                  TargetBitmap& result) {
+    if (state.nulls_hold_positions) {
+        result &= *state.valid_bitset;
+    }
+}
+
 }  // namespace
 
 template <typename T>
@@ -1263,12 +1278,14 @@ SortedIndexReader<T>::In(size_t n, const T* values) const {
     const auto& storage = GetStorage();
     AssertInfo(n == 0 || values != nullptr,
                "sorted In received null values with non-zero count");
-    return storage->values.Membership(storage->state.total_num_rows,
-                                      *storage->state.valid_bitset,
-                                      RowPositions(storage->state),
-                                      n,
-                                      values,
-                                      true);
+    auto result = storage->values.Membership(storage->state.total_num_rows,
+                                             *storage->state.valid_bitset,
+                                             RowPositions(storage->state),
+                                             n,
+                                             values,
+                                             true);
+    MaskNullPositions(storage->state, result);
+    return result;
 }
 
 template <typename T>
@@ -1289,11 +1306,13 @@ template <typename T>
 TargetBitmap
 SortedIndexReader<T>::Range(const T& value, CompareOp op) const {
     const auto& storage = GetStorage();
-    return storage->values.Range(storage->state.total_num_rows,
-                                 *storage->state.valid_bitset,
-                                 RowPositions(storage->state),
-                                 value,
-                                 op);
+    auto result = storage->values.Range(storage->state.total_num_rows,
+                                        *storage->state.valid_bitset,
+                                        RowPositions(storage->state),
+                                        value,
+                                        op);
+    MaskNullPositions(storage->state, result);
+    return result;
 }
 
 template <typename T>
@@ -1303,13 +1322,15 @@ SortedIndexReader<T>::Range(const T& lo,
                             const T& hi,
                             bool hi_inc) const {
     const auto& storage = GetStorage();
-    return storage->values.Range(storage->state.total_num_rows,
-                                 *storage->state.valid_bitset,
-                                 RowPositions(storage->state),
-                                 lo,
-                                 lo_inc,
-                                 hi,
-                                 hi_inc);
+    auto result = storage->values.Range(storage->state.total_num_rows,
+                                        *storage->state.valid_bitset,
+                                        RowPositions(storage->state),
+                                        lo,
+                                        lo_inc,
+                                        hi,
+                                        hi_inc);
+    MaskNullPositions(storage->state, result);
+    return result;
 }
 
 template <typename T>

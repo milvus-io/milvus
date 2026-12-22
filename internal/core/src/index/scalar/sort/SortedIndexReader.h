@@ -162,6 +162,12 @@ struct SortedReaderState {
     std::shared_ptr<const void> idx_to_offsets_owner;
     size_t idx_to_offsets_heap_bytes{0};
     size_t idx_to_offsets_file_bytes{0};
+    // Null rows hold positions other than -1 in idx_to_offsets: older numeric
+    // builders left them at 0 or out of range. A position scan then also
+    // matches null rows, so readers mask its results with validity. The
+    // current builders write -1 and never set this, so it is never set for
+    // blocked forward cells (engine 7), which only they write.
+    bool nulls_hold_positions{false};
     size_t total_num_rows{0};
     DataType value_type{DataType::NONE};
     bool nested{false};

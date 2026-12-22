@@ -26,13 +26,20 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <string_view>
+#include <variant>
 #include <vector>
+#ifdef __linux__
+#include <sys/inotify.h>
+#endif
 
 #include "index/contracts/query/IPatternMatchReader.h"
 #include "index/contracts/query/IPkLookupReader.h"
@@ -45,6 +52,7 @@
 #include "index/test_utils/ScalarReaderFactory.h"
 #include "index/test_utils/ArtifactTestUtils.h"
 #include "index/test_utils/ScalarTestData.h"
+#include "storage/artifact/LocalDirectory.h"
 
 namespace milvus::index::test {
 namespace {
@@ -387,16 +395,17 @@ TEST(SortedIndexReaderTest, MembershipMatchesScanAfterHeapAndMmapReload) {
         {dictionary[4], dictionary[2], "missing", "", dictionary[2]});
 }
 
-// Range, ==, !=, IN and NOT IN choose between writing matched rows and
-// scanning the row -> position map by how many rows they would write. Cover
-// selectivities on both sides of that choice, with one matched position range
-// and several, with and without nulls, against brute force.
+// Range, ==, !=, IN and NOT IN against brute force over `rows`, of which only
+// the rows set in `validity` hold their value. `pivots` are comparison and
+// range bounds; IN sets are single pivots, pivot prefixes, alternate pivots
+// and `sets`.
 template <typename T>
 void
-ExpectComparisonsMatchScan(const std::string& name,
-                           const std::vector<ScalarTestValue<T>>& rows,
-                           const std::vector<T>& pivots,
-                           const std::vector<std::vector<T>>& sets) {
+ExpectPredicatesMatchBruteForce(const IScalarPredicateReader<T>& predicate,
+                                const std::vector<ScalarTestValue<T>>& rows,
+                                const TargetBitmap& validity,
+                                const std::vector<T>& pivots,
+                                const std::vector<std::vector<T>>& sets) {
     const auto compare = [](const T& value, const T& pivot, CompareOp op) {
         switch (op) {
             case CompareOp::Equal:
@@ -420,6 +429,74 @@ ExpectComparisonsMatchScan(const std::string& name,
                                      CompareOp::LessEqual,
                                      CompareOp::GreaterThan,
                                      CompareOp::GreaterEqual};
+    const auto expect = [&](const TargetBitmap& actual, auto hit) {
+        ASSERT_EQ(actual.size(), rows.size());
+        for (size_t row = 0; row < rows.size(); ++row) {
+            const T value = rows[row];
+            ASSERT_EQ(actual[row], validity[row] && hit(value)) << row;
+        }
+    };
+    const auto expect_membership = [&](const std::vector<T>& set) {
+        const auto hit = [&](const T& value) {
+            return std::find(set.begin(), set.end(), value) != set.end();
+        };
+        expect(predicate.In(set.size(), set.data()), hit);
+        expect(predicate.NotIn(set.size(), set.data()),
+               [&](const T& value) { return !hit(value); });
+    };
+    for (size_t i = 0; i < pivots.size(); ++i) {
+        SCOPED_TRACE("membership=" + std::to_string(i));
+        // One value, a prefix of the pivots, and every other pivot from i
+        // on: one position range or several, narrow or wide.
+        expect_membership({pivots[i]});
+        expect_membership(
+            std::vector<T>(pivots.begin(), pivots.begin() + i + 1));
+        std::vector<T> alternate;
+        for (size_t j = i; j < pivots.size(); j += 2) {
+            alternate.push_back(pivots[j]);
+        }
+        expect_membership(alternate);
+    }
+    for (size_t i = 0; i < sets.size(); ++i) {
+        SCOPED_TRACE("set=" + std::to_string(i));
+        expect_membership(sets[i]);
+    }
+    for (size_t i = 0; i < pivots.size(); ++i) {
+        const auto& pivot = pivots[i];
+        for (auto op : ops) {
+            SCOPED_TRACE("pivot=" + std::to_string(i) +
+                         " op=" + std::to_string(static_cast<int>(op)));
+            expect(predicate.Range(pivot, op),
+                   [&](const T& value) { return compare(value, pivot, op); });
+        }
+        for (size_t j = i; j < pivots.size(); ++j) {
+            const auto& hi = pivots[j];
+            for (bool lo_inc : {false, true}) {
+                for (bool hi_inc : {false, true}) {
+                    SCOPED_TRACE("range=" + std::to_string(i) + "," +
+                                 std::to_string(j));
+                    expect(
+                        predicate.Range(pivot, lo_inc, hi, hi_inc),
+                        [&](const T& value) {
+                            return (lo_inc ? pivot <= value : pivot < value) &&
+                                   (hi_inc ? value <= hi : value < hi);
+                        });
+                }
+            }
+        }
+    }
+}
+
+// Range, ==, !=, IN and NOT IN choose between writing matched rows and
+// scanning the row -> position map by how many rows they would write. Cover
+// selectivities on both sides of that choice, with one matched position range
+// and several, with and without nulls, against brute force.
+template <typename T>
+void
+ExpectComparisonsMatchScan(const std::string& name,
+                           const std::vector<ScalarTestValue<T>>& rows,
+                           const std::vector<T>& pivots,
+                           const std::vector<std::vector<T>>& sets) {
     for (const auto& suffix : {std::string{}, std::string{"Mmap"}}) {
         const auto& backend = ScalarReaderBackends().Get<T>(name + suffix);
         for (bool with_nulls : {false, true}) {
@@ -438,66 +515,8 @@ ExpectComparisonsMatchScan(const std::string& name,
             const auto* predicate =
                 dynamic_cast<const IScalarPredicateReader<T>*>(reader.get());
             ASSERT_NE(predicate, nullptr);
-            const auto expect = [&](const TargetBitmap& actual, auto hit) {
-                ASSERT_EQ(actual.size(), rows.size());
-                for (size_t row = 0; row < rows.size(); ++row) {
-                    const T value = rows[row];
-                    ASSERT_EQ(actual[row], data.validity[row] && hit(value))
-                        << row;
-                }
-            };
-            const auto expect_membership = [&](const std::vector<T>& set) {
-                const auto hit = [&](const T& value) {
-                    return std::find(set.begin(), set.end(), value) !=
-                           set.end();
-                };
-                expect(predicate->In(set.size(), set.data()), hit);
-                expect(predicate->NotIn(set.size(), set.data()),
-                       [&](const T& value) { return !hit(value); });
-            };
-            for (size_t i = 0; i < pivots.size(); ++i) {
-                SCOPED_TRACE("membership=" + std::to_string(i));
-                // One value, a prefix of the pivots, and every other pivot
-                // from i on: one position range or several, narrow or wide.
-                expect_membership({pivots[i]});
-                expect_membership(
-                    std::vector<T>(pivots.begin(), pivots.begin() + i + 1));
-                std::vector<T> alternate;
-                for (size_t j = i; j < pivots.size(); j += 2) {
-                    alternate.push_back(pivots[j]);
-                }
-                expect_membership(alternate);
-            }
-            for (size_t i = 0; i < sets.size(); ++i) {
-                SCOPED_TRACE("set=" + std::to_string(i));
-                expect_membership(sets[i]);
-            }
-            for (size_t i = 0; i < pivots.size(); ++i) {
-                const auto& pivot = pivots[i];
-                for (auto op : ops) {
-                    SCOPED_TRACE("pivot=" + std::to_string(i) +
-                                 " op=" + std::to_string(static_cast<int>(op)));
-                    expect(predicate->Range(pivot, op), [&](const T& value) {
-                        return compare(value, pivot, op);
-                    });
-                }
-                for (size_t j = i; j < pivots.size(); ++j) {
-                    const auto& hi = pivots[j];
-                    for (bool lo_inc : {false, true}) {
-                        for (bool hi_inc : {false, true}) {
-                            SCOPED_TRACE("range=" + std::to_string(i) + "," +
-                                         std::to_string(j));
-                            expect(
-                                predicate->Range(pivot, lo_inc, hi, hi_inc),
-                                [&](const T& value) {
-                                    return (lo_inc ? pivot <= value
-                                                   : pivot < value) &&
-                                           (hi_inc ? value <= hi : value < hi);
-                                });
-                        }
-                    }
-                }
-            }
+            ExpectPredicatesMatchBruteForce<T>(
+                *predicate, rows, data.validity, pivots, sets);
         }
     }
 }
@@ -1043,6 +1062,483 @@ TEST(SortedIndexReaderTest, NaNQueriesFollowIEEE754Semantics) {
     EXPECT_TRUE(wide_pred->NotIn(all_nan.size(), all_nan.data()) == wide_valid);
     EXPECT_TRUE(wide_pred->Range(nan, CompareOp::Equal) == wide_empty);
     EXPECT_TRUE(wide_pred->Range(nan, CompareOp::NotEqual) == wide_valid);
+}
+
+// Older numeric builders (ScalarIndexSort on 3.0, and on master before the
+// scalar/sort builder) persisted reverse-offset maps that the current builder
+// does not write. They left null rows at position 0. When field data
+// under-reported its nulls, their offset loop also ran past the sorted
+// entries and wrote positions at or past the index length over some rows,
+// valid or null (issue #57291).
+enum class PersistedOffsets {
+    // As the current builder writes them: null rows hold -1.
+    Current,
+    // Null rows at position 0.
+    NullsAtZero,
+    // Null rows at positions inside and past the sorted entries.
+    NullsAnywhere,
+    // Null rows at 0, and an overrun past the sorted entries over some valid
+    // and some null rows.
+    Overrun,
+};
+
+std::string
+PersistedOffsetsName(PersistedOffsets kind) {
+    switch (kind) {
+        case PersistedOffsets::Current:
+            return "current";
+        case PersistedOffsets::NullsAtZero:
+            return "nulls_at_zero";
+        case PersistedOffsets::NullsAnywhere:
+            return "nulls_anywhere";
+        case PersistedOffsets::Overrun:
+            return "overrun";
+    }
+    return "unknown";
+}
+
+std::vector<int32_t>
+DecodeOffsets(const std::vector<uint8_t>& bytes) {
+    std::vector<int32_t> offsets(bytes.size() / sizeof(int32_t));
+    std::memcpy(offsets.data(), bytes.data(), offsets.size() * sizeof(int32_t));
+    return offsets;
+}
+
+// Rewrite a map from the current builder into `kind`.
+std::vector<int32_t>
+RewriteOffsets(const std::vector<int32_t>& current,
+               const TargetBitmap& validity,
+               PersistedOffsets kind) {
+    const auto index_length = static_cast<int32_t>(validity.count());
+    auto offsets = current;
+    int32_t past_end = index_length;
+    size_t valid_rows = 0;
+    size_t null_rows = 0;
+    for (size_t row = 0; row < offsets.size(); ++row) {
+        if (validity[row]) {
+            if (kind == PersistedOffsets::Overrun && valid_rows++ % 7 == 3) {
+                offsets[row] = past_end++;
+            }
+            continue;
+        }
+        switch (kind) {
+            case PersistedOffsets::Current:
+                break;
+            case PersistedOffsets::NullsAtZero:
+                offsets[row] = 0;
+                break;
+            case PersistedOffsets::NullsAnywhere:
+                offsets[row] = static_cast<int32_t>(
+                    null_rows * 7 % static_cast<size_t>(index_length + 3));
+                break;
+            case PersistedOffsets::Overrun:
+                offsets[row] = null_rows % 5 == 4 ? past_end++ : 0;
+                break;
+        }
+        ++null_rows;
+    }
+    return offsets;
+}
+
+void
+ExpectPublishedOffsets(const SortedIndexStorage<int64_t>& storage,
+                       const std::vector<int32_t>& expected) {
+    ASSERT_EQ(storage.state.idx_to_offsets_size, expected.size());
+    ASSERT_NE(storage.state.idx_to_offsets, nullptr);
+    const auto differ = std::mismatch(
+        expected.begin(), expected.end(), storage.state.idx_to_offsets);
+    EXPECT_EQ(static_cast<size_t>(differ.first - expected.begin()),
+              expected.size())
+        << "first row whose published position differs";
+}
+
+size_t
+CountDirectoryEntries(const std::string& path) {
+    return static_cast<size_t>(
+        std::distance(std::filesystem::directory_iterator(path),
+                      std::filesystem::directory_iterator{}));
+}
+
+#ifdef __linux__
+size_t
+CountMappingsUnder(const std::string& path) {
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    size_t count = 0;
+    while (std::getline(maps, line)) {
+        count += line.find(path) != std::string::npos ? 1 : 0;
+    }
+    return count;
+}
+
+// The opens and closes of one file, in order, read through inotify. A close
+// arrives once the last descriptor or mapping of an open goes away, as
+// "close_write" if that open allowed writing and "close_nowrite" otherwise.
+class FileAccessLog {
+ public:
+    explicit FileAccessLog(const std::string& path)
+        : fd_(::inotify_init1(IN_NONBLOCK | IN_CLOEXEC)) {
+        EXPECT_GE(fd_, 0) << std::strerror(errno);
+        EXPECT_GE(
+            ::inotify_add_watch(
+                fd_, path.c_str(), IN_OPEN | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE),
+            0)
+            << std::strerror(errno);
+    }
+
+    ~FileAccessLog() {
+        if (fd_ >= 0) {
+            ::close(fd_);
+        }
+    }
+
+    FileAccessLog(const FileAccessLog&) = delete;
+    FileAccessLog&
+    operator=(const FileAccessLog&) = delete;
+
+    std::vector<std::string>
+    Events() const {
+        std::vector<std::string> events;
+        alignas(inotify_event) char buffer[4096];
+        ssize_t bytes = 0;
+        while ((bytes = ::read(fd_, buffer, sizeof(buffer))) > 0) {
+            for (ssize_t at = 0; at < bytes;) {
+                const auto* event =
+                    reinterpret_cast<const inotify_event*>(buffer + at);
+                if (event->mask & IN_OPEN) {
+                    events.emplace_back("open");
+                }
+                if (event->mask & IN_CLOSE_WRITE) {
+                    events.emplace_back("close_write");
+                }
+                if (event->mask & IN_CLOSE_NOWRITE) {
+                    events.emplace_back("close_nowrite");
+                }
+                at += static_cast<ssize_t>(sizeof(inotify_event) + event->len);
+            }
+        }
+        return events;
+    }
+
+ private:
+    int fd_;
+};
+
+// A packed finish callback is a plain function pointer, so the log it starts
+// reaches the test through this slot.
+std::optional<FileAccessLog>&
+OffsetsAccessLog() {
+    static std::optional<FileAccessLog> log;
+    return log;
+}
+#endif
+
+// The sorted int64 finisher. On Linux it first starts logging accesses to the
+// staged reverse-offset file when the plan maps one, so the log covers every
+// open of that file after its payload is written.
+folly::coro::Task<std::unique_ptr<SortedIndexStorage<int64_t>>>
+FinishLoggingOffsetsAccess(IndexLoadPlan& plan,
+                           const storage::LoadOptions& options,
+                           bool use_async) {
+#ifdef __linux__
+    OffsetsAccessLog().reset();
+    for (const auto& entry : plan.entries) {
+        const auto* file = std::get_if<storage::FileEntryTarget>(&entry.target);
+        if (file != nullptr && entry.name == sort_format::kIdxToOffsets) {
+            OffsetsAccessLog().emplace(file->staging->path);
+        }
+    }
+#endif
+    const auto finish =
+        LoaderTestAccess::StorageFinisher<SortedIndexLoader, int64_t>();
+    co_return co_await finish(plan, options, use_async);
+}
+
+struct LegacyOffsetsData {
+    std::vector<int64_t> values;
+    TargetBitmap validity;
+    std::vector<int64_t> pivots;
+    std::vector<std::vector<int64_t>> sets;
+};
+
+// 1024 rows of 37 values, shuffled so row order differs from value order. With
+// 1024 rows a position scan pays once a query matches more than 64 entries:
+// single values match fewer, wide ranges and IN sets more, so queries take
+// both paths. Pivot 0 is the smallest value, so ranges from it start at
+// position 0; pivot -1 lies below every value.
+LegacyOffsetsData
+MakeLegacyOffsetsData(bool majority_null) {
+    constexpr size_t kRows = 1024;
+    constexpr size_t kDistinct = 37;
+    LegacyOffsetsData data;
+    data.validity = TargetBitmap(kRows, true);
+    for (size_t row = 0; row < kRows; ++row) {
+        data.values.push_back(
+            static_cast<int64_t>((row * 389) % kRows % kDistinct));
+        if ((row % 5 == 0) != majority_null) {
+            data.validity.reset(row);
+        }
+    }
+    for (size_t percent : {0, 1, 3, 5, 10, 30, 50, 70, 90, 97, 100}) {
+        data.pivots.push_back(static_cast<int64_t>(kDistinct * percent / 100));
+    }
+    data.pivots.push_back(-1);
+    for (size_t percent : {1, 10, 30, 50, 90, 100}) {
+        const auto limit = kDistinct * percent / 100;
+        for (size_t step : {1, 2, 3}) {
+            data.sets.emplace_back(1, -1);
+            for (size_t value = 0; value < limit; value += step) {
+                data.sets.back().push_back(static_cast<int64_t>(value));
+            }
+        }
+    }
+    return data;
+}
+
+// Every predicate, null test and reverse lookup against brute force.
+void
+ExpectReaderMatchesBruteForce(const IIndexReaderBase& reader,
+                              const LegacyOffsetsData& data) {
+    const auto rows = data.values.size();
+    const auto* predicate =
+        dynamic_cast<const IScalarPredicateReader<int64_t>*>(&reader);
+    ASSERT_NE(predicate, nullptr);
+    ExpectPredicatesMatchBruteForce<int64_t>(
+        *predicate, data.values, data.validity, data.pivots, data.sets);
+
+    const auto* nulls = dynamic_cast<const INullReader*>(&reader);
+    ASSERT_NE(nulls, nullptr);
+    const auto null_rows = [&] {
+        auto bits = data.validity.clone();
+        bits.flip();
+        return bits;
+    }();
+    EXPECT_TRUE(nulls->IsNull() == null_rows);
+    EXPECT_TRUE(nulls->IsNotNull() == data.validity);
+
+    const auto* values =
+        dynamic_cast<const IScalarValueReader<int64_t>*>(&reader);
+    ASSERT_NE(values, nullptr);
+    std::vector<int64_t> offsets(rows);
+    for (size_t row = 0; row < rows; ++row) {
+        offsets[row] = static_cast<int64_t>(row);
+        const auto value = values->Lookup(static_cast<int64_t>(row));
+        ASSERT_EQ(value.has_value(), data.validity[row]) << row;
+        if (value.has_value()) {
+            ASSERT_EQ(*value, data.values[row]) << row;
+        }
+    }
+    size_t gathered = 0;
+    values->Gather(offsets.data(),
+                   static_cast<int64_t>(rows),
+                   [&](int64_t i, const int64_t* value, bool valid) {
+                       ++gathered;
+                       const auto row = static_cast<size_t>(i);
+                       ASSERT_EQ(valid, data.validity[row]) << row;
+                       if (valid) {
+                           ASSERT_EQ(*value, data.values[row]) << row;
+                       }
+                   });
+    EXPECT_EQ(gathered, rows);
+}
+
+// Load an artifact whose persisted map has `kind`'s shape on the heap and
+// through mmap, synchronously and asynchronously, and check what the loader
+// publishes and every query.
+void
+ExpectPersistedOffsetsLoad(PersistedOffsets kind, bool majority_null) {
+    const auto data = MakeLegacyOffsetsData(majority_null);
+    const auto rows = data.values.size();
+    for (const std::string name : {"SortedInt64", "SortedInt64Mmap"}) {
+        SCOPED_TRACE(name + ":" + PersistedOffsetsName(kind) +
+                     (majority_null ? ":majority_null" : ":minority_null"));
+        const auto& backend = ScalarReaderBackends().Get<int64_t>(name);
+        ScalarTestData<int64_t> input_data(data.values);
+        input_data.validity = data.validity.clone();
+        const ScalarTestInput<int64_t> input(input_data);
+        auto persisted =
+            SerializeV3(*backend.Build(input.View(), {.row_count = rows}));
+        auto& bytes =
+            persisted.entries.at(std::string(sort_format::kIdxToOffsets));
+        const auto current = DecodeOffsets(bytes);
+        const auto written = RewriteOffsets(current, data.validity, kind);
+        std::memcpy(bytes.data(), written.data(), bytes.size());
+
+        // A map with a misplaced valid row is rebuilt; the rebuilt map is the
+        // current builder's. A map whose only difference is where null rows
+        // point is kept, and the reader masks with validity.
+        const bool rebuilt = kind == PersistedOffsets::Overrun;
+        const bool masked = kind == PersistedOffsets::NullsAtZero ||
+                            kind == PersistedOffsets::NullsAnywhere;
+        auto staging = storage::LocalDirectory::CreateOwned(
+            std::filesystem::temp_directory_path().string(),
+            "sorted-legacy-offsets-XXXXXX",
+            "sorted legacy offsets test");
+        auto storage =
+            OpenV3StorageWith<SortedIndexLoader>(backend,
+                                                 persisted,
+                                                 {.row_count = rows},
+                                                 staging->Path(),
+                                                 &FinishLoggingOffsetsAccess);
+#ifdef __linux__
+        ASSERT_EQ(OffsetsAccessLog().has_value(), backend.MmapRequested());
+#endif
+        EXPECT_EQ(storage->state.nulls_hold_positions, masked);
+        EXPECT_TRUE(storage->state.valid_bitset->clone() == data.validity);
+        ExpectPublishedOffsets(*storage, rebuilt ? current : written);
+        const auto map_bytes = rows * sizeof(int32_t);
+        if (backend.MmapRequested()) {
+            // A rebuilt map stays in its file; nothing else is left behind.
+            EXPECT_EQ(storage->state.idx_to_offsets_file_bytes, map_bytes);
+            EXPECT_EQ(storage->state.idx_to_offsets_heap_bytes, 0);
+            EXPECT_EQ(CountDirectoryEntries(staging->Path()), 2);
+#ifdef __linux__
+            EXPECT_EQ(CountMappingsUnder(staging->Path()), 2);
+#endif
+        } else {
+            EXPECT_EQ(storage->state.idx_to_offsets_heap_bytes, map_bytes);
+            EXPECT_EQ(storage->state.idx_to_offsets_file_bytes, 0);
+        }
+        auto index = std::make_shared<SortedIndex<int64_t>>(std::move(storage));
+        auto reader = index->CreateReader(nullptr);
+        ASSERT_NE(reader, nullptr);
+        ExpectReaderMatchesBruteForce(*reader, data);
+        reader.reset();
+        index.reset();
+        if (backend.MmapRequested()) {
+            EXPECT_TRUE(std::filesystem::is_empty(staging->Path()));
+#ifdef __linux__
+            EXPECT_EQ(CountMappingsUnder(staging->Path()), 0);
+            // Once written, a map that needs no rebuild is opened only by
+            // its published read-only mapping, which the check reads. A
+            // rebuilt map is opened for writing once, after its checked
+            // mapping is removed and before its published one is created.
+            const std::vector<std::string> expected =
+                rebuilt ? std::vector<std::string>{"open",
+                                                   "close_nowrite",
+                                                   "open",
+                                                   "close_write",
+                                                   "open",
+                                                   "close_nowrite"}
+                        : std::vector<std::string>{"open", "close_nowrite"};
+            EXPECT_EQ(OffsetsAccessLog()->Events(), expected);
+            OffsetsAccessLog().reset();
+#endif
+        }
+
+        SCOPED_TRACE("async");
+        auto async_reader =
+            OpenV3(backend, persisted, {.row_count = rows}, true);
+        ASSERT_NE(async_reader, nullptr);
+        ExpectReaderMatchesBruteForce(*async_reader, data);
+    }
+}
+
+TEST(SortedIndexLegacyOffsetsTest, CurrentBuilderMapIsKeptUnmasked) {
+    for (bool majority_null : {false, true}) {
+        ExpectPersistedOffsetsLoad(PersistedOffsets::Current, majority_null);
+    }
+}
+
+TEST(SortedIndexLegacyOffsetsTest, NullRowsAtZeroAreMasked) {
+    for (bool majority_null : {false, true}) {
+        ExpectPersistedOffsetsLoad(PersistedOffsets::NullsAtZero,
+                                   majority_null);
+    }
+}
+
+TEST(SortedIndexLegacyOffsetsTest, NullRowsAtAnyPositionAreMasked) {
+    for (bool majority_null : {false, true}) {
+        ExpectPersistedOffsetsLoad(PersistedOffsets::NullsAnywhere,
+                                   majority_null);
+    }
+}
+
+TEST(SortedIndexLegacyOffsetsTest, OverrunMapIsRebuilt) {
+    for (bool majority_null : {false, true}) {
+        ExpectPersistedOffsetsLoad(PersistedOffsets::Overrun, majority_null);
+    }
+}
+
+// Older builders misplace positions only when a null row exists, so a map
+// without null rows is published without being read. No builder writes the
+// map below, a valid row past the sorted entries; it is published as persisted,
+// which shows the loader did not read it.
+TEST(SortedIndexLegacyOffsetsTest, AllValidMapIsPublishedUnread) {
+    constexpr size_t kRows = 100;
+    std::vector<int64_t> values;
+    for (size_t row = 0; row < kRows; ++row) {
+        values.push_back(static_cast<int64_t>(row * 7 % kRows));
+    }
+    for (const std::string name : {"SortedInt64", "SortedInt64Mmap"}) {
+        SCOPED_TRACE(name);
+        const auto& backend = ScalarReaderBackends().Get<int64_t>(name);
+        ScalarTestData<int64_t> data(values);
+        const ScalarTestInput<int64_t> input(data);
+        auto persisted =
+            SerializeV3(*backend.Build(input.View(), {.row_count = kRows}));
+        auto& bytes =
+            persisted.entries.at(std::string(sort_format::kIdxToOffsets));
+        auto offsets = DecodeOffsets(bytes);
+        offsets[5] = static_cast<int32_t>(kRows) + 1;
+        std::memcpy(bytes.data(), offsets.data(), bytes.size());
+        auto storage =
+            OpenV3StorageWith<SortedIndexLoader>(backend,
+                                                 persisted,
+                                                 {.row_count = kRows},
+                                                 {},
+                                                 &FinishLoggingOffsetsAccess);
+        EXPECT_FALSE(storage->state.nulls_hold_positions);
+        EXPECT_TRUE(storage->state.valid_bitset->all());
+        ExpectPublishedOffsets(*storage, offsets);
+        storage.reset();
+#ifdef __linux__
+        ASSERT_EQ(OffsetsAccessLog().has_value(), backend.MmapRequested());
+        if (backend.MmapRequested()) {
+            const std::vector<std::string> expected{"open", "close_nowrite"};
+            EXPECT_EQ(OffsetsAccessLog()->Events(), expected);
+            OffsetsAccessLog().reset();
+        }
+#endif
+    }
+}
+
+// An ARRAY row holds any number of values, so readers never consult its map,
+// and a valid empty row holds -1 like a misplaced row would. The loader must
+// leave such a map alone: a rebuild would turn the empty rows into nulls.
+TEST(SortedIndexLegacyOffsetsTest, ArrayMapIsNotChecked) {
+    constexpr size_t kRows = 64;
+    std::vector<OwnedArrayValue> values;
+    for (size_t row = 0; row < kRows; ++row) {
+        std::vector<int64_t> elements;
+        if (row % 4 != 0) {
+            elements = {static_cast<int64_t>(row),
+                        static_cast<int64_t>(row + 1)};
+        }
+        values.push_back(OwnedArrayValue::FromFixed<int64_t>(
+            DataType::INT64, std::span<const int64_t>(elements)));
+    }
+    for (const std::string name :
+         {"SortedInt64Array", "SortedInt64ArrayMmap"}) {
+        SCOPED_TRACE(name);
+        const auto& backend = ScalarReaderBackends().Get<ArrayView>(name);
+        ScalarTestData<ArrayView> data(values);
+        for (size_t row = 1; row < kRows; row += 5) {
+            data.validity.reset(row);
+        }
+        const ScalarTestInput<ArrayView> input(data);
+        auto persisted =
+            SerializeV3(*backend.Build(input.View(), {.row_count = kRows}));
+        const auto offsets = DecodeOffsets(
+            persisted.entries.at(std::string(sort_format::kIdxToOffsets)));
+        ASSERT_TRUE(data.validity[4]);
+        ASSERT_EQ(offsets[4], -1);
+        auto storage = OpenV3Storage<SortedIndexLoader, int64_t>(
+            backend, persisted, {.row_count = kRows});
+        EXPECT_FALSE(storage->state.nulls_hold_positions);
+        EXPECT_TRUE(storage->state.valid_bitset->clone() == data.validity);
+        ExpectPublishedOffsets(*storage, offsets);
+    }
 }
 
 }  // namespace
