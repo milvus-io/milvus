@@ -365,8 +365,10 @@ func TestROQueryPlanSelection(t *testing.T) {
 		require.Same(t, zero, pair)
 		defer mockey.Mock((*snview.SNQueryViewHandler).ListCandidates).Return(lb.Candidates{Shards: []qviews.ShardID{{VChannel: replicaVC, ReplicaID: 1}, {VChannel: replicaVC, ReplicaID: 2}}}, nil).Build().UnPatch()
 		version := qviews.QueryViewVersion{DataVersion: qviews.DataVersion{StreamingVersion: 1}, QueryVersion: 1}
+		var bypasses []bool
 		defer mockey.Mock((*snview.SNQueryViewHandler).InspectCandidate).To(func(_ *snview.SNQueryViewHandler, _ context.Context, id qviews.ShardID, route lb.RouteRequest) (lb.Candidate, error) {
-			require.True(t, route.BypassHandoff)
+			require.True(t, route.TargetOnly)
+			bypasses = append(bypasses, route.BypassHandoff)
 			return lb.Candidate{ShardID: id, Target: &version}, nil
 		}).Build().UnPatch()
 		defer mockey.Mock((*snview.SNQueryViewHandler).PinView).To(func(_ *snview.SNQueryViewHandler, _ context.Context, id qviews.ShardID, _ qviews.QueryViewVersion, _ bool) (*snview.QueryViewLease, error) {
@@ -392,10 +394,15 @@ func TestROQueryPlanSelection(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, time.Millisecond, time.Since(start))
 		require.True(t, resp.GetRoutingHints().GetHasAlternativeReplica())
+		// Only the alternative probe forces bypass on the first request.
+		require.Equal(t, []bool{req.GetBypassHandoff(), true}, bypasses)
+		bypasses = nil
+		req.BypassHandoff = true
 		req.RoutingConstraints = &viewpb.QueryRoutingConstraints{ExcludedReplicaIds: []int64{1}}
 		resp, err = w.GetQueryPlan(t.Context(), req)
 		require.NoError(t, err)
 		require.EqualValues(t, 2, resp.Primary.Plan.ShardId.ReplicaId)
+		require.Equal(t, []bool{req.GetBypassHandoff()}, bypasses)
 		require.Nil(t, resp.GetRoutingHints())
 		req.RoutingConstraints.ExcludedReplicaIds = []int64{1, 2}
 		_, err = w.GetQueryPlan(t.Context(), req)

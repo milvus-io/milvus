@@ -562,7 +562,9 @@ func (h *SNQueryViewHandler) InspectCandidate(ctx context.Context, id qviews.Sha
 	c.Target = &selectedVersion
 	c.SchemaVersion = planningMeta(selected).GetSchemaVersion()
 	c.LoadInfoVersion = planningMeta(selected).GetLoadInfoVersion()
-	c.HandoffSource, c.TargetWeight, c.Mirror = s.activeHandoffLocked(ctx, selectedVersion, selected, req)
+	if !req.TargetOnly {
+		c.HandoffSource, c.TargetWeight, c.Mirror = s.activeHandoffLocked(ctx, selectedVersion, selected, req)
+	}
 	return c, nil
 }
 

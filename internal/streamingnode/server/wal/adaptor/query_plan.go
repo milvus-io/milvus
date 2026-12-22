@@ -173,7 +173,8 @@ func (p queryPlanner) plan(ctx context.Context, req *viewpb.GetQueryPlanRequest,
 		VChannel:           req.GetVchannel(),
 		PartitionIDs:       req.GetPartitionIds(),
 		PrimaryOnly:        req.GetPrimaryOnly(),
-		BypassHandoff:      req.GetBypassHandoff() || req.GetStatisticsRequest() != nil || requestIgnoresGrowing(req),
+		BypassHandoff:      req.GetBypassHandoff(),
+		TargetOnly:         req.GetStatisticsRequest() != nil || requestIgnoresGrowing(req),
 		Exclusions:         qviews.NewQueryRoutingExclusions(req.GetVchannel(), req.GetRoutingConstraints()),
 	}
 	var schemaVersion int32

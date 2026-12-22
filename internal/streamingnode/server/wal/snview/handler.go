@@ -286,7 +286,8 @@ func (h *SNQueryViewHandler) AcquireUpViewAtSchema(ctx context.Context, shardID 
 
 // PlanningOptions controls one plan without changing the shard's handoff window.
 type PlanningOptions struct {
-	BypassHandoff bool // Use the newest eligible View.
+	BypassHandoff bool // Prefer the target without sampling.
+	TargetOnly    bool // Disallow the handoff source even if the target is excluded.
 	PrimaryOnly   bool // Keep the selected primary without advancing the mirror rotation.
 }
 
@@ -294,14 +295,16 @@ type PlanningOptions struct {
 // bypassing traffic sampling. It does not terminate the shard's handoff window.
 func (h *SNQueryViewHandler) AcquireUpViewForPlanning(ctx context.Context, shardID qviews.ShardID, schema *int32, opts PlanningOptions) (*QueryViewLease, error) {
 	return lb.New(h, nil).Acquire(ctx, lb.RouteRequest{
-		VChannel: shardID.VChannel, ShardID: &shardID, SchemaVersion: schema, BypassHandoff: opts.BypassHandoff, PrimaryOnly: opts.PrimaryOnly,
+		VChannel: shardID.VChannel, ShardID: &shardID, SchemaVersion: schema,
+		BypassHandoff: opts.BypassHandoff, TargetOnly: opts.TargetOnly, PrimaryOnly: opts.PrimaryOnly,
 	}, nil)
 }
 
 // AcquireUpViewForRouting delegates single-lease acquisition to the same policy as GetQueryPlan.
 func (h *SNQueryViewHandler) AcquireUpViewForRouting(ctx context.Context, vchannel string, schema *int32, opts PlanningOptions, exclusions *qviews.QueryRoutingExclusions, skipped map[int64]struct{}) (*QueryViewLease, error) {
 	return lb.New(h, nil).Acquire(ctx, lb.RouteRequest{
-		VChannel: vchannel, SchemaVersion: schema, BypassHandoff: opts.BypassHandoff, PrimaryOnly: opts.PrimaryOnly, Exclusions: exclusions,
+		VChannel: vchannel, SchemaVersion: schema, Exclusions: exclusions,
+		BypassHandoff: opts.BypassHandoff, TargetOnly: opts.TargetOnly, PrimaryOnly: opts.PrimaryOnly,
 	}, skipped)
 }
 

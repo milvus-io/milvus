@@ -74,9 +74,14 @@ so a concurrent hedge can exclude it and an ordinary retry can prefer another
 WAL even if planning failed. An RO that exceeds its one-second wait for
 View recovery, WAL coverage or runtime visibility returns `NotPrimary`.
 The handler tries the next route, including the RW, even with hedging disabled
-or suppressed. It also tries the next route after an RO reports `ViewNotFound`.
-A writer's `ViewNotFound` returns immediately. When all routes report only
-RO misses, the last miss returns without waiting for an assignment change.
+or suppressed. An RO can lag the writer and have fewer serving Views.
+If it reports `ViewNotFound` or `ALL_CANDIDATES_EXCLUDED`, the handler
+continues through the remaining routes, including the RW, with the same
+exclusions. Either error from the writer returns immediately. If every
+route is an RO reporting one of these two errors, the handler returns the
+last error without waiting for an assignment change. A transport failure
+such as `Unavailable` still allows the usual readiness wait unless the
+request is fail-fast.
 Overload returns immediately to the shard client.
 Each WAL selects its own eligible QueryView with the same handoff policy and
 request exclusions, independently of the physical WAL rotation.
@@ -140,7 +145,7 @@ constraints. An excluded optional target leaves the primary usable.
 
 Streaming Search and Query set `primary_only` on every planning attempt.
 SN keeps the handoff primary route and skips the mirror lease and plan.
-Statistics continues to bypass handoff.
+Statistics always uses the handoff target.
 
 After mirroring, SN randomly selects one View per plan. The probability
 of choosing the target rises linearly from `mirroringLinear.linearInitialRatio`
@@ -179,10 +184,11 @@ maps NOT_PRIMARY to the same local session-unavailable signal as a missing
 picker target. Only confirmed session removal creates a shared exclusion.
 
 On shard retries and from the first attempt of a whole-Proxy retry,
-`GetQueryPlanRequest.bypass_handoff` selects the newest eligible View, preserving
-exact schema, greatest already-Up LoadInfoVersion and MVCC constraints.
-Statistics and sealed-only requests also bypass linear handoff, including hybrid searches with
-a non-skipped sealed-only subrequest. During recovery a serving View may still
+`GetQueryPlanRequest.bypass_handoff` prefers the target and allows the active
+source if the target is excluded, preserving exact schema, greatest already-Up
+LoadInfoVersion and MVCC constraints. Statistics and sealed-only requests
+require the target even on retry. This includes hybrid searches with a
+non-skipped sealed-only subrequest. During recovery a serving View may still
 be selected while a newer one recovers if it meets the generation’s handoff
 lower bound. The handoff window remains active for other queries. Proxy and SN use the same GetQueryPlan protocol version.
 

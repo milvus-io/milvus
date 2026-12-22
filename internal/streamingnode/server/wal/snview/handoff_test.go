@@ -110,12 +110,21 @@ func TestHandoffRoutingExclusions(t *testing.T) {
 	lease.Release()
 	require.False(t, target.leaseExpireAt.IsZero())
 
-	// Bypass suppresses sampling, but the source remains an eligible fallback.
+	// A client retry skips sampling and can still use the source.
 	lease, err = h.AcquireUpViewForRouting(t.Context(), id.VChannel, &schema, PlanningOptions{BypassHandoff: true}, exclude(target), nil)
 	require.NoError(t, err)
 	require.Equal(t, source.View.QueryViewKey().QueryViewVersion, lease.Version)
 	require.Nil(t, lease.Mirror)
 	lease.Release()
+	// Statistics and ignore_growing must use the target, even on retry.
+	for _, bypass := range []bool{false, true} {
+		opts := PlanningOptions{TargetOnly: true, BypassHandoff: bypass}
+		lease, err = h.AcquireUpViewForRouting(t.Context(), id.VChannel, &schema, opts, exclude(target), nil)
+		require.Nil(t, lease)
+		require.Error(t, err)
+		require.True(t, viewerror.AsViewError(err).IsAllCandidatesExcluded())
+		require.Zero(t, source.queryRefs)
+	}
 	require.NotNil(t, target.handoff)
 	lease, err = h.AcquireUpViewForRouting(t.Context(), id.VChannel, &schema, PlanningOptions{}, nil, nil)
 	require.NoError(t, err)
@@ -681,6 +690,18 @@ func TestMirroringLinearPlanning(t *testing.T) {
 		require.Nil(t, lease.Mirror)
 		require.Zero(t, target.queryRefs)
 		require.True(t, target.leaseExpireAt.IsZero())
+	})
+	t.Run("target only preserves the first mirror sample", func(t *testing.T) {
+		candidate, err := h.InspectCandidate(t.Context(), shard.shardID, lb.RouteRequest{SchemaVersion: &schema, TargetOnly: true})
+		require.NoError(t, err)
+		require.Nil(t, candidate.HandoffSource)
+		require.Zero(t, candidate.TargetWeight)
+		require.False(t, candidate.Mirror)
+		lease := acquire(PlanningOptions{TargetOnly: true})
+		defer lease.Release()
+		require.Equal(t, target.View.QueryViewKey().QueryViewVersion, lease.Version)
+		require.Nil(t, lease.Mirror)
+		require.Zero(t, target.handoff.mirrorOrdinal)
 	})
 	bypass := PlanningOptions{BypassHandoff: true}
 	lease := acquire(bypass)

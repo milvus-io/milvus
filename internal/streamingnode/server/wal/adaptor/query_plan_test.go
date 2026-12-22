@@ -53,11 +53,11 @@ func TestQueryPlanForwardsHandoffRetryAndExactSchema(t *testing.T) {
 			patch := mockey.Mock((*lb.QueryViewLB).Acquire).To(func(_ *lb.QueryViewLB, _ context.Context, route lb.RouteRequest, _ map[int64]struct{}) (*snview.QueryViewLease, error) {
 				require.Equal(t, req.GetVchannel(), route.VChannel)
 				require.Equal(t, []int64{20}, route.PartitionIDs)
+				require.Equal(t, req.GetBypassHandoff(), route.BypassHandoff)
+				require.Equal(t, req.GetStatisticsRequest() != nil, route.TargetOnly)
 				if req.GetStatisticsRequest() != nil {
 					require.Nil(t, route.SchemaVersion)
-					require.True(t, route.BypassHandoff, "statistics always bypasses linear handoff")
 				} else {
-					require.Equal(t, bypass, route.BypassHandoff)
 					require.NotNil(t, route.SchemaVersion)
 					require.EqualValues(t, 7, *route.SchemaVersion)
 				}
@@ -720,18 +720,18 @@ func TestQueryViewScopeCancelsAtWALHandoff(t *testing.T) {
 
 func TestQueryPlanBypassesHandoffForSealedOnlyRequests(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		retrieve *internalpb.RetrieveRequest
-		search   *internalpb.SearchRequest
-		bypass   bool
+		name       string
+		retrieve   *internalpb.RetrieveRequest
+		search     *internalpb.SearchRequest
+		targetOnly bool
 	}{
 		{name: "retrieve", retrieve: &internalpb.RetrieveRequest{}},
-		{name: "sealed retrieve", retrieve: &internalpb.RetrieveRequest{IgnoreGrowing: true}, bypass: true},
+		{name: "sealed retrieve", retrieve: &internalpb.RetrieveRequest{IgnoreGrowing: true}, targetOnly: true},
 		{name: "search", search: &internalpb.SearchRequest{}},
-		{name: "sealed search", search: &internalpb.SearchRequest{IgnoreGrowing: true}, bypass: true},
-		{name: "hybrid active", search: &internalpb.SearchRequest{IsAdvanced: true, SubReqs: []*internalpb.SubSearchRequest{nil, {}, {IgnoreGrowing: true}}}, bypass: true},
+		{name: "sealed search", search: &internalpb.SearchRequest{IgnoreGrowing: true}, targetOnly: true},
+		{name: "hybrid active", search: &internalpb.SearchRequest{IsAdvanced: true, SubReqs: []*internalpb.SubSearchRequest{nil, {}, {IgnoreGrowing: true}}}, targetOnly: true},
 		{name: "hybrid skipped", search: &internalpb.SearchRequest{IsAdvanced: true, SubReqs: []*internalpb.SubSearchRequest{{Skip: true, IgnoreGrowing: true}, {}}}},
-		{name: "sealed hybrid", search: &internalpb.SearchRequest{IsAdvanced: true, IgnoreGrowing: true, SubReqs: []*internalpb.SubSearchRequest{{}}}, bypass: true},
+		{name: "sealed hybrid", search: &internalpb.SearchRequest{IsAdvanced: true, IgnoreGrowing: true, SubReqs: []*internalpb.SubSearchRequest{{}}}, targetOnly: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := &viewpb.GetQueryPlanRequest{Vchannel: "p_1v0"}
@@ -741,14 +741,18 @@ func TestQueryPlanBypassesHandoffForSealedOnlyRequests(t *testing.T) {
 				req.Request = &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: tc.search}
 			}
 			patch := mockey.Mock((*lb.QueryViewLB).Acquire).To(func(_ *lb.QueryViewLB, _ context.Context, route lb.RouteRequest, _ map[int64]struct{}) (*snview.QueryViewLease, error) {
-				require.Equal(t, tc.bypass, route.BypassHandoff)
+				require.Equal(t, tc.targetOnly, route.TargetOnly)
+				require.Equal(t, req.GetBypassHandoff(), route.BypassHandoff)
 				return nil, context.Canceled
 			}).Build()
 			defer patch.UnPatch()
 			w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{availableCtx: t.Context(), lifetime: typeutil.NewLifetime()}, queryViewHandler: &snview.SNQueryViewHandler{}}
-			_, err := w.GetQueryPlan(t.Context(), req)
-			require.ErrorIs(t, err, context.Canceled)
-			require.Equal(t, 1, patch.Times())
+			for _, bypass := range []bool{false, true} {
+				req.BypassHandoff = bypass
+				_, err := w.GetQueryPlan(t.Context(), req)
+				require.ErrorIs(t, err, context.Canceled)
+			}
+			require.Equal(t, 2, patch.Times())
 		})
 	}
 }
@@ -821,9 +825,10 @@ func TestMirroredPlannedQuery(t *testing.T) {
 				b.Meta.CollectionId = 2
 			}
 			patch := mockey.Mock((*lb.QueryViewLB).Acquire).To(func(_ *lb.QueryViewLB, _ context.Context, opts lb.RouteRequest, _ map[int64]struct{}) (*snview.QueryViewLease, error) {
-				require.Equal(t, op == "sealed", opts.BypassHandoff)
+				require.Equal(t, op == "sealed", opts.TargetOnly)
+				require.False(t, opts.BypassHandoff)
 				require.Equal(t, op == "primary only", opts.PrimaryOnly)
-				if !opts.BypassHandoff && !opts.PrimaryOnly {
+				if !opts.TargetOnly && !opts.BypassHandoff && !opts.PrimaryOnly {
 					refs++
 					a.Mirror = b
 				}
@@ -993,7 +998,7 @@ func TestQueryPlanFilteredSearchPopulatesOptimizeInfoWhenAutoFilterEnabled(t *te
 		QueryNode: []*viewpb.QueryViewOfQueryNode{{NodeId: 1, Partitions: []*viewpb.QueryViewOfPartition{{PartitionId: 10, SegmentIds: []int64{100}}}}},
 	}
 	lease := &snview.QueryViewLease{Meta: meta, View: view, Version: qviews.FromProtoQueryViewVersion(meta.Version), Renew: func() {}, Release: func() {}}
-	acquire := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).Return(lease, nil).Build()
+	acquire := mockey.Mock((*lb.QueryViewLB).Acquire).Return(lease, nil).Build()
 	defer acquire.UnPatch()
 
 	w := &walAdaptorImpl{
@@ -1003,7 +1008,7 @@ func TestQueryPlanFilteredSearchPopulatesOptimizeInfoWhenAutoFilterEnabled(t *te
 	}
 	req := &viewpb.GetQueryPlanRequest{
 		CollectionId: 1,
-		ShardId:      qviews.NewShardIDFromQVMeta(meta).IntoProto(),
+		Vchannel:     meta.Vchannel,
 		Mvcc:         &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 1}},
 		Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{
 			LegacySearchRequest: &internalpb.SearchRequest{

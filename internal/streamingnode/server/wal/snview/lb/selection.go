@@ -199,7 +199,7 @@ func (c Candidate) excluded(req RouteRequest, version qviews.QueryViewVersion) b
 }
 
 func (c Candidate) selectView(req RouteRequest) qviews.QueryViewVersion {
-	if c.HandoffSource == nil || c.excluded(req, *c.HandoffSource) {
+	if req.TargetOnly || c.HandoffSource == nil || c.excluded(req, *c.HandoffSource) {
 		return *c.Target
 	}
 	if c.excluded(req, *c.Target) {

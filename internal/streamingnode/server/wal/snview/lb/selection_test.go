@@ -302,6 +302,61 @@ func TestHandoffAdmission(t *testing.T) {
 	require.False(t, other)
 }
 
+func TestTargetOnlyHandoffExclusions(t *testing.T) {
+	paramtable.Init()
+	// Exercise the LB independently of the store's own TargetOnly filtering.
+	source := qviews.FromProtoQueryViewVersion(view(1, 1, 0).Meta.Version)
+	target := qviews.FromProtoQueryViewVersion(view(1, 2, 0).Meta.Version)
+	for _, tc := range []struct {
+		name     string
+		reject   bool
+		replicas int64
+		want     []int64
+	}{
+		{"excluded", false, 1, nil},
+		{"rejected", true, 1, []int64{1}},
+		{"excluded with another target", false, 2, []int64{2}},
+		{"rejected with another target", true, 2, []int64{1, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			for id := int64(1); id <= tc.replicas; id++ {
+				f.publish(id, 1)
+				f.publish(id, 2)
+			}
+			defer mockey.Mock((*snview.SNQueryViewHandler).InspectCandidate).To(func(_ *snview.SNQueryViewHandler, _ context.Context, id qviews.ShardID, req lb.RouteRequest) (lb.Candidate, error) {
+				require.True(t, req.TargetOnly)
+				return lb.Candidate{ShardID: id, Target: &target, HandoffSource: &source}, nil
+			}).Build().UnPatch()
+			f.route.TargetOnly = true
+			if tc.reject {
+				f.route.Exclusions = qviews.NewQueryRoutingExclusions(channel, &viewpb.QueryRoutingConstraints{ExcludedQueryNodeIds: []int64{11}})
+			} else {
+				f.route.Exclusions = exclude(1, 2)
+			}
+			var attempts []int64
+			resp, other, err := lb.New(f, nil).Select(t.Context(), f.route, func(lease *snview.QueryViewLease) (*viewpb.GetQueryPlanResponse, error) {
+				require.Equal(t, target, lease.Version)
+				attempts = append(attempts, lease.Meta.ReplicaId)
+				if f.route.Exclusions.ExcludesNode(lease.Meta.ReplicaId + 10) {
+					return nil, viewerror.NewAllCandidatesExcluded()
+				}
+				return admit(lease)
+			})
+			require.Equal(t, tc.want, attempts)
+			require.False(t, other, "a healthy source alone is not an alternative")
+			if tc.replicas == 1 {
+				require.Nil(t, resp)
+				require.Error(t, err)
+				require.True(t, viewerror.AsViewError(err).IsAllCandidatesExcluded())
+			} else {
+				require.NoError(t, err)
+				require.EqualValues(t, 2, resp.Primary.Plan.ShardId.ReplicaId)
+			}
+		})
+	}
+}
+
 func TestWorkerRejectionReleasesBeforeRetry(t *testing.T) {
 	paramtable.Init()
 	f := newFixture(t)

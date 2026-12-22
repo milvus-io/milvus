@@ -654,32 +654,40 @@ func TestQueryWALReplicaFailover(t *testing.T) {
 }
 
 func TestQueryWALReplicaViewNotFound(t *testing.T) {
-	missing := viewerror.NewViewNotFound("follower behind")
-	unloaded := viewerror.NewViewNotFound("writer unloaded")
+	testQueryWALReplicaMiss(t, viewerror.NewViewNotFound("follower behind"), viewerror.NewViewNotFound("writer unloaded"))
+}
+
+func TestQueryWALReplicaAllCandidatesExcluded(t *testing.T) {
+	testQueryWALReplicaMiss(t, viewerror.NewAllCandidatesExcluded(), viewerror.NewAllCandidatesExcluded())
+}
+
+func testQueryWALReplicaMiss(t *testing.T, followerMiss, writerMiss *viewerror.ViewError) {
+	t.Helper()
 	for _, tc := range []struct {
 		name             string
 		roOnly, failFast bool
 		writerErr, want  error
 	}{
 		{name: "writer serves"},
-		{name: "writer confirms absence", writerErr: unloaded, want: unloaded},
-		{name: "follower only", roOnly: true, want: missing},
-		{name: "follower only fail fast", roOnly: true, failFast: true, want: missing},
+		{name: "writer confirms miss", writerErr: writerMiss, want: writerMiss},
+		{name: "follower only", roOnly: true, want: followerMiss},
+		{name: "follower only fail fast", roOnly: true, failFast: true, want: followerMiss},
 		// The fake watcher returns context.Canceled on WatchRevision.
 		{name: "writer unavailable waits", writerErr: status.Error(codes.Unavailable, "down"), want: context.Canceled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			routes := queryTestRoutes()
-			ordered := []types.PChannelInfoAssigned{routes[1], routes[0]}
+			ordered := routes[:2]
 			if tc.roOnly {
-				ordered = ordered[:1]
+				ordered = ordered[1:]
 			}
 			var ids []int64
-			svc := &fakeQueryPlanServiceClient{getQueryPlan: func(ctx context.Context, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+			svc := &fakeQueryPlanServiceClient{getQueryPlan: func(ctx context.Context, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				require.Equal(t, []int64{1}, req.GetRoutingConstraints().GetExcludedReplicaIds())
 				id, _ := contextutil.GetPickServerID(ctx)
 				ids = append(ids, id)
 				if id == 2 {
-					return nil, missing
+					return nil, followerMiss
 				}
 				if tc.writerErr != nil {
 					return nil, tc.writerErr
@@ -688,12 +696,19 @@ func TestQueryWALReplicaViewNotFound(t *testing.T) {
 			}}
 			owner := newTestHandlerClient(svc, nil, nil)
 			owner.watcher = fakeAssignmentWatcher{replicas: ordered}
-			ctx := t.Context()
+			ctx := contextutil.WithPreviousQueryWALReplica(t.Context(), &routes[0])
 			if tc.failFast {
 				ctx = contextutil.WithFailFastQueryPlan(ctx)
 			}
-			resp, err := owner.QueryViewClient().GetQueryPlan(ctx, "p0_100v0", &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 10}})
-			require.Equal(t, tc.want, err)
+			resp, err := owner.QueryViewClient().GetQueryPlan(ctx, "p0_100v0", &viewpb.GetQueryPlanRequest{
+				Mvcc:               &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 10},
+				RoutingConstraints: &viewpb.QueryRoutingConstraints{ExcludedReplicaIds: []int64{1}},
+			})
+			if tc.want == nil {
+				require.NoError(t, err)
+			} else {
+				require.Same(t, tc.want, err)
+			}
 			require.Equal(t, tc.want == nil, resp != nil)
 			require.Equal(t, []int64{2, 1}[:len(ordered)], ids)
 		})
@@ -818,7 +833,7 @@ func (*queryRouteResolver) Watch(context.Context, func(discoverer.VersionedState
 }
 
 func TestQueryPlanWakesOnRouteUpdate(t *testing.T) {
-	for _, scenario := range []string{"move during RPC", "add RO during backoff", "backoff expires", "watcher closed"} {
+	for _, scenario := range []string{"move during RPC", "add RO during backoff", "RO excluded and writer unavailable", "backoff expires", "watcher closed"} {
 		t.Run(scenario, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var publish func(discoverer.VersionedState) error
@@ -850,6 +865,9 @@ func TestQueryPlanWakesOnRouteUpdate(t *testing.T) {
 				owner := newTestHandlerClient(&fakeQueryPlanServiceClient{getQueryPlan: func(ctx context.Context, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 					id, _ := contextutil.GetPickServerID(ctx)
 					ids = append(ids, id)
+					if scenario == "RO excluded and writer unavailable" && len(ids) == 1 {
+						return nil, viewerror.NewAllCandidatesExcluded()
+					}
 					if id == 2 || (scenario == "backoff expires" && len(ids) == 2) {
 						return &viewpb.GetQueryPlanResponse{}, nil
 					}
@@ -864,6 +882,10 @@ func TestQueryPlanWakesOnRouteUpdate(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 				defer cancel()
 				switch scenario {
+				case "RO excluded and writer unavailable":
+					update(routes[0], routes[1])
+					ctx = contextutil.WithPreviousQueryWALReplica(ctx, &routes[0])
+					time.AfterFunc(time.Millisecond, func() { update(routes[1]) })
 				case "add RO during backoff":
 					time.AfterFunc(time.Millisecond, func() { update(routes[0], routes[1]) })
 				case "watcher closed":
@@ -875,10 +897,14 @@ func TestQueryPlanWakesOnRouteUpdate(t *testing.T) {
 					return
 				}
 				require.NoError(t, err)
-				if scenario == "backoff expires" {
+				switch scenario {
+				case "RO excluded and writer unavailable":
+					require.Equal(t, []int64{2, 1, 2}, ids)
+					require.Equal(t, time.Millisecond, time.Since(start))
+				case "backoff expires":
 					require.Equal(t, []int64{1, 1}, ids)
 					require.GreaterOrEqual(t, time.Since(start), 50*time.Millisecond)
-				} else {
+				default:
 					require.Equal(t, int64(2), ids[len(ids)-1])
 					require.LessOrEqual(t, time.Since(start), time.Millisecond)
 				}
