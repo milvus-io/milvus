@@ -52,7 +52,11 @@ func (o globalOptimizer) OptimizePlan(ctx context.Context, plan *viewpb.QueryPla
 				}
 			}
 		}
-		excluded, pruningFlags := pruning.Exclude(ctx, o.schema, o.partitionStats, candidates, search, plan.GetLegacyRetrieveRequest(), paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat())
+		var idxType string
+		if search != nil {
+			idxType = o.fieldIndexType(search.GetFieldId())
+		}
+		excluded, pruningFlags := pruning.Exclude(ctx, o.schema, o.partitionStats, candidates, search, plan.GetLegacyRetrieveRequest(), paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat(), idxType)
 		for _, ids := range candidates {
 			for _, id := range ids {
 				if _, removed := excluded[id]; !removed {
