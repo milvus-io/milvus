@@ -75,8 +75,8 @@ Default builds continue to use Go's standard cryptography with their existing FI
 
 ## Not covered
 
-- OpenSSL's FIPS provider is still built from Conan's OpenSSL 3.3.2, which is
-  not a validated version, and `openssl-fips.cnf` still activates the default
+- The 3.0 branch builds its FIPS provider from Conan's OpenSSL 3.5.10.
+  This build carries no validation claim. `openssl-fips.cnf` still activates the default
   provider. The C++ part of #55086 addresses both.
 - Rust crates and other libraries in the image that bundle their own
   cryptography (#55083 and related issues).

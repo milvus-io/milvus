@@ -152,7 +152,7 @@ class MilvusConan(ConanFile):
         # b28dcffa carries the boost::json emplace UB fix for gcc-15/16
         # (milvus-io/conanfiles#270), published on the @milvus/dev channel.
         self.requires("boost/1.83.0@milvus/dev#b28dcffaf033d2578693838cde973f64", force=True)
-        self.requires("openssl/3.3.2#9f9f130d58e7c13e76bb8a559f0a6a8b", force=True)
+        self.requires("openssl/3.5.10#da9860195189fb3a5812dc3243ec7869", force=True)
         self.requires(
             "protobuf/5.27.0@milvus/dev#42f031a96d21c230a6e05bcac4bdd633", force=True
         )
