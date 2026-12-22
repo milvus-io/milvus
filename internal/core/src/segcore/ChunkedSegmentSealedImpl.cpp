@@ -157,6 +157,7 @@
 #include "segcore/storagev2translator/JsonStatsTranslator.h"
 #include "segcore/storagev2translator/ManifestGroupTranslator.h"
 #include "storage/LoadConfig.h"
+#include "storage/LoadContext.h"
 #include "milvus-storage/lob_column/lob_reference.h"
 #include "segcore/TextColumnCache.h"
 #include "storage/FileManager.h"
@@ -7552,15 +7553,8 @@ ChunkedSegmentSealedImpl::FillPrimaryKeys(const query::Plan* plan,
 
                 segcore::CheckCancellation(
                     op_ctx, get_segment_id(), "FillPrimaryKeys");
-                milvus::OpContext local_ctx;
-                local_ctx.runtime_load_priority =
-                    milvus::proto::common::LoadPriority::HIGH;
-                if (op_ctx != nullptr) {
-                    local_ctx.cancellation_token = op_ctx->cancellation_token;
-                    local_ctx.runtime_load_priority =
-                        op_ctx->runtime_load_priority.value_or(
-                            milvus::proto::common::LoadPriority::HIGH);
-                }
+                storage::LoadContext read(op_ctx);
+                auto& local_ctx = read.ctx;
                 // Intentionally bypass bulk_subscript's scalar-index raw-data
                 // routing here: the sealed VARCHAR PK fast path reads the
                 // loaded column directly to avoid DataArray materialization

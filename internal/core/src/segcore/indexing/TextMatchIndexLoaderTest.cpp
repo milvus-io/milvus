@@ -112,17 +112,18 @@ class TextMatchIndexLoaderTest : public ::testing::Test {
     SetUp() override {
         old_enabled_ = milvus::storage::LoadAsyncReadEnabled();
         old_workers_ = storage::GetAsyncLoadThreadPoolSize();
-        old_slots_ =
-            storage::LoadAdmissionController::GetInstance().CapacitySlots();
+        old_slots_ = cachinglayer::LoadAdmissionController::GetInstance()
+                         .CapacitySlots();
         storage::SetAsyncLoadThreadPoolSize(1);
-        storage::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
+        cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(
+            1);
         milvus::storage::SetLoadAsyncReadEnabled(true);
     }
     void
     TearDown() override {
-        auto& admission = storage::LoadAdmissionController::GetInstance();
+        auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
         const bool available =
-            admission.TryAcquire({0, 1}, storage::LoadSchedulingPriority::High);
+            admission.TryAcquire({0, 1}, LoadSchedulingPriority::High);
         EXPECT_TRUE(available);
         if (available)
             admission.Release({0, 1});
@@ -553,9 +554,9 @@ TEST_F(TextMatchIndexLoaderTest,
             ->add([probe] { probe->set_value(); });
         EXPECT_EQ(ready.wait_for(std::chrono::seconds(5)),
                   std::future_status::ready);
-        auto& admission = storage::LoadAdmissionController::GetInstance();
+        auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
         const bool available =
-            admission.TryAcquire({0, 1}, storage::LoadSchedulingPriority::High);
+            admission.TryAcquire({0, 1}, LoadSchedulingPriority::High);
         EXPECT_FALSE(available);
         if (available)
             admission.Release({0, 1});

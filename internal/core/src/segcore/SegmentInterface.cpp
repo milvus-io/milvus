@@ -54,6 +54,7 @@
 #include "query/PlanNode.h"
 #include "segcore/ConcurrentVector.h"
 #include "segcore/OutputFields.h"
+#include "storage/LoadContext.h"
 #include "storage/Util.h"
 
 namespace milvus::segcore {
@@ -141,14 +142,8 @@ SegmentInternalInterface::FillPrimaryKeys(const query::Plan* plan,
     // Use a per-call OpContext for storage_usage; sharing op_ctx across
     // segments would make each segment's search_storage_cost_ accumulate
     // every prior segment's bytes.
-    milvus::OpContext local_ctx;
-    local_ctx.runtime_load_priority = milvus::proto::common::LoadPriority::HIGH;
-    if (op_ctx != nullptr) {
-        local_ctx.cancellation_token = op_ctx->cancellation_token;
-        local_ctx.runtime_load_priority =
-            op_ctx->runtime_load_priority.value_or(
-                milvus::proto::common::LoadPriority::HIGH);
-    }
+    storage::LoadContext read(op_ctx);
+    auto& local_ctx = read.ctx;
     auto field_data = bulk_subscript(
         &local_ctx, pk_field_id, results.seg_offsets_.data(), size);
     results.pk_type_ = DataType(field_data->type());
@@ -446,8 +441,7 @@ SegmentInternalInterface::RetrieveWithSnapshot(
     // Carry the upstream cancel_token down into FillTargetEntry so the
     // take()/Arrow-convert path can short-circuit on abort.
     milvus::OpContext fte_op_ctx;
-    fte_op_ctx.runtime_load_priority =
-        milvus::proto::common::LoadPriority::HIGH;
+    fte_op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::High;
     fte_op_ctx.cancellation_token = cancel_token;
     // Size estimation is complete. Field reads use their own protection.
     lck.unlock();
@@ -904,8 +898,7 @@ SegmentInternalInterface::RetrieveWithSnapshot(
     // Carry the upstream cancel_token down into the take() + Arrow-convert
     // path so RetrieveByOffsets on external fields can short-circuit.
     milvus::OpContext fte_op_ctx;
-    fte_op_ctx.runtime_load_priority =
-        milvus::proto::common::LoadPriority::HIGH;
+    fte_op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::High;
     fte_op_ctx.cancellation_token = cancel_token;
     FillTargetEntryWithSnapshot(snapshot,
                                 trace_ctx,
@@ -1156,8 +1149,7 @@ SegmentInternalInterface::bulk_subscript_not_exist_field(
             continue;
         }
         milvus::OpContext op_ctx;
-        op_ctx.runtime_load_priority =
-            milvus::proto::common::LoadPriority::HIGH;
+        op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::High;
         auto sibling =
             bulk_subscript(&op_ctx, sibling_id, row_ids.data(), count);
         const auto& validity = GetFieldDataRowValidData(*sibling);
@@ -1198,8 +1190,7 @@ SegmentInternalInterface::bulk_subscript_not_exist_field(
             lengths[i] = range.second - range.first;
         }
         milvus::OpContext op_ctx;
-        op_ctx.runtime_load_priority =
-            milvus::proto::common::LoadPriority::HIGH;
+        op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::High;
         auto sibling = bulk_subscript(&op_ctx, sibling_id, row_ids, count);
         const auto& validity = GetFieldDataRowValidData(*sibling);
         return CreateNullStructSubFieldDataArray(

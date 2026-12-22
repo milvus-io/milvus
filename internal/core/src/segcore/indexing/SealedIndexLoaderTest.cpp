@@ -133,7 +133,7 @@ TEST_F(SealedIndexLoaderTest,
                 auto construction_info = info;
                 folly::CancellationSource cancel;
                 OpContext creation(cancel.getToken());
-                creation.runtime_load_priority = 1;
+                creation.runtime_load_priority = LoadSchedulingPriority::Low;
                 translator =
                     std::make_unique<SealedIndexLoader>(&construction_info,
                                                         tracer::TraceContext{},

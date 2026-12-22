@@ -27,7 +27,7 @@
 #include "glog/logging.h"
 #include "log/Log.h"
 #include "monitor/Monitor.h"
-#include "storage/LoadOverheadController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "storage/LoadConfig.h"
 
 namespace milvus {
@@ -169,24 +169,8 @@ UpdateLoadOverheadControllers(int64_t executor_workers) {
     if (milvus::storage::LoadAsyncReadEnabled()) {
         return true;
     }
-    // All current Group bindings provide max_runtime_unit, so both policy
-    // updates should succeed. If that invariant is violated and only one
-    // update succeeds, ResizeThreadPool's ordering keeps admission
-    // fail-conservative: expansion stops before resizing, while shrinking
-    // updates the policies after resizing.
-    auto memory_updated = storage::LoadMemoryOverheadController::GetInstance()
-                              .UpdateConcurrencyLimit(executor_workers);
-    auto file_updated = storage::LoadFileOverheadController::GetInstance()
-                            .UpdateConcurrencyLimit(executor_workers);
-    if (memory_updated != file_updated) {
-        LOG_ERROR(
-            "Load overhead controllers were updated partially, "
-            "memory_updated:{}, file_updated:{}, executor_workers:{}",
-            memory_updated,
-            file_updated,
-            executor_workers);
-    }
-    return memory_updated && file_updated;
+    return cachinglayer::LoadAdmissionController::GetInstance()
+        .ConfigureOverhead(false, executor_workers);
 }
 
 }  // namespace
@@ -279,7 +263,7 @@ ThreadPools::GetMiddleLoadExecutor(
     return storage::ResolveLoadExecutor(
         folly::getKeepAliveToken(&GetExecutor(MIDDLE)),
         ctx,
-        ResolveLoadPriority(ctx, configured_priority));
+        configured_priority);
 }
 
 void

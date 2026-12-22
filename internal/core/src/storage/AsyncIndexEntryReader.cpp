@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "storage/AsyncIndexEntryReader.h"
+#include "cachinglayer/LoadAdmissionController.h"
 
 #include <algorithm>
 #include <atomic>
@@ -543,14 +544,14 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
     auto failure_state = std::make_shared<FailureState>();
     auto effective_cancellation_token = folly::cancellation_token_merge(
         operation_cancellation_token, failure_state->Token());
-    auto& budget = LoadAdmissionController::GetInstance();
+    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
     auto budget_priority =
         ResolveLoadSchedulingPriority(work_executor.get(), priority);
     // This closure stays alive until every slice has joined below.
     auto read_slice = [this, priority](
                           std::shared_ptr<EntryState> state,
                           size_t slice_index,
-                          LoadAdmissionLease lease,
+                          cachinglayer::LoadAdmissionLease lease,
                           folly::CancellationToken cancellation_token,
                           std::shared_ptr<FailureState> failure_state)
         -> folly::coro::Task<void> {

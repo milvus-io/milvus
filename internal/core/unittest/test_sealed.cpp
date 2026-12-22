@@ -5062,8 +5062,7 @@ TEST_P(SealedVectorArrayTest, DISABLED_BulkSubscriptVectorArrayFromDiskIndex) {
                                         metric_type,
                                         dataset_size * emb_list_len);
     milvus::OpContext load_context;
-    load_context.runtime_load_priority =
-        milvus::proto::common::LoadPriority::HIGH;
+    load_context.runtime_load_priority = milvus::LoadSchedulingPriority::High;
     auto loaded_index = BuildSourceBackedVectorIndex(
         config, file_mgr_ctx, dataset_size, load_conf, &load_context);
 
