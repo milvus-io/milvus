@@ -5121,3 +5121,175 @@ TEST(MultiScalarIndexOnSameField,
     EXPECT_TRUE(seg->HasRawData(pk_fid.get()))
         << "PK raw column remains loaded across multiple user scalar indexes";
 }
+
+TEST(test_chunk_segment, VectorArraySkippedRawColumnRetrieveAndStructOffsets) {
+    using namespace milvus;
+    using namespace milvus::segcore;
+    constexpr int64_t kDim = 2;
+    constexpr int64_t kRows = 4;
+
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    const auto label =
+        schema->AddDebugArrayField("frames[label]", DataType::INT64, true);
+    const auto struct_vec =
+        schema->AddDebugVectorArrayField("frames[emb]",
+                                         DataType::VECTOR_FLOAT,
+                                         kDim,
+                                         knowhere::metric::MAX_SIM,
+                                         true);
+    const auto standalone_vec =
+        schema->AddDebugVectorArrayField("standalone_emb",
+                                         DataType::VECTOR_FLOAT,
+                                         kDim,
+                                         knowhere::metric::MAX_SIM,
+                                         true);
+
+    // Row layout (nullable):
+    //   row 0: valid, 2 elements
+    //   row 1: null
+    //   row 2: valid, 0 elements (empty list)
+    //   row 3: valid, 1 element
+    const std::array<bool, kRows> row_valid{true, false, true, true};
+    const std::array<size_t, 4> emb_offsets{0, 2, 2, 3};
+    const std::vector<float> flat_vecs{1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F};
+
+    // Load pk and scalar sibling frames[label] raw columns; omit raw columns
+    // for frames[emb] and standalone_emb.
+    auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    auto pk_fd = storage::CreateFieldData(DataType::INT64, DataType::NONE);
+    std::array<int64_t, kRows> pks{10, 20, 30, 40};
+    pk_fd->FillFieldData(pks.data(), kRows);
+
+    auto label_fd =
+        storage::CreateFieldData(DataType::ARRAY, DataType::INT64, true);
+    std::vector<Array> label_rows;
+    {
+        ScalarFieldProto r0;
+        r0.mutable_long_data()->add_data(100);
+        r0.mutable_long_data()->add_data(101);
+        label_rows.emplace_back(r0);
+        ScalarFieldProto r1_null;
+        label_rows.emplace_back(r1_null);
+        ScalarFieldProto r2;
+        label_rows.emplace_back(r2);
+        ScalarFieldProto r3;
+        r3.mutable_long_data()->add_data(300);
+        label_rows.emplace_back(r3);
+    }
+    uint8_t valid_bits = 0;
+    for (int64_t i = 0; i < kRows; ++i) {
+        if (row_valid[i]) {
+            valid_bits |= uint8_t{1} << i;
+        }
+    }
+    label_fd->FillFieldData(label_rows.data(), &valid_bits, kRows, 0);
+
+    auto segment = CreateSealedSegment(schema);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+
+    segment->LoadFieldData(PrepareSingleFieldInsertBinlog(
+        kCollectionID, kPartitionID, kSegmentID, pk.get(), {pk_fd}, cm));
+    segment->LoadFieldData(PrepareSingleFieldInsertBinlog(
+        kCollectionID, kPartitionID, kSegmentID, label.get(), {label_fd}, cm));
+
+    auto make_vec_array_index = [&](FieldId fid) {
+        auto opened = milvus::test::consumer::BuildVectorArrayReader<float>(
+            DataType::VECTOR_FLOAT,
+            knowhere::IndexEnum::INDEX_HNSW,
+            knowhere::metric::MAX_SIM,
+            kDim,
+            kRows,
+            3,
+            flat_vecs.data(),
+            emb_offsets,
+            Config{{knowhere::indexparam::M, 8},
+                   {knowhere::indexparam::EFCONSTRUCTION, 32}},
+            ValidityView::FromPacked(&valid_bits));
+        auto info =
+            milvus::test::consumer::MakeLoadIndexInfo(std::move(opened),
+                                                      DataType::VECTOR_ARRAY,
+                                                      fid.get(),
+                                                      DataType::VECTOR_FLOAT);
+        info.load_resource_request.reset();
+        return info;
+    };
+
+    auto struct_idx_info = make_vec_array_index(struct_vec);
+    auto standalone_idx_info = make_vec_array_index(standalone_vec);
+    segment->LoadIndex(struct_idx_info);
+    segment->LoadIndex(standalone_idx_info);
+
+    // Raw columns were never loaded, yet both fields report raw data available
+    // via their embedding-list vector indexes.
+    EXPECT_FALSE(segment->HasFieldData(struct_vec));
+    EXPECT_TRUE(segment->HasRawData(struct_vec.get()));
+    EXPECT_FALSE(segment->HasFieldData(standalone_vec));
+    EXPECT_TRUE(segment->HasRawData(standalone_vec.get()));
+
+    // Struct element offsets remain bound to the skipped-raw VECTOR_ARRAY.
+    auto label_offsets = segment->GetStructElementOffsets(label);
+    auto vec_offsets = segment->GetStructElementOffsets(struct_vec);
+    ASSERT_NE(label_offsets, nullptr);
+    EXPECT_EQ(vec_offsets, label_offsets);
+    EXPECT_EQ(vec_offsets->ElementIDRangeOfRow(0),
+              (std::pair<int32_t, int32_t>{0, 2}));
+    EXPECT_EQ(vec_offsets->ElementIDRangeOfRow(1),
+              (std::pair<int32_t, int32_t>{2, 2}));
+    EXPECT_EQ(vec_offsets->ElementIDRangeOfRow(2),
+              (std::pair<int32_t, int32_t>{2, 2}));
+    EXPECT_EQ(vec_offsets->ElementIDRangeOfRow(3),
+              (std::pair<int32_t, int32_t>{2, 3}));
+
+    // ApplyFieldValidDataByRange and ByOffsets read validity from the vector
+    // index without requiring raw field data.
+    milvus::OpContext op_ctx;
+    for (auto fid : {struct_vec, standalone_vec}) {
+        TargetBitmap range_valid(kRows, true);
+        segment->ApplyFieldValidDataByRange(
+            &op_ctx, fid, 0, kRows, TargetBitmapView(range_valid));
+        for (int64_t i = 0; i < kRows; ++i) {
+            EXPECT_EQ(range_valid[i], row_valid[i]);
+        }
+
+        const std::array<int64_t, 3> query_offsets{3, 1, 0};
+        TargetBitmap offset_valid(query_offsets.size(), true);
+        segment->ApplyFieldValidDataByOffsets(&op_ctx,
+                                              fid,
+                                              query_offsets.data(),
+                                              query_offsets.size(),
+                                              TargetBitmapView(offset_valid));
+        EXPECT_TRUE(offset_valid[0]);
+        EXPECT_FALSE(offset_valid[1]);
+        EXPECT_TRUE(offset_valid[2]);
+
+        // bulk_subscript serves exact vectors, empty list, and null validity
+        // straight from the index.
+        const std::array<int64_t, kRows> all_ids{0, 1, 2, 3};
+        auto out = segment->bulk_subscript(&op_ctx, fid, all_ids.data(), kRows);
+        ASSERT_NE(out, nullptr);
+        const auto& out_valid = GetFieldDataRowValidData(*out);
+        ASSERT_EQ(out_valid.size(), kRows);
+        for (int64_t i = 0; i < kRows; ++i) {
+            EXPECT_EQ(out_valid.Get(i), row_valid[i]);
+        }
+        const auto& arr = out->vectors().vector_array();
+        ASSERT_EQ(arr.data_size(), kRows);
+        EXPECT_EQ(arr.data(0).float_vector().data_size(), 4);
+        EXPECT_FLOAT_EQ(arr.data(0).float_vector().data(0), 1.0F);
+        EXPECT_FLOAT_EQ(arr.data(0).float_vector().data(3), 4.0F);
+        EXPECT_EQ(arr.data(1).float_vector().data_size(), 0);
+        EXPECT_EQ(arr.data(2).float_vector().data_size(), 0);
+        EXPECT_EQ(arr.data(3).float_vector().data_size(), 2);
+        EXPECT_FLOAT_EQ(arr.data(3).float_vector().data(0), 5.0F);
+        EXPECT_FLOAT_EQ(arr.data(3).float_vector().data(1), 6.0F);
+    }
+
+    // DropFieldData on an indexed struct-child VECTOR_ARRAY preserves its
+    // struct_element_offsets_map binding.
+    segment->DropFieldData(struct_vec);
+    EXPECT_EQ(segment->GetStructElementOffsets(struct_vec), label_offsets);
+}

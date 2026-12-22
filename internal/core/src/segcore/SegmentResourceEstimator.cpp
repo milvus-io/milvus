@@ -40,6 +40,7 @@
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
+#include "common/Schema.h"
 #include "common/StructElementOffsets.h"
 #include "common/Types.h"
 #include "common/Utils.h"
@@ -837,6 +838,7 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
     std::unordered_set<int64_t> skip_fields;
     std::unordered_set<int64_t> bm25_outputs;
     std::unordered_map<int64_t, size_t> field_index_counts;
+    std::unordered_set<std::string> structs_with_non_vector_column;
     if (!options.prefer_field_data) {
         skip_fields.reserve(input.indexes_size());
         field_index_counts.reserve(input.indexes_size());
@@ -859,6 +861,32 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             if (field->is_function_output() &&
                 bm25_output_names.contains(field->name())) {
                 bm25_outputs.insert(id);
+            }
+        }
+        auto record_struct_source = [&](int64_t fid) {
+            const auto it = fields.find(fid);
+            if (it == fields.end()) {
+                return;
+            }
+            const auto type = static_cast<DataType>(it->second->data_type());
+            if (type != DataType::ARRAY) {
+                return;
+            }
+            if (auto parsed = ParseStructSubFieldPath(it->second->name());
+                parsed.has_value()) {
+                structs_with_non_vector_column.insert(std::move(parsed->first));
+            }
+        };
+        const int non_default_count =
+            input.fields_size() - static_cast<int>(defaults.size());
+        for (int i = 0; i < non_default_count; ++i) {
+            const auto& group = input.fields(i);
+            if (group.child_fields().empty()) {
+                record_struct_source(group.fieldid());
+            } else {
+                for (const auto fid : group.child_fields()) {
+                    record_struct_source(fid);
+                }
             }
         }
     }
@@ -888,9 +916,21 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         // Primary keys always retain their raw column, and a field with two or
         // more indexes retains its raw column (matching SegmentLoadInfo and
         // NormalizePublishedState).
-        if (resource.has_raw_data && !options.prefer_field_data &&
+        bool can_skip_raw =
+            resource.has_raw_data && !options.prefer_field_data &&
             !field->is_primary_key() && field_index_counts[field_id] == 1 &&
-            (IsVector(info.field()) || !input.has_manifest())) {
+            (IsVector(info.field()) || !input.has_manifest());
+        if (can_skip_raw && static_cast<DataType>(field->data_type()) ==
+                                DataType::VECTOR_ARRAY) {
+            if (field->element_nullable()) {
+                can_skip_raw = false;
+            } else if (auto parsed = ParseStructSubFieldPath(field->name());
+                       parsed.has_value()) {
+                can_skip_raw =
+                    structs_with_non_vector_column.contains(parsed->first);
+            }
+        }
+        if (can_skip_raw) {
             skip_fields.insert(field_id);
         } else if (!options.prefer_field_data && field->is_function_output() &&
                    IsVector(info.field()) && bm25_outputs.contains(field_id)) {

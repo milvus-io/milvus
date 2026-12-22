@@ -202,9 +202,11 @@ SegmentLoadInfo::BuildCache(const SealedFieldLayoutPtr& fields) {
         // lookups, and only single-index fields skip raw columns below.
         auto& counts = raw_data_counts[field_id];
         ++counts.first;
+        const auto& field_meta = (*fields)[field_id];
         if (field_id != pk_fid &&
             milvus::index::CanUseIndexRawDataForField(
-                load_index_info.field_type, request.has_raw_data)) {
+                load_index_info.field_type, request.has_raw_data) &&
+            !field_meta.is_element_nullable()) {
             ++counts.second;
         }
         converted_field_index_cache_[field_id].push_back(
