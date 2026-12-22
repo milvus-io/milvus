@@ -63,6 +63,7 @@
 #include "segcore/SegmentGrowingImpl.h"
 #include "segcore/TextLobSpillover.h"
 #include "segcore/memory_planner.h"
+#include "storage/LoadConfig.h"
 #include "test_utils/Constants.h"
 #include "test_utils/DataGen.h"
 
@@ -208,6 +209,10 @@ TEST_F(TestGrowingStorageV2, LoadFieldData) {
 }
 
 TEST_F(TestGrowingStorageV2, LoadMultipleFilesInBinlogOrder) {
+    const auto original = storage::LoadAsyncReadEnabled();
+    auto restore =
+        folly::makeGuard([&] { storage::SetLoadAsyncReadEnabled(original); });
+    storage::SetLoadAsyncReadEnabled(true);
     const auto directory = path_ + "/growing-binlog-order";
     ASSERT_TRUE(fs_->CreateDir(directory).ok());
     auto cleanup = folly::makeGuard([&] { (void)fs_->DeleteDir(directory); });

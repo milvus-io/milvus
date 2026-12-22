@@ -21,6 +21,7 @@
 #include <folly/futures/Future.h>
 #include <memory>
 #include <numeric>
+#include <ranges>
 #include <string>
 #include <utility>
 #include <vector>
@@ -33,6 +34,9 @@
 #include "common/protobuf_utils.h"
 #include "folly/ScopeGuard.h"
 #include "folly/OperationCancelled.h"
+#include "folly/coro/BlockingWait.h"
+#include "folly/coro/Collect.h"
+#include "folly/coro/CurrentExecutor.h"
 #include "folly/coro/WithCancellation.h"
 #include "glog/logging.h"
 #include "log/Log.h"
@@ -43,7 +47,10 @@
 #include "milvus-storage/format/parquet/file_reader.h"
 #include "segcore/Utils.h"
 #include "segcore/memory_planner.h"
+#include "storage/EntryStreamUtils.h"
 #include "storage/KeyRetriever.h"
+#include "storage/LoadConfig.h"
+#include "storage/LoadScheduling.h"
 #include "storage/StatusToErrorCode.h"
 #include "storage/ThreadPools.h"
 #include "storage/LoadAdmissionController.h"
@@ -209,20 +216,47 @@ ParallelDegreeSplitStrategy::split(
 PreparedParquetFiles
 PrepareGrowingParquetFiles(const std::vector<std::string>& files,
                            const milvus_storage::ArrowFileSystemPtr& fs,
-                           proto::common::LoadPriority /*priority*/,
+                           proto::common::LoadPriority priority,
                            OpContext* ctx,
                            int64_t segment_id,
                            int64_t column_group_id) {
-    PreparedParquetFiles prepared;
-    prepared.reserve(files.size());
-    for (const auto& file : files) {
-        CheckCancellation(
-            ctx,
-            segment_id,
-            column_group_id,
-            "SegmentGrowingImpl::load_column_group_data_internal()");
-        prepared.push_back(OpenParquetFile(fs, file));
+    static const std::string operation = "PrepareGrowingParquetFiles";
+    auto check_cancel = [&] {
+        CheckCancellation(ctx, segment_id, column_group_id, operation);
+    };
+    if (!storage::LoadAsyncReadEnabled() || files.empty()) {
+        PreparedParquetFiles prepared;
+        prepared.reserve(files.size());
+        for (const auto& file : files) {
+            check_cancel();
+            prepared.push_back(OpenParquetFile(fs, file));
+        }
+        return prepared;
     }
+
+    check_cancel();
+    priority = ResolveLoadPriority(ctx, priority);
+    auto& pool = ThreadPools::GetExecutor(PriorityForLoad(priority));
+    auto executor = storage::ResolveLoadExecutor(
+        folly::getKeepAliveToken(&pool), ctx, priority);
+    auto open = [&](const std::string& file)
+        -> folly::coro::Task<PreparedParquetFiles::value_type> {
+        // Without a yield, the first worker can open every file inline.
+        co_await folly::coro::co_reschedule_on_current_executor;
+        auto lease = co_await storage::AcquireMetadataLoadSlotAsync(priority);
+        storage::ThrowIfCancelled(
+            co_await folly::coro::co_current_cancellation_token, operation);
+        co_return OpenParquetFile(fs, file);
+    };
+    constexpr size_t kMaxConcurrentFooterReads = 4;
+    auto tasks = files | std::views::transform(open);
+    auto batch = folly::coro::collectAllWindowed(std::move(tasks),
+                                                 kMaxConcurrentFooterReads);
+    auto token = ctx ? ctx->cancellation_token : folly::CancellationToken{};
+    auto prepared = folly::coro::blockingWait(folly::coro::co_withExecutor(
+        std::move(executor),
+        folly::coro::co_withCancellation(std::move(token), std::move(batch))));
+    check_cancel();
     return prepared;
 }
 
