@@ -327,6 +327,17 @@ TEST(FieldMetaTest, NativeListSchemaMatchesArrowContract) {
         field.set_data_type(proto::schema::DataType::Array);
         field.set_element_type(leaf.proto_type);
         field.set_nullable(true);
+        const auto binary = FieldMeta::ParseFrom(field);
+        EXPECT_FALSE(binary.is_native_list_array());
+        EXPECT_FALSE(binary.ToProto().has_type_schema());
+        EXPECT_EQ(GetArrowDataType(binary)->id(), arrow::Type::BINARY);
+        EXPECT_EQ(storage::CreateArrowBuilder(binary)->type()->id(),
+                  arrow::Type::BINARY);
+        const auto& runtime_type = binary.get_array_type_schema();
+        EXPECT_TRUE(runtime_type.nullable());
+        EXPECT_FALSE(runtime_type.array_element().nullable());
+        EXPECT_EQ(runtime_type.array_element().leaf_type(), leaf.proto_type);
+
         field.set_element_nullable(true);
         auto meta = FieldMeta::ParseFrom(field);
         ASSERT_TRUE(meta.is_native_list_array());

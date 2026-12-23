@@ -526,8 +526,12 @@ TEST(Array, LegacySpanPreservesRowStrideAndElementValidity) {
                                         {true, false, true}),
         true);
     rows.emplace_back(BuildElementNullableIntArray({}, {}), true);
+    std::vector<ArrayView> row_views;
+    for (const auto& row : rows) {
+        row_views.emplace_back(MakeArrayViewForTest(row));
+    }
     const Span<ArrayView> views(
-        SpanBase(rows.data(), rows.size(), sizeof(Array)));
+        SpanBase(row_views.data(), row_views.size(), sizeof(ArrayView)));
     for (size_t i = 0; i < rows.size(); ++i) {
         SCOPED_TRACE(i);
         const auto& view = views.data()[i];

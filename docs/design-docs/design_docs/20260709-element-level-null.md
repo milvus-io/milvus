@@ -196,19 +196,18 @@ node bounds each inner Array. A VarChar leaf takes `max_length` on the leaf
 node. Insert checks the capacity of every level, and JSON/CSV import checks
 the inner capacity as well.
 
-In C++, new-format scalar fields (`list<T>` and `list<list<T>>`) load into
-`ColumnarArrayChunk` directly from Arrow `ListArray`, with leaf validity and
-native-width values; they do not pass through proto Binary. Existing scalar
-proto Binary fields continue to use `ArrayChunk`. Both vector Array formats
-load into `VectorArrayChunk`, which retains compact vectors and element
-validity. For a single-level element-nullable scalar Array, `FieldMeta`
-synthesizes an internal TypeSchema so `ColumnarArrayChunk` and `ArrayValue`
-use the same representation for single-level and nested fields. Growing
-segments store these scalar fields as one `ColumnarArrayChunk` per insert or
-load batch written into a growing chunk and read rows as `ArrayValueView`;
-vector Arrays are stored per
-batch as well and read as `VectorArrayView` (see
-[Recursive Array Columnar Layout](./20260724-recursive-array-struct-column-layout.md#growing-segments)).
+QueryNode builds scalar `ColumnarArrayChunk` blocks from either Arrow lists
+or decoded protobuf Binary rows. For single-level scalar Arrays, the internal
+type records row and element nullability separately. The input encoding stays
+independent of the in-memory layout.
+
+Both vector Array encodings use logical list offsets and a compact vector
+payload in memory. For `[v0, null, v2]`, the list spans three logical slots
+and search sees two physical vectors. The element bitmap preserves the
+original positions. These runtime layouts do not change the stored Arrow
+types, wire schema, or index formats.
+
+See [Growing segments](./20260724-recursive-array-struct-column-layout.md#growing-segments) for the row views used by each column.
 
 V2/V3 persist these native Array layouts through the storage writers. V1
 insert binlogs do not support element-nullable or nested Array fields.

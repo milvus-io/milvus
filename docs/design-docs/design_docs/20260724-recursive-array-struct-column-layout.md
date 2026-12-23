@@ -29,7 +29,7 @@ it cannot naturally represent `Array(Array(Int))`.
 
 ## Design
 
-For a native-list scalar Array, `ColumnarArrayChunk` represents each Array
+For a scalar Array, `ColumnarArrayChunk` represents each Array
 level by logical offsets and a null bitset, and points to a child column:
 
 ```text
@@ -137,9 +137,9 @@ and second node mirror the first two FieldSchema flags: the server sets the
 root's flag from `FieldSchema.nullable`, and rejects a second node whose flag
 differs from `FieldSchema.element_nullable`. The leaf flag is independent.
 Only nested Arrays carry this wire TypeSchema.
-For a single-level element-nullable scalar Array, `FieldMeta` synthesizes an
-internal TypeSchema for `ColumnarArrayChunk`/`ArrayValue`; it is not added to
-the field's wire schema.
+For single-level scalar Arrays, QueryNode derives an internal TypeSchema
+from the field metadata. The leaf takes its nullability from
+`element_nullable`. The wire schema remains unchanged.
 
 Proxy passes dense nested proto data to storage. For example,
 `[[1, null], null, []]` has this per-row shape:
@@ -159,8 +159,10 @@ Go storage converts this shape to Arrow lists with native-width scalar leaves;
 `ColumnarArrayChunk` builds directly from Arrow `ListArray` rather than
 deserializing proto Binary. Null list rows and null inner lists have repeated
 offsets and no child values. The legacy single-level scalar Array with
-non-nullable elements remains one proto-serialized `Binary` per row and loads
-through `ArrayChunk`.
+non-nullable elements remains one proto-serialized `Binary` per row.
+QueryNode decodes these rows into the same columnar layout, omitting the
+leaf validity bitmap. A nullable parent still has a row bitmap so a null
+row and an empty list remain distinguishable.
 
 ## Growing Segments
 
@@ -172,12 +174,11 @@ keeps one view per row:
 | Field | Per-batch storage | Row view |
 | --- | --- | --- |
 | Native-list scalar Array (`ArrayValue`) | One `ColumnarArrayChunk` | `ArrayValueView` |
-| Legacy scalar Array (`Array`) | One block of row payloads | `ArrayView` |
-| Vector Array (`VectorArray`) | One block of compact vectors and, when element-nullable, one of element validity | `VectorArrayView` |
+| Legacy scalar Array (`Array`) | One `ColumnarArrayChunk` | `ArrayView` |
+| Vector Array (`VectorArray`) | One `VectorArrayChunk` with a compact vector leaf | `VectorArrayView` |
 
-An insert batch becomes a `ColumnarArrayChunk` built directly from the
-protobuf rows and shares the column's TypeSchema object; a load batch is
-built from the loaded `ArrayValue` rows and shares their TypeSchema. No block
-copies its TypeSchema. `ArrayValue`, `Array` and `VectorArray` objects exist
+Growing scalar inserts build the block directly from protobuf rows. Loads
+use the field type to decode legacy rows or copy native-list views into a
+block. `ArrayValue`, `Array` and `VectorArray` objects exist
 only while a row is converted, for example as `FieldData` elements during
 binlog reads, writes and growing loads; no segment stores them.

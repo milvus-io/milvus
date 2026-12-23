@@ -407,12 +407,12 @@ class RawScanCursor final : public ColumnInterface::ScanCursor {
                 return;
             }
             case ColumnInterface::TargetType::ArrayView: {
-                auto* array_chunk = dynamic_cast<ArrayChunk*>(chunk);
+                auto* array_chunk = dynamic_cast<ColumnarArrayChunk*>(chunk);
                 AssertInfo(array_chunk != nullptr,
                            "scan chunk {} is not an array",
                            current_chunk_id_);
                 auto owner = std::make_shared<ArrayOwner>(
-                    BatchPin(input), array_chunk->Views(range));
+                    BatchPin(input), array_chunk->LegacyViews(range));
                 out->values.target_type = target_type_;
                 out->values.data = owner->views.first.data();
                 out->values.offset = 0;
@@ -651,15 +651,9 @@ RawColumnBase::ReadArrayLengths(OpContext* ctx,
                 next = offsets->AtUnchecked(i);
             } while (next >= base && next < end);
         };
-        if (const auto* legacy = dynamic_cast<const ArrayChunk*>(pin.get())) {
-            visit([&](int64_t at) { return legacy->LengthAt(at); });
-        } else {
-            const auto* native =
-                dynamic_cast<const ColumnarArrayChunk*>(pin.get());
-            AssertInfo(native, "expected Raw ARRAY representation");
-            const auto& starts = native->offsets();
-            visit([&](int64_t at) { return starts[at + 1] - starts[at]; });
-        }
+        const auto* arrays = dynamic_cast<const ColumnarArrayChunk*>(pin.get());
+        AssertInfo(arrays, "expected Raw ARRAY representation");
+        visit([&](int64_t at) { return arrays->LengthAt(at); });
     }
     if (used)
         consume({lengths.data(), used});

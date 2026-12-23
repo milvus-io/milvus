@@ -25,6 +25,7 @@
 #include "gtest/gtest.h"
 #include "segcore/AckResponder.h"
 #include "segcore/ConcurrentVector.h"
+#include "segcore/InsertRecord.h"
 #include "segcore/SegcoreConfig.h"
 #include "storage/Util.h"
 
@@ -327,3 +328,201 @@ TEST(ThreadSafeValidData, WritesFieldDataAtReservedOffset) {
                  milvus::SegcoreError);
     EXPECT_EQ(BitsOf(valid_data).size(), 10u);
 }
+namespace {
+using namespace milvus;
+
+ScalarFieldProto
+GrowingIntArray(std::initializer_list<int32_t> values) {
+    ScalarFieldProto row;
+    auto* data = row.mutable_int_data();
+    for (auto value : values) {
+        data->add_data(value);
+    }
+    return row;
+}
+
+FieldMeta
+GrowingScalarArrayMeta(DataType element_type,
+                       bool nullable = false,
+                       bool element_nullable = false) {
+    return FieldMeta(FieldName("values"),
+                     FieldId(100),
+                     DataType::ARRAY,
+                     element_type,
+                     nullable,
+                     element_nullable,
+                     std::nullopt);
+}
+
+TEST(ConcurrentVector, LegacyArrayInsertUsesNativeWidthBatches) {
+    const auto meta = GrowingScalarArrayMeta(DataType::INT8);
+    DataArray input;
+    auto* rows = input.mutable_scalars()->mutable_array_data();
+    *rows->add_data() = GrowingIntArray({-128, 127});
+    *rows->add_data() = GrowingIntArray({5});
+    *rows->add_data() = GrowingIntArray({});
+    for (bool mmap : {false, true}) {
+        SCOPED_TRACE(mmap);
+        auto descriptor = mmap ? storage::MmapManager::GetInstance()
+                                     .GetMmapChunkManager()
+                                     ->Register()
+                               : nullptr;
+        ConcurrentVector<Array> values(2, descriptor);
+        values.set_data_raw(0, 3, &input, meta);
+        ASSERT_EQ(values.num_chunk(), 2);
+        const auto first = values.view_element(0);
+        const auto second = values.view_element(1);
+        ASSERT_EQ(second.data(), static_cast<const char*>(first.data()) + 2);
+        ASSERT_EQ(first.get_data_unchecked<int32_t>(0), -128);
+        ASSERT_EQ(first.get_data_unchecked<int32_t>(1), 127);
+        ASSERT_EQ(second.get_data_unchecked<int32_t>(0), 5);
+        ASSERT_EQ(values.view_element(2).length(), 0);
+        ASSERT_EQ(first.output_data().SerializeAsString(),
+                  rows->data(0).SerializeAsString());
+        ASSERT_EQ(values.get_element_size(), sizeof(ArrayView));
+        auto snapshot = values.acquire_chunks();
+        Span<ArrayView> span(values.get_span_base(snapshot, 0));
+        values.clear();
+        ASSERT_EQ(span[0].get_data_unchecked<int32_t>(0), -128);
+        ASSERT_EQ(span[1].get_data_unchecked<int32_t>(0), 5);
+    }
+}
+
+TEST(ConcurrentVector, OwnedArrayLoadPreservesElementValidity) {
+    auto row = GrowingIntArray({1, 0});
+    row.add_valid_data(true);
+    row.add_valid_data(false);
+    Array input(row, true);
+    ConcurrentVector<Array> values(2);
+    values.set_data_raw(0, &input, 1);
+    EXPECT_EQ(values.view_element(0).output_data().SerializeAsString(),
+              row.SerializeAsString());
+}
+
+TEST(ConcurrentVector, LegacyArrayLoadRetainsFieldLeafWidth) {
+    Schema schema;
+    schema.AddField(GrowingScalarArrayMeta(DataType::INT16));
+    InsertRecordGrowing record(schema, 4);
+    auto* values = record.get_data<Array>(FieldId(100));
+    std::vector<Array> input;
+    input.emplace_back(GrowingIntArray({-32768, 32767}));
+    input.emplace_back(GrowingIntArray({17}));
+    values->set_data_raw(0, input.data(), input.size());
+    const auto first = values->view_element(0);
+    const auto second = values->view_element(1);
+    ASSERT_EQ(second.data(),
+              static_cast<const char*>(first.data()) + 2 * sizeof(int16_t));
+    ASSERT_EQ(first.get_data_unchecked<int32_t>(0), -32768);
+    ASSERT_EQ(first.get_data_unchecked<int32_t>(1), 32767);
+    ASSERT_EQ(second.get_data_unchecked<int32_t>(0), 17);
+}
+
+TEST(ConcurrentVector, LegacyStringArrayCompactAndDenseNullRows) {
+    const auto meta = GrowingScalarArrayMeta(DataType::VARCHAR, true);
+    for (bool compact : {false, true}) {
+        SCOPED_TRACE(compact);
+        DataArray input;
+        input.add_valid_data(true);
+        input.add_valid_data(false);
+        input.add_valid_data(true);
+        auto* rows = input.mutable_scalars()->mutable_array_data();
+        auto* first = rows->add_data()->mutable_string_data();
+        first->add_data("prefix");
+        first->add_data("");
+        if (!compact) {
+            rows->add_data()->mutable_string_data()->add_data("discard");
+        }
+        auto* last = rows->add_data()->mutable_string_data();
+        last->add_data("suffix");
+        last->add_data("");
+        ConcurrentVector<Array> values(4);
+        values.set_data_raw(0, 3, &input, meta);
+        const auto a = values.view_element(0);
+        const auto b = values.view_element(2);
+        ASSERT_EQ(a.data(), b.data());
+        ASSERT_EQ(a.get_data_unchecked<std::string_view>(0), "prefix");
+        ASSERT_EQ(a.get_data_unchecked<std::string_view>(1), "");
+        ASSERT_EQ(b.get_data_unchecked<std::string_view>(0), "suffix");
+        ASSERT_EQ(b.get_data_unchecked<std::string_view>(1), "");
+        ASSERT_EQ(values.view_element(1).length(), 0);
+        ASSERT_EQ(b.output_data().SerializeAsString(),
+                  rows->data(rows->data_size() - 1).SerializeAsString());
+    }
+}
+
+TEST(ConcurrentVector, NativeArrayDenseNullPlaceholderHasNoElements) {
+    const auto meta = GrowingScalarArrayMeta(DataType::INT32, true, true);
+    DataArray input;
+    input.add_valid_data(true);
+    input.add_valid_data(false);
+    auto* rows = input.mutable_scalars()->mutable_array_data();
+    *rows->add_data() = GrowingIntArray({9, 0});
+    rows->mutable_data(0)->add_valid_data(true);
+    rows->mutable_data(0)->add_valid_data(false);
+    *rows->add_data() = GrowingIntArray({});
+    ConcurrentVector<ArrayValue> values(2);
+    values.set_data_raw(0, 2, &input, meta);
+    ASSERT_EQ(values.view_element(0).size(), 2);
+    ASSERT_TRUE(values.view_element(0).is_valid(0));
+    ASSERT_FALSE(values.view_element(0).is_valid(1));
+    ASSERT_FALSE(values.view_element(1).is_null());
+    ASSERT_TRUE(values.view_element(1).empty());
+}
+
+TEST(ConcurrentVector, VectorArrayBatchesUseSharedCompactLeaf) {
+    VectorFieldProto row;
+    row.set_dim(2);
+    for (float value : {1.0f, 2.0f, 3.0f, 4.0f}) {
+        row.mutable_float_vector()->add_data(value);
+    }
+    row.add_valid_data(true);
+    row.add_valid_data(false);
+    row.add_valid_data(true);
+    VectorFieldProto null_elements;
+    null_elements.set_dim(2);
+    null_elements.mutable_float_vector();
+    null_elements.add_valid_data(false);
+    null_elements.add_valid_data(false);
+    VectorFieldProto empty;
+    empty.set_dim(2);
+    empty.mutable_float_vector();
+    std::vector<milvus::VectorArray> input;
+    input.emplace_back(row, true);
+    input.emplace_back(null_elements, true);
+    input.emplace_back(empty, true);
+    for (bool mmap : {false, true}) {
+        SCOPED_TRACE(mmap);
+        auto descriptor = mmap ? storage::MmapManager::GetInstance()
+                                     .GetMmapChunkManager()
+                                     ->Register()
+                               : nullptr;
+        ConcurrentVector<milvus::VectorArray> values(2, 2, descriptor);
+        values.set_data_raw(0, input.data(), input.size());
+        ASSERT_EQ(values.num_chunk(), 2);
+        const auto first = values.view_physical_element(0);
+        const auto second = values.view_physical_element(1);
+        ASSERT_EQ(first.length(), 3);
+        ASSERT_EQ(first.physical_length(), 2);
+        ASSERT_EQ(first.byte_size(), 4 * sizeof(float));
+        ASSERT_TRUE(first.element_validity_view()[0]);
+        ASSERT_FALSE(first.element_validity_view()[1]);
+        ASSERT_TRUE(first.element_validity_view()[2]);
+        ASSERT_EQ(second.length(), 2);
+        ASSERT_EQ(second.physical_length(), 0);
+        ASSERT_EQ(second.byte_size(), 0);
+        ASSERT_FALSE(second.element_validity_view()[0]);
+        ASSERT_EQ(first.output_data().SerializeAsString(),
+                  row.SerializeAsString());
+        ASSERT_EQ(second.output_data().SerializeAsString(),
+                  null_elements.SerializeAsString());
+        ASSERT_EQ(values.view_physical_element(2).length(), 0);
+        auto snapshot = values.acquire_chunks();
+        const auto* saved = static_cast<const VectorArrayView*>(
+            values.get_chunk_data(snapshot, 0));
+        values.clear();
+        ASSERT_EQ(saved[0].output_data().SerializeAsString(),
+                  row.SerializeAsString());
+    }
+}
+
+}  // namespace

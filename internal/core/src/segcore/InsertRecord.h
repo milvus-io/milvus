@@ -1651,6 +1651,13 @@ class InsertRecordGrowing {
                     dense_vec_mmap_descriptor,
                     valid,
                     valid != nullptr);
+            } else if constexpr (std::is_same_v<T, Array>) {
+                return std::make_unique<ConcurrentVector<T>>(
+                    size_per_chunk,
+                    scalar_mmap_descriptor,
+                    valid,
+                    std::make_shared<const proto::schema::TypeSchema>(
+                        field_meta.get_array_type_schema()));
             } else {
                 return std::make_unique<ConcurrentVector<T>>(
                     size_per_chunk, scalar_mmap_descriptor, valid);

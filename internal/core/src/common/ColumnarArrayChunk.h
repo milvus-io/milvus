@@ -35,9 +35,6 @@
 
 namespace milvus {
 
-using ArrayOffset = uint64_t;
-using ArrayOffsets = std::vector<ArrayOffset>;
-
 class ArrayValue;
 class ArrayValueView;
 
@@ -262,14 +259,102 @@ class ColumnarArrayChunk final : public Chunk {
         return *child_;
     }
 
+    ArrayOffset
+    LengthAt(int64_t row) const {
+        AssertInfo(row >= 0 && static_cast<size_t>(row) < row_count(),
+                   "array row {} out of range {}",
+                   row,
+                   row_count());
+        return offsets_[row + 1] - offsets_[row];
+    }
+
+    // Expressions over single-level arrays retain their lightweight row API.
+    // The adapter borrows native-width values, global string offsets and the
+    // leaf bitmap from this chunk; it never owns a row payload.
+    ArrayView
+    LegacyView(size_t row) const {
+        AssertInfo(row < row_count(),
+                   "array row {} out of range {}",
+                   row,
+                   row_count());
+        const auto element_type = GetElementType(*type_);
+        AssertInfo(element_type != DataType::ARRAY,
+                   "ArrayView requires a scalar array child");
+        const auto begin = offsets_[row];
+        const auto end = offsets_[row + 1];
+        const auto length = CheckedLeafRowCount(end - begin);
+        const auto nullable = type_->array_element().nullable();
+        bool has_invalid = false;
+        if (nullable) {
+            for (auto i = begin; i < end; ++i) {
+                has_invalid |= !child_->isValid(static_cast<int>(i));
+            }
+        }
+        auto* bitmap =
+            nullable ? reinterpret_cast<const uint64_t*>(child_->RawData())
+                     : nullptr;
+        if (IsStringDataType(element_type)) {
+            const auto prefix = LeafDataOffset(child_->RowNums(), nullable);
+            auto* data = const_cast<char*>(child_->RawData());
+            auto* byte_offsets = reinterpret_cast<uint32_t*>(data + prefix);
+            return ArrayView::FromColumnar(data,
+                                           length,
+                                           byte_offsets[end],
+                                           element_type,
+                                           byte_offsets + begin,
+                                           bitmap,
+                                           begin,
+                                           nullable,
+                                           has_invalid);
+        }
+        const auto width = ExpectedFixedWidth(element_type);
+        return ArrayView::FromColumnar(
+            const_cast<char*>(child_->Data()) + begin * width,
+            length,
+            length * width,
+            element_type,
+            nullptr,
+            bitmap,
+            begin,
+            nullable,
+            has_invalid);
+    }
+
+    std::pair<std::vector<ArrayView>, ValidityView>
+    LegacyViews(std::optional<std::pair<int64_t, int64_t>> offset_len =
+                    std::nullopt) const {
+        const auto [first, count] =
+            offset_len.value_or(std::pair<int64_t, int64_t>{0, RowNums()});
+        AssertInfo(first >= 0 && count >= 0 && first <= RowNums() &&
+                       count <= RowNums() - first,
+                   "invalid array view range [{}, {}) for {} rows",
+                   first,
+                   first + count,
+                   RowNums());
+        std::vector<ArrayView> views;
+        views.reserve(count);
+        for (int64_t i = first; i < first + count; ++i) {
+            views.emplace_back(LegacyView(i));
+        }
+        return {std::move(views), Validity(first)};
+    }
+
+    std::pair<std::vector<ArrayView>, FixedVector<bool>>
+    LegacyViewsByOffsets(const FixedVector<int32_t>& offsets) const {
+        std::vector<ArrayView> views;
+        FixedVector<bool> valid;
+        views.reserve(offsets.size());
+        valid.reserve(offsets.size());
+        for (auto row : offsets) {
+            views.emplace_back(LegacyView(row));
+            valid.push_back(isValid(row));
+        }
+        return {std::move(views), std::move(valid)};
+    }
+
     static size_t
     NodeDataOffset(int64_t row_nums, bool nullable) {
-        if (!nullable) {
-            return 0;
-        }
-        const auto rows = static_cast<size_t>(row_nums);
-        const auto null_bitmap_bytes = rows / 8 + (rows % 8 != 0);
-        return AlignUp(null_bitmap_bytes, alignof(ArrayOffset));
+        return ArrayColumnLayout::NodeDataOffset(row_nums, nullable);
     }
 
     static size_t
@@ -405,25 +490,6 @@ class ColumnarArrayChunk final : public Chunk {
         return static_cast<int32_t>(row_count);
     }
 
-    void
-    ValidateOffsets() const {
-        AssertInfo(offsets_.front() == 0,
-                   "ColumnarArrayChunk offsets must start at zero, got {}",
-                   offsets_.front());
-        AssertInfo(std::is_sorted(offsets_.begin(), offsets_.end()),
-                   "ColumnarArrayChunk offsets must be monotonic");
-        AssertInfo(offsets_.back() <= static_cast<ArrayOffset>(
-                                          std::numeric_limits<int64_t>::max()),
-                   "ColumnarArrayChunk child row count {} exceeds int64 range",
-                   offsets_.back());
-        for (size_t row = 0; row < row_count(); ++row) {
-            AssertInfo(isValid(static_cast<int>(row)) ||
-                           offsets_[row] == offsets_[row + 1],
-                       "null array row {} must have an empty offset range",
-                       row);
-        }
-    }
-
     static void
     ValidateStringPayload(const char* data,
                           uint64_t size,
@@ -456,29 +522,11 @@ class ColumnarArrayChunk final : public Chunk {
 
     void
     InitializeNodeView(char* node_data, uint64_t node_size) {
-        AssertInfo(node_data != nullptr,
-                   "ColumnarArrayChunk data must not be null");
-        AssertInfo(
-            reinterpret_cast<uintptr_t>(node_data) % alignof(ArrayOffset) == 0,
-            "ColumnarArrayChunk offsets are not {}-byte aligned",
-            alignof(ArrayOffset));
-
-        const auto rows = static_cast<size_t>(row_nums_);
-        const auto offset_count = rows + 1;
-        AssertInfo(offset_count <=
-                       std::numeric_limits<size_t>::max() / sizeof(ArrayOffset),
-                   "ColumnarArrayChunk offset count {} overflows byte size",
-                   offset_count);
-        const auto offsets_bytes = offset_count * sizeof(ArrayOffset);
-        AssertInfo(node_size >= offsets_bytes,
-                   "ColumnarArrayChunk node size {} is smaller than offsets "
-                   "size {}",
-                   node_size,
-                   offsets_bytes);
-
-        offsets_ = std::span<const ArrayOffset>(
-            reinterpret_cast<const ArrayOffset*>(node_data), offset_count);
-        ValidateOffsets();
+        const auto node_data_offset = NodeDataOffset(row_nums_, nullable_);
+        layout_.Initialize(
+            data_, node_size + node_data_offset, row_nums_, nullable_);
+        offsets_ = layout_.offsets();
+        const auto offsets_bytes = offsets_.size_bytes();
 
         const auto child_rows = offsets_.back();
         auto* child_data = node_data + offsets_bytes;
@@ -691,6 +739,7 @@ class ColumnarArrayChunk final : public Chunk {
 
  private:
     std::shared_ptr<const proto::schema::TypeSchema> type_;
+    ArrayColumnLayout layout_;
     std::span<const ArrayOffset> offsets_;
     std::shared_ptr<const Chunk> child_;
 };

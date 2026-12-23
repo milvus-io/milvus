@@ -603,7 +603,8 @@ class ProxyChunkColumn : public RawColumnBase {
         auto chunk = chunk_wrapper.get()->GetChunk(field_id_);
         return PinWrapper<std::pair<std::vector<ArrayView>, ValidityView>>(
             std::move(chunk_wrapper),
-            static_cast<ArrayChunk*>(chunk.get())->Views(offset_len));
+            static_cast<ColumnarArrayChunk*>(chunk.get())
+                ->LegacyViews(offset_len));
     }
 
     PinWrapper<std::pair<std::vector<ArrayValueView>, ValidityView>>
@@ -698,7 +699,8 @@ class ProxyChunkColumn : public RawColumnBase {
         auto chunk = chunk_wrapper.get()->GetChunk(field_id_);
         return PinWrapper<std::pair<std::vector<ArrayView>, FixedVector<bool>>>(
             std::move(chunk_wrapper),
-            static_cast<ArrayChunk*>(chunk.get())->ViewsByOffsets(offsets));
+            static_cast<ColumnarArrayChunk*>(chunk.get())
+                ->LegacyViewsByOffsets(offsets));
     }
 
     PinWrapper<std::pair<std::vector<ArrayValueView>, FixedVector<bool>>>

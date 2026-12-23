@@ -265,7 +265,7 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                 // Get(i). The inner loop only gathers descriptors and validity.
                 const char* string_data = nullptr;
                 const uint32_t* string_offsets = nullptr;
-                ArrayChunk* arrays = nullptr;
+                ColumnarArrayChunk* arrays = nullptr;
                 ColumnarArrayChunk* native_arrays = nullptr;
                 VectorArrayChunk* vector_arrays = nullptr;
                 if (!skipped) {
@@ -275,9 +275,9 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                         string_data = strings->RawData();
                         string_offsets = strings->Offsets();
                     } else if constexpr (std::is_same_v<View, ArrayView>) {
-                        arrays = dynamic_cast<ArrayChunk*>(chunk);
+                        arrays = dynamic_cast<ColumnarArrayChunk*>(chunk);
                         AssertInfo(arrays != nullptr,
-                                   "take batch requires legacy ARRAY storage");
+                                   "take batch requires scalar ARRAY storage");
                     } else if constexpr (std::is_same_v<View,
                                                         VectorArrayView>) {
                         vector_arrays = dynamic_cast<VectorArrayChunk*>(chunk);
@@ -301,7 +301,8 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                             for (auto i = position; i < stop; ++i) {
                                 local_offsets_[i - position] = local_at(i);
                             }
-                            auto views = arrays->ViewsByOffsets(local_offsets_);
+                            auto views =
+                                arrays->LegacyViewsByOffsets(local_offsets_);
                             values = std::move(views.first);
                             view_validity_ = std::move(views.second);
                             break;
@@ -313,7 +314,8 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                                 const bool present = !valid || valid[row];
                                 view_validity_.emplace_back(present);
                                 if (present) {
-                                    values.emplace_back(arrays->View(row));
+                                    values.emplace_back(
+                                        arrays->LegacyView(row));
                                 } else {
                                     values.emplace_back();
                                 }
@@ -321,7 +323,7 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                         } else {
                             for (; position < stop; ++position) {
                                 values.emplace_back(
-                                    arrays->View(local_at(position)));
+                                    arrays->LegacyView(local_at(position)));
                             }
                         }
                         continue;
@@ -368,7 +370,7 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                             string_data + string_offsets[local],
                             string_offsets[local + 1] - string_offsets[local]));
                     } else if constexpr (std::is_same_v<View, ArrayView>) {
-                        values[position - begin] = arrays->View(local);
+                        values[position - begin] = arrays->LegacyView(local);
                     } else if constexpr (std::is_same_v<View,
                                                         VectorArrayView>) {
                         values[position - begin] = vector_arrays->View(local);
@@ -721,8 +723,8 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                             return;
                         }
                         auto* array_chunk =
-                            ResolveData<ArrayChunk>(index).first;
-                        array_chunk->View(chunk_offset)
+                            ResolveData<ColumnarArrayChunk>(index).first;
+                        array_chunk->LegacyView(chunk_offset)
                             .output_data(owner->arrays[index]);
                         auto& array = owner->arrays[index];
                         owner->array_views[index] =
@@ -820,8 +822,9 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
         if (owned_ != nullptr) {
             return owned_data_.values.data_as<ArrayView>()[index];
         }
-        const auto [array_chunk, offset] = ResolveData<ArrayChunk>(index);
-        return array_chunk->View(offset);
+        const auto [array_chunk, offset] =
+            ResolveData<ColumnarArrayChunk>(index);
+        return array_chunk->LegacyView(offset);
     }
 
     ArrayValueView

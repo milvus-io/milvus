@@ -31,6 +31,8 @@
 #include "boost/filesystem/operations.hpp"
 #include "common/Array.h"
 #include "common/Chunk.h"
+#include "common/ColumnarArrayChunk.h"
+#include "common/ArrayValue.h"
 #include "common/ChunkWriter.h"
 #include "common/EasyAssert.h"
 #include "common/FieldDataInterface.h"
@@ -258,26 +260,27 @@ TEST(chunk, nullable_string_views_reference_packed_validity) {
 
 TEST(chunk, nullable_array_views_reference_packed_validity) {
     constexpr int64_t row_count = 5;
-    constexpr size_t bitmap_bytes = 1;
-    const auto offsets_bytes = (2 * row_count + 1) * sizeof(uint32_t);
-    std::vector<char> data(bitmap_bytes + offsets_bytes, 0);
-    data[0] = 0x15;
-    const auto payload_offset = static_cast<uint32_t>(data.size());
-    for (int64_t i = 0; i <= row_count; ++i) {
-        WriteUint32(
-            data, bitmap_bytes + 2 * i * sizeof(uint32_t), payload_offset);
-        if (i < row_count) {
-            WriteUint32(data, bitmap_bytes + (2 * i + 1) * sizeof(uint32_t), 0);
-        }
+    arrow::BinaryBuilder builder;
+    for (int64_t i = 0; i < row_count; ++i) {
+        ASSERT_TRUE(
+            (i % 2 == 0 ? builder.Append("") : builder.AppendNull()).ok());
     }
-
-    ArrayChunk chunk(
-        row_count, data.data(), data.size(), DataType::INT32, true, nullptr);
-
-    auto [views, validity] = chunk.Views(std::make_pair(1, 3));
+    std::shared_ptr<arrow::Array> rows;
+    ASSERT_TRUE(builder.Finish(&rows).ok());
+    FieldMeta field(FieldName("arrays"),
+                    FieldId(100),
+                    DataType::ARRAY,
+                    DataType::INT32,
+                    true,
+                    false,
+                    std::nullopt);
+    auto owner = create_chunk(field, {rows});
+    auto* chunk = dynamic_cast<ColumnarArrayChunk*>(owner.get());
+    ASSERT_NE(chunk, nullptr);
+    auto [views, validity] = chunk->LegacyViews(std::make_pair(1, 3));
     ASSERT_EQ(views.size(), 3);
     EXPECT_EQ(validity.packed_data(),
-              reinterpret_cast<const uint8_t*>(data.data()));
+              reinterpret_cast<const uint8_t*>(chunk->RawData()));
     EXPECT_EQ(validity.bit_offset(), 1);
     EXPECT_FALSE(validity[0]);
     EXPECT_TRUE(validity[1]);
@@ -286,18 +289,11 @@ TEST(chunk, nullable_array_views_reference_packed_validity) {
 
 TEST(chunk, nullable_vector_array_views_reference_packed_validity) {
     constexpr int64_t row_count = 5;
-    constexpr size_t bitmap_bytes = 1;
-    const auto offsets_bytes = (2 * row_count + 1) * sizeof(uint32_t);
-    std::vector<char> data(bitmap_bytes + offsets_bytes, 0);
+    const auto header_bytes =
+        ArrayColumnLayout::NodeDataOffset(row_count, true) +
+        (row_count + 1) * sizeof(ArrayOffset);
+    std::vector<char> data(header_bytes + MMAP_ARRAY_PADDING, 0);
     data[0] = 0x15;
-    const auto payload_offset = static_cast<uint32_t>(data.size());
-    for (int64_t i = 0; i <= row_count; ++i) {
-        WriteUint32(
-            data, bitmap_bytes + 2 * i * sizeof(uint32_t), payload_offset);
-        if (i < row_count) {
-            WriteUint32(data, bitmap_bytes + (2 * i + 1) * sizeof(uint32_t), 0);
-        }
-    }
 
     CountingVectorArrayChunk chunk(4,
                                    row_count,
@@ -840,8 +836,8 @@ TEST(chunk, test_array) {
                          std::nullopt);
     arrow::ArrayVector array_vec = read_single_column_batches(rb_reader);
     auto chunk = create_chunk(field_meta, array_vec);
-    auto array_chunk = static_cast<ArrayChunk*>(chunk.get());
-    auto [views, valid] = array_chunk->Views(std::nullopt);
+    auto array_chunk = static_cast<ColumnarArrayChunk*>(chunk.get());
+    auto [views, valid] = array_chunk->LegacyViews(std::nullopt);
     EXPECT_EQ(views.size(), 1);
     auto& arr = views[0];
     for (size_t i = 0; i < arr.length(); ++i) {
@@ -904,8 +900,8 @@ TEST(chunk, test_null_array) {
                          std::nullopt);
     arrow::ArrayVector array_vec = read_single_column_batches(rb_reader);
     auto chunk = create_chunk(field_meta, array_vec);
-    auto array_chunk = static_cast<ArrayChunk*>(chunk.get());
-    auto [views, valid] = array_chunk->Views(std::nullopt);
+    auto array_chunk = static_cast<ColumnarArrayChunk*>(chunk.get());
+    auto [views, valid] = array_chunk->LegacyViews(std::nullopt);
 
     EXPECT_EQ(views.size(), array_count);
 
@@ -978,9 +974,9 @@ TEST(chunk, test_array_views) {
                          std::nullopt);
     arrow::ArrayVector array_vec = read_single_column_batches(rb_reader);
     auto chunk = create_chunk(field_meta, array_vec);
-    auto array_chunk = static_cast<ArrayChunk*>(chunk.get());
+    auto array_chunk = static_cast<ColumnarArrayChunk*>(chunk.get());
     {
-        auto [views, valid] = array_chunk->Views(std::nullopt);
+        auto [views, valid] = array_chunk->LegacyViews(std::nullopt);
         EXPECT_EQ(views.size(), array_count);
         for (auto i = 0; i < array_count; i++) {
             auto& arr = views[i];
@@ -993,7 +989,8 @@ TEST(chunk, test_array_views) {
     {
         auto start = 2;
         auto len = 5;
-        auto [views, valid] = array_chunk->Views(std::make_pair(start, len));
+        auto [views, valid] =
+            array_chunk->LegacyViews(std::make_pair(start, len));
         EXPECT_EQ(views.size(), len);
         for (auto i = 0; i < len; i++) {
             auto& arr = views[i];
@@ -1006,19 +1003,19 @@ TEST(chunk, test_array_views) {
     {
         auto start = -1;
         auto len = 5;
-        EXPECT_THROW(array_chunk->Views(std::make_pair(start, len)),
+        EXPECT_THROW(array_chunk->LegacyViews(std::make_pair(start, len)),
                      milvus::SegcoreError);
     }
     {
         auto start = 0;
         auto len = array_count + 1;
-        EXPECT_THROW(array_chunk->Views(std::make_pair(start, len)),
+        EXPECT_THROW(array_chunk->LegacyViews(std::make_pair(start, len)),
                      milvus::SegcoreError);
     }
     {
         auto start = 5;
         auto len = 7;
-        EXPECT_THROW(array_chunk->Views(std::make_pair(start, len)),
+        EXPECT_THROW(array_chunk->LegacyViews(std::make_pair(start, len)),
                      milvus::SegcoreError);
     }
 }

@@ -150,13 +150,15 @@ class FieldMeta {
                 "nested ARRAY field {} element nullable does not "
                 "match FieldSchema.element_nullable",
                 name.get());
-        } else if (element_nullable) {
-            ValidateArrayLeafType(element_type, name.get());
+        } else {
+            if (element_nullable) {
+                ValidateArrayLeafType(element_type, name.get());
+            }
             proto::schema::TypeSchema type;
             type.set_nullable(nullable);
             auto* leaf = type.mutable_array_element();
             leaf->set_leaf_type(ToProtoDataType(element_type));
-            leaf->set_nullable(true);
+            leaf->set_nullable(element_nullable);
             for (const auto& [key, value] : type_params) {
                 if (key != MAX_LENGTH && key != "max_capacity") {
                     continue;
@@ -333,7 +335,8 @@ class FieldMeta {
 
     const milvus::proto::schema::TypeSchema&
     get_array_type_schema() const {
-        Assert(data_->type_ == DataType::ARRAY && is_native_list_array());
+        Assert(data_->type_ == DataType::ARRAY &&
+               data_->type_schema_.has_value());
         return *data_->type_schema_;
     }
 
@@ -345,7 +348,7 @@ class FieldMeta {
 
     // Whether this Array field uses the Arrow list storage format introduced
     // for element-level nulls and nested Arrays, as opposed to the legacy
-    // formats. It selects the new storage, load and chunk paths, and it is
+    // formats. It selects the persisted storage format, and it is
     // the C++ twin of Go typeutil.IsNativeListArrayField.
     //
     // True for:
@@ -358,7 +361,7 @@ class FieldMeta {
     // False for:
     //   - single-level scalar Array<T> with element_nullable=false: one
     //     protobuf-serialized ScalarField per row in an Arrow Binary column,
-    //     loaded into ArrayChunk;
+    //     decoded into ColumnarArrayChunk on QueryNode;
     //   - ArrayOfVector with element_nullable=false: Arrow
     //     list<FixedSizeBinary>. It is an Arrow list too, but it is the
     //     released format. VectorArrayChunk loads both vector formats; for
