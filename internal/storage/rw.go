@@ -18,7 +18,6 @@ package storage
 
 import (
 	"context"
-	"encoding/base64"
 	"fmt"
 	"io"
 	"sort"
@@ -354,9 +353,9 @@ func NewBinlogRecordReader(ctx context.Context, binlogs []*datapb.FieldBinlog, s
 		return nil, err
 	}
 
-	binlogReaderOpts, pluginContext := binlogReaderEncryption(schema, rwOptions)
 	switch rwOptions.version {
 	case StorageV1:
+		binlogReaderOpts := v1BinlogReaderOptions(schema, rwOptions)
 		var blobsReader ChunkedBlobsReader
 		blobsReader, err = makeBlobsReader(ctx, binlogs, rwOptions.downloader)
 		if err != nil {
@@ -376,6 +375,10 @@ func NewBinlogRecordReader(ctx context.Context, binlogs []*datapb.FieldBinlog, s
 	case StorageV2, StorageV3:
 		if len(binlogs) <= 0 {
 			return nil, io.EOF
+		}
+		pluginContext, err := packedReaderPluginContext(schema, rwOptions)
+		if err != nil {
+			return nil, err
 		}
 		sort.Slice(binlogs, func(i, j int) bool {
 			return binlogs[i].GetFieldID() < binlogs[j].GetFieldID()
@@ -459,26 +462,10 @@ func NewManifestRecordReader(ctx context.Context, manifestPath string, neededSch
 	}
 
 	var pluginContext *indexcgopb.StoragePluginContext
-	// In snapshot-source import, neededSchema describes the destination
-	// collection. WithPluginContext marks that the source context has already
-	// been resolved, including an explicit nil for a plaintext source, so target
-	// CMEK properties are never reused to read the source. Destination encryption
-	// is applied independently by the import write path.
-	if !rwOptions.resolveTextLob && (rwOptions.pluginContextSet || hookutil.IsClusterEncryptionEnabled()) {
-		if rwOptions.pluginContextSet {
-			pluginContext = rwOptions.pluginContext
-		} else {
-			ez := hookutil.GetEzByCollProperties(neededSchema.GetProperties(), rwOptions.collectionID)
-			if ez != nil {
-				unsafe := hookutil.GetCipher().GetUnsafeKey(ez.EzID, ez.CollectionID)
-				if len(unsafe) > 0 {
-					pluginContext = &indexcgopb.StoragePluginContext{
-						EncryptionZoneId: ez.EzID,
-						CollectionId:     ez.CollectionID,
-						EncryptionKey:    base64.StdEncoding.EncodeToString(unsafe),
-					}
-				}
-			}
+	if !rwOptions.resolveTextLob {
+		pluginContext, err = packedReaderPluginContext(neededSchema, rwOptions)
+		if err != nil {
+			return nil, err
 		}
 	}
 	// External-source reads (e.g. parquet) are not milvus manifests carrying
@@ -583,29 +570,25 @@ func filterSchemaToPresentFields(schema *schemapb.CollectionSchema, present map[
 	return out, nil
 }
 
-// binlogReaderEncryption returns the decryption options of a binlog reader:
-// the V1 blob reader options and the plugin context of the packed readers.
-func binlogReaderEncryption(schema *schemapb.CollectionSchema, rwOptions *rwOptions) ([]BinlogReaderOption, *indexcgopb.StoragePluginContext) {
-	if rwOptions.pluginContextSet {
-		return nil, rwOptions.pluginContext
+// V1 decrypts each blob using its stored EDEK and does not need a packed keyset.
+func v1BinlogReaderOptions(schema *schemapb.CollectionSchema, options *rwOptions) []BinlogReaderOption {
+	if options.pluginContextSet || !hookutil.IsClusterEncryptionEnabled() {
+		return nil
 	}
-	if !hookutil.IsClusterEncryptionEnabled() {
-		return nil, nil
-	}
-	ez := hookutil.GetEzByCollProperties(schema.GetProperties(), rwOptions.collectionID)
+	ez := hookutil.GetEzByCollProperties(schema.GetProperties(), options.collectionID)
 	if ez == nil {
-		return nil, nil
+		return nil
 	}
-	blobOptions := []BinlogReaderOption{WithReaderDecryptionContext(ez.EzID, ez.CollectionID)}
-	key := hookutil.GetCipher().GetUnsafeKey(ez.EzID, ez.CollectionID)
-	if len(key) == 0 {
-		return blobOptions, nil
+	return []BinlogReaderOption{WithReaderDecryptionContext(ez.EzID, ez.CollectionID)}
+}
+
+// Snapshot import passes the source context explicitly, including nil for a
+// plaintext source. Only ordinary reads may resolve a key from the schema.
+func packedReaderPluginContext(schema *schemapb.CollectionSchema, options *rwOptions) (*indexcgopb.StoragePluginContext, error) {
+	if options.pluginContextSet {
+		return options.pluginContext, nil
 	}
-	return blobOptions, &indexcgopb.StoragePluginContext{
-		EncryptionZoneId: ez.EzID,
-		CollectionId:     ez.CollectionID,
-		EncryptionKey:    base64.StdEncoding.EncodeToString(key),
-	}
+	return hookutil.GetCollectionPluginContext(schema.GetProperties(), options.collectionID)
 }
 
 // PackedBinlogPresentFields returns the field IDs physically stored in the
@@ -616,7 +599,10 @@ func PackedBinlogPresentFields(ctx context.Context, binlogs []*datapb.FieldBinlo
 	for _, opt := range option {
 		opt(rwOptions)
 	}
-	_, pluginContext := binlogReaderEncryption(schema, rwOptions)
+	pluginContext, err := packedReaderPluginContext(schema, rwOptions)
+	if err != nil {
+		return nil, err
+	}
 	return packedBinlogPresentFields(ctx, binlogs, schema, rwOptions, pluginContext)
 }
 
