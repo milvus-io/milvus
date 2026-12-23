@@ -194,18 +194,21 @@ class TestExecuteDQL:
         2. Check exact IDs, markers, signed IP scores, empty hits and errors 1802 and 1801 in the last two slots.
         """
         _, shared, other, _ = search_targets
+        by_pk = search_request(shared, ids=[BASE_ID + 1, BASE_ID], limit=1)
+        del by_pk["data"]
         searches = [
             search_request(shared, filter=f"id == {BASE_ID}"),
             # Orthogonal rows expose both coordinates, including sign and fractional precision.
             search_request(other, data=[[0.75, -0.25], [0.25, 0.5]]),
             search_request(shared, filter=f"id == {BASE_ID + 1}", data=[[0.0, 1.0]]),
             search_request(shared, filter="id < 0"),
+            by_pk,
             {},
             search_request(shared, data="invalid"),
         ]
         headers = {"Accept-Type-Allow-Int64": allow_int64}
         results = run_batch(endpoint, token, searches, {"maxConcurrency": 3}, **headers)
-        for query, result in zip(searches[:4], results[:4]):
+        for query, result in zip(searches[:-2], results[:-2], strict=True):
             item = result["search"]
             ordinary = post_search(endpoint, token, "search", query, **headers).json()
             assert ordinary["code"] == 0, ordinary
@@ -217,7 +220,8 @@ class TestExecuteDQL:
         assert_hits(results[1]["search"], 21, [0, 1, 1, 0], [2, 2], [0.75, -0.25, 0.5, 0.25], as_json=as_json)
         assert_hits(results[2]["search"], BASE_ID, [1], [1], [1], as_json=as_json)
         assert_empty_search(results[3]["search"], 2)
-        missing, malformed = results[4:]
+        assert_hits(results[4]["search"], BASE_ID, [1, 0], [1, 1], [1, 1], as_json=as_json)
+        missing, malformed = results[5:]
         assert_error(missing, 1802, "collectionName")
         assert_error(malformed, 1801, "data")
 
@@ -581,7 +585,7 @@ class TestExecuteDQLValidation:
     @pytest.mark.tags(CaseLabel.L2)
     def test_write_and_projection_round_trip(self, endpoint, token, request):
         """R02/R04. Preserve nulls, vectors and dynamic values after an invalid insert.
-        1. Flush two rows, wait for sealed hits, then vary projections in a batch and read via Search, Get and Query.
+        1. Contrast growing visibility before flush, then check sealed projections via Search, Get and Query.
         2. Compare scalar, vector and struct fields across ordinary and fused searches. Check title-only projection.
         """
         name = resource_name("dql_projection")
@@ -647,10 +651,17 @@ class TestExecuteDQLValidation:
                 assert int64_value(value["id"]) == row["id"]
                 assert {key: value[key] for key in fields} == {key: row[key] for key in fields}
 
+        query = search_request(name, limit=1, outputFields=fields, searchParams={"ignoreGrowing": True})
+        # The sealed-only option must change the answer before flush and stay local to its item.
+        visible = {**query, "searchParams": {"ignoreGrowing": False}}
+        growing, excluded = run_batch(endpoint, token, [visible, query])
+        check_rows(growing["search"]["data"])
+        assert growing["search"]["topks"] == [1, 1]
+        assert_empty_search(excluded["search"], 2)
+
         flushed = collections.flush(name)
         assert flushed["code"] == 0, flushed
         # Flush can finish before handoff. Require sealed rows for both ordinary and batched searches.
-        query = search_request(name, limit=1, outputFields=fields, searchParams={"ignoreGrowing": True})
         deadline = time.monotonic() + 60
         while True:
             native = post_search(endpoint, token, "search", query).json()
@@ -675,10 +686,13 @@ class TestExecuteDQLValidation:
             assert data["code"] == 0, data
             check_rows(sorted(data["data"], key=lambda row: int64_value(row["id"])))
 
-        # Both IP searches rank 7 before 8. RRF keeps the order and adds the two reciprocal ranks.
+        # Only 8 contributes to both lists. Replaying either branch must change the fused ranking.
         fused = {
             "collectionName": name,
-            "search": [{"annsField": "vector", "data": [v], "limit": 2} for v in ([1.0, 0.0], [0.8, 0.2])],
+            "search": [
+                {"annsField": "vector", "data": [[1.0, 0.0]], "limit": 2},
+                {"annsField": "vector", "data": [[0.8, 0.2]], "limit": 2, "filter": "id == 8"},
+            ],
             "rerank": {"strategy": "rrf", "params": {"k": 60}},
             "limit": 2,
             "outputFields": fields,
@@ -687,8 +701,8 @@ class TestExecuteDQLValidation:
         for op in ("advanced_search", "hybrid_search"):
             data = post_search(endpoint, token, op, fused).json()
             assert data["code"] == 0, data
-            check_rows(data["data"])
-            assert [hit["distance"] for hit in data["data"]] == pytest.approx([2 / 61, 2 / 62])
+            check_rows(reversed(data["data"]))
+            assert [hit["distance"] for hit in data["data"]] == pytest.approx([1 / 62 + 1 / 61, 1 / 61])
 
 
 @pytest.mark.tags(CaseLabel.RBAC)

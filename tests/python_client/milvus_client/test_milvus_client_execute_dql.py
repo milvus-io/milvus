@@ -59,6 +59,77 @@ def test_invalid_search_descriptors():
             search(docs, timeout=timeout)
 
 
+@pytest.mark.tags(CaseLabel.L2)
+@pytest.mark.asyncio
+async def test_cancel_inflight_execute_dql():
+    """S09. Propagate cancellation of a dispatched RPC without canceling its sibling.
+    1. Hold both calls at a local gRPC service until the 64-item call is canceled.
+    2. Require server-side cancellation before releasing the sibling's successful response.
+    """
+    import grpc
+    from pymilvus.grpc_gen import milvus_pb2, milvus_pb2_grpc, schema_pb2
+
+    # A real collection can finish before the client cancels. Keep this transport check
+    # separate from the live test for early cancellation, Search and client reuse.
+    batch_started = asyncio.Event()
+    sibling_started = asyncio.Event()
+    batch_canceled = asyncio.Event()
+
+    class Service(milvus_pb2_grpc.MilvusServiceServicer):
+        async def Connect(self, request, context):
+            return milvus_pb2.ConnectResponse(identifier=1)
+
+        async def ExecuteDQL(self, request, context):
+            if len(request.requests) == 64:
+                batch_started.set()
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    batch_canceled.set()
+                    raise
+            sibling_started.set()
+            await batch_canceled.wait()
+            result = schema_pb2.SearchResultData(
+                num_queries=1,
+                top_k=1,
+                topks=[1],
+                scores=[0.0],
+                ids=schema_pb2.IDs(int_id=schema_pb2.LongArray(data=[1007])),
+            )
+            item = milvus_pb2.DQLResult(search=milvus_pb2.SearchResults(results=result))
+            return milvus_pb2.ExecuteDQLResponse(results=[item])
+
+    server = grpc.aio.server()
+    milvus_pb2_grpc.add_MilvusServiceServicer_to_server(Service(), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    try:
+        async with AsyncMilvusClient(uri=f"http://127.0.0.1:{port}", dedicated=True) as client:
+            query = search("docs", limit=1)
+            batch = asyncio.create_task(client.execute_dql([query] * 64))
+            sibling = asyncio.create_task(client.execute_dql([query]))
+            try:
+                await asyncio.wait_for(asyncio.gather(batch_started.wait(), sibling_started.wait()), timeout=10)
+                assert not batch_canceled.is_set()
+                assert not batch.done() and not sibling.done()
+                batch.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(batch, timeout=10)
+                try:
+                    await asyncio.wait_for(batch_canceled.wait(), timeout=10)
+                except TimeoutError:
+                    pytest.fail("The client task was canceled but the server still holds the 64-item RPC")
+                (item,) = await asyncio.wait_for(sibling, timeout=10)
+                assert ids(item) == [[1007]]
+            finally:
+                for task in (batch, sibling):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(batch, sibling, return_exceptions=True)
+    finally:
+        await server.stop(None)
+
+
 def connect(client_type=MilvusClient, db="default"):
     uri, token = TestMilvusClientV2Base._connection_params()
     # The event loop for an async test closes after its fixture. Release its channel there.
@@ -668,7 +739,10 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         2. Compare every group with the requested key, including duplicate keys and the empty slot.
         """
         for length, concurrency in [(1, 1), (2, 1), (17, 4), (128, 2**32 - 1)]:
-            keys = [(i * 13) % 17 for i in range(length)]
+            # 13 is coprime to the 256 fixture keys. Only the intentional duplicate may replay.
+            keys = [(i * 13) % 256 for i in range(length)]
+            if length > 2:
+                keys[-1] = keys[0]
             keys[length // 2] = -1
             batch = [search(docs, filter=f"id == {1000 + key}") for key in keys]
             out = await execute(api, batch, max_concurrency=concurrency)
@@ -677,8 +751,8 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
     @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.asyncio
     async def test_concurrent_reuse_and_cancellation(self, docs):
-        """S09. Isolate cancellation on an established async client.
-        1. Cancel a long batch while a second batch and an ordinary search share its client.
+        """S09. Isolate early task cancellation on an established async client.
+        1. Schedule a long batch, a sibling and an ordinary search together, then cancel the first task.
         2. Require both siblings and a retry to return the expected IDs with unchanged input parameters.
         """
         client = connect(AsyncMilvusClient)
@@ -770,23 +844,33 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
         name = cf.gen_unique_str("execute_dql_session")
         for client, start in [(main, 1000), (other, 2000)]:
             create_target(request, client, name, start, sealed=False)
-        session = api.session("execute-dql-test")
-        queries = tuple(search(name, db_name=target, consistency_level="Session") for target in (db, None, db))
-        try:
-            results = await execute(session, queries)
-            assert [ids(item) for item in results] == [[[2000, 2001]], [[1000, 1001]], [[2000, 2001]]]
-            a, bad, b = await execute(session, [queries[0], search(name + "_missing"), queries[1]])
-            assert ids(a) == [[2000, 2001]]
-            assert_failed(bad, 100, name + "_missing")
-            assert ids(b) == [[1000, 1001]]
-        finally:
-            closed = session.close()
-            if inspect.isawaitable(closed):
-                await closed
-        with pytest.raises(MilvusException, match="session is closed"):
-            await execute(session, queries)
-        (item,) = await execute(api, [search(name)])
-        assert ids(item) == [[1000, 1001]]
+
+        async def check_session(parent, override, inherited_ids, override_ids):
+            session = parent.session("execute-dql-test")
+            inherited = search(name, consistency_level="Session")
+            explicit = search(name, db_name=override, consistency_level="Session")
+            try:
+                results = await execute(session, (inherited, explicit, inherited))
+                assert [ids(item) for item in results] == [inherited_ids, override_ids, inherited_ids]
+                a, bad, b = await execute(session, [explicit, search(name + "_missing"), inherited])
+                assert ids(a) == override_ids
+                assert_failed(bad, 100, name + "_missing")
+                assert ids(b) == inherited_ids
+            finally:
+                await resolve(session.close())
+            with pytest.raises(MilvusException, match="session is closed"):
+                await execute(session, [inherited])
+            (item,) = await execute(parent, [search(name)])
+            assert ids(item) == inherited_ids
+
+        default_ids, other_ids = [[1000, 1001]], [[2000, 2001]]
+        await check_session(api, db, default_ids, other_ids)
+        # Only a non-default parent distinguishes inherited routing from a fallback to default.
+        if api is main:
+            await check_session(other, "default", other_ids, default_ids)
+        else:
+            async with connect(AsyncMilvusClient, db=db) as parent:
+                await check_session(parent, "default", other_ids, default_ids)
 
     @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.asyncio

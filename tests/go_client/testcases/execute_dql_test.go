@@ -329,14 +329,22 @@ func TestExecuteDQLOrderedResults(t *testing.T) {
 	require.Empty(t, response.Results[3].GetSearch().GetResults().GetIds().GetIntId().GetData())
 
 	t.Run("high concurrency preserves every result", func(t *testing.T) {
-		requests := slices.Repeat(batch.Requests, 5)
+		// Keep the mixed prefix, then give each position a distinct exact IP score.
+		requests := slices.Clone(batch.Requests)
+		for i := 1; i <= 16; i++ {
+			vector := entity.FloatVector{float32(i) / 32, 0}
+			query, err := client.NewSearchOption(name, 1, []entity.Vector{vector}).
+				WithANNSField("vector").WithConsistencyLevel(entity.ClStrong).Request()
+			require.NoError(t, err)
+			requests = append(requests, executeDQLSearchRequests(query)...)
+		}
 		resp, err := service.ExecuteDQL(ctx, &milvuspb.ExecuteDQLRequest{
 			Requests: requests, MaxConcurrency: ^uint32(0),
 		})
-		require.NoError(t, merr.CheckRPCCall(resp, err))
-		require.Len(t, resp.GetResults(), len(requests))
-		for i, item := range resp.Results {
-			want := response.Results[i%len(batch.Requests)]
+		requireExecuteDQLSuccess(t, resp, err, len(requests))
+		for i, item := range resp.Results[:len(batch.Requests)] {
+			want := response.Results[i]
+			require.NotNil(t, item.GetStatus())
 			require.Equal(t, want.GetStatus().GetCode(), item.GetStatus().GetCode(), "item %d", i)
 			if merr.Ok(item.GetStatus()) {
 				require.NotNil(t, item.GetSearch().GetStatus(), "item %d", i)
@@ -345,6 +353,9 @@ func TestExecuteDQLOrderedResults(t *testing.T) {
 			} else {
 				require.Nil(t, item.GetResult(), "item %d", i)
 			}
+		}
+		for i, item := range resp.Results[len(batch.Requests):] {
+			requireExecuteDQLTopOneScore(t, item, []int64{101}, []float32{float32(i+1) / 32})
 		}
 	})
 
@@ -387,6 +398,11 @@ func TestExecuteDQLOrderedResults(t *testing.T) {
 // Each query in the input-isolation fixture has one exact IP match.
 func requireExecuteDQLTopOne(t *testing.T, item *milvuspb.DQLResult, ids ...int64) {
 	t.Helper()
+	requireExecuteDQLTopOneScore(t, item, ids, slices.Repeat([]float32{1}, len(ids)))
+}
+
+func requireExecuteDQLTopOneScore(t *testing.T, item *milvuspb.DQLResult, ids []int64, scores []float32) {
+	t.Helper()
 	require.NotNil(t, item.GetStatus())
 	require.NoError(t, merr.Error(item.GetStatus()))
 	search := item.GetSearch()
@@ -398,7 +414,7 @@ func requireExecuteDQLTopOne(t *testing.T, item *milvuspb.DQLResult, ids ...int6
 	require.EqualValues(t, len(ids), data.GetNumQueries())
 	require.Equal(t, slices.Repeat([]int64{1}, len(ids)), data.GetTopks())
 	require.Equal(t, ids, data.GetIds().GetIntId().GetData())
-	require.Equal(t, slices.Repeat([]float32{1}, len(ids)), data.GetScores())
+	require.Equal(t, scores, data.GetScores())
 }
 
 func requireExecuteDQLSuccess(t *testing.T, response *milvuspb.ExecuteDQLResponse, err error, count int) {

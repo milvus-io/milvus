@@ -518,7 +518,7 @@ class TestSearchInvalidShared(TestMilvusClientV2Base):
     def test_search_param_invalid_metric_type(self, invalid_metric):
         """Reject an invalid metric on the shared COSINE collection.
         1. Search with each unsupported metric value.
-        2. Expect error 1100 with the message "metric type not match".
+        2. Check error 1100 and the expected and actual metrics, including JSON-encoded mappings.
         """
         client = self._client(alias=self.shared_alias)
         log.info("test_search_param_invalid_metric_type: searching with invalid metric_type")
@@ -532,6 +532,17 @@ class TestSearchInvalidShared(TestMilvusClientV2Base):
             check_items={"err_code": 1100, "err_msg": "metric type not match"},
         )
         assert error.code == 1100, error.message
+        _, separator, actual = error.message.partition("[expected=COSINE][actual=")
+        assert separator and actual.endswith("]"), error.message
+        if isinstance(invalid_metric, dict):
+            # JSON object keys are strings and whitespace can vary by serializer.
+            try:
+                actual_metric = json.loads(actual[:-1])
+            except json.JSONDecodeError:
+                pytest.fail(f"Expected a JSON metric for {invalid_metric!r}, got {error.message}")
+            assert actual_metric == {str(k): v for k, v in invalid_metric.items()}
+        else:
+            assert actual[:-1] == str(invalid_metric), error.message
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_search_param_metric_type_not_match(self):
