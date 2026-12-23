@@ -31,6 +31,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -39,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
@@ -826,6 +828,7 @@ func TestExecuteReshardPlanKeepsManifestDeterministic(t *testing.T) {
 	require.Equal(t, int64(1), recorder.publishCalled.Load())
 	require.Len(t, recorder.published, 1)
 	manifest := recorder.published[0]
+	require.Equal(t, req.GetRunId(), manifest.GetRunId())
 
 	// A one-byte target forces one indivisible row per fragment.
 	require.Len(t, manifest.GetFragments(), 10)
@@ -857,6 +860,37 @@ func TestExecuteReshardPlanKeepsManifestDeterministic(t *testing.T) {
 	}
 	require.Equal(t, logicalBefore+float64(logicalBytesTotal), testutil.ToFloat64(logical))
 	require.Equal(t, routeBefore+1, histogramSampleCount(t, route))
+}
+
+// TestExecuteReshardPlanEmptyInputPublishesNonEmptyManifest pins the end-to-end
+// zero-row reshard path (such as a backup segment whose rows were all deleted):
+// executeReshardPlan writes a non-empty manifest carrying run_id and zero fragments.
+func TestExecuteReshardPlanEmptyInputPublishesNonEmptyManifest(t *testing.T) {
+	initReshardPipelineParams(t)
+	fix := newReshardPipelineFixture()
+	plan := fix.plan([]*internalpb.ImportFile{fix.source(1)}, 1024)
+	req := fix.request(plan, 1)
+	req.ReadBasisBytes = 1024
+
+	emptyBatch := &storage.InsertData{Data: map[int64]storage.FieldData{}}
+	readerMock := mockey.Mock(newReshardSourceReader).To(
+		func(_ context.Context, _ storage.ChunkManager, _ *schemapb.CollectionSchema, _ *internalpb.ImportFile, _ importutilv2.Options, _ int64, _ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext) (importutilv2.Reader, error) {
+			return &scriptReader{batches: []*storage.InsertData{emptyBatch}, size: 100}, nil
+		}).Build()
+	defer readerMock.UnPatch()
+
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	require.NoError(t, executeReshardPlan(context.Background(), cm, req, plan, nil, nil, NewMetrics(1), nil, 0))
+
+	manifestPath := path.Join(cm.RootPath(), metautil.BuildImportReshardResultPath(req.GetJobId(), req.GetTaskId(), req.GetRunId()))
+	payload, err := cm.Read(context.Background(), manifestPath)
+	require.NoError(t, err)
+	require.NotEmpty(t, payload)
+
+	manifest := &importv3pb.ReshardManifest{}
+	require.NoError(t, proto.Unmarshal(payload, manifest))
+	require.Empty(t, manifest.GetFragments())
+	require.Equal(t, req.GetRunId(), manifest.GetRunId())
 }
 
 func TestExecuteReshardPlanFlushErrorFailsRun(t *testing.T) {
