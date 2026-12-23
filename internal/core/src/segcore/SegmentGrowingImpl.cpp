@@ -1696,10 +1696,16 @@ SegmentGrowingImpl::EstimateSegmentResourceUsage(const Schema& schema) const {
         segcore_config_.get_dense_vector_intermin_index_type() ==
         knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC;
 
-    auto get_variable_field_avg_size = [this](FieldId field_id) {
+    auto get_variable_field_bytes = [this, num_rows](FieldId field_id) {
         std::shared_lock lck(mutex_);
-        auto it = variable_fields_avg_size_.find(field_id);
-        return it == variable_fields_avg_size_.end() ? 0 : it->second.second;
+        const auto stats = GetVariableFieldStatsUnlocked(field_id);
+        if (stats.rows <= num_rows) {
+            return stats.total_bytes;
+        }
+        // Inserts can update the counters before their rows become visible.
+        // Scale once, without rounding a mostly NULL field down to 0 B/row.
+        return static_cast<int64_t>(static_cast<__int128>(stats.total_bytes) *
+                                    num_rows / stats.rows);
     };
 
     for (const auto& [field_id, field_meta] : schema.get_fields()) {
@@ -1714,7 +1720,7 @@ SegmentGrowingImpl::EstimateSegmentResourceUsage(const Schema& schema) const {
             // Calculate raw vector size
             // Note: get_dim() cannot be called on sparse vectors, so handle that case separately
             if (data_type == DataType::VECTOR_SPARSE_U32_F32) {
-                field_bytes = num_rows * get_variable_field_avg_size(field_id);
+                field_bytes = get_variable_field_bytes(field_id);
             } else {
                 int64_t dim = field_meta.get_dim();
                 switch (data_type) {
@@ -1799,21 +1805,11 @@ SegmentGrowingImpl::EstimateSegmentResourceUsage(const Schema& schema) const {
                     break;
                 case DataType::VARCHAR:
                 case DataType::TEXT:
-                case DataType::GEOMETRY: {
-                    auto avg_size = get_variable_field_avg_size(field_id);
-                    field_bytes = num_rows * avg_size;
+                case DataType::GEOMETRY:
+                case DataType::JSON:
+                case DataType::ARRAY:
+                    field_bytes = get_variable_field_bytes(field_id);
                     break;
-                }
-                case DataType::JSON: {
-                    auto avg_size = get_variable_field_avg_size(field_id);
-                    field_bytes = num_rows * avg_size;
-                    break;
-                }
-                case DataType::ARRAY: {
-                    auto avg_size = get_variable_field_avg_size(field_id);
-                    field_bytes = num_rows * avg_size;
-                    break;
-                }
                 default:
                     break;
             }
@@ -5212,13 +5208,29 @@ SegmentGrowingImpl::fill_empty_field(const FieldMeta& field_meta,
                            ? std::min(usage.RecordedEnd(), total_row_num)
                            : total_row_num;
     }
+    // Manifest logical sizes can already cover an absent column. For a
+    // variable-length field, track the rows counted in its payload stats.
+    // Load owns the segment and Reopen excludes inserts, so this field has
+    // only the prefix counted by a previous backfill attempt.
+    int64_t stats_end = total_row_num;
+    if (IsVariableDataType(field_meta.get_data_type())) {
+        std::shared_lock lock(mutex_);
+        stats_end = std::min(GetVariableFieldStatsUnlocked(field_id).rows,
+                             total_row_num);
+    }
     const auto visible_end = std::min(get_row_count(), total_row_num);
-    for (auto end : {std::min(recorded_end, visible_end),
-                     std::max(recorded_end, visible_end),
-                     total_row_num}) {
+    // A retry may rewrite the prefix from zero after more rows arrived.
+    // Split at each boundary so only the new suffix contributes to stats.
+    int64_t ends[] = {recorded_end, visible_end, stats_end, total_row_num};
+    std::sort(std::begin(ends), std::end(ends));
+    for (auto end : ends) {
         if (filled < end) {
-            FillEmptyFieldRange(
-                field_meta, filled, end, total_row_num, filled >= recorded_end);
+            FillEmptyFieldRange(field_meta,
+                                filled,
+                                end,
+                                total_row_num,
+                                filled >= recorded_end,
+                                filled >= stats_end);
             filled = end;
         }
     }
@@ -5233,10 +5245,12 @@ SegmentGrowingImpl::FillEmptyFieldRange(const FieldMeta& field_meta,
                                         int64_t filled,
                                         int64_t total_row_num,
                                         int64_t backfill_end,
-                                        bool record_size) {
+                                        bool record_size,
+                                        bool record_stats) {
     const auto field_id = field_meta.get_id();
     auto* column = insert_record_.get_data_base(field_id);
     const auto missing = total_row_num - filled;
+    int64_t field_bytes = 0;
     if (field_meta.get_data_type() == DataType::TEXT) {
         auto* spillover = GetTextLobSpillover(field_id);
         AssertInfo(spillover != nullptr,
@@ -5256,6 +5270,7 @@ SegmentGrowingImpl::FillEmptyFieldRange(const FieldMeta& field_meta,
         const std::string value =
             has_default ? field_meta.default_value()->string_data()
                         : std::string();
+        field_bytes = missing * static_cast<int64_t>(value.size());
         const auto batch_rows = std::min<int64_t>(
             segcore_config_.get_chunk_rows(), kTextLobIndexBuildBatchSize);
         AssertInfo(batch_rows > 0, "TEXT backfill batch size must be positive");
@@ -5343,6 +5358,10 @@ SegmentGrowingImpl::FillEmptyFieldRange(const FieldMeta& field_meta,
             // growing segment.
             data = bulk_subscript_not_exist_field(field_meta, missing);
         }
+        if (record_stats) {
+            field_bytes =
+                GetRawDataSizeOfDataArray(data.get(), field_meta, missing);
+        }
         FieldLogicalUsage::Ranges measurement;
         if (record_size) {
             measurement.emplace(
@@ -5399,6 +5418,11 @@ SegmentGrowingImpl::FillEmptyFieldRange(const FieldMeta& field_meta,
                 usage.PublishThrough(get_row_count());
             }
         }
+    }
+    if (record_stats) {
+        // NULL rows count toward the average even when their payload is empty.
+        set_field_avg_size(field_meta, missing, field_bytes);
+        stats_.mem_size += field_bytes;
     }
 }
 
