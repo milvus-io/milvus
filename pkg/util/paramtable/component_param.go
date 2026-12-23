@@ -7179,6 +7179,11 @@ type dataCoordConfig struct {
 	GCRemoveConcurrent                     ParamItem `refreshable:"false"`
 	GCScanIntervalInHour                   ParamItem `refreshable:"false"`
 	GCSlowDownCPUUsageThreshold            ParamItem `refreshable:"false"`
+	SnapshotInlineV3MetadataEnabled        ParamItem `refreshable:"true"`
+	SnapshotEnableSmallSnapshotOptimize    ParamItem `refreshable:"true"`
+	SnapshotSmallSnapshotMaxBytes          ParamItem `refreshable:"true"`
+	SnapshotSmallSnapshotMaxTotalBytes     ParamItem `refreshable:"true"`
+	SnapshotMaterializeOnDescribe          ParamItem `refreshable:"true"`
 	SnapshotPendingTimeout                 ParamItem `refreshable:"true"`
 	SnapshotRefIndexLoadInterval           ParamItem `refreshable:"true"`
 	SnapshotRefIndexLoadTimeout            ParamItem `refreshable:"true"`
@@ -8438,6 +8443,65 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		Export: false,
 	}
 	p.GCRemoveConcurrent.Init(base.mgr)
+
+	p.SnapshotInlineV3MetadataEnabled = ParamItem{
+		Key:          "dataCoord.snapshot.inlineV3MetadataEnabled",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Doc:          "Inline eligible StorageV3 segment metadata in snapshot metadata.json when dataCoord.index.writeSegmentIndexToManifest is enabled. Enable only after upgrading all snapshot readers.",
+		Export:       true,
+	}
+	p.SnapshotInlineV3MetadataEnabled.Init(base.mgr)
+
+	p.SnapshotEnableSmallSnapshotOptimize = ParamItem{
+		Key:          "dataCoord.snapshot.enableSmallSnapshotOptimize",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Doc:          "Store eligible small snapshot metadata payloads in MetaKV instead of object storage. Enable only after all DataCoord nodes support MetaKV snapshot reads.",
+		Export:       true,
+	}
+	p.SnapshotEnableSmallSnapshotOptimize.Init(base.mgr)
+
+	p.SnapshotSmallSnapshotMaxBytes = ParamItem{
+		Key:          "dataCoord.snapshot.smallSnapshotMaxBytes",
+		Version:      "3.1.0",
+		DefaultValue: "524288",
+		Doc:          "Maximum serialized snapshot payload size, in bytes, eligible for MetaKV storage. Defaults to 512 KiB.",
+		Formatter: func(value string) string {
+			parsed, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || parsed < 0 {
+				return "524288"
+			}
+			return strconv.FormatInt(parsed, 10)
+		},
+		Export: true,
+	}
+	p.SnapshotSmallSnapshotMaxBytes.Init(base.mgr)
+
+	p.SnapshotSmallSnapshotMaxTotalBytes = ParamItem{
+		Key:          "dataCoord.snapshot.smallSnapshotMaxTotalBytes",
+		Version:      "3.1.0",
+		DefaultValue: "0",
+		Doc:          "Logical byte budget for MetaKV snapshot payloads. Zero means unlimited; negative, invalid, or overflowing values are treated as zero.",
+		Formatter: func(value string) string {
+			parsed, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || parsed < 0 {
+				return "0"
+			}
+			return strconv.FormatInt(parsed, 10)
+		},
+		Export: true,
+	}
+	p.SnapshotSmallSnapshotMaxTotalBytes.Init(base.mgr)
+
+	p.SnapshotMaterializeOnDescribe = ParamItem{
+		Key:          "dataCoord.snapshot.materializeOnDescribe",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Doc:          "Publish a read-only object-storage copy when DescribeSnapshot requests a materialized location while keeping MetaKV authoritative.",
+		Export:       true,
+	}
+	p.SnapshotMaterializeOnDescribe.Init(base.mgr)
 
 	p.SnapshotPendingTimeout = ParamItem{
 		Key:          "dataCoord.snapshot.pendingTimeout",
@@ -10391,6 +10455,10 @@ type streamingConfig struct {
 	SummaryCacheBytesPerPChannel    ParamItem `refreshable:"false"`
 
 	// recovery configuration.
+	WALReplicaReadAheadBufferMemoryCapacity  ParamItem `refreshable:"false"`
+	WALReplicaReadAheadBufferDiskCapacity    ParamItem `refreshable:"false"`
+	WALReplicaReadAheadBufferDiskSegmentSize ParamItem `refreshable:"false"`
+
 	WALRecoveryPersistInterval           ParamItem `refreshable:"true"`
 	WALRecoveryMaxDirtyMessage           ParamItem `refreshable:"true"`
 	WALRecoveryGracefulCloseTimeout      ParamItem `refreshable:"true"`
@@ -10970,6 +11038,27 @@ If the binary size of l0 segment is greater than this size, it will be flushed.`
 		Export:       true,
 	}
 	p.SummaryCacheBytesPerPChannel.Init(base.mgr)
+
+	p.WALReplicaReadAheadBufferMemoryCapacity = ParamItem{
+		Key:     "streaming.walReplica.readAheadBuffer.memoryCapacity",
+		Version: "3.1.0", DefaultValue: "64MB", Export: true,
+		Doc: "Memory budget per read-only WAL replica for assembled messages.",
+	}
+	p.WALReplicaReadAheadBufferMemoryCapacity.Init(base.mgr)
+
+	p.WALReplicaReadAheadBufferDiskCapacity = ParamItem{
+		Key:     "streaming.walReplica.readAheadBuffer.diskCapacity",
+		Version: "3.1.0", DefaultValue: "16GB", Export: true,
+		Doc: "Local spill budget shared by all read-only WAL replicas on this node. Zero disables disk spill.",
+	}
+	p.WALReplicaReadAheadBufferDiskCapacity.Init(base.mgr)
+
+	p.WALReplicaReadAheadBufferDiskSegmentSize = ParamItem{
+		Key:     "streaming.walReplica.readAheadBuffer.diskSegmentSize",
+		Version: "3.1.0", DefaultValue: "64MB", Export: true,
+		Doc: "Target size of each local WAL replica spill file.",
+	}
+	p.WALReplicaReadAheadBufferDiskSegmentSize.Init(base.mgr)
 
 	p.WALRecoveryPersistInterval = ParamItem{
 		Key:     "streaming.walRecovery.persistInterval",

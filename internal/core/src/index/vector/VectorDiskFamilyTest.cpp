@@ -121,13 +121,13 @@ class SerializationTestNode : public knowhere::IndexNode {
     knowhere::Status
     Deserialize(const knowhere::BinarySet&,
                 std::shared_ptr<knowhere::Config>,
-                milvus::OpContext*) override {
+                milvus::OpContext* = nullptr) override {
         throw std::logic_error("unexpected Deserialize");
     }
     knowhere::Status
     DeserializeFromFile(const std::string&,
                         std::shared_ptr<knowhere::Config>,
-                        milvus::OpContext*) override {
+                        milvus::OpContext* = nullptr) override {
         throw std::logic_error("unexpected DeserializeFromFile");
     }
     std::unique_ptr<knowhere::BaseConfig>

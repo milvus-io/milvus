@@ -284,49 +284,67 @@ func (r *snapshotReader) visitSnapshotSegments(
 		placeholders[i] = &datapb.SegmentDescription{SegmentId: id}
 	}
 	var mappings []*datapb.StorageV2SegmentManifest
+	mappingByID := make(map[int64]*datapb.StorageV2SegmentManifest, len(snapshot.StorageManifests))
 	for _, mapping := range snapshot.StorageManifests {
-		if selected[mapping.GetSegmentId()] {
+		if mapping.GetSegmentMeta() != nil || selected[mapping.GetSegmentId()] {
 			mappings = append(mappings, mapping)
+			mappingByID[mapping.GetSegmentId()] = mapping
 		}
 	}
-	if err := format.ApplyStorageManifestPaths(mappings, placeholders); err != nil {
+	segments, err := format.ApplyStorageManifestEntries(mappings, snapshot.Collection.GetVirtualChannelNames(), placeholders)
+	if err != nil {
 		return err
+	}
+	for _, segment := range segments[len(placeholders):] {
+		if len(allowed) > 0 && !allowed[segment.GetSegmentId()] {
+			return merr.WrapErrDataIntegrityMsg("unexpected shard segment %d", segment.GetSegmentId())
+		}
 	}
 	group, workCtx := errgroup.WithContext(ctx)
 	group.SetLimit(cap(r.manifestReadPermits))
-	for i, manifest := range snapshot.ManifestPaths {
+	for i, segment := range segments {
 		if workCtx.Err() != nil {
 			break
 		}
 		group.Go(func() error {
-			select {
-			case r.manifestReadPermits <- struct{}{}:
-			case <-workCtx.Done():
-				return workCtx.Err()
-			}
-			segment, err := r.readSegmentManifest(workCtx, manifest, int(snapshot.ManifestFormatVersion))
-			<-r.manifestReadPermits
-			if err != nil {
-				return err
-			}
-			if segment.GetSegmentId() != placeholders[i].GetSegmentId() {
-				return merr.WrapErrDataIntegrityMsg("snapshot manifest identity does not match segment %d", placeholders[i].GetSegmentId())
-			}
 			one := *snapshot
-			one.ManifestPaths = []string{manifest}
-			one.Segments = []*datapb.SegmentDescription{segment}
-			if rebase {
-				origLoc := one.originalLocation
-				if origLoc == "" {
-					origLoc = one.SnapshotInfo.GetS3Location()
+			one.ManifestPaths = nil
+			one.StorageManifests = nil
+			if mapping := mappingByID[segment.GetSegmentId()]; mapping != nil {
+				one.StorageManifests = []*datapb.StorageV2SegmentManifest{mapping}
+			}
+			if i < len(snapshot.ManifestPaths) {
+				manifest := snapshot.ManifestPaths[i]
+				select {
+				case r.manifestReadPermits <- struct{}{}:
+				case <-workCtx.Done():
+					return workCtx.Err()
 				}
-				if err := format.RebaseSelfContainedSnapshotSegments(one.Segments, oldRoot, newRoot, origLoc); err != nil {
+				decoded, err := r.readSegmentManifest(workCtx, manifest, int(snapshot.ManifestFormatVersion))
+				<-r.manifestReadPermits
+				if err != nil {
 					return err
 				}
+				if decoded.GetSegmentId() != segment.GetSegmentId() {
+					return merr.WrapErrDataIntegrityMsg("snapshot manifest identity does not match segment %d", segment.GetSegmentId())
+				}
+				one.ManifestPaths = []string{manifest}
+				one.Segments = []*datapb.SegmentDescription{decoded}
+				if rebase {
+					origLoc := one.originalLocation
+					if origLoc == "" {
+						origLoc = one.SnapshotInfo.GetS3Location()
+					}
+					if err := format.RebaseSelfContainedSnapshotSegments(one.Segments, oldRoot, newRoot, origLoc); err != nil {
+						return err
+					}
+				}
+				if nativePath := segment.GetManifestPath(); nativePath != "" {
+					decoded.ManifestPath = nativePath
+				}
+				segment = decoded
 			}
-			if nativePath := placeholders[i].GetManifestPath(); nativePath != "" {
-				segment.ManifestPath = nativePath
-			}
+			one.Segments = []*datapb.SegmentDescription{segment}
 			if err := format.CheckSegmentSnapshotPaths(segment, format.ValidateSnapshotPathReference, format.ValidateSnapshotPathReference); err != nil {
 				return err
 			}

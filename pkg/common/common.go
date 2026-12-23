@@ -141,9 +141,12 @@ const (
 	//   Creation, restore and build dispatch require a resolved scalar version
 	//   >= 6. An older build worker rejects element-nullable ARRAY input with
 	//   NotImplemented so the task is retried until an upgraded worker runs it.
+	// Version 7 enables partial loading of globally sorted STL_SORT.
+	// Keep new builds at version 6 by default until cold-query and synchronous
+	// warmup costs are evaluated.
 	MinimalScalarIndexEngineVersion = int32(0)
 	CurrentScalarIndexEngineVersion = int32(6)
-	MaximumScalarIndexEngineVersion = int32(6)
+	MaximumScalarIndexEngineVersion = int32(7)
 
 	// MinScalarIndexVersionForJsonPathMultiType is the minimum scalar index
 	// engine version that supports STL_SORT / BITMAP / HYBRID on JSON fields.

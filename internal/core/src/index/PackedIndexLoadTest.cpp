@@ -20,6 +20,7 @@
 #include "folly/coro/BlockingWait.h"
 #include "index/PackedIndexLoad.h"
 #include <thread>
+#include <utility>
 
 #include <gtest/gtest.h>
 #include <cstdlib>
@@ -751,6 +752,7 @@ TEST(ScalarIndexV3AsyncTest, CancelledPayloadDrainsAndPreparedLoaderRetries) {
 TEST(ScalarIndexV3LoadTest, SyncSlicesPreserveUrgentPriorityAndSequence) {
     TestArtifactData artifact;
     artifact.entries["data"] = {42};
+    artifact.entries["next"] = {43};
     auto input = std::make_shared<storage::RemoteInputStream>(
         std::make_shared<arrow::io::BufferReader>(
             MakePackedArtifactBuffer(artifact)));
@@ -761,8 +763,11 @@ TEST(ScalarIndexV3LoadTest, SyncSlicesPreserveUrgentPriorityAndSequence) {
     auto restore = folly::makeGuard([&] { budget.SetCapacitySlots(slots); });
     budget.SetCapacitySlots(1);
 
-    for (bool worker_writes : {false, true}) {
+    for (const auto& [worker_writes, coalesce] : {std::pair{false, false},
+                                                  std::pair{true, false},
+                                                  std::pair{true, true}}) {
         SCOPED_TRACE(worker_writes);
+        SCOPED_TRACE(coalesce);
         OpContext context;
         context.runtime_load_priority = LoadSchedulingPriority::Urgent;
         auto running = folly::coro::blockingWait(
@@ -774,11 +779,17 @@ TEST(ScalarIndexV3LoadTest, SyncSlicesPreserveUrgentPriorityAndSequence) {
                                          {},
                                          context.sequence_id + 1);
         uint8_t value = 0;
+        uint8_t next = 0;
         auto plan = [&](const auto&, const auto&, const auto&) {
             IndexLoadPlan result;
             result.worker_writes = worker_writes;
             result.entries.push_back(
                 {"data", storage::MemoryEntryTarget{nullptr, &value, 1}});
+            if (coalesce) {
+                result.coalesce = true;
+                result.entries.push_back(
+                    {"next", storage::MemoryEntryTarget{nullptr, &next, 1}});
+            }
             return result;
         };
         auto finish = +[](IndexLoadPlan&, const storage::LoadOptions&) {
@@ -803,6 +814,9 @@ TEST(ScalarIndexV3LoadTest, SyncSlicesPreserveUrgentPriorityAndSequence) {
         }
         std::move(read).get();
         EXPECT_EQ(value, 42);
+        if (coalesce) {
+            EXPECT_EQ(next, 43);
+        }
         if (!overtaken) {
             folly::coro::blockingWait(std::move(later)).Release();
         }

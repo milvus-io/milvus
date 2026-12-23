@@ -126,10 +126,11 @@ Legacy batch readers still select a High or Low worker pool, while admission
 keeps all three priority classes and the operation sequence.
 
 Synchronous packed index readers snapshot the operation's priority and sequence
-for slice admission. Only worker selection maps Urgent to High. Ordered streams
-use nonblocking refill while holding earlier slices and pass the sequence when
-they need to queue. Vector loaders pass the child context to Knowhere for the
-duration of native deserialization.
+for both individual slices and coalesced reads of adjacent entries. Only worker
+selection maps Urgent to High. Ordered streams use nonblocking refill while
+holding earlier slices and pass the sequence when they need to queue. Vector
+loaders pass the child context to Knowhere for the duration of native
+deserialization.
 
 Weight updates are serialized, but the separate queues do not switch atomically.
 The snapshot lock is released before taking any pool-owner lock; creation reads

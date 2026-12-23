@@ -34,6 +34,7 @@
 #include <utility>
 #include <vector>
 
+#include "folly/OperationCancelled.h"
 #include "folly/coro/AsyncScope.h"
 #include "folly/coro/Task.h"
 #include "folly/coro/WithCancellation.h"
@@ -42,6 +43,7 @@
 #include "storage/EntryStreamUtils.h"
 #include "storage/IndexEntryFormat.h"
 #include "storage/IndexEntryTarget.h"
+#include "storage/IndexEntryReader.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/PluginLoader.h"
 
@@ -503,7 +505,174 @@ NextRoundRobinSlice(const std::vector<std::shared_ptr<EntryState>>& states,
     return std::nullopt;
 }
 
+// The packed directory is authoritative. Never widen a read across a gap,
+// an encrypted slice, or an entry that was pruned by the caller.
+folly::coro::Task<bool>
+TryReadContiguous(InputStream& input,
+                  const IndexEntryDirectory& directory,
+                  const std::vector<EntryLoadPlan>& entries,
+                  proto::common::LoadPriority priority,
+                  folly::CancellationToken token,
+                  bool async,
+                  LoadSchedulingPriority admission_priority,
+                  uint64_t sequence_id) {
+    struct Piece {
+        uint64_t offset;
+        const EntryMeta* source;
+        const EntryLoadPlan* plan;
+        size_t destination;
+    };
+    std::vector<Piece> pieces;
+    size_t bytes = 0;
+    size_t largest_file = 0;
+    for (const auto& entry : entries) {
+        const auto& meta = directory.At(entry.name);
+        const auto* plain = std::get_if<PlainEntrySource>(&meta.source);
+        if (!plain || meta.plaintext_size > DefaultStreamSliceSize() - bytes) {
+            co_return false;
+        }
+        if (const auto* file = std::get_if<FileEntryTarget>(&entry.target)) {
+            if (!file->staging || file->offset != 0 ||
+                file->staging->file_size != meta.plaintext_size ||
+                !file->staging->Prepared()) {
+                co_return false;
+            }
+            largest_file = std::max(largest_file, meta.plaintext_size);
+        }
+        bytes += meta.plaintext_size;
+        pieces.push_back({plain->remote_offset, &meta, &entry, 0});
+    }
+    if (pieces.size() < 2 || !bytes) {
+        co_return false;
+    }
+    std::sort(pieces.begin(), pieces.end(), [](const auto& a, const auto& b) {
+        return std::tie(a.offset, a.source->plaintext_size) <
+               std::tie(b.offset, b.source->plaintext_size);
+    });
+    // A JSON sidecar or noncanonical entry order can introduce gaps.
+    // Scatter from one compact buffer without fetching the skipped bytes.
+    size_t destination = 0;
+    for (auto& piece : pieces) {
+        piece.destination = destination;
+        destination += piece.source->plaintext_size;
+    }
+    ValidatePlan(directory, entries);
+    cachinglayer::LoadAdmissionLease lease;
+    try {
+        lease = co_await cachinglayer::LoadAdmissionController::GetInstance()
+                    .AcquireAsync({bytes + largest_file, 1},
+                                  admission_priority,
+                                  token,
+                                  sequence_id);
+    } catch (const folly::OperationCancelled&) {
+        ThrowInfo(FollyCancel, "packed range admission cancelled");
+    }
+    ThrowIfCancelled(token, "read adjacent index entries");
+    std::vector<uint8_t> buffer(bytes);
+    for (size_t i = 0; i < pieces.size();) {
+        const auto& first = pieces[i++];
+        size_t length = first.source->plaintext_size;
+        while (i < pieces.size() && pieces[i].offset == first.offset + length) {
+            length += pieces[i++].source->plaintext_size;
+        }
+        if (length == 0) {
+            continue;
+        }
+        auto* dest = buffer.data() + first.destination;
+        if (async) {
+            co_await ReadInputStreamExactlyAsync(
+                input, first.offset, dest, length, token);
+        } else {
+            auto read =
+                folly::via(&ThreadPools::GetExecutor(PriorityForLoad(priority)),
+                           [&] {
+                               ThrowIfCancelled(token,
+                                                "read adjacent index entries");
+                               return input.ReadAt(dest, first.offset, length);
+                           })
+                    .semi();
+            const auto actual = co_await folly::coro::co_withCancellation(
+                folly::CancellationToken{}, std::move(read));
+            if (actual != length) {
+                ThrowInfo(FileReadFailed,
+                          "short packed range read: expected {}, got {}",
+                          length,
+                          actual);
+            }
+        }
+    }
+    for (const auto& piece : pieces) {
+        ThrowIfCancelled(token, "verify adjacent index entries");
+        const auto* data = buffer.data() + piece.destination;
+        const auto size = piece.source->plaintext_size;
+        if (Crc32cValue(data, size) != piece.source->expected_crc) {
+            ThrowInfo(DataFormatBroken,
+                      "CRC-32C mismatch for packed entry '{}'",
+                      piece.plan->name);
+        }
+        if (const auto* memory =
+                std::get_if<MemoryEntryTarget>(&piece.plan->target);
+            memory && size) {
+            std::memcpy(memory->data, data, size);
+        }
+    }
+    if (largest_file) {
+        auto write_files = [&] {
+            for (const auto& piece : pieces) {
+                if (const auto* file =
+                        std::get_if<FileEntryTarget>(&piece.plan->target)) {
+                    ThrowIfCancelled(token, "write adjacent index entries");
+                    file->staging->WriteAt(0,
+                                           buffer.data() + piece.destination,
+                                           piece.source->plaintext_size);
+                    file->staging->Finish();
+                }
+            }
+        };
+        if (async) {
+            co_await RunLocalFileIOAsync(write_files, priority);
+        } else {
+            write_files();
+        }
+    }
+    co_return true;
+}
+
 }  // namespace
+
+folly::coro::Task<bool>
+IndexEntryReader::TryReadContiguousAsync(
+    const std::vector<EntryLoadPlan>& entries,
+    proto::common::LoadPriority priority,
+    folly::CancellationToken token) const {
+    // Synchronous reads have no bound load executor. Use the same snapshot
+    // as individual slices, including Urgent and the operation sequence.
+    return TryReadContiguous(*input_,
+                             Directory(),
+                             entries,
+                             priority,
+                             std::move(token),
+                             false,
+                             admission_priority_,
+                             sequence_id_);
+}
+
+folly::coro::Task<bool>
+AsyncIndexEntryReader::TryReadContiguousAsync(
+    const std::vector<EntryLoadPlan>& entries,
+    proto::common::LoadPriority priority,
+    folly::CancellationToken token) const {
+    const auto* executor = co_await folly::coro::co_current_executor;
+    co_return co_await TryReadContiguous(
+        *input_,
+        Directory(),
+        entries,
+        priority,
+        std::move(token),
+        true,
+        ResolveLoadSchedulingPriority(executor, priority),
+        GetLoadSequence(executor));
+}
 
 // Keeps failure-cleanup ownership in the caller until every issued slice has
 // drained. Local-file executor tokens only span their individual I/O phase.
