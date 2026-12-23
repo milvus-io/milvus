@@ -18,6 +18,9 @@ type HYBRIDChecker struct {
 var validHYBRIDJSONCastTypes = []string{"BOOL", "DOUBLE", "VARCHAR"}
 
 func (c *HYBRIDChecker) CheckTrain(dataType schemapb.DataType, elementType schemapb.DataType, params map[string]string) error {
+	if err := checkSortBlocks(params); err != nil {
+		return err
+	}
 	if typeutil.IsJSONType(dataType) {
 		castType, exist := params[common.JSONCastTypeKey]
 		if !exist {
