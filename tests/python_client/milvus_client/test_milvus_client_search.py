@@ -522,6 +522,9 @@ class TestSearchInvalidShared(TestMilvusClientV2Base):
         """
         client = self._client(alias=self.shared_alias)
         log.info("test_search_param_invalid_metric_type: searching with invalid metric_type")
+        expected_metric = (
+            {str(k): v for k, v in invalid_metric.items()} if isinstance(invalid_metric, dict) else str(invalid_metric)
+        )
         search_params = {"metric_type": invalid_metric, "params": {"nprobe": 10}}
         error, _ = self.search(
             client, self.collection_name,
@@ -534,15 +537,15 @@ class TestSearchInvalidShared(TestMilvusClientV2Base):
         assert error.code == 1100, error.message
         _, separator, actual = error.message.partition("[expected=COSINE][actual=")
         assert separator and actual.endswith("]"), error.message
-        if isinstance(invalid_metric, dict):
+        if isinstance(expected_metric, dict):
             # JSON object keys are strings and whitespace can vary by serializer.
             try:
                 actual_metric = json.loads(actual[:-1])
             except json.JSONDecodeError:
                 pytest.fail(f"Expected a JSON metric for {invalid_metric!r}, got {error.message}")
-            assert actual_metric == {str(k): v for k, v in invalid_metric.items()}
+            assert actual_metric == expected_metric
         else:
-            assert actual[:-1] == str(invalid_metric), error.message
+            assert actual[:-1] == expected_metric, error.message
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_search_param_metric_type_not_match(self):

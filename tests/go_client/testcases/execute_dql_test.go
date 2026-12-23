@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/client/v3/column"
@@ -211,12 +212,11 @@ func TestExecuteDQLListAndCancel(t *testing.T) {
 			again, err := service.CancelRequests(ctx, &milvuspb.CancelRequestsRequest{RequestIds: []string{batch.GetRequestId()}})
 			require.NoError(t, merr.CheckRPCCall(again, err))
 			require.Equal(t, []string{batch.GetRequestId()}, again.GetNotFound())
-			recovery, err := service.ExecuteDQL(ctx, &milvuspb.ExecuteDQLRequest{Requests: executeDQLSearchRequests(ready)})
-			require.NoError(t, merr.CheckRPCCall(recovery, err))
-			require.Len(t, recovery.GetResults(), 1)
-			require.NoError(t, merr.Error(recovery.Results[0].GetStatus()))
-			require.NotNil(t, recovery.Results[0].GetSearch().GetStatus())
-			require.NoError(t, merr.Error(recovery.Results[0].GetSearch().GetStatus()))
+			recoveryRequest := proto.CloneOf(ready)
+			recoveryRequest.ConsistencyLevel = commonpb.ConsistencyLevel_Strong
+			recovery, err := service.ExecuteDQL(ctx, &milvuspb.ExecuteDQLRequest{Requests: executeDQLSearchRequests(recoveryRequest)})
+			requireExecuteDQLSuccess(t, recovery, err, 1)
+			requireExecuteDQLTopOne(t, recovery.Results[0], 1)
 			t.Logf("MULTISEARCH_CANCEL transport=%s code=3002 task_count=%d recovered=true", transport, len(batch.GetTaskIds()))
 		})
 	}
@@ -303,21 +303,16 @@ func TestExecuteDQLOrderedResults(t *testing.T) {
 		MaxConcurrency: 2,
 	}
 	response, err := service.ExecuteDQL(ctx, batch)
-	require.NoError(t, merr.CheckRPCCall(response, err))
-	require.Len(t, response.GetResults(), 4)
+	requireExecuteDQLSuccess(t, response, err, 4)
 
 	for _, i := range []int{0, 2, 3} {
 		ordinary, err := service.Search(ctx, batch.Requests[i].GetSearch())
 		require.NoError(t, merr.CheckRPCCall(ordinary, err))
 		item := response.Results[i]
-		require.NotNil(t, item)
-		require.NotNil(t, item.GetStatus())
-		require.NoError(t, merr.Error(item.GetStatus()))
-		require.NotNil(t, item.GetSearch().GetStatus())
-		require.NoError(t, merr.Error(item.GetSearch().GetStatus()))
+		data := requireExecuteDQLSearchData(t, item)
 		require.Equal(t, ordinary.GetCollectionName(), item.GetSearch().GetCollectionName())
-		require.True(t, proto.Equal(ordinary.GetResults(), item.GetSearch().GetResults()), "item %d differs from Search", i)
-		require.EqualValues(t, 2, item.GetSearch().GetResults().GetNumQueries())
+		require.True(t, proto.Equal(ordinary.GetResults(), data), "item %d differs from Search", i)
+		require.EqualValues(t, 2, data.GetNumQueries())
 	}
 	require.Equal(t, []int64{2, 2}, response.Results[0].GetSearch().GetResults().GetTopks())
 	require.Equal(t, int64(101), response.Results[0].GetSearch().GetResults().GetIds().GetIntId().GetData()[0])
@@ -364,17 +359,17 @@ func TestExecuteDQLOrderedResults(t *testing.T) {
 		resp, err := service.ExecuteDQL(missingDB, &milvuspb.ExecuteDQLRequest{
 			Requests: executeDQLSearchRequests(explicit),
 		})
-		require.NoError(t, merr.CheckRPCCall(resp, err))
-		require.Len(t, resp.GetResults(), 1)
-		require.NoError(t, merr.Error(resp.Results[0].GetStatus()))
+		requireExecuteDQLSuccess(t, resp, err, 1)
+		data := requireExecuteDQLSearchData(t, resp.Results[0])
+		require.True(t, proto.Equal(response.Results[2].GetSearch().GetResults(), data), "explicit default database result changed")
 	})
 	t.Run("empty search fails per item", func(t *testing.T) {
 		resp, err := service.ExecuteDQL(ctx, &milvuspb.ExecuteDQLRequest{
 			Requests: executeDQLSearchRequests(req, &milvuspb.SearchRequest{}),
 		})
-		require.NoError(t, merr.CheckRPCCall(resp, err))
-		require.Len(t, resp.GetResults(), 2)
-		require.NoError(t, merr.Error(resp.Results[0].GetStatus()))
+		requireExecuteDQLSuccess(t, resp, err, 2)
+		data := requireExecuteDQLSearchData(t, resp.Results[0])
+		require.True(t, proto.Equal(response.Results[0].GetSearch().GetResults(), data), "empty sibling changed the valid result")
 		require.ErrorIs(t, merr.Error(resp.Results[1].GetStatus()), merr.ErrParameterInvalid)
 		require.Nil(t, resp.Results[1].GetResult())
 	})
@@ -385,8 +380,7 @@ func TestExecuteDQLOrderedResults(t *testing.T) {
 			TimeoutMs:      &zero,
 			MaxConcurrency: 1,
 		})
-		require.NoError(t, merr.CheckRPCCall(resp, err))
-		require.Len(t, resp.GetResults(), len(batch.GetRequests()))
+		requireExecuteDQLSuccess(t, resp, err, len(batch.GetRequests()))
 		for _, item := range resp.GetResults() {
 			require.NotNil(t, item)
 			require.Equal(t, merr.TimeoutCode, item.GetStatus().GetCode())
@@ -401,7 +395,7 @@ func requireExecuteDQLTopOne(t *testing.T, item *milvuspb.DQLResult, ids ...int6
 	requireExecuteDQLTopOneScore(t, item, ids, slices.Repeat([]float32{1}, len(ids)))
 }
 
-func requireExecuteDQLTopOneScore(t *testing.T, item *milvuspb.DQLResult, ids []int64, scores []float32) {
+func requireExecuteDQLSearchData(t *testing.T, item *milvuspb.DQLResult) *schemapb.SearchResultData {
 	t.Helper()
 	require.NotNil(t, item.GetStatus())
 	require.NoError(t, merr.Error(item.GetStatus()))
@@ -411,6 +405,12 @@ func requireExecuteDQLTopOneScore(t *testing.T, item *milvuspb.DQLResult, ids []
 	require.NoError(t, merr.Error(search.GetStatus()))
 	data := search.GetResults()
 	require.NotNil(t, data)
+	return data
+}
+
+func requireExecuteDQLTopOneScore(t *testing.T, item *milvuspb.DQLResult, ids []int64, scores []float32) {
+	t.Helper()
+	data := requireExecuteDQLSearchData(t, item)
 	require.EqualValues(t, len(ids), data.GetNumQueries())
 	require.Equal(t, slices.Repeat([]int64{1}, len(ids)), data.GetTopks())
 	require.Equal(t, ids, data.GetIds().GetIntId().GetData())

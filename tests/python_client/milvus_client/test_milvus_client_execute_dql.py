@@ -61,6 +61,63 @@ def test_invalid_search_descriptors():
 
 @pytest.mark.tags(CaseLabel.L2)
 @pytest.mark.asyncio
+async def test_execute_dql_item_metadata(client_kind):
+    """S07. Preserve the source and position of per-search metadata.
+    1. Return distinct costs and timestamps around a failed item over local gRPC.
+    2. Check nested Search status precedence and the fallback to the item status.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    import grpc
+    from pymilvus.grpc_gen import common_pb2, milvus_pb2, milvus_pb2_grpc, schema_pb2
+
+    class Service(milvus_pb2_grpc.MilvusServiceServicer):
+        def Connect(self, request, context):
+            return milvus_pb2.ConnectResponse(identifier=1)
+
+        def ExecuteDQL(self, request, context):
+            # Live searches can have identical (or absent) metadata.
+            def success(pk, ts, item_cost, search_cost=None):
+                data = schema_pb2.SearchResultData(
+                    num_queries=1,
+                    top_k=1,
+                    topks=[1],
+                    scores=[0.0],
+                    ids=schema_pb2.IDs(int_id=schema_pb2.LongArray(data=[pk])),
+                )
+                result = milvus_pb2.SearchResults(results=data, session_ts=ts)
+                if search_cost is not None:
+                    result.status.extra_info["report_value"] = str(search_cost)
+                return milvus_pb2.DQLResult(
+                    status=common_pb2.Status(extra_info={"report_value": str(item_cost)}), search=result
+                )
+
+            failure = milvus_pb2.DQLResult(status=common_pb2.Status(code=100, reason="missing"))
+            return milvus_pb2.ExecuteDQLResponse(results=[success(7, 101, 99, 3), failure, success(8, 202, 5)])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        server = grpc.server(pool)
+        milvus_pb2_grpc.add_MilvusServiceServicer_to_server(Service(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        try:
+            client_type = MilvusClient if client_kind == "sync" else AsyncMilvusClient
+            client = client_type(uri=f"http://127.0.0.1:{port}", dedicated=True)
+            try:
+                first, bad, last = await execute(client, [search(name, limit=1) for name in ("a", "missing", "b")])
+                assert_failed(bad, 100, "missing")
+                for item, pk, cost, ts in ((first, 7, 3, 101), (last, 8, 5, 202)):
+                    assert ids(item) == [[pk]]
+                    assert item.result.extra["cost"] == cost
+                    assert item.result.get_session_ts() == ts
+            finally:
+                await resolve(client.close())
+        finally:
+            server.stop(None).wait()
+
+
+@pytest.mark.tags(CaseLabel.L2)
+@pytest.mark.asyncio
 async def test_cancel_inflight_execute_dql():
     """S09. Propagate cancellation of a dispatched RPC without canceling its sibling.
     1. Hold both calls at a local gRPC service until the 64-item call is canceled.
@@ -980,19 +1037,27 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
                 if time.monotonic() >= deadline:
                     pytest.fail(f"Stale ExecuteDQL results after flush={sealed}: {pending}")
                 await asyncio.sleep(0.5)
+            probe_cases = [(target, start + 300, ignore) for target, start in targets for ignore in (False, True)]
             probes = [
                 search(name, db_name=target, filter="id in [1300,2300]", ignore_growing=ignore)
-                for target in ("default", db)
-                for ignore in (False, True)
+                for target, _, ignore in probe_cases
             ]
-            expected = [[[1300]], [[1300]] if sealed else [[]], [[2300]], [[2300]] if sealed else [[]]]
+            # Only reads that exclude growing segments can miss a row during handoff.
             deadline = time.monotonic() + 60
             while True:
-                visible = [ids(item) for item in await execute(api, probes)]
-                if visible == expected:
+                pending = []
+                results = await execute(api, probes)
+                for item, (target, pk, ignore) in zip(results, probe_cases, strict=True):
+                    (visible,) = ids(item)
+                    if sealed and ignore and not visible:
+                        pending.append(target)
+                        continue
+                    expected = [] if ignore and not sealed else [pk]
+                    assert visible == expected, (target, ignore, sealed, visible)
+                if not pending:
                     break
-                if not sealed or time.monotonic() >= deadline:
-                    pytest.fail(f"Unexpected sentinel visibility after flush={sealed}: {visible}")
+                if time.monotonic() >= deadline:
+                    pytest.fail(f"Sentinels still missing from sealed segments in {pending}")
                 await asyncio.sleep(0.5)
 
     @pytest.fixture(scope="module")
@@ -1067,12 +1132,14 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
         if mixed:
             bodies[4096] = "maple"
         assert sorted(hit["id"] for hit in reference) == sorted(bodies)
+        bm25_scores = [hit["distance"] for hit in reference]
+        assert bm25_scores == sorted(bm25_scores, reverse=True)
+        assert all(score > 0 for score in bm25_scores)
         for item, highlighted in ((plain, False), (marked, True)):
             (hits,) = item.unwrap()
             for hit, baseline in zip(hits, reference, strict=True):
                 assert hit["id"] == baseline["id"]
-                assert hit["entity"]["body"] == bodies[hit["id"]]
-                assert baseline["distance"] > 0
+                assert dict(hit["entity"]) == {"body": bodies[hit["id"]]}
                 assert hit["distance"] == pytest.approx(baseline["distance"])
                 if not highlighted:
                     assert not hit.get("highlight")
@@ -1088,6 +1155,7 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
             assert hit["distance"] == pytest.approx(score)
             assert hit["entity"]["sparse"] == baseline["entity"]["sparse"] == {1: score}
         assert ids(dense) == ([[1300, 1255]] if mixed else [[1000, 1001]])
+        assert [hit["distance"] for hit in dense.result[0]] == pytest.approx([0, 2025] if mixed else [0.04, 0.64])
 
     @staticmethod
     def _load_indexed(client, request, name, schema, index, rows):

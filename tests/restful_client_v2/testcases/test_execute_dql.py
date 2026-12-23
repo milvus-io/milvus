@@ -244,19 +244,15 @@ class TestExecuteDQL:
 
     def test_database_precedence(self, endpoint, token, search_targets):
         """Resolve each search against the correct database.
-        1. Mix explicit, empty and omitted dbName values with valid, missing and absent DB-Name headers.
-        2. Verify that explicit names override headers, empty names inherit them and no header selects default.
+        1. Mix explicit, empty and omitted dbName values with conflicting body and header defaults.
+        2. Check the precedence of item, batch, header and default database using distinct hits.
         """
         db, shared, _, alias = search_targets
-        headers = {"DB-Name": db}
-        results = run_batch(
-            endpoint,
-            token,
-            [search_request(alias), search_request(shared, dbName="default"), search_request(alias, dbName="")],
-            **headers,
-        )
-        for item, first_id in zip(results, [41, BASE_ID, 41], strict=True):
-            assert_two_vector_hits(item, first_id)
+        queries = [search_request(alias), search_request(shared, dbName="default"), search_request(alias, dbName="")]
+        for options, header_db in (({}, db), ({"dbName": db}, "default")):
+            results = run_batch(endpoint, token, queries, options=options, **{"DB-Name": header_db})
+            for item, first_id in zip(results, [41, BASE_ID, 41], strict=True):
+                assert_two_vector_hits(item, first_id)
         explicit = run_batch(endpoint, token, [search_request(alias, dbName=db)], **{"DB-Name": f"{db}_missing"})
         assert_two_vector_hits(explicit[0], 41)
         default = run_batch(endpoint, token, [search_request(alias)])
@@ -275,7 +271,9 @@ class TestExecuteDQL:
             ({"requests": [valid_search, {}]}, 1100, "requests[1]"),
             ({"requests": [valid_search], "timeoutMs": -1}, 1100, "timeout"),
         ):
-            batch = post_search(endpoint, token, "execute_dql", payload).json()
+            response = post_search(endpoint, token, "execute_dql", payload)
+            assert response.status_code == 200, response.text
+            batch = response.json()
             assert_error(batch, code, reason)
             assert "data" not in batch, batch
         # A valid envelope can contain only failures. Each must name its own missing target.
@@ -387,6 +385,7 @@ class TestExecuteDQLValidation:
         for invalid, code, keywords in (
             (no_input, 1802, ("ids", "data")),
             ({**no_input, "ids": []}, 1802, ("ids",)),
+            ({**valid, "ids": [22]}, 1100, ("ids", "data", "mutually exclusive")),
             ({**valid, "data": [[1.0, 2.0, 3.0]]}, 1801, ("dimension",)),
             ({**valid, "filter": "id =="}, 1100, ("expression", "id ==")),
             ({**valid, "limit": 16385}, 1100, ("16385", "16384")),
@@ -568,6 +567,7 @@ class TestExecuteDQLValidation:
         assert_error(result[1], 1100, "ids", "searchAggregation")
         assert_error(result[2], 1100, "offset", "searchAggregation")
         aggregated = result[0]["search"]
+        assert "topks" not in aggregated
         assert aggregated["aggTopks"] == [1, 1]
         assert len(aggregated["data"]) == 2
         for i, group in enumerate(aggregated["data"]):
@@ -580,7 +580,9 @@ class TestExecuteDQLValidation:
             assert int64_value(hit["id"]) == 21 + i
             assert int64_value(hit["marker"]) == FIRST_MARKER[21] + i
             assert hit["distance"] == pytest.approx(1.0)
-        assert_hits(result[3]["search"], 21, [0, 1], [1, 1], [1, 1])
+        plain = result[3]["search"]
+        assert "aggTopks" not in plain
+        assert_hits(plain, 21, [0, 1], [1, 1], [1, 1])
 
     @pytest.mark.tags(CaseLabel.L2)
     def test_write_and_projection_round_trip(self, endpoint, token, request):
