@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/clustering"
 	"github.com/milvus-io/milvus/internal/util/function/validator"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
@@ -263,10 +264,6 @@ func (t *CreateCollectionTask) validateClusteringKey(ctx context.Context) error 
 			if !typeutil.IsClusteringKeyType(field.GetDataType()) {
 				return merr.WrapErrCollectionIllegalSchema(t.CollectionName,
 					fmt.Sprintf("clustering key field %s has unsupported data type %s", field.Name, field.GetDataType().String()))
-			}
-			if typeutil.IsVectorType(field.GetDataType()) &&
-				!paramtable.Get().CommonCfg.EnableVectorClusteringKey.GetAsBool() {
-				return merr.WrapErrCollectionVectorClusteringKeyNotAllowed(t.CollectionName)
 			}
 			if idx != -1 {
 				return merr.WrapErrCollectionIllegalSchema(t.CollectionName,
@@ -1347,8 +1344,11 @@ func validateDropField(schema *schemapb.CollectionSchema, fieldName string) erro
 		return merr.WrapErrParameterInvalidMsg("cannot drop partition key field: %s", fieldName)
 	}
 
-	// Check: cannot drop clustering key field
+	// Check: cannot drop clustering key field (explicit or implicit)
 	if targetField.GetIsClusteringKey() {
+		return merr.WrapErrParameterInvalidMsg("cannot drop clustering key field: %s", fieldName)
+	}
+	if ck := clustering.GetClusteringKeyField(schema); ck != nil && ck.GetName() == fieldName {
 		return merr.WrapErrParameterInvalidMsg("cannot drop clustering key field: %s", fieldName)
 	}
 

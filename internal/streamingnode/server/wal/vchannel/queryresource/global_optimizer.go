@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	sharedviewquery "github.com/milvus-io/milvus/internal/views/viewquery"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -28,9 +29,24 @@ type idfOracle interface {
 type globalOptimizer struct {
 	resources         *viewResources
 	schema            *schemapb.CollectionSchema
+	readSchema        *readSchema
+	indexInfos        []*indexpb.IndexInfo
 	partitionStats    map[int64]*storage.PartitionStatsSnapshot
 	idf               idfOracle
 	functionRunnerKey string
+}
+
+func (o globalOptimizer) fieldIndexType(fieldID int64) string {
+	if fieldID <= 0 {
+		return ""
+	}
+	if len(o.indexInfos) > 0 {
+		return resolveSingleFieldIndexType(o.indexInfos, fieldID)
+	}
+	if o.readSchema != nil {
+		return o.readSchema.fieldIndexType(fieldID)
+	}
+	return ""
 }
 
 func (o globalOptimizer) OptimizeSearch(ctx context.Context, req *internalpb.SearchRequest) (optimizer.SearchOptimization, error) {
