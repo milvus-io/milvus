@@ -24,6 +24,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -41,6 +42,11 @@
 #include <sys/inotify.h>
 #endif
 
+#include "common/EasyAssert.h"
+#include "common/OpContext.h"
+#include "folly/CancellationToken.h"
+#include "folly/ScopeGuard.h"
+#include "glog/logging.h"
 #include "index/contracts/query/IPatternMatchReader.h"
 #include "index/contracts/query/IPkLookupReader.h"
 #include "index/scalar/sort/SortedIndexFormat.h"
@@ -1342,6 +1348,38 @@ ExpectReaderMatchesBruteForce(const IIndexReaderBase& reader,
     EXPECT_EQ(gathered, rows);
 }
 
+// A packed artifact of `values` built by `backend`, and the reverse-offset map
+// the current builder persisted in it.
+struct LegacyOffsetsArtifact {
+    TestArtifactData persisted;
+    std::vector<int32_t> current;
+};
+
+LegacyOffsetsArtifact
+BuildLegacyOffsetsArtifact(const ReaderBackend& backend,
+                           const std::vector<int64_t>& values,
+                           const TargetBitmap& validity) {
+    ScalarTestData<int64_t> input_data(values);
+    input_data.validity = validity.clone();
+    const ScalarTestInput<int64_t> input(input_data);
+    LegacyOffsetsArtifact result{
+        SerializeV3(*backend.Build(input.View(), {.row_count = values.size()})),
+        {}};
+    result.current = DecodeOffsets(
+        result.persisted.entries.at(std::string(sort_format::kIdxToOffsets)));
+    return result;
+}
+
+// Replace the persisted map of `artifact` with `offsets`.
+void
+PersistOffsets(LegacyOffsetsArtifact& artifact,
+               const std::vector<int32_t>& offsets) {
+    auto& bytes =
+        artifact.persisted.entries.at(std::string(sort_format::kIdxToOffsets));
+    ASSERT_EQ(bytes.size(), offsets.size() * sizeof(int32_t));
+    std::memcpy(bytes.data(), offsets.data(), bytes.size());
+}
+
 // Load an artifact whose persisted map has `kind`'s shape on the heap and
 // through mmap, synchronously and asynchronously, and check what the loader
 // publishes and every query.
@@ -1353,23 +1391,22 @@ ExpectPersistedOffsetsLoad(PersistedOffsets kind, bool majority_null) {
         SCOPED_TRACE(name + ":" + PersistedOffsetsName(kind) +
                      (majority_null ? ":majority_null" : ":minority_null"));
         const auto& backend = ScalarReaderBackends().Get<int64_t>(name);
-        ScalarTestData<int64_t> input_data(data.values);
-        input_data.validity = data.validity.clone();
-        const ScalarTestInput<int64_t> input(input_data);
-        auto persisted =
-            SerializeV3(*backend.Build(input.View(), {.row_count = rows}));
-        auto& bytes =
-            persisted.entries.at(std::string(sort_format::kIdxToOffsets));
-        const auto current = DecodeOffsets(bytes);
+        auto artifact =
+            BuildLegacyOffsetsArtifact(backend, data.values, data.validity);
+        const auto& persisted = artifact.persisted;
+        const auto& current = artifact.current;
         const auto written = RewriteOffsets(current, data.validity, kind);
-        std::memcpy(bytes.data(), written.data(), bytes.size());
+        PersistOffsets(artifact, written);
 
         // A map with a misplaced valid row is rebuilt; the rebuilt map is the
-        // current builder's. A map whose only difference is where null rows
-        // point is kept, and the reader masks with validity.
+        // current builder's. In a heap map whose only difference is where
+        // null rows point, those rows are reset to -1, which also gives the
+        // current builder's map. A mapped one is kept as persisted and
+        // flagged, and the reader masks its position scans with validity.
         const bool rebuilt = kind == PersistedOffsets::Overrun;
-        const bool masked = kind == PersistedOffsets::NullsAtZero ||
-                            kind == PersistedOffsets::NullsAnywhere;
+        const bool masked = backend.MmapRequested() &&
+                            (kind == PersistedOffsets::NullsAtZero ||
+                             kind == PersistedOffsets::NullsAnywhere);
         auto staging = storage::LocalDirectory::CreateOwned(
             std::filesystem::temp_directory_path().string(),
             "sorted-legacy-offsets-XXXXXX",
@@ -1385,7 +1422,8 @@ ExpectPersistedOffsetsLoad(PersistedOffsets kind, bool majority_null) {
 #endif
         EXPECT_EQ(storage->state.nulls_hold_positions, masked);
         EXPECT_TRUE(storage->state.valid_bitset->clone() == data.validity);
-        ExpectPublishedOffsets(*storage, rebuilt ? current : written);
+        ExpectPublishedOffsets(
+            *storage, rebuilt || !backend.MmapRequested() ? current : written);
         const auto map_bytes = rows * sizeof(int32_t);
         if (backend.MmapRequested()) {
             // A rebuilt map stays in its file; nothing else is left behind.
@@ -1440,14 +1478,16 @@ TEST(SortedIndexLegacyOffsetsTest, CurrentBuilderMapIsKeptUnmasked) {
     }
 }
 
-TEST(SortedIndexLegacyOffsetsTest, NullRowsAtZeroAreMasked) {
+// Null rows that hold positions are reset to -1 in a heap map, and kept and
+// masked in a mapped one.
+TEST(SortedIndexLegacyOffsetsTest, NullRowsAtZeroAreResetOrMasked) {
     for (bool majority_null : {false, true}) {
         ExpectPersistedOffsetsLoad(PersistedOffsets::NullsAtZero,
                                    majority_null);
     }
 }
 
-TEST(SortedIndexLegacyOffsetsTest, NullRowsAtAnyPositionAreMasked) {
+TEST(SortedIndexLegacyOffsetsTest, NullRowsAtAnyPositionAreResetOrMasked) {
     for (bool majority_null : {false, true}) {
         ExpectPersistedOffsetsLoad(PersistedOffsets::NullsAnywhere,
                                    majority_null);
@@ -1538,6 +1578,273 @@ TEST(SortedIndexLegacyOffsetsTest, ArrayMapIsNotChecked) {
         EXPECT_FALSE(storage->state.nulls_hold_positions);
         EXPECT_TRUE(storage->state.valid_bitset->clone() == data.validity);
         ExpectPublishedOffsets(*storage, offsets);
+    }
+}
+
+// A mapped map whose null rows hold positions is flagged, and only results
+// scanned from it are masked. Value 0 fills every fourth row and values 1-37
+// the others; every fifth row is null. The persisted map puts null rows at
+// the first entry of value 0 and of value 1, so the entries of either value
+// cover a null row's position. With 1024 rows, a query that matches at most
+// 512 entries scans the map when it matches more than 64 of them
+// (kNumericScanDivisor) and is written from the sorted entries otherwise:
+// value 1 alone is answered from the sorted entries, value 0 alone and values
+// 0-1 by a position scan. On the heap the same map loads with -1 in its null
+// rows and is not flagged.
+TEST(SortedIndexLegacyOffsetsTest, FlaggedMapMasksOnlyPositionScans) {
+    constexpr size_t kRows = 1024;
+    constexpr int64_t kWide = 0;
+    constexpr int64_t kNarrow = 1;
+    std::vector<int64_t> values;
+    TargetBitmap validity(kRows, true);
+    for (size_t row = 0; row < kRows; ++row) {
+        values.push_back(row % 4 == 0 ? kWide
+                                      : static_cast<int64_t>(row % 37) + 1);
+        if (row % 5 == 0) {
+            validity.reset(row);
+        }
+    }
+    size_t wide = 0;
+    size_t narrow = 0;
+    for (size_t row = 0; row < kRows; ++row) {
+        wide += validity[row] && values[row] == kWide;
+        narrow += validity[row] && values[row] == kNarrow;
+    }
+    ASSERT_GT(wide, kRows / 16);
+    ASSERT_LE(wide + narrow, kRows / 2);
+    ASSERT_GT(narrow, 0);
+    ASSERT_LE(narrow, kRows / 16);
+    const auto expect = [&](const TargetBitmap& actual, auto hit) {
+        ASSERT_EQ(actual.size(), kRows);
+        for (size_t row = 0; row < kRows; ++row) {
+            ASSERT_EQ(actual[row], validity[row] && hit(values[row])) << row;
+        }
+    };
+    const auto is_wide = [](int64_t value) { return value == kWide; };
+    const auto is_narrow = [](int64_t value) { return value == kNarrow; };
+    const auto is_either = [](int64_t value) { return value <= kNarrow; };
+    for (const std::string name : {"SortedInt64Mmap", "SortedInt64"}) {
+        SCOPED_TRACE(name);
+        const auto& backend = ScalarReaderBackends().Get<int64_t>(name);
+        auto artifact = BuildLegacyOffsetsArtifact(backend, values, validity);
+        // Value 0 is the smallest, so its entries are [0, wide) and those of
+        // value 1 start at `wide`.
+        auto written = artifact.current;
+        size_t nulls = 0;
+        for (size_t row = 0; row < kRows; ++row) {
+            if (!validity[row]) {
+                written[row] =
+                    nulls++ % 2 == 0 ? 0 : static_cast<int32_t>(wide);
+            }
+        }
+        PersistOffsets(artifact, written);
+        auto storage = OpenV3Storage<SortedIndexLoader, int64_t>(
+            backend, artifact.persisted, {.row_count = kRows});
+        EXPECT_EQ(storage->state.nulls_hold_positions, backend.MmapRequested());
+        ExpectPublishedOffsets(
+            *storage, backend.MmapRequested() ? written : artifact.current);
+        auto index = std::make_shared<SortedIndex<int64_t>>(std::move(storage));
+        auto reader = index->CreateReader(nullptr);
+        ASSERT_NE(reader, nullptr);
+        const auto* predicate =
+            dynamic_cast<const IScalarPredicateReader<int64_t>*>(reader.get());
+        ASSERT_NE(predicate, nullptr);
+        // Written from the sorted entries.
+        expect(predicate->Range(kNarrow, CompareOp::Equal), is_narrow);
+        expect(predicate->In(1, &kNarrow), is_narrow);
+        expect(predicate->Range(kNarrow, true, kNarrow, true), is_narrow);
+        // Scanned from the map.
+        expect(predicate->Range(kWide, CompareOp::Equal), is_wide);
+        expect(predicate->In(1, &kWide), is_wide);
+        expect(predicate->Range(kWide, true, kNarrow, true), is_either);
+        expect(predicate->Range(kNarrow, CompareOp::LessEqual), is_either);
+    }
+}
+
+// Expect `load` to fail with the cancellation error raised at `operation`.
+template <typename Load>
+void
+ExpectCancelledAt(std::string_view operation, Load&& load) {
+    try {
+        load();
+        ADD_FAILURE() << "load was not cancelled at " << operation;
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel)
+            << error.what();
+        EXPECT_NE(std::string_view(error.what()).find(operation),
+                  std::string_view::npos)
+            << error.what();
+    }
+}
+
+// The sorted int64 finisher, run as part of a load whose op context is
+// already cancelled. The packed load checks its own token, which stays live,
+// before and after the finisher, so only checks inside the finisher can fail
+// the load.
+folly::coro::Task<std::unique_ptr<SortedIndexStorage<int64_t>>>
+FinishCancelled(IndexLoadPlan& plan,
+                const storage::LoadOptions& options,
+                bool use_async) {
+    folly::CancellationSource cancel;
+    cancel.requestCancellation();
+    OpContext context(cancel.getToken());
+    auto cancelled = options;
+    cancelled.op_ctx = &context;
+    co_return co_await FinishLoggingOffsetsAccess(plan, cancelled, use_async);
+}
+
+// Requests cancellation when the sorted loader logs that it rebuilds a map,
+// after the map was checked and before it is written.
+class CancelOnOffsetsRebuild final : public google::LogSink {
+ public:
+    explicit CancelOnOffsetsRebuild(folly::CancellationSource cancel)
+        : cancel_(std::move(cancel)) {
+    }
+
+    void
+    send(google::LogSeverity,
+         const char*,
+         const char*,
+         int,
+         const std::tm*,
+         const char* message,
+         size_t length) override {
+        if (std::string_view(message, length)
+                .find("rebuilding offsets and validity") !=
+            std::string_view::npos) {
+            cancel_.requestCancellation();
+        }
+    }
+
+ private:
+    folly::CancellationSource cancel_;
+};
+
+// The sorted int64 finisher, run as part of a load whose op context is
+// cancelled once the loader starts to rebuild a map.
+folly::coro::Task<std::unique_ptr<SortedIndexStorage<int64_t>>>
+FinishCancelledAtRebuild(IndexLoadPlan& plan,
+                         const storage::LoadOptions& options,
+                         bool use_async) {
+    folly::CancellationSource cancel;
+    OpContext context(cancel.getToken());
+    auto cancelled = options;
+    cancelled.op_ctx = &context;
+    CancelOnOffsetsRebuild sink(cancel);
+    google::AddLogSink(&sink);
+    auto remove = folly::makeGuard([&] { google::RemoveLogSink(&sink); });
+    co_return co_await FinishLoggingOffsetsAccess(plan, cancelled, use_async);
+}
+
+// After a cancelled load of a mapped map, nothing the load staged is left,
+// and the offsets file was never opened for writing.
+void
+ExpectCancelledMmapLoadLeftNothing(const std::string& staging) {
+    EXPECT_EQ(CountDirectoryEntries(staging), 0);
+#ifdef __linux__
+    EXPECT_EQ(CountMappingsUnder(staging), 0);
+    ASSERT_TRUE(OffsetsAccessLog().has_value());
+    const std::vector<std::string> expected{"open", "close_nowrite"};
+    EXPECT_EQ(OffsetsAccessLog()->Events(), expected);
+    OffsetsAccessLog().reset();
+#endif
+}
+
+// A cancelled load fails at the check of a persisted map, before the map is
+// read, whether or not the map would then be rebuilt.
+TEST(SortedIndexLegacyOffsetsTest, CancelledCheckFailsLoad) {
+    const auto data = MakeLegacyOffsetsData(false);
+    const auto rows = data.values.size();
+    for (const auto kind :
+         {PersistedOffsets::NullsAtZero, PersistedOffsets::Overrun}) {
+        for (const std::string name : {"SortedInt64", "SortedInt64Mmap"}) {
+            SCOPED_TRACE(name + ":" + PersistedOffsetsName(kind));
+            const auto& backend = ScalarReaderBackends().Get<int64_t>(name);
+            auto artifact =
+                BuildLegacyOffsetsArtifact(backend, data.values, data.validity);
+            PersistOffsets(
+                artifact,
+                RewriteOffsets(artifact.current, data.validity, kind));
+            auto staging = storage::LocalDirectory::CreateOwned(
+                std::filesystem::temp_directory_path().string(),
+                "sorted-cancelled-check-XXXXXX",
+                "sorted cancelled check test");
+            ExpectCancelledAt("check sorted reverse offsets", [&] {
+                static_cast<void>(
+                    OpenV3StorageWith<SortedIndexLoader>(backend,
+                                                         artifact.persisted,
+                                                         {.row_count = rows},
+                                                         staging->Path(),
+                                                         &FinishCancelled));
+            });
+            if (backend.MmapRequested()) {
+                ExpectCancelledMmapLoadLeftNothing(staging->Path());
+            }
+        }
+    }
+}
+
+// A load cancelled after the check found misplaced valid rows fails before
+// the map is written; on mmap, before its file is opened for writing. A next
+// load of the same artifact with a live token rebuilds the map and answers
+// every query.
+TEST(SortedIndexLegacyOffsetsTest,
+     CancelledRebuildFailsLoadAndNextLoadRebuilds) {
+    const auto data = MakeLegacyOffsetsData(false);
+    const auto rows = data.values.size();
+    for (const std::string name : {"SortedInt64", "SortedInt64Mmap"}) {
+        SCOPED_TRACE(name);
+        const auto& backend = ScalarReaderBackends().Get<int64_t>(name);
+        auto artifact =
+            BuildLegacyOffsetsArtifact(backend, data.values, data.validity);
+        PersistOffsets(
+            artifact,
+            RewriteOffsets(
+                artifact.current, data.validity, PersistedOffsets::Overrun));
+        auto staging = storage::LocalDirectory::CreateOwned(
+            std::filesystem::temp_directory_path().string(),
+            "sorted-cancelled-rebuild-XXXXXX",
+            "sorted cancelled rebuild test");
+        ExpectCancelledAt("rebuild sorted reverse offsets", [&] {
+            static_cast<void>(OpenV3StorageWith<SortedIndexLoader>(
+                backend,
+                artifact.persisted,
+                {.row_count = rows},
+                staging->Path(),
+                &FinishCancelledAtRebuild));
+        });
+        if (backend.MmapRequested()) {
+            ExpectCancelledMmapLoadLeftNothing(staging->Path());
+        }
+
+        auto storage =
+            OpenV3StorageWith<SortedIndexLoader>(backend,
+                                                 artifact.persisted,
+                                                 {.row_count = rows},
+                                                 staging->Path(),
+                                                 &FinishLoggingOffsetsAccess);
+        EXPECT_FALSE(storage->state.nulls_hold_positions);
+        EXPECT_TRUE(storage->state.valid_bitset->clone() == data.validity);
+        ExpectPublishedOffsets(*storage, artifact.current);
+        auto index = std::make_shared<SortedIndex<int64_t>>(std::move(storage));
+        auto reader = index->CreateReader(nullptr);
+        ASSERT_NE(reader, nullptr);
+        ExpectReaderMatchesBruteForce(*reader, data);
+        reader.reset();
+        index.reset();
+        if (backend.MmapRequested()) {
+            EXPECT_TRUE(std::filesystem::is_empty(staging->Path()));
+#ifdef __linux__
+            const std::vector<std::string> expected{"open",
+                                                    "close_nowrite",
+                                                    "open",
+                                                    "close_write",
+                                                    "open",
+                                                    "close_nowrite"};
+            EXPECT_EQ(OffsetsAccessLog()->Events(), expected);
+            OffsetsAccessLog().reset();
+#endif
+        }
     }
 }
 

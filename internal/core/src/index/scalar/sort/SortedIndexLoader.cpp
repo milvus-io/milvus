@@ -27,6 +27,7 @@
 #include "cachinglayer/Manager.h"
 
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <cmath>
 #include <cstring>
@@ -49,6 +50,7 @@
 #include "common/EasyAssert.h"
 #include "common/OpContext.h"
 #include "index/scalar/ScalarIndexUtils.h"
+#include "storage/EntryStreamUtils.h"
 #include "storage/ThreadPools.h"
 #include "storage/artifact/LocalFileUtils.h"
 #include "index/Families.h"
@@ -514,32 +516,61 @@ DecodePackedValidity(const std::vector<uint8_t>& bytes, size_t count) {
     return result;
 }
 
+// Rows, or index entries, that a load-time pass over a reverse-offset map
+// handles between two cancellation checks; 256 KiB of the map. A pass does a
+// few loads and stores per row, so one atomic load per chunk costs nothing
+// measurable, and a cancelled load stops within one chunk.
+constexpr size_t kRowsPerCancellationCheck = size_t{1} << 16;
+
+// The token load-time passes check: the load's operation token, or none
+// without an op context, merged with `current`, the awaiting coroutine's.
+folly::CancellationToken
+LoadCancellationToken(const storage::LoadOptions& opts,
+                      const folly::CancellationToken& current) {
+    const auto operation = opts.op_ctx ? opts.op_ctx->cancellation_token
+                                       : folly::CancellationToken{};
+    return folly::cancellation_token_merge(operation, current);
+}
+
 // Rebuild validity and the `count` reverse offsets in `offsets`, -1 for rows
 // without a value; require unique coordinates where the domain demands it.
+// Every row holds -1 before any row receives its position, and each valid row
+// receives it from exactly one entry.
 template <typename T>
 TargetBitmap
 RebuildNumericAux(const IndexStructure<T>* data,
                   size_t size,
                   size_t count,
                   const RuntimeParams& params,
-                  int32_t* offsets) {
+                  int32_t* offsets,
+                  const folly::CancellationToken& token) {
     TargetBitmap validity(count, false);
-    std::fill_n(offsets, count, -1);
-    for (size_t i = 0; i < size; ++i) {
-        if (data[i].idx_ < 0 || static_cast<size_t>(data[i].idx_) >= count) {
-            ThrowInfo(DataFormatBroken,
-                      "sorted numeric row {} exceeds count {}",
-                      data[i].idx_,
-                      count);
+    for (size_t begin = 0; begin < count; begin += kRowsPerCancellationCheck) {
+        storage::ThrowIfCancelled(token, "rebuild sorted reverse offsets");
+        std::fill_n(offsets + begin,
+                    std::min(kRowsPerCancellationCheck, count - begin),
+                    -1);
+    }
+    for (size_t begin = 0; begin < size; begin += kRowsPerCancellationCheck) {
+        storage::ThrowIfCancelled(token, "rebuild sorted reverse offsets");
+        const auto end = std::min(size, begin + kRowsPerCancellationCheck);
+        for (size_t i = begin; i < end; ++i) {
+            if (data[i].idx_ < 0 ||
+                static_cast<size_t>(data[i].idx_) >= count) {
+                ThrowInfo(DataFormatBroken,
+                          "sorted numeric row {} exceeds count {}",
+                          data[i].idx_,
+                          count);
+            }
+            const auto row = static_cast<size_t>(data[i].idx_);
+            if (params.one_value_per_coordinate && validity[row]) {
+                ThrowInfo(DataFormatBroken,
+                          "sorted scalar row {} has multiple values",
+                          row);
+            }
+            validity.set(row);
+            offsets[row] = static_cast<int32_t>(i);
         }
-        const auto row = static_cast<size_t>(data[i].idx_);
-        if (params.one_value_per_coordinate && validity[row]) {
-            ThrowInfo(DataFormatBroken,
-                      "sorted scalar row {} has multiple values",
-                      row);
-        }
-        validity.set(row);
-        offsets[row] = static_cast<int32_t>(i);
     }
     if (params.nested && !params.element_nullable && !validity.all()) {
         ThrowInfo(DataFormatBroken,
@@ -564,48 +595,53 @@ struct PersistedOffsetsCheck {
 // sorted entries and overwrote rows with positions >= index_length; a valid
 // row hit this way lost its correct position (issue #57291). Both need a null
 // row, so callers skip this pass when every row is valid. One sequential pass
-// reads the map and validity once and writes nothing.
+// reads the map and validity once and writes nothing. A valid row at -1 counts
+// as misplaced.
 PersistedOffsetsCheck
 CheckPersistedOffsets(const int32_t* offsets,
                       const TargetBitmap& validity,
-                      size_t index_length) {
+                      size_t index_length,
+                      const folly::CancellationToken& token) {
     using Word = TargetBitmap::data_type;
     constexpr size_t kWordBits = sizeof(Word) * 8;
+    static_assert(kRowsPerCancellationCheck % kWordBits == 0);
     const auto count = validity.size();
     const auto* words = validity.data();
     // A negative position converts to a value above any index_length.
     const auto limit = static_cast<uint32_t>(index_length);
     PersistedOffsetsCheck result;
-    for (size_t begin = 0; begin < count; begin += kWordBits) {
-        const auto word = words[begin / kWordBits];
-        const auto rows = std::min(kWordBits, count - begin);
-        size_t misplaced = 0;
-        size_t positioned = 0;
-        for (size_t bit = 0; bit < rows; ++bit) {
-            const size_t valid = (word >> bit) & 1;
-            const auto offset = offsets[begin + bit];
-            const size_t outside = static_cast<uint32_t>(offset) >= limit;
-            const size_t not_sentinel = offset != -1;
-            misplaced += valid & outside;
-            positioned += (valid ^ 1) & not_sentinel;
+    for (size_t chunk = 0; chunk < count; chunk += kRowsPerCancellationCheck) {
+        storage::ThrowIfCancelled(token, "check sorted reverse offsets");
+        const auto chunk_end =
+            std::min(count, chunk + kRowsPerCancellationCheck);
+        for (size_t begin = chunk; begin < chunk_end; begin += kWordBits) {
+            const auto word = words[begin / kWordBits];
+            const auto rows = std::min(kWordBits, chunk_end - begin);
+            size_t misplaced = 0;
+            size_t positioned = 0;
+            for (size_t bit = 0; bit < rows; ++bit) {
+                const size_t valid = (word >> bit) & 1;
+                const auto offset = offsets[begin + bit];
+                const size_t outside = static_cast<uint32_t>(offset) >= limit;
+                const size_t not_sentinel = offset != -1;
+                misplaced += valid & outside;
+                positioned += (valid ^ 1) & not_sentinel;
+            }
+            result.misplaced_valid += misplaced;
+            result.positioned_nulls += positioned;
         }
-        result.misplaced_valid += misplaced;
-        result.positioned_nulls += positioned;
     }
     return result;
 }
 
-// Rebuild a persisted value-lookup map in `offsets`, and validity with it,
-// from the index data after CheckPersistedOffsets found `misplaced` valid
-// rows outside the index entries.
-template <typename T>
+// Log the rebuild of a persisted value-lookup map in which
+// CheckPersistedOffsets found `misplaced` valid rows outside the index
+// entries, and check for cancellation before the map, or its file, is opened
+// for writing.
 void
-RebuildPersistedOffsets(const IndexStructure<T>* data,
-                        int32_t* offsets,
-                        TargetBitmap& validity,
-                        const NumericMeta& meta,
-                        const RuntimeParams& params,
-                        size_t misplaced) {
+StartOffsetsRebuild(const NumericMeta& meta,
+                    size_t misplaced,
+                    const folly::CancellationToken& token) {
     LOG_WARN(
         "sorted index reverse offsets place {} of {} rows outside the {} "
         "index entries, as written by an older builder (issue #57291); "
@@ -613,8 +649,47 @@ RebuildPersistedOffsets(const IndexStructure<T>* data,
         misplaced,
         meta.count,
         meta.index_length);
-    validity =
-        RebuildNumericAux(data, meta.index_length, meta.count, params, offsets);
+    storage::ThrowIfCancelled(token, "rebuild sorted reverse offsets");
+}
+
+// Rebuild such a map in `offsets`, and validity with it, from the index data.
+template <typename T>
+void
+RebuildPersistedOffsets(const IndexStructure<T>* data,
+                        int32_t* offsets,
+                        TargetBitmap& validity,
+                        const NumericMeta& meta,
+                        const RuntimeParams& params,
+                        const folly::CancellationToken& token) {
+    validity = RebuildNumericAux(
+        data, meta.index_length, meta.count, params, offsets, token);
+}
+
+// Write -1 into the null rows of a map; valid rows are not written.
+void
+ResetNullOffsets(int32_t* offsets,
+                 const TargetBitmap& validity,
+                 const folly::CancellationToken& token) {
+    using Word = TargetBitmap::data_type;
+    constexpr size_t kWordBits = sizeof(Word) * 8;
+    static_assert(kRowsPerCancellationCheck % kWordBits == 0);
+    const auto count = validity.size();
+    const auto* words = validity.data();
+    for (size_t chunk = 0; chunk < count; chunk += kRowsPerCancellationCheck) {
+        storage::ThrowIfCancelled(token, "reset sorted null offsets");
+        const auto chunk_end =
+            std::min(count, chunk + kRowsPerCancellationCheck);
+        for (size_t begin = chunk; begin < chunk_end; begin += kWordBits) {
+            const auto rows = chunk_end - begin;
+            auto nulls = ~words[begin / kWordBits];
+            if (rows < kWordBits) {
+                nulls &= (Word{1} << rows) - 1;
+            }
+            for (; nulls != 0; nulls &= nulls - 1) {
+                offsets[begin + std::countr_zero(nulls)] = -1;
+            }
+        }
+    }
 }
 
 // Load heap or mmap numeric data and rebuild the auxiliary state omitted by
@@ -664,13 +739,16 @@ LoadNumericState(bool use_async,
         args.storage.data_heap_bytes =
             owner->capacity() * sizeof(IndexStructure<T>);
     }
+    const auto token = LoadCancellationToken(
+        opts, co_await folly::coro::co_current_cancellation_token);
     auto offsets = std::make_shared<std::vector<int32_t>>(meta.count);
     args.state.valid_bitset = std::make_shared<const TargetBitmap>(
         RebuildNumericAux(args.storage.data,
                           args.storage.size,
                           meta.count,
                           params,
-                          offsets->data()));
+                          offsets->data(),
+                          token));
     args.state.idx_to_offsets = offsets->data();
     args.state.idx_to_offsets_size = offsets->size();
     args.state.idx_to_offsets_heap_bytes =
@@ -841,26 +919,29 @@ PackedNumericData(const PackedSortedState& state,
                : static_cast<const IndexStructure<T>*>(state.data);
 }
 
-// Check a persisted numeric map loaded on the heap and rebuild it in place if
-// a valid row is misplaced. Returns whether null rows hold positions other
-// than -1 in the published map.
+// Check a persisted numeric map loaded on the heap and fix it in place: a map
+// with a misplaced valid row is rebuilt, and in a map whose null rows hold
+// positions only those rows are reset to -1. Every null row of the published
+// map then holds -1, so a heap map is never flagged nulls_hold_positions.
 template <typename T>
-bool
+void
 CheckHeapOffsets(PackedSortedState& state,
-                 const SortedMmapOwner* data_mapping) {
+                 const SortedMmapOwner* data_mapping,
+                 const folly::CancellationToken& token) {
     auto* offsets = state.offsets->data();
     const auto check = CheckPersistedOffsets(
-        offsets, *state.validity, state.meta.index_length);
-    if (check.misplaced_valid == 0) {
-        return check.positioned_nulls != 0;
+        offsets, *state.validity, state.meta.index_length, token);
+    if (check.misplaced_valid != 0) {
+        StartOffsetsRebuild(state.meta, check.misplaced_valid, token);
+        RebuildPersistedOffsets<T>(PackedNumericData<T>(state, data_mapping),
+                                   offsets,
+                                   *state.validity,
+                                   state.meta,
+                                   state.params,
+                                   token);
+    } else if (check.positioned_nulls != 0) {
+        ResetNullOffsets(offsets, *state.validity, token);
     }
-    RebuildPersistedOffsets<T>(PackedNumericData<T>(state, data_mapping),
-                               offsets,
-                               *state.validity,
-                               state.meta,
-                               state.params,
-                               check.misplaced_valid);
-    return false;
 }
 
 // Rebuild a mapped map in its local file through a shared writable mapping,
@@ -869,8 +950,10 @@ template <typename T>
 void
 RebuildOffsetsFile(PackedSortedState& state,
                    const SortedMmapOwner* data_mapping,
-                   size_t misplaced) {
+                   size_t misplaced,
+                   const folly::CancellationToken& token) {
     const auto& file = *state.offsets_file;
+    StartOffsetsRebuild(state.meta, misplaced, token);
     const auto fd = ::open(file.path.c_str(), O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         ThrowInfo(FileOpenFailed,
@@ -888,12 +971,18 @@ RebuildOffsetsFile(PackedSortedState& state,
                   std::strerror(errno));
     }
     storage::MappedRegionGuard guard(mapped, file.file_size);
+    // A rewrite that stops early, cancelled or failed, leaves a map that no
+    // load reads: the failed load's plan removes this file, and every load
+    // stages its own copy of the persisted entry. Nor would the map pass a
+    // check: until the last entry is written, some valid row holds -1 or the
+    // misplaced position it held before, and CheckPersistedOffsets counts
+    // either as misplaced.
     RebuildPersistedOffsets<T>(PackedNumericData<T>(state, data_mapping),
                                reinterpret_cast<int32_t*>(mapped),
                                *state.validity,
                                state.meta,
                                state.params,
-                               misplaced);
+                               token);
 }
 
 // Map a persisted numeric map read-only for publication and, if `check`,
@@ -901,13 +990,15 @@ RebuildOffsetsFile(PackedSortedState& state,
 // opened for writing: the checked mapping is removed, the map is rebuilt in
 // its file, and the published mapping is created after the rewrite, because
 // whether a private mapping sees later writes to its file is unspecified. The
-// map stays file-backed either way. Sets `nulls_hold_positions` when null
-// rows hold positions other than -1 in the published map.
+// map stays file-backed either way. A map whose null rows hold positions
+// other than -1 is published as it is, read-only, with `nulls_hold_positions`
+// set; unlike a heap map, it is not written to reset those rows.
 template <typename T>
 std::shared_ptr<SortedMmapOwner>
 MapPackedOffsets(PackedSortedState& state,
                  const SortedMmapOwner* data_mapping,
                  bool check,
+                 const folly::CancellationToken& token,
                  bool& nulls_hold_positions) {
     const auto& file = *state.offsets_file;
     auto region = MapSortedRegion(file);
@@ -916,11 +1007,12 @@ MapPackedOffsets(PackedSortedState& state,
             const auto result = CheckPersistedOffsets(
                 reinterpret_cast<const int32_t*>(region.Data()),
                 *state.validity,
-                state.meta.index_length);
+                state.meta.index_length,
+                token);
             if (result.misplaced_valid != 0) {
                 region = storage::MappedRegionGuard();
                 RebuildOffsetsFile<T>(
-                    state, data_mapping, result.misplaced_valid);
+                    state, data_mapping, result.misplaced_valid, token);
                 region = MapSortedRegion(file);
             }
             nulls_hold_positions =
@@ -939,7 +1031,8 @@ std::unique_ptr<Cell>
 FinishPackedSortedState(PackedSortedState& state,
                         std::shared_ptr<SortedMmapOwner> data_mapping,
                         std::shared_ptr<SortedMmapOwner> offsets_mapping,
-                        bool nulls_hold_positions) {
+                        bool nulls_hold_positions,
+                        const folly::CancellationToken& token) {
     constexpr bool string = std::is_same_v<T, std::string_view>;
     typename SortedIndexStorage<T>::OpenArgs args;
     if (state.part != SortedPart::Forward) {
@@ -1009,7 +1102,8 @@ FinishPackedSortedState(PackedSortedState& state,
                                                              args.storage.size,
                                                              state.meta.count,
                                                              state.params,
-                                                             offsets->data()));
+                                                             offsets->data(),
+                                                             token));
         args.state.idx_to_offsets = offsets->data();
         args.state.idx_to_offsets_size = offsets->size();
         args.state.idx_to_offsets_heap_bytes =
@@ -1690,6 +1784,8 @@ SortedIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
     const auto state =
         std::any_cast<std::shared_ptr<PackedSortedState>>(plan.load_context);
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
+    const auto token = LoadCancellationToken(
+        opts, co_await folly::coro::co_current_cancellation_token);
     constexpr bool string = std::is_same_v<T, std::string_view>;
     const bool check_offsets = !string && NeedsOffsetsCheck(*state);
     bool nulls_hold_positions = false;
@@ -1705,6 +1801,7 @@ SortedIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
                 offsets_mapping = MapPackedOffsets<T>(*state,
                                                       data_mapping.get(),
                                                       check_offsets,
+                                                      token,
                                                       nulls_hold_positions);
         };
         if (use_async) {
@@ -1720,12 +1817,13 @@ SortedIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
                 static_cast<uint8_t>((1u << (state->meta.count % 8)) - 1u);
         }
     } else if (check_offsets && !state->offsets_file) {
-        nulls_hold_positions = CheckHeapOffsets<T>(*state, data_mapping.get());
+        CheckHeapOffsets<T>(*state, data_mapping.get(), token);
     }
     auto storage = FinishPackedSortedState<T, Cell>(*state,
                                                     std::move(data_mapping),
                                                     std::move(offsets_mapping),
-                                                    nulls_hold_positions);
+                                                    nulls_hold_positions,
+                                                    token);
     storage->json_exists = FinishPackedJsonExists(std::move(state->projection),
                                                   state->projection_rows);
     co_return storage;
