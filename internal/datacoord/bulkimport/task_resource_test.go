@@ -72,12 +72,13 @@ func TestImportUsesPersistedSegmentTarget(t *testing.T) {
 			v3 := NewImportTaskV3(&datapb.ImportTaskV3{JobId: 1, SegmentTargetBytes: target, Fragments: []*importv3pb.FragmentRef{{LogicalBytes: source}}}, im, nil, nil)
 			reshard := newReshardTask(&datapb.ReshardTask{JobId: 1, SegmentTargetBytes: target, InputBytes: source}, im, nil, nil)
 			basis := taskresource.ClampMemory(taskresource.BoundedSegmentBasis(source, target))
+			reshardMemory := 2 * max(basis, 128<<20)
 			assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 2 * basis}, v2.GetTaskResource())
 			assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 2 * basis}, v3.GetTaskResource())
-			assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 2 * basis}, reshard.GetTaskResource())
+			assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: reshardMemory}, reshard.GetTaskResource())
 			assert.Equal(t, taskresource.MemorySlots(2*basis), v2.GetTaskSlot())
 			assert.Equal(t, taskresource.MemorySlots(2*basis), v3.GetTaskSlot())
-			assert.Equal(t, taskresource.MemorySlots(2*basis), reshard.GetTaskSlot())
+			assert.Equal(t, taskresource.MemorySlots(reshardMemory), reshard.GetTaskSlot())
 		}
 	}
 }
