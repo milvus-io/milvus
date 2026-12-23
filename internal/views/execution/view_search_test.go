@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/execution/executiontest"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
@@ -50,6 +52,122 @@ func TestViewSearchRawNQSlices(t *testing.T) {
 	}
 }
 
+func TestViewSearchFastEmptyAndReadUsage(t *testing.T) {
+	ts := executiontest.NewSegments(t, 1, 10, executiontest.Options{SkipSearchReq: true})
+	defer ts.Cleanup()
+	coll := ts.Collection.GetCCollection()
+	req, err := mock_segcore.GenQueryRequest(coll, ts.SegmentIDs, 2, 3, ts.Collection.ID())
+	require.NoError(t, err)
+	var plan planpb.PlanNode
+	require.NoError(t, proto.Unmarshal(req.Req.SerializedExprPlan, &plan))
+	plan.OutputFieldIds = []int64{106}
+	anns := plan.GetVectorAnns()
+	anns.Predicates = &planpb.Expr{Expr: &planpb.Expr_TermExpr{TermExpr: &planpb.TermExpr{
+		ColumnInfo: &planpb.ColumnInfo{FieldId: 109, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		Values:     []*planpb.GenericValue{{Val: &planpb.GenericValue_Int64Val{Int64Val: 7}}},
+	}}}
+	req.Req.SerializedExprPlan, err = proto.Marshal(&plan)
+	require.NoError(t, err)
+	req.Req.CollectSearchReadUsage = true
+	req.Req.SearchReadFieldIds = []int64{103}
+	empty, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{Collection: coll, SegmentID: 998, SegmentType: segcore.SegmentTypeGrowing})
+	require.NoError(t, err)
+	defer empty.Release()
+	selected := []segments.Segment{segments.NewGrowingSegmentForViewQuery(segments.ViewQueryGrowingSegmentInfo{}, empty)}
+	meter := mockey.Mock(segments.CollectPlannedReadUsage).To(func(_ context.Context, _ []segments.Segment, fields []int64) (*internalpb.QueryReadUsage, error) {
+		require.ElementsMatch(t, []int64{109, anns.FieldId, 103}, fields)
+		return &internalpb.QueryReadUsage{DataBytes: 13}, nil
+	}).Build()
+	defer meter.UnPatch()
+	prepared, err := PrepareViewSearch(t.Context(), ts.Collection, req, selected, 1)
+	require.NoError(t, err)
+	defer prepared.Release()
+	require.True(t, prepared.fastReduce)
+	var part ViewSearchPart
+	defer part.Release()
+	require.NoError(t, part.Scan(t.Context(), prepared, selected, false))
+	require.Nil(t, part.frame)
+	hits, err := ReduceViewSearch(t.Context(), []*ViewSearchPart{&part})
+	require.NoError(t, err)
+	defer hits.Release()
+	require.Zero(t, hits.FetchCount())
+	require.NotNil(t, hits.outputs[0].Ids.GetIntId())
+	require.Equal(t, []int64{0, 0}, hits.outputs[0].Topks)
+	require.Len(t, hits.Fields(0), 1)
+	require.Equal(t, schemapb.DataType_JSON, hits.Fields(0)[0].GetType())
+	require.NotNil(t, hits.Fields(0)[0].GetScalars().GetJsonData())
+	out, err := hits.Results(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 26, out[0].GetSearchReadUsage().GetDataBytes())
+
+	meter.Return(nil, context.Canceled)
+	_, err = PrepareViewSearch(t.Context(), ts.Collection, req, selected, 1)
+	require.ErrorIs(t, err, context.Canceled)
+	meter.Return(&internalpb.QueryReadUsage{DataBytes: ^uint64(0)}, nil)
+	_, err = PrepareViewSearch(t.Context(), ts.Collection, req, selected, 1)
+	require.Error(t, err)
+}
+
+func TestViewSearchPreparationErrors(t *testing.T) {
+	ts := executiontest.NewSegments(t, 1, 10, executiontest.Options{SkipSearchReq: true})
+	defer ts.Cleanup()
+	req, err := mock_segcore.GenQueryRequest(ts.Collection.GetCCollection(), ts.SegmentIDs, 1, 3, ts.Collection.ID())
+	require.NoError(t, err)
+	task := NewSearch(t.Context(), ts.Collection, req, 1)
+	task.AddMember(&Search{placeholderGroup: []byte{0xff}})
+	_, err = task.prepareSegmentSearch(ts.Segments)
+	require.Error(t, err)
+
+	scan := mockey.Mock(scanSearchPlan).Return(nil, nil, context.Canceled).Build()
+	defer scan.UnPatch()
+	_, err = PrepareViewSearch(t.Context(), ts.Collection, req, ts.Segments, 1)
+	require.ErrorContains(t, err, "failed to parse search plan")
+	scan.Return(&planpb.PlanNode{QuerynodeFunctionChains: []*schemapb.FunctionChain{{}}}, nil, nil)
+	_, err = PrepareViewSearch(t.Context(), ts.Collection, req, ts.Segments, 1)
+	require.Error(t, err)
+}
+
+func TestViewSearchArrowReduceErrors(t *testing.T) {
+	task := &Search{originNqs: []int64{1}, originTopks: []int64{1}}
+	prepared := &PreparedViewSearch{search: task, chains: &preparedQueryNodeFunctionChains{}}
+	run := func() error {
+		part := &ViewSearchPart{PreparedViewSearch: prepared, frame: emptyDF(), segment: segments.NewGrowingSegmentForViewQuery(segments.ViewQueryGrowingSegmentInfo{}, nil)}
+		defer part.Release()
+		_, err := ReduceViewSearch(t.Context(), []*ViewSearchPart{part})
+		return err
+	}
+	merge := mockey.Mock((*Search).executeGoReduce).Return(nil, context.Canceled).Build()
+	defer merge.UnPatch()
+	require.ErrorIs(t, run(), context.Canceled)
+	merge.Return(&mergeResult{}, nil)
+	require.ErrorContains(t, run(), "nil reduce result")
+	prepared.chains.l1 = &preparedL1FunctionChain{}
+	merge.Return(&mergeResult{DF: emptyDF()}, nil)
+	inputs := mockey.Mock(newViewL1Inputs).Return(nil, context.Canceled).Build()
+	defer inputs.UnPatch()
+	require.ErrorIs(t, run(), context.Canceled)
+}
+
+func TestViewSearchRefineStaysInScan(t *testing.T) {
+	ts := executiontest.NewSegments(t, 1, 10, executiontest.Options{SkipSearchReq: true})
+	defer ts.Cleanup()
+	req, err := mock_segcore.GenQueryRequestWithGlobalRefine(ts.Collection.GetCCollection(), ts.SegmentIDs, 1, 2, ts.Collection.ID(), 4, 2)
+	require.NoError(t, err)
+	prepared, err := PrepareViewSearch(t.Context(), ts.Collection, req, ts.Segments, 1)
+	require.NoError(t, err)
+	defer prepared.Release()
+	require.True(t, prepared.Schedule.Refine)
+	require.False(t, prepared.fastReduce)
+	var part ViewSearchPart
+	defer part.Release()
+	require.NoError(t, part.Scan(t.Context(), prepared, ts.Segments, false))
+	require.NotNil(t, part.frame)
+	require.NotNil(t, finishViewSearchStages(t, t.Context(), []*ViewSearchPart{&part}))
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, part.finishScan(canceled, false), context.Canceled)
+}
+
 func TestViewSearchMergedScanErrors(t *testing.T) {
 	ts := executiontest.NewSegments(t, 1, 10, executiontest.Options{NQ: 1, TopK: 1})
 	defer ts.Cleanup()
@@ -83,7 +201,9 @@ func TestViewSearchMergedScanErrors(t *testing.T) {
 	require.NoError(t, memberErrs[1])
 	require.NotNil(t, members[0].Part.result)
 	require.Nil(t, members[0].Part.frame)
-	require.NotNil(t, members[1].Part.frame)
+	require.True(t, members[1].Part.fastReduce)
+	require.Nil(t, members[1].Part.frame)
+	require.NotNil(t, finishViewSearchStages(t, ctx, []*ViewSearchPart{members[1].Part}))
 }
 
 func TestViewSearchMergedFeaturesBelongToPhysicalScan(t *testing.T) {
@@ -336,7 +456,9 @@ func TestViewSearchMergedFilterAndGroupBy(t *testing.T) {
 				var control ViewSearchPart
 				defer control.Release()
 				require.NoError(t, control.Scan(ctx, m.Input, ts.Segments, false))
+				require.False(t, m.Input.fastReduce)
 				if filter {
+					require.Zero(t, m.Input.Schedule)
 					want := ViewFilterResult([]*ViewSearchPart{&control})
 					got := ViewFilterResult([]*ViewSearchPart{m.Part})
 					require.Equal(t, want.FilterValidCounts, got.FilterValidCounts)

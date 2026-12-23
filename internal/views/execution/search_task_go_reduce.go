@@ -137,7 +137,7 @@ func resolveGroupByOptions(segDFs []*chain.DataFrame, results []*segments.Search
 }
 
 // executeGoReduce only performs cross-segment reduction. L1 rerank, late
-// materialization, and result encoding are separate stages in Search.Execute.
+// materialization, and result encoding are separate view search stages.
 func (t *Search) executeGoReduce(
 	segDFs []*chain.DataFrame,
 	topK int64,
@@ -301,6 +301,13 @@ func lateMaterializeOutputFields(
 	}
 	reducesourceMappingStage.Observe(time.Since(mappingStart), stage.Success)
 
+	return lateMaterializeOutputFieldsOrdered(ctx, results, plan, segIndices, segOffsets, searchResultData)
+}
+
+func lateMaterializeOutputFieldsOrdered(ctx context.Context, results []*segments.SearchResult, plan *segcore.SearchPlan, segIndices []int32, segOffsets []int64, searchResultData *schemapb.SearchResultData) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	fillStart := time.Now()
 	protoBytes, err := segcore.FillOutputFieldsOrdered(ctx, results, plan, segIndices, segOffsets)
 	reducefillStage.Observe(time.Since(fillStart), stage.Outcome(err))
@@ -329,6 +336,7 @@ func emptyDF() *chain.DataFrame {
 }
 
 var (
+	taskFastReduce           = stage.New("queryNode", "search_task", "fast_reduce")
 	reducesourceMappingStage = stage.New("queryNode", "reduce", "source_mapping")
 	reduceheapStage          = stage.New("queryNode", "reduce", "heap_merge")
 	reducemarshalStage       = stage.New("queryNode", "reduce", "marshal_reduce")
