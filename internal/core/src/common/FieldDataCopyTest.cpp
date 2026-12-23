@@ -769,5 +769,192 @@ TEST(FieldDataNullCountTest, VectorValidRowsCountFilledRows) {
     }
 }
 
+// Fills nullable vector data through the four-argument overload with a mixed
+// batch whose bitmap starts at bit 3, an all-null batch, a batch without a
+// bitmap and a mixed batch whose bitmap starts at bit 5. make_rows(first,
+// count) returns the compact values of stored rows [first, first + count).
+// After each batch, check_stored(physical, stored) checks DataSize() and the
+// stored rows; physical maps each logical row to its stored row, -1 if null.
+template <typename MakeRows, typename CheckStored>
+void
+ExpectNullableVectorBatches(FieldDataBase& field,
+                            MakeRows make_rows,
+                            CheckStored check_stored) {
+    struct Batch {
+        std::vector<bool> valid;
+        size_t offset;
+        bool has_bitmap;
+    };
+    const std::vector<Batch> batches{
+        {{true, false, true, true, false, true}, 3, true},
+        {std::vector<bool>(5, false), 0, true},
+        {std::vector<bool>(3, true), 0, false},
+        {{false, true, true, false, true, false, true}, 5, true},
+    };
+    std::vector<int64_t> physical;
+    int64_t stored = 0;
+    int64_t nulls = 0;
+    for (size_t batch = 0; batch < batches.size(); ++batch) {
+        SCOPED_TRACE(::testing::Message() << "batch=" << batch);
+        const auto& valid = batches[batch].valid;
+        const auto bits = PackValidity(valid, batches[batch].offset);
+        const auto batch_nulls = CountNulls(valid);
+        auto rows =
+            make_rows(stored, static_cast<int64_t>(valid.size()) - batch_nulls);
+        field.FillFieldData(rows.data(),
+                            batches[batch].has_bitmap ? bits.data() : nullptr,
+                            valid.size(),
+                            batches[batch].offset);
+        for (bool row_valid : valid) {
+            physical.push_back(row_valid ? stored++ : -1);
+        }
+        nulls += batch_nulls;
+        ASSERT_EQ(field.Length(), physical.size());
+        EXPECT_EQ(field.get_null_count(), nulls);
+        EXPECT_EQ(
+            field.get_valid_rows(),
+            static_cast<int64_t>(field.Length()) - field.get_null_count());
+        EXPECT_EQ(field.get_valid_rows(), stored);
+        for (size_t row = 0; row < physical.size(); ++row) {
+            EXPECT_EQ(field.is_valid(row), physical[row] >= 0);
+        }
+        check_stored(physical, stored);
+    }
+}
+
+// Nullable vector data stores only its valid rows, so each batch is written
+// after the rows already stored, not at its logical start, and DataSize()
+// covers only the stored rows.
+TEST(FieldDataNullCountTest, NullableVectorBatchesAppendAfterStoredRows) {
+    using SparseRow = knowhere::sparse::SparseRow<SparseValueType>;
+    constexpr int64_t dim = 4;
+    // The values of stored row k depend on k, so a row written at the wrong
+    // stored position reads back different values.
+    auto value = [](int64_t k, int64_t i) {
+        return static_cast<float>(100 + k * 10 + i);
+    };
+    auto sparse_row = [&](int64_t k) {
+        SparseRow row(k % 3 + 1);
+        for (size_t i = 0; i < row.size(); ++i) {
+            row.set_at(i, k * 10 + i, value(k, i));
+        }
+        return row;
+    };
+    auto array_values = [&](int64_t k) {
+        std::vector<float> values((k % 3 + 1) * dim);
+        for (size_t i = 0; i < values.size(); ++i) {
+            values[i] = value(k, i);
+        }
+        return values;
+    };
+    for (int capacity : {0, 32}) {
+        SCOPED_TRACE(::testing::Message() << "capacity=" << capacity);
+
+        FieldData<FloatVector> dense_data(
+            dim, DataType::VECTOR_FLOAT, true, capacity);
+        FieldDataBase& dense = dense_data;
+        ExpectNullableVectorBatches(
+            dense,
+            [&](int64_t first, int64_t count) {
+                std::vector<float> rows(count * dim);
+                for (int64_t k = 0; k < count; ++k) {
+                    for (int64_t i = 0; i < dim; ++i) {
+                        rows[k * dim + i] = value(first + k, i);
+                    }
+                }
+                return rows;
+            },
+            [&](const std::vector<int64_t>& physical, int64_t stored) {
+                EXPECT_EQ(dense.DataSize(),
+                          stored * dim * static_cast<int64_t>(sizeof(float)));
+                const auto* data = static_cast<const float*>(dense.Data());
+                for (int64_t k = 0; k < stored; ++k) {
+                    for (int64_t i = 0; i < dim; ++i) {
+                        EXPECT_EQ(data[k * dim + i], value(k, i));
+                    }
+                }
+                for (size_t row = 0; row < physical.size(); ++row) {
+                    const void* expected = physical[row] < 0
+                                               ? nullptr
+                                               : data + physical[row] * dim;
+                    EXPECT_EQ(dense.RawValue(row), expected);
+                }
+            });
+
+        FieldData<SparseFloatVector> sparse_data(
+            DataType::VECTOR_SPARSE_U32_F32, true, capacity);
+        FieldDataBase& sparse = sparse_data;
+        ExpectNullableVectorBatches(
+            sparse,
+            [&](int64_t first, int64_t count) {
+                std::vector<SparseRow> rows;
+                for (int64_t k = first; k < first + count; ++k) {
+                    rows.push_back(sparse_row(k));
+                }
+                return rows;
+            },
+            [&](const std::vector<int64_t>& physical, int64_t stored) {
+                const auto* data = static_cast<const SparseRow*>(sparse.Data());
+                int64_t bytes = 0;
+                for (int64_t k = 0; k < stored; ++k) {
+                    const auto expected = sparse_row(k);
+                    const auto expected_bytes =
+                        static_cast<int64_t>(expected.data_byte_size());
+                    bytes += expected_bytes;
+                    EXPECT_EQ(sparse.DataSize(k), expected_bytes);
+                    ASSERT_EQ(data[k].size(), expected.size());
+                    for (size_t i = 0; i < expected.size(); ++i) {
+                        EXPECT_EQ(data[k][i].id, expected[i].id);
+                        EXPECT_EQ(data[k][i].val, expected[i].val);
+                    }
+                }
+                EXPECT_EQ(sparse.DataSize(), bytes);
+                EXPECT_ANY_THROW(sparse.DataSize(stored));
+                for (size_t row = 0; row < physical.size(); ++row) {
+                    const void* expected =
+                        physical[row] < 0 ? nullptr : data + physical[row];
+                    EXPECT_EQ(sparse.RawValue(row), expected);
+                }
+            });
+
+        FieldData<VectorArray> array_data(
+            dim, DataType::VECTOR_FLOAT, true, capacity);
+        FieldDataBase& arrays = array_data;
+        ExpectNullableVectorBatches(
+            arrays,
+            [&](int64_t first, int64_t count) {
+                std::vector<VectorArray> rows;
+                rows.reserve(count);
+                for (int64_t k = first; k < first + count; ++k) {
+                    const auto values = array_values(k);
+                    rows.emplace_back(values.data(),
+                                      static_cast<int>(values.size() / dim),
+                                      dim,
+                                      DataType::VECTOR_FLOAT);
+                }
+                return rows;
+            },
+            [&](const std::vector<int64_t>&, int64_t stored) {
+                const auto* data =
+                    static_cast<const VectorArray*>(arrays.Data());
+                int64_t bytes = 0;
+                for (int64_t k = 0; k < stored; ++k) {
+                    const auto expected = array_values(k);
+                    const auto expected_bytes = expected.size() * sizeof(float);
+                    bytes += expected_bytes;
+                    EXPECT_EQ(arrays.DataSize(k),
+                              static_cast<int64_t>(expected_bytes));
+                    ASSERT_EQ(data[k].byte_size(), expected_bytes);
+                    EXPECT_EQ(
+                        std::memcmp(
+                            data[k].data(), expected.data(), expected_bytes),
+                        0);
+                }
+                EXPECT_EQ(arrays.DataSize(), bytes);
+                EXPECT_ANY_THROW(arrays.DataSize(stored));
+            });
+    }
+}
+
 }  // namespace
 }  // namespace milvus
