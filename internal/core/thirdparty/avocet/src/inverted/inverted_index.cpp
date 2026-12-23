@@ -193,8 +193,7 @@ BuildSerializer<Key>::Metadata(bool encrypted) const {
     const bool positioned = info.position_format.has_value();
     if (!stats.Valid() || !AcceptsPositions<Key>(positioned) ||
         writer_.with_positions_ != positioned ||
-        (writer_.validity_ &&
-         writer_.validity_->View().RowCount() != info.row_count))
+        info.row_count != writer_.expected_rows_)
         InvalidState("Invalid Avocet build metadata");
     Properties m{
         {"avocet.family", "inverted"},
@@ -281,8 +280,10 @@ Writer<Key>::IntoIndex(milvus::OpContext* context) && noexcept {
             InvalidState("Cannot consume an Avocet build during serialization");
         auto built = std::move(built_);
         auto validity = std::move(validity_);
-        return InvertedIndex<Key>::AttachValidity(
-            std::move(*built).OpenBuilt(context), std::move(validity));
+        return InvertedIndex<Key>::CheckAndAttachValidity(
+            std::move(*built).OpenBuilt(context),
+            expected_rows_,
+            std::move(validity));
     });
 }
 
@@ -350,14 +351,18 @@ InvertedIndex<Key>::~InvertedIndex() = default;
 
 template <ScalarKey Key>
 std::shared_ptr<InvertedIndex<Key>>
-InvertedIndex<Key>::AttachValidity(
+InvertedIndex<Key>::CheckAndAttachValidity(
     std::shared_ptr<InvertedIndex<Key>> index,
+    uint64_t expected_rows,
     std::unique_ptr<avocet::internal::RowValidity> validity) {
     if (!index)
         InvalidState("Avocet backend returned a null index");
+    if (!std::cmp_equal(expected_rows, index->Count()))
+        InvalidState(
+            "Avocet backend count disagrees with the declared row count");
     if (validity) {
-        if (!std::cmp_equal(validity->View().RowCount(), index->Count()))
-            InvalidState("Avocet backend count disagrees with row validity");
+        if (validity->View().RowCount() != expected_rows)
+            InvalidState("Avocet validity has the wrong row count");
         index->validity_ = std::move(validity);
     }
     return index;
@@ -435,7 +440,8 @@ template <ScalarKey Key>
 Writer<Key>::Writer(const BuildConfig& config,
                     std::unique_ptr<Builder<Key>> builder)
     : builder_(std::move(builder)),
-      remaining_rows_(config.row_count),
+      expected_rows_(config.row_count),
+      remaining_rows_(expected_rows_),
       with_positions_(config.with_positions) {
     if (!builder_)
         InvalidState("Avocet backend returned a null builder");
@@ -520,8 +526,10 @@ InvertedIndex<Key>::Open(Source input,
         const auto info = inverted::ReadInfo(source, context);
         CheckFormats(*backend, info);
 
-        return AttachValidity(backend->Open(std::move(source), config, context),
-                              nullptr);
+        return CheckAndAttachValidity(
+            backend->Open(std::move(source), config, context),
+            info.row_count,
+            nullptr);
     });
 }
 
@@ -544,7 +552,8 @@ InvertedIndex<Key>::OpenAsync(Source input,
 
         auto index = co_await backend->OpenAsync(
             std::move(source), std::move(config), context);
-        co_return AttachValidity(std::move(index), nullptr);
+        co_return CheckAndAttachValidity(
+            std::move(index), info.row_count, nullptr);
     } catch (...) {
         co_return avocet::internal::CurrentFailure();
     }

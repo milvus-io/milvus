@@ -191,8 +191,9 @@ class InvertedIndex : public Index,
     friend class inverted::Writer<Key>;
 
     static std::shared_ptr<InvertedIndex>
-    AttachValidity(std::shared_ptr<InvertedIndex> index,
-                   std::unique_ptr<internal::RowValidity> validity);
+    CheckAndAttachValidity(std::shared_ptr<InvertedIndex> index,
+                           uint64_t expected_rows,
+                           std::unique_ptr<internal::RowValidity> validity);
 
     std::unique_ptr<internal::RowValidity> validity_;
 };

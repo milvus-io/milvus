@@ -114,20 +114,23 @@ TEST(InvertedMetadata, RejectsInvalidBackendEstimatesAndFormats) {
               ErrorCode::InvalidConfiguration);
 }
 
-TEST(InvertedMetadata, RowCountMustMatchStoredValidity) {
-    auto state = StartRecording<int64_t>();
-    auto writer =
-        Family::Writer::Create(
-            {.row_count = 0, .store_validity = true, .options = kOptions})
-            .value();
-    writer->Finish(nullptr).value();
-    ++state->documents;
-    ExpectNativeCode(DescribeBuild(*writer), milvus::UnexpectedError);
-    EXPECT_TRUE(writer->IsUsable());
-    ExpectNativeCode(std::move(*writer).IntoIndex(nullptr),
-                     milvus::UnexpectedError);
-    EXPECT_FALSE(writer->IsUsable());
-    EXPECT_EQ(state->indexes, 0);
+TEST(InvertedMetadata, ChecksBackendRowsWithAndWithoutValidity) {
+    for (bool store : {false, true}) {
+        SCOPED_TRACE(store);
+        auto state = StartRecording<int64_t>();
+        auto writer =
+            Family::Writer::Create(
+                {.row_count = 0, .store_validity = store, .options = kOptions})
+                .value();
+        writer->Finish(nullptr).value();
+        ++state->documents;
+        ExpectNativeCode(DescribeBuild(*writer), milvus::UnexpectedError);
+        EXPECT_TRUE(writer->IsUsable());
+        ExpectNativeCode(std::move(*writer).IntoIndex(nullptr),
+                         milvus::UnexpectedError);
+        EXPECT_FALSE(writer->IsUsable());
+        EXPECT_EQ(state->indexes, 0);
+    }
 }
 
 }  // namespace

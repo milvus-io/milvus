@@ -48,6 +48,7 @@ class Writer final : public InvertedIndexWriter<Key> {
     std::unique_ptr<Builder<Key>> builder_;
     std::unique_ptr<BuildResult<Key>> built_;
     std::unique_ptr<internal::RowValidity> validity_;
+    const uint64_t expected_rows_;
     uint64_t remaining_rows_;
     const bool with_positions_;
     mutable std::atomic_flag writing_{};
