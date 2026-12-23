@@ -707,10 +707,11 @@ func formatLocalStoragePath(value string) string {
 }
 
 type MetaStoreConfig struct {
-	MetaStoreType   ParamItem `refreshable:"false"`
-	PaginationSize  ParamItem `refreshable:"true"`
-	ReadConcurrency ParamItem `refreshable:"true"`
-	MaxEtcdTxnNum   ParamItem `refreshable:"true"`
+	MetaStoreType      ParamItem `refreshable:"false"`
+	PaginationSize     ParamItem `refreshable:"true"`
+	ReadConcurrency    ParamItem `refreshable:"true"`
+	MaxEtcdTxnNum      ParamItem `refreshable:"true"`
+	ParallelScanRanges ParamItem `refreshable:"true"`
 }
 
 func (p *MetaStoreConfig) Init(base *BaseTable) {
@@ -754,6 +755,18 @@ func (p *MetaStoreConfig) Init(base *BaseTable) {
 		},
 	}
 	p.MaxEtcdTxnNum.Init(base.mgr)
+
+	p.ParallelScanRanges = ParamItem{
+		Key:          "metastore.parallelScanRanges",
+		Version:      "3.1.0",
+		DefaultValue: "8",
+		Doc: `Number of parallel etcd ranges for each RootCoord child metadata prefix during recovery.
+All ranges and pages of one prefix read the same revision. Set to 1 for the original serial prefix walk. Maximum 64.`,
+		Formatter: func(value string) string {
+			return strconv.Itoa(min(max(getAsInt(value), 1), 64))
+		},
+	}
+	p.ParallelScanRanges.Init(base.mgr)
 
 	// TODO: The initialization operation of metadata storage is called in the initialization phase of every node.
 	// There should be a single initialization operation for meta store, then move the metrics registration to there.
