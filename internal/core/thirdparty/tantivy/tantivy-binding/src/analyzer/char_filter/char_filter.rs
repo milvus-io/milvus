@@ -408,12 +408,17 @@ impl FilteredText {
                 let (original_start, original_end) = self.correct_offsets(start, end);
                 output.text.push_str(replacement);
                 let source = &self.text[start..end];
+                // An identity span still needs a correction if it cancels an
+                // earlier shift, e.g. x -> ab followed by deleting a and b -> x.
                 let preserves_single_char_offsets = !source.is_empty()
                     && source.chars().nth(1).is_none()
                     && !replacement.is_empty()
                     && replacement.chars().nth(1).is_none()
                     && original_start == output_start
-                    && original_end == output.text.len();
+                    && original_end == output.text.len()
+                    && output_corrections
+                        .last()
+                        .is_none_or(|last| last.post_delta() == 0);
                 if !preserves_single_char_offsets {
                     Self::push_span_correction(
                         output_corrections,
