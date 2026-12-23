@@ -7,8 +7,11 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <type_traits>
+#include <variant>
 
 #include "avocet/index.h"
+#include "avocet/query.h"
 
 namespace avocet {
 
@@ -26,21 +29,80 @@ class InvertedIndex;
 template <ScalarKey Key>
 class InvertedIndexWriter;
 
-/** @brief Request state that pins its inverted index through destruction.
- * Backends implement DoSearch for bitmaps and may add DoCount for counts.
- * Override the corresponding async hooks for reads that suspend.
+/** @brief Inverted queries borrow inputs until Search or SearchAsync completes. */
+template <ScalarKey Key>
+using InvertedQuery = std::conditional_t<
+    NumericKey<Key>,
+    std::variant<In<Key>, Range<Key>, NumericRange>,
+    std::conditional_t<
+        std::same_as<Key, Utf8>,
+        std::variant<In<Key>, Range<Key>, Pattern, Fuzzy, Match, Phrase>,
+        std::variant<In<Key>, Range<Key>, Pattern, PrefixedUtf8Pattern>>>;
+
+/** @brief Execute one query at a time with a borrowed request context.
+ * Pins its index until destruction. Keep the searcher alive through completion.
+ * Backends implement DoSearch and may add DoCount and asynchronous hooks.
  */
 template <ScalarKey Key>
-class InvertedSearcher : public Searcher<Key> {
+class InvertedSearcher {
+ public:
+    virtual ~InvertedSearcher() = default;
+    InvertedSearcher(const InvertedSearcher&) = delete;
+    InvertedSearcher&
+    operator=(const InvertedSearcher&) = delete;
+
+    /** @brief Borrow the query and bitmap until return.
+     * Discard partial output after cancellation or failure.
+     */
+    [[nodiscard]] Result<void>
+    Search(const InvertedQuery<Key>& query, BitmapCollector collector) noexcept;
+
+    /** @brief Count distinct hits. The result is available only on success. */
+    [[nodiscard]] Result<uint64_t>
+    Search(const InvertedQuery<Key>& query,
+           std::same_as<CountCollector> auto) noexcept;
+
+    /** @brief The lazy task owns both descriptors. Keep the searcher and
+     * referenced buffers alive and exclusively borrowed until completion.
+     */
+    [[nodiscard]] folly::coro::Task<Result<void>>
+    SearchAsync(InvertedQuery<Key> query, BitmapCollector collector) &;
+
+    /** @brief Borrow the query buffers until the count completes. */
+    [[nodiscard]] folly::coro::Task<Result<uint64_t>>
+    SearchAsync(InvertedQuery<Key> query, std::same_as<CountCollector> auto) &;
+
  protected:
     InvertedSearcher(const InvertedIndex<Key>& index,
                      milvus::OpContext* context)
-        : Searcher<Key>(context, index.Count()),
-          index_(index.shared_from_this()) {
+        : index_(index.shared_from_this()),
+          context_(context),
+          rows_(index.Count()) {
+    }
+
+    virtual void
+    DoSearch(const InvertedQuery<Key>& query, BitmapCollector collector) = 0;
+
+    // A backend that can suspend overrides this hook.
+    virtual folly::coro::Task<void>
+    DoSearchAsync(const InvertedQuery<Key>& query, BitmapCollector collector) {
+        DoSearch(query, collector);
+        co_return;
+    }
+
+    // Backends without a count implementation report Unsupported.
+    virtual uint64_t
+    DoCount(const InvertedQuery<Key>& query);
+
+    virtual folly::coro::Task<uint64_t>
+    DoCountAsync(const InvertedQuery<Key>& query) {
+        co_return DoCount(query);
     }
 
  private:
     std::shared_ptr<const InvertedIndex<Key>> index_;
+    const milvus::OpContext* context_;
+    const int64_t rows_;
 };
 
 /** @brief Query families available on a particular open index.

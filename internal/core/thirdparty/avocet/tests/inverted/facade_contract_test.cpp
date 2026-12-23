@@ -43,7 +43,7 @@ static_assert(!std::copy_constructible<FileKey>);
 static_assert(std::has_virtual_destructor_v<avocet::Index> &&
               !std::copy_constructible<avocet::Index>);
 static_assert(std::is_abstract_v<IndexWriter<Family>>);
-static_assert(std::is_abstract_v<Searcher<int64_t>>);
+static_assert(std::is_abstract_v<Family::Searcher>);
 
 struct MissingFactory : Family {
     struct Writer : IndexWriter<MissingFactory> {};
@@ -78,7 +78,7 @@ template <class S>
 concept AsyncOnTemporary = requires(S&& s, BitmapCollector out) {
     std::move(s).SearchAsync(In<int64_t>{}, out);
 };
-static_assert(!AsyncOnTemporary<Searcher<int64_t>>);
+static_assert(!AsyncOnTemporary<Family::Searcher>);
 
 struct State {
     LoadingResourceUsage estimate{{256, 128}, {64, 8}, {32, 4}};

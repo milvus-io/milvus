@@ -16,7 +16,7 @@ add_library(avocet STATIC
     src/file_key.cpp
     src/inverted/index_file.cpp
     src/status.cpp
-    src/searcher.cpp
+    src/inverted/searcher.cpp
     src/validity.cpp
     src/inverted/inverted_index.cpp)
 add_library(avocet::avocet ALIAS avocet)

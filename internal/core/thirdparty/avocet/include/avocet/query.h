@@ -128,16 +128,6 @@ struct Phrase {
     uint32_t slop{0};
 };
 
-/** @brief Inverted queries borrow inputs until Search or SearchAsync completes. */
-template <ScalarKey Key>
-using InvertedQuery = std::conditional_t<
-    NumericKey<Key>,
-    std::variant<In<Key>, Range<Key>, NumericRange>,
-    std::conditional_t<
-        std::same_as<Key, Utf8>,
-        std::variant<In<Key>, Range<Key>, Pattern, Fuzzy, Match, Phrase>,
-        std::variant<In<Key>, Range<Key>, Pattern, PrefixedUtf8Pattern>>>;
-
 /** @brief Borrow a mutable output bit range; bit zero is the word's low bit.
  * The caller owns aligned uint64_t storage until query completion. The
  * index validates extent and count before use and preserves all outside bits.

@@ -58,68 +58,6 @@ class ValidityView {
     uint64_t rows_;
 };
 
-/** @brief Execute one query at a time with a borrowed request context.
- * Keep the searcher alive until the search completes. Moving its owning
- * unique_ptr does not move the searcher or invalidate a pending task.
- */
-template <ScalarKey Key>
-class Searcher {
- public:
-    virtual ~Searcher() = default;
-    Searcher(const Searcher&) = delete;
-    Searcher&
-    operator=(const Searcher&) = delete;
-
-    /** @brief Borrow the query and bitmap until return.
-     * Discard partial output after cancellation or failure.
-     */
-    [[nodiscard]] Result<void>
-    Search(const InvertedQuery<Key>& query, BitmapCollector collector) noexcept;
-
-    /** @brief Count distinct hits. The result is available only on success. */
-    [[nodiscard]] Result<uint64_t>
-    Search(const InvertedQuery<Key>& query,
-           std::same_as<CountCollector> auto) noexcept;
-
-    /** @brief The lazy task owns both descriptors. Keep the searcher and
-     * referenced buffers alive and exclusively borrowed until completion.
-     */
-    [[nodiscard]] folly::coro::Task<Result<void>>
-    SearchAsync(InvertedQuery<Key> query, BitmapCollector collector) &;
-
-    /** @brief Borrow the query buffers until the count completes. */
-    [[nodiscard]] folly::coro::Task<Result<uint64_t>>
-    SearchAsync(InvertedQuery<Key> query, std::same_as<CountCollector> auto) &;
-
- protected:
-    Searcher(const milvus::OpContext* context, int64_t rows)
-        : context_(context), rows_(rows) {
-    }
-
-    virtual void
-    DoSearch(const InvertedQuery<Key>& query, BitmapCollector collector) = 0;
-
-    // A backend that can suspend overrides this hook.
-    virtual folly::coro::Task<void>
-    DoSearchAsync(const InvertedQuery<Key>& query, BitmapCollector collector) {
-        DoSearch(query, collector);
-        co_return;
-    }
-
-    // Backends without a count implementation report Unsupported.
-    virtual uint64_t
-    DoCount(const InvertedQuery<Key>& query);
-
-    virtual folly::coro::Task<uint64_t>
-    DoCountAsync(const InvertedQuery<Key>& query) {
-        co_return DoCount(query);
-    }
-
- private:
-    const milvus::OpContext* context_;
-    const int64_t rows_;
-};
-
 /** @brief Common ownership for immutable indexes of different families.
  * Keep the family type when opening or building an index for queries.
  */
