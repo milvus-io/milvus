@@ -1829,6 +1829,19 @@ func TestComponentParam(t *testing.T) {
 
 		assert.Equal(t, false, Params.EnableWorkerSQCostMetrics.GetAsBool())
 
+		assert.Equal(t, 0.01, Params.TextMatchCandidateRatio.GetAsFloat())
+		params.Save("queryNode.segcore.textMatchCandidateRatio", "0.05")
+		assert.Equal(t, 0.05, Params.TextMatchCandidateRatio.GetAsFloat())
+		for _, off := range []string{"-1", "NaN", "-Inf", "abc", ""} {
+			params.Save("queryNode.segcore.textMatchCandidateRatio", off)
+			assert.Equal(t, 0.0, Params.TextMatchCandidateRatio.GetAsFloat(), off)
+		}
+		for _, all := range []string{"7", "+Inf"} {
+			params.Save("queryNode.segcore.textMatchCandidateRatio", all)
+			assert.Equal(t, 1.0, Params.TextMatchCandidateRatio.GetAsFloat(), all)
+		}
+		params.Remove("queryNode.segcore.textMatchCandidateRatio")
+
 		params.Save("querynode.gracefulStopTimeout", "100")
 		assert.Equal(t, 100*time.Second, Params.GracefulStopTimeout.GetAsDuration(time.Second))
 

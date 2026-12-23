@@ -314,6 +314,14 @@ DEFINE_PROMETHEUS_COUNTER(internal_expr_cache_hit_total,
                           internal_expr_cache_hit_total,
                           {});
 
+DEFINE_PROMETHEUS_COUNTER_FAMILY(
+    internal_text_match_candidate_rows_total,
+    "[cpp]rows a text match looked up one by one instead of decoding whole "
+    "posting lists");
+DEFINE_PROMETHEUS_COUNTER(internal_text_match_candidate_rows_total,
+                          internal_text_match_candidate_rows_total,
+                          {});
+
 // growing interim index async first-build metrics
 std::map<std::string, std::string> growingIndexBuildLabels{
     {"type", "first_build"}};

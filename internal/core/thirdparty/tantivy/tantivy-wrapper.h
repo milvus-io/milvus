@@ -54,6 +54,33 @@ guess_data_type() {
               typeid(T).name());
 }
 
+// Owns a cursor from TantivyIndexWrapper::create_text_match_cursor. The
+// cursor pins the index snapshot it was opened on; use it from one thread at
+// a time.
+class TextMatchCursor {
+ public:
+    explicit TextMatchCursor(void* cursor) : cursor_(cursor) {
+    }
+
+    ~TextMatchCursor() {
+        tantivy_free_text_match_cursor(cursor_);
+    }
+
+    NO_COPY_OR_ASSIGN(TextMatchCursor);
+
+    // Sets hits[i] to 1 when docs[i] matches and to 0 otherwise. docs must be
+    // in ascending order.
+    void
+    match(const uint32_t* docs, size_t len, uint8_t* hits) {
+        auto res = RustResultWrapper(
+            tantivy_text_match_cursor_match(cursor_, docs, len, hits));
+        AssertTantivyOk(res, "TextMatchCursor.match: {}", res.result_->error);
+    }
+
+ private:
+    void* cursor_;
+};
+
 // TODO: should split this into IndexWriter & IndexReader.
 struct TantivyIndexWrapper {
     using IndexWriter = void*;
@@ -1009,6 +1036,26 @@ struct TantivyIndexWrapper {
             res, "TantivyIndexWrapper.match_query: {}", res.result_->error);
         AssertInfo(res.result_->value.tag == Value::Tag::None,
                    "TantivyIndexWrapper.match_query: invalid result type");
+    }
+
+    // Opens a cursor that answers match_query for chosen documents only.
+    // Returns nullptr when this index cannot map document ids to row offsets.
+    std::unique_ptr<TextMatchCursor>
+    create_text_match_cursor(std::string_view query,
+                             uintptr_t min_should_match) {
+        auto res = RustResultWrapper(tantivy_create_text_match_cursor(
+            reader_, query.data(), query.size(), min_should_match));
+        AssertTantivyOk(res,
+                        "TantivyIndexWrapper.create_text_match_cursor: {}",
+                        res.result_->error);
+        AssertInfo(res.result_->value.tag == Value::Tag::Ptr,
+                   "TantivyIndexWrapper.create_text_match_cursor: invalid "
+                   "result type");
+        auto* cursor = res.result_->value.ptr._0;
+        if (cursor == nullptr) {
+            return nullptr;
+        }
+        return std::make_unique<TextMatchCursor>(cursor);
     }
 
     void

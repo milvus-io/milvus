@@ -265,6 +265,27 @@ func TestWatchKnowhereFetchThreadPoolSize(t *testing.T) {
 	assert.EqualValues(t, 32, size)
 }
 
+func TestWatchTextMatchCandidateRatio(t *testing.T) {
+	base := paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil))
+	t.Cleanup(base.Manager().Close)
+	pt := &paramtable.ComponentParam{}
+	pt.Init(base)
+	key := pt.QueryNodeCfg.TextMatchCandidateRatio.Key
+	ratio := -1.0
+	watchTextMatchCandidateRatio(pt, func(v float64) { ratio = v })
+
+	// The first override, a change, an unusable value and the removal of the
+	// override must each reach segcore.
+	require.NoError(t, pt.Save(key, "0"))
+	assert.Equal(t, 0.0, ratio)
+	require.NoError(t, pt.Save(key, "0.05"))
+	assert.Equal(t, 0.05, ratio)
+	require.NoError(t, pt.Save(key, "NaN"))
+	assert.Equal(t, 0.0, ratio)
+	require.NoError(t, pt.Remove(key))
+	assert.Equal(t, 0.01, ratio)
+}
+
 func TestSetupCoreConfigChangeCallback(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()

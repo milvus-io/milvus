@@ -4954,6 +4954,8 @@ type queryNodeConfig struct {
 
 	ExprEvalBatchSize ParamItem `refreshable:"false"`
 
+	TextMatchCandidateRatio ParamItem `refreshable:"true"`
+
 	// delete snapshot dump batch size
 	DeleteDumpBatchSize ParamItem `refreshable:"false"`
 
@@ -6717,6 +6719,29 @@ user-task-polling:
 		Doc:          "expr eval batch size for getnext interface",
 	}
 	p.ExprEvalBatchSize.Init(base.mgr)
+
+	p.TextMatchCandidateRatio = ParamItem{
+		Key:          "queryNode.segcore.textMatchCandidateRatio",
+		Version:      "3.1.0",
+		DefaultValue: "0.01",
+		Formatter: func(v string) string {
+			// A share of rows. Anything that is not a number above 0 turns
+			// the candidate path off.
+			ratio := getAsFloat(v)
+			if math.IsNaN(ratio) || ratio <= 0 {
+				return "0"
+			}
+			if ratio > 1 {
+				return "1"
+			}
+			return v
+		},
+		Doc: `A row-level text match that runs after other filter conditions checks only the rows they kept,
+seeking each posting list to them, while those rows stay within this share of the rows scanned so far.
+Past it, it reads the posting lists for the whole segment. With the expression cache on, the share
+is capped at about one row in 4096, and the cache serves the rest. 0 always reads whole posting lists.`,
+	}
+	p.TextMatchCandidateRatio.Init(base.mgr)
 
 	p.DeleteDumpBatchSize = ParamItem{
 		Key:          "queryNode.segcore.deleteDumpBatchSize",

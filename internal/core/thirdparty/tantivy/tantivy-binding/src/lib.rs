@@ -31,6 +31,7 @@ mod log;
 mod log_c;
 mod milvus_id_collector;
 mod string_c;
+mod text_match_cursor;
 mod token_stream_c;
 mod tokenizer_c;
 mod util;

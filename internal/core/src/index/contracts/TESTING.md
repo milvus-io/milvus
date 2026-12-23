@@ -60,7 +60,7 @@ only checking that a call returned.
 | `INullReader` | Exact complementary masks, all valid/all null, packed boundaries, empty batches, independent returned bitmap, and own coordinate domain |
 | `IScalarValueReader` | Owned `Lookup`, null, repeated and unordered `Gather`, callback ordering/validity, and borrowed view copied inside callback |
 | `IPatternMatchReader` | Each operator, literal escaping, exact versus candidate result, and per call routing guard |
-| `ITextMatchReader` | Match, phrase and fuzzy semantics, analyzer variants, null exclusion, result size |
+| `ITextMatchReader`, `ITextMatchCursor` | Match, phrase and fuzzy semantics, analyzer variants, null exclusion, result size; a cursor agrees with the segment-wide match |
 | `INgramReader`, `ISpatialReader` | Eligible calls return candidate supersets, never drop true rows, retain Count/domain, and require consumer refinement |
 | `IJsonIndexReader`, `JsonResolvedReader` | Path/cast vocabulary, unsupported versus absent path, borrows resolved child reader, moved handle lifetime, ordinary predicate behavior after resolution |
 | `IVectorReader` | Search and filtered logical IDs, metadata, nullable mapping, owned value retrieval, prepared parameters, and empty physical state; per operation support checked for iterators, refine, sparse and embedding lists |
@@ -77,6 +77,7 @@ only checking that a call returned.
 | `IScalarValueReader::Lookup`, `Gather` | Owned strings after reader destruction; null lookup; all offsets and packed-bit boundary; Gather empty, ordered/unaligned/repeated offsets, callback validity and one visit per request, NUL/Unicode copied during callback |
 | `IPatternMatchReader::ShouldUseForOp`, `PatternMatchIsExact`, `PatternMatch` | Per-call guard at short/empty literal, stable per-operation exact/candidate declaration, SQL LIKE versus literal prefix/postfix/inner and regex, escaping/NUL/Unicode, NULL, high cardinality, candidate superset and independent bitmaps |
 | `ITextMatchReader::MatchQuery`, `PhraseMatchQuery`, `FuzzyMatchQuery` | Token and analyzer cases, threshold 0/above token count, phrase order/slop, edit distance 0/1/2, empty query, all-null/empty reader, exact Count-sized bitmap |
+| `ITextMatchReader::OpenMatchCursor`, `ITextMatchCursor::Match` | Every Match case again through a cursor: hits equal `MatchQuery` and validity equals `IsNotNull` for all documents, for a subset, for no document, and for a call that starts over; `nullptr` is allowed when documents are not at row offsets |
 | `INgramReader::CanHandle`, `Candidates` | Literal length threshold, pattern operation, UTF-8, empty input, initial mask, candidate superset and repeated AND idempotence |
 | `INgramReader::CanHandleConditionTree`, `ConditionTreeCandidates` | Decoded necessary-condition trees, AND/OR, Unicode/NUL, planner fallback, caller-side malformed/version errors before reader calls, and candidate supersets checked against the Rust matcher |
 | `ISpatialReader::Candidates` | Each spatial relation, MBR superset retains true hits, null rows, empty candidate result, result size and repeatability |

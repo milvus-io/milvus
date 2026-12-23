@@ -59,6 +59,9 @@ void
 SetDefaultOptimizeExprEnable(bool val);
 
 void
+SetTextMatchCandidateRatio(double val);
+
+void
 SetDefaultDriverPrefetchEnable(bool val);
 
 void

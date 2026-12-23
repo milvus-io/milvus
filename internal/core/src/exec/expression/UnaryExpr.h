@@ -1134,7 +1134,18 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     CanUseIndexForArray();
 
     VectorPtr
-    ExecTextMatch(const OffsetVector* offsets);
+    ExecTextMatch(EvalCtx& context);
+
+    // Answers one batch of a row-level TextMatch by looking up only the rows
+    // that `bitmap_input` leaves active. Returns nullptr when the caller
+    // should compute the segment-wide bitmap instead. `cache_backed` says the
+    // expression cache would keep that bitmap for later queries.
+    VectorPtr
+    TryExecTextMatchOnCandidates(TargetBitmapView bitmap_input,
+                                 std::string_view query,
+                                 uint32_t min_should_match,
+                                 int64_t batch_size,
+                                 bool cache_backed);
 
     std::optional<VectorPtr>
     ExecNgramMatch(EvalCtx& context);
@@ -1178,6 +1189,10 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     SingleElement value_arg_;
     PinWrapper<index::BsonInvertedIndex*> bson_index_{nullptr};
     bool enable_sub_expr_cache_write_{true};
+
+    // Candidate-only text match state; see TryExecTextMatchOnCandidates.
+    std::unique_ptr<index::ITextMatchCursor> text_match_cursor_;
+    int64_t text_match_candidates_seen_{0};
 
     // Cached regex objects — constructed once per segment, reused across batches.
     bool regex_cache_inited_{false};

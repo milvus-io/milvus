@@ -101,6 +101,11 @@ SetDefaultOptimizeExprEnable(bool val) {
 }
 
 void
+SetTextMatchCandidateRatio(double val) {
+    milvus::SetTextMatchCandidateRatio(val);
+}
+
+void
 SetDefaultDriverPrefetchEnable(bool val) {
     milvus::SetDefaultDriverPrefetchEnable(val);
 }

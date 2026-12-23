@@ -3,8 +3,13 @@ use std::ffi::CStr;
 use libc::{c_char, c_void};
 
 use crate::{
-    analyzer::create_analyzer, array::RustResult, cstr_to_str, index_reader::IndexReaderWrapper,
-    log::init_log, util::input_text,
+    analyzer::create_analyzer,
+    array::RustResult,
+    cstr_to_str,
+    index_reader::IndexReaderWrapper,
+    log::init_log,
+    text_match_cursor::TextMatchCursor,
+    util::{create_binding, free_binding, input_text},
 };
 
 #[no_mangle]
@@ -26,6 +31,59 @@ pub extern "C" fn tantivy_match_query(
                 }
             })
             .into()
+    }
+}
+
+// Opens a cursor for evaluating tantivy_match_query on chosen documents. The
+// result holds a null pointer when this index cannot map document ids to row
+// offsets; callers then use tantivy_match_query. Free a non-null cursor with
+// tantivy_free_text_match_cursor.
+#[no_mangle]
+pub extern "C" fn tantivy_create_text_match_cursor(
+    ptr: *mut c_void,
+    query: *const c_char,
+    query_len: usize,
+    min_should_match: usize,
+) -> RustResult {
+    let real = ptr as *mut IndexReaderWrapper;
+    unsafe {
+        match input_text(query, query_len)
+            .and_then(|query| (*real).text_match_cursor(query, min_should_match))
+        {
+            Ok(Some(cursor)) => RustResult::from_ptr(create_binding(cursor)),
+            Ok(None) => RustResult::from_ptr(std::ptr::null_mut()),
+            Err(e) => RustResult::from_binding_error(&e),
+        }
+    }
+}
+
+// Sets hits[i] to 1 when docs[i] matches and to 0 otherwise. docs must be in
+// ascending order.
+#[no_mangle]
+pub extern "C" fn tantivy_text_match_cursor_match(
+    cursor: *mut c_void,
+    docs: *const u32,
+    len: usize,
+    hits: *mut u8,
+) -> RustResult {
+    if len == 0 {
+        return RustResult::from_success();
+    }
+    if cursor.is_null() || docs.is_null() || hits.is_null() {
+        return RustResult::from_error("text match cursor got a null pointer".to_string());
+    }
+    let real = cursor as *mut TextMatchCursor;
+    unsafe {
+        let docs = std::slice::from_raw_parts(docs, len);
+        let hits = std::slice::from_raw_parts_mut(hits, len);
+        (*real).match_docs(docs, hits).into()
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tantivy_free_text_match_cursor(cursor: *mut c_void) {
+    if !cursor.is_null() {
+        free_binding::<TextMatchCursor>(cursor);
     }
 }
 

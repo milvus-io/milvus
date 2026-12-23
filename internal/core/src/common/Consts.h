@@ -95,6 +95,14 @@ const int64_t DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE = 8192;
 
 const int64_t DEFAULT_DELETE_DUMP_BATCH_SIZE = 10000;
 
+// A row-level text match leaf that runs after other predicates looks up only
+// the rows they left active, seeking each posting list to them, while those
+// rows stay within this share of the rows scanned so far; past it the leaf
+// decodes the whole posting lists once. With the expression cache on, the
+// share is capped much lower, so that the cache keeps serving all but the
+// sparsest filters. 0 disables the candidate path.
+const double DEFAULT_TEXT_MATCH_CANDIDATE_RATIO = 0.01;
+
 const bool DEFAULT_ENABLE_LATEST_DELETE_SNAPSHOT_OPTIMIZATION = true;
 
 constexpr const char* COLLECTION_TTL_FIELD_KEY = "ttl_field";

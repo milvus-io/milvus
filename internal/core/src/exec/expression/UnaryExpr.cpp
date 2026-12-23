@@ -32,9 +32,11 @@
 #include <string_view>
 #include <unordered_set>
 #include <variant>
+#include <vector>
 
 #include "boost/container/vector.hpp"
 #include "boost/cstdint.hpp"
+#include "common/Common.h"
 #include "common/bson_view.h"
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
@@ -1498,7 +1500,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImpl(EvalCtx& context) {
                 OpTypeInvalid,
                 fmt::format("match query does not support iterative filter"));
         }
-        return ExecTextMatch(context.get_offset_input());
+        return ExecTextMatch(context);
     } else if (CanUseNgramIndex()) {
         auto res = ExecNgramMatch(context);
         // If nullopt is returned, it means the query cannot be
@@ -2236,7 +2238,8 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
 }
 
 VectorPtr
-PhyUnaryRangeFilterExpr::ExecTextMatch(const OffsetVector* offsets) {
+PhyUnaryRangeFilterExpr::ExecTextMatch(EvalCtx& context) {
+    const OffsetVector* offsets = context.get_offset_input();
     if (!arg_inited_) {
         value_arg_.SetValue<std::string>(expr_->val_);
         arg_inited_ = true;
@@ -2309,17 +2312,31 @@ PhyUnaryRangeFilterExpr::ExecTextMatch(const OffsetVector* offsets) {
         return mapping ? mapping->ElementIDRangeOfRow(row).first : row;
     };
 
+    const bool cacheable = !elements && IsResultCacheAllowed() &&
+                           segment_->type() == SegmentType::Sealed;
+    // Row-level only: element-level leaves keep the segment-wide path.
+    if (cached_match_res_ == nullptr && !elements &&
+        op_type == proto::plan::OpType::TextMatch) {
+        auto res = TryExecTextMatchOnCandidates(
+            context.get_bitmap_input(),
+            query,
+            min_should_match,
+            real_batch_size,
+            cacheable && ExprResCacheManager::IsEnabled());
+        if (res != nullptr) {
+            return res;
+        }
+        // The segment-wide bitmap answers this batch and every later one.
+        text_match_cursor_.reset();
+    }
+
     // Cache lookup + full-bitset compute via helper
     if (cached_match_res_ == nullptr) {
         // Shared cache slots contain segment-row bitmaps. The element bitmap
         // lives on this expression so every batch uses the same pinned result.
         // A growing text reader may also publish at a fixed active row count.
         const auto visible_count = position(active_count_);
-        const auto* cache_segment =
-            !elements && IsResultCacheAllowed() &&
-                    segment_->type() == SegmentType::Sealed
-                ? segment_
-                : nullptr;
+        const auto* cache_segment = cacheable ? segment_ : nullptr;
         const ExprCacheFlightOptions flight_options{
             op_ctx_ ? &op_ctx_->cancellation_token : nullptr};
         auto cached = exec::ExprCacheHelper::GetOrCompute(
@@ -2402,6 +2419,94 @@ PhyUnaryRangeFilterExpr::ExecTextMatch(const OffsetVector* offsets) {
     return std::make_shared<ColumnVector>(std::move(result),
                                           std::move(valid_result));
 };
+
+namespace {
+
+// Looking up this many rows of a segment is cheap whatever follows, so a
+// burst of candidates or a short last batch does not by itself send the leaf
+// to the segment-wide bitmap.
+constexpr int64_t kTextMatchFreeCandidates = 128;
+
+// When the expression cache keeps the segment-wide bitmap, later queries read
+// it back instead of computing it. Seeking is then worth it only while it is
+// cheaper than that read: about one candidate per 4096 rows.
+constexpr double kTextMatchCachedCandidateRatio = 1.0 / 4096;
+
+}  // namespace
+
+VectorPtr
+PhyUnaryRangeFilterExpr::TryExecTextMatchOnCandidates(
+    TargetBitmapView bitmap_input,
+    std::string_view query,
+    uint32_t min_should_match,
+    int64_t batch_size,
+    bool cache_backed) {
+    auto ratio = TEXT_MATCH_CANDIDATE_RATIO.load();
+    if (!(ratio > 0) || bitmap_input.empty() ||
+        bitmap_input.size() != static_cast<size_t>(batch_size)) {
+        return nullptr;
+    }
+    if (cache_backed) {
+        ratio = std::min(ratio, kTextMatchCachedCandidateRatio);
+    }
+    // Seeking costs a few block decodes per candidate and query term.
+    // Decoding the posting lists costs a little per document they hold, and
+    // the bitmap it yields answers every later batch. So seek while the rows
+    // looked up stay within `ratio` of the rows scanned so far, and compute
+    // the segment-wide bitmap from the batch that breaks it.
+    const auto candidates = static_cast<int64_t>(bitmap_input.count());
+    const auto batch_start = current_data_global_pos_;
+    const auto budget = ratio * static_cast<double>(active_count_);
+    const auto allowed = std::max(
+        ratio * static_cast<double>(batch_start + batch_size),
+        std::min(budget, static_cast<double>(kTextMatchFreeCandidates)));
+    if (static_cast<double>(text_match_candidates_seen_ + candidates) >
+        allowed) {
+        return nullptr;
+    }
+    if (candidates > 0 && text_match_cursor_ == nullptr) {
+        AssertInfo(text_reader_ != nullptr,
+                   "selected text index has no text-match reader");
+        text_match_cursor_ =
+            text_reader_->OpenMatchCursor(query, min_should_match);
+        if (text_match_cursor_ == nullptr) {
+            return nullptr;
+        }
+    }
+    text_match_candidates_seen_ += candidates;
+
+    // Rows outside bitmap_input are left (false, valid): the conjunction does
+    // not read them. Rows the text index does not cover yet are unmatched and
+    // NULL, as in the segment-wide path.
+    TargetBitmap result(batch_size, false);
+    TargetBitmap valid_result(batch_size, true);
+    std::vector<uint32_t> docs;
+    docs.reserve(candidates);
+    for (auto i = bitmap_input.find_first(); i.has_value();
+         i = bitmap_input.find_next(*i)) {
+        const auto doc = batch_start + static_cast<int64_t>(*i);
+        if (doc < selected_covered_row_end_) {
+            docs.push_back(static_cast<uint32_t>(doc));
+        } else {
+            valid_result[*i] = false;
+        }
+    }
+    if (!docs.empty()) {
+        std::vector<uint8_t> hits(docs.size());
+        std::vector<uint8_t> valid(docs.size());
+        text_match_cursor_->Match(docs, hits, valid);
+        for (size_t i = 0; i < docs.size(); ++i) {
+            const auto slot = docs[i] - batch_start;
+            result[slot] = hits[i] != 0;
+            valid_result[slot] = valid[i] != 0;
+        }
+        milvus::monitor::internal_text_match_candidate_rows_total.Increment(
+            static_cast<double>(docs.size()));
+    }
+    MoveCursor();
+    return std::make_shared<ColumnVector>(std::move(result),
+                                          std::move(valid_result));
+}
 
 bool
 PhyUnaryRangeFilterExpr::CanUseNgramIndex() const {
