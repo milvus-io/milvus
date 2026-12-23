@@ -1,0 +1,223 @@
+// Copyright 2026 Zilliz
+// SPDX-License-Identifier: Apache-2.0
+
+#include "inverted/writer.h"
+
+#include <arrow/array.h>
+#include <utility>
+
+#include "avocet/cancellation.h"
+#include "avocet/component.h"
+#include "capture.h"
+#include "common/EasyAssert.h"
+#include "inverted/arrow_input.h"
+#include "inverted/build_serializer.h"
+#include "inverted/index_file.h"
+#include "row_validity.h"
+#include "scalar_key.h"
+
+namespace avocet::inverted {
+
+template <ScalarKey Key>
+Writer<Key>::Writer(const BuildConfig& config,
+                    std::unique_ptr<Builder<Key>> builder)
+    : builder_(std::move(builder)),
+      expected_rows_(config.row_count),
+      remaining_rows_(expected_rows_),
+      with_positions_(config.with_positions) {
+    if (!builder_)
+        internal::InvalidState("Avocet backend returned a null builder");
+    if (builder_->row_count != remaining_rows_ ||
+        builder_->with_positions != with_positions_)
+        internal::InvalidState(
+            "Avocet backend changed the requested row domain");
+    if (config.store_validity)
+        validity_ = std::make_unique<internal::RowValidity>(config.row_count);
+}
+
+template <ScalarKey Key>
+Writer<Key>::~Writer() = default;
+
+template <ScalarKey Key>
+Result<void>
+Writer<Key>::AddRows(const arrow::Array& rows,
+                     milvus::OpContext* context) noexcept {
+    return avocet::internal::Capture([&] {
+        if (!builder_)
+            internal::InvalidState("Avocet writer is closed for input");
+        internal::CheckCancelled(context);
+        if (rows.length() < 0)
+            throw milvus::SegcoreError(milvus::InvalidParameter,
+                                       "Negative Avocet Arrow batch length");
+        if (static_cast<uint64_t>(rows.length()) > remaining_rows_)
+            throw milvus::SegcoreError(
+                milvus::InvalidParameter,
+                "Avocet batch exceeds the declared document count");
+        ValidateRows(rows, ArrowKeyType<Key>(), with_positions_, context);
+        internal::CheckCancelled(context);
+
+        // A backend may have appended only a prefix when it throws.
+        try {
+            builder_->AddRows(rows, context);
+            if (validity_)
+                validity_->Append(rows, remaining_rows_);
+            remaining_rows_ -= rows.length();
+        } catch (...) {
+            builder_.reset();
+            validity_.reset();
+            throw;
+        }
+    });
+}
+
+template <ScalarKey Key>
+Result<void>
+Writer<Key>::Finish(milvus::OpContext* context) & noexcept {
+    return avocet::internal::Capture([&] {
+        if (!builder_)
+            internal::InvalidState("Avocet writer is closed for input");
+        internal::CheckCancelled(context);
+        if (remaining_rows_ != 0)
+            throw milvus::SegcoreError(
+                milvus::InvalidParameter,
+                "Avocet build has not received the declared document count");
+
+        // Consume the encoder only after preflight. A failed backend finish
+        // releases the encoder and bitmap without publishing a partial build.
+        auto builder = std::move(builder_);
+        auto validity = std::move(validity_);
+        auto built = std::move(*builder).Finish(context);
+        if (!built)
+            internal::InvalidState(
+                "Avocet backend returned a null build result");
+        validity_ = std::move(validity);
+        built_ = std::move(built);
+    });
+}
+
+template <ScalarKey Key>
+void
+Writer<Key>::CheckFinished() const {
+    if (!built_)
+        internal::InvalidState("Avocet writer has no finished build");
+}
+
+template <ScalarKey Key>
+size_t
+Writer<Key>::MemoryUsage() const noexcept {
+    if (!built_)
+        return 0;
+    return built_->PayloadBytes() + (validity_ ? validity_->MemoryUsage() : 0);
+}
+
+template <ScalarKey Key>
+Properties
+BuildSerializer<Key>::Metadata(bool encrypted) const {
+    const auto stats = writer_.built_->Describe();
+    const auto& info = stats.info;
+    const bool positioned = info.position_format.has_value();
+    if (!stats.Valid() || !AcceptsPositions<Key>(positioned) ||
+        writer_.with_positions_ != positioned ||
+        info.row_count != writer_.expected_rows_)
+        internal::InvalidState("Invalid Avocet build metadata");
+    Properties m{
+        {"avocet.family", "inverted"},
+        {"avocet.file", encrypted ? "encrypted.v1" : "plain.v1"},
+        {"avocet.version", "1"},
+        {"avocet.key", internal::KeyName<Key>()},
+        {"avocet.rows", std::to_string(info.row_count)},
+        {"avocet.validity", writer_.validity_ ? "true" : "false"},
+        {"avocet.envelope_version", std::to_string(info.envelope_version)},
+        {"avocet.directory_bytes", std::to_string(stats.directory_bytes)},
+        {"avocet.dictionary", info.dictionary_format.id},
+        {"avocet.dictionary_version",
+         std::to_string(info.dictionary_format.version)},
+        {"avocet.dictionary_bytes", std::to_string(stats.dictionary_bytes)},
+        {"avocet.posting", info.posting_format.id},
+        {"avocet.posting_version", std::to_string(info.posting_format.version)},
+        {"avocet.posting_bytes", std::to_string(stats.posting_bytes)},
+        {"avocet.position_bytes", std::to_string(stats.position_bytes)}};
+    if (info.position_format) {
+        m.emplace("avocet.position", info.position_format->id);
+        m.emplace("avocet.position_version",
+                  std::to_string(info.position_format->version));
+    }
+    return m;
+}
+
+template <ScalarKey Key>
+BuildSerializer<Key>::BuildSerializer(const Writer<Key>& writer,
+                                      milvus::OpContext* context)
+    : writer_(writer), context_(context) {
+    writer_.CheckFinished();
+    internal::CheckCancelled(context);
+    if (writer_.writing_.test_and_set())
+        internal::InvalidState("Avocet serialization is already in progress");
+}
+
+template <ScalarKey Key>
+BuildSerializer<Key>::~BuildSerializer() {
+    writer_.writing_.clear();
+}
+
+template <ScalarKey Key>
+void
+BuildSerializer<Key>::Write(const ComponentSink& sink) const {
+    if (writer_.validity_) {
+        internal::WriteComponent(
+            sink,
+            ComponentKind::Validity,
+            [&](milvus::OutputStream& output) {
+                internal::EncodeValidity(
+                    output, writer_.validity_->View(), context_);
+            },
+            context_);
+    }
+    writer_.built_->WritePayload(sink, context_);
+}
+
+template <ScalarKey Key>
+Result<WrittenIndex>
+Writer<Key>::WriteTo(milvus::OutputStream& output,
+                     milvus::OpContext* context,
+                     const FileKey* key) const noexcept {
+    try {
+        BuildSerializer<Key> serializer(*this, context);
+        const auto bytes =
+            WriteFile(output, context, key, [&](const ComponentSink& sink) {
+                serializer.Write(sink);
+            });
+        // Numeric encoders only know their final sizes after serialization.
+        auto metadata = serializer.Metadata(key != nullptr);
+        return WrittenIndex{bytes, key != nullptr, std::move(metadata)};
+    } catch (...) {
+        return avocet::internal::CurrentFailure();
+    }
+}
+
+template <ScalarKey Key>
+Result<std::shared_ptr<InvertedIndex<Key>>>
+Writer<Key>::IntoIndex(milvus::OpContext* context) && noexcept {
+    return avocet::internal::Capture([&] {
+        CheckFinished();
+        internal::CheckCancelled(context);
+        if (writing_.test())
+            internal::InvalidState(
+                "Cannot consume an Avocet build during serialization");
+        auto built = std::move(built_);
+        auto validity = std::move(validity_);
+        return InvertedIndex<Key>::CheckAndAttachValidity(
+            std::move(*built).OpenBuilt(context),
+            expected_rows_,
+            std::move(validity));
+    });
+}
+
+#define AVOCET_INSTANTIATE_WRITER(Key) \
+    template class Writer<Key>;        \
+    template class BuildSerializer<Key>
+
+AVOCET_FOR_EACH_SCALAR_KEY(AVOCET_INSTANTIATE_WRITER);
+#undef AVOCET_INSTANTIATE_WRITER
+
+}  // namespace avocet::inverted

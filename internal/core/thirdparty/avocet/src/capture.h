@@ -10,6 +10,9 @@
 
 namespace avocet::internal {
 
+[[noreturn]] void
+InvalidState(const char* message);
+
 // Called only from a catch handler, including after a suspended operation.
 [[nodiscard]] folly::Unexpected<Status>
 CurrentFailure() noexcept;

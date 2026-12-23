@@ -11,6 +11,12 @@
 namespace avocet::inverted {
 
 template <ScalarKey Key>
+constexpr bool
+AcceptsPositions(bool positioned) noexcept {
+    return !positioned || std::same_as<Key, Utf8>;
+}
+
+template <ScalarKey Key>
 class BuildSerializer;
 
 template <ScalarKey Key>

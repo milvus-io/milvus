@@ -21,6 +21,11 @@ Status::Status(ErrorCode code,
     }
 }
 
+[[noreturn]] void
+internal::InvalidState(const char* message) {
+    throw milvus::SegcoreError(milvus::UnexpectedError, message);
+}
+
 namespace {
 
 ErrorCode
