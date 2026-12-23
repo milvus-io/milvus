@@ -34,6 +34,9 @@ TIERS = {
 RELATED = (
     "internal/util/pklookupfixture/",
     "pkg/util/indexparams/pk_lookup",
+    "pkg/storagev2/manifest",
+    "internal/storagev2/packed/ffi_index",
+    "internal/metastore/model/segment_index_summary",
     "internal/util/segmentutil/query_view_index",
     "internal/core/src/index/contracts/query/IPkLookupReader",
     "internal/core/src/index/scalar/sort/",
@@ -48,6 +51,7 @@ RELATED = (
     "internal/datacoord/segment_change_inspector",
     "internal/datacoord/stats/",
     "internal/datacoord/meta/index_artifact_reader",
+    "internal/datacoord/meta/manifest_index",
     "internal/datacoord/meta/dataview_compaction",
     "internal/datacoord/meta/segment_readiness",
     "internal/datacoord/meta/segment_manifest_commit",

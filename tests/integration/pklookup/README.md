@@ -100,13 +100,14 @@ Each dispatch and read case resolves the persisted V3 manifest and checks the
 column group row ranges, data object digests, PK stats object digest, bounds
 and Bloom membership for every inserted key. The expected physical rows are
 independent of the visible query result. Releasing the gate must preserve these
-objects. For every artifact, including vector and scalar indexes, compare the signed index ID, field,
-build, version, type, row count and serialized size with the segment summary
-and the actual file sizes. When a user index is present these checks apply to
-both indexes. The previously published peer must retain its build ID, version,
-file paths and SHA-256 digests across publication. Retain all stats metadata,
-paths and object digests, permitting only the selected addition. A metadata-only
-completion may have no physical files.
+objects. For every artifact, including vector and scalar indexes, compare
+the signed index ID, field, build, version, type, row count, serialized size,
+memory size and both engine versions with the segment summary. Check the
+serialized size against actual file sizes. When a user index is present these
+checks apply to both indexes. The previously published peer must retain its
+build ID, version, file paths and SHA-256 digests across publication. Retain
+all stats metadata, paths and object digests, permitting only the selected
+addition. A metadata-only completion may have no physical files.
 
 ## Upsert and delete during publication
 
@@ -213,6 +214,8 @@ test discovery. Update it when the intended suite changes.
 The default `auto` tier uses the merge base with `PULL_BASE_SHA` or
 `origin/${GITHUB_BASE_REF:-master}`. Changes in the PK reader, scheduler,
 worker, loading or fixture paths select `related`, including worker recovery.
+This also covers the V3 manifest writer, segment index summary, manifest
+storage API and packed index bindings.
 An unavailable base also selects `related`. Other changes select `basic`.
 The upstream nightly workflow selects `full` at 18:17 UTC. To reproduce a
 specific tier, pass it explicitly.

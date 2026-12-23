@@ -35,6 +35,10 @@ runner = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts/run_p
         ("tests/integration/pklookup/mode_test.go", "related"),
         ("pkg/util/indexparams/pk_lookup.go", "related"),
         ("internal/datacoord/meta/index_artifact_reader.go", "related"),
+        ("internal/datacoord/meta/manifest_index.go", "related"),
+        ("internal/metastore/model/segment_index_summary.go", "related"),
+        ("pkg/storagev2/manifest.go", "related"),
+        ("internal/storagev2/packed/ffi_index.go", "related"),
         ("internal/util/segmentutil/query_view_index.go", "related"),
     ],
 )

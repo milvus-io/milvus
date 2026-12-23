@@ -96,3 +96,58 @@ func TestContiguousRowRanges(t *testing.T) {
 	require.NoError(t, next.Append(2048, 4096))
 	require.EqualValues(t, 4096, next)
 }
+
+func TestIndexResourceMetadata(t *testing.T) {
+	const pk = 100
+	for _, tc := range []struct {
+		name         string
+		field, index int64
+	}{
+		{"system_pk", pk, -pk},
+		{"user_pk", pk, 42},
+		{"vector", 101, 43},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			summary := &datapb.SegmentIndexSummary{
+				FieldId: tc.field, IndexId: tc.index, HasArtifact: true,
+				MemSize: 64, VectorEngineVersion: 4, ScalarEngineVersion: 3,
+			}
+			seg := &datapb.SegmentInfo{ID: 7, ManifestHasIndex: true, IndexSummaries: []*datapb.SegmentIndexSummary{summary}}
+			var ids []int64
+			if tc.field == pk {
+				ids = []int64{tc.index}
+			}
+			entry := storagev2.ManifestIndexInfo{
+				FieldID: tc.field, IndexID: tc.index,
+				MemSize: 64, CurrentIndexVersion: 4, CurrentScalarIndexVersion: 3,
+			}
+			check := func(e storagev2.ManifestIndexInfo) error {
+				return CheckIndexes(seg, []storagev2.ManifestIndexInfo{e}, pk, ids)
+			}
+			require.NoError(t, check(entry))
+			for _, field := range []string{"mem_size", "vector_engine_version", "scalar_engine_version"} {
+				t.Run(field, func(t *testing.T) {
+					bad := entry
+					switch field {
+					case "mem_size":
+						bad.MemSize++
+					case "vector_engine_version":
+						bad.CurrentIndexVersion++
+					case "scalar_engine_version":
+						bad.CurrentScalarIndexVersion++
+					}
+					require.ErrorContains(t, check(bad), field)
+				})
+			}
+			// A negative manifest size must not match through an unsigned cast.
+			summary.SerializedSize = ^uint64(0)
+			entry.SerializedSize = -1
+			require.Error(t, check(entry))
+			summary.SerializedSize, entry.SerializedSize = 0, 0
+
+			summary.MemSize = ^uint64(0)
+			entry.MemSize = -1
+			require.ErrorContains(t, check(entry), "mem_size")
+		})
+	}
+}

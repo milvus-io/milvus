@@ -69,8 +69,17 @@ func CheckIndexes(seg *datapb.SegmentInfo, entries []storagev2.ManifestIndexInfo
 		meta := byID[entry.IndexID]
 		if !meta.GetHasArtifact() || meta.GetFieldId() != entry.FieldID || meta.GetBuildId() != entry.BuildID ||
 			meta.GetIndexVersion() != entry.IndexVersion || meta.GetIndexType() != entry.IndexType ||
-			meta.GetNumRows() != entry.NumRows || int64(meta.GetSerializedSize()) != entry.SerializedSize {
+			meta.GetNumRows() != entry.NumRows || entry.SerializedSize < 0 || meta.GetSerializedSize() != uint64(entry.SerializedSize) {
 			return merr.WrapErrServiceInternalMsg("unmatched manifest artifact %d for segment %d", entry.IndexID, seg.GetID())
+		}
+		if entry.MemSize < 0 || meta.GetMemSize() != uint64(entry.MemSize) {
+			return merr.WrapErrServiceInternalMsg("segment %d index %d mem_size: summary=%d manifest=%d", seg.GetID(), entry.IndexID, meta.GetMemSize(), entry.MemSize)
+		}
+		if meta.GetVectorEngineVersion() != entry.CurrentIndexVersion {
+			return merr.WrapErrServiceInternalMsg("segment %d index %d vector_engine_version: summary=%d manifest=%d", seg.GetID(), entry.IndexID, meta.GetVectorEngineVersion(), entry.CurrentIndexVersion)
+		}
+		if meta.GetScalarEngineVersion() != entry.CurrentScalarIndexVersion {
+			return merr.WrapErrServiceInternalMsg("segment %d index %d scalar_engine_version: summary=%d manifest=%d", seg.GetID(), entry.IndexID, meta.GetScalarEngineVersion(), entry.CurrentScalarIndexVersion)
 		}
 		delete(byID, entry.IndexID)
 	}
