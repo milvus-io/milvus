@@ -71,6 +71,7 @@ type resourceTestFixture struct {
 	loadMock       *mockey.Mocker
 	prepareMock    *mockey.Mocker
 	releaseMock    *mockey.Mocker
+	freeReadMock   *mockey.Mocker
 	registerMock   *mockey.Mocker
 	manager        *SegmentResourceManager
 	ready          chan int32
@@ -100,7 +101,7 @@ func setupResourceTest(t *testing.T, prepare func(CollectionRuntime) error) *res
 		return &resourceTestRead{}, nil
 	}).Build()
 	mockey.Mock((*resourceTestRead).RetainReadState).Return(func() {}).Build()
-	mockey.Mock((*resourceTestRead).ReleaseReadState).Return().Build()
+	f.freeReadMock = mockey.Mock((*resourceTestRead).ReleaseReadState).Return().Build()
 	f.releaseMock = mockey.Mock((*fakeTransformSegment).Release).To(func(*fakeTransformSegment, context.Context) error { f.releases.Add(1); return nil }).Build()
 	f.getMock = mockey.Mock((*resourceTestMetadata).GetQueryViewSegmentLoadInfo).To(func(_ *resourceTestMetadata, _ context.Context, collectionID, segmentID int64) (SegmentLoadInfoSnapshot, error) {
 		f.gets.Add(1)
