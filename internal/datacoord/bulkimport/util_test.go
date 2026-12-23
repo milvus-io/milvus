@@ -24,6 +24,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -588,6 +589,138 @@ func TestImportUtil_L0ImportUsesStorageV2WhenLoonFFIEnabled(t *testing.T) {
 	assert.NoError(t, err)
 	assert.EqualValues(t, storage.StorageV2, importReq.GetStorageVersion())
 	assert.False(t, importReq.GetUseLoonFfi())
+}
+
+func TestImportUtil_ImportSegmentCount(t *testing.T) {
+	for _, c := range []struct {
+		name                                string
+		size, rows, segmentMaxSize, maxRows int64
+		expected                            int64
+	}{
+		{"no data", 0, 0, 1024, 0, 0},
+		{"one byte", 1, 0, 1024, 0, 1},
+		{"exactly one segment of bytes", 1024, 0, 1024, 0, 1},
+		{"one byte over", 1025, 0, 1024, 0, 2},
+		{"no row cap ignores the rows", 1024, 1 << 40, 1024, 0, 1},
+		{"rows within the cap", 1024, 4_000_000, 1024, 4_000_000, 1},
+		{"one row over the cap", 1024, 4_000_001, 1024, 4_000_000, 2},
+		{"the rows need more segments than the bytes", 1024, 10_000_000, 1024, 4_000_000, 3},
+		{"the bytes need more segments than the rows", 4096, 4_000_001, 1024, 4_000_000, 4},
+		{"rows without a size", 0, 1, 1024, 4_000_000, 1},
+		{"unknown rows keep the byte count", 2048, 0, 1024, 4_000_000, 2},
+		{"a non-positive byte target counts as one byte", 3, 0, 0, 0, 3},
+		{"a huge row cap", 1024, math.MaxInt64, 1024, math.MaxInt64, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			assert.Equal(t, c.expected, importSegmentCount(c.size, c.rows, c.segmentMaxSize, c.maxRows))
+		})
+	}
+}
+
+// PreImport reports the memory size of the decoded columns per file and the
+// summed row sizes per partition. For 6.4M rows of an Int64 primary key and a
+// nullable FloatVector(4) the first is 41 bytes per row and the second 24, so
+// the byte target that CapSegmentMaxSizeByRows derives for a 4M row cap is
+// larger than the partition data size, and the bytes alone ask for one segment.
+func TestImportUtil_AssignSegmentsKeepsRowCap(t *testing.T) {
+	const (
+		rows          = int64(6_400_000)
+		maxRows       = int64(4_000_000)
+		memoryPerRow  = int64(41)
+		rowSizePerRow = int64(24)
+	)
+	params := paramtable.Get()
+
+	run := func(t *testing.T, maxRowsValue string, l0 bool) []int64 {
+		require.NoError(t, params.Save(params.DataCoordCfg.SegmentMaxRows.Key, maxRowsValue))
+		t.Cleanup(func() { params.Reset(params.DataCoordCfg.SegmentMaxRows.Key) })
+
+		jobProto := &datapb.ImportJob{
+			JobID:        1,
+			CollectionID: 2,
+			PartitionIDs: []int64{3},
+			Vchannels:    []string{"c0"},
+			Schema: &schemapb.CollectionSchema{
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				},
+			},
+		}
+		if l0 {
+			jobProto.Options = []*commonpb.KeyValuePair{{Key: importutilv2.L0Import, Value: "true"}}
+		}
+		job := &Job{ImportJob: jobProto}
+		taskProto := &datapb.ImportTaskV2{
+			JobID:        job.GetJobID(),
+			TaskID:       4,
+			CollectionID: job.GetCollectionID(),
+			FileStats: []*datapb.ImportFileStats{
+				{
+					ImportFile:      &internalpb.ImportFile{Id: 0, Paths: []string{"a.parquet"}},
+					TotalRows:       rows,
+					TotalMemorySize: rows * memoryPerRow,
+					HashedStats: map[string]*datapb.PartitionImportStats{
+						"c0": {
+							PartitionRows:     map[int64]int64{3: rows},
+							PartitionDataSize: map[int64]int64{3: rows * rowSizePerRow},
+						},
+					},
+				},
+			},
+		}
+		importMeta := NewMockImportMeta(t)
+		importMeta.EXPECT().GetJob(mock.Anything, mock.Anything).Return(job).Maybe()
+		task := &Task{ImportMeta: importMeta}
+		task.Task.Store(taskProto)
+
+		nextID := int64(10)
+		alloc := allocator.NewMockAllocator(t)
+		alloc.EXPECT().AllocID(mock.Anything).RunAndReturn(func(context.Context) (int64, error) {
+			nextID++
+			return nextID, nil
+		})
+		alloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(100), nil).Maybe()
+		alloc.EXPECT().AllocN(mock.Anything).RunAndReturn(func(n int64) (int64, int64, error) {
+			return 1000, 1000 + n, nil
+		}).Maybe()
+
+		catalog := mocks.NewGenericCatalog(t)
+		catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(nil), nil)
+		catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		mocks.ExpectSegmentWrites(catalog, nil)
+		catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+		mt, err := meta.NewMeta(context.TODO(), catalog, nil, metacache.NewMetaStore(catalog), broker.NewMockBroker(t), meta.NoDomainMetas)
+		require.NoError(t, err)
+
+		// the byte target the checker passes: 164 MB, above the 153.6 MB the partition reports
+		segmentMaxSize := CapSegmentMaxSizeByRows(job, 1024*1024*1024, rows*memoryPerRow, rows)
+		if !l0 && maxRowsValue != "0" {
+			require.Equal(t, maxRows*memoryPerRow, segmentMaxSize)
+			require.Greater(t, segmentMaxSize, rows*rowSizePerRow)
+		}
+		segments, err := AssignSegments(job, task, alloc, mt, segmentMaxSize)
+		require.NoError(t, err)
+		return segments
+	}
+
+	t.Run("the row cap adds the second segment", func(t *testing.T) {
+		assert.Len(t, run(t, strconv.FormatInt(maxRows, 10), false), 2)
+	})
+	t.Run("without a row cap the bytes decide", func(t *testing.T) {
+		assert.Len(t, run(t, "0", false), 1)
+	})
+	t.Run("an L0 import ignores the row cap", func(t *testing.T) {
+		assert.Len(t, run(t, strconv.FormatInt(maxRows, 10), true), 1)
+	})
 }
 
 func TestImportUtil_RegroupImportFiles(t *testing.T) {
