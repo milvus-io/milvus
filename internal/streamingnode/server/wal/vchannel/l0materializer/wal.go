@@ -165,7 +165,7 @@ func isL0FlushMessage(t message.MessageType) bool {
 	switch t {
 	case message.MessageTypeManualFlush, message.MessageTypeFlushAll,
 		message.MessageTypeDropCollection, message.MessageTypeDropPartition,
-		message.MessageTypeTruncateCollection, message.MessageTypeAlterWAL, message.MessageTypeCreateSnapshot:
+		message.MessageTypeTruncateCollection, message.MessageTypeAlterWAL, message.MessageTypeCreateSnapshot, message.MessageTypeCreateMaterializedView:
 		return true
 	default:
 		return false

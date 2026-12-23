@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
@@ -1323,4 +1324,53 @@ func TestMeta_LoadSegmentChangeGroups_MemberConflictFailClosed(t *testing.T) {
 
 	_, _, _, err = m.loadSegmentChangeGroups(ctx)
 	require.Error(t, err, "persisted member overlap must fail recovery")
+}
+
+func TestCommittedL0Segments(t *testing.T) {
+	m := NewEmptyTestMeta()
+	add := func(id int64, edit func(*datapb.SegmentInfo)) {
+		s := &datapb.SegmentInfo{
+			ID: id, CollectionID: 1, InsertChannel: "p_1v0", PartitionID: 10,
+			Level: datapb.SegmentLevel_L0, State: commonpb.SegmentState_Flushed,
+			Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogID: 100 + id}}}},
+		}
+		if edit != nil {
+			edit(s)
+		}
+		m.Segments.SetSegment(id, NewSegmentInfo(s))
+	}
+	add(1, nil)
+	add(2, func(s *datapb.SegmentInfo) { s.PartitionID = common.AllPartitionsID })
+	add(3, func(s *datapb.SegmentInfo) { s.State = commonpb.SegmentState_Dropped; s.Compacted = true })
+	add(4, func(s *datapb.SegmentInfo) { s.PartitionID = 11 })
+	add(5, func(s *datapb.SegmentInfo) { s.InsertChannel = "p_1v1" })
+	add(6, func(s *datapb.SegmentInfo) { s.CollectionID = 2 })
+	add(7, func(s *datapb.SegmentInfo) { s.State = commonpb.SegmentState_Dropped })
+	add(8, func(s *datapb.SegmentInfo) { s.Level = datapb.SegmentLevel_L1 })
+	add(9, func(s *datapb.SegmentInfo) { s.IsImporting = true })
+	add(10, func(s *datapb.SegmentInfo) { s.IsFake = true })
+	add(11, func(s *datapb.SegmentInfo) { s.IsInvisible = true })
+	add(12, func(s *datapb.SegmentInfo) { s.State = commonpb.SegmentState_Growing })
+	add(13, func(s *datapb.SegmentInfo) { s.State = commonpb.SegmentState_Flushing })
+	add(14, nil)
+	add(15, nil)
+	add(16, nil)
+	m.segmentChangeGroups = map[int64]*model.SegmentChangeGroup{
+		1: {CollectionID: 1, State: model.SegmentChangeStateStaged, NewSegmentIDs: []int64{14}},
+		2: {CollectionID: 1, State: model.SegmentChangeStateAborted, NewSegmentIDs: []int64{15}},
+		3: {CollectionID: 1, State: model.SegmentChangeStateFailed, NewSegmentIDs: []int64{16}},
+		4: {CollectionID: 1, State: model.SegmentChangeStateCommitted, SupersededSegmentIDs: []int64{3}},
+	}
+	ids := func(channel string, partitionID int64) []int64 {
+		var got []int64
+		for _, s := range m.CommittedL0Segments(1, channel, partitionID) {
+			require.True(t, s.IsDeltaLogExists(100+s.GetID()))
+			got = append(got, s.GetID())
+		}
+		return got
+	}
+	require.ElementsMatch(t, []int64{1, 2, 3, 13}, ids("p_1v0", 10))
+	require.ElementsMatch(t, []int64{2, 4}, ids("p_1v0", 11))
+	require.Equal(t, []int64{5}, ids("p_1v1", 10))
+	require.Empty(t, ids("", 10))
 }

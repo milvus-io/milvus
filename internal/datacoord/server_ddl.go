@@ -32,6 +32,7 @@ func RegisterDDLCallbacks(s *Server) {
 	ddlCallback.RegisterSnapshotCallbacks()
 	ddlCallback.RegisterExternalCollectionCallbacks()
 	ddlCallback.RegisterImportCallbacks()
+	registry.RegisterCreateMaterializedViewV1AckOnceCallback(s.captureMaterializedViewShard)
 	ddlCallback.RegisterBatchUpdateManifestCallbacks()
 }
 

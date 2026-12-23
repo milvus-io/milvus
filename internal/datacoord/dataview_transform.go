@@ -121,6 +121,9 @@ func pendingTransformBounds(ctx context.Context, metadata *meta.Meta, imports bu
 			bounds[channel] = start
 		}
 	}
+	for channel, cut := range metadata.MaterializedViews.Bounds(view.GetCollectionId()) {
+		pin(channel, cut)
+	}
 	if imports != nil {
 		for _, job := range imports.GetJobBy(ctx, bulkimport.WithCollectionID(view.GetCollectionId()), bulkimport.WithoutJobStates(internalpb.ImportJobState_Completed, internalpb.ImportJobState_Failed)) {
 			for _, channel := range job.GetVchannels() {

@@ -5,6 +5,7 @@ import (
 
 	"github.com/samber/lo"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -14,6 +15,7 @@ import (
 // SchemaInfo is a helper function wraps *schemapb.CollectionSchema
 // with extra fields mapping and methods
 type SchemaInfo struct {
+	CollectionType milvuspb.CollectionType
 	*schemapb.CollectionSchema
 	HasPartitionKeyField  bool
 	PkField               *schemapb.FieldSchema

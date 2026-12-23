@@ -433,3 +433,11 @@ func (m *GrpcRootCoordClient) PushClientCommand(ctx context.Context, in *milvusp
 func (*GrpcRootCoordClient) FetchFileResources(context.Context, *rootcoordpb.FetchFileResourcesRequest, ...grpc.CallOption) (*rootcoordpb.FetchFileResourcesResponse, error) {
 	panic("mock FetchFileResources with mockey")
 }
+
+func (m *GrpcRootCoordClient) CreateMaterializedView(ctx context.Context, in *milvuspb.CreateMaterializedViewRequest, opts ...grpc.CallOption) (*milvuspb.CreateMaterializedViewResponse, error) {
+	return &milvuspb.CreateMaterializedViewResponse{Status: merr.Success()}, m.Err
+}
+
+func (m *GrpcRootCoordClient) DropMaterializedView(ctx context.Context, in *milvuspb.DropMaterializedViewRequest, opts ...grpc.CallOption) (*milvuspb.DropMaterializedViewResponse, error) {
+	return &milvuspb.DropMaterializedViewResponse{Status: merr.Success()}, m.Err
+}

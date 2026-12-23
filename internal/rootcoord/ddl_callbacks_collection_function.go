@@ -46,6 +46,9 @@ func callAlterCollection(ctx context.Context, c *Core, broadcaster broadcaster.B
 	// build new collection schema.
 	schema := newColl.ToCollectionSchemaPB()
 	schema.Version = newColl.SchemaVersion + 1
+	if err := c.validateMaterializedDependencies(oldColl, schema); err != nil {
+		return err
+	}
 	if err := typeutil.ValidateExternalCollectionResolvedSchema(schema); err != nil {
 		return err
 	}

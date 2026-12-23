@@ -67,9 +67,12 @@ func TestReadSchemaProjectionPreservesCachedBody(t *testing.T) {
 	}).Build()
 	defer p.UnPatch()
 	read, err := loadCollectionSchema(t.Context(), &milvuspb.DescribeCollectionResponse{
-		CollectionID: 1, Schema: &schemapb.CollectionSchema{Version: 0}, VirtualChannelNames: []string{"p_1v0"},
+		CollectionType: milvuspb.CollectionType_MaterializedView,
+		CollectionID:   1, Schema: &schemapb.CollectionSchema{Version: 0}, VirtualChannelNames: []string{"p_1v0"},
 	})
 	require.NoError(t, err)
+	require.Equal(t, milvuspb.CollectionType_MaterializedView, read.CollectionType)
+	require.Equal(t, milvuspb.CollectionType_Normal, full.CollectionType)
 	require.NotSame(t, full, read)
 	require.NotSame(t, full.CollectionSchema, read.CollectionSchema)
 	require.Len(t, full.Fields, 4)

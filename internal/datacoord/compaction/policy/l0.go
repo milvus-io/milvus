@@ -72,6 +72,9 @@ func (policy *L0CompactionPolicy) Trigger(ctx context.Context) (events map[Compa
 	}
 	events = make(map[CompactionTriggerType][]view.CompactionView)
 	for collID, segments := range latestCollSegs {
+		if policy.Meta.MaterializedViews.Pending(collID) {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -119,6 +122,9 @@ func (policy *L0CompactionPolicy) TriggerOneCollection(ctx context.Context, coll
 	}
 	if collection.IsExternal() {
 		log.Info(ctx, "skip trigger l0 compaction for external collection")
+		return nil, 0, nil
+	}
+	if policy.Meta.MaterializedViews.Pending(collectionID) {
 		return nil, 0, nil
 	}
 	allL0Segments := policy.Meta.SelectSegments(ctx, meta.WithCollection(collectionID), meta.SegmentFilterFunc(func(segment *meta.SegmentInfo) bool {

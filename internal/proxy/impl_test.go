@@ -4515,3 +4515,32 @@ func TestRegisterRestRouterOnlyPublishesConsolePaths(t *testing.T) {
 			route.Method, route.Path)
 	}
 }
+
+func TestMaterializedViewDDLRejectsInvalidRequests(t *testing.T) {
+	node := &Proxy{}
+	for _, state := range []commonpb.StateCode{commonpb.StateCode_Abnormal, commonpb.StateCode_Healthy} {
+		node.UpdateStateCode(state)
+		create := &milvuspb.CreateMaterializedViewRequest{MaterializedViewName: "bad.name"}
+		created, err := node.CreateMaterializedView(t.Context(), create)
+		require.NoError(t, err)
+		require.Error(t, merr.Error(created.Status))
+		require.Empty(t, create.DbName)
+		drop := &milvuspb.DropMaterializedViewRequest{MaterializedViewName: "bad.name"}
+		dropped, err := node.DropMaterializedView(t.Context(), drop)
+		require.NoError(t, err)
+		require.Error(t, merr.Error(dropped.Status))
+		require.Empty(t, drop.DbName)
+	}
+}
+
+func TestMaterializedViewWriteOperations(t *testing.T) {
+	cache := &metacache.MetaCache{}
+	schema := &metacache.SchemaInfo{CollectionSchema: &schemapb.CollectionSchema{Name: "c"}}
+	defer mockey.Mock((*metacache.MetaCache).GetCollectionSchema).Return(schema, nil).Build().UnPatch()
+	require.NoError(t, checkCollectionWriteOperation(t.Context(), cache, "db", "c", "insert"))
+	schema.CollectionType = milvuspb.CollectionType_MaterializedView
+	for _, op := range []string{"insert", "delete", "upsert", "import"} {
+		require.ErrorContains(t, checkCollectionWriteOperation(t.Context(), cache, "db", "c", op), "materialized view")
+	}
+	require.NoError(t, checkCollectionWriteOperation(t.Context(), cache, "db", "c", "flush"))
+}

@@ -18,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/wab"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -248,6 +249,19 @@ func TestRecoveryBarrierConfirmsBufferedMessages(t *testing.T) {
 	assert.Equal(t, msg, scanner.pendingQueue.Next())
 	scanner.pendingQueue.UnsafeAdvance()
 	assert.Equal(t, barrier, scanner.pendingQueue.Next())
+	scanner.pendingQueue.UnsafeAdvance()
+
+	// Failed target derivation must stop delivery of the physical confirmation.
+	scanner.replicaBuffer = replica.NewBuffer(20)
+	scanner.replicaTombstones = utility.NewTxnTombstones()
+	scanner.replicaObserve = func(batch []message.ImmutableMessage, through uint64) error {
+		require.EqualValues(t, 40, through)
+		require.Len(t, batch, 2)
+		return context.Canceled
+	}
+	require.NoError(t, scanner.handleUpstream(newScannerTestMessage(t, 30, "v1", message.MessageTypeInsert, true)))
+	require.ErrorIs(t, scanner.handleUpstream(newScannerTestMessage(t, 40, "", message.MessageTypeTimeTick, true)), context.Canceled)
+	require.Zero(t, scanner.pendingQueue.Len())
 }
 
 func TestTimeTickPreservesLegacyDeliverySemantics(t *testing.T) {

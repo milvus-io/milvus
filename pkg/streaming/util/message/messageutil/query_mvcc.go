@@ -10,6 +10,7 @@ import "github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 func AdvancesQueryTransformMVCC(msg message.BasicMessage) bool {
 	switch msg.MessageType() {
 	case message.MessageTypeCreateCollection,
+		message.MessageTypeCreateMaterializedView, // Creation seals existing source segments.
 		message.MessageTypeDelete,
 		message.MessageTypeCommitTxn,
 		message.MessageTypeCommitImport,

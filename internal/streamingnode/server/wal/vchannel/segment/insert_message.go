@@ -24,6 +24,7 @@ type segmentInsertMessage struct {
 // single segment. The vchannel layer builds batches once and each SegmentView
 // consumes exactly one batch.
 type InsertBatch struct {
+	inputRows   uint64
 	timeTick    uint64
 	assignments []*messagespb.PartitionSegmentAssignment
 	rows        uint64
@@ -34,36 +35,38 @@ func BuildInsertBatches(raw message.ImmutableMessage) (map[int64]InsertBatch, er
 	batches := make(map[int64]InsertBatch)
 	// Assignment metadata is sufficient here. Row decoding belongs to the
 	// persistence consumer, after the target segment has been selected.
-	visit := func(inner message.ImmutableMessage) error {
-		_, assignments, ok := messageutil.AsInsertRowsReader(inner)
-		if !ok {
-			return nil
-		}
+	err := visitInsertAssignments(raw, func(assignment *messagespb.PartitionSegmentAssignment) {
+		segmentID := assignment.GetSegmentAssignment().GetSegmentId()
+		batch := batches[segmentID]
+		batch.timeTick = raw.TimeTick()
+		batch.assignments = append(batch.assignments, assignment)
+		batch.rows += assignment.GetRows()
+		batch.binarySize += assignment.GetBinarySize()
+		batches[segmentID] = batch
+	})
+	return batches, err
+}
+
+// Visit only the header. Neither segment routing nor budget recovery requires decoding rows.
+func visitInsertAssignments(raw message.ImmutableMessage, visit func(*messagespb.PartitionSegmentAssignment)) error {
+	if raw == nil {
+		return merr.WrapErrServiceInternalMsg("nil insert WAL message")
+	}
+	each := func(inner message.ImmutableMessage) error {
+		_, assignments, _ := messageutil.AsInsertRowsReader(inner)
 		for _, assignment := range assignments {
-			segmentID := assignment.GetSegmentAssignment().GetSegmentId()
-			batch := batches[segmentID]
-			batch.timeTick = raw.TimeTick()
-			batch.assignments = append(batch.assignments, assignment)
-			batch.rows += assignment.GetRows()
-			batch.binarySize += assignment.GetBinarySize()
-			batches[segmentID] = batch
+			visit(assignment)
 		}
 		return nil
 	}
-	if raw == nil {
-		return nil, merr.WrapErrServiceInternalMsg("nil insert WAL message")
-	}
-	var err error
 	if raw.MessageType() == message.MessageTypeTxn {
 		txn := message.AsImmutableTxnMessage(raw)
 		if txn == nil {
-			return nil, merr.WrapErrServiceInternalMsg("invalid txn WAL message")
+			return merr.WrapErrServiceInternalMsg("invalid txn WAL message")
 		}
-		err = txn.RangeOver(visit)
-	} else {
-		err = visit(raw)
+		return txn.RangeOver(each)
 	}
-	return batches, err
+	return each(raw)
 }
 
 func forEachSegmentInsertMessage(
@@ -149,4 +152,19 @@ func forEachSegmentInsertMessageFromInsert(
 		}
 	}
 	return nil
+}
+
+// ApplyMaterializedInputBudget restores the source allocation metrics after row projection.
+func ApplyMaterializedInputBudget(batches map[int64]InsertBatch, src message.ImmutableMessage, collectionID int64) error {
+	return visitInsertAssignments(src, func(assignment *messagespb.PartitionSegmentAssignment) {
+		for _, a := range assignment.GetMaterializedViewAssignments() {
+			if a.GetMaterializedViewId() != collectionID {
+				continue
+			}
+			id := a.GetSegmentAssignment().GetSegmentId()
+			batch := batches[id]
+			batch.inputRows += assignment.GetRows()
+			batches[id] = batch
+		}
+	})
 }

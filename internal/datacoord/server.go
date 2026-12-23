@@ -130,6 +130,7 @@ type Server struct {
 	metaRootPath                        string
 	meta                                *meta.Meta
 	dataViewManager                     DataViewManager
+	materializedViewJobs                typeutil.ConcurrentMap[int64, *materializedViewJob]
 	metaStore                           metacache.MetaStore
 	catalog                             metastore.GenericCatalog
 	dataViewCollectionRecoveryValidator dataview.CollectionRecoveryValidator
@@ -646,6 +647,7 @@ func (s *Server) initGarbageCollection(cli storage.ChunkManager) {
 		MissingTolerance:     Params.DataCoordCfg.GCMissingTolerance.GetAsDuration(time.Second),
 		DropTolerance:        Params.DataCoordCfg.GCDropTolerance.GetAsDuration(time.Second),
 		DataViewGC:           s.dataViewManager,
+		CollectionDropped:    s.collectionDropped,
 		IndexMeta:            s.indexMeta,
 		AnalyzeMeta:          s.analyzeMeta,
 		SnapshotMeta:         s.snapshotMeta,
@@ -929,6 +931,11 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		return err
 	}
 
+	jobs, err := recoverMaterializedViewJobs(s.ctx, recoveredMeta)
+	if err != nil {
+		return err
+	}
+
 	// Collections come from RootCoord's MetaTable through the shared
 	// CollectionSource. Recover DataViews for live collections only, as the
 	// ShowCollections walk this replaced did.
@@ -950,6 +957,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	if err := retry.Do(s.ctx, func() error {
 		options := []dataview.Option{
 			dataview.WithRecoveryConcurrency(paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt()),
+			dataview.WithRecoveryRefs(jobs.restoreRefs),
 			dataview.WithFrontierProjector(func(ctx context.Context, collectionID int64) (map[string]uint64, error) {
 				return transformFrontierBounds(ctx, recoveredMeta, recoveredImports, collectionID)
 			}),
@@ -1006,6 +1014,9 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	s.domainMetas = recoveredDomainMetas
 	s.importMeta = recoveredImports
 	s.dataViewManager = manager
+	for _, job := range jobs {
+		s.materializedViewJobs.Insert(job.target, job)
+	}
 	s.watchCollectionMetrics()
 	s.watchCollectionAlters()
 	return nil
@@ -1163,6 +1174,10 @@ func (s *Server) startServerLoop() {
 	s.startWatchService(s.serverLoopCtx)
 	s.startFlushLoop(s.serverLoopCtx)
 	s.globalScheduler.Start()
+	s.materializedViewJobs.Range(func(_ int64, job *materializedViewJob) bool {
+		job.start(s)
+		return true
+	})
 	go s.importInspector.Start()
 	go s.importChecker.Start()
 	go s.importCheckerV3.Start()

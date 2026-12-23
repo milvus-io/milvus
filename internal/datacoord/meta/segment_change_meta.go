@@ -25,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -492,6 +493,35 @@ func (m *Meta) SnapshotCandidateSegments(collectionID int64) []*SegmentInfo {
 	unpublished := m.segmentChangeExclusionsLocked(collectionID, false)
 	return m.Segments.GetSegmentsBySelector(WithCollection(collectionID), SegmentFilterFunc(func(info *SegmentInfo) bool {
 		return info.GetState() != commonpb.SegmentState_Dropped && !info.GetIsImporting() && !unpublished.Contain(info.GetID())
+	}))
+}
+
+// CommittedL0Segments returns the delete inputs for one historical partition.
+// Compaction retires an L0 when it updates the current bases. A reader of an
+// older DataView can still need the original deltalogs. Hold that view while
+// selecting and reading the files.
+func (m *Meta) CommittedL0Segments(collectionID int64, channel string, partitionID int64) []*SegmentInfo {
+	return lo.Filter(m.CommittedL0ByChannel(collectionID, channel), func(s *SegmentInfo, _ int) bool {
+		return s.GetPartitionID() == partitionID || s.GetPartitionID() == common.AllPartitionsID
+	})
+}
+
+// CommittedL0ByChannel lets a reader group deletes once for all its bases.
+func (m *Meta) CommittedL0ByChannel(collectionID int64, channel string) []*SegmentInfo {
+	if channel == "" {
+		return nil
+	}
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
+	unpublished := m.segmentChangeExclusionsLocked(collectionID, false)
+	// Start from the channel index so scanning a collection's shards visits
+	// each segment once. The collection check also rejects stale channel data.
+	return m.Segments.GetSegmentsBySelector(WithChannel(channel), SegmentFilterFunc(func(s *SegmentInfo) bool {
+		if s.GetCollectionID() != collectionID || s.GetLevel() != datapb.SegmentLevel_L0 ||
+			s.GetIsImporting() || s.GetIsInvisible() || s.GetIsFake() || unpublished.Contain(s.GetID()) {
+			return false
+		}
+		return IsFlush(s) || (s.GetState() == commonpb.SegmentState_Dropped && s.GetCompacted())
 	}))
 }
 

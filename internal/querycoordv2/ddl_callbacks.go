@@ -23,7 +23,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // RegisterDDLCallbacks registers the ddl callbacks.
@@ -56,12 +55,5 @@ func (c *Server) startBroadcastWithCollectionIDLock(ctx context.Context, collect
 	if err != nil {
 		return nil, err
 	}
-	broadcaster, err := broadcast.StartBroadcastWithResourceKeys(ctx,
-		message.NewSharedDBNameResourceKey(coll.DatabaseName),
-		message.NewExclusiveCollectionNameResourceKey(coll.DatabaseName, coll.Schema.GetName()),
-	)
-	if err != nil {
-		return nil, merr.Wrap(err, "failed to start broadcast with collection lock")
-	}
-	return broadcaster, nil
+	return broadcast.StartCollectionBroadcast(ctx, coll, c.meta.GetCollectionInfo, message.NewExclusiveCollectionNameResourceKey, broadcast.StartBroadcastWithResourceKeys)
 }

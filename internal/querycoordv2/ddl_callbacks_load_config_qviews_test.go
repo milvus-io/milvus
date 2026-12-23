@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -250,4 +251,20 @@ func testDescribeCollection(collectionID int64, vchannels []string) *milvuspb.De
 			},
 		},
 	}
+}
+
+func TestMaterializedViewPendingLoadAdmission(t *testing.T) {
+	ctx := t.Context()
+	s := &Server{}
+	s.SetMaterializedViewPending(func(id int64) bool { return id == 100 })
+	lock := mockey.Mock((*Server).startBroadcastWithCollectionIDLock).Return(stubBroadcaster{}, nil).Build()
+	defer lock.UnPatch()
+	for _, auto := range []bool{true, false} {
+		err := s.broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx, auto, &querypb.LoadCollectionRequest{CollectionID: 100})
+		require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	}
+	err := s.broadcastAlterLoadConfigCollectionV2ForLoadPartitions(ctx, &querypb.LoadPartitionsRequest{
+		CollectionID: 100, PartitionIDs: []int64{10},
+	})
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
 }

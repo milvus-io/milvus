@@ -74,3 +74,18 @@ func TestPrivilegeImportBinlogRegistration(t *testing.T) {
 	assert.NotContains(t, CollectionReadWritePrivileges, MetaStore2API(name),
 		"must not ride along with collection-level roles")
 }
+
+func TestMaterializedViewPrivilegeScope(t *testing.T) {
+	for _, privilege := range []commonpb.ObjectPrivilege{
+		commonpb.ObjectPrivilege_PrivilegeCreateMaterializedView,
+		commonpb.ObjectPrivilege_PrivilegeDropMaterializedView,
+	} {
+		name := MetaStore2API(privilege.String())
+		assert.Contains(t, ObjectPrivileges[commonpb.ObjectType_Global.String()], name)
+		assert.NotContains(t, ObjectPrivileges[commonpb.ObjectType_Collection.String()], name)
+		assert.Contains(t, AdminPrivilegeGroup, privilege.String())
+		assert.Contains(t, DatabaseAdminPrivileges, name)
+		assert.NotContains(t, CollectionAdminPrivileges, name)
+		assert.Equal(t, milvuspb.PrivilegeLevel_Database.String(), GetPrivilegeLevel(name))
+	}
+}

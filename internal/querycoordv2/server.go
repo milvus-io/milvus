@@ -81,7 +81,8 @@ type Server struct {
 	metricsCacheManager *metricsinfo.MetricsCacheManager
 
 	// Coordinators
-	mixCoord types.MixCoord
+	mixCoord                types.MixCoord
+	materializedViewPending func(int64) bool
 
 	// Meta
 	store  metastore.QueryCoordCatalog
@@ -500,6 +501,11 @@ func (s *Server) SetTiKVClient(client *txnkv.Client) {
 
 func (s *Server) SetMixCoord(mixCoord types.MixCoord) {
 	s.mixCoord = mixCoord
+}
+
+// SetMaterializedViewPending supplies the load gate for historical publication.
+func (s *Server) SetMaterializedViewPending(pending func(int64) bool) {
+	s.materializedViewPending = pending
 }
 
 // SetMetaView sets the shared metacache.MetaView for QueryCoord to resolve

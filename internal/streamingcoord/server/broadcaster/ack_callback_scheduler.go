@@ -323,6 +323,7 @@ func (s *ackCallbackScheduler) executeAckCallback(bt *broadcastTask, g *lockGuar
 	for vchannel, result := range result {
 		makeMap[vchannel] = &message.AppendResult{
 			AckDataVersion:         result.AckDataVersion,
+			AckOnceMeta:            result.AckOnceMeta,
 			MessageID:              result.MessageID,
 			LastConfirmedMessageID: result.LastConfirmedMessageID,
 			TimeTick:               result.TimeTick,

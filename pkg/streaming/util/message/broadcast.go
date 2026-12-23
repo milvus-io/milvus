@@ -4,6 +4,7 @@ import (
 	"reflect"
 
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -98,7 +99,8 @@ type BroadcastResult[H proto.Message, B proto.Message] struct {
 
 // AckResult is the result of ack operation.
 type AckResult[H proto.Message, B proto.Message] struct {
-	Message SpecializedImmutableMessage[H, B]
+	AckDataVersion *viewpb.DataVersion
+	Message        SpecializedImmutableMessage[H, B]
 }
 
 // GetMaxTimeTick returns the max time tick of the broadcast result.
@@ -137,8 +139,10 @@ func (br *BroadcastResult[H, B]) GetVChannelsWithoutControlChannel() []string {
 // AppendResult is the result of append operation.
 type AppendResult struct {
 	// DataView is borrowed for the duration of AckAll only.
-	DataView               func() *viewpb.DataViewOfCollection
-	AckDataVersion         *viewpb.DataVersion
+	DataView       func() *viewpb.DataViewOfCollection
+	AckDataVersion *viewpb.DataVersion
+	// AckOnceMeta is local coordinator metadata persisted with this ACK.
+	AckOnceMeta            *anypb.Any
 	MessageID              MessageID
 	LastConfirmedMessageID MessageID
 	TimeTick               uint64

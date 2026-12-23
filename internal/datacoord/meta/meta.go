@@ -123,6 +123,7 @@ type Meta struct {
 	manifestReadOnce       sync.Once
 	manifestReadSlots      *semaphore.Weighted
 	DataViewManager        DataViewManager
+	MaterializedViews      MaterializedViewBackfills
 	StreamingNodeCatalog   metastore.StreamingNodeCataLog
 
 	ChannelSync  *channelSync
@@ -1004,6 +1005,15 @@ func ValidateSaveBinlogStorageVersion(segmentID int64, incoming int64) UpdateOpe
 	}
 }
 
+// A parent retired before DataView-based L0 retention has no proof that
+// deletes applied to its children can still be replayed against it.
+func markCompacted(segment *SegmentInfo) {
+	if !segment.Compacted && segment.GetLevel() != datapb.SegmentLevel_L0 {
+		segment.RetainedL0OnCompaction = true
+	}
+	segment.Compacted = true
+}
+
 func UpdateCompactedOperator(segmentID int64) UpdateOperator {
 	return func(modPack *UpdateSegmentPack) bool {
 		segment := modPack.Get(segmentID)
@@ -1012,7 +1022,7 @@ func UpdateCompactedOperator(segmentID int64) UpdateOperator {
 				mlog.Int64("segmentID", segmentID))
 			return false
 		}
-		segment.Compacted = true
+		markCompacted(segment)
 		return true
 	}
 }
@@ -2812,7 +2822,7 @@ func (m *Meta) completeMixCompactionMutation(
 
 		cloned := segment.Clone()
 		cloned.DroppedAt = uint64(time.Now().UnixNano())
-		cloned.Compacted = true
+		markCompacted(cloned)
 
 		compactFromSegInfos = append(compactFromSegInfos, cloned)
 		compactFromSegIDs = append(compactFromSegIDs, cloned.GetID())
@@ -3439,7 +3449,7 @@ func (m *Meta) CompleteSortCompactionMutation(
 
 	cloned := oldSegment.Clone()
 	UpdateSegState(cloned, commonpb.SegmentState_Dropped)
-	cloned.Compacted = true
+	markCompacted(cloned)
 
 	mlog.Info(m.Ctx, "meta update: prepare for complete stats mutation - complete",
 		mlog.Int64("num rows", segment.GetNumOfRows()),
@@ -3650,7 +3660,7 @@ func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 	}
 
 	dropped := oldSegment.Clone()
-	dropped.Compacted = true
+	markCompacted(dropped)
 	UpdateSegState(dropped, commonpb.SegmentState_Dropped)
 
 	startPos, dmlPos := RecalculateSegmentPosition(resultSegment.GetInsertLogs(), oldSegment.GetInsertChannel(), oldSegment.GetStartPosition(), oldSegment.GetDmlPosition())

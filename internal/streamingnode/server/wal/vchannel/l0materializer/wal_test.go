@@ -70,6 +70,9 @@ func TestWALMaterializerExplicitMessagesSplitQueuedDeletes(t *testing.T) {
 		"AlterWAL": func() message.MutableMessage {
 			return message.NewAlterWALMessageBuilderV2().WithVChannel("v1").WithHeader(&message.AlterWALMessageHeader{}).WithBody(&message.AlterWALMessageBody{}).MustBuildMutable()
 		},
+		"CreateMaterializedView": func() message.MutableMessage {
+			return message.NewCreateMaterializedViewMessageBuilderV1().WithHeader(&message.CreateMaterializedViewMessageHeader{MaterializedViewId: 2}).WithBody(&message.CreateMaterializedViewMessageBody{}).WithBroadcast([]string{"v1"}, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast().WithBroadcastID(42).SplitIntoMutableMessage()[0]
+		},
 		"CreateSnapshot": func() message.MutableMessage {
 			return message.NewCreateSnapshotMessageBuilderV2().WithVChannel("v1").WithHeader(&message.CreateSnapshotMessageHeader{}).WithBody(&message.CreateSnapshotMessageBody{}).MustBuildMutable()
 		},

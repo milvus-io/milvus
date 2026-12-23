@@ -31,6 +31,7 @@ func TestWriterSplitsOutputWithoutSplittingCursorCommit(t *testing.T) {
 	paramtable.Init()
 	ctx := context.Background()
 	req := MaterializeRequest{VChannel: "p1_1v0", TargetTimeTick: 300, MaxRows: 1, Entries: []*streamingpb.TransformLogEntry{
+		deleteEntry(100, 10, nil),
 		deleteEntry(100, 10, &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}}),
 		deleteEntry(200, 20, &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"a", "b"}}}}),
 		deleteEntry(300, 20, &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{}}}),

@@ -13,6 +13,7 @@ import "index_coord.proto";
 import "plan.proto";
 import "view.proto";
 import "import_v3.proto";
+import "etcd_meta.proto";
 
 // TODO: import google/protobuf/empty.proto
 message Empty {}
@@ -512,6 +513,8 @@ message SegmentInfo {
   // Persisted atomically with manifest_path so crash recovery recognizes an applied
   // refresh patch even if a subsequent index or stats commit advances manifest_path.
   int64 last_external_refresh_job_id = 45;
+  // The parent was retired with DataView-based L0 retention in effect.
+  bool retained_l0_on_compaction = 46;
 }
 
 // Completed index inventory. File ownership remains in the pinned manifest.
@@ -840,6 +843,7 @@ enum CompactionType {
   BumpSchemaVersionCompaction = 12;
   // Coordinator restore task; workers execute the ordinary L0 delete plan.
   RestoreLevel0DeleteCompaction = 13;
+  MaterializedViewBackfillCompaction = 14;
 }
 
 message CompactionStateRequest {
@@ -944,6 +948,7 @@ message CompactionPlan {
   bool enable_manifest_delta = 32;
   // Streaming buffer basis before admission floors. max_size still controls segment rollover.
   int64 read_basis_bytes = 33;
+  MaterializedViewBackfillPlan materialized_view_backfill = 34;
 }
 
 // ManifestColumnGroupFile is one loon/parquet file belonging to a column
@@ -1045,6 +1050,8 @@ message CompactionPlanResult {
   // classifies the original error (merr.Status), so DataCoord can persist the
   // code/reason and decide retryability instead of seeing a bare `failed`.
   common.Status fail_status = 6;
+  // Target partition of a materialized view backfill, including an empty result.
+  int64 partition_id = 7;
 }
 
 message CompactionStateResponse {
@@ -2658,4 +2665,55 @@ message SnapshotExportCopyResponse {
   repeated int64 resolved_build_ids = 8;
   // BuildIDs excluded from exported segment artifacts (e.g. retired JSON flat indexes).
   repeated int64 retired_build_ids = 9;
+}
+
+// A backfill plan reads one frozen source base followed by its applicable L0s
+// in segmentBinlogs. schema and total_rows describe the source. channel and
+// both ID ranges belong to the target.
+message MaterializedViewBackfillPlan {
+  // The original binding supplies the target schema, partition map and shard cuts.
+  etcd.MaterializedViewInfo materialized_view = 1;
+  // Only L0 deletes strictly after this base cursor need replay.
+  uint64 transform_start_after_timetick = 2;
+}
+
+// The consuming ACK binds a shard's exact DataView to its source descriptors.
+message MaterializedViewBackfillShard {
+  string source_channel = 1;
+  view.DataVersion data_version = 2;
+  bytes input_digest = 3;
+}
+
+// Only unversioned inputs need a separate file record.
+message MaterializedViewBackfillInput {
+  int64 target_id = 1;
+  CompactionSegmentBinlogs base = 2;
+  int64 rows = 3;
+}
+
+message MaterializedViewBackfillJob {
+  enum State {
+    Prepared = 0;
+    Running = 1;
+    Canceling = 2;
+    Published = 3;
+  }
+  int64 target_id = 1;
+  State state = 2;
+  etcd.MaterializedViewInfo materialized_view = 3;
+  schema.CollectionSchema source_schema = 4;
+  repeated MaterializedViewBackfillShard shards = 5;
+  repeated int64 excluded_source_partitions = 6;
+}
+
+// One assignment per source base. Persist the worker before dispatch. A
+// completed unit with no output records a successful empty projection.
+message MaterializedViewBackfillUnit {
+  int64 target_id = 1;
+  int64 base_id = 2;
+  int64 plan_id = 3;
+  int64 segment_id = 4;
+  int64 node_id = 5;
+  bool completed = 6;
+  bool empty = 7;
 }
